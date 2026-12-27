@@ -559,7 +559,7 @@ lookupIOBindFnVisited visited rawF = do
       Just (scrutIdx, hKIdx) <- walkTree hBody (\leaf, tree => case tree of
         Case scrutIdx _ _ [ConCase rCn _ cargs (STerm _ hRhs)] => do
           fullR <- toFullNames rCn
-          Just (dAr, valIdx, tokIdx) <- (case classifyDataCon fullR of
+          Just (dAr, valIdx, tokIdx) <- (the (Core (Maybe (Nat, Nat, Nat))) $ case classifyDataCon fullR of
             Just DCMkIORes => pure (Just (3, 1, 2))
             _ => map (\s => (s.dconArity, s.valIdx, s.tokIdx)) <$> lookupReceiptCon fullR) | Nothing => pure Nothing
           let nArgs = length cargs
@@ -835,7 +835,7 @@ mutual
         put LSt ({ nextSum := S sid
                  , polySums $= insert key sid
                  , sumInfos $= insert (cast sid) (MkSumInfo sid nm [] (Functions masked))
-                 , polyMems $= insert (cast sid) []
+                 , polyMems $= insert (cast sid) (0, Lin)
                  } st)
         ok sid
 

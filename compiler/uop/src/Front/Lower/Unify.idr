@@ -341,7 +341,9 @@ termCompat rawP rawV = case (bare rawP, bare rawV) of
   (Erased _ _, _) => True
   (_, Erased _ _) => True
   (TDelayed _ _ a, TDelayed _ _ b) => termCompat a b
+  (Bind _ _ (Lam {}) a, Bind _ _ (Lam {}) b) => termCompat a b
   (Bind _ _ (Pi _ _ _ a) b, Bind _ _ (Pi _ _ _ c) d) => termCompat a c && termCompat b d
+  (Local _ _ i _, Local _ _ j _) => i == j
   (pat, val) => case (unwindApp pat, unwindApp val) of
     ((Ref _ (TyCon a) pn, ps), (Ref _ (TyCon b) vn, vs)) =>
       pn == vn && a == b && spine ps vs

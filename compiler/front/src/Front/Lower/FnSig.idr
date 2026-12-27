@@ -21,6 +21,7 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Subst
 import Core.TT.Term.Subst
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.String
@@ -60,28 +61,22 @@ lowerRtArgList cb fc (arg :: args) (ty :: tys) b =
     map (map (mapFst (u ::))) (lowerRtArgList cb fc args tys next)
 lowerRtArgList _ _ _ _ b = failE (ErrInternal (builderFnName b) Misfit)
 
+public export
+toParamBind : ParamClass -> Maybe ParamBind
+toParamBind (PStatic s)         = Just (BindStatic s)
+toParamBind PErased             = Just BindErased
+toParamBind (PRuntime t _ sh)   = Just (BindRuntime t sh)
+toParamBind (PStaticCap tm tys) = Just (BindStaticCap tm tys)
+toParamBind PUnbound            = Nothing
+
 -- Each source parameter consumes zero, one, or a whole environment of
--- runtime arguments. Only an explicitly erased parameter can become VErased.
+-- runtime arguments via the single `Front.Builder.bindFormals` decoder.
 public export
 paramLocals : FC -> List ParamClass -> List UOpId -> LowerM (List LocalVal)
-paramLocals fc ps us = case unpackArgs ps us of
+paramLocals fc ps us = case traverse toParamBind ps >>= \bs => bindFormals bs us of
   Just vs => ok vs
   Nothing => failE (refuse RefType fc "runtime arguments do not match the specialized parameters"
                       "check the number and types of captured arguments")
-  where
-    unpackArgs : List ParamClass -> List UOpId -> Maybe (List LocalVal)
-    unpackArgs [] [] = Just []
-    unpackArgs (PStatic s :: rest) ids = (VStatic s ::) <$> unpackArgs rest ids
-    unpackArgs (PErased :: rest) ids = (VErased ::) <$> unpackArgs rest ids
-    unpackArgs (PRuntime t _ sh :: rest) (u :: ids) =
-      let v = maybe (VRuntime u t) (VRefined u t) sh
-      in (v ::) <$> unpackArgs rest ids
-    unpackArgs (PStaticCap tm tys :: rest) ids =
-      let (captured, more) = splitAt (length tys) ids
-      in if length captured == length tys
-           then (VStaticCap tm (zip captured tys) ::) <$> unpackArgs rest more
-           else Nothing
-    unpackArgs _ _ = Nothing
 
 public export
 bindPmArgs : FC -> (args : Scope) -> List ParamClass -> List UOpId -> LowerM (LocalEnv args)
@@ -1031,41 +1026,6 @@ constantIndices ty = case unwindApp ty of
     spine (App fc f x) = [| App (pure fc) (spine f) (index x) |]
     spine t = pure t
 
--- A lifted case block can inherit an entire static environment without
--- reading it. Thinning must succeed at every use, including a decision's
--- variable, its type and every branch. Keep the name attached to its proof.
-total
-smallerVar : Thin xs ys -> {i : Nat} -> (0 p : IsVar n i ys) -> Maybe (NVar n xs)
-smallerVar Refl p = Just (MkNVar p)
-smallerVar (Drop th) First = Nothing
-smallerVar (Drop th) (Later p) = smallerVar th p
-smallerVar (Keep th) First = Just NVar.first
-smallerVar (Keep th) (Later p) = NVar.later <$> smallerVar th p
-
-mutual
-  total
-  smallerTree : Thin xs ys -> CaseTree ys -> Maybe (CaseTree xs)
-  smallerTree th (Case {name} i p ty alts) = do
-    MkNVar slot <- smallerVar th p
-    pure (Case {name} _ slot !(shrink ty th) !(smallerAlts th alts))
-  smallerTree th (STerm i t) = STerm i <$> shrink t th
-  smallerTree th Impossible = Just Impossible
-  smallerTree th Unmatched = Just Unmatched
-
-  total
-  smallerAlts : Thin xs ys -> List (CaseAlt ys) -> Maybe (List (CaseAlt xs))
-  smallerAlts _ [] = Just []
-  smallerAlts th (a :: rest) = do
-    head <- smallerAlt th a
-    pure (head :: !(smallerAlts th rest))
-
-  total
-  smallerAlt : Thin xs ys -> CaseAlt ys -> Maybe (CaseAlt xs)
-  smallerAlt th (ConCase n k args sc) = ConCase n k args <$> smallerTree (keeps args th) sc
-  smallerAlt th (ConstCase c sc) = ConstCase c <$> smallerTree th sc
-  smallerAlt th (DelayCase t a sc) = DelayCase t a <$> smallerTree (Keep (Keep th)) sc
-  smallerAlt th (DefaultCase sc) = DefaultCase <$> smallerTree th sc
-
 total
 smallerType : Thin xs ys -> Term vs -> Maybe (Term vs)
 smallerType Refl ty = Just ty
@@ -1095,27 +1055,43 @@ unusedCapture (Just def) remaining@(S (S _)) = do
   isJust . smallerTree th <$> treeOf source
 unusedCapture _ _ = pure False
 
-export
-projectBody : FC -> (args : Scope) -> ClosedTerm -> Body args -> List ParamClass ->
-              LowerM (ys : Scope ** (ClosedTerm, List ParamClass, Either (Body ys) (CaseTree ys)))
-projectBody fc args ty body ps =
-  let absent = \case PUnbound => True; _ => False
-  in if not (any absent ps) then ok (args ** (ty, ps, Left body))
-     else do
-       let (ys ** th) = omitSlots args (map absent ps)
-       Just ty' <- pure (smallerType th ty) | Nothing => mismatch
-       Just tree <- pure (smallerTree th !(treeOf body)) | Nothing => mismatch
-       ok (ys ** (ty', filter (not . absent) ps, Right tree))
-  where
-    mismatch : LowerM a
-    mismatch = failE (refuse RefType fc "inconsistent scope for a lifted environment"
-                         "preserve the complete scope of all lifted uses")
+public export
+record ProjectedBody {0 args : Scope} (0 source : Body args) where
+  constructor MkProjectedBody
+  pmArgs      : Scope
+  0 thin      : Thin pmArgs args
+  0 rawTree   : CaseTree args
+  projTree    : CaseTree pmArgs
+  fnTy        : ClosedTerm
+  pClasses    : List ParamClass
+  0 rawProof  : TreeOf source rawTree
+  0 projProof : ProjectedTree thin rawTree projTree
 
 export
-walkProjected : {0 args : Scope} -> Either (Body args) (CaseTree args) ->
-                ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> Core r) -> Core r
-walkProjected (Left b) k = walkTree b k
-walkProjected (Right tree) k = k (MkLeaves (\t => pure (ownScope t)) (\t => pure (resultHead t))) tree
+projectBody : FC -> (args : Scope) -> ClosedTerm -> (source : Body args) -> List ParamClass ->
+              LowerM (ProjectedBody source)
+projectBody fc args ty source ps = do
+  Element rawTree rawPrf <- readTreeOf source
+  let absent = \case PUnbound => True; _ => False
+  if not (any absent ps)
+    then ok (MkProjectedBody args Refl rawTree rawTree ty ps rawPrf KeepTree)
+    else do
+      let (ys ** th) = omitSlots args (map absent ps)
+      Just ty' <- pure (smallerType th ty) | Nothing => pure mismatch
+      pure (finish ys th rawTree ty' ps rawPrf)
+  where
+    mismatch : Either FrontErr a
+    mismatch = Left (refuse RefType fc "inconsistent scope for a lifted environment"
+                       "preserve the complete scope of all lifted uses")
+
+    finish : (ys : Scope) -> (th : Thin ys args) -> (rawTree : CaseTree args) ->
+             ClosedTerm -> List ParamClass -> (0 _ : TreeOf source rawTree) ->
+             Either FrontErr (ProjectedBody source)
+    finish ys th rawTree ty' ps' rawPrf with (smallerTree th rawTree) proof projPrf
+      _ | Nothing = mismatch
+      _ | Just projTree = Right (MkProjectedBody ys th rawTree projTree ty'
+                                   (filter (\case PUnbound => False; _ => True) ps')
+                                   rawPrf (ThinnedTree projPrf))
 
 -- A unary call on the only runtime field, passing the next argument.
 -- Record the actual indices from the checked match. This rules out a

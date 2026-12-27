@@ -99,7 +99,7 @@ advance : {auto c : Ref Ctxt Defs} -> (uses : List NatSet) -> SubstEnv vs [] -> 
 advance uses env sc v = do
   let Just (used, later) = case uses of next :: later => Just (next, later); [] => usesOf sc
     | Nothing => pure (MkPast (v :: env) sc [])
-  v <- if NatSet.elem 0 used then readTypeBy clearDefs v else pure (Erased EmptyFC Placeholder)
+  v <- if NatSet.elem 0 used then readTypeBy ReturnsReducing v else pure (Erased EmptyFC Placeholder)
   pure (MkPast (v :: letGo 1 used env) sc later)
 
 ||| The next binder, with its domain and codomain closed, and the way past it.

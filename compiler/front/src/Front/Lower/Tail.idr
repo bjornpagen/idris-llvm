@@ -20,6 +20,7 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Core.TT.Var
+import Data.DPair
 import Data.List
 import Data.SortedMap
 import Front.Builder
@@ -619,75 +620,77 @@ mutual
     (Ref rfc Func fn, args) => do
       st0 <- get LSt; fullN <- toFullNames fn
       let callFc = pickCallFc st0 fc rfc
-      case classifyKnownFn fullN of
-        Just (FnControl ctrl) => case (ctrl, args) of
-          (CtrlFromPrim, [_, fnTm])      => lowerExecMode m cb callFc lenv fnTm innerTy b0
-          (CtrlToPrim, [_, fnTm])        => lowerExecMode m cb callFc lenv fnTm innerTy b0
-          (CtrlIOPure, [_, xTm])         => lowerAtDest m cb callFc lenv xTm innerTy b0
-          (CtrlIOBind, [t0, t1, act, k])    => bindThen False callFc (resultOf fullN [t0, t1]) act k
-          (CtrlIOMap, [t0, t1, fTm, actTm]) => bindThen True callFc (resultOf fullN [t0, t1, fTm]) actTm fTm
-          (CtrlIfThenElse, [_, c, t, f]) => execIf callFc c t f
-          (CtrlEither, [t0, t1, t2, f, g, e]) => lowerTwoCtorMode m True cb callFc fullN [t0, t1, t2, f, g] f g e lenv innerTy b0 fallback
-          (CtrlMaybe, [t0, t1, n, j, mTm])    => lowerTwoCtorMode m False cb callFc fullN [t0, t1, n, j] n j mTm lenv innerTy b0 fallback
-          _ => fallback
-        Just (FnHook hook) =>
-          if isDirectPrimIOHook hook
-            then lowerHookAtDest m cb callFc hook fullN (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
-            else fallback
-        Just _ => fallback
-        Nothing => do
-          defs <- get Ctxt
-          Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => fallback
-          False <- checksPayload fullN gdef | True => fallback
-          case gdef.definition of
-            Builtin Crash => case m of
-              DestTail => lowerCrashTail cb callFc lenv args b0
-              DestExpr => fallback
-            ExternDef ar => do
-              -- Supply the action's World only for a bare PrimIO value.
-              let actuals = if ar == S (length args) then args ++ [PrimVal callFc WorldVal] else args
-              map (liftCallOut m) <$> lowerRust cb callFc gdef actuals lenv innerTy b0
-            ForeignDef _ cs => map (liftCallOut m) <$> lowerForeign cb callFc fullN cs gdef.type
-                                  (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
-            PMDef _ pmArgs body => case !(peelIOUnwrapFn (AtCall lenv) fullN args) of
-              Just actTm => lowerExecMode m cb callFc lenv actTm innerTy b0
-              Nothing => case !(matchExecBind fullN gdef lenv args) of
-                Just (aClosed, act, k) => bindThen False callFc (pure (Just aClosed)) act k
-                Nothing =>
-                  let ar = length pmArgs in
-                  if length args == ar then
-                      let callNormal = bindL (partitionCallArgs {target=Just gdef} callFc ar gdef args lenv) $ \(params, rtTerms) =>
-                                         if !(isUnitStateAction params.result)
-                                           then bindL (cb.cbEnsureFnIO callFc fullN params lenv args) $ \fnInfo => execute callFc gdef args fnInfo rtTerms
-                                           else execViaPartitioned callFc fullN gdef args [] params rtTerms
-                      in tryUnfoldInlineIO cb callFc lenv fullN gdef pmArgs body args b0 callNormal
-                           (\ib => do
-                              Just retT <- map restOf <$> typePast False gdef.type args lenv | Nothing => pure Nothing
-                              True <- isUnitStateAction retT | False => pure Nothing
-                              facts <- inlineFacts fullN ib
-                              mFirstOk <- firstOperand (AtCall lenv) (<=) gdef facts args
-                              canUnfold <- if isJust mFirstOk || facts.inertFormation then pure True else isExecBranchBody ib
-                              pure (if canUnfold then Just mFirstOk else Nothing))
-                           (\finalEnv, rhsTm, b1 => withInlineCallSite callFc gdef (lowerExecMode m cb callFc finalEnv rhsTm innerTy b1))
-                  else if S (length args) == ar then
-                    lowerAtDest m cb callFc lenv (App callFc tm (PrimVal callFc WorldVal)) innerTy b0
-                  else if length args > ar then
-                    let (callArgs, extraArgs) = splitAt ar args in
-                    bindL (partitionCallArgs callFc ar gdef callArgs lenv) $ \(params, rtTerms) =>
-                      case !(unfoldStaticBind callFc gdef rtTerms callArgs extraArgs lenv) of
-                        Just nextTm => withInlineCallSite callFc gdef (lowerExecMode m cb callFc lenv nextTm innerTy b0)
-                        Nothing => execViaPartitioned callFc fullN gdef callArgs extraArgs params rtTerms
-                  else fallback
+      Just binding <- resolveCall st0 fullN | Nothing => fallback
+      case binding of
+        Left (_ ** Crash) => case m of
+          DestTail => lowerCrashTail cb callFc lenv args b0
+          DestExpr => fallback
+        Left _ => fallback
+        Right call => case knownCall call of
+          Just (FnControl ctrl) => case (ctrl, args) of
+            (CtrlFromPrim, [_, fnTm])      => lowerExecMode m cb callFc lenv fnTm innerTy b0
+            (CtrlToPrim, [_, fnTm])        => lowerExecMode m cb callFc lenv fnTm innerTy b0
+            (CtrlIOPure, [_, xTm])         => lowerAtDest m cb callFc lenv xTm innerTy b0
+            (CtrlIOBind, [t0, t1, act, k])    => bindThen False callFc (resultOf fullN [t0, t1]) act k
+            (CtrlIOMap, [t0, t1, fTm, actTm]) => bindThen True callFc (resultOf fullN [t0, t1, fTm]) actTm fTm
+            (CtrlIfThenElse, [_, c, t, f]) => execIf callFc c t f
+            (CtrlEither, [t0, t1, t2, f, g, e]) => lowerTwoCtorMode m True cb callFc fullN [t0, t1, t2, f, g] f g e lenv innerTy b0 fallback
+            (CtrlMaybe, [t0, t1, n, j, mTm])    => lowerTwoCtorMode m False cb callFc fullN [t0, t1, n, j] n j mTm lenv innerTy b0 fallback
             _ => fallback
+          Just (FnHook hook) =>
+            if isDirectPrimIOHook hook
+              then lowerHookAtDest m cb callFc call (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
+              else fallback
+          Just _ => fallback
+          Nothing => do
+            let gdef = call.callee
+            False <- checksPayload fullN gdef | True => fallback
+            case gdef.definition of
+              ExternDef ar => do
+                -- Supply the action's World only for a bare PrimIO value.
+                let actuals = if ar == S (length args) then args ++ [PrimVal callFc WorldVal] else args
+                map (liftCallOut m) <$> lowerForeign cb callFc call actuals lenv innerTy b0
+              ForeignDef _ _ => map (liftCallOut m) <$> lowerForeign cb callFc call
+                                    (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
+              PMDef _ pmArgs body => case !(peelIOUnwrapFn (AtCall lenv) fullN args) of
+                Just actTm => lowerExecMode m cb callFc lenv actTm innerTy b0
+                Nothing => case !(matchExecBind fullN gdef lenv args) of
+                  Just (aClosed, act, k) => bindThen False callFc (pure (Just aClosed)) act k
+                  Nothing =>
+                    let ar = length pmArgs in
+                    if length args == ar then
+                        let callNormal = bindL (partitionCallArgs {target=Just gdef} callFc ar gdef args lenv) $ \(params, rtTerms) =>
+                                           if !(isUnitStateAction params.result)
+                                             then bindL (cb.cbEnsureFnIO callFc call params lenv args) $ \fnInfo => execute callFc gdef args fnInfo rtTerms
+                                             else execViaPartitioned callFc call args [] params rtTerms
+                        in tryUnfoldInlineIO cb callFc lenv fullN gdef pmArgs body args b0 callNormal
+                             (\ib => do
+                                Just retT <- map restOf <$> typePast False gdef.type args lenv | Nothing => pure Nothing
+                                True <- isUnitStateAction retT | False => pure Nothing
+                                facts <- inlineFacts fullN ib
+                                mFirstOk <- firstOperand (AtCall lenv) (<=) gdef facts args
+                                canUnfold <- if isJust mFirstOk || facts.inertFormation then pure True else isExecBranchBody ib
+                                pure (if canUnfold then Just mFirstOk else Nothing))
+                             (\finalEnv, rhsTm, b1 => withInlineCallSite callFc gdef (lowerExecMode m cb callFc finalEnv rhsTm innerTy b1))
+                    else if S (length args) == ar then
+                      lowerAtDest m cb callFc lenv (App callFc tm (PrimVal callFc WorldVal)) innerTy b0
+                    else if length args > ar then
+                      let (callArgs, extraArgs) = splitAt ar args in
+                      bindL (partitionCallArgs callFc ar gdef callArgs lenv) $ \(params, rtTerms) =>
+                        case !(unfoldStaticBind callFc gdef rtTerms callArgs extraArgs lenv) of
+                          Just nextTm => withInlineCallSite callFc gdef (lowerExecMode m cb callFc lenv nextTm innerTy b0)
+                          Nothing => execViaPartitioned callFc call callArgs extraArgs params rtTerms
+                    else fallback
+              _ => fallback
     _ => fallback
     where
       fallback : Core (Either FrontErr (CallOut m))
       fallback = lowerExecFallback m cb fc lenv tm innerTy b0
 
-      execViaPartitioned : FC -> Name -> GlobalDef -> List (Term vars) -> List (Term vars) ->
+      execViaPartitioned : FC -> SourceCall -> List (Term vars) -> List (Term vars) ->
                            Params -> List RtArg -> Core (Either FrontErr (CallOut m))
-      execViaPartitioned loc fullN gdef callArgs extraArgs params rtTerms =
-        runActionClos m loc innerTy (\ty => lowerPartitionedPm cb loc fullN gdef callArgs extraArgs params rtTerms lenv ty b0)
+      execViaPartitioned loc call callArgs extraArgs params rtTerms =
+        runActionClos m loc innerTy (\ty => lowerPartitionedPm cb loc call callArgs extraArgs params rtTerms lenv ty b0)
 
       execIf : FC -> Term vars -> Term vars -> Term vars -> Core (Either FrontErr (CallOut m))
       execIf ifc c t f = case m of
@@ -717,9 +720,10 @@ mutual
             st <- get LSt
             Just RunAction <- pure (SortedMap.lookup info.fnId st.actionFlows) | _ => ordinary
             name <- toFullNames n
-            Just (FnHook hook) <- pure (classifyKnownFn name) | _ => ordinary
+            Just pCall <- fileCall name | Nothing => ordinary
+            Just (FnHook hook) <- pure (knownCall pCall) | _ => ordinary
             True <- pure (isDirectPrimIOHook hook) | _ => ordinary
-            True <- primitiveAction name (length supplied) | _ => ordinary
+            True <- primitiveAction pCall (length supplied) | _ => ordinary
             lowerExecMode m cb loc env action innerTy b0
           ([RtExpr env action, RtExpr scope (TDelay _ _ ty next)], [(_, Owned), (_, Owned)]) => do
             True <- pure (info.retTy == innerTy) | _ => ordinary
@@ -783,14 +787,14 @@ mutual
   ||| Preserves eager `io_pure`/`pureST` evaluation, syntactic-value `act` deferral,
   ||| and strict CBV for all non-value operands before closure creation.
   public export
-  lowerInlineIOValue : LowerCallbacks -> FC -> LocalEnv vars -> Name -> List (Term vars) ->
+  lowerInlineIOValue : LowerCallbacks -> FC -> LocalEnv vars -> SourceCall -> List (Term vars) ->
                        Nat -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
-  lowerInlineIOValue cb fc lenv fullN args cid b0 =
+  lowerInlineIOValue cb fc lenv call args cid b0 =
     bindL (requireClosHandle fc cid) $ \h =>
       if h.closBinder /= RuntimeBinder TUnit Owned then ok Nothing
       else do
-        defs <- get Ctxt
-        Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => ok Nothing
+        let fullN = declarationName call.origin
+            gdef  = call.callee
         False <- checksPayload fullN gdef | True => ok Nothing
         case !(matchExecBind fullN gdef lenv args) of
           Just (aClosed, act, k) =>
@@ -895,8 +899,8 @@ mutual
       (scrutP :: capParams) =>
         bindL (openCaptures hb0 (install capParams)) $ \inner =>
         bindL (buildBranch scrutP inner hb0) $ \end =>
-        bindL (finishRootM end) $ \body => do
-          update LSt (installBody body)
+        bindL (finishRootProofM end) $ \(Element body sealed) => do
+          installSupportBody body (IOBranchHelper sealed)
           pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
       _ => failE (ErrInternal fnInfo.mangledName Misfit)
 
@@ -943,21 +947,28 @@ mutual
     (Ref rfc Func fn, args) => do
       st0 <- get LSt; fullN <- toFullNames fn
       let callFc = pickCallFc st0 fc rfc
-          known  = classifyKnownFn fullN
-          lowerCall : Core (Either FrontErr RegionEnd)
-          lowerCall = case tgt of
-            TargetReturn retTy => lowerResolvedFuncApp DestTail cb fc rfc fullN known args lenv retTy b0
-            TargetIOReturn _   => fallbackExpr
-          twoCtor : Bool -> List (Term vars) -> Term vars -> Term vars -> Term vars -> Core (Either FrontErr RegionEnd)
-          twoCtor isEither pre l r scrut = matchTwoCtorControl isEither cb callFc fullN pre l r scrut lenv b0 lowerCall $
-            \_, mL, c1, t1, aIn, bIn, u, b1 => emitTwoCtorSwitch cb callFc mL c1 t1 aIn bIn u lenv tgt b1
-      case known of
-        Just (FnControl CtrlAnd)        => case args of [a, b]       => lowerShortCircuitBool cb callFc True a b lenv tgt b0; _ => lowerCall
-        Just (FnControl CtrlOr)         => case args of [a, b]       => lowerShortCircuitBool cb callFc False a b lenv tgt b0; _ => lowerCall
-        Just (FnControl CtrlIfThenElse) => case args of [_, c, t, f] => lowerIfThenElse cb callFc c t f lenv tgt b0; _ => lowerCall
-        Just (FnControl CtrlEither)     => case args of [t0, t1, t2, f, g, e] => twoCtor True [t0, t1, t2, f, g] f g e; _ => lowerCall
-        Just (FnControl CtrlMaybe)      => case args of [t0, t1, n, j, mTm] => twoCtor False [t0, t1, n, j] n j mTm; _ => lowerCall
-        _ => lowerCall
+      Just binding <- resolveCall st0 fullN
+        | Nothing => failE (refuse RefUnsupported callFc ("undefined symbol " ++ show fullN) "ensure symbol is defined and imported")
+      case binding of
+        Left (_ ** op) => case tgt of
+          TargetReturn retTy => lowerPrimAppMode DestTail cb fc fullN op args lenv retTy b0
+          TargetIOReturn _   => fallbackExpr
+        Right call =>
+          let known = knownCall call
+              lowerCall : Core (Either FrontErr RegionEnd)
+              lowerCall = case tgt of
+                TargetReturn retTy => lowerResolvedFuncApp DestTail cb fc rfc call args lenv retTy b0
+                TargetIOReturn _   => fallbackExpr
+              twoCtor : Bool -> List (Term vars) -> Term vars -> Term vars -> Term vars -> Core (Either FrontErr RegionEnd)
+              twoCtor isEither pre l r scrut = matchTwoCtorControl isEither cb callFc fullN pre l r scrut lenv b0 lowerCall $
+                \_, mL, c1, t1, aIn, bIn, u, b1 => emitTwoCtorSwitch cb callFc mL c1 t1 aIn bIn u lenv tgt b1
+          in case known of
+            Just (FnControl CtrlAnd)        => case args of [a, b]       => lowerShortCircuitBool cb callFc True a b lenv tgt b0; _ => lowerCall
+            Just (FnControl CtrlOr)         => case args of [a, b]       => lowerShortCircuitBool cb callFc False a b lenv tgt b0; _ => lowerCall
+            Just (FnControl CtrlIfThenElse) => case args of [_, c, t, f] => lowerIfThenElse cb callFc c t f lenv tgt b0; _ => lowerCall
+            Just (FnControl CtrlEither)     => case args of [t0, t1, t2, f, g, e] => twoCtor True [t0, t1, t2, f, g] f g e; _ => lowerCall
+            Just (FnControl CtrlMaybe)      => case args of [t0, t1, n, j, mTm] => twoCtor False [t0, t1, n, j] n j mTm; _ => lowerCall
+            _ => lowerCall
     _ => fallbackExpr
     where
       fallbackExpr : Core (Either FrontErr RegionEnd)

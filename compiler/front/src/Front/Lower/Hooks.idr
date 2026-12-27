@@ -33,25 +33,22 @@ import UOp.Types
 %default covering
 
 emitIsNullHandle : FC -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitIsNullHandle fc hU b0 = do
-  let (nh, b1) = emitConst (CBits W64 Signed (-1)) b0
-  (eq, b2) <- emitPrimAlu (fcToLoc fc) AluEq TBool [hU, nh] b1
-  boolToInt64 (fcToLoc fc) eq b2
+emitIsNullHandle fc hU = emitHookOp (fcToLoc fc) OpIsNullHandle [hU]
 
 withElemIOVect : {0 n : Nat} -> LowerCallbacks -> FC -> Term vars -> List (Term vars) -> LocalEnv vars -> Ty ->
-                 (Ty -> Vect n (Term vars, Ty)) -> (Ty -> Vect n UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
+                 (Ty -> Vect n (Term vars, Ty)) -> (Ty -> HookOp) ->
                  FnBuilder -> LowerM (UOpId, FnBuilder)
-withElemIOVect cb fc tyTm rest lenv expTy mkArgs emitBody b0 =
+withElemIOVect cb fc tyTm rest lenv expTy mkArgs mkOp b0 = do
+  st <- get LSt; let loc = crashLoc st fc
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \elTy =>
-    lowerWithIOVect cb fc lenv (mkArgs elTy) rest expTy (emitBody elTy) b0
+    lowerWithIOVect cb fc lenv (mkArgs elTy) rest expTy (\us => emitHookOp loc (mkOp elTy) (toList us)) b0
 
 lowerArrayMut : (UOpId -> ArrayAccess) -> LowerCallbacks -> FC ->
                 Term vars -> Term vars -> Term vars -> Term vars -> List (Term vars) ->
                 LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerArrayMut op cb fc tyTm arrTm idxTm valTm rest lenv expTy b0 = do
-  st <- get LSt; let loc = crashLoc st fc
+lowerArrayMut op cb fc tyTm arrTm idxTm valTm rest lenv expTy b0 =
   withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64), (valTm, elTy)])
-    (\_, [au, iu, vu], b => emitArrayAccess loc au iu (op vu) b) b0
+    (\_ => OpArrayMut op) b0
 
 public export
 isDirectPrimIOHook : ExternalHook -> Bool
@@ -62,27 +59,24 @@ isDirectPrimIOHook h = case h of
   HookReadIORef => True; HookWriteIORef => True; HookHandleFree => True; HookBuf BufSize => False
   HookBuf _ => True; _ => False
 
-lowerRtCall : Bool -> LowerCallbacks -> FC -> Name -> BuiltinSym -> List (Term vars) ->
+lowerRtCall : Bool -> LowerCallbacks -> FC -> Name -> PlainSym -> List (Term vars) ->
               LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerRtCall isIO cb fc fullN bs args lenv expTy b0 =
-  let argTys = map fst (builtinExtSym bs).params in
+  let argTys = map fst (builtinExtSym bs.rawSym).params in
   case supplied argTys args of
     PartialArgs _ => lowerPartialApp cb fc Func fullN (length argTys) args lenv expTy b0
     Saturated xs rest _ _ =>
       if isIO
         then lowerWithIOVect cb fc lenv xs rest expTy
-               (emitBuiltin (fcToLoc fc) bs . toList) b0
+               (emitBuiltin (fcToLoc fc) bs.rawSym {nonService = bs.nonService} . toList) b0
         else case rest of
           [] => bindL (lowerExprListH cb fc lenv (toList xs) b0) $ \(us, b1) =>
-                  pure (emitBuiltin (fcToLoc fc) bs us b1)
+                  pure (emitBuiltin (fcToLoc fc) bs.rawSym {nonService = bs.nonService} us b1)
           _ => failE (refuse RefType fc ("extra operands for " ++ show fullN)
                         "call the primitive at its declared arity")
 
 exitCall : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-exitCall loc code b = do
-  (okC, b1) <- emitGuardVal GuardFitsByte CrashExitStatusOutOfRange loc code [] b
-  (u8, b2) <- emitCast loc CastTrunc (TInt W8 Unsigned) okC b1
-  emitBuiltin loc SymExit [u8] b2
+exitCall loc code = emitHookOp loc OpExit [code]
 
 exitBody : Loc -> UOpId -> FnBuilder -> Either FrontErr RegionEnd
 exitBody loc code b = (\(_, ended) => (CrashAt CrashPremiseFalse loc, ended)) <$> exitCall loc code b
@@ -122,15 +116,14 @@ lowerExternalHook cb fc (HookPureRt bs)   fullN args lenv expTy b0 = lowerRtCall
 lowerExternalHook _ _ (HookConstStr s)   _ _ _ _ b0 = ok (emitConst (CStr s) b0)
 lowerExternalHook _ _ (HookConstI64 n)   _ _ _ _ b0 = ok (emitConst (CBits W64 Signed n) b0)
 lowerExternalHook cb fc (HookConstIOI64 n) _ args lenv expTy b0 =
-  lowerWithIOVect cb fc lenv [] args expTy (\_, b => Right (emitConst (CBits W64 Signed n) b)) b0
+  lowerWithIOVect cb fc lenv [] args expTy (\_, b => emitHookOp (fcToLoc fc) (OpConst (CBits W64 Signed n)) [] b) b0
 lowerExternalHook cb fc HookNoOpIO         _ args lenv expTy b0 =
-  lowerWithIOVect cb fc lenv [] args expTy (\_, b => Right (emitConst CUnit b)) b0
+  lowerWithIOVect cb fc lenv [] args expTy (\_, b => emitHookOp (fcToLoc fc) (OpConst CUnit) [] b) b0
 lowerExternalHook cb fc HookDirEntryError fullN args lenv expTy b0 = case args of
-  (dir :: rest) => lowerWithIOVect cb fc lenv [(dir, ti64)] rest expTy (\_ => emitBuiltin (fcToLoc fc) SymIoErrno []) b0
+  (dir :: rest) => lowerWithIOVect cb fc lenv [(dir, ti64)] rest expTy (\us => emitHookOp (fcToLoc fc) OpDirEntryError (toList us)) b0
   []          => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
 lowerExternalHook cb fc HookGetChar _ args lenv expTy b0 =
-  lowerWithIOVect cb fc lenv [] args expTy
-    (\_, b => emitBuiltin (fcToLoc fc) SymIoGetByte [] b >>= uncurry (emitIntToChar (fcToLoc fc))) b0
+  lowerWithIOVect cb fc lenv [] args expTy (\_, b => emitHookOp (fcToLoc fc) OpGetChar [] b) b0
 -- exitWith belongs to its HasIO implementation. Only the final primitive
 -- takes an exit status, and execution still requires its World argument.
 lowerExternalHook cb fc HookExit fullN [] lenv expTy b0 =
@@ -142,45 +135,29 @@ lowerExternalHook cb fc HookExit _ (codeTm :: rest) lenv expTy b0 = do
   lowerWithIOVect cb fc lenv [(codeTm, ti64)] rest expTy
     (\[codeU] => exitCall (crashLoc st fc) codeU) b0
 lowerExternalHook cb fc HookOsClockValid _ (clkTm :: rest) lenv expTy b0 =
-  lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy
-    (\[clkU], b => do
-      let (z, ba) = emitConst (CBits W64 Signed 0) b
-      (ge, bb) <- emitPrimAlu (fcToLoc fc) AluSLe TBool [z, clkU] ba
-      boolToInt64 (fcToLoc fc) ge bb) b0
+  lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy (\us => emitHookOp (fcToLoc fc) OpOsClockValid (toList us)) b0
 lowerExternalHook cb fc (HookOsClockPart cp) _ (clkTm :: rest) lenv expTy b0 =
   let resTyAct = case expTy of
                    TClosure cid => bindL (requireClosHandle fc cid) $ \h => ok h.retTy
                    other        => ok other
   in bindL resTyAct $ \resTy =>
-     lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy
-       (\[clkU], b => do
-         let (bil, ba) = emitConst (CBits W64 Signed 1000000000) b
-         (v, bb) <- emitPrimAlu (fcToLoc fc) (clockPartAluOp cp) ti64 [clkU, bil] ba
-         coerceI64ToExp fc resTy v bb) b0
+     lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy (\us => emitHookOp (fcToLoc fc) (OpOsClockPart (clockPartAluOp cp) resTy) (toList us)) b0
 lowerExternalHook cb fc HookNewArray _ (tyTm :: lenTm :: defTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(lenTm, ti64), (defTm, elTy)])
-    (\elTy, [l, d] => emitArrayRepeat (fcToLoc fc) elTy l d) b0
-lowerExternalHook cb fc HookArrayGet _ (tyTm :: arrTm :: idxTm :: rest) lenv expTy b0 = do
-  st <- get LSt; let loc = crashLoc st fc
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64)])
-    (\_, [au, iu], b => emitArrayAccess loc au iu ReadSlot b) b0
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(lenTm, ti64), (defTm, elTy)]) OpNewArray b0
+lowerExternalHook cb fc HookArrayGet _ (tyTm :: arrTm :: idxTm :: rest) lenv expTy b0 =
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64)]) (\_ => OpArrayRead) b0
 lowerExternalHook cb fc HookArraySet _ (tyTm :: arrTm :: idxTm :: valTm :: rest) lenv expTy b0 =
   lowerArrayMut WriteSlot cb fc tyTm arrTm idxTm valTm rest lenv expTy b0
 lowerExternalHook cb fc HookArrayExchange _ (tyTm :: arrTm :: idxTm :: valTm :: rest) lenv expTy b0 =
   lowerArrayMut ExchangeSlot cb fc tyTm arrTm idxTm valTm rest lenv expTy b0
-lowerExternalHook cb fc HookArraySwap _ (tyTm :: arrTm :: iTm :: jTm :: rest) lenv expTy b0 = do
-  st <- get LSt; let loc = crashLoc st fc
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (iTm, ti64), (jTm, ti64)])
-    (\_, [au, iu, ju], b => emitArrayAccess loc au iu (SwapSlots ju) b) b0
+lowerExternalHook cb fc HookArraySwap _ (tyTm :: arrTm :: iTm :: jTm :: rest) lenv expTy b0 =
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (iTm, ti64), (jTm, ti64)]) (\_ => OpArraySwap) b0
 lowerExternalHook cb fc HookNewIORef _ (tyTm :: valTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(valTm, elTy)])
-    (\elTy, [vu], b => emitAllocStmt (fcToLoc fc) vu (TIORef elTy) b) b0
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(valTm, elTy)]) OpNewIORef b0
 lowerExternalHook cb fc HookReadIORef _ (tyTm :: refTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(refTm, TIORef elTy)])
-    (\_, [ru], b => emitLoadRef (fcToLoc fc) ru b) b0
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(refTm, TIORef elTy)]) (\_ => OpReadIORef) b0
 lowerExternalHook cb fc HookWriteIORef _ (tyTm :: refTm :: valTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(refTm, TIORef elTy), (valTm, elTy)])
-    (\_, [ru, vu], b => emitStoreRef (fcToLoc fc) ru vu b) b0
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(refTm, TIORef elTy), (valTm, elTy)]) (\_ => OpWriteIORef) b0
 lowerExternalHook cb fc HookHandleNull fullN args lenv expTy b0 = case args of
   (h :: _) => bindL (cb.cbLowerExpr fc lenv h ti64 b0) $ \(u, b1) => pure (emitIsNullHandle fc u b1)
   [] => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
@@ -232,6 +209,9 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
   FinToBig => case args of
       (_ :: xTm :: _) => cb.cbLowerExpr fc lenv xTm TBig b0
       _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
+  FinWeaken 2 => case args of
+      (_ :: mTm :: xTm :: _) => bindL (cb.cbLowerExpr fc lenv mTm TBig b0) $ \(_, b1) => cb.cbLowerExpr fc lenv xTm expTy b1
+      _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinWeaken idx => maybe (lowerPartialApp cb fc Func fullN (S idx) args lenv expTy b0)
                          (\xTm => cb.cbLowerExpr fc lenv xTm expTy b0) (getAt idx args)
   FinLast => case args of

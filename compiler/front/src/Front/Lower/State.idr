@@ -25,6 +25,7 @@ import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap
+import Data.SortedSet as SSet
 import Data.String
 import public Front.Builder
 import Front.Diag
@@ -234,13 +235,6 @@ record Family where
   sums      : SortedMap (Either (List Ty, List Ty) TypeArguments) Nat
   written   : Maybe Nat
 
-public export total
-constToSwitchKey : Constant -> Maybe Integer
-constToSwitchKey (I n) = Just (cast n);   constToSwitchKey (I8 n) = Just (cast n);  constToSwitchKey (I16 n) = Just (cast n)
-constToSwitchKey (I32 n) = Just (cast n); constToSwitchKey (I64 n) = Just (cast n); constToSwitchKey (B8 n) = Just (cast n)
-constToSwitchKey (B16 n) = Just (cast n); constToSwitchKey (B32 n) = Just (cast n); constToSwitchKey (B64 n) = Just (cast n)
-constToSwitchKey (Ch c) = Just (cast (ord c)); constToSwitchKey _ = Nothing
-
 -- What a literal is compared by. A type of 256 values ends by itself, as do the primitive types.
 literalSize : Constant -> Nat
 literalSize (BI n) = cast (abs n)
@@ -346,21 +340,14 @@ stepKey (Unfixed _)              = Just (SARuntime Nothing)
 stepKey (Depend _ _ _ value)     = Just (either SAStatic SARuntime value)
 
 public export
-record PolyMember where
-  constructor MkPolyMember
-  pmCtor   : CtorInfo
-  pmCapTm  : ClosedTerm
-  pmCapKey : List KeyNode
-  pmFc     : FC
-
-public export
 record PolyApplySite where
   constructor MkPolyApplySite
-  function   : FnInfo
-  paPolySid  : Nat
-  paFc       : FC
-  paArgument : Either ClosedTerm Ty
-  paDoneCnt  : Nat
+  function     : FnInfo
+  paPolySid    : Nat
+  paFc         : FC
+  paArgument   : Either ClosedTerm Ty
+  paDischarged : Nat
+  paBuilt      : Bool
 
 -- Only a static term or a captured function can extend a chain. A
 -- runtime singleton still has a key but never contributes a parent.
@@ -479,6 +466,9 @@ public export
 data ProofTrust = BodyTrusted | SignatureTrusted | BodyRejected
 
 public export
+data SeqCache = NoSeqRep | HasSeqRep SequenceLayout
+
+public export
 record LowerState where
   constructor MkLowerState
   world : CheckedWorld
@@ -492,8 +482,8 @@ record LowerState where
   fnMap       : StringMap SpecStatus
   instances   : Specializations
   operandMap  : SortedMap Operand Operand
-  bodies      : SortedMap FnId BuiltBody
   actionFlows : SortedMap FnId ActionFlow
+  installSupport : (b : BuiltBody) -> (0 acc : Accounted world b) -> Core ()
   specStack   : SpecStack
   userMods    : List ModuleIdent
   activeFn    : FnScope
@@ -504,8 +494,12 @@ record LowerState where
   bodyReadMap : SortedMap (Name, Nat) Bool
   trustedMap  : NameMap ProofTrust
   traceLower  : Bool
-  polyMems         : IntMap (List PolyMember)
+  polyMems         : IntMap (Nat, SnocList PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
+  polySitesBySid   : IntMap (List ApplyKey)
+  pendingPolyQueue : List ApplyKey
+  pendingPolySet   : SortedSet ApplyKey
+  polyVisits       : Nat
   rustImports      : RustRegistry
   providers        : Providers KnownFn world rustImports
   receiptTyMap     : NameMap (Maybe ReceiptSpec)
@@ -516,17 +510,69 @@ record LowerState where
   inlineActions : NameMap ActionFacts
   constructors : NameMap (Maybe ConstructorDecl)
   passages : NameMap (Maybe Passage)
+  seqCache : NameMap SeqCache
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
 export
 initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool ->
-                    (imports : RustRegistry) -> Providers KnownFn world imports -> LowerState
-initialLowerState world buf mods tracing imports providers =
+                    (imports : RustRegistry) -> Providers KnownFn world imports ->
+                    ((b : BuiltBody) -> (0 acc : Accounted world b) -> Core ()) -> LowerState
+initialLowerState world buf mods tracing imports providers installSupport =
   MkLowerState world buf 0 empty (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
-    empty empty NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty
+    empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing
+    empty empty empty [] SSet.empty 0
     imports providers NameMap.empty NameMap.empty NameMap.empty NameMap.empty
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty (0, empty)
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty (0, empty)
+
+||| Pure O(1) incremental worklist helpers for polymorphic dispatch sites.
+export total
+enqueuePolyKey : ApplyKey -> (List ApplyKey, SortedSet ApplyKey) -> (List ApplyKey, SortedSet ApplyKey)
+enqueuePolyKey key st@(q, seen) =
+  if SSet.contains key seen then st else (key :: q, SSet.insert key seen)
+
+export total
+enqueuePolySid : Nat -> IntMap (List ApplyKey) ->
+                 (List ApplyKey, SortedSet ApplyKey) -> (List ApplyKey, SortedSet ApplyKey)
+enqueuePolySid sid bySid st =
+  foldl (\acc, k => enqueuePolyKey k acc) st (fromMaybe [] (IntMap.lookup (cast sid) bySid))
+
+export total
+popPolyKey : (List ApplyKey, SortedSet ApplyKey) -> Maybe (ApplyKey, (List ApplyKey, SortedSet ApplyKey))
+popPolyKey ([], _)      = Nothing
+popPolyKey (k :: ks, s) = Just (k, (ks, SSet.delete k s))
+
+export total
+appendPolyMember : Nat -> PolyMember -> IntMap (Nat, SnocList PolyMember) -> (Nat, IntMap (Nat, SnocList PolyMember))
+appendPolyMember sid mem tbl =
+  let (cnt, snoc) = fromMaybe (0, Lin) (IntMap.lookup (cast sid) tbl)
+  in (cnt, IntMap.insert (cast sid) (S cnt, snoc :< mem) tbl)
+
+export total
+polyMemberList : Nat -> IntMap (Nat, SnocList PolyMember) -> (Nat, List PolyMember)
+polyMemberList sid tbl = case IntMap.lookup (cast sid) tbl of
+  Nothing          => (0, [])
+  Just (cnt, snoc) => (cnt, snoc <>> [])
+
+export total
+registerPolySite : Nat -> ApplyKey -> PolyApplySite -> LowerState -> LowerState
+registerPolySite sid key site st =
+  let prev = fromMaybe [] (IntMap.lookup (cast sid) st.polySitesBySid)
+      (q', s') = enqueuePolyKey key (st.pendingPolyQueue, st.pendingPolySet)
+  in { polySites        $= SortedMap.insert key site
+     , polySitesBySid   $= IntMap.insert (cast sid) (key :: prev)
+     , pendingPolyQueue := q'
+     , pendingPolySet   := s' } st
+
+export total
+recordPolyMember : Nat -> PolyMember -> SumInfo -> LowerState -> LowerState
+recordPolyMember sid mem sinfo st =
+  let (_, mems') = appendPolyMember sid mem st.polyMems
+      (q', s')   = enqueuePolySid sid st.polySitesBySid (st.pendingPolyQueue, st.pendingPolySet)
+  in { polyMems         := mems'
+     , sumInfos         $= IntMap.insert (cast sid) sinfo
+     , pendingPolyQueue := q'
+     , pendingPolySet   := s' } st
 
 public export
 data LSt : Type where
@@ -588,12 +634,6 @@ newFn stem params retTy = do
   put LSt ({ nextFn := end } st)
   pure (MkFnInfo self (stem ++ "__f" ++ show self) params retTy)
 
--- An expanded dispatcher can reuse an old node number for a different
--- application. Publish the finished graph and replace its origins together.
-export
-installBody : BuiltBody -> LowerState -> LowerState
-installBody body = { bodies $= SortedMap.insert (bodyGraph body).fnId body }
-
 public export
 LowerM : Type -> Type
 LowerM a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -643,13 +683,17 @@ export total
 finishRootE : RegionEnd -> Either FrontErr BuiltBody
 finishRootE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishRoot end)
 
+export total
+finishRootProofE : (end : RegionEnd) -> Either FrontErr (Subset BuiltBody (\b => finishRoot end = Right b))
+finishRootProofE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishRootProof end)
+
 public export
 finishSubRegionM : RegionEnd -> LowerM (RegionId, FnBuilder)
 finishSubRegionM end = pure (finishSubE end)
 
 public export
-finishRootM : RegionEnd -> LowerM BuiltBody
-finishRootM end = pure (finishRootE end)
+finishRootProofM : (end : RegionEnd) -> LowerM (Subset BuiltBody (\b => finishRoot end = Right b))
+finishRootProofM end = pure (finishRootProofE end)
 
 public export
 emitApplyHandleM : FC -> ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -657,10 +701,6 @@ emitApplyHandleM fc h clos args b = case emitApplyHandle h clos args b of
   Right r  => ok r
   Left err => failE (refuse RefType fc (show err)
                        "ensure closure application supplies the exact parameter arity")
-
-public export
-doubleToBits64 : {auto ls : Ref LSt LowerState} -> Double -> Core Bits64
-doubleToBits64 d = get LSt >>= \st => coreLift (setDouble st.scratchBuf 0 d >> getBits64 st.scratchBuf 0)
 
 public export
 mangleIdent : String -> String
@@ -723,31 +763,31 @@ indexDefinition n = do
   pure (toMaybe (unfolds defs indexOpts gd) gd)
 
 export
-evaluateIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (NF vs)
-evaluateIn seen env tm = nfOpts indexOpts (seen !(get Ctxt)) env tm
+evaluateIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> LookupScope -> Env Term vs -> Term vs -> Core (NF vs)
+evaluateIn red env tm = nfOpts indexOpts ({ gamma->lookupReturns := red } !(get Ctxt)) env tm
 
-readBy : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (Term vs)
-readBy seen env tm = evaluateIn seen env tm >>= quoteCleared !(get Ctxt) env >>= toFullNames
+readBy : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> LookupScope -> Env Term vs -> Term vs -> Core (Term vs)
+readBy red env tm = evaluateIn red env tm >>= quoteCleared !(get Ctxt) env >>= toFullNames
 
-||| A closed type with its head opened. At `clearDefs`, as read inside another type.
+||| A closed type with its head opened. At `ReturnsReducing`, as read inside another type.
 export
-readTypeBy : {auto c : Ref Ctxt Defs} -> (seen : Defs -> Defs) -> ClosedTerm -> Core ClosedTerm
-readTypeBy seen tm = settled tm >>= \case
+readTypeBy : {auto c : Ref Ctxt Defs} -> LookupScope -> ClosedTerm -> Core ClosedTerm
+readTypeBy red tm = settled tm >>= \case
   Just False => pure tm
   Just True  => toFullNames tm
-  Nothing    => readBy seen Env.empty tm
+  Nothing    => readBy red Env.empty tm
 
 public export
 unfoldPiSpine : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
-unfoldPiSpine env tm = evaluateIn id env tm >>= quoteSpine !(get Ctxt) env
+unfoldPiSpine env tm = evaluateIn ReturnsEvery env tm >>= quoteSpine !(get Ctxt) env
 
 public export
 normaliseIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
-normaliseIn = readBy id
+normaliseIn = readBy ReturnsEvery
 
 public export
 normaliseHead : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-normaliseHead = readTypeBy id
+normaliseHead = readTypeBy ReturnsEvery
 
 public export
 evalClosedNat : Term vs -> Maybe Integer

@@ -200,17 +200,35 @@ mutual
     False <- pure (isJust (StringMap.lookup building st.fnMap) && isNothing (StringMap.lookup key st.fnMap))
       | True => failE (refuse RefType fc "recursive transport changes its index obligations"
                          "transport the elements before building the recursive value")
-    ensureSynthFn key "transport_sum"
-      [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId) $ \_, info, [srcP], b0 => do
-        update LSt { fnMap $= StringMap.insert building (SpecPending info) }
-        result <- case srcInfo.ctors of
-          [ct] => buildCtorTransport fc basis srcP srcTyTm ct dstTyTm dstInfo b0
-          cs => bindL (pure (emitTag loc srcP b0)) $ \(tagU, b1) =>
-                bindL (buildSumArms fc basis srcP srcTyTm cs dstTyTm dstInfo b1) $ \(arms, b2) =>
-                bindL (finishSubRegionM (CrashAt CrashPremiseFalse loc, enterArm b2)) $ \(defR, b3) =>
-                  ok (BranchOn tagU arms defR, b3)
-        update LSt { fnMap $= StringMap.delete building }
-        pure result
+    case StringMap.lookup key st.fnMap of
+      Just (SpecResolved info) => ok info
+      Just (SpecPending info)  => ok info
+      Just (SpecRejected err)  => failE err
+      Nothing => do
+        info <- newFn "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId)
+        case initFnBuilder info of
+          ([srcP], b0) => do
+            update LSt { fnMap $= StringMap.insert building (SpecPending info)
+                                . StringMap.insert key (SpecPending info) }
+            result <- case srcInfo.ctors of
+              [ct] => buildCtorTransport fc basis srcP srcTyTm ct dstTyTm dstInfo b0
+              cs => bindL (pure (emitTag loc srcP b0)) $ \(tagU, b1) =>
+                    bindL (buildSumArms fc basis srcP srcTyTm cs dstTyTm dstInfo b1) $ \(arms, b2) =>
+                    bindL (finishSubRegionM (CrashAt CrashPremiseFalse loc, enterArm b2)) $ \(defR, b3) =>
+                      ok (BranchOn tagU arms defR, b3)
+            update LSt { fnMap $= StringMap.delete building }
+            case result of
+              Left err => do update LSt { fnMap $= StringMap.insert key (SpecRejected err) }; failE err
+              Right end => case finishRootProofE end of
+                Left err => do update LSt { fnMap $= StringMap.insert key (SpecRejected err) }; failE err
+                Right (Element body sealed) => case (decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)], decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
+                  (Yes paramOk, Yes retOk) => do
+                    st' <- get LSt
+                    st'.installSupport body (DerivedSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk sealed)
+                    update LSt { fnMap $= StringMap.insert key (SpecResolved info) }
+                    ok info
+                  _ => failE (ErrInternal info.mangledName Misfit)
+          _ => failE (ErrInternal info.mangledName Misfit)
 
   ||| The one walk that brings a value to the layout of another type (`Fin 6 -> Fin 1`,
   ||| `(Nat -> Fin 6) -> (Nat -> Fin 1)`, `Maybe (Fin 6) -> Maybe (Fin 1)`). Every number
@@ -246,7 +264,7 @@ mutual
           (ByWitness, ConflictingIndices) => bindL (ensureFinCrashFn fc dstTy) $ \info => pure (emitCall loc info [] b0)
           (ByWitness, CompatibleIndices) => failE (refuse RefType fc
             "the cast requires an index check through an opaque value" "transport the element before storing it")
-    if not (byWitness basis) && clash then layoutMismatch fc srcTy dstTy
+    if clash then failOrCrash
       else if missing
         then failE (refuse RefType fc "cannot establish the destination Fin bound for this transport"
                       "keep the bound live and transport the element before storing it")
@@ -416,8 +434,8 @@ applyClosureArgs cb fc lenv curUid curTy@(TSum sid) (a :: rest) b0 = do
           Just s  => pure s
           Nothing => do
             info <- newFn ("__idris_poly_apply_" ++ show sid) ((TSum sid, Owned) :: either (const []) singleton arg) retTy
-            let s = MkPolyApplySite info sid fc (map fst arg) 0
-            update LSt { polySites $= SortedMap.insert key s }
+            let s = MkPolyApplySite info sid fc (map fst arg) 0 False
+            update LSt (registerPolySite sid key s)
             pure s
         let apply : List UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
             apply xs b = bindL (pure (emitCall (fcToLoc fc) site.function (curUid :: xs) b)) $ \(u, next) =>
@@ -542,7 +560,8 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
             Just sinfo =>
               if sinfo.isUnion
                 then do
-                  Just (cdef ** _) <- resolveDeclaration (!(get LSt)).world fullN
+                  st <- get LSt
+                  Just (cdef ** _) <- resolveDeclaration st.world fullN
                     | Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN) "check constructor declaration")
                   bindL (partitionCallArgs fc arity cdef args lenv) $ \(params, _) =>
                     bindL (lowerTypeTerm fc params.result) $ \innerTy =>
@@ -554,7 +573,8 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
                                      "ensure the constructor has a concrete result type")
                 else emitDirectSumCtor sinfo projection
         TUnit => do
-          case !(resolveDeclaration (!(get LSt)).world fullN) of
+          st <- get LSt
+          case !(resolveDeclaration st.world fullN) of
             Just (cdef ** _) =>
               bindL (partitionCallArgs fc arity cdef args lenv) $ \(params, rtTerms) =>
                 map (map (emitConst CUnit)) (evaluateArgs cb fc params.steps rtTerms b0)
@@ -668,8 +688,8 @@ lowerHookAtDest : (m : CallDest) -> LowerCallbacks -> FC -> SourceCall -> List (
 lowerHookAtDest m cb fc call args lenv expTy b0 = do
   let Just (FnHook hook) = knownCall call | _ => failE (ErrInternal (show call.callee.fullname) Misfit)
   bindL (lowerExternalHook cb fc hook (declarationName call.origin) args lenv expTy b0) $ \(u, b1) =>
-  bindL (pure (operandTy (fcToLoc fc) b1 u)) $ \ty =>
-    map (liftCallOut m) <$> coerceUnionVal fc u ty expTy b1
+    bindL (pure (operandTy (fcToLoc fc) b1 u)) $ \ty =>
+      map (liftCallOut m) <$> coerceUnionVal fc u ty expTy b1
 
 export
 lowerCrashTail : LowerCallbacks -> FC -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
@@ -908,11 +928,13 @@ unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv = do
       pure (Just (if isBind then foldl (App fc) (Ref fc Func bindN) (map (weakenClosed lenv) preArgs ++ [act, k]) else ordTm))
     _ => pure (Just ordTm)
 
-lowerMonoCall : (m : CallDest) -> LowerCallbacks -> FC -> Name -> GlobalDef ->
+lowerMonoCall : (m : CallDest) -> LowerCallbacks -> FC -> SourceCall ->
                 List (Term vars) -> List (Term vars) -> Params -> List RtArg ->
                 LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
-lowerMonoCall m cb fc fullN gdef callArgs extraArgs params rtTerms lenv expTy b0 =
-  bindL (cb.cbEnsureFn fc fullN params lenv callArgs) $ \fnInfo =>
+lowerMonoCall m cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
+  let fullN = declarationName call.origin
+      gdef  = call.callee in
+  bindL (cb.cbEnsureFn fc call params lenv callArgs) $ \fnInfo =>
   bindL (lowerRtArgList cb fc rtTerms (map fst fnInfo.paramTys) b0) $ \(aUids, raw) =>
   let sArgs = mapMaybe (stepKey . snd) params.steps
       emitFallback : Core (Either FrontErr (CallOut m))
@@ -935,12 +957,12 @@ lowerMonoCall m cb fc fullN gdef callArgs extraArgs params rtTerms lenv expTy b0
 
 ||| Post-partition ordinary PMDef lowering shared by over-app and `lowerExecMode` fallbacks.
 export
-lowerPartitionedPm : LowerCallbacks -> FC -> Name -> GlobalDef ->
+lowerPartitionedPm : LowerCallbacks -> FC -> SourceCall ->
                      List (Term vars) -> List (Term vars) ->
                      Params -> List RtArg -> LocalEnv vars -> Ty ->
                      FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerPartitionedPm cb fc fullN gdef callArgs extraArgs params rtTerms lenv expTy b0 =
-  lowerMonoCall DestExpr cb fc fullN gdef callArgs extraArgs params rtTerms lenv expTy b0
+lowerPartitionedPm cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
+  lowerMonoCall DestExpr cb fc call callArgs extraArgs params rtTerms lenv expTy b0
 
 -- Open the family with neutral locals. Closing first equates unrelated
 -- erased placeholders, losing the witness for the destination bound.
@@ -991,11 +1013,13 @@ lowerPassage m cb fc fn path args extra env target b = do
 ||| Single resolved function-application lowerer shared by expression (`DestExpr`)
 ||| and tail (`DestTail`) lowering.
 export
-lowerResolvedFuncApp : (m : CallDest) -> LowerCallbacks -> FC -> FC -> Name -> Maybe KnownFn ->
+lowerResolvedFuncApp : (m : CallDest) -> LowerCallbacks -> FC -> FC -> SourceCall ->
                        List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
-lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
+lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
   st <- get LSt
   let userLoc = pickCallFc st callFc refFc
+      fullN   = declarationName call.origin
+      known   = knownCall call
   case known of
     -- A trusted wrapper is an ordinary definition. Its result can be a
     -- function, and the last actual can belong to that returned function.
@@ -1003,9 +1027,9 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
       if isUserSite st.userMods st.activeFn.inUserCode rawFc || st.activeFn.inDecEqCore
         then failE (refuse RefEscapeHatch rawFc ("escape hatch " ++ show fullN ++ " is forbidden in the strict subset")
                       "remove unchecked casts and linearity overrides")
-        else case (expTy, !(exitOperand fullN lenv args)) of
-          (TClosure _, Just (loc, name, code)) =>
-            map (liftCallOut m) <$> lowerExternalHook cb loc HookExit name [code] lenv expTy b0
+        else case (expTy, !(exitOperand call lenv args)) of
+          (TClosure _, Just (loc, exitCall, code)) =>
+            map (liftCallOut m) <$> lowerExternalHook cb loc HookExit (declarationName exitCall.origin) [code] lenv expTy b0
           _ => dispatchRegular m True rawFc expTy
     Just FnAssertion =>
       if isUserSite st.userMods st.activeFn.inUserCode rawFc
@@ -1030,11 +1054,11 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
       _ => dispatchRegular m True userLoc expTy
     Just (FnControl CtrlIOBind) => case (args, expTy) of
       ([_, _, _, _], TClosure cid) =>
-        bindL (cb.cbLowerInlineIO userLoc lenv fullN args cid b0) $ \case
+        bindL (cb.cbLowerInlineIO userLoc lenv call args cid b0) $ \case
           Just res => ok (liftCallOut m res)
           Nothing  => dispatchRegular m False userLoc expTy
       _ => dispatchRegular m True userLoc expTy
-    Just (FnHook hook) => lowerHookAtDest m cb userLoc hook fullN args lenv expTy b0
+    Just (FnHook _) => lowerHookAtDest m cb userLoc call args lenv expTy b0
     Just (FnDecEq dk) =>
       bindL (tryLowerNatDecEq cb userLoc dk fullN args lenv expTy b0) $ \case
         Just r  => ok (liftCallOut m r)
@@ -1047,37 +1071,37 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
     dispatchRegular : (dm : CallDest) -> Bool -> FC -> Ty -> Core (Either FrontErr (CallOut dm))
     dispatchRegular dm tryInlineIO fc targetTy = do
       site <- get LSt
-      Just binding <- resolveBinding site.world fullN
-        | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN) "ensure symbol is defined and imported")
-      let Right (gdef ** decl) = binding
-        | Left (_ ** op) => lowerPrimAppMode dm cb fc fullN op args lenv targetTy b0
-      case gdef.definition of
-        ForeignDef _ cs => map (liftCallOut dm) <$> lowerForeign cb fc fullN cs gdef.type args lenv targetTy b0
-        ExternDef _     => map (liftCallOut dm) <$> lowerRust cb fc gdef args lenv targetTy b0
+      let fullN = declarationName call.origin
+      case call.callee.definition of
+        ForeignDef _ _ => map (liftCallOut dm) <$> lowerForeign cb fc call args lenv targetTy b0
+        ExternDef _    => map (liftCallOut dm) <$> lowerForeign cb fc call args lenv targetTy b0
         PMDef _ pmArgs _ =>
           let ar = length pmArgs
+              lowerOp : OperandLowering call.checked site.activeFn.owner lenv targetTy dm
+              lowerOp x start = bindL (lowerAtDest dm cb fc lenv x targetTy start) $ \out =>
+                pure (observeLowered dm (fcToLoc fc) (LKCall fullN) start out)
               lowerSat : List (Term vars) -> List (Term vars) -> Core (Either FrontErr (CallOut dm))
               lowerSat actuals extra = do
-                Right Nothing <- tryCarrierIdentityCall gdef decl actuals
+                Right Nothing <- tryCarrierIdentityCall call.callee call.origin actuals
                   | Left rej => failE (refuseSequenceRep fc rej)
                   | Right (Just law) => case extra of
-                      [] => lowerCrossing dm actuals law site.activeFn.owner refFc lenv targetTy b0
+                      [] => bindL (lowerCrossing dm actuals law site.activeFn.owner refFc lenv targetTy b0 lowerOp) (\(Element out _) => ok out)
                       _ => failE (refuseSequenceRep fc (RejPartialFamily fullN (length args)))
-                Nothing <- passage fullN gdef
+                Nothing <- passage fullN call.callee
                   | Just path => lowerPassage dm cb fc fullN path actuals extra lenv targetTy b0
                 let ordinary : Core (Either FrontErr (CallOut dm))
                     ordinary =
-                      bindL (partitionCallArgs {target=toMaybe (isNil extra) gdef} fc ar gdef actuals lenv) $ \(ps, rt) =>
-                      let call : Core (Either FrontErr (CallOut dm))
-                          call = lowerMonoCall dm cb fc fullN gdef actuals extra ps rt lenv targetTy b0 in
-                      if isNil extra then call else case !(unfoldStaticBind fc gdef rt actuals extra lenv) of
-                        Just next => withInlineCallSite fc gdef (lowerAtDest dm cb fc lenv next targetTy b0)
-                        Nothing => call
-                bindL (lowerUnitAction dm cb fc fullN gdef args lenv targetTy b0) $ \case
+                      bindL (partitionCallArgs {target=toMaybe (isNil extra) call.callee} fc ar call.callee actuals lenv) $ \(ps, rt) =>
+                      let callOut : Core (Either FrontErr (CallOut dm))
+                          callOut = lowerMonoCall dm cb fc call actuals extra ps rt lenv targetTy b0 in
+                      if isNil extra then callOut else case !(unfoldStaticBind fc call.callee rt actuals extra lenv) of
+                        Just next => withInlineCallSite fc call.callee (lowerAtDest dm cb fc lenv next targetTy b0)
+                        Nothing => callOut
+                bindL (lowerUnitAction dm cb fc fullN call.callee args lenv targetTy b0) $ \case
                   Just out => ok out
                   Nothing => case (extra, targetTy) of
                     ([], TClosure cid) =>
-                      bindL (if tryInlineIO then cb.cbLowerInlineIO fc lenv fullN actuals cid b0 else ok Nothing) $ \case
+                      bindL (if tryInlineIO then cb.cbLowerInlineIO fc lenv call actuals cid b0 else ok Nothing) $ \case
                         Just res => ok (liftCallOut dm res)
                         Nothing => case !(formedClosure targetTy lenv (foldl (App fc) (Ref fc Func fullN) actuals)) of
                           Just value => lowerAtDest dm cb fc LNil value targetTy b0
@@ -1094,5 +1118,10 @@ public export
 lowerFuncApp : LowerCallbacks -> FC -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
                FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
-  fullN <- toFullNames fnName
-  lowerResolvedFuncApp DestExpr cb callFc refFc fullN (classifyKnownFn fullN) args lenv expTy b0
+  st <- get LSt; fullN <- toFullNames fnName
+  let fc = if refFc == EmptyFC then callFc else refFc
+  Just binding <- resolveCall st fullN
+    | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN) "ensure symbol is defined and imported")
+  case binding of
+    Left (_ ** op) => lowerPrimAppMode DestExpr cb fc fullN op args lenv expTy b0
+    Right call     => lowerResolvedFuncApp DestExpr cb callFc refFc call args lenv expTy b0

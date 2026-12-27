@@ -54,6 +54,7 @@ import UOp.Arena
 import UOp.Emit.Driver
 import UOp.Module
 import UOp.Op
+import UOp.Rust
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -127,17 +128,50 @@ describeGrowth nm steps env args slot (prev, oldSize) (next, newSize) = do
 
 -- Recursive calls can use the reserved signature. The entry must finish
 -- its own body and keeps it out of the replaceable dispatcher table.
-data Specialization : Type -> Type where
-  Signature : Specialization FnInfo
-  RootBody : Specialization BuiltBody
+data Bds : Type where
+
+data Specialization : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
+                      (0 owner : Declaration world gd) -> (0 execIO : Bool) -> Type -> Type where
+  Signature : Specialization owner execIO FnInfo
+  RootBody  : Specialization owner execIO (Subset BuiltBody (Specialized owner execIO))
+
+export
+issueProviders : {auto c : Ref Ctxt Defs} ->
+                 (inputs : BuildInputs) -> (world : CheckedWorld) ->
+                 Core (Either FrontErr (Providers KnownFn world inputs.leaves))
+issueProviders inputs world = do
+  defs <- get Ctxt
+  let userMods = worldRoot world :: mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
+      hooks = foldlNames (\acc, n, _ => maybe acc (\k => (n, k, hookPolicy k) :: acc) (classifyKnownFn n)) [] defs.gamma.resolvedAs
+      rustLeaves = concatMap (.leaves) (maybe [] (.providers) inputs.bindings)
+  sealProviders world inputs.leaves rustLeaves userMods hooks
+
+findBody : (ws : List BuiltBody) -> (info : FnInfo) -> Maybe (Any (\w => bodyInfo w = info) ws)
+findBody [] _ = Nothing
+findBody (w :: ws) info = case decEqFnInfo (bodyInfo w) info of
+  Yes eq => Just (Here eq)
+  No _   => There <$> findBody ws info
+
+findAttached : (ws : List BuiltBody) -> (plan : Adapters image) -> Maybe (attached ws plan)
+findAttached _ RunAction = Just ()
+findAttached ws (Operations _ more) = go more
+  where
+    go : (ops : List (FnInfo, List ClosHandle, Ty)) -> Maybe (All (\op => Any (\w => bodyInfo w = fst op) ws) ops)
+    go [] = Just []
+    go ((info, _, _) :: rest) = [| findBody ws info :: go rest |]
+
+unzipAll : {0 p : a -> Type} -> (xs : List (Subset a p)) -> Subset (List a) (All p)
+unzipAll [] = Element [] []
+unzipAll (Element x px :: rest) = let Element ys pys = unzipAll rest in Element (x :: ys) (px :: pys)
 
 mutual
-  rwHooks : Ref RW RewriteSession -> RewriteHooks
-  rwHooks rw = MkRewriteHooks
+  rwHooks : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
+            Ref RW RewriteSession -> RewriteHooks
+  rwHooks world bds rw = MkRewriteHooks
     (\fc, fn, erasedSArgs => do
       Just params <- expandErasedStaticArgs fn erasedSArgs
         | Nothing => ok Nothing
-      map Just <$> ensureFnMode rw False fc fn (Just params) LNil [])
+      map Just <$> ensureFnMode world bds rw False fc fn (Just params) LNil [])
     (\fc, cn, wantTy => case wantTy of
       TSum sid => do
         st <- get LSt
@@ -148,35 +182,40 @@ mutual
             Nothing => ok Nothing
       _ => ok Nothing)
 
-  cbs : Ref RW RewriteSession -> LowerCallbacks
+  cbs : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
+        Ref RW RewriteSession -> LowerCallbacks
   -- Partial applications evaluate their supplied arguments eagerly. Request
   -- the recursive callbacks only when a lowering operation actually runs.
-  cbs rw = MkCallbacks (\fc, f => specialize rw Signature f.callee f.origin False fc . Just)
-             (\fc, f => specialize rw Signature f.callee f.origin True fc . Just)
-             (\fc, env, tm, ty, b => lowerExpr (cbs rw) fc env tm ty b)
-             (\fc, env, tm, tgt, b => lowerTail (cbs rw) fc env tm tgt b)
-             (\fc, env, tm, ty, b => lowerExecIO (cbs rw) fc env tm ty b)
-             (\fc, env, fn, args, cid, b => lowerInlineIOValue (cbs rw) fc env fn args cid b)
-             (\fc, fn, callArgs, sArgs, lenv, rtUids, expTy, b =>
-                runSessionRewrite ExprPos rw (rwHooks rw) fc fn callArgs sArgs lenv rtUids expTy b)
-             (\fc, fn, callArgs, sArgs, lenv, rtUids, expTy, b =>
-                runSessionRewrite TailPos rw (rwHooks rw) fc fn callArgs sArgs lenv rtUids expTy b)
-             (\u, fn, callArgs, sArgs, lenv, rtUids, retTy, b =>
-                recordSessionCall rw u fn callArgs sArgs lenv rtUids retTy b)
-             (\u, cn, args, lenv, rtUids, retTy, b =>
-                recordSessionCon rw u cn args lenv rtUids retTy b)
-             (\u, c, ty, b => recordSessionConst rw u c ty b)
+  cbs world bds rw = MkCallbacks
+    (\fc, f => ensureFnMode world bds rw False fc (declarationName f.origin) . Just)
+    (\fc, f => ensureFnMode world bds rw True fc (declarationName f.origin) . Just)
+    (\fc, env, tm, ty, b => lowerExpr (cbs world bds rw) fc env tm ty b)
+    (\fc, env, tm, tgt, b => lowerTail (cbs world bds rw) fc env tm tgt b)
+    (\fc, env, tm, ty, b => lowerExecIO (cbs world bds rw) fc env tm ty b)
+    (\fc, env, fn, args, cid, b => lowerInlineIOValue (cbs world bds rw) fc env fn args cid b)
+    (\fc, fn, callArgs, sArgs, lenv, rtUids, expTy, b =>
+       runSessionRewrite ExprPos rw (rwHooks world bds rw) fc fn callArgs sArgs lenv rtUids expTy b)
+    (\fc, fn, callArgs, sArgs, lenv, rtUids, expTy, b =>
+       runSessionRewrite TailPos rw (rwHooks world bds rw) fc fn callArgs sArgs lenv rtUids expTy b)
+    (\u, fn, callArgs, sArgs, lenv, rtUids, retTy, b =>
+       recordSessionCall rw u fn callArgs sArgs lenv rtUids retTy b)
+    (\u, cn, args, lenv, rtUids, retTy, b =>
+       recordSessionCon rw u cn args lenv rtUids retTy b)
+    (\u, c, ty, b => recordSessionConst rw u c ty b)
 
-  ensureFnMode : {0 vs : Scope} -> Ref RW RewriteSession -> Bool -> FC -> Name -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
-  ensureFnMode rw execIO fc fullN params lenv args = do
-    Just (gdef ** owner) <- resolveDeclaration (!(get LSt)).world fullN
+  ensureFnMode : {0 vs : Scope} -> (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
+                 Ref RW RewriteSession -> Bool -> FC -> Name -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  ensureFnMode world bds rw execIO fc fullN params lenv args = do
+    Just (gdef ** owner) <- resolveDeclaration world fullN
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
                             "ensure all referenced definitions are imported")
-    specialize rw Signature gdef owner execIO fc params lenv args
+    specialize world bds rw execIO Signature gdef owner fc params lenv args
 
-  specialize : {0 vs : Scope} -> Ref RW RewriteSession -> Specialization result -> (gdef : GlobalDef) ->
-               Declaration world gdef -> Bool -> FC -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM result
-  specialize rw need gdef owner execIO fc params lenv args = do
+  specialize : {0 vs : Scope} -> (world : CheckedWorld) ->
+               Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
+               Ref RW RewriteSession -> (execIO : Bool) -> Specialization owner execIO result -> (gdef : GlobalDef) ->
+               (owner : Declaration world gdef) -> FC -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM result
+  specialize world bds rw execIO need gdef owner fc params lenv args = do
     let fullN = declarationName owner
         staticArgs = maybe [] (mapMaybe (stepKey . snd) . (.steps)) params
         inputs = map (\a => (a, operand a)) staticArgs
@@ -198,8 +237,11 @@ mutual
           msg <- describeGrowth fullN (maybe [] (.steps) params) lenv args slot prev next
           rejectSpec key (refuse RefPolymorphism (fromMaybe fc origin.diagFc) msg
                             "keep recursive type arguments stable and pass changing state as runtime data")
-        Right active => case gdef.definition of
-          PMDef _ original source =>
+        Right active => lowerDef active origin key curStack gdef.definition Refl
+    where
+      lowerDef : SpecStack -> CallOrigin -> SpecKey -> SpecStack -> (def : Def) -> (0 exactDef : gdef.definition = def) ->
+                 Core (Either FrontErr result)
+      lowerDef active origin key curStack (PMDef meta original source) exactDef =
             bindL (maybe (toFullNames gdef.type >>= \ty => entryClasses fc (length original) (begin ty)) (\p => map (map (, p.result)) (paramClasses fc p.steps)) params) $ \(ps, retTyTerm) =>
               bindL (projectBody fc original gdef.type source ps) $ \(pmArgs ** (fnTy, pClasses, body)) =>
               bindL (lowerTypeTerm fc retTyTerm) $ \rawRetTy =>
@@ -212,7 +254,7 @@ mutual
                        _ => ok (False, rawRetTy)) $ \(isIOFn, retTy) =>
               if execIO && not isIOFn then (case need of
                 RootBody => failE (ErrInternal (show fullN) Misfit)
-                Signature => specialize rw Signature gdef owner False fc params lenv args) else do
+                Signature => specialize world bds rw False Signature gdef owner fc params lenv args) else do
               let rtParams = runtimeParams pClasses
                   badFromEq = isFromEqEscape fullN
                               && case rtParams of ((t0, _) :: _) => not (isPrimEqTy t0); [] => False
@@ -236,7 +278,7 @@ mutual
                       bodyTgt = if isIOFn then TargetIOReturn retTy else TargetReturn retTy
                   res <- bindL (bindPmArgs bodyFc pmArgs pClasses paramUids) $ \env =>
                     walkProjected body (\leaf, tree =>
-                      lowerTree (cbs rw) bodyFc leaf env tree bodyTgt b0)
+                      lowerTree (cbs world bds rw) bodyFc leaf env tree bodyTgt b0)
                   st2 <- get LSt
                   put LSt ({ specStack := curStack, activeFn := saved } st2)
                   case res of
@@ -246,9 +288,9 @@ mutual
                           " parameters=" ++ show pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
                       rejectSpec key err
                     Right term => do
-                      case finishRootE term of
+                      case finishRootProofE term of
                         Left err => rejectSpec key err
-                        Right fg  => do
+                        Right (Element fg sealed) => do
                           st3 <- get LSt
                           let keep = st3.actionFlows
                               add = \step => SortedMap.insert info.fnId step keep
@@ -256,31 +298,40 @@ mutual
                                      Nothing => pure keep
                                      Just RunThen => pure (if !(sequenceInputs gdef.type ps) then add RunThen else keep)
                                      Just step => pure (add step)
-                          let done = { instances $= putSpec key (SpecResolved info), actionFlows := flows }
+                          update LSt { instances $= putSpec key (SpecResolved info), actionFlows := flows }
                           case need of
-                            Signature => do update LSt (installBody fg . done); ok info
-                            RootBody => do update LSt done; ok fg
-          ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
+                            Signature => do
+                              let 0 proofSpec : Specialized owner isIOFn fg = Projected exactDef isIOFn sealed
+                              update Bds (SortedMap.insert (bodyGraph fg).fnId (Element fg (Worker proofSpec)))
+                              ok info
+                            RootBody => case decEq isIOFn execIO of
+                              Yes sameMode =>
+                                let 0 proofSpec : Specialized owner execIO fg =
+                                      replace {p = \m => Specialized owner m fg} sameMode (Projected exactDef isIOFn sealed)
+                                in ok (Element fg proofSpec)
+                              No _ => rejectSpec key (ErrInternal (show fullN) Misfit)
+      lowerDef _ _ key _ (ForeignDef _ _) _ = rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
-          ExternDef _    => rejectSpec key (refuse RefForeign fc ("extern declaration " ++ show fullN ++ " is forbidden")
+      lowerDef _ _ key _ (ExternDef _) _ = rejectSpec key (refuse RefForeign fc ("extern declaration " ++ show fullN ++ " is forbidden")
                               "external host declarations are not supported")
-          Hole {}        => rejectSpec key (refuse RefElaboration fc ("unsolved hole " ++ show fullN)
+      lowerDef _ _ key _ (Hole {}) _ = rejectSpec key (refuse RefElaboration fc ("unsolved hole " ++ show fullN)
                               "fill all program holes before compilation")
-          _              => rejectSpec key (refuse RefUnsupported fc ("cannot compile non-function definition " ++ show fullN)
+      lowerDef _ _ key _ _ _ = rejectSpec key (refuse RefUnsupported fc ("cannot compile non-function definition " ++ show fullN)
                               "ensure called definitions have executable pattern-matching bodies")
 
-  lowerPolySite : Ref RW RewriteSession -> ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
-  lowerPolySite rw key site mems = do
+  lowerPolySite : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
+                  Ref RW RewriteSession -> ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
+  lowerPolySite world bds rw key site mems = do
     let info = site.function
     let (polyUid :: rtUids, b0) = initFnBuilder info
       | _ => failE (ErrInternal info.mangledName Misfit)
     Right (tagUid, b1) <- pure (emitTag (fcToLoc site.paFc) polyUid b0) | Left err => failE err
     st0 <- get LSt
-    put LSt ({ polySites $= insert key ({ paDoneCnt := length mems } site) } st0)
+    put LSt ({ polySites $= insert key ({ paDischarged := length mems, paBuilt := True } site) } st0)
     bindL (buildArms polyUid rtUids mems b1) $ \(arms, b2) =>
       bindL (finishSubRegionM (CrashAt CrashPremiseFalse (fcToLoc site.paFc), enterArm b2)) $ \(defArm, b3) =>
-      bindL (finishRootM (BranchOn tagUid arms defArm, b3)) $ \fg => do
-        update LSt (installBody fg)
+      bindL (finishRootProofM (BranchOn tagUid arms defArm, b3)) $ \(Element fg sealed) => do
+        installSupportBody fg (PolyDispatch site.paPolySid sealed)
         ok ()
     where
       buildArms : UOpId -> List UOpId -> List PolyMember -> FnBuilder ->
@@ -292,33 +343,43 @@ mutual
           let target = TargetReturn site.function.retTy
               invoke = case (site.paArgument, rtUids) of
                 (Left arg, []) =>
-                  lowerTail (cbs rw) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) target ba1
+                  lowerTail (cbs world bds rw) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) target ba1
                 (Right ty, [u]) =>
                   let nm = MN (known Kx) 0
                       env = LCons {x = nm} (VRuntime u ty) capEnv
-                  in lowerTail (cbs rw) m.pmFc env (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) target ba1
+                  in lowerTail (cbs world bds rw) m.pmFc env (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) target ba1
                 _ => failE (refuse RefType m.pmFc "polymorphic call does not match its specialized signature"
                               "supply one operand for a runtime parameter")
           in bindL invoke $ \term =>
             bindL (finishSubRegionM term) $ \(armR, ba3) =>
             bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
 
-  lowerPendingPolySites : Ref RW RewriteSession -> LowerM ()
-  lowerPendingPolySites rw = do
+  lowerPendingPolySites : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
+                          Ref RW RewriteSession -> LowerM ()
+  lowerPendingPolySites world bds rw = do
     st <- get LSt
-    let pending = filter (\(k, s) =>
-          let cnt = length (fromMaybe [] (lookup (cast s.paPolySid) st.polyMems))
-          in s.paDoneCnt /= cnt || isNothing (lookup s.function.fnId st.bodies)) (SortedMap.toList st.polySites)
-    case pending of
-      [] => ok ()
-      ((k, s) :: _) =>
-        let mems = fromMaybe [] (lookup (cast s.paPolySid) st.polyMems) in
-        bindL (lowerPolySite rw k s mems) $ \() => lowerPendingPolySites rw
+    case popPolyKey (st.pendingPolyQueue, st.pendingPolySet) of
+      Nothing => ok ()
+      Just (key, (q', s')) => do
+        put LSt ({ pendingPolyQueue := q', pendingPolySet := s', polyVisits $= S } st)
+        recorded <- get Bds
+        case SortedMap.lookup key st.polySites of
+          Nothing => lowerPendingPolySites world bds rw
+          Just site =>
+            let (cnt, mems) = polyMemberList site.paPolySid st.polyMems
+            in if site.paDischarged == cnt && site.paBuilt && isJust (lookup site.function.fnId recorded)
+                 then lowerPendingPolySites world bds rw
+                 else do
+                   update LSt { polySites $= insert key ({ paDischarged := cnt, paBuilt := True } site) }
+                   bindL (lowerPolySite world bds rw key site mems) $ \() =>
+                     lowerPendingPolySites world bds rw
 
 ||| Only executable programs acquire the zero-argument IO wrapper. A library
 ||| keeps the concrete parameters and return of its checked operation.
 public export
-data Entry = Program | Library Contract
+data Entry : (0 w : CheckedWorld) -> Type where
+  Program : Entry w
+  Library : Contract w -> Entry w
 
 -- A suspended memo owns its environment until it owns its result.
 -- Both states are possible at a store, even when the result is scalar.
@@ -344,7 +405,7 @@ leafResult TBuffer = True
 leafResult t = not (isManagedTy t)
 
 ||| Reject any reference cycle crossing a mutable cell (`IORef` / `IOArray`).
-checkMutableCycles : Entry -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
+checkMutableCycles : {0 w : CheckedWorld} -> Entry w -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
 checkMutableCycles entry fc sumInfos fns = do
   let origin = case entry of Program => Just SortedMap.empty; Library {} => Nothing
   caps <- foldlM collectFn (MkCaptures empty origin) fns
@@ -460,19 +521,24 @@ resultGroups fc (TClosure cid) =
   bindL (resultGroups fc h.retTy) $ \(rest, ret) => ok (h :: rest, ret)
 resultGroups _ ty = ok ([], ty)
 
-entryImage : Entry -> ImageKind
+entryImage : {0 w : CheckedWorld} -> Entry w -> ImageKind
 entryImage Program = ProgramImage
 entryImage (Library api) = LibraryImage (renderContract Release api)
 
-adapters : Ref RW RewriteSession -> FC -> (entry : Entry) -> BuiltBody -> LowerM (Adapters (entryImage entry))
-adapters _ _ Program _ = ok RunAction
-adapters rw fc (Library api) worker =
-  bindL (resultGroups fc (bodyInfo worker).retTy) $ \first => map (map (Operations first)) (more (map fst (tail (roots api))))
+adapters : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
+           Ref RW RewriteSession -> FC -> (entry : Entry world) -> BuiltBody -> LowerM (Adapters (entryImage entry))
+adapters _ _ _ _ Program _ = ok RunAction
+adapters world bds rw fc (Library api) worker =
+  bindL (resultGroups fc (bodyInfo worker).retTy) $ \first =>
+    map (map (Operations first)) (more (tail (forget (rootDecls api))))
   where
-    more : List Name -> LowerM (List (FnInfo, List ClosHandle, Ty))
+    more : List (o : Operation world ** Declaration world (opDef o)) ->
+           LowerM (List (FnInfo, List ClosHandle, Ty))
     more [] = ok []
-    more (name :: rest) = bindL (ensureFnMode rw False fc name Nothing LNil []) $ \info =>
-      bindL (resultGroups fc info.retTy) $ \args => map (map ((info, args) ::)) (more rest)
+    more ((op ** owner) :: rest) =
+      bindL (specialize world bds rw False Signature (opDef op) owner fc Nothing LNil []) $ \info =>
+      bindL (resultGroups fc info.retTy) $ \args =>
+        map (map ((info, args) ::)) (more rest)
 
 wrapped : (r : Either FrontErr a) -> Either FrontErr (Subset a (\out => r = Right out))
 wrapped (Left err) = Left err
@@ -480,79 +546,65 @@ wrapped (Right out) = Right (Element out Refl)
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              (inputs : BuildInputs) -> Entry -> (world : CheckedWorld) -> String ->
+              (inputs : BuildInputs) -> (world : CheckedWorld) ->
+              (entry : Entry world) -> String ->
               Providers KnownFn world inputs.leaves -> Core (Either FrontErr (Translation inputs world))
-lowerModule inputs entry world path providers = do
+lowerModule inputs world entry path providers = do
   let mainMod = worldRoot world
       doTrace = inputs.options.traceLower
       intent = execution inputs
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrInternal (show mainMod) (NoSpace 8))
-  mainName <- case entry of
-    Library api => pure (fst (head (roots api)))
-    Program => pure (NS (miAsNamespace mainMod) (UN (Basic !(intern "main"))))
-  foundMain <- resolveDeclaration world mainName
-  case foundMain of
+  resolved <- case entry of
+    Library api =>
+      let (firstOp ** firstOwner) ::: _ = rootDecls api
+      in pure (Just (opDef firstOp ** firstOwner))
+    Program => do
+      mainName <- pure (NS (miAsNamespace mainMod) (UN (Basic !(intern "main"))))
+      resolveDeclaration world mainName
+  case resolved of
     Nothing => failE (refuse RefUnsupported EmptyFC ("no entry point `main` found in module " ++ show mainMod)
                         "define `main : IO ()` in the main module")
     Just (mainDef ** owner) => do
       Yes localRoot <- pure (decEq (producerModule owner == mainMod) True)
         | No _ => failE (refuse RefUnsupported mainDef.location "entry belongs to a dependency" "define it in the root module")
       Right () <- auditSource mainMod mainDef | Left err => failE err
-      Right () <- (case entry of Library {} => ok (); Program => auditMain mainMod mainName mainDef)
+      Right () <- (case entry of Library {} => ok (); Program => auditMain mainMod (declarationName owner) mainDef)
         | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
           image = entryImage entry
-      ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace inputs.leaves providers)
+      bds <- newRef Bds (the (SortedMap FnId (Subset BuiltBody (Accounted world))) SortedMap.empty)
+      let addSupport : (b : BuiltBody) -> (0 acc : Accounted world b) -> Core ()
+          addSupport body acc = update Bds (SortedMap.insert (bodyGraph body).fnId (Element body acc))
+      ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace inputs.leaves providers addSupport)
       Right rwRules <- resolveAndAdmitRules intent.rules
         | Left rej => failE (refuse RefUnsupported mainDef.location
                                ("checked rewrite rule rejected: " ++ show rej)
                                "fix or remove the invalid --rewrite-rule declaration")
       rw <- newRef RW (initRewriteSession (if intent.improve then rwRules else emptyRuleSet))
-      bindL (specialize rw RootBody mainDef owner (executes image) mainDef.location Nothing LNil []) $ \worker =>
-        bindL (adapters rw mainDef.location entry worker) $ \plan =>
-        bindL (lowerPendingPolySites rw) $ \() => do
+      bindL (specialize world bds rw (executes image) RootBody mainDef owner mainDef.location Nothing LNil []) $ \(Element worker source) =>
+        bindL (adapters world bds rw mainDef.location entry worker) $ \plan =>
+        bindL (lowerPendingPolySites world bds rw) $ \() => do
           Right () <- auditAfterLower mainMod mainDef | Left err => failE err
           stFin <- get LSt
+          recorded <- get Bds
+          let Element support workers = unzipAll (values recorded)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stFin.nextFn.size ++ " fns, " ++ show stFin.nextSum ++ " sums"))
           Right (Element (wrappers, end) made) <- pure (wrapped (wrap mainDef.location worker plan stFin.nextFn))
             | Left err => failE err
           Just signatures <- pure (closureSignatures stFin.closTable)
             | Nothing => failE (ErrInternal (bodyGraph (head wrappers)).fnName Misfit)
+          Just targets <- pure (findAttached (worker :: support) plan)
+            | Nothing => failE (ErrInternal path Misfit)
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              support = values stFin.bodies
               bodies = worker :: (support ++ forget wrappers)
               allFns = assembled bodies
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => pure (finishSource owner localRoot image worker support plan stFin.nextFn wrappers bodies
-                                (MkUIRModule (map (\w => (bodyGraph w).fnId) wrappers) end allSums signatures allFns) made Refl Refl Refl)
-  where
-    finishSource : {0 gd : GlobalDef} -> (0 owner : Declaration world gd) ->
-                   (0 localRoot : (producerModule owner == worldRoot world) = True) ->
-                   (image : ImageKind) -> (0 worker : BuiltBody) -> (0 support : List BuiltBody) ->
-                   (0 plan : Adapters image) -> (0 start : Bound Functions) -> (0 wrappers : List1 BuiltBody) ->
-                   (bodies : List BuiltBody) -> (raw : UIRModule) ->
-                   (0 made : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
-                   (0 selected : raw.roots = map (\w => (bodyGraph w).fnId) wrappers) ->
-                   (0 listed : bodies = worker :: (support ++ forget wrappers)) -> (0 exact : raw.fns = assembled bodies) ->
-                   (0 source : Specialized owner (executes image) worker) ->
-                   (0 workers : All (Accounted world) support) ->
-                   (0 targets : attached (worker :: support) plan) -> Either FrontErr (Translation inputs world)
-    finishSource owner localRoot image worker support plan start wrappers bodies raw made selected listed exact
-                 source workers targets with (numbered raw) proof numbering
-      _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
-      _ | Right (m, place) with (checkLinked PhPreDefunc inputs.leaves m)
-        _ | Left err = Left (ErrInternal path (Unadmitted (ErrAdmitVerify err)))
-        _ | Right linked with (distinctLabels m.fns) proof labels
-          _ | Left err = Left (ErrInternal path (Unadmitted err))
-          _ | Right () with (imageEntry image m.entry id (find (\f => f.fnId == m.entry) m.fns)) proof opened
-            _ | Left err = Left (ErrInternal path (Unadmitted err))
-            _ | Right root with (placements place bodies) proof sites
-              _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
-              _ | Right uses = Right (Element (Translated {world} (execution inputs) image path (MkVerifiedModule m linked)
-                    (Interpreted (producerKeys world) uses)
-                    (Issued owner localRoot Refl worker source support (Worker source :: workers) plan targets start wrappers raw made
-                            selected bodies listed exact place numbering labels root opened sites)) (Refl, Refl))
+            Right () =>
+              let raw = MkUIRModule (map (\w => (bodyGraph w).fnId) wrappers) end allSums signatures allFns
+              in pure (admitTranslation inputs.leaves world intent image path owner localRoot
+                                        worker source support (Worker source :: workers) plan targets
+                                        stFin.nextFn wrappers bodies raw made Refl Refl Refl)

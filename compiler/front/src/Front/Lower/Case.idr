@@ -644,7 +644,7 @@ mutual
         scrutTyAct = do st0 <- leafTerm leaf scrutTyLeaf; pure (replace {p = Term} (appendNilRightNeutral vars) st0)
     in case lookupLocal idx lenv p of
       VStatic sTm => do
-        val <- evaluateIn id Env.empty sTm
+        val <- evaluateIn ReturnsEvery Env.empty sTm
         -- An unevaluated head proves no mismatch with a constructor. A type
         -- that waits on what a run does not know has the sole arm the rest of
         -- the match leaves it; one that holds no such part (`holdsUnknown`)
@@ -677,7 +677,7 @@ mutual
                     -- Check its domain, never normalise a payload to guess.
                     LNil <- pure bEnv | _ => runtime
                     TType {} <- normaliseHead domain | _ => runtime
-                    ty <- evaluateIn id Env.empty bTm
+                    ty <- evaluateIn ReturnsEvery Env.empty bTm
                     inFunction consumer (lowerStaticCase cb fc leaf lenv ty alts tgt bx)
                   bindCapLet : {0 x : Name} -> RigCount -> Term bvars -> Term bvars -> Term (x :: bvars) -> Core (Either FrontErr RegionEnd)
                   bindCapLet rig val ty sc =

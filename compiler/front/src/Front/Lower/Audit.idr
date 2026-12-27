@@ -7,6 +7,7 @@ import Core.Binary
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
+import Core.Env
 import Core.FC
 import Core.Name
 import Core.Name.Ident
@@ -174,10 +175,14 @@ export
 isProofTermTrusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> Core Bool
 isProofTermTrusted tm = maybe (pure False) (checkAll . keys) (mentions ProofArgument tm)
   where
-    -- Generated functions can still be unchecked. One that is not found to
-    -- end leaves the runtime check in place.
+    -- Generated functions can still be unchecked. Preserve existing
+    -- `CheckedWorld` file bindings by only invoking `checkTotal` when
+    -- termination is still `Unchecked` (since `checkTotal` mutates `Context`).
     checked : Name -> GlobalDef -> Core Bool
-    checked fullN gd = (\case IsTerminating => True; _ => False) <$> checkTotal gd.location fullN
+    checked fullN gd = case gd.totality.isTerminating of
+      IsTerminating => pure True
+      Unchecked     => (\case IsTerminating => True; _ => False) <$> checkTotal gd.location fullN
+      _             => pure False
 
     trustedDef : Source -> Name -> GlobalDef -> Core Bool
     trustedDef src fullN gd =
@@ -189,7 +194,7 @@ isProofTermTrusted tm = maybe (pure False) (checkAll . keys) (mentions ProofArgu
         DCon {} => pure (isTrustedTotal gd)
         Builtin BelieveMe => pure False
         Builtin Crash => pure False
-        Builtin _ => pure (case src of Signature => True; ProofArgument => isTrustedTotal gd)
+        Builtin _ => pure (isTrustedTotal gd)
         _ => pure False
 
     -- A visit breaks cycles locally. Publish it only after every remaining
@@ -202,7 +207,7 @@ isProofTermTrusted tm = maybe (pure False) (checkAll . keys) (mentions ProofArgu
       case (src, lookup fullN seen) of
         (_, Just BodyTrusted) => walk src ns later seen
         (Signature, Just SignatureTrusted) => walk src ns later seen
-        (ProofArgument, Just BodyRejected) => pure False
+        (_, Just BodyRejected) => pure False
         _ => do
           Just gd <- lookupCtxtExact fullN (!(get Ctxt)).gamma | Nothing => pure False
           let deps = refersTo gd
@@ -287,7 +292,7 @@ passage name gd = cachedNameMap (.passages) (\f, s => { passages $= f } s) name 
   PMDef _ args body <- pure gd.definition | _ => pure Nothing
   let ordinary : Core (Maybe Passage)
       ordinary = pure (toMaybe (requiresPassage name) UnverifiedTransfer)
-  Just (i, path) <- pure (candidate args gd.type) | Nothing => ordinary
+  Just (i, path) <- pure (candidate args !(unfoldPiSpine Env.empty gd.type >>= toFullNames)) | Nothing => ordinary
   Just p <- walkTree body (\leaf => projection leaf path 0 i) | Nothing => ordinary
   pure (Just p)
 

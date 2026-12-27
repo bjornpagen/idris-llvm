@@ -179,7 +179,8 @@ verifyListCarrier : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -
                     Name -> Core (Either RepReject CarrierInfo)
 verifyListCarrier fam = do
   let bad : Either RepReject CarrierInfo = Left (RejMissingCarrier fam)
-  Just (tdef ** _) <- resolveDeclaration (!(get LSt)).world listN | Nothing => pure bad
+  st <- get LSt
+  Just (tdef ** _) <- resolveDeclaration st.world listN | Nothing => pure bad
   TCon 1 _ _ fl [] (Just [c0, c1]) _ <- pure tdef.definition | _ => pure bad
   False <- pure fl.external | True => pure bad
   Just (DeclaredCtor full0 0 1 _ (Bind _ _ (Pi _ q _ dom) end) _) <- constructorDecl c0 | _ => pure bad
@@ -197,13 +198,15 @@ isMotiveType reqErasedK fam depth aPos (Bind _ _ (Pi _ rigK _ domK) (Bind _ _ (P
   (not reqErasedK || isErased rigK) && isNatTy domK && isFamilyApp fam (S depth) aPos depth domX && isTypeTerm ret
 isMotiveType _ _ _ _ _ = False
 
--- A method or result must instantiate the motive. Merely accepting a
--- predicate claims nothing. Count private and malformed claims before validation.
-methods : {auto c : Ref Ctxt Defs} -> CheckedWorld -> Namespace -> Name -> Core (List (Name, GlobalDef, ClosedTerm, ModuleIdent))
-methods world ns f = do
+-- A method or result must return an instantiation of the motive. Merely
+-- accepting a predicate as an input claims nothing. Only count definitions
+-- owned by the family's own producer module.
+methods : {auto c : Ref Ctxt Defs} -> CheckedWorld -> ModuleIdent -> Namespace -> Name -> Core (List (Name, GlobalDef, ClosedTerm, ModuleIdent))
+methods world ownerMod ns f = do
   defs <- get Ctxt
   flip mapMaybeM (sortBy contentOrder (foldlNames own [] defs.gamma.resolvedAs)) $ \n => do
-    Just (gd ** owner) <- resolveDeclaration world n | Nothing => throw (UndefinedName EmptyFC n)
+    Just (Right (gd ** owner)) <- resolveBinding world n | _ => pure Nothing
+    let True = producerModule owner == ownerMod | False => pure Nothing
     (PMDef {}, OwnDefinition) <- pure (gd.definition, gd.belongsTo) | _ => pure Nothing
     ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
     pure (toMaybe (claims 0 [] ty) (n,gd,ty,producerModule owner))
@@ -212,13 +215,13 @@ methods world ns f = do
     own acc n@(NS owner (UN (Basic _))) _ = if owner == ns then n :: acc else acc
     own acc _ _ = acc
 
-    applied : {0 vs : Scope} -> Nat -> Nat -> Term vs -> Bool
-    applied d p (Bind _ _ (Pi _ _ _ t) sc) = applied d p t || applied (S d) p sc
-    applied d p t = isMotiveApp d p (const True) (const True) t
+    returnsMotive : {0 vs : Scope} -> Nat -> Nat -> Term vs -> Bool
+    returnsMotive d p (Bind _ _ (Pi {}) sc) = returnsMotive (S d) p sc
+    returnsMotive d p t = isMotiveApp d p (const True) (const True) t
 
     claims : {0 vs : Scope} -> Nat -> List Nat -> Term vs -> Bool
     claims d as (Bind _ _ (Pi _ _ _ t) sc) =
-      (any (\a => isMotiveType False f d a t) as && applied (S d) d sc) ||
+      (any (\a => isMotiveType False f d a t) as && returnsMotive (S d) d sc) ||
       claims (S d) (if isTypeTerm t then d :: as else as) sc
     claims _ _ _ = False
 
@@ -319,34 +322,49 @@ discoverSequenceRep : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState}
                       Name -> Core (Either RepReject (Maybe SequenceRep))
 discoverSequenceRep raw = do
   f <- toFullNames raw
-  NS ns (UN (Basic _)) <- pure f | _ => pure (Right Nothing)
-  fam <- family f
-  let Nothing = fam.kind | Just _ => pure (Right Nothing)
-  let world = (!(get LSt)).world
-  Just (gd ** owner) <- resolveDeclaration world f | Nothing => pure (Left (RejNotOwnerScoped f))
-  TCon 2 _ _ fl [] (Just [c0,c1]) _ <- pure gd.definition | _ => pure (Right Nothing)
-  Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret) <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-    | _ => pure (Right Nothing)
-  True <- pure (isTypeTerm domA && isNatTy domN && isTypeTerm ret && not fl.external) | False => pure (Right Nothing)
-  Just x <- constructorDecl c0 | _ => pure (Left (RejUntrustedFamily f))
-  Just y <- constructorDecl c1 | _ => pure (Left (RejUntrustedFamily f))
-  (DeclaredCtor z zt 1 _ ztp _, DeclaredCtor s st 4 er stp _) <- pure (if x.ctorArity == 1 then (x,y) else (y,x))
-    | _ => pure (Right Nothing)
-  True <- pure (emptyCase f ztp) | False => pure (Right Nothing)
-  Just step <- pure (stepCase f s er stp) | Nothing => pure (Right Nothing)
-  [(n,elim,sig,origin)] <- methods world ns f
-    | [] => pure (Right Nothing)
-    | ((n,_,_,_) :: (m,_,_,_) :: _) => pure (Left (RejAmbiguousRealization n m))
-  True <- pure (origin == producerModule owner) | False => pure (Left (RejNotOwnerScoped n))
-  True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
-  True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
-  Right shape <- pure step | Left err => pure (Left err)
-  Right e <- pure (classifyElimTelescope f z shape n sig) | Left err => pure (Left err)
-  Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
-  Right l <- verifyListCarrier f | Left err => pure (Left err)
-  True <- allM (isProofTermTrusted . Ref EmptyFC Func) [f,z,s,listN,l.carrierNil,l.carrierCons.ctorName,n]
-    | False => pure (Left (RejUntrustedFamily f))
-  pure (Right (Just (MkSequenceRep f (Realization (producerKey owner) n z shape l))))
+  st0 <- get LSt
+  case NameMap.lookup f st0.seqCache of
+    Just NoSeqRep       => pure (Right Nothing)
+    Just (HasSeqRep sp) => pure (Right (Just (MkSequenceRep f sp)))
+    Nothing => do
+      res <- discoverUncached f
+      case res of
+        Right Nothing => update LSt { seqCache $= NameMap.insert f NoSeqRep }
+        Right (Just (MkSequenceRep _ sp)) => update LSt { seqCache $= NameMap.insert f (HasSeqRep sp) }
+        Left _ => pure ()
+      pure res
+  where
+    discoverUncached : Name -> Core (Either RepReject (Maybe SequenceRep))
+    discoverUncached f = do
+      NS ns (UN (Basic _)) <- pure f | _ => pure (Right Nothing)
+      fam <- family f
+      let Nothing = fam.kind | Just _ => pure (Right Nothing)
+      st <- get LSt
+      let world = st.world
+      Just (gd ** owner) <- resolveDeclaration world f | Nothing => pure (Left (RejNotOwnerScoped f))
+      TCon 2 _ _ fl [] (Just [c0,c1]) _ <- pure gd.definition | _ => pure (Right Nothing)
+      Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret) <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+        | _ => pure (Right Nothing)
+      True <- pure (isTypeTerm domA && isNatTy domN && isTypeTerm ret && not fl.external) | False => pure (Right Nothing)
+      Just x <- constructorDecl c0 | _ => pure (Left (RejUntrustedFamily f))
+      Just y <- constructorDecl c1 | _ => pure (Left (RejUntrustedFamily f))
+      (DeclaredCtor z zt 1 _ ztp _, DeclaredCtor s st 4 er stp _) <- pure (if x.ctorArity == 1 then (x,y) else (y,x))
+        | _ => pure (Right Nothing)
+      True <- pure (emptyCase f ztp) | False => pure (Right Nothing)
+      Just step <- pure (stepCase f s er stp) | Nothing => pure (Right Nothing)
+      [(n,elim,sig,origin)] <- methods world (producerModule owner) ns f
+        | [] => pure (Right Nothing)
+        | ((n,_,_,_) :: (m,_,_,_) :: _) => pure (Left (RejAmbiguousRealization n m))
+      True <- pure (origin == producerModule owner) | False => pure (Left (RejNotOwnerScoped n))
+      True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
+      True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
+      Right shape <- pure step | Left err => pure (Left err)
+      Right e <- pure (classifyElimTelescope f z shape n sig) | Left err => pure (Left err)
+      Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
+      Right l <- verifyListCarrier f | Left err => pure (Left err)
+      True <- allM (isProofTermTrusted . Ref EmptyFC Func) [f,z,s,listN,l.carrierNil,l.carrierCons.ctorName,n]
+        | False => pure (Left (RejUntrustedFamily f))
+      pure (Right (Just (MkSequenceRep f (Realization (producerKey owner) n z shape l))))
 
 -- The outer sum and every nested element use the same saturation decision.
 export
@@ -382,7 +400,7 @@ canonicalizeSeqType normHead raw = do
 ||| owning family lowers to `List`. Refuses malformed contracted families.
 export
 data CtorProjection : (0 source : Name) -> Type where
-  Project : (0 rep : SequenceRep) -> Name -> Nat -> List Bool -> CtorProjection src
+  Project : {0 source : Name} -> (0 rep : SequenceRep) -> Name -> Nat -> List Bool -> CtorProjection source
 
 export
 lookupSequenceCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -434,7 +452,7 @@ tryCarrierIdentityCall gd decl args = do
     | False => pure (Left (RejUntrustedFamily fam))
   pure (Right (Just law))
   where
-    crossing : Nat -> Nat -> Maybe Nat -> Maybe Nat -> Term vs -> Maybe (Name, BoundaryDirection)
+    crossing : {0 ws : Scope} -> Nat -> Nat -> Maybe Nat -> Maybe Nat -> Term ws -> Maybe (Name, BoundaryDirection)
     crossing ar d a n (Bind _ _ (Pi _ rig _ dom) sc) =
       if isErased rig && isTypeTerm dom && isNothing a then crossing ar (S d) (Just d) n sc
       else if isErased rig && isNatTy dom && isNothing n then crossing ar (S d) a (Just d) sc

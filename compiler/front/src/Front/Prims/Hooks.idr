@@ -8,6 +8,7 @@ import Core.Name
 import Core.Name.Ident
 import Data.List
 import Data.String
+import Front.Builder
 import Front.Diag
 import Front.Prims.Types
 import UOp.Bits
@@ -20,7 +21,7 @@ import UOp.Types
 public export
 data BufHook
   = BufSize | BufNew | BufGet BufScalarKind | BufSet BufScalarKind
-  | BufCopy | BufSetString | BufGetString | BufFileIO BuiltinSym
+  | BufCopy | BufSetString | BufGetString | BufFileIO PlainSym
 
 public export
 bufHookArity : BufHook -> Nat
@@ -32,7 +33,7 @@ bufHookArity BufGetString  = 3; bufHookArity (BufFileIO _)= 4
 public export
 data StrNatHook
   = StrByteLen | StrFastConcat | StrFastPack | StrFastUnpack | StrIsPrefixOf | StrCharAt
-  | NatFromBig | NatToBig | NatPlus | NatMinus | NatMult | NatEq | NatCmp | NatLte | NatDivMod BuiltinSym
+  | NatFromBig | NatToBig | NatPlus | NatMinus | NatMult | NatEq | NatCmp | NatLte | NatDivMod PlainSym
 
 public export
 strNatArity : StrNatHook -> Nat
@@ -66,7 +67,7 @@ data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrIdx1D
 ||| Recognized runtime external primitives vs trust-gated and refused names.
 public export
 data ExternalHook
-  = HookDirectRt BuiltinSym | HookPureRt BuiltinSym | HookConstStr String
+  = HookDirectRt PlainSym | HookPureRt PlainSym | HookConstStr String
   | HookGetChar | HookExit | HookConstI64 Integer | HookConstIOI64 Integer | HookNoOpIO | HookDirEntryError
   | HookOsClockValid | HookOsClockPart ClockPart
   | HookNewArray | HookArrayGet | HookArraySet | HookArrayExchange | HookArraySwap
@@ -93,10 +94,10 @@ hk : ExternalHook -> Maybe KnownFn
 hk = Just . FnHook
 ctrl : KnownControl -> Maybe KnownFn
 ctrl = Just . FnControl
-rt : BuiltinSym -> Maybe KnownFn
-rt = hk . HookDirectRt
-pureRt : BuiltinSym -> Maybe KnownFn
-pureRt = hk . HookPureRt
+rt : (bs : BuiltinSym) -> {auto 0 nonService : isServiceSym bs = False} -> Maybe KnownFn
+rt bs {nonService} = hk (HookDirectRt (MkPlainSym bs nonService))
+pureRt : (bs : BuiltinSym) -> {auto 0 nonService : isServiceSym bs = False} -> Maybe KnownFn
+pureRt bs {nonService} = hk (HookPureRt (MkPlainSym bs nonService))
 
 bufScalarOf : String -> Maybe BufScalarKind
 bufScalarOf "Byte"   = Just BSByte;       bufScalarOf "Bits8"  = Just (BSBits W8)
@@ -128,7 +129,7 @@ classifySysFile "Process"     s = case s of
   _ => Nothing
 classifySysFile "Virtual"     s = case s of "prim__stdin" => hk (HookConstI64 0); "prim__stdout" => hk (HookConstI64 1); "prim__stderr" => hk (HookConstI64 2); _ => Nothing
 classifySysFile "Buffer"      s = case s of
-  "prim__readBufferData" => hk (HookBuf (BufFileIO SymIoReadBytes)); "prim__writeBufferData" => hk (HookBuf (BufFileIO SymIoWriteBytes)); _ => Nothing
+  "prim__readBufferData" => hk (HookBuf (BufFileIO (plainSym SymIoReadBytes))); "prim__writeBufferData" => hk (HookBuf (BufFileIO (plainSym SymIoWriteBytes))); _ => Nothing
 classifySysFile "ReadWrite"   s = case s of
   "prim__readLine"   => rt SymIoFileReadLine;  "prim__readChars" => rt SymIoFileReadChars
   "prim__readChar"   => rt SymIoFileReadChar;  "prim__writeLine" => rt SymIoFileWriteLine
@@ -196,8 +197,8 @@ classifyExact [b, a] leaf = case a.text of
   "Data" => case b.text of
     "String" => if leaf.text == "isPrefixOf" then hk (HookStrNat StrIsPrefixOf) else Nothing
     "Nat" => case leaf.text of
-      "lte" => hk (HookStrNat NatLte); "divNatNZ" => hk (HookStrNat (NatDivMod SymBigDiv))
-      "modNatNZ" => hk (HookStrNat (NatDivMod SymBigMod)); _ => Nothing
+      "lte" => hk (HookStrNat NatLte); "divNatNZ" => hk (HookStrNat (NatDivMod (plainSym SymBigDiv)))
+      "modNatNZ" => hk (HookStrNat (NatDivMod (plainSym SymBigMod))); _ => Nothing
     "Buffer" => classifyBufLeaf leaf.text
     "IORef"  => case leaf.text of
       "prim__newIORef" => hk HookNewIORef; "prim__readIORef" => hk HookReadIORef; "prim__writeIORef" => hk HookWriteIORef; _ => Nothing
@@ -255,6 +256,96 @@ refuseSysNs : List Ident -> Maybe KnownFn
 refuseSysNs ns =
   if hasNsPrefix2 "System" "Concurrency" ns then hk refuseThr
   else if hasNsPrefix2 "System" "Signal" ns then hk refuseSig else Nothing
+
+eqBufScalar : BufScalarKind -> BufScalarKind -> Bool
+eqBufScalar BSByte BSByte = True; eqBufScalar BSIntNative BSIntNative = True; eqBufScalar BSDouble BSDouble = True
+eqBufScalar (BSBits a) (BSBits b) = a == b; eqBufScalar (BSInt a) (BSInt b) = a == b
+eqBufScalar _ _ = False
+
+bufKey : BufHook -> (Nat, Maybe BufScalarKind, Maybe PlainSym)
+bufKey BufSize         = (0, Nothing, Nothing); bufKey BufNew          = (1, Nothing, Nothing)
+bufKey BufCopy         = (2, Nothing, Nothing); bufKey BufSetString    = (3, Nothing, Nothing)
+bufKey BufGetString    = (4, Nothing, Nothing); bufKey (BufGet a)      = (5, Just a, Nothing)
+bufKey (BufSet a)      = (6, Just a, Nothing);  bufKey (BufFileIO a)   = (7, Nothing, Just a)
+
+public export
+Eq BufHook where
+  a == b = let (ta, ka, sa) = bufKey a; (tb, kb, sb) = bufKey b in
+    ta == tb && sa == sb && case (ka, kb) of (Nothing, Nothing) => True; (Just x, Just y) => eqBufScalar x y; _ => False
+
+strNatTag : StrNatHook -> (Nat, Maybe PlainSym)
+strNatTag StrByteLen    = (0, Nothing); strNatTag StrFastConcat = (1, Nothing); strNatTag StrFastPack   = (2, Nothing)
+strNatTag StrFastUnpack = (3, Nothing); strNatTag StrIsPrefixOf = (4, Nothing); strNatTag StrCharAt     = (5, Nothing)
+strNatTag NatFromBig    = (6, Nothing); strNatTag NatToBig      = (7, Nothing); strNatTag NatPlus       = (8, Nothing)
+strNatTag NatMinus      = (9, Nothing); strNatTag NatMult       = (10, Nothing); strNatTag NatEq        = (11, Nothing)
+strNatTag NatCmp        = (12, Nothing); strNatTag NatLte       = (13, Nothing); strNatTag (NatDivMod a) = (14, Just a)
+
+public export
+Eq StrNatHook where
+  a == b = strNatTag a == strNatTag b
+
+finTag : FinHook -> (Nat, Nat)
+finTag FinToBig = (0, 0); finTag (FinWeaken a) = (1, a); finTag FinLast = (2, 0)
+finTag FinShift = (3, 0); finTag FinFromNat = (4, 0); finTag FinNatToFin = (5, 0); finTag FinStrengthen = (6, 0)
+
+public export
+Eq FinHook where
+  a == b = finTag a == finTag b
+
+public export
+Eq ClockPart where
+  ClockSecond == ClockSecond = True; ClockNanosecond == ClockNanosecond = True; _ == _ = False
+
+ctrlTag : KnownControl -> Nat
+ctrlTag CtrlAnd = 0; ctrlTag CtrlOr = 1; ctrlTag CtrlIfThenElse = 2; ctrlTag CtrlEither = 3; ctrlTag CtrlMaybe = 4
+ctrlTag CtrlFromPrim = 5; ctrlTag CtrlToPrim = 6; ctrlTag CtrlIOPure = 7; ctrlTag CtrlIOBind = 8; ctrlTag CtrlIOMap = 9
+
+public export
+Eq KnownControl where
+  a == b = ctrlTag a == ctrlTag b
+
+decEqTag : DecEqKind -> Nat
+decEqTag DecEqCore = 0; decEqTag DecEqStd = 1; decEqTag DecEqFin = 2; decEqTag FastArrIdx1D = 3
+
+public export
+Eq DecEqKind where
+  a == b = decEqTag a == decEqTag b
+
+public export
+Eq ExternalHook where
+  HookDirectRt a == HookDirectRt b = a == b; HookPureRt a == HookPureRt b = a == b
+  HookConstStr a == HookConstStr b = a == b; HookGetChar == HookGetChar = True
+  HookExit == HookExit = True; HookConstI64 a == HookConstI64 b = a == b
+  HookConstIOI64 a == HookConstIOI64 b = a == b; HookNoOpIO == HookNoOpIO = True
+  HookDirEntryError == HookDirEntryError = True; HookOsClockValid == HookOsClockValid = True
+  HookOsClockPart a == HookOsClockPart b = a == b; HookNewArray == HookNewArray = True
+  HookArrayGet == HookArrayGet = True; HookArraySet == HookArraySet = True
+  HookArrayExchange == HookArrayExchange = True; HookArraySwap == HookArraySwap = True
+  HookNewIORef == HookNewIORef = True; HookReadIORef == HookReadIORef = True
+  HookWriteIORef == HookWriteIORef = True; HookBuf a == HookBuf b = a == b
+  HookStrNat a == HookStrNat b = a == b; HookFin a == HookFin b = a == b
+  HookHandleNull == HookHandleNull = True; HookHandleNullTyped == HookHandleNullTyped = True
+  HookHandleIdentityTyped == HookHandleIdentityTyped = True
+  HookHandleGetString == HookHandleGetString = True; HookHandleFree == HookHandleFree = True
+  HookRefuse k1 p1 s1 g1 == HookRefuse k2 p2 s2 g2 =
+    refusalKindName k1 == refusalKindName k2 && p1 == p2 && s1 == s2 && g1 == g2
+  HookDeprecated a == HookDeprecated b = a == b; _ == _ = False
+
+public export
+Eq KnownFn where
+  FnControl a == FnControl b = a == b; FnDecEq a == FnDecEq b = a == b
+  FnHook a == FnHook b = a == b; FnCoercion == FnCoercion = True
+  FnAssertion == FnAssertion = True; FnUnsafePerformIO == FnUnsafePerformIO = True
+  _ == _ = False
+
+public export
+hookPolicy : KnownFn -> HookPolicy
+hookPolicy FnCoercion                   = RefusalHook
+hookPolicy FnAssertion                  = RefusalHook
+hookPolicy FnUnsafePerformIO            = RefusalHook
+hookPolicy (FnHook (HookRefuse {}))     = RefusalHook
+hookPolicy (FnHook (HookDeprecated {})) = RefusalHook
+hookPolicy _                            = TrustedStdlibHook
 
 ||| Parse any Idris `Name` ONCE at the boundary into a closed `KnownFn` without `show`.
 public export

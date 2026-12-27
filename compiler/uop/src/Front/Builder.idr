@@ -14,18 +14,28 @@ import Core.Context
 import Core.Core
 import Core.FC
 import Core.Name
+import Core.Name.Namespace
 import Core.Name.Scoped
 import Core.TT
+import Core.TT.Binder
+import Core.TT.Primitive
 import Core.TT.Stored
 import Core.TT.Term
+import Core.TT.Term.Subst
 import Core.TTC
+import Data.Buffer
 import Data.DPair
 import Data.List
+import Data.List1
 import Data.List.Elem
+import Data.List.Quantifiers
 import Data.Maybe
+import Data.String
+import Decidable.Equality
 import Front.Diag
 import Front.Lower.Env
 import public Front.Lower.Premise
+import Front.Prims.Types
 import Hash.KT128
 import Hash.KT128.Raw
 import Idris.Snapshot
@@ -56,6 +66,27 @@ Eq ClosBinder where
   ErasedBinder == ErasedBinder = True
   RuntimeBinder t m == RuntimeBinder u n = t == u && m == n
   _ == _ = False
+
+decEqOwnership : (m, n : OwnershipMode) -> Dec (m = n)
+decEqOwnership Owned Owned   = Yes Refl
+decEqOwnership Borrow Borrow = Yes Refl
+decEqOwnership Unique Unique = Yes Refl
+decEqOwnership Owned Borrow  = No (\Refl impossible)
+decEqOwnership Owned Unique  = No (\Refl impossible)
+decEqOwnership Borrow Owned  = No (\Refl impossible)
+decEqOwnership Borrow Unique = No (\Refl impossible)
+decEqOwnership Unique Owned  = No (\Refl impossible)
+decEqOwnership Unique Borrow = No (\Refl impossible)
+
+public export
+decEqClosBinder : (a, b : ClosBinder) -> Dec (a = b)
+decEqClosBinder ErasedBinder ErasedBinder = Yes Refl
+decEqClosBinder (RuntimeBinder t m) (RuntimeBinder u n) = case (decEqTy t u, decEqOwnership m n) of
+  (Yes Refl, Yes Refl) => Yes Refl
+  (No neq, _)          => No (\case Refl => neq Refl)
+  (_, No neq)          => No (\case Refl => neq Refl)
+decEqClosBinder ErasedBinder (RuntimeBinder {}) = No (\Refl impossible)
+decEqClosBinder (RuntimeBinder {}) ErasedBinder = No (\Refl impossible)
 
 Ord ClosBinder where
   compare ErasedBinder ErasedBinder = EQ
@@ -130,6 +161,34 @@ export
 lookupClosHandle : Nat -> ClosTable -> Maybe ClosHandle
 lookupClosHandle cid tbl = IntMap.lookup (cast cid) tbl.closSigs
 
+export
+lookupClosHandleExact : (cid : Nat) -> ClosTable -> Maybe (Subset ClosHandle (\h => h.closId = cid))
+lookupClosHandleExact cid tbl = case lookupClosHandle cid tbl of
+  Nothing => Nothing
+  Just h  => case decEq h.closId cid of
+    Yes eq => Just (Element h eq)
+    No _   => Nothing
+
+||| Proof-carrying `Either` boundary helper.
+public export
+checkE : (x : Either e a) -> Either e (Subset a (\v => x = Right v))
+checkE (Left err) = Left err
+checkE (Right v)  = Right (Element v Refl)
+
+||| Sealed IEEE-754 bit encoding witness for `Double` literals.
+||| Primitive trust boundary: host `Data.Buffer.{setDouble,getBits64}` defines
+||| the exact bit pattern for `+0.0`, `-0.0`, `+Inf`, `-Inf`, and `NaN`.
+export
+data DoubleBits : Double -> Bits64 -> Type where
+  MkDoubleBits : (0 d : Double) -> (0 bits : Bits64) -> DoubleBits d bits
+
+export
+encodeDoubleBits : HasIO io => Buffer -> (d : Double) -> io (Subset Bits64 (DoubleBits d))
+encodeDoubleBits buf d = do
+  setDouble buf 0 d
+  bits <- getBits64 buf 0
+  pure (Element bits (MkDoubleBits d bits))
+
 ||| Emit each registered family once, in ascending family ID order.
 export
 closureSignatures : ClosTable -> Maybe ClosEnv
@@ -163,6 +222,45 @@ record FnInfo where
   paramTys    : List (Ty, OwnershipMode)
   retTy       : Ty
 
+public export
+decEqParam : (a, b : (Ty, OwnershipMode)) -> Dec (a = b)
+decEqParam (t1, m1) (t2, m2) = case (decEqTy t1 t2, decEqOwnership m1 m2) of
+  (Yes Refl, Yes Refl) => Yes Refl
+  (No neq, _)          => No (\eq => neq (cong fst eq))
+  (_, No neq)          => No (\eq => neq (cong snd eq))
+
+public export
+decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
+decEqParams [] [] = Yes Refl
+decEqParams (x :: xs) (y :: ys) = case (decEqParam x y, decEqParams xs ys) of
+  (Yes Refl, Yes Refl) => Yes Refl
+  (No neq, _)          => No (\Refl => neq Refl)
+  (_, No neq)          => No (\Refl => neq Refl)
+decEqParams [] (_ :: _) = No (\Refl impossible)
+decEqParams (_ :: _) [] = No (\Refl impossible)
+
+public export
+decEqFnInfo : (a, b : FnInfo) -> Dec (a = b)
+decEqFnInfo (MkFnInfo i1 n1 p1 r1) (MkFnInfo i2 n2 p2 r2) =
+  case (decEq i1 i2, decEq n1 n2, decEqParams p1 p2, decEqTy r1 r2) of
+    (Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Yes Refl
+    (No neq, _, _, _) => No (\eq => neq (cong (.fnId) eq))
+    (_, No neq, _, _) => No (\eq => neq (cong (.mangledName) eq))
+    (_, _, No neq, _) => No (\eq => neq (cong (.paramTys) eq))
+    (_, _, _, No neq) => No (\eq => neq (cong (.retTy) eq))
+
+||| Sealed witness tying a reserved `FnInfo` to its exact checked declaration.
+export
+data CalledFn : (0 w : CheckedWorld) -> {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
+                (0 execIO : Bool) -> FnInfo -> Type where
+  MkCalledFn : CalledFn w decl execIO info
+
+export
+reserveDeclaredFn : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
+                    (0 decl : Declaration w gd) -> (execIO : Bool) -> (info : FnInfo) ->
+                    CalledFn w decl execIO info
+reserveDeclaredFn _ _ _ = MkCalledFn
+
 ||| Structural region nesting / terminator / apply-arity error returned instead
 ||| of silently corrupting the graph.
 public export
@@ -181,14 +279,14 @@ Show RegionError where
   show (ErrSignature name want got) = name ++ " expected " ++ show want ++ ", got " ++ show got
   show (ErrBinding msg) = msg
 
-data LocalDef = Input BlockArg | Defined UOpNode
+data LocalDef = Input RegionId BlockArg | Defined UOpNode
 
 bindingId : LocalDef -> UOpId
-bindingId (Input arg) = arg.argId
+bindingId (Input _ arg) = arg.argId
 bindingId (Defined nd) = nd.nodeId
 
 bindingTy : LocalDef -> Ty
-bindingTy (Input arg) = arg.argTy
+bindingTy (Input _ arg) = arg.argTy
 bindingTy (Defined nd) = nd.ty
 
 record OpenRegion where
@@ -359,9 +457,33 @@ application owner fc names env args = do
   Just bytes <- coreLift (slice image.buf 0 image.used) | Nothing => throw (InternalError "invalid application extent")
   coreLift (hashRawSlices [bytes])
 
+||| Distinguishes formal inputs (`Input` in `rgn.args`, not in `fg.nodes`),
+||| produced instructions (`nd` in `fg.nodes`), and tail-position exits (`rgn.term`).
+public export
+data OccurrenceKind
+  = OccFormal RegionId UOpId
+  | OccNode RegionId UOpId
+  | OccTailExit RegionId UOpId
+
+public export
+Eq OccurrenceKind where
+  OccFormal r1 u1 == OccFormal r2 u2 = r1 == r2 && u1 == u2
+  OccNode r1 u1 == OccNode r2 u2 = r1 == r2 && u1 == u2
+  OccTailExit r1 u1 == OccTailExit r2 u2 = r1 == r2 && u1 == u2
+  _ == _ = False
+
+public export
+validOccurrence : FnGraph -> OccurrenceKind -> Bool
+validOccurrence fg (OccFormal r u) =
+  any (\rgn => rgn.rgnId == r && any (\a => a.argId == u) rgn.args) fg.regions
+validOccurrence fg (OccNode r u) =
+  any (\nd => nd.nodeId == u && nd.home == r) fg.nodes
+validOccurrence fg (OccTailExit r u) =
+  any (\rgn => rgn.rgnId == r && rgn.term == u) fg.regions && any (\nd => nd.nodeId == u) fg.nodes
+
 data CarrierUse : Type where
   Elided : RegionId -> (depth : Nat) -> Loc -> (producer,family,substitution : Digest) ->
-           ConsOrder 4 -> BoundaryDirection -> Ty -> CallDest -> UOpId -> {0 actuals : List (Term vs)} ->
+           ConsOrder 4 -> BoundaryDirection -> Ty -> CallDest -> OccurrenceKind -> {0 actuals : List (Term vs)} ->
            {0 bindings : LocalEnv vs} -> (0 license : Crossing w gd actuals) -> CarrierUse
 
 -- The prefix ends at the reserved ordinal. Its operand starts immediately
@@ -383,23 +505,102 @@ orderedUses f (NestedUse i prior use nested _) rest =
   orderedUses f prior (Kept f i use :: orderedUses f nested rest)
 
 export
+carrierKind : CarrierOutcome -> OccurrenceKind
+carrierKind (Kept _ _ (Elided _ _ _ _ _ _ _ _ _ _ occ _)) = occ
+
+export
 carrierSite : CarrierOutcome -> (FnId, RegionId, Nat, UOpId)
-carrierSite (Kept f i (Elided r _ _ _ _ _ _ _ _ _ u _)) = (f,r,i,u)
+carrierSite (Kept f i (Elided r _ _ _ _ _ _ _ _ _ occ _)) =
+  let u = case occ of OccFormal _ x => x; OccNode _ x => x; OccTailExit _ x => x
+  in (f,r,i,u)
+
+export
+relocateCarrier : FnId -> CarrierOutcome -> CarrierOutcome
+relocateCarrier f (Kept _ i u) = Kept f i u
 
 export
 carrierBytes : CarrierOutcome -> List Bits8
-carrierBytes (Kept f i (Elided r depth loc key family substitution slots dir ty dest u _)) =
+carrierBytes (Kept f i (Elided r depth loc key family substitution slots dir ty dest occ _)) =
   encodeId f ++ encodeId r ++ encodeNat i ++ encodeNat depth ++ encodeLoc loc ++
   digest key ++ digest family ++ digest substitution ++
   [order slots, cast (operandIndex dir), case dest of DestExpr => 0; DestTail => 1] ++
-  encodeTy ty ++ encodeId u
+  encodeTy ty ++ encOcc occ
   where
+    encOcc : OccurrenceKind -> List Bits8
+    encOcc (OccFormal dr u) = 0 :: encodeId dr ++ encodeId u
+    encOcc (OccNode dr u) = 1 :: encodeId dr ++ encodeId u
+    encOcc (OccTailExit dr u) = 2 :: encodeId dr ++ encodeId u
     order : ConsOrder 4 -> Bits8
     order BeforeType = 0
     order BeforeHead = 1
     order BeforeTail = 2
     digest : Digest -> List Bits8
     digest d = let (a,b,c,e) = toWordsLE d in concatMap encodeBits64LE [a,b,c,e]
+
+export
+carrierBytesAt : FnId -> CarrierOutcome -> List Bits8
+carrierBytesAt f = carrierBytes . relocateCarrier f
+
+-- Shared pure `Constant` -> `ConstVal` conversion (reused by `Hooks.Util` and
+-- `Lowered.EmitLit`). Only `Db` requires buffer bit conversion.
+public export
+constToUOp : Constant -> Maybe ConstVal
+constToUOp (I n)   = Just (CBits W64 Signed (cast n))
+constToUOp (I8 n)  = Just (CBits W8 Signed (cast n))
+constToUOp (I16 n) = Just (CBits W16 Signed (cast n))
+constToUOp (I32 n) = Just (CBits W32 Signed (cast n))
+constToUOp (I64 n) = Just (CBits W64 Signed (cast n))
+constToUOp (B8 n)  = Just (CBits W8 Unsigned (cast n))
+constToUOp (B16 n) = Just (CBits W16 Unsigned (cast n))
+constToUOp (B32 n) = Just (CBits W32 Unsigned (cast n))
+constToUOp (B64 n) = Just (CBits W64 Unsigned (cast n))
+constToUOp (BI n)  = Just (CBig n)
+constToUOp (Ch ch) = Just (CChar ch)
+constToUOp (Str s) = Just (CStr s)
+constToUOp _       = Nothing
+
+public export
+scalarConConst : KnownDataCon -> Maybe ConstVal
+scalarConConst DCMkUnit = Just CUnit
+scalarConConst DCFalse  = Just (CBool False)
+scalarConConst DCTrue   = Just (CBool True)
+scalarConConst DCZ      = Just (CBig 0)
+scalarConConst _        = Nothing
+
+-- Single total thinning helper shared by `Front.Builder.ProjectedTree` and
+-- `Front.Lower.FnSig.projectBody`.
+public export
+smallerVar : Thin xs ys -> {i : Nat} -> (0 p : IsVar n i ys) -> Maybe (NVar n xs)
+smallerVar Refl p = Just (MkNVar p)
+smallerVar (Drop _) First = Nothing
+smallerVar (Drop th) (Later p) = smallerVar th p
+smallerVar (Keep _) First = Just NVar.first
+smallerVar (Keep th) (Later p) = NVar.later <$> smallerVar th p
+
+mutual
+  public export
+  smallerTree : Thin xs ys -> CaseTree ys -> Maybe (CaseTree xs)
+  smallerTree th (Case {name} _ p ty alts) = do
+    MkNVar slot <- smallerVar th p
+    pure (Case {name} _ slot !(shrink ty th) !(smallerAlts th alts))
+  smallerTree th (STerm i t) = STerm i <$> shrink t th
+  smallerTree _ Impossible = Just Impossible
+  smallerTree _ Unmatched = Just Unmatched
+
+  smallerAlts : Thin xs ys -> List (CaseAlt ys) -> Maybe (List (CaseAlt xs))
+  smallerAlts _ [] = Just []
+  smallerAlts th (a :: rest) = [| smallerAlt th a :: smallerAlts th rest |]
+
+  smallerAlt : Thin xs ys -> CaseAlt ys -> Maybe (CaseAlt xs)
+  smallerAlt th (ConCase n k args sc) = ConCase n k args <$> smallerTree (keeps args th) sc
+  smallerAlt th (ConstCase c sc) = ConstCase c <$> smallerTree th sc
+  smallerAlt th (DelayCase t a sc) = DelayCase t a <$> smallerTree (Keep (Keep th)) sc
+  smallerAlt th (DefaultCase sc) = DefaultCase <$> smallerTree th sc
+
+public export
+data ProjectedTree : Thin ys xs -> CaseTree xs -> CaseTree ys -> Type where
+  KeepTree    : ProjectedTree Refl tree tree
+  ThinnedTree : (0 thinned : smallerTree th raw = Just proj) -> ProjectedTree th raw proj
 
 data RegionBody = Arm | LambdaBody ClosHandle (List UOpId) | MemoBody Ty (List UOpId) | ArrayBody UOpId
 
@@ -450,7 +651,7 @@ openRegion rid result params start outer recipes =
     bindArgs ((ty, mode) :: rest) end env =
       let (uid, end') = allot end
           arg = MkBlockArg uid ty mode
-          (args, next, env') = bindArgs rest end' (SortedMap.insert uid (Input arg) env)
+          (args, next, env') = bindArgs rest end' (SortedMap.insert uid (Input rid arg) env)
       in (arg :: args, next, env')
 
 export
@@ -577,62 +778,48 @@ discharge : (m : CallDest) -> (args : List (Term vs)) -> Crossing w gd args ->
 discharge m args permit@(Structural decl _ _ rep dir _ _) fc env ty b key result =
   let Span lo i prior = b.uses
       loc = fcToLoc fc
-      keep : UOpId -> FnBuilder -> Either FrontErr FnBuilder
-      keep u out = do
+      keep : OccurrenceKind -> FnBuilder -> Either FrontErr FnBuilder
+      keep occ out = do
         True <- pure (builderFn b == builderFn out && builderRegionId b == builderRegionId out)
           | False => Left (badOperand loc "carrier left its lexical region")
         let Span start hi nested = out.uses
         Yes adjacent <- pure (decNat start (S i))
           | No _ => Left (badOperand loc "carrier returned a different reservation")
         let site = Elided (builderRegionId b) (envSize env).size loc
-                          (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty m u
+                          (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty m occ
                           {actuals=args} {bindings=env} permit
         Right ({ uses := Span lo hi (NestedUse i prior site nested adjacent) } out)
   in case m of
     DestExpr => let (u,out) = result in do
       atSite loc (checkOperands out [u] [ty] "carrier")
-      (u,) <$> keep u out
-    DestTail => let (exit,out) = result in (exit,) <$> keep (nextId out) out
-
--- A local can only return its own slot. An application must account for
--- its operand from the reserved builder before consuming that result.
-export
-data Lowered : CheckedWorld -> Maybe Name -> LocalEnv vs -> Ty -> (Term vs, List (Term vs)) ->
-               FnBuilder -> (m : CallDest) -> CallOut m -> Type where
-  ReadLocal : {0 p : IsVar nm i vs} -> (0 read : rtValOf (lookupLocal i env p) = Just (u,ty)) ->
-              Lowered w owner env ty (Local fc hint i p, []) b m (liftCallOut m (u,b))
-  Crossed : {0 args : List (Term vs)} -> (0 law : Crossing w gd args) ->
-            (0 operand : Lowered w owner env ty (unwindApp (selected law)) (reserve b) m result) ->
-            (0 exact : discharge m args law fc env ty b key result = Right out) ->
-            Lowered w owner env ty (Ref fc Func gd.fullname, args) b m out
-
-export 0 localRead : {0 p : IsVar nm i vs} -> rtValOf (lookupLocal i env p) = Just (u,ty) ->
-                     Lowered w owner env ty (Local fc hint i p, []) b m (liftCallOut m (u,b))
-localRead read = ReadLocal read
+      let occ = case binding out u of
+                  Just (Input defRgn _) => OccFormal defRgn u
+                  Just (Defined nd)     => OccNode nd.home u
+                  Nothing               => OccNode (builderRegionId out) u
+      (u,) <$> keep occ out
+    DestTail => let (exit,out) = result in (exit,) <$> keep (OccTailExit (builderRegionId out) (nextId out)) out
 
 public export
-0 OperandLowering : CheckedWorld -> Maybe Name -> LocalEnv vs -> Ty -> CallDest -> Type
-OperandLowering {vs} w owner env ty m = (x : Term vs) -> (start : FnBuilder) ->
-  Core (Either FrontErr (Subset (CallOut m) (Lowered w owner env ty (unwindApp x) start m)))
+data LowerTarget = TargetReturn Ty | TargetIOReturn Ty
 
-export
-lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) -> (args : List (Term vs)) ->
-                Crossing w gd args -> (owner : Maybe Name) -> (fc : FC) -> (env : LocalEnv vs) -> (ty : Ty) ->
-                (b : FnBuilder) -> OperandLowering w owner env ty m ->
-                Core (Either FrontErr (Subset (CallOut m) (Lowered w owner env ty (Ref fc Func gd.fullname, args) b m)))
-lowerCrossing m args law owner fc env ty b lower = do
-  key <- application owner fc (symbols law) env args
-  arg <- lower (selected law) (reserve b)
-  pure (arg >>= finish key)
-  where
-    symbols : Crossing w gd args -> List Name
-    symbols (Structural _ fn fam rep _ _ _) =
-      [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName]
-    finish : (key : Digest) -> Subset (CallOut m) (Lowered w owner env ty (unwindApp (selected law)) (reserve b) m) ->
-             Either FrontErr (Subset (CallOut m) (Lowered w owner env ty (Ref fc Func gd.fullname, args) b m))
-    finish key (Element result operand) with (discharge m args law fc env ty b key result) proof exact
-      _ | Left err = Left err
-      _ | Right out = Right (Element out (Crossed law operand exact))
+public export
+targetTy : LowerTarget -> Ty
+targetTy (TargetReturn t) = t
+targetTy (TargetIOReturn t) = t
+
+||| Action mode tied directly to the function's lowered return type so an
+||| ordinary value declaration can never claim `execIO = True`.
+public export
+data ActionMode : (execIO : Bool) -> (rawRet : Ty) -> (bodyTarget : LowerTarget) -> Type where
+  ValueMode  : ActionMode False ty (TargetReturn ty)
+  ExecIOMode : (h : ClosHandle) ->
+               (0 unitBinder : h.closBinder = RuntimeBinder TUnit Owned) ->
+               ActionMode True (TClosure h.closId) (TargetIOReturn h.retTy)
+
+public export
+callOutBuilder : (m : CallDest) -> CallOut m -> FnBuilder
+callOutBuilder DestExpr (_, b) = b
+callOutBuilder DestTail (_, b) = b
 
 checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> CallKind -> Either RegionError ()
 checkedCall b info ids ret kind = do
@@ -691,48 +878,53 @@ completeBody (exit, b) = do
   let root = b.current
       sealed = seal root Nothing RgnFnBody nd.nodeId
       graph = MkFnGraph b.self.fnId b.self.mangledName root.result root.rgnId
-                (reverse (nd :: b.nodesRev)) (reverse (sealed :: b.finishedRgnsRev))
+                (reverse (nd :: b.nodesRev)) (sealed :: reverse b.finishedRgnsRev)
       sites = foldl (\acc, (u, site) => (graph.fnId, u, site) :: acc) [] b.origins
-  Right (graph, sites, orderedUses graph.fnId uses [])
+      outcomes = orderedUses graph.fnId uses []
+  unless (all (validOccurrence graph . carrierKind) outcomes) $
+    Left (ErrBinding "carrier occurrence missing from finalized graph")
+  Right (graph, sites, outcomes)
+
+export
+allValidUses : FnGraph -> List CarrierOutcome -> Bool
+allValidUses graph = all (validOccurrence graph . carrierKind)
 
 export
 data BuiltBody : Type where
-  Finalized : (0 end : RegionEnd) -> (body : (FnGraph, Sites, List CarrierOutcome)) ->
-              (0 exact : completeBody end = Right body) -> BuiltBody
+  Finalized : (0 end : RegionEnd) -> (graph : FnGraph) -> (sites : Sites) -> (uses : List CarrierOutcome) ->
+              (0 exact : completeBody end = Right (graph, sites, uses)) ->
+              (0 validUses : allValidUses graph uses = True) ->
+              BuiltBody
 
 export bodyGraph : BuiltBody -> FnGraph
-bodyGraph (Finalized _ (graph, _, _) _) = graph
+bodyGraph (Finalized _ graph _ _ _ _) = graph
 export bodyInfo : BuiltBody -> FnInfo
 bodyInfo b = let g = bodyGraph b in MkFnInfo g.fnId g.fnName g.params g.retTy
 export 0 bodyId : (b : BuiltBody) -> (bodyGraph b).fnId = (bodyInfo b).fnId
 bodyId b = Refl
 export bodySites : BuiltBody -> Sites
-bodySites (Finalized _ (_, sites, _) _) = sites
+bodySites (Finalized _ _ sites _ _ _) = sites
 export bodyUses : BuiltBody -> List CarrierOutcome
-bodyUses (Finalized _ (_, _, uses) _) = uses
+bodyUses (Finalized _ _ _ uses _ _) = uses
+export 0 bodyUsesValid : (b : BuiltBody) -> allValidUses (bodyGraph b) (bodyUses b) = True
+bodyUsesValid (Finalized _ _ _ _ _ ok) = ok
 
 export
 finishRoot : RegionEnd -> Either RegionError BuiltBody
 finishRoot end with (completeBody end) proof exact
   _ | Left err = Left err
-  _ | Right body = Right (Finalized end body exact)
+  _ | Right (graph, sites, outcomes) with (allValidUses graph outcomes) proof ok
+    _ | True  = Right (Finalized end graph sites outcomes exact ok)
+    _ | False = Left (ErrBinding "carrier occurrence missing from finalized graph")
 
--- A direct worker starts with exactly its declared arguments in order.
--- Projected environments, IO execution and branching require their own rules.
-public export
-data Specialized : {0 gd : GlobalDef} -> Declaration w gd -> Bool -> BuiltBody -> Type where
-  DirectLeaf : {0 gd : GlobalDef} -> {0 decl : Declaration w gd} -> {0 b : BuiltBody} ->
-               (0 pm : gd.definition = PMDef meta vs source) -> (0 tree : TreeOf source (STerm i rhs)) ->
-               (0 runtime : gd.eraseArgs = NatSet.empty) ->
-               (0 bound : prependLocalsExact vs (zipWith (\u,p => VRuntime u (fst p))
-                            (fst (initFnBuilder (bodyInfo b))) (bodyInfo b).paramTys) LNil = Just env) ->
-               (0 lowered : Lowered w (Just (declarationName decl)) env (bodyInfo b).retTy
-                             (unwindApp (ownScope rhs)) (snd (initFnBuilder (bodyInfo b))) DestTail end) ->
-               (0 sealed : finishRoot end = Right b) -> Specialized decl False b
-
-public export
-data Accounted : CheckedWorld -> BuiltBody -> Type where
-  Worker : {0 decl : Declaration w gd} -> (0 source : Specialized decl execIO b) -> Accounted w b
+export
+finishRootProof : (end : RegionEnd) -> Either RegionError (Subset BuiltBody (\b => finishRoot end = Right b))
+finishRootProof end = go (finishRoot end) Refl
+  where
+    go : (r : Either RegionError BuiltBody) -> (0 eq : finishRoot end = r) ->
+         Either RegionError (Subset BuiltBody (\b => finishRoot end = Right b))
+    go (Left err) _ = Left err
+    go (Right b) eq = Right (Element b eq)
 
 define : UOpNode -> OpenRegion -> FnBuilder -> (UOpId, FnBuilder)
 define nd scope b =
@@ -807,7 +999,7 @@ operands loc b (x :: xs) = do
 -- evidence. No fact is attached to the unchecked source of the guard.
 established : GuardKind -> LocalDef -> Bool
 established kind (Defined nd) = establishesUnary kind nd
-established _ (Input _) = False
+established _ (Input _ _) = False
 
 guardValue : GuardKind -> CrashCause -> Loc -> LocalDef -> List UOpId ->
              FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -960,6 +1152,18 @@ emitTag loc cell b = do
   TSum _ <- operandTy loc b cell | t => Left (badOperand loc ("tag of " ++ show t))
   Right (emitStmt InstTag (TInt W32 Unsigned) [cell] b)
 
+||| Select and project a constructor payload (guarding the tag when non-sole).
+export
+emitSelectMember : Loc -> (isSole : Bool) -> CtorInfo -> UOpId -> FnBuilder ->
+                   Either FrontErr (UOpId, FnBuilder)
+emitSelectMember loc isSole ci cell b = do
+  selected <- if isSole then Right b else do
+    (actual, next) <- emitTag loc cell b
+    let (expected, lit) = emitConst (CBits W32 Unsigned (cast ci.ctorId)) next
+    snd <$> emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
+  if isNil ci.fieldTys then Right (emitConst CUnit selected)
+                       else emitField loc ci 0 cell selected
+
 export
 emitCon : Loc -> CtorInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitCon loc ci fields b = do
@@ -999,34 +1203,284 @@ emitExternal loc imports target ret ids b = do
   Right () <- pure (checkExternal imports target ts ret) | Left e => Left (badOperand loc (show e))
   pure (emitStmt (InstExtCall target) ret ids b)
 
+public export
+isServiceSym : BuiltinSym -> Bool
+isServiceSym SymIoGrant       = True
+isServiceSym SymIoJobs        = True
+isServiceSym SymKt128Init     = True
+isServiceSym SymKt128Update   = True
+isServiceSym SymKt128Finalize = True
+isServiceSym SymKt128Oneshot  = True
+isServiceSym _                = False
+
+public export
+record PlainSym where
+  constructor MkPlainSym
+  rawSym : BuiltinSym
+  0 nonService : isServiceSym rawSym = False
+
+public export
+Eq PlainSym where
+  a == b = a.rawSym == b.rawSym
+
+public export
+plainSym : (bs : BuiltinSym) -> {auto 0 nonService : isServiceSym bs = False} -> PlainSym
+plainSym bs = MkPlainSym bs nonService
+
 export
-emitBuiltin : Loc -> BuiltinSym -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitBuiltin : Loc -> (bs : BuiltinSym) -> {auto 0 nonService : isServiceSym bs = False} ->
+              List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitBuiltin loc bs = emitExternal loc noImports (BuiltinCall bs) (builtinExtSym bs).ret
 
 public export
 data Provider hook = LibraryHook hook | Service BuiltinSym | ImportLeaf RustLeaf
 
--- The approved image fixes the declaration, including its complete type,
--- and the operation. Resolving the same name in a new image is insufficient.
-0 Permitted : RustRegistry -> Provider hook -> Type
-Permitted imports (ImportLeaf leaf) = resolveImport imports leaf.symbol = Just leaf
-Permitted _ (Service sym) = elem sym [SymIoGrant, SymIoJobs, SymKt128Init, SymKt128Update, SymKt128Finalize, SymKt128Oneshot] = True
-Permitted _ (LibraryHook _) = ()
+public export
+Eq hook => Eq (Provider hook) where
+  LibraryHook a == LibraryHook b = a == b
+  Service a     == Service b     = a == b
+  ImportLeaf a  == ImportLeaf b  = a == b
+  _             == _             = False
+
+public export
+data HookPolicy = RefusalHook | TrustedStdlibHook
+
+public export
+Eq HookPolicy where
+  RefusalHook       == RefusalHook       = True
+  TrustedStdlibHook == TrustedStdlibHook = True
+  _                 == _                 = False
+
+public export
+isCallableDef : Def -> Bool
+isCallableDef (PMDef {})     = True
+isCallableDef (ForeignDef {}) = True
+isCallableDef (ExternDef {}) = True
+isCallableDef _              = False
+
+public export
+ownNamespace : Declaration w gd -> Bool
+ownNamespace decl = case declarationName decl of
+  NS ns _ => ns == miAsNamespace (producerModule decl)
+  _       => False
+
+-- Pure structural IO ABI check over elaborated primitive declaration types
+-- (no normalization required: TTC-stored primitive signatures are concrete).
+ioTyOk : PrimType -> Ty -> Term vs -> Bool
+ioTyOk word expected tm = case stripWrap tm of
+  PrimVal _ (PrT pt) =>
+    if expected == ti64 then pt == word
+    else expected /= TUnit && primTypeToTy pt == expected
+  t => case unwindApp t of
+    (Ref _ (TyCon _) n, []) =>
+      let cls = classifyTyConName n in
+      (expected == TBuffer && cls == Just STBuffer) || (expected == TUnit && cls == Just STUnit)
+    _ => False
+
+ioAbiOk : PrimType -> List Ty -> Ty -> ClosedTerm -> Bool
+ioAbiOk word = go
+  where
+    go : {0 vs : Scope} -> List Ty -> Ty -> Term vs -> Bool
+    go (t :: ts) ret (Bind _ _ (Pi _ rig Explicit dom) sc) =
+      rig == top && ioTyOk word t dom && go ts ret sc
+    go [] ret (Bind _ _ (Pi _ rig Explicit dom) sc) =
+      case stripWrap dom of
+        PrimVal _ (PrT WorldType) => isLinear rig && case unwindApp (stripWrap sc) of
+          (Ref _ (TyCon _) io, [inner]) => classifyTyConName io == Just STIORes && ioTyOk word ret inner
+          _ => False
+        _ => False
+    go _ _ _ = False
+
+public export
+serviceDeclOk : BuiltinSym -> GlobalDef -> Bool
+serviceDeclOk sym gd =
+  let abi = builtinExtSym sym in
+  case gd.definition of
+    ForeignDef _ cs => elem ("idris-llvm:" ++ abi.name) cs && ioAbiOk IntType (map fst abi.params) abi.ret gd.type
+    _ => False
+
+public export
+importDeclOk : RustLeaf -> GlobalDef -> Bool
+importDeclOk leaf gd =
+  case gd.definition of
+    ExternDef ar => ar == S (length leaf.operands) && ioAbiOk Int64Type leaf.operands leaf.result gd.type
+    _ => False
+
+-- The approved image binds the exact checked-world declaration, non-root
+-- origin, ABI check, and authorized operation. Resolving the same name in a
+-- new image or supplying an unverified hook policy is unrepresentable.
+public export
+data Permitted : (0 w : CheckedWorld) -> (0 imports : RustRegistry) ->
+                 (0 key : (Digest, Name)) -> Provider hook -> Type where
+  PermitImport : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
+                 (0 keyEq : (producerKey decl, declarationName decl) = key) ->
+                 (0 notRoot : (producerModule decl /= worldRoot w) = True) ->
+                 (0 resolved : (resolveImport imports leaf.symbol == Just leaf) = True) ->
+                 (0 abiOk : importDeclOk leaf gd = True) ->
+                 Permitted w imports key (ImportLeaf leaf)
+  PermitService : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
+                  (0 keyEq : (producerKey decl, declarationName decl) = key) ->
+                  (0 notRoot : (producerModule decl /= worldRoot w) = True) ->
+                  (0 allowed : isServiceSym sym = True) ->
+                  (0 abiOk : serviceDeclOk sym gd = True) ->
+                  Permitted w imports key (Service sym)
+  PermitRefusalHook : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
+                      (0 keyEq : (producerKey decl, declarationName decl) = key) ->
+                      Permitted w imports key (LibraryHook h)
+  PermitStdlibHook : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
+                     (0 keyEq : (producerKey decl, declarationName decl) = key) ->
+                     (0 notRoot : (producerModule decl /= worldRoot w) = True) ->
+                     (0 ownNs : ownNamespace decl = True) ->
+                     (0 callable : isCallableDef gd.definition = True) ->
+                     Permitted w imports key (LibraryHook h)
+
+public export
+record ApprovedEntry (0 hook : Type) (0 w : CheckedWorld) (0 imports : RustRegistry) where
+  constructor MkApprovedEntry
+  0 entryKey : (Digest, Name)
+  entryOp    : Provider hook
+  0 entryOk  : Permitted w imports entryKey entryOp
 
 export
 record Providers (0 hook : Type) (0 w : CheckedWorld) (0 imports : RustRegistry) where
   constructor ApprovedImages
-  0 rows : List (Digest, GlobalDef, Provider hook)
-  choose : (gd : GlobalDef) -> (decl : Declaration w gd) ->
-           Maybe (Subset (Provider hook) (\op => (Elem (producerKey decl, gd, op) rows, Permitted imports op)))
+  approved : SortedMap (Digest, Name) (ApprovedEntry hook w imports)
 
 export 0 Granted : Providers hook w imports -> Declaration w gd -> Provider hook -> Type
-Granted {gd} {imports} sources decl op = (Elem (producerKey decl, gd, op) sources.rows, Permitted imports op)
+Granted {w} {imports} sources decl op =
+  (entryKey : (Digest, Name) ** ok : Permitted w imports entryKey op **
+    SortedMap.lookup (producerKey decl, declarationName decl) sources.approved = Just (MkApprovedEntry entryKey op ok))
 
 export
 provider : (sources : Providers hook w imports) -> (gd : GlobalDef) -> (decl : Declaration w gd) ->
            Maybe (Subset (Provider hook) (Granted sources decl))
-provider sources = sources.choose
+provider sources _ decl with (SortedMap.lookup (producerKey decl, declarationName decl) sources.approved) proof hit
+  _ | Nothing = Nothing
+  _ | Just (MkApprovedEntry k op ok) = Just (Element op (k ** ok ** hit))
+
+public export
+record ServiceSpec where
+  constructor MkServiceSpec
+  serviceMod  : List String
+  serviceName : String
+  serviceSym  : BuiltinSym
+  0 allowed   : isServiceSym serviceSym = True
+
+export
+serviceCatalogue : List ServiceSpec
+serviceCatalogue =
+  [ MkServiceSpec ["Concurrent", "Process"]  "prim__grant"         SymIoGrant       Refl
+  , MkServiceSpec ["Concurrent", "Process"]  "prim__jobs"          SymIoJobs        Refl
+  , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Init"     SymKt128Init     Refl
+  , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Update"   SymKt128Update   Refl
+  , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Finalize" SymKt128Finalize Refl
+  , MkServiceSpec ["Hash", "KT128", "Internal"] "prim__kt128Oneshot"  SymKt128Oneshot  Refl
+  ]
+
+-- Seal a closed, conflict-free `Providers` catalogue from checked file
+-- declarations only: rejects conflicting entries for the same declaration in
+-- either insertion order, verifies full IO ABI on Services and Rust imports,
+-- and refuses unregistered Rust leaves.
+export
+sealProviders : {auto c : Ref Ctxt Defs} -> Eq hook =>
+                (world : CheckedWorld) ->
+                (imports : RustRegistry) ->
+                (rustLeaves : List RustLeaf) ->
+                (userMods : List ModuleIdent) ->
+                (hooks : List (Name, hook, HookPolicy)) ->
+                Core (Either FrontErr (Providers hook world imports))
+sealProviders world imports rustLeaves userMods hooks = do
+  Right m1 <- foldE addHook SortedMap.empty hooks | Left err => pure (Left err)
+  Right m2 <- foldE addImport m1 rustLeaves | Left err => pure (Left err)
+  Right m3 <- foldE addService m2 serviceCatalogue | Left err => pure (Left err)
+  pure (Right (ApprovedImages m3))
+  where
+    0 ApprovedMap : Type
+    ApprovedMap = SortedMap (Digest, Name) (ApprovedEntry hook world imports)
+
+    foldE : (ApprovedMap -> b -> Core (Either FrontErr ApprovedMap)) -> ApprovedMap -> List b ->
+            Core (Either FrontErr ApprovedMap)
+    foldE _ acc [] = pure (Right acc)
+    foldE f acc (x :: xs) = do
+      Right acc' <- f acc x | Left err => pure (Left err)
+      foldE f acc' xs
+
+    mkName : List String -> String -> Core (ModuleIdent, Name)
+    mkName modSegs leafStr = do
+      mi <- nsAsModuleIdent . nsOf <$> traverse intern modSegs
+      leaf <- intern leafStr
+      pure (mi, NS (miAsNamespace mi) (UN (Basic leaf)))
+
+    insertUnique : FC -> Name -> (Digest, Name) -> ApprovedEntry hook world imports ->
+                   ApprovedMap -> Either FrontErr ApprovedMap
+    insertUnique fc nm key entry acc = case SortedMap.lookup key acc of
+      Nothing => Right (SortedMap.insert key entry acc)
+      Just prev =>
+        if prev.entryOp == entry.entryOp then Right acc
+        else Left (refuse RefForeign fc ("conflicting provider entries for " ++ show nm)
+                     "ensure each declaration maps to a single unambiguous provider")
+
+    checkTrue : (b : Bool) -> Maybe (b = True)
+    checkTrue False = Nothing
+    checkTrue True  = Just Refl
+
+    notRootMod : {0 gd : GlobalDef} -> (decl : Declaration world gd) ->
+                 Maybe ((producerModule decl /= worldRoot world) = True)
+    notRootMod decl = checkTrue (producerModule decl /= worldRoot world)
+
+    addService : ApprovedMap -> ServiceSpec -> Core (Either FrontErr ApprovedMap)
+    addService acc spec = do
+      (mi, nm) <- mkName spec.serviceMod spec.serviceName
+      Just (gd ** decl) <- resolveDeclaration world nm | Nothing => pure (Right acc)
+      let False = elem (producerModule decl) userMods | True => pure (Right acc)
+      let True  = producerModule decl == mi | False => pure (Right acc)
+      Just nr <- pure (notRootMod decl) | Nothing => pure (Right acc)
+      let abi = builtinExtSym spec.serviceSym
+      let ForeignDef _ _ = gd.definition
+        | _ => pure (Left (refuse RefForeign gd.location ("invalid service definition for " ++ show nm) "expected %foreign idris-llvm service"))
+      Just abiPrf <- pure (checkTrue (serviceDeclOk spec.serviceSym gd))
+        | Nothing => pure (Left (refuse RefForeign gd.location ("service ABI/signature mismatch for " ++ show nm) ("expected idris-llvm:" ++ abi.name)))
+      pure (insertUnique gd.location nm (producerKey decl, declarationName decl)
+              (MkApprovedEntry _ (Service spec.serviceSym) (PermitService decl Refl nr spec.allowed abiPrf)) acc)
+
+    parsePrimName : String -> Core (Maybe Name)
+    parsePrimName s = do
+      let parts = forget (split (== '.') s)
+      case reverse parts of
+        [] => pure Nothing
+        (leafStr :: revMods) => do
+          (_, nm) <- mkName (reverse revMods) leafStr
+          pure (Just nm)
+
+    addImport : ApprovedMap -> RustLeaf -> Core (Either FrontErr ApprovedMap)
+    addImport acc leaf with (resolveImport imports leaf.symbol == Just leaf) proof resOk
+      _ | False = pure (Left (refuse RefForeign EmptyFC ("unregistered Rust import leaf " ++ leaf.symbol) "ensure NativeBindings matches RustRegistry"))
+      _ | True  = do
+        Just nm <- parsePrimName leaf.primitive | Nothing => pure (Right acc)
+        Just (gd ** decl) <- resolveDeclaration world nm | Nothing => pure (Right acc)
+        let False = elem (producerModule decl) userMods | True => pure (Right acc)
+        Just nr <- pure (notRootMod decl) | Nothing => pure (Right acc)
+        let ExternDef _ = gd.definition
+          | _ => pure (Left (refuse RefForeign gd.location ("invalid Rust import definition for " ++ show nm) "expected %extern declaration"))
+        Just abiPrf <- pure (checkTrue (importDeclOk leaf gd))
+          | Nothing => pure (Left (refuse RefForeign gd.location ("Rust import signature mismatch for " ++ show nm) "regenerate bindings matching the Rust package ABI"))
+        pure (insertUnique gd.location nm (producerKey decl, declarationName decl)
+                (MkApprovedEntry _ (ImportLeaf leaf) (PermitImport decl Refl nr resOk abiPrf)) acc)
+
+    addHook : ApprovedMap -> (Name, hook, HookPolicy) -> Core (Either FrontErr ApprovedMap)
+    addHook acc (nm, h, policy) = do
+      Just (gd ** decl) <- resolveDeclaration world nm | Nothing => pure (Right acc)
+      case policy of
+        RefusalHook =>
+          pure (insertUnique gd.location nm (producerKey decl, declarationName decl)
+                  (MkApprovedEntry _ (LibraryHook h) (PermitRefusalHook decl Refl)) acc)
+        TrustedStdlibHook =>
+          if elem (producerModule decl) userMods then pure (Right acc)
+          else case (notRootMod decl, checkTrue (ownNamespace decl), checkTrue (isCallableDef gd.definition)) of
+            (Just nr, Just ownNsPrf, Just callPrf) =>
+              pure (insertUnique gd.location nm (producerKey decl, declarationName decl)
+                      (MkApprovedEntry _ (LibraryHook h) (PermitStdlibHook decl Refl nr ownNsPrf callPrf)) acc)
+            _ => pure (Right acc)
 
 export
 emitImport : Loc -> (imports : RustRegistry) -> {0 sources : Providers hook w imports} ->
@@ -1038,7 +1492,7 @@ export
 emitService : Loc -> {0 sources : Providers hook w imports} -> {0 decl : Declaration w gd} ->
               (sym : BuiltinSym) -> (0 allowed : Granted sources decl (Service sym)) ->
               List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitService loc sym _ = emitBuiltin loc sym
+emitService loc sym _ = emitExternal loc noImports (BuiltinCall sym) (builtinExtSym sym).ret
 
 export
 emitAllocStmt : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -1141,10 +1595,1591 @@ returnsFromFn b = go b.parents
     go (InSub (MemoBody _ _) _ _) = False
     go (InSub (ArrayBody _) _ _) = False
 
+-- Closed, deterministic recipes for compiler-synthesized helper functions.
+-- Moving these pure builders here lets `Accounted.DerivedSynth` verify that
+-- the sealed `BuiltBody` was actually produced by its recipe (never an
+-- arbitrary sealed graph).
 public export
-data LowerTarget = TargetReturn Ty | TargetIOReturn Ty
+data UnionArmRecipe = UArmZero | UArmBig | UArmChild FnInfo | UArmFin Ty
 
 public export
-targetTy : LowerTarget -> Ty
-targetTy (TargetReturn t) = t
-targetTy (TargetIOReturn t) = t
+data SynthRecipe
+  = RListToStr Loc CtorInfo CtorInfo
+  | RStrUnpack Loc CtorInfo CtorInfo
+  | RStrIsPrefixLoop Loc
+  | RStrIsPrefix Loc FnInfo
+  | RStrCharAt Loc
+  | RArrIdx1D Loc CtorInfo Ty
+  | RDecEq Loc Ty CtorInfo CtorInfo CtorInfo ClosHandle
+  | RFinNarrowBig Loc CrashCause (Maybe Integer) Ty
+  | RFinLive Loc Ty
+  | RFinCrash Loc Ty
+  | RFinStrengthenBound Loc CtorInfo CtorInfo Ty Ty Integer
+  | RFinStrengthenDyn Loc CtorInfo CtorInfo Ty
+  | RUnionFin Loc (List (CtorInfo, UnionArmRecipe))
+
+||| Total check for `Front.Builder` emitters used by `buildSynthRecipe` and
+||| `Accounted.DerivedSynth`.
+export
+switchArmE : FnBuilder -> (FnBuilder -> Either FrontErr RegionEnd) -> Either FrontErr (RegionId, FnBuilder)
+switchArmE b0 f = f (enterArm b0) >>= \end => mapFst (ErrInternal (builderFnName (snd end)) . Misbuilt . show) (finishSubRegion end)
+
+public export
+boolToInt64 : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+boolToInt64 loc cond b0 =
+  let (c1, b1) = emitConst (CBits W64 Signed 1) b0
+      (c0, b2) = emitConst (CBits W64 Signed 0) b1
+  in emitWhere loc cond c1 c0 b2
+
+public export
+emitIntToChar : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitIntToChar loc x b = emitCast loc CastNumNarrow TChar x b
+
+public export
+emitStrPutPart : Loc -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitStrPutPart loc bld val b0 = case tyOfNode b0 val of
+  Just TStr  => append SymStrPutS
+  Just TChar => append SymStrPutC
+  Just TF64  => append SymStrPutD
+  Just TBig  => append SymStrPutB
+  Just (TInt _ s) => do
+    (w64, b1) <- emitIntConvert loc W64 s val b0
+    case s of
+      Signed   => emitBuiltin loc SymStrPutI [bld, w64] b1
+      Unsigned => emitBuiltin loc SymStrPutU [bld, w64] b1
+  _ => Left (refuseAt RefType loc ("cannot format v" ++ show val) "supply a string, character or number")
+  where
+    append : (sym : BuiltinSym) -> {auto 0 nonService : isServiceSym sym = False} -> Either FrontErr (UOpId, FnBuilder)
+    append sym {nonService} = emitBuiltin loc sym {nonService} [bld, val] b0
+
+formatToStr : Loc -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+formatToStr loc pieces b0 = do
+  let (bld0, b1) = emitBuilder b0
+  (bld1, b2) <- foldlM (\(cur, b), u => emitStrPutPart loc cur u b) (bld0, b1) pieces
+  emitBuiltin loc SymStrFreeze [bld1] b2
+
+lowerCastPrim : FC -> PrimType -> PrimType -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+lowerCastPrim fc fromPt toPt x b =
+  let loc = fcToLoc fc in
+  case (classifyPrim fromPt, classifyPrim toPt) of
+    (PCInt _ _, PCInt w s) => emitIntConvert loc w s x b
+    (PCInt _ s, PCF64)     => emitCast loc (case s of Signed => CastSIToFP; Unsigned => CastUIToFP) TF64 x b
+    (PCF64, PCInt w s)     => emitCast loc (case s of Signed => CastFPToSI; Unsigned => CastFPToUI) (TInt w s) x b
+    (PCInt _ _, PCBig)     => emitCast loc CastNumWiden TBig x b
+    (PCBig, PCInt w s)     => emitCast loc CastNumNarrow (TInt w s) x b
+    (PCInt _ _, PCChar)    => emitIntToChar loc x b
+    (PCChar, PCInt w s)    => do
+      (u32, b1) <- emitCast loc CastBitcast (TInt W32 Unsigned) x b
+      emitIntConvert loc w s u32 b1
+    (PCChar, PCBig) => do
+      (u32, b1) <- emitCast loc CastBitcast (TInt W32 Unsigned) x b
+      emitCast loc CastNumWiden TBig u32 b1
+    (PCBig, PCChar) => do
+      (i64, b1) <- emitCast loc CastNumNarrow ti64 x b
+      emitIntToChar loc i64 b1
+    (PCF64, PCBig) => do
+      (finX, b1) <- emitGuardVal GuardFinite CrashNonFiniteCast loc x [] b
+      emitBuiltin loc SymBigFromDouble [finX] b1
+    (PCBig, PCF64)       => emitBuiltin loc SymBigToDouble [x] b
+    (PCStr, PCStr)       => Right (x, b)
+    (PCInt _ _, PCStr)   => formatToStr loc [x] b
+    (PCF64, PCStr)       => formatToStr loc [x] b
+    (PCChar, PCStr)      => formatToStr loc [x] b
+    (PCBig, PCStr)       => formatToStr loc [x] b
+    (PCStr, PCInt w2 s2) => do
+      (i64, b1) <- emitBuiltin loc SymStrToInt [x] b
+      emitIntConvert loc w2 s2 i64 b1
+    (PCStr, PCBig) => emitBuiltin loc SymBigFromStr [x] b
+    (PCStr, PCF64) => emitBuiltin loc SymStrToDouble [x] b
+    _ => Left (refuse RefPrimitive fc ("unsupported primitive cast from " ++ show fromPt ++ " to " ++ show toPt)
+                 "convert through a supported scalar, integer, or string cast")
+
+data CmpDir = CmpEq | CmpLt | CmpLe
+
+pickCmp : AluOp -> AluOp -> AluOp -> CmpDir -> AluOp
+pickCmp eq _ _ CmpEq = eq; pickCmp _ lt _ CmpLt = lt; pickCmp _ _ le CmpLe = le
+
+lowerCmpPrim : FC -> CmpDir -> PrimType -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+lowerCmpPrim fc dir pt a bnd b0 =
+  let signedOp = pickCmp AluEq AluSLt AluSLe dir
+      unsignedOp = pickCmp AluEq AluULt AluULe dir
+      cmpZero = \ord, st => let (z, st1) = emitConst (CBits W32 Signed 0) st in cmp signedOp ord z st1 in
+  case classifyPrim pt of
+    PCInt _ Signed   => cmp signedOp a bnd b0
+    PCInt _ Unsigned => cmp unsignedOp a bnd b0
+    PCF64            => cmp (pickCmp AluFEq AluFLt AluFLe dir) a bnd b0
+    PCChar => case dir of
+      CmpEq => cmp AluEq a bnd b0
+      _     => do
+        (ua, b1) <- emitCast (fcToLoc fc) CastBitcast (TInt W32 Unsigned) a b0
+        (ub, b2) <- emitCast (fcToLoc fc) CastBitcast (TInt W32 Unsigned) bnd b1
+        cmp unsignedOp ua ub b2
+    PCBig   => emitBuiltin (fcToLoc fc) SymBigCmp [a, bnd] b0 >>= uncurry cmpZero
+    PCStr   => emitBuiltin (fcToLoc fc) SymStrCmp [a, bnd] b0 >>= uncurry cmpZero
+    PCWorld => Left (refuse RefPrimitive fc "cannot compare %World values" "do not compare opaque world tokens")
+  where
+    cmp : AluOp -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+    cmp op x y b = emitPrimAlu (fcToLoc fc) op TBool [x, y] b >>= uncurry (boolToInt64 (fcToLoc fc))
+
+data PrimSpec
+  = PSNumArith PrimType AluOp AluOp (Maybe AluOp) PlainSym
+  | PSNumUnary PrimType AluOp (Maybe AluOp) PlainSym
+  | PSCmp CmpDir PrimType Bool
+  | PSF64Unary AluOp
+  | PSF64Bin AluOp
+  | PSStr
+  | PSCast PrimType PrimType
+  | PSEscape Bool
+
+classifyPrimFn : {k : Nat} -> PrimFn k -> PrimSpec
+classifyPrimFn (Add pt)      = PSNumArith pt AluAdd AluAdd (Just AluFAdd) (plainSym SymBigAdd)
+classifyPrimFn (Sub pt)      = PSNumArith pt AluSub AluSub (Just AluFSub) (plainSym SymBigSub)
+classifyPrimFn (Mul pt)      = PSNumArith pt AluMul AluMul (Just AluFMul) (plainSym SymBigMul)
+classifyPrimFn (Div pt)      = PSNumArith pt AluEuclidDiv AluUDiv (Just AluFDiv) (plainSym SymBigDiv)
+classifyPrimFn (Mod pt)      = PSNumArith pt AluEuclidMod AluURem Nothing (plainSym SymBigMod)
+classifyPrimFn (ShiftL pt)   = PSNumArith pt AluShlS AluShlU Nothing (plainSym SymBigShl)
+classifyPrimFn (ShiftR pt)   = PSNumArith pt AluShrS AluShrU Nothing (plainSym SymBigShr)
+classifyPrimFn (BAnd pt)     = PSNumArith pt AluAnd AluAnd Nothing (plainSym SymBigAnd)
+classifyPrimFn (BOr pt)      = PSNumArith pt AluOr AluOr Nothing (plainSym SymBigOr)
+classifyPrimFn (BXOr pt)     = PSNumArith pt AluXor AluXor Nothing (plainSym SymBigXor)
+classifyPrimFn (Neg pt)      = PSNumUnary pt AluNeg (Just AluFNeg) (plainSym SymBigNeg)
+classifyPrimFn (LT pt)       = PSCmp CmpLt pt False; classifyPrimFn (LTE pt) = PSCmp CmpLe pt False
+classifyPrimFn (EQ pt)       = PSCmp CmpEq pt False; classifyPrimFn (GT pt)  = PSCmp CmpLt pt True
+classifyPrimFn (GTE pt)      = PSCmp CmpLe pt True
+classifyPrimFn DoubleExp     = PSF64Unary AluExp;    classifyPrimFn DoubleLog     = PSF64Unary AluLog
+classifyPrimFn DoublePow     = PSF64Bin AluFPow;     classifyPrimFn DoubleSin     = PSF64Unary AluSin
+classifyPrimFn DoubleCos     = PSF64Unary AluCos;    classifyPrimFn DoubleTan     = PSF64Unary AluTan
+classifyPrimFn DoubleASin    = PSF64Unary AluASin;   classifyPrimFn DoubleACos    = PSF64Unary AluACos
+classifyPrimFn DoubleATan    = PSF64Unary AluATan;   classifyPrimFn DoubleSqrt    = PSF64Unary AluSqrt
+classifyPrimFn DoubleFloor   = PSF64Unary AluFloor;  classifyPrimFn DoubleCeiling = PSF64Unary AluCeil
+classifyPrimFn (Cast a b)    = PSCast a b;           classifyPrimFn BelieveMe     = PSEscape True
+classifyPrimFn Crash         = PSEscape False;       classifyPrimFn _             = PSStr
+
+public export
+primArgTys : {k : Nat} -> PrimFn k -> List Ty
+primArgTys StrIndex  = [TStr, ti64];      primArgTys StrCons   = [TChar, TStr]
+primArgTys StrAppend = [TStr, TStr];      primArgTys StrSubstr = [ti64, ti64, TStr]
+primArgTys pfn = case classifyPrimFn pfn of
+  PSNumArith pt _ _ _ _   => let t = primTypeToTy pt in [t, t]
+  PSNumUnary pt _ _ _     => [primTypeToTy pt]
+  PSCmp _ pt _            => let t = primTypeToTy pt in [t, t]
+  PSF64Unary _            => [TF64]
+  PSF64Bin _              => [TF64, TF64]
+  PSStr                   => [TStr]
+  PSCast a _              => [primTypeToTy a]
+  PSEscape _              => []
+
+||| Lower a fully-applied Idris `PrimFn` given its runtime UOp operands.
+public export
+lowerPrimValue : FC -> {arity : Nat} -> PrimFn arity -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+lowerPrimValue fc pfn args st = case (classifyPrimFn pfn, args) of
+  (PSNumArith pt sOp uOp mFOp bigSym, [a, b]) => case classifyPrim pt of
+    PCInt w s =>
+      emitPrimAlu (fcToLoc fc) (case s of Signed => sOp; Unsigned => uOp) (TInt w s) [a, b] st
+    PCF64 => maybe (Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use integral types"))
+                   (\fop => emitPrimAlu (fcToLoc fc) fop TF64 [a, b] st) mFOp
+    PCBig => do
+      (d, st1) <- if aluRequiresNonZero sOp then emitGuardVal GuardNonZero CrashDivisionByZero (fcToLoc fc) b [] st
+                                            else Right (b, st)
+      emitBuiltin (fcToLoc fc) bigSym.rawSym {nonService = bigSym.nonService} [a, d] st1
+    _     => Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use numeric types")
+  (PSNumUnary pt iOp mFOp bigSym, [a]) => case classifyPrim pt of
+    PCInt w s => emitPrimAlu (fcToLoc fc) iOp (TInt w s) [a] st
+    PCF64     => maybe (Left (refuse RefPrimitive fc ("unsupported Neg on " ++ show pt) "use numeric types"))
+                       (\fop => emitPrimAlu (fcToLoc fc) fop TF64 [a] st) mFOp
+    PCBig     => emitBuiltin (fcToLoc fc) bigSym.rawSym {nonService = bigSym.nonService} [a] st
+    _         => Left (refuse RefPrimitive fc ("unsupported Neg on " ++ show pt) "use numeric types")
+  (PSCmp dir pt swap, [a, b]) => if swap then lowerCmpPrim fc dir pt b a st else lowerCmpPrim fc dir pt a b st
+  (PSF64Unary aop, [x])       => emitPrimAlu (fcToLoc fc) aop TF64 [x] st
+  (PSF64Bin aop, [a, b])      => emitPrimAlu (fcToLoc fc) aop TF64 [a, b] st
+  (PSCast a b, [x])           => lowerCastPrim fc a b x st
+  (PSEscape True, _)          => Left (refuse RefEscapeHatch fc "prim__believe_me is forbidden in the strict subset"
+                                   "remove believe_me and express the conversion with well-typed values")
+  (PSEscape False, _)         => Left (refuse RefEscapeHatch fc "prim__crash is forbidden as a value expression"
+                                   "use total definitions or trusted library crash wrappers")
+  (PSStr, _) => case (pfn, args) of
+    (StrLength, [s]) => emitBuiltin (fcToLoc fc) SymStrLength [s] st
+    (StrHead, [s])   => do
+      (ne, st1) <- emitGuardVal GuardNonEmpty CrashHeadOfEmptyString (fcToLoc fc) s [] st
+      emitBuiltin (fcToLoc fc) SymStrHead [ne] st1
+    (StrTail, [s])   => do
+      (ne, st1) <- emitGuardVal GuardNonEmpty CrashTailOfEmptyString (fcToLoc fc) s [] st
+      emitBuiltin (fcToLoc fc) SymStrTail [ne] st1
+    (StrIndex, [s, i]) => do
+      (len, st1) <- emitBuiltin (fcToLoc fc) SymStrLength [s] st
+      (okI, st2) <- emitGuardVal GuardInBounds CrashStringIndexOutOfRange (fcToLoc fc) i [len] st1
+      emitBuiltin (fcToLoc fc) SymStrIndex [s, okI] st2
+    (StrCons, [c, s])          => formatToStr (fcToLoc fc) [c, s] st
+    (StrAppend, [a, b])        => emitBuiltin (fcToLoc fc) SymStrConcat [a, b] st
+    (StrReverse, [s])          => emitBuiltin (fcToLoc fc) SymStrReverse [s] st
+    (StrSubstr, [off, len, s]) => emitBuiltin (fcToLoc fc) SymStrSubstr [s, off, len] st
+    _ => Left (refuse RefPrimitive fc ("primitive " ++ show pfn ++ " received unexpected arity " ++ show (length args))
+                 "ensure primitive calls are fully applied")
+  _ => Left (refuse RefPrimitive fc ("primitive " ++ show pfn ++ " received unexpected arity " ++ show (length args))
+               "ensure primitive calls are fully applied")
+
+||| Closed pure emitter algebra for non-service runtime hooks.
+public export
+data HookOp
+  = OpBuiltin PlainSym
+  | OpConst ConstVal
+  | OpDirEntryError
+  | OpGetChar
+  | OpExit
+  | OpOsClockValid
+  | OpOsClockPart AluOp Ty
+  | OpNewArray Ty
+  | OpArrayRead
+  | OpArrayMut (UOpId -> ArrayAccess)
+  | OpArraySwap
+  | OpNewIORef Ty
+  | OpReadIORef
+  | OpWriteIORef
+  | OpIsNullHandle
+  | OpIdentity
+  | OpExtent
+  | OpBufNew
+  | OpBufGet BufScalarKind
+  | OpBufSet BufScalarKind
+  | OpBufCopy
+  | OpBufSetString
+  | OpBufGetString
+  | OpBufFileIO PlainSym
+  | OpNatCmpZero AluOp
+  | OpNatMinus
+  | OpNatCmp CtorInfo CtorInfo CtorInfo
+  | OpNatDivMod PlainSym
+
+bufCheckRangeB : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+bufCheckRangeB loc bu off len b0 = do
+  (sz, b1) <- emitExtent loc bu b0
+  emitGuardVal GuardInRange CrashByteRangeOutsideBuffer loc off [len, sz] b1
+
+bufCheckFixedB : Loc -> UOpId -> UOpId -> Integer -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+bufCheckFixedB loc bu off nBytes b0 =
+  let (cnt, b1) = emitConst (CBits W64 Signed nBytes) b0
+  in bufCheckRangeB loc bu off cnt b1
+
+natCmpZeroB : Loc -> AluOp -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+natCmpZeroB loc op a b s = do
+  (ord, s1) <- emitBuiltin loc SymBigCmp [a, b] s
+  let (z, s2) = emitConst (CBits W32 Signed 0) s1
+  emitPrimAlu loc op TBool [ord, z] s2
+
+export
+emitHookOp : Loc -> HookOp -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitHookOp loc op args b = case (op, args) of
+  (OpBuiltin sym, us) => emitBuiltin loc sym.rawSym {nonService = sym.nonService} us b
+  (OpConst cv, _) => Right (emitConst cv b)
+  (OpDirEntryError, [_]) => emitBuiltin loc SymIoErrno [] b
+  (OpGetChar, []) => emitBuiltin loc SymIoGetByte [] b >>= uncurry (emitIntToChar loc)
+  (OpExit, [code]) => do
+    (okC, b1) <- emitGuardVal GuardFitsByte CrashExitStatusOutOfRange loc code [] b
+    (u8, b2) <- emitCast loc CastTrunc (TInt W8 Unsigned) okC b1
+    emitBuiltin loc SymExit [u8] b2
+  (OpOsClockValid, [clk]) => do
+    let (z, ba) = emitConst (CBits W64 Signed 0) b
+    (ge, bb) <- emitPrimAlu loc AluSLe TBool [z, clk] ba
+    boolToInt64 loc ge bb
+  (OpOsClockPart alu resTy, [clk]) => do
+    let (bil, ba) = emitConst (CBits W64 Signed 1000000000) b
+    (v, bb) <- emitPrimAlu loc alu ti64 [clk, bil] ba
+    if resTy == ti64 then Right (v, bb) else emitCast loc CastNumWiden resTy v bb
+  (OpNewArray elTy, [len, def]) => emitArrayRepeat loc elTy len def b
+  (OpArrayRead, [arr, idx]) => emitArrayAccess loc arr idx ReadSlot b
+  (OpArrayMut mk, [arr, idx, val]) => emitArrayAccess loc arr idx (mk val) b
+  (OpArraySwap, [arr, i, j]) => emitArrayAccess loc arr i (SwapSlots j) b
+  (OpNewIORef elTy, [val]) => emitAllocStmt loc val (TIORef elTy) b
+  (OpReadIORef, [ref]) => emitLoadRef loc ref b
+  (OpWriteIORef, [ref, val]) => emitStoreRef loc ref val b
+  (OpIsNullHandle, [h]) => do
+    let (nh, b1) = emitConst (CBits W64 Signed (-1)) b
+    (eq, b2) <- emitPrimAlu loc AluEq TBool [h, nh] b1
+    boolToInt64 loc eq b2
+  (OpIdentity, [x]) => Right (x, b)
+  (OpExtent, [bu]) => emitExtent loc bu b
+  (OpBufNew, [s]) => emitAllocStmt loc s TBuffer b
+  (OpBufGet k, [bu, off]) => do
+    let rawTy = case k of BSByte => TInt W8 Unsigned; _ => bufScalarTy k
+    (okO, ba) <- bufCheckFixedB loc bu off (cast (bufScalarBytes k)) b
+    (val, bb) <- emitLoadBytes loc rawTy bu okO ba
+    case k of BSByte => emitIntConvert loc W64 Signed val bb; _ => Right (val, bb)
+  (OpBufSet k, [bu, off, vu]) => do
+    (okO, ba) <- bufCheckFixedB loc bu off (cast (bufScalarBytes k)) b
+    (stV, bb) <- case k of BSByte => emitIntConvert loc W8 Unsigned vu ba; _ => Right (vu, ba)
+    emitStoreBytes loc bu okO stV bb
+  (OpBufCopy, [su, so, ln, du, dOff]) => do
+    (okSo, ba) <- bufCheckRangeB loc su so ln b
+    (okDo, bb) <- bufCheckRangeB loc du dOff ln ba
+    emitBuiltin loc SymIoBufferCopy [su, okSo, ln, du, okDo] bb
+  (OpBufSetString, [bu, off, su]) => do
+    (blen, ba) <- emitBuiltin loc SymStrBytesLength [su] b
+    (okO, bb) <- bufCheckRangeB loc bu off blen ba
+    emitBuiltin loc SymIoBufferSetString [bu, okO, su] bb
+  (OpBufGetString, [bu, off, ln]) => do
+    (okO, ba) <- bufCheckRangeB loc bu off ln b
+    emitBuiltin loc SymIoBufferGetString [bu, okO, ln] ba
+  (OpBufFileIO sym, [hu, bu, off, mu]) => do
+    (okO, ba) <- bufCheckRangeB loc bu off mu b
+    emitBuiltin loc sym.rawSym {nonService = sym.nonService} [hu, bu, okO, mu] ba
+  (OpNatCmpZero alu, [x, y]) => natCmpZeroB loc alu x y b
+  (OpNatMinus, [x, y]) => do
+    (d, b1) <- emitBuiltin loc SymBigSub [x, y] b
+    emitBuiltin loc SymNatFromBig [d] b1
+  (OpNatCmp cLT cEQ cGT, [x, y]) => do
+    (ord, s1) <- emitBuiltin loc SymBigCmp [x, y] b
+    let (z32, s2) = emitConst (CBits W32 Signed 0) s1
+    (isLt, s3) <- emitPrimAlu loc AluSLt TBool [ord, z32] s2
+    (isEq, s4) <- emitPrimAlu loc AluEq TBool [ord, z32] s3
+    (ltU, s5) <- emitCon loc cLT [] s4
+    (eqU, s6) <- emitCon loc cEQ [] s5
+    (gtU, s7) <- emitCon loc cGT [] s6
+    (eg, s8) <- emitWhere loc isEq eqU gtU s7
+    emitWhere loc isLt ltU eg s8
+  (OpNatDivMod sym, [x, y]) => do
+    (d, s1) <- emitGuardVal GuardNonZero CrashPremiseFalse loc y [] b
+    emitBuiltin loc sym.rawSym {nonService = sym.nonService} [x, d] s1
+  _ => Left (badOperand loc "hook op operand mismatch")
+
+public export
+emitFinUnwrap : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, Width, FnBuilder)
+emitFinUnwrap loc u (TFin b) b0 =
+  let w = finBoundWidth b in map (\(v, b1) => (v, w, b1)) (emitCast loc CastBitcast (TInt w Unsigned) u b0)
+emitFinUnwrap _   u (TInt w Unsigned) b0 = Right (u, w, b0)
+emitFinUnwrap loc _ ty _ =
+  Left (refuseAt RefType loc ("expected bounded unsigned Fin scalar, got " ++ show ty) "internal Fin scalar unwrap")
+
+lowBitsB : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, UOpId, FnBuilder)
+lowBitsB loc x b0 = do
+  let (mask, b1) = emitConst (CBits W64 Unsigned (pow2Width W64 `div` 4 - 1)) b0
+  (raw, b2) <- emitCast loc CastNumNarrow (TInt W64 Unsigned) x b1
+  (low, b3) <- emitPrimAlu loc AluAnd (TInt W64 Unsigned) [raw, mask] b2
+  (back, b4) <- emitCast loc CastNumWiden TBig low b3
+  (whole, b5) <- natCmpZeroB loc AluEq x back b4
+  Right (low, whole, b5)
+
+export
+emitFinToI64 : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitFinToI64 _   _ TUnit b0 = Right (emitConst (CBits W64 Signed 0) b0)
+emitFinToI64 loc u TBig  b0 = do
+  (low, whole, b1) <- lowBitsB loc u b0
+  (raw, b2) <- emitCast loc CastBitcast ti64 low b1
+  uncurry (emitWhere loc whole raw) (emitConst (CBits W64 Signed (pow2Width W64 `div` 4)) b2)
+emitFinToI64 loc u ty    b0 = do
+  (raw, w, b1) <- emitFinUnwrap loc u ty b0
+  emitCast loc (if w == W64 then CastBitcast else CastZExt) ti64 raw b1
+
+FinChoiceB : Type
+FinChoiceB = Either FrontErr (UOpId, FnBuilder -> Either FrontErr (UOpId, FnBuilder), FnBuilder)
+
+narrowBelowB : Loc -> UOpId -> Maybe Integer -> Ty -> FnBuilder -> FinChoiceB
+narrowBelowB loc x Nothing ty b0 = do
+  (ok, b1) <- uncurry (\zero => natCmpZeroB loc AluSLe zero x) (emitConst (CBig 0) b0)
+  Right (ok, \b => Right (if ty == TUnit then emitConst CUnit b else (x, b)), b1)
+narrowBelowB loc x (Just below) ty b0 = do
+  (raw, natural, under, b1) <- if below <= pow2Width W64 `div` 4
+    then do
+      (low, whole, b1) <- lowBitsB loc x b0
+      (under, b2) <- uncurry (\lim => emitPrimAlu loc AluULt TBool [low, lim]) (emitConst (CBits W64 Unsigned below) b1)
+      Right (low, whole, under, b2)
+    else do
+      (natural, b1) <- uncurry (\zero => natCmpZeroB loc AluSLe zero x) (emitConst (CBig 0) b0)
+      (under, b2) <- uncurry (natCmpZeroB loc AluSLt x) (emitConst (CBig below) b1)
+      (raw, b3) <- emitCast loc CastNumNarrow (TInt W64 Unsigned) x b2
+      Right (raw, natural, under, b3)
+  (fits, b2) <- emitWhere loc natural under natural b1
+  Right (fits, \b => case ty of TBig => Right (x, b); TUnit => Right (emitConst CUnit b); _ => emitFinWrap loc raw below ty b, b2)
+
+liveBelowB : Loc -> UOpId -> UOpId -> Ty -> FnBuilder -> FinChoiceB
+liveBelowB loc n x ty b = do
+  (under, b1) <- natCmpZeroB loc AluSLt x n b
+  (fits, value, b2) <- narrowBelowB loc x (finBoundOfTy ty) ty b1
+  (both, b3) <- emitWhere loc under fits under b2
+  Right (both, value, b3)
+
+branchGuardB : Loc -> CrashCause -> FinChoiceB -> Either FrontErr RegionEnd
+branchGuardB loc cause choice = do
+  (okB, onOk, b0) <- choice
+  (okA, b1)  <- switchArmE b0 (\ba => map (\(u, bb) => (YieldValue u, bb)) (onOk ba))
+  (badA, b2) <- switchArmE b1 (\bb => Right (CrashAt cause loc, bb))
+  Right (BranchOn okB [(1, okA)] badA, b2)
+
+branchMaybeB : Loc -> CtorInfo -> CtorInfo -> UOpId ->
+               (FnBuilder -> Either FrontErr (UOpId, FnBuilder)) -> FnBuilder -> Either FrontErr RegionEnd
+branchMaybeB loc cNothing cJust cond onJust b0 = do
+  (yesA, b1) <- switchArmE b0 (\ba => onJust ba >>= \(v, ba1) => map (\(u, b2) => (YieldValue u, b2)) (emitCon loc cJust [v] ba1))
+  (noA, b2)  <- switchArmE b1 (\bb => map (\(u, b3) => (YieldValue u, b3)) (emitCon loc cNothing [] bb))
+  Right (BranchOn cond [(1, yesA)] noA, b2)
+
+yieldB : Either FrontErr (UOpId, FnBuilder) -> Either FrontErr RegionEnd
+yieldB = map (\(u, b) => (YieldValue u, b))
+
+||| Pure total builder for every deterministic compiler-synthesized helper.
+||| `Accounted.DerivedSynth` requires equality with `buildSynthRecipe`, so an
+||| unrelated sealed body can never impersonate a synthesized helper.
+export
+buildSynthRecipe : SynthRecipe -> FnInfo -> Either FrontErr RegionEnd
+buildSynthRecipe recipe info =
+  let (pIds, b0) = initFnBuilder info in
+  case (recipe, pIds) of
+    (RListToStr loc _ cCons, [curL, curB]) => do
+      (tagU, b1) <- emitTag loc curL b0
+      (nilA, b2)  <- switchArmE b1 (yieldB . emitBuiltin loc SymStrFreeze [curB])
+      (consA, b3) <- switchArmE b2 (\bb => do
+        (hd, bb1) <- emitField loc cCons 0 curL bb
+        (tl, bb2) <- emitField loc cCons 1 curL bb1
+        (cb', bb3) <- emitStrPutPart loc curB hd bb2
+        Right (TailTo info [tl, cb'], bb3))
+      (defA, b4)  <- switchArmE b3 (\bc => Right (CrashAt CrashNoClauseMatched loc, bc))
+      Right (BranchOn tagU [(0, nilA), (1, consA)] defA, b4)
+    (RStrUnpack loc cNil cCons, [sP, oP, nP]) => do
+      (done, b1) <- emitPrimAlu loc AluSLe TBool [nP, oP] b0
+      (doneA, b2) <- switchArmE b1 (yieldB . emitCon loc cNil [])
+      (stepA, b3) <- switchArmE b2 (\bb => do
+        (ch, bb1) <- emitBuiltin loc SymStrScalarAt [sP, oP] bb
+        (st, bb2) <- emitBuiltin loc SymStrScalarBytes [ch] bb1
+        (no, bb3) <- emitPrimAlu loc AluAdd ti64 [oP, st] bb2
+        (tl, bb4) <- emitCall loc info [sP, no, nP] bb3
+        yieldB (emitCon loc cCons [ch, tl] bb4))
+      Right (BranchOn done [(1, doneA)] stepA, b3)
+    (RStrIsPrefixLoop loc, [pP, sP, oP, nP]) => do
+      (done, b1) <- emitPrimAlu loc AluSLe TBool [nP, oP] b0
+      (doneA, b2) <- switchArmE b1 (\ba => let (tU, ba1) = emitConst (CBool True) ba in Right (YieldValue tU, ba1))
+      (stepA, b3) <- switchArmE b2 (\bb => do
+        (cp, bb1) <- emitBuiltin loc SymStrScalarAt [pP, oP] bb
+        (cs, bb2) <- emitBuiltin loc SymStrScalarAt [sP, oP] bb1
+        (eq, bb3) <- emitPrimAlu loc AluEq TBool [cp, cs] bb2
+        (neA, bb4) <- switchArmE bb3 (\bc => let (fU, bc1) = emitConst (CBool False) bc in Right (YieldValue fU, bc1))
+        (eqA, bb5) <- switchArmE bb4 (\bd => do
+          (st, bd1) <- emitBuiltin loc SymStrScalarBytes [cp] bd
+          (no, bd2) <- emitPrimAlu loc AluAdd ti64 [oP, st] bd1
+          Right (TailTo info [pP, sP, no, nP], bd2))
+        Right (BranchOn eq [(1, eqA)] neA, bb5))
+      Right (BranchOn done [(1, doneA)] stepA, b3)
+    (RStrIsPrefix loc loopInfo, [pP, sP]) => do
+      (pLen, b1) <- emitBuiltin loc SymStrBytesLength [pP] b0
+      (sLen, b2) <- emitBuiltin loc SymStrBytesLength [sP] b1
+      (fits, b3) <- emitPrimAlu loc AluSLe TBool [pLen, sLen] b2
+      (okA, b4) <- switchArmE b3 (\ba => let (z0, ba1) = emitConst (CBits W64 Signed 0) ba in Right (TailTo loopInfo [pP, sP, z0, pLen], ba1))
+      (noA, b5) <- switchArmE b4 (\bb => let (fU, bb1) = emitConst (CBool False) bb in Right (YieldValue fU, bb1))
+      Right (BranchOn fits [(1, okA)] noA, b5)
+    (RStrCharAt loc, [sP, iP]) => do
+      (nU, b1)  <- emitBuiltin loc SymStrLength [sP] b0
+      (iu, b2)  <- emitCast loc CastBitcast (TInt W64 Unsigned) iP b1
+      (nu, b3)  <- emitCast loc CastBitcast (TInt W64 Unsigned) nU b2
+      (okB, b4) <- emitPrimAlu loc AluULt TBool [iu, nu] b3
+      (okA, b5) <- switchArmE b4 (yieldB . emitBuiltin loc SymStrIndex [sP, iP])
+      (noA, b6) <- switchArmE b5 (\ba => let (nul, ba1) = emitConst (CChar '\0') ba in Right (YieldValue nul, ba1))
+      Right (BranchOn okB [(1, okA)] noA, b6)
+    (RArrIdx1D loc cSto jTy, [arrP, jP]) => do
+      (tg, b1) <- emitTag loc arrP b0
+      (stoA, b2) <- switchArmE b1 (\ba => do
+        (sl, ba1) <- emitField loc cSto 1 arrP ba
+        (off, ba2) <- emitFinToI64 loc jP jTy ba1
+        (v, ba3) <- emitArrayAccess loc sl off ReadSlot ba2
+        Right (YieldValue v, ba3))
+      (empA, b3) <- switchArmE b2 (\bb => Right (CrashAt CrashPremiseFalse loc, bb))
+      Right (BranchOn tg [(1, stoA)] empA, b3)
+    (RDecEq loc argTy cEq cYes cNo noH, [aP, bP]) =>
+      let mkYes : FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+          mkYes ba = do (r, ba1) <- emitCon loc cEq [] ba; emitCon loc cYes [r] ba1
+      in case argTy of
+        TUnit => yieldB (mkYes b0)
+        _ => do
+          (isEq, b1) <- if argTy == TBig then natCmpZeroB loc AluEq aP bP b0 else emitPrimAlu loc AluEq TBool [aP, bP] b0
+          (yesA, b2) <- switchArmE b1 (yieldB . mkYes)
+          (noA, b3)  <- switchArmE b2 (\bb => do
+            (_, bl0) <- enterLambda loc noH [] bb
+            (nl, bb2) <- finishBody loc (CrashAt CrashPremiseFalse loc, bl0)
+            yieldB (emitCon loc cNo [nl] bb2))
+          Right (BranchOn isEq [(1, yesA)] noA, b3)
+    (RFinNarrowBig loc cause bound dstTy, [xP]) =>
+      if maybe False (<= 0) bound then Right (CrashAt cause loc, b0)
+      else branchGuardB loc cause (narrowBelowB loc xP bound dstTy b0)
+    (RFinLive loc ty, [lim, val]) =>
+      branchGuardB loc CrashPremiseFalse (liveBelowB loc lim val ty b0)
+    (RFinCrash loc _, []) => Right (CrashAt CrashPremiseFalse loc, b0)
+    (RFinStrengthenBound loc cNothing cJust srcTy dstTy bnd, [xP]) =>
+      if bnd <= 0 then yieldB (emitCon loc cNothing [] b0)
+      else let lim = maybe bnd (min bnd) (finBoundOfTy dstTy) in case srcTy of
+        TBig => narrowBelowB loc xP (Just lim) dstTy b0 >>= \(okB, value, b1) => branchMaybeB loc cNothing cJust okB value b1
+        _ => do
+          (uSrc, srcW, b1) <- emitFinUnwrap loc xP srcTy b0
+          let (bndU, b2) = emitConst (CBits srcW Unsigned lim) b1
+          (okB, b3) <- emitPrimAlu loc AluULt TBool [uSrc, bndU] b2
+          branchMaybeB loc cNothing cJust okB (if dstTy == TBig then emitCast loc CastNumWiden TBig uSrc else emitFinWrap loc uSrc lim dstTy) b3
+    (RFinStrengthenDyn loc cNothing cJust dstTy, [nP, xP]) =>
+      liveBelowB loc nP xP dstTy b0 >>= \(fits, value, b1) => branchMaybeB loc cNothing cJust fits value b1
+    (RUnionFin loc armSpecs, [cell]) => do
+      (tag, b1) <- emitTag loc cell b0
+      (arms, b2) <- buildUnionArms loc cell armSpecs b1
+      (defA, b3) <- switchArmE b2 (\bc => Right (CrashAt CrashPremiseFalse loc, bc))
+      Right (BranchOn tag arms defA, b3)
+    _ => Left (ErrInternal info.mangledName Misfit)
+  where
+    buildUnionArms : Loc -> UOpId -> List (CtorInfo, UnionArmRecipe) -> FnBuilder ->
+                     Either FrontErr (List (Integer, RegionId), FnBuilder)
+    buildUnionArms _ _ [] b = Right ([], b)
+    buildUnionArms loc cell ((ci, kind) :: rest) b = do
+      (armR, b1) <- switchArmE b $ \ba => case kind of
+        UArmZero => let (z, ba1) = emitConst (CBig 0) ba in Right (YieldValue z, ba1)
+        UArmBig => map (\(u, ba1) => (YieldValue u, ba1)) (emitField loc ci 0 cell ba)
+        UArmChild childFn => map (\(u, ba1) => (TailTo childFn [u], ba1)) (emitField loc ci 0 cell ba)
+        UArmFin ty => do
+          (u, ba1) <- emitField loc ci 0 cell ba
+          (raw, _, ba2) <- emitFinUnwrap loc u ty ba1
+          yieldB (emitCast loc CastNumWiden TBig raw ba2)
+      (more, b2) <- buildUnionArms loc cell rest b1
+      Right ((cast ci.ctorId, armR) :: more, b2)
+
+||| Syntax predicate for terms that carry no runtime value at `TUnit`.
+public export
+isUnitSyntax : Term vs -> Bool
+isUnitSyntax (TType {})             = True
+isUnitSyntax (Erased _ Placeholder) = True
+isUnitSyntax (Bind _ _ (Pi {}) _)   = True
+isUnitSyntax _                      = False
+
+||| Exact formal parameter binding description for `SpecializedWorker`.
+public export
+data ParamBind
+  = BindRuntime Ty (Maybe ClosedTerm)
+  | BindStatic ClosedTerm
+  | BindStaticCap ClosedTerm (List Ty)
+  | BindErased
+
+public export
+runtimeTysOf : List ParamBind -> List Ty
+runtimeTysOf [] = []
+runtimeTysOf (BindRuntime ty _ :: rest) = ty :: runtimeTysOf rest
+runtimeTysOf (BindStaticCap _ cs :: rest) = cs ++ runtimeTysOf rest
+runtimeTysOf (_ :: rest) = runtimeTysOf rest
+
+takeExact : (ts : List Ty) -> List UOpId -> Maybe (List (UOpId, Ty), List UOpId)
+takeExact [] us = Just ([], us)
+takeExact (t :: ts) (u :: us) = mapFst ((u, t) ::) <$> takeExact ts us
+takeExact (_ :: _) [] = Nothing
+
+public export
+bindFormals : List ParamBind -> List UOpId -> Maybe (List LocalVal)
+bindFormals [] [] = Just []
+bindFormals (BindRuntime ty Nothing :: bs) (u :: us) = (VRuntime u ty ::) <$> bindFormals bs us
+bindFormals (BindRuntime ty (Just sh) :: bs) (u :: us) = (VRefined u ty sh ::) <$> bindFormals bs us
+bindFormals (BindStatic tm :: bs) us = (VStatic tm ::) <$> bindFormals bs us
+bindFormals (BindStaticCap tm cs :: bs) us = do
+  (pairs, rest) <- takeExact cs us
+  (VStaticCap tm pairs ::) <$> bindFormals bs rest
+bindFormals (BindErased :: bs) us = (VErased ::) <$> bindFormals bs us
+bindFormals _ _ = Nothing
+
+-- Exact coercion transitions consuming `u` and tying `u2, b2` to real emitters.
+public export
+data CoercionStep : FnBuilder -> UOpId -> Ty -> Ty -> FnBuilder -> UOpId -> Type where
+  KeepSame           : CoercionStep b u ty ty b u
+  CoerceInjectUnion  : (0 built : emitCon loc ci [u] b = Right (u2, b2)) ->
+                       CoercionStep b u src (TSum ci.ctorSum) b2 u2
+  CoerceInjectUnit   : (0 built : emitCon loc ci [] b = Right (u2, b2)) ->
+                       CoercionStep b u TUnit (TSum ci.ctorSum) b2 u2
+  CoerceProjectUnion : (0 built : emitSelectMember loc isSole ci u b = Right (u2, b2)) ->
+                       CoercionStep b u (TSum ci.ctorSum) dst b2 u2
+  CoerceUnitFinLit   : (0 lit : emitConst cv b = (u2, b2)) ->
+                       (0 tyEq : constTy cv = dst) ->
+                       CoercionStep b u TUnit dst b2 u2
+  CoerceFinCheckBig  : {0 helper : FnInfo} -> {0 end : RegionEnd} -> {0 chkU : UOpId} ->
+                       (0 recipe : buildSynthRecipe (RFinNarrowBig loc cause mBnd TUnit) helper = Right end) ->
+                       (0 built : emitCall loc helper [u] b = Right (chkU, b2)) ->
+                       CoercionStep b u TBig TBig b2 u
+  CoerceCast         : (0 built : emitCast loc cop dst u b = Right (u2, b2)) ->
+                       CoercionStep b u src dst b2 u2
+  CoerceIntConv      : (0 built : emitIntConvert loc w s u b = Right (u2, b2)) ->
+                       CoercionStep b u src (TInt w s) b2 u2
+  CoerceFinUnwrap    : (0 built : emitFinUnwrap loc u src b = Right (u2, w, b2)) ->
+                       CoercionStep b u src (TInt w Unsigned) b2 u2
+  CoerceFinWrap      : (0 built : emitFinWrap loc u below dst b = Right (u2, b2)) ->
+                       CoercionStep b u src dst b2 u2
+  CoerceFinBelow     : (0 built : emitBelow loc u srcBnd bnd b = Right b2) ->
+                       CoercionStep b u src src b2 u
+  CoerceFinNarrow    : {0 helper : FnInfo} -> {0 end : RegionEnd} ->
+                       (0 recipe : buildSynthRecipe (RFinNarrowBig loc cause mBnd dst) helper = Right end) ->
+                       (0 built : emitCall loc helper [u] b = Right (u2, b2)) ->
+                       CoercionStep b u TBig dst b2 u2
+  CoerceFinCrash     : {0 helper : FnInfo} -> {0 end : RegionEnd} ->
+                       (0 recipe : buildSynthRecipe (RFinCrash loc dst) helper = Right end) ->
+                       (0 built : emitCall loc helper [] b = Right (u2, b2)) ->
+                       CoercionStep b u src dst b2 u2
+  CoerceUnionFin     : {0 helper : FnInfo} -> {0 end : RegionEnd} ->
+                       (0 recipe : buildSynthRecipe (RUnionFin loc arms) helper = Right end) ->
+                       (0 built : emitCall loc helper [u] b = Right (u2, b2)) ->
+                       CoercionStep b u (TSum srcSid) TBig b2 u2
+  CoerceSumTransport : {0 helper : FnInfo} ->
+                       (0 paramOk : helper.paramTys = [(TSum srcSid, Owned)]) ->
+                       (0 retOk : helper.retTy = TSum dstSid) ->
+                       (0 built : emitCall loc helper [u] b = Right (u2, b2)) ->
+                       CoercionStep b u (TSum srcSid) (TSum dstSid) b2 u2
+  CoerceClosWrap     : {0 pIds : List UOpId} -> {0 srcH, dstH : ClosHandle} ->
+                       (0 entered : enterLambda loc dstH [(u, TClosure srcH.closId)] b = Right (pIds, b1)) ->
+                       (0 closed : finishBody loc bodyEnd = Right (u2, b2)) ->
+                       CoercionStep b u (TClosure srcH.closId) (TClosure dstH.closId) b2 u2
+  CoerceMemoWrap     : {0 srcInner, dstInner : Ty} ->
+                       (0 entered : enterMemo loc dstInner [(u, TMemo srcInner)] b = Right ([capU], b1)) ->
+                       (0 forced : emitMemoForce loc capU b1 = Right (fU, srcInner, b2)) ->
+                       (0 inner : CoercionStep b2 fU srcInner dstInner b3 rU) ->
+                       (0 closed : finishBody loc (YieldValue rU, b3) = Right (u2, b4)) ->
+                       CoercionStep b u (TMemo srcInner) (TMemo dstInner) b4 u2
+  CoerceSeq          : (0 s1 : CoercionStep b u src mid b1 u1) ->
+                       (0 s2 : CoercionStep b1 u1 mid dst b2 u2) ->
+                       CoercionStep b u src dst b2 u2
+
+public export
+0 altTree : {0 vars : Scope} -> (alt : CaseAlt vars) -> (vs : Scope ** CaseTree vs)
+altTree (ConCase _ _ args sc) = (Scope.addInner vars args ** sc)
+altTree (DelayCase ty arg sc) = (Scope.addInner vars [ty, arg] ** sc)
+altTree (ConstCase _ sc)      = (vars ** sc)
+altTree (DefaultCase sc)      = (vars ** sc)
+
+public export
+boolConKey : KnownDataCon -> Maybe Integer
+boolConKey DCFalse = Just 0
+boolConKey DCTrue  = Just 1
+boolConKey _       = Nothing
+
+public export
+constToSwitchKey : Constant -> Maybe Integer
+constToSwitchKey (I n) = Just (cast n);   constToSwitchKey (I8 n) = Just (cast n);  constToSwitchKey (I16 n) = Just (cast n)
+constToSwitchKey (I32 n) = Just (cast n); constToSwitchKey (I64 n) = Just (cast n); constToSwitchKey (B8 n) = Just (cast n)
+constToSwitchKey (B16 n) = Just (cast n); constToSwitchKey (B32 n) = Just (cast n); constToSwitchKey (B64 n) = Just (cast n)
+constToSwitchKey (Ch c) = Just (cast (ord c)); constToSwitchKey _ = Nothing
+
+public export
+data SwitchKeyOf : (scrTy : Ty) -> (sumCtors : List CtorInfo) -> CaseAlt vars -> Integer -> Type where
+  KeyBool  : {0 kc : KnownDataCon} -> (0 dc : classifyDataCon cn = Just kc) ->
+             (0 keyEq : boolConKey kc = Just key) ->
+             SwitchKeyOf TBool [] (ConCase cn tag args sc) key
+  KeySum   : {0 ci : CtorInfo} -> (0 inSum : Elem ci sumCtors) ->
+             (0 scrEq : ci.ctorSum = sid) ->
+             (0 named : ci.ctorName = cn) -> (0 keyEq : cast ci.ctorId = key) ->
+             SwitchKeyOf (TSum sid) sumCtors (ConCase cn tag args sc) key
+  KeyNatZ  : (0 dc : classifyDataCon cn = Just DCZ) ->
+             SwitchKeyOf TBig [] (ConCase cn tag args sc) 1
+  KeyFinZ  : (0 dc : classifyDataCon cn = Just DCFZ) ->
+             SwitchKeyOf (TFin bnd) [] (ConCase cn tag args sc) 1
+  KeyConst : (0 keyEq : constToSwitchKey c = Just key) ->
+             SwitchKeyOf scrTy [] (ConstCase c sc) key
+
+||| Convert an erased-position mask and projected `(UOpId, Ty)` pairs into
+||| exact `LocalVal` bindings (`Nothing` on length/mask mismatch).
+public export
+maskToLocalVals : List Bool -> List (UOpId, Ty) -> Maybe (List LocalVal)
+maskToLocalVals [] [] = Just []
+maskToLocalVals (True :: es) ps = (VErased ::) <$> maskToLocalVals es ps
+maskToLocalVals (False :: es) ((u, t) :: ps) = (VRuntime u t ::) <$> maskToLocalVals es ps
+maskToLocalVals _ _ = Nothing
+
+||| Derives the exact lexical environment and builder state entering a case
+||| alternative from the scrutinee local, its type, and the sum's closed
+||| constructor list. Zero floating `env'`.
+public export
+data AltEnv : {0 vars : Scope} -> LocalEnv vars -> (idx : Nat) -> (0 p : IsVar nm idx vars) ->
+              (scrTy : Ty) -> (sumCtors : List CtorInfo) ->
+              (alt : CaseAlt vars) -> FnBuilder ->
+              LocalEnv (fst (altTree alt)) -> FnBuilder -> Type where
+  AltEnvDef       : AltEnv env idx p scrTy sumCtors (DefaultCase sc) b env b
+  AltEnvConst     : AltEnv env idx p scrTy sumCtors (ConstCase c sc) b env b
+  AltEnvDelay     : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                    {0 env : LocalEnv vars} -> {0 tyNm, argNm : Name} ->
+                    {0 sc : CaseTree (Scope.addInner vars [tyNm, argNm])} ->
+                    {0 extEnv : LocalEnv (Scope.addInner vars [tyNm, argNm])} ->
+                    (0 read : rtValOf (lookupLocal idx env p) = Just (u, TMemo innerTy)) ->
+                    (0 forced : emitMemoForce loc u b = Right (fU, innerTy, b1)) ->
+                    (0 bound : prependLocalsExact [tyNm, argNm] [VErased, VRuntime fU innerTy] env = Just extEnv) ->
+                    AltEnv env idx p (TMemo innerTy) sumCtors (DelayCase tyNm argNm sc) b extEnv b1
+  AltEnvConSum    : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                    {0 env : LocalEnv vars} -> {0 cargs : Scope} ->
+                    {0 sc : CaseTree (Scope.addInner vars cargs)} ->
+                    {0 ci : CtorInfo} -> {0 pairs : List (UOpId, Ty)} -> {0 vals : List LocalVal} ->
+                    {0 extEnv : LocalEnv (Scope.addInner vars cargs)} ->
+                    (0 inSum : Elem ci sumCtors) ->
+                    (0 scrEq : ci.ctorSum = sid) ->
+                    (0 live : ci.isImpossible = False) ->
+                    (0 named : ci.ctorName = cn) ->
+                    (0 read : rtValOf (lookupLocal idx env p) = Just (cell, TSum sid)) ->
+                    (0 projected : emitFields loc ci cell b = Right (pairs, b1)) ->
+                    (0 masked : maskToLocalVals ci.erasedPos pairs = Just vals) ->
+                    (0 bound : prependLocalsExact cargs vals env = Just extEnv) ->
+                    AltEnv env idx p (TSum sid) sumCtors (ConCase cn tag cargs sc) b extEnv b1
+  AltEnvConScalar : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                    {0 env : LocalEnv vars} -> {0 cargs : Scope} ->
+                    {0 sc : CaseTree (Scope.addInner vars cargs)} ->
+                    {0 extEnv : LocalEnv (Scope.addInner vars cargs)} ->
+                    (0 noPayload : (scrTy == TBool || scrTy == TUnit || scrTy == TFin 1) = True) ->
+                    (0 bound : prependLocalsExact cargs (replicate (length cargs) VErased) env = Just extEnv) ->
+                    AltEnv env idx p scrTy sumCtors (ConCase cn tag cargs sc) b extEnv b
+  AltEnvConErased : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                    {0 env : LocalEnv vars} -> {0 cargs : Scope} ->
+                    {0 sc : CaseTree (Scope.addInner vars cargs)} ->
+                    {0 extEnv : LocalEnv (Scope.addInner vars cargs)} ->
+                    (0 read : lookupLocal idx env p = VErased) ->
+                    (0 bound : prependLocalsExact cargs (replicate (length cargs) VErased) env = Just extEnv) ->
+                    AltEnv env idx p scrTy sumCtors (ConCase cn tag cargs sc) b extEnv b
+  AltEnvConWrap   : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                    {0 env : LocalEnv vars} -> {0 cargs : Scope} -> {0 slot : Nat} ->
+                    {0 sc : CaseTree (Scope.addInner vars cargs)} ->
+                    {0 extEnv : LocalEnv (Scope.addInner vars cargs)} ->
+                    (0 read : rtValOf (lookupLocal idx env p) = Just (u, TClosure cid)) ->
+                    (0 bound : prependLocalsExact cargs
+                                 (map (\i => if i == slot then VRuntime u (TClosure cid) else VErased)
+                                      (take (length cargs) [0 .. length cargs])) env = Just extEnv) ->
+                    AltEnv env idx p (TClosure cid) sumCtors (ConCase cn tag cargs sc) b extEnv b
+  AltEnvConStatic : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                    {0 env : LocalEnv vars} -> {0 sTm : ClosedTerm} -> {0 cargs : Scope} ->
+                    {0 sc : CaseTree (Scope.addInner vars cargs)} ->
+                    {0 extEnv : LocalEnv (Scope.addInner vars cargs)} ->
+                    (0 read : lookupLocal idx env p = VStatic sTm) ->
+                    (0 bound : prependLocalsExact cargs (map VStatic (snd (unwindApp sTm))) env = Just extEnv) ->
+                    AltEnv env idx p scrTy sumCtors (ConCase cn tag cargs sc) b extEnv b
+
+||| Convert an erased-position mask and runtime field types into per-slot
+||| expectations (`Nothing` = erased/skipped, `Just ty` = evaluated at `ty`).
+public export
+maskToSlots : List Bool -> List Ty -> Maybe (List (Maybe Ty))
+maskToSlots [] [] = Just []
+maskToSlots (True :: es) ts = (Nothing ::) <$> maskToSlots es ts
+maskToSlots (False :: es) (t :: ts) = (Just t ::) <$> maskToSlots es ts
+maskToSlots _ _ = Nothing
+
+||| Strict inertness predicate for `Let` elimination: ONLY syntactic values
+||| that cannot diverge or crash (`Lam`, `TDelay`, `PrimVal`, `TType`,
+||| `Erased Placeholder`, 0-arity `DataCon`, `Local`). NEVER `App` or `TForce`.
+public export
+isInertVal : Term vs -> Bool
+isInertVal (Bind _ _ (Lam {}) _)   = True
+isInertVal (TDelay {})             = True
+isInertVal (PrimVal {})            = True
+isInertVal (TType {})              = True
+isInertVal (Erased _ Placeholder)  = True
+isInertVal (Ref _ (DataCon _ 0) _) = True
+isInertVal (Local {})              = True
+isInertVal (As _ _ _ p)            = isInertVal p
+isInertVal _                       = False
+
+||| Extract multiplicity and RHS from `Let` or `PLet` binders.
+public export
+letParts : Binder (Term vs) -> Maybe (RigCount, Term vs)
+letParts (Let _ rig val _)  = Just (rig, val)
+letParts (PLet _ rig val _) = Just (rig, val)
+letParts _                  = Nothing
+
+||| Exact witness that `payload` is an actual argument in `args`.
+public export
+data IsPayloadArg : Term vs -> List (Term vs) -> Type where
+  PayloadHere  : IsPayloadArg x (x :: rest)
+  PayloadThere : IsPayloadArg x rest -> IsPayloadArg x (y :: rest)
+
+||| Witness tying `VStaticCap` lambda-peeling to the exact captured term and
+||| runtime capture list (zero free `extEnv`/`bodyTm`).
+public export
+data PeeledCaps : LocalEnv vs -> Term vs -> List (UOpId, Ty) -> List (Term vs) ->
+                  (ws : Scope ** (LocalEnv ws, Term ws, List (Term ws))) -> Type where
+  PeelNil  : PeeledCaps env body [] args (_ ** (env, body, args))
+  PeelCons : {0 x : Name} -> {0 sc : Term (x :: vs)} -> {0 rest : List (UOpId, Ty)} ->
+             PeeledCaps (LCons {x} (VRuntime u t) env) sc rest (map (weakenNs (the (SizeOf [x]) (suc zero))) args) out ->
+             PeeledCaps env (Bind fc x (Lam lfc r info dom) sc) ((u, t) :: rest) args out
+
+||| Witness tying a branch control call's condition and branch terms to `args`.
+public export
+data BranchArgs : List (Term vs) -> Term vs -> Term vs -> Term vs -> Type where
+  BrIf4 : BranchArgs [tyTm, c, t, f] c t f
+  BrIf3 : BranchArgs [c, t, f] c t f
+  BrAnd : BranchArgs [c, t] c t (PrimVal EmptyFC (Ch '\0'))
+  BrOr  : BranchArgs [c, f] c (PrimVal EmptyFC (Ch '\1')) f
+
+||| Exact call exit witness matching `m : CallDest`.
+public export
+data CallExit : (m : CallDest) -> Loc -> FnInfo -> List UOpId -> FnBuilder -> CallOut m -> Type where
+  ExitTail : CallExit DestTail loc info uids b (TailTo info uids, b)
+  ExitExpr : (0 built : emitCall loc info uids b = Right (u, b1)) ->
+             CallExit DestExpr loc info uids b (u, b1)
+
+public export
+data ScrutineeOf : LocalEnv vars -> (idx : Nat) -> (0 p : IsVar nm idx vars) ->
+                   (scrTy : Ty) -> (sumCtors : List CtorInfo) ->
+                   FnBuilder -> FnBuilder -> UOpId -> Type where
+  ScrutDirect : (0 read : rtValOf (lookupLocal idx env p) = Just (u, scrTy)) ->
+                ScrutineeOf env idx p scrTy sumCtors b b u
+  ScrutTag    : (0 read : rtValOf (lookupLocal idx env p) = Just (cell, TSum sid)) ->
+                (0 tagged : emitTag loc cell b = Right (tagU, b1)) ->
+                ScrutineeOf env idx p (TSum sid) sumCtors b b1 tagU
+  ScrutNatZ   : (0 read : rtValOf (lookupLocal idx env p) = Just (n, TBig)) ->
+                (0 zBuilt : emitConst (CBig 0) b = (z, b0)) ->
+                (0 cmp : emitBuiltin loc SymBigCmp [n, z] b0 = Right (ord, b1)) ->
+                (0 z32Built : emitConst (CBits W32 Signed 0) b1 = (z32, b2)) ->
+                (0 eq : emitPrimAlu loc AluEq TBool [ord, z32] b2 = Right (isZ, b3)) ->
+                ScrutineeOf env idx p TBig [] b b3 isZ
+  ScrutFinZ   : (0 read : rtValOf (lookupLocal idx env p) = Just (f, TFin bnd)) ->
+                (0 unwrapped : emitFinUnwrap loc f (TFin bnd) b = Right (raw, w, b0)) ->
+                (0 zBuilt : emitConst (CBits w Unsigned 0) b0 = (z, b1)) ->
+                (0 eq : emitPrimAlu loc AluEq TBool [raw, z] b1 = Right (isZ, b2)) ->
+                ScrutineeOf env idx p (TFin bnd) [] b b2 isZ
+  ScrutUnion  : {0 ci : CtorInfo} ->
+                (0 inSum : Elem ci sumCtors) ->
+                (0 scrEq : ci.ctorSum = sid) ->
+                (0 fieldEq : ci.fieldTys = [innerTy]) ->
+                (0 read : rtValOf (lookupLocal idx env p) = Just (cell, TSum sid)) ->
+                (0 proj : emitField loc ci 0 cell b = Right (u, b1)) ->
+                ScrutineeOf env idx p innerTy sumCtors b b1 u
+
+||| Witness tying a constant-chain equality comparison to the exact scrutinee
+||| local and constant literal in `b -> b1`.
+public export
+data ConstCmp : LocalEnv vars -> (idx : Nat) -> (0 p : IsVar nm idx vars) ->
+                Constant -> FnBuilder -> UOpId -> FnBuilder -> Type where
+  CmpDirect : (0 read : rtValOf (lookupLocal idx env p) = Just (sU, sTy)) ->
+              (0 lit : emitConst cv b = (cU, b1)) ->
+              (0 matches : constToUOp c = Just cv) ->
+              (0 eq : emitPrimAlu loc AluEq TBool [sU, cU] b1 = Right (eqU, b2)) ->
+              ConstCmp env idx p c b eqU b2
+  CmpSym    : {0 sym : BuiltinSym} -> {0 nonService : isServiceSym sym = False} -> {0 sTy : Ty} ->
+              (0 read : rtValOf (lookupLocal idx env p) = Just (sU, sTy)) ->
+              (0 lit : emitConst cv b = (cU, b1)) ->
+              (0 matches : constToUOp c = Just cv) ->
+              (0 cmp : emitBuiltin loc sym {nonService} [sU, cU] b1 = Right (ord, b2)) ->
+              (0 z32 : emitConst (CBits W32 Signed 0) b2 = (zU, b3)) ->
+              (0 eq : emitPrimAlu loc AluEq TBool [ord, zU] b3 = Right (eqU, b4)) ->
+              ConstCmp env idx p c b eqU b4
+
+||| Witness establishing the exact closed constructor count of a switched type.
+public export
+data FullSwitchArity : Ty -> List CtorInfo -> Nat -> Type where
+  ArityBool : FullSwitchArity TBool [] 2
+  AritySum  : (0 nonEmpty : NonEmpty ctors) ->
+              (0 sameSum : all (\c => c.ctorSum == sid) ctors = True) ->
+              (0 len : length ctors = n) -> FullSwitchArity (TSum sid) ctors n
+
+||| Witness that `alt` is the FIRST matching alternative for a closed static value.
+public export
+data StaticSelect : ClosedTerm -> List (CaseAlt vars) -> CaseAlt vars -> Type where
+  SelDefault  : StaticSelect tm (DefaultCase sc :: rest) (DefaultCase sc)
+  SelConHit   : (0 hd : fst (unwindApp tm) = Ref fc (DataCon tag ar) cn) ->
+                (0 eq : cn = altCn) ->
+                StaticSelect tm (ConCase altCn altTag args sc :: rest) (ConCase altCn altTag args sc)
+  SelConSkip  : (0 hd : fst (unwindApp tm) = Ref fc (DataCon tag ar) cn) ->
+                (0 neq : Not (cn = altCn)) ->
+                StaticSelect tm rest chosen ->
+                StaticSelect tm (ConCase altCn altTag args sc :: rest) chosen
+  SelConstHit : StaticSelect (PrimVal fc c) (ConstCase c sc :: rest) (ConstCase c sc)
+  SelConstSkp : (0 neq : Not (c1 = c2)) ->
+                StaticSelect (PrimVal fc c1) rest chosen ->
+                StaticSelect (PrimVal fc c1) (ConstCase c2 sc :: rest) chosen
+  SelDelayHit : StaticSelect (TDelay fc d ty arg) (DelayCase tyNm argNm sc :: rest) (DelayCase tyNm argNm sc)
+
+||| Witness that every alternative in `alts` other than `chosen` is dead.
+public export
+data DeadAlt : CaseAlt vars -> Type where
+  DeadConImp   : DeadAlt (ConCase cn tag args Impossible)
+  DeadConUnm   : DeadAlt (ConCase cn tag args Unmatched)
+  DeadConstImp : DeadAlt (ConstCase c Impossible)
+  DeadConstUnm : DeadAlt (ConstCase c Unmatched)
+  DeadDefImp   : DeadAlt (DefaultCase Impossible)
+  DeadDefUnm   : DeadAlt (DefaultCase Unmatched)
+
+public export
+data ErasedUnique : List (CaseAlt vars) -> CaseAlt vars -> Type where
+  UniqHere  : All DeadAlt rest -> ErasedUnique (chosen :: rest) chosen
+  UniqThere : DeadAlt other -> ErasedUnique rest chosen -> ErasedUnique (other :: rest) chosen
+
+||| Exact witness that a single alternative of a `Case` may be selected without
+||| a runtime switch. Zero bare `Elem`, zero arbitrary multi-ctor `TSum`, and
+||| builder transitions live strictly in `AltEnv` (no double force).
+public export
+data SingleAltReason : LocalEnv vars -> (idx : Nat) -> (0 p : IsVar nm idx vars) ->
+                       (scrTy : Ty) -> (sumCtors : List CtorInfo) ->
+                       List (CaseAlt vars) -> CaseAlt vars -> Type where
+  PickOnlyDefault  : SingleAltReason env idx p scrTy sumCtors [DefaultCase sc] (DefaultCase sc)
+  PickDelayForce   : (0 read : rtValOf (lookupLocal idx env p) = Just (u, TMemo ty)) ->
+                     SingleAltReason env idx p (TMemo ty) sumCtors (DelayCase tyNm arg sc :: rest) (DelayCase tyNm arg sc)
+  PickSoleUnit     : (0 read : rtValOf (lookupLocal idx env p) = Just (u, TUnit)) ->
+                     (0 dc : classifyDataCon cn = Just DCMkUnit) ->
+                     SingleAltReason env idx p TUnit [] (ConCase cn tag [] sc :: rest) (ConCase cn tag [] sc)
+  PickSoleFin1     : (0 read : rtValOf (lookupLocal idx env p) = Just (u, TFin 1)) ->
+                     (0 dc : classifyDataCon cn = Just DCFZ) ->
+                     SingleAltReason env idx p (TFin 1) [] (ConCase cn tag cargs sc :: rest) (ConCase cn tag cargs sc)
+  PickSoleSum      : {0 ci : CtorInfo} ->
+                     (0 read : rtValOf (lookupLocal idx env p) = Just (u, TSum ci.ctorSum)) ->
+                     (0 sole : sumCtors = [ci]) ->
+                     (0 live : ci.isImpossible = False) ->
+                     (0 named : ci.ctorName = cn) ->
+                     SingleAltReason env idx p (TSum ci.ctorSum) sumCtors (ConCase cn tag cargs sc :: rest) (ConCase cn tag cargs sc)
+  PickSoleIONew    : (0 read : rtValOf (lookupLocal idx env p) = Just (u, TClosure cid)) ->
+                     SingleAltReason env idx p (TClosure cid) sumCtors (ConCase cn tag cargs sc :: rest) (ConCase cn tag cargs sc)
+  PickStaticMatch  : (0 read : lookupLocal idx env p = VStatic sTm) ->
+                     (0 sel : StaticSelect sTm alts alt) ->
+                     SingleAltReason env idx p scrTy sumCtors alts alt
+  PickErasedSingle : (0 read : lookupLocal idx env p = VErased) ->
+                     (0 uniq : ErasedUnique alts alt) ->
+                     SingleAltReason env idx p scrTy sumCtors alts alt
+
+||| One captured member of a polymorphic function family (single source of
+||| truth shared by `Builder.PolyArm`, `State`, `Expr`, and `Lower`).
+public export
+record PolyMember where
+  constructor MkPolyMember
+  pmCtor   : CtorInfo
+  pmCapTm  : ClosedTerm
+  pmCapKey : List KeyNode
+  pmFc     : FC
+
+||| Exact parameter ABI for a polymorphic dispatch worker.
+public export
+polyParamTys : Nat -> Either ClosedTerm (Ty, OwnershipMode) -> List (Ty, OwnershipMode)
+polyParamTys sid (Left _)         = [(TSum sid, Owned)]
+polyParamTys sid (Right (dom, m)) = [(TSum sid, Owned), (dom, m)]
+
+||| Sealed witness tying a polymorphic dispatch worker `FnInfo` to its exact
+||| checked world, polymorphic sum ID, specialization key, and member spine.
+||| Constructible ONLY via `sealPolyDispatch` from a sealed `DerivedPoly` proof.
+export
+data PolyDispatchFn : (0 w : CheckedWorld) -> (0 polySid : Nat) ->
+                      (0 key : Either ClosedTerm (Ty, OwnershipMode)) ->
+                      (0 mems : List PolyMember) ->
+                      (0 siteFn : FnInfo) -> Type where
+  MkPolyDispatchFn : PolyDispatchFn w polySid key mems siteFn
+
+||| Shared member-indexed arm spine for polymorphic dispatch and sum transport.
+||| `ArmsNil` matches ONLY the empty member/constructor list.
+public export
+data ArmSpine : (a -> FnBuilder -> FnBuilder -> (Integer, RegionId) -> Type) ->
+                List a -> FnBuilder -> FnBuilder -> List (Integer, RegionId) -> Type where
+  ArmsNil  : ArmSpine armP [] b b []
+  ArmsCons : {0 b1, b2 : FnBuilder} ->
+             (0 hd : armP x b b1 arm) ->
+             (0 tl : ArmSpine armP xs b1 b2 rest) ->
+             ArmSpine armP (x :: xs) b b2 (arm :: rest)
+
+||| Exact witness tying a rewritten RHS emission back to its matched runtime
+||| operand IDs, constructor/call emitter, and output state.
+public export
+data CheckedRHS : List UOpId -> Ty -> FnBuilder -> (m : CallDest) -> CallOut m -> Type where
+  RWVar   : (0 inScope : Elem u uids) ->
+            (0 tyOk : tyOfNode b u = Just wantTy) ->
+            CheckedRHS uids wantTy b m (liftCallOut m (u, b))
+  RWConst : (0 cv : ConstVal) -> (0 matches : constToUOp c = Just cv) ->
+            (0 tyOk : constTy cv = wantTy) ->
+            (0 built : emitConst cv b = (u, b1)) ->
+            CheckedRHS uids wantTy b m (liftCallOut m (u, b1))
+  RWCon   : {0 ci : CtorInfo} -> {0 fUids : List UOpId} ->
+            (0 built : emitCon loc ci fUids b = Right (u, b1)) ->
+            (0 tyOk : TSum ci.ctorSum = wantTy) ->
+            CheckedRHS uids wantTy b m (liftCallOut m (u, b1))
+  RWCall  : {0 fnInfo : FnInfo} -> {0 aUids : List UOpId} ->
+            (0 retOk : fnInfo.retTy = wantTy) ->
+            (0 exitOk : CallExit m loc fnInfo aUids b out) ->
+            CheckedRHS uids wantTy b m out
+
+-- Syntax-directed lowering derivation tying every emitted instruction and
+-- terminator back to its exact source term, declaration, telescopic spine,
+-- and `targetTy tgt`. Zero `EmitStep`, zero unconstrained `out`, zero catch-all.
+mutual
+  ||| Telescopic spine lowering: consumes `slots` and `args` in strict lockstep,
+  ||| outputting runtime `UOpId`s, exact remaining `rem` suffix, and threaded builder.
+  export
+  data LoweredSpine : CheckedWorld -> Maybe Name -> LocalEnv vs ->
+                      List (Maybe Ty) -> List (Term vs) -> FnBuilder ->
+                      List UOpId -> List (Term vs) -> FnBuilder -> Type where
+    SpineDone : LoweredSpine w owner env [] rest b [] rest b
+    SpineSkip : (0 tailOk : LoweredSpine w owner env slots rest b us rem b1) ->
+                LoweredSpine w owner env (Nothing :: slots) (a :: rest) b us rem b1
+    SpineEval : (0 headOk : Lowered w owner env (TargetReturn ty) (unwindApp a) b DestExpr (u, b1)) ->
+                (0 tailOk : LoweredSpine w owner env slots rest b1 us rem b2) ->
+                LoweredSpine w owner env (Just ty :: slots) (a :: rest) b (u :: us) rem b2
+
+  export
+  data AppliedChain : CheckedWorld -> Maybe Name -> LocalEnv vs -> FnBuilder -> UOpId -> Ty ->
+                      List (Term vs) -> FnBuilder -> UOpId -> Ty -> Type where
+    ApplyDone       : AppliedChain w owner env b u ty [] b u ty
+    ApplyClosErased : {0 h : ClosHandle} ->
+                      (0 erased : h.closBinder = ErasedBinder) ->
+                      (0 built : emitApplyHandle h u [] b = Right (u1, b1)) ->
+                      (0 rest : AppliedChain w owner env b1 u1 h.retTy more b2 u2 ret) ->
+                      AppliedChain w owner env b u (TClosure h.closId) (a :: more) b2 u2 ret
+    ApplyClosRt     : {0 h : ClosHandle} -> {0 dom : Ty} -> {0 mode : OwnershipMode} ->
+                      (0 rtBinder : h.closBinder = RuntimeBinder dom mode) ->
+                      (0 argOk : Lowered w owner env (TargetReturn dom) (unwindApp a) b DestExpr (aU, b1)) ->
+                      (0 built : emitApplyHandle h u [aU] b1 = Right (u2, b2)) ->
+                      (0 rest : AppliedChain w owner env b2 u2 h.retTy more b3 u3 ret) ->
+                      AppliedChain w owner env b u (TClosure h.closId) (a :: more) b3 u3 ret
+    ApplyPolyStatic : {0 siteFn : FnInfo} ->
+                      (0 paramOk : siteFn.paramTys = polyParamTys sid (Left (substStaticEnv env a))) ->
+                      (0 built : emitCall loc siteFn [u] b = Right (u1, b1)) ->
+                      (0 rest : AppliedChain w owner env b1 u1 siteFn.retTy more b2 u2 ret) ->
+                      AppliedChain w owner env b u (TSum sid) (a :: more) b2 u2 ret
+    ApplyPolyRt     : {0 siteFn : FnInfo} -> {0 dom : Ty} -> {0 mode : OwnershipMode} ->
+                      (0 paramOk : siteFn.paramTys = polyParamTys sid (Right (dom, mode))) ->
+                      (0 argOk : Lowered w owner env (TargetReturn dom) (unwindApp a) b DestExpr (aU, b1)) ->
+                      (0 built : emitCall loc siteFn [u, aU] b1 = Right (u2, b2)) ->
+                      (0 rest : AppliedChain w owner env b2 u2 siteFn.retTy more b3 u3 ret) ->
+                      AppliedChain w owner env b u (TSum sid) (a :: more) b3 u3 ret
+
+  export
+  data Lowered : CheckedWorld -> Maybe Name -> LocalEnv vs -> LowerTarget ->
+                 (Term vs, List (Term vs)) -> FnBuilder -> (m : CallDest) -> CallOut m -> Type where
+    ReadLocal : {0 p : IsVar nm i vs} -> {0 ty : Ty} ->
+                (0 read : rtValOf (lookupLocal i env p) = Just (u, ty)) ->
+                (0 retOk : ty = targetTy tgt) ->
+                Lowered w owner env tgt (Local fc hint i p, []) b m (liftCallOut m (u, b))
+    ReadErased : {0 p : IsVar nm i vs} ->
+                 (0 read : lookupLocal i env p = VErased) ->
+                 (0 unit : targetTy tgt = TUnit) ->
+                 (0 built : emitConst CUnit b = (u, b1)) ->
+                 Lowered w owner env tgt (Local fc hint i p, []) b m (liftCallOut m (u, b1))
+    FollowStatic : {0 p : IsVar nm i vs} ->
+                   (0 read : lookupLocal i env p = VStatic sTm) ->
+                   (0 inner : Lowered w owner env tgt (unwindApp (foldl (App fc) (weakenClosed env sTm) args)) b m out) ->
+                   Lowered w owner env tgt (Local fc hint i p, args) b m out
+    FollowStaticCap : {0 p : IsVar nm i vs} ->
+                      (0 read : lookupLocal i env p = VStaticCap capTm caps) ->
+                      (0 peeled : PeeledCaps env (weakenClosed env capTm) caps args (ws ** (extEnv, bodyTm, wArgs))) ->
+                      (0 inner : Lowered w owner extEnv tgt (unwindApp (foldl (App fc) bodyTm wArgs)) b m out) ->
+                      Lowered w owner env tgt (Local fc hint i p, args) b m out
+    EmitLit : (0 cv : ConstVal) -> (0 matches : constToUOp c = Just cv) ->
+              (0 retOk : constTy cv = targetTy tgt) ->
+              (0 built : emitConst cv b = (u, b1)) ->
+              Lowered w owner env tgt (PrimVal fc c, []) b m (liftCallOut m (u, b1))
+    EmitLitFloat : (0 bits : Bits64) -> (0 enc : DoubleBits d bits) ->
+                   (0 retOk : targetTy tgt = TF64) ->
+                   (0 built : emitConst (CF64 bits) b = (u, b1)) ->
+                   Lowered w owner env tgt (PrimVal fc (Db d), []) b m (liftCallOut m (u, b1))
+    EmitUnitSyntax : (0 syn : isUnitSyntax tm = True) ->
+                     (0 unit : targetTy tgt = TUnit) ->
+                     (0 built : emitConst CUnit b = (u, b1)) ->
+                     Lowered w owner env tgt (tm, []) b m (liftCallOut m (u, b1))
+    EmitScalarCon : (0 kc : KnownDataCon) -> (0 cv : ConstVal) ->
+                    (0 named : classifyDataCon dn = Just kc) ->
+                    (0 val : scalarConConst kc = Just cv) ->
+                    (0 retOk : constTy cv = targetTy tgt) ->
+                    (0 built : emitConst cv b = (u, b1)) ->
+                    Lowered w owner env tgt (Ref fc (DataCon tag ar) dn, []) b m (liftCallOut m (u, b1))
+    EmitSumCon : {0 decl : Declaration w gd} -> {0 fields : List UOpId} -> {0 ci : CtorInfo} ->
+                 {0 slots : List (Maybe Ty)} ->
+                 (0 named : declarationName decl = dn) ->
+                 (0 ctorNamed : ci.ctorName = dn) ->
+                 (0 retOk : TSum ci.ctorSum = targetTy tgt) ->
+                 (0 slotOk : maskToSlots ci.erasedPos ci.fieldTys = Just slots) ->
+                 (0 spineOk : LoweredSpine w owner env slots args b fields [] b1) ->
+                 (0 built : emitCon loc ci fields b1 = Right (u, b2)) ->
+                 Lowered w owner env tgt (Ref fc (DataCon tag ar) dn, args) b m (liftCallOut m (u, b2))
+    EmitNewtypeCon : {0 decl : Declaration w gd} ->
+                     (0 inArgs : IsPayloadArg payload args) ->
+                     (0 inner : Lowered w owner env tgt (unwindApp payload) b m out) ->
+                     Lowered w owner env tgt (Ref fc (DataCon tag ar) dn, args) b m out
+    EmitTyConUnit : {0 tn : Name} -> {0 slots : List (Maybe Ty)} -> {0 uids : List UOpId} ->
+                    (0 spineOk : LoweredSpine w owner env slots args b uids [] b1) ->
+                    (0 unit : targetTy tgt = TUnit) ->
+                    (0 built : emitConst CUnit b1 = (u, b2)) ->
+                    Lowered w owner env tgt (Ref fc (TyCon ar) tn, args) b m (liftCallOut m (u, b2))
+    Crossed : {0 args : List (Term vs)} -> (0 law : Crossing w gd args) ->
+              (0 operand : Lowered w owner env tgt (unwindApp (selected law)) (reserve b) m result) ->
+              (0 exact : discharge m args law fc env (targetTy tgt) b key result = Right out) ->
+              Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m out
+    EmitDirectCall : {0 decl : Declaration w gd} -> {0 execIO : Bool} -> {0 info : FnInfo} ->
+                     {0 erasedMask : List Bool} -> {0 slots : List (Maybe Ty)} -> {0 uids : List UOpId} ->
+                     (0 called : CalledFn w decl execIO info) ->
+                     (0 retOk : info.retTy = targetTy tgt) ->
+                     (0 slotOk : maskToSlots erasedMask (map Builtin.fst info.paramTys) = Just slots) ->
+                     (0 spineOk : LoweredSpine w owner env slots args b uids [] b1) ->
+                     (0 exitOk : CallExit m loc info uids b1 out) ->
+                     Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m out
+    EmitService : {0 decl : Declaration w gd} -> {0 sym : BuiltinSym} ->
+                  {0 erasedMask : List Bool} -> {0 slots : List (Maybe Ty)} -> {0 uids : List UOpId} ->
+                  (0 allowed : isServiceSym sym = True) ->
+                  (0 granted : Granted sources decl (Service sym)) ->
+                  (0 retOk : (builtinExtSym sym).ret = targetTy tgt) ->
+                  (0 slotOk : maskToSlots erasedMask (map Builtin.fst (builtinExtSym sym).params) = Just slots) ->
+                  (0 spineOk : LoweredSpine w owner env slots args b uids [] b1) ->
+                  (0 built : emitService loc {sources} {decl} sym granted uids b1 = Right (u, b2)) ->
+                  Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m (liftCallOut m (u, b2))
+    EmitImport : {0 decl : Declaration w gd} -> {0 leaf : RustLeaf} ->
+                 {0 erasedMask : List Bool} -> {0 slots : List (Maybe Ty)} -> {0 uids : List UOpId} ->
+                 (0 granted : Granted sources decl (ImportLeaf leaf)) ->
+                 (0 retOk : leaf.result = targetTy tgt) ->
+                 (0 slotOk : maskToSlots erasedMask leaf.operands = Just slots) ->
+                 (0 spineOk : LoweredSpine w owner env slots args b uids [] b1) ->
+                 (0 built : emitImport loc imports {sources} {decl} leaf granted uids b1 = Right (u, b2)) ->
+                 Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m (liftCallOut m (u, b2))
+    EmitPrim : {0 arity : Nat} -> {0 op : PrimFn arity} -> {0 uids : List UOpId} ->
+               (0 spineOk : LoweredSpine w owner env (map Just (primArgTys op)) args b uids [] b1) ->
+               (0 built : lowerPrimValue fc op uids b1 = Right (u, b2)) ->
+               (0 retOk : tyOfNode b2 u = Just (targetTy tgt)) ->
+               Lowered w owner env tgt (Ref fc Func fn, args) b m (liftCallOut m (u, b2))
+    EmitPrimCrash : Lowered w owner env tgt (Ref fc Func fn, args) b DestTail (CrashAt CrashUserMessage loc, b)
+    EmitPrimCrashMsg : (0 inArgs : IsPayloadArg msgTm args) ->
+                       (0 msgOk : Lowered w owner env (TargetReturn TStr) (unwindApp msgTm) b DestExpr (mU, b1)) ->
+                       Lowered w owner env tgt (Ref fc Func fn, args) b DestTail (CrashMessage loc mU, b1)
+    EmitHook : {0 hook : Type} -> {0 h : hook} -> {0 imports : RustRegistry} ->
+               {0 sources : Providers hook w imports} -> {0 decl : Declaration w gd} -> {0 op : HookOp} ->
+               {0 slots : List (Maybe Ty)} -> {0 uids : List UOpId} ->
+               (0 granted : Granted sources decl (LibraryHook h)) ->
+               (0 spineOk : LoweredSpine w owner env slots args b uids [] b1) ->
+               (0 built : emitHookOp loc op uids b1 = Right (u, b2)) ->
+               (0 retOk : tyOfNode b2 u = Just (targetTy tgt)) ->
+               Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m (liftCallOut m (u, b2))
+    EmitHookSynth : {0 hook : Type} -> {0 h : hook} -> {0 imports : RustRegistry} ->
+                    {0 sources : Providers hook w imports} -> {0 decl : Declaration w gd} ->
+                    {0 recipe : SynthRecipe} -> {0 helper : FnInfo} -> {0 end : RegionEnd} ->
+                    {0 slots : List (Maybe Ty)} -> {0 uids : List UOpId} ->
+                    (0 granted : Granted sources decl (LibraryHook h)) ->
+                    (0 made : buildSynthRecipe recipe helper = Right end) ->
+                    (0 retOk : helper.retTy = targetTy tgt) ->
+                    (0 spineOk : LoweredSpine w owner env slots args b uids [] b1) ->
+                    (0 built : emitCall loc helper uids b1 = Right (u, b2)) ->
+                    Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m (liftCallOut m (u, b2))
+    EmitBranchCtrl : {0 hook : Type} -> {0 h : hook} -> {0 imports : RustRegistry} ->
+                     {0 sources : Providers hook w imports} -> {0 decl : Declaration w gd} ->
+                     {0 cUid : UOpId} -> {0 b1, b2, b3 : FnBuilder} ->
+                     (0 granted : Granted sources decl (LibraryHook h)) ->
+                     (0 brArgs : BranchArgs args condTm tTm fTm) ->
+                     (0 condOk : Lowered w owner env (TargetReturn TBool) (unwindApp condTm) b DestExpr (cUid, b1)) ->
+                     (0 tBody : Lowered w owner env tgt (unwindApp tTm) (enterArm b1) DestTail tEnd) ->
+                     (0 tOk : finishSubRegion tEnd = Right (tRgn, b2)) ->
+                     (0 fBody : Lowered w owner env tgt (unwindApp fTm) (enterArm b2) DestTail fEnd) ->
+                     (0 fOk : finishSubRegion fEnd = Right (fRgn, b3)) ->
+                     Lowered w owner env tgt (Ref fc Func gd.fullname, args) b DestTail (BranchOn cUid [(1, tRgn)] fRgn, b3)
+    EmitUnfolded : {0 decl : Declaration w gd} ->
+                   (0 pm : gd.definition = PMDef meta ps src) ->
+                   (0 raw : TreeOf src rawTree) ->
+                   (0 body : TreeLowered w (Just (declarationName decl)) env' tgt rawTree b1 end) ->
+                   Lowered w owner env tgt (Ref fc Func gd.fullname, args) b DestTail end
+    EmitUnfoldedExpr : {0 decl : Declaration w gd} ->
+                       (0 pm : gd.definition = PMDef meta ps src) ->
+                       (0 inner : Lowered w owner env' tgt rhs b1 m out) ->
+                       Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m out
+    EmitPassage : {0 decl : Declaration w gd} ->
+                  (0 inArgs : IsPayloadArg val args) ->
+                  (0 valOk : Lowered w owner env (TargetReturn srcTy) (unwindApp val) b DestExpr (u, b1)) ->
+                  (0 coerced : CoercionStep b1 u srcTy dstTy b2 u2) ->
+                  (0 applied : AppliedChain w owner env b2 u2 dstTy extra b3 resU (targetTy tgt)) ->
+                  Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m (liftCallOut m (resU, b3))
+    EmitRewritten : {0 decl : Declaration w gd} -> {0 execIO : Bool} -> {0 info : FnInfo} ->
+                    {0 erasedMask : List Bool} -> {0 slots : List (Maybe Ty)} -> {0 uids : List UOpId} ->
+                    (0 called : CalledFn w decl execIO info) ->
+                    (0 retOk : info.retTy = targetTy tgt) ->
+                    (0 slotOk : maskToSlots erasedMask (map Builtin.fst info.paramTys) = Just slots) ->
+                    (0 spineOk : LoweredSpine w owner env slots args b uids [] b1) ->
+                    (0 rwOk : CheckedRHS uids (targetTy tgt) b1 m out) ->
+                    Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m out
+    EmitLetErased : {0 binder : Binder (Term vs)} -> {0 rig : RigCount} ->
+                    (0 lp : letParts binder = Just (rig, val)) ->
+                    (0 erased : isErased rig = True) ->
+                    (0 body : Lowered w owner (LCons (VStatic (substStaticEnv env val)) env) tgt
+                                       (unwindApp (foldl (App bfc) sc (Prelude.map (weakenNs (the (SizeOf [x]) (suc zero))) args))) b m out) ->
+                    Lowered w owner env tgt (Bind bfc x binder sc, args) b m out
+    EmitLetInertDead : {0 binder : Binder (Term vs)} -> {0 rig : RigCount} ->
+                       (0 lp : letParts binder = Just (rig, val)) ->
+                       (0 inert : isInertVal val = True) ->
+                       (0 unused : NatSet.elem 0 (freeIndicesSet 0 sc) = False) ->
+                       (0 body : Lowered w owner (LCons VErased env) tgt
+                                          (unwindApp (foldl (App bfc) sc (Prelude.map (weakenNs (the (SizeOf [x]) (suc zero))) args))) b m out) ->
+                       Lowered w owner env tgt (Bind bfc x binder sc, args) b m out
+    EmitLetStrict : {0 binder : Binder (Term vs)} -> {0 rig : RigCount} -> {0 vTy : Ty} ->
+                    (0 lp : letParts binder = Just (rig, val)) ->
+                    (0 valOk : Lowered w owner env (TargetReturn vTy) (unwindApp val) b DestExpr (vU, b1)) ->
+                    (0 body : Lowered w owner (LCons (VRuntime vU vTy) env) tgt
+                                       (unwindApp (foldl (App bfc) sc (Prelude.map (weakenNs (the (SizeOf [x]) (suc zero))) args))) b1 m out) ->
+                    Lowered w owner env tgt (Bind bfc x binder sc, args) b m out
+    EmitLam : {0 pIds : List UOpId} -> {0 h : ClosHandle} ->
+              (0 retOk : TClosure h.closId = targetTy tgt) ->
+              (0 entered : enterLambda loc h caps b = Right (pIds, b1)) ->
+              (0 bodyOk : Lowered w owner bodyEnv (TargetReturn h.retTy) (unwindApp sc) b1 DestTail bodyEnd) ->
+              (0 closed : finishBody loc bodyEnd = Right (u, b2)) ->
+              Lowered w owner env tgt (Bind bfc x (Lam lfc r info dom) sc, []) b m (liftCallOut m (u, b2))
+    EmitLamExec : {0 h : ClosHandle} ->
+                  (0 world : emitConst CUnit b = (wU, b1)) ->
+                  (0 body : Lowered w owner (LCons (VRuntime wU TUnit) env) tgt (unwindApp sc) b1 m out) ->
+                  Lowered w owner env tgt (Bind bfc x (Lam lfc r info dom) sc, []) b m out
+    EmitPolyPack : {0 ci : CtorInfo} ->
+                   (0 retOk : TSum ci.ctorSum = targetTy tgt) ->
+                   (0 built : emitCon loc ci caps b = Right (u, b1)) ->
+                   Lowered w owner env tgt (Bind bfc x (Lam lfc r info dom) sc, []) b m (liftCallOut m (u, b1))
+    EmitBeta : {0 vTy : Ty} ->
+               (0 argOk : Lowered w owner env (TargetReturn vTy) (unwindApp a) b DestExpr (aU, b1)) ->
+               (0 body : Lowered w owner (LCons (VRuntime aU vTy) env) tgt
+                                  (unwindApp (foldl (App bfc) sc (Prelude.map (weakenNs (the (SizeOf [x]) (suc zero))) as))) b1 m out) ->
+               Lowered w owner env tgt (Bind bfc x (Lam lfc r info dom) sc, a :: as) b m out
+    EmitPartial : (0 inner : Lowered w owner extEnv tgt (unwindApp etaBody) b1 m out) ->
+                  Lowered w owner env tgt (Ref fc nt fn, args) b m out
+    EmitMemo : {0 capIds : List UOpId} -> {0 resTy : Ty} ->
+               (0 retOk : TMemo resTy = targetTy tgt) ->
+               (0 entered : enterMemo loc resTy caps b = Right (capIds, b1)) ->
+               (0 bodyOk : Lowered w owner bodyEnv (TargetReturn resTy) (unwindApp argTm) b1 DestTail bodyEnd) ->
+               (0 closed : finishBody loc bodyEnd = Right (u, b2)) ->
+               Lowered w owner env tgt (TDelay dfc dly tyTm argTm, []) b m (liftCallOut m (u, b2))
+    EmitForce : (0 innerOk : Lowered w owner env (TargetReturn (TMemo resTy)) (unwindApp inner) b DestExpr (tUid, b1)) ->
+                (0 forced : emitMemoForce loc tUid b1 = Right (fUid, resTy, b2)) ->
+                (0 retOk : resTy = targetTy tgt) ->
+                Lowered w owner env tgt (TForce tfc r inner, []) b m (liftCallOut m (fUid, b2))
+    EmitForceOfDelay : (0 body : Lowered w owner env tgt (unwindApp bodyTm) b m out) ->
+                       Lowered w owner env tgt (TForce tfc r (TDelay dfc dly tyTm bodyTm), args) b m out
+    EmitApply : (0 headOk : Lowered w owner env (TargetReturn hTy) (head, []) b DestExpr (hUid, b1)) ->
+                (0 applied : AppliedChain w owner env b1 hUid hTy (a :: as) b2 resUid (targetTy tgt)) ->
+                Lowered w owner env tgt (head, a :: as) b m (liftCallOut m (resUid, b2))
+    EmitImpossible : Lowered w owner env tgt (Erased efc Impossible, []) b DestTail (CrashAt CrashPremiseFalse loc, b)
+    EmitAs : (0 inner : Lowered w owner env tgt (unwindApp p) b m out) ->
+             Lowered w owner env tgt (As afc u a p, args) b m out
+    ExecClosure : {0 h : ClosHandle} ->
+                  (0 unitBinder : h.closBinder = RuntimeBinder TUnit Owned) ->
+                  (0 act : Lowered w owner env (TargetReturn (TClosure h.closId)) tm b DestExpr (actU, b1)) ->
+                  (0 world : emitConst CUnit b1 = (wU, b2)) ->
+                  (0 applied : emitApplyHandle h actU [wU] b2 = Right (resU, b3)) ->
+                  Lowered w owner env (TargetIOReturn h.retTy) tm b m (liftCallOut m (resU, b3))
+    CoerceResult : (0 inner : Lowered w owner env (TargetReturn srcTy) tm b DestExpr (u, b1)) ->
+                   (0 step : CoercionStep b1 u srcTy (targetTy tgt) b2 u2) ->
+                   Lowered w owner env tgt tm b m (liftCallOut m (u2, b2))
+
+  ||| Single inductive partition of a `CaseAlt` spine into distinct-key emitted
+  ||| arms, proved-impossible / shell-contradicted arms, and at most one default.
+  ||| Zero `PartDead` and zero `PartDupKey`.
+  export
+  data SwitchPartition : CheckedWorld -> Maybe Name -> LocalEnv vars ->
+                         (idx : Nat) -> (0 p : IsVar nm idx vars) ->
+                         (scrTy : Ty) -> (sumCtors : List CtorInfo) -> LowerTarget ->
+                         List Integer -> List (CaseAlt vars) -> FnBuilder ->
+                         List (Integer, RegionId) -> Maybe (CaseTree vars) -> FnBuilder -> Type where
+    PartNil        : SwitchPartition w owner env idx p scrTy sumCtors tgt seen [] b [] Nothing b
+    PartArm        : {0 b1, b2, b3 : FnBuilder} -> {0 extEnv : LocalEnv (fst (altTree alt))} ->
+                     (0 keyOk : SwitchKeyOf scrTy sumCtors alt key) ->
+                     (0 fresh : elem key seen = False) ->
+                     (0 altEnvOk : AltEnv env idx p scrTy sumCtors alt (enterArm b) extEnv b1) ->
+                     (0 body : TreeLowered w owner extEnv tgt (snd (altTree alt)) b1 armEnd) ->
+                     (0 closed : finishSubRegion armEnd = Right (rgnId, b2)) ->
+                     (0 restOk : SwitchPartition w owner env idx p scrTy sumCtors tgt (key :: seen) rest b2 arms mDef b3) ->
+                     SwitchPartition w owner env idx p scrTy sumCtors tgt seen (alt :: rest) b ((key, rgnId) :: arms) mDef b3
+    PartImpossible : {0 ci : CtorInfo} -> {0 b1, b2 : FnBuilder} ->
+                     (0 inSum : Elem ci sumCtors) ->
+                     (0 scrEq : ci.ctorSum = sid) ->
+                     (0 named : ci.ctorName = cn) ->
+                     (0 imp : ci.isImpossible = True) ->
+                     (0 keyEq : cast ci.ctorId = key) ->
+                     (0 fresh : elem key seen = False) ->
+                     (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b) = Right (rgnId, b1)) ->
+                     (0 restOk : SwitchPartition w owner env idx p (TSum sid) sumCtors tgt (key :: seen) rest b1 arms mDef b2) ->
+                     SwitchPartition w owner env idx p (TSum sid) sumCtors tgt seen (ConCase cn tag cargs sc :: rest) b ((key, rgnId) :: arms) mDef b2
+    PartShellDead  : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                     {0 env : LocalEnv vars} -> {0 cargs : Scope} ->
+                     {0 sc : CaseTree (Scope.addInner vars cargs)} ->
+                     {0 rest : List (CaseAlt vars)} -> {0 mDef : Maybe (CaseTree vars)} ->
+                     {0 b1, b2 : FnBuilder} -> {0 shTm : ClosedTerm} ->
+                     (0 read : lookupLocal idx env p = VRefined u scrTy shTm) ->
+                     (0 shHd : fst (unwindApp shTm) = Ref sfc (DataCon sTag sAr) shCn) ->
+                     (0 mismatch : Not (shCn = cn)) ->
+                     (0 keyOk : SwitchKeyOf scrTy sumCtors (ConCase cn tag cargs sc) key) ->
+                     (0 fresh : elem key seen = False) ->
+                     (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b) = Right (rgnId, b1)) ->
+                     (0 restOk : SwitchPartition w owner env idx p scrTy sumCtors tgt (key :: seen) rest b1 arms mDef b2) ->
+                     SwitchPartition w owner env idx p scrTy sumCtors tgt seen (ConCase cn tag cargs sc :: rest) b ((key, rgnId) :: arms) mDef b2
+    PartDefault    : (0 noPrior : mDef = Nothing) ->
+                     (0 restOk : SwitchPartition w owner env idx p scrTy sumCtors tgt seen rest b arms Nothing b1) ->
+                     SwitchPartition w owner env idx p scrTy sumCtors tgt seen (DefaultCase sc :: rest) b arms (Just sc) b1
+
+  ||| Closes the default leg of a partitioned switch, folding an exhaustive
+  ||| arm list's head into the default slot without emitting a dead crash block.
+  export
+  data SwitchDefault : CheckedWorld -> Maybe Name -> LocalEnv vars ->
+                       (idx : Nat) -> (0 p : IsVar nm idx vars) ->
+                       (scrTy : Ty) -> (sumCtors : List CtorInfo) -> LowerTarget ->
+                       List (Integer, RegionId) -> Maybe (CaseTree vars) -> FnBuilder ->
+                       List (Integer, RegionId) -> RegionId -> FnBuilder -> Type where
+    DefTree         : {0 bEnd : FnBuilder} ->
+                      (0 body : TreeLowered w owner env tgt sc (enterArm bDef0) armEnd) ->
+                      (0 closed : finishSubRegion armEnd = Right (defR, bEnd)) ->
+                      SwitchDefault w owner env idx p scrTy sumCtors tgt arms (Just sc) bDef0 arms defR bEnd
+    DefUnmatched    : {0 bEnd : FnBuilder} ->
+                      (0 closed : finishSubRegion (CrashAt CrashNoClauseMatched loc, enterArm bDef0) = Right (defR, bEnd)) ->
+                      SwitchDefault w owner env idx p scrTy sumCtors tgt arms Nothing bDef0 arms defR bEnd
+    DefShellCovered : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                      {0 env : LocalEnv vars} -> {0 mDef : Maybe (CaseTree vars)} ->
+                      {0 bEnd : FnBuilder} -> {0 shTm : ClosedTerm} -> {0 shKey : Integer} ->
+                      (0 read : lookupLocal idx env p = VRefined u scrTy shTm) ->
+                      (0 shHd : fst (unwindApp shTm) = Ref sfc (DataCon sTag sAr) shCn) ->
+                      (0 shKeyOk : SwitchKeyOf scrTy sumCtors (ConCase shCn sTag [] Impossible) shKey) ->
+                      (0 covered : elem shKey (map Builtin.fst arms) = True) ->
+                      (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm bDef0) = Right (defR, bEnd)) ->
+                      SwitchDefault w owner env idx p scrTy sumCtors tgt arms mDef bDef0 arms defR bEnd
+    DefExhaustive   : (0 arity : FullSwitchArity scrTy sumCtors fullN) ->
+                      (0 full : length ((k0, defR) :: a :: rs) = fullN) ->
+                      SwitchDefault w owner env idx p scrTy sumCtors tgt ((k0, defR) :: a :: rs) mDef bDef0 (a :: rs) defR bDef0
+
+  ||| Sequential constant-equality chain tying every `ConstCmp` and sub-region
+  ||| builder state directly to its `CaseAlt` spine.
+  export
+  data ConstChain : CheckedWorld -> Maybe Name -> LocalEnv vars ->
+                    (idx : Nat) -> (0 p : IsVar nm idx vars) -> LowerTarget ->
+                    List (CaseAlt vars) -> Maybe (CaseTree vars) -> FnBuilder -> RegionEnd -> Type where
+    ChainNilDef  : ConstChain w owner env idx p tgt [] (Just defSc) b end
+    ChainNilNone : ConstChain w owner env idx p tgt [] Nothing b (CrashAt CrashNoClauseMatched loc, b)
+    ChainDefault : (0 restOk : ConstChain w owner env idx p tgt rest (Just sc) b end) ->
+                   ConstChain w owner env idx p tgt (DefaultCase sc :: rest) mDef b end
+    ChainStep    : {0 b1, b2, b3 : FnBuilder} ->
+                   (0 cmpOk : ConstCmp env idx p c b eqBool b1) ->
+                   (0 matchOk : TreeLowered w owner env tgt sc (enterArm b1) mEnd) ->
+                   (0 matchClosed : finishSubRegion mEnd = Right (mR, b2)) ->
+                   (0 elseOk : ConstChain w owner env idx p tgt rest mDef (enterArm b2) eEnd) ->
+                   (0 elseClosed : finishSubRegion eEnd = Right (eR, b3)) ->
+                   ConstChain w owner env idx p tgt (ConstCase c sc :: rest) mDef b (BranchOn eqBool [(1, mR)] eR, b3)
+
+  ||| Derives the exact predecessor environment entering the `S`/`FS` branch.
+  public export
+  data NatFinSuccEnv : LocalEnv vars -> (idx : Nat) -> (0 p : IsVar nm idx vars) ->
+                       (scrTy : Ty) -> (sArgs : Scope) -> FnBuilder ->
+                       LocalEnv (Scope.addInner vars sArgs) -> FnBuilder -> Type where
+    SuccBigEnv : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                 {0 env : LocalEnv vars} -> {0 sArgs : Scope} ->
+                 {0 sEnv : LocalEnv (Scope.addInner vars sArgs)} ->
+                 (0 read : rtValOf (lookupLocal idx env p) = Just (u, TBig)) ->
+                 (0 predBuilt : emitBuiltin loc SymBigPred [u] b = Right (predU, b1)) ->
+                 (0 bound : prependLocalsExact sArgs (replicate (minus (length sArgs) 1) VErased ++ [VRuntime predU TBig]) env = Just sEnv) ->
+                 NatFinSuccEnv env idx p TBig sArgs b sEnv b1
+    SuccFinEnv : {0 vars : Scope} -> {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vars} ->
+                 {0 env : LocalEnv vars} -> {0 sArgs : Scope} ->
+                 {0 sEnv : LocalEnv (Scope.addInner vars sArgs)} ->
+                 (0 read : rtValOf (lookupLocal idx env p) = Just (u, TFin bnd)) ->
+                 (0 unwrapped : emitFinUnwrap loc u (TFin bnd) b = Right (raw, w, b0)) ->
+                 (0 oneBuilt : emitConst (CBits w Unsigned 1) b0 = (oneU, b1)) ->
+                 (0 subBuilt : emitPrimAlu loc AluSub (TInt w Unsigned) [raw, oneU] b1 = Right (subU, b2)) ->
+                 (0 wrapped : emitFinWrap loc subU predBnd predTy b2 = Right (predU, b3)) ->
+                 (0 bound : prependLocalsExact sArgs (replicate (minus (length sArgs) 1) VErased ++ [VRuntime predU predTy]) env = Just sEnv) ->
+                 NatFinSuccEnv env idx p (TFin bnd) sArgs b sEnv b3
+
+  ||| Case-tree lowering derivation indexed by `CaseTree vars`, exact scrutinee
+  ||| builder thread `b -> b1 -> bDef0 -> bEnd`, partitioned arms, and default.
+  export
+  data TreeLowered : CheckedWorld -> Maybe Name -> LocalEnv vars -> LowerTarget ->
+                     CaseTree vars -> FnBuilder -> RegionEnd -> Type where
+    TreeLeaf       : (0 lowered : Lowered w owner env tgt (unwindApp rhs) b DestTail end) ->
+                     TreeLowered w owner env tgt (STerm cid rhs) b end
+    TreeUnmatched  : TreeLowered w owner env tgt Unmatched b (CrashAt CrashNoClauseMatched loc, b)
+    TreeImpossible : TreeLowered w owner env tgt Impossible b (CrashAt CrashPremiseFalse loc, b)
+    TreePickSingle : {0 p : IsVar nm idx vars} -> {0 b1 : FnBuilder} ->
+                     {0 scrTy : Ty} -> {0 sumCtors : List CtorInfo} ->
+                     {0 extEnv : LocalEnv (fst (altTree alt))} ->
+                     (0 reason : SingleAltReason env idx p scrTy sumCtors alts alt) ->
+                     (0 altEnvOk : AltEnv env idx p scrTy sumCtors alt b extEnv b1) ->
+                     (0 sub : TreeLowered w owner extEnv tgt (snd (altTree alt)) b1 end) ->
+                     TreeLowered w owner env tgt (Case {name=nm} idx p scTy alts) b end
+    TreeSwitch     : {0 p : IsVar nm idx vars} -> {0 b1, bDef0, bEnd : FnBuilder} ->
+                     {0 scrTy : Ty} -> {0 sumCtors : List CtorInfo} ->
+                     {0 mDef : Maybe (CaseTree vars)} -> {0 rawArms, outArms : List (Integer, RegionId)} ->
+                     (0 scrutOk : ScrutineeOf env idx p scrTy sumCtors b b1 scrut) ->
+                     (0 partOk : SwitchPartition w owner env idx p scrTy sumCtors tgt [] alts b1 rawArms mDef bDef0) ->
+                     (0 defOk : SwitchDefault w owner env idx p scrTy sumCtors tgt rawArms mDef bDef0 outArms defR bEnd) ->
+                     TreeLowered w owner env tgt (Case {name=nm} idx p scTy alts) b (BranchOn scrut outArms defR, bEnd)
+    TreeConstChain : {0 p : IsVar nm idx vars} ->
+                     (0 chainOk : ConstChain w owner env idx p tgt alts Nothing b end) ->
+                     TreeLowered w owner env tgt (Case {name=nm} idx p scTy alts) b end
+    TreeNatFinSplit : {0 p : IsVar nm idx vars} -> {0 b1, b2, b2s, b3 : FnBuilder} ->
+                      {0 zSc : CaseTree (Scope.addInner vars zArgs)} ->
+                      {0 sSc : CaseTree (Scope.addInner vars sArgs)} ->
+                      {0 zEnv : LocalEnv (Scope.addInner vars zArgs)} ->
+                      {0 sEnv : LocalEnv (Scope.addInner vars sArgs)} ->
+                      (0 scrutOk : ScrutineeOf env idx p scrTy [] b b1 isZ) ->
+                      (0 zBound : prependLocalsExact zArgs (replicate (length zArgs) VErased) env = Just zEnv) ->
+                      (0 zBody : TreeLowered w owner zEnv tgt zSc (enterArm b1) zEnd) ->
+                      (0 zClosed : finishSubRegion zEnd = Right (zR, b2)) ->
+                      (0 sEnvOk : NatFinSuccEnv env idx p scrTy sArgs (enterArm b2) sEnv b2s) ->
+                      (0 sBody : TreeLowered w owner sEnv tgt sSc b2s sEnd) ->
+                      (0 sClosed : finishSubRegion sEnd = Right (sR, b3)) ->
+                      TreeLowered w owner env tgt
+                        (Case {name=nm} idx p scTy [ConCase zCn zTag zArgs zSc, ConCase sCn sTag sArgs sSc])
+                        b (BranchOn isZ [(1, zR)] sR, b3)
+
+export 0 localRead : {0 p : IsVar nm i vs} -> {0 ty : Ty} ->
+                     (0 read : rtValOf (lookupLocal i env p) = Just (u, ty)) ->
+                     (0 retOk : ty = targetTy tgt) ->
+                     Lowered w owner env tgt (Local fc hint i p, []) b m (liftCallOut m (u, b))
+localRead = ReadLocal
+
+public export
+0 OperandLowering : CheckedWorld -> Maybe Name -> LocalEnv vs -> LowerTarget -> CallDest -> Type
+OperandLowering {vs} w owner env tgt m = (x : Term vs) -> (start : FnBuilder) ->
+  Core (Either FrontErr (Subset (CallOut m) (Lowered w owner env tgt (unwindApp x) start m)))
+
+export
+lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) -> (args : List (Term vs)) ->
+                Crossing w gd args -> (owner : Maybe Name) -> (fc : FC) -> (env : LocalEnv vs) -> (tgt : LowerTarget) ->
+                (b : FnBuilder) -> OperandLowering w owner env tgt m ->
+                Core (Either FrontErr (Subset (CallOut m) (Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m)))
+lowerCrossing m args law owner fc env tgt b lower = do
+  key <- application owner fc (symbols law) env args
+  arg <- lower (selected law) (reserve b)
+  pure (arg >>= finish key)
+  where
+    symbols : Crossing w gd args -> List Name
+    symbols (Structural _ fn fam rep _ _ _) =
+      [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName]
+    finish : (key : Digest) -> Subset (CallOut m) (Lowered w owner env tgt (unwindApp (selected law)) (reserve b) m) ->
+             Either FrontErr (Subset (CallOut m) (Lowered w owner env tgt (Ref fc Func gd.fullname, args) b m))
+    finish key (Element result operand) with (discharge m args law fc env (targetTy tgt) b key result) proof exact
+      _ | Left err = Left err
+      _ | Right out = Right (Element out (Crossed law operand exact))
+
+-- Single unified worker derivation tying declaration, `TreeOf`, `ProjectedTree`,
+-- `ActionMode`, `bindFormals`, `prependLocalsExact`, and `TreeLowered` to `b`.
+public export
+data Specialized : {0 gd : GlobalDef} -> Declaration w gd -> Bool -> BuiltBody -> Type where
+  SpecializedWorker : {0 gd : GlobalDef} -> {0 decl : Declaration w gd} -> {0 b : BuiltBody} ->
+                      {0 original, pmArgs : Scope} -> {0 source : Body original} ->
+                      {0 rawTree : CaseTree original} -> {0 projTree : CaseTree pmArgs} ->
+                      {0 th : Thin pmArgs original} -> {0 bodyTgt : LowerTarget} ->
+                      {0 binds : List ParamBind} -> {0 vals : List LocalVal} ->
+                      {0 rawEnv : LocalEnv (pmArgs ++ Scope.empty)} -> {0 end : RegionEnd} ->
+                      (0 pm : gd.definition = PMDef meta original source) ->
+                      (0 raw : TreeOf source rawTree) ->
+                      (0 proj : ProjectedTree th rawTree projTree) ->
+                      (0 modeOk : ActionMode execIO rawRet bodyTgt) ->
+                      (0 retMatch : targetTy bodyTgt = (bodyInfo b).retTy) ->
+                      (0 paramMatch : runtimeTysOf binds = map Builtin.fst (bodyInfo b).paramTys) ->
+                      (0 boundVals : bindFormals binds (Builtin.fst (initFnBuilder (bodyInfo b))) = Just vals) ->
+                      (0 bound : prependLocalsExact pmArgs vals LNil = Just rawEnv) ->
+                      (0 treeOk : TreeLowered w (Just (declarationName decl))
+                                               (replace {p = LocalEnv} (appendNilRightNeutral pmArgs) rawEnv)
+                                               bodyTgt projTree (snd (initFnBuilder (bodyInfo b))) end) ->
+                      (0 sealed : finishRoot end = Right b) ->
+                      Specialized decl execIO b
+
+||| Exact applied body for one polymorphic member dispatch arm, tying
+||| `key` to the actual applied argument and runtime parameter list.
+public export
+data PolyApplied : CheckedWorld -> LocalEnv vs -> Term vs -> Ty ->
+                   Either ClosedTerm (Ty, OwnershipMode) -> List UOpId ->
+                   FnBuilder -> RegionEnd -> Type where
+  PolyAppStatic : (0 body : Lowered w Nothing env (TargetReturn retTy)
+                                     (unwindApp (App fc bodyTm (weakenClosed env arg)))
+                                     b DestTail end) ->
+                  PolyApplied w env bodyTm retTy (Left arg) [] b end
+  PolyAppRt     : {0 nm : Name} ->
+                  (0 body : Lowered w Nothing (LCons {x = nm} (VRuntime u dom) env) (TargetReturn retTy)
+                                     (unwindApp (App fc (weaken bodyTm) (Local fc Nothing 0 First)))
+                                     b DestTail end) ->
+                  PolyApplied w env bodyTm retTy (Right (dom, mode)) [u] b end
+
+||| Exact per-member polymorphic dispatch arm indexed by `polySid`, `key`,
+||| `retTy`, `pUid`, `rtUids`, and the exact `PolyMember`.
+public export
+data PolyArm : CheckedWorld -> Nat -> Either ClosedTerm (Ty, OwnershipMode) -> Ty ->
+               UOpId -> List UOpId -> PolyMember ->
+               FnBuilder -> FnBuilder -> (Integer, RegionId) -> Type where
+  PolyArmDerived : {0 capVals : List (UOpId, Ty)} -> {0 b1, b2 : FnBuilder} ->
+                   {0 ws : Scope} -> {0 capEnv : LocalEnv ws} -> {0 bodyTm : Term ws} -> {0 wArgs : List (Term ws)} ->
+                   (0 inPoly : m.pmCtor.ctorSum = polySid) ->
+                   (0 live : m.pmCtor.isImpossible = False) ->
+                   (0 keyEq : cast m.pmCtor.ctorId = armKey) ->
+                   (0 fields : emitFields (fcToLoc m.pmFc) m.pmCtor pUid (enterArm b) = Right (capVals, b1)) ->
+                   (0 peeled : PeeledCaps LNil m.pmCapTm capVals [] (ws ** (capEnv, bodyTm, wArgs))) ->
+                   (0 applied : PolyApplied w capEnv bodyTm retTy key rtUids b1 armEnd) ->
+                   (0 closed : finishSubRegion armEnd = Right (rgnId, b2)) ->
+                   PolyArm w polySid key retTy pUid rtUids m b b2 (armKey, rgnId)
+
+public export
+data TransportFields : FnBuilder -> FnBuilder -> CtorInfo -> UOpId -> Nat -> List UOpId -> Type where
+  TFieldsNil  : TransportFields b b sCtor srcP i []
+  TFieldsCons : {0 b1, b2, b3 : FnBuilder} -> {0 fU, fU' : UOpId} -> {0 fs : List UOpId} ->
+                (0 fld : emitField loc sCtor i srcP b = Right (fU, b1)) ->
+                (0 step : CoercionStep b1 fU sTy dTy b2 fU') ->
+                (0 rest : TransportFields b2 b3 sCtor srcP (S i) fs) ->
+                TransportFields b b3 sCtor srcP i (fU' :: fs)
+
+||| Predicate checking whether `dstCtors` has no live arity-matching image for `sCtor`.
+public export
+noLiveTransportDst : CtorInfo -> List CtorInfo -> Bool
+noLiveTransportDst sCtor =
+  all (\dc => not (dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys))
+
+||| Exact per-constructor sum transport arm tied to `srcSid`, `dstSid`, `dstCtors`,
+||| `srcP`, and the exact source constructor `sCtor`.
+public export
+data SumTransportArm : Nat -> Nat -> List CtorInfo -> UOpId -> CtorInfo ->
+                       FnBuilder -> FnBuilder -> (Integer, RegionId) -> Type where
+  TransportDead : {0 b2 : FnBuilder} ->
+                  (0 inSrc : sCtor.ctorSum = srcSid) ->
+                  (0 keyEq : cast sCtor.ctorId = armKey) ->
+                  (0 deadOk : Either (sCtor.isImpossible = True) (noLiveTransportDst sCtor dstCtors = True)) ->
+                  (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b) = Right (rgnId, b2)) ->
+                  SumTransportArm srcSid dstSid dstCtors srcP sCtor b b2 (armKey, rgnId)
+  TransportCon  : {0 dCtor : CtorInfo} -> {0 b1, b2, b3 : FnBuilder} -> {0 fUids : List UOpId} ->
+                  (0 inSrc : sCtor.ctorSum = srcSid) ->
+                  (0 liveSrc : sCtor.isImpossible = False) ->
+                  (0 inDst : Elem dCtor dstCtors) ->
+                  (0 dstSum : dCtor.ctorSum = dstSid) ->
+                  (0 liveDst : dCtor.isImpossible = False) ->
+                  (0 sameName : dCtor.ctorName = sCtor.ctorName) ->
+                  (0 sameArity : length dCtor.fieldTys = length sCtor.fieldTys) ->
+                  (0 keyEq : cast sCtor.ctorId = armKey) ->
+                  (0 flds : TransportFields (enterArm b) b1 sCtor srcP 0 fUids) ->
+                  (0 built : emitCon loc dCtor fUids b1 = Right (u, b2)) ->
+                  (0 closed : finishSubRegion (YieldValue u, b2) = Right (rgnId, b3)) ->
+                  SumTransportArm srcSid dstSid dstCtors srcP sCtor b b3 (armKey, rgnId)
+
+public export
+data Accounted : CheckedWorld -> BuiltBody -> Type where
+  Worker              : {0 decl : Declaration w gd} -> (0 source : Specialized decl execIO b) -> Accounted w b
+  DerivedSynth        : (0 recipe : SynthRecipe) ->
+                        (0 built : buildSynthRecipe recipe (bodyInfo b) = Right end) ->
+                        (0 sealed : finishRoot end = Right b) ->
+                        Accounted w b
+  DerivedSumTransport : {0 srcP, tagU : UOpId} -> {0 b0, b1, bDef0, bEnd : FnBuilder} ->
+                        {0 srcCtors, dstCtors : List CtorInfo} ->
+                        (0 srcSid, dstSid : Nat) ->
+                        (0 paramOk : (bodyInfo b).paramTys = [(TSum srcSid, Owned)]) ->
+                        (0 retOk : (bodyInfo b).retTy = TSum dstSid) ->
+                        (0 init : initFnBuilder (bodyInfo b) = ([srcP], b0)) ->
+                        (0 tagged : emitTag loc srcP b0 = Right (tagU, b1)) ->
+                        (0 armsOk : ArmSpine (SumTransportArm srcSid dstSid dstCtors srcP) srcCtors b1 bDef0 arms) ->
+                        (0 defOk : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm bDef0) = Right (defR, bEnd)) ->
+                        (0 sealed : finishRoot (BranchOn tagU arms defR, bEnd) = Right b) ->
+                        Accounted w b
+  DerivedSumSole      : {0 srcP : UOpId} -> {0 sCtor, dCtor : CtorInfo} ->
+                        {0 dstCtors : List CtorInfo} ->
+                        {0 b0, b1, b2 : FnBuilder} -> {0 fUids : List UOpId} ->
+                        (0 srcSid, dstSid : Nat) ->
+                        (0 inSrc : sCtor.ctorSum = srcSid) ->
+                        (0 inDst : Elem dCtor dstCtors) ->
+                        (0 dstSum : dCtor.ctorSum = dstSid) ->
+                        (0 paramOk : (bodyInfo b).paramTys = [(TSum srcSid, Owned)]) ->
+                        (0 retOk : (bodyInfo b).retTy = TSum dstSid) ->
+                        (0 init : initFnBuilder (bodyInfo b) = ([srcP], b0)) ->
+                        (0 flds : TransportFields b0 b1 sCtor srcP 0 fUids) ->
+                        (0 built : emitCon loc dCtor fUids b1 = Right (u, b2)) ->
+                        (0 sealed : finishRoot (YieldValue u, b2) = Right b) ->
+                        Accounted w b
+  DerivedPoly         : {0 mems : List PolyMember} -> {0 rtUids : List UOpId} ->
+                        (0 polySid : Nat) ->
+                        (0 key : Either ClosedTerm (Ty, OwnershipMode)) ->
+                        (0 paramOk : (bodyInfo b).paramTys = polyParamTys polySid key) ->
+                        (0 init : initFnBuilder (bodyInfo b) = (polyUid :: rtUids, b0)) ->
+                        (0 tagged : emitTag loc polyUid b0 = Right (tagU, b1)) ->
+                        (0 armsOk : ArmSpine (PolyArm w polySid key (bodyInfo b).retTy polyUid rtUids) mems b1 bDef0 arms) ->
+                        (0 defOk : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm bDef0) = Right (defR, bEnd)) ->
+                        (0 sealed : finishRoot (BranchOn tagU arms defR, bEnd) = Right b) ->
+                        Accounted w b
+  DerivedBranch       : (0 innerTy : Ty) ->
+                        (0 tBody : Lowered w owner env (TargetIOReturn innerTy) tTm b0 DestTail tEnd) ->
+                        (0 tClosed : finishSubRegion tEnd = Right (tArm, b1)) ->
+                        (0 fBody : Lowered w owner env (TargetIOReturn innerTy) fTm b1 DestTail fEnd) ->
+                        (0 fClosed : finishSubRegion fEnd = Right (fArm, bEnd)) ->
+                        (0 sealed : finishRoot (BranchOn cond [(1, tArm)] fArm, bEnd) = Right b) ->
+                        Accounted w b
+
+||| Only a sealed `DerivedPoly` derivation over the exact member spine can
+||| issue a `PolyDispatchFn`, binding the worker to its exact checked world,
+||| polymorphic sum ID, specialization key, and member list.
+export
+0 sealPolyDispatch : {0 w : CheckedWorld} -> {0 body : BuiltBody} -> {0 mems : List PolyMember} ->
+                     {0 rtUids : List UOpId} ->
+                     (0 polySid : Nat) -> (0 key : Either ClosedTerm (Ty, OwnershipMode)) ->
+                     (0 paramOk : (bodyInfo body).paramTys = polyParamTys polySid key) ->
+                     (0 init : initFnBuilder (bodyInfo body) = (polyUid :: rtUids, b0)) ->
+                     (0 tagged : emitTag loc polyUid b0 = Right (tagU, b1)) ->
+                     (0 armsOk : ArmSpine (PolyArm w polySid key (bodyInfo body).retTy polyUid rtUids) mems b1 bDef0 arms) ->
+                     (0 defOk : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm bDef0) = Right (defR, bEnd)) ->
+                     (0 sealed : finishRoot (BranchOn tagU arms defR, bEnd) = Right body) ->
+                     (PolyDispatchFn w polySid key mems (bodyInfo body), Accounted w body)
+sealPolyDispatch polySid key paramOk init tagged armsOk defOk sealed =
+  (MkPolyDispatchFn, DerivedPoly polySid key paramOk init tagged armsOk defOk sealed)
