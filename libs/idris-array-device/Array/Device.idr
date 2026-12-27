@@ -97,20 +97,22 @@ deliveryOf (SaveRequest p)       = (GenerateCode (Just (Save, p)), p)
 deliveryOf (RevalidateRequest p) = (GenerateCode (Just (Revalidate, p)), p)
 deliveryOf (RequestOnlyTo p)     = (RequestOnly, p)
 
-||| End-to-end checked-source GPU planner: derives and admits the declaration
-||| first, refines `ord` to `Grid` (rejecting CPU `Rows` before `authorizeOutput`
-||| can write any request file), then authorizes and plans the GPU kernel.
+||| End-to-end checked-source GPU planner using an explicit `ProjectCheckerConfig`:
+||| derives and admits the declaration once, refines `ord` to `Grid` (rejecting
+||| CPU `Rows` before `authorizeOutput` can write any request file), then
+||| authorizes and plans the GPU kernel from the same checked world and owner.
 export covering
 planCheckedSourceFile :
+  (cfg : ProjectCheckerConfig) ->
   (sourcePath, modName, declName : String) ->
   (delivery : Delivery) ->
   (requestPath : String) ->
   IO (Either String
     (p : GpuProfileId ** req : PlanRequest p ** grant : FpContract **
      Subset (GpuKernelSpec p) (\s => (plannedRequest s = req, plannedGrant s = grant))))
-planCheckedSourceFile sourcePath modName declName delivery requestPath = do
+planCheckedSourceFile cfg sourcePath modName declName delivery requestPath = do
   Right (_ ** ord ** spec ** _ ** (_, admitted)) <-
-    deriveAdmittedSourceFile sourcePath modName declName delivery
+    deriveAdmittedSourceFile cfg sourcePath modName declName delivery
     | Left err => pure (Left err)
   case ord of
     Rows _ _ => pure (Left "checked declaration targets CPU Rows, expected GPU Grid")
@@ -121,31 +123,57 @@ planCheckedSourceFile sourcePath modName declName delivery requestPath = do
         planned <- planAuthorizedGpu p planReq grant spec authorized
         Right (p ** planReq ** grant ** planned)
 
-||| Human-readable summary of `planCheckedSourceFile` for executables that do
-||| not depend directly on compiler packages.
+||| Human-readable summary of `planCheckedSourceFile` with an explicit
+||| `ProjectCheckerConfig`.
+export covering
+describeCheckedSourceFileWith :
+  (cfg : ProjectCheckerConfig) ->
+  (sourcePath, modName, declName : String) ->
+  RequestMode ->
+  IO (Either String String)
+describeCheckedSourceFileWith cfg sourcePath modName declName mode = do
+  let (delivery, reqPath) = deliveryOf mode
+  Right (p ** _ ** _ ** Element kspec _) <-
+    planCheckedSourceFile cfg sourcePath modName declName delivery reqPath
+    | Left err => pure (Left err)
+  pure (Right ("OK " ++ show p ++ " " ++ kspec.name
+    ++ " launch=" ++ show (launchBlockDims kspec.launch)
+    ++ " shared=" ++ show kspec.staticBill.staticSharedBytes))
+
+||| Resolve `ProjectCheckerConfig` once at the IO boundary and summarize
+||| `planCheckedSourceFile` for executables without direct compiler imports.
+||| Fails closed when `IDRIS_LLVM_CHECKER_PREFIX` is absent or empty.
 export covering
 describeCheckedSourceFile :
   (sourcePath, modName, declName : String) ->
   RequestMode ->
   IO (Either String String)
 describeCheckedSourceFile sourcePath modName declName mode = do
-  let (delivery, reqPath) = deliveryOf mode
-  Right (p ** _ ** _ ** Element kspec _) <-
-    planCheckedSourceFile sourcePath modName declName delivery reqPath
-    | Left err => pure (Left err)
-  pure (Right ("OK " ++ show p ++ " " ++ kspec.name
-    ++ " launch=" ++ show (launchBlockDims kspec.launch)
-    ++ " shared=" ++ show kspec.staticBill.staticSharedBytes))
+  Right cfg <- resolveProjectCheckerConfig | Left err => pure (Left err)
+  describeCheckedSourceFileWith cfg sourcePath modName declName mode
 
-||| Exact `ConstructedSources` producer backed by `checkKernelSourceExact`.
+||| Exact `ConstructedSources` producer backed by `checkKernelSourceExact`
+||| with an explicit `ProjectCheckerConfig`.
+export covering
+checkedSourceForWith :
+  (cfg : ProjectCheckerConfig) ->
+  (sourcePath, modName, declName : String) ->
+  RequestMode ->
+  ConstructedSources
+checkedSourceForWith cfg sourcePath modName declName mode ord spec _ =
+  let (delivery, reqPath) = deliveryOf mode
+  in checkKernelSourceExact cfg sourcePath modName declName delivery reqPath ord spec
+
+||| Resolve `ProjectCheckerConfig` once at the IO boundary for `compileArray`'s
+||| exact `ConstructedSources` callback (fails closed without ambient fallback).
 export covering
 checkedSourceFor :
   (sourcePath, modName, declName : String) ->
   RequestMode ->
   ConstructedSources
-checkedSourceFor sourcePath modName declName mode ord spec _ =
-  let (delivery, reqPath) = deliveryOf mode
-  in checkKernelSourceExact sourcePath modName declName delivery reqPath ord spec
+checkedSourceFor sourcePath modName declName mode ord spec ck = do
+  Right cfg <- resolveProjectCheckerConfig | Left err => pure (Left err)
+  checkedSourceForWith cfg sourcePath modName declName mode ord spec ck
 
 ||| Fixed-order callback strictly for non-constructed `Incoming` graphs.
 ||| Never accepts or upgrades an `Incoming` graph into a `ConstructedKernel`.

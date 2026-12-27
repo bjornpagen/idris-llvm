@@ -13,18 +13,22 @@ import Concurrent.Process
 import Core.Context
 import Core.Core
 import Core.Directory
+import Core.Identity
 import Core.Name
 import Core.Name.Namespace
+import Core.Options
 import Front
 import Front.Diag
 import Idris.Error
 import Idris.ModTree
 import Idris.Package.Types
 import Idris.REPL.Opts
-import Idris.SetOptions
 import Idris.Snapshot
 import Idris.Syntax
+import Libraries.Utils.Path
 import System
+import System.Directory
+import System.File
 import Typecomb.Core.Cursor
 import UOp.Arena
 import UOp.Bits
@@ -784,6 +788,12 @@ AuthorizedKernel ord spec =
               Permission src))
 
 coreErrMsg : Error -> String
+coreErrMsg (Fatal err) = coreErrMsg err
+coreErrMsg (TTCError msg) = "Error in TTC file: " ++ show msg
+coreErrMsg (FileErr fname err) = "File error in " ++ fname ++ ": " ++ show err
+coreErrMsg (CantFindPackage pkg) = "Can't find package " ++ pkg
+coreErrMsg (InternalError msg) = "INTERNAL ERROR: " ++ msg
+coreErrMsg (UserError msg) = msg
 coreErrMsg err =
   maybe "checker error" (\fc => "checker error at " ++ show fc) (getErrorLoc err)
 
@@ -874,44 +884,169 @@ kernelIntent delivery ord spec =
              delivery
              (BoundInputs (ord, spec))) Refl
 
+||| Validated configuration for the in-process project checker.
+||| Requires a nonempty project prefix and only explicitly named nonempty
+||| supplemental package search paths; never reads ambient `IDRIS2_*` roots.
+export
+data ProjectCheckerConfig : Type where
+  MkProjectCheckerConfig :
+    (prefixDir : String) ->
+    (0 nonEmpty : prefixDir /= "" = True) ->
+    (extraPaths : List String) ->
+    ProjectCheckerConfig
+
+export
+checkerPrefix : ProjectCheckerConfig -> String
+checkerPrefix (MkProjectCheckerConfig p _ _) = p
+
+export
+checkerExtraPaths : ProjectCheckerConfig -> List String
+checkerExtraPaths (MkProjectCheckerConfig _ _ xs) = xs
+
+export
+mkProjectCheckerConfig :
+  (prefixDir : String) ->
+  (extraPaths : List String) ->
+  Either String ProjectCheckerConfig
+mkProjectCheckerConfig p extras with (p /= "") proof ok
+  _ | False = Left "project checker prefix must be nonempty (ambient IDRIS2_PREFIX is not used)"
+  _ | True  =
+    if any (== "") extras
+      then Left "project checker supplemental package paths must be nonempty"
+      else Right (MkProjectCheckerConfig p ok extras)
+
+||| Resolve the explicit project-checker configuration once at the IO boundary.
+||| Fails closed when `IDRIS_LLVM_CHECKER_PREFIX` is absent or empty; never
+||| falls back to ambient `IDRIS2_PREFIX` or `IDRIS2_PACKAGE_PATH`.
+export
+resolveProjectCheckerConfig : IO (Either String ProjectCheckerConfig)
+resolveProjectCheckerConfig = do
+  Just rawPrefix <- getEnv "IDRIS_LLVM_CHECKER_PREFIX"
+    | Nothing => pure (Left "missing IDRIS_LLVM_CHECKER_PREFIX: explicit project-checker prefix required (ambient IDRIS2_PREFIX is not used)")
+  rawPkg <- getEnv "IDRIS_LLVM_CHECKER_PACKAGE_PATH"
+  let extras : List String = case rawPkg of
+        Nothing  => []
+        Just ""  => []
+        Just raw => forget (Data.String.split (== ':') raw)
+  pure (mkProjectCheckerConfig rawPrefix extras)
+
+checkerPackages : List String
+checkerPackages =
+  [ "prelude", "base", "contrib", "typecomb", "idris-linear", "idris-array"
+  , "idris-hash", "idris-concurrency", "idris-llvm-checker", "idris-llvm-pipeline"
+  , "idris-llvm-uop", "idris-llvm-emit", "idris-llvm-device", "idris-array-device"
+  ]
+
+parseVersionSegment : String -> Maybe Nat
+parseVersionSegment s = case parseInteger {a = Integer} s of
+  Just n => if n >= 0 && show n == s then Just (cast n) else Nothing
+  Nothing => Nothing
+
+parsePkgDirName : String -> (String, Maybe PkgVersion)
+parsePkgDirName dirName = case unsnoc (Data.String.split (== '-') dirName) of
+  (init@(_ :: _), last) =>
+    case traverse parseVersionSegment (Data.String.split (== '.') last) of
+      Just v  => (concat (intersperse "-" init), Just (MkPkgVersion v))
+      Nothing => (dirName, Nothing)
+  _ => (dirName, Nothing)
+
+scanPkgInRoot : String -> String -> IO (List PackageDir, List String)
+scanPkgInRoot pkgName root = do
+  Right entries <- listDir root | Left _ => pure ([], [])
+  go entries [] []
+  where
+    go : List String -> List PackageDir -> List String -> IO (List PackageDir, List String)
+    go [] ok bad = pure (ok, bad)
+    go (entry :: rest) ok bad = do
+      let (name, ver) = parsePkgDirName entry
+      if name /= pkgName
+        then go rest ok bad
+        else do
+          let dir = root </> entry
+              ttcDir = dir </> show ttcVersion
+          if !(System.File.exists ttcDir)
+            then go rest (MkPackageDir name ver dir :: ok) bad
+            else go rest ok ((dir ++ " (missing TTC version " ++ show ttcVersion ++ ")") :: bad)
+
+configureCheckerDirs : {auto c : Ref Ctxt Defs} -> ProjectCheckerConfig -> Core (Either String ())
+configureCheckerDirs cfg = do
+  update Ctxt { options->dirs := MkDirs Nothing "build" "depends" Nothing (checkerPrefix cfg) [] [] [] }
+  globalRoot <- pkgGlobalDirectory
+  let roots = globalRoot :: checkerExtraPaths cfg
+  Right () <- checkRoots roots | Left err => pure (Left err)
+  traverse_ addPackageSearchPath roots
+  loadPackages roots checkerPackages
+  where
+    checkRoots : List String -> Core (Either String ())
+    checkRoots [] = pure (Right ())
+    checkRoots (r :: rs) = do
+      True <- coreLift (System.File.exists r)
+        | False => pure (Left ("project checker package root does not exist: " ++ r))
+      checkRoots rs
+
+    scanRoots : String -> List String -> IO (List PackageDir, List String)
+    scanRoots _ [] = pure ([], [])
+    scanRoots pkg (r :: rs) = do
+      (ok1, bad1) <- scanPkgInRoot pkg r
+      (ok2, bad2) <- scanRoots pkg rs
+      pure (ok1 ++ ok2, bad1 ++ bad2)
+
+    loadPackages : List String -> List String -> Core (Either String ())
+    loadPackages _ [] = pure (Right ())
+    loadPackages roots (pkg :: rest) = do
+      (ok, bad) <- coreLift (scanRoots pkg roots)
+      case sortBy (\x, y => compare y.version x.version) ok of
+        (best :: _) => do
+          addPackageDir best
+          loadPackages roots rest
+        [] => case bad of
+          (incompat :: _) =>
+            pure (Left ("incompatible TTC version for package " ++ pkg ++ " at " ++ incompat))
+          [] =>
+            if pkg == "prelude"
+              then pure (Left ("project checker prefix missing required package prelude under " ++ joinBy ":" roots))
+              else loadPackages roots rest
+
 covering
-loadCheckedDecl :
+loadCheckedDeclInSession :
+  {auto c : Ref Ctxt Defs} ->
+  {auto s : Ref Syn SyntaxInfo} ->
+  {auto o : Ref ROpts REPLOpts} ->
+  (cfg : ProjectCheckerConfig) ->
   (sourcePath, modName, declName : String) ->
   Core (Either String (w : CheckedWorld ** (gd : GlobalDef ** Declaration w gd)))
-loadCheckedDecl sourcePath modName declName = do
-  c <- newRef Ctxt !initDefs
-  s <- newRef Syn initSyntax
-  o <- newRef ROpts (defaultOpts ErrorLvl)
-  catch
-    (do let nonEmpty : Maybe String -> Maybe String
-            nonEmpty (Just s) = if s /= "" then Just s else Nothing
-            nonEmpty Nothing  = Nothing
-        innerPfx <- nonEmpty <$> coreLift (getEnv "IDRIS_LLVM_CHECKER_PREFIX")
-        innerPkg <- nonEmpty <$> coreLift (getEnv "IDRIS_LLVM_CHECKER_PACKAGE_PATH")
-        (pfx, rawPkg) <- case (innerPfx, innerPkg) of
-          (Nothing, Nothing) => pure (nonEmpty !(coreLift (getEnv "IDRIS2_PREFIX")),
-                                      nonEmpty !(coreLift (getEnv "IDRIS2_PACKAGE_PATH")))
-          isolated => pure isolated
-        whenJust pfx $ \p => setPrefix p >> pkgGlobalDirectory >>= addPackageSearchPath
-        whenJust rawPkg $ \raw =>
-          traverse_ (\p => when (p /= "") (addPackageSearchPath p)) (forget (Data.String.split (== ':') raw))
-        traverse_ (\pkg => whenJust (head' !(findPkgDirs pkg anyBounds)) addPackageDir)
-          [ "prelude", "base", "contrib", "typecomb", "idris-linear", "idris-array"
-          , "idris-hash", "idris-concurrency", "idris-llvm-checker", "idris-llvm-pipeline"
-          , "idris-llvm-uop", "idris-llvm-emit", "idris-llvm-device", "idris-array-device"
-          ]
-        Right bytes <- coreLift (sourceFromFile sourcePath)
-          | Left err => pure (Left ("cannot read kernel source " ++ sourcePath ++ ": " ++ show err))
-        parts <- traverse intern (forget (Data.String.split (== '.') modName))
-        let origin = nsAsModuleIdent (nsOf parts)
-        checked <- checkSource Nothing origin sourcePath bytes
-        world <- checked.reload
-        decls <- moduleDeclarations world origin
-        pure $ case filter (\(_ ** owner) => nameRoot (declarationDef owner).fullname == declName) decls of
-          []    => Left ("declaration not found: " ++ modName ++ "." ++ declName)
-          [one] => Right (world ** one)
-          _     => Left ("ambiguous declaration: " ++ modName ++ "." ++ declName))
-    (\err => Left <$> errorText err)
+loadCheckedDeclInSession cfg sourcePath modName declName = do
+  Right () <- configureCheckerDirs cfg | Left err => pure (Left err)
+  Right bytes <- coreLift (sourceFromFile sourcePath)
+    | Left err => pure (Left ("cannot read kernel source " ++ sourcePath ++ ": " ++ show err))
+  parts <- traverse intern (forget (Data.String.split (== '.') modName))
+  let origin = nsAsModuleIdent (nsOf parts)
+  checked <- checkSource Nothing origin sourcePath bytes
+  world <- checked.reload
+  decls <- moduleDeclarations world origin
+  pure $ case filter (\(_ ** owner) => nameRoot (declarationDef owner).fullname == declName) decls of
+    []    => Left ("declaration not found: " ++ modName ++ "." ++ declName)
+    [one] => Right (world ** one)
+    _     => Left ("ambiguous declaration: " ++ modName ++ "." ++ declName)
+
+covering
+runCheckedSource :
+  (cfg : ProjectCheckerConfig) ->
+  (sourcePath, modName, declName : String) ->
+  ((world : CheckedWorld) -> {0 gd : GlobalDef} -> Declaration world gd -> Core (Either String a)) ->
+  IO (Either String a)
+runCheckedSource cfg sourcePath modName declName k =
+  coreRun
+    (do c <- newRef Ctxt !initDefs
+        s <- newRef Syn initSyntax
+        o <- newRef ROpts (defaultOpts ErrorLvl)
+        catch
+          (do Right (world ** (_ ** owner)) <- loadCheckedDeclInSession cfg sourcePath modName declName
+                | Left err => pure (Left err)
+              k world owner)
+          (\err => Left <$> errorText err))
+    (pure . Left . coreErrMsg)
+    pure
 
 ||| Derive and admit a kernel declaration from source ONCE per `CheckedWorld`
 ||| WITHOUT invoking `Delivery.authorizeOutput` or writing any request file.
@@ -919,58 +1054,75 @@ loadCheckedDecl sourcePath modName declName = do
 ||| committing via `authorizeAdmittedKernelIO`.
 export covering
 deriveAdmittedSourceFile :
+  (cfg : ProjectCheckerConfig) ->
   (sourcePath, modName, declName : String) ->
   (delivery : Delivery) ->
   IO (Either String
     (world : CheckedWorld ** ord : KernelOrder ** spec : KernelConstruction **
      intent : Execution (kernelHardware ord) UOp.ExtSym.noImports **
      (ConstructedKernel spec, AdmittedKernel ord spec intent world)))
-deriveAdmittedSourceFile sourcePath modName declName delivery =
-  coreRun
-    (do Right (world ** (_ ** owner)) <- loadCheckedDecl sourcePath modName declName
-          | Left err => pure (Left err)
-        Right env <- resolveKernelEnv world sourcePath
-          | Left err => pure (Left (formatFrontErr err))
-        Right (ord ** spec ** intent ** (ck ** admitted)) <-
-          deriveAndAdmitKernelWithEnv world env owner (kernelIntent delivery) sourcePath
-          | Left err => pure (Left (formatFrontErr err))
-        pure (Right (world ** ord ** spec ** intent ** (ck, admitted))))
-    (pure . Left . coreErrMsg)
-    pure
+deriveAdmittedSourceFile cfg sourcePath modName declName delivery =
+  runCheckedSource cfg sourcePath modName declName $ \world, owner => do
+    Right env <- resolveKernelEnv world sourcePath
+      | Left err => pure (Left (formatFrontErr err))
+    Right (ord ** spec ** intent ** (ck ** admitted)) <-
+      deriveAndAdmitKernelWithEnv world env owner (kernelIntent delivery) sourcePath
+      | Left err => pure (Left (formatFrontErr err))
+    pure (Right (world ** ord ** spec ** intent ** (ck, admitted)))
 
-||| Check a kernel source file once, resolve `KernelEnv world` once per world,
-||| derive the dependent `(ord, spec, ck, authorized)` proof, and authorize output.
+||| Derive and admit an independently supplied `(ord, spec)` from source ONCE
+||| per `CheckedWorld` WITHOUT invoking `Delivery.authorizeOutput`.
+export covering
+deriveAdmittedExactSourceFile :
+  (cfg : ProjectCheckerConfig) ->
+  (sourcePath, modName, declName : String) ->
+  (delivery : Delivery) ->
+  (ord : KernelOrder) ->
+  (spec : KernelConstruction) ->
+  IO (Either String
+    (world : CheckedWorld **
+     intent : Execution (kernelHardware ord) UOp.ExtSym.noImports **
+     AdmittedKernel ord spec intent world))
+deriveAdmittedExactSourceFile cfg sourcePath modName declName delivery ord spec =
+  runCheckedSource cfg sourcePath modName declName $ \world, owner => do
+    let Element intent intentEq = kernelIntent delivery ord spec
+    Right admitted <- deriveAndAdmitExactKernel world owner ord spec intent intentEq sourcePath
+      | Left err => pure (Left (formatFrontErr err))
+    pure (Right (world ** intent ** admitted))
+
+||| Check a kernel source file once with explicit `ProjectCheckerConfig`,
+||| resolve `KernelEnv world` once per world, derive the dependent
+||| `(ord, spec, ck, authorized)` proof, and authorize output.
 export covering
 checkKernelSourceFile :
+  (cfg : ProjectCheckerConfig) ->
   (sourcePath, modName, declName : String) ->
   (delivery : Delivery) ->
   (requestPath : String) ->
   IO (Either String
     (ord : KernelOrder ** spec : KernelConstruction **
      (ConstructedKernel spec, AuthorizedKernel ord spec)))
-checkKernelSourceFile sourcePath modName declName delivery requestPath = do
+checkKernelSourceFile cfg sourcePath modName declName delivery requestPath = do
   Right (_ ** ord ** spec ** _ ** (ck, admitted)) <-
-    deriveAdmittedSourceFile sourcePath modName declName delivery
+    deriveAdmittedSourceFile cfg sourcePath modName declName delivery
     | Left err => pure (Left err)
   Right authorized <- authorizeAdmittedKernelIO ord requestPath admitted
     | Left err => pure (Left err)
   pure (Right (ord ** spec ** (ck, authorized)))
 
 ||| Check a kernel source file against an independently supplied `(ord, spec)`
-||| and return the authorized source carrying an output `Permission`.
+||| reusing one `CheckedWorld`/owner across admission and authorization.
 export covering
 checkKernelSourceExact :
+  (cfg : ProjectCheckerConfig) ->
   (sourcePath, modName, declName : String) ->
   (delivery : Delivery) ->
   (requestPath : String) ->
   (ord : KernelOrder) ->
   (spec : KernelConstruction) ->
   IO (Either String (AuthorizedKernel ord spec))
-checkKernelSourceExact sourcePath modName declName delivery requestPath ord spec = do
-  Right (world ** (_ ** owner)) <- coreRun
-    (loadCheckedDecl sourcePath modName declName)
-    (pure . Left . coreErrMsg)
-    pure
+checkKernelSourceExact cfg sourcePath modName declName delivery requestPath ord spec = do
+  Right (_ ** _ ** admitted) <-
+    deriveAdmittedExactSourceFile cfg sourcePath modName declName delivery ord spec
     | Left err => pure (Left err)
-  let Element intent intentEq = kernelIntent delivery ord spec
-  deriveAndAuthorizeExactKernel world owner ord spec intent intentEq requestPath
+  authorizeAdmittedKernelIO ord requestPath admitted
