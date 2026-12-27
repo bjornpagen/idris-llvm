@@ -248,8 +248,9 @@ describe world names = do
     | [] => unsupported EmptyFC (show (worldRoot world)) "no exported operations"
   let operations = first ::: rest
   checkDistinctLabels EmptyFC (show (worldRoot world)) "operation" (map (.label) (forget operations))
-  types <- definitions world empty (concatMap uses (forget operations))
-  pure (MkContract (worldRoot world) Refl operations (sortBy (\a,b => compare (show a.name) (show b.name)) types))
+  types <- sortBy (\a,b => contentOrder a.name b.name) <$> definitions world empty (concatMap uses (forget operations))
+  checkDistinctLabels EmptyFC (show (worldRoot world)) "type" (map (show . (.name)) types)
+  pure (MkContract (worldRoot world) Refl operations types)
 
 %default total
 
