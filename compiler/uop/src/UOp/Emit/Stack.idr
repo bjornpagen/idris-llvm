@@ -2,11 +2,13 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Emit.Stack
 
+import Data.DPair
 import Data.List
 import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.String
+import Decidable.Equality
 import Linear.ST
 import Linear.String.Iterator as StrIter
 import UOp.Arena
@@ -491,25 +493,41 @@ invokeName i = "__idris_invoke_" ++ show i
 public export
 data EntryPlan = ProgramRoot FnId | WireRoots (List Bits8) (List (WireOp, FnId)) (List WireDef)
 
-lookupRootsST : STMap FnId s FnGraph -> List FnId -> ST s (Either CompileError (List FnGraph))
-lookupRootsST _ [] = pure (Right [])
+lookupRootsST : STMap FnId s FnGraph -> (ids : List FnId) ->
+                ST s (Either CompileError (Subset (List FnGraph) (\fs => map (.fnId) fs = ids)))
+lookupRootsST _ [] = pure (Right (Element [] Refl))
 lookupRootsST fns (fid :: rest) = case !(lookupST fns fid) of
   Nothing => pure (Left (lost (ErrMissingFunction fid)))
-  Just fg => map (map (fg ::)) (lookupRootsST fns rest)
+  Just fg => case decEq fg.fnId fid of
+    No _ => pure (Left (lost (ErrMissingFunction fid)))
+    Yes eqId => do
+      Right (Element fs eqRest) <- lookupRootsST fns rest | Left e => pure (Left e)
+      pure (Right (Element (fg :: fs) (cong2 (::) eqId eqRest)))
 
-pairExactRoots : List WireOp -> List FnGraph -> Either ContractError (List (WireOp, FnId))
-pairExactRoots [] [] = Right []
-pairExactRoots (op :: ops) (fn :: fns) = map ((op, fn.fnId) ::) (pairExactRoots ops fns)
+pairExactRoots : (ops : List WireOp) -> (fns : List FnGraph) ->
+                 Either ContractError (Subset (List (WireOp, FnId)) (\ps => (map fst ps = ops, map snd ps = map (.fnId) fns)))
+pairExactRoots [] [] = Right (Element [] (Refl, Refl))
+pairExactRoots (op :: ops) (fn :: fns) = do
+  Element rest (eqOps, eqFns) <- pairExactRoots ops fns
+  Right (Element ((op, fn.fnId) :: rest) (cong (op ::) eqOps, cong (fn.fnId ::) eqFns))
 pairExactRoots _ _ = Left ErrInvalidOperationTable
 
-||| Discharges the post-pass root signature obligation against the exact
-||| post-pass `FnGraph`s and returns lockstep `(op, fnId)` bindings without
-||| zipping unproved lists or re-decoding raw contract bytes (HQ 16:32 UTC).
+||| Discharges the post-pass root signature obligation against the module's
+||| declared `sums`, decoded `WireDef`s, and exact post-pass `FnGraph` sequence
+||| via `UOp.Contract.verifyExportShapes` (A3 `5d9c051b`, HQ 16:58 UTC),
+||| returning lockstep `(op, fnId)` bindings tied to both input lists.
 export
-verifyPostPassWireRoots : List WireOp -> List FnGraph -> Either ContractError (List (WireOp, FnId))
-verifyPostPassWireRoots ops rootFns = do
-  verifyExportOrder ops rootFns
-  pairExactRoots ops rootFns
+verifyPostPassWireRoots : (rawSums : List (Nat, List (List Ty))) -> (defs : List WireDef) ->
+                          (ops : List WireOp) -> (rootFns : List FnGraph) ->
+                          Either ContractError
+                            (Subset (List (WireOp, FnId))
+                              (\ps => (map fst ps = ops, map snd ps = map (.fnId) rootFns,
+                                       verifyExportShapes rawSums defs ops rootFns = Right ())))
+verifyPostPassWireRoots rawSums defs ops rootFns with (verifyExportShapes rawSums defs ops rootFns) proof ok
+  _ | Left err = Left err
+  _ | Right () = do
+    Element ps (eqOps, eqFns) <- pairExactRoots ops rootFns
+    Right (Element ps (eqOps, eqFns, ok))
 
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (order : SumOrder (emissionLayouts image.result)) ->
@@ -546,8 +564,11 @@ planStack src opts image order plan = runST (\s => do
         False <- pure checked | True => pure (Left CheckedWasm)
         let ops = libraryOps lib
             defs = libraryDefs lib
-        Right rootFns <- lookupRootsST fns ids | Left e => pure (Left e)
-        Right bound <- pure (verifyPostPassWireRoots ops rootFns) | Left e => pure (Left (WasmContract e))
+        Right (Element rootFns rootIdsEq) <- lookupRootsST fns ids | Left e => pure (Left e)
+        Right (Element bound (_, boundIdsEq, _)) <- pure (verifyPostPassWireRoots m.sums defs ops rootFns)
+          | Left e => pure (Left (WasmContract e))
+        let 0 exactRoots : map snd bound = ids
+            exactRoots = trans boundIdsEq rootIdsEq
         -- Reuse the Wasm root closure discharged by `computeLayoutsWithNotesForImage src.product` (HQ 16:42 / 16:54 UTC).
         case lays.image of
           ProgramImage   => pure (Left WrongImage)

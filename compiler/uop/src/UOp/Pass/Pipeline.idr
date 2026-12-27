@@ -210,9 +210,9 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
   Right $ \() => do
     Revised cells promoted <- mapFst ErrStaticPromote
                              (runStaticPromotion imports src (enterStage (AtPromote imports) closed revPost linked) linked)
-    Revised (selected ** returns) routed <- mapFst ErrDirectResult (routeResults src (afterPromotion cells))
+    Revised (selected ** returns) routed <- mapFst ErrDirectResult (routeResults imports src (afterPromotion cells))
     let ready = demandProgram selected
-    ok <- mapFst (ErrVerifyStage "direct-results(PostArrays)") (checkLinked PhPostArrays imports ready)
+        0 ok = directReturnsOk returns
     Element (layouts, layoutNotes) layoutExact <-
       recorded ErrWasmRootClosure (computeLayoutsWithNotesForImage src.product cfg ready hw)
     Element plan planExact <- recorded ErrLayoutPlan (buildLayoutPlan layouts)
