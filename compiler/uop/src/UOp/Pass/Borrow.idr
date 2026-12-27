@@ -660,9 +660,11 @@ preparedCallsWithNotes src noteCfg protected layouts job linked = takeInput job 
           fixedUses env meta vis dirty nd
         linkArgs (fi == cfi) meta vis dirty callee.pOff (maybe [] (.args) callee.mRoot) nd.src)))
     eSeeds <- toListSTVec exclSeeds
-    ignore $ visitOnceCheckedST totP eSeeds (\gs => do
+    case !(visitOnceCheckedST totP eSeeds (\gs => do
       enqueueClear env gs
-      map (fromMaybe []) (lookupST forwarded gs))
+      map (fromMaybe []) (lookupST forwarded gs))) of
+      Left _  => forRangeST 0 totP (enqueueClear env)
+      Right _ => pure ()
     sccOf <- newSTIdTable nFns (the Nat 0)
     cyclic <- newSTBitSet nFns
     sccIdRef <- newSTRef (the Nat 0)
