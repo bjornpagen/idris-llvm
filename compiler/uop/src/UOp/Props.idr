@@ -9,6 +9,7 @@ import UOp.Arena
 import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
+import UOp.Types
 
 %default total
 
@@ -172,3 +173,22 @@ instrLlvmAttrs ins = (instrProps ins).llvm
 
 public export instrMustProgress : Instruction -> Bool
 instrMustProgress ins = (instrProps ins).llvm.mustProgress
+
+||| True iff `nd` is a checked `CTUIntFin` narrowing cast into `TFin`.
+public export
+nodeIsFinNarrow : UOpNode -> Bool
+nodeIsFinNarrow nd = case nd.instr of
+  InstCast op => castNeedsFinGuard op nd.ty
+  _           => False
+
+||| Single-source node-level intrinsic properties, refining `instrProps`
+||| with result-type-dependent domain guards (`CTUIntFin` into `TFin`).
+public export
+nodeProps : UOpNode -> InstrProps
+nodeProps nd = if nodeIsFinNarrow nd then aluProps True else instrProps nd.instr
+
+public export nodeMustKeep : UOpNode -> Bool
+nodeMustKeep nd = (nodeProps nd).mustKeep
+
+public export nodeDroppable : UOpNode -> Bool
+nodeDroppable nd = not (nodeProps nd).mustKeep

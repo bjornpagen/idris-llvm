@@ -767,6 +767,15 @@ castNeedsFinite CastFPToUI = True
 castNeedsFinite _          = False
 
 public export
+castNeedsFinGuard : CastOp -> Ty -> Bool
+castNeedsFinGuard CastBitcast (TFin _) = True
+castNeedsFinGuard _           _        = False
+
+public export
+castNeedsGuard : CastOp -> Ty -> Bool
+castNeedsGuard op t = castNeedsFinite op || castNeedsFinGuard op t
+
+public export
 castOpCode : CastOp -> Bits8
 castOpCode CastZExt      = 0
 castOpCode CastSExt      = 1
@@ -1556,22 +1565,14 @@ floatFoldPermission ac c =
   if c.allowReassoc then case ac of
     AcAdd => PaddedTree c NegativeZero
     AcMul => PaddedTree c MulOne
-    AcMin => NonEmptyTree c
-    AcMax => NonEmptyTree c
-    AcAnd => NonEmptyTree c
-    AcOr  => NonEmptyTree c
-    AcXor => NonEmptyTree c
+    _     => NonEmptyTree c
   else Ordered c
 
 export
 foldPermission : ScalarStep -> FpContract -> FoldPermission
 foldPermission (MkScalarStep ac (TInt _ _) _) c = PaddedTree c (integerIdentity ac)
 foldPermission (MkScalarStep ac TBool      _) c = PaddedTree c (integerIdentity ac)
-foldPermission (MkScalarStep ac TF16       _) c = floatFoldPermission ac c
-foldPermission (MkScalarStep ac TBF16      _) c = floatFoldPermission ac c
-foldPermission (MkScalarStep ac TF32       _) c = floatFoldPermission ac c
-foldPermission (MkScalarStep ac TF64       _) c = floatFoldPermission ac c
-foldPermission _                              c = Ordered c
+foldPermission (MkScalarStep ac t          _) c = if isArithFloatTy t then floatFoldPermission ac c else Ordered c
 
 public export
 acOpCode : AcOp -> Bits8
@@ -1692,7 +1693,7 @@ slotElementOk _          TBuffer       = True
 slotElementOk _          (TIORef t)    = slotElementOk RetainSlot t
 slotElementOk _          (TIOArray t)  = slotElementOk MoveSlot t
 slotElementOk _          (TClosure _)  = True
-slotElementOk _          (TMemo _)     = True
+slotElementOk _          (TMemo t)     = slotElementOk RetainSlot t
 slotElementOk _          (THolePtr _)  = False
 slotElementOk _          TReuseTok     = False
 slotElementOk _          TF32          = True

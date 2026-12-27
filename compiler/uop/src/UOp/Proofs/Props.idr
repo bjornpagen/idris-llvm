@@ -9,6 +9,7 @@ import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Props
+import UOp.Types
 
 %default total
 
@@ -176,3 +177,129 @@ public export
   (localEffects InstLoad = UOp.Effects.pureEff, instrMustKeep InstLoad = True,
    localEffects (InstSync FenceDevice) = UOp.Effects.pureEff, instrMustKeep (InstSync FenceDevice) = True)
 pureEffDoesNotImplyDroppable = (Refl, Refl, Refl, Refl)
+
+public export
+0 nodeFinNarrowMustKeep :
+  (nd : UOpNode) -> (b : Bits64) ->
+  (0 iEq : nd.instr = InstCast CastBitcast) ->
+  (0 tEq : nd.ty = TFin b) ->
+  (nodeMustKeep nd = True, nodeDroppable nd = False, (nodeProps nd).effects = UOp.Effects.effCrash)
+nodeFinNarrowMustKeep _ _ iEq tEq = rewrite iEq in rewrite tEq in (Refl, Refl, Refl)
+
+public export
+0 nodeDroppableIsNotMustKeep : (nd : UOpNode) -> nodeDroppable nd = not (nodeMustKeep nd)
+nodeDroppableIsNotMustKeep _ = Refl
+
+public export
+0 nodeCastAgreesWithGuard :
+  (nd : UOpNode) -> (op : CastOp) -> (0 iEq : nd.instr = InstCast op) ->
+  nodeProps nd = aluProps (castNeedsGuard op nd.ty)
+nodeCastAgreesWithGuard nd op iEq = case op of
+  CastZExt      => rewrite iEq in Refl
+  CastSExt      => rewrite iEq in Refl
+  CastTrunc     => rewrite iEq in Refl
+  CastSIToFP    => rewrite iEq in Refl
+  CastUIToFP    => rewrite iEq in Refl
+  CastFPToSI    => rewrite iEq in Refl
+  CastFPToUI    => rewrite iEq in Refl
+  CastNumWiden  => rewrite iEq in Refl
+  CastNumNarrow => rewrite iEq in Refl
+  CastBitcast   => case nd.ty of
+    TFin _ => rewrite iEq in Refl
+    TUnit => rewrite iEq in Refl
+    TBool => rewrite iEq in Refl
+    TInt _ _ => rewrite iEq in Refl
+    TF64 => rewrite iEq in Refl
+    TChar => rewrite iEq in Refl
+    TBig => rewrite iEq in Refl
+    TStr => rewrite iEq in Refl
+    TBuilder => rewrite iEq in Refl
+    TSum _ => rewrite iEq in Refl
+    TProd _ => rewrite iEq in Refl
+    TArray _ _ => rewrite iEq in Refl
+    TLArray _ _ => rewrite iEq in Refl
+    TBuffer => rewrite iEq in Refl
+    TIORef _ => rewrite iEq in Refl
+    TIOArray _ => rewrite iEq in Refl
+    TClosure _ => rewrite iEq in Refl
+    TMemo _ => rewrite iEq in Refl
+    THolePtr _ => rewrite iEq in Refl
+    TReuseTok => rewrite iEq in Refl
+    TF32 => rewrite iEq in Refl
+    TF16 => rewrite iEq in Refl
+    TBF16 => rewrite iEq in Refl
+    TF8E4M3 => rewrite iEq in Refl
+    TF8E5M2 => rewrite iEq in Refl
+    TPacked4 _ => rewrite iEq in Refl
+    TVec _ _ => rewrite iEq in Refl
+
+public export
+0 nodeMustKeepCoversInstr : (nd : UOpNode) -> instrMustKeep nd.instr = True -> nodeMustKeep nd = True
+nodeMustKeepCoversInstr nd h with (nodeIsFinNarrow nd)
+  _ | True  = Refl
+  _ | False = h
+
+public export
+0 nodeDroppableImpliesInstrDroppable : (nd : UOpNode) -> nodeDroppable nd = True -> instrDroppable nd.instr = True
+nodeDroppableImpliesInstrDroppable nd h with (nodeIsFinNarrow nd)
+  _ | True  = absurd h
+  _ | False = h
+
+public export
+0 nodePropsNonPureKept : (nd : UOpNode) -> canEliminate (nodeProps nd).effects = False -> nodeMustKeep nd = True
+nodePropsNonPureKept nd h with (nodeIsFinNarrow nd)
+  _ | True  = Refl
+  _ | False = mustKeepCoversNonPure nd.instr h
+
+public export
+0 nodeInvalidatesAgrees : (nd : UOpNode) -> (nodeProps nd).invalidatesHeapReads = instInvalidatesHeapReads nd.instr
+nodeInvalidatesAgrees nd with (nodeIsFinNarrow nd) proof eq
+  _ | False = propsInvalidatesAgrees nd.instr
+  _ | True  = case nd.instr of
+    InstCast CastBitcast => Refl
+    InstCast CastZExt => absurd eq
+    InstCast CastSExt => absurd eq
+    InstCast CastTrunc => absurd eq
+    InstCast CastSIToFP => absurd eq
+    InstCast CastUIToFP => absurd eq
+    InstCast CastFPToSI => absurd eq
+    InstCast CastFPToUI => absurd eq
+    InstCast CastNumWiden => absurd eq
+    InstCast CastNumNarrow => absurd eq
+    InstConst _ => absurd eq
+    InstAlu _ => absurd eq
+    InstWhere => absurd eq
+    InstJump _ => absurd eq
+    InstSwitch _ _ => absurd eq
+    InstReturn => absurd eq
+    InstCall _ => absurd eq
+    InstTailCall _ => absurd eq
+    InstGuard _ _ _ => absurd eq
+    InstCrash _ _ => absurd eq
+    InstCon _ _ _ => absurd eq
+    InstField _ _ _ => absurd eq
+    InstTag => absurd eq
+    InstLambda _ _ => absurd eq
+    InstApply => absurd eq
+    InstMemoDelay _ _ => absurd eq
+    InstMemoForce _ => absurd eq
+    InstArrayBuild _ _ => absurd eq
+    InstArrayIndex => absurd eq
+    InstArrayView _ => absurd eq
+    InstRange _ _ => absurd eq
+    InstReduce _ _ _ => absurd eq
+    InstSync _ => absurd eq
+    InstAlloc _ => absurd eq
+    InstLoad => absurd eq
+    InstStore => absurd eq
+    InstExchange _ _ => absurd eq
+    InstArrayUpdate _ => absurd eq
+    InstShuffle _ => absurd eq
+    InstDup => absurd eq
+    InstDrop _ => absurd eq
+    InstIsUnique => absurd eq
+    InstReset _ => absurd eq
+    InstReuse _ _ _ => absurd eq
+    InstHole _ => absurd eq
+    InstFrameOp _ _ => absurd eq
+    InstExtCall _ => absurd eq
