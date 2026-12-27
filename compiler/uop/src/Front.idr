@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Front
 
+import Algebra
 import Data.DPair
 import Data.List
 import Data.List1
@@ -585,7 +586,7 @@ data ExpectedArgTy
   = ArgStr
   | ArgB64
   | ArgTyCon Name
-  | ArgTyApp1 Name
+  | ArgTyAppAtVar Name Nat
   | ArgAnyErased
 
 public export
@@ -593,16 +594,17 @@ record ExpectedParam where
   constructor MkExpectedParam
   wantName     : Maybe String
   wantExplicit : Bool
+  wantQty      : RigCount
   wantTy       : ExpectedArgTy
 
 epExp : ExpectedArgTy -> ExpectedParam
-epExp = MkExpectedParam Nothing True
+epExp = MkExpectedParam Nothing True top
 
 epNamed : String -> ExpectedArgTy -> ExpectedParam
-epNamed nm = MkExpectedParam (Just nm) True
+epNamed nm = MkExpectedParam (Just nm) True top
 
 epImp : ExpectedArgTy -> ExpectedParam
-epImp = MkExpectedParam Nothing False
+epImp = MkExpectedParam Nothing False erased
 
 matchPiInfo : Bool -> PiInfo (Term vs) -> Bool
 matchPiInfo True  Explicit = True
@@ -626,21 +628,25 @@ matchArgTy ArgB64 tm = case stripWrap tm of
 matchArgTy (ArgTyCon want) tm = case stripWrap tm of
   Ref _ (TyCon _) nm => nm == want
   _ => False
-matchArgTy (ArgTyApp1 want) tm = case unwindApp (stripWrap tm) of
-  (Ref _ (TyCon _) nm, [_]) => nm == want
+matchArgTy (ArgTyAppAtVar want wantIdx) tm = case unwindApp (stripWrap tm) of
+  (Ref _ (TyCon _) nm, [arg]) => case stripWrap arg of
+    Local _ _ idx _ => nm == want && idx == wantIdx
+    _               => False
   _ => False
 
 ||| Verify a constructor's exact Pi-telescope: parameter count, explicitness,
-||| optional binder name (used for same-typed record fields such as
-||| `MkFpContract` and `MkContractionSchedule`), field types, and return
-||| `TyCon` head.
+||| quantity (`RigCount`), optional binder name (used for same-typed record
+||| fields such as `MkFpContract` and `MkContractionSchedule`), field types
+||| (including exact De Bruijn variable index for dependent fields such as
+||| `Grid`'s `(p : GpuProfileId) -> PlanRequest p`), and return `TyCon` head.
 public export
 checkConSig : List ExpectedParam -> Name -> Term vs -> Bool
 checkConSig [] wantRet tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) nm, _) => nm == wantRet
   _ => False
-checkConSig (p :: ps) wantRet (Bind _ x (Pi _ _ info argTy) scope) =
+checkConSig (p :: ps) wantRet (Bind _ x (Pi _ q info argTy) scope) =
   matchPiInfo p.wantExplicit info
+    && q == p.wantQty
     && matchBinderName p.wantName x
     && matchArgTy p.wantTy argTy
     && checkConSig ps wantRet scope
@@ -868,7 +874,7 @@ buildSpecBaseAuth tcs st mSp dSp path = do
   cCPUArray  <- requireConSig mSp "CPUArray" [] st.tyCpuReq dSp path
   cCPUMatrix <- requireConSig mSp "CPUMatrix" [epExp (tc tcs.tyNat), epExp (tc tcs.tyNat)] st.tyCpuReq dSp path
   cRows      <- requireConSig mSp "Rows" [epExp (tc st.tyCpu), epExp (tc st.tyCpuReq)] st.tyKO dSp path
-  cGrid      <- requireConSig mSp "Grid" [epExp (tc st.tyGpu), epExp (ArgTyApp1 st.tyPlan), epExp (tc tcs.tyFp)] st.tyKO dSp path
+  cGrid      <- requireConSig mSp "Grid" [epExp (tc st.tyGpu), epExp (ArgTyAppAtVar st.tyPlan 0), epExp (tc tcs.tyFp)] st.tyKO dSp path
   Right (MkSpecBaseAuth cCpuMac cCpuIos cCpuArm64 cCpuX86 cCPUArray cCPUMatrix cRows cGrid)
 
 buildSpecSchedAuth : TyConAuth -> SpecTyAuth -> ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
@@ -1271,7 +1277,7 @@ namespace Lower
   executes ProgramImage = True
   executes (LibraryImage _) = False
 
-  public export attached : List BuiltBody -> Adapters image -> Type
+  public export attached : List BuiltBody -> Adapters img -> Type
   attached workers RunAction = ()
   attached workers (Operations _ more) = All (\op => Any (\w => bodyInfo w = fst op) workers) more
 
@@ -1286,7 +1292,7 @@ namespace Lower
 
   -- The first call takes its signature from the completed root itself.
   -- A library also applies any remaining closure groups inside the ABI.
-  export wrap : FC -> BuiltBody -> Adapters image -> Bound Functions -> Either FrontErr (List1 BuiltBody, Bound Functions)
+  export wrap : FC -> BuiltBody -> Adapters img -> Bound Functions -> Either FrontErr (List1 BuiltBody, Bound Functions)
   wrap fc worker RunAction start = do
     let (self, end) = allot start
         (_, b) = initFnBuilder (MkFnInfo self ("entry_" ++ show self) [] TUnit)
@@ -1311,13 +1317,14 @@ namespace Lower
 
   export
   data Admission : CheckedWorld -> ImageKind -> VerifiedModule PhPreDefunc imports -> Interpretation -> Type where
-    Issued : {0 gd : GlobalDef} -> (0 owner : Declaration world gd) ->
+    Issued : {0 img : ImageKind} -> {0 chk : VerifiedModule PhPreDefunc imports} ->
+             {0 gd : GlobalDef} -> (0 owner : Declaration world gd) ->
              (0 localRoot : (producerModule owner == worldRoot world) = True) ->
              (0 fromWorld : facts.producers = producerKeys world) ->
              (0 noKernel : facts.kernelOrigin = Nothing) ->
-             (0 worker : BuiltBody) -> (0 source : Specialized owner (executes image) worker) ->
+             (0 worker : BuiltBody) -> (0 source : Specialized owner (executes img) worker) ->
              (0 others : List BuiltBody) -> (0 workers : All (\b => Accounted world b) (worker :: others)) ->
-             (0 plan : Adapters image) -> (0 targets : attached (worker :: others) plan) ->
+             (0 plan : Adapters img) -> (0 targets : attached (worker :: others) plan) ->
              (0 start : Bound Functions) -> (0 workersInBound : all (\b => within start (bodyGraph b).fnId) (worker :: others) = True) ->
              (0 wrappers : List1 BuiltBody) -> (0 raw : UIRModule) ->
              (0 wrapped : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
@@ -1325,13 +1332,14 @@ namespace Lower
              (0 bodies : List BuiltBody) -> (0 listed : bodies = worker :: (others ++ forget wrappers)) ->
              (0 exact : raw.fns = assembled bodies) ->
              (0 place : FnId -> Either WireError FnId) ->
-             (0 numbering : numbered raw = Right (checked.mod, place)) ->
-             (0 labels : distinctLabels checked.mod.fns = Right ()) ->
+             (0 numbering : numbered raw = Right (chk.mod, place)) ->
+             (0 labels : distinctLabels chk.mod.fns = Right ()) ->
              (0 entryFns : List1 FnGraph) ->
-             (0 entries : imageEntries image checked.mod.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) checked.mod.fns) = Right entryFns) ->
-             (0 contractOk : checkLibraryContract image entryFns = Right ()) ->
-             (0 sites : placements place bodies = Right facts.uses) -> Admission world image checked facts
-    KernelIssued : {0 gd : GlobalDef} ->
+             (0 entries : imageEntries img chk.mod.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) chk.mod.fns) = Right entryFns) ->
+             (0 contractOk : checkLibraryContract img entryFns = Right ()) ->
+             (0 sites : placements place bodies = Right facts.uses) -> Admission world img chk facts
+    KernelIssued : {0 chk : VerifiedModule PhPreDefunc imports} ->
+                   {0 gd : GlobalDef} ->
                    (0 owner : Declaration world gd) ->
                    (0 localRoot : (producerModule owner == worldRoot world) = True) ->
                    (0 site : KernelSite) ->
@@ -1341,13 +1349,14 @@ namespace Lower
                    (0 ord : KernelOrder) ->
                    (0 ck : ConstructedKernel spec) ->
                    (0 origin : KernelOrigin world gd owner site spec ord) ->
-                   (0 exact : checked.mod = kernelModule (sourceGraph (constructKernel spec)) []) ->
-                   (0 labels : distinctLabels checked.mod.fns = Right ()) ->
+                   (0 exact : chk.mod = kernelModule (sourceGraph (constructKernel spec)) []) ->
+                   (0 labels : distinctLabels chk.mod.fns = Right ()) ->
                    (0 siteRecorded : facts.kernelOrigin = Just site) ->
-                   Admission world ProgramImage checked facts
+                   Admission world ProgramImage chk facts
 
   export
-  0 admissionProducers : Admission world image checked facts -> facts.producers = producerKeys world
+  0 admissionProducers : {0 img : ImageKind} -> {0 chk : VerifiedModule PhPreDefunc imports} ->
+                         Admission world img chk facts -> facts.producers = producerKeys world
   admissionProducers (Issued _ _ fromWorld _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = fromWorld
   admissionProducers (KernelIssued _ _ _ fromWorld _ _ _ _ _ _ _ _) = fromWorld
 
