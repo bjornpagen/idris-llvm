@@ -252,11 +252,13 @@ decNat m n with (m == n) proof eq
   _ | True  = Yes (irrelevantEq (equalNatSound m n eq))
   _ | False = No (\Refl => void (absurd (trans (sym eq) (equalNatSelf m))))
 
+public export
 dec1 : {0 x, y : a} -> {0 f : a -> b} -> (inj : f x = f y -> x = y) ->
        Dec (x = y) -> Dec (f x = f y)
 dec1 _   (Yes Refl) = Yes Refl
 dec1 inj (No neq)   = No (\eq => neq (inj eq))
 
+public export
 dec2 : {0 x1, x2 : a} -> {0 y1, y2 : b} -> {0 f : a -> b -> c} ->
        (inj : f x1 y1 = f x2 y2 -> (x1 = x2, y1 = y2)) ->
        Dec (x1 = x2) -> Dec (y1 = y2) -> Dec (f x1 y1 = f x2 y2)

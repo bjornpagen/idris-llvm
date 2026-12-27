@@ -283,12 +283,15 @@ data Result : Ty -> Type where
   Modelled : Value t -> Result t
   Stuck    : ScalarFault -> Result t
 
+public export
 onWord : (Width -> Integer -> Integer) -> Value (TInt w s) -> Result (TInt w s)
 onWord f (VBits w s a) = Exact (word w s (f w (rawBits a)))
 
+public export
 onWords : (Width -> Signedness -> Integer -> Integer -> Integer) -> Value (TInt w s) -> Value (TInt w s) -> Result (TInt w s)
 onWords f (VBits w s a) (VBits _ _ b) = Exact (word w s (f w s (rawBits a) (rawBits b)))
 
+public export
 testWords : (Width -> Integer -> Integer -> Bool) -> Value (TInt w s) -> Value (TInt w s) -> Result TBool
 testWords f (VBits w _ a) (VBits _ _ b) = Exact (VBool (f w (rawBits a) (rawBits b)))
 

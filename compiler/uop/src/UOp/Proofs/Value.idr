@@ -5,6 +5,7 @@
 module UOp.Proofs.Value
 
 import Data.List.Elem
+import Data.List.Quantifiers
 import Data.Maybe
 import Decidable.Equality
 import UOp.Bits
@@ -240,11 +241,6 @@ public export
   narrowFinChecked src v = scalarCast (CTUIntFin {b = bound} {valid = finBoundSourceValid src}) v
 narrowFinCheckedAgrees _ _ = Refl
 
-0 decEqReflTy : (t : Ty) -> decEqTy t t = Yes Refl
-decEqReflTy t with (decEqTy t t)
-  _ | Yes Refl = Refl
-  _ | No  neq  = void (neq Refl)
-
 public export
 0 emptyVecAluRejected :
   (decideAluTyping AluSplat [TInt W32 Signed] (TVec 0 (TInt W32 Signed)) = Nothing,
@@ -256,10 +252,7 @@ public export
    isJust (decideAluTyping AluExtract [TVec 4 (TInt W32 Signed), TInt W32 Unsigned] (TInt W32 Signed)) = True,
    isJust (decideAluTyping AluZipLo [TVec 4 (TInt W32 Signed), TVec 4 (TInt W32 Signed)] (TVec 4 (TInt W32 Signed))) = True,
    isJust (decideAluTyping AluInsert [TVec 4 (TInt W32 Signed), TInt W32 Signed, TInt W32 Unsigned] (TVec 4 (TInt W32 Signed))) = True)
-emptyVecAluRejected =
-  let eqTy = decEqReflTy (TInt W32 Signed)
-  in (Refl, Refl, Refl, Refl, Refl,
-      rewrite eqTy in Refl, rewrite eqTy in Refl, rewrite eqTy in Refl, rewrite eqTy in Refl)
+emptyVecAluRejected = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
 public export
 0 promotionRejectsMutableAndLinear :
@@ -374,7 +367,7 @@ mutual
   strictlyLinearLaws (TVec lanes a) h =
     let (mg, _, insp) = strictlyLinearLaws a h
     in (mg, vecRetainRejectsLinear lanes a h,
-        handleInspectNone (insp LocalOnly (Left Refl)) (insp PromisedCell (Right Refl)))
+        handleInspectNone {t = TVec lanes a} (insp LocalOnly (Left Refl)) (insp PromisedCell (Right Refl)))
   strictlyLinearLaws (TProd ts) h = strictlyLinearLawsProd ts h
   strictlyLinearLaws TUnit h = absurd h
   strictlyLinearLaws TBool h = absurd h
@@ -589,3 +582,20 @@ public export
 combineBoolReduceExact ReduceAnd (VBool x) (VBool y) = (VBool (x && y) ** Refl)
 combineBoolReduceExact ReduceOr  (VBool x) (VBool y) = (VBool (x || y) ** Refl)
 combineBoolReduceExact ReduceXor (VBool x) (VBool y) = (VBool (x /= y) ** Refl)
+
+public export
+0 zeroSlotImpliesMoveSlot : (t : Ty) -> zeroSlotTy t = True -> slotElementOk MoveSlot t = True
+zeroSlotImpliesMoveSlot t h = retainSlotImpliesMoveSlot t (fst (zeroSlotCoherent t h))
+
+public export
+0 combineIntReduceExact :
+  {0 w : Width} -> {0 s : Signedness} ->
+  (ac : AcOp) -> (a, b : Value (TInt w s)) ->
+  (v : Value (TInt w s) ** combine ac a b = Exact v)
+combineIntReduceExact AcAdd (VBits w s x) (VBits _ _ y) = (word w s (bitAdd w (rawBits x) (rawBits y)) ** Refl)
+combineIntReduceExact AcMul (VBits w s x) (VBits _ _ y) = (word w s (bitMul w (rawBits x) (rawBits y)) ** Refl)
+combineIntReduceExact AcMin (VBits w s x) (VBits _ _ y) = (word w s (bitMin w s (rawBits x) (rawBits y)) ** Refl)
+combineIntReduceExact AcMax (VBits w s x) (VBits _ _ y) = (word w s (bitMax w s (rawBits x) (rawBits y)) ** Refl)
+combineIntReduceExact AcAnd (VBits w s x) (VBits _ _ y) = (word w s (bitAnd w (rawBits x) (rawBits y)) ** Refl)
+combineIntReduceExact AcOr  (VBits w s x) (VBits _ _ y) = (word w s (bitOr w (rawBits x) (rawBits y)) ** Refl)
+combineIntReduceExact AcXor (VBits w s x) (VBits _ _ y) = (word w s (bitXor w (rawBits x) (rawBits y)) ** Refl)

@@ -202,8 +202,7 @@ public export
 nodeDroppableIsNotMustKeep _ = Refl
 
 0 castGuardRowEq : (op : CastOp) -> (t : Ty) ->
-                   (if castNeedsFinGuard op t then aluProps True else instrProps (InstCast op)) =
-                   aluProps (castNeedsGuard op t)
+                   nodePropsAt (InstCast op) t = aluProps (castNeedsGuard op t)
 castGuardRowEq CastZExt      _ = Refl
 castGuardRowEq CastSExt      _ = Refl
 castGuardRowEq CastTrunc     _ = Refl
