@@ -22,6 +22,7 @@ import UOp.Bits
 import UOp.ExtSym
 import public UOp.HashName
 import UOp.Op
+import UOp.Pass.InlineGraph
 import UOp.Pass.OptNotes
 import UOp.Pass.STTables
 import UOp.TargetProofs
@@ -1760,9 +1761,8 @@ buildSealedSumVecWithCount tbl plan defaultVal step = runST (\s => do
     whenST (isNothing !(readSTRef errRef)) $ do
       let si = index1 tbl.bySlot fi
       deps <- foldListST (\acc, c =>
-        let sl = finToNat c in
-        ifST !(testBitST seen sl)
-          (pure (((index1 tbl.bySlot c).sumId, !(readSTArray arr sl {ok = finLT c})) :: acc))
+        ifST !(testBitST seen (finToNat c))
+          (pure (((index1 tbl.bySlot c).sumId, !(readSTArray arr (finToNat c) {ok = finLT c})) :: acc))
           (pure acc)) [] (layoutPlanEntry plan fi).byValueFields
       modifySTRef cntRef S
       case step (\sid => List.lookup sid deps) si of
