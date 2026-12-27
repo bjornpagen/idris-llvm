@@ -1081,12 +1081,14 @@ mutual
   0 inspectFieldsImmAsDeps : (xs : List Ty) -> (ds : List Nat) -> ImmDepsAt (SubFields xs) ds
   inspectFieldsImmAsDeps [] _ = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
   inspectFieldsImmAsDeps (x :: xs) ds =
-    immCons (\_, _, _ => Refl) (inspectTyImmAsDeps x ds) (\d1 => inspectFieldsImmAsDeps xs (d1 ++ ds))
+    immCons {s1 = SubTy x} {s2 = SubFields xs} {s12 = SubFields (x :: xs)}
+      (\_, _, _ => Refl) (inspectTyImmAsDeps x ds) (\d1 => inspectFieldsImmAsDeps xs (d1 ++ ds))
 
   0 inspectCtorsImmAsDeps : (cs : List (List Ty)) -> (ds : List Nat) -> ImmDepsAt (SubCtors cs) ds
   inspectCtorsImmAsDeps [] _ = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
   inspectCtorsImmAsDeps (c :: cs) ds =
-    immCons (\_, _, _ => Refl) (inspectFieldsImmAsDeps c ds) (\d1 => inspectCtorsImmAsDeps cs (d1 ++ ds))
+    immCons {s1 = SubFields c} {s2 = SubCtors cs} {s12 = SubCtors (c :: cs)}
+      (\_, _, _ => Refl) (inspectFieldsImmAsDeps c ds) (\d1 => inspectCtorsImmAsDeps cs (d1 ++ ds))
 
 0 inspectSubImmAsDeps : (s : ImmSubject) -> (ds : List Nat) -> ImmDepsAt s ds
 inspectSubImmAsDeps (SubTy t)      ds = inspectTyImmAsDeps t ds
@@ -1397,9 +1399,9 @@ public export
   inspectSum ImmutableResult (\_, _ => Just ()) sm () = Nothing ->
   isImmutableResultTy env (TSum sid) = False
 immutableResultRejectsMutableSum (MkTypeEnv []) _ _ lk _ = absurd lk
-immutableResultRejectsMutableSum (MkTypeEnv (_ :: rest)) sid sm lk bad =
+immutableResultRejectsMutableSum (MkTypeEnv (s :: rest)) sid sm lk bad =
   case inspectCtorsImmAsDeps sm.ctors Prelude.Nil of
-    Left (_, hv) => rewrite lk in rewrite hv (visitSum ImmutableResult (MkTypeEnv _) rest) [sid] in Refl
+    Left (_, hv) => rewrite lk in rewrite hv (visitSum ImmutableResult (MkTypeEnv (s :: rest)) rest) [sid] in Refl
     Right (nd ** (_, hv, _)) =>
       absurd (trans (sym bad) (trans (hv (\_, _ => Just ()) ()) (runDepsTableComplete (\_ => True) nd (\_, _ => Refl))))
 
@@ -1418,7 +1420,7 @@ rowsTypeEnv = sumsTypeEnv
 0 lookupSumRowEq : (q : Nat) -> (ss : List (Nat, List (List Ty))) ->
                    lookupSum q (sumsTypeEnv ss).sums = map (\cs => MkSumMeta q cs False) (lookupRow q ss)
 lookupSumRowEq _ [] = Refl
-lookupSumRowEq q ((k, _) :: rest) with (k == q) proof eq
+lookupSumRowEq q ((k, cs) :: rest) with (k == q) proof eq
   _ | True  = rewrite natEqSound k q eq in Refl
   _ | False = lookupSumRowEq q rest
 
@@ -1513,10 +1515,10 @@ forcedBadNotInClosed ss src cand cl sid fb with (cand sid) proof hc
     FBDirect lkF hNone =>
       absurd (trans (sym (closedLookupOk src cand cl sid _ hc lkF))
                     (inspectCtorsImmDepsNone _ hNone (sumTableVisit cand) ()))
-    FBUndeclared lkF hDeps elD lkNone =>
-      let okD = fst (inspectCtorsImmDepsTable _ _ hDeps cand) (closedLookupOk src cand cl sid _ hc lkF) _ elD
-          (_ ** (lkDC, _)) = cl _ okD
-      in absurd (trans (sym lkDC) (rewrite lookupSumRowEq _ ss in rewrite lkNone in Refl))
+    FBUndeclared {d} lkF hDeps elD lkNone =>
+      let okD = fst (inspectCtorsImmDepsTable _ _ hDeps cand) (closedLookupOk src cand cl sid _ hc lkF) d elD
+          (_ ** (lkDC, _)) = cl d okD
+      in absurd (trans (sym lkDC) (rewrite lookupSumRowEq d ss in rewrite lkNone in Refl))
     FBDep lkF hDeps elD fbD =>
       let okD = fst (inspectCtorsImmDepsTable _ _ hDeps cand) (closedLookupOk src cand cl sid _ hc lkF) _ elD
       in absurd (trans (sym okD) (forcedBadNotInClosed ss src cand cl _ fbD))
@@ -1549,9 +1551,9 @@ RowChecked ss gd rv (sid, cs) =
   ((x : Nat) -> stLookup x gd' = Just True -> stLookup x gd = Just True) ->
   ((u, p : Nat) -> elem p (fromMaybe [] (stLookup u rv)) = True -> elem p (fromMaybe [] (stLookup u rv')) = True) ->
   RowChecked ss gd rv row -> RowChecked ss gd' rv' row
-rowCheckedMono tBack rMono rc hTrue =
-  let (deps ** (hInsp, hDeps)) = rc (tBack (fst row) hTrue)
-  in (deps ** (hInsp, \d, el => let (decl, inR) = hDeps d el in (decl, rMono d (fst row) inR)))
+rowCheckedMono {row = (sid, cs)} tBack rMono rc hTrue =
+  let (deps ** (hInsp, hDeps)) = rc (tBack sid hTrue)
+  in (deps ** (hInsp, \d, el => let (decl, inR) = hDeps d el in (decl, rMono d sid inR)))
 
 record DrainInv (0 ss : List (Nat, List (List Ty))) (0 rv : SumTree (List Nat)) (0 gd : SumTree Bool) (0 q : List Nat) where
   constructor MkDrainInv
@@ -1756,7 +1758,7 @@ stLookupAddRevMono sid (d :: ds) rv u p h =
           (ys ** hm) = elemFromMaybeJust (stLookup d rv) p h'
           eqM = the (stLookup u (stModify d (sid ::) rv) = Just (sid :: ys))
                   (trans (rewrite eq in stLookupModifySame d (sid ::) rv) (cong (map (sid ::)) hm))
-      in rewrite eqM in elemConsTail p sid ys (rewrite sym hm in h')
+      in rewrite eqM in elemConsTail p sid ys (rewrite hm in h')
     No neq =>
       replace {p = \m => elem p (fromMaybe [] m) = True} (sym (stLookupModifyOther u d neq (sid ::) rv)) h
 
@@ -1842,7 +1844,7 @@ markSidBad ss src gd q rv sid cs inv rowLk fbSid =
               Left yes => yes
               Right no => enq.queueSub u (inv.badInQueue u (fst (enq.newBadInQueue u hu no)))
       in MkStepRes inv' enq.trueBack (\_, _, h => h)
-           (\hTrue => absurd (trans (sym (enq.psMarked sid (elemConsHead sid []))) hTrue))
+           (\hTrue => case trans (sym (enq.psMarked sid (elemConsHead sid []))) hTrue of Refl impossible)
 
 0 stepImmutableSpec :
   (ss : List (Nat, List (List Ty))) -> (0 src : SourceSumTable ss) ->
