@@ -178,8 +178,12 @@ distinct xs = reverse $ snd $ foldl (\acc@(seen, keep), x =>
   if isJust (SortedMap.lookup x seen) then acc else (SortedMap.insert x () seen, x :: keep)) (SortedMap.empty, []) xs
 
 public export
+RelevanceMode : Type
+RelevanceMode = Either Bool (Bool, Bool)
+
+public export
 RelevanceKey : Type
-RelevanceKey = (Name, (Bool, Bool), List (Nat, List KeyNode))
+RelevanceKey = (Name, RelevanceMode, List (Nat, List KeyNode))
 
 public export
 TypeArguments : Type
@@ -257,7 +261,7 @@ record Family where
   functions : Maybe NatSet
   mayHide   : Maybe Bool
   hides     : SortedMap TypeArguments (Maybe Bool)
-  relevant  : SortedMap ((Bool, Bool), List (Nat, List KeyNode)) NatSet
+  relevant  : SortedMap (RelevanceMode, List (Nat, List KeyNode)) NatSet
   scans     : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
   sums      : SortedMap (Either (List Ty, List Ty) TypeArguments) Nat
   written   : Maybe Nat

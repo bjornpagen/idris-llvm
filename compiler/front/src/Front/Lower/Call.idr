@@ -87,14 +87,9 @@ shapeId fc layout t = do
       update LSt { castShapes := (S next, SortedMap.insert key (next, t) ids) }
       ok next
 
-data CastVisits : Type where
-
-CastTable : Type
-CastTable = SortedMap Nat ()
-
 -- Storage can establish a closed range. An open Fin is a pending
 -- obligation even where both endpoints use the very same big integer.
-data RangeNeed = InLayout | CheckFin (Maybe Integer) | Inspect | UnknownRange
+data RangeNeed = InLayout | CheckFin Integer | Inspect | UnknownRange
 
 record CastEnd (0 layout : Ty) where
   constructor AtBounds
@@ -104,61 +99,21 @@ record CastEnd (0 layout : Ty) where
 demands : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
           FC -> ClosedTerm -> (ty : Ty) -> Core (Either FrontErr (CastEnd ty))
 demands fc tm ty = do
-  visits <- newRef CastVisits (the CastTable SortedMap.empty)
   Right payload <- transportPayload fc tm | Left err => failE err
-  map (AtBounds payload) <$> own [] payload ty
+  ok (AtBounds payload !(own payload))
  where
-  visit : {auto v : Ref CastVisits CastTable} -> List Ty -> ClosedTerm -> Ty -> Core (Either FrontErr Bool)
-  visit path t layout = do
-    Right i <- shapeId fc layout t | Left err => failE err
-    Nothing <- pure (SortedMap.lookup i !(get CastVisits)) | Just () => ok False
-    False <- pure (elem layout path)
-      | True => failE (refuse RefType fc "recursive transport changes its index obligations"
-                         "transport the elements before building the recursive value")
-    update CastVisits (SortedMap.insert i ())
-    ok True
-
-  own : {auto v : Ref CastVisits CastTable} -> List Ty -> ClosedTerm -> Ty -> Core (Either FrontErr RangeNeed)
-  children : {auto v : Ref CastVisits CastTable} -> List Ty -> List (ClosedTerm, Ty) -> Core (Either FrontErr RangeNeed)
-  children _ [] = ok InLayout
-  children path ((raw,ty) :: rest) = bindL (transportPayload fc raw) $ \payload =>
-    bindL (own path payload ty) $ \case
-      InLayout => children path rest
-      _ => ok Inspect
-
-  own seen t layout@(TSum sid) = do
-    Right True <- visit seen t layout
-      | Right False => ok InLayout
-      | Left err => failE err
-    Just info <- pure (IntMap.lookup (cast sid) (!(get LSt)).sumInfos)
-      | Nothing => failE (refuse RefType fc ("missing transport layout " ++ show sid) "report this issue")
-    Nominal _ <- pure info.origin | _ => ok Inspect
-    rows <- traverse (transportFields fc t) (filter (not . (.isImpossible)) info.ctors)
-    Right fields <- pure (sequence rows) | Left err => failE err
-    children (layout :: seen) (concat fields)
-  own seen t (TMemo inner) = bindL (transportPayload fc (innerOf t)) $ \payload => own seen payload inner
-  own seen t layout@(TClosure cid) = do
-    Right True <- visit seen t layout
-      | Right False => ok InLayout
-      | Left err => failE err
-    Just h <- pure (lookupClosHandle cid (!(get LSt)).closTable)
-      | Nothing => failE (refuse RefType fc ("missing transport closure " ++ show cid) "report this issue")
-    let (dom, cod) = peelClosTerms fc t
-        parts = case h.closBinder of ErasedBinder => []; RuntimeBinder arg _ => [(dom,arg)]
-    children (layout :: seen) (parts ++ [(cod,h.retTy)])
-  own _ _ (TIORef _) = ok Inspect
-  own _ _ (TIOArray _) = ok Inspect
-  own _ _ (TLArray _ _) = ok Inspect
-  own _ _ (TArray _ _) = ok Inspect
-  own _ _ (TProd _) = ok Inspect
-  own _ t layout = do
+  own : ClosedTerm -> Core RangeNeed
+  own t = do
+    True <- pure (finStorage ty)
+      | False => pure (if isFloatTy ty || ty == TStr || ty == TBool || ty == TChar ||
+                          (case ty of TInt _ Signed => True; _ => False) then InLayout else Inspect)
     Just index <- finIndex t
       | Nothing => case t of
-          Ref _ (TyCon _) tn => ok (if classifyTyConName !(toFullNames tn) == Just STNat then Inspect else InLayout)
-          PrimVal _ (PrT _) => ok InLayout
-          _ => ok (if layout == TBig then UnknownRange else InLayout)
-    Just n <- closedNatBound index | Nothing => ok (CheckFin Nothing)
-    ok (if maybe True (n <) (finBoundOfTy layout) then CheckFin (Just n) else InLayout)
+          Ref _ (TyCon _) tn => pure (if classifyTyConName !(toFullNames tn) == Just STNat then Inspect else InLayout)
+          PrimVal _ (PrT _) => pure InLayout
+          _ => pure (if ty == TBig then UnknownRange else InLayout)
+    Just n <- closedNatBound index | Nothing => pure UnknownRange
+    pure (if maybe True (n <) (finBoundOfTy ty) then CheckFin n else InLayout)
 
 -- A total proof is not a range certificate. A move across an erased
 -- premise always owes the destination its invariants.
@@ -181,7 +136,6 @@ casting fc basis srcTm srcTy dstTm dstTy = do
   src <- evaluated srcTm; dst <- evaluated dstTm
   let compatible = termCompat src dst
       same = decEqTy srcTy dstTy
-      direct : Maybe (srcTy = dstTy)
       direct = case same of
         Yes eq => toMaybe (compatible && (not (byWitness basis) || sameIndex Transporting src dst)) eq
         No _ => Nothing
@@ -190,6 +144,8 @@ casting fc basis srcTm srcTy dstTm dstTy = do
   Right d <- demands fc dst dstTy | Left err => failE err
   case (same, compatible, s.bounds, d.bounds) of
     (Yes eq, True, InLayout, InLayout) => ok (KeepValue eq)
+    (Yes eq, True, Inspect, Inspect) =>
+      ok (if !(transportInvariant s.payload d.payload) then KeepValue eq else CheckValue CompatibleIndices s d)
     _ => ok (CheckValue (if compatible then CompatibleIndices else ConflictingIndices) s d)
 
 layoutMismatch : FC -> Ty -> Ty -> Core (Either FrontErr a)
@@ -279,7 +235,8 @@ mutual
   checkTransport fc basis why uid srcTy dstTy src dst b0 = do
     let loc = fcToLoc fc
         clash = case why of CompatibleIndices => False; ConflictingIndices => True
-        mDstBnd = case dst.bounds of CheckFin n => n; _ => Nothing
+        mDstBnd = case dst.bounds of CheckFin n => Just n; _ => Nothing
+        missing = case dst.bounds of UnknownRange => byWitness basis; _ => False
     let failOrCrash : Core (Either FrontErr (UOpId, FnBuilder))
         -- No look at the elements of an array or a cell would settle it: they can be
         -- written later through the old type.
@@ -288,9 +245,8 @@ mutual
           (ByWitness, ConflictingIndices) => bindL (ensureFinCrashFn fc dstTy) $ \info => pure (emitCall loc info [] b0)
           (ByWitness, CompatibleIndices) => failE (refuse RefType fc
             "the cast requires an index check through an opaque value" "transport the element before storing it")
-    let missing = case dst.bounds of CheckFin Nothing => True; UnknownRange => True; _ => False
     if not (byWitness basis) && clash then layoutMismatch fc srcTy dstTy
-      else if missing && byWitness basis && finStorage dstTy
+      else if missing
         then failE (refuse RefType fc "cannot establish the destination Fin bound for this transport"
                       "keep the bound live and transport the element before storing it")
       else bindL (emitFinCoerce fc mDstBnd uid srcTy dstTy b0) $ \case

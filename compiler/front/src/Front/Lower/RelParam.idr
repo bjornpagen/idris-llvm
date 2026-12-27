@@ -477,7 +477,7 @@ record Dependencies where
   constructor Watching
   declared : Bool
   reader : Maybe (RelevanceKey, RelWork)
-  readers : NameMap (SortedMap ((Bool, Bool), List (Nat, List KeyNode)) (SortedMap RelevanceKey RelWork))
+  readers : NameMap (SortedMap (RelevanceMode, List (Nat, List KeyNode)) (SortedMap RelevanceKey RelWork))
   pending : SortedMap RelevanceKey RelWork
 
 freshBatch : Dependencies
@@ -511,8 +511,8 @@ data FinMode = FinNever | FinSpine | FinField | FinAlways
 -- A binder buried in a result index can change on each recursive step.
 -- Its Fin bound must stay open through nested records. Cache this query
 -- separately from the ordinary field layout at a fixed parameter.
-relCacheKey : Bool -> FinMode -> Name -> List (Nat, ClosedTerm) -> RelevanceKey
-relCacheKey declared mode n args = (n, (declared, case mode of FinNever => False; _ => True), map (\(i, t) => (i, termKey t)) args)
+layoutMode : {auto rb : Ref RelBatch Dependencies} -> FinMode -> Core RelevanceMode
+layoutMode mode = pure (Right ((!(get RelBatch)).declared, case mode of FinNever => False; _ => True))
 
 upgradeForTyCon : FinMode -> FinMode
 upgradeForTyCon FinNever = FinNever
@@ -525,12 +525,34 @@ relPosForSpecial _         stc   = specialTyConRelPos stc
 mutual
   discoverRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    {auto rb : Ref RelBatch Dependencies} ->
-                   FinMode -> Name -> Family -> List (Nat, ClosedTerm) -> Core NatSet
+                   RelevanceMode -> Name -> Family -> List (Nat, ClosedTerm) -> Core NatSet
   discoverRelPos mode fullN fam instArgs = do
-    let key = relCacheKey (!(get RelBatch)).declared mode fullN instArgs
+    let key = (fullN, mode, map (\(i, t) => (i, termKey t)) instArgs)
     value <- maybe (startRelPos key fullN instArgs) pure (lookup (snd key) fam.relevant)
     observe key
     pure value
+
+  -- A stored type may itself carry a phantom index. A bound or a type
+  -- function observes its argument whole, even across that phantom layer.
+  transportRoles : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> {auto rb : Ref RelBatch Dependencies} ->
+                   Name -> Nat -> Core (Maybe (NatSet, NatSet))
+  transportRoles tn ar = do
+    n <- toFullNames tn
+    Just (TCon k _ _ flags _ (Just cs@(_ :: _)) _) <- lookupDefExact n (!(get Ctxt)).gamma | _ => pure Nothing
+    True <- pure (ar == k && not flags.external && isNothing (!(family n)).kind) | False => pure Nothing
+    True <- allM (\cn => (\d => (d >>= (.resultFamily)) == Just n) <$> constructorDecl cn) cs | False => pure Nothing
+    stored <- discoverRelPos (Left False) n !(family n) []
+    pure (Just (stored, !(discoverRelPos (Left True) n !(family n) [])))
+
+  carries : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> {auto rb : Ref RelBatch Dependencies} ->
+            Bool -> Nat -> Term vs -> Core Bool
+  carries observing i (Local _ _ j _) = pure (not observing && i == j)
+  carries observing i tm = do
+    True <- pure (NatSet.elem i (freeIndicesSet 0 tm)) | False => pure False
+    let (Ref _ (TyCon _) n, args) = getFnArgs tm | _ => pure True
+    Just (stored, observed) <- transportRoles n (length args) | Nothing => pure True
+    anyM (\(k, a) => if NatSet.elem k observed then pure (NatSet.elem i (freeIndicesSet 0 a))
+                     else if NatSet.elem k stored then carries observing i a else pure False) (zip [0 .. length args] args)
 
   -- Both an initial miss and a recursive discovery have already computed
   -- the specialization key. Publish the lower bound before visiting a cycle.
@@ -697,17 +719,20 @@ mutual
 
   scanCtorsRel : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                  {auto rb : Ref RelBatch Dependencies} ->
-                 (Name, Bool, Bool) -> List (Nat, ClosedTerm) -> List Name -> NatSet -> Core NatSet
+                 (Name, RelevanceMode) -> List (Nat, ClosedTerm) -> List Name -> NatSet -> Core NatSet
   scanCtorsRel _ _ [] acc = pure acc
-  scanCtorsRel query@(tyName, declared, exact) instArgs (cn :: cns) acc = do
+  scanCtorsRel query@(tyName, policy) instArgs (cn :: cns) acc = do
     Just cTy <- constructorType cn | Nothing => scanCtorsRel query instArgs cns acc
+    let (declared, exact) = case policy of Right p => p; Left _ => (True, False)
     let (retArgs, recursive) = peelCtorRet 0 cTy
     let barePairs = mapMaybe (\(i, b, _, _) => map (i,) b) retArgs
     let bound = map snd barePairs
     let allPairs = barePairs ++ concatMap (\(i, _, bs, _) => map (i,) (filter (not . flip elem bound) bs)) retArgs
     let fieldMode = \p => if exact && (elem p barePairs || not (elem p recursive)) then FinField else FinNever
     acc' <- walkCtorBinders barePairs (map (\p => (p, fieldMode p)) allPairs) 0 cTy acc
-    let written = mapMaybe (\(i, b, _, dc) => if dc || declared && isNothing b then Just i else Nothing) retArgs
+    let written = mapMaybe (\(i, b, _, dc) => toMaybe (case policy of
+          Left _ => isNothing b && not dc
+          Right _ => dc || declared && isNothing b) i) retArgs
     let withWritten = foldl (flip NatSet.insert) acc' written
     acc'' <- if declared || NatSet.size withWritten == NatSet.size acc' then pure withWritten
                else do
@@ -748,7 +773,10 @@ mutual
             if NatSet.elem argIdx a || bPos >= pos
               then go ps a
               else do
-                rel <- isRelevantInTypeWith mode [] hb (minus (minus pos 1) bPos) dom
+                let i = minus (minus pos 1) bPos
+                rel <- case policy of
+                  Left observing => carries observing i dom
+                  Right _ => isRelevantInTypeWith mode [] hb i dom
                 go ps (if rel then NatSet.insert argIdx a else a)
 
       walkCtorBinders : List (Nat, Nat) -> List ((Nat, Nat), FinMode) -> Nat -> Term vs -> NatSet -> Core NatSet
@@ -868,7 +896,7 @@ mutual
           Just stc   => checkAt (upgradeForTyCon mode) (flip NatSet.elem (specialTyConRelPos stc)) as
           Nothing => do
             hoPos <- hoParamPositions fullN fam
-            relPos <- discoverRelPos mode fullN fam !(extractAt hoPos hb as)
+            relPos <- discoverRelPos !(layoutMode mode) fullN fam !(extractAt hoPos hb as)
             checkAt (upgradeForTyCon mode) (flip NatSet.elem relPos) as
 
       checkLeafTyCon : List (Term vars) -> Nat -> Nat -> Term vs -> Core (Maybe (LeafSig vars, Bool))
@@ -884,7 +912,7 @@ mutual
                 -- Only these positions are read. One that a case binds has no form here, so there is no answer.
                 let readArg = \i, a => if NatSet.elem i hoPos then subArg callArgs depth a else Just (Erased EmptyFC Placeholder)
                     Just subArgs = sequence (zipWith readArg [0 .. length rhsArgs] rhsArgs) | Nothing => pure Nothing
-                relPos <- discoverRelPos mode fullT fam !(extractAt hoPos hb subArgs)
+                relPos <- discoverRelPos !(layoutMode mode) fullT fam !(extractAt hoPos hb subArgs)
                 checkRelPosArgs fullT relPos hoPos rhsArgs extra
           _ => pure Nothing
         where
@@ -1009,12 +1037,23 @@ settle query = do
 
 relevantFor declared fullN instArgs = do
   rb <- newRef RelBatch ({ declared := declared } freshBatch)
-  settle (family fullN >>= \fam => discoverRelPos FinField fullN fam instArgs)
+  settle (family fullN >>= \fam => discoverRelPos (Right (declared, True)) fullN fam instArgs)
 
 public export
 relevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    Name -> List (Nat, ClosedTerm) -> Core NatSet
 relevantParamPos = relevantFor False
+
+export
+transportInvariant : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> ClosedTerm -> Core Bool
+transportInvariant src dst = do
+  let (Ref _ (TyCon _) n, xs) = getFnArgs src | _ => pure False
+  let (Ref _ (TyCon _) m, ys) = getFnArgs dst | _ => pure False
+  True <- pure (n == m && length xs == length ys) | False => pure False
+  rb <- newRef RelBatch freshBatch
+  Just (used, _) <- settle (transportRoles n (length xs)) | Nothing => pure False
+  pure (all (\(i, x, y) => not (NatSet.elem i used) || sameIndex Transporting x y)
+            (zip [0 .. length xs] (zip xs ys)))
 
 public export
 isRelevantInType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
