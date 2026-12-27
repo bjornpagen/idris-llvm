@@ -345,41 +345,20 @@ ploc2 {excerpts = WithSource o} fc1 fc2 =
                   let head = annotate FileCtxt (pretty0 $ MkFC fn1 s1 e2)
                   let firstRow = annotate FileCtxt (spaces (cast $ nsize + 2) <+> pipe)
                   source <- lines <$> getCurrentElabSource
-                  case (sr1 == er1, sr2 == er2, sr1 == sr2) of
-                       (True, True, True) => do
-                         let line = fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source sr1)
-                         let emph = fileCtxt pipe <++> spaces (cast sc1) <+> error (pretty0 (replicate (ec1 `minus` sc1) '^'))
-                                      <+> spaces (cast $ sc2 `minus` ec1) <+> error (pretty0 (replicate (ec2 `minus` sc2) '^'))
-                         pure $ vsep [emptyDoc, head, firstRow, fileCtxt (space <+> byShow (sr1 + 1)) <++> align (vsep [line, emph]), emptyDoc]
-                       (True, True, False) => do
-                         let line1 = fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source sr1)
-                         let emph1 = fileCtxt pipe <++> spaces (cast sc1) <+> error (pretty0 (replicate (ec1 `minus` sc1) '^'))
-                         let line2 = fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source sr2)
-                         let emph2 = fileCtxt pipe <++> spaces (cast sc2) <+> error (pretty0 (replicate (ec2 `minus` sc2) '^'))
-                         let numbered = if (sr2 `minus` er1) <= 1
-                                           then []
-                                           else addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) (sr2 `minus` 1) source)
-                         pure $ vsep $ [emptyDoc, head, firstRow, fileCtxt (space <+> byShow (sr1 + 1)) <++> align (vsep [line1, emph1])]
-                            ++ numbered
-                            ++ [fileCtxt (space <+> byShow (sr2 + 1)) <++> align (vsep [line2, emph2]), emptyDoc]
-                       (True, False, _) => do
-                         let line = fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source sr1)
-                         let emph = fileCtxt pipe <++> spaces (cast sc1) <+> error (pretty0 (replicate (ec1 `minus` sc1) '^'))
-                         pure $ vsep $ [emptyDoc, head, firstRow, fileCtxt (space <+> byShow (sr1 + 1)) <++> align (vsep [line, emph])]
-                            ++ addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) (Prelude.max er1 er2) source)
-                            ++ [emptyDoc]
-                       (False, True, True) => do
-                         let line = fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source sr1)
-                         let emph = fileCtxt pipe <++> spaces (cast sc1) <+> error (pretty0 (replicate (ec1 `minus` sc1) '^'))
-                         pure $ vsep $ [emptyDoc, head, firstRow, fileCtxt (space <+> byShow (sr1 + 1)) <++> align (vsep [line, emph])]
-                            ++ addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) (Prelude.max er1 er2) source)
-                            ++ [emptyDoc]
-                       (False, True, False) => do
-                         let top = addLineNumbers nsize sr1 (pretty0 <$> extractRange sr1 (sr2 `minus` 1) source)
-                         let line = fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source sr2)
-                         let emph = fileCtxt pipe <++> spaces (cast sc2) <+> error (pretty0 (replicate (ec2 `minus` sc2) '^'))
-                         pure $ vsep $ [emptyDoc, head, firstRow] ++ top ++ [fileCtxt (space <+> byShow (sr2 + 1)) <++> align (vsep [line, emph]), emptyDoc]
-                       (_, _, _) => pure $ vsep (emptyDoc :: head :: addLineNumbers nsize sr1 (pretty0 <$> extractRange sr1 er2 source)) <+> line
+                  let row = \r, e => fileCtxt (space <+> byShow (r + 1)) <++> align (vsep [fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source r), e])
+                      carets = \gap, c1, c2 => spaces (cast gap) <+> error (pretty0 (replicate (c2 `minus` c1) '^'))
+                      one = \r, c1, c2 => row r (fileCtxt pipe <++> carets c1 c1 c2)
+                      block = \mid => vsep $ [emptyDoc, head, firstRow] ++ mid ++ [emptyDoc]
+                  pure $ case (sr1 == er1, sr2 == er2, sr1 == sr2) of
+                       (True, True, True) => block [row sr1 (fileCtxt pipe <++> carets sc1 sc1 ec1 <+> carets (sc2 `minus` ec1) sc2 ec2)]
+                       (True, True, False) =>
+                         let numbered = if (sr2 `minus` er1) <= 1 then []
+                                        else addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) (sr2 `minus` 1) source)
+                         in block ([one sr1 sc1 ec1] ++ numbered ++ [one sr2 sc2 ec2])
+                       (True, False, _) => block (one sr1 sc1 ec1 :: addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) (Prelude.max er1 er2) source))
+                       (False, True, True) => block (one sr1 sc1 ec1 :: addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) (Prelude.max er1 er2) source))
+                       (False, True, False) => block (addLineNumbers nsize sr1 (pretty0 <$> extractRange sr1 (sr2 `minus` 1) source) ++ [one sr2 sc2 ec2])
+                       (_, _, _) => vsep (emptyDoc :: head :: addLineNumbers nsize sr1 (pretty0 <$> extractRange sr1 er2 source)) <+> line
 
 pwarningRaw : {auto c : Ref Ctxt Defs} ->
               {auto s : Ref Syn SyntaxInfo} ->

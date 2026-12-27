@@ -31,6 +31,11 @@ import Array
 
 %default total
 
+||| Decode a single-byte tag from an ordered constructor table.
+export
+getEnum : {auto b : BinCursor} -> String -> List a -> Core a
+getEnum ty xs = maybe (corrupt ty) pure (elemAt (cast !getTag) xs)
+
 export
 TTC Namespace where
   toBuf = toBuf . unsafeUnfoldNamespace
@@ -249,13 +254,7 @@ TTC RigCount where
   toBuf Rig0 = tag 0
   toBuf Rig1 = tag 1
   toBuf RigW = tag 2
-
-  fromBuf
-      = case !getTag of
-             0 => pure erased
-             1 => pure linear
-             2 => pure top
-             _ => corrupt "RigCount"
+  fromBuf = getEnum "RigCount" [erased, linear, top]
 
 ||| An argument's kind, its default as `put` writes it.
 putPi : {auto b : BinCursor} -> (put : t -> Core ()) -> PiInfo t -> Core ()
@@ -360,23 +359,10 @@ TTC PrimType where
   toBuf CharType    = tag 11
   toBuf DoubleType  = tag 12
   toBuf WorldType   = tag 13
-
-  fromBuf = case !getTag of
-    0  => pure IntType
-    1  => pure Int8Type
-    2  => pure Int16Type
-    3  => pure Int32Type
-    4  => pure Int64Type
-    5  => pure IntegerType
-    6  => pure Bits8Type
-    7  => pure Bits16Type
-    8  => pure Bits32Type
-    9  => pure Bits64Type
-    10 => pure StringType
-    11 => pure CharType
-    12 => pure DoubleType
-    13 => pure WorldType
-    _  => corrupt "PrimType"
+  fromBuf = getEnum "PrimType"
+    [ IntType, Int8Type, Int16Type, Int32Type, Int64Type, IntegerType
+    , Bits8Type, Bits16Type, Bits32Type, Bits64Type, StringType, CharType, DoubleType, WorldType
+    ]
 
 export
 TTC Constant where
@@ -420,24 +406,13 @@ TTC LazyReason where
   toBuf LInf = tag 0
   toBuf LLazy = tag 1
   toBuf LUnknown = tag 2
-
-  fromBuf
-      = case !getTag of
-             0 => pure LInf
-             1 => pure LLazy
-             2 => pure LUnknown
-             _ => corrupt "LazyReason"
+  fromBuf = getEnum "LazyReason" [LInf, LLazy, LUnknown]
 
 export
 TTC DelayOrigin where
   toBuf InSource = tag 0
   toBuf ByElaborator = tag 1
-
-  fromBuf
-      = case !getTag of
-             0 => pure InSource
-             1 => pure ByElaborator
-             _ => corrupt "DelayOrigin"
+  fromBuf = getEnum "DelayOrigin" [InSource, ByElaborator]
 
 export
 TTC Delaying where
@@ -457,14 +432,7 @@ TTC Fixity where
   toBuf InfixR = tag 1
   toBuf Infix = tag 2
   toBuf Prefix = tag 3
-
-  fromBuf
-      = case !getTag of
-             0 => pure InfixL
-             1 => pure InfixR
-             2 => pure Infix
-             3 => pure Prefix
-             _ => corrupt "Fixity"
+  fromBuf = getEnum "Fixity" [InfixL, InfixR, Infix, Prefix]
 
 export
 TTC LangExt where
@@ -525,36 +493,20 @@ export
 TTC UseSide where
   toBuf UseLeft = tag 0
   toBuf UseRight = tag 1
-
-  fromBuf
-      = case !getTag of
-             0 => pure UseLeft
-             1 => pure UseRight
-             _ => corrupt "UseSide"
+  fromBuf = getEnum "UseSide" [UseLeft, UseRight]
 
 export
 TTC Visibility where
   toBuf Private = tag 0
   toBuf Export = tag 1
   toBuf Public = tag 2
-
-  fromBuf
-      = case !getTag of
-             0 => pure Private
-             1 => pure Export
-             2 => pure Public
-             _ => corrupt "Visibility"
+  fromBuf = getEnum "Visibility" [Private, Export, Public]
 
 export
 TTC ConInfo where
   toBuf ZERO = tag 0
   toBuf SUCC = tag 1
-
-  fromBuf
-      = case !getTag of
-             0 => pure ZERO
-             1 => pure SUCC
-             _ => corrupt "ConInfo"
+  fromBuf = getEnum "ConInfo" [ZERO, SUCC]
 
 export
 TTC PairNames where
@@ -614,13 +566,7 @@ TTC TotalReq where
   toBuf Total = tag 0
   toBuf CoveringOnly = tag 1
   toBuf PartialOK = tag 2
-
-  fromBuf
-      = case !getTag of
-             0 => pure Total
-             1 => pure CoveringOnly
-             2 => pure PartialOK
-             _ => corrupt "TotalReq"
+  fromBuf = getEnum "TotalReq" [Total, CoveringOnly, PartialOK]
 
 export
 TTC a => TTC (WithNameRigTot a) where
@@ -643,38 +589,17 @@ TTC NaturalOperation where
   toBuf Above = tag 11
   toBuf Quotient = tag 12
   toBuf Remainder = tag 13
-
-  fromBuf
-      = case !getTag of
-             0 => pure OfInteger
-             1 => pure ToInteger
-             2 => pure Plus
-             3 => pure Mult
-             4 => pure Minus
-             5 => pure Power
-             6 => pure Equal
-             7 => pure Compare
-             8 => pure AtMost
-             9 => pure AtLeast
-             10 => pure Below
-             11 => pure Above
-             12 => pure Quotient
-             13 => pure Remainder
-             _ => corrupt "NaturalOperation"
-
+  fromBuf = getEnum "NaturalOperation"
+    [ OfInteger, ToInteger, Plus, Mult, Minus, Power, Equal
+    , Compare, AtMost, AtLeast, Below, Above, Quotient, Remainder
+    ]
 
 export
 TTC SizeChange where
   toBuf Smaller = tag 0
   toBuf Same = tag 1
   toBuf Unknown = tag 2
-
-  fromBuf
-      = case !getTag of
-             0 => pure Smaller
-             1 => pure Same
-             2 => pure Unknown
-             _ => corrupt "SizeChange"
+  fromBuf = getEnum "SizeChange" [Smaller, Same, Unknown]
 
 
 ------------------------------------------------------------------------------

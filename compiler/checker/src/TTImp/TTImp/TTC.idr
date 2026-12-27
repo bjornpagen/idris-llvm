@@ -19,11 +19,7 @@ TTC BuiltinType where
     toBuf BuiltinNatural = tag 0
     toBuf NaturalToInteger = tag 1
     toBuf IntegerToNatural = tag 2
-    fromBuf = case !getTag of
-        0 => pure BuiltinNatural
-        1 => pure NaturalToInteger
-        2 => pure IntegerToNatural
-        _ => corrupt "BuiltinType"
+    fromBuf = getEnum "BuiltinType" [BuiltinNatural, NaturalToInteger, IntegerToNatural]
 
 mutual
   export
@@ -415,10 +411,4 @@ mutual
     toBuf Single = tag 0
     toBuf AsType = tag 1
     toBuf AsDef = tag 2
-
-    fromBuf
-        = case !getTag of
-               0 => pure Single
-               1 => pure AsType
-               2 => pure AsDef
-               _ => corrupt "Pass"
+    fromBuf = getEnum "Pass" [Single, AsType, AsDef]
