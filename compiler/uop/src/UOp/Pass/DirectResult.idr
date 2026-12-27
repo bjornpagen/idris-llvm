@@ -504,43 +504,12 @@ eqNatTrue' (S _) Z     eq = absurd eq
 0 eqIdTrue : (a, b : Id space) -> (a == b) = True -> a = b
 eqIdTrue a b eq = ordinalInjective (eqNatTrue' a.ordinal b.ordinal eq)
 
--- Strict sole-call predicate: recursive self-edges in `target` must be
--- tail calls, and the unique external edge is a DirectCall at `(ownerId, siteId)` (HQ 17:00 UTC).
-public export
-0 StrictSoleCall : (0 target, ownerId : FnId) -> (0 siteId : UOpId) -> FnGraph -> UOpNode -> Type
-StrictSoleCall target ownerId siteId fg nd =
-  case directCall nd of
-    Nothing => ()
-    Just ct => if ct.callee == target
-                 then Either (fg.fnId = target, ct.kind = TailCall)
-                             (fg.fnId = ownerId, nd.nodeId = siteId, ct.kind = DirectCall)
-                 else ()
-
-0 strictToWeakNode : {0 target, ownerId : FnId} -> {0 siteId : UOpId} ->
-                     {0 fg : FnGraph} -> {0 nd : UOpNode} ->
-                     StrictSoleCall target ownerId siteId fg nd ->
-                     NoOtherCallToNode target ownerId siteId fg nd
-strictToWeakNode {nd} h with (directCall nd)
-  _ | Nothing = ()
-  _ | Just ct with (ct.callee == target)
-    _ | False = ()
-    _ | True  = case h of
-      Left (eqSelf, _) => Left eqSelf
-      Right rhs        => Right rhs
-
 0 mapAllNodes : {0 p, q : FnGraph -> UOpNode -> Type} ->
                 {0 fg : FnGraph} -> {0 ns : List UOpNode} ->
                 ({0 nd : UOpNode} -> p fg nd -> q fg nd) ->
                 All (p fg) ns -> All (q fg) ns
 mapAllNodes _ [] = []
 mapAllNodes f (x :: xs) = f x :: mapAllNodes f xs
-
-0 strictToWeakAll : {0 target, ownerId : FnId} -> {0 siteId : UOpId} ->
-                    {0 fns : List FnGraph} ->
-                    All (\fg => All (StrictSoleCall target ownerId siteId fg) fg.nodes) fns ->
-                    All (\fg => All (NoOtherCallToNode target ownerId siteId fg) fg.nodes) fns
-strictToWeakAll [] = []
-strictToWeakAll (x :: xs) = mapAllNodes strictToWeakNode x :: strictToWeakAll xs
 
 -- Expected transfer key indexed by unique `workerId` for O(|M| log T) single-pass
 -- batch certification (HQ 17:06 UTC).
@@ -586,34 +555,47 @@ BatchAfterNodeOk wm fg nd =
       Just _  => ct.kind = TailCall
 
 public export
+0 AllocOkNode : Maybe WorkerExpect -> UOpNode -> Type
+AllocOkNode Nothing    _  = ()
+AllocOkNode (Just exp) nd = NotAllocatesSum exp.sid nd
+
+public export
+0 AllocOkNodes : Maybe WorkerExpect -> List UOpNode -> Type
+AllocOkNodes Nothing    _  = ()
+AllocOkNodes (Just exp) ns = All (NotAllocatesSum exp.sid) ns
+
+public export
 0 BatchNoAllocOk : SM.SortedMap FnId WorkerExpect -> FnGraph -> Type
-BatchNoAllocOk wm fg =
-  case SM.lookup fg.fnId wm of
-    Nothing  => ()
-    Just exp => NoFreshSumAlloc exp.sid fg
+BatchNoAllocOk wm fg = AllocOkNodes (SM.lookup fg.fnId wm) fg.nodes
 
 export
-0 batchToStrictSoleNode : {0 wm : SM.SortedMap FnId WorkerExpect} ->
-                        {0 st : DirectTransferStep} ->
-                        {0 fg : FnGraph} -> {0 nd : UOpNode} ->
-                        SM.lookup st.workerId wm = Just (expectOf st) ->
-                        BatchBeforeNodeOk wm fg nd ->
-                        StrictSoleCall st.workerId st.callerId st.beforeSite fg nd
-batchToStrictSoleNode {wm} {st} {nd} lk h with (directCall nd)
+0 batchToNoOtherCallNode : {0 wm : SM.SortedMap FnId WorkerExpect} ->
+                           {0 st : DirectTransferStep} ->
+                           {0 fg : FnGraph} -> {0 nd : UOpNode} ->
+                           SM.lookup st.workerId wm = Just (expectOf st) ->
+                           BatchBeforeNodeOk wm fg nd ->
+                           NoOtherCallToNode st.workerId st.callerId st.beforeSite fg nd
+batchToNoOtherCallNode {wm} {st} {nd} lk h with (directCall nd)
   _ | Nothing = ()
   _ | Just ct with (ct.callee == st.workerId) proof eqB
     _ | False = ()
-    _ | True  = rewrite eqIdTrue ct.callee st.workerId eqB in rewrite lk in h
+    _ | True  =
+      let 0 eqM : SM.lookup ct.callee wm = Just (expectOf st)
+          eqM = trans (cong (\c => SM.lookup c wm) (eqIdTrue ct.callee st.workerId eqB)) lk
+      in replace {p = \m => case m of
+                              Nothing  => ()
+                              Just exp => Either (fg.fnId = exp.workerId, ct.kind = TailCall)
+                                                 (fg.fnId = exp.callerId, nd.nodeId = exp.beforeSite, ct.kind = DirectCall)} eqM h
 
 export
-0 batchToStrictSole : {0 wm : SM.SortedMap FnId WorkerExpect} ->
-                    {0 st : DirectTransferStep} ->
-                    {0 fns : List FnGraph} ->
-                    SM.lookup st.workerId wm = Just (expectOf st) ->
-                    All (\fg => All (BatchBeforeNodeOk wm fg) fg.nodes) fns ->
-                    All (\fg => All (StrictSoleCall st.workerId st.callerId st.beforeSite fg) fg.nodes) fns
-batchToStrictSole _ [] = []
-batchToStrictSole lk (x :: xs) = mapAllNodes (batchToStrictSoleNode lk) x :: batchToStrictSole lk xs
+0 batchToNoOtherCall : {0 wm : SM.SortedMap FnId WorkerExpect} ->
+                       {0 st : DirectTransferStep} ->
+                       {0 fns : List FnGraph} ->
+                       SM.lookup st.workerId wm = Just (expectOf st) ->
+                       All (\fg => All (BatchBeforeNodeOk wm fg) fg.nodes) fns ->
+                       All (\fg => All (NoOtherCallToNode st.workerId st.callerId st.beforeSite fg) fg.nodes) fns
+batchToNoOtherCall _ [] = []
+batchToNoOtherCall lk (x :: xs) = mapAllNodes (batchToNoOtherCallNode lk) x :: batchToNoOtherCall lk xs
 
 export
 0 batchToAfterTailNode : {0 wm : SM.SortedMap FnId WorkerExpect} ->
@@ -626,7 +608,10 @@ batchToAfterTailNode {wm} {st} {nd} lk h with (directCall nd)
   _ | Nothing = ()
   _ | Just ct with (ct.callee == st.workerId) proof eqB
     _ | False = ()
-    _ | True  = rewrite eqIdTrue ct.callee st.workerId eqB in rewrite lk in h
+    _ | True  =
+      let 0 eqM : SM.lookup ct.callee wm = Just (expectOf st)
+          eqM = trans (cong (\c => SM.lookup c wm) (eqIdTrue ct.callee st.workerId eqB)) lk
+      in replace {p = \m => case m of Nothing => (); Just _ => ct.kind = TailCall} eqM h
 
 export
 0 batchToAfterTail : {0 wm : SM.SortedMap FnId WorkerExpect} ->
@@ -647,7 +632,10 @@ export
                       All (\fg => BatchNoAllocOk wm fg) fns ->
                       Elem wa fns ->
                       NoFreshSumAlloc st.sid wa
-batchToNoFreshAlloc eqId lk (h :: _)  Here      = rewrite sym eqId in rewrite lk in h
+batchToNoFreshAlloc {wm} {st} {wa} eqId lk (h :: _) Here =
+  let 0 eqM : SM.lookup wa.fnId wm = Just (expectOf st)
+      eqM = trans (cong (\f => SM.lookup f wm) eqId) lk
+  in replace {p = \m => AllocOkNodes m wa.nodes} eqM h
 batchToNoFreshAlloc eqId lk (_ :: hs) (There el) = batchToNoFreshAlloc eqId lk hs el
 
 export
@@ -800,27 +788,30 @@ scanBeforePass wm interesting bFns obs (fg :: fns) = do
   (bFns2, obs2, Element () ps) <- scanBeforePass wm interesting bFns1 obs1 fns
   Right (bFns2, obs2, Element () (p :: ps))
 
+checkNotAllocNode : (sid : Nat) -> (fnName : String) -> (nd : UOpNode) ->
+                    Either DirectError (Subset () (\_ => NotAllocatesSum sid nd))
+checkNotAllocNode sid fnName nd with (nodeAllocatesSum sid nd.instr)
+  _ | False = Right (Element () Refl)
+  _ | True  = Left (RebuiltSum fnName sid)
+
+checkAllocOpt : (mExp : Maybe WorkerExpect) -> (fnName : String) -> (nd : UOpNode) ->
+                Either DirectError (Subset () (\_ => AllocOkNode mExp nd))
+checkAllocOpt Nothing    _      _  = Right (Element () ())
+checkAllocOpt (Just exp) fnName nd = checkNotAllocNode exp.sid fnName nd
+
 checkAfterNode : (wm : SM.SortedMap FnId WorkerExpect) -> (fg : FnGraph) ->
                  (mExp : Maybe WorkerExpect) ->
                  (tails : SM.SortedMap FnId UOpNode) -> (nd : UOpNode) ->
                  Either DirectError (SM.SortedMap FnId UOpNode,
-                   Subset () (\_ => (BatchAfterNodeOk wm fg nd,
-                                     maybe () (\exp => NotAllocatesSum exp.sid nd) mExp)))
+                   Subset () (\_ => (BatchAfterNodeOk wm fg nd, AllocOkNode mExp nd)))
 checkAfterNode wm fg mExp tails nd = do
-  let allocOk : Either DirectError (Subset () (\_ => maybe () (\exp => NotAllocatesSum exp.sid nd) mExp))
-      allocOk = case mExp of
-        Nothing  => Right (Element () ())
-        Just exp => case nodeAllocatesSum exp.sid nd.instr of
-          False => Right (Element () Refl)
-          True  => Left (RebuiltSum fg.fnName exp.sid)
-  Element () aOk <- allocOk
+  Element () aOk <- checkAllocOpt mExp fg.fnName nd
   checkCall tails aOk
   where
     checkCall : (tails : SM.SortedMap FnId UOpNode) ->
-                (0 aOk : maybe () (\exp => NotAllocatesSum exp.sid nd) mExp) ->
+                (0 aOk : AllocOkNode mExp nd) ->
                 Either DirectError (SM.SortedMap FnId UOpNode,
-                  Subset () (\_ => (BatchAfterNodeOk wm fg nd,
-                                    maybe () (\exp => NotAllocatesSum exp.sid nd) mExp)))
+                  Subset () (\_ => (BatchAfterNodeOk wm fg nd, AllocOkNode mExp nd)))
     checkCall ts aOk with (directCall nd)
       _ | Nothing = Right (ts, Element () ((), aOk))
       _ | Just ct with (SM.lookup ct.callee wm)
@@ -837,14 +828,17 @@ checkAfterFnNodes : (wm : SM.SortedMap FnId WorkerExpect) -> (fg : FnGraph) ->
                     (mExp : Maybe WorkerExpect) ->
                     (tails : SM.SortedMap FnId UOpNode) -> (ns : List UOpNode) ->
                     Either DirectError (SM.SortedMap FnId UOpNode,
-                      Subset () (\_ => (All (BatchAfterNodeOk wm fg) ns,
-                                        maybe () (\exp => All (NotAllocatesSum exp.sid) ns) mExp)))
-checkAfterFnNodes _ _ mExp tails [] =
-  Right (tails, Element () ([], case mExp of Nothing => (); Just _ => []))
-checkAfterFnNodes wm fg mExp tails (nd :: ns) = do
-  (tails1, Element () (pCall, pAlloc)) <- checkAfterNode wm fg mExp tails nd
-  (tails2, Element () (psCall, psAlloc)) <- checkAfterFnNodes wm fg mExp tails1 ns
-  Right (tails2, Element () (pCall :: psCall, case mExp of Nothing => (); Just _ => pAlloc :: psAlloc))
+                      Subset () (\_ => (All (BatchAfterNodeOk wm fg) ns, AllocOkNodes mExp ns)))
+checkAfterFnNodes _  _  Nothing    tails [] = Right (tails, Element () ([], ()))
+checkAfterFnNodes _  _  (Just _)   tails [] = Right (tails, Element () ([], []))
+checkAfterFnNodes wm fg Nothing    tails (nd :: ns) = do
+  (tails1, Element () (pCall, _)) <- checkAfterNode wm fg Nothing tails nd
+  (tails2, Element () (psCall, _)) <- checkAfterFnNodes wm fg Nothing tails1 ns
+  Right (tails2, Element () (pCall :: psCall, ()))
+checkAfterFnNodes wm fg (Just exp) tails (nd :: ns) = do
+  (tails1, Element () (pCall, pAlloc)) <- checkAfterNode wm fg (Just exp) tails nd
+  (tails2, Element () (psCall, psAlloc)) <- checkAfterFnNodes wm fg (Just exp) tails1 ns
+  Right (tails2, Element () (pCall :: psCall, pAlloc :: psAlloc))
 
 scanAfterPass : (wm : SM.SortedMap FnId WorkerExpect) -> (interesting : SS.SortedSet FnId) ->
                 (aFns : SM.SortedMap FnId FnGraph) -> (tails : SM.SortedMap FnId UOpNode) ->
@@ -855,8 +849,7 @@ scanAfterPass : (wm : SM.SortedMap FnId WorkerExpect) -> (interesting : SS.Sorte
 scanAfterPass _ _ aFns tails [] = Right (aFns, tails, Element () ([], []))
 scanAfterPass wm interesting aFns tails (fg :: fns) = do
   let aFns1 = if SS.contains fg.fnId interesting then insertFirst fg.fnId fg aFns else aFns
-      mExp = SM.lookup fg.fnId wm
-  (tails1, Element () (pCall, pAlloc)) <- checkAfterFnNodes wm fg mExp tails fg.nodes
+  (tails1, Element () (pCall, pAlloc)) <- checkAfterFnNodes wm fg (SM.lookup fg.fnId wm) tails fg.nodes
   (aFns2, tails2, Element () (psCall, psAlloc)) <- scanAfterPass wm interesting aFns1 tails1 fns
   Right (aFns2, tails2, Element () (pCall :: psCall, pAlloc :: psAlloc))
 
