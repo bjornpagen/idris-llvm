@@ -16,6 +16,7 @@ import UOp.Contract
 import UOp.ExtSym
 import UOp.HashName
 import UOp.Module
+import UOp.Op
 import UOp.Schedule.Apply
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -41,6 +42,7 @@ data RequestError
   | ErrUnsupportedRequestVersion Bits8
   | ErrMalformedRequestSection Bits8
   | ErrMismatchedRequestRoots
+  | ErrRequestVerify VerifyError
 
 public export
 Eq RequestError where
@@ -49,6 +51,7 @@ Eq RequestError where
   ErrUnsupportedRequestVersion a == ErrUnsupportedRequestVersion b = a == b
   ErrMalformedRequestSection a == ErrMalformedRequestSection b = a == b
   ErrMismatchedRequestRoots == ErrMismatchedRequestRoots = True
+  ErrRequestVerify a == ErrRequestVerify b = a == b
   _ == _ = False
 
 public export
@@ -60,6 +63,7 @@ Show RequestError where
     "unsupported UIRQ version " ++ show v ++ "; expected " ++ show requestVersion ++ " (rebuild from source)"
   show (ErrMalformedRequestSection tag) = "malformed UIRQ framed section " ++ show tag
   show ErrMismatchedRequestRoots = "UIRQ claim roots do not match embedded UIRM body roots"
+  show (ErrRequestVerify e) = show e
 
 normalizeOrigin : String -> String
 normalizeOrigin s = if isPrefixOf "/" s then basename (unpack s) [] else s
@@ -260,6 +264,7 @@ decodeRequestEnvelope (0x55 :: 0x49 :: 0x52 :: 0x51 :: ver :: rest) = do
   claimRoots <- readClosureRoots closureSec
   decoded <- mapFst ErrRequestWire (decodeModule bodyBytes)
   unless (claimRoots == decoded.roots) (Left ErrMismatchedRequestRoots)
+  traverse_ (\fg => traverse_ (mapFst (ErrRequestVerify . ErrInFunction fg.fnName) . checkNodePhase PhPreDefunc) fg.nodes) decoded.fns
   case abi of
     Nothing => Right ()
     Just contractBytes => do

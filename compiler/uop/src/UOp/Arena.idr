@@ -2832,6 +2832,26 @@ cafIdentity fetch nd = do
   guard (seed.ty == TSum sid && nd.ty == TIORef seed.ty)
   Just (sid, cid)
 
+||| Phase legality of an instruction node, including sub-opcode phase gates:
+||| constructor TRMC holes (`OpHole`), `AllocCaf`, and shared CAF delays
+||| (`InstMemoDelay True _`) all require their minimum pipeline phase
+||| (`allocMinPhase AllocCaf = PhPostArrays`).
+export
+checkNodePhase : Phase -> UOpNode -> Either VerifyError ()
+checkNodePhase ph nd = do
+  unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
+  case nd.instr of
+    InstCon _ _ kind =>
+      when (holeMask kind /= 0 && not (allowedInPhase ph OpHole)) $
+        Left (ErrPhaseViolation ph OpHole nd.nodeId)
+    InstMemoDelay True _ =>
+      unless (isJust (decidePhaseLe (allocMinPhase AllocCaf) ph)) $
+        Left (ErrPhaseViolation ph nd.op nd.nodeId)
+    InstAlloc kind =>
+      unless (isJust (decidePhaseLe (allocMinPhase kind) ph)) $
+        Left (ErrPhaseViolation ph nd.op nd.nodeId)
+    _ => Right ()
+
 -- A node already fixes the intrinsic result. Lexical resolution supplies
 -- exactly one type per operand before this contextual decision.
 checkInstruction : Phase -> InstructionEnv -> Ty -> UOpNode -> List Ty -> Either VerifyError ()
@@ -2840,7 +2860,7 @@ checkInstruction ph env returns nd tys = do
       err r = Left (ErrTypeMismatch nd.nodeId r)
       bad : Either VerifyError ()
       bad = err (TCRInvalidOp nd.op tys nd.ty)
-  unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
+  checkNodePhase ph nd
   case nd.instr of
     InstConst (CAtom sid cid) => case ctorFieldsAt env.index sid cid of
       Just (RankedBy [] _ _) => Right ()
@@ -2864,7 +2884,6 @@ checkInstruction ph env returns nd tys = do
           Just src => if isImmortalVal src then Right ()
             else err (TCRStaticConDynamicInput u)
           Nothing => Left (ErrMissingNode u)) nd.src
-      when (hmask /= 0 && not (allowedInPhase ph OpHole)) $ Left (ErrPhaseViolation ph OpHole nd.nodeId)
       Just (RankedBy allF _ _) <- pure (ctorFieldsAt env.index sid cid)
         | Nothing => err (TCRUnknownCtor (TSum sid) (cast cid))
       Just expectedSrc <- pure (initializedTys hmask allF)
@@ -2886,6 +2905,9 @@ checkInstruction ph env returns nd tys = do
     InstMemoDelay caf memoR => do
       checkChild env nd.home RgnMemo memoR
       unless (memoCapturesOk caf tys) (err TCRSharedMemoHasCaptures)
+      when caf $ case nd.ty of
+        TMemo resTy => when (isStrictlyLinearTy resTy || (case resTy of TIORef _ => True; TIOArray _ => True; _ => False)) bad
+        _ => bad
     InstMemoForce _ => case tys of [TMemo a] => unless (nd.ty == a) bad; _ => bad
     InstArrayBuild rk bR => do
       checkChild env nd.home RgnArrayBody bR
@@ -2911,7 +2933,6 @@ checkInstruction ph env returns nd tys = do
     InstSync _ => Right ()
     InstAlloc kind => do
       unless (allocTypesOk kind tys nd.ty) bad
-      unless (isJust (decidePhaseLe (allocMinPhase kind) ph)) $ Left (ErrPhaseViolation ph nd.op nd.nodeId)
       when (kind == AllocCaf) $ do
         Just (sid, cid) <- pure (cafIdentity env.resultFor nd) | Nothing => err TCRInvalidCafInit
         unless (map rankedSpine (ctorFieldsAt env.index sid cid) == Just []) (err TCRInvalidCafInit)
