@@ -226,8 +226,7 @@ matchAuthEnum ((c, v) :: rest) tm = case matchAuthCon c tm of
 
 ||| Structurally recursive directly on `ClosedTerm` using authenticated `Z`/`S`.
 decodeNatTerm : AuthTable -> ClosedTerm -> Maybe Nat
-decodeNatTerm _   (As _ _ _ p) = decodeNatTerm tbl p
-  where tbl : AuthTable; tbl = ?unused_never_reached
+decodeNatTerm tbl (As _ _ _ p) = decodeNatTerm tbl p
 decodeNatTerm _   (PrimVal _ (BI i)) = if i >= 0 then Just (cast i) else Nothing
 decodeNatTerm _   (App _ (Ref _ Func f) (PrimVal _ (BI i))) =
   case naturalOperationNamed f of
@@ -454,33 +453,36 @@ extractKernelTerm (MkKernelEnv tbl) rhs = case matchAuthCon tbl.cMkPair rhs of
 
 -- Resolve all kernel schema symbols strictly from authenticated `CheckedWorld`
 -- producer modules (unique module match, non-root, exact producer digest).
-findUniqueMod : (world : CheckedWorld) -> String -> Maybe Digest -> String ->
+findUniqueMod : (world : CheckedWorld) -> List String -> Maybe Digest -> String ->
                 Either FrontErr ModuleIdent
-findUniqueMod world modName mKey path =
-  let matches = filter (\(m, _, _) => show m == modName) (worldProducers world) in
+findUniqueMod world wantSegs mKey path =
+  let modLabel = showSep "." wantSegs
+      matches = filter (\(m, _, _) => reverse (map (.text) (unsafeUnfoldModuleIdent m)) == wantSegs) (worldProducers world) in
   case matches of
-    [] => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("missing producer module " ++ modName))))
+    [] => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("missing producer module " ++ modLabel))))
     [(m, d, _)] =>
       if m == worldRoot world
-        then Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("root module cannot impersonate producer " ++ modName))))
+        then Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("root module cannot impersonate producer " ++ modLabel))))
         else case mKey of
           Nothing => Right m
           Just want =>
             if d == want then Right m
-            else Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("producer digest mismatch for " ++ modName))))
-    _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("ambiguous producer module " ++ modName))))
+            else Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("producer digest mismatch for " ++ modLabel))))
+    _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("ambiguous producer module " ++ modLabel))))
 
 findLeaf : ModuleIdent -> String -> List (gd : GlobalDef ** Declaration world gd) ->
            String -> Either FrontErr (gd : GlobalDef ** Declaration world gd)
 findLeaf mod leaf decls path =
-  let hits = filter (\(_ ** d) => declarationName d == NS (miAsNamespace mod) (UN (Basic (fromString leaf)))) decls in
+  let targetNs = miAsNamespace mod
+      isMatch : (gd : GlobalDef ** Declaration world gd) -> Bool
+      isMatch (_ ** d) = case declarationName d of
+        NS ns (UN (Basic ident)) => ns == targetNs && ident.text == leaf
+        _ => False
+      hits = filter isMatch decls in
   case hits of
     [one] => Right one
     []    => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("missing declaration " ++ show mod ++ "." ++ leaf))))
     _     => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("ambiguous declaration " ++ show mod ++ "." ++ leaf))))
-  where
-    fromString : String -> Ident
-    fromString _ = ?need_ident
 
 requireTyCon : ModuleIdent -> String -> List (gd : GlobalDef ** Declaration world gd) ->
                String -> Either FrontErr Name
@@ -523,14 +525,14 @@ export
 resolveKernelEnv : (world : CheckedWorld) -> (auth : KernelProducers) -> (path : String) ->
                    Core (Either FrontErr (KernelEnv world auth))
 resolveKernelEnv world auth path =
-  case ( findUniqueMod world "Builtin" Nothing path
-       , findUniqueMod world "Prelude.Basics" Nothing path
-       , findUniqueMod world "Prelude.Types" Nothing path
-       , findUniqueMod world "UOp.Op" (Just auth.opKey) path
-       , findUniqueMod world "UOp.Schedule.Apply" (Just auth.applyKey) path
-       , findUniqueMod world "UOp.TargetProofs" (Just auth.targetsKey) path
-       , findUniqueMod world "Array.Gpu" (Just auth.gpuKey) path
-       , findUniqueMod world "UOp.Schedule.Spec" (Just auth.specKey) path ) of
+  case ( findUniqueMod world ["Builtin"] Nothing path
+       , findUniqueMod world ["Prelude", "Basics"] Nothing path
+       , findUniqueMod world ["Prelude", "Types"] Nothing path
+       , findUniqueMod world ["UOp", "Op"] (Just auth.opKey) path
+       , findUniqueMod world ["UOp", "Schedule", "Apply"] (Just auth.applyKey) path
+       , findUniqueMod world ["UOp", "TargetProofs"] (Just auth.targetsKey) path
+       , findUniqueMod world ["Array", "Gpu"] (Just auth.gpuKey) path
+       , findUniqueMod world ["UOp", "Schedule", "Spec"] (Just auth.specKey) path ) of
     (Right mBi, Right mPb, Right mPt, Right mOp, Right mAp, Right mTp, Right mGp, Right mSp) => do
       dBi <- moduleDeclarations world mBi
       dPb <- moduleDeclarations world mPb
@@ -854,6 +856,11 @@ checkJust : (x : Maybe a) -> FrontErr -> Either FrontErr (Subset a (\v => x = Ju
 checkJust Nothing  err = Left err
 checkJust (Just v) _   = Right (Element v Builtin.Refl)
 
+checkSTerm : (t : CaseTree Scope.empty) -> FrontErr ->
+             Either FrontErr (clIdx : Int ** rhs : ClosedTerm ** t = STerm clIdx rhs)
+checkSTerm (STerm clIdx rhs) _   = Right (clIdx ** rhs ** Builtin.Refl)
+checkSTerm _                 err = Left err
+
 checkNonEmpty : (xs : List a) -> FrontErr -> Either FrontErr (Subset (List1 a) (\vs => xs = forget vs))
 checkNonEmpty []        err = Left err
 checkNonEmpty (x :: xs) _   = Right (Element (x ::: xs) Builtin.Refl)
@@ -1091,9 +1098,8 @@ namespace Lower
       (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration does not belong to root module")))
     Because typeOk <- checkTrue (checkKernelDeclType env (declarationDef owner).type)
       (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration type is not (KernelConstruction, KernelOrder)")))
-    (clIdx ** rhs ** leafEq) <- case rawTree of
-      STerm clIdx rhs => Right (clIdx ** rhs ** Builtin.Refl)
-      _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a single STerm leaf")))
+    (clIdx ** rhs ** leafEq) <- checkSTerm rawTree
+      (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a single STerm leaf")))
     Element (spec, ord) extEq <- checkJust (extractKernelTerm env rhs)
       (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a closed authenticated (KernelConstruction, KernelOrder) pair")))
     ck <- mapFst (ErrInternal path . Unadmitted . ErrKernelOrigin . show) (constructClaimed spec)
