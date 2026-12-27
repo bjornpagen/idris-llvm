@@ -114,7 +114,7 @@ demands fc tm ty = do
           PrimVal _ (PrT _) => pure InLayout
           _ => pure (if ty == TBig then UnknownRange else InLayout)
     Just n <- closedNatBound index | Nothing => pure UnknownRange
-    pure (if maybe True (n <) (finBoundOfTy ty) then CheckFin n else InLayout)
+    pure (if maybe True (n <) (tyFinBound ty) then CheckFin n else InLayout)
 
 -- A total proof is not a range certificate. A move across an erased
 -- premise always owes the destination its invariants.
@@ -154,14 +154,29 @@ layoutMismatch fc actTy expTy = failE (refuse RefType fc
   ("type mismatch: value has type " ++ show actTy ++ ", expected " ++ show expTy)
   "ensure expressions have consistent concrete types across calls and branches")
 
-  checkFalse : (b : Bool) -> Maybe (b = False)
-  checkFalse False = Just Refl
-  checkFalse True  = Nothing
+checkFalse : (b : Bool) -> Maybe (b = False)
+checkFalse False = Just Refl
+checkFalse True  = Nothing
 
-  matchTransportDst : CtorInfo -> CtorInfo -> Bool
-  matchTransportDst sCtor dc =
-    dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys
+matchTransportDst : CtorInfo -> CtorInfo -> Bool
+matchTransportDst sCtor dc =
+  dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys
 
+findElemP : (p : a -> Bool) -> (xs : List a) -> Maybe (x : a ** (Elem x xs, p x = True))
+findElemP _ [] = Nothing
+findElemP p (x :: xs) with (p x) proof px
+  _ | True  = Just (x ** (Here, px))
+  _ | False = map (\(y ** (el, py)) => (y ** (There el, py))) (findElemP p xs)
+
+decEqListTy : (a, b : List Ty) -> Maybe (a = b)
+decEqListTy [] [] = Just Refl
+decEqListTy (x :: xs) (y :: ys) = do
+  Yes Refl <- pure (decEqTy x y) | No _ => Nothing
+  Refl <- decEqListTy xs ys
+  Just Refl
+decEqListTy _ _ = Nothing
+
+mutual
   coerceFields : {0 loc : Loc} -> FC -> Basis -> (srcP : UOpId) -> (sCtor : CtorInfo) -> (i : Nat) ->
                  (pairs : List ((ClosedTerm, Ty), (ClosedTerm, Ty))) -> (b0 : FnBuilder) ->
                  LowerM (res : (List UOpId, FnBuilder) **
@@ -190,28 +205,34 @@ layoutMismatch fc actTy expTy = failE (refuse RefType fc
         closeDead deadOk with (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b0)) proof closed
           _ | Left err = failE (ErrInternal (builderFnName b0) (Misbuilt (show err)))
           _ | Right (rgnId, b2) =
-            case (checkTrue (sCtor.ctorSum == srcSid)) of
-              _ => ok (b2 ** rgnId ** TransportDead Refl Refl deadOk closed)
+            case decEq sCtor.ctorSum srcSid of
+              Yes inSrc => ok (b2 ** rgnId ** TransportDead inSrc Refl deadOk closed)
+              No _ => failE (refuse RefType fc "source constructor sum mismatch during transport"
+                               "report this internal sum transport mismatch")
     in case (checkTrue sCtor.isImpossible, checkFalse sCtor.isImpossible) of
       (Just imp, _) => closeDead (Left imp)
-      (_, Just liveSrc) => case findElem (matchTransportDst sCtor) dstInfo.ctors of
+      (_, Just liveSrc) => case findElemP (matchTransportDst sCtor) dstInfo.ctors of
         Nothing => case checkTrue (noLiveTransportDst sCtor dstInfo.ctors) of
           Just noDst => closeDead (Right noDst)
           Nothing    => failE (ErrInternal (show sCtor.ctorName) Misfit)
         Just (dCtor ** (inDst, _)) => do
           Right src <- transportFields fc srcTyTm sCtor | Left err => failE err
           Right dst <- transportFields fc dstTyTm dCtor | Left err => failE err
-          bindL (coerceFields {loc} fc basis srcP sCtor 0 (zip src dst) b0) $ \((fUids, b1) ** flds) =>
+          let pairs = zip src dst
+          bindL (coerceFields {loc} fc basis srcP sCtor 0 pairs (enterArm b0)) $ \((fUids, b1) ** flds) =>
             with (emitCon loc dCtor fUids b1) proof built
               _ | Left err = failE err
               _ | Right (u, b2) with (finishSubRegion (YieldValue u, b2)) proof closed
                 _ | Left err = failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
                 _ | Right (rgnId, b3) =
-                  case (checkFalse dCtor.isImpossible,
+                  case (decEq sCtor.ctorSum srcSid,
+                        decEq dCtor.ctorSum dstSid,
+                        checkFalse dCtor.isImpossible,
                         checkTrue (dCtor.ctorName == sCtor.ctorName),
-                        decEq (length dCtor.fieldTys) (length sCtor.fieldTys)) of
-                    (Just liveDst, Just sameName, Yes sameArity) =>
-                      ok (b3 ** rgnId ** TransportCon Refl liveSrc inDst Refl liveDst sameName sameArity Refl flds built closed)
+                        decEq (length dCtor.fieldTys) (length sCtor.fieldTys),
+                        decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) of
+                    (Yes inSrc, Yes dstSum, Just liveDst, Just sameName, Yes sameArity, Just fTysEq) =>
+                      ok (b3 ** rgnId ** TransportCon inSrc liveSrc inDst dstSum liveDst sameName sameArity Refl (rewrite sym fTysEq in flds) built closed)
                     _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
                                   "report this internal sum transport mismatch")
       _ => failE (ErrInternal (show sCtor.ctorName) Misfit)
@@ -222,8 +243,8 @@ layoutMismatch fc actTy expTy = failE (refuse RefType fc
                    ArmSpine (SumTransportArm loc srcSid dstSid dstInfo.ctors srcP) cs b0 (Builtin.snd res) (Builtin.fst res))
   buildSumArms _ _ _ _ _ _ _ [] _ _ b = ok (([], b) ** ArmsNil)
   buildSumArms loc fc basis srcSid dstSid srcP srcTyTm (sc :: rest) dstTyTm dstInfo b0 =
-    bindL (buildCtorArm loc fc basis srcSid dstSid srcP srcTyTm sc dstTyTm dstInfo b0) $ \(_ ** armR ** hdPrf) =>
-    bindL (buildSumArms loc fc basis srcSid dstSid srcP srcTyTm rest dstTyTm dstInfo _) $ \((more, b2) ** tlPrf) =>
+    bindL (buildCtorArm loc fc basis srcSid dstSid srcP srcTyTm sc dstTyTm dstInfo b0) $ \(b1 ** armR ** hdPrf) =>
+    bindL (buildSumArms loc fc basis srcSid dstSid srcP srcTyTm rest dstTyTm dstInfo b1) $ \((more, b2) ** tlPrf) =>
       ok (((cast sc.ctorId, armR) :: more, b2) ** ArmsCons hdPrf tlPrf)
 
   ensureSumTransportFn : FC -> Basis -> CastEnd src -> SumInfo -> CastEnd dst -> SumInfo -> LowerM FnInfo
@@ -245,32 +266,57 @@ layoutMismatch fc actTy expTy = failE (refuse RefType fc
       Just (SpecRejected err)  => failE err
       Nothing => do
         info <- newFn "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId)
-        case initFnBuilder info of
-          ([srcP], b0) => do
+        with (initFnBuilder info) proof initEq
+          _ | ([srcP], b0) = do
             update LSt { fnMap $= StringMap.insert building (SpecPending info)
                                 . StringMap.insert key (SpecPending info) }
-            result <- case srcInfo.ctors of
-              [ct] => buildCtorTransport fc basis srcP srcTyTm ct dstTyTm dstInfo b0
-              cs => bindL (pure (emitTag loc srcP b0)) $ \(tagU, b1) =>
-                    bindL (buildSumArms fc basis srcP srcTyTm cs dstTyTm dstInfo b1) $ \(arms, b2) =>
-                    bindL (finishSubRegionM (CrashAt CrashPremiseFalse loc, enterArm b2)) $ \(defR, b3) =>
-                      ok (BranchOn tagU arms defR, b3)
-            update LSt { fnMap $= StringMap.delete building }
-            case result of
-              Left err => do update LSt { fnMap $= StringMap.insert key (SpecRejected err) }; failE err
-              Right end => case finishRootProofE end of
-                Left err => do update LSt { fnMap $= StringMap.insert key (SpecRejected err) }; failE err
-                Right (Element body sealed) => case (decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)], decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
-                  (Yes paramOk, Yes retOk) => do
-                    st' <- get LSt
-                    case srcInfo.ctors of
-                      [ct] => case buildSoleCert loc srcInfo.sumId dstInfo.sumId dstInfo.ctors srcP ct b0 body paramOk retOk sealed of
-                        Right acc => st'.installSupport body acc >> update LSt { fnMap $= StringMap.insert key (SpecResolved info) } >> ok info
-                        Left err  => update LSt { fnMap $= StringMap.insert key (SpecRejected err) } >> failE err
-                      cs => case buildMultiCert loc srcInfo.sumId dstInfo.sumId dstInfo.ctors srcP cs b0 body paramOk retOk sealed of
-                        Right acc => st'.installSupport body acc >> update LSt { fnMap $= StringMap.insert key (SpecResolved info) } >> ok info
-                        Left err  => update LSt { fnMap $= StringMap.insert key (SpecRejected err) } >> failE err
-                  _ => failE (ErrInternal info.mangledName Misfit)
+            let reject : FrontErr -> LowerM FnInfo
+                reject err = update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) } >> failE err
+            case srcInfo.ctors of
+              [ct] => case findElemP (matchTransportDst ct) dstInfo.ctors of
+                Nothing => reject (ErrInternal (show ct.ctorName) Misfit)
+                Just (dCtor ** (inDst, _)) => do
+                  Right sFs <- transportFields fc srcTyTm ct | Left err => reject err
+                  Right dFs <- transportFields fc dstTyTm dCtor | Left err => reject err
+                  let pairs = zip sFs dFs
+                  bindL (coerceFields {loc} fc basis srcP ct 0 pairs b0) $ \((fUids, b1) ** flds) =>
+                    with (emitCon loc dCtor fUids b1) proof built
+                      _ | Left err => reject err
+                      _ | Right (u, b2) =>
+                        case finishRootProofE (YieldValue u, b2) of
+                          Left err => reject err
+                          Right (Element body sealed) =>
+                            case (decEq ct.ctorSum srcInfo.sumId,
+                                  decEq dCtor.ctorSum dstInfo.sumId,
+                                  decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
+                                  decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId),
+                                  decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) of
+                              (Yes inSrc, Yes dstSum, Yes paramOk, Yes retOk, Just fTysEq) => do
+                                let (_, acc) = sealSumSole srcInfo.sumId dstInfo.sumId inSrc inDst dstSum paramOk retOk initEq (rewrite sym fTysEq in flds) built sealed
+                                st' <- get LSt
+                                st'.installSupport body acc
+                                update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved info) }
+                                ok info
+                              _ => reject (ErrInternal info.mangledName Misfit)
+              cs => with (emitTag loc srcP b0) proof tagged
+                _ | Left err => reject err
+                _ | Right (tagU, b1) =>
+                  bindL (buildSumArms loc fc basis srcInfo.sumId dstInfo.sumId srcP srcTyTm cs dstTyTm dstInfo b1) $ \((arms, b2) ** armsOk) =>
+                    with (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b2)) proof defOk
+                      _ | Left err => reject (ErrInternal (builderFnName b2) (Misbuilt (show err)))
+                      _ | Right (defR, b3) =>
+                        case finishRootProofE (BranchOn tagU arms defR, b3) of
+                          Left err => reject err
+                          Right (Element body sealed) =>
+                            case (decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
+                                  decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
+                              (Yes paramOk, Yes retOk) => do
+                                let (_, acc) = sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk initEq tagged armsOk defOk sealed
+                                st' <- get LSt
+                                st'.installSupport body acc
+                                update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved info) }
+                                ok info
+                              _ => reject (ErrInternal info.mangledName Misfit)
           _ => failE (ErrInternal info.mangledName Misfit)
 
   ||| The one walk that brings a value to the layout of another type (`Fin 6 -> Fin 1`,
@@ -424,7 +470,7 @@ bindLocalArg cb fc lenv rig val ty b0 =
        bindL (bindStaticArg cb fc lenv rig closedTy val b0) $ \case
          Just result => ok result
          Nothing => bindL (lowerTypeTerm fc closedTy) $ \vTy => do
-                    useBig <- if isJust (finBoundOfTy vTy) then isUntrustedOpenFinCall val else pure False
+                    useBig <- if isJust (tyFinBound vTy) then isUntrustedOpenFinCall val else pure False
                     let bindTy = if useBig then TBig else vTy
                     bindL (cb.cbLowerExpr fc lenv val bindTy b0) $ \(vUid, b1) =>
                       ok (VRuntime vUid bindTy, b1)
@@ -537,7 +583,7 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
             coerceUnionVal fc u finTy expTy b1
         -- The target's bound decides, not the constructor's own index: they differ
         -- under a false proof, and then the operand's coercion checks it.
-        _ => flip (maybe (succOf nTm)) (finBoundOfTy expTy) $ \bnd =>
+        _ => flip (maybe (succOf nTm)) (tyFinBound expTy) $ \bnd =>
           let loc = fcToLoc fc; predTy = finTyForBound (bnd - 1) in
           bindL (cb.cbLowerExpr fc lenv nTm predTy b0) $ \(xU, b1) =>
             pure (emitFinSucc loc xU predTy expTy b1)
