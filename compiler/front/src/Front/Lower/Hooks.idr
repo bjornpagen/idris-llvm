@@ -191,18 +191,19 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
           TSum maySid => bindL (lookupSumInfo maySid) $ \case
             Just si => case (si.ctors, si.origin) of
               ([cN, cJ], Nominal _) => case (cN.fieldTys, cJ.fieldTys) of
-              ([], [dstFinTy]) => do
-                mBnd <- closedNatBound (substStaticEnv lenv nTm)
-                inertN <- inertValue lenv nTm
-                let call = \srcTy, callArgs, bEnd =>
-                      bindL (ensureFinStrengthenFn fc maySid srcTy dstFinTy mBnd) $ \info => pure (emitCall (fcToLoc fc) info callArgs bEnd)
-                    srcTy = if isStrengthen then maybe TBig (finTyForBound . (+ 1)) mBnd else TBig
-                    lowerN : FnBuilder -> Core (Either FrontErr (List UOpId, FnBuilder))
-                    lowerN b = if inertN && isJust mBnd then ok ([], b) else
-                      bindL (lowerExprU cb fc lenv nTm TBig b) $ \(nU, b1) => ok (if isJust mBnd then [] else [nU], b1)
-                if isStrengthen
-                  then bindL (lowerN b0) $ \(ns, b1) => bindL (lowerExprU cb fc lenv xTm srcTy b1) $ \(xU, b2) => call srcTy (ns ++ [xU]) b2
-                  else bindL (lowerExprU cb fc lenv xTm srcTy b0) $ \(xU, b1) => bindL (lowerN b1) $ \(ns, b2) => call srcTy (ns ++ [xU]) b2
+                ([], [dstFinTy]) => do
+                  mBnd <- closedNatBound (substStaticEnv lenv nTm)
+                  inertN <- inertValue lenv nTm
+                  let call = \srcTy, callArgs, bEnd =>
+                        bindL (ensureFinStrengthenFn fc maySid srcTy dstFinTy mBnd) $ \info => pure (emitCall (fcToLoc fc) info callArgs bEnd)
+                      srcTy = if isStrengthen then maybe TBig (finTyForBound . (+ 1)) mBnd else TBig
+                      lowerN : FnBuilder -> Core (Either FrontErr (List UOpId, FnBuilder))
+                      lowerN b = if inertN && isJust mBnd then ok ([], b) else
+                        bindL (lowerExprU cb fc lenv nTm TBig b) $ \(nU, b1) => ok (if isJust mBnd then [] else [nU], b1)
+                  if isStrengthen
+                    then bindL (lowerN b0) $ \(ns, b1) => bindL (lowerExprU cb fc lenv xTm srcTy b1) $ \(xU, b2) => call srcTy (ns ++ [xU]) b2
+                    else bindL (lowerExprU cb fc lenv xTm srcTy b0) $ \(xU, b1) => bindL (lowerN b1) $ \(ns, b2) => call srcTy (ns ++ [xU]) b2
+                _ => bad
               _ => bad
             _ => bad
           _ => bad

@@ -277,14 +277,13 @@ mutual
         initTransport info building key (initFnBuilder info) Refl
     where
       initTransport : (fnI : FnInfo) -> String -> String -> (init : (List UOpId, FnBuilder)) ->
-                      (0 initEq : initFnBuilder fnI = init) -> LowerM FnInfo
+                      (0 initEq : initFnBuilder fnI = init) -> LowerM {world} FnInfo
       initTransport fnI building key ([srcP], b0) initEq = do
         update LSt { fnMap $= StringMap.insert building (SpecPending fnI)
                             . StringMap.insert key (SpecPending fnI) }
         let reject : FrontErr -> Core (Either FrontErr FnInfo)
             reject err = do
-              stR <- get LSt
-              put LSt ({ fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) } stR)
+              update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) }
               failE err
         case srcInfo.ctors of
           [ct] => case findElem (matchTransportDst ct) dstInfo.ctors of
