@@ -22,6 +22,7 @@ import Array
 import Control.WellFounded
 import Data.Bits
 import Data.Bool
+import Data.Buffer
 import public Data.List1
 import Data.Nat
 import Data.Nat.Order.Properties

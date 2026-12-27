@@ -6,6 +6,7 @@ module Core.Binary.Checked
 import Core.Binary.Prims
 import Core.Core
 
+import Data.Buffer
 import Hash.KT128
 import Hash.KT128.Raw
 
