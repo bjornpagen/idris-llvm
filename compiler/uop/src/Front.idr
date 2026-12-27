@@ -817,7 +817,7 @@ densePrecCode PrecBF16ViaF16F32   = 4
 densePrecCode PrecF16F32CastF16   = 5
 densePrecCode PrecBF16F32CastBF16 = 6
 
-0 densePrecInj : (0 x, y : DensePrec) -> densePrecCode x = densePrecCode y -> x = y
+densePrecInj : (0 x, y : DensePrec) -> densePrecCode x = densePrecCode y -> x = y
 densePrecInj PrecF32             PrecF32             Refl = Refl
 densePrecInj PrecF16F32          PrecF16F32          Refl = Refl
 densePrecInj PrecF16             PrecF16             Refl = Refl
@@ -934,7 +934,7 @@ decEqCpuRequest (CPUMatrix m1 n1) (CPUMatrix m2 n2) = case dec2 (decEq m1 m2) (d
 decEqCpuRequest CPUArray        (CPUMatrix _ _) = No (\case Refl impossible)
 decEqCpuRequest (CPUMatrix _ _) CPUArray        = No (\case Refl impossible)
 
-0 tileKindInj : (0 x, y : ContractionTileKind) -> tileKindCode x = tileKindCode y -> x = y
+tileKindInj : (0 x, y : ContractionTileKind) -> tileKindCode x = tileKindCode y -> x = y
 tileKindInj TileScalarExact      TileScalarExact      Refl = Refl
 tileKindInj TileSimdgroupMma     TileSimdgroupMma     Refl = Refl
 tileKindInj TileMetal4Coop       TileMetal4Coop       Refl = Refl
@@ -1285,9 +1285,8 @@ namespace Lower
     (path : String) ->
     Either FrontErr
       (ord : KernelOrder ** spec : KernelConstruction **
-       ((producerModule owner == worldRoot world) = True,
-        ConstructedKernel spec,
-        KernelOrigin world gd owner (kernelSiteOf owner) spec ord))
+       Subset (ConstructedKernel spec, KernelOrigin world gd owner (kernelSiteOf owner) spec ord)
+              (\_ => (producerModule owner == worldRoot world) = True))
   deriveKernelOriginFromTree world env owner pm rawTree raw path = do
     Because localRoot <- checkTrue (producerModule owner == worldRoot world)
       (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration does not belong to root module")))
@@ -1308,7 +1307,7 @@ namespace Lower
         prov = DerivedFromDecl env pm raw leafEq occ gdTypeOk extEq Builtin.Refl
         origin : KernelOrigin world gd owner (kernelSiteOf owner) spec ord
         origin = OriginIssued localRoot ck orderOk Builtin.Refl prov
-    Right (ord ** spec ** (localRoot, ck, origin))
+    Right (ord ** spec ** Element (ck, origin) localRoot)
 
   ||| Derive a sealed `KernelOrigin` reusing a `KernelEnv` resolved once per
   ||| `CheckedWorld`.
@@ -1321,18 +1320,16 @@ namespace Lower
     (path : String) ->
     Core (Either FrontErr
       (ord : KernelOrder ** spec : KernelConstruction **
-       ((producerModule owner == worldRoot world) = True,
-        ConstructedKernel spec,
-        KernelOrigin world gd owner (kernelSiteOf owner) spec ord)))
+       Subset (ConstructedKernel spec, KernelOrigin world gd owner (kernelSiteOf owner) spec ord)
+              (\_ => (producerModule owner == worldRoot world) = True)))
   deriveKernelOriginWithEnv world env owner path =
     go (declarationDef owner).definition Builtin.Refl
     where
       go : (d : Def) -> (0 defEq : (declarationDef owner).definition = d) ->
            Core (Either FrontErr
              (ord : KernelOrder ** spec : KernelConstruction **
-              ((producerModule owner == worldRoot world) = True,
-               ConstructedKernel spec,
-               KernelOrigin world gd owner (kernelSiteOf owner) spec ord)))
+              Subset (ConstructedKernel spec, KernelOrigin world gd owner (kernelSiteOf owner) spec ord)
+                     (\_ => (producerModule owner == worldRoot world) = True)))
       go (PMDef meta [] source) defEq = do
         Element rawTree raw <- readTreeOf source
         let 0 pm : (gd.definition = PMDef meta [] source)
@@ -1350,9 +1347,8 @@ namespace Lower
     (path : String) ->
     Core (Either FrontErr
       (ord : KernelOrder ** spec : KernelConstruction **
-       ((producerModule owner == worldRoot world) = True,
-        ConstructedKernel spec,
-        KernelOrigin world gd owner (kernelSiteOf owner) spec ord)))
+       Subset (ConstructedKernel spec, KernelOrigin world gd owner (kernelSiteOf owner) spec ord)
+              (\_ => (producerModule owner == worldRoot world) = True)))
   deriveKernelOrigin world owner path = do
     Right env <- resolveKernelEnv world path | Left err => pure (Left err)
     deriveKernelOriginWithEnv world env owner path
@@ -1375,7 +1371,7 @@ namespace Lower
        intent : Execution (kernelHardware ord) UOp.ExtSym.noImports **
        (ck : ConstructedKernel spec ** AdmittedKernel ord spec intent world)))
   deriveAndAdmitKernelWithEnv world env owner mkIntent path = do
-    Right (ord ** spec ** (localRoot, ck, origin)) <- deriveKernelOriginWithEnv world env owner path
+    Right (ord ** spec ** Element (ck, origin) localRoot) <- deriveKernelOriginWithEnv world env owner path
       | Left err => pure (Left err)
     let Element intent intentEq = mkIntent ord spec
     case admitKernel world owner localRoot (kernelSiteOf owner) spec ord ck origin intent intentEq path of
@@ -1417,7 +1413,7 @@ namespace Lower
     (path : String) ->
     Core (Either FrontErr (AdmittedKernel ord spec intent world))
   deriveAndAdmitExactKernel world owner ord spec intent intentEq path = do
-    Right (foundOrd ** foundSpec ** (localRoot, ck, origin)) <- deriveKernelOrigin world owner path
+    Right (foundOrd ** foundSpec ** Element (ck, origin) localRoot) <- deriveKernelOrigin world owner path
       | Left err => pure (Left err)
     case (decEqKernelOrder foundOrd ord, decEqKernelConstruction foundSpec spec) of
       (Yes Refl, Yes Refl) => pure (admitKernel world owner localRoot (kernelSiteOf owner) spec ord ck origin intent intentEq path)
