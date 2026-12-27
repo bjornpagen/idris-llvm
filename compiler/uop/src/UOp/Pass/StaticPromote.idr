@@ -4,8 +4,8 @@
 |||
 ||| Before ownership lowering, a worklist discovers closed constructors.
 ||| Only literals and other closed cells can supply a static field.
-||| Certification and the sealed `Revision` rule live in `UOp.Pass.Sweep`
-||| (A5 `#21`, `f8e6f539`).
+||| Certification, traversal (`promoteFnsST`), and the sealed `Revision` rule
+||| live in `UOp.Pass.Sweep` (A5 `#21c`, `6e8bac82`).
 module UOp.Pass.StaticPromote
 
 import Data.DPair
@@ -20,7 +20,6 @@ import UOp.Pass
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.Sweep
-import UOp.Proofs.Eval
 
 %hide Prelude.(>>)
 %default total
@@ -76,33 +75,6 @@ collectAllowedST eligible = foldListST (\tbl, (sid, _) => do
   ok <- eligible sid
   pure (if ok then nmInsert sid () tbl else tbl)) NLeaf
 
-private
-0 revAll2 : {0 r : a -> b -> Type} -> {0 xs, xAcc : List a} -> {0 ys, yAcc : List b} ->
-            All2 r xs ys -> All2 r xAcc yAcc ->
-            All2 r (reverseOnto xAcc xs) (reverseOnto yAcc ys)
-revAll2 Nil2 acc = acc
-revAll2 (Cons2 p ps) acc = revAll2 ps (Cons2 p acc)
-
-private
-0 revOntoApp : (acc, xs : List a) -> reverseOnto acc xs = reverseOnto [] xs ++ acc
-revOntoApp acc [] = Refl
-revOntoApp acc (x :: xs) =
-  trans (revOntoApp (x :: acc) xs)
-        (trans (sym (appendAssociative (reverseOnto [] xs) [x] acc))
-               (cong (++ acc) (sym (revOntoApp [x] xs))))
-
-private
-0 revRevAux : (xs, acc : List a) -> reverse (reverseOnto acc xs) = reverse acc ++ xs
-revRevAux [] acc = sym (appendNilRightNeutral (reverse acc))
-revRevAux (x :: xs) acc =
-  trans (revRevAux xs (x :: acc))
-        (trans (cong (++ xs) (revOntoApp [x] acc))
-               (appendAssociative (reverse acc) [x] xs))
-
-private
-0 revRev : (xs : List a) -> reverse (reverse xs) = xs
-revRev xs = revRevAux xs []
-
 -- Only a fresh constructor can become static. A reference to a static
 -- literal by itself does not require a worklist.
 -- Returns the exact Kahn pop order of promoted node IDs.
@@ -146,37 +118,6 @@ promoteFnST eligible fg = do
       ord <- toListSTVec orderVec
       pure (if isNil ord then Nothing else Just ord)
 
-private
-promoteFnsST : (Nat -> ST s Bool) -> (allowed : NatMap ()) -> (fns : List FnGraph) ->
-               ST s (Either VerifyError (outFns : List FnGraph ** (Nat, 0 _ : All2 (FnPromoProof allowed) fns outFns)))
-promoteFnsST eligible allowed fns = go fns [] [] 0 Nil2 Refl
-  where
-    go : (rest, fAcc, aAcc : List FnGraph) -> Nat ->
-         (0 revOk : All2 (FnPromoProof allowed) fAcc aAcc) ->
-         (0 eqFns : reverseOnto fAcc rest = reverse fns) ->
-         ST s (Either VerifyError (outFns : List FnGraph ** (Nat, 0 _ : All2 (FnPromoProof allowed) fns outFns)))
-    go [] fAcc aAcc count revOk eqFns =
-      let outFns = reverse aAcc
-          0 fnsOk : All2 (FnPromoProof allowed) fns outFns
-          fnsOk = replace {p = \xs => All2 (FnPromoProof allowed) xs outFns}
-                          (trans (cong reverse eqFns) (revRev fns))
-                          (revAll2 revOk Nil2)
-      in pure (Right (outFns ** (count, fnsOk)))
-    go (fg :: rest) fAcc aAcc count revOk eqFns =
-      if not (hasFreshCon fg)
-        then go rest (fg :: fAcc) (fg :: aAcc) count (Cons2 (fnPromoRefl fg) revOk) eqFns
-        else do
-          Just ord <- promoteFnST eligible fg
-            | Nothing => go rest (fg :: fAcc) (fg :: aAcc) count (Cons2 (fnPromoRefl fg) revOk) eqFns
-          case promoteFnFromOrder allowed fg ord of
-            Left _ =>
-              let badId = case ord of
-                    (u :: _) => u
-                    []       => fst (allot emptyBound)
-              in pure (Left (ErrInFunction fg.fnName (ErrPhaseViolation PhPostArrays OpCon badId)))
-            Right (Element afterFg fnOk) =>
-              go rest (fg :: fAcc) (afterFg :: aAcc) (count + length ord) (Cons2 fnOk revOk) eqFns
-
 export
 data Promotion : (0 imports : RustRegistry) -> (0 input : UIRModule) -> Type where
   StaticCells : (out : UIRModule) -> (0 ok : LinkedProof PhPostArrays imports out) ->
@@ -203,8 +144,10 @@ runStaticPromotion imports src job linked = takeInput job (\(Given input) => do
           allowed <- collectAllowedST eligible input.sums
           Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
             | Nothing => pure (Left (ErrDuplicateSum 0))
-          Right (afterFns ** (tally, fnsOk)) <- promoteFnsST eligible allowed input.fns
-            | Left err => pure (Left err)
+          Right (afterFns ** (tally, Element () fnsOk)) <-
+            promoteFnsST allowed input.fns (\fg =>
+              if hasFreshCon fg then promoteFnST eligible fg else pure Nothing)
+            | Left (fnNm, _) => pure (Left (ErrInFunction fnNm (ErrPhaseViolation PhPostArrays OpCon (fst (allot emptyBound)))))
           pure (Right (allowed ** afterFns ** (tally, sumsOk, fnsOk))))
     case res of
       Left err => Left err
