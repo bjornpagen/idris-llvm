@@ -483,18 +483,18 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
         mTn <- resultAtST idx.defs rn.term; let termSrc = maybe [] (.src) mTn
         let usedAtOrAfter : Nat -> UOpId -> ST s Bool
             usedAtOrAfter startIdx val = do
-              True <- readSTRef fwdOverflow | False => do
-                mMaxJ <- local lastUse val
-                ifST (maybe False (>= startIdx) mMaxJ || elem val termSrc) (pure True) $ do
-                  mUR <- lookupST useRgnsByVal val
-                  case mUR of
-                    Nothing => pure False
-                    Just uRgns => do
-                      hitFwd <- anyInBitSetST fwdSet uRgns
-                      ifST hitFwd (pure True) $
-                        ifST (isNil backLoops) (pure False) $ do
-                          home <- homeOfST idx val
-                          case home of Nothing => pure False; Just h => checkBackLoops walkSeen walkDirty h uRgns backLoops
+              False <- readSTRef fwdOverflow | True => pure True
+              mMaxJ <- local lastUse val
+              ifST (maybe False (>= startIdx) mMaxJ || elem val termSrc) (pure True) $ do
+                mUR <- lookupST useRgnsByVal val
+                case mUR of
+                  Nothing => pure False
+                  Just uRgns => do
+                    hitFwd <- anyInBitSetST fwdSet uRgns
+                    ifST hitFwd (pure True) $
+                      ifST (isNil backLoops) (pure False) $ do
+                        home <- homeOfST idx val
+                        case home of Nothing => pure False; Just h => checkBackLoops walkSeen walkDirty h uRgns backLoops
         curIdxRef <- newSTRef (the Nat 0)
         forEachST rn.stmts (\fid => do
           curIdx <- readSTRef curIdxRef; writeSTRef curIdxRef (S curIdx)
