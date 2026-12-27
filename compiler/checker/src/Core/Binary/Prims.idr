@@ -67,27 +67,31 @@ export
 emptySpelling : Core Spelling
 emptySpelling = mkSpelling 0 0 0 0 0
 
+internInto : String -> (k -> m -> Maybe Nat) -> (k -> Nat -> m -> m) ->
+             IORef m -> WorldArray k -> IORef Int -> k -> Core Nat
+internInto label find putMap mapRef arr nextRef k
+    = do m <- coreLift (readIORef mapRef)
+         case find k m of
+              Just i => pure i
+              Nothing => do
+                Just kn <- coreLift $ do
+                  idx <- readIORef nextRef
+                  let kn : Nat = cast idx
+                  Wrote <- Array.World.write arr idx k
+                    | NoSlot => pure Nothing
+                  writeIORef mapRef (putMap k kn m)
+                  writeIORef nextRef (idx + 1)
+                  pure (Just kn)
+                  | Nothing => throw (InternalError (label ++ " table overflow"))
+                pure kn
+
 ||| The number of a full name in the file's table: the one it was given,
 ||| or the next, given now. A resolved name is no full name: the writer
 ||| makes it full first (`numberOfEntry`).
 export
 numberOfName : {auto sp : Spelling} -> Name -> Core Nat
 numberOfName (Resolved i) = throw (InternalError ("Can't write resolved name " ++ show i))
-numberOfName {sp} n
-    = do m <- coreLift (readIORef sp.named)
-         case lookup n m of
-              Just k => pure k
-              Nothing => do
-                Just kn <- coreLift $ do
-                  idx <- readIORef sp.nextName
-                  let kn : Nat = cast idx
-                  Wrote <- Array.World.write sp.names idx n
-                    | NoSlot => pure Nothing
-                  writeIORef sp.named (insert n kn m)
-                  writeIORef sp.nextName (idx + 1)
-                  pure (Just kn)
-                  | Nothing => throw (InternalError "Name table overflow")
-                pure kn
+numberOfName {sp} n = internInto "Name" NameMap.lookup NameMap.insert sp.named sp.names sp.nextName n
 
 ||| The number of the name at an entry of the context: the one its full
 ||| name was given when the writer first met the entry, or that of the full
@@ -105,21 +109,7 @@ numberOfEntry {sp} i full
 ||| the next, given now.
 export
 numberOfLocale : {auto sp : Spelling} -> Locale -> Core Nat
-numberOfLocale {sp} l
-    = do m <- coreLift (readIORef sp.localed)
-         case lookup l m of
-              Just k => pure k
-              Nothing => do
-                Just kn <- coreLift $ do
-                  idx <- readIORef sp.nextLocale
-                  let kn : Nat = cast idx
-                  Wrote <- Array.World.write sp.locales idx l
-                    | NoSlot => pure Nothing
-                  writeIORef sp.localed (insert l kn m)
-                  writeIORef sp.nextLocale (idx + 1)
-                  pure (Just kn)
-                  | Nothing => throw (InternalError "Locale table overflow")
-                pure kn
+numberOfLocale {sp} l = internInto "Locale" SortedMap.lookup SortedMap.insert sp.localed sp.locales sp.nextLocale l
 
 ||| The number of names numbered so far.
 export

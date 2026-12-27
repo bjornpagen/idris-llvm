@@ -49,10 +49,7 @@ TTC ModuleIdent where
 export
 TTC VirtualIdent where
   toBuf Interactive = tag 0
-  fromBuf =
-    case !getTag of
-      0 => pure Interactive
-      _ => corrupt "VirtualIdent"
+  fromBuf = getEnum "VirtualIdent" [Interactive]
 
 export
 TTC OriginDesc where
@@ -437,11 +434,7 @@ TTC Fixity where
 export
 TTC LangExt where
   toBuf ElabReflection = tag 0
-
-  fromBuf
-      = case !getTag of
-             0 => pure ElabReflection
-             _ => corrupt "LangExt"
+  fromBuf = getEnum "LangExt" [ElabReflection]
 
 export
 TTC KwPragma where
@@ -665,12 +658,7 @@ writeIsLet (Just False) = tag 1
 writeIsLet (Just True) = tag 2
 
 readIsLet : {auto b : BinCursor} -> Core (Maybe Bool)
-readIsLet
-    = case !getTag of
-           0 => pure Nothing
-           1 => pure (Just False)
-           2 => pure (Just True)
-           _ => corrupt "Local"
+readIsLet = getEnum "Local" [Nothing, Just False, Just True]
 
 ||| A node's child, written as how many ids before the node's own it is.
 writeChild : {auto b : BinCursor} -> (own : Nat) -> Nat -> Core ()

@@ -344,16 +344,10 @@ record Totality where
 
 export
 Show Totality where
-  show tot
-    = let t = isTerminating tot
-          c = isCovering tot in
-        showTot t c
-    where
-      showTot : Terminating -> Covering -> String
-      showTot IsTerminating IsCovering = "total"
-      showTot IsTerminating c = show c
-      showTot t IsCovering = show t
-      showTot t c = show c ++ "; " ++ show t
+  show (MkTotality IsTerminating IsCovering) = "total"
+  show (MkTotality IsTerminating c) = show c
+  show (MkTotality t IsCovering) = show t
+  show (MkTotality t c) = show c ++ "; " ++ show t
 
 export
 Pretty Void Totality where

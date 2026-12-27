@@ -837,7 +837,6 @@ onNamesError to gam (BadTypeConType fc n) = BadTypeConType fc <$> onNames to gam
 onNamesError to gam (BadDataConType fc n n') = BadDataConType fc <$> onNames to gam n <*> onNames to gam n'
 onNamesError to gam (NotCovering fc n cov) = NotCovering fc <$> onNames to gam n <*> onNames to gam cov
 onNamesError to gam (NotTotal fc n pr) = NotTotal fc <$> onNames to gam n <*> onNames to gam pr
-onNamesError to gam ImpossibleCase = pure ImpossibleCase
 onNamesError to gam (LinearUsed fc k n) = LinearUsed fc k <$> onNames to gam n
 onNamesError to gam (LinearMisuse fc n x y) = LinearMisuse fc <$> onNames to gam n <*> pure x <*> pure y
 onNamesError to gam (BorrowPartial fc rho s t) = BorrowPartial fc <$> onNames to gam rho <*> onNames to gam s <*> onNames to gam t
@@ -856,10 +855,8 @@ onNamesError to gam (AllFailed xs) = AllFailed <$> failed xs
              err' <- onNamesError to gam err
              pure ((mn', err') :: !(failed es))
 onNamesError to gam (RecordTypeNeeded fc rho) = RecordTypeNeeded fc <$> onNames to gam rho
-onNamesError to gam (DuplicatedRecordUpdatePath fc xs) = pure (DuplicatedRecordUpdatePath fc xs)
 onNamesError to gam (NotRecordField fc x mn) = NotRecordField fc x <$> traverseOpt (onNames to gam) mn
 onNamesError to gam (NotRecordType fc n) = NotRecordType fc <$> onNames to gam n
-onNamesError to gam (IncompatibleFieldUpdate fc xs) = pure (IncompatibleFieldUpdate fc xs)
 onNamesError to gam (InvalidArgs fc rho xs s) = InvalidArgs fc <$> onNames to gam rho <*> traverse (onNames to gam) xs <*> onNames to gam s
 onNamesError to gam (TryWithImplicits fc rho xs)
   = TryWithImplicits fc <$> onNames to gam rho
@@ -889,22 +886,6 @@ onNamesError to gam (CaseCompile fc n x) = CaseCompile fc <$> onNames to gam n <
 onNamesError to gam (MatchTooSpecific fc rho s) = MatchTooSpecific fc <$> onNames to gam rho <*> onNames to gam s
 onNamesError to gam (BadDotPattern fc rho x s t)
   = BadDotPattern fc <$> onNames to gam rho <*> pure x <*> onNames to gam s <*> onNames to gam t
-onNamesError to gam (BadImplicit fc x) = pure (BadImplicit fc x)
-onNamesError to gam (GenericMsg fc x) = pure (GenericMsg fc x)
-onNamesError to gam (GenericMsgSol fc x y z) = pure (GenericMsgSol fc x y z)
-onNamesError to gam (TTCError x) = pure (TTCError x)
-onNamesError to gam (FileErr x y) = pure (FileErr x y)
-onNamesError to gam (CantFindPackage x) = pure (CantFindPackage x)
-onNamesError to gam (LazyImplicitFunction fc) = pure (LazyImplicitFunction fc)
-onNamesError to gam (LazyPatternVar fc) = pure (LazyPatternVar fc)
-onNamesError to gam (LexFail fc x) = pure (LexFail fc x)
-onNamesError to gam (ParseFail xs) = pure (ParseFail xs)
-onNamesError to gam (ModuleNotFound fc x) = pure (ModuleNotFound fc x)
-onNamesError to gam (InternalError x) = pure (InternalError x)
-onNamesError to gam (Unsupported fc r) = pure (Unsupported fc r)
-onNamesError to gam (UserError x) = pure (UserError x)
-onNamesError to gam (BadMultiline fc x) = pure (BadMultiline fc x)
-onNamesError to gam (FailingDidNotFail fc) = pure (FailingDidNotFail fc)
 onNamesError to gam (FailingWrongError fc x (e ::: es))
     = do e' <- onNamesError to gam e
          pure (FailingWrongError fc x (e' ::: !(errors es)))
@@ -921,6 +902,7 @@ onNamesError to gam (OperatorBindingMismatch fc expected actual op rhs candidate
     = OperatorBindingMismatch fc expected actual
         <$> either (map Left . onNames to gam) (map Right . onNames to gam) op
         <*> pure rhs <*> pure candidates
+onNamesError _ _ err = pure err
 
 export
 HasNames Error where

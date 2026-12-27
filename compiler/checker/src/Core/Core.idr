@@ -55,12 +55,7 @@ Show DotReason where
 
 export
 Pretty ann DotReason where
-  pretty NonLinearVar = reflow "Non linear pattern variable"
-  pretty VarApplied = reflow "Variable applied to arguments"
-  pretty NotConstructor = reflow "Not a constructor application or primitive"
-  pretty ErasedArg = reflow "Erased argument"
-  pretty UserDotted = reflow "User dotted"
-  pretty UnderAppliedCon = reflow "Under-applied constructor"
+  pretty = reflow . show
 
 ||| A pragma the checker refuses where it reads it, by what it would have
 ||| the checker do: each means something outside the language this compiler

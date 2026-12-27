@@ -482,41 +482,29 @@ successful : {vars : _} ->
              {auto u : Ref UST UState} ->
              {auto dl : Ref DLY DelayedElabs} ->
              {auto e : Ref EST (EState vars)} ->
-             Bool -> -- constraints allowed
              List (Maybe Name, Core a) ->
              Core (List (Either (Maybe Name, Error)
-                                (Nat, a, Moment [DelayedElabs, EState vars])))
-successful allowCons [] = pure []
-successful allowCons ((tm, elab) :: elabs)
-    = do ust <- get UST
-         let ncons = if allowCons
-                        then 0
-                        else guessCount (guesses ust)
-         tried <- speculate [dl, e]
-               (do -- Run the elaborator
-                   logC "elab" 5 $
+                                (a, Moment [DelayedElabs, EState vars])))
+successful [] = pure []
+successful ((tm, elab) :: elabs)
+    = do tried <- speculate [dl, e]
+               (do logC "elab" 5 $
                             do tm' <- maybe (pure (knownUN K__))
                                              toFullNames tm
                                pure ("Running " ++ show tm')
                    elab)
          case tried of
               Gave res end =>
-                do let ncons' = if allowCons
-                                   then 0
-                                   else guessCount (guesses end.atUnify)
-                   logC "elab" 5 $
+                do logC "elab" 5 $
                             do tm' <- maybe (pure (knownUN K__))
                                             toFullNames tm
-                               pure ("Success " ++ show tm' ++
-                                     " (" ++ show ncons' ++ " - "
-                                          ++ show ncons ++ ")")
-                   elabs' <- successful allowCons elabs
-                   -- Record success, and the moment it ended
-                   pure (Right (minus ncons' ncons, res, end) :: elabs')
+                               pure ("Success " ++ show tm')
+                   elabs' <- successful elabs
+                   pure (Right (res, end) :: elabs')
               Threw err =>
                 do whenJust (refusal err) throw
                    when (abandon err) $ throw err
-                   elabs' <- successful allowCons elabs
+                   elabs' <- successful elabs
                    pure (Left (tm, err) :: elabs')
   where
     -- Some errors, it's not worth trying all the possibilities because
@@ -531,31 +519,23 @@ successful allowCons ((tm, elab) :: elabs)
     abandon _ = False
 
 export
-exactlyOne' : {vars : _} ->
-              {auto c : Ref Ctxt Defs} ->
-              {auto u : Ref UST UState} ->
-              {auto dl : Ref DLY DelayedElabs} ->
-              {auto e : Ref EST (EState vars)} ->
-              Bool -> FC -> Env Term vars ->
-              List (Maybe Name, Core (Term vars, Glued vars)) ->
-              Core (Term vars, Glued vars)
-exactlyOne' allowCons fc env [(tm, elab)] = elab
-exactlyOne' {vars} allowCons fc env all
-    = do elabs <- successful allowCons all
-         case getRight elabs of
-              Right (res, end) =>
+exactlyOne : {vars : _} ->
+             {auto c : Ref Ctxt Defs} ->
+             {auto u : Ref UST UState} ->
+             {auto dl : Ref DLY DelayedElabs} ->
+             {auto e : Ref EST (EState vars)} ->
+             FC -> Env Term vars ->
+             List (Maybe Name, Core (Term vars, Glued vars)) ->
+             Core (Term vars, Glued vars)
+exactlyOne fc env [(_, elab)] = elab
+exactlyOne {vars} fc env all
+    = do elabs <- successful all
+         case rights elabs of
+              [(res, end)] =>
                     do adopt [dl, e] end
                        pure res
-              Left rs => throw (altError (lefts elabs) rs)
+              rs => throw (altError (lefts elabs) rs)
   where
-    getRight : List (Either err (Nat, res)) -> Either (List res) res
-    getRight es
-        = case rights es of
-               [(_, res)] => Right res
-               rs => case filter (\x => fst x == Z) rs of
-                          [(_, res)] => Right res
-                          _ => Left (map snd rs)
-
     getRes : ((Term vars, Glued vars), Moment ts) -> (Context, Term vars)
     getRes ((tm, _), end) = (gamma end.atCtxt, tm)
 
@@ -566,17 +546,6 @@ exactlyOne' {vars} allowCons fc env all
                Error
     altError ls [] = AllFailed ls
     altError ls rs = AmbiguousElab fc env (map getRes rs)
-
-export
-exactlyOne : {vars : _} ->
-             {auto c : Ref Ctxt Defs} ->
-             {auto u : Ref UST UState} ->
-             {auto dl : Ref DLY DelayedElabs} ->
-             {auto e : Ref EST (EState vars)} ->
-             FC -> Env Term vars ->
-             List (Maybe Name, Core (Term vars, Glued vars)) ->
-             Core (Term vars, Glued vars)
-exactlyOne = exactlyOne' True
 
 export
 anyOne : {vars : _} ->

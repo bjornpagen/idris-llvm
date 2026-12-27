@@ -5,6 +5,7 @@ module TTImp.WithClause
 import Core.Context
 import TTImp.BindImplicits
 import TTImp.TTImp
+import TTImp.Utils
 import TTImp.Elab.Check
 
 %default covering
@@ -192,7 +193,7 @@ withRHS : {auto c : Ref Ctxt Defs} ->
           RawImp -> RawImp ->
           Core RawImp
 withRHS fc drop wname wargnames tm toplhs
-    = wrhs tm
+    = walkTerm WalkRHS (\case IWithApp fc f a => Just <$> updateWith fc f [a]; _ => pure Nothing) tm
   where
     withApply : FC -> RawImp -> List RawImp -> RawImp
     withApply fc f [] = f
@@ -208,44 +209,3 @@ withRHS fc drop wname wargnames tm toplhs
              let newrhs = apply (IVar hdloc wname)
                                 (map (getArgMatch fc InExpr True arg ms) wargnames)
              pure (withApply fc newrhs args)
-
-    mutual
-      wrhs : RawImp -> Core RawImp
-      wrhs (IPi fc c p n ty sc)
-          = pure $ IPi fc c p n !(wrhs ty) !(wrhs sc)
-      wrhs (ILam fc c p n ty sc)
-          = pure $ ILam fc c p n !(wrhs ty) !(wrhs sc)
-      wrhs (ILet fc lhsFC c n ty val sc)
-          = pure $ ILet fc lhsFC c n !(wrhs ty) !(wrhs val) !(wrhs sc)
-      wrhs (ICase fc opts sc ty clauses)
-          = pure $ ICase fc opts !(wrhs sc) !(wrhs ty) !(traverse wrhsC clauses)
-      wrhs (ILocal fc decls sc)
-          = pure $ ILocal fc !(traverse wrhsD decls) !(wrhs sc)
-      wrhs (IUpdate fc upds tm)
-          = pure $ IUpdate fc !(traverse wrhsU upds) !(wrhs tm)
-      wrhs (IApp fc f a)
-          = pure $ IApp fc !(wrhs f) !(wrhs a)
-      wrhs (IAutoApp fc f a)
-          = pure $ IAutoApp fc !(wrhs f) !(wrhs a)
-      wrhs (INamedApp fc f n a)
-          = pure $ INamedApp fc !(wrhs f) n !(wrhs a)
-      wrhs (IWithApp fc f a) = updateWith fc f [a]
-      wrhs (IRewrite fc rule tm) = pure $ IRewrite fc !(wrhs rule) !(wrhs tm)
-      wrhs (IDelayed fc r tm) = pure $ IDelayed fc r !(wrhs tm)
-      wrhs (IDelay fc tm) = pure $ IDelay fc !(wrhs tm)
-      wrhs (IForce fc tm) = pure $ IForce fc !(wrhs tm)
-      wrhs tm = pure tm
-
-      wrhsC : ImpClause -> Core ImpClause
-      wrhsC (PatClause fc lhs rhs) = pure $ PatClause fc lhs !(wrhs rhs)
-      wrhsC c = pure c
-
-      -- A local definition's clauses are terms of the with clause's
-      -- right-hand side, as a case block's are.
-      wrhsD : ImpDecl -> Core ImpDecl
-      wrhsD (IDef fc n cs) = pure $ IDef fc n !(traverse wrhsC cs)
-      wrhsD d = pure d
-
-      wrhsU : IFieldUpdate -> Core IFieldUpdate
-      wrhsU (ISetField path tm) = pure $ ISetField path !(wrhs tm)
-      wrhsU (ISetFieldApp path tm) = pure $ ISetFieldApp path !(wrhs tm)

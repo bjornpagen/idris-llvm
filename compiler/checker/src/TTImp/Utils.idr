@@ -504,3 +504,128 @@ findUniqueBindableNames fc arg env used t
     bindApart : (Name, Name) -> Core (Name, Name)
     bindApart (nm, UN (Basic n)) = pure (nm, UN (Basic !(genUniqueIdent used n)))
     bindApart bound = pure bound
+
+public export
+data RawWalkMode = WalkAll | WalkRHS
+
+-- Structurally total Core traversal over RawImp syntax, shared by
+-- `TTImp.Elab.Quote` (`WalkAll`) and `TTImp.WithClause` (`WalkRHS`).
+-- `hit` runs top-down on each node; `Just tm'` replaces it without recursing.
+parameters (mode : RawWalkMode) (hit : RawImp -> Core (Maybe RawImp))
+  mutual
+    walkTerms : List RawImp -> Core (List RawImp)
+    walkTerms [] = pure []
+    walkTerms (t :: ts) = pure (!(walkTerm t) :: !(walkTerms ts))
+
+    walkMaybe : Maybe RawImp -> Core (Maybe RawImp)
+    walkMaybe Nothing = pure Nothing
+    walkMaybe (Just t) = Just <$> walkTerm t
+
+    walkInfo : PiInfo RawImp -> Core (PiInfo RawImp)
+    walkInfo (DefImplicit t) = DefImplicit <$> walkTerm t
+    walkInfo p = pure p
+
+    walkBind : PiBindData RawImp -> Core (PiBindData RawImp)
+    walkBind (MkPiBindData info ty) = MkPiBindData <$> walkInfo info <*> walkTerm ty
+
+    walkAlt : AltType -> Core AltType
+    walkAlt (UniqueDefault t) = UniqueDefault <$> walkTerm t
+    walkAlt alt = pure alt
+
+    walkClause : RawWalkMode -> ImpClause -> Core ImpClause
+    walkClause WalkAll (PatClause fc l r) = pure $ PatClause fc !(walkTerm l) !(walkTerm r)
+    walkClause WalkRHS (PatClause fc l r) = PatClause fc l <$> walkTerm r
+    walkClause WalkAll (WithClause fc l rig w prf flags cs)
+        = pure $ WithClause fc !(walkTerm l) rig !(walkTerm w) prf flags !(walkClauses cs)
+    walkClause WalkAll (ImpossibleClause fc l) = ImpossibleClause fc <$> walkTerm l
+    walkClause _ cl = pure cl
+
+    walkClauses : List ImpClause -> Core (List ImpClause)
+    walkClauses [] = pure []
+    walkClauses (cl :: cls) = pure (!(walkClause mode cl) :: !(walkClauses cls))
+
+    walkUpdates : List IFieldUpdate -> Core (List IFieldUpdate)
+    walkUpdates [] = pure []
+    walkUpdates (ISetField p t :: upds) = pure (ISetField p !(walkTerm t) :: !(walkUpdates upds))
+    walkUpdates (ISetFieldApp p t :: upds) = pure (ISetFieldApp p !(walkTerm t) :: !(walkUpdates upds))
+
+    walkTys : List ImpTy -> Core (List ImpTy)
+    walkTys [] = pure []
+    walkTys (MkWithFCTyName fc n t :: tys) = pure (MkWithFCTyName fc n !(walkTerm t) :: !(walkTys tys))
+
+    walkParam : ImpParameter -> Core ImpParameter
+    walkParam (MkWithRigName rig n bind) = MkWithRigName rig n <$> walkBind bind
+
+    walkParams : List ImpParameter -> Core (List ImpParameter)
+    walkParams [] = pure []
+    walkParams (p :: ps) = pure (!(walkParam p) :: !(walkParams ps))
+
+    walkFields : List IField -> Core (List IField)
+    walkFields [] = pure []
+    walkFields (MkWithFCRigName fc rig n bind :: fs)
+        = pure (MkWithFCRigName fc rig n !(walkBind bind) :: !(walkFields fs))
+
+    walkRecord : ImpRecordData Name -> Core (ImpRecordData Name)
+    walkRecord (MkImpRecord (MkWithName tyn params) (MkWithNameOpts con opts fields))
+        = pure $ MkImpRecord (MkWithName tyn !(walkParams params))
+                             (MkWithNameOpts con opts !(walkFields fields))
+
+    walkData : ImpData -> Core ImpData
+    walkData (MkImpData fc n tc opts cs) = pure $ MkImpData fc n !(walkMaybe tc) opts !(walkTys cs)
+    walkData (MkImpLater fc n tc) = MkImpLater fc n <$> walkTerm tc
+
+    walkDecl : RawWalkMode -> ImpDecl -> Core ImpDecl
+    walkDecl _ (IDef fc n cs) = IDef fc n <$> walkClauses cs
+    walkDecl WalkRHS d = pure d
+    walkDecl WalkAll (IClaim (MkFCVal fc (MkIClaimData rig v opts (MkWithFCTyName tfc tn ty))))
+        = pure $ IClaim (MkFCVal fc (MkIClaimData rig v opts (MkWithFCTyName tfc tn !(walkTerm ty))))
+    walkDecl WalkAll (IData fc v mbt d) = IData fc v mbt <$> walkData d
+    walkDecl WalkAll (IParameters fc (p ::: ps) ds)
+        = pure $ IParameters fc (!(walkParam p) ::: !(walkParams ps)) !(walkDecls ds)
+    walkDecl WalkAll (IRecord fc ns v mbt (MkFCVal rfc d))
+        = pure $ IRecord fc ns v mbt (MkFCVal rfc !(walkRecord d))
+    walkDecl WalkAll (INamespace fc ns ds) = INamespace fc ns <$> walkDecls ds
+    walkDecl WalkAll (ITransform fc n l r) = pure $ ITransform fc n !(walkTerm l) !(walkTerm r)
+    walkDecl _ d = pure d
+
+    export
+    walkDecls : List ImpDecl -> Core (List ImpDecl)
+    walkDecls [] = pure []
+    walkDecls (d :: ds) = pure (!(walkDecl mode d) :: !(walkDecls ds))
+
+    walkStep : RawWalkMode -> RawImp -> Core RawImp
+    walkStep WalkAll (IPi fc rig p n arg ret) = pure $ IPi fc rig !(walkInfo p) n !(walkTerm arg) !(walkTerm ret)
+    walkStep WalkRHS (IPi fc rig p n arg ret) = pure $ IPi fc rig p n !(walkTerm arg) !(walkTerm ret)
+    walkStep WalkAll (ILam fc rig p n arg sc) = pure $ ILam fc rig !(walkInfo p) n !(walkTerm arg) !(walkTerm sc)
+    walkStep WalkRHS (ILam fc rig p n arg sc) = pure $ ILam fc rig p n !(walkTerm arg) !(walkTerm sc)
+    walkStep _ (ILet fc lhsFC rig n ty val sc) = pure $ ILet fc lhsFC rig n !(walkTerm ty) !(walkTerm val) !(walkTerm sc)
+    walkStep _ (ICase fc opts sc ty cs) = pure $ ICase fc opts !(walkTerm sc) !(walkTerm ty) !(walkClauses cs)
+    walkStep _ (ILocal fc ds sc) = pure $ ILocal fc !(walkDecls ds) !(walkTerm sc)
+    walkStep _ (IUpdate fc ds sc) = pure $ IUpdate fc !(walkUpdates ds) !(walkTerm sc)
+    walkStep _ (IApp fc f a) = pure $ IApp fc !(walkTerm f) !(walkTerm a)
+    walkStep _ (IAutoApp fc f a) = pure $ IAutoApp fc !(walkTerm f) !(walkTerm a)
+    walkStep _ (INamedApp fc f n a) = pure $ INamedApp fc !(walkTerm f) n !(walkTerm a)
+    walkStep _ (IRewrite fc f a) = pure $ IRewrite fc !(walkTerm f) !(walkTerm a)
+    walkStep _ (IDelayed fc r t) = IDelayed fc r <$> walkTerm t
+    walkStep _ (IDelay fc t) = IDelay fc <$> walkTerm t
+    walkStep _ (IForce fc t) = IForce fc <$> walkTerm t
+    walkStep WalkRHS tm = pure tm
+    walkStep WalkAll (IWithApp fc f a) = pure $ IWithApp fc !(walkTerm f) !(walkTerm a)
+    walkStep WalkAll (IAlternative fc at as) = pure $ IAlternative fc !(walkAlt at) !(walkTerms as)
+    walkStep WalkAll (ITypeOrValue fc (PairOf l r)) = pure $ ITypeOrValue fc (PairOf !(walkTerm l) !(walkTerm r))
+    walkStep WalkAll (ITypeOrValue fc (DPairOf opFC nameFC n r)) = pure $ ITypeOrValue fc (DPairOf opFC nameFC n !(walkTerm r))
+    walkStep WalkAll (ICoerced fc t) = ICoerced fc <$> walkTerm t
+    walkStep WalkAll (IBindHere fc m t) = IBindHere fc m <$> walkTerm t
+    walkStep WalkAll (IAs fc nameFC side nm t) = IAs fc nameFC side nm <$> walkTerm t
+    walkStep WalkAll (IMustUnify fc r t) = IMustUnify fc r <$> walkTerm t
+    walkStep WalkAll (IQuote fc t) = IQuote fc <$> walkTerm t
+    walkStep WalkAll (IQuoteDecl fc ds) = IQuoteDecl fc <$> walkDecls ds
+    walkStep WalkAll (IUnifyLog fc lvl t) = IUnifyLog fc lvl <$> walkTerm t
+    walkStep WalkAll (IWithUnambigNames fc ns t) = IWithUnambigNames fc ns <$> walkTerm t
+    walkStep _ tm = pure tm
+
+    export
+    walkTerm : RawImp -> Core RawImp
+    walkTerm tm = case !(hit tm) of
+      Just tm' => pure tm'
+      Nothing => walkStep mode tm
