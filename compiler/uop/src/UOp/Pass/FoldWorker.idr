@@ -9,7 +9,6 @@ import Data.Nat
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.ExtSym
 import UOp.Pass.STTables
 import UOp.Pass.Layout

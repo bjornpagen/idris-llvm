@@ -8,7 +8,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.Pass.STTables
 import UOp.Bits
-import UOp.Op
 import UOp.Pass.RewritePure
 import UOp.Typed
 import UOp.Types

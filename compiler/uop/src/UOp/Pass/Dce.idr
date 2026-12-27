@@ -8,7 +8,6 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
-import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.InlineGraph
@@ -51,10 +50,16 @@ isMustKeepStmt permit (InstCall fn) = not (canDiscard permit fn)
 isMustKeepStmt _      ins           = instrMustKeep ins
 
 public export
+isNodeDroppable : UOpNode -> Bool
+isNodeDroppable nd = case (nd.instr, nd.ty) of
+  (InstCast CastBitcast, TFin _) => False
+  _                              => instrDroppable nd.instr
+
+public export
 isMustKeepNode : CallPermissions q -> UOpNode -> Bool
-isMustKeepNode permit nd = case (nd.instr, nd.ty) of
-  (InstCast CastBitcast, TFin _) => True
-  _                              => isMustKeepStmt permit nd.instr
+isMustKeepNode permit nd = case nd.instr of
+  InstCall fn => not (canDiscard permit fn)
+  _           => not (isNodeDroppable nd)
 
 public export
 0 loadAlwaysKept : (permit : CallPermissions q) -> isMustKeepStmt permit InstLoad = True
@@ -85,6 +90,20 @@ failing "Mismatch between"
                           (0 tEq : nd.ty = TFin b) ->
                           isMustKeepNode permit nd = False
   negFinNarrowDropped _ _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
+
+public export
+0 finNarrowNotDroppable : (nd : UOpNode) -> (b : Bits64) ->
+                          (0 iEq : nd.instr = InstCast CastBitcast) ->
+                          (0 tEq : nd.ty = TFin b) ->
+                          isNodeDroppable nd = False
+finNarrowNotDroppable _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
+
+failing "Mismatch between"
+  0 negFinNarrowDroppable : (nd : UOpNode) -> (b : Bits64) ->
+                            (0 iEq : nd.instr = InstCast CastBitcast) ->
+                            (0 tEq : nd.ty = TFin b) ->
+                            isNodeDroppable nd = True
+  negFinNarrowDroppable _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
 
 scanBody : Lazy Bool -> Bool -> List UOpNode -> Bool
 scanBody acyclic jumped [] = not jumped || acyclic
@@ -133,7 +152,7 @@ rewritePermissions m = runST (\s => do
           InstSwitch _ _ => pure True
           InstJump _ => pure True
           InstAlu op => pure (not (aluRequiresNonZero op))
-          InstCast op => pure (not (castNeedsFinite op) && (case (op, nd.ty) of (CastBitcast, TFin _) => False; _ => True))
+          InstCast _ => pure (isNodeDroppable nd)
           InstExtCall (BuiltinCall bs) => pure (isPureExtNode nd || isPureAllocatingBuiltin bs)
           InstCall c => testBitST pures c
           InstTailCall c => testBitST pures c

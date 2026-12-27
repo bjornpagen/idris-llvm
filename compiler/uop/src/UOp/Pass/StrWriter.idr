@@ -188,14 +188,15 @@ tryLowerTailAcc writer label rootR fg = runST (\s => do
         Just cats <- checkTailAccST g outside accIdx a.argId | Nothing => tryParams g outside (S accIdx) ps
         nCap <- readSTRef g.nextId
         aliasMap <- newSTNatMap nCap
-        vis <- newSTBitSet nCap
         let acc = { argTy := TBuilder, argMode := Owned } a
         forEachST fg.regions (\rn => do
           newStmts <- rwStmts g cats aliasMap rn.rgnId rn.stmts
           let body = if rn.rgnId == fg.root then { args $= setNth accIdx acc } rn else rn
           insertNatMap g.rgns rn.rgnId ({ stmts := newStmts } body))
+        nCap' <- readSTRef g.nextId
+        vis <- newSTBitSet nCap'
         mNodes <- mapStrictST (\nd => do
-          Right mapped@(Remapped src' _) <- resolveRemapCapST nCap aliasMap vis (const (pure True)) nd.src | Left _ => pure Nothing
+          Right mapped@(Remapped src' _) <- resolveRemapCapST nCap' aliasMap vis (const (pure True)) nd.src | Left _ => pure Nothing
           pure (Just (if calls OpTailCall fg.fnId nd then retargetCall nd writer src' else withNodeSrc nd mapped))) !(valuesNatMap g.nodes)
         Just cleanNodes <- pure mNodes | Nothing => pure Nothing
         cleanRgns <- valuesNatMap g.rgns

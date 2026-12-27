@@ -16,7 +16,6 @@ import UOp.Types
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
-import UOp.TargetProofs
 import public UOp.Pass.SoAUnboxTypes
 
 %hide Prelude.(>>)

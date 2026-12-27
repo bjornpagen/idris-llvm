@@ -116,14 +116,13 @@ resolveFn families fg =
 
 trackedClos : Ty -> Maybe Nat
 trackedClos (TClosure c) = Just c
-trackedClos (TMemo a) = trackedClos a
 trackedClos _ = Nothing
 
 mutual
   compoundClosures : Bool -> Ty -> List Nat
   compoundClosures True (TClosure c) = [c]
   compoundClosures False (TClosure _) = []
-  compoundClosures inC (TMemo a) = compoundClosures inC a
+  compoundClosures _ (TMemo a) = compoundClosures True a
   compoundClosures _ (TProd ts) = compoundClosuresList ts
   compoundClosures _ (TArray _ a) = compoundClosures True a
   compoundClosures _ (TLArray _ a) = compoundClosures True a
@@ -208,15 +207,15 @@ partitionDispatches m families = do
         markOp : UOpId -> ST s ()
         markOp u = whenJustST !(lookupST closTbl u) (setBitST opaque)
     forEachST fg.regions (\r => forEachST r.args (\a =>
-      whenJustST (trackedClos a.argTy) (insertST closTbl a.argId)))
-    forEachST fg.nodes (\nd => whenJustST (trackedClos nd.ty) (insertST closTbl nd.nodeId))
+      markComp a.argTy >> whenJustST (trackedClos a.argTy) (insertST closTbl a.argId)))
+    forEachST fg.nodes (\nd =>
+      markComp nd.ty >> whenJustST (trackedClos nd.ty) (insertST closTbl nd.nodeId))
     forEachST fg.nodes (\nd => case nd.instr of
       InstLambda cid lr => do
         gS <- getF nd.nodeId
-        forEachST families (\f => whenST (f.closId == cid) $
-          forEachST f.sites (\site => whenST (site.lamNodeId == nd.nodeId && site.source == fg.fnId) $
-            insertST lamStart site.lifted gS))
-        whenJustST (slotAt cid famArr) (\(fam, _) =>
+        whenJustST (slotAt cid famArr) (\(fam, _) => do
+          forEachST fam.sites (\site => whenST (site.lamNodeId == nd.nodeId && site.source == fg.fnId) $
+            insertST lamStart site.lifted gS)
           whenJustST !(lookupST rgnTbl lr) (\br =>
             forEachST (zip nd.src (drop (length fam.sig.argParams) br.args)) (\(su, ca) =>
               whenJustST !(lookupST closTbl ca.argId) (\_ => addEdge su ca.argId))))
@@ -229,9 +228,7 @@ partitionDispatches m families = do
       InstMemoDelay _ mr => whenJustST !(lookupST rgnTbl mr) (\br =>
         forEachST (zip nd.src br.args) (\(su, ca) =>
           whenJustST !(lookupST closTbl ca.argId) (\_ => addEdge su ca.argId)))
-      InstMemoForce _ => case nd.src of
-        [x] => whenJustST !(lookupST closTbl nd.nodeId) (\_ => addEdge x nd.nodeId)
-        _ => pure ()
+      InstMemoForce _ => whenJustST !(lookupST closTbl nd.nodeId) (setBitST opaque)
       InstWhere => case nd.src of
         [_, t1, t2] => whenJustST !(lookupST closTbl nd.nodeId) (\_ => addEdge t1 nd.nodeId >> addEdge t2 nd.nodeId)
         _ => pure ()

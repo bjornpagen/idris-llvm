@@ -11,8 +11,6 @@ import Data.Vect
 import Linear.ST
 import UOp.DisplayName
 import UOp.Arena
-import UOp.Bits
-import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
 import UOp.Pass.DefuncCollect

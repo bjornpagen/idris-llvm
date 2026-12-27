@@ -35,8 +35,6 @@ import UOp.Pass.Rewrite
 import UOp.Pass.RewritePure
 import UOp.Pass.STTables
 import UOp.Pass.Sweep
-import UOp.Props
-import UOp.Rust
 import UOp.Typed
 import UOp.Types
 
@@ -816,7 +814,7 @@ sweepCaller env i = do
           if param.argMode == Borrow || any (\nd => elem param.argId nd.src) usedNodes then pure True
           else case !(indexedNode scope actual) of
             Nothing => pure (independentValue param.argTy && param.argMode /= Unique)
-            Just nd => pure (independentValue nd.ty && param.argMode /= Unique && instrDroppable nd.instr)) (zip root.args n.src)
+            Just nd => pure (independentValue nd.ty && param.argMode /= Unique && isNodeDroppable nd)) (zip root.args n.src)
         ifST (isNothing (SM.lookup label prior) && safeDrops) (do
           mEdit <- case choice of
             Body _ => spliceAt scope cal n cal.root Nothing
@@ -950,7 +948,6 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
               let MkCompactedMap c carried = compactInlineMap (fromMaybe SM.empty (SM.lookup f.graph.fnId allCons)) fg1
               writeSTRef conOriginsRef (SM.insert f.graph.fnId carried allCons)
               pure (fresh c)) (pure f)) live
-          mFinal <- readSTRef mFinalRef
           mFinal <- readSTRef mFinalRef
           anyEdit <- readSTRef anyEditRef
           statsOut <- map (\a => { memosInlined $= (+ mFinal) } a) (readSTRef env.statsRef)
