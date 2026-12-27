@@ -251,7 +251,7 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
     _ => unsupported
   where
     cmpOpc : AluOp -> Maybe String
-    cmpOpc op = lookup op
+    cmpOpc op = Data.List.lookup op
       [(AluEq, "eq"), (AluNe, "ne"), (AluSLt, "lt"), (AluSLe, "le"),
        (AluULt, "lo"), (AluULe, "ls"), (AluFEq, "eq"), (AluFNe, "neu"),
        (AluFLt, "lt"), (AluFLe, "le")]

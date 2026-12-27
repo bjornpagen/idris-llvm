@@ -226,7 +226,7 @@ paramAt spec idx = case listNth idx spec.params of
 
 public export
 lookupVarM : MetalState -> UOpId -> Either MetalFault String
-lookupVarM st u = maybe (Left (MetalDevice (MissingBinding u))) Right (SM.lookup u st.varMap)
+lookupVarM st u = maybe (Left (MetalDevice (MissingValue u))) Right (SM.lookup u st.varMap)
 
 public export
 isEmitted : MetalState -> UOpId -> Bool
