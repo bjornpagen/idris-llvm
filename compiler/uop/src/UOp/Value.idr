@@ -397,9 +397,11 @@ alu2 (ABTLut4 {wTbl} {wDst}) (VBits _ _ i) (VBits _ _ table) {t = TInt _ s} =
   Modelled (word wDst s (bitShr wTbl Unsigned (rawBits table) (rawBits i `mod` 16 * 4)))
 alu2 _ _ _ = Stuck Unmodelled
 
+public export
 divide : (Width -> Integer -> Integer -> Integer) -> Value (TInt w s) -> Value (TInt w s) -> Result (TInt w s)
 divide f a b@(VBits _ _ d) = if rawBits d == 0 then Stuck DivisionByZero else onWords (\w, _ => f w) a b
 
+public export
 aluDiv : AluDivTyping op t -> Value t -> Value t -> Result t
 aluDiv ADTUDiv a b = divide bitUDiv a b
 aluDiv ADTURem a b = divide bitURem a b

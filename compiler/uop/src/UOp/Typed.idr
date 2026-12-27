@@ -199,7 +199,8 @@ data FieldInits : (0 ph : Phase) -> (0 i : Nat) -> List Ty -> List Ty -> Type wh
   FIVal  : Var ctx t -> FieldInits ph (S i) ctx ts -> FieldInits ph i ctx (t :: ts)
   FIHole : {auto 0 ok : allowedInPhase ph OpHole = True} ->
            {auto 0 fits : LT i 64} ->
-           (t : Ty) -> FieldInits ph (S i) ctx ts -> FieldInits ph i ctx (t :: ts)
+           (t : Ty) -> {auto 0 slotOk : slotElementOk MoveSlot t = True} ->
+           FieldInits ph (S i) ctx ts -> FieldInits ph i ctx (t :: ts)
 
 public export
 holeMaskFrom : FieldInits ph i ctx ts -> Bits64

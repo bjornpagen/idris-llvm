@@ -512,3 +512,80 @@ zeroSlotCoherent (TClosure _) h = absurd h
 zeroSlotCoherent (TMemo _) h = absurd h
 zeroSlotCoherent (THolePtr _) h = absurd h
 zeroSlotCoherent TReuseTok h = absurd h
+
+public export
+0 divByZeroAlwaysStuck :
+  {0 op : AluOp} -> {0 w : Width} -> {0 s : Signedness} ->
+  (dt : AluDivTyping op (TInt w s)) -> (a : Value (TInt w s)) ->
+  (d : BitsWord w) -> rawBits d = 0 ->
+  scalarAlu (ATDiv dt) [a, VBits w s d] = Stuck DivisionByZero
+divByZeroAlwaysStuck ADTUDiv      _ _ eq = rewrite eq in Refl
+divByZeroAlwaysStuck ADTURem      _ _ eq = rewrite eq in Refl
+divByZeroAlwaysStuck ADTEuclidDiv _ _ eq = rewrite eq in Refl
+divByZeroAlwaysStuck ADTEuclidMod _ _ eq = rewrite eq in Refl
+
+public export
+0 fpNonFiniteCastAlwaysStuck :
+  (w : Width) -> (bits : Bits64) -> isFiniteF64Bits bits = False ->
+  (UOp.Value.scalarCast (CTFPToSI {a = TF64} {w}) (VF64 bits) = Stuck NotFinite,
+   UOp.Value.scalarCast (CTFPToUI {a = TF64} {w}) (VF64 bits) = Stuck NotFinite)
+fpNonFiniteCastAlwaysStuck _ _ nf = (rewrite nf in Refl, rewrite nf in Refl)
+
+public export
+0 foldNonFiniteCastNothing :
+  (w : Width) -> (bits : Bits64) -> isFiniteF64Bits bits = False ->
+  (foldCast CastFPToSI (TInt w Signed) (CF64 bits) = Nothing,
+   foldCast CastFPToUI (TInt w Unsigned) (CF64 bits) = Nothing)
+foldNonFiniteCastNothing _ _ nf = (rewrite nf in Refl, rewrite nf in Refl)
+
+0 arithFloatNotManaged : {0 t : Ty} -> IsArithFloat t -> isManagedTy t = False
+arithFloatNotManaged AFF16  = Refl
+arithFloatNotManaged AFBF16 = Refl
+arithFloatNotManaged AFF32  = Refl
+arithFloatNotManaged AFF64  = Refl
+
+0 bitcastNotManaged : {0 a, b : Ty} -> CanBitcast a b -> isManagedTy b = False
+bitcastNotManaged BitcastIntSign   = Refl
+bitcastNotManaged BitcastI64F64    = Refl
+bitcastNotManaged BitcastF64I64    = Refl
+bitcastNotManaged BitcastI32F32    = Refl
+bitcastNotManaged BitcastF32I32    = Refl
+bitcastNotManaged BitcastI16F16    = Refl
+bitcastNotManaged BitcastF16I16    = Refl
+bitcastNotManaged BitcastI16BF16   = Refl
+bitcastNotManaged BitcastBF16I16   = Refl
+bitcastNotManaged BitcastI8F8E4M3  = Refl
+bitcastNotManaged BitcastF8E4M3I8  = Refl
+bitcastNotManaged BitcastI8F8E5M2  = Refl
+bitcastNotManaged BitcastF8E5M2I8  = Refl
+bitcastNotManaged BitcastI8Packed4 = Refl
+bitcastNotManaged BitcastPacked4I8 = Refl
+bitcastNotManaged BitcastCharU32   = Refl
+bitcastNotManaged BitcastFinUInt   = Refl
+
+public export
+0 castManagedResultOnlyBig : {0 cop : CastOp} -> {0 a, b : Ty} ->
+                             CastTyping cop a b -> isManagedTy b = True -> b = TBig
+castManagedResultOnlyBig CTZExt                    h = absurd h
+castManagedResultOnlyBig CTSExt                    h = absurd h
+castManagedResultOnlyBig CTTrunc                   h = absurd h
+castManagedResultOnlyBig (CTSIToFP {flt})          h = absurd (trans (sym (arithFloatNotManaged flt)) h)
+castManagedResultOnlyBig (CTUIToFP {flt})          h = absurd (trans (sym (arithFloatNotManaged flt)) h)
+castManagedResultOnlyBig CTFPToSI                  h = absurd h
+castManagedResultOnlyBig CTFPToUI                  h = absurd h
+castManagedResultOnlyBig (CTBitcast bc)            h = absurd (trans (sym (bitcastNotManaged bc)) h)
+castManagedResultOnlyBig CTUIntFin                 h = absurd h
+castManagedResultOnlyBig CTNumWiden                _ = Refl
+castManagedResultOnlyBig CTFinWiden                _ = Refl
+castManagedResultOnlyBig (CTNumWidenFloat {fltB})  h = absurd (trans (sym (arithFloatNotManaged fltB)) h)
+castManagedResultOnlyBig CTIntChar                 h = absurd h
+castManagedResultOnlyBig CTNumNarrow               h = absurd h
+castManagedResultOnlyBig (CTNumNarrowFloat {fltB}) h = absurd (trans (sym (arithFloatNotManaged fltB)) h)
+
+public export
+0 combineBoolReduceExact :
+  {0 ac : AcOp} -> ReduceTyping ac TBool -> (a, b : Value TBool) ->
+  (v : Value TBool ** combine ac a b = Exact v)
+combineBoolReduceExact ReduceAnd (VBool x) (VBool y) = (VBool (x && y) ** Refl)
+combineBoolReduceExact ReduceOr  (VBool x) (VBool y) = (VBool (x || y) ** Refl)
+combineBoolReduceExact ReduceXor (VBool x) (VBool y) = (VBool (x /= y) ** Refl)
