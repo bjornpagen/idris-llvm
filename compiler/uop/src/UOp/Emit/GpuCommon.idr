@@ -95,7 +95,7 @@ tySupportsWarpSimdCombine BackendMetal TF32         = True
 tySupportsWarpSimdCombine BackendMetal TF16         = True
 tySupportsWarpSimdCombine BackendMetal (TInt w _)   = w /= W64
 tySupportsWarpSimdCombine BackendPTX   (TInt w _)   = w == W32 || w == W64
-tySupportsWarpSimdCombine BackendPTX   t            = isArithFloat t
+tySupportsWarpSimdCombine BackendPTX   t            = isArithFloatTy t
 tySupportsWarpSimdCombine _            _            = False
 
 -- 3. Closed Plan Requests, Failure Obligations, Matrix Engines & Sealed Contraction
@@ -275,10 +275,12 @@ matrixEngine (ProfMetal tier) s fmt kind rhs = do
   guard (not (s.stageLhsSmem || s.stageRhsSmem) && s.threadsY == 1)
   case s.tileKind of
     TileSimdgroupMma => Just (AppleMatrix kind rhs)
-    TileMetal4Coop => case (tier, kind, rhs) of
-      (MetalFamily _, CkDenseSingle, RhsStrided tr ldB) =>
-        guard (fmt == FmtF32 || fmt == FmtF16 || fmt == FmtBf16Native) $> Metal4CoopMatrix tr ldB
-      _ => Nothing
+    TileMetal4Coop => case tier of
+      MetalM2 => Nothing
+      MetalFamily _ => case (kind, rhs) of
+        (CkDenseSingle, RhsStrided tr ldB) =>
+          guard (fmt == FmtF32 || fmt == FmtF16 || fmt == FmtBf16Native) $> Metal4CoopMatrix tr ldB
+        _ => Nothing
     _ => Nothing
 matrixEngine (ProfPtx PtxSm86) s fmt CkDenseSingle (RhsStrided tr ldB) = case s.tileKind of
   TileAmpereMma => (`AmpereMatrix` ldB) <$> packWarpMma (gpuLimits (ProfPtx PtxSm86)) s fmt tr
@@ -1399,7 +1401,7 @@ scheduleMma p ig kernel sched = do
     Metal4CoopMatrix _ ldB => do
       let i32Cap : Integer = 2147483647
           prodOk = \a, b => a * b <= i32Cap
-      when (any (> i32Cap) [m,n,k,ldA,cast ldB,ldC]
+      when (any (> i32Cap) (the (List Integer) [m,n,k,ldA,cast ldB,ldC])
             || not (prodOk m ldA && prodOk k (cast ldB) && prodOk n (cast ldB) && prodOk m ldC))
            (refuse CoopPitches)
     AmpereMatrix pk ldB => do
@@ -1722,12 +1724,12 @@ artifactArithmetic a = requiredArithmetic (artifactSpec a)
 export
 authorizeLaunch : {0 spec : GpuKernelSpec p} -> (ready : BoundLaunch p spec) ->
                   Either DeviceFault (Subset (GpuArtifact p) (\a => artifactLaunch a ~=~ ready))
-authorizeLaunch ready@(MkBoundLaunch s _ _ _ _ _) =
+authorizeLaunch (MkBoundLaunch s args grid bill proj adm) =
   let law = requiredArithmetic s
       grant = plannedGrant s in
   case decideBool (combineRights grant law == grant) of
     IsFalse _ => Left (ArithmeticDenied law grant)
-    IsTrue ok => Right (Element (Authorized ready ok) Refl)
+    IsTrue ok => Right (Element (Authorized (MkBoundLaunch s args grid bill proj adm) ok) Refl)
 
 export
 emitKernelBatch : (DeviceFault -> e) -> (GpuArtifact p -> Either e a) -> (ks : List (GpuArtifact p)) ->
@@ -1742,7 +1744,7 @@ emitKernelBatch fault emit = go SS.empty []
       when (SS.contains name seen) (Left (fault (DuplicateKernel name)))
       res <- emit k
       vs <- go (SS.insert name seen) (res :: acc) ks
-      Right (rewrite plusSuccRightSucc n (length ks) in vs)
+      Right (rewrite sym (plusSuccRightSucc n (length ks)) in vs)
 
 ||| Submission also requires the post-compile facts for this bound bill.
 export
@@ -1753,14 +1755,16 @@ data ClearedLaunch : (p : GpuProfileId) -> GpuArtifact p -> Type where
 export
 clearBoundLaunch : {p : GpuProfileId} -> (a : GpuArtifact p) -> (facts : PostCompileFacts) ->
                    Either PlanFailure (ClearedLaunch p a)
-clearBoundLaunch {p} a facts =
-  let MkBoundLaunch _ _ _ _ _ adm = artifactLaunch a
-  in MkClearedLaunch a facts <$> checkLegal (clearForLaunch p adm facts)
+clearBoundLaunch {p} (Authorized (MkBoundLaunch s args grid bill proj adm) ok) facts =
+  MkClearedLaunch (Authorized (MkBoundLaunch s args grid bill proj adm) ok) facts
+    <$> checkLegal (clearForLaunch p adm facts)
 
 -- 9. Pure IEEE-754 Literal Codecs & On-Demand Pure Recipe Materialization
 
 hexChar : Integer -> Char
-hexChar n = maybe 'F' id (strIndex' "0123456789ABCDEF" (cast n))
+hexChar n = if n >= 0 && n < 10 then chr (ord '0' + cast n)
+            else if n >= 10 && n < 16 then chr (ord 'A' + cast (n - 10))
+            else 'F'
 
 public export
 hexPad : (digits : Nat) -> Integer -> String
