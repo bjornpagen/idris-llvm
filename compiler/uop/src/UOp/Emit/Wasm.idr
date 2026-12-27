@@ -180,13 +180,6 @@ checkNode fn n = checkInstr *> checkNodeTy fn n.ty
 shapeRef : Nat -> String
 shapeRef sid = "@__idris_shape_" ++ show sid
 
-eqWireShape : WireShape -> WireShape -> Bool
-eqWireShape (Primitive a) (Primitive b) = wireTag a == wireTag b
-eqWireShape (Named a)     (Named b)     = a == b
-eqWireShape (Sequence a)  (Sequence b)  = eqWireShape a b
-eqWireShape (Optional a)  (Optional b)  = eqWireShape a b
-eqWireShape _             _             = False
-
 indexDefs : List WireDef -> Either CompileError (SortedMap String WireDef)
 indexDefs = go SM.empty
   where
