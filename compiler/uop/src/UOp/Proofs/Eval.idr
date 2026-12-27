@@ -379,7 +379,7 @@ boolAndRightCong False _ _ _  = Refl
 uniqueAddrsOkFromSpecs [] [] [] _ _ _ _ = Refl
 uniqueAddrsOkFromSpecs [] [] (_ :: _) _ _ _ _ = Refl
 uniqueAddrsOkFromSpecs (p1 :: ps1) (p2 :: ps2) [] _ _ _ _ = Refl
-uniqueAddrsOkFromSpecs (MkBlockArg _ _ m1 :: ps1) (MkBlockArg _ _ m2 :: ps2) (v :: vs) h sa ss eq =
+uniqueAddrsOkFromSpecs (MkBlockArg i1 t1 m1 :: ps1) (MkBlockArg i2 t2 m2 :: ps2) (v :: vs) h sa ss eq =
   let (hd, tl) = consInj eq
       0 modeEq : Equal m2 m1
       modeEq = cong Builtin.snd hd
@@ -1762,6 +1762,9 @@ directCallerFromStepPair rel =
     (\oracle, okO, args, h, entry, k => (k ** stepRelTraceFwd (rel oracle okO args h entry k)))
     (\oracle, okO, args, h, entry, k => (k ** stepRelTraceBwd (rel oracle okO args h entry k)))
 
+0 outFaultHeapInj : {0 h1, h2 : Heap} -> OutFault FaultOutOfFuel h1 = OutFault FaultOutOfFuel h2 -> h1 = h2
+outFaultHeapInj Refl = Refl
+
 export
 0 directCallerFromShiftedStep :
   {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
@@ -1789,7 +1792,7 @@ directCallerFromShiftedStep atZero shifted =
     (\oracle, okO, args, h, entry, k2, fin2 =>
       let (f1 ** obs) = stepRelBwd (shifted oracle okO args h entry k2) fin2 in (S k2 ** f1 ** obs))
     (\oracle, okO, args, h, entry, k1 => case k1 of
-      Z   => let (_ ** (eqZ, prefZ)) = atZero oracle okO args h entry in (Z ** rewrite eqZ in prefZ)
+      Z   => let (_ ** (eqZ, prefZ)) = atZero oracle okO args h entry in (Z ** rewrite outFaultHeapInj eqZ in prefZ)
       S j => (j ** stepRelTraceFwd (shifted oracle okO args h entry j)))
     (\oracle, okO, args, h, entry, k2 => (S k2 ** stepRelTraceBwd (shifted oracle okO args h entry k2)))
 
