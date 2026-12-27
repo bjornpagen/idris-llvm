@@ -8,7 +8,6 @@
 module UOp.Pass.Defunc
 
 import Data.List
-import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -49,7 +48,7 @@ defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) p
   _ | False = do
     (graph, stats) <- runST (\s => do
       Right (m, families, needed, calls) <- collectPlan {s} source.input | Left err => pure (Left err)
-      ifST (isNil families) (pure (Right (m, MkDefuncStats 0 0 0 0))) $ do
+      ifST (isNil families) (ifST (isNil m.closures) (pure (Right (m, MkDefuncStats 0 0 0 0))) (pure (Left ErrResidualClosures))) $ do
         let sites = concatMap (\f => map (f,) f.sites) families
             layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
         table <- newSTTable (length families)

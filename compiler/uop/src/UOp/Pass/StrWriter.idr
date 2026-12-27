@@ -9,7 +9,6 @@ import Data.Maybe
 import Data.SortedSet
 import Linear.ST
 import UOp.Arena
-import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
@@ -20,7 +19,6 @@ import UOp.Pass.InlineUtil
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Pass.STTables
-import UOp.Pass.Zone
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types

@@ -214,7 +214,7 @@ baseOrigin f = baseOriginOf f.fnId (maybe 0 (length . (.args)) (fastRootRegion f
 data ConsumerSlot : (0 rows : ConstructorRows) -> Type where
   PlainSlot    : BlockArg -> ConsumerSlot rows
   ObservedSlot : (a : BlockArg) -> (sid : Nat) -> OpenMode a.argMode ->
-                 (0 _ : a.argTy = TSum sid) -> List (UOpNode, Nat) -> ConsumerSlot rows
+                 (0 _ : a.argTy = TSum sid) -> ConsumerSlot rows
 
 isActiveSlot : ConsumerSlot rows -> Bool
 isActiveSlot (PlainSlot _) = False
@@ -259,20 +259,19 @@ consumerST f = do
       inv k (MkBlockArg aid (TSum sid) am) = do
         om <- openMode am
         True <- pure (all (\sc => listNth k sc.src == Just aid && count (== aid) sc.src == 1) selfs) | False => Nothing
-        (True, fwds) <- foldlM (\(seen, fs), n => if not (elem aid n.src) then pure (seen, fs) else case n.instr of
-          InstTag => pure (True, fs)
-          InstField s _ _ => if s == sid then pure (True, fs) else Nothing
-          _ => if isCallNode n && count (== aid) n.src == 1
-                 then map (\pos => (True, (n, pos) :: fs)) (findStmtIdx aid n.src) else Nothing) (False, []) other
-          | _ => Nothing
-        pure (ObservedSlot (MkBlockArg aid (TSum sid) am) sid om Refl fwds)
+        True <- foldlM (\seen, n => if not (elem aid n.src) then pure seen else case n.instr of
+          InstTag => pure True
+          InstField s _ _ => if s == sid then pure True else Nothing
+          _ => Nothing) False other
+          | False => Nothing
+        pure (ObservedSlot (MkBlockArg aid (TSum sid) am) sid om Refl)
       inv _ _ = Nothing
       slots = map (\(k, a) => fromMaybe (PlainSlot a) (inv k a)) (zip [0 .. length root.args] root.args)
   pure (if any isActiveSlot slots then Just (f, slots) else Nothing)
 
 argument : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> String -> CallScope s ->
            SM.SortedMap UOpId OrigConId -> UOpNode -> ((ConsumerSlot rows, (FormalPath, List OrigConId)), UOpId) -> ST s (ParamArg rows env)
-argument st callerNm scope callerCons site ((ObservedSlot a sid om eq [], (_, ancSites)), u) = do
+argument st callerNm scope callerCons site ((ObservedSlot a sid om eq, (_, ancSites)), u) = do
   let pass = PassArg a u
   -- Require `n.home == site.home` so outer constructors are never opened inside loops (Bug #9d).
   Just n <- lookupST scope.nodes u | Nothing => pure pass
@@ -287,7 +286,7 @@ argument st callerNm scope callerCons site ((ObservedSlot a sid om eq [], (_, an
       if admitConOpening origSite ancSites
         then pure (OpenArg a sid origSite om pay eq)
         else pure pass
-argument _ _ _ _ _ ((s, _), u) = pure (PassArg (case s of PlainSlot a => a; ObservedSlot a _ _ _ _ => a) u)
+argument _ _ _ _ _ ((s, _), u) = pure (PassArg (case s of PlainSlot a => a; ObservedSlot a _ _ _ => a) u)
 
 hasUniqueRgn : FnGraph -> Bool
 hasUniqueRgn f = any (\r => any (\a => a.argMode == Unique) r.args) f.regions

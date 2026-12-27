@@ -12,14 +12,12 @@ import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
-import UOp.Module
 import UOp.Op
 import UOp.Pass
 import UOp.Pass.DefuncGraph
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
 import UOp.Switch
-import UOp.TargetProofs
 import UOp.Types
 import UOp.Typed
 
@@ -149,22 +147,11 @@ project g d _ def rs = do
         Right ({ nodes $= map move . filter (\n => n.nodeId /= d.term),
                  regions $= map adopt . filter (\b => b.rgnId /= r) } g)
 
-rebind : (f : FnGraph) -> FnGraph ->
-         Either VerifyError (Subset FnGraph (\g => graphSignature g = graphSignature f))
-rebind f g = install f.rootArgs g.rootArgs Refl Refl
-  where
-    install : (xs, ys : Maybe (List BlockArg)) ->
-              (0 before : f.rootArgs = xs) -> (0 after : g.rootArgs = ys) ->
-              Either VerifyError (Subset FnGraph (\h => graphSignature h = graphSignature f))
-    install (Just xs) (Just ys) before after = case argumentAgreement ys xs of
-      ENo _ => Left (ErrInFunction f.fnName (ErrBadRootRegion g.root))
-      EYes same =>
-        let 0 sides : Maybe (List BlockArg) -> List (Ty, OwnershipMode)
-            sides = \args => maybe [] (map argSpec) args
-        in Right (Element (MkFnGraph f.fnId f.fnName f.retTy g.root g.nodes g.regions)
-            (cong (\ps => MkFnSig f.fnId ps f.retTy)
-                  (trans (cong sides after) (trans same (sym (cong sides before))))))
-    install _ _ _ _ = Left (ErrInFunction f.fnName (ErrMissingRegion g.root))
+rebind : (f : FnGraph) -> (g : FnGraph) ->
+         Either VerifyError (Subset FnGraph (\h => graphSignature h = graphSignature f))
+rebind f g = case sameSignatureDec g f of
+  Yes eq => Right (Element g eq)
+  No _   => Left (ErrInFunction f.fnName (ErrBadRootRegion g.root))
 
 export
 optimizeTransitions : (0 src : SourceGraph hw imports) -> {0 v : VerifiedModule PhPostDefunc imports} ->

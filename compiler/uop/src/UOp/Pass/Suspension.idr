@@ -15,7 +15,6 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
-import UOp.Pass.OptNotes
 import UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.STTables
