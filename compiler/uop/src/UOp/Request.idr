@@ -4,8 +4,10 @@
 ||| supplies a source graph. No bytes from disk become an instruction.
 module UOp.Request
 
+import Control.Monad.Identity
 import Data.List
 import Data.List1
+import Data.Nat
 import Data.String
 import Front
 import Front.Builder
@@ -227,16 +229,86 @@ public export
 requestBytes : (hw : HwTarget) -> SourceGraph hw imports -> List Bits8
 requestBytes hw src = encodeRequestHeader hw src ++ encodeListElems encodeFnBody src.input.mod.fns
 
-||| Stream the canonical `UIRQ 22` request chunk by chunk without materializing
-||| a single whole-module byte list.
+public export
+foldFnChunksM : Monad m => (acc -> List Bits8 -> m acc) -> acc -> List FnGraph -> m acc
+foldFnChunksM _    acc []         = pure acc
+foldFnChunksM step acc (fg :: fs) =
+  step acc (encodeFnBody fg) >>= \acc' => foldFnChunksM step acc' fs
+
+||| Single canonical streaming fold over the checked `UIRQ 22` request:
+||| emits the framed header chunk followed by each encoded `FnGraph` body in
+||| exact module order. Consumed by `Delivery` (`Save` / `Revalidate`) and
+||| `GpuPlan` with bounded live scratch buffers (zero whole-request copy).
+public export
+foldRequestChunksM : Monad m => (acc -> List Bits8 -> m acc) -> acc ->
+                     (hw : HwTarget) -> SourceGraph hw imports -> m acc
+foldRequestChunksM step init hw src =
+  step init (encodeRequestHeader hw src) >>= \a0 => foldFnChunksM step a0 src.input.mod.fns
+
+||| Pure specialization of `foldRequestChunksM` under `Identity` (exact same
+||| single traversal, zero duplicated ordering or encoding logic).
+public export
+foldRequestChunks : (acc -> List Bits8 -> acc) -> acc ->
+                    (hw : HwTarget) -> SourceGraph hw imports -> acc
+foldRequestChunks step init hw src =
+  runIdentity (foldRequestChunksM {m = Identity} (\a, bs => Id (step a bs)) init hw src)
+
+||| Stream the canonical `UIRQ 22` request chunk by chunk via `foldRequestChunksM`.
 export
 feedRequestChunks : Monad f => (List Bits8 -> f ()) -> (hw : HwTarget) -> SourceGraph hw imports -> f ()
-feedRequestChunks emit hw src = emit (encodeRequestHeader hw src) >> traverse_ (emit . encodeFnBody) src.input.mod.fns
+feedRequestChunks emit = foldRequestChunksM (\(), chunk => emit chunk) ()
 
+||| Exact byte length computed via the single `foldRequestChunks` traversal
+||| (zero whole-request byte-list materialization).
 export
 requestByteLength : (hw : HwTarget) -> SourceGraph hw imports -> Nat
-requestByteLength hw src =
-  length (encodeRequestHeader hw src) + foldl (\acc, fg => acc + length (encodeFnBody fg)) 0 src.input.mod.fns
+requestByteLength = foldRequestChunks (\acc, chunk => acc + length chunk) 0
+
+0 lengthAppend : (xs, ys : List a) -> length (xs ++ ys) = length xs + length ys
+lengthAppend [] _ = Refl
+lengthAppend (_ :: xs) ys = cong S (lengthAppend xs ys)
+
+0 foldFnConcat : (pref : List Bits8) -> (fns : List FnGraph) ->
+                 runIdentity (foldFnChunksM {m = Identity} (\a, bs => Id (a ++ bs)) pref fns) =
+                 pref ++ encodeListElems encodeFnBody fns
+foldFnConcat pref [] = sym (appendNilRightNeutral pref)
+foldFnConcat pref (fg :: fs) =
+  trans (foldFnConcat (pref ++ encodeFnBody fg) fs)
+        (sym (appendAssociative pref (encodeFnBody fg) (encodeListElems encodeFnBody fs)))
+
+export
+0 foldRequestConcat : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
+                      foldRequestChunks (++) [] hw src = requestBytes hw src
+foldRequestConcat hw src = foldFnConcat (encodeRequestHeader hw src) src.input.mod.fns
+
+export
+0 foldRequestCanonical : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
+                         CanonicalCapture hw src ->
+                         foldRequestChunks (++) [] hw src = claim hw src ++ encodeModule src.input.mod
+foldRequestCanonical hw src (eq, _) = trans (foldRequestConcat hw src) eq
+
+0 foldFnLength : (n : Nat) -> (fns : List FnGraph) ->
+                 runIdentity (foldFnChunksM {m = Identity} (\a, bs => Id (a + length bs)) n fns) =
+                 n + length (encodeListElems encodeFnBody fns)
+foldFnLength n [] = sym (plusZeroRightNeutral n)
+foldFnLength n (fg :: fs) =
+  trans (foldFnLength (n + length (encodeFnBody fg)) fs)
+        (trans (sym (plusAssociative n (length (encodeFnBody fg)) (length (encodeListElems encodeFnBody fs))))
+               (cong (n +) (sym (lengthAppend (encodeFnBody fg) (encodeListElems encodeFnBody fs)))))
+
+export
+0 requestByteLengthExact : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
+                           requestByteLength hw src = length (requestBytes hw src)
+requestByteLengthExact hw src =
+  trans (foldFnLength (length (encodeRequestHeader hw src)) src.input.mod.fns)
+        (sym (lengthAppend (encodeRequestHeader hw src) (encodeListElems encodeFnBody src.input.mod.fns)))
+
+export
+0 requestByteLengthCanonical : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
+                               CanonicalCapture hw src ->
+                               requestByteLength hw src = length (claim hw src ++ encodeModule src.input.mod)
+requestByteLengthCanonical hw src (eq, _) =
+  trans (requestByteLengthExact hw src) (cong length eq)
 
 ||| Inspection-only view of a decoded `UIRQ 22` envelope (grants NO authority).
 public export
