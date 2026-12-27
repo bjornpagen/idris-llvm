@@ -32,28 +32,23 @@ data PtxRegClass = RC_Pred | RC_S32 | RC_S64 | RC_F32 | RC_F64 | RC_B32 | RC_B16
 
 public export
 Eq PtxRegClass where
-  a == b = tag a == tag b
-    where
-      tag : PtxRegClass -> Nat
-      tag RC_Pred = 0; tag RC_S32 = 1; tag RC_S64 = 2; tag RC_F32 = 3
-      tag RC_F64 = 4; tag RC_B32 = 5; tag RC_B16 = 6
+  a == b = tag a == tag b where
+    tag : PtxRegClass -> Nat
+    tag RC_Pred = 0; tag RC_S32 = 1; tag RC_S64 = 2; tag RC_F32 = 3
+    tag RC_F64 = 4; tag RC_B32 = 5; tag RC_B16 = 6
 
 public export
 data PtxFloatTy = PF16 | PBF16 | PF32 | PF64
 
 public export
 Eq PtxFloatTy where
-  a == b = tag a == tag b
-    where
-      tag : PtxFloatTy -> Nat
-      tag PF16 = 0; tag PBF16 = 1; tag PF32 = 2; tag PF64 = 3
+  a == b = tag a == tag b where
+    tag : PtxFloatTy -> Nat
+    tag PF16 = 0; tag PBF16 = 1; tag PF32 = 2; tag PF64 = 3
 
 public export
 Show PtxFloatTy where
-  show PF16  = "f16"
-  show PBF16 = "bf16"
-  show PF32  = "f32"
-  show PF64  = "f64"
+  show PF16 = "f16"; show PBF16 = "bf16"; show PF32 = "f32"; show PF64 = "f64"
 
 public export
 data PtxScalarTy
@@ -296,10 +291,6 @@ record PtxRegBank where
   nPred, nS32, nS64, nF32, nF64, nB32, nB16 : Nat
 
 public export
-emptyRegBank : PtxRegBank
-emptyRegBank = MkPtxRegBank 0 0 0 0 0 0 0
-
-public export
 allocReg : PtxRegClass -> PtxRegBank -> (String, PtxRegBank)
 allocReg RC_Pred b = ("%p"  ++ show b.nPred, { nPred := S b.nPred } b)
 allocReg RC_S32  b = ("%r"  ++ show b.nS32,  { nS32  := S b.nS32  } b)
@@ -367,18 +358,15 @@ data PtxParamRole = RoleInputBuffer | RoleOutputBuffer | RoleImplicitOut | RoleS
 
 public export
 Eq PtxParamRole where
-  a == b = tag a == tag b
-    where
-      tag : PtxParamRole -> Nat
-      tag RoleInputBuffer = 0; tag RoleOutputBuffer = 1
-      tag RoleImplicitOut = 2; tag RoleScalarArg = 3
+  a == b = tag a == tag b where
+    tag : PtxParamRole -> Nat
+    tag RoleInputBuffer = 0; tag RoleOutputBuffer = 1
+    tag RoleImplicitOut = 2; tag RoleScalarArg = 3
 
 public export
 Show PtxParamRole where
-  show RoleInputBuffer  = "input_buffer"
-  show RoleOutputBuffer = "output_buffer"
-  show RoleImplicitOut  = "implicit_output_buffer"
-  show RoleScalarArg    = "scalar_arg"
+  show RoleInputBuffer = "input_buffer"; show RoleOutputBuffer = "output_buffer"
+  show RoleImplicitOut = "implicit_output_buffer"; show RoleScalarArg = "scalar_arg"
 
 public export
 record PtxParamBinding where
@@ -394,10 +382,6 @@ public export
 (.ptxParamTy) b = if b.role == RoleScalarArg then ptxScalarMemTy b.elemDtype else ".u64"
 
 public export
-(.scalarBytes) : PtxParamBinding -> Nat
-(.scalarBytes) b = ptxScalarBytes b.elemDtype
-
-public export
 Eq PtxParamBinding where
   a == b = a.slot == b.slot && a.name == b.name && a.role == b.role
         && a.elemDtype == b.elemDtype && a.alignBytes == b.alignBytes
@@ -407,7 +391,7 @@ Show PtxParamBinding where
   show b = "param[" ++ show b.slot ++ "] " ++ b.name
         ++ " role=" ++ show b.role ++ " ptx=" ++ b.ptxParamTy
         ++ " dtype=" ++ show b.elemDtype
-        ++ " width=" ++ show b.scalarBytes ++ "B align=" ++ show b.alignBytes ++ "B"
+        ++ " width=" ++ show (ptxScalarBytes b.elemDtype) ++ "B align=" ++ show b.alignBytes ++ "B"
 
 public export
 data SharedObject = LocalBuffer UOpId | WarpSums | LeftStages | RightStages | MbarMma | TmemSlot
@@ -551,7 +535,7 @@ record PtxBody (0 p : GpuProfileId) (0 a : GpuArtifact p) where
 
 public export
 initPtxState : PtxState
-initPtxState = MkPtxState emptyRegBank 0 [] "" SM.empty SS.empty []
+initPtxState = MkPtxState (MkPtxRegBank 0 0 0 0 0 0 0) 0 [] "" SM.empty SS.empty []
 
 public export
 insn : String -> PtxState -> PtxState

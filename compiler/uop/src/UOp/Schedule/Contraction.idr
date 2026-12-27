@@ -15,6 +15,8 @@ import Core.Directory
 import Core.Name
 import Core.Name.Namespace
 import Front
+import Front.Diag
+import Idris.Error
 import Idris.ModTree
 import Idris.Package.Types
 import Idris.REPL.Opts
@@ -31,7 +33,6 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Pipeline
-import UOp.Pass.Rangeify
 import UOp.Schedule.Apply
 import UOp.Schedule.Legality
 import UOp.Schedule.Search
@@ -782,6 +783,10 @@ AuthorizedKernel ord spec =
                src.intent.artifact = EmitKernel (constructKernel spec) ord),
               Permission src))
 
+coreErrMsg : Error -> String
+coreErrMsg err =
+  maybe "checker error" (\fc => "checker error at " ++ show fc) (getErrorLoc err)
+
 ||| Sole A8 caller of `UOp.Emit.Delivery.authorizeOutput`. Refuses `RequestOnly`
 ||| deliveries so every kernel passed to `verifySource` carries an output `Permission`.
 export
@@ -791,10 +796,10 @@ authorizeAdmittedKernel :
   {0 world : _} ->
   String -> AdmittedKernel ord spec intent world ->
   Build (Either String (AuthorizedKernel ord spec))
-authorizeAdmittedKernel ord requestPath (Element src (bound, _)) = do
+authorizeAdmittedKernel ord requestPath (Element src prf) = do
   Just permit <- authorizeOutput (kernelHardware ord) requestPath src
     | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
-  pure (Right (Element src (bound, permit)))
+  pure (Right (Element src (fst prf, permit)))
 
 export
 authorizeAdmittedKernelIO :
@@ -826,9 +831,9 @@ deriveAndAuthorizeKernel :
      (ConstructedKernel spec, AuthorizedKernel ord spec)))
 deriveAndAuthorizeKernel world env owner mkIntent requestPath =
   coreRun (deriveAndAdmitKernelWithEnv world env owner mkIntent requestPath)
-    (\err => pure (Left (show err)))
+    (pure . Left . coreErrMsg)
     (\case
-      Left err => pure (Left (show err))
+      Left err => pure (Left (formatFrontErr err))
       Right (ord ** spec ** _ ** (ck ** admitted)) => do
         Right authorized <- authorizeAdmittedKernelIO ord requestPath admitted | Left err => pure (Left err)
         pure (Right (ord ** spec ** (ck, authorized))))
@@ -850,9 +855,9 @@ deriveAndAuthorizeExactKernel :
   IO (Either String (AuthorizedKernel ord spec))
 deriveAndAuthorizeExactKernel world owner ord spec intent intentEq requestPath =
   coreRun (deriveAndAdmitExactKernel world owner ord spec intent intentEq requestPath)
-    (\err => pure (Left (show err)))
+    (pure . Left . coreErrMsg)
     (\case
-      Left err => pure (Left (show err))
+      Left err => pure (Left (formatFrontErr err))
       Right admitted => authorizeAdmittedKernelIO ord requestPath admitted)
 
 public export
@@ -877,29 +882,28 @@ loadCheckedDecl sourcePath modName declName = do
   c <- newRef Ctxt !initDefs
   s <- newRef Syn initSyntax
   o <- newRef ROpts (defaultOpts ErrorLvl)
-  whenJust !(coreLift (getEnv "IDRIS2_PREFIX")) $ \pfx =>
-    when (pfx /= "") (setPrefix pfx >> pkgGlobalDirectory >>= addPackageSearchPath)
-  whenJust !(coreLift (getEnv "IDRIS2_PACKAGE_PATH")) $ \raw =>
-    traverse_ (\p => when (p /= "") (addPackageSearchPath p)) (forget (Data.String.split (== ':') raw))
-  let addPkgIfPresent : String -> Core ()
-      addPkgIfPresent pkg = whenJust (head' !(findPkgDirs pkg anyBounds)) addPackageDir
-  traverse_ addPkgIfPresent
-    [ "prelude", "base", "contrib", "typecomb", "idris-linear", "idris-array"
-    , "idris-hash", "idris-concurrency", "idris-llvm-checker", "idris-llvm-pipeline"
-    , "idris-llvm-uop", "idris-llvm-emit", "idris-llvm-device", "idris-array-device"
-    ]
-  Right bytes <- coreLift (sourceFromFile sourcePath)
-    | Left err => pure (Left ("cannot read kernel source " ++ sourcePath ++ ": " ++ show err))
-  parts <- traverse intern (forget (Data.String.split (== '.') modName))
-  let origin = nsAsModuleIdent (nsOf parts)
-  checked <- checkSource Nothing origin sourcePath bytes
-  world <- checked.reload
-  decls <- moduleDeclarations world origin
-  let matches = filter (\(_ ** owner) => nameRoot (declarationDef owner).fullname == declName) decls
-  pure $ case matches of
-    []    => Left ("declaration not found: " ++ modName ++ "." ++ declName)
-    [one] => Right (world ** one)
-    _     => Left ("ambiguous declaration: " ++ modName ++ "." ++ declName)
+  catch
+    (do whenJust !(coreLift (getEnv "IDRIS2_PREFIX")) $ \pfx =>
+          when (pfx /= "") (setPrefix pfx >> pkgGlobalDirectory >>= addPackageSearchPath)
+        whenJust !(coreLift (getEnv "IDRIS2_PACKAGE_PATH")) $ \raw =>
+          traverse_ (\p => when (p /= "") (addPackageSearchPath p)) (forget (Data.String.split (== ':') raw))
+        traverse_ (\pkg => whenJust (head' !(findPkgDirs pkg anyBounds)) addPackageDir)
+          [ "prelude", "base", "contrib", "typecomb", "idris-linear", "idris-array"
+          , "idris-hash", "idris-concurrency", "idris-llvm-checker", "idris-llvm-pipeline"
+          , "idris-llvm-uop", "idris-llvm-emit", "idris-llvm-device", "idris-array-device"
+          ]
+        Right bytes <- coreLift (sourceFromFile sourcePath)
+          | Left err => pure (Left ("cannot read kernel source " ++ sourcePath ++ ": " ++ show err))
+        parts <- traverse intern (forget (Data.String.split (== '.') modName))
+        let origin = nsAsModuleIdent (nsOf parts)
+        checked <- checkSource Nothing origin sourcePath bytes
+        world <- checked.reload
+        decls <- moduleDeclarations world origin
+        pure $ case filter (\(_ ** owner) => nameRoot (declarationDef owner).fullname == declName) decls of
+          []    => Left ("declaration not found: " ++ modName ++ "." ++ declName)
+          [one] => Right (world ** one)
+          _     => Left ("ambiguous declaration: " ++ modName ++ "." ++ declName))
+    (\err => Left <$> errorText err)
 
 ||| Derive and admit a kernel declaration from source ONCE per `CheckedWorld`
 ||| WITHOUT invoking `Delivery.authorizeOutput` or writing any request file.
@@ -918,12 +922,12 @@ deriveAdmittedSourceFile sourcePath modName declName delivery =
     (do Right (world ** (_ ** owner)) <- loadCheckedDecl sourcePath modName declName
           | Left err => pure (Left err)
         Right env <- resolveKernelEnv world sourcePath
-          | Left err => pure (Left (show err))
+          | Left err => pure (Left (formatFrontErr err))
         Right (ord ** spec ** intent ** (ck ** admitted)) <-
           deriveAndAdmitKernelWithEnv world env owner (kernelIntent delivery) sourcePath
-          | Left err => pure (Left (show err))
+          | Left err => pure (Left (formatFrontErr err))
         pure (Right (world ** ord ** spec ** intent ** (ck, admitted))))
-    (\err => pure (Left (show err)))
+    (pure . Left . coreErrMsg)
     pure
 
 ||| Check a kernel source file once, resolve `KernelEnv world` once per world,
@@ -957,7 +961,7 @@ checkKernelSourceExact :
 checkKernelSourceExact sourcePath modName declName delivery requestPath ord spec = do
   Right (world ** (_ ** owner)) <- coreRun
     (loadCheckedDecl sourcePath modName declName)
-    (\err => pure (Left (show err)))
+    (pure . Left . coreErrMsg)
     pure
     | Left err => pure (Left err)
   let Element intent intentEq = kernelIntent delivery ord spec

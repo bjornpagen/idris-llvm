@@ -29,14 +29,11 @@ data ParamAccess = ParamReadOnly | ParamReadWrite
 
 public export
 Eq ParamAccess where
-  ParamReadOnly  == ParamReadOnly  = True
-  ParamReadWrite == ParamReadWrite = True
-  _              == _              = False
+  ParamReadOnly == ParamReadOnly = True; ParamReadWrite == ParamReadWrite = True; _ == _ = False
 
 public export
 Show ParamAccess where
-  show ParamReadOnly  = "read_only"
-  show ParamReadWrite = "read_write"
+  show ParamReadOnly = "read_only"; show ParamReadWrite = "read_write"
 
 public export
 record KernelParam where
@@ -51,16 +48,12 @@ isOutputParam : KernelParam -> Bool
 isOutputParam p = p.access == ParamReadWrite
 
 public export
-isArrayTy : Ty -> Bool
-isArrayTy (TArray _ _)  = True
-isArrayTy (TLArray _ _) = True
-isArrayTy _             = False
+arrayElemTy : Ty -> Ty
+arrayElemTy (TArray _ el) = el; arrayElemTy (TLArray _ el) = el; arrayElemTy t = t
 
 public export
-arrayElemTy : Ty -> Ty
-arrayElemTy (TArray _ el)  = el
-arrayElemTy (TLArray _ el) = el
-arrayElemTy t              = t
+isArrayTy : Ty -> Bool
+isArrayTy (TArray _ _) = True; isArrayTy (TLArray _ _) = True; isArrayTy _ = False
 
 public export
 record OutputWrites where

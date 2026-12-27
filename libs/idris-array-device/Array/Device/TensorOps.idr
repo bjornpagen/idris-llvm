@@ -24,30 +24,23 @@ data Activation = ActLinear | ActRelu | ActReluClamp01
 
 public export
 Eq Activation where
-  ActLinear      == ActLinear      = True
-  ActRelu        == ActRelu        = True
-  ActReluClamp01 == ActReluClamp01 = True
-  _              == _              = False
+  ActLinear == ActLinear = True; ActRelu == ActRelu = True
+  ActReluClamp01 == ActReluClamp01 = True; _ == _ = False
 
 public export
 Show Activation where
-  show ActLinear      = "linear"
-  show ActRelu        = "relu"
-  show ActReluClamp01 = "relu_clamp01"
+  show ActLinear = "linear"; show ActRelu = "relu"; show ActReluClamp01 = "relu_clamp01"
 
 public export
 data PoolKind = PoolMax | PoolAvg
 
 public export
 Eq PoolKind where
-  PoolMax == PoolMax = True
-  PoolAvg == PoolAvg = True
-  _       == _       = False
+  PoolMax == PoolMax = True; PoolAvg == PoolAvg = True; _ == _ = False
 
 public export
 Show PoolKind where
-  show PoolMax = "max"
-  show PoolAvg = "avg"
+  show PoolMax = "max"; show PoolAvg = "avg"
 
 public export
 im2colOutDim : (dim, k, pad, stride : Nat) -> Nat
@@ -79,9 +72,6 @@ snocV (y :: ys) x = y :: snocV ys x
 splitLastV : {0 len : Nat} -> Vect (S len) a -> (Vect len a, a)
 splitLastV [x] = ([], x)
 splitLastV (x :: y :: ys) = let (init, last) = splitLastV (y :: ys) in (x :: init, last)
-
-f64OneBits : Bits64
-f64OneBits = 0x3FF0000000000000
 
 -- Exact IEEE-754 binary64 bits for nonnegative integer counts (clamped safely at 2^53).
 natToF64Bits : Nat -> Bits64
@@ -118,7 +108,7 @@ applyAct ActLinear _ v = pure v
 applyAct ActRelu r v = applyRelu r v
 applyAct ActReluClamp01 r v = do
   rl <- applyRelu r v
-  one <- emitFloatBits TF32 f64OneBits r
+  one <- emitFloatBits TF32 0x3FF0000000000000 r
   emitWhere TF32 r !(emitAlu AluFLt TBool r [one, rl]) one rl
 
 grid2D : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) -> Nat -> Nat ->
@@ -145,6 +135,13 @@ checkedCoord r dim pad stride offset oc kc = do
   ok <- emitBoolAnd r ge le
   clamped <- emitAlu AluMin i64T r [!(emitAlu AluMax i64T r [raw, cZero]), cLast]
   pure (ok, clamped)
+
+checkedCoord2D : RegionId -> (h, w, padH, padW, strideH, strideW, offY, offX : Nat) ->
+                 (oy, ox, ky, kx : UOpId) -> BuildM (UOpId, UOpId, UOpId)
+checkedCoord2D r h w padH padW strideH strideW offY offX oy ox ky kx = do
+  (okY, iy) <- checkedCoord r h padH strideH offY oy ky
+  (okX, ix) <- checkedCoord r w padW strideW offX ox kx
+  pure (!(emitBoolAnd r okY okX), iy, ix)
 
 -- Returns `(rawLoadId, paddedValueId)` so callers anchor `rawLoadId` in `stmts`.
 loadPadded : RegionId -> UOpId -> UOpId -> UOpId -> BuildM (UOpId, UOpId)
@@ -250,9 +247,7 @@ im2col2dSliceGraph name h w cin kh kw padH padW strideH strideW oyStart hSlice =
          (oy, ox) <- divModConst r1 pos wOut
          (kIdx, ch) <- divModConst r2 col cin
          (ky, kx) <- divModConst r2 kIdx kw
-         (okY, iy) <- checkedCoord r2 h padH strideH oyStart oy ky
-         (okX, ix) <- checkedCoord r2 w padW strideW 0 ox kx
-         ok <- emitBoolAnd r2 okY okX
+         (ok, iy, ix) <- checkedCoord2D r2 h w padH padW strideH strideW oyStart 0 oy ox ky kx
          inIdx <- rowIndex r2 !(rowIndex r2 iy cW ix) cCin ch
          (rawV, val) <- loadPadded r2 ok pX inIdx
          st <- emitStore r2 pOut !(rowIndex r2 pos ldC col) val
@@ -371,9 +366,7 @@ directConv2dCropBiasActGraph name h w cin cout kh kw padH padW strideH strideW c
            pK <- reductionIndex rRed
            (spatial, ic) <- divModConst rRed pK.counter cin
            (ky, kx) <- divModConst rRed spatial kw
-           (okY, iy) <- checkedCoord rRed h padH strideH cropTop oy ky
-           (okX, ix) <- checkedCoord rRed w padW strideW cropLeft ox kx
-           ok <- emitBoolAnd rRed okY okX
+           (ok, iy, ix) <- checkedCoord2D rRed h w padH padW strideH strideW cropTop cropLeft oy ox ky kx
            (rawV, xv) <- loadPadded rRed ok pX !(rowIndex rRed !(rowIndex rRed iy cW ix) cCin ic)
            wv <- emitLoad TF32 rRed pW !(rowIndex rRed pK.counter cCout oc)
            prod <- aluValue AluFMul TF32 rRed [xv, wv]

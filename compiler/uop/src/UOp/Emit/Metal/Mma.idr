@@ -128,10 +128,8 @@ matrixDims plan =
      ++ "ul, ld_b = " ++ show (rhsPitch plan.contr)
      ++ "ul, ld_c = " ++ show m.outStride ++ "ul;"
 
-f64GeluCoeffBits : Bits64
-f64GeluCoeffBits = 0x3FA6E4E26D4801F7 -- 0.044715
-
-f64Sqrt2OverPiBits : Bits64
+f64GeluCoeffBits, f64Sqrt2OverPiBits : Bits64
+f64GeluCoeffBits   = 0x3FA6E4E26D4801F7 -- 0.044715
 f64Sqrt2OverPiBits = 0x3FE9884533D43651 -- sqrt(2 / pi)
 
 tanhLines : String -> String -> List String
@@ -179,6 +177,7 @@ emitFormBOnlineHelpers fma =
       guard   = if fma.allowFma then "IDRIS_FORMB_ONLINE_FMA_DEFINED" else "IDRIS_FORMB_ONLINE_PLAIN_DEFINED"
       pushFn  = "idris_formb_push_" ++ tag
       mergeFn = "idris_formb_merge_" ++ tag
+      nanReset = \p => p ++ "m = NAN; " ++ p ++ "d = NAN; " ++ p ++ "w = NAN; " ++ p ++ "i" ++ (if p == "" then "dx" else "") ++ " = " ++ argmaxIdentity ++ "; return;"
       mergeHalf = \hi, lo =>
         let dm = "dm" ++ lo
             sc = "sc" ++ lo
@@ -201,7 +200,7 @@ emitFormBOnlineHelpers fma =
        , "static inline void " ++ pushFn ++ "(thread float& m, thread float& d, thread float& w, thread int& idx, float z, int c) {"
        , "  if (z == -INFINITY) { w = NAN; }"
        , "  if (d <= 0.0f) {"
-       , "    if (isnan(z)) { m = NAN; d = NAN; w = NAN; idx = " ++ argmaxIdentity ++ "; return; }"
+       , "    if (isnan(z)) { " ++ nanReset "" ++ " }"
        , "    m = z; d = 1.0f; idx = c;"
        , "  } else if (z > m) {"
        , "    const float dm = z - m;"
@@ -221,7 +220,7 @@ emitFormBOnlineHelpers fma =
        , "      d += ex;"
        , "    }"
        , "  } else {"
-       , "    m = NAN; d = NAN; w = NAN; idx = " ++ argmaxIdentity ++ ";"
+       , "    " ++ nanReset ""
        , "  }"
        , "}"
        , "static inline void " ++ mergeFn ++ "("
@@ -229,7 +228,7 @@ emitFormBOnlineHelpers fma =
        , "    float mb, float db, float wb, int ib,"
        , "    thread float& out_m, thread float& out_d, thread float& out_w, thread int& out_i) {"
        , "  if (isnan(da) || isnan(db) || isnan(ma) || isnan(mb)) {"
-       , "    out_m = NAN; out_d = NAN; out_w = NAN; out_i = " ++ argmaxIdentity ++ "; return;"
+       , "    " ++ nanReset "out_"
        , "  }"
        , "  if (da <= 0.0f) { out_m = mb; out_d = db; out_w = wb; out_i = ib; return; }"
        , "  if (db <= 0.0f) { out_m = ma; out_d = da; out_w = wa; out_i = ia; return; }"
@@ -245,9 +244,6 @@ emitFormBOnlineHelpers fma =
        , "#endif"
        ])
 
-
-emitTileCoords : MetalState -> MetalState
-emitTileCoords = emitLine 1 tileCoordsLine
 
 -- MPP assumes unit innermost stride even when a different stride is encoded.
 -- The contraction witness only admits affine views with one contiguous axis.
@@ -265,8 +261,7 @@ emitMetal4CoopTensorMma plan st2 = do
       ptr   = \nm => "const_cast<device " ++ inTy ++ "*>(" ++ nm ++ ")"
       bDims = if tr then "int32_t(dim_k), int32_t(dim_n)" else "int32_t(dim_n), int32_t(dim_k)"
       bBase = if tr then "0, int32_t(col_base)" else "int32_t(col_base), 0"
-      st2b  = emitTileCoords
-                (emitLines 1 ["constexpr int32_t BM = " ++ show tc.tileM ++ ", BN = " ++ show tc.tileN ++ ";", matrixDims plan] st2)
+      st2b  = emitLines 1 ["constexpr int32_t BM = " ++ show tc.tileM ++ ", BN = " ++ show tc.tileN ++ ";", matrixDims plan, tileCoordsLine] st2
   Right $ emitLines 1
     [ "if (row_base >= dim_m || col_base >= dim_n) { return; }"
     , tensorView "A" inTy (ptr plan.pA.name) "int32_t(dim_k), int32_t(dim_m)" "ld_a"
