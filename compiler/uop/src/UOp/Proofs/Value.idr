@@ -1430,7 +1430,7 @@ lookupSumRowsMeta ((s, cs) :: rest) sid sm lk with (s == sid) proof eq
 
 0 lengthRowsToSums : (xs : List (Nat, List (List Ty))) -> length (rowsToSums xs) = length xs
 lengthRowsToSums []        = Refl
-lengthRowsToSums (_ :: xs) = cong S (lengthRowsToSums xs)
+lengthRowsToSums ((_, _) :: xs) = cong S (lengthRowsToSums xs)
 
 public export
 data ForcedBad : List (Nat, List (List Ty)) -> Nat -> Type where
@@ -1460,21 +1460,23 @@ forcedBadNotInClosed rows cand cl sid fb with (cand sid) proof hc
   _ | False = Refl
   _ | True =
     let (sm ** (lkC, okSm)) = cl sid hc
-    in absurd (case fb of
+    in case fb of
       FBDirect lkF hNone =>
         let eqSm = justInj (trans (sym lkC) lkF)
             okNone = inspectCtorsImmDepsNone _ hNone (sumTableVisit cand) ()
             okF = replace {p = \m => inspectCtors ImmutableResult (sumTableVisit cand) m.ctors () = Just ()} eqSm okSm
-        in trans (sym okF) okNone
+        in absurd (trans (sym okF) okNone)
       FBUndeclared lkF hDeps elD lkNone =>
         let eqSm = justInj (trans (sym lkC) lkF)
-            okD = fst (inspectCtorsImmDepsTable _ _ hDeps cand) (rewrite eqSm in okSm) _ elD
-            (smD ** (lkDC, _)) = cl _ okD
-        in trans (sym lkDC) lkNone
+            okF = replace {p = \m => inspectCtors ImmutableResult (sumTableVisit cand) m.ctors () = Just ()} eqSm okSm
+            okD = fst (inspectCtorsImmDepsTable _ _ hDeps cand) okF _ elD
+            (_ ** (lkDC, _)) = cl _ okD
+        in absurd (trans (sym lkDC) lkNone)
       FBDep lkF hDeps elD fbD =>
         let eqSm = justInj (trans (sym lkC) lkF)
-            okD = fst (inspectCtorsImmDepsTable _ _ hDeps cand) (rewrite eqSm in okSm) _ elD
-        in trans (sym okD) (forcedBadNotInClosed rows cand cl _ fbD))
+            okF = replace {p = \m => inspectCtors ImmutableResult (sumTableVisit cand) m.ctors () = Just ()} eqSm okSm
+            okD = fst (inspectCtorsImmDepsTable _ _ hDeps cand) okF _ elD
+        in absurd (trans (sym okD) (forcedBadNotInClosed rows cand cl _ fbD))
   where
     justInj : {0 x, y : b} -> Just x = Just y -> x = y
     justInj Refl = Refl
@@ -1538,41 +1540,38 @@ revEdgeDequeueStep rows popped u k lkJ notPop bud with (lookupSum u (rowsTypeEnv
   _ | Nothing = absurd lkJ
   _ | Just sm = fromLteSucc (transitive (countUnvisitedStrict (rowsTypeEnv rows).sums u popped sm lk notPop) bud)
 
-public export
-0 revEdgeClosed :
+0 revEdgeClosedAux :
   (rows : List (Nat, List (List Ty))) -> (rev : Nat -> List Nat) -> (bad : Nat -> Bool) ->
   RevEdgeFixedPoint rows rev bad ->
-  ClosedSumTable ImmutableResult (rowsTypeEnv rows) (revEdgeOkSum rows bad)
-revEdgeClosed rows rev bad fp sid okSid with (lookupSum sid (rowsTypeEnv rows).sums) proof lk
-  _ | Nothing = absurd okSid
-  _ | Just sm =
-    let (cs ** eqSm) = lookupSumRowsMeta rows sid sm lk
-        lkM = rewrite sym eqSm in lk
-    in checkCtors sm lk cs eqSm lkM okSid
+  (sid : Nat) -> (m : Maybe SumMeta) -> (lk : lookupSum sid (rowsTypeEnv rows).sums = m) ->
+  (ok : (isJust m && not (bad sid)) = True) ->
+  (sm' : SumMeta ** (lookupSum sid (rowsTypeEnv rows).sums = Just sm',
+                     inspectSum ImmutableResult (sumTableVisit (revEdgeOkSum rows bad)) sm' () = Just ()))
+revEdgeClosedAux _ _ _ _ _ Nothing _ ok = absurd ok
+revEdgeClosedAux rows rev bad fp sid (Just sm) lk notBad =
+  let (cs ** eqSm) = lookupSumRowsMeta rows sid sm lk
+      lkM = rewrite sym eqSm in lk
+  in go cs eqSm lkM
   where
     allDeclFor : (cs : List (List Ty)) -> (deps : List Nat) ->
                  lookupSum sid (rowsTypeEnv rows).sums = Just (MkSumMeta sid cs False) ->
                  inspectCtors ImmutableResult (\d, xs => Just (d :: xs)) cs Prelude.Nil = Just deps ->
-                 not (bad sid) = True ->
                  (d : Nat) -> elem d deps = True -> isJust (lookupSum d (rowsTypeEnv rows).sums) = True
-    allDeclFor cs deps lkM hr notBad d elD with (lookupSum d (rowsTypeEnv rows).sums) proof lkD
+    allDeclFor cs deps lkM hr d elD with (lookupSum d (rowsTypeEnv rows).sums) proof lkD
       _ | Just _  = Refl
       _ | Nothing = absurd (trans (sym (fp.badUndeclared sid cs deps d lkM hr elD lkD)) (notTrueIsFalse notBad))
 
-    checkCtors : (sm : SumMeta) -> lookupSum sid (rowsTypeEnv rows).sums = Just sm ->
-                 (cs : List (List Ty)) -> (eqSm : sm = MkSumMeta sid cs False) ->
-                 lookupSum sid (rowsTypeEnv rows).sums = Just (MkSumMeta sid cs False) ->
-                 not (bad sid) = True ->
-                 (sm' : SumMeta ** (lookupSum sid (rowsTypeEnv rows).sums = Just sm',
-                                    inspectSum ImmutableResult (sumTableVisit (revEdgeOkSum rows bad)) sm' () = Just ()))
-    checkCtors sm lk cs eqSm lkM notBad with (inspectCtors ImmutableResult (\d, xs => Just (d :: xs)) cs Prelude.Nil) proof hr
+    go : (cs : List (List Ty)) -> (eqSm : sm = MkSumMeta sid cs False) ->
+         lookupSum sid (rowsTypeEnv rows).sums = Just (MkSumMeta sid cs False) ->
+         (sm' : SumMeta ** (lookupSum sid (rowsTypeEnv rows).sums = Just sm',
+                            inspectSum ImmutableResult (sumTableVisit (revEdgeOkSum rows bad)) sm' () = Just ()))
+    go cs eqSm lkM with (inspectCtors ImmutableResult (\d, xs => Just (d :: xs)) cs Prelude.Nil) proof hr
       _ | Nothing = absurd (trans (sym (fp.badDirect sid cs lkM hr)) (notTrueIsFalse notBad))
       _ | Just deps =
-        let allDecl = allDeclFor cs deps lkM hr notBad
+        let allDecl = allDeclFor cs deps lkM hr
             allOk : (d : Nat) -> elem d deps = True -> revEdgeOkSum rows bad d = True
             allOk d elD =
               let dDecl = allDecl d elD
-                  dNotBad : not (bad d) = True
                   dNotBad = dOk d elD
               in rewrite dDecl in dNotBad
         in (sm ** (lk, rewrite eqSm in snd (inspectCtorsImmDepsTable cs deps hr (revEdgeOkSum rows bad)) allOk))
@@ -1581,8 +1580,16 @@ revEdgeClosed rows rev bad fp sid okSid with (lookupSum sid (rowsTypeEnv rows).s
         dOk d elD with (bad d) proof hbd
           _ | False = Refl
           _ | True  =
-            let edge = fp.revComplete sid cs deps lkM hr (allDeclFor cs deps lkM hr notBad) d elD
+            let edge = fp.revComplete sid cs deps lkM hr (allDeclFor cs deps lkM hr) d elD
             in absurd (trans (sym (fp.badRevClosed d sid hbd edge)) (notTrueIsFalse notBad))
+
+public export
+0 revEdgeClosed :
+  (rows : List (Nat, List (List Ty))) -> (rev : Nat -> List Nat) -> (bad : Nat -> Bool) ->
+  RevEdgeFixedPoint rows rev bad ->
+  ClosedSumTable ImmutableResult (rowsTypeEnv rows) (revEdgeOkSum rows bad)
+revEdgeClosed rows rev bad fp sid okSid =
+  revEdgeClosedAux rows rev bad fp sid (lookupSum sid (rowsTypeEnv rows).sums) Refl okSid
 
 public export
 0 revEdgeMaximal :
