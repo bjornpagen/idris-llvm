@@ -202,12 +202,12 @@ envSize (LWitness _ vs) = envSize vs
 
 ||| Map each lexical slot to a term in the target scope.
 public export
-closeUnderEnv : {0 vars, target : Scope} ->
-                (Nat -> LocalVal -> Term target) ->
-                LocalEnv vars -> Term vars -> Term target
+closeUnderEnv : {0 vars, tgt : Scope} ->
+                (Nat -> LocalVal -> Term tgt) ->
+                LocalEnv vars -> Term vars -> Term tgt
 closeUnderEnv f lenv tm = instantiateAll (mkSubst 0 lenv) tm
   where
-    mkSubst : Nat -> LocalEnv vs -> SubstEnv vs target
+    mkSubst : Nat -> LocalEnv vs -> SubstEnv vs tgt
     mkSubst _ LNil         = []
     mkSubst i (LCons v vs) = f i v :: mkSubst (S i) vs
     mkSubst i (LIndex x vs) = let rest = mkSubst (S i) vs in Core.TT.Subst.Var.index rest x :: rest

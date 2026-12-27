@@ -2419,16 +2419,16 @@ checkSameFn b1 b0 = case decEq (builderFnId b1) (builderFnId b0) of Yes eq => Ju
 ||| that `emitFields` produced `res` with unchanged function and region parent stack.
 export
 emitFieldsInArm : (loc : Loc) -> (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
-                  Either FrontErr (res : (List (UOpId, Ty), FnBuilder) **
+                  Either FrontErr (Subset (List (UOpId, Ty), FnBuilder) (\res =>
                     (emitFields loc ci cell (enterArm b) = Right res,
                      builderFnId (Builtin.snd res) = builderFnId b,
-                     (Builtin.snd res).parents = (enterArm b).parents))
+                     (Builtin.snd res).parents = (enterArm b).parents)))
 emitFieldsInArm loc ci cell b with (checkCell loc ci cell (enterArm b)) proof chkEq
   _ | Left err = Left err
   _ | Right () with (goFieldsP ci cell 0 ci.fieldTys (enterArm b)) proof goEq
     _ | Element res sameParents = case checkSameFn (Builtin.snd res) b of
       Just sameFn =>
-        Right (res ** (emitFieldsEq loc ci cell (enterArm b) res sameParents chkEq goEq, sameFn, sameParents))
+        Right (Element res (emitFieldsEq loc ci cell (enterArm b) res sameParents chkEq goEq, sameFn, sameParents))
       Nothing => Left (badOperand loc "emitFields changed owning function")
 
 -- Coercion issuers (sole route to `CoercedVal`).
@@ -2850,20 +2850,137 @@ lowerCrossing m args law owner fc env tgtTy b lower = do
     symbols (Structural _ fn fam rep _ _ _) =
       [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName]
 
--- Closed natural-number evaluator local to `Builder` (zero downstream deps).
+-- Closed natural-number evaluator local to `Builder` (structurally recursive,
+-- zero fuel, zero downstream deps).
 public export
 closedNatVal : ClosedTerm -> Maybe Nat
 closedNatVal (PrimVal _ (BI n)) = if n >= 0 then Just (cast n) else Nothing
-closedNatVal tm = case unwindApp tm of
-  (Ref _ (DataCon _ _) cn, [])  => if classifyDataCon cn == Just DCZ then Just 0 else Nothing
-  (Ref _ (DataCon _ _) cn, [k]) => if classifyDataCon cn == Just DCS then S <$> closedNatVal k else Nothing
-  _ => Nothing
+closedNatVal (Ref _ (DataCon _ _) cn) =
+  if classifyDataCon cn == Just DCZ then Just 0 else Nothing
+closedNatVal (App _ (Ref _ (DataCon _ _) cn) k) =
+  case classifyDataCon cn of
+    Just DCS  => S <$> closedNatVal k
+    Just DCFZ => Just 0
+    _         => Nothing
+closedNatVal (App _ (App _ (Ref _ (DataCon _ _) cn) _) k) =
+  if classifyDataCon cn == Just DCFS then S <$> closedNatVal k else Nothing
+closedNatVal (As _ _ _ p) = closedNatVal p
+closedNatVal _ = Nothing
+
+||| Checked per-constructor field layout derived from a checked `DCon` declaration.
+public export
+data CtorFieldLayout : (0 w : CheckedWorld) -> (0 dconName : Name) -> Type where
+  LayoutLive : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 dconName : Name} ->
+               {0 ctag : Int} -> {0 car : Nat} -> {0 flag : Maybe (Bool, Nat)} ->
+               (0 decl : Declaration w gd) ->
+               (0 sameName : declarationName decl = dconName) ->
+               (0 isDCon : gd.definition = DCon ctag car flag) ->
+               (erasedPos : List Bool) ->
+               (fieldTys : List Ty) ->
+               (0 arityOk : length erasedPos = car) ->
+               (0 liveOk : length (filter not erasedPos) = length fieldTys) ->
+               CtorFieldLayout w dconName
+  LayoutImpossible : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 dconName : Name} ->
+                     {0 ctag : Int} -> {0 car : Nat} -> {0 flag : Maybe (Bool, Nat)} ->
+                     (0 decl : Declaration w gd) ->
+                     (0 sameName : declarationName decl = dconName) ->
+                     (0 isDCon : gd.definition = DCon ctag car flag) ->
+                     CtorFieldLayout w dconName
+
+||| Pairwise distinctness check for declaration constructor names.
+public export
+distinctNames : List Name -> Bool
+distinctNames [] = True
+distinctNames (n :: ns) = not (elem n ns) && distinctNames ns
+
+||| Deterministically assign sequential tags `0, 1, 2, ...` strictly in `dcons`
+||| declaration order, making duplicate or swapped tags unrepresentable.
+public export
+buildLayoutCtors : (sid : Nat) -> (nextTag : Nat) -> {0 w : CheckedWorld} ->
+                   (dcons : List Name) -> All (CtorFieldLayout w) dcons -> List CtorInfo
+buildLayoutCtors _ _ [] [] = []
+buildLayoutCtors sid nextTag (dc :: dcs) (LayoutLive {car} _ _ _ es fts _ _ :: rest) =
+  MkCtorInfo sid dc nextTag car es fts False :: buildLayoutCtors sid (S nextTag) dcs rest
+buildLayoutCtors sid nextTag (dc :: dcs) (LayoutImpossible {car} _ _ _ :: rest) =
+  MkCtorInfo sid dc nextTag car [] [] True :: buildLayoutCtors sid (S nextTag) dcs rest
+
+||| Single authenticated closed sum layout for a checked world, sum ID, type name,
+||| specialized type arguments, and exact sequential constructor list.
+||| Private constructor prevents caller-fabricated tags, duplicates, or permutations.
+export
+data SumLayout : (0 w : CheckedWorld) -> (0 sid : Nat) -> (0 tyName : Name) ->
+                 (0 tyArgs : List ClosedTerm) -> (0 ctors : List CtorInfo) -> Type where
+  MkSumLayout : SumLayout w sid tyName tyArgs ctors
+
+export
+sealSumLayout : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
+                (0 decl : Declaration w gd) ->
+                {0 ar : Nat} -> {0 paramPos, detPos : NatSet} ->
+                {0 flags : TypeFlags} -> {0 mut : List Name} -> {0 dcons : List Name} ->
+                {0 mdet : Maybe NatSet} ->
+                (0 isTCon : gd.definition = TCon ar paramPos detPos flags mut (Just dcons) mdet) ->
+                (0 closed : flags.external = False) ->
+                (0 uniq : distinctNames dcons = True) ->
+                (sid : Nat) -> (tyArgs : List ClosedTerm) ->
+                (specs : All (CtorFieldLayout w) dcons) ->
+                SumLayout w sid (declarationName decl) tyArgs (buildLayoutCtors sid 0 dcons specs)
+sealSumLayout _ _ _ _ _ _ _ _ = MkSumLayout
+
+||| Positional refinement of a projected constructor field list.
+||| Preserves every runtime `(u, ty)` in exact slot order (rejects same-typed swaps/dupes).
+public export
+data RefinedField : LocalVal -> LocalVal -> Type where
+  RefFieldSame   : RefinedField v v
+  RefFieldStatic : {0 tm : ClosedTerm} -> RefinedField VErased (VStatic tm)
+  RefFieldShell  : {0 u : UOpId} -> {0 ty : Ty} -> {0 sh : ClosedTerm} ->
+                   RefinedField (VRuntime u ty) (VRefined u ty sh)
+
+public export
+data RefinedFields : List LocalVal -> List LocalVal -> Type where
+  RefFieldsNil  : RefinedFields [] []
+  RefFieldsCons : RefinedField v v' -> RefinedFields vs vs' -> RefinedFields (v :: vs) (v' :: vs')
+
+||| Structural refinement of a single binding value preserving exact `(u, ty)`.
+public export
+data ValRefines : LocalVal -> LocalVal -> Type where
+  ValRefSame   : ValRefines v v
+  ValRefStatic : {0 u : UOpId} -> {0 ty : Ty} -> {0 tm : ClosedTerm} ->
+                 ValRefines (VStatic tm) (VRefined u ty tm)
+  ValRefCap    : {0 u : UOpId} -> {0 ty : Ty} -> {0 tm : ClosedTerm} ->
+                 ValRefines (VStaticCap tm []) (VRefined u ty tm)
+  ValRefErased : {0 u : UOpId} -> {0 ty : Ty} ->
+                 ValRefines VErased (VRuntime u ty)
+  ValRefShell  : {0 u : UOpId} -> {0 ty : Ty} -> {0 sh : ClosedTerm} ->
+                 ValRefines (VRuntime u ty) (VRefined u ty sh)
+
+||| Scope-preserving environment refinement (allows `refineLocalEnv`,
+||| `setLocalVal` shell refinement, `linkField`, and `addEqWitnesses`, while
+||| rejecting arbitrary unrelated `refEnv`).
+public export
+data EnvRefines : LocalEnv vs -> LocalEnv vs -> Type where
+  EnvRefNil     : EnvRefines LNil LNil
+  EnvRefCons    : ValRefines v v' -> EnvRefines rest rest' -> EnvRefines (LCons v rest) (LCons v' rest')
+  EnvRefIndex   : EnvRefines rest rest' -> EnvRefines (LIndex x rest) (LIndex x rest')
+  EnvRefTerm    : ValRefines v v' -> EnvRefines rest rest' -> EnvRefines (LTerm t v rest) (LTerm t v' rest')
+  EnvRefWitness : EnvRefines env env' -> EnvRefines (LWitness eqs env) env'
+  EnvRefAddWit  : EnvRefines env env' -> EnvRefines env (LWitness eqs env')
+  EnvRefLink    : EnvRefines rest rest' -> EnvRefines (LCons v rest) (LTerm t v' rest')
+  EnvRefAlias   : EnvRefines rest rest' -> EnvRefines (LCons VErased rest) (LIndex x rest')
+
+||| Insert only erased (`True`) padding entries into an erased-field mask,
+||| preserving exact order and count of every runtime (`False`) slot.
+public export
+data ErasedPad : List Bool -> List Bool -> Type where
+  PadNil  : ErasedPad [] []
+  PadSame : ErasedPad xs ys -> ErasedPad (b :: xs) (b :: ys)
+  PadIns  : ErasedPad xs ys -> ErasedPad xs (True :: ys)
 
 ||| Checked runtime scrutinee classification tied directly to `ScrutineeOf`.
 ||| Prevents free predicates, arbitrary `knownId`, or `ctag` guessing.
 public export
 data ScrutKind : Type where
-  SKSum : (sid : Nat) -> (scrutU : UOpId) -> ScrutKind
+  SKSum : (sid : Nat) -> (tyName : Name) -> (tyArgs : List ClosedTerm) ->
+          (ctors : List CtorInfo) -> (scrutU : UOpId) -> ScrutKind
   SKInt : (ty : Ty) -> (scrutU : UOpId) -> ScrutKind
   SKNat : (scrutU : UOpId) -> ScrutKind
   SKFin : (fv : FinVal) -> (predTy : Ty) -> ScrutKind
@@ -2877,14 +2994,21 @@ data ScrutineeOf : (0 w : CheckedWorld) -> {0 vs : Scope} -> (env : LocalEnv vs)
                 (u : UOpId) -> (ty : Ty) -> (0 _ : lookupLocal idx env p = VRuntime u ty) ->
                 ScrutineeOf w env idx p b u (SKInt ty u) b
   ScrutSumTag : (env : LocalEnv vs) -> (idx : Nat) -> (p : IsVar nm idx vs) ->
-                (u : UOpId) -> (sid : Nat) -> (0 _ : lookupLocal idx env p = VRuntime u (TSum sid)) ->
+                (u : UOpId) -> (sid : Nat) -> {0 tyName : Name} -> {0 tyArgs : List ClosedTerm} ->
+                {0 ctors : List CtorInfo} ->
+                (0 layout : SumLayout w sid tyName tyArgs ctors) ->
+                (0 _ : lookupLocal idx env p = VRuntime u (TSum sid)) ->
+                (0 typed : tyOfNode b0 u = Just (TSum sid)) ->
                 (0 _ : emitTag loc u b0 = Right (tagU, b1)) ->
-                ScrutineeOf w env idx p b0 tagU (SKSum sid u) b1
+                ScrutineeOf w env idx p b0 tagU (SKSum sid tyName tyArgs ctors u) b1
   ScrutRefinedTag : (env : LocalEnv vs) -> (idx : Nat) -> (p : IsVar nm idx vs) ->
-                    (u : UOpId) -> (sid : Nat) -> (sh : ClosedTerm) ->
+                    (u : UOpId) -> (sid : Nat) -> (sh : ClosedTerm) -> {0 tyName : Name} ->
+                    {0 tyArgs : List ClosedTerm} -> {0 ctors : List CtorInfo} ->
+                    (0 layout : SumLayout w sid tyName tyArgs ctors) ->
                     (0 _ : lookupLocal idx env p = VRefined u (TSum sid) sh) ->
+                    (0 typed : tyOfNode b0 u = Just (TSum sid)) ->
                     (0 _ : emitTag loc u b0 = Right (tagU, b1)) ->
-                    ScrutineeOf w env idx p b0 tagU (SKSum sid u) b1
+                    ScrutineeOf w env idx p b0 tagU (SKSum sid tyName tyArgs ctors u) b1
   ScrutNatZero : (env : LocalEnv vs) -> (idx : Nat) -> (p : IsVar nm idx vs) ->
                  (u : UOpId) -> (0 _ : lookupLocal idx env p = VRuntime u TBig) ->
                  (0 cmp : natCmpZeroB loc AluEq u (Builtin.fst (emitConst (CBig 0) b0)) (Builtin.snd (emitConst (CBig 0) b0)) = Right (isZ, b1)) ->
@@ -2918,14 +3042,16 @@ isDefaultAlt (DefaultCase _) = True
 isDefaultAlt _               = False
 
 ||| Exact constructor key derived strictly from the checked `ScrutKind`
-||| (no free `ctag` guess, no free `isZCon`/`isSCon` predicates).
+||| (no free `ctag` guess, no free `isZCon`/`isSCon` predicates, no free `CtorInfo`).
 public export
 data ConArmKey : ScrutKind -> Name -> Integer -> Type where
-  KeySum       : {0 sid : Nat} -> {0 scrutU : UOpId} -> {0 ci : CtorInfo} -> {0 cn : Name} -> {0 armKey : Integer} ->
-                 (0 sameSum : ci.ctorSum = sid) ->
+  KeySum       : {0 sid : Nat} -> {0 tyName : Name} -> {0 tyArgs : List ClosedTerm} ->
+                 {0 ctors : List CtorInfo} -> {0 scrutU : UOpId} ->
+                 {0 ci : CtorInfo} -> {0 cn : Name} -> {0 armKey : Integer} ->
+                 (0 inLayout : Elem ci ctors) ->
                  (0 sameCon : ci.ctorName = cn) ->
                  (0 keyEq : cast ci.ctorId = armKey) ->
-                 ConArmKey (SKSum sid scrutU) cn armKey
+                 ConArmKey (SKSum sid tyName tyArgs ctors scrutU) cn armKey
   KeyBoolFalse : {0 scrutU : UOpId} -> {0 cn : Name} ->
                  (0 isF : classifyDataCon cn = Just DCFalse) ->
                  ConArmKey (SKInt TBool scrutU) cn 0
@@ -2947,45 +3073,55 @@ data ConArmKey : ScrutKind -> Name -> Integer -> Type where
 
 ||| Arm-entry-tied constructor binder transition: `ba1` MUST be `enterArm b0`
 ||| or produced by the exact `emitFields` / `SymBigPred` / `emitFinPredNonZero`
-||| starting at `enterArm b0` (zero free `ba0` independent of `b0`).
+||| starting at `enterArm b0`, AND exposes the exact `(erasedMask, projPairs)`
+||| for `SwWalkCon` (zero free `ba0`, zero `EntrySumNoFields` on non-empty fields).
 public export
-data ConArmEntry : ScrutKind -> Name -> Integer -> FnBuilder -> FnBuilder -> Type where
-  EntrySumNoFields : {0 sid : Nat} -> {0 scrutU : UOpId} -> {0 ci : CtorInfo} -> {0 cn : Name} ->
+data ConArmEntry : ScrutKind -> Name -> Integer -> List Bool -> List (UOpId, Ty) ->
+                   FnBuilder -> FnBuilder -> Type where
+  EntrySumNoFields : {0 sid : Nat} -> {0 tyName : Name} -> {0 tyArgs : List ClosedTerm} ->
+                     {0 ctors : List CtorInfo} -> {0 scrutU : UOpId} ->
+                     {0 ci : CtorInfo} -> {0 cn : Name} ->
                      {0 armKey : Integer} -> {0 b0 : FnBuilder} ->
-                     (0 sameSum : ci.ctorSum = sid) ->
+                     (0 inLayout : Elem ci ctors) ->
+                     (0 live : ci.isImpossible = False) ->
                      (0 sameCon : ci.ctorName = cn) ->
                      (0 keyEq : cast ci.ctorId = armKey) ->
-                     ConArmEntry (SKSum sid scrutU) cn armKey b0 (enterArm b0)
-  EntrySumFields   : {0 sid : Nat} -> {0 scrutU : UOpId} -> {0 ci : CtorInfo} -> {0 cn : Name} ->
+                     (0 noFields : ci.fieldTys = []) ->
+                     ConArmEntry (SKSum sid tyName tyArgs ctors scrutU) cn armKey ci.erasedPos [] b0 (enterArm b0)
+  EntrySumFields   : {0 sid : Nat} -> {0 tyName : Name} -> {0 tyArgs : List ClosedTerm} ->
+                     {0 ctors : List CtorInfo} -> {0 scrutU : UOpId} ->
+                     {0 ci : CtorInfo} -> {0 cn : Name} ->
                      {0 armKey : Integer} -> {0 loc : Loc} -> {0 b0, ba1 : FnBuilder} ->
                      {0 fPairs : List (UOpId, Ty)} ->
-                     (0 sameSum : ci.ctorSum = sid) ->
+                     (0 inLayout : Elem ci ctors) ->
+                     (0 live : ci.isImpossible = False) ->
                      (0 sameCon : ci.ctorName = cn) ->
                      (0 keyEq : cast ci.ctorId = armKey) ->
+                     (0 hasFields : NonEmpty ci.fieldTys) ->
                      (0 proj : emitFields loc ci scrutU (enterArm b0) = Right (fPairs, ba1)) ->
-                     ConArmEntry (SKSum sid scrutU) cn armKey b0 ba1
+                     ConArmEntry (SKSum sid tyName tyArgs ctors scrutU) cn armKey ci.erasedPos fPairs b0 ba1
   EntryBoolFalse   : {0 scrutU : UOpId} -> {0 cn : Name} -> {0 b0 : FnBuilder} ->
                      (0 isF : classifyDataCon cn = Just DCFalse) ->
-                     ConArmEntry (SKInt TBool scrutU) cn 0 b0 (enterArm b0)
+                     ConArmEntry (SKInt TBool scrutU) cn 0 [] [] b0 (enterArm b0)
   EntryBoolTrue    : {0 scrutU : UOpId} -> {0 cn : Name} -> {0 b0 : FnBuilder} ->
                      (0 isT : classifyDataCon cn = Just DCTrue) ->
-                     ConArmEntry (SKInt TBool scrutU) cn 1 b0 (enterArm b0)
+                     ConArmEntry (SKInt TBool scrutU) cn 1 [] [] b0 (enterArm b0)
   EntryNatZero     : {0 scrutU : UOpId} -> {0 cn : Name} -> {0 b0 : FnBuilder} ->
                      (0 isZ : classifyDataCon cn = Just DCZ) ->
-                     ConArmEntry (SKNat scrutU) cn 1 b0 (enterArm b0)
+                     ConArmEntry (SKNat scrutU) cn 1 [] [] b0 (enterArm b0)
   EntryNatSucc     : {0 scrutU : UOpId} -> {0 cn : Name} -> {0 loc : Loc} ->
                      {0 predU : UOpId} -> {0 b0, ba1 : FnBuilder} ->
                      (0 isS : classifyDataCon cn = Just DCS) ->
                      (0 pred : emitBuiltin loc SymBigPred [scrutU] (enterArm b0) = Right (predU, ba1)) ->
-                     ConArmEntry (SKNat scrutU) cn 0 b0 ba1
+                     ConArmEntry (SKNat scrutU) cn 0 [False] [(predU, TBig)] b0 ba1
   EntryFinZero     : {0 fv : FinVal} -> {0 predTy : Ty} -> {0 cn : Name} -> {0 b0 : FnBuilder} ->
                      (0 isZ : classifyDataCon cn = Just DCFZ) ->
-                     ConArmEntry (SKFin fv predTy) cn 1 b0 (enterArm b0)
+                     ConArmEntry (SKFin fv predTy) cn 1 [True] [] b0 (enterArm b0)
   EntryFinSucc     : {0 fv : FinVal} -> {0 predTy : Ty} -> {0 cn : Name} -> {0 loc : Loc} ->
                      {0 predU : UOpId} -> {0 b0, ba1 : FnBuilder} ->
                      (0 isS : classifyDataCon cn = Just DCFS) ->
                      (0 pred : emitFinPredNonZero loc fv.fvRaw fv.fvWidth fv.fvBound fv.fvProof predTy (enterArm b0) = Right (predU, ba1)) ->
-                     ConArmEntry (SKFin fv predTy) cn 0 b0 ba1
+                     ConArmEntry (SKFin fv predTy) cn 0 [True, False] [(predU, predTy)] b0 ba1
 
 ||| Explicit scrutinee-tied proof that an alternative is genuinely unreachable.
 ||| Intentionally rejects arbitrary `MkCtorInfo` (`isImpossible` / `knownId`),
@@ -3003,7 +3139,7 @@ data AltDeadForScrut : {0 vs : Scope} -> LocalEnv vs -> (idx : Nat) -> (p : IsVa
                           AltDeadForScrut env idx p (ConstCase c Impossible)
   DeadRefinedCtor       : {0 env : LocalEnv vs} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} ->
                           {0 u : UOpId} -> {0 ty : Ty} -> {0 sh : ClosedTerm} ->
-                          {0 hfc : FC} -> {0 htag, har : Int} -> {0 headCn : Name} ->
+                          {0 hfc : FC} -> {0 htag : Int} -> {0 har : Nat} -> {0 headCn : Name} ->
                           {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
                           {0 sc : CaseTree (Scope.addInner vs cargs)} ->
                           (0 ref : lookupLocal idx env p = VRefined u ty sh) ->
@@ -3038,7 +3174,8 @@ data PriorCovered : List Integer -> Maybe (CaseTree vs) -> Integer -> Type where
 
 ||| ONE exhaustive indexed walk consuming EVERY alternative of `alts` in exact order
 ||| for sums, bools, Nat, Fin, and switchable constants. Cannot skip a live first alt,
-||| cannot fabricate dead arms via `MkCtorInfo`, cannot bind an unrelated `ba0`.
+||| cannot fabricate dead arms via `MkCtorInfo`, cannot bind an unrelated `ba0`,
+||| cannot pass arbitrary field projections or an unrelated `refEnv`.
 public export
 data SwitchWalk : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
                   (0 tgt : LowerTarget) -> (0 idx : Nat) -> (0 p : IsVar nm idx vs) ->
@@ -3052,15 +3189,23 @@ data SwitchWalk : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs
               SwitchWalk w env tgt idx p kind [] seenKeys seenDef b b [] seenKeys seenDef
   SwWalkCon : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
               {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
-              {0 vals : List (UOpId, Ty)} -> {0 refEnv : LocalEnv vs} ->
-              {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
+              {0 erasedMask, paddedMask : List Bool} -> {0 projPairs : List (UOpId, Ty)} ->
+              {0 baseVals, fieldVals : List LocalVal} -> {0 refEnv : LocalEnv vs} ->
+              {0 prepEnv, innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
               {0 seenKeys, outKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
-              {0 ba1, b0, b1, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
+              {0 ba1, ba2, b0, b1, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
               {0 armEnd : RegionEnd} -> {0 restArms : List (Integer, RegionId)} ->
-              (0 entry : ConArmEntry kind cn armKey b0 ba1) ->
+              (0 entry : ConArmEntry kind cn armKey erasedMask projPairs b0 ba1) ->
               (0 fresh : Not (Elem armKey seenKeys)) ->
-              (0 bound : prependLocalsExact cargs vals refEnv = Just innerEnv) ->
-              LoweredTree w innerEnv tgt sc ba1 armEnd ->
+              (0 pad : ErasedPad erasedMask paddedMask) ->
+              (0 decoded : maskToLocalVals paddedMask projPairs = Just baseVals) ->
+              (0 fieldsRef : RefinedFields baseVals fieldVals) ->
+              (0 envRef : EnvRefines env refEnv) ->
+              (0 bound : prependLocalsExact cargs fieldVals refEnv = Just prepEnv) ->
+              (0 postRef : EnvRefines prepEnv innerEnv) ->
+              (0 refFn : builderFnId ba2 = builderFnId ba1) ->
+              (0 refParents : ba2.parents = ba1.parents) ->
+              LoweredTree w innerEnv tgt sc ba2 armEnd ->
               (0 closed : finishSubRegion armEnd = Right (rgnId, b1)) ->
               SwitchWalk w env tgt idx p kind rest (armKey :: seenKeys) seenDef b1 b2 restArms outKeys outDef ->
               SwitchWalk w env tgt idx p kind (ConCase cn ctag cargs sc :: rest) seenKeys seenDef b0 b2 ((armKey, rgnId) :: restArms) outKeys outDef
@@ -3115,28 +3260,9 @@ data SwitchWalk : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs
                           SwitchWalk w env tgt idx p kind rest seenKeys (Just prev) b0 b1 arms outKeys outDef ->
                           SwitchWalk w env tgt idx p kind (DefaultCase sc :: rest) seenKeys (Just prev) b0 b1 arms outKeys outDef
 
-||| Authenticated closed sum domain tied directly to a checked non-external `TCon`
-||| declaration in `CheckedWorld`. Private constructor prevents caller-chosen `ctorCount`.
-export
-data ClosedSumDomain : (0 w : CheckedWorld) -> (0 sid : Nat) -> (0 domainKeys : List Integer) -> Type where
-  MkClosedSumDomain : ClosedSumDomain w sid domainKeys
-
-export
-0 sealClosedSumDomain : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
-                        (0 decl : Declaration w gd) ->
-                        {0 ar : Nat} -> {0 paramPos, detPos : NatSet} ->
-                        {0 flags : TypeFlags} -> {0 mut : List Name} -> {0 dcons : List Name} ->
-                        {0 mdet : Maybe NatSet} ->
-                        (0 isTCon : gd.definition = TCon ar paramPos detPos flags mut (Just dcons) mdet) ->
-                        (0 closed : flags.external = False) ->
-                        (0 sid : Nat) -> (0 ctors : List CtorInfo) ->
-                        (0 sameCount : length ctors = length dcons) ->
-                        (0 allInSum : All (\ci => ci.ctorSum = sid) ctors) ->
-                        (0 allCovered : All (\dc => Any (\ci => ci.ctorName = dc) ctors) dcons) ->
-                        ClosedSumDomain w sid (map (\ci => cast ci.ctorId) ctors)
-sealClosedSumDomain _ _ _ _ _ _ _ _ = MkClosedSumDomain
-
 ||| Proof that `outKeys` covers the ENTIRE closed, authenticated domain for `kind`.
+||| `ExhaustSum` reads `ctors` directly from the sealed `SumLayout` embedded in
+||| `SKSum`, so duplicate `[0, 0]`, swapped tags, and partial subsets are rejected.
 ||| Intentionally has NO constructor for open `TInt` / `TChar` / `TStr` domains.
 public export
 data ExhaustiveDomain : (0 w : CheckedWorld) -> (0 kind : ScrutKind) -> (0 outKeys : List Integer) -> Type where
@@ -3149,10 +3275,10 @@ data ExhaustiveDomain : (0 w : CheckedWorld) -> (0 kind : ScrutKind) -> (0 outKe
   ExhaustFin  : {0 fv : FinVal} -> {0 predTy : Ty} -> {0 outKeys : List Integer} ->
                 (0 hasZ : Elem 1 outKeys) -> (0 hasS : Elem 0 outKeys) ->
                 ExhaustiveDomain w (SKFin fv predTy) outKeys
-  ExhaustSum  : {0 sid : Nat} -> {0 scrutU : UOpId} -> {0 domainKeys, outKeys : List Integer} ->
-                (0 closed : ClosedSumDomain w sid domainKeys) ->
-                (0 covers : All (\k => Elem k outKeys) domainKeys) ->
-                ExhaustiveDomain w (SKSum sid scrutU) outKeys
+  ExhaustSum  : {0 sid : Nat} -> {0 tyName : Name} -> {0 tyArgs : List ClosedTerm} ->
+                {0 ctors : List CtorInfo} -> {0 scrutU : UOpId} -> {0 outKeys : List Integer} ->
+                (0 covers : All (\ci => Elem (cast ci.ctorId) outKeys) ctors) ->
+                ExhaustiveDomain w (SKSum sid tyName tyArgs ctors scrutU) outKeys
 
 ||| Residual default arm bound to the exact `outDef` produced by `SwitchWalk`.
 public export
@@ -3189,7 +3315,8 @@ data ConstChainWalk : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEn
                    ConstChainWalk w env tgt scrutU scrutTy (ConstCase c sc :: rest) b0 (BranchOn eqU [(1, hitR)] missR, b3)
 
 ||| Proof-carrying static/erased/sole-ctor selection walk.
-||| Eliminates unconditional dead/empty issuers and arbitrary `MkCtorInfo` dead arms.
+||| Eliminates unconditional dead/empty issuers, arbitrary `MkCtorInfo` dead arms,
+||| and unverified `vals`/`refEnv` bindings in constructor arms.
 public export
 data CaseSelect : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
                   (0 tgt : LowerTarget) -> (0 idx : Nat) -> (0 p : IsVar nm idx vs) ->
@@ -3216,13 +3343,67 @@ data CaseSelect : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs
                       (0 forced : Either (b1 = b0) (emitMemoForce loc scrutU b0 = Right (fU, elTy, b1))) ->
                       LoweredTree w (LCons {x = tyNm} tv (LCons {x = a} av env)) tgt sc b1 end ->
                       CaseSelect w env tgt idx p scTy (DelayCase tyNm a sc :: rest) b0 end
-  SelHitCon         : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+  SelHitConSole     : {0 sid : Nat} -> {0 tyName : Name} -> {0 tyArgs : List ClosedTerm} ->
+                      {0 ci : CtorInfo} -> {0 u : UOpId} -> {0 cn : Name} -> {0 ctag : Int} ->
+                      {0 cargs : Scope} -> {0 sc : CaseTree (Scope.addInner vs cargs)} ->
+                      {0 rest : List (CaseAlt vs)} -> {0 paddedMask : List Bool} ->
+                      {0 projPairs : List (UOpId, Ty)} -> {0 baseVals, fieldVals : List LocalVal} ->
+                      {0 refEnv : LocalEnv vs} ->
+                      {0 prepEnv, innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
+                      {0 b0, b1, b2 : FnBuilder} -> {0 end : RegionEnd} ->
+                      (0 layout : SumLayout w sid tyName tyArgs [ci]) ->
+                      (0 scrutOk : Either (lookupLocal idx env p = VRuntime u (TSum sid))
+                                          (sh : ClosedTerm ** lookupLocal idx env p = VRefined u (TSum sid) sh)) ->
+                      (0 typed : tyOfNode b0 u = Just (TSum sid)) ->
+                      (0 live : ci.isImpossible = False) ->
+                      (0 sameCon : ci.ctorName = cn) ->
+                      (0 projOk : Either (ci.fieldTys = [], projPairs = [], b1 = b0)
+                                         (loc : Loc ** (NonEmpty ci.fieldTys, emitFields loc ci u b0 = Right (projPairs, b1)))) ->
+                      (0 pad : ErasedPad ci.erasedPos paddedMask) ->
+                      (0 decoded : maskToLocalVals paddedMask projPairs = Just baseVals) ->
+                      (0 fieldsRef : RefinedFields baseVals fieldVals) ->
+                      (0 envRef : EnvRefines env refEnv) ->
+                      (0 bound : prependLocalsExact cargs fieldVals refEnv = Just prepEnv) ->
+                      (0 postRef : EnvRefines prepEnv innerEnv) ->
+                      (0 refFn : builderFnId b2 = builderFnId b1) ->
+                      (0 refParents : b2.parents = b1.parents) ->
+                      LoweredTree w innerEnv tgt sc b2 end ->
+                      CaseSelect w env tgt idx p scTy (ConCase cn ctag cargs sc :: rest) b0 end
+  SelHitConErased   : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
                       {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
-                      {0 vals : List (UOpId, Ty)} -> {0 refEnv : LocalEnv vs} ->
+                      {0 fieldVals : List LocalVal} -> {0 refEnv : LocalEnv vs} ->
                       {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
                       {0 b0, b1 : FnBuilder} -> {0 end : RegionEnd} ->
-                      (0 bound : prependLocalsExact cargs vals refEnv = Just innerEnv) ->
+                      (0 isEr : lookupLocal idx env p = VErased) ->
+                      (0 fieldsRef : RefinedFields (replicate (length cargs) VErased) fieldVals) ->
+                      (0 envRef : EnvRefines env refEnv) ->
+                      (0 bound : prependLocalsExact cargs fieldVals refEnv = Just innerEnv) ->
+                      (0 refFn : builderFnId b1 = builderFnId b0) ->
+                      (0 refParents : b1.parents = b0.parents) ->
                       LoweredTree w innerEnv tgt sc b1 end ->
+                      CaseSelect w env tgt idx p scTy (ConCase cn ctag cargs sc :: rest) b0 end
+  SelHitConStatic   : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+                      {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
+                      {0 fieldVals : List LocalVal} -> {0 refEnv : LocalEnv vs} ->
+                      {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
+                      {0 b0, b1 : FnBuilder} -> {0 end : RegionEnd} ->
+                      (0 isStat : Either (sTm : ClosedTerm ** lookupLocal idx env p = VStatic sTm)
+                                         (cTm : ClosedTerm ** caps : List (UOpId, Ty) ** lookupLocal idx env p = VStaticCap cTm caps)) ->
+                      (0 envRef : EnvRefines env refEnv) ->
+                      (0 bound : prependLocalsExact cargs fieldVals refEnv = Just innerEnv) ->
+                      LoweredTree w innerEnv tgt sc b1 end ->
+                      CaseSelect w env tgt idx p scTy (ConCase cn ctag cargs sc :: rest) b0 end
+  SelHitConWrapper  : {0 u : UOpId} -> {0 ty : Ty} -> {0 cn : Name} -> {0 ctag : Int} ->
+                      {0 cargs : Scope} -> {0 sc : CaseTree (Scope.addInner vs cargs)} ->
+                      {0 rest : List (CaseAlt vs)} -> {0 fieldVals : List LocalVal} ->
+                      {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
+                      {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
+                      (0 scrutOk : Either (lookupLocal idx env p = VRuntime u ty)
+                                          (sh : ClosedTerm ** lookupLocal idx env p = VRefined u ty sh)) ->
+                      (0 typed : tyOfNode b0 u = Just ty) ->
+                      (0 bound : prependLocalsExact cargs fieldVals env = Just innerEnv) ->
+                      (0 hasPayload : Elem (VRuntime u ty) fieldVals) ->
+                      LoweredTree w innerEnv tgt sc b0 end ->
                       CaseSelect w env tgt idx p scTy (ConCase cn ctag cargs sc :: rest) b0 end
   SelSkipDead       : {0 alt : CaseAlt vs} -> {0 rest : List (CaseAlt vs)} ->
                       {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
@@ -3239,7 +3420,7 @@ data CaseSelect : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs
 
 export
 compileTreeLeaf : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-                  {0 rhs : Term vs} -> {0 b0 : FnBuilder} -> {0 end : RegionEnd} -> {0 cid : Nat} ->
+                  {0 rhs : Term vs} -> {0 b0 : FnBuilder} -> {0 end : RegionEnd} -> {0 cid : Int} ->
                   LoweredTerm w env tgt rhs b0 DestTail end -> LoweredTree w env tgt (STerm cid rhs) b0 end
 compileTreeLeaf _ = MkLoweredTree
 

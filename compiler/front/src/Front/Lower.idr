@@ -183,7 +183,7 @@ mutual
       _ => ok Nothing)
 
   cbs : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
-        Ref RW RewriteSession -> LowerCallbacks
+        Ref RW RewriteSession -> LowerCallbacks world
   -- Partial applications evaluate their supplied arguments eagerly. Request
   -- the recursive callbacks only when a lowering operation actually runs.
   cbs world bds rw = MkCallbacks
