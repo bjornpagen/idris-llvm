@@ -48,18 +48,19 @@ noBuildsIn (nd :: ns) z with (nd.op == OpArrayBuild) proof eq
   _ | True  = absurd z
   _ | False = (\opEq => absurd (trans (sym eq) (opEqBoolTrue opEq))) :: noBuildsIn ns z
 
+0 shiftMut : {0 x : UOpId} -> {0 ms : List UOpId} ->
+             All (\n => isArrayMutation n = True -> Elem n.nodeId ms) xs ->
+             All (\n => isArrayMutation n = True -> Elem n.nodeId (x :: ms)) xs
+shiftMut [] = []
+shiftMut (p :: ps) = (\eq => There (p eq)) :: shiftMut ps
+
 collectMuts : (ns : List UOpNode) -> (ms : List UOpId ** All (\nd => isArrayMutation nd = True -> Elem nd.nodeId ms) ns)
 collectMuts [] = ([] ** [])
 collectMuts (nd :: ns) =
   let (ms ** rest) = collectMuts ns
   in case decideBool (isArrayMutation nd) of
-       IsTrue _  => (nd.nodeId :: ms ** (\_ => Here) :: shift rest)
+       IsTrue _  => (nd.nodeId :: ms ** (\_ => Here) :: shiftMut rest)
        IsFalse f => (ms ** (\t => absurd (trans (sym f) t)) :: rest)
-  where
-    0 shift : {0 x : UOpId} -> All (\n => isArrayMutation n = True -> Elem n.nodeId ms) xs ->
-              All (\n => isArrayMutation n = True -> Elem n.nodeId (x :: ms)) xs
-    shift [] = []
-    shift (p :: ps) = (\eq => There (p eq)) :: shift ps
 
 -- Bounded by exact initial live `OpArrayBuild` count: when budget hits `Z`,
 -- `bound` proves `countBuilds cur = Z` with zero runtime proof allocation.

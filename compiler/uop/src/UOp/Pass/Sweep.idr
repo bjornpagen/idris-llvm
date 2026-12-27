@@ -171,32 +171,32 @@ export
 composeGroup = GChain
 
 mutual
-  export
+  public export
   0 resolveFate : Group before after -> (u : UOpId) -> DefIn before u -> FateOut after
   resolveFate (GId Refl) u el = singleton (Survives (MkDefSite u el))
   resolveFate (GStep _ _ fate _) u el = fate u el
   resolveFate (GChain g1 g2) u el = stepFate g2 (resolveFate g1 u el)
 
-  export
+  public export
   0 stepOneFate : Group mid after -> SiteOutcome mid -> FateOut after
   stepOneFate _ (Erased r) = singleton (Erased r)
   stepOneFate g2 (Survives (MkDefSite w el)) = resolveFate g2 w el
 
-  export
+  public export
   0 stepFate : Group mid after -> FateOut mid -> FateOut after
   stepFate g2 outs = concatMapL1 (stepOneFate g2) outs
 
-export
+public export
 0 resolveIntros : Group before after -> List (FateOut after, IntroReason)
 resolveIntros (GId _) = []
 resolveIntros (GStep _ _ _ is) = map (\(s, why) => (singleton (Survives s), why)) is
 resolveIntros (GChain g1 g2) = map (mapFst (stepFate g2)) (resolveIntros g1) ++ resolveIntros g2
 
-export
+public export
 0 resolveEndpoints : Group before after -> (u : UOpId) -> DefIn before u -> List1 Endpoint
 resolveEndpoints g u el = map siteEndpoint (resolveFate g u el)
 
-export
+public export
 0 resolveIntroEndpoints : Group before after -> List (List1 Endpoint, IntroReason)
 resolveIntroEndpoints g = map (mapFst (map siteEndpoint)) (resolveIntros g)
 
@@ -1508,11 +1508,11 @@ data Edit : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
 export keep : Edit place p plain f; keep = Same
 export offer : (g : FnGraph) -> {0 group : Group f g} -> (0 paid : Rule place p plain f g group) -> Edit place p plain f; offer = Used
 
-export
+public export
 0 ruleGroup : {0 grp : Group before after} -> Rule place p plain before after grp -> Group before after
 ruleGroup _ = grp
 
-export
+public export
 0 localRule : (0 pre : LocalPre place) ->
               (0 sig : graphSignature after = graphSignature before) ->
               (0 sameName : after.fnName = before.fnName) ->
@@ -1541,7 +1541,7 @@ applyLocal : {0 before : FnGraph} -> (after : FnGraph) ->
 applyLocal after pre sig sameName fate intros law =
   Used after (localRule pre sig sameName fate intros law)
 
-export
+public export
 0 chainRule : (0 _ : Rule place p plain f mid g1) -> (0 _ : Rule place p plain mid h g2) ->
               Rule place p plain f h (GChain g1 g2)
 chainRule = RSeq
