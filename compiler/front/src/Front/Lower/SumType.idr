@@ -21,6 +21,7 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Core.TT.Var
+import Data.DPair
 import Data.List
 import Data.List.Elem
 import Data.List.Quantifiers
@@ -763,11 +764,19 @@ mutual
   checkDelayed (TDelayed dfc r inner) = Just (dfc ** r ** inner ** Refl)
   checkDelayed _ = Nothing
 
+  checkDCon : (d : Def) -> Maybe (ctag : Int ** car : Nat ** flag : Maybe (Bool, Nat) ** d = DCon ctag car flag)
+  checkDCon (DCon ctag car flag) = Just (ctag ** car ** flag ** Refl)
+  checkDCon _ = Nothing
+
+  checkTCon : (d : Def) -> Maybe (ar : Nat ** pp : NatSet ** dp : NatSet ** fl : TypeFlags ** mut : List Name ** dcons : List Name ** mdet : Maybe NatSet ** d = TCon ar pp dp fl mut (Just dcons) mdet)
+  checkTCon (TCon ar pp dp fl mut (Just dcons) mdet) = Just (ar ** pp ** dp ** fl ** mut ** dcons ** mdet ** Refl)
+  checkTCon _ = Nothing
+
   findEqWitClash : (xs : List (ClosedTerm, ClosedTerm)) ->
                    Maybe (p : (ClosedTerm, ClosedTerm) ** (Elem p xs, rigidConflict (fst p) (snd p) = True))
   findEqWitClash [] = Nothing
-  findEqWitClash (p@(lhs, rhs) :: rest) = case checkBoolEq (rigidConflict lhs rhs) of
-    Right clash => Just (p ** (Here, clash))
+  findEqWitClash ((lhs, rhs) :: rest) = case checkBoolEq (rigidConflict lhs rhs) of
+    Right clash => Just ((lhs, rhs) ** (Here, clash))
     Left _      => case findEqWitClash rest of
       Just (q ** (inRest, clash)) => Just (q ** (There inRest, clash))
       Nothing => Nothing
@@ -827,12 +836,12 @@ mutual
     let failEv : String -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
         failEv why = failE (refuse RefType fc ("cannot certify constructor field layout (" ++ why ++ "): " ++ show fDom ++ " -> " ++ show fTy)
                               "report internal sum layout mismatch")
-        trySeqOrSum : Nat -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
-        trySeqOrSum sid = case checkMaybeEq (tyConHead fDom) of
+        trySeqOrSum : (sid : Nat) -> (0 fTyEq : fTy = TSum sid) -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
+        trySeqOrSum sid fTyEq = case checkMaybeEq (tyConHead fDom) of
           Left _ => failEv "expected TyCon head"
           Right (Element (tn', args') headEq) =>
             case checkBoolEq (nominalMatches reg sid tn' args') of
-              Right regOk => ok (FieldSum headEq regOk)
+              Right regOk => ok (rewrite fTyEq in FieldSum headEq regOk)
               Left _ =>
                 let listTy = NS basicsNS (knownUN KList) in
                 bindL (resolveTyConHeadW fDom) $ \case
@@ -844,7 +853,7 @@ mutual
                         bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
                           case checkBoolEq (nominalMatches reg sid listTy [elemCanon]) of
                             Left _ => failEv "sequence-canonical List mismatch"
-                            Right regOk => ok (FieldListSeqCanon hd isList canonOk regOk)
+                            Right regOk => ok (rewrite fTyEq in FieldListSeqCanon hd isList canonOk regOk)
                     [elemArg, lenArg] => do
                       Right (Just cert) <- discoverSequenceCertByDecl tgd tdecl
                         | Left rej => failE (refuseSequenceRep fc rej)
@@ -852,7 +861,7 @@ mutual
                       bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
                         case checkBoolEq (nominalMatches reg sid listTy [elemCanon]) of
                           Left _ => failEv "sequence carrier List mismatch"
-                          Right regOk => ok (FieldSeqCarrier hd cert canonOk regOk)
+                          Right regOk => ok (rewrite fTyEq in FieldSeqCarrier hd cert canonOk regOk)
                     _ => failEv "nominal sum mismatch"
         tryWrapper : Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
         tryWrapper = bindL (resolveTyConHeadW fDom) $ \case
@@ -919,29 +928,29 @@ mutual
                         ok (FieldDelayed delEq innerEv)
                     _ => case (tyConHead fDom, fTy) of
                       (Just _, TSum sid) =>
-                        trySeqOrSum sid >>= \case
+                        trySeqOrSum sid Refl >>= \case
                           Right ev => ok ev
                           Left _   => tryWrapper
                       _ => tryWrapper
 
-  certifyTelescope : {0 world : CheckedWorld} -> {0 bMap : IntMap ClosedTerm} ->
+  certifyTelescope : {0 world : CheckedWorld} -> (bMap : IntMap ClosedTerm) ->
                      (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
                      {0 vs : Scope} -> (sub : SubstEnv vs []) ->
                      (tm : Term vs) -> (fts : List Ty) ->
                      LowerM {world} (TelescopeFields world reg bMap pos sub tm fts)
-  certifyTelescope reg tbl fc pos sub tm [] = case checkBoolEq (isPiTerm tm) of
+  certifyTelescope _ reg tbl fc pos sub tm [] = case checkBoolEq (isPiTerm tm) of
     Left noMore => ok (TFieldsDone noMore)
     Right _ => failE (refuse RefType fc "constructor telescope has more live fields than lowered layout" "report internal sum layout mismatch")
-  certifyTelescope reg tbl fc pos sub tm (fTy :: rest) = case tm of
+  certifyTelescope bMap reg tbl fc pos sub tm (fTy :: rest) = case tm of
     Bind bfc x (Pi bfc2 rig info dom) sc =>
       let v = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap)
       in case checkBoolEq (isErased rig) of
         Right erEq =>
-          bindL (certifyTelescope reg tbl fc (S pos) (v :: sub) sc (fTy :: rest)) $ \tl =>
+          bindL (certifyTelescope bMap reg tbl fc (S pos) (v :: sub) sc (fTy :: rest)) $ \tl =>
             ok (TFieldsSkip erEq tl)
         Left liveEq =>
           bindL (certifyField [] reg tbl fc pos (instantiateAll sub dom) fTy) $ \fEv =>
-          bindL (certifyTelescope reg tbl fc (S pos) (v :: sub) sc rest) $ \tl =>
+          bindL (certifyTelescope bMap reg tbl fc (S pos) (v :: sub) sc rest) $ \tl =>
             ok (TFieldsLive liveEq fEv tl)
     _ => failE (refuse RefType fc "constructor telescope ended before lowered field list" "report internal sum layout mismatch")
 
@@ -950,23 +959,22 @@ mutual
                 LowerM {world} (CtorEvidence world reg keyArgs dc)
   certifyCtor reg tbl fc keyArgs dc mSpec = bindL (resolveNamedDeclW dc) $ \case
     Nothing => failE (refuse RefUnsupported fc ("missing data constructor declaration " ++ show dc) "ensure all imported data constructors are available")
-    Just (cgd ** cdecl ** dcOk) => case cgd.definition of
-      DCon ctag car flag => case mSpec of
+    Just (cgd ** cdecl ** dcOk) => case checkDCon cgd.definition of
+      Just (ctag ** car ** flag ** dconEq) => case mSpec of
         Nothing => case checkMaybeEq (bindCtorIndices cgd.type keyArgs) of
-          Left clashEq => ok (CtorEvImpossible car cdecl dcOk Refl (ConflictIndices clashEq))
+          Left clashEq => ok (CtorEvImpossible car cdecl dcOk dconEq (ConflictIndices clashEq))
           Right (Element bMap boundOk) => case findEqWitClash (instCtorEqWitnesses bMap cgd.type) of
             Just ((lhs, rhs) ** (hasEq, clashEq)) =>
-              ok (CtorEvImpossible car cdecl dcOk Refl (ConflictEqWitness boundOk hasEq clashEq))
+              ok (CtorEvImpossible car cdecl dcOk dconEq (ConflictEqWitness boundOk hasEq clashEq))
             Nothing => failE (refuse RefType fc ("cannot construct total conflict proof for impossible constructor " ++ show dc)
                                 "check GADT index contradiction proof")
         Just fts =>
-          let erasedPos = ctorErasedMask cgd.type in
-          case (decEq (length erasedPos) car, checkMaybeEq (bindCtorIndices cgd.type keyArgs)) of
+          case (decEq (length (ctorErasedMask cgd.type)) car, checkMaybeEq (bindCtorIndices cgd.type keyArgs)) of
             (Yes arityOk, Right (Element bMap boundOk)) =>
-              bindL (certifyTelescope {bMap} reg tbl fc 0 [] cgd.type fts) $ \telPrf =>
-                ok (CtorEvLive car cdecl dcOk Refl erasedPos Refl arityOk boundOk fts telPrf)
+              bindL (certifyTelescope bMap reg tbl fc 0 [] cgd.type fts) $ \telPrf =>
+                ok (CtorEvLive car cdecl dcOk dconEq (ctorErasedMask cgd.type) Refl arityOk boundOk fts telPrf)
             _ => failE (refuse RefType fc ("constructor arity or index mismatch for " ++ show dc) "report internal sum layout mismatch")
-      _ => failE (refuse RefType fc ("expected DCon declaration for " ++ show dc) "ensure constructor belongs to checked world")
+      Nothing => failE (refuse RefType fc ("expected DCon declaration for " ++ show dc) "ensure constructor belongs to checked world")
 
   certifyAllCtors : {0 world : CheckedWorld} -> (reg : SumRegistry world) -> ClosTable -> FC ->
                     (keyArgs : List ClosedTerm) -> (dcons : List Name) ->
@@ -999,8 +1007,8 @@ mutual
       | Nothing => failE (refuse RefUnsupported fc ("unknown type constructor " ++ show fullN)
                             "import the module defining this data type")
     let declName = declarationName tdecl
-    case tdef.definition of
-      TCon ar paramPos detPos fl mut (Just dcons) mdet =>
+    case checkTCon tdef.definition of
+      Just (ar ** paramPos ** detPos ** fl ** mut ** dcons ** mdet ** tconEq) =>
         case (checkBoolEq fl.external, checkBoolEq (distinctNames dcons)) of
           (Right _, _) => failE (refuse RefRawPointer fc ("external opaque type " ++ show declName ++ " is not supported")
                                    "replace external host pointers with algebraic data types")
@@ -1014,7 +1022,7 @@ mutual
               No _ => failE (refuse RefPolymorphism fc ("wrong type argument count for " ++ show declName)
                                "supply all declared type arguments")
               Yes arOk =>
-                case reserveNominalSum st0.sumReg tdecl Refl closedEq uniqEq keyArgs arOk of
+                case reserveNominalSum st0.sumReg tdecl tconEq closedEq uniqEq keyArgs arOk of
                   Left existing => ok existing
                   Right (sid ** (reg1, pend)) => withinLayout ReserveSum fc declName (map termKey keyArgs) $ do
                     st1 <- get LSt
@@ -1023,7 +1031,7 @@ mutual
                     update LSt { sumReg := reg1 }
                     bindL (lowerCtorSpecs fc relPos keyArgs dcons) $ \specs => do
                       st2 <- get LSt
-                      case checkBoolEq (isPendingAt st2.sumReg sid declName keyArgs) of
+                      case checkBoolEq (isPendingAt st2.sumReg sid (declarationName tdecl) keyArgs) of
                         Left _ => failE (refuse RefType fc ("nominal sum reservation expired for " ++ show declName)
                                            "report internal sum reservation conflict")
                         Right stillPending =>
@@ -1036,7 +1044,7 @@ mutual
                               else do
                                 update LSt { sumReg := regFin }
                                 ok sid
-      _ => failE (refuse RefUnsupported fc ("expected concrete TCon for " ++ show declName)
+      Nothing => failE (refuse RefUnsupported fc ("expected concrete TCon for " ++ show declName)
                       "ensure type aliases normalize to concrete data types")
 
   -- Decide the entire telescope before allocating a signature. A single

@@ -4258,17 +4258,17 @@ data TelescopeFields : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                        (0 tm : Term vs) -> (0 fTys : List Ty) -> Type where
   TFieldsDone  : (0 noMorePi : isPiTerm tm = False) ->
                  TelescopeFields w reg bMap pos sub tm []
-  TFieldsSkip  : {0 x : Name} -> {0 bfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
+  TFieldsSkip  : {0 x : Name} -> {0 bfc, pfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
                  {0 dom : Term vs} -> {0 sc : Term (x :: vs)} -> {0 rest : List Ty} ->
                  (0 erased : isErased rig = True) ->
                  TelescopeFields w reg bMap (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest ->
-                 TelescopeFields w reg bMap pos sub (Bind bfc x (Pi bfc rig info dom) sc) rest
-  TFieldsLive  : {0 x : Name} -> {0 bfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
+                 TelescopeFields w reg bMap pos sub (Bind bfc x (Pi pfc rig info dom) sc) rest
+  TFieldsLive  : {0 x : Name} -> {0 bfc, pfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
                  {0 dom : Term vs} -> {0 sc : Term (x :: vs)} -> {0 fTy : Ty} -> {0 rest : List Ty} ->
                  (0 live : isErased rig = False) ->
                  FieldEvidence w reg bMap pos (instantiateAll sub dom) fTy ->
                  TelescopeFields w reg bMap (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest ->
-                 TelescopeFields w reg bMap pos sub (Bind bfc x (Pi bfc rig info dom) sc) (fTy :: rest)
+                 TelescopeFields w reg bMap pos sub (Bind bfc x (Pi pfc rig info dom) sc) (fTy :: rest)
 
 ||| Checked evidence for one constructor of a nominal sum specialization.
 ||| Constructor erasure mask is derived strictly from `cgd.type`; field types
