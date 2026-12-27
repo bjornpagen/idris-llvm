@@ -355,6 +355,22 @@ rootSpecsEqToParams {f1} {f2} eq =
         (trans (cong (fromMaybe []) eq)
                (sym (maybeMapFromMaybe UOp.Arena.argSpec f1.rootArgs)))
 
+0 maybeParamsBridge : (a1, a2 : Maybe (List BlockArg)) ->
+                      isJust a1 = True -> isJust a2 = True ->
+                      maybe [] (map UOp.Arena.argSpec) a2 = maybe [] (map UOp.Arena.argSpec) a1 ->
+                      map (map UOp.Arena.argSpec) a2 = map (map UOp.Arena.argSpec) a1
+maybeParamsBridge Nothing  _        r1 _  _  = absurd r1
+maybeParamsBridge (Just _) Nothing  _  r2 _  = absurd r2
+maybeParamsBridge (Just _) (Just _) _  _  eq = cong Just eq
+
+export
+0 rootParamsBridge : {0 f1, f2 : FnGraph} ->
+                     (0 r1 : isJust f1.rootArgs = True) ->
+                     (0 r2 : isJust f2.rootArgs = True) ->
+                     f2.params = f1.params ->
+                     RootParamSpecs f2 = RootParamSpecs f1
+rootParamsBridge {f1} {f2} r1 r2 eq = maybeParamsBridge f1.rootArgs f2.rootArgs r1 r2 eq
+
 0 consInj : {0 a : Type} -> {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> (x = y, xs = ys)
 consInj Refl = (Refl, Refl)
 
@@ -1690,43 +1706,67 @@ record DirectCallerStepProof {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0 
                              (0 callerBefore, callerAfter : FnGraph) where
   constructor MkDirectCallerStepProof
   0 noFaults : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod callerBefore args h) ->
+               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
                (k : Nat) -> (NoMachineFault (runFnWith oracle k before.mod.fns callerBefore args h),
                              NoMachineFault (runFnWith oracle k after.mod.fns callerAfter args h))
   0 fwdMatch : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod callerBefore args h) ->
+               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
                (k1 : Nat) -> (fin1 : Finished (runFnWith oracle k1 before.mod.fns callerBefore args h)) ->
                (k2 : Nat ** fin2 : Finished (runFnWith oracle k2 after.mod.fns callerAfter args h) **
                  MatchObs (runFnWith oracle k1 before.mod.fns callerBefore args h)
                           (runFnWith oracle k2 after.mod.fns callerAfter args h) fin1 fin2)
   0 bwdMatch : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod callerBefore args h) ->
+               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
                (k2 : Nat) -> (fin2 : Finished (runFnWith oracle k2 after.mod.fns callerAfter args h)) ->
                (k1 : Nat ** fin1 : Finished (runFnWith oracle k1 before.mod.fns callerBefore args h) **
                  MatchObs (runFnWith oracle k1 before.mod.fns callerBefore args h)
                           (runFnWith oracle k2 after.mod.fns callerAfter args h) fin1 fin2)
   0 traceFwd : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod callerBefore args h) ->
+               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
                (k1 : Nat) -> (k2 : Nat **
                  ObsTracePrefix (OutcomeHeap (runFnWith oracle k1 before.mod.fns callerBefore args h))
                                 (OutcomeHeap (runFnWith oracle k2 after.mod.fns callerAfter args h)))
   0 traceBwd : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod callerBefore args h) ->
+               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
                (k2 : Nat) -> (k1 : Nat **
                  ObsTracePrefix (OutcomeHeap (runFnWith oracle k2 after.mod.fns callerAfter args h))
                                 (OutcomeHeap (runFnWith oracle k1 before.mod.fns callerBefore args h)))
 
-0 stepProofToRunsEquiv : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                         {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                         {0 callerBefore, callerAfter : FnGraph} ->
-                         DirectCallerStepProof before after callerBefore callerAfter ->
-                         ModFnPairObs imports plain before.mod after.mod (Just callerBefore) (Just callerAfter)
-stepProofToRunsEquiv p oracle okO args h entry =
+export
+0 stepProofToFnModLaw : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
+                        {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
+                        {0 callerBefore, callerAfter : FnGraph} ->
+                        DirectCallerStepProof before after callerBefore callerAfter ->
+                        FnModLaw before after callerBefore callerAfter
+stepProofToFnModLaw p oracle okO args h entry =
   ( p.noFaults oracle okO args h entry
   , p.fwdMatch oracle okO args h entry
   , p.bwdMatch oracle okO args h entry
   , p.traceFwd oracle okO args h entry
   , p.traceBwd oracle okO args h entry )
+
+export
+0 fnModLawToStepProof : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
+                        {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
+                        {0 f1, f2 : FnGraph} ->
+                        FnModLaw before after f1 f2 ->
+                        DirectCallerStepProof before after f1 f2
+fnModLawToStepProof law =
+  MkDirectCallerStepProof
+    (\oracle, okO, args, h, entry => let (nf, _, _, _, _) = law oracle okO args h entry in nf)
+    (\oracle, okO, args, h, entry => let (_, fw, _, _, _) = law oracle okO args h entry in fw)
+    (\oracle, okO, args, h, entry => let (_, _, bw, _, _) = law oracle okO args h entry in bw)
+    (\oracle, okO, args, h, entry => let (_, _, _, tf, _) = law oracle okO args h entry in tf)
+    (\oracle, okO, args, h, entry => let (_, _, _, _, tb) = law oracle okO args h entry in tb)
+
+export
+0 stepProofToRootObs : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
+                       {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
+                       {0 callerBefore, callerAfter : FnGraph} ->
+                       Elem callerBefore before.mod.fns ->
+                       DirectCallerStepProof before after callerBefore callerAfter ->
+                       ModFnPairObs imports plain before.mod after.mod (Just callerBefore) (Just callerAfter)
+stepProofToRootObs el p = fnModLawToRootObs el (stepProofToFnModLaw p)
 
 0 stepRelNoFault : {0 o1, o2 : EvalOutcome} -> StepOutcomeRel o1 o2 -> (NoMachineFault o1, NoMachineFault o2)
 stepRelNoFault (StepBothFuel _ _)    = ((), ())
@@ -1756,7 +1796,7 @@ export
   {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
   {0 callerBefore, callerAfter : FnGraph} ->
   (0 rel : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-           (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod callerBefore args h) ->
+           (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
            (k : Nat) -> StepOutcomeRel (runFnWith oracle k before.mod.fns callerBefore args h)
                                        (runFnWith oracle k after.mod.fns callerAfter args h)) ->
   DirectCallerStepProof before after callerBefore callerAfter
@@ -1777,11 +1817,11 @@ export
   {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
   {0 callerBefore, callerAfter : FnGraph} ->
   (0 atZero : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-              (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod callerBefore args h) ->
+              (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
               (h0 : Heap ** (runFnWith oracle Z before.mod.fns callerBefore args h = OutFault FaultOutOfFuel h0,
                              ObsTracePrefix h0 (OutcomeHeap (runFnWith oracle Z after.mod.fns callerAfter args h))))) ->
   (0 shifted : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod callerBefore args h) ->
+               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
                (k : Nat) -> StepOutcomeRel (runFnWith oracle (S k) before.mod.fns callerBefore args h)
                                            (runFnWith oracle k after.mod.fns callerAfter args h)) ->
   DirectCallerStepProof before after callerBefore callerAfter
@@ -1847,7 +1887,8 @@ otherRootToPairSim (UnchangedRootEv _ hitB hitA ok same) =
   rewrite hitB in rewrite hitA in
     (Refl, Refl, \oracle, okO, args, h, entry => runsSameSteps (ok oracle okO args h entry) (same oracle okO args h entry))
 otherRootToPairSim (StepRootEv _ _ hitB hitA specsEq retEq steps) =
-  rewrite hitB in rewrite hitA in (specsEq, retEq, stepProofToRunsEquiv steps)
+  let 0 el = findElem (\x => x.fnId == rid) before.mod.fns hitB
+  in rewrite hitB in rewrite hitA in fnModLawToPairSim specsEq retEq el (stepProofToFnModLaw steps)
 
 -- Root-level contracts: `ModuleSim` is CONSTRUCTED from operational step evidence,
 -- never assumed as a field (HQ 17:00 UTC).
@@ -1884,6 +1925,15 @@ record DirectTransferContract {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0
                     OtherRootEv before after rid
 
 export
+0 directTransferCallerLaw : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
+                            {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
+                            {0 callerId, workerId : FnId} -> {0 beforeSiteId, afterSiteId : UOpId} ->
+                            {0 sid : Nat} -> {0 packRen : List (UOpId, UOpId)} ->
+                            (c : DirectTransferContract before after callerId workerId beforeSiteId afterSiteId sid packRen) ->
+                            FnModLaw before after c.callerBefore c.callerAfter
+directTransferCallerLaw c = stepProofToFnModLaw c.callerStepOk
+
+export
 0 directTransferModuleSim : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
                             {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
                             {0 callerId, workerId : FnId} -> {0 beforeSiteId, afterSiteId : UOpId} ->
@@ -1893,8 +1943,10 @@ export
 directTransferModuleSim c =
   MkModuleSim c.sameRoots c.sameSums $ \rid, isRoot =>
     case decEq rid callerId of
-      Yes eq => rewrite eq in rewrite c.callerBFound in rewrite c.callerAFound in
-                  (c.callerSpecsEq, c.rootRetFixed, stepProofToRunsEquiv c.callerStepOk)
+      Yes eq =>
+        let 0 el = findElem (\f => f.fnId == callerId) before.mod.fns c.callerBFound
+        in rewrite eq in rewrite c.callerBFound in rewrite c.callerAFound in
+             fnModLawToPairSim c.callerSpecsEq c.rootRetFixed el (stepProofToFnModLaw c.callerStepOk)
       No neq => otherRootToPairSim (c.otherRootsOk rid isRoot neq)
 
 export
