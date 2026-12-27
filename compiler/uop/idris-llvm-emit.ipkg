@@ -9,7 +9,8 @@ brief = "Typed planning, LLVM emission and replay"
 
 sourcedir = "src"
 builddir = "build/pipeline"
-depends = base, idris-linear, idris-array, idris-concurrency, idris-llvm-pipeline, idris-llvm-checker
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-pipeline, idris-llvm-checker, idris-hash
+opts = "--total"
 
 modules
   = UOp.Schedule.Legality, UOp.Schedule.Search
@@ -17,12 +18,16 @@ modules
   , UOp.Emit.LLVM.Contraction
   , UOp.Emit.Analysis
   , UOp.Emit.LLVM.PieceLayout
+  , UOp.Proofs.Emit.LLVM.PieceLayout
   , UOp.Emit.LLVM.Release
   , UOp.Emit.Error
+  , UOp.Proofs.Emit.Delivery
   , UOp.Emit.Delivery
+  , UOp.Proofs.Emit.LLVM.Shard
   , UOp.Emit.LLVM.Shard
   , UOp.Emit.TimeTrace
   , UOp.Emit.Stack
+  , UOp.Proofs.Emit.Stack
   , UOp.Emit.Driver
   , UOp.Emit.LLVM.Types
   , UOp.Emit.LLVM.Constants
