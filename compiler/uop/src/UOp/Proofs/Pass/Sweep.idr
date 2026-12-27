@@ -362,13 +362,8 @@ StaticPromoteStepLaw =
         = Right (Cell (MkCtorTag sid cid) (map Whole vs))
     , map Builtin.fst (contents {k = Cells} (At h.next) (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h)))
         = Right (Cell (MkCtorTag sid cid) (map Whole vs))
-    , (tu, tv : UOpId) -> (tr : RegionId) ->
-      ( nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
-          [(TSum sid ** VCell (At h.next))] (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
-          = Done (Right (word W32 Unsigned (cast cid), snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h)))
-      , nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
-          [(TSum sid ** VCell (At h.next))] (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
-          = Done (Right (word W32 Unsigned (cast cid), snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))) )
+    , map Builtin.fst (contents {k = Cells} (At h.next) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h)))
+        = map Builtin.fst (contents {k = Cells} (At h.next) (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h)))
     , (site : Site) -> (idx : Nat) -> (t : Ty) ->
       readField site idx t [(TSum sid ** VCell (At h.next))] (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
         = readField site idx t [(TSum sid ** VCell (At h.next))] (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
@@ -403,13 +398,8 @@ StaticPromoteStepLaw =
       = Right (Cell (MkCtorTag sid cid) (map Whole vs))
   , map Builtin.fst (contents {k = Cells} (At nx) (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
       = Right (Cell (MkCtorTag sid cid) (map Whole vs))
-  , (tu, tv : UOpId) -> (tr : RegionId) ->
-    ( nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
-        [(TSum sid ** VCell (At nx))] (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
-        = Done (Right (word W32 Unsigned (cast cid), snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
-    , nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
-        [(TSum sid ** VCell (At nx))] (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
-        = Done (Right (word W32 Unsigned (cast cid), snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))) )
+  , map Builtin.fst (contents {k = Cells} (At nx) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
+      = map Builtin.fst (contents {k = Cells} (At nx) (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
   , (site : Site) -> (idx : Nat) -> (t : Ty) ->
     readField site idx t [(TSum sid ** VCell (At nx))] (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
       = readField site idx t [(TSum sid ** VCell (At nx))] (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
@@ -437,7 +427,7 @@ staticCellObs _ _ _ sid cid vs nx objs cafs frames traceRev allocsMade rcOpsCoun
   rewrite plEq in rewrite eqNx in
     ( Refl
     , Refl
-    , \_, _, _ => (Refl, rewrite eqNx in Refl)
+    , Refl
     , \_, idx, _ => case headDropAllWhole idx (map Whole vs) (mapWholeAll vs) of
         Left eq => rewrite eq in Refl
         Right (_ ** eq) => rewrite eq in Refl
@@ -526,15 +516,12 @@ nestedConstPromoObs with (decEqTy (TInt W64 Signed) (TInt W64 Signed))
   _ | No no = void (no Refl)
   _ | Yes Refl = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
-failing "Can't solve constraint"
+failing "Mismatch between"
   0 negStaticPromoteChangedTag :
-    (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
-    (tu, tv : UOpId) -> (tr : RegionId) ->
     let (_, hS) = Sweep.nestedStaticOuter
-    in nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
-         [(TSum 0 ** VCell (At 2))] hS
-         = Done (Right (word W32 Unsigned 0, hS))
-  negStaticPromoteChangedTag _ _ _ _ _ _ = Refl
+    in map Builtin.fst (contents {k = Cells} (At 2) hS)
+         = Right (Cell (MkCtorTag 0 0) (nestedOuterFields (VCell (At 1))))
+  negStaticPromoteChangedTag = Refl
 
 failing "Mismatch between"
   0 negStaticDropUniqueOk :
