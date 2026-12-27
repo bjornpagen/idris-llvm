@@ -247,40 +247,40 @@ cmpLt m n with (lte (S m) n) proof p
   _ | True  = IsLt (lteBoolSound (S m) n p)
   _ | False = NotLt (fromLteSucc (lteFalseGe (S m) n p))
 
-splitMid : (span : Nat) -> (0 ge2 : LTE 2 span) -> Subset Nat (\k => (LTE 1 k, LT k span))
-splitMid span ge2 =
-  let m = divNatNZ span 2 ItIsSucc
-  in case (cmpLt 0 m, cmpLt m span) of
-       (IsLt gt0, IsLt ltSpan) => Element m (gt0, ltSpan)
-       _                       => Element 1 (LTESucc LTEZero, ge2)
+splitMid : (sp : Nat) -> (0 ge2 : LTE 2 sp) -> Subset Nat (\k => (LTE 1 k, LT k sp))
+splitMid sp ge2 =
+  let m = divNatNZ sp 2 ItIsSucc
+  in case (cmpLt 0 m, cmpLt m sp) of
+       (IsLt gt0, IsLt ltSp) => Element m (gt0, ltSp)
+       _                     => Element 1 (LTESucc LTEZero, ge2)
 
--- Balanced interval trie over the bounded slot domain `[0, span)` tracking
+-- Balanced interval trie over the bounded slot domain `[0, sp)` tracking
 -- the exact count of still-unseen slots in the type index.
-data SlotMap : (0 span : Nat) -> (0 unseen : Nat) -> Type where
-  AllUnseen : SlotMap span span
-  OneSeen   : (slot : Nat) -> (0 inSpan : LT slot span) ->
+data SlotMap : (0 sp : Nat) -> (0 unseen : Nat) -> Type where
+  AllUnseen : SlotMap sp sp
+  OneSeen   : (slot : Nat) -> (0 inSpan : LT slot sp) ->
               (sid : Nat) -> (shape : WireShape) ->
-              SlotMap span (minus span 1)
+              SlotMap sp (minus sp 1)
   Split     : (leftSpan : Nat) ->
               (0 leftGe1 : LTE 1 leftSpan) ->
-              (0 leftLt : LT leftSpan span) ->
+              (0 leftLt : LT leftSpan sp) ->
               SlotMap leftSpan lu ->
-              SlotMap (minus span leftSpan) ru ->
-              SlotMap span (lu + ru)
+              SlotMap (minus sp leftSpan) ru ->
+              SlotMap sp (lu + ru)
 
-data ClaimRes : (0 span : Nat) -> (0 unseen : Nat) -> Type where
-  Claimed : (next : SlotMap span u') -> (0 step : S u' = unseen) -> ClaimRes span unseen
-  Matched : ClaimRes span unseen
-  Refused : WasmRefusal -> ClaimRes span unseen
+data ClaimRes : (0 sp : Nat) -> (0 unseen : Nat) -> Type where
+  Claimed : (next : SlotMap sp u') -> (0 step : S u' = unseen) -> ClaimRes sp unseen
+  Matched : ClaimRes sp unseen
+  Refused : WasmRefusal -> ClaimRes sp unseen
 
-splitPair : (span : Nat) -> (0 acc : SizeAccessible span) -> (0 ge2 : LTE 2 span) ->
-            (s : Nat) -> (0 sIn : LT s span) -> (prevSid : Nat) -> (prevShape : WireShape) ->
-            (idx : Nat) -> (0 idxIn : LT idx span) -> (sid : Nat) -> (shape : WireShape) ->
-            ClaimRes span (minus span 1)
-splitPair span (Access rec) ge2 s sIn prevSid prevShape idx idxIn sid shape =
-  let Element mid (mGe1, mLt) = splitMid span ge2
-      rSpan = minus span mid
-      rLt : LT rSpan span = minusPosLt span mid (transitive (LTESucc LTEZero) mLt) mGe1
+splitPair : (sp : Nat) -> (0 acc : SizeAccessible sp) -> (0 ge2 : LTE 2 sp) ->
+            (s : Nat) -> (0 sIn : LT s sp) -> (prevSid : Nat) -> (prevShape : WireShape) ->
+            (idx : Nat) -> (0 idxIn : LT idx sp) -> (sid : Nat) -> (shape : WireShape) ->
+            ClaimRes sp (minus sp 1)
+splitPair sp (Access rec) ge2 s sIn prevSid prevShape idx idxIn sid shape =
+  let Element mid (mGe1, mLt) = splitMid sp ge2
+      rSpan = minus sp mid
+      rLt : LT rSpan sp = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
   in case (cmpLt s mid, cmpLt idx mid) of
        (IsLt sL, IsLt idxL) =>
          let mGe2 : LTE 2 mid = case cmpLt idx s of
@@ -289,58 +289,58 @@ splitPair span (Access rec) ge2 s sIn prevSid prevShape idx idxIn sid shape =
                  IsLt lt => ge2OfLtLt s idx mid lt idxL
                  NotLt _ => ge2
          in case splitPair mid (rec mid mLt) mGe2 s sL prevSid prevShape idx idxL sid shape of
-              Claimed lNext stepL => Claimed (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid span _ mLt stepL)
+              Claimed lNext stepL => Claimed (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
               Matched             => Matched
               Refused why         => Refused why
        (IsLt sL, NotLt idxR) =>
-         let idxInR : LT (minus idx mid) rSpan = ltRightOfSplit idx mid span idxR idxIn
+         let idxInR : LT (minus idx mid) rSpan = ltRightOfSplit idx mid sp idxR idxIn
              lLeaf = OneSeen s sL prevSid prevShape
              rLeaf = OneSeen (minus idx mid) idxInR sid shape
-         in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid span mGe1 mLt)
+         in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
        (NotLt sR, IsLt idxL) =>
-         let sInR : LT (minus s mid) rSpan = ltRightOfSplit s mid span sR sIn
+         let sInR : LT (minus s mid) rSpan = ltRightOfSplit s mid sp sR sIn
              lLeaf = OneSeen idx idxL sid shape
              rLeaf = OneSeen (minus s mid) sInR prevSid prevShape
-         in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid span mGe1 mLt)
+         in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
        (NotLt sR, NotLt idxR) =>
-         let sInR : LT (minus s mid) rSpan = ltRightOfSplit s mid span sR sIn
-             idxInR : LT (minus idx mid) rSpan = ltRightOfSplit idx mid span idxR idxIn
+         let sInR : LT (minus s mid) rSpan = ltRightOfSplit s mid sp sR sIn
+             idxInR : LT (minus idx mid) rSpan = ltRightOfSplit idx mid sp idxR idxIn
              rGe2 : LTE 2 rSpan = case cmpLt idx s of
                IsLt lt  => ge2OfLtLt (minus idx mid) (minus s mid) rSpan (subLtSub idx s mid idxR lt) sInR
                NotLt le => case cmpLt s idx of
                  IsLt lt => ge2OfLtLt (minus s mid) (minus idx mid) rSpan (subLtSub s idx mid sR lt) idxInR
                  NotLt _ => ge2
          in case splitPair rSpan (rec rSpan rLt) rGe2 (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape of
-              Claimed rNext stepR => Claimed (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid span _ mLt stepR)
+              Claimed rNext stepR => Claimed (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
               Matched             => Matched
               Refused why         => Refused why
 
-claimSlot : (span : Nat) -> SlotMap span unseen ->
-            (idx : Nat) -> (0 idxIn : LT idx span) ->
+claimSlot : (sp : Nat) -> SlotMap sp unseen ->
+            (idx : Nat) -> (0 idxIn : LT idx sp) ->
             (sid : Nat) -> (shape : WireShape) ->
-            ClaimRes span unseen
-claimSlot span AllUnseen idx idxIn sid shape =
-  Claimed (OneSeen idx idxIn sid shape) (minusOneSucc span (transitive (LTESucc LTEZero) idxIn))
-claimSlot span (OneSeen s sIn prevSid prevShape) idx idxIn sid shape =
+            ClaimRes sp unseen
+claimSlot sp AllUnseen idx idxIn sid shape =
+  Claimed (OneSeen idx idxIn sid shape) (minusOneSucc sp (transitive (LTESucc LTEZero) idxIn))
+claimSlot sp (OneSeen s sIn prevSid prevShape) idx idxIn sid shape =
   case cmpLt idx s of
     IsLt idxLtS =>
-      splitPair span (sizeAccessible span) (ge2OfLtLt idx s span idxLtS sIn) s sIn prevSid prevShape idx idxIn sid shape
+      splitPair sp (sizeAccessible sp) (ge2OfLtLt idx s sp idxLtS sIn) s sIn prevSid prevShape idx idxIn sid shape
     NotLt _ => case cmpLt s idx of
       IsLt sLtIdx =>
-        splitPair span (sizeAccessible span) (ge2OfLtLt s idx span sLtIdx idxIn) s sIn prevSid prevShape idx idxIn sid shape
+        splitPair sp (sizeAccessible sp) (ge2OfLtLt s idx sp sLtIdx idxIn) s sIn prevSid prevShape idx idxIn sid shape
       NotLt _ =>
         if prevSid == sid && eqWireShape prevShape shape
           then Matched
           else Refused RefInconsistentShape
-claimSlot span (Split leftSpan lGe1 lLt l r) idx idxIn sid shape =
+claimSlot sp (Split leftSpan lGe1 lLt l r) idx idxIn sid shape =
   case cmpLt idx leftSpan of
     IsLt idxL => case claimSlot leftSpan l idx idxL sid shape of
       Claimed lNext stepL => Claimed (Split leftSpan lGe1 lLt lNext r) (cong (+ _) stepL)
       Matched             => Matched
       Refused why         => Refused why
     NotLt idxR =>
-      let rSpan = minus span leftSpan
-          idxInR : LT (minus idx leftSpan) rSpan = ltRightOfSplit idx leftSpan span idxR idxIn
+      let rSpan = minus sp leftSpan
+          idxInR : LT (minus idx leftSpan) rSpan = ltRightOfSplit idx leftSpan sp idxR idxIn
       in case claimSlot rSpan r (minus idx leftSpan) idxInR sid shape of
            Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (rewrite plusSuccRightSucc _ _ in cong (_ +) stepR)
            Matched             => Matched
@@ -395,8 +395,8 @@ descriptors ctx defs fs = do
       let lt = workStepLt _ _ (length rest) (length back') (length back) dec
       (txt ::) <$> go defIdx slots' rest back' (rec _ lt)
     go defIdx slots [] back (Access rec) with (reverse back) proof revEq
-      _ | [] => Right []
-      _ | (MkPendingSlot si shape :: rest) => do
+      _ | [] = Right []
+      _ | (MkPendingSlot si shape :: rest) = do
         (txt, moreFields) <- sumSpec ctx defIdx si shape
         MkDiscoverRes slots' back' dec <- discover defIdx slots [] moreFields
         let lt = workFlipStepLt _ _ (length rest) (length back') back (cong length revEq) dec

@@ -59,64 +59,78 @@ subLtSub (S a) (S b) (S c) (LTESucc ca) (LTESucc lt) = subLtSub a b c ca lt
 public export
 0 ltLeftOfSplit : (idx, base, mid : Nat) -> LTE base idx -> LT idx (base + mid) ->
                   LT (minus idx base) mid
-ltLeftOfSplit idx     Z        mid _             lt           = lt
+ltLeftOfSplit idx     Z        mid _             lt           = rewrite minusZeroRight idx in lt
 ltLeftOfSplit Z       (S _)    _   bLe           _            = absurd bLe
 ltLeftOfSplit (S idx) (S base) mid (LTESucc bLe) (LTESucc lt) = ltLeftOfSplit idx base mid bLe lt
 
 public export
-0 ltRightOfSplit : (idx, mid, span : Nat) -> LTE mid idx -> LT idx span ->
-                   LT (minus idx mid) (minus span mid)
-ltRightOfSplit = subLtSub
+0 ltRightOfSplit : (idx, mid, sp : Nat) -> LTE mid idx -> LT idx sp ->
+                   LT (minus idx mid) (minus sp mid)
+ltRightOfSplit idx mid sp le lt = subLtSub idx sp mid le lt
 
 public export
-0 ge2OfLtLt : (a, b, span : Nat) -> LT a b -> LT b span -> LTE 2 span
+0 ge2OfLtLt : (a, b, sp : Nat) -> LT a b -> LT b sp -> LTE 2 sp
 ge2OfLtLt _ _ _ (LTESucc _) (LTESucc (LTESucc _)) = LTESucc (LTESucc LTEZero)
 
 public export
-0 splitClaimStep : (mid, span : Nat) -> LTE 1 mid -> LT mid span ->
-                   S (minus mid 1 + minus (minus span mid) 1) = minus span 1
-splitClaimStep mid span mGe1 mLt =
-  let rGe1 : LTE 1 (minus span mid) = minusPosFromLt mid span mLt
-      h1 : S (minus mid 1) = mid = minusOneSucc mid mGe1
-      h2 : S (minus (minus span mid) 1) = minus span mid = minusOneSucc (minus span mid) rGe1
-      step1 : S (minus mid 1 + minus (minus span mid) 1) = mid + minus (minus span mid) 1
-            = cong (+ minus (minus span mid) 1) h1
-      step2 : mid + S (minus (minus span mid) 1) = mid + minus span mid
-            = cong (mid +) h2
-      step3 : mid + minus span mid = span = plusMinusLeft mid span (lteSuccLeft mLt)
-      step4 : S (minus span 1) = span = minusOneSucc span (transitive (LTESucc LTEZero) mLt)
-  in injective (
-       trans (cong S step1)
-             (trans (plusSuccRightSucc mid (minus (minus span mid) 1))
-                    (trans step2 (trans step3 (sym step4)))))
+0 splitClaimStep : (mid, sp : Nat) -> LTE 1 mid -> LT mid sp ->
+                   S (minus mid 1 + minus (minus sp mid) 1) = minus sp 1
+splitClaimStep mid sp mGe1 mLt =
+  injective (
+    trans (cong S step1)
+          (trans (plusSuccRightSucc mid (minus (minus sp mid) 1))
+                 (trans step2 (trans step3 (sym step4)))))
+  where
+    rGe1 : LTE 1 (minus sp mid)
+    rGe1 = minusPosFromLt mid sp mLt
+    h1 : S (minus mid 1) = mid
+    h1 = minusOneSucc mid mGe1
+    h2 : S (minus (minus sp mid) 1) = minus sp mid
+    h2 = minusOneSucc (minus sp mid) rGe1
+    step1 : S (minus mid 1 + minus (minus sp mid) 1) = mid + minus (minus sp mid) 1
+    step1 = cong (+ minus (minus sp mid) 1) h1
+    step2 : mid + S (minus (minus sp mid) 1) = mid + minus sp mid
+    step2 = cong (mid +) h2
+    step3 : mid + minus sp mid = sp
+    step3 = plusMinusLeft mid sp (lteSuccLeft mLt)
+    step4 : S (minus sp 1) = sp
+    step4 = minusOneSucc sp (transitive (LTESucc LTEZero) mLt)
 
 public export
-0 splitStepLeft : (mid, span, lu : Nat) -> LT mid span -> S lu = minus mid 1 ->
-                  S (lu + minus span mid) = minus span 1
-splitStepLeft mid span lu mLt stepL =
-  case mid of
-    Z => absurd stepL
-    S k =>
-      let h1 : S (minus (S k) 1) = S k = minusOneSucc (S k) (LTESucc LTEZero)
-          h2 : S k + minus span (S k) = span = plusMinusLeft (S k) span (lteSuccLeft mLt)
-          h3 : S (minus span 1) = span = minusOneSucc span (transitive (LTESucc LTEZero) mLt)
-      in injective (
-           trans (cong S (cong (+ minus span (S k)) stepL))
-                 (trans (cong (+ minus span (S k)) h1)
-                        (trans h2 (sym h3))))
+0 splitStepLeft : (mid, sp, lu : Nat) -> LT mid sp -> S lu = minus mid 1 ->
+                  S (lu + minus sp mid) = minus sp 1
+splitStepLeft Z     _  _  _   stepL = absurd stepL
+splitStepLeft (S k) sp lu mLt stepL =
+  injective (
+    trans (cong S (cong (+ minus sp (S k)) stepL))
+          (trans (cong (+ minus sp (S k)) h1)
+                 (trans h2 (sym h3))))
+  where
+    h1 : S (minus (S k) 1) = S k
+    h1 = minusOneSucc (S k) (LTESucc LTEZero)
+    h2 : S k + minus sp (S k) = sp
+    h2 = plusMinusLeft (S k) sp (lteSuccLeft mLt)
+    h3 : S (minus sp 1) = sp
+    h3 = minusOneSucc sp (transitive (LTESucc LTEZero) mLt)
 
 public export
-0 splitStepRight : (mid, span, ru : Nat) -> LT mid span -> S ru = minus (minus span mid) 1 ->
-                   S (mid + ru) = minus span 1
-splitStepRight mid span ru mLt stepR =
-  let rGe1 : LTE 1 (minus span mid) = minusPosFromLt mid span mLt
-      h1 : S (minus (minus span mid) 1) = minus span mid = minusOneSucc (minus span mid) rGe1
-      h2 : mid + minus span mid = span = plusMinusLeft mid span (lteSuccLeft mLt)
-      h3 : S (minus span 1) = span = minusOneSucc span (transitive (LTESucc LTEZero) mLt)
-  in injective (
-       trans (plusSuccRightSucc mid ru)
-             (trans (cong (mid +) (trans (cong S stepR) h1))
-                    (trans h2 (sym h3))))
+0 splitStepRight : (mid, sp, ru : Nat) -> LT mid sp -> S ru = minus (minus sp mid) 1 ->
+                   S (mid + ru) = minus sp 1
+splitStepRight mid sp ru mLt stepR =
+  injective (
+    trans (cong S (plusSuccRightSucc mid ru))
+          (trans (plusSuccRightSucc mid (S ru))
+                 (trans (cong (mid +) (trans (cong S stepR) h1))
+                        (trans h2 (sym h3)))))
+  where
+    rGe1 : LTE 1 (minus sp mid)
+    rGe1 = minusPosFromLt mid sp mLt
+    h1 : S (minus (minus sp mid) 1) = minus sp mid
+    h1 = minusOneSucc (minus sp mid) rGe1
+    h2 : mid + minus sp mid = sp
+    h2 = plusMinusLeft mid sp (lteSuccLeft mLt)
+    h3 : S (minus sp 1) = sp
+    h3 = minusOneSucc sp (transitive (LTESucc LTEZero) mLt)
 
 public export
 0 lengthRevOnto : (acc, xs : List a) -> length (reverseOnto acc xs) = length xs + length acc
@@ -154,7 +168,10 @@ public export
                    LTE (twice u' + b') (twice u + 0) ->
                    LT (twice u' + (r + b')) (twice u + (0 + length back))
 workFlipStepLt u' u r b' back revEq dec =
-  let lenEq : length back = S r = trans (sym (lengthRev back)) revEq
-      step : LT (twice u' + (r + b')) (twice u + (S r + 0)) = workStepLt u' u r b' 0 dec
-  in rewrite lenEq in
-     rewrite sym (plusZeroRightNeutral (S r)) in step
+  rewrite lenEq in
+  rewrite sym (plusZeroRightNeutral (S r)) in step
+  where
+    lenEq : length back = S r
+    lenEq = trans (sym (lengthRev back)) revEq
+    step : LT (twice u' + (r + b')) (twice u + (S r + 0))
+    step = workStepLt u' u r b' 0 dec
