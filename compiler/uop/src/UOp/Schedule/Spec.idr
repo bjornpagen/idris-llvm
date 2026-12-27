@@ -8,6 +8,7 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import public UOp.Op
@@ -293,11 +294,42 @@ data ContractionTileKind
   = TileScalarExact | TileSimdgroupMma | TileMetal4Coop
   | TileAmpereMma | TileBlackwellTcgen05 | TileCpuRegBlock
 
-export
+public export
 tileKindCode : ContractionTileKind -> Bits8
 tileKindCode TileScalarExact = 0; tileKindCode TileSimdgroupMma = 1
 tileKindCode TileMetal4Coop = 2; tileKindCode TileAmpereMma = 3
 tileKindCode TileBlackwellTcgen05 = 4; tileKindCode TileCpuRegBlock = 6
+
+||| Wire code 5 stays intentionally unassigned; CPU register blocking is 6.
+public export
+tileKindFromCode : Bits8 -> Maybe ContractionTileKind
+tileKindFromCode 0 = Just TileScalarExact
+tileKindFromCode 1 = Just TileSimdgroupMma
+tileKindFromCode 2 = Just TileMetal4Coop
+tileKindFromCode 3 = Just TileAmpereMma
+tileKindFromCode 4 = Just TileBlackwellTcgen05
+tileKindFromCode 6 = Just TileCpuRegBlock
+tileKindFromCode _ = Nothing
+
+tileKindFromCodeOk : (k : ContractionTileKind) -> tileKindFromCode (tileKindCode k) = Just k
+tileKindFromCodeOk TileScalarExact      = Refl
+tileKindFromCodeOk TileSimdgroupMma     = Refl
+tileKindFromCodeOk TileMetal4Coop       = Refl
+tileKindFromCodeOk TileAmpereMma        = Refl
+tileKindFromCodeOk TileBlackwellTcgen05 = Refl
+tileKindFromCodeOk TileCpuRegBlock      = Refl
+
+tileKindCodeInj : {a, b : ContractionTileKind} -> tileKindCode a = tileKindCode b -> a = b
+tileKindCodeInj {a} {b} eq =
+  let j : (Just a = Just b)
+      j = trans (sym (tileKindFromCodeOk a)) (trans (cong tileKindFromCode eq) (tileKindFromCodeOk b))
+  in case j of Refl => Refl
+
+public export
+DecEq ContractionTileKind where
+  decEq a b = case decEq (tileKindCode a) (tileKindCode b) of
+    Yes eq => Yes (tileKindCodeInj eq)
+    No neq => No (\h => neq (cong tileKindCode h))
 
 public export
 Eq ContractionTileKind where a == b = tileKindCode a == tileKindCode b

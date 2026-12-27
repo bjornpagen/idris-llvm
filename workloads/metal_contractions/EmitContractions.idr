@@ -42,22 +42,12 @@ import UOp.Wire
 i32MaxVal : Integer
 i32MaxVal = 2147483647
 
-f64HalfBits : Bits64
+f64HalfBits, f64OneBits, f64TwoBits, f64GeluCoeffBits, f64BadGeluCoeffBits, f64Sqrt2OverPiBits : Bits64
 f64HalfBits = 0x3FE0000000000000
-
-f64OneBits : Bits64
 f64OneBits = 0x3FF0000000000000
-
-f64TwoBits : Bits64
 f64TwoBits = 0x4000000000000000
-
-f64GeluCoeffBits : Bits64
 f64GeluCoeffBits = 0x3FA6E4E26D4801F7 -- 0.044715 (F32 0x3D372713)
-
-f64BadGeluCoeffBits : Bits64
 f64BadGeluCoeffBits = 0x3FA6E503FB374363 -- 0.044716 (F32 0x3D372820, off from 0.044715)
-
-f64Sqrt2OverPiBits : Bits64
 f64Sqrt2OverPiBits = 0x3FE9884533D43651 -- sqrt(2 / pi)
 
 -- 2. Closed Workload Specification ADTs (Illegal Combinations Unrepresentable)
@@ -502,10 +492,10 @@ softmaxRows redFl ports pX pO pR pC scale afterMax = do
   closeRows ports pR.argId i (rMax.ref :: (extra ++ [rSum.ref,loop]))
     [maxBody,sumBody,MkRegionNode write (Just row) RgnRangeBody [c.indexArg] [] [ld3,st] ret]
 
-emitExpShift : RegionId -> UOpId -> UOpId -> BuildM UOpId
+emitExpShift : RegionId -> UOpId -> UOpId -> BuildM (Operand TF32)
 emitExpShift r x m = do
   df <- emitAlu AluFSub TF32 r [x, m]
-  emitAlu AluExp TF32 r [df]
+  aluValue AluExp TF32 r [df]
 
 emitLseAndEnt : RegionId -> UOpId -> UOpId -> UOpId -> BuildM (UOpId, UOpId)
 emitLseAndEnt r rMax rSum rW = do
@@ -568,11 +558,11 @@ mkVocabOnlineFn nm redFl =
        (rMax, maxBody) <- emitReduce redFl AcMax row pC negInf peak c1 [ld1.ref] ld1
        (sum ** (c2, ld2)) <- readX
        ex2    <- emitExpShift sum ld2.ref rMax.ref
-       (rSum, sumBody) <- emitReduce redFl AcAdd row pC z0 sum c2 [ld2.ref] (MkOperand ex2)
+       (rSum, sumBody) <- emitReduce redFl AcAdd row pC z0 sum c2 [ld2.ref] ex2
        (weight ** (c3, ld3)) <- readX
        ex3    <- emitExpShift weight ld3.ref rMax.ref
        sh3    <- emitAlu AluFSub TF32 weight [rMax.ref, ld3.ref]
-       tm3    <- aluValue AluFMul TF32 weight [ex3, sh3]
+       tm3    <- aluValue AluFMul TF32 weight [ex3.ref, sh3]
        (rW, weightBody) <- emitReduce redFl AcAdd row pC z0 weight c3 [ld3.ref] tm3
        (lse, ent) <- emitLseAndEnt row rMax.ref rSum.ref rW.ref
        stLse  <- emitStore row pLse.argId i.counter lse
@@ -708,13 +698,13 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask dotLaw chu
        -- Chunk reduction 2: rSum = AcAdd (+0) of (where valid (exp(z - rMax)) 0)
        (sum ** (b,_,validB,zb,readsB,dotB)) <- logit
        exB <- emitExpShift sum zb rMax.ref
-       vS  <- whereValue TF32 sum validB exB z0.ref
+       vS  <- whereValue TF32 sum validB exB.ref z0.ref
        (rSum, sumBody) <- emitReduce chunkFl AcAdd chunk cChunkCols z0 sum b readsB vS
        -- Chunk reduction 3: rW = AcAdd (+0) of (where valid (exp(z - rMax) * (rMax - z)) 0)
        (weight ** (c,_,validC,zc,readsC,dotC)) <- logit
        exC <- emitExpShift weight zc rMax.ref
        shC <- emitAlu AluFSub TF32 weight [rMax.ref, zc]
-       tmC <- emitAlu AluFMul TF32 weight [exC, shC]
+       tmC <- emitAlu AluFMul TF32 weight [exC.ref, shC]
        vW  <- whereValue TF32 weight validC tmC z0.ref
        (rW, weightBody) <- emitReduce chunkFl AcAdd chunk cChunkCols z0 weight c readsC vW
        -- Chunk reduction 4: rArgmax = AcMin (INT32_MAX) of (where (valid && z == rMax) (i32)col INT32_MAX)
@@ -775,7 +765,7 @@ mkVocabOnlineMergeStage2Fn nm redFl =
        (sum ** (c2,_,pm2,ps2)) <- summary
        ok2  <- emitAlu AluFLt TBool sum [z0.ref, ps2]
        ex2  <- emitExpShift sum pm2 rMax.ref
-       sc2  <- emitAlu AluFMul TF32 sum [ps2, ex2]
+       sc2  <- emitAlu AluFMul TF32 sum [ps2, ex2.ref]
        v2   <- whereValue TF32 sum ok2 sc2 z0.ref
        (rSum, sumBody) <- emitReduce redFl AcAdd row pNumChunks z0 sum c2 [pm2, ps2] v2
        -- Reduction 3: rescaled Form-B shifted entropy numerator across non-empty chunks
@@ -786,7 +776,7 @@ mkVocabOnlineMergeStage2Fn nm redFl =
        sh3  <- emitAlu AluFSub TF32 weight [rMax.ref, pm3]
        psSh <- emitAlu AluFMul TF32 weight [ps3, sh3]
        wSh  <- emitAlu AluFAdd TF32 weight [pw3, psSh]
-       tm3  <- emitAlu AluFMul TF32 weight [wSh, ex3]
+       tm3  <- emitAlu AluFMul TF32 weight [wSh, ex3.ref]
        v3   <- whereValue TF32 weight ok3 tm3 z0.ref
        (rW, weightBody) <- emitReduce redFl AcAdd row pNumChunks z0 weight c3 [pm3, ps3, pw3] v3
        -- Reduction 4: deterministic lowest-index argmax across non-empty max-achieving chunks

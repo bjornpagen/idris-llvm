@@ -49,22 +49,6 @@ data DecideFeat
   | DfLutForAllPred
   | DfRandomAstPred
 
-dfCode : DecideFeat -> Nat
-dfCode DfGrid2D           = 0
-dfCode DfGrid3D           = 1
-dfCode DfValidDomain      = 2
-dfCode DfSinglePointFault = 3
-dfCode DfMultiPointFault  = 4
-dfCode DfBoundaryCoord    = 5
-dfCode DfSwizzlePred      = 6
-dfCode DfDivMul64Pred     = 7
-dfCode DfLutForAllPred    = 8
-dfCode DfRandomAstPred    = 9
-
-public export
-Eq DecideFeat where
-  a == b = dfCode a == dfCode b
-
 public export
 Show DecideFeat where
   show DfGrid2D           = "grid-2d"
@@ -113,6 +97,10 @@ Finite DecideFeat where
   toFrom DfRandomAstPred    = Refl
   fromTo 0 = Refl; fromTo 1 = Refl; fromTo 2 = Refl; fromTo 3 = Refl; fromTo 4 = Refl
   fromTo 5 = Refl; fromTo 6 = Refl; fromTo 7 = Refl; fromTo 8 = Refl; fromTo 9 = Refl
+
+public export
+Eq DecideFeat where
+  a == b = toFin a == toFin b
 
 ------------------------------------------------------------------------------
 -- 2. Closed 2D/3D Grid & Adversarial Fault Representation

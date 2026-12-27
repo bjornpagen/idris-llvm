@@ -8,6 +8,7 @@ import Array.Core
 import Array.Device
 import Data.Fin
 import Data.List
+import Data.Maybe
 import Data.String
 import System
 import System.File
@@ -15,8 +16,9 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection DIR " ++ joinBy "|" ("cpu" :: map show allGpuProfiles)
-     ++ " static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N"
+usage = "resident_projection --check-source FILE MOD DECL [REQ] | --from-source FILE MOD DECL DIR "
+     ++ joinBy "|" ("cpu" :: map show allGpuProfiles)
+     ++ " static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N [REQ]"
 
 refuse : String -> Either Refusal a
 refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)
@@ -100,8 +102,23 @@ report err = do
   _ <- fPutStrLn stderr (formatRefusal err)
   exitFailure
 
-main : ConstructedSources -> ((t : DeviceTarget) -> ArrayCall -> Either Refusal (ArrayOrder t)) -> IO ()
-main origins select = do
+runCompile : String -> String -> String -> Maybe String -> List String -> IO ()
+runCompile srcFile modName declName reqPath rest = case request rest of
+  Left err => report err
+  Right (dir, target, mode, call) => do
+    Right order <- pure (defaultArrayOrder target call) | Left err => report err
+    Right () <- compileArray (checkedSourceFor srcFile modName declName reqPath) dir target order mode call
+      | Left err => report err
+    pure ()
+
+envReq : String -> IO (Maybe String)
+envReq key = do
+  val <- getEnv key
+  pure (case val of Just s => if s == "" then Nothing else Just s; Nothing => Nothing)
+
+export covering
+main : IO ()
+main = do
   _ :: args <- getArgs | [] => exitFailure
   case args of
     ["--help"] => putStrLn usage
@@ -110,9 +127,25 @@ main origins select = do
       Right TargetCpuNative => putStrLn "cpu"
       Right (TargetGpu (ProfMetal _)) => putStrLn "metal"
       Right (TargetGpu (ProfPtx _)) => putStrLn "ptx"
-    _ => case request args of
-      Left err => report err
-      Right (dir, target, mode, call) => do
-        Right order <- pure (select target call) | Left err => report err
-        Right () <- compileArray origins dir target order mode call | Left err => report err
-        pure ()
+    ["--check-source", srcFile, modName, declName] => do
+      Right summary <- describeCheckedSourceFile srcFile modName declName Nothing
+        | Left err => die err
+      putStrLn summary
+    ["--check-source", srcFile, modName, declName, reqPath] => do
+      Right summary <- describeCheckedSourceFile srcFile modName declName (Just reqPath)
+        | Left err => die err
+      putStrLn summary
+    "--from-source" :: srcFile :: modName :: declName :: rest =>
+      case rest of
+        [dir, backend, mode, op, rows, inner, cols, reqPath] =>
+          runCompile srcFile modName declName (Just reqPath) [dir, backend, mode, op, rows, inner, cols]
+        _ => runCompile srcFile modName declName Nothing rest
+    _ => do
+      Just srcFile <- envReq "IDRIS_LLVM_KERNEL_SOURCE"
+        | Nothing => report (refuse "missing IDRIS_LLVM_KERNEL_SOURCE; pass --from-source FILE MOD DECL")
+      Just modName <- envReq "IDRIS_LLVM_KERNEL_MODULE"
+        | Nothing => report (refuse "missing IDRIS_LLVM_KERNEL_MODULE; pass --from-source FILE MOD DECL")
+      Just declName <- envReq "IDRIS_LLVM_KERNEL_DECL"
+        | Nothing => report (refuse "missing IDRIS_LLVM_KERNEL_DECL; pass --from-source FILE MOD DECL")
+      reqPath <- envReq "IDRIS_LLVM_KERNEL_REQUEST"
+      runCompile srcFile modName declName reqPath args

@@ -215,11 +215,6 @@ record Affine2D where
   strideId : UOpId
   colShift : Maybe UOpId
 
-eqOptExtent : SM.SortedMap UOpId UOpNode -> Maybe UOpId -> Maybe UOpId -> Bool
-eqOptExtent _ Nothing Nothing = True
-eqOptExtent nm (Just a) (Just b) = eqExtent nm a b
-eqOptExtent _ _ _ = False
-
 eqRhsStorage : SM.SortedMap UOpId UOpNode -> RhsStorage UOpId -> RhsStorage UOpId -> Bool
 eqRhsStorage nm (RhsStrided t1 l1) (RhsStrided t2 l2) = t1 == t2 && eqExtent nm l1 l2
 eqRhsStorage _ (RhsBlockedN b1) (RhsBlockedN b2) = b1 == b2
@@ -426,7 +421,10 @@ parseBlockedRhsIndex ctx useRgn kVar isNVar chunkHint kExt ix = do
     matchWithHint normalFn chunkFn remTerm =
       (do (bnVal, remSh) <- matchRem remTerm
           tSh <- normalFn (\bn => matchTileBlock (matchTile bn) (matchStrideKbn bn) bn) bnVal
-          guard (eqOptExtent ctx.nm remSh tSh)
+          guard (case (remSh, tSh) of
+                   (Nothing, Nothing) => True
+                   (Just a, Just b)   => eqExtent ctx.nm a b
+                   _                  => False)
           pure (bnVal, remSh))
       <|> (case chunkHint of
              Just (chVar, cVar, bnVal) => do
@@ -1342,9 +1340,8 @@ rowPitch at row col ix = do
 
 public export
 denseIndex : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> UOpId -> UOpId -> Bool
-denseIndex nm row width col ix = fromMaybe False $ do
-  stride <- rowPitch (flip SM.lookup nm) row col ix
-  pure (stride == width || case constI64InMap nm width of Just n => constI64InMap nm stride == Just n; Nothing => False)
+denseIndex nm row width col ix =
+  maybe False (eqExtent nm width) (rowPitch (flip SM.lookup nm) row col ix)
 
 public export
 cpuLanes : CpuProfileId -> Ty -> Nat

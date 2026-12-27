@@ -133,10 +133,6 @@ reductionIndex : (body : RegionId) -> BuildM (IndexParam body)
 reductionIndex body = Counter <$> blockParam i64T Borrow
 
 export
-emitBool : Bool -> RegionId -> BuildM UOpId
-emitBool b r = emitRecipe r (PKConst (CBool b))
-
-export
 emitFloatBits : (ty : Ty) -> {auto 0 flt : IsArithFloat ty} -> Bits64 -> RegionId -> BuildM UOpId
 emitFloatBits TF64 bits r = emitRecipe r (PKConst (CF64 bits))
 emitFloatBits ty {flt} bits r = do
@@ -169,7 +165,7 @@ whereValue t {scalar} r c a b = Result <$> emitWhere t {scalar} r c a b
 
 export
 emitBoolAnd : RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitBoolAnd r a b = emitBool False r >>= emitWhere TBool r a b
+emitBoolAnd r a b = emitRecipe r (PKConst (CBool False)) >>= emitWhere TBool r a b
 
 export
 rowIndex : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId

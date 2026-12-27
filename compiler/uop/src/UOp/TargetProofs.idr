@@ -397,11 +397,6 @@ maxBlockSharedOf (PtxSharedLim _ opt _ _ _) = opt
 maxBlockSharedOf (MetalTgLim tg _)          = tg
 
 public export
-sharedAlignOf : SharedLimits -> Nat
-sharedAlignOf (PtxSharedLim _ _ _ al _) = al
-sharedAlignOf (MetalTgLim _ al)         = al
-
-public export
 record MmaGeom where
   constructor MkMmaGeom
   m, n, k : Nat
@@ -1142,41 +1137,26 @@ public export
 isGpuParamTy : Ty -> Bool
 isGpuParamTy t = isJust (decideGpuParamTy t)
 
-0 decideGpuScalarComplete : {t : Ty} -> GpuScalarTy t -> isJust (decideGpuScalarTy t) = True
-decideGpuScalarComplete GSUnit        = Refl
-decideGpuScalarComplete GSBool        = Refl
-decideGpuScalarComplete (GSInt _ _)   = Refl
-decideGpuScalarComplete GSF64         = Refl
-decideGpuScalarComplete GSF32         = Refl
-decideGpuScalarComplete GSF16         = Refl
-decideGpuScalarComplete GSBF16        = Refl
-decideGpuScalarComplete GSF8E4M3      = Refl
-decideGpuScalarComplete GSF8E5M2      = Refl
-decideGpuScalarComplete (GSPacked4 _) = Refl
-decideGpuScalarComplete (GSVec n {a} g) with (decideGpuScalarTy a) proof eq
-  _ | Just _  = Refl
-  _ | Nothing = absurd (trans (sym (decideGpuScalarComplete g)) (cong isJust eq))
-
-0 gpuScalarTyIsParam : GpuScalarTy t -> isGpuParamTy t = True
-gpuScalarTyIsParam GSUnit        = Refl
-gpuScalarTyIsParam GSBool        = Refl
-gpuScalarTyIsParam (GSInt _ _)   = Refl
-gpuScalarTyIsParam GSF64         = Refl
-gpuScalarTyIsParam GSF32         = Refl
-gpuScalarTyIsParam GSF16         = Refl
-gpuScalarTyIsParam GSBF16        = Refl
-gpuScalarTyIsParam GSF8E4M3      = Refl
-gpuScalarTyIsParam GSF8E5M2      = Refl
-gpuScalarTyIsParam (GSPacked4 _) = Refl
-gpuScalarTyIsParam (GSVec _ {a} g') with (decideGpuScalarTy a) proof eq
-  _ | Just _  = Refl
-  _ | Nothing = absurd (trans (sym (decideGpuScalarComplete g')) (cong isJust eq))
+0 decideGpuScalarBoth : {t : Ty} -> GpuScalarTy t -> (isJust (decideGpuScalarTy t) = True, isGpuParamTy t = True)
+decideGpuScalarBoth GSUnit        = (Refl, Refl)
+decideGpuScalarBoth GSBool        = (Refl, Refl)
+decideGpuScalarBoth (GSInt _ _)   = (Refl, Refl)
+decideGpuScalarBoth GSF64         = (Refl, Refl)
+decideGpuScalarBoth GSF32         = (Refl, Refl)
+decideGpuScalarBoth GSF16         = (Refl, Refl)
+decideGpuScalarBoth GSBF16        = (Refl, Refl)
+decideGpuScalarBoth GSF8E4M3      = (Refl, Refl)
+decideGpuScalarBoth GSF8E5M2      = (Refl, Refl)
+decideGpuScalarBoth (GSPacked4 _) = (Refl, Refl)
+decideGpuScalarBoth (GSVec _ {a} g) with (decideGpuScalarTy a) proof eq
+  _ | Just _  = (Refl, Refl)
+  _ | Nothing = absurd (trans (sym (fst (decideGpuScalarBoth g))) (cong isJust eq))
 
 public export
 0 gpuScalarIsParamTy : (t : Ty) -> isGpuScalarTy t = True -> isGpuParamTy t = True
 gpuScalarIsParamTy t ok with (decideGpuScalarTy t)
   _ | Nothing = absurd ok
-  _ | Just g  = gpuScalarTyIsParam g
+  _ | Just g  = snd (decideGpuScalarBoth g)
 
 ||| Exhaustive closed set of operations legal in Metal and PTX kernels.
 ||| `OpAlloc` additionally requires a `GpuAllocKind` (`AllocLocal` or `AllocShared`).
@@ -1375,14 +1355,10 @@ finAdd {m} x y = (divModTile m (finToNat x + finToNat y)).laneIdx
 0 laneIdxAddMod : (m, q, a : Nat) -> (divModTile m (q * S m + a)).laneIdx = (divModTile m a).laneIdx
 laneIdxAddMod m q a with (divModTile m a)
   _ | MkTileSplit sb sl sexact =
-    let eq1  : (q * S m + a = q * S m + (sb * S m + finToNat sl))
-        eq1  = cong (q * S m +) (sym sexact)
-        eq2  : (q * S m + (sb * S m + finToNat sl) = (q * S m + sb * S m) + finToNat sl)
-        eq2  = plusAssociative (q * S m) (sb * S m) (finToNat sl)
-        eq3  : ((q * S m + sb * S m) + finToNat sl = (q + sb) * S m + finToNat sl)
-        eq3  = cong (+ finToNat sl) (sym (multDistributesOverPlusLeft q sb (S m)))
-        eqAll : (q * S m + a = (q + sb) * S m + finToNat sl)
-        eqAll = trans eq1 (trans eq2 eq3)
+    let eqAll : (q * S m + a = (q + sb) * S m + finToNat sl)
+        eqAll = trans (cong (q * S m +) (sym sexact)) $
+                trans (plusAssociative (q * S m) (sb * S m) (finToNat sl)) $
+                cong (+ finToNat sl) (sym (multDistributesOverPlusLeft q sb (S m)))
     in trans (cong (\k => (divModTile m k).laneIdx) eqAll)
              (Builtin.snd (tileSplitInverse m (q + sb) sl))
 

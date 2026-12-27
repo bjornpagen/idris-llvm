@@ -57,7 +57,7 @@ Translation o k = Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
 ||| Typed innermost consumer keyed by the closed `KernelConstruction` law.
 public export
 ConstructedTranslation : KernelOrder -> KernelConstruction -> Type
-ConstructedTranslation o c = Translation o (constructKernel c)
+ConstructedTranslation o c = AuthorizedKernel o c
 
 ||| Sole origin callback for `compileArray`: requires a sealed `ConstructedKernel c`
 ||| witness and preserves the `KernelConstruction` witness through both `OnGpu` and
@@ -65,23 +65,6 @@ ConstructedTranslation o c = Translation o (constructKernel c)
 public export
 ConstructedSources : Type
 ConstructedSources = (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c -> IO (Either String (ConstructedTranslation o c))
-
-||| Bridge an A3 `Front.deriveAndAdmitExactKernel` / A8
-||| `UOp.Schedule.Contraction.deriveAndAuthorizeExactKernel` issuer directly
-||| into `ConstructedSources` for `compileArray` and `resident_projection`,
-||| delegating authorization to `UOp.Schedule.Contraction.authorizeAdmittedKernel`.
-export
-sourcesFromAdmitted :
-  String ->
-  ((o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c ->
-   IO (Either String (intent : Execution (kernelHardware o) UOp.ExtSym.noImports **
-                      (world : _ ** AdmittedKernel o c intent world)))) ->
-  ConstructedSources
-sourcesFromAdmitted requestPath issue o c ck = do
-  Right (_ ** (_ ** admitted)) <- issue o c ck | Left err => pure (Left err)
-  Right res <- runEitherT (authorizeAdmittedKernel requestPath admitted)
-    | Left err => pure (Left (show err))
-  pure res
 
 ||| Direct `Array.Device` consumer for a dependent `deriveAndAuthorizeKernel` result:
 ||| verifies the admitted source and plans the GPU kernel without re-deciding
@@ -97,6 +80,49 @@ planAuthorizedGpu p req grant spec (Element src (bound, permit)) = do
   Element v issued <- mapFst show (verifySource (Grid p req grant) (constructKernel spec) src bound permit)
   Element kspec selected <- mapFst show (planGpuKernel p req v grant (snd issued))
   Right (Element kspec (fst (snd selected), snd (snd selected)))
+
+||| End-to-end checked-source GPU planner: loads the declaration once, verifies
+||| `KernelEnv world` once, authorizes emission, and plans the GPU kernel.
+export covering
+planCheckedSourceFile :
+  (sourcePath, modName, declName : String) ->
+  Maybe String ->
+  IO (Either String
+    (p : GpuProfileId ** req : PlanRequest p ** grant : FpContract **
+     Subset (GpuKernelSpec p) (\s => (plannedRequest s = req, plannedGrant s = grant))))
+planCheckedSourceFile sourcePath modName declName reqPath = do
+  Right (ord ** spec ** (_, authorized)) <-
+    checkKernelSourceFile sourcePath modName declName (map (Save,) reqPath)
+    | Left err => pure (Left err)
+  pure $ case ord of
+    Rows _ _ => Left "checked declaration targets CPU Rows, expected GPU Grid"
+    Grid p planReq grant => do
+      planned <- planAuthorizedGpu p planReq grant spec authorized
+      Right (p ** planReq ** grant ** planned)
+
+||| Human-readable summary of `planCheckedSourceFile` for executables that do
+||| not depend directly on compiler packages.
+export covering
+describeCheckedSourceFile :
+  (sourcePath, modName, declName : String) ->
+  Maybe String ->
+  IO (Either String String)
+describeCheckedSourceFile sourcePath modName declName reqPath = do
+  Right (p ** _ ** _ ** Element kspec _) <-
+    planCheckedSourceFile sourcePath modName declName reqPath
+    | Left err => pure (Left err)
+  pure (Right ("OK " ++ show p ++ " " ++ kspec.name
+    ++ " launch=" ++ show (launchBlockDims kspec.launch)
+    ++ " shared=" ++ show kspec.staticBill.staticSharedBytes))
+
+||| Exact `ConstructedSources` producer backed by `checkKernelSourceExact`.
+export covering
+checkedSourceFor :
+  (sourcePath, modName, declName : String) ->
+  Maybe String ->
+  ConstructedSources
+checkedSourceFor sourcePath modName declName reqPath ord spec _ =
+  checkKernelSourceExact sourcePath modName declName (map (Save,) reqPath) ord spec
 
 ||| Dispatch a `KernelSource` to its matching sealed `ConstructedSources` or
 ||| `IncomingSources` callback without ever upgrading an `Incoming` graph.
@@ -753,6 +779,30 @@ public export
 data ArrayOrder : DeviceTarget -> Type where
   OnCpu : CpuProfileId -> CpuRequest -> ArrayOrder TargetCpuNative
   OnGpu : (p : GpuProfileId) -> PlanRequest p -> ArrayOrder (TargetGpu p)
+
+||| Explicit non-heuristic order selection; refuses relaxed matrix ops and CPU
+||| matrices that require an explicit checked schedule via `--check-source`.
+export
+defaultArrayOrder : (t : DeviceTarget) -> ArrayCall -> Either Refusal (ArrayOrder t)
+defaultArrayOrder (TargetGpu p) (ScaleBy _ _) = Right (OnGpu p ReqElement)
+defaultArrayOrder (TargetGpu p) (WeightedRows _ _ _) = Right (OnGpu p ReqElement)
+defaultArrayOrder (TargetGpu p) (RowSum policy _ _ _) =
+  Right (OnGpu p (if allowsReductionReassoc policy then ReqWarpReduce else ReqElement))
+defaultArrayOrder (TargetGpu p) (Multiply StrictOrder _ _ _) = Right (OnGpu p ReqElement)
+defaultArrayOrder (TargetGpu p) (Multiply16 _ StrictOrder _ _ _) = Right (OnGpu p ReqElement)
+defaultArrayOrder (TargetGpu p) (Gram _) = Right (OnGpu p ReqElement)
+defaultArrayOrder (TargetGpu _) (Multiply _ _ _ _) =
+  refuse UnsupportedArithContract "relaxed matrix"
+    "Supply an explicit checked schedule via --check-source (ReqMatrixFixed); no hardwired winner."
+defaultArrayOrder (TargetGpu _) (Multiply16 _ _ _ _ _) =
+  refuse UnsupportedArithContract "relaxed matrix"
+    "Supply an explicit checked schedule via --check-source (ReqMatrixFixed); no hardwired winner."
+defaultArrayOrder TargetCpuNative (ScaleBy _ _) = Right (OnCpu (CpuMac MacM2) CPUArray)
+defaultArrayOrder TargetCpuNative (RowSum _ _ _ _) = Right (OnCpu (CpuMac MacM2) CPUArray)
+defaultArrayOrder TargetCpuNative (WeightedRows _ _ _) = Right (OnCpu (CpuMac MacM2) CPUArray)
+defaultArrayOrder TargetCpuNative _ =
+  refuse UnsupportedArithContract "CPU matrix"
+    "Supply an explicit checked Rows CPUMatrix schedule via --check-source; no hardwired tile."
 
 ||| Verify one launch and emit its executable and backing storage.
 ||| Consumes `ConstructedSources` directly so the `KernelConstruction`
