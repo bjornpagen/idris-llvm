@@ -254,7 +254,7 @@ lowerSource : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> TimeT
               (inputs : BuildInputs) -> Entry -> ImageKind -> ModuleIdent -> String -> Core (Either FrontErr (SourceGraph inputs.leaves))
 lowerSource tracer cfg optimize inputs entry image mainMod path = do
   tLow <- beginSpan tracer
-  Right mod <- lowerModule entry mainMod cfg.traceLower (if optimize then cfg.rewriteRules else []) inputs.leaves
+  Right mod <- lowerModule entry mainMod cfg.traceLower cfg.rewriteRules optimize inputs.leaves
     | Left err => pure (Left err)
   endSpan tracer "front.lower" "front" [] tLow
   tAdm <- beginSpan tracer

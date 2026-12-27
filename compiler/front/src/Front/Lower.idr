@@ -481,8 +481,8 @@ otherExports rw fc (name :: names) =
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              Entry -> ModuleIdent -> Bool -> List String -> RustRegistry -> Core (Either FrontErr UIRModule)
-lowerModule entry mainMod doTrace rewriteRules imports = do
+              Entry -> ModuleIdent -> Bool -> List String -> Bool -> RustRegistry -> Core (Either FrontErr UIRModule)
+lowerModule entry mainMod doTrace rewriteRules optimize imports = do
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrInternal (show mainMod) (NoSpace 8))
@@ -502,13 +502,11 @@ lowerModule entry mainMod doTrace rewriteRules imports = do
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
       ls <- newRef LSt (initialLowerState buf (mainMod :: buildMods) doTrace imports)
-      Right rwRules <- (if isNil rewriteRules
-                          then pure (Right emptyRuleSet)
-                          else resolveAndAdmitRules rewriteRules)
+      Right rwRules <- resolveAndAdmitRules rewriteRules
         | Left rej => failE (refuse RefUnsupported mainDef.location
                                ("checked rewrite rule rejected: " ++ show rej)
                                "fix or remove the invalid --rewrite-rule declaration")
-      rw <- newRef RW (initRewriteSession rwRules)
+      rw <- newRef RW (initRewriteSession (if optimize then rwRules else emptyRuleSet))
       bindL (ensureFnMode rw execIO mainDef.location mainName Nothing LNil []) $ \mainInfo =>
         bindL (otherExports rw mainDef.location (case entry of Program => []; Library _ rest => rest)) $ \others =>
         bindL (lowerPendingPolySites rw) $ \() => do
