@@ -684,13 +684,13 @@ mutual
                     let domain = substStaticEnv lenv st
                     let runtime = bindL (lowerTypeTerm fc domain) $ \sTy =>
                                   bindL (lowerExprU cb fc bEnv bTm sTy bx) $ \(u, b1) =>
-                                    inFunction consumer (lowerRuntimeCase cb fc leaf lenv Nothing u sTy Nothing st alts tgt b1)
+                                    inFunction consumer (lowerRuntimeCase cb onLeaf fc leaf lenv Nothing u sTy Nothing st alts tgt b1)
                     -- A field declared at Type can itself be scrutinised.
                     -- Check its domain, never normalise a payload to guess.
                     LNil <- pure bEnv | _ => runtime
                     TType {} <- normaliseHead domain | _ => runtime
                     ty <- evaluateIn ReturnsEvery Env.empty bTm
-                    inFunction consumer (lowerStaticCase cb fc leaf lenv ty alts tgt bx)
+                    inFunction consumer (lowerStaticCase cb onLeaf fc leaf lenv ty alts tgt bx)
                   bindCapLet : {0 x : Name} -> RigCount -> Term bvars -> Term bvars -> Term (x :: bvars) -> Core (Either FrontErr RegionEnd)
                   bindCapLet rig val ty sc =
                     if selector then bindL (bindLocalArg cb fc bEnv rig val ty bx) $ \(lv, b1) => matchCapTerm seen (LCons lv bEnv) sc b1
