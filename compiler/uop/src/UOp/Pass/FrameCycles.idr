@@ -488,12 +488,18 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
         modifySTRef parents (r ::)
   enter before
   outer <- newSTRef rn.parent
+  outerSeen <- newSTBitSet cap
+  setBitST outerSeen rn.rgnId
   whileFuelST (S (length fg.regions)) $ do
     Just p <- readSTRef outer | Nothing => pure False
-    Just r <- lookupRegionST arena p | Nothing => pure False
-    enter r
-    writeSTRef outer r.parent
-    pure True
+    ifST (p.ordinal >= cap.size) (pure False) $ do
+      dup <- testBitST outerSeen p
+      ifST dup (pure False) $ do
+        setBitST outerSeen p
+        Just r <- lookupRegionST arena p | Nothing => pure False
+        enter r
+        writeSTRef outer r.parent
+        pure True
   Nothing <- readSTRef outer | Just lost => broken (ErrMissingRegion lost)
   spines <- readSTRef parents
 

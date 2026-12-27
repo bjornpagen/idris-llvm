@@ -1053,16 +1053,16 @@ previous r = case r.kind of
   _ => Nothing
 
 under : STMap RegionId s RegionNode -> List RegionNode -> RegionId -> RegionId -> ST s Exposure
-under blocks fuel home r = ifST (home == r) (pure Anywhere) (trace [] fuel r Anywhere)
+under blocks fuel home r = ifST (home == r) (pure Anywhere) (trace Data.SortedMap.empty fuel r Anywhere)
   where
-    trace : List RegionId -> List RegionNode -> RegionId -> Exposure -> ST s Exposure
+    trace : SortedMap RegionId () -> List RegionNode -> RegionId -> Exposure -> ST s Exposure
     trace _ [] _ _ = pure Anywhere
     trace seen (_ :: rest) use path =
-      if elem use seen then pure Anywhere else do
+      if isJust (Data.SortedMap.lookup use seen) then pure Anywhere else do
         Just block <- lookupNatMap blocks use | Nothing => pure Anywhere
         Just p <- pure (previous block) | Nothing => pure Anywhere
         let longer = if block.kind == RgnSwitchArm then Choice p use path else path
-        ifST (home == p) (pure longer) (trace (use :: seen) rest p longer)
+        ifST (home == p) (pure longer) (trace (Data.SortedMap.insert use () seen) rest p longer)
 
 commonExposure : Exposure -> Exposure -> Exposure
 commonExposure (Choice p a xs) (Choice q b ys) =

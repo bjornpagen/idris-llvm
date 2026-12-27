@@ -304,7 +304,9 @@ walkLoanRootsST : BorrowEnv s -> FnBorrowMeta s -> STSet UOpId s -> STVec s UOpI
                   (Nat -> ST s Bool) -> UOpId -> ST s Bool
 walkLoanRootsST env caller vis dirty stk onRoot startId = do
   clearSTVec stk; badRef <- newSTRef False
-  let add = discoverST vis dirty stk
+  let add = \u => ifST (u.ordinal >= caller.nodeCap.size)
+                    (writeSTRef badRef True)
+                    (discoverST vis dirty stk u)
   add startId
   completed <- newSTRef True
   ok <- whileFuelST (S caller.nodeCap.size) $ do
@@ -345,16 +347,17 @@ ownerSlot meta seen dirty start = do
   outRef <- newSTRef (the (Maybe Nat) Nothing)
   whileFuelST (S meta.nodeCap.size) $ do
     u <- readSTRef curRef
-    hit <- testBitST seen u
-    ifST hit (pure False) $ do
-      setBitST seen u
-      ignore (pushSTVec dirty u)
-      Just nd <- lookupST meta.nodeTbl u | Nothing => do
-        r <- lookupST meta.rootSlots u
-        writeSTRef outRef r >> pure False
-      case (nd.instr, nd.src) of
-        (InstField _ _ _, [p]) => writeSTRef curRef p >> pure True
-        _ => pure False
+    ifST (u.ordinal >= meta.nodeCap.size) (pure False) $ do
+      hit <- testBitST seen u
+      ifST hit (pure False) $ do
+        setBitST seen u
+        ignore (pushSTVec dirty u)
+        Just nd <- lookupST meta.nodeTbl u | Nothing => do
+          r <- lookupST meta.rootSlots u
+          writeSTRef outRef r >> pure False
+        case (nd.instr, nd.src) of
+          (InstField _ _ _, [p]) => writeSTRef curRef p >> pure True
+          _ => pure False
   clearDirtyBitsST seen dirty
   readSTRef outRef
 

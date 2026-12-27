@@ -675,8 +675,8 @@ promoteArm an slots arm = do
       paid = map snd arm.postDrops
       step : (List UOpId, List UOpId) -> Nat -> ST s (List UOpId, List UOpId)
       step acc@(dups, drops) slot = do
-        Just arg <- pure (nthList slot an.body.args) | Nothing => pure acc
-        Just val <- pure (nthList slot arm.call.src) | Nothing => pure acc
+        Just arg <- pure (listNth slot an.body.args) | Nothing => pure acc
+        Just val <- pure (listNth slot arm.call.src) | Nothing => pure acc
         False <- pure (val == arg.argId) | True => pure acc
         ds <- ifST (elem val paid) (pure dups)
                 (do u <- appendFreshStmtST an.arena TUnit rid [val] InstDup
@@ -694,7 +694,7 @@ lowerSingleST : (f : FnGraph) -> TrmcPlan s f -> List Nat -> ST s FnGraph
 lowerSingleST f an slots = do
   lp <- wrapFnBodyInStateLoopST an.arena an.body (Destination f.retTy)
   let promoted : List BlockArg -> List UOpId
-      promoted args = mapMaybe (\i => map argId (nthList i args)) slots
+      promoted args = mapMaybe (\i => map argId (listNth i args)) slots
   unlessST (null slots) $ do
     Just root <- lookupRegionST an.arena lp.newRootR | Nothing => pure ()
     dups <- mapListST (\u => appendFreshStmtST an.arena TUnit lp.newRootR [u] InstDup) (promoted root.args)

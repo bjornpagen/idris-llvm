@@ -148,7 +148,7 @@ validatePostDropsST layouts arena uses body arms = do
       -- The drop accounts for one use. A matching call operand must be the only other one.
       Just 2 <- readIdTable uses v | _ => pure Nothing
       let Just slot = findStmtIdx v args | Nothing => pure Nothing
-      let Just arg = nthList slot body.args | Nothing => pure Nothing
+      let Just arg = listNth slot body.args | Nothing => pure Nothing
       let True = arg.argMode == Borrow && isTrackedLayoutTy arg.argTy layouts | False => pure Nothing
       promote args (insertUniq slot acc) rest
 
@@ -169,7 +169,7 @@ validatePostDropsST layouts arena uses body arms = do
         checkArgs _ _ [] = pure True
         checkArgs promoted idx (u :: us) = do
           let isProm = elem idx slots
-              isBorrow = maybe False (\arg => arg.argMode == Borrow) (nthList idx body.args)
+              isBorrow = maybe False (\arg => arg.argMode == Borrow) (listNth idx body.args)
           if isProm || not isBorrow
             then checkArgs promoted (S idx) us
             else do

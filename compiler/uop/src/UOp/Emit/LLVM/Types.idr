@@ -887,12 +887,12 @@ namespace FnCtx
 
 resetFnScratch : FnScratch s -> ST s ()
 resetFnScratch sc = do
-  clearNatMap sc.nodeMap; clearNatMap sc.argMap; clearNatMap sc.rgnMap
-  clearSTVec sc.recipes; clearNatMap sc.vals; clearSTVec sc.valTrail
+  clearST sc.nodeMap; clearST sc.argMap; clearST sc.rgnMap
+  clearSTVec sc.recipes; clearST sc.vals; clearSTVec sc.valTrail
   writeSTRef sc.scopeDepth 0
-  clearNatMap sc.rgnEntryBB; clearNatMap sc.rgnPhis
-  clearNatMap sc.bfsChildMap; clearNatMap sc.views; clearSTVec sc.bfsQueue
-  clearNatMap sc.comparisons
+  clearST sc.rgnEntryBB; clearST sc.rgnPhis
+  clearST sc.bfsChildMap; clearST sc.views; clearSTVec sc.bfsQueue
+  clearST sc.comparisons
 
 -- Arguments and instruction results share an ID space. Only results
 -- have an instruction to inspect when choosing a lowering.

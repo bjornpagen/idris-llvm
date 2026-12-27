@@ -1425,11 +1425,11 @@ classifyEdgeKind (SLNullPtrOption _ _ _ _) = HeapNullable
 classifyEdgeKind sr = if sumReprIsUnboxed sr then ByValueInline else HeapBoxed
 
 dedupNats : List Nat -> List Nat
-dedupNats = go []
+dedupNats = go SS.empty
   where
-    go : List Nat -> List Nat -> List Nat
+    go : SS.SortedSet Nat -> List Nat -> List Nat
     go _ [] = []
-    go seen (x :: xs) = if elem x seen then go seen xs else x :: go (x :: seen) xs
+    go seen (x :: xs) = if SS.contains x seen then go seen xs else x :: go (SS.insert x seen) xs
 
 rawByValueDeps : SumLayoutInfo -> List Nat
 rawByValueDeps si = case classifyEdgeKind si.repr of

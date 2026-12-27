@@ -135,7 +135,6 @@ export insertNatMap : Key k => STMap k s a -> k -> a -> ST s ();   insertNatMap 
 export deleteNatMap : Key k => STMap k s a -> k -> ST s ();        deleteNatMap = deleteST
 export containsNatMap : Key k => STMap k s a -> k -> ST s Bool;    containsNatMap = containsST
 export modifyNatMap : Key k => STMap k s a -> k -> (Maybe a -> Maybe a) -> ST s (); modifyNatMap = modifyST
-export clearNatMap : STMap k s a -> ST s ();                       clearNatMap = clearST
 
 export toListNatMap : STNatMap s a -> ST s (List (Nat, a))
 toListNatMap (Slots t) = toListST t
@@ -283,7 +282,7 @@ writeIdTable (MkSTIdTable _ arr) i = writeSTArrayNat arr (slot i)
 export modifyIdTable : Key k => STIdTable k s a -> k -> (a -> a) -> ST s ()
 modifyIdTable (MkSTIdTable _ arr) i = modifySTArrayNat arr (slot i)
 
-export foldIdTable : (acc -> Nat -> a -> acc) -> acc -> STIdTable Nat s a -> ST s acc
+foldIdTable : (acc -> Nat -> a -> acc) -> acc -> STIdTable Nat s a -> ST s acc
 foldIdTable f z (MkSTIdTable _ arr) = foldSTArray f z arr
 
 export fromPairsIdTable : Extent end k => end -> a -> List (k, a) -> ST s (STIdTable k s a)
