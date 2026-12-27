@@ -236,10 +236,10 @@ partitionDispatches m families = do
         sfId (sid, ci, fi) >>= (\sf => getF nd.nodeId >>= edge sf))
       InstCall fn => do
         whenJustST !(lookupST fnParams fn) (\ps => forEachST ps (\(pos, dst) =>
-          whenJustST (nthList pos nd.src) (\u => getF u >>= flip edge dst)))
+          whenJustST (listNth pos nd.src) (\u => getF u >>= flip edge dst)))
         whenJustST !(lookupST fnRet fn) (\r => getF nd.nodeId >>= edge r)
       InstTailCall fn => whenJustST !(lookupST fnParams fn) (\ps =>
-        forEachST ps (\(pos, dst) => whenJustST (nthList pos nd.src) (\u => getF u >>= flip edge dst)))
+        forEachST ps (\(pos, dst) => whenJustST (listNth pos nd.src) (\u => getF u >>= flip edge dst)))
       InstReturn => case nd.src of
         [v] => whenJustST !(lookupST closTbl v) (\_ => whenJustST !(lookupST fnRet fg.fnId) (\r => getF v >>= flip edge r))
         _ => pure ()
@@ -260,13 +260,14 @@ partitionDispatches m families = do
       clearSTVec stk
       writeIdTable seen gS st
       ignore (pushSTVec stk gS)
-      whileFuelST (S nNodes) $ do
-        Just u <- popSTVec stk | Nothing => pure False
-        forEachST !(readIdTableOr appAt u []) (\ai => modifyIdTable appReach ai (site.ctorId ::))
-        forEachST (fromMaybe [] !(readSTVec adj u)) (\v =>
-          whenST (!(readIdTableOr seen v 0) /= st) (writeIdTable seen v st >> ignore (pushSTVec stk v)))
-        pure True
-      whenST (!(lenSTVec stk) > 0) (setBitST opaque f.closId))))
+      let dfs : Nat -> ST s ()
+          dfs Z = whenST (!(lenSTVec stk) > 0) (setBitST opaque f.closId)
+          dfs (S k) = whenJustST !(popSTVec stk) (\u => do
+            forEachST !(readIdTableOr appAt u []) (\ai => modifyIdTable appReach ai (site.ctorId ::))
+            forEachST (fromMaybe [] !(readSTVec adj u)) (\v =>
+              whenST (!(readIdTableOr seen v 0) /= st) (writeIdTable seen v st >> ignore (pushSTVec stk v)))
+            dfs k)
+      dfs (S nNodes))))
   supply <- newSTRef m.nextFn
   usedFull <- newSTBitSet (max 1 nClos)
   narrowed <- newSTIdTable nClos (the (SM.SortedMap (List Nat) ResolvedFamily) SM.empty)

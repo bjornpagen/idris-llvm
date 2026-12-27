@@ -283,7 +283,9 @@ unbox : Maybe LayoutTable -> List (Nat, List (List Ty)) -> STRef s SoAStats -> S
 unbox place sums stats deltas f = go f.nodes False f
   where
     go : List UOpNode -> Bool -> FnGraph -> Candidate -> ST s (Edit Nothing PhPostDefunc plain f)
-    go [] dirty fg _ = pure (if dirty then offer fg else keep)
+    go [] dirty fg _ = do
+      modifySTRef stats (\st => { candidatesDeclined $= S } st)
+      pure (if dirty then offer fg else keep)
     go (_ :: left) dirty fg c = do
       gi <- buildGraphIndexST fg
       (Just plan, _) <- findFirstSoAPlanST place sums gi c
@@ -291,7 +293,9 @@ unbox place sums stats deltas f = go f.nodes False f
             modifySTRef stats (\st => { candidatesDeclined $= (+ n) } st)
             pure (if dirty then offer fg else keep)
       Just (g, delta, dVec) <- applySoAPlanST fg gi plan
-        | Nothing => pure (if dirty then offer fg else keep)
+        | Nothing => do
+            modifySTRef stats (\st => { candidatesDeclined $= S } st)
+            pure (if dirty then offer fg else keep)
       modifySTRef stats (addSoAStats delta)
       modifySTRef deltas (addDeltas dVec)
       let Just next = firstCandidate sums g.nodes | Nothing => pure (offer g)

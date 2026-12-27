@@ -106,7 +106,7 @@ buildWrapper fg params writer accIdx =
   let pIds = map argId params
       (b0Id, afterB0) = allot (spanning (.argId) emptyBound params)
       b0 = (mkStmtNode b0Id TBuilder rootId [] (InstAlloc AllocBuilder)).node
-      (args, start, afterStart) = case accIdx >>= (\ai => map (ai,) (nthList ai pIds)) of
+      (args, start, afterStart) = case accIdx >>= (\ai => map (ai,) (listNth ai pIds)) of
         Just (ai, pAcc) =>
           let (b1Id, afterB1) = allot afterB0
               b1 = (mkStmtNode b1Id TBuilder rootId [b0Id, pAcc] (InstExtCall (BuiltinCall SymStrPutS))).node
@@ -192,18 +192,12 @@ tryLowerTailAcc writer label rootR fg = runST (\s => do
         aliasMap <- newSTNatMap nCap
         vis <- newSTBitSet nCap
         let acc = { argTy := TBuilder, argMode := Owned } a
-            resolveSrc : (xs : List UOpId) -> ST s (Maybe (Remap xs))
-            resolveSrc [] = pure (Just (sameSrc []))
-            resolveSrc (x :: xs) = do
-              Just rx <- resolveSubstCapST nCap aliasMap vis (const (pure True)) x | Nothing => pure Nothing
-              Just (Remapped rxs same) <- resolveSrc xs | Nothing => pure Nothing
-              pure (Just (Remapped (rx :: rxs) (cong S same)))
         forEachST fg.regions (\rn => do
           newStmts <- rwStmts g cats aliasMap rn.rgnId rn.stmts
           let body = if rn.rgnId == fg.root then { args $= setNth accIdx acc } rn else rn
           insertNatMap g.rgns rn.rgnId ({ stmts := newStmts } body))
         mNodes <- mapStrictST (\nd => do
-          Just mapped@(Remapped src' _) <- resolveSrc nd.src | Nothing => pure Nothing
+          Right mapped@(Remapped src' _) <- resolveRemapCapST nCap aliasMap vis (const (pure True)) nd.src | Left _ => pure Nothing
           pure (Just (if calls OpTailCall fg.fnId nd then retargetCall nd writer src' else withNodeSrc nd mapped))) !(valuesNatMap g.nodes)
         Just cleanNodes <- pure mNodes | Nothing => tryParams g outside (S accIdx) ps
         cleanRgns <- valuesNatMap g.rgns

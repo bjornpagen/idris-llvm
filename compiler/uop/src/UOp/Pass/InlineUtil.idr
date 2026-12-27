@@ -79,29 +79,23 @@ resolveSubstCapST : Bound Definitions -> STMap UOpId s UOpId -> STSet UOpId s ->
                     (UOpId -> ST s Bool) -> UOpId -> ST s (Maybe UOpId)
 resolveSubstCapST cap subst vis survives start = go cap.size [] start
   where
-    clearPath : List UOpId -> ST s ()
-    clearPath [] = pure ()
-    clearPath (x :: xs) = do
-      clearBitST vis x
-      clearPath xs
-
     finishRoot : List UOpId -> UOpId -> ST s (Maybe UOpId)
     finishRoot path root = do
       alive <- survives root
       ifST alive
         (do forEachST path (\x => insertNatMap subst x root)
-            clearPath (root :: path)
+            forEachST (root :: path) (clearBitST vis)
             pure (Just root))
-        (do clearPath (root :: path)
+        (do forEachST (root :: path) (clearBitST vis)
             pure Nothing)
 
     go : Nat -> List UOpId -> UOpId -> ST s (Maybe UOpId)
     go Z path _ = do
-      clearPath path
+      forEachST path (clearBitST vis)
       pure Nothing
     go (S k) path u = do
       False <- testBitST vis u | True => do
-        clearPath path
+        forEachST path (clearBitST vis)
         pure Nothing
       setBitST vis u
       mv <- lookupNatMap subst u
@@ -111,6 +105,15 @@ resolveSubstCapST cap subst vis survives start = go cap.size [] start
           ifST (v == u)
             (finishRoot path u)
             (go k (u :: path) v)
+
+export
+resolveRemapCapST : Bound Definitions -> STMap UOpId s UOpId -> STSet UOpId s ->
+                    (UOpId -> ST s Bool) -> (xs : List UOpId) -> ST s (Either UOpId (Remap xs))
+resolveRemapCapST _ _ _ _ [] = pure (Right (sameSrc []))
+resolveRemapCapST cap subst vis alive (x :: xs) = do
+  Just rx <- resolveSubstCapST cap subst vis alive x | Nothing => pure (Left x)
+  Right (Remapped rxs same) <- resolveRemapCapST cap subst vis alive xs | Left bad => pure (Left bad)
+  pure (Right (Remapped (rx :: rxs) (cong S same)))
 
 -- Module & label helpers
 export

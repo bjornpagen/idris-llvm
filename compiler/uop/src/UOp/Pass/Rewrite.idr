@@ -793,7 +793,7 @@ expandSplits m notes = do
           (_, Nothing) => pure []
         whenJustST myPlan (\_ => forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
           (InstField _ 0 fi, [p]) => whenJustST !(lookupST paramMap p) (\fids =>
-            whenJustST (nthList fi fids) (\fid => insertST subst nd.nodeId fid >> insertST repls nd.nodeId (mkUnitTombstoneNode nd.nodeId nd.home) >> setBitST erased nd.nodeId >> modifySTRef removedRef S))
+            whenJustST (listNth fi fids) (\fid => insertST subst nd.nodeId fid >> insertST repls nd.nodeId (mkUnitTombstoneNode nd.nodeId nd.home) >> setBitST erased nd.nodeId >> modifySTRef removedRef S))
           (InstTag, [p]) => whenST !(containsST paramMap p) (insertST repls nd.nodeId (knownTag nd 0) >> setBitST erased nd.nodeId >> modifySTRef removedRef S)
           _ => pure ()))
         let projLoop : RegionId -> Nat -> Nat -> List Ty -> UOpId -> ST s (List UOpId)

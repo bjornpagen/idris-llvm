@@ -185,7 +185,7 @@ unboxFnST zSums tbl fg = do
     defs <- definitionTableST fg; subst <- newSTTable cap; removed <- newSTBitSet cap; unsched <- newSTBitSet cap; constRepl <- newSTTable cap
     let alias = \u, x => insertST subst u x >> setBitST removed u
     forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
-      (InstCon sid 0 FreshCell, srcs) => whenJustST (SM.lookup sid tbl >>= (\i => nthList i.keepIdx srcs)) (alias nd.nodeId)
+      (InstCon sid 0 FreshCell, srcs) => whenJustST (SM.lookup sid tbl >>= (\i => listNth i.keepIdx srcs)) (alias nd.nodeId)
       (InstField sid 0 fidx, [x]) => whenJustST (SM.lookup sid tbl) (\info => if fidx == info.keepIdx then alias nd.nodeId x
         else whenJustST (zeroConstOf zSums nd.ty) (\cv => setBitST unsched nd.nodeId >> insertST constRepl nd.nodeId cv))
       (InstTag, [p]) => whenJustST !(lookupST defs p) (\d => case defTy d of
@@ -195,12 +195,7 @@ unboxFnST zSums tbl fg = do
     emptyUn <- isEmptyST unsched
     vis <- newSTBitSet cap
     let alive = map not . testBitST removed
-        resolveSrc : (xs : List UOpId) -> ST s (Either VerifyError (Remap xs))
-        resolveSrc [] = pure (Right (sameSrc []))
-        resolveSrc (x :: xs) = do
-          Just rx <- resolveSubstCapST cap subst vis alive x | Nothing => pure (Left (ErrMissingNode x))
-          Right (Remapped rxs same) <- resolveSrc xs | Left err => pure (Left err)
-          pure (Right (Remapped (rx :: rxs) (cong S same)))
+        resolveSrc = map (mapFst ErrMissingNode) . resolveRemapCapST cap subst vis alive
     eNds <- mapCheckedST (\nd => case !(lookupST constRepl nd.nodeId) of
       Just cv => pure (Right (mkPureNode nd.nodeId (constTy cv) nd.home [] (InstConst cv)).node)
       Nothing =>

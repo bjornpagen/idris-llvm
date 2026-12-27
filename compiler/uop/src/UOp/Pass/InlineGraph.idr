@@ -120,35 +120,29 @@ orMissing : (k -> e) -> (k -> ST s (Maybe a)) -> k -> ST s (Either e a)
 orMissing missing find key = map (maybe (Left (missing key)) Right) (find key)
 
 -- Cycle-detecting region ancestry walk (clears visited bits on exit, fails closed on cycle).
-clearRgnPathST : STSet RegionId s -> List RegionId -> ST s ()
-clearRgnPathST _ [] = pure ()
-clearRgnPathST vis (r :: rs) = do
-  clearBitST vis r
-  clearRgnPathST vis rs
-
 walkAncestorST : Nat -> STSet RegionId s -> (RegionNode -> Bool) ->
                  STMap RegionId s RegionNode -> List RegionId -> RegionId -> RegionId -> ST s Bool
 walkAncestorST Z vis _ _ path _ _ = do
-  clearRgnPathST vis path
+  forEachST path (clearBitST vis)
   pure False
 walkAncestorST (S k) vis blocked rm path cur anc =
   if cur == anc then do
-    clearRgnPathST vis path
+    forEachST path (clearBitST vis)
     pure True
   else do
     False <- testBitST vis cur | True => do
-      clearRgnPathST vis path
+      forEachST path (clearBitST vis)
       pure False
     setBitST vis cur
     Just rn <- lookupST rm cur | Nothing => do
-      clearRgnPathST vis (cur :: path)
+      forEachST (cur :: path) (clearBitST vis)
       pure False
     ifST (blocked rn)
-      (do clearRgnPathST vis (cur :: path)
+      (do forEachST (cur :: path) (clearBitST vis)
           pure False)
       (case rn.parent of
          Nothing => do
-           clearRgnPathST vis (cur :: path)
+           forEachST (cur :: path) (clearBitST vis)
            pure False
          Just p => walkAncestorST k vis blocked rm (cur :: path) p anc)
 
@@ -390,15 +384,12 @@ callComponentsST : CallEdges s m -> ST s (List (List FnId))
 callComponentsST (Calls edges) = idComponentsST edges
 
 export
-callersST : (m : UIRModule) -> CallEdges s m -> List FnGraph -> ST s (VisitedView FnId s)
-callersST m _ [] = emptyVisitedView m.nextFn
-callersST m edges fns = do
-  callers <- newSTIdTable m.nextFn (the (List FnId) [])
-  forEachST m.fns (\f => forEachST !(calleesST edges f.fnId) (\fn => modifyIdTable callers fn (f.fnId ::)))
-  res <- visitOnceCheckedST m.nextFn (filter (within m.nextFn) (map (.fnId) fns))
-           (\fn => map (filter (within m.nextFn) . fromMaybe []) (readIdTable callers fn))
-  either (const (emptyVisitedView m.nextFn)) pure res
-
-export
 carriersST : (FnGraph -> Bool) -> (m : UIRModule) -> CallEdges s m -> ST s (VisitedView FnId s)
-carriersST asks m edges = callersST m edges (filter asks m.fns)
+carriersST asks m edges = case filter asks m.fns of
+  [] => emptyVisitedView m.nextFn
+  fns => do
+    callers <- newSTIdTable m.nextFn (the (List FnId) [])
+    forEachST m.fns (\f => forEachST !(calleesST edges f.fnId) (\fn => modifyIdTable callers fn (f.fnId ::)))
+    res <- visitOnceCheckedST m.nextFn (filter (within m.nextFn) (map (.fnId) fns))
+             (\fn => map (filter (within m.nextFn) . fromMaybe []) (readIdTable callers fn))
+    either (const (emptyVisitedView m.nextFn)) pure res

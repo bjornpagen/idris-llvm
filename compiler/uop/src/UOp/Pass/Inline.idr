@@ -174,7 +174,7 @@ specializeST w f args calConMap = do
       (sub, tags) = foldl (\st@(sb, tg), n => case (n.instr, n.src) of
         (InstTag, [p]) => maybe st (\(_, _, c, _, _) => (sb, SM.insert n.nodeId c tg)) (SM.lookup p om)
         (InstField s c fi, [p]) => maybe st (\fv => (SM.insert n.nodeId fv sb, tg))
-          (SM.lookup p om >>= (\(_, os, oc0, _, fs) => if os == s && oc0 == c then nthList fi fs else Nothing))
+          (SM.lookup p om >>= (\(_, os, oc0, _, fs) => if os == s && oc0 == c then listNth fi fs else Nothing))
         _ => st) (the (UMap UOpId, UMap Nat) (SM.empty, SM.empty)) f.nodes
       nodes1 = mapMaybe (\n => case SM.lookup n.nodeId tags of
         Just c => Just (knownTag n c)
@@ -258,7 +258,7 @@ consumerST f = do
       inv : Nat -> BlockArg -> Maybe (ConsumerSlot rows)
       inv k (MkBlockArg aid (TSum sid) am) = do
         om <- openMode am
-        True <- pure (all (\sc => nthList k sc.src == Just aid && count (== aid) sc.src == 1) selfs) | False => Nothing
+        True <- pure (all (\sc => listNth k sc.src == Just aid && count (== aid) sc.src == 1) selfs) | False => Nothing
         (True, fwds) <- foldlM (\(seen, fs), n => if not (elem aid n.src) then pure (seen, fs) else case n.instr of
           InstTag => pure (True, fs)
           InstField s _ _ => if s == sid then pure (True, fs) else Nothing
@@ -468,10 +468,6 @@ record LiveRgn where
 initLiveRgn : RegionNode -> LiveRgn
 initLiveRgn rn = MkLiveRgn (MkStmtRope 1 (SLeaf rn.stmts)) (MkDeclRope 1 (DLeaf rn.decls)) (length rn.stmts) rn.term
 
-clearTrailST : STSet RegionId s -> List RegionId -> ST s ()
-clearTrailST _ [] = pure ()
-clearTrailST vis (x :: xs) = clearBitST vis x >> clearTrailST vis xs
-
 -- Tail-recursive path-compressing representative lookup. Clears only touched
 -- bits on both success and failure (zero dense fillSlots clears per lookup).
 resolveHomeST : Bound Regions -> STMap RegionId s RegionId -> STSet RegionId s ->
@@ -481,13 +477,13 @@ resolveHomeST rCap homeMap vis start = go rCap.size [] start
     finish : List RegionId -> RegionId -> ST s (Either RegionId RegionId)
     finish path root = do
       forEachST path (\x => insertST homeMap x root)
-      clearTrailST vis path
+      forEachST path (clearBitST vis)
       pure (Right root)
 
     go : Nat -> List RegionId -> RegionId -> ST s (Either RegionId RegionId)
-    go Z path cur = clearTrailST vis path >> pure (Left cur)
+    go Z path cur = forEachST path (clearBitST vis) >> pure (Left cur)
     go (S fuel) path cur = do
-      False <- testBitST vis cur | True => clearTrailST vis path >> pure (Left cur)
+      False <- testBitST vis cur | True => forEachST path (clearBitST vis) >> pure (Left cur)
       case !(lookupST homeMap cur) of
         Nothing => finish path cur
         Just next =>
@@ -504,19 +500,19 @@ isLiveDescST : Bound Regions -> STMap RegionId s RegionId -> STSet RegionId s ->
 isLiveDescST rCap homeMap homeVis ancVis rm start target = go (S rCap.size) [] start
   where
     go : Nat -> List RegionId -> RegionId -> ST s (Either RewriteError Bool)
-    go Z trail cur = clearTrailST ancVis trail >> pure (Left (ErrRegionCycle cur))
+    go Z trail cur = forEachST trail (clearBitST ancVis) >> pure (Left (ErrRegionCycle cur))
     go (S fuel) trail cur = do
       Right liveCur <- resolveHomeST rCap homeMap homeVis cur
-        | Left cyc => clearTrailST ancVis trail >> pure (Left (ErrRegionCycle cyc))
+        | Left cyc => forEachST trail (clearBitST ancVis) >> pure (Left (ErrRegionCycle cyc))
       if liveCur == target
-        then clearTrailST ancVis trail >> pure (Right True)
+        then forEachST trail (clearBitST ancVis) >> pure (Right True)
         else do
           Just rn <- lookupST rm liveCur
-            | Nothing => clearTrailST ancVis trail >> pure (Left (ErrMissingRegion liveCur))
+            | Nothing => forEachST trail (clearBitST ancVis) >> pure (Left (ErrMissingRegion liveCur))
           False <- testBitST ancVis liveCur
-            | True => clearTrailST ancVis trail >> pure (Left (ErrRegionCycle liveCur))
+            | True => forEachST trail (clearBitST ancVis) >> pure (Left (ErrRegionCycle liveCur))
           case rn.parent of
-            Nothing => clearTrailST ancVis trail >> pure (Right False)
+            Nothing => forEachST trail (clearBitST ancVis) >> pure (Right False)
             Just p  => setBitST ancVis liveCur >> go fuel (liveCur :: trail) p
 
 data MergeOutcome = NoMerge | MergedNoPush | MergedPushed
@@ -646,20 +642,13 @@ simplifyJoinsST fg0 =
               let hOf : RegionId -> ST s (Either RewriteError RegionId)
                   hOf h = map (mapFst ErrRegionCycle) (resolveHomeST rCap homeMap homeVis h)
                   alive = map not . testBitST removed
-                  resolveSrc : (xs : List UOpId) -> ST s (Either UOpId (Remap xs))
-                  resolveSrc [] = pure (Right (sameSrc []))
-                  resolveSrc (x :: xs) = do
-                    Just rx <- resolveSubstCapST nCap subst substVis alive x
-                      | Nothing => pure (Left x)
-                    Right (Remapped rxs same) <- resolveSrc xs | Left bad => pure (Left bad)
-                    pure (Right (Remapped (rx :: rxs) (cong S same)))
                   relabelAll : List UOpNode -> List UOpNode -> ST s (Either RewriteError (List UOpNode))
                   relabelAll [] acc = pure (Right (reverse acc))
                   relabelAll (nd :: rest) acc = do
                     Right h <- hOf nd.home | Left err => pure (Left err)
                     if !(testBitST deadTerms nd.nodeId)
                       then relabelAll rest (mkUnitTombstoneNode nd.nodeId h :: acc)
-                      else case !(resolveSrc nd.src) of
+                      else case !(resolveRemapCapST nCap subst substVis alive nd.src) of
                         Left badU => pure (Left (ErrPureDepCycle badU))
                         Right remapped => relabelAll rest (relabelNode nd.nodeId h nd remapped :: acc)
                   rebuildRgns : List RegionNode -> List RegionNode -> ST s (Either RewriteError (List RegionNode))
@@ -794,7 +783,6 @@ sweepCaller env i = do
         Just root <- pure (fastRootRegion cal) | Nothing => pure ()
         let (width, key) = case info.switchInput of
               OtherSwitch => (length n.src, Nothing)
-              ForwardTo k _ => selectInput k n.src
               TagOf k _ => selectInput k n.src
         True <- pure (cal.retTy == (if tail then f.retTy else n.ty) && length root.args == width) | False => pure ()
         True <- originalSite scope u | False => pure ()

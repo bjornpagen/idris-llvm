@@ -17,7 +17,7 @@ import UOp.Types
 %default total
 
 public export
-data SwitchInput = OtherSwitch | TagOf Nat UOpId | ForwardTo Nat FnId
+data SwitchInput = OtherSwitch | TagOf Nat UOpId
 
 public export
 data OpClass = HardBlocked | SoftBlocked | SingleDelay | NonLeafClean | LeafClean
