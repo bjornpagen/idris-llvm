@@ -3151,17 +3151,16 @@ admitImmutableAfterAsc : (ss, sorted : List (Nat, List (List Ty))) -> (0 eqS : s
                          (r : Either Nat ()) -> (0 eqR : checkStrictAsc sorted = r) ->
                          Either VerifyError (ImmutableSumTable ss)
 admitImmutableAfterAsc ss _ _ (Left d) _ = Left (ErrDuplicateSum (firstDupKey d ss))
-admitImmutableAfterAsc ss sorted eqS (Right ()) eqR = build (fromSorted sorted) Refl
+admitImmutableAfterAsc ss s eqS (Right ()) eqR = build ss s eqS eqR (fromSorted s) Refl
   where
-    build : (b : SumTree (List (List Ty))) -> (0 eqB : fromSorted sorted = b) ->
-            Either VerifyError (ImmutableSumTable ss)
-    build b eqB =
-      let tbl = finishImmutableBase b sorted
-          0 baseEq : b = fromSorted (sortByKey ss)
-          baseEq = trans (sym eqB) (cong fromSorted (sym eqS))
-          0 admEq : computeImmutableSumTree ss = Right tbl
-          admEq = rewrite eqS in rewrite eqR in rewrite eqB in Refl
-      in Right (MkImmutableSumTable b tbl baseEq admEq)
+    build : (ss', s' : List (Nat, List (List Ty))) -> (0 eS : sortByKey ss' = s') ->
+            (0 eR : checkStrictAsc s' = Right ()) ->
+            (b : SumTree (List (List Ty))) -> (0 eB : fromSorted s' = b) ->
+            Either VerifyError (ImmutableSumTable ss')
+    build ss' s' eS eR b eB =
+      Right (MkImmutableSumTable b (finishImmutableBase b s')
+               (trans (sym eB) (cong fromSorted (sym eS)))
+               (rewrite eS in rewrite eR in rewrite eB in Refl))
 
 export
 admitImmutableSums : (ss : List (Nat, List (List Ty))) -> Either VerifyError (ImmutableSumTable ss)
@@ -3235,7 +3234,7 @@ sumImmutableTable = (.sumImmutable)
 
 export
 declaredSumTree : Declarations -> SumTree (List (List Ty))
-declaredSumTree = sumBaseTree . (.sumImmutable)
+declaredSumTree ds = sumBaseTree (sumImmutableTable ds)
 
 export
 0 declaredSumTreeEq : (ds : Declarations) ->
