@@ -1698,7 +1698,7 @@ checkUniquenessPromises m _ =
 export
 allocateRowsWithNotes : (0 src : SourceGraph hw imports) ->
                         (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (layouts : LayoutTable) ->
-                        {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, layouts) d) ->
+                        {0 d : Demands} -> (1 job : Pipeline.Start src MemoryAt (cfg, protect, layouts) d (demandProgram d)) ->
                         (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
                         Change {a=(UIRModule, MemoryStats, List OptNote)} src (Just layouts) (Just layouts)
                           PhPostArrays PhPostMemory (demandProgram d) Builtin.fst

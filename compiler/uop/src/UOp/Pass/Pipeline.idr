@@ -132,17 +132,17 @@ prepareArrays cfg hw imports src = do
       then do
         Revised done b <- mapFst inlineError
           (runInlining src cfg imports
-            (enterStage (AtStartInline cfg) closed programModule a Refl linked) linked)
+            (enterStage (AtStartInline cfg) closed a linked) linked)
         let (inlined ** valid) = done.inlinedModule
             0 revInline = compose a b
         Revised edits c <- mapFst ErrDemand
           (optimizeTransitions src
-            (enterStage AtTransitions (MkVerifiedModule inlined valid) (.mod) revInline Refl valid))
+            (enterStage AtTransitions (MkVerifiedModule inlined valid) revInline valid))
         accepted <- mapFst (ErrVerifyStage "transitions(PostDefunc)")
           (checkRevision PhPostDefunc imports inlined valid edits)
         let checked = MkVerifiedModule (revisedModule inlined edits) accepted
             0 revTrans = compose revInline c
-            Revised columns d = runSoAUnbox src (enterStage AtColumns checked (.mod) revTrans Refl accepted)
+            Revised columns d = runSoAUnbox src (enterStage AtColumns checked revTrans accepted)
             colMod = unboxedModule columns
         colOk <- mapFst (ErrVerifyStage "columns(PostDefunc)") (checkLinked PhPostDefunc imports colMod)
         Right (colMod, colOk, compose revTrans d, done.inlinedStats, done.inlinedNotes)
@@ -188,7 +188,7 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
     if improve
       then do
         Revised done a <- mapFst ErrRewrite (simplifyAfterArrays hw src cfg
-              (enterStage (AtSimplify hw cfg) input (.mod) path Refl input.linked))
+              (enterStage (AtSimplify hw cfg) input path input.linked))
         doneOk <- mapFst (ErrVerifyStage "rewrite(PostArrays)") (checkLinked PhPostArrays imports done.simplified)
         let Revised cached b = memoizePureCafs src done doneOk
         cachedOk <- mapFst (ErrVerifyStage "cafs(PostArrays)") (checkLinked PhPostArrays imports cached.memoized)
@@ -205,7 +205,7 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
       notes = ns ++ rwNotes
   Right $ \() => do
     Revised cells promoted <- mapFst (ErrVerifyStage "promotion(PostArrays)")
-                             (runStaticPromotion src (enterStage (AtPromote imports) closed Prelude.Basics.id revPost Refl linked) linked)
+                             (runStaticPromotion src (enterStage (AtPromote imports) closed revPost linked) linked)
     Revised (selected ** returns) routed <- mapFst ErrDirectResult (routeResults src (afterPromotion cells))
     let ready = demandProgram selected
     ok <- mapFst (ErrVerifyStage "direct-results(PostArrays)") (checkLinked PhPostArrays imports ready)
@@ -216,7 +216,7 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
         0 preMem = compose (compose revPost (compose promoted routed)) placed
         protect = isDirectTransfer returns
         Revised (owned, ms, borrowNotes) mem = allocateRowsWithNotes src cfg protect layouts
-          (enterStage (AtMemory cfg protect layouts plan planExact) selected demandProgram preMem Refl ok) ok
+          (enterStage (AtMemory cfg protect layouts plan planExact) selected preMem ok) ok
     checked <- mapFst (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
     Element () unique <- recorded (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc origin 0 0)))
                                   (checkUniquenessPromises owned checked)
@@ -231,7 +231,7 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
         log = notes ++ snd tables ++ borrowNotes
     Right $ \() => do
       let tails@(Revised (tailed, _, _) _) = runTailPassWithNotes src cfg layouts
-            (enterStage (AtTail cfg layouts plan planExact) program (.mod) preTail Refl verified)
+            (enterStage (AtTail cfg layouts plan planExact) program preTail verified)
       tailLinked <- mapFst (ErrVerifyStage "tail(PostTRMC)") (checkLinked PhPostTRMC imports tailed)
       let Revised (counted, ts, tNotes) loops = lowerCountedLoops src layouts tails tailLinked
       valid <- mapFst (ErrVerifyStage "tail+counted(PostTRMC)") (checkLinked PhPostTRMC imports counted)

@@ -598,7 +598,7 @@ data ParamTag = TagUnseen | TagKnown Nat | TagMixed
 export
 preparedCallsWithNotes : (0 src : SourceGraph hw imports) ->
                          (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (table : LayoutTable) ->
-                         {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, table) d) ->
+                         {0 d : Demands} -> (1 job : Pipeline.Start src MemoryAt (cfg, protect, table) d (demandProgram d)) ->
                          (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
                          Change {a=(CalleeModes, Nat, List OptNote)} src (Just table) (Just table)
                            PhPostArrays PhPostArrays (demandProgram d) (\r => calleeGraph (fst r))

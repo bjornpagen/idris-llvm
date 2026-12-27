@@ -774,7 +774,7 @@ lowerSelfST f _ = do
 
 export
 runTailPassWithNotes : (0 src : SourceGraph hw imports) -> (cfg : OptNotesConfig) -> (layouts : LayoutTable) ->
-  {0 program : VerifiedModule PhPostMemory imports} -> (1 job : Pipeline.Start TailAt (cfg, layouts) program) ->
+  {0 program : VerifiedModule PhPostMemory imports} -> (1 job : Pipeline.Start src TailAt (cfg, layouts) program program.mod) ->
   Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) (Just layouts) PhPostMemory PhPostTRMC program.mod Builtin.fst
 runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifiedModule mod1 linked)) => runST (\s => do
     cg <- computeCallGraphST {s} mod1

@@ -5,6 +5,7 @@ module UOp.Pass
 import public Front
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Op
 import public UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import public UOp.Pass.Sweep
@@ -29,58 +30,89 @@ namespace Pipeline
   data Boundary = StartInline | TransitionsAt | ColumnsAt | SimplifyAt
                 | PromoteAt | MemoryAt | TailAt
 
-  ||| Exact context, layout placement, and phase required at each stage entry.
+  public export
+  StageCtx : Boundary -> Type
+  StageCtx StartInline   = OptNotesConfig
+  StageCtx TransitionsAt = ()
+  StageCtx ColumnsAt     = ()
+  StageCtx SimplifyAt    = (HwTarget, OptNotesConfig)
+  StageCtx PromoteAt     = RustRegistry
+  StageCtx MemoryAt      = (OptNotesConfig, FnId -> Bool, LayoutTable)
+  StageCtx TailAt        = (OptNotesConfig, LayoutTable)
+
+  public export
+  stageLayout : (at : Boundary) -> StageCtx at -> Maybe LayoutTable
+  stageLayout StartInline   _               = Nothing
+  stageLayout TransitionsAt _               = Nothing
+  stageLayout ColumnsAt     _               = Nothing
+  stageLayout SimplifyAt    _               = Nothing
+  stageLayout PromoteAt     _               = Nothing
+  stageLayout MemoryAt      (_, _, layouts) = Just layouts
+  stageLayout TailAt        (_, layouts)    = Just layouts
+
+  public export
+  stagePhase : Boundary -> Phase
+  stagePhase StartInline   = PhPostDefunc
+  stagePhase TransitionsAt = PhPostDefunc
+  stagePhase ColumnsAt     = PhPostDefunc
+  stagePhase SimplifyAt    = PhPostArrays
+  stagePhase PromoteAt     = PhPostArrays
+  stagePhase MemoryAt      = PhPostArrays
+  stagePhase TailAt        = PhPostMemory
+
+  ||| Exact target, import registry, context, layout placement, and phase
+  ||| required at each stage entry. Target and registry are tied to `src`.
   ||| Post-layout stages (`AtMemory`, `AtTail`) require the single runtime
   ||| `LayoutPlan` issued once at `CrossLayout`.
   public export
-  data StageSpec : (at : Boundary) -> {0 c : Type} -> (0 ctx : c) ->
-                   (0 pl : Maybe LayoutTable) -> (0 p : Phase) -> Type where
-    AtStartInline : (cfg : OptNotesConfig) -> StageSpec StartInline cfg Nothing PhPostDefunc
-    AtTransitions : StageSpec TransitionsAt () Nothing PhPostDefunc
-    AtColumns     : StageSpec ColumnsAt () Nothing PhPostDefunc
+  data StageSpec : (0 hw : HwTarget) -> (0 imports : RustRegistry) ->
+                   (at : Boundary) -> (0 ctx : StageCtx at) -> Type where
+    AtStartInline : (cfg : OptNotesConfig) -> StageSpec hw imports StartInline cfg
+    AtTransitions : StageSpec hw imports TransitionsAt ()
+    AtColumns     : StageSpec hw imports ColumnsAt ()
     AtSimplify    : (hw : HwTarget) -> (cfg : OptNotesConfig) ->
-                    StageSpec SimplifyAt (hw, cfg) Nothing PhPostArrays
-    AtPromote     : (imports : RustRegistry) -> StageSpec PromoteAt imports Nothing PhPostArrays
+                    StageSpec hw imports SimplifyAt (hw, cfg)
+    AtPromote     : (imports : RustRegistry) -> StageSpec hw imports PromoteAt imports
     AtMemory      : (cfg : OptNotesConfig) -> (protect : FnId -> Bool) ->
                     (layouts : LayoutTable) -> (plan : LayoutPlan layouts) ->
                     (0 planExact : buildLayoutPlan layouts = Right plan) ->
-                    StageSpec MemoryAt (cfg, protect, layouts) (Just layouts) PhPostArrays
+                    StageSpec hw imports MemoryAt (cfg, protect, layouts)
     AtTail        : (cfg : OptNotesConfig) -> (layouts : LayoutTable) ->
                     (plan : LayoutPlan layouts) ->
                     (0 planExact : buildLayoutPlan layouts = Right plan) ->
-                    StageSpec TailAt (cfg, layouts) (Just layouts) PhPostMemory
+                    StageSpec hw imports TailAt (cfg, layouts)
 
   export
-  data Start : (0 at : Boundary) -> (0 context : c) -> (0 subject : a) -> Type where
+  data Start : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+               (0 src : SourceGraph hw imports) ->
+               (0 at : Boundary) -> (0 context : StageCtx at) ->
+               (0 subject : a) -> (0 before : UIRModule) -> Type where
     Begin : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
             {0 src : SourceGraph hw imports} ->
-            {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 before : UIRModule} ->
-            (0 at : Boundary) -> (0 context : c) -> (x : a) ->
-            (0 proj : a -> UIRModule) ->
-            (0 prev : Revision src Nothing pl PhPreDefunc p src.input.mod before) ->
-            (0 matchMod : proj x = before) ->
-            (0 linked : LinkedProof p imports before) ->
-            Start at context x
+            {0 at : Boundary} -> {0 context : StageCtx at} ->
+            {0 before : UIRModule} ->
+            (x : a) ->
+            (0 prev : Revision src Nothing (stageLayout at context) PhPreDefunc (stagePhase at) src.input.mod before) ->
+            (0 linked : LinkedProof (stagePhase at) imports before) ->
+            Start src at context x before
 
   ||| Sole sealed stage-entry issuer (keeps `Begin` strictly private).
   export
   enterStage : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
                {0 src : SourceGraph hw imports} ->
-               {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 before : UIRModule} ->
-               {0 c : Type} -> {0 ctx : c} -> {0 at : Boundary} ->
-               (spec : StageSpec at ctx pl p) ->
+               {0 at : Boundary} -> {0 ctx : StageCtx at} ->
+               {0 before : UIRModule} ->
+               (spec : StageSpec hw imports at ctx) ->
                (x : a) ->
-               (0 proj : a -> UIRModule) ->
-               (0 prev : Revision src Nothing pl PhPreDefunc p src.input.mod before) ->
-               (0 matchMod : proj x = before) ->
-               (0 linked : LinkedProof p imports before) ->
-               Start at ctx x
-  enterStage _ x proj prev matchMod linked = Begin _ _ x proj prev matchMod linked
+               (0 prev : Revision src Nothing (stageLayout at ctx) PhPreDefunc (stagePhase at) src.input.mod before) ->
+               (0 linked : LinkedProof (stagePhase at) imports before) ->
+               Start src at ctx x before
+  enterStage _ x prev linked = Begin x prev linked
 
   public export
   data Taken : (0 _ : a) -> Type where
     Given : (x : a) -> Taken x
 
   export
-  takeInput : (1 job : Start at context subject) -> (Taken subject -> r) -> r
-  takeInput (Begin _ _ x _ _ _ _) use = use (Given x)
+  takeInput : (1 job : Start src at context subject before) -> (Taken subject -> r) -> r
+  takeInput (Begin x _ _) use = use (Given x)
