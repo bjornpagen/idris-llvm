@@ -82,9 +82,7 @@ encodeRowExtent ArgumentRows  = [1]
 encodeConstruction : KernelConstruction -> List Bits8
 encodeConstruction (ConstructDenseProduct name rows cols inner prec layout law seed) =
   0 :: encodeString name ++ encodeRowExtent rows ++ encodeNat cols ++ encodeNat inner ++
-  (case prec of
-     PrecF32 => 0; PrecF16F32 => 1; PrecF16 => 2; PrecBF16F32 => 3
-     PrecBF16ViaF16F32 => 4; PrecF16F32CastF16 => 5; PrecBF16F32CastBF16 => 6) ::
+  densePrecCode prec ::
   (case layout of
      RhsNormal => [0]; RhsTransposed => [1]; RhsBlockedN bn => 2 :: encodeNat bn) ++
   fpCode law :: encodeBits64LE seed
