@@ -4,6 +4,7 @@ module Contracts
 
 import Contracts.Fixture
 import Contracts.Process
+import Contracts.Upstream
 import Data.IORef
 import Data.List1
 import Data.Maybe
@@ -109,6 +110,10 @@ worker start o build timer dir name = do
       tools = Programs (build ++ "/exec/idris-llvm") packages (["--prefix", packages] ++ o.flags) timer o.timeout
   scratch $ \tmp => do
     outcome <- case split (== '/') name of
+      test ::: ["upstream"] => do
+        Just p <- pure (probe test) | Nothing => pure (Failed ("unknown upstream contract " ++ test))
+        Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => pure (Failed "missing repository root")
+        verify root (Limit timer (fromMaybe 30 o.timeout)) (dir ++ "/" ++ test) tmp p
       test ::: ["run"] => script tools (dir ++ "/" ++ test) tmp
       _ => fixture tools (dir ++ "/" ++ name) tmp
     elapsed <- now
@@ -138,7 +143,9 @@ suite start o build path args = do
   groups <- for (sort (lines found)) $ \entry => do
     let name = last (split (== '/') entry)
     -- The runtime scripts choose their own archive, so they run once.
-    script <- if not (elem "--checked" o.flags && !(exists (entry ++ "/run"))) then pure Nothing
+    script <- if not (elem "--checked" o.flags) then pure Nothing
+              else if isJust (probe name) then pure (Just (name ++ "/upstream"))
+              else if not !(exists (entry ++ "/run")) then pure Nothing
               else if elem name elsewhere then putStrLn ("[SEPARATE] " ++ name ++ "/run (not started by the suite)") $> Nothing
               else pure (Just (name ++ "/run"))
     (script ::) <$> for [name, name ++ "/near", name ++ "/exclusive"] (\n => do
