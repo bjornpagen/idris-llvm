@@ -1232,55 +1232,72 @@ ctPosFoldsOnly lB lA callerObs =
        (permRefl _) (permRefl _) plan
 
 -- Negative #1: HQ 17:00/17:06 critical soundness control —
--- different result constant (10 vs 20) with identical signature, identical graph shape,
+-- different result constant (True vs False) with identical signature, identical graph shape,
 -- and a real tail jump CANNOT satisfy `RunsEquiv` or obtain `CoupledTransferEdit`.
 public export
+wcSumDefs : List (Nat, List (List Ty))
+wcSumDefs = [(0, [[TBool]])]
+
+public export
+wcCallB, wcFldB, wcRetCB, wcTailA, wcLitT, wcLitF, wcConB, wcRetWB, wcRetWA : UOpNode
+wcCallB = (mkStmtNode ctSiteB (TSum 0) ctRgnC [] (InstCall ctWorkerId) {result = Refl}).node
+wcFldB  = (mkStmtNode ctFld TBool ctRgnC [ctSiteB] (InstField 0 0 0)).node
+wcRetCB = (mkTermNode ctRetC ctRgnC [ctFld] InstReturn).node
+wcTailA = (mkTermNode ctSiteA ctRgnC [] (InstTailCall ctWorkerId)).node
+wcLitT  = (mkPureNode ctLit10 TBool ctRgnW [] (InstConst (CBool True))).node
+wcLitF  = (mkPureNode ctLit20 TBool ctRgnW [] (InstConst (CBool False))).node
+wcConB  = (mkStmtNode ctCon (TSum 0) ctRgnW [ctLit10] (InstCon 0 0 FreshCell)).node
+wcRetWB = (mkTermNode ctRetW ctRgnW [ctCon] InstReturn).node
+wcRetWA = (mkTermNode ctRetW ctRgnW [ctLit20] InstReturn).node
+
+public export
 wcCallerB, wcCallerA, wcWorkerB, wcWorkerA : FnGraph
-wcCallerB = MkFnGraph ctCallerId "wc_caller" clientI64 ctRgnC
-              [ctCallB, ctFldB, ctRetCB]
+wcCallerB = MkFnGraph ctCallerId "wc_caller" TBool ctRgnC
+              [wcCallB, wcFldB, wcRetCB]
               [MkRegionNode ctRgnC Nothing RgnFnBody [] [] [ctSiteB, ctFld] ctRetC]
-wcCallerA = MkFnGraph ctCallerId "wc_caller" clientI64 ctRgnC
-              [ctTailA]
+wcCallerA = MkFnGraph ctCallerId "wc_caller" TBool ctRgnC
+              [wcTailA]
               [MkRegionNode ctRgnC Nothing RgnFnBody [] [] [] ctSiteA]
-wcWorkerB = ctWorkerB
-wcWorkerA = ctWorkerWrongConst
+wcWorkerB = MkFnGraph ctWorkerId "wc_worker" (TSum 0) ctRgnW
+              [wcLitT, wcConB, wcRetWB]
+              [MkRegionNode ctRgnW Nothing RgnFnBody [] [] [ctLit10, ctCon] ctRetW]
+wcWorkerA = MkFnGraph ctWorkerId "wc_worker" TBool ctRgnW
+              [wcLitF, wcRetWA]
+              [MkRegionNode ctRgnW Nothing RgnFnBody [] [] [ctLit20] ctRetW]
 
 public export
 wcBeforeMod, wcAfterMod : UIRModule
-wcBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [wcWorkerB, wcCallerB]
-wcAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [wcWorkerA, wcCallerA]
+wcBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) wcSumDefs [] [wcWorkerB, wcCallerB]
+wcAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) wcSumDefs [] [wcWorkerA, wcCallerA]
 
-0 wcValRaw : Val -> Integer
-wcValRaw (TInt W64 Signed ** VBits W64 Signed x) = rawBits x
-wcValRaw _ = 0
+0 wcValTrueNeqFalse : the Val (TBool ** VBool True) = (TBool ** VBool False) -> Void
+wcValTrueNeqFalse eq = case eq of {}
 
-0 wcVal10Neq20 : the Val (TInt W64 Signed ** word W64 Signed 10) = (TInt W64 Signed ** word W64 Signed 20) -> Void
-wcVal10Neq20 eq = case cong wcValRaw eq of {}
+0 evalBeforeTrueStep : (oracle : HostOracle) -> (0 acc : Accessible LT 4) ->
+                       (h1 : Heap ** r : FuelRem 4 **
+                         evalRegionWith oracle 4 acc SweepClients.wcBeforeMod.fns SweepClients.wcCallerB
+                           SweepClients.wcCallerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
+                           = Right ((TBool ** VBool True), h1, r))
+evalBeforeTrueStep _ (Access rec) with (decEqTy (TSum 0) (TSum 0))
+  _ | No no = void (no Refl)
+  _ | Yes Refl with (rec 3 (LTESucc reflexive))
+    _ | Access rec2 with (rec2 2 (LTESucc reflexive))
+      _ | Access rec3 with (rec3 1 (LTESucc reflexive))
+        _ | Access _ = (_ ** _ ** Refl)
 
-0 evalBefore10Step : (oracle : HostOracle) -> (0 acc : Accessible LT 4) ->
-                     (h1 : Heap ** r : FuelRem 4 **
-                       evalRegionWith oracle 4 acc SweepClients.wcBeforeMod.fns SweepClients.wcCallerB
-                         SweepClients.wcCallerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
-                         = Right ((TInt W64 Signed ** word W64 Signed 10), h1, r))
-evalBefore10Step _ (Access rec) with (rec 3 (LTESucc reflexive))
-  _ | Access rec2 with (rec2 2 (LTESucc reflexive))
-    _ | Access rec3 with (rec3 1 (LTESucc reflexive))
-      _ | Access _ = (_ ** _ ** Refl)
-
-0 evalBefore10 : (oracle : HostOracle) ->
-                 (h1 : Heap ** runFnWith oracle 4 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
-                                 = OutReturned (TInt W64 Signed ** word W64 Signed 10) h1)
-evalBefore10 oracle =
-  let 0 (h1 ** _ ** eq) = evalBefore10Step oracle (sizeAccessible 4)
+0 evalBeforeTrue : (oracle : HostOracle) ->
+                   (h1 : Heap ** runFnWith oracle 4 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
+                                   = OutReturned (TBool ** VBool True) h1)
+evalBeforeTrue oracle =
+  let 0 (h1 ** _ ** eq) = evalBeforeTrueStep oracle (sizeAccessible 4)
   in (h1 ** rewrite eq in Refl)
 
-0 evalAfter20 : (oracle : HostOracle) -> (j : Nat) -> (0 acc : Accessible LT (S (S j))) ->
-                (r : FuelRem (S (S j)) **
-                  evalRegionWith oracle (S (S j)) acc SweepClients.wcAfterMod.fns SweepClients.wcCallerA
-                    SweepClients.wcCallerA.root [] (MkScope [] []) UOp.Eval.emptyHeap
-                    = Right ((TInt W64 Signed ** word W64 Signed 20), UOp.Eval.emptyHeap, r))
-evalAfter20 _ j (Access rec) with (rec (S j) (LTESucc reflexive))
-  _ | Access _ = (_ ** Refl)
+0 evalAfterFalse : (oracle : HostOracle) -> (j : Nat) ->
+                   runFnWith oracle (S (S j)) SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap
+                     = OutReturned (TBool ** VBool False) UOp.Eval.emptyHeap
+evalAfterFalse oracle j with (sizeAccessible (S (S j)))
+  _ | Access rec with (rec (S j) (LTESucc reflexive))
+    _ | Access _ = Refl
 
 0 wcWrongConstNoRunsEquiv :
   (oracle : HostOracle) ->
@@ -1288,27 +1305,27 @@ evalAfter20 _ j (Access rec) with (rec (S j) (LTESucc reflexive))
             (\k => runFnWith oracle k SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap) ->
   Void
 wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
-  let 0 (h1 ** eqB) = evalBefore10 oracle
+  let 0 (h1 ** eqB) = evalBeforeTrue oracle
   in go eqB (fwd 4 (rewrite eqB in FinRet))
   where
     0 checkRet : (h1 : Heap) ->
-                 MatchObs (OutReturned (TInt W64 Signed ** word W64 Signed 10) h1)
-                          (OutReturned (TInt W64 Signed ** word W64 Signed 20) UOp.Eval.emptyHeap)
+                 MatchObs (OutReturned (TBool ** VBool True) h1)
+                          (OutReturned (TBool ** VBool False) UOp.Eval.emptyHeap)
                           FinRet FinRet -> Void
-    checkRet _ (_ ** (_, ObsScalar _ eq, _, _)) = wcVal10Neq20 eq
+    checkRet _ (_ ** (_, ObsScalar _ eq, _, _)) = wcValTrueNeqFalse eq
 
     0 go : {0 h1 : Heap} ->
            (0 eqB : runFnWith oracle 4 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
-                      = OutReturned (TInt W64 Signed ** word W64 Signed 10) h1) ->
+                      = OutReturned (TBool ** VBool True) h1) ->
            (k2 : Nat ** fin2 : Finished (runFnWith oracle k2 SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap) **
             MatchObs (runFnWith oracle 4 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap)
                      (runFnWith oracle k2 SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap)
                      (rewrite eqB in FinRet) fin2) -> Void
     go _ (Z ** fin2 ** _) = case fin2 of {}
     go _ (S Z ** fin2 ** _) = case fin2 of {}
-    go eqB (S (S j) ** fin2 ** m) =
-      let 0 (r ** eqA) = evalAfter20 oracle j (sizeAccessible (S (S j)))
-      in checkRet h1 (rewrite eqA in m)
+    go _ (S (S j) ** _ ** m) =
+      let 0 eqA = evalAfterFalse oracle j
+      in checkRet h1 (rewrite sym eqA in m)
 
 0 wcWrongConstBlocked :
   {0 imports : RustRegistry} -> {0 plain : List Nat} ->
