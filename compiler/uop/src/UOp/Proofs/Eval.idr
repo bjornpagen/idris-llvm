@@ -379,24 +379,24 @@ boolAndRightCong False _ _ _  = Refl
 uniqueAddrsOkFromSpecs [] [] [] _ _ _ _ = Refl
 uniqueAddrsOkFromSpecs [] [] (_ :: _) _ _ _ _ = Refl
 uniqueAddrsOkFromSpecs (p1 :: ps1) (p2 :: ps2) [] _ _ _ _ = Refl
-uniqueAddrsOkFromSpecs (MkBlockArg i1 t1 m1 :: ps1) (MkBlockArg i2 t2 m2 :: ps2) (v :: vs) h sa ss eq =
-  let (hd, tl) = consInj eq
-      0 modeEq : Equal m2 m1
-      modeEq = cong Builtin.snd hd
-  in case modeEq of
-       Refl => case m1 of
-         Unique =>
-           boolAndRightCong (disjointNats (linearAddrs v) sa) _ _ $
-             boolAndRightCong (allUniqueCredit v h && disjointNats (ownedAddrs v) sa) _ _ $
-               uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa) (ownedAddrs v ++ linearAddrs v ++ ss) tl
-         Owned =>
-           boolAndRightCong (disjointNats (linearAddrs v) sa) _ _ $
-             boolAndRightCong (disjointNats (ownedAddrs v) ss) _ _ $
-               uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa) (linearAddrs v ++ ss) tl
-         Borrow =>
-           boolAndRightCong (disjointNats (linearAddrs v) sa) _ _ $
-             boolAndRightCong (disjointNats (ownedAddrs v) ss) _ _ $
-               uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa) (linearAddrs v ++ ss) tl
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Unique :: ps1) (MkBlockArg _ _ Unique :: ps2) (v :: vs) h sa ss eq =
+  boolAndRightCong (disjointNats (linearAddrs v) sa) _ _ $
+    boolAndRightCong (allUniqueCredit v h && disjointNats (ownedAddrs v) sa) _ _ $
+      uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa) (ownedAddrs v ++ linearAddrs v ++ ss) (snd (consInj eq))
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Owned :: ps1) (MkBlockArg _ _ Owned :: ps2) (v :: vs) h sa ss eq =
+  boolAndRightCong (disjointNats (linearAddrs v) sa) _ _ $
+    boolAndRightCong (disjointNats (ownedAddrs v) ss) _ _ $
+      uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa) (linearAddrs v ++ ss) (snd (consInj eq))
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Borrow :: ps1) (MkBlockArg _ _ Borrow :: ps2) (v :: vs) h sa ss eq =
+  boolAndRightCong (disjointNats (linearAddrs v) sa) _ _ $
+    boolAndRightCong (disjointNats (ownedAddrs v) ss) _ _ $
+      uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa) (linearAddrs v ++ ss) (snd (consInj eq))
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Unique :: _) (MkBlockArg _ _ Owned :: _)  (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Unique :: _) (MkBlockArg _ _ Borrow :: _) (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Owned :: _)  (MkBlockArg _ _ Unique :: _) (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Owned :: _)  (MkBlockArg _ _ Borrow :: _) (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Borrow :: _) (MkBlockArg _ _ Unique :: _) (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Borrow :: _) (MkBlockArg _ _ Owned :: _)  (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
 uniqueAddrsOkFromSpecs [] (_ :: _) _ _ _ _ eq = absurd eq
 uniqueAddrsOkFromSpecs (_ :: _) [] _ _ _ _ eq = absurd eq
 
@@ -1798,7 +1798,10 @@ directCallerFromShiftedStep atZero shifted =
     (\oracle, okO, args, h, entry, k2, fin2 =>
       let (f1 ** obs) = stepRelBwd (shifted oracle okO args h entry k2) fin2 in (S k2 ** f1 ** obs))
     (\oracle, okO, args, h, entry, k1 => case k1 of
-      Z   => let (_ ** (eqZ, prefZ)) = atZero oracle okO args h entry in (Z ** rewrite sym (outFaultHeapInj eqZ) in prefZ)
+      Z   => let (h0 ** (eqZ, prefZ)) = atZero oracle okO args h entry
+                 0 hEq : Equal h0 h
+                 hEq = sym (outFaultHeapInj eqZ)
+             in (Z ** replace {p = \x => ObsTracePrefix x (OutcomeHeap (runFnWith oracle Z after.mod.fns callerAfter args h))} hEq prefZ)
       S j => (j ** stepRelTraceFwd (shifted oracle okO args h entry j)))
     (\oracle, okO, args, h, entry, k2 => (S k2 ** stepRelTraceBwd (shifted oracle okO args h entry k2)))
 
