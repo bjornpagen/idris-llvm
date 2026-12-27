@@ -282,7 +282,7 @@ cafForceStep retTy oldRoot _ _ _ _ _ nx _ _ _ _ _ _ _ ok eqNx =
       Left (_ ** p1) => rewrite p1 in Refl
       Right (_ ** p1) => rewrite p1 in case inspectEither (contents {k = Memos retTy} (At nx) h2) of
         Left (_ ** p2) => rewrite p2 in Refl
-        Right ((_, _) ** p2) => rewrite p2 in Refl)))
+        Right ((_, _) ** p2) => rewrite p2 in Refl))
 
 export
 0 cafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
