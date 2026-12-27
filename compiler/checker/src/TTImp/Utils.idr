@@ -177,13 +177,13 @@ collectScan ctx (IAutoApp _ fn av)
 collectScan ctx (IWithApp _ fn av)
     = collectScan (argCtx False ctx) fn ++ collectScan (argCtx True ctx) av
 collectScan {m = ScanBind} ctx (IAs _ _ _ nm@(UN (Basic _)) pat)
-    = (nm, nm) :: collectScan ctx pat
+    = (nm, nm) :: collectScan {m = ScanBind} ctx pat
 collectScan {m = ScanIBind} ctx (IAs _ _ _ n pat)
-    = n :: collectScan ctx pat
+    = n :: collectScan {m = ScanIBind} ctx pat
 collectScan ctx (IAs _ _ _ _ pat)
     = collectScan ctx pat
 collectScan {m = ScanBind} ctx (IMustUnify _ _ pat)
-    = collectScan ctx pat
+    = collectScan {m = ScanBind} ctx pat
 collectScan ctx (IDelayed _ _ t) = collectScan ctx t
 collectScan ctx (IDelay _ t) = collectScan ctx t
 collectScan ctx (IForce _ t) = collectScan ctx t
