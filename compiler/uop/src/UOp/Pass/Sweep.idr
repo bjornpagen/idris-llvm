@@ -337,22 +337,6 @@ nmLookupInToList q v (NBin _ k v' l r) eq with (compare q k) proof cmp
 allElemGet (px :: _) Here = px
 allElemGet (_ :: pxs) (There el) = allElemGet pxs el
 
-0 allAppend : {0 p : a -> Type} -> {0 xs, ys : List a} ->
-              All p xs -> All p ys -> All p (xs ++ ys)
-allAppend [] pys = pys
-allAppend (px :: pxs) pys = px :: allAppend pxs pys
-
-0 allSplitAppend : {0 p : a -> Type} -> {0 xs, ys : List a} ->
-                   All p (xs ++ ys) -> (All p xs, All p ys)
-allSplitAppend {xs = []} pys = ([], pys)
-allSplitAppend {xs = (_ :: _)} (px :: rest) =
-  let (pxs, pys) = allSplitAppend rest in (px :: pxs, pys)
-
-0 allMap : {0 p, q : a -> Type} -> {0 xs : List a} ->
-           ({0 x : a} -> p x -> q x) -> All p xs -> All q xs
-allMap _ [] = []
-allMap f (px :: pxs) = f px :: allMap f pxs
-
 0 allElemSelf : (xs : List a) -> All (\x => Elem x xs) xs
 allElemSelf [] = []
 allElemSelf (x :: xs) = Here :: shiftAll (allElemSelf xs)
@@ -367,89 +351,6 @@ checkAll0 f (x :: xs) = do
   Element () px <- f x
   Element () ps <- checkAll0 f xs
   pure (Element () (px :: ps))
-
-0 allNmNode : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
-              All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
-              All p (nmToList (nmNode k v l r))
-allNmNode _ _ _ _ pl pk pr = allAppend pl (pk :: pr)
-
-0 allSplitCons : {0 p : a -> Type} -> {0 xs : List a} -> {0 y : a} -> {0 ys : List a} ->
-                 All p (xs ++ (y :: ys)) -> (All p xs, p y, All p ys)
-allSplitCons {xs = []} (py :: pys) = ([], py, pys)
-allSplitCons {xs = []} [] impossible
-allSplitCons {xs = (_ :: _)} (px :: rest) =
-  let (pxs, py, pys) = allSplitCons rest in (px :: pxs, py, pys)
-allSplitCons {xs = (_ :: _)} [] impossible
-
-0 allBalLR : {0 p : (Nat, a) -> Type} -> (lk : Nat) -> (lv : a) -> (ll, lr : NatMap a) ->
-             (k : Nat) -> (v : a) -> (r : NatMap a) ->
-             All p (nmToList ll) -> p (lk, lv) -> All p (nmToList lr) ->
-             p (k, v) -> All p (nmToList r) ->
-             All p (nmToList (nmBalLR lk lv ll lr k v r))
-allBalLR lk lv ll NLeaf k v r pll plk _ pk pr =
-  allNmNode k v (NBin (S (max (nmHeight ll) 0)) lk lv ll NLeaf) r (allAppend pll [plk]) pk pr
-allBalLR lk lv ll (NBin _ lrk lrv lrl lrr) k v r pll plk plr pk pr =
-  let (plrl, plrk, plrr) = allSplitCons {xs = nmToList lrl} plr
-  in allNmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
-       (allNmNode lk lv ll lrl pll plk plrl) plrk
-       (allNmNode k v lrr r plrr pk pr)
-
-0 allBalLeft : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
-               All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
-               All p (nmToList (nmBalLeft k v l r))
-allBalLeft k v NLeaf r pl pk pr = allNmNode k v NLeaf r pl pk pr
-allBalLeft k v (NBin _ lk lv ll lr) r pl pk pr with (nmHeight ll >= nmHeight lr)
-  _ | True =
-        let (pll, plk, plr) = allSplitCons {xs = nmToList ll} pl
-        in allNmNode lk lv ll (nmNode k v lr r) pll plk (allNmNode k v lr r plr pk pr)
-  _ | False =
-        let (pll, plk, plr) = allSplitCons {xs = nmToList ll} pl
-        in allBalLR lk lv ll lr k v r pll plk plr pk pr
-
-0 allBalRL : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l : NatMap a) ->
-             (rk : Nat) -> (rv : a) -> (rl, rr : NatMap a) ->
-             All p (nmToList l) -> p (k, v) ->
-             All p (nmToList rl) -> p (rk, rv) -> All p (nmToList rr) ->
-             All p (nmToList (nmBalRL k v l rk rv rl rr))
-allBalRL k v l rk rv NLeaf rr pl pk _ prk prr =
-  allNmNode k v l (NBin (S (max 0 (nmHeight rr))) rk rv NLeaf rr) pl pk (prk :: prr)
-allBalRL k v l rk rv (NBin _ rlk rlv rll rlr) rr pl pk prl prk prr =
-  let (prll, prlk, prlr) = allSplitCons {xs = nmToList rll} prl
-  in allNmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
-       (allNmNode k v l rll pl pk prll) prlk
-       (allNmNode rk rv rlr rr prlr prk prr)
-
-0 allBalRight : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
-                All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
-                All p (nmToList (nmBalRight k v l r))
-allBalRight k v l NLeaf pl pk pr = allNmNode k v l NLeaf pl pk pr
-allBalRight k v l (NBin _ rk rv rl rr) pl pk pr with (nmHeight rr >= nmHeight rl)
-  _ | True =
-        let (prl, prk, prr) = allSplitCons {xs = nmToList rl} pr
-        in allNmNode rk rv (nmNode k v l rl) rr (allNmNode k v l rl pl pk prl) prk prr
-  _ | False =
-        let (prl, prk, prr) = allSplitCons {xs = nmToList rl} pr
-        in allBalRL k v l rk rv rl rr pl pk prl prk prr
-
-0 allNmBalance : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
-                 All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
-                 All p (nmToList (nmBalance k v l r))
-allNmBalance k v l r pl pk pr with (nmHeight l > S (nmHeight r))
-  _ | True = allBalLeft k v l r pl pk pr
-  _ | False with (nmHeight r > S (nmHeight l))
-    _ | True = allBalRight k v l r pl pk pr
-    _ | False = allNmNode k v l r pl pk pr
-
-0 allNmInsert : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (m : NatMap a) ->
-                p (k, v) -> All p (nmToList m) -> All p (nmToList (nmInsert k v m))
-allNmInsert _ _ NLeaf pk _ = [pk]
-allNmInsert k v (NBin _ k' v' l r) pk pm with (compare k k')
-  _ | LT = let (pl, pk', pr) = allSplitCons {xs = nmToList l} pm
-           in allNmBalance k' v' (nmInsert k v l) r (allNmInsert k v l pk pl) pk' pr
-  _ | EQ = let (pl, _, pr) = allSplitCons {xs = nmToList l} pm
-           in allNmNode k v l r pl pk pr
-  _ | GT = let (pl, pk', pr) = allSplitCons {xs = nmToList l} pm
-           in allNmBalance k' v' l (nmInsert k v r) pl pk' (allNmInsert k v r pk pr)
 
 -- ---------------------------------------------------------------------------
 -- 3. Single unified pull classifier (replaces Sweep.ResidualJustified & ArraysFuse.pullST)
@@ -1201,7 +1102,7 @@ fnPromoSameSig {before = MkFnGraph _ _ _ _ _ _} {after = MkFnGraph _ _ _ _ _ _} 
       0 eqRs = prf.sameRgns
   in rewrite eqId in rewrite eqRet in rewrite eqRoot in rewrite eqRs in Refl
 
--- Private O(1)-bucket 12-level radix trie on UOpId (zero axioms)
+-- Private 12-level radix trie with linear bucket scan on low-12-bit collisions (zero axioms)
 private
 data IdTrie : (depth : Nat) -> Type where
   ITEmpty : IdTrie d
@@ -1344,9 +1245,6 @@ checkSumDepsGo allowed sid cs (Just deps) pEq = do
 checkSumDeps : (allowed : NatMap ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
                Maybe (Subset () (\_ => (deps : List Nat ** (promotionDependencies (MkSumMeta sid cs False) = Just deps, All (\dep => isAllowedSum allowed dep = True) deps))))
 checkSumDeps allowed sid cs = checkSumDepsGo allowed sid cs (promotionDependencies (MkSumMeta sid cs False)) Refl
-
-0 tsumInj : {0 a, b : Nat} -> TSum a = TSum b -> a = b
-tsumInj Refl = Refl
 
 private
 sumIdOf : Ty -> Maybe Nat
@@ -1735,7 +1633,7 @@ sameSignatureDec a b =
     mkEq {s1 = MkFnSig _ _ _} {s2 = MkFnSig _ _ _} Refl Refl Refl = Refl
 
 public export
-lteNotLt : LTE a Z -> LT b a -> Void
+0 lteNotLt : (0 _ : LTE a Z) -> (0 _ : LT b a) -> Void
 lteNotLt LTEZero lt = absurd lt
 
 public export

@@ -10,6 +10,7 @@ import Data.Maybe
 import Data.Nat
 import Linear.ST
 import UOp.Arena
+import UOp.Op
 import UOp.Pass
 import UOp.Pass.InlineUtil
 import UOp.Pass.Sweep
@@ -66,4 +67,4 @@ runArraysPassWithStats src before linked = runST (\s => do
   deltasRef <- newSTRef {s} zeroDeltas
   Right done <- sweepArraysST src before linked (lower stats deltasRef) | Left err => pure (Left err)
   st <- readSTRef stats
-  pure (Right (withCompletedArrays done (\out, rev => Revised (out, st) rev))))
+  pure (Right (withCompletedArrays done (\out, rev => Revised {graph = Builtin.fst} (out, st) rev))))

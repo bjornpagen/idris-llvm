@@ -114,6 +114,10 @@ export originalCalls : PromotedCalls imports -> Demands; originalCalls (FromProm
 export 0 promotedGraph : (p : Promotion imports input) -> demandProgram (originalCalls (afterPromotion p)) = p.promoted
 promotedGraph _ = Refl
 
+export
+0 promotedCallsOk : (c : PromotedCalls imports) -> LinkedProof PhPostArrays imports (demandProgram (originalCalls c))
+promotedCallsOk (FromPromotion _ ok) = ok
+
 export immutableValuesST : UIRModule -> ST s (Ty -> Bool)
 immutableValuesST m = do
   let reuseDeps = \sm => inspectSum (FirstOrder SharedCall) (\sid, ids => Just (sid :: ids)) sm []

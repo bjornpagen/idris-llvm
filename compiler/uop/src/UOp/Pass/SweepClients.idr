@@ -14,6 +14,7 @@ import Data.Vect
 import UOp.Arena
 import UOp.Eval
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.Op
 import UOp.Pass
 import UOp.Pass.Layout
@@ -231,19 +232,32 @@ failing
                                (1 job : Start src SimplifyAt (hw, cfg) m m.mod) ->
                                (Taken m, Taken m)
   startDoubleConsumeRejected _ _ _ job = (takeInput job id, takeInput job id)
-failing "Closed is private"; forgedClosed : let _ = Closed in ()
-failing "Head is private"; forgedHead : let _ = Head in ()
-failing "PullStep is private"; forgedPullStep : let _ = PullStep in ()
-failing "RSeq is private"; forgedRSeq : let _ = RSeq in ()
-failing "RSemStep is private"; forgedRSemStep : let _ = RSemStep in ()
-failing "Still is private"; forgedStill : let _ = Still in ()
-failing "Chain is private"; forgedChain : let _ = Chain in ()
-failing "CrossLayout is private"; forgedCrossLayout : let _ = CrossLayout in ()
-failing "ModuleStep is private"; forgedModuleStep : let _ = ModuleStep in ()
-failing "GStep is private"; forgedGStep : let _ = GStep in ()
-failing "GChain is private"; forgedGChain : let _ = GChain in ()
-failing "CompleteArrays is private"; forgedCompleteArrays : let _ = CompleteArrays in ()
-failing "ClosedArrays is private"; forgedClosedArrays : let _ = ClosedArrays in ()
+failing "Closed is private"
+  forgedClosed : let _ = Closed in ()
+failing "Head is private"
+  forgedHead : let _ = Head in ()
+failing "PullStep is private"
+  forgedPullStep : let _ = PullStep in ()
+failing "RSeq is private"
+  forgedRSeq : let _ = RSeq in ()
+failing "RSemStep is private"
+  forgedRSemStep : let _ = RSemStep in ()
+failing "Still is private"
+  forgedStill : let _ = Still in ()
+failing "Chain is private"
+  forgedChain : let _ = Chain in ()
+failing "CrossLayout is private"
+  forgedCrossLayout : let _ = CrossLayout in ()
+failing "ModuleStep is private"
+  forgedModuleStep : let _ = ModuleStep in ()
+failing "GStep is private"
+  forgedGStep : let _ = GStep in ()
+failing "GChain is private"
+  forgedGChain : let _ = GChain in ()
+failing "CompleteArrays is private"
+  forgedCompleteArrays : let _ = CompleteArrays in ()
+failing "ClosedArrays is private"
+  forgedClosedArrays : let _ = ClosedArrays in ()
 
 -- ---------------------------------------------------------------------------
 -- HQ 07:02 UTC: REAL non-lossy Group composition controls via localRule / chainRule / ruleGroup
@@ -706,14 +720,123 @@ promoNestedNodesRel =
         (Cons2 (PromoFreshToStatic 0 1 Refl Refl Refl Refl)
           (Cons2 (PromoUnchanged Refl) Nil2))))
 
-promoNestedViaCertifier :
-  {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
-  (0 lBefore : LinkedProof PhPostArrays imports SweepClients.promoNestedMod) ->
-  (0 lAfter : (after : FnGraph) -> LinkedProof PhPostArrays imports (MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after])) ->
-  Either String (after : FnGraph ** Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod (MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after]))
-promoNestedViaCertifier src lBefore lAfter = do
+-- Real execution of promoteFnFromOrder + checkLinked on the exact output
+-- (no universal LinkedProof assumption; fails with Left if certifier or linkage fails).
+export
+promoNestedCertRun :
+  {0 hw : HwTarget} -> (0 src : SourceGraph hw noImports) ->
+  Either String (out : UIRModule ** Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod out)
+promoNestedCertRun src = do
+  lBefore <- mapFst show (checkLinked PhPostArrays noImports SweepClients.promoNestedMod)
   Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoNestedFn [SweepClients.u9Id, SweepClients.u10Id]
-  Right (after ** promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore (lAfter after) Refl Refl Refl Refl promoNestedSumsOk (Cons2 prf Nil2))
+  let out = MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after]
+  if after.nodes == SweepClients.promoNestedAfter.nodes
+    then do
+      lAfter <- mapFst show (checkLinked PhPostArrays noImports out)
+      Right (out ** promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoNestedSumsOk (Cons2 prf Nil2))
+    else Left "promoted nodes did not match expected promoNestedAfter"
+
+-- Negative #0a: wrong order (`u10Id` before its dependency `u9Id`) rejected
+0 promoWrongOrderRejected :
+  ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoNestedFn [] [SweepClients.u10Id, SweepClients.u9Id] -> Void
+promoWrongOrderRejected (PromoOrderCons _ _ Here idEq _ _ _ _ _ _) = absurd idEq
+promoWrongOrderRejected (PromoOrderCons _ _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There Here)) idEq _ _ _ _ _ _) = absurd idEq
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There Here))) Refl _ _ _ _ [_, DepEarlier el] _) = absurd el
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There Here))) Refl _ _ _ _ [_, DepImmortal _ Here idEq _] _) = absurd idEq
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There Here))) Refl _ _ _ _ [_, DepImmortal _ (There Here) idEq _] _) = absurd idEq
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There Here))) Refl _ _ _ _ [_, DepImmortal _ (There (There Here)) _ imm] _) = absurd imm
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There Here))) Refl _ _ _ _ [_, DepImmortal _ (There (There (There Here))) _ imm] _) = absurd imm
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There Here))) Refl _ _ _ _ [_, DepImmortal _ (There (There (There (There Here)))) _ imm] _) = absurd imm
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There Here))) Refl _ _ _ _ [_, DepImmortal _ (There (There (There (There (There p))))) _ _] _) = absurd p
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There (There Here)))) idEq _ _ _ _ _ _) = absurd idEq
+promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There (There (There p))))) _ _ _ _ _ _ _) = absurd p
+
+-- HQ 16:44 UTC: Low-12-bit bucket-collision controls (IDs 0 and 4096 in the same function)
+public export
+promoId0, promoIdLit, promoIdRet, promoId4096 : UOpId
+promoId0    = idAt 0
+promoIdLit  = idAt 1
+promoIdRet  = idAt 2
+promoId4096 = idAt 4096
+
+public export
+promoCollideLit, promoCollideInF, promoCollideInS, promoCollideOutF, promoCollideOutS, promoCollideRet : UOpNode
+promoCollideLit  = clientConst64 promoIdLit rTargetId 10
+promoCollideInF  = (mkStmtNode promoId0 (TSum 0) rTargetId [promoIdLit] (InstCon 0 0 FreshCell)).node
+promoCollideInS  = (mkStmtNode promoId0 (TSum 0) rTargetId [promoIdLit] (InstCon 0 0 StaticCell)).node
+promoCollideOutF = (mkStmtNode promoId4096 (TSum 0) rTargetId [promoIdLit, promoId0] (InstCon 0 1 FreshCell)).node
+promoCollideOutS = (mkStmtNode promoId4096 (TSum 0) rTargetId [promoIdLit, promoId0] (InstCon 0 1 StaticCell)).node
+promoCollideRet  = (mkTermNode promoIdRet rTargetId [promoId4096] InstReturn).node
+
+public export
+promoCollideRgn : RegionNode
+promoCollideRgn = MkRegionNode rTargetId Nothing RgnFnBody [] [] [promoIdLit, promoId0, promoId4096] promoIdRet
+
+public export
+promoCollideFn, promoCollideAfter : FnGraph
+promoCollideFn    = MkFnGraph splitFnId "promo_collide" (TSum 0) rTargetId [promoCollideLit, promoCollideInF, promoCollideOutF, promoCollideRet] [promoCollideRgn]
+promoCollideAfter = MkFnGraph splitFnId "promo_collide" (TSum 0) rTargetId [promoCollideLit, promoCollideInS, promoCollideOutS, promoCollideRet] [promoCollideRgn]
+
+public export
+promoCollideMod, promoCollideAfterMod : UIRModule
+promoCollideMod      = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoCollideFn]
+promoCollideAfterMod = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoCollideAfter]
+
+0 promoCollideSumsOk : ClosedPromoSums SweepClients.promoCollideMod SweepClients.promoAllowed
+promoCollideSumsOk =
+  MkClosedPromoSums
+    [([[clientI64], [clientI64, TSum 0]] ** [0] ** (Here, Refl, [Refl]))]
+    [\_ => [[]]]
+
+0 promoCollideOrderOk : ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoCollideFn [] [SweepClients.promoId0, SweepClients.promoId4096]
+promoCollideOrderOk =
+  PromoOrderCons (\el => absurd el) promoCollideInF (There Here) Refl 0 0 Refl Refl
+    [DepImmortal promoCollideLit Here Refl Refl]
+    (PromoOrderCons (\case Here impossible) promoCollideOutF (There (There Here)) Refl 0 1 Refl Refl
+      [DepImmortal promoCollideLit Here Refl Refl, DepEarlier Here]
+      PromoOrderNil)
+
+0 promoCollideNodesRel :
+  All2 (NodePromoRel SweepClients.promoAllowed (promotedMapOf [SweepClients.promoId0, SweepClients.promoId4096]))
+       SweepClients.promoCollideFn.nodes SweepClients.promoCollideAfter.nodes
+promoCollideNodesRel =
+  Cons2 (PromoUnchanged Refl)
+    (Cons2 (PromoFreshToStatic 0 0 Refl Refl Refl Refl)
+      (Cons2 (PromoFreshToStatic 0 1 Refl Refl Refl Refl)
+        (Cons2 (PromoUnchanged Refl) Nil2)))
+
+0 promoCollideWrongOrderRejected :
+  ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoCollideFn [] [SweepClients.promoId4096, SweepClients.promoId0] -> Void
+promoCollideWrongOrderRejected (PromoOrderCons _ _ Here idEq _ _ _ _ _ _) = absurd idEq
+promoCollideWrongOrderRejected (PromoOrderCons _ _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
+promoCollideWrongOrderRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [_, DepEarlier el] _) = absurd el
+promoCollideWrongOrderRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [_, DepImmortal _ Here idEq _] _) = absurd idEq
+promoCollideWrongOrderRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [_, DepImmortal _ (There Here) _ imm] _) = absurd imm
+promoCollideWrongOrderRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [_, DepImmortal _ (There (There Here)) _ imm] _) = absurd imm
+promoCollideWrongOrderRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [_, DepImmortal _ (There (There (There Here))) _ imm] _) = absurd imm
+promoCollideWrongOrderRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [_, DepImmortal _ (There (There (There (There p)))) _ _] _) = absurd p
+promoCollideWrongOrderRejected (PromoOrderCons _ _ (There (There (There Here))) idEq _ _ _ _ _ _) = absurd idEq
+promoCollideWrongOrderRejected (PromoOrderCons _ _ (There (There (There (There p)))) _ _ _ _ _ _ _) = absurd p
+
+0 promoCollideDup4096Rejected :
+  ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoCollideFn [] [SweepClients.promoId0, SweepClients.promoId4096, SweepClients.promoId4096] -> Void
+promoCollideDup4096Rejected (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons notSeen _ _ _ _ _ _ _ _ _))) =
+  notSeen Here
+
+export
+promoCollideCertRun :
+  {0 hw : HwTarget} -> (0 src : SourceGraph hw noImports) ->
+  Either String (out : UIRModule ** Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoCollideMod out)
+promoCollideCertRun src = do
+  lBefore <- mapFst show (checkLinked PhPostArrays noImports SweepClients.promoCollideMod)
+  Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoCollideFn [SweepClients.promoId0, SweepClients.promoId4096]
+  let out = MkUIRModule SweepClients.promoCollideMod.roots SweepClients.promoCollideMod.nextFn SweepClients.promoSums [] [after]
+  if after.nodes == SweepClients.promoCollideAfter.nodes
+    then do
+      lAfter <- mapFst show (checkLinked PhPostArrays noImports out)
+      Right (out ** promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoCollideSumsOk (Cons2 prf Nil2))
+    else Left "colliding 0/4096 promoted nodes did not match expected promoCollideAfter"
 
 failing "MkFnPromoProof is private"
   forgedMkFnPromoProof : let _ = MkFnPromoProof in ()
