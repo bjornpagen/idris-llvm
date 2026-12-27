@@ -3,6 +3,7 @@
 ||| Expand reset/reuse and check its branch-local ownership transfers.
 module UOp.Pass.ExpandReuse
 
+import Concurrent.Parallel
 import Data.Bits
 import Data.Either
 import Data.List.Elem

@@ -126,7 +126,7 @@ promotionOk (StaticCells _ ok _) = ok
 ||| The input phase excludes resets. Reuse pairing only sees the resulting
 ||| allocation forms, so a promoted cell cannot be its fresh destination.
 export
-runStaticPromotion : (0 src : SourceGraph hw imports) -> {0 m : UIRModule} ->
+runStaticPromotion : {imports : RustRegistry} -> (0 src : SourceGraph hw imports) -> {0 m : UIRModule} ->
                      (1 job : Pipeline.Start src PromoteAt imports m m) -> LinkedProof PhPostArrays imports m ->
                      Either VerifyError (Change {a=Promotion imports m} src Nothing Nothing PhPostArrays PhPostArrays m (.promoted))
 runStaticPromotion {imports} src job linked = takeInput job (\(Given input) => do
