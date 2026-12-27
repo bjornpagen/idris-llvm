@@ -351,7 +351,7 @@ mutual
   rwInfo rw@(RwNames _ _) (DefImplicit t) = DefImplicit (rwTerm rw t)
   rwInfo _ p = p
 
-  rwAlt : RawRewrite -> AltType RawImp -> AltType RawImp
+  rwAlt : RawRewrite -> AltType -> AltType
   rwAlt (RwLoc _) u = u
   rwAlt rw (UniqueDefault t) = UniqueDefault (rwTerm rw t)
   rwAlt _ u = u
