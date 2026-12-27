@@ -276,24 +276,23 @@ data ClaimRes : (0 sp : Nat) -> (0 unseen : Nat) -> Type where
   Matched : ClaimRes sp unseen
   Refused : WasmRefusal -> ClaimRes sp unseen
 
-splitPair : (sp : Nat) -> (0 acc : SizeAccessible sp) -> (0 ge2 : LTE 2 sp) ->
+splitPair : (sp : Nat) -> (0 acc : SizeAccessible sp) ->
             (s : Nat) -> (0 sIn : LT s sp) -> (prevSid : Nat) -> (prevShape : WireShape) ->
             (idx : Nat) -> (0 idxIn : LT idx sp) -> (sid : Nat) -> (shape : WireShape) ->
+            (0 neq : Either (LT idx s) (LT s idx)) ->
             ClaimRes sp (minus sp 1)
-splitPair sp (Access rec) ge2 s sIn prevSid prevShape idx idxIn sid shape =
-  let MkMidSplit mid mGe1 mLt = splitMid sp ge2
+splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
+  let 0 ge2 : LTE 2 sp
+      ge2 = case neq of
+        Left lt  => ge2OfLtLt idx s sp lt sIn
+        Right lt => ge2OfLtLt s idx sp lt idxIn
+      MkMidSplit mid mGe1 mLt = splitMid sp ge2
       rSpan = minus sp mid
       0 rLt : LT (minus sp mid) sp
       rLt = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
   in case (cmpLt s mid, cmpLt idx mid) of
        (IsLt sL, IsLt idxL) =>
-         let 0 mGe2 : LTE 2 mid
-             mGe2 = case cmpLt idx s of
-               IsLt lt  => ge2OfLtLt idx s mid lt sL
-               NotLt _  => case cmpLt s idx of
-                 IsLt lt => ge2OfLtLt s idx mid lt idxL
-                 NotLt _ => ge2
-         in case splitPair mid (rec mid mLt) mGe2 s sL prevSid prevShape idx idxL sid shape of
+         case splitPair mid (rec mid mLt) s sL prevSid prevShape idx idxL sid shape neq of
               Claimed lNext stepL => Claimed (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
               Matched             => Matched
               Refused why         => Refused why
@@ -314,13 +313,11 @@ splitPair sp (Access rec) ge2 s sIn prevSid prevShape idx idxIn sid shape =
              sInR = ltRightOfSplit s mid sp sR sIn
              0 idxInR : LT (minus idx mid) (minus sp mid)
              idxInR = ltRightOfSplit idx mid sp idxR idxIn
-             0 rGe2 : LTE 2 (minus sp mid)
-             rGe2 = case cmpLt idx s of
-               IsLt lt  => ge2OfLtLt (minus idx mid) (minus s mid) (minus sp mid) (subLtSub idx s mid idxR lt) sInR
-               NotLt _  => case cmpLt s idx of
-                 IsLt lt => ge2OfLtLt (minus s mid) (minus idx mid) (minus sp mid) (subLtSub s idx mid sR lt) idxInR
-                 NotLt _ => ge2
-         in case splitPair rSpan (rec rSpan rLt) rGe2 (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape of
+             0 rNeq : Either (LT (minus idx mid) (minus s mid)) (LT (minus s mid) (minus idx mid))
+             rNeq = case neq of
+               Left lt  => Left (subLtSub idx s mid idxR lt)
+               Right lt => Right (subLtSub s idx mid sR lt)
+         in case splitPair rSpan (rec rSpan rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq of
               Claimed rNext stepR => Claimed (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
               Matched             => Matched
               Refused why         => Refused why
@@ -334,10 +331,10 @@ claimSlot sp AllUnseen idx idxIn sid shape =
 claimSlot sp (OneSeen s sIn prevSid prevShape) idx idxIn sid shape =
   case cmpLt idx s of
     IsLt idxLtS =>
-      splitPair sp (sizeAccessible sp) (ge2OfLtLt idx s sp idxLtS sIn) s sIn prevSid prevShape idx idxIn sid shape
+      splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Left idxLtS)
     NotLt _ => case cmpLt s idx of
       IsLt sLtIdx =>
-        splitPair sp (sizeAccessible sp) (ge2OfLtLt s idx sp sLtIdx idxIn) s sIn prevSid prevShape idx idxIn sid shape
+        splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Right sLtIdx)
       NotLt _ =>
         if prevSid == sid && eqWireShape prevShape shape
           then Matched
@@ -353,7 +350,7 @@ claimSlot sp (Split leftSpan lGe1 lLt l r) idx idxIn sid shape =
           0 idxInR : LT (minus idx leftSpan) (minus sp leftSpan)
           idxInR = ltRightOfSplit idx leftSpan sp idxR idxIn
       in case claimSlot rSpan r (minus idx leftSpan) idxInR sid shape of
-           Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (rewrite plusSuccRightSucc _ _ in cong (_ +) stepR)
+           Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (trans (plusSuccRightSucc _ _) (cong (_ +) stepR))
            Matched             => Matched
            Refused why         => Refused why
 
