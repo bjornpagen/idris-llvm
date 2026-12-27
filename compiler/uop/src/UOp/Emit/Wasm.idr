@@ -33,7 +33,7 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-data VariantAbi = VarPtr | VarTrunc Nat
+data VariantAbi = VarZero | VarPtr | VarTrunc Nat
 
 data Field = Empty | Bit | Word Width | Real64 | Text | Bytes | Composite Nat WireShape VariantAbi
 
@@ -67,7 +67,7 @@ checkField ctx fn shape (TSum sid) = do
   Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse fn RefMissingLayout
   -- Only representations understood by `runtime/rust/wasm/codec.rs` (`%idris_shape`) may cross the wire.
   case si.repr of
-    SLZeroWord        => Right (Composite sid shape (VarTrunc 8))
+    SLZeroWord        => Right (Composite sid shape VarZero)
     SLPureEnum n      => Right (Composite sid shape (VarTrunc (enumBits n)))
     SLSingle          => Right (Composite sid shape VarPtr)
     SLPtrNiche sole atom =>
@@ -78,19 +78,41 @@ checkField ctx fn shape (TSum sid) = do
     _                 => refuse fn (RefUnsupportedWireTy (TSum sid))
 checkField _ fn _ ty = refuse fn (RefExpectedSum ty)
 
+shapeRef : Nat -> String
+shapeRef sid = "@__idris_shape_" ++ show sid
+
+fieldAbi : Field -> (Nat, LlvmTy, Nat, String)
+fieldAbi Empty                          = (0, lI8, 0, "null")
+fieldAbi Bit                            = (1, lI1, 1, "null")
+fieldAbi (Word w)                       = (widthBits w `div` 8, LInt (widthBits w), 0, "null")
+fieldAbi Real64                         = (8, lF64, 0, "null")
+fieldAbi Text                           = (8, lPtr, 2, "null")
+fieldAbi Bytes                          = (8, lPtr, 4, "null")
+fieldAbi (Composite sid _ VarZero)      = (0, lI8, 3, shapeRef sid)
+fieldAbi (Composite sid _ VarPtr)       = (8, lPtr, 3, shapeRef sid)
+fieldAbi (Composite sid _ (VarTrunc w)) = (w `div` 8, LInt w, 3, shapeRef sid)
+
+slotBoundsOk : CtorLayout -> FieldSlot -> Nat -> Bool
+slotBoundsOk cl slot w =
+  slot.byteSize == w && (w == 0 || (slot.byteOffset >= cellHeaderBytes && slot.byteOffset + w <= ctorTotalBytes cl))
+
+checkArm : ModCtx s -> String -> CtorLayout -> FieldSlot -> WireShape -> Either CompileError Arm
+checkArm ctx fn cl slot sh = do
+  f <- checkField ctx fn sh slot.ty
+  case fieldAbi f of
+    (w, _, _, _) => if slotBoundsOk cl slot w then Right (MkArm slot f) else refuse fn RefInconsistentShape
+
 replyOf : ModCtx s -> FnGraph -> WireShape -> Maybe WireShape -> Either CompileError Reply
 replyOf ctx entry ok Nothing = Direct <$> checkField ctx entry.fnName ok entry.retTy
 replyOf ctx entry ok (Just err) = do
-  TSum sid <- pure entry.retTy | _ => refuse entry.fnName RefExpectedTaggedEither
-  Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse entry.fnName RefExpectedTaggedEither
-  SLTagged <- pure si.repr | _ => refuse entry.fnName RefExpectedTaggedEither
-  [l, r] <- pure si.ctors | _ => refuse entry.fnName RefExpectedTaggedEither
-  True <- pure (l.ctorId == 0 && r.ctorId == 1 && ctorTotalBytes l >= cellHeaderBytes && ctorTotalBytes r >= cellHeaderBytes) | False => refuse entry.fnName RefExpectedTaggedEither
-  [failure] <- pure (ctorFields l) | _ => refuse entry.fnName RefExpectedTaggedEither
-  [success] <- pure (ctorFields r) | _ => refuse entry.fnName RefExpectedTaggedEither
-  left <- checkField ctx entry.fnName err failure.ty
-  right <- checkField ctx entry.fnName ok success.ty
-  pure (Fallible (MkArm failure left) (MkArm success right))
+  TSum sid <- pure entry.retTy | _ => bad
+  Just si <- pure (findSum sid ctx.layouts) | Nothing => bad
+  (SLTagged, [l, r]) <- pure (si.repr, si.ctors) | _ => bad
+  (True, [failure], [success]) <- pure (l.ctorId == 0 && r.ctorId == 1 && ctorTotalBytes l >= cellHeaderBytes && ctorTotalBytes r >= cellHeaderBytes, ctorFields l, ctorFields r) | _ => bad
+  Fallible <$> checkArm ctx entry.fnName l failure err <*> checkArm ctx entry.fnName r success ok
+  where
+    bad : Either CompileError Reply
+    bad = refuse entry.fnName RefExpectedTaggedEither
 
 record Exported where
   constructor MkExported
@@ -169,9 +191,6 @@ checkNode fn n = checkInstr *> checkNodeTy fn n.ty
 -- Static descriptions are shared by all occurrences of a monomorphic sum.
 -- Constructor fields follow the public order. Each carries its actual
 -- physical offset and width, so pointer-first packing stays private.
-shapeRef : Nat -> String
-shapeRef sid = "@__idris_shape_" ++ show sid
-
 variants : SortedMap String WireDef -> WireShape -> Either CompileError (Nat, List (List WireShape))
 variants defIdx sh = case (sh, shapeVariants defIdx sh) of
   (Optional _,  Just cs)          => Right (1, cs)
@@ -190,23 +209,13 @@ array : String -> String -> List String -> String
 array name ty items = name ++ " = private constant [" ++ show (length items) ++ " x "
                    ++ ty ++ "] [" ++ fastJoinBy ", " items ++ "]"
 
-fieldAbi : Field -> (Nat, LlvmTy, Nat, String)
-fieldAbi Empty                          = (0, lI8, 0, "null")
-fieldAbi Bit                            = (1, lI1, 1, "null")
-fieldAbi (Word w)                       = (widthBits w `div` 8, LInt (widthBits w), 0, "null")
-fieldAbi Real64                         = (8, lF64, 0, "null")
-fieldAbi Text                           = (8, lPtr, 2, "null")
-fieldAbi Bytes                          = (8, lPtr, 4, "null")
-fieldAbi (Composite sid _ VarPtr)       = (8, lPtr, 3, shapeRef sid)
-fieldAbi (Composite sid _ (VarTrunc w)) = (w `div` 8, LInt w, 3, shapeRef sid)
-
-slotSpec : ModCtx s -> String -> CtorLayout -> (Nat, WireShape) -> Either CompileError (String, Field)
-slotSpec ctx fn cl (i, shape) = do
+slotSpec : ModCtx s -> String -> CtorLayout -> Nat -> WireShape -> Either CompileError (String, Field)
+slotSpec ctx fn cl i shape = do
   Just slot <- pure (findLogicalField i cl) | _ => refuse fn RefMissingCtorField
   f <- checkField ctx fn shape slot.ty
   case fieldAbi f of
     (wireBytes, _, kind, ref) => do
-      True <- pure (slot.byteSize == wireBytes) | False => refuse fn RefInconsistentShape
+      True <- pure (slotBoundsOk cl slot wireBytes) | False => refuse fn RefInconsistentShape
       pure (descriptor "%idris_slot" slot.byteOffset slot.byteSize kind ref, f)
 
 ctorSpec : ModCtx s -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
@@ -224,9 +233,7 @@ ctorSpec ctx si (cl, shapes) = do
   where
     traverseSlots : Nat -> List WireShape -> Either CompileError (List (String, Field))
     traverseSlots _ [] = Right []
-    traverseSlots i (sh :: rest) = do
-      pair <- slotSpec ctx fn cl (i, sh)
-      (pair ::) <$> traverseSlots (S i) rest
+    traverseSlots i (sh :: rest) = (::) <$> slotSpec ctx fn cl i sh <*> traverseSlots (S i) rest
 
 ctorsValid : Nat -> Nat -> List CtorLayout -> Bool
 ctorsValid _ _ [] = True
@@ -303,9 +310,7 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
         Right lt => ge2OfLtLt s idx sp lt idxIn
   in case splitMid sp ge2 of
        MkMidSplit mid mGe1 mLt =>
-         let 0 rLt : LT (minus sp mid) sp
-             rLt = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
-         in case (cmpLt s mid, cmpLt idx mid) of
+         case (cmpLt s mid, cmpLt idx mid) of
               (IsLt sL, IsLt idxL) =>
                 case splitPair mid (rec mid mLt) s sL prevSid prevShape idx idxL sid shape neq of
                   MkSplitRes lNext stepL =>
@@ -321,7 +326,7 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
                     rNeq = case neq of
                       Left lt  => Left (subLtSub idx s mid idxR lt)
                       Right lt => Right (subLtSub s idx mid sR lt)
-                in case splitPair (minus sp mid) (rec (minus sp mid) rLt) (minus s mid) (subLtSub s sp mid sR sIn) prevSid prevShape (minus idx mid) (subLtSub idx sp mid idxR idxIn) sid shape rNeq of
+                in case splitPair (minus sp mid) (rec (minus sp mid) (minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1)) (minus s mid) (subLtSub s sp mid sR sIn) prevSid prevShape (minus idx mid) (subLtSub idx sp mid idxR idxIn) sid shape rNeq of
                      MkSplitRes rNext stepR =>
                        MkSplitRes (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
 
@@ -436,6 +441,7 @@ readArgument ctx Bytes = callWasm ctx RtWasmBuffer []
 readArgument ctx (Composite sid _ abi) = do
   raw <- callWasm ctx RtWasmReadVariant [mkConst lPtr (shapeRef sid)]
   case abi of
+    VarZero    => emitCastInst ctx "trunc" raw lI8
     VarPtr     => emitCastInst ctx "inttoptr" raw lPtr
     VarTrunc w => emitCastInst ctx "trunc" raw (LInt w)
 
@@ -448,6 +454,7 @@ writeAnswer ctx val Text = callWasm ctx RtWasmReplyText [val]
 writeAnswer ctx val Bytes = callWasm ctx RtWasmReplyBuffer [val]
 writeAnswer ctx val (Composite sid _ abi) = do
   bits <- case abi of
+    VarZero    => emitCastInst ctx "zext" val lI64
     VarPtr     => emitCastInst ctx "ptrtoint" val lI64
     VarTrunc _ => emitCastInst ctx "zext" val lI64
   callWasm ctx RtWasmWriteVariant [mkConst lPtr (shapeRef sid), bits]

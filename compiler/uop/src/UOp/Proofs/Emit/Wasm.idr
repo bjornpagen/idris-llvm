@@ -28,10 +28,6 @@ minusOneSucc Z     lt = absurd lt
 minusOneSucc (S k) _  = rewrite minusZeroRight k in Refl
 
 public export
-0 plusMinusLeft : (a, b : Nat) -> LTE a b -> a + minus b a = b
-plusMinusLeft a b le = rewrite plusCommutative a (minus b a) in plusMinusLte a b le
-
-public export
 0 subLtSub : (a, b, c : Nat) -> LTE c a -> LT a b -> LT (minus a c) (minus b c)
 subLtSub a     b     Z     _            lt = rewrite minusZeroRight a in rewrite minusZeroRight b in lt
 subLtSub Z     _     (S _) ca           _  = absurd ca
@@ -45,7 +41,7 @@ ge2OfLtLt _ _ _ (LTESucc _) (LTESucc (LTESucc _)) = LTESucc (LTESucc LTEZero)
 public export
 0 splitTotal : (mid, sp : Nat) -> LT mid sp -> mid + minus sp mid = S (minus sp 1)
 splitTotal mid sp mLt =
-  trans (plusMinusLeft mid sp (lteSuccLeft mLt))
+  trans (rewrite plusCommutative mid (minus sp mid) in plusMinusLte mid sp (lteSuccLeft mLt))
         (sym (minusOneSucc sp (transitive (LTESucc LTEZero) mLt)))
 
 public export

@@ -14,6 +14,7 @@ import Data.Fin
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
@@ -103,13 +104,14 @@ record CguShard where
   releases      : List ReleaseGroup
   externCallees : List FnId
 
-claimUnique : Ord a => (a -> Bool) -> SortedSet a -> SortedSet a -> List a ->
-              Maybe (SortedSet a, SortedSet a)
-claimUnique _ seen locals [] = Just (seen, locals)
-claimUnique ok seen locals (x :: xs) =
-  if ok x && not (SS.contains x seen)
-    then claimUnique ok (SS.insert x seen) (SS.insert x locals) xs
-    else Nothing
+claimUniqueBy : Ord k => (a -> k) -> (a -> Bool) -> SortedSet k -> SortedSet k -> List a ->
+                Maybe (SortedSet k, SortedSet k)
+claimUniqueBy _ _ seen locals [] = Just (seen, locals)
+claimUniqueBy key ok seen locals (x :: xs) =
+  let k = key x
+  in if ok x && not (SS.contains k seen)
+       then claimUniqueBy key ok (SS.insert k seen) (SS.insert k locals) xs
+       else Nothing
 
 fnDirectCallees : FnGraph -> List FnId
 fnDirectCallees g = foldl (\cs, nd => maybe cs (\c => c.callee :: cs) (directCall nd)) [] g.nodes
@@ -121,27 +123,26 @@ releaseGroupShapeOk g = any (.releasesFields) g.members && case (g.releaseKind, 
   (RelStepped sid, si :: _) => si.sumId == sid
   _                         => False
 
-claimReleaseSums : SortedSet Nat -> SortedSet Nat -> List ReleaseGroup -> Maybe (SortedSet Nat)
-claimReleaseSums _ seen [] = Just seen
-claimReleaseSums layIds seen (g :: gs) =
-  if not (releaseGroupShapeOk g) then Nothing
-  else claimUnique (\x => SS.contains x layIds) seen SS.empty (map (.sumId) g.members)
-         >>= \(seen', _) => claimReleaseSums layIds seen' gs
+sumMatches : LayoutTable -> SumLayoutInfo -> Bool
+sumMatches lays si = maybe False (\orig =>
+  orig.sumId == si.sumId && orig.repr == si.repr && orig.maxCellBytes == si.maxCellBytes
+    && orig.releasesFields == si.releasesFields && length orig.ctors == length si.ctors) (findSum si.sumId lays)
 
 isPinnedFn : SortedSet FnId -> FnGraph -> Bool
 isPinnedFn rootSet g = SS.contains g.fnId rootSet || any (\nd => nd.instr == InstAlloc AllocCaf) g.nodes
 
 ||| Structural integrity check for an ordered CGU shard partition:
 ||| non-empty, indices strictly `0..n-1`, valid non-empty leaf roles, every entry
-||| in `m.fns` without duplicates, `externCallees` exactly the distinct cross-shard
+||| matching `m.fns` without duplicates, `externCallees` exactly the distinct cross-shard
 ||| direct callees of `fnEntries` in `m.fns`, distinct shape-valid non-empty
-||| `releases` covering every releasing sum in `lays`, and all `m.fns` covered.
+||| `releases` matching `lays` and covering every releasing sum, and all `m.fns` covered.
 public export
 shardPlanValid : UIRModule -> LayoutTable -> List CguShard -> Bool
 shardPlanValid _ _ [] = False
 shardPlanValid m lays units =
   let rootSet = SS.fromList (forget m.roots)
-  in go rootSet (SS.fromList (map (.fnId) m.fns)) (SS.fromList (map (.sumId) lays.sums)) 0 (length units) SS.empty SS.empty units
+      modMap  = SM.fromList (map (\fg => (fg.fnId, fg)) m.fns)
+  in go rootSet modMap (length units) 0 SS.empty SS.empty units
   where
     roleOk : Nat -> Nat -> ShardRole -> Bool
     roleOk _ 1 ShardSingle            = True
@@ -149,22 +150,29 @@ shardPlanValid m lays units =
     roleOk (S _) (S (S _)) ShardMultiLeaf = True
     roleOk _ _ _                      = False
 
-    go : SortedSet FnId -> SortedSet FnId -> SortedSet Nat -> Nat -> Nat -> SortedSet FnId -> SortedSet Nat -> List CguShard -> Bool
-    go _ _ _ _ _ seen relSeen [] =
+    claimRel : SortedSet Nat -> List ReleaseGroup -> Maybe (SortedSet Nat)
+    claimRel seen [] = Just seen
+    claimRel seen (g :: gs) =
+      if not (releaseGroupShapeOk g) then Nothing
+      else claimUniqueBy (.sumId) (sumMatches lays) seen SS.empty g.members
+             >>= \(seen', _) => claimRel seen' gs
+
+    go : SortedSet FnId -> SortedMap FnId FnGraph -> Nat -> Nat -> SortedSet FnId -> SortedSet Nat -> List CguShard -> Bool
+    go _ _ _ _ seen relSeen [] =
       all (\fg => SS.contains fg.fnId seen) m.fns
         && all (\si => not si.releasesFields || SS.contains si.sumId relSeen) lays.sums
-    go rootSet modIds layIds idx totalCount seen relSeen (sh :: rest) =
-      case (claimUnique (\x => SS.contains x modIds) seen SS.empty (map (.fnId) sh.fnEntries),
-            claimReleaseSums layIds relSeen sh.releases) of
+    go rootSet modMap totalCount idx seen relSeen (sh :: rest) =
+      case (claimUniqueBy (.fnId) (\fg => SM.lookup fg.fnId modMap == Just fg) seen SS.empty sh.fnEntries,
+            claimRel relSeen sh.releases) of
         (Just (seen', locals), Just relSeen') =>
           let needSet  = SS.fromList (filter (\c => not (SS.contains c locals)) (concatMap fnDirectCallees sh.fnEntries))
               needList = Prelude.toList needSet
           in sh.shardIdx == idx && roleOk idx totalCount sh.role
                && not (sh.role == ShardMultiLeaf && ((isNil sh.fnEntries && isNil sh.releases) || any (isPinnedFn rootSet) sh.fnEntries))
-               && all (\c => SS.contains c modIds) needList
+               && all (\c => isJust (SM.lookup c modMap)) needList
                && maybe False (\(_, declared) => all (\c => SS.contains c declared) needList)
-                    (claimUnique (\c => SS.contains c needSet) locals SS.empty sh.externCallees)
-               && go rootSet modIds layIds (S idx) totalCount seen' relSeen' rest
+                    (claimUniqueBy id (\c => SS.contains c needSet) locals SS.empty sh.externCallees)
+               && go rootSet modMap totalCount (S idx) seen' relSeen' rest
         _ => False
 
 export
