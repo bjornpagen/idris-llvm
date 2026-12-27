@@ -100,7 +100,7 @@ wireStringRoundtrip s = do
 boundedLaw (Right _) _ Refl = (_ ** Refl)
 boundedLaw (Left _)  _ prf  = absurd prf
 
-0 wireNatBoundLaw : (n : _) -> (rest : List Bits8) ->
+0 wireNatBoundLaw : (n : Nat) -> (rest : List Bits8) ->
   (q : LTE (length rest) (length (encodeNat n ++ rest)) **
     decodeNatBound (encodeNat n ++ rest) = Right (n, Element rest q))
 wireNatBoundLaw n rest = boundedLaw _ _ (decodeNatLaw n rest)
@@ -119,28 +119,6 @@ TyReads t = (rest : List Bits8) -> (acc : SizeAccessible (encodeTyOnto t rest)) 
 TysRead ts = (rest : List Bits8) -> (acc : SizeAccessible (encodeTyElemsOnto ts rest)) ->
              (q : LTE (length rest) (length (encodeTyElemsOnto ts rest)) **
                decodeTyListAcc (length ts) (encodeTyElemsOnto ts rest) acc = Right (ts, Element rest q))
-
-0 natTyBody : (ctor : _ -> Ty -> Ty) -> (n : _) -> (a : Ty) -> (rest : List Bits8) ->
-              (rec : (ys : List Bits8) -> LT (length ys) (S (length (encodeNat n ++ encodeTyOnto a rest))) -> SizeAccessible ys) ->
-              TyReads a ->
-              (p : LT (length rest) (S (length (encodeNat n ++ encodeTyOnto a rest))) **
-                (bindE (decodeNatBound (encodeNat n ++ encodeTyOnto a rest)) $ \(rk, Element r1 q) =>
-                 bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
-                 Right (ctor rk el, Element r2 (transitive p2 (lteSuccRight q)))) = Right (ctor n a, Element rest p))
-natTyBody ctor n a rest rec elem =
-  let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
-      (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
-  in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
-
-0 wrapTyBody : (ctor : Ty -> Ty) -> (a : Ty) -> (rest : List Bits8) ->
-               (rec : (ys : List Bits8) -> LT (length ys) (S (length (encodeTyOnto a rest))) -> SizeAccessible ys) ->
-               TyReads a ->
-               (p : LT (length rest) (S (length (encodeTyOnto a rest))) **
-                 (bindE (decodeTyAcc (encodeTyOnto a rest) (rec (encodeTyOnto a rest) (LTESucc reflexive))) $ \(el, Element r1 p1) =>
-                  Right (ctor el, Element r1 (lteSuccRight p1))) = Right (ctor a, Element rest p))
-wrapTyBody ctor a rest rec elem =
-  let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
-  in (lteSuccRight p1 ** rewrite eqA in Refl)
 
 mutual
   wireTyAccRoundtrip : (t : Ty) -> Either WireError (Proven (TyReads t))
@@ -187,25 +165,42 @@ mutual
       in (LTESucc (transitive q2 q) ** rewrite eqN in rewrite eqL in Refl)))
   wireTyAccRoundtrip (TArray n a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) => natTyBody TArray n a rest rec elem))
+    Right (Because (\rest, (Access rec) =>
+      let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
+          (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
+      in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)))
   wireTyAccRoundtrip (TLArray n a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) => natTyBody TLArray n a rest rec elem))
+    Right (Because (\rest, (Access rec) =>
+      let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
+          (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
+      in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)))
   wireTyAccRoundtrip (TVec n a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) => natTyBody TVec n a rest rec elem))
+    Right (Because (\rest, (Access rec) =>
+      let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
+          (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
+      in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)))
   wireTyAccRoundtrip (TIORef a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) => wrapTyBody TIORef a rest rec elem))
+    Right (Because (\rest, (Access rec) =>
+      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
+      in (lteSuccRight p1 ** rewrite eqA in Refl)))
   wireTyAccRoundtrip (TIOArray a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) => wrapTyBody TIOArray a rest rec elem))
+    Right (Because (\rest, (Access rec) =>
+      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
+      in (lteSuccRight p1 ** rewrite eqA in Refl)))
   wireTyAccRoundtrip (TMemo a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) => wrapTyBody TMemo a rest rec elem))
+    Right (Because (\rest, (Access rec) =>
+      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
+      in (lteSuccRight p1 ** rewrite eqA in Refl)))
   wireTyAccRoundtrip (THolePtr a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) => wrapTyBody THolePtr a rest rec elem))
+    Right (Because (\rest, (Access rec) =>
+      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
+      in (lteSuccRight p1 ** rewrite eqA in Refl)))
 
   wireTyListAccRoundtrip : (ts : List Ty) -> Either WireError (Proven (TysRead ts))
   wireTyListAccRoundtrip []        = Right (Because (\_, _ => (reflexive ** Refl)))
