@@ -189,7 +189,8 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
         let bad = failE (refuse RefPrimitive fc (label ++ " expects Maybe (Fin n)") "check return type") in
         case expTy of
           TSum maySid => bindL (lookupSumInfo maySid) $ \case
-            Just (MkSumInfo _ _ [cN, cJ] (Nominal _)) => case (cN.fieldTys, cJ.fieldTys) of
+            Just si => case (si.ctors, si.origin) of
+              ([cN, cJ], Nominal _) => case (cN.fieldTys, cJ.fieldTys) of
               ([], [dstFinTy]) => do
                 mBnd <- closedNatBound (substStaticEnv lenv nTm)
                 inertN <- inertValue lenv nTm

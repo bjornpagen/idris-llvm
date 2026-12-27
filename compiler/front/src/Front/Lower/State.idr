@@ -48,28 +48,6 @@ import UOp.Types
 
 %default covering
 
-||| A union keeps the actual arms that carry numbers, including child
-||| unions. Their tags were assigned when this layout was made.
-public export
-data SumOrigin = Nominal (List ClosedTerm) | Union (List CtorInfo) | Functions ClosedTerm
-
-public export
-record SumInfo where
-  constructor MkSumInfo
-  sumId   : Nat
-  tyName  : Name
-  ctors   : List CtorInfo
-  origin  : SumOrigin
-
-public export
-(.isUnion) : SumInfo -> Bool
-info.isUnion = case info.origin of Union _ => True; Nominal _ => False; Functions _ => False
-
-export total
-numbers : SumInfo -> List CtorInfo
-numbers (MkSumInfo _ _ _ (Union arms)) = arms
-numbers _ = []
-
 ||| Condition under which a parametric receipt or action wrapper lowers to a
 ||| zero-wrapper unit-state representation (`TokAlwaysUnit` for `IORes`/`IO`/`Core`;
 ||| `TokParamUnit tyParamIdx dconParamIdx` for `STRes () a`/`ST () a`).
@@ -232,7 +210,6 @@ record Family where
   hides     : SortedMap TypeArguments (Maybe Bool)
   relevant  : SortedMap (RelevanceMode, List (Nat, List KeyNode)) NatSet
   scans     : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
-  sums      : SortedMap (Either (List Ty, List Ty) TypeArguments) Nat
   written   : Maybe Nat
 
 -- What a literal is compared by. A type of 256 values ends by itself, as do the primitive types.
@@ -482,9 +459,7 @@ record LowerState where
   world : CheckedWorld
   scratchBuf  : Buffer
   sumReg      : SumRegistry world
-  nextSum     : Nat
   layoutPath  : (NameMap (List LayoutVisit), NameMap (List LayoutVisit))
-  sumInfos    : IntMap SumInfo
   closTable   : ClosTable
   nextFn      : Bound Functions
   fnMap       : StringMap SpecStatus
@@ -526,7 +501,7 @@ initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool
                     (imports : RustRegistry) -> Providers KnownFn world imports ->
                     ((b : BuiltBody) -> (0 acc : Accounted world b) -> Core ()) -> LowerState
 initialLowerState world buf mods tracing imports providers installSupport =
-  MkLowerState world buf emptySumRegistry 0 (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
+  MkLowerState world buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound empty NameMap.empty empty
     empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing
     empty empty empty [] SSet.empty 0
@@ -573,12 +548,12 @@ registerPolySite sid key site st =
      , pendingPolySet   := s' } st
 
 export total
-recordPolyMember : Nat -> PolyMember -> SumInfo -> LowerState -> LowerState
-recordPolyMember sid mem sinfo st =
+recordPolyMember : Nat -> PolyMember -> SumRegistry world -> LowerState -> LowerState
+recordPolyMember sid mem reg' st =
   let (_, mems') = appendPolyMember sid mem st.polyMems
       (q', s')   = enqueuePolySid sid st.polySitesBySid (st.pendingPolyQueue, st.pendingPolySet)
   in { polyMems         := mems'
-     , sumInfos         $= IntMap.insert (cast sid) sinfo
+     , sumReg           := reg'
      , pendingPolyQueue := q'
      , pendingPolySet   := s' } st
 
@@ -619,7 +594,7 @@ export
 family : {auto ls : Ref LSt LowerState} -> Name -> Core Family
 family fullN = do
   let Nothing = NameMap.lookup fullN (!(get LSt)).families | Just known => pure known
-  let new = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty empty empty Nothing
+  let new = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty empty Nothing
   update LSt { families $= NameMap.insert fullN new }
   pure new
 
@@ -868,14 +843,7 @@ requireClosHandle fc cid = do
 
 public export
 lookupSumInfo : Nat -> LowerM (Maybe SumInfo)
-lookupSumInfo sid = ok . lookup (cast sid) . (.sumInfos) =<< get LSt
-
-public export total
-requireCtor : Loc -> IntMap SumInfo -> Nat -> Nat -> Either FrontErr CtorInfo
-requireCtor loc sums sid cid = case lookup (cast sid) sums >>= Data.List.find (\ci => ci.ctorId == cid) . (.ctors) of
-  Just ci => Right ci
-  Nothing => Left (refuseAt RefType loc ("missing constructor " ++ show cid ++ " of sum#" ++ show sid)
-                     "check the generated constructor layout")
+lookupSumInfo sid = ok . lookupSumInfoReg sid . (.sumReg) =<< get LSt
 
 public export
 mkNS : {auto c : Ref Ctxt Defs} -> List String -> Core Namespace

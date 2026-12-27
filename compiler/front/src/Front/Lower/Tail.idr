@@ -853,8 +853,10 @@ mutual
     Just scrutClosed <- scrutTypeAt False gdef.type preArgs lenv | Nothing => ok Nothing
     bindL (lowerTypeTerm fc scrutClosed) $ \case
       TSum sid => bindL (lookupSumInfo sid) $ \case
-        Just (MkSumInfo _ _ [c0, c1] (Nominal _)) =>
-          ok (if not c0.isImpossible && not c1.isImpossible && c0.ctorId == 0 && c1.ctorId == 1 then Just (sid, c0, c1) else Nothing)
+        Just si => case (si.ctors, si.origin) of
+          ([c0, c1], Nominal _) =>
+            ok (if not c0.isImpossible && not c1.isImpossible && c0.ctorId == 0 && c1.ctorId == 1 then Just (sid, c0, c1) else Nothing)
+          _ => ok Nothing
         _ => ok Nothing
       _ => ok Nothing
 

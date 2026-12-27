@@ -243,7 +243,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
           case rt of
             (u, TSum sid) => do
               fullCn <- toFullNames cn; st <- get LSt
-              Just sinfo <- pure (lookup (cast sid) st.sumInfos) | Nothing => skip
+              Just sinfo <- pure (lookupSumInfoReg sid st.sumReg) | Nothing => skip
               bindL (resolveSumCtor fc sinfo fullCn) $ \case
                 Nothing => skip
                 Just (ci, _, erasedMask) => if ci.isImpossible then skip else do

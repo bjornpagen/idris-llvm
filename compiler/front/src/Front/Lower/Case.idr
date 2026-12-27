@@ -298,20 +298,27 @@ mutual
   lowerZeroSuccCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                       Maybe Nat -> UOpId -> Ty -> Maybe ClosedTerm -> Term vars ->
                       List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) -> LowerTarget ->
-                      UOpId -> Bool ->
+                      Bool ->
                       (Maybe KnownDataCon -> Bool) -> (Maybe KnownDataCon -> Bool) ->
-                      (FnBuilder -> Either FrontErr (UOpId, FnBuilder)) -> FnBuilder -> LowerM RegionEnd
+                      ((isZero : Bool) -> (zDead : Bool) -> (sDead : Bool) ->
+                       (runZero : FnBuilder -> Core (Either FrontErr RegionEnd)) ->
+                       (runSucc : FnBuilder -> Lazy (Either FrontErr (UOpId, FnBuilder)) -> Core (Either FrontErr RegionEnd)) ->
+                       Core (Either FrontErr RegionEnd)) ->
+                      Core (Either FrontErr RegionEnd)
   lowerZeroSuccCase cb fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts mDef tgt
-                    isZ alwaysRefine isZCon isSCon mkPred b0 = do
+                    alwaysRefine isZCon isSCon dispatch = do
     mShName <- shellHeadCtor mShell
-    let zDead = maybe False (isSCon . classifyDataCon) mShName
-        sDead = maybe False (isZCon . classifyDataCon) mShName
-        count = mShell >>= evalClosedNat
-    emitZeroSuccSwitch fc isZ (zDead || maybe False (> 0) count) (sDead || count == Just 0) (\isZero, bx => runBranch (shellInnerPred mShell) isZero alts bx) b0
+    let zDead = maybe False (isSCon . classifyDataCon) mShName || maybe False (> 0) (mShell >>= evalClosedNat)
+        sDead = maybe False (isZCon . classifyDataCon) mShName || (mShell >>= evalClosedNat) == Just 0
+        deadArm : FnBuilder -> Core (Either FrontErr RegionEnd)
+        deadArm bx = ok (CrashAt CrashPremiseFalse (fcToLoc fc), bx)
+    dispatch False zDead sDead
+      (\bZ => if zDead then deadArm bZ else runBranch (shellInnerPred mShell) True (delay (Left (refuse RefType fc "zero constructor has no predecessor" "internal zero/succ lowering"))) alts bZ)
+      (\bS, predRes => if sDead then deadArm bS else runBranch (shellInnerPred mShell) False predRes alts bS)
     where
-      runBranch : Maybe ClosedTerm -> Bool -> List (CaseAlt' t vars) -> FnBuilder -> Core (Either FrontErr RegionEnd)
-      runBranch _ _ [] b = maybe (emitUnmatchedCrash fc b) (\def => lowerTree cb fc leaf lenv def tgt b) mDef
-      runBranch mInnerSh isZero (ConCase cn ctag cargs sc :: rs) b = do
+      runBranch : Maybe ClosedTerm -> Bool -> Lazy (Either FrontErr (UOpId, FnBuilder)) -> List (CaseAlt' t vars) -> FnBuilder -> Core (Either FrontErr RegionEnd)
+      runBranch _ _ _ [] b = maybe (emitUnmatchedCrash fc b) (\def => lowerTree cb fc leaf lenv def tgt b) mDef
+      runBranch mInnerSh isZero predRes (ConCase cn ctag cargs sc :: rs) b = do
         fullC <- toFullNames cn
         let dc = classifyDataCon fullC
             enterCtor : Bool -> Maybe ClosedTerm -> List LocalVal -> FnBuilder -> Core (Either FrontErr RegionEnd)
@@ -331,11 +338,11 @@ mutual
           then let zShell = if dc == Just DCZ then Just (Ref fc (DataCon 0 0) fullC) else Nothing in
                enterCtor (alwaysRefine || dc == Just DCFZ) zShell (replicate (length cargs) VErased) b
           else if not isZero && (isSCon dc || ctag == 1)
-            then bindL (pure (mkPred b)) $ \(predU, ba) =>
+            then bindL (pure (force predRes)) $ \(predU, ba) =>
                    let predV = maybe (VRuntime predU predTy) (VRefined predU predTy) mInnerSh in
                    enterCtor (alwaysRefine || dc == Just DCFS) Nothing (replicate (minus (length cargs) 1) VErased ++ [predV]) ba
-            else runBranch mInnerSh isZero rs b
-      runBranch mInnerSh isZero (_ :: rs) b = runBranch mInnerSh isZero rs b
+            else runBranch mInnerSh isZero predRes rs b
+      runBranch mInnerSh isZero predRes (_ :: rs) b = runBranch mInnerSh isZero predRes rs b
 
   lowerNatCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                  Maybe Nat -> UOpId -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) ->
@@ -344,9 +351,12 @@ mutual
     let (zBig, b1) = emitConst (CBig 0) b0
     Right (ord32, b2) <- pure (emitBuiltin (fcToLoc fc) SymBigCmp [scrutUid, zBig] b1) | Left err => failE err
     Right (isZ, b3) <- pure (cmpEqZero (fcToLoc fc) ord32 b2) | Left err => failE err
-    lowerZeroSuccCase cb fc leaf lenv mScrutIdx scrutUid TBig mShell scrutTyTerm alts mDef tgt isZ False
+    lowerZeroSuccCase cb fc leaf lenv mScrutIdx scrutUid TBig mShell scrutTyTerm alts mDef tgt False
       (\dc => dc == Just DCZ || dc == Just DCFZ) (\dc => dc == Just DCS || dc == Just DCFS)
-      (\b => emitBuiltin (fcToLoc fc) SymBigPred [scrutUid] b) b3
+      (\_, zDead, sDead, runZero, runSucc =>
+        emitZeroSuccSwitch fc isZ zDead sDead
+          (\isZero, bx => if isZero then runZero bx else runSucc bx (delay (emitBuiltin (fcToLoc fc) SymBigPred [scrutUid] bx)))
+          b3)
 
   lowerFinCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                  Maybe Nat -> UOpId -> Ty -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) ->
@@ -355,11 +365,12 @@ mutual
     let loc = fcToLoc fc
     Right fv <- pure (emitFinUnwrap loc scrutUid scrutTy b0) | Left err => failE err
     let predTy = finTyForBound (fv.fvBound - 1)
-        (zU, b2) = emitConst (CBits fv.fvWidth Unsigned 0) fv.fvBuilder
-    Right (isZ, b3) <- pure (emitPrimAlu loc AluEq TBool [fv.fvRaw, zU] b2) | Left err => failE err
-    lowerZeroSuccCase cb fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts mDef tgt isZ True
+    lowerZeroSuccCase cb fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts mDef tgt True
       (== Just DCFZ) (== Just DCFS)
-      (\b => emitFinPredNonZero loc fv.fvRaw fv.fvWidth fv.fvBound fv.fvProof predTy b) b3
+      (\_, _, _, runZero, runSucc =>
+        emitFinZeroSuccSwitch loc fv
+          (\bZ => runZero bZ)
+          (\bS, nz => runSucc bS (delay (emitFinPredNonZero loc fv.fvRaw fv.fvWidth fv.fvBound fv.fvProof bS nz predTy))))
 
   lowerNonScrutConstCases : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                             UOpId -> Ty -> List (Constant, CaseTree' t vars) ->

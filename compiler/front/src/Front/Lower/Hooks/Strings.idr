@@ -78,7 +78,7 @@ ensureRecipeFn key stem params retTy recipe = do
         ok info
 
 needCtor : Loc -> Nat -> Nat -> LowerM CtorInfo
-needCtor loc sid cid = get LSt >>= \st => pure (requireCtor loc st.sumInfos sid cid)
+needCtor loc sid cid = get LSt >>= \st => pure (requireCtorReg loc st.sumReg sid cid)
 
 ensureListToStrFn : Loc -> Nat -> Ty -> LowerM FnInfo
 ensureListToStrFn loc listSid elemTy =
@@ -157,7 +157,7 @@ lowerStrNatHook cb fc NatEq    args lenv _ b0 = lowerTwo cb fc TBig TBig lenv ar
 lowerStrNatHook cb fc NatLte   args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp (fcToLoc fc) (OpNatCmpZero AluSLe) [a, b])
 lowerStrNatHook cb fc NatCmp   args lenv (TSum ordSid) b0 = do
   st <- get LSt; let loc = fcToLoc fc
-  case (requireCtor loc st.sumInfos ordSid 0, requireCtor loc st.sumInfos ordSid 1, requireCtor loc st.sumInfos ordSid 2) of
+  case (requireCtorReg loc st.sumReg ordSid 0, requireCtorReg loc st.sumReg ordSid 1, requireCtorReg loc st.sumReg ordSid 2) of
     (Right cLT, Right cEQ, Right cGT) => lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp loc (OpNatCmp cLT cEQ cGT) [a, b])
     (Left e, _, _) => failE e; (_, Left e, _) => failE e; (_, _, Left e) => failE e
 lowerStrNatHook cb fc (NatDivMod sym) args lenv _ b0 = do
@@ -335,7 +335,7 @@ ensureUnionFinFn : FC -> SumInfo -> LowerM FnInfo
 ensureUnionFinFn fc sinfo = do
   let loc = fcToLoc fc
   st <- get LSt
-  bindL (traverseArms loc st.sumInfos (numbers sinfo)) $ \armSpecs =>
+  bindL (traverseArms loc (sumInfosMap st.sumReg) (numbers sinfo)) $ \armSpecs =>
     ensureRecipeFn ("__idr_union_fin[" ++ show sinfo.sumId ++ "@" ++ show loc ++ "]") "union_fin"
       [(TSum sinfo.sumId, Owned)] TBig (RUnionFin loc armSpecs)
   where

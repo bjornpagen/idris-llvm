@@ -175,7 +175,7 @@ mutual
     (\fc, cn, wantTy => case wantTy of
       TSum sid => do
         st <- get LSt
-        case lookup (cast sid) st.sumInfos of
+        case lookupSumInfoReg sid st.sumReg of
           Nothing => ok Nothing
           Just sinfo => bindL (resolveSumCtor fc sinfo cn) $ \case
             Just (ci, _, _) => ok (if ci.isImpossible then Nothing else Just ci)
@@ -269,7 +269,7 @@ mutual
                     let (key, seen) = sharedKey key st1.operandMap
                     info <- newFn ("idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io" else "")) rtParams retTy
                     when (st1.traceLower && mod (cast {to = Int} info.fnId.ordinal) 1000 == 0) $
-                      coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show info.fnId ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
+                      coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show info.fnId ++ " sums=" ++ show (registryNextSum st1.sumReg) ++ " " ++ show fullN))
                     update LSt { operandMap := seen, instances $= putSpec key (SpecPending info)
                                , specStack := active, activeFn := current }
                     pure (info, st1.activeFn, key)
@@ -591,18 +591,19 @@ lowerModule inputs world entry path providers = do
           stFin <- get LSt
           recorded <- get Bds
           let Element support workers = unzipAll (values recorded)
-          when doTrace $ coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stFin.nextFn.size ++ " fns, " ++ show stFin.nextSum ++ " sums"))
+          when doTrace $ coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stFin.nextFn.size ++ " fns, " ++ show (registryNextSum stFin.sumReg) ++ " sums"))
           Right (Element (wrappers, end) made) <- pure (wrapped (wrap mainDef.location worker plan stFin.nextFn))
             | Left err => failE err
           Just signatures <- pure (closureSignatures stFin.closTable)
             | Nothing => failE (ErrInternal (bodyGraph (head wrappers)).fnName Misfit)
           Just targets <- pure (findAttached (worker :: support) plan)
             | Nothing => failE (ErrInternal path Misfit)
-          let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
+          let finSums = sumInfosMap stFin.sumReg
+              allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values finSums)
               bodies = worker :: (support ++ forget wrappers)
               allFns = assembled bodies
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
-          case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
+          case checkMutableCycles entry mainDef.location finSums allFns of
             Left err => failE err
             Right () =>
               let raw = MkUIRModule (map (\w => (bodyGraph w).fnId) wrappers) end allSums signatures allFns

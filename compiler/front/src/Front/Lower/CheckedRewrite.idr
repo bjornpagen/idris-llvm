@@ -2649,7 +2649,7 @@ applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
     then ok (bumpStats pos reset 0 stats0, Nothing)
     else do
       st <- get LSt
-      let admit = isFirstOrderUOpTy {nextId = Just st.nextSum} st.sumInfos
+      let admit = isFirstOrderUOpTy {nextId = Just (registryNextSum st.sumReg)} (sumInfosMap st.sumReg)
       if not (admit site.expectedTy)
         then ok (bumpStats pos reset 0 stats0, Nothing)
         else bindL (stepSite pos admit site act0 b0) $ \case

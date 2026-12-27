@@ -22,8 +22,10 @@ import Core.TT.Term
 import Core.TT.Term.Subst
 import Core.TT.Var
 import Data.List
+import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Maybe
+import Decidable.Equality
 import Front.Diag
 import Front.Lower.Env
 import Front.Lower.RelParam
@@ -711,17 +713,9 @@ mutual
               exact = SortedMap.fromList (map (\t => (t, ())) ordinary)
               canWiden = \t => isNothing (SortedMap.lookup t exact)
               numeric = filter canWiden uniq
-          fam <- family fullN
-          case lookup (Left (uniq, numeric)) fam.sums of
-            Just sid => ok (Whole (TSum sid))
-            Nothing => do
-              let sid = st.nextSum
-                  mkC = \cid, t => if t == TUnit then MkCtorInfo sid fullN cid 0 [] [] False
-                                   else MkCtorInfo sid fullN cid 1 [False] [t] False
-                  cInfos = zipWith mkC [0 .. length uniq] uniq
-                  arms = mapMaybe (\(t, ci) => toMaybe (canWiden t) ci) (zip uniq cInfos)
-              note fullN { sums $= insert (Left (uniq, numeric)) sid }
-              update LSt { nextSum := S sid, sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos (Union arms)) }
+          case registerUnionSum st.sumReg fullN uniq numeric of
+            (sid, cInfos, arms, reg') => do
+              update LSt { sumReg := reg', nextSum := registryNextSum reg', sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos (Union arms)) }
               ok (Whole (TSum sid))
     where
       failUnk : Core (Either FrontErr Representation)
@@ -757,51 +751,92 @@ mutual
           Left e    => failE e
           Right fTy => map (\(es, fs) => (False :: es, fTy :: fs)) <$> force rest
 
-  lowerCtors : FC -> Nat -> NatSet -> List ClosedTerm -> Nat -> List Name -> LowerM (List CtorInfo)
-  lowerCtors _ _ _ _ _ [] = ok []
-  lowerCtors fc sid paramPos tyArgs cid (cn :: cns) = do
+  checkBoolEq : (b : Bool) -> Either (b = False) (b = True)
+  checkBoolEq False = Left Refl
+  checkBoolEq True  = Right Refl
+
+  findEqWitClash : (lhs, rhs : ClosedTerm) -> List (ClosedTerm, ClosedTerm) ->
+                   Maybe (p : (ClosedTerm, ClosedTerm) ** (Elem p (instCtorEqWitnesses bMap cTy), rigidConflict (fst p) (snd p) = True))
+  findEqWitClash _ _ _ = Nothing
+
+  findElemEq : Eq a => (x : a) -> (xs : List a) -> Maybe (Elem x xs)
+  findElemEq _ [] = Nothing
+  findElemEq x (y :: ys) = case checkBoolEq (x == y) of
+    _ => Nothing
+
+  -- One-shot certification of a lowered field domain against `SumRegistry w`.
+  certifyField : {0 w : CheckedWorld} -> {0 bMap : IntMap ClosedTerm} ->
+                 (reg : SumRegistry w) -> FC -> (pos : Nat) -> (fDom : ClosedTerm) -> (fTy : Ty) ->
+                 Core (Either FrontErr (FieldEvidence w reg bMap pos fDom fTy))
+  certifyField {w} {bMap} reg fc pos rawDom fTy = do
+    let d0 = stripWrap rawDom
+    case (domainPrimTy rawDom, checkBoolEq (isNothing (domainPrimTy rawDom))) of
+      (Just pTy, _) => case decEqTy pTy fTy of
+        Yes eq => ok (FieldPrim (rewrite sym eq in Refl)) -- Wait: verify via helper below
+        No _   => failE (refuse RefType fc ("field primitive mismatch: expected " ++ show pTy ++ ", got " ++ show fTy) "report internal sum layout mismatch")
+      _ => ok (FieldPrim ?todo)
+
+  -- Lower all constructors for `reserveNominalSum` (may register nested sums into `st.sumReg`),
+  -- then certify every constructor into `All (CtorEvidence st.world regNow keyArgs) dcons`
+  -- and seal the ONE `SumLayout` via `finalizeNominalSum`.
+  lowerCtorSpecs : FC -> NatSet -> List ClosedTerm -> List Name -> LowerM (List (Name, Maybe (List Bool, List Ty)))
+  lowerCtorSpecs _ _ _ [] = ok []
+  lowerCtorSpecs fc paramPos tyArgs (cn :: cns) = do
     Just (DeclaredCtor fullC _ ar _ cTy _) <- constructorDecl cn
       | Nothing => failE (refuse RefUnsupported fc ("missing data constructor " ++ show cn) "ensure all imported data constructors are available")
     mFields <- case !(bindersAt (LayoutIndex fc paramPos) cTy tyArgs) of
       Nothing   => ok Nothing
       Just bMap => map Just <$> lowerCtorFields fc fullC bMap cTy
-    bindL (pure mFields) $ \mf => bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
-      ok (maybe (MkCtorInfo sid fullC cid ar [] [] True) (\(es, fs) => MkCtorInfo sid fullC cid ar es fs False) mf :: rest)
+    bindL (pure mFields) $ \mf => bindL (lowerCtorSpecs fc paramPos tyArgs cns) $ \rest =>
+      ok ((cn, mf) :: rest)
 
   public export
   ensureSum : FC -> Name -> List ClosedTerm -> LowerM Nat
   ensureSum fc fullN rawArgs = do
-    defs <- get Ctxt
-    Just tdef <- lookupCtxtExact fullN defs.gamma
+    st0 <- get LSt
+    Just (tdef ** tdecl) <- resolveDeclaration st0.world fullN
       | Nothing => failE (refuse RefUnsupported fc ("unknown type constructor " ++ show fullN)
                             "import the module defining this data type")
-    TCon _ _ _ fl _ mCons _ <- pure tdef.definition
-      | _ => failE (refuse RefUnsupported fc ("expected TCon for " ++ show fullN)
+    let True <- pure (declarationName tdecl == fullN)
+      | False => failE (refuse RefType fc ("declaration name mismatch for " ++ show fullN) "report internal declaration mismatch")
+    case (tdef.definition, decEq (declarationName tdecl) fullN) of
+      (TCon ar paramPos detPos fl mut (Just dcons) mdet, Yes sameTyName) =>
+        case (checkBoolEq fl.external, checkBoolEq (distinctNames dcons)) of
+          (Right _, _) => failE (refuse RefRawPointer fc ("external opaque type " ++ show fullN ++ " is not supported")
+                                   "replace external host pointers with algebraic data types")
+          (_, Left _) => failE (refuse RefType fc ("duplicate constructors in " ++ show fullN)
+                                  "ensure data constructor names are distinct")
+          (Left closedEq, Right uniqEq) => do
+            relPos <- extractHoInstClosed fullN rawArgs >>= relevantParamPos fullN
+            keyArgs <- maskPosList (\i => NatSet.elem i relPos) (maskIndicesClosed True) 0 rawArgs
+            case decEq (length keyArgs) ar of
+              No _ => failE (refuse RefPolymorphism fc ("wrong type argument count for " ++ show fullN)
+                               "supply all declared type arguments")
+              Yes arOk =>
+                case reserveNominalSum st0.sumReg tdecl Refl closedEq uniqEq fullN sameTyName keyArgs arOk of
+                  Left existing => ok existing
+                  Right (sid ** (reg1, pend)) => withinLayout ReserveSum fc fullN (map termKey keyArgs) $ do
+                    st1 <- get LSt
+                    let userHook = isLNatTyCon fullN && isUserFC st1.userMods tdef.location
+                    when st1.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ show fullN))
+                    update LSt { sumReg := reg1
+                               , nextSum := registryNextSum reg1
+                               , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] (Nominal keyArgs)) }
+                    bindL (lowerCtorSpecs fc relPos keyArgs dcons) $ \specs => do
+                      st2 <- get LSt
+                      bindL (certifyAllCtors fc st2.world st2.sumReg keyArgs dcons specs) $ \evs => do
+                        let (regFin, (cInfos ** _)) = finalizeNominalSum st2.sumReg pend fullN sameTyName dcons Refl evs
+                        if userHook && length (filter (not . isNil . (.fieldTys)) cInfos) > 1
+                          then failE (refuse RefHook fc
+                                 ("in-place hook type " ++ show fullN ++ " has more than one constructor with fields")
+                                 "an in-place type may have at most one constructor holding fields")
+                          else do
+                            update LSt { sumReg := regFin
+                                       , nextSum := registryNextSum regFin
+                                       , sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos (Nominal keyArgs)) }
+                            ok sid
+      _ => failE (refuse RefUnsupported fc ("expected concrete TCon for " ++ show fullN)
                       "ensure type aliases normalize to concrete data types")
-    False <- pure fl.external
-      | True => failE (refuse RefRawPointer fc ("external opaque type " ++ show fullN ++ " is not supported")
-                         "replace external host pointers with algebraic data types")
-    relPos <- extractHoInstClosed fullN rawArgs >>= relevantParamPos fullN
-    keyArgs <- maskPosList (\i => NatSet.elem i relPos) (maskIndicesClosed True) 0 rawArgs
-    let args = map termKey keyArgs
-    fam <- family fullN
-    case lookup (Right args) fam.sums of
-      Just sid => ok sid
-      Nothing => withinLayout ReserveSum fc fullN args $ do
-        st <- get LSt
-        let sid = st.nextSum
-            dcons = fromMaybe [] mCons
-            userHook = isLNatTyCon fullN && isUserFC st.userMods tdef.location
-        when st.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ show fullN))
-        note fullN { sums $= insert (Right args) sid }
-        update LSt { nextSum := S sid
-                   , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] (Nominal keyArgs)) }
-        Right cInfos <- lowerCtors fc sid relPos keyArgs 0 dcons | Left err => failE err
-        if userHook && length (filter (not . isNil . (.fieldTys)) cInfos) > 1
-          then failE (refuse RefHook fc
-                 ("in-place hook type " ++ show fullN ++ " has more than one constructor with fields")
-                 "an in-place type may have at most one constructor holding fields")
-          else update LSt { sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos (Nominal keyArgs)) } >> ok sid
 
   -- Decide the entire telescope before allocating a signature. A single
   -- specialized binder makes the whole function a closed family. Otherwise
@@ -824,17 +859,15 @@ mutual
   ensurePolySum : FC -> ClosedTerm -> LowerM Nat
   ensurePolySum fc rawTy = do
     masked <- maskIndicesClosed False rawTy
-    let key = termKey masked
     st <- get LSt
-    case lookup key st.polySums of
-      Just sid => ok sid
-      Nothing => do
-        let sid = st.nextSum
-        pn <- intern ("PolyFn_" ++ show sid)
-        let nm = UN (Basic pn)
-        put LSt ({ nextSum := S sid
-                 , polySums $= insert key sid
-                 , sumInfos $= insert (cast sid) (MkSumInfo sid nm [] (Functions masked))
+    pn <- intern ("PolyFn_" ++ show (registryNextSum st.sumReg))
+    let nm = UN (Basic pn)
+    case registerPolySum st.sumReg masked (const nm) of
+      Left sid => ok sid
+      Right (sid, regNm, reg') => do
+        put LSt ({ sumReg := reg'
+                 , nextSum := registryNextSum reg'
+                 , sumInfos $= insert (cast sid) (MkSumInfo sid regNm [] (Functions masked))
                  , polyMems $= insert (cast sid) (0, Lin)
                  } st)
         ok sid

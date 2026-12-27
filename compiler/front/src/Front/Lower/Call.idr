@@ -352,8 +352,10 @@ mutual
     where
       stated : ClosedTerm -> Ty -> Core ClosedTerm
       stated tm (TSum sid) = if byWitness basis then pure tm else
-        (\st => case lookup (cast sid) st.sumInfos of
-          Just (MkSumInfo _ n _ (Nominal args)) => foldl (App fc) (Ref fc (TyCon (length args)) n) args
+        (\st => case lookupSumInfoReg sid st.sumReg of
+          Just si => case si.origin of
+            Nominal args => foldl (App fc) (Ref fc (TyCon (length args)) si.tyName) args
+            _ => tm
           _ => tm) <$> get LSt
       stated tm _ = pure tm
 
@@ -431,7 +433,7 @@ public export
 coerceUnionVal : FC -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 coerceUnionVal fc uid actTy expTy b0 = do
   False <- pure (actTy == expTy) | True => ok (uid, b0)
-  sums <- (.sumInfos) <$> get LSt
+  sums <- sumInfosMap . (.sumReg) <$> get LSt
   case unionOf sums expTy >>= unionMember actTy of
     Just ci => pure (emitCon (fcToLoc fc) ci (if actTy == TUnit then [] else [uid]) b0)
     Nothing => case unionOf sums actTy of
@@ -535,7 +537,7 @@ applyClosureArgs : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Loc
 applyClosureArgs _ _ _ curUid curTy [] b = ok (curUid, curTy, b)
 applyClosureArgs cb fc lenv curUid curTy@(TSum sid) (a :: rest) b0 = do
   st <- get LSt
-  case (.origin) <$> IntMap.lookup (cast sid) st.sumInfos of
+  case (.origin) <$> lookupSumInfoReg sid st.sumReg of
     Just (Functions polyTy) =>
       bindL (polyArgument fc polyTy a lenv) $ \(arg, remRetTy) =>
       bindL (lowerTypeTerm fc remRetTy) $ \retTy => do
@@ -728,7 +730,9 @@ asResult fc target (v, ty, done) = coerceUnionVal fc v ty target done
 castResult : (m : CallDest) -> FC -> Ty -> (UOpId, Ty, FnBuilder) -> LowerM (CallOut m)
 castResult DestTail fc t@(TSum sid) value@(_, _, paid) =
   bindL (lookupSumInfo sid) $ \case
-    Just (MkSumInfo _ _ [] (Nominal _)) => ok (CrashAt CrashPremiseFalse (fcToLoc fc), paid)
+    Just si => case (si.ctors, si.origin) of
+      ([], Nominal _) => ok (CrashAt CrashPremiseFalse (fcToLoc fc), paid)
+      _ => map (liftCallOut DestTail) <$> asResult fc t value
     _ => map (liftCallOut DestTail) <$> asResult fc t value
 castResult m fc t value = map (liftCallOut m) <$> asResult fc t value
 

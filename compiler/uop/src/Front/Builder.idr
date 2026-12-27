@@ -1075,13 +1075,6 @@ export
 data FinBound : (0 b : FnBuilder) -> (0 raw : UOpId) -> (0 below : Integer) -> Type where
   MkFinBound : FinBound b raw below
 
-||| Sealed proof that unsigned operand `raw` is strictly nonzero in builder state `b`.
-||| Issued ONLY inside the nonzero branch of `emitFinZeroSuccSwitch` or after a
-||| dominating `guardFinNonZero` runtime check.
-export
-data FinNonZero : (0 b : FnBuilder) -> (0 raw : UOpId) -> Type where
-  MkFinNonZero : FinNonZero b raw
-
 ||| Unwrapped unsigned scalar bundled with its exact static upper bound proof.
 public export
 record FinVal where
@@ -1091,6 +1084,31 @@ record FinVal where
   fvBound   : Integer
   fvBuilder : FnBuilder
   0 fvProof : FinBound fvBuilder fvRaw fvBound
+
+||| Builder-tied nonzero bounded unsigned scalar.
+||| Private constructor guarantees `raw`, `w`, `bound`, and `b` ALL originate
+||| from the SAME `FnBuilder` after either a dominating `guardFinNonZero` or the
+||| nonzero successor branch of `emitFinZeroSuccSwitch`.
+||| Prevents combining `FinBound` from one builder/function with a nonzero proof
+||| from another builder/function sharing a numeric `UOpId`.
+export
+data FinNonZeroVal : Type where
+  MkFinNonZeroVal : (raw : UOpId) -> (w : Width) -> (bound : Integer) ->
+                    (b : FnBuilder) ->
+                    (0 bounded : FinBound b raw bound) ->
+                    FinNonZeroVal
+
+export
+finNonZeroBuilder : FinNonZeroVal -> FnBuilder
+finNonZeroBuilder (MkFinNonZeroVal _ _ _ b _) = b
+
+export
+finNonZeroRaw : FinNonZeroVal -> UOpId
+finNonZeroRaw (MkFinNonZeroVal raw _ _ _ _) = raw
+
+export
+finNonZeroBound : FinNonZeroVal -> Integer
+finNonZeroBound (MkFinNonZeroVal _ _ bnd _ _) = bnd
 
 ||| Extract unsigned raw bits and exact upper bound (`cast b` for canonical
 ||| `TFin b`, `pow2Width w` for `TInt w Unsigned`).
@@ -1169,26 +1187,27 @@ emitFinSucc loc xU predTy dstTy b0 = do
       (b4 ** prf) <- guardFinBelow loc sumU dstBnd b3
       emitFinWrap loc sumU dstBnd b4 prf dstTy
 
-||| Unconditionally emit a dominating unsigned `!= 0` guard and issue `FinNonZero`.
+||| Unconditionally emit a dominating unsigned `!= 0` guard on `fv` in its own
+||| builder and issue a builder-tied `FinNonZeroVal`.
 export
-guardFinNonZero : Loc -> (raw : UOpId) -> (b0 : FnBuilder) ->
-                  Either FrontErr (b1 : FnBuilder ** FinNonZero b1 raw)
-guardFinNonZero loc raw b0 = do
-  TInt w Unsigned <- operandTy loc b0 raw | t => Left (badOperand loc ("expected raw Fin bits, got " ++ show t))
-  let (zU, b1) = emitConst (CBits w Unsigned 0) b0
+guardFinNonZero : Loc -> (fv : FinVal) -> Either FrontErr FinNonZeroVal
+guardFinNonZero loc fv = do
+  TInt w Unsigned <- operandTy loc fv.fvBuilder fv.fvRaw
+    | t => Left (badOperand loc ("expected raw Fin bits, got " ++ show t))
+  let (zU, b1) = emitConst (CBits w Unsigned 0) fv.fvBuilder
       (one, b2) = emitConst (CBits W8 Unsigned 1) b1
       (zero, b3) = emitConst (CBits W8 Unsigned 0) b2
-  (nz, b4) <- emitPrimAlu loc AluNe TBool [raw, zU] b3
+  (nz, b4) <- emitPrimAlu loc AluNe TBool [fv.fvRaw, zU] b3
   (flag, b5) <- emitWhere loc nz one zero b4
   (_, b6) <- emitGuardVal GuardNonZero CrashPremiseFalse loc flag [] b5
-  Right (b6 ** MkFinNonZero)
+  Right (MkFinNonZeroVal fv.fvRaw fv.fvWidth fv.fvBound b6 MkFinBound)
 
-||| Branch on `fv.fvRaw == 0`: grants `FinNonZero` ONLY inside the successor arm,
-||| never in the zero arm.
+||| Branch on `fv.fvRaw == 0`: grants a builder-tied `FinNonZeroVal` ONLY inside
+||| the successor arm (never in the zero arm), reusing the exact same test.
 export
 emitFinZeroSuccSwitch : Monad m => Loc -> (fv : FinVal) ->
   (onZero : (bZ : FnBuilder) -> m (Either FrontErr RegionEnd)) ->
-  (onSucc : (bS : FnBuilder) -> (0 nz : FinNonZero bS fv.fvRaw) -> m (Either FrontErr RegionEnd)) ->
+  (onSucc : (nz : FinNonZeroVal) -> m (Either FrontErr RegionEnd)) ->
   m (Either FrontErr RegionEnd)
 emitFinZeroSuccSwitch loc fv onZero onSucc =
   let (zU, b1) = emitConst (CBits fv.fvWidth Unsigned 0) fv.fvBuilder
@@ -1200,28 +1219,33 @@ emitFinZeroSuccSwitch loc fv onZero onSucc =
       case finishSubRegion zeroEnd of
         Left err => pure (Left (ErrInternal (builderFnName (snd zeroEnd)) (Misbuilt (show err))))
         Right (zRgn, b3) => do
-          Right succEnd <- onSucc (enterArm b3) MkFinNonZero
+          let nz = MkFinNonZeroVal fv.fvRaw fv.fvWidth fv.fvBound (enterArm b3) MkFinBound
+          Right succEnd <- onSucc nz
             | Left err => pure (Left err)
           case finishSubRegion succEnd of
             Left err => pure (Left (ErrInternal (builderFnName (snd succEnd)) (Misbuilt (show err))))
             Right (sRgn, b4) => pure (Right (BranchOn isZ [(1, zRgn)] sRgn, b4))
 
-||| Construct the predecessor in a proved non-zero `FS` branch, returning `CUnit`
-||| when `predTy = TUnit`. Requires BOTH `FinBound` AND an unforgeable `FinNonZero`
-||| proof, rejecting raw `0` and bounds `<= 1` (preventing unsigned underflow wrap).
+||| Sole predecessor constructor for a proved nonzero `Fin` scalar.
+||| Takes a single builder-tied `FinNonZeroVal` (no separate `FinBound` / `raw` / `FnBuilder`
+||| arguments to mix across functions), returning `CUnit` when `predTy = TUnit`
+||| and rejecting bounds `<= 1`.
 export
-emitFinPredNonZero : Loc -> (raw : UOpId) -> (w : Width) -> (srcBnd : Integer) ->
-                     {0 bPrev : FnBuilder} -> (0 prf : FinBound bPrev raw srcBnd) ->
-                     (b0 : FnBuilder) -> (0 nz : FinNonZero b0 raw) ->
-                     (predTy : Ty) -> Either FrontErr (UOpId, FnBuilder)
-emitFinPredNonZero _ _ _ _ _ b0 _ TUnit = Right (emitConst CUnit b0)
-emitFinPredNonZero loc raw w srcBnd _ b0 _ predTy =
+emitFinPred : Loc -> FinNonZeroVal -> (predTy : Ty) -> Either FrontErr (UOpId, FnBuilder)
+emitFinPred _ (MkFinNonZeroVal _ _ _ b0 _) TUnit = Right (emitConst CUnit b0)
+emitFinPred loc (MkFinNonZeroVal raw w srcBnd b0 _) predTy =
   if srcBnd <= 1
     then Left (badOperand loc ("Fin predecessor requires bound > 1, got " ++ show srcBnd))
     else do
       let (oneU, b1) = emitConst (CBits w Unsigned 1) b0
       (subU, b2) <- emitPrimAlu loc AluSub (TInt w Unsigned) [raw, oneU] b1
       emitFinWrap loc subU (srcBnd - 1) b2 MkFinBound predTy
+
+||| Private arm-entry predecessor step for `EntryFinSucc`, keeping `raw`, `w`,
+||| `bound`, and `bArm` strictly tied to one `FnBuilder`.
+finSuccPredInArm : Loc -> FinVal -> FnBuilder -> Ty -> Either FrontErr (UOpId, FnBuilder)
+finSuccPredInArm loc fv bArm predTy =
+  emitFinPred loc (MkFinNonZeroVal fv.fvRaw fv.fvWidth fv.fvBound bArm MkFinBound) predTy
 
 checkCell : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr ()
 checkCell loc ci cell b = do
@@ -3260,9 +3284,66 @@ export
 registryNextSum : SumRegistry w -> Nat
 registryNextSum = (.srNext)
 
+||| A union keeps the actual arms that carry numbers, including child
+||| unions. Their tags were assigned when this layout was made.
+public export
+data SumOrigin = Nominal (List ClosedTerm) | Union (List CtorInfo) | Functions ClosedTerm
+
+||| Read-only sum metadata projected strictly from `SumRegistry`.
+||| Constructor `MkSumInfo` is private to `Front.Builder`.
+export
+record SumInfo where
+  constructor MkSumInfo
+  sumId   : Nat
+  tyName  : Name
+  ctors   : List CtorInfo
+  origin  : SumOrigin
+
+export
+(.isUnion) : SumInfo -> Bool
+info.isUnion = case info.origin of Union _ => True; Nominal _ => False; Functions _ => False
+
+export
+numbers : SumInfo -> List CtorInfo
+numbers (MkSumInfo _ _ _ (Union arms)) = arms
+numbers _ = []
+
+entryToSumInfo : SumRegEntry w -> SumInfo
+entryToSumInfo (MkSumRegEntry sid nm []    (NominalPending tyArgs))  = MkSumInfo sid nm []    (Nominal tyArgs)
+entryToSumInfo (MkSumRegEntry sid nm ctors (NominalSealed tyArgs _)) = MkSumInfo sid nm ctors (Nominal tyArgs)
+entryToSumInfo (MkSumRegEntry sid nm ctors (UnionSealed arms))       = MkSumInfo sid nm ctors (Union arms)
+entryToSumInfo (MkSumRegEntry sid nm ctors (PolyOpen sigKey))        = MkSumInfo sid nm ctors (Functions sigKey)
+
+export
+lookupSumInfoReg : Nat -> SumRegistry w -> Maybe SumInfo
+lookupSumInfoReg sid reg = entryToSumInfo <$> IntMap.lookup (cast sid) reg.srEntries
+
+export
+sumInfosMap : SumRegistry w -> IntMap SumInfo
+sumInfosMap reg = IntMap.fromList (map (\(k, e) => (k, entryToSumInfo e)) (IntMap.toList reg.srEntries))
+
 export
 lookupSumCtors : Nat -> SumRegistry w -> Maybe (List CtorInfo)
 lookupSumCtors sid reg = (.entryCtors) <$> IntMap.lookup (cast sid) reg.srEntries
+
+export
+requireCtorReg : Loc -> SumRegistry w -> Nat -> Nat -> Either FrontErr CtorInfo
+requireCtorReg loc reg sid cid =
+  case lookupSumCtors sid reg >>= Data.List.find (\ci => ci.ctorId == cid) of
+    Just ci => Right ci
+    Nothing => Left (refuseAt RefType loc ("missing constructor " ++ show cid ++ " of sum#" ++ show sid)
+                       "check the generated constructor layout")
+
+export
+lookupNominalSid : SumRegistry w -> Name -> List ClosedTerm -> Maybe Nat
+lookupNominalSid reg tyName keyArgs = SortedMap.lookup (tyName, map termKey keyArgs) reg.srNominal
+
+public export
+isPendingAt : SumRegistry w -> Nat -> Name -> List ClosedTerm -> Bool
+isPendingAt reg sid tyName keyArgs = case IntMap.lookup (cast sid) reg.srEntries of
+  Just (MkSumRegEntry esid nm _ (NominalPending pArgs)) =>
+    esid == sid && nm == tyName && map termKey pArgs == map termKey keyArgs
+  _ => False
 
 export
 lookupSumLayout : (sid : Nat) -> SumRegistry w -> Maybe (SumLayoutEntry w sid)
@@ -3476,6 +3557,8 @@ buildEvCtors sid nextTag (dc :: dcs) (CtorEvImpossible car _ _ _ _ :: rest) =
 ||| Finalize a reserved nominal sum by verifying every constructor against
 ||| `CtorEvidence`, deriving sequential tags `0, 1, ...` and `erasedPos`
 ||| inside `Builder`, and sealing the ONE `SumLayout` into `SumRegistry w`.
+||| Requires `isPendingAt reg sid tyName keyArgs = True`, rejecting stale,
+||| double, cross-registry, or cross-kind finalizations.
 export
 finalizeNominalSum : {0 w : CheckedWorld} -> {0 sid : Nat} -> {0 gd : GlobalDef} ->
                      {0 decl : Declaration w gd} -> {0 keyArgs : List ClosedTerm} ->
@@ -3483,10 +3566,11 @@ finalizeNominalSum : {0 w : CheckedWorld} -> {0 sid : Nat} -> {0 gd : GlobalDef}
                      (reg : SumRegistry w) ->
                      (pend : PendingNominalSum w sid decl keyArgs dcons) ->
                      (tyName : Name) -> (0 sameTyName : declarationName decl = tyName) ->
+                     (0 stillPending : isPendingAt reg sid tyName keyArgs = True) ->
                      (dconList : List Name) -> (0 sameDcons : dconList = dcons) ->
                      (specs : All (CtorEvidence w reg keyArgs) dcons) ->
                      (SumRegistry w, (ctors : List CtorInfo ** SumLayout w sid tyName keyArgs ctors))
-finalizeNominalSum reg (MkPendingNominal pid pArgs) tyName _ dconList sameDcons specs =
+finalizeNominalSum reg (MkPendingNominal pid pArgs) tyName _ _ dconList sameDcons specs =
   let cInfos = buildEvCtors pid 0 dconList (rewrite sameDcons in specs)
       entry = MkSumRegEntry pid tyName cInfos (NominalSealed pArgs MkSumLayout)
       reg' = MkSumRegistry reg.srNext reg.srNominal reg.srUnion reg.srPoly
@@ -3813,8 +3897,8 @@ data ConArmEntry : ScrutKind -> Name -> Integer -> List Bool -> List (UOpId, Ty)
   EntryFinSucc     : {0 fv : FinVal} -> {0 predTy : Ty} -> {0 cn : Name} -> {0 loc : Loc} ->
                      {0 predU : UOpId} -> {0 b0, ba1 : FnBuilder} ->
                      (0 isS : classifyDataCon cn = Just DCFS) ->
-                     (0 nz : FinNonZero (enterArm b0) fv.fvRaw) ->
-                     (0 pred : emitFinPredNonZero loc fv.fvRaw fv.fvWidth fv.fvBound fv.fvProof (enterArm b0) nz predTy = Right (predU, ba1)) ->
+                     (0 sameFn : builderFnId b0 = builderFnId fv.fvBuilder) ->
+                     (0 pred : finSuccPredInArm loc fv (enterArm b0) predTy = Right (predU, ba1)) ->
                      ConArmEntry (SKFin fv predTy) cn 0 [True, False] [(predU, predTy)] b0 ba1
 
 ||| Explicit scrutinee-tied proof that an alternative is genuinely unreachable.

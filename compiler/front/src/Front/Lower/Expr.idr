@@ -113,17 +113,16 @@ mutual
     case find (\m => m.pmCtor.fieldTys == capTys && m.pmCapKey == capKey) mems of
       Just m  => pure (emitCon (fcToLoc fc) m.pmCtor (map fst capVals) b0)
       Nothing => do
-        Just si <- pure (lookup (cast sid) st.sumInfos)
+        Just si <- pure (lookupSumInfoReg sid st.sumReg)
           | Nothing => failE (refuse RefType fc ("missing closure layout for sum#" ++ show sid)
                                  "register the polymorphic function family before capturing it")
         cn <- intern ("PolyMem_" ++ show sid ++ "_" ++ show cnt)
-        let Just (newCtor, ctors', reg') = addPolyMemberCtor st.sumReg sid (UN (Basic cn)) capTys
+        let Just (newCtor, _, reg') = addPolyMemberCtor st.sumReg sid (UN (Basic cn)) capTys
               | Nothing => failE (refuse RefType fc ("sum#" ++ show sid ++ " is not a registered polymorphic function family")
                                     "register the polymorphic function family before capturing it")
             newMem = MkPolyMember newCtor capTm capKey fc
-            sinfo' = { ctors := ctors' } si
         Right pair <- pure (emitCon (fcToLoc fc) newCtor (map fst capVals) b0) | Left err => failE err
-        put LSt ({ sumReg := reg', nextSum := registryNextSum reg' } (recordPolyMember sid newMem sinfo' st))
+        put LSt (recordPolyMember sid newMem reg' st)
         ok pair
 
   lowerLambda : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term (x :: vars) ->
@@ -134,11 +133,13 @@ mutual
       TClosure cid => bindL (requireClosHandle fc cid) buildLam
       TSum sid =>
         bindL (lookupSumInfo sid) $ \case
-          Just (MkSumInfo _ _ _ (Functions _)) => packPolyFn fc sid lenv fullTm b0
-          Just (MkSumInfo _ _ ctors (Union _)) => case mapMaybe (functionMember st) ctors of
-            [(uci, fnTy)] =>
-              bindL (lowerLambda cb fc lenv fullTm rig sc fnTy b0) $ \(lamU, b1) =>
-                pure (emitCon (fcToLoc fc) uci [lamU] b1)
+          Just si => case si.origin of
+            Functions _ => packPolyFn fc sid lenv fullTm b0
+            Union _ => case mapMaybe (functionMember st) si.ctors of
+              [(uci, fnTy)] =>
+                bindL (lowerLambda cb fc lenv fullTm rig sc fnTy b0) $ \(lamU, b1) =>
+                  pure (emitCon (fcToLoc fc) uci [lamU] b1)
+              _ => badExpTy
             _ => badExpTy
           _ => badExpTy
       TUnit => ok (emitConst CUnit b0)
@@ -154,7 +155,7 @@ mutual
       functionMember : LowerState -> CtorInfo -> Maybe (CtorInfo, Ty)
       functionMember st ci = case ci.fieldTys of
         [ty@(TClosure _)] => Just (ci, ty)
-        [ty@(TSum sid)] => case (.origin) <$> lookup (cast sid) st.sumInfos of
+        [ty@(TSum sid)] => case (.origin) <$> lookupSumInfoReg sid st.sumReg of
           Just (Union _)     => Just (ci, ty)
           Just (Functions _) => Just (ci, ty)
           _                  => Nothing
