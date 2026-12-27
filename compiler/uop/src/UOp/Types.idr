@@ -546,7 +546,7 @@ lookupFieldTy env sid cid fidx = lookupCtorFields env sid cid >>= listNth fidx
 public export
 data FirstOrderUse = RewriteData | SharedCall
 public export
-data Reachability = Undeclared (Nat -> Bool) | LocalOnly | PromisedCell | FirstOrder FirstOrderUse
+data Reachability = Undeclared (Nat -> Bool) | LocalOnly | PromisedCell | FirstOrder FirstOrderUse | ImmutableResult
 
 public export
 inspectTy : Reachability -> (Nat -> a -> Maybe a) -> Ty -> a -> Maybe a
@@ -557,14 +557,21 @@ inspectTy _ visit (TSum sid) acc = visit sid acc
 inspectTy k visit (TProd xs) acc = inspectFields k visit xs acc
 inspectTy (FirstOrder SharedCall) _ (TArray _ _) _ = Nothing
 inspectTy (FirstOrder SharedCall) _ (TLArray _ _) _ = Nothing
+inspectTy ImmutableResult _ (TArray _ _) _ = Nothing
+inspectTy ImmutableResult _ (TLArray _ _) _ = Nothing
 inspectTy k visit (TArray _ t) acc = inspectTy k visit t acc
 inspectTy PromisedCell _ (TLArray _ _) _ = Nothing
 inspectTy k visit (TLArray _ t) acc = inspectTy k visit t acc
+inspectTy PromisedCell    visit (TVec lanes t) acc = if lanes > 0 then inspectTy PromisedCell visit t acc else Nothing
+inspectTy ImmutableResult visit (TVec lanes t) acc = if lanes > 0 then inspectTy ImmutableResult visit t acc else Nothing
 inspectTy k visit (TVec _ t) acc = inspectTy k visit t acc
 inspectTy (FirstOrder _) _ TBig acc = Just acc
 inspectTy (FirstOrder _) _ TStr acc = Just acc
 inspectTy (FirstOrder _) _ t acc = if isManagedTy t then Nothing else Just acc
+inspectTy PromisedCell _ (TMemo _) _ = Nothing
 inspectTy k visit (TMemo t) acc = inspectTy k visit t acc
+inspectTy PromisedCell    _ (TFin b) acc = if isValidFinBound b then Just acc else Nothing
+inspectTy ImmutableResult _ (TFin b) acc = if isValidFinBound b then Just acc else Nothing
 inspectTy (Undeclared known) visit (TIORef t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) visit (TIOArray t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) visit (THolePtr t) acc = inspectTy (Undeclared known) visit t acc
@@ -605,6 +612,13 @@ visitSum k e (_ :: rest) sid seen =
 public export
 isSendTy : TypeEnv -> Ty -> Bool
 isSendTy e t = isJust (inspectTy LocalOnly (visitSum LocalOnly e e.sums) t [])
+
+||| Fuel-safe immutable result closure over `TypeEnv`: traverses `TProd` and
+||| `TMemo` structurally and consumes sum-table budget strictly once per newly
+||| visited `TSum`, so unrelated sums in `TypeEnv` never affect the answer.
+public export
+isImmutableResultTy : TypeEnv -> Ty -> Bool
+isImmutableResultTy e t = isJust (inspectTy ImmutableResult (visitSum ImmutableResult e e.sums) t [])
 
 ||| Dependencies on other sums for static cell promotion. A direct
 ||| promise or a linear array forbids promotion before any graph walk.

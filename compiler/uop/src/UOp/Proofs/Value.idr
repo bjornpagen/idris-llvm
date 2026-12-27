@@ -264,9 +264,12 @@ public export
    promotionDependencies (MkSumMeta 0 [[TReuseTok]] False) = Nothing,
    promotionDependencies (MkSumMeta 0 [[TClosure 0]] False) = Nothing,
    promotionDependencies (MkSumMeta 0 [[TLArray 1 (TInt W64 Signed)]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TMemo (TInt W64 Signed)]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TFin 0]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TVec 0 (TInt W32 Signed)]] False) = Nothing,
    promotionDependencies (MkSumMeta 0 [[TInt W64 Signed]] True) = Nothing,
    promotionDependencies (MkSumMeta 0 [[TInt W64 Signed, TFin 5, TStr]] False) = Just [])
-promotionRejectsMutableAndLinear = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+promotionRejectsMutableAndLinear = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
 public export
 0 memoSlotRejectsLinearAndInvalidFin :
@@ -349,8 +352,18 @@ handleInspectNone fL _ LocalOnly    _            v acc = fL v acc
 handleInspectNone _ fP PromisedCell _            v acc = fP v acc
 handleInspectNone _ _  (Undeclared _) (Left Refl)  _ _ impossible
 handleInspectNone _ _  (Undeclared _) (Right Refl) _ _ impossible
-handleInspectNone _ _  (FirstOrder _) (Left Refl)  _ _ impossible
-handleInspectNone _ _  (FirstOrder _) (Right Refl) _ _ impossible
+handleInspectNone _ _  (FirstOrder _)  (Left Refl)  _ _ impossible
+handleInspectNone _ _  (FirstOrder _)  (Right Refl) _ _ impossible
+handleInspectNone _ _  ImmutableResult (Left Refl)  _ _ impossible
+handleInspectNone _ _  ImmutableResult (Right Refl) _ _ impossible
+
+0 vecPromisedNone :
+  (lanes : Nat) -> (a : Ty) ->
+  ({0 b : Type} -> (v : Nat -> b -> Maybe b) -> (acc : b) -> inspectTy PromisedCell v a acc = Nothing) ->
+  {0 b : Type} -> (v : Nat -> b -> Maybe b) -> (acc : b) -> inspectTy PromisedCell v (TVec lanes a) acc = Nothing
+vecPromisedNone lanes a f v acc with (lanes > 0)
+  _ | True  = f v acc
+  _ | False = Refl
 
 0 bindNothing : (m : Maybe a) -> ((x : a) -> f x = Nothing) -> (m >>= f) = Nothing
 bindNothing Nothing  _ = Refl
@@ -367,7 +380,7 @@ mutual
   strictlyLinearLaws (TVec lanes a) h =
     let (mg, _, insp) = strictlyLinearLaws a h
     in (mg, vecRetainRejectsLinear lanes a h,
-        handleInspectNone {t = TVec lanes a} (insp LocalOnly (Left Refl)) (insp PromisedCell (Right Refl)))
+        handleInspectNone {t = TVec lanes a} (insp LocalOnly (Left Refl)) (vecPromisedNone lanes a (insp PromisedCell (Right Refl))))
   strictlyLinearLaws (TProd ts) h = strictlyLinearLawsProd ts h
   strictlyLinearLaws TUnit h = absurd h
   strictlyLinearLaws TBool h = absurd h
@@ -686,3 +699,84 @@ public export
 0 strictlyLinearNotShareable :
   (t : Ty) -> isStrictlyLinearTy t = True -> isShareableManagedTy t = False
 strictlyLinearNotShareable t h = rewrite h in andFalseR (isManagedTy t)
+
+public export
+0 memoDelayPhaseLaws :
+  (memoDelayPhaseOk True PhPreDefunc = False,
+   memoDelayPhaseOk True PhPostDefunc = False,
+   memoDelayPhaseOk True PhPostArrays = True,
+   allowedInPhase PhPostMemory OpMemoDelay = False,
+   (ph : Phase) -> memoDelayPhaseOk False ph = True)
+memoDelayPhaseLaws = (Refl, Refl, Refl, Refl, \_ => Refl)
+
+public export
+0 immutableResultLaws :
+  let e1   = MkTypeEnv [MkSumMeta 0 [[TBool, TBool]] False]
+      e2   = MkTypeEnv [MkSumMeta 0 [[TBool, TBool]] False, MkSumMeta 99 [[TBuilder]] False]
+      eRec = MkTypeEnv [MkSumMeta 0 [[], [TInt W64 Signed, TSum 0]] False]
+      eMut = MkTypeEnv [MkSumMeta 0 [[TSum 1]] False, MkSumMeta 1 [[TIORef TBool]] False]
+  in (isImmutableResultTy e1 (TSum 0) = True,
+      isImmutableResultTy e2 (TSum 0) = True,
+      isImmutableResultTy eRec (TSum 0) = True,
+      isImmutableResultTy e1 (TProd [TBool, TBool, TBig, TStr]) = True,
+      isImmutableResultTy e1 (TMemo (TSum 0)) = True,
+      isImmutableResultTy eMut (TSum 0) = False,
+      isImmutableResultTy e1 (TSum 42) = False,
+      isImmutableResultTy e1 (TMemo TBuffer) = False,
+      isImmutableResultTy e1 (TProd [TBool, TIORef TBool]) = False,
+      isImmutableResultTy e1 (TArray 1 (TInt W64 Signed)) = False,
+      isImmutableResultTy e1 (TLArray 1 (TInt W64 Signed)) = False,
+      isImmutableResultTy e1 (TClosure 0) = False,
+      isImmutableResultTy e1 (TFin 0) = False,
+      isImmutableResultTy e1 (TVec 0 (TInt W32 Signed)) = False)
+immutableResultLaws = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+mutual
+  0 strictlyLinearImmutableNone :
+    (t : Ty) -> isStrictlyLinearTy t = True ->
+    {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) ->
+    inspectTy ImmutableResult v t acc = Nothing
+  strictlyLinearImmutableNone TReuseTok    _ _ _ = Refl
+  strictlyLinearImmutableNone (THolePtr _) _ _ _ = Refl
+  strictlyLinearImmutableNone TBuilder     _ _ _ = Refl
+  strictlyLinearImmutableNone (TVec lanes el) h v acc with (lanes > 0)
+    _ | True  = strictlyLinearImmutableNone el h v acc
+    _ | False = Refl
+  strictlyLinearImmutableNone (TProd ts) h v acc = strictlyLinearImmutableNoneProd ts h v acc
+  strictlyLinearImmutableNone TUnit        h _ _ = absurd h
+  strictlyLinearImmutableNone TBool        h _ _ = absurd h
+  strictlyLinearImmutableNone (TInt _ _)   h _ _ = absurd h
+  strictlyLinearImmutableNone TF64         h _ _ = absurd h
+  strictlyLinearImmutableNone TChar        h _ _ = absurd h
+  strictlyLinearImmutableNone TBig         h _ _ = absurd h
+  strictlyLinearImmutableNone TStr         h _ _ = absurd h
+  strictlyLinearImmutableNone (TSum _)     h _ _ = absurd h
+  strictlyLinearImmutableNone (TArray _ _) h _ _ = absurd h
+  strictlyLinearImmutableNone (TLArray _ _) h _ _ = absurd h
+  strictlyLinearImmutableNone TBuffer      h _ _ = absurd h
+  strictlyLinearImmutableNone (TIORef _)   h _ _ = absurd h
+  strictlyLinearImmutableNone (TIOArray _) h _ _ = absurd h
+  strictlyLinearImmutableNone (TClosure _) h _ _ = absurd h
+  strictlyLinearImmutableNone (TMemo _)    h _ _ = absurd h
+  strictlyLinearImmutableNone TF32         h _ _ = absurd h
+  strictlyLinearImmutableNone TF16         h _ _ = absurd h
+  strictlyLinearImmutableNone TBF16        h _ _ = absurd h
+  strictlyLinearImmutableNone TF8E4M3      h _ _ = absurd h
+  strictlyLinearImmutableNone TF8E5M2      h _ _ = absurd h
+  strictlyLinearImmutableNone (TPacked4 _) h _ _ = absurd h
+  strictlyLinearImmutableNone (TFin _)     h _ _ = absurd h
+
+  0 strictlyLinearImmutableNoneProd :
+    (ts : List Ty) -> isStrictlyLinearTy (TProd ts) = True ->
+    {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) ->
+    inspectFields ImmutableResult v ts acc = Nothing
+  strictlyLinearImmutableNoneProd [] h _ _ = absurd h
+  strictlyLinearImmutableNoneProd (x :: xs) h v acc with (isStrictlyLinearTy x) proof lx
+    _ | True  = rewrite strictlyLinearImmutableNone x lx v acc in Refl
+    _ | False = bindNothing (inspectTy ImmutableResult v x acc) (strictlyLinearImmutableNoneProd xs h v)
+
+public export
+0 strictlyLinearNotImmutable :
+  (env : TypeEnv) -> (t : Ty) -> isStrictlyLinearTy t = True -> isImmutableResultTy env t = False
+strictlyLinearNotImmutable env t h =
+  rewrite strictlyLinearImmutableNone t h (visitSum ImmutableResult env env.sums) Prelude.Nil in Refl

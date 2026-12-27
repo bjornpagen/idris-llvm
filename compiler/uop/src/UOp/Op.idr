@@ -2352,6 +2352,13 @@ allocMinPhase : AllocKind -> Phase
 allocMinPhase AllocCaf = PhPostArrays
 allocMinPhase _        = PhPreDefunc
 
+||| Static CAF suspensions (`True`) require `PhPostArrays` (`allocMinPhase AllocCaf`),
+||| matching `Arena.checkNodePhase` (`b10b18a3`).
+public export
+memoDelayPhaseOk : Bool -> Phase -> Bool
+memoDelayPhaseOk True  ph = isJust (decidePhaseLe (allocMinPhase AllocCaf) ph)
+memoDelayPhaseOk False _  = True
+
 -- Unified zero-wildcard OpSpec: role, memory class, phase window, intrinsic effect upper bound
 
 public export

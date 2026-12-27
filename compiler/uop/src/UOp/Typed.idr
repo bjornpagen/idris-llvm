@@ -543,6 +543,7 @@ data Region : (0 tenv : TypeEnv) ->
   SMemoDelay : {auto 0 ok : allowedInPhase ph OpMemoDelay = True} ->
                (resTy : Ty) -> (isStaticCaf : Bool) -> (capTys : List Ty) ->
                {auto 0 closed : memoCapturesOk isStaticCaf capTys = True} ->
+               {auto 0 cafPh : memoDelayPhaseOk isStaticCaf ph = True} ->
                {auto 0 slotOk : slotElementOk RetainSlot resTy = True} ->
                AllVars ctx capTys ->
                Region tenv sigs cenv ph [] [] capTys [] resTy ->
