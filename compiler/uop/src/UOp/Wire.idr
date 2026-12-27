@@ -88,10 +88,6 @@ data TagKind
   | TagSync
 
 public export
-Eq TagKind where
-  a == b = show a == show b
-
-public export
 Show TagKind where
   show TagBool       = "bool"
   show TagMaybe      = "maybe"
@@ -122,6 +118,41 @@ Show TagKind where
   show TagOp         = "op"
   show TagOwnership  = "ownership"
   show TagRgnKind    = "rgn_kind"
+
+tagKindCode : TagKind -> Bits8
+tagKindCode TagBool       = 0
+tagKindCode TagMaybe      = 1
+tagKindCode TagTy         = 2
+tagKindCode TagWidth      = 3
+tagKindCode TagSigned     = 4
+tagKindCode TagPacked4    = 5
+tagKindCode TagConst      = 6
+tagKindCode TagHoleKind   = 7
+tagKindCode TagFormation  = 8
+tagKindCode TagReusePlan  = 9
+tagKindCode TagResetMode  = 10
+tagKindCode TagExtTarget  = 11
+tagKindCode TagBuiltinSym = 12
+tagKindCode TagCast       = 13
+tagKindCode TagGuard      = 14
+tagKindCode TagCrash      = 15
+tagKindCode TagAxis       = 16
+tagKindCode TagAcOp       = 17
+tagKindCode TagFpContract = 18
+tagKindCode TagAlloc      = 19
+tagKindCode TagDrop       = 20
+tagKindCode TagFrame      = 21
+tagKindCode TagMemScope   = 22
+tagKindCode TagSync       = 23
+tagKindCode TagCacheHint  = 24
+tagKindCode TagShuffle    = 25
+tagKindCode TagOp         = 26
+tagKindCode TagOwnership  = 27
+tagKindCode TagRgnKind    = 28
+
+public export
+Eq TagKind where
+  a == b = tagKindCode a == tagKindCode b
 
 ||| Closed binary wire decoding error sum.
 public export
@@ -315,7 +346,7 @@ readAs enc guess bs =
   Right (x, rest)
 
 export
-0 readAsLaw : (enc : a -> List Bits8) -> (x : a) -> (rest : List Bits8) ->
+0 readAsLaw : {0 other : WireError} -> (enc : a -> List Bits8) -> (x : a) -> (rest : List Bits8) ->
               guess = Right (x, other) -> readAs enc guess (enc x ++ rest) = Right (x, rest)
 readAsLaw enc x rest Refl = rewrite readWirePrefixLaw other (enc x) rest in Refl
 
@@ -643,14 +674,16 @@ public export
 tyTagFromCodeCanon = decodeCodeTableCanon tyTagCode allTyTags
 
 public export
-0 packed4FromCodeCanon : (b : Bits8) -> (k : Packed4Kind) -> packed4FromCode b = Just k -> packed4Code k = b
-packed4FromCodeCanon 0 P4E2M1 Refl = Refl
-packed4FromCodeCanon 1 P4S4   Refl = Refl
-packed4FromCodeCanon 2 P4U4   Refl = Refl
-packed4FromCodeCanon 0 _ prf = absurd prf
-packed4FromCodeCanon 1 _ prf = absurd prf
-packed4FromCodeCanon 2 _ prf = absurd prf
-packed4FromCodeCanon _ _ prf = absurd prf
+allPacked4 : List Packed4Kind
+allPacked4 = [P4E2M1, P4S4, P4U4]
+
+public export
+packed4Decode : Bits8 -> Maybe Packed4Kind
+packed4Decode = decodeCodeTable packed4Code allPacked4
+
+public export
+0 packed4FromCodeCanon : (b : Bits8) -> (k : Packed4Kind) -> packed4Decode b = Just k -> packed4Code k = b
+packed4FromCodeCanon = decodeCodeTableCanon packed4Code allPacked4
 
 public export
 ownershipDecode : Bits8 -> Maybe OwnershipMode
@@ -724,7 +757,7 @@ decodeTyAcc (tag :: rest) (Access rec) =
     Just TyTInt =>
       bindE (decodeTagBound TagWidth widthFromCode rest) $ \(w, Element r1 q1) =>
       bindE (decodeTagBound TagSigned signedFromCode r1) $ \(s, Element r2 q2) =>
-      Right (TInt w s, Element r2 (transitive q2 (lteSuccRight q1)))
+      Right (TInt w s, Element r2 (transitive q2 (lteSuccRight (lteSuccLeft q1))))
     Just TyTF64     => Right (TF64, Element rest (LTESucc reflexive))
     Just TyTChar    => Right (TChar, Element rest (LTESucc reflexive))
     Just TyTBig     => Right (TBig, Element rest (LTESucc reflexive))
@@ -768,7 +801,7 @@ decodeTyAcc (tag :: rest) (Access rec) =
     Just TyTF8E4M3   => Right (TF8E4M3, Element rest (LTESucc reflexive))
     Just TyTF8E5M2   => Right (TF8E5M2, Element rest (LTESucc reflexive))
     Just TyTPacked4 =>
-      bindE (decodeTagBound TagPacked4 packed4FromCode rest) $ \(k, Element r1 q1) =>
+      bindE (decodeTagBound TagPacked4 packed4Decode rest) $ \(k, Element r1 q1) =>
       Right (TPacked4 k, Element r1 (lteSuccRight q1))
     Just TyTVec =>
       bindE (decodeNatBound rest) $ \(n, Element r1 q) =>

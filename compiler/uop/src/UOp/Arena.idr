@@ -2285,17 +2285,17 @@ buildSigs : Bound Functions -> List FnSig -> Either VerifyError Callees
 buildSigs end sigs =
   unrestricted (LArray.withArray [<end.size] Nothing (fill end sigs))
   where
-    fill : (end : Bound Functions) -> List FnSig -> (1 arr : LArray [<end.size] (Maybe FnSig)) ->
+    fill : (lim : Bound Functions) -> List FnSig -> (1 arr : LArray [<lim.size] (Maybe FnSig)) ->
            !* (Either VerifyError Callees)
-    fill end [] arr = case LArray.freeze arr of
-      MkBang slots => MkBang (Right (MkCallees (MkFnFacts Nothing end slots)))
-    fill end (sig :: rest) arr = case checkIndex end.size sig.fnId.ordinal of
+    fill lim [] arr = case LArray.freeze arr of
+      MkBang slots => MkBang (Right (MkCallees (MkFnFacts Nothing lim slots)))
+    fill lim (sig :: rest) arr = case checkIndex lim.size sig.fnId.ordinal of
       Nothing => reject (ErrUnissuedFunction sig.fnId) arr
       Just i => case LArray.exchange arr [<i] (Just sig) of
-        Nothing # next => fill end rest next
+        Nothing # next => fill lim rest next
         Just _ # next => reject (ErrDuplicateFunction sig.fnId) next
       where
-        reject : VerifyError -> (1 xs : LArray [<end.size] (Maybe FnSig)) ->
+        reject : VerifyError -> (1 xs : LArray [<lim.size] (Maybe FnSig)) ->
                  !* (Either VerifyError Callees)
         reject err xs = case LArray.freeze xs of
           MkBang _ => MkBang (Left err)
