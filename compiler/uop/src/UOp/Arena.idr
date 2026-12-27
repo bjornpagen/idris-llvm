@@ -2463,11 +2463,11 @@ propagateBad : (budget : Nat) -> (good : SumTree Bool) -> (q : List Nat) -> (rev
 propagateBad _ good [] _ _ = good
 propagateBad Z good (_ :: q) _ ok = void (emptyQueueBudget (countTrue good) (length q) ok)
 propagateBad (S k) good (u :: q) rev ok =
-  let bq = enqueueBad good q (fromMaybe [] (stLookup u rev))
-  in propagateBad k (fst bq) (snd bq) rev
+  let revU = fromMaybe [] (stLookup u rev)
+  in propagateBad k (fst (enqueueBad good q revU)) (snd (enqueueBad good q revU)) rev
        (fromLteSucc (replace {p = \n => LTE n (S k)}
          (trans (sym (plusSuccRightSucc (countTrue good) (length q)))
-                (cong S (sym (enqueueBadMeasure good q (fromMaybe [] (stLookup u rev)))))) ok))
+                (cong S (sym (enqueueBadMeasure good q revU)))) ok))
 
 ||| Compute the exact greatest fixed point of A4's `inspectCtors ImmutableResult`
 ||| via reverse-edge BFS over unique sorted sum IDs (dense or sparse).
@@ -2479,13 +2479,11 @@ computeImmutableSumTree ss =
        Left err => Left err
        Right () =>
          let base = fromSorted sorted
-             initGood = stMap (\_ => True) base
-             initRev  = stMap (\_ => the (List Nat) []) base
-             st0 = initImmutable base sorted (MkImmWork initGood [] initRev)
+             st0 = initImmutable base sorted (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base))
          in Right (propagateBad (stSize base) st0.good st0.queue st0.rev
                     (replace {p = \n => LTE n (stSize base)}
-                      (sym (trans (initImmutableMeasure base sorted (MkImmWork initGood [] initRev))
-                                  (trans (plusZeroRightNeutral (countTrue initGood)) (countTrueAllTrue base))))
+                      (sym (trans (initImmutableMeasure base sorted (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base)))
+                                  (trans (plusZeroRightNeutral (countTrue (stMap (\_ => True) base))) (countTrueAllTrue base))))
                       (lteReflNat (stSize base))))
 
 public export
