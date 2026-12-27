@@ -36,8 +36,7 @@ checkAs : {vars : _} ->
           Core (Term vars, Glued vars)
 checkAs rig elabinfo nest env fc nameFC side n_in pat topexp
     = do let InLHS _ = elabMode elabinfo
-             | _ => do log "elab.as" 2 $ "Bad @-pattern " ++ show pat
-                       throw (GenericMsg fc "@-patterns only allowed in pattern clauses")
+             | _ => throw (GenericMsg fc "@-patterns only allowed in pattern clauses")
          est <- get EST
          let n = PV n_in (defining est)
          noteLHSPatVar (elabMode elabinfo) n_in

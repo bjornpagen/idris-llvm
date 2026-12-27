@@ -9,7 +9,6 @@ import TTImp.TTImp
 import TTImp.Elab.App
 
 import Idris.Syntax
-import Idris.Resugar
 
 %default covering
 
@@ -214,8 +213,7 @@ mutual
       go (Implicit fc _) _ _ _ = nextVar fc
       go (IBindVar fc _) _ _ _ = nextVar fc
       go tm _ _ _
-        = do tm' <- pterm tm
-             throw $ GenericMsg (getFC tm) "Unsupported term in impossible clause: \{show tm'}"
+        = throw $ GenericMsg (getFC tm) "Unsupported term in impossible clause: \{rawImpKey tm}"
 
 -- Given an LHS that is declared 'impossible', build a term to match from,
 -- so that when we build the case tree for checking coverage, we take into

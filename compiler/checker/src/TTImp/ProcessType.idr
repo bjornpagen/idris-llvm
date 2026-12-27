@@ -142,7 +142,6 @@ declareType locals eopts fc tfc rig vis opts n idx env ty
          -- level check so don't set the flag.
          unless (InCase `elem` eopts) $ setLinearCheck idx True
 
-         log "declare.type" 2 $ "Setting options for " ++ show n ++ ": " ++ show opts
          let name = Resolved idx
          traverse_ (processFnOpt fc (isNothing (outerOf n)) name) opts
          -- A function the evaluator computes on the counts of closed
@@ -184,7 +183,6 @@ processType {vars} eopts nest env fc rig vis opts ty_raw
     = do n <- inCurrentNS ty_raw.tyName.val
 
          log "declare.type" 1 $ "Processing " ++ show n
-         log "declare.type" 5 $ unwords ["Checking type decl:", show rig, show n, ":", show ty_raw]
          idx <- undefinedEntry fc n
 
          u <- uniVar fc

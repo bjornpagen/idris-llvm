@@ -50,11 +50,6 @@ readLiteralAt : ElabMode -> Term vs -> Core (Term vs) -> Core (Term vs)
 readLiteralAt InType _ read = read
 readLiteralAt _ tm _ = pure tm
 
-export total
-0 preservesApplication : (tm : Term vs) -> (read : Core (Term vs)) ->
-                         readLiteralAt InExpr tm read = pure tm
-preservesApplication _ _ = Refl
-
 export
 isLHS : ElabMode -> Maybe RigCount
 isLHS (InLHS w) = Just w

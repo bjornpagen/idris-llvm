@@ -924,3 +924,52 @@ getFn (IAutoApp _ f _) = getFn f
 getFn (IAs _ _ _ _ f) = getFn f
 getFn (IMustUnify _ _ f) = getFn f
 getFn f = f
+
+piInfoKey : (RawImp -> String) -> PiInfo RawImp -> String
+piInfoKey _ Implicit = "Implicit"
+piInfoKey _ Explicit = "Explicit"
+piInfoKey _ AutoImplicit = "AutoImplicit"
+piInfoKey go (DefImplicit t) = "(DefImplicit " ++ go t ++ ")"
+
+||| Compact canonical text key for raw terms (used only for display messages and
+||| generated implementation/constraint name stems; never term equality).
+export covering
+rawImpKey : RawImp -> String
+rawImpKey (IVar _ n) = show n
+rawImpKey (IPi _ c p n arg ret) = "(%pi " ++ show c ++ " " ++ piInfoKey rawImpKey p ++ " " ++ showPrec App n ++ " " ++ rawImpKey arg ++ " " ++ rawImpKey ret ++ ")"
+rawImpKey (ILam _ c p n arg sc) = "(%lam " ++ show c ++ " " ++ piInfoKey rawImpKey p ++ " " ++ showPrec App n ++ " " ++ rawImpKey arg ++ " " ++ rawImpKey sc ++ ")"
+rawImpKey (ILet _ _ c n ty val sc) = "(%let " ++ show c ++ " " ++ show n ++ " " ++ rawImpKey ty ++ " " ++ rawImpKey val ++ " " ++ rawImpKey sc ++ ")"
+rawImpKey (ICase {}) = "(%case)"
+rawImpKey (ILocal {}) = "(%local)"
+rawImpKey (ICaseLocal {}) = "(%caselocal)"
+rawImpKey (IUpdate {}) = "(%record)"
+rawImpKey (IApp _ f a) = "(" ++ rawImpKey f ++ " " ++ rawImpKey a ++ ")"
+rawImpKey (INamedApp _ f n a) = "(" ++ rawImpKey f ++ " [" ++ show n ++ " = " ++ rawImpKey a ++ "])"
+rawImpKey (IAutoApp _ f a) = "(" ++ rawImpKey f ++ " [" ++ rawImpKey a ++ "])"
+rawImpKey (IWithApp _ f a) = "(" ++ rawImpKey f ++ " | " ++ rawImpKey a ++ ")"
+rawImpKey (ISearch _) = "%search"
+rawImpKey (IAlternative _ _ alts) = "(|" ++ showSep "," (map rawImpKey alts) ++ "|)"
+rawImpKey (ITypeOrValue _ (PairOf l r)) = "(" ++ rawImpKey l ++ ", " ++ rawImpKey r ++ ")"
+rawImpKey (ITypeOrValue _ UnitOf) = "()"
+rawImpKey (ITypeOrValue _ (DPairOf _ _ n r)) = "(" ++ show n ++ " ** " ++ rawImpKey r ++ ")"
+rawImpKey (IRewrite _ rule tm) = "(%rewrite (" ++ rawImpKey rule ++ ") (" ++ rawImpKey tm ++ "))"
+rawImpKey (ICoerced _ tm) = "(%coerced " ++ rawImpKey tm ++ ")"
+rawImpKey (IBindHere _ _ sc) = "(%bindhere " ++ rawImpKey sc ++ ")"
+rawImpKey (IBindVar _ n) = "$" ++ show n
+rawImpKey (IAs _ _ _ n tm) = show n ++ "@(" ++ rawImpKey tm ++ ")"
+rawImpKey (IMustUnify _ _ tm) = ".(" ++ rawImpKey tm ++ ")"
+rawImpKey (IDelayed _ _ tm) = "(%delayed " ++ rawImpKey tm ++ ")"
+rawImpKey (IDelay _ tm) = "(%delay " ++ rawImpKey tm ++ ")"
+rawImpKey (IForce _ tm) = "(%force " ++ rawImpKey tm ++ ")"
+rawImpKey (IQuote _ tm) = "(%quote " ++ rawImpKey tm ++ ")"
+rawImpKey (IQuoteName _ n) = "(%quotename " ++ show n ++ ")"
+rawImpKey (IQuoteDecl _ _) = "(%quotedecl)"
+rawImpKey (IUnquote _ tm) = "(%unquote " ++ rawImpKey tm ++ ")"
+rawImpKey (IRunElab _ tm) = "(%runelab " ++ rawImpKey tm ++ ")"
+rawImpKey (IPrimVal _ c) = show c
+rawImpKey (IHole _ x) = "?" ++ x.text
+rawImpKey (IUnifyLog _ lvl x) = "(%logging " ++ show lvl ++ " " ++ rawImpKey x ++ ")"
+rawImpKey (IType _) = "%type"
+rawImpKey (Implicit _ True) = "_"
+rawImpKey (Implicit _ False) = "?"
+rawImpKey (IWithUnambigNames _ ns rhs) = "(%with " ++ show ns ++ " " ++ rawImpKey rhs ++ ")"

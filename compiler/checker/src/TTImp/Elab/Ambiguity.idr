@@ -150,8 +150,7 @@ expandAmbigName mode nest env orig args (IAutoApp fc f a) exp
     = expandAmbigName mode nest env orig
                       ((fc, Just Nothing, a) :: args) f exp
 expandAmbigName elabmode nest env orig args tm exp
-    = do log "elab.ambiguous" 50 $ "No ambiguity " ++ show orig
-         pure orig
+    = pure orig
 
 stripDelay : NF vars -> NF vars
 stripDelay (NDelayed fc r t) = stripDelay t

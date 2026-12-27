@@ -260,7 +260,6 @@ checkAlone n mult tm
          -- it did is taken back, whatever the answer.
          tried <- speculate [dl]
            (do ctxt <- get Ctxt
-               log "declare.def.impossible" 3 $ "Checking for impossibility: " ++ show itm
                autoimp <- isUnboundImplicits
                setUnboundImplicits True
                (_, lhstm) <- bindNames False itm
@@ -441,7 +440,6 @@ checkClause mult vis totreq n opts nest env (ImpossibleClause fc lhs)
                (_, lhs) <- bindNames False lhs_raw
                setUnboundImplicits autoimp
 
-               log "declare.def.clause.impossible" 5 $ "Checking " ++ show lhs
                logEnv "declare.def.clause.impossible" 5 "In env" env
                (lhstm, lhstyg) <-
                            elabTerm n (InLHS mult) opts nest env
@@ -462,7 +460,6 @@ checkClause {vars} mult vis totreq n opts nest env (PatClause fc lhs_in rhs)
     = do (_, (vars'  ** (sub', env', nest', lhstm', lhsty', unified))) <-
              checkClauseLHS mult n opts nest env fc lhs_in
          let rhsMode = if isErased mult then InType else InExpr
-         log "declare.def.clause" 5 $ "Checking RHS " ++ show rhs
          logEnv "declare.def.clause" 5 "In env" env'
 
          rhstm <- logTime 3 ("Check RHS " ++ show fc) $
@@ -540,7 +537,6 @@ checkClause {vars} mult vis totreq n opts nest env
                    Nothing :: map Just notreqns
 
          logTerm "declare.def.clause.with" 3 "With function type" wtype
-         log "declare.def.clause.with" 5 $ "Argument names " ++ show wargNames
 
          owner <- blockOwner n
          wname <- genWithName !(toFullNames owner)
@@ -571,7 +567,6 @@ checkClause {vars} mult vis totreq n opts nest env
 
          -- Generate new clauses by rewriting the matched arguments
          cs' <- traverse (mkClauseWith 1 wname wargNames lhs) cs
-         log "declare.def.clause.with" 3 $ "With clauses: " ++ show cs'
 
          -- Elaborate the new definition here
          nestname <- applyEnv env wname
@@ -716,7 +711,6 @@ lookupOrAddAlias : {vars : _} ->
                    Name -> List ImpClause -> Core (Maybe GlobalDef)
 lookupOrAddAlias eopts nest env fc n [cl@(PatClause _ lhs _)]
   = do defs <- get Ctxt
-       log "declare.def.alias" 20 $ "Looking at \{show cl}"
        Nothing <- lookupCtxtExact n (gamma defs)
          | Just gdef => pure (Just gdef)
        -- No prior declaration:

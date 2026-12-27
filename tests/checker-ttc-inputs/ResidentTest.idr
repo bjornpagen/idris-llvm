@@ -276,7 +276,7 @@ main = do
   traverse_ (\edit => edit same) [editA, editB]
   sharedKey <- ok (snapshotCacheKey svc vidB)
   expectErr "unknown view registerWaiter" isUnknownView (registerWaiter svc 999999 sharedKey)
-  expectErr "wrong trustScope registerWaiter" isInvalidWaiter (registerWaiter svc vidA (MkCacheKey scopeCov "Main" (buildKeyFromWordsLE 2 3 4 5)))
+  expectErr "wrong trustScope registerWaiter" isInvalidWaiter (registerWaiter svc vidA (MkCacheKey scopeCov "Main" sharedKey.buildKey))
   for_ [1..33] $ \_ => expectErr "obsolete key admitted" isInvalidWaiter (registerWaiter svc vidA oldKey)
   require (!(waiterCounts svc) == (0,0,0)) "refused requests consumed credits"
   (w1, j1) <- ok (registerWaiter svc vidA sharedKey)

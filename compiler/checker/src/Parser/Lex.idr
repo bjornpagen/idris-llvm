@@ -259,6 +259,24 @@ minusLteRight _     Z     = LTEZero
 minusLteRight Z     (S r) = reflexive
 minusLteRight (S a) (S r) = lteSuccRight (minusLteRight a r)
 
+data BCStep = BCGo BCState Int Int Int | BCOk ScanPos | BCFail
+
+stepBCBodyIO : SourceBuf -> Int -> Int -> Int -> Int -> Bits8 -> IO BCStep
+stepBCBodyIO src len cur l c b =
+  if isBCPlain b then do
+    MkScanPos nxt l' c' <- swarScanUntil4IO src cur l c 0 45 123 34 39
+    pure (if nxt >= len then BCOk (MkScanPos nxt l' c') else BCGo BCBody nxt l' c')
+  else if b == 123 then pure (BCGo BCBrace (cur + 1) l (c + 1))
+  else if b == 45  then pure (BCGo BCDash  (cur + 1) l (c + 1))
+  else if b == 39  then
+    case !(scanCharLitIO src cur l c) of
+      Just (MkScanPos nxt l' c') => pure (BCGo BCBody nxt l' c')
+      Nothing => pure (BCGo BCBody (cur + 1) l (c + 1))
+  else
+    case !(swarScanPlainStringIO src cur l c 0) of
+      Just (MkScanPos nxt l' c') => pure (BCGo BCBody nxt l' c')
+      Nothing => pure BCFail
+
 -- Clean structurally total cold-path memoized block comment parser (only runs on
 -- ambiguous `{--` / `{-}` comments that fail to close in the SWAR fast path).
 scanBCMemoGo : SourceBuf -> Int -> Buffer -> BCState -> Int -> (cur : Int) -> (l, c : Int) ->
@@ -280,21 +298,10 @@ scanBCMemoGo src len memo st depth cur l c (S r) (Access rec) =
                   scanBCMemoGo src len memo st' d' nxt l' c' (minus r a1) (rec (minus r a1) (LTESucc (minusLteRight a1 r)))
 
             runBodyByte : Bits8 -> IO (Maybe ScanPos)
-            runBodyByte b =
-              if isBCPlain b then do
-                MkScanPos nxt l' c' <- swarScanUntil4IO src cur l c 0 45 123 34 39
-                if nxt >= len then pure (Just (MkScanPos nxt l' c'))
-                  else stepTo BCBody depth nxt l' c'
-              else if b == 123 then stepTo BCBrace depth (cur + 1) l (c + 1)
-              else if b == 45  then stepTo BCDash  depth (cur + 1) l (c + 1)
-              else if b == 39  then
-                case !(scanCharLitIO src cur l c) of
-                  Just (MkScanPos nxt l' c') => stepTo BCBody depth nxt l' c'
-                  Nothing => stepTo BCBody depth (cur + 1) l (c + 1)
-              else
-                case !(swarScanPlainStringIO src cur l c 0) of
-                  Just (MkScanPos nxt l' c') => stepTo BCBody depth nxt l' c'
-                  Nothing => pure Nothing
+            runBodyByte b = case !(stepBCBodyIO src len cur l c b) of
+              BCOk sp => pure (Just sp)
+              BCFail => pure Nothing
+              BCGo st' nxt l' c' => stepTo st' depth nxt l' c'
 
         b <- byteAtIO src cur
         ans <- case st of
@@ -371,21 +378,10 @@ scanBCFast (S k) src len st depth ambig cur l c =
   else do
     b <- byteAtIO src cur
     let runBody : IO FastBCRes
-        runBody =
-          if isBCPlain b then do
-            MkScanPos nxt l' c' <- swarScanUntil4IO src cur l c 0 45 123 34 39
-            if nxt >= len then pure (FastHit (MkScanPos nxt l' c'))
-              else scanBCFast k src len BCBody depth ambig nxt l' c'
-          else if b == 123 then scanBCFast k src len BCBrace depth ambig (cur + 1) l (c + 1)
-          else if b == 45  then scanBCFast k src len BCDash depth ambig (cur + 1) l (c + 1)
-          else if b == 39  then
-            case !(scanCharLitIO src cur l c) of
-              Just (MkScanPos nxt l' c') => scanBCFast k src len BCBody depth ambig nxt l' c'
-              Nothing => scanBCFast k src len BCBody depth ambig (cur + 1) l (c + 1)
-          else
-            case !(swarScanPlainStringIO src cur l c 0) of
-              Just (MkScanPos nxt l' c') => scanBCFast k src len BCBody depth ambig nxt l' c'
-              Nothing => pure (if ambig then FastRetry else FastFail)
+        runBody = case !(stepBCBodyIO src len cur l c b) of
+          BCOk sp => pure (FastHit sp)
+          BCFail => pure (if ambig then FastRetry else FastFail)
+          BCGo st' nxt l' c' => scanBCFast k src len st' depth ambig nxt l' c'
     case st of
       BCBody => runBody
       BCBrace =>

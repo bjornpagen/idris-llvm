@@ -393,7 +393,7 @@ parameters {vars : Scope}
                           whole <- checkAppWith (App fc tm metaval) fnty expargs autoargs namedargs (case rest of { Known _ => Known True; _ => rest })
                           defs <- get Ctxt
                           aty' <- nf defs env metaty
-                          logNF "elab" 10 ("Now trying " ++ show nm ++ " " ++ show arg) env aty'
+                          logNF "elab" 10 ("Now trying " ++ show nm) env aty'
 
                           -- On the LHS, checking an argument can't resolve its own type,
                           -- it must be resolved from elsewhere. Otherwise we might match
@@ -725,7 +725,7 @@ checkApp rig elabinfo nest env fc (IVar fc' n) expargs autoargs namedargs exp
                                        exp
                     pure ("Checking application of " ++ show !(getFullName n) ++
                           " (" ++ show n ++ ")" ++
-                          " to " ++ show expargs ++ "\n\tFunction type " ++
+                          "\n\tFunction type " ++
                           (show !(toFullNames fnty)) ++ "\n\tExpected app type "
                                 ++ show exptyt))
         (tm, ty) <- checkAppWith rig elabinfo nest env fc exp ntm nty expargs autoargs namedargs Unread

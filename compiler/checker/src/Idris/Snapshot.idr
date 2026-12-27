@@ -459,15 +459,21 @@ matchOccurrence o1 o2 = case sameOccHandle (occHandle o1) (occHandle o2) of
   Yes prf => Yes (occHandleDetermines o1 o2 prf)
   No contra => No (\s => contra (sameOccEq s))
 
+lookupSlot : (w : CheckedWorld) -> (slot : Int) ->
+             Maybe (d : GlobalDef ** decl : Declaration w d ** declarationHandle decl = MkDeclHandle slot)
+lookupSlot (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) slot
+    with (IntMap.lookup slot wSlots) proof atSlot
+  _ | Nothing = Nothing
+  _ | Just entry with (SortedMap.lookup (fst entry, fst (snd entry)) wImages) proof member
+    _ | Nothing = Nothing
+    _ | Just pair = Just (slotEntryDef entry ** OwnedBy slot entry atSlot pair member ** Refl)
+
 export total
 resolveHandle : (w : CheckedWorld) -> (h : DeclHandle w) ->
                 Core (d : GlobalDef ** decl : Declaration w d ** declarationHandle decl = h)
-resolveHandle (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) (MkDeclHandle slot)
-    with (IntMap.lookup slot wSlots) proof atSlot
-  _ | Nothing = throw (InternalError ("invalid declaration handle slot " ++ show slot))
-  _ | Just entry with (SortedMap.lookup (fst entry, fst (snd entry)) wImages) proof member
-    _ | Nothing = throw (InternalError ("missing producer image for declaration slot " ++ show slot))
-    _ | Just pair = pure (slotEntryDef entry ** OwnedBy slot entry atSlot pair member ** Refl)
+resolveHandle w (MkDeclHandle slot) = case lookupSlot w slot of
+  Nothing => throw (InternalError ("invalid or missing producer for declaration handle slot " ++ show slot))
+  Just res => pure res
 
 -- Only the checker installs primitives without a file. A decoded import
 -- keeps the module of its coded slot, including private and erased imports.
@@ -476,20 +482,12 @@ export total
 resolveBinding : (w : CheckedWorld) -> Name ->
                  Core (Maybe (Either (arity : Nat ** PrimFn arity) (d : GlobalDef ** Declaration w d)))
 resolveBinding (FromRoot _ _ _ _ _ _ _ _ _ _) (Resolved _) = pure Nothing
-resolveBinding (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) name =
-  case NameMap.lookup name wPrims of
+resolveBinding w@(FromRoot _ _ _ _ _ byName prims _ _ _) name =
+  case NameMap.lookup name prims of
     Just p => pure (Just (Left p))
-    Nothing => case NameMap.lookup name wByName of
+    Nothing => case NameMap.lookup name byName of
       Nothing => pure Nothing
-      Just slot => issueSlot slot
-  where
-    issueSlot : Int -> Core (Maybe (Either (arity : Nat ** PrimFn arity)
-                                           (d : GlobalDef ** Declaration (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) d)))
-    issueSlot slot with (IntMap.lookup slot wSlots) proof atSlot
-      _ | Nothing = pure Nothing
-      _ | Just entry with (SortedMap.lookup (fst entry, fst (snd entry)) wImages) proof member
-        _ | Nothing = pure Nothing
-        _ | Just pair = pure (Just (Right (slotEntryDef entry ** OwnedBy slot entry atSlot pair member)))
+      Just slot => pure (map (\(d ** decl ** _) => Right (d ** decl)) (lookupSlot w slot))
 
 export total
 resolveDeclaration : (w : CheckedWorld) -> Name -> Core (Maybe (d : GlobalDef ** Declaration w d))
@@ -500,25 +498,18 @@ resolveDeclaration w name = do
 collectMatching : (w : CheckedWorld) ->
                   (ModuleIdent -> Found -> Bool) ->
                   List (d : GlobalDef ** Declaration w d)
-collectMatching (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) keep =
-  go (IntMap.toList wSlots) []
+collectMatching w@(FromRoot _ _ _ _ slots _ _ _ _ _) keep =
+  go (IntMap.toList slots) []
   where
     go : List (Int, SlotEntry) ->
-         List (d : GlobalDef ** Declaration (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) d) ->
-         List (d : GlobalDef ** Declaration (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) d)
+         List (d : GlobalDef ** Declaration w d) ->
+         List (d : GlobalDef ** Declaration w d)
     go [] acc = reverse acc
     go ((slot, (m, _, f, _)) :: rest) acc =
       if not (keep m f) then go rest acc
-      else push slot rest acc
-      where
-        push : Int -> List (Int, SlotEntry) ->
-               List (d : GlobalDef ** Declaration (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) d) ->
-               List (d : GlobalDef ** Declaration (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) d)
-        push s rs a with (IntMap.lookup s wSlots) proof atSlot
-          _ | Nothing = go rs a
-          _ | Just e with (SortedMap.lookup (fst e, fst (snd e)) wImages) proof member
-            _ | Nothing = go rs a
-            _ | Just pair = go rs ((slotEntryDef e ** OwnedBy s e atSlot pair member) :: a)
+      else case lookupSlot w slot of
+        Nothing => go rest acc
+        Just (d ** decl ** _) => go rest ((d ** decl) :: acc)
 
 export total
 moduleDeclarations : (w : CheckedWorld) -> ModuleIdent -> Core (List (d : GlobalDef ** Declaration w d))
@@ -685,7 +676,7 @@ reuse snap policy obs cache root m key deps path st = do
 -- every `headDepDigests` edge against `settled` and `images`.
 collectClosure : Ref Files ModuleFiles -> Ref Interned Idents ->
                  ModuleIdent -> Digest ->
-                 Core (List (ModuleIdent, Digest, Found, CheckedTTC TTCHead ModuleFile))
+                 Core (List (ModuleIdent, Digest, CheckedFile, CheckedTTC TTCHead ModuleFile))
 collectClosure files idents root rootKey = do
   ready <- get Files @{files}
   go ready [(root, rootKey)] SortedMap.empty []
@@ -693,8 +684,8 @@ collectClosure files idents root rootKey = do
     go : ModuleFiles ->
          List (ModuleIdent, Digest) ->
          SortedMap ModuleIdent Digest ->
-         List (ModuleIdent, Digest, Found, CheckedTTC TTCHead ModuleFile) ->
-         Core (List (ModuleIdent, Digest, Found, CheckedTTC TTCHead ModuleFile))
+         List (ModuleIdent, Digest, CheckedFile, CheckedTTC TTCHead ModuleFile) ->
+         Core (List (ModuleIdent, Digest, CheckedFile, CheckedTTC TTCHead ModuleFile))
     go _ [] _ acc = pure (sortBy (\a, b => contentOrder (miAsNamespace (fst a)) (miAsNamespace (fst b))) acc)
     go ready ((m, expectedKey) :: rest) seen acc =
       case SortedMap.lookup m seen of
@@ -716,7 +707,7 @@ collectClosure files idents root rootKey = do
           unless (hd.headKey == expectedKey) $
             throw (GenericMsg EmptyFC ("stale interface " ++ show m ++ ": header key mismatch"))
           go ready (hd.headDepDigests ++ rest) (SortedMap.insert m expectedKey seen)
-             ((m, expectedKey, found.foundIn, file) :: acc)
+             ((m, expectedKey, found, file) :: acc)
 
 -- A later snapshot may already have replaced the session table. Reload
 -- into the caller's context (expected by `Front.Main`) from this check's
@@ -737,8 +728,8 @@ loadRoot (Just root) opts ids settled = do
   ready <- get Files @{files}
   Just rootKey <- pure (settledKey ready root) | Nothing => throw (ModuleNotFound EmptyFC root)
   rawClosure <- collectClosure files ids root rootKey
-  let images = SortedMap.fromList (map (\(m, k, f, img) => ((m, k), (f, img))) rawClosure)
-      closure = map (\(m, k, f, _) => (m, k, f)) rawClosure
+  let images = SortedMap.fromList (map (\(m, k, cf, img) => ((m, k), (cf.foundIn, img))) rawClosure)
+      closure = map (\(m, k, cf, _) => (m, k, cf.foundIn)) rawClosure
   -- Collect immutable slots and local sources (InBuild only) in one pass per producer.
   (slots, byName, _, localSourcesRev) <-
     foldC (loadProducer files ids defs.gamma) (IntMap.empty, NameMap.empty, 0, []) rawClosure
@@ -776,16 +767,12 @@ loadRoot (Just root) opts ids settled = do
 
     loadProducer : Ref Files ModuleFiles -> Ref Interned Idents -> Context ->
                    (IntMap SlotEntry, NameMap Int, Int, List (ModuleIdent, List PragmaUse, SourceSpelling)) ->
-                   (ModuleIdent, Digest, Found, CheckedTTC TTCHead ModuleFile) ->
+                   (ModuleIdent, Digest, CheckedFile, CheckedTTC TTCHead ModuleFile) ->
                    Core (IntMap SlotEntry, NameMap Int, Int, List (ModuleIdent, List PragmaUse, SourceSpelling))
-    loadProducer files ids gam (slots, byName, nextSlot, locals) (m, k, f, img) = do
-      ready <- get Files @{files}
-      Just slot <- pure (SortedMap.lookup m ready.numbers)
-        | Nothing => throw (ModuleNotFound EmptyFC m)
-      Just found <- pure (IntMap.lookup slot.number ready.found)
-        | Nothing => throw (ModuleNotFound EmptyFC m)
+    loadProducer files ids gam (slots, byName, nextSlot, locals) (m, k, found, _) = do
       mf <- moduleFile files ids found
-      let locals' = case f of
+      let f = found.foundIn
+          locals' = case f of
                       InBuild => (m, mf.uses, mf.spelling) :: locals
                       _ => locals
           orderedDefs = sortBy (\a, b => contentOrder (fst a) (fst b)) mf.definitions

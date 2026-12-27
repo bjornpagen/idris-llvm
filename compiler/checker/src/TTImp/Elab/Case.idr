@@ -345,8 +345,6 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
 
          nested <- traverse (getNestData fc) (names nest)
          let alts' = map (updateClause casen taking nested) alts
-         log "elab.case" 2 $ "Nested: " ++ show nested
-         log "elab.case" 2 $ "Generated alts: " ++ show alts'
          logTermNF "elab.case" 2 "Case application" env appTm
 
          -- Start with empty nested names, since we've extended the rhs with
@@ -524,7 +522,6 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts exp
            -- try checking at Rig1 (meaning that we're using a linear variable
            -- so the scrutinee should be linear)
            let chrig = if isErased rig then erased else top
-           log "elab.case" 5 $ "Checking " ++ show scr ++ " at " ++ show chrig
 
            (scrtm_in, gscrty, caseRig) <- recover [dl, e]
               (do c <- runDelays {keep = pure . needsType} (const True) $ check chrig elabinfo nest env scr (Just (gnf env scrtyv))

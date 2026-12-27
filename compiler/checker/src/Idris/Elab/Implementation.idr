@@ -38,7 +38,7 @@ export
 mkImplName : {auto c : Ref Ctxt Defs} -> FC -> Name -> List RawImp -> Core Name
 mkImplName fc n ps
     = do display <- intern (show n ++ " implementation at " ++ replaceSep (show fc))
-         root <- intern ("__Impl_" ++ show n ++ "_" ++ showSep "_" (map show ps))
+         root <- intern ("__Impl_" ++ show n ++ "_" ++ showSep "_" (map rawImpKey ps))
          defs <- get Ctxt
          pure (DN display (NS (ownNS defs) (UN $ Basic root)))
 
@@ -138,11 +138,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
               | Nothing => throw (UndefinedName vfc (iconstructor cdata))
 
          logTerm "elab.implementation" 3 ("Found interface " ++ show cn) ity
-         log "elab.implementation" 3 $
-                 "\n  with params: " ++ show (params cdata)
-                 ++ "\n  specialised to: " ++ show ps
-                 ++ "\n  and methods: " ++ show (map (.nameVal) (methods cdata)) ++ "\n"
-                 ++ "\nConstructor: " ++ show (iconstructor cdata) ++ "\n"
          logTerm "elab.implementation" 3 "Constructor type: " conty
          log "elab.implementation" 5 $ "Making implementation " ++ show impName
 
@@ -163,8 +158,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
 
          let impTyDecl
              = IClaim (MkFCVal vfc $ MkIClaimData top vis opts (MkWithFCTyName EmptyFC (NoFC impName) impTy))
-
-         log "elab.implementation" 5 $ "Implementation type: " ++ show impTy
 
          -- Handle the case where it was already declared with a Nothing mbody
          when (typePass pass) $ do
@@ -206,7 +199,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                                       (map (dropNS . (.nameVal)) (methods cdata))
                                       (defaults cdata) body_in
 
-               log "elab.implementation" 5 $ "Added defaults: body is " ++ show body
                log "elab.implementation" 5 $ "Missing methods: " ++ show missing
                when (not (isNil missing)) $
                  throw (GenericMsg ifc ("Missing methods in " ++ show iname ++ ": "
@@ -242,7 +234,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                                     (map (\x => (x, IBindVar vfc x)) imps)
                let irhs = foldl (\ f, field => field f) (IVar vfc (iconstructor cdata)) fields
                let impFn = IDef vfc impName [PatClause vfc ilhs irhs]
-               log "elab.implementation" 5 $ "Implementation record: " ++ show impFn
 
                -- If it's a named implementation, add it as a global hint while
                -- elaborating the record and bodies
@@ -264,7 +255,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                upds <- traverse methNameUpdate (zip (map (.nameVal) (methods cdata)) mtops)
                body' <- traverse (updateBody upds) body
 
-               log "elab.implementation" 10 $ "Implementation body: " ++ show body'
                traverse_ (processDecl [] nest' env) body'
 
                -- The implementation covers where its methods, which have
@@ -317,7 +307,7 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
         = do display <- intern (show n)
              root <- intern (show n ++ "_" ++ show iname ++ "_" ++
                              (if named then show impName_in else "") ++
-                             showSep "_" (map show ps))
+                             showSep "_" (map rawImpKey ps))
              defs <- get Ctxt
              pure (DN display (NS (ownNS defs) (UN $ Basic root)))
 

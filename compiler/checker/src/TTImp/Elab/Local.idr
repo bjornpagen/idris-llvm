@@ -70,7 +70,6 @@ checkLocal {vars} rigc elabinfo nest env fc nestdecls_in scope expty
          let oldhints = localHints defs
 
          nestdecls <- traverse (updateName nest') nestdeclsMult
-         log "elab.def.local" 20 $ show nestdecls
 
          traverse_ (processDecl [] nest' env') nestdecls
          put DLY olddelayed

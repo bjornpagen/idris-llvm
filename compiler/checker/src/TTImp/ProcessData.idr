@@ -84,7 +84,7 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
          let fc = ty_raw.fc
          cn <- inCurrentNS cn_in.val
          let ty_raw = updateNS tn_in tn ty_raw.val
-         log "declare.data.constructor" 5 $ "Checking constructor type " ++ show cn ++ " : " ++ show ty_raw
+         log "declare.data.constructor" 5 $ "Checking constructor type " ++ show cn
          log "declare.data.constructor" 10 $ "Updated " ++ show (tn_in, tn)
 
          idx <- undefinedEntry fc cn

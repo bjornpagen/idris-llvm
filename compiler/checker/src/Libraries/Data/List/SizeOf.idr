@@ -33,8 +33,3 @@ MkSizeOf m p + MkSizeOf n q = MkSizeOf (m + n) (hasLengthAppend p q)
 export
 mkSizeOf : (xs : List a) -> SizeOf xs
 mkSizeOf xs = MkSizeOf (length xs) (hasLength xs)
-
-||| The size of two lists put together is the sum of theirs.
-export
-0 sizeAppend : (p : SizeOf xs) -> (q : SizeOf ys) -> size (p + q) = size p + size q
-sizeAppend (MkSizeOf _ _) (MkSizeOf _ _) = Refl

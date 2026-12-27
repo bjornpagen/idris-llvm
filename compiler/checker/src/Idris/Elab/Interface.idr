@@ -275,8 +275,8 @@ constraintHint : {vars, scope : _} ->
                  Env Term scope -> (Name, RawImp) ->
                  Term scope -> Core ((), Core (Term scope))
 constraintHint fc env nest vis iname cname constraints meths given (cn, con) ty
-    = do hintDisplay <- intern ("Constraint " ++ show con)
-         hintRoot <- intern ("__" ++ show iname ++ "_" ++ show con)
+    = do hintDisplay <- intern ("Constraint " ++ rawImpKey con)
+         hintRoot <- intern ("__" ++ show iname ++ "_" ++ rawImpKey con)
          hintname <- inCurrentNS (DN hintDisplay (UN (Basic hintRoot)))
          let conapp = apply (impsBind (IVar fc cname) constraints)
                             (map (const (Implicit fc True)) meths)
@@ -373,15 +373,11 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
              meths <- traverse (\ meth => getMethDecl paramNames bound
                                           (meth.count, Just meth.name.val, meth.type))
                                 meth_sigs
-             log "elab.interface" 5 $ "Method declarations: " ++ show meths
 
              consts <- traverse (getMethDecl paramNames bound . (top,)) constraints
-             log "elab.interface" 5 $ "Constraints: " ++ show consts
 
              dt <- mkIfaceData vfc def_vis bound consts iname conName params
                                   dets meths
-             log "elab.interface" 10 $ "Methods: " ++ show meths
-             log "elab.interface" 5 $ "Making interface data type " ++ show dt
              processDecls nest env [dt]
 
     -- Declare and define the functions that read an implementation's fields.
@@ -429,7 +425,6 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
              declareType vars [] vdfc vdfc sig.count (collapseDefault def_vis) [] dn idx Env.empty dty
 
              let cs' = map (changeName dn) cs
-             log "elab.interface.default" 5 $ "Default method body " ++ show cs'
 
              processDecl [] nest env (IDef vdfc dn cs')
              pure (n, cs)

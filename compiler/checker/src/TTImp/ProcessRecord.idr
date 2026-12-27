@@ -74,7 +74,7 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
 
     displayParam : ImpParameter -> String
     displayParam binder
-      = withPiInfo binder.val.info "\{showCount binder.rig}\{show binder.name.val} : \{show binder.val.boundType}"
+      = withPiInfo binder.val.info "\{showCount binder.rig}\{show binder.name.val} : \{rawImpKey binder.val.boundType}"
 
     paramTelescope : List ImpParameter -> List IField
     paramTelescope params = map jname params
@@ -219,7 +219,6 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
              let boundNames = paramNames params ++ map fname fields ++ (toList vars)
              let con = MkWithFCTyName (virtualiseFC fc) (NoFC cname)
                        !(bindTypeNames fc [] boundNames conty)
-             log "declare.record" 5 $ "Record data type " ++ show (MkImpData fc tn Nothing opts [con])
              [c] <- processDataDef [] nest env fc def_vis mbtot fc tn Nothing opts [con]
              pure c.val
 
@@ -260,7 +259,6 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
 
                    ty <- unelabNest (NoSugar False IHole) !nestDrop tyenv ty_chk
                    let ty' = substNames (toList vars) upds ty
-                   log "declare.record.field" 5 $ "Field type: " ++ show ty'
                    let rname = MN (known Krec) 0
 
                    -- Claim the projection type
@@ -273,8 +271,6 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                           let ty = MkWithFCTyName fc' (MkFCVal fc' nm) projTy
                           in IClaim (MkFCVal bfc (MkIClaimData rig isVis [Inline] ty))
 
-                   log "declare.record.projection.claim" 5 $
-                      "Projection " ++ show rfNameNS ++ ": " ++ show projTy
                    processDecl [] nest env (mkProjClaim rfNameNS)
 
                    -- Define the LHS and RHS
@@ -295,7 +291,6 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                    -- Eta-expand the field type's leading implicits on both sides
                    (lhs, rhs) <- etaExpandImplicits fc' (writtenImplicits ty') lhs rhs
 
-                   log "declare.record.projection.clause" 5 $ "Projection " ++ show lhs ++ " = " ++ show rhs
                    processDecl [] nest env
                        (IDef bfc rfNameNS [PatClause bfc lhs rhs])
 
@@ -303,15 +298,11 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                    when !isPrefixRecordProjections $ do  -- beware: `!` is NOT boolean `not`!
                      -- Claim the type.
                      -- we just reuse `projTy` defined above
-                     log "declare.record.projection.prefix" 5 $
-                       "Prefix projection " ++ show unNameNS ++ " : " ++ show projTy
                      processDecl [] nest env (mkProjClaim unNameNS)
 
                      -- Define the LHS and RHS
                      let lhs = IVar bfc unNameNS
                      let rhs = IVar bfc rfNameNS
-                     log "declare.record.projection.prefix" 5 $
-                       "Prefix projection " ++ show lhs ++ " = " ++ show rhs
                      processDecl [] nest env
                          (IDef bfc unNameNS [PatClause bfc lhs rhs])
 

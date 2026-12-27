@@ -284,11 +284,6 @@ data PatClause : (todo : List Name) -> Scoped where
 getNPs : PatClause todo vars -> NamedPats todo vars
 getNPs (MkPatClause _ lhs pid rhs) = lhs
 
-covering
-{vars : _} -> {todo : _} -> Show (PatClause todo vars) where
-  show (MkPatClause _ ps pid rhs)
-     = show ps ++ " => " ++ show rhs
-
 HasNames (PatClause todo vars) where
   full gam (MkPatClause ns nps i rhs)
      = [| MkPatClause (traverse (full gam) ns) (full gam nps) (pure i) (full gam rhs) |]
@@ -331,16 +326,6 @@ data Partitions : List01 ne (PatClause (a :: todo) vars) -> Type where
                   (vs : List01 True (PatClause (a :: todo) vars)) ->
                   Partitions ps -> Partitions (vs ++ ps)
      NoClauses : Partitions []
-
-covering
-{ps : _} -> Show (Partitions ps) where
-  show (ConClauses cs rest)
-    = unlines ("CON" :: map (("  " ++) . show) (forget cs))
-    ++ "\n, " ++ show rest
-  show (VarClauses vs rest)
-    = unlines ("VAR" :: map (("  " ++) . show) (forget vs))
-    ++ "\n, " ++ show rest
-  show NoClauses = "NONE"
 
 -- What a clause does with a column, least first: binds it without
 -- splitting (a variable, unmatchable, or an erased pattern that
@@ -1214,12 +1199,8 @@ mutual
       = do (n ** MkNVar next) <- pickNextViable fc phase fn ts (getNPs <$> clauses)
            log "compile.casetree.pick" 25 $ "Picked " ++ show n ++ " as the next split"
            let clauses' = shuffleVars next <$> clauses
-           log "compile.casetree.clauses" 25 $
-             unlines ("Using clauses:" :: map (("  " ++) . show) (forget clauses'))
            let ps = partition phase clauses'
-           log "compile.casetree.partition" 25 $ "Got Partition:\n" ++ show ps
            Just mix <- mixture fc fn phase (moveColumn next ts) ps err
-           log "compile.casetree.intermediate" 25 $ "match: new case tree " ++ show mix
            pure mix
   step {todo = []} fc fn phase ts (MkPatClause pvars [] pid (Erased _ Impossible) :: _) err
        = pure Impossible
@@ -1479,9 +1460,6 @@ patCompile fc fn phase ty (p :: ps)
          defs <- get Ctxt
          colTys <- mkColTypes defs fc ns ty
          pats <- mkPatClausesFrom 0 ns colTys (p :: ps)
-         logC "compile.casetree" 10 $ do
-           pats <- traverse toFullNames $ forget pats
-           pure $ "Pattern clauses:\n" ++ fastConcat (map (\p => "  " ++ show p ++ "\n") pats)
          i <- newRef PName (MkBuilding 0 (runs phase))
          cases <- match fc fn phase colTys pats Nothing
          pure (_ ** (cases, covers !(get PName)))
