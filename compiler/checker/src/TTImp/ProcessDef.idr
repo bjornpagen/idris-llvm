@@ -94,61 +94,52 @@ extendEnv env p nest tm ty = go env p nest tm Pre ty
         = go (Let fc c !(undotted tmval) !(undotted tmty) :: env) (Drop p) (weaken (dropName n nest)) sc (Ext prf) tysc
     go env p nest tm prf ty = pure (_ ** (p, env, nest, tm, !(undotted (compatTerm prf ty))))
 
--- Find names which are applied to a function in a Rig1/Rig0 position,
--- so that we know how they should be bound on the right hand side of the
--- pattern.
--- 'bound' counts the number of variables locally bound; these are the
--- only ones we're checking linearity of (we may be shadowing names if this
--- is a local definition, so we need to leave the earlier ones alone)
+-- Visit arguments in order, accumulating uses in reverse. Only binders
+-- introduced here count, even when a pattern shadows an outer name.
 findLinear : {vars : _} ->
              {auto c : Ref Ctxt Defs} ->
-             Bool -> Nat -> RigCount -> Term vars ->
+             Bool -> Nat -> RigCount -> Term vars -> List (Name, RigCount) ->
              Core (List (Name, RigCount))
-findLinear top bound rig (Bind fc n b sc)
-    = findLinear top (S bound) rig sc
-findLinear top bound rig (As fc _ _ p)
-    = findLinear top bound rig p
-findLinear top bound rig tm
+findLinear top bound rig (Bind _ _ _ sc) acc = findLinear top (S bound) rig sc acc
+findLinear top bound rig (As _ _ _ p) acc = findLinear top bound rig p acc
+findLinear top bound rig tm acc
     = case getFnArgs tm of
-           (Ref _ _ n, []) => pure []
-           (Ref _ nt n, args)
+           (Ref _ nt n, args@(_ :: _))
               => do defs <- get Ctxt
                     Just nty <- lookupTyExact n (gamma defs)
-                         | Nothing => pure []
-                    findLinArg (accessible nt rig) !(nf defs Env.empty nty) args
-           _ => pure []
+                         | Nothing => pure acc
+                    findLinArg (accessible nt rig) !(nf defs Env.empty nty) args acc
+           _ => pure acc
     where
       accessible : NameType -> RigCount -> RigCount
       accessible Func r = if top then r else erased
       accessible _ r = r
 
       findLinArg : {vars : _} ->
-                   RigCount -> ClosedNF -> List (Term vars) ->
+                   RigCount -> ClosedNF -> List (Term vars) -> List (Name, RigCount) ->
                    Core (List (Name, RigCount))
-      findLinArg rig ty@(NBind _ _ (Pi _ c _ _) _) (As fc u a p :: as)
+      findLinArg rig ty@(NBind _ _ (Pi _ c _ _) _) (As _ u a p :: as) acc
           = if isLinear c
                then case u of
-                         UseLeft => findLinArg rig ty (p :: as)
-                         UseRight => findLinArg rig ty (a :: as)
-               else pure $ !(findLinArg rig ty [a]) ++ !(findLinArg rig ty (p :: as))
-      findLinArg rig (NBind _ x (Pi _ c _ _) sc) (Local {name=a} fc _ idx prf :: as)
+                         UseLeft => findLinArg rig ty (p :: as) acc
+                         UseRight => findLinArg rig ty (a :: as) acc
+               else findLinArg rig ty (p :: as) !(findLinArg rig ty [a] acc)
+      findLinArg rig (NBind _ x (Pi _ c _ _) sc) (Local fc _ idx prf :: as) acc
           = do defs <- get Ctxt
-               let a = nameAt prf
-               if idx < bound
-                 then do sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x))
-                         pure $ (a, rigMult c rig) ::
-                                    !(findLinArg rig sc' as)
-                 else do sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x))
-                         findLinArg rig sc' as
-      findLinArg rig (NBind fc x (Pi _ c _ _) sc) (a :: as)
+               let acc' = if idx < bound then (nameAt prf, rigMult c rig) :: acc else acc
+               sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x))
+               findLinArg rig sc' as acc'
+      findLinArg rig (NBind fc x (Pi _ c _ _) sc) (a :: as) acc
           = do defs <- get Ctxt
-               pure $ !(findLinear False bound (c |*| rig) a) ++
-                      !(findLinArg rig !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x))) as)
-      findLinArg rig ty (a :: as)
-          = pure $ !(findLinear False bound rig a) ++ !(findLinArg rig ty as)
-      findLinArg _ _ [] = pure []
+               acc' <- findLinear False bound (c |*| rig) a acc
+               sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x))
+               findLinArg rig sc' as acc'
+      findLinArg rig ty (a :: as) acc
+          = findLinArg rig ty as !(findLinear False bound rig a acc)
+      findLinArg _ _ [] acc = pure acc
 
-setLinear : List (Name, RigCount) -> Term vars -> Term vars
+total
+setLinear : NameMap RigCount -> Term vars -> Term vars
 setLinear vs tm@(Bind fc x b sc)
     = if isPatternBinder b
          then let b' = maybe b (setMultiplicity b) (lookup x vs)
@@ -162,40 +153,22 @@ setLinear vs tm@(Bind fc x b sc)
     isPatternBinder _ = False
 setLinear vs tm = tm
 
--- Combining multiplicities on LHS:
--- Rig1 + Rig1/W not valid, since it means we have repeated use of name
--- Rig0 + RigW = RigW
--- Rig0 + Rig1 = Rig1
-combineLinear : FC -> List (Name, RigCount) ->
-                Core (List (Name, RigCount))
-combineLinear loc [] = pure []
-combineLinear loc ((n, count) :: cs)
-    = case lookupAll n cs of
-           [] => pure $ (n, count) :: !(combineLinear loc cs)
-           counts => do count' <- combineAll count counts
-                        pure $ (n, count') ::
-                               !(combineLinear loc (filter notN cs))
+-- A linear use conflicts with any other live use. Walking backwards
+-- makes the last conflict seen the first offending name in the pattern,
+-- even when its first occurrence was erased. Keep the other conflicts
+-- until their earlier occurrences have been seen too.
+combineLinear : FC -> List (Name, RigCount) -> Core (NameMap RigCount)
+combineLinear loc = go empty empty Nothing
   where
-    notN : (Name, RigCount) -> Bool
-    notN (n', _) = n /= n'
-
-    lookupAll : Name -> List (Name, RigCount) -> List RigCount
-    lookupAll n [] = []
-    lookupAll n ((n', c) :: cs)
-       = if n == n' then c :: lookupAll n cs else lookupAll n cs
-
-    combine : RigCount -> RigCount -> Core RigCount
-    combine l r = if l |+| r == top && not (isErased $ l `min` r) && (l `min` r) /= top
-                     then throw (LinearUsed loc 2 n)
-                     -- if everything is fine, return the linearity that has the
-                     -- highest bound
-                     else pure (l `max` r)
-
-    combineAll : RigCount -> List RigCount -> Core RigCount
-    combineAll c [] = pure c
-    combineAll c (c' :: cs)
-        = do newc <- combine c c'
-             combineAll newc cs
+    go : NameMap RigCount -> NameMap () -> Maybe Name ->
+         List (Name, RigCount) -> Core (NameMap RigCount)
+    go uses _ Nothing [] = pure uses
+    go _ _ (Just n) [] = throw (LinearUsed loc 2 n)
+    go uses conflicts first ((n, c) :: cs)
+        = let used = fromMaybe erased (lookup n uses) in
+          if isLinear (min c used) || isJust (lookup n conflicts)
+             then go uses (insert n () conflicts) (Just n) cs
+             else go (insert n (c |+| used) uses) conflicts first cs
 
 export -- also used by Transforms
 checkLHS : {vars : _} ->
@@ -248,9 +221,9 @@ checkLHS {vars} trans mult n opts nest env fc lhs_in
          logTerm "declare.def.lhs" 5 "Checked LHS term" lhstm
          lhsty <- fillHoles !(get Ctxt) env !(getTerm lhstyg)
          closeDots outer
-         linvars_in <- findLinear True 0 linear lhstm
+         linvars_in <- findLinear True 0 linear lhstm []
          log "declare.def.lhs" 5 $ "Linearity of names in " ++ show n ++ ": " ++
-                 show linvars_in
+                 show (reverse linvars_in)
 
          linvars <- combineLinear fc linvars_in
          let lhstm_lin = setLinear linvars lhstm
@@ -872,18 +845,20 @@ processDef opts nest env fc n_in cs_in
          pure x
 
 
+    total
     simplePat : forall vars . Term vars -> Bool
     simplePat (Local {}) = True
     simplePat (Erased {}) = True
     simplePat (As _ _ _ p) = simplePat p
     simplePat _ = False
 
-    -- Is the clause returned from 'checkClause' a catch all clause, i.e.
-    -- one where all the arguments are variables? If so, no need to do the
-    -- (potentially expensive) coverage check
+    total
+    simpleArgs : forall vars . Term vars -> Bool
+    simpleArgs (App _ f a) = simplePat a && simpleArgs f
+    simpleArgs _ = True
+
     catchAll : Clause -> Bool
-    catchAll (MkClause env lhs _ _)
-       = all simplePat (getArgs lhs)
+    catchAll (MkClause _ lhs _ _) = simpleArgs lhs
 
     -- The pattern built may match more than the clause's text, whose own
     -- refutation is not of it: it covers only where what a match tests of it

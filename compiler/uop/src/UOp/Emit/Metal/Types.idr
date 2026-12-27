@@ -31,8 +31,6 @@ data MetalFault
   | MetalReduceResult UOpId Nat
   | MetalBf16Fma UOpId
   | MetalScratchLayout UOpId Nat
-  | MetalMmaOutput Ty
-  | MetalExactStore Ty
   | MetalMmaInputs Ty Ty Ty
   | MetalBlockedTensor Nat
   | MetalMissingTile String
@@ -50,8 +48,6 @@ Show MetalFault where
   show (MetalReduceResult u n) = "Metal reduction expects one result at v" ++ show u ++ ", got " ++ show n
   show (MetalBf16Fma u) = "unsupported Metal BF16 FMA: no single-rounding overload at v" ++ show u
   show (MetalScratchLayout u n) = "PTX scratch layout in Metal at v" ++ show u ++ " with " ++ show n ++ " lanes"
-  show (MetalMmaOutput ty) = "unsupported Metal MMA output element type: " ++ show ty
-  show (MetalExactStore ty) = "Metal MMA AccExactF16 requires OutF16 output (got " ++ show ty ++ "); never silently widens to FP32"
   show (MetalMmaInputs ty a b) = "Metal MMA expects " ++ show ty ++ " inputs, got " ++ show a ++ " and " ++ show b
   show (MetalBlockedTensor n) = "blocked storage of width " ++ show n ++ " cannot form a Metal tensor"
   show (MetalMissingTile name) = "Metal kernel " ++ name ++ " has no selected MMA tile"

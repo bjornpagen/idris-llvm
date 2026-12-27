@@ -5,8 +5,9 @@ module HostMain
 
 import FuzzUOp.Native
 import FuzzUOp.Props
+import FuzzUOp.Retain
 import Test.Search
 import Test.Search.Golden
 
 main : IO ()
-main = runProperties (pureProperties ++ [nativeProperty])
+main = runProperties (pureProperties ++ [retainProperty, nativeProperty])

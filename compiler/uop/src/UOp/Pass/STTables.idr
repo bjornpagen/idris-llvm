@@ -11,6 +11,7 @@ import Data.Maybe
 import Data.Nat
 import Linear.ST
 import UOp.Arena
+import UOp.ExtSym
 import UOp.Id.Numbered
 import UOp.Types
 
@@ -165,6 +166,11 @@ lookupNatMapOr t k def = do mv <- lookupST t k; pure (fromMaybe def mv)
 export consNatMap : Key k => STMap k s (List a) -> k -> a -> ST s ()
 consNatMap t k x = modifyST t k (\cur => Just (x :: fromMaybe [] cur))
 
+-- One edge per occurrence. A single instruction can consume a value twice.
+export
+indexReaders : STMap UOpId s (List UOpId) -> UOpNode -> ST s ()
+indexReaders users n = forEachST n.src (\v => consNatMap users v n.nodeId)
+
 export valuesNatMap : STMap k s a -> ST s (List a)
 valuesNatMap (Slots t) = do rev <- foldST (\acc, _, v => v :: acc) [] t; pure (reverse rev)
 
@@ -217,6 +223,20 @@ isEmptyST (Marks b) = isEmptyST b
 
 export forEachBitST : STSet (Id space) s -> (Id space -> ST s ()) -> ST s ()
 forEachBitST (Marks b) f = forEachBitST b (\i => f (idAt i))
+
+-- An identity transfers existing ownership but never starts a reset
+-- obligation. Its parameter still has its declared mode for call lowering.
+export uniqueSumId : BlockArg -> Maybe Nat
+uniqueSumId (MkBlockArg _ (TSum sid) Unique) = Just sid
+uniqueSumId _ = Nothing
+
+export promisedSum : FnGraph -> BlockArg -> Maybe Nat
+promisedSum f = if isUniqueIdentityFn f then const Nothing else uniqueSumId
+
+export forPromisedSumsST : FnGraph -> (Nat -> ST s ()) -> ST s ()
+forPromisedSumsST f act =
+  let root = promisedSum f in
+  forEachST f.regions (\r => forEachST r.args (\a => whenJustST (root a) act))
 
 export
 argumentTableST : Bound Definitions -> List RegionNode -> ST s (STMap UOpId s BlockArg)

@@ -296,28 +296,6 @@ Show DimBound where
   show DimUnknown   = "unknown"
 
 public export
-data MmaAccumPolicy = AccExactF32 | AccExactF16 | AccWidenedF16ToF32
-
-public export
-Eq MmaAccumPolicy where
-  AccExactF32        == AccExactF32        = True
-  AccExactF16        == AccExactF16        = True
-  AccWidenedF16ToF32 == AccWidenedF16ToF32 = True
-  _                  == _                  = False
-
-public export
-Show MmaAccumPolicy where
-  show AccExactF32        = "AccExactF32"
-  show AccExactF16        = "AccExactF16"
-  show AccWidenedF16ToF32 = "AccWidenedF16ToF32"
-
-public export
-resolveMmaAccumPolicy : Ty -> FpContract -> Maybe MmaAccumPolicy
-resolveMmaAccumPolicy TF32 _ = Just AccExactF32
-resolveMmaAccumPolicy TF16 c = Just (if c.allowAccWiden then AccWidenedF16ToF32 else AccExactF16)
-resolveMmaAccumPolicy _    _ = Nothing
-
-public export
 data MmaInputRounding = InputExact | InputViaF16
 
 public export
@@ -343,6 +321,18 @@ Eq SeedLaw where
 
 public export
 data AccumLaw = AccExact Ty | AccWidenF16ToF32
+
+public export
+accumulatorType : AccumLaw -> Ty
+accumulatorType (AccExact t) = t
+accumulatorType AccWidenF16ToF32 = TF32
+
+public export
+Show AccumLaw where
+  show (AccExact TF32) = "AccExactF32"
+  show (AccExact TF16) = "AccExactF16"
+  show (AccExact t) = "AccExact " ++ show t
+  show AccWidenF16ToF32 = "AccWidenedF16ToF32"
 
 public export
 Eq AccumLaw where
@@ -505,20 +495,16 @@ seedLawOf 0x80000000 = SeedNegZero
 seedLawOf b          = SeedConstF32 b
 
 public export
-numericContractOf : ContractionDesc -> Bits32 -> NumericContract
-numericContractOf d seedBits =
-  let c   = d.fpContract
-      enc = (d.inputTy, d.inputRounding)
-      acc = if d.accTy == TF16 && c.allowAccWiden then AccWidenF16ToF32 else AccExact d.accTy
-      nar = if d.outTy == d.accTy then NarrowNone else NarrowRneTo d.outTy
-      sub = if fpContractAllowsMma c then SubnormalsUnspecified else PreserveSubnormals
-      ord = if c.allowReassoc then OrderPaddedTree else OrderStrict
-      pad = if c.allowReassoc then PadIdentity else NoPadding
-      spc = if fpContractAllowsMma c then RelaxedMmaSpecials else StrictIeee
-  in MkNumericContract (seedLawOf seedBits) enc c acc nar sub ord pad spc
-
-public export
 data MmaInputFmt = FmtF32 | FmtF16 | FmtBf16Widen | FmtBf16ViaF16 | FmtBf16Native
+
+-- The scalar after loading the operand can differ from the backing element.
+public export
+fragmentType : MmaInputFmt -> Ty
+fragmentType FmtF32 = TF32
+fragmentType FmtF16 = TF16
+fragmentType FmtBf16Widen = TF32
+fragmentType FmtBf16ViaF16 = TF16
+fragmentType FmtBf16Native = TBF16
 
 public export
 Eq MmaInputFmt where
@@ -582,7 +568,23 @@ public export
 isMmaTileKind : ContractionTileKind -> Bool
 isMmaTileKind TileScalarExact = False
 isMmaTileKind TileCpuRegBlock = False
-isMmaTileKind _               = True
+isMmaTileKind TileSimdgroupMma = True
+isMmaTileKind TileMetal4Coop = True
+isMmaTileKind TileAmpereMma = True
+isMmaTileKind TileBlackwellTcgen05 = True
+
+-- Permissions travel unchanged. Only a matrix tile actually widens a
+-- half accumulator or introduces padding and a different reduction order.
+public export
+numericContractOf : ContractionDesc -> Bits32 -> ContractionTileKind -> NumericContract
+numericContractOf d seed kind =
+  let c = d.fpContract
+      mma = isMmaTileKind kind
+      law = if mma && d.accTy == TF16 && c.allowAccWiden then AccWidenF16ToF32 else AccExact d.accTy
+      nar = if d.outTy == accumulatorType law then NarrowNone else NarrowRneTo d.outTy
+      (sub, ord, pad, spc) = if mma then (SubnormalsUnspecified, OrderPaddedTree, PadIdentity, RelaxedMmaSpecials)
+                                    else (PreserveSubnormals, OrderStrict, NoPadding, StrictIeee)
+  in MkNumericContract (seedLawOf seed) (d.inputTy, d.inputRounding) c law nar sub ord pad spc
 
 ||| Exact physical tile and launch geometry (zero modeled register estimates).
 public export

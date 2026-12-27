@@ -19,6 +19,7 @@ import UOp.Bits
 import public UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass.RewritePure
 import UOp.Typed
 import UOp.Types
 
@@ -677,6 +678,22 @@ emitCon loc ci fields b = do
   Right $ case fields of
     [] => emitConst (CAtom ci.ctorSum ci.ctorId) b
     _  => emitStmt (InstCon ci.ctorSum ci.ctorId FreshCell) (TSum ci.ctorSum) fields b
+
+-- Bind the operand order seen by projection to the real scheduled
+-- instructions. The checks refer to the state before each emission.
+0 freshPairOrder : (loc : Loc) -> (ci : CtorInfo) -> (x, y : UOpId) -> (b : FnBuilder) ->
+  (t, other : Ty) -> ci.isImpossible = False -> ci.fieldTys = [t, other] ->
+  atSite loc (checkOperands b [x,y] [t,other] (show ci.ctorName)) = Right () ->
+  let (u, mid) = emitStmt (InstCon ci.ctorSum ci.ctorId FreshCell) (TSum ci.ctorSum) [x,y] b
+      (v, out) = emitStmt (InstField ci.ctorSum ci.ctorId 0) t [u] mid
+  in checkCell loc ci u mid = Right () ->
+     (emitCon loc ci [x,y] b = Right (u, mid),
+      emitField loc ci 0 u mid = Right (v, out),
+      builderStepsRev out = v :: u :: builderStepsRev b,
+      fieldAccess (packedField (holeMask FreshCell) 0) [x,y] = FirstInput {xs = [y]} x)
+freshPairOrder loc ci x y (MkFnBuilder _ _ _ _ _ (MkOpenRegion _ _ _ _ _ _) _ _) t other live fields supplied cell =
+  (rewrite live in rewrite fields in rewrite supplied in Refl,
+   rewrite cell in rewrite fields in Refl, Refl, Refl)
 
 export
 emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

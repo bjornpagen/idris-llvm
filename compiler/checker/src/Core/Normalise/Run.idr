@@ -411,15 +411,17 @@ public export
 asserts : GlobalDef -> Bool
 asserts d = fullname d == NS builtinNS (knownUN Kassert_total)
 
-||| Whether the evaluation unfolds a definition, which it meets by name or
-||| as a hole's solution: every one, or those the program's visibility
-||| shows.
+||| A solved hole substitutes its right-hand side. It has no termination
+||| verdict of its own. Names in that solution still need their own verdict.
 public export
 unfolds : Defs -> Evaluation -> GlobalDef -> Bool
 unfolds defs opts res = case opts.unfolding of
   Unrestricted => True
   ByVisibility => visibleIn defs res
   KeepsAssertions => visibleIn defs res && not (asserts res)
+  TotalDefinitions => case res.definition of
+    PMDef (MkPMDefInfo (SolvedHole _) _) _ _ => not res.isEscapeHatch
+    _ => isTrustedTotal res && not (asserts res)
 
 ||| A closed natural of the Prelude's `Nat` held as its count, the natural
 ||| a function that makes the natural of an `Integer` makes of i, as a

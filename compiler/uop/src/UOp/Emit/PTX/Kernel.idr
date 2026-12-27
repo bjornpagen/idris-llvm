@@ -38,42 +38,29 @@ export
 
 -- 1. Boundary Target, Header, and Launch-Geometry Parsing
 
-validatePtxKernelHeader : GpuKernelSpec p -> IndexedGraph -> Either PtxFault (PtxKernelHeader p)
-validatePtxKernelHeader spec ig = do
-  let (gx, gy, gz) = launchGridRules spec.launch
-  -- kernelBindings numbers the verified root parameters in order. The
-  -- synthetic result has a distinct name outside the p0, p1, ... sequence.
-  params <- parseSlots 0 spec.params
-  output <- if ig.hasImplicitOut then do
-              ty <- parsePtxScalarTy spec.body.retTy
-              let single = (gx,gy,gz) == (AxisConst 1, AxisConst 1, AxisConst 1)
-                           && launchBlockDims spec.launch == (1, 1, 1)
-              Right (Just (MkPtxImplicitOut ty (not single)))
-            else Right Nothing
-  Right (MkPtxKernelHeader spec params output)
+validatePtxKernelHeader : GpuKernelSpec p -> Either PtxFault (PtxKernelHeader p)
+validatePtxKernelHeader spec = MkPtxKernelHeader spec <$> parseSlots (length spec.params) 0 (launchParams spec)
   where
-    parseSlots : Nat -> List KernelParam -> Either PtxFault (List PtxKernelParam)
-    parseSlots _ [] = Right []
-    parseSlots i (p :: ps) = [| (MkPtxKernelParam i p.name p.access <$> parsePtxParamTy p.ty) :: parseSlots (S i) ps |]
+    parseSlots : Nat -> Nat -> List (KernelParam, Nat) -> Either PtxFault (List PtxParamBinding)
+    parseSlots _ _ [] = Right []
+    parseSlots count i ((p, align) :: ps) = do
+      ty <- parsePtxParamTy p.ty
+      let (role, sc) = case ty of
+            PParamScalar t => (RoleScalarArg, t)
+            PParamPtr t => (if i == count then RoleImplicitOut else
+                            if isOutputParam p then RoleOutputBuffer else RoleInputBuffer, t)
+      (MkPtxParamBinding i p.name role sc align ::) <$> parseSlots count (S i) ps
 
 axisSuffix : ElementDim -> String
 axisSuffix ElementX = ".x"
 axisSuffix ElementY = ".y"
 
-maxParamAlignBytes : List PtxKernelParam -> Nat
-maxParamAlignBytes = foldl step 1
-  where
-    step : Nat -> PtxKernelParam -> Nat
-    step acc p =
-      case p.ty of
-        PParamPtr elSc => max acc (ptxScalarBytes elSc)
-        PParamScalar _ => acc
-
 planGeneralPtxLaunch : PtxKernelHeader p -> Either PtxFault (PtxLaunchPlan p)
 planGeneralPtxLaunch hdr = do
   allocs <- traverse sharedAlloc hdr.kernel.buffers
   let remMode = case hdr.kernel.launch of MapScalar => RemNone; _ => RemExtentBounds
-  Right (MkPtxLaunchPlan hdr allocs (maxParamAlignBytes hdr.params) remMode)
+      align = foldl (\a, b => if b.role == RoleScalarArg then a else max a b.alignBytes) 1 hdr.params
+  Right (MkPtxLaunchPlan hdr allocs align remMode)
   where
     sharedAlloc : SharedBuffer -> Either PtxFault PtxSharedAlloc
     sharedAlloc b = do
@@ -124,10 +111,11 @@ threadIndexP which st =
       in (ix, insn ("mad.wide.u32 " ++ ix ++ ", " ++ c ++ ", " ++ n ++ ", " ++ dt ++ ";")
               $ mov ".u32" n ("%ntid" ++ d) $ mov ".u32" c ("%ctaid" ++ d) s5)
 
-emitThread0GuardP : PtxLaunchPlan p -> String -> PtxState -> PtxState
-emitThread0GuardP plan skipL st0 =
+storeResultP : PtxLaunchPlan p -> PtxScalarTy -> String -> PtxState -> PtxState
+storeResultP plan sc reg st =
   let (gx, gy, gz) = launchGridRules plan.header.kernel.launch
       (bx, by, bz) = launchBlockDims plan.header.kernel.launch
+      store = emitStoreScalarP sc st.outBufReg reg False
       axes : List String
       axes = (if gx /= AxisConst 1 then ["%ctaid.x"] else [])
           ++ (if gy /= AxisConst 1 then ["%ctaid.y"] else [])
@@ -136,14 +124,15 @@ emitThread0GuardP plan skipL st0 =
           ++ (if by > 1 then ["%tid.y"]   else [])
           ++ (if bz > 1 then ["%tid.z"]   else [])
   in case axes of
-       [] => st0
+       [] => store st
        (a0 :: rest) =>
-         let (acc, s1) = r32 st0
+         let (skipL, st0) = freshLbl "imp_skip" st
+             (acc, s1) = r32 st0
              s2 = mov ".u32" acc a0 s1
              s3 = foldl (\s, ax =>
                           let (t, sa) = r32 s
                           in op3 "or.b32" acc acc t (mov ".u32" t ax sa)) s2 rest
-         in brUnless "eq.u32" acc "0" skipL s3
+         in label skipL (store (brUnless "eq.u32" acc "0" skipL s3))
 
 paramClass : PtxParamTy -> PtxRegClass
 paramClass (PParamPtr _) = RC_S64
@@ -368,26 +357,13 @@ mutual
     case term.instr of
       InstReturn =>
         case retTgt of
-          RetKernel plan =>
-            let hdr = plan.header
-            in case hdr.implicitOut of
-              Nothing => Right (insn "ret;" st)
-              Just imp =>
-                case term.src of
-                  [rv] => do
-                    rvTy <- ptxValueTy ig rv
-                    rvSc <- parsePtxScalarTy rvTy
-                    unless (rvSc == imp.retTy) (Left (PtxReturnType hdr.kernel.name))
-                    rvR <- lookupRegP st rv
-                    case imp.needsThread0Guard of
-                      True =>
-                        let (skipL, s1) = freshLbl "imp_skip" st
-                            s2 = emitThread0GuardP plan skipL s1
-                            s3 = emitStoreScalarP imp.retTy s2.outBufReg rvR False s2
-                        in Right (insn "ret;" (label skipL s3))
-                      False =>
-                        Right (insn "ret;" (emitStoreScalarP imp.retTy st.outBufReg rvR False st))
-                  _ => Left (PtxMissingResult hdr.kernel.name)
+          RetKernel plan => if not ig.hasImplicitOut then Right (insn "ret;" st) else do
+            [rv] <- pure term.src | _ => Left (PtxMissingResult spec.name)
+            rvTy <- ptxValueTy ig rv
+            sc <- parsePtxScalarTy rvTy
+            unless (rvTy == spec.body.retTy) (Left (PtxReturnType spec.name))
+            reg <- lookupRegP st rv
+            Right (insn "ret;" (storeResultP plan sc reg st))
           RetRangeExit stepL =>
             if rn.kind == RgnRangeBody && null rn.decls then Right st
             else Right (insn ("bra " ++ stepL ++ ";") st)
@@ -446,7 +422,7 @@ mutual
 emitPtxKernelWithPlan : (tier : PtxTier) -> GpuKernelSpec (ProfPtx tier) -> Either PtxFault (String, PtxBindingPlan)
 emitPtxKernelWithPlan tier spec = do
   let ig = indexKernel spec
-  hdr <- validatePtxKernelHeader spec ig
+  hdr <- validatePtxKernelHeader spec
   let depth   = S (S (length spec.body.regions) * 3)
       spanFn  = \ss, s => do
         sites <- mapFst PtxDevice (traverse (gpuBinding ig) ss)

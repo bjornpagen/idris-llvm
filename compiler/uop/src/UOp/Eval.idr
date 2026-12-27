@@ -33,6 +33,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass.InlineUtil
 import UOp.Pass.RewritePure
 import UOp.Typed
 import UOp.Types
@@ -574,6 +575,7 @@ releaseAll : Nat -> List Val -> Heap -> Either MachineFault Heap
 free : {k : Kind} -> Nat -> Addr k -> Contents k -> Heap -> Either MachineFault Heap
 
 releaseAll _ [] h = Right h
+releaseAll bound [v] h = release bound VDFull v h
 releaseAll bound (v :: vs) h = release bound VDFull v h >>= releaseAll bound vs
 
 free Z _ _ _ = Left FaultOutOfFuel
@@ -881,10 +883,10 @@ located a at ((n, stride) :: axes) (i :: is) =
 
 fieldOf : Nat -> Value (TSum sid) -> Heap -> Either MachineFault Field
 fieldOf idx v h = do
-  fs <- case v of
-    VPlain _ _ vs => Right (map Whole vs)
-    VCell a       => map (\(Cell _ fs, _) => fs) (contents a h)
-  maybe (Left (FaultFieldOutOfBounds idx)) Right (getAt idx fs)
+  selected <- case v of
+    VPlain _ _ vs => Right (map Whole (nthList idx vs))
+    VCell a       => map (\(Cell _ fs, _) => nthList idx fs) (contents a h)
+  maybe (Left (FaultFieldOutOfBounds idx)) Right selected
 
 frameTop : List EvalFrame -> Integer
 frameTop [] = 0
@@ -1049,6 +1051,21 @@ public export
 demandOperands : FnGraph -> List UOpId -> Scope -> Either MachineFault (List Val, Scope)
 demandOperands fg = demandMany fg (S (length fg.nodes))
 
+-- A projection forwards a value only after the constructor's operands
+-- have been established. A fault in either demand is still the first fault.
+export
+0 firstDemandFault : (fg : FnGraph) -> (x,y : UOpId) -> (env : Scope) -> (err : MachineFault) ->
+  demandOne fg (S (length fg.nodes)) x env = Left err ->
+  demandOperands fg [x,y] env = Left err
+firstDemandFault fg x y env err stops = rewrite stops in Refl
+
+export
+0 secondDemandFault : (fg : FnGraph) -> (x,y : UOpId) -> (env,mid : Scope) -> (v : Val) -> (err : MachineFault) ->
+  demandOne fg (S (length fg.nodes)) x env = Right (v,mid) ->
+  demandOne fg (S (length fg.nodes)) y mid = Left err ->
+  demandOperands fg [x,y] env = Left err
+secondDemandFault fg x y env mid v err ready stops = rewrite ready in rewrite stops in Refl
+
 ||| What a build makes of its elements: an array of its extents, or a row.
 public export
 data Shape : Ty -> Ty -> Type where
@@ -1088,6 +1105,26 @@ readField site idx t [(TSum _ ** v)] h = fieldOf idx v h >>= (\case
   Whole x   => Right x
   Open hole => peekHole hole h) >>= found t site
 readField site _ _ _ _ = Left (FaultIllTyped site)
+
+-- A fresh inline pair with a scalar result. The second field can carry
+-- an arbitrary obligation, including a suspended memo. Releasing the pair
+-- must reproduce that exact drop, including failure and heap changes.
+export
+0 projectFreshHead : (tag : CtorTag) -> (site : Site) -> (bit : Bool) -> (other : Val) -> (h : Heap) ->
+  elem tag.sumId h.uncounted = True ->
+  let x = the Val (TBool ** VBool bit)
+      args = [x,other]
+      payload = [Whole x, Whole other]
+      built = construct FreshCell tag payload h
+      boxed = the Val (TSum tag.sumId ** fst built)
+      h1 = snd built
+  in (fieldAccess (packedField (holeMask FreshCell) 0) args = FirstInput {xs = [other]} x,
+      map (\fs => (fs.values, fs.heap)) (expandConFields site (holeMask FreshCell) args h) = Right (payload,h),
+      h1 = h,
+      readField site 0 TBool [boxed] h1 = Right (VBool bit),
+      dropVal VDFull boxed h1 = dropVal VDFull other h)
+projectFreshHead tag site bit other h layout =
+  rewrite layout in (Refl, Refl, Refl, Refl, Refl)
 
 load : Site -> (t : Ty) -> List Val -> Heap -> Either MachineFault (Value t)
 load _ (TInt W64 Signed) [(_ ** VArray OfShared a)] h = extent a h

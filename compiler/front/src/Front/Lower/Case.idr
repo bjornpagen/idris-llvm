@@ -13,6 +13,7 @@ import Core.FC
 import Core.Name
 import Core.Name.Scoped
 import Core.Normalise
+import Core.Primitives.Names
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
@@ -30,6 +31,7 @@ import Front.Lower.FnSig
 import Front.Lower.Hooks
 import Front.Lower.Hooks.Strings
 import Front.Lower.Refine
+import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
@@ -37,6 +39,7 @@ import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Front.Representation.Sequence
+import Libraries.Data.IntMap
 import System.File
 import UOp.Arena
 import UOp.Bits
@@ -50,21 +53,6 @@ import UOp.Types
 cmpEqZero : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 cmpEqZero loc cmp32 b0 =
   let (z32, b1) = emitConst (CBits W32 Signed 0) b0 in emitPrimAlu loc AluEq TBool [cmp32, z32] b1
-
--- Align source arguments with the actual declaration before binding a
--- pattern. An alternative binds every argument its constructor declares.
-constructorFields : {auto c : Ref Ctxt Defs} -> Name -> Int -> Nat ->
-                    List a -> Core (Maybe (List (Bool, a)))
-constructorFields name tag ar args = do
-  defs <- get Ctxt
-  Just def <- lookupCtxtExact name defs.gamma | _ => pure Nothing
-  DCon actual size _ <- pure def.definition | _ => pure Nothing
-  pure (if tag == actual && ar == size && ar == length args then align def.type args else Nothing)
-  where
-    align : Term vs -> List a -> Maybe (List (Bool, a))
-    align _ [] = Just []
-    align (Bind _ _ (Pi _ rig _ _) sc) (x :: xs) = ((isErased rig, x) ::) <$> align sc xs
-    align _ _ = Nothing
 
 -- Closed live fields retain their source, including the unevaluated
 -- bodies of functions. Only erased fields are indices at projection.
@@ -129,76 +117,59 @@ absentLocals (LIndex _ env) = False :: absentLocals env
 absentLocals (LTerm _ _ env) = False :: absentLocals env
 absentLocals (LWitness _ env) = absentLocals env
 
-mutual
-  -- The clauses a tree can still select.
-  clausesOf : {0 vs : Scope} -> CaseTree' t vs -> List Int
-  clausesOf (STerm i _) = [i]
-  clausesOf (Case _ _ _ alts) = concatMap altClauses alts
-  clausesOf _ = []
-
-  altClauses : {0 vs : Scope} -> CaseAlt' t vs -> List Int
-  altClauses (ConCase _ _ _ sc) = clausesOf sc
-  altClauses (DelayCase _ _ sc) = clausesOf sc
-  altClauses (ConstCase _ sc) = clausesOf sc
-  altClauses (DefaultCase sc) = clausesOf sc
-
--- Every alternative beside the clauses that only its siblings select.
-beside : List Int -> List (CaseAlt' t vs) -> List (List Int, CaseAlt' t vs)
-beside others alts = go [] alts
+-- A leaf can see a sibling's clause only if that clause occurs in both
+-- alternatives. Repeated leaves of the same alternative have one owner.
+sharedClauses : IntMap () -> List (CaseAlt' t vs) -> IntMap ()
+sharedClauses outer = go 0 (IntMap.empty, outer)
   where
-    go : List Int -> List (CaseAlt' t vs) -> List (List Int, CaseAlt' t vs)
-    go _ [] = []
-    go before (a :: rest) =
-      (others ++ before ++ concatMap altClauses rest, a) :: go (before ++ altClauses a) rest
+    mark : Nat -> (IntMap Nat, IntMap ()) -> Int -> (IntMap Nat, IntMap ())
+    mark arm acc@(seen, shared) i = case IntMap.lookup i seen of
+      Nothing => (IntMap.insert i arm seen, shared)
+      Just first => if first == arm then acc else (seen, IntMap.insert i () shared)
+
+    go : Nat -> (IntMap Nat, IntMap ()) -> List (CaseAlt' t vs) -> IntMap ()
+    go _ (_, shared) [] = shared
+    go n acc (a :: rest) = go (S n) (foldl (mark n) acc (withAltTree 0 a (\_, sc => clausesIn sc))) rest
 
 mutual
   -- Does every path of runtime matches here end in a clause outside
   -- `others`? Such a clause took the enclosing erased value apart, and its
   -- patterns on runtime values all hold. The checker admits a pattern on an
   -- erased value only where those determine it, so it holds with them.
-  settles : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
-            List Int -> List Bool -> CaseTree' t vs -> Core Bool
-  settles others _ (STerm i _) = pure (not (elem i others))
-  settles others gone (Case i _ _ alts) =
-    if fromMaybe False (getAt i gone)
-      then pure (length !(settled others gone alts) == 1)
-      else do
-        True <- namesEvery alts | False => pure False
-        pure (length !(filterM (settlesAlt others gone False) alts) == length alts)
+  settles : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+            IntMap () -> List Bool -> CaseTree' t vs -> Core Bool
+  settles others _ (STerm i _) = pure (isNothing (IntMap.lookup i others))
+  settles others gone (Case i _ _ alts) = case getAt i gone of
+    Nothing => pure False
+    Just True => pure (length !(settled others gone alts) == 1)
+    Just False => if !(namesEvery alts) then allM (settlesAlt others gone False) alts else pure False
   settles _ _ _ = pure False
 
-  settled : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
-            List Int -> List Bool -> List (CaseAlt' t vs) -> Core (List (CaseAlt' t vs))
+  settled : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+            IntMap () -> List Bool -> List (CaseAlt' t vs) -> Core (List (CaseAlt' t vs))
   settled others gone [alt] = filterM (settlesAlt others gone True) [alt]
   -- A clause that took nothing apart says nothing of the value it ignored.
   settled others gone alts =
-    let named = filter (\case (_, DefaultCase _) => False; _ => True) (beside others alts)
-    in map snd <$> filterM (\(rest, alt) => settlesAlt rest gone True alt) named
+    filterM (settlesAlt (sharedClauses others alts) gone True) (filter (not . isDefault) alts)
 
-  settlesAlt : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
-               List Int -> List Bool -> Bool -> CaseAlt' t vs -> Core Bool
-  settlesAlt others gone erased (ConCase cn _ args sc) = do
-    fields <- if erased then pure (replicate (length args) True) else do
-      defs <- get Ctxt
-      Just (DCon _ ar _) <- lookupDefExact !(toFullNames cn) defs.gamma
-        | _ => pure (replicate (length args) False)
-      flags <- ctorErasedArgFlags cn ar
-      pure (maybe (replicate (length args) False) (drop (minus ar (length args))) flags)
-    settles others (fields ++ gone) sc
+  settlesAlt : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+               IntMap () -> List Bool -> Bool -> CaseAlt' t vs -> Core Bool
+  settlesAlt others gone erased (ConCase cn tag args sc) = do
+    Just fields <- pure (!(constructorMask cn tag) >>= sourceMask (length args)) | Nothing => pure False
+    settles others (map (\e => erased || e) fields ++ gone) sc
   settlesAlt others gone erased (DelayCase _ _ sc) = settles others (True :: erased :: gone) sc
   settlesAlt others gone _ (ConstCase _ sc) = settles others gone sc
   settlesAlt others gone _ (DefaultCase sc) = settles others gone sc
 
   -- A value no alternative names would reach no clause at all.
-  namesEvery : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
+  namesEvery : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                List (CaseAlt' t vs) -> Core Bool
   namesEvery alts = if any (\case DefaultCase _ => True; DelayCase _ _ _ => True; _ => False) alts then pure True else do
     let ConCase cn _ _ _ :: _ = alts | _ => pure False
-    defs <- get Ctxt
-    Just d <- lookupCtxtExact !(toFullNames cn) defs.gamma | Nothing => pure False
-    Just tn <- dconRetTyCon d.type | Nothing => pure False
-    Just (TCon _ _ _ fl _ (Just cons) _) <- lookupDefExact tn defs.gamma | _ => pure False
-    pure (not fl.external && length cons == length alts)
+    Just (DeclaredCtor _ _ _ _ _ (Just tn)) <- constructorDecl cn | _ => pure False
+    Just (TCon _ _ _ fl _ (Just cons) _) <- lookupDefExact tn (!(get Ctxt)).gamma | _ => pure False
+    names <- traverse toFullNames (mapMaybe (\case ConCase n _ _ _ => Just n; _ => Nothing) alts)
+    pure (not fl.external && length names == length alts && sort names == sort !(traverse toFullNames cons))
 
 mutual
   -- Erasure gives us no tag or literal to dispatch on. Only a unique
@@ -232,7 +203,7 @@ mutual
       -- above this match leave only one.
       chosen : List (CaseAlt' t vars) -> Core (List (CaseAlt' t vars))
       chosen arms@(_ :: _ :: _) = do
-        [arm] <- settled [] (absentLocals lenv) arms | _ => pure arms
+        [arm] <- settled IntMap.empty (absentLocals lenv) arms | _ => pure arms
         pure [arm]
       chosen arms = pure arms
 
@@ -266,21 +237,46 @@ mutual
                     NF [] -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM RegionEnd
   lowerStaticCase _ fc _ _ _ [] _ b0 = emitUnmatchedCrash fc b0
-  lowerStaticCase cb fc leaf lenv val (alt :: rest) tgt b0 = do
-        False <- undecided val alt
-          | True => failE (refuse RefUnsupported fc "type case on a type its patterns do not decide"
-                             "match no erased, linear or implicit function type against an arrow, or pass an explicit tag")
-        case !(matchStaticAlt fc val alt) of
-          Nothing   => lowerStaticCase cb fc leaf lenv val rest tgt b0
-          Just vals => case alt of
-            DefaultCase sc    => lowerTree cb fc leaf lenv sc tgt b0
-            ConstCase _ sc    => lowerTree cb fc leaf lenv sc tgt b0
-            ConCase cn _ cs sc =>
-              bindL (bindCaseVars fc cn cs vals lenv) $ \env' =>
-                lowerTree cb fc leaf env' sc tgt b0
-            DelayCase _ _ sc  =>
-              let env' = case vals of [qTy, qArg] => LCons qTy (LCons qArg lenv); _ => LCons VErased (LCons VErased lenv)
-              in lowerTree cb fc leaf env' sc tgt b0
+  lowerStaticCase cb fc leaf env val (alt :: rest) tgt b0 = case (val, alt) of
+    (_, DefaultCase sc) => enter env sc
+    (NApp {}, _) => stuck
+    (NForce {}, _) => stuck
+    (NErased {}, _) => stuck
+    (NPrimVal _ x, ConstCase y sc) => if x == y then enter env sc else next
+    (NDelay _ _ ty arg, DelayCase _ _ sc) => do
+      dom <- quoted ty
+      body <- quoted arg
+      enter (LCons dom (LCons body env)) sc
+    (_, ConCase name tag xs sc) => do
+      con <- toFullNames name
+      let fields : List LocalVal -> Core (Either FrontErr RegionEnd)
+          fields vs = bindL (bindCaseVars fc con xs vs env) $ \inner => enter inner sc
+          named : Name -> Core (Either FrontErr RegionEnd)
+          named n = if con == n then enter (prependErased xs env) sc else next
+      case val of
+        NDCon _ n k _ args => do
+          let matches = !(toFullNames n) == con
+          if matches /= (tag == k) then stuck else if matches then traverse (quoted . snd) args >>= fields else next
+        NTCon _ n _ args => if !(toFullNames n) == con then traverse (quoted . snd) args >>= fields else next
+        NType {} => named (knownUN KType)
+        NPrimVal _ (PrT pt) => named (knownUN (primTypeKnown pt))
+        NBind _ _ (Pi _ r info _) _ => do
+          True <- pure (con == knownUN KArrow) | False => next
+          True <- pure (plainArrow r info) | False => stuck
+          Bind _ _ (Pi _ _ _ dom) cod <- quoteCleared !(get Ctxt) Env.empty val >>= toFullNames | _ => stuck
+          fields [VStatic dom, VStatic (subst (Erased fc Placeholder) cod)]
+        _ => next
+    _ => next
+    where
+      quoted : Closure [] -> Core LocalVal
+      quoted cl = VStatic <$> (quoteCleared !(get Ctxt) Env.empty cl >>= toFullNames)
+      enter : {0 ws : Scope} -> LocalEnv ws -> CaseTree' t ws -> Core (Either FrontErr RegionEnd)
+      enter inner sc = lowerTree cb fc leaf inner sc tgt b0
+      next : Core (Either FrontErr RegionEnd)
+      next = lowerStaticCase cb fc leaf env val rest tgt b0
+      stuck : Core (Either FrontErr RegionEnd)
+      stuck = failE (refuse RefUnsupported fc "type case on a type its patterns do not decide"
+                       "match no erased, linear or implicit function type against an arrow, or pass an explicit tag")
 
   buildDefaultArm : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
                     Maybe (CaseTree' t vars) -> LowerTarget -> FnBuilder ->
@@ -408,39 +404,27 @@ mutual
         lowerTree cb fc leaf (LCons VErased (LCons (VRuntime fUid elemTy) lenv)) sc tgt b1
       (ConCase cn _ cargs sc :: _) => do
         fullC <- toFullNames cn
-        let bindSingle : List LocalVal -> Core (Either FrontErr RegionEnd)
-            bindSingle vals = bindL (bindCaseVars fc fullC cargs vals lenv) $ \env' => lowerTree cb fc leaf env' sc tgt b0
-            projFields : Nat -> Nat -> Maybe Nat -> List (Nat, Nat) -> List ClosedTerm -> List LocalVal
-            projFields dAr valIdx mTokIdx pBinds tArgs =
-              map (\pos =>
-                if pos == valIdx then VRuntime scrutUid scrutTy
-                else if mTokIdx == Just pos then VErased
-                else maybe VErased VStatic (lookup pos pBinds >>= flip getAt tArgs)) [0 .. minus dAr 1]
-            matchScrutTy : Name -> Nat -> UnitTokenCond -> Bool -> Core (Maybe (List ClosedTerm))
-            matchScrutTy tyCon numP cond allowAlways = do
-              (headTy, tyArgs) <- unwindApp <$> normaliseHead (substStaticEnv lenv scrutTyTerm)
-              let safeArgs = if length tyArgs == numP then tyArgs else []
-              case (allowAlways, cond) of
-                (True, TokAlwaysUnit) => pure (Just safeArgs)
-                _ => case headTy of
-                  Ref _ (TyCon _) tn =>
-                    if !(toFullNames tn) == tyCon && length tyArgs == numP && !(condHoldsForTyArgs cond tyArgs)
-                      then pure (Just tyArgs) else pure Nothing
-                  _ => pure Nothing
-        let ioArgs : Core (List ClosedTerm)
-            ioArgs = snd . unwindApp <$> normaliseHead (substStaticEnv lenv scrutTyTerm)
+        -- Only the declared parameters are static. A state token has no
+        -- payload, even when its unit condition holds unconditionally.
+        let project : (Name -> Bool) -> UnitTokenCond -> Nat -> Nat -> List (Nat, Nat) ->
+                      Core (Either FrontErr RegionEnd)
+            project matches cond ar slot params = do
+              (Ref _ (TyCon _) n, args) <- unwindApp <$> normaliseHead (substStaticEnv lenv scrutTyTerm)
+                | _ => dispatchByTy
+              True <- pure (matches n && length args == length params) | False => dispatchByTy
+              True <- condHoldsForTyArgs cond args | False => dispatchByTy
+              let field = \i => if i == slot then VRuntime scrutUid scrutTy
+                                else maybe VErased VStatic (lookup i params >>= flip getAt args)
+              bindL (bindCaseVars fc fullC cargs (map field [0 .. minus ar 1]) lenv) $ \env' =>
+                lowerTree cb fc leaf env' sc tgt b0
         case classifyDataCon fullC of
-          Just DCMkIORes => ioArgs >>= bindSingle . projFields 3 1 (Just 2) [(0, 0)]
-          Just DCMkIO    => ioArgs >>= bindSingle . projFields 2 1 Nothing [(0, 0)]
+          Just DCMkIORes => project (\n => classifyTyConName n == Just STIORes) TokAlwaysUnit 3 1 [(0, 0)]
+          Just DCMkIO    => project (\n => classifyTyConName n == Just STIO) TokAlwaysUnit 2 1 [(0, 0)]
           _ => case !(lookupReceiptCon fullC) of
-            Just rspec => do
-              Just tyArgs <- matchScrutTy rspec.tyConName rspec.numParams rspec.tokenCond False | Nothing => dispatchByTy
-              bindSingle (projFields rspec.dconArity rspec.valIdx (Just rspec.tokIdx) rspec.paramBinds tyArgs)
+            Just r => project (== r.tyConName) r.tokenCond r.dconArity r.valIdx r.paramBinds
             Nothing => case scrutTy of
               TClosure _ => case !(lookupIONewtypeCon fullC) of
-                Just spec => do
-                  Just tyArgs <- matchScrutTy spec.tyConName spec.numParams spec.tokenCond True | Nothing => dispatchByTy
-                  bindSingle (projFields (S spec.numParams) spec.fieldIdx Nothing spec.paramBinds tyArgs)
+                Just a => project (== a.tyConName) a.tokenCond (S a.numParams) a.fieldIdx a.paramBinds
                 Nothing => dispatchByTy
               _ => dispatchByTy
       _ => dispatchByTy
@@ -500,12 +484,8 @@ mutual
                   else do
                     refEnv2 <- refineFromEqWitnesses fc refEnv1
                     bindL (bindCaseVars fc srcName cargs fVals' refEnv2) $ \innerEnv => do
-                      let linked = foldl (\env, (pos, target) =>
-                            let after = minus (length fVals') (S pos) in
-                            case target of
-                              Left outer => linkIndex pos (after + outer) env
-                              Right tm   => linkTerm pos after tm env)
-                            innerEnv links
+                      let width = length fVals'
+                          linked = foldl (\env, (pos, link) => linkField pos (minus width (S pos)) link env) innerEnv links
                           eqWits = maybe [] ctorEqWitnesses mCTy
                           withWits = addEqWitnesses eqWits linked
                       finalEnv <- if isNil eqWits then pure withWits else refineFromEqWitnesses fc withWits
@@ -556,9 +536,9 @@ mutual
         where
           runFin1 : List (CaseAlt' t vars) -> Core (Either FrontErr RegionEnd)
           runFin1 [] = maybe (emitUnmatchedCrash fc b0) (\sc => lowerTree cb fc leaf lenv sc tgt b0) mDef
-          runFin1 (ConCase cn ctag cargs sc :: rs) = do
+          runFin1 (ConCase cn _ cargs sc :: rs) = do
             fullC <- toFullNames cn
-            if classifyDataCon fullC /= Just DCFZ && ctag /= 0 then runFin1 rs else
+            if classifyDataCon fullC /= Just DCFZ then runFin1 rs else
               bindL (refineEnvForCtor fc lenv scrutTyTerm fullC (replicate (length cargs) VErased) b0) $ \case
                 Nothing => ok (CrashAt CrashPremiseFalse (fcToLoc fc), b0)
                 Just (refEnv, vals', _, _, b1) => bindL (bindCaseVars fc fullC cargs vals' refEnv) $ \env' => lowerTree cb fc leaf env' sc tgt b1
@@ -567,10 +547,8 @@ mutual
       dispatchUnionMember : SumInfo -> Ty -> Core (Either FrontErr RegionEnd)
       dispatchUnionMember sinfo innerTy =
         case unionMember innerTy sinfo of
-          Just uci => case innerTy of
-            TUnit => lowerUnitCase
-            _ => bindL (pure (projectIndexed (fcToLoc fc) sinfo uci 0 scrutUid b0)) $ \(u, b1) =>
-                   lowerRuntimeCase cb fc leaf lenv Nothing u innerTy Nothing scrutTyTerm alts tgt b1
+          Just uci => bindL (pure (projectMember (fcToLoc fc) sinfo uci scrutUid b0)) $ \(u, b1) =>
+            lowerRuntimeCase cb fc leaf lenv Nothing u innerTy Nothing scrutTyTerm alts tgt b1
           Nothing  => failE (refuse RefUnsupported fc ("cannot select " ++ show innerTy ++ " in union sum#" ++ show sinfo.sumId)
                                "refine the type index before matching the value")
 
@@ -666,7 +644,7 @@ mutual
         scrutTyAct = do st0 <- leafTerm leaf scrutTyLeaf; pure (replace {p = Term} (appendNilRightNeutral vars) st0)
     in case lookupLocal idx lenv p of
       VStatic sTm => do
-        val <- evaluateIn withAll id Env.empty sTm
+        val <- evaluateIn id Env.empty sTm
         -- An unevaluated head proves no mismatch with a constructor. A type
         -- that waits on what a run does not know has the sole arm the rest of
         -- the match leaves it; one that holds no such part (`holdsUnknown`)
@@ -699,7 +677,7 @@ mutual
                     -- Check its domain, never normalise a payload to guess.
                     LNil <- pure bEnv | _ => runtime
                     TType {} <- normaliseHead domain | _ => runtime
-                    ty <- evaluateIn withAll id Env.empty bTm
+                    ty <- evaluateIn id Env.empty bTm
                     inFunction consumer (lowerStaticCase cb fc leaf lenv ty alts tgt bx)
                   bindCapLet : {0 x : Name} -> RigCount -> Term bvars -> Term bvars -> Term (x :: bvars) -> Core (Either FrontErr RegionEnd)
                   bindCapLet rig val ty sc =
@@ -722,9 +700,9 @@ mutual
                             fullC <- toFullNames cname
                             if fullD == fullC
                               then do
-                                True <- pure (t == tag) | False => fallback
-                                Just fArgs <- constructorFields fullC tag ar hArgs | _ => fallback
-                                fVals <- traverse (storedField fc bEnv) fArgs
+                                Just mask <- constructorMask fullC tag | _ => fallback
+                                True <- pure (t == tag && ar == length hArgs && ar == length mask) | False => fallback
+                                fVals <- traverse (storedField fc bEnv) (zip mask hArgs)
                                 bindL (bindCaseVars fc fullC cargs fVals lenv) $ \env' =>
                                   inFunction consumer (lowerTree cb fc leaf env' sc tgt bx)
                               else matchAlt rest
@@ -755,6 +733,7 @@ mutual
                       defs <- get Ctxt
                       Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => fallback
                       PMDef _ pmArgs pmBody <- pure gdef.definition | _ => fallback
+                      Nothing <- passage fullN gdef | Just _ => fallback
                       let ar = length pmArgs
                       True <- pure (length hArgs >= ar) | False => fallback
                       let (callArgs, extraArgs) = splitAt ar hArgs

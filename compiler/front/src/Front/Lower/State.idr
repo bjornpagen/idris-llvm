@@ -13,10 +13,12 @@ import Core.Name
 import Core.Name.Namespace
 import Core.Name.Scoped
 import Core.Normalise
+import Core.Normalise.Run
 import Core.Primitives.Names
 import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
+import Core.TT.Var
 import Core.Value
 import Data.Buffer
 import Data.List
@@ -27,10 +29,10 @@ import public Front.Builder
 import Front.Diag
 import Front.Lower.Env
 import Front.Prims.Types
+import Hash.KT128
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
-import Libraries.Data.List.SizeOf
 import Libraries.Data.StringMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
@@ -43,11 +45,10 @@ import UOp.Types
 
 %default covering
 
-||| What a sum was laid out for: a data type at its arguments, the layouts a type
-||| function can return and which of them a `Fin` has, or the functions met at one
-||| polymorphic type.
+||| A union keeps the actual arms that carry numbers, including child
+||| unions. Their tags were assigned when this layout was made.
 public export
-data SumOrigin = Nominal (List ClosedTerm) | Union (List Ty) | Functions ClosedTerm
+data SumOrigin = Nominal (List ClosedTerm) | Union (List CtorInfo) | Functions ClosedTerm
 
 public export
 record SumInfo where
@@ -61,17 +62,10 @@ public export
 (.isUnion) : SumInfo -> Bool
 info.isUnion = case info.origin of Union _ => True; Nominal _ => False; Functions _ => False
 
-||| The members of a union that hold a natural or a `Fin`, whose number at any bound
-||| may be in either. A machine integer of the same layout is none.
-export
-numbers : IntMap SumInfo -> SumInfo -> List CtorInfo
-numbers sums info = case info.origin of
-  Union fins => filter (\ci => case ci.fieldTys of
-    [] => elem TUnit fins
-    TSum sid :: _ => maybe False (not . isNil . numbers sums) (lookup (cast sid) sums)
-    ty :: _ => ty == TBig || elem ty fins) info.ctors
-  Nominal _ => []
-  Functions _ => []
+export total
+numbers : SumInfo -> List CtorInfo
+numbers (MkSumInfo _ _ _ (Union arms)) = arms
+numbers _ = []
 
 ||| Condition under which a parametric receipt or action wrapper lowers to a
 ||| zero-wrapper unit-state representation (`TokAlwaysUnit` for `IORes`/`IO`/`Core`;
@@ -118,10 +112,16 @@ data IOUnwrapKind
 public export
 record IOBindSpec where
   constructor MkIOBindSpec
-  bindArity     : Nat
+  -- The two live arguments are always the action and its continuation, last.
   actArgIdx     : Nat
-  contArgIdx    : Nat
   mUnitParamIdx : Maybe Nat
+
+||| An action can be inert to form and effectful to execute.
+public export
+record ActionFacts where
+  constructor Observed
+  firstRun : Maybe Nat
+  inertFormation : Bool
 
 ||| Explicit lifecycle state of a specialized or synthetic function entry.
 ||| Pending entries let recursive calls bind to the registered signature without
@@ -172,6 +172,11 @@ export
 Ord Ty where
   compare = compareTy
 
+export
+distinct : Ord a => List a -> List a
+distinct xs = reverse $ snd $ foldl (\acc@(seen, keep), x =>
+  if isJust (SortedMap.lookup x seen) then acc else (SortedMap.insert x () seen, x :: keep)) (SortedMap.empty, []) xs
+
 public export
 RelevanceKey : Type
 RelevanceKey = (Name, (Bool, Bool), List (Nat, List KeyNode))
@@ -197,6 +202,17 @@ data ScanStep : Type where
   Visits : (Name, TypeArguments) -> List ClosedTerm -> List Name -> ScanStep
   Unsettled : ScanStep
 
+-- One opened declaration per resolved constructor, before instantiation.
+public export
+record ConstructorDecl where
+  constructor DeclaredCtor
+  fullCtor : Name
+  ctorTag : Int
+  ctorArity : Nat
+  erasedArgs : NatSet
+  telescope : ClosedTerm
+  resultFamily : Maybe Name
+
 -- Inserting the erased length can never exchange the two live fields.
 public export
 data ConsOrder : Nat -> Type where
@@ -217,6 +233,20 @@ record CarrierInfo where
   carrierNil : Name
   carrierCons : ConsShape 3
 
+public export
+data BoundaryDirection = ToCarrier | FromCarrier
+
+-- A conversion belongs to exactly one checked declaration. Its own
+-- defining module may come from a different installed package.
+public export
+record SequenceLayout where
+  constructor Realization
+  producerKey : Digest
+  eliminator, sourceNil : Name
+  sourceCons : ConsShape 4
+  carrier : CarrierInfo
+  conversions : NameMap (Digest, Maybe BoundaryDirection)
+
 -- All that lowering keeps about one type constructor. A scan, a walk and a layout
 -- write here, so read the record again after a step that may start one.
 public export
@@ -231,7 +261,7 @@ record Family where
   scans     : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
   sums      : SortedMap (Either (List Ty, List Ty) TypeArguments) Nat
   written   : Maybe Nat
-  seqLayout : Maybe (Maybe (Name, ConsShape 4, CarrierInfo))
+  seqLayout : Maybe (Maybe SequenceLayout)
 
 public export total
 constToSwitchKey : Constant -> Maybe Integer
@@ -361,13 +391,15 @@ record PolyApplySite where
   paArgument : Either ClosedTerm Ty
   paDoneCnt  : Nat
 
+-- Only a static term or a captured function can extend a chain. A
+-- runtime singleton still has a key but never contributes a parent.
 public export
-record ArgGrowth where
-  constructor MkArgGrowth
-  argument   : StaticArg
-  termNodes  : Nat
-  subKey     : List KeyNode
-  chainDepth : Nat
+data ArgGrowth = FixedArg | Chain StaticArg (List KeyNode) Nat
+
+export total
+growthDepth : ArgGrowth -> Nat
+growthDepth FixedArg = 0
+growthDepth (Chain _ _ d) = d
 
 public export
 SpecStack : Type
@@ -380,8 +412,8 @@ SpecStack = NameMap (List (List ArgGrowth))
 -- is the answer: whether an erased parameter's type has no constructor.
 public export
 data Opened : Type where
-  Raw     : SizeOf vs -> SubstEnv vs [] -> Term vs -> Opened
-  Open    : SizeOf vs -> SubstEnv vs [] -> Term (x :: vs) -> (at : ClosedTerm) -> Opened -> Opened
+  Raw     : SubstEnv vs [] -> Term vs -> Opened
+  Open    : SubstEnv vs [] -> Term (x :: vs) -> (at : ClosedTerm) -> Opened -> Opened
   Settled : Bool -> Opened
 
 -- Pattern matching and primitive admission consult the same lexical
@@ -464,13 +496,23 @@ inspectAction previous table g = do
 public export
 data ArgSlot = Runs | InType | Omitted
 
+-- A transfer has one live argument. Bind both ends in the same scope
+-- so later erased arguments can refine the result without moving it.
+public export
+data Passage : Type where
+  Transfer : (bs : Scope) -> Var bs -> Term bs -> Term bs -> Passage
+  UnverifiedTransfer : Passage
+
+public export
+data ProofTrust = BodyTrusted | SignatureTrusted | BodyRejected
+
 public export
 record LowerState where
   constructor MkLowerState
   scratchBuf  : Buffer
   nextSum     : Nat
   polySums    : SortedMap (List KeyNode) Nat
-  openSums    : NameMap (List LayoutVisit)
+  layoutPath  : (NameMap (List LayoutVisit), NameMap (List LayoutVisit))
   sumInfos    : IntMap SumInfo
   closTable   : ClosTable
   nextFn      : Bound Functions
@@ -487,30 +529,30 @@ record LowerState where
   fnRelParamMap : NameMap (Maybe (Nat, NatSet))
   argSlotMap  : NameMap (List ArgSlot)
   bodyReadMap : SortedMap (Name, Nat) Bool
-  trustedMap  : NameMap Bool
+  trustedMap  : NameMap ProofTrust
   traceLower  : Bool
   polyMems         : IntMap (List PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
   premiseSites     : SortedMap FnId Sites
   rustImports      : RustRegistry
   receiptTyMap     : NameMap (Maybe ReceiptSpec)
-  receiptConMap    : NameMap (Maybe ReceiptSpec)
   ioNewtypeTyMap   : NameMap (Maybe IONewtypeSpec)
-  ioNewtypeConMap  : NameMap (Maybe IONewtypeSpec)
   ioUnwrapFnMap    : NameMap (Maybe IOUnwrapKind)
   ioBindFnMap      : NameMap (Maybe IOBindSpec)
   inlineAcyclicMap : NameMap Bool
-  constructorTypes : NameMap (Maybe ClosedTerm)
-  conversions : NameMap (Maybe Nat)
+  inlineActions : NameMap ActionFacts
+  constructors : NameMap (Maybe ConstructorDecl)
+  passages : NameMap (Maybe Passage)
+  castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
 export
 initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
 initialLowerState buf mods tracing imports =
-  MkLowerState buf 0 empty NameMap.empty empty emptyClosTable emptyBound empty NameMap.empty empty
+  MkLowerState buf 0 empty (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
     empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing Nothing [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty
-    imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty
+    imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty (0, empty)
 
 public export
 data LSt : Type where
@@ -620,14 +662,6 @@ public export
 mangleIdent : String -> String
 mangleIdent s = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (unpack s))
 
-public export total
-staticArgSize : StaticArg -> Nat
-staticArgSize SAErased      = 0
-staticArgSize SAUnbound     = 0
-staticArgSize (SARuntime _) = 0
-staticArgSize (SAStatic tm) = termSize tm
-staticArgSize (SACap tm _)  = termSize tm
-
 -- What a reading of a type meets below its head: whether a name to make full,
 -- and the functions, which stay as they are unless every context reduces them.
 Parts : Type
@@ -670,15 +704,26 @@ settled tm = do
     opens (TDelayed _ _ t) = opens t
     opens t = case getFn t of Ref _ Func _ => True; Local {} => True; _ => False
 
--- The one evaluation of lowering.
+-- Opening a Pi, reading an erased argument and choosing a layout must
+-- all leave the same non-total computations stuck.
 export
-evaluateIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Evaluation -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (NF vs)
-evaluateIn ev seen env tm = nfOpts ev (seen !(get Ctxt)) env tm
+indexOpts : Evaluation
+indexOpts = MkEvaluation TotalDefinitions RunsAllPrimitives RemovesAs
 
--- A term's head opens by the definitions `seen` leaves, its parts by none.
+-- Inspecting the clauses of a stuck index is subject to the same rule.
 export
-readBy : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Evaluation -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (Term vs)
-readBy ev seen env tm = evaluateIn ev seen env tm >>= quoteCleared !(get Ctxt) env >>= toFullNames
+indexDefinition : {auto c : Ref Ctxt Defs} -> Name -> Core (Maybe GlobalDef)
+indexDefinition n = do
+  defs <- get Ctxt
+  Just gd <- lookupCtxtExact n defs.gamma | Nothing => pure Nothing
+  pure (toMaybe (unfolds defs indexOpts gd) gd)
+
+export
+evaluateIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (NF vs)
+evaluateIn seen env tm = nfOpts indexOpts (seen !(get Ctxt)) env tm
+
+readBy : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (Term vs)
+readBy seen env tm = evaluateIn seen env tm >>= quoteCleared !(get Ctxt) env >>= toFullNames
 
 ||| A closed type with its head opened. At `clearDefs`, as read inside another type.
 export
@@ -686,55 +731,48 @@ readTypeBy : {auto c : Ref Ctxt Defs} -> (seen : Defs -> Defs) -> ClosedTerm -> 
 readTypeBy seen tm = settled tm >>= \case
   Just False => pure tm
   Just True  => toFullNames tm
-  Nothing    => readBy defaultOpts seen Env.empty tm
-
-public export
-normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-normaliseTypeTerm = readTypeBy id
+  Nothing    => readBy seen Env.empty tm
 
 public export
 unfoldPiSpine : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
-unfoldPiSpine env tm = evaluateIn defaultOpts id env tm >>= quoteSpine !(get Ctxt) env
+unfoldPiSpine env tm = evaluateIn id env tm >>= quoteSpine !(get Ctxt) env
 
 public export
 normaliseIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
-normaliseIn = readBy withAll id
+normaliseIn = readBy id
 
 public export
-normaliseFullTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-normaliseFullTerm = normaliseIn Env.empty
+normaliseHead : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
+normaliseHead = readTypeBy id
 
 public export
 evalClosedNat : Term vs -> Maybe Integer
-evalClosedNat (Ref _ (DataCon _ _) dn)           = case knownRoot (dropAllNS dn) of Just KZ => Just 0; _ => Nothing
-evalClosedNat (App _ (Ref _ (DataCon _ _) dn) x) = case knownRoot (dropAllNS dn) of Just KS => (+ 1) <$> evalClosedNat x; _ => Nothing
+evalClosedNat (Ref _ (DataCon _ _) dn)           = toMaybe (classifyDataCon dn == Just DCZ) 0
+evalClosedNat (App _ (Ref _ (DataCon _ _) dn) x) = if classifyDataCon dn == Just DCS then (+ 1) <$> evalClosedNat x else Nothing
 evalClosedNat (App _ (Ref _ Func fn) x)          = case naturalOperationNamed fn of Just OfInteger => evalClosedNat x; _ => Nothing
 evalClosedNat (PrimVal _ (BI n))                 = if n >= 0 then Just n else Nothing
 evalClosedNat (As _ _ _ p)                       = evalClosedNat p
 evalClosedNat _                                  = Nothing
 
+export
+natBoundIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Maybe Integer)
+natBoundIn _ (Erased {}) = pure Nothing
+natBoundIn env tm = maybe (evalClosedNat <$> normaliseIn env tm) (pure . Just) (evalClosedNat tm)
+
 public export
 closedNatBound : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe Integer)
-closedNatBound (Erased _ Placeholder) = pure Nothing
-closedNatBound (Erased _ Impossible)  = pure Nothing
-closedNatBound tm = case evalClosedNat tm of
-  Just n  => pure (Just n)
-  Nothing => evalClosedNat <$> normaliseFullTerm tm
+closedNatBound = natBoundIn Env.empty
 
-||| Normalise a closed type term and unfold a stuck `Func` head when present.
-public export
-normaliseHead : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-normaliseHead rawTy = do
-  ty0 <- normaliseTypeTerm rawTy
-  case getFn ty0 of
-    Ref _ Func _ => normaliseFullTerm ty0
-    _            => pure ty0
+-- Keep the actual index until the caller chooses static or live evidence.
+export
+finIndex : {auto c : Ref Ctxt Defs} -> Term vs -> Core (Maybe (Term vs))
+finIndex t = case unwindApp t of
+  (Ref _ (TyCon _) tn, [n]) => pure (toMaybe (classifyTyConName !(toFullNames tn) == Just STFin) n)
+  _ => pure Nothing
 
 public export
 extractFinBound : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe Integer)
-extractFinBound rawTy = case unwindApp !(normaliseHead rawTy) of
-  (Ref _ (TyCon _) tn, [nTm]) => if classifyTyConName !(toFullNames tn) == Just STFin then closedNatBound nTm else pure Nothing
-  _ => pure Nothing
+extractFinBound rawTy = normaliseHead rawTy >>= finIndex >>= maybe (pure Nothing) closedNatBound
 
 ||| Mint or retrieve the family for one source binder and its result.
 public export
@@ -812,7 +850,7 @@ export
 functionScope : Name -> GlobalDef -> CallOrigin -> ClosedTerm -> Nat -> FnScope
 functionScope n def origin ty arity =
   let partialFn = case def.totality.isCovering of IsCovering => Nothing; _ => Just n
-  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc partialFn (names ty) (Raw zero [] ty) arity
+  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc partialFn (names ty) (Raw [] ty) arity
   where
     names : Term vars -> List Name
     names (Bind _ x (Pi {}) sc) = x :: names sc
@@ -825,36 +863,32 @@ pickCallFc st fc rfc = if rfc == EmptyFC || (isUserFC st.userMods fc && not (isU
 ||| Index the active path by exact name. Within a name each slot keeps
 ||| the longest chain, even when a nearer embedding has a shorter one.
 public export total
-enterSpecialization : (written : Maybe Nat) -> Name -> List (StaticArg, Operand) -> SpecStack -> Either (Nat, StaticArg, StaticArg) SpecStack
+enterSpecialization : (written : Maybe Nat) -> Name -> List (StaticArg, Operand) -> SpecStack ->
+                      Either (Nat, (StaticArg, Nat), (StaticArg, Nat)) SpecStack
 enterSpecialization written nm sArgs stack = do
   let active = fromMaybe [] (NameMap.lookup nm stack)
   row <- slots 0 sArgs active
   Right (NameMap.insert nm (row :: active) stack)
   where
-    -- Rows are newest first. Keep the nearest parent on ties and ignore
-    -- transparent wrappers whose canonical key did not change.
-    choose : Nat -> List KeyNode -> Maybe ArgGrowth -> List ArgGrowth -> Maybe ArgGrowth
-    choose size key best [] = best
-    choose size key best (p :: _) =
-      if p.termNodes > 0 && size > 0 && maybe True (\b => p.chainDepth > b.chainDepth) best && grows written [p.subKey] [key]
-        then Just p else best
+    choose : List KeyNode -> ArgGrowth -> List ArgGrowth -> ArgGrowth
+    choose key best (p@(Chain _ old d) :: _) =
+      let deeper = case best of FixedArg => True; Chain _ _ depth => d > depth
+       in if deeper && grows written [old] [key] then p else best
+    choose _ best _ = best
 
-    slots : Nat -> List (StaticArg, Operand) -> List (List ArgGrowth) -> Either (Nat, StaticArg, StaticArg) (List ArgGrowth)
+    slots : Nat -> List (StaticArg, Operand) -> List (List ArgGrowth) ->
+            Either (Nat, (StaticArg, Nat), (StaticArg, Nat)) (List ArgGrowth)
     slots _ [] _ = Right []
-    slots i ((a, _, _, key) :: args) rows =
-      let size = staticArgSize a
-          parent = foldl (choose size key) Nothing rows
-          depth = maybe 0 (\p => S p.chainDepth) parent
-      in case parent of
-        Just (MkArgGrowth prev _ _ (S (S _))) => Left (i, prev, a)
-        _ => (MkArgGrowth a size key depth ::) <$> slots (S i) args (map (drop 1) rows)
-
-public export
-isTrustedTotal : GlobalDef -> Bool
-isTrustedTotal gdef =
-  case (gdef.totality.isTerminating, gdef.totality.isCovering) of
-    (IsTerminating, IsCovering) => not gdef.isEscapeHatch
-    _                           => False
+    slots i ((a, _, _, key) :: args) rows = do
+      item <- case a of
+        SAErased => Right FixedArg
+        SAUnbound => Right FixedArg
+        SARuntime _ => Right FixedArg
+        _ => case foldl (choose key) FixedArg rows of
+          FixedArg => Right (Chain a key 0)
+          Chain prev old (S (S _)) => Left (i, (prev, length old), (a, length key))
+          Chain _ _ d => Right (Chain a key (S d))
+      (item ::) <$> slots (S i) args (map (drop 1) rows)
 
 public export
 crashLoc : LowerState -> FC -> Loc

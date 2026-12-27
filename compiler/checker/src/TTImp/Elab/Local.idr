@@ -163,15 +163,11 @@ checkLocal {vars} rigc elabinfo nest env fc nestdecls_in scope expty
         = INamespace fc ps (map setErased decls)
     setErased d = d
 
-getLocalTerm : {vars : _} ->
-               {auto c : Ref Ctxt Defs} ->
-               FC -> Env Term vars -> Term vars -> List Name ->
-               Core (Term vars)
-getLocalTerm fc env f [] = pure f
-getLocalTerm fc env f (a :: as)
-    = case defined a env of
-           Just (MkIsDefined rigb lv) =>
-                getLocalTerm fc env (App fc f (Local fc Nothing _ lv)) as
+getLocalTerm : {vars : _} -> FC -> Term vars -> List Name -> Core (Term vars)
+getLocalTerm fc f [] = pure f
+getLocalTerm {vars} fc f (a :: as)
+    = case isVar a vars of
+           Just v => getLocalTerm fc (App fc f (localOf fc Nothing v)) as
            Nothing => throw (InternalError "Case Local failed")
 
 export
@@ -193,7 +189,7 @@ checkCaseLocal {vars} rig elabinfo nest env fc uname iname args sc expty
               | Nothing => check rig elabinfo nest env sc expty
          let nt = getDefNameType def
          let name = Ref fc nt iname
-         app <- getLocalTerm fc env name args
+         app <- getLocalTerm fc name args
          log "elab.local" 5 $ "Updating case local " ++ show uname ++ " " ++ show args
          logTermNF "elab.local" 5 "To" env app
          let nest' = { names $= ((uname, (Just iname, nestedIn (\fc, nt => app))) ::) } nest

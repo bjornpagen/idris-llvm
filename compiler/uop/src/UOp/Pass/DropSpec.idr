@@ -120,9 +120,6 @@ unlinkSlot u (Just xs) = Just (unlink u xs)
 unlinkSlotLaw u Nothing = Refl
 unlinkSlotLaw u (Just xs) = Refl
 
-addUses : EditST s -> UOpNode -> ST s ()
-addUses st n = forEachST n.src (\v => consNatMap st.users v n.nodeId)
-
 removeUses : EditST s -> UOpNode -> ST s ()
 removeUses st n = forEachST n.src (\v => modifyNatMap st.users v (unlinkSlot n.nodeId))
 
@@ -137,13 +134,13 @@ storeNode st old n = do
 
 insertNode : EditST s -> UOpNode -> ST s ()
 insertNode st n = do
-  addUses st n
+  indexReaders st.users n
   storeNode st Nothing n
 
 public export putNodeST : EditST s -> UOpNode -> ST s ()
 putNodeST st nd = do
   Just old <- lookupNatMap st.nodeMap nd.nodeId | Nothing => insertNode st nd
-  unlessST (old.src == nd.src) (do removeUses st old; addUses st nd)
+  unlessST (old.src == nd.src) (do removeUses st old; indexReaders st.users nd)
   storeNode st (Just old.home) nd
 
 public export

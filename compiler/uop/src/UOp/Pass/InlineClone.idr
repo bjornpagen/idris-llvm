@@ -273,7 +273,7 @@ account ix n f = whenJustST (directCall n) (\ct =>
 
 indexSources : BodyIndex s -> UOpNode -> ST s ()
 indexSources ix n = do
-  forEachST n.src (\v => consNatMap ix.readers v n.nodeId)
+  indexReaders ix.readers n
   account ix n S
 
 -- Rejected bodies often need only the forward index. Install the reverse

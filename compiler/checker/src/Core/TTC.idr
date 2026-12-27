@@ -182,71 +182,38 @@ TTC Name where
 
   fromBuf {ids} = tableName ids <$> nameNumber
 
--- The position in a column an index of it names.
-cellOf : Index [<n] -> Fin n
-cellOf (_ :< i) = i
-
--- A column of `n` numbers the buffer holds next, each as `putNatural`
--- writes it, read into an array as the bytes are read, the position held
--- in one cell throughout. The result at each position is `cell` of
--- `next` given that position, the cell's value before
--- it (0 before the first) and the number. Refused once it is read when the
--- bytes do not hold it, which only a file this compiler did not write
--- gives.
-columnOf : {auto b : BinCursor} -> (n : Nat) -> (next : Fin n -> (before, number : Int) -> Int) ->
-           (cell : Int -> a) -> Core (Vector n a)
-columnOf {b} n next cell
+||| A column of `n` numbers the buffer holds next, each as `putNatural`
+||| writes it, each the number of one of `S d` rows, read into an array as
+||| the bytes are read. Refused once it is read when the bytes do not hold
+||| it or a number is of no row, which only a file this compiler did not
+||| write gives.
+rowNumbers : {auto b : BinCursor} -> (n, d : Nat) -> Core (Vector n (Fin (S d)))
+rowNumbers {b} n d
     = do buffer <- coreLift (readIORef b.bufRef)
          end <- coreLift (readIORef b.usedRef)
          ok <- coreLift (newIORef True)
-         before <- coreLift (newIORef 0)
-         col <- coreLift (tabulateIO [<n] (\i => cellAt (cellOf i) buffer end b.locRef ok before))
+         col <- coreLift (tabulateIO [<n] (\_ => cell buffer end ok))
          True <- coreLift (readIORef ok)
            | False => corrupt "column"
          pure col
   where
-    commit : IORef Int -> IORef Bool -> NumberRead -> PrimIO Int
-    commit at ok (NumberAt pos k) w =
-      let MkIORes () w' = toPrim (writeIORef at pos) w in MkIORes k w'
-    commit _ ok (BadNumber _ _) w =
-      let MkIORes () w' = toPrim (writeIORef ok False) w in MkIORes 0 w'
+    cell : Buffer -> Int -> IORef Bool -> IO (Fin (S d))
+    cell buffer end ok = fromPrim $ \w =>
+      let MkIORes pos w1 = toPrim (readIORef b.locRef) w
+          MkIORes read w2 = readNatural buffer pos end w1 in
+      case read of
+        NumberAt next k => case checkIndex (S d) (cast k) of
+          Just i => let MkIORes () w3 = toPrim (writeIORef b.locRef next) w2 in MkIORes i w3
+          Nothing => let MkIORes () w3 = toPrim (writeIORef ok False) w2 in MkIORes FZ w3
+        BadNumber _ _ => let MkIORes () w3 = toPrim (writeIORef ok False) w2 in MkIORes FZ w3
 
-    cellAt : Fin n -> Buffer -> Int -> IORef Int -> IORef Bool -> IORef Int -> IO a
-    cellAt i buffer end at ok before = fromPrim $ \w =>
-      let MkIORes pos w1 = toPrim (readIORef at) w
-          MkIORes read w2 = readNatural buffer pos end w1
-          MkIORes k w3 = commit at ok read w2
-          MkIORes p w4 = toPrim (readIORef before) w3
-          v = next i p k
-          MkIORes () w5 = toPrim (writeIORef before v) w4 in
-      MkIORes (cell v) w5
-
-||| A column of `n` numbers of no sign, as `putNatural` writes each.
-getNaturals : {auto b : BinCursor} -> (n : Nat) -> Core (Vector n Nat)
-getNaturals n = columnOf n (\_, _, k => k) cast
-
-||| A column of `n` numbers of either sign, as `putEitherSign` writes each.
-getEitherSigns : {auto b : BinCursor} -> (n : Nat) -> Core (Vector n Int)
-getEitherSigns n = columnOf n (\_, _, k => eitherSignOf k) id
-
-||| A column of `n` numbers, each written by `putEitherSign` as how far it is
-||| from the one before it, the first from 0.
-getRunning : {auto b : BinCursor} -> (n : Nat) -> Core (Vector n Int)
-getRunning n = columnOf n (\_, before, k => before + eitherSignOf k) id
-
-||| A column of numbers, each written by `putEitherSign` as how far it is from
-||| the cell at its position of another column.
-getFrom : {auto b : BinCursor} -> {n : Nat} -> Vector n Int -> Core (Vector n Int)
-getFrom from = columnOf n (\i, _, k => index1 from i + eitherSignOf k) id
-
-||| A column of `n` cells read in order by `get`, given each cell's
-||| position, into an array made as they are read. A cell `get` cannot read
-||| (a file this compiler did not write) stands as `none` until the column
-||| is refused, once it is read.
-readCells : (n : Nat) -> (none : a) -> (Fin n -> Core a) -> Core (Vector n a)
+||| A column of `n` cells read in order by `get`, into an array made as they
+||| are read. A cell `get` cannot read (a file this compiler did not write)
+||| stands as `none` until the column is refused, once it is read.
+readCells : (n : Nat) -> (none : a) -> Core a -> Core (Vector n a)
 readCells n none get
     = do failed <- coreLift (newIORef Nothing)
-         cells <- coreLift (tabulateIO [<n] (\i => coreRun (get (cellOf i)) (refused failed) pure))
+         cells <- coreLift (tabulateIO [<n] (\_ => coreRun get (refused failed) pure))
          Nothing <- coreLift (readIORef failed)
            | Just err => throw err
          pure cells
@@ -274,10 +241,10 @@ getTables spellings
     = do let ids : FileTables = { identifiers := spellings } noFileTables
          k <- getNatural
          fits "names" k
-         names <- readCells k (UN Underscore) (\_ => do n <- remaining; decodeName n)
+         names <- readCells k (UN Underscore) (do n <- remaining; decodeName n)
          l <- getNatural
          fits "locales" l
-         locales <- readCells l (VirtualIn (Virtual Interactive)) (\_ => fromBuf)
+         locales <- readCells l (VirtualIn (Virtual Interactive)) fromBuf
          pure (MkFileTables spellings k names l locales)
 
 export
@@ -836,13 +803,13 @@ readIsLet
 writeChild : {auto b : BinCursor} -> (own : Nat) -> Nat -> Core ()
 writeChild own c = putNatural (minus own c)
 
-||| A node's child, read as `writeChild` writes it: a node of the arena.
-readChild : {auto b : BinCursor} -> (n : Nat) -> (own : Fin n) -> Core (Fin n)
-readChild n own
-    = do d <- getNatural
-         case (d <= finToNat own, checkIndex n (minus (finToNat own) d)) of
-              (True, Just i) => pure i
-              _ => corrupt "Node"
+||| A node's child, read as `writeChild` writes it: one of the nodes linked
+||| before it, so a number that names no node, or none before it, is refused.
+readChild : {auto b : BinCursor} -> IOArray Linked -> (own : Int) -> Core Linked
+readChild made own
+    = do Just c <- coreLift (readArray made (own - cast !getNatural))
+           | Nothing => corrupt "Node"
+         pure c
 
 writeSBinder : {auto b : BinCursor} -> {auto sp : Spelling} -> (own : Nat) -> SBinderOf Nat -> Core ()
 writeSBinder own (BLam c p ty) = do tag 0; toBuf c; putPi (writeChild own) p; writeChild own ty
@@ -852,15 +819,15 @@ writeSBinder own (BPVar c p ty) = do tag 3; toBuf c; putPi (writeChild own) p; w
 writeSBinder own (BPLet c v ty) = do tag 4; toBuf c; writeChild own v; writeChild own ty
 writeSBinder own (BPVTy c ty) = do tag 5; toBuf c; writeChild own ty
 
-readSBinder : {auto b : BinCursor} -> {auto ids : FileTables} -> (n : Nat) -> Fin n -> Core (SBinder n)
-readSBinder n own
+readSBinder : {auto b : BinCursor} -> {auto ids : FileTables} -> Core Linked -> Core (SBinderOf Linked)
+readSBinder child
     = case !getTag of
-           0 => [| BLam fromBuf (getPi (readChild n own)) (readChild n own) |]
-           1 => [| BLet fromBuf (readChild n own) (readChild n own) |]
-           2 => [| BPi fromBuf (getPi (readChild n own)) (readChild n own) |]
-           3 => [| BPVar fromBuf (getPi (readChild n own)) (readChild n own) |]
-           4 => [| BPLet fromBuf (readChild n own) (readChild n own) |]
-           5 => [| BPVTy fromBuf (readChild n own) |]
+           0 => [| BLam fromBuf (getPi child) child |]
+           1 => [| BLet fromBuf child child |]
+           2 => [| BPi fromBuf (getPi child) child |]
+           3 => [| BPVar fromBuf (getPi child) child |]
+           4 => [| BPLet fromBuf child child |]
+           5 => [| BPVTy fromBuf child |]
            _ => corrupt "Binder"
 
 ||| A list as a writer writes one: its length, then each.
@@ -896,23 +863,23 @@ writeNode gam own (SErased Impossible) = tag 11
 writeNode gam own (SErased (Dotted t)) = do tag 12; writeChild own t
 writeNode gam own (SType u) = do tag 13; writeFull gam u
 
-readNode : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> (n : Nat) -> Fin n -> Core (Node n)
-readNode r n own
+readNode : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Linked -> Core (NodeOf Linked)
+readNode r child
     = case !getTag of
            0 => do l <- readIsLet; idx <- getNatural; pure (SLocal l idx)
            1 => [| SRef fromBuf (refName r) |]
            2 => do (x, i) <- readMeta r
-                   SMeta x i <$> readCounted (readChild n own)
-           3 => [| SBind fromBuf (readSBinder n own) (readChild n own) |]
-           4 => [| SApp (readChild n own) (readChild n own) |]
-           5 => [| SAs fromBuf (readChild n own) (readChild n own) |]
-           6 => [| SDelayed fromBuf (readChild n own) |]
-           7 => [| SDelay fromBuf (readChild n own) (readChild n own) |]
-           8 => [| SForce fromBuf (readChild n own) |]
+                   SMeta x i <$> readCounted child
+           3 => [| SBind fromBuf (readSBinder child) child |]
+           4 => [| SApp child child |]
+           5 => [| SAs fromBuf child child |]
+           6 => [| SDelayed fromBuf child |]
+           7 => [| SDelay fromBuf child child |]
+           8 => [| SForce fromBuf child |]
            9 => SPrim <$> fromBuf
            10 => pure (SErased Placeholder)
            11 => pure (SErased Impossible)
-           12 => (\t => SErased (Dotted t)) <$> readChild n own
+           12 => (\t => SErased (Dotted t)) <$> child
            13 => SType <$> refName r
            _ => corrupt "Node"
 
@@ -920,58 +887,43 @@ writeNodes : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Nat -> L
 writeNodes _ _ [] = pure ()
 writeNodes gam i (nd :: nds) = do writeNode gam i nd; writeNodes gam (S i) nds
 
--- A location's numbers as a row of the columns holds them: its locale's
--- number in the file's table and its positions.
+||| A location's locale, by its number in the file's table, and its
+||| positions: two locations of a file are one where these are.
 Row : Type
-Row = (Nat, Int, Int, Int, Int)
+Row = Maybe (Nat, FilePos, FilePos)
 
-||| A location as a row of the columns holds it: none (a row of zeros), or
-||| one past its locale's number in the file's table, and its positions.
 rowOf : {auto sp : Spelling} -> FC -> Core Row
-rowOf fc
-    = case localeOf fc of
-           Nothing => pure (0, 0, 0, 0, 0)
-           Just (l, (sl, sc), (el, ec)) => pure (1 + !(numberOfLocale l), sl, sc, el, ec)
+rowOf fc = traverseOpt (\(l, s, e) => pure (!(numberOfLocale l), s, e)) (localeOf fc)
 
-||| A definition's locations as its arena holds them: each distinct row
-||| once, in the order it is first met, and each slot's row by its number
+||| A definition's locations as its arena holds them: each distinct one
+||| once, in the order it is first met, and each slot's by its number
 ||| among them, in order, so the reader makes a location once. A slot at the
 ||| location of the one before is of its row, which is not looked up again.
-distinctLocationRows : {auto sp : Spelling} -> List FC -> Core (List Row, List Nat)
-distinctLocationRows [] = pure ([], [])
-distinctLocationRows (fc :: fcs) = do r <- rowOf fc; go (SortedMap.singleton r 0) 1 [<r] [<0] fc 0 fcs
+distinctLocations : {auto sp : Spelling} -> List FC -> Core (List FC, List Nat)
+distinctLocations [] = pure ([], [])
+distinctLocations (fc :: fcs) = go (SortedMap.singleton !(rowOf fc) 0) 1 [<fc] [<0] fc 0 fcs
   where
-    go : SortedMap Row Nat -> Nat -> SnocList Row -> SnocList Nat -> FC -> Nat -> List FC -> Core (List Row, List Nat)
+    go : SortedMap Row Nat -> Nat -> SnocList FC -> SnocList Nat -> FC -> Nat -> List FC -> Core (List FC, List Nat)
     go _ _ found named _ _ [] = pure (found <>> [], named <>> [])
     go seen next found named before row (fc :: fcs)
         = if fc == before then go seen next found (named :< row) before row fcs else do
              r <- rowOf fc
              case SortedMap.lookup r seen of
                   Just i => go seen next found (named :< i) fc i fcs
-                  Nothing => go (SortedMap.insert r next seen) (S next) (found :< r) (named :< next) fc next fcs
+                  Nothing => go (SortedMap.insert r next seen) (S next) (found :< fc) (named :< next) fc next fcs
 
-||| A definition's arena, column by column: the nodes, by id, each after
-||| the nodes it holds; each node's location slots, then its bound; then a
-||| row for each distinct location (`distinctLocationRows`), the locales, the start
-||| lines (each from the row's before it), the start columns, the end lines
-||| (each from its row's start line) and the end columns; then, for each
-||| slot, the number of its location's row. A column of numbers is read as
-||| one pass over its bytes (`getNaturals`).
+||| A definition's arena: how many nodes it has and how many location slots;
+||| the nodes, by id, each after the nodes it holds; each distinct location
+||| once (`distinctLocations`); then, for each slot, the number of its
+||| location, a column read as one pass over its bytes (`rowNumbers`).
 writeArena : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> FrozenTerms -> Core ()
 writeArena gam a
     = do putNatural a.nodeCount
-         writeNodes gam 0 a.nodes
-         putNaturals a.sizes
-         putNaturals a.bounds
-         (rows, named) <- distinctLocationRows a.locations
-         let starts = map (\(_, sl, _, _, _) => sl) rows
-         putNatural (length rows)
-         putNaturals (map (\(k, _, _, _, _) => k) rows)
-         putNaturals (map unsignedOf (zipWith (-) starts (0 :: starts)))
-         putNaturals (map (\(_, _, sc, _, _) => unsignedOf sc) rows)
-         putNaturals (map (\(_, sl, _, el, _) => unsignedOf (el - sl)) rows)
-         putNaturals (map (\(_, _, _, _, ec) => unsignedOf ec) rows)
          putNatural a.locCount
+         writeNodes gam 0 a.nodes
+         (rows, named) <- distinctLocations a.locations
+         putNatural (length rows)
+         traverse_ toBuf rows
          putNaturals named
 
 ||| A definition's nodes, by id, each linked to its children, and its
@@ -981,76 +933,32 @@ record Arena where
   linked : IOArray Linked
   places : Places
 
-eachOfBinder : (a -> Core b) -> SBinderOf a -> Core (SBinderOf b)
-eachOfBinder at (BLam c p ty) = do p <- PiInfo.traverse at p; BLam c p <$> at ty
-eachOfBinder at (BLet c v ty) = do v <- at v; BLet c v <$> at ty
-eachOfBinder at (BPi c p ty) = do p <- PiInfo.traverse at p; BPi c p <$> at ty
-eachOfBinder at (BPVar c p ty) = do p <- PiInfo.traverse at p; BPVar c p <$> at ty
-eachOfBinder at (BPLet c v ty) = do v <- at v; BPLet c v <$> at ty
-eachOfBinder at (BPVTy c ty) = BPVTy c <$> at ty
-
--- A node, each child as `at` gives it.
-eachChild : (a -> Core b) -> NodeOf a -> Core (NodeOf b)
-eachChild at (SLocal l i) = pure (SLocal l i)
-eachChild at (SRef nt n) = pure (SRef nt n)
-eachChild at (SMeta n i cs) = SMeta n i <$> traverse at cs
-eachChild at (SBind x b sc) = do b <- eachOfBinder at b; SBind x b <$> at sc
-eachChild at (SApp f x) = do f <- at f; SApp f <$> at x
-eachChild at (SAs u a p) = do a <- at a; SAs u a <$> at p
-eachChild at (SDelayed r t) = SDelayed r <$> at t
-eachChild at (SDelay d ty t) = do ty <- at ty; SDelay d ty <$> at t
-eachChild at (SForce r t) = SForce r <$> at t
-eachChild at (SPrim k) = pure (SPrim k)
-eachChild at (SErased Placeholder) = pure (SErased Placeholder)
-eachChild at (SErased Impossible) = pure (SErased Impossible)
-eachChild at (SErased (Dotted t)) = (\t => SErased (Dotted t)) <$> at t
-eachChild at (SType u) = pure (SType u)
-
--- The nodes from id `i` up, each linked to its children, which are before
--- it. The first whose slots or bound are not its own, or that holds one not
--- before it, ends the reading.
-linkFrom : {n : Nat} -> IOArray Linked -> Vector n (Node n) -> (slots, bounds : Vector n Nat) ->
-           (left, i : Nat) -> (0 _ : left + i = n) -> Core ()
-linkFrom made nodes slots bounds Z i _ = pure ()
-linkFrom made nodes slots bounds (S left) i at
-    = do let c : Fin n = natToFinLT i {prf = nextBelow left i at}
-         node <- eachChild before (index1 nodes c)
-         let Just whole = link (index1 slots c) (index1 bounds c) node
+-- The nodes from id `own` up, each linked to its children as it is read.
+readNodes : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> IOArray Linked ->
+            (locCount, left : Nat) -> (own : Int) -> Core ()
+readNodes r made locCount Z own = pure ()
+readNodes r made locCount (S left) own
+    = do let Just node = link locCount !(readNode r (readChild made own))
            | Nothing => corrupt "Arena"
-         _ <- coreLift (writeArray made (cast i) whole)
-         linkFrom made nodes slots bounds left (S i) (trans (sym (plusSuccRightSucc left i)) at)
-  where
-    before : Fin n -> Core Linked
-    before c = do Just whole <- coreLift (readArray made (cast (finToNat c)))
-                    | Nothing => corrupt "Arena"
-                  pure whole
+         _ <- coreLift (writeArray made own node)
+         readNodes r made locCount left (own + 1)
 
 ||| A definition's arena, as `writeArena` writes it: its references
-||| resolved in the reader's context as its nodes are read, each distinct
-||| location made once, and what a read relies on decided once (`link`,
-||| `placesOf`).
+||| resolved in the reader's context and each node linked to its children as
+||| its nodes are read, and each distinct location made once.
 readArena : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Arena
 readArena r
     = do n <- getNatural
          fits "Arena" n
-         nodes <- readCells n (SErased Placeholder) (readNode r n)
-         slots <- getNaturals n
-         bounds <- getNaturals n
-         made <- coreLift (newArray (cast n))
-         linkFrom made nodes slots bounds n 0 (plusZeroRightNeutral n)
-         d <- getNatural
-         fits "Arena" d
-         atLocale <- getNaturals d
-         sls <- getRunning d
-         scs <- getEitherSigns d
-         els <- getFrom sls
-         ecs <- getEitherSigns d
          l <- getNatural
          fits "Arena" l
-         rows <- getNaturals l
-         let Just places = placesOf ids.locales atLocale sls scs els ecs rows
-           | Nothing => corrupt "Arena"
-         pure (MkArena made places)
+         made <- coreLift (newArray (cast n))
+         readNodes r made l n 0
+         S d <- getNatural
+           | Z => corrupt "Arena"
+         fits "Arena" (S d)
+         locations <- readCells (S d) EmptyFC fromBuf
+         MkArena made . MkPlaces (S d) locations l <$> rowNumbers l d
 
 ------------------------------------------------------------------------------
 -- Terms' places

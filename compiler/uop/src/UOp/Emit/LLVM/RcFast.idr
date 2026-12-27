@@ -139,36 +139,32 @@ emitIsDyingSum ctx cell msi = emitOnSumHeapValue ctx cell msi (boolVal False) "s
         emitICmp ctx "eq" cnt (ci32 1))
 
 mutual
+  -- Products descend structurally. Only unfolding a named sum spends fuel.
   emitDupFuel : Nat -> EmitCtx s -> LlvmVal -> Ty -> ST s ()
-  emitDupFuel Z _ _ _ = pure ()
-  emitDupFuel (S fuel) ctx val ty =
-    whenST (isManagedTy ty) $ case ty of
-      TProd els => dupProdFuel fuel ctx val 0 els
-      TBig => emitOnHeapBig ctx val "incb" (emitRetain ctx)
-      TSum sid => do
-        whenJustST (findSum sid ctx.mod.layouts) (\si =>
-          whenST si.needsRC $ case si.repr of
-            SLNullPtrOption _ _ _ pty => do
-              nn <- emitICmp ctx "ne" val (nullOptionVal pty)
-              emitIfTrue ctx nn "dup.opt" (emitDupFuel fuel ctx val pty)
-            SLInlineProd slots _ => dupProdFuel fuel ctx val 0 (map snd slots)
-            SLInlineOption _ _ slots _ => do
-              tag8 <- emitExtractValue ctx val 0 lI8
-              isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
-              emitIfTrue ctx isP "dup.iopt" (dupProdFuel fuel ctx val 1 (map snd slots))
-            SLInlineEither t0 _ t1 _ _ => do
-              fv <- emitExtractValue ctx val 1 (llvmTy ctx.mod.layouts t0)
-              ifST (t0 == t1)
-                (emitDupFuel fuel ctx fv t0)
-                (do tag8 <- emitExtractValue ctx val 0 lI8
-                    is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
-                    emitIfElse ctx is0 "dup.eith"
-                      (emitDupFuel fuel ctx fv t0)
-                      (emitDupFuel fuel ctx fv t1))
-            _ => emitOnSumHeap ctx val (Just si) "dup" (emitRetain ctx val))
-      _ => do
-        nn <- emitICmp ctx "ne" val nullPtr
-        emitIfTrue ctx nn "incm" (emitRetain ctx val)
+  emitDupFuel fuel ctx val (TProd els) = dupProdFuel fuel ctx val 0 els
+  emitDupFuel _ ctx val TBig = emitOnHeapBig ctx val "incb" (emitRetain ctx)
+  emitDupFuel Z _ _ (TSum _) = pure ()
+  emitDupFuel (S fuel) ctx val (TSum sid) =
+    whenJustST (findSum sid ctx.mod.layouts) (\si =>
+      whenST si.needsRC $ case si.repr of
+        SLNullPtrOption _ _ _ pty => do
+          nn <- emitICmp ctx "ne" val (nullOptionVal pty)
+          emitIfTrue ctx nn "dup.opt" (emitDupFuel fuel ctx val pty)
+        SLInlineProd slots _ => dupProdFuel fuel ctx val 0 (map snd slots)
+        SLInlineOption _ _ slots _ => do
+          tag8 <- emitExtractValue ctx val 0 lI8
+          isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
+          emitIfTrue ctx isP "dup.iopt" (dupProdFuel fuel ctx val 1 (map snd slots))
+        SLInlineEither t0 _ t1 _ _ => do
+          fv <- emitExtractValue ctx val 1 (llvmTy ctx.mod.layouts t0)
+          ifST (t0 == t1) (emitDupFuel fuel ctx fv t0) $ do
+            tag8 <- emitExtractValue ctx val 0 lI8
+            is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
+            emitIfElse ctx is0 "dup.eith" (emitDupFuel fuel ctx fv t0) (emitDupFuel fuel ctx fv t1)
+        _ => emitOnSumHeap ctx val (Just si) "dup" (emitRetain ctx val))
+  emitDupFuel _ ctx val ty = whenST (isManagedTy ty) $ do
+    nn <- emitICmp ctx "ne" val nullPtr
+    emitIfTrue ctx nn "incm" (emitRetain ctx val)
 
   dupProdFuel : Nat -> EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
   dupProdFuel _ _ _ _ [] = pure ()

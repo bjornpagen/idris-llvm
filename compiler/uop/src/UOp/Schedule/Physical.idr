@@ -76,7 +76,7 @@ kernelBindings : FnGraph -> SM.SortedMap UOpId (RegionId, Nat, BlockArg) -> (UOp
                  Maybe (List KernelParam, SM.SortedMap Nat OutputWrites)
 kernelBindings fg args scratch = do
   written <- collect SM.empty fg.nodes
-  pure (params 0 written fg.params, written)
+  pure (params 0 written (fromMaybe [] fg.rootArgs), written)
   where
     collect : SM.SortedMap Nat OutputWrites -> List UOpNode -> Maybe (SM.SortedMap Nat OutputWrites)
     collect acc [] = Just acc
@@ -86,17 +86,18 @@ kernelBindings fg args scratch = do
         if scratch buf then collect acc ns else do
           (home, slot, arg) <- SM.lookup buf args
           guard (home == fg.root && arg.argMode == Unique)
-          let site = case SM.lookup slot acc of
-                Nothing => Writes slot (arrayElemTy arg.argTy) (Just ix)
-                Just w  => if w.common == Just ix then w else { common := Nothing } w
-          collect (SM.insert slot site acc) ns
+          let next = case SM.lookup slot acc of
+                Nothing => SM.insert slot (Writes slot (arrayElemTy arg.argTy) (Just ix)) acc
+                Just w => if maybe False (/= ix) w.common
+                            then SM.insert slot ({ common := Nothing } w) acc else acc
+          collect next ns
       _ => collect acc ns
 
-    params : Nat -> SM.SortedMap Nat OutputWrites -> List (Ty, OwnershipMode) -> List KernelParam
+    params : Nat -> SM.SortedMap Nat OutputWrites -> List BlockArg -> List KernelParam
     params _ _ [] = []
-    params i written ((t, mode) :: rest) =
+    params i written (a :: rest) =
       let access = if isJust (SM.lookup i written) then ParamReadWrite else ParamReadOnly
-      in MkKernelParam ("p" ++ show i) t access mode :: params (S i) written rest
+      in MkKernelParam ("p" ++ show i) a.argTy access a.argMode :: params (S i) written rest
 
 -- Step-by-step checked signed 64-bit interval arithmetic (catches intermediate
 -- overflow BEFORE cancellation such as 4*2^62 + 4*(-2^62) = 0).
@@ -146,11 +147,10 @@ i64RangeSum = foldlM i64RangeAdd (0, 0)
 
 isPow2Nat : Nat -> Bool
 isPow2Nat Z = False
-isPow2Nat n = let u : Bits64 = cast n in (u .&. (u - 1)) == 0
+isPow2Nat n = let u : Integer = cast n in (u .&. (u - 1)) == 0
 
-||| Physical launch argument. `SliceArg` carries explicit byte offset, slice
-||| length, total backing size, and power-of-two alignment so disjoint slices of
-||| one pooled allocation pass while overlapping writable slices are refused.
+||| A whole buffer promises natural element alignment. A slice names the
+||| allocation's alignment separately from its byte offset and byte extent.
 public export
 data LaunchArg : Type where
   IntArg    : Width -> Signedness -> Integer -> LaunchArg
@@ -161,27 +161,15 @@ data LaunchArg : Type where
   IndexArg  : (width : Width) -> {auto 0 supported : (width == W32 || width == W64) = True} ->
               (allocation : Nat) -> Vector len Nat -> LaunchArg
 
-record SliceDesc where
-  constructor MkSliceDesc
-  allocKey   : Nat
-  baseOff    : Nat
-  byteLen    : Nat
-  allocBytes : Nat
-  alignBytes : Nat
-  access     : ParamAccess
-  ty         : Ty
+-- A footprint needs the admitted byte count, not a second rendering of
+-- the original argument. Only an index snapshot can answer window queries.
+data IndexWindow : Type where
+  Snapshot : Width -> Vector n Nat -> IndexWindow
 
-bufferLayout : LaunchArg -> Maybe SliceDesc
-bufferLayout (BufferArg key access t bytes) =
-  Just (MkSliceDesc key 0 bytes bytes (max 1 (deviceStride (arrayElemTy t))) access t)
-bufferLayout (SliceArg key off len bytes align access t) =
-  Just (MkSliceDesc key off len bytes align access t)
-bufferLayout (IndexArg w key xs) =
-  let [<len] = shape xs
-      t = TInt w Signed
-      stride = deviceStride t
-  in Just (MkSliceDesc key 0 (stride * len) (stride * len) stride ParamReadOnly (TLArray 1 t))
-bufferLayout _ = Nothing
+data CheckedSlot = IntegerSlot Integer | BufferSlot Nat (Maybe IndexWindow)
+
+CheckedSlots : Type
+CheckedSlots = SM.SortedMap Nat CheckedSlot
 
 observe : Width -> Vector size Nat -> Nat -> Nat -> Either StorageFault IndexBounds
 observe w xs start endExclusive = do
@@ -216,72 +204,81 @@ record BackingEntry where
 Backings : Type
 Backings = SM.SortedMap Nat BackingEntry
 
-intervalsOverlap : (Nat, Nat) -> (Nat, Nat) -> Bool
-intervalsOverlap (a0, a1) (b0, b1) = a0 < b1 && b0 < a1
-
-||| Index each checked argument once. A common output span must fit the
-||| shortest writable slice, even when several results share one backing.
 export
-bindArguments : List KernelParam -> List LaunchArg -> Either StorageFault DomainEnv
-bindArguments ps args = do
+naturalAlignment : KernelParam -> Nat
+naturalAlignment p = max 1 (deviceStride (arrayElemTy p.ty))
+
+||| The selected access must fit both the allocation promise and the offset.
+||| Neither the slice length nor another argument establishes base alignment.
+export
+bindAligned : List (KernelParam, Nat) -> List LaunchArg -> Either StorageFault DomainEnv
+bindAligned ps args = do
   (m, output) <- validate 0 SM.empty SM.empty Nothing ps args
   pure (Domains (scalar m) (require m output) (indices m))
   where
-    compatibleTy : LaunchArg -> Ty -> Ty -> Bool
-    compatibleTy (IndexArg w _ _) pTy _ =
-      pTy == TLArray 1 (TInt w Signed) || pTy == TArray 1 (TInt w Signed)
-    compatibleTy _ pTy bTy = pTy == bTy
-
-    validate : Nat -> Backings -> SM.SortedMap Nat LaunchArg -> Maybe Nat -> List KernelParam -> List LaunchArg ->
-               Either StorageFault (SM.SortedMap Nat LaunchArg, Maybe Nat)
+    validate : Nat -> Backings -> CheckedSlots -> Maybe Nat -> List (KernelParam, Nat) -> List LaunchArg ->
+               Either StorageFault (CheckedSlots, Maybe Nat)
     validate _ _ m budget [] [] = Right (m, budget)
-    validate i seen m budget (p :: rest) (a :: more) = do
+    validate i seen m budget ((p, required) :: rest) (a :: more) = do
       let mismatch = Left (WrongArgument i)
-      (next, limit) <- case a of
-        IntArg w s x => if p.ty == TInt w s && interpBits w s x == x then Right (seen,budget) else mismatch
+      (next, slots, limit) <- case a of
+        IntArg w s x => if p.ty == TInt w s && interpBits w s x == x
+                          then Right (seen, SM.insert i (IntegerSlot x) m, budget) else mismatch
         ScalarArg (TInt _ _) => mismatch
-        ScalarArg t => if t == p.ty && isGpuScalarTy t then Right (seen,budget) else mismatch
-        _ => do
-          let Just sd = bufferLayout a | Nothing => mismatch
-              elemAlign = max 1 (deviceStride (arrayElemTy p.ty))
-              lo = sd.baseOff
-              hi = lo + sd.byteLen
-              entry = fromMaybe (MkBackingEntry sd.allocBytes [] False) (SM.lookup sd.allocKey seen)
-          unless (isArrayTy p.ty && compatibleTy a p.ty sd.ty && p.access == sd.access) (Left (WrongArgument i))
-          unless (isPow2Nat sd.alignBytes && sd.alignBytes >= elemAlign && natMod lo sd.alignBytes == 0)
-                 (Left (Misaligned i))
-          unless (hi <= sd.allocBytes && sd.allocBytes <= 0x7FFFFFFFFFFFFFFF) (Left (SliceOutside i))
-          when (entry.allocBytes /= sd.allocBytes) (Left (SizeConflict i))
-          let conflict = any (\(mode, t, s0, s1) =>
-                intervalsOverlap (lo, hi) (s0, s1)
-                && (p.passing /= Borrow || mode /= Borrow || arrayElemTy t /= arrayElemTy p.ty)) entry.slices
-          when conflict (Left (Overlap i))
-          let snapshot = case a of IndexArg {} => True; _ => False
-          when (snapshot && entry.indexed) (Left (DuplicateSnapshot i))
-          let updated = MkBackingEntry entry.allocBytes ((p.passing, p.ty, lo, hi) :: entry.slices) (snapshot || entry.indexed)
-              cap = if isOutputParam p then Just (maybe sd.byteLen (min sd.byteLen) budget) else budget
-          Right (SM.insert sd.allocKey updated seen, cap)
-      validate (S i) next (SM.insert i a m) limit rest more
+        ScalarArg t => if t == p.ty && isGpuScalarTy t then Right (seen,m,budget) else mismatch
+        BufferArg key access t bytes => buffer key 0 bytes bytes (naturalAlignment p) access t Nothing
+        SliceArg key off len bytes align access t => buffer key off len bytes align access t Nothing
+        IndexArg w key xs =>
+          let [<len] = shape xs
+              t = TInt w Signed
+              bytes = deviceStride t * len
+          in buffer key 0 bytes bytes (deviceStride t) ParamReadOnly (TLArray 1 t) (Just (Snapshot w xs))
+      validate (S i) next slots limit rest more
+      where
+        buffer : (key, lo, len, bytes, alignment : Nat) -> ParamAccess -> Ty -> Maybe IndexWindow ->
+                 Either StorageFault (Backings, CheckedSlots, Maybe Nat)
+        buffer key lo len bytes alignment access ty window = do
+          let el = arrayElemTy ty
+              compatible = p.ty == ty || (isJust window && p.ty == TArray 1 el)
+          unless (isArrayTy p.ty && compatible && p.access == access) (Left (WrongArgument i))
+          let hi = lo + len
+          unless (isPow2Nat alignment && isPow2Nat required && alignment >= required &&
+                  required >= naturalAlignment p && natMod lo required == 0) (Left (Misaligned i))
+          unless (hi <= bytes && bytes <= 0x7FFFFFFFFFFFFFFF) (Left (SliceOutside i))
+          let entry = fromMaybe (MkBackingEntry bytes [] False) (SM.lookup key seen)
+          when (entry.allocBytes /= bytes) (Left (SizeConflict i))
+          when (anyList (\(mode, t, s0, s1) => lo < s1 && s0 < hi &&
+                  (p.passing /= Borrow || mode /= Borrow || t /= el)) entry.slices) (Left (Overlap i))
+          when (isJust window && entry.indexed) (Left (DuplicateSnapshot i))
+          let updated = MkBackingEntry bytes ((p.passing, el, lo, hi) :: entry.slices) (isJust window || entry.indexed)
+              cap = if isOutputParam p then Just (maybe len (min len) budget) else budget
+          Right (SM.insert key updated seen, SM.insert i (BufferSlot len window) m, cap)
     validate _ _ _ _ _ _ = Left CountMismatch
 
-    scalar : SM.SortedMap Nat LaunchArg -> Nat -> Either StorageFault (Maybe Integer)
+    scalar : CheckedSlots -> Nat -> Either StorageFault (Maybe Integer)
     scalar m slot = case SM.lookup slot m of
-      Just (IntArg _ _ i) => Right (Just i)
+      Just (IntegerSlot i) => Right (Just i)
       _ => Left (MissingInteger slot)
 
-    require : SM.SortedMap Nat LaunchArg -> Maybe Nat -> StoragePort -> Nat -> Either StorageFault ()
+    require : CheckedSlots -> Maybe Nat -> StoragePort -> Nat -> Either StorageFault ()
     require m output port need = case port of
       ScratchBytes bytes => fits bytes
-      AtSlot slot => maybe (Left (MissingBuffer slot)) (fits . (.byteLen)) (SM.lookup slot m >>= bufferLayout)
+      AtSlot slot => case SM.lookup slot m of
+        Just (BufferSlot bytes _) => fits bytes
+        _ => Left (MissingBuffer slot)
       ResultBuffers => traverse_ fits output
       where
         fits : Nat -> Either StorageFault ()
         fits bytes = unless (need <= bytes) (Left (ShortBuffer port))
 
-    indices : SM.SortedMap Nat LaunchArg -> Nat -> Nat -> Nat -> Either StorageFault (Maybe IndexBounds)
+    indices : CheckedSlots -> Nat -> Nat -> Nat -> Either StorageFault (Maybe IndexBounds)
     indices m slot start endExclusive = case SM.lookup slot m of
-      Just (IndexArg w _ xs) => Just <$> observe w xs start endExclusive
+      Just (BufferSlot _ (Just (Snapshot w xs))) => Just <$> observe w xs start endExclusive
       _ => Left (MissingIndex slot)
+
+export
+bindArguments : List KernelParam -> List LaunchArg -> Either StorageFault DomainEnv
+bindArguments = bindAligned . map (\p => (p, naturalAlignment p))
 
 ||| Row separation forbids broadcast destinations (`pitch == 0` refused).
 public export

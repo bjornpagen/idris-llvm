@@ -94,8 +94,8 @@ rejectSpec key err = do
 -- substitution so the recursive change remains visible to the caller.
 describeGrowth : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> {auto s : Ref Syn SyntaxInfo} ->
                  Name -> List (Name, ParamStep) -> LocalEnv vs -> List (Term vs) ->
-                 Nat -> StaticArg -> StaticArg -> Core String
-describeGrowth nm steps env args slot prev next = do
+                 Nat -> (StaticArg, Nat) -> (StaticArg, Nat) -> Core String
+describeGrowth nm steps env args slot (prev, oldSize) (next, newSize) = do
   st <- get LSt
   let params = st.activeFn.curFnNames
       inner = minus (envSize env).size st.activeFn.curFnArity
@@ -104,10 +104,10 @@ describeGrowth nm steps env args slot prev next = do
         let name = if i < inner then Nothing else getAt (minus i inner) params
         in Ref EmptyFC Bound (fromMaybe (UN Underscore) name)
       start = "repeated specialization growth in " ++ show nm ++ ", slot " ++ show (S slot)
-           ++ " grew from " ++ show (staticArgSize prev) ++ " to " ++ show (staticArgSize next) ++ " term nodes"
+           ++ " grew from " ++ show oldSize ++ " to " ++ show newSize ++ " key nodes"
   let Just (param, arg) = specializationArg slot steps args | _ => pure start
   term <- case closeUnderEnv localName env arg of
-    t@(Meta {}) => normaliseTypeTerm t
+    t@(Meta {}) => normaliseHead t
     t => toFullNames t
   pure (start ++ ". The call passes " ++ show param ++ " as " ++ show term ++ rankChange prev next)
   where
@@ -172,7 +172,7 @@ mutual
       Just (SpecResolved info) => ok info
       Just (SpecPending info)  => ok info
       Just (SpecRejected err)  => failE err
-      Nothing => pastWritten (bimap fst (map (map (.chainDepth)) . (>>= head') . NameMap.lookup fullN)) fullN (\most => enterSpecialization most fullN inputs curStack) >>= \case
+      Nothing => pastWritten (bimap fst (map (map growthDepth) . (>>= head') . NameMap.lookup fullN)) fullN (\most => enterSpecialization most fullN inputs curStack) >>= \case
         Left (slot, prev, next) => do
           msg <- describeGrowth fullN (maybe [] (.steps) params) lenv args slot prev next
           rejectSpec key (refuse RefPolymorphism (fromMaybe fc origin.diagFc) msg

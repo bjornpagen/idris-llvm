@@ -10,6 +10,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.Demand
 import UOp.Pass.InlineGraph
 import UOp.Types
 
@@ -26,7 +27,7 @@ public export
 data ScopeShape = SingleRegion | TreeRegions | HasJoins | HasScopedArgs
 
 public export
-data UniqueUse = NoUnique | Preserved | Carries Nat Nat | Forwarded | ConsumesUnique
+data UniqueUse = NoUnique | Preserved | Carries Nat Nat | WrapsSelf | Forwarded | ConsumesUnique
 
 public export
 data RootShape = RootOther | RootReturn | RootTrivialTail
@@ -71,39 +72,54 @@ combineUnique ConsumesUnique _              = ConsumesUnique
 combineUnique _              ConsumesUnique = ConsumesUnique
 combineUnique Forwarded      _              = Forwarded
 combineUnique _              Forwarded      = Forwarded
+combineUnique WrapsSelf      _              = Forwarded
+combineUnique _              WrapsSelf      = Forwarded
 combineUnique (Carries a b)  (Carries c d)  = if a == c && b == d then Carries a b else Preserved
 combineUnique _              _              = Preserved
+
+-- Mark each occurrence before visiting paths. Once a parent is known,
+-- a child never needs to follow that parent's ancestry again.
+data Usage = HereOnly | ThroughParent Bool
 
 -- Non-consuming Unique use: forwarded intact once along every exit path,
 -- never destructured/mutated/escaped, with no parent/child or jump aliasing.
 classifyUniqueParam : STMap UOpId s UOpNode -> STMap RegionId s RegionNode ->
-                      FnGraph -> RegionNode -> Bool -> UOpId -> Nat -> ST s UniqueUse
-classifyUniqueParam nm rm fg root leafOk p sid = do
-  usedRgns <- newSTBitSet (regionCapacity fg)
-  okRef <- newSTRef True
-  forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $
-    let occ = count (== p) nd.src in
-    whenST (occ > 0) $ do
-      already <- testBitST usedRgns nd.home
-      fwd <- case nd.instr of
-        InstReturn            => pure True
-        InstCall _            => pure True
-        InstTailCall _        => pure True
-        InstCon _ _ FreshCell => do
-          True <- pure (foldl (\k, x => k + count (== nd.nodeId) x.src) 0 fg.nodes == 1) | False => pure False
-          Just r <- lookupST rm nd.home | Nothing => pure False
-          Just t <- lookupST nm r.term | Nothing => pure False
-          pure ((t.op == OpReturn || t.op == OpTailCall) && count (== nd.nodeId) t.src == 1)
-        _ => pure False
-      ifST (occ == 1 && not already && fwd)
-        (setBitST usedRgns nd.home) (writeSTRef okRef False))
-  ifST (not !(readSTRef okRef)) (pure ConsumesUnique) $
-    walkRegions usedRgns NoUnique fg.regions
+                      STMap UOpId s (List UOpId) -> FnGraph -> RegionNode -> Nat -> Bool -> UOpId -> Nat -> ST s UniqueUse
+classifyUniqueParam nm rm readers fg root regions leafOk p sid = do
+  usedRgns <- newSTTable (regionCapacity fg)
+  uses <- lookupOrST readers p []
+  True <- allListST (forward usedRgns) uses | False => pure ConsumesUnique
+  walkRegions (onPath usedRgns regions) NoUnique fg.regions
   where
-    chainCount : STSet RegionId s -> Nat -> RegionId -> ST s Nat
-    chainCount _ Z _ = pure 0
-    chainCount bits (S k) r = pure ((if !(testBitST bits r) then 1 else 0) +
-      !(maybe (pure 0) (maybe (pure 0) (chainCount bits k) . (.parent)) !(lookupST rm r)))
+    forward : STMap RegionId s Usage -> UOpId -> ST s Bool
+    forward used u = do
+      Just nd <- lookupST nm u | Nothing => pure False
+      False <- containsST used nd.home | True => pure False
+      insertST used nd.home HereOnly
+      case nd.instr of
+        InstReturn => pure True
+        InstCall _ => pure True
+        InstTailCall _ => pure True
+        InstCon _ _ FreshCell => do
+          [only] <- lookupOrST readers u [] | _ => pure False
+          Just r <- lookupST rm nd.home | Nothing => pure False
+          Just t <- lookupST nm only | Nothing => pure False
+          pure (only == r.term && (t.op == OpReturn || t.op == OpTailCall))
+        _ => pure False
+
+    onPath : STMap RegionId s Usage -> Nat -> RegionId -> ST s (Maybe Bool)
+    onPath _ Z _ = pure Nothing
+    onPath uses (S k) r = do
+      mark <- lookupST uses r
+      case mark of
+        Just (ThroughParent seen) => pure (Just seen)
+        _ => do
+          Just rn <- lookupST rm r | Nothing => pure Nothing
+          Just prior <- maybe (pure (Just False)) (onPath uses k) rn.parent | Nothing => pure Nothing
+          False <- pure (prior && isJust mark) | True => pure Nothing
+          let seen = prior || isJust mark
+          insertST uses r (ThroughParent seen)
+          pure (Just seen)
 
     plain : UOpId -> ST s Bool
     plain u = map (maybe (maybe False (independentValue . argTy . snd) (parameterAt root u))
@@ -116,22 +132,27 @@ classifyUniqueParam nm rm fg root leafOk p sid = do
       Just c <- lookupST nm v | Nothing => pure ConsumesUnique
       InstCon s k FreshCell <- pure c.instr | _ => pure ConsumesUnique
       let (pre, _ :: post) = break (== p) c.src | _ => pure ConsumesUnique
-      True <- pure (s /= sid) | False => pure Forwarded
+      -- A one-statement leaf puts this exact input back in its own
+      -- family. Exposing it can make the caller's reset mandatory.
+      False <- pure (s == sid)
+        | True => ifST (regions == 1 && r.stmts == [v] && c.home == r.rgnId)
+                    (map (\ok => if ok then WrapsSelf else Forwarded) (allListST plain (pre ++ post)))
+                    (pure Forwarded)
       True <- pure (c.home == r.rgnId && take 1 (reverse r.stmts) == [v]) | False => pure Preserved
       map (\sc => if sc then Carries s k else Preserved) (allListST plain (pre ++ post))
 
-    walkRegions : STSet RegionId s -> UniqueUse -> List RegionNode -> ST s UniqueUse
+    walkRegions : (RegionId -> ST s (Maybe Bool)) -> UniqueUse -> List RegionNode -> ST s UniqueUse
     walkRegions _ prior [] = pure (if not leafOk then Forwarded else case prior of
       NoUnique => ConsumesUnique
       _ => prior)
-    walkRegions bits prior (r :: rs) = do
+    walkRegions path prior (r :: rs) = do
       Just t <- lookupST nm r.term | Nothing => pure ConsumesUnique
-      c <- chainCount bits (S (length fg.regions)) r.rgnId
-      ifST (c > 1 || (t.op == OpJump && c /= 0) || ((t.op == OpReturn || t.op == OpTailCall) && c /= 1))
+      Just seen <- path r.rgnId | Nothing => pure ConsumesUnique
+      ifST ((t.op == OpJump && seen) || ((t.op == OpReturn || t.op == OpTailCall) && not seen))
         (pure ConsumesUnique) $
-        ifST (not leafOk) (walkRegions bits prior rs) $ case t.instr of
-          InstReturn => returnUse r t >>= \u => walkRegions bits (combineUnique prior u) rs
-          _ => walkRegions bits (if elem t.op [OpCrash, OpSwitch, OpJump] then prior else Forwarded) rs
+        ifST (not leafOk) (walkRegions path prior rs) $ case t.instr of
+          InstReturn => returnUse r t >>= \u => walkRegions path (combineUnique prior u) rs
+          _ => walkRegions path (if elem t.op [OpCrash, OpSwitch, OpJump] then prior else Forwarded) rs
 
 -- A forwarding switch chooses how to wrap one common call. Record its
 -- argument order before considering any substitution at a call site.
@@ -190,10 +211,6 @@ stepScan (MkScan cur mf ex jn cnt) nd =
   in MkScan next (mf || op == OpMemoForce) (ex || op == OpReturn || op == OpTailCall)
             (jn || op == OpJump) (S cnt)
 
-isUniqueSumArg : BlockArg -> Bool
-isUniqueSumArg (MkBlockArg _ (TSum _) Unique) = True
-isUniqueSumArg _ = False
-
 public export
 classifyFnST : FnGraph -> ST s FnInlineInfo
 classifyFnST fg = case fastRootRegion fg of
@@ -224,13 +241,15 @@ classifyFnST fg = case fastRootRegion fg of
         noNonRootArgs = all (\rn => rn.rgnId == fg.root || null rn.args) fg.regions
         scShape = if hasJoin then HasJoins else if not noNonRootArgs then HasScopedArgs
                   else if nRgns == 1 then SingleRegion else TreeRegions
-        rootUniques = filter isUniqueSumArg root.args
-    uUse <- ifST (any (\rn => rn.rgnId /= fg.root && any isUniqueSumArg rn.args) fg.regions)
+        rootUniques = filter uniqueSumArg root.args
+    uUse <- ifST (any (\rn => rn.rgnId /= fg.root && any uniqueSumArg rn.args) fg.regions)
               (pure ConsumesUnique) $ ifST (null rootUniques) (pure NoUnique) $ do
                 rm <- loadRgnTblST fg.regions
+                readers <- newSTTable emptyBound
+                forEachST fg.nodes (indexReaders readers)
                 foldListST (\cur, a => case (cur, a.argTy) of
                   (ConsumesUnique, _) => pure ConsumesUnique
-                  (_, TSum sid) => map (combineUnique cur) (classifyUniqueParam nm rm fg root leafOk a.argId sid)
+                  (_, TSum sid) => map (combineUnique cur) (classifyUniqueParam nm rm readers fg root nRgns leafOk a.argId sid)
                   _ => pure cur) NoUnique rootUniques
     swParamIdx <- classifySwitch nm root fg rt
     let ownedNL = all (\a => a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) root.args

@@ -130,48 +130,8 @@ callClause : {0 bound, r : Nat} -> Rec bound -> PRead -> (0 _ : LT r bound) ->
 callClause rec env lt w mlhs ind s = rec.call env lt (NTClause w mlhs ind) s
 
 ------------------------------------------------------------------------------
--- Sequencing: every production below is a chain of these
+-- Delimiter & Lookahead Helpers (built on `Parser.Source` sequencing primitives)
 ------------------------------------------------------------------------------
-
-||| The next step of a production that has already made the progress `seen`.
-||| The rest of the production gets the progress made in all; an error ends it.
-||| A production names each new state `st`, so that no step can read an old one.
-export %inline
-andThen : {0 c0, c1 : Bool} -> {0 mid, rem : Nat} -> (0 seen : Step c0 mid rem) -> IO (PRes c1 mid a) ->
-          ({0 r : Nat} -> (0 _ : Step (c0 || c1) r rem) -> PState r -> a -> IO (PRes c rem b)) ->
-          IO (PRes c rem b)
-andThen seen act rest = case !act of
-  DOk step st v => rest (stepAdd seen step) st v
-  DErr st sev es => pure (DErr st sev es)
-
-||| A layout check between two steps: it moves nothing.
-export %inline
-andCheck : IO (PCheck mid) -> (PState mid -> IO (PRes c rem b)) -> IO (PRes c rem b)
-andCheck act rest = case !act of
-  DCOk st => rest st
-  DCErr st sev es => pure (DErr st sev es)
-
-export %inline
-mapRes : (a -> b) -> IO (PRes c rem a) -> IO (PRes c rem b)
-mapRes f act = case !act of
-  DOk step st v => pure (DOk step st (f v))
-  DErr st sev es => pure (DErr st sev es)
-
-||| What `mk` makes of the value of a step from `st` and of the place it was read from.
-export %inline
-located : PRead -> PState rem -> (FC -> a -> b) -> IO (PRes c rem a) -> IO (PRes c rem b)
-located env st mk act =
-  let start = dsPos st in
-  case !act of
-    DOk step st1 v => do
-      fc <- spanFCIO env start (dsPos st1)
-      pure (DOk step st1 (mk fc v))
-    DErr st1 sev es => pure (DErr st1 sev es)
-
-||| Take one token, which stands for `v`.
-export %inline
-tokenAs : a -> PRead -> PState rem -> IO (PRes True rem a)
-tokenAs v env st = mapRes (const v) (stepToken env st)
 
 ||| The known word the next token is, if it is one.
 export
@@ -194,8 +154,8 @@ pragmaHere env st = do
       pure (pragmaAt (cast ax))
 
 %inline
-enclosed : Reserved -> Reserved -> PRead -> PState rem ->
-           ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes True r a)) ->
+enclosed : {0 consumes : Bool} -> Reserved -> Reserved -> PRead -> PState rem ->
+           ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes consumes r a)) ->
            IO (PRes True rem a)
 enclosed opening closing env st p =
   andThen StepSame (expectSym opening env st) $ \lt, st, _ =>
@@ -205,8 +165,8 @@ enclosed opening closing env st p =
 
 -- Wrap `p` in `(` ... `)`
 export
-parens : PRead -> PState rem ->
-         ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes True r a)) ->
+parens : {0 consumes : Bool} -> PRead -> PState rem ->
+         ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes consumes r a)) ->
          IO (PRes True rem a)
 parens = enclosed SymParen SymParenClose
 
@@ -216,6 +176,13 @@ curly : PRead -> PState rem ->
         ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes True r a)) ->
         IO (PRes True rem a)
 curly = enclosed SymBrace SymBraceClose
+
+-- Wrap `p` in `[` ... `]`
+export
+brackets : PRead -> PState rem ->
+           ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes True r a)) ->
+           IO (PRes True rem a)
+brackets = enclosed SymBracket SymBracketClose
 
 export
 parseSimpleNamedArg : PRead -> PState rem -> IO (PRes True rem Ident)
@@ -405,7 +372,7 @@ parseDataOpts env acc le st = do
   if t /= TOK_SYM_BRACKET then pure (DOk StepSame st [])
     else
       optWith [] st (\s =>
-        mapRes forget $ enclosed SymBracket SymBracketClose env s $ \lt, s =>
+        mapRes forget $ brackets env s $ \lt, s =>
           parseSepBy1 acc (transitive (lteSuccLeft lt) le) s (expectSym SymComma env)
             (\leStep, s' => parseDataOpt env acc (transitive leStep (transitive (lteSuccLeft lt) le)) s'))
 

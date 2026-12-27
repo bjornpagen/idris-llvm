@@ -22,10 +22,12 @@ import UOp.Types
 -- Build the bound projection once for a family read at many positions.
 -- A missing coordinate never selects an element in another family.
 export
-record Slots a where
-  constructor BoundSlots
-  width : Nat
-  values : Vector width a
+data Slots : Type -> Type where
+  BoundSlots : (width : Nat) -> Vector width a -> Slots a
+
+export
+slotCount : Slots a -> Nat
+slotCount (BoundSlots n _) = n
 
 export
 slotsOf : List a -> Slots a
@@ -37,7 +39,7 @@ slotAt k (BoundSlots n xs) = map (index1 xs) (checkIndex n k)
 
 export
 slotsList : Slots a -> List a
-slotsList row = mapMaybe (\k => slotAt k row) [0 .. row.width]
+slotsList (BoundSlots _ xs) = toList xs
 
 public export
 ConstructorRows : Type

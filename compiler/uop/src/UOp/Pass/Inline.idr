@@ -9,13 +9,13 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
-import UOp.HashName
 import UOp.Op
 import UOp.Pass.Dce
 import UOp.Pass
@@ -33,6 +33,7 @@ import UOp.Pass.OptNotes
 import UOp.Pass.ProfileHints
 import UOp.Pass.Rewrite
 import UOp.Pass.RewritePure
+import UOp.Pass.Sweep
 import UOp.Rust
 import UOp.Typed
 import UOp.Types
@@ -146,6 +147,19 @@ bindFormals fresh (ra :: ras) (p :: rest) = let fa = argFormal p in if fa.argId 
     map (\(mfs, mos) => (fs ++ mfs, (a.argId, sid, cid, map argId fs) :: mos)) (bindFormals (spanning (.argId) fresh fs) ras rest)
 bindFormals _ _ _ = Nothing
 
+data LocalFold : InlineTask -> Type where
+  LocalFields : ConstructorRows -> LocalFold FoldFields
+  LocalSwitches : LocalFold FoldSwitches
+
+foldLocalST : LocalFold task -> (1 edit : InlineEdit task) -> ST s (FnGraph, Bool)
+foldLocalST choice edit = finishInline edit $ \g => do
+  change <- case choice of
+    LocalFields rows => projectFieldsST rows g
+    LocalSwitches => foldConstSwitchesST g
+  case the (Edit g) change of
+    Keep => pure (g, False)
+    Replace root ns rs => pure (MkFnGraph g.fnId g.fnName g.retTy root ns rs, True)
+
 ||| Specialize a consumer directly from checked argument choices.
 specializeST : Worker -> FnGraph -> List (ParamArg rows env) -> Bool -> ST s (Either VerifyError FnGraph)
 specializeST w f args retargetSelf = do
@@ -161,7 +175,7 @@ specializeST w f args retargetSelf = do
         Nothing => if isJust (SM.lookup n.nodeId sub) then Nothing else let n1 = withNodeSrc n (remapSrc (\u => fromMaybe u (SM.lookup u sub)) n.src) in
           Just $ if retargetSelf && isSelfCall f.fnId n1 then retargetCall n1 w.self (concatMap (\u => maybe [u] (\(_, _, _, fs) => fs) (SM.lookup u om)) n1.src) else n1) f.nodes
       rgns1 = map (\r => let r1 = retainBindings r (filter (\u => isNothing (SM.lookup u sub) && isNothing (SM.lookup u tags)) r.stmts) in if r1.rgnId == f.root then { args := formals } r1 else r1) f.regions
-  (g2, _) <- foldConstSwitchesST (InlinedBody (MkFnGraph w.self w.name f.retTy f.root nodes1 rgns1) ())
+  (g2, _) <- foldLocalST LocalSwitches (InlinedBody (MkFnGraph w.self w.name f.retTy f.root nodes1 rgns1) ())
   -- Only uses surviving the switch fold need a rebuilt constructor.
   -- Subtract their ids in one walk and emit in original formal order.
   let unused = if null opened then om else foldl (\m, n => foldl (flip SM.delete) m n.src) om g2.nodes
@@ -336,11 +350,12 @@ data Consumer : (0 rows : ConstructorRows) -> Type where
   Reads : (body : FnGraph) -> Survival -> Work -> Rec -> List (ConsumerSlot rows body.fnId (List (UOpNode, Nat))) -> Consumer rows
 record Planner (0 s : Type) (rows : ConstructorRows) (env : TypeEnv) where
   constructor Search
+  nameFor   : FnId -> String
   originals : FnFacts (Maybe (FnGraph, Maybe Survival, Work))
   promised  : STSet FnId s
   consumers : STMap FnId s (Maybe (Consumer rows))
   heads     : STMap FnId s (Slots BlockArg, SwitchInput, Instruction, Nat)
-  emit      : STRef s (SM.SortedMap (FnId, List (Maybe (Nat, Nat))) (Maybe (Worker, Work)), List FnGraph, (Nat, Bound Functions), InlineStats)
+  emit      : STRef s (SM.SortedMap (FnId, List (Maybe (Nat, Nat))) (Maybe (Worker, Work)), List FnGraph, Bound Functions, InlineStats)
   routes    : STRef s (SM.SortedMap (FnId, Nat, (FnId, List (Maybe (Nat, Nat)))) (Maybe (Worker, Maybe (Consumer rows))))
   optNotes  : OptNoteLog s
   error     : STRef s (Maybe VerifyError)
@@ -426,12 +441,12 @@ argument _ _ _ (PlainSlot a, u) = pure (PassArg a u, (0, 0, 0))
 argument _ _ _ (FoldingSlot a _ _ _, u) = pure (PassArg a u, (0, 0, 0))
 register : Planner s rows env -> (Worker -> ST s (Either VerifyError FnGraph)) -> ST s (Maybe (Worker, FnGraph))
 register st build = do
-  (sel, ws, (number, end), sts) <- readSTRef st.emit
+  (sel, ws, end, sts) <- readSTRef st.emit
   let (fn, next) = allot end
-      w = AtWorker fn ("__idris_demand_" ++ show number)
+      w = AtWorker fn (st.nameFor fn)
   Right made <- build w | Left err => writeSTRef st.error (Just (ErrInFunction w.name err)) >> pure Nothing
   let f = settleInline (InlinedBody made ())
-  writeSTRef st.emit (sel, f :: ws, (S number, next), sts)
+  writeSTRef st.emit (sel, f :: ws, next, sts)
   pure (Just (w, f))
 hasUniqueRgn : FnGraph -> Bool
 hasUniqueRgn f = any (\r => any (\a => a.argMode == Unique) r.args) f.regions
@@ -594,13 +609,18 @@ planBody st edges held = do
 
 planWorkers : OptNotesConfig -> (imports : RustRegistry) -> (input : Program PhPostDefunc imports) ->
               (0 ok : LinkedProof PhPostDefunc imports (programModule input)) ->
-              Either InlineFailure (ConstructorPlan imports, List OptNote)
-planWorkers cfg imports input _ = do
-  (p, demands) <- mapFst DemandFailure (discoverDemands imports input)
+              Either InlineFailure (p : ConstructorPlan imports **
+                (LinkedProof PhPostDefunc imports (programModule p.program), List OptNote))
+planWorkers cfg imports input valid = do
+  -- Fresh ids have distinct decimal stems. An underscore suffix can
+  -- only be needed for a label already present in the input.
+  let used = moduleLabels (programModule input)
+      label : FnId -> String
+      label fn = freshLabel used ("__idris_demand_" ++ show fn.ordinal)
+  (p, demands) <- mapFst DemandFailure (discoverDemands imports label input valid)
   runST (\s => do
     let m = programModule p
         rows = constructorRows m.sums
-        startId = foldl (\acc, f => if fastHasPrefix "__idris_demand_" f.fnName then maybe acc (max acc . S) (parseNatSuffix f.fnName 15) else acc) (length m.fns) m.fns
     edges <- callEdgesST {s} m
     promised <- carriersST hasUniqueRgn m edges
     (targets, fixed) <- foldListST (\(ts, roots), f => do
@@ -609,16 +629,22 @@ planWorkers cfg imports input _ = do
           surv = if local && not (hasUniqueRgn f) then Just (if externalCalls demands f.fnId <= 1 && not carries then Retires else Survives) else Nothing
       pure ((f.fnId, Just (f, surv, measure f)) :: ts, if local then roots else f.fnId :: roots)) ([], []) m.fns
     err <- newSTRef (the (Maybe VerifyError) Nothing)
-    st <- the (ST s (Planner s rows (moduleTypeEnv m))) (pure (Search (factsFrom Nothing m.nextFn targets) promised !(newSTTable m.nextFn) !(newSTTable m.nextFn)
-      !(newSTRef (SM.empty, [], (startId, m.nextFn), emptyInlineStats)) !(newSTRef SM.empty) !(newOptNoteLog cfg) err))
+    st <- the (ST s (Planner s rows (moduleTypeEnv m))) (pure (Search label (factsFrom Nothing m.nextFn targets) promised !(newSTTable m.nextFn) !(newSTTable m.nextFn)
+      !(newSTRef (SM.empty, [], m.nextFn, emptyInlineStats)) !(newSTRef SM.empty) !(newOptNoteLog cfg) err))
     bodies <- mapListST (planBody st edges) p.bodies
     Nothing <- readSTRef err | Just e => pure (Left (DemandFailure e))
-    (_, ws, (_, end), stats) <- readSTRef st.emit
+    (_, ws, end, stats) <- readSTRef st.emit
     let made = withBodies p end (bodies ++ map fresh (reverse ws))
     Right ok <- pure (linkProgram made) | Left e => pure (Left (PlanFailure e))
-    pure (Right (Planned made ok rows stats m.nextFn fixed, !(readOptNotesST st.optNotes))))
+    pure (Right (Planned made ok rows stats m.nextFn fixed ** (ok, !(readOptNotesST st.optNotes)))))
 
-||| Mutable interprocedural environment scoped to region `s`.
+-- Caller and callee ids survive replanning. Node and region ids do not.
+History : Type
+History = SM.SortedMap (FnId, Maybe Nat) ()
+
+Reentries : Type
+Reentries = SM.SortedMap FnId History
+
 record STInlineEnv (0 s : Type) where
   constructor MkSTInlineEnv
   entry         : FnId
@@ -636,6 +662,7 @@ record STInlineEnv (0 s : Type) where
   profile        : ProfileHints
   allowRetained  : Bool
   copiedRetained : STRef s Bool
+  reentries      : STRef s Reentries
 
 graphAt : STInlineEnv s -> FnId -> ST s (Maybe FnGraph)
 graphAt env fn = map (map (.graph)) (lookupST env.fnsTbl fn)
@@ -1321,8 +1348,8 @@ cleanupAfterInlineST env fg = do
   (g1, mCnt) <- inlineNonEscapingMemosST (InlinedBody fg ())
   (g1b, _)   <- ifConvertPureSwitchesST g1
   (g2, j1)   <- simplifyJoinsST g1b
-  (g3, _)    <- foldLocalConFieldsST env.sumTbl (InlinedBody g2 ())
-  (g4, _)    <- foldConstSwitchesST (InlinedBody g3 ())
+  (g3, _)    <- foldLocalST (LocalFields env.sumTbl) (InlinedBody g2 ())
+  (g4, _)    <- foldLocalST LocalSwitches (InlinedBody g3 ())
   (g4b, _)   <- ifConvertPureSwitchesST g4
   (g5, j2)   <- simplifyJoinsST g4b
   (g6, _)    <- collapseBoolSwitchesST g5
@@ -1514,6 +1541,7 @@ admitWholeBody (MkFnInlineInfo _ _ ConsumesUnique _ _ _ _ _ _ _ _) _ _ _ = Left 
 admitWholeBody (MkFnInlineInfo op sc NoUnique _ ex _ _ _ _ _ _) t r c = admitOp op () ex sc t r c
 admitWholeBody (MkFnInlineInfo op sc Preserved _ ex _ _ _ _ _ _) t r c = admitOp op () ex sc t r c
 admitWholeBody (MkFnInlineInfo op sc (Carries _ _) _ ex _ _ _ _ _ _) t r c = admitOp op () ex sc t r c
+admitWholeBody (MkFnInlineInfo op sc WrapsSelf _ ex _ _ _ _ _ _) t r c = admitOp op () ex sc t r c
 admitWholeBody (MkFnInlineInfo op sc Forwarded _ ex _ _ _ _ _ _) t r c = admitOp op () ex sc t r c
 
 -- Profitability / cost over an already-checked `Admitted` witness.
@@ -1521,6 +1549,10 @@ priceWholeBody : (info : FnInlineInfo) -> (tail, ret : Bool) ->
                  (cnt, cNodes, cRgns : Nat) -> (hotCaller, hotEdge : Bool) ->
                  Admitted info.opClass info.uniqueUse info.hasExitVal ret cnt ->
                  Either OptDeclineReason (Expansion, Bool)
+-- The retained tail must expose the same ownership transfer to Perceus
+-- regardless of unrelated uses and caller profile.
+priceWholeBody (MkFnInlineInfo LeafClean SingleRegion WrapsSelf RootReturn True _ _ _ _ _ _)
+               True True _ _ _ _ _ (AdmitCopy _ _ _) = Right (Body False, False)
 priceWholeBody info tail ret cnt cNodes cRgns hotCaller hotEdge adm =
   let fits = (cNodes <= 256 && cRgns <= 16) || (tail && hotCaller && cNodes <= 384 && cRgns <= 32)
       small = info.nodeCount <= 48 && info.rgnCount <= 4
@@ -1624,11 +1656,6 @@ peel env scope key cal root info site known = do
   plan <- preserveFieldOwners env scope site arg candidate
   pure (map (Arm cid r) plan)
 
--- A recursive edge can reappear after cleanup. Distinguish each known
--- constructor arm from a complete body, independently of renumbered SSA ids.
-Action : Type
-Action = (FnId, Maybe Nat)
-
 -- A leaf removes a direct call without adding one. It can reappear when
 -- inlining another case block exposes an independent call to the same leaf.
 data Progress = Stable | FewerCalls | Expanded
@@ -1639,8 +1666,8 @@ record Sweep (0 s : Type) where
   source : FnGraph
   curNodes : STRef s Nat
   curRgns : STRef s Nat
-  prior : SM.SortedMap Action ()
-  history : STRef s (SM.SortedMap Action ())
+  prior : History
+  history : STRef s History
   changed : STRef s Progress
 
 visit : STInlineEnv s -> Sweep s -> Maybe KnownArm -> UOpId -> ST s ()
@@ -1692,8 +1719,7 @@ visit env sweep arm u = do
   Just choice <- pure mChoice
     | Nothing => note (OptDeclined (if retained && not env.allowRetained then DeclInlineRetained
                    else either id (const (DeclInlineMultiUseTooLarge count info.rgnCount info.nodeCount)) wholeRes))
-  let label : Action
-      label = (ci, case choice of
+  let label = (ci, case choice of
         Body _ => Nothing
         Arm c _ _ => Just c)
       leaf = case (choice, info.opClass) of
@@ -1715,7 +1741,11 @@ visit env sweep arm u = do
         deleteST env.infoTbl ci
       _ => do
         decCallCountST env ci
-        targetsST (additions edit) (incCallCountST env)
+        -- Remember a peel across plans only if it put its own callee back.
+        targetsST (additions edit) (\j => do
+          incCallCountST env j
+          whenST (j == ci) (modifySTRef env.reentries (\m =>
+            SM.insert caller.fnId (SM.insert label () (fromMaybe SM.empty (SM.lookup caller.fnId m))) m)))
     -- Once the cycle closes, do not copy the same switch into its
     -- non-recursive entry. Its call count and graph remain authoritative.
     case (info.switchInput, choice) of
@@ -1753,7 +1783,7 @@ finishSweep env i progress sites f = do
 
 -- Process every site in the snapshot, even when an earlier splice moves
 -- it to a join. Only a new action can expose another set of sites.
-sweepCaller : STInlineEnv s -> FnId -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Progress
+sweepCaller : STInlineEnv s -> FnId -> STRef s History -> Sites -> ST s Progress
 sweepCaller env i history sites = do
   Just f <- graphAt env i | Nothing => pure Stable
   True <- pure (case sites of LocalCalls => anyList isCallNode f.nodes; Inherited xs _ => not (null xs))
@@ -1908,55 +1938,49 @@ supplies env components = do
 
 runInlinePeelST : STInlineEnv s -> List (List FnId) -> ST s ()
 runInlinePeelST env components = do
-  -- During one caller's expansion every other body is fixed or retired.
-  -- Each has at most one root switch and one complete-body action. Each
-  -- expanding sweep consumes at least one distinct action. Between them
-  -- each leaf-only sweep strictly decreases the current number of calls.
+  -- At most one body and one action per constructor per callee.
   let width = foldl (\n, (_, ctors) => max n (length ctors)) 0 env.sums
       actions = env.end.size * S width
-      drain : STRef s (SM.SortedMap Action ()) -> FnId -> ST s Bool
-      drain h i = do
-        did <- newSTRef False
-        whileFuelST (S actions) (do
-          Just g <- graphAt env i | Nothing => pure False
-          ch <- expand h i g.nodes
-          whenST ch (writeSTRef did True)
-          pure ch)
-        readSTRef did
-  -- Small multi-node SCCs (e.g. mutual tail-recursion through lifted helpers)
-  -- get 2 passes with persistent per-member history so cleanup exposes tail inlines.
+      resume : FnId -> ST s (STRef s History)
+      resume i = newSTRef (fromMaybe SM.empty (SM.lookup i !(readSTRef env.reentries)))
   forEachST components (\component => do
-    let sz = length component
-    hs <- mapListST (\i => map (i,) (newSTRef (the (SM.SortedMap Action ()) SM.empty))) component
-    whileFuelST (if sz >= 2 && sz <= 8 then 2 else 1) (do
-      anyChanged <- newSTRef False
-      forEachST hs (\(i, h) => whenST !(drain h i) (writeSTRef anyChanged True))
-      readSTRef anyChanged))
-  pending <- supplies env components
-  forEachST pending (\(i, atoms) => do
-    h <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
+    hs <- mapListST (\i => map (i,) (resume i)) component
+    -- Another member can expose a call. Each revisit spends a new action.
+    whileFuelST (case hs of [_] => 1; _ => S (length hs * actions))
+      (foldListST (drain (S actions)) False hs))
+  forEachST !(supplies env components) (\(i, atoms) => do
+    h <- resume i
     _ <- sweepCaller env i h atoms
-    ignore (drain h i))
+    ignore (drain (S actions) False (i, h)))
   where
-    expand : STRef s (SM.SortedMap Action ()) -> FnId -> List UOpNode -> ST s Bool
+    -- A leaf sweep removes a call and adds none. Expansion resets that
+    -- measure but consumes an action, even when cleanup renumbers the body.
+    expand : FnId -> STRef s History -> List UOpNode -> ST s Bool
     expand _ _ [] = pure False
-    expand history i (_ :: rest) = do
+    expand i history (_ :: rest) = do
       case !(sweepCaller env i history LocalCalls) of
         Stable => pure False
         Expanded => pure True
-        FewerCalls => expand history i rest
+        FewerCalls => expand i history rest
+
+    drain : Nat -> Bool -> (FnId, STRef s History) -> ST s Bool
+    drain Z changed _ = pure changed
+    drain (S k) changed member@(i, h) = do
+      Just g <- graphAt env i | Nothing => pure changed
+      True <- expand i h g.nodes | False => pure changed
+      drain k True member
 
 -- Prepare every definition against the same constructor rows. Cleanup
 -- changes the call graph, so only its result can supply edges to peeling.
-inlineRound : OptNotesConfig -> ProfileHints -> Bool -> ConstructorPlan reg -> List FnId ->
-              (Program PhPostDefunc reg, InlineStats, List FnId, List OptNote, Bool)
-inlineRound noteCfg prof allowRet plan pinned = runST (\s => do
+inlineRound : OptNotesConfig -> ProfileHints -> Bool -> ConstructorPlan reg -> (List FnId, Reentries) ->
+              (Program PhPostDefunc reg, InlineStats, (List FnId, Reentries), List OptNote, Bool)
+inlineRound noteCfg prof allowRet plan (pinned, reentries) = runST (\s => do
   let p0 = plan.program
       order = map (.graph.fnId) p0.bodies
   j0Ref <- newSTRef {s} (the Nat 0)
   prepared <- mapListST (\f => do
     let start = maybe f fresh (denseReplacement f.graph)
-    (g2, c2)  <- foldLocalConFieldsST plan.rows (InlinedBody start.graph ())
+    (g2, c2)  <- foldLocalST (LocalFields plan.rows) (InlinedBody start.graph ())
     (g3, j)   <- simplifyJoinsST g2
     (g3b, c3) <- ifConvertPureSwitchesST g3
     (g4, c4)  <- collapseBoolSwitchesST g3b
@@ -1970,7 +1994,7 @@ inlineRound noteCfg prof allowRet plan pinned = runST (\s => do
   components <- callComponentsST edges
   stats <- newSTRef ({ joinsSimplified := !(readSTRef j0Ref) } plan.stats)
   let env = MkSTInlineEnv mod.entry mod.nextFn mod.sums plan.rows p0.declared table fixed retained
-              !(newSTTable mod.nextFn) !(newSTTable mod.nextFn) stats !(newOptNoteLog noteCfg) prof allowRet !(newSTRef False)
+              !(newSTTable mod.nextFn) !(newSTTable mod.nextFn) stats !(newOptNoteLog noteCfg) prof allowRet !(newSTRef False) !(newSTRef reentries)
   forEachST plan.fixed (\i => setBitST fixed i >> setBitST retained i)
   forEachST pinned (setBitST retained)
   -- Only originals independently root the graph. Count every occurrence
@@ -1996,24 +2020,22 @@ inlineRound noteCfg prof allowRet plan pinned = runST (\s => do
     pure (if m1 > 0 then fresh (settleInline (InlinedBody fg1 ())) else f)) live
   mFinal <- readSTRef mFinalRef
   pure (withBodies p0 p0.nextFn final, { memosInlined $= (+ mFinal) } !(readSTRef env.statsRef),
-        promised, !(readOptNotesST env.optNotes), !(readSTRef env.copiedRetained)))
+        (promised, !(readSTRef env.reentries)), !(readOptNotesST env.optNotes), !(readSTRef env.copiedRetained)))
 
--- A speculative next plan closes all its calls, even when it produces no
--- worker. In that case only its diagnostics survive and the last body wins.
+-- Demand discovery can change a body without specializing a constructor.
+-- Always keep that linked result. Only new constructor workers need a round.
 refine : OptNotesConfig -> ProfileHints -> (imports : RustRegistry) -> Bool -> Nat ->
-         List FnId -> ConstructorPlan imports ->
+         (List FnId, Reentries) -> ConstructorPlan imports ->
          Either InlineFailure ((m : UIRModule ** LinkedProof PhPostDefunc imports m), InlineStats, List OptNote, Bool)
 refine cfg prof imports allowRet rounds pinned plan = do
   let (m, stats, next, notes, copied) = inlineRound cfg prof allowRet plan pinned
   ok <- mapFst InlineFailureAtLink (linkProgram m)
-  let checked : (g : UIRModule ** LinkedProof PhPostDefunc imports g)
-      checked = (programModule m ** ok)
   case rounds of
-    Z => Right (checked, stats, notes, copied)
+    Z => Right ((programModule m ** ok), stats, notes, copied)
     S k => do
-      (q, more) <- planWorkers cfg imports m ok
-      if q.stats.specsCreated == 0 && q.stats.dispatchesFused == 0
-        then Right (checked, stats, notes ++ more, copied)
+      (q ** (linked, more)) <- planWorkers cfg imports m ok
+      if q.program.nextFn.size == q.originals.size
+        then Right ((programModule q.program ** linked), stats, notes ++ more, copied)
         else do
           (out, later, ns, again) <- refine cfg prof imports allowRet k next q
           Right (out, combineInlineStats stats later, notes ++ more ++ ns, copied || again)
@@ -2040,8 +2062,8 @@ runInlining : (cfg : OptNotesConfig) -> (prof : ProfileHints) -> (imports : Rust
               (0 ok : LinkedProof PhPostDefunc imports (programModule p)) ->
               Either InlineFailure (Inlined imports cfg prof p)
 runInlining cfg prof imports job ok = takeInput job (\(Given program) => do
-    (plan, prior) <- planWorkers cfg imports program ok
-    (out, counts, ns, copied) <- refine cfg prof imports True 4 [] plan
+    (plan ** (_, prior)) <- planWorkers cfg imports program ok
+    (out, counts, ns, copied) <- refine cfg prof imports True 4 ([], SM.empty) plan
     let save = copied && any (hasUniqueSumParam . (.graph)) plan.program.bodies
     Right (Selected out counts (prior ++ ns) (if save then Just plan else Nothing)))
 
@@ -2053,4 +2075,4 @@ beforeRetained : {prof : ProfileHints} -> (imports : RustRegistry) ->
                  (1 job : Pipeline.Start PinOriginal () done) ->
                  Either InlineFailure (Maybe (m : UIRModule ** LinkedProof PhPostDefunc imports m))
 beforeRetained {prof} imports job = takeInput job (\(Given result) =>
-  traverse (map Builtin.fst . refine OptNotesOff prof imports False 4 []) result.saved)
+  traverse (map Builtin.fst . refine OptNotesOff prof imports False 4 ([], SM.empty)) result.saved)

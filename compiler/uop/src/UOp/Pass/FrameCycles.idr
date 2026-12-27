@@ -281,7 +281,7 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
   let True = null root.stmts && null root.decls && length root.args == length contArgs | False => kept
   let body = cfg.nodes
   let Just exit = lookupNode root.term body | Nothing => pure (Left (ErrMissingNode root.term))
-  let True = exit.op == OpTailCall && allList (\n => n.nodeId == root.term || opRole n.op == RolePure) body
+  let True = exit.op == OpTailCall && allList (\n => n.nodeId == root.term || floatingRecipe n) body
     | False => kept
 
   -- Assign the whole body before resolving uses. Until every source is
@@ -555,9 +555,8 @@ splitAllST scc tag next members layouts source credit reads arena (Built fg gran
   forEachST regions (pushAllWorklist defs . (.params))
   forEachST fg.nodes (\n => do
     whenST !(testBitST inside n.home) (ignore (pushWorklist defs n.nodeId))
-    whenST (opRole n.op == RolePure && n.op /= OpConst) $ do
-      unlessST !(testBitST prior n.nodeId) $
-        forEachST n.src (\v => consNatMap users v n.nodeId))
+    whenST (floatingRecipe n && n.op /= OpConst) $
+      unlessST !(testBitST prior n.nodeId) (indexReaders users n))
   drainVisitOnce defs (\v => lookupNatMapOr users v [] >>= pushAllWorklist defs)
   let localDefs = visitedSet defs
   Right inputs <- bindCapturesST scc tag next layouts source credit reads arena call prior localDefs spines fg.nodes

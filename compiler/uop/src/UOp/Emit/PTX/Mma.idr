@@ -141,7 +141,7 @@ emitWarpMma hdr tile p = do
                    $ op3 "setp.gt.u64" pPastCol rdT1 stride
                    $ op3 "add.u64" rdT1 rdCol "8"
                    $ op3 "setp.ge.u64" pIgnore rdRow height s
-        in insn ("cp.async.cg.shared.global [" ++ rDstS ++ "], [" ++ rdSrc ++ "], 16, " ++ pIgnore ++ ";")
+        in insn ("cp.async.cg.shared.global [" ++ rDstS ++ "], [" ++ rdSrc ++ "], " ++ show ampereCopyBytes ++ ", " ++ pIgnore ++ ";")
            $ insn ("selp.b64 " ++ rdSrc ++ ", " ++ base ++ ", " ++ rdSrc ++ ", " ++ pIgnore ++ ";")
            $ emitMatAddr rdT1 base rdRow stride rdCol "1" rdSrc bounds
       emitChunk : Bool -> String -> String -> Nat -> PtxState -> PtxState
@@ -267,7 +267,7 @@ emitWarpMma hdr tile p = do
                $ op3 "add.u32" rR0 rWm (show (mi * 16)) s
         in stAcc rR1 rC1 c3 $ stAcc rR1 rC0 c2 $ stAcc rR0 rC1 c1 $ stAcc rR0 rC0 c0 sa
   let slabs = [Reserve LeftStages (stages * p.stageBA), Reserve RightStages (stages * p.stageBB)]
-      launch = MkPtxLaunchPlan hdr slabs 16 (RemMmaCpAsyncZeroFill sc.tileN sc.tileK)
+      launch = MkPtxLaunchPlan hdr slabs ampereCopyBytes (RemMmaCpAsyncZeroFill sc.tileN sc.tileK)
   Right (launch, insn "ret;" (foldl storeTile s65 accs))
 
 -- Only a complete session can hand back instructions. Warp 0 allocates

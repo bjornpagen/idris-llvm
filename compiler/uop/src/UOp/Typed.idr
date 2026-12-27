@@ -90,22 +90,44 @@ constValid : TypeEnv -> ConstVal -> Bool
 constValid tenv (CAtom sid cid) = lookupCtorFields tenv sid cid == Just []
 constValid _    _               = True
 
-public export
-eqConstVal : ConstVal -> ConstVal -> Bool
-eqConstVal CUnit CUnit = True
-eqConstVal (CBool a) (CBool b) = a == b
-eqConstVal (CBits w1 s1 a) (CBits w2 s2 b) = w1 == w2 && s1 == s2 && maskBits w1 a == maskBits w2 b
-eqConstVal (CF64 a) (CF64 b) = eqF64Bits a b
-eqConstVal (CChar a) (CChar b) = a == b
-eqConstVal (CBig a) (CBig b) = a == b
-eqConstVal (CStr a) (CStr b) = a == b
-eqConstVal (CAtom s1 c1) (CAtom s2 c2) = s1 == s2 && c1 == c2
-eqConstVal (CFin b1 v1) (CFin b2 v2) = b1 == b2 && v1 == v2
-eqConstVal _ _ = False
+-- Recipe interning and call reuse must agree even on noncanonical
+-- integers and IEEE payloads. A new literal needs an explicit comparison.
+compareConst : ConstVal -> ConstVal -> Ordering
+compareConst CUnit CUnit = EQ
+compareConst CUnit _ = LT
+compareConst _ CUnit = GT
+compareConst (CBool a) (CBool b) = compare a b
+compareConst (CBool _) _ = LT
+compareConst _ (CBool _) = GT
+compareConst (CBits w s a) (CBits v t b) =
+  compare (widthCode w) (widthCode v) <+> compare (signedCode s) (signedCode t)
+    <+> compare (maskBits w a) (maskBits v b)
+compareConst (CBits {}) _ = LT
+compareConst _ (CBits {}) = GT
+compareConst (CF64 a) (CF64 b) = compare a b
+compareConst (CF64 _) _ = LT
+compareConst _ (CF64 _) = GT
+compareConst (CChar a) (CChar b) = compare a b
+compareConst (CChar _) _ = LT
+compareConst _ (CChar _) = GT
+compareConst (CBig a) (CBig b) = compare a b
+compareConst (CBig _) _ = LT
+compareConst _ (CBig _) = GT
+compareConst (CStr a) (CStr b) = compare a b
+compareConst (CStr _) _ = LT
+compareConst _ (CStr _) = GT
+compareConst (CAtom s i) (CAtom t j) = compare s t <+> compare i j
+compareConst (CAtom {}) _ = LT
+compareConst _ (CAtom {}) = GT
+compareConst (CFin m a) (CFin n b) = compare m n <+> compare a b
 
 public export
 Eq ConstVal where
-  (==) = eqConstVal
+  a == b = compareConst a b == EQ
+
+public export
+Ord ConstVal where
+  compare = compareConst
 
 public export
 canonicalBits : Width -> Signedness -> Integer -> ConstVal

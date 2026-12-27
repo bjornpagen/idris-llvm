@@ -152,6 +152,12 @@ cellFreeMode (Just (ReusedCtors cs)) cl = do
   reused <- containsNatMap cs cl.ctorId
   pure (if reused then FreeUnsized else FreeSized (ctorTotalBytes cl))
 
+-- Without a known tag even one reused constructor rules out a sized free.
+leafFreeMode : ModCtx s -> SumLayoutInfo -> ST s CellFreeMode
+leafFreeMode mod si = case si.uniformCellBytes of
+  Nothing => pure FreeUnsized
+  Just sz => maybe (FreeSized sz) (const FreeUnsized) <$> lookupSumEntry mod.unsizedCells si.sumId
+
 emitCellFree : EmitCtx s -> LlvmVal -> CellFreeMode -> ST s ()
 emitCellFree ctx val FreeUnsized = freeTokCall ctx val
 emitCellFree ctx val (FreeSized sz) = emitFreeSized ctx val sz
@@ -308,6 +314,12 @@ record PairTailEntry (0 s : Type) where
   d2Val  : LlvmVal
   v2Val  : LlvmVal
 
+-- A sum stored inside a container can be entirely unboxed. Unknown
+-- layouts keep the conservative walk.
+elementNeedsDrop : LayoutTable -> Ty -> Bool
+elementNeedsDrop lays (TSum sid) = maybe True (.needsRC) (findSum sid lays)
+elementNeedsDrop _ ty = isManagedTy ty
+
 slotDropTargetKey : ModCtx s -> Ty -> ST s DropTargetKey
 slotDropTargetKey mod ty = case ty of
   TSum sid => case findSum sid mod.layouts of
@@ -315,23 +327,18 @@ slotDropTargetKey mod ty = case ty of
       if sumHasHeapCell si.repr && not si.releasesFields
         then do
           let pf = ptrFactsFor mod.layouts ty
-              nicheLim = case si.repr of
-                           SLPtrNiche u n => atomLimit u n
-                           _ => 0
-          fm <- case si.uniformCellBytes of
-                  Just sz => do
-                    unknown <- isJust <$> lookupSumEntry mod.unsizedCells sid
-                    pure (if unknown then FreeUnsized else FreeSized sz)
-                  Nothing => pure FreeUnsized
-          pure (KeyLeafSum pf.nonNull pf.align nicheLim fm)
+          KeyLeafSum pf.nonNull pf.align (immediateLimit si.repr) <$> leafFreeMode mod si
         else pure (KeyExact ty)
     Nothing => pure (KeyExact ty)
   TBuffer => pure (KeyLeafMaybeCell wordBytes)
-  TIOArray el => if isManagedTy el then pure (KeyExact ty) else pure (KeyLeafMaybeCell wordBytes)
-  TArray _ el => if isManagedTy el then pure (KeyExact ty) else pure (KeyLeafMaybeCell (slotAlign (slotLayout mod.layouts el)))
-  TLArray _ el => if isManagedTy el then pure (KeyExact ty) else pure (KeyLeafMaybeCell (slotAlign (slotLayout mod.layouts el)))
-  TIORef el => if isManagedTy el then pure (KeyExact ty) else pure (KeyLeafRef (refBytes (slotLayout mod.layouts el)))
+  TIOArray el => arrayKey el
+  TArray _ el => arrayKey el
+  TLArray _ el => arrayKey el
+  TIORef el => pure (if elementNeedsDrop mod.layouts el then KeyExact ty else KeyLeafRef (refBytes (slotLayout mod.layouts el)))
   _ => pure (KeyExact ty)
+  where
+    arrayKey : Ty -> ST s DropTargetKey
+    arrayKey el = pure (if elementNeedsDrop mod.layouts el then KeyExact ty else KeyLeafMaybeCell (ptrFactsFor mod.layouts ty).align)
 
 ctorManagedKeys : ModCtx s -> CtorLayout -> ST s (List SlotReleaseKey)
 ctorManagedKeys mod cl = go (ctorFields cl) []
@@ -438,22 +445,24 @@ dropManagedCell ctx _                     val act = do
   nn <- emitICmp ctx "ne" val nullPtr
   emitIfTrue ctx nn "drop.nn" (emitOnLast ctx val "drop.cell" act)
 
+walkArraySlots : EmitCtx s -> String -> LlvmVal -> Ty -> Ty -> (LlvmVal -> Nat -> LlvmVal -> ST s ()) -> ST s ()
+walkArraySlots ctx tag val arrTy elTy visit = do
+  let lays = ctx.mod.layouts; slot = slotLayout lays elTy; al = slotAlign slot
+  len <- loadAt ctx lI64 val cellHeaderBytes wordBytes; preBB <- getInsertBlock ctx
+  condBB <- mkBB ctx (tag ++ ".cond"); bodyBB <- mkBB ctx (tag ++ ".body"); doneBB <- mkBB ctx (tag ++ ".done")
+  emitBr ctx condBB; setInsertPoint ctx condBB
+  (ivPhi, iv) <- createPhi ctx lI64 (tag ++ ".i"); addPhiIncoming ivPhi (ci64 0) preBB
+  lt <- emitICmp ctx "slt" iv len; emitCondBr ctx lt bodyBB doneBB; setInsertPoint ctx bodyBB
+  ep <- emitElemPtr ctx val iv slot (arrayHeaderBytes arrTy)
+  el <- loadAt ctx (llvmTy lays elTy) ep 0 al
+  visit ep al el
+  nxt <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1); bEnd <- getInsertBlock ctx
+  addPhiIncoming ivPhi nxt bEnd; emitBr ctx condBB; setInsertPoint ctx doneBB
+
 dropObjArrayLoop : EmitCtx s -> LlvmVal -> Ty -> Ty -> (LlvmVal -> ST s ()) -> ST s ()
 dropObjArrayLoop ctx val arrTy elTy onElem = do
-  whenST (isManagedTy elTy) $ do
-    let lays = ctx.mod.layouts
-        slot = slotLayout lays elTy
-    len <- loadAt ctx lI64 val cellHeaderBytes wordBytes; preBB <- getInsertBlock ctx
-    condBB <- mkBB ctx "drop.oarr.cond"; bodyBB <- mkBB ctx "drop.oarr.body"; doneBB <- mkBB ctx "drop.oarr.done"
-    emitBr ctx condBB; setInsertPoint ctx condBB
-    (ivPhi, iv) <- createPhi ctx lI64 "drop.oarr.i"; addPhiIncoming ivPhi (ci64 0) preBB
-    lt <- emitICmp ctx "slt" iv len; emitCondBr ctx lt bodyBB doneBB; setInsertPoint ctx bodyBB
-    ep <- emitElemPtr ctx val iv slot (arrayHeaderBytes arrTy)
-    el <- loadAt ctx (llvmTy lays elTy) ep 0 (slotAlign slot)
-    onElem el
-    nxt <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1); bEnd <- getInsertBlock ctx
-    addPhiIncoming ivPhi nxt bEnd; emitBr ctx condBB
-    setInsertPoint ctx doneBB
+  whenST (elementNeedsDrop ctx.mod.layouts elTy) $
+    walkArraySlots ctx "drop.oarr" val arrTy elTy (\_, _, el => onElem el)
   freeTokCall ctx val
 
 mutual
@@ -496,16 +505,12 @@ mutual
           _ => emitOnSumHeap ctx val (Just si) "niche" $ emitOnLast ctx val "drop.sum" $
               ifST si.releasesFields
                 (sink sid val)
-                (case si.uniformCellBytes of
-                   Just sz => do
-                     unknown <- isJust <$> lookupSumEntry ctx.mod.unsizedCells sid
-                     ifST unknown (freeTokCall ctx val) (emitFreeSized ctx val sz)
-                   Nothing => freeTokCall ctx val))
+                (leafFreeMode ctx.mod si >>= emitCellFree ctx val))
   dropTyFuel fuel sink ctx val mode (TIORef el) =
     dropManagedCell ctx mode val $ do
       let lays = ctx.mod.layouts
           slot = slotLayout lays el
-      whenST (isManagedTy el) $ do
+      whenST (elementNeedsDrop lays el) $ do
         v <- loadAt ctx (llvmTy lays el) val cellHeaderBytes (slotAlign slot)
         dropTyFuel fuel sink ctx v DropSlot el
       emitFreeSized ctx val (refBytes slot)
@@ -1202,22 +1207,13 @@ withCafContainer td ctx own label val ty el visit = do
     whenST (case own of CafOwned => True; CafBorrowed => False) (emitDropOfTy ctx val ty DropFull)
 
 emitCafArrayLoop : EmitCtx s -> CafArrAction -> LlvmVal -> Ty -> Ty -> (LlvmVal -> ST s ()) -> ST s ()
-emitCafArrayLoop ctx act arr arrTy elTy onElem = do
-  let lays = ctx.mod.layouts; slot = slotLayout lays elTy
-  len <- loadAt ctx lI64 arr cellHeaderBytes wordBytes; preBB <- getInsertBlock ctx
-  condBB <- mkBB ctx "caf.arr.cond"; bodyBB <- mkBB ctx "caf.arr.body"; doneBB <- mkBB ctx "caf.arr.done"
-  emitBr ctx condBB; setInsertPoint ctx condBB
-  (ivPhi, iv) <- createPhi ctx lI64 "caf.arr.i"; addPhiIncoming ivPhi (ci64 0) preBB
-  lt <- emitICmp ctx "slt" iv len; emitCondBr ctx lt bodyBB doneBB; setInsertPoint ctx bodyBB
-  ep <- emitElemPtr ctx arr iv slot (arrayHeaderBytes arrTy)
-  el <- loadAt ctx (llvmTy lays elTy) ep 0 (slotAlign slot)
-  case act of
-    ArrClearDetach => storeAt ctx (zeroLlvmVal (llvmTy lays elTy)) ep 0 (slotAlign slot)
-    ArrDupDetach   => emitDup ctx el elTy
-    ArrWalk        => pure ()
-  onElem el
-  nxt <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1); bEnd <- getInsertBlock ctx
-  addPhiIncoming ivPhi nxt bEnd; emitBr ctx condBB; setInsertPoint ctx doneBB
+emitCafArrayLoop ctx act arr arrTy elTy onElem =
+  walkArraySlots ctx "caf.arr" arr arrTy elTy $ \ep, al, el => do
+    case act of
+      ArrClearDetach => storeAt ctx (zeroLlvmVal el.ty) ep 0 al
+      ArrDupDetach   => emitDup ctx el elTy
+      ArrWalk        => pure ()
+    onElem el
 
 emitDetachRefSlot : EmitCtx s -> LlvmVal -> Ty -> (LlvmVal -> ST s ()) -> ST s ()
 emitDetachRefSlot ctx ref elTy onOld = do

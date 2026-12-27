@@ -15,29 +15,17 @@ import Libraries.Utils.Path
 -- TYPES
 -------------------------------------------------------------------------------------
 
-||| Nested namespaces are stored in reverse order.
-||| i.e. `X.Y.Z.foo` will be represented as `NS [Z,Y,X] foo`
-||| As a consequence we hide the representation behind an opaque type alias
-||| and force users to manufacture and manipulate namespaces via the safe
-||| functions we provide.
-||| A namespace holds its depth (how many identifiers it has) and a precomputed
-||| 64-bit structural hash of its identifiers, fixed where it is made by a
-||| function of this module that knows them (the constructor is not exported).
-||| Both fields are unboxed machine words so equality, parent/approximation
-||| queries, and `NameMap` hashing reject mismatches in O(1) without walking
-||| `List Ident` or touching arbitrary-precision arithmetic. Innermost first
-||| stays: two namespaces of one program differ first in their innermost
-||| identifiers, and the order namespaces compare in, so every map's, stays as
-||| it was.
+||| Nested namespaces are stored innermost first (`X.Y.Z.foo` is `NS [Z,Y,X] foo`)
+||| behind an opaque type carrying cached unboxed `depth` and invertible 64-bit
+||| `hash`, fixed once at construction so equality, parent/approximation queries,
+||| `replace`, and `NameMap` hashing reject mismatches in O(1).
 export
 data Namespace : Type where
   MkNS : (depth : Int) -> (hash : Bits64) -> List Ident -> Namespace
 
--- Invertible 64-bit rolling hash over innermost-first `List Ident` (folded
--- outermost-to-innermost). Odd multiplier `nsHashMul` has exact inverse
--- `nsHashInv` mod 2^64, so both nesting (`mkNestedNamespace`) and peeling
--- (`allParents`, `parentsOf`) update the cached hash in O(1) with zero
--- intermediate allocations.
+-- Invertible 64-bit rolling hash folded outermost-to-innermost over `List Ident`.
+-- Odd `nsHashMul` has exact inverse `nsHashInv` mod 2^64, so nesting and peeling
+-- both update the cached hash in O(1) without re-walking the list.
 nsHashMul : Bits64
 nsHashMul = 0xBF58476D1CE4E5B9
 
@@ -62,9 +50,15 @@ lenIdents : Int -> List Ident -> Int
 lenIdents acc [] = acc
 lenIdents acc (_ :: is) = lenIdents (acc + 1) is
 
-hashIdents : List Ident -> Bits64
-hashIdents [] = 0
-hashIdents (i :: is) = stepNsHash (hashIdents is) (cast (identId i))
+extendHashK : Int -> Bits64 -> List Ident -> Bits64
+extendHashK _ base [] = base
+extendHashK k base (i :: is) =
+  if k <= 0 then base else stepNsHash (extendHashK (k - 1) base is) (cast (identId i))
+
+takeAppendK : Int -> List Ident -> List Ident -> List Ident
+takeAppendK _ [] base = base
+takeAppendK k (i :: is) base =
+  if k <= 0 then base else i :: takeAppendK (k - 1) is base
 
 eqIdents : List Ident -> List Ident -> Bool
 eqIdents [] [] = True
@@ -76,22 +70,29 @@ isPrefixIdents [] _ = True
 isPrefixIdents (_ :: _) [] = False
 isPrefixIdents (x :: xs) (y :: ys) = identId x == identId y && isPrefixIdents xs ys
 
-dropN : Int -> List Ident -> List Ident
-dropN _ [] = []
-dropN n (x :: xs) = if n <= 0 then x :: xs else dropN (n - 1) xs
+-- Peel `k` innermost identifiers from `xs`, updating its cached hash in O(k)
+-- with zero allocation, then check cached hash equality before exact `eqIdents`.
+matchesAtDepth : Int -> Bits64 -> List Ident -> Bits64 -> List Ident -> Bool
+matchesAtDepth _ hm ms hn [] = hm == hn && eqIdents ms []
+matchesAtDepth k hm ms hn xs@(i :: is) =
+  if k <= 0 then hm == hn && eqIdents ms xs
+  else matchesAtDepth (k - 1) hm ms (unstepNsHash hn (cast (identId i))) is
 
 ||| This is used when evaluating things in the REPL
 export
 emptyNS : Namespace
 emptyNS = MkNS 0 0 []
 
--- A namespace of identifiers whose count and hash nothing gave: computed once,
--- here. A checked file holds the identifiers alone, read through this: cached
--- depth and hash beside them would hold derived facts twice in the file.
+%inline
+singleNS : Ident -> Namespace
+singleNS i = MkNS 1 (stepNsHash 0 (cast (identId i))) [i]
+
+-- Compute depth and hash once for raw innermost-first identifier lists (e.g.
+-- read from TTC or reflection, which store identifiers alone without derived metadata).
 measured : List Ident -> Namespace
 measured [] = emptyNS
-measured [a] = MkNS 1 (stepNsHash 0 (cast (identId a))) [a]
-measured ids = MkNS (lenIdents 0 ids) (hashIdents ids) ids
+measured [a] = singleNS a
+measured ids = let d = lenIdents 0 ids in MkNS d (extendHashK d 0 ids) ids
 
 ||| Precomputed 64-bit hash of the namespace's identifiers.
 export %inline
@@ -100,31 +101,30 @@ nsHash (MkNS _ h _) = h
 
 %name Namespace ns
 
-||| A Module Identifier is, similarly to a namespace, stored inside out.
+export
+Eq Namespace where
+  -- Cached depth and 64-bit hash reject unequal namespaces in unboxed comparisons.
+  (MkNS lm h ms) == (MkNS ln k ns) = lm == ln && h == k && eqIdents ms ns
+
+||| Nominal wrapper around `Namespace` (unboxed single-field newtype) separating
+||| module names (`import X.Y.Z`) from namespace aliases (`as S.T.U`) while
+||| reusing cached depth and hash at zero cost.
 export
 data ModuleIdent : Type where
-  MkMI : List Ident -> ModuleIdent
+  MkMI : Namespace -> ModuleIdent
 
-%name Namespace mi
+%name ModuleIdent mi
 
-||| Sometimes we need to convert a module identifier to the corresponding
-||| namespace. It is still useful to have them as distinct types as it
-||| clarifies the distinct roles of X.Y.Z as a module name vs. S.T.U as a
-||| namespace in `import X.Y.Z as S.T.U`.
 export
 miAsNamespace : ModuleIdent -> Namespace
-miAsNamespace (MkMI mi) = measured mi
+miAsNamespace (MkMI ns) = ns
 
-||| Sometimes we need to convert a namespace to the corresponding
-||| module identifier. It is still useful to have them as distinct types as
-||| it clarifies the distinct roles of X.Y.Z as a module name vs. S.T.U as a
-||| namespace in `import X.Y.Z as S.T.U`.
 export
 nsAsModuleIdent : Namespace -> ModuleIdent
-nsAsModuleIdent (MkNS _ _ ns) = MkMI ns
+nsAsModuleIdent = MkMI
 
 -------------------------------------------------------------------------------------
--- SMART CONSTRUCTORS
+-- SMART CONSTRUCTORS & MANIPULATION
 -------------------------------------------------------------------------------------
 
 ||| The namespace of these parts, outermost first, as it is written:
@@ -140,12 +140,8 @@ nsOf parts = go 0 0 [] parts
 
 export
 mkNestedNamespace : Maybe Namespace -> Ident -> Namespace
-mkNestedNamespace Nothing n = MkNS 1 (stepNsHash 0 (cast (identId n))) [n]
+mkNestedNamespace Nothing n = singleNS n
 mkNestedNamespace (Just (MkNS d h ns)) n = MkNS (d + 1) (stepNsHash h (cast (identId n))) (n :: ns)
-
--------------------------------------------------------------------------------------
--- MANIPULATING NAMESPACES
--------------------------------------------------------------------------------------
 
 ||| Extend an existing namespace with additional name parts to form a more local one.
 ||| e.g. `X.Y.Z <.> S.T.U` to get `X.Y.Z.S.T.U`.
@@ -153,25 +149,21 @@ export
 (<.>) : (existing, local : Namespace) -> Namespace
 existing <.> (MkNS _ _ []) = existing
 (MkNS _ _ []) <.> local = local
-(MkNS d h existing) <.> (MkNS d' _ local)
-   -- The namespaces are stored in reverse order so the local should end up at
-   -- the front of the existing one
-   = MkNS (d' + d) (extendHash h local) (local ++ existing)
-  where
-    extendHash : Bits64 -> List Ident -> Bits64
-    extendHash base [] = base
-    extendHash base (i :: is) = stepNsHash (extendHash base is) (cast (identId i))
+(MkNS d h existing) <.> (MkNS d' _ local) =
+  MkNS (d' + d) (extendHashK d' h local) (takeAppendK d' local existing)
 
+||| Replace outermost module prefix `old` with `new` inside `ns` (for `import as`),
+||| rejecting empty, deeper, or mismatched prefixes without allocation and reusing
+||| `new`'s tail, depth, and cached hash on a match.
 export
 replace : (old : ModuleIdent) -> (new, ns : Namespace) -> Namespace
-replace (MkMI old) (MkNS _ _ new) (MkNS _ _ ns) = measured (go ns) where
-
-  go : List Ident -> List Ident
-  go [] = []
-  go (m :: ms)
-        = if eqIdents old (m :: ms)
-             then new
-             else m :: go ms
+replace (MkMI old@(MkNS dOld hOld oldIds)) new@(MkNS dNew hNew newIds) orig@(MkNS dNs hNs nsIds) =
+  if dOld == 0 || dOld > dNs || old == new then orig
+  else let k = dNs - dOld in
+    if matchesAtDepth k hOld oldIds hNs nsIds
+      then if k == 0 then new
+           else MkNS (k + dNew) (extendHashK k hNew nsIds) (takeAppendK k nsIds newIds)
+      else orig
 
 ||| Use at your own risks!
 export
@@ -184,100 +176,82 @@ unsafeFoldNamespace = measured
 
 export
 unsafeUnfoldModuleIdent : ModuleIdent -> List Ident
-unsafeUnfoldModuleIdent (MkMI ns) = ns
+unsafeUnfoldModuleIdent (MkMI ns) = unsafeUnfoldNamespace ns
 
 export
 unsafeFoldModuleIdent : List Ident -> ModuleIdent
-unsafeFoldModuleIdent = MkMI
+unsafeFoldModuleIdent = MkMI . measured
+
+export
+showSep : String -> List String -> String
+showSep = joinBy
+
+revTexts : List String -> List Ident -> List String
+revTexts acc [] = acc
+revTexts acc (i :: is) = revTexts (i.text :: acc) is
+
+export
+showNSWithSep : String -> Namespace -> String
+showNSWithSep sep (MkNS _ _ ns) = showSep sep (revTexts [] ns)
 
 namespace ModuleIdent
   ||| A.B.C -> "A/B/C"
   export
   toPath : ModuleIdent -> String
-  toPath = joinBy "/" . reverse . map (.text) . unsafeUnfoldModuleIdent
+  toPath (MkMI ns) = showNSWithSep "/" ns
 
   export
   parent : ModuleIdent -> Maybe ModuleIdent
-  parent (MkMI (_::rest)) = Just $ MkMI rest
+  parent (MkMI (MkNS d h (i :: rest))) = Just (MkMI (MkNS (d - 1) (unstepNsHash h (cast (identId i))) rest))
   parent _ = Nothing
 
 -------------------------------------------------------------------------------------
 -- HIERARCHICAL STRUCTURE
 -------------------------------------------------------------------------------------
 
--- We don't use the prefix/suffix terminology as it is confusing: are we talking
--- about the namespaces or their representation? Instead our library is structured
--- around the parent/child relation induced by nested namespaces.
+peelParents : List Namespace -> Int -> Bits64 -> List Ident -> List Namespace
+peelParents end _ _ [] = end
+peelParents end d h xs@(i :: is) =
+  MkNS d h xs :: peelParents end (d - 1) (unstepNsHash h (cast (identId i))) is
 
-||| A namespace and each namespace it is nested in, the innermost first:
+||| A namespace and each namespace it is nested in, innermost first:
 ||| `Data.List.Elem`, then `Data.List`, then `Data`.
 export
 allParents : Namespace -> List Namespace
-allParents (MkNS d h ns) = go d h ns
-  where
-    go : Int -> Bits64 -> List Ident -> List Namespace
-    go _ _ [] = []
-    go d h (i :: is) = MkNS d h (i :: is) :: go (d - 1) (unstepNsHash h (cast (identId i))) is
+allParents (MkNS d h ns) = peelParents [] d h ns
 
-||| We can check whether a given namespace is a parent (aka englobing) namespace
-||| of a candidate namespace.
+||| Every namespace a namespace is nested in, itself first and the empty one last.
+export
+parentsOf : Namespace -> List Namespace
+parentsOf (MkNS d h ns) = peelParents [emptyNS] d h ns
+
+||| Check whether `given` is a parent (outermost prefix) of `candidate`.
 export
 isParentOf : (given, candidate : Namespace) -> Bool
-isParentOf (MkNS lm hm ms) (MkNS ln hn ns)
-  -- This is not a typo: namespaces are stored in reverse order so a namespace is
-  -- a prefix of another if its reversed list of identifiers is a suffix of that
-  -- other's list of identifiers: what is left of it once its extra identifiers
-  -- are dropped, as many as its depth exceeds the given one's. (`isSuffixOf`
-  -- would reverse both lists, on every call.)
-  = if lm == 0 then True
-    else if lm == ln then hm == hn && eqIdents ms ns
-    else lm < ln && eqIdents (dropN (ln - lm) ns) ms
+isParentOf (MkNS lm hm ms) (MkNS ln hn ns) =
+  lm == 0 || (lm <= ln && matchesAtDepth (ln - lm) hm ms hn ns)
 
 ||| The outermost namespace a namespace is nested in, itself if it is
 ||| outermost; the empty namespace has none.
 export
 outermost : Namespace -> Maybe Namespace
-outermost (MkNS _ _ ns) = (\i => MkNS 1 (stepNsHash 0 (cast (identId i))) [i]) <$> last' ns
+outermost (MkNS _ _ ns) = case last' ns of { Nothing => Nothing; Just i => Just (singleNS i) }
 
-||| Every namespace a namespace is nested in, itself first and the empty one
-||| last: the namespaces of which it is a child (`isParentOf`), each its
-||| identifiers past as many innermost ones as it is shallower.
-export
-parentsOf : Namespace -> List Namespace
-parentsOf (MkNS d h ns) = go d h ns
-  where
-    go : Int -> Bits64 -> List Ident -> List Namespace
-    go _ _ [] = [emptyNS]
-    go d h (i :: is) = MkNS d h (i :: is) :: go (d - 1) (unstepNsHash h (cast (identId i))) is
-
-||| When writing qualified names users often do not want to spell out the full
-||| namespace, rightly considering that an unambiguous segment should be enough.
-||| This function checks whether a candidate is an approximation of a given
-||| namespace.
-||| We expect `isApproximationOf List.Properties Data.List.Properties` to hold true
-||| while `isApproximationOf Data.List Data.List.Properties` should not.
+||| Check whether `given` approximates `candidate` (matches its innermost suffix:
+||| `isApproximationOf List.Properties Data.List.Properties` is True;
+||| `isApproximationOf Data.List Data.List.Properties` is False).
 export
 isApproximationOf : (given, candidate : Namespace) -> Bool
-isApproximationOf (MkNS lm hm ms) (MkNS ln hn ns)
-  -- This is not a typo: namespaces are stored in reverse order so a namespace matches
-  -- the end of another if its representation as a list of identifiers is a prefix of
-  -- the other's.
-  = if lm == 0 then True
-    else if lm == ln then hm == hn && eqIdents ms ns
-    else lm < ln && isPrefixIdents ms ns
+isApproximationOf (MkNS lm hm ms) (MkNS ln hn ns) =
+  lm == 0 || (if lm == ln then hm == hn && eqIdents ms ns else lm < ln && isPrefixIdents ms ns)
 
 -------------------------------------------------------------------------------------
 -- INSTANCES
 -------------------------------------------------------------------------------------
 
 export
-Eq Namespace where
-  -- Cached 64-bit hash rejects unequal namespaces in one unboxed comparison.
-  (MkNS _ h ms) == (MkNS _ k ns) = h == k && eqIdents ms ns
-
-export
 Eq ModuleIdent where
-  (MkMI ms) == (MkMI ns) = eqIdents ms ns
+  (MkMI ms) == (MkMI ns) = ms == ns
 
 ||| Two namespaces in an order of their identifiers, innermost first.
 export
@@ -286,7 +260,7 @@ compareNamespacesBy o (MkNS _ _ ms) (MkNS _ _ ns) = compareIdentListsBy o ms ns
 
 export
 Ord Namespace where
-    compare x y = compareNamespacesBy ById x y
+  compare x y = compareNamespacesBy ById x y
 
 export
 ContentOrder Namespace where
@@ -294,15 +268,7 @@ ContentOrder Namespace where
 
 export
 Ord ModuleIdent where
-    compare (MkMI ms) (MkMI ns) = compare ms ns
-
-export
-showSep : String -> List String -> String
-showSep = joinBy
-
-export
-showNSWithSep : String -> Namespace -> String
-showNSWithSep sep (MkNS _ _ ns) = showSep sep (reverse (map (.text) ns))
+  compare (MkMI ms) (MkMI ns) = compare ms ns
 
 export
 Show Namespace where
@@ -310,16 +276,15 @@ Show Namespace where
 
 export
 Show ModuleIdent where
-  show = showNSWithSep "." . miAsNamespace
+  show (MkMI ns) = show ns
 
 export
 Pretty Void Namespace where
-  pretty (MkNS _ _ ns) = concatWith (surround dot) (pretty <$> reverse ns)
+  pretty (MkNS _ _ ns) = concatWith (surround dot) (map pretty (revTexts [] ns))
 
 export
 Pretty Void ModuleIdent where
-  pretty = pretty . miAsNamespace
-
+  pretty (MkMI ns) = pretty ns
 
 -------------------------------------------------------------------------------------
 -- CONSTANTS

@@ -5,7 +5,7 @@
 ||| GateUp + GeGLU, and fused Stage-1 online vocabulary projection) on Apple Metal
 ||| `simdgroup_matrix` (zero-SRAM, zero-barrier register-direct WMMA with truthful FP32
 ||| `simdgroup_float8x8` and native FP16 `simdgroup_half8x8` accumulation governed by
-||| `MmaAccumPolicy`, plus full-MMA odd-tail support) and Metal 4.0 cooperative tensors
+||| `AccumLaw`, plus full-MMA odd-tail support) and Metal 4.0 cooperative tensors
 ||| (`mpp::tensor_ops::matmul2d`).
 module UOp.Emit.Metal.Mma
 
@@ -16,34 +16,23 @@ import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal.Types
 import UOp.Op
-import UOp.Schedule.Apply
+import UOp.Schedule.Legality
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
 
 %default total
 
--- Keep the admitted accumulation policy through the store. Exact FP16
--- stays in half registers, including at a partial tile boundary.
-accMatTy : MmaAccumPolicy -> String
-accMatTy AccExactF16 = "simdgroup_half8x8"
-accMatTy _ = "simdgroup_float8x8"
+-- The admitted fragment type determines both registers and padding.
+matrixTy : Ty -> String
+matrixTy t = "simdgroup_" ++ mslType t ++ "8x8"
 
-accZeroInit : MmaAccumPolicy -> String
-accZeroInit AccExactF16 = "make_filled_simdgroup_matrix<half, 8, 8>(half(0.0h))"
-accZeroInit _ = "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)"
+zeroLit : Ty -> String
+zeroLit TF32 = "0.0f"
+zeroLit TF16 = "half(0.0h)"
+zeroLit t = mslType t ++ "(0.0f)"
 
-data SimdStore
-  = StoreDirectNative
-  | StoreNarrowFromF32 FloatDType
-  | StoreGeGlu Nat FloatDType
-
-outScalarTy : FloatDType -> String
-outScalarTy = mslType . floatTy
-
-castOutExpr : FloatDType -> String -> String
-castOutExpr DtF32 e = e
-castOutExpr ty e = outScalarTy ty ++ "(" ++ e ++ ")"
+data SimdStore = StoreDense | StoreGeGlu Nat
 
 -- The chunk's own law governs both the arithmetic and its helper names.
 formBMulAdd : FpContract -> String -> String -> String -> String
@@ -82,7 +71,7 @@ record RhsSlice where
   sliceOff : Nat
 
 rhsSlicesOf : MmaKindPlan -> List RhsSlice
-rhsSlicesOf (KindStore (StoreGeGlu upOff _)) = [MkRhsSlice "accG" 0, MkRhsSlice "accU" upOff]
+rhsSlicesOf (KindStore (StoreGeGlu upOff)) = [MkRhsSlice "accG" 0, MkRhsSlice "accU" upOff]
 rhsSlicesOf _ = [MkRhsSlice "acc" 0]
 
 ||| Metal rendering of the admitted tile, with its argument bindings and
@@ -93,35 +82,8 @@ record MetalMmaPlanInfo (p : GpuProfileId) where
   pA          : KernelParam
   pB          : KernelParam
   pC          : KernelParam
-  alignedA    : Bool
-  alignedB    : Bool
+  alignedA, alignedB, alignedC : Bool
   kindPlan    : MmaKindPlan
-
-parseOutFmt : Ty -> Either MetalFault FloatDType
-parseOutFmt TF32  = Right DtF32
-parseOutFmt TF16  = Right DtF16
-parseOutFmt TBF16 = Right DtBF16
-parseOutFmt ty    = Left (MetalMmaOutput ty)
-
-parseDenseStoreMode : MmaAccumPolicy -> FloatDType -> Either MetalFault SimdStore
-parseDenseStoreMode AccExactF16 DtF16 = Right StoreDirectNative
-parseDenseStoreMode AccExactF16 ty = Left (MetalExactStore (floatTy ty))
-parseDenseStoreMode _ DtF32 = Right StoreDirectNative
-parseDenseStoreMode _ ty = Right (StoreNarrowFromF32 ty)
-
--- Blocked addressing advances K by the tile width. A transposed
--- view reads by pitch and never uses adjacent column pair loads.
-rhsPitch : CheckedContraction p -> Nat
-rhsPitch m = case m.rhsStorage of
-  RhsStrided _ pitch => pitch
-  RhsBlockedN width => width
-
-alignedRhs : CheckedContraction p -> Bool
-alignedRhs m = case m.rhsStorage of
-  RhsStrided True _ => False
-  _ => natMod (rhsPitch m) 2 == 0 && case m.kind of
-    CkGateUpGeGlu offset => natMod offset 2 == 0
-    _ => True
 
 -- The verifier tied each operand slot to the matching read or store.
 -- Resolve the binding names in that same kernel, including all partials.
@@ -133,37 +95,27 @@ parseMetalMmaPlan spec m = do
   c <- param m.desc.outBufSlot
   unless (arrayElemTy a.ty == m.desc.inputTy && arrayElemTy b.ty == m.desc.inputTy)
     (Left (MetalMmaInputs m.desc.inputTy (arrayElemTy a.ty) (arrayElemTy b.ty)))
-  output <- parseOutFmt m.desc.outTy
   kind <- case m.kind of
-    CkDenseSingle => KindStore <$> parseDenseStoreMode m.accumulation output
-    CkGateUpGeGlu off => Right (KindStore (StoreGeGlu off output))
+    CkDenseSingle => Right (KindStore StoreDense)
+    CkGateUpGeGlu off => Right (KindStore (StoreGeGlu off))
     CkOnlineVocabStage1 count width invT cap mask sum weight arg fp => do
       plan <- [| MkOnlineVocabStage1Plan (pure count) (pure width) (pure fp)
                    (param invT) (param cap) (traverse param mask)
                    (param sum) (param weight) (param arg) |]
       Right (KindOnlineVocabStage1 plan)
-  Right (MkMetalMmaPlanInfo m a b c
-                            (natMod m.lhsStride 2 == 0) (alignedRhs m) kind)
+  let (pa,pb,pc) = applePairs m
+  Right (MkMetalMmaPlanInfo m a b c pa pb pc kind)
 
 -- 2. Format Helpers, Coordinates, and Inline Activation / Online Form-B Helpers
 
 fmtFragTy : MmaInputFmt -> String
-fmtFragTy FmtF32        = "float"
-fmtFragTy FmtF16        = "half"
-fmtFragTy FmtBf16Widen  = "float"
-fmtFragTy FmtBf16ViaF16 = "half"
-fmtFragTy FmtBf16Native = "bfloat"
+fmtFragTy = mslType . fragmentType
 
 fmtMatIn : MmaInputFmt -> String
-fmtMatIn fmt = "simdgroup_" ++ fmtFragTy fmt ++ "8x8"
+fmtMatIn = matrixTy . fragmentType
 
 fmtZeroLit : MmaInputFmt -> String
-fmtZeroLit FmtF32        = "0.0f"
-fmtZeroLit FmtF16        = "half(0.0h)"
-fmtZeroLit FmtBf16Widen  = "0.0f"
-fmtZeroLit FmtBf16ViaF16 = "half(0.0h)"
-fmtZeroLit FmtBf16Native = "bfloat(0.0f)"
-
+fmtZeroLit = zeroLit . fragmentType
 
 matrixDims : MetalMmaPlanInfo p -> String
 matrixDims plan =
@@ -385,7 +337,7 @@ streamRhsLoadLines plan sl =
           ptr  = if sl.sliceOff == 0
                    then "gB + k * " ++ bnUl ++ " + ni * 8u"
                    else "gB + " ++ show (natDiv sl.sliceOff bn) ++ "ul * (ulong(dim_k) * " ++ bnUl ++ ") + k * " ++ bnUl ++ " + ni * 8u"
-      in loadPairAssign plan.contr.inputFormat True "mB" ptr
+      in loadPairAssign plan.contr.inputFormat plan.alignedB "mB" ptr
 
 emitStreamRhsSlice : Nat -> MetalMmaPlanInfo p -> RhsSlice -> MetalState -> MetalState
 emitStreamRhsSlice ind plan sl st0 =
@@ -529,15 +481,16 @@ emitKTailStep ind plan st0 =
 emitSimdStore : MetalMmaPlanInfo p -> SimdStore -> Bool -> MetalState -> MetalState
 emitSimdStore plan mode fullGrid st =
   let c = plan.pC.name
+      out = mslType plan.contr.desc.outTy
+      narrowing = plan.contr.valid.numeric.narrowing
       element : String -> String -> String
       element = \acc, i => acc ++ "[mi][ni].thread_elements()[" ++ i ++ "]"
       activation : String -> String
       activation = \i => "const float v" ++ i ++ " = idris_geglu_f32(" ++ element "accG" i ++ ", " ++ element "accU" i ++ ");"
       value : String -> String
-      value = \i => case mode of
-        StoreDirectNative => element "acc" i
-        StoreNarrowFromF32 ty => castOutExpr ty (element "acc" i)
-        StoreGeGlu _ ty => castOutExpr ty ("v" ++ i)
+      value = \i =>
+        let x = case mode of StoreDense => element "acc" i; StoreGeGlu _ => "v" ++ i
+        in case narrowing of NarrowNone => x; NarrowRneTo _ => out ++ "(" ++ x ++ ")"
       column : String -> String -> List String
       column = \i, ix =>
         let test = "      if (" ++ ix ++ " < dim_n) "
@@ -557,29 +510,28 @@ emitSimdStore plan mode fullGrid st =
       cols = "  for (uint ni = 0u; ni < TN; ++ni) "
       tile : List String -> List String
       tile = \body => rows ++ ["  #pragma clang loop unroll(full)"] ++ body ++ ["}"]
-      pair : FloatDType -> List String
-      pair = \ty =>
-        let out = outScalarTy ty
-            vec = out ++ "2"
+      pair : String -> List String
+      pair = \out =>
+        let vec = out ++ "2"
             put = "*(device " ++ vec ++ "*)(gC + ulong(mi * 8u) * ld_c + ni * 8u) = " ++ vec ++ "(" ++ value "0" ++ ", " ++ value "1" ++ ");"
             body = case mode of
               StoreGeGlu {} => [cols ++ "{", "    " ++ activation "0", "    " ++ activation "1", "    " ++ put, "  }"]
               _ => [cols ++ put]
         in ("device " ++ out ++ "* gC = " ++ c ++ " + ulong(row_base + sg_r + l_row) * ld_c + col_base + sg_c + l_col;") :: tile body
-      aligned = natMod plan.contr.outStride 2 == 0
-      fast = case mode of
-        StoreDirectNative => Just (tile [cols ++ "simdgroup_store(acc[mi][ni], " ++ c ++ " + ulong(row_base + sg_r + mi * 8u) * ld_c + col_base + sg_c + ni * 8u, ulong(ld_c));"])
-        StoreNarrowFromF32 ty => if aligned then Just (pair ty) else Nothing
-        StoreGeGlu _ ty => if aligned then Just (pair ty) else Nothing
+      fast = case (mode, narrowing) of
+        (StoreDense, NarrowNone) => Just (tile [cols ++ "simdgroup_store(acc[mi][ni], " ++ c ++ " + ulong(row_base + sg_r + mi * 8u) * ld_c + col_base + sg_c + ni * 8u, ulong(ld_c));"])
+        _ => if plan.alignedC then Just (pair out) else Nothing
   in case fast of
     Nothing => scalar st
     Just body => if fullGrid then emitLines 1 body st else
       scalar (emitLine 1 "}" (emitLines 2 (body ++ ["return;"]) (emitLine 1 "if (interiorSG) {" st)))
 
-emitAccInit : Nat -> MmaAccumPolicy -> List RhsSlice -> MetalState -> MetalState
-emitAccInit ind accFmt slices st0 =
-  let matTy = accMatTy accFmt
-      zInit = accZeroInit accFmt
+emitAccInit : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
+emitAccInit ind plan st0 =
+  let t = accumulatorType plan.contr.valid.numeric.accum
+      slices = rhsSlicesOf plan.kindPlan
+      matTy = matrixTy t
+      zInit = "make_filled_simdgroup_matrix<" ++ mslType t ++ ", 8, 8>(" ++ zeroLit t ++ ")"
       decls = map (\sl => matTy ++ " " ++ sl.accName ++ "[TM][TN];") slices
       fills = map (\sl => "    " ++ sl.accName ++ "[mi][ni] = " ++ zInit ++ ";") slices
   in emitLines ind
@@ -598,7 +550,7 @@ emitKTraversal : Nat -> MetalMmaPlanInfo p -> Bool -> MetalState -> MetalState
 emitKTraversal ind plan fullGrid st0 =
   let m = plan.contr
       hasKRem = natMod m.inner m.sched.tileK >= 8
-      init = emitLine ind "ulong kb = 0ul;" (emitAccInit ind plan.contr.accumulation (rhsSlicesOf plan.kindPlan) st0)
+      init = emitLine ind "ulong kb = 0ul;" (emitAccInit ind plan st0)
       -- Stores need the same coverage decision even for a tail-only product.
       st = if fullGrid then init else
              emitLine ind "const bool interiorSG = row_base + sg_r + TM * 8u <= dim_m && col_base + sg_c + TN * 8u <= dim_n;" init
@@ -745,9 +697,9 @@ emitOnlineVocabStage1Mma plan vp st1 =
 mmaContractComment : MetalMmaPlanInfo p -> String
 mmaContractComment plan =
   "// idris-mma-contract: in=" ++ show plan.contr.inputFormat
-  ++ " acc=" ++ accMatTy plan.contr.accumulation
+  ++ " acc=" ++ matrixTy (accumulatorType plan.contr.valid.numeric.accum)
   ++ " out=" ++ show plan.contr.desc.outTy
-  ++ " policy=" ++ show plan.contr.accumulation
+  ++ " policy=" ++ show plan.contr.valid.numeric.accum
   ++ " contract=" ++ fpContractName plan.contr.desc.fpContract
   ++ case plan.kindPlan of
        KindOnlineVocabStage1 v => " chunk=" ++ fpContractName v.chunkLaw

@@ -60,59 +60,137 @@ import UOp.Types
 
 %default covering
 
--- Peel domain and codomain terms of a closure or IO type for structural transport.
-peelClosTerms : {auto c : Ref Ctxt Defs} -> FC -> ClosedTerm -> Core (ClosedTerm, ClosedTerm)
-peelClosTerms fc rawTy = normaliseHead rawTy >>= \case
-  Bind _ _ (Pi _ _ _ dom) cod => pure (dom, subst (Erased fc Placeholder) cod)
-  ty => map (Erased fc Placeholder,) $ case unwindApp ty of
-    (Ref _ (TyCon _) tn, [inner]) => pure (if classifyTyConName !(toFullNames tn) == Just STIO then inner else Erased fc Placeholder)
-    _ => pure (Erased fc Placeholder)
+-- The terms in a plan have already been read with total definitions only.
+peelClosTerms : FC -> ClosedTerm -> (ClosedTerm, ClosedTerm)
+peelClosTerms fc (Bind _ _ (Pi _ _ _ dom) cod) = (dom, subst (Erased fc Placeholder) cod)
+peelClosTerms fc ty = (Erased fc Placeholder, case unwindApp ty of
+  (Ref _ (TyCon _) tn, [inner]) => if classifyTyConName tn == Just STIO then inner else Erased fc Placeholder
+  _ => Erased fc Placeholder)
 
 evaluated : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-evaluated tm = normaliseOpts withAll !(get Ctxt) Env.empty tm >>= toFullNames
+evaluated tm = normaliseOpts indexOpts !(get Ctxt) Env.empty tm >>= toFullNames
 
--- What a type asks of its numbers and the machine type does not: a known bound, past
--- a word or in records of one layout for every bound, or, for a natural, only zero.
--- The type's own come first, then those of each argument: their places tell types apart.
-demands : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> FC -> ClosedTerm -> Ty -> Core (List (List (Maybe Integer)))
+innerOf : ClosedTerm -> ClosedTerm
+innerOf (TDelayed _ _ t) = t
+innerOf t = t
+
+-- A key finds a candidate. Only the actual scoped type can identify
+-- a shared subtree or a recursive call of the same transport helper.
+shapeId : {auto ls : Ref LSt LowerState} -> FC -> Ty -> ClosedTerm -> Core (Either FrontErr Nat)
+shapeId fc layout t = do
+  (next, ids) <- (.castShapes) <$> get LSt
+  let key = (layout, termKey t)
+  case SortedMap.lookup key ids of
+    Just (i, old) => if sameIndex Reopening old t then ok i else
+      failE (refuse RefType fc "ambiguous transport endpoint" "use a concrete payload type")
+    Nothing => do
+      update LSt { castShapes := (S next, SortedMap.insert key (next, t) ids) }
+      ok next
+
+data CastVisits : Type where
+
+CastTable : Type
+CastTable = SortedMap Nat ()
+
+-- Storage can establish a closed range. An open Fin is a pending
+-- obligation even where both endpoints use the very same big integer.
+data RangeNeed = InLayout | CheckFin (Maybe Integer) | Inspect | UnknownRange
+
+record CastEnd (0 layout : Ty) where
+  constructor AtBounds
+  payload : ClosedTerm
+  bounds : RangeNeed
+
+demands : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+          FC -> ClosedTerm -> (ty : Ty) -> Core (Either FrontErr (CastEnd ty))
 demands fc tm ty = do
-  let ofNode = \case Literal (BI n) => toMaybe (n > pow2Width W64) (Just n)
-                     GlobalRef n => toMaybe (classifyTyConName n == Just STNat) Nothing
-                     _ => Nothing
-  pure (map Just !(own [] (tm, ty)) :: map (mapMaybe ofNode . termKey) (uncurry (::) (unwindApp tm)))
+  visits <- newRef CastVisits (the CastTable SortedMap.empty)
+  Right payload <- transportPayload fc tm | Left err => failE err
+  map (AtBounds payload) <$> own [] payload ty
  where
-  own : List Nat -> (ClosedTerm, Ty) -> Core (List Integer)
-  own seen (t, TSum sid) = case map (.ctors) (IntMap.lookup (cast sid) (!(get LSt)).sumInfos) of
-    Just [ct] => if elem sid seen then pure [] else do
-      fields <- sumCtorFieldTerms fc t ct.ctorName
-      concat <$> traverse (own (sid :: seen)) (zip fields ct.fieldTys)
-    _ => pure []
-  own _ (t, ty) = maybe [] (\n => if ty == TBig || n == 0 then [n] else []) <$> extractFinBound t
+  visit : {auto v : Ref CastVisits CastTable} -> List Ty -> ClosedTerm -> Ty -> Core (Either FrontErr Bool)
+  visit path t layout = do
+    Right i <- shapeId fc layout t | Left err => failE err
+    Nothing <- pure (SortedMap.lookup i !(get CastVisits)) | Just () => ok False
+    False <- pure (elem layout path)
+      | True => failE (refuse RefType fc "recursive transport changes its index obligations"
+                         "transport the elements before building the recursive value")
+    update CastVisits (SortedMap.insert i ())
+    ok True
 
--- Why a value may be read in another layout: a cast by an equality that is proved or
--- presumed, or one type laid out twice, with other parts of its index known.
-data Basis = Proved | Presumed | SameType
+  own : {auto v : Ref CastVisits CastTable} -> List Ty -> ClosedTerm -> Ty -> Core (Either FrontErr RangeNeed)
+  children : {auto v : Ref CastVisits CastTable} -> List Ty -> List (ClosedTerm, Ty) -> Core (Either FrontErr RangeNeed)
+  children _ [] = ok InLayout
+  children path ((raw,ty) :: rest) = bindL (transportPayload fc raw) $ \payload =>
+    bindL (own path payload ty) $ \case
+      InLayout => children path rest
+      _ => ok Inspect
 
-Show Basis where
-  show Proved   = "proved"
-  show Presumed = "presumed"
-  show SameType = "same"
+  own seen t layout@(TSum sid) = do
+    Right True <- visit seen t layout
+      | Right False => ok InLayout
+      | Left err => failE err
+    Just info <- pure (IntMap.lookup (cast sid) (!(get LSt)).sumInfos)
+      | Nothing => failE (refuse RefType fc ("missing transport layout " ++ show sid) "report this issue")
+    Nominal _ <- pure info.origin | _ => ok Inspect
+    rows <- traverse (transportFields fc t) (filter (not . (.isImpossible)) info.ctors)
+    Right fields <- pure (sequence rows) | Left err => failE err
+    children (layout :: seen) (concat fields)
+  own seen t (TMemo inner) = bindL (transportPayload fc (innerOf t)) $ \payload => own seen payload inner
+  own seen t layout@(TClosure cid) = do
+    Right True <- visit seen t layout
+      | Right False => ok InLayout
+      | Left err => failE err
+    Just h <- pure (lookupClosHandle cid (!(get LSt)).closTable)
+      | Nothing => failE (refuse RefType fc ("missing transport closure " ++ show cid) "report this issue")
+    let (dom, cod) = peelClosTerms fc t
+        parts = case h.closBinder of ErasedBinder => []; RuntimeBinder arg _ => [(dom,arg)]
+    children (layout :: seen) (parts ++ [(cod,h.retTy)])
+  own _ _ (TIORef _) = ok Inspect
+  own _ _ (TIOArray _) = ok Inspect
+  own _ _ (TLArray _ _) = ok Inspect
+  own _ _ (TArray _ _) = ok Inspect
+  own _ _ (TProd _) = ok Inspect
+  own _ t layout = do
+    Just index <- finIndex t
+      | Nothing => case t of
+          Ref _ (TyCon _) tn => ok (if classifyTyConName !(toFullNames tn) == Just STNat then Inspect else InLayout)
+          PrimVal _ (PrT _) => ok InLayout
+          _ => ok (if layout == TBig then UnknownRange else InLayout)
+    Just n <- closedNatBound index | Nothing => ok (CheckFin Nothing)
+    ok (if maybe True (n <) (finBoundOfTy layout) then CheckFin (Just n) else InLayout)
 
-Eq Basis where
-  a == b = show a == show b
+-- A total proof is not a range certificate. A move across an erased
+-- premise always owes the destination its invariants.
+data Basis = ByWitness | SameType
 
--- Whether a cast has to test the value, and whether its two types are known to differ:
--- that refutes the proof, trusted or not, as an honest one of a closed equality is Refl.
--- A cast is the identity, so a value that meets what its new type asks goes on.
+byWitness : Basis -> Bool
+byWitness ByWitness = True
+byWitness SameType = False
+
+-- A closed contradiction refutes even a proof accepted as total. Conversely
+-- compatible indices need not have the same physical representation.
+data IndexAgreement = CompatibleIndices | ConflictingIndices
+data CastPlan : (0 src, dst : Ty) -> Type where
+  KeepValue : (0 same : src = dst) -> CastPlan src dst
+  CheckValue : IndexAgreement -> CastEnd src -> CastEnd dst -> CastPlan src dst
+
 casting : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-          FC -> Basis -> ClosedTerm -> Ty -> ClosedTerm -> Ty -> Core (Bool, Bool)
+          FC -> Basis -> ClosedTerm -> (s : Ty) -> ClosedTerm -> (d : Ty) -> Core (Either FrontErr (CastPlan s d))
 casting fc basis srcTm srcTy dstTm dstTy = do
   src <- evaluated srcTm; dst <- evaluated dstTm
-  asked <- [| (\as, bs => concat (as ++ bs)) (demands fc src srcTy) (demands fc dst dstTy) |]
-  let clash = not (termCompat src dst)
-      -- An open bound says nothing, and only a refuted proof puts a natural below zero.
-      doubted = basis == Presumed && termKey src /= termKey dst && any isJust asked
-  pure (srcTy /= dstTy || clash && not (null asked) || doubted, clash)
+  let compatible = termCompat src dst
+      same = decEqTy srcTy dstTy
+      direct : Maybe (srcTy = dstTy)
+      direct = case same of
+        Yes eq => toMaybe (compatible && (not (byWitness basis) || sameIndex Transporting src dst)) eq
+        No _ => Nothing
+  Nothing <- pure direct | Just eq => ok (KeepValue eq)
+  Right s <- demands fc src srcTy | Left err => failE err
+  Right d <- demands fc dst dstTy | Left err => failE err
+  case (same, compatible, s.bounds, d.bounds) of
+    (Yes eq, True, InLayout, InLayout) => ok (KeepValue eq)
+    _ => ok (CheckValue (if compatible then CompatibleIndices else ConflictingIndices) s d)
 
 layoutMismatch : FC -> Ty -> Ty -> Core (Either FrontErr a)
 layoutMismatch fc actTy expTy = failE (refuse RefType fc
@@ -120,10 +198,10 @@ layoutMismatch fc actTy expTy = failE (refuse RefType fc
   "ensure expressions have consistent concrete types across calls and branches")
 
 mutual
-  coerceFields : FC -> Basis -> UOpId -> CtorInfo -> Nat -> List (ClosedTerm, Ty, ClosedTerm, Ty) ->
+  coerceFields : FC -> Basis -> UOpId -> CtorInfo -> Nat -> List ((ClosedTerm, Ty), (ClosedTerm, Ty)) ->
                  FnBuilder -> LowerM (List UOpId, FnBuilder)
   coerceFields _ _ _ _ _ [] b = ok ([], b)
-  coerceFields fc basis srcP sCtor i ((sTm, sTy, dTm, dTy) :: rest) b0 =
+  coerceFields fc basis srcP sCtor i (((sTm, sTy), (dTm, dTy)) :: rest) b0 =
     bindL (pure (emitField (fcToLoc fc) sCtor i srcP b0)) $ \(fU, b1) =>
     bindL (coerceTransport fc basis fU sTm sTy dTm dTy b1) $ \(fU', b2) =>
     bindL (coerceFields fc basis srcP sCtor (S i) rest b2) $ \(fs, b3) =>
@@ -136,10 +214,9 @@ mutual
         nFields = length sCtor.fieldTys in
     case (sCtor.isImpossible, find (\dc => dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == nFields) dstInfo.ctors) of
       (False, Just dCtor) => do
-        let typed : ClosedTerm -> CtorInfo -> Core (List (ClosedTerm, Ty))
-            typed tm ct = (\tms => zip (tms ++ replicate nFields (Erased fc Placeholder)) ct.fieldTys) <$> sumCtorFieldTerms fc tm ct.ctorName
-        src <- typed srcTyTm sCtor; dst <- typed dstTyTm dCtor
-        bindL (coerceFields fc basis srcP sCtor 0 (zipWith (\a, b => (fst a, snd a, fst b, snd b)) src dst) b0) $ \(fUids, b1) =>
+        Right src <- transportFields fc srcTyTm sCtor | Left err => failE err
+        Right dst <- transportFields fc dstTyTm dCtor | Left err => failE err
+        bindL (coerceFields fc basis srcP sCtor 0 (zip src dst) b0) $ \(fUids, b1) =>
           pure (mapFst YieldValue <$> emitCon loc dCtor fUids b1)
       _ => ok (CrashAt CrashPremiseFalse loc, b0)
 
@@ -153,41 +230,30 @@ mutual
     bindL (buildSumArms fc basis srcP srcTyTm rest dstTyTm dstInfo b1) $ \(more, b2) =>
       ok ((cast sc.ctorId, armR) :: more, b2)
 
-  ensureSumTransportFn : FC -> Basis -> ClosedTerm -> SumInfo -> ClosedTerm -> SumInfo -> LowerM FnInfo
-  ensureSumTransportFn fc basis srcTyTm srcInfo dstTyTm dstInfo = do
-    known <- demands fc !(evaluated dstTyTm) (TSum dstInfo.sumId)
+  ensureSumTransportFn : FC -> Basis -> CastEnd src -> SumInfo -> CastEnd dst -> SumInfo -> LowerM FnInfo
+  ensureSumTransportFn fc basis (AtBounds srcTyTm _) srcInfo (AtBounds dstTyTm _) dstInfo = do
+    Right src <- shapeId fc (TSum srcInfo.sumId) srcTyTm | Left err => failE err
+    Right dst <- shapeId fc (TSum dstInfo.sumId) dstTyTm | Left err => failE err
+    st <- get LSt
     let loc = fcToLoc fc
         building = "__idr_transport_sum[" ++ show srcInfo.sumId ++ "," ++ show dstInfo.sumId
-              ++ "," ++ show basis ++ "@" ++ show loc ++ "]"
-        key = building ++ show known
-    st <- get LSt
-    case StringMap.lookup key st.fnMap of
-      Just (SpecResolved info) => ok info
-      Just (SpecPending info)  => ok info
-      Just (SpecRejected err)  => failE err
-      Nothing => do
-        -- No finite walk tests a type whose bound changes as it recurses.
-        let changing = isJust (StringMap.lookup building st.fnMap)
-        info <- newFn "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId)
-        update LSt { fnMap $= StringMap.insert building (SpecPending info) . StringMap.insert key (SpecPending info) }
-        let (pIds, b0) = initFnBuilder info
-        case pIds of
-          [srcP] =>
-            let bodyAct : Core (Either FrontErr RegionEnd)
-                bodyAct = if changing then ok (CrashAt CrashPremiseFalse loc, b0) else case srcInfo.ctors of
-                  [sCtor] => buildCtorTransport fc basis srcP srcTyTm sCtor dstTyTm dstInfo b0
-                  _ =>
-                    bindL (pure (emitTag loc srcP b0)) $ \(tagU, b1) =>
-                    bindL (buildSumArms fc basis srcP srcTyTm srcInfo.ctors dstTyTm dstInfo b1) $ \(arms, b2) =>
-                    let bd = enterArm b2 in
-                    bindL (finishSubRegionM (CrashAt CrashPremiseFalse loc, bd)) $ \(defR, b3) =>
-                      ok (BranchOn tagU arms defR, b3)
-            in bindL bodyAct $ \end =>
-               bindL (finishRootM end) $ \fg => do
-                 update LSt { fnMap $= StringMap.insert key (SpecResolved info) . (if changing then id else StringMap.delete building)
-                            , fnGraphs $= SortedMap.insert info.fnId fg }
-                 ok info
-          _ => failE (ErrInternal info.mangledName Misfit)
+              ++ "," ++ show (byWitness basis) ++ "@" ++ show loc ++ "]"
+        key = building ++ show (src, dst)
+    -- An unseen recursive obligation does not prove the premise false.
+    False <- pure (isJust (StringMap.lookup building st.fnMap) && isNothing (StringMap.lookup key st.fnMap))
+      | True => failE (refuse RefType fc "recursive transport changes its index obligations"
+                         "transport the elements before building the recursive value")
+    ensureSynthFn key "transport_sum"
+      [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId) $ \_, info, [srcP], b0 => do
+        update LSt { fnMap $= StringMap.insert building (SpecPending info) }
+        result <- case srcInfo.ctors of
+          [ct] => buildCtorTransport fc basis srcP srcTyTm ct dstTyTm dstInfo b0
+          cs => bindL (pure (emitTag loc srcP b0)) $ \(tagU, b1) =>
+                bindL (buildSumArms fc basis srcP srcTyTm cs dstTyTm dstInfo b1) $ \(arms, b2) =>
+                bindL (finishSubRegionM (CrashAt CrashPremiseFalse loc, enterArm b2)) $ \(defR, b3) =>
+                  ok (BranchOn tagU arms defR, b3)
+        update LSt { fnMap $= StringMap.delete building }
+        pure (result >>= finishRootE)
 
   ||| The one walk that brings a value to the layout of another type (`Fin 6 -> Fin 1`,
   ||| `(Nat -> Fin 6) -> (Nat -> Fin 1)`, `Maybe (Fin 6) -> Maybe (Fin 1)`). Every number
@@ -196,31 +262,49 @@ mutual
   coerceTransport : FC -> Basis -> UOpId -> ClosedTerm -> Ty -> ClosedTerm -> Ty ->
                     FnBuilder -> LowerM (UOpId, FnBuilder)
   coerceTransport fc basis uid srcGiven srcTy dstGiven dstTy b0 = do
-    let loc = fcToLoc fc
     srcTyTm <- stated srcGiven srcTy; dstTyTm <- stated dstGiven dstTy
-    mDstBnd <- extractFinBound dstTyTm
-    (test, clash) <- casting fc basis srcTyTm srcTy dstTyTm dstTy
+    bindL (casting fc basis srcTyTm srcTy dstTyTm dstTy) $ \case
+      KeepValue _ => ok (uid, b0)
+      CheckValue why src dst => checkTransport fc basis why uid srcTy dstTy src dst b0
+    where
+      stated : ClosedTerm -> Ty -> Core ClosedTerm
+      stated tm (TSum sid) = if byWitness basis then pure tm else
+        (\st => case lookup (cast sid) st.sumInfos of
+          Just (MkSumInfo _ n _ (Nominal args)) => foldl (App fc) (Ref fc (TyCon (length args)) n) args
+          _ => tm) <$> get LSt
+      stated tm _ = pure tm
+
+  checkTransport : FC -> Basis -> IndexAgreement -> UOpId -> (src, dst : Ty) -> CastEnd src -> CastEnd dst ->
+                   FnBuilder -> LowerM (UOpId, FnBuilder)
+  checkTransport fc basis why uid srcTy dstTy src dst b0 = do
+    let loc = fcToLoc fc
+        clash = case why of CompatibleIndices => False; ConflictingIndices => True
+        mDstBnd = case dst.bounds of CheckFin n => n; _ => Nothing
     let failOrCrash : Core (Either FrontErr (UOpId, FnBuilder))
         -- No look at the elements of an array or a cell would settle it: they can be
         -- written later through the old type.
-        failOrCrash = if srcTy == dstTy && not clash then ok (uid, b0)
-          else if basis == Presumed || basis == Proved && clash
-            then bindL (ensureFinCrashFn fc dstTy) $ \info => pure (emitCall loc info [] b0)
-            else layoutMismatch fc srcTy dstTy
-    if basis == SameType && clash then layoutMismatch fc srcTy dstTy
-      else if not test then ok (uid, b0)
+        failOrCrash = case (basis, why) of
+          (SameType, _) => layoutMismatch fc srcTy dstTy
+          (ByWitness, ConflictingIndices) => bindL (ensureFinCrashFn fc dstTy) $ \info => pure (emitCall loc info [] b0)
+          (ByWitness, CompatibleIndices) => failE (refuse RefType fc
+            "the cast requires an index check through an opaque value" "transport the element before storing it")
+    let missing = case dst.bounds of CheckFin Nothing => True; UnknownRange => True; _ => False
+    if not (byWitness basis) && clash then layoutMismatch fc srcTy dstTy
+      else if missing && byWitness basis && finStorage dstTy
+        then failE (refuse RefType fc "cannot establish the destination Fin bound for this transport"
+                      "keep the bound live and transport the element before storing it")
       else bindL (emitFinCoerce fc mDstBnd uid srcTy dstTy b0) $ \case
         Just res => ok res
         Nothing => case (srcTy, dstTy) of
           (TClosure srcCid, TClosure dstCid) =>
             bindL (requireClosHandle fc srcCid) $ \srcH =>
             bindL (requireClosHandle fc dstCid) $ \dstH => do
-              (srcDomTm, srcCodTm) <- peelClosTerms fc srcTyTm
-              (dstDomTm, dstCodTm) <- peelClosTerms fc dstTyTm
+              let (srcDomTm, srcCodTm) = peelClosTerms fc src.payload
+                  (dstDomTm, dstCodTm) = peelClosTerms fc dst.payload
               bindL (pure (enterLambda loc dstH [(uid, TClosure srcCid)] b0)) $ \(pIds, b1) =>
                 case (dstH.closBinder, srcH.closBinder, pIds) of
                   (RuntimeBinder dArgTy dMode, RuntimeBinder sArgTy sMode, [argU, capU]) =>
-                    if basis == SameType && dMode /= sMode then failOrCrash else bindL (coerceTransport fc basis argU dstDomTm dArgTy srcDomTm sArgTy b1) $ \(argU', b2) =>
+                    if dMode /= sMode then layoutMismatch fc srcTy dstTy else bindL (coerceTransport fc basis argU dstDomTm dArgTy srcDomTm sArgTy b1) $ \(argU', b2) =>
                     bindL (emitApplyHandleM fc srcH capU [argU'] b2) $ \(rawRes, b3) =>
                     bindL (coerceTransport fc basis rawRes srcCodTm srcH.retTy dstCodTm dstH.retTy b3) $ \(res', b4) =>
                       pure (finishBody loc (YieldValue res', b4))
@@ -234,41 +318,27 @@ mutual
             bindL (lookupSumInfo dstSid) $ \mDst =>
             case (mSrc, mDst) of
               (Just srcInfo, Just dstInfo) => case (srcInfo.origin, dstInfo.origin) of
-                (Nominal _, Nominal _) => bindL (ensureSumTransportFn fc basis srcTyTm srcInfo dstTyTm dstInfo) $ \info => pure (emitCall loc info [uid] b0)
+                (Nominal _, Nominal _) => bindL (ensureSumTransportFn fc basis src srcInfo dst dstInfo) $ \info => pure (emitCall loc info [uid] b0)
                 _ => failOrCrash
               _ => failE (refuse RefType fc ("missing sum layout during transport from " ++ show srcTy ++ " to " ++ show dstTy) "report this issue")
           (TMemo srcInner, TMemo dstInner) => do
-            let innerOf : ClosedTerm -> Core ClosedTerm
-                innerOf t = case !(normaliseHead t) of TDelayed _ _ i => pure i; other => pure other
-            sInTm <- innerOf srcTyTm; dInTm <- innerOf dstTyTm
             bindL (pure (enterMemo loc dstInner [(uid, TMemo srcInner)] b0)) $ \case
               ([capU], b1) => do
                 st <- get LSt
                 Right (forced, _, b2) <- pure (emitMemoForce (crashLoc st fc) capU b1) | Left err => failE err
-                bindL (coerceTransport fc basis forced sInTm srcInner dInTm dstInner b2) $ \(res', b3) =>
+                bindL (coerceTransport fc basis forced (innerOf src.payload) srcInner (innerOf dst.payload) dstInner b2) $ \(res', b3) =>
                   pure (finishBody loc (YieldValue res', b3))
               (_, b1) => failE (ErrInternal (builderFnName b1) Misfit)
           _ => failOrCrash
-    where
-      -- What a sum was laid out for says more than a place that meets only its layout.
-      stated : ClosedTerm -> Ty -> Core ClosedTerm
-      stated tm (TSum sid) = if basis /= SameType then pure tm else
-        (\st => case lookup (cast sid) st.sumInfos of
-          Just (MkSumInfo _ n _ (Nominal args)) => foldl (App fc) (Ref fc (TyCon (length args)) n) args
-          _ => tm) <$> get LSt
-      stated tm _ = pure tm
 
--- Specialization can omit leading erased binders. Skipping a stored binder
--- would pair the next argument with the wrong field type.
-ctorFields : CtorInfo -> List (Term vars) -> Maybe (List (Term vars, Ty))
-ctorFields ci args = go (minus (length ci.erasedPos) (length args)) ci.erasedPos args ci.fieldTys
+ctorFields : List Bool -> List (Term vars) -> List Ty -> Maybe (List (Term vars, Ty))
+ctorFields mask args tys = sourceMask (length args) mask >>= \es => go es args tys
   where
-    go : Nat -> List Bool -> List (Term vars) -> List Ty -> Maybe (List (Term vars, Ty))
-    go (S k) (True :: es) as ts = go k es as ts
-    go Z (True :: es) (_ :: as) ts = go Z es as ts
-    go Z (False :: es) (a :: as) (t :: ts) = map ((a, t) ::) (go Z es as ts)
-    go Z [] [] [] = Just []
-    go _ _ _ _ = Nothing
+    go : List Bool -> List (Term vars) -> List Ty -> Maybe (List (Term vars, Ty))
+    go (True :: es) (_ :: as) ts = go es as ts
+    go (False :: es) (a :: as) (t :: ts) = map ((a, t) ::) (go es as ts)
+    go [] [] [] = Just []
+    go _ _ _ = Nothing
 
 ||| Inject into or project out of a closed type-function union sum when a
 ||| statically refined branch meets a generalized type-function boundary.
@@ -276,20 +346,20 @@ ctorFields ci args = go (minus (length ci.erasedPos) (length args)) ci.erasedPos
 ||| than one it is read as a natural and tested against the bound asked for.
 public export
 coerceUnionVal : FC -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-coerceUnionVal fc uid actTy expTy b0 =
-  if actTy == expTy then ok (uid, b0)
-  else if expTy == TUnit then ok (emitConst CUnit b0)
-  else bindL (findUnionMember expTy actTy) $ \case
-    Just (_, ci) => pure (emitCon (fcToLoc fc) ci (if actTy == TUnit then [] else [uid]) b0)
-    Nothing => bindL (unionOf actTy) $ \case
+coerceUnionVal fc uid actTy expTy b0 = do
+  False <- pure (actTy == expTy) | True => ok (uid, b0)
+  sums <- (.sumInfos) <$> get LSt
+  case unionOf sums expTy >>= unionMember actTy of
+    Just ci => pure (emitCon (fcToLoc fc) ci (if actTy == TUnit then [] else [uid]) b0)
+    Nothing => case unionOf sums actTy of
       Just info => do
-        st <- get LSt
-        let project = \ci, ty => bindL (pure (projectIndexed (fcToLoc fc) info ci 0 uid b0)) $ \(u, b1) =>
+        let project = \ci, ty => bindL (pure (projectMember (fcToLoc fc) info ci uid b0)) $ \(u, b1) =>
               coerceUnionVal fc u ty expTy b1
             member = unionMember expTy info
-            held = numbers st.sumInfos info
-            asNumber = expTy == TBig || isJust (finBoundOfTy expTy) && (isNothing member || elem [expTy] (map (.fieldTys) held))
+            held = numbers info
+            asNumber = finStorage expTy && maybe (not (isNil held)) (\ci => any (\arm => arm.ctorId == ci.ctorId) held) member
         case (asNumber, held, member) of
+          (True, [ci@(MkCtorInfo _ _ _ _ _ [] _)], _) => project ci TUnit
           (True, [ci@(MkCtorInfo _ _ _ _ _ [ty] _)], _) => project ci ty
           (True, _, _) => bindL (ensureUnionFinFn fc info) $ \fn =>
             bindL (pure (emitCall (fcToLoc fc) fn [uid] b0)) $ \(n, b1) => coerceUnionVal fc n TBig expTy b1
@@ -299,12 +369,9 @@ coerceUnionVal fc uid actTy expTy b0 =
         Just res => ok res
         Nothing => coerceTransport fc SameType uid (Erased fc Placeholder) actTy (Erased fc Placeholder) expTy b0
   where
-    unionOf : Ty -> Core (Either FrontErr (Maybe SumInfo))
-    unionOf (TSum sid) = bindL (lookupSumInfo sid) $ \info => ok (info >>= \si => toMaybe si.isUnion si)
-    unionOf _ = ok Nothing
-
-    findUnionMember : Ty -> Ty -> Core (Either FrontErr (Maybe (SumInfo, CtorInfo)))
-    findUnionMember ty memTy = bindL (unionOf ty) $ \info => ok (info >>= \si => map (si,) (unionMember memTy si))
+    unionOf : IntMap SumInfo -> Ty -> Maybe SumInfo
+    unionOf sums (TSum sid) = IntMap.lookup (cast sid) sums >>= \si => toMaybe si.isUnion si
+    unionOf _ _ = Nothing
 
 -- An open-bound Fin producer (such as `toFin : Nat -> {0 n : Nat} -> Fin n`
 -- using a partial proof) lowers to `TBig`. Preserve that `TBig` binding at a
@@ -315,19 +382,17 @@ isUntrustedOpenFinCall : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerSta
 isUntrustedOpenFinCall tm = case fst (unwindApp tm) of
   Ref _ Func fn => do
     fullN <- toFullNames fn
-    let True = isNothing (rewriteKind fullN) && isNothing (classifyKnownFn fullN) | False => pure False
+    Nothing <- pure (classifyKnownFn fullN) | Just _ => pure False
     Just gdef <- lookupCtxtExact fullN (!(get Ctxt)).gamma | Nothing => pure False
     let PMDef {} = gdef.definition | _ => pure False
+    False <- checksPayload fullN gdef | True => pure False
     if !(isOpenFinRet gdef.type) then not <$> isProofTermTrusted (Ref EmptyFC Func fullN) else pure False
   _ => pure False
   where
     isOpenFinRet : ClosedTerm -> Core Bool
     isOpenFinRet rawTy = normaliseHead rawTy >>= \case
       Bind _ _ (Pi {}) sc => isOpenFinRet (subst (Erased EmptyFC Placeholder) sc)
-      ty => case unwindApp ty of
-        (Ref _ (TyCon _) tn, [nTm]) =>
-          if classifyTyConName !(toFullNames tn) == Just STFin then isNothing <$> closedNatBound nTm else pure False
-        _ => pure False
+      ty => finIndex ty >>= maybe (pure False) (map isNothing . closedNatBound)
 
 ||| Classify and lower a `Let`/`PLet`/beta-reduced `Lam` argument into a `LocalVal`.
 public export
@@ -367,7 +432,7 @@ polyArgument fc rawTy a lenv = do
   known <- if isErased rig then pure True else if stat then not <$> hasRuntimeArg lenv a else pure False
   if known
     then do
-      actual <- (if isErased rig then normaliseTypeTerm else closedActual pure dom) (substStaticEnv lenv a)
+      actual <- (if isErased rig then normaliseHead else closedActual pure dom) (substStaticEnv lenv a)
       ok (Left actual, subst actual cod)
     else bindL (lowerParameter fc rig dom) $ \arg =>
            ok (Right arg, subst (Erased fc Placeholder) cod)
@@ -419,8 +484,8 @@ lowerNamedCon : LowerCallbacks -> FC -> (name : Name) -> (kind : Maybe KnownData
                 (0 origin : classifyDataCon name = kind) -> Int -> Nat ->
                 List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
-  let emitConstCoerce : ConstVal -> Ty -> Core (Either FrontErr (UOpId, FnBuilder))
-      emitConstCoerce cv ty = let (u, b1) = emitConst cv b0 in coerceUnionVal fc u ty expTy b1
+  let emitConstCoerce : ConstVal -> Core (Either FrontErr (UOpId, FnBuilder))
+      emitConstCoerce cv = let (u, b1) = emitConst cv b0 in coerceUnionVal fc u (constTy cv) expTy b1
       succOf : Term vars -> Core (Either FrontErr (UOpId, FnBuilder))
       succOf nTm = bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
         let (one, b2) = emitConst (CBig 1) b1 in
@@ -428,27 +493,24 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
           coerceUnionVal fc res TBig expTy b3
       partialCtor : Core (Either FrontErr (UOpId, FnBuilder))
       partialCtor = lowerPartialApp cb fc (DataCon tag arity) fullN arity args lenv expTy b0
-      finZeroConst : Ty -> (ConstVal, Ty)
-      finZeroConst TUnit           = (CUnit, TUnit)
-      finZeroConst (TFin b)        = (CFin b 0, TFin b)
-      finZeroConst (TInt w Unsigned) = (CBits w Unsigned 0, TInt w Unsigned)
-      finZeroConst _               = (CBig 0, TBig)
       lowerFZ : List (Term vars) -> Core (Either FrontErr (UOpId, FnBuilder))
-      lowerFZ fzArgs = case expTy of
-        TSum _ => do
-          finTy <- case fzArgs of
-            [kTm] => maybe TBig (\k => finTyForBound (k + 1)) <$> closedNatBound (substStaticEnv lenv kTm)
-            _     => pure TBig
-          uncurry emitConstCoerce (finZeroConst finTy)
-        _ => uncurry emitConstCoerce (finZeroConst expTy)
+      lowerFZ fzArgs = do
+        ty <- case (expTy, fzArgs) of
+          (TSum _, [kTm]) => maybe TBig (\k => finTyForBound (k + 1)) <$> closedNatBound (substStaticEnv lenv kTm)
+          _ => pure expTy
+        emitConstCoerce (fromMaybe (CBig 0) (finLiteral ty Nothing 0))
       lowerFS : Term vars -> Term vars -> Core (Either FrontErr (UOpId, FnBuilder))
       lowerFS kTm nTm = case expTy of
-        TUnit  => bindL (cb.cbLowerExpr fc lenv nTm TUnit b0) $ \(_, b1) => ok (emitConst CUnit b1)
+        -- A successor never fits a singleton. Evaluate its argument
+        -- before reporting the false premise, even when no bits survive.
+        TUnit => do
+          own <- maybe TBig finTyForBound <$> closedNatBound (substStaticEnv lenv kTm)
+          bindL (cb.cbLowerExpr fc lenv nTm own b0) $ \(_, b1) =>
+            bindL (ensureFinCrashFn fc TUnit) $ \bad => pure (emitCall (fcToLoc fc) bad [] b1)
         TFin 2 => do
-          -- Lowering at the unit type drops the operand, so it keeps its own type here.
-          own <- maybe TUnit finTyForBound <$> closedNatBound (substStaticEnv lenv kTm)
-          bindL (cb.cbLowerExpr fc lenv nTm own b0) $ \(xU, b1) =>
-            bindL (emitFinCoerce fc Nothing xU own TUnit b1) $ \one => ok (emitConst (CFin 2 1) (maybe b1 snd one))
+          own <- maybe TBig finTyForBound <$> closedNatBound (substStaticEnv lenv kTm)
+          bindL (cb.cbLowerExpr fc lenv nTm own b0) $ \(u, b1) =>
+            bindL (coerceUnionVal fc u own TUnit b1) $ \(_, b2) => ok (emitConst (CFin 2 1) b2)
         TSum _ => do
           finTy <- maybe TBig (\k => finTyForBound (k + 1)) <$> closedNatBound (substStaticEnv lenv kTm)
           bindL (lowerNamedCon cb fc fullN kind origin tag arity args lenv finTy b0) $ \(u, b1) =>
@@ -465,10 +527,10 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
             (sumU, b5) <- emitPrimAlu loc AluAdd (TInt w Unsigned) [wid, one] b4
             emitFinWrap loc sumU bnd expTy b5
   case kind of
-    Just DCMkUnit  => emitConstCoerce CUnit TUnit
-    Just DCFalse   => emitConstCoerce (CBool False) TBool
-    Just DCTrue    => emitConstCoerce (CBool True) TBool
-    Just DCZ       => emitConstCoerce (CBig 0) TBig
+    Just DCMkUnit  => emitConstCoerce CUnit
+    Just DCFalse   => emitConstCoerce (CBool False)
+    Just DCTrue    => emitConstCoerce (CBool True)
+    Just DCZ       => emitConstCoerce (CBig 0)
     Just DCFZ      => lowerFZ args
     Just DCS       => case args of [nTm] => succOf nTm; _ => partialCtor
     Just DCFS      => case args of [kTm, nTm] => lowerFS kTm nTm; _ => partialCtor
@@ -480,7 +542,7 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
     _ => case !(lookupReceiptCon fullN) of
       Just rspec =>
         if length args == rspec.dconArity
-          then if !(condHoldsForDConArgs rspec.tokenCond lenv args)
+          then if !(condHoldsForDConArgs rspec.tokenCond (AtCall lenv) args)
                  then case (getAt rspec.valIdx args, getAt rspec.tokIdx args) of
                         (Just valTm, Just tokTm) =>
                           if rspec.valIdx < rspec.tokIdx
@@ -489,36 +551,31 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
                             else bindL (cb.cbLowerExpr fc lenv tokTm TUnit b0) $ \(_, b1) =>
                                    cb.cbLowerExpr fc lenv valTm expTy b1
                         _ => partialCtor
-                 else lowerSumCtor fullN args
+                 else lowerSumCtor Nothing
           else partialCtor
       Nothing => case !(unwrapIOCon fullN args) of
-        Just (fnTm, cond) => if !(condHoldsForDConArgs cond lenv args) then cb.cbLowerExpr fc lenv fnTm expTy b0 else lowerSumCtor fullN args
+        Just (fnTm, cond) => if !(condHoldsForDConArgs cond (AtCall lenv) args) then cb.cbLowerExpr fc lenv fnTm expTy b0 else lowerSumCtor Nothing
         Nothing => case !(lookupSequenceCtor fullN) of
           Left rej => failE (refuseSequenceRep fc rej)
-          Right (Just (rep, role)) =>
-            if length args < arity then partialCtor
-            else case sequenceCarrierArgs rep role args of
-              Just cArgs => lowerSumCtor (fst (sequenceCtorSpec rep role)) cArgs
-              Nothing => failE (refuse RefType fc ("constructor argument mismatch for certified sequence constructor " ++ show fullN)
-                                  "check the constructor arguments and erased parameters")
-          Right Nothing => lowerSumCtor fullN args
+          Right projection => lowerSumCtor projection
   where
-    emitDirectSumCtor : Nat -> SumInfo -> Name -> List (Term vars) -> Core (Either FrontErr (UOpId, FnBuilder))
-    emitDirectSumCtor sid sinfo physC physArgs =
-      case find (\ci => ci.ctorName == physC && not ci.isImpossible) sinfo.ctors of
-        Just ci => do
-          Just fields <- pure (ctorFields ci physArgs)
-            | Nothing => failE (refuse RefUnsupported fc ("constructor argument mismatch for " ++ show fullN)
-                           "check the constructor arguments and erased parameters")
-          bindL (lowerExprListH cb fc lenv fields b0) $ \(fUids, b1) => do
-            Right (cUid, b2) <- pure (emitCon (fcToLoc fc) ci fUids b1) | Left err => failE err
-            ignore (cb.cbRecordPureCon cUid fullN args lenv fUids expTy b2)
-            ok (cUid, b2)
-        Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show physC ++ " unavailable in sum#" ++ show sid)
-                            "check constructor declaration and type arguments")
+    emitDirectSumCtor : SumInfo -> Maybe (CtorProjection fullN) -> Core (Either FrontErr (UOpId, FnBuilder))
+    emitDirectSumCtor sinfo projection = do
+      let unavailable = refuse RefUnsupported fc ("constructor " ++ show fullN ++ " unavailable in sum#" ++ show sinfo.sumId)
+                          "check constructor declaration and type arguments"
+      Just (ci, _, mask) <- pure (placeCtor sinfo fullN projection) | Nothing => failE unavailable
+      False <- pure (ci.isImpossible || (isJust projection && (tag /= cast ci.ctorId || arity /= length mask)))
+        | True => failE unavailable
+      Just fields <- pure (ctorFields mask args ci.fieldTys)
+        | Nothing => failE (refuse RefUnsupported fc ("constructor argument mismatch for " ++ show fullN)
+                       "check the constructor arguments and erased parameters")
+      bindL (lowerExprListH cb fc lenv fields b0) $ \(fUids, b1) => do
+        Right (cUid, b2) <- pure (emitCon (fcToLoc fc) ci fUids b1) | Left err => failE err
+        ignore (cb.cbRecordPureCon cUid fullN args lenv fUids expTy b2)
+        ok (cUid, b2)
 
-    lowerSumCtor : Name -> List (Term vars) -> Core (Either FrontErr (UOpId, FnBuilder))
-    lowerSumCtor physC physArgs =
+    lowerSumCtor : Maybe (CtorProjection fullN) -> Core (Either FrontErr (UOpId, FnBuilder))
+    lowerSumCtor projection =
       if length args < arity then lowerPartialApp cb fc (DataCon tag arity) fullN arity args lenv expTy b0
       else case expTy of
         TSum sid =>
@@ -538,7 +595,7 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
                             pure (emitCon (fcToLoc fc) uci [innerU] b1)
                         _ => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " returns " ++ show innerTy ++ " outside union sum#" ++ show sid)
                                      "ensure the constructor has a concrete result type")
-                else emitDirectSumCtor sid sinfo physC physArgs
+                else emitDirectSumCtor sinfo projection
         TUnit => do
           defs <- get Ctxt
           case !(lookupCtxtExact fullN defs.gamma) of
@@ -934,24 +991,23 @@ data PeeledCall : Scope -> Type where
 ||| Shared `IOUnwrap` / pre-world `IOExec` peel for IO execution and static analyzers.
 export
 peelIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                 Maybe (LocalEnv vars) -> Name -> List (Term vars) -> Core (Maybe (Term vars))
-peelIOUnwrapFn mEnv fullN args = case !(lookupIOUnwrapFn fullN) of
-  Just (IOUnwrap uAr argIdx mU) =>
-    if length args == uAr && !(maybe (pure True) (\e => condHoldsForFnArgs mU e args) mEnv)
-      then pure (getAt argIdx args) else pure Nothing
-  Just (IOExec uAr argIdx stIdx mU) =>
-    if length args == minus uAr 1 && stIdx == minus uAr 1 && !(maybe (pure True) (\e => condHoldsForFnArgs mU e args) mEnv)
-      then pure (getAt argIdx args) else pure Nothing
-  Nothing => pure Nothing
+                 TokenScope vars -> Name -> List (Term vars) -> Core (Maybe (Term vars))
+peelIOUnwrapFn scope fullN args = do
+  Just kind <- lookupIOUnwrapFn fullN | Nothing => pure Nothing
+  let n = length args
+      (fits, pos, unit) = case kind of
+        IOUnwrap ar p u => (ar == n, p, u)
+        IOExec ar p st u => (ar == S n && st == n, p, u)
+  if fits && !(condHoldsForFnArgs unit scope args) then pure (getAt pos args) else pure Nothing
 
 peelCallAction : FC -> Name -> GlobalDef -> List (Term vars) -> LocalEnv vars -> LowerM (PeeledCall vars)
-peelCallAction fc fullN gdef args lenv = case !(tryCarrierIdentityCall fullN gdef args) of
+peelCallAction fc fullN gdef args lenv = case !(tryCarrierIdentityCall gdef args) of
   Left rej => failE (refuseSequenceRep fc rej)
   Right (Just use) => ok (PeelTerm (forwarded use))
   Right Nothing => case !(lookupIOUnwrapFn fullN) of
     Just k =>
       let (uAr, mU) = case k of IOUnwrap a _ m => (a, m); IOExec a _ _ m => (a, m) in
-      if length args < uAr || not !(condHoldsForFnArgs mU lenv args) then ok PeelNone
+      if length args < uAr || not !(condHoldsForFnArgs mU (AtCall lenv) args) then ok PeelNone
       else let (uArgs, extraU) = splitAt uAr args in case k of
         IOUnwrap _ idx _ => ok (maybe PeelNone (\t => PeelTerm (foldl (App fc) t extraU)) (getAt idx uArgs))
         IOExec _ actIdx stIdx _ => case (getAt actIdx uArgs, getAt stIdx uArgs) of
@@ -979,27 +1035,21 @@ unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv = do
       pure (Just (if isBind then foldl (App fc) (Ref fc Func bindN) (map (weakenClosed lenv) preArgs ++ [act, k]) else ordTm))
     _ => pure (Just ordTm)
 
-data CallFlavor = OrdinaryCall | RewriteCall Bool -- whether the equality is unproved
-
-lowerMonoCall : (m : CallDest) -> LowerCallbacks -> FC -> Name -> GlobalDef -> CallFlavor ->
+lowerMonoCall : (m : CallDest) -> LowerCallbacks -> FC -> Name -> GlobalDef ->
                 List (Term vars) -> List (Term vars) -> Params -> List RtArg ->
                 LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
-lowerMonoCall m cb fc fullN gdef flavor callArgs extraArgs params rtTerms lenv expTy b0 =
+lowerMonoCall m cb fc fullN gdef callArgs extraArgs params rtTerms lenv expTy b0 =
   bindL (cb.cbEnsureFn fc fullN params lenv callArgs) $ \fnInfo =>
   bindL (lowerRtArgList cb fc rtTerms (map fst fnInfo.paramTys) b0) $ \(aUids, raw) =>
   let sArgs = mapMaybe (stepKey . snd) params.steps
-      untrusted = case flavor of RewriteCall u => u; OrdinaryCall => False
       emitFallback : Core (Either FrontErr (CallOut m))
       emitFallback = do
-        b1 <- if not untrusted then noteTransport gdef callArgs lenv raw else do
-          st <- get LSt
-          pure (if fnInfo.retTy /= TBig && isUserFC st.userMods fc then rememberResult (Transport (fcToLoc fc)) raw else raw)
+        b1 <- noteTransport gdef callArgs lenv raw
         Right (resUid, b2) <- pure (emitCall (fcToLoc fc) fnInfo aUids b1) | Left err => failE err
-        unless untrusted $
-          ignore (cb.cbRecordPureCall resUid fullN callArgs sArgs lenv aUids fnInfo.retTy b2)
+        ignore (cb.cbRecordPureCall resUid fullN callArgs sArgs lenv aUids fnInfo.retTy b2)
         applyAndCoerce m cb fc lenv resUid fnInfo.retTy extraArgs expTy b2
-  in case (isNil extraArgs, flavor) of
-    (True, OrdinaryCall) => case tailCompat m raw fnInfo.retTy expTy of
+  in case extraArgs of
+    [] => case tailCompat m raw fnInfo.retTy expTy of
       DirectTail Refl =>
         bindL (cb.cbTryRewriteTail fc fullN callArgs sArgs lenv aUids fnInfo.retTy raw) $ \case
           Just end => ok end
@@ -1017,32 +1067,53 @@ lowerPartitionedPm : LowerCallbacks -> FC -> Name -> GlobalDef ->
                      Params -> List RtArg -> LocalEnv vars -> Ty ->
                      FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerPartitionedPm cb fc fullN gdef callArgs extraArgs params rtTerms lenv expTy b0 =
-  lowerMonoCall DestExpr cb fc fullN gdef OrdinaryCall callArgs extraArgs params rtTerms lenv expTy b0
+  lowerMonoCall DestExpr cb fc fullN gdef callArgs extraArgs params rtTerms lenv expTy b0
 
-lowerRewriteApp : (m : CallDest) -> LowerCallbacks -> FC -> Name -> GlobalDef -> Nat ->
-                  RewriteKind -> List (Term vars) -> List (Term vars) -> LocalEnv vars ->
-                  Ty -> FnBuilder -> LowerM (CallOut m)
-lowerRewriteApp m cb fc fullN gdef ar rwK callArgs extraArgs lenv expTy b0 = do
-  untrusted <- case callArgs of
-    _ :: _ :: _ :: _ :: rule :: _ => not <$> isProofTermTrusted (substStaticEnv lenv rule)
-    _ => pure True
-  let basis = if untrusted then Presumed else Proved
-      callRwMono =
-        bindL (partitionCallArgs {target=if isNil extraArgs then Just gdef else Nothing} fc ar gdef callArgs lenv) $ \(params, rtTerms) =>
-          lowerMonoCall m cb fc fullN gdef (RewriteCall untrusted) callArgs extraArgs params rtTerms lenv expTy b0
-  case callArgs of
-    [_, xTm, yTm, pTm, _, valTm] => do
-      let pCl = substStaticEnv lenv pTm; xCl = substStaticEnv lenv xTm; yCl = substStaticEnv lenv yTm
-          (srcTyTm, dstTyTm) = case rwK of RwImpl => (App fc pCl yCl, App fc pCl xCl); RwReplace => (App fc pCl xCl, App fc pCl yCl)
-      bindL (lowerTypeTerm fc srcTyTm) $ \srcTy =>
-        bindL (lowerTypeTerm fc dstTyTm) $ \dstTy => do
-          (test, _) <- casting fc basis srcTyTm srcTy dstTyTm dstTy
-          if not test
-            then callRwMono
-            else bindL (cb.cbLowerExpr fc lenv valTm srcTy b0) $ \(valUid, b1) =>
-                   bindL (coerceTransport fc basis valUid srcTyTm srcTy dstTyTm dstTy b1) $ \(trUid, b2) =>
-                     applyAndCoerce m cb fc lenv trUid dstTy extraArgs expTy b2
-    _ => callRwMono
+-- Open the family with neutral locals. Closing first equates unrelated
+-- erased placeholders, losing the witness for the destination bound.
+liveLimit : {auto c : Ref Ctxt Defs} -> LocalEnv vs -> Term vs -> Core (Maybe UOpId)
+liveLimit env ty = do
+  t <- normaliseOpts indexOpts !(get Ctxt) (neutral env) ty
+  pure (!(finIndex t) >>= liveNat env)
+  where
+    neutral : LocalEnv xs -> Env Term xs
+    neutral LNil = []
+    neutral (LWitness _ rest) = neutral rest
+    neutral (LCons _ rest) = PVar EmptyFC top Explicit (Erased EmptyFC Placeholder) :: neutral rest
+    neutral (LIndex _ rest) = PVar EmptyFC top Explicit (Erased EmptyFC Placeholder) :: neutral rest
+    neutral (LTerm _ _ rest) = PVar EmptyFC top Explicit (Erased EmptyFC Placeholder) :: neutral rest
+
+missingPassage : FC -> Name -> Core (Either FrontErr a)
+missingPassage fc n = failE (refuse RefType fc ("cannot establish the value transported by " ++ show n)
+  "use one runtime payload and a direct projection through erased evidence")
+
+-- The declaration supplies the direction, including for a reversed rewrite.
+-- Evaluate the value once in its original representation, before applying
+-- any remaining arguments to the transported result.
+lowerPassage : (m : CallDest) -> LowerCallbacks -> FC -> Name -> Passage ->
+               List (Term vars) -> List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
+lowerPassage m cb fc fn path args extra env target b = do
+  Just (from, value, to) <- pure (crossing path args) | Nothing => missingPassage fc fn
+  let src = substStaticEnv env from
+      dst = substStaticEnv env to
+  bindL (lowerTypeTerm fc src) $ \s =>
+    bindL (lowerTypeTerm fc dst) $ \d => do
+      let finish : UOpId -> FnBuilder -> Core (Either FrontErr (CallOut m))
+          finish u next = applyAndCoerce m cb fc env u d extra target next
+          direct : Core (Either FrontErr (CallOut m))
+          direct = if isNil extra && s == target then lowerAtDest m cb fc env value target b
+                   else bindL (cb.cbLowerExpr fc env value s b) $ \(u, next) => finish u next
+      False <- pure (s == d && sameIndex Transporting from to) | True => direct
+      limit <- if finStorage s && finStorage d then liveLimit env to else pure Nothing
+      Nothing <- pure limit
+        | Just n => bindL (cb.cbLowerExpr fc env value s b) $ \(v, b1) =>
+                    bindL (coerceUnionVal fc v s TBig b1) $ \(x, b2) =>
+                    bindL (requireLiveFin fc d n x b2) $ \(u, next) => finish u next
+      bindL (casting fc ByWitness src s dst d) $ \case
+        KeepValue _ => direct
+        CheckValue why left right =>
+          bindL (cb.cbLowerExpr fc env value s b) $ \(v, b1) =>
+          bindL (checkTransport fc ByWitness why v s d left right b1) $ \(u, next) => finish u next
 
 ||| Single resolved function-application lowerer shared by expression (`DestExpr`)
 ||| and tail (`DestTail`) lowering.
@@ -1108,38 +1179,36 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
         ForeignDef _ cs => map (liftCallOut dm) <$> lowerForeign cb fc fullN cs gdef.type args lenv targetTy b0
         ExternDef _     => map (liftCallOut dm) <$> lowerRust cb fc gdef args lenv targetTy b0
         PMDef _ pmArgs _ =>
-          bindL (peelCallAction fc fullN gdef args lenv) $ \case
-            PeelTerm unwrapped => lowerAtDest dm cb fc lenv unwrapped targetTy b0
-            PeelExec actTm stTm innerClosed extraU =>
-              bindL (cb.cbLowerExpr fc lenv stTm TUnit b0) $ \(_, b1) =>
-                lowerExecAtDest dm cb fc lenv (weakenClosed lenv innerClosed) actTm extraU targetTy b1
-            PeelNone =>
-              let ar = length pmArgs
-                  lowerSat : List (Term vars) -> List (Term vars) -> Core (Either FrontErr (CallOut dm))
-                  lowerSat callArgs extraArgs = case rewriteKind fullN of
-                    Just rwK => lowerRewriteApp dm cb fc fullN gdef ar rwK callArgs extraArgs lenv targetTy b0
-                    Nothing => case extraArgs of
-                      [] =>
-                        let lowerExact =
-                              bindL (partitionCallArgs {target=Just gdef} fc ar gdef callArgs lenv) $ \(params, rtTerms) =>
-                                lowerMonoCall dm cb fc fullN gdef OrdinaryCall callArgs [] params rtTerms lenv targetTy b0
-                        in case targetTy of
-                             TClosure cid =>
-                               bindL (if tryInlineIO then cb.cbLowerInlineIO fc lenv fullN callArgs cid b0 else ok Nothing) $ \case
-                                 Just res => ok (liftCallOut dm res)
-                                 Nothing  => case !(formedClosure targetTy lenv (foldl (App fc) (Ref fc Func fullN) callArgs)) of
-                                   Just value => lowerAtDest dm cb fc LNil value targetTy b0
-                                   Nothing    => lowerExact
-                             _ => lowerExact
-                      _ =>
-                        bindL (partitionCallArgs {target=Nothing} fc ar gdef callArgs lenv) $ \(params, rtTerms) =>
-                          case !(unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv) of
-                            Just nextTm => withInlineCallSite fc gdef (lowerAtDest dm cb fc lenv nextTm targetTy b0)
-                            Nothing => lowerMonoCall dm cb fc fullN gdef OrdinaryCall callArgs extraArgs params rtTerms lenv targetTy b0
-              in case classifyArity ar args of
-                   UnderApp _ => map (liftCallOut dm) <$> lowerPartialApp cb fc Func fullN ar args lenv targetTy b0
-                   ExactApp _ => lowerSat args []
-                   OverApp callArgs firstExtra moreExtra _ _ => lowerSat callArgs (firstExtra :: moreExtra)
+          let ar = length pmArgs
+              lowerSat : List (Term vars) -> List (Term vars) -> Core (Either FrontErr (CallOut dm))
+              lowerSat actuals extra = do
+                Nothing <- passage fullN gdef
+                  | Just path => lowerPassage dm cb fc fullN path actuals extra lenv targetTy b0
+                let ordinary : Core (Either FrontErr (CallOut dm))
+                    ordinary =
+                      bindL (partitionCallArgs {target=toMaybe (isNil extra) gdef} fc ar gdef actuals lenv) $ \(ps, rt) =>
+                      let call : Core (Either FrontErr (CallOut dm))
+                          call = lowerMonoCall dm cb fc fullN gdef actuals extra ps rt lenv targetTy b0 in
+                      if isNil extra then call else case !(unfoldStaticBind fc gdef rt actuals extra lenv) of
+                        Just next => withInlineCallSite fc gdef (lowerAtDest dm cb fc lenv next targetTy b0)
+                        Nothing => call
+                bindL (peelCallAction fc fullN gdef args lenv) $ \case
+                  PeelTerm tm => lowerAtDest dm cb fc lenv tm targetTy b0
+                  PeelExec act world inner more =>
+                    bindL (cb.cbLowerExpr fc lenv world TUnit b0) $ \(_, b1) =>
+                      lowerExecAtDest dm cb fc lenv (weakenClosed lenv inner) act more targetTy b1
+                  PeelNone => case (extra, targetTy) of
+                    ([], TClosure cid) =>
+                      bindL (if tryInlineIO then cb.cbLowerInlineIO fc lenv fullN actuals cid b0 else ok Nothing) $ \case
+                        Just res => ok (liftCallOut dm res)
+                        Nothing => case !(formedClosure targetTy lenv (foldl (App fc) (Ref fc Func fullN) actuals)) of
+                          Just value => lowerAtDest dm cb fc LNil value targetTy b0
+                          Nothing => ordinary
+                    _ => ordinary
+          in case classifyArity ar args of
+               UnderApp _ => map (liftCallOut dm) <$> lowerPartialApp cb fc Func fullN ar args lenv targetTy b0
+               ExactApp _ => lowerSat args []
+               OverApp actuals firstExtra moreExtra _ _ => lowerSat actuals (firstExtra :: moreExtra)
         _ => failE (refuse RefUnsupported fc ("cannot invoke definition " ++ show fullN)
                       "ensure callee is a defined function or constructor")
 

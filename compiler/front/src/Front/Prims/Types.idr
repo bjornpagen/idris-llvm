@@ -5,6 +5,7 @@ module Front.Prims.Types
 
 import Core.Name
 import Core.Name.Ident
+import Core.Name.Naturals
 import Core.Name.Namespace
 import Core.TT.Primitive
 import Data.List
@@ -56,18 +57,17 @@ bufScalarTy BSDouble    = TF64
 ||| Extract innermost-first namespace segments of any `Name` without formatting.
 public export
 nameNS : Name -> List Ident
-nameNS (NS ns inner) = case inner of NS _ _ => nameNS inner ++ unsafeUnfoldNamespace ns; _ => unsafeUnfoldNamespace ns
+nameNS (NS ns inner) = nameNS inner ++ unsafeUnfoldNamespace ns
+nameNS (DN _ inner) = nameNS inner
 nameNS _ = []
 
-||| Decompose a user/display `Name` into `(innermostFirstNS, leafIdent)` without `show`.
+||| Only an ordinary declaration can select a primitive. A generated
+||| implementation can display the method name in any namespace.
 public export
 splitLeaf : Name -> Maybe (List Ident, Ident)
-splitLeaf (NS ns (UN (Basic i))) = Just (unsafeUnfoldNamespace ns, i)
-splitLeaf (NS ns (DN disp _))    = Just (unsafeUnfoldNamespace ns, disp)
-splitLeaf (UN (Basic i))         = Just ([], i)
-splitLeaf (DN disp _)            = Just ([], disp)
-splitLeaf (NS ns inner)          = map (mapFst (++ unsafeUnfoldNamespace ns)) (splitLeaf inner)
-splitLeaf _                      = Nothing
+splitLeaf n = case splitNS n of
+  (ns, UN (Basic i)) => Just (unsafeUnfoldNamespace ns, i)
+  _ => Nothing
 
 ||| True iff innermost-first namespace segments have outermost prefix `p1.p2`.
 public export
@@ -143,7 +143,9 @@ classifyDataCon n = case splitLeaf n of
     if a == known KPrelude then
       if b == known KBasics then case knownOf leaf of
         Just KFalse => Just DCFalse; Just KTrue => Just DCTrue; Just KSnoc => Just DCSnoc; Just KLin => Just DCLin; _ => Nothing
-      else if b == known KTypes then case knownOf leaf of Just KZ => Just DCZ; Just KS => Just DCS; _ => Nothing
+      else if b == known KTypes then
+        let NaturalOf z s = writtenConstructors ValuedNatural
+        in if n == z then Just DCZ else if n == s then Just DCS else Nothing
       else Nothing
     else if a == known KData && b.text == "Fin" then case leaf.text of "FZ" => Just DCFZ; "FS" => Just DCFS; _ => Nothing
     else Nothing

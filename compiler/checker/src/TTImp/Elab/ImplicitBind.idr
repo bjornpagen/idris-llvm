@@ -146,8 +146,7 @@ bindUnsolved {vars} fc elabmode impmode
                      (Env Term vars', PiInfo (Term vars'), Term vars', Term vars', Thin outer vars'))) ->
                  Core ()
     mkImplicit defs outerEnv subEnv (n, loc, rig, (vs ** (env, p, tm, exp, sub)))
-        = do Just (Hole {}) <- lookupDefExact n (gamma defs)
-                  | _ => pure ()
+        = do Just _ <- elaborationHole defs n | Nothing => pure ()
              bindtm <- makeBoundVar n loc rig p outerEnv
                                     env sub subEnv
                                     !(normaliseHoles defs env exp)
@@ -199,9 +198,7 @@ implicitBind : {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
                Name -> Core ()
 implicitBind n
-    = do defs <- get Ctxt
-         Just (Hole {}) <- lookupDefExact n (gamma defs)
-             | _ => pure ()
+    = do Just _ <- elaborationHole !(get Ctxt) n | Nothing => pure ()
          updateDef n (const (Just ImpBind))
          removeHoleName n
 
@@ -260,12 +257,8 @@ getToBind {vars} fc elabmode impmode env excepts
         = do tmnf <- normaliseHoles defs env (bindingTerm bty)
              logTerm "elab.implicits" 10 ("Normalising implicit " ++ show n) tmnf
              let Meta _ n' i _ = getFn tmnf | _ => pure Nothing
-             Just (Hole _ origin) <- lookupDefExact (Resolved i) (gamma defs) | _ => pure Nothing
-             current <- isCurrentHole i
-             pure $ case origin of
-                         WrittenGoal => Nothing
-                         Inference => toMaybe current n'
-                         ImplicitBinder => toMaybe current n'
+             Just _ <- elaborationHole defs (Resolved i) | Nothing => pure Nothing
+             pure (Just n')
 
     normImps : Defs -> List Name -> List (Name, ImplBinding vars) ->
                Core (List (Name, ImplBinding vars))
@@ -311,17 +304,15 @@ checkBindVar : {vars : _} ->
                FC -> Name ->
                Maybe (Glued vars) ->
                Core (Term vars, Glued vars)
-checkBindVar rig elabinfo nest env fc nm topexp
-    = do let elabmode = elabMode elabinfo
-         -- In types, don't rebind if the name is already in scope;
-         -- Below, return True if we don't need to implicitly bind the name
+checkBindVar {vars} rig elabinfo nest env fc nm topexp
+    = do -- In types, a name already in scope denotes that variable.
          let False = case implicitMode elabinfo of
-                          PI _ => maybe False (const True) (defined nm env)
+                          PI _ => nm `elem` vars
                           _ => False
                | _ => check rig elabinfo nest env (IVar fc nm) topexp
          est <- get EST
          let n = PV nm (defining est)
-         noteLHSPatVar elabmode nm
+         noteLHSPatVar (elabMode elabinfo) nm
          notePatVar n
          est <- get EST
 

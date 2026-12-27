@@ -117,6 +117,7 @@ data CseKey
   | CKConstInt Nat Integer
   | CKConstAtom Nat Nat
   | CKOp Bits8 (List UOpId)
+  | CKField UOpId Nat
 
 public export
 Eq CseKey where
@@ -124,6 +125,7 @@ Eq CseKey where
   CKConstInt t1 v1   == CKConstInt t2 v2   = t1 == t2 && v1 == v2
   CKConstAtom s1 c1  == CKConstAtom s2 c2  = s1 == s2 && c1 == c2
   CKOp o1 ss1        == CKOp o2 ss2        = o1 == o2 && ss1 == ss2
+  CKField u i        == CKField v j        = u == v && i == j
   _                  == _                  = False
 
 cseKeyTag : CseKey -> Nat
@@ -131,6 +133,7 @@ cseKeyTag (CKConstStr _)    = 0
 cseKeyTag (CKConstInt _ _)  = 1
 cseKeyTag (CKConstAtom _ _) = 2
 cseKeyTag (CKOp _ _)        = 3
+cseKeyTag (CKField _ _)     = 4
 
 thenCmp : Ordering -> Lazy Ordering -> Ordering
 thenCmp EQ y = y
@@ -142,6 +145,7 @@ Ord CseKey where
   compare (CKConstInt t1 v1)  (CKConstInt t2 v2)  = thenCmp (compare t1 t2) (compare v1 v2)
   compare (CKConstAtom s1 c1) (CKConstAtom s2 c2) = thenCmp (compare s1 s2) (compare c1 c2)
   compare (CKOp o1 ss1)       (CKOp o2 ss2)       = thenCmp (compare o1 o2) (compare ss1 ss2)
+  compare (CKField u i)       (CKField v j)       = thenCmp (compare u v) (compare i j)
   compare a                   b                   = compare (cseKeyTag a) (cseKeyTag b)
 
 public export
@@ -157,16 +161,16 @@ cseKeyOf (InstConst cv) _ =
     CBig n        => CKConstInt 12 n
     CAtom sid cid => CKConstAtom sid cid
     CFin _ v      => CKConstInt 13 (cast v)
+cseKeyOf (InstField _ _ i) [u] = CKField u i
 cseKeyOf instr ss = CKOp (opCode (instructionOp instr)) ss
 
+-- Only construction supplies fields. A checked tag or a switch edge can
+-- identify a variant but must never manufacture its payload.
 public export
-record ConInfo where
-  constructor MkConInfo
-  cellId   : UOpId
-  sumId    : Nat
-  ctorId   : Nat
-  holeMask : Bits64
-  fields   : List UOpId
+data ConInfo
+  = BuiltCell Nat Nat Bits64 (List UOpId)
+  | CheckedTag Integer
+  | DefaultEdgeOf (List (Integer,RegionId)) RegionId
 
 -- Separating pureCse and heapCse makes barrier eviction O(depth) and reduces
 -- the heap-read eviction theorem directly without scanning every op.
@@ -207,36 +211,28 @@ barrierHeapReads (l :: ls) =
   MkScopeLayer l.rgnId l.isolated l.pureCse EmptyMap EmptyMap :: barrierHeapReads ls
 
 public export
-lookupCseList : List UOpNode -> UOpNode -> Maybe UOpId
-lookupCseList [] _ = Nothing
-lookupCseList (e :: es) nd =
-  if e.ty == nd.ty && e.src == nd.src && e.instr == nd.instr
-    then Just e.nodeId
-    else lookupCseList es nd
+inScope : (ScopeLayer -> Maybe a) -> ScopeStack -> Maybe a
+inScope _ [] = Nothing
+inScope ask (l :: ls) = case ask l of
+  Just value => Just value
+  Nothing => if l.isolated then Nothing else inScope ask ls
 
 public export
-lookupCseLayer : ScopeLayer -> UOpNode -> Maybe UOpId
-lookupCseLayer l nd =
-  let mp = if isHeapReadOp nd.op then l.heapCse else l.pureCse
-  in case lookupOptMap (cseKeyOf nd.instr nd.src) mp of
-       Nothing => Nothing
-       Just es => lookupCseList es nd
+findCse : Bool -> UOpNode -> ScopeStack -> Maybe UOpId
+findCse heap nd = inScope (matching (cseKeyOf nd.instr nd.src))
+  where
+    matching : CseKey -> ScopeLayer -> Maybe UOpId
+    matching k l = do
+      bucket <- lookupOptMap k (if heap then l.heapCse else l.pureCse)
+      map (.nodeId) (find (\e => e.ty == nd.ty && e.src == nd.src && e.instr == nd.instr) bucket)
 
 public export
 lookupCse : ScopeStack -> UOpNode -> Maybe UOpId
-lookupCse [] _ = Nothing
-lookupCse (l :: ls) nd =
-  case lookupCseLayer l nd of
-    Just hit => Just hit
-    Nothing  => if l.isolated then Nothing else lookupCse ls nd
+lookupCse sc nd = findCse (isHeapReadOp nd.op) nd sc
 
 public export
 lookupCon : ScopeStack -> UOpId -> Maybe ConInfo
-lookupCon [] _ = Nothing
-lookupCon (l :: ls) u =
-  case lookupOptMap u l.cons of
-    Just ci => Just ci
-    Nothing => if l.isolated then Nothing else lookupCon ls u
+lookupCon sc u = inScope (\l => lookupOptMap u l.cons) sc
 
 -- Machine-checked memory-barrier eviction theorems
 
@@ -245,12 +241,12 @@ lookupCon (l :: ls) u =
 public export
 barrierEvictsHeapCse : (sc : ScopeStack) -> (nd : UOpNode) -> isHeapReadOp nd.op = True ->
                        lookupCse (barrierHeapReads sc) nd = Nothing
-barrierEvictsHeapCse [] _ _ = Refl
-barrierEvictsHeapCse (MkScopeLayer rid iso pureM _ _ :: ls) nd ho =
-  rewrite ho in
-  case iso of
-    True  => Refl
-    False => barrierEvictsHeapCse ls nd ho
+barrierEvictsHeapCse sc nd ho = rewrite ho in emptyReads sc
+  where
+    emptyReads : (s : ScopeStack) -> findCse True nd (barrierHeapReads s) = Nothing
+    emptyReads [] = Refl
+    emptyReads (MkScopeLayer _ True _ _ _ :: _) = Refl
+    emptyReads (MkScopeLayer _ False _ _ _ :: rest) = emptyReads rest
 
 ||| Universal theorem: after a memory barrier, NO stale `ConInfo` cell record
 ||| remains visible in any scope layer.
@@ -317,14 +313,31 @@ data SimplifyOutcome : Type where
                     {auto 0 contextual : intrinsicResult ins = Nothing} -> SimplifyOutcome
   SimpRecipe : PeepExpr -> SimplifyOutcome
 
--- Walk the TRMC hole mask and packed initialized-field list in lockstep so
--- masked-out hole slots can never be misindexed or folded as initialized.
-lookupInitField : Bits64 -> Nat -> List UOpId -> Maybe UOpId
-lookupInitField 0    idx   fs        = listNth idx fs
-lookupInitField _    _     []        = Nothing
-lookupInitField mask Z     (f :: _)  = if (mask .&. 1) == 0 then Just f else Nothing
-lookupInitField mask (S k) (f :: fs) =
-  lookupInitField (shiftR mask 1) k (if (mask .&. 1) == 0 then fs else f :: fs)
+-- A hole consumes a logical slot but no operand. Once the finite mask
+-- runs out, even a very high field number costs no further traversal.
+public export
+packedField : Bits64 -> Nat -> Maybe Nat
+packedField 0 i = Just i
+packedField mask Z = if (mask .&. 1) == 0 then Just Z else Nothing
+packedField mask (S i) =
+  let rest = packedField (shiftR mask 1) i
+  in if (mask .&. 1) == 0 then map S rest else rest
+
+-- Only a live construction can supply an operand. No vector is needed
+-- for the head, the common read after constructing a product.
+public export
+data FieldAccess : (0 slot : Maybe Nat) -> (0 inputs : List a) -> Type where
+  NoInput : FieldAccess i []
+  Unfilled : FieldAccess Nothing (x :: xs)
+  FirstInput : (v : a) -> FieldAccess (Just Z) (v :: xs)
+  LaterInput : (i : Nat) -> (vs : List a) -> FieldAccess (Just (S i)) (x :: vs)
+
+public export
+fieldAccess : (i : Maybe Nat) -> (xs : List a) -> FieldAccess i xs
+fieldAccess _ [] = NoInput
+fieldAccess Nothing (_ :: _) = Unfilled
+fieldAccess (Just Z) (x :: _) = FirstInput x
+fieldAccess (Just (S i)) (_ :: xs) = LaterInput i xs
 
 -- Ordering comparisons fix signedness independently of the `Where` result type;
 -- `AluMin`/`AluMax` take signedness from `nd.ty`, so the two must agree.
@@ -362,8 +375,8 @@ integerRoundTrip _ _ _ = Nothing
 ||| Pure algebraic simplification over a single already-operand-resolved node,
 ||| parameterized by an O(log N) node lookup function.
 public export
-trySimplifyPureWith : (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> ScopeStack -> UOpNode -> SimplifyOutcome
-trySimplifyPureWith getTy getNd resolve sc nd =
+trySimplifyPureWith : (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> UOpNode -> SimplifyOutcome
+trySimplifyPureWith getTy getNd resolve nd =
   case (nd.instr, nd.src) of
     (InstAlu aop, [s0]) =>
       case getNd (resolve s0) of
@@ -400,31 +413,12 @@ trySimplifyPureWith getTy getNd resolve sc nd =
           InstConst (CBool False) => SimpAlias f
           _                       => simplifyWhere mc c t f
         Nothing => simplifyWhere Nothing c t f
-    (InstField sid cid fidx, [cell]) =>
-      case lookupCon sc cell of
-        Just ci =>
-          if ci.sumId == sid && ci.ctorId == cid
-            then maybe SimpNone (\fv => SimpAlias (resolve fv)) (lookupInitField ci.holeMask fidx ci.fields)
-            else SimpNone
-        Nothing => SimpNone
-    (InstTag, [cell]) =>
-      case lookupCon sc cell of
-        Just ci => tagConst ci.ctorId
-        Nothing => case getNd cell of
-          Just cn => case cn.instr of
-            InstReuse _ cid _       => tagConst cid
-            InstConst (CAtom _ cid) => tagConst cid
-            _ => SimpNone
-          Nothing => SimpNone
     _ => SimpNone
   where
     getC : UOpId -> Maybe ConstVal
     getC u = case getNd (resolve u) of
       Just cn => case cn.instr of InstConst cv => Just cv; _ => Nothing
       Nothing => Nothing
-
-    tagConst : Nat -> SimplifyOutcome
-    tagConst cid = SimpConst (canonicalBits W32 Unsigned (cast cid))
 
     isScrut : UOpId -> Bool
     isScrut u = maybe False isScrutTyBool (getTy u)

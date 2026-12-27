@@ -310,7 +310,7 @@ sinkConToUses fg =
         rFuel = S count
     in runST (\s => do
          nTbl <- newSTNatMap {s} nCap; rTbl <- newSTNatMap rCap; users <- newSTNatMap nCap; children <- newSTNatMap rCap
-         forEachST fg.nodes (\nd => do insertNatMap nTbl nd.nodeId nd; forEachST nd.src (\u => consNatMap users u nd.nodeId))
+         forEachST fg.nodes (\nd => do insertNatMap nTbl nd.nodeId nd; indexReaders users nd)
          forEachST fg.regions (\rn => do insertNatMap rTbl rn.rgnId rn; whenJustST rn.parent (\p => consNatMap children p rn.rgnId))
          True <- containsNatMap rTbl fg.root | False => pure fg
          pending <- newVisitWorklist rCap

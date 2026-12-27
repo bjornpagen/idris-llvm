@@ -205,17 +205,8 @@ lowerExternalHook cb fc (HookStrNat sh) fullN args lenv expTy b0 =
   else lowerStrNatHook cb fc sh args lenv expTy b0
 lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
   let coerceBig : CrashCause -> Maybe Integer -> UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
-      coerceBig cause mBnd u b1 =
-        if expTy == TBig && isNothing mBnd then ok (u, b1)
-        else bindL (emitFinCoerce {cause} fc mBnd u TBig expTy b1) $ \case
-          Just res => ok res
-          Nothing  => ok (u, b1)
-      constFin : Bool -> Integer -> Maybe ConstVal
-      constFin reqZ k = case expTy of
-        TUnit           => if not reqZ || k == 0 then Just CUnit else Nothing
-        TFin b          => if k < cast b then Just (CFin b (cast k)) else Nothing
-        TInt w Unsigned => if maybe False (k <) (finBoundOfTy (TInt w Unsigned)) then Just (CBits w Unsigned k) else Nothing
-        _               => Nothing
+      coerceBig cause mBnd u b1 = bindL (emitFinCoerce {cause} fc mBnd u TBig expTy b1) $
+        maybe (failE (refuse RefPrimitive fc "expected a Fin result" "check return type")) ok
       lowerMaybeFin : String -> Term vars -> Term vars -> Bool -> Core (Either FrontErr (UOpId, FnBuilder))
       lowerMaybeFin label nTm xTm isStrengthen =
         let bad = failE (refuse RefPrimitive fc (label ++ " expects Maybe (Fin n)") "check return type") in
@@ -246,7 +237,7 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
   FinLast => case args of
       (nTm :: _) => do
         inertN <- inertValue lenv nTm
-        case (inertN, evalClosedNat (substStaticEnv lenv nTm) >>= constFin False) of
+        case (inertN, evalClosedNat (substStaticEnv lenv nTm) >>= finLiteral expTy Nothing) of
           (True, Just cv) => ok (emitConst cv b0)
           _ => bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(u, b1) => coerceBig CrashPremiseFalse Nothing u b1
       _ => lowerPartialApp cb fc Func fullN 1 args lenv expTy b0
@@ -259,14 +250,15 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
            _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinFromNat => case args of
       (xTm :: nTm :: prf :: _) => do
-        st <- get LSt
-        trusted <- if not (isUserFC st.userMods fc) then pure True else isProofTermTrusted (substStaticEnv lenv prf)
+        trusted <- isProofTermTrusted (substStaticEnv lenv prf)
         bound <- closedNatBound (substStaticEnv lenv nTm)
+        Nothing <- pure (if finStorage expTy && isNothing bound then liveNat lenv nTm else Nothing)
+          | Just n => bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(u, b) => requireLiveFin fc expTy n u b
         inertX <- inertValue lenv xTm
         -- A value checked here against its known bound cannot fail it later.
         let checked = isJust bound && isJust (finBoundOfTy expTy)
             cause = if trusted || isNothing bound then CrashPremiseFalse else CrashIndexOutOfBounds
-        case (trusted && inertX, evalClosedNat (substStaticEnv lenv xTm) >>= constFin True) of
+        case (trusted && inertX, evalClosedNat (substStaticEnv lenv xTm) >>= finLiteral expTy bound) of
           (True, Just cv) => ok (emitConst cv b0)
           _ => bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(u, b1) =>
                  coerceBig cause bound u (if trusted || checked then b1 else remember (Coordinate (fcToLoc fc) bound) u b1)

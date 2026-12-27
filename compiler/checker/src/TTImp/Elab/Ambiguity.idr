@@ -19,7 +19,6 @@ import Data.String
 import Data.Vect
 
 import Libraries.Data.UserNameMap
-import Libraries.Data.WithDefault
 
 %default covering
 
@@ -35,20 +34,19 @@ expandAmbigName (InLHS _) nest env orig args (IBindVar fc n) exp
          if n `elem` lhsPatVars est
             then pure $ IMustUnify fc NonLinearVar orig
             else pure $ orig
-expandAmbigName mode nest env orig args (IVar fc x) exp
+expandAmbigName {vars} mode nest env orig args (IVar fc x) exp
    = case lookup x (names nest) of
           Just _ => do log "elab.ambiguous" 20 $ "Nested " ++ show x
                        pure orig
-          Nothing => do
-             defs <- get Ctxt
-             case defined x env of
-                  Just _ =>
+          Nothing => case x `elem` vars of
+                  True =>
                     if isNil args || notLHS mode
                        then do log "elab.ambiguous" 20 $ "Defined in env " ++ show x
                                pure $ orig
                        else pure $ IMustUnify fc VarApplied orig
-                  Nothing =>
-                     do est <- get EST
+                  False =>
+                     do defs <- get Ctxt
+                        est <- get EST
                         primNs <- getPrimNames
                         let prims = primNamesToList primNs
                         let primApp = isPrimName prims !(getFullName x)
@@ -58,7 +56,7 @@ expandAmbigName mode nest env orig args (IVar fc x) exp
                             pure $ mkAlt primApp est xr
                           Nothing => do
                             ns <- lookupCtxtName x (gamma defs)
-                            ns' <- filterM visible ns
+                            let ns' = filter (\(_, _, def) => isNothing (visibilityError defs fc def)) ns
                             case ns' of
                                [] => do log "elab.ambiguous" 50 $ "Failed to find " ++ show orig
                                         pure orig
@@ -75,15 +73,6 @@ expandAmbigName mode nest env orig args (IVar fc x) exp
     lookupUN : Maybe UserName -> UserNameMap a -> Maybe a
     lookupUN Nothing _ = Nothing
     lookupUN (Just n) sm = lookup n sm
-
-    visible : (Name, Int, GlobalDef) -> Core Bool
-    visible (n, i, def)
-        = do let NS ns x = fullname def
-                 | _ => pure True
-             if !(isVisible ns)
-                then pure $ visibleInAny (!getNS :: !getNestedNS) (NS ns x)
-                                         (collapseDefault $ visibility def)
-                else pure False
 
     -- If there's multiple alternatives and all else fails, resort to using
     -- the primitive directly

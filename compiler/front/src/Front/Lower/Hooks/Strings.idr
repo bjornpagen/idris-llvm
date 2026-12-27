@@ -18,6 +18,7 @@ import Data.Vect
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
+import Front.Lower.FnSig
 import Front.Lower.Hooks.Util
 import Front.Lower.State
 import Front.Lower.SumType
@@ -35,8 +36,9 @@ import UOp.Types
 
 %default covering
 
+export
 ensureSynthFn : {0 n : Nat} -> String -> String -> Vect n (Ty, OwnershipMode) -> Ty ->
-                (IntMap SumInfo -> FnInfo -> Vect n UOpId -> FnBuilder -> Either FrontErr FnGraph) -> LowerM FnInfo
+                (IntMap SumInfo -> FnInfo -> Vect n UOpId -> FnBuilder -> Core (Either FrontErr FnGraph)) -> LowerM FnInfo
 ensureSynthFn key stem params retTy build = do
   st <- get LSt
   case StringMap.lookup key st.fnMap of
@@ -46,13 +48,12 @@ ensureSynthFn key stem params retTy build = do
     Nothing => do
       info <- newFn ("idr___" ++ stem) (toList params) retTy
       let (pIds, b0) = initFnBuilder info
-      case zipVectList params pIds of
-        Nothing => failE (ErrInternal info.mangledName Misfit)
-        Just pVect => case build st.sumInfos info pVect b0 of
-          Left err => failE err
-          Right fg => do
-            update LSt { fnMap $= StringMap.insert key (SpecResolved info), fnGraphs $= SortedMap.insert info.fnId fg }
-            ok info
+      Just ids <- pure (zipVectList params pIds) | Nothing => failE (ErrInternal info.mangledName Misfit)
+      update LSt { fnMap $= StringMap.insert key (SpecPending info) }
+      Right fg <- build st.sumInfos info ids b0
+        | Left err => do update LSt { fnMap $= StringMap.insert key (SpecRejected err) }; failE err
+      update LSt { fnMap $= StringMap.insert key (SpecResolved info), fnGraphs $= SortedMap.insert info.fnId fg }
+      ok info
 
 switchArm : FnBuilder -> (FnBuilder -> Either FrontErr RegionEnd) -> Either FrontErr (RegionId, FnBuilder)
 switchArm b0 f = f (enterArm b0) >>= finishSubE
@@ -66,7 +67,7 @@ yield = map (\(u, b) => (YieldValue u, b))
 ensureListToStrFn : Loc -> Nat -> Ty -> LowerM FnInfo
 ensureListToStrFn loc listSid elemTy =
   ensureSynthFn ("__idr_list_to_str[" ++ show listSid ++ "," ++ show elemTy ++ "]") "list_to_str"
-    [(TSum listSid, Owned), (TBuilder, Owned)] TStr $ \sums, info, [curL, curB], b0 => do
+    [(TSum listSid, Owned), (TBuilder, Owned)] TStr $ \sums, info, [curL, curB], b0 => pure $ do
       (tagU, b1) <- emitTag loc curL b0
       (nilA, b2)  <- switchArm b1 (yield . emitBuiltin loc SymStrFreeze [curB])
       (consA, b3) <- switchArm b2 (\bb => do
@@ -82,7 +83,7 @@ ensureListToStrFn loc listSid elemTy =
 ensureStrUnpackFn : Loc -> Nat -> LowerM FnInfo
 ensureStrUnpackFn loc listSid =
   ensureSynthFn ("__idr_str_unpack[" ++ show listSid ++ "]") "str_unpack"
-    [(TStr, Borrow), (ti64, Owned), (ti64, Owned)] (TSum listSid) $ \sums, info, [sP, oP, nP], b0 => do
+    [(TStr, Borrow), (ti64, Owned), (ti64, Owned)] (TSum listSid) $ \sums, info, [sP, oP, nP], b0 => pure $ do
       (done, b1) <- emitPrimAlu loc AluSLe TBool [nP, oP] b0
       (doneA, b2) <- switchArm b1 (yield . construct loc sums listSid 0 [])
       (stepA, b3) <- switchArm b2 (\bb => do
@@ -97,7 +98,7 @@ ensureStrUnpackFn loc listSid =
 ensureStrIsPrefixLoopFn : Loc -> LowerM FnInfo
 ensureStrIsPrefixLoopFn loc =
   ensureSynthFn "__idr_str_is_prefix_go" "str_is_prefix_go"
-    [(TStr, Borrow), (TStr, Borrow), (ti64, Owned), (ti64, Owned)] TBool $ \_, info, [pP, sP, oP, nP], b0 => do
+    [(TStr, Borrow), (TStr, Borrow), (ti64, Owned), (ti64, Owned)] TBool $ \_, info, [pP, sP, oP, nP], b0 => pure $ do
       (done, b1) <- emitPrimAlu loc AluSLe TBool [nP, oP] b0
       (doneA, b2) <- switchArm b1 (\ba => let (tU, ba1) = emitConst (CBool True) ba in Right (YieldValue tU, ba1))
       (stepA, b3) <- switchArm b2 (\bb => do
@@ -116,7 +117,7 @@ ensureStrIsPrefixFn : Loc -> LowerM FnInfo
 ensureStrIsPrefixFn loc =
   bindL (ensureStrIsPrefixLoopFn loc) $ \loopInfo =>
     ensureSynthFn "__idr_str_is_prefix" "str_is_prefix"
-      [(TStr, Borrow), (TStr, Borrow)] TBool $ \_, _, [pP, sP], b0 => do
+      [(TStr, Borrow), (TStr, Borrow)] TBool $ \_, _, [pP, sP], b0 => pure $ do
         (pLen, b1) <- emitBuiltin loc SymStrBytesLength [pP] b0
         (sLen, b2) <- emitBuiltin loc SymStrBytesLength [sP] b1
         (fits, b3) <- emitPrimAlu loc AluSLe TBool [pLen, sLen] b2
@@ -131,7 +132,7 @@ ensureStrIsPrefixFn loc =
 ensureStrCharAtFn : Loc -> LowerM FnInfo
 ensureStrCharAtFn loc =
   ensureSynthFn "__idr_str_char_at" "str_char_at"
-    [(TStr, Borrow), (ti64, Owned)] TChar $ \_, _, [sP, iP], b0 => do
+    [(TStr, Borrow), (ti64, Owned)] TChar $ \_, _, [sP, iP], b0 => pure $ do
       (nU, b1)  <- emitBuiltin loc SymStrLength [sP] b0
       (iu, b2)  <- emitCast loc CastBitcast (TInt W64 Unsigned) iP b1
       (nu, b3)  <- emitCast loc CastBitcast (TInt W64 Unsigned) nU b2
@@ -257,11 +258,15 @@ lowBits loc x b0 = do
   (whole, b5) <- natCmpZero loc AluEq x back b4
   Right (low, whole, b5)
 
-||| Whether a natural is under `below`, and its value at the type. One that a
-||| false proof took from an integer can be negative.
-narrowBelow : Loc -> UOpId -> (below : Integer) -> Ty -> FnBuilder ->
-              Either FrontErr (UOpId, FnBuilder -> Either FrontErr (UOpId, FnBuilder), FnBuilder)
-narrowBelow loc x below ty b0 = do
+-- Delay the narrower representation until the successful arm.
+FinChoice : Type
+FinChoice = Either FrontErr (UOpId, FnBuilder -> Either FrontErr (UOpId, FnBuilder), FnBuilder)
+
+narrowBelow : Loc -> UOpId -> Maybe Integer -> Ty -> FnBuilder -> FinChoice
+narrowBelow loc x Nothing ty b0 = do
+  (ok, b1) <- uncurry (\zero => natCmpZero loc AluSLe zero x) (emitConst (CBig 0) b0)
+  Right (ok, \b => Right (if ty == TUnit then emitConst CUnit b else (x, b)), b1)
+narrowBelow loc x (Just below) ty b0 = do
   (raw, natural, under, b1) <- if below <= pow2Width W64 `div` 4
     then do
       (low, whole, b1) <- lowBits loc x b0
@@ -274,6 +279,15 @@ narrowBelow loc x below ty b0 = do
       Right (raw, natural, under, b3)
   (fits, b2) <- emitWhere loc natural under natural b1
   Right (fits, \b => case ty of TBig => Right (x, b); TUnit => Right (emitConst CUnit b); _ => emitFinWrap loc raw below ty b, b2)
+
+-- The index and the storage can impose different bounds. The first is
+-- a live natural, so compare it before any truncation to a machine word.
+liveBelow : Loc -> UOpId -> UOpId -> Ty -> FnBuilder -> FinChoice
+liveBelow loc n x ty b = do
+  (under, b1) <- natCmpZero loc AluSLt x n b
+  (fits, value, b2) <- narrowBelow loc x (finBoundOfTy ty) ty b1
+  (both, b3) <- emitWhere loc under fits under b2
+  Right (both, value, b3)
 
 emitFinToI64 : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitFinToI64 _   _ TUnit b0 = Right (emitConst (CBits W64 Signed 0) b0)
@@ -291,7 +305,7 @@ ensureIdx1DFn : Loc -> Nat -> Ty -> Ty -> LowerM FnInfo
 ensureIdx1DFn loc arrSid jTy elTy =
   let jMode = if jTy == TBig then Borrow else Owned in
   ensureSynthFn ("__idr_Array_idx1d[" ++ show arrSid ++ "," ++ show jTy ++ "," ++ show elTy ++ "@" ++ show loc ++ "]") "Array_idx1d"
-    [(TSum arrSid, Borrow), (jTy, jMode)] elTy $ \sums, _, [arrP, jP], b0 => do
+    [(TSum arrSid, Borrow), (jTy, jMode)] elTy $ \sums, _, [arrP, jP], b0 => pure $ do
       (tg, b1) <- emitTag loc arrP b0
       (stoA, b2) <- switchArm b1 (\ba => do
         ci <- requireCtor loc sums arrSid 1
@@ -309,7 +323,7 @@ ensureDecEqFn fc argTy decSid [TSum eqSid] [TClosure noCid] =
       let isNat = argTy == TBig
           key = "__idr_deceq[" ++ show argTy ++ "," ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]"
           mode = if isNat then Borrow else Owned
-      in map Just <$> ensureSynthFn key "deceq" [(argTy, mode), (argTy, mode)] (TSum decSid) (\sums, _, [aP, bP], b0 =>
+      in map Just <$> ensureSynthFn key "deceq" [(argTy, mode), (argTy, mode)] (TSum decSid) (\sums, _, [aP, bP], b0 => pure $
         let loc = fcToLoc fc
             mkYes : FnBuilder -> Either FrontErr (UOpId, FnBuilder)
             mkYes ba = do (r, ba1) <- construct loc sums eqSid 0 [] ba; construct loc sums decSid 0 [r] ba1
@@ -332,9 +346,6 @@ emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 = bindL (lookupSumInfo decSid) $
     bindM (ensureDecEqFn fc argTy decSid cYes.fieldTys cNo.fieldTys) $ \info =>
       map Just <$> lowerTwo cb fc argTy argTy lenv [aTm, bTm] b0 (\a, b => emitCall (fcToLoc fc) info [a, b])
   _ => ok Nothing
-
-isStdDecMod : {auto c : Ref Ctxt Defs} -> Name -> Core Bool
-isStdDecMod n = let ns = nameNS !(toFullNames n) in pure (hasNsPrefix2 "Decidable" "Equality" ns || hasNsPrefix2 "Data" "Fin" ns)
 
 public export
 tryLowerNatDecEq : LowerCallbacks -> FC -> DecEqKind -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
@@ -367,11 +378,13 @@ tryLowerNatDecEq cb fc dk fullN args lenv (TSum decSid) b0 = case (dk, args) of
     Ref _ (TyCon _) tn <- pure (fst (unwindApp !(normaliseHead tyCl))) | _ => ok Nothing
     let known = classifyTyConName !(toFullNames tn)
         True = known == Just STNat || known == Just STFin | False => ok Nothing
-    (Ref _ _ dn, dArgs) <- pure (unwindApp !(normaliseTypeTerm (substStaticEnv lenv dictTm))) | _ => ok Nothing
-    isStdDict <- if !(isStdDecMod dn) then pure True
-      else case dArgs of (_ :: mTm :: _) => (case fst (unwindApp mTm) of Ref _ _ mn => isStdDecMod mn; _ => pure False); _ => pure False
-    argTy <- maybe TBig finTyForBound <$> extractFinBound tyCl
-    if isStdDict then emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 else ok Nothing
+    Just method <- storedDecision lenv dictTm | Nothing => ok Nothing
+    case (known, method) of
+      (Just STNat, DecEqStd) => emitNatDecEq cb fc TBig decSid aTm bTm lenv b0
+      (Just STFin, DecEqFin) => do
+        argTy <- maybe TBig finTyForBound <$> extractFinBound tyCl
+        emitNatDecEq cb fc argTy decSid aTm bTm lenv b0
+      _ => ok Nothing
   _ => ok Nothing
 tryLowerNatDecEq _ _ _ _ _ _ _ _ = ok Nothing
 
@@ -383,9 +396,9 @@ branchMaybe loc sums maySid cond onJust b0 = do
   (noA, b2)  <- switchArm b1 (\bb => yield (construct loc sums maySid 0 [] bb))
   finishRootE (BranchOn cond [(1, yesA)] noA, b2)
 
-branchGuard : Loc -> CrashCause -> UOpId -> (FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
-              FnBuilder -> Either FrontErr FnGraph
-branchGuard loc cause okB onOk b0 = do
+branchGuard : Loc -> CrashCause -> FinChoice -> Either FrontErr FnGraph
+branchGuard loc cause choice = do
+  (okB, onOk, b0) <- choice
   (okA, b1)  <- switchArm b0 (yield . onOk)
   (badA, b2) <- switchArm b1 (\bb => Right (CrashAt cause loc, bb))
   finishRootE (BranchOn okB [(1, okA)] badA, b2)
@@ -393,21 +406,42 @@ branchGuard loc cause okB onOk b0 = do
 ensureFinNarrowBigFn : FC -> CrashCause -> Maybe Integer -> Ty -> LowerM FnInfo
 ensureFinNarrowBigFn fc cause bound dstTy = let loc = fcToLoc fc in
   ensureSynthFn ("__idr_fin_narrow_big[" ++ show dstTy ++ "," ++ show bound ++ "," ++ show cause ++ "@" ++ show loc ++ "]") "fin_narrow_big"
-    [(TBig, Borrow)] dstTy $ \_, _, [xP], b0 =>
-      case bound of
-        Nothing => uncurry (\zero => natCmpZero loc AluSLe zero xP) (emitConst (CBig 0) b0) >>= \(okB, b1) => branchGuard loc cause okB (Right . emitConst CUnit) b1
-        Just bnd => if bnd <= 0 then finishRootE (CrashAt cause loc, b0)
-          else narrowBelow loc xP bnd dstTy b0 >>= \(okB, value, b1) => branchGuard loc cause okB value b1
+    [(TBig, Borrow)] dstTy $ \_, _, [xP], b0 => pure $
+      if maybe False (<= 0) bound then finishRootE (CrashAt cause loc, b0)
+      else branchGuard loc cause (narrowBelow loc xP bound dstTy b0)
+
+export
+finStorage : Ty -> Bool
+finStorage t = t == TBig || isJust (finBoundOfTy t)
+
+export
+requireLiveFin : FC -> Ty -> UOpId -> UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
+requireLiveFin fc ty n x b = do
+  let loc = fcToLoc fc
+  Right fn <- ensureSynthFn ("__idr_fin_live[" ++ show ty ++ "@" ++ show loc ++ "]") "fin_live"
+    [(TBig, Borrow), (TBig, Owned)] ty (\_, _, [lim, val], start =>
+      pure (branchGuard loc CrashPremiseFalse (liveBelow loc lim val ty start)))
+    | Left err => failE err
+  pure (emitCall loc fn [n, x] b)
 
 public export
 ensureFinCrashFn : FC -> Ty -> LowerM FnInfo
 ensureFinCrashFn fc dstTy = let loc = fcToLoc fc in
   ensureSynthFn ("__idr_premise_crash[" ++ show dstTy ++ "@" ++ show loc ++ "]") "premise_crash"
-    [] dstTy $ \_, _, [], b0 => finishRootE (CrashAt CrashPremiseFalse loc, b0)
+    [] dstTy $ \_, _, [], b0 => finishRootM (CrashAt CrashPremiseFalse loc, b0)
 
-||| Coerce between any two `Fin` scalar representations (`TUnit`, `TFin b`,
-||| `TInt w Unsigned`, `TBig`), checking `< dstBound` whenever narrowing could
-||| violate the target bound or an explicit one.
+-- Check the mathematical value before converting it to the payload width.
+export
+finLiteral : Ty -> Maybe Integer -> Integer -> Maybe ConstVal
+finLiteral ty bound k = do
+  guard (k >= 0 && maybe True (k <) bound && maybe True (k <) (finBoundOfTy ty))
+  case ty of
+    TUnit => Just CUnit
+    TFin b => Just (CFin b (cast k))
+    TInt w Unsigned => Just (CBits w Unsigned k)
+    TBig => Just (CBig k)
+    _ => Nothing
+
 public export
 emitFinCoerce : {default CrashPremiseFalse cause : CrashCause} ->
                 FC -> Maybe Integer -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
@@ -417,70 +451,68 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
       call1 mkFn as = bindL mkFn $ \info => pure (map Just (emitCall loc info as b0))
   in case (actTy, expTy) of
     (TBig, TBig) => bindL (ensureFinNarrowBigFn fc cause mDstBound TUnit) $ \info => pure (map (\(_, b1) => Just (uid, b1)) (emitCall loc info [uid] b0))
-    (TUnit, _) => if mDstBound == Just 0 && isJust (finBoundOfTy expTy)
-      then call1 (ensureFinCrashFn fc expTy) []
-      else ok $ case expTy of
-        TUnit           => Just (uid, b0)
-        TFin b          => Just (emitConst (CFin b 0) b0)
-        TInt w Unsigned => Just (emitConst (CBits w Unsigned 0) b0)
-        TBig            => Just (emitConst (CBig 0) b0)
-        _               => Nothing
+    (TUnit, _) => case finLiteral expTy mDstBound 0 of
+      Just CUnit => ok (Just (uid, b0))
+      Just cv => ok (Just (emitConst cv b0))
+      Nothing => if finStorage expTy
+        then call1 (ensureFinCrashFn fc expTy) [] else ok Nothing
     (TBig, _) => maybe (ok Nothing) (\tyBnd => call1 (ensureFinNarrowBigFn fc cause (Just (maybe tyBnd (min tyBnd) mDstBound)) expTy) [uid]) (finBoundOfTy expTy)
-    (_, TBig) => maybe (ok Nothing) (\_ => pure (emitFinUnwrap loc uid actTy b0 >>= \(raw, _, b1) => map Just (emitCast loc CastNumWiden TBig raw b1))) (finBoundOfTy actTy)
-    _ => case (finBoundOfTy actTy, finBoundOfTy expTy) of
-      (Just srcBnd, Just tyBnd) => let bnd = maybe tyBnd (min tyBnd) mDstBound in
+    _ => case finBoundOfTy actTy of
+      Just srcBnd => do
+        Just tyBnd <- pure (if expTy == TBig then Just srcBnd else finBoundOfTy expTy) | Nothing => ok Nothing
+        let bnd = maybe tyBnd (min tyBnd) mDstBound
         if bnd <= 0 then call1 (ensureFinCrashFn fc expTy) []
-        else if actTy == expTy && srcBnd <= bnd then ok (Just (uid, b0))
-        else pure $ do
+         else if actTy == expTy && srcBnd <= bnd then ok (Just (uid, b0))
+         else pure $ do
           (raw, _, b1) <- emitFinUnwrap loc uid actTy b0
           b2 <- emitBelow loc raw srcBnd bnd b1
-          Just <$> emitFinWrap loc raw (min srcBnd bnd) expTy b2
-      _ => ok Nothing
+          Just <$> if expTy == TBig then emitCast loc CastNumWiden TBig raw b2
+                                   else emitFinWrap loc raw (min srcBnd bnd) expTy b2
+      Nothing => ok Nothing
 
--- Only the tag says which member of a type family's union holds a `Fin`. Each is
--- read as a natural, through the union of a family that another one returns.
-unionFin : Loc -> IntMap SumInfo -> SumInfo -> UOpId -> FnBuilder -> Either FrontErr RegionEnd
-unionFin loc sums sinfo cell b0 = do
-  (tagU, b1) <- emitTag loc cell b0
-  (arms, b2) <- foldlM addArm ([], b1) (numbers sums sinfo)
-  (badA, b3) <- switchArm b2 (\b => Right (CrashAt CrashPremiseFalse loc, b))
-  Right (BranchOn tagU arms badA, b3)
-  where
-    addArm : (List (Integer, RegionId), FnBuilder) -> CtorInfo -> Either FrontErr (List (Integer, RegionId), FnBuilder)
-    addArm (arms, b0) ci = map (\(r, b1) => ((cast ci.ctorId, r) :: arms, b1)) $ switchArm b0 $ \b => case ci.fieldTys of
-      [] => yield (Right (emitConst (CBig 0) b))
-      ty :: _ => emitField loc ci 0 cell b >>= \(u, b1) => case ty of
-        TBig => Right (YieldValue u, b1)
-        TSum sid => maybe (Right (CrashAt CrashPremiseFalse loc, b1)) (\inner => unionFin loc sums inner u b1) (IntMap.lookup (cast sid) sums)
-        _ => emitFinUnwrap loc u ty b1 >>= \(raw, _, b2) => yield (emitCast loc CastNumWiden TBig raw b2)
-
+-- Two paths into the same child share its conversion. Project the
+-- child only in its own arm and transfer it once to the tail call.
 export
 ensureUnionFinFn : FC -> SumInfo -> LowerM FnInfo
-ensureUnionFinFn fc sinfo = let loc = fcToLoc fc in
+ensureUnionFinFn fc sinfo =
   ensureSynthFn ("__idr_union_fin[" ++ show sinfo.sumId ++ "@" ++ show loc ++ "]") "union_fin"
-    [(TSum sinfo.sumId, Owned)] TBig $ \sums, _, [cell], b0 => unionFin loc sums sinfo cell b0 >>= finishRootE
+    [(TSum sinfo.sumId, Owned)] TBig $ \_, _, [cell], b =>
+      bindL (pure (emitTag loc cell b)) $ \(tag, start) => arms cell tag (numbers sinfo) [] start
+  where
+    loc : Loc
+    loc = fcToLoc fc
+    arm : UOpId -> CtorInfo -> FnBuilder -> Core (Either FrontErr RegionEnd)
+    arm cell ci b = case ci.fieldTys of
+      [] => pure (yield (Right (emitConst (CBig 0) b)))
+      [ty] => bindL (pure (emitField loc ci 0 cell b)) $ \(u, next) => case ty of
+        TBig => ok (YieldValue u, next)
+        TSum sid => bindL (lookupSumInfo sid) $ \case
+          Nothing => failE (ErrInternal (builderFnName b) Misfit)
+          Just child => bindL (ensureUnionFinFn fc child) $ \fn => ok (TailTo fn [u], next)
+        _ => pure (emitFinUnwrap loc u ty next >>= \(raw, _, end) => yield (emitCast loc CastNumWiden TBig raw end))
+      _ => failE (ErrInternal (builderFnName b) Misfit)
+    arms : UOpId -> UOpId -> List CtorInfo -> List (Integer, RegionId) -> FnBuilder -> Core (Either FrontErr FnGraph)
+    arms _ tag [] done b = bindL (finishSubRegionM (CrashAt CrashPremiseFalse loc, enterArm b)) $ \(bad, next) =>
+      finishRootM (BranchOn tag done bad, next)
+    arms cell tag (ci :: rest) done b = bindL (arm cell ci (enterArm b)) $ \body =>
+      bindL (finishSubRegionM body) $ \(r, next) => arms cell tag rest ((cast ci.ctorId, r) :: done) next
 
 public export
 ensureFinStrengthenFn : FC -> Nat -> Ty -> Ty -> Maybe Integer -> LowerM FnInfo
 ensureFinStrengthenFn fc maySid srcTy dstTy (Just bnd) = let loc = fcToLoc fc in
   let srcMode = if srcTy == TBig then Borrow else Owned in
   ensureSynthFn ("__idr_fin_strengthen[" ++ show maySid ++ "," ++ show srcTy ++ "," ++ show dstTy ++ "," ++ show bnd ++ "]") "fin_strengthen"
-    [(srcTy, srcMode)] (TSum maySid) $ \sums, _, [xP], b0 =>
+    [(srcTy, srcMode)] (TSum maySid) $ \sums, _, [xP], b0 => pure $
       if bnd <= 0 then construct loc sums maySid 0 [] b0 >>= \(n, b1) => finishRootE (YieldValue n, b1)
       else let lim = maybe bnd (min bnd) (finBoundOfTy dstTy) in case srcTy of
-        TBig => narrowBelow loc xP lim dstTy b0 >>= \(okB, value, b1) => branchMaybe loc sums maySid okB value b1
+        TBig => narrowBelow loc xP (Just lim) dstTy b0 >>= \(okB, value, b1) => branchMaybe loc sums maySid okB value b1
         _ => do
           (uSrc, srcW, b1) <- emitFinUnwrap loc xP srcTy b0
           let (bndU, b2) = emitConst (CBits srcW Unsigned lim) b1
           (okB, b3) <- emitPrimAlu loc AluULt TBool [uSrc, bndU] b2
-          branchMaybe loc sums maySid okB (emitFinWrap loc uSrc lim dstTy) b3
+          branchMaybe loc sums maySid okB (if dstTy == TBig then emitCast loc CastNumWiden TBig uSrc else emitFinWrap loc uSrc lim dstTy) b3
 ensureFinStrengthenFn fc maySid _ dstTy Nothing = let loc = fcToLoc fc in
   ensureSynthFn ("__idr_fin_strengthen_dyn[" ++ show maySid ++ "]") "fin_strengthen_dyn"
-    [(TBig, Borrow), (TBig, Borrow)] (TSum maySid) $ \sums, _, [nP, xP], b0 => do
-      (under, b1) <- natCmpZero loc AluSLt xP nP b0
-      let Just bnd = finBoundOfTy dstTy
-        | Nothing => branchMaybe loc sums maySid under (\b => Right (xP, b)) b1
-      -- A false proof can state a smaller bound: the value must fit its representation too.
-      (fits, value, b2) <- narrowBelow loc xP bnd dstTy b1
-      (both, b3) <- emitWhere loc under fits under b2
-      branchMaybe loc sums maySid both value b3
+    [(TBig, Borrow), (TBig, Borrow)] (TSum maySid) $ \sums, _, [nP, xP], b0 => pure $ do
+      (fits, value, b1) <- liveBelow loc nP xP dstTy b0
+      branchMaybe loc sums maySid fits value b1

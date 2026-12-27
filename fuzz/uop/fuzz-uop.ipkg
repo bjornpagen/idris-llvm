@@ -17,5 +17,6 @@ modules = FuzzUOp.Model
         , FuzzUOp.WireGen
         , FuzzUOp.Oracle
         , FuzzUOp.Props
+        , FuzzUOp.Retain
         , FuzzUOp.Native
         , HostMain

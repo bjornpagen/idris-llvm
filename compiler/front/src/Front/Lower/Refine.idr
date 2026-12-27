@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| GADT constructor index compatibility, branch environment refinement,
-||| and compile-time static case-alternative matching.
+||| GADT constructor index compatibility and branch environment refinement.
 module Front.Lower.Refine
 
 import Algebra
@@ -13,7 +12,6 @@ import Core.FC
 import Core.Name
 import Core.Name.Scoped
 import Core.Normalise
-import Core.Primitives.Names
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
@@ -21,14 +19,15 @@ import Core.TT.Term.Subst
 import Core.Value
 import Data.List
 import Data.Maybe
+import Data.SortedMap
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
+import Front.Prims.Types
 import Front.Representation.Sequence
 import Libraries.Data.IntMap
-import Libraries.Data.List.SizeOf
 import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.Bits
@@ -58,15 +57,11 @@ bindConFieldsWith fc ci erasedMask scrut b = do
 
 public export total
 findDefault : List (CaseAlt' t vars) -> Maybe (CaseTree' t vars)
-findDefault []                    = Nothing
-findDefault (DefaultCase sc :: _) = Just sc
-findDefault (_ :: rs)             = findDefault rs
+findDefault = choiceMap (\case DefaultCase sc => Just sc; _ => Nothing)
 
 public export total
 hasConAlt : List (CaseAlt' t vars) -> Bool
-hasConAlt []                = False
-hasConAlt (ConCase {} :: _) = True
-hasConAlt (_ :: rs)         = hasConAlt rs
+hasConAlt = any (\case ConCase {} => True; _ => False)
 
 public export total
 emitPredN : FC -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -86,12 +81,8 @@ emitUnmatchedCrash fc b = do
 fitsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core Bool
 fitsType cTy ty = do
   (Ref _ (TyCon ar) tn, args) <- pure (unwindApp (stripWrap ty)) | _ => pure True
-  True <- pure (length args == ar && family cTy == Just !(toFullNames tn)) | False => pure True
-  isJust <$> bindersAt openIndex cTy args
-  where
-    family : Term vs -> Maybe Name
-    family (Bind _ _ (Pi {}) sc) = family sc
-    family t = case getFn (stripWrap t) of Ref _ (TyCon _) n => Just n; _ => Nothing
+  True <- pure (length args == ar && declaredFamily cTy == Just !(toFullNames tn)) | False => pure True
+  isJust <$> bindersAt ScrutineeIndex cTy args
 
 ||| Whether a constructor may build a value of a closed type.
 export
@@ -113,7 +104,7 @@ hasEmptyErasedWitness lenv = do
   where
     isUninhabited : ClosedTerm -> Core Bool
     isUninhabited rawDom = do
-      normDom <- normaliseTypeTerm rawDom
+      normDom <- normaliseHead rawDom
       (Ref _ (TyCon _) tn, dArgs@(_ :: _)) <- pure (unwindApp normDom) | _ => pure False
       if all (\case Erased _ _ => True; _ => False) dArgs then pure False else do
         defs <- get Ctxt
@@ -123,76 +114,95 @@ hasEmptyErasedWitness lenv = do
     openAt : Opened -> List ClosedTerm -> Core (Bool, Opened)
     openAt opened [] = pure (False, opened)
     openAt (Settled empty) _ = pure (empty, Settled empty)
-    openAt (Raw sz env ty) (v :: vs) = do
-      Arrow sz env rig dom sc <- piHead sz env ty | NonPi => pure (False, Settled False)
-      if isErased rig && !(isUninhabited (substs sz env (Core.Name.Scoped.embed dom))) then pure (True, Settled True)
-        else map (Open sz env sc v) <$> openAt (Raw (suc sz) (v :: env) sc) vs
-    openAt (Open sz env sc at rest) (v :: vs) =
-      let keep = same at v || not (NatSet.elem 0 (freeIndicesSet 0 sc))
-      in map (Open sz env sc v) <$> openAt (if keep then rest else Raw (suc sz) (v :: env) sc) vs
+    openAt (Raw env ty) (v :: vs) = do
+      Arrow env rig dom sc <- piHead env ty | NonPi => pure (False, Settled False)
+      if isErased rig && !(isUninhabited (instantiateAll env dom)) then pure (True, Settled True)
+        else map (Open env sc v) <$> openAt (Raw (v :: env) sc) vs
+    openAt (Open env sc at rest) (v :: vs) =
+      let keep = sameIndex Reopening at v || not (NatSet.elem 0 (freeIndicesSet 0 sc))
+      in map (Open env sc v) <$> openAt (if keep then rest else Raw (v :: env) sc) vs
 
--- Two outer indices that name the same unshifted constructor binder agree.
--- Prefer the first other runtime variable in lexical order.
-total
-equalRefinement : List (Nat, Nat, Nat) -> LocalEnv vars -> (Nat, Nat, Nat) -> Maybe (Nat, UOpId, Ty)
-equalRefinement pairs env (outIdx, bPos, Z) =
-  let others = map fst (filter (\(ri, b, d) => ri /= outIdx && b == bPos && d == 0) pairs)
-  in (outIdx,) <$> head' (mapMaybe (\ri => runtimeAt ri env) (sort others))
-equalRefinement _ _ _ = Nothing
+agreed : (a -> a -> Bool) -> List a -> Maybe a
+agreed _ [] = Nothing
+agreed same (v :: vs) = toMaybe (all (same v) vs) v
+
+uniqueRows : (a -> a -> Bool) -> List (Nat, a) -> List (Nat, a)
+uniqueRows same = mapMaybe (\(i, vs) => (i,) <$> agreed same vs) . SortedMap.toList . rows
+
+-- Each edge comes with its reverse. Collect the entire component before
+-- refining any slot. Distinct live values with the same representation
+-- cannot stand in for one another solely on an erased premise.
+resolveBindings : LocalEnv vars -> List (Nat, Nat) -> List (Nat, UOpId, Ty) -> SortedMap Nat (UOpId, Ty)
+resolveBindings _ [] fields = SortedMap.fromList (uniqueRows (==) fields)
+resolveBindings env edges fields = gather (rows fields) (rows (edges ++ map (\(i, _) => (i, i)) fields)) SortedMap.empty
+  where
+    visit : SortedMap Nat (List Nat) -> List Nat -> List Nat -> (SortedMap Nat (List Nat), List Nat)
+    visit graph [] acc = (graph, acc)
+    visit graph (i :: todo) acc = case lookup i graph of
+      Nothing => visit graph todo acc
+      Just ns => visit (SortedMap.delete i graph) (ns ++ todo) (i :: acc)
+
+    observations : SortedMap Nat (List (UOpId, Ty)) -> Nat -> List (UOpId, Ty)
+    observations stored i = maybe id (::) (runtimeAt i env) (fromMaybe [] (lookup i stored))
+
+    gather : SortedMap Nat (List (UOpId, Ty)) -> SortedMap Nat (List Nat) -> SortedMap Nat (UOpId, Ty) -> SortedMap Nat (UOpId, Ty)
+    gather stored graph acc = case leftMost graph of
+      Nothing => acc
+      Just (i, _) => let (rest, slots) = visit graph [i] [] in
+        case agreed (==) (concatMap (observations stored) slots) of
+          Nothing => gather stored rest acc
+          Just v => gather stored rest (foldl (\m, k => SortedMap.insert k v m) acc slots)
 
 ||| Resolve a source data constructor against a lowered `SumInfo`, mapping
 ||| certified sequence constructors onto their verified `List` carrier constructors.
 public export
 resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                  FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool)))
-resolveSumCtor fc sinfo fullC = case find (\ci => ci.ctorName == fullC) sinfo.ctors of
-  Just ci => ok (Just (ci, ci.ctorName, ci.erasedPos))
+resolveSumCtor fc sinfo fullC = case placeCtor sinfo fullC Nothing of
+  Just match => ok (Just match)
   Nothing => case !(lookupSequenceCtor fullC) of
     Left rej => failE (refuseSequenceRep fc rej)
-    Right (Just (rep, role)) =>
-      let (cName, _, srcEr) = sequenceCtorSpec rep role in
-      ok (map (\ci => (ci, fullC, srcEr)) (find (\ci => ci.ctorName == cName) sinfo.ctors))
     Right Nothing => ok Nothing
+    Right use => case placeCtor sinfo fullC use of
+      Just placed => ok (Just placed)
+      Nothing => failE (refuseSequenceRep fc (RejMissingCarrier fullC))
 
 -- A type index can identify a constructor on a different runtime
 -- value from the one just matched. Establish the layout on the cell
 -- actually projected, including closed type-family results.
-export
-projectIndexed : Loc -> SumInfo -> CtorInfo -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-projectIndexed loc info ci slot cell b = case info.ctors of
-  [_] => emitField loc ci slot cell b
+selectCtor : Loc -> SumInfo -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr FnBuilder
+selectCtor loc info ci cell b = case info.ctors of
+  [_] => Right b
   _ => do
     (actual, next) <- emitTag loc cell b
     let (expected, lit) = emitConst (CBits W32 Unsigned (cast ci.ctorId)) next
-    (_, checked) <- emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
-    emitField loc ci slot cell checked
+    snd <$> emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
 
-||| Normalize all recorded equality witnesses (`LWitness`) in `lenv` and refine
-||| any erased/static variable that becomes equal to a runtime variable by
-||| constructor injectivity, iterating to a fixed point for transitive chains.
+-- A zero-word arm still owes its tag. It has no field to load.
+export
+projectMember : Loc -> SumInfo -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+projectMember loc info ci cell b = do
+  selected <- selectCtor loc info ci cell b
+  if isNil ci.fieldTys then Right (emitConst CUnit selected) else emitField loc ci 0 cell selected
+
+||| Normalize each witness once. Aliases are already expanded by the scoped substitution.
 public export
 refineFromEqWitnesses : {auto c : Ref Ctxt Defs} -> FC -> LocalEnv vars -> Core (LocalEnv vars)
-refineFromEqWitnesses fc lenv =
-  if not (hasEqWitnesses lenv) then pure lenv else step lenv
+refineFromEqWitnesses fc lenv = case collectEqWitnesses fc lenv of
+  [] => pure lenv
+  wits => do
+    edges <- traverse (\(l, r) => injectiveEqualities <$> traverse normSide [l, r]) wits
+    pure (refineLocalEnv (resolveBindings lenv (concat edges) []) lenv)
   where
     hasFunc : ClosedTerm -> Bool
     hasFunc tm = case stripWrap tm of
       Ref _ Func _ => True
       App _ f a    => hasFunc f || hasFunc a
+      TDelayed _ _ a => hasFunc a
       _            => False
 
     normSide : ClosedTerm -> Core ClosedTerm
-    normSide t = if hasFunc t then normaliseFullTerm t else toFullNames t
-
-    step : LocalEnv vars -> Core (LocalEnv vars)
-    step cur = case collectEqWitnesses fc cur of
-      [] => pure cur
-      wits => do
-        rawPairs <- concat <$> traverse (\(l, r) => [| injectiveEqualities (normSide l) (normSide r) |]) wits
-        let eqPairs = map (\(a, b) => (derefIndex a cur, derefIndex b cur)) rawPairs
-            newRefs = mapMaybe (\(outIdx, otherIdx) =>
-                        if canRefineLocal outIdx cur then (outIdx,) <$> runtimeAt otherIdx cur else Nothing) eqPairs
-        if isNil newRefs then pure cur else step (refineLocalEnv newRefs cur)
+    normSide t = if hasFunc t then normaliseIn Env.empty t else toFullNames t
 
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
@@ -203,119 +213,79 @@ refineEnvForCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    Core (Either FrontErr (Maybe (LocalEnv vars, List LocalVal, List (Nat, Either Nat ClosedTerm), Maybe ClosedTerm, FnBuilder)))
 refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   Just cTy <- constructorType fullC | Nothing => ok (Just (lenv, fVals, [], Nothing, bIn))
-  let rawScrut = substStaticEnv lenv scrutTyTerm
-  closedScrut0 <- normaliseTypeTerm rawScrut
+  closedScrut0 <- normaliseHead (substStaticEnv lenv scrutTyTerm)
   True <- fitsType cTy closedScrut0 | False => ok Nothing
   -- All three environments must see the same exposed index heads. A
   -- constructor can force a type family even when no bound refs remain.
-  let normArgs : ClosedTerm -> Core ClosedTerm
-      normArgs t0 = case unwindApp t0 of
+  let observe : ClosedTerm -> Core Meeting
+      observe t0 = case unwindApp t0 of
         (h@(Ref _ (TyCon _) _), args@(_ :: _)) => do
-          args' <- traverse (\a => case fst (unwindApp a) of
-                     Ref _ Func _ => normaliseHead a
-                     _            => pure a) args
-          pure (foldl (\acc, x => App fc acc x) h args')
-        _ => pure t0
-  exposed <- normArgs closedScrut0
-  let stBinds = (meeting cTy exposed).binds
-  let fillStatic : Nat -> List LocalVal -> List LocalVal
-      fillStatic _ []              = []
-      fillStatic i (VErased :: rs) = maybe VErased VStatic (lookup i stBinds) :: fillStatic (S i) rs
-      fillStatic i (VRuntime u TUnit :: rs) =
-        maybe (VRuntime u TUnit) (VRefined u TUnit) (lookup i stBinds) :: fillStatic (S i) rs
-      fillStatic i (v :: rs)       = v :: fillStatic (S i) rs
-  let fVals' = fillStatic 0 fVals
-  normScrut0 <- normaliseTypeTerm (closeWithIndexRefs fc lenv scrutTyTerm)
-  normScrut <- normArgs normScrut0
-  normRef0 <- normaliseTypeTerm (closeWithRefinedRefs fc lenv scrutTyTerm)
-  normRef <- normArgs normRef0
-  let byIndex = meeting cTy normScrut
-      refined = meeting cTy normRef
-      met = byIndex <+> refined
-      pairs = refinements met
-      eqPairs = map (\(a, b) => (derefIndex a lenv, derefIndex b lenv)) (equalities byIndex ++ equalities refined)
-      deferredEqs =
-        map (\(a, b) => (Ref fc Bound (MN (known Kx) (cast a)), Ref fc Bound (MN (known Kx) (cast b))))
-            (nubBy (==) (filter (\(a, b) => a < b) eqPairs))
+          args' <- traverse (\a => case getFn a of Ref _ Func _ => normaliseHead a; _ => pure a) args
+          pure (meeting cTy (apply fc h args'))
+        _ => pure (meeting cTy t0)
+  exposed <- observe closedScrut0
+  let stBinds = SortedMap.fromList (uniqueRows (sameIndex Reopening) exposed.binds)
+      fillStatic : Nat -> LocalVal -> LocalVal
+      fillStatic i VErased = maybe VErased VStatic (lookup i stBinds)
+      fillStatic i v@(VRuntime u TUnit) = maybe v (VRefined u TUnit) (lookup i stBinds)
+      fillStatic _ v = v
+      slots = zip [0 .. length fVals] fVals
+      fVals' = map (uncurry fillStatic) slots
+      fieldByPos = SortedMap.fromList slots
+  byIndex <- normaliseHead (closeWithIndexRefs fc lenv scrutTyTerm) >>= observe
+  refined <- normaliseHead (closeWithRefinedRefs fc lenv scrutTyTerm) >>= observe
+  let met = byIndex <+> refined
+      pairs = distinct (refinements met)
+      eqPairs = distinct (concatMap injectiveEqualities (SortedMap.values (rows met.binds)))
+      ref : Nat -> ClosedTerm
+      ref i = Ref fc Bound (MN (known Kx) (cast i))
+      deferredEqs = mapMaybe (\(a, b) => toMaybe (a < b) (ref a, ref b)) eqPairs
       buildFromFields : List (Nat, Nat, Nat) -> FnBuilder -> Either FrontErr (List (Nat, UOpId, Ty), FnBuilder)
       buildFromFields [] b = Right ([], b)
       buildFromFields ((outIdx, bPos, d) :: ps) b = do
         (rest, b1) <- buildFromFields ps b
-        case (d, getAt bPos fVals >>= rtValOf) of
+        case (d, SortedMap.lookup bPos fieldByPos >>= rtValOf) of
           (Z, Just (u, t)) => Right ((outIdx, u, t) :: rest, b1)
           (_, Just (u, TBig)) => do
             (pu, b2) <- emitPredN fc d u b1
             Right ((outIdx, pu, TBig) :: rest, b2)
           _ => Right (rest, b1)
   Right (fromFields, bOut) <- pure (buildFromFields pairs bIn) | Left err => failE err
-  let eqRefined = mapMaybe (\(outIdx, otherIdx) => (outIdx,) <$> runtimeAt otherIdx lenv) eqPairs
-      known = fromFields ++ mapMaybe (equalRefinement pairs lenv) pairs ++ eqRefined
+  let known = resolveBindings lenv eqPairs fromFields
+      splits : SortedMap Nat ((UOpId, Ty), Name, Nat, Nat)
+      splits = SortedMap.fromList $ uniqueRows (==) $ mapMaybe (\(ri, bp, cn, ai, n) =>
+        (\rt => (bp, rt, cn, ai, n)) <$> runtimeAt ri lenv) met.splits
   let resolveExtract : List (Nat, Nat, Nat) -> FnBuilder -> Core (Either FrontErr (List (Nat, UOpId, Ty), FnBuilder))
       resolveExtract [] b = ok ([], b)
       resolveExtract ((outIdx, bPos, d) :: ps) b = do
         Right (rest, b1) <- resolveExtract ps b | Left err => failE err
         let skip = ok (rest, b1)
         if d /= 0 || isJust (lookup outIdx known) then skip else do
-          Just (rtIdx, _, cn, argIdx, nCArgs) <- pure (find (\(ri, bp, _, _, _) => bp == bPos && isJust (runtimeAt ri lenv)) met.splits) | Nothing => skip
-          case runtimeAt rtIdx lenv of
-            Just (u, TSum sid) => do
+          Just (rt, cn, argIdx, nCArgs) <- pure (lookup bPos splits) | Nothing => skip
+          case rt of
+            (u, TSum sid) => do
               fullCn <- toFullNames cn; st <- get LSt
               Just sinfo <- pure (lookup (cast sid) st.sumInfos) | Nothing => skip
               bindL (resolveSumCtor fc sinfo fullCn) $ \case
                 Nothing => skip
-                Just (ci, _, erasedMask) =>
-                  let trimE = drop (minus (length erasedMask) nCArgs) erasedMask
-                      rtBefore = length (filter not (take argIdx trimE)) in
+                Just (ci, _, erasedMask) => if ci.isImpossible then skip else do
+                  Just trimE <- pure (sourceMask nCArgs erasedMask) | Nothing => skip
+                  let rtBefore = length (filter not (take argIdx trimE))
                   case (getAt argIdx trimE, getAt rtBefore ci.fieldTys) of
-                    (Just False, Just fTy) => bindL (pure (projectIndexed (fcToLoc fc) sinfo ci rtBefore u b1)) $ \(fUid, b2) => ok ((outIdx, fUid, fTy) :: rest, b2)
+                    (Just False, Just fTy) => pure $ do
+                      selected <- selectCtor (fcToLoc fc) sinfo ci u b1
+                      (fUid, b2) <- emitField (fcToLoc fc) ci rtBefore u selected
+                      Right ((outIdx, fUid, fTy) :: rest, b2)
                     _ => skip
-            Just (u, TBig) => case knownRoot (dropAllNS !(toFullNames cn)) of
-              Just KS => bindL (pure (emitBuiltin (fcToLoc fc) SymBigPred [u] b1)) $ \(pu, b2) => ok ((outIdx, pu, TBig) :: rest, b2)
+            (u, TBig) => case classifyDataCon !(toFullNames cn) of
+              Just DCS => bindL (pure (emitBuiltin (fcToLoc fc) SymBigPred [u] b1)) $ \(pu, b2) => ok ((outIdx, pu, TBig) :: rest, b2)
               _       => skip
             _ => skip
   bindL (resolveExtract pairs bOut) $ \(fromExt, bOut2) =>
-    let refEnv0 = addEqWitnesses deferredEqs (refineLocalEnv (known ++ fromExt) lenv) in
-    ok (Just (refEnv0, fVals', indexLinks byIndex, Just cTy, bOut2))
-
-quoteClosedArg : {auto c : Ref Ctxt Defs} -> (FC, Closure []) -> Core ClosedTerm
-quoteClosedArg (_, cl) = quoteCleared !(get Ctxt) Env.empty cl >>= toFullNames
-
-quoteStaticArgs : {auto c : Ref Ctxt Defs} -> List (FC, Closure []) -> Core (Maybe (List LocalVal))
-quoteStaticArgs args = Just . map VStatic <$> traverse quoteClosedArg args
-
-||| Whether an alternative is neither matched nor missed: a type that does not
-||| compute, or an arrow against a function type it does not decide.
-public export
-undecided : {auto c : Ref Ctxt Defs} -> NF [] -> CaseAlt' t vars -> Core Bool
-undecided (NApp {}) (ConCase {}) = pure True
-undecided (NForce {}) (ConCase {}) = pure True
-undecided (NErased {}) (ConCase {}) = pure True
-undecided (NBind _ _ (Pi _ r e _) _) (ConCase cname _ _ _) = (\f => f == knownUN KArrow && not (plainArrow r e)) <$> toFullNames cname
-undecided _ _ = pure False
-
-||| Match one static `CaseAlt'` against a normalised compile-time value `NF []`,
-||| returning the list of `LocalVal` bindings for the alternative when it matches.
-public export
-matchStaticAlt : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} ->
-                 FC -> NF [] -> CaseAlt' t vars -> Core (Maybe (List LocalVal))
-matchStaticAlt _ _ (DefaultCase _) = pure (Just [])
-matchStaticAlt _ (NDCon _ dname dtag _ dargs) (ConCase cname ctag _ _) = do
-  if !(toFullNames dname) == !(toFullNames cname) || dtag == ctag
-    then quoteStaticArgs dargs else pure Nothing
-matchStaticAlt _ (NTCon _ tname _ targs) (ConCase cname _ _ _) = do
-  if !(toFullNames tname) == !(toFullNames cname)
-    then quoteStaticArgs targs else pure Nothing
-matchStaticAlt _ (NType _ _) (ConCase cname _ cargs _) =
-  (\f => if f == knownUN KType then Just (replicate (length cargs) VErased) else Nothing) <$> toFullNames cname
-matchStaticAlt _ (NPrimVal _ (PrT pt)) (ConCase cname _ cargs _) =
-  (\f => if f == knownUN (primTypeKnown pt) then Just (replicate (length cargs) VErased) else Nothing) <$> toFullNames cname
-matchStaticAlt fc v@(NBind _ _ (Pi {}) _) (ConCase cname _ cargs _) = do
-  True <- (== knownUN KArrow) <$> toFullNames cname | False => pure Nothing
-  qPi <- quoteCleared !(get Ctxt) Env.empty v >>= toFullNames
-  pure $ Just $ case qPi of
-    Bind _ _ (Pi _ _ _ d) c => [VStatic d, VStatic (subst (Erased fc Placeholder) c)]
-    _                       => replicate (length cargs) VErased
-matchStaticAlt _ (NPrimVal _ vc) (ConstCase cc _) = pure (if vc == cc then Just [] else Nothing)
-matchStaticAlt fc (NDelay _ _ tyCl argCl) (DelayCase _ _ _) =
-  (\qTy, qArg => Just [VStatic qTy, VStatic qArg]) <$> quoteClosedArg (fc, tyCl) <*> quoteClosedArg (fc, argCl)
-matchStaticAlt _ _ _ = pure Nothing
+    let resolved = if isNil fromExt then known else resolveBindings lenv eqPairs (fromExt ++ fromFields)
+        refEnv0 = addEqWitnesses deferredEqs (refineLocalEnv resolved lenv)
+        sameLink : Either Nat ClosedTerm -> Either Nat ClosedTerm -> Bool
+        sameLink (Left i) (Left j) = i == j
+        sameLink (Right t) (Right u) = sameIndex Reopening t u
+        sameLink _ _ = False
+    in ok (Just (refEnv0, fVals', uniqueRows sameLink (indexLinks byIndex), Just cTy, bOut2))

@@ -21,19 +21,8 @@ import Data.Maybe
 
 import Libraries.Data.List.Extra
 import Libraries.Data.VarSet
-import Libraries.Data.WithDefault
 
 %default covering
-
-checkVisibleNS : {auto c : Ref Ctxt Defs} ->
-                 FC -> Name -> Visibility -> Core ()
-checkVisibleNS fc (NS ns x) vis
-    = if !(isVisible ns)
-         then if visibleInAny (!getNS :: !getNestedNS) (NS ns x) vis
-                 then pure ()
-                 else throw $ InvisibleName fc (NS ns x) Nothing
-         else throw $ InvisibleName fc (NS ns x) (Just ns)
-checkVisibleNS _ _ _ = pure ()
 
 -- Get the type of a variable, assuming we haven't found it in the nested
 -- names. Look in the Env first, then the global context.
@@ -46,16 +35,16 @@ getNameType : {vars : _} ->
               Core (Term vars, Glued vars)
 getNameType elabMode rigc env fc x
     = case defined x env of
-           Just (MkIsDefined rigb lv) =>
-              do rigSafe rigb rigc
-                 let MkBinderTail same shift b _ = getBinderTail lv env
+           Just (MkBinderTail same shift b lv) =>
+              do let rigb = multiplicity b
+                 rigSafe rigb rigc
                  when (isLinear rigb) $ update EST { linearUsed $= VarSet.insert (MkVar lv) }
                  pure (Local fc (Just (isLet b)) _ lv, GlueTail same shift env (binderType b))
            Nothing =>
               do defs <- get Ctxt
                  [(pname, i, def)] <- lookupCtxtName x (gamma defs)
                       | ns => ambiguousName fc x (map fst ns)
-                 checkVisibleNS fc (fullname def) (collapseDefault $ visibility def)
+                 whenJust (visibilityError defs fc def) throw
                  when (not $ onLHS elabMode) $
                    checkDeprecation fc def
                  rigSafe (multiplicity def) rigc
@@ -95,7 +84,7 @@ getVarType elabMode rigc nest env fc x
                              tm = nestedTerm app fc nt in
                              do let ty = ndef.type
                                 let gty = GlueClosed env (getArgs tm) ty
-                                checkVisibleNS fc (fullname ndef) (collapseDefault $ visibility ndef)
+                                whenJust (visibilityError defs fc ndef) throw
                                 logGlue "elab" 5 ("Type of " ++ show n') gty
                                 logTerm "elab" 5 ("Expands to") tm
                                 pure (tm, gty)
@@ -607,13 +596,10 @@ ownHoles = mapTermM ownHole
 
     ownHole : {vs : _} -> Term vs -> Core (Term vs)
     ownHole hole@(Meta fc _ i args)
-        = do defs <- get Ctxt
-             Just gdef <- lookupCtxtExact (Resolved i) (gamma defs)
-                  | Nothing => pure hole
-             let (Hole {}, False) = (definition gdef, isPV (fullname gdef))
-                  | _ => pure hole
-             Nothing <- lookup i <$> get OwnHoles
+        = do Nothing <- lookup i <$> get OwnHoles
                   | Just (nm, idx) => pure (Meta fc nm idx args)
+             Just gdef <- elaborationHole !(get Ctxt) (Resolved i) | Nothing => pure hole
+             let False = isPV gdef.fullname | True => pure hole
              nm <- genMVName (dropNS (fullname gdef))
              (idx, _) <- newMeta fc (multiplicity gdef) Env.empty nm (type gdef) (definition gdef) (noCycles gdef)
              update OwnHoles ((i, nm, idx) ::)

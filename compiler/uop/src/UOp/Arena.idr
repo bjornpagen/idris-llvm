@@ -1009,34 +1009,6 @@ cmpTyList []        (_ :: _)  = LT
 cmpTyList (_ :: _)  []        = GT
 cmpTyList (x :: xs) (y :: ys) = cmpTy x y <+> cmpTyList xs ys
 
-constTag : ConstVal -> Bits8
-constTag CUnit         = 0
-constTag (CBool _)     = 1
-constTag (CBits _ _ _) = 2
-constTag (CF64 _)      = 3
-constTag (CChar _)     = 4
-constTag (CBig _)      = 5
-constTag (CStr _)      = 6
-constTag (CAtom _ _)   = 7
-constTag (CFin _ _)    = 8
-
-cmpConstVal : ConstVal -> ConstVal -> Ordering
-cmpConstVal a b = case compare (constTag a) (constTag b) of
-  EQ => case (a, b) of
-    (CBool x, CBool y) => compare x y
-    (CBits w1 s1 x, CBits w2 s2 y) =>
-      compare (widthCode w1) (widthCode w2)
-        <+> compare (signedCode s1) (signedCode s2)
-        <+> compare (maskBits w1 x) (maskBits w2 y)
-    (CF64 x, CF64 y) => compare x y
-    (CChar x, CChar y) => compare x y
-    (CBig x, CBig y) => compare x y
-    (CStr x, CStr y) => compare x y
-    (CAtom s1 c1, CAtom s2 c2) => compare s1 s2 <+> compare c1 c2
-    (CFin b1 v1, CFin b2 v2) => compare b1 b2 <+> compare v1 v2
-    _ => EQ
-  ord => ord
-
 cmpAluOp : AluOp -> AluOp -> Ordering
 cmpAluOp (AluLop3 x) (AluLop3 y) = compare x y
 cmpAluOp a b = compare (aluOpCode a) (aluOpCode b)
@@ -1051,7 +1023,7 @@ public export
 Ord PureKey where
   compare a b = case compare (pureKeyTag a) (pureKeyTag b) of
     EQ => case (a, b) of
-      (PKConst x, PKConst y) => cmpConstVal x y
+      (PKConst x, PKConst y) => compare x y
       (PKAlu o1 t1 s1, PKAlu o2 t2 s2) => cmpAluOp o1 o2 <+> cmpTy t1 t2 <+> compare s1 s2
       (PKCast c1 t1 u1, PKCast c2 t2 u2) => compare (castOpCode c1) (castOpCode c2) <+> cmpTy t1 t2 <+> compare u1 u2
       (PKWhere t1 c1 a1 b1, PKWhere t2 c2 a2 b2) => cmpTy t1 t2 <+> compare c1 c2 <+> compare a1 a2 <+> compare b1 b2

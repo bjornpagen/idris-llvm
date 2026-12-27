@@ -3,7 +3,7 @@
 ||| Check externally measured schedules against an independent request.
 module UOp.Schedule.CostModel
 
-import Decidable.Equality
+import Data.Either
 import UOp.Op
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
@@ -28,21 +28,6 @@ record MeasuredKey where
   compilerDigest    : Bits64
   toolDriverDigest  : Bits64
   schedule          : ContractionSchedule
-
-public export
-Eq MeasuredKey where
-  a == b = a.workloadId == b.workloadId
-        && a.profile == b.profile
-        && a.sku == b.sku
-        && a.shapes == b.shapes
-        && a.strides == b.strides
-        && a.addressSpace == b.addressSpace
-        && a.numericContract == b.numericContract
-        && a.staticSharedLimit == b.staticSharedLimit
-        && a.sourceDigest == b.sourceDigest
-        && a.compilerDigest == b.compilerDigest
-        && a.toolDriverDigest == b.toolDriverDigest
-        && a.schedule == b.schedule
 
 public export
 record MeasuredWinner where
@@ -89,47 +74,61 @@ Show WinnerError where
   show ErrWinnerInvalidMetric   = "invalid measured winner metric (medianNs/samples must be > 0)"
   show (ErrWinnerIllegal err)   = "measured winner failed legality: " ++ show err
 
+-- Symbolic keys can compare equal. Only a concrete request can reuse a measurement.
+%inline
+matchKey : Maybe (GpuProfileId, ContractionDesc, Bits32) -> MeasuredKey -> MeasuredKey -> Either WinnerError ()
+matchKey use k exp = do
+  when (k.workloadId /= exp.workloadId) (Left (ErrWinnerWorkload k.workloadId exp.workloadId))
+  when (k.profile /= exp.profile || any (\(p,_,_) => k.profile /= p) use) (Left (ErrWinnerProfile k.profile exp.profile))
+  when (k.sku /= exp.sku) (Left (ErrWinnerSku k.sku exp.sku))
+  when (k.shapes /= exp.shapes) (Left ErrWinnerShape)
+  when (k.strides /= exp.strides) (Left ErrWinnerStride)
+  for_ use $ \_ => do
+    let (DimExact _, DimExact _, DimExact _) = k.shapes | _ => Left ErrWinnerShape
+    case k.strides of
+      (DimExact _, RhsStrided _ (DimExact _), DimExact _) => Right ()
+      (DimExact _, RhsBlockedN (S _), DimExact _) => Right ()
+      _ => Left ErrWinnerStride
+  when (k.addressSpace /= exp.addressSpace) (Left (ErrWinnerAddrSpace k.addressSpace exp.addressSpace))
+  when (k.schedule /= exp.schedule) (Left ErrWinnerSchedule)
+  when (k.numericContract /= exp.numericContract) (Left ErrWinnerNumeric)
+  for_ use $ \(p,d,seed) => do
+    when (k.numericContract /= numericContractOf d seed exp.schedule.tileKind) (Left ErrWinnerNumeric)
+    let limit = maxStaticSharedOf (gpuLimits p).shared
+    when (k.staticSharedLimit /= limit) (Left (ErrWinnerLimit k.staticSharedLimit limit))
+  when (k.staticSharedLimit /= exp.staticSharedLimit) (Left (ErrWinnerLimit k.staticSharedLimit exp.staticSharedLimit))
+  when (k.sourceDigest /= exp.sourceDigest) (Left ErrWinnerSourceDigest)
+  when (k.compilerDigest /= exp.compilerDigest) (Left ErrWinnerCompilerDigest)
+  when (k.toolDriverDigest /= exp.toolDriverDigest) (Left ErrWinnerToolDigest)
+
+public export
+Eq MeasuredKey where
+  a == b = isRight (matchKey Nothing a b)
+
+eligible : GpuProfileId -> ContractionDesc -> Bits32 -> MeasuredKey -> MeasuredWinner -> Either WinnerError ()
+eligible p d seed exp (MkMeasuredWinner k median samples) = do
+  when (k.sourceDigest == 0 || exp.sourceDigest == 0) (Left ErrZeroSourceDigest)
+  when (k.compilerDigest == 0 || exp.compilerDigest == 0) (Left ErrZeroCompilerDigest)
+  when (k.toolDriverDigest == 0 || exp.toolDriverDigest == 0) (Left ErrZeroToolDigest)
+  when (median == 0 || samples == 0) (Left ErrWinnerInvalidMetric)
+  matchKey (Just (p,d,seed)) k exp
+
 ||| Sealed witness tying a verified `MeasuredWinner` to its exact provenance key
 ||| and the single `ValidContractionSchedule` legality schema.
 export
 data VerifiedWinner : (0 p : GpuProfileId) -> (0 desc : ContractionDesc) -> (0 expected : MeasuredKey) -> Type where
-  MkVerifiedWinner : (winner : MeasuredWinner) -> (valid : ValidContractionSchedule p desc) ->
-                     (0 keyOk : (winner.key == expected) = True) -> VerifiedWinner p desc expected
+  MkVerifiedWinner : (0 w : MeasuredWinner) -> (0 seed : Bits32) -> (valid : ValidContractionSchedule p desc) ->
+                     (0 keyOk : eligible p desc seed expected w = Right ()) -> VerifiedWinner p desc expected
 
 export
 winnerSchedule : VerifiedWinner p desc expected -> ValidContractionSchedule p desc
-winnerSchedule (MkVerifiedWinner _ v _) = v
+winnerSchedule (MkVerifiedWinner _ _ v _) = v
 
 export
 verifyMeasuredWinner : (p : GpuProfileId) -> (desc : ContractionDesc) -> (seed : Bits32) ->
                        (expected : MeasuredKey) -> (w : MeasuredWinner) ->
                        Either WinnerError (VerifiedWinner p desc expected)
-verifyMeasuredWinner p desc seed exp w = do
-  let k = w.key
-  when (k.sourceDigest == 0 || exp.sourceDigest == 0) (Left ErrZeroSourceDigest)
-  when (k.compilerDigest == 0 || exp.compilerDigest == 0) (Left ErrZeroCompilerDigest)
-  when (k.toolDriverDigest == 0 || exp.toolDriverDigest == 0) (Left ErrZeroToolDigest)
-  when (w.medianNs == 0 || w.samples == 0) (Left ErrWinnerInvalidMetric)
-  when (k.workloadId /= exp.workloadId) (Left (ErrWinnerWorkload k.workloadId exp.workloadId))
-  when (k.profile /= exp.profile || k.profile /= p) (Left (ErrWinnerProfile k.profile exp.profile))
-  when (k.sku /= exp.sku) (Left (ErrWinnerSku k.sku exp.sku))
-  when (k.shapes /= exp.shapes) (Left ErrWinnerShape)
-  when (k.strides /= exp.strides) (Left ErrWinnerStride)
-  let (DimExact _, DimExact _, DimExact _) = k.shapes | _ => Left ErrWinnerShape
-  let (DimExact _, rhs, DimExact _) = k.strides | _ => Left ErrWinnerStride
-  case rhs of
-    RhsStrided _ (DimExact _) => Right ()
-    RhsBlockedN (S _) => Right ()
-    _ => Left ErrWinnerStride
-  when (k.addressSpace /= exp.addressSpace) (Left (ErrWinnerAddrSpace k.addressSpace exp.addressSpace))
-  when (k.numericContract /= exp.numericContract || k.numericContract /= numericContractOf desc seed) (Left ErrWinnerNumeric)
-  let limit = maxStaticSharedOf (gpuLimits p).shared
-  when (k.staticSharedLimit /= limit) (Left (ErrWinnerLimit k.staticSharedLimit limit))
-  when (k.staticSharedLimit /= exp.staticSharedLimit) (Left (ErrWinnerLimit k.staticSharedLimit exp.staticSharedLimit))
-  when (k.sourceDigest /= exp.sourceDigest) (Left ErrWinnerSourceDigest)
-  when (k.compilerDigest /= exp.compilerDigest) (Left ErrWinnerCompilerDigest)
-  when (k.toolDriverDigest /= exp.toolDriverDigest) (Left ErrWinnerToolDigest)
-  let IsTrue eq = decideBool (w.key == exp) | IsFalse _ => Left ErrWinnerSchedule
-  case checkContractionSchedule p desc seed k.schedule of
-    Left err => Left (ErrWinnerIllegal err)
-    Right v  => Right (MkVerifiedWinner w v eq)
+verifyMeasuredWinner p desc seed exp w with (eligible p desc seed exp w) proof ok
+  _ | Left err = Left err
+  _ | Right () = bimap ErrWinnerIllegal (\v => MkVerifiedWinner w seed v ok)
+                       (checkContractionSchedule p desc seed w.key.schedule)

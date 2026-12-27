@@ -261,11 +261,6 @@ ptxScalarBytes (PSFloat PF32)  = 4
 ptxScalarBytes (PSFloat PF64)  = 8
 
 public export
-ptxParamMemTy : PtxParamTy -> String
-ptxParamMemTy (PParamScalar s) = ptxScalarMemTy s
-ptxParamMemTy (PParamPtr _)    = ".u64"
-
-public export
 ptxIntLit : Width -> Signedness -> Integer -> String
 ptxIntLit w s raw =
   let v = interpBits w s raw
@@ -403,16 +398,21 @@ record PtxParamBinding where
   slot        : Nat
   name        : String
   role        : PtxParamRole
-  ptxParamTy  : String
   elemDtype   : PtxScalarTy
-  scalarBytes : Nat
   alignBytes  : Nat
+
+public export
+(.ptxParamTy) : PtxParamBinding -> String
+(.ptxParamTy) b = if b.role == RoleScalarArg then ptxScalarMemTy b.elemDtype else ".u64"
+
+public export
+(.scalarBytes) : PtxParamBinding -> Nat
+(.scalarBytes) b = ptxScalarBytes b.elemDtype
 
 public export
 Eq PtxParamBinding where
   a == b = a.slot == b.slot && a.name == b.name && a.role == b.role
-        && a.ptxParamTy == b.ptxParamTy && a.elemDtype == b.elemDtype
-        && a.scalarBytes == b.scalarBytes && a.alignBytes == b.alignBytes
+        && a.elemDtype == b.elemDtype && a.alignBytes == b.alignBytes
 
 public export
 Show PtxParamBinding where
@@ -420,20 +420,6 @@ Show PtxParamBinding where
         ++ " role=" ++ show b.role ++ " ptx=" ++ b.ptxParamTy
         ++ " dtype=" ++ show b.elemDtype
         ++ " width=" ++ show b.scalarBytes ++ "B align=" ++ show b.alignBytes ++ "B"
-
-public export
-record PtxKernelParam where
-  constructor MkPtxKernelParam
-  slot   : Nat
-  name   : String
-  access : ParamAccess
-  ty     : PtxParamTy
-
-public export
-record PtxImplicitOut where
-  constructor MkPtxImplicitOut
-  retTy             : PtxScalarTy
-  needsThread0Guard : Bool
 
 public export
 data SharedObject = LocalBuffer UOpId | WarpSums | LeftStages | RightStages | MbarMma | TmemSlot
@@ -459,9 +445,8 @@ declaredBytes = foldl (\acc, a => acc + alignUpNat a.bytes 16) 0
 public export
 record PtxKernelHeader (0 p : GpuProfileId) where
   constructor MkPtxKernelHeader
-  kernel            : GpuKernelSpec p
-  params            : List PtxKernelParam
-  implicitOut       : Maybe PtxImplicitOut
+  kernel : GpuKernelSpec p
+  params : List PtxParamBinding
 
 public export
 record PtxLaunchPlan (0 p : GpuProfileId) where
@@ -818,22 +803,21 @@ loadValidatedParamsP : PtxKernelHeader p -> PtxState -> Either PtxFault PtxState
 loadValidatedParamsP hdr st0 = do
   let root = hdr.kernel.body.root
   rr <- maybe (Left (PtxDevice (MissingRegion root))) Right (findRgnM (indexKernel hdr.kernel) root)
-  st1 <- loadList rr.args hdr.params st0
-  case hdr.implicitOut of
-    Just _ =>
-      let (ob, st2) = r64 st1
-      in Right ({ outBufReg := ob } (op2 "ld.param.u64" ob "[out_result]" st2))
-    Nothing => Right st1
+  loadList rr.args hdr.params st0
   where
-    loadList : List BlockArg -> List PtxKernelParam -> PtxState -> Either PtxFault PtxState
+    pointer : PtxParamBinding -> PtxState -> (String, PtxState)
+    pointer p st = let (r, s) = r64 st in (r, op2 "ld.param.u64" r ("[" ++ p.name ++ "]") s)
+
+    loadList : List BlockArg -> List PtxParamBinding -> PtxState -> Either PtxFault PtxState
     loadList [] [] st = Right st
-    loadList (a :: rest) (p :: ps) st =
-      let (reg, next) = case p.ty of
-            PParamPtr _ =>
-              let (r, s) = r64 st
-              in (r, op2 "ld.param.u64" r ("[" ++ p.name ++ "]") s)
-            PParamScalar sc => emitLoadScalarP sc p.name ".param" st
-      in loadList rest ps (bindP a.argId reg next)
+    loadList [] [p] st = do
+      unless (p.role == RoleImplicitOut) (Left (PtxParamCount 0 1))
+      let (ob, next) = pointer p st
+      Right ({ outBufReg := ob } next)
+    loadList (a :: rest) (p :: ps) st = do
+      when (p.role == RoleImplicitOut) (Left (PtxParamCount (S (length rest)) 0))
+      let (reg, next) = if p.role == RoleScalarArg then emitLoadScalarP p.elemDtype p.name ".param" st else pointer p st
+      loadList rest ps (bindP a.argId reg next)
     loadList xs ys _ = Left (PtxParamCount (length xs) (length ys))
 
 export
@@ -945,39 +929,18 @@ validatePtxLaunchPlan {p} plan = do
             _                   => False
       unless (d >= 1 && matches) (Left (PtxDivisor ax d))
       let Just par = listNth sl plan.header.params | Nothing => Left (PtxDevice (MissingParam plan.header.kernel.name sl))
-      let PParamScalar (PSInt _ _) = par.ty | _ => Left (PtxGridType sl)
+      let (RoleScalarArg, PSInt _ _) = (par.role, par.elemDtype) | _ => Left (PtxGridType sl)
       Right ()
 
 buildPtxBindingPlan : (tier : PtxTier) -> PtxLaunchPlan (ProfPtx tier) -> Nat -> PtxBindingPlan
 buildPtxBindingPlan tier plan regCap =
-  let hdr          = plan.header
-      bill         = hdr.kernel.staticBill
-      baseBindings = map mkOne hdr.params
-      allBindings  = case hdr.implicitOut of
-                       Nothing => baseBindings
-                       Just imp =>
-                         baseBindings ++
-                           [ MkPtxParamBinding (length baseBindings) "out_result" RoleImplicitOut
-                               ".u64" imp.retTy (ptxScalarBytes imp.retTy) (ptxScalarBytes imp.retTy) ]
-  in MkPtxBindingPlan tier hdr.kernel.name allBindings
+  let hdr = plan.header
+      bill = hdr.kernel.staticBill
+  in MkPtxBindingPlan tier hdr.kernel.name hdr.params
        (launchBlockDims hdr.kernel.launch) (launchGridRules hdr.kernel.launch)
        bill.staticSharedBytes bill.dynamicSharedBytes (bill.dynamicSharedBytes > 0)
        bill.tmemCols plan.vectorAlignBytes plan.remainderMode regCap
        (remModeRequiresNoFmad plan.remainderMode)
-  where
-    mkOne : PtxKernelParam -> PtxParamBinding
-    mkOne kp =
-      case kp.ty of
-        PParamScalar sc =>
-          MkPtxParamBinding kp.slot kp.name RoleScalarArg (ptxScalarMemTy sc)
-            sc (ptxScalarBytes sc) (ptxScalarBytes sc)
-        PParamPtr elSc =>
-          let role  = if kp.access == ParamReadWrite then RoleOutputBuffer else RoleInputBuffer
-              align = case (plan.remainderMode, role) of
-                        (RemMmaCpAsyncZeroFill _ _, RoleInputBuffer) => max plan.vectorAlignBytes (ptxScalarBytes elSc)
-                        (RemTcGen05Tile _ _,        RoleInputBuffer) => max plan.vectorAlignBytes (ptxScalarBytes elSc)
-                        _ => ptxScalarBytes elSc
-          in MkPtxParamBinding kp.slot kp.name role ".u64" elSc (ptxScalarBytes elSc) align
 
 renderKernel : PtxLaunchPlan p -> PtxState -> String
 renderKernel plan st =
@@ -986,10 +949,7 @@ renderKernel plan st =
       reserve : PtxSharedAlloc -> String
       reserve a = "  .shared .align 16 .b8 " ++ sharedName a.object ++ "[" ++ show a.bytes ++ "];\n"
       slabs = if hdr.kernel.staticBill.dynamicSharedBytes > 0 then "" else fastConcat (map reserve plan.sharedAllocs)
-      ps0  = map (\p => "  .param " ++ ptxParamMemTy p.ty ++ " " ++ p.name) hdr.params
-      ps   = case hdr.implicitOut of
-               Just _  => ps0 ++ ["  .param .u64 out_result"]
-               Nothing => ps0
+      ps = map (\p => "  .param " ++ p.ptxParamTy ++ " " ++ p.name) hdr.params
   in ".visible .entry " ++ hdr.kernel.name ++ "(\n" ++ fmtParams ps ++ ")\n"
      ++ ".reqntid " ++ show bx ++ ", " ++ show by ++ ", " ++ show bz ++ "\n"
      ++ "{\n"

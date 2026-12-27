@@ -82,23 +82,6 @@ fastHasSubstr needle hay =
         then True
         else scan rem (pos + 1) c0 nn
 
-||| Parse a non-empty ASCII decimal suffix starting at scalar offset `off`
-||| without unpacking the string to a `List Char`.
-public export
-parseNatSuffix : String -> Int -> Maybe Nat
-parseNatSuffix s off =
-  let n : Int = prim__strLength s
-  in if off < 0 || off >= n then Nothing
-     else go (cast (n - off)) off 0
-  where
-    go : Nat -> Int -> Nat -> Maybe Nat
-    go Z _ acc = Just acc
-    go (S k) i acc =
-      let c = strCharAt s i
-      in if c >= '0' && c <= '9'
-           then go k (i + 1) (acc * 10 + cast (ord c - ord '0'))
-           else Nothing
-
 -- Monomorphic total Red-Black string map (`StrMap`)
 -- Zero interface dictionary overhead, O(log N) lookup/insert.
 

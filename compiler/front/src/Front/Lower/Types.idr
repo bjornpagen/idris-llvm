@@ -146,22 +146,12 @@ shapeSkeleton tm =
         if classifyDataCon dn == Just DCSnoc then App EmptyFC (App EmptyFC h (skel xs)) (Erased EmptyFC Placeholder) else t
       _ => t
 
-ctorErasedFlags : {auto c : Ref Ctxt Defs} -> Nat -> ClosedTerm -> Core (List Bool)
-ctorErasedFlags Z _ = pure []
-ctorErasedFlags (S k) rawTy = case !(normaliseTypeTerm rawTy) of
-  Bind _ _ (Pi _ rig _ _) sc => (isErased rig ::) <$> ctorErasedFlags k (subst (Erased EmptyFC Placeholder) sc)
-  _ => pure (replicate (S k) False)
-
-mkComposeLam : {0 vs : Scope} -> FC -> Term vs -> Term vs -> Term vs
-mkComposeLam afc f g =
-  Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder))
-    (App afc (weaken f) (App afc (weaken g) (Local afc Nothing 0 First)))
-
 isNonRecTypeAlias : {auto c : Ref Ctxt Defs} -> Name -> Core Bool
 isNonRecTypeAlias fullN = do
   defs <- get Ctxt
   Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
   PMDef {} <- pure gdef.definition | _ => pure False
+  True <- pure (isTrustedTotal gdef) | False => pure False
   True <- returnsType gdef.type | False => pure False
   not . elem fullN <$> traverse toFullNames (map fst (refersTo gdef))
 
@@ -217,120 +207,89 @@ maskPosList keep f i (x :: xs) = do
   x' <- if keep i then f x else pure (Erased EmptyFC Placeholder)
   (x' ::) <$> maskPosList keep f (S i) xs
 
-etaDrop : {0 x : Name} -> {0 vs : Scope} -> Term (x :: vs) -> Maybe (Term vs)
-etaDrop (App _ f (Local _ _ 0 _)) =
-  if not (NatSet.elem 0 (freeIndicesSet 0 f)) then Just (subst (Erased EmptyFC Placeholder) f) else Nothing
-etaDrop _ = Nothing
-
 etaWrapLam : {0 vs : Scope} -> FC -> (x : Name) -> FC -> RigCount -> PiInfo (Term vs) ->
              Term (x :: vs) -> Term vs
 etaWrapLam fc x bfc r info sc = fromMaybe (Bind fc x (Lam bfc r info (Erased EmptyFC Placeholder)) sc) (etaDrop sc)
 
-maskTyConApp : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-               FC -> Term vs -> Name -> List (Term vs) ->
-               (Term vs -> Core (Maybe Integer)) ->
-               (Name -> List (Term vs) -> Core (List (Nat, ClosedTerm))) ->
-               (Term vs -> Core (Term vs)) -> Core (Term vs)
-maskTyConApp afc h tn args getFinB getHo maskElem = do
-  fullN <- toFullNames tn
-  case ((!(family fullN)).kind, args) of
-    (Just STFin, [nTm]) => App afc h . finLayoutIndex <$> getFinB nTm
-    (Just stc, _) => foldl (App afc) h <$> maskPosList (\i => NatSet.elem i (specialTyConRelPos stc)) maskElem 0 args
-    (Nothing, _) => do
-      relPos <- getHo fullN args >>= relevantParamPos fullN
-      foldl (App afc) h <$> maskPosList (\i => NatSet.elem i relPos) maskElem 0 args
+-- Only a closed spine can supply closed higher-order arguments. Under
+-- a binder the same layout walk keeps its neutrals in their own scope.
+instancesAt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+              Env Term vs -> Name -> List (Term vs) -> Core (List (Nat, ClosedTerm))
+instancesAt [] n = extractHoInstClosed n
+instancesAt _ n = extractHoInst n []
 
-maskFnApp : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-            Bool -> FC -> Term vs -> Name -> List (Term vs) -> Term vs ->
-            (Term vs -> Core (Term vs)) -> (Term vs -> Core (Term vs)) -> Core (Term vs)
-maskFnApp unfoldPriv afc h fullN args tm maskElem onUnknown = do
-  Just (pmLen, relPos) <- fnRelevantParamPos fullN
-    | Nothing => if unfoldPriv && !(isStuckDataCall fullN tm) then pure (Erased EmptyFC Placeholder) else onUnknown tm
-  foldl (App afc) h <$> maskPosList (\i => i >= pmLen || NatSet.elem i relPos) maskElem 0 args
+indexHead : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
+indexHead [] t = normaliseHead t
+indexHead env t@(Meta {}) = normaliseIn env t
+indexHead env t@(Ref _ Func _) = normaliseIn env t
+indexHead env t@(App {}) = case getFn t of
+  Ref _ Func fn => if !(isNonRecTypeAlias !(toFullNames fn)) then normaliseIn env t else pure t
+  _ => pure t
+indexHead _ t = pure t
 
-||| Recursively replace representation-irrelevant TyCon indices/parameters anywhere
-||| in a type term with `Placeholder` so equivalent types canonicalize to one `sumId`.
+||| Mask only layout-irrelevant arguments. Every closed subterm enters
+||| through the same head reader, even when found under a binder.
 public export
-maskIndicesDeep : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                  {vs : Scope} -> Bool -> Env Term vs -> Term vs -> Core (Term vs)
-maskIndicesDeep unfoldPriv env tm@(App afc _ _) =
-  let (h, args) = unwindApp tm in
-  case h of
-    Ref _ (TyCon _) tn =>
-      let finB = \nTm => if isNil (freeIndicesTerm 0 nTm)
-                           then maybe (evalClosedNat <$> normaliseIn env nTm) (pure . Just) (evalClosedNat nTm)
-                           else pure Nothing
-      in maskTyConApp afc h tn args finB (\n, as => extractHoInst n [] as) (maskIndicesDeep unfoldPriv env)
-    Bind _ _ (Lam {}) sc => case args of
-      (a :: rest) => maskIndicesDeep unfoldPriv env (foldl (App afc) (subst a sc) rest)
-      []          => pure tm
-    Ref rfc Func fn => do
-      fullN <- toFullNames fn
-      let maskFn = maskFnApp unfoldPriv afc h fullN args tm (maskIndicesDeep unfoldPriv env)
-                     (\_ => foldl (App afc) h <$> traverse (maskIndicesDeep unfoldPriv env) args)
-      case (isBasicsCompose fullN, args) of
-        (True, [_, _, _, f, g]) => maskIndicesDeep unfoldPriv env (mkComposeLam afc f g)
-        _ => if not !(isNonRecTypeAlias fullN) then maskFn else do
-               tm' <- normaliseIn env tm
-               if case fst (unwindApp tm') of Ref _ Func fn' => fn' /= fullN; _ => True
-                 then maskIndicesDeep unfoldPriv env tm' else maskFn
-    _ => foldl (App afc) !(maskIndicesDeep unfoldPriv env h) <$> traverse (maskIndicesDeep unfoldPriv env) args
-maskIndicesDeep unfoldPriv env (Bind fc x b@(Pi bfc rig info dom) sc) =
-  Bind fc x (Pi bfc rig info !(maskIndicesDeep unfoldPriv env dom)) <$> maskIndicesDeep unfoldPriv (b :: env) sc
-maskIndicesDeep unfoldPriv env (Bind fc x b@(Lam bfc rig info _) sc) =
-  let r' = if unfoldPriv then top else rig in
-  maybe (etaWrapLam fc x bfc r' info <$> maskIndicesDeep unfoldPriv (b :: env) sc) (maskIndicesDeep unfoldPriv env) (etaDrop sc)
-maskIndicesDeep unfoldPriv env (TDelayed fc r t)      = TDelayed fc r <$> maskIndicesDeep unfoldPriv env t
-maskIndicesDeep unfoldPriv env (As fc u a p)          = As fc u a <$> maskIndicesDeep unfoldPriv env p
-maskIndicesDeep unfoldPriv env (Ref rfc Func fn) = do
-  fullN <- toFullNames fn
-  t' <- normaliseFullTerm (Ref rfc Func fullN)
-  if case fst (unwindApp t') of Ref _ Func fn' => fn' /= fullN; _ => True
-    then maskIndicesDeep unfoldPriv env (Core.Name.Scoped.embed t') else pure (Ref rfc Func fn)
-maskIndicesDeep unfoldPriv env tm@(Meta _ _ _ _) = do
-  tm' <- readBy defaultOpts id env tm
-  case tm' of Meta {} => pure tm'; _ => maskIndicesDeep unfoldPriv env tm'
-maskIndicesDeep _ _ other = pure other
-
-mutual
-  ||| WHNF-reduce a closed type term and recursively mask representation-irrelevant
-  ||| TyCon indices/parameters to `Placeholder` without normalizing masked arguments.
-  public export
-  maskIndicesClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                      Bool -> ClosedTerm -> Core ClosedTerm
-  maskIndicesClosed _ tm@(Erased _ _)  = pure tm
-  maskIndicesClosed _ tm@(PrimVal _ _) = pure tm
-  maskIndicesClosed _ tm@(TType _ _)   = pure tm
-  maskIndicesClosed unfoldPriv rawTm = do
-    tm <- if unfoldPriv then normaliseHead rawTm else normaliseTypeTerm rawTm
-    case tm of
-      App afc _ _ =>
-        let (h, args) = unwindApp tm in
-        case h of
-          Ref _ (TyCon _) tn => maskTyConApp afc h tn args closedNatBound extractHoInstClosed (maskIndicesClosed True)
-          Ref _ (DataCon _ _) dn => do
-            erFlags <- maybe (pure (replicate (length args) False)) (ctorErasedFlags (length args) . (.type)) !(lookupCtxtExact dn (!(get Ctxt)).gamma)
-            foldl (App afc) h <$> traverse (\(isEr, x) => if isEr then pure (Erased EmptyFC Placeholder) else maskIndicesClosed unfoldPriv x) (zip erFlags args)
-          Ref _ Func fn => do
-            fullN <- toFullNames fn
-            let maskFn = maskFnApp unfoldPriv afc h fullN args tm (maskIndicesClosed unfoldPriv) pure
-            case args of
-              [_, _, v] => if isBasicsConst fullN
-                then (\v' => Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder)) (weaken v')) <$> maskIndicesClosed unfoldPriv v
-                else maskFn
-              [_, _, _, f, g] => if isBasicsCompose fullN then maskIndicesClosed unfoldPriv (mkComposeLam afc f g) else maskFn
-              _ => maskFn
-          _ => pure tm
-      Bind fc x b@(Pi bfc rig info dom) sc =>
-        Bind fc x (Pi bfc rig info !(maskIndicesClosed unfoldPriv dom)) <$> maskScoped unfoldPriv b sc
-      Bind fc x b@(Lam bfc rig info _) sc =>
-        let r' = if unfoldPriv then top else rig in
-        maybe (etaWrapLam fc x bfc r' info <$> maskScoped unfoldPriv b sc) (maskIndicesClosed unfoldPriv) (etaDrop sc)
-      TDelayed fc r t      => TDelayed fc r <$> maskIndicesClosed unfoldPriv t
-      As fc u a p          => As fc u a <$> maskIndicesClosed unfoldPriv p
-      other                => pure other
-    where
-      maskScoped : {x : Name} -> Bool -> Binder ClosedTerm -> Term [x] -> Core (Term [x])
-      maskScoped up b sc =
-        if NatSet.elem 0 (freeIndicesSet 0 sc) then maskIndicesDeep up (b :: Env.empty) sc
-        else weaken <$> maskIndicesClosed up (subst (Erased EmptyFC Placeholder) sc)
+maskIndicesClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                    Bool -> ClosedTerm -> Core ClosedTerm
+maskIndicesClosed expand = mask expand Env.empty
+  where
+    mask : {vs : Scope} -> Bool -> Env Term vs -> Term vs -> Core (Term vs)
+    mask _ _ t@(Erased {}) = pure t
+    mask _ _ t@(PrimVal {}) = pure t
+    mask _ _ t@(TType {}) = pure t
+    mask up env raw = do
+      tm <- indexHead env raw
+      let walk = mask up env
+          closed = case env of [] => True; _ => False
+      case tm of
+        Bind fc x b@(Pi loc r info dom) sc =>
+          Bind fc x (Pi loc r info !(walk dom)) <$> under env x b sc
+        Bind fc x b@(Lam loc r info _) sc =>
+          maybe (etaWrapLam fc x loc (if up then top else r) info <$> under env x b sc) walk (etaDrop sc)
+        TDelayed fc r t => TDelayed fc r <$> walk t
+        As fc u a p => As fc u a <$> walk p
+        App fc _ _ => do
+          let (h, args) = unwindApp tm
+              apply : List (Term vs) -> Term vs
+              apply = foldl (App fc) h
+          case h of
+            Ref _ (TyCon _) tn => do
+              n <- toFullNames tn
+              case ((!(family n)).kind, args) of
+                (Just STFin, [k]) => do
+                  limit <- if closed || NatSet.isEmpty (freeIndicesSet 0 k) then natBoundIn env k else pure Nothing
+                  pure (App fc h (finLayoutIndex limit))
+                (kind, _) => do
+                  pos <- maybe (instancesAt env n args >>= relevantParamPos n) (pure . specialTyConRelPos) kind
+                  apply <$> maskPosList (flip NatSet.elem pos) (mask (closed || up) env) 0 args
+            Ref _ (DataCon tag ar) dn => do
+              Just bits <- constructorMask dn tag | Nothing => pure tm
+              True <- pure (ar == length args && ar == length bits) | False => pure tm
+              apply <$> traverse (\(er, x) => if er then pure (Erased fc Placeholder) else walk x) (zip bits args)
+            Ref _ Func fn => do
+              n <- toFullNames fn
+              let byPosition : Core (Term vs)
+                  byPosition = do
+                    Just (arity, pos) <- fnRelevantParamPos n
+                      | Nothing => if up && !(isStuckDataCall n tm) then pure (Erased fc Placeholder)
+                                     else if closed then pure tm else apply <$> traverse walk args
+                    apply <$> maskPosList (\i => i >= arity || NatSet.elem i pos) walk 0 args
+              case args of
+                [_, _, _, f, g] => if isBasicsCompose n then walk (mkComposeLam fc f g) else byPosition
+                [_, _, v] => if isBasicsConst n
+                  then pure (Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased fc Placeholder)) (weaken !(walk v)))
+                  else byPosition
+                _ => byPosition
+            Bind _ _ (Lam {}) sc => case args of
+              a :: rest => walk (foldl (App fc) (subst a sc) rest)
+              [] => pure tm
+            _ => if closed then pure tm else foldl (App fc) !(walk h) <$> traverse walk args
+        _ => pure tm
+      where
+        under : {ws : Scope} -> Env Term ws -> (x : Name) -> Binder (Term ws) ->
+                Term (x :: ws) -> Core (Term (x :: ws))
+        under [] x b sc = if NatSet.elem 0 (freeIndicesSet 0 sc)
+                            then mask up (b :: Env.empty) sc
+                            else weaken <$> mask up Env.empty (subst (Erased EmptyFC Placeholder) sc)
+        under outer x b sc = mask up (b :: outer) sc

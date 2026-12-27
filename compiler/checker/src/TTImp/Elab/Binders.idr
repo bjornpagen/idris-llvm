@@ -9,6 +9,8 @@ import Core.Value
 import Idris.REPL.Opts
 import Idris.Syntax
 
+import Libraries.Data.List.SizeOf
+
 import TTImp.Elab.Check
 import TTImp.Elab.Delayed
 import TTImp.TTImp
@@ -227,12 +229,12 @@ parameters {vars : Scope}
                                 Right (Left err) => again (preciseInf elabinfo) err
                                 Left err => again False err
            (env', nest') <- extendScope ScopeLam fc rigb Explicit n nest env tyv
-           expScope <- traverseOpt (\ty => gnf env' . weaken <$> getTerm ty) expty
+           -- The expected type belongs to the outer scope. Each let adds only a shift.
+           expScope <- traverseOpt (\case
+               GlueTail same sz _ tm => pure (GlueTail (cong (n ::) same) (suc sz) env' tm)
+               ty => GlueTail {pref = [n]} Refl (suc zero) env' <$> getTerm ty) expty
            (scopev, gscopet) <- inScope fc env' (\e' =>
                                   check {e=e'} rigc elabinfo nest' env' scope expScope)
-           let b = Let fc rigb valv tyv
-           -- No need to 'checkExp' here - the scope was checked against the
-           -- expected type, which names nothing bound here: it is the `let`'s.
-           let Nothing = expty
-             | Just ty => pure (Bind fc n b scopev, ty)
-           pure (Bind fc n b scopev, gnf env (Bind fc n b !(getTerm gscopet)))
+           let close = Bind fc n (Let fc rigb valv tyv)
+           ty <- maybe (gnf env . close <$> getTerm gscopet) pure expty
+           pure (close scopev, ty)

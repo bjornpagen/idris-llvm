@@ -231,7 +231,7 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
             static <- if rel then not <$> hasRuntimeArg lenv arg else pure False
             let source = if static then substStaticEnv lenv arg else ph
                 isBarePh = case source of Erased _ Placeholder => True; _ => False
-            index <- if static then normaliseTypeTerm source else pure ph
+            index <- if static then normaliseHead source else pure ph
             if not isBarePh && isPureClosedData source
               then pushVal (VStatic index) index bCur
               else bindL (lowerTypeTerm fc dom) $ \domTy =>

@@ -28,7 +28,6 @@ export
 userNameOf : Ident -> UserName
 userNameOf i = if i == known K_ then Underscore else Basic i
 
-
 ||| Name helps us track a name's structure as well as its origin:
 ||| was it user-provided or machine-manufactured? For what reason?
 public export
@@ -68,26 +67,19 @@ mkNamespacedName : Maybe Namespace -> UserName -> Name
 mkNamespacedName Nothing nm = UN nm
 mkNamespacedName (Just ns) nm = NS ns (UN nm)
 
-||| `matches a b` checks that the name `a` matches `b` assuming
-||| the name roots are already known to be matching.
-||| For instance, both `reverse` and `List.reverse` match the fully
-||| qualified name `Data.List.reverse`.
+||| `matches a b` checks that query `a` matches candidate `b`, assuming roots
+||| already match. Bare queries and bare candidates have no namespace prefix to
+||| reject, so both match; otherwise `a`'s namespace must approximate `b`'s.
 export
 matches : Name -> Name -> Bool
 matches (NS ns _) (NS cns _) = isApproximationOf ns cns
-matches (NS {}) _
-  = True -- the candidate is in no namespace, so there is none to compare
-matches _ _ = True -- no prefix, so root must match, so good
+matches _ _ = True
 
 -- Update a name imported with 'import as', for creating an alias
 export
-asName : ModuleIdent -> -- Initial module name
-         Namespace -> -- 'as' module name
-         Name -> -- identifier
-         Name
+asName : ModuleIdent -> Namespace -> Name -> Name
 asName old new (DN s n) = DN s (asName old new n)
-asName old new (NS ns n)
-    = NS (replace old new ns) n
+asName old new (NS ns n) = NS (replace old new ns) n
 asName _ _ n = n
 
 export
@@ -97,17 +89,18 @@ userNameRoot (UN n) = Just n
 userNameRoot (DN _ n) = userNameRoot n
 userNameRoot _ = Nothing
 
-export
 ||| Test whether a user name begins with an operator symbol.
+export
 isOpUserName : UserName -> Bool
 isOpUserName (Basic n) = identClass n == Operator
-isOpUserName (Field _) = False
-isOpUserName Underscore = False
+isOpUserName _ = False
 
-export
 ||| Test whether a name begins with an operator symbol.
+export
 isOpName : Name -> Bool
-isOpName = maybe False isOpUserName . userNameRoot
+isOpName n = case userNameRoot n of
+  Nothing => False
+  Just un => isOpUserName un
 
 export
 isUnderscoreName : Name -> Bool
@@ -135,7 +128,6 @@ caseFn (CaseBlock {}) = True
 caseFn (DN _ n) = caseFn n
 caseFn (NS _ n) = caseFn n
 caseFn _ = False
-
 
 export
 displayUserName : UserName -> String
@@ -194,33 +186,28 @@ Show UserName where
   show (Field n) = "." ++ n.text
   show Underscore = "_"
 
-mutual
-  showName : Name -> String
-  showName (NS ns n@(UN (Field _))) = show ns ++ ".(" ++ showName n ++ ")"
-  showName (NS ns (UN (Basic n))) = if identClass n == Operator
-                       then "\{show ns}.(\{n.text})"
-                       else "\{show ns}.\{n.text}"
-  showName (NS ns n) = "\{show ns}.\{showName n}"
-  showName (UN x) = show x
-  showName (MN x y) = "{" ++ x.text ++ ":" ++ show y ++ "}"
-  showName (PV n d) = "{P:" ++ showName n ++ ":" ++ show d ++ "}"
-  showName (DN str n) = str.text
-  showName (Nested (outer, idx) inner)
-      = show outer ++ ":" ++ show idx ++ ":" ++ showName inner
-  showName (CaseBlock outer i) = "case block in " ++ showUnqualified outer
-  showName (WithBlock outer i) = "with block in " ++ showUnqualified outer
-  showName (Resolved x) = "$resolved" ++ show x
+-- Whether leading `NS` prefixes are printed (`Qualified`) or stripped as in
+-- `case`/`with` block headers (`Unqualified`).
+data NameQual = Qualified | Unqualified
 
-  -- A name printed without its namespaces, which a block's message leaves
-  -- out of the definition it is in. It walks the name itself, so each
-  -- call is on a part of the name it was given.
-  showUnqualified : Name -> String
-  showUnqualified (NS _ n) = showUnqualified n
-  showUnqualified n = showName n
+showName : NameQual -> Name -> String
+showName Unqualified (NS _ n) = showName Unqualified n
+showName Qualified (NS ns n@(UN (Field _))) = show ns ++ ".(" ++ showName Qualified n ++ ")"
+showName Qualified (NS ns (UN (Basic n))) =
+  if identClass n == Operator then "\{show ns}.(\{n.text})" else "\{show ns}.\{n.text}"
+showName Qualified (NS ns n) = "\{show ns}.\{showName Qualified n}"
+showName _ (UN x) = show x
+showName _ (MN x y) = "{" ++ x.text ++ ":" ++ show y ++ "}"
+showName _ (PV n d) = "{P:" ++ showName Qualified n ++ ":" ++ show d ++ "}"
+showName _ (DN str _) = str.text
+showName _ (Nested (outer, idx) inner) = show outer ++ ":" ++ show idx ++ ":" ++ showName Qualified inner
+showName _ (CaseBlock outer _) = "case block in " ++ showName Unqualified outer
+showName _ (WithBlock outer _) = "with block in " ++ showName Unqualified outer
+showName _ (Resolved x) = "$resolved" ++ show x
 
 export
 Show Name where
-  show = showName
+  show = showName Qualified
 
 export
 [RawUN] Show UserName where
@@ -249,36 +236,32 @@ Pretty Void UserName where
 ||| Will it be an operation once prettily displayed?
 ||| The first boolean states whether the operator is prefixed.
 isPrettyOp : Bool -> Name -> Bool
-isPrettyOp b (UN nm@(Field _)) = b -- prefixed fields need to be parenthesised
-isPrettyOp b (UN nm@(Basic _)) = isOpUserName nm
-isPrettyOp b (DN str _) = isOpUserName (Basic str)
-isPrettyOp b nm = False
+isPrettyOp b (UN (Field _)) = b -- prefixed fields need to be parenthesised
+isPrettyOp _ (UN nm@(Basic _)) = isOpUserName nm
+isPrettyOp _ (DN str _) = isOpUserName (Basic str)
+isPrettyOp _ _ = False
 
-mutual
-  prettyName : Name -> Doc Void
-  prettyName (NS ns n) = pretty ns <+> dot <+> parenthesise (isPrettyOp True n) (prettyName n)
-  prettyName (UN x) = pretty x
-  prettyName (MN x y) = braces (pretty x <+> colon <+> byShow y)
-  prettyName (PV n d) = braces (pretty 'P' <+> colon <+> prettyName n <+> colon <+> byShow d)
-  prettyName (DN str _) = pretty str
-  prettyName (Nested (outer, idx) inner)
-    = byShow outer <+> colon <+> byShow idx <+> colon <+> prettyName inner
-  prettyName (CaseBlock outer _) = reflow "case block in" <++> prettyUnqualified outer
-  prettyName (WithBlock outer _) = reflow "with block in" <++> prettyUnqualified outer
-  prettyName (Resolved x) = pretty "$resolved" <+> pretty (show x)
-
-  -- A name printed without its namespaces, as `showUnqualified` shows it.
-  prettyUnqualified : Name -> Doc Void
-  prettyUnqualified (NS _ n) = prettyUnqualified n
-  prettyUnqualified n = prettyName n
+prettyName : NameQual -> Name -> Doc Void
+prettyName Unqualified (NS _ n) = prettyName Unqualified n
+prettyName Qualified (NS ns n) =
+  pretty ns <+> dot <+> parenthesise (isPrettyOp True n) (prettyName Qualified n)
+prettyName _ (UN x) = pretty x
+prettyName _ (MN x y) = braces (pretty x <+> colon <+> byShow y)
+prettyName _ (PV n d) = braces (pretty 'P' <+> colon <+> prettyName Qualified n <+> colon <+> byShow d)
+prettyName _ (DN str _) = pretty str
+prettyName _ (Nested (outer, idx) inner) =
+  byShow outer <+> colon <+> byShow idx <+> colon <+> prettyName Qualified inner
+prettyName _ (CaseBlock outer _) = reflow "case block in" <++> prettyName Unqualified outer
+prettyName _ (WithBlock outer _) = reflow "with block in" <++> prettyName Unqualified outer
+prettyName _ (Resolved x) = pretty "$resolved" <+> pretty (show x)
 
 export
 Pretty Void Name where
-  pretty = prettyName
+  pretty = prettyName Qualified
 
 export
 prettyOp : Bool -> Name -> Doc Void
-prettyOp b nm = parenthesise (isPrettyOp b nm) (prettyName nm)
+prettyOp b nm = parenthesise (isPrettyOp b nm) (prettyName Qualified nm)
 
 -- Public, so that a proof reads off what comparing two names compares.
 public export %inline
@@ -297,20 +280,20 @@ Eq UserName where
 -- `NS ns (UN x)` shape compares its leaf inline with zero recursion.
 public export
 Eq Name where
-    (==) (NS ns n) (NS ns' n') = case n of
-      UN (Basic x) => case n' of
-        UN (Basic y) => identId x == identId y && ns == ns'
-        _ => False
-      _ => ns == ns' && n == n'
-    (==) (UN x) (UN y) = eqUserName x y
-    (==) (MN x y) (MN x' y') = y == y' && identId x == identId x'
-    (==) (PV x y) (PV x' y') = y == y' && x == x'
-    (==) (DN _ n) (DN _ n') = n == n'
-    (==) (Nested (a, b) y) (Nested (a', b') y') = a == a' && b == b' && y == y'
-    (==) (CaseBlock x y) (CaseBlock x' y') = y == y' && x == x'
-    (==) (WithBlock x y) (WithBlock x' y') = y == y' && x == x'
-    (==) (Resolved x) (Resolved x') = x == x'
-    (==) _ _ = False
+  (==) (NS ns n) (NS ns' n') = case n of
+    UN (Basic x) => case n' of
+      UN (Basic y) => identId x == identId y && ns == ns'
+      _ => False
+    _ => ns == ns' && n == n'
+  (==) (UN x) (UN y) = eqUserName x y
+  (==) (MN x y) (MN x' y') = y == y' && identId x == identId x'
+  (==) (PV x y) (PV x' y') = y == y' && x == x'
+  (==) (DN _ n) (DN _ n') = n == n'
+  (==) (Nested (a, b) y) (Nested (a', b') y') = a == a' && b == b' && y == y'
+  (==) (CaseBlock x y) (CaseBlock x' y') = y == y' && x == x'
+  (==) (WithBlock x y) (WithBlock x' y') = y == y' && x == x'
+  (==) (Resolved x) (Resolved x') = x == x'
+  (==) _ _ = False
 
 usernameTag : UserName -> Int
 usernameTag (Basic _) = 0
@@ -323,7 +306,7 @@ userNamesBy : IdentOrder -> UserName -> UserName -> Ordering
 userNamesBy order (Basic x) (Basic y) = compareIdentsBy order x y
 userNamesBy order (Field x) (Field y) = compareIdentsBy order x y
 userNamesBy order Underscore Underscore = EQ
-userNamesBy order x y = compare (usernameTag x) (usernameTag y)
+userNamesBy _ x y = compare (usernameTag x) (usernameTag y)
 
 export
 Ord UserName where
@@ -349,74 +332,52 @@ nameTag (Resolved {}) = 9
 -- texts. A qualified name's root comes first, as it differs
 -- more often than its namespace.
 namesBy : IdentOrder -> Name -> Name -> Ordering
-namesBy order (NS x (UN y)) (NS x' (UN y'))
-    = case userNamesBy order y y' of
-           EQ => compareNamespacesBy order x x'
-           o => o
-namesBy order (NS x y) (NS x' y')
-    = case namesBy order y y' of
-           EQ => compareNamespacesBy order x x'
-           o => o
+namesBy order (NS x (UN y)) (NS x' (UN y')) =
+  case userNamesBy order y y' of { EQ => compareNamespacesBy order x x'; o => o }
+namesBy order (NS x y) (NS x' y') =
+  case namesBy order y y' of { EQ => compareNamespacesBy order x x'; o => o }
 namesBy order (UN x) (UN y) = userNamesBy order x y
-namesBy order (MN x y) (MN x' y')
-    = case compare y y' of
-           EQ => compareIdentsBy order x x'
-           o => o
-namesBy order (PV x y) (PV x' y')
-    = case compare y y' of
-           EQ => namesBy order x x'
-           o => o
+namesBy order (MN x y) (MN x' y') =
+  case compare y y' of { EQ => compareIdentsBy order x x'; o => o }
+namesBy order (PV x y) (PV x' y') =
+  case compare y y' of { EQ => namesBy order x x'; o => o }
 namesBy order (DN _ n) (DN _ n') = namesBy order n n'
-namesBy order (Nested (a, b) y) (Nested (a', b') y')
-    = case namesBy order y y' of
-           EQ => case compare a a' of
-                      EQ => compare b b'
-                      o => o
-           o => o
-namesBy order (CaseBlock x y) (CaseBlock x' y')
-    = case compare y y' of
-           EQ => namesBy order x x'
-           o => o
-namesBy order (WithBlock x y) (WithBlock x' y')
-    = case compare y y' of
-           EQ => namesBy order x x'
-           o => o
-namesBy order (Resolved x) (Resolved y) = compare x y
-namesBy order x y = compare (nameTag x) (nameTag y)
+namesBy order (Nested (a, b) y) (Nested (a', b') y') =
+  case namesBy order y y' of
+    EQ => case compare a a' of { EQ => compare b b'; o => o }
+    o => o
+namesBy order (CaseBlock x y) (CaseBlock x' y') =
+  case compare y y' of { EQ => namesBy order x x'; o => o }
+namesBy order (WithBlock x y) (WithBlock x' y') =
+  case compare y y' of { EQ => namesBy order x x'; o => o }
+namesBy _ (Resolved x) (Resolved y) = compare x y
+namesBy _ x y = compare (nameTag x) (nameTag y)
 
 export
 Ord Name where
-    compare x y = namesBy ById x y
+  compare x y = namesBy ById x y
 
 export
 ContentOrder Name where
-    contentOrder x y = namesBy ByText x y
+  contentOrder x y = namesBy ByText x y
 
-
-||| levenshtein distance that needs to be reached in order for a
-||| namespace path to closely match another one.
+||| Levenshtein distance threshold for namespace/name close-match suggestions.
 closeNamespaceDistance : Nat
 closeNamespaceDistance = 3
-
-||| Check if two strings are close enough to be similar, using the namespace
-||| distance criteria.
-closeDistance : String -> String -> IO Bool
-closeDistance s1 s2 = pure (!(Distance.compute s1 s2) < closeNamespaceDistance)
 
 basicText : Name -> List String
 basicText n = case dropAllNS n of
   UN (Basic i) => [i.text]
   _ => []
 
-||| Check if the test closely match the reference.
+||| Check if the test closely matches the reference.
 ||| We only check for namespaces and user-defined names.
 export
 closeMatch : (test, reference : Name) -> IO Bool
-closeMatch (NS pathTest nameTest) (NS pathRef nameRef)
-  = let unfoldedTest = map (.text) (unsafeUnfoldNamespace pathTest) ++ basicText nameTest
-        unfoldedRef = map (.text) (unsafeUnfoldNamespace pathRef) ++ basicText nameRef
-        tests : IO (List Nat) = traverse (uncurry Distance.compute) (zip unfoldedTest unfoldedRef)
-    in map ((<= closeNamespaceDistance) . sum) tests
-closeMatch (UN (Basic test)) (UN (Basic ref)) = closeDistance test.text ref.text
+closeMatch (NS pathTest nameTest) (NS pathRef nameRef) =
+  let unfoldedTest = map (.text) (unsafeUnfoldNamespace pathTest) ++ basicText nameTest
+      unfoldedRef = map (.text) (unsafeUnfoldNamespace pathRef) ++ basicText nameRef
+      tests : IO (List Nat) = traverse (uncurry Distance.compute) (zip unfoldedTest unfoldedRef)
+  in map ((<= closeNamespaceDistance) . sum) tests
+closeMatch (UN (Basic test)) (UN (Basic ref)) = pure (!(Distance.compute test.text ref.text) < closeNamespaceDistance)
 closeMatch _ _ = pure False
-

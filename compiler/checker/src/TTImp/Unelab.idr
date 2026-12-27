@@ -42,9 +42,11 @@ holeIn : UnelabMode -> FC -> Ident -> RawImp
 holeIn (NoSugar _ hole) = hole
 holeIn _ = IHole
 
-||| The name a binder is written with under the names in scope.
-binderName : {auto c : Ref Ctxt Defs} -> UnelabMode -> Scope -> Name -> Core Name
-binderName (NoSugar True _) vs n = uniqueLocal vs n
+||| Keep the scope as written unless quotation must rename a shadowing binder.
+binderScope : {auto c : Ref Ctxt Defs} -> UnelabMode -> (vs : Scope) -> (n : Name) ->
+              Term (n :: vs) -> Core (k : Name ** Term (k :: vs))
+binderScope (NoSugar True _) vs n sc
+    = if n `elem` vs then rename n else pure (n ** sc)
     where
       -- A machine name spelled as the name shows: by the name's own
       -- identifier where that is all it shows, and otherwise by the text
@@ -57,12 +59,10 @@ binderName (NoSugar True _) vs n = uniqueLocal vs n
       next (DN str _) = pure (MN str 0)
       next n = pure (MN !(intern (show n)) 0)
 
-      uniqueLocal : Scope -> Name -> Core Name
-      uniqueLocal vs n
-         = if n `elem` vs
-              then uniqueLocal vs !(next n)
-              else pure n
-binderName _ _ n = pure n
+      rename : Name -> Core (k : Name ** Term (k :: vs))
+      rename prev = do k <- next prev
+                       if k `elem` vs then rename k else pure (k ** compat sc)
+binderScope _ _ n sc = pure (n ** sc)
 
 mutual
 
@@ -204,9 +204,8 @@ mutual
                 (Just (BySearch {}), _) => pure (ISearch fc)
                 _ => holeIn umode fc <$> rootIdent n
   unelabTm umode nest env (Bind fc x b sc)
-      = do x' <- binderName umode vars x
-           let sc : Term (x' :: vars) = compat sc
-           unelabBinder umode nest fc env x' b sc !(unelabTm umode nest (b :: env) sc)
+      = do (x' ** body) <- binderScope umode vars x sc
+           unelabBinder umode nest fc env x' b body !(unelabTm umode nest (b :: env) body)
   unelabTm umode nest env (App fc fn arg)
       = fst <$> unelabApp umode nest env fc fn arg
   unelabTm umode nest env (As fc s p tm)
@@ -273,10 +272,9 @@ mutual
   -- The type is made from the scope's and the name the binder is written
   -- with, which is the name an implicit argument has to be given by.
   unelabFn umode nest env (Bind fc x b sc)
-      = do x' <- binderName umode vars x
-           let sc : Term (x' :: vars) = compat sc
-           (sc', _, scnf) <- unelabFn umode nest (b :: env) sc
-           tm <- unelabBinder umode nest fc env x' b sc sc'
+      = do (x' ** body) <- binderScope umode vars x sc
+           (sc', _, scnf) <- unelabFn umode nest (b :: env) body
+           tm <- unelabBinder umode nest fc env x' b body sc'
            defs <- get Ctxt
            scty <- quoteType defs (b :: env) scnf
            ty <- case b of

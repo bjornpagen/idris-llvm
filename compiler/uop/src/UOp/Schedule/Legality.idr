@@ -57,9 +57,9 @@ data LegalErr
   | ErrTensorCoreUnsupported
   | ErrFpContractRequired
   | ErrAccumUnsupported Ty
+  | ErrMatrixOutput ContractionTileKind ContractionForm Ty
   | ErrSeedForbiddenMma Bits32
   | ErrSplitKForbidden Nat
-  | ErrSubnormalForbiddenMma
   | ErrContractionGeometry ContractionTileKind Nat Nat
   | ErrUnsupportedFence
   | ErrGridSpinForbidden
@@ -92,9 +92,9 @@ Show LegalErr where
   show ErrTensorCoreUnsupported          = "matrix/tensor engine unsupported on profile for this format"
   show ErrFpContractRequired             = "matrix operation requires both contraction (FMA) and reassociation"
   show (ErrAccumUnsupported ty)          = "unsupported matrix accumulator type " ++ show ty
+  show (ErrMatrixOutput k f t)           = "unsupported " ++ show k ++ " output " ++ show t ++ " for " ++ show f
   show (ErrSeedForbiddenMma bits)        = "non-zero reduction seed 0x" ++ show bits ++ " forbidden on matrix engine"
   show (ErrSplitKForbidden k)            = "split-K=" ++ show k ++ " lacks explicit split-K reduction permission"
-  show ErrSubnormalForbiddenMma          = "strict subnormal preservation forbids unspecified-subnormal matrix engine"
   show (ErrContractionGeometry k x y)    = "invalid " ++ show k ++ " launch geometry for " ++ show x ++ "x" ++ show y
   show ErrUnsupportedFence              = "device or system fence unsupported on this profile"
   show ErrGridSpinForbidden              = "cross-block grid spin wait forbidden (unscheduled blocks cannot progress)"
@@ -348,12 +348,7 @@ deriveSmOccupancy _ _ _ = UnknownPostCompile
 public export
 mmaInputBytes : GpuProfileId -> ContractionDesc -> ContractionTileKind -> Nat
 mmaInputBytes p desc kind =
-  if isMmaTileKind kind then case mmaFragment p desc of
-    Just FmtF32        => 4
-    Just FmtBf16Widen  => 4
-    Just _             => 2
-    Nothing            => 0
-  else 0
+  if isMmaTileKind kind then maybe 0 (tyElemBytes . fragmentType) (mmaFragment p desc) else 0
 
 mergeStride : ContractionTileKind -> ContractionForm -> Nat
 mergeStride TileSimdgroupMma (FormOnlineVocabStage1 {}) =
@@ -380,31 +375,37 @@ contractionSharedBytes p desc sched =
   in (lhsB + rhsB) * max 1 sched.pipelineStages + mergeB + control
 
 ||| Single numeric legality choke point binding all 9 dimensions.
-export
+public export
 admitContractionNumerics : (p : GpuProfileId) -> (desc : ContractionDesc) -> (seed : Bits32) ->
-                           (sched : ContractionSchedule) -> Either LegalErr (NumericContract, MmaAccumPolicy)
+                           (sched : ContractionSchedule) -> Either LegalErr NumericContract
 admitContractionNumerics p desc seed sched = do
-  let nc = numericContractOf desc seed
   when (sched.splitK /= 1) (Left (ErrSplitKForbidden sched.splitK))
-  if not (isMmaTileKind sched.tileKind) then Right (nc, AccExactF32) else do
+  let nc = numericContractOf desc seed sched.tileKind
+  when (isMmaTileKind sched.tileKind) $ do
     when (not (fpContractAllowsMma desc.fpContract)) (Left ErrFpContractRequired)
     when (seed /= 0) (Left (ErrSeedForbiddenMma seed))
-    when (nc.subnormals == PreserveSubnormals) (Left ErrSubnormalForbiddenMma)
-    Just accPol <- pure (resolveMmaAccumPolicy desc.accTy desc.fpContract)
-      | Nothing => Left (ErrAccumUnsupported desc.accTy)
-    when (sched.tileKind /= TileSimdgroupMma && (desc.accTy /= TF32 || desc.outTy /= TF32))
-         (Left (ErrAccumUnsupported desc.accTy))
+    let simd = sched.tileKind == TileSimdgroupMma
+        dense = desc.form == FormDenseSingle
+        f32 = nc.accum == AccExact TF32 && desc.outTy == TF32
+    unless (case nc.accum of
+      AccExact TF16 => simd && dense && mmaFragment p desc == Just FmtF16 && desc.outTy == TF16
+      AccExact TF32 => True
+      AccWidenF16ToF32 => simd
+      _ => False) (Left (ErrAccumUnsupported desc.accTy))
+    unless (if simd then elem desc.outTy [TF16,TBF16,TF32] else dense && f32)
+      (Left (ErrMatrixOutput sched.tileKind desc.form desc.outTy))
     case desc.form of
-      FormOnlineVocabStage1 _ _ _ _ _ _ _ _ _ chunkFpc =>
+      FormOnlineVocabStage1 _ _ _ _ _ _ _ _ _ chunkFpc => do
+        unless f32 (Left (ErrMatrixOutput sched.tileKind desc.form desc.outTy))
         when (not (chunkFpc.allowReassoc && chunkFpc.allowApproxMath)) (Left ErrFpContractRequired)
       _ => Right ()
-    Right (nc, accPol)
+  Right nc
 
 ||| Strict exact scalar contraction stays legal even when every optional MMA is illegal.
 public export
 0 exactContractionAlwaysLegal : (p : GpuProfileId) -> (d : ContractionDesc) -> (seed : Bits32) ->
                                 (s : ContractionSchedule) -> s.tileKind = TileScalarExact -> s.splitK = 1 ->
-                                admitContractionNumerics p d seed s = Right (numericContractOf d seed, AccExactF32)
+                                admitContractionNumerics p d seed s = Right (numericContractOf d seed TileScalarExact)
 exactContractionAlwaysLegal p d seed (MkContractionSchedule tm tn tk sm sn tx ty sl sr pad stg swz dyn tmc cl 1 TileScalarExact sb) Refl Refl = Refl
 
 public export
@@ -447,8 +448,10 @@ record ValidContractionSchedule (0 p : GpuProfileId) (0 desc : ContractionDesc) 
   constructor MkValidContractionSchedule
   sched        : ContractionSchedule
   numeric      : NumericContract
-  accPolicy    : MmaAccumPolicy
+  0 seedBits   : Bits32
+  0 arithmetic : admitContractionNumerics p desc seedBits sched = Right numeric
   bill         : StaticBill
+  0 billed     : bill = contractionStaticBill p desc sched
   admitted     : StaticAdmitted p bill
   0 geometry   : contractionGeometry p sched = True
   0 staging    : sched.sharedBytes = contractionSharedBytes p desc sched
@@ -464,7 +467,6 @@ checkContractionSchedule : (p : GpuProfileId) -> (desc : ContractionDesc) -> (se
                            (sched : ContractionSchedule) -> Either LegalErr (ValidContractionSchedule p desc)
 checkContractionSchedule p desc seed sched = do
   let staged = sched.stageLhsSmem || sched.stageRhsSmem
-      expSh  = contractionSharedBytes p desc sched
   when (sched.tileM == 0 || sched.tileN == 0 || sched.tileK == 0) (Left (ErrBadTileFactor 0))
   when (isMmaTileKind sched.tileKind && mmaInputBytes p desc sched.tileKind == 0)
        (Left ErrTensorCoreUnsupported)
@@ -472,13 +474,21 @@ checkContractionSchedule p desc seed sched = do
        (Left (ErrBadPipelineStages sched.pipelineStages))
   when (sched.pipelineStages > 1 && not staged) (Left ErrDoubleBufferNeedsShared)
   when (sched.pipelineStages > 1 && gpuBackend p /= BackendPTX) (Left ErrCpAsyncUnsupported)
-  let Yes shEq = decEq sched.sharedBytes (contractionSharedBytes p desc sched) | No _ => Left (ErrSharedMismatch sched.sharedBytes expSh)
+  let Yes shEq = decEq sched.sharedBytes (contractionSharedBytes p desc sched)
+        | No _ => Left (ErrSharedMismatch sched.sharedBytes (contractionSharedBytes p desc sched))
   let IsTrue geom = decideBool (contractionGeometry p sched)
         | IsFalse _ => Left (ErrContractionGeometry sched.tileKind sched.threadsX sched.threadsY)
-  (nc, accPol) <- admitContractionNumerics p desc seed sched
-  let b = contractionStaticBill p desc sched
-  adm <- admitStaticBill p b
-  Right (MkValidContractionSchedule sched nc accPol b adm geom shEq)
+  finish geom shEq
+  where
+    finish : (0 ok : contractionGeometry p sched = True) ->
+             (0 paid : sched.sharedBytes = contractionSharedBytes p desc sched) ->
+             Either LegalErr (ValidContractionSchedule p desc)
+    finish ok paid with (admitContractionNumerics p desc seed sched) proof actual
+      _ | Left err = Left err
+      _ | Right nc with (contractionStaticBill p desc sched) proof priced
+        _ | b = do
+          adm <- admitStaticBill p b
+          Right (MkValidContractionSchedule sched nc seed actual b (sym priced) adm ok paid)
 
 -- CPU schedule witness (kept strictly disjoint from GPU profiles).
 

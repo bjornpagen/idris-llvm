@@ -3,21 +3,22 @@
 ||| Proof-checked, compiler-native local rewrites over real elaborated
 ||| declarations and region-local dominating UOp SSA values.
 |||
-||| Authority comes solely from `Core.Context.Defs` and
-||| `Front.Lower.Audit.isProofTermTrusted`: no `defs.typeHints` scanning,
-||| no carrier-name spelling or module-prefix authority, no caller-supplied
-||| trust Booleans, and no partial graph reachability on fuel exhaustion.
+||| The elaborated declaration supplies the equation. Its two computations
+||| must also agree independently of the proof body.
 module Front.Lower.CheckedRewrite
 
 import Algebra
+import Core.Case.CaseTree
 import Core.Context
 import Core.Core
 import Core.Env
+import Core.Evaluation
 import Core.FC
 import Core.Name
 import Core.Name.Ident
 import Core.Name.Namespace
 import Core.Name.Scoped
+import Core.Normalise
 import Core.Primitives.Names
 import Core.TT
 import Core.TT.Binder
@@ -230,21 +231,18 @@ record AdmittedRule where
   binderCount : Nat
   droppedVars : List Nat
   lhsWeight   : Nat
-  rhsWeight   : Nat
 
-||| Sealed validated rule environment carrying head-indexed rules and the
-||| proved acyclic LPO precedence witness. Cannot be forged externally.
+||| Only oriented, non-overlapping or joinable equations reach a call site.
 export
 record CheckedRuleSet where
   constructor MkCheckedRuleSet
   allRules      : List AdmittedRule
   byHead        : NameMap (List AdmittedRule)
-  precReach     : NameMap (NameMap ())
-  maxRuleWeight : Nat
+  rewriteBudget : Nat
 
 public export
 emptyRuleSet : CheckedRuleSet
-emptyRuleSet = MkCheckedRuleSet [] NameMap.empty NameMap.empty 0
+emptyRuleSet = MkCheckedRuleSet [] NameMap.empty 0
 
 export
 admittedRuleNames : CheckedRuleSet -> List Name
@@ -366,23 +364,27 @@ reachComplete neighbors budget starts =
       let (q1, seen1) = enqueueFresh (neighbors x) xs seen
       in go k q1 seen1
 
+-- Locality, purity and re-entry traverse different edges. All three must
+-- resolve every vertex, including the last callee with no outgoing edges.
 covering
-bfsCoreComplete : {auto c : Ref Ctxt Defs} ->
-                  (Name -> Core (Either RewriteReject (List Name))) ->
-                  Nat -> Name -> List Name -> Core (Either RewriteReject (NameMap ()))
-bfsCoreComplete step budget rName starts = do
+checkClosure : {auto c : Ref Ctxt Defs} -> Name -> List Name ->
+               (Name -> GlobalDef -> Core (Either RewriteReject (List Name))) -> Core (Either RewriteReject ())
+checkClosure rName starts step = do
+  defs <- get Ctxt
   fullStarts <- traverse toFullNames starts
   let (q0, seen0) = enqueueFresh fullStarts [] NameMap.empty
-  go budget q0 seen0
+  go defs (S (cast (max 0 !getNextEntry))) q0 seen0
   where
-    go : Nat -> List Name -> NameMap () -> Core (Either RewriteReject (NameMap ()))
-    go _ [] seen = pure (Right seen)
-    go Z (x :: _) _ = pure (reject rName (RjReachabilityIncomplete x) ("incomplete reachability at " ++ show x))
-    go (S k) (x :: xs) seen = do
-      Right nbrs <- step x | Left err => pure (Left err)
+    go : Defs -> Nat -> List Name -> NameMap () -> Core (Either RewriteReject ())
+    go _ _ [] _ = pure (Right ())
+    go _ Z (x :: _) _ = pure (reject rName (RjReachabilityIncomplete x) ("incomplete reachability at " ++ show x))
+    go defs (S k) (x :: xs) seen = do
+      Just gd <- lookupCtxtExact x defs.gamma
+        | Nothing => pure (reject rName (RjImpureHead x) ("unknown rewrite dependency " ++ show x))
+      Right nbrs <- step x gd | Left err => pure (Left err)
       fullNbrs <- traverse toFullNames nbrs
       let (q1, seen1) = enqueueFresh fullNbrs xs seen
-      go k q1 seen1
+      go defs k q1 seen1
 
 ||| Build transitive reachability of a directed graph while rejecting any cycle
 ||| or incomplete traversal in one enqueue-marked pass.
@@ -411,39 +413,26 @@ buildAcyclicReach edges =
 ||| Rejects closures, memos, mutable cells, buffers, builders, capability tokens,
 ||| and any sum/product transitively containing them.
 public export
-isFirstOrderUOpTy : IntMap SumInfo -> Ty -> Bool
-isFirstOrderUOpTy sums ty = isJust (check (S (length (IntMap.keys sums))) [] ty)
+isFirstOrderUOpTy : {default Nothing nextId : Maybe Nat} -> IntMap SumInfo -> Ty -> Bool
+isFirstOrderUOpTy {nextId} sums ty = isJust (inspectTy (FirstOrder RewriteData) (visit depth) ty SortedMap.empty)
   where
-    mutual
-      check : Nat -> List Nat -> Ty -> Maybe (List Nat)
-      check fuel seen (TVec _ e)    = check fuel seen e
-      check fuel seen (TArray _ e)  = check fuel seen e
-      check fuel seen (TLArray _ e) = check fuel seen e
-      check fuel seen (TProd fs)    = checkList fuel seen fs
-      check Z _ (TSum _)            = Nothing
-      check (S fuel) seen (TSum sid) =
-        if elem sid seen then Just seen
-        else case IntMap.lookup (cast sid) sums of
-          Nothing => Nothing
-          Just si => checkCtors fuel (sid :: seen) si.ctors
-      check _ seen TBig = Just seen
-      check _ seen TStr = Just seen
-      check _ seen t =
-        if isUnboxedScalar t && not (isStrictlyLinearTy t) then Just seen else Nothing
-
-      checkList : Nat -> List Nat -> List Ty -> Maybe (List Nat)
-      checkList _ seen [] = Just seen
-      checkList fuel seen (t :: ts) = check fuel seen t >>= \seen1 => checkList fuel seen1 ts
-
-      checkCtors : Nat -> List Nat -> List CtorInfo -> Maybe (List Nat)
-      checkCtors _ seen [] = Just seen
-      checkCtors fuel seen (c :: cs) = checkList fuel seen c.fieldTys >>= \seen1 => checkCtors fuel seen1 cs
-
-isEqualityTyCon : Name -> Bool
-isEqualityTyCon n = n == NS builtinNS (knownUN KEqual) || n == NS builtinNS (knownUN KHomoEq)
-
-isAnyEqTyCon : Name -> Bool
-isAnyEqTyCon n = isEqualityTyCon n || n == NS builtinNS (knownUN KHeteroEq)
+    -- Each descent opens a distinct declaration. The builder already has
+    -- this bound, while an independent table supplies its own cardinality.
+    depth : Nat
+    depth = case nextId of
+      Just n => n
+      Nothing => length (IntMap.keys sums)
+    visit : Nat -> Nat -> SortedMap Nat () -> Maybe (SortedMap Nat ())
+    visit n sid seen = case SortedMap.lookup sid seen of
+      Just () => Just seen
+      Nothing => case n of
+        Z => Nothing
+        S k => do
+          info <- IntMap.lookup (cast sid) sums
+          guard (info.sumId == sid && not (isNil info.ctors))
+          case info.origin of
+            Functions _ => Nothing
+            _ => inspectCtors (FirstOrder RewriteData) (visit k) (map (.fieldTys) info.ctors) (SortedMap.insert sid () seen)
 
 isFirstOrderTyHead : Name -> Bool
 isFirstOrderTyHead tn =
@@ -488,11 +477,11 @@ public export
 patTotalNodes : FOPat -> Nat
 patTotalNodes = foldPat (\_ => 1) (\_ => 1) (\_, _, es, rs => S (sum es + sum rs))
 
-patCountVar : Nat -> FOPat -> Nat
-patCountVar v = foldPat (\i => if i == v then 1 else 0) (\_ => 0) (\_, _, _, rs => sum rs)
-
 patVarsIn : FOPat -> List Nat
 patVarsIn = foldPat (\i => [i]) (\_ => []) (\_, _, es, rs => concat es ++ concat rs)
+
+usesIn : FOPat -> IntMap Nat
+usesIn = foldl (\m, i => IntMap.insertWith (+) (cast i) 1 m) IntMap.empty . patVarsIn
 
 patFnHeads : FOPat -> List Name
 patFnHeads = foldPat (\_ => []) (\_ => []) (\k, n, _, rs => case k of KCon => concat rs; KFun => n :: concat rs)
@@ -727,64 +716,60 @@ universalArg _ = Nothing
 covering
 walkHeadPi : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
              {auto ls : Ref LSt LowerState} ->
-             Maybe (List StaticArg) -> Name -> Nat -> Core (Maybe Params)
-walkHeadPi mSas rawN ar = do
-  fullN <- toFullNames rawN
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
-  go ar gd.type mSas
+             Maybe (List StaticArg) -> Name -> Maybe Nat -> Core (Maybe Params)
+walkHeadPi mSas rawN supplied = do
+  Just gd <- lookupCtxtExact rawN (!(get Ctxt)).gamma | Nothing => pure Nothing
+  let start : Nat -> Core (Maybe Params)
+      start n = if maybe True (== n) supplied then go n (begin !(toFullNames gd.type)) mSas else pure Nothing
+  case gd.definition of
+    PMDef _ args _ => start (length args)
+    DCon _ n _ => start n
+    Builtin {arity} _ => start arity
+    _ => pure Nothing
   where
-    go : Nat -> ClosedTerm -> Maybe (List StaticArg) -> Core (Maybe Params)
+    go : Nat -> Past -> Maybe (List StaticArg) -> Core (Maybe Params)
     go Z _ (Just (_ :: _)) = pure Nothing
-    go Z ty _ = pure (Just (MkParams [] ty))
-    go (S k) raw sas = do
-      Bind fc x (Pi _ rig _ dom) cod <- normaliseHead raw | _ => pure Nothing
-      Right slot <- classifyPiSlot rig dom (isRelevantInType 0 cod) | Left _ => pure Nothing
+    go Z past _ = pure (Just (MkParams [] (restOf past)))
+    go (S k) past sas = do
+      Right (Just ((x ** (rig, dom, _, pass)), slot)) <- openSlot past | _ => pure Nothing
+      let hole : ClosedTerm = Erased EmptyFC Placeholder
+          next : ParamStep -> ClosedTerm -> Maybe (List StaticArg) -> Core (Maybe Params)
+          next step v rest = pass v >>= \later => map (before (x, step)) <$> go k later rest
       case slot of
-        SlotRuntime => map (before (x, Pass False rig dom)) <$> go k (subst (Erased fc Placeholder) cod) sas
+        SlotRuntime => next (Pass False rig (force dom)) hole sas
         SlotErased => do
-          Just Universal <- pure (universalArg dom) | Nothing => pure Nothing
+          Just _ <- pure (universalArg (force dom)) | Nothing => pure Nothing
           case sas of
-            -- Keep each open type neutral and distinct while classifying the remaining slots.
-            Nothing => let hole = Ref fc Bound (MN (known Kx) (cast k)) in map (before (x, Const hole)) <$> go k (subst hole cod) Nothing
-            Just (SAStatic v :: rest) => map (before (x, Const v)) <$> go k (subst v cod) (Just rest)
-            Just (SAErased :: rest) => map (before (x, Erase)) <$> go k (subst (Erased fc Placeholder) cod) (Just rest)
+            Nothing => let v = Ref EmptyFC Bound (MN (known Kx) (cast k)) in next (Const v) v Nothing
+            Just (SAStatic v :: rest) => next (Const v) v (Just rest)
+            Just (SAErased :: rest) => next Erase hole (Just rest)
             _ => pure Nothing
         _ => pure Nothing
 
-||| Only quantity-zero slots can be reconstructed from a first-order rule.
-||| Reuses `walkHeadPi` (`FnSig.classifyPiSlot`) as its sole authority.
+||| A reconstructed call takes its arity from the definition.
 export covering
 expandErasedStaticArgs : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                          {auto ls : Ref LSt LowerState} -> Name -> List StaticArg -> Core (Maybe Params)
-expandErasedStaticArgs rawN sas = do
-  fullN <- toFullNames rawN
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
-  let PMDef _ pmArgs _ = gd.definition | _ => pure Nothing
-  walkHeadPi (Just sas) fullN (length pmArgs)
+expandErasedStaticArgs rawN sas = walkHeadPi (Just sas) rawN Nothing
 
-||| Extract and pair erased call arguments via `walkHeadPi` (`FnSig.classifyPiSlot`).
+||| The opened step has already consumed its own key, if it has one.
 covering
 extractErasedArgs : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                     {auto ls : Ref LSt LowerState} ->
                     Maybe (List StaticArg) -> Name -> List (Term vs) -> LocalEnv vs ->
                     Core (Maybe (List ErasedArg))
 extractErasedArgs mSas fullN args lenv = do
-  Just params <- walkHeadPi mSas fullN (length args) | Nothing => pure Nothing
-  go (map (isJust . stepKey . snd) params.steps) args mSas
+  Just params <- walkHeadPi mSas fullN (Just (length args)) | Nothing => pure Nothing
+  go params.steps args
   where
-    go : List Bool -> List (Term vs) -> Maybe (List StaticArg) -> Core (Maybe (List ErasedArg))
-    go [] [] (Just []) = pure (Just [])
-    go [] [] Nothing = pure (Just [])
-    go (True :: fs) (a :: as) (Just (sa :: sas)) = do
-      ct <- normaliseTypeTerm (substStaticEnv lenv a)
-      map (MkErasedArg ct sa ::) <$> go fs as (Just sas)
-    go (True :: fs) (a :: as) Nothing = do
-      ct <- normaliseTypeTerm (substStaticEnv lenv a)
-      map (MkErasedArg ct (SAStatic ct) ::) <$> go fs as Nothing
-    go (False :: fs) (_ :: as) sas = go fs as sas
-    go _ _ _ = pure Nothing
+    go : List (Name, ParamStep) -> List (Term vs) -> Core (Maybe (List ErasedArg))
+    go [] [] = pure (Just [])
+    go ((_, step) :: fs) (a :: as) = case stepKey step of
+      Nothing => go fs as
+      Just sa => do
+        ct <- normaliseHead (substStaticEnv lenv a)
+        map (MkErasedArg ct (maybe (SAStatic ct) (const sa) mSas) ::) <$> go fs as
+    go _ _ = pure Nothing
 
 ||| Structurally authenticate direct homogeneous `Builtin.Equal` or a sole-constructor
 ||| wrapper whose sole constructor binds an erased `Builtin.Equal` with the exact
@@ -798,7 +783,7 @@ authenticateCarrier rName rawRet = case unwindApp rawRet of
   where
     checkWrapperCtor : Name -> ClosedTerm -> Core Bool
     checkWrapperCtor carrierTy ctorTy = do
-      Bind _ _ (Pi _ r0 _ _) (Bind _ _ (Pi _ r1 _ _) (Bind _ _ (Pi _ r2 _ _) (Bind _ _ (Pi _ rEq _ eqDom) ret))) <- normaliseTypeTerm ctorTy
+      Bind _ _ (Pi _ r0 _ _) (Bind _ _ (Pi _ r1 _ _) (Bind _ _ (Pi _ r2 _ _) (Bind _ _ (Pi _ rEq _ eqDom) ret))) <- normaliseHead ctorTy
         | _ => pure False
       if not (isErased r0 && isErased r1 && isErased r2 && isErased rEq) then pure False else
         case (unwindApp eqDom, unwindApp ret) of
@@ -819,7 +804,7 @@ authenticateCarrier rName rawRet = case unwindApp rawRet of
       if fullT == NS builtinNS (knownUN KEqual) then
         case args of
           [tyA, tyB, lhs, rhs] =>
-            pure (if tyA == tyB then Right (tyA, lhs, rhs)
+            pure (if sameIndex Transporting tyA tyB then Right (tyA, lhs, rhs)
                   else reject rName RjInvalidCarrier "heterogeneous Equal endpoints")
           _ => pure (reject rName RjInvalidCarrier "malformed Equal arity")
       else if fullT == NS builtinNS (knownUN KHomoEq) then
@@ -833,17 +818,19 @@ authenticateCarrier rName rawRet = case unwindApp rawRet of
           defs <- get Ctxt
           Just gd <- lookupCtxtExact fullT defs.gamma
             | Nothing => pure (reject rName RjInvalidCarrier "unknown carrier type")
-          let TCon _ _ _ _ _ (Just [onlyCtor]) _ = gd.definition
+          let TCon _ _ _ flags _ (Just [onlyCtor]) _ = gd.definition
             | _ => pure (reject rName RjInvalidCarrier "carrier must be a single-constructor type")
+          False <- pure flags.external | True => pure (reject rName RjInvalidCarrier "external carrier")
           Just cdef <- lookupCtxtExact onlyCtor defs.gamma
             | Nothing => pure (reject rName RjInvalidCarrier "missing carrier constructor")
+          DCon _ 4 _ <- pure cdef.definition | _ => pure (reject rName RjInvalidCarrier "malformed carrier constructor")
           okCtor <- checkWrapperCtor fullT cdef.type
           pure (if okCtor then Right (tyA, lhs, rhs)
                 else reject rName RjInvalidCarrier "carrier constructor does not bind exact homogeneous Equal endpoints")
         _ => pure (reject rName RjInvalidCarrier "unsupported carrier shape")
 
-data BinderDesc : Type where
-  BoundArg : Nat -> RuleBinder q dom -> BinderDesc
+data BinderDesc : Scoped where
+  BoundArg : Nat -> RuleBinder q dom -> BinderDesc vs
 
 ruleBinder : Name -> Nat -> (q : RigCount) -> (dom : Term vs) -> Either RewriteReject (RuleBinder q dom)
 ruleBinder n i q t = case q of
@@ -857,13 +844,18 @@ ruleBinder n i q t = case q of
 covering
 parseTermFO : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
               {auto ls : Ref LSt LowerState} ->
-              Name -> Nat -> Bool -> Term vs -> Core (Either RewriteReject FOPat)
-parseTermFO rName depth _ (Local _ _ idx _) =
-  pure $ maybe (reject rName RjUnsupportedShape "out-of-scope local variable") (Right . PVar) (binderPos depth idx)
+              Name -> Subst BinderDesc vs [] -> Bool -> Term vs -> Core (Either RewriteReject FOPat)
+parseTermFO rn env erased (Local _ _ i p) =
+  let BoundArg k slot = Core.TT.Subst.Var.index env (MkVar p) in
+  pure $ case (erased, slot) of
+    (True, Universal) => Right (PVar k)
+    (True, _) => reject rn (RjTypeSpecialized k) "runtime variable in erased slot"
+    (False, Universal) => reject rn (RjErasedInRuntime k) "erased binder in runtime position"
+    _ => Right (PVar k)
 parseTermFO _ _ False (PrimVal _ c) = pure (Right (PConst c))
-parseTermFO rName depth inErased (As _ _ _ p) = parseTermFO rName depth inErased p
+parseTermFO rName env inErased (As _ _ _ p) = parseTermFO rName env inErased p
 parseTermFO rName _ True _ = pure (reject rName (RjTypeSpecialized 0) "specialized erased argument")
-parseTermFO rName depth False tm = case unwindApp tm of
+parseTermFO rName env False tm = case unwindApp tm of
   (Ref _ (DataCon _ _) cn, args) => toFullNames cn >>= \fullC => splitHead KCon fullC args
   (Ref _ Func fn, args)          => toFullNames fn >>= \fullF => splitHead KFun fullF args
   _ => pure (reject rName RjUnsupportedShape "non-first-order term in rule")
@@ -871,67 +863,31 @@ parseTermFO rName depth False tm = case unwindApp tm of
     splitArgs : List Bool -> List (Term vs) -> Core (Either RewriteReject (List FOPat, List FOPat))
     splitArgs [] [] = pure (Right ([], []))
     splitArgs (isEr :: es) (a :: as) = do
-      Right p <- parseTermFO rName depth isEr a | Left err => pure (Left err)
+      Right p <- parseTermFO rName env isEr a | Left err => pure (Left err)
       Right (erPs, rtPs) <- splitArgs es as | Left err => pure (Left err)
       pure (Right (if isEr then (p :: erPs, rtPs) else (erPs, p :: rtPs)))
     splitArgs _ _ = pure (reject rName RjUnsupportedShape "head application arity mismatch")
 
     splitHead : AppKind -> Name -> List (Term vs) -> Core (Either RewriteReject FOPat)
     splitHead kind fullN args = do
-      Just params <- walkHeadPi Nothing fullN (length args)
+      Just params <- walkHeadPi Nothing fullN (Just (length args))
         | Nothing => pure (reject rName RjUnsupportedShape ("unable to classify first-order slots of " ++ show fullN))
       Right (erPs, rtPs) <- splitArgs (map (isJust . stepKey . snd) params.steps) args | Left err => pure (Left err)
       pure (Right (PApp kind fullN erPs rtPs))
 
 covering
-checkPureHeadClosure : {auto c : Ref Ctxt Defs} -> Name -> List Name -> Core (Either RewriteReject ())
-checkPureHeadClosure rName starts = do
-  map (const ()) <$> bfsCoreComplete step (S (cast {to = Nat} (max 0 !getNextEntry))) rName starts
-  where
-    -- The rule states every head, so the audit of its proof already covers their totality.
-    checkOne : Name -> GlobalDef -> Bool
-    checkOne fullN gd =
-      isNothing (classifyKnownFn fullN) && isNothing (rewriteKind fullN) && case gd.definition of
-        Builtin pfn => primIsPureTotal pfn && isTrustedTotal gd
-        PMDef {}    => True
-        DCon {}     => True
-        TCon {}     => True
-        _           => False
-
-    step : Name -> Core (Either RewriteReject (List Name))
-    step fullN = do
-      defs <- get Ctxt
-      Just gd <- lookupCtxtExact fullN defs.gamma
-        | Nothing => pure (reject rName (RjImpureHead fullN) ("unknown head " ++ show fullN))
-      pure (if checkOne fullN gd then Right (map fst (refersTo gd))
-            else reject rName (RjImpureHead fullN) ("impure or partial head " ++ show fullN))
-
-mutual
-  piRefs : PiInfo (Term vs) -> List Name
-  piRefs (DefImplicit d) = termRefs d
-  piRefs _               = []
-
-  termRefs : Term vs -> List Name
-  termRefs (Ref _ _ n)                  = [n]
-  termRefs (App _ f a)                  = termRefs f ++ termRefs a
-  termRefs (Bind _ _ (Lam _ _ p t) sc)  = piRefs p ++ termRefs t ++ termRefs sc
-  termRefs (Bind _ _ (Pi _ _ p t) sc)   = piRefs p ++ termRefs t ++ termRefs sc
-  termRefs (Bind _ _ (PVar _ _ p t) sc) = piRefs p ++ termRefs t ++ termRefs sc
-  termRefs (Bind _ _ (Let _ _ v t) sc)  = termRefs v ++ termRefs t ++ termRefs sc
-  termRefs (Bind _ _ (PLet _ _ v t) sc) = termRefs v ++ termRefs t ++ termRefs sc
-  termRefs (Bind _ _ (PVTy _ _ t) sc)   = termRefs t ++ termRefs sc
-  termRefs (As _ _ a p)                 = termRefs a ++ termRefs p
-  termRefs (TDelayed _ _ t)             = termRefs t
-  termRefs (TDelay _ _ t a)             = termRefs t ++ termRefs a
-  termRefs (TForce _ _ t)               = termRefs t
-  termRefs (Erased _ (Dotted t))        = termRefs t
-  termRefs _                            = []
-
-defDeps : GlobalDef -> List Name
-defDeps gd = case gd.definition of
-  Builtin _ => []
-  TCon _ _ _ _ _ (Just cs) _ => map fst (refersTo gd) ++ termRefs gd.type ++ cs
-  _ => map fst (refersTo gd) ++ termRefs gd.type
+checkPureHeadClosure : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                       Name -> List Name -> Core (Either RewriteReject ())
+checkPureHeadClosure rName starts = checkClosure rName starts $ \n, gd => do
+  -- The totality audit cannot authorize deletion of a checked transfer.
+  safe <- case gd.definition of
+    Builtin pfn => pure (primIsPureTotal pfn && isTrustedTotal gd)
+    PMDef {} => not <$> checksPayload n gd
+    DCon {} => pure True
+    TCon {} => pure True
+    _ => pure False
+  pure $ if safe && isNothing (classifyKnownFn n) then Right (map fst (refersTo gd))
+         else reject rName (RjImpureHead n) ("impure or partial head " ++ show n)
 
 -- A namespace can only rule a definition out, never grant authority.
 -- Local rules require exact `PhysicalIdrSrc` module identity in `st.userMods`;
@@ -956,12 +912,14 @@ checkLocalRewriteAuthority rName ruleDef lhsHead allHeads = do
           DCon {} => n == NS builtinNS (knownUN KRefl)
           PMDef {} => isAnyEqTyCon n
           _ => False
-      step : Name -> Core (Either RewriteReject (List Name))
-      step n = do
-        Just gd <- lookupCtxtExact n defs.gamma
-          | Nothing => pure (reject rName (RjImpureHead n) ("unknown rewrite dependency " ++ show n))
-        pure $ if allowed n gd then Right (defDeps gd)
-               else reject rName (RjImportedAuthority n) ("imported definition " ++ show n ++ " in rewrite closure")
+      step : Name -> GlobalDef -> Either RewriteReject (List Name)
+      step n gd =
+        if not (allowed n gd) then reject rName (RjImportedAuthority n) ("imported definition " ++ show n ++ " in rewrite closure")
+        else case gd.definition of
+          Builtin _ => Right []
+          def => case signatureRefs gd of
+            Nothing => reject rName RjUntrustedProof ("incomplete signature " ++ show n)
+            Just ts => Right (map fst (refersTo gd) ++ ts ++ case def of TCon _ _ _ _ _ (Just cs) _ => cs; _ => [])
   if not (elem owner st.userMods && local rName ruleDef)
     then pure (reject rName (RjImportedAuthority rName) ("imported or non-local rewrite rule " ++ show rName))
     else do
@@ -970,7 +928,69 @@ checkLocalRewriteAuthority rName ruleDef lhsHead allHeads = do
       if nameNS rName /= nameNS lhsHead || not (local lhsHead lhsDef)
         then pure (reject rName (RjImportedAuthority lhsHead)
                      ("cross-module rewrite rule " ++ show rName ++ " over " ++ show lhsHead))
-        else map (const ()) <$> bfsCoreComplete step (S (cast (max 0 !getNextEntry))) rName (rName :: allHeads)
+        else checkClosure rName (rName :: allHeads) (\n, gd => pure (step n gd))
+
+-- A law's tree chooses where to split, never which inhabitants exist.
+-- Give each binder a distinct neutral. Its position in the case tree is
+-- indexed by that tree's scope, including the fields of earlier splits.
+data LawSlot : Scoped where
+  RigidAt : Int -> Maybe Name -> LawSlot vs
+
+openSlots : (ns : Scope) -> Nat -> Term vs -> Subst LawSlot outer [] ->
+            Maybe (Subst LawSlot (ns ++ outer) [], List ClosedTerm)
+openSlots [] _ _ env = Just (env, [])
+openSlots (_ :: ns) k (Bind fc _ (Pi _ q _ dom) sc) env = do
+  (slots, args) <- openSlots ns (S k) sc env
+  let owner = case getFn dom of
+                Ref _ (TyCon _) n => toMaybe (not (isErased q)) n
+                _ => Nothing
+  pure (RigidAt (cast k) owner :: slots, Ref fc Bound (MN (known Kx) (cast k)) :: args)
+openSlots _ _ _ _ = Nothing
+
+-- Compare the programs, never the value of a proof. A claimed impossible
+-- branch cannot close an equation. Even a default must cover every member
+-- of the declared family that reaches it.
+covering
+agreeOn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+          {0 t : Scoped} -> Subst LawSlot vs [] -> Nat -> ClosedTerm -> ClosedTerm ->
+          CaseTree' t vs -> Core Bool
+agreeOn env k lhs rhs tree = do
+  defs <- get Ctxt
+  let read : ClosedTerm -> Core ClosedTerm
+      read tm = normaliseOpts ({ running := RunsSharedPrimitives } indexOpts) defs Env.empty tm >>= toFullNames
+  False <- pure (sameIndex Transporting !(read lhs) !(read rhs)) | True => pure True
+  Case i p _ alts <- pure tree | _ => pure False
+  let RigidAt slot (Just family) = Core.TT.Subst.Var.index env (MkVar p) | _ => pure False
+  Just (TCon _ _ _ flags _ (Just cs) _) <- lookupDefExact family defs.gamma | _ => pure False
+  False <- pure (flags.external || isNil cs) | True => pure False
+  names <- traverse toFullNames cs
+  cover slot family (NameMap.fromList (map (\n => (n, ())) names)) alts
+ where
+  branch : Int -> ConstructorDecl -> List ClosedTerm -> Subst LawSlot ws [] -> CaseTree' t ws -> Core Bool
+  branch slot decl fields inner sc =
+    let con = foldl (App EmptyFC) (Ref EmptyFC (DataCon decl.ctorTag decl.ctorArity) decl.fullCtor) fields
+        atSlot = mapBoundRefs (\fc, nm, j => if slot == j then con else Ref fc Bound (MN nm j))
+    in agreeOn inner (k + decl.ctorArity) (atSlot lhs) (atSlot rhs) sc
+
+  cover : Int -> Name -> NameMap () -> List (CaseAlt' t vs) -> Core Bool
+  cover _ _ left [] = pure (NameMap.null left)
+  cover slot family left (ConCase n tag args sc :: rest) = do
+    Just decl <- constructorDecl n | Nothing => pure False
+    Just () <- pure (NameMap.lookup decl.fullCtor left) | Nothing => pure False
+    True <- pure (decl.resultFamily == Just family && tag == decl.ctorTag && length args == decl.ctorArity)
+      | False => pure False
+    Just (inner, fields) <- pure (openSlots args k decl.telescope env) | Nothing => pure False
+    True <- branch slot decl fields inner sc | False => pure False
+    cover slot family (NameMap.delete decl.fullCtor left) rest
+  cover slot family left [DefaultCase sc] = allM one (NameMap.keys left)
+    where
+      one : Name -> Core Bool
+      one n = do
+        Just d <- constructorDecl n | Nothing => pure False
+        True <- pure (d.resultFamily == Just family) | False => pure False
+        Just (_, fields) <- pure (openSlots (replicate d.ctorArity n) k d.telescope env) | Nothing => pure False
+        branch slot d fields env sc
+  cover _ _ _ _ = pure False
 
 covering
 parseCandidateRule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -981,7 +1001,7 @@ parseCandidateRule rawN = do
   defs <- get Ctxt
   Just gd <- lookupCtxtExact fullN defs.gamma
     | Nothing => pure (reject fullN RjUnknownDecl "unknown rewrite declaration")
-  let PMDef {} = gd.definition
+  let PMDef _ names body = gd.definition
     | _ => pure (reject fullN RjUntrustedProof "rewrite rule must be a total function definition")
   True <- isProofTermTrusted (Ref gd.location Func fullN)
     | False => pure (reject fullN RjUntrustedProof "untrusted proof closure")
@@ -990,49 +1010,38 @@ parseCandidateRule rawN = do
     (Bind _ _ (Pi {}) _, _) => pure ty0
     (_, Ref _ (TyCon _) _)  => pure ty0
     _                       => unfoldPiSpine Env.empty gd.type >>= toFullNames
-  peel fullN gd 0 [] ty
+  Just (slots, _) <- pure (openSlots names 0 ty []) | _ => pure (reject fullN RjUnsupportedShape "rule telescope mismatch")
+  let row = replace {p = \xs => Subst LawSlot xs []} (appendNilRightNeutral names) slots
+  peel fullN gd body row 0 [] [] ty
   where
-    collectErasedPats : FOPat -> List FOPat
-    collectErasedPats (PApp _ _ es rs) = es ++ concatMap collectErasedPats rs
-    collectErasedPats _ = []
+    checkBinders : Name -> IntMap Nat -> IntMap Nat -> Subst BinderDesc vs [] -> Either RewriteReject (List Nat)
+    checkBinders _ _ _ [] = Right []
+    checkBinders rn lhs rhs (BoundArg i arg :: ds) = do
+      dropped <- checkBinders rn lhs rhs ds
+      let count : IntMap Nat -> Nat
+          count m = fromMaybe 0 (IntMap.lookup (cast i) m)
+      case (arg, count lhs, count rhs) of
+        (Universal, 0, _) => reject rn (RjAbsentPremise i) "absent erased premise"
+        (Universal, _, _) => Right dropped
+        (_, 0, _) => reject rn (RjAbsentPremise i) "absent runtime binder"
+        (_, 1, 1) => Right dropped
+        (OnceArg, 1, n) => reject rn (RjLinearViolation i n) "quantity-1 binder not used exactly once in RHS"
+        (_, 1, 0) => Right (i :: dropped)
+        (_, 1, n) => reject rn (RjNonAffineRHS i n) "runtime binder duplicated in RHS"
+        _ => reject rn (RjNonLinearLHS i) "non-linear LHS binder"
 
-    checkErasedArgShape : Name -> List FOPat -> List BinderDesc -> Either RewriteReject (List Nat)
-    checkErasedArgShape _ [] _ = Right []
-    checkErasedArgShape rn (PVar i :: rest) descs = case find (\(BoundArg k _) => k == i) descs of
-      Just (BoundArg _ Universal) => (i ::) <$> checkErasedArgShape rn rest descs
-      Just _ => reject rn (RjTypeSpecialized i) "runtime variable in erased slot"
-      Nothing => reject rn (RjAbsentPremise i) "unbound erased variable"
-    checkErasedArgShape rn (_ :: _) _ = reject rn (RjTypeSpecialized 0) "type-specialized erased argument"
-
-    checkBinders : Name -> List BinderDesc -> List Nat -> FOPat -> FOPat -> Either RewriteReject (List Nat)
-    checkBinders _ [] _ _ _ = Right []
-    checkBinders rn (BoundArg i Universal :: ds) es lhs rhs =
-      if not (elem i es) then reject rn (RjAbsentPremise i) "absent erased premise"
-      else if patCountVar i rhs > 0 then reject rn (RjErasedInRuntime i) "erased binder in runtime RHS"
-      else checkBinders rn ds es lhs rhs
-    checkBinders rn (BoundArg i arg :: ds) es lhs rhs = case patCountVar i lhs of
-      0 => reject rn (RjAbsentPremise i) "absent runtime binder"
-      1 => case (arg, patCountVar i rhs) of
-        (_, 1) => checkBinders rn ds es lhs rhs
-        (OnceArg, n) => reject rn (RjLinearViolation i n) "quantity-1 binder not used exactly once in RHS"
-        (_, 0) => (i ::) <$> checkBinders rn ds es lhs rhs
-        (_, n) => reject rn (RjNonAffineRHS i n) "runtime binder duplicated in RHS"
-      _ => reject rn (RjNonLinearLHS i) "non-linear LHS binder"
-
-    peel : {0 vs : Scope} -> Name -> GlobalDef -> Nat -> List BinderDesc -> Term vs -> Core (Either RewriteReject AdmittedRule)
-    peel rn rDef k acc (Bind _ _ (Pi _ rig _ dom) sc) = do
+    peel : {0 vs, ns : Scope} -> Name -> GlobalDef -> Body ns -> Subst LawSlot ns [] ->
+           Nat -> SubstEnv vs [] -> Subst BinderDesc vs [] -> Term vs -> Core (Either RewriteReject AdmittedRule)
+    peel rn rDef body row k sub acc (Bind fc _ (Pi _ rig _ dom) sc) = do
       Right arg <- pure (ruleBinder rn k rig dom) | Left err => pure (Left err)
-      peel rn rDef (S k) (BoundArg k arg :: acc) sc
-    peel rn rDef k acc retTy = do
-      let descs = reverse acc
+      peel rn rDef body row (S k) (Ref fc Bound (MN (known Kx) (cast k)) :: sub) (BoundArg k arg :: acc) sc
+    peel rn rDef body row k sub acc retTy = do
       Right (_, lhsTm, rhsTm) <- authenticateCarrier rn retTy | Left err => pure (Left err)
-      Right lhsPat <- parseTermFO rn k False lhsTm | Left err => pure (Left err)
-      Right rhsPat <- parseTermFO rn k False rhsTm | Left err => pure (Left err)
+      Right lhsPat <- parseTermFO rn acc False lhsTm | Left err => pure (Left err)
+      Right rhsPat <- parseTermFO rn acc False rhsTm | Left err => pure (Left err)
       let PApp KFun lhsHead lhsEr lhsRt = lhsPat
         | _ => pure (reject rn RjUnsupportedShape "LHS root must be a function application")
-      Right lhsErVars <- pure (checkErasedArgShape rn (collectErasedPats lhsPat) descs)
-        | Left err => pure (Left err)
-      Right dropped <- pure (checkBinders rn descs lhsErVars lhsPat rhsPat)
+      Right dropped <- pure (checkBinders rn (usesIn lhsPat) (usesIn rhsPat) acc)
         | Left err => pure (Left err)
       let lw = patWeight lhsPat
           rw = patWeight rhsPat
@@ -1044,7 +1053,9 @@ parseCandidateRule rawN = do
             | Left err => pure (Left err)
           Right () <- checkPureHeadClosure rn heads
             | Left err => pure (Left err)
-          pure (Right (MkAdmittedRule rn lhsHead lhsEr lhsRt rhsPat k dropped lw rw))
+          True <- walkTree body (\_, tree => agreeOn row k (instantiateAll sub lhsTm) (instantiateAll sub rhsTm) tree)
+            | False => pure (reject rn RjUntrustedProof "rewrite endpoints do not agree under exhaustive constructor reduction")
+          pure (Right (MkAdmittedRule rn lhsHead lhsEr lhsRt rhsPat k dropped lw))
 
 canonicalSortRules : List AdmittedRule -> List AdmittedRule
 canonicalSortRules = sortBy (comparing (\r => (r.lhsHead, length r.lhsRt, r.ruleName)))
@@ -1052,58 +1063,43 @@ canonicalSortRules = sortBy (comparing (\r => (r.lhsHead, length r.lhsRt, r.rule
 indexRulesByHead : List AdmittedRule -> NameMap (List AdmittedRule)
 indexRulesByHead = foldr (\r, m => NameMap.insert r.lhsHead (r :: fromMaybe [] (NameMap.lookup r.lhsHead m)) m) NameMap.empty
 
+collectRules : (a -> Core (Either RewriteReject b)) -> List a -> Core (Either RewriteReject (List b))
+collectRules f = go []
+  where
+    go : List b -> List a -> Core (Either RewriteReject (List b))
+    go acc [] = pure (Right (reverse acc))
+    go acc (x :: xs) = do
+      Right y <- f x | Left err => pure (Left err)
+      go (y :: acc) xs
+
 ||| Full admission of a rule set directly from live `Core.Context.Defs`.
 export covering
 admitRuleSet : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                {auto ls : Ref LSt LowerState} ->
                List Name -> Core (Either RewriteReject CheckedRuleSet)
 admitRuleSet rawNames = do
-  Right parsed <- parseAll rawNames | Left err => pure (Left err)
+  Right parsed <- collectRules parseCandidateRule rawNames | Left err => pure (Left err)
   let sorted = canonicalSortRules parsed
       precEdges = map (\r => (r.lhsHead, filter (/= r.lhsHead) (patFnHeads r.rhs))) sorted
   Right precReach <- pure (buildAcyclicReach precEdges) | Left err => pure (Left err)
-  Right () <- pure (checkAllLPO (precFromReach precReach) sorted) | Left err => pure (Left err)
-  Right () <- checkDefsReentry sorted | Left err => pure (Left err)
+  let Nothing = find (\r => not (lpoGT (precFromReach precReach) (ruleLhsPat r) r.rhs)) sorted
+    | Just r => pure (reject r.ruleName RjNonDecreasing "rule does not strictly decrease under LPO")
+  let byHead = indexRulesByHead sorted
+  Right () <- checkDefsReentry byHead sorted | Left err => pure (Left err)
   Right () <- pure (checkPatternOverlaps unifyBudgetFor normBudgetFor (map toPatternRule sorted))
     | Left err => pure (Left err)
   let maxW = foldl (\a, r => max a r.lhsWeight) 0 sorted
-  pure (Right (MkCheckedRuleSet sorted (indexRulesByHead sorted) precReach maxW))
+  pure (Right (MkCheckedRuleSet sorted byHead (S (length sorted + maxW))))
   where
-    parseAll : List Name -> Core (Either RewriteReject (List AdmittedRule))
-    parseAll [] = pure (Right [])
-    parseAll (n :: ns) = do
-      Right r <- parseCandidateRule n | Left err => pure (Left err)
-      Right rs <- parseAll ns | Left err => pure (Left err)
-      pure (Right (r :: rs))
-
-    checkAllLPO : (Name -> Name -> Bool) -> List AdmittedRule -> Either RewriteReject ()
-    checkAllLPO _ [] = Right ()
-    checkAllLPO precGT (r :: rs) =
-      if lpoGT precGT (ruleLhsPat r) r.rhs then checkAllLPO precGT rs
-      else reject r.ruleName RjNonDecreasing "rule does not strictly decrease under LPO"
-
-    checkDefsReentry : List AdmittedRule -> Core (Either RewriteReject ())
-    checkDefsReentry rs = do
-      defs <- get Ctxt
-      let lhsHs = map (.lhsHead) rs
-          budget = S (cast {to = Nat} (max 0 !getNextEntry))
-      go defs budget lhsHs rs
-      where
-        stepRule : Defs -> Name -> List Name -> Name -> Core (Either RewriteReject (List Name))
-        stepRule defs rName lhsHs fullN =
-          if elem fullN lhsHs
-            then pure (reject rName (RjReentryCycle fullN) ("re-entry cycle to " ++ show fullN))
-            else case !(lookupCtxtExact fullN defs.gamma) of
-              Just gd => pure (Right (map fst (refersTo gd)))
-              Nothing => pure (Right [])
-
-        go : Defs -> Nat -> List Name -> List AdmittedRule -> Core (Either RewriteReject ())
-        go _ _ _ [] = pure (Right ())
-        go defs budget lhsHs (r :: rest) = do
-          let starts = filter (/= r.lhsHead) (patFnHeads r.rhs)
-          Right _ <- bfsCoreComplete (stepRule defs r.ruleName lhsHs) budget r.ruleName starts
-            | Left err => pure (Left err)
-          go defs budget lhsHs rest
+    checkDefsReentry : NameMap (List AdmittedRule) -> List AdmittedRule -> Core (Either RewriteReject ())
+    checkDefsReentry _ [] = pure (Right ())
+    checkDefsReentry heads (r :: rest) = do
+      let step = \n, gd => case NameMap.lookup n heads of
+                   Just _ => reject r.ruleName (RjReentryCycle n) ("re-entry cycle to " ++ show n)
+                   Nothing => Right (map fst (refersTo gd))
+      Right () <- checkClosure r.ruleName (filter (/= r.lhsHead) (patFnHeads r.rhs)) (\n, gd => pure (step n gd))
+        | Left err => pure (Left err)
+      checkDefsReentry heads rest
 
 ------------------------------------------------------------------------
 -- 6. Single Application Kernel (Match, Orient, Instantiate, Normalize, Validate)
@@ -1117,9 +1113,14 @@ record MatchEnv where
 matchErasedArg : FOPat -> ErasedArg -> MatchEnv -> Maybe MatchEnv
 matchErasedArg (PVar v) ea env = case lookup v env.erasedSub of
   Just prev =>
-    if termKey prev.erTerm == termKey ea.erTerm && operand prev.erStat == operand ea.erStat
+    if sameIndex Transporting prev.erTerm ea.erTerm && sameOperand prev.erStat ea.erStat
       then Just env else Nothing
   Nothing => Just ({ erasedSub $= ((v, ea) ::) } env)
+  where
+    sameOperand : StaticArg -> StaticArg -> Bool
+    sameOperand SAErased SAErased = True
+    sameOperand (SAStatic x) (SAStatic y) = sameIndex Transporting x y
+    sameOperand _ _ = False
 matchErasedArg _ _ _ = Nothing
 
 matchErasedList : List FOPat -> List ErasedArg -> MatchEnv -> Maybe MatchEnv
@@ -1128,42 +1129,40 @@ matchErasedList (p :: ps) (ea :: eas) env = matchErasedArg p ea env >>= matchEra
 matchErasedList _ _ _ = Nothing
 
 mutual
-  matchActivePat : IntMap SumInfo -> FnBuilder -> ActiveValues -> FOPat -> UOpId -> MatchEnv -> Maybe MatchEnv
-  matchActivePat sums b _ (PVar v) uid env = do
+  matchActivePat : (Ty -> Bool) -> FnBuilder -> ActiveValues -> FOPat -> UOpId -> MatchEnv -> Maybe MatchEnv
+  matchActivePat admit b _ (PVar v) uid env = do
     ty <- tyOfNode b uid
-    guard (isFirstOrderUOpTy sums ty)
+    guard (admit ty)
     case lookup v env.rtSub of
       Just (prevU, prevTy) => if prevU == uid && prevTy == ty then Just env else Nothing
       Nothing              => Just ({ rtSub $= ((v, (uid, ty)) ::) } env)
-  matchActivePat sums _ act (PConst c) uid env = do
+  matchActivePat admit _ act (PConst c) uid env = do
     APConst c2 ty <- SortedMap.lookup uid act.producers | _ => Nothing
-    guard (c == c2 && isFirstOrderUOpTy sums ty)
+    guard (c == c2 && admit ty)
     Just env
-  matchActivePat sums b act (PApp k nm es rs) uid env = do
+  matchActivePat admit b act (PApp k nm es rs) uid env = do
     APApp k2 nm2 erArgs rUids ty <- SortedMap.lookup uid act.producers | _ => Nothing
-    guard (k == k2 && nm == nm2 && isFirstOrderUOpTy sums ty)
-    matchErasedList es erArgs env >>= matchActiveList sums b act rs rUids
+    guard (k == k2 && nm == nm2 && admit ty)
+    matchErasedList es erArgs env >>= matchActiveList admit b act rs rUids
 
-  matchActiveList : IntMap SumInfo -> FnBuilder -> ActiveValues -> List FOPat -> List UOpId -> MatchEnv -> Maybe MatchEnv
+  matchActiveList : (Ty -> Bool) -> FnBuilder -> ActiveValues -> List FOPat -> List UOpId -> MatchEnv -> Maybe MatchEnv
   matchActiveList _ _ _ [] [] env = Just env
-  matchActiveList sums b act (p :: ps) (u :: us) env =
-    matchActivePat sums b act p u env >>= matchActiveList sums b act ps us
+  matchActiveList admit b act (p :: ps) (u :: us) env =
+    matchActivePat admit b act p u env >>= matchActiveList admit b act ps us
   matchActiveList _ _ _ _ _ _ = Nothing
 
 wrapOut : (pos : CallPos) -> (UOpId, FnBuilder) -> RewriteOut pos
 wrapOut ExprPos r      = r
 wrapOut TailPos (u, b) = (YieldValue u, b)
 
-validateOut : (pos : CallPos) -> IntMap SumInfo -> Ty -> RewriteOut pos -> Bool
-validateOut ExprPos sums expTy (u, b) =
-  tyOfNode b u == Just expTy && isFirstOrderUOpTy sums expTy
-validateOut TailPos sums expTy (YieldValue u, b) =
-  tyOfNode b u == Just expTy && isFirstOrderUOpTy sums expTy
-validateOut TailPos sums expTy (TailTo fnInfo uids, b) =
-  fnInfo.retTy == expTy && isFirstOrderUOpTy sums expTy
+validateOut : (pos : CallPos) -> Ty -> RewriteOut pos -> Bool
+validateOut ExprPos expTy (u, b) = tyOfNode b u == Just expTy
+validateOut TailPos expTy (YieldValue u, b) = tyOfNode b u == Just expTy
+validateOut TailPos expTy (TailTo fnInfo uids, b) =
+  fnInfo.retTy == expTy
     && all (\(_, m) => m == Owned) fnInfo.paramTys
     && traverse (tyOfNode b) uids == Just (map fst fnInfo.paramTys)
-validateOut TailPos _ _ _ = False
+validateOut TailPos _ _ = False
 
 bumpStats : (pos : CallPos) -> Bool -> Nat -> RewriteStats -> RewriteStats
 bumpStats pos reset steps st =
@@ -1176,70 +1175,65 @@ bumpStats pos reset steps st =
   } st
 
 ||| Single application kernel for both `ExprPos` and `TailPos`.
-||| Owns dominance/boundary sync, exact-`Name` rule lookup, well-founded LPO
-||| orientation check, first-order matching, unified RHS instantiation with
-||| bounded confluent normalization, and result/credit validation.
+||| The sealed set already establishes orientation. Dominance, first-order
+||| matching, RHS instantiation and credit checks depend on this call site.
 export covering
 applyRewriteKernel : (pos : CallPos) -> CheckedRuleSet -> RewriteHooks ->
                      ActiveValues -> RewriteSite -> FnBuilder -> RewriteStats ->
                      LowerM (RewriteStats, Maybe (RewriteOut pos, ActiveValues))
 applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
   let (reset, act0) = syncActive False b0 rawAct
-  if isNil rs.allRules || isJust (rewriteKind site.callee) || not (all (isJust . tyOfNode b0) site.rtUids)
+  if isNil rs.allRules || requiresPassage site.callee || not (all (isJust . tyOfNode b0) site.rtUids)
     then ok (bumpStats pos reset 0 stats0, Nothing)
     else do
       st <- get LSt
-      if not (isFirstOrderUOpTy st.sumInfos site.expectedTy)
+      let admit = isFirstOrderUOpTy {nextId = Just st.nextSum} st.sumInfos
+      if not (admit site.expectedTy)
         then ok (bumpStats pos reset 0 stats0, Nothing)
-        else let fuel = S (length rs.allRules + rs.maxRuleWeight) in
-          bindL (stepSite pos fuel st.sumInfos site act0 b0) $ \case
+        else bindL (stepSite pos rs.rewriteBudget admit site act0 b0) $ \case
             Nothing => ok (bumpStats pos reset 0 stats0, Nothing)
             Just (out, act1, steps) =>
-              if validateOut pos st.sumInfos site.expectedTy out
+              if validateOut pos site.expectedTy out
                 then ok (bumpStats pos reset steps stats0, Just (out, act1))
                 else ok (bumpStats pos reset 0 stats0, Nothing)
   where
-    precGT : Name -> Name -> Bool
-    precGT = precFromReach rs.precReach
-
     lookupErased : List (Nat, ErasedArg) -> FOPat -> Maybe ErasedArg
     lookupErased sub (PVar v) = lookup v sub
     lookupErased _ _ = Nothing
 
     mutual
-      stepSite : (p : CallPos) -> Nat -> IntMap SumInfo -> RewriteSite -> ActiveValues -> FnBuilder ->
+      stepSite : (p : CallPos) -> Nat -> (Ty -> Bool) -> RewriteSite -> ActiveValues -> FnBuilder ->
                  Core (Either FrontErr (Maybe (RewriteOut p, ActiveValues, Nat)))
       stepSite _ Z _ _ _ _ = ok Nothing
-      stepSite p (S rem) sums curSite act b =
-        tryRules p rem sums curSite act b (fromMaybe [] (NameMap.lookup curSite.callee rs.byHead))
+      stepSite p (S rem) admit curSite act b =
+        tryRules p rem admit curSite act b (fromMaybe [] (NameMap.lookup curSite.callee rs.byHead))
 
-      tryRules : (p : CallPos) -> Nat -> IntMap SumInfo -> RewriteSite -> ActiveValues -> FnBuilder ->
+      tryRules : (p : CallPos) -> Nat -> (Ty -> Bool) -> RewriteSite -> ActiveValues -> FnBuilder ->
                  List AdmittedRule -> Core (Either FrontErr (Maybe (RewriteOut p, ActiveValues, Nat)))
       tryRules _ _ _ _ _ _ [] = ok Nothing
-      tryRules p rem sums curSite act b (r :: rest) =
-        if not (lpoGT precGT (ruleLhsPat r) r.rhs) then tryRules p rem sums curSite act b rest
-        else case matchErasedList r.lhsErased curSite.erasedArgs (MkMatchEnv [] []) >>= \e1 =>
-                  matchActiveList sums b act r.lhsRt curSite.rtUids e1 of
-          Nothing => tryRules p rem sums curSite act b rest
+      tryRules p rem admit curSite act b (r :: rest) =
+        case matchErasedList r.lhsErased curSite.erasedArgs (MkMatchEnv [] []) >>= \e1 =>
+                  matchActiveList admit b act r.lhsRt curSite.rtUids e1 of
+          Nothing => tryRules p rem admit curSite act b rest
           Just env =>
-            bindL (emitRHS p rem sums curSite.siteFc env.erasedSub env.rtSub curSite.expectedTy r.rhs b act) $ \case
+            bindL (emitRHS p rem admit curSite.siteFc env.erasedSub env.rtSub curSite.expectedTy r.rhs b act) $ \case
               Just (out, act1, subSteps) => ok (Just (out, act1, S subSteps))
-              Nothing => tryRules p rem sums curSite act b rest
+              Nothing => tryRules p rem admit curSite act b rest
 
-      emitArgs : Nat -> IntMap SumInfo -> FC -> List (Nat, ErasedArg) -> List (Nat, (UOpId, Ty)) ->
+      emitArgs : Nat -> (Ty -> Bool) -> FC -> List (Nat, ErasedArg) -> List (Nat, (UOpId, Ty)) ->
                  List FOPat -> List Ty -> FnBuilder -> ActiveValues ->
                  Core (Either FrontErr (Maybe (List UOpId, FnBuilder, ActiveValues, Nat)))
       emitArgs _ _ _ _ _ [] [] b act = ok (Just ([], b, act, 0))
-      emitArgs rem sums fc erSub rtSub (p :: ps) (t :: ts) b act =
-        bindL (emitRHS ExprPos rem sums fc erSub rtSub t p b act) $ \case
+      emitArgs rem admit fc erSub rtSub (p :: ps) (t :: ts) b act =
+        bindL (emitRHS ExprPos rem admit fc erSub rtSub t p b act) $ \case
           Nothing => ok Nothing
           Just ((u, b1), act1, s1) =>
-            bindL (emitArgs rem sums fc erSub rtSub ps ts b1 act1) $ \case
+            bindL (emitArgs rem admit fc erSub rtSub ps ts b1 act1) $ \case
               Nothing => ok Nothing
               Just (us, b2, act2, s2) => ok (Just (u :: us, b2, act2, s1 + s2))
       emitArgs _ _ _ _ _ _ _ _ _ = ok Nothing
 
-      emitRHS : (p : CallPos) -> Nat -> IntMap SumInfo -> FC -> List (Nat, ErasedArg) -> List (Nat, (UOpId, Ty)) ->
+      emitRHS : (p : CallPos) -> Nat -> (Ty -> Bool) -> FC -> List (Nat, ErasedArg) -> List (Nat, (UOpId, Ty)) ->
                 Ty -> FOPat -> FnBuilder -> ActiveValues ->
                 Core (Either FrontErr (Maybe (RewriteOut p, ActiveValues, Nat)))
       emitRHS p _ _ _ _ rtSub wantTy (PVar v) b act = case lookup v rtSub of
@@ -1255,19 +1249,19 @@ applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
             in ok (Just (wrapOut p (u, b1), recordConstVal b1 u c wantTy act, 0))
           else ok Nothing
         Nothing => ok Nothing
-      emitRHS p rem sums fc erSub rtSub wantTy (PApp KCon cn es rsArgs) b act =
+      emitRHS p rem admit fc erSub rtSub wantTy (PApp KCon cn es rsArgs) b act =
         case traverse (lookupErased erSub) es of
           Nothing => ok Nothing
           Just pairs =>
             bindL (hooks.resolveCtor fc cn wantTy) $ \case
               Nothing => ok Nothing
               Just ci =>
-                bindL (emitArgs rem sums fc erSub rtSub rsArgs ci.fieldTys b act) $ \case
+                bindL (emitArgs rem admit fc erSub rtSub rsArgs ci.fieldTys b act) $ \case
                   Nothing => ok Nothing
                   Just (fUids, b1, act1, sArg) =>
                     bindL (pure (emitCon (fcToLoc fc) ci fUids b1)) $ \(u, b2) =>
                       ok (Just (wrapOut p (u, b2), recordPureCon b2 u cn pairs fUids wantTy act1, sArg))
-      emitRHS p rem sums fc erSub rtSub wantTy (PApp KFun fn es rsArgs) b act =
+      emitRHS p rem admit fc erSub rtSub wantTy (PApp KFun fn es rsArgs) b act =
         case traverse (lookupErased erSub) es of
           Nothing => ok Nothing
           Just pairs =>
@@ -1276,11 +1270,11 @@ applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
               Just fnInfo =>
                 if fnInfo.retTy /= wantTy || not (all (\(_, m) => m == Owned) fnInfo.paramTys)
                   then ok Nothing
-                  else bindL (emitArgs rem sums fc erSub rtSub rsArgs (map fst fnInfo.paramTys) b act) $ \case
+                  else bindL (emitArgs rem admit fc erSub rtSub rsArgs (map fst fnInfo.paramTys) b act) $ \case
                     Nothing => ok Nothing
                     Just (aUids, b1, act1, sArg) =>
                       let nextSite = MkRewriteSite fc fn pairs aUids wantTy in
-                      bindL (stepSite p rem sums nextSite act1 b1) $ \case
+                      bindL (stepSite p rem admit nextSite act1 b1) $ \case
                         Just (out, act2, sNorm) => ok (Just (out, act2, sArg + sNorm))
                         Nothing => case p of
                           TailPos => ok (Just ((TailTo fnInfo aUids, b1), act1, sArg))
@@ -1322,7 +1316,7 @@ resolveAndAdmitRules : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo}
                        {auto ls : Ref LSt LowerState} ->
                        List String -> Core (Either RewriteReject CheckedRuleSet)
 resolveAndAdmitRules rawSpecs = do
-  Right nms <- resolveAll rawSpecs | Left err => pure (Left err)
+  Right nms <- collectRules resolveOne rawSpecs | Left err => pure (Left err)
   admitRuleSet nms
   where
     resolveOne : String -> Core (Either RewriteReject Name)
@@ -1340,13 +1334,6 @@ resolveAndAdmitRules rawSpecs = do
         [] => pure (reject cand RjUnknownDecl ("unknown --rewrite-rule declaration: " ++ raw))
         _ => pure (reject cand RjUnknownDecl ("ambiguous --rewrite-rule declaration: " ++ raw))
 
-    resolveAll : List String -> Core (Either RewriteReject (List Name))
-    resolveAll [] = pure (Right [])
-    resolveAll (s :: ss) = do
-      Right n <- resolveOne s | Left err => pure (Left err)
-      Right ns <- resolveAll ss | Left err => pure (Left err)
-      pure (Right (n :: ns))
-
 export covering
 runSessionRewrite : (pos : CallPos) -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                     {auto ls : Ref LSt LowerState} -> Ref RW RewriteSession -> RewriteHooks ->
@@ -1355,7 +1342,9 @@ runSessionRewrite : (pos : CallPos) -> {auto c : Ref Ctxt Defs} -> {auto s : Ref
 runSessionRewrite pos rw hooks fc fullN callArgs sArgs lenv rtUids expTy b0 = do
   sess <- get RW @{rw}
   if isNil sess.rwRules.allRules then ok Nothing else do
-    Just erArgs <- extractErasedArgs (Just sArgs) fullN callArgs lenv
+    Just erArgs <- case NameMap.lookup fullN sess.rwRules.byHead of
+                     Nothing => pure Nothing
+                     Just _ => extractErasedArgs (Just sArgs) fullN callArgs lenv
       | Nothing => let (reset, act0) = syncActive False b0 sess.rwActive
                        st1 = if reset then { rwBoundaryResets $= S } sess.rwStats else sess.rwStats
                    in put RW @{rw} ({ rwActive := stampScope b0 act0, rwStats := st1 } sess) >> ok Nothing

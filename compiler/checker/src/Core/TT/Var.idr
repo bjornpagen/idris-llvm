@@ -241,20 +241,30 @@ export
 embedNVar : NVar name ns -> NVar name (ns ++ outer)
 embedNVar (MkNVar p) = MkNVar (embedIsVar p)
 
--- A variable of `local` kept, or one past it moved past `ns` too: its
--- index stated outright, so that a proof reads it off, the scopes' order
--- changed only in the erased proof.
-insertedAt : {0 local, ns, outer : Scope} -> SizeOf local -> SizeOf ns ->
-             Either (NVar name local) (NVar name outer) ->
-             NVar name (local ++ (ns ++ outer))
-insertedAt p q (Left v) = embedNVar v
-insertedAt p q (Right (MkNVar {nvarIdx} v))
-    = MkNVar {nvarIdx = plus (size (p + q)) nvarIdx}
-             (rewrite appendAssociative local ns outer in weakenIsVar (p + q) v)
+-- Keep absolute positions. Only the erased proof needs to walk past
+-- the local binders. Weakening an entire spine needs no index comparison.
+public export
+shiftIndex : (cut, width, i : Nat) -> Nat
+shiftIndex Z width i = width + i
+shiftIndex (S k) width i = if i < S k then i else width + i
+
+0 pastCut : (p : SizeOf local) -> (q : SizeOf ns) -> So (not (idx < size p)) ->
+            IsVar nm idx (local ++ outer) -> IsVar nm (size q + idx) (local ++ (ns ++ outer))
+pastCut (MkSizeOf Z Z) q _ v = weakenIsVar q v
+pastCut (MkSizeOf (S k) (S l)) q so (Later {i} v)
+    = rewrite sym (plusSuccRightSucc (size q) i) in Later (pastCut (MkSizeOf k l) q so v)
+
+export
+0 insertIsVar : (p : SizeOf local) -> (q : SizeOf ns) -> IsVar nm idx (local ++ outer) ->
+                IsVar nm (shiftIndex (size p) (size q) idx) (local ++ (ns ++ outer))
+insertIsVar (MkSizeOf Z Z) q v = weakenIsVar q v
+insertIsVar (MkSizeOf (S k) l) q v with (idx < S k) proof below
+  _ | True = embedIsVar (locateIsVarLT (MkSizeOf (S k) l) (rewrite below in Oh) v)
+  _ | False = pastCut (MkSizeOf (S k) l) q (rewrite below in Oh) v
 
 export
 insertNVarNames : GenWeakenable (NVar name)
-insertNVarNames p q v = insertedAt p q (locateNVar p v)
+insertNVarNames p q (MkNVar v) = MkNVar (insertIsVar p q v)
 
 insertVarNames : GenWeakenable Var
 insertVarNames p q v = forgetName $ insertNVarNames p q (recoverName v)
@@ -493,38 +503,6 @@ forgetLocated (NPast {w = MkNVar q} same) = LocatedPast same
 export
 0 locateVarLocated : (s : SizeOf local) -> (v : Var (local ++ outer)) -> VarLocated {outer} s v (locateVar {outer} s v)
 locateVarLocated s (MkVar p) = forgetLocated (locateNVarLocated s (MkNVar p))
-
-||| b + (a + c) is a + (b + c).
-export
-0 swapPlus : (a, b, c : Nat) -> b + (a + c) = a + (b + c)
-swapPlus a Z c = Refl
-swapPlus a (S b) c = trans (cong S (swapPlus a b c)) (plusSuccRightSucc a (b + c))
-
--- The scopes are stated here and below: this module sizes lists and
--- snoc-lists both, and a scope that appears only under `SizeOf` leaves
--- nothing else to say which `size` is meant.
-0 insertedAtIdx : {0 local, ns, outer : Scope} ->
-                  (p : SizeOf local) -> (q : SizeOf ns) -> (v : NVar name (local ++ outer)) ->
-                  (e : Either (NVar name local) (NVar name outer)) -> NLocated {outer} p v e ->
-                  Either (LT (nvarIdx v) (size p), nvarIdx (insertedAt {outer} p q e) = nvarIdx v)
-                         (LTE (size p) (nvarIdx v),
-                          nvarIdx (insertedAt {outer} p q e) = size q + nvarIdx v)
-insertedAtIdx p q v (Left (MkNVar w)) (NIn same lt) = Left (lt, same)
-insertedAtIdx p q v (Right (MkNVar {nvarIdx = j} w)) (NPast same)
-    = Right (replace {p = LTE (size p)} (sym same) (lteAddRight (size p)),
-             trans (cong (\x => x + j) (sizeAppend p q))
-               (trans (sym (plusAssociative (size p) (size q) j))
-                 (trans (swapPlus (size q) (size p) j) (cong (\x => size q + x) (sym same)))))
-
-||| What `insertNVarNames` does to a variable's index: one of `local` keeps
-||| it, one past `local` moves past `ns` too.
-export
-0 insertNVarNamesIdx : {0 local, ns, outer : Scope} ->
-                       (p : SizeOf local) -> (q : SizeOf ns) -> (v : NVar name (local ++ outer)) ->
-                       Either (LT (nvarIdx v) (size p), nvarIdx (insertNVarNames {outer} p q v) = nvarIdx v)
-                              (LTE (size p) (nvarIdx v),
-                               nvarIdx (insertNVarNames {outer} p q v) = size q + nvarIdx v)
-insertNVarNamesIdx {outer} p q v = insertedAtIdx {outer} p q v (locateNVar {outer} p v) (locateNVarLocated p v)
 
 ||| Embedding a variable in a larger scope keeps its index.
 export

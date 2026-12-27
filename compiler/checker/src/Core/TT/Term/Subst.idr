@@ -20,61 +20,16 @@ public export
 SubstEnv : Scope -> Scoped
 SubstEnv = Subst Term
 
--- Each kind of node a term holds terms in is substituted by a function of
--- its own, so that every recursive call is on a part of its argument; and
--- each is public, so that a proof over terms with values put in reads off
--- what substitution makes of every node.
-mutual
-  public export
-  substPi : Substitutable Term (PiInfo . Term)
-  substPi outer dropped env Implicit = Implicit
-  substPi outer dropped env Explicit = Explicit
-  substPi outer dropped env AutoImplicit = AutoImplicit
-  substPi outer dropped env (DefImplicit t) = DefImplicit (substTerm outer dropped env t)
+||| The environment accounts for every free variable in the source.
+public export
+instantiateAll : SubstEnv ds vars -> Term ds -> Term vars
+instantiateAll env = scopeTerm (FillScope WeakenTerm zero env)
 
-  public export
-  substBinder : Substitutable Term (Binder . Term)
-  substBinder outer dropped env (Lam fc c p ty)
-      = Lam fc c (substPi outer dropped env p) (substTerm outer dropped env ty)
-  substBinder outer dropped env (Let fc c val ty)
-      = Let fc c (substTerm outer dropped env val) (substTerm outer dropped env ty)
-  substBinder outer dropped env (Pi fc c p ty)
-      = Pi fc c (substPi outer dropped env p) (substTerm outer dropped env ty)
-  substBinder outer dropped env (PVar fc c p ty)
-      = PVar fc c (substPi outer dropped env p) (substTerm outer dropped env ty)
-  substBinder outer dropped env (PLet fc c val ty)
-      = PLet fc c (substTerm outer dropped env val) (substTerm outer dropped env ty)
-  substBinder outer dropped env (PVTy fc c ty) = PVTy fc c (substTerm outer dropped env ty)
-
-  public export
-  substTerms : Substitutable Term (List . Term)
-  substTerms outer dropped env [] = []
-  substTerms outer dropped env (t :: ts)
-      = substTerm outer dropped env t :: substTerms outer dropped env ts
-
-  public export
-  substTerm : Substitutable Term Term
-  substTerm outer dropped env (Local fc r _ prf)
-      = find (localOf fc r) outer dropped (MkVar prf) env
-  substTerm outer dropped env (Ref fc x name) = Ref fc x name
-  substTerm outer dropped env (Meta fc n i xs)
-      = Meta fc n i (substTerms outer dropped env xs)
-  substTerm outer dropped env (Bind fc x b scope)
-      = Bind fc x (substBinder outer dropped env b)
-                  (substTerm (suc outer) dropped env scope)
-  substTerm outer dropped env (App fc fn arg)
-      = App fc (substTerm outer dropped env fn) (substTerm outer dropped env arg)
-  substTerm outer dropped env (As fc s as pat)
-      = As fc s (substTerm outer dropped env as) (substTerm outer dropped env pat)
-  substTerm outer dropped env (TDelayed fc x y) = TDelayed fc x (substTerm outer dropped env y)
-  substTerm outer dropped env (TDelay fc x t y)
-      = TDelay fc x (substTerm outer dropped env t) (substTerm outer dropped env y)
-  substTerm outer dropped env (TForce fc r x) = TForce fc r (substTerm outer dropped env x)
-  substTerm outer dropped env (PrimVal fc c) = PrimVal fc c
-  substTerm outer dropped env (Erased fc Impossible) = Erased fc Impossible
-  substTerm outer dropped env (Erased fc Placeholder) = Erased fc Placeholder
-  substTerm outer dropped env (Erased fc (Dotted t)) = Erased fc (Dotted (substTerm outer dropped env t))
-  substTerm outer dropped env (TType fc u) = TType fc u
+||| Replace the middle of a scope, keeping the binders above it.
+public export
+substTerm : SizeOf outer -> SizeOf dropped -> SubstEnv dropped vars ->
+            Term (outer ++ (dropped ++ vars)) -> Term (outer ++ vars)
+substTerm outer dropped env = scopeTerm (ReplaceVars WeakenTerm outer dropped env)
 
 public export
 substs : SizeOf dropped -> SubstEnv dropped vars -> Term (dropped ++ vars) -> Term vars

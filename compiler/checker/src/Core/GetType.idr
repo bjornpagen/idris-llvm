@@ -8,8 +8,6 @@ import Core.Env
 import Core.Normalise
 import Core.Value
 
-import Libraries.Data.List.SizeOf
-
 %default covering
 
 -- Get the type of an already typechecked thing.
@@ -28,20 +26,34 @@ metaSolution (PMDef _ [] body)
          pure (Just fn)
 metaSolution _ = pure Nothing
 
-||| A solved metavariable applied to its arguments, as the term its
-||| solution makes of them: each argument the solution abstracts
-||| substituted, and the rest applied to what that leaves.
+-- A supplied argument belongs to the caller. Only a definition in the
+-- solution can expose another binder to consume the remaining arguments.
+data MetaSpine : Scope -> Scoped where
+  Solved : MetaSpine [] vars
+  Supplied : Term vars -> MetaSpine ds vars -> MetaSpine (n :: ds) vars
+  SolutionLet : Term ds -> MetaSpine ds vars -> MetaSpine (n :: ds) vars
+
+-- Substitute into each original right-hand side once. Later occurrences
+-- share that value instead of copying it through every remaining binder.
+bindings : MetaSpine ds vars -> SubstEnv ds vars
+bindings Solved = Subst.empty
+bindings (Supplied arg rest) = arg :: bindings rest
+bindings (SolutionLet val rest) =
+  let env = bindings rest in instantiateAll env val :: env
+
+||| Consume a solution's leading lambdas and lets, then apply excess arguments.
 export
 expandMeta : FC -> ClosedTerm -> List (Term vars) -> Term vars
-expandMeta fc fn args = substMeta (embed fn) args zero Subst.empty
+expandMeta fc fn args = enter Solved fn args
   where
-    substMeta : {0 drop : _} -> Term (drop ++ vars) -> List (Term vars) ->
-                SizeOf drop -> SubstEnv drop vars -> Term vars
-    substMeta (Bind bfc n (Lam _ c e ty) sc) (a :: as) drop env
-        = substMeta sc as (suc drop) (a :: env)
-    substMeta (Bind bfc n (Let _ c val ty) sc) as drop env
-        = substMeta (subst val sc) as drop env
-    substMeta rhs as drop env = apply fc (substs drop env rhs) as
+    enter : {0 ds : Scope} -> MetaSpine ds vars -> Term ds -> List (Term vars) -> Term vars
+    enter sp (Bind _ _ (Lam {}) sc) (a :: as) = enter (Supplied a sp) sc as
+    enter sp (Bind _ _ (Let _ _ val _) sc) as = enter (SolutionLet val sp) sc as
+    enter (Supplied a _) (Local _ _ Z First) as = apply fc a as
+    enter (SolutionLet val sp) (Local _ _ Z First) as = enter sp val as
+    enter (Supplied _ sp) (Local l r (S i) (Later p)) as = enter sp (Local l r i p) as
+    enter (SolutionLet _ sp) (Local l r (S i) (Later p)) as = enter sp (Local l r i p) as
+    enter sp rhs as = apply fc (instantiateAll (bindings sp) rhs) as
 
 ||| What an unknown read from a file stands for, where this context has no
 ||| entry for it: the file names it and holds no type for it, so a reader of

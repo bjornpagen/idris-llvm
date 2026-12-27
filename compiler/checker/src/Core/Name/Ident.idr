@@ -53,7 +53,6 @@ export
 identClass : Ident -> IdentClass
 identClass i = i.lexical
 
--- The class a text gives the identifier it spells, by its first character.
 classOf : String -> IdentClass
 classOf s = case strUncons (prim__strSubstr 0 1 s) of
   Just (c, _) => initialClass c
@@ -65,18 +64,13 @@ Eq Ident where
 
 ||| An order of identifiers, and of what is made of them, by their texts:
 ||| the same in every session, whichever identifier the session met first.
-||| A file is written in it, and a message lists in it, where what is
-||| written must be of the content alone; everywhere else the order is the
-||| ids' (`Ord`).
 public export
 interface ContentOrder a where
   contentOrder : a -> a -> Ordering
 
 ||| Which order of identifiers a structure of them is ordered over: the ids'
-||| (`Ord`, the session's) or the texts' (`contentOrder`). One structure
-||| serves both orders, given this; a comparison of identifiers it makes is
-||| first-order, so no step allocates (a comparator passed as a function is
-||| applied one argument at a time on the Chez host, a closure per step).
+||| (`Ord`, the session's) or the texts' (`contentOrder`). First-order dispatch
+||| avoids per-step closure allocation on both hosts.
 public export
 data IdentOrder = ById | ByText
 
@@ -91,16 +85,13 @@ compareIdentsBy ByText a b = if a.index == b.index then EQ else compare a.spelle
 ||| differ decides, and a list comes before a longer one it begins.
 export
 compareIdentListsBy : IdentOrder -> List Ident -> List Ident -> Ordering
-compareIdentListsBy o [] [] = EQ
-compareIdentListsBy o [] (_ :: _) = LT
-compareIdentListsBy o (_ :: _) [] = GT
+compareIdentListsBy _ [] [] = EQ
+compareIdentListsBy _ [] (_ :: _) = LT
+compareIdentListsBy _ (_ :: _) [] = GT
 compareIdentListsBy o (x :: xs) (y :: ys) = case compareIdentsBy o x y of
   EQ => compareIdentListsBy o xs ys
   r => r
 
-||| Two identifiers in the order of their ids: the order of every map and
-||| sort keyed by identifiers in a session, each step a comparison of two
-||| numbers.
 export
 Ord Ident where
   compare a b = compareIdentsBy ById a b
@@ -156,69 +147,59 @@ hashBufferSlice : Buffer -> (off, len : Int) -> IO Bits64
 hashBufferSlice buf off len =
   if len <= 0
      then pure (avalanche64 fnvOffset)
-     else do
-       let words = len `div` 8
-       h <- hashWords off (cast {to = Nat} words) fnvOffset
-       let done = words * 8
-       h' <- hashBytes (off + done) (cast {to = Nat} (len - done)) h
-       pure (avalanche64 h')
+     else let words = len `div` 8
+              done = words * 8 in
+          pure (avalanche64 !(hashBytes (off + done) (cast {to = Nat} (len - done))
+                                        !(hashWords off (cast {to = Nat} words) fnvOffset)))
   where
     hashWords : Int -> Nat -> Bits64 -> IO Bits64
     hashWords _ Z h = pure h
-    hashWords i (S rem) h = do
-      w <- getBits64 buf i
-      hashWords (i + 8) rem ((xor h w) * fnvPrime)
+    hashWords i (S rem) h = hashWords (i + 8) rem ((xor h !(getBits64 buf i)) * fnvPrime)
 
     hashBytes : Int -> Nat -> Bits64 -> IO Bits64
     hashBytes _ Z h = pure h
-    hashBytes i (S rem) h = do
-      c <- getBits8 buf i
-      hashBytes (i + 1) rem ((xor h (cast c)) * fnvPrime)
+    hashBytes i (S rem) h = hashBytes (i + 1) rem ((xor h (cast !(getBits8 buf i))) * fnvPrime)
 
 -- Compare `len` bytes at `bufA[offA..]` and `bufB[offB..]` in 64-bit chunks.
 bufSlicesEq : Buffer -> Int -> Buffer -> Int -> Int -> IO Bool
 bufSlicesEq bufA offA bufB offB len = do
   let words = len `div` 8
-  okW <- eqWords offA offB (cast {to = Nat} words)
-  if okW
+  if !(eqWords offA offB (cast {to = Nat} words))
      then let done = words * 8 in
           eqBytes (offA + done) (offB + done) (cast {to = Nat} (len - done))
      else pure False
   where
     eqWords : Int -> Int -> Nat -> IO Bool
     eqWords _ _ Z = pure True
-    eqWords i j (S rem) = do
-      wa <- getBits64 bufA i
-      wb <- getBits64 bufB j
-      if wa == wb then eqWords (i + 8) (j + 8) rem else pure False
+    eqWords i j (S rem) =
+      if !(getBits64 bufA i) == !(getBits64 bufB j) then eqWords (i + 8) (j + 8) rem else pure False
 
     eqBytes : Int -> Int -> Nat -> IO Bool
     eqBytes _ _ Z = pure True
-    eqBytes i j (S rem) = do
-      ba <- getBits8 bufA i
-      bb <- getBits8 bufB j
-      if ba == bb then eqBytes (i + 1) (j + 1) rem else pure False
+    eqBytes i j (S rem) =
+      if !(getBits8 bufA i) == !(getBits8 bufB j) then eqBytes (i + 1) (j + 1) rem else pure False
+
+-- Scratch outcome after hashing a String: avoids copying `SessionTable` when
+-- the existing scratch fits while reporting a grown buffer so hits retain it.
+data ScratchHash = SameScratch Bits64 Int | GrownScratch Bits64 Int Buffer
 
 -- Hash the UTF-8 bytes of `s` with FNV-1a-64 in 64-bit chunks using a reusable
--- scratch buffer: zero `unpack`, O(n) on UTF-8, and 100% total on both hosts.
--- Also leaves the UTF-8 bytes in the returned buffer (`len` bytes at offset 0).
-hashStringIn : Buffer -> String -> IO (Bits64, Int, Buffer)
+-- scratch buffer, leaving the UTF-8 bytes at offset 0 of the active scratch.
+hashStringIn : Buffer -> String -> IO ScratchHash
 hashStringIn buf s = do
   let len = stringByteLength s
   if len <= 0
-     then pure (avalanche64 fnvOffset, 0, buf)
+     then pure (SameScratch (avalanche64 fnvOffset) 0)
      else do
        sz <- rawSize buf
        if len <= sz
           then do setString buf 0 s
-                  h <- hashBufferSlice buf 0 len
-                  pure (h, len, buf)
+                  pure (SameScratch !(hashBufferSlice buf 0 len) len)
           else do let newSz = Prelude.max len (Prelude.max initScratchSize (sz * 2))
                   Just buf' <- newBuffer newSz
-                    | Nothing => pure (avalanche64 fnvOffset, 0, buf)
+                    | Nothing => pure (SameScratch (avalanche64 fnvOffset) 0)
                   setString buf' 0 s
-                  h <- hashBufferSlice buf' 0 len
-                  pure (h, len, buf')
+                  pure (GrownScratch !(hashBufferSlice buf' 0 len) len buf')
 
 -- Power-of-2 bucket index in [0, mask], masking in Bits64 before casting to Int
 -- so the high bit never sign-extends.
@@ -248,59 +229,28 @@ record SessionTable where
 
 %prefix_record_projections on
 
-||| Open-addressed power-of-2 hash table backing a live session's identifier
-||| interner. Pre-seeded with `Core.Name.Known`; load factor stays at most
-||| 0.625 (<= 0.65) by doubling rehash on cached `Bits64` hashes.
+||| Open-addressed power-of-2 hash table backing a live single-threaded session's
+||| identifier interner. Pre-seeded with `Core.Name.Known`; load factor stays at
+||| most 0.625 (<= 0.65) by doubling rehash on cached `Bits64` hashes.
 export
 record SessionIdents where
   constructor MkSessionIdents
   state : IORef SessionTable
 
--- What probing the open-addressed table learned: the matching identifier,
--- the first empty slot where a new entry can be written directly, or full
--- (unreached while `used < cap`, handled by growing).
-data ProbeResult = Found Ident | EmptySlot Int | TableFull
+-- Verified empty bucket bound by erased array identity and linear (quantity 1)
+-- consumption. `OpenSlot` is unboxed as raw `Int`; no probe ever returns it,
+-- and it is constructed only at the exact `Nothing` read that immediately hands
+-- it to `placeEntry` / `publishFresh` with no intervening table mutation.
+data OpenSlot : (0 slots : IOArray HashIdent) -> Type where
+  MkOpenSlot : (slot : Int) -> OpenSlot slots
 
-probeTable : IOArray HashIdent -> Int -> Bits64 -> String -> Int -> Nat -> IO ProbeResult
-probeTable _ _ _ _ _ Z = pure TableFull
-probeTable slots mask h s idx (S rem) = do
-  Nothing <- readArray slots idx
-    | Just e =>
-        if e.hash == h && e.ident.spelled == s
-           then pure (Found e.ident)
-           else probeTable slots mask h s ((idx + 1) .&. mask) rem
-  pure (EmptySlot idx)
+data MissSlot : (0 slots : IOArray HashIdent) -> Type where
+  EmptySlot : (1 _ : OpenSlot slots) -> MissSlot slots
+  TableFull : MissSlot slots
 
-probeBytes : IOArray HashIdent -> Buffer -> Int -> Bits64 -> Buffer -> Int -> Int -> Int -> Nat -> IO ProbeResult
-probeBytes _ _ _ _ _ _ _ _ Z = pure TableFull
-probeBytes slots arena mask h srcBuf off len idx (S rem) = do
-  Nothing <- readArray slots idx
-    | Just e =>
-        if e.hash == h && e.byteLen == len
-           then do eq <- bufSlicesEq arena e.byteOff srcBuf off len
-                   if eq
-                      then pure (Found e.ident)
-                      else probeBytes slots arena mask h srcBuf off len ((idx + 1) .&. mask) rem
-           else probeBytes slots arena mask h srcBuf off len ((idx + 1) .&. mask) rem
-  pure (EmptySlot idx)
-
-appendArena : SessionTable -> Buffer -> Int -> Int -> IO (Int, SessionTable)
-appendArena tbl srcBuf off len =
-  if len <= 0 then pure (tbl.arenaUsed, tbl)
-  else do
-    let need = tbl.arenaUsed + len
-    if need <= tbl.arenaCap
-       then do
-         copyData srcBuf off len tbl.arena tbl.arenaUsed
-         pure (tbl.arenaUsed, { arenaUsed := need } tbl)
-       else do
-         let newCap = Prelude.max need (Prelude.max initArenaSize (tbl.arenaCap * 2))
-         Just newArena <- newBuffer newCap
-           | Nothing => pure (0, tbl)
-         when (tbl.arenaUsed > 0) $
-           copyData tbl.arena 0 tbl.arenaUsed newArena 0
-         copyData srcBuf off len newArena tbl.arenaUsed
-         pure (tbl.arenaUsed, { arena := newArena, arenaCap := newCap, arenaUsed := need } tbl)
+%inline
+writeOpenSlot : (slots : IOArray HashIdent) -> (1 _ : OpenSlot slots) -> HashIdent -> IO ()
+writeOpenSlot slots (MkOpenSlot slot) entry = ignore (writeArray slots slot entry)
 
 placeFresh : IOArray HashIdent -> Int -> HashIdent -> Int -> Nat -> IO ()
 placeFresh _ _ _ _ Z = pure ()
@@ -309,14 +259,17 @@ placeFresh dst mask e idx (S rem) = do
     | Just _ => placeFresh dst mask e ((idx + 1) .&. mask) rem
   ignore (writeArray dst idx e)
 
-rehashSession : SessionTable -> IO SessionTable
-rehashSession tbl = do
+-- Double the slot array and reinsert all entries plus `entry` via `placeFresh`;
+-- accepts no `OpenSlot`, so a pre-growth index cannot be applied to `dst`.
+rehashAndPlace : SessionTable -> HashIdent -> Int -> Buffer -> Int -> Int -> IO SessionTable
+rehashAndPlace tbl entry nextUsed arena' arenaCap' arenaUsed' = do
   let newCap = tbl.cap * 2
-  let newMask = newCap - 1
-  let newLimit = tbl.limit * 2
-  newSlots <- newArray newCap
-  copyAll tbl.slots newSlots newMask (cast {to = Nat} newCap) 0 (cast {to = Nat} tbl.cap)
-  pure (MkSessionTable newCap newMask newLimit tbl.used newSlots tbl.scratch tbl.arena tbl.arenaCap tbl.arenaUsed)
+      newMask = newCap - 1
+      capNat = cast {to = Nat} newCap
+  dst <- newArray newCap
+  copyAll tbl.slots dst newMask capNat 0 (cast {to = Nat} tbl.cap)
+  placeFresh dst newMask entry (bucketOf entry.hash newMask) capNat
+  pure (MkSessionTable newCap newMask (tbl.limit * 2) nextUsed dst tbl.scratch arena' arenaCap' arenaUsed')
   where
     copyAll : IOArray HashIdent -> IOArray HashIdent -> Int -> Nat -> Int -> Nat -> IO ()
     copyAll _ _ _ _ _ Z = pure ()
@@ -326,29 +279,65 @@ rehashSession tbl = do
       placeFresh dst mask e (bucketOf e.hash mask) capNat
       copyAll src dst mask capNat (i + 1) rem
 
-insertInTable : SessionTable -> Bits64 -> Int -> Ident -> IO SessionTable
-insertInTable tbl h byteLen id = do
-  tbl' <- if tbl.used >= tbl.limit then rehashSession tbl else pure tbl
-  let start = bucketOf h tbl'.mask
-  case !(probeTable tbl'.slots tbl'.mask h id.spelled start (cast {to = Nat} tbl'.cap)) of
-    Found _ => pure tbl'
-    EmptySlot slot => do
-      (aOff, tblA) <- appendArena tbl' tbl'.scratch 0 byteLen
-      ignore (writeArray tblA.slots slot (MkHashIdent h aOff byteLen id))
-      pure ({ used := tblA.used + 1 } tblA)
-    TableFull => do
-      (aOff, tblA) <- appendArena tbl' tbl'.scratch 0 byteLen
-      grown <- rehashSession tblA
-      placeFresh grown.slots grown.mask (MkHashIdent h aOff byteLen id) (bucketOf h grown.mask) (cast {to = Nat} grown.cap)
-      pure ({ used := grown.used + 1 } grown)
+-- Linearly consumes the verified `MissSlot` exactly once: writes directly to
+-- `tbl.slots` below load limit, or retires the hole and rehashes into a fresh
+-- array when at limit or full.
+commitSlot : (tbl : SessionTable) -> (1 _ : MissSlot tbl.slots) ->
+             HashIdent -> Buffer -> Int -> Int -> IO SessionTable
+commitSlot tbl (EmptySlot openSlot) entry arena' arenaCap' arenaUsed' =
+  let nextUsed = tbl.used + 1 in
+  case tbl.used < tbl.limit of
+    True => io_bind (writeOpenSlot tbl.slots openSlot entry) (\_ =>
+              pure (MkSessionTable tbl.cap tbl.mask tbl.limit nextUsed tbl.slots tbl.scratch arena' arenaCap' arenaUsed'))
+    False => case openSlot of
+               MkOpenSlot _ => rehashAndPlace tbl entry nextUsed arena' arenaCap' arenaUsed'
+commitSlot tbl TableFull entry arena' arenaCap' arenaUsed' =
+  rehashAndPlace tbl entry (tbl.used + 1) arena' arenaCap' arenaUsed'
+
+-- Single owner of arena append (preserving existing offsets on relocation),
+-- direct-vs-growth placement, and `used` accounting for every table insertion.
+placeEntry : (tbl : SessionTable) -> (1 _ : MissSlot tbl.slots) ->
+             Bits64 -> Buffer -> (off, len : Int) -> Ident -> IO SessionTable
+placeEntry tbl miss h srcBuf off len id = case len <= 0 of
+  True => commitSlot tbl miss (MkHashIdent h tbl.arenaUsed len id) tbl.arena tbl.arenaCap tbl.arenaUsed
+  False =>
+    let aOff = tbl.arenaUsed
+        need = aOff + len in
+    case need <= tbl.arenaCap of
+      True => io_bind (copyData srcBuf off len tbl.arena aOff) (\_ =>
+                commitSlot tbl miss (MkHashIdent h aOff len id) tbl.arena tbl.arenaCap need)
+      False =>
+        let newCap = Prelude.max need (Prelude.max initArenaSize (tbl.arenaCap * 2)) in
+        io_bind (newBuffer newCap) (\mBuf => case mBuf of
+          Nothing => commitSlot tbl miss (MkHashIdent h 0 len id) tbl.arena tbl.arenaCap aOff
+          Just newArena =>
+            io_bind (if aOff > 0 then copyData tbl.arena 0 aOff newArena 0 else pure ()) (\_ =>
+              io_bind (copyData srcBuf off len newArena aOff) (\_ =>
+                commitSlot tbl miss (MkHashIdent h aOff len id) newArena newCap need)))
+
+-- Index a preassigned identifier (`Known` or flushed pending) without issuing
+-- a fresh ordinal or updating `Idents.byText`.
+insertPreassigned : SessionTable -> Ident -> IO SessionTable
+insertPreassigned tbl id =
+  case !(hashStringIn tbl.scratch id.spelled) of
+    SameScratch h len => scan tbl h len (bucketOf h tbl.mask) (cast {to = Nat} tbl.cap)
+    GrownScratch h len buf' =>
+      let tbl1 = { scratch := buf' } tbl in
+      scan tbl1 h len (bucketOf h tbl1.mask) (cast {to = Nat} tbl1.cap)
+  where
+    scan : (tbl0 : SessionTable) -> Bits64 -> Int -> Int -> Nat -> IO SessionTable
+    scan tbl0 h len _ Z = placeEntry tbl0 TableFull h tbl0.scratch 0 len id
+    scan tbl0 h len idx (S rem) = do
+      Nothing <- readArray tbl0.slots idx
+        | Just e =>
+            if e.hash == h && e.ident.spelled == id.spelled
+               then pure tbl0
+               else scan tbl0 h len ((idx + 1) .&. tbl0.mask) rem
+      placeEntry tbl0 (EmptySlot (MkOpenSlot idx)) h tbl0.scratch 0 len id
 
 flushPending : SessionTable -> List Ident -> IO SessionTable
 flushPending tbl [] = pure tbl
-flushPending tbl (i :: is) = do
-  (h, len, buf') <- hashStringIn tbl.scratch i.spelled
-  let tbl0 = { scratch := buf' } tbl
-  tbl' <- insertInTable tbl0 h len i
-  flushPending tbl' is
+flushPending tbl (i :: is) = flushPending !(insertPreassigned tbl i) is
 
 -- 2048 slots hold every known identifier and primitive at a third's load
 -- without rehashing; threshold 1280 enforces load factor <= 0.625 (<= 0.65).
@@ -358,45 +347,30 @@ initSessionCap = 2048
 initSessionLimit : Int
 initSessionLimit = 1280
 
+allocBuf : Int -> IO Buffer
+allocBuf sz = case !(newBuffer sz) of { Just b => pure b; Nothing => emptyBuffer }
+
 seedSession : SessionTable -> Nat -> IO SessionTable
 seedSession tbl Z = pure tbl
-seedSession tbl (S n) =
-  case fromOrdinal (cast n) of
-    Just k => do
-      let id = known k
-      (h, len, buf') <- hashStringIn tbl.scratch id.spelled
-      let tbl0 = { scratch := buf' } tbl
-      let start = bucketOf h tbl0.mask
-      case !(probeTable tbl0.slots tbl0.mask h id.spelled start (cast {to = Nat} tbl0.cap)) of
-        EmptySlot slot => do
-          (aOff, tblA) <- appendArena tbl0 tbl0.scratch 0 len
-          ignore (writeArray tblA.slots slot (MkHashIdent h aOff len id))
-          seedSession ({ used := tblA.used + 1 } tblA) n
-        _ => seedSession tbl0 n
-    Nothing => seedSession tbl n
+seedSession tbl (S n) = case fromOrdinal (cast n) of
+  Just k => seedSession !(insertPreassigned tbl (known k)) n
+  Nothing => seedSession tbl n
 
 ||| A fresh open-addressed session interner pre-seeded with `Core.Name.Known`.
 export
 newSessionIdents : IO SessionIdents
 newSessionIdents = do
   slots <- newArray initSessionCap
-  buf <- case !(newBuffer initScratchSize) of
-              Just b => pure b
-              Nothing => emptyBuffer
-  arena <- case !(newBuffer initArenaSize) of
-                Just a => pure a
-                Nothing => emptyBuffer
-  let mask = initSessionCap - 1
-  let tbl0 = MkSessionTable initSessionCap mask initSessionLimit 0 slots buf arena initArenaSize 0
+  buf <- allocBuf initScratchSize
+  arena <- allocBuf initArenaSize
+  let tbl0 = MkSessionTable initSessionCap (initSessionCap - 1) initSessionLimit 0 slots buf arena initArenaSize 0
   tbl <- seedSession tbl0 (cast {to = Nat} knownCount)
-  ref <- newIORef tbl
-  pure (MkSessionIdents ref)
+  pure (MkSessionIdents !(newIORef tbl))
 
 ||| Every identifier the session has met, by its text, and the id the next
 ||| new text gets. Pure callers (`internIn`) maintain `byText` and record
 ||| newly minted identifiers in `pending`; live sessions also carry an
-||| open-addressed `SessionIdents` table kept synchronized with `byText` so
-||| `internSession` answers hits in O(1) without touching the tree.
+||| open-addressed `SessionIdents` table synchronized before every probe.
 export
 record Idents where
   constructor MkIdents
@@ -406,23 +380,19 @@ record Idents where
   session : Maybe SessionIdents
 
 ||| The table of a new session: the known vocabulary, each identifier at its
-||| ordinal, and every later text at an id after them. The ordinals and
-||| their inverse are printed from one list, numbered from zero to under
-||| `knownCount`, so walking the ids under it seeds every known identifier.
+||| ordinal, and every later text at an id after them.
 export
 seeded : Idents
 seeded = MkIdents (seed (cast knownCount) empty) knownCount [] Nothing
   where
     seed : Nat -> StringMap Ident -> StringMap Ident
     seed Z m = m
-    seed (S n) m
-        = seed n $ case fromOrdinal (cast n) of
-                        Just k => insert (spelling k) (known k) m
-                        Nothing => m
+    seed (S n) m = seed n $ case fromOrdinal (cast n) of
+      Just k => insert (spelling k) (known k) m
+      Nothing => m
 
 ||| A live session's identifier table, pre-seeded with `Core.Name.Known` in
-||| both the pure map (for pure `internIn` callers) and the flat open-addressed
-||| `SessionIdents` table.
+||| both the pure map and the flat open-addressed `SessionIdents` table.
 export
 seededSession : IO Idents
 seededSession = do
@@ -433,14 +403,38 @@ seededSession = do
 ||| with the table that holds it.
 export
 internIn : String -> Idents -> (Ident, Idents)
-internIn s t
-    = case lookup s t.byText of
-           Just i => (i, t)
-           Nothing => let i = MkIdent t.next s (classOf s)
-                          pend = case t.session of
-                                      Nothing => []
-                                      Just _ => i :: t.pending in
-                          (i, MkIdents (insert s i t.byText) (t.next + 1) pend t.session)
+internIn s t = case lookup s t.byText of
+  Just i => (i, t)
+  Nothing =>
+    let i = MkIdent t.next s (classOf s)
+        pend = case t.session of { Nothing => []; Just _ => i :: t.pending }
+    in (i, MkIdents (insert s i t.byText) (t.next + 1) pend t.session)
+
+%inline
+syncSession : IORef SessionTable -> List Ident -> IO SessionTable
+syncSession ref [] = readIORef ref
+syncSession ref ps = do
+  flushed <- flushPending !(readIORef ref) ps
+  writeIORef ref flushed
+  pure flushed
+
+%inline
+hitUpdate : Idents -> Maybe Idents
+hitUpdate t = case t.pending of { [] => Nothing; _ :: _ => Just ({ pending := [] } t) }
+
+pureIntern : String -> Idents -> (Ident, Maybe Idents)
+pureIntern s t = let (i, t') = internIn s t in (i, if t'.next == t.next then Nothing else Just t')
+
+-- Single live-session publisher for a verified miss: mints the fresh ordinal,
+-- places the entry in `SessionTable`, publishes to `ref`, and advances `Idents`.
+publishFresh : IORef SessionTable -> Idents -> (tbl : SessionTable) ->
+               (1 _ : MissSlot tbl.slots) -> Bits64 -> String -> Buffer -> (off, len : Int) ->
+               IO (Ident, Maybe Idents)
+publishFresh ref t tbl miss h s srcBuf off len =
+  let i = MkIdent t.next s (classOf s) in
+  io_bind (placeEntry tbl miss h srcBuf off len i) (\tbl' =>
+    io_bind (writeIORef ref tbl') (\_ =>
+      pure (i, Just (MkIdents (insert s i t.byText) (t.next + 1) [] t.session))))
 
 ||| Intern a string against the flat open-addressed `SessionIdents` table when
 ||| present, returning `Nothing` for the updated `Idents` on a clean hit so the
@@ -448,102 +442,62 @@ internIn s t
 export
 internSession : String -> Idents -> IO (Ident, Maybe Idents)
 internSession s t = case t.session of
-  Nothing =>
-    let (i, t') = internIn s t in
-    pure (i, if t'.next == t.next then Nothing else Just t')
+  Nothing => pure (pureIntern s t)
   Just (MkSessionIdents ref) => do
-    tbl0 <- readIORef ref
-    case t.pending of
-      [] => lookupOrInsert ref tbl0 False
-      ps => do
-        flushed <- flushPending tbl0 ps
-        writeIORef ref flushed
-        lookupOrInsert ref flushed True
+    tbl0 <- syncSession ref t.pending
+    case !(hashStringIn tbl0.scratch s) of
+      SameScratch h len => scan ref tbl0 h len (bucketOf h tbl0.mask) (cast {to = Nat} tbl0.cap)
+      GrownScratch h len buf' => do
+        let tbl1 = { scratch := buf' } tbl0
+        writeIORef ref tbl1
+        scan ref tbl1 h len (bucketOf h tbl1.mask) (cast {to = Nat} tbl1.cap)
   where
-    lookupOrInsert : IORef SessionTable -> SessionTable -> Bool -> IO (Ident, Maybe Idents)
-    lookupOrInsert ref tbl0 cleared = do
-      (h, len, buf') <- hashStringIn tbl0.scratch s
-      let tbl = { scratch := buf' } tbl0
-      let start = bucketOf h tbl.mask
-      case !(probeTable tbl.slots tbl.mask h s start (cast {to = Nat} tbl.cap)) of
-        Found i => do
-          pure (i, if cleared then Just ({ pending := [] } t) else Nothing)
-        EmptySlot slot => do
-          let i = MkIdent t.next s (classOf s)
-          (aOff, tblA) <- appendArena tbl tbl.scratch 0 len
-          if tblA.used < tblA.limit
-             then do
-               ignore (writeArray tblA.slots slot (MkHashIdent h aOff len i))
-               writeIORef ref ({ used := tblA.used + 1 } tblA)
-             else do
-               grown <- rehashSession tblA
-               placeFresh grown.slots grown.mask (MkHashIdent h aOff len i) (bucketOf h grown.mask) (cast {to = Nat} grown.cap)
-               writeIORef ref ({ used := grown.used + 1 } grown)
-          pure (i, Just (MkIdents (insert s i t.byText) (t.next + 1) [] t.session))
-        TableFull => do
-          let i = MkIdent t.next s (classOf s)
-          (aOff, tblA) <- appendArena tbl tbl.scratch 0 len
-          grown <- rehashSession tblA
-          placeFresh grown.slots grown.mask (MkHashIdent h aOff len i) (bucketOf h grown.mask) (cast {to = Nat} grown.cap)
-          writeIORef ref ({ used := grown.used + 1 } grown)
-          pure (i, Just (MkIdents (insert s i t.byText) (t.next + 1) [] t.session))
+    scan : IORef SessionTable -> (tbl : SessionTable) -> Bits64 -> Int -> Int -> Nat -> IO (Ident, Maybe Idents)
+    scan ref tbl h len _ Z = publishFresh ref t tbl TableFull h s tbl.scratch 0 len
+    scan ref tbl h len idx (S rem) = do
+      Nothing <- readArray tbl.slots idx
+        | Just e =>
+            if e.hash == h && e.ident.spelled == s
+               then pure (e.ident, hitUpdate t)
+               else scan ref tbl h len ((idx + 1) .&. tbl.mask) rem
+      publishFresh ref t tbl (EmptySlot (MkOpenSlot idx)) h s tbl.scratch 0 len
 
 ||| Intern a UTF-8 byte slice `srcBuf[off .. off + len)` directly against the
-||| flat open-addressed `SessionIdents` table + UTF-8 byte arena: hits (90-95%
-||| of source identifier tokens) allocate ZERO `String` and ZERO temporary
-||| buffers. Only unseen identifiers materialize a `String` once.
+||| flat open-addressed `SessionIdents` table + UTF-8 byte arena: hits allocate
+||| no `String`, temporary buffer, or probe wrapper; misses decode once and
+||| publish once.
 export
 internBytes : Buffer -> (off, len : Int) -> Idents -> IO (Ident, Maybe Idents)
 internBytes srcBuf off len t = case t.session of
-  Nothing => do
-    s <- getString srcBuf off len
-    let (i, t') = internIn s t
-    pure (i, if t'.next == t.next then Nothing else Just t')
+  Nothing => pure (pureIntern !(getString srcBuf off len) t)
   Just (MkSessionIdents ref) => do
-    tbl0 <- readIORef ref
-    case t.pending of
-      [] => lookupOrInsertBytes ref tbl0 False
-      ps => do
-        flushed <- flushPending tbl0 ps
-        writeIORef ref flushed
-        lookupOrInsertBytes ref flushed True
+    tbl <- syncSession ref t.pending
+    h <- hashBufferSlice srcBuf off len
+    scan ref tbl h (bucketOf h tbl.mask) (cast {to = Nat} tbl.cap)
   where
-    lookupOrInsertBytes : IORef SessionTable -> SessionTable -> Bool -> IO (Ident, Maybe Idents)
-    lookupOrInsertBytes ref tbl cleared = do
-      h <- hashBufferSlice srcBuf off len
-      let start = bucketOf h tbl.mask
-      case !(probeBytes tbl.slots tbl.arena tbl.mask h srcBuf off len start (cast {to = Nat} tbl.cap)) of
-        Found i =>
-          pure (i, if cleared then Just ({ pending := [] } t) else Nothing)
-        EmptySlot slot => do
-          s <- getString srcBuf off len
-          let i = MkIdent t.next s (classOf s)
-          (aOff, tblA) <- appendArena tbl srcBuf off len
-          if tblA.used < tblA.limit
-             then do
-               ignore (writeArray tblA.slots slot (MkHashIdent h aOff len i))
-               writeIORef ref ({ used := tblA.used + 1 } tblA)
-             else do
-               grown <- rehashSession tblA
-               placeFresh grown.slots grown.mask (MkHashIdent h aOff len i) (bucketOf h grown.mask) (cast {to = Nat} grown.cap)
-               writeIORef ref ({ used := grown.used + 1 } grown)
-          pure (i, Just (MkIdents (insert s i t.byText) (t.next + 1) [] t.session))
-        TableFull => do
-          s <- getString srcBuf off len
-          let i = MkIdent t.next s (classOf s)
-          (aOff, tblA) <- appendArena tbl srcBuf off len
-          grown <- rehashSession tblA
-          placeFresh grown.slots grown.mask (MkHashIdent h aOff len i) (bucketOf h grown.mask) (cast {to = Nat} grown.cap)
-          writeIORef ref ({ used := grown.used + 1 } grown)
-          pure (i, Just (MkIdents (insert s i t.byText) (t.next + 1) [] t.session))
+    publishBytes : IORef SessionTable -> (tbl : SessionTable) -> (1 _ : MissSlot tbl.slots) ->
+                   Bits64 -> IO (Ident, Maybe Idents)
+    publishBytes ref tbl miss h =
+      io_bind (getString srcBuf off len) (\s => publishFresh ref t tbl miss h s srcBuf off len)
+
+    scan : IORef SessionTable -> (tbl : SessionTable) -> Bits64 -> Int -> Nat -> IO (Ident, Maybe Idents)
+    scan ref tbl h _ Z = publishBytes ref tbl TableFull h
+    scan ref tbl h idx (S rem) = do
+      Nothing <- readArray tbl.slots idx
+        | Just e =>
+            if e.hash == h && e.byteLen == len
+               then if !(bufSlicesEq tbl.arena e.byteOff srcBuf off len)
+                       then pure (e.ident, hitUpdate t)
+                       else scan ref tbl h ((idx + 1) .&. tbl.mask) rem
+               else scan ref tbl h ((idx + 1) .&. tbl.mask) rem
+      publishBytes ref tbl (EmptySlot (MkOpenSlot idx)) h
 
 ||| The label of a session's table of identifiers.
 export
 data Interned : Type where
 
 ||| A TTC's identifiers as a reader holds them: each text the file holds,
-||| interned once when the file is read, at its number in the file. Every
-||| identifier the file's terms hold is read back as that number.
+||| interned once when the file is read, at its number in the file.
 export
 record Spellings where
   constructor MkSpellings
@@ -555,8 +509,7 @@ export
 spellingsOf : List Ident -> Spellings
 spellingsOf xs = MkSpellings (length xs) (fromList xs)
 
-||| No identifiers: what a reader holds before a file's table, where the
-||| file holds no identifier.
+||| No identifiers: what a reader holds before a file's table.
 export
 noSpellings : Spellings
 noSpellings = spellingsOf []

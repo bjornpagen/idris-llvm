@@ -211,9 +211,13 @@ addLineNumbers : Nat -> Nat -> List (Doc IdrisAnn) -> List (Doc IdrisAnn)
 addLineNumbers size st xs =
   snd $ foldl (\(i, s), l => (S i, snoc s (space <+> annotate FileCtxt (pretty0 (padLineNo size $ show $ i + 1) <++> pipe) <++> l))) (st, []) xs
 
-ploc : {auto o : Ref ROpts REPLOpts} ->
-       FC -> Core (Doc IdrisAnn)
-ploc fc = do
+-- A failing declaration can appear in its own source excerpt. Only a
+-- display request has access to that text, including in nested errors.
+data Excerpts = MessageOnly | WithSource (Ref ROpts REPLOpts)
+
+ploc : {auto excerpts : Excerpts} -> FC -> Core (Doc IdrisAnn)
+ploc {excerpts = MessageOnly} _ = pure emptyDoc
+ploc {excerpts = WithSource o} fc = do
     let Just (fn, s, e) = isNonEmptyFC fc
         | Nothing => pure emptyDoc
     let (sr, sc) = mapHom (fromInteger . cast) s
@@ -267,23 +271,25 @@ hasRenderedLoc err = maybe False hasFC (getErrorLoc err)
 -- Emit the enclosing `fc` only when `perrorRaw err` does not already render a
 -- non-empty source location, so provenance is preserved without duplicating
 -- excerpts on nested wrappers.
-fallbackLoc : {auto o : Ref ROpts REPLOpts} -> FC -> Error -> Core (Doc IdrisAnn)
+fallbackLoc : {auto excerpts : Excerpts} -> FC -> Error -> Core (Doc IdrisAnn)
+fallbackLoc {excerpts = MessageOnly} _ _ = pure emptyDoc
 fallbackLoc fc err = if hasRenderedLoc err then pure emptyDoc else ploc fc
 
 -- Assumes the two FCs are sorted
-ploc2 : {auto o : Ref ROpts REPLOpts} ->
-        FC -> FC -> Core (Doc IdrisAnn)
-ploc2 fc1 fc2 =
-    do let Just (fn1, s1, e1) = isNonEmptyFC fc1
-           | Nothing => ploc fc2
+ploc2 : {auto excerpts : Excerpts} -> FC -> FC -> Core (Doc IdrisAnn)
+ploc2 {excerpts = MessageOnly} _ _ = pure emptyDoc
+ploc2 {excerpts = WithSource o} fc1 fc2 =
+    do let excerpt = ploc {excerpts = WithSource o}
+       let Just (fn1, s1, e1) = isNonEmptyFC fc1
+           | Nothing => excerpt fc2
        let Just (fn2, s2, e2) = isNonEmptyFC fc2
-           | Nothing => ploc fc1
+           | Nothing => excerpt fc1
        let (sr1, sc1) = mapHom (fromInteger . cast) s1
        let (sr2, sc2) = mapHom (fromInteger . cast) s2
        let (er1, ec1) = mapHom (fromInteger . cast) e1
        let (er2, ec2) = mapHom (fromInteger . cast) e2
        if fn1 /= fn2 || (er2 > the Nat (er1 + 5))
-          then pure $ !(ploc (MkFC fn1 s1 e1)) <+> line <+> !(ploc (MkFC fn2 s2 e2))
+          then pure $ !(excerpt (MkFC fn1 s1 e1)) <+> line <+> !(excerpt (MkFC fn2 s2 e2))
           else do let nsize = length $ show (er2 + 1)
                   let head = annotate FileCtxt (pretty0 $ MkFC fn1 s1 e2)
                   let firstRow = annotate FileCtxt (spaces (cast $ nsize + 2) <+> pipe)
@@ -326,7 +332,7 @@ ploc2 fc1 fc2 =
 
 pwarningRaw : {auto c : Ref Ctxt Defs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} ->
+              {auto excerpts : Excerpts} ->
               Warning -> Core (Doc IdrisAnn)
 pwarningRaw (ParserWarning fc w)
     = pure $ pretty0 (warningText w) <+> line <+> !(ploc fc)
@@ -370,7 +376,7 @@ pwarning : {auto c : Ref Ctxt Defs} ->
            {auto s : Ref Syn SyntaxInfo} ->
            {auto o : Ref ROpts REPLOpts} ->
            Warning -> Core (Doc IdrisAnn)
-pwarning wrn = pwarningRaw !(toFullNames wrn)
+pwarning wrn = pwarningRaw {excerpts = WithSource o} !(toFullNames wrn)
 
 -- What a name with no definition may have been meant as, shown after the
 -- error that names it: nothing where no name in scope is spelled like it.
@@ -385,7 +391,7 @@ didYouMean n = pure $ case !(misspellings n) of
 
 perrorRaw : {auto c : Ref Ctxt Defs} ->
             {auto s : Ref Syn SyntaxInfo} ->
-            {auto o : Ref ROpts REPLOpts} ->
+            {auto excerpts : Excerpts} ->
             Error -> Core (Doc IdrisAnn)
 perrorRaw (Fatal err) = perrorRaw err
 perrorRaw (CantConvert fc gam env l r)
@@ -837,20 +843,15 @@ perror : {auto c : Ref Ctxt Defs} ->
          {auto s : Ref Syn SyntaxInfo} ->
          {auto o : Ref ROpts REPLOpts} ->
          Error -> Core (Doc IdrisAnn)
-perror err = perrorRaw !(toFullNames err)
+perror err = perrorRaw {excerpts = WithSource o} !(toFullNames err)
 
-||| An error as text, by the one renderer of an error (`perror`): its
-||| locations removed, so that no source excerpt is printed, and rendered
-||| unannotated at an unbounded width. It is the text a `failing` block's
-||| message is matched against, and the message of a refusal, which holds
-||| the error's location apart.
+||| Unannotated diagnostic text for matching and structured refusals.
 export
 errorText :
   {auto c : Ref Ctxt Defs} ->
   {auto s : Ref Syn SyntaxInfo} ->
-  {auto o : Ref ROpts REPLOpts} ->
   Error -> Core String
-errorText err = show <$> perror (killErrorLoc err)
+errorText err = show <$> perrorRaw {excerpts = MessageOnly} !(toFullNames err)
 
 ||| What a `failing` block that met these errors is answered: nothing where it
 ||| gives no message, or one error's text (`errorText`) holds it, wherever
@@ -859,7 +860,6 @@ export
 wrongFailure :
   {auto c : Ref Ctxt Defs} ->
   {auto s : Ref Syn SyntaxInfo} ->
-  {auto o : Ref ROpts REPLOpts} ->
   LogTopic -> FC -> Maybe String -> List1 Error -> Core (Maybe Error)
 wrongFailure _ _ Nothing _ = pure Nothing
 wrongFailure topic fc (Just msg) errs = do

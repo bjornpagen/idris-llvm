@@ -96,38 +96,31 @@ public export
 Ord DelayReason where
   compare x y = compare (tag x) (tag y)
     where
-      -- The ordering here is chosen to give the most likely useful error
-      -- messages first. For example, often the real reason for a strange error
-      -- is because there's an ambiguity that can't be resolved.
+      -- Ordering prioritises the most informative error messages first.
       tag : DelayReason -> Int
-      tag CaseBlock = 1 -- we can often proceed even if there's still some
-                        -- ambiguity
+      tag CaseBlock = 1
       tag Ambiguity = 2
       tag LazyDelay = 3
       tag RecordUpdate = 4
       tag Rewrite = 5
 
-||| The one home a pending guess occupies inside `Guesses`:
-||| - `InReady`: retried in the current solver round.
-||| - `InWaiting`: failed without progress; woken when any dependent unknown
-|||   changes (`UnknownSolved`, `UnknownAliased`, `UnknownChanged`), or at
-|||   the start of the next solver call (`retryAll`).
-||| - `InDetermined`: failed on a determining argument; stays across solver
-|||   calls (except `Defaults` rounds) until its determining class is solved
-|||   (non-alias) or another dependent unknown changes.
-data GuessHome = InReady | InWaiting | InDetermined
+data WaitHome = ParkWaiting | ParkDetermined
 
-||| The guesses, names which will be defined when constraints are solved
-||| (auto implicit searches among them), partitioned across three disjoint
-||| maps by their `GuessHome`. Encapsulated so every insertion, move, wakeup,
-||| and removal preserves one home per guess and an exact `guessesHeld` count.
+stripTok : (FC, Name, Int) -> (FC, Name)
+stripTok (fc, nm, _) = (fc, nm)
+
+||| Pending guesses partitioned across three disjoint maps (`ready`, `waiting`,
+||| `determined`) with exact `guessesHeld` count. `waiting` and `determined`
+||| stamp each entry with a monotonic `nextWait` epoch so stale memberships in
+||| `Waits` from earlier waits, cancellations, or resolved guesses are ignored.
 export
 record Guesses where
   constructor MkGuesses
   ready : IntMap (FC, Name)
-  waiting : IntMap (FC, Name)
-  determined : IntMap (FC, Name)
+  waiting : IntMap (FC, Name, Int)
+  determined : IntMap (FC, Name, Int)
   guessesHeld : Nat
+  nextWait : Int
 
 ||| Whether `i` is a guess, in whichever home.
 export
@@ -138,7 +131,8 @@ isGuess i gs = isJust (lookup i gs.ready) || isJust (lookup i gs.waiting)
 ||| Every guess, by its name's id.
 export
 allGuesses : Guesses -> IntMap (FC, Name)
-allGuesses gs = mergeLeft gs.ready (mergeLeft gs.waiting gs.determined)
+allGuesses gs = mergeLeft gs.ready
+                  (mergeLeft (map stripTok gs.waiting) (map stripTok gs.determined))
 
 ||| How many guesses there are.
 export
@@ -159,75 +153,68 @@ export
 nextReady : Maybe Int -> Guesses -> Maybe (Int, (FC, Name))
 nextReady after gs = nextIn after gs.ready
 
-||| Next guess eligible in a `Defaults` round (either `ready` or `determined`)
-||| strictly past `after`.
+||| Next guess eligible in a `Defaults` round (`ready` or `determined`) past `after`.
 export
 nextForDefaults : Maybe Int -> Guesses -> Maybe (Int, (FC, Name))
-nextForDefaults after gs = earlierEntry (nextIn after gs.ready) (nextIn after gs.determined)
+nextForDefaults after gs
+    = earlierEntry (nextIn after gs.ready)
+                   (map (\(i, entry) => (i, stripTok entry)) (nextIn after gs.determined))
 
--- One guess fewer than `n` guesses, which hold the one taken.
 oneTaken : Nat -> Nat
 oneTaken (S n) = n
 oneTaken Z = Z
 
--- `i` out of whichever home holds it, with where it was made: one guess fewer.
-takeGuess : Int -> Guesses -> Maybe ((FC, Name), Guesses)
-takeGuess i gs
+-- Remove `i` from whichever map holds it, returning its `(FC, Name)` without
+-- changing `guessesHeld` (callers adjust `guessesHeld` only when adding/deleting).
+takeAny : Int -> Guesses -> Maybe ((FC, Name), Guesses)
+takeAny i gs
     = case lookup i gs.ready of
-           Just at => Just (at, { ready $= delete i, guessesHeld $= oneTaken } gs)
+           Just at => Just (at, { ready $= delete i } gs)
            Nothing => case lookup i gs.waiting of
-             Just at => Just (at, { waiting $= delete i, guessesHeld $= oneTaken } gs)
+             Just entry => Just (stripTok entry, { waiting $= delete i } gs)
              Nothing => case lookup i gs.determined of
-               Just at => Just (at, { determined $= delete i, guessesHeld $= oneTaken } gs)
+               Just entry => Just (stripTok entry, { determined $= delete i } gs)
                Nothing => Nothing
 
--- Place `i` into a single home, removing any previous home so `ready`,
--- `waiting`, and `determined` remain pairwise disjoint and `guessesHeld` exact.
-placeGuess : GuessHome -> Int -> (FC, Name) -> Guesses -> Guesses
-placeGuess home i at gs
-    = let base = maybe gs snd (takeGuess i gs) in
-          case home of
-               InReady => { ready $= insert i at, guessesHeld $= S } base
-               InWaiting => { waiting $= insert i at, guessesHeld $= S } base
-               InDetermined => { determined $= insert i at, guessesHeld $= S } base
+insertReady : Int -> (FC, Name) -> Guesses -> Guesses
+insertReady i at gs
+    = case takeAny i gs of
+           Just (_, rest) => { ready $= insert i at } rest
+           Nothing => { ready $= insert i at, guessesHeld $= S } gs
 
--- Move an existing guess `i` to `home`; no-op if `i` is no longer a guess.
-moveGuess : GuessHome -> Int -> Guesses -> Guesses
-moveGuess home i gs
-    = case takeGuess i gs of
-           Just (at, rest) =>
-             case home of
-                  InReady => { ready $= insert i at, guessesHeld $= S } rest
-                  InWaiting => { waiting $= insert i at, guessesHeld $= S } rest
-                  InDetermined => { determined $= insert i at, guessesHeld $= S } rest
-           Nothing => gs
+deleteGuess : Int -> Guesses -> Guesses
+deleteGuess i gs
+    = maybe gs (\(_, rest) => { guessesHeld $= oneTaken } rest) (takeAny i gs)
 
--- A guess whose wait ends: one in `waiting` or `determined` becomes `ready`.
-readyAgain : Int -> Guesses -> Guesses
-readyAgain i gs
-    = case lookup i gs.waiting of
-           Just at => { waiting $= delete i, ready $= insert i at } gs
-           Nothing => case lookup i gs.determined of
-             Just at => { determined $= delete i, ready $= insert i at } gs
-             Nothing => gs
+parkGuess : WaitHome -> Int -> Guesses -> Maybe (Int, Guesses)
+parkGuess home i gs
+    = case takeAny i gs of
+           Nothing => Nothing
+           Just ((fc, nm), rest) =>
+             let tok = gs.nextWait
+                 placed = case home of
+                               ParkWaiting => { waiting $= insert i (fc, nm, tok) } rest
+                               ParkDetermined => { determined $= insert i (fc, nm, tok) } rest in
+             Just (tok, { nextWait := tok + 1 } placed)
 
-||| Searches a class of unknowns holds back, with how many: two sets join
-||| by inserting the fewer into the more, so merging two classes moves the
-||| searches of the smaller set alone.
+||| Searches a class of unknowns holds back, mapping each guess ID to the
+||| latest wait-epoch token registered for it, with exact cardinality for
+||| union-by-size merges.
 export
 record Held where
   constructor MkHeld
-  searches : IntMap ()
+  searches : IntMap Int
   count : Nat
 
--- The searches of the first set joined into the second.
+-- Join the smaller `Held` into the larger, keeping the newest epoch token on
+-- duplicate keys and maintaining exact `count`.
 joinInto : Held -> Held -> Held
-joinInto from to = foldl add to (keys from.searches)
+joinInto from to = foldl add to (IntMap.toList from.searches)
   where
-    add : Held -> Int -> Held
-    add h g = case lookup g h.searches of
-                   Just _ => h
-                   Nothing => MkHeld (insert g () h.searches) (S h.count)
+    add : Held -> (Int, Int) -> Held
+    add h (g, tok) = case lookup g h.searches of
+                          Just old => if tok > old then MkHeld (insert g tok h.searches) h.count else h
+                          Nothing => MkHeld (insert g tok h.searches) (S h.count)
 
 export
 Semigroup Held where
@@ -237,9 +224,9 @@ export
 Monoid Held where
   neutral = MkHeld IntMap.empty 0
 
--- One search held back.
-heldOne : Int -> Held
-heldOne g = MkHeld (singleton g ()) 1
+-- One search held back at wait epoch `tok`.
+heldOne : Int -> Int -> Held
+heldOne g tok = MkHeld (singleton g tok) 1
 
 ||| What a class of unknowns holds back, by what a change of it does to
 ||| each search. `carried`: the searches that failed on a determining
@@ -291,28 +278,16 @@ record UState where
   nextName : Int
   blockOrdinals : NameMap Nat -- per definition, the blocks named in it
   nextConstraint : Int
-  -- The constraint store's index: the classes of unknowns aliases make one
-  -- (an unknown solved as an application of another), each with the
-  -- searches it holds back. A search that failed and changed nothing waits
-  -- on every unsolved unknown its goal reaches, since until one of them
-  -- changes a retry fails the same way (`waiting`, within a solver call;
-  -- `determined`, one that failed on a determining argument, across calls:
-  -- its outcome reads only its goal and the goal's determining positions,
-  -- so only a changed unknown can change it). What a change retries is
-  -- read off the changed unknown's class by the change (`Waits`): a
-  -- solution that is no alias retries every search the class holds back,
-  -- an alias and the unknown made invertible only the woken.
+  -- Alias-equivalence classes of unknowns with the searches waiting on them (`Waits`).
   waits : UnionFind Waits
-  -- Monotonic revision counter incremented whenever a hole or guess is solved
-  -- or made invertible, allowing O(1) progress checks across solver passes and
-  -- delayed elaboration retries.
+  -- Monotonic revision counter bumped on every solve, alias, or invertibility/noSolve change.
   solvedCount : Int
 
 export
 initUState : UState
 initUState = MkUState
   { holes = empty
-  , guesses = MkGuesses empty empty empty 0
+  , guesses = MkGuesses empty empty empty 0 0
   , currentHoles = empty
   , delayedHoles = []
   , constraints = empty
@@ -363,16 +338,21 @@ resetNextVar : {auto u : Ref UST UState} ->
                Core ()
 resetNextVar = update UST { nextName := 0 }
 
+freshMN : {auto u : Ref UST UState} -> Ident -> Core Name
+freshMN root
+    = do ust <- get UST
+         put UST ({ nextName $= (+1) } ust)
+         pure (MN root (nextName ust))
+
 -- Generate a global name based on the given root, in the file's namespace
 export
 genName : {auto c : Ref Ctxt Defs} ->
           {auto u : Ref UST UState} ->
           Ident -> Core Name
 genName root
-    = do ust <- get UST
-         put UST ({ nextName $= (+1) } ust)
+    = do mn <- freshMN root
          defs <- get Ctxt
-         pure (NS (ownNS defs) (MN root (nextName ust)))
+         pure (NS (ownNS defs) mn)
 
 -- Generate a global name based on the given name, in the current namespace
 export
@@ -390,10 +370,7 @@ export
 genVarName : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              Ident -> Core Name
-genVarName root
-    = do ust <- get UST
-         put UST ({ nextName $= (+1) } ust)
-         pure (MN root (nextName ust))
+genVarName = freshMN
 
 -- A case or with block is named by the full name of the definition that
 -- owns it (`Context.blockOwner`) and the block's ordinal among that
@@ -421,92 +398,101 @@ genWithName : {auto c : Ref Ctxt Defs} ->
 genWithName owner
     = inCurrentNS (WithBlock owner !(nextBlockOrdinal owner))
 
-addHoleName : {auto u : Ref UST UState} ->
-              FC -> Name -> Int -> Core ()
-addHoleName fc n i = update UST { holes $= insert i (fc, n), openDots $= map (i ::),
-                                  currentHoles $= insert i (fc, n) }
-
-addGuessName : {auto u : Ref UST UState} ->
-               FC -> Name -> Int -> Core ()
-addGuessName fc n i
-    = update UST { guesses $= placeGuess InReady i (fc, n), openDots $= map (i ::) }
-
--- The searches of a set are ready again: an unknown they wait on changed,
--- so their next retry may not fail as the last did.
+-- Promote every guess in `h` whose live wait-epoch token still matches `tok`.
+-- Stale memberships from earlier waits, cancellations, or resolved guesses are
+-- ignored in O(log n) without waking a later incarnation for the wrong reason.
 release : Held -> Guesses -> Guesses
-release h gs = foldl (flip readyAgain) gs (keys h.searches)
+release h gs
+    = if h.count == 0 then gs
+      else foldl wakeEntry gs (IntMap.toList h.searches)
+  where
+    wakeEntry : Guesses -> (Int, Int) -> Guesses
+    wakeEntry g (gid, tok)
+        = case lookup gid g.waiting of
+               Just (fc, nm, cur) =>
+                 if cur == tok
+                    then { waiting $= delete gid, ready $= insert gid (fc, nm) } g
+                    else g
+               Nothing => case lookup gid g.determined of
+                 Just (fc, nm, cur) =>
+                   if cur == tok
+                      then { determined $= delete gid, ready $= insert gid (fc, nm) } g
+                      else g
+                 Nothing => g
 
 -- The woken of an unknown's class, taken out of it.
 takeWoken : Int -> UnionFind Waits -> (Held, UnionFind Waits)
 takeWoken = takeWith (\w => (w.woken, { woken := neutral } w))
 
--- The three state transitions on an unknown that can wake waiting guesses:
--- - `UnknownSolved`: wakes every search in the class (`woken` and `carried`).
--- - `UnknownAliased v`: merges `carried` onto `v`'s class and wakes `woken`.
--- - `UnknownChanged`: wakes `woken` alone (`carried` stays on the class), used
---   when an unknown becomes invertible or leaves `noSolve`.
--- Every wakeup transition increments `solvedCount`, giving `retryRound` and
--- `retryDelayed` one single O(1) progress signal.
+-- One state transition per true event on an unknown:
+-- - `UnknownSolved`: wakes both `woken` and `carried` in the class.
+-- - `UnknownAliased v`: carries `carried` onto `v`'s class and wakes `woken`.
+-- - `UnknownChanged`: wakes `woken` alone (`carried` stays), used when an
+--   unknown becomes invertible or leaves `noSolve`.
 data WakeEvent = UnknownSolved | UnknownAliased Int | UnknownChanged
 
 wake : Int -> WakeEvent -> UState -> UState
-wake n UnknownSolved ust
-    = let (held, rest) = takeWith (\w => (w, neutral)) n ust.waits in
-          { waits := rest,
-            guesses $= release held.woken . release held.carried,
-            solvedCount $= (+ 1) } ust
-wake n (UnknownAliased v) ust
-    = let (woken, rest) = takeWoken n ust.waits in
-          { waits := merge n v rest,
-            guesses $= release woken,
-            solvedCount $= (+ 1) } ust
-wake n UnknownChanged ust
-    = let (woken, rest) = takeWoken n ust.waits in
-          { waits := rest,
-            guesses $= release woken,
-            solvedCount $= (+ 1) } ust
+wake n ev ust
+    = let (woken, carried, waits') = case ev of
+            UnknownSolved =>
+              let (h, r) = takeWith (\w => (w, neutral)) n ust.waits in (h.woken, h.carried, r)
+            UnknownAliased v =>
+              let (w, r) = takeWoken n ust.waits in (w, neutral, merge n v r)
+            UnknownChanged =>
+              let (w, r) = takeWoken n ust.waits in (w, neutral, r) in
+      { waits := waits',
+        guesses $= release woken . release carried,
+        solvedCount $= (+ 1) } ust
 
 ||| An unknown made invertible unifies differently: the searches whose
 ||| retry unifies with it are retried. Those it carries fail on it as they
-||| did, invertible or not (the determining check does not read it), and
-||| go on waiting.
+||| did, invertible or not, and go on waiting.
 export
 madeInvertible : {auto u : Ref UST UState} -> Int -> Core ()
 madeInvertible n = update UST (wake n UnknownChanged)
 
--- A search woken by a change to any of the unknowns.
-wokenBy : (search : Int) -> (unknowns : List Int) ->
+-- Stamp `g` at epoch `tok` into the `woken` set of every unknown in `ns`.
+wokenBy : (search : Int) -> (tok : Int) -> (unknowns : IntMap ()) ->
           UnionFind Waits -> UnionFind Waits
-wokenBy g ns cls = foldl (\c, n => addTo n (MkWaits neutral (heldOne g)) c) cls ns
+wokenBy g tok ns cls
+    = let w = MkWaits neutral (heldOne g tok) in
+      foldl (\c, n => addTo n w c) cls (keys ns)
 
 ||| A search or constraint guess that failed and changed nothing waits in
-||| `InWaiting` on the unknowns it reaches.
+||| `waiting` on the unknowns it reaches, stamped with a fresh wait epoch.
 export
 waitOn : {auto u : Ref UST UState} ->
-         (search : Int) -> (unknowns : List Int) -> Core ()
+         (search : Int) -> (unknowns : IntMap ()) -> Core ()
 waitOn g ns
-    = update UST { waits $= wokenBy g ns,
-                   guesses $= moveGuess InWaiting g }
+    = update UST $ \ust =>
+        case parkGuess ParkWaiting g ust.guesses of
+             Nothing => ust
+             Just (tok, gs') =>
+               { waits $= wokenBy g tok ns, guesses := gs' } ust
 
 ||| A search that failed on a determining argument the unknown `i` heads
-||| waits in `InDetermined`: a new solver call does not end its wait, since
-||| nothing but a changed unknown changes its outcome. `i`'s class carries
-||| it (`Waits`), and the other unknowns its goal reaches wake it.
+||| waits in `determined`: `i`'s class carries it (`Waits`), and the other
+||| unknowns its goal reaches wake it, all stamped with one fresh wait epoch.
 export
 waitDetermined : {auto u : Ref UST UState} ->
-                 (search : Int) -> (i : Int) -> (unknowns : List Int) -> Core ()
+                 (search : Int) -> (i : Int) -> (unknowns : IntMap ()) -> Core ()
 waitDetermined g i ns
-    = update UST { waits $= wokenBy g (filter (/= i) ns)
-                              . addTo i (MkWaits (heldOne g) neutral),
-                   guesses $= moveGuess InDetermined g }
+    = update UST $ \ust =>
+        case parkGuess ParkDetermined g ust.guesses of
+             Nothing => ust
+             Just (tok, gs') =>
+               { waits $= wokenBy g tok (delete i ns)
+                            . addTo i (MkWaits (heldOne g tok) neutral),
+                 guesses := gs' } ust
 
-||| A new call of the solver retries every `InWaiting` guess once: what changed
-||| between two calls is not only unknowns. `InDetermined` waits stay: their
-||| outcome cannot have changed without a dependent unknown changing.
+||| A new call of the solver retries every `waiting` guess once: what changed
+||| between two calls is not only unknowns. `determined` waits stay.
 export
 retryAll : {auto u : Ref UST UState} -> Core ()
-retryAll = update UST { guesses $= \gs => { ready := mergeLeft gs.ready gs.waiting,
-                                              waiting := empty } gs }
+retryAll = update UST { guesses $= \gs =>
+             if IntMap.isEmpty gs.waiting then gs
+                else { ready := mergeLeft gs.ready (map stripTok gs.waiting),
+                       waiting := empty } gs }
 
 ||| A declaration is over, checked or given up: the holes it leaves and the
 ||| names and numbers it took stay, and the rest of the state starts anew.
@@ -575,11 +561,8 @@ export
 removeGuess : {auto u : Ref UST UState} ->
               Int -> Core ()
 removeGuess n
-    = update UST $ \ust =>
-        let ust' = case takeGuess n ust.guesses of
-                        Just (_, gs') => { guesses := gs' } ust
-                        Nothing => ust in
-            wake n UnknownSolved ({ openDots $= map (n ::) } ust')
+    = update UST (\ust =>
+        wake n UnknownSolved ({ guesses $= deleteGuess n, openDots $= map (n ::) } ust))
 
 -- A dot is its pattern's. Types and solutions made while the pattern is
 -- checked keep it, and an outer definition may read them, or a guess may
@@ -654,19 +637,26 @@ addDot fc env dotarg x reason y
          ynf <- nf defs env y
          update UST { dotConstraints $= ((dotarg, reason, MkConstraint fc False env xnf ynf) ::) }
 
+data EntryKind = HoleEntry | GuessEntry
+
+data ScopeBind = DropLets | KeepLets
+
 -- The environment visits the innermost binder first. Consing its local
 -- directly gives application order. Even an omitted let occupies a slot.
-scopeArgs : {0 vars : Scope} -> Bool -> FC -> Env Term vars -> List (Term vars)
-scopeArgs lets fc env = go [<] env []
+scopeArgs : {0 vars : Scope} -> ScopeBind -> FC -> Env Term vars -> List (Term vars)
+scopeArgs bind fc env = go [<] env []
   where
     go : {0 seen : SnocList Name} -> {0 rest : Scope} ->
          SizeOf seen -> Env Term rest ->
          List (Term (seen <>> rest)) -> List (Term (seen <>> rest))
     go s [] acc = acc
     go {rest = x :: xs} s (b :: bs) acc =
-      let bound = isLet b in
+      let bound = isLet b
+          keep = case bind of
+                      KeepLets => True
+                      DropLets => not bound in
       go (s :< x) bs $
-        if lets || not bound
+        if keep
            then Local fc (Just bound) (size s)
                       (mkIsVarChiply {nm = x} {outer = xs} (hasLength s)) :: acc
            else acc
@@ -674,112 +664,89 @@ scopeArgs lets fc env = go [<] env []
 export
 applyTo : {vars : _} ->
           FC -> Term vars -> Env Term vars -> Term vars
-applyTo fc tm env = apply fc tm (scopeArgs False fc env)
+applyTo fc tm env = apply fc tm (scopeArgs DropLets fc env)
 
 export
 applyToFull : {vars : _} ->
               FC -> Term vars -> Env Term vars -> Term vars
-applyToFull fc tm env = apply fc tm (scopeArgs True fc env)
+applyToFull fc tm env = apply fc tm (scopeArgs KeepLets fc env)
+
+registerEntry : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                EntryKind -> ScopeBind -> (noCyc : Bool) ->
+                FC -> RigCount -> Env Term vars -> Name -> Term vars -> Def ->
+                Core (Int, ClosedTerm, Term vars)
+registerEntry kind bind nocyc fc rig env n ty def
+    = do let hty = case bind of
+                        KeepLets => abstractFullEnvType fc env ty
+                        DropLets => abstractEnvType fc env ty
+         let gdef = { noCycles := nocyc }
+                      (newDef fc n rig Scope.empty hty (specified Public) def)
+         idx <- addDef n gdef
+         case kind of
+              HoleEntry => update UST { holes $= insert idx (fc, n), openDots $= map (idx ::),
+                                        currentHoles $= insert idx (fc, n) }
+              GuessEntry => update UST { guesses $= insertReady idx (fc, n), openDots $= map (idx ::) }
+         pure (idx, hty, Meta fc n idx (scopeArgs bind fc env))
 
 -- Create a new metavariable with the given name and return type,
--- and return a term which is the metavariable applied to the environment
--- (and which has the given type)
--- Flag whether cycles are allowed in the result, and whether to abstract
--- over lets
+-- and return a term which is the metavariable applied to the environment.
 export
-newMetaLets : {vars : _} ->
-              {auto c : Ref Ctxt Defs} ->
-              {auto u : Ref UST UState} ->
-              FC -> RigCount ->
-              Env Term vars -> Name -> Term vars -> Def ->
-              Bool -> Bool ->
-              Core (Int, Term vars)
-newMetaLets {vars} fc rig env n ty def nocyc lets
-    = do let hty = if lets then abstractFullEnvType fc env ty
-                           else abstractEnvType fc env ty
-         let hole = { noCycles := nocyc }
-                           (newDef fc n rig Scope.empty hty (specified Public) def)
+newMetaLets : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+              FC -> RigCount -> Env Term vars -> Name -> Term vars -> Def ->
+              Bool -> Bool -> Core (Int, Term vars)
+newMetaLets fc rig env n ty def nocyc lets
+    = do (idx, hty, tm) <- registerEntry HoleEntry (if lets then KeepLets else DropLets) nocyc fc rig env n ty def
          log "unify.meta" 5 $ "Adding new meta " ++ show (n, fc, rig)
          logTerm "unify.meta" 10 ("New meta type " ++ show n) hty
-         idx <- addDef n hole
-         addHoleName fc n idx
-         pure (idx, Meta fc n idx (scopeArgs lets fc env))
+         pure (idx, tm)
 
 export
-newMeta : {vars : _} ->
-          {auto c : Ref Ctxt Defs} ->
-          {auto u : Ref UST UState} ->
-          FC -> RigCount ->
-          Env Term vars -> Name -> Term vars -> Def ->
-          Bool ->
-          Core (Int, Term vars)
+newMeta : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+          FC -> RigCount -> Env Term vars -> Name -> Term vars -> Def ->
+          Bool -> Core (Int, Term vars)
 newMeta fc r env n ty def cyc = newMetaLets fc r env n ty def cyc False
 
-mkConstant : {vars : _} ->
-             FC -> Env Term vars -> Term vars -> ClosedTerm
+mkConstant : {vars : _} -> FC -> Env Term vars -> Term vars -> ClosedTerm
 mkConstant fc [] tm = tm
--- mkConstant {vars = x :: _} fc (Let c val ty :: env) tm
---     = mkConstant fc env (Bind fc x (Let c val ty) tm)
 mkConstant {vars = x :: _} fc (b :: env) tm
-    = let ty = binderType b in
-          mkConstant fc env (Bind fc x (Lam fc (multiplicity b) Explicit ty) tm)
+    = mkConstant fc env (Bind fc x (Lam fc (multiplicity b) Explicit (binderType b)) tm)
 
 -- Given a term and a type, add a new guarded constant to the global context
--- by applying the term to the current environment
--- Return the replacement term (the name applied to the environment)
+-- by applying the term to the current environment.
 export
-newConstant : {vars : _} ->
-              {auto u : Ref UST UState} ->
-              {auto c : Ref Ctxt Defs} ->
+newConstant : {vars : _} -> {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs} ->
               FC -> RigCount -> Env Term vars ->
-              (tm : Term vars) -> (ty : Term vars) ->
-              (constrs : Postponed) ->
+              (tm : Term vars) -> (ty : Term vars) -> (constrs : Postponed) ->
               Core (Term vars)
-newConstant {vars} fc rig env tm ty constrs
-    = do let def = mkConstant fc env tm
-         let defty = abstractFullEnvType fc env ty
-         cn <- genName (known Kpostpone)
-         let guess = newDef fc cn rig Scope.empty defty (specified Public)
-                            (Guess def (length env) (postponedIds constrs))
+newConstant fc rig env tm ty constrs
+    = do cn <- genName (known Kpostpone)
+         let def = Guess (mkConstant fc env tm) (length env) (postponedIds constrs)
+         (_, defty, res) <- registerEntry GuessEntry KeepLets False fc rig env cn ty def
          log "unify.constant" 5 $ "Adding new constant " ++ show (cn, fc, rig)
          logTerm "unify.constant" 10 ("New constant type " ++ show cn) defty
-         idx <- addDef cn guess
-         addGuessName fc cn idx
-         pure (Meta fc cn idx (scopeArgs True fc env))
+         pure res
 
 -- Create a new search with the given name and return type,
--- and return a term which is the name applied to the environment
--- (and which has the given type)
+-- and return a term which is the name applied to the environment.
 export
-newSearch : {vars : _} ->
-            {auto c : Ref Ctxt Defs} ->
-            {auto u : Ref UST UState} ->
-            FC -> RigCount -> Name ->
-            Env Term vars -> Name -> Term vars -> Core (Int, Term vars)
-newSearch {vars} fc rig def env n ty
-    = do let hty = abstractEnvType fc env ty
-         let hole = newDef fc n rig Scope.empty hty (specified Public) (BySearch rig def)
+newSearch : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+            FC -> RigCount -> Name -> Env Term vars -> Name -> Term vars ->
+            Core (Int, Term vars)
+newSearch fc rig def env n ty
+    = do (idx, hty, tm) <- registerEntry GuessEntry DropLets False fc rig env n ty (BySearch rig def)
          log "unify.search" 10 $ "Adding new search " ++ show fc ++ " " ++ show n
          logTermNF "unify.search" 10 "New search type" Env.empty hty
-         idx <- addDef n hole
-         addGuessName fc n idx
-         pure (idx, Meta fc n idx (scopeArgs False fc env))
+         pure (idx, tm)
 
 -- Add a hole which stands for a delayed elaborator
 export
-newDelayed : {vars : _} ->
-             {auto u : Ref UST UState} ->
-             {auto c : Ref Ctxt Defs} ->
-             FC -> RigCount ->
-             Env Term vars -> Name ->
-             (ty : Term vars) -> Core (Int, Term vars)
-newDelayed {vars} fc rig env n ty
-    = do let hty = abstractEnvType fc env ty
-         let hole = newDef fc n rig Scope.empty hty (specified Public) Delayed
-         idx <- addDef n hole
+newDelayed : {vars : _} -> {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs} ->
+             FC -> RigCount -> Env Term vars -> Name -> (ty : Term vars) ->
+             Core (Int, Term vars)
+newDelayed fc rig env n ty
+    = do (idx, _, tm) <- registerEntry HoleEntry DropLets False fc rig env n ty Delayed
          log "unify.delay" 10 $ "Added delayed elaborator " ++ show (n, idx)
-         addHoleName fc n idx
-         pure (idx, Meta fc n idx (scopeArgs False fc env))
+         pure (idx, tm)
 
 ||| The additional mutable references beside `UST` (`UState`) and `Ctxt`
 ||| (`Defs`) that a speculative trial may mutate.
@@ -934,42 +901,18 @@ checkDelayedHoles
                      [] => Nothing
                      hs => Just (UnsolvedHoles (map snd hs))
 
--- No guess is okay to leave unsolved for later: report the search that found
--- nothing, or the unification problem that guards the term.
-checkValidHole : {auto c : Ref Ctxt Defs} ->
-                 {auto u : Ref UST UState} ->
-                 Int -> (Int, (FC, Name)) -> Core ()
-checkValidHole base (idx, (fc, _))
-  = when (idx >= base) $
-      do defs <- get Ctxt
-         Just gdef <- lookupCtxtExact (Resolved idx) (gamma defs)
-              | Nothing => pure ()
-         case definition gdef of
-              BySearch {} => throw (CantSolveGoal fc (gamma defs) Env.empty gdef.type Nothing)
-              Guess tm envb (con :: _) =>
-                  do ust <- get UST
-                     let Just (MkConstraint fc l env x y) = lookup con (constraints ust)
-                          | Nothing => pure ()
-                     xnf <- quoteCleared defs env x
-                     ynf <- quoteCleared defs env y
-                     throw (CantSolveEq fc (gamma defs) env xnf ynf)
-              _ => pure ()
-
--- Bool flag says whether it's an error for there to have been holes left
--- in the last session. Usually we can leave them to the end, but it's not
--- valid for there to be holes remaining when checking a LHS.
--- Also throw an error if there are unresolved guarded constants or
--- unsolved searches
+-- Report unresolved searches, guarded constants, or (when `now` is set, e.g. on
+-- a LHS) remaining user/implicit holes from the current elaboration session.
 export
-checkUserHolesAfter : {auto u : Ref UST UState} ->
-                      {auto c : Ref Ctxt Defs} ->
+checkUserHolesAfter : {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs} ->
                       Int -> Bool -> Core ()
 checkUserHolesAfter base now
-    = do gs_map <- getGuesses
-         let gs = toList gs_map
+    = do ust <- get UST
+         defs <- get Ctxt
+         let gs = toList (allGuesses (guesses ust))
          log "unify.unsolved" 10 $ "Unsolved guesses " ++ show gs
-         List.traverse_ (checkValidHole base) gs
-         hs <- toList <$> getCurrentHoles
+         List.traverse_ (checkValid ust defs) gs
+         let hs = toList (currentHoles ust)
          when (now && not (isNil hs)) $
               unless !(anyM isWritten hs) (throw (UnsolvedHoles (map snd (nubBy nameEq hs))))
          -- Resolved by the end of the source file (`checkDelayedHoles`)
@@ -978,64 +921,62 @@ checkUserHolesAfter base now
     nameEq : (a, b, Name) -> (a, b, Name) -> Bool
     nameEq (_, _, x) (_, _, y) = x == y
 
-dumpHole : {auto u : Ref UST UState} ->
-           {auto c : Ref Ctxt Defs} ->
-           LogTopic -> Nat -> (hole : Int) -> Core ()
-dumpHole s n hole
-    = do ust <- get UST
-         defs <- get Ctxt
-         case !(lookupCtxtExact (Resolved hole) (gamma defs)) of
-          Nothing => pure ()
-          Just gdef => do
-           let ty = gdef.type
-           case definition gdef of
-             Guess tm envb constraints =>
-                  do logString s.topic n $
-                       "!" ++ show !(getFullName (Resolved hole)) ++ " : "
-                           ++ show !(toFullNames !(normaliseHoles defs Env.empty ty))
-                       ++ "\n\t  = "
-                           ++ show !(normaliseHoles defs Env.empty tm)
-                           ++ "\n\twhen"
-                     traverse_ dumpConstraint constraints
-             Hole _ p =>
-                  logString s.topic n $
-                    "?" ++ show (fullname gdef) ++ " : "
-                        ++ show !(normaliseHoles defs Env.empty ty)
-                        ++ (case p of ImplicitBinder => " (ImplBind)"; _ => "")
-                        ++ if invertible gdef then " (Invertible)" else ""
-             BySearch _ _ =>
-                  logString s.topic n $
-                     "Search " ++ show hole ++ " : " ++
-                     show !(toFullNames !(normaliseHoles defs Env.empty ty))
-             PMDef {} =>
-                  log s 4 $
-                     "Solved: " ++ show hole ++ " : " ++
-                     show !(normalise defs Env.empty ty) ++
-                     " = " ++ show !(normalise defs Env.empty (Ref emptyFC Func (Resolved hole)))
-             ImpBind =>
-                  log s 4 $
-                      "Bound: " ++ show hole ++ " : " ++
-                      show !(normalise defs Env.empty ty)
-             Delayed =>
-                  log s 4 $
-                     "Delayed elaborator : " ++
-                     show !(normalise defs Env.empty ty)
-             _ => pure ()
+    checkValid : UState -> Defs -> (Int, (FC, Name)) -> Core ()
+    checkValid ust defs (idx, (fc, _)) = when (idx >= base) $ do
+      Just gdef <- lookupCtxtExact (Resolved idx) (gamma defs) | Nothing => pure ()
+      case definition gdef of
+           BySearch {} => throw (CantSolveGoal fc (gamma defs) Env.empty gdef.type Nothing)
+           Guess _ _ (con :: _) =>
+             case lookup con (constraints ust) of
+                  Nothing => pure ()
+                  Just (MkConstraint cfc _ env x y) =>
+                    throw (CantSolveEq cfc (gamma defs) env !(quoteCleared defs env x) !(quoteCleared defs env y))
+           _ => pure ()
+
+dumpHole : {auto c : Ref Ctxt Defs} ->
+           UState -> Defs -> LogTopic -> Nat -> (hole : Int) -> Core ()
+dumpHole ust defs s n hole
+    = case !(lookupCtxtExact (Resolved hole) (gamma defs)) of
+           Nothing => pure ()
+           Just gdef =>
+             let ty = gdef.type in
+             case definition gdef of
+               Guess tm _ constrs =>
+                    do logString s.topic n $
+                         "!" ++ show !(getFullName (Resolved hole)) ++ " : " ++ !(showFullHoles ty)
+                         ++ "\n\t  = " ++ show !(normaliseHoles defs Env.empty tm) ++ "\n\twhen"
+                       traverse_ dumpConstraint constrs
+               Hole _ p =>
+                    logString s.topic n $
+                      "?" ++ show (fullname gdef) ++ " : " ++ show !(normaliseHoles defs Env.empty ty)
+                          ++ (case p of ImplicitBinder => " (ImplBind)"; _ => "")
+                          ++ if invertible gdef then " (Invertible)" else ""
+               BySearch _ _ => logString s.topic n ("Search " ++ show hole ++ " : " ++ !(showFullHoles ty))
+               PMDef {} =>
+                    log s 4 $ "Solved: " ++ show hole ++ " : " ++ !(showNorm ty) ++
+                              " = " ++ !(showNorm (Ref emptyFC Func (Resolved hole)))
+               ImpBind => log s 4 ("Bound: " ++ show hole ++ " : " ++ !(showNorm ty))
+               Delayed => log s 4 ("Delayed elaborator : " ++ !(showNorm ty))
+               _ => pure ()
   where
+    showNorm : ClosedTerm -> Core String
+    showNorm tm = show <$> normalise defs Env.empty tm
+
+    showFullHoles : ClosedTerm -> Core String
+    showFullHoles tm = show <$> (normaliseHoles defs Env.empty tm >>= toFullNames)
+
     dumpConstraint : Int -> Core ()
     dumpConstraint cid
-        = do ust <- get UST
-             defs <- get Ctxt
-             case lookup cid (constraints ust) of
-                  Nothing => pure ()
-                  Just (MkConstraint _ lazy env x y) =>
-                    do logString s.topic n $
-                         "\t  " ++ show !(toFullNames !(quote defs env x))
-                                ++ " =?= " ++ show !(toFullNames !(quote defs env y))
-                       log s 5 $
-                         "\t    from " ++ show !(toFullNames !(quoteCleared defs env x))
-                            ++ " =?= " ++ show !(toFullNames !(quoteCleared defs env y))
-                            ++ if lazy then "\n\t(lazy allowed)" else ""
+        = case lookup cid (constraints ust) of
+               Nothing => pure ()
+               Just (MkConstraint _ lazy env x y) =>
+                 do logString s.topic n $
+                      "\t  " ++ show !(toFullNames !(quote defs env x))
+                             ++ " =?= " ++ show !(toFullNames !(quote defs env y))
+                    log s 5 $
+                      "\t    from " ++ show !(toFullNames !(quoteCleared defs env x))
+                         ++ " =?= " ++ show !(toFullNames !(quoteCleared defs env y))
+                         ++ if lazy then "\n\t(lazy allowed)" else ""
 
 export
 dumpConstraints : {auto u : Ref UST UState} ->
@@ -1049,4 +990,4 @@ dumpConstraints s n all
                     toList (if all then holes ust else currentHoles ust)
            unless (isNil hs) $
              do logString s.topic n "--- CONSTRAINTS AND HOLES ---"
-                traverse_ (dumpHole s n) (map fst hs)
+                traverse_ (dumpHole ust defs s n) (map fst hs)

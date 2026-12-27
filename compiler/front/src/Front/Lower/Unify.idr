@@ -15,7 +15,9 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Data.List
 import Data.Maybe
+import Data.SortedMap
 import Data.String
+import Front.Prims.Types
 import Libraries.Data.NatSet
 
 %default total
@@ -28,26 +30,6 @@ unwindApp = go []
     go acc (App _ f a) = go (a :: acc) f
     go acc t           = (t, acc)
 
-mutual
-  public export
-  termSize : Term vars -> Nat
-  termSize (Meta _ _ _ args)     = S (termSizeList args)
-  termSize (Bind _ _ b sc)       = S (termSizeB b + termSize sc)
-  termSize (App _ f a)           = S (termSize f + termSize a)
-  termSize (As _ _ _ p)          = S (termSize p)
-  termSize (TDelayed _ _ t)      = S (termSize t)
-  termSize (TDelay _ _ ty a)     = S (termSize ty + termSize a)
-  termSize (TForce _ _ t)        = S (termSize t)
-  termSize _                     = 1
-
-  termSizeB : Binder (Term vars) -> Nat
-  termSizeB (Let _ _ v t) = termSize v + termSize t; termSizeB (PLet _ _ v t) = termSize v + termSize t
-  termSizeB (Lam _ _ _ t) = termSize t; termSizeB (Pi _ _ _ t) = termSize t
-  termSizeB (PVar _ _ _ t) = termSize t; termSizeB (PVTy _ _ t) = termSize t
-
-  termSizeList : List (Term vars) -> Nat
-  termSizeList [] = 0; termSizeList (t :: ts) = termSize t + termSizeList ts
-
 data FreeVarMode = FVAll | FVLive
 
 mutual
@@ -59,7 +41,8 @@ mutual
   freeVars m d (Meta _ _ _ xs)        acc = freeVarsList m d xs acc
   freeVars m d (Bind _ _ b sc)        acc = freeVarsBinder m d b (freeVars m (S d) sc acc)
   freeVars m d (App _ f a)            acc = freeVars m d f (freeVars m d a acc)
-  freeVars m d (As _ _ _ p)           acc = freeVars m d p acc
+  freeVars FVAll  d (As _ _ x p)      acc = freeVars FVAll d x (freeVars FVAll d p acc)
+  freeVars FVLive d (As _ _ _ p)      acc = freeVars FVLive d p acc
   freeVars m d (TDelayed _ _ t)       acc = freeVars m d t acc
   freeVars FVAll  d (TDelay _ _ ty a) acc = freeVars FVAll d ty (freeVars FVAll d a acc)
   freeVars FVLive d (TDelay _ _ _ a)  acc = freeVars FVLive d a acc
@@ -71,6 +54,9 @@ mutual
   freeVarsBinder FVLive d (Let _ rig v _)  acc = if isErased rig then acc else freeVars FVLive d v acc
   freeVarsBinder FVLive d (PLet _ rig v _) acc = if isErased rig then acc else freeVars FVLive d v acc
   freeVarsBinder FVLive _ (Lam {})         acc = acc
+  freeVarsBinder FVAll d (Pi _ _ (DefImplicit x) t)   acc = freeVars FVAll d x (freeVars FVAll d t acc)
+  freeVarsBinder FVAll d (Lam _ _ (DefImplicit x) t)  acc = freeVars FVAll d x (freeVars FVAll d t acc)
+  freeVarsBinder FVAll d (PVar _ _ (DefImplicit x) t) acc = freeVars FVAll d x (freeVars FVAll d t acc)
   freeVarsBinder m d (Pi _ _ _ dom)        acc = freeVars m d dom acc
   freeVarsBinder _ d (Let _ _ v t)         acc = freeVars FVAll d v (freeVars FVAll d t acc)
   freeVarsBinder _ d (PLet _ _ v t)        acc = freeVars FVAll d v (freeVars FVAll d t acc)
@@ -101,21 +87,30 @@ rigTag r = if isErased r then "0" else if isLinear r then "1" else "w"
 -- Meta, which carries its own length. A match of one whole tree inside
 -- another is therefore a subterm, even for indices and string literals.
 public export
-data KeyNode = Form String | Bound Nat | GlobalRef Name | MetaHead Name Nat | Literal Constant
+data KeyNode = Form String | Bound Nat | GlobalRef Name NameType | MetaHead Name Int Nat | Literal Constant | Level Name
+
+export
+refRole : NameType -> Either Bool (Maybe Int, Nat)
+refRole Bound = Left False
+refRole Func = Left True
+refRole (TyCon a) = Right (Nothing, a)
+refRole (DataCon tag a) = Right (Just tag, a)
 
 keyTag : KeyNode -> Nat
 keyTag (Form _)       = 0
 keyTag (Bound _)      = 1
-keyTag (GlobalRef _)  = 2
-keyTag (MetaHead _ _) = 3
+keyTag (GlobalRef {}) = 2
+keyTag (MetaHead {})  = 3
 keyTag (Literal _)    = 4
+keyTag (Level _)      = 5
 
 keyOrder : KeyNode -> KeyNode -> Ordering
 keyOrder (Form x) (Form y) = compare x y
 keyOrder (Bound x) (Bound y) = compare x y
-keyOrder (GlobalRef x) (GlobalRef y) = compare x y
-keyOrder (MetaHead x n) (MetaHead y m) = compare (x, n) (y, m)
+keyOrder (GlobalRef x a) (GlobalRef y b) = case compare x y of EQ => compare (refRole a) (refRole b); ord => ord
+keyOrder (MetaHead x i n) (MetaHead y j m) = compare (x, i, n) (y, j, m)
 keyOrder (Literal x) (Literal y) = compare x y
+keyOrder (Level x) (Level y) = compare x y
 keyOrder x y = compare (keyTag x) (keyTag y)
 
 public export
@@ -129,25 +124,33 @@ Ord KeyNode where
 mutual
   structural : Term vars -> List KeyNode -> List KeyNode
   structural (Local _ _ i _) rest = Bound i :: rest
-  structural (Ref _ _ n) rest = GlobalRef n :: rest
-  structural (Meta _ n _ xs) rest = MetaHead n (length xs) :: arguments xs rest
+  structural (Ref _ kind n) rest = GlobalRef n kind :: rest
+  structural (Meta _ n i xs) rest = MetaHead n i (length xs) :: arguments xs rest
   structural (Bind _ _ b sc) rest = binding b (structural sc rest)
   structural (App _ f x) rest = Form "app" :: structural f (structural x rest)
-  structural (As _ _ _ t) rest = structural t rest
+  structural (As _ side a t) rest = Form (case side of UseLeft => "left"; UseRight => "right") :: structural a (structural t rest)
   structural (TDelayed _ r t) rest = Form "delayed" :: Form (show r) :: structural t rest
-  structural (TDelay _ _ ty x) rest = Form "delay" :: structural ty (structural x rest)
-  structural (TForce _ _ t) rest = Form "force" :: structural t rest
+  structural (TDelay _ d ty x) rest = Form (case d.origin of InSource => "delay"; ByElaborator => "inserted") ::
+                                      Form (show d.reason) :: structural ty (structural x rest)
+  structural (TForce _ r t) rest = Form "force" :: Form (show r) :: structural t rest
   structural (PrimVal _ c) rest = Literal c :: rest
-  structural (Erased _ (Dotted t)) rest = structural t rest
-  structural (Erased _ _) rest = Form "_" :: rest
-  structural (TType _ _) rest = Form "type" :: rest
+  structural (Erased _ (Dotted t)) rest = Form "dot" :: structural t rest
+  structural (Erased _ Placeholder) rest = Form "_" :: rest
+  structural (Erased _ Impossible) rest = Form "impossible" :: rest
+  structural (TType _ n) rest = Level n :: rest
+
+  mode : PiInfo (Term vars) -> List KeyNode -> List KeyNode
+  mode Explicit rest = Form "explicit" :: rest
+  mode Implicit rest = Form "implicit" :: rest
+  mode AutoImplicit rest = Form "auto" :: rest
+  mode (DefImplicit t) rest = Form "default" :: structural t rest
 
   binding : Binder (Term vars) -> List KeyNode -> List KeyNode
-  binding (Pi _ r _ t) rest = Form "pi" :: Form (rigTag r) :: structural t rest
-  binding (Lam _ r _ t) rest = Form "lam" :: Form (rigTag r) :: structural t rest
+  binding (Pi _ r p t) rest = Form "pi" :: Form (rigTag r) :: mode p (structural t rest)
+  binding (Lam _ r p t) rest = Form "lam" :: Form (rigTag r) :: mode p (structural t rest)
   binding (Let _ r x t) rest = Form "let" :: Form (rigTag r) :: structural x (structural t rest)
   binding (PLet _ r x t) rest = Form "plet" :: Form (rigTag r) :: structural x (structural t rest)
-  binding (PVar _ r _ t) rest = Form "pvar" :: Form (rigTag r) :: structural t rest
+  binding (PVar _ r p t) rest = Form "pvar" :: Form (rigTag r) :: mode p (structural t rest)
   binding (PVTy _ r t) rest = Form "pvty" :: Form (rigTag r) :: structural t rest
 
   arguments : List (Term vars) -> List KeyNode -> List KeyNode
@@ -172,10 +175,15 @@ stripWrap : {0 vs : Scope} -> Term vs -> Term vs
 stripWrap (As _ _ _ p)          = stripWrap p
 stripWrap t                     = t
 
+-- Only the neutrals introduced when closing a scope denote its slots.
+export
+indexNeutral : Ident -> Int -> Bool
+indexNeutral nm i = i >= 0 && nm == known Kx
+
 outerIndexRef : {0 ss : Scope} -> Term ss -> Maybe Nat
 outerIndexRef tm = case stripWrap tm of
   Local _ _ outIdx _      => Just outIdx
-  Ref _ Bound (MN _ outI) => if outI >= 0 then Just (cast outI) else Nothing
+  Ref _ Bound (MN nm outI) => toMaybe (indexNeutral nm outI) (cast outI)
   _                       => Nothing
 
 ||| What a constructor's result type says when it meets the type of a value:
@@ -192,32 +200,43 @@ public export
 Semigroup Meeting where
   MkMeeting b s <+> MkMeeting c t = MkMeeting (b ++ c) (s ++ t)
 
+-- Family, optional data tag, declared arity and applied arity.
+SpineKey : Type
+SpineKey = (Name, Maybe Int, Nat, Nat)
+
+spineKey : Term vs -> Maybe SpineKey
+spineKey = go 0
+  where
+    go : Nat -> Term vs -> Maybe SpineKey
+    go n (App _ f _) = go (S n) f
+    go n (Ref _ (TyCon a) x) = Just (x, Nothing, a, n)
+    go n (Ref _ (DataCon t a) x) = Just (x, Just t, a, n)
+    go _ _ = Nothing
+
 public export
 meeting : ClosedTerm -> ClosedTerm -> Meeting
-meeting ctorTy valTy = peelPiBinders 0 ctorTy (\d, ret => meet d ret valTy)
+meeting ctorTy valTy = peelPiBinders 0 ctorTy (\d, ret => meet d ret valTy (MkMeeting [] []))
   where
-    sameConstructor : {0 bs : Scope} -> Term bs -> ClosedTerm -> Bool
-    sameConstructor (App _ f _) (App _ g _) = sameConstructor f g
-    sameConstructor (Ref _ (TyCon _) x) (Ref _ (TyCon _) y) = x == y
-    sameConstructor (Ref _ (DataCon tx _) x) (Ref _ (DataCon ty _) y) = tx == ty && x == y
-    sameConstructor _ _ = False
+    meet : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> Meeting -> Meeting
+    args : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> Meeting -> Meeting
+    args k (App _ f a) (App _ g b) acc = args k f g (meet k a b acc)
+    args _ _ _ acc = acc
 
-    split : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> List (Nat, Nat, Name, Nat, Nat)
-    split k pat val = case (unwindApp pat, outerIndexRef val) of
-      ((Ref _ (DataCon _ _) cn, args), Just idx) =>
-        mapMaybe (\(ai, a) => case a of
-          Local _ _ i _ => (\bp => (idx, bp, cn, ai, length args)) <$> binderPos k i
-          _             => Nothing) (zip [0 .. length args] args)
-      _ => []
-
-    meet : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> Meeting
-    meet _ _ (Erased _ _)            = MkMeeting [] []
-    meet k (As _ _ _ p) val          = meet k p val
-    meet k pat (As _ _ _ v)          = meet k pat v
-    meet k (Local _ _ i _) val       = MkMeeting (maybe [] (\bp => [(bp, val)]) (binderPos k i)) []
-    meet k (TDelayed _ r a) (TDelayed _ s b) = if r == s then meet k a b else MkMeeting [] []
-    meet k (App _ f a) (App _ g b)   = if sameConstructor f g then meet k f g <+> meet k a b else MkMeeting [] []
-    meet k pat val                   = MkMeeting [] (split k pat val)
+    meet _ _ (Erased _ _) acc = acc
+    meet k (As _ _ _ p) val acc = meet k p val acc
+    meet k pat (As _ _ _ v) acc = meet k pat v acc
+    meet k (Local _ _ i _) val acc = maybe acc (\bp => { binds $= ((bp, val) ::) } acc) (binderPos k i)
+    meet k (TDelayed _ r a) (TDelayed _ s b) acc = if r == s then meet k a b acc else acc
+    meet k (App _ f a) (App _ g b) acc =
+      if maybe False (\key => spineKey g == Just key) (spineKey f) then args k f g (meet k a b acc) else acc
+    meet k pat val acc =
+      let Just idx = outerIndexRef val | _ => acc
+          (Ref _ (DataCon _ _) cn, ts) = unwindApp pat | _ => acc
+          n = length ts
+          add = mapMaybe (\(ai, a) => case a of
+            Local _ _ i _ => (\bp => (idx, bp, cn, ai, n)) <$> binderPos k i
+            _ => Nothing) (zip [0 .. n] ts)
+      in { splits $= (add ++) } acc
 
 ||| The binders an outer index, or a term over some, stands for.
 export
@@ -225,7 +244,7 @@ indexLinks : Meeting -> List (Nat, Either Nat ClosedTerm)
 indexLinks met = mapMaybe (\(bp, val) => (bp,) <$> maybe (toMaybe (hasIdx val) (Right val)) (Just . Left) (outerIndexRef val)) met.binds
   where
     hasIdx : ClosedTerm -> Bool
-    hasIdx (Ref _ Bound (MN _ k)) = k >= 0
+    hasIdx (Ref _ Bound (MN nm k)) = indexNeutral nm k
     hasIdx (App _ f a) = hasIdx f || hasIdx a
     hasIdx (As _ _ _ p) = hasIdx p
     hasIdx (TDelayed _ _ t) = hasIdx t
@@ -237,100 +256,76 @@ refinements : Meeting -> List (Nat, Nat, Nat)
 refinements met = mapMaybe (\(bp, val) => (\(idx, d) => (idx, bp, d)) <$> peelSucc 0 val) met.binds
   where
     peelSucc : Nat -> ClosedTerm -> Maybe (Nat, Nat)
-    peelSucc d (App _ (Ref _ (DataCon _ _) cn) arg) = case knownRoot (dropAllNS cn) of Just KS => peelSucc (S d) arg; _ => Nothing
+    peelSucc d (App _ (Ref _ (DataCon _ _) cn) arg) = if classifyDataCon cn == Just DCS then peelSucc (S d) arg else Nothing
     peelSucc d (As _ _ _ p)                         = peelSucc d p
     peelSucc d tm                                   = (, d) <$> outerIndexRef tm
 
-||| Extract outer variable equalities implied by unifying two terms under
-||| constructor injectivity (e.g. `Found x` and `Found y` yield `(x, y)`).
-public export covering
-injectiveEqualities : {0 ss : Scope} -> Term ss -> Term ss -> List (Nat, Nat)
-injectiveEqualities raw1 raw2 = case (stripWrap raw1, stripWrap raw2) of
-  (TDelayed _ _ a, TDelayed _ _ b) => injectiveEqualities a b
-  (t1, t2) => case (outerIndexRef t1, outerIndexRef t2) of
-    (Just i1, Just i2) => if i1 == i2 then [] else [(i1, i2), (i2, i1)]
-    _ => case (unwindApp t1, unwindApp t2) of
-      ((Ref _ (DataCon tag1 _) n1, as1), (Ref _ (DataCon tag2 _) n2, as2)) =>
-        if tag1 == tag2 && n1 == n2 && length as1 == length as2 then concat (zipWith injectiveEqualities as1 as2) else []
-      ((Ref _ (TyCon _) n1, as1), (Ref _ (TyCon _) n2, as2)) =>
-        if n1 == n2 && length as1 == length as2 then concat (zipWith injectiveEqualities as1 as2) else []
-      _ => []
+export
+rows : Ord k => List (k, a) -> SortedMap k (List a)
+rows = foldl (\m, (k, v) => SortedMap.insertWith (++) k [v] m) SortedMap.empty
 
-||| Outer indices that are equal because one binder stands for both (`Refl` at
-||| `Found x = Found y` yields `(x, y)`).
-public export covering
-equalities : Meeting -> List (Nat, Nat)
-equalities met = go met.binds
+-- In each column a spanning star suffices. Descend only through the same
+-- constructor at the same position. An opaque function contributes no edges.
+export covering
+injectiveEqualities : List ClosedTerm -> List (Nat, Nat)
+injectiveEqualities [] = []
+injectiveEqualities [_] = []
+injectiveEqualities ts =
+  let edges = case mapMaybe outerIndexRef ts of
+        [] => []
+        i :: js => concatMap (\j => if i == j then [] else [(i, j), (j, i)]) js
+  in edges ++ concatMap injectiveEqualities (SortedMap.values (rows (concatMap children ts)))
   where
-    go : List (Nat, ClosedTerm) -> List (Nat, Nat)
-    go [] = []
-    go ((bp, t) :: rest) = concatMap (\(other, u) => if bp == other then injectiveEqualities t u else []) rest ++ go rest
+    children : ClosedTerm -> List (Either Nat (SpineKey, Nat), ClosedTerm)
+    children t = case stripWrap t of
+      TDelayed _ r x => [(Left (case r of LInf => 0; LLazy => 1; LUnknown => 2), x)]
+      app@(App {}) => case spineKey app of
+        Just k => let args = snd (unwindApp app) in
+          zipWith (\i, arg => (Right (k, i), arg)) [0 .. length args] args
+        Nothing => []
+      _ => []
 
 ||| Extract `Equal lhs rhs` field types from a constructor's Pi telescope,
 ||| expressing references to earlier constructor binders `j` as `Ref Bound (MN Kx j)`.
 public export covering
 ctorEqWitnesses : ClosedTerm -> List (ClosedTerm, ClosedTerm)
-ctorEqWitnesses = go 0 []
+ctorEqWitnesses = go 0
   where
-    closeEarlier : {0 vs : Scope} -> Nat -> List ClosedTerm -> Term vs -> Maybe ClosedTerm
-    closeEarlier d env (Local _ _ k _) =
-      if k >= d then getAt (minus k d) env else Nothing
-    closeEarlier d env (Ref fc nt n) = Just (Ref fc nt n)
-    closeEarlier d env (App fc f a) = [| App (pure fc) (closeEarlier d env f) (closeEarlier d env a) |]
-    closeEarlier d env (As fc u a p) = [| As (pure fc) (pure u) (closeEarlier d env a) (closeEarlier d env p) |]
-    closeEarlier _ _ (Erased fc Placeholder) = Just (Erased fc Placeholder)
-    closeEarlier _ _ (Erased fc Impossible) = Just (Erased fc Impossible)
-    closeEarlier _ _ (PrimVal fc c) = Just (PrimVal fc c)
-    closeEarlier _ _ (TType fc u) = Just (TType fc u)
-    closeEarlier d env (TDelayed fc r t) = TDelayed fc r <$> closeEarlier d env t
-    closeEarlier _ _ _ = Nothing
+    closeEarlier : Nat -> Term vs -> Maybe ClosedTerm
+    closeEarlier d (Local _ _ k _) = (\p => Ref EmptyFC Bound (MN (known Kx) (cast p))) <$> binderPos d k
+    closeEarlier _ (Ref fc nt n) = Just (Ref fc nt n)
+    closeEarlier d (App fc f a) = [| App (pure fc) (closeEarlier d f) (closeEarlier d a) |]
+    closeEarlier d (As fc u a p) = [| As (pure fc) (pure u) (closeEarlier d a) (closeEarlier d p) |]
+    closeEarlier _ (Erased fc Placeholder) = Just (Erased fc Placeholder)
+    closeEarlier _ (Erased fc Impossible) = Just (Erased fc Impossible)
+    closeEarlier _ (PrimVal fc c) = Just (PrimVal fc c)
+    closeEarlier _ (TType fc u) = Just (TType fc u)
+    closeEarlier d (TDelayed fc r t) = TDelayed fc r <$> closeEarlier d t
+    closeEarlier _ _ = Nothing
 
-    isEqName : Name -> Bool
-    isEqName tn =
-      elem tn [NS builtinNS (knownUN KEqual), NS builtinNS (knownUN KHomoEq), NS builtinNS (knownUN KHeteroEq)]
+    witness : Nat -> Term vs -> Maybe (ClosedTerm, ClosedTerm)
+    witness d (App _ (App _ h lhs) rhs) = do
+      (Ref _ nt (NS ns n), args) <- pure (unwindApp h) | _ => Nothing
+      guard (ns == builtinNS && elem n [knownUN KEqual, knownUN KHomoEq, knownUN KHeteroEq])
+      guard (case nt of TyCon _ => True; Func => True; _ => False)
+      guard (case args of [_] => True; [_, _] => True; _ => False)
+      [| MkPair (closeEarlier d lhs) (closeEarlier d rhs) |]
+    witness _ _ = Nothing
 
-    eqSides : {0 vs : Scope} -> Term vs -> Maybe (Term vs, Term vs)
-    eqSides dom = case unwindApp dom of
-      (Ref _ nt tn, args) => case (nt, isEqName tn, args) of
-        (TyCon _, True, [_, _, l, r]) => Just (l, r)
-        (Func,    True, [_, _, l, r]) => Just (l, r)
-        (TyCon _, True, [_, l, r])    => Just (l, r)
-        (Func,    True, [_, l, r])    => Just (l, r)
-        _                             => Nothing
-      _ => Nothing
-
-    go : {0 vs : Scope} -> Nat -> List ClosedTerm -> Term vs -> List (ClosedTerm, ClosedTerm)
-    go pos env (Bind _ _ (Pi _ _ _ dom) sc) =
-      let here = case eqSides dom of
-                   Just (lhs, rhs) =>
-                     maybe [] (\p => [p]) [| MkPair (closeEarlier 0 env lhs) (closeEarlier 0 env rhs) |]
-                   Nothing => []
-      in here ++ go (S pos) (Ref EmptyFC Bound (MN (known Kx) (cast pos)) :: env) sc
-    go _ _ _ = []
+    go : Nat -> Term vs -> List (ClosedTerm, ClosedTerm)
+    go pos (Bind _ _ (Pi _ _ _ dom) sc) =
+      let rest = go (S pos) sc in maybe rest (:: rest) (witness pos dom)
+    go _ _ = []
 
 ||| Compare a `Nat` constructor (`Z`/`S`) against a nonnegative integer literal.
 public export
 natConVsInt : {0 vs : Scope} -> Name -> List (Term vs) -> Integer -> Maybe (Either Bool (Term vs, Integer))
 natConVsInt cn args n =
   if n < 0 then Nothing
-  else case (knownRoot (dropAllNS cn), args) of
-    (Just KZ, [])  => Just (Left (n == 0))
-    (Just KS, [p]) => Just (if n == 0 then Left False else Right (p, n - 1))
+  else case (classifyDataCon cn, args) of
+    (Just DCZ, [])  => Just (Left (n == 0))
+    (Just DCS, [p]) => Just (if n == 0 then Left False else Right (p, n - 1))
     _              => Nothing
-
-headKind : {0 ws : Scope} -> Term ws -> Maybe Nat
-headKind (Ref _ (TyCon _) _)     = Just 0
-headKind (Ref _ (DataCon _ _) _) = Just 1
-headKind (PrimVal _ _)           = Just 2
-headKind (Bind _ _ (Pi {}) _)    = Just 3
-headKind (TDelayed {})           = Just 4
-headKind _                       = Nothing
-
-public export
-headConflict : {0 ws1, ws2 : Scope} -> Term ws1 -> Term ws2 -> Bool
-headConflict a b = case (headKind a, headKind b) of
-  (Just x, Just y) => x /= y && (x == 0 || y == 0 || ((x == 2 || y == 2) && x /= 4 && y /= 4))
-  _ => False
 
 -- An evaluated natural is its maker applied to a number.
 bare : Term vs -> Term vs
@@ -348,10 +343,10 @@ termCompat rawP rawV = case (bare rawP, bare rawV) of
   (TDelayed _ _ a, TDelayed _ _ b) => termCompat a b
   (Bind _ _ (Pi _ _ _ a) b, Bind _ _ (Pi _ _ _ c) d) => termCompat a c && termCompat b d
   (pat, val) => case (unwindApp pat, unwindApp val) of
-    ((Ref _ (TyCon _) pn, pArgs), (Ref _ (TyCon _) vn, vArgs)) =>
-      pn == vn && all (\(p, v) => termCompat p v) (zip pArgs vArgs)
-    ((Ref _ (DataCon _ _) pn, pArgs), (Ref _ (DataCon _ _) vn, vArgs)) =>
-      pn == vn && all (\(p, v) => termCompat p v) (zip pArgs vArgs)
+    ((Ref _ (TyCon a) pn, ps), (Ref _ (TyCon b) vn, vs)) =>
+      pn == vn && a == b && spine ps vs
+    ((Ref _ (DataCon i a) pn, ps), (Ref _ (DataCon j b) vn, vs)) =>
+      pn == vn && i == j && a == b && spine ps vs
     ((Ref _ (DataCon _ _) pn, pArgs), (PrimVal _ (BI n), [])) =>
       case natConVsInt pn pArgs n of
         Just (Left same)       => same
@@ -364,4 +359,23 @@ termCompat rawP rawV = case (bare rawP, bare rawV) of
     -- A primitive type is a constant or a name.
     ((PrimVal _ (PrT c), []), (Ref _ (TyCon _) n, _)) => isConstantType n == Just c
     ((Ref _ (TyCon _) n, _), (PrimVal _ (PrT c), [])) => isConstantType n == Just c
+    ((Ref _ (TyCon _) _, _), (h, _)) => openToType h
+    ((h, _), (Ref _ (TyCon _) _, _)) => openToType h
+    ((PrimVal {}, _), (h, _)) => openToConstant h
+    ((h, _), (PrimVal {}, _)) => openToConstant h
     _ => True
+  where
+    spine : List (Term xs) -> List (Term ys) -> Bool
+    spine [] [] = True
+    spine (p :: ps) (v :: vs) = termCompat p v && spine ps vs
+    spine _ _ = False
+
+    openToConstant : Term xs -> Bool
+    openToConstant (Bind _ _ (Pi {}) _) = False
+    openToConstant (Ref _ (DataCon _ _) _) = False
+    openToConstant _ = True
+
+    openToType : Term xs -> Bool
+    openToType (PrimVal {}) = False
+    openToType (TDelayed {}) = False
+    openToType t = openToConstant t

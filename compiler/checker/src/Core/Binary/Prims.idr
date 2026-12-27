@@ -474,11 +474,9 @@ getNatural {b} = coreResult $ \w =>
 -- A number of either sign as one of none: twice it, or twice its negation
 -- less one, so that one near zero of either sign is short.
 
-export
 unsignedOf : Int -> Nat
 unsignedOf n = cast (if n >= 0 then 2 * n else -2 * n - 1)
 
-export
 eitherSignOf : Int -> Int
 eitherSignOf z = if z `mod` 2 == 0 then z `div` 2 else -(z `div` 2) - 1
 

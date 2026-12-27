@@ -1430,7 +1430,7 @@ buildMeasuredKey p sku fg d seed srcD compD toolD tile =
        (dim d.mExtent, dim d.nExtent, dim d.kExtent)
        (dim d.lhsStride, rhsD, dim d.outStride)
        (if gpuBackend p == BackendMetal then "metal_device" else "ptx_global")
-       (numericContractOf d seed)
+       (numericContractOf d seed tile.tileKind)
        (maxStaticSharedOf (gpuLimits p).shared)
        srcD compD toolD tile
 

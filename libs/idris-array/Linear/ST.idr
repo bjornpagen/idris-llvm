@@ -335,10 +335,9 @@ freezeSTArray (MkSTArray len slots) = MkST (\st =>
 -- Unboxed 2-word `meta` (`[0] = len/hi`, `[1] = cap`) paired with a 1-slot
 -- backing pointer keeps capacity and storage mutation free of heap wrapper
 -- cells and managed `ArrayData Nat` refcount/BigInt overhead on every access.
-growCapPrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> (live : Int) -> (need : Nat) -> PrimIO (ArrayData (Maybe a))
-growCapPrim meta bufRef live need w =
-  let MkIORes cap w1 = prim__arrayGet meta 1 w
-      MkIORes slots w2 = prim__arrayGet bufRef 0 w1
+growCapPrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> (live, cap : Int) -> Nat -> PrimIO (ArrayData (Maybe a))
+growCapPrim meta bufRef live cap need w =
+  let MkIORes slots w2 = prim__arrayGet bufRef 0 w
       newCapNat = roomFor (cast cap) need
       newCap = cast {to = Int} newCapNat
       MkIORes fresh w3 = prim__newArray newCap Nothing w2
@@ -368,21 +367,23 @@ newSlotsPrim build initCap w =
       MkIORes bufRef w4 = prim__newArray 1 slots w3
   in MkIORes (build meta bufRef) w4
 
+-- The slow path alone takes the backing reference into a resize. Both
+-- paths pass the resulting slots and the world directly to the writer.
+appendSlot : ArrayData Int -> ArrayData (Maybe a) -> Int -> a -> PrimIO Nat
+appendSlot meta slots len x w =
+  let MkIORes _ w1 = prim__arraySet slots len (Just x) w
+      MkIORes _ w2 = prim__arraySet meta 0 (len + 1) w1
+  in MkIORes (cast len) w2
+
 pushVecPrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> a -> PrimIO Nat
 pushVecPrim meta bufRef x w =
   let MkIORes len w1 = prim__arrayGet meta 0 w
       MkIORes cap w2 = prim__arrayGet meta 1 w1
-  in case len < cap of
-       True =>
-         let MkIORes slots w3 = prim__arrayGet bufRef 0 w2
-             MkIORes _ w4 = prim__arraySet slots len (Just x) w3
-             MkIORes _ w5 = prim__arraySet meta 0 (len + 1) w4
-         in MkIORes (cast len) w5
-       False =>
-         let MkIORes slots w3 = growCapPrim meta bufRef len (S (cast len)) w2
-             MkIORes _ w4 = prim__arraySet slots len (Just x) w3
-             MkIORes _ w5 = prim__arraySet meta 0 (len + 1) w4
-         in MkIORes (cast len) w5
+  in if len < cap
+       then let MkIORes slots w3 = prim__arrayGet bufRef 0 w2
+            in appendSlot meta slots len x w3
+       else let MkIORes slots w3 = growCapPrim meta bufRef len cap (S (cast len)) w2
+            in appendSlot meta slots len x w3
 
 popVecPrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> PrimIO (Maybe a)
 popVecPrim meta bufRef w =
@@ -524,10 +525,9 @@ export
 data STTable : (0 s : Type) -> Type -> Type where
   MkSTTable : (meta : ArrayData Int) -> (bufRef : ArrayData (ArrayData (Maybe a))) -> STTable s a
 
-insertTablePrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> Nat -> a -> PrimIO Int
-insertTablePrim meta bufRef k v w =
-  let MkIORes hi w1 = prim__arrayGet meta 0 w
-      MkIORes cap w2 = prim__arrayGet meta 1 w1
+putTablePrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> Int -> Nat -> a -> PrimIO Int
+putTablePrim meta bufRef hi k v w =
+  let MkIORes cap w2 = prim__arrayGet meta 1 w
   in if k < cast cap
        then let ki = cast {to = Int} k
                 MkIORes slots w3 = prim__arrayGet bufRef 0 w2
@@ -536,11 +536,15 @@ insertTablePrim meta bufRef k v w =
             in if need > hi
                  then let MkIORes _ w5 = prim__arraySet meta 0 need w4 in MkIORes 0 w5
                  else MkIORes 0 w4
-       else let MkIORes slots w3 = growCapPrim meta bufRef hi (S k) w2
+       else let MkIORes slots w3 = growCapPrim meta bufRef hi cap (S k) w2
                 ki = cast {to = Int} k
                 MkIORes _ w4 = prim__arraySet slots ki (Just v) w3
                 MkIORes _ w5 = prim__arraySet meta 0 (ki + 1) w4
             in MkIORes 0 w5
+
+insertTablePrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> Nat -> a -> PrimIO Int
+insertTablePrim meta bufRef k v w =
+  let MkIORes hi w1 = prim__arrayGet meta 0 w in putTablePrim meta bufRef hi k v w1
 
 deleteTablePrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> Nat -> PrimIO Int
 deleteTablePrim meta bufRef k w =
@@ -551,44 +555,27 @@ deleteTablePrim meta bufRef k w =
             in MkIORes 0 w3
        else MkIORes 0 w1
 
-readIfInRange : Bool -> ArrayData (Maybe a) -> Int -> PrimIO (Maybe a)
-readIfInRange True  slots i w = prim__arrayGet slots i w
-readIfInRange False _     _ w = MkIORes Nothing w
-
+-- Below hi the slot exists, but a gap or a deletion still reads Nothing.
+-- Its replacement cannot change hi. Only a new entry beyond it can grow.
 modifyTablePrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> Nat -> (Maybe a -> Maybe a) -> PrimIO Int
 modifyTablePrim meta bufRef k f w =
   let MkIORes hi w1 = prim__arrayGet meta 0 w
-      MkIORes cap w2 = prim__arrayGet meta 1 w1
-      MkIORes slots w3 = prim__arrayGet bufRef 0 w2
-      inHi = k < cast hi
-      ki = if inHi then cast {to = Int} k else 0
-      MkIORes cur w4 = readIfInRange inHi slots ki w3
-  in case f cur of
-       Nothing =>
-         if inHi
-           then let MkIORes _ w5 = prim__arraySet slots ki Nothing w4 in MkIORes 0 w5
-           else MkIORes 0 w4
-       Just v' =>
-         if k < cast cap
-           then let ki' = cast {to = Int} k
-                    MkIORes _ w5 = prim__arraySet slots ki' (Just v') w4
-                    need = ki' + 1
-                in if need > hi
-                     then let MkIORes _ w6 = prim__arraySet meta 0 need w5 in MkIORes 0 w6
-                     else MkIORes 0 w5
-           else let MkIORes fresh w5 = growCapPrim meta bufRef hi (S k) w4
-                    ki' = cast {to = Int} k
-                    MkIORes _ w6 = prim__arraySet fresh ki' (Just v') w5
-                    MkIORes _ w7 = prim__arraySet meta 0 (ki' + 1) w6
-                in MkIORes 0 w7
+  in if k < cast hi
+       then let ki = cast {to = Int} k
+                MkIORes slots w2 = prim__arrayGet bufRef 0 w1
+                MkIORes cur w3 = prim__arrayGet slots ki w2
+                MkIORes _ w4 = prim__arraySet slots ki (f cur) w3
+            in MkIORes 0 w4
+       else case f Nothing of
+              Nothing => MkIORes 0 w1
+              Just v => putTablePrim meta bufRef hi k v w1
 
-collectTableBack : ArrayData (Maybe a) -> (idx : Nat) -> (slot : Int) -> (left : Nat) ->
-                   List (Nat, a) -> PrimIO (List (Nat, a))
-collectTableBack _ _ _ Z acc w = MkIORes acc w
-collectTableBack slots idx slot (S left) acc w =
+collectTableBack : ArrayData (Maybe a) -> Int -> Nat -> List (Nat, a) -> PrimIO (List (Nat, a))
+collectTableBack _ _ Z acc w = MkIORes acc w
+collectTableBack slots slot (S left) acc w =
   let MkIORes mv w1 = prim__arrayGet slots slot w
-      acc1 = case mv of Just v => (idx, v) :: acc; Nothing => acc
-  in collectTableBack slots (pred idx) (slot - 1) left acc1 w1
+      acc1 = case mv of Just v => (left, v) :: acc; Nothing => acc
+  in collectTableBack slots (slot - 1) left acc1 w1
 
 toListTablePrim : ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> PrimIO (List (Nat, a))
 toListTablePrim meta bufRef w =
@@ -596,8 +583,7 @@ toListTablePrim meta bufRef w =
   in if hi <= 0
        then MkIORes [] w1
        else let MkIORes slots w2 = prim__arrayGet bufRef 0 w1
-                last = hi - 1
-            in collectTableBack slots (cast last) last (cast hi) [] w2
+            in collectTableBack slots (hi - 1) (cast hi) [] w2
 
 foldSlotsFrom : Nat -> (acc -> Nat -> a -> acc) -> acc -> ArrayData Int -> ArrayData (ArrayData (Maybe a)) -> PrimIO acc
 foldSlotsFrom start f z meta bufRef w =

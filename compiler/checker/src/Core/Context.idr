@@ -1643,6 +1643,12 @@ setIsEscapeHatch : {auto c : Ref Ctxt Defs} ->
 setIsEscapeHatch fc n = changeDef fc n { isEscapeHatch := True }
 
 export
+isTrustedTotal : GlobalDef -> Bool
+isTrustedTotal gd = case (gd.totality.isTerminating, gd.totality.isCovering) of
+  (IsTerminating, IsCovering) => not gd.isEscapeHatch
+  _ => False
+
+export
 setFlag : {auto c : Ref Ctxt Defs} ->
         FC -> Name -> DefFlag -> Core ()
 setFlag fc n fl = changeDef fc n { flags $= \fs => fl :: filter (/= fl) fs }
@@ -1916,24 +1922,25 @@ setVisible : {auto c : Ref Ctxt Defs} ->
              Namespace -> Core ()
 setVisible nspace = update Ctxt { gamma->visibleNS $= SortedMap.insert nspace () }
 
--- Return True if the given namespace is visible in the context (meaning
--- the namespace itself, and any namespace it's nested inside)
+-- A generated block lives in its file's namespace even when that file
+-- declares Main. Its provenance opens only the block, never the namespace.
 export
-isVisible : {auto c : Ref Ctxt Defs} ->
-            Namespace -> Core Bool
-isVisible nspace
-    = do defs <- get Ctxt
-         -- Visible if a namespace in scope is a parent of the one asked
-         -- about. Every namespace the current one is nested in is nested in
-         -- its outermost one, so one of them is
-         -- a parent exactly when that one is; then the nested namespaces,
-         -- searched as held; then the imported ones, a set asked once for
-         -- each namespace the one asked about is nested in.
-         let visible = \v => isParentOf v nspace
-         pure (maybe False visible (outermost (currentNS defs))
-               || holdsForSome visible (nestedNS defs)
-               || holdsForSome (\p => isJust (SortedMap.lookup p (visibleNS (gamma defs))))
-                               (parentsOf nspace))
+visibilityError : Defs -> FC -> GlobalDef -> Maybe Error
+visibilityError defs fc def = case def.fullname of
+  n@(NS ns x) =>
+    let encloses = \p => isParentOf p ns
+        imported = \p => isJust (SortedMap.lookup p defs.gamma.visibleNS)
+        here = case (def.belongsTo, x) of
+          (BlockOf _, CaseBlock {}) => ns == defs.ownNS
+          (BlockOf _, WithBlock {}) => ns == defs.ownNS
+          _ => False
+    in if here then Nothing
+       else if maybe False encloses (outermost defs.currentNS)
+            || holdsForSome encloses defs.nestedNS || holdsForSome imported (parentsOf ns)
+         then if visibleInAny (defs.currentNS :: defs.nestedNS) n (collapseDefault def.visibility)
+                then Nothing else Just (InvisibleName fc n Nothing)
+         else Just (InvisibleName fc n (Just ns))
+  _ => Nothing
 
 -- Get the next entry id in the context (this is for recording where to go
 -- back to when backtracking in the elaborator)

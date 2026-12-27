@@ -4,9 +4,11 @@ module Core.Env
 
 import Core.TT
 import Data.List
+import Data.List.HasLength as L
+import Data.Nat
 import Data.SnocList
 
-import Libraries.Data.List.SizeOf
+import public Libraries.Data.List.SizeOf
 
 import Libraries.Data.SnocList.SizeOf
 
@@ -57,54 +59,52 @@ getErased env = go env [<] where
          then mkVarChiply p :: go bs (p :< _)
          else go bs (p :< _)
 
-||| A variable of the scope, with the multiplicity of its binder. Its name
-||| is the scope's, found equal as a value to the one looked for.
-public export
-data IsDefined : Scope -> Type where
-  MkIsDefined : {idx : Nat} -> {0 n : Name} -> RigCount -> (0 p : IsVar n idx vars) ->
-                IsDefined vars
-
-export
-defined : {vars : _} ->
-          (n : Name) -> Env Term vars ->
-          Maybe (IsDefined vars)
-defined n [] = Nothing
-defined {vars = x :: xs} n (b :: env)
-    = if n == x
-         then Just (MkIsDefined (multiplicity b) First)
-         else do MkIsDefined rig prf <- defined n env
-                 pure (MkIsDefined rig (Later prf))
-
-||| A binder looked up in an environment, kept in its defining tail scope
-||| alongside the tail environment and the prefix size (`pref ++ tail = vars`),
-||| so callers can inspect or weaken only what they need without allocating
-||| intermediate name lists or copying the binder's AST upfront.
+||| The binder in its defining scope. Its shift includes the binder itself,
+||| so the same count locates the variable and weakens its type on demand.
 public export
 data BinderTail : (tm : Scoped) -> Scope -> Type where
-  MkBinderTail : {0 pref, tail : Scope} ->
+  MkBinderTail : {0 pref, tail : Scope} -> {0 n : Name} ->
                  (0 same : pref ++ tail = vars) ->
                  (shift : List.SizeOf.SizeOf pref) ->
                  (binder : Binder (tm tail)) ->
-                 (tailEnv : Env tm tail) ->
+                 (0 p : IsVar n (size shift `minus` 1) vars) ->
                  BinderTail tm vars
+
+||| The innermost matching name, together with the binder found there.
+export
+defined : {vars : _} -> Name -> Env Term vars -> Maybe (BinderTail Term vars)
+defined n env = go [<] env
+  where
+    go : {0 seen : SnocList Name} -> {vs : Scope} ->
+         SizeOf seen -> Env Term vs -> Maybe (BinderTail Term (seen <>> vs))
+    go _ [] = Nothing
+    go {vs = x :: xs} sz@(MkSizeOf i p) (b :: bs)
+        = if n == x
+             then Just $ MkBinderTail {pref = (seen :< x) <>> []} {tail = xs}
+                    (sym (chipsAsListAppend (seen :< x) xs))
+                    (MkSizeOf (S i) (rewrite sym (plusZeroRightNeutral (S i)) in
+                                     hlChips {sx = seen :< x} {ys = []} (S p) L.Z))
+                    b (rewrite minusZeroRight i in mkIsVarChiply {nm = x} {outer = xs} p)
+             else go (sz :< x) bs
+
+binderAt : {idx : Nat} -> (0 p : IsVar x idx vars) -> Env tm vars ->
+           Binder (tm (drop (S idx) vars))
+binderAt {idx = Z} First (b :: _) = b
+binderAt {idx = S k} (Later p) (_ :: bs) = binderAt p bs
+
+0 splitAtVar : {0 vs : Scope} -> IsVar x i vs ->
+               ((take (S i) vs ++ drop (S i) vs = vs), LHasLength (S i) (take (S i) vs))
+splitAtVar First = (Refl, L.S L.Z)
+splitAtVar {vs = v :: vs} (Later p)
+    = let (eq, len) = splitAtVar p in (cong (v ::) eq, L.S len)
 
 export
 getBinderTail : {0 x : Name} -> {0 vars : _} -> {idx : Nat} ->
-                (0 p : IsVar x idx vars) -> Env tm vars ->
-                BinderTail tm vars
-getBinderTail p env = go [<] p env
-  where
-    go : {0 seen : SnocList Name} -> {0 vs : Scope} -> {idx : Nat} ->
-         SnocList.SizeOf.SizeOf seen ->
-         (0 p : IsVar x idx vs) -> Env tm vs ->
-         BinderTail tm (seen <>> vs)
-    go {vs = _ :: tail} sz First (b :: env)
-        = MkBinderTail {pref = (seen :< x) <>> []} {tail}
-                       (sym (chipsAsListAppend (seen :< x) tail))
-                       ((sz :< x) <>> List.SizeOf.zero)
-                       b env
-    go {vs = v :: tail} sz (Later lp) (_ :: env)
-        = go (sz :< v) lp env
+                (0 p : IsVar x idx vars) -> Env tm vars -> BinderTail tm vars
+getBinderTail {idx} p env
+    = MkBinderTail {pref = take (S idx) vars} {tail = drop (S idx) vars}
+                   (fst (splitAtVar p)) (MkSizeOf (S idx) (snd (splitAtVar p)))
+                   (binderAt p env) (rewrite minusZeroRight idx in p)
 
 ||| The value of the `let` that binds the local at `p`, weakened to the
 ||| reader's scope when it is read; nothing where another binder binds it.
@@ -120,22 +120,19 @@ letValueAt el env
 
 export
 getBinderLoc : {0 vars : Scope} -> {idx : Nat} -> (0 p : IsVar x idx vars) -> Env tm vars -> FC
-getBinderLoc {idx = Z}   First     (b :: _)   = binderLoc b
-getBinderLoc {idx = S k} (Later p) (_ :: env) = getBinderLoc p env
+getBinderLoc p env = binderLoc (binderAt p env)
 
 ||| What a local stands for, read off its binder, which is not weakened to
 ||| the reader's scope since only its kind is read.
 export
 rigidityAt : {idx : Nat} -> (0 p : IsVar x idx vars) -> Env tm vars -> Rigidity
-rigidityAt {idx = Z}   First     (b :: _)   = rigidity b
-rigidityAt {idx = S k} (Later p) (_ :: env) = rigidityAt p env
+rigidityAt p env = rigidity (binderAt p env)
 
 ||| The quantity a local's binder takes, read off the binder, which is not
 ||| weakened to the reader's scope since only its quantity is read.
 export
 multiplicityAt : {idx : Nat} -> (0 p : IsVar x idx vars) -> Env tm vars -> RigCount
-multiplicityAt {idx = Z}   First     (b :: _)   = multiplicity b
-multiplicityAt {idx = S k} (Later p) (_ :: env) = multiplicityAt p env
+multiplicityAt p env = multiplicity (binderAt p env)
 
 -- The binder a variable is generalised by: its own where that is a Pi.
 asPi : FC -> Binder (Term vars) -> Binder (Term vars)

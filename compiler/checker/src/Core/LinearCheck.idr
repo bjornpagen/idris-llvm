@@ -231,15 +231,11 @@ checkEnvUsage fc held s rig {vars = nm :: xs} (b :: env) usage uses tm = do
   rest <- checkEnvUsage fc held (s :< nm) rig env usage uses tm
   pure (if taken then pos :: rest else rest)
 
--- The binder a term's type has where the term has this one: none where the
--- term is itself a type, whose own type is its binder's.
-typeBinder : Binder (Term vars) -> Maybe (Binder (Term vars))
-typeBinder (Lam fc c x ty) = Just (Pi fc c x ty)
-typeBinder (PVar fc c _ ty) = Just (PVTy fc c ty)
-typeBinder b@(Let {}) = Just b
-typeBinder b@(PLet {}) = Just b
-typeBinder (Pi {}) = Nothing
-typeBinder (PVTy {}) = Nothing
+localUses : {vars : Scope} -> {idx : Nat} -> (0 p : IsVar x idx vars) ->
+            FC -> (available, rig : RigCount) -> Core (Usage vars)
+localUses p fc available rig = do
+  when (available < rig) (throw (LinearMisuse fc (nameAt p) available rig))
+  pure (if isLinear rig then [MkVar p] else [])
 
 -- Linearity checking of an already checked term. This serves two purposes:
 --  + Checking correct usage of linear bindings
@@ -253,9 +249,8 @@ mutual
            Core (Term vars, Glued vars, Usage vars)
   lcheck {vars} rig env tm@(Local fc _ _ prf)
       = do let MkBinderTail same shift b _ = getBinderTail prf env
-           let available = multiplicity b
-           when (available < rig) (throw (LinearMisuse fc (nameAt prf) available rig))
-           pure (tm, GlueTail same shift env (binderType b), if isLinear rig then [MkVar prf] else [])
+           uses <- localUses prf fc (multiplicity b) rig
+           pure (tm, GlueTail same shift env (binderType b), uses)
 
   lcheck rig env (Ref fc nt fn)
       = do Nothing <- unlisted nt fn | Just tm => lcheck rig env (embed tm)
@@ -293,15 +288,9 @@ mutual
               Just fn => lcheck rig env (expandMeta fc fn args)
               Nothing =>
                    if (case definition gdef of { Hole {} => True; _ => isErased rig })
-                      then do args' <- traverse erasedArg args
+                      then do args' <- traverse (erasedArg env) args
                               pure (Meta fc n idx args', GlueClosed env args' gdef.type, [])
                       else lcheckMeta rig env fc n idx args [] !(nfClosed defs env gdef.type)
-    where
-      -- A scoped local admits quantity zero and has no usage or hole to update.
-      -- Its discarded type would cost a walk to its binder for every argument.
-      erasedArg : Term vars -> Core (Term vars)
-      erasedArg t@(Local {}) = pure t
-      erasedArg t = fst <$> lcheck erased env t
 
   lcheck rig_in env (Bind fc nm b sc)
       = do (b', bt, usedb) <- lcheckBinder rig env b
@@ -317,7 +306,7 @@ mutual
            let (used_in, usedOutside) = closeScope usedsc
            ignore $ checkUse fc nm (multiplicity b') rig used_in first usedsc
                              (map weaken (getErased env')) sc' False
-           ty <- maybe (pure bt) (\b => gnf env . Bind fc nm b <$> getTerm sct) (typeBinder b')
+           ty <- either pure (\tb => gnf env . Bind fc nm tb <$> getTerm sct) bt
            pure (Bind fc nm b' sc', ty, interleave usedb usedOutside)
     where
       rig : RigCount
@@ -337,14 +326,14 @@ mutual
            lcheck rig env (expandMeta rc fn (getArgs tm))
 
   lcheck rig env (As fc s as pat)
-      = do (as', _, _) <- lcheck rig env as
+      = do (as', _) <- usedArg rig env as
            (pat', pty, u) <- lcheck rig env pat
            pure (As fc s as' pat', pty, u)
   lcheck rig env (TDelayed fc r ty)
-      = do (ty', _, u) <- lcheck rig env ty
+      = do (ty', u) <- usedArg rig env ty
            pure (TDelayed fc r ty', gType fc (MN (known Ktop) 0), u)
   lcheck rig env (TDelay fc d ty val)
-      = do (ty', _, _) <- lcheck erased env ty
+      = do ty' <- erasedArg env ty
            (val', gty, u) <- lcheck rig env val
            ty <- getTerm gty
            pure (TDelay fc d ty' val', gnf env (TDelayed fc d.reason ty), u)
@@ -365,32 +354,42 @@ mutual
       -- Not universe checking here, just use the top of the hierarchy
       = pure (TType fc u, gType fc (MN (known Ktop) 0), [])
 
-  lcheckBinder : {vars : _} ->
-                 {auto c : Ref Ctxt Defs} ->
-                 {auto u : Ref UST UState} ->
-                 RigCount -> Env Term vars ->
-                 Binder (Term vars) ->
-                 Core (Binder (Term vars), Glued vars, Usage vars)
-  lcheckBinder rig env (Lam fc c x ty)
-      = do (tyv, tyt, _) <- lcheck erased env ty
-           pure (Lam fc c x tyv, tyt, [])
-  lcheckBinder rig env (Let fc rigc val ty)
-      = do (tyv, tyt, _) <- lcheck erased env ty
-           (valv, valt, vs) <- lcheck (rig |*| evaluatedOnce rigc) env val
-           pure (Let fc (letQuantity env rigc vs) valv tyv, tyt, vs)
-  lcheckBinder rig env (Pi fc c x ty)
-      = do (tyv, tyt, _) <- lcheck (rig |*| c) env ty
-           pure (Pi fc c x tyv, tyt, [])
-  lcheckBinder rig env (PVar fc c p ty)
-      = do (tyv, tyt, _) <- lcheck erased env ty
-           pure (PVar fc c p tyv, tyt, [])
-  lcheckBinder rig env (PLet fc rigc val ty)
-      = do (tyv, tyt, _) <- lcheck erased env ty
-           (valv, valt, vs) <- lcheck (rig |*| evaluatedOnce rigc) env val
-           pure (PLet fc (letQuantity env rigc vs) valv tyv, tyt, vs)
-  lcheckBinder rig env (PVTy fc c ty)
-      = do (tyv, tyt, _) <- lcheck erased env ty
-           pure (PVTy fc c tyv, tyt, [])
+  -- A local has no holes to rewrite. At zero even its quantity is immaterial.
+  erasedArg : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+              Env Term vars -> Term vars -> Core (Term vars)
+  erasedArg _ t@(Local {}) = pure t
+  erasedArg env t = fst <$> lcheck erased env t
+
+  usedArg : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+            RigCount -> Env Term vars -> Term vars -> Core (Term vars, Usage vars)
+  usedArg Rig0 env t = (, []) <$> erasedArg env t
+  usedArg rig env t@(Local fc _ _ p) = (t,) <$> localUses p fc (multiplicityAt p env) rig
+  usedArg rig env t = do (t', _, uses) <- lcheck rig env t
+                         pure (t', uses)
+
+  -- A type binder gives its own type. A term binder wraps its body's type.
+  lcheckBinder : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                 RigCount -> Env Term vars -> Binder (Term vars) ->
+                 Core (Binder (Term vars), Either (Glued vars) (Binder (Term vars)), Usage vars)
+  lcheckBinder rig env b = case b of
+    Pi fc q p ty => do (t, gt, _) <- lcheck (rig |*| q) env ty
+                       pure (Pi fc q p t, Left gt, [])
+    PVTy fc q ty => do (t, gt, _) <- lcheck erased env ty
+                       pure (PVTy fc q t, Left gt, [])
+    Lam fc q p ty => do t <- erasedArg env ty
+                        pure (Lam fc q p t, Right (Pi fc q p t), [])
+    PVar fc q p ty => do t <- erasedArg env ty
+                         pure (PVar fc q p t, Right (PVTy fc q t), [])
+    Let fc q val ty => bound Let fc q val ty
+    PLet fc q val ty => bound PLet fc q val ty
+    where
+      bound : (FC -> RigCount -> Term vars -> Term vars -> Binder (Term vars)) ->
+              FC -> RigCount -> Term vars -> Term vars -> Core (Binder (Term vars), Either (Glued vars) (Binder (Term vars)), Usage vars)
+      bound mk fc q val ty = do
+        t <- erasedArg env ty
+        (v, uses) <- usedArg (rig |*| evaluatedOnce q) env val
+        let b' = mk fc (letQuantity env q uses) v t
+        pure (b', Right b', uses)
 
   -- Each clause proposes the actual quantities of the case function.
   -- Matching a constructor consumes its linear argument. Only a local
@@ -515,7 +514,7 @@ mutual
            -- Zero times any quantity is zero, so no function's type is
            -- computed to read an argument of an erased application.
            let False = isErased rig
-                | True => do (a', _) <- lcheck erased env a
+                | True => do a' <- erasedArg env a
                              pure (App fc f' a', gErased fc, [])
            defs <- get Ctxt
            fty <- getNF gfty
@@ -525,7 +524,7 @@ mutual
                      -- unrestricted context, because we'll be out of the
                      -- application without spending it
                    do let checkRig = rigf |*| rig
-                      (a', gaty, aused) <- lcheck checkRig env a
+                      (a', aused) <- usedArg checkRig env a
                       sc' <- applyScope defs scdone (toClosure defaultOpts env a')
                       pure (App fc f' a', glueBack defs env sc', interleave aused fused)
                 NApp _ (NRef _ n) _ =>
@@ -555,7 +554,7 @@ mutual
   lcheckMeta rig env fc n idx
              (arg :: args) chk (NBind _ _ (Pi _ rigf _ ty) sc)
       = do let checkRig = rigf |*| rig
-           (arg', gargTy, aused) <- lcheck checkRig env arg
+           (arg', aused) <- usedArg checkRig env arg
            defs <- get Ctxt
            sc' <- applyScope defs sc (toClosure defaultOpts env arg')
            (tm, gty, u) <- lcheckMeta rig env fc n idx args
@@ -583,7 +582,7 @@ linearCheck : {vars : _} ->
 linearCheck fc rig env tm
     = do logTerm "quantity" 5 "Linearity check on " tm
          logEnv "quantity" 5 "In env" env
-         (tm', _, used) <- lcheck rig env tm
+         (tm', used) <- usedArg rig env tm
          log "quantity" 5 $ "Used: " ++ show used
          ignore $ checkEnvUsage fc [] [<] rig env used (usesOf used) tm'
          pure tm'

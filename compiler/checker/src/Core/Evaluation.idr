@@ -8,11 +8,10 @@ module Core.Evaluation
 %prefix_record_projections off
 
 ||| Which definitions an evaluation unfolds by name or as a hole's
-||| solution: those the program's visibility lets it see, or every one. The
-||| positivity check trusts what `assert_total` is given, so it unfolds what
-||| is visible but keeps that.
+||| solution. Positivity keeps assertions. Inspecting a representation
+||| index must leave computations without a termination verdict stuck.
 public export
-data Unfolding = ByVisibility | Unrestricted | KeepsAssertions
+data Unfolding = ByVisibility | Unrestricted | KeepsAssertions | TotalDefinitions
 
 ||| Whether an evaluation runs every definition it unfolds (computing every
 ||| primitive, or only those every backend computes alike), or only those its

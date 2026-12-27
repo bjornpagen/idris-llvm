@@ -21,23 +21,21 @@
 ||| across definitions and no column grows under a read.
 |||
 ||| A read relies on facts of the nodes and the locations: how many slots a
-||| node's unfolding has, how many variables bound its locals, that a
-||| location's locale is in the table, that a slot names one of the
-||| locations, and that a root's slots are among them and its scope holds its
-||| locals. The numbers are the file's. The first two are decided of each node
-||| as it is linked to its children (`link`), the others by `placesOf` and
-||| `rootIn`, once, where the file is read. Every read after takes them,
-||| erased or in its type, and checks nothing.
+||| node's unfolding has, how many variables bound its locals, that a slot
+||| names one of the locations, and that a root's slots are among them and its
+||| scope holds its locals. The first two are worked out of each node from its
+||| children's as it is linked to them (`link`), a slot is read as a place in
+||| the table, and the last two are decided by `rootIn`, once, where the file
+||| is read. Every read after takes them, erased or in its type, and checks
+||| nothing.
 module Core.TT.Stored
 
 import Core.TT
-import Core.Binary.Tables
 
 import Array
 
 import Data.DPair
 import Data.Fin
-import Data.Fin.Properties
 import Data.List
 import Data.List.HasLength
 import Data.Maybe
@@ -66,8 +64,7 @@ data SBinderOf : Type -> Type where
   BPVTy : RigCount -> (ty : c) -> SBinderOf c
 
 ||| A node of a stored term without its location, its children by id while a
-||| definition is frozen and while a file is read, and the nodes themselves
-||| once it is linked.
+||| definition is frozen, and the nodes themselves once it is read.
 public export
 data NodeOf : Type -> Type where
   SLocal : (isLet : Maybe Bool) -> (idx : Nat) -> NodeOf c
@@ -82,17 +79,6 @@ data NodeOf : Type -> Type where
   SPrim : Constant -> NodeOf c
   SErased : WhyErased c -> NodeOf c
   SType : Name -> NodeOf c
-
-||| A binder of an arena of `n` nodes, as a file holds it.
-public export
-SBinder : Nat -> Type
-SBinder n = SBinderOf (Fin n)
-
-||| A node of an arena of `n` nodes, as a file holds it: each child is one of
-||| them.
-public export
-Node : Nat -> Type
-Node n = NodeOf (Fin n)
 
 -- Hash-consing table for freezing one definition's terms: 60-bit structural
 -- hash over a node's fields (its children by id) paired with exact structural
@@ -288,8 +274,7 @@ mutual
     LLoc : AllLaid hs m b -> AllLaid (ALoc :: hs) (S m) b
     LChild : Laid c k e -> LTE e (d + b) -> AllLaid hs m b -> AllLaid (AChild d c :: hs) (k + m) b
 
--- A node while its arena is read, with the slots and the bound the file
--- gives it.
+||| A node while its arena is read, with its slots and its bound.
 export
 record Linked where
   constructor MkLinked
@@ -309,7 +294,7 @@ record Linked where
 ||| locations there; and, for each slot, in the preorder of each term's
 ||| unfolding, the terms in the order they were frozen, which of them is
 ||| its, by its type, so a read of one checks nothing.
-export
+public export
 record Places where
   constructor MkPlaces
   locationCount : Nat
@@ -339,53 +324,61 @@ data Root : Scoped where
 data Holds : Type -> Type where
   Holding : (0 _ : p) -> Holds p
 
-0 equalReflects : (x, y : Nat) -> So (x == y) -> x = y
-equalReflects Z Z _ = Refl
-equalReflects (S x) (S y) same = cong S (equalReflects x y same)
-equalReflects Z (S _) Oh impossible
-equalReflects (S _) Z Oh impossible
-
--- One comparison each, the program's own, its proof erased.
-
-sameAs : (x, y : Nat) -> Maybe (Holds (x = y))
-sameAs x y = case choose (x == y) of
-  Left same => Just (Holding (equalReflects x y same))
-  Right _ => Nothing
-
 atMost : (x, y : Nat) -> Maybe (Holds (LTE x y))
 atMost x y = case choose (x < S y) of
   Left below => Just (Holding (fromLteSucc (ltOpReflectsLT x (S y) below)))
   Right _ => Nothing
 
--- The slots of what a node of bound `b` holds.
-record Sum (b : Nat) (hs : List (Held Stored)) where
+0 notBelow : (x, y : Nat) -> So (not (x < y)) -> LTE y x
+notBelow _ Z _ = LTEZero
+notBelow Z (S _) Oh impossible
+notBelow (S x) (S y) above = LTESucc (notBelow x y above)
+
+larger : (x, y : Nat) -> Subset Nat (\m => (LTE x m, LTE y m))
+larger x y = case choose (x < y) of
+  Left below => Element y (lteSuccLeft (ltOpReflectsLT x y below), reflexive)
+  Right above => Element x (reflexive, notBelow x y above)
+
+0 beyond : (d, e : Nat) -> LTE e (d + minus e d)
+beyond Z e = rewrite minusZeroRight e in reflexive
+beyond (S d) Z = LTEZero
+beyond (S d) (S e) = LTESucc (beyond d e)
+
+0 roomier : LTE b c -> AllLaid hs m b -> AllLaid hs m c
+roomier more LNil = LNil
+roomier more (LVar below hs) = LVar (transitive below more) (roomier more hs)
+roomier more (LLoc hs) = LLoc (roomier more hs)
+roomier more (LChild {d} laid within hs)
+    = LChild laid (transitive within (plusLteMonotoneLeft d _ _ more)) (roomier more hs)
+
+-- The slots and the bound of what a node holds.
+record Sum (hs : List (Held Stored)) where
   constructor MkSum
   slots : Nat
-  0 laid : AllLaid hs slots b
+  bound : Nat
+  0 laid : AllLaid hs slots bound
 
-nothing : Maybe (Sum b [])
-nothing = Just (MkSum 0 LNil)
+nothing : Sum []
+nothing = MkSum 0 0 LNil
 
--- A child before the rest, when the node's bound, as the file gives it, is
--- enough for the child's. The two are compared, and no bound is worked out:
--- a damaged file's may be too large to count to.
-child : {b : Nat} -> (d : Nat) -> (c : Linked) -> Maybe (Sum b hs) -> Maybe (Sum b (AChild d c.stored :: hs))
-child d c rest
-    = do MkSum slots laid <- rest
-         Holding within <- atMost c.bound (d + b)
-         pure (MkSum (c.slots + slots) (LChild c.laid within laid))
+child : (d : Nat) -> (c : Linked) -> Sum hs -> Sum (AChild d c.stored :: hs)
+child d c (MkSum slots bound laid)
+    = let Element b enough = larger (minus c.bound d) bound in
+          MkSum (c.slots + slots) b
+                (LChild c.laid (transitive (beyond d c.bound) (plusLteMonotoneLeft d _ _ (fst enough)))
+                        (roomier (snd enough) laid))
 
-children : {b : Nat} -> (cs : List Linked) -> Maybe (Sum b (map (AChild 0) (map Linked.stored cs)))
+children : (cs : List Linked) -> Sum (map (AChild 0) (map Linked.stored cs))
 children [] = nothing
 children (c :: cs) = child 0 c (children cs)
 
-piSum : {b : Nat} -> (p : PiInfo Linked) -> Maybe (Sum b hs) -> Maybe (Sum b (piHeld (map Linked.stored p) hs))
+piSum : (p : PiInfo Linked) -> Sum hs -> Sum (piHeld (map Linked.stored p) hs)
 piSum Implicit s = s
 piSum Explicit s = s
 piSum AutoImplicit s = s
 piSum (DefImplicit d) s = child 0 d s
 
-binderSum : {b : Nat} -> SBinderOf Linked -> Maybe (Sum b hs) -> (bnd : SBinderOf Stored ** Maybe (Sum b (binderHeld bnd hs)))
+binderSum : SBinderOf Linked -> Sum hs -> (bnd : SBinderOf Stored ** Sum (binderHeld bnd hs))
 binderSum (BLam c p ty) s = (BLam c (map stored p) ty.stored ** piSum p (child 0 ty s))
 binderSum (BLet c v ty) s = (BLet c v.stored ty.stored ** child 0 v (child 0 ty s))
 binderSum (BPi c p ty) s = (BPi c (map stored p) ty.stored ** piSum p (child 0 ty s))
@@ -393,91 +386,51 @@ binderSum (BPVar c p ty) s = (BPVar c (map stored p) ty.stored ** piSum p (child
 binderSum (BPLet c v ty) s = (BPLet c v.stored ty.stored ** child 0 v (child 0 ty s))
 binderSum (BPVTy c ty) s = (BPVTy c ty.stored ** child 0 ty s)
 
--- The node, when the file's numbers are its own: its slots exactly, and a
--- bound that is enough.
-counted : (slots, bound : Nat) -> (nd : NodeOf Stored) -> Maybe (Sum bound (heldBy nd)) -> Maybe Linked
-counted slots bound nd held
-    = do MkSum m laid <- held
-         Holding same <- sameAs slots (S m)
-         pure (MkLinked (Link nd) slots bound (replace {p = \k => Laid (Link nd) k bound} (sym same) (IsLaid laid)))
+whole : (nd : NodeOf Stored) -> Sum (heldBy nd) -> Linked
+whole nd (MkSum m b laid) = MkLinked (Link nd) (S m) b (IsLaid laid)
 
-||| A node of the children linked before it, with the slots and the bound a
-||| file gives it. Nothing when they are not the node's. What is counted here
-||| is a sum of numbers the file gives the children, so it is never longer
-||| than they are, however often a child is held.
+linked : NodeOf Linked -> Linked
+linked (SLocal l i) = whole (SLocal l i) (MkSum 0 (S i) (LVar reflexive LNil))
+linked (SRef nt n) = whole (SRef nt n) nothing
+linked (SMeta n i cs) = whole (SMeta n i (map stored cs)) (children cs)
+linked (SBind x bnd sc)
+    = let (bnd ** MkSum m b laid) = binderSum bnd (child 1 sc nothing) in
+          whole (SBind x bnd sc.stored) (MkSum (S m) b (LLoc laid))
+linked (SApp f x) = whole (SApp f.stored x.stored) (child 0 f (child 0 x nothing))
+linked (SAs u a p) = whole (SAs u a.stored p.stored) (child 0 a (child 0 p nothing))
+linked (SDelayed r t) = whole (SDelayed r t.stored) (child 0 t nothing)
+linked (SDelay d ty t) = whole (SDelay d ty.stored t.stored) (child 0 ty (child 0 t nothing))
+linked (SForce r t) = whole (SForce r t.stored) (child 0 t nothing)
+linked (SPrim k) = whole (SPrim k) nothing
+linked (SErased Placeholder) = whole (SErased Placeholder) nothing
+linked (SErased Impossible) = whole (SErased Impossible) nothing
+linked (SErased (Dotted t)) = whole (SErased (Dotted t.stored)) (child 0 t nothing)
+linked (SType u) = whole (SType u) nothing
+
+||| A node linked to its children, its slots and its bound worked out from
+||| theirs. Nothing when it has more slots than its definition, which only a
+||| damaged file's has: a child held twice counts twice, so without the limit
+||| the count could double at each node.
 export
-link : (slots, bound : Nat) -> NodeOf Linked -> Maybe Linked
-link s b (SLocal l i)
-    = do Holding below <- atMost (S i) b
-         counted s b (SLocal l i) (Just (MkSum 0 (LVar below LNil)))
-link s b (SRef nt n) = counted s b (SRef nt n) nothing
-link s b (SMeta n i cs) = counted s b (SMeta n i (map stored cs)) (children cs)
-link s b (SBind x bnd sc)
-    = let (bnd ** held) = binderSum {b} bnd (child 1 sc nothing) in
-          counted s b (SBind x bnd sc.stored) (map (\(MkSum m laid) => MkSum (S m) (LLoc laid)) held)
-link s b (SApp f x) = counted s b (SApp f.stored x.stored) (child 0 f (child 0 x nothing))
-link s b (SAs u a p) = counted s b (SAs u a.stored p.stored) (child 0 a (child 0 p nothing))
-link s b (SDelayed r t) = counted s b (SDelayed r t.stored) (child 0 t nothing)
-link s b (SDelay d ty t) = counted s b (SDelay d ty.stored t.stored) (child 0 ty (child 0 t nothing))
-link s b (SForce r t) = counted s b (SForce r t.stored) (child 0 t nothing)
-link s b (SPrim k) = counted s b (SPrim k) nothing
-link s b (SErased Placeholder) = counted s b (SErased Placeholder) nothing
-link s b (SErased Impossible) = counted s b (SErased Impossible) nothing
-link s b (SErased (Dotted t)) = counted s b (SErased (Dotted t.stored)) (child 0 t nothing)
-link s b (SType u) = counted s b (SType u) nothing
-
-0 finToNatSame : (c, d : Fin n) -> finToNat c = finToNat d -> c = d
-finToNatSame FZ FZ _ = Refl
-finToNatSame (FS c) (FS d) same = cong FS (finToNatSame c d (injective same))
-finToNatSame FZ (FS _) Refl impossible
-finToNatSame (FS _) FZ Refl impossible
-
-0 natToFinToNat : (i : Nat) -> (0 below : LT i n) -> finToNat (natToFinLT i {prf = below}) = i
-natToFinToNat Z (LTESucc _) = Refl
-natToFinToNat (S k) (LTESucc below) = cong S (natToFinToNat k below)
-
-0 atOrAbove : LTE i m -> Either (i = m) (LTE (S i) m)
-atOrAbove {m = Z} LTEZero = Left Refl
-atOrAbove {m = S _} LTEZero = Right (LTESucc LTEZero)
-atOrAbove (LTESucc le) = case atOrAbove le of
-  Left same => Left (cong S same)
-  Right above => Right (LTESucc above)
-
--- `p` at each position, decided at each from `i` down, the positions from
--- `i` up already decided (`above`): one pass over the positions.
-everyBelow : {0 p : Fin n -> Type} -> ((c : Fin n) -> Maybe (Holds (p c))) ->
-             (i : Nat) -> (0 _ : LTE i n) ->
-             (0 above : (c : Fin n) -> LTE i (finToNat c) -> p c) ->
-             Maybe (Holds ((c : Fin n) -> p c))
-everyBelow decide Z _ above = Just (Holding (\c => above c LTEZero))
-everyBelow decide (S i) fits above
-    = case decide (natToFinLT i {prf = fits}) of
-           Nothing => Nothing
-           Just (Holding here) =>
-             everyBelow decide i (lteSuccLeft fits) (\c, le => case atOrAbove le of
-               Left same =>
-                 replace {p} (finToNatSame _ c (trans (natToFinToNat i fits) same)) here
-               Right higher => above c higher)
+link : (locCount : Nat) -> NodeOf Linked -> Maybe Linked
+link locCount nd = let l = linked nd in if l.slots <= locCount then Just l else Nothing
 
 ------------------------------------------------------------------------------
 -- Freezing
 ------------------------------------------------------------------------------
 
-||| What freezing one definition has made so far: the nodes, by id, each
-||| with the location slots of its unfolding and its bound; the table that
-||| finds a node already made; and the locations, in preorder.
+||| What freezing one definition has made so far: the nodes, by id; the table
+||| that finds a node already made; and the locations, in preorder.
 record Freezing where
   constructor MkFreezing
   made : Nat
   built : SnocList (NodeOf Nat)
-  sizes : SnocList Nat
-  bounds : SnocList Nat
   seen : IntMap (List (NodeOf Nat, Nat))
   located : Nat
   locations : SnocList FC
 
 initial : Freezing
-initial = MkFreezing Z [<] [<] [<] IntMap.empty Z [<]
+initial = MkFreezing Z [<] IntMap.empty Z [<]
 
 ||| Freezing one definition's terms into one arena.
 export
@@ -514,138 +467,93 @@ record Pos (vars : Scope) where
 
 %prefix_record_projections on
 
--- What freezing a part of a term gives: the state after it, the part, the
--- location slots of its unfolding, and its bound: the fewest variables a
--- scope it is read in has.
-record Part (a : Type) where
-  constructor MkPart
-  after : Freezing
-  part : a
-  extent : Nat
-  bound : Nat
-
 -- The node's id: the one already made if there is one, or a new one.
-intern : NodeOf Nat -> Nat -> Nat -> Freezing -> Part Nat
-intern n sz bd st@(MkFreezing made built sizes bounds seen located locations)
+intern : NodeOf Nat -> Freezing -> (Freezing, Nat)
+intern n st
     = let h = hashNode n
-          alike = fromMaybe [] (IntMap.lookup h seen) in
+          alike = fromMaybe [] (IntMap.lookup h st.seen) in
       case lookupBy eqNode n alike of
-           Just i => MkPart st i sz bd
-           Nothing =>
-             MkPart (MkFreezing (S made) (built :< n) (sizes :< sz) (bounds :< bd)
-                                (IntMap.insert h ((n, made) :: alike) seen)
-                                located locations)
-                    made sz bd
+           Just i => (st, i)
+           Nothing => ({ made $= S, built $= (:< n), seen $= IntMap.insert h ((n, st.made) :: alike) } st, st.made)
 
 -- An occurrence's location, the next in preorder.
 locate : FC -> Freezing -> Freezing
-locate fc st
-    = MkFreezing st.made st.built st.sizes st.bounds st.seen (S st.located) (st.locations :< fc)
+locate fc = { located $= S, locations $= (:< fc) }
 
 -- Each kind of node that holds terms is frozen by a function of its own,
 -- so that every recursive call is on a part of its argument. A node's
 -- location is recorded before its children's, and a binder's after its
--- node's, which is the preorder `decode` reads. A node's bound is the
--- most its parts need, a local's one past its index, and a scope's one
--- less than its body's, which counts its binder's variable.
+-- node's, which is the preorder `decode` reads.
 mutual
-  frozenPi : PiInfo (Term vars) -> Freezing -> Part (PiInfo Nat)
-  frozenPi Implicit st = MkPart st Implicit 0 0
-  frozenPi Explicit st = MkPart st Explicit 0 0
-  frozenPi AutoImplicit st = MkPart st AutoImplicit 0 0
-  frozenPi (DefImplicit t) st
-      = let MkPart st1 i n b = frozenTerm t st in MkPart st1 (DefImplicit i) n b
+  frozenPi : PiInfo (Term vars) -> Freezing -> (Freezing, PiInfo Nat)
+  frozenPi Implicit st = (st, Implicit)
+  frozenPi Explicit st = (st, Explicit)
+  frozenPi AutoImplicit st = (st, AutoImplicit)
+  frozenPi (DefImplicit t) st = DefImplicit <$> frozenTerm t st
 
-  frozenBinder : Binder (Term vars) -> Freezing -> Part (SBinderOf Nat)
+  frozenBinder : Binder (Term vars) -> Freezing -> (Freezing, SBinderOf Nat)
   frozenBinder (Lam fc c p ty) st
-      = let MkPart st1 p' np bp = frozenPi p (locate fc st)
-            MkPart st2 ty' nt bt = frozenTerm ty st1 in
-            MkPart st2 (BLam c p' ty') (S (np + nt)) (maximum bp bt)
+      = let (st, p) = frozenPi p (locate fc st) in BLam c p <$> frozenTerm ty st
   frozenBinder (Let fc c v ty) st
-      = let MkPart st1 v' nv bv = frozenTerm v (locate fc st)
-            MkPart st2 ty' nt bt = frozenTerm ty st1 in
-            MkPart st2 (BLet c v' ty') (S (nv + nt)) (maximum bv bt)
+      = let (st, v) = frozenTerm v (locate fc st) in BLet c v <$> frozenTerm ty st
   frozenBinder (Pi fc c p ty) st
-      = let MkPart st1 p' np bp = frozenPi p (locate fc st)
-            MkPart st2 ty' nt bt = frozenTerm ty st1 in
-            MkPart st2 (BPi c p' ty') (S (np + nt)) (maximum bp bt)
+      = let (st, p) = frozenPi p (locate fc st) in BPi c p <$> frozenTerm ty st
   frozenBinder (PVar fc c p ty) st
-      = let MkPart st1 p' np bp = frozenPi p (locate fc st)
-            MkPart st2 ty' nt bt = frozenTerm ty st1 in
-            MkPart st2 (BPVar c p' ty') (S (np + nt)) (maximum bp bt)
+      = let (st, p) = frozenPi p (locate fc st) in BPVar c p <$> frozenTerm ty st
   frozenBinder (PLet fc c v ty) st
-      = let MkPart st1 v' nv bv = frozenTerm v (locate fc st)
-            MkPart st2 ty' nt bt = frozenTerm ty st1 in
-            MkPart st2 (BPLet c v' ty') (S (nv + nt)) (maximum bv bt)
-  frozenBinder (PVTy fc c ty) st
-      = let MkPart st1 ty' nt bt = frozenTerm ty (locate fc st) in
-            MkPart st1 (BPVTy c ty') (S nt) bt
+      = let (st, v) = frozenTerm v (locate fc st) in BPLet c v <$> frozenTerm ty st
+  frozenBinder (PVTy fc c ty) st = BPVTy c <$> frozenTerm ty (locate fc st)
 
-  frozenTerms : List (Term vars) -> Freezing -> Part (List Nat)
-  frozenTerms [] st = MkPart st [] 0 0
-  frozenTerms (t :: ts) st
-      = let MkPart st1 i n b = frozenTerm t st
-            MkPart st2 is ns bs = frozenTerms ts st1 in
-            MkPart st2 (i :: is) (n + ns) (maximum b bs)
+  frozenTerms : List (Term vars) -> Freezing -> (Freezing, List Nat)
+  frozenTerms [] st = (st, [])
+  frozenTerms (t :: ts) st = let (st, i) = frozenTerm t st in (i ::) <$> frozenTerms ts st
 
-  frozenTerm : Term vars -> Freezing -> Part Nat
-  frozenTerm (Local fc l idx _) st = intern (SLocal l idx) 1 (S idx) (locate fc st)
-  frozenTerm (Ref fc nt n) st = intern (SRef nt n) 1 0 (locate fc st)
+  frozenTerm : Term vars -> Freezing -> (Freezing, Nat)
+  frozenTerm (Local fc l idx _) st = intern (SLocal l idx) (locate fc st)
+  frozenTerm (Ref fc nt n) st = intern (SRef nt n) (locate fc st)
   frozenTerm (Meta fc n i args) st
-      = let MkPart st1 is ns bs = frozenTerms args (locate fc st) in
-            intern (SMeta n (Just i) is) (S ns) bs st1
+      = let (st, is) = frozenTerms args (locate fc st) in intern (SMeta n (Just i) is) st
   frozenTerm (Bind fc x b sc) st
-      = let MkPart st1 b' nb bb = frozenBinder b (locate fc st)
-            MkPart st2 s ns bs = frozenTerm sc st1 in
-            intern (SBind x b' s) (S (nb + ns)) (maximum bb (pred bs)) st2
+      = let (st, b) = frozenBinder b (locate fc st)
+            (st, s) = frozenTerm sc st in intern (SBind x b s) st
   frozenTerm (App fc f a) st
-      = let MkPart st1 i n b = frozenTerm f (locate fc st)
-            MkPart st2 j m c = frozenTerm a st1 in
-            intern (SApp i j) (S (n + m)) (maximum b c) st2
+      = let (st, i) = frozenTerm f (locate fc st)
+            (st, j) = frozenTerm a st in intern (SApp i j) st
   -- A hole its clause has bound names nothing outside the clause.
   frozenTerm (As _ _ (Meta _ (PV _ _) _ _) p) st = frozenTerm p st
   frozenTerm (As fc u a p) st
-      = let MkPart st1 i n b = frozenTerm a (locate fc st)
-            MkPart st2 j m c = frozenTerm p st1 in
-            intern (SAs u i j) (S (n + m)) (maximum b c) st2
+      = let (st, i) = frozenTerm a (locate fc st)
+            (st, j) = frozenTerm p st in intern (SAs u i j) st
   frozenTerm (TDelayed fc r t) st
-      = let MkPart st1 i n b = frozenTerm t (locate fc st) in
-            intern (SDelayed r i) (S n) b st1
+      = let (st, i) = frozenTerm t (locate fc st) in intern (SDelayed r i) st
   frozenTerm (TDelay fc d ty t) st
-      = let MkPart st1 i n b = frozenTerm ty (locate fc st)
-            MkPart st2 j m c = frozenTerm t st1 in
-            intern (SDelay d i j) (S (n + m)) (maximum b c) st2
+      = let (st, i) = frozenTerm ty (locate fc st)
+            (st, j) = frozenTerm t st in intern (SDelay d i j) st
   frozenTerm (TForce fc r t) st
-      = let MkPart st1 i n b = frozenTerm t (locate fc st) in
-            intern (SForce r i) (S n) b st1
-  frozenTerm (PrimVal fc k) st = intern (SPrim k) 1 0 (locate fc st)
-  frozenTerm (Erased fc Placeholder) st = intern (SErased Placeholder) 1 0 (locate fc st)
-  frozenTerm (Erased fc Impossible) st = intern (SErased Impossible) 1 0 (locate fc st)
+      = let (st, i) = frozenTerm t (locate fc st) in intern (SForce r i) st
+  frozenTerm (PrimVal fc k) st = intern (SPrim k) (locate fc st)
+  frozenTerm (Erased fc Placeholder) st = intern (SErased Placeholder) (locate fc st)
+  frozenTerm (Erased fc Impossible) st = intern (SErased Impossible) (locate fc st)
   frozenTerm (Erased fc (Dotted t)) st
-      = let MkPart st1 i n b = frozenTerm t (locate fc st) in
-            intern (SErased (Dotted i)) (S n) b st1
-  frozenTerm (TType fc u) st = intern (SType u) 1 0 (locate fc st)
+      = let (st, i) = frozenTerm t (locate fc st) in intern (SErased (Dotted i)) st
+  frozenTerm (TType fc u) st = intern (SType u) (locate fc st)
 
 ||| A term frozen into the definition's arena, every subterm the arena
 ||| already holds shared: its place there.
 export
 freeze : Term vars -> Freeze (Pos vars)
-freeze tm = MkFreeze (\st => let MkPart st' i _ _ = frozenTerm tm st in
-                                (st', MkPos i st.located))
+freeze tm = MkFreeze (\st => (\i => MkPos i st.located) <$> frozenTerm tm st)
 
 %prefix_record_projections off
 
-||| What freezing a definition's terms made, as its TTC holds it: each
-||| node, by id, its children before it, with the location slots of its
-||| unfolding and its bound; and the locations, one for each slot, in
+||| What freezing a definition's terms made, as its TTC holds it: the nodes,
+||| by id, each after its children; and the locations, one for each slot, in
 ||| preorder.
 public export
 record FrozenTerms where
   constructor MkFrozenTerms
   nodeCount : Nat
   nodes : List (NodeOf Nat)
-  sizes : List Nat
-  bounds : List Nat
   locCount : Nat
   locations : List FC
 
@@ -657,8 +565,7 @@ export
 frozenArena : Freeze a -> (FrozenTerms, a)
 frozenArena (MkFreeze run)
     = let (st, x) = run initial in
-          (MkFrozenTerms st.made (st.built <>> []) (st.sizes <>> []) (st.bounds <>> [])
-                         st.located (st.locations <>> []), x)
+          (MkFrozenTerms st.made (st.built <>> []) st.located (st.locations <>> []), x)
 
 ------------------------------------------------------------------------------
 -- Reading an arena
@@ -666,42 +573,6 @@ frozenArena (MkFreeze run)
 
 0 atLength : (s : SizeOf vars) -> size s = length vars
 atLength {vars} (MkSizeOf _ h) = hasLengthUnique h (hasLength vars)
-
--- Every position below a count has the fact `above` gives at each
--- position from the count up, of which there is none.
-0 noneAbove : {0 p : Fin n -> Type} -> (c : Fin n) -> LTE n (finToNat c) -> p c
-noneAbove c above = void (succNotLTEpred (transitive (elemSmallerThanBound c) above))
-
--- The next position of a count of `n`, `left` more after it.
-export
-0 nextBelow : (left, i : Nat) -> S left + i = n -> LT i n
-nextBelow left i Refl = LTESucc (rewrite plusCommutative left i in lteAddRight i)
-
-||| The locations a TTC's columns hold: a row for each distinct location, its
-||| locale a number into the module's table of locales, and, for each slot,
-||| the number of its location's row. Each location is made here, once, so
-||| that every decode shares it. Nothing when a row's locale is not in the
-||| table or a slot names no row, which only a file this compiler did not
-||| write gives.
-export
-placesOf : {k, d, l : Nat} -> (locales : Vector k Locale) -> (atLocale : Vector d Nat) ->
-           (startLines, startCols, endLines, endCols : Vector d Int) -> (rows : Vector l Nat) -> Maybe Places
-placesOf locales atLocale sls scs els ecs rows
-    = do Holding inLocales <- everyBelow {p = \r => LTE (index1 atLocale r) k}
-                                         (\r => atMost (index1 atLocale r) k) d reflexive noneAbove
-         Holding named <- everyBelow {p = \s => LT (index1 rows s) d}
-                                     (\s => atMost (S (index1 rows s)) d) l reflexive noneAbove
-         pure (MkPlaces d (tabulate [<d] (located inLocales)) l
-                        (tabulate [<l] (\[<s] => natToFinLT (index1 rows s) {prf = named s})))
-  where
-    -- The location a row holds, made of its numbers: none, or one in its
-    -- locale, from its start to its end.
-    located : (0 _ : (r : Fin d) -> LTE (index1 atLocale r) k) -> Index [<d] -> FC
-    located inLocales [<r] with (index1 atLocale r) proof at
-      _ | Z = EmptyFC
-      _ | S j = locatedAt (index1 locales (natToFinLT j {prf = replace {p = \c => LTE c k} at (inLocales r)}))
-                          (index1 sls r, index1 scs r)
-                          (index1 els r, index1 ecs r)
 
 ||| The root of a node, its first location at a slot, in a scope of `s`
 ||| variables. Nothing when the locations or the scope do not hold its term's,

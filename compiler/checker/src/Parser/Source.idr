@@ -127,14 +127,38 @@ renderPError : PError -> ParsingError
 renderPError (MkPError e l) = Error (renderExpected e) l
 
 public export
+record FailSpan where
+  constructor MkFailSpan
+  startLC : Bits64
+  endLC   : Bits64
+
+fcSpan : FC -> Maybe FailSpan
+fcSpan (MkFC _ (sl, sc) (el, ec))        = Just (MkFailSpan (packLC sl sc) (packLC el ec))
+fcSpan (MkVirtualFC _ (sl, sc) (el, ec)) = Just (MkFailSpan (packLC sl sc) (packLC el ec))
+fcSpan EmptyFC                           = Nothing
+
+-- Accepted `PFail` blocks complete in tree post-order: an enclosing block finishes
+-- after its nested blocks (`sp.startLC <= prev.startLC`), subsuming them in
+-- amortized O(1) while keeping `failSpans` sorted and disjoint with no sort pass.
+pushFailSpan : FailSpan -> SnocList FailSpan -> SnocList FailSpan
+pushFailSpan sp [<] = [< sp]
+pushFailSpan sp (rest :< prev) =
+  if sp.startLC <= prev.startLC
+    then pushFailSpan (MkFailSpan sp.startLC (max prev.endLC sp.endLC)) rest
+  else if sp.startLC <= prev.endLC
+    then rest :< MkFailSpan prev.startLC (max prev.endLC sp.endLC)
+  else (rest :< prev) :< sp
+
+public export
 record IdrisLog where
   constructor MkIdrisLog
-  warns : SnocList (Maybe Bounds, ParseWarning)
-  prags : SnocList PragmaUse
+  warns     : SnocList (Maybe Bounds, ParseWarning)
+  prags     : SnocList PragmaUse
+  failSpans : SnocList FailSpan
 
 public export
 emptyIdrisLog : IdrisLog
-emptyIdrisLog = MkIdrisLog [<] [<]
+emptyIdrisLog = MkIdrisLog [<] [<] [<]
 
 public export
 PState : (0 rem : Nat) -> Type
@@ -180,6 +204,12 @@ tapeDotSep : PRead -> Bits32 -> (Namespace, Ident)
 tapeDotSep env idx = case choose (cast idx < env.dotSepCount) of
   Left lt => index1 env.dotSepPool (natToFinLt (cast idx) @{lt})
   Right _ => (emptyNS, known KType)
+
+export %inline
+listHasCompBarIO : PRead -> Int -> IO Bool
+listHasCompBarIO env openPos = do
+  ax <- tapeAuxIO env.tape openPos
+  pure (ax /= 0)
 
 ||| The integer a `TOK_INT` writes. A radix other than ten has a prefix of two bytes.
 export
@@ -257,6 +287,12 @@ pushWarn : Maybe Bounds -> ParseWarning -> PState rem -> PState rem
 pushWarn mb w = dsUpdateLog (\l => { warns $= (:< (mb, w)) } l)
 
 export %inline
+pushFailFC : FC -> PState rem -> PState rem
+pushFailFC fc st = case fcSpan fc of
+  Nothing => st
+  Just sp => dsUpdateLog (\l => { failSpans $= pushFailSpan sp } l) st
+
+export %inline
 failExp : {0 r, rem : Nat} -> Expected -> PRead -> PState r -> IO (PRes c rem a)
 failExp e env st = do
   loc <- tapeBoundsIO env.tape (dsPos st)
@@ -309,22 +345,6 @@ stepToken : PRead -> PState rem -> IO (PRes True rem Int)
 stepToken _ st = pure (stepTok eofErr st)
 
 export %inline
-stepTokenWithBounds : PRead -> PState rem -> IO (PRes True rem (WithBounds Int))
-stepTokenWithBounds env st =
-  case stepTok eofErr st of
-    DErr st1 sev es => pure (DErr st1 sev es)
-    DOk lt st1 pos => do
-      b <- tapeBoundsAtIO env.tape pos
-      pure (DOk lt st1 (Relevant pos b))
-
-export %inline
-finishBounds : {0 c : Bool} -> PRead -> (sPos : Int) -> PRes c rem a -> IO (PRes c rem (WithBounds a))
-finishBounds env sPos (DOk sp st1 v) = do
-  wb <- spanWithBoundsIO env sPos (dsPos st1) v
-  pure (DOk sp st1 wb)
-finishBounds _ _ (DErr st1 sev es) = pure (DErr st1 sev es)
-
-export %inline
 expectTag : TokTag -> Expected -> PRead -> PState rem -> IO (PRes True rem Int)
 expectTag want err env st = do
   let pos = dsPos st
@@ -333,27 +353,64 @@ expectTag want err env st = do
     then pure (stepTok eofErr st)
     else failExp err env st
 
+------------------------------------------------------------------------------
+-- Typed Sequencing Primitives (Sole Authority for All Parser Modules)
+------------------------------------------------------------------------------
+
+||| Sequence a parser step after already-proven progress `seen`.
+||| Shadowing `st` with each new state ensures straight-line productions read
+||| the latest cursor exactly once; `DErr` propagates unchanged.
+export %inline
+andThen : {0 c0, c1 : Bool} -> {0 mid, rem : Nat} -> (0 seen : Step c0 mid rem) -> IO (PRes c1 mid a) ->
+          ({0 r : Nat} -> (0 _ : Step (c0 || c1) r rem) -> PState r -> a -> IO (PRes c rem b)) ->
+          IO (PRes c rem b)
+andThen seen act rest = case !act of
+  DOk step st v => rest (stepAdd seen step) st v
+  DErr st sev es => pure (DErr st sev es)
+
+||| Sequence a zero-token layout/cursor check; `DCErr` propagates unchanged.
+export %inline
+andCheck : IO (PCheck mid) -> (PState mid -> IO (PRes c rem b)) -> IO (PRes c rem b)
+andCheck act rest = case !act of
+  DCOk st => rest st
+  DCErr st sev es => pure (DErr st sev es)
+
+export %inline
+mapRes : (a -> b) -> IO (PRes c rem a) -> IO (PRes c rem b)
+mapRes f act = case !act of
+  DOk step st v => pure (DOk step st (f v))
+  DErr st sev es => pure (DErr st sev es)
+
+||| Build a located AST value from the span consumed by `act` starting at `st`.
+export %inline
+located : PRead -> PState rem -> (FC -> a -> b) -> IO (PRes c rem a) -> IO (PRes c rem b)
+located env st mk act =
+  let start = dsPos st in
+  case !act of
+    DOk step st1 v => do
+      fc <- spanFCIO env start (dsPos st1)
+      pure (DOk step st1 (mk fc v))
+    DErr st1 sev es => pure (DErr st1 sev es)
+
+||| Consume one already-matched token as value `v`.
+export %inline
+tokenAs : a -> PRead -> PState rem -> IO (PRes True rem a)
+tokenAs v env st = mapRes (const v) (stepToken env st)
+
+export %inline
+stepTokenWithBounds : PRead -> PState rem -> IO (PRes True rem (WithBounds Int))
+stepTokenWithBounds env st =
+  andThen StepSame (stepToken env st) $ \lt, st1, pos => do
+    b <- tapeBoundsAtIO env.tape pos
+    pure (DOk lt st1 (Relevant pos b))
+
 export %inline
 expectSym : Reserved -> PRead -> PState rem -> IO (PRes True rem ())
-expectSym r env st = do
-  let pos = dsPos st
-  t <- tapeTagIO env.tape pos
-  if t == reservedTokTag r
-    then pure $ case stepTok eofErr st of
-           DOk step st' _ => DOk step st' ()
-           DErr st' sev es => DErr st' sev es
-    else failExp (ExpSym r) env st
+expectSym r env st = mapRes (const ()) (expectTag (reservedTokTag r) (ExpSym r) env st)
 
 export %inline
 expectKw : Keyword -> PRead -> PState rem -> IO (PRes True rem ())
-expectKw k env st = do
-  let pos = dsPos st
-  t <- tapeTagIO env.tape pos
-  if t == keywordTokTag k
-    then pure $ case stepTok eofErr st of
-           DOk step st' _ => DOk step st' ()
-           DErr st' sev es => DErr st' sev es
-    else failExp (ExpKw k) env st
+expectKw k env st = mapRes (const ()) (expectTag (keywordTokTag k) (ExpKw k) env st)
 
 export %inline
 alt0 : {0 c1, c2 : Bool} ->
@@ -402,62 +459,30 @@ withBounds : PRead -> PState rem ->
 withBounds env st f = withBounds0 {c = True} env st f
 
 export %inline
-withFC0 : {0 c : Bool} -> PRead -> PState rem ->
-          (PState rem -> IO (PRes c rem a)) -> IO (PRes c rem (WithFC a))
-withFC0 env st f =
-  let sPos = dsPos st in
-  case !(f st) of
-    DOk sp st1 v => do
-      fc <- spanFCIO env sPos (dsPos st1)
-      pure (DOk sp st1 (MkFCVal fc v))
-    DErr st1 sev es => pure (DErr st1 sev es)
-
-export %inline
 withFC : PRead -> PState rem ->
          (PState rem -> IO (PRes True rem a)) -> IO (PRes True rem (WithFC a))
-withFC env st f = withFC0 {c = True} env st f
-
-export %inline
-withWarn0 : {0 c : Bool} -> ParseWarning -> PRead -> PState rem ->
-            (PState rem -> IO (PRes c rem a)) -> IO (PRes c rem a)
-withWarn0 warn env st f =
-  let sPos = dsPos st in
-  case !(f st) of
-    DOk sp st1 v => do
-      mb <- spanBoundsIO env sPos (dsPos st1)
-      pure (DOk sp (pushWarn mb warn st1) v)
-    DErr st1 sev es => pure (DErr st1 sev es)
+withFC env st f = located env st MkFCVal (f st)
 
 export %inline
 withWarn : ParseWarning -> PRead -> PState rem ->
            (PState rem -> IO (PRes True rem a)) -> IO (PRes True rem a)
-withWarn w env st f = withWarn0 {c = True} w env st f
-
-export %inline
-mustWorkBecause0 : {0 c : Bool} -> Maybe Bounds -> String -> PRead ->
-                   PState rem -> (PState rem -> IO (PRes c rem a)) -> IO (PRes c rem a)
-mustWorkBecause0 {c} loc msg env st f =
-  rewrite sym (andSameNeutral c) in
-  alt0 st f (fatalLocMsg loc msg env)
+withWarn warn env st f =
+  let sPos = dsPos st in
+  andThen StepSame (f st) $ \sp, st1, v => do
+    mb <- spanBoundsIO env sPos (dsPos st1)
+    pure (DOk sp (pushWarn mb warn st1) v)
 
 export %inline
 mustWorkBecause : Maybe Bounds -> String -> PRead ->
                   PState rem -> (PState rem -> IO (PRes True rem a)) -> IO (PRes True rem a)
-mustWorkBecause loc msg env st f = mustWorkBecause0 {c = True} loc msg env st f
+mustWorkBecause loc msg env st f = alt st f (fatalLocMsg loc msg env)
 
 export %inline
 mustFailBecause : String -> PRead -> PState rem ->
                   (PState rem -> IO (PRes True rem a)) -> IO (PRes False rem ())
 mustFailBecause msg env st f =
   alt0 {c1 = False} {c2 = False} st
-    (\s => case !(withBounds env s f) of
-             DOk _ s' wb =>
-               case wb.bounds of
-                 Just b  => pure (DErr s' Fatal (MkPError (ExpMsg msg) (Just b) ::: []))
-                 Nothing => do
-                   mb <- tapeBoundsIO env.tape (dsPos s')
-                   pure (DErr s' Fatal (MkPError (ExpMsg msg) mb ::: []))
-             DErr s' sev es => pure (DErr s' sev es))
+    (\s => andThen StepSame (withBounds env s f) $ \_, s', wb => fatalLocMsg wb.bounds msg env s')
     (\s => pure (DOk StepSame s ()))
 
 export %inline
@@ -683,16 +708,18 @@ getCharLit str
 -- Fast 1-Byte Scan for Refused Pragmas & Zero-Copy Interning (`internTapeIO`)
 ------------------------------------------------------------------------------
 
+data CompFrame = ListOpen Int | OtherOpen
+
 record InternAcc where
   constructor MkInternAcc
   iIdx    : Int
   idents  : Idents
   dirty   : Bool
-  hasFail : Bool
   idCount : Int
   idList  : SnocList Ident
   dsCount : Int
   dsList  : SnocList (Namespace, Ident)
+  compStk : List CompFrame
 
 internSegIO : SourceBuf -> (off, len : Int) -> Idents -> Bool -> IO (Ident, Idents, Bool)
 internSegIO src off len tbl dirty = do
@@ -719,13 +746,13 @@ internDotSepIO src off len tbl0 dirty0 = go [<] off off (cast (if len > 0 then l
         else go segs segStart (cur + 1) r tbl dirty
 
 -- Single fused pass over freshly-lexed `TokenTape`: checks refused pragmas,
--- records `TOK_KW_FAILING`, and interns identifiers/dot-seps in place into
--- `tape.aux` (zero `IORef`, zero closure per token, zero extra buffer copy).
--- The session's table grows in place, so a refusal gives back what was
--- interned before it: those ids are taken.
+-- interns identifiers/dot-seps into `tape.aux`, and marks each `[`/`[>` opener
+-- whose top-level body contains `|` in its unused `tape.aux` slot (zero extra
+-- token passes, zero allocation outside `[`/`[>`). The session's table grows in
+-- place, so a refusal gives back what was interned before it: those ids are taken.
 internTapeIO : OriginDesc -> TokenTape -> Idents -> IO (InternAcc, Either Error PRead)
 internTapeIO origin tape tbl0 = do
-  (acc, refusal) <- go (cast tape.count) (MkInternAcc 0 tbl0 False False 0 [<] 0 [<])
+  (acc, refusal) <- go (cast tape.count) (MkInternAcc 0 tbl0 False 0 [<] 0 [<] [])
   let idList = acc.idList <>> []
       dsList = acc.dsList <>> []
       env = MkPRead tape origin (mkIdrisLayoutCfg tape)
@@ -735,7 +762,9 @@ internTapeIO origin tape tbl0 = do
   where
     go : Nat -> InternAcc -> IO (InternAcc, Maybe Error)
     go Z acc = pure (acc, Nothing)
-    go (S k) acc@(MkInternAcc i tbl dirty hf idCnt idLs dsCnt dsLs) = do
+    go (S k) acc@(MkInternAcc i tbl dirty idCnt idLs dsCnt dsLs stk) = do
+        let next : List CompFrame -> IO (InternAcc, Maybe Error)
+            next s = go k (MkInternAcc (i + 1) tbl dirty idCnt idLs dsCnt dsLs s)
         tag <- tapeTagIO tape i
         if tag == TOK_IDENT || tag == TOK_HOLE || tag == TOK_DOT_IDENT || tag == TOK_SYMBOL
           then do
@@ -743,42 +772,49 @@ internTapeIO origin tape tbl0 = do
             blen <- tapeLenIO tape i
             (ident, tbl', dirty') <- internSegIO tape.src off blen tbl dirty
             setBits32 tape.aux (prim__shl_Int i 2) (cast idCnt)
-            go k (MkInternAcc (i + 1) tbl' dirty' hf (idCnt + 1) (idLs :< ident) dsCnt dsLs)
+            go k (MkInternAcc (i + 1) tbl' dirty' (idCnt + 1) (idLs :< ident) dsCnt dsLs stk)
           else if tag == TOK_DOT_SEP
             then do
               off  <- tapeOffIO tape i
               blen <- tapeLenIO tape i
               (pair, tbl', dirty') <- internDotSepIO tape.src off blen tbl dirty
               setBits32 tape.aux (prim__shl_Int i 2) (cast dsCnt)
-              go k (MkInternAcc (i + 1) tbl' dirty' hf idCnt idLs (dsCnt + 1) (dsLs :< pair))
+              go k (MkInternAcc (i + 1) tbl' dirty' idCnt idLs (dsCnt + 1) (dsLs :< pair) stk)
           else if tag == TOK_PRAGMA
             then do
               ax <- tapeAuxIO tape i
               case pragmaAt (cast ax) of
-                Just kw =>
-                  case refusedPragma kw of
-                    Just why => do
-                      b <- tapeBoundsAtIO tape i
-                      pure (acc, Just (Unsupported (MkFC origin (startBounds b) (endBounds b)) (RefusedPragma kw why)))
-                    Nothing => go k (MkInternAcc (i + 1) tbl dirty hf idCnt idLs dsCnt dsLs)
-                Nothing => go k (MkInternAcc (i + 1) tbl dirty hf idCnt idLs dsCnt dsLs)
-          else if tag == TOK_KW_FAILING
-            then go k (MkInternAcc (i + 1) tbl dirty True idCnt idLs dsCnt dsLs)
-          else go k (MkInternAcc (i + 1) tbl dirty hf idCnt idLs dsCnt dsLs)
+                Just kw => case refusedPragma kw of
+                  Just why => do
+                    b <- tapeBoundsAtIO tape i
+                    pure (acc, Just (Unsupported (MkFC origin (startBounds b) (endBounds b)) (RefusedPragma kw why)))
+                  Nothing => next stk
+                Nothing => next stk
+          else if tag == TOK_SYM_BRACKET || tag == TOK_SYM_LIST_BRACKET
+            then do
+              setBits32 tape.aux (prim__shl_Int i 2) 0
+              next (ListOpen i :: stk)
+          else case stk of
+            [] => next []
+            (top :: rest) =>
+              if tag == TOK_SYM_BAR then
+                case top of
+                  ListOpen openPos => do
+                    setBits32 tape.aux (prim__shl_Int openPos 2) 1
+                    next (OtherOpen :: rest)
+                  OtherOpen => next stk
+                else if tag == TOK_SYM_BRACKET_CLOSE || tag == TOK_SYM_PAREN_CLOSE || tag == TOK_SYM_BRACE_CLOSE then
+                  next rest
+                else if tag >= TOK_SYM_DOT_PAREN && tag <= TOK_SYM_QUOTE_BRACKET
+                     && tag /= TOK_SYM_DOT_IDIOM && tag /= TOK_SYM_IDIOM then
+                  next (OtherOpen :: stk)
+                else if tag == TOK_END_INPUT then
+                  next []
+                else next stk
 
 ------------------------------------------------------------------------------
--- Post-Parse Live `SourceSpelling` (Excludes Discarded `PFail` Blocks)
+-- Post-Parse Live Pragmas & `SourceSpelling` (Excludes Recorded `PFail` Spans)
 ------------------------------------------------------------------------------
-
-record FailSpan where
-  constructor MkFailSpan
-  startLC : Bits64
-  endLC   : Bits64
-
-fcSpan : FC -> Maybe FailSpan
-fcSpan (MkFC _ (sl, sc) (el, ec))        = Just (MkFailSpan (packLC sl sc) (packLC el ec))
-fcSpan (MkVirtualFC _ (sl, sc) (el, ec)) = Just (MkFailSpan (packLC sl sc) (packLC el ec))
-fcSpan EmptyFC                           = Nothing
 
 spanContains : Bits64 -> Bits64 -> FailSpan -> Bool
 spanContains ts te sp = ts >= sp.startLC && te <= sp.endLC
@@ -788,237 +824,25 @@ dropPassed _ [] = []
 dropPassed ts rest@(sp :: xs) =
   if ts >= sp.endLC then dropPassed ts xs else rest
 
-mergeSpans : List FailSpan -> List FailSpan
-mergeSpans [] = []
-mergeSpans (x :: xs) = go x xs
+-- Both `spans` (outermost `PFail` intervals) and `uses` (`parsePragma` tokens on
+-- the accepted cursor) are monotonically ordered, so one linear sweep suffices.
+filterLivePragmas : List FailSpan -> List PragmaUse -> List PragmaUse
+filterLivePragmas [] uses = uses
+filterLivePragmas sps uses = go sps uses [<]
   where
-    go : FailSpan -> List FailSpan -> List FailSpan
-    go cur [] = [cur]
-    go cur (y :: ys) =
-      if y.startLC <= cur.endLC
-        then go (MkFailSpan cur.startLC (max cur.endLC y.endLC)) ys
-        else cur :: go y ys
-
-normalizeSpans : List FailSpan -> List FailSpan
-normalizeSpans []  = []
-normalizeSpans [x] = [x]
-normalizeSpans xs  = mergeSpans (sortBy (\a, b => compare a.startLC b.startLC) xs)
-
-pragmaInSpans : List FailSpan -> PragmaUse -> Bool
-pragmaInSpans [] _ = False
-pragmaInSpans sps u = case fcSpan u.loc of
-  Nothing => False
-  Just p  => any (spanContains p.startLC p.endLC) sps
-
-mutual
-  failDecls : List PDecl -> SnocList FailSpan -> SnocList FailSpan
-  failDecls [] acc = acc
-  failDecls (MkFCVal fc d :: ds) acc = failDecls ds (failDecl fc d acc)
-
-  failMaybeDecls : Maybe (List PDecl) -> SnocList FailSpan -> SnocList FailSpan
-  failMaybeDecls Nothing   acc = acc
-  failMaybeDecls (Just ds) acc = failDecls ds acc
-
-  failDecl : FC -> PDeclNoFC -> SnocList FailSpan -> SnocList FailSpan
-  failDecl fc (PFail _ _) acc = case fcSpan fc of
-    Just sp => acc :< sp
-    Nothing => acc
-  failDecl _ (PClaim (MkPClaim _ _ opts (MkFCVal _ (MkPTy _ _ ty)))) acc =
-    failTerm ty (failFnOpts opts acc)
-  failDecl _ (PDef cls) acc = failClauses cls acc
-  failDecl _ (PData _ _ _ (MkPData _ _ mty _ cons)) acc =
-    failTyDecls cons (failMaybeTerm mty acc)
-  failDecl _ (PData _ _ _ (MkPLater _ _ ty)) acc = failTerm ty acc
-  failDecl _ (PParameters (Left pbs) ds) acc =
-    failDecls ds (failPlainBinders1 pbs acc)
-  failDecl _ (PParameters (Right bs) ds) acc =
-    failDecls ds (failBinders1 bs acc)
-  failDecl _ (PUsing us ds) acc = failDecls ds (failNamedTerms us acc)
-  failDecl _ (PInterface _ cs _ _ ps _ _ ds) acc =
-    failDecls ds (failMultiBinders ps (failNamedTerms cs acc))
-  failDecl _ (PImplementation _ opts _ is cs _ ts _ _ mds) acc =
-    failMaybeDecls mds (failTerms ts (failNamedTerms cs (failImplicits is (failFnOpts opts acc))))
-  failDecl _ (PRecord _ _ _ (MkPRecord _ ps _ _ fs)) acc =
-    failFields fs (failBinders ps acc)
-  failDecl _ (PRecord _ _ _ (MkPRecordLater _ ps)) acc = failBinders ps acc
-  failDecl _ (PMutual ds) acc = failDecls ds acc
-  failDecl _ (PFixity _) acc = acc
-  failDecl _ (PNamespace _ ds) acc = failDecls ds acc
-  failDecl _ (PTransform _ a b) acc = failTerm b (failTerm a acc)
-  failDecl _ (PDirective _) acc = acc
-  failDecl _ (PBuiltin _ _) acc = acc
-
-  failClauses : List PClause -> SnocList FailSpan -> SnocList FailSpan
-  failClauses [] acc = acc
-  failClauses (MkPatClause _ lhs rhs wh :: cs) acc =
-    failClauses cs (failDecls wh (failTerm rhs (failTerm lhs acc)))
-  failClauses (MkWithClause _ lhs wps _ sub :: cs) acc =
-    failClauses cs (failClauses sub (failWithProbs1 wps (failTerm lhs acc)))
-  failClauses (MkImpossible _ lhs :: cs) acc =
-    failClauses cs (failTerm lhs acc)
-
-  failWithProbs1 : List1 PWithProblem -> SnocList FailSpan -> SnocList FailSpan
-  failWithProbs1 (MkPWithProblem _ t _ ::: ws) acc = failWithProbs ws (failTerm t acc)
-
-  failWithProbs : List PWithProblem -> SnocList FailSpan -> SnocList FailSpan
-  failWithProbs [] acc = acc
-  failWithProbs (MkPWithProblem _ t _ :: ws) acc = failWithProbs ws (failTerm t acc)
-
-  failPiInfo : PiInfo PTerm -> SnocList FailSpan -> SnocList FailSpan
-  failPiInfo (DefImplicit t) acc = failTerm t acc
-  failPiInfo _               acc = acc
-
-  failBinder : PBinder -> SnocList FailSpan -> SnocList FailSpan
-  failBinder (MkPBinder info (MkBasicMultiBinder _ _ ty)) acc = failTerm ty (failPiInfo info acc)
-
-  failBinders : List PBinder -> SnocList FailSpan -> SnocList FailSpan
-  failBinders [] acc = acc
-  failBinders (b :: bs) acc = failBinders bs (failBinder b acc)
-
-  failBinders1 : List1 PBinder -> SnocList FailSpan -> SnocList FailSpan
-  failBinders1 (b ::: bs) acc = failBinders bs (failBinder b acc)
-
-  failPlainBinders : List PlainBinder -> SnocList FailSpan -> SnocList FailSpan
-  failPlainBinders [] acc = acc
-  failPlainBinders (MkWithName _ ty :: bs) acc = failPlainBinders bs (failTerm ty acc)
-
-  failPlainBinders1 : List1 PlainBinder -> SnocList FailSpan -> SnocList FailSpan
-  failPlainBinders1 (MkWithName _ ty ::: bs) acc = failPlainBinders bs (failTerm ty acc)
-
-  failMultiBinders : List BasicMultiBinder -> SnocList FailSpan -> SnocList FailSpan
-  failMultiBinders [] acc = acc
-  failMultiBinders (MkBasicMultiBinder _ _ ty :: bs) acc = failMultiBinders bs (failTerm ty acc)
-
-  failImplicits : List (WithFCRigName (PiBindData PTerm)) -> SnocList FailSpan -> SnocList FailSpan
-  failImplicits [] acc = acc
-  failImplicits (MkWithFCRigName _ _ _ (MkPiBindData info ty) :: is) acc =
-    failImplicits is (failTerm ty (failPiInfo info acc))
-
-  failFields : List PField -> SnocList FailSpan -> SnocList FailSpan
-  failFields [] acc = acc
-  failFields (MkWithFCDocRigNames _ _ _ _ (MkPiBindData info ty) :: fs) acc =
-    failFields fs (failTerm ty (failPiInfo info acc))
-
-  failTyDecls : List PTypeDecl -> SnocList FailSpan -> SnocList FailSpan
-  failTyDecls [] acc = acc
-  failTyDecls (MkFCVal _ (MkPTy _ _ ty) :: ts) acc = failTyDecls ts (failTerm ty acc)
-
-  failFnOpts : List PFnOpt -> SnocList FailSpan -> SnocList FailSpan
-  failFnOpts [] acc = acc
-  failFnOpts (IFnOpt _ :: os) acc = failFnOpts os acc
-  failFnOpts (PForeign ts :: os) acc = failFnOpts os (failTerms ts acc)
-
-  failMaybeTerm : Maybe PTerm -> SnocList FailSpan -> SnocList FailSpan
-  failMaybeTerm Nothing  acc = acc
-  failMaybeTerm (Just t) acc = failTerm t acc
-
-  failTerms : List PTerm -> SnocList FailSpan -> SnocList FailSpan
-  failTerms [] acc = acc
-  failTerms (t :: ts) acc = failTerms ts (failTerm t acc)
-
-  failNamedTerms : List (Maybe Name, PTerm) -> SnocList FailSpan -> SnocList FailSpan
-  failNamedTerms [] acc = acc
-  failNamedTerms ((_, t) :: ts) acc = failNamedTerms ts (failTerm t acc)
-
-  failLocatedTerms : List (FC, PTerm) -> SnocList FailSpan -> SnocList FailSpan
-  failLocatedTerms [] acc = acc
-  failLocatedTerms ((_, t) :: ts) acc = failLocatedTerms ts (failTerm t acc)
-
-  failLocatedSnoc : SnocList (FC, PTerm) -> SnocList FailSpan -> SnocList FailSpan
-  failLocatedSnoc [<] acc = acc
-  failLocatedSnoc (ts :< (_, t)) acc = failTerm t (failLocatedSnoc ts acc)
-
-  failUpdates : List PFieldUpdate -> SnocList FailSpan -> SnocList FailSpan
-  failUpdates [] acc = acc
-  failUpdates (PSetField _ t :: us) acc = failUpdates us (failTerm t acc)
-  failUpdates (PSetFieldApp _ t :: us) acc = failUpdates us (failTerm t acc)
-
-  failStrs : List PStr -> SnocList FailSpan -> SnocList FailSpan
-  failStrs [] acc = acc
-  failStrs (StrLiteral _ _ :: ss) acc = failStrs ss acc
-  failStrs (StrInterp _ t :: ss) acc = failStrs ss (failTerm t acc)
-
-  failStrLines : List (List PStr) -> SnocList FailSpan -> SnocList FailSpan
-  failStrLines [] acc = acc
-  failStrLines (l :: ls) acc = failStrLines ls (failStrs l acc)
-
-  failDos : List PDo -> SnocList FailSpan -> SnocList FailSpan
-  failDos [] acc = acc
-  failDos (DoExp _ t :: ds) acc = failDos ds (failTerm t acc)
-  failDos (DoBind _ _ _ _ mty t :: ds) acc = failDos ds (failTerm t (failMaybeTerm mty acc))
-  failDos (DoBindPat _ p mty t cs :: ds) acc =
-    failDos ds (failClauses cs (failTerm t (failMaybeTerm mty (failTerm p acc))))
-  failDos (DoLet _ _ _ _ ty val :: ds) acc = failDos ds (failTerm val (failTerm ty acc))
-  failDos (DoLetPat _ p ty val cs :: ds) acc =
-    failDos ds (failClauses cs (failTerm val (failTerm ty (failTerm p acc))))
-  failDos (DoLetLocal _ decls :: ds) acc = failDos ds (failDecls decls acc)
-  failDos (DoRewrite _ t :: ds) acc = failDos ds (failTerm t acc)
-
-  failOpLHS : OperatorLHSInfo PTerm -> SnocList FailSpan -> SnocList FailSpan
-  failOpLHS (NoBinder a) acc = failTerm a acc
-  failOpLHS (BindType a b) acc = failTerm b (failTerm a acc)
-  failOpLHS (BindExpr a b) acc = failTerm b (failTerm a acc)
-  failOpLHS (BindExplicitType a b c) acc = failTerm c (failTerm b (failTerm a acc))
-
-  failTerm : PTerm -> SnocList FailSpan -> SnocList FailSpan
-  failTerm (PRef {}) acc = acc
-  failTerm (NewPi (MkFCVal _ (MkPBinderScope b sc))) acc = failTerm sc (failBinder b acc)
-  failTerm (Forall (MkFCVal _ (_, t))) acc = failTerm t acc
-  failTerm (PPi _ _ info _ a r) acc = failTerm r (failTerm a (failPiInfo info acc))
-  failTerm (PLam _ _ info p a sc) acc = failTerm sc (failTerm a (failTerm p (failPiInfo info acc)))
-  failTerm (PLet _ _ p ty val sc alts) acc =
-    failClauses alts (failTerm sc (failTerm val (failTerm ty (failTerm p acc))))
-  failTerm (PCase _ opts sc cls) acc = failClauses cls (failTerm sc (failFnOpts opts acc))
-  failTerm (PLocal _ ds sc) acc = failTerm sc (failDecls ds acc)
-  failTerm (PUpdate _ us) acc = failUpdates us acc
-  failTerm (PApp _ f a) acc = failTerm a (failTerm f acc)
-  failTerm (PWithApp _ f a) acc = failTerm a (failTerm f acc)
-  failTerm (PNamedApp _ f _ a) acc = failTerm a (failTerm f acc)
-  failTerm (PAutoApp _ f a) acc = failTerm a (failTerm f acc)
-  failTerm (PDelayed _ _ t) acc = failTerm t acc
-  failTerm (PDelay _ t) acc = failTerm t acc
-  failTerm (PForce _ t) acc = failTerm t acc
-  failTerm (PSearch {}) acc = acc
-  failTerm (PPrimVal {}) acc = acc
-  failTerm (PQuote _ t) acc = failTerm t acc
-  failTerm (PQuoteName {}) acc = acc
-  failTerm (PQuoteDecl _ ds) acc = failDecls ds acc
-  failTerm (PUnquote _ t) acc = failTerm t acc
-  failTerm (PHole {}) acc = acc
-  failTerm (PType {}) acc = acc
-  failTerm (PAs _ _ _ p) acc = failTerm p acc
-  failTerm (PDotted _ t) acc = failTerm t acc
-  failTerm (PImplicit {}) acc = acc
-  failTerm (PInfer {}) acc = acc
-  failTerm (POp _ (MkFCVal _ lhs) _ rhs) acc = failTerm rhs (failOpLHS lhs acc)
-  failTerm (PPrefixOp _ _ t) acc = failTerm t acc
-  failTerm (PSectionL _ _ t) acc = failTerm t acc
-  failTerm (PSectionR _ t _) acc = failTerm t acc
-  failTerm (PEq _ a b) acc = failTerm b (failTerm a acc)
-  failTerm (PBracketed _ t) acc = failTerm t acc
-  failTerm (PString _ _ ss) acc = failStrs ss acc
-  failTerm (PMultiline _ _ _ ls) acc = failStrLines ls acc
-  failTerm (PDoBlock _ _ ds) acc = failDos ds acc
-  failTerm (PBang _ t) acc = failTerm t acc
-  failTerm (PIdiom _ _ t) acc = failTerm t acc
-  failTerm (PList _ _ xs) acc = failLocatedTerms xs acc
-  failTerm (PSnocList _ _ xs) acc = failLocatedSnoc xs acc
-  failTerm (PPair _ a b) acc = failTerm b (failTerm a acc)
-  failTerm (PDPair _ _ a b c) acc = failTerm c (failTerm b (failTerm a acc))
-  failTerm (PUnit {}) acc = acc
-  failTerm (PIfThenElse _ c t e) acc = failTerm e (failTerm t (failTerm c acc))
-  failTerm (PComprehension _ t ds) acc = failDos ds (failTerm t acc)
-  failTerm (PRewrite _ a b) acc = failTerm b (failTerm a acc)
-  failTerm (PRange _ a mb c) acc = failTerm c (failMaybeTerm mb (failTerm a acc))
-  failTerm (PRangeStream _ a mb) acc = failMaybeTerm mb (failTerm a acc)
-  failTerm (PPostfixApp _ t _) acc = failTerm t acc
-  failTerm (PPostfixAppPartial {}) acc = acc
-  failTerm (PUnifyLog _ _ t) acc = failTerm t acc
-  failTerm (PWithUnambigNames _ _ t) acc = failTerm t acc
-  failTerm (PRelocated _ t) acc = failTerm t acc
-
-moduleFailSpans : Module -> List FailSpan
-moduleFailSpans mod = normalizeSpans (failDecls mod.decls [<] <>> [])
+    go : List FailSpan -> List PragmaUse -> SnocList PragmaUse -> List PragmaUse
+    go _ [] acc = acc <>> []
+    go [] rest acc = acc <>> rest
+    go cur (u :: us) acc = case fcSpan u.loc of
+      Nothing => go cur us (acc :< u)
+      Just p  =>
+        let cur' = dropPassed p.startLC cur in
+        case cur' of
+          (sp :: _) =>
+            if spanContains p.startLC p.endLC sp
+              then go cur' us acc
+              else go cur' us (acc :< u)
+          [] => acc <>> (u :: us)
 
 record SpellAcc where
   constructor MkSpellAcc
@@ -1080,7 +904,7 @@ runRawTapeWith origin raw rule = do
   defs <- get Ctxt
   let idsRef = defs.gamma.idents
   tbl0 <- get Interned @{idsRef}
-  (MkInternAcc _ tbl' dirty hasFail _ _ _ _, tokens) <-
+  (MkInternAcc _ tbl' dirty _ _ _ _ _, tokens) <-
     coreResult (\w => case toPrim (internTapeIO origin raw tbl0) w of MkIORes r w' => MkIORes (Right r) w')
   when dirty (put Interned @{idsRef} tbl')
   Right env <- pure tokens
@@ -1092,9 +916,8 @@ runRawTapeWith origin raw rule = do
     Left errs =>
       pure (Left (fromParsingErrors origin (map renderPError errs)))
     Right (lg, parsed) => do
-      let spans    = if hasFail then moduleFailSpans parsed else []
-          uses     = lg.prags <>> []
-          liveUses = if isNil spans then uses else filter (not . pragmaInSpans spans) uses
+      let spans    = lg.failSpans <>> []
+          liveUses = filterLivePragmas spans (lg.prags <>> [])
       spelling <-
         coreResult (\w => case toPrim (spellTapeIO env spans) w of MkIORes r w' => MkIORes (Right r) w')
       let ws    = lg.warns <>> []

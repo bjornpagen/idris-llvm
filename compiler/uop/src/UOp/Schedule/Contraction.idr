@@ -286,20 +286,20 @@ checkStorage env (MkArrayKernel rows action) = do
 node : FnGraph -> UOpId -> Maybe UOpNode
 node fg u = lookupNode u fg.nodes
 
-region : FnGraph -> RegionId -> Maybe RegionNode
-region fg r = lookupRegion r fg.regions
+entryArgs : FnGraph -> List BlockArg
+entryArgs fg = maybe [] id fg.rootArgs
 
 ||| Only a root parameter can name an invocation argument.
 slotOf : FnGraph -> Ty -> OwnershipMode -> UOpId -> Maybe Nat
 slotOf fg ty mode u = do
-  root <- region fg fg.root
+  root <- fastRootRegion fg
   (slot, arg) <- parameterAt root u
-  guard (argSpec arg == (ty, mode)) $> slot
+  guard (arg.argTy == ty && arg.argMode == mode) $> slot
 
 export
 affineBound : FnGraph -> UOpId -> Maybe AffineBound
 affineBound fg u = do
-  let Just n = lookupNode u fg.nodes | Nothing => BoundArg <$> slotOf fg i64 Borrow u
+  let Just n = node fg u | Nothing => BoundArg <$> slotOf fg i64 Borrow u
   let (TInt W64 Signed, InstConst (CBits W64 Signed raw), []) = (n.ty, n.instr, n.src) | _ => Nothing
       v = interpBits W64 Signed raw
   guard (v >= 0) $> BoundNat (cast v)
@@ -327,7 +327,7 @@ binary fg ty op u = do
 ||| address expression would also accept permutations and indirect loads.
 inputMap : FnGraph -> UOpId -> UOpId -> UOpId -> Maybe (Nat, Nat, Nat)
 inputMap fg i j addr = do
-  let Nothing = rowPitch (flip lookupNode fg.nodes) i j addr
+  let Nothing = rowPitch (node fg) i j addr
         | Just pitch => [| (,,) (pure 0) (constant fg pitch) (pure 1) |]
   (base, offset) <- binary fg i64 AluAdd addr
   (row, col) <- binary fg i64 AluAdd base
@@ -367,7 +367,7 @@ counted fg parent n = do
       bits <- floatOperand fg red.seed
       Just (red.extent, red.bodyId, AddAxis bits red.permission)
   let kind = case iteration of FreeAxis => RgnRangeBody; AddAxis _ _ => RgnReduceBody
-  body <- region fg bodyId
+  body <- lookupRegion bodyId fg.regions
   iv <- singleInduction body
   guard (n.home == parent.rgnId && body.parent == Just parent.rgnId && body.kind == kind && null body.decls)
   Just (MkCounted iteration ext iv body)
@@ -440,7 +440,7 @@ rowOutputs _ _ _ _ = Nothing
 ||| Any extra use or effect keeps the ordinary graph lowering.
 extractArray : FnGraph -> Maybe ArrayKernel
 extractArray fg = do
-  root <- region fg fg.root
+  root <- fastRootRegion fg
   guard (null root.decls)
   let [outer] = root.stmts | _ => Nothing
   row <- node fg outer >>= counted fg root
@@ -466,7 +466,7 @@ extractArray fg = do
       unitExit fg col.body
       src <- affineRead fg row.iv col ld
       (slot, ix, v) <- output fg st
-      width <- rowPitch (flip lookupNode fg.nodes) row.iv col.iv ix
+      width <- rowPitch (node fg) row.iv col.iv ix
       stride <- affineBound fg width
       bits <- scale fg ld v
       guard (stride == src.cols) $> ScaleMap src bits slot
@@ -478,7 +478,7 @@ extractArray fg = do
   -- Shape verification establishes scope. Even an unreferenced read
   -- or effect outside the matched spines cannot disappear on emission.
   let consumed = [outer, root.term, row.body.term, col.body.term] ++ row.body.stmts ++ col.body.stmts
-  guard (not (any (uncovered consumed) fg.nodes))
+  guard (not (anyList (uncovered consumed) fg.nodes))
   Just (MkArrayKernel rows action)
   where
     uncovered : List UOpId -> UOpNode -> Bool
@@ -588,29 +588,28 @@ classify fg = case extractArray fg of
 -- Identify each product read and write by its real entry slot. The matcher
 -- checks element types and auxiliary stores. Distinct slots may still name
 -- the same backing, so binding must establish physical separation.
-portModes : FnGraph -> KernelForm -> Bool
-portModes fg (ProductForm d _ _) =
-  let ps = fg.params
-      mode : Nat -> Maybe OwnershipMode
-      mode i = map snd (nthList i ps)
+portModes : List BlockArg -> KernelForm -> Bool
+portModes ps (ProductForm d _ _) =
+  let mode = \i => map argMode (nthList i ps)
   in mode d.outBufSlot == Just Unique && mode d.lhsSlot == Just Borrow && mode d.rhsSlot == Just Borrow
 portModes _ _ = True
 
 kernel : FnGraph -> UIRModule
 kernel fg = kernelModule fg []
 
--- A generated product already has closed regions. Keep its exact range
--- sites on the checked graph. Only external graphs undergo array planning.
-data Admission : HwTarget -> FnGraph -> Type where
-  Planned : (0 plan : ArrayProgram UOp.ExtSym.noImports chip (DeviceGraph raw)) ->
-            (0 exact : (arrayModule plan).fns = [entryGraph]) -> Admission chip entryGraph
-  Declared : (0 ok : LinkedProof PhPostArrays UOp.ExtSym.noImports (kernel entryGraph)) ->
-             UOpId -> UOpId -> DenseBounds -> Admission chip entryGraph
+-- Generated axes belong to the admitted product. Its checked bounds
+-- are the only bounds the grid can expose.
+data Admission : HwTarget -> FnGraph -> KernelForm -> Type where
+  Planned : {0 form : KernelForm} -> (0 plan : ArrayProgram UOp.ExtSym.noImports chip (DeviceGraph raw)) ->
+            (0 exact : (arrayModule plan).fns = [entryGraph]) -> Admission chip entryGraph form
+  Declared : {0 desc : ContractionDesc} -> {0 seed : Bits32} -> {0 bounds : DenseBounds} ->
+             (0 ok : LinkedProof PhPostArrays UOp.ExtSym.noImports (kernel entryGraph)) ->
+             UOpId -> UOpId -> Admission chip entryGraph (ProductForm desc seed (Right bounds))
 
 export
 data VerifiedKernel : Type where
-  Checked : (chip : HwTarget) -> (fg : FnGraph) -> Admission chip fg ->
-            (form : KernelForm) -> (0 owned : portModes fg form = True) -> VerifiedKernel
+  Checked : (chip : HwTarget) -> (fg : FnGraph) -> (form : KernelForm) -> Admission chip fg form ->
+            (0 owned : portModes (entryArgs fg) form = True) -> VerifiedKernel
 
 export
 kernelTarget : VerifiedKernel -> HwTarget
@@ -622,33 +621,31 @@ export
 
 export
 kernelForm : VerifiedKernel -> KernelForm
-kernelForm (Checked _ _ _ form _) = form
+kernelForm (Checked _ _ form _ _) = form
 
 export productGrid : VerifiedKernel -> Maybe (UOpId, UOpId, DenseBounds)
-productGrid (Checked _ _ (Declared _ y x b) _ _) = Just (y,x,b)
+productGrid (Checked _ _ (ProductForm _ _ (Right b)) (Declared _ y x) _) = Just (y,x,b)
 productGrid _ = Nothing
 
-admit : (target : HwTarget) -> (entry : FnGraph) -> Admission target entry -> KernelForm -> Either KernelError VerifiedKernel
-admit target entry admission form = do
+admit : (target : HwTarget) -> (entry : FnGraph) -> (form : KernelForm) -> Admission target entry form ->
+        Either KernelError VerifiedKernel
+admit target entry form admission = do
   -- The caller owns all backing storage. An entry can write through an
   -- exclusive view but cannot consume a managed value or return a buffer.
-  unless (isFnGpuAdmissible entry && isGpuScalarTy entry.retTy && all external entry.params)
-    (Left BadABI)
-  let IsTrue owned = decideBool (portModes entry form)
+  let external = \a => a.argMode /= Owned || isGpuScalarTy a.argTy
+  unless (isFnGpuAdmissible entry && isGpuScalarTy entry.retTy && allList external (entryArgs entry)) (Left BadABI)
+  let IsTrue owned = decideBool (portModes (entryArgs entry) form)
         | IsFalse _ => Left BadPorts
-  Right (Checked target entry admission form owned)
-  where
-    external : (Ty, OwnershipMode) -> Bool
-    external (t, Owned) = isGpuScalarTy t
-    external _ = True
+  Right (Checked target entry form admission owned)
 
 admitEntry : (target : HwTarget) -> (fg : FnGraph) ->
              ArrayProgram UOp.ExtSym.noImports target (DeviceGraph (kernel fg)) -> Either KernelError VerifiedKernel
 admitEntry target fg plan with ((arrayModule plan).fns) proof exact
  admitEntry target fg plan | [entry] = do
-  unless (graphSignature entry == graphSignature fg)
+  unless (entry.fnId == fg.fnId && sameArgumentSpecs (entryArgs entry) (entryArgs fg) && entry.retTy == fg.retTy)
     (Left SignatureChanged)
-  admit target entry (Planned plan exact) !(mapFst KernelStorage (classify entry))
+  form <- mapFst KernelStorage (classify entry)
+  admit target entry form (Planned plan exact)
  admitEntry target fg plan | _ = Left NotClosed
 
 export
@@ -668,11 +665,11 @@ verifySource target src = do
   _ <- axis fg row x d.nExtent
   bounds <- mapFst NonProduct (directBounds fg d)
   mapFst KernelStorage (checkProduct planning d bounds SameWidth)
-  admit target fg (Declared ok y x bounds) (ProductForm d seed (Right bounds))
+  admit target fg (ProductForm d seed (Right bounds)) (Declared ok y x)
   where
     axis : FnGraph -> RegionId -> UOpId -> UOpId -> Either KernelError RegionId
     axis fg home site bound = do
-      Just n <- pure (lookupNode site fg.nodes) | Nothing => Left (MissingRange site)
+      Just n <- pure (node fg site) | Nothing => Left (MissingRange site)
       InstRange AxisGlobal r <- pure n.instr | _ => Left (BadRange site)
       unless (n.home == home && n.src == [bound]) (Left (RangeBinding site))
       pure r

@@ -67,13 +67,3 @@ find : Weaken tm =>
        Subst tm dropped vars ->
        tm (outer ++ vars)
 find k outer dropped var sub = foundAt k outer dropped sub (locateVar outer var)
-
-public export
-0 Substitutable : Scoped -> Scoped -> Type
-Substitutable val tm
-  = {0 outer, dropped, vars : Scope} ->
-    SizeOf outer ->
-    SizeOf dropped ->
-    Subst val dropped vars ->
-    tm (outer ++ (dropped ++ vars)) ->
-    tm (outer ++ vars)

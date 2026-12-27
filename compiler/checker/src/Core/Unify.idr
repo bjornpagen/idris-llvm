@@ -18,9 +18,14 @@ import Data.Maybe
 import Libraries.Data.List.SizeOf
 
 import Libraries.Data.VarSet
+import Libraries.Data.NatSet
 
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
+
+%hide Libraries.Data.NatSet.union
+%hide Libraries.Data.NatSet.partition
+%hide Libraries.Data.NatSet.toList
 
 %default covering
 
@@ -106,11 +111,6 @@ union u1 u2
     joined (Just xs) (Just ys)
         = do countWork { constraintJoinWork $= S }
              pure (Just (Both xs ys))
-
-unionAll : {auto c : Ref Ctxt Defs} -> List UnifyResult -> Core UnifyResult
-unionAll [] = pure (MkUnifyResult Nothing False NoLazy)
-unionAll [c] = pure c
-unionAll (c :: cs) = union c !(unionAll cs)
 
 constrain : Int -> UnifyResult
 constrain c = MkUnifyResult (Just (One c)) False NoLazy
@@ -229,35 +229,48 @@ convertErrorS Swapped loc env x y = convertError loc env y x
 termMetas : IntMap () -> Term vs -> IntMap ()
 termMetas = foldMetas (\_, i => IntMap.insert i ())
 
--- The unsolved unknowns a term reaches, through the solutions of those
--- solved: what a search on it waits for, and where the occurs check looks
--- for the unknown a solution is for. A solved unknown is passed through,
--- never waited on: it was woken when it was solved, before any search read
--- its solution, and is never woken again: the searches it woke wait on
--- what its solution reaches when they fail again.
---
--- What a solved unknown's solution reaches is its frontier, kept in the
--- context beside the solutions it was read from (`frontiers`): invalidated
--- whenever an already-cached solution is overwritten (`tryInstantiate`), so
--- the frontier holds while every unknown in it is unsolved. Once one of them
--- is solved the frontier is read on through it, never again from the solution.
-unknownsOfEntries : {auto c : Ref Ctxt Defs} -> List Int -> Core (List Int)
-unknownsOfEntries ns
-    = do frs <- traverse frontier ns
-         pure (IntMap.keys (joined frs))
+-- What a dependency query collects from metavariable entries:
+-- - `BareFrontier`: unsolved unknowns reachable through solved definitions.
+-- - `WithTypeDeps`: also includes unknowns reachable from each open meta's type.
+data DepDemand = BareFrontier | WithTypeDeps
+
+-- Per-query state for one shared dependency walk (never kept across mutable
+-- `Ctxt` generations). Separating `visiting` from `done` guarantees back edges
+-- are never mistaken for empty frontiers and never poison `defs.frontiers`.
+record DepWalk where
+  constructor MkDepWalk
+  visiting : IntMap ()
+  done : IntMap ()
+  openSet : IntMap ()
+
+data FrState = FrExact (List Int) | FrMany (IntMap ()) | FrShared | FrCyclic
+
+addFr : FrState -> FrState -> FrState
+addFr FrCyclic _ = FrCyclic
+addFr _ FrCyclic = FrCyclic
+addFr FrShared _ = FrShared
+addFr _ FrShared = FrShared
+addFr acc (FrExact []) = acc
+addFr (FrExact []) b = b
+addFr (FrExact a) (FrExact b) = FrMany (foldl ins (foldl ins IntMap.empty a) b)
+  where ins : IntMap () -> Int -> IntMap ()
+        ins m k = IntMap.insert k () m
+addFr (FrMany m) (FrExact b) = FrMany (foldl (\acc, k => IntMap.insert k () acc) m b)
+addFr (FrExact a) (FrMany m) = FrMany (foldl (\acc, k => IntMap.insert k () acc) m a)
+addFr (FrMany m1) (FrMany m2) = FrMany (IntMap.mergeLeft m1 m2)
+
+-- Shared dependency collector over solved holes' solutions (`defs.frontiers`),
+-- collecting directly into `IntMap ()` without intermediate list-of-lists joins.
+collectDeps : {auto c : Ref Ctxt Defs} -> DepDemand -> IntMap () -> Core (IntMap ())
+collectDeps demand seeds
+    = do st1 <- walkSeeds (MkDepWalk IntMap.empty IntMap.empty IntMap.empty) (IntMap.keys seeds)
+         case demand of
+              BareFrontier => pure st1.openSet
+              WithTypeDeps =>
+                do gam <- gamma <$> get Ctxt
+                   st2 <- foldlC (addTypeDeps gam) st1 (IntMap.keys st1.openSet)
+                   pure st2.openSet
   where
-    -- The unknowns of several frontiers, each once.
-    joined : List (List Int) -> IntMap ()
-    joined = foldl (foldl (\m, k => IntMap.insert k () m)) IntMap.empty
-
-    allUnsolved : List Int -> Core Bool
-    allUnsolved [] = pure True
-    allUnsolved (j :: js)
-        = case !(lookupDefExact (Resolved j) (gamma !(get Ctxt))) of
-               Just (PMDef {}) => pure False
-               _ => allUnsolved js
-
-    -- The entries of the unknowns a solution holds, each once.
     entriesIn : Body as -> Core (List Int)
     entriesIn body
         = walkTree body $ \leaf, tree => case tree of
@@ -265,39 +278,54 @@ unknownsOfEntries ns
                _ => pure []
 
     mutual
-      frontier : Int -> Core (List Int)
-      frontier i
-          = do defs <- get Ctxt
-               case !(lookupDefExact (Resolved i) (gamma defs)) of
-                    Just (PMDef _ _ body) =>
-                      case IntMap.lookup i (frontiers defs) of
-                           Just fr => if !(allUnsolved fr) then pure fr else through i fr
-                           Nothing => through i !(entriesIn body)
-                    _ => pure [i]
+      visitChildren : DepWalk -> Bool -> FrState -> List Int -> Core (DepWalk, Bool, FrState)
+      visitChildren st changed acc [] = pure (st, changed, acc)
+      visitChildren st changed acc (j :: js)
+          = do (st', out, solved) <- visitNode st j
+               visitChildren st' (changed || solved) (addFr acc out) js
 
-      through : Int -> List Int -> Core (List Int)
-      through i ns
-          = do fr <- IntMap.keys . joined <$> traverse frontier ns
-               update Ctxt { frontiers $= IntMap.insert i fr }
-               pure fr
+      visitNode : DepWalk -> Int -> Core (DepWalk, FrState, Bool)
+      visitNode st i
+          = if isJust (IntMap.lookup i st.openSet) then pure (st, FrExact [i], False)
+            else if isJust (IntMap.lookup i st.visiting) then pure (st, FrCyclic, True)
+            else if isJust (IntMap.lookup i st.done) then pure (st, FrShared, True)
+            else do defs <- get Ctxt
+                    case !(lookupDefExact (Resolved i) (gamma defs)) of
+                         Just (PMDef _ _ body) =>
+                           do let st0 = { visiting $= IntMap.insert i () } st
+                              (wasCached, children) <- case IntMap.lookup i (frontiers defs) of
+                                Just fr => pure (True, fr)
+                                Nothing => (False,) <$> entriesIn body
+                              (st1, changed, acc) <- visitChildren st0 False (FrExact []) children
+                              let stFin = { visiting $= IntMap.delete i,
+                                            done $= IntMap.insert i () } st1
+                              let out = if wasCached && not changed then FrExact children
+                                        else case acc of
+                                                  FrMany m => FrExact (IntMap.keys m)
+                                                  other => other
+                              case out of
+                                   FrExact fr => when (not wasCached || changed) $
+                                                   update Ctxt { frontiers $= IntMap.insert i fr }
+                                   FrShared => when (not wasCached) $
+                                                 update Ctxt { frontiers $= IntMap.insert i children }
+                                   _ => pure ()
+                              pure (stFin, out, True)
+                         _ =>
+                           let st' = { openSet $= IntMap.insert i (),
+                                       done $= IntMap.insert i () } st in
+                           pure (st', FrExact [i], False)
 
-unknownsOf : {auto c : Ref Ctxt Defs} -> Term vars -> Core (List Int)
-unknownsOf tm = unknownsOfEntries (IntMap.keys (termMetas IntMap.empty tm))
+    walkSeeds : DepWalk -> List Int -> Core DepWalk
+    walkSeeds = foldlC (\s, i => fst <$> visitNode s i)
 
--- Expand a set of open unknowns with the unknowns in their types (since
--- instantiation and invertible-app unification inspect an unknown's type).
-unknownsWithTypes : {auto c : Ref Ctxt Defs} -> List Int -> Core (List Int)
-unknownsWithTypes openMetas
-    = do let acc0 = foldl (\m, k => IntMap.insert k () m) IntMap.empty openMetas
-         typeFrs <- traverse typeUnknowns openMetas
-         pure (IntMap.keys (foldl (foldl (\m, k => IntMap.insert k () m)) acc0 typeFrs))
-  where
-    typeUnknowns : Int -> Core (List Int)
-    typeUnknowns i
-        = do defs <- get Ctxt
-             Just gdef <- lookupCtxtExact (Resolved i) (gamma defs)
-                  | Nothing => pure []
-             unknownsOf gdef.type
+    addTypeDeps : Context -> DepWalk -> Int -> Core DepWalk
+    addTypeDeps gam st i
+        = case !(lookupCtxtExact (Resolved i) gam) of
+               Nothing => pure st
+               Just gdef => walkSeeds st (IntMap.keys (termMetas IntMap.empty gdef.type))
+
+unknownsOf : {auto c : Ref Ctxt Defs} -> DepDemand -> Term vars -> Core (IntMap ())
+unknownsOf demand tm = collectDeps demand (termMetas IntMap.empty tm)
 
 -- The metavariables and stuck unknown references syntactically reachable in a
 -- value or its closures, without evaluating or quoting.
@@ -308,54 +336,32 @@ mutual
   askedMeta gam acc (ALiteral n _) = maybe acc (\i => IntMap.insert i () acc) (getNameID n gam)
 
   headMetas : Context -> IntMap () -> NHead vs -> IntMap ()
-  headMetas gam acc (NMeta _ i args) = closuresMetas gam (IntMap.insert i () acc) args
+  headMetas gam acc (NMeta _ i args) = foldl (closureMetas gam) (IntMap.insert i () acc) args
   headMetas gam acc (NRef (StuckOn (Waiting _ (OnRef a))) _) = askedMeta gam acc a
   headMetas _ acc _ = acc
 
   closureMetas : Context -> IntMap () -> Closure vs -> IntMap ()
-  closureMetas gam acc (MkClosure _ _ locs _ tm)
-      = termMetas (localEnvMetas gam acc locs) tm
+  closureMetas gam acc (MkClosure _ _ locs _ tm) = termMetas (localEnvMetas gam acc locs) tm
   closureMetas gam acc (MkNFClosure _ _ nf) = nfMetas gam acc nf
   closureMetas _ acc (MkNatClosure _ _) = acc
-  closureMetas gam acc (MkReadClosure applied _ _ nf)
-      = nfMetas gam (closureMetas gam acc applied) nf
-  closureMetas gam acc (MkSharedClosure var val)
-      = closureMetas gam (closureMetas gam acc var) val
+  closureMetas gam acc (MkReadClosure applied _ _ nf) = nfMetas gam (closureMetas gam acc applied) nf
+  closureMetas gam acc (MkSharedClosure var val) = closureMetas gam (closureMetas gam acc var) val
   closureMetas gam acc (MkMarkedClosure _ val) = closureMetas gam acc val
 
   localEnvMetas : Context -> IntMap () -> LocalEnv free vs -> IntMap ()
   localEnvMetas _ acc EmptyL = acc
   localEnvMetas gam acc (ConsL c cs) = localEnvMetas gam (closureMetas gam acc c) cs
 
-  closuresMetas : Context -> IntMap () -> List (Closure vs) -> IntMap ()
-  closuresMetas _ acc [] = acc
-  closuresMetas gam acc (c :: cs) = closuresMetas gam (closureMetas gam acc c) cs
-
   stackMetas : Context -> IntMap () -> List (FC, Closure vs) -> IntMap ()
-  stackMetas _ acc [] = acc
-  stackMetas gam acc ((_, c) :: cs) = stackMetas gam (closureMetas gam acc c) cs
-
-  piMetas : Context -> IntMap () -> PiInfo (Closure vs) -> IntMap ()
-  piMetas gam acc (DefImplicit c) = closureMetas gam acc c
-  piMetas _ acc _ = acc
-
-  binderMetas : Context -> IntMap () -> Binder (Closure vs) -> IntMap ()
-  binderMetas gam acc (Lam _ _ p ty) = closureMetas gam (piMetas gam acc p) ty
-  binderMetas gam acc (Let _ _ v ty) = closureMetas gam (closureMetas gam acc v) ty
-  binderMetas gam acc (Pi _ _ p ty) = closureMetas gam (piMetas gam acc p) ty
-  binderMetas gam acc (PVar _ _ p ty) = closureMetas gam (piMetas gam acc p) ty
-  binderMetas gam acc (PLet _ _ v ty) = closureMetas gam (closureMetas gam acc v) ty
-  binderMetas gam acc (PVTy _ _ ty) = closureMetas gam acc ty
+  stackMetas gam = foldl (\a, (_, c) => closureMetas gam a c)
 
   scopeMetas : Context -> IntMap () -> ScopeClosure vs -> IntMap ()
-  scopeMetas gam acc (Evaluating _ _ _ locs sc stk)
-      = stackMetas gam (termMetas (localEnvMetas gam acc locs) sc) stk
-  scopeMetas gam acc (Applied _ _ _ sc stk)
-      = stackMetas gam (scopeMetas gam acc sc) stk
+  scopeMetas gam acc (Evaluating _ _ _ locs sc stk) = stackMetas gam (termMetas (localEnvMetas gam acc locs) sc) stk
+  scopeMetas gam acc (Applied _ _ _ sc stk) = stackMetas gam (scopeMetas gam acc sc) stk
   scopeMetas gam acc (Sharing val sc) = scopeMetas gam (closureMetas gam acc val) sc
 
   nfMetas : Context -> IntMap () -> NF vs -> IntMap ()
-  nfMetas gam acc (NBind _ _ b sc) = scopeMetas gam (binderMetas gam acc b) sc
+  nfMetas gam acc (NBind _ _ b sc) = scopeMetas gam (foldr (flip (closureMetas gam)) acc b) sc
   nfMetas gam acc (NApp _ hd args) = stackMetas gam (headMetas gam acc hd) args
   nfMetas gam acc (NDCon _ _ _ _ args) = stackMetas gam acc args
   nfMetas gam acc (NTCon _ _ _ args) = stackMetas gam acc args
@@ -389,17 +395,22 @@ mutual
   termNeedsUnify (Erased _ (Dotted t)) = termNeedsUnify t
   termNeedsUnify _ = False
 
-  piTermNeedsUnify : PiInfo (Term vs) -> Bool
-  piTermNeedsUnify (DefImplicit t) = termNeedsUnify t
-  piTermNeedsUnify _ = False
-
   binderTermNeedsUnify : Binder (Term vs) -> Bool
-  binderTermNeedsUnify (Lam _ _ p ty) = piTermNeedsUnify p || termNeedsUnify ty
   binderTermNeedsUnify (Let {}) = True
-  binderTermNeedsUnify (Pi _ _ p ty) = piTermNeedsUnify p || termNeedsUnify ty
-  binderTermNeedsUnify (PVar _ _ p ty) = piTermNeedsUnify p || termNeedsUnify ty
   binderTermNeedsUnify (PLet _ _ v ty) = termNeedsUnify v || termNeedsUnify ty
-  binderTermNeedsUnify (PVTy _ _ ty) = termNeedsUnify ty
+  binderTermNeedsUnify b
+      = (case piInfo b of
+              DefImplicit t => termNeedsUnify t
+              _ => False) || termNeedsUnify (binderType b)
+
+isAtomicNF : NF vs -> Bool
+isAtomicNF (NApp _ (NRef BoundName _) []) = True
+isAtomicNF (NApp _ (NLocal {}) []) = True
+isAtomicNF (NDCon _ _ _ _ []) = True
+isAtomicNF (NTCon _ _ _ []) = True
+isAtomicNF (NPrimVal {}) = True
+isAtomicNF (NType {}) = True
+isAtomicNF _ = False
 
 -- A slot inside a `LocalEnv` is accepted only when flat (empty inner `locs`
 -- or an atomic WHNF/count), so checking `LocalEnv` never recurses into nested
@@ -407,12 +418,7 @@ mutual
 slotNeedsUnify : Closure vs -> Bool
 slotNeedsUnify (MkClosure _ opts EmptyL _ tm) = runsAll opts.running || termNeedsUnify tm
 slotNeedsUnify (MkNatClosure _ _) = False
-slotNeedsUnify (MkNFClosure opts _ (NApp _ (NRef BoundName _) [])) = runsAll opts.running
-slotNeedsUnify (MkNFClosure opts _ (NApp _ (NLocal {}) [])) = runsAll opts.running
-slotNeedsUnify (MkNFClosure opts _ (NDCon _ _ _ _ [])) = runsAll opts.running
-slotNeedsUnify (MkNFClosure opts _ (NTCon _ _ _ [])) = runsAll opts.running
-slotNeedsUnify (MkNFClosure opts _ (NPrimVal {})) = runsAll opts.running
-slotNeedsUnify (MkNFClosure opts _ (NType {})) = runsAll opts.running
+slotNeedsUnify (MkNFClosure opts _ nf) = runsAll opts.running || not (isAtomicNF nf)
 slotNeedsUnify _ = True
 
 localEnvNeedsUnify : LocalEnv free vs -> Bool
@@ -420,46 +426,36 @@ localEnvNeedsUnify EmptyL = False
 localEnvNeedsUnify (ConsL c cs) = slotNeedsUnify c || localEnvNeedsUnify cs
 
 mutual
-  headNeedsUnify : NHead vs -> Bool
-  headNeedsUnify (NMeta {}) = True
-  headNeedsUnify (NRef (StuckOn _) _) = True
-  headNeedsUnify _ = False
-
   closureNeedsUnify : Closure vs -> Bool
   closureNeedsUnify (MkClosure _ opts locs _ tm) =
     runsAll opts.running || termNeedsUnify tm || localEnvNeedsUnify locs
   closureNeedsUnify (MkNFClosure opts _ nf) =
     runsAll opts.running || nfNeedsUnify nf
   closureNeedsUnify (MkNatClosure _ _) = False
-  closureNeedsUnify (MkReadClosure {}) = True
-  closureNeedsUnify (MkSharedClosure {}) = True
-  closureNeedsUnify (MkMarkedClosure {}) = True
+  closureNeedsUnify _ = True
 
   stackNeedsUnify : List (FC, Closure vs) -> Bool
   stackNeedsUnify [] = False
   stackNeedsUnify ((_, c) :: cs) = closureNeedsUnify c || stackNeedsUnify cs
 
-  piClosureNeedsUnify : PiInfo (Closure vs) -> Bool
-  piClosureNeedsUnify (DefImplicit c) = closureNeedsUnify c
-  piClosureNeedsUnify _ = False
-
   binderClosureNeedsUnify : Binder (Closure vs) -> Bool
-  binderClosureNeedsUnify (Lam _ _ p ty) = piClosureNeedsUnify p || closureNeedsUnify ty
   binderClosureNeedsUnify (Let {}) = True
-  binderClosureNeedsUnify (Pi _ _ p ty) = piClosureNeedsUnify p || closureNeedsUnify ty
-  binderClosureNeedsUnify (PVar _ _ p ty) = piClosureNeedsUnify p || closureNeedsUnify ty
   binderClosureNeedsUnify (PLet _ _ v ty) = closureNeedsUnify v || closureNeedsUnify ty
-  binderClosureNeedsUnify (PVTy _ _ ty) = closureNeedsUnify ty
+  binderClosureNeedsUnify b
+      = (case piInfo b of
+              DefImplicit c => closureNeedsUnify c
+              _ => False) || closureNeedsUnify (binderType b)
 
   scopeNeedsUnify : ScopeClosure vs -> Bool
   scopeNeedsUnify (Evaluating _ opts _ locs sc stk) =
     runsAll opts.running || termNeedsUnify sc || localEnvNeedsUnify locs || stackNeedsUnify stk
-  scopeNeedsUnify (Applied {}) = True
-  scopeNeedsUnify (Sharing {}) = True
+  scopeNeedsUnify _ = True
 
   nfNeedsUnify : NF vs -> Bool
   nfNeedsUnify (NBind _ _ b sc) = binderClosureNeedsUnify b || scopeNeedsUnify sc
-  nfNeedsUnify (NApp _ hd args) = headNeedsUnify hd || stackNeedsUnify args
+  nfNeedsUnify (NApp _ (NMeta {}) _) = True
+  nfNeedsUnify (NApp _ (NRef (StuckOn _) _) _) = True
+  nfNeedsUnify (NApp _ _ args) = stackNeedsUnify args
   nfNeedsUnify (NDCon _ _ _ _ args) = stackNeedsUnify args
   nfNeedsUnify (NTCon _ _ _ args) = stackNeedsUnify args
   nfNeedsUnify (NAs _ _ a p) = nfNeedsUnify a || nfNeedsUnify p
@@ -485,13 +481,11 @@ scopesConvertFast defs env tscx tscy
 -- and invertible-app unification inspect a hole's type).
 unknownsOfConstraints : {auto c : Ref Ctxt Defs} ->
                         {auto u : Ref UST UState} ->
-                        List Int -> Core (List Int)
+                        List Int -> Core (IntMap ())
 unknownsOfConstraints cids
     = do ust <- get UST
          defs <- get Ctxt
-         let direct = foldl (addConstr (gamma defs) ust.constraints) IntMap.empty cids
-         openMetas <- unknownsOfEntries (IntMap.keys direct)
-         unknownsWithTypes openMetas
+         collectDeps WithTypeDeps (foldl (addConstr (gamma defs) ust.constraints) IntMap.empty cids)
   where
     addConstr : Context -> IntMap Constraint -> IntMap () -> Int -> IntMap ()
     addConstr gam store acc cid
@@ -556,36 +550,107 @@ unifyArgs mode loc env (cx :: cxs) (cy :: cys)
          union res cs
 unifyArgs mode loc env _ _ = ufail loc ""
 
--- The set selects binders in scope order. Abstraction needs *argument*
--- order, including permutations. A missing image invalidates the whole
--- spine: skipping even one would move every following lambda.
-patternSpine : {vars : Scope} -> (a -> Maybe (Var vars)) -> List a ->
-               Maybe (sub ** (List (Var sub), Thin sub vars))
-patternSpine {vars} asVar = collect [<] VarSet.empty where
-  project : {sub : _} -> Thin sub vars -> SnocList (Var vars) ->
-            List (Var sub) -> Maybe (List (Var sub))
-  project th [<] acc = Just acc
-  project th (vs :< v) acc = do
-    x <- shrink v th
-    project th vs (x :: acc)
+-- Erased scope-length lemmas for identity spine abstraction (`compatTerm`).
+0 addZ : (a : Nat) -> a + Z = a
+addZ Z = Refl
+addZ (S a) = cong S (addZ a)
 
-  collect : SnocList (Var vars) -> VarSet vars -> List a ->
-            Maybe (sub ** (List (Var sub), Thin sub vars))
-  collect vs used [] = do
-    let (sub ** th) = fromVarSet vars used
-    images <- project th vs []
-    Just (sub ** (images, th))
-  collect vs used (x :: xs) = do
-    v <- asVar x
-    if v `VarSet.elem` used then Nothing
-       else collect (vs :< v) (VarSet.insert v used) xs
+0 addS : (a, b : Nat) -> a + S b = S (a + b)
+addS Z _ = Refl
+addS (S a) b = cong S (addS a b)
+
+0 compatOfLen : {xs, ys : Scope} -> length xs = length ys -> CompatibleVars xs ys
+compatOfLen {xs = []} {ys = []} _ = Pre
+compatOfLen {xs = _ :: _} {ys = _ :: _} prf = Ext (compatOfLen (predEq prf))
+  where
+    0 predEq : S m = S n -> m = n
+    predEq Refl = Refl
+compatOfLen {xs = []} {ys = _ :: _} Refl impossible
+compatOfLen {xs = _ :: _} {ys = []} Refl impossible
+
+data ExactLen : Scope -> Nat -> Type where
+  IsExactLen : (0 eq : length vs = k) -> ExactLen vs k
+
+exactLen : (vs : Scope) -> (k : Nat) -> Maybe (ExactLen vs k)
+exactLen [] Z = Just (IsExactLen Refl)
+exactLen (_ :: vs) (S k) = case exactLen vs k of
+  Just (IsExactLen prf) => Just (IsExactLen (cong S prf))
+  Nothing => Nothing
+exactLen _ _ = Nothing
+
+data IdTrack = IdEmpty | IdAt Nat | NotId
+
+data SpineArgs : Nat -> Scope -> Type where
+  NoArgs : SpineArgs Z vars
+  ConsArg : Var vars -> SpineArgs n vars -> SpineArgs (S n) vars
+
+-- Privately constructed, scope-indexed metavariable spine projection.
+-- `IdSpine` covers every binder of `vars` in exact application order
+-- `[k-1, ..., 0]`, so every term in `vars` is in domain and abstraction
+-- preserves de Bruijn indices via `compatTerm` without `Thin` or `LArray`.
+-- `SubSpine` carries a distinct proper subset or non-identity permutation
+-- whose domain bitset `used`, `arity`, and ordered `args` agree by construction.
+data SpineProj : Scope -> Type where
+  IdSpine : (arity : Nat) -> (0 sameLen : length vars = arity) -> SpineProj vars
+  SubSpine : (arity : Nat) -> (used : NatSet) -> SpineArgs arity vars -> SpineProj vars
+
+projArity : SpineProj vars -> Nat
+projArity (IdSpine k _) = k
+projArity (SubSpine k _ _) = k
+
+-- Pure O(|tm|) scope-membership test with O(1) bitset lookups and zero term allocation.
+termInSet : Nat -> NatSet -> Term vs -> Bool
+termInSet d dom (Local _ _ idx _) = idx < d || NatSet.elem (minus idx d) dom
+termInSet d dom (Meta _ _ _ xs) = all (termInSet d dom) xs
+termInSet d dom (Bind _ _ b sc) = all (termInSet d dom) b && termInSet (S d) dom sc
+termInSet d dom (App _ f a) = termInSet d dom f && termInSet d dom a
+termInSet d dom (As _ _ a p) = termInSet d dom a && termInSet d dom p
+termInSet d dom (TDelayed _ _ t) = termInSet d dom t
+termInSet d dom (TDelay _ _ t a) = termInSet d dom t && termInSet d dom a
+termInSet d dom (TForce _ _ t) = termInSet d dom t
+termInSet d dom (Erased _ (Dotted t)) = termInSet d dom t
+termInSet _ _ _ = True
+
+inDomain : SpineProj vars -> Term vars -> Bool
+inDomain (IdSpine _ _) _ = True
+inDomain (SubSpine _ dom _) tm = termInSet 0 dom tm
+
+-- Single-pass O(k) pattern-spine builder: rejects non-locals and duplicates,
+-- distinguishes exact identity `[k-1, ..., 0]` from permutations/subsets, and
+-- avoids `fromVarSet`, `Thin`, and quadratic per-variable projection walks.
+patternSpine : {vars : Scope} -> (a -> Maybe (Var vars)) -> List a ->
+               Maybe (SpineProj vars)
+patternSpine {vars} asVar = go Z NatSet.empty IdEmpty
+  where
+    stepId : IdTrack -> Nat -> IdTrack
+    stepId IdEmpty idx = IdAt idx
+    stepId (IdAt (S prev)) idx = if idx == prev then IdAt prev else NotId
+    stepId _ _ = NotId
+
+    maybeId : Nat -> NatSet -> SpineProj vars
+    maybeId seen used = case exactLen vars seen of
+      Just (IsExactLen eq) => IdSpine seen eq
+      Nothing => SubSpine Z used NoArgs
+
+    go : Nat -> NatSet -> IdTrack -> List a -> Maybe (SpineProj vars)
+    go seen used IdEmpty [] = Just (maybeId seen used)
+    go seen used (IdAt Z) [] = Just (maybeId seen used)
+    go _ used _ [] = Just (SubSpine Z used NoArgs)
+    go seen used track (x :: xs) = case asVar x of
+      Nothing => Nothing
+      Just v =>
+        let idx = varIdx v in
+        if NatSet.elem idx used
+           then Nothing
+           else case go (S seen) (NatSet.insert idx used) (stepId track idx) xs of
+                     Nothing => Nothing
+                     Just sp@(IdSpine _ _) => Just sp
+                     Just (SubSpine k dom rest) => Just (SubSpine (S k) dom (ConsArg v rest))
 
 -- Distinctness and argument order are checked here. The solution must
--- subsequently pass the occurs check and shrink into precisely this scope.
-patternEnv : {auto c : Ref Ctxt Defs} -> {vars : _} ->
-             List (Closure vars) ->
-             Core (Maybe (newvars ** (List (Var newvars),
-                                     Thin newvars vars)))
+-- subsequently pass the occurs check and stay inside this projection's domain.
+patternEnv : {auto c : Ref Ctxt Defs} -> {vars : Scope} ->
+             List (Closure vars) -> Core (Maybe (SpineProj vars))
 patternEnv args
     = do defs <- get Ctxt
          args' <- traverse (evalClosureCleared defs) args
@@ -597,8 +662,7 @@ patternEnv args
     asLocal (NApp _ (NLocal _ _ p) []) = Just (MkVar p)
     asLocal _ = Nothing
 
-patternEnvTm : {vars : _} -> List (Term vars) ->
-               Maybe (sub ** (List (Var sub), Thin sub vars))
+patternEnvTm : {vars : Scope} -> List (Term vars) -> Maybe (SpineProj vars)
 patternEnvTm = patternSpine (\case Local _ _ _ p => Just (MkVar p)
                                    _ => Nothing)
 
@@ -612,16 +676,18 @@ occursCheck : {vars : _} ->
               FC -> Env Term vars -> UnifyInfo ->
               Name -> (mref : Int) -> Term vars -> Core (Maybe (Term vars))
 occursCheck fc env mode mname mref tm
-    = do let False = mref `elem` !(unknownsOf tm)
-             | _ => do defs <- get Ctxt
-                       tmnf <- normalise defs env tm
-                       if mref `elem` !(unknownsOf tmnf)
-                          then do failOnStrongRigid False
-                                     (throw (CyclicMeta fc env mname tmnf))
-                                     tmnf
-                                  pure Nothing
-                          else pure $ Just tmnf
-         pure $ Just tm
+    = do unresolved <- unknownsOf BareFrontier tm
+         case IntMap.lookup mref unresolved of
+              Nothing => pure (Just tm)
+              Just _ => do defs <- get Ctxt
+                           tmnf <- normalise defs env tm
+                           openNf <- unknownsOf BareFrontier tmnf
+                           case IntMap.lookup mref openNf of
+                                Nothing => pure (Just tmnf)
+                                Just _ => do failOnStrongRigid False
+                                                (throw (CyclicMeta fc env mname tmnf))
+                                                tmnf
+                                             pure Nothing
   where
     -- Throw an occurs check failure if the name appears 'strong rigid',
     -- under constructors alone: any function may drop it, a variable one
@@ -666,56 +732,97 @@ assignment ctx i = do
       _ | True = Just (LocalMeta def ok)
       _ | False = Nothing
 
+-- Structural transparency of a solved hole under cleared evaluation.
+-- `ReduceInline`: every peeled lambda parameter (including over-application
+-- lambdas) occurs at most once, with no `Let`/`PLet`, beta-redex, `TDelay`,
+-- `TForce`, `Dotted`, `As`, or nested `Meta`, so unfolding cannot duplicate an
+-- argument into a growing tree or expose hidden work.
+-- `KeepShared`: keep the solved definition opaque under cleared evaluation so
+-- arguments and computations remain shared behind the hole's entry.
+data SolutionReduction = KeepShared | ReduceInline
+
+solutionReduction : ClosedTerm -> SolutionReduction
+solutionReduction tm = maybe KeepShared (const ReduceInline) (peel NatSet.empty tm)
+  where
+    mutual
+      checkPiTy : {0 ws : Scope} -> Nat -> NatSet -> PiInfo (Term ws) -> Term ws -> Maybe NatSet
+      checkPiTy inner seen (DefImplicit d) ty = inertTerm inner seen d >>= \s => inertTerm inner s ty
+      checkPiTy inner seen _ ty = inertTerm inner seen ty
+
+      inertTerms : {0 ws : Scope} -> Nat -> NatSet -> List (Term ws) -> Maybe NatSet
+      inertTerms _ seen [] = Just seen
+      inertTerms inner seen (t :: ts) = inertTerm inner seen t >>= \s => inertTerms inner s ts
+
+      inertTerm : {0 ws : Scope} -> Nat -> NatSet -> Term ws -> Maybe NatSet
+      inertTerm inner seen (Local _ _ idx _)
+          = if idx < inner then Just seen
+            else let p = minus idx inner in
+                     if NatSet.elem p seen then Nothing else Just (NatSet.insert p seen)
+      inertTerm _ seen (Ref {}) = Just seen
+      inertTerm _ seen (PrimVal {}) = Just seen
+      inertTerm _ seen (TType {}) = Just seen
+      inertTerm _ seen (Erased _ Placeholder) = Just seen
+      inertTerm inner seen (TDelayed _ _ t) = inertTerm inner seen t
+      inertTerm inner seen (Bind _ _ (Pi _ _ p ty) sc)
+          = checkPiTy inner seen p ty >>= \s => inertTerm (S inner) s sc
+      inertTerm inner seen (Bind _ _ (Lam _ _ p ty) sc)
+          = checkPiTy inner seen p ty >>= \s => inertTerm (S inner) s sc
+      inertTerm inner seen tm@(App {}) = case getFnArgs tm of
+        (Bind {}, _) => Nothing
+        (hd, args) => inertTerm inner seen hd >>= \s => inertTerms inner s args
+      inertTerm _ _ _ = Nothing
+
+    -- Peel every leading lambda (protecting over-application too), shifting
+    -- already-seen outer parameter indices to match de Bruijn numbering.
+    peel : {0 ws : Scope} -> NatSet -> Term ws -> Maybe NatSet
+    peel seen (Bind _ _ (Lam _ _ p ty) sc) = checkPiTy 0 seen p ty >>= \s => peel (NatSet.addNs 1 s) sc
+    peel seen tm = case getFnArgs tm of
+      (Meta _ _ _ margs, args) => inertTerms 0 seen margs >>= \s => inertTerms 0 s args
+      _ => inertTerm 0 seen tm
+
 tryInstantiate : {auto c : Ref Ctxt Defs} ->
-              {auto u : Ref UST UState} ->
-              {vars, newvars : _} ->
-              FC -> UnifyInfo -> Env Term vars -> (dots : Bool) -> -- whether they stay
-              (mref : Int) -> (numargs : Nat) -> Assignment ctx mref ->
-              List (Var newvars) -> -- Variable each argument maps to
-              Term vars -> -- original, just for error message
-              Term newvars -> -- shrunk environment
-              Core Bool -- postpone if the type is yet unknown
-tryInstantiate {newvars} loc mode env dots mref num (LocalMeta mdef _) locs otm tm
-    = do logTerm "unify.instantiate" 5 ("Instantiating in " ++ show newvars) tm
+                 {auto u : Ref UST UState} ->
+                 {vars : Scope} ->
+                 FC -> UnifyInfo -> Env Term vars -> (dots : Bool) ->
+                 (mref : Int) -> (numargs : Nat) -> Assignment ctx mref ->
+                 SpineProj vars -> Term vars -> Core Bool
+tryInstantiate {vars} loc mode env dots mref num (LocalMeta mdef _) proj tm
+    = do logTerm "unify.instantiate" 5 ("Instantiating in " ++ show vars) tm
          case fullname mdef of
-              PV pv pi => throw (PatternVariableUnifies loc (getLoc otm) env (PV pv pi) otm)
+              PV pv pi => throw (PatternVariableUnifies loc (getLoc tm) env (PV pv pi) tm)
               _ => pure ()
          defs <- get Ctxt
          let mname = mdef.fullname
-         let mty = mdef.type
+         let arity = projArity proj
          -- The binders the solution abstracts, one Pi for each variable
          -- it maps, as the type opens them where it computes a function
          -- type; their types, and the type past them, are not read.
-         abstracted <- abstractedBy defs (length locs) mty
-         logTerm "unify.instantiate" 5 ("Type: " ++ show mname) mty
-         log "unify.instantiate" 5 ("With locs: " ++ show locs)
-         log "unify.instantiate" 5 ("From vars: " ++ show newvars)
+         abstracted <- abstractedBy defs arity mdef.type
+         logTerm "unify.instantiate" 5 ("Type: " ++ show mname) mdef.type
+         log "unify.instantiate" 5 ("From vars: " ++ show vars)
 
-         -- Try to instantiate the hole
-         Just rhs <- mkDef locs NoVars abstracted
+         Just rhs <- mkDef proj abstracted
            | _ => do
                log "unify.instantiate" 5 "Postponed"
                pure False
 
          logTerm "unify.instantiate" 5 "Definition" rhs
-         let simpleDef = MkPMDefInfo (SolvedHole num)
-                                     (not (isUserName mname) && isSimple rhs)
+         let transparent = case solutionReduction rhs of
+                                ReduceInline => not (isUserName mname)
+                                KeepShared => False
+         let simpleDef = MkPMDefInfo (SolvedHole num) transparent
          let newdef = { definition :=
                           PMDef simpleDef Scope.empty (LiveBody (STerm 0 rhs) [])
                       } mdef
          ignore $ addDef (Resolved mref) newdef
-         -- If `mref` was previously solved and cached in `frontiers` (e.g.
-         -- `updateSolution` or LHS reset-and-resolve), invalidate cached
-         -- frontiers so neither `occursCheck` nor wakeup collection sees stale
-         -- dependencies. First-time solves never hit this map.
+         -- Invalidate cached frontiers if `mref` was previously solved and cached.
          when (isJust (IntMap.lookup mref defs.frontiers)) $
            update Ctxt { frontiers := IntMap.empty }
          -- A solution that is an application of an unsolved unknown makes
-         -- `mref` its alias only when `length locs == num` (no extra lambdas
-         -- beyond `mref`'s scope args, so `mref` applied to its scope reduces
-         -- to `NMeta v` rather than a `Lam`) and `v` is an invertible unsolved
-         -- unknown that fails `AutoSearch.concrete` the same way.
-         case (length locs == num, getFn tm) of
+         -- `mref` its alias only when `arity == num` (no extra lambdas beyond
+         -- `mref`'s scope args, so `mref` reduces to `NMeta v` rather than a `Lam`)
+         -- and `v` is an invertible unsolved unknown.
+         case (arity == num, getFn tm) of
               (True, Meta _ _ v _) =>
                  do Just vdef <- lookupCtxtExact (Resolved v) (gamma defs)
                          | Nothing => removeHole mref
@@ -725,8 +832,6 @@ tryInstantiate {newvars} loc mode env dots mref num (LocalMeta mdef _) locs otm 
               _ => removeHole mref
          pure True
   where
-    -- Whether `AutoSearch.concrete` fails at `def` as it failed at `mref`,
-    -- and `def` is an active unknown that will wake its class when resolved.
     aliasable : GlobalDef -> Bool
     aliasable def
         = invertible def && case definition def of
@@ -736,58 +841,49 @@ tryInstantiate {newvars} loc mode env dots mref num (LocalMeta mdef _) locs otm 
                                  Delayed => True
                                  _ => False
 
-    -- A solution is deemed simple enough to inline if either:
-    --   * It is smaller than some threshold and has no metavariables in it
-    --   * It's just a metavariable itself
-    -- The thresholds (6 and 3 below) decide only whether the solved hole is
-    -- unfolded where it is used, so the form of the checked term the TTC
-    -- stores, never whether the program is accepted.
-    noMeta : Term vs -> Nat -> Bool
-    noMeta (App _ f a) (S k) = noMeta f k && noMeta a k
-    noMeta (Bind _ _ b sc) (S k) = noMeta (binderType b) k && noMeta sc k
-    noMeta (Meta {}) d = False
-    noMeta (TDelayed _ _ t) d = noMeta t d
-    noMeta (TDelay _ _ t a) d = noMeta t d && noMeta a d
-    noMeta (TForce _ _ t) d = noMeta t d
-    noMeta (As _ _ a p) d = noMeta a d && noMeta p d
-    noMeta (Local {}) _ = True
-    noMeta (Ref {}) _ = True
-    noMeta (PrimVal {}) _ = True
-    noMeta (TType {}) _ = True
-    noMeta _ _ = False
+    mkId : {0 vs : Scope} -> (rem : Nat) ->
+           (0 eq : length vs + rem = length vars) ->
+           Abstracted vs -> Core (Maybe (Term vs))
+    mkId (S rem) eq (AbstractsPi bfc x fc c info sc)
+        = do sc' <- mkId rem (trans (sym (addS (length vs) rem)) eq) sc
+             pure (Bind bfc x (Lam fc c info (Erased bfc Placeholder)) <$> sc')
+    mkId Z eq _
+        = do let 0 cv : CompatibleVars vars vs
+                 cv = compatOfLen (sym (trans (sym (addZ (length vs))) eq))
+             body <- if dots then pure tm else undotted tm
+             pure (Just (compatTerm cv body))
+    mkId _ _ _ = pure Nothing
 
-    isSimple : Term vs -> Bool
-    isSimple (Meta {}) = True
-    isSimple (Bind _ _ (Lam {}) sc) = isSimple sc
-    isSimple (App _ f a) = noMeta f 6 && noMeta a 3
-    isSimple tm = noMeta tm 0
+    mkSub : {0 vs : Scope} -> {0 k : Nat} -> SpineArgs k vars ->
+            PatternVars vs vars -> Abstracted vs -> Core (Maybe (Term vs))
+    mkSub (ConsArg v vs) pvars (AbstractsPi bfc x fc c info sc)
+        = do sc' <- mkSub vs (BindArgument v pvars) sc
+             pure (Bind bfc x (Lam fc c info (Erased bfc Placeholder)) <$> sc')
+    mkSub NoArgs pvars _
+        = case abstractLocals pvars dots tm of
+               Just soln' => pure (Just soln')
+               Nothing => ufail loc ("Can't make solution for " ++ show mdef.fullname ++ " " ++ show tm)
+    mkSub _ _ _ = pure Nothing
 
-    mkDef : {vs : _} -> List (Var newvars) ->
-            PatternVars vs newvars -> Abstracted vs ->
-            Core (Maybe (Term vs))
-    mkDef (v :: vs) vars (AbstractsPi bfc x fc c info sc)
-       = do sc' <- mkDef vs (BindArgument v vars) sc
-            pure $ (Bind bfc x (Lam fc c info (Erased bfc Placeholder)) <$> sc')
-    mkDef [] vars _
-       = do let Just soln' = abstractLocals vars dots tm
-                | Nothing => ufail loc ("Can't make solution for " ++ show mdef.fullname
-                                           ++ " " ++ show (reverse locs, tm))
-            pure (Just soln')
-    mkDef _ _ _ = pure Nothing
+    mkDef : SpineProj vars -> Abstracted Scope.empty -> Core (Maybe ClosedTerm)
+    mkDef (IdSpine k sameLen) abstracted = mkId k (sym sameLen) abstracted
+    mkDef (SubSpine _ _ args) abstracted = mkSub args NoVars abstracted
 
 -- update a solution that the machine found with the thing the programmer
 -- actually wrote! We assume that we've already checked that they unify.
 export
-updateSolution : {vars : _} ->
+updateSolution : {vars : Scope} ->
                  {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
                  Env Term vars -> Term vars -> Term vars -> Core Bool
 updateSolution env (Meta fc mname idx args) soln
     = do defs <- get Ctxt
          Just site <- assignment defs.gamma idx | Nothing => pure False
-         let Just (newvars ** (locs, submv)) = patternEnvTm args | Nothing => pure False
-         let Just stm = shrink soln submv | Nothing => pure False
-         tryInstantiate fc inTerm env (isJust !(openDots <$> get UST)) idx (length args) site locs soln stm
+         let Just proj = patternEnvTm args | Nothing => pure False
+         if inDomain proj soln
+            then do dots <- isJust . openDots <$> get UST
+                    tryInstantiate fc inTerm env dots idx (projArity proj) site proj soln
+            else pure False
 updateSolution env metavar soln
     = pure False
 
@@ -810,6 +906,18 @@ solveIfUndefined env metavar soln
 -- postponed until more is known, or an error.
 data Unconverted = Postponed | Refused
 
+-- Top-level unification demand: strict delay structure, or implicit
+-- Force/Delay/Redelay coercions at the NF boundary.
+data DemandMode = Ordinary | LazyAware
+
+isPatName : Name -> Bool
+isPatName (PV {}) = True
+isPatName _ = False
+
+oriented : Sides -> a -> a -> (a, a)
+oriented InOrder x y = (x, y)
+oriented Swapped x y = (y, x)
+
 mutual
   unifyIfEq : {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
@@ -824,18 +932,9 @@ mutual
                                                    show (atTop mode)) env x y
                   Refused => convertError loc env x y
 
-  -- Inversion peels one argument. Instantiate only the prefix on the way to its domain.
-  lastDomain : {vars : _} ->
-                {auto c : Ref Ctxt Defs} ->
-                Defs -> (fnType : NF vars) -> List (Closure vars) ->
-                Core (Maybe (NF vars))
-  lastDomain defs (NBind _ _ (Pi _ _ _ ty) _) [_] = Just <$> evalClosure defs ty
-  lastDomain defs (NBind _ _ (Pi {}) sc) (a :: as) = lastDomain defs !(applyScope defs sc a) as
-  lastDomain _ _ _ = pure Nothing
-
   unifyInvertible : {auto c : Ref Ctxt Defs} ->
                     {auto u : Ref UST UState} ->
-                    {vars : _} ->
+                    {vars : Scope} ->
                     (sides : Sides) ->
                     UnifyInfo -> FC -> Env Term vars ->
                     (metaname : Name) -> (metaref : Int) ->
@@ -855,19 +954,16 @@ mutual
            Just n <- lastDomain defs headTy (held ++ map snd args') | Nothing => later
            logNF "unify.head" 10 "Unifying head" env v
            logNF "unify.head" 10 ".........with" env n
-           tys <- unify mode fc env v n
+           tys <- unifyNF mode fc env v n
            case (constraints tys, con []) of
              (Just _, NTCon {}) => later
              (Just _, NDCon {}) => later
              _ => recover []
-               (do let x = NApp fc (NMeta mname mref margs) (reverse $ map (EmptyFC,) hs)
-                   let y = con (reverse fs)
-                   args <- case sides of
-                             InOrder => unify mode fc env h f
-                             Swapped => unify mode fc env f h
-                   heads <- case sides of
-                              InOrder => unify mode fc env x y
-                              Swapped => unify mode fc env y x
+               (do let (ah, af) = oriented sides h f
+                   let (hx, hy) = oriented sides (NApp fc (NMeta mname mref margs) (reverse $ map (EmptyFC,) hs))
+                                                 (con (reverse fs))
+                   args <- unify mode fc env ah af
+                   heads <- unifyNF mode fc env hx hy
                    -- The caller may retry with the solved heads. Keep the
                    -- domain obligation alive independently of that equation.
                    whenJust (constraints tys) $ \cs =>
@@ -876,6 +972,12 @@ mutual
                    union args heads)
                (\_ => later)
     where
+      -- Inversion peels one argument. Instantiate only the prefix on the way to its domain.
+      lastDomain : Defs -> NF vars -> List (Closure vars) -> Core (Maybe (NF vars))
+      lastDomain defs (NBind _ _ (Pi _ _ _ ty) _) [_] = Just <$> evalClosure defs ty
+      lastDomain defs (NBind _ _ (Pi {}) sc) (a :: as) = lastDomain defs !(applyScope defs sc a) as
+      lastDomain _ _ _ = pure Nothing
+
       later : Core UnifyResult
       later = postponeS sides fc mode "Postponing hole application" env
                 (NApp fc (NMeta mname mref margs) (map (EmptyFC,) margs')) (con args')
@@ -885,7 +987,7 @@ mutual
   -- it is a constructor or something else invertible in each case)
   unifyHoleApp : {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
-                 {vars : _} ->
+                 {vars : Scope} ->
                  (sides : Sides) ->
                  UnifyInfo -> FC -> Env Term vars ->
                  (metaname : Name) -> (metaref : Int) ->
@@ -893,80 +995,45 @@ mutual
                  (margs' : List (Closure vars)) ->
                  NF vars ->
                  Core UnifyResult
-  unifyHoleApp sides mode loc env mname mref margs margs' (NTCon nfc n a args')
-      = do defs <- get Ctxt
-           Just ty <- lookupTyExact n (gamma defs) | Nothing => throw (UndefinedName nfc n)
-           unifyInvertible sides (lower mode) loc env mname mref margs margs'
-                           !(nfClosed defs env ty) [] (NTCon nfc n a) args'
-  unifyHoleApp sides mode loc env mname mref margs margs' (NDCon nfc n t a args')
-      = do defs <- get Ctxt
-           Just ty <- lookupTyExact n (gamma defs) | Nothing => throw (UndefinedName nfc n)
-           unifyInvertible sides (lower mode) loc env mname mref margs margs'
-                           !(nfClosed defs env ty) [] (NDCon nfc n t a) args'
-  -- A constant solution may still exist when the local head cannot be inverted.
-  unifyHoleApp sides mode loc env mname mref margs margs' tm@(NApp nfc hd@(NLocal _ _ p) args')
-      = do ty <- getNF (gnfLocal p env)
-           recover [] (unifyInvertible sides (lower mode) loc env mname mref margs margs'
-                                       ty [] (NApp nfc hd) args')
-                      (\_ => postponeS sides loc mode "Postponing hole application" env
-                               (NApp loc (NMeta mname mref margs) (map (EmptyFC,) margs')) tm)
-  unifyHoleApp sides mode loc env mname mref margs margs' tm@(NApp nfc (NMeta n i margs2) args2')
-      = do defs <- get Ctxt
-           Just mdef <- lookupCtxtExact (Resolved i) (gamma defs)
-                | Nothing => throw (UndefinedName nfc mname)
-           let inv = isPatName n || (assignable defs.gamma i mdef && invertible mdef)
-           if inv
-              then recover [] (unifyInvertible sides (lower mode) loc env mname mref margs margs'
-                                               !(nfClosed defs env mdef.type) margs2 (NApp nfc (NMeta n i margs2)) args2')
-                              (\_ => postponeS sides loc mode "Postponing hole application" env
-                                       (NApp loc (NMeta mname mref margs) (map (EmptyFC,) margs')) tm)
-              else postponeS sides loc mode "Postponing hole application" env
-                             (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs') tm
+  unifyHoleApp sides mode loc env mname mref margs margs' tm = case tm of
+    NTCon nfc n a args' => invertCon nfc n (NTCon nfc n a) args'
+    NDCon nfc n t a args' => invertCon nfc n (NDCon nfc n t a) args'
+    -- A constant solution may still exist when the local head cannot be inverted.
+    NApp nfc hd@(NLocal _ _ p) args' =>
+      do ty <- getNF (gnfLocal p env)
+         tryInvert ty [] (NApp nfc hd) args'
+    NApp nfc hd@(NMeta n i margs2) args2' =>
+      do defs <- get Ctxt
+         Just mdef <- lookupCtxtExact (Resolved i) (gamma defs)
+              | Nothing => throw (UndefinedName nfc mname)
+         if isPatName n || (assignable defs.gamma i mdef && invertible mdef)
+            then do ty <- nfClosed defs env mdef.type
+                    tryInvert ty margs2 (NApp nfc hd) args2'
+            else postponeApp
+    _ => postponeApp
     where
-      isPatName : Name -> Bool
-      isPatName (PV {}) = True
-      isPatName _ = False
+      postponeApp : Core UnifyResult
+      postponeApp = postponeS sides loc mode "Postponing hole application" env
+                      (NApp loc (NMeta mname mref margs) (map (EmptyFC,) margs')) tm
 
-  unifyHoleApp sides mode loc env mname mref margs margs' tm
-      = postponeS sides loc mode "Postponing hole application" env
-                 (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs') tm
+      tryInvert : NF vars -> List (Closure vars) ->
+                  (List (FC, Closure vars) -> NF vars) -> List (FC, Closure vars) ->
+                  Core UnifyResult
+      tryInvert ty held con args'
+          = recover [] (unifyInvertible sides (lower mode) loc env mname mref margs margs' ty held con args')
+                       (\_ => postponeApp)
 
-  postponePatVar : {auto c : Ref Ctxt Defs} ->
-                   {auto u : Ref UST UState} ->
-                   {vars : _} ->
-                   (sides : Sides) ->
-                   UnifyInfo -> FC -> Env Term vars ->
-                   (metaname : Name) -> (metaref : Int) ->
-                   (margs : List (Closure vars)) ->
-                   (margs' : List (Closure vars)) ->
-                   (soln : NF vars) ->
-                   Core UnifyResult
-  postponePatVar sides mode loc env mname mref margs margs' tm
-      = do let x = NApp loc (NMeta mname mref margs) (map (EmptyFC,) margs')
-           defs <- get Ctxt
-           if !(convert defs env x tm)
-              then pure success
-              else postponeS sides loc mode "Not in pattern fragment" env
-                             x tm
-
-  solveHole : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-              {newvars, vars : _} -> FC -> UnifyInfo -> Env Term vars ->
-              (mref : Int) -> Assignment ctx mref -> Nat -> List (Var newvars) ->
-              Term vars -> Term newvars -> NF vars -> Core (Maybe UnifyResult)
-  solveHole loc mode env mref site arity locs solfull stm solnf
-      = do ust <- get UST
-           if solutionHeadSame solnf || isJust (IntMap.lookup mref ust.noSolve)
-              then pure $ Just success
-              else do progress <- tryInstantiate loc mode env (isJust ust.openDots) mref arity site locs solfull stm
-                      pure $ toMaybe progress solvedHole
-    where
-      solutionHeadSame : NF vars -> Bool
-      solutionHeadSame (NApp _ (NMeta _ shead _) _) = shead == mref
-      solutionHeadSame _ = False
+      invertCon : FC -> Name -> (List (FC, Closure vars) -> NF vars) ->
+                  List (FC, Closure vars) -> Core UnifyResult
+      invertCon nfc n con args'
+          = do defs <- get Ctxt
+               Just ty <- lookupTyExact n (gamma defs) | Nothing => throw (UndefinedName nfc n)
+               unifyInvertible sides (lower mode) loc env mname mref margs margs'
+                               !(nfClosed defs env ty) [] con args'
 
   unifyHole : {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
-              {vars : _} ->
+              {vars : Scope} ->
               (sides : Sides) ->
               UnifyInfo -> FC -> Env Term vars ->
               FC -> (metaname : Name) -> (metaref : Int) ->
@@ -982,9 +1049,9 @@ mutual
   unifyHole sides mode loc env fc mname mref margs margs' tmnf
       = do defs <- get Ctxt
            Just site@(LocalMeta hdef _) <- assignment defs.gamma mref
-             | Nothing => postponePatVar sides mode loc env mname mref margs margs' tmnf
+             | Nothing => postponePatVar
            let Hole _ _ = definition hdef
-             | _ => postponePatVar sides mode loc env mname mref margs margs' tmnf
+             | _ => postponePatVar
            let args = if isNil margs' then margs else margs ++ margs'
            logC "unify.hole" 10
                    (do args' <- traverse (evalClosureCleared defs) args
@@ -996,42 +1063,55 @@ mutual
                 Nothing =>
                      if invertible hdef
                         then unifyHoleApp sides mode loc env mname mref margs margs' tmnf
-                        else postponePatVar sides mode loc env mname mref margs margs' tmnf
-                Just (newvars ** (locs, submv)) =>
+                        else postponePatVar
+                Just proj =>
                   do tm <- quoteWithin ReturnsReducing defs.options.elabDirectives.nfThreshold
                                        defs env tmnf (quote defs env tmnf)
                      Just tm <- occursCheck loc env mode mname mref tm
-                         | _ => postponeS sides loc mode "Occurs check failed" env
-                                          (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs')
-                                          tmnf
+                         | _ => postponeHole "Occurs check failed"
 
-                     let solveOrElsePostpone : Term newvars -> Core UnifyResult
-                         solveOrElsePostpone stm = do
-                           mbResult <- solveHole fc mode env mref site (length margs) locs tm stm tmnf
-                           flip fromMaybe (pure <$> mbResult) $
-                             postponeS sides loc mode "Can't instantiate" env
-                                       (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs') tmnf
+                     let solveOrElse : Term vars -> Core UnifyResult
+                         solveOrElse sol = do
+                           ust <- get UST
+                           if solutionHeadSame || isJust (IntMap.lookup mref ust.noSolve)
+                              then pure success
+                              else do ok <- tryInstantiate fc mode env (isJust ust.openDots) mref (length margs) site proj sol
+                                      if ok then pure solvedHole else postponeHole "Can't instantiate"
 
-                     let cantShrink : Core UnifyResult
-                         cantShrink = postponeS sides loc mode "Can't shrink" env
-                                                (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs')
-                                                tmnf
+                     case proj of
+                          IdSpine _ _ => solveOrElse tm
+                          SubSpine _ dom _ =>
+                            if termInSet 0 dom tm
+                               then solveOrElse tm
+                               else do tm' <- quote defs env tmnf
+                                       if termInSet 0 dom tm'
+                                          then solveOrElse tm'
+                                          else do True <- pruneOutside mode env dom tm'
+                                                      | False => postponeHole "Can't shrink"
+                                                  defs <- get Ctxt
+                                                  tm'' <- normalise defs env tm'
+                                                  if termInSet 0 dom tm''
+                                                     then solveOrElse tm''
+                                                     else postponeHole "Can't shrink"
+    where
+      solutionHeadSame : Bool
+      solutionHeadSame = case tmnf of
+        NApp _ (NMeta _ shead _) _ => shead == mref
+        _ => False
 
-                     case shrink tm submv of
-                          Just stm => solveOrElsePostpone stm
-                          Nothing =>
-                            do tm' <- quote defs env tmnf
-                               case shrink tm' submv of
-                                    Just stm => solveOrElsePostpone stm
-                                    Nothing =>
-                                      do True <- pruneOutside mode env submv tm'
-                                             | False => cantShrink
-                                         defs <- get Ctxt
-                                         case shrink !(normalise defs env tm') submv of
-                                              Nothing => cantShrink
-                                              Just stm => solveOrElsePostpone stm
+      postponeHole : String -> Core UnifyResult
+      postponeHole msg = postponeS sides loc mode msg env
+                           (NApp loc (NMeta mname mref margs) (map (EmptyFC,) margs')) tmnf
 
-  -- Pruning. A solution of a metavariable applied to the variables `th`
+      postponePatVar : Core UnifyResult
+      postponePatVar
+          = do let x = NApp loc (NMeta mname mref margs) (map (EmptyFC,) margs')
+               defs <- get Ctxt
+               if !(convert defs env x tmnf)
+                  then pure success
+                  else postponeS sides loc mode "Not in pattern fragment" env x tmnf
+
+  -- Pruning. A solution of a metavariable applied to the variables `dom`
   -- keeps can mention no other variable, so an unsolved metavariable that
   -- stands in it applied to another (its arguments distinct variables, and
   -- not itself in the arguments of another metavariable or of a function,
@@ -1040,47 +1120,54 @@ mutual
   -- solved as a fresh one over the variables it keeps, after which the
   -- solution may shrink. Returns whether any was. Only in a term, and only
   -- of a clause's pattern variables, which no metavariable made outside the
-  -- clause can depend on: a pattern's metavariables stand for its
-  -- variables, and a type's may yet be bound as its implicits, which is
-  -- decided by their names and the order their constraints leave them in.
-  pruneOutside : {vars, newvars : _} ->
+  -- clause can depend on.
+  pruneOutside : {vars : Scope} ->
                  {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
-                 UnifyInfo -> Env Term vars -> Thin newvars vars ->
+                 UnifyInfo -> Env Term vars -> NatSet ->
                  Term vars -> Core Bool
-  pruneOutside mode env th tm
+  pruneOutside mode env dom tm
       = case umode mode of
-             InTerm => prune env th tm
+             InTerm => prune env 0 tm
              _ => pure False
     where
-      isPatternVar : {vs : _} -> Env Term vs -> Term vs -> Bool
-      isPatternVar env (Local _ _ _ p)
+      isPatternVar : {idx : Nat} -> (0 _ : IsVar nm idx vs) -> Env Term vs -> Bool
+      isPatternVar p env
           = case getBinderTail p env of
                  MkBinderTail _ _ (PVar {}) _ => True
                  _ => False
-      isPatternVar _ _ = False
+
+      splitPruneArgs : {0 vs : Scope} -> Env Term vs -> Nat ->
+                       VarSet vs -> VarSet vs -> List (Var vs) -> List (Term vs) ->
+                       Maybe (VarSet vs, List (Var vs))
+      splitPruneArgs _ _ _ _ [] [] = Nothing
+      splitPruneArgs _ _ _ kept dropped [] = Just (kept, dropped)
+      splitPruneArgs env depth seen kept dropped (Local _ _ idx p :: as)
+          = let v = MkVar p in
+            if VarSet.elem v seen then Nothing
+            else let seen' = VarSet.insert v seen in
+                 if idx < depth || NatSet.elem (minus idx depth) dom
+                    then splitPruneArgs env depth seen' (VarSet.insert v kept) dropped as
+                    else if isPatternVar p env
+                            then splitPruneArgs env depth seen' kept (v :: dropped) as
+                            else Nothing
+      splitPruneArgs _ _ _ _ _ _ = Nothing
 
       -- The fresh metavariable is over the variables kept and those their
       -- binders mention (`closed`), so it is pruned only where that leaves
       -- out every variable dropped.
-      pruneMeta : {vs, nvs : _} ->
-                  Env Term vs -> Thin nvs vs ->
+      pruneMeta : {vs : Scope} -> Env Term vs -> Nat ->
                   FC -> Name -> Int -> List (Term vs) -> Core Bool
-      pruneMeta env th fc n i args
+      pruneMeta {vs} env depth fc n i args
           = do defs <- get Ctxt
                Just (LocalMeta gdef _) <- assignment defs.gamma i
                     | Nothing => pure False
                let Hole _ Inference = definition gdef | _ => pure False
-               let (kept, dropped@(_ :: _)) = partition (\a => isJust (shrink a th)) args
-                    | _ => pure False
-               let True = all (isPatternVar env) dropped
-                    | False => pure False
-               let Just _ = patternEnvTm args
+               let Just (keptSet, dropped) = splitPruneArgs env depth VarSet.empty VarSet.empty [] args
                     | Nothing => pure False
-               let Just (kvs ** (_, kth)) = patternEnvTm kept
-                    | Nothing => pure False
+               let (kvs ** kth) = fromVarSet vs keptSet
                let (us ** (uth, _, kenv)) = closed env kth
-               let True = all (\a => isNothing (shrink a uth)) dropped
+               let True = all (\v => isNothing (shrink v uth)) dropped
                     | False => pure False
                ty <- normalise defs env !(getTerm !(getType env (Meta fc n i args)))
                let Just kty = shrink ty uth
@@ -1089,36 +1176,44 @@ mutual
                (_, ptm) <- newMeta fc (multiplicity gdef) kenv n' kty
                                    (Hole (length kenv) Inference) True
                logTerm "unify.hole" 10 ("Pruning " ++ show n ++ " to") (thin ptm uth)
-               res <- unify (lower mode) fc env (Meta fc n i args) (thin ptm uth)
+               res <- unifyTerm Ordinary (lower mode) fc env (Meta fc n i args) (thin ptm uth)
                pure (isNothing (constraints res))
 
-      prune : {vs, nvs : _} -> Env Term vs -> Thin nvs vs -> Term vs -> Core Bool
+      prune : {vs : Scope} -> Env Term vs -> Nat -> Term vs -> Core Bool
 
-      pruneAll : {vs, nvs : _} -> Env Term vs -> Thin nvs vs -> List (Term vs) -> Core Bool
-      pruneAll env th ts = any id <$> traverse (prune env th) ts
+      pruneAll : {vs : Scope} -> Env Term vs -> Nat -> List (Term vs) -> Core Bool
+      pruneAll env depth ts = any id <$> traverse (prune env depth) ts
 
-      prune env th (Meta fc n i args) = pruneMeta env th fc n i args
-      prune env th (Bind _ _ b sc)
-          = do pb <- pruneAll env th (case b of
-                                           Let _ _ val ty => [val, ty]
-                                           PLet _ _ val ty => [val, ty]
-                                           _ => [binderType b])
-               psc <- prune (b :: env) (Keep th) sc
+      prune env depth (Meta fc n i args) = pruneMeta env depth fc n i args
+      prune env depth (Bind _ _ b sc)
+          = do pb <- pruneAll env depth (case b of
+                                              Let _ _ val ty => [val, ty]
+                                              PLet _ _ val ty => [val, ty]
+                                              _ => [binderType b])
+               psc <- prune (b :: env) (S depth) sc
                pure (pb || psc)
-      prune env th tm@(App {})
+      prune env depth tm@(App {})
           = case getFnArgs tm of
                  (Meta {}, _) => pure False
                  (Ref _ Func _, _) => pure False
-                 (f, args) => pruneAll env th (f :: args)
-      prune env th (TDelayed _ _ t) = prune env th t
-      prune env th (TDelay _ _ ty t) = pruneAll env th [ty, t]
-      prune env th (TForce _ _ t) = prune env th t
-      prune env th _ = pure False
+                 (f, args) => pruneAll env depth (f :: args)
+      prune env depth (TDelayed _ _ t) = prune env depth t
+      prune env depth (TDelay _ _ ty t) = pruneAll env depth [ty, t]
+      prune env depth (TForce _ _ t) = prune env depth t
+      prune _ _ _ = pure False
+
+  isCanonical : NF vs -> Bool
+  isCanonical (NBind {}) = True
+  isCanonical (NDCon {}) = True
+  isCanonical (NTCon {}) = True
+  isCanonical (NPrimVal {}) = True
+  isCanonical (NType {}) = True
+  isCanonical _ = False
 
   -- Unify an application with something else
   unifyApp : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
-             {vars : _} ->
+             {vars : Scope} ->
              (sides : Sides) ->
              UnifyInfo -> FC -> Env Term vars -> FC ->
              NHead vars -> List (FC, Closure vars) -> NF vars ->
@@ -1133,62 +1228,31 @@ mutual
   -- convertible
   unifyApp sides mode loc env fc (NRef nt n) args tm
       = do log "unify.application" 10 $ "Name against app, unifyIfEq"
-           case sides of
-                InOrder => unifyIfEq Postponed loc mode env (NApp fc (NRef nt n) args) tm
-                Swapped => unifyIfEq Postponed loc mode env tm (NApp fc (NRef nt n) args)
+           let (l, r) = oriented sides (NApp fc (NRef nt n) args) tm
+           unifyIfEq Postponed loc mode env l r
   unifyApp sides mode loc env xfc (NLocal rx x xp) [] (NApp yfc (NLocal ry y yp) [])
-      = do gam <- get Ctxt
-           if x == y then pure success
-             else postponeS sides loc mode "Postponing var"
-                            env (NApp xfc (NLocal rx x xp) [])
-                                (NApp yfc (NLocal ry y yp) [])
-  -- A local against something canonical (binder or constructor) is bad
-  unifyApp sides mode loc env xfc (NLocal rx x xp) args y@(NBind {})
-      = convertErrorS sides loc env (NApp xfc (NLocal rx x xp) args) y
-  unifyApp sides mode loc env xfc (NLocal rx x xp) args y@(NDCon {})
-      = convertErrorS sides loc env (NApp xfc (NLocal rx x xp) args) y
-  unifyApp sides mode loc env xfc (NLocal rx x xp) args y@(NTCon {})
-      = convertErrorS sides loc env (NApp xfc (NLocal rx x xp) args) y
-  unifyApp sides mode loc env xfc (NLocal rx x xp) args y@(NPrimVal {})
-      = convertErrorS sides loc env (NApp xfc (NLocal rx x xp) args) y
-  unifyApp sides mode loc env xfc (NLocal rx x xp) args y@(NType {})
-      = convertErrorS sides loc env (NApp xfc (NLocal rx x xp) args) y
-  -- If they're already convertible without metavariables, we're done,
-  -- otherwise postpone
-  unifyApp InOrder mode loc env fc hd args tm
-      = do gam <- get Ctxt
-           if !(convert gam env (NApp fc hd args) tm)
-              then pure success
-              else postponeS InOrder loc mode "Postponing constraint"
-                             env (NApp fc hd args) tm
-  unifyApp Swapped mode loc env fc hd args tm
-      = do gam <- get Ctxt
-           if !(convert gam env tm (NApp fc hd args))
-              then pure success
-              else postponeS Swapped loc mode "Postponing constraint"
-                             env (NApp fc hd args) tm
-
-  -- One name applied twice, where a search or a match may unify the arguments.
-  -- Two calls of a local function can convert where their arguments do not, but
-  -- the arguments come first: they may hold unknowns that only they solve.
-  unifyOneName : {auto c : Ref Ctxt Defs} ->
-                 {auto u : Ref UST UState} ->
-                 {vars : _} ->
-                 UnifyInfo -> FC -> Env Term vars ->
-                 FC -> RefKind -> Name -> List (FC, Closure vars) ->
-                 FC -> List (FC, Closure vars) -> Core UnifyResult
-  unifyOneName mode loc env xfc nt n xargs yfc yargs
-      = do let byArgs = unifyArgs mode loc env (map snd xargs) (map snd yargs)
-           Just _ <- bothLocal !(get Ctxt) n n
-              | Nothing => byArgs
-           recover [] byArgs $ \err =>
-             if !(convert !(get Ctxt) env (NApp xfc (NRef nt n) xargs) (NApp yfc (NRef nt n) yargs))
-                then pure success
-                else throw err
+      = if x == y then pure success
+          else postponeS sides loc mode "Postponing var"
+                         env (NApp xfc (NLocal rx x xp) [])
+                             (NApp yfc (NLocal ry y yp) [])
+  unifyApp sides mode loc env fc hd args tm
+      = let app = NApp fc hd args in
+        case hd of
+             NLocal {} => if isCanonical tm
+                             then convertErrorS sides loc env app tm
+                             else convertOrPostpone app
+             _ => convertOrPostpone app
+    where
+      convertOrPostpone : NF vars -> Core UnifyResult
+      convertOrPostpone app
+          = do gam <- get Ctxt
+               let (l, r) = oriented sides app tm
+               if !(convert gam env l r) then pure success
+                     else postponeS sides loc mode "Postponing constraint" env app tm
 
   unifyBothApps : {auto c : Ref Ctxt Defs} ->
                   {auto u : Ref UST UState} ->
-                  {vars : _} ->
+                  {vars : Scope} ->
                   UnifyInfo -> FC -> Env Term vars ->
                   FC -> NHead vars -> List (FC, Closure vars) ->
                   FC -> NHead vars -> List (FC, Closure vars) ->
@@ -1227,8 +1291,8 @@ mutual
                                -- so we can also unify the arguments.
               then unifyArgs mode loc env (xargs ++ map snd xargs')
                                           (yargs ++ map snd yargs')
-              else do xlocs <- localsIn xargs
-                      ylocs <- localsIn yargs
+              else do xlocs <- localsIn defs xargs
+                      ylocs <- localsIn defs yargs
                       -- Solve the one with the bigger context, and if they're
                       -- equal, the one that's applied to fewest things (because
                       -- then they arguments get substituted in)
@@ -1238,23 +1302,18 @@ mutual
                       preferX <- if umode mode == InMatch then pure True
                                    else if not flex || xbigger then pure flex
                                    else isNothing <$> assignment defs.gamma yi
-                      if preferX && not (pv xn)
+                      if preferX && not (isPatName xn)
                         then unifyApp InOrder mode loc env xfc (NMeta xn xi xargs) xargs'
                                             (NApp yfc (NMeta yn yi yargs) yargs')
                         else unifyApp Swapped mode loc env yfc (NMeta yn yi yargs) yargs'
                                            (NApp xfc (NMeta xn xi xargs) xargs')
     where
-      pv : Name -> Bool
-      pv (PV {}) = True
-      pv _ = False
-
-      localsIn : List (Closure vars) -> Core Nat
-      localsIn [] = pure 0
-      localsIn (c :: cs)
-          = do defs <- get Ctxt
-               case !(evalClosure defs c) of
-                 NApp _ (NLocal {}) _ => pure $ S !(localsIn cs)
-                 _ => localsIn cs
+      localsIn : Defs -> List (Closure vars) -> Core Nat
+      localsIn _ [] = pure 0
+      localsIn defs (c :: cs)
+          = case !(evalClosure defs c) of
+                 NApp _ (NLocal {}) _ => S <$> localsIn defs cs
+                 _ => localsIn defs cs
 
   unifyBothApps mode loc env xfc (NMeta xn xi xargs) xargs' yfc fy yargs'
       = unifyApp InOrder mode loc env xfc (NMeta xn xi xargs) xargs'
@@ -1265,132 +1324,98 @@ mutual
                                                (NApp xfc fx xargs')
            else unifyApp InOrder mode loc env xfc fx xargs'
                                         (NApp yfc (NMeta yn yi yargs) yargs')
-  unifyBothApps mode@(MkUnifyInfo p InSearch) loc env xfc fx@(NRef xt hdx) xargs yfc fy@(NRef yt hdy) yargs
-      = if hdx == hdy
-           then unifyOneName mode loc env xfc xt hdx xargs yfc yargs
-           else unifyApp InOrder mode loc env xfc fx xargs (NApp yfc fy yargs)
-  unifyBothApps mode@(MkUnifyInfo p InMatch) loc env xfc fx@(NRef xt hdx) xargs yfc fy@(NRef yt hdy) yargs
-      = if hdx == hdy
-           then do logC "unify.application" 5
-                          (do defs <- get Ctxt
-                              xs <- traverse (quote defs env) (map snd xargs)
-                              ys <- traverse (quote defs env) (map snd yargs)
-                              pure ("Matching args " ++ show xs ++ " " ++ show ys))
-                   unifyOneName mode loc env xfc xt hdx xargs yfc yargs
+  unifyBothApps mode loc env xfc fx@(NRef xt hdx) xargs yfc fy@(NRef yt hdy) yargs
+      = if (umode mode == InSearch || umode mode == InMatch) && hdx == hdy
+           then do when (umode mode == InMatch) $
+                     logC "unify.application" 5
+                       (do defs <- get Ctxt
+                           xs <- traverse (quote defs env) (map snd xargs)
+                           ys <- traverse (quote defs env) (map snd yargs)
+                           pure ("Matching args " ++ show xs ++ " " ++ show ys))
+                   let byArgs = unifyArgs mode loc env (map snd xargs) (map snd yargs)
+                   Just _ <- bothLocal !(get Ctxt) hdx hdx | Nothing => byArgs
+                   recover [] byArgs $ \err =>
+                     if !(convert !(get Ctxt) env (NApp xfc fx xargs) (NApp yfc (NRef xt hdx) yargs))
+                        then pure success
+                        else throw err
            else unifyApp InOrder mode loc env xfc fx xargs (NApp yfc fy yargs)
   unifyBothApps mode loc env xfc fx ax yfc fy ay
       = unifyApp InOrder mode loc env xfc fx ax (NApp yfc fy ay)
 
-  unifyPiInfo : {auto c : Ref Ctxt Defs} ->
-                {auto u : Ref UST UState} ->
-                {vars : _} ->
-                UnifyInfo -> FC -> Env Term vars ->
-                PiInfo (Closure vars) -> PiInfo (Closure vars) ->
-                Core (Maybe UnifyResult)
-  unifyPiInfo mode loc env Explicit Explicit = pure $ Just success
-  unifyPiInfo mode loc env Implicit Implicit = pure $ Just success
-  unifyPiInfo mode loc env AutoImplicit AutoImplicit = pure $ Just success
-  unifyPiInfo mode loc env (DefImplicit x) (DefImplicit y) = Just <$> unify mode loc env x y
-  unifyPiInfo mode loc env _ _ = pure Nothing
+  unifyBothBinders : {auto c : Ref Ctxt Defs} ->
+                     {auto u : Ref UST UState} ->
+                     {vars : Scope} ->
+                     UnifyInfo -> FC -> Env Term vars ->
+                     FC -> Name -> Binder (Closure vars) -> ScopeClosure vars ->
+                     FC -> Name -> Binder (Closure vars) -> ScopeClosure vars ->
+                     Core UnifyResult
+  unifyBothBinders mode loc env xfc x bx scx yfc y by scy = case (bx, by) of
+    (Pi fcx cx ix tx, Pi fcy cy iy ty) => do
+      Just ci <- checkHeader cx ix cy iy | Nothing => err
+      defs <- get Ctxt
+      logC "unify.binder" 10 $
+        do tx' <- quoteCleared defs env tx
+           ty' <- quoteCleared defs env ty
+           pure ("Unifying arg types " ++ show tx' ++ " and " ++ show ty')
+      ct <- unify (lower mode) loc env tx ty
+      xn <- genVarName (known Kx)
+      defs <- get Ctxt
+      case constraints ct of
+           Nothing => unifyPlain defs ci ct xn (Pi fcy cy Explicit <$> quoteCleared defs env tx)
+           Just cs => do
+             txtm <- undotted !(quoteCleared defs env tx)
+             tytm <- undotted !(quoteCleared defs env ty)
+             c <- newConstant loc erased env
+                    (Bind xfc x (Lam fcy cy Explicit txtm) (Local xfc Nothing _ First))
+                    (Bind xfc x (Pi fcy cy Explicit txtm) (weaken tytm)) cs
+             tscx <- applyScope defs scx (toClosure defaultOpts env (Ref loc Bound xn))
+             tscy <- applyScope defs scy (toClosure defaultOpts env (App loc c (Ref loc Bound xn)))
+             unifyScopes defs ci ct xn (Pi fcy cy Explicit txtm) tscx tscy
+    (Lam fcx cx ix tx, Lam fcy cy iy ty) => do
+      Just ci <- checkHeader cx ix cy iy | Nothing => err
+      ct <- unify (lower mode) loc env tx ty
+      xn <- genVarName (known Kx)
+      defs <- get Ctxt
+      unifyPlain defs ci ct xn (Lam fcx cx Explicit <$> quoteType defs env tx)
+    _ => err
+    where
+      err : Core UnifyResult
+      err = convertError loc env (NBind xfc x bx scx) (NBind yfc y by scy)
 
-  unifyBothBinders: {auto c : Ref Ctxt Defs} ->
-                    {auto u : Ref UST UState} ->
-                    {vars : _} ->
-                    UnifyInfo -> FC -> Env Term vars ->
-                    FC -> Name -> Binder (Closure vars) ->
-                    (ScopeClosure vars) ->
-                    FC -> Name -> Binder (Closure vars) ->
-                    (ScopeClosure vars) ->
-                    Core UnifyResult
-  unifyBothBinders mode loc env xfc x (Pi fcx cx ix tx) scx yfc y (Pi fcy cy iy ty) scy
-      = do defs <- get Ctxt
-           let err = convertError loc env
-                       (NBind xfc x (Pi fcx cx ix tx) scx)
-                       (NBind yfc y (Pi fcy cy iy ty) scy)
-           if cx /= cy
-             then err
-             else do Just ci <- unifyPiInfo (lower mode) loc env ix iy
-                       | Nothing => err
-                     logC "unify.binder" 10 $
-                               (do tx' <- quoteCleared defs env tx
-                                   ty' <- quoteCleared defs env ty
-                                   pure ("Unifying arg types " ++ show tx' ++ " and " ++ show ty'))
-                     ct <- unify (lower mode) loc env tx ty
-                     xn <- genVarName (known Kx)
-                     defs <- get Ctxt
-                     case constraints ct of
-                         Nothing => -- No constraints, check the scope
-                            do tscx <- applyScope defs scx (toClosure defaultOpts env (Ref loc Bound xn))
-                               tscy <- applyScope defs scy (toClosure defaultOpts env (Ref loc Bound xn))
-                               ok <- scopesConvertFast defs env tscx tscy
-                               if ok
-                                  then union ci ct
-                                  else do tx' <- quoteCleared defs env tx
-                                          let env' : Env Term (x :: _)
-                                                   = Pi fcy cy Explicit tx' :: env
-                                          tmx <- quoteCleared defs env tscx
-                                          tmy <- quoteCleared defs env tscy
-                                          cs <- unify (lower mode) loc env'
-                                                  (refsToLocals (Add x xn None) tmx)
-                                                  (refsToLocals (Add x xn None) tmy)
-                                          union ci !(union ct cs)
-                         Just cs => -- Constraints, make new guarded constant
-                            do txtm <- undotted !(quoteCleared defs env tx)
-                               tytm <- undotted !(quoteCleared defs env ty)
-                               let env' : Env Term (x :: _)
-                                        = Pi fcy cy Explicit txtm :: env
-                               c <- newConstant loc erased env
-                                      (Bind xfc x (Lam fcy cy Explicit txtm) (Local xfc Nothing _ First))
-                                      (Bind xfc x (Pi fcy cy Explicit txtm)
-                                          (weaken tytm)) cs
-                               tscx <- applyScope defs scx (toClosure defaultOpts env (Ref loc Bound xn))
-                               tscy <- applyScope defs scy (toClosure defaultOpts env (App loc c (Ref loc Bound xn)))
-                               tmx <- quoteCleared defs env tscx
-                               tmy <- quoteCleared defs env tscy
-                               cs' <- unify (lower mode) loc env'
-                                        (refsToLocals (Add x xn None) tmx)
-                                        (refsToLocals (Add x xn None) tmy)
-                               union ci !(union ct cs')
-  unifyBothBinders mode loc env xfc x (Lam fcx cx ix tx) scx yfc y (Lam fcy cy iy ty) scy
-      = do defs <- get Ctxt
-           let err = convertError loc env
-                       (NBind xfc x (Lam fcx cx ix tx) scx)
-                       (NBind yfc y (Lam fcy cy iy ty) scy)
-           if cx /= cy
-             then err
-             else do Just ci <- unifyPiInfo (lower mode) loc env ix iy
-                       | Nothing => err
-                     ct <- unify (lower mode) loc env tx ty
-                     xn <- genVarName (known Kx)
-                     defs <- get Ctxt
-                     tscx <- applyScope defs scx (toClosure defaultOpts env (Ref loc Bound xn))
-                     tscy <- applyScope defs scy (toClosure defaultOpts env (Ref loc Bound xn))
-                     ok <- case constraints ct of
-                             Nothing => scopesConvertFast defs env tscx tscy
-                             Just _ => pure False
-                     if ok
-                        then union ci ct
-                        else do txtm <- quoteType defs env tx
-                                let env' : Env Term (x :: _)
-                                         = Lam fcx cx Explicit txtm :: env
-                                tmx <- quoteCleared defs env tscx
-                                tmy <- quoteCleared defs env tscy
-                                cs' <- unify (lower mode) loc env' (refsToLocals (Add x xn None) tmx)
-                                                                   (refsToLocals (Add x xn None) tmy)
-                                union ci !(union ct cs')
+      checkHeader : RigCount -> PiInfo (Closure vars) -> RigCount -> PiInfo (Closure vars) ->
+                    Core (Maybe UnifyResult)
+      checkHeader cx ix cy iy
+          = if cx /= cy then pure Nothing
+            else case (ix, iy) of
+                      (Explicit, Explicit) => pure (Just success)
+                      (Implicit, Implicit) => pure (Just success)
+                      (AutoImplicit, AutoImplicit) => pure (Just success)
+                      (DefImplicit a, DefImplicit b) => Just <$> unify (lower mode) loc env a b
+                      _ => pure Nothing
 
-  unifyBothBinders mode loc env xfc x bx scx yfc y by scy
-      = convertError loc env
-                  (NBind xfc x bx scx)
-                  (NBind yfc y by scy)
+      unifyScopes : Defs -> UnifyResult -> UnifyResult -> Name -> Binder (Term vars) ->
+                    NF vars -> NF vars -> Core UnifyResult
+      unifyScopes defs ci ct xn b' tscx tscy
+          = do tmx <- quoteCleared defs env tscx
+               tmy <- quoteCleared defs env tscy
+               let env' : Env Term (x :: vars) = b' :: env
+               cs <- unifyTerm Ordinary (lower mode) loc env'
+                       (refsToLocals (Add x xn None) tmx)
+                       (refsToLocals (Add x xn None) tmy)
+               union ci !(union ct cs)
 
-  dumpArg : {vars : _} ->
-            {auto c : Ref Ctxt Defs} ->
-            Env Term vars -> Closure vars -> Core ()
-  dumpArg env cl
-      = do defs <- get Ctxt
-           nf <- evalClosureCleared defs cl
-           logNF "unify" 20 "  " env nf
+      unifyPlain : Defs -> UnifyResult -> UnifyResult -> Name -> Core (Binder (Term vars)) ->
+                   Core UnifyResult
+      unifyPlain defs ci ct xn mkBinder
+          = do let arg = toClosure defaultOpts env (Ref loc Bound xn)
+               tscx <- applyScope defs scx arg
+               tscy <- applyScope defs scy arg
+               ok <- case constraints ct of
+                          Nothing => scopesConvertFast defs env tscx tscy
+                          Just _ => pure False
+               if ok then union ci ct
+                     else do b' <- mkBinder
+                             unifyScopes defs ci ct xn b' tscx tscy
 
   export
   unifyNoEta : {auto c : Ref Ctxt Defs} ->
@@ -1415,23 +1440,24 @@ mutual
         if x == y
            then do let xs = map snd xs
                    let ys = map snd ys
-
-                   logC "unify" 20 $
-                     pure $ "Constructor " ++ show x
-                   logC "unify" 20 $ map (const "") $ traverse_ (dumpArg env) xs
-                   logC "unify" 20 $ map (const "") $ traverse_ (dumpArg env) ys
+                   let dumpArg : Closure vars -> Core ()
+                       dumpArg cl = do defs <- get Ctxt
+                                       logNF "unify" 20 "  " env !(evalClosureCleared defs cl)
+                   logC "unify" 20 $ pure $ "Constructor " ++ show x
+                   logC "unify" 20 $ map (const "") $ traverse_ dumpArg xs
+                   logC "unify" 20 $ map (const "") $ traverse_ dumpArg ys
                    unifyArgs mode loc env xs ys
            else convertError loc env
                      (NTCon xfc x ax xs)
                      (NTCon yfc y ay ys)
   unifyNoEta mode loc env x@(NDelayed _ r tx) y@(NDelayed _ r' ty)
-      = if compatible r r' then unify (lower mode) loc env tx ty else convertError loc env x y
+      = if compatible r r' then unifyNF (lower mode) loc env tx ty else convertError loc env x y
   unifyNoEta mode loc env x@(NDelay _ d xty tx) y@(NDelay _ d' yty ty)
       = if compatible d.reason d'.reason
            then unifyArgs mode loc env [xty, tx] [yty, ty]
            else convertError loc env x y
   unifyNoEta mode loc env (NForce xfc _ x axs) (NForce yfc _ y ays)
-      = do cs <- unify (lower mode) loc env x y
+      = do cs <- unifyNF (lower mode) loc env x y
            cs' <- unifyArgs mode loc env (map snd axs) (map snd ays)
            union cs cs'
   unifyNoEta mode loc env x@(NApp xfc fx@(NMeta {}) axs)
@@ -1471,72 +1497,81 @@ mutual
   isHoleApp (NApp _ (NMeta {}) _) = True
   isHoleApp _ = False
 
+  unifyEta : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+             Sides -> UnifyInfo -> FC -> Env Term vars ->
+             FC -> Name -> Binder (Closure vars) -> NF vars -> NF vars -> Core UnifyResult
+  unifyEta sides mode loc env bfc bn b tmx tmy
+      = do let tag = case sides of
+                          InOrder => "EtaR"
+                          Swapped => "EtaL"
+           logNF "unify" 10 tag env tmx
+           logNF "unify" 10 "...with" env tmy
+           let other = case sides of
+                            InOrder => tmy
+                            Swapped => tmx
+           if isHoleApp other
+              then do ok <- convert !(get Ctxt) env tmx tmy
+                      if not ok
+                         then unifyNoEta (lower mode) loc env tmx tmy
+                         else pure success
+              else do let eta = etaExpanded bfc bn b env other
+                      logNF "unify" 10 "Expand" env eta
+                      case sides of
+                           InOrder => unifyNF (lower mode) loc env tmx eta
+                           Swapped => unifyNF (lower mode) loc env eta tmy
+
+  unifyNF : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+            UnifyInfo -> FC -> Env Term vars -> NF vars -> NF vars -> Core UnifyResult
+  unifyNF mode loc env (NBind xfc x bx scx) (NBind yfc y by scy)
+      = unifyBothBinders mode loc env xfc x bx scx yfc y by scy
+  unifyNF mode loc env tmx@(NBind xfc x b@(Lam {}) _) tmy
+      = unifyEta InOrder mode loc env xfc x b tmx tmy
+  unifyNF mode loc env tmx tmy@(NBind yfc y b@(Lam {}) _)
+      = unifyEta Swapped mode loc env yfc y b tmx tmy
+  unifyNF mode loc env tmx tmy = unifyNoEta mode loc env tmx tmy
+
+  unifyNFLazy : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                UnifyInfo -> FC -> Env Term vars -> NF vars -> NF vars -> Core UnifyResult
+  unifyNFLazy mode loc env (NDelayed _ r tmx) (NDelayed _ r' tmy)
+      = do vs <- unifyNF (lower mode) loc env tmx tmy
+           pure ({ addLazy := if compatible r r' then NoLazy else Redelay r r' } vs)
+  unifyNFLazy mode loc env x@(NDelayed _ r tmx) tmy
+      = if isHoleApp tmy && not (umode mode == InMatch)
+           -- given type delayed, expected unknown, so let's wait and see
+           -- what the expected type turns out to be
+           then postpone loc mode "Postponing in lazy" env x tmy
+           else do vs <- unifyNF (lower mode) loc env tmx tmy
+                   pure ({ addLazy := AddForce r } vs)
+  unifyNFLazy mode loc env tmx (NDelayed _ r tmy)
+      = do vs <- unifyNF (lower mode) loc env tmx tmy
+           pure ({ addLazy := AddDelay r } vs)
+  unifyNFLazy mode loc env tmx tmy = unifyNF mode loc env tmx tmy
+
+  unifyTerm : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+              DemandMode -> UnifyInfo -> FC -> Env Term vars ->
+              Term vars -> Term vars -> Core UnifyResult
+  unifyTerm demand mode loc env x y
+      = if x == y
+           then do log "unify.equal" 10 $
+                          "Skipped unification (equal already): "
+                          ++ show x ++ " and " ++ show y
+                   pure success
+           else do defs <- get Ctxt
+                   xnf <- nf defs env x
+                   ynf <- nf defs env y
+                   case demand of
+                        Ordinary => unifyNF mode loc env xnf ynf
+                        LazyAware => unifyNFLazy mode loc env xnf ynf
+
   export
   Unify NF where
-    unify mode loc env (NBind xfc x bx scx) (NBind yfc y by scy)
-        = unifyBothBinders mode loc env xfc x bx scx yfc y by scy
-    unify mode loc env tmx@(NBind xfc x b@(Lam {}) _) tmy
-        = do defs <- get Ctxt
-             logNF "unify" 10 "EtaR" env tmx
-             logNF "unify" 10 "...with" env tmy
-             if isHoleApp tmy
-                then if not !(convert defs env tmx tmy)
-                        then unifyNoEta (lower mode) loc env tmx tmy
-                        else pure success
-                else do let etay = etaExpanded xfc x b env tmy
-                        logNF "unify" 10 "Expand" env etay
-                        unify (lower mode) loc env tmx etay
-    unify mode loc env tmx tmy@(NBind yfc y b@(Lam {}) _)
-        = do defs <- get Ctxt
-             logNF "unify" 10 "EtaL" env tmx
-             logNF "unify" 10 "...with" env tmy
-             if isHoleApp tmx
-                then if not !(convert defs env tmx tmy)
-                        then unifyNoEta (lower mode) loc env tmx tmy
-                        else pure success
-                else do let etax = etaExpanded yfc y b env tmx
-                        logNF "unify" 10 "Expand" env etax
-                        unify (lower mode) loc env etax tmy
-    unify mode loc env tmx tmy = unifyNoEta mode loc env tmx tmy
-
-    unifyWithLazy mode loc env (NDelayed _ r tmx) (NDelayed _ r' tmy)
-       = do vs <- unify (lower mode) loc env tmx tmy
-            pure ({ addLazy := if compatible r r' then NoLazy else Redelay r r' } vs)
-    unifyWithLazy mode loc env x@(NDelayed _ r tmx) tmy
-       = if isHoleApp tmy && not (umode mode == InMatch)
-            -- given type delayed, expected unknown, so let's wait and see
-            -- what the expected type turns out to be
-            then postpone loc mode "Postponing in lazy" env x tmy
-            else do vs <- unify (lower mode) loc env tmx tmy
-                    pure ({ addLazy := AddForce r } vs)
-    unifyWithLazy mode loc env tmx (NDelayed _ r tmy)
-       = do vs <- unify (lower mode) loc env tmx tmy
-            pure ({ addLazy := AddDelay r } vs)
-    unifyWithLazy mode loc env tmx tmy
-       = unify mode loc env tmx tmy
+    unify mode loc env x y = unifyNF mode loc env x y
+    unifyWithLazy mode loc env x y = unifyNFLazy mode loc env x y
 
   export
   Unify Term where
-    unify mode loc env x y
-          = do defs <- get Ctxt
-               if x == y
-                  then do log "unify.equal" 10 $
-                                 "Skipped unification (equal already): "
-                                 ++ show x ++ " and " ++ show y
-                          pure success
-                  else do xnf <- nf defs env x
-                          ynf <- nf defs env y
-                          unify mode loc env xnf ynf
-    unifyWithLazy mode loc env x y
-          = do defs <- get Ctxt
-               if x == y
-                  then do log "unify.equal" 10 $
-                                 "Skipped unification (equal already): "
-                                 ++ show x ++ " and " ++ show y
-                          pure success
-                  else do xnf <- nf defs env x
-                          ynf <- nf defs env y
-                          unifyWithLazy mode loc env xnf ynf
+    unify mode loc env x y = unifyTerm Ordinary mode loc env x y
+    unifyWithLazy mode loc env x y = unifyTerm LazyAware mode loc env x y
 
   export
   Unify Closure where
@@ -1551,7 +1586,16 @@ mutual
              y0 <- evalClosureCleared defs y
              if !(convertCleared defs env x0 y0)
                 then pure success
-                else unifyOpen defs x0 y0
+                else case (x0, y0) of
+                       -- Both metas: reduce under full defs so solved metas unfold
+                       -- and equal metas do not create cycles.
+                       (NApp _ (NMeta {}) _, NApp _ (NMeta {}) _) =>
+                         do xnf <- evalClosure defs x
+                            ynf <- evalClosure defs y
+                            unifyNF mode loc env xnf ynf
+                       (NApp _ (NMeta _ i _) _, _) => tryOpenHole defs i InOrder x0 y0 y
+                       (_, NApp _ (NMeta _ i _) _) => tryOpenHole defs i Swapped x0 y0 x
+                       _ => unifyFull defs x0 y0
       where
         -- Whether a metavariable is still an unsolved hole (so evaluating
         -- under full `defs` keeps the `NMeta` head rather than unfolding a
@@ -1562,60 +1606,39 @@ mutual
                    Just (Hole {}) => pure True
                    _ => pure False
 
+        unifyFull : Defs -> NF vars -> NF vars -> Core UnifyResult
+        tryOpenHole : Defs -> Int -> Sides -> NF vars -> NF vars -> Closure vars -> Core UnifyResult
+        tryOpenHole defs i sides x0 y0 other
+            = if !(isOpenHole defs i)
+                 then do let (fastA, fastB) = oriented sides x0 y0
+                         cs <- unifyNF mode loc env fastA fastB
+                         case constraints cs of
+                              Nothing => pure cs
+                              _ => do defs' <- get Ctxt
+                                      onf <- evalClosure defs' other
+                                      case sides of
+                                           InOrder => unifyNF mode loc env x0 onf
+                                           Swapped => unifyNF mode loc env onf y0
+                 else unifyFull defs x0 y0
+
         -- Reuse the unreduced `x0`/`y0` directly when one reduced side is a
         -- meta, avoiding a quote + re-normalise round-trip, and reuse the
         -- already-evaluated `xnf`/`ynf` if that postpones.
-        unifyReduced : NF vars -> NF vars -> NF vars -> NF vars -> Core UnifyResult
-        unifyReduced x0 y0 xnf ynf
-            = case (xnf, ynf) of
-                   (NApp _ (NMeta {}) _, NApp _ (NMeta {}) _) =>
-                     unify mode loc env xnf ynf
-                   (NApp _ (NMeta {}) _, _) =>
-                     do cs <- unify mode loc env xnf y0
-                        case constraints cs of
-                             Nothing => pure cs
-                             _ => unify mode loc env xnf ynf
-                   (_, NApp _ (NMeta {}) _) =>
-                     do cs <- unify mode loc env ynf x0
-                        case constraints cs of
-                             Nothing => pure cs
-                             _ => unify mode loc env xnf ynf
-                   _ => unify mode loc env xnf ynf
+        unifyMetaFull : NF vars -> NF vars -> NF vars -> NF vars -> Core UnifyResult
+        unifyMetaFull fastA fastB fullX fullY
+            = do cs <- unifyNF mode loc env fastA fastB
+                 case constraints cs of
+                      Nothing => pure cs
+                      _ => unifyNF mode loc env fullX fullY
 
-        unifyOpen : Defs -> NF vars -> NF vars -> Core UnifyResult
-        unifyOpen defs x0 y0
-            = case (x0, y0) of
-                   -- Both metas: reduce under full defs so solved metas unfold
-                   -- and equal metas do not create cycles.
-                   (NApp _ (NMeta {}) _, NApp _ (NMeta {}) _) =>
-                     do xnf <- evalClosure defs x
-                        ynf <- evalClosure defs y
-                        unify mode loc env xnf ynf
-                   (NApp _ (NMeta _ i _) _, _) =>
-                     if !(isOpenHole defs i)
-                        then do cs <- unify mode loc env x0 y0
-                                case constraints cs of
-                                     Nothing => pure cs
-                                     _ => do defs' <- get Ctxt
-                                             ynf <- evalClosure defs' y
-                                             unify mode loc env x0 ynf
-                        else do xnf <- evalClosure defs x
-                                ynf <- evalClosure defs y
-                                unifyReduced x0 y0 xnf ynf
-                   (_, NApp _ (NMeta _ i _) _) =>
-                     if !(isOpenHole defs i)
-                        then do cs <- unify mode loc env y0 x0
-                                case constraints cs of
-                                     Nothing => pure cs
-                                     _ => do defs' <- get Ctxt
-                                             xnf <- evalClosure defs' x
-                                             unify mode loc env xnf y0
-                        else do xnf <- evalClosure defs x
-                                ynf <- evalClosure defs y
-                                unifyReduced x0 y0 xnf ynf
-                   _ => do xnf <- evalClosure defs x
-                           ynf <- evalClosure defs y
-                           unifyReduced x0 y0 xnf ynf
+        unifyFull defs x0 y0
+            = do xnf <- evalClosure defs x
+                 ynf <- evalClosure defs y
+                 case (xnf, ynf) of
+                      (NApp _ (NMeta {}) _, NApp _ (NMeta {}) _) => unifyNF mode loc env xnf ynf
+                      (NApp _ (NMeta {}) _, _) => unifyMetaFull xnf y0 xnf ynf
+                      (_, NApp _ (NMeta {}) _) => unifyMetaFull ynf x0 xnf ynf
+                      _ => unifyNF mode loc env xnf ynf
 
 -- An unknown made invertible unifies differently, so the searches whose
 -- retry unifies with it are retried (`madeInvertible`). One already
@@ -1663,8 +1686,8 @@ retry mode c
                                       then "(lazy allowed)"
                                       else "(no lazy)"
                            cs <- ifThenElse withLazy
-                                    (unifyWithLazy mode loc env x y)
-                                    (unify (lower mode) loc env x y)
+                                    (unifyNFLazy mode loc env x y)
+                                    (unifyNF (lower mode) loc env x y)
                            -- Only delete `c` when genuinely solved; another
                            -- Guess or `stillOpen` may share `c` (e.g. Pi binder
                            -- coercion) and must still see it open if re-postponed.
@@ -1691,12 +1714,6 @@ forceMeta r (S k) (Bind fc n b sc)
     = Bind fc n b (forceMeta r k sc)
 forceMeta r envb tm = TForce (getLoc tm) r tm
 
--- Check whether it's worth trying a search again, based on what went wrong
-recoverable : Error -> Bool
-recoverable err = case innermost err of
-  UndefinedName {} => False
-  _ => True
-
 -- Retry the given constraint, return True if progress was made
 retryGuess : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
@@ -1714,67 +1731,48 @@ retryGuess mode smode (hid, (loc, hname))
                           Threw err => failed rig def err
                           Gave (Found tm) end =>
                             do adopt [] end
-                               let gdef = { definition := PMDef defaultPI Scope.empty (LiveBody (STerm 0 tm) []) } def
                                logTermNF "unify.retry" 5 ("Solved " ++ show hname) Env.empty tm
-                               ignore $ addDef (Resolved hid) gdef
-                               removeGuess hid
-                               pure True
+                               resolveDef def defaultPI tm
                           -- Here, where the search is retried or refused, a
                           -- repeat is the failure it stands for.
                           Gave (Repeated r) _ => failed rig def
                                           (CantSolveGoal loc r.context Env.empty r.sought Nothing)
                           Gave (Grows g) _ => grown def g
-               Guess tm envb [constr] =>
-                 do let umode = case smode of
-                                     MatchArgs => inMatch
-                                     _ => mode
-                    scBefore <- solvedCount <$> get UST
-                    cs <- retry umode constr
-                    scAfter <- solvedCount <$> get UST
-                    tm' <- applyLazy envb (addLazy cs) tm
-                    case constraints cs of
-                         Nothing =>
-                               do let gdef = { definition := PMDef (MkPMDefInfo NotHole True)
-                                                                Scope.empty (LiveBody (STerm 0 tm') []) } def
-                                  logTerm "unify.retry" 5 ("Resolved " ++ show hname) tm'
-                                  ignore $ addDef (Resolved hid) gdef
-                                  removeGuess hid
-                                  pure True
-                         Just newcs =>
-                               do let cids = postponedIds newcs
-                                  let gdef = { definition := Guess tm' envb cids } def
-                                  ignore $ addDef (Resolved hid) gdef
-                                  let made = holesSolved cs || scAfter /= scBefore
-                                  unless made $ waitGuess cids
-                                  pure made
                Guess tm envb constrs =>
                  do let umode = case smode of
                                      MatchArgs => inMatch
                                      _ => mode
                     scBefore <- solvedCount <$> get UST
-                    cs' <- traverse (retry umode) constrs
-                    csAll <- unionAll cs'
+                    cs <- retryConstrs umode constrs
                     scAfter <- solvedCount <$> get UST
-                    case constraints csAll of
-                         -- All constraints resolved, so turn into a
-                         -- proper definition and remove it from the
-                         -- hole list
+                    tm' <- applyLazy envb (addLazy cs) tm
+                    case constraints cs of
                          Nothing =>
-                               do let gdef = { definition := PMDef (MkPMDefInfo NotHole True)
-                                                                Scope.empty (LiveBody (STerm 0 tm) []) } def
-                                  logTerm "unify.retry" 5 ("Resolved " ++ show hname) tm
-                                  ignore $ addDef (Resolved hid) gdef
-                                  removeGuess hid
-                                  pure True
+                           do logTerm "unify.retry" 5 ("Resolved " ++ show hname) tm'
+                              resolveDef def (MkPMDefInfo NotHole True) tm'
                          Just newcs =>
-                               do let cids = postponedIds newcs
-                                  let gdef = { definition := Guess tm envb cids } def
-                                  ignore $ addDef (Resolved hid) gdef
-                                  let made = holesSolved csAll || scAfter /= scBefore
-                                  unless made $ waitGuess cids
-                                  pure made
+                           do let cids = postponedIds newcs
+                              ignore $ addDef (Resolved hid) ({ definition := Guess tm' envb cids } def)
+                              let made = holesSolved cs || scAfter /= scBefore
+                              unless made $ waitGuess cids
+                              pure made
                _ => pure False
   where
+    resolveDef : GlobalDef -> PMDefInfo -> ClosedTerm -> Core Bool
+    resolveDef def pinfo rhs
+        = do ignore $ addDef (Resolved hid)
+               ({ definition := PMDef pinfo Scope.empty (LiveBody (STerm 0 rhs) []) } def)
+             removeGuess hid
+             pure True
+
+    retryConstrs : UnifyInfo -> List Int -> Core UnifyResult
+    retryConstrs _ [] = pure success
+    retryConstrs umode [c] = retry umode c
+    retryConstrs umode (c :: cs)
+        = do r <- retry umode c
+             rs <- retryConstrs umode cs
+             union r rs
+
     applyLazy : Nat -> AddLazy -> ClosedTerm -> Core ClosedTerm
     applyLazy _ NoLazy tm = pure tm
     applyLazy envb (AddForce r) tm = pure (forceMeta r envb tm)
@@ -1799,8 +1797,8 @@ retryGuess mode smode (hid, (loc, hname))
 
     -- Unknowns a search's goal reaches, including unknowns in those holes'
     -- types (which unification during search inspects).
-    goalUnknowns : GlobalDef -> Core (List Int)
-    goalUnknowns def = unknownsOf def.type >>= unknownsWithTypes
+    goalUnknowns : GlobalDef -> Core (IntMap ())
+    goalUnknowns def = unknownsOf WithTypeDeps def.type
 
     -- A search that failed and changed nothing waits for an unknown its
     -- goal reaches to change, since until then a retry fails the same way.
@@ -1847,73 +1845,60 @@ retryGuess mode smode (hid, (loc, hname))
                        Env.empty ty
              case smode of
                   LastChance => throw err
-                  _ => if recoverable err
-                          then stillWaits def -- Postpone again
-                          else do defs <- get Ctxt
-                                  throw (CantSolveGoal loc (gamma defs)
-                                           Env.empty ty (Just err))
+                  _ => case innermost err of
+                            UndefinedName {} =>
+                              do defs <- get Ctxt
+                                 throw (CantSolveGoal loc (gamma defs) Env.empty ty (Just err))
+                            _ => stillWaits def -- Postpone again
 
--- A round: each guess the round began with retried in turn, by its name's
--- id, past `past`, walking only the guesses ready to run (`nextReady`, or
--- `nextForDefaults` in a `Defaults` round). Returns `True` whenever any guess
--- made progress, any hole/guess/invertibility change (`solvedCount` delta)
--- occurred (which may have woken an earlier guess already passed in this
--- round), or a new guess was created during the round.
-retryRound : {auto c : Ref Ctxt Defs} ->
-             {auto u : Ref UST UState} ->
-             UnifyInfo -> SolveMode -> (past : Maybe Int) -> Core Bool
-retryRound umode smode past
-    = do began <- guesses <$> get UST
-         go began past False
+-- First round retries every non-determined guess (`retryAll`); each subsequent
+-- round semi-naively retries only guesses woken by a changed unknown or created
+-- mid-round, walking past `past` in ascending ID order.
+solveConstraintsFrom : {auto c : Ref Ctxt Defs} ->
+                       {auto u : Ref UST UState} ->
+                       Maybe Int -> UnifyInfo -> (smode : SolveMode) -> Core ()
+solveConstraintsFrom past umode smode
+    = do retryAll
+         rounds smode
   where
-    next : Maybe Int -> Guesses -> Maybe (Int, (FC, Name))
-    next after gs = case smode of
-                         Defaults => nextForDefaults after gs
-                         _ => nextReady after gs
+    retryRound : SolveMode -> Core Bool
+    retryRound mode = go !(guesses <$> get UST) past False
+      where
+        next : Maybe Int -> Guesses -> Maybe (Int, (FC, Name))
+        next after gs = case mode of
+                             Defaults => nextForDefaults after gs
+                             _ => nextReady after gs
 
-    go : Guesses -> Maybe Int -> Bool -> Core Bool
-    go began after progress
-        = do ust <- get UST
-             case next after (guesses ust) of
-                  Nothing => pure progress
-                  Just g =>
-                    if isGuess (fst g) began
-                       then do let scBefore = solvedCount ust
-                               made <- retryGuess umode smode g
-                               scAfter <- solvedCount <$> get UST
-                               go began (Just (fst g)) (progress || made || scAfter /= scBefore)
-                       else go began (Just (fst g)) True
+        go : Guesses -> Maybe Int -> Bool -> Core Bool
+        go began after progress
+            = do ust <- get UST
+                 case next after (guesses ust) of
+                      Nothing => pure progress
+                      Just g =>
+                        if isGuess (fst g) began
+                           then do let scBefore = solvedCount ust
+                                   made <- retryGuess umode mode g
+                                   scAfter <- solvedCount <$> get UST
+                                   go began (Just (fst g)) (progress || made || scAfter /= scBefore)
+                           else go began (Just (fst g)) True
 
--- The first round retries every guess but the `determined` ones, since
--- what changed since the last call is not only unknowns; each later round,
--- semi-naively, retries only guesses woken by a changed unknown (or newly
--- created during the previous round).
+    rounds : SolveMode -> Core ()
+    rounds mode
+        = do progress <- retryRound mode
+             when progress $ rounds Normal
+
 export
 solveConstraints : {auto c : Ref Ctxt Defs} ->
                    {auto u : Ref UST UState} ->
                    UnifyInfo -> (smode : SolveMode) -> Core ()
-solveConstraints umode smode
-    = do retryAll
-         rounds smode
-  where
-    rounds : SolveMode -> Core ()
-    rounds mode
-        = do progress <- retryRound umode mode Nothing
-             when progress $ rounds Normal
+solveConstraints = solveConstraintsFrom Nothing
 
 -- As solveConstraints, of the guesses whose names' ids are `start` on.
 export
 solveConstraintsAfter : {auto c : Ref Ctxt Defs} ->
                         {auto u : Ref UST UState} ->
                         Int -> UnifyInfo -> (smode : SolveMode) -> Core ()
-solveConstraintsAfter start umode smode
-    = do retryAll
-         rounds smode
-  where
-    rounds : SolveMode -> Core ()
-    rounds mode
-        = do progress <- retryRound umode mode (Just (start - 1))
-             when progress $ rounds Normal
+solveConstraintsAfter start = solveConstraintsFrom (Just (start - 1))
 
 -- Replace any 'BySearch' with 'Hole', so that we don't keep searching
 -- fruitlessly while elaborating the rest of a source file
@@ -1923,7 +1908,7 @@ giveUpConstraints : {auto c : Ref Ctxt Defs} ->
                     Core ()
 giveUpConstraints
     = do ust <- get UST
-         traverse_ constraintToHole (toList (allGuesses (guesses ust)))
+         traverse_ constraintToHole (IntMap.toList (allGuesses (guesses ust)))
          clearGuesses
   where
     constraintToHole : (Int, (FC, Name)) -> Core ()
@@ -1959,21 +1944,19 @@ checkDots
              -- also decide it, or join two unknowns: whether the clause may
              -- say so is asked of its finished patterns (`saysNoMore`).
              recover []
-               (do cs <- unify inMatch fc env x y
+               (do cs <- unifyNF inMatch fc env x y
                    when (isJust (constraints cs)) $
                       throw (InternalError "Dot pattern match fail"))
                (\err =>
-                    case err of
-                         InternalError _ =>
-                           do defs <- get Ctxt
-                              Just dty <- lookupTyExact n (gamma defs)
-                                   | Nothing => throw (UndefinedName fc n)
-                              logTermNF "unify.constraint" 5 "Dot type" Env.empty dty
-                              -- Clear constraints so we don't report again
-                              -- later
-                              update UST { dotConstraints := [] }
-                              throw (BadDotPattern fc env reason
-                                      !(quoteCleared defs env x)
-                                      !(quoteCleared defs env y))
-                         _ => do update UST { dotConstraints := [] }
-                                 throw err)
+                    do -- Clear constraints so we don't report again later
+                       update UST { dotConstraints := [] }
+                       case err of
+                            InternalError _ =>
+                              do defs <- get Ctxt
+                                 Just dty <- lookupTyExact n (gamma defs)
+                                      | Nothing => throw (UndefinedName fc n)
+                                 logTermNF "unify.constraint" 5 "Dot type" Env.empty dty
+                                 throw (BadDotPattern fc env reason
+                                         !(quoteCleared defs env x)
+                                         !(quoteCleared defs env y))
+                            _ => throw err)

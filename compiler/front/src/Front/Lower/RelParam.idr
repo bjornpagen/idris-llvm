@@ -13,6 +13,7 @@ import Core.Name
 import Core.Name.Scoped
 import Core.TT
 import Core.TT.Binder
+import Core.TT.Primitive
 import Core.TT.Subst
 import Core.TT.Term
 import Core.TT.Term.Subst
@@ -33,17 +34,22 @@ import Libraries.Data.NatSet
 
 public export
 returnsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
-returnsType (TType _ _)                = pure True
-returnsType (Bind _ _ (Pi {}) sc)      = returnsType (subst (Erased EmptyFC Placeholder) sc)
-returnsType rawTm = case fst (unwindApp rawTm) of
-  Ref _ Func _ => case !(normaliseTypeTerm rawTm) of
-    TType _ _ => pure True; Bind _ _ (Pi {}) sc => returnsType (subst (Erased EmptyFC Placeholder) sc); _ => pure False
-  _ => pure False
+returnsType = result []
+  where
+    result : SubstEnv vs [] -> Term vs -> Core Bool
+    result env (Bind _ _ (Pi {}) sc) = result (Erased EmptyFC Placeholder :: env) sc
+    result _ (TType {}) = pure True
+    result env t = case getFn t of
+      Ref _ Func _ => case !(normaliseHead (instantiateAll env t)) of
+        TType {} => pure True
+        fn@(Bind _ _ (Pi {}) _) => returnsType fn
+        _ => pure False
+      _ => pure False
 
 -- A call of such a function is a value, so never a type, even stuck.
 givesData : Term vs -> Bool
 givesData (Bind _ _ (Pi {}) sc) = givesData sc
-givesData ty = case fst (unwindApp ty) of Ref _ (TyCon _) _ => True; PrimVal _ (PrT _) => True; _ => False
+givesData ty = case getFn ty of Ref _ (TyCon _) _ => True; PrimVal _ (PrT _) => True; _ => False
 
 -- Keep the pending erasures at the scope in which we found each Pi.
 -- Substitution cannot change a Pi, a universe or a type constructor at the
@@ -52,16 +58,16 @@ public export
 data PiHead : Type where
   NonPi : PiHead
   Arrow : {0 vs : Scope} -> {x : Name} ->
-          SizeOf vs -> SubstEnv vs [] -> RigCount -> Term vs -> Term (x :: vs) -> PiHead
+          SubstEnv vs [] -> RigCount -> Term vs -> Term (x :: vs) -> PiHead
 
-opened : {auto c : Ref Ctxt Defs} -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core PiHead
-opened sz env t = (\case Bind _ _ (Pi _ rig _ dom) sc => Arrow zero [] rig dom sc; _ => NonPi) <$> normaliseHead (substs sz env (Core.Name.Scoped.embed t))
+opened : {auto c : Ref Ctxt Defs} -> SubstEnv vs [] -> Term vs -> Core PiHead
+opened env t = (\case Bind _ _ (Pi _ rig _ dom) sc => Arrow [] rig dom sc; _ => NonPi) <$> normaliseHead (instantiateAll env t)
 
 export
-piHead : {auto c : Ref Ctxt Defs} -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core PiHead
-piHead sz env (Bind _ _ (Pi _ rig _ dom) sc) = pure (Arrow sz env rig dom sc)
-piHead _ _ (TType {}) = pure NonPi
-piHead sz env t = case getFn t of Ref _ (TyCon _) _ => pure NonPi; _ => opened sz env t
+piHead : {auto c : Ref Ctxt Defs} -> SubstEnv vs [] -> Term vs -> Core PiHead
+piHead env (Bind _ _ (Pi _ rig _ dom) sc) = pure (Arrow env rig dom sc)
+piHead _ (TType {}) = pure NonPi
+piHead env t = case getFn t of Ref _ (TyCon _) _ => pure NonPi; _ => opened env t
 
 -- What a type mentions, and what it does past each of its binders.
 usesOf : Term vs -> Maybe (NatSet, List NatSet)
@@ -73,35 +79,37 @@ usesOf ty = toMaybe (not (computes ty)) (go ty)
 
 export
 begin : ClosedTerm -> Past
-begin ty = MkPast zero [] ty (maybe [] snd (usesOf ty))
+begin ty = MkPast [] ty (maybe [] snd (usesOf ty))
 
 export
 restOf : Past -> ClosedTerm
-restOf (MkPast sz env rest _) = substs sz env (Core.Name.Scoped.embed rest)
+restOf (MkPast env rest _) = instantiateAll env rest
 
 ||| Whether the type after the next binder mentions it, or may.
 export
 needsNext : Past -> Bool
-needsNext (MkPast _ _ _ (used :: _)) = NatSet.elem 0 used
+needsNext (MkPast _ _ (used :: _)) = NatSet.elem 0 used
 needsNext _ = True
 
 letGo : Nat -> NatSet -> SubstEnv vs [] -> SubstEnv vs []
 letGo _ _ [] = []
 letGo i used (v :: env) = (if NatSet.elem i used then v else Erased EmptyFC Placeholder) :: letGo (S i) used env
 
-advance : {auto c : Ref Ctxt Defs} -> (uses : List NatSet) -> SizeOf vs -> SubstEnv vs [] -> Term (x :: vs) -> ClosedTerm -> Core Past
-advance uses sz env sc v = do
+advance : {auto c : Ref Ctxt Defs} -> (uses : List NatSet) -> SubstEnv vs [] -> Term (x :: vs) -> ClosedTerm -> Core Past
+advance uses env sc v = do
   let Just (used, later) = case uses of next :: later => Just (next, later); [] => usesOf sc
-    | Nothing => pure (MkPast (suc sz) (v :: env) sc [])
+    | Nothing => pure (MkPast (v :: env) sc [])
   v <- if NatSet.elem 0 used then readTypeBy clearDefs v else pure (Erased EmptyFC Placeholder)
-  pure (MkPast (suc sz) (v :: letGo 1 used env) sc later)
+  pure (MkPast (v :: letGo 1 used env) sc later)
 
 ||| The next binder, with its domain and codomain closed, and the way past it.
 export
 openPi : {auto c : Ref Ctxt Defs} -> Past -> Core (Maybe NextPi)
-openPi (MkPast sz env ty uses) = do
-  Arrow {x} sz env rig dom sc <- (if isNil uses then opened sz env ty else piHead sz env ty) | NonPi => pure Nothing
-  pure (Just (x ** (rig, Delay (substs sz env (Core.Name.Scoped.embed dom)), Delay (substTerm (the (SizeOf [x]) (suc zero)) sz env (Core.Name.Scoped.embed sc)), advance uses sz env sc)))
+openPi (MkPast env ty uses) = do
+  Arrow {x} sub rig dom sc <- (if isNil uses then opened env ty else piHead env ty) | NonPi => pure Nothing
+  pure (Just (x ** (rig, Delay (instantiateAll sub dom),
+                    Delay (scopeTerm (FillScope WeakenTerm (the (SizeOf [x]) (suc zero)) sub) sc),
+                    advance uses sub sc)))
 
 -- `put` gives what stands for an argument, by position and quantity, or stops.
 passArgs : {auto c : Ref Ctxt Defs} -> (Nat -> RigCount -> a -> Core (Maybe ClosedTerm)) -> Nat -> Past -> List a -> Core (Maybe Past)
@@ -137,13 +145,13 @@ cachedNameMap getM updM key compute = case NameMap.lookup key (getM !(get LSt)) 
 hoParamPositions : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> Family -> Core NatSet
 hoParamPositions fullN fam = noted fam.functions (\ps => { functions := Just ps }) fullN $ do
   Just tdef <- lookupCtxtExact fullN (!(get Ctxt)).gamma | Nothing => pure NatSet.empty
-  scan 0 zero [] tdef.type
+  scan 0 [] tdef.type
   where
-    scan : Nat -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core NatSet
-    scan i sz env rawTy = do
-      Arrow n sub _ dom sc <- piHead sz env rawTy | NonPi => pure NatSet.empty
-      domain <- piHead n sub dom
-      rest <- scan (S i) (suc n) (Erased EmptyFC Placeholder :: sub) sc
+    scan : Nat -> SubstEnv vs [] -> Term vs -> Core NatSet
+    scan i env rawTy = do
+      Arrow sub _ dom sc <- piHead env rawTy | NonPi => pure NatSet.empty
+      domain <- piHead sub dom
+      rest <- scan (S i) (Erased EmptyFC Placeholder :: sub) sc
       pure $ case domain of
         Arrow {} => NatSet.insert i rest
         NonPi => rest
@@ -189,6 +197,12 @@ extractHoInst : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                 Name -> List (Nat, ClosedTerm) -> List (Term vars) -> Core (List (Nat, ClosedTerm))
 extractHoInst fullN hoBinds args = extractAt !(hoParamPositions fullN !(family fullN)) hoBinds args
 
+export
+mkComposeLam : {0 vs : Scope} -> FC -> Term vs -> Term vs -> Term vs
+mkComposeLam fc f g =
+  Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased EmptyFC Placeholder))
+    (App fc (weaken f) (App fc (weaken g) (Local fc Nothing 0 First)))
+
 public export
 extractHoInstClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                       Name -> List ClosedTerm -> Core (List (Nat, ClosedTerm))
@@ -199,13 +213,10 @@ extractHoInstClosed fullN args = do
     normHo : ClosedTerm -> Core ClosedTerm
     normHo a = do
       v <- normaliseHead a
-      case unwindApp v of
+      case getFnArgs v of
         (Ref _ Func fn, [_, _, _, f, g]) => do
           fnFull <- toFullNames fn
-          if isBasicsCompose fnFull
-            then pure (Bind EmptyFC (MN (known Kx) 0) (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder))
-                         (App EmptyFC (weaken f) (App EmptyFC (weaken g) (Local EmptyFC Nothing 0 First))))
-            else pure v
+          pure (if isBasicsCompose fnFull then mkComposeLam EmptyFC f g else v)
         _ => pure v
 
     go : Nat -> NatSet -> List ClosedTerm -> Core (List (Nat, ClosedTerm))
@@ -236,50 +247,152 @@ record Walk where
 relevantFor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
               Bool -> Name -> List (Nat, ClosedTerm) -> Core NatSet
 
--- `==` ignores the tag `bindersAt` reads. Other forms never agree.
-export
-same : Term vs -> Term ws -> Bool
-same (Ref _ s x) (Ref _ t y) = x == y && case (s, t) of (DataCon i a, DataCon j b) => i == j && a == b; (TyCon a, TyCon b) => a == b; (Func, Func) => True; (Bound, Bound) => True; _ => False
-same (Local _ _ i _) (Local _ _ j _) = i == j
-same (TType {}) (TType {}) = True
-same (Bind _ _ (Pi _ c Explicit s) t) (Bind _ _ (Pi _ d Explicit u) v) = c == d && same s u && same t v
-same (Bind _ _ (Lam _ c Explicit s) t) (Bind _ _ (Lam _ d Explicit u) v) = c == d && same s u && same t v
-same (App _ f x) (App _ g y) = same f g && same x y
-same (PrimVal _ c) (PrimVal _ d) = c == d
-same (Erased _ Placeholder) (Erased _ Placeholder) = True
-same _ _ = False
+-- A cache may repeat an observation of a missing slot. A conversion
+-- needs the same index itself, with its constructor identity intact.
+public export
+data IndexComparison = Reopening | Transporting
 
--- The declaration is closed and fixed throughout lowering. Relevance
--- depends on the current arguments and fixed point, so only share the type.
+export total
+sameIndex : IndexComparison -> Term vs -> Term vs -> Bool
+sameIndex use = go
+  where
+    go : Term xs -> Term ys -> Bool
+
+    mode : PiInfo (Term xs) -> PiInfo (Term ys) -> Bool
+    mode (DefImplicit a) (DefImplicit b) = go a b
+    mode a b = eqPiInfoBy (\_, _ => False) a b
+
+    go (Ref _ s x) (Ref _ t y) = x == y && refRole s == refRole t
+    go (Local _ _ i _) (Local _ _ j _) = i == j
+    go (TType _ i) (TType _ j) = i == j
+    go (Bind _ _ (Pi _ c p s) t) (Bind _ _ (Pi _ d q u) v) = c == d && mode p q && go s u && go t v
+    go (Bind _ _ (Lam _ c p s) t) (Bind _ _ (Lam _ d q u) v) = c == d && mode p q && go s u && go t v
+    go (App _ f x) (App _ g y) = go f g && go x y
+    go (TDelayed _ x t) (TDelayed _ y u) = x == y && go t u
+    go (PrimVal _ (Db _)) _ = False
+    go (PrimVal _ c) (PrimVal _ d) = c == d
+    go (Erased _ Placeholder) (Erased _ Placeholder) = case use of Reopening => True; Transporting => False
+    go _ _ = False
+
 export
-constructorType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                  Name -> Core (Maybe ClosedTerm)
-constructorType cn = do
+declaredFamily : {0 vs : Scope} -> Term vs -> Maybe Name
+declaredFamily (Bind _ _ (Pi {}) sc) = declaredFamily sc
+declaredFamily tm = case getFn (stripWrap tm) of Ref _ (TyCon _) n => Just n; _ => Nothing
+
+-- Specialisation may leave off a prefix only if every omitted field erases.
+export total
+sourceMask : Nat -> List Bool -> Maybe (List Bool)
+sourceMask ar mask = case compare (length mask) ar of
+  EQ => Just mask
+  LT => Nothing
+  GT => let (gone, kept) = splitAt (minus (length mask) ar) mask in toMaybe (all id gone) kept
+
+export total
+substEnvFor : (ps : Scope) -> List (Term vars) -> Maybe (SubstEnv ps vars, List (Term vars))
+substEnvFor [] rest = Just ([], rest)
+substEnvFor (_ :: ps) (a :: as) = do
+  (sub, extra) <- substEnvFor ps as
+  Just (a :: sub, extra)
+substEnvFor (_ :: _) [] = Nothing
+
+-- Relevance depends on the current arguments and fixed point. Neither
+-- those answers nor the resulting physical fields belong in this cache.
+export
+constructorDecl : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                  Name -> Core (Maybe ConstructorDecl)
+constructorDecl cn = do
   name <- toFullNames cn
-  cachedNameMap (.constructorTypes) (\f, s => { constructorTypes $= f } s) name $ do
+  cachedNameMap (.constructors) (\f, s => { constructors $= f } s) name $ do
     Just def <- lookupCtxtExact name (!(get Ctxt)).gamma | Nothing => pure Nothing
-    Just <$> (unfoldPiSpine Env.empty def.type >>= toFullNames)
+    DCon tag ar _ <- pure def.definition | _ => pure Nothing
+    ty <- unfoldPiSpine Env.empty def.type >>= toFullNames
+    pure (Just (DeclaredCtor name tag ar def.eraseArgs ty (declaredFamily ty)))
+
+export
+constructorType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> Core (Maybe ClosedTerm)
+constructorType name = map (.telescope) <$> constructorDecl name
+
+export total
+binderMask : {0 vs : Scope} -> Nat -> Term vs -> Maybe (List Bool)
+binderMask Z _ = Just []
+binderMask (S k) (Bind _ _ (Pi _ rig _ _) sc) = (isErased rig ::) <$> binderMask k sc
+binderMask _ _ = Nothing
+
+-- An unknown telescope cannot establish which binders have a runtime value.
+export
+constructorMask : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> Int -> Core (Maybe (List Bool))
+constructorMask name tag = do
+  Just decl <- constructorDecl name | Nothing => pure Nothing
+  pure (if tag == decl.ctorTag then binderMask decl.ctorArity decl.telescope else Nothing)
 
 ||| An index run to its head, or the body of a function it only names.
 export
 openIndex : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
 openIndex index = do
   let Ref _ Func _ = getFn index | _ => pure index
-  tm <- normaliseFullTerm index
+  tm <- normaliseHead index
   let Ref _ Func fn = tm | _ => pure tm
-  Just gd <- lookupCtxtExact !(toFullNames fn) (!(get Ctxt)).gamma | Nothing => pure tm
+  Just gd <- indexDefinition fn | Nothing => pure tm
   case gd.definition of
     PMDef _ [p] body => walkTree body (\leaf, tree => case tree of
       STerm _ rhs => Bind EmptyFC p (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder)) <$> (leafTerm leaf rhs >>= toFullNames)
       _ => pure tm)
     _ => pure tm
 
-||| What the binders of a constructor stand for in a value at these arguments of its
-||| family, or Nothing where it builds none. An index that is open or stuck excludes nothing.
-||| `run` opens an index that meets no binder; it is `pure` where an idle one may never end.
+-- Only a final, unmodified forwarding argument may disappear.
 export
-bindersAt : {auto c : Ref Ctxt Defs} -> (run : ClosedTerm -> Core ClosedTerm) -> ClosedTerm -> List ClosedTerm -> Core (Maybe (IntMap ClosedTerm))
-bindersAt run ctorTy tyArgs = peel 0 ctorTy
+etaDrop : {0 x : Name} -> {0 vs : Scope} -> Term (x :: vs) -> Maybe (Term vs)
+etaDrop (App _ f (Local _ _ 0 _)) =
+  if NatSet.elem 0 (freeIndicesSet 0 f) then Nothing else Just (subst (Erased EmptyFC Placeholder) f)
+etaDrop _ = Nothing
+
+-- Establish closure once, before descending into the application spine.
+export
+closedPatArg : Term vs -> ClosedTerm
+closedPatArg tm = if isNil (freeIndicesTerm 0 tm) then close tm else Erased EmptyFC Placeholder
+  where
+    close : Term xs -> ClosedTerm
+    close (Ref fc nt n) = Ref fc nt n
+    close (PrimVal fc c) = PrimVal fc c
+    close (TType fc u) = TType fc u
+    close (App fc f a) = App fc (close f) (close a)
+    close (As _ _ _ p) = close p
+    close _ = Erased EmptyFC Placeholder
+
+-- Collect in reverse source order without copying the leaf list at every case.
+collectTyFnLeaves : {0 t : Scoped} -> {0 vs : Scope} -> FC -> Leaves t -> LocalEnv vs ->
+                    List ClosedTerm -> CaseTree' t vs -> List ClosedTerm -> Core (List ClosedTerm)
+collectTyFnLeaves fc leaf env extra (STerm _ rhs) acc = do
+  raw <- leafTerm leaf rhs
+  let tm = replace {p = Term} (appendNilRightNeutral vs) raw
+  pure (foldl (App fc) (substStaticEnv env tm) extra :: acc)
+collectTyFnLeaves fc leaf env extra (Case _ _ _ alts) acc =
+  foldlC (\out, alt => case alt of
+    ConCase _ _ ps sc => collectTyFnLeaves fc leaf (prependErased ps env) extra sc out
+    DelayCase _ _ sc  => collectTyFnLeaves fc leaf (LCons VErased (LCons VErased env)) extra sc out
+    ConstCase _ sc    => collectTyFnLeaves fc leaf env extra sc out
+    DefaultCase sc    => collectTyFnLeaves fc leaf env extra sc out) acc alts
+collectTyFnLeaves _ _ _ _ _ acc = pure acc
+
+export
+evalTyFnLeaves : {auto c : Ref Ctxt Defs} -> FC -> Name -> List ClosedTerm -> Core (Maybe (List ClosedTerm))
+evalTyFnLeaves fc fn args = do
+  Just gd <- indexDefinition fn | Nothing => pure Nothing
+  PMDef _ ps body <- pure gd.definition | _ => pure Nothing
+  let (pArgs, extra) = splitAt (length ps) args
+      toVal = \a => case a of Erased _ _ => VErased; _ => VStatic a
+  Just env <- pure (prependLocalsExact ps (map toVal pArgs) LNil) | Nothing => pure Nothing
+  let initEnv : LocalEnv ps = replace {p = LocalEnv} (appendNilRightNeutral ps) env
+  Just . reverse <$> walkTree body (\leaf, tree => collectTyFnLeaves fc leaf initEnv extra tree [])
+
+public export
+data IndexDemand = WrittenIndex | ScrutineeIndex | LayoutIndex FC NatSet
+
+||| Bind and exclude constructors in one walk. Only relevant positions can
+||| ask a type function for the alternatives that determine physical fields.
+export
+bindersAt : {auto c : Ref Ctxt Defs} -> IndexDemand -> ClosedTerm -> List ClosedTerm -> Core (Maybe (IntMap ClosedTerm))
+bindersAt demand ctorTy tyArgs = peel 0 ctorTy
   where
     Found : Type
     Found = Maybe (IntMap ClosedTerm)
@@ -288,15 +401,15 @@ bindersAt run ctorTy tyArgs = peel 0 ctorTy
     unlessConflict clash acc = pure (if clash then Nothing else Just acc)
 
     eta : {0 vs : Scope} -> Term vs -> Term vs
-    eta tm@(Bind _ _ (Lam {}) (App _ f (Local _ _ 0 _))) =
-      if not (elem 0 (freeIndicesTerm 0 f)) then eta (subst (Erased EmptyFC Placeholder) f) else tm
+    eta tm@(Bind _ _ (Lam {}) body) = maybe tm eta (etaDrop body)
     eta t = t
 
-    meet : {0 vs : Scope} -> Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Core Found
+    meet : {0 vs : Scope} -> IndexDemand -> Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Core Found
 
-    meets : {0 vs : Scope} -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Core Found
-    meets d (p :: ps) (v :: vs) acc = meet d p v acc >>= maybe (pure Nothing) (meets d ps vs)
-    meets _ _ _ acc = pure (Just acc)
+    meets : {0 vs : Scope} -> IndexDemand -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Core Found
+    meets how d (p :: ps) (v :: vs) acc = meet how d p v acc >>= maybe (pure Nothing) (meets how d ps vs)
+    meets _ _ [] [] acc = pure (Just acc)
+    meets _ _ _ _ _ = pure Nothing
 
     numeral : {0 ws : Scope} -> (Term ws -> Integer -> Core Found) -> Name -> List (Term ws) -> Integer -> IntMap ClosedTerm -> Core Found
     numeral step cn args n acc = case natConVsInt !(toFullNames cn) args n of
@@ -304,32 +417,55 @@ bindersAt run ctorTy tyArgs = peel 0 ctorTy
       Just (Right (sub, m)) => step sub m
       Nothing               => pure Nothing
 
-    -- A bare binder takes any index without running it: one with no normal form
-    -- names a type all the same.
-    meet d pat0 val0 acc = case (stripWrap pat0, stripWrap val0) of
+    -- The first occurrence binds without running its index. A second must
+    -- agree. A stuck equation cannot select either side as its solution.
+    bindIndex : Int -> ClosedTerm -> IntMap ClosedTerm -> Core Found
+    bindIndex key term acc = do
+      Just old <- pure (IntMap.lookup key acc) | Nothing => pure (Just (insert key term acc))
+      False <- pure (sameIndex Reopening old term) | True => pure (Just acc)
+      a <- normaliseHead old
+      b <- normaliseHead term
+      let common = if sameIndex Reopening a b then a else Erased EmptyFC Placeholder
+      unlessConflict (not (termCompat a b)) (insert key common acc)
+
+    meet how d pat0 val0 acc = case (stripWrap pat0, stripWrap val0) of
       (_, Erased _ _) => pure (Just acc)
-      (Local _ _ i _, val) => pure (Just (maybe acc (\bp => insert (cast bp) val acc) (binderPos d i)))
-      (TDelayed _ r a, TDelayed _ s b) => if r == s then meet d a b acc else unlessConflict (not (compatible r s)) acc
+      (Local _ _ i _, val) => maybe (pure (Just acc)) (\bp => bindIndex (cast bp) val acc) (binderPos d i)
+      (TDelayed _ r a, TDelayed _ s b) => if r == s then meet how d a b acc else unlessConflict (not (compatible r s)) acc
       _ => do
-        pat <- case eta (stripWrap pat0) of Ref fc Func fn => Core.Name.Scoped.embed <$> run (Ref fc Func fn); tm => pure tm
-        val <- run (eta (stripWrap val0))
-        let (ph, pArgs) = unwindApp (stripWrap (eta pat))
-            (vh, vArgs) = unwindApp (stripWrap (eta val))
-            within = \same => if same && length pArgs == length vArgs then meets d pArgs vArgs acc else pure Nothing
+        pat <- case (how, eta (stripWrap pat0)) of
+          (ScrutineeIndex, Ref fc Func fn) => Core.Name.Scoped.embed <$> openIndex (Ref fc Func fn)
+          (_, tm) => pure tm
+        let arg = eta (stripWrap val0)
+        val <- case how of WrittenIndex => pure arg; ScrutineeIndex => openIndex arg; LayoutIndex {} => normaliseHead arg
+        let (ph, pArgs) = getFnArgs (stripWrap (eta pat))
+            (vh, vArgs) = getFnArgs (stripWrap (eta val))
+            within = \same => if same then meets how d pArgs vArgs acc else pure Nothing
         case (ph, vh) of
+          (Ref _ Func fn, _) => do
+            LayoutIndex fc _ <- pure how | _ => pure (Just acc)
+            Just (x :: xs) <- evalTyFnLeaves fc !(toFullNames fn) (map closedPatArg pArgs) | _ => pure (Just acc)
+            anyM (\leaf => (\t => termCompat t val) <$> normaliseHead leaf) (x :: xs) >>= \fits => unlessConflict (not fits) acc
           (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) => within (!(toFullNames pn) == !(toFullNames vn))
           (Ref _ (DataCon pt _) pn, Ref _ (DataCon vt _) vn) => within (pt == vt && !(toFullNames pn) == !(toFullNames vn))
-          (Ref _ (DataCon _ _) pn, PrimVal _ (BI n)) => numeral (\sub, m => meet d sub (PrimVal EmptyFC (BI m)) acc) pn pArgs n acc
-          (PrimVal _ (BI n), Ref _ (DataCon _ _) vn) => numeral (\sub, m => meet {vs = []} d (PrimVal EmptyFC (BI m)) sub acc) vn vArgs n acc
-          (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) => meet (S d) pSc (subst (Erased EmptyFC Placeholder) vSc) acc
+          (Ref _ (DataCon _ _) pn, PrimVal _ (BI n)) => numeral (\sub, m => meet how d sub (PrimVal EmptyFC (BI m)) acc) pn pArgs n acc
+          (PrimVal _ (BI n), Ref _ (DataCon _ _) vn) => numeral (\sub, m => meet {vs = []} how d (PrimVal EmptyFC (BI m)) sub acc) vn vArgs n acc
+          (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) => meet how (S d) pSc (subst (Erased EmptyFC Placeholder) vSc) acc
           (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure Nothing
           (Bind _ _ (Lam {}) _, Ref _ (TyCon _) _) => pure Nothing
-          (PrimVal _ x, PrimVal _ y) => unlessConflict (x /= y) acc
-          _ => unlessConflict (headConflict ph vh) acc
+          _ => unlessConflict (not (termCompat ph vh)) acc
+
+    positions : {0 vs : Scope} -> Nat -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Core Found
+    positions d i (p :: ps) (v :: vs) acc =
+      let how = case demand of
+                  LayoutIndex _ used => if NatSet.elem i used then demand else WrittenIndex
+                  _ => demand
+      in meet how d p v acc >>= maybe (pure Nothing) (positions d (S i) ps vs)
+    positions _ _ _ _ acc = pure (Just acc)
 
     peel : {0 vs : Scope} -> Nat -> Term vs -> Core Found
     peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
-    peel d tm = meets d (snd (unwindApp (stripWrap tm))) tyArgs empty
+    peel d tm = positions d 0 (getArgs (stripWrap tm)) tyArgs empty
 
 -- The first visit follows source order and publishes an empty lower
 -- bound before descending. Only a reader of an improved bound needs to
@@ -353,17 +489,18 @@ observe key = do
   let Just (caller, work) = batch.reader | Nothing => pure ()
   put RelBatch ({ readers $= putSpec key (insert caller work (fromMaybe empty (lookupSpec key batch.readers))) } batch)
 
--- Branch agreement signature for type-level case trees: two branches return an
--- equivalent representation only when their `TyCon` head, arity, and every
--- relevant/higher-order argument match identically.
-record LeafSig where
-  constructor MkLeafSig
-  leafTyCon  : Name
-  leafArity  : Nat
-  leafRelKey : List (Nat, List KeyNode)
+-- The alternatives must agree in the caller's scope. Keys for a table
+-- omit binder details and cannot prove this, even on a cache hit.
+data LeafSig : Scoped where
+  MkLeafSig : Name -> Nat -> List (Nat, Term vs) -> LeafSig vs
 
-Eq LeafSig where
-  a == b = a.leafTyCon == b.leafTyCon && a.leafArity == b.leafArity && a.leafRelKey == b.leafRelKey
+agree : LeafSig vs -> LeafSig vs -> Bool
+agree (MkLeafSig n a xs) (MkLeafSig m b ys) = n == m && a == b && go xs ys
+  where
+    go : List (Nat, Term vs) -> List (Nat, Term vs) -> Bool
+    go [] [] = True
+    go ((i,x) :: ps) ((j,y) :: qs) = i == j && sameIndex Transporting x y && go ps qs
+    go _ _ = False
 
 -- Controls when `Data.Fin.Fin`'s bound parameter is treated as layout-relevant.
 -- Bare `Fin n` arguments/results can be widened or narrowed at call boundaries,
@@ -443,7 +580,7 @@ mutual
       collectAll k (a :: as) acc = collect k a acc >>= collectAll k as
 
       collect k raw acc = case stripWrap raw of
-        tm@(App {}) => case unwindApp tm of
+        tm@(App {}) => case getFnArgs tm of
           (Ref _ Func fn, args) => do
             fullN <- toFullNames fn
             defs <- get Ctxt
@@ -466,7 +603,7 @@ mutual
       Just (TCon _ _ _ _ _ (Just dcons) _) => concatMap (maybe [] termKey) <$> traverse constructorType dcons
       Just (PMDef _ _ body) => walkTree body (\leaf, tree => treeKeys leaf tree)
       _ => pure []
-    writtenIn (largest most keys) (mapMaybe (\case GlobalRef g => Just g; _ => Nothing) keys ++ ns) (NameMap.insert n () done)
+    writtenIn (largest most keys) (mapMaybe (\case GlobalRef _ Bound => Nothing; GlobalRef g _ => Just g; _ => Nothing) keys ++ ns) (NameMap.insert n () done)
 
   -- Fewer literals grow as `written` rises, so where both ends show the same verdict every bound
   -- gives it. Only elsewhere is the program read for the literals that it could still match.
@@ -481,22 +618,22 @@ mutual
                     NameMap (List LayoutVisit) -> IntMap ClosedTerm -> ClosedTerm -> List ScanStep -> Core (Maybe (List ScanStep))
   walkExistential seen bMap cTy steps = do
     tyFnBound <- tyFnBoundPositions 0 cTy
-    walk (retBoundPositions 0 cTy) tyFnBound zero [] 0 cTy steps
+    walk (retBoundPositions 0 cTy) tyFnBound [] 0 cTy steps
     where
       -- Keep the original telescope. Only a free erased binder asks about
       -- its entire scope. A stored field asks about its own domain.
-      walk : NatSet -> NatSet -> SizeOf vs -> SubstEnv vs [] -> Nat -> Term vs -> List ScanStep -> Core (Maybe (List ScanStep))
-      walk retBound tyFnBound sz env pos raw acc = do
-        Arrow n sub rig dom sc <- piHead sz env raw | NonPi => pure (Just acc)
+      walk : NatSet -> NatSet -> SubstEnv vs [] -> Nat -> Term vs -> List ScanStep -> Core (Maybe (List ScanStep))
+      walk retBound tyFnBound env pos raw acc = do
+        Arrow sub rig dom sc <- piHead env raw | NonPi => pure (Just acc)
         let False = not (isErased rig) && NatSet.elem pos tyFnBound | True => pure Nothing
         step <- if isErased rig then
                   if NatSet.elem pos retBound then pure Nothing else do
-                    Bind _ _ (Pi {}) body <- normaliseTypeTerm (substs sz env (Core.Name.Scoped.embed raw))
+                    Bind _ _ (Pi {}) body <- normaliseHead (instantiateAll env raw)
                       | _ => throw (InternalError "lost constructor binder during relevance analysis")
                     pure (Just (Asks body))
-                else fieldStep (substs n sub (Core.Name.Scoped.embed dom))
+                else fieldStep (instantiateAll sub dom)
         False <- maybe (pure False) (runStep seen) step | True => pure Nothing
-        walk retBound tyFnBound (suc n) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) (S pos) sc (maybe acc (:: acc) step)
+        walk retBound tyFnBound (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) (S pos) sc (maybe acc (:: acc) step)
 
   scanType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
              {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited Walk} ->
@@ -504,7 +641,7 @@ mutual
   scanType _ _ [] steps = pure (Just steps)
   scanType seen args (cn :: cns) steps = do
     Just cTy <- constructorType cn | Nothing => scanType seen args cns steps
-    Just bMap <- bindersAt pure cTy args | Nothing => scanType seen args cns steps
+    Just bMap <- bindersAt WrittenIndex cTy args | Nothing => scanType seen args cns steps
     Just steps' <- walkExistential seen bMap cTy steps | Nothing => pure Nothing
     scanType seen args cns steps'
 
@@ -514,7 +651,7 @@ mutual
     TDelayed _ _ inner => fieldStep inner
     Erased _ (Dotted inner) => fieldStep inner
     ty => do
-      let (Ref _ (TyCon _) tn, args) = unwindApp ty
+      let (Ref _ (TyCon _) tn, args) = getFnArgs ty
         | (Ref _ Func f, _) => (\def => toMaybe (maybe True (not . givesData . type) def) Unsettled) <$> lookupCtxtExact f (!(get Ctxt)).gamma
         | stuck => pure (toMaybe (case stuck of (Ref _ Bound _, []) => False; (Ref _ (DataCon _ _) _, _) => False; (Ref {}, _) => True; (Meta {}, _) => True; _ => False) Unsettled)
       fullN <- toFullNames tn
@@ -552,7 +689,7 @@ mutual
           pure (found && walk.unsure)
     let path = NameMap.insert fullN (visit :: parents) seen; full = map termKey args
     -- A type function may need an idle index to compute, so a scan serves only its very arguments.
-    let Nothing = lookup full (!(family fullN)).scans >>= \(old, steps) => toMaybe (all id (zipWith same old args)) steps
+    let Nothing = lookup full (!(family fullN)).scans >>= \(old, steps) => toMaybe (all id (zipWith (sameIndex Reopening) old args)) steps
       | Just steps => anyM (runStep path) steps
     Just steps <- scanType path args dcons [] | Nothing => pure True
     note fullN { scans $= insert full (args, reverse steps) }
@@ -581,12 +718,12 @@ mutual
     scanCtorsRel query instArgs cns acc''
     where
       isDataConArg : Term vs -> Bool
-      isDataConArg tm = case fst (unwindApp (stripWrap tm)) of Ref _ (DataCon _ _) _ => True; _ => False
+      isDataConArg tm = case getFn (stripWrap tm) of Ref _ (DataCon _ _) _ => True; _ => False
 
       peelCtorRet : {0 vs : Scope} -> Nat -> Term vs -> (List (Nat, Maybe Nat, List Nat, Bool), List (Nat, Nat))
       peelCtorRet d (Bind _ _ (Pi _ rig _ dom) sc) =
         let (args, rec) = peelCtorRet (S d) sc in
-        case unwindApp dom of
+        case getFnArgs dom of
           (Ref _ (TyCon _) n, xs) =>
             if n == tyName && not (isErased rig)
               then (args, mapMaybe (\(i, x) => case x of Local _ _ k _ => map (i,) (binderPos d k); _ => Nothing)
@@ -594,7 +731,7 @@ mutual
               else (args, rec)
           _ => (args, rec)
       peelCtorRet d tm =
-        let args = snd (unwindApp tm) in
+        let args = getArgs tm in
         (zipWith (\i, a => (i, case a of Local _ _ k _ => binderPos d k; _ => Nothing,
                             mapMaybe (binderPos d) (freeIndicesTerm 0 a), isDataConArg a)) [0 .. length args] args, [])
 
@@ -654,7 +791,7 @@ mutual
                  {auto rb : Ref RelBatch Dependencies} ->
                  FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
   relevantHead mode seen hb idx tm =
-    let (h, args) = unwindApp tm
+    let (h, args) = getFnArgs tm
         nestedMode = upgradeForTyCon mode
     in case h of
       -- A solved return type can still be quoted as a metavariable under
@@ -664,7 +801,7 @@ mutual
       Local _ _ k _ =>
         if k == idx then pure True
         else case lookup k hb of
-          Just instTm => case unwindApp instTm of
+          Just instTm => case getFnArgs instTm of
             (Ref _ (TyCon _) tn, preArgs) => do
               fullT <- toFullNames tn
               checkTyConArgs fullT (replicate (length preArgs) (Erased EmptyFC Placeholder) ++ args)
@@ -692,45 +829,36 @@ mutual
       subArg _  _  (PrimVal pfc c)          = Just (PrimVal pfc c); subArg _ _ (TType tfc u) = Just (TType tfc u)
       subArg as sh (As _ _ _ p)             = subArg as sh p;       subArg as sh (Erased _ (Dotted t)) = subArg as sh t
       subArg _  _  (Erased efc Placeholder) = Just (Erased efc Placeholder); subArg _ _ (Erased efc Impossible) = Just (Erased efc Impossible)
-      subArg as sh (Bind bfc x (Lam lfc rig _ dom) body) =
+      subArg as sh (Bind bfc x (Lam lfc rig p dom) body) =
         if not (NatSet.elem 0 (freeIndicesSet 0 body))
-          then do d' <- subArg as sh dom; b' <- subArg as (S sh) body
-                  pure (Bind bfc x (Lam lfc rig Explicit d') (weaken b'))
+          then do p' <- traverse (subArg as sh) p
+                  d' <- subArg as sh dom; b' <- subArg as (S sh) body
+                  pure (Bind bfc x (Lam lfc rig p' d') (weaken b'))
           else Nothing
       subArg _  _  _                        = Nothing
-
-      substEnvFor : (ps : Scope) -> List (Term vars) -> Maybe (SizeOf ps, SubstEnv ps vars, List (Term vars))
-      substEnvFor [] rest = Just (zero, [], rest)
-      substEnvFor (_ :: ps) (a :: as) = do
-        (sz, sub, extra) <- substEnvFor ps as
-        Just (suc sz, a :: sub, extra)
-      substEnvFor (_ :: _) [] = Nothing
 
       checkAny : FinMode -> List (Term vars) -> Core Bool
       checkAny m = anyM (isRelevantInTypeWith m seen hb idx)
 
       checkAt : FinMode -> (Nat -> Bool) -> List (Term vars) -> Core Bool
-      checkAt m at as = checkAny m (map snd (filter (at . fst) (zip [0 .. length as] as)))
+      checkAt m at = walk 0
+        where
+          walk : Nat -> List (Term vars) -> Core Bool
+          walk _ [] = pure False
+          walk i (a :: rest) = do
+            False <- (if at i then isRelevantInTypeWith m seen hb idx a else pure False) | True => pure True
+            walk (S i) rest
 
-      -- A solved meta is a closed lambda over its lexical environment.
-      -- Instantiate that telescope once, then inspect the actual result.
-      -- The captured arguments alone do not imply type dependence.
-      checkSolution : SizeOf vs -> SubstEnv vs vars -> Term vs -> List (Term vars) -> Core Bool
-      checkSolution sz sub (Bind _ _ (Lam {}) body) (a :: rest) =
-        checkSolution (suc sz) (a :: sub) body rest
-      checkSolution sz sub rhs extra =
-        isRelevantInTypeWith mode seen hb idx
-          (foldl (App EmptyFC) (substs sz sub (Core.Name.Scoped.embed rhs)) extra)
-
+      -- Only the applied solution determines relevance, not its captures.
       checkMeta : Int -> List (Term vars) -> Core Bool
       checkMeta i spine = do
-        defs <- get Ctxt
-        Just gd <- lookupCtxtExact (Resolved i) defs.gamma | Nothing => checkAny mode spine
+        Just gd <- indexDefinition (Resolved i) | Nothing => checkAny mode spine
+        False <- pure (elem gd.fullname seen) | True => checkAny mode spine
         PMDef _ [] body <- pure gd.definition | _ => checkAny mode spine
         walkTree body (\leaf, tree => case tree of
           STerm _ rhs => do
             tm <- leafTerm leaf rhs
-            checkSolution zero [] tm spine
+            isRelevantInTypeWith mode (gd.fullname :: seen) hb idx (applyCaptured EmptyFC [] tm spine)
           _ => checkAny mode spine)
 
       checkTyConArgs : Name -> List (Term vars) -> Core Bool
@@ -743,9 +871,9 @@ mutual
             relPos <- discoverRelPos mode fullN fam !(extractAt hoPos hb as)
             checkAt (upgradeForTyCon mode) (flip NatSet.elem relPos) as
 
-      checkLeafTyCon : List (Term vars) -> Nat -> Nat -> Term vs -> Core (Maybe (LeafSig, Bool))
+      checkLeafTyCon : List (Term vars) -> Nat -> Nat -> Term vs -> Core (Maybe (LeafSig vars, Bool))
       checkLeafTyCon callArgs pmLen depth rhsTm =
-        case unwindApp rhsTm of
+        case getFnArgs rhsTm of
           (Ref _ (TyCon _) tn, rhsArgs) => do
             fullT <- toFullNames tn
             let extra = drop pmLen callArgs
@@ -760,7 +888,7 @@ mutual
                 checkRelPosArgs fullT relPos hoPos rhsArgs extra
           _ => pure Nothing
         where
-          checkPosList : Nat -> NatSet -> NatSet -> List (Term vs) -> Core (Maybe (List (Nat, List KeyNode), Bool))
+          checkPosList : Nat -> NatSet -> NatSet -> List (Term vs) -> Core (Maybe (List (Nat, Term vars), Bool))
           checkPosList _ _ _ [] = pure (Just ([], False))
           checkPosList p relPos keyPos (a :: as) =
             if not (NatSet.elem p keyPos)
@@ -772,9 +900,9 @@ mutual
                        fullSub <- toFullNames subTm
                        r <- if NatSet.elem p relPos then isRelevantInTypeWith (upgradeForTyCon mode) seen hb idx subTm else pure False
                        Just (restKeys, restR) <- checkPosList (S p) relPos keyPos as | Nothing => pure Nothing
-                       pure (Just ((p, termKey fullSub) :: restKeys, r || restR))
+                       pure (Just ((p, fullSub) :: restKeys, r || restR))
 
-          checkRelPosArgs : Name -> NatSet -> NatSet -> List (Term vs) -> List (Term vars) -> Core (Maybe (LeafSig, Bool))
+          checkRelPosArgs : Name -> NatSet -> NatSet -> List (Term vs) -> List (Term vars) -> Core (Maybe (LeafSig vars, Bool))
           checkRelPosArgs fullT relPos hoPos rhsArgs extra = do
             let keyPos = NatSet.union relPos hoPos
             Just (relKeys, r1) <- checkPosList 0 relPos keyPos rhsArgs | Nothing => pure Nothing
@@ -782,7 +910,7 @@ mutual
             pure (Just (MkLeafSig fullT (length rhsArgs) relKeys, r2))
 
       walkCaseLeaves : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> List (Term vars) -> Nat -> Nat ->
-                       CaseTree' t vs -> Core (Maybe (Maybe LeafSig, Bool))
+                       CaseTree' t vs -> Core (Maybe (Maybe (LeafSig vars), Bool))
       walkCaseLeaves leaf callArgs pmLen d (STerm _ rhs) = do
         rhsTm <- leafTerm leaf rhs
         Just (sig, r) <- checkLeafTyCon callArgs pmLen d rhsTm | Nothing => pure Nothing
@@ -791,7 +919,7 @@ mutual
       walkCaseLeaves _ _ _ _ Impossible = pure (Just (Nothing, False))
       walkCaseLeaves leaf callArgs pmLen d (Case _ _ _ alts) = goAlts alts Nothing False
         where
-          goAlts : List (CaseAlt' t vs) -> Maybe LeafSig -> Bool -> Core (Maybe (Maybe LeafSig, Bool))
+          goAlts : List (CaseAlt' t vs) -> Maybe (LeafSig vars) -> Bool -> Core (Maybe (Maybe (LeafSig vars), Bool))
           goAlts [] mSig anyR = pure (Just (mSig, anyR))
           goAlts (alt :: rs) mSig anyR =
             withAltTree d alt (\d', sc => walkCaseLeaves leaf callArgs pmLen d' sc) >>= \case
@@ -799,40 +927,30 @@ mutual
               Just (Nothing, r) => goAlts rs mSig (anyR || r)
               Just (Just sig, r) => case mSig of
                 Nothing => goAlts rs (Just sig) (anyR || r)
-                Just s0 => if s0 == sig then goAlts rs mSig (anyR || r) else pure Nothing
+                Just s0 => if agree s0 sig then goAlts rs mSig (anyR || r) else pure Nothing
 
       checkFuncRel : Name -> List (Term vars) -> Core Bool
       checkFuncRel fullN callArgs = do
-        defs <- get Ctxt
-        case !(lookupCtxtExact fullN defs.gamma) of
-          Just gd => case gd.definition of
-            PMDef _ pmArgs body =>
-              if length callArgs < length pmArgs then checkAny mode callArgs
-              else walkTree body (\leaf, tree => case tree of
+        Just gd <- indexDefinition fullN | Nothing => checkAny mode callArgs
+        let PMDef _ pmArgs body = gd.definition | _ => checkAny mode callArgs
+        let arity = length pmArgs
+        if length callArgs < arity then checkAny mode callArgs
+          else walkTree body (\leaf, tree => case tree of
                 STerm _ rhs => do
                   rhsTm <- leafTerm leaf rhs
-                  let fallbackUsed = checkAny mode (mapMaybe (\i => getAt i callArgs) (freeIndicesTerm 0 rhsTm) ++ drop (length pmArgs) callArgs)
-                  if elem fullN seen
-                    then fallbackUsed
-                    else case substEnvFor pmArgs callArgs of
-                      Just (sz, sub, extra) =>
-                        let rhsScoped : Term pmArgs = replace {p = Term} (appendNilRightNeutral pmArgs) rhsTm
-                        in isRelevantInTypeWith mode (fullN :: seen) hb idx
-                             (foldl (App EmptyFC) (substs sz sub (Core.Name.Scoped.embed rhsScoped)) extra)
-                      Nothing => fallbackUsed
-                _ =>
-                  if elem fullN seen
-                    then checkAny mode callArgs
-                    else do
-                      res <- walkCaseLeaves leaf callArgs (length pmArgs) 0 tree
-                      case res of
-                        Just (Just _, r) => pure r
-                        _ => do
-                          isTy <- returnsType gd.type
-                          relPos <- scanFnTreeRel (fullN :: seen) isTy (length pmArgs) leaf 0 tree NatSet.empty
-                          checkAt mode (\p => p >= length pmArgs || NatSet.elem p relPos) callArgs)
-            _ => checkAny mode callArgs
-          Nothing => checkAny mode callArgs
+                  let Just (sub, extra) = if elem fullN seen then Nothing else substEnvFor pmArgs callArgs
+                    | Nothing => do let used = freeIndicesSet 0 rhsTm
+                                    checkAt mode (\p => p >= arity || NatSet.elem p used) callArgs
+                  let rhsScoped : Term pmArgs = replace {p = Term} (appendNilRightNeutral pmArgs) rhsTm
+                  isRelevantInTypeWith mode (fullN :: seen) hb idx
+                    (apply EmptyFC (instantiateAll sub rhsScoped) extra)
+                _ => if elem fullN seen then checkAny mode callArgs else do
+                  Just (Just _, r) <- walkCaseLeaves leaf callArgs arity 0 tree
+                    | _ => do
+                      isTy <- returnsType gd.type
+                      relPos <- scanFnTreeRel (fullN :: seen) isTy arity leaf 0 tree NatSet.empty
+                      checkAt mode (\p => p >= arity || NatSet.elem p relPos) callArgs
+                  pure r)
 
   scanFnTreeRel : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                   {auto rb : Ref RelBatch Dependencies} ->
@@ -865,6 +983,7 @@ mutual
               FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool -> Core Bool
   checkPair mode seen hb idx t k = if !(isRelevantInTypeWith mode seen hb idx t) then pure True else k
 
+  export
   withAltTree : {0 t : Scoped} -> {0 vs : Scope} -> Nat -> CaseAlt' t vs ->
                 ({0 ws : Scope} -> Nat -> CaseTree' t ws -> r) -> r
   withAltTree d (ConCase _ _ cargs sc) k = k (d + length cargs) sc
@@ -908,8 +1027,7 @@ public export
 fnRelevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                      Name -> Core (Maybe (Nat, NatSet))
 fnRelevantParamPos fullN = cachedNameMap (.fnRelParamMap) (\f, s => { fnRelParamMap $= f } s) fullN $ do
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
+  Just gd <- indexDefinition fullN | Nothing => pure Nothing
   PMDef _ pmArgs body <- pure gd.definition | _ => pure Nothing
   if not !(returnsType gd.type) || isNil pmArgs then pure Nothing else do
     rb <- newRef RelBatch freshBatch
@@ -937,12 +1055,11 @@ mutual
     TDelay _ _ ty a => anyM id [isRelevantInType i ty, readsType i a]
     TForce _ _ a => readsType i a
     As _ _ _ a => readsType i a
-    App {} => case unwindApp tm of
+    App {} => case getFnArgs tm of
       (Ref _ (TyCon _) _, _) => isRelevantInType i tm
       (Ref _ _ fn, args) => do
         name <- toFullNames fn
-        slots <- argSlots name
-        anyM (argument name) (zip [0 .. length args] (zip (slots ++ replicate (length args) Runs) args))
+        arguments name 0 !(argSlots name) args
       (h, args) => anyM (readsType i) (h :: args)
     _ => pure False
     where
@@ -951,10 +1068,15 @@ mutual
       letValue (PLet _ _ val _) = Just val
       letValue _                = Nothing
 
-      argument : Name -> (Nat, ArgSlot, Term vars) -> Core Bool
-      argument _    (_, Runs, a)    = readsType i a
-      argument _    (_, InType, a)  = isRelevantInType i a
-      argument name (j, Omitted, a) = if !(isRelevantInType i a) then readsInBody name j else pure False
+      arguments : Name -> Nat -> List ArgSlot -> List (Term vars) -> Core Bool
+      arguments _ _ _ [] = pure False
+      arguments _ _ [] rest = anyM (readsType i) rest
+      arguments name j (slot :: ss) (a :: as) = do
+        used <- case slot of
+          Runs => readsType i a
+          InType => isRelevantInType i a
+          Omitted => if !(isRelevantInType i a) then readsInBody name j else pure False
+        if used then pure True else arguments name (S j) ss as
 
   -- An argument met again while its own answer is sought adds no reader.
   readsInBody : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> Nat -> Core Bool
@@ -1022,10 +1144,10 @@ mutual
   givesType _ [] = pure False
   givesType ty (arg :: args) = do
     Bind _ _ (Pi _ _ _ dom) sc <- normaliseHead ty | _ => pure True
-    may <- case fst (unwindApp !(normaliseHead dom)) of
+    may <- case getFn !(normaliseHead dom) of
       Ref _ (TyCon _) _ => pure False
       PrimVal _ _ => pure False
-      TType {} => case unwindApp arg of
+      TType {} => case getFnArgs arg of
         (Ref _ (TyCon _) n, xs) => (/= Just False) <$> hasExistentialField !(toFullNames n) xs
         (PrimVal _ _, _) => pure False
         _ => pure True

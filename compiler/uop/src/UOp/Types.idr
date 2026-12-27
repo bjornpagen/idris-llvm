@@ -399,26 +399,6 @@ data CanBitcast : Ty -> Ty -> Type where
   BitcastFinUInt    : CanBitcast (TFin b) (TInt (finBoundWidth b) Unsigned)
   BitcastUIntFin    : CanBitcast (TInt (finBoundWidth b) Unsigned) (TFin b)
 
-||| Whether values of a type carry no runtime heap count (unboxed scalars/atoms).
-public export
-isUnboxedScalar : Ty -> Bool
-isUnboxedScalar TUnit        = True
-isUnboxedScalar TBool        = True
-isUnboxedScalar (TInt _ _)   = True
-isUnboxedScalar TF64         = True
-isUnboxedScalar TF32         = True
-isUnboxedScalar TF16         = True
-isUnboxedScalar TBF16        = True
-isUnboxedScalar TF8E4M3      = True
-isUnboxedScalar TF8E5M2      = True
-isUnboxedScalar (TPacked4 _) = True
-isUnboxedScalar (TVec _ a)   = isUnboxedScalar a
-isUnboxedScalar TChar        = True
-isUnboxedScalar (TFin _)     = True
-isUnboxedScalar (THolePtr _) = True
-isUnboxedScalar TReuseTok    = True
-isUnboxedScalar _            = False
-
 ||| Whether values of a type require Perceus RC ownership tracking (heap-counted
 ||| or linear resource values that cannot be silently dropped or duplicated).
 public export
@@ -438,11 +418,20 @@ isManagedTy TChar        = False
 isManagedTy (TFin _)     = False
 isManagedTy _            = True
 
+||| An unboxed word can still carry a single-use ownership obligation.
+public export
+isUnboxedScalar : Ty -> Bool
+isUnboxedScalar (TVec _ a)   = isUnboxedScalar a
+isUnboxedScalar (THolePtr _) = True
+isUnboxedScalar TReuseTok    = True
+isUnboxedScalar t            = not (isManagedTy t)
+
 public export
 isStrictlyLinearTy : Ty -> Bool
 isStrictlyLinearTy TReuseTok    = True
 isStrictlyLinearTy (THolePtr _) = True
 isStrictlyLinearTy TBuilder     = True
+isStrictlyLinearTy (TVec _ a)   = isStrictlyLinearTy a
 -- Copying an inline product copies each field. Copying a counted address
 -- only retains the owner of its contents.
 isStrictlyLinearTy (TProd ts) = linear ts
@@ -515,10 +504,12 @@ lookupFieldTy env sid cid fidx =
     Nothing => Nothing
     Just fs => listNth fidx fs
 
--- Nothing stops at the first obstruction. Just carries a visited set,
--- the dependency list for promotion, or unit for closed-type admission.
+-- A rewrite may inspect an array's elements. Sharing a call result
+-- would also share the container and therefore needs a stronger law.
 public export
-data Reachability = Undeclared (Nat -> Bool) | LocalOnly | PromisedCell
+data FirstOrderUse = RewriteData | SharedCall
+public export
+data Reachability = Undeclared (Nat -> Bool) | LocalOnly | PromisedCell | FirstOrder FirstOrderUse
 
 public export
 inspectTy : Reachability -> (Nat -> a -> Maybe a) -> Ty -> a -> Maybe a
@@ -527,10 +518,15 @@ inspectFields : Reachability -> (Nat -> a -> Maybe a) -> List Ty -> a -> Maybe a
 
 inspectTy _ visit (TSum sid) acc = visit sid acc
 inspectTy k visit (TProd xs) acc = inspectFields k visit xs acc
+inspectTy (FirstOrder SharedCall) _ (TArray _ _) _ = Nothing
+inspectTy (FirstOrder SharedCall) _ (TLArray _ _) _ = Nothing
 inspectTy k visit (TArray _ t) acc = inspectTy k visit t acc
 inspectTy PromisedCell _ (TLArray _ _) _ = Nothing
 inspectTy k visit (TLArray _ t) acc = inspectTy k visit t acc
 inspectTy k visit (TVec _ t) acc = inspectTy k visit t acc
+inspectTy (FirstOrder _) _ TBig acc = Just acc
+inspectTy (FirstOrder _) _ TStr acc = Just acc
+inspectTy (FirstOrder _) _ t acc = if isManagedTy t || isStrictlyLinearTy t then Nothing else Just acc
 inspectTy k visit (TMemo t) acc = inspectTy k visit t acc
 inspectTy (Undeclared known) visit (TIORef t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) visit (TIOArray t) acc = inspectTy (Undeclared known) visit t acc

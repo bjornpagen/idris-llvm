@@ -3,6 +3,7 @@
 ||| Pre/post-lowering user-module audit and transitive proof-totality check.
 module Front.Lower.Audit
 
+import Core.Case.CaseTree
 import Core.Context
 import Core.Core
 import Core.FC
@@ -14,9 +15,11 @@ import Core.Termination
 import Core.TT
 import Data.List
 import Data.Maybe
+import Data.Nat
 import Data.String
 import Front.Diag
 import Front.Lower.Env
+import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Prims.Types
 import Idris.Syntax.Pragmas
@@ -123,7 +126,7 @@ auditMain mainMod mainName mainDef = do
     then pure (Left (refuse RefProgram mainFc ("ambiguous entry point main: " ++ joinBy ", " (map show uniqMains))
                "hide or rename imported main definitions so only Main.main is visible"))
     else do
-      normMainTy <- normaliseTypeTerm mainDef.type
+      normMainTy <- normaliseHead mainDef.type
       let isIO = case fst (unwindApp normMainTy) of
                    Ref _ (TyCon _) tn => classifyTyConName tn == Just STIO
                    _ => False
@@ -137,47 +140,49 @@ auditAfterLower mainMod mainDef = do
   defs <- get Ctxt
   pure (auditLoadedWith (\fc, _, sp => checkEscapes fc sp) (mainFcOf mainMod mainDef) defs)
 
--- Closing over a runtime local leaves a placeholder. It contributes no
--- references, even when a total helper takes it as the proof argument.
-completeProof : {0 vs : Scope} -> Term vs -> Bool
-completeProof (Meta {}) = False
-completeProof (Erased _ _) = False
-completeProof (Bind _ _ b sc) = all completeProof b && completeProof sc
-completeProof (App _ f a) = completeProof f && completeProof a
-completeProof (As _ _ a t) = completeProof a && completeProof t
-completeProof (TDelayed _ _ t) = completeProof t
-completeProof (TDelay _ _ ty t) = completeProof ty && completeProof t
-completeProof (TForce _ _ t) = completeProof t
-completeProof (Local {}) = True
-completeProof (Ref {}) = True
-completeProof (PrimVal {}) = True
-completeProof (TType {}) = True
+-- The runtime call graph omits defaults, as-patterns and parts of types.
+-- Both admission and locality need the full set. A placeholder in the
+-- supplied proof is different from an omitted annotation in a signature.
+data Source = ProofArgument | Signature
+
+mentions : Source -> Term vs -> Maybe (NameMap ())
+mentions src tm = visit tm (Just empty)
+  where
+    visit : Term xs -> Maybe (NameMap ()) -> Maybe (NameMap ())
+    visit (Ref _ _ n) acc = map (insert n ()) acc
+    visit (Bind _ _ b sc) acc = foldr visit (visit sc acc) b
+    visit (App _ f a) acc = visit f (visit a acc)
+    visit (As _ _ a t) acc = visit a (visit t acc)
+    visit (TDelayed _ _ t) acc = visit t acc
+    visit (TDelay _ _ ty t) acc = visit ty (visit t acc)
+    visit (TForce _ _ t) acc = visit t acc
+    visit (Meta _ n _ ts) acc = case src of
+      ProofArgument => Nothing
+      Signature => foldr visit (map (insert n ()) acc) ts
+    visit (Erased _ what) acc = case src of
+      ProofArgument => Nothing
+      Signature => foldr visit acc what
+    visit (Local {}) acc = acc
+    visit (PrimVal {}) acc = acc
+    visit (TType {}) acc = acc
+
+export
+signatureRefs : GlobalDef -> Maybe (List Name)
+signatureRefs gd = keys <$> mentions Signature gd.type
 
 ||| Trust a complete proof only when its entire reference closure is
 ||| total, covering, strictly positive, and escape-hatch-free.
 export
 isProofTermTrusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> Core Bool
-isProofTermTrusted tm =
-  if not (completeProof tm) then pure False else
-    let refs = getRefs assertion tm in
-    if any id (values refs) then pure False else checkAll (keys refs)
+isProofTermTrusted tm = maybe (pure False) (checkAll . keys) (mentions ProofArgument tm)
   where
-    assertion : Name
-    assertion = NS builtinNS (knownUN Kassert_total)
-
-    markUntrusted : Name -> Core Bool
-    markUntrusted k = update LSt { trustedMap $= insert k False } >> pure False
-
     -- Generated functions can still be unchecked. One that is not found to
     -- end leaves the runtime check in place.
     checked : Name -> GlobalDef -> Core Bool
     checked fullN gd = (\case IsTerminating => True; _ => False) <$> checkTotal gd.location fullN
 
-    -- A name only `stated` in a type must end, or the type can prove anything.
-    -- There a primitive ends.
-    trustedDef : (stated : Bool) -> Name -> GlobalDef -> NameMap Bool -> Core Bool
-    trustedDef stated fullN gd types =
-      if gd.isEscapeHatch || any id (map snd (refersTo gd) ++ values types) then pure False else
+    trustedDef : Source -> Name -> GlobalDef -> Core Bool
+    trustedDef src fullN gd =
       case gd.definition of
         PMDef {} => case (gd.totality.isCovering, gd.refersToM) of
           (IsCovering, Just _) => checked fullN gd
@@ -186,49 +191,120 @@ isProofTermTrusted tm =
         DCon {} => pure (isTrustedTotal gd)
         Builtin BelieveMe => pure False
         Builtin Crash => pure False
-        Builtin _ => pure (stated || isTrustedTotal gd)
+        Builtin _ => pure (case src of Signature => True; ProofArgument => isTrustedTotal gd)
         _ => pure False
 
-    -- What types state waits at the end, so a name in both is met as a proof's.
-    bfs : List (Bool, Name) -> NameMap () -> Core Bool
-    bfs [] _ = pure True
-    bfs ((stated, n) :: ns) seen = do
-      fullN <- toFullNames n; st <- get LSt; defs <- get Ctxt
-      let seen' = insert fullN () seen
-          no = if stated then pure False else markUntrusted fullN
-      case (lookup fullN seen, lookup fullN st.trustedMap) of
-        (Just (), _) => bfs ns seen
-        (_, Just True) => bfs ns seen'
-        (_, known) => if not stated && isJust known then pure False else do
-          Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => no
-          let types = addRefs False assertion (getMetas gd.type) gd.type
-          True <- trustedDef stated fullN gd types | False => no
-          bfs (map ((stated,) . fst) (refersTo gd) ++ ns ++ map (True,) (keys types)) seen'
+    -- A visit breaks cycles locally. Publish it only after every remaining
+    -- body and signature succeeds, including the other exits from that cycle.
+    walk : Source -> List Name -> List Name -> NameMap ProofTrust -> Core Bool
+    walk _ [] [] seen = update LSt { trustedMap := seen } >> pure True
+    walk _ [] later seen = walk Signature later [] seen
+    walk src (n :: ns) later seen = do
+      fullN <- toFullNames n
+      case (src, lookup fullN seen) of
+        (_, Just BodyTrusted) => walk src ns later seen
+        (Signature, Just SignatureTrusted) => walk src ns later seen
+        (ProofArgument, Just BodyRejected) => pure False
+        _ => do
+          Just gd <- lookupCtxtExact fullN (!(get Ctxt)).gamma | Nothing => pure False
+          let deps = refersTo gd
+          False <- pure (gd.isEscapeHatch || any snd deps ||
+                         elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
+            | True => pure False
+          True <- trustedDef src fullN gd | False => pure False
+          let Just types = signatureRefs gd | Nothing => pure False
+          let grade = case src of ProofArgument => BodyTrusted; Signature => SignatureTrusted
+          walk src (map fst deps ++ ns) (types ++ later) (insert fullN grade seen)
 
     checkAll : List Name -> Core Bool
     checkAll = allM $ \r => do
-      fullR <- toFullNames r; st <- get LSt
-      let Nothing = lookup fullR st.trustedMap | Just known => pure known
-      ok <- bfs [(False, fullR)] empty
-      update LSt { trustedMap $= insert fullR ok }; pure ok
+      known <- (.trustedMap) <$> get LSt
+      True <- walk ProofArgument [r] [] known
+        | False => do fullR <- toFullNames r
+                      update LSt { trustedMap $= insert fullR BodyRejected } >> pure False
+      pure True
 
-public export
-data RewriteKind = RwImpl | RwReplace
+-- A builtin must present the same evidence as a local definition. Its
+-- name can force a refusal, never select an operand or the cast direction.
+export total
+requiresPassage : Name -> Bool
+requiresPassage (NS ns (UN (Basic ident))) =
+  ns == builtinNS && (ident.text == "rewrite__impl" || ident.text == "replace")
+requiresPassage _ = False
+
+export total
+isAnyEqTyCon : Name -> Bool
+isAnyEqTyCon n = elem n [NS builtinNS (knownUN KEqual), NS builtinNS (knownUN KHomoEq),
+                         NS builtinNS (knownUN KHeteroEq)]
+
+-- Ordinary identities need no new boundary. Compare in the telescope,
+-- before closing the application could merge two unknown indices.
+total
+candidate : Scope -> ClosedTerm -> Maybe (Nat, Passage)
+candidate args ty = go [] Nothing args ty
+  where
+    go : (bs : Scope) -> Maybe (Var bs, Term bs) -> Scope -> Term bs -> Maybe (Nat, Passage)
+    go bs (Just (v, src)) [] dst = toMaybe (not (sameIndex Transporting src dst))
+      (minus (length bs) (S v.varIdx), Transfer bs v src dst)
+    go bs held (_ :: ps) (Bind _ x (Pi _ q _ dom) sc) =
+      if isErased q then go (x :: bs) (map (\(v,t) => (Var.later v, weaken t)) held) ps sc
+      else case held of
+        Nothing => go (x :: bs) (Just (MkVar First, weaken dom)) ps sc
+        Just _ => Nothing
+    go _ _ _ _ = Nothing
+
+-- Static producer discovery must not look through a checked move.
+export total
+forwardsPayload : Scope -> ClosedTerm -> Term vs -> Bool
+forwardsPayload args ty (Local _ _ i _) = maybe False ((== i) . fst) (candidate args ty)
+forwardsPayload _ _ _ = False
+
+-- A direct variable under a sole, exhaustive erased split still denotes
+-- that argument. Never promote a failed split check to an ordinary call.
+projection : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+             {0 t : Scoped} -> Leaves t -> Passage -> Nat -> Nat -> CaseTree' t vs -> Core (Maybe Passage)
+projection leaf path offset atArg (STerm _ rhs) = do
+  Local _ _ i _ <- leafTerm leaf rhs | _ => pure Nothing
+  pure (toMaybe (i == offset + atArg) path)
+projection leaf path offset atArg (Case i _ ty [ConCase cn tag args sc]) = do
+  False <- pure (i == offset + atArg) | True => pure Nothing
+  Just p <- projection leaf path (offset + length args) atArg sc | Nothing => pure Nothing
+  let bad : Core (Maybe Passage)
+      bad = pure (Just UnverifiedTransfer)
+  Just d <- constructorDecl cn | Nothing => bad
+  Just parent <- pure d.resultFamily | Nothing => bad
+  Ref _ _ tn <- getFn <$> leafTerm leaf ty | _ => bad
+  head <- toFullNames tn
+  True <- pure (parent == head || (parent == NS builtinNS (knownUN KEqual) && isBuiltinEq head)) | False => bad
+  True <- pure (tag == d.ctorTag && length args == d.ctorArity) | False => bad
+  Just (TCon _ _ _ flags _ (Just [only]) _) <- lookupDefExact parent (!(get Ctxt)).gamma | _ => bad
+  True <- pure (not flags.external && !(toFullNames only) == d.fullCtor) | False => bad
+  pure (Just p)
+projection _ _ _ _ _ = pure Nothing
 
 export
-rewriteKind : Name -> Maybe RewriteKind
-rewriteKind (NS ns (UN (Basic ident))) =
-  if ns /= builtinNS then Nothing else case ident.text of
-    "rewrite__impl" => Just RwImpl
-    "replace" => Just RwReplace
-    _ => Nothing
-rewriteKind _ = Nothing
+passage : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+          Name -> GlobalDef -> Core (Maybe Passage)
+passage name gd = cachedNameMap (.passages) (\f, s => { passages $= f } s) name $ do
+  PMDef _ args body <- pure gd.definition | _ => pure Nothing
+  let ordinary : Core (Maybe Passage)
+      ordinary = pure (toMaybe (requiresPassage name) UnverifiedTransfer)
+  Just (i, path) <- pure (candidate args gd.type) | Nothing => ordinary
+  Just p <- walkTree body (\leaf => projection leaf path 0 i) | Nothing => ordinary
+  pure (Just p)
 
-equalityHead : {auto c : Ref Ctxt Defs} -> Name -> Core Bool
-equalityHead tn = do
-  full <- toFullNames tn
-  pure (elem full [NS builtinNS (knownUN KEqual), NS builtinNS (knownUN KHomoEq),
-                   NS builtinNS (knownUN KHeteroEq)])
+export
+checksPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> GlobalDef -> Core Bool
+checksPayload n gd = isJust <$> passage n gd
+
+-- All three terms live in the caller's scope. In particular, a dynamic
+-- limit can refer to a real local instead of a closed placeholder.
+export total
+crossing : Passage -> List (Term vs) -> Maybe (Term vs, Term vs, Term vs)
+crossing (Transfer bs v src dst) args = do
+  (env, []) <- substEnvFor bs (reverse args) | _ => Nothing
+  pure (instantiateAll env src, Core.TT.Subst.Var.index env v, instantiateAll env dst)
+crossing UnverifiedTransfer _ = Nothing
 
 -- Recognize witnesses whose only constructor identifies two indices,
 -- including user-defined equalities. A normal erased parameter transports
@@ -246,7 +322,7 @@ noteTransport gd args env b = go gd.type args
     family : Term vs -> Core Bool
     family dom = do
       Ref _ _ tn <- pure (fst (unwindApp dom)) | _ => pure False
-      if !(equalityHead tn) then pure True else do
+      if isAnyEqTyCon !(toFullNames tn) then pure True else do
         defs <- get Ctxt
         Just (TCon _ _ _ _ _ (Just [only]) _) <- lookupDefExact tn defs.gamma | _ => pure False
         Just ctor <- lookupCtxtExact only defs.gamma | _ => pure False

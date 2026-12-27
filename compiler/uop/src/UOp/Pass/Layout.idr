@@ -1268,47 +1268,25 @@ foldMaxBytes acc [] = acc
 foldMaxBytes (MkMaxAligned b p) (cl :: rest) =
   foldMaxBytes (MkMaxAligned (maxOf b (ctorTotalBytes cl)) (maxOfAligned8 p (ctorTotalAligned8 cl))) rest
 
--- Least fixpoint of zero-word sums: empty sums and single-constructor sums
--- whose fields are all `TUnit` or already zero-word sums need zero storage.
-zeroWordMap : List (Nat, List (List Ty)) -> SM.SortedMap Nat ()
-zeroWordMap sums = go (length sums) SM.empty
-  where
-    step : SM.SortedMap Nat () -> List (Nat, List (List Ty)) -> (SM.SortedMap Nat (), Bool)
-    step acc [] = (acc, False)
-    step acc ((sid, cs) :: rest) =
-      let (acc1, ch1) = case SM.lookup sid acc of
-            Just () => (acc, False)
-            Nothing =>
-              let isZ = case cs of
-                    [] => True
-                    [fs] => all (isZeroWordTy (\s => isJust (SM.lookup s acc))) fs
-                    _ => False
-              in if isZ then (SM.insert sid () acc, True) else (acc, False)
-          (acc2, ch2) = step acc1 rest
-      in (acc2, ch1 || ch2)
+-- Work in declaration slots even when the external names are sparse.
+export
+orderedSumsST : List (Nat, a) -> (a -> List Nat) ->
+                ST s (STVec s (Nat, a), STIdTable Nat s (List Nat), List (List Nat))
+orderedSumsST entries deps = do
+  let n = length entries; slots = ranks fst entries
+  arr <- newSTVec n
+  adj <- newSTIdTable n (the (List Nat) [])
+  forEachST entries (\e => do
+    i <- pushSTVec arr e
+    writeIdTable adj i (mapMaybe (flip lookupKey slots) (deps (snd e))))
+  pure (arr, adj, !(strongComponentsST adj))
 
-    go : Nat -> SM.SortedMap Nat () -> SM.SortedMap Nat ()
-    go Z acc = acc
-    go (S k) acc =
-      let (next, changed) = step acc sums
-      in if changed then go k next else next
-
-mutual
-  sumIdsInTy : Ty -> List Nat -> List Nat
-  sumIdsInTy (TSum sid) acc    = sid :: acc
-  sumIdsInTy (TProd ts) acc    = sumIdsInTyList ts acc
-  sumIdsInTy (TArray _ t) acc  = sumIdsInTy t acc
-  sumIdsInTy (TLArray _ t) acc = sumIdsInTy t acc
-  sumIdsInTy (TIORef t) acc    = sumIdsInTy t acc
-  sumIdsInTy (TIOArray t) acc  = sumIdsInTy t acc
-  sumIdsInTy (TMemo t) acc     = sumIdsInTy t acc
-  sumIdsInTy (THolePtr t) acc  = sumIdsInTy t acc
-  sumIdsInTy (TVec _ t) acc    = sumIdsInTy t acc
-  sumIdsInTy _ acc             = acc
-
-  sumIdsInTyList : List Ty -> List Nat -> List Nat
-  sumIdsInTyList [] acc        = acc
-  sumIdsInTyList (t :: ts) acc = sumIdsInTy t (sumIdsInTyList ts acc)
+-- Pinning crosses containers, unlike a reset on the argument itself.
+-- The declaration walk conses each occurrence in reverse field order.
+export collectSumIds : Ty -> List Nat -> List Nat
+collectSumIds t acc = fromMaybe acc (inspectTy (Undeclared (const True)) (\s, xs => Just (s :: xs)) t acc)
+export collectSumIdsList : List Ty -> List Nat -> List Nat
+collectSumIdsList ts acc = fromMaybe acc (inspectFields (Undeclared (const True)) (\s, xs => Just (s :: xs)) ts acc)
 
 -- Pin sums whose physical representation must remain a heap cell or single-word
 -- slot (CAF globals, foreign/runtime calls, Unique parameters, or pre-existing
@@ -1319,7 +1297,7 @@ collectPinnedInlineSums mod = runST (\s => do
   let pin : Nat -> ST s ()
       pin sid = modifySTRef pinRef (SM.insert sid ())
       pinTy : Ty -> ST s ()
-      pinTy t = forEachST (sumIdsInTy t []) pin
+      pinTy t = forEachST (collectSumIds t []) pin
   forEachST mod.fns (\fg => do
     defs <- definitionTableST fg
     let pinSrcs : List UOpId -> ST s ()
@@ -1482,25 +1460,22 @@ mutual
 -- Cyclic SCCs stay heap-backed (except `SLNullPtrOption` over a guaranteed
 -- non-null heap sum like `SLSingle`/`SLTagged`). Acyclic sums of up to 24B
 -- stay out of the heap when every leaf has a result register.
-classifyAllSumsWithNotes : OptNotesConfig -> UIRModule -> HwTarget -> (Nat -> Bool) ->
+classifyAllSumsWithNotes : OptNotesConfig -> UIRModule -> HwTarget ->
                            (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool, List OptNote)
-classifyAllSumsWithNotes noteCfg mod tgt isZero =
-  let coarse = SM.fromList (map (\(sid, cs) => (sid, classifySumWith isZero cs)) mod.sums)
-  in if hwResultLeaves tgt == 1 then (coarse, map sumHasHeapCell coarse, [])
-     else runST (\s => do
-       let pinned = collectPinnedInlineSums mod
-           n = length mod.sums
-       noteLog <- newOptNoteLog {s} noteCfg
-       ifST (n == 0) (pure (SM.empty, SM.empty, [])) $ do
-         let sidToIdx = buildIdx 0 mod.sums SM.empty
-         arr <- newSTVec {s} n
-         forEachST mod.sums (\e => do _ <- pushSTVec arr e; pure ())
-         adj <- newSTIdTable {s} n (the (List Nat) [])
-         forRangeST 0 n (\i => do
-           Just (_, cs) <- readSTVec arr i | Nothing => pure ()
-           let deps = mapMaybe (\d => SM.lookup d sidToIdx) (concatMap (\fs => sumIdsInTyList fs []) cs)
-           writeIdTable adj i deps)
-         comps <- strongComponentsST adj
+classifyAllSumsWithNotes noteCfg mod tgt = runST (\s => do
+       (arr, adj, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
+       -- A cycle cannot derive zero storage: every member has a field
+       -- leading back into it, directly or under a non-unit container.
+       -- Sink-first order therefore settles each declaration exactly once.
+       let zero : SM.SortedMap Nat SumRepr -> Nat -> Bool
+           zero rs sid = SM.lookup sid rs == Just SLZeroWord
+       coarse <- foldListST (\rs => foldListST (\seen, i => do
+         Just (sid, cs) <- readSTVec arr i | Nothing => pure seen
+         pure (SM.insert sid (classifySumWith (zero seen) cs) seen)) rs) SM.empty comps
+       ifST (hwResultLeaves tgt == 1 || null comps) (pure (coarse, map sumHasHeapCell coarse, [])) $ do
+         let pinned = collectPinnedInlineSums mod
+             isZero = zero coarse
+         noteLog <- newOptNoteLog {s} noteCfg
          chosen <- newSTRef {s} (the (SM.SortedMap Nat (SumRepr, Nat, Bool)) SM.empty)
          let choose : Nat -> (SumRepr, Nat, Bool) -> ST s ()
              choose sid c = modifySTRef chosen (SM.insert sid c)
@@ -1546,10 +1521,6 @@ classifyAllSumsWithNotes noteCfg mod tgt isZero =
          sums <- readSTRef chosen
          pure (map fst sums, map (snd . snd) sums, notes))
   where
-    buildIdx : Nat -> List (Nat, List (List Ty)) -> SM.SortedMap Nat Nat -> SM.SortedMap Nat Nat
-    buildIdx _ [] acc = acc
-    buildIdx k ((s, _) :: rest) acc = buildIdx (S k) rest (SM.insert s k acc)
-
     nonZeroSlots : (Nat -> Bool) -> List Ty -> List (Nat, Ty)
     nonZeroSlots isZ fs = filter (not . isZeroWordTy isZ . snd) (indexFields 0 fs)
 
@@ -1656,12 +1627,11 @@ classifyAllSumsWithNotes noteCfg mod tgt isZero =
 public export
 computeLayoutsWithNotes : OptNotesConfig -> UIRModule -> HwTarget -> (LayoutTable, List OptNote)
 computeLayoutsWithNotes noteCfg mod tgt =
-  let zMap = zeroWordMap mod.sums
-      isZero = \sid => isJust (SM.lookup sid zMap)
-      (reprMap, rcMap, notes) = classifyAllSumsWithNotes noteCfg mod tgt isZero
+  let (reprMap, rcMap, notes) = classifyAllSumsWithNotes noteCfg mod tgt
       reprLookup = \sid => SM.lookup sid reprMap
+      isZero = \sid => reprLookup sid == Just SLZeroWord
       sumList    = map (\(sid, cs) =>
-                          let sr  = fromMaybe SLTagged (SM.lookup sid reprMap)
+                          let sr  = fromMaybe SLTagged (reprLookup sid)
                               rc  = fromMaybe (sumHasHeapCell sr) (SM.lookup sid rcMap)
                               cls = buildCtorsWith isZero reprLookup sr 0 cs
                           in case foldMaxBytes (initMaxAligned sr) cls of

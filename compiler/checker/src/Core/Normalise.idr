@@ -40,13 +40,18 @@ data Glued : Scoped where
   GlueNF         : Defs -> Env Term vars -> NF vars -> Glued vars
   GlueClosure    : Defs -> Env Term vars -> Closure vars -> Glued vars
 
-useVarsClosed : {0 vs : Scope} -> List (Term vs) -> Term vs -> Term vs
-useVarsClosed [] sc = sc
-useVarsClosed (a :: as) (Bind bfc n (Pi loc q _ ty) sc)
-    = Bind bfc n (Let loc q a ty) (useVarsClosed (map weaken as) sc)
-useVarsClosed as (Bind bfc n (Let loc q v ty) sc)
-    = Bind bfc n (Let loc q v ty) (useVarsClosed (map weaken as) sc)
-useVarsClosed _ sc = sc
+||| Each argument crosses the preceding binders once, at its Pi.
+||| A let adds a binder without consuming an argument.
+export
+useVarsClosed : {0 vs : Scope} -> List (Term vs) -> ClosedTerm -> Term vs
+useVarsClosed = go zero
+  where
+    go : {0 bound : Scope} -> SizeOf bound -> List (Term vs) -> Term bound -> Term (bound ++ vs)
+    go sz (a :: as) (Bind fc x (Pi loc q _ ty) sc)
+        = Bind fc x (Let loc q (weakenNs sz a) (embed ty)) (go (suc sz) as sc)
+    go sz args@(_ :: _) (Bind fc x b@(Let {}) sc)
+        = Bind fc x (scopeBinder RenEmbed b) (go (suc sz) args sc)
+    go _ _ tm = embed tm
 
 export
 isFromTerm : Glued vars -> Bool
@@ -58,7 +63,7 @@ export
 getTerm : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Glued vars -> Core (Term vars)
 getTerm (GlueTerm _ tm) = pure tm
 getTerm (GlueTail same shift _ tm) = pure (rewrite sym same in weakenNs shift tm)
-getTerm (GlueClosed _ args tm) = pure (useVarsClosed args (embed tm))
+getTerm (GlueClosed _ args tm) = pure (useVarsClosed args tm)
 getTerm (GlueType loc u) = pure (TType loc u)
 getTerm (GlueErased loc) = pure (Erased loc Placeholder)
 getTerm (GlueNF defs env nf) = quoteType defs env nf

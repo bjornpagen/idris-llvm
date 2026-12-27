@@ -1220,6 +1220,7 @@ indexSupply calls names links f = do
   Just fn <- pure (factAt names f.fnId) | Nothing => pure ()
   let cap = definitionCapacity f
       height = regionCapacity f
+      rootPromise = promisedSum f
   blocks <- fromListNatMap height (map (\r => (r.rgnId,r)) f.regions)
   returns <- computeFnRetRgnsST blocks f.regions height
   sites <- newSTNatMap height
@@ -1427,9 +1428,7 @@ indexSupply calls names links f = do
       whenST (r.kind == RgnFnBody && not (fn.internal)) $
         modifySTRef links.boundaries ((t,k) ::)
       whenST (a.argMode == Borrow) (setBitST links.loans k)
-      whenST (a.argMode == Unique) $ do
-        _ <- pushWorklist links.promised k
-        pure ()
+      whenJustST (rootPromise a) (\_ => ignore (pushWorklist links.promised k))
       -- External entries can rely only on their declared contract.
       let supplied = case r.kind of
             RgnFnBody => a.argMode == Unique || fn.internal

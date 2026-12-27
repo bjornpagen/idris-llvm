@@ -128,8 +128,8 @@ public export
 data PlanRefusal
   = GroupForm | WarpForm | ElementForm | NotContraction | DynamicRow | StaticOperand UOpId
   | MatrixStrides | NonPositiveB | BlockWidth | PitchB Nat Nat | GateOffset | GateAlignment
-  | ChunkBounds | PaddedCoordinates | OutputFormat Ty | VocabTile | CoopPrecision | CoopPitches
-  | DenseF32 | StridedB | AlignK16 | WarpPackedK | WarpPackedN | WarpTransposed
+  | ChunkBounds | PaddedCoordinates | VocabTile | CoopPitches
+  | StridedB | AlignK16 | WarpPackedK | WarpPackedN | WarpTransposed
   | NoBounds | NoColumns | CyclicView | NoRoot | OutputBinding | MixedOutputs
   | BlockedElement | VocabElement | NeedsStraightLine | ReductionDomain | BadAllocation UOpId
   | NegativeTrip UOpId | UnknownAccess UOpId | OutsidePublished UOpId | PartialLanes UOpId
@@ -152,11 +152,8 @@ Show PlanRefusal where
   show GateAlignment = "GateUp blocked offset misaligned"
   show ChunkBounds = "invalid online vocab chunk bounds or output stride"
   show PaddedCoordinates = "Metal MMA padded coordinates exceed uint32"
-  show (OutputFormat ty) = "unsupported Metal MMA output type " ++ show ty
   show VocabTile = "online vocab stage-1 requires 64x64 2x2 FP32 Metal tile"
-  show CoopPrecision = "Metal 4 coop tensor requires dense single FP32 accumulation"
   show CoopPitches = "Metal 4 coop dimensions or pitches exceed int32"
-  show DenseF32 = "NVIDIA MMA requires dense FP32 accumulation and output"
   show StridedB = "matrix engine requires strided RHS"
   show AlignK16 = "tcgen05 requires K divisible by 16"
   show WarpPackedK = "warp MMA requires tight ldA/ldC and K divisible by 8"
@@ -357,8 +354,31 @@ export (.inputFormat)  : CheckedContraction p -> MmaInputFmt
 (.inputFormat) (MkCheckedContraction _ _ _ _ _ _ _ _ _ f _ _) = f
 export (.engine)       : CheckedContraction p -> MatrixEngine p
 (.engine) (MkCheckedContraction _ _ _ _ _ _ _ _ _ _ _ e) = e
-export (.accumulation) : CheckedContraction p -> MmaAccumPolicy
-(.accumulation) (MkCheckedContraction _ v _ _ _ _ _ _ _ _ _ _) = v.accPolicy
+
+export ampereCopyBytes : Nat
+ampereCopyBytes = 16
+
+export rhsPitch : CheckedContraction p -> Nat
+rhsPitch m = case m.rhsStorage of
+  RhsStrided _ pitch => pitch
+  RhsBlockedN width => width
+
+-- Only native two-element accesses strengthen the scalar ABI. A boundary
+-- subgroup still streams A, but reads B and writes its results by column.
+export applePairs : CheckedContraction p -> (Bool, Bool, Bool)
+applePairs m =
+  let s = m.sched
+      interior = m.rows >= natDiv s.tileM s.sgM && m.cols >= natDiv s.tileN s.sgN
+      stream = m.inner >= 8
+      adjacent = case m.rhsStorage of RhsStrided True _ => False; _ => True
+      shifted = case m.kind of CkGateUpGeGlu off => off; _ => 0
+      store = case m.kind of
+        CkDenseSingle => m.valid.numeric.narrowing /= NarrowNone
+        CkGateUpGeGlu _ => True
+        CkOnlineVocabStage1 {} => False
+  in (stream && natMod m.lhsStride 2 == 0,
+      stream && interior && adjacent && natMod (rhsPitch m) 2 == 0 && natMod shifted 2 == 0,
+      interior && store && natMod m.outStride 2 == 0)
 
 -- 4. Launch Mapping, Grid Rules, Scratch Buffers & Indexed Graph
 
@@ -732,8 +752,28 @@ export (.staticAdmitted) : (spec : GpuKernelSpec p) -> StaticAdmitted p spec.sta
 export (.sharedMemBytes) : GpuKernelSpec p -> Nat
 (.sharedMemBytes) (MkGpuKernelSpec _ _ _ _ _ _ _ b _) = b.staticSharedBytes + b.dynamicSharedBytes
 
+-- A slot used for both inputs must meet both accesses. Scalar arguments,
+-- ancillary buffers and the optional return keep their own natural ABI.
+export launchParams : GpuKernelSpec p -> List (KernelParam, Nat)
+launchParams spec =
+  let ps = if (indexKernel spec).hasImplicitOut
+              then spec.params ++ [MkKernelParam "out_result" (TLArray 1 spec.body.retTy) ParamReadWrite Unique]
+              else spec.params
+      align : Nat -> Nat -> Nat
+      align = case spec.launch of
+        MapTiledMma m => case m.engine of
+          AmpereMatrix _ => \i,w => if i == m.desc.lhsSlot || i == m.desc.rhsSlot then ampereCopyBytes else w
+          AppleMatrix =>
+            let (a,b,c) = applePairs m
+            in \i,w => if (a && i == m.desc.lhsSlot) || (b && i == m.desc.rhsSlot) || (c && i == m.desc.outBufSlot)
+                          then 2 * w else w
+          _ => const id
+        _ => const id
+  in zipWith (\i,pr => (pr, align i (naturalAlignment pr))) [0 .. length ps] ps
+
 -- This union is a requirement on the caller. It cannot authorize a
 -- transformation on another fold. Each fold keeps its own law and seed.
+export
 combineRights : FpContract -> FpContract -> FpContract
 combineRights a b =
   MkFpContract (a.allowFma || b.allowFma) (a.allowReassoc || b.allowReassoc)
@@ -1381,35 +1421,24 @@ scheduleMma p ig d vs = do
     AppleMatrix => do
       when (alignUpNat (cast m) sc.tileM > maxGpuUint32 || alignUpNat (cast n) sc.tileN > maxGpuUint32)
            (refuse PaddedCoordinates)
-      when (vs.accPolicy == AccExactF16 && not (kind == CkDenseSingle && fmt == FmtF16 && d.outTy == TF16))
-           (Left (PlanLegalityError (ErrAccumUnsupported TF16)))
-      unless (d.outTy == TF32 || d.outTy == TF16 || d.outTy == TBF16) (refuse (OutputFormat d.outTy))
       case kind of
         CkOnlineVocabStage1 {} =>
-          when (not (vs.accPolicy == AccExactF32 && d.accTy == TF32 && d.outTy == TF32
-                     && n <= 2147483647 && sc.tileM == 64 && sc.tileN == 64
+          when (not (n <= 2147483647 && sc.tileM == 64 && sc.tileN == 64
                      && sc.sgM == 2 && sc.sgN == 2 && sc.threadsX == 128 && sc.threadsY == 1))
                (refuse VocabTile)
         _ => Right ()
     Metal4CoopMatrix => do
-      when (kind /= CkDenseSingle || vs.accPolicy /= AccExactF32) (refuse CoopPrecision)
       RhsStrided _ ldB <- pure rhsStor | _ => refuse StridedB
       when (any (> 2147483647) [m,n,k,ldA,cast ldB,ldC]) (refuse CoopPitches)
-    AmpereMatrix _ => warp kind k n ldA ldC rhsStor
+    AmpereMatrix _ => warp k n ldA ldC rhsStor
     TcGen05Matrix _ => do
       RhsStrided _ _ <- pure rhsStor | _ => refuse StridedB
-      dense kind
       when (mod k 16 /= 0) (refuse AlignK16)
   Right (MapTiledMma (MkCheckedContraction d vs (cast m) (cast n) (cast k)
                         (cast ldA) (cast ldC) kind rhsStor fmt selected engine))
   where
-    dense : CheckedContractionKind -> Either PlanFailure ()
-    dense kind = when (kind /= CkDenseSingle || d.accTy /= TF32 || d.outTy /= TF32) (refuse DenseF32)
-
-    warp : CheckedContractionKind -> Integer -> Integer -> Integer -> Integer ->
-           RhsStorage Nat -> Either PlanFailure ()
-    warp kind k n ldA ldC rhs = do
-      dense kind
+    warp : Integer -> Integer -> Integer -> Integer -> RhsStorage Nat -> Either PlanFailure ()
+    warp k n ldA ldC rhs = do
       when (ldA /= k || ldC /= n || mod k 8 /= 0) (refuse WarpPackedK)
       case rhs of
         RhsStrided False ldB => when (ldB /= cast n || mod n 8 /= 0) (refuse WarpPackedN)
@@ -1534,7 +1563,6 @@ productStorage fg ig vc direct = case direct of
     Right (ProductDomains vc bounds columns)
 
 launchSharedBytes : GpuProfileId -> LaunchMapping p -> Nat
-launchSharedBytes _ (MapTiledMma plan)           = plan.sched.sharedBytes
 launchSharedBytes _ (MapGroupPerRow _ bx _ _ _)  = rowPartialCount bx * 4
 launchSharedBytes _ (MapSingleGroup bx _)        = rowPartialCount bx * 4
 launchSharedBytes p (MapGlobalReduce bx _ wm) =
@@ -1620,21 +1648,17 @@ planGpuKernel p req kernel = do
       checkBacking (traverse_ (\(i, ty, sh) => checkDomain planning (AtSlot i) ty sh) domains)
       fps <- footprints p fg ig root bs written lm (not (isNil domains))
       Right (DirectDomains domains fps)
-  let baseSh   = launchSharedBytes p lm
+  let baseBill = case lm of
+        MapTiledMma c => c.valid.bill
+        _ => MkStaticBill 0 bx by bz hasWarpOp (launchSharedBytes p lm) 0 0 0 1 0 Nothing
       scratchSh = sum (map (\b => alignUpNat (physicalSlots b * deviceStride b.ty) 16) scratch)
-      localB   = sum (map privateBytesPerThread scratch)
-      (stSh, dynShared, tmemCols) = case lm of
-        MapTiledMma c => (scratchSh + c.valid.bill.staticSharedBytes, c.valid.bill.dynamicSharedBytes, c.valid.bill.tmemCols)
-        _ => (baseSh + scratchSh, 0, 0)
-      bufSlots = length ps + (if ig.hasImplicitOut then 1 else 0)
-      bill     = MkStaticBill localB bx by bz (hasWarpOp || isMmaTile lm) stSh dynShared tmemCols 0 1 bufSlots Nothing
+      localB = sum (map privateBytesPerThread scratch)
+      bill = { localBytesPerThread $= (+ localB),
+               staticSharedBytes $= (+ scratchSh),
+               bufferSlots := length ps + (if ig.hasImplicitOut then 1 else 0) } baseBill
   Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
   Right (MkGpuKernelSpec fg ig ps lm rights storage bs bill adm)
   where
-    isMmaTile : LaunchMapping p -> Bool
-    isMmaTile (MapTiledMma _) = True
-    isMmaTile _               = False
-
     reduceAt : List OutputWrites -> LaunchMapping p -> Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
     reduceAt dests lm = maybe (refuse ReductionDomain) (Right . MkPair lm) (cooperativeDomains kernel.graph dests lm)
 
@@ -1707,21 +1731,23 @@ projectGrid {p} lm arg = do
 export
 bindLaunch : {p : GpuProfileId} -> (spec : GpuKernelSpec p) -> (args : List LaunchArg) ->
              Either PlanFailure (BoundLaunch p spec)
-bindLaunch {p} (MkGpuKernelSpec fg ig ps lm nc storage scratch baseBill proofBill) args = do
-  let outP = MkKernelParam "out_result" (TLArray 1 fg.retTy) ParamReadWrite Unique
-  env <- checkBacking (bindArguments (if ig.hasImplicitOut then ps ++ [outP] else ps) args)
-  grid <- projectGrid lm (\sl => case nthList sl args of Just (IntArg _ _ v) => Just v; _ => Nothing)
-  when ig.hasImplicitOut (checkBacking (env.requireBytes (AtSlot (length ps)) (deviceStride fg.retTy)))
-  case storage of
+bindLaunch {p} spec args = do
+  env <- checkBacking (bindAligned (launchParams spec) args)
+  grid <- projectGrid spec.launch (\sl => case nthList sl args of Just (IntArg _ _ v) => Just v; _ => Nothing)
+  when (indexKernel spec).hasImplicitOut (checkBacking (env.requireBytes (AtSlot (length spec.params)) (deviceStride spec.body.retTy)))
+  case domains spec of
     ArrayDomains op => checkBacking (checkStorage env op)
     ProductDomains vc b shape => checkBacking (checkProduct env vc b shape)
     DirectDomains writes fps => do
       checkBacking (traverse_ (\(i, t, s) => checkDomain env (AtSlot i) t s) writes)
       foldlM (checkFootprint env) SM.empty fps $> ()
   let dynGrid = case grid of DispatchEmpty => Nothing; DispatchRun x y z _ _ _ => Just (x, y, z)
-      bill = { grid := dynGrid } baseBill
+      bill = { grid := dynGrid } (spec.staticBill)
   Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
-  Right (MkBoundLaunch (MkGpuKernelSpec fg ig ps lm nc storage scratch baseBill proofBill) args grid bill adm)
+  Right (MkBoundLaunch spec args grid bill adm)
+  where
+    domains : GpuKernelSpec p -> LaunchStorage
+    domains (MkGpuKernelSpec _ _ _ _ _ storage _ _ _) = storage
 
 ||| Sealed launch cleared for device submission ONLY after post-compile facts
 ||| (`ptxas` regs / `MTLComputePipelineState` limits / dynamic opt-in) are `Known`.

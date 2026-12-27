@@ -17,9 +17,9 @@ import Data.SortedSet
 
 %default covering
 
-getRecordType : Env Term vars -> NF vars -> Maybe Name
-getRecordType env (NTCon _ n _ _) = Just n
-getRecordType env _ = Nothing
+getRecordType : NF vars -> Maybe Name
+getRecordType (NTCon _ n _ _) = Just n
+getRecordType _ = Nothing
 
 getNames : {auto c : Ref Ctxt Defs} -> Defs -> ClosedNF -> Core $ SortedSet Name
 getNames defs (NApp _ hd args)
@@ -41,22 +41,16 @@ getNames {} = pure empty
 data Rec : Type where
      Field : Maybe Name -> -- implicit argument name, if any
              Ident -> RawImp -> Rec -- field name on left, value on right
-     Constr : Maybe Name -> -- implicit argument name, if any
-              Name -> List (Ident, Rec) -> Rec
-
-covering
-Show Rec where
-  show (Field mn n ty)
-      = "Field " ++ show mn ++ "; " ++ show n ++ " : " ++ show ty
-  show (Constr mn n args)
-      = "Constr " ++ show mn ++ " " ++ show n ++ " " ++ show args
+     -- Keep each field's type head from opening this constructor. Every
+     -- update through it belongs to the same elaboration of the case.
+     Constr : Maybe Name -> Name -> List (Ident, Maybe Name, Rec) -> Rec
 
 toLHS' : FC -> Rec -> (Maybe Name, RawImp)
 toLHS' loc (Field mn@(Just _) n _)
     = (mn, IAs loc (virtualiseFC loc) UseRight (UN $ Basic n) (Implicit loc True))
 toLHS' loc (Field mn n _) = (mn, IBindVar (virtualiseFC loc) (UN $ Basic n))
 toLHS' loc (Constr mn con args)
-    = let args' = map (toLHS' loc . snd) args in
+    = let args' = map (\(_, _, r) => toLHS' loc r) args in
           (mn, gapply (IVar loc con) args')
 
 toLHS : FC -> Rec -> RawImp
@@ -65,7 +59,7 @@ toLHS fc r = snd (toLHS' fc r)
 toRHS' : FC -> Rec -> (Maybe Name, RawImp)
 toRHS' loc (Field mn _ val) = (mn, val)
 toRHS' loc (Constr mn con args)
-    = let args' = map (toRHS' loc . snd) args in
+    = let args' = map (\(_, _, r) => toRHS' loc r) args in
           (mn, gapply (IVar loc con) args')
 
 toRHS : FC -> Rec -> RawImp
@@ -91,7 +85,7 @@ findFieldsAndTypeArgs defs con
     field : Parameter Scope.empty -> Core ((Ident, Maybe Name, Maybe Name), SortedSet Name)
     field p = do ty <- evalClosure defs (binderType p.binder)
                  let given = toMaybe (isImplicit (piInfo p.binder)) p.name
-                 pure ((!(rootIdent p.name), given, getRecordType Env.empty ty), !(getNames defs ty))
+                 pure ((!(rootIdent p.name), given, getRecordType ty), !(getNames defs ty))
 
 -- A fresh field variable's name is new text, so the session's table makes
 -- it an identifier.
@@ -102,14 +96,6 @@ genFieldName root
     = do ust <- get UST
          put UST ({ nextName $= (+1) } ust)
          intern (root ++ show (nextName ust))
-
-replace : Ident -> Rec ->
-          List (Ident, Rec) -> List (Ident, Rec)
-replace k v [] = []
-replace k v ((k', v') :: vs)
-    = if k == k'
-         then ((k, v) :: vs)
-         else ((k', v') :: replace k v vs)
 
 findPath : {auto c : Ref Ctxt Defs} ->
            {auto u : Ref UST UState} ->
@@ -133,48 +119,45 @@ findPath loc (p :: ps) full (Just tyn) val (Field mn n v)
   where
     mkArgs : List (Ident, Maybe Name, Maybe Name) ->
              SortedSet Name ->
-             Core (List (Ident, Rec))
+             Core (List (Ident, Maybe Name, Rec))
     mkArgs [] _ = pure []
-    mkArgs ((p, imp, _) :: ps) tyArgs
+    mkArgs ((p, imp, ty) :: ps) tyArgs
         = do fldn <- genFieldName p.text
              args' <- mkArgs ps tyArgs
              -- If other types depend on that implicit argument, leave it as _ by default
              let arg = case (flip contains tyArgs) <$> imp of
                   Just True => Implicit loc False
                   _ => IVar (virtualiseFC loc) (UN $ Basic fldn)
-             pure ((p, Field imp fldn arg) :: args')
+             pure ((p, ty, Field imp fldn arg) :: args')
 
 findPath loc (p :: ps) full tyn val (Constr mn con args)
-   = do let Just prec = lookup p args
-                 | Nothing => throw (NotRecordField loc p.text tyn)
-        defs <- get Ctxt
-        Just (fs, _) <- findFieldsAndTypeArgs defs con
-             | Nothing => pure (Constr mn con args)
-        let Just (imp, mfty) = lookup p fs
-                 | Nothing => throw (NotRecordField loc p.text tyn)
-        prec' <- findPath loc ps full mfty val prec
-        pure (Constr mn con (replace p prec' args))
+    = Constr mn con <$> updateField args
+  where
+    updateField : List (Ident, Maybe Name, Rec) -> Core (List (Ident, Maybe Name, Rec))
+    updateField [] = throw (NotRecordField loc p.text tyn)
+    updateField (f@(k, ty, r) :: fs)
+        = if p == k
+             then do r' <- findPath loc ps full ty val r
+                     pure ((p, ty, r') :: fs)
+             else (f ::) <$> updateField fs
 
 getSides : {auto c : Ref Ctxt Defs} ->
            {auto u : Ref UST UState} ->
-           FC -> IFieldUpdate -> Name -> RawImp -> Rec ->
-           Core Rec
-getSides loc (ISetField path val) tyn orig rec
+           FC -> IFieldUpdate -> Name -> Rec -> Core Rec
+getSides loc (ISetField path val) tyn rec
    -- update 'rec' so that 'path' is accessible on the lhs and rhs,
    -- then set the path on the rhs to 'val'
    = findPath loc path path (Just tyn) (const val) rec
-getSides loc (ISetFieldApp path val) tyn orig rec
+getSides loc (ISetFieldApp path val) tyn rec
    = findPath loc path path (Just tyn)
       (\n => apply val [IVar (virtualiseFC loc) (UN $ Basic n)]) rec
 
 getAllSides : {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
-              FC -> List IFieldUpdate -> Name ->
-              RawImp -> Rec ->
-              Core Rec
-getAllSides loc [] tyn orig rec = pure rec
-getAllSides loc (u :: upds) tyn orig rec
-    = getAllSides loc upds tyn orig !(getSides loc u tyn orig rec)
+              FC -> List IFieldUpdate -> Name -> Rec -> Core Rec
+getAllSides loc [] tyn rec = pure rec
+getAllSides loc (u :: upds) tyn rec
+    = getAllSides loc upds tyn !(getSides loc u tyn rec)
 
 checkForDuplicates :
   List IFieldUpdate ->
@@ -201,12 +184,12 @@ updatedRecord : {vars : _} ->
                 FC -> Env Term vars -> (rec : RawImp) -> (grecty : Glued vars) ->
                 Core Name
 updatedRecord fc env rec grecty
-    = case getRecordType env !(getNF grecty) of
+    = case getRecordType !(getNF grecty) of
            Just n => pure n
            Nothing => case rec of
              IVar _ v => case defined v env of
-               Just (MkIsDefined _ p) =>
-                 case getRecordType env !(getNF (gnfLocal p env)) of
+               Just (MkBinderTail same shift b _) =>
+                 case getRecordType !(getNF (GlueTail same shift env (binderType b))) of
                       Just n => pure n
                       Nothing => throw (RecordTypeNeeded fc env)
                Nothing => throw (RecordTypeNeeded fc env)
@@ -227,7 +210,7 @@ recUpdate rigc elabinfo iloc nest env flds rec rectyn
            unless (null dups) $
              throw (DuplicatedRecordUpdatePath iloc $ map (map (.text)) $ sortBy contentOrder $ Prelude.toList dups)
            fldn <- genFieldName "__fld"
-           sides <- getAllSides iloc flds rectyn rec
+           sides <- getAllSides iloc flds rectyn
                                 (Field Nothing fldn (IVar vloc (UN $ Basic fldn)))
            pure $ ICase vloc [] rec (Implicit vloc False) [mkClause sides]
   where

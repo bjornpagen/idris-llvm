@@ -24,7 +24,6 @@ import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
 import Libraries.Data.IntMap
-import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
@@ -33,17 +32,9 @@ import UOp.Types
 
 %default covering
 
-public export
-prepCaptures : NatSet -> LocalEnv vars ->
-               (List (Nat, Nat, UOpId, Ty), List (UOpId, Ty))
-prepCaptures freeSet lenv =
-  let caps = collectCaptureSlotsSet freeSet lenv
-  in (caps, map (\(_, _, u, t) => (u, t)) caps)
-
-public export
-remapCapsEnv : List (Nat, Nat, UOpId, Ty) -> List UOpId -> LocalEnv vars -> LocalEnv vars
-remapCapsEnv caps capParamUids =
-  remapEnvCaps (zipWith (\(origIdx, subIdx, _, t), newU => (origIdx, subIdx, newU, t)) caps capParamUids)
+export
+openCaptures : FnBuilder -> Maybe (LocalEnv vars) -> Core (Either FrontErr (LocalEnv vars))
+openCaptures b = maybe (failE (ErrInternal (builderFnName b) Misfit)) ok
 
 ||| Unwrap `let`/`plet` chains around an elaborator-inserted `Delay` (`ByElaborator`).
 ||| Explicit source `Delay` (`InSource`) keeps outer `let` bindings eager.
@@ -172,12 +163,12 @@ mutual
       buildLam : ClosHandle -> Core (Either FrontErr (UOpId, FnBuilder))
       buildLam h = do
         source <- prepareLambdaBody lenv sc
-        let (caps, captured) = prepCaptures (freeIndicesSet 1 source) lenv
+        let (captured, install) = prepareCaptures (freeIndicesSet 1 source) lenv
         bindL (pure (enterLambda (fcToLoc fc) h captured b0)) $ \(pIds, b1) =>
           let body : LocalVal -> List UOpId -> Core (Either FrontErr (UOpId, FnBuilder))
               body arg ids =
-                let inner = LCons {x} arg (remapCapsEnv caps ids lenv) in
-                bindL (cb.cbLowerTail fc inner source (TargetReturn h.retTy) b1) $ \term =>
+                bindL (openCaptures b1 (install ids)) $ \inner =>
+                bindL (cb.cbLowerTail fc (LCons {x} arg inner) source (TargetReturn h.retTy) b1) $ \term =>
                   pure (finishBody (fcToLoc fc) term)
           in case (isErased rig, h.closBinder, pIds) of
             (True, ErasedBinder, ids) => body VErased ids
@@ -191,10 +182,10 @@ mutual
     let resTyAct = case expTy of TMemo inner => ok inner; _ => lowerTypeTerm fc (substStaticEnv lenv tyTm) in
     bindL resTyAct $ \resTy => do
       source <- prepareStatic lenv argTm
-      let (caps, captured) = prepCaptures (freeIndicesSet 0 source) lenv
+      let (captured, install) = prepareCaptures (freeIndicesSet 0 source) lenv
       bindL (pure (enterMemo (fcToLoc fc) resTy captured b0)) $ \(capParamUids, b1) =>
-        let innerEnv = remapCapsEnv caps capParamUids lenv
-        in bindL (cb.cbLowerTail fc innerEnv source (TargetReturn resTy) b1) $ \term =>
+        bindL (openCaptures b1 (install capParamUids)) $ \innerEnv =>
+        bindL (cb.cbLowerTail fc innerEnv source (TargetReturn resTy) b1) $ \term =>
            bindL (pure (finishBody (fcToLoc fc) term)) $ \(mUid, b4) =>
              coerceUnionVal fc mUid (TMemo resTy) expTy b4
 

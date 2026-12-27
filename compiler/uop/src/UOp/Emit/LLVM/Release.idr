@@ -42,36 +42,35 @@ sumReleaseChildName sid = "__idris_release_children_sum_" ++ show sid
 
 -- These are precisely the heap sum boundaries crossed by a full drop.
 -- Containers, products, and inline unboxed sums are traversed inline;
--- only heap-backed sums start their own release step.
+-- only heap-backed sums start their own release step. Equal alternatives
+-- share a payload, whereas product fields are separate owners.
 mutual
-  releaseTargetsFuel : Nat -> LayoutTable -> Ty -> List Nat
-  releaseTargetsFuel k lays (TSum sid) = case findSum sid lays of
-    Just si => case si.repr of
-      SLZeroWord                   => []
-      SLPureEnum _                 => []
-      SLScalarNiche _ _ _ _ _ _    => []
-      SLScalarEither _ _ _ _ _ _ _ => []
-      SLBitPacked _ _ _            => []
-      SLNullPtrOption _ _ _ pty    => case k of Z => []; S k' => releaseTargetsFuel k' lays pty
-      SLInlineProd slots _         => case k of Z => []; S k' => fields k' lays (map snd slots)
-      SLInlineOption _ _ slots _   => case k of Z => []; S k' => fields k' lays (map snd slots)
-      SLInlineEither t0 _ t1 _ _   => case k of Z => []; S k' => releaseTargetsFuel k' lays t0 ++ releaseTargetsFuel k' lays t1
-      _                            => [sid]
-    Nothing => [sid]
-  releaseTargetsFuel k lays (TIORef t)    = releaseTargetsFuel k lays t
-  releaseTargetsFuel k lays (TIOArray t)  = releaseTargetsFuel k lays t
-  releaseTargetsFuel k lays (TArray _ t)  = releaseTargetsFuel k lays t
-  releaseTargetsFuel k lays (TLArray _ t) = releaseTargetsFuel k lays t
-  releaseTargetsFuel k lays (TProd ts)    = fields k lays ts
-  releaseTargetsFuel _ _    _             = []
+  releaseTargetsFuel : Nat -> LayoutTable -> Ty -> List Nat -> List Nat
+  releaseTargetsFuel k lays (TSum sid) rest = case findSum sid lays of
+    Nothing => sid :: rest
+    Just si => if not si.needsRC then rest else case k of
+      Z => if sumHasHeapCell si.repr then sid :: rest else rest
+      S j => case si.repr of
+        SLNullPtrOption _ _ _ ty   => releaseTargetsFuel j lays ty rest
+        SLInlineProd slots _       => fields j lays (map snd slots) rest
+        SLInlineOption _ _ slots _ => fields j lays (map snd slots) rest
+        SLInlineEither a _ b _ _ =>
+          releaseTargetsFuel j lays a (if a == b then rest else releaseTargetsFuel j lays b rest)
+        _ => sid :: rest
+  releaseTargetsFuel k lays (TIORef t) rest    = releaseTargetsFuel k lays t rest
+  releaseTargetsFuel k lays (TIOArray t) rest  = releaseTargetsFuel k lays t rest
+  releaseTargetsFuel k lays (TArray _ t) rest  = releaseTargetsFuel k lays t rest
+  releaseTargetsFuel k lays (TLArray _ t) rest = releaseTargetsFuel k lays t rest
+  releaseTargetsFuel k lays (TProd ts) rest    = fields k lays ts rest
+  releaseTargetsFuel _ _ _ rest = rest
 
-  fields : Nat -> LayoutTable -> List Ty -> List Nat
-  fields _ _ [] = []
-  fields k lays (t :: ts) = releaseTargetsFuel k lays t ++ fields k lays ts
+  fields : Nat -> LayoutTable -> List Ty -> List Nat -> List Nat
+  fields _ _ [] rest = rest
+  fields k lays (t :: ts) rest = releaseTargetsFuel k lays t (fields k lays ts rest)
 
 public export
 releaseTargets : LayoutTable -> Ty -> List Nat
-releaseTargets lays = releaseTargetsFuel (S (sumCount lays)) lays
+releaseTargets lays ty = releaseTargetsFuel (S (sumCount lays)) lays ty []
 
 public export
 sccPopName : String

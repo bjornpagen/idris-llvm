@@ -32,6 +32,8 @@ mentions own (Ref _ nt _) = picked nt
 mentions own (Meta _ _ _ args) = any (mentions {picked} own) args
 mentions own (Bind _ _ b sc) = any (mentions {picked} own) b || mentions {picked} (S own) sc
 mentions own (App _ f a) = mentions {picked} own f || mentions {picked} own a
+mentions own (As _ _ _ tm) = mentions {picked} own tm
+mentions own (Erased _ (Dotted tm)) = mentions {picked} own tm
 mentions own (TDelayed _ _ ty) = mentions {picked} own ty
 mentions own (TDelay _ _ ty tm) = mentions {picked} own ty || mentions {picked} own tm
 mentions own (TForce _ _ tm) = mentions {picked} own tm
@@ -86,24 +88,22 @@ data SizeMemo : Type where
 -- solution, or into an application's argument, by its position.
 data Step = Undotted | AsPattern | AsTerm | Solution | Argument Nat
 
+stepOrder : Step -> Step -> Ordering
+stepOrder (Argument i) (Argument j) = compare i j
+stepOrder x y = compare (kind x) (kind y)
+  where
+    kind : Step -> Nat
+    kind Undotted = 0
+    kind AsPattern = 1
+    kind AsTerm = 2
+    kind Solution = 3
+    kind (Argument _) = 4
+
 Eq Step where
-  Undotted == Undotted = True
-  AsPattern == AsPattern = True
-  AsTerm == AsTerm = True
-  Solution == Solution = True
-  Argument i == Argument j = i == j
-  _ == _ = False
+  x == y = stepOrder x y == EQ
 
 Ord Step where
-  compare (Argument i) (Argument j) = compare i j
-  compare x y = compare (kind x) (kind y)
-    where
-      kind : Step -> Nat
-      kind Undotted = 0
-      kind AsPattern = 1
-      kind AsTerm = 2
-      kind Solution = 3
-      kind (Argument _) = 4
+  compare = stepOrder
 
 data Guardedness = Toplevel | Unguarded | Guarded | InDelay
 
@@ -138,62 +138,6 @@ Ord Guardedness where
 -- used at, however often it is used (`findSC`).
 data LetsRead : Type where
 
--- Each kind of node that holds terms is compared by a function of its own,
--- so that every recursive call is on a part of its arguments.
-mutual
-  total
-  sizeEqPi : {auto 0 cv : CompatibleVars rhsVars lhsVars} ->
-             PiInfo (Term rhsVars) -> PiInfo (Term lhsVars) -> Bool
-  sizeEqPi Implicit Implicit = True
-  sizeEqPi Explicit Explicit = True
-  sizeEqPi AutoImplicit AutoImplicit = True
-  sizeEqPi (DefImplicit t) (DefImplicit t') = sizeEq t t'
-  sizeEqPi _ _ = False
-
-  total
-  sizeEqBinder : {auto 0 cv : CompatibleVars rhsVars lhsVars} ->
-                 Binder (Term rhsVars) -> Binder (Term lhsVars) -> Bool
-  sizeEqBinder (Lam _ c p ty) (Lam _ c' p' ty')
-      = c == c' && sizeEqPi p p' && sizeEq ty ty'
-  sizeEqBinder (Let _ c v ty) (Let _ c' v' ty')
-      = c == c' && sizeEq v v' && sizeEq ty ty'
-  sizeEqBinder (Pi _ c p ty) (Pi _ c' p' ty')
-      = c == c' && sizeEqPi p p' && sizeEq ty ty'
-  sizeEqBinder (PVar _ c p ty) (PVar _ c' p' ty')
-      = c == c' && sizeEqPi p p' && sizeEq ty ty'
-  sizeEqBinder (PLet _ c v ty) (PLet _ c' v' ty')
-      = c == c' && sizeEq v v' && sizeEq ty ty'
-  sizeEqBinder (PVTy _ c ty) (PVTy _ c' ty') = c == c' && sizeEq ty ty'
-  sizeEqBinder _ _ = False
-
-  total
-  sizeEqTerms : {auto 0 cv : CompatibleVars rhsVars lhsVars} ->
-                List (Term rhsVars) -> List (Term lhsVars) -> Bool
-  sizeEqTerms (t :: ts) (u :: us) = sizeEq t u && sizeEqTerms ts us
-  sizeEqTerms [] [] = True
-  sizeEqTerms _ _ = False
-
-  total
-  sizeEq : {auto 0 cv : CompatibleVars rhsVars lhsVars} ->
-           Term rhsVars -> -- RHS
-           Term lhsVars -> -- LHS: may contain dot-patterns, try both sides of as patterns
-           Bool
-  sizeEq (Local _ _ idx _) (Local _ _ idx' _) = idx == idx'
-  sizeEq (Ref _ _ n) (Ref _ _ n') = n == n'
-  sizeEq (Meta _ _ i args) (Meta _ _ i' args') = i == i' && sizeEqTerms args args'
-  sizeEq (Bind _ _ b sc) (Bind _ _ b' sc') = sizeEqBinder b b' && sizeEq sc sc'
-  sizeEq (App _ f a) (App _ f' a') = sizeEq f f' && sizeEq a a'
-  sizeEq (As _ _ a p) p' = sizeEq p p'
-  sizeEq p (As _ _ a p') = sizeEq p a || sizeEq p p'
-  sizeEq (TDelayed _ _ t) (TDelayed _ _ t') = sizeEq t t'
-  sizeEq (TDelay _ _ t x) (TDelay _ _ t' x') = sizeEq t t' && sizeEq x x'
-  sizeEq (TForce _ _ t) (TForce _ _ t') = sizeEq t t'
-  sizeEq (PrimVal _ c) (PrimVal _ c') = c == c'
-  -- traverse dotted LHS terms
-  sizeEq t (Erased _ (Dotted t')) = eqTerm t t' -- t' is no longer a pattern
-  sizeEq (TType {}) (TType {}) = True
-  sizeEq _ _ = False
-
 -- Remove every Delay and Force of a Lazy type, so that each one left guards
 -- a coinductive call. The type itself stays, since a function may match on
 -- it: `foo (Lazy T) (Delay x)` and `foo T x` need not be equal.
@@ -214,70 +158,114 @@ delazy defs (As fc s a p) = As fc s (delazy defs a) (delazy defs p)
 delazy defs (Erased fc (Dotted t)) = Erased fc (Dotted (delazy defs t))
 delazy defs tm = tm
 
--- A term as deep as `depth`, measured as `unfoldLets` measures, each part
--- below it erased: as much of it as a comparison with a pattern reads.
-truncated : Nat -> Term vars -> Term vars
-truncated Z tm = Erased (getLoc tm) Placeholder
-truncated depth@(S k) (App fc f a) = App fc (truncated depth f) (truncated k a)
-truncated depth (As fc s a p) = As fc s (truncated depth a) (truncated depth p)
-truncated depth (Meta fc n i args) = Meta fc n i (map (truncated depth) args)
-truncated (S k) (Bind fc x b sc) = Bind fc x (map (truncated k) b) (truncated k sc)
-truncated (S k) (TDelayed fc r t) = TDelayed fc r (truncated k t)
-truncated (S k) (TDelay fc r ty t) = TDelay fc r (truncated k ty) (truncated k t)
-truncated (S k) (TForce fc r t) = TForce fc r (truncated k t)
-truncated _ tm = tm
+-- The `let`s of the normal form the graph is read off, which shares each
+-- `let`'s value: it reads it back once, at the `let`, and refers to it by the
+-- variable. `inner` counts the normal form's own binders in scope: a `let` of
+-- the clause's environment, past them, stays the variable the normal form
+-- leaves it.
+record Lets (vars : Scope) where
+  constructor MkLets
+  env : Env Term vars
+  inner : Nat
 
--- The normal form the graph is read off shares each `let`'s value, which
--- it reads back once, at the `let`, and refers to by the variable; the
--- term with every such value put in, which a comparison with a pattern
--- reads, is unfolded from it only as deep as the comparison reads: `depth`
--- deep, a function and the head of its application at one depth, each
--- argument one deeper. `inner` counts the normal form's own binders in
--- scope: a `let` of the clause's environment, past them, stays the
--- variable the normal form leaves it.
-unfoldLets : {vars : _} -> Env Term vars -> (inner : Nat) -> Nat -> Term vars -> Term vars
-unfoldLets env inner Z tm = tm
-unfoldLets env inner depth tm@(Local _ _ idx p)
-    = if idx >= inner then tm else
-        case letValueAt p env of
-             Just val => unfoldLets env inner depth val
-             Nothing => tm
-unfoldLets env inner depth@(S k) (App fc f a)
-    = App fc (unfoldLets env inner depth f) (unfoldLets env inner k a)
-unfoldLets env inner depth (As fc s a p)
-    = As fc s (unfoldLets env inner depth a) (unfoldLets env inner depth p)
--- A metavariable's solution may put its arguments at any depth.
-unfoldLets env inner depth (Meta fc n i args)
-    = Meta fc n i (map (unfoldLets env inner depth) args)
--- A `let` inside the term: its scope with the value put in, each as deep
--- as it is read.
-unfoldLets env inner depth (Bind fc x (Let _ _ v _) sc)
-    = unfoldLets env inner depth (subst (truncated depth v) (truncated depth sc))
-unfoldLets env inner (S k) (Bind fc x b sc)
-    = Bind fc x (map (unfoldLets env inner k) b) (unfoldLets (b :: env) (S inner) k sc)
-unfoldLets env inner (S k) (TDelayed fc r t) = TDelayed fc r (unfoldLets env inner k t)
-unfoldLets env inner (S k) (TDelay fc r ty t)
-    = TDelay fc r (unfoldLets env inner k ty) (unfoldLets env inner k t)
-unfoldLets env inner (S k) (TForce fc r t) = TForce fc r (unfoldLets env inner k t)
-unfoldLets env inner _ tm = tm
+-- A term with the values of the `let`s put in at its head: where a part is
+-- read, not wherever a variable is named, as a case block names all in scope.
+-- A `let` inside the term is moved into the head's arguments, not through them.
+shown : Lets vars -> Term vars -> Term vars
+shown lets tm = fromMaybe tm (changed tm)
+  where
+    changed : Term vars -> Maybe (Term vars)
+    changed (Local _ _ idx p) =
+      if idx >= lets.inner then Nothing else do
+        val <- letValueAt p lets.env
+        Just (shown lets val)
+    changed (App fc f a) = case changed f of
+      Nothing => Nothing
+      Just g => Just (App fc g a)
+    changed (Bind fc x b@(Let _ _ v _) sc) =
+      Just (within (shown (MkLets (b :: lets.env) (S lets.inner)) sc))
+      where
+        within : Term (x :: vars) -> Term vars
+        within (App afc f a) = App afc (within f) (Bind fc x b a)
+        within (Meta mfc n i args) = Meta mfc n i (map (Bind fc x b) args)
+        within (As afc s n t) = As afc s (subst v n) (Bind fc x b t)
+        within (Erased efc (Dotted t)) = Erased efc (Dotted (Bind fc x b t))
+        within (TDelayed dfc r t) = TDelayed dfc r (Bind fc x b t)
+        within (TDelay dfc r ty t) = TDelay dfc r (Bind fc x b ty) (Bind fc x b t)
+        within (TForce dfc r t) = TForce dfc r (Bind fc x b t)
+        within t = subst v t
+    changed _ = Nothing
 
--- How deep a pattern is, measured as `unfoldLets` measures.
-patternDepth : Term vars -> Nat
-patternDepth (App _ f a) = max (patternDepth f) (S (patternDepth a))
-patternDepth (As _ _ a p) = max (patternDepth a) (patternDepth p)
-patternDepth (Erased _ (Dotted t)) = patternDepth t
-patternDepth (Meta _ _ _ args) = S (foldr (max . patternDepth) Z args)
-patternDepth (Bind _ _ b sc)
-    = S (max (patternDepth (binderType b)) (patternDepth sc))
-patternDepth (TDelayed _ _ t) = S (patternDepth t)
-patternDepth (TDelay _ _ ty t) = S (max (patternDepth ty) (patternDepth t))
-patternDepth (TForce _ _ t) = S (patternDepth t)
-patternDepth _ = Z
+-- A shown term with its number too, if it is a closed natural's literal. Only
+-- one argument is looked into: a chain of calls is read a call at a time.
+numbered : Lets vars -> Term vars -> Term vars
+numbered lets (App fc f@(Ref _ Func _) a) = App fc f (shown lets a)
+numbered lets tm = tm
 
--- The depth to which a term compared with the patterns is read: below the
--- deepest, where a comparison finds the term deeper than the pattern.
-comparedDepth : List (Term vars) -> Nat
-comparedDepth pats = S (S (foldr (max . patternDepth) Z pats))
+-- A dot's contents and the arguments of a case block are terms. Only a
+-- pattern licenses taking either side of an alias as evidence of a match.
+data Reading = ByPattern | ByTerm
+0 HeadReader : Type
+HeadReader = {0 vs : Scope} -> Reading -> Lets vs -> Term vs -> Term vs
+
+-- An application is already exposed. Reading its spine again at each
+-- comparison would turn a single walk down the function into a quadratic one.
+expose : HeadReader
+expose _ _ t@(App {}) = t
+expose ByTerm lets t = shown lets t
+expose ByPattern lets t = case shown lets t of
+  As _ _ _ p => expose ByPattern lets p
+  u => u
+
+-- Recurse on the pattern, reading just the corresponding RHS node. Each
+-- binder field supplies its own demand, even when its type is a single name.
+mutual
+  total
+  sizeEqPi : {auto 0 cv : CompatibleVars vs ws} -> HeadReader -> Reading -> Lets vs ->
+             PiInfo (Term vs) -> PiInfo (Term ws) -> Bool
+  sizeEqPi r m l (DefImplicit t) (DefImplicit u) = sizeEq r m l t u
+  sizeEqPi _ _ _ p q = eqPiInfoBy (\_, _ => False) p q
+
+  total
+  sizeEqBinder : {auto 0 cv : CompatibleVars vs ws} -> HeadReader -> Reading -> Lets vs ->
+                 Binder (Term vs) -> Binder (Term ws) -> Bool
+  sizeEqBinder r m l (Lam _ c p t) (Lam _ d q u) = c == d && sizeEqPi r m l p q && sizeEq r m l t u
+  sizeEqBinder r m l (Pi _ c p t) (Pi _ d q u) = c == d && sizeEqPi r m l p q && sizeEq r m l t u
+  sizeEqBinder r m l (PVar _ c p t) (PVar _ d q u) = c == d && sizeEqPi r m l p q && sizeEq r m l t u
+  sizeEqBinder r m l (Let _ c a t) (Let _ d b u) = c == d && sizeEq r m l a b && sizeEq r m l t u
+  sizeEqBinder r m l (PLet _ c a t) (PLet _ d b u) = c == d && sizeEq r m l a b && sizeEq r m l t u
+  sizeEqBinder r m l (PVTy _ c t) (PVTy _ d u) = c == d && sizeEq r m l t u
+  sizeEqBinder _ _ _ _ _ = False
+
+  total
+  sizeEqTerms : {auto 0 cv : CompatibleVars vs ws} -> HeadReader -> Reading -> Lets vs ->
+                List (Term vs) -> List (Term ws) -> Bool
+  sizeEqTerms r m l (t :: ts) (u :: us) = sizeEq r m l t u && sizeEqTerms r m l ts us
+  sizeEqTerms _ _ _ [] [] = True
+  sizeEqTerms _ _ _ _ _ = False
+
+  total
+  sizeEq : {auto 0 cv : CompatibleVars vs ws} -> HeadReader -> Reading -> Lets vs ->
+           Term vs -> Term ws -> Bool
+  sizeEq r m l t u = sameHead r m l (r m l t) u
+
+  total
+  sameHead : {auto 0 cv : CompatibleVars vs ws} -> HeadReader -> Reading -> Lets vs ->
+             Term vs -> Term ws -> Bool
+  sameHead r ByPattern l t (As _ _ a p) = sizeEq r ByPattern l t a || sizeEq r ByPattern l t p
+  sameHead r ByPattern l t (Erased _ (Dotted u)) = sizeEq r ByTerm l t u
+  sameHead _ ByPattern _ _ (Erased {}) = False
+  sameHead r ByTerm l (As _ _ a t) (As _ _ b u) = sizeEq r ByTerm l a b && sizeEq r ByTerm l t u
+  sameHead r ByTerm l (Erased _ (Dotted t)) (Erased _ (Dotted u)) = sizeEq r ByTerm l t u
+  sameHead r m l (Meta _ _ i ts) (Meta _ _ j us) = i == j && sizeEqTerms r m l ts us
+  sameHead r m l (Bind _ _ b t) (Bind _ _ c u)
+      = sizeEqBinder r m l b c && sizeEq r m (MkLets (b :: l.env) (S l.inner)) t u
+  sameHead r m l (App _ f a) (App _ g b) = sizeEq r m l f g && sizeEq r m l a b
+  sameHead r m l (TDelayed _ d t) (TDelayed _ e u) = d == e && sizeEq r m l t u
+  sameHead r m l (TDelay _ d a t) (TDelay _ e b u)
+      = d.reason == e.reason && sizeEq r m l a b && sizeEq r m l t u
+  sameHead r m l (TForce _ _ t) (TForce _ _ u) = sizeEq r m l t u
+  sameHead _ _ _ t u = eqTerm t u
 
 -- The reads of the values of the `let`s bound below `level`, counted among
 -- the normal form's binders: those at it or above were bound by binders
@@ -358,6 +346,8 @@ mutual
       under : Bool -> Nat -> Bool
       under new Z = new
       under _ (S j) = mine j
+  inTerm defs mine over (As _ _ _ tm) = inTerm defs mine over tm
+  inTerm defs mine over (Erased _ (Dotted tm)) = inTerm defs mine over tm
   inTerm defs mine over (TDelay _ _ _ tm) = inTerm defs mine (S <$> over) tm
   inTerm defs mine over (TDelayed _ r ty) = inTerm defs mine (if r == LInf then S <$> over else over) ty
   inTerm defs mine over (TForce _ _ tm)
@@ -367,15 +357,20 @@ mutual
   inTerm {vs} defs mine over tm@(App {})
       = do let (fn, args) = getFnArgs tm
            True <- inTerm defs mine over fn | False => pure False
-           allM (inArg fn) (zip [0 .. length args] args)
+           inArgs fn 0 args
     where
-      inArg : Term vs -> (Nat, Term vs) -> Core Bool
-      inArg fn (i, arg)
-          = do False <- inTerm defs mine Nothing arg | True => pure True
+      inArgs : Term vs -> Nat -> List (Term vs) -> Core Bool
+      inArgs _ _ [] = pure True
+      inArgs fn i (arg :: rest)
+          = do False <- inTerm defs mine Nothing arg | True => inArgs fn (S i) rest
                let (Ref _ _ n, True) = (fn, isJust over) | _ => pure False
                True <- asksNoMore defs n i | False => pure False
-               inTerm defs mine over arg
+               True <- inTerm defs mine over arg | False => pure False
+               inArgs fn (S i) rest
   inTerm _ _ _ _ = pure True
+
+CaseInput : Type
+CaseInput = (vs : Scope ** (Env Term vs, List (Term vs), Term vs))
 
 mutual
   -- The calls the RHS makes, after `found`, in the order the walk meets
@@ -418,6 +413,10 @@ mutual
                  update LetsRead ((if waits then id else SortedSet.insert (inner, g)) . below inner)
                  pure met
       atBinder b = foldlC (\acc, ty => findSC defs env inner Unguarded pats ty acc) found b
+  -- The totality normal form retains aliases and dots. As in reference
+  -- collection the value, not its alias, carries the occurrence.
+  findSC defs env inner g pats (As _ _ _ tm) found = findSC defs env inner g pats tm found
+  findSC defs env inner g pats (Erased _ (Dotted tm)) found = findSC defs env inner g pats tm found
   -- If we're Guarded and find a Delay, continue with the argument as InDelay
   findSC defs env inner g pats (TDelay _ _ _ tm) found
       = findSC defs env inner (if g == Guarded then InDelay else g) pats tm found
@@ -452,6 +451,16 @@ mutual
         inArgs : Guardedness -> List (Term vars) -> SnocList SCCall -> Core (SnocList SCCall)
         inArgs h args found = foldlC (\acc, arg => findSC defs env inner h pats arg acc) found args
 
+  -- Whether a term is a pattern's.
+  equal : {auto lets : Lets vars} -> Term vars -> Term vars -> Bool
+  equal s t = sizeEq expose ByPattern lets s t
+
+  -- `writtenCount` of a term whose successors may be `let`s' values.
+  counted : {auto lets : Lets vars} -> NaturalMaker -> Term vars -> Maybe Integer
+  counted m s = case shown lets s of
+    App _ (Ref _ (DataCon _ _) n) a => if n == m.succ then (+ 1) <$> counted m a else Nothing
+    t => writtenCount m (numbered lets t)
+
   -- Where a comparison stands: the steps from the term checked (the RHS)
   -- to the subterm compared, and from the argument it might be smaller
   -- than (the LHS) to its subterm, innermost first. The steps name the
@@ -462,24 +471,18 @@ mutual
   -- constructor matched on both sides, and remembering each pair bounds
   -- the work by the product of the two terms' sizes.
 
-  -- Return whether first argument is structurally smaller than the second.
-  sizeCompare : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto env : Env Term vars} ->
+  -- Compare the RHS against the LHS at the two recorded paths.
+  sizeCompare : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
                 {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
-                (rhsAt, lhsAt : List Step) ->
-                Term vars -> -- RHS: term we're checking
-                Term vars -> -- LHS: argument it might be smaller than
-                Core SizeChange
+                (rhsAt, lhsAt : List Step) -> Term vars -> Term vars -> Core SizeChange
 
-  compareNew : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto env : Env Term vars} ->
+  compareNew : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
                {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
                (rhsAt, lhsAt : List Step) -> Term vars -> Term vars -> Core SizeChange
-  sizeCompareCon : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto env : Env Term vars} ->
-                   {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
-                   (rhsAt, lhsAt : List Step) -> Term vars -> Term vars -> Core Bool
-  sizeCompareTyCon : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto env : Env Term vars} ->
-                     {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
-                     (rhsAt, lhsAt : List Step) -> Term vars -> Term vars -> Core Bool
-  sizeCompareProdConArgs : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto env : Env Term vars} ->
+  compareSpines : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
+                  {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
+                  (rhsAt, lhsAt : List Step) -> Term vars -> Term vars -> Core SizeChange
+  sizeCompareProdConArgs : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
                            {auto memo : Ref SizeMemo (SortedMap (List Step, List Step) SizeChange)} ->
                            (rhsAt, lhsAt : List Step) -> Nat ->
                            List (Term vars) -> List (Term vars) -> Core SizeChange
@@ -487,7 +490,7 @@ mutual
   sizeCompare rhsAt lhsAt s t
       = case lookup (rhsAt, lhsAt) !(get SizeMemo) of
              Just c => pure c
-             Nothing => do c <- compareNew rhsAt lhsAt s t
+             Nothing => do c <- compareNew rhsAt lhsAt (shown lets s) t
                            update SizeMemo (insert (rhsAt, lhsAt) c)
                            pure c
 
@@ -499,7 +502,7 @@ mutual
   compareNew rs ls (As _ _ p s) t
       = pure $ !(sizeCompare (AsPattern :: rs) ls p t) `max` !(sizeCompare (AsTerm :: rs) ls s t)
   -- if they're both metas, let sizeEq check if they're the same
-  compareNew rs ls s@(Meta {}) t@(Meta {}) = pure (if sizeEq s t then Same else Unknown)
+  compareNew rs ls s@(Meta {}) t@(Meta {}) = pure (if equal s t then Same else Unknown)
   -- otherwise try to expand RHS meta
   compareNew rs ls s@(Meta n _ i args) t = do
     Just gdef <- lookupCtxtExact (Resolved i) (gamma defs) | _ => pure Unknown
@@ -514,16 +517,13 @@ mutual
   -- outermost constructor over its predecessor (`presentedTerm`).
   compareNew rs ls s t
      = case !(literalCountIn defs t) of
-         Just (m, k) => pure (case writtenCount m s of
+         Just (m, k) => pure (case counted m s of
                                 Just j => if j < k then Smaller else if j == k then Same else Unknown
                                 Nothing => Unknown)
          Nothing => do
-           s <- presentedTerm defs s
+           s <- presentedTerm defs (numbered lets s)
            t <- presentedTerm defs t
-           if !(sizeCompareTyCon rs ls s t) then pure Same
-             else if !(sizeCompareCon rs ls s t)
-               then pure Smaller
-               else sizeCompareApp s t
+           compareSpines rs ls s t
 
   sizeCompareProdConArgs _ _ _ [] [] = pure Same
   sizeCompareProdConArgs rs ls i (x :: xs) (y :: ys) =
@@ -532,103 +532,89 @@ mutual
       t => (t <+>) <$> sizeCompareProdConArgs rs ls (S i) xs ys
   sizeCompareProdConArgs _ _ _ _ _ = pure Unknown
 
-  sizeCompareTyCon rs ls s t
-      = case (getFnArgs t, getFnArgs s) of
-             ((Ref _ (TyCon {}) cn, args), (Ref _ (TyCon {}) cn', args')) =>
-               if cn == cn' then (Unknown /=) <$> sizeCompareProdConArgs rs ls 0 args' args else pure False
-             _ => pure False
-
-  sizeCompareCon rs ls s t
-      = case getFnArgs t of
-             (Ref _ (DataCon {}) cn, args) =>
-                -- if s is smaller or equal to an arg, then it is smaller than t
-                if !(anyM (\(i, arg) => (Unknown /=) <$> sizeCompare rs (Argument i :: ls) s arg)
-                          (zip [0 .. length args] args)) then pure True
-                else case getFnArgs s of
-                        -- if s is a matching DataCon, applied to same number of args,
-                        -- no Unknown args, and at least one Smaller
-                        (Ref _ (DataCon {}) cn', args') =>
-                           if cn == cn' && length args == length args'
-                              then (Smaller ==) <$> sizeCompareProdConArgs rs ls 0 args' args
-                              else pure False
-                        _ => pure False
-             _ => pure False
-
-  sizeCompareApp : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto env : Env Term vars} ->
-                   Term vars -> Term vars -> Core SizeChange
-  sizeCompareApp s t =
-    let (f, args) = getFnArgs s
-        (g, args') = getFnArgs t
-    in if sizeEq f g then checkArgs args args' else pure Unknown
+  -- Unwind each application once. A type constructor never establishes
+  -- strict descent. A data constructor can, by a child or the whole product.
+  compareSpines rs ls s t = do
+    let (f, xs) = getFnArgs s
+    let (g, ys) = getFnArgs t
+    case !(byConstructor f g xs ys) of
+      Unknown => if equal f g then checkArgs xs ys else pure Unknown
+      change => pure change
     where
+      throughChild : Nat -> List (Term vars) -> Core Bool
+      throughChild _ [] = pure False
+      throughChild i (y :: ys) = case !(sizeCompare rs (Argument i :: ls) s y) of
+        Unknown => throughChild (S i) ys
+        _ => pure True
+
+      byConstructor : Term vars -> Term vars -> List (Term vars) -> List (Term vars) -> Core SizeChange
+      byConstructor (Ref _ (TyCon {}) n) (Ref _ (TyCon {}) m) xs ys =
+        if n /= m then pure Unknown else do
+          Unknown <- sizeCompareProdConArgs rs ls 0 xs ys | _ => pure Same
+          pure Unknown
+      byConstructor f (Ref _ (DataCon {}) n) xs ys =
+        if !(throughChild 0 ys) then pure Smaller else case f of
+          Ref _ (DataCon {}) m =>
+            if n /= m || length xs /= length ys then pure Unknown else do
+              Smaller <- sizeCompareProdConArgs rs ls 0 xs ys | _ => pure Unknown
+              pure Smaller
+          _ => pure Unknown
+      byConstructor _ _ _ _ = pure Unknown
+
       checkArgs : List (Term vars) -> List (Term vars) -> Core SizeChange
       checkArgs Nil Nil = pure Same
       checkArgs rest Nil = case t of
-          Local _ _ idx p => do ty <- normalise defs env !(getTerm (gnfLocal p env))
+          Local _ _ idx p => do ty <- normalise defs lets.env !(getTerm (gnfLocal p lets.env))
                                 pure $ if !(noLarger defs 0 ty rest) then Same else Unknown
           _ => pure Unknown
-      checkArgs (s :: ss) (t :: ts) = if sizeEq s t then checkArgs ss ts else pure Unknown
+      checkArgs (s :: ss) (t :: ts) = if equal s t then checkArgs ss ts else pure Unknown
       checkArgs _ (t :: ts) = pure Unknown
 
   -- Compares a term with an argument it might be smaller than, each pair
   -- of their subterms once.
-  compareRoot : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto env : Env Term vars} ->
+  compareRoot : {auto c : Ref Ctxt Defs} -> {auto defs : Defs} -> {auto lets : Lets vars} ->
                 Term vars -> Term vars -> Core SizeChange
   compareRoot s t
       = do memo <- newRef SizeMemo empty
            sizeCompare [] [] s t
 
-  -- Calculate the size change for the given argument.  i.e., return the
-  -- relative size of the given argument to each entry in 'pats', each
-  -- variable a `let` binds read as its value as deep as a pattern is.
-  mkChange : {auto c : Ref Ctxt Defs} -> {vars : _} -> Defs -> Env Term vars -> (inner : Nat) -> Name ->
-             (pats : List (Term vars)) ->
-             (arg : Term vars) ->
-             Core (List SizeChange)
-  mkChange defs env inner aSmaller pats arg_in
-    = let arg = unfoldLets env inner (comparedDepth pats) arg_in in
-          case getFnArgs arg of
-               -- 'assert_smaller' says it is smaller than its second argument
-               (Ref _ _ fn, [_, _, s, _]) =>
-                 let said = if fn == aSmaller then compareRoot s else const (pure Unknown) in
-                 traverse (\p => case !(said p) of
-                                       Unknown => compareRoot arg p
-                                       _ => pure Smaller) pats
-               _ => traverse (compareRoot arg) pats
+  -- Only a saturated assert_smaller changes the comparison. There is no
+  -- need to collect an argument list to recognise those four applications.
+  mkChange : {auto c : Ref Ctxt Defs} -> Defs -> Lets vars -> Name ->
+             List (Term vars) -> Term vars -> Core (List SizeChange)
+  mkChange defs lets aSmaller pats raw = case shown lets raw of
+    arg@(App _ (App _ (App _ (App _ (Ref _ _ fn) _) _) s) _) =>
+      if fn /= aSmaller then traverse (compareRoot arg) pats else
+        for pats $ \p => case !(compareRoot s p) of
+          Unknown => compareRoot arg p
+          _ => pure Smaller
+    arg => traverse (compareRoot arg) pats
 
-  -- Given a name of a case function, and a list of the arguments being
-  -- passed to it, update the pattern list so that it's referring to the LHS
-  -- of the case block function and return the corresponding RHS.
-
-  -- This way, we can build case blocks directly into the size change graph
-  -- rather than treating the definitions separately.
-  getCasePats : {auto c : Ref Ctxt Defs} ->
-                {vars : _} ->
-                Defs -> Name -> List (Term vars) ->
-                List (Term vars) ->
-                Core (Maybe (List (vs ** (Env Term vs,
-                                         List (Term vs), Term vs))))
-
-  getCasePats {vars} defs n pats args
+  -- A case block contributes its clauses directly. Missing clauses must
+  -- never be mistaken for a checked block with no reachable calls.
+  getCasePats : {auto c : Ref Ctxt Defs} -> {vars : _} -> Defs -> Lets vars ->
+                FC -> Name -> List (Term vars) -> List (Term vars) -> Core (List CaseInput)
+  getCasePats {vars} defs lets fc n pats args
       = do Just (PMDef _ _ body) <- lookupDefExact n (gamma defs)
-             | _ => pure Nothing
+             | _ => throw (GenericMsg fc ("Missing case definition for " ++ show n))
            let Just pdefs = clausesOf body
-             | Nothing => throw (InternalError ("No clauses are stored of " ++ show n))
+             | Nothing => throw (GenericMsg fc ("No clauses are stored of " ++ show n))
            log "totality" 20 $
              unwords ["Looking at the", show (length pdefs), "cases of", show  n]
-           let pdefs' = map matchArgs pdefs
+           let actuals = map (shown lets) args
+           let pdefs' = map (matchArgs actuals) pdefs
            logC "totality" 20 $ do
               old <- for pdefs $ \ (_ ** (_, lhs, rhs)) =>
                        pure $ "    " ++ show !(toFullNames lhs) ++ " => " ++ show !(toFullNames rhs)
               new <- for pdefs' $ \ (_ ** (_, lhs, rhs)) =>
                        pure $ "    " ++ show !(traverse toFullNames lhs) ++ " => " ++ show !(toFullNames rhs)
               pure $ unlines $ "Updated" :: old ++ "  to:" :: new
-           pure $ Just pdefs'
+           pure pdefs'
 
     where
-      updateRHS : {vs, vs' : _} ->
+      updateRHS : {vs, vs' : _} -> Lets vs ->
                   List (Term vs, Term vs') -> Term vs -> Term vs'
-      updateRHS {vs} {vs'} ms tm
+      updateRHS {vs} {vs'} lets ms tm
           = case lookupTm tm ms of
                  Nothing => urhs tm
                  Just t => t
@@ -636,17 +622,17 @@ mutual
           urhs : Term vs -> Term vs'
           urhs (Local fc _ _ _) = Erased fc Placeholder
           urhs (Ref fc nt n) = Ref fc nt n
-          urhs (Meta fc m i margs) = Meta fc m i (map (updateRHS ms) margs)
-          urhs (App fc f a) = App fc (updateRHS ms f) (updateRHS ms a)
-          urhs (As fc s a p) = As fc s (updateRHS ms a) (updateRHS ms p)
-          urhs (TDelayed fc r ty) = TDelayed fc r (updateRHS ms ty)
-          urhs (TDelay fc r ty tm) = TDelay fc r (updateRHS ms ty) (updateRHS ms tm)
-          urhs (TForce fc r tm) = TForce fc r (updateRHS ms tm)
+          urhs (Meta fc m i margs) = Meta fc m i (map (updateRHS lets ms) margs)
+          urhs (App fc f a) = App fc (updateRHS lets ms f) (updateRHS lets ms a)
+          urhs (As fc s a p) = As fc s (updateRHS lets ms a) (updateRHS lets ms p)
+          urhs (TDelayed fc r ty) = TDelayed fc r (updateRHS lets ms ty)
+          urhs (TDelay fc r ty tm) = TDelay fc r (updateRHS lets ms ty) (updateRHS lets ms tm)
+          urhs (TForce fc r tm) = TForce fc r (updateRHS lets ms tm)
           urhs (Bind fc x b sc)
-              = Bind fc x (map (updateRHS ms) b)
-                  (updateRHS (map (\vt => (weaken (fst vt), weaken (snd vt))) ms) sc)
+              = Bind fc x (map (updateRHS lets ms) b)
+                  (updateRHS (MkLets (b :: lets.env) (S lets.inner)) (map (\vt => (weaken (fst vt), weaken (snd vt))) ms) sc)
           urhs (PrimVal fc c) = PrimVal fc c
-          urhs (Erased fc why) = Erased fc (map (updateRHS ms) why)
+          urhs (Erased fc why) = Erased fc (map (updateRHS lets ms) why)
           urhs (TType fc u) = TType fc u
 
           lookupTm : Term vs -> List (Term vs, Term vs') -> Maybe (Term vs')
@@ -664,20 +650,19 @@ mutual
                                Erased _ Placeholder => tm'
                                pat => As fc s tm' pat
           lookupTm tm ((As fc s p tm', v) :: tms)
-              = if tm == p then Just v else
+              = if sizeEq expose ByTerm lets p tm then Just v else
                    case lookupTm tm [(tm', v)] of
                         Just found => Just $ As fc s (urhs p) found
                         Nothing => lookupTm tm tms
           lookupTm tm ((tm', v) :: tms)
-              = if tm == tm'
+              = if sizeEq expose ByTerm lets tm' tm
                    then Just v
                    else lookupTm tm tms
 
-      matchArgs : (vs ** (Env Term vs, Term vs, Term vs)) ->
-                  (vs ** (Env Term vs, List (Term vs), Term vs))
-      matchArgs (_ ** (env', lhs, rhs))
-         = let patMatch = reverse (zip args (getArgs (delazy defs lhs))) in
-               (_ ** (env', map (updateRHS patMatch) pats, rhs))
+      matchArgs : List (Term vars) -> (vs ** (Env Term vs, Term vs, Term vs)) -> CaseInput
+      matchArgs actuals (_ ** (env', lhs, rhs))
+         = let patMatch = reverse (zip actuals (getArgs (delazy defs lhs))) in
+               (_ ** (env', map (updateRHS lets patMatch) pats, rhs))
 
   -- A call of a case block is read as the block's own clauses, its
   -- arguments' calls first; any other call is the call, made once its
@@ -692,12 +677,12 @@ mutual
   findSCcall defs env inner g pats fc fn_in args found
       = do fn <- getFullName fn_in
            logC "totality.termination.sizechange" 10 $ do pure $ "Looking under " ++ show !(toFullNames fn)
-           aSmaller <- resolved (gamma defs) (NS builtinNS (knownUN Kassert_smaller))
            if caseFn fn
               then do afterArgs <- argCalls defs env inner g pats fn args found
-                      mps  <- getCasePats defs fn pats (map (unfoldLets env inner (comparedDepth pats)) args)
-                      foldlC (\acc, alt => findInCase defs g alt acc) afterArgs (fromMaybe [] mps)
-              else do changes <- traverse (mkChange defs env inner aSmaller pats) args
+                      alts <- getCasePats defs (MkLets env inner) fc fn pats args
+                      foldlC (\acc, alt => findInCase defs g alt acc) afterArgs alts
+              else do aSmaller <- resolved (gamma defs) (NS builtinNS (knownUN Kassert_smaller))
+                      changes <- traverse (mkChange defs (MkLets env inner) aSmaller pats) args
                       let entries = fromListList ([resultChange g] :: map (Unknown ::) changes)
                       argCalls defs env inner g pats fn args (found :< MkSCCall fn entries fc)
 
@@ -711,20 +696,23 @@ mutual
              Defs -> Env Term vars -> (inner : Nat) -> Guardedness ->
              List (Term vars) -> Name -> List (Term vars) ->
              SnocList SCCall -> Core (SnocList SCCall)
-  argCalls defs env inner g pats cn args found
-      = foldlC argCall found (zip [0 .. length args] args)
+  argCalls defs env inner g pats cn args found = walk 0 args found
     where
-      argCall : SnocList SCCall -> (Nat, Term vars) -> Core (SnocList SCCall)
-      argCall acc (i, arg)
-          = do let isFunc = \nt => case nt of { Func => True; Bound => False; DataCon _ _ => False; TyCon _ => False }
-               True <- pure (g == Unguarded || mentions {picked = isFunc} inner arg) | False => pure acc
-               asked <- newRef Asking (the (List (Name, Nat)) [])
-               stands <- if g == Unguarded then pure False else asksNoMore defs cn i
-               findSC defs env inner (if stands then inside g else Unguarded) pats arg acc
+      isFunc : NameType -> Bool
+      isFunc Func = True
+      isFunc _ = False
 
-  findInCase : {auto c : Ref Ctxt Defs} ->
-               Defs -> Guardedness ->
-               (vs ** (Env Term vs, List (Term vs), Term vs)) ->
+      walk : Nat -> List (Term vars) -> SnocList SCCall -> Core (SnocList SCCall)
+      walk _ [] acc = pure acc
+      walk i (arg :: rest) acc = do
+        next <- if g == Unguarded then findSC defs env inner Unguarded pats arg acc
+                else if not (mentions {picked = isFunc} inner arg) then pure acc
+                else do asked <- newRef Asking (the (List (Name, Nat)) [])
+                        stands <- asksNoMore defs cn i
+                        findSC defs env inner (if stands then inside g else Unguarded) pats arg acc
+        walk (S i) rest next
+
+  findInCase : {auto c : Ref Ctxt Defs} -> Defs -> Guardedness -> CaseInput ->
                SnocList SCCall -> Core (SnocList SCCall)
   findInCase defs g (_ ** (env, pats, tm)) found
      = do logC "totality" 10 $

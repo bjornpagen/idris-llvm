@@ -50,22 +50,13 @@ progHdr : {0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem ->
 progHdr env acc st = fromPrim (\w => toPrim (parseModuleHead env acc reflexive st) w)
 
 progImpl : {0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes False rem Module)
-progImpl env acc st = do
-  r1 <- parseModuleHead env acc reflexive st
-  case r1 of
-    DErr st1 sev es => pure (DErr st1 sev es)
-    DOk le1 st1 mod => do
-      let r = mkRec acc
-      r2 <- parseBlock env acc (stepLte le1) st1
-              (\ind, leStep, s => fromPrim (\w => toPrim (parseTopDecl ind env r (transitive leStep (stepLte le1)) s) w))
-      case r2 of
-        DErr st2 sev es => pure (DErr st2 sev es)
-        DOk le2 st2 ds => do
-          r3 <- checkEOI env st2
-          case r3 of
-            DCErr st3 sev es => pure (DErr st3 sev es)
-            DCOk st3 =>
-              pure (DOk (stepAdd le1 le2) st3 ({ decls := collectDefs ds } mod))
+progImpl env acc st =
+  andThen StepSame (parseModuleHead env acc reflexive st) $ \le, st, mod =>
+  let r = mkRec acc in
+  andThen le (parseBlock env acc (stepLte le) st
+                (\ind, leStep, s => fromPrim (\w => toPrim (parseTopDecl ind env r (transitive leStep (stepLte le)) s) w))) $ \le, st, ds =>
+  andCheck (checkEOI env st) $ \st =>
+  pure (DOk le st ({ decls := collectDefs ds } mod))
 
 ||| Parse a complete Idris 2 module (`moduleHead`, `block topDecl`, `eoi`).
 export

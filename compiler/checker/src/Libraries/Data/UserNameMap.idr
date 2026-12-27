@@ -27,13 +27,11 @@ empty = MkUNM IntMap.empty
 
 export
 lookup : UserName -> UserNameMap v -> Maybe v
-lookup k (MkUNM m) = map snd (IntMap.lookup (userNameKey k) m)
+lookup k (MkUNM m) = case IntMap.lookup (userNameKey k) m of { Nothing => Nothing; Just (_, v) => Just v }
 
 export
 lookupName : (n : Name) -> (dict : UserNameMap v) -> Maybe v
-lookupName n dict = case userNameRoot n of
-  Nothing => Nothing
-  Just un => lookup un dict
+lookupName n dict = case userNameRoot n of { Nothing => Nothing; Just un => lookup un dict }
 
 ||| The map with `k` bound to `v`, or, where `k` is bound already, to `f v`
 ||| of its value there: one search, where a lookup and an insertion are two.
@@ -52,7 +50,11 @@ delete k (MkUNM m) = MkUNM (IntMap.delete (userNameKey k) m)
 
 export
 fromList : List (UserName, v) -> UserNameMap v
-fromList l = foldl (flip (uncurry insert)) empty l
+fromList = go empty
+  where
+    go : UserNameMap v -> List (UserName, v) -> UserNameMap v
+    go acc [] = acc
+    go acc ((k, v) :: xs) = go (insert k v acc) xs
 
 export
 toList : UserNameMap v -> List (UserName, v)
@@ -67,14 +69,10 @@ export
 implementation Functor UserNameMap where
   map f (MkUNM m) = MkUNM (map (\(k, v) => (k, f v)) m)
 
-mergeWith : (v -> v -> v) -> UserNameMap v -> UserNameMap v -> UserNameMap v
-mergeWith f (MkUNM x) (MkUNM y) =
-  MkUNM (IntMap.mergeWith (\(k, vx), (_, vy) => (k, f vx vy)) x y)
-
 ||| Merge two maps using the Semigroup (and by extension, Monoid) operation.
 export
 merge : Semigroup v => UserNameMap v -> UserNameMap v -> UserNameMap v
-merge = mergeWith (<+>)
+merge (MkUNM x) (MkUNM y) = MkUNM (IntMap.mergeWith (\(k, vx), (_, vy) => (k, vx <+> vy)) x y)
 
 ||| Left-biased merge.
 export
@@ -83,10 +81,11 @@ mergeLeft (MkUNM x) (MkUNM y) = MkUNM (IntMap.mergeLeft x y)
 
 export
 adjust : UserName -> (v -> v) -> UserNameMap v -> UserNameMap v
-adjust k f m =
-  case lookup k m of
-    Nothing => m
-    Just v => insert k (f v) m
+adjust k f orig@(MkUNM m) =
+  let key = userNameKey k in
+  case IntMap.lookup key m of
+    Nothing     => orig
+    Just (_, v) => MkUNM (IntMap.insert key (k, f v) m)
 
 export
 Show v => Show (UserNameMap v) where

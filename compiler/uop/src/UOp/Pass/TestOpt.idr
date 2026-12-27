@@ -153,15 +153,23 @@ mkSwitchAndEtaMod =
                , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 2
                , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 4
                , MkRegionNode 3 (Just 0) RgnSwitchArm [] [] [] 5 ]
-      etaNodes : List UOpNode =
-        [ bindNode 1 i64Ty  0 [0] (InstField 1 1 0)
-        , bindNode 2 listTy 0 [0] (InstField 1 1 1)
-        , bindNode 3 listTy 0 [1, 2] (InstCon 1 1 FreshCell) -- eta => 0!
-        , (mkTermNode 4 0 [3] InstReturn).node
+      etaNodes : RegionId -> List UOpNode
+      etaNodes r =
+        [ bindNode 1 i64Ty  r [0] (InstField 1 1 0)
+        , bindNode 2 listTy r [0] (InstField 1 1 1)
+        , bindNode 3 listTy r [1, 2] (InstCon 1 1 FreshCell)
+        , (mkTermNode 4 r [3] InstReturn).node
         ]
-      etaFg = MkFnGraph 1 "con_eta" listTy 0 etaNodes
+      etaFg = MkFnGraph 1 "con_eta" listTy 0
+                ([ bindNode 5 u32Ty 0 [0] InstTag
+                 , (mkTermNode 6 0 [5] (InstSwitch [(1, 1)] 2)).node
+                 , (mkTermNode 7 2 [0] InstReturn).node ] ++ etaNodes 1)
+                [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow] [] [5] 6
+                , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [1, 2, 3] 4
+                , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 7 ]
+      unproven = MkFnGraph 2 "fields_only" listTy 0 (etaNodes 0)
                 [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow] [] [1, 2, 3] 4 ]
-  in moduleOf 0 listSums [] [swFg, etaFg]
+  in moduleOf 0 listSums [] [swFg, etaFg, unproven]
 
 -- The helpers share their input while reconstruction and the tail transfer own it.
 mkMemorySuiteMod : UIRModule
@@ -410,9 +418,10 @@ runOptAndMemorySuite = do
 
   (seRw, swFg, seSt, _) <- simplified targetAppleM6 mkSwitchAndEtaMod
   etaFg <- findFn "con_eta" seRw
-  o8 <- assertEq "const_switch folds switch+crashes away and con_eta eliminates OpCon"
-          [1, 0, 0, 0]
-          [seSt.switchesFolded, countOp OpSwitch swFg, countOp OpCrash swFg, countOp OpCon etaFg]
+  unproven <- findFn "fields_only" seRw
+  o8 <- assertEq "constant switch folds and constructor eta requires the matching tag"
+          [1, 0, 0, 0, 1]
+          [seSt.switchesFolded, countOp OpSwitch swFg, countOp OpCrash swFg, countOp OpCon etaFg, countOp OpCon unproven]
   (swV, _) <- evalFn seRw "const_switch" [] emptyHeap
   let (etaAddr, hEta) = allocCell 1 1 [mkVBits W64 Signed 99, (_ ** VPlain 1 0 [])] emptyHeap
   (etaPost, _) <- evalFn seRw  "con_eta" [(TSum 1 ** VCell etaAddr)] hEta

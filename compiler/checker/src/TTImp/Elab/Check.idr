@@ -29,6 +29,19 @@ import Libraries.Data.VarSet
 public export
 data ElabMode = InType | InLHS RigCount | InExpr | InTransform
 
+-- A clause may copy or generalise only an inference variable of this
+-- elaboration. Copying an imported hole would give it a fresh local owner.
+export
+elaborationHole : {auto u : Ref UST UState} -> Defs -> Name -> Core (Maybe GlobalDef)
+elaborationHole defs n = do
+  let Just i = getNameID n defs.gamma | Nothing => pure Nothing
+  True <- isCurrentHole i | False => pure Nothing
+  Just d <- lookupCtxtExactById i defs.gamma | Nothing => pure Nothing
+  pure $ case d.definition of
+    Hole _ Inference => Just d
+    Hole _ ImplicitBinder => Just d
+    _ => Nothing
+
 -- A pattern's literal is its value already (`checkApp`). A type can compute
 -- during conversion. A live application must keep the formation of the dictionary
 -- and the invocation of its method, even if readback would give a constant.
@@ -426,15 +439,6 @@ searchVar fc rig def env nest n ty
          -- use, is a part of the program.
          snd <$> newSearch fc rig def env n !(foldlC bindHint ty (keys (localHints defs)))
   where
-    useVars : {vars : _} ->
-              List (Term vars) -> Term vars -> Term vars
-    useVars [] sc = sc
-    useVars (a :: as) (Bind bfc n (Pi fc c _ ty) sc)
-         = Bind bfc n (Let fc c a ty) (useVars (map weaken as) sc)
-    useVars as (Bind bfc n (Let fc c v ty) sc)
-         = Bind bfc n (Let fc c v ty) (useVars (map weaken as) sc)
-    useVars _ sc = sc -- Can't happen?
-
     find : Name -> List (Name, (Maybe Name, b)) -> Maybe (Maybe Name, b)
     find x [] = Nothing
     find x ((n, t) :: xs)
@@ -455,7 +459,7 @@ searchVar fc rig def env nest n ty
              Just ndef <- lookupCtxtExact n' (gamma defs)
                  | Nothing => pure sc
              let app = nestedTerm nested fc (getDefNameType ndef)
-             let tyenv = useVars (getArgs app) (embed ndef.type)
+             let tyenv = useVarsClosed (getArgs app) ndef.type
              pure (Bind fc !(toFullNames n') (Let fc top app tyenv) (weaken sc))
 
 -- Elaboration info (passed to recursive calls)

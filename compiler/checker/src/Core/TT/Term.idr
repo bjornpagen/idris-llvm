@@ -10,6 +10,7 @@ import Core.FC
 import Core.Name.Scoped
 import Core.TT.Binder
 import Core.TT.Primitive
+import public Core.TT.Subst
 import Core.TT.Var
 
 import Data.DPair
@@ -171,82 +172,85 @@ localOf : FC -> Maybe Bool -> Var vars -> Term vars
 localOf fc r (MkVar p) = Local fc r _ p
 
 ------------------------------------------------------------------------
--- Scope renamings and traversals
-
--- Every total scope-preserving traversal of a term (general weakening,
--- embedding into an outer scope, compatible-scope renaming, and thinning)
--- differs only in how it maps a local variable and how it lifts across a
--- binder. Reifying those four renamings as data lets all four share one
--- structural traversal with zero `believe_me` and erased renaming proofs.
+-- A scope action only decides how to cross a binder and how to read a
+-- local. Substitution weakens an inserted value, never visits it again
+-- with the substitution intended for its occurrence.
 public export
-data ScopeRen : Scope -> Scope -> Type where
-  RenInsert : SizeOf local -> SizeOf ns -> ScopeRen (local ++ outer) (local ++ (ns ++ outer))
-  RenEmbed  : ScopeRen vars (vars ++ outer)
-  RenCompat : (0 _ : CompatibleVars xs ys) -> ScopeRen xs ys
-  RenThin   : Thin xs ys -> ScopeRen xs ys
-
-public export
-liftRen : ScopeRen xs ys -> ScopeRen (x :: xs) (x :: ys)
-liftRen (RenInsert out ns) = RenInsert (suc out) ns
-liftRen RenEmbed = RenEmbed
-liftRen (RenCompat prf) = RenCompat (Ext prf)
-liftRen (RenThin th) = RenThin (Keep th)
+data ScopeMap : Scope -> Scope -> Type where
+  RenInsert : SizeOf local -> SizeOf ns -> ScopeMap (local ++ outer) (local ++ (ns ++ outer))
+  RenEmbed  : ScopeMap vars (vars ++ outer)
+  RenCompat : (0 _ : CompatibleVars xs ys) -> ScopeMap xs ys
+  RenThin   : Thin xs ys -> ScopeMap xs ys
+  ReplaceVars : Weaken Term -> SizeOf outer -> SizeOf ds -> Subst Term ds vars ->
+                ScopeMap (outer ++ (ds ++ vars)) (outer ++ vars)
+  -- A complete environment has no residual tail to measure or search.
+  FillScope : Weaken Term -> SizeOf outer -> Subst Term ds vars ->
+              ScopeMap (outer ++ ds) (outer ++ vars)
 
 public export
-renameLocal : ScopeRen xs ys -> FC -> Maybe Bool ->
-              (idx : Nat) -> (0 _ : IsVar nm idx xs) -> Term ys
-renameLocal (RenInsert out ns) fc r idx prf
-    = localAt fc r (insertNVarNames out ns (MkNVar prf))
-renameLocal RenEmbed fc r idx prf
-    = Local fc r idx (embedIsVar prf)
-renameLocal (RenCompat prf) fc r idx p
-    = Local fc r idx (renamedIsVar prf p).snd
-renameLocal (RenThin th) fc r idx p
-    = localOf fc r (thinIsVar p th)
+liftMap : ScopeMap xs ys -> ScopeMap (x :: xs) (x :: ys)
+liftMap (RenInsert out ns) = RenInsert (suc out) ns
+liftMap RenEmbed = RenEmbed
+liftMap (RenCompat prf) = RenCompat (Ext prf)
+liftMap (RenThin th) = RenThin (Keep th)
+liftMap (ReplaceVars w o d env) = ReplaceVars w (suc o) d env
+liftMap (FillScope w o env) = FillScope w (suc o) env
 
--- Each kind of node a term holds terms in is traversed by a function of
--- its own, so that every recursive call is on a part of its argument; each
--- public, so that a proof over a weakened or embedded term reads off what
--- the traversal makes of every node.
+public export
+mapLocal : ScopeMap xs ys -> FC -> Maybe Bool ->
+           (idx : Nat) -> (0 _ : IsVar nm idx xs) -> Term ys
+mapLocal (RenInsert out ns) fc r idx p = Local fc r _ (insertIsVar out ns p)
+mapLocal RenEmbed fc r idx p = Local fc r idx (embedIsVar p)
+mapLocal (RenCompat prf) fc r idx p = Local fc r idx (renamedIsVar prf p).snd
+mapLocal (RenThin th) fc r idx p = localOf fc r (thinIsVar p th)
+mapLocal (ReplaceVars w o d env) fc r idx p =
+    Core.TT.Subst.find @{w} (localOf fc r) o d (MkVar p) env
+mapLocal (FillScope _ (MkSizeOf Z HasLength.Z) env) _ _ idx p =
+    Core.TT.Subst.Var.index env (MkVar p)
+mapLocal (FillScope {ds} {vars} w o env) fc r idx p =
+    case locateVar {outer=ds} o (MkVar p) of
+      Left v => localOf fc r (embed {outer=vars} v)
+      Right v => weakenNs @{w} o (Core.TT.Subst.Var.index env v)
+
+-- Public equations expose every constructor to the scope proofs.
 mutual
   public export
-  renamePi : ScopeRen xs ys -> PiInfo (Term xs) -> PiInfo (Term ys)
-  renamePi ren Implicit = Implicit
-  renamePi ren Explicit = Explicit
-  renamePi ren AutoImplicit = AutoImplicit
-  renamePi ren (DefImplicit t) = DefImplicit (renameTerm ren t)
+  scopePi : ScopeMap xs ys -> PiInfo (Term xs) -> PiInfo (Term ys)
+  scopePi m Implicit = Implicit
+  scopePi m Explicit = Explicit
+  scopePi m AutoImplicit = AutoImplicit
+  scopePi m (DefImplicit t) = DefImplicit (scopeTerm m t)
 
   public export
-  renameBinder : ScopeRen xs ys -> Binder (Term xs) -> Binder (Term ys)
-  renameBinder ren (Lam fc c p ty) = Lam fc c (renamePi ren p) (renameTerm ren ty)
-  renameBinder ren (Let fc c val ty) = Let fc c (renameTerm ren val) (renameTerm ren ty)
-  renameBinder ren (Pi fc c p ty) = Pi fc c (renamePi ren p) (renameTerm ren ty)
-  renameBinder ren (PVar fc c p ty) = PVar fc c (renamePi ren p) (renameTerm ren ty)
-  renameBinder ren (PLet fc c val ty) = PLet fc c (renameTerm ren val) (renameTerm ren ty)
-  renameBinder ren (PVTy fc c ty) = PVTy fc c (renameTerm ren ty)
+  scopeBinder : ScopeMap xs ys -> Binder (Term xs) -> Binder (Term ys)
+  scopeBinder m (Lam fc c p ty) = Lam fc c (scopePi m p) (scopeTerm m ty)
+  scopeBinder m (Let fc c val ty) = Let fc c (scopeTerm m val) (scopeTerm m ty)
+  scopeBinder m (Pi fc c p ty) = Pi fc c (scopePi m p) (scopeTerm m ty)
+  scopeBinder m (PVar fc c p ty) = PVar fc c (scopePi m p) (scopeTerm m ty)
+  scopeBinder m (PLet fc c val ty) = PLet fc c (scopeTerm m val) (scopeTerm m ty)
+  scopeBinder m (PVTy fc c ty) = PVTy fc c (scopeTerm m ty)
 
   public export
-  renameTerms : ScopeRen xs ys -> List (Term xs) -> List (Term ys)
-  renameTerms ren [] = []
-  renameTerms ren (t :: ts) = renameTerm ren t :: renameTerms ren ts
+  scopeTerms : ScopeMap xs ys -> List (Term xs) -> List (Term ys)
+  scopeTerms m [] = []
+  scopeTerms m (t :: ts) = scopeTerm m t :: scopeTerms m ts
 
   public export
-  renameTerm : ScopeRen xs ys -> Term xs -> Term ys
-  renameTerm ren (Local fc r idx prf) = renameLocal ren fc r idx prf
-  renameTerm ren (Ref fc nt name) = Ref fc nt name
-  renameTerm ren (Meta fc name idx args) = Meta fc name idx (renameTerms ren args)
-  renameTerm ren (Bind fc x b scope)
-      = Bind fc x (renameBinder ren b) (renameTerm (liftRen ren) scope)
-  renameTerm ren (App fc fn arg) = App fc (renameTerm ren fn) (renameTerm ren arg)
-  renameTerm ren (As fc s as tm) = As fc s (renameTerm ren as) (renameTerm ren tm)
-  renameTerm ren (TDelayed fc r ty) = TDelayed fc r (renameTerm ren ty)
-  renameTerm ren (TDelay fc r ty tm) = TDelay fc r (renameTerm ren ty) (renameTerm ren tm)
-  renameTerm ren (TForce fc r tm) = TForce fc r (renameTerm ren tm)
-  renameTerm ren (PrimVal fc c) = PrimVal fc c
-  renameTerm ren (Erased fc Impossible) = Erased fc Impossible
-  renameTerm ren (Erased fc Placeholder) = Erased fc Placeholder
-  renameTerm ren (Erased fc (Dotted t)) = Erased fc (Dotted (renameTerm ren t))
-  renameTerm ren (TType fc u) = TType fc u
+  scopeTerm : ScopeMap xs ys -> Term xs -> Term ys
+  scopeTerm m (Local fc r idx p) = mapLocal m fc r idx p
+  scopeTerm m (Ref fc nt name) = Ref fc nt name
+  scopeTerm m (Meta fc name idx args) = Meta fc name idx (scopeTerms m args)
+  scopeTerm m (Bind fc x b body) = Bind fc x (scopeBinder m b) (scopeTerm (liftMap m) body)
+  scopeTerm m (App fc fn arg) = App fc (scopeTerm m fn) (scopeTerm m arg)
+  scopeTerm m (As fc s as tm) = As fc s (scopeTerm m as) (scopeTerm m tm)
+  scopeTerm m (TDelayed fc r ty) = TDelayed fc r (scopeTerm m ty)
+  scopeTerm m (TDelay fc r ty tm) = TDelay fc r (scopeTerm m ty) (scopeTerm m tm)
+  scopeTerm m (TForce fc r tm) = TForce fc r (scopeTerm m tm)
+  scopeTerm m (PrimVal fc c) = PrimVal fc c
+  scopeTerm m (Erased fc Impossible) = Erased fc Impossible
+  scopeTerm m (Erased fc Placeholder) = Erased fc Placeholder
+  scopeTerm m (Erased fc (Dotted t)) = Erased fc (Dotted (scopeTerm m t))
+  scopeTerm m (TType fc u) = TType fc u
 
 -- Inserting zero names leaves the scope unchanged, so short-circuit in O(1)
 -- without traversing or rebuilding the term.
@@ -254,26 +258,26 @@ public export
 insertNames : GenWeakenable Term
 insertNames out (MkSizeOf Z HasLength.Z) tm = tm
 insertNames {ns = _ :: _} out (MkSizeOf (S k) (HasLength.S hl)) tm
-    = renameTerm (RenInsert out (MkSizeOf (S k) (HasLength.S hl))) tm
+    = scopeTerm (RenInsert out (MkSizeOf (S k) (HasLength.S hl))) tm
 
 -- Embedding a term in a larger scope adds the new variables at the far
 -- end, where no de Bruijn index reaches; structural rebuilding checks the
 -- scope change with zero `believe_me`.
 public export
 embedTerm : Term vars -> Term (vars ++ outer)
-embedTerm = renameTerm RenEmbed
+embedTerm = scopeTerm RenEmbed
 
 -- Renaming the variables of a scope keeps every de Bruijn index; the
 -- compatibility proof only retypes the variables and is erased.
 export
 compatTerm : (0 _ : CompatibleVars xs ys) -> Term xs -> Term ys
-compatTerm prf = renameTerm (RenCompat prf)
+compatTerm prf = scopeTerm (RenCompat prf)
 
 -- An identity thinning (`Refl`) leaves the scope unchanged, so short-circuit
 -- in O(1) without traversing or rebuilding the term.
 thinTerm : Thinnable Term
 thinTerm tm Refl = tm
-thinTerm tm th = renameTerm (RenThin th) tm
+thinTerm tm th = scopeTerm (RenThin th) tm
 
 -- The order of these distinct arguments is the order of the lambdas in
 -- the solution, innermost first. Build the inverse once per solution.
@@ -430,11 +434,6 @@ export
 0 localAtSame : LocalAt fc r i t -> LocalAt fc r i u -> t = u
 localAtSame (IsLocalAt {p}) (IsLocalAt {p = q}) = localSameName p q (isVarName p q)
 
-||| The local at a named variable's index is the local at that index.
-export
-0 localAtIdx : (w : NVar nm vars) -> LocalAt fc r (nvarIdx w) (localAt fc r w)
-localAtIdx (MkNVar p) = IsLocalAt
-
 ||| The local at a variable's index is the local at that index.
 export
 0 localOfIdx : (w : Var vars) -> LocalAt fc r (varIdx w) (localOf fc r w)
@@ -445,12 +444,7 @@ export
 0 weakenLocalAt : (s : SizeOf ns) -> (0 p : IsVar nm idx vars) ->
                   LocalAt fc r (size s + idx) (weakenNs s (Local fc r idx p))
 weakenLocalAt (MkSizeOf Z HasLength.Z) p = IsLocalAt
-weakenLocalAt {ns = x :: xs} (MkSizeOf (S k) (HasLength.S hl)) p
-    = case insertNVarNamesIdx {outer = vars} zero (MkSizeOf (S k) (HasLength.S {x} {xs} hl)) (MkNVar p) of
-        Left (lt, _) => absurd lt
-        Right (_, same) =>
-          replace {p = \j => LocalAt fc r j (weakenNs (MkSizeOf (S k) (HasLength.S {x} {xs} hl)) (Local fc r idx p))} same
-                  (localAtIdx (insertNVarNames {outer = vars} zero (MkSizeOf (S k) (HasLength.S {x} {xs} hl)) (MkNVar p)))
+weakenLocalAt (MkSizeOf (S k) (HasLength.S hl)) p = IsLocalAt
 
 ------------------------------------------------------------------------
 -- Smart constructors
