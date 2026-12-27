@@ -4,6 +4,7 @@
 ||| order and the target's private representation of Idris values.
 module UOp.Contract
 
+import Control.Relation
 import Data.List
 import Data.SortedMap as SM
 import Data.SortedSet as Set
