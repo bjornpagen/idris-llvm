@@ -9,6 +9,7 @@ import Data.List
 import Data.List1
 import Data.Maybe
 import Data.String
+import Concurrent.Process
 import Core.Context
 import Core.Core
 import Core.Directory
@@ -710,7 +711,7 @@ record Admission (0 order : KernelOrder) (0 entry : FnGraph) (0 form : KernelFor
   0 bound : (src.input.mod = kernelModule (sourceGraph input) [], src.intent.artifact = EmitKernel input order)
   0 permit : Permission src
   0 plan : ArrayProgram UOp.ExtSym.noImports (kernelHardware order) src
-  0 scheduled : prepareArrays OptNotesOff (kernelHardware order) noImports src = Right plan
+  0 scheduled : prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports src = Right plan
   0 exact : (arrayModule plan).fns = [entry]
   axes : Maybe (UOpId, UOpId)
   0 matched : inspect input entry = Right (form, axes)
@@ -762,7 +763,7 @@ verifySource : (order : KernelOrder) -> (input : KernelSource) -> (src : SourceG
                (0 permit : Permission src) ->
                Either KernelError (Subset VerifiedKernel (\k =>
                  ((kernelTarget k = kernelHardware order, kernelInput k = input, kernelSource k ~=~ src), kernelOrder k = order)))
-verifySource order input src bound permit with (prepareArrays OptNotesOff (kernelHardware order) noImports src) proof scheduled
+verifySource order input src bound permit with (prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports src) proof scheduled
   _ | Left err = Left (GraphPlan err)
   _ | Right plan with ((arrayModule plan).fns) proof exact
     _ | [entry] with (inspect input entry) proof matched
