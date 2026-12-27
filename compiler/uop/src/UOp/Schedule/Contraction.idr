@@ -7,6 +7,7 @@ module UOp.Schedule.Contraction
 import Data.DPair
 import Data.List
 import Core.Context
+import Core.Core
 import Front
 import Idris.Snapshot
 import UOp.Arena
@@ -637,6 +638,8 @@ inspect input fg = do
   let external = \a => a.argMode /= Owned || isGpuScalarTy a.argTy
   unless (isFnGpuAdmissible fg && isGpuScalarTy fg.retTy && all external fgArgs) (Left BadABI)
   form <- mapFst KernelStorage (classify fg)
+  let guardClaim : Bool -> String -> Either KernelError (KernelForm, Maybe (UOpId, UOpId))
+      guardClaim ok msg = if ok then Right (form, Nothing) else Left (ConstructionMismatch msg)
   case constructionClaim input of
     Nothing => Right (form, Nothing)
     Just (_, Left err) => Left (NonProduct err)
@@ -658,25 +661,22 @@ inspect input fg = do
     Just (ConstructRowScale _ rows cols rs cs off bits, Right (ArrayClaim _ _)) =>
       case form of
         ArrayForm (MkArrayKernel m (ScaleMap view gotBits _)) =>
-          if rowShapeOk rows cols rs cs off m view && gotBits == bits
-            then Right (form, Nothing)
-            else Left (ConstructionMismatch "row scale view, stride, offset, or factor differs from construction")
+          guardClaim (rowShapeOk rows cols rs cs off m view && gotBits == bits)
+            "row scale view, stride, offset, or factor differs from construction"
         _ => Left (ConstructionMismatch "expected row scale array kernel")
     Just (ConstructRowSum _ rows cols rs cs off fp seed res, Right (ArrayClaim _ _)) =>
       case form of
         ArrayForm (MkArrayKernel m (SumRows (ReadRows view) gotSeed perm out)) =>
-          if rowShapeOk rows cols rs cs off m view
-             && gotSeed == seed && foldArithmetic perm == fp && sumOutMatches res out
-            then Right (form, Nothing)
-            else Left (ConstructionMismatch "row sum view, contract, seed, or result spec differs from construction")
+          guardClaim (rowShapeOk rows cols rs cs off m view
+                      && gotSeed == seed && foldArithmetic perm == fp && sumOutMatches res out)
+            "row sum view, contract, seed, or result spec differs from construction"
         _ => Left (ConstructionMismatch "expected row sum array kernel")
     Just (ConstructWeightedRows _ rows seed, Right (ArrayClaim _ _)) =>
       case form of
         ArrayForm (MkArrayKernel m (SumRows (SegmentedRows _ _ _ _) gotSeed perm out)) =>
-          if rowExtentMatches rows m && gotSeed == seed
-             && foldArithmetic perm == fpContractStrict && sumOutMatches RawRowOut out
-            then Right (form, Nothing)
-            else Left (ConstructionMismatch "weighted rows extent, seed, contract, or output differs from construction")
+          guardClaim (rowExtentMatches rows m && gotSeed == seed
+                      && foldArithmetic perm == fpContractStrict && sumOutMatches RawRowOut out)
+            "weighted rows extent, seed, contract, or output differs from construction"
         _ => Left (ConstructionMismatch "expected weighted rows array kernel")
     Just _ => Left (ConstructionMismatch "claim kind disagrees with kernel construction")
   where
@@ -760,6 +760,21 @@ verifySource order input src bound permit with (prepareArrays OptNotesOff (kerne
           in Right (Element (Checked order entry form admitted owned) ((Refl, Refl, Refl), Refl))
     _ | _ = Left NotClosed
 
+authorizeAdmitted :
+  {0 ord : KernelOrder} -> {0 spec : KernelConstruction} ->
+  {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
+  {0 world : CheckedWorld} ->
+  String -> Either FrontErr (AdmittedKernel ord spec intent world) ->
+  Build (Either String (Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
+    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel spec)) [],
+               src.intent.artifact = EmitKernel (constructKernel spec) ord),
+              Permission src))))
+authorizeAdmitted _ (Left err) = pure (Left (show err))
+authorizeAdmitted requestPath (Right (Element src (bound, _))) = do
+  Just permit <- authorizeOutput (kernelHardware ord) requestPath src
+    | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
+  pure (Right (Element src (bound, permit)))
+
 ||| Direct production caller of A3's `Front.admitKernel` and A7's
 ||| `UOp.Emit.Delivery.authorizeOutput`. Refuses `RequestOnly` deliveries so
 ||| every kernel passed to `verifySource` carries an output `Permission`.
@@ -782,9 +797,32 @@ admitAndAuthorizeKernel :
                src.intent.artifact = EmitKernel (constructKernel spec) ord),
               Permission src))))
 admitAndAuthorizeKernel world owner localRoot site spec ord ck provenance intent intentEq requestPath =
-  case admitKernel world owner localRoot site spec ord ck provenance intent intentEq requestPath of
-    Left err => pure (Left (show err))
-    Right (Element src (bound, _)) => do
-      Just permit <- authorizeOutput (kernelHardware ord) requestPath src
-        | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
-      pure (Right (Element src (bound, permit)))
+  authorizeAdmitted requestPath
+    (admitKernel world owner localRoot site spec ord ck provenance intent intentEq requestPath)
+
+||| End-to-end A3↔A8 P0 caller: derives provenance from a checked `PMDef` via
+||| `Front.deriveAndAdmitExactKernel` and authorizes emission via
+||| `UOp.Emit.Delivery.authorizeOutput`. Rejects swapped declarations, targets,
+||| orders, bare `generalKernel`, and `RequestOnly` deliveries.
+export
+deriveAndAuthorizeExactKernel :
+  (world : CheckedWorld) ->
+  {0 gd : GlobalDef} ->
+  (owner : Declaration world gd) ->
+  (ordinal : Nat) ->
+  (ord : KernelOrder) ->
+  (spec : KernelConstruction) ->
+  (intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
+  (0 intentEq : intent.artifact = EmitKernel (constructKernel spec) ord) ->
+  (requestPath : String) ->
+  IO (Either String (Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
+    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel spec)) [],
+               src.intent.artifact = EmitKernel (constructKernel spec) ord),
+              Permission src))))
+deriveAndAuthorizeExactKernel world owner ordinal ord spec intent intentEq requestPath =
+  coreRun (deriveAndAdmitExactKernel world owner ordinal ord spec intent intentEq requestPath)
+    (\err => pure (Left (show err)))
+    (\res => do
+      Right out <- runEitherT (authorizeAdmitted requestPath res)
+        | Left err => pure (Left (show err))
+      pure out)

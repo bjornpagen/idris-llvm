@@ -80,7 +80,8 @@ authorizeAdmittedKernel requestPath (Element src (bound, _)) = do
     | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
   pure (Right (Element src (bound, permit)))
 
-||| Bridge an A3 `Front.admitKernel` / `deriveAndAdmitKernel` issuer directly
+||| Bridge an A3 `Front.deriveAndAdmitExactKernel` / A8
+||| `UOp.Schedule.Contraction.deriveAndAuthorizeExactKernel` issuer directly
 ||| into `ConstructedSources` for `compileArray` and `resident_projection`.
 export
 sourcesFromAdmitted :
@@ -533,15 +534,20 @@ sealBatch p abi allocs ports kernels units defs calls = do
             Left err => pure (Left ("cannot create " ++ w.outDir ++ ": " ++ show err))
             Right () => publish)
 
+resolvePorts : List DagAlloc -> List DagView -> Either String (List Port, Registry Port)
+resolvePorts allocs views = do
+  owners <- keysFor (.id) allocs
+  ports <- traverse (port owners) (numbered views)
+  vs <- keysFor (\x => x.view.id) ports
+  Right (ports, vs)
+
 -- Project code and requests from one ordered set of admitted units. The
 -- resulting writer can only rebind the weight image of these allocations.
 prepare : (p : GpuProfileId) -> GpuSources p -> ABI -> List DagAlloc -> List DagView -> List Series ->
           IO (Either String (Nat, Writer))
 prepare p origins abi allocs views kernels = do
   let Right (ports, vs, ks) = do
-        owners <- keysFor (.id) allocs
-        ports <- traverse (port owners) (numbered views)
-        vs <- keysFor (\x => x.view.id) ports
+        (ports, vs) <- resolvePorts allocs views
         ks <- keysFor id (concatMap (\s => s.first.id :: map (.id) s.rest) kernels)
         Right (ports, vs, ks)
       | Left err => pure (Left err)
@@ -609,11 +615,7 @@ indexed profile request p args spec _ translated sources dir = do
       op     = MkDagKernel (constructKernel spec) p.arithPolicy (slots ++ map (BindI64 . cast) args)
       abi    = Indexed p.opKind sources
       series = [Begin (Run p.planName [] op) []]
-  let Right (ports, vs) = do
-        owners <- keysFor (.id) allocs
-        ports <- traverse (port owners) (numbered views)
-        vs <- keysFor (\x => x.view.id) ports
-        Right (ports, vs)
+  let Right (ports, vs) = resolvePorts allocs views
       | Left err => pure (Left err)
   let Right unit = compileWith {p = profile} abi vs op request translated
       | Left err => pure (Left err)

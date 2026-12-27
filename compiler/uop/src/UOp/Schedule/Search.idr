@@ -692,6 +692,9 @@ parseSeededContraction fg =
        Nothing  => Left RejectRegions
        Just anc => parseBody (MkSearchCtx nm rm anc fg.regions fg.root)
   where
+    req : ContractionReject -> Maybe a -> Either ContractionReject a
+    req e = maybe (Left e) Right
+
     bufferSlot : RegionNode -> Maybe OwnershipMode -> Ty -> UOpId -> Maybe Nat
     bufferSlot root mode el uid = do
       (slot, p) <- parameterAt root uid
@@ -758,31 +761,29 @@ parseSeededContraction fg =
                      (RegionId -> UOpId -> Maybe ColumnRead) ->
                      Maybe (UOpId, UOpId, Nat) -> UOpId -> Either ContractionReject VerifiedProdBody
     verifyProdBody ctx root rn mp isColVarAt chunkHint redId = do
-      let Just red = SM.lookup redId ctx.nm | Nothing => Left RejectNoContractionNest
-      let Just step = viewReduction red | Nothing => Left RejectNoContractionNest
+      red <- req RejectNoContractionNest (SM.lookup redId ctx.nm)
+      step <- req RejectNoContractionNest (viewReduction red)
       let AcAdd = step.combiner | _ => Left RejectNoContractionNest
       let (kr, kExt, initId) = (step.bodyId, step.extent, step.seed)
-      when (red.home /= rn.rgnId || not (isDominatingExtent ctx rn.rgnId kExt))
-           (Left RejectNoContractionNest)
-      let Just seed = SM.lookup initId ctx.nm | Nothing => Left RejectNoContractionNest
-      let bits = if red.ty == TF32 then constF32Bits ctx rn.rgnId initId
-                 else if seed.ty == red.ty && zeroInit ctx rn.rgnId seed then Just 0
-                 else Nothing
-      let Just seedBits = bits | Nothing => Left (RejectSeed initId)
-      let Just rk = SM.lookup kr ctx.rm | Nothing => Left RejectNoContractionNest
-      let Just kp = singleInduction rk | Nothing => Left RejectNoContractionNest
+      when (red.home /= rn.rgnId || not (isDominatingExtent ctx rn.rgnId kExt)) (Left RejectNoContractionNest)
+      seed <- req RejectNoContractionNest (SM.lookup initId ctx.nm)
+      seedBits <- req (RejectSeed initId) $
+        if red.ty == TF32 then constF32Bits ctx rn.rgnId initId
+        else if seed.ty == red.ty && zeroInit ctx rn.rgnId seed then Just 0
+        else Nothing
+      rk <- req RejectNoContractionNest (SM.lookup kr ctx.rm)
+      kp <- req RejectNoContractionNest (singleInduction rk)
       when (rk.parent /= Just rn.rgnId || rk.kind /= RgnReduceBody) (Left RejectNoContractionNest)
-      let Just ret = SM.lookup rk.term ctx.nm | Nothing => Left RejectNoContractionNest
+      ret <- req RejectNoContractionNest (SM.lookup rk.term ctx.nm)
       let [pid] = ret.src | _ => Left RejectNoReductionMul
       when (ret.home /= kr || ret.instr /= InstReturn) (Left RejectNoContractionNest)
-      let Just prod = SM.lookup pid ctx.nm | Nothing => Left RejectNoReductionMul
-      let mulOp = if isFloatTy red.ty then AluFMul else AluMul
+      prod <- req RejectNoReductionMul (SM.lookup pid ctx.nm)
       let [aValId, bValId] = prod.src | _ => Left RejectNoReductionMul
-      when (prod.home /= kr || prod.ty /= red.ty || prod.instr /= InstAlu mulOp) (Left RejectNoReductionMul)
-      let Just (ld1, rnd1) = productLoad ctx kr red.ty aValId | Nothing => Left (RejectLoad aValId)
-      let Just (ld2, rnd2) = productLoad ctx kr red.ty bValId | Nothing => Left (RejectLoad bValId)
-      when (ld1.nodeId == ld2.nodeId || ld1.ty /= ld2.ty || rnd1 /= rnd2)
-           (Left (RejectOperands pid))
+      when (prod.home /= kr || prod.ty /= red.ty || prod.instr /= InstAlu (if isFloatTy red.ty then AluFMul else AluMul))
+           (Left RejectNoReductionMul)
+      (ld1, rnd1) <- req (RejectLoad aValId) (productLoad ctx kr red.ty aValId)
+      (ld2, rnd2) <- req (RejectLoad bValId) (productLoad ctx kr red.ty bValId)
+      when (ld1.nodeId == ld2.nodeId || ld1.ty /= ld2.ty || rnd1 /= rnd2) (Left (RejectOperands pid))
       checkStatements ctx rk ld1.nodeId (Just ld2.nodeId)
       let matchLhs : UOpNode -> Maybe (Nat, Affine2D)
           matchLhs ld = do
@@ -806,10 +807,9 @@ parseSeededContraction fg =
               <|> (do (bnVal, blkShift) <- parseBlockedRhsIndex ctx kr kp isColVar split kExt ixId
                       pure (sl, RhsBlockedN bnVal, blkShift))
           matchRhs = \ld => map (LogicalColumns,) (matchColumn ld LogicalColumns) <|> map (WholeChunks,) (matchColumn ld WholeChunks)
-          matched = (do l <- matchLhs ld1; r <- matchRhs ld2; pure (l, r))
-                      <|> (do l <- matchLhs ld2; r <- matchRhs ld1; pure (l, r))
-      let Just ((lhsSlot, lhsAff), (rhsRead, rhsSlot, rhsStor, rhsNShift)) = matched
-            | Nothing => Left (RejectIndex redId)
+      ((lhsSlot, lhsAff), (rhsRead, rhsSlot, rhsStor, rhsNShift)) <- req (RejectIndex redId) $
+        ((do l <- matchLhs ld1; r <- matchRhs ld2; pure (l, r))
+         <|> (do l <- matchLhs ld2; r <- matchRhs ld1; pure (l, r)))
       when (lhsSlot == rhsSlot) (Left (RejectAlias lhsSlot))
       Right (MkVerifiedProdBody redId seedBits rk kExt step.accTy ld1.ty rnd1
              (foldArithmetic step.permission) lhsSlot lhsAff rhsSlot rhsStor rhsNShift rhsRead)
@@ -843,14 +843,13 @@ parseSeededContraction fg =
     parseRangeChild : SearchCtx -> RegionNode -> Either ContractionReject (UOpId, RegionNode, UOpId)
     parseRangeChild ctx parent = do
       let [rid] = parent.stmts | _ => Left RejectNoContractionNest
-      let Just rNd = SM.lookup rid ctx.nm | Nothing => Left RejectNoContractionNest
+      rNd <- req RejectNoContractionNest (SM.lookup rid ctx.nm)
       let InstRange ax bodyId = rNd.instr | _ => Left RejectNoContractionNest
       let [ext] = rNd.src | _ => Left RejectNoContractionNest
       when (rNd.home /= parent.rgnId || (ax /= AxisLoop && ax /= AxisGlobal)
-            || not (isDominatingExtent ctx parent.rgnId ext))
-           (Left RejectNoContractionNest)
-      let Just child = SM.lookup bodyId ctx.rm | Nothing => Left RejectNoContractionNest
-      let Just iv = singleInduction child | Nothing => Left RejectNoContractionNest
+            || not (isDominatingExtent ctx parent.rgnId ext)) (Left RejectNoContractionNest)
+      child <- req RejectNoContractionNest (SM.lookup bodyId ctx.rm)
+      iv <- req RejectNoContractionNest (singleInduction child)
       when (child.parent /= Just parent.rgnId || child.kind /= RgnRangeBody || not (unitReturn ctx.nm child))
            (Left RejectNoContractionNest)
       Right (ext, child, iv)
@@ -1063,54 +1062,43 @@ parseSeededContraction fg =
     parseLogitExpr : SearchCtx -> RegionNode -> RegionNode -> UOpId -> UOpId -> UOpId -> UOpId ->
                      ParsedValid -> UOpId -> Either ContractionReject ParsedLogit
     parseLogitExpr ctx root bodyRgn mp pChunk cChunkCols pC pv zLogitId = do
-      let Just zNd = SM.lookup zLogitId ctx.nm | Nothing => Left (RejectSoftcap zLogitId)
-      let (InstWhere, [condCap, armT, armF]) = (zNd.instr, zNd.src)
-            | _ => Left (RejectSoftcap zLogitId)
+      zNd <- req (RejectSoftcap zLogitId) (SM.lookup zLogitId ctx.nm)
+      let (InstWhere, [condCap, armT, armF]) = (zNd.instr, zNd.src) | _ => Left (RejectSoftcap zLogitId)
       when (zNd.home /= bodyRgn.rgnId || zNd.ty /= TF32) (Left (RejectSoftcap zLogitId))
-      let Just (scSlot, capId, isGt) = parseSoftcapCond ctx root bodyRgn.rgnId condCap
-            | Nothing => Left (RejectSoftcap condCap)
+      (scSlot, capId, isGt) <- req (RejectSoftcap condCap) (parseSoftcapCond ctx root bodyRgn.rgnId condCap)
       let (cappedId, zScaledId) = if isGt then (armT, armF) else (armF, armT)
-      let Just (cmA, cmB) = homeBin ctx bodyRgn.rgnId TF32 AluFMul cappedId
-            | Nothing => Left (RejectSoftcap cappedId)
-      let Just thId = pairComm (\c, t => guard (isSoftcapOrSafe ctx root bodyRgn.rgnId capId c) $> t) cmA cmB
-            | Nothing => Left (RejectSoftcap cappedId)
-      let Just tanhArgId = matchOverflowSafeTanh ctx bodyRgn.rgnId thId
-            | Nothing => Left (RejectTanh thId)
-      let Just (divNum, divDen) = homeBin ctx bodyRgn.rgnId TF32 AluFDiv tanhArgId
-            | Nothing => Left (RejectTanh tanhArgId)
-      when (divNum /= zScaledId || not (isSoftcapOrSafe ctx root bodyRgn.rgnId capId divDen))
-           (Left (RejectTanh tanhArgId))
-      let Just (smA, smB) = homeBin ctx bodyRgn.rgnId TF32 AluFMul zScaledId
-            | Nothing => Left (RejectTemperature zScaledId)
-      let Just (invTSlot, dotId) = pairComm (\s, d => (, d) <$> scalarParamSlot root Borrow TF32 s) smA smB
-            | Nothing => Left (RejectTemperature zScaledId)
+      (cmA, cmB) <- req (RejectSoftcap cappedId) (homeBin ctx bodyRgn.rgnId TF32 AluFMul cappedId)
+      thId <- req (RejectSoftcap cappedId) $
+        pairComm (\c, t => guard (isSoftcapOrSafe ctx root bodyRgn.rgnId capId c) $> t) cmA cmB
+      tanhArgId <- req (RejectTanh thId) (matchOverflowSafeTanh ctx bodyRgn.rgnId thId)
+      (divNum, divDen) <- req (RejectTanh tanhArgId) (homeBin ctx bodyRgn.rgnId TF32 AluFDiv tanhArgId)
+      when (divNum /= zScaledId || not (isSoftcapOrSafe ctx root bodyRgn.rgnId capId divDen)) (Left (RejectTanh tanhArgId))
+      (smA, smB) <- req (RejectTemperature zScaledId) (homeBin ctx bodyRgn.rgnId TF32 AluFMul zScaledId)
+      (invTSlot, dotId) <- req (RejectTemperature zScaledId) $
+        pairComm (\s, d => (, d) <$> scalarParamSlot root Borrow TF32 s) smA smB
       let colPred = \r, u => stage1Column ctx r pChunk cChunkCols pC pv.colId pv.vExt u
           chunkHint = do ccVal <- constI64InMap ctx.nm cChunkCols; (bnVal, _) <- blockedShiftFor ccVal; pure (pChunk, pC, bnVal)
       prod <- verifyProdBody ctx root bodyRgn mp colPred chunkHint dotId
       when (prod.seedBits /= 0) (Left (RejectSeed dotId))
-      when (prod.accTy /= TF32 || isJust prod.lhsAff.rowShift || isJust prod.rhsNShift)
-           (Left (RejectDot dotId))
-      when (map Builtin.snd (listNth prod.lhsSlot fg.params) /= Just Borrow)
-           (Left (RejectBorrow prod.lhsSlot))
-      when (map Builtin.snd (listNth prod.rhsSlot fg.params) /= Just Borrow)
-           (Left (RejectBorrow prod.rhsSlot))
+      when (prod.accTy /= TF32 || isJust prod.lhsAff.rowShift || isJust prod.rhsNShift) (Left (RejectDot dotId))
+      when (map Builtin.snd (listNth prod.lhsSlot fg.params) /= Just Borrow) (Left (RejectBorrow prod.lhsSlot))
+      when (map Builtin.snd (listNth prod.rhsSlot fg.params) /= Just Borrow) (Left (RejectBorrow prod.rhsSlot))
       Right (MkParsedLogit prod pv.vExt invTSlot scSlot pv.maskSlot)
 
     verifyChunkReduceHdr : SearchCtx -> RegionNode -> RegionNode -> AcOp -> Ty ->
                            (UOpId -> Bool) -> UOpNode -> Either ContractionReject ChunkReduceHdr
     verifyChunkReduceHdr ctx root rChunk reqAc reqTy seedOk redNd = do
-      let Just step = viewReduction redNd | Nothing => Left RejectNoContractionNest
+      step <- req RejectNoContractionNest (viewReduction redNd)
       let (bodyId, chunkExt, initId) = (step.bodyId, step.extent, step.seed)
       when (redNd.home /= rChunk.rgnId || step.combiner /= reqAc || step.accTy /= reqTy) (Left RejectNoContractionNest)
       let chunkFpc = foldArithmetic step.permission
-      when (not (mayReassociate step.permission && chunkFpc.allowApproxMath))
-           (Left (RejectChunkLaw redNd.nodeId))
-      when (not (isDominatingPosInt ctx rChunk.rgnId chunkExt)) (Left RejectNoContractionNest)
-      when (not (seedOk initId)) (Left (RejectSeed initId))
-      let Just bodyRgn = SM.lookup bodyId ctx.rm | Nothing => Left RejectNoContractionNest
-      let Just colP = singleInduction bodyRgn | Nothing => Left RejectNoContractionNest
+      unless (mayReassociate step.permission && chunkFpc.allowApproxMath) (Left (RejectChunkLaw redNd.nodeId))
+      unless (isDominatingPosInt ctx rChunk.rgnId chunkExt) (Left RejectNoContractionNest)
+      unless (seedOk initId) (Left (RejectSeed initId))
+      bodyRgn <- req RejectNoContractionNest (SM.lookup bodyId ctx.rm)
+      colP <- req RejectNoContractionNest (singleInduction bodyRgn)
       when (bodyRgn.parent /= Just rChunk.rgnId || bodyRgn.kind /= RgnReduceBody) (Left RejectNoContractionNest)
-      let Just retValId = returnedValue ctx.nm bodyRgn | Nothing => Left RejectNoContractionNest
+      retValId <- req RejectNoContractionNest (returnedValue ctx.nm bodyRgn)
       Right (MkChunkReduceHdr redNd bodyRgn colP chunkExt retValId chunkFpc)
 
     unwrapChunkMask : SearchCtx -> ChunkReduceHdr -> (UOpId -> Bool) ->
@@ -1147,8 +1135,8 @@ parseSeededContraction fg =
     verifyStage1Store ctx root rChunk mp pChunk cNumChunks reqTy stNd = do
       let (InstStore, [bufId, ixId, _]) = (stNd.instr, stNd.src) | _ => Left RejectNoOutputStore
       when (stNd.home /= rChunk.rgnId) (Left RejectNoOutputStore)
-      let Just outSlot = bufferSlot root (Just Unique) reqTy bufId | Nothing => Left RejectChunkOutputs
-      let Just outAff = parseAffine2D ctx rChunk.rgnId mp pChunk ixId | Nothing => Left RejectNoOutputStore
+      outSlot <- req RejectChunkOutputs (bufferSlot root (Just Unique) reqTy bufId)
+      outAff <- req RejectNoOutputStore (parseAffine2D ctx rChunk.rgnId mp pChunk ixId)
       when (isJust outAff.rowShift || isJust outAff.colShift || not (eqExtent ctx.nm outAff.strideId cNumChunks))
            (Left (RejectChunkIndex ixId))
       Right (outSlot, outAff.strideId)
@@ -1292,20 +1280,20 @@ parseSeededContraction fg =
                          (UOpId -> Ty -> Either ContractionReject ()) ->
                          Either ContractionReject (Nat, Affine2D, Ty)
     verifyProductStore ctx root rN mp np storeId prod expectedCore checkCore = do
-      let Just st = SM.lookup storeId ctx.nm | Nothing => Left RejectNoOutputStore
+      st <- req RejectNoOutputStore (SM.lookup storeId ctx.nm)
       let [outBufId, outIxId, stValId] = st.src | _ => Left RejectNoOutputStore
       when (st.instr /= InstStore || st.home /= rN.rgnId) (Left RejectNoOutputStore)
       (coreValId, outTy) <- unwrapNarrowStore ctx rN.rgnId expectedCore stValId
       checkCore coreValId outTy
-      let Just outSlot = bufferSlot root Nothing outTy outBufId | Nothing => Left RejectNoOutputStore
+      outSlot <- req RejectNoOutputStore (bufferSlot root Nothing outTy outBufId)
       when (outSlot == prod.lhsSlot || outSlot == prod.rhsSlot) (Left (RejectAlias outSlot))
-      let Just outAff = parseAffine2D ctx rN.rgnId mp np outIxId | Nothing => Left RejectNoOutputStore
+      outAff <- req RejectNoOutputStore (parseAffine2D ctx rN.rgnId mp np outIxId)
       when (isJust outAff.colShift) (Left RejectNoOutputStore)
       Right (outSlot, outAff, outTy)
 
     parseBody : SearchCtx -> Either ContractionReject (ContractionDesc, Bits32)
     parseBody ctx = do
-      let Just root = SM.lookup fg.root ctx.rm | Nothing => Left RejectNoContractionNest
+      root <- req RejectNoContractionNest (SM.lookup fg.root ctx.rm)
       when (root.kind /= RgnFnBody || isJust root.parent || not (unitReturn ctx.nm root)) (Left RejectNoContractionNest)
       (mExt, rM, mp) <- parseRangeChild ctx root
       (nExt, rN, np) <- parseRangeChild ctx rM

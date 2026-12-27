@@ -195,6 +195,9 @@ refuse = Left . PlanUnsupported
 checkBacking : Either StorageFault a -> Either PlanFailure a
 checkBacking = mapFst PlanStorageError
 
+checkLegal : Either LegalErr a -> Either PlanFailure a
+checkLegal = mapFst PlanLegalityError
+
 public export
 Show PlanFailure where
   show (PlanLegalityError e)      = show e
@@ -395,24 +398,23 @@ Show GridAxisRule where
 
 public export
 paddingOf : SM.SortedMap UOpId UOpNode -> Reduction -> Maybe FoldPadding
-paddingOf nodes red =
-  let bits = case SM.lookup red.seed nodes of
-        Just n => case (n.instr, n.src) of
-          (InstCast CastNumNarrow, [c]) => case SM.lookup c nodes of
-            Just cn => case cn.instr of InstConst (CF64 b) => Just b; _ => Nothing
-            Nothing => Nothing
-          (InstCast CastBitcast, [c]) => case SM.lookup c nodes of
-            Just cn => case cn.instr of
-              InstConst (CBits W32 _ raw) =>
-                let w = maskBits W32 raw
-                in if w == 0x7F800000 then Just f64PosInfBits
-                   else if w == 0xFF800000 then Just f64NegInfBits else Nothing
-              _ => Nothing
-            Nothing => Nothing
-          (InstConst (CF64 b), []) => Just b
-          _ => Nothing
-        Nothing => Nothing
-  in foldPadding red bits
+paddingOf nodes red = do
+  n <- SM.lookup red.seed nodes
+  bits <- case (n.instr, n.src) of
+    (InstCast CastNumNarrow, [c]) => do
+      cn <- SM.lookup c nodes
+      InstConst (CF64 b) <- pure cn.instr | _ => Nothing
+      Just b
+    (InstCast CastBitcast, [c]) => do
+      cn <- SM.lookup c nodes
+      InstConst (CBits W32 _ raw) <- pure cn.instr | _ => Nothing
+      case maskBits W32 raw of
+        0x7F800000 => Just f64PosInfBits
+        0xFF800000 => Just f64NegInfBits
+        _          => Nothing
+    (InstConst (CF64 b), []) => Just b
+    _ => Nothing
+  foldPadding red (Just bits)
 
 public export
 record CooperativeFold where
@@ -739,9 +741,6 @@ export (.profile)        : {p : GpuProfileId} -> GpuKernelSpec p -> GpuProfileId
 (.profile) {p} _ = p
 export (.body)           : GpuKernelSpec p -> FnGraph
 (.body) spec = (plannedKernel spec).graph
-export
-0 plannedBody : (s : GpuKernelSpec p) -> s.body = (plannedKernel s).graph
-plannedBody _ = Refl
 export indexKernel       : GpuKernelSpec p -> IndexedGraph
 indexKernel spec = (realization spec).indexed
 export (.params)         : GpuKernelSpec p -> List KernelParam
@@ -1288,6 +1287,19 @@ matchRowWrite ig root wid row nodes = case nodes of
       traverse_ (rowStep ig root wid (maybe (const True) (==) row)) post
       pure (LeaderStores post)
 
+matchGlobalRowRange : FnGraph -> IndexedGraph -> RegionNode -> UOpId ->
+                       Maybe (RegionNode, UOpId, UOpId, AffineBound)
+matchGlobalRowRange fg ig root sid = do
+  rng <- findNodeM ig sid
+  (InstRange AxisGlobal wid, [rows]) <- pure (rng.instr, rng.src) | _ => Nothing
+  guard (rng.home == fg.root)
+  matchExtentM ig root rows
+  work <- findRgnM ig wid
+  guard (work.kind == RgnRangeBody && work.parent == Just fg.root && unitReturn ig.nodeMap work)
+  row <- singleInduction work
+  ext <- resolveGridExtent fg.nodes ig fg.root rows
+  pure (work, row, rows, ext)
+
 matchMetalGroup : (p : GpuProfileId) -> {auto 0 isMetal : gpuBackend p = BackendMetal} ->
                   FnGraph -> IndexedGraph -> Nat -> Either PlanFailure (LaunchMapping p)
 matchMetalGroup p {isMetal} fg ig bx = maybe (refuse GroupForm) Right $ do
@@ -1296,15 +1308,8 @@ matchMetalGroup p {isMetal} fg ig bx = maybe (refuse GroupForm) Right $ do
   guard (fg.retTy == TUnit && root.kind == RgnFnBody && isNothing root.parent && unitReturn ig.nodeMap root)
   case root.stmts of
     [sid] => do
-      rng <- findNodeM ig sid
-      (InstRange AxisGlobal wid, [rows]) <- pure (rng.instr, rng.src) | _ => Nothing
-      guard (rng.home == fg.root)
-      matchExtentM ig root rows
-      work <- findRgnM ig wid
-      guard (work.kind == RgnRangeBody && work.parent == Just fg.root && unitReturn ig.nodeMap work)
-      row <- singleInduction work
+      (work, row, rows, ext) <- matchGlobalRowRange fg ig root sid
       plan <- chain root work (Just row)
-      ext <- resolveGridExtent fg.nodes ig fg.root rows
       pure (MapGroupPerRow {isMetal} ext bx row rows plan)
     _ => MapSingleGroup {isMetal} bx <$> chain root root Nothing
   where
@@ -1331,20 +1336,13 @@ matchWarpLaunch p fg ig bx = maybe (refuse WarpForm) Right $ do
   root <- findRgnM ig fg.root
   guard (root.kind == RgnFnBody && isNothing root.parent)
   case root.stmts of
-    [sid] => do
-      s <- findNodeM ig sid
-      case (s.instr, s.src) of
-        (InstRange AxisGlobal bodyId, [rows]) => do
+    [sid] =>
+      (do (work, rp, rows, ext) <- matchGlobalRowRange fg ig root sid
           guard (fg.retTy == TUnit && length fg.regions == 3 && unitReturn ig.nodeMap root)
-          matchExtentM ig root rows
-          work <- findRgnM ig bodyId
-          guard (work.kind == RgnRangeBody && work.parent == Just fg.root && unitReturn ig.nodeMap work)
-          rp <- singleInduction work
           wm <- matchWarpReduceGraph fg ig root work (Just rp)
           guard (tySupportsWarpSimdCombine bk wm.reduction.red.accTy)
-          ext <- resolveGridExtent fg.nodes ig fg.root rows
-          pure (MapWarpPerRow ext (natDiv bx warpW) rp rows wm)
-        _ => single bk root
+          pure (MapWarpPerRow ext (natDiv bx warpW) rp rows wm))
+      <|> single bk root
     _ => single bk root
   where
     single : BackendKind -> RegionNode -> Maybe (LaunchMapping p)
@@ -1365,7 +1363,7 @@ scheduleMma : (p : GpuProfileId) -> IndexedGraph -> VerifiedKernel -> Contractio
               Either PlanFailure (LaunchMapping p)
 scheduleMma p ig kernel sched = do
   ProductForm d seed _ <- pure (kernelForm kernel) | _ => refuse NotContraction
-  vs <- mapFst PlanLegalityError (checkContractionSchedule p d seed sched)
+  vs <- checkLegal (checkContractionSchedule p d seed sched)
   when (isJust d.rowOffSlot) (refuse DynamicRow)
   let Just (Element fmt selected) = decision (mmaFragment p d)
         | Nothing => Left (PlanLegalityError ErrTensorCoreUnsupported)
@@ -1640,7 +1638,7 @@ realize p req kernel = do
       bill = { localBytesPerThread $= (+ localB),
                staticSharedBytes $= (+ scratchSh),
                bufferSlots := length ps + (if ig.hasImplicitOut then 1 else 0) } baseBill
-  Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
+  adm <- checkLegal (admitStaticBill p bill)
   Right (Realized ig ps lm rights storage bs bill adm)
   where
     reduceAt : List OutputWrites -> LaunchMapping p -> Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
@@ -1732,7 +1730,7 @@ bindLaunch : {p : GpuProfileId} -> (spec : GpuKernelSpec p) -> (args : List Laun
 bindLaunch {p} spec args with (resources spec args) proof projected
   _ | Left err = Left err
   _ | Right (grid, bill) = do
-    Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
+    adm <- checkLegal (admitStaticBill p bill)
     Right (MkBoundLaunch spec args grid bill projected adm)
 
 -- Permission belongs to this binding. The grant can be wider than the
@@ -1780,15 +1778,10 @@ data ClearedLaunch : (p : GpuProfileId) -> GpuArtifact p -> Type where
   MkClearedLaunch : (a : GpuArtifact p) -> (facts : PostCompileFacts) ->
                     (cleared : LaunchCleared p (boundBill (artifactLaunch a)) facts) -> ClearedLaunch p a
 
-export clearedBound : ClearedLaunch p a -> BoundLaunch p (artifactSpec a)
-clearedBound (MkClearedLaunch a _ _) = artifactLaunch a
-
 export
 clearBoundLaunch : {p : GpuProfileId} -> (a : GpuArtifact p) -> (facts : PostCompileFacts) ->
                    Either PlanFailure (ClearedLaunch p a)
-clearBoundLaunch {p} a facts = case clearForLaunch p (boundAdmitted (artifactLaunch a)) facts of
-  Left err => Left (PlanLegalityError err)
-  Right cl => Right (MkClearedLaunch a facts cl)
+clearBoundLaunch {p} a facts = MkClearedLaunch a facts <$> checkLegal (clearForLaunch p (boundAdmitted (artifactLaunch a)) facts)
 
 -- 9. Pure IEEE-754 Literal Codecs & On-Demand Pure Recipe Materialization
 

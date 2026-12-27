@@ -26,11 +26,6 @@ lteBoolSound (S _) Z     h = absurd h
 lteBoolSound (S a) (S b) h = LTESucc (lteBoolSound a b h)
 
 public export
-0 natEqZeroSound : (a : Nat) -> (a == 0) = True -> a = 0
-natEqZeroSound Z     _ = Refl
-natEqZeroSound (S _) h = absurd h
-
-public export
 data RequiredFact = CompiledProfile | RegisterLimits | DynamicOptIn
 
 public export

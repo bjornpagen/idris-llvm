@@ -196,26 +196,22 @@ public export
 Eq ConcreteTarget where
   a == b = concreteTargetCode a == concreteTargetCode b
 
+decEqInj : DecEq a => (f : a -> b) -> (0 inj : {x, y : a} -> f x = f y -> x = y) ->
+           (x, y : a) -> Dec (f x = f y)
+decEqInj f inj x y = case decEq x y of
+  Yes Refl => Yes Refl
+  No neq   => No (\eq => neq (inj eq))
+
 public export
 DecEq ConcreteTarget where
   decEq a b with (decNat (concreteFamilyTag a) (concreteFamilyTag b))
     decEq a b | No neq = No (\eq => neq (cong concreteFamilyTag eq))
-    decEq (TgtMac x) (TgtMac y) | Yes _ = case decEq x y of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
-    decEq (TgtIos x) (TgtIos y) | Yes _ = case decEq x y of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
-    decEq (TgtArm64Linux x) (TgtArm64Linux y) | Yes _ = case decEq x y of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
-    decEq (TgtX86 x) (TgtX86 y) | Yes _ = case decEq x y of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
+    decEq (TgtMac x) (TgtMac y) | Yes _ = decEqInj TgtMac (\case Refl => Refl) x y
+    decEq (TgtIos x) (TgtIos y) | Yes _ = decEqInj TgtIos (\case Refl => Refl) x y
+    decEq (TgtArm64Linux x) (TgtArm64Linux y) | Yes _ = decEqInj TgtArm64Linux (\case Refl => Refl) x y
+    decEq (TgtX86 x) (TgtX86 y) | Yes _ = decEqInj TgtX86 (\case Refl => Refl) x y
     decEq TgtWasm64 TgtWasm64 | Yes _ = Yes Refl
-    decEq (TgtGpu x) (TgtGpu y) | Yes _ = case decEq x y of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
+    decEq (TgtGpu x) (TgtGpu y) | Yes _ = decEqInj TgtGpu (\case Refl => Refl) x y
 
 public export
 allConcreteTargets : List ConcreteTarget
@@ -241,50 +237,40 @@ Eq TargetSpec where
 
 public export
 DecEq TargetSpec where
-  decEq SpecHost       SpecHost       = Yes Refl
-  decEq SpecHost       (SpecConcrete _) = No (\case Refl impossible)
-  decEq (SpecConcrete _) SpecHost       = No (\case Refl impossible)
-  decEq (SpecConcrete a) (SpecConcrete b) = case decEq a b of
-    Yes Refl => Yes Refl
-    No neq   => No (\case Refl => neq Refl)
+  decEq SpecHost         SpecHost         = Yes Refl
+  decEq SpecHost         (SpecConcrete _) = No (\case Refl impossible)
+  decEq (SpecConcrete _) SpecHost         = No (\case Refl impossible)
+  decEq (SpecConcrete a) (SpecConcrete b) = decEqInj SpecConcrete (\case Refl => Refl) a b
+
+public export
+cpuTargetSpecTable : List (String, TargetSpec)
+cpuTargetSpecTable =
+  [ ("host", SpecHost), ("native", SpecHost)
+  , ("apple-host", SpecConcrete (TgtMac MacHost))
+  , ("arm64-apple-darwin", SpecConcrete (TgtMac MacHost))
+  , ("aarch64-apple-darwin", SpecConcrete (TgtMac MacHost))
+  , ("apple-m1", SpecConcrete (TgtMac MacM1)), ("m1", SpecConcrete (TgtMac MacM1))
+  , ("apple-m2", SpecConcrete (TgtMac MacM2)), ("m2", SpecConcrete (TgtMac MacM2))
+  , ("apple-m3", SpecConcrete (TgtMac MacM3)), ("m3", SpecConcrete (TgtMac MacM3))
+  , ("apple-m4", SpecConcrete (TgtMac MacM4)), ("m4", SpecConcrete (TgtMac MacM4))
+  , ("apple-m5", SpecConcrete (TgtMac MacM5)), ("m5", SpecConcrete (TgtMac MacM5))
+  , ("apple-m6", SpecConcrete (TgtMac MacM6)), ("m6", SpecConcrete (TgtMac MacM6))
+  , ("apple-ipad", SpecConcrete (TgtIos IosIPad)), ("ipad", SpecConcrete (TgtIos IosIPad))
+  , ("apple-iphone18-pro", SpecConcrete (TgtIos IosIPhone18Pro))
+  , ("iphone18-pro", SpecConcrete (TgtIos IosIPhone18Pro))
+  , ("aarch64-linux-4k", SpecConcrete (TgtArm64Linux Arm64Linux4K))
+  , ("arm64-linux-4k", SpecConcrete (TgtArm64Linux Arm64Linux4K))
+  , ("aarch64-linux-16k", SpecConcrete (TgtArm64Linux Arm64Linux16K))
+  , ("arm64-linux-16k", SpecConcrete (TgtArm64Linux Arm64Linux16K))
+  , ("zen3", SpecConcrete (TgtX86 Zen3)), ("amd-zen3", SpecConcrete (TgtX86 Zen3))
+  , ("x86_64-linux", SpecConcrete (TgtX86 Zen3)), ("x86_64-linux-4k", SpecConcrete (TgtX86 Zen3))
+  , ("zen4", SpecConcrete (TgtX86 Zen4)), ("amd-zen4", SpecConcrete (TgtX86 Zen4))
+  , ("zen5", SpecConcrete (TgtX86 Zen5)), ("amd-zen5", SpecConcrete (TgtX86 Zen5))
+  , ("wasm64-unknown-unknown", SpecConcrete TgtWasm64) ]
 
 public export
 parseCpuTargetSpec : String -> Maybe TargetSpec
-parseCpuTargetSpec "host"                   = Just SpecHost
-parseCpuTargetSpec "native"                 = Just SpecHost
-parseCpuTargetSpec "apple-host"             = Just (SpecConcrete (TgtMac MacHost))
-parseCpuTargetSpec "arm64-apple-darwin"     = Just (SpecConcrete (TgtMac MacHost))
-parseCpuTargetSpec "aarch64-apple-darwin"   = Just (SpecConcrete (TgtMac MacHost))
-parseCpuTargetSpec "apple-m1"               = Just (SpecConcrete (TgtMac MacM1))
-parseCpuTargetSpec "m1"                     = Just (SpecConcrete (TgtMac MacM1))
-parseCpuTargetSpec "apple-m2"               = Just (SpecConcrete (TgtMac MacM2))
-parseCpuTargetSpec "m2"                     = Just (SpecConcrete (TgtMac MacM2))
-parseCpuTargetSpec "apple-m3"               = Just (SpecConcrete (TgtMac MacM3))
-parseCpuTargetSpec "m3"                     = Just (SpecConcrete (TgtMac MacM3))
-parseCpuTargetSpec "apple-m4"               = Just (SpecConcrete (TgtMac MacM4))
-parseCpuTargetSpec "m4"                     = Just (SpecConcrete (TgtMac MacM4))
-parseCpuTargetSpec "apple-m5"               = Just (SpecConcrete (TgtMac MacM5))
-parseCpuTargetSpec "m5"                     = Just (SpecConcrete (TgtMac MacM5))
-parseCpuTargetSpec "apple-m6"               = Just (SpecConcrete (TgtMac MacM6))
-parseCpuTargetSpec "m6"                     = Just (SpecConcrete (TgtMac MacM6))
-parseCpuTargetSpec "apple-ipad"             = Just (SpecConcrete (TgtIos IosIPad))
-parseCpuTargetSpec "ipad"                   = Just (SpecConcrete (TgtIos IosIPad))
-parseCpuTargetSpec "apple-iphone18-pro"     = Just (SpecConcrete (TgtIos IosIPhone18Pro))
-parseCpuTargetSpec "iphone18-pro"           = Just (SpecConcrete (TgtIos IosIPhone18Pro))
-parseCpuTargetSpec "aarch64-linux-4k"       = Just (SpecConcrete (TgtArm64Linux Arm64Linux4K))
-parseCpuTargetSpec "arm64-linux-4k"         = Just (SpecConcrete (TgtArm64Linux Arm64Linux4K))
-parseCpuTargetSpec "aarch64-linux-16k"      = Just (SpecConcrete (TgtArm64Linux Arm64Linux16K))
-parseCpuTargetSpec "arm64-linux-16k"        = Just (SpecConcrete (TgtArm64Linux Arm64Linux16K))
-parseCpuTargetSpec "zen3"                   = Just (SpecConcrete (TgtX86 Zen3))
-parseCpuTargetSpec "amd-zen3"               = Just (SpecConcrete (TgtX86 Zen3))
-parseCpuTargetSpec "x86_64-linux"           = Just (SpecConcrete (TgtX86 Zen3))
-parseCpuTargetSpec "x86_64-linux-4k"        = Just (SpecConcrete (TgtX86 Zen3))
-parseCpuTargetSpec "zen4"                   = Just (SpecConcrete (TgtX86 Zen4))
-parseCpuTargetSpec "amd-zen4"               = Just (SpecConcrete (TgtX86 Zen4))
-parseCpuTargetSpec "zen5"                   = Just (SpecConcrete (TgtX86 Zen5))
-parseCpuTargetSpec "amd-zen5"               = Just (SpecConcrete (TgtX86 Zen5))
-parseCpuTargetSpec "wasm64-unknown-unknown" = Just (SpecConcrete TgtWasm64)
-parseCpuTargetSpec _                        = Nothing
+parseCpuTargetSpec name = lookup name cpuTargetSpecTable
 
 public export
 parseTargetSpec : String -> Maybe TargetSpec
@@ -583,19 +569,23 @@ gpuLimits (ProfPtx (PtxBlackwell _)) = MkGpuLimits
   (MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl)
 
 public export
+appleCpuCaps : Nat -> Maybe MmaGeom -> Bool -> CpuCaps
+appleCpuCaps vec mma emte = MkCpuCaps Page16K 128 vec mma True False True False True True emte True
+
+public export
 macCaps : MacTier -> CpuCaps
-macCaps MacHost = MkCpuCaps Page16K 128 128 Nothing        True False True False True True False True
-macCaps MacM1   = MkCpuCaps Page16K 128 128 Nothing        True False True False True True False True
-macCaps MacM2   = MkCpuCaps Page16K 128 128 Nothing        True False True False True True False True
-macCaps MacM3   = MkCpuCaps Page16K 128 128 Nothing        True False True False True True False True
-macCaps MacM4   = MkCpuCaps Page16K 128 512 (Just sme2Mma) True False True False True True False True
-macCaps MacM5   = MkCpuCaps Page16K 128 512 (Just sme2Mma) True False True False True True True  True
-macCaps MacM6   = MkCpuCaps Page16K 128 512 (Just sme2Mma) True False True False True True True  True
+macCaps MacHost = appleCpuCaps 128 Nothing False
+macCaps MacM1   = appleCpuCaps 128 Nothing False
+macCaps MacM2   = appleCpuCaps 128 Nothing False
+macCaps MacM3   = appleCpuCaps 128 Nothing False
+macCaps MacM4   = appleCpuCaps 512 (Just sme2Mma) False
+macCaps MacM5   = appleCpuCaps 512 (Just sme2Mma) True
+macCaps MacM6   = appleCpuCaps 512 (Just sme2Mma) True
 
 public export
 iosCaps : IosTier -> CpuCaps
-iosCaps IosIPad        = MkCpuCaps Page16K 128 512 (Just sme2Mma) True False True False True True False True
-iosCaps IosIPhone18Pro = MkCpuCaps Page16K 128 512 (Just sme2Mma) True False True False True True True  True
+iosCaps IosIPad        = appleCpuCaps 512 (Just sme2Mma) False
+iosCaps IosIPhone18Pro = appleCpuCaps 512 (Just sme2Mma) True
 
 public export
 arm64LinuxCaps : Arm64LinuxTier -> CpuCaps
@@ -603,10 +593,14 @@ arm64LinuxCaps Arm64Linux4K  = MkCpuCaps Page4K  64 128 Nothing False False True
 arm64LinuxCaps Arm64Linux16K = MkCpuCaps Page16K 64 128 Nothing False False True False False True False True
 
 public export
+x86CpuCaps : Nat -> Bool -> CpuCaps
+x86CpuCaps vec avx512 = MkCpuCaps Page4K 64 vec Nothing False True True avx512 False False False False
+
+public export
 x86Caps : X86Tier -> CpuCaps
-x86Caps Zen3 = MkCpuCaps Page4K 64 256 Nothing False True True False False False False False
-x86Caps Zen4 = MkCpuCaps Page4K 64 512 Nothing False True True True  False False False False
-x86Caps Zen5 = MkCpuCaps Page4K 64 512 Nothing False True True True  False False False False
+x86Caps Zen3 = x86CpuCaps 256 False
+x86Caps Zen4 = x86CpuCaps 512 True
+x86Caps Zen5 = x86CpuCaps 512 True
 
 public export
 metalCaps : MetalTier -> GpuCaps
@@ -752,29 +746,31 @@ export
 hwBackend : HwTarget -> BackendKind
 hwBackend = targetBackend . hwTargetId
 
+gpuCapsOf : TargetCaps -> Maybe GpuCaps
+gpuCapsOf (CapsMetal g) = Just g
+gpuCapsOf (CapsPtx g)   = Just g
+gpuCapsOf _             = Nothing
+
 export
 hwPageBytes : HwTarget -> Nat
 hwPageBytes hw = case hwCaps hw of
-  CapsCpu c   => pageSizeBytes c.pageSize
-  CapsWasm64  => 65536
-  CapsMetal g => pageSizeBytes g.pageSize
-  CapsPtx g   => pageSizeBytes g.pageSize
+  CapsCpu c  => pageSizeBytes c.pageSize
+  CapsWasm64 => 65536
+  caps       => maybe 65536 (pageSizeBytes . (.pageSize)) (gpuCapsOf caps)
 
 export
 hwCacheLineBytes : HwTarget -> Nat
 hwCacheLineBytes hw = case hwCaps hw of
-  CapsCpu c   => c.cacheLineBytes
-  CapsWasm64  => 16
-  CapsMetal g => g.cacheLineBytes
-  CapsPtx g   => g.cacheLineBytes
+  CapsCpu c  => c.cacheLineBytes
+  CapsWasm64 => 16
+  caps       => maybe 16 (.cacheLineBytes) (gpuCapsOf caps)
 
 export
 hwVectorBits : HwTarget -> Nat
 hwVectorBits hw = case hwCaps hw of
-  CapsCpu c   => c.vectorBits
-  CapsWasm64  => 128
-  CapsMetal g => g.vectorBits
-  CapsPtx g   => g.vectorBits
+  CapsCpu c  => c.vectorBits
+  CapsWasm64 => 128
+  caps       => maybe 128 (.vectorBits) (gpuCapsOf caps)
 
 ||| How many leaves an unboxed result may have. A guaranteed tail call has no
 ||| frame of its own to return through, so every leaf needs a register. The
@@ -785,53 +781,28 @@ hwResultLeaves : HwTarget -> Nat
 hwResultLeaves hw = if hwBackend hw == BackendWasm64 then 1 else 4
 
 export
-hwWarpWidth : HwTarget -> Maybe Nat
-hwWarpWidth hw = case hwCaps hw of
-  CapsMetal g => Just g.warpWidth
-  CapsPtx g   => Just g.warpWidth
-  _           => Nothing
-
-export
-hwSharedMemBytes : HwTarget -> Maybe Nat
-hwSharedMemBytes hw = case hwCaps hw of
-  CapsMetal g => Just g.sharedMemBytes
-  CapsPtx g   => Just g.sharedMemBytes
-  _           => Nothing
-
-export
 hwHasDmp : HwTarget -> Bool
-hwHasDmp hw = case hwCaps hw of
-  CapsCpu c => c.hasDmp
-  _         => False
+hwHasDmp hw = case hwCaps hw of CapsCpu c => c.hasDmp; _ => False
 
 export
 hwHasFastBmi2 : HwTarget -> Bool
-hwHasFastBmi2 hw = case hwCaps hw of
-  CapsCpu c => c.hasFastBmi2
-  _         => False
+hwHasFastBmi2 hw = case hwCaps hw of CapsCpu c => c.hasFastBmi2; _ => False
 
 export
 hwHasFma : HwTarget -> Bool
 hwHasFma hw = case hwCaps hw of
-  CapsCpu c   => c.hasFma
-  CapsWasm64  => False
-  CapsMetal _ => True
-  CapsPtx _   => True
+  CapsCpu c => c.hasFma
+  caps      => isJust (gpuCapsOf caps)
 
 export
 hwHasUnifiedMemory : HwTarget -> Bool
 hwHasUnifiedMemory hw = case hwCaps hw of
-  CapsCpu c   => c.hasUnifiedMemory
-  CapsMetal g => g.hasUnifiedMemory
-  CapsPtx g   => g.hasUnifiedMemory
-  _           => False
+  CapsCpu c => c.hasUnifiedMemory
+  caps      => maybe False (.hasUnifiedMemory) (gpuCapsOf caps)
 
 export
 hwHasAsyncCopy : HwTarget -> Bool
-hwHasAsyncCopy hw = case hwCaps hw of
-  CapsMetal g => g.hasAsyncCopy
-  CapsPtx g   => g.hasAsyncCopy
-  _           => False
+hwHasAsyncCopy hw = maybe False (.hasAsyncCopy) (gpuCapsOf (hwCaps hw))
 
 -- Named sealed hardware targets
 
@@ -907,6 +878,8 @@ targetFeatures : ConcreteTarget -> String
 targetFeatures tid =
   let base = "+fp-armv8,+neon,+crc,+fullfp16,+dotprod,+rcpc,+lse,+lse2"
       sme  = base ++ ",+cssc,+faminmax,+sme,+sme2"
+      x86  = "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx"
+      zen4 = x86 ++ ",+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512vnni,+avx512bf16"
   in case tid of
        TgtMac MacHost              => base ++ ",-ssbs"
        TgtMac MacM1                => base
@@ -919,9 +892,9 @@ targetFeatures tid =
        TgtIos IosIPhone18Pro       => sme
        TgtArm64Linux Arm64Linux4K  => "+v8a,+fp-armv8,+neon"
        TgtArm64Linux Arm64Linux16K => "+v8a,+fp-armv8,+neon,+crc,+dotprod,+lse,+rcpc"
-       TgtX86 Zen3                 => "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,-avx512f"
-       TgtX86 Zen4                 => "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512vnni,+avx512bf16"
-       TgtX86 Zen5                 => "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512vnni,+avx512bf16,+avx512vbmi,+avx512vbmi2"
+       TgtX86 Zen3                 => x86 ++ ",-avx512f"
+       TgtX86 Zen4                 => zen4
+       TgtX86 Zen5                 => zen4 ++ ",+avx512vbmi,+avx512vbmi2"
        TgtWasm64                   => "+simd128,+bulk-memory,+tail-call"
        TgtGpu (ProfMetal _)       => ""
        TgtGpu (ProfPtx tier)      => "+ptx" ++ pack (filter isDigit (unpack (ptxIsa tier))) ++ ",+" ++ ptxArch tier
@@ -982,18 +955,11 @@ finStep (S m) (FS r) = case finStep m r of
 
 public export
 0 plusSuccRight : (a, b : Nat) -> a + S b = S (a + b)
-plusSuccRight Z     _ = Refl
-plusSuccRight (S a) b = cong S (plusSuccRight a b)
+plusSuccRight = plusSuccRightSucc
 
 public export
 0 plusZeroRight : (a : Nat) -> a + 0 = a
-plusZeroRight Z     = Refl
-plusZeroRight (S a) = cong S (plusZeroRight a)
-
-public export
-0 plusCommNat : (a, b : Nat) -> a + b = b + a
-plusCommNat Z     b = sym (plusZeroRight b)
-plusCommNat (S a) b = rewrite plusCommNat a b in sym (plusSuccRight b a)
+plusZeroRight = plusZeroRightNeutral
 
 public export
 divModStep : (tm : Nat) -> TileSplit tm k -> TileSplit tm (S k)
@@ -1006,7 +972,7 @@ divModStep tm (MkTileSplit q r eqk) = case finStep tm r of
   StepWrap eqWrap =>
     MkTileSplit (S q) FZ $
       trans (plusZeroRight (S tm + q * S tm))
-        (trans (plusCommNat (S tm) (q * S tm))
+        (trans (plusCommutative (S tm) (q * S tm))
           (trans (cong ((q * S tm) +) (sym eqWrap))
             (trans (plusSuccRight (q * S tm) (finToNat r)) (cong S eqk))))
 
@@ -1164,31 +1130,7 @@ public export
 decideGpuParamTy : (t : Ty) -> Maybe (GpuParamTy t)
 decideGpuParamTy (TArray r el)  = map (GpuParamArray r) (decideGpuScalarTy el)
 decideGpuParamTy (TLArray r el) = map (GpuParamLArray r) (decideGpuScalarTy el)
-decideGpuParamTy TUnit          = Just (GpuParamScalar GSUnit)
-decideGpuParamTy TBool          = Just (GpuParamScalar GSBool)
-decideGpuParamTy (TInt w s)     = Just (GpuParamScalar (GSInt w s))
-decideGpuParamTy TF64           = Just (GpuParamScalar GSF64)
-decideGpuParamTy TF32           = Just (GpuParamScalar GSF32)
-decideGpuParamTy TF16           = Just (GpuParamScalar GSF16)
-decideGpuParamTy TBF16          = Just (GpuParamScalar GSBF16)
-decideGpuParamTy TF8E4M3        = Just (GpuParamScalar GSF8E4M3)
-decideGpuParamTy TF8E5M2        = Just (GpuParamScalar GSF8E5M2)
-decideGpuParamTy (TPacked4 k)   = Just (GpuParamScalar (GSPacked4 k))
-decideGpuParamTy (TVec n a)     = map (GpuParamScalar . GSVec n) (decideGpuScalarTy a)
-decideGpuParamTy TChar          = Nothing
-decideGpuParamTy TBig           = Nothing
-decideGpuParamTy TStr           = Nothing
-decideGpuParamTy TBuilder       = Nothing
-decideGpuParamTy (TSum _)       = Nothing
-decideGpuParamTy (TProd _)      = Nothing
-decideGpuParamTy TBuffer        = Nothing
-decideGpuParamTy (TIORef _)     = Nothing
-decideGpuParamTy (TIOArray _)   = Nothing
-decideGpuParamTy (TClosure _)   = Nothing
-decideGpuParamTy (TMemo _)      = Nothing
-decideGpuParamTy (THolePtr _)   = Nothing
-decideGpuParamTy TReuseTok      = Nothing
-decideGpuParamTy (TFin _)       = Nothing
+decideGpuParamTy t              = map GpuParamScalar (decideGpuScalarTy t)
 
 public export
 deviceElement : Ty -> Ty
@@ -1363,45 +1305,39 @@ butterflySwap (True  :: ms) (RTNode l r) = RTNode (butterflySwap ms r) (butterfl
 
 -- Machine-type commutative monoid witnesses connected directly to `AcOp`
 
+mkCommMonoid : (op : a -> a -> a) -> (ident : a) ->
+               (0 assoc : (x, y, z : a) -> op (op x y) z = op x (op y z)) ->
+               (0 leftId : (x : a) -> op ident x = x) ->
+               (0 comm : (x, y : a) -> op x y = op y x) ->
+               CommReduceMonoid a
+mkCommMonoid op ident assoc leftId comm =
+  MkCommReduceMonoid
+    (MkReduceMonoid (MkReduceSemigroup op assoc) ident leftId (\x => trans (comm x ident) (leftId x)))
+    comm
+
 0 boolAndAssoc : (x, y, z : Bool) -> ((x && y) && z) = (x && (y && z))
 boolAndAssoc False _ _ = Refl
 boolAndAssoc True  _ _ = Refl
 
-0 boolAndRightId : (x : Bool) -> (x && True) = x
-boolAndRightId False = Refl
-boolAndRightId True  = Refl
-
 0 boolAndComm : (x, y : Bool) -> (x && y) = (y && x)
-boolAndComm False False = Refl
-boolAndComm False True  = Refl
-boolAndComm True  False = Refl
-boolAndComm True  True  = Refl
+boolAndComm False False = Refl; boolAndComm False True = Refl
+boolAndComm True  False = Refl; boolAndComm True  True = Refl
 
 public export
 boolAndCommMonoid : CommReduceMonoid Bool
-boolAndCommMonoid = MkCommReduceMonoid
-  (MkReduceMonoid (MkReduceSemigroup (\a, b => a && b) boolAndAssoc) True (\_ => Refl) boolAndRightId)
-  boolAndComm
+boolAndCommMonoid = mkCommMonoid (\a, b => a && b) True boolAndAssoc (\_ => Refl) boolAndComm
 
 0 boolOrAssoc : (x, y, z : Bool) -> ((x || y) || z) = (x || (y || z))
 boolOrAssoc False _ _ = Refl
 boolOrAssoc True  _ _ = Refl
 
-0 boolOrRightId : (x : Bool) -> (x || False) = x
-boolOrRightId False = Refl
-boolOrRightId True  = Refl
-
 0 boolOrComm : (x, y : Bool) -> (x || y) = (y || x)
-boolOrComm False False = Refl
-boolOrComm False True  = Refl
-boolOrComm True  False = Refl
-boolOrComm True  True  = Refl
+boolOrComm False False = Refl; boolOrComm False True = Refl
+boolOrComm True  False = Refl; boolOrComm True  True = Refl
 
 public export
 boolOrCommMonoid : CommReduceMonoid Bool
-boolOrCommMonoid = MkCommReduceMonoid
-  (MkReduceMonoid (MkReduceSemigroup (\a, b => a || b) boolOrAssoc) False (\_ => Refl) boolOrRightId)
-  boolOrComm
+boolOrCommMonoid = mkCommMonoid (\a, b => a || b) False boolOrAssoc (\_ => Refl) boolOrComm
 
 public export
 boolXor : Bool -> Bool -> Bool
@@ -1409,26 +1345,16 @@ boolXor False b = b
 boolXor True  b = not b
 
 0 boolXorAssoc : (x, y, z : Bool) -> boolXor (boolXor x y) z = boolXor x (boolXor y z)
-boolXorAssoc False _     _     = Refl
-boolXorAssoc True  False _     = Refl
-boolXorAssoc True  True  False = Refl
-boolXorAssoc True  True  True  = Refl
-
-0 boolXorRightId : (x : Bool) -> boolXor x False = x
-boolXorRightId False = Refl
-boolXorRightId True  = Refl
+boolXorAssoc False _ _ = Refl; boolXorAssoc True False _ = Refl
+boolXorAssoc True True False = Refl; boolXorAssoc True True True = Refl
 
 0 boolXorComm : (x, y : Bool) -> boolXor x y = boolXor y x
-boolXorComm False False = Refl
-boolXorComm False True  = Refl
-boolXorComm True  False = Refl
-boolXorComm True  True  = Refl
+boolXorComm False False = Refl; boolXorComm False True = Refl
+boolXorComm True  False = Refl; boolXorComm True  True = Refl
 
 public export
 boolXorCommMonoid : CommReduceMonoid Bool
-boolXorCommMonoid = MkCommReduceMonoid
-  (MkReduceMonoid (MkReduceSemigroup boolXor boolXorAssoc) False (\_ => Refl) boolXorRightId)
-  boolXorComm
+boolXorCommMonoid = mkCommMonoid boolXor False boolXorAssoc (\_ => Refl) boolXorComm
 
 public export
 acOpBoolMonoid : AcOp -> Maybe (CommReduceMonoid Bool)
@@ -1461,13 +1387,10 @@ laneIdxAddMod m q a with (divModTile m a)
              (Builtin.snd (tileSplitInverse m (q + sb) sl))
 
 0 finAddComm : {m : _} -> (x, y : Fin (S m)) -> finAdd x y = finAdd y x
-finAddComm x y = cong (\k => (divModTile m k).laneIdx) (plusCommNat (finToNat x) (finToNat y))
+finAddComm x y = cong (\k => (divModTile m k).laneIdx) (plusCommutative (finToNat x) (finToNat y))
 
 0 finAddLeftId : {m : _} -> (x : Fin (S m)) -> finAdd FZ x = x
 finAddLeftId {m} x = Builtin.snd (tileSplitInverse m 0 x)
-
-0 finAddRightId : {m : _} -> (x : Fin (S m)) -> finAdd x FZ = x
-finAddRightId x = trans (finAddComm x FZ) (finAddLeftId x)
 
 0 addLane : (m, a, b : Nat) ->
   (divModTile m (finToNat (divModTile m a).laneIdx + b)).laneIdx = (divModTile m (a + b)).laneIdx
@@ -1482,14 +1405,12 @@ finAddAssoc {m} x y z =
   trans (addLane m (finToNat x + finToNat y) (finToNat z))
     (trans (cong (\k => (divModTile m k).laneIdx)
                  (trans (sym (plusAssociative (finToNat x) (finToNat y) (finToNat z)))
-                        (plusCommNat (finToNat x) (finToNat y + finToNat z))))
+                        (plusCommutative (finToNat x) (finToNat y + finToNat z))))
       (trans (sym (addLane m (finToNat y + finToNat z) (finToNat x))) (finAddComm (finAdd y z) x)))
 
 public export
 finAddCommMonoid : (m : Nat) -> CommReduceMonoid (Fin (S m))
-finAddCommMonoid m = MkCommReduceMonoid
-  (MkReduceMonoid (MkReduceSemigroup (finAdd {m}) finAddAssoc) FZ finAddLeftId finAddRightId)
-  finAddComm
+finAddCommMonoid m = mkCommMonoid (finAdd {m}) FZ finAddAssoc finAddLeftId finAddComm
 
 public export
 finMin : Fin n -> Fin n -> Fin n
@@ -1514,14 +1435,9 @@ finMinLeftId {m = Z}   FZ     = Refl
 finMinLeftId {m = S _} FZ     = Refl
 finMinLeftId {m = S _} (FS x) = cong FS (finMinLeftId x)
 
-0 finMinRightId : {m : _} -> (x : Fin (S m)) -> finMin x Data.Fin.last = x
-finMinRightId x = trans (finMinComm x Data.Fin.last) (finMinLeftId x)
-
 public export
 finMinCommMonoid : (m : Nat) -> CommReduceMonoid (Fin (S m))
-finMinCommMonoid m = MkCommReduceMonoid
-  (MkReduceMonoid (MkReduceSemigroup finMin finMinAssoc) Data.Fin.last finMinLeftId finMinRightId)
-  finMinComm
+finMinCommMonoid m = mkCommMonoid finMin Data.Fin.last finMinAssoc finMinLeftId finMinComm
 
 public export
 finMax : Fin n -> Fin n -> Fin n
@@ -1541,15 +1457,9 @@ finMaxComm FZ     (FS _) = Refl
 finMaxComm (FS _) FZ     = Refl
 finMaxComm (FS x) (FS y) = cong FS (finMaxComm x y)
 
-0 finMaxRightId : (x : Fin (S m)) -> finMax x FZ = x
-finMaxRightId FZ     = Refl
-finMaxRightId (FS _) = Refl
-
 public export
 finMaxCommMonoid : (m : Nat) -> CommReduceMonoid (Fin (S m))
-finMaxCommMonoid m = MkCommReduceMonoid
-  (MkReduceMonoid (MkReduceSemigroup finMax finMaxAssoc) FZ (\_ => Refl) finMaxRightId)
-  finMaxComm
+finMaxCommMonoid m = mkCommMonoid finMax FZ finMaxAssoc (\_ => Refl) finMaxComm
 
 public export
 acOpFinMonoid : (m : Nat) -> AcOp -> Maybe (CommReduceMonoid (Fin (S m)))
