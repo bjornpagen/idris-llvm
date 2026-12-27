@@ -6,20 +6,14 @@ import Control.WellFounded
 import Core.Directory
 import Core.Unify
 
-import Data.List1
-import Data.Maybe
 import Data.Nat
 import Data.Nat.Order.Properties
 import Data.So
 import Data.String
 
-import Parser.Lex
 import Parser.Lexer.Property
 import Parser.Lexer.Tables
 import Parser.Source
-import Typecomb.Core.Cursor
-import Typecomb.Direct
-import Typecomb.Lex.Swar
 import System
 import System.Directory
 import System.Escape

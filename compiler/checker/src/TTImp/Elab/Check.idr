@@ -62,13 +62,6 @@ onLHS m = case isLHS m of
   Just _ => True
   Nothing => False
 
-export
-Show ElabMode where
-  show InType = "InType"
-  show (InLHS c) = "InLHS " ++ show c
-  show InExpr = "InExpr"
-  show InTransform = "InTransform"
-
 public export
 data ElabOpt
   = HolesOkay
@@ -94,12 +87,6 @@ data ImplBinding : Scope -> Type where
                  RigCount -> PiInfo (Term vars) -> (elabAs : Term vars) -> (expTy : Term vars) ->
                  (pat : Term vars) ->
                  ImplBinding vars
-
-export
-covering
-Show (ImplBinding vars) where
-  show (NameBinding _ c p tm ty) = show (tm, ty)
-  show (AsBinding c p tm ty pat) = show (tm, ty) ++ "@" ++ show tm
 
 export
 bindingMetas : ImplBinding vars -> NameMap Bool

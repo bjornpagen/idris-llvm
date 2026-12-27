@@ -30,14 +30,11 @@ import TTImp.Unelab
 import TTImp.WithClause
 
 import Data.Either
-import Data.List
 import Data.String
-import Data.Maybe
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
 import Libraries.Text.PrettyPrint.Prettyprinter
-import Libraries.Data.List.SizeOf
 
 %default covering
 

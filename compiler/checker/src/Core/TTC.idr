@@ -3,7 +3,6 @@
 module Core.TTC
 
 import Core.Binary.Prims
-import Core.Binary.Tables
 import Core.Case.CaseTree
 import Core.CompileExpr
 import Core.Context
@@ -18,19 +17,15 @@ import Data.Buffer
 import Data.DPair
 import Data.Fin
 import Data.IOArray
-import Data.IORef
-import Data.List
 import Data.List1
 import Data.Nat
 import Data.SortedMap
 import Libraries.Data.IntMap
-import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Data.SparseMatrix
 import Libraries.Data.WithDefault
 
-import Libraries.Utils.Binary
 
 import Array
 

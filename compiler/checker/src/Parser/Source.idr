@@ -20,24 +20,15 @@ import public Parser.Lexer.Reserved
 
 import Array
 import Control.WellFounded
-import Core.Context
-import Core.Core
-import Core.FC
-import Core.Name
-import Core.Name.Ident
-import Core.TT
-import Core.WithData
 import Data.Bits
 import Data.Bool
 import Data.Buffer
-import Data.List
 import public Data.List1
 import Data.Nat
 import Data.Nat.Order.Properties
 import Data.So
 import Data.String
 import Idris.Syntax
-import Idris.Syntax.Pragmas
 import Libraries.Data.IntMap
 import Libraries.Text.Bounded
 import public Parser.Support.Escaping

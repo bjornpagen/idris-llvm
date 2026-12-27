@@ -3,7 +3,6 @@
 ||| Source resolution, checking and the declaration world of a checked root.
 module Idris.Snapshot
 
-import Core.Binary
 import Core.BuildKey
 import Core.Case.CaseTree
 import Core.Directory
@@ -13,16 +12,11 @@ import Idris.Error
 import Idris.Parser
 import Idris.ProcessIdr
 import Idris.REPL.Common
-import Idris.Syntax
 import Idris.Syntax.TTC
 import Idris.Pretty
 
-import Data.List
-import Data.List1
-import Data.Maybe
 import Data.SortedMap
 import Data.SortedSet
-import Data.String
 import Decidable.Equality
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap

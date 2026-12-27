@@ -9,14 +9,11 @@ import Idris.Resugar
 import Idris.Syntax
 import Idris.Pretty
 
-import Data.List
 import Data.Either
-import Data.List1
 import Data.Nat
 import Data.String
 
 import Libraries.Data.List.Extra
-import Libraries.Text.PrettyPrint.Prettyprinter.Util
 
 import Parser.Lexer.Pragma
 import Parser.Lexer.Property

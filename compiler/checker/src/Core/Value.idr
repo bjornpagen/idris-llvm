@@ -278,15 +278,6 @@ getLoc (NErased fc i) = fc
 getLoc (NType fc _) = fc
 
 export
-Show (NHead free) where
-  show (NLocal _ idx _) = "local[" ++ show idx ++ "]"
-  show (NRef _ n) = show n
-  show (NMeta n _ args) = "?" ++ show n ++ "_[" ++ show (length args) ++ " closures]"
-
-Show (Closure free) where
-  show _ = "[closure]"
-
-export
 HasNames (NHead free) where
   full defs (NRef k n) = NRef k <$> full defs n
   full defs hd = pure hd

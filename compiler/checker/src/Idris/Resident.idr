@@ -13,21 +13,12 @@
 module Idris.Resident
 
 import Core.BuildKey
-import Core.Context
-import Core.Core
 import Core.Directory
-import Core.FC
-import Core.Name.Namespace
-import Core.Options
 import Data.Buffer
 import Data.Either
-import Data.List
-import Data.List1
-import Data.Maybe
 import Data.SortedMap
 import Data.SortedSet
 import Data.String
-import Hash.KT128
 import Idris.Error
 import Idris.Package.Types
 import Idris.Pretty
@@ -72,9 +63,20 @@ Show ActionKind where
   show ActCancel          = "cancel"
   show ActRelease         = "release"
 
+actionKindTag : ActionKind -> Int
+actionKindTag ActProjectOpen     = 0
+actionKindTag ActViewOpen        = 1
+actionKindTag ActApplyBatch      = 2
+actionKindTag ActSnapshotCheck   = 3
+actionKindTag ActAffectedModules = 4
+actionKindTag ActSubscribe       = 5
+actionKindTag ActAwaitRevision   = 6
+actionKindTag ActCancel          = 7
+actionKindTag ActRelease         = 8
+
 public export
 Eq ActionKind where
-  a == b = show a == show b
+  a == b = actionKindTag a == actionKindTag b
 
 public export
 data Coverage
@@ -94,9 +96,17 @@ Show Coverage where
   show CovRefusedCapacity         = "refused-capacity"
   show CovStaleFenced             = "stale-fenced"
 
+coverageTag : Coverage -> Int
+coverageTag CovComplete                = 0
+coverageTag CovPartialAffected         = 1
+coverageTag CovExpandedIncompleteGraph = 2
+coverageTag CovCancelled               = 3
+coverageTag CovRefusedCapacity         = 4
+coverageTag CovStaleFenced             = 5
+
 public export
 Eq Coverage where
-  a == b = show a == show b
+  a == b = coverageTag a == coverageTag b
 
 ||| Explicit trust scope governing immutable checked-artifact reuse across views.
 public export
@@ -155,13 +165,17 @@ Show DiagSeverity where
   show DiagError   = "error"
   show DiagWarning = "warning"
 
+diagSevTag : DiagSeverity -> Int
+diagSevTag DiagError   = 0
+diagSevTag DiagWarning = 1
+
 public export
 Eq DiagSeverity where
-  a == b = show a == show b
+  a == b = diagSevTag a == diagSevTag b
 
 public export
 Ord DiagSeverity where
-  compare a b = compare (show a) (show b)
+  compare a b = compare (diagSevTag a) (diagSevTag b)
 
 public export
 record Diagnostic where

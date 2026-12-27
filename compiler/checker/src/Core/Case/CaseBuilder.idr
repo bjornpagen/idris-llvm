@@ -80,12 +80,6 @@ HasNames (ArgType vars) where
   resolved gam (Stuck ty) = Stuck <$> resolved gam ty
   resolved gam Unknown = pure Unknown
 
-covering
-{ns : _} -> Show (ArgType ns) where
-  show (Known c t) = "Known " ++ show c ++ " " ++ show t
-  show (Stuck t) = "Stuck " ++ show t
-  show Unknown = "Unknown"
-
 record PatInfo (pvar : Name) (vars : Scope) where
   constructor MkInfo
   {idx : Nat}

@@ -5,32 +5,24 @@ module Idris.ProcessIdr
 -- Core.Unify declares `search` and Core.AutoSearch defines it, so a program
 -- that elaborates must load Core.AutoSearch, which nothing else imports.
 import Core.AutoSearch
-import Core.Binary
 import Core.BuildKey
 import Core.Directory
 import Core.Env
-import Core.Options
 import Core.Unify
 
-import Parser.Unlit
 
 import TTImp.Elab.Check
 import TTImp.ProcessDecls
 import TTImp.ProcessDecls.Totality
-import TTImp.TTImp
 
 import Idris.Desugar
 import Idris.Desugar.Mutual
 import Idris.Parser
 import Idris.REPL.Common
-import Idris.Syntax
 import Idris.Syntax.TTC
 import Idris.Pretty
 
-import Data.List
 import Libraries.Data.IntMap
-import Data.String
-import Typecomb.Core.Cursor
 
 import System
 import System.File

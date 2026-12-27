@@ -11,11 +11,8 @@ import Libraries.Utils.Path
 import Idris.CommandLine
 import Idris.Package.Types
 
-import Data.List
 import Data.List1
-import Data.Maybe
 import Data.String
-import Libraries.Utils.String
 
 import System.Directory
 import System.File

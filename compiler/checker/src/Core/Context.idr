@@ -26,15 +26,12 @@ import Data.DPair
 import Data.Either
 import Data.Fin
 import Data.IOArray
-import Data.List
 import Data.List.HasLength
-import Data.List1
 import Data.SortedMap
 import Data.String
 import Data.Nat
 import Libraries.Data.IntMap
 import Libraries.Data.List.Extra
-import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Array.World

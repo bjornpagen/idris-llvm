@@ -14,13 +14,10 @@ import public Core.Identity
 import Core.Options
 import Core.TTC
 import Core.UnifyState
-import Hash.KT128
 import Hash.KT128.Raw
 import Idris.Syntax.Pragmas
 
 import Data.Buffer
-import Data.List
-import Data.Maybe
 import Data.SortedMap
 import System
 import System.Escape

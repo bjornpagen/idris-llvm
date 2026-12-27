@@ -411,9 +411,3 @@ resugar : {vars : _} ->
           Env Term vars -> Term vars -> Core IPTerm
 resugar env tm
     = toPTerm startPrec !(unelab env tm)
-
-export
-pterm : {auto c : Ref Ctxt Defs} ->
-        {auto s : Ref Syn SyntaxInfo} ->
-        RawImp -> Core IPTerm
-pterm = toPTerm startPrec

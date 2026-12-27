@@ -8,10 +8,6 @@ module Parser.Rule.Source
 import public Parser.Source
 
 import Control.WellFounded
-import Core.FC
-import Core.Name
-import Core.WithData
-import Data.List
 import Data.List1
 import Data.Nat
 import Data.String
