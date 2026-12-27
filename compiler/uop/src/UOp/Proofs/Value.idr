@@ -240,6 +240,11 @@ public export
   narrowFinChecked src v = scalarCast (CTUIntFin {b = bound} {valid = finBoundSourceValid src}) v
 narrowFinCheckedAgrees _ _ = Refl
 
+0 decEqReflTy : (t : Ty) -> decEqTy t t = Yes Refl
+decEqReflTy t with (decEqTy t t)
+  _ | Yes Refl = Refl
+  _ | No  neq  = void (neq Refl)
+
 public export
 0 emptyVecAluRejected :
   (decideAluTyping AluSplat [TInt W32 Signed] (TVec 0 (TInt W32 Signed)) = Nothing,
@@ -247,10 +252,14 @@ public export
    decideAluTyping AluZipLo [TVec 0 (TInt W32 Signed), TVec 0 (TInt W32 Signed)] (TVec 0 (TInt W32 Signed)) = Nothing,
    decideAluTyping AluZipHi [TVec 0 (TInt W32 Signed), TVec 0 (TInt W32 Signed)] (TVec 0 (TInt W32 Signed)) = Nothing,
    decideAluTyping AluInsert [TVec 0 (TInt W32 Signed), TInt W32 Signed, TInt W32 Unsigned] (TVec 0 (TInt W32 Signed)) = Nothing,
+   isJust (decideAluTyping AluSplat [TInt W32 Signed] (TVec 4 (TInt W32 Signed))) = True,
    isJust (decideAluTyping AluExtract [TVec 4 (TInt W32 Signed), TInt W32 Unsigned] (TInt W32 Signed)) = True,
    isJust (decideAluTyping AluZipLo [TVec 4 (TInt W32 Signed), TVec 4 (TInt W32 Signed)] (TVec 4 (TInt W32 Signed))) = True,
    isJust (decideAluTyping AluInsert [TVec 4 (TInt W32 Signed), TInt W32 Signed, TInt W32 Unsigned] (TVec 4 (TInt W32 Signed))) = True)
-emptyVecAluRejected = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+emptyVecAluRejected =
+  let eqTy = decEqReflTy (TInt W32 Signed)
+  in (Refl, Refl, Refl, Refl, Refl,
+      rewrite eqTy in Refl, rewrite eqTy in Refl, rewrite eqTy in Refl, rewrite eqTy in Refl)
 
 public export
 0 promotionRejectsMutableAndLinear :
