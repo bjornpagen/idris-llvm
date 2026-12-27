@@ -424,6 +424,22 @@ trySimplifyPureWith getTy getNd resolve nd = case (nd.instr, nd.src) of
         let ra = resolve a
             rb = resolve b
         in if isScrut ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluEq) [ra, rb] else SimpNone
+      (AluNot, TBool, InstAlu AluSLt, [a, b]) =>
+        let ra = resolve a
+            rb = resolve b
+        in if hasIntSign Signed ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluSLe) [rb, ra] else SimpNone
+      (AluNot, TBool, InstAlu AluSLe, [a, b]) =>
+        let ra = resolve a
+            rb = resolve b
+        in if hasIntSign Signed ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluSLt) [rb, ra] else SimpNone
+      (AluNot, TBool, InstAlu AluULt, [a, b]) =>
+        let ra = resolve a
+            rb = resolve b
+        in if hasIntSign Unsigned ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluULe) [rb, ra] else SimpNone
+      (AluNot, TBool, InstAlu AluULe, [a, b]) =>
+        let ra = resolve a
+            rb = resolve b
+        in if hasIntSign Unsigned ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluULt) [rb, ra] else SimpNone
       _ => SimpNone
 
     tryBinAlu : AluOp -> UOpId -> UOpId -> Maybe ConstVal -> Maybe ConstVal -> SimplifyOutcome
@@ -438,21 +454,3 @@ trySimplifyPureWith getTy getNd resolve nd = case (nd.instr, nd.src) of
         AluULt => if hasIntSign Unsigned x then SimpConst (CBool False) else SimpNone
         _ => SimpNone
       _ => SimpNone
-
-export
-selectScalarPure : Bool -> (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) ->
-                   (UOpId -> UOpId) -> UOpNode -> UOpNode -> Maybe PeepExpr
-selectScalarPure _ _ get resolve orig n =
-  if not (floatingRecipe n) then Nothing
-  else case (n.instr, map resolve n.src, n.ty) of
-    (InstAlu AluNot, [u], TBool) => case get u of
-      Just cn => case (cn.instr, map resolve cn.src) of
-        (InstAlu AluEq, [a, b]) => Just (PBin AluNe TBool (PVar a) (PVar b))
-        (InstAlu AluNe, [a, b]) => Just (PBin AluEq TBool (PVar a) (PVar b))
-        (InstAlu AluSLt, [a, b]) => Just (PBin AluSLe TBool (PVar b) (PVar a))
-        (InstAlu AluSLe, [a, b]) => Just (PBin AluSLt TBool (PVar b) (PVar a))
-        (InstAlu AluULt, [a, b]) => Just (PBin AluULe TBool (PVar b) (PVar a))
-        (InstAlu AluULe, [a, b]) => Just (PBin AluULt TBool (PVar b) (PVar a))
-        _ => tryPeepNodeWith get resolve get orig n
-      Nothing => tryPeepNodeWith get resolve get orig n
-    _ => tryPeepNodeWith get resolve get orig n

@@ -219,5 +219,12 @@ headSteps sid cid r x y b f t prog before after a d h uncounted with (decEqTy (T
   _ | Yes Refl = rewrite uncounted in rewrite ok in (Refl, Refl, Refl, Refl)
 
 failing "Mismatch between"
+  0 negHeadStepsWrongField : (sid, cid : Nat) -> (r : RegionId) -> (x, y, b, f, t : UOpId) ->
+    HeadSteps sid cid (allocatedNode b (TSum sid) r [x,y] (InstCon sid cid FreshCell))
+                      (allocatedNode f TBool r [b] (InstField sid cid 0))
+                      (mkTermNode t r [f] InstReturn).node (mkTermNode t r [y] InstReturn).node
+  negHeadStepsWrongField = headSteps
+
+failing "Mismatch between"
   0 negTranspose2x2 : listGetAt (flatOffset [2, 2] [0, 1]) (buildFrom 0 2 (\r => buildFrom 0 2 (\c => [r * 10 + c]))) = Just 10
   negTranspose2x2 = Refl

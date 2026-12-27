@@ -14,7 +14,6 @@ import UOp.Op
 import UOp.Pass
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
-import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Pass.STTables

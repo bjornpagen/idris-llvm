@@ -373,7 +373,7 @@ planWorkersWith src cfg imports priorOrigins priorCons priorSpecs p demands vali
       let local = privateBoundary demands f.fnId
       in pure ((f.fnId, Just (f, local && not (hasUniqueRgn f))) :: ts, if local then roots else f.fnId :: roots)) ([], []) m.fns
     err <- newSTRef (the (Maybe InlineFailure) Nothing)
-    st <- pure (Search {rows} {env = moduleTypeEnv m} label (factsFrom Nothing m.nextFn targets) promised !(newSTTable m.nextFn)
+    st <- pure (Search {rows} {env = moduleTypeEnvOf m} label (factsFrom Nothing m.nextFn targets) promised !(newSTTable m.nextFn)
       !(newSTRef (priorSpecs, [], m.nextFn, emptyInlineStats, zeroDeltas, priorOrigins, priorCons, 0)) !(newOptNoteLog cfg) err)
     editedRef <- newSTRef False
     bodies <- mapListST (planBody st edges editedRef) p.bodies

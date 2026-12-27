@@ -223,7 +223,7 @@ simplifyST st original n =
             res = \u => fromMaybe u (lookup u pairs)
         case trySimplifyPureWith ty get res n of
           SimpNone => case st.rules of
-            Optimizing hw _ _ => pure (Right (maybe SimpNone SimpRecipe (selectScalarPure (hwHasFma hw) ty get res original n)))
+            Optimizing _ _ _ => pure (Right (if floatingRecipe n then maybe SimpNone SimpRecipe (tryPeepNodeWith get res get original n) else SimpNone))
             _ => pure (Right SimpNone)
           simple => pure (Right simple)
 
@@ -644,9 +644,6 @@ foldLocalST choice g =
          Right (out, stats) <- walkBodyST rules rows g | Left err => pure (Left err)
          pure (Right (MkFoldedBody out (cnt stats /= 0)))
        else pure (Right (MkFoldedBody g False))
-
-public export moduleTypeEnv : UIRModule -> TypeEnv
-moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums)
 
 data ParamSplit = KeepParam | SplitParam Nat (List Ty)
 record FnSplitPlan where

@@ -14,10 +14,8 @@ import UOp.Op
 import UOp.Pass
 import UOp.Pass.DefuncGraph
 import UOp.Pass.Layout
-import UOp.Pass.Rewrite
 import UOp.Pass.StaticPromote
 import UOp.Pass.STTables
-import UOp.Pass.TailLoop
 import UOp.Props
 import UOp.Typed
 import UOp.Types
@@ -85,7 +83,6 @@ export externalCalls : Demands -> FnId -> Nat; externalCalls d fn = (usesOf d fn
 export privateBoundary : Demands -> FnId -> Bool; privateBoundary d fn = not (usesOf d fn).fixed
 export canInferBorrow : Demands -> FnId -> Bool; canInferBorrow = privateBoundary
 export canStripParams : Demands -> FnId -> Bool; canStripParams d fn = privateBoundary d fn && externalCalls d fn /= 0
-export uniqueSumArg : BlockArg -> Bool; uniqueSumArg = isJust . uniqueSumId
 export hasUniqueSumParam : FnGraph -> Bool; hasUniqueSumParam g = let root = promisedSum g in any (any (isJust . root) . (.args)) g.regions
 export soleConsumer : Demands -> FnId -> Bool; soleConsumer d fn = let u = usesOf d fn in u.outside == 1 && not (u.fixed || u.observesReturn)
 
@@ -121,7 +118,7 @@ promotedGraph _ = Refl
 export immutableValuesST : UIRModule -> ST s (Ty -> Bool)
 immutableValuesST m = do
   let reuseDeps = \sm => inspectSum (FirstOrder SharedCall) (\sid, ids => Just (sid :: ids)) sm []
-  good <- filterListST !(closedSumsST reuseDeps (moduleTypeEnv m) []) (map fst m.sums)
+  good <- filterListST !(closedSumsST reuseDeps (moduleTypeEnvOf m) []) (map fst m.sums)
   let keys = ranks id good
   pure (\t => isJust (inspectTy (FirstOrder SharedCall) (\sid, _ => () <$ lookupKey sid keys) t ()))
 
@@ -231,7 +228,7 @@ discoverDemands src imports _ p0 linked =
         forPromisedSumsST fg (\sid => modifySTRef tbl (SM.delete sid))
         defs <- definitionTableST fg
         let dropSum = \t => case t of TSum sid => modifySTRef tbl (SM.delete sid); _ => pure ()
-            dropSrc = forEachST' (\u => whenJustST !(lookupST defs u) (dropSum . defTy))
+            dropSrc = \xs => forEachST xs (\u => whenJustST !(lookupST defs u) (dropSum . defTy))
             pinAll = \xs => unlessST (null xs) (modifySTRef pinnedRef (xs ++))
         forEachST fg.nodes (\nd => case nd.instr of
           InstExtCall _ => pinAll (collectSumIds nd.ty []) >> forEachST nd.src (\u => whenJustST !(lookupST defs u) (\d => pinAll (collectSumIds (defTy d) [])))
@@ -263,6 +260,3 @@ discoverDemands src imports _ p0 linked =
         fns' <- mapCheckedST (unboxFnST zSums active) m0.fns
         pure (fns' >>= \fs => map (\p => Pass.Revised (Measured p (observeCalls p.mod) Refl))
                 (openProgram PhPostDefunc imports ({ sums := sums', fns := fs } m0))))
-  where
-    forEachST' : (a -> ST s ()) -> List a -> ST s ()
-    forEachST' f xs = forEachST xs f
