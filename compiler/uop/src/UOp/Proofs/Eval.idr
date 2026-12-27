@@ -1364,7 +1364,7 @@ directConTagStep oracle prog self conId tagId callId r r2 xs sid cid vs h@(MkHea
           pairEq = trans (sym cEq) (rewrite plEq in Refl)
       in case pairEq of Refl => Refl
     tagStep Nothing plEq =
-      let 0 pairEq : Equal (vCell, hCell) (the (Value (TSum sid)) (VCell (At nx)), snd (allocate (Cell (MkCtorTag sid cid) (map Whole vs)) h))
+      let 0 pairEq : Equal (vCell, hCell) (the (Value (TSum sid)) (VCell (At nx)), MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) (map Whole vs)))) :: objs) cafs frs tr (S am) rc unc)
           pairEq = trans (sym cEq) (rewrite plEq in Refl)
       in case pairEq of Refl => rewrite equalNatSelf' nx in Refl
 
@@ -1399,7 +1399,7 @@ directConFieldStep oracle prog self fldId callId r2 sid cid idx fieldTy fv vs h@
              rewrite decEqTyRefl fieldTy in
              Refl
     go Nothing plEq =
-      let 0 pairEq : Equal (vCell, hCell) (the (Value (TSum sid)) (VCell (At nx)), snd (allocate (Cell (MkCtorTag sid cid) (map Whole vs)) h))
+      let 0 pairEq : Equal (vCell, hCell) (the (Value (TSum sid)) (VCell (At nx)), MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) (map Whole vs)))) :: objs) cafs frs tr (S am) rc unc)
           pairEq = trans (sym cEq) (rewrite plEq in Refl)
       in case pairEq of
            Refl =>
