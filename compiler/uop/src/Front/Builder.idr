@@ -1116,10 +1116,10 @@ guardFinBelow loc raw bnd b0 = do
 ||| Narrow a proved `FinBound b0 raw below` to `min below bnd`, omitting the
 ||| runtime guard ONLY when `below <= bnd`.
 export
-emitBelow : Loc -> (raw : UOpId) -> (below : Integer) -> (0 prf : FinBound b0 raw below) ->
-            (bnd : Integer) -> (b0 : FnBuilder) ->
+emitBelow : Loc -> (raw : UOpId) -> (below : Integer) -> (b0 : FnBuilder) ->
+            (0 prf : FinBound b0 raw below) -> (bnd : Integer) ->
             Either FrontErr (b1 : FnBuilder ** FinBound b1 raw (min below bnd))
-emitBelow loc raw below _ bnd b0 =
+emitBelow loc raw below b0 _ bnd =
   if below <= bnd then Right (b0 ** MkFinBound)
   else do
     (b1 ** _) <- guardFinBelow loc raw bnd b0
@@ -1129,11 +1129,11 @@ emitBelow loc raw below _ bnd b0 =
 ||| an unforgeable `FinBound` proof; narrows with a dominating guard whenever
 ||| `below > dstBnd` and emits zero guard when `below <= dstBnd`.
 export
-emitFinWrap : Loc -> (raw : UOpId) -> (below : Integer) -> (0 prf : FinBound b0 raw below) ->
-              (ty : Ty) -> (b0 : FnBuilder) -> Either FrontErr (UOpId, FnBuilder)
-emitFinWrap loc raw below prf ty b0 = do
+emitFinWrap : Loc -> (raw : UOpId) -> (below : Integer) -> (b0 : FnBuilder) ->
+              (0 prf : FinBound b0 raw below) -> (ty : Ty) -> Either FrontErr (UOpId, FnBuilder)
+emitFinWrap loc raw below b0 prf ty = do
   Just bnd <- pure (tyFinBound ty) | Nothing => Left (badOperand loc ("expected bounded Fin destination, got " ++ show ty))
-  (b1 ** _) <- emitBelow loc raw below prf bnd b0
+  (b1 ** _) <- emitBelow loc raw below b0 prf bnd
   case ty of
     TFin b => do
       (bits, b2) <- emitIntConvert loc (finBoundWidth b) Unsigned raw b1
@@ -1155,11 +1155,11 @@ emitFinSucc loc xU predTy dstTy b0 = do
   (sumU, b3) <- emitPrimAlu loc AluAdd (TInt w Unsigned) [wid, one] b2
   let nextBnd = fv.fvBound + 1
   if nextBnd <= pow2Width w
-    then emitFinWrap loc sumU nextBnd MkFinBound dstTy b3
+    then emitFinWrap loc sumU nextBnd b3 MkFinBound dstTy
     else do
       Just dstBnd <- pure (tyFinBound dstTy) | Nothing => Left (badOperand loc ("expected bounded Fin destination, got " ++ show dstTy))
       (b4 ** prf) <- guardFinBelow loc sumU dstBnd b3
-      emitFinWrap loc sumU dstBnd prf dstTy b4
+      emitFinWrap loc sumU dstBnd b4 prf dstTy
 
 ||| Construct the predecessor in a non-zero `FS` branch from an already-proved
 ||| `FinBound`, returning `CUnit` when `predTy = TUnit`.
@@ -1172,7 +1172,7 @@ emitFinPredNonZero _ _ _ _ _ TUnit b0 = Right (emitConst CUnit b0)
 emitFinPredNonZero loc raw w srcBnd _ predTy b0 = do
   let (oneU, b1) = emitConst (CBits w Unsigned 1) b0
   (subU, b2) <- emitPrimAlu loc AluSub (TInt w Unsigned) [raw, oneU] b1
-  emitFinWrap loc subU (max 0 (srcBnd - 1)) MkFinBound predTy b2
+  emitFinWrap loc subU (max 0 (srcBnd - 1)) b2 MkFinBound predTy
 
 checkCell : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr ()
 checkCell loc ci cell b = do
@@ -2085,7 +2085,7 @@ narrowBelowB loc x (Just below) ty b0 = do
       (raw, b3) <- emitCast loc CastNumNarrow (TInt W64 Unsigned) x b2
       Right (raw, natural, under, b3)
   (fits, b2) <- emitWhere loc natural under natural b1
-  Right (fits, \b => case ty of TBig => Right (x, b); TUnit => Right (emitConst CUnit b); _ => emitFinWrap loc raw below MkFinBound ty b, b2)
+  Right (fits, \b => case ty of TBig => Right (x, b); TUnit => Right (emitConst CUnit b); _ => emitFinWrap loc raw below b MkFinBound ty, b2)
 
 liveBelowB : Loc -> UOpId -> UOpId -> Ty -> FnBuilder -> FinChoiceB
 liveBelowB loc n x ty b = do
@@ -2204,7 +2204,7 @@ buildSynthRecipe recipe info =
           fv <- emitFinUnwrap loc xP srcTy b0
           let (bndU, b2) = emitConst (CBits fv.fvWidth Unsigned lim) fv.fvBuilder
           (okB, b3) <- emitPrimAlu loc AluULt TBool [fv.fvRaw, bndU] b2
-          branchMaybeB loc cNothing cJust okB (if dstTy == TBig then emitCast loc CastNumWiden TBig fv.fvRaw else emitFinWrap loc fv.fvRaw lim MkFinBound dstTy) b3
+          branchMaybeB loc cNothing cJust okB (if dstTy == TBig then emitCast loc CastNumWiden TBig fv.fvRaw else \b => emitFinWrap loc fv.fvRaw lim b MkFinBound dstTy) b3
     (RFinStrengthenDyn loc cNothing cJust dstTy, [nP, xP]) =>
       liveBelowB loc nP xP dstTy b0 >>= \(fits, value, b1) => branchMaybeB loc cNothing cJust fits value b1
     (RUnionFin loc armSpecs, [cell]) => do
@@ -2461,10 +2461,10 @@ coerceViaIntConvert : Loc -> Width -> Signedness -> (u : UOpId) -> (b0 : FnBuild
 coerceViaIntConvert loc w s u b0 = map (\r => (r ** MkCoercedVal)) (emitIntConvert loc w s u b0)
 
 export
-coerceViaFinWrap : Loc -> (raw : UOpId) -> (below : Integer) -> (0 prf : FinBound b0 raw below) ->
-                   (dstTy : Ty) -> (b0 : FnBuilder) ->
+coerceViaFinWrap : Loc -> (raw : UOpId) -> (below : Integer) -> (b0 : FnBuilder) ->
+                   (0 prf : FinBound b0 raw below) -> (dstTy : Ty) ->
                    Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 raw dstTy (Builtin.fst res) (Builtin.snd res))
-coerceViaFinWrap loc raw below prf dstTy b0 = map (\r => (r ** MkCoercedVal)) (emitFinWrap loc raw below prf dstTy b0)
+coerceViaFinWrap loc raw below b0 prf dstTy = map (\r => (r ** MkCoercedVal)) (emitFinWrap loc raw below b0 prf dstTy)
 
 export
 coerceViaFinToI64 : Loc -> (u : UOpId) -> (srcTy : Ty) -> (b0 : FnBuilder) ->
