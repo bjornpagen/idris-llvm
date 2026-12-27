@@ -1348,18 +1348,25 @@ export
                         , nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
                             [(TSum sid ** vCell)] hCell
                             = Done (Right (word W32 Unsigned (cast cid), hCell)) )
-directConTagStep oracle prog self conId tagId callId r r2 xs sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) =
-  ( conStepVal oracle prog self conId r xs sid cid vs h
-  , tagStep (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) Refl )
+directConTagStep oracle prog self conId tagId callId r r2 xs sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc)
+  with (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h) proof cEq
+  _ | (vCell, hCell) =
+        ( rewrite sym cEq in conStepVal oracle prog self conId r xs sid cid vs h
+        , tagStep (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) Refl )
   where
     0 tagStep : (m : Maybe (List Val)) ->
                 (0 plEq : UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h = m) ->
-                let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
-                in nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
-                     [(TSum sid ** vCell)] hCell
-                   = Done (Right (word W32 Unsigned (cast cid), hCell))
-    tagStep (Just _) plEq = rewrite plEq in Refl
-    tagStep Nothing plEq = rewrite plEq in rewrite equalNatSelf' nx in Refl
+                nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
+                  [(TSum sid ** vCell)] hCell
+                = Done (Right (word W32 Unsigned (cast cid), hCell))
+    tagStep (Just ps) plEq =
+      let 0 pairEq : Equal (vCell, hCell) (VPlain sid cid ps, h)
+          pairEq = trans (sym cEq) (rewrite plEq in Refl)
+      in case pairEq of Refl => Refl
+    tagStep Nothing plEq =
+      let 0 pairEq : Equal (vCell, hCell) (VCell (At nx), snd (allocate (Cell (MkCtorTag sid cid) (map Whole vs)) h))
+          pairEq = trans (sym cEq) (rewrite plEq in Refl)
+      in case pairEq of Refl => rewrite equalNatSelf' nx in Refl
 
 export
 0 directConFieldStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
@@ -1372,28 +1379,34 @@ export
                             (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
                             [(TSum sid ** vCell)] hCell
                           = Done (Right (fv, hCell))
-directConFieldStep oracle prog self fldId callId r2 sid cid idx fieldTy fv vs h@(MkHeap nx objs cafs frs tr am rc unc) hit =
-  go (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) Refl
+directConFieldStep oracle prog self fldId callId r2 sid cid idx fieldTy fv vs h@(MkHeap nx objs cafs frs tr am rc unc) hit
+  with (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h) proof cEq
+  _ | (vCell, hCell) = go (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) Refl
   where
     0 go : (m : Maybe (List Val)) ->
            (0 plEq : UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h = m) ->
-           let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
-           in nextWith oracle prog self
-                (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
-                [(TSum sid ** vCell)] hCell
-              = Done (Right (fv, hCell))
+           nextWith oracle prog self
+             (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
+             [(TSum sid ** vCell)] hCell
+           = Done (Right (fv, hCell))
     go (Just ps) plEq =
-      rewrite plEq in
-      rewrite plainMapWhole (MkCtorTag sid cid) vs ps h plEq in
-      rewrite hit in
-      rewrite decEqTyRefl fieldTy in
-      Refl
+      let 0 pairEq : Equal (vCell, hCell) (VPlain sid cid ps, h)
+          pairEq = trans (sym cEq) (rewrite plEq in Refl)
+      in case pairEq of
+           Refl =>
+             rewrite plainMapWhole (MkCtorTag sid cid) vs ps h plEq in
+             rewrite hit in
+             rewrite decEqTyRefl fieldTy in
+             Refl
     go Nothing plEq =
-      rewrite plEq in
-      rewrite equalNatSelf' nx in
-      rewrite headDropMapWhole idx vs (fieldTy ** fv) hit in
-      rewrite decEqTyRefl fieldTy in
-      Refl
+      let 0 pairEq : Equal (vCell, hCell) (VCell (At nx), snd (allocate (Cell (MkCtorTag sid cid) (map Whole vs)) h))
+          pairEq = trans (sym cEq) (rewrite plEq in Refl)
+      in case pairEq of
+           Refl =>
+             rewrite equalNatSelf' nx in
+             rewrite headDropMapWhole idx vs (fieldTy ** fv) hit in
+             rewrite decEqTyRefl fieldTy in
+             Refl
 
 export
 0 directFreshCellDropEquiv : (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
