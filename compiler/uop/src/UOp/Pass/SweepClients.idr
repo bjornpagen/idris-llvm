@@ -1107,20 +1107,22 @@ ctDistinctAfter =
               SweepClients.ctBeforeMod SweepClients.ctAfterMod lB lA
               [SweepClients.ctCallerB, SweepClients.ctWorkerB] [SweepClients.ctCallerA, SweepClients.ctWorkerA]
 ctPosPlan lB lA bodyObs =
-  let 0 edit = MkCoupledTransferEdit
-                 SweepClients.ctCallerB SweepClients.ctCallerA SweepClients.ctWorkerB SweepClients.ctWorkerA
-                 0 SweepClients.ctSiteB SweepClients.ctSiteA [(SweepClients.ctSiteB, SweepClients.ctSiteA)]
-                 (ctIdNeq (\case Refl impossible)) Refl Refl
-                 (\case Here impossible)
-                 Refl Refl Refl Refl Refl
-                 [Refl, Refl]
-                 (SweepClients.ctCallB ** (Here, Refl, Refl))
-                 [[(), (), ()], [Right (Refl, Refl, Refl), (), ()]]
-                 Refl
-                 (SweepClients.ctTailA ** (Here, Refl, Refl))
-                 [[(), ()], [Refl]]
-                 bodyObs
-  in CPCons (CECoupledTransfer edit) CPNil
+  CPCons
+    (CECoupledTransfer
+      (MkCoupledTransferEdit
+         SweepClients.ctCallerB SweepClients.ctCallerA SweepClients.ctWorkerB SweepClients.ctWorkerA
+         0 SweepClients.ctSiteB SweepClients.ctSiteA [(SweepClients.ctSiteB, SweepClients.ctSiteA)]
+         (ctIdNeq (\case Refl impossible)) Refl Refl
+         (\case Here impossible)
+         Refl Refl Refl Refl Refl
+         [Refl, Refl]
+         (SweepClients.ctCallB ** (Here, Refl, Refl))
+         [[(), (), ()], [Right (Refl, Refl, Refl), (), ()]]
+         Refl
+         (SweepClients.ctTailA ** (Here, Refl, Refl))
+         [[(), ()], [Refl]]
+         bodyObs))
+    CPNil
 
 0 ctPosTransfer :
   {0 imports : RustRegistry} -> {0 hw : HwTarget} -> {0 src : SourceGraph hw imports} ->
@@ -1200,13 +1202,13 @@ ctFoldBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId)
 ctFoldAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [ctFoldCallerA, ctFoldGenFn]
 
 0 ctFoldRetDead : UnreferencedIn SweepClients.ctFoldRetId SweepClients.ctFoldAfterMod.fns
-ctFoldRetDead _ Here _ Here _ eq = absurd eq
-ctFoldRetDead _ Here _ (There Here) _ eq = absurd eq
-ctFoldRetDead _ Here _ (There (There p)) _ _ = absurd p
-ctFoldRetDead _ (There Here) _ Here _ eq = absurd eq
-ctFoldRetDead _ (There Here) _ (There Here) _ eq = absurd eq
-ctFoldRetDead _ (There Here) _ (There (There p)) _ _ = absurd p
-ctFoldRetDead _ (There (There p)) _ _ _ _ = absurd p
+ctFoldRetDead _ Here _ Here _ Refl eq = case cong (.ordinal) eq of {}
+ctFoldRetDead _ Here _ (There Here) _ eq _ = absurd eq
+ctFoldRetDead _ Here _ (There (There p)) _ _ _ = absurd p
+ctFoldRetDead _ (There Here) _ Here _ eq _ = absurd eq
+ctFoldRetDead _ (There Here) _ (There Here) _ eq _ = absurd eq
+ctFoldRetDead _ (There Here) _ (There (There p)) _ _ _ = absurd p
+ctFoldRetDead _ (There (There p)) _ _ _ _ _ = absurd p
 
 0 ctPosFoldsOnly :
   {0 imports : RustRegistry} -> {0 hw : HwTarget} -> {0 src : SourceGraph hw imports} ->
@@ -1248,16 +1250,29 @@ wcBeforeMod, wcAfterMod : UIRModule
 wcBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [wcWorkerB, wcCallerB]
 wcAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [wcWorkerA, wcCallerA]
 
+0 wcValRaw : Val -> Integer
+wcValRaw (TInt W64 Signed ** VBits W64 Signed x) = rawBits x
+wcValRaw _ = 0
+
 0 wcVal10Neq20 : the Val (TInt W64 Signed ** word W64 Signed 10) = (TInt W64 Signed ** word W64 Signed 20) -> Void
-wcVal10Neq20 eq =
-  let 0 eqInt : rawBits (bitsWord W64 10) = rawBits (bitsWord W64 20)
-      eqInt = cong (\v => case v of (TInt W64 Signed ** VBits W64 Signed x) => rawBits x; _ => 0) eq
-  in case eqInt of {}
+wcVal10Neq20 eq = case cong wcValRaw eq of {}
+
+0 evalBefore10Step : (oracle : HostOracle) -> (0 acc : Accessible LT 4) ->
+                     (h1 : Heap ** r : FuelRem 4 **
+                       evalRegionWith oracle 4 acc SweepClients.wcBeforeMod.fns SweepClients.wcCallerB
+                         SweepClients.wcCallerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
+                         = Right ((TInt W64 Signed ** word W64 Signed 10), h1, r))
+evalBefore10Step _ (Access rec) with (rec 3 (LTESucc reflexive))
+  _ | Access rec2 with (rec2 2 (LTESucc reflexive))
+    _ | Access rec3 with (rec3 1 (LTESucc reflexive))
+      _ | Access _ = (_ ** _ ** Refl)
 
 0 evalBefore10 : (oracle : HostOracle) ->
                  (h1 : Heap ** runFnWith oracle 4 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
                                  = OutReturned (TInt W64 Signed ** word W64 Signed 10) h1)
-evalBefore10 _ = (_ ** Refl)
+evalBefore10 oracle =
+  let 0 (h1 ** _ ** eq) = evalBefore10Step oracle (sizeAccessible 4)
+  in (h1 ** rewrite eq in Refl)
 
 0 evalAfter20 : (oracle : HostOracle) -> (j : Nat) -> (0 acc : Accessible LT (S (S j))) ->
                 (r : FuelRem (S (S j)) **
@@ -1293,7 +1308,7 @@ wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
     go _ (S Z ** fin2 ** _) = case fin2 of {}
     go eqB (S (S j) ** fin2 ** m) =
       let 0 (r ** eqA) = evalAfter20 oracle j (sizeAccessible (S (S j)))
-      in checkRet h1 (rewrite sym eqB in rewrite sym eqA in m)
+      in checkRet h1 (rewrite eqA in m)
 
 0 wcWrongConstBlocked :
   {0 imports : RustRegistry} -> {0 plain : List Nat} ->
