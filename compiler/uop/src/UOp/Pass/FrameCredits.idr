@@ -4,7 +4,6 @@
 ||| Link each receipt to the actual save, selected arm and restored binders.
 module UOp.Pass.FrameCredits
 
-import Concurrent.Parallel
 import Data.DPair
 import Data.List
 import Data.Maybe

@@ -7,14 +7,10 @@
 module UOp.Pass.DropSpec
 
 import Data.DPair
-import Data.Fin
 import Data.List
-import Data.List.Quantifiers
 import Data.Maybe
-import Concurrent.Parallel
 import Linear.ST
 import UOp.Arena
-import UOp.ExtSym
 import UOp.Op
 import UOp.Types
 import public UOp.Pass.Layout
@@ -453,11 +449,8 @@ computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
   unsized <- newSTArray {s} table.sumCount (the (Maybe (UnsizedCellST s)) Nothing)
   depsRef <- newSTRef (the (List (Nat, Maybe Nat, Nat, Nat)) [])
   anyMarkedRef <- newSTRef False
-  let lookupSC : Nat -> Nat -> Maybe (SumLayoutInfo, CtorLayout)
-      lookupSC sid cid = do
-        si <- findSum sid table
-        cl <- findCtor cid si
-        Just (si, cl)
+  let findCtorOf : Nat -> Nat -> Maybe CtorLayout
+      findCtorOf sid cid = findSum sid table >>= findCtor cid
       markRaw : Nat -> ST s ()
       markRaw sid = whenJustST (sumPosition sid table) (\(Element sl ok) =>
         writeSTArray unsized sl {ok} (Just RawCell) >> writeSTRef anyMarkedRef True)
@@ -482,7 +475,7 @@ computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
           unlessST (keepsTag plan) $ case nd.src of
             tok :: _ => do
               let dstBytes = do
-                    (_, cl) <- lookupSC sid cid
+                    cl <- findCtorOf sid cid
                     if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
               orig <- case !(lookupST defs tok) of
                 Just (Result rst) => case (rst.instr, rst.src) of
@@ -494,7 +487,7 @@ computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
                       _ => Nothing
                   (InstReset (TakeFields srcSid srcCid), _) =>
                     pure $ do
-                      (_, cl) <- lookupSC srcSid srcCid
+                      cl <- findCtorOf srcSid srcCid
                       if ctorIsAtom cl then Nothing else Just [(srcSid, Just srcCid, ctorTotalBytes cl)]
                   _ => pure Nothing
                 _ => pure Nothing

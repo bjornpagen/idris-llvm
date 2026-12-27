@@ -11,14 +11,12 @@ import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
-import UOp.Effects
 import UOp.Emit.Analysis
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
 import UOp.Emit.LLVM.ScalarOps
 import UOp.Emit.LLVM.CellOps
-import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.STTables

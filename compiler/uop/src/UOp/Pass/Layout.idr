@@ -22,7 +22,6 @@ import UOp.Bits
 import UOp.ExtSym
 import public UOp.HashName
 import UOp.Op
-import UOp.Pass.InlineGraph
 import UOp.Pass.OptNotes
 import UOp.Pass.STTables
 import UOp.TargetProofs
@@ -110,14 +109,6 @@ wordBytes = 8
 public export
 builderBytes : Nat
 builderBytes = 32
-
-public export
-maxPureAtomNiches : Nat
-maxPureAtomNiches = 4095
-
-public export
-maxCellPointerNiches : Nat
-maxCellPointerNiches = 256
 
 public export
 moduleTypeEnvOf : UIRModule -> TypeEnv
@@ -1246,18 +1237,17 @@ countCtors z i (fs :: rest) =
   let (p, a, sole) = countCtors z (S i) rest
   in if ctorAllZero z fs then (p, S a, sole) else (S p, a, i)
 
-public export
 classifySumWith : (Nat -> Bool) -> List (List Ty) -> SumRepr
 classifySumWith _ [] = SLZeroWord
 classifySumWith z [fs] = if ctorAllZero z fs then SLZeroWord else SLSingle
 classifySumWith z ctorsList =
   let (payloadCtors, atomCtors, solePayload) = countCtors z 0 ctorsList
   in if payloadCtors == 0 then
-       case (decLTE 2 atomCtors, decLTE atomCtors maxPureAtomNiches) of
+       case (decLTE 2 atomCtors, decLTE atomCtors 4095) of
          (EYes p2, EYes pMax) => SLPureEnum atomCtors {nonTrivial = p2} {fitsGuardPage = pMax}
          _ => SLTagged
      else if payloadCtors == 1 then
-       case (decLTE 1 atomCtors, decLTE atomCtors maxCellPointerNiches) of
+       case (decLTE 1 atomCtors, decLTE atomCtors 256) of
          (EYes p1, EYes pMax) => SLPtrNiche solePayload atomCtors {hasAtom = p1} {fitsNiche = pMax}
          _ => SLTagged
      else SLTagged
@@ -1769,12 +1759,11 @@ buildSealedSumVecWithCount tbl plan defaultVal step = runST (\s => do
   forEachST (layoutPlanLeafFirst plan) (\fi =>
     whenST (isNothing !(readSTRef errRef)) $ do
       let si = index1 tbl.bySlot fi
-      deps <- foldListST (\acc, d => case sumPosition d tbl of
-        Just (Element sl ok) =>
-          ifST !(testBitST seen sl)
-            (pure ((d, !(readSTArray arr sl {ok})) :: acc))
-            (pure acc)
-        Nothing => pure acc) [] (rawByValueDeps si)
+      deps <- foldListST (\acc, c =>
+        let sl = finToNat c in
+        ifST !(testBitST seen sl)
+          (pure (((index1 tbl.bySlot c).sumId, !(readSTArray arr sl {ok = finLT c})) :: acc))
+          (pure acc)) [] (layoutPlanEntry plan fi).byValueFields
       modifySTRef cntRef S
       case step (\sid => List.lookup sid deps) si of
         Left e  => writeSTRef errRef (Just e)
@@ -1998,13 +1987,13 @@ classifyAllSums mod tgt = runST (\s => do
     pickCyclicNullPtr : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> Nat -> SumRepr -> List (List Ty) -> SumRepr
     pickCyclicNullPtr isZ coarseFn sid fallback cs = fromMaybe fallback $ do
       [fs0, fs1] <- pure cs | _ => Nothing
-      (_, _, fs) <- case (ctorAllZero isZ fs0, ctorAllZero isZ fs1) of
+      (atomC, payC, fs) <- case (ctorAllZero isZ fs0, ctorAllZero isZ fs1) of
         (True, False) => Just (the Nat 0, the Nat 1, fs1)
         (False, True) => Just (1, 0, fs0)
         _ => Nothing
       [(idx, TSum inner)] <- pure (nonZeroSlots isZ fs) | _ => Nothing
       guard (inner /= sid && maybe False (\r => r == SLSingle || r == SLTagged) (coarseFn inner))
-      pure (SLNullPtrOption (if ctorAllZero isZ fs0 then 0 else 1) (if ctorAllZero isZ fs0 then 1 else 0) idx (TSum inner))
+      pure (SLNullPtrOption atomC payC idx (TSum inner))
 
     pickInline : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> (Nat -> Nat) -> (Nat -> Bool) ->
                  SumRepr -> List (List Ty) -> (SumRepr, Nat, Bool)

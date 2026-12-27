@@ -3,7 +3,6 @@
 ||| Expand reset/reuse and check its branch-local ownership transfers.
 module UOp.Pass.ExpandReuse
 
-import Array.Core
 import Data.Bits
 import Data.Either
 import Data.List.Elem
@@ -15,7 +14,6 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Decidable.Equality
-import Concurrent.Parallel
 import Linear.ST
 import UOp.Arena
 import UOp.Pass

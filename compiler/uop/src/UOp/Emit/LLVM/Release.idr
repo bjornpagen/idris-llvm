@@ -90,7 +90,7 @@ export
 
 export
 slotOfSum : (tbl : LayoutTable) -> Nat -> Maybe (Fin tbl.sumCount)
-slotOfSum tbl sid = sumSlot sid tbl >>= checkIndex tbl.sumCount
+slotOfSum tbl sid = sumSlotFin sid tbl
 
 ||| Build sealed O(1) `SumOrder` directly from A6's proved `LayoutPlan tbl`
 ||| in a single `layoutPlanEvalOrder` pass (zero reachability or SCC rebuild).

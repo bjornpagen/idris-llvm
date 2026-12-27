@@ -11,7 +11,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Effects
 import UOp.Emit.Analysis
-import UOp.TargetProofs
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast

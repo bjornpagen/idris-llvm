@@ -15,7 +15,6 @@ import Data.String
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
-import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.TargetProofs

@@ -84,20 +84,3 @@ namespace Pipeline
   export
   takeInput : (1 job : Start at context subject) -> (Taken subject -> r) -> r
   takeInput (Begin _ _ x _ _ _ _) use = use (Given x)
-
-  public export
-  data StageEvidence : (0 at : Boundary) -> (0 _ : a) -> Type where
-    Evidenced : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-                {0 src : SourceGraph hw imports} ->
-                {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 before : UIRModule} ->
-                (x : a) ->
-                (0 proj : a -> UIRModule) ->
-                (0 prev : Revision src Nothing pl PhPreDefunc p src.input.mod before) ->
-                (0 matchMod : proj x = before) ->
-                (0 linked : LinkedProof p imports before) ->
-                StageEvidence at x
-
-  export
-  takeStage : (1 job : Start at context subject) -> (StageEvidence at subject -> r) -> r
-  takeStage (Begin _ _ x proj prev matchMod linked) use =
-    use (Evidenced x proj prev matchMod linked)

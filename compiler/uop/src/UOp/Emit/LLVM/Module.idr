@@ -16,7 +16,6 @@ import System.File
 import UOp.Arena
 import UOp.TargetProofs
 import UOp.Pass.Pipeline
-import Front
 import UOp.Emit.Error
 import UOp.Emit.Wasm
 import UOp.Emit.LLVM.Types

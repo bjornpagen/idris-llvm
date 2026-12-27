@@ -5,7 +5,6 @@
 ||| worklist backward liveness fixpoint for Perceus.
 module UOp.Pass.PerceusLive
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -291,16 +290,14 @@ markContainersST idx sc pending marks u = do
         Live seen => do
           False <- testBitST seen v | True => pure ()
           setBitST seen v
-          _ <- pushSTVec pending v
-          pure ()
+          ignore (pushSTVec pending v)
         Needed seen dirty => discoverST seen dirty pending v
         Last tags dirty tag => do
           prev <- fromMaybe 0 <$> readIdTable tags v
           whenST (prev < tag) $ do
-            whenST (prev == 0) (do _ <- pushSTVec dirty v; pure ())
+            whenST (prev == 0) (ignore (pushSTVec dirty v))
             writeIdTable tags v tag
-            _ <- pushSTVec pending v
-            pure ()
+            ignore (pushSTVec pending v)
 
 markLiveIntoST : FnIndexST s -> PerceusScopeST s -> STSet UOpId s -> STVec s UOpId -> UOpId -> ST s ()
 markLiveIntoST idx sc live stk = markContainersST idx sc stk (Live live)
@@ -448,8 +445,7 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
                       (markFwd t >> ignore (pushSTVec nexts t))))
               toListSTVec nexts
         initVec <- newSTVec 8
-        whenJustST !(lookupST rgnOutTgts r) (\ts => classifyTgts ts >>= flip forEachST (\t => ignore (pushSTVec initVec t)))
-        forEachST descRgns (\d => whenJustST !(lookupST rgnOutTgts d) (\ts => classifyTgts ts >>= flip forEachST (\t => ignore (pushSTVec initVec t))))
+        forEachST (r :: descRgns) (\d => whenJustST !(lookupST rgnOutTgts d) (\ts => classifyTgts ts >>= \ns => forEachST ns (ignore . pushSTVec initVec)))
         initTgts <- toListSTVec initVec
         ignore $ visitOnceCheckedST idx.rgnCap initTgts (\cur =>
           maybe (pure []) classifyTgts !(lookupST rgnOutTgts cur))

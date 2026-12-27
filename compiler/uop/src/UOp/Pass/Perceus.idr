@@ -6,7 +6,6 @@
 ||| promise verification, and linked memory planning on `Linear.ST`.
 module UOp.Pass.Perceus
 
-import Array.Core
 import Data.Bits
 import Data.SortedSet as SS
 import Data.Fin
@@ -28,7 +27,6 @@ import UOp.Pass.Demand
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
-import UOp.Pass.InlineUtil
 import UOp.Pass.STTables
 import UOp.Pass.Tail
 import UOp.Props

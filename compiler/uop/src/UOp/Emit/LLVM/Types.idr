@@ -16,8 +16,7 @@ import Linear.ST
 import Linear.String.Iterator as StrIter
 import UOp.Arena
 import UOp.Bits
-import UOp.Effects
-import public UOp.Emit.LLVM.PieceLayout
+import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Shard
 import public UOp.Emit.Stack
@@ -28,9 +27,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Pass.DropSpec
 import UOp.Pass.FrameCycles
-import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
-import Front
 import UOp.Pass.Pipeline
 import UOp.Pass.STTables
 import UOp.Props
@@ -523,7 +520,6 @@ needsSmallIntExt tp =
 
 ||| Small-integer C-ABI extension for a source type on `tp`.
 ||| Required on BOTH declarations and call sites across macOS arm64, Linux, and Wasm64.
-public export
 cAbiExt : TargetProfile -> Ty -> AbiExt
 cAbiExt tp ty = if not (needsSmallIntExt tp) then ExtNone else case ty of
   TBool             => ExtZExt
