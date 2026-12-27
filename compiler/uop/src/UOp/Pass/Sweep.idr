@@ -344,15 +344,6 @@ isArrayMutation nd = nd.op == OpExchange || nd.op == OpArrayUpdate
 0 notBuildOp : {0 o : Op} -> (o == OpArrayBuild) = False -> o = OpArrayBuild -> Void
 notBuildOp eq Refl = absurd eq
 
-fitsExtents : (UOpId -> Maybe Integer) -> Integer -> List UOpId -> Bool
-fitsExtents _     capacity []        = capacity > 0
-fitsExtents upper capacity (u :: us) = case upper u of
-  Nothing => False
-  Just k  => if k < 0 then False
-             else if k == 0 then True
-             else if k > capacity then False
-             else fitsExtents upper (capacity `div` k) us
-
 public export
 data PullLookupError
   = ErrMissingBuildBody UOpId RegionId

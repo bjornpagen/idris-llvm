@@ -147,11 +147,6 @@ refineBoolST cap nodes args aliases vis startScrut startVal dbm = go cap.size st
     isDbmScalarTy (TFin _)   = True
     isDbmScalarTy _          = False
 
-    lookupTyST : UOpId -> ST s (Maybe Ty)
-    lookupTyST u = case !(lookupNatMap nodes u) of
-      Just sn => pure (Just sn.ty)
-      Nothing => map (map argTy) (lookupNatMap args u)
-
     unwrapSignedBitcast : UOpId -> ST s (UOpId, Bool)
     unwrapSignedBitcast u = do
       Just nd <- lookupNatMap nodes u | Nothing => pure (u, False)
@@ -161,7 +156,7 @@ refineBoolST cap nodes args aliases vis startScrut startVal dbm = go cap.size st
           let checkTy = \ty => case ty of
                 TInt w' Signed => if w == w' then (src, True) else (u, False)
                 _ => (u, False)
-          map (maybe (u, False) checkTy) (lookupTyST src)
+          map (maybe (u, False) checkTy) (lookupValueTyST nodes args src)
         _ => pure (u, False)
 
     refineUnsignedRange : UOpId -> UOpId -> Int -> ST s ()
@@ -193,8 +188,8 @@ refineBoolST cap nodes args aliases vis startScrut startVal dbm = go cap.size st
           AluSLe => ifST val (addVarDiffDbm dbm a b 0) (addVarDiffDbm dbm b a (-1))
           AluULt => whenST val (refineUnsignedRange a b (-1))
           AluULe => whenST val (refineUnsignedRange a b 0)
-          AluEq  => whenST val (whenST !(map (maybe False isDbmScalarTy) (lookupTyST a)) (addAliasDbm dbm a b))
-          AluNe  => unlessST val (whenST !(map (maybe False isDbmScalarTy) (lookupTyST a)) (addAliasDbm dbm a b))
+          AluEq  => whenST val (whenST !(map (maybe False isDbmScalarTy) (lookupValueTyST nodes args a)) (addAliasDbm dbm a b))
+          AluNe  => unlessST val (whenST !(map (maybe False isDbmScalarTy) (lookupValueTyST nodes args a)) (addAliasDbm dbm a b))
           _ => pure ()
       _ => pure ())
 

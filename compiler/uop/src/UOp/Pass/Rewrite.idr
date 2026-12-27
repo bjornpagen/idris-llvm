@@ -16,6 +16,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.Op
 import UOp.Pass
 import public UOp.Pass.Dce
@@ -118,19 +119,30 @@ record RwST (0 s : Type) where
   moves : STMap RegionId s RegionId
   nextId : STRef s (Bound Definitions)
   aliases : STMap UOpId s UOpId
-  aliasVis : STSet UOpId s
-  pureVisiting : STSet UOpId s
+  aliasVis : STRef s (Bound Definitions, STSet UOpId s)
+  pureVisiting : STMap UOpId s ()
   rgnCap : Bound Regions
   rgnVis : STSet RegionId s
   keepBinding : STSet UOpId s
   pureDone : STMap UOpId s ()
   foldedRef, csedRef, guardsRef, switchesRef : STRef s Nat
 
+aliasVisForST : RwST s -> ST s (Bound Definitions, STSet UOpId s)
+aliasVisForST st = do
+  n <- readSTRef st.nextId
+  (cap, vis) <- readSTRef st.aliasVis
+  ifST (n.size <= cap.size)
+    (pure (n, vis))
+    (do let nextCap = boundAt (max n.size (cap.size + cap.size))
+        vis' <- newSTBitSet nextCap
+        writeSTRef st.aliasVis (nextCap, vis')
+        pure (n, vis'))
+
 resolveSt : RwST s -> UOpId -> ST s (Either RewriteError UOpId)
 resolveSt st u = do
-  n <- readSTRef st.nextId
+  (n, vis) <- aliasVisForST st
   map (maybe (Left (ErrPureDepCycle u)) Right)
-      (resolveSubstCapST n st.aliases st.aliasVis (const (pure True)) u)
+      (resolveSubstCapST n st.aliases vis (const (pure True)) u)
 
 setAliasSt : RwST s -> UOpId -> UOpId -> ST s ()
 setAliasSt st from to = whenST (from /= to) (insertNatMap st.aliases from to)
@@ -144,8 +156,8 @@ allocConstSt st home cv = do
 recordFactsSt : RwST s -> GuardZone s -> UOpId -> ST s ()
 recordFactsSt _ Nothing _ = pure ()
 recordFactsSt st (Just dbm) u = do
-  cap <- readSTRef st.nextId
-  recordScalarFactsST cap st.nodes st.aliases st.aliasVis u dbm
+  (cap, vis) <- aliasVisForST st
+  recordScalarFactsST cap st.nodes st.aliases vis u dbm
 
 foldToAliasST : RwST s -> GuardZone s -> UOpId -> UOpId -> ST s (Either RewriteError UOpId)
 foldToAliasST st dbm u raw = do
@@ -257,12 +269,12 @@ mutual
     Right u <- resolveSt st rawU | Left err => pure (Left err)
     ifST !(containsNatMap st.pureDone u)
       (do whenJustST dbm (\z => whenST (isNothing !(lookupVarDbm z u)) (recordFactsSt st dbm u)); pure (Right (u, sc)))
-      (do False <- testBitST st.pureVisiting u | True => pure (Left (ErrPureDepCycle u))
+      (do False <- containsNatMap st.pureVisiting u | True => pure (Left (ErrPureDepCycle u))
           Just nd <- lookupNatMap st.nodes u | Nothing => do
             Just _ <- lookupNatMap st.args u | Nothing => pure (Left (ErrMissingRef u))
             pure (Right (u, sc))
           if not (floatingRecipe nd) then pure (Right (u, sc)) else do
-            setBitST st.pureVisiting u
+            insertNatMap st.pureVisiting u ()
             res <- do
               Right (rSrc, sc1) <- resolvePureListST fuel sc dbm nd.src st | Left err => pure (Left err)
               home <- movedHome st.moves nd.home
@@ -283,7 +295,7 @@ mutual
                 SimpRecipe plan => do
                   Right (v, sc2) <- install st nd1.home dbm sc1 plan | Left err => pure (Left err)
                   map (map (\r => (r, sc2))) (foldToAliasST st dbm u v)
-            clearBitST st.pureVisiting u
+            deleteNatMap st.pureVisiting u
             pure res)
 
   resolvePureListST : Nat -> ScopeStack -> GuardZone s -> (xs : List UOpId) -> RwST s -> ST s (Either RewriteError (Remap xs, ScopeStack))
@@ -442,8 +454,8 @@ mutual
       (InstGuard kind _ _, _) => do
         let Just check = guardCondition kind nd1.src | Nothing => pure keep
         used <- testBitST st.keepBinding sid
-        cap <- readSTRef st.nextId
-        red <- if used || not full then pure False else checkGuardRedundantST cap st.nodes st.aliases st.aliasVis check dbm
+        (cap, aVis) <- aliasVisForST st
+        red <- if used || not full then pure False else checkGuardRedundantST cap st.nodes st.aliases aVis check dbm
         sc2 <- case (check.condition, !(map (liveTag sc1) (lookupNatMap st.nodes check.subject))) of
           (MatchesTag rhs, Just cell) => case !(constantST st rhs) of
             Just (CBits W32 Unsigned i) => pure (remember cell (CheckedTag (maskBits W32 i)) sc1)
@@ -536,12 +548,12 @@ mutual
             let subject = liveTag sc2 msn
             errRef <- newSTRef (the (Maybe RewriteError) Nothing)
             forEachST (switchEntries arms defR) (\(armR, fact) => whenST (isNothing !(readSTRef errRef)) $ do
-              cap <- readSTRef st.nextId
+              (cap, aVis) <- aliasVisForST st
               let entry = case (subject, fact) of
                     (Just u, SoleKey k) => remember u (CheckedTag k) sc2
                     (Just u, _) => if armR == defR && isNothing (lookupCon sc2 u) then remember u (DefaultEdgeOf arms defR) sc2 else sc2
                     _ => sc2
-              res <- withSwitchEntryST cap st.nodes st.args st.aliases st.aliasVis dbm scrut (ty == Just TBool) fact (rewriteRegionST rgnFuel armR entry dbm st)
+              res <- withSwitchEntryST cap st.nodes st.args st.aliases aVis dbm scrut (ty == Just TBool) fact (rewriteRegionST rgnFuel armR entry dbm st)
               case res of Left e => writeSTRef errRef (Just e); Right () => pure ())
             pure (maybe (Right ()) Left !(readSTRef errRef))
       _ => fin $> Right ()
@@ -588,17 +600,17 @@ walkBodyST rules rows fg = do
   forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
   args <- case rules of SwitchesOnly => newSTTable emptyBound; _ => argumentTableST nCap fg.regions
   aVis <- newSTBitSet scratch
-  pVis <- newSTBitSet scratch
+  aVisRef <- newSTRef (scratch, aVis)
+  pVis <- newSTNatMap scratch
   rVis <- newSTBitSet rCap
-  let st = MkRwST rules rows tails nodes args rgns moves nextRef aliases aVis pVis rCap rVis keep pDone fRef cRef gRef sRef
+  let st = MkRwST rules rows tails nodes args rgns moves nextRef aliases aVisRef pVis rCap rVis keep pDone fRef cRef gRef sRef
   dbm <- case rules of Optimizing _ _ _ => ifST need (map Just newSTDbm) (pure Nothing); _ => pure Nothing
   Right () <- rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st | Left err => pure (Left err)
   fC <- readSTRef fRef
   cC <- readSTRef cRef
   gC <- readSTRef gRef
   sC <- readSTRef sRef
-  finalCap <- readSTRef st.nextId
-  remapVis <- ifST (finalCap.size == scratch.size) (pure st.aliasVis) (newSTBitSet finalCap)
+  (finalCap, remapVis) <- aliasVisForST st
   let remapped : UOpNode -> ST s (Either RewriteError UOpNode)
       remapped nd = do
         h <- if sC == 0 then pure nd.home else movedHome moves nd.home

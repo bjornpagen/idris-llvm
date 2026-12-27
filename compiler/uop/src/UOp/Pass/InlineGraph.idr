@@ -120,12 +120,12 @@ orMissing : (k -> e) -> (k -> ST s (Maybe a)) -> k -> ST s (Either e a)
 orMissing missing find key = map (maybe (Left (missing key)) Right) (find key)
 
 -- Cycle-detecting region ancestry walk (clears visited bits on exit, fails closed on cycle).
-walkAncestorST : Nat -> STSet RegionId s -> (RegionNode -> Bool) ->
+walkAncestorST : Nat -> STSet RegionId s ->
                  STMap RegionId s RegionNode -> List RegionId -> RegionId -> RegionId -> ST s Bool
-walkAncestorST Z vis _ _ path _ _ = do
+walkAncestorST Z vis _ path _ _ = do
   forEachST path (clearBitST vis)
   pure False
-walkAncestorST (S k) vis blocked rm path cur anc =
+walkAncestorST (S k) vis rm path cur anc =
   if cur == anc then do
     forEachST path (clearBitST vis)
     pure True
@@ -137,20 +137,11 @@ walkAncestorST (S k) vis blocked rm path cur anc =
     Just rn <- lookupST rm cur | Nothing => do
       forEachST (cur :: path) (clearBitST vis)
       pure False
-    ifST (blocked rn)
-      (do forEachST (cur :: path) (clearBitST vis)
-          pure False)
-      (case rn.parent of
-         Nothing => do
-           forEachST (cur :: path) (clearBitST vis)
-           pure False
-         Just p => walkAncestorST k vis blocked rm (cur :: path) p anc)
-
-public export
-isRgnDescendantST : Bound Regions -> STSet RegionId s -> STMap RegionId s RegionNode ->
-                    RegionId -> RegionId -> ST s Bool
-isRgnDescendantST rCap vis rm cur anc =
-  walkAncestorST rCap.size vis (const False) rm [] cur anc
+    case rn.parent of
+      Nothing => do
+        forEachST (cur :: path) (clearBitST vis)
+        pure False
+      Just p => walkAncestorST k vis rm (cur :: path) p anc
 
 public export
 collectSubtreeRegionsST : Bound Regions -> STMap RegionId s (List RegionId) -> RegionId -> ST s (List RegionId)
@@ -217,7 +208,7 @@ findKnownConST : Bound Regions -> STSet RegionId s -> STMap UOpId s UOpNode ->
                  STMap RegionId s RegionNode -> RegionId -> UOpId -> ST s (Maybe (Nat, Nat, List UOpId))
 findKnownConST rCap vis nm rm curR val = do
   Just nd <- lookupST nm val | Nothing => pure Nothing
-  True <- isRgnDescendantST rCap vis rm curR nd.home | False => pure Nothing
+  True <- walkAncestorST rCap.size vis rm [] curR nd.home | False => pure Nothing
   let Just (sid, cid) = matchConOrAtom nd | Nothing => pure Nothing
   pure (Just (sid, cid, if nd.op == OpCon then nd.src else []))
 

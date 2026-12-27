@@ -392,17 +392,7 @@ export
 literalExtentST : STMap UOpId s UOpNode -> UOpId -> ST s (Maybe Integer)
 literalExtentST nodes u = map (>>= extentLiteralVal) (lookupNatMap nodes u)
 
-export
-fitsExtentsST : (UOpId -> ST s (Maybe Integer)) -> Integer -> List UOpId -> ST s Bool
-fitsExtentsST _ capacity [] = pure (capacity > 0)
-fitsExtentsST upper capacity (u :: us) = do
-  Just k <- upper u | Nothing => pure False
-  if k < 0 then pure False
-    else if k == 0 then pure True
-    else if k > capacity then pure False
-    else fitsExtentsST upper (capacity `div` k) us
-
--- Reuse A6's target-exact `Layout.flatProductElemStride` (no local duplicate).
+-- Reuse A6's target-exact `Layout.flatProductElemStride` & `InlineUtil.fitsExtentsM`.
 preservesExtentST : {rank : Nat} -> Maybe LayoutTable -> STGraphIndex s -> Columns rank -> Ty -> Ty ->
                     List UOpId -> List SoAColumn -> ST s Bool
 preservesExtentST _ _ _ _ _ _ [] = pure False
@@ -412,7 +402,7 @@ preservesExtentST place gi layout arr el exts (c :: cs) = do
       capacity = foldl (\n, col => min n (limit col)) (min original first) cs
   ifST (first == original && capacity == original)
        (pure True)
-       (fitsExtentsST (literalExtentST gi.nodeMap) capacity exts)
+       (fitsExtentsM (literalExtentST gi.nodeMap) capacity exts)
   where
     limit : SoAColumn -> Integer
     limit col = allocationLimit (arrayHeaderBytes (columnTy layout col.scalarTy)) (tySize col.scalarTy)

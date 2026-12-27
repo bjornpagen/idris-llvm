@@ -4,6 +4,7 @@
 ||| utilities, and the single finite-domain cycle-detecting alias resolver.
 module UOp.Pass.InlineUtil
 
+import Control.Monad.Identity
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -161,6 +162,20 @@ extentLiteralVal : UOpNode -> Maybe Integer
 extentLiteralVal nd = case nd.instr of
   InstConst (CBits W64 Signed raw) => Just (interpBits W64 Signed raw)
   _ => Nothing
+
+public export
+fitsExtentsM : Monad m => (UOpId -> m (Maybe Integer)) -> Integer -> List UOpId -> m Bool
+fitsExtentsM _     capacity []        = pure (capacity > 0)
+fitsExtentsM upper capacity (u :: us) = do
+  Just k <- upper u | Nothing => pure False
+  if k < 0 then pure False
+    else if k == 0 then pure True
+    else if k > capacity then pure False
+    else fitsExtentsM upper (capacity `div` k) us
+
+public export
+fitsExtents : (UOpId -> Maybe Integer) -> Integer -> List UOpId -> Bool
+fitsExtents upper capacity exts = runIdentity (fitsExtentsM (Id . upper) capacity exts)
 
 export
 appendRegion : RegionNode -> RegionNode -> RegionNode

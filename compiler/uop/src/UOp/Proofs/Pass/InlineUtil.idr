@@ -63,3 +63,16 @@ nestedWrapAdmitted _ _ _ _ = Refl
 failing "Mismatch between"
   0 negBackedgeAdmitted : (site : OrigConId) -> admitConOpening site [site] = True
   negBackedgeAdmitted site = rewrite backedgeRejected site in Refl
+
+-- 5. Negative extents are always rejected; zero extents admit empty arrays.
+public export
+0 negExtentRejected : (u : UOpId) -> fitsExtents (const (Just (-1))) 16 [u] = False
+negExtentRejected _ = Refl
+
+public export
+0 zeroExtentAdmitted : (u : UOpId) -> fitsExtents (const (Just 0)) 16 [u] = True
+zeroExtentAdmitted _ = Refl
+
+failing "Mismatch between"
+  0 negNegativeExtentAdmitted : (u : UOpId) -> fitsExtents (const (Just (-1))) 16 [u] = True
+  negNegativeExtentAdmitted _ = Refl
