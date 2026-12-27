@@ -26,12 +26,7 @@ TTC IFaceInfo where
            toBuf ms
            toBuf ds
 
-  fromBuf
-      = do ic <- fromBuf
-           ps <- fromBuf
-           ms <- fromBuf
-           ds <- fromBuf
-           pure (MkIFaceInfo ic ps ms ds)
+  fromBuf = [| MkIFaceInfo fromBuf fromBuf fromBuf fromBuf |]
 
 export
 TTC BindingModifier where
@@ -53,13 +48,7 @@ TTC FixityInfo where
            toBuf fx.bindingInfo
            toBuf fx.fix
            toBuf fx.precedence
-  fromBuf
-      = do fc <- fromBuf
-           vis <- fromBuf
-           binding <- fromBuf
-           fix <- fromBuf
-           prec <- fromBuf
-           pure $ MkFixityInfo fc vis binding fix prec
+  fromBuf = [| MkFixityInfo fromBuf fromBuf fromBuf fromBuf fromBuf |]
 
 
 export

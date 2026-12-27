@@ -109,99 +109,39 @@ mutual
 
     fromBuf
         = case !getTag of
-               0 => do fc <- fromBuf; n <- fromBuf;
-                       pure (IVar fc n)
-               1 => do fc <- fromBuf;
-                       r <- fromBuf; p <- fromBuf;
-                       n <- fromBuf
-                       argTy <- fromBuf; retTy <- fromBuf
-                       pure (IPi fc r p n argTy retTy)
-               2 => do fc <- fromBuf;
-                       r <- fromBuf; p <- fromBuf; n <- fromBuf
-                       argTy <- fromBuf; scope <- fromBuf
-                       pure (ILam fc r p n argTy scope)
-               3 => do fc <- fromBuf;
-                       lhsFC <- fromBuf;
-                       r <- fromBuf; n <- fromBuf
-                       nTy <- fromBuf; nVal <- fromBuf
-                       scope <- fromBuf
-                       pure (ILet fc lhsFC r n nTy nVal scope)
-               4 => do fc <- fromBuf; opts <- fromBuf; y <- fromBuf;
-                       ty <- fromBuf; xs <- fromBuf
-                       pure (ICase fc opts y ty xs)
-               5 => do fc <- fromBuf;
-                       xs <- fromBuf; sc <- fromBuf
-                       pure (ILocal fc xs sc)
-               6 => do fc <- fromBuf; fs <- fromBuf
-                       rec <- fromBuf
-                       pure (IUpdate fc fs rec)
-               7 => do fc <- fromBuf; fn <- fromBuf
-                       arg <- fromBuf
-                       pure (IApp fc fn arg)
-               8 => do fc <- fromBuf; fn <- fromBuf
-                       y <- fromBuf; arg <- fromBuf
-                       pure (INamedApp fc fn y arg)
-               9 => do fc <- fromBuf; fn <- fromBuf
-                       arg <- fromBuf
-                       pure (IWithApp fc fn arg)
-               10 => do fc <- fromBuf
-                        pure (ISearch fc)
-               11 => do fc <- fromBuf; y <- fromBuf
-                        xs <- fromBuf
-                        pure (IAlternative fc y xs)
-               12 => do fc <- fromBuf; x <- fromBuf; y <- fromBuf
-                        pure (IRewrite fc x y)
-               13 => do fc <- fromBuf; y <- fromBuf
-                        pure (ICoerced fc y)
-               14 => do fc <- fromBuf; m <- fromBuf; y <- fromBuf
-                        pure (IBindHere fc m y)
-               15 => do fc <- fromBuf; y <- fromBuf
-                        pure (IBindVar fc y)
-               16 => do fc <- fromBuf; nameFC <- fromBuf
-                        side <- fromBuf;
-                        y <- fromBuf; pattern <- fromBuf
-                        pure (IAs fc nameFC side y pattern)
-               17 => do fc <- fromBuf
-                        pattern <- fromBuf
-                        pure (IMustUnify fc UserDotted pattern)
-
-               18 => do fc <- fromBuf; r <- fromBuf
-                        y <- fromBuf
-                        pure (IDelayed fc r y)
-               19 => do fc <- fromBuf; y <- fromBuf
-                        pure (IDelay fc y)
-               20 => do fc <- fromBuf; y <- fromBuf
-                        pure (IForce fc y)
-
-               21 => do fc <- fromBuf; y <- fromBuf
-                        pure (IQuote fc y)
-               22 => do fc <- fromBuf; y <- fromBuf
-                        pure (IQuoteName fc y)
-               23 => do fc <- fromBuf; y <- fromBuf
-                        pure (IQuoteDecl fc y)
-               24 => do fc <- fromBuf; y <- fromBuf
-                        pure (IUnquote fc y)
-               25 => do fc <- fromBuf; y <- fromBuf
-                        pure (IRunElab fc y)
-
-               26 => do fc <- fromBuf; y <- fromBuf
-                        pure (IPrimVal fc y)
-               27 => do fc <- fromBuf
-                        pure (IType fc)
-               28 => do fc <- fromBuf; y <- fromBuf
-                        pure (IHole fc y)
-               29 => do fc <- fromBuf
-                        i <- fromBuf
-                        pure (Implicit fc i)
-               30 => do fc <- fromBuf
-                        ns <- fromBuf
-                        rhs <- fromBuf
-                        pure (IWithUnambigNames fc ns rhs)
-               31 => do fc <- fromBuf; fn <- fromBuf
-                        arg <- fromBuf
-                        pure (IAutoApp fc fn arg)
-               32 => do fc <- fromBuf; ovl <- fromBuf
-                        pure (ITypeOrValue fc ovl)
+               0 => [| IVar fromBuf fromBuf |]
+               1 => [| IPi fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
+               2 => [| ILam fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
+               3 => [| ILet fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
+               4 => [| ICase fromBuf fromBuf fromBuf fromBuf fromBuf |]
+               5 => [| ILocal fromBuf fromBuf fromBuf |]
+               6 => [| IUpdate fromBuf fromBuf fromBuf |]
+               7 => [| IApp fromBuf fromBuf fromBuf |]
+               8 => [| INamedApp fromBuf fromBuf fromBuf fromBuf |]
+               9 => [| IWithApp fromBuf fromBuf fromBuf |]
+               10 => ISearch <$> fromBuf
+               11 => [| IAlternative fromBuf fromBuf fromBuf |]
+               12 => [| IRewrite fromBuf fromBuf fromBuf |]
+               13 => [| ICoerced fromBuf fromBuf |]
+               14 => [| IBindHere fromBuf fromBuf fromBuf |]
+               15 => [| IBindVar fromBuf fromBuf |]
+               16 => [| IAs fromBuf fromBuf fromBuf fromBuf fromBuf |]
+               17 => [| (\fc => IMustUnify fc UserDotted) fromBuf fromBuf |]
+               18 => [| IDelayed fromBuf fromBuf fromBuf |]
+               19 => [| IDelay fromBuf fromBuf |]
+               20 => [| IForce fromBuf fromBuf |]
+               21 => [| IQuote fromBuf fromBuf |]
+               22 => [| IQuoteName fromBuf fromBuf |]
+               23 => [| IQuoteDecl fromBuf fromBuf |]
+               24 => [| IUnquote fromBuf fromBuf |]
+               25 => [| IRunElab fromBuf fromBuf |]
+               26 => [| IPrimVal fromBuf fromBuf |]
+               27 => IType <$> fromBuf
+               28 => [| IHole fromBuf fromBuf |]
+               29 => [| Implicit fromBuf fromBuf |]
+               30 => [| IWithUnambigNames fromBuf fromBuf fromBuf |]
+               31 => [| IAutoApp fromBuf fromBuf fromBuf |]
+               32 => [| ITypeOrValue fromBuf fromBuf |]
                _ => corrupt "RawImp"
 
   export
@@ -213,10 +153,8 @@ mutual
 
     fromBuf
         = case !getTag of
-               0 => do p <- fromBuf; val <- fromBuf
-                       pure (ISetField p val)
-               1 => do p <- fromBuf; val <- fromBuf
-                       pure (ISetFieldApp p val)
+               0 => [| ISetField fromBuf fromBuf |]
+               1 => [| ISetFieldApp fromBuf fromBuf |]
                _ => corrupt "IFieldUpdate"
 
   export
@@ -228,8 +166,7 @@ mutual
 
     fromBuf
         = case !getTag of
-               0 => do x <- fromBuf
-                       pure (PI x)
+               0 => PI <$> fromBuf
                1 => pure PATTERN
                2 => pure NONE
                3 => pure COVERAGE
@@ -245,8 +182,7 @@ mutual
         = case !getTag of
                0 => pure FirstSuccess
                1 => pure Unique
-               2 => do x <- fromBuf
-                       pure (UniqueDefault x)
+               2 => UniqueDefault <$> fromBuf
                _ => corrupt "AltType"
 
   export
@@ -258,12 +194,9 @@ mutual
 
     fromBuf
         = case !getTag of
-               0 => do l <- fromBuf; r <- fromBuf
-                       pure (PairOf l r)
+               0 => [| PairOf fromBuf fromBuf |]
                1 => pure UnitOf
-               2 => do opFC <- fromBuf; nameFC <- fromBuf
-                       n <- fromBuf; r <- fromBuf
-                       pure (DPairOf opFC nameFC n r)
+               2 => [| DPairOf fromBuf fromBuf fromBuf fromBuf |]
                _ => corrupt "Overlaid"
 
   export
@@ -283,16 +216,10 @@ mutual
 
     fromBuf
         = case !getTag of
-               0 => do fc <- fromBuf; lhs <- fromBuf;
-                       rhs <- fromBuf
-                       pure (PatClause fc lhs rhs)
-               1 => do fc <- fromBuf; lhs <- fromBuf;
-                       pure (ImpossibleClause fc lhs)
-               2 => do fc <- fromBuf; lhs <- fromBuf;
-                       rig <- fromBuf; wval <- fromBuf;
-                       prf <- fromBuf;
-                       cs <- fromBuf
-                       pure (WithClause fc lhs rig wval prf [] cs)
+               0 => [| PatClause fromBuf fromBuf fromBuf |]
+               1 => [| ImpossibleClause fromBuf fromBuf |]
+               2 => [| (\fc, lhs, rig, wval, prf, cs => WithClause fc lhs rig wval prf [] cs)
+                       fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
                _ => corrupt "ImpClause"
 
   export
@@ -306,8 +233,7 @@ mutual
 
     fromBuf
         = case !getTag of
-               0 => do ns <- fromBuf
-                       pure (SearchBy ns)
+               0 => SearchBy <$> fromBuf
                1 => pure NoHints
                2 => pure UniqueSearch
                3 => pure External
@@ -334,13 +260,8 @@ mutual
 
     fromBuf
         = case !getTag of
-               0 => do fc <- fromBuf; n <- fromBuf;
-                       tycon <- fromBuf; opts <- fromBuf
-                       cons <- fromBuf
-                       pure (MkImpData fc n tycon opts cons)
-               1 => do fc <- fromBuf; n <- fromBuf;
-                       tycon <- fromBuf
-                       pure (MkImpLater fc n tycon)
+               0 => [| MkImpData fromBuf fromBuf fromBuf fromBuf fromBuf |]
+               1 => [| MkImpLater fromBuf fromBuf fromBuf |]
                _ => corrupt "ImpData"
 
   export
@@ -348,9 +269,7 @@ mutual
     toBuf (MkImpRecord header body)
         = do toBuf header; toBuf body;
 
-    fromBuf
-        = do header <- fromBuf; body <- fromBuf;
-             pure (MkImpRecord header body)
+    fromBuf = [| MkImpRecord fromBuf fromBuf |]
 
   export
   TTC FnOpt where
@@ -373,16 +292,16 @@ mutual
     fromBuf
         = case !getTag of
                0 => pure Inline
-               1 => do t <- fromBuf; pure (Hint t)
-               2 => do t <- fromBuf; pure (GlobalHint t)
+               1 => Hint <$> fromBuf
+               2 => GlobalHint <$> fromBuf
                3 => pure ExternFn
-               4 => do cs <- fromBuf; pure (ForeignFn cs)
+               4 => ForeignFn <$> fromBuf
                5 => pure Invertible
                6 => pure (Totality Total)
                7 => pure (Totality CoveringOnly)
                8 => pure (Totality PartialOK)
                9 => pure Macro
-               10 => do ns <- fromBuf; pure (SpecArgs ns)
+               10 => SpecArgs <$> fromBuf
                11 => pure TCInline
                12 => pure NoInline
                13 => pure Unsafe
@@ -393,12 +312,7 @@ mutual
   TTC (IClaimData Name) where
     toBuf (MkIClaimData rig vis opts type)
         = do toBuf rig; toBuf vis; toBuf opts; toBuf type
-    fromBuf
-        = do rig <- fromBuf
-             vis <- fromBuf
-             opts <- fromBuf
-             type <- fromBuf
-             pure $ MkIClaimData rig vis opts type
+    fromBuf = [| MkIClaimData fromBuf fromBuf fromBuf fromBuf |]
 
   export
   TTC ImpDecl where
@@ -427,8 +341,7 @@ mutual
 
     fromBuf
         = case !getTag of
-               0 => do claimData <- fromBuf
-                       pure (IClaim claimData)
+               0 => IClaim <$> fromBuf
                1 => [| IData fromBuf fromBuf fromBuf fromBuf |]
                2 => [| IDef fromBuf fromBuf fromBuf |]
                3 => [| IParameters fromBuf fromBuf fromBuf |]
@@ -436,14 +349,9 @@ mutual
                5 => [| INamespace fromBuf fromBuf fromBuf |]
                6 => [| ITransform fromBuf fromBuf fromBuf fromBuf |]
                7 => [| IFail fromBuf fromBuf fromBuf |]
-               8 => do n <- fromBuf
-                       pure (ILog n)
-               9 => do fc <- fromBuf
-                       type <- fromBuf
-                       name <- fromBuf
-                       pure (IBuiltin fc type name)
-               10 => do fc <- fromBuf; ns <- fromBuf; p <- fromBuf
-                        pure (IPragma fc ns p)
+               8 => ILog <$> fromBuf
+               9 => [| IBuiltin fromBuf fromBuf fromBuf |]
+               10 => [| IPragma fromBuf fromBuf fromBuf |]
                _ => corrupt "ImpDecl"
 
   -- What a pragma does is data, so a pragma a definition holds (one in a
@@ -479,27 +387,17 @@ mutual
 
     fromBuf
         = case !getTag of
-               0 => do vis <- fromBuf; cons <- fromBuf; n <- fromBuf
-                       params <- fromBuf; dets <- fromBuf; con <- fromBuf
-                       body <- fromBuf
-                       pure (InterfacePragma vis cons n params dets con body)
-               1 => do vis <- fromBuf; opts <- fromBuf; pass <- fromBuf
-                       impls <- fromBuf; cons <- fromBuf; n <- fromBuf
-                       ps <- fromBuf; named <- fromBuf; impName <- fromBuf
-                       nusing <- fromBuf; body <- fromBuf
-                       pure (ImplementationPragma vis opts pass impls cons n ps named impName nusing body)
+               0 => [| InterfacePragma fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
+               1 => [| ImplementationPragma fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
                2 => HideNamePragma <$> fromBuf
-               3 => do fx <- fromBuf; n <- fromBuf
-                       pure (HideFixityPragma fx n)
+               3 => [| HideFixityPragma fromBuf fromBuf |]
                4 => UnhidePragma <$> fromBuf
                5 => LazyPragma <$> fromBuf
                6 => UnboundImplicitsPragma <$> fromBuf
                7 => PrefixRecordProjectionsPragma <$> fromBuf
                8 => NFMetavarThresholdPragma <$> fromBuf
-               9 => do ty <- fromBuf; f <- fromBuf; s <- fromBuf
-                       pure (PairNamesPragma ty f s)
-               10 => do eq <- fromBuf; rw <- fromBuf
-                        pure (RewriteNamePragma eq rw)
+               9 => [| PairNamesPragma fromBuf fromBuf fromBuf |]
+               10 => [| RewriteNamePragma fromBuf fromBuf |]
                11 => PrimIntegerPragma <$> fromBuf
                12 => PrimStringPragma <$> fromBuf
                13 => PrimCharPragma <$> fromBuf

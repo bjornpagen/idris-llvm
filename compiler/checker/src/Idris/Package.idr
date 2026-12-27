@@ -311,45 +311,42 @@ pkgFail tape msg st = do
   pure (DErr st Recoverable (e ::: []))
 
 total %inline
+mapPkgIO : (a -> IO b) -> IO (PkgRes c rem a) -> IO (PkgRes c rem b)
+mapPkgIO f act = case !act of
+  DOk sp st' x    => DOk sp st' <$> f x
+  DErr st' sev es => pure (DErr st' sev es)
+
+total %inline
+mapPkg : (a -> b) -> IO (PkgRes c rem a) -> IO (PkgRes c rem b)
+mapPkg f = mapPkgIO (pure . f)
+
+total %inline
 pkgTag : TokenTape -> TokTag -> String -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem ())
-pkgTag tape want msg st =
-  case !(expectTagIO tape want (pkgErrAt tape msg) st) of
-    DOk sp st' _ => pure (DOk sp st' ())
-    DErr st' sev es => pure (DErr st' sev es)
+pkgTag tape want msg st = mapPkg (const ()) (expectTagIO tape want (pkgErrAt tape msg) st)
 
 total
 pkgIntIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem Integer)
 pkgIntIO tape st =
-  case !(expectTagIO tape PK_INT (pkgErrAt tape "Expected integer") st) of
-    DOk sp st' tokPos => do
-      off <- tapeOffIO tape tokPos
-      len <- tapeLenIO tape tokPos
-      b0  <- byteAtIO tape.src off
-      val <- if b0 == 45
-               then negate <$> parseRadixIntIO tape.src (off + 1) (off + len) 10
-               else parseRadixIntIO tape.src off (off + len) 10
-      pure (DOk sp st' val)
-    DErr st' sev es => pure (DErr st' sev es)
+  mapPkgIO (\tokPos => do
+    off <- tapeOffIO tape tokPos
+    len <- tapeLenIO tape tokPos
+    b0  <- byteAtIO tape.src off
+    if b0 == 45
+      then negate <$> parseRadixIntIO tape.src (off + 1) (off + len) 10
+      else parseRadixIntIO tape.src off (off + len) 10)
+    (expectTagIO tape PK_INT (pkgErrAt tape "Expected integer") st)
 
 total
 pkgStringIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem String)
 pkgStringIO tape st =
-  case !(expectTagIO tape PK_STRING (pkgErrAt tape "Expected string") st) of
-    DOk sp st' tokPos => do
-      s <- tapeSliceIO tape tokPos
-      pure (DOk sp st' s)
-    DErr st' sev es => pure (DErr st' sev es)
+  mapPkgIO (tapeSliceIO tape) (expectTagIO tape PK_STRING (pkgErrAt tape "Expected string") st)
 
 total
 pkgPackageNameIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem String)
 pkgPackageNameIO tape st = do
   t <- tapeTagIO tape (dsPos st)
-  if t == PK_IDENT || t == PK_PROPERTY then
-    case stepTok (Parser.Source.Error "Expected package name" Nothing) st of
-      DOk sp st' tokPos => do
-        s <- tapeSliceIO tape tokPos
-        pure (DOk sp st' s)
-      DErr st' sev es => pure (DErr st' sev es)
+  if t == PK_IDENT || t == PK_PROPERTY
+    then mapPkgIO (tapeSliceIO tape) (pure (stepTok (Parser.Source.Error "Expected package name" Nothing) st))
     else pkgFail tape "Expected package name" st
 
 total
@@ -357,21 +354,15 @@ pkgModuleIdentIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True
 pkgModuleIdentIO tape st = do
   t <- tapeTagIO tape (dsPos st)
   if t == PK_IDENT || t == PK_PROPERTY
-    then
-      case stepTok (Parser.Source.Error "Expected module identifier" Nothing) st of
-        DOk sp st' tokPos => do
-          s <- tapeSliceIO tape tokPos
-          pure (DOk sp st' (s ::: []))
-        DErr st' sev es => pure (DErr st' sev es)
+    then mapPkgIO (\tokPos => (::: []) <$> tapeSliceIO tape tokPos)
+                  (pure (stepTok (Parser.Source.Error "Expected module identifier" Nothing) st))
     else if t == PK_DOT_IDENT
-      then
-        case stepTok (Parser.Source.Error "Expected module identifier" Nothing) st of
-          DOk sp st' tokPos => do
-            off <- tapeOffIO tape tokPos
-            len <- tapeLenIO tape tokPos
-            (ns, m) <- splitDotSliceIO tape.src off len
-            pure (DOk sp st' (lappend ns (m ::: [])))
-          DErr st' sev es => pure (DErr st' sev es)
+      then mapPkgIO (\tokPos => do
+                      off <- tapeOffIO tape tokPos
+                      len <- tapeLenIO tape tokPos
+                      (ns, m) <- splitDotSliceIO tape.src off len
+                      pure (lappend ns (m ::: [])))
+                    (pure (stepTok (Parser.Source.Error "Expected module identifier" Nothing) st))
     else pkgFail tape "Expected module identifier" st
 
 total
@@ -398,9 +389,7 @@ pkgSep : {0 bound, rem : Nat} -> TokenTape -> (0 acc : Accessible LT bound) -> (
          ({0 r : Nat} -> (0 leStep : LTE r rem) -> PkgState r -> IO (PkgRes True r a)) ->
          IO (PkgRes True rem (List a))
 pkgSep tape acc le st item =
-  case !(sepBy1IO acc le st (pkgTag tape PK_SEP "Expected separator") item) of
-    DOk sp st' xs => pure (DOk sp st' (forget xs))
-    DErr st' sev es => pure (DErr st' sev es)
+  mapPkg forget (sepBy1IO acc le st (pkgTag tape PK_SEP "Expected separator") item)
 
 -- A field: its property read once, as the lexer's kind, then what that
 -- property is written with.
@@ -473,13 +462,19 @@ field fname tape acc le st0 =
       case !(pkgPackageNameIO tape st) of
         DErr sE f e => pure (DErr sE f e)
         DOk sp1 st1 name =>
-          let 0 le1 = transitive (stepLte sp1) leR in
-          case !(sepByIO acc le1 st1 (pkgTag tape PK_ANDOP "Expected &&") (\leS, s => bound (transitive leS le1) s)) of
+          case !(langversions (transitive (stepLte sp1) leR) st1) of
             DErr sE f e => pure (DErr sE f e)
-            DOk sp2 st2 bs =>
-              case !(mkBound (concat bs) anyBounds st2) of
-                DErr sE f e => pure (DErr sE f e)
-                DOk sp3 st3 bnds => pure (DOk (stepAdd (stepAdd sp1 sp2) sp3) st3 (MkDepends name bnds))
+            DOk sp2 st2 bnds => pure (DOk (stepAdd sp1 sp2) st2 (MkDepends name bnds))
+
+    total
+    locatedMod : {0 r : Nat} -> PkgState r -> IO (PkgRes True r (FC, List1 String))
+    locatedMod ys = do
+      s <- pkgLoc tape ys
+      case !(pkgModuleIdentIO tape ys) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp st2 m => do
+          e <- pkgLoc tape st2
+          pure (DOk sp st2 (fcFrom s e, m))
 
     total
     -- `=` and a value: no other way of writing the field is left to try.
@@ -557,30 +552,13 @@ field fname tape acc le st0 =
             Left v   => pure (DOk sp st2 (PVersionDep fc v))
             Right ns => pure (DOk sp st2 (PVersion fc (MkPkgVersion (fromInteger <$> ns))))
     valueOf PropDepends _ leR st = assigned leR st $ \le1, st1 =>
-      case !(pkgSep tape acc le1 st1 (\leS, s => depends (transitive leS le1) s)) of
-        DErr sE f e => pure (DErr sE f e)
-        DOk sp st2 ds => pure (DOk sp st2 (PDepends ds))
+      mapPkg PDepends (pkgSep tape acc le1 st1 (\leS, s => depends (transitive leS le1) s))
     valueOf PropModules _ leR st = assigned leR st $ \le1, st1 =>
-      case !(pkgSep tape acc le1 st1 (\_, ys => do
-               s <- pkgLoc tape ys
-               case !(pkgModuleIdentIO tape ys) of
-                 DErr sE f e => pure (DErr sE f e)
-                 DOk spM st2 m => do
-                   e <- pkgLoc tape st2
-                   pure (DOk spM st2 (fcFrom s e, m)))) of
-        DErr sE f e => pure (DErr sE f e)
-        DOk sp st2 ms => pure (DOk sp st2 (PModules ms))
-    valueOf PropMain _ leR st = assigned leR st $ \_, st1 => do
-      s <- pkgLoc tape st1
-      case !(pkgModuleIdentIO tape st1) of
-        DErr sE f e => pure (DErr sE f e)
-        DOk sp st2 m => do
-          e <- pkgLoc tape st2
-          pure (DOk sp st2 (PMainMod (fcFrom s e) m))
+      mapPkg PModules (pkgSep tape acc le1 st1 (\_, ys => locatedMod ys))
+    valueOf PropMain _ leR st = assigned leR st $ \_, st1 =>
+      mapPkg (uncurry PMainMod) (locatedMod st1)
     valueOf PropExecutable _ leR st = assigned leR st $ \_, st1 =>
-      case !(altIO st1 (pkgStringIO tape) (pkgPackageNameIO tape)) of
-        DErr sE f e => pure (DErr sE f e)
-        DOk sp st2 e => pure (DOk sp st2 (PExecutable e))
+      mapPkg PExecutable (altIO st1 (pkgStringIO tape) (pkgPackageNameIO tape))
 
 total
 parsePkgDesc : {0 rem : Nat} -> String -> TokenTape -> (0 acc : Accessible LT rem) ->
