@@ -79,11 +79,11 @@ admitSilentJump =
   , \k2 => case k2 of Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S (S _) => (1 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl) )
 
 parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw imports)
-  0 lawfulChain : (cfg : OptNotesConfig) -> (m : UIRModule) -> (lay : LayoutTable) ->
-                (0 linked : LinkedProof PhPostArrays imports m) ->
-                (0 exact : fst (computeLayoutsWithNotes cfg m hw) = lay) ->
-                Revision src Nothing (Just lay) PhPostArrays PhPostArrays m m
-  lawfulChain cfg m lay linked exact = compose (unchanged linked) (crossLayout cfg lay linked exact)
+  0 lawfulChain : (cfg : OptNotesConfig) -> (m : UIRModule) -> (lay : LayoutTable) -> (notes : List OptNote) ->
+                  (0 linked : LinkedProof PhPostArrays imports m) ->
+                  (0 exact : computeLayoutsWithNotesForImage src.product cfg m hw = Right (lay, notes)) ->
+                  Revision src Nothing (Just lay) PhPostArrays PhPostArrays m m
+  lawfulChain cfg m lay notes linked exact = compose (unchanged linked) (crossLayout cfg lay notes linked exact)
   0 lawfulRoots : (m : UIRModule) -> (0 r : Revision src Nothing (Just lay) PhPostArrays PhPostArrays m m) -> m.roots = m.roots
   lawfulRoots _ r = revisionRoots r
 
@@ -100,7 +100,7 @@ parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw im
     inventedNoPulls : {0 mFake : UIRModule} -> allList (Data.Maybe.isNothing . Sweep.arrayWork) mFake.fns = True ->
                       Revision src Nothing Nothing PhPostDefunc PhPostArrays mFake mFake
     inventedNoPulls idle = noArrayWork mFake idle
-  failing "Mismatch between"
+  failing "Can't solve constraint"
     0 swappedRoots : {0 m : UIRModule} -> {0 swapped : List1 FnId} ->
                      Revision src Nothing Nothing PhPostArrays PhPostArrays m m -> m.roots = swapped
     swappedRoots r = revisionRoots r
@@ -110,6 +110,20 @@ parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw im
                      Revision src (Just layB) (Just layB) PhPostMemory PhPostMemory mB mC ->
                      Revision src (Just layA) (Just layB) PhPostMemory PhPostMemory mA mC
     crossedLayouts r1 r2 = compose r1 r2
+  failing "Mismatch between"
+    0 crossLayoutWrongSource : {0 srcOther : SourceGraph hw imports} ->
+                               (cfg : OptNotesConfig) -> (m : UIRModule) -> (lay : LayoutTable) -> (notes : List OptNote) ->
+                               (0 linked : LinkedProof PhPostArrays imports m) ->
+                               (0 exactOther : computeLayoutsWithNotesForImage srcOther.product cfg m hw = Right (lay, notes)) ->
+                               Revision src Nothing (Just lay) PhPostArrays PhPostArrays m m
+    crossLayoutWrongSource cfg _ lay notes linked exactOther = crossLayout cfg lay notes linked exactOther
+  failing "Mismatch between"
+    0 crossLayoutRejectionBlocked : (cfg : OptNotesConfig) -> (m : UIRModule) -> (lay : LayoutTable) -> (notes : List OptNote) ->
+                                    (err : WasmRootClosureError) ->
+                                    (0 linked : LinkedProof PhPostArrays imports m) ->
+                                    (0 bad : computeLayoutsWithNotesForImage src.product cfg m hw = Left err) ->
+                                    Revision src Nothing (Just lay) PhPostArrays PhPostArrays m m
+    crossLayoutRejectionBlocked cfg _ lay notes _ linked bad = crossLayout cfg lay notes linked bad
 
 failing "Mismatch between"
   preLayoutToMemory : {0 m1, m2 : UIRModule} -> PhaseStep Nothing PhPostArrays PhPostMemory m1 m2

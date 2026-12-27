@@ -10,6 +10,7 @@ import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
+import Data.SortedMap as SM
 import Data.Vect
 import Decidable.Equality
 import Front
@@ -2416,8 +2417,10 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
                    (0 done : ArrayPhaseComplete after) ->
                    Revision src Nothing Nothing PhPostDefunc PhPostArrays before after
   CrossLayout : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 layouts : LayoutTable} ->
-                (0 cfg : OptNotesConfig) -> (0 linked : LinkedProof PhPostArrays imports m) ->
-                (0 exact : fst (computeLayoutsWithNotes cfg m hw) = layouts) -> Revision src Nothing (Just layouts) PhPostArrays PhPostArrays m m
+                (0 cfg : OptNotesConfig) -> (0 notes : List OptNote) ->
+                (0 linked : LinkedProof PhPostArrays imports m) ->
+                (0 exact : computeLayoutsWithNotesForImage src.product cfg m hw = Right (layouts, notes)) ->
+                Revision src Nothing (Just layouts) PhPostArrays PhPostArrays m m
   PromoteStatic : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
                   (0 allowed : NatMap ()) ->
                   (0 linkedBefore : LinkedProof PhPostArrays imports before) ->
@@ -2440,7 +2443,7 @@ revisionRoots (ModuleStep _ _ _ _ _ same _ _) = same
 revisionRoots (NoClosures _ _) = Refl
 revisionRoots (NoPulls _ _) = Refl
 revisionRoots (CompleteArrays prev _) = revisionRoots prev
-revisionRoots (CrossLayout _ _ _) = Refl
+revisionRoots (CrossLayout _ _ _ _) = Refl
 revisionRoots (PromoteStatic _ _ _ sameRoots _ _ _ _ _ _) = sameRoots
 
 export
@@ -2500,9 +2503,11 @@ compose = Chain
 
 export
 0 crossLayout : {0 hw : HwTarget} -> {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
-                (0 cfg : OptNotesConfig) -> (0 layouts : LayoutTable) -> (0 linked : LinkedProof PhPostArrays imports m) ->
-                (0 exact : fst (computeLayoutsWithNotes cfg m hw) = layouts) -> Revision src Nothing (Just layouts) PhPostArrays PhPostArrays m m
-crossLayout cfg _ = CrossLayout cfg
+                (0 cfg : OptNotesConfig) -> (0 layouts : LayoutTable) -> (0 notes : List OptNote) ->
+                (0 linked : LinkedProof PhPostArrays imports m) ->
+                (0 exact : computeLayoutsWithNotesForImage src.product cfg m hw = Right (layouts, notes)) ->
+                Revision src Nothing (Just layouts) PhPostArrays PhPostArrays m m
+crossLayout cfg _ notes = CrossLayout cfg notes
 
 export
 data Completed : (0 src : SourceGraph hw imports) -> (0 place : Maybe LayoutTable) -> (0 p : Phase) -> (0 input : UIRModule) -> Type where
