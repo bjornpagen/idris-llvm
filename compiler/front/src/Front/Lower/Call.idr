@@ -262,58 +262,61 @@ mutual
       Just (SpecRejected err)  => failE err
       Nothing => do
         info <- newFn "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId)
-        with (initFnBuilder info) proof initEq
-          _ | ([srcP], b0) = do
-            update LSt { fnMap $= StringMap.insert building (SpecPending info)
-                                . StringMap.insert key (SpecPending info) }
-            let reject : FrontErr -> LowerM FnInfo
-                reject err = update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) } >> failE err
-            case srcInfo.ctors of
-              [ct] => case findElem (matchTransportDst ct) dstInfo.ctors of
-                Nothing => reject (ErrInternal (show ct.ctorName) Misfit)
-                Just (MkDPair dCtor (inDst, _)) => do
-                  Right sFs <- transportFields fc srcTyTm ct | Left err => reject err
-                  Right dFs <- transportFields fc dstTyTm dCtor | Left err => reject err
-                  let pairs = zip sFs dFs
-                  bindL (coerceFields {loc} fc basis srcP ct 0 pairs b0) $ \(MkDPair (fUids, b1) flds) =>
-                    case checkE (emitCon loc dCtor fUids b1) of
+        initTransport info building key (initFnBuilder info) Refl
+    where
+      initTransport : FnInfo -> String -> String -> (init : (List UOpId, FnBuilder)) ->
+                      (0 initEq : initFnBuilder info = init) -> LowerM FnInfo
+      initTransport info building key ([srcP], b0) initEq = do
+        update LSt { fnMap $= StringMap.insert building (SpecPending info)
+                            . StringMap.insert key (SpecPending info) }
+        let reject : FrontErr -> LowerM FnInfo
+            reject err = update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) } >> failE err
+        case srcInfo.ctors of
+          [ct] => case findElem (matchTransportDst ct) dstInfo.ctors of
+            Nothing => reject (ErrInternal (show ct.ctorName) Misfit)
+            Just (MkDPair dCtor (inDst, _)) => do
+              Right sFs <- transportFields fc srcTyTm ct | Left err => reject err
+              Right dFs <- transportFields fc dstTyTm dCtor | Left err => reject err
+              let pairs = zip sFs dFs
+              bindL (coerceFields {loc} fc basis srcP ct 0 pairs b0) $ \(MkDPair (fUids, b1) flds) =>
+                case checkE (emitCon loc dCtor fUids b1) of
+                  Left err => reject err
+                  Right (Element (u, b2) built) =>
+                    case finishRootProofE (YieldValue u, b2) of
                       Left err => reject err
-                      Right (Element (u, b2) built) =>
-                        case finishRootProofE (YieldValue u, b2) of
-                          Left err => reject err
-                          Right (Element body sealed) =>
-                            case (decEq ct.ctorSum srcInfo.sumId,
-                                  decEq dCtor.ctorSum dstInfo.sumId,
-                                  decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
-                                  decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId),
-                                  decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) of
-                              (Yes inSrc, Yes dstSum, Yes paramOk, Yes retOk, Just fTysEq) => do
-                                let (_, acc) = sealSumSole srcInfo.sumId dstInfo.sumId inSrc inDst dstSum paramOk retOk initEq (rewrite sym fTysEq in flds) built sealed
-                                st' <- get LSt
-                                st'.installSupport body acc
-                                update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved info) }
-                                ok info
-                              _ => reject (ErrInternal info.mangledName Misfit)
-              cs => case checkE (emitTag loc srcP b0) of
-                Left err => reject err
-                Right (Element (tagU, b1) tagged) =>
-                  bindL (buildSumArms loc fc basis srcInfo.sumId dstInfo.sumId srcP srcTyTm cs dstTyTm dstInfo b1) $ \(MkDPair (arms, b2) armsOk) =>
-                    case checkE (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b2)) of
-                      Left err => reject (ErrInternal (builderFnName b2) (Misbuilt (show err)))
-                      Right (Element (defR, b3) defOk) =>
-                        case finishRootProofE (BranchOn tagU arms defR, b3) of
-                          Left err => reject err
-                          Right (Element body sealed) =>
-                            case (decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
-                                  decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
-                              (Yes paramOk, Yes retOk) => do
-                                let (_, acc) = sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk initEq tagged armsOk defOk sealed
-                                st' <- get LSt
-                                st'.installSupport body acc
-                                update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved info) }
-                                ok info
-                              _ => reject (ErrInternal info.mangledName Misfit)
-          _ => failE (ErrInternal info.mangledName Misfit)
+                      Right (Element body sealed) =>
+                        case (decEq ct.ctorSum srcInfo.sumId,
+                              decEq dCtor.ctorSum dstInfo.sumId,
+                              decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
+                              decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId),
+                              decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) of
+                          (Yes inSrc, Yes dstSum, Yes paramOk, Yes retOk, Just fTysEq) => do
+                            let (_, acc) = sealSumSole srcInfo.sumId dstInfo.sumId inSrc inDst dstSum paramOk retOk initEq (rewrite sym fTysEq in flds) built sealed
+                            st' <- get LSt
+                            st'.installSupport body acc
+                            update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved info) }
+                            ok info
+                          _ => reject (ErrInternal info.mangledName Misfit)
+          cs => case checkE (emitTag loc srcP b0) of
+            Left err => reject err
+            Right (Element (tagU, b1) tagged) =>
+              bindL (buildSumArms loc fc basis srcInfo.sumId dstInfo.sumId srcP srcTyTm cs dstTyTm dstInfo b1) $ \(MkDPair (arms, b2) armsOk) =>
+                case checkE (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b2)) of
+                  Left err => reject (ErrInternal (builderFnName b2) (Misbuilt (show err)))
+                  Right (Element (defR, b3) defOk) =>
+                    case finishRootProofE (BranchOn tagU arms defR, b3) of
+                      Left err => reject err
+                      Right (Element body sealed) =>
+                        case (decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
+                              decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
+                          (Yes paramOk, Yes retOk) => do
+                            let (_, acc) = sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk initEq tagged armsOk defOk sealed
+                            st' <- get LSt
+                            st'.installSupport body acc
+                            update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved info) }
+                            ok info
+                          _ => reject (ErrInternal info.mangledName Misfit)
+      initTransport info _ _ _ _ = failE (ErrInternal info.mangledName Misfit)
 
   ||| The one walk that brings a value to the layout of another type (`Fin 6 -> Fin 1`,
   ||| `(Nat -> Fin 6) -> (Nat -> Fin 1)`, `Maybe (Fin 6) -> Maybe (Fin 1)`). Every number
