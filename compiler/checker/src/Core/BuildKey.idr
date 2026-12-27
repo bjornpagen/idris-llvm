@@ -8,7 +8,7 @@
 ||| whole-source copies ever enter a `BuildKey`.
 module Core.BuildKey
 
-import Core.Name.Namespace
+import Core.Context
 import Core.Options
 import Core.TT
 import Data.Bits
@@ -85,20 +85,6 @@ classifyLitSource path =
       else if isSuffixOf ".typ" path then LitTypst
       else LitOther
 
-||| Only a resolved import can contribute to a build key or a published TTC.
-public export
-data DepOrigin = LocalSource | InstalledTTC
-
-||| Named direct import edge entering a module's build identity.
-public export
-record DepKeyEntry where
-  constructor MkDepKeyEntry
-  depIdent    : ModuleIdent
-  depReexport : Bool
-  depNameAs   : Namespace
-  depOrigin   : DepOrigin
-  depDigest   : Digest
-
 totalReqByte : TotalReq -> Bits8
 totalReqByte PartialOK    = 0
 totalReqByte CoveringOnly = 1
@@ -134,15 +120,13 @@ feedSourceBuf h sb = do
     Just sl <- slice (sourceBuffer sb) 0 len | Nothing => pure ()
     update h sl
 
-feedDep : Hasher s -> DepKeyEntry -> IO ()
-feedDep h dep = do
-  feedString h (show dep.depIdent)
-  updateU8 h (boolByte dep.depReexport)
-  feedString h (show dep.depNameAs)
-  case dep.depOrigin of
-    LocalSource => updateU8 h 0x10
-    InstalledTTC => updateU8 h 0x11
-  feedDigest h dep.depDigest
+feedDep : Hasher s -> (Import, Found, Digest) -> IO ()
+feedDep h (dep, origin, key) = do
+  feedString h (show dep.path)
+  updateU8 h (boolByte dep.reexport)
+  feedString h (show dep.nameAs)
+  updateU8 h (case origin of InBuild => 0x10; _ => 0x11)
+  feedDigest h key
 
 ||| Compute the canonical 32-byte KT128 `BuildKey` for a module snapshot by
 ||| streaming every semantic input directly into `Hash.KT128.withTtcInput`. Of
@@ -156,7 +140,7 @@ computeBuildKey : HasIO io =>
                   ModuleIdent ->
                   LitClass ->
                   SourceBuf ->
-                  List DepKeyEntry ->
+                  List (Import, Found, Digest) ->
                   io BuildKey
 computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = liftIO $ do
   (_, dig) <- withTtcInput $ \_, h => do

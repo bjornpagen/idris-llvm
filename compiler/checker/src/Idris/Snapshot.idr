@@ -1,12 +1,6 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
-||| The one pipeline behind `checkSource`, `buildAll` and `buildMain`:
-||| - One snapshot source resolver (overlays resolved before disk, tombstones
-|||   for deleted modules, single-read source caching per snapshot check)
-||| - One dependency & cycle walk (preserving import order & implicit Prelude)
-||| - One KT128 (`idris-llvm/ttc-input/v1`) build-key & reuse transition
-||| - One diagnostic & warning lifecycle
-||| - One checked result (`CheckedSnapshot`) with `reload`
+||| Source resolution, checking and the declaration world of a checked root.
 module Idris.Snapshot
 
 import Core.Binary
@@ -25,7 +19,6 @@ import Idris.Syntax
 import Idris.Syntax.TTC
 import Idris.Pretty
 
-import Data.Either
 import Data.List
 import Data.List1
 import Data.Maybe
@@ -33,27 +26,15 @@ import Data.SortedMap
 import Data.SortedSet
 import Data.String
 import Libraries.Data.IntMap
-import Libraries.Utils.Binary
 import public Typecomb.Core.Cursor
-import Libraries.Data.NameMap
 
 %default covering
-
-------------------------------------------------------------------------------
--- Closed Representation Types (No Flags / No Dual Paths)
-------------------------------------------------------------------------------
 
 ||| Where a freshly checked module's TTC image is published.
 public export
 data PublishPolicy
   = PublishDisk
   | PublishSessionOnly
-
-public export
-Eq PublishPolicy where
-  PublishDisk        == PublishDisk        = True
-  PublishSessionOnly == PublishSessionOnly = True
-  _                  == _                  = False
 
 ||| Report each open user goal while its module's elaboration environment
 ||| is still available. Resolved names are local to this session.
@@ -100,7 +81,6 @@ record CachedImage where
   constructor MkCachedImage
   sourcePath   : String
   image        : Binary
-  hadWarnings  : Bool
   byteSize     : Nat
 
 ||| Explicit lookup/insert hooks for a resident session's bounded image cache.
@@ -136,10 +116,71 @@ record PlannedMod where
   modImports  : List Import
   fromOverlay : Bool
 
-||| Unified output of `checkSnapshot` consumed by CLI builds, `--check`,
-||| `--interface`, `--library`, `--build-pkg`, and `Idris.Resident`.
+-- The module number addresses this particular reload. Its name and checked
+-- image survive a different numbering on another host.
+Producer : Type
+Producer = (ModuleIdent, CheckedTTC TTCHead ModuleFile)
+
+export
+data CheckedWorld = FromRoot ModuleIdent Context (IntMap Producer)
+
+export total
+worldRoot : CheckedWorld -> ModuleIdent
+worldRoot (FromRoot name _ _) = name
+
+export total
+worldInputs : CheckedWorld -> List (String, Digest)
+worldInputs (FromRoot _ _ images) = sort (map (\(m, file) => (show m, (ttcHead file).headKey)) (IntMap.values images))
+
+export
+data Declaration : (0 world : CheckedWorld) -> (0 def : GlobalDef) -> Type where
+  OwnedBy : {0 i : Int} -> (source : Producer) -> (0 member : IntMap.lookup i images = Just source) ->
+            (def : GlobalDef) -> Declaration (FromRoot root ctx images) def
+
+export total
+producerModule : Declaration world def -> ModuleIdent
+producerModule (OwnedBy (m, _) _ _) = m
+
+export total
+producerKey : Declaration world def -> Digest
+producerKey (OwnedBy (_, file) _ _) = (ttcHead file).headKey
+
+export total
+declarationName : Declaration world def -> Name
+declarationName (OwnedBy _ _ def) = def.fullname
+
+-- Only the checker installs primitives without a file. A decoded import
+-- keeps the module of its coded slot, including private and erased imports.
+export total
+resolveBinding : (w : CheckedWorld) -> Name ->
+                 Core (Maybe (Either (arity : Nat ** PrimFn arity) (d : GlobalDef ** Declaration w d)))
+resolveBinding (FromRoot root ctx images) name = do
+  Just (idx, entry) <- lookupContextEntry name ctx | Nothing => pure Nothing
+  case entry of
+    Decoded d => case d.definition of
+      Builtin {arity} op => pure (Just (Left (arity ** op)))
+      _ => pure Nothing
+    LoadedDef m d => pure (issue m.number d)
+    Coded m _ _ _ => issue m.number <$> decode ctx (KeepsDecodedAt idx) entry
+  where
+    issue : Int -> GlobalDef -> Maybe (Either (arity : Nat ** PrimFn arity) (d : GlobalDef ** Declaration (FromRoot root ctx images) d))
+    issue i d with (IntMap.lookup i images) proof owner
+      _ | Nothing = Nothing
+      _ | Just src = Just (Right (d ** OwnedBy {i} src owner d))
+
+export total
+resolveDeclaration : (w : CheckedWorld) -> Name -> Core (Maybe (d : GlobalDef ** Declaration w d))
+resolveDeclaration w name = do
+  Just (Right decl) <- resolveBinding w name | _ => pure Nothing
+  pure (Just decl)
+
+public export total
+Reload : Maybe ModuleIdent -> Type
+Reload Nothing = ()
+Reload (Just _) = CheckedWorld
+
 public export
-record CheckedSnapshot where
+record CheckedSnapshot (result : Type) where
   constructor MkCheckedSnapshot
   dependencies : List String
   declarations : List (Name, FC)
@@ -147,11 +188,7 @@ record CheckedSnapshot where
   -- Told while its own module's names and source were at hand.
   warnings     : List (FC, String)
   stats        : CheckStats
-  reload       : Core ()
-
-------------------------------------------------------------------------------
--- Single Snapshot Source Resolver & Dependency Walk
-------------------------------------------------------------------------------
+  reload       : Core result
 
 declarationNames : PDecl -> List (Name, FC)
 declarationNames (MkFCVal _ (PClaim claim)) =
@@ -237,65 +274,62 @@ walkSnapshot snap roots =
           go (map (\i => Discover i.loc i.path) header.imports ++ close :: rest)
              (SortedMap.insert ident Visiting seen) done
 
-------------------------------------------------------------------------------
--- Single Installed-Dependency Identity Lookup & Disk/Memory Reuse Decision
-------------------------------------------------------------------------------
+-- The same settlement table contains finished sources and the installed
+-- closure. Pending sources cannot be satisfied by an installed namesake.
+resolveDep : {auto c : Ref Ctxt Defs} -> Import -> Core (Import, Found, Digest)
+resolveDep imp = do
+  key <- installedKey imp.loc imp.path
+  file <- settledFile (!(get Ctxt)).files imp.loc imp.path
+  pure (imp, file.foundIn, key)
 
-resolveDep : {auto c : Ref Ctxt Defs} ->
-             SortedMap ModuleIdent BuildKey -> Import -> Core DepKeyEntry
-resolveDep keys imp =
-  case SortedMap.lookup imp.path keys of
-    Just bk => pure (entry LocalSource (buildKeyDigest bk))
-    Nothing => entry InstalledTTC <$> installedKey imp.loc imp.path
+reuse : {auto c : Ref Ctxt Defs} -> PublishPolicy -> ObservableNeeds -> MemoryCacheHooks -> Bool ->
+        PlannedMod -> BuildKey -> List (ModuleIdent, Digest) -> String -> CheckStats -> Core (Maybe CheckStats)
+reuse policy obs cache root m key deps path st = do
+  False <- pure (root && (isJust obs.needGoals || obs.needDecls)) | True => pure Nothing
+  case !(cache.lookupImage m.modIdent key) of
+    Just img => do
+      let src = InSession img.sourcePath ({ loc := 0 } img.image)
+      file <- openTTC (!(get Ctxt)).gamma.idents src
+      if obs.needWarnings && (ttcHead file).headHadWarnings then disk else
+        accept src file ({ modulesReusedMem $= S } st)
+    Nothing => disk
   where
-    entry : DepOrigin -> Digest -> DepKeyEntry
-    entry = MkDepKeyEntry imp.path imp.reexport imp.nameAs
+    accept : TTCSource -> CheckedTTC TTCHead ModuleFile -> CheckStats -> Core (Maybe CheckStats)
+    accept src file next = do
+      let hd = ttcHead file
+      unless (hd.headKey == buildKeyDigest key && hd.headDepDigests == deps) $
+        throw (GenericMsg EmptyFC ("stale interface " ++ show m.modIdent ++ ": inconsistent checked inputs"))
+      registerCheckedTTC m.modIdent src file
+      pure (Just next)
 
-data ReuseChoice
-  = ReuseFromMemory CachedImage
-  | ReuseFromDisk String (CheckedTTC TTCHead ModuleFile)
-  | MustElaborate
+    disk : Core (Maybe CheckStats)
+    disk = do
+      False <- pure (case policy of PublishDisk => False; PublishSessionOnly => m.fromOverlay) | True => pure Nothing
+      Just file <- verifyTTCSource (!(get Ctxt)).gamma.idents (OnDisk path) | Nothing => pure Nothing
+      let hd = ttcHead file
+      True <- pure (hd.headKey == buildKeyDigest key && not (obs.needWarnings && hd.headHadWarnings)) | False => pure Nothing
+      accept (OnDisk path) file st
 
-decideReuse : {auto c : Ref Ctxt Defs} ->
-              PublishPolicy ->
-              ObservableNeeds ->
-              MemoryCacheHooks ->
-              (isRoot : Bool) ->
-              (fromOverlay : Bool) ->
-              ModuleIdent ->
-              BuildKey ->
-              String ->
-              Core ReuseChoice
-decideReuse policy obs memCache isRoot fromOverlay ident expectedKey ttcFile =
-  if isRoot && (isJust obs.needGoals || obs.needDecls) then pure MustElaborate
-  else do
-    -- The in-memory resident cache first.
-    mMem <- memCache.lookupImage ident expectedKey
-    case mMem of
-      Just cached =>
-        if not (obs.needWarnings && cached.hadWarnings)
-          then pure (ReuseFromMemory cached)
-          else checkDisk
-      Nothing => checkDisk
-  where
-    checkDisk : Core ReuseChoice
-    checkDisk =
-      if policy == PublishSessionOnly && fromOverlay then pure MustElaborate
-      else do
-        defs <- get Ctxt
-        Just file <- verifyTTCSource defs.gamma.idents (OnDisk ttcFile)
-          | Nothing => pure MustElaborate
-        let hd = ttcHead file
-        if hd.headKey == buildKeyDigest expectedKey && not (obs.needWarnings && hd.headHadWarnings)
-          then pure (ReuseFromDisk ttcFile file)
-          else pure MustElaborate
+-- A later snapshot may already have replaced the session table. Reload
+-- from this check's settlement, retaining only the images the root read.
+loadRoot : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+           (root : Maybe ModuleIdent) -> Options -> Ref Interned Idents -> ModuleFiles -> Core (Reload root)
+loadRoot Nothing _ _ _ = pure ()
+loadRoot (Just root) opts ids settled = do
+  files <- newRef Files settled
+  update Ctxt { files := files, options := opts, gamma->idents := ids }
+  u <- newRef UST initUState
+  main <- settledFile files EmptyFC root
+  InBuild <- pure main.foundIn | _ => throw (ModuleNotFound EmptyFC root)
+  ignore (readAsMain root main.file)
+  defs <- get Ctxt
+  ready <- get Files @{files}
+  images <- for defs.allImported $ \m => do
+    Just slot <- pure (SortedMap.lookup m.ident ready.numbers) | Nothing => throw (ModuleNotFound EmptyFC m.ident)
+    Just file <- pure (IntMap.lookup slot.number ready.images) | Nothing => throw (ModuleNotFound EmptyFC m.ident)
+    pure (slot.number, m.ident, file)
+  pure (FromRoot root defs.gamma (IntMap.fromList images))
 
-------------------------------------------------------------------------------
--- Single Unified Snapshot Checker Pipeline
-------------------------------------------------------------------------------
-
-||| Check `roots` under `snap` with one resolver, one dependency walk, one
-||| KT128 reuse decision, one warning/error lifecycle, and one `CheckedSnapshot`.
 export
 checkSnapshot : {auto c : Ref Ctxt Defs} ->
                 {auto s : Ref Syn SyntaxInfo} ->
@@ -306,7 +340,7 @@ checkSnapshot : {auto c : Ref Ctxt Defs} ->
                 MemoryCacheHooks ->
                 (primaryRoot : Maybe ModuleIdent) ->
                 List (ModuleIdent, Maybe FileName) ->
-                Core CheckedSnapshot
+                Core (CheckedSnapshot (Reload primaryRoot))
 checkSnapshot snap policy obs memCache primaryRoot roots = do
   mods <- walkSnapshot snap roots
   -- Header parsing may record warnings into Ctxt before per-module checking;
@@ -314,53 +348,36 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
   update Ctxt { warnings := [] }
   let totalMods = length mods
       rootSet = foldl (\acc, (nm, _) => SortedSet.insert nm acc) SortedSet.empty roots
-  files <- (.files) <$> get Ctxt
+  defs <- get Ctxt
+  let files = defs.files
   pending <- traverse (\m => (\n => (n.number, the (Maybe Digest) Nothing)) <$> moduleNumber files m.modIdent) mods
-  update Files @{files} { settled := fromList pending, images := empty,
+  update Files @{files} { settled := fromList pending, found := empty, images := empty,
                          importsOf := empty, holders := empty, clashes := [] }
-  (rootDecls, allWarnings, stats) <- stepMods rootSet 1 totalMods mods SortedMap.empty [] [] emptyCheckStats
-  let reloadAct = case primaryRoot of
-        Nothing => pure ()
-        Just mainIdent => do
-          u <- newRef UST initUState
-          rootFile <- settledFile files EmptyFC mainIdent
-          ignore (readAsMain mainIdent rootFile.file)
-      localDeps = mapMaybe (\m => if Just m.modIdent == primaryRoot then Nothing else Just m.modFile) mods
-  pure (MkCheckedSnapshot
-          localDeps
-          rootDecls
-          mods
-          allWarnings
-          stats
-          reloadAct)
+  (decls, ws, stats) <- stepMods rootSet 1 totalMods mods [] [] emptyCheckStats
+  let deps = mapMaybe (\m => if Just m.modIdent == primaryRoot then Nothing else Just m.modFile) mods
+  frozen <- get Files @{files}
+  pure (MkCheckedSnapshot deps decls mods ws stats (loadRoot primaryRoot defs.options defs.gamma.idents frozen))
   where
     stepMods : SortedSet ModuleIdent ->
                Nat -> Nat -> List PlannedMod ->
-               SortedMap ModuleIdent BuildKey ->
                List (Name, FC) ->
                List (FC, String) ->
                CheckStats ->
                Core (List (Name, FC), List (FC, String), CheckStats)
-    stepMods _ _ _ [] _ decls ws st = pure (decls, ws, st)
-    stepMods rootSet num totalLen (m :: ms) keys decls ws st = do
+    stepMods _ _ _ [] decls ws st = pure (decls, ws, st)
+    stepMods rootSet num totalLen (m :: ms) decls ws st = do
       setCurrentElabSource m.modSource
       let isRoot = maybe (SortedSet.contains m.modIdent rootSet) (== m.modIdent) primaryRoot
       defs0 <- get Ctxt
-      depEntries <- traverse (resolveDep keys) m.modImports
+      depEntries <- traverse resolveDep m.modImports
       let effNativeKey = snap.nativeSourceKey <+> defs0.options.session.nativeSourceKey
           litCls  = classifyLitSource m.modFile
       bkey <- coreLift (computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries)
       ttcFile <- moduleFileName m.modIdent "ttc"
-      choice <- decideReuse policy obs memCache isRoot m.fromOverlay m.modIdent bkey ttcFile
-      let keys' = SortedMap.insert m.modIdent bkey keys
-      case choice of
-        ReuseFromMemory cached => do
-          installSessionTTC m.modIdent cached.sourcePath bkey cached.image
-          stepMods rootSet (S num) totalLen ms keys' decls ws ({ modulesReusedMem $= S } st)
-        ReuseFromDisk diskPath file => do
-          registerDiskTTC m.modIdent diskPath file
-          stepMods rootSet (S num) totalLen ms keys' decls ws st
-        MustElaborate => do
+      let depDigs = map (\(imp, _, key) => (imp.path, key)) depEntries
+      case !(reuse policy obs memCache isRoot m bkey depDigs ttcFile st) of
+        Just next => stepMods rootSet (S num) totalLen ms decls ws next
+        Nothing => do
           resetContext
           u <- newRef UST initUState
           dl <- newRef DLY (the DelayedElabs [])
@@ -370,9 +387,9 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
               buildMsg : Doc IdrisAnn
                 = pretty0 m.modIdent <++> parens (pretty0 m.modFile)
               banner : Doc IdrisAnn
-                = if policy == PublishDisk
-                    then msgPrefix <++> "Building" <++> buildMsg
-                    else pretty0 m.modIdent
+                = case policy of
+                    PublishDisk => msgPrefix <++> "Building" <++> buildMsg
+                    PublishSessionOnly => pretty0 m.modIdent
           (errs, pdecls) <- processMod m.modFile banner m.modSource m.modIdent
           when (null errs && isRoot) $
             whenJust obs.needGoals reportGoals
@@ -388,7 +405,6 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
             [] => do
               syn <- get Syn
               let decls' = if isRoot then concatMap declarationNames pdecls else decls
-                  depDigs = map (\e => (e.depIdent, e.depDigest)) depEntries
               case policy of
                 PublishDisk => do
                   makeBuildDirectory m.modIdent
@@ -396,6 +412,6 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
                   writeToTTCWithKey syn m.modFile mNum ttcFile bkey depDigs hadWarns
                 PublishSessionOnly => do
                   img <- buildSessionTTC syn bkey depDigs hadWarns
-                  memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img hadWarns (cast img.used))
+                  memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img (cast img.used))
                   installSessionTTC m.modIdent m.modFile bkey img
-              stepMods rootSet (S num) totalLen ms keys' decls' (ws ++ told) ({ modulesElaborated $= S } st)
+              stepMods rootSet (S num) totalLen ms decls' (ws ++ told) ({ modulesElaborated $= S } st)

@@ -447,15 +447,14 @@ installSessionTTC name path key image
          let checked = MkCheckedFile (InSession path ({ loc := 0 } image)) InBuild m
          update Files @{defs.files} (replaceImage checked key)
 
-||| Register an on-disk TTC file in the current session as it was read and
-||| checked, in place of what the session held of `name`.
+||| Keep the image that passed the reuse check, wherever it came from.
 export
-registerDiskTTC : {auto c : Ref Ctxt Defs} ->
-                  ModuleIdent -> String -> CheckedTTC TTCHead ModuleFile -> Core ()
-registerDiskTTC name path file
+registerCheckedTTC : {auto c : Ref Ctxt Defs} ->
+                     ModuleIdent -> TTCSource -> CheckedTTC TTCHead ModuleFile -> Core ()
+registerCheckedTTC name source file
     = do defs <- get Ctxt
          m <- moduleNumber defs.files name
-         let checked = MkCheckedFile (OnDisk path) InBuild m
+         let checked = MkCheckedFile source InBuild m
          update Files @{defs.files} (replaceImage checked (buildKeyFromDigest (ttcHead file).headKey))
          update Files @{defs.files} { images $= insert m.number file }
 

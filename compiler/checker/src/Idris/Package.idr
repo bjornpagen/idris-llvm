@@ -836,7 +836,7 @@ assertIdrisCompatibility pkg
 public export
 record PackageProgram where
   constructor MkPackageProgram
-  entry : ModuleIdent
+  world : CheckedWorld
   sourceFile : String
   destination : String
 
@@ -870,10 +870,10 @@ buildPackage file bindings = do
         | Nothing => throw (UserError "A package executable requires a main module")
       dirs <- getDirs
       let out = fromMaybe (dirs.build_dir </> "exec") dirs.output_dir
-      buildMain entry source pkg.modules
+      world <- buildMain entry source pkg.modules
       Right _ <- coreLift (mkdirAll out) | Left err => throw (FileErr out err)
       cwd <- getWorkingDir
-      pure (pkg, Just (MkPackageProgram entry (cwd </> source) (cwd </> out </> exe)))
+      pure (pkg, Just (MkPackageProgram world (cwd </> source) (cwd </> out </> exe)))
 
 -- Each install writes a folder of its own, "$T.1", "$T.2" and so on, and one
 -- rename replaces the file "$T", which says which is current: a package is always

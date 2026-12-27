@@ -423,6 +423,7 @@ data ContextEntry : Type where
              FileTables -> -- the tables of that file
              Binary -> -- its bytes there
              ContextEntry
+     LoadedDef : ModuleNumber -> GlobalDef -> ContextEntry
      Decoded : GlobalDef -> ContextEntry
 
 ||| What a context holds at a position it made: the name the position was

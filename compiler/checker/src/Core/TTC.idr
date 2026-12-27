@@ -1416,11 +1416,13 @@ readGlobal r
 -- and stored as `readGlobal` reads it. Reading resolves names and looks up
 -- no definition, so nothing else is decoded, or written into the table,
 -- meanwhile.
-Core.Context.decode gam kept (Coded m _ tables bin)
+Core.Context.decode gam kept (Coded m name tables bin)
     = do names <- namesOfFile gam m tables
          def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (MkReadIn gam names))
+         unless (name == def.fullname) (corrupt "TTC definition identity")
          case kept of
-              KeepsDecodedAt idx => setEntry gam idx (Decoded def)
+              KeepsDecodedAt idx => setEntry gam idx (LoadedDef m def)
               KeepsCoded => pure ()
          pure def
+Core.Context.decode gam kept (LoadedDef _ def) = pure def
 Core.Context.decode gam kept (Decoded def) = pure def
