@@ -10,6 +10,7 @@ import Data.SortedSet as SS
 import Data.String
 import Data.Vect
 import UOp.Arena
+import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Emit.PTX.Alu
 import UOp.Emit.PTX.Mma
@@ -277,6 +278,7 @@ emitTermP kernel rn term ctx@(retTgt, activeLoops) st =
           scR  <- lookupRegP st sc
           let (endL, s1) = freshLbl "sw_end" st
               grouped = gpuArms arms defR
+              defB : (PtxState -> PtxState, RegionId, PtxCtx, PtxState -> PtxState)
               defB = (id, defR, ctx, insn ("bra " ++ endL ++ ";"))
               armBs = map (\(t, _) => (label (armLabel t), t, ctx, insn ("bra " ++ endL ++ ";"))) grouped
           s2 <- foldlM (\s, (t, keys) => foldlM (dispatch scSc scR (armLabel t)) s keys) s1 grouped

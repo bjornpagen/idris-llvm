@@ -4,6 +4,7 @@
 module UOp.Emit.Metal.Kernel
 
 import Data.List
+import Data.SortedMap as SM
 import Data.String
 import Data.Vect
 import UOp.Arena
