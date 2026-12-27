@@ -6,9 +6,8 @@ import Linear.ST
 import UOp.Arena
 import UOp.Emit.LLVM.Release
 import UOp.Op
-import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
-import UOp.Pass.STTables
+import UOp.Pass.TailLoop
 import UOp.TargetProofs
 import UOp.Types
 
@@ -79,20 +78,17 @@ tailConventionsST hw order m = do
   forEachST m.fns (\f => do
     callerHole <- testBitST hasHole f.fnId
     whenST (not callerHole && canMustTailRet hw order f.retTy) $
-      forEachST f.nodes (\n => case n.instr of
-        InstTailCall fn => whenJustST !(lookupST fns fn) (\callee => do
+      forEachCallST f (\fn, outerTail => whenST outerTail $
+        whenJustST !(lookupST fns fn) (\callee => do
           calleeHole <- testBitST hasHole callee.fnId
           whenST (not calleeHole && callee.retTy == f.retTy) $ do
             setBitST bits f.fnId
-            setBitST bits fn)
-        _ => pure ()))
+            setBitST bits fn)))
   pure bits
 
 export
 fnCallConvsST : Bound Functions -> STSet FnId s -> ST s (FnFacts CallConv)
 fnCallConvsST end bits = do
-  pairs <- newSTVec {s} end.size
-  forIdsST end (\fn => do
-    t <- testBitST bits fn
-    ignore (pushSTVec pairs (fn, if t then CCTail else CCC)))
+  pairs <- newSTVec {s} 16
+  forEachBitST bits (\fn => ignore (pushSTVec pairs (fn, CCTail)))
   factsFrom CCC end <$> toListSTVec pairs

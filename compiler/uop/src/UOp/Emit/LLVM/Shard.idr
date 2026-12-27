@@ -128,6 +128,14 @@ claimReleaseSums layIds seen (g :: gs) =
   else claimUnique (\x => SS.contains x layIds) seen SS.empty (map (.sumId) g.members)
          >>= \(seen', _) => claimReleaseSums layIds seen' gs
 
+isPinnedFn : List1 FnId -> FnGraph -> Bool
+isPinnedFn roots g = elem g.fnId roots || any isCaf g.nodes
+  where
+    isCaf : UOpNode -> Bool
+    isCaf nd = case nd.instr of
+      InstAlloc AllocCaf => True
+      _                  => False
+
 ||| Structural integrity check for an ordered CGU shard partition:
 ||| non-empty, indices strictly `0..n-1`, valid non-empty leaf roles, every entry
 ||| in `m.fns` without duplicates, `externCallees` exactly the distinct cross-shard
@@ -157,6 +165,7 @@ shardPlanValid m lays units =
               needSet = SS.fromList needed
           in sh.shardIdx == idx && roleOk idx totalCount sh.role
                && not (sh.role == ShardMultiLeaf && isNil sh.fnEntries && isNil sh.releases)
+               && not (sh.role == ShardMultiLeaf && any (isPinnedFn m.roots) sh.fnEntries)
                && all (\c => SS.contains c modIds) needed
                && maybe False (\(_, declared) => all (\c => SS.contains c declared) needed)
                     (claimUnique (\c => SS.contains c needSet) locals SS.empty sh.externCallees)
@@ -183,12 +192,8 @@ record FnRow where
 
 fnRow : List1 FnId -> FnGraph -> FnRow
 fnRow roots g =
-  foldl step (MkFnRow (S (length g.regions)) (elem g.fnId roots) []) g.nodes
-  where
-    step : FnRow -> UOpNode -> FnRow
-    step r nd = let next = { weight $= S, callees $= maybe id ((::) . (.callee)) (directCall nd) } r in case nd.instr of
-      InstAlloc AllocCaf => { pinned := True } next
-      _ => next
+  let callees = foldl (\cs, nd => maybe cs (\c => c.callee :: cs) (directCall nd)) [] g.nodes
+  in MkFnRow (S (length g.regions) + length g.nodes) (isPinnedFn roots g) callees
 
 markAll : Bound Functions -> STSet FnId s -> (rem : Nat) -> (stk : List (FnId, Bool)) ->
           List FnId -> ST s (Either ShardError (Subset (Nat, List (FnId, Bool))
