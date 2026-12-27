@@ -674,12 +674,8 @@ public export
 tyTagFromCodeCanon = decodeCodeTableCanon tyTagCode allTyTags
 
 public export
-ownershipDecode : Bits8 -> Maybe OwnershipMode
-ownershipDecode = decodeCodeTable ownershipCode [Borrow, Owned, Unique]
-
-public export
-0 ownershipFromCodeCanon : (b : Bits8) -> (m : OwnershipMode) -> ownershipDecode b = Just m -> ownershipCode m = b
-ownershipFromCodeCanon = decodeCodeTableCanon ownershipCode [Borrow, Owned, Unique]
+0 ownershipFromCodeCanon : (b : Bits8) -> (m : OwnershipMode) -> ownershipFromCode b = Just m -> ownershipCode m = b
+ownershipFromCodeCanon = decodeCodeTableCanon ownershipCode ownershipModes
 
 ||| Linear-time difference-list `Ty` encoder (exhaustive over all 26 constructors).
 public export
@@ -1187,7 +1183,7 @@ public export
 decodeParameter : List Bits8 -> Either WireError ((Ty, OwnershipMode), List Bits8)
 decodeParameter bs =
   bindE (decodeTy bs) $ \(ty, r) =>
-  bindE (decodeTag TagOwnership ownershipDecode r) $ \(mode, rest) =>
+  bindE (decodeTag TagOwnership ownershipFromCode r) $ \(mode, rest) =>
   Right ((ty, mode), rest)
 
 public export

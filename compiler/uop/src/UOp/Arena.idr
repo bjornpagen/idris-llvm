@@ -18,6 +18,7 @@ import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.Vect
+import Decidable.Equality
 import Linear.Notation
 import UOp.Bits
 import UOp.Effects
@@ -619,9 +620,9 @@ argumentAgreement (_ :: _) [] = ENo (\Refl impossible)
 argumentAgreement (a :: xs) (b :: ys) =
   case decEqTy a.argTy b.argTy of
     No bad => ENo (\eq => bad (cong fst (sameHead eq)))
-    Yes ty => case sameOwnership a.argMode b.argMode of
-      ENo bad => ENo (\eq => bad (cong snd (sameHead eq)))
-      EYes mode => case argumentAgreement xs ys of
+    Yes ty => case decEq a.argMode b.argMode of
+      No bad => ENo (\eq => bad (cong snd (sameHead eq)))
+      Yes mode => case argumentAgreement xs ys of
         ENo bad => ENo (\eq => bad (sameTail eq))
         EYes tail => EYes (cong2 (::) (cong2 MkPair ty mode) tail)
 

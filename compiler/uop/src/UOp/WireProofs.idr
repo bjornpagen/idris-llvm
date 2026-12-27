@@ -575,9 +575,9 @@ wireParameterRoundtrip : (p : (Ty, OwnershipMode)) -> Either WireError (Reads Wi
 wireParameterRoundtrip (t, m) = do
   ty <- wireTyRoundtrip t
   Right (Back (\rest => rewrite ahead ty [ownershipCode m] rest in
-    rewrite codeTableRoundtrip ownershipCode [Borrow, Owned, Unique] Refl m (elemOwn m) in Refl))
+    rewrite codeTableRoundtrip ownershipCode ownershipModes Refl m (elemOwn m) in Refl))
   where
-    0 elemOwn : (x : OwnershipMode) -> Elem x [Borrow, Owned, Unique]
+    0 elemOwn : (x : OwnershipMode) -> Elem x ownershipModes
     elemOwn Borrow = Here
     elemOwn Owned  = There Here
     elemOwn Unique = There (There Here)
