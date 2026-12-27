@@ -4,6 +4,7 @@
 ||| Derived directly from A4's authoritative `UOp.Props.instrProps`.
 module Front.Proofs.Lower.CheckedRewrite
 
+import Data.Maybe
 import Front.Lower.CheckedRewrite
 import UOp.Arena
 import UOp.Effects
