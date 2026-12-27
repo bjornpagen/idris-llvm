@@ -88,13 +88,18 @@ linkFlagsForTarget tp request =
 describeTargetProfile : TargetProfile -> String
 describeTargetProfile tp =
   let tid = tp.targetId; h = tp.hw
-      fmtMma = maybe "" (\g => ", mma: " ++ show g.m ++ "x" ++ show g.n ++ "x" ++ show g.k)
+      fmtDims : Nat -> Nat -> Nat -> String
+      fmtDims m n k = ", mma: " ++ show m ++ "x" ++ show n ++ "x" ++ show k
+      fmtGpuMma : GpuMmaSpec -> String
+      fmtGpuMma (MmaWarpAtom (MkMmaGeom m n k _ _ _)) = fmtDims m n k
+      fmtGpuMma (MmaTcgen05Dense (MkTcgen05DenseInstr m n _ _) dk _) = fmtDims m n dk ++ " (tcgen05)"
       gpu = \g => "  page: " ++ show (pageSizeBytes g.pageSize) ++ "B, cache-line: "
                ++ show g.cacheLineBytes ++ "B, vector: " ++ show g.vectorBits ++ "b, warp: "
-               ++ show g.warpWidth ++ ", shared-mem: " ++ show g.sharedMemBytes ++ "B" ++ fmtMma g.mma ++ "\n"
+               ++ show g.warpWidth ++ ", shared-mem: " ++ show g.sharedMemBytes ++ "B" ++ fmtGpuMma g.mma ++ "\n"
       geom = case hwCaps h of
         CapsCpu c => "  page: " ++ show (pageSizeBytes c.pageSize) ++ "B, cache-line: "
-                  ++ show c.cacheLineBytes ++ "B, vector: " ++ show c.vectorBits ++ "b" ++ fmtMma c.mma ++ "\n"
+                  ++ show c.cacheLineBytes ++ "B, vector: " ++ show c.vectorBits ++ "b"
+                  ++ maybe "" (\(MkMmaGeom m n k _ _ _) => fmtDims m n k) c.mma ++ "\n"
         CapsWasm64 => "  page: 65536B, vector: 128b\n"
         CapsMetal g => gpu g
         CapsPtx g => gpu g
