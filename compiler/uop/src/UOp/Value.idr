@@ -354,6 +354,7 @@ alu1 AUTLog2 v = float1 (\x => log x / log 2.0) v
 alu1 AUTRsqrt v = float1 (\x => 1.0 / sqrt x) v
 alu1 AUTSplat _ = Stuck Unmodelled
 
+public export
 alu2 : {a, t : Ty} -> AluBinTyping op a b t -> Value a -> Value b -> Result t
 alu2 ABTAdd a b = onWords (\w, _ => bitAdd w) a b
 alu2 ABTSub a b = onWords (\w, _ => bitSub w) a b
