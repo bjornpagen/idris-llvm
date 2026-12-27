@@ -368,6 +368,10 @@ mapArgTyFromSpecs (p1 :: ps1) (p2 :: ps2) eq =
 mapArgTyFromSpecs [] (_ :: _) eq = absurd eq
 mapArgTyFromSpecs (_ :: _) [] eq = absurd eq
 
+0 boolAndRightCong : (a : Bool) -> (b, c : Lazy Bool) -> force b = force c -> (a && b) = (a && c)
+boolAndRightCong True  _ _ eq = eq
+boolAndRightCong False _ _ _  = Refl
+
 0 uniqueAddrsOkFromSpecs : (ps1, ps2 : List BlockArg) -> (args : List Val) -> (h : Heap) ->
                            (seenAll, seenStrict : List Nat) ->
                            map UOp.Arena.argSpec ps2 = map UOp.Arena.argSpec ps1 ->
@@ -381,9 +385,12 @@ uniqueAddrsOkFromSpecs (MkBlockArg _ _ m1 :: ps1) (MkBlockArg _ _ m2 :: ps2) (v 
       modeEq = cong Builtin.snd hd
   in case modeEq of
        Refl =>
-         case uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa)
-                (case m1 of Unique => ownedAddrs v ++ linearAddrs v ++ ss; _ => linearAddrs v ++ ss) tl of
-           Refl => Refl
+         let 0 ih = uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa)
+                      (case m1 of Unique => ownedAddrs v ++ linearAddrs v ++ ss; _ => linearAddrs v ++ ss) tl
+         in boolAndRightCong (disjointNats (linearAddrs v) sa) _ _ $
+              boolAndRightCong
+                (case m1 of Unique => allUniqueCredit v h && disjointNats (ownedAddrs v) sa; _ => disjointNats (ownedAddrs v) ss)
+                _ _ ih
 uniqueAddrsOkFromSpecs [] (_ :: _) _ _ _ _ eq = absurd eq
 uniqueAddrsOkFromSpecs (_ :: _) [] _ _ _ _ eq = absurd eq
 
@@ -1773,7 +1780,7 @@ directCallerFromShiftedStep atZero shifted =
   MkDirectCallerStepProof
     (\oracle, okO, args, h, entry, k =>
       ( case k of
-          Z   => let (_ ** (eqZ, _)) = atZero oracle okO args h entry in rewrite eqZ in ()
+          Z   => ()
           S j => fst (stepRelNoFault (shifted oracle okO args h entry j))
       , snd (stepRelNoFault (shifted oracle okO args h entry k)) ))
     (\oracle, okO, args, h, entry, k1, fin1 => case k1 of
