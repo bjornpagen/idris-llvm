@@ -49,28 +49,20 @@ data Reply = Direct Field | Fallible Arm Arm
 refuse : String -> WasmRefusal -> Either CompileError a
 refuse fn why = Left (WasmRefused fn why)
 
-wirePrim : WireTag -> Maybe (Ty, Field)
-wirePrim WUnit   = Just (TUnit, Empty)
-wirePrim WBool   = Just (TBool, Bit)
-wirePrim WInt    = Just (TInt W64 Signed, Word W64)
-wirePrim WInt8   = Just (TInt W8 Signed, Word W8)
-wirePrim WInt16  = Just (TInt W16 Signed, Word W16)
-wirePrim WInt32  = Just (TInt W32 Signed, Word W32)
-wirePrim WInt64  = Just (TInt W64 Signed, Word W64)
-wirePrim WBits8  = Just (TInt W8 Unsigned, Word W8)
-wirePrim WBits16 = Just (TInt W16 Unsigned, Word W16)
-wirePrim WBits32 = Just (TInt W32 Unsigned, Word W32)
-wirePrim WBits64 = Just (TInt W64 Unsigned, Word W64)
-wirePrim WDouble = Just (TF64, Real64)
-wirePrim WString = Just (TStr, Text)
-wirePrim WBytes  = Just (TBuffer, Bytes)
-wirePrim _       = Nothing
+primField : Ty -> Maybe Field
+primField TUnit      = Just Empty
+primField TBool      = Just Bit
+primField (TInt w _) = Just (Word w)
+primField TF64       = Just Real64
+primField TStr       = Just Text
+primField TBuffer    = Just Bytes
+primField _          = Nothing
 
 checkField : ModCtx s -> String -> WireShape -> Ty -> Either CompileError Field
 checkField _ fn (Primitive tag) ty = do
-  Just (expected, f) <- pure (wirePrim tag)
-    | Nothing => refuse fn RefCompositeWireTy
-  if ty == expected then Right f else refuse fn (RefTypeMismatch expected ty)
+  Just expected <- pure (wirePrimTy tag) | Nothing => refuse fn RefCompositeWireTy
+  True <- pure (ty == expected) | False => refuse fn (RefTypeMismatch expected ty)
+  maybe (refuse fn (RefUnsupportedWireTy ty)) Right (primField ty)
 checkField ctx fn shape (TSum sid) = do
   Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse fn RefMissingLayout
   -- Only representations understood by `runtime/rust/wasm/codec.rs` (`%idris_shape`) may cross the wire.
@@ -180,25 +172,15 @@ checkNode fn n = checkInstr *> checkNodeTy fn n.ty
 shapeRef : Nat -> String
 shapeRef sid = "@__idris_shape_" ++ show sid
 
-indexDefs : List WireDef -> Either CompileError (SortedMap String WireDef)
-indexDefs = go SM.empty
-  where
-    go : SortedMap String WireDef -> List WireDef -> Either CompileError (SortedMap String WireDef)
-    go acc [] = Right acc
-    go acc (d :: rest) = case SM.lookup d.name acc of
-      Just _  => refuse d.name RefInconsistentShape
-      Nothing => go (SM.insert d.name d acc) rest
-
 variants : SortedMap String WireDef -> WireShape -> Either CompileError (Nat, List (List WireShape))
-variants defIdx (Named n) = do
-  Just d <- pure (SM.lookup n defIdx) | Nothing => refuse n RefMissingType
-  let kind : Nat = case d.constructors of
-                      [(_ :: _)] => 0
-                      _ => 3
-  pure (kind, d.constructors)
-variants _ (Optional s) = Right (1, [[], [s]])
-variants _ (Sequence s) = Right (2, [[], [s, Sequence s]])
-variants _ (Primitive tag) = refuse ("p" ++ show (wireTag tag)) RefInconsistentShape
+variants defIdx sh = case (sh, shapeVariants defIdx sh) of
+  (Optional _,  Just cs)          => Right (1, cs)
+  (Sequence _,  Just cs)          => Right (2, cs)
+  (Named _,     Just [(f :: fs)]) => Right (0, [f :: fs])
+  (Named _,     Just cs)          => Right (3, cs)
+  (Named n,     Nothing)          => refuse n RefMissingType
+  (Primitive t, Nothing)          => refuse ("p" ++ show (wireTag t)) RefInconsistentShape
+  _                               => refuse "" RefInconsistentShape
 
 descriptor : String -> Nat -> Nat -> Nat -> String -> String
 descriptor ty a b c ref = ty ++ " { i64 " ++ show a ++ ", i64 " ++ show b ++ ", i64 "
@@ -378,7 +360,10 @@ claimSlot sp (Split {lu} {ru} leftSpan lGe1 lLt l r) idx idxIn sid shape =
 -- queue, and erased `SizeAccessible (twice unseen + length front + length back)`.
 descriptors : ModCtx s -> List WireDef -> List Field -> Either CompileError (List String)
 descriptors ctx defs fs = do
-  defIdx <- indexDefs defs
+  defIdx <- case indexWireDefs defs of
+    Right m                   => Right m
+    Left (ErrDuplicateName n) => refuse n RefInconsistentShape
+    Left _                    => refuse "" RefInconsistentShape
   MkDiscoverRes slots back _ <- discover AllUnseen [] fs
   go defIdx slots [] back (sizeAccessible _)
   where
