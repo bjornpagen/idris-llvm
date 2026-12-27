@@ -370,99 +370,11 @@ mutual
                 Just AtAll => Just <$> allConv ask q defs env id nargs nargs'
     where
       holdsUnknown : Closure vars -> Core Bool
-      holdsUnknown cl = hasUnkClosure IntMap.empty cl
+      holdsUnknown cl = anyM isUnkMeta (IntMap.keys (closureMetas Nothing IntMap.empty cl))
         where
           isUnkMeta : Int -> Core Bool
           isUnkMeta i = maybe True (\case Hole {} => True; Guess {} => True; BySearch {} => True; _ => False)
                               <$> lookupDefExact (Resolved i) (gamma defs)
-
-          mutual
-            hasUnkTerm : Term vs -> Core Bool
-            hasUnkTerm (Meta _ _ i args) = do
-              u <- isUnkMeta i
-              if u then pure True else anyM hasUnkTerm args
-            hasUnkTerm (Bind _ _ b sc) = do
-              u <- anyM hasUnkTerm (toList b)
-              if u then pure True else hasUnkTerm sc
-            hasUnkTerm (App _ f a) = do
-              u <- hasUnkTerm f
-              if u then pure True else hasUnkTerm a
-            hasUnkTerm (As _ _ a p) = do
-              u <- hasUnkTerm a
-              if u then pure True else hasUnkTerm p
-            hasUnkTerm (TDelayed _ _ t) = hasUnkTerm t
-            hasUnkTerm (TDelay _ _ ty a) = do
-              u <- hasUnkTerm ty
-              if u then pure True else hasUnkTerm a
-            hasUnkTerm (TForce _ _ t) = hasUnkTerm t
-            hasUnkTerm (Erased _ (Dotted t)) = hasUnkTerm t
-            hasUnkTerm _ = pure False
-
-            hasUnkLocs : IntMap () -> LocalEnv free vs -> Core Bool
-            hasUnkLocs _ EmptyL = pure False
-            hasUnkLocs seen (ConsL c cs) = do
-              u <- hasUnkClosure seen c
-              if u then pure True else hasUnkLocs seen cs
-
-            hasUnkStack : IntMap () -> List (FC, Closure vs) -> Core Bool
-            hasUnkStack seen = anyM (\(_, c) => hasUnkClosure seen c)
-
-            hasUnkScope : IntMap () -> ScopeClosure vs -> Core Bool
-            hasUnkScope seen (Evaluating _ _ _ locs sc stk) = do
-              u1 <- hasUnkLocs seen locs
-              if u1 then pure True else do
-                u2 <- hasUnkTerm sc
-                if u2 then pure True else hasUnkStack seen stk
-            hasUnkScope seen (Applied _ _ sc stk) = do
-              u1 <- hasUnkScope seen sc
-              if u1 then pure True else hasUnkStack seen stk
-            hasUnkScope seen (Sharing val sc) = do
-              u1 <- hasUnkClosure seen val
-              if u1 then pure True else hasUnkScope seen sc
-
-            hasUnkHead : IntMap () -> NHead vs -> Core Bool
-            hasUnkHead seen (NMeta _ i args) = do
-              u <- isUnkMeta i
-              if u then pure True else anyM (hasUnkClosure seen) args
-            hasUnkHead _ _ = pure False
-
-            hasUnkNF : IntMap () -> NF vs -> Core Bool
-            hasUnkNF seen (NBind _ _ b sc) = do
-              u1 <- anyM (hasUnkClosure seen) (toList b)
-              if u1 then pure True else hasUnkScope seen sc
-            hasUnkNF seen (NApp _ hd args) = do
-              u1 <- hasUnkHead seen hd
-              if u1 then pure True else hasUnkStack seen args
-            hasUnkNF seen (NDCon _ _ _ _ args) = hasUnkStack seen args
-            hasUnkNF seen (NTCon _ _ _ args) = hasUnkStack seen args
-            hasUnkNF seen (NAs _ _ a p) = do
-              u1 <- hasUnkNF seen a
-              if u1 then pure True else hasUnkNF seen p
-            hasUnkNF seen (NDelayed _ _ t) = hasUnkNF seen t
-            hasUnkNF seen (NDelay _ _ ty a) = do
-              u1 <- hasUnkClosure seen ty
-              if u1 then pure True else hasUnkClosure seen a
-            hasUnkNF seen (NForce _ _ t args) = do
-              u1 <- hasUnkNF seen t
-              if u1 then pure True else hasUnkStack seen args
-            hasUnkNF seen (NErased _ (Dotted t)) = hasUnkNF seen t
-            hasUnkNF _ _ = pure False
-
-            hasUnkClosure : IntMap () -> Closure vs -> Core Bool
-            hasUnkClosure seen (MkClosure _ _ locs _ tm) = do
-              u1 <- hasUnkLocs seen locs
-              if u1 then pure True else hasUnkTerm tm
-            hasUnkClosure seen (MkNFClosure _ _ nf) = hasUnkNF seen nf
-            hasUnkClosure _ (MkNatClosure _ _) = pure False
-            hasUnkClosure seen (MkReadClosure applied _ _ nf) = do
-              u1 <- hasUnkClosure seen applied
-              if u1 then pure True else hasUnkNF seen nf
-            hasUnkClosure seen (MkSharedClosure var val) = do
-              u1 <- hasUnkClosure seen var
-              if u1 then pure True else hasUnkClosure seen val
-            hasUnkClosure seen (MkMarkedClosure mark val) =
-              if isJust (IntMap.lookup mark seen) then pure False
-              else hasUnkClosure (IntMap.insert mark () seen) val
 
       -- A function's own arguments, and those its value is applied to
       bound : (as : Scope) -> List (Closure vars) ->

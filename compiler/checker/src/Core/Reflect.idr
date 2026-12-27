@@ -310,23 +310,20 @@ export
 Reflect PrimType where
   reflect fc defs _ _ t = getCon fc defs (reflectiontt (primTypeCon t))
 
+allPrimTypes : List PrimType
+allPrimTypes =
+  [ IntType, Int8Type, Int16Type, Int32Type, Int64Type, IntegerType
+  , Bits8Type, Bits16Type, Bits32Type, Bits64Type, StringType, CharType, DoubleType, WorldType
+  ]
+
 export
 Reify PrimType where
   reify defs val = case !(reifyCon defs reflectionTTNS "PrimType" val) of
-    (KIntType, []) => pure IntType
-    (KInt8Type, []) => pure Int8Type
-    (KInt16Type, []) => pure Int16Type
-    (KInt32Type, []) => pure Int32Type
-    (KInt64Type, []) => pure Int64Type
-    (KIntegerType, []) => pure IntegerType
-    (KBits8Type, []) => pure Bits8Type
-    (KBits16Type, []) => pure Bits16Type
-    (KBits32Type, []) => pure Bits32Type
-    (KBits64Type, []) => pure Bits64Type
-    (KStringType, []) => pure StringType
-    (KCharType, []) => pure CharType
-    (KDoubleType, []) => pure DoubleType
-    (KWorldType, []) => pure WorldType
+    (k, []) => maybe (cantReify val "PrimType") pure (findCon allPrimTypes)
+      where
+        findCon : List PrimType -> Maybe PrimType
+        findCon [] = Nothing
+        findCon (t :: ts) = if ordinal (primTypeCon t) == ordinal k then Just t else findCon ts
     _ => cantReify val "PrimType"
 
 -- A literal keeps its exact width and signedness in both directions.

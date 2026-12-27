@@ -5,7 +5,9 @@ module Core.Value
 import Core.Context
 import Core.Env
 import public Core.Evaluation
+import Core.TT
 
+import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 
 %default total
@@ -292,3 +294,85 @@ HasNames (NF free) where
   onNames to defs (NForce fc lz nf xs) = pure $ NForce fc lz !(onNames to defs nf) xs
   onNames to defs (NType fc n) = pure $ NType fc !(onNames to defs n)
   onNames _ _ nf = pure nf
+
+-- Metavariable (and optionally stuck-reference) indices syntactically
+-- reachable in a term, value, or closure, without evaluating or quoting.
+-- Shared by `Convert.chkConvCaseBlock` (`Nothing`: metas only) and
+-- `Unify.unknownsOfConstraints` (`Just gam`: metas + stuck `OnRef`).
+export
+termMetas : IntMap () -> Term vs -> IntMap ()
+termMetas = foldMetas (\_, i => IntMap.insert i ())
+
+askedMeta : Context -> IntMap () -> Asked -> IntMap ()
+askedMeta _ acc (AnUnknown i) = IntMap.insert i () acc
+askedMeta gam acc (AName n) = maybe acc (\i => IntMap.insert i () acc) (getNameID n gam)
+askedMeta gam acc (ALiteral n _) = maybe acc (\i => IntMap.insert i () acc) (getNameID n gam)
+
+mutual
+  closListMetas : Maybe Context -> (IntMap (), IntMap ()) -> List (Closure vs) -> (IntMap (), IntMap ())
+  closListMetas _ st [] = st
+  closListMetas mg st (c :: cs) = closListMetas mg (closureMetasSeen mg st c) cs
+
+  stackMetas : Maybe Context -> (IntMap (), IntMap ()) -> List (FC, Closure vs) -> (IntMap (), IntMap ())
+  stackMetas _ st [] = st
+  stackMetas mg st ((_, c) :: cs) = stackMetas mg (closureMetasSeen mg st c) cs
+
+  piClosMetas : Maybe Context -> (IntMap (), IntMap ()) -> PiInfo (Closure vs) -> (IntMap (), IntMap ())
+  piClosMetas mg st (DefImplicit c) = closureMetasSeen mg st c
+  piClosMetas _ st _ = st
+
+  binderClosMetas : Maybe Context -> (IntMap (), IntMap ()) -> Binder (Closure vs) -> (IntMap (), IntMap ())
+  binderClosMetas mg st (Lam _ _ p ty) = closureMetasSeen mg (piClosMetas mg st p) ty
+  binderClosMetas mg st (Let _ _ v ty) = closureMetasSeen mg (closureMetasSeen mg st v) ty
+  binderClosMetas mg st (Pi _ _ p ty) = closureMetasSeen mg (piClosMetas mg st p) ty
+  binderClosMetas mg st (PVar _ _ p ty) = closureMetasSeen mg (piClosMetas mg st p) ty
+  binderClosMetas mg st (PLet _ _ v ty) = closureMetasSeen mg (closureMetasSeen mg st v) ty
+  binderClosMetas mg st (PVTy _ _ ty) = closureMetasSeen mg st ty
+
+  localEnvMetas : Maybe Context -> (IntMap (), IntMap ()) -> LocalEnv free vs -> (IntMap (), IntMap ())
+  localEnvMetas _ st EmptyL = st
+  localEnvMetas mg st (ConsL c cs) = localEnvMetas mg (closureMetasSeen mg st c) cs
+
+  headMetas : Maybe Context -> (IntMap (), IntMap ()) -> NHead vs -> (IntMap (), IntMap ())
+  headMetas mg (seen, acc) (NMeta _ i args) = closListMetas mg (seen, IntMap.insert i () acc) args
+  headMetas (Just gam) (seen, acc) (NRef (StuckOn (Waiting _ (OnRef a))) _) = (seen, askedMeta gam acc a)
+  headMetas _ st _ = st
+
+  scopeMetas : Maybe Context -> (IntMap (), IntMap ()) -> ScopeClosure vs -> (IntMap (), IntMap ())
+  scopeMetas mg st (Evaluating _ _ _ locs sc stk) =
+    let (seen', acc') = localEnvMetas mg st locs
+    in stackMetas mg (seen', termMetas acc' sc) stk
+  scopeMetas mg st (Applied _ _ sc stk) = stackMetas mg (scopeMetas mg st sc) stk
+  scopeMetas mg st (Sharing val sc) = scopeMetas mg (closureMetasSeen mg st val) sc
+
+  nfMetasSeen : Maybe Context -> (IntMap (), IntMap ()) -> NF vs -> (IntMap (), IntMap ())
+  nfMetasSeen mg st (NBind _ _ b sc) = scopeMetas mg (binderClosMetas mg st b) sc
+  nfMetasSeen mg st (NApp _ hd args) = stackMetas mg (headMetas mg st hd) args
+  nfMetasSeen mg st (NDCon _ _ _ _ args) = stackMetas mg st args
+  nfMetasSeen mg st (NTCon _ _ _ args) = stackMetas mg st args
+  nfMetasSeen mg st (NAs _ _ a p) = nfMetasSeen mg (nfMetasSeen mg st a) p
+  nfMetasSeen mg st (NDelayed _ _ t) = nfMetasSeen mg st t
+  nfMetasSeen mg st (NDelay _ _ ty a) = closureMetasSeen mg (closureMetasSeen mg st ty) a
+  nfMetasSeen mg st (NForce _ _ t args) = stackMetas mg (nfMetasSeen mg st t) args
+  nfMetasSeen mg st (NErased _ (Dotted t)) = nfMetasSeen mg st t
+  nfMetasSeen _ st _ = st
+
+  closureMetasSeen : Maybe Context -> (IntMap (), IntMap ()) -> Closure vs -> (IntMap (), IntMap ())
+  closureMetasSeen mg (seen, acc) (MkClosure _ _ locs _ tm) =
+    let (seen', acc') = localEnvMetas mg (seen, acc) locs
+    in (seen', termMetas acc' tm)
+  closureMetasSeen mg st (MkNFClosure _ _ nf) = nfMetasSeen mg st nf
+  closureMetasSeen _ st (MkNatClosure _ _) = st
+  closureMetasSeen mg st (MkReadClosure applied _ _ nf) = nfMetasSeen mg (closureMetasSeen mg st applied) nf
+  closureMetasSeen mg st (MkSharedClosure var val) = closureMetasSeen mg (closureMetasSeen mg st var) val
+  closureMetasSeen mg (seen, acc) (MkMarkedClosure mark val) =
+    if isJust (IntMap.lookup mark seen) then (seen, acc)
+    else closureMetasSeen mg (IntMap.insert mark () seen, acc) val
+
+export
+closureMetas : Maybe Context -> IntMap () -> Closure vs -> IntMap ()
+closureMetas mg acc cl = snd (closureMetasSeen mg (IntMap.empty, acc) cl)
+
+export
+nfMetas : Maybe Context -> IntMap () -> NF vs -> IntMap ()
+nfMetas mg acc nf = snd (nfMetasSeen mg (IntMap.empty, acc) nf)
