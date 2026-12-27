@@ -184,8 +184,11 @@ runStaticPromotion imports src job linked = takeInput job (\(Given input) => do
       Right (MkPromoRun allowed afterFns tally sumsOk fnsOk) =>
         if tally == 0
           then Right (Revised (StaticCells input linked 0) (unchanged linked))
-          else do
-            let out = MkUIRModule input.roots input.nextFn input.sums input.closures afterFns
-            ok <- mapFst ErrPromoLink (checkLinked PhPostArrays imports out)
-            let 0 rev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
-            Right (Revised (StaticCells out ok tally) rev))
+          else
+            let out : UIRModule
+                out = MkUIRModule input.roots input.nextFn input.sums input.closures afterFns
+            in case checkLinked PhPostArrays imports out of
+                 Left err => Left (ErrPromoLink err)
+                 Right ok =>
+                   let 0 rev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
+                   in Right (Revised (StaticCells out ok tally) rev))
