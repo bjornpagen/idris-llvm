@@ -997,18 +997,18 @@ runDepsSimOk okSum v step (x :: xs) ok acc inv =
   in (out ** (rewrite hxs in hx, invO))
 
 ImmVisit : Type
-ImmVisit = (0 a : Type) -> (Nat -> a -> Maybe a) -> a -> Maybe a
+ImmVisit = (a : Type) -> (Nat -> a -> Maybe a) -> a -> Maybe a
 
 ImmDom : Type
 ImmDom = (Nat -> Bool) -> () -> Maybe ()
 
 data ImmDepsAt : (0 c : Maybe (List Nat)) -> (0 vf : ImmVisit) -> (0 ud : ImmDom) -> (0 ds : List Nat) -> Type where
   ImmBad : (0 hCollect : c = Nothing) ->
-           (0 hVisit : (0 a : Type) -> (v : Nat -> a -> Maybe a) -> (acc : a) -> vf a v acc = Nothing) ->
+           (0 hVisit : (a : Type) -> (v : Nat -> a -> Maybe a) -> (acc : a) -> vf a v acc = Nothing) ->
            ImmDepsAt c vf ud ds
   ImmOk  : (deps : List Nat) ->
            (0 hCollect : c = Just (deps ++ ds)) ->
-           (0 hVisit : (0 a : Type) -> (v : Nat -> a -> Maybe a) -> (acc : a) -> vf a v acc = runDeps v deps acc) ->
+           (0 hVisit : (a : Type) -> (v : Nat -> a -> Maybe a) -> (acc : a) -> vf a v acc = runDeps v deps acc) ->
            (0 hDom : (dom : Nat -> Bool) -> ud dom () = Just () -> (d : Nat) -> elem d deps = True -> dom d = True) ->
            ImmDepsAt c vf ud ds
 
