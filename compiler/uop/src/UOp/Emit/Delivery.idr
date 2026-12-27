@@ -9,6 +9,7 @@ import Data.DPair
 import Data.Nat
 import Front
 import System
+import System.Directory
 import System.File
 import UOp.Arena
 import UOp.Emit.Error
@@ -113,6 +114,8 @@ capture use hw path source _ = do
 
     saveAtomic : Buffer -> Int -> Build ()
     saveAtomic buf used = do
+      Left _ <- liftIO (openDir path)
+        | Right dir => liftIO (closeDir dir) >> throwE (OutputIsDirectory path)
       pid <- liftIO getPID
       let tmp = path ++ ".tmp." ++ show pid
           abort : CompileError -> Build a
@@ -124,7 +127,9 @@ capture use hw path source _ = do
       unless ok (abort (ArtifactWriteFailed path))
       Right _ <- liftIO (runCommand "publish request" "" ["/bin/mv", "-f", "--", tmp, path])
         | Left err => abort (ToolFailed err)
-      pure ()
+      Right published <- liftIO (verifyAt path buf used)
+        | Left err => throwE (FileFailed (OpenRequest path) err)
+      unless published (throwE (ArtifactWriteFailed path))
 
     writeFns : Buffer -> Int -> Int -> List FnGraph -> Build ()
     writeFns buf _ used [] = case use of
