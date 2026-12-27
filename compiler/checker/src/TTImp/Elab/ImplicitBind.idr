@@ -223,8 +223,8 @@ getToBind {vars} fc elabmode impmode env excepts
          res <- normImps defs [] tob
          -- Return then in dependency order
          let res' = depSort res
-         log "elab.implicits" 10 $ "Bound names: " ++ show res
-         log "elab.implicits" 10 $ "Sorted: " ++ show res'
+         log "elab.implicits" 10 $ "Bound names: " ++ show (map fst res)
+         log "elab.implicits" 10 $ "Sorted: " ++ show (map fst res')
          pure res'
   where
     normBindingTy : Defs -> ImplBinding vars -> Core (ImplBinding vars)
