@@ -5,6 +5,7 @@ module Core.Proofs.TT.Term.Subst
 
 import Core.FC
 import Core.Name.Scoped
+import Core.TT.Primitive
 import Core.TT.Subst
 import Core.TT.Term
 import Core.TT.Term.Subst

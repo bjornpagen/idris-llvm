@@ -6,9 +6,7 @@ module Idris.Snapshot
 import Core.Binary
 import Core.BuildKey
 import Core.Case.CaseTree
-import Core.Context.Log
 import Core.Directory
-import Core.Options
 import Core.UnifyState
 
 import Idris.Error
@@ -341,11 +339,6 @@ data OccHandle : (0 w : CheckedWorld) -> Type where
 occTuple : OccHandle w -> (DeclHandle w, List Nat, List TermStep)
 occTuple (MkOccHandle h tp sp) = (h, tp, sp)
 
-0 occInj : {0 h1, h2 : DeclHandle w} -> {0 t1, t2 : List Nat} -> {0 s1, s2 : List TermStep} ->
-           (0 _ : MkOccHandle h1 t1 s1 = MkOccHandle h2 t2 s2) ->
-           (h1 = h2, t1 = t2, s1 = s2)
-occInj Refl = (Refl, Refl, Refl)
-
 export
 Eq (OccHandle w) where
   a == b = occTuple a == occTuple b
@@ -358,11 +351,11 @@ export
 DecEq (OccHandle w) where
   decEq (MkOccHandle h1 t1 s1) (MkOccHandle h2 t2 s2) =
     case decEq h1 h2 of
-      No c => No (\eq => c (fst (occInj eq)))
+      No c => No (\case Refl => c Refl)
       Yes Refl => case decEq t1 t2 of
-        No c => No (\eq => c (fst (snd (occInj eq))))
+        No c => No (\case Refl => c Refl)
         Yes Refl => case decEq s1 s2 of
-          No c => No (\eq => c (snd (snd (occInj eq))))
+          No c => No (\case Refl => c Refl)
           Yes Refl => Yes Refl
 
 export total
@@ -413,10 +406,6 @@ data SameOcc : DeclOccurrence w g1 s1 t1 -> DeclOccurrence w g2 s2 t2 -> Type wh
               {0 o1, o2 : DeclOccurrence w gd inner sub} ->
               (0 eq : occHandle o1 = occHandle o2) -> SameOcc o1 o2
 
-0 sameOccEq : {0 o1 : DeclOccurrence w g1 s1 t1} -> {0 o2 : DeclOccurrence w g2 s2 t2} ->
-              SameOcc o1 o2 -> occHandle o1 = occHandle o2
-sameOccEq (IsSameOcc eq) = eq
-
 0 pmInj : {0 i1, i2 : PMDefInfo} -> {0 a1, a2 : Scope} -> {0 b1 : Body a1} -> {0 b2 : Body a2} ->
           (0 _ : PMDef i1 a1 b1 = PMDef i2 a2 b2) ->
           (a1 = a2, i1 = i2)
@@ -426,10 +415,6 @@ pmInj Refl = (Refl, Refl)
               (0 _ : PMDef i a b1 = PMDef i a b2) -> b1 = b2
 pmBodyInj Refl = Refl
 
-0 sTermInj : {0 i1, i2 : Int} -> {0 r1, r2 : Term vs} ->
-             (0 _ : STerm i1 r1 = STerm i2 r2) -> r1 = r2
-sTermInj Refl = Refl
-
 export total
 0 occHandleDetermines : {0 w : CheckedWorld} -> {0 g1, g2 : GlobalDef} ->
                         {0 s1, s2 : Scope} -> {0 t1 : Term s1} -> {0 t2 : Term s2} ->
@@ -438,7 +423,9 @@ export total
                         (0 _ : occHandle o1 = occHandle o2) ->
                         SameOcc o1 o2
 occHandleDetermines (AtDeclOcc d1 pm1 ok1 to1 tm1) (AtDeclOcc d2 pm2 ok2 to2 tm2) eq =
-  let (0 hEq, 0 tpEq, 0 spEq) = occInj eq
+  let 0 hEq = cong fst (cong occTuple eq)
+      0 tpEq = cong (fst . snd) (cong occTuple eq)
+      0 spEq = cong (snd . snd) (cong occTuple eq)
   in case handleDeterminesDef d1 d2 hEq of
        Refl =>
          let 0 pmEq = trans (sym pm1) pm2
@@ -453,11 +440,23 @@ occHandleDetermines (AtDeclOcc d1 pm1 ok1 to1 tm1) (AtDeclOcc d2 pm2 ok2 to2 tm2
                             case termOccDeterminesSub tm1 tm2 spEq of
                               IsSameTermOcc => IsSameOcc eq
 
+materializeSameOcc : (0 _ : SameOcc o1 o2) -> SameOcc o1 o2
+materializeSameOcc (IsSameOcc eq) = IsSameOcc eq
+
 export total
 matchOccurrence : (o1 : DeclOccurrence w g1 s1 t1) -> (o2 : DeclOccurrence w g2 s2 t2) -> Dec (SameOcc o1 o2)
 matchOccurrence o1 o2 = case sameOccHandle (occHandle o1) (occHandle o2) of
-  Yes prf => Yes (occHandleDetermines o1 o2 prf)
-  No contra => No (\s => contra (sameOccEq s))
+  Yes prf => Yes (materializeSameOcc (occHandleDetermines o1 o2 prf))
+  No contra => No (\(IsSameOcc eq) => contra (rewrite eq in Refl))
+
+worldSlots : CheckedWorld -> IntMap SlotEntry
+worldSlots (FromRoot _ _ _ _ slots _ _ _ _ _) = slots
+
+worldByName : CheckedWorld -> NameMap Int
+worldByName (FromRoot _ _ _ _ _ byName _ _ _ _) = byName
+
+worldPrims : CheckedWorld -> NameMap (arity : Nat ** PrimFn arity)
+worldPrims (FromRoot _ _ _ _ _ _ prims _ _ _) = prims
 
 lookupSlot : (w : CheckedWorld) -> (slot : Int) ->
              Maybe (d : GlobalDef ** decl : Declaration w d ** declarationHandle decl = MkDeclHandle slot)
@@ -481,11 +480,11 @@ resolveHandle w (MkDeclHandle slot) = case lookupSlot w slot of
 export total
 resolveBinding : (w : CheckedWorld) -> Name ->
                  Core (Maybe (Either (arity : Nat ** PrimFn arity) (d : GlobalDef ** Declaration w d)))
-resolveBinding (FromRoot _ _ _ _ _ _ _ _ _ _) (Resolved _) = pure Nothing
-resolveBinding w@(FromRoot _ _ _ _ _ byName prims _ _ _) name =
-  case NameMap.lookup name prims of
+resolveBinding _ (Resolved _) = pure Nothing
+resolveBinding w name =
+  case NameMap.lookup name (worldPrims w) of
     Just p => pure (Just (Left p))
-    Nothing => case NameMap.lookup name byName of
+    Nothing => case NameMap.lookup name (worldByName w) of
       Nothing => pure Nothing
       Just slot => pure (map (\(d ** decl ** _) => Right (d ** decl)) (lookupSlot w slot))
 
@@ -498,8 +497,7 @@ resolveDeclaration w name = do
 collectMatching : (w : CheckedWorld) ->
                   (ModuleIdent -> Found -> Bool) ->
                   List (d : GlobalDef ** Declaration w d)
-collectMatching w@(FromRoot _ _ _ _ slots _ _ _ _ _) keep =
-  go (IntMap.toList slots) []
+collectMatching w keep = go (IntMap.toList (worldSlots w)) []
   where
     go : List (Int, SlotEntry) ->
          List (d : GlobalDef ** Declaration w d) ->
