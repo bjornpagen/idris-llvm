@@ -168,7 +168,7 @@ Show (Value t) where
 
 -- Exact binary powers (2^k, 2^-k, bitmask, exponent) from 512 down to 1.
 pow2Desc : List (Bits64, Int, Double, Double)
-pow2Desc = fst (foldl step ([], 2.0, 0.5) [1, 2, 4, 8, 16, 32, 64, 128, 256, 512])
+pow2Desc = fst (foldl step ([], 2.0, 0.5) (the (List Int) [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]))
   where
     step : (List (Bits64, Int, Double, Double), Double, Double) -> Int ->
            (List (Bits64, Int, Double, Double), Double, Double)
