@@ -252,11 +252,12 @@ releaseGroups tbl order = map catMaybes (traverse mkGroup order.helperSccs)
       in if not (any (.releasesFields) members) then Right Nothing
          else do
            let weight = foldl (\w, si => w + releaseWeight tbl si) 0 members
-           kind <- if not (isNil rest) then Right (RelStepped first.sumId)
-                   else if elem fi (index1 order.helperAdj fi)
-                     then map (\s => if s then RelSpine first.sumId else RelStepped first.sumId)
-                              (isLinearSpine order fi first)
-                     else Right RelAcyclic
+           kind <- case rest of
+                     (_ :: _) => Right (RelStepped first.sumId)
+                     [] => if elem fi (index1 order.helperAdj fi)
+                             then map (\s => if s then RelSpine first.sumId else RelStepped first.sumId)
+                                      (isLinearSpine order fi first)
+                             else Right RelAcyclic
            Right (Just (MkReleaseGroup kind members weight))
 
 sealPartition : (uir : UIRModule) -> List CguShard -> Either ShardError (ShardPlan uir lays)

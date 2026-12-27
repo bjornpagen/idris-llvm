@@ -183,11 +183,13 @@ slotSpec ctx fn cl (i, shape) = do
   Just slot <- pure (findLogicalField i cl) | _ => refuse fn RefMissingCtorField
   f <- checkField ctx fn shape slot.ty
   let (kind, ref) = case f of
-        Bit => (1, "null")
-        Text => (2, "null")
-        Bytes => (4, "null")
+        Empty             => (0, "null")
+        Bit               => (1, "null")
+        Word _            => (0, "null")
+        Real64            => (0, "null")
+        Text              => (2, "null")
+        Bytes             => (4, "null")
         Composite sid _ _ => (3, shapeRef sid)
-        _ => (0, "null")
   pure (descriptor "%idris_slot" slot.byteOffset slot.byteSize kind ref, f)
 
 ctorSpec : ModCtx s -> SumLayoutInfo -> (CtorLayout, List WireShape) ->

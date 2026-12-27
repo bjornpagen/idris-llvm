@@ -55,10 +55,10 @@ compareNative expected model (FromSource src input packages) = do
         0 <- system (escapeCmd (clock :: "90" :: compiler :: argv) ++ " >" ++ escapeArg log ++ " 2>&1")
           | rc => die (log ++ " exit " ++ show rc ++ "\n" ++ !(readResult log))
         pure ()
-      runMode : String -> String -> List String -> IO String
-      runMode = \name, budget, flags => do
+      runMode : String -> List String -> IO String
+      runMode = \name, flags => do
         let exe = dir ++ "/" ++ name
-        compile name (pkgFlags ++ ["--checked", "--tool-processes=" ++ budget] ++ flags
+        compile name (pkgFlags ++ ["--checked", "--tool-processes=1"] ++ flags
                       ++ ["--replay-request=" ++ request, "-o", exe, file])
         rc <- system (escapeCmd [clock, "15", exe] ++ " <" ++ escapeArg (dir ++ "/stdin")
                       ++ " >" ++ escapeArg (exe ++ ".out") ++ " 2>" ++ escapeArg (exe ++ ".err"))
@@ -73,11 +73,11 @@ compareNative expected model (FromSource src input packages) = do
   Right size <- withFile request Read pure fileSize
     | Left err => die (request ++ ": " ++ show err)
   when (size == 0) (die (request ++ " empty request"))
-  opt <- runMode "opt" "1" ["--cgu=1"]
-  ref <- runMode "reference" "1" ["--no-opt"]
-  let compare = \want, rest => agree exactString $
-        MkSides ("model", want) ("checked O3", opt) (("checked reference", ref) :: rest)
-  case compare model [] of
+  opt <- runMode "opt" ["--cgu=1"]
+  ref <- runMode "reference" ["--no-opt"]
+  let compare = \want => agree exactString $
+        MkSides ("model", want) ("checked O3", opt) [("checked reference", ref)]
+  case compare model of
     Left d => case expected of
       Original => pure (Left (dir ++ ": " ++ show d))
       _ => die ("invalid mutation control in " ++ dir ++ ": " ++ show d)
@@ -86,4 +86,4 @@ compareNative expected model (FromSource src input packages) = do
         | _ => die ("failed to retire " ++ dir)
       pure $ case expected of
         Original => Right ()
-        ChangeModel bad => either (Left . show) Right (compare bad [])
+        ChangeModel bad => either (Left . show) Right (compare bad)
