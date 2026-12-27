@@ -126,6 +126,7 @@ capture use hw path source _ = do
             Right ok <- liftIO (verifyAt file buf used)
               | Left err => fail (FileFailed (OpenRequest path) err)
             unless ok (fail (ArtifactWriteFailed path))
+      liftIO (ignore (removeFile tmp))
       Right () <- liftIO (mapFst fst <$> writeBufferToFile tmp buf used)
         | Left err => abort (FileFailed (WriteRequest path) err)
       checkWritten abort tmp

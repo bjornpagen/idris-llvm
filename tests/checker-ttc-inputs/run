@@ -78,18 +78,19 @@ set -- "$prefix"/idris2-*
 [ "$#" = 1 ] && [ -d "$1" ] || exit 2
 stdlib=$1
 version=${stdlib##*/}
+install_pkg() { pfx=$1; shift; require_success compile --prefix "$pfx" --package-path "$stdlib" "$@"; }
 for arg in x y; do
   mkdir "$tmp/$arg"
   printf '%s\n' 'module Actions' '%default total' 'public export' 'pick : Int -> Int -> Int' "pick x y = $arg" > "$tmp/$arg/Actions.idr"
   printf '%s\n' 'package actions' 'version = 0.1.0' 'depends = base' 'modules = Actions' > "$tmp/$arg/a.ipkg"
-  require_success compile --prefix "$tmp/$arg" --package-path "$stdlib" --install-pkg "$tmp/$arg/a.ipkg"
+  install_pkg "$tmp/$arg" --install-pkg "$tmp/$arg/a.ipkg"
 done
 mkdir "$tmp/laws"
 printf '%s\n' 'module Laws' 'import public Actions' '%default total' 'export' \
   '0 rule : (x,y : Int) -> pick x y = x' 'rule x y = Refl' > "$tmp/laws/Laws.idr"
 printf '%s\n' 'module Facade' 'import public Laws' > "$tmp/laws/Facade.idr"
 printf '%s\n' 'package laws' 'version = 0.1.0' 'depends = base, actions' 'modules = Laws, Facade' > "$tmp/laws/b.ipkg"
-require_success compile --prefix "$tmp/b" --package-path "$stdlib" --package-path "$tmp/x/$version" --install-pkg "$tmp/laws/b.ipkg"
+install_pkg "$tmp/b" --package-path "$tmp/x/$version" --install-pkg "$tmp/laws/b.ipkg"
 
 client() {
   producer=$1
@@ -123,7 +124,7 @@ mkdir "$tmp/producer" "$tmp/readers"
 printf '%s\n' 'package openvalue' 'version = 0.1.0' 'depends = base' 'modules = Producer' > "$tmp/producer/openvalue.ipkg"
 for answer in '?missing' 'S Z'; do
   printf '%s\n' 'module Producer' '%default total' 'public export' 'value : Nat' "value = $answer" > "$tmp/producer/Producer.idr"
-  require_success compile --prefix "$tmp/lib" --package-path "$stdlib" --install-pkg "$tmp/producer/openvalue.ipkg"
+  install_pkg "$tmp/lib" --install-pkg "$tmp/producer/openvalue.ipkg"
   for rhs in 'Producer.value' Z 'S Z'; do
     printf '%s\n' 'module Reader' 'import Producer' '%default total' \
       "0 proofOfValue : Producer.value = $rhs" 'proofOfValue = Refl' > "$tmp/readers/Reader.idr"
@@ -176,7 +177,7 @@ foreign head 'actions-0.1.0.*another build'
 cp "$tmp/Actions.ttc" "$head"
 require_success client x --build-pkg "$tmp/warm/c.ipkg"
 # The same package installed again at the same path is seen.
-require_success compile --prefix "$tmp/x" --package-path "$stdlib" --install-pkg "$tmp/y/a.ipkg"
+install_pkg "$tmp/x" --install-pkg "$tmp/y/a.ipkg"
 foreign refreshed 'stale interface Laws.*Actions'
 
 # Keep names and package versions fixed. A stale projection would read
@@ -192,11 +193,11 @@ for rev in old new; do
     "  Cons : {0 k : Nat} -> a -> ${field}Packet a k -> Packet a (S k)" \
     'export' 'sample : Bool -> Packet Bool 1' "sample x = Cons x ${value}Empty" > "$a/Sequence.idr"
   printf '%s\n' 'package family' 'version = 0.1.0' 'depends = base' 'modules = Sequence' > "$a/a.ipkg"
-  require_success compile --prefix "$a" --package-path "$stdlib" --install-pkg "$a/a.ipkg"
+  install_pkg "$a" --install-pkg "$a/a.ipkg"
   printf '%s\n' 'module Observe' 'import public Sequence' '%default total' 'export' \
     'first : Packet a (S n) -> a' "first (Cons x ${pat}_) = x" > "$b/Observe.idr"
   printf '%s\n' 'package consumer' 'version = 0.1.0' 'depends = base, family' 'modules = Observe' > "$b/b.ipkg"
-  require_success compile --prefix "$b" --package-path "$stdlib" --package-path "$a/$version" --install-pkg "$b/b.ipkg"
+  install_pkg "$b" --package-path "$a/$version" --install-pkg "$b/b.ipkg"
 done
 layout() {
   compile --prefix "$tmp/$1" --package-path "$stdlib" --package-path "$tmp/$2-b/$version" \

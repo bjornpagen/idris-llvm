@@ -454,9 +454,8 @@ writeAnswer ctx val Text = callWasm ctx RtWasmReplyText [val]
 writeAnswer ctx val Bytes = callWasm ctx RtWasmReplyBuffer [val]
 writeAnswer ctx val (Composite sid _ abi) = do
   bits <- case abi of
-    VarZero    => emitCastInst ctx "zext" val lI64
-    VarPtr     => emitCastInst ctx "ptrtoint" val lI64
-    VarTrunc _ => emitCastInst ctx "zext" val lI64
+    VarPtr => emitCastInst ctx "ptrtoint" val lI64
+    _      => emitCastInst ctx "zext" val lI64
   callWasm ctx RtWasmWriteVariant [mkConst lPtr (shapeRef sid), bits]
 
 emitArmReply : EmitCtx s -> LlvmVal -> Arm -> ST s LlvmVal

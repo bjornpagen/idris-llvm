@@ -195,10 +195,6 @@ execute d args = invoke d.budget "wasm-library" d.tmp "/dev/null"
 compile : Driver -> List String -> IO (Either Outcome Step)
 compile d args = execute d (d.compiler :: "--target" :: "wasm64-unknown-unknown" :: args)
 
-replayWith : Driver -> List String -> String -> IO (Either Outcome Step)
-replayWith d srcArgs reqPath =
-  compile d (srcArgs ++ ["--replay-request=" ++ reqPath, "-o", "library.wasm"])
-
 -- Lifecycle checks save the canonical request and immediately verify a cold
 -- replay with the exact source and package environment before executing Wasm.
 build : Driver -> Protocol -> List String -> IO (Either Outcome Step)
@@ -208,7 +204,7 @@ build d Lifecycle args = do
     | Left err => pure (Left err)
   if req.status /= 0 then pure (Right req) else do
     ignore (removeFile (d.tmp ++ "/library.wasm"))
-    replayWith d args "library.uir"
+    compile d (args ++ ["--replay-request=library.uir", "-o", "library.wasm"])
 
 libArgs : Driver -> String -> List String
 libArgs d src = ["--prefix", d.packages, "--library", src]
@@ -238,10 +234,6 @@ data ReplayMode = Cold | Warm
 staleMsg : String
 staleMsg = "request differs from the current checked translation"
 
-fillBuf : Buffer -> Int -> List Bits8 -> IO ()
-fillBuf _ _ [] = pure ()
-fillBuf b i (x :: xs) = setBits8 b i x >> fillBuf b (i + 1) xs
-
 writeBytes : String -> List Bits8 -> IO Bool
 writeBytes path contents = do
   let n : Int = cast (length contents)
@@ -249,12 +241,22 @@ writeBytes path contents = do
   fillBuf b 0 contents
   Right () <- writeBufferToFile path b n | Left _ => issue ("cannot write " ++ path)
   pure True
+  where
+    fillBuf : Buffer -> Int -> List Bits8 -> IO ()
+    fillBuf _ _ [] = pure ()
+    fillBuf b i (x :: xs) = setBits8 b i x >> fillBuf b (i + 1) xs
 
-prepareOut : Driver -> ReplayMode -> Maybe (List Bits8) -> IO (Maybe String)
-prepareOut d mode seed = let out = d.tmp ++ "/library.wasm" in case (mode, seed) of
-  (Cold, _)       => ignore (removeFile out) $> Just out
-  (Warm, Just bs) => map (\ok => if ok then Just out else Nothing) (writeBytes out bs)
-  (Warm, Nothing) => pure (Just out)
+runReplay : Driver -> ReplayMode -> Maybe (List Bits8) -> List String -> String -> IO (Maybe (String, Step))
+runReplay d mode seed srcArgs reqName = do
+  let out = d.tmp ++ "/library.wasm"
+  True <- case (mode, seed) of
+            (Cold, _)       => ignore (removeFile out) $> True
+            (Warm, Just bs) => writeBytes out bs
+            (Warm, Nothing) => pure True
+    | False => pure Nothing
+  Right res <- compile d (srcArgs ++ ["--replay-request=" ++ reqName, "-o", "library.wasm"])
+    | Left e => issue (snd (report e)) $> Nothing
+  pure (Just (out, res))
 
 flipByte : Nat -> List Bits8 -> List Bits8
 flipByte k bs = case splitAt k bs of
@@ -273,9 +275,8 @@ rejectStandalone d = do
 
 rejectReplay : Driver -> ReplayMode -> List String -> List Bits8 -> String -> List Bits8 -> IO Bool
 rejectReplay d mode srcArgs beforeWasm reqName contents = do
-  Just out <- prepareOut d mode (Just beforeWasm) | Nothing => pure False
   True <- writeBytes (d.tmp ++ "/" ++ reqName) contents | False => pure False
-  Right res <- replayWith d srcArgs reqName | Left e => issue (snd (report e))
+  Just (out, res) <- runReplay d mode (Just beforeWasm) srcArgs reqName | Nothing => pure False
   msg <- text res.errors
   if not (res.status > 0 && res.status < 128 && isInfixOf staleMsg msg)
     then issue ("expected clean rejection: " ++ msg)
@@ -287,8 +288,7 @@ rejectReplay d mode srcArgs beforeWasm reqName contents = do
 
 checkPositiveReplay : Driver -> ReplayMode -> List String -> String -> IO Bool
 checkPositiveReplay d mode srcArgs reqName = do
-  Just out <- prepareOut d mode Nothing | Nothing => pure False
-  Right res <- replayWith d srcArgs reqName | Left e => issue (snd (report e))
+  Just (out, res) <- runReplay d mode Nothing srcArgs reqName | Nothing => pure False
   if res.status == 0 && !(exists out) then pure True
     else issue ("expected positive replay for " ++ reqName ++ ": " ++ !(diagnostic res))
 
