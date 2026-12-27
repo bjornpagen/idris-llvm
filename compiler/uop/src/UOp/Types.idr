@@ -554,14 +554,14 @@ inspectTy (Undeclared known) visit (TIORef t) acc = inspectTy (Undeclared known)
 inspectTy (Undeclared known) visit (TIOArray t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) visit (THolePtr t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) _ (TClosure cid) acc = if known cid then Just acc else Nothing
-inspectTy LocalOnly _ (TClosure _) _ = Nothing
-inspectTy PromisedCell _ (TClosure _) _ = Nothing
-inspectTy LocalOnly _ TBuilder _ = Nothing
-inspectTy LocalOnly _ TBuffer _ = Nothing
-inspectTy LocalOnly _ (TIORef _) _ = Nothing
-inspectTy LocalOnly _ (TIOArray _) _ = Nothing
-inspectTy LocalOnly _ (THolePtr _) _ = Nothing
-inspectTy LocalOnly _ TReuseTok _ = Nothing
+inspectTy (Undeclared _) _ _ acc = Just acc
+inspectTy _ _ (TClosure _) _ = Nothing
+inspectTy _ _ TBuilder _ = Nothing
+inspectTy _ _ TBuffer _ = Nothing
+inspectTy _ _ (TIORef _) _ = Nothing
+inspectTy _ _ (TIOArray _) _ = Nothing
+inspectTy _ _ (THolePtr _) _ = Nothing
+inspectTy _ _ TReuseTok _ = Nothing
 inspectTy _ _ _ acc = Just acc
 
 inspectFields _ _ [] acc = Just acc
@@ -593,6 +593,6 @@ isSendTy e t = isJust (inspectTy LocalOnly (visitSum LocalOnly e e.sums) t [])
 
 ||| Dependencies on other sums for static cell promotion. A direct
 ||| promise or a linear array forbids promotion before any graph walk.
-export
+public export
 promotionDependencies : SumMeta -> Maybe (List Nat)
 promotionDependencies sm = inspectSum PromisedCell (\sid, ids => Just (sid :: ids)) sm []

@@ -395,12 +395,15 @@ decidePrimScalarJust (PSFloat fl) = case fl of
   AFF32  => Refl
   AFF64  => Refl
 
-0 decideVecZipSound : (op : AluOp) -> (ctor : {n : Nat} -> {el : Ty} -> {auto 0 sc : IsPrimScalar el} -> AluBinTyping op (TVec n el) (TVec n el) (TVec n el)) ->
-                      (n : Nat) -> {0 el : Ty} -> (sc : IsPrimScalar el) ->
+0 decideVecZipSound : (op : AluOp) ->
+                      (ctor : {n : Nat} -> {el : Ty} -> {auto 0 pos : n > 0 = True} -> {auto 0 sc : IsPrimScalar el} ->
+                       AluBinTyping op (TVec n el) (TVec n el) (TVec n el)) ->
+                      (n : Nat) -> (0 pos : n > 0 = True) -> {0 el : Ty} -> (sc : IsPrimScalar el) ->
                       isJust (decideVecZip op ctor [TVec n el, TVec n el] (TVec n el)) = True
-decideVecZipSound _ _ n {el} sc =
-  rewrite decidePrimScalarJust sc in
+decideVecZipSound _ _ n pos {el} sc =
+  rewrite boolTrueRestore (n > 0) pos in
   rewrite decEqRefl decEq n in
+  rewrite decidePrimScalarJust sc in
   rewrite decEqRefl decEqTy el in Refl
 
 ||| Joint ALU typing soundness and result classification in one exhaustive pass:
@@ -412,7 +415,7 @@ public export
 record AluFacts (op : AluOp) (args : List Ty) (res : Ty) where
   constructor MkAluFacts
   0 ok  : aluTypesOk op args res = True
-  0 cls : Either (IsPrimScalar res) (n : Nat ** el : Ty ** (IsPrimScalar el, res = TVec n el))
+  0 cls : Either (IsPrimScalar res) (n : Nat ** el : Ty ** (n > 0 = True, IsPrimScalar el, res = TVec n el))
 
 public export
 0 aluFacts : {0 op : AluOp} -> {0 args : List Ty} -> {0 res : Ty} ->
@@ -442,7 +445,7 @@ aluFacts (ATUnary (AUTLog2 {flt}))       = MkAluFacts (decideUnaryFloatSound Alu
 aluFacts (ATUnary (AUTRsqrt {flt}))      = MkAluFacts (decideUnaryFloatSound AluRsqrt  AUTRsqrt  flt) (Left (PSFloat flt))
 aluFacts (ATUnary (AUTSplat {n} {el} {pos} {sc})) =
   MkAluFacts (rewrite boolTrueRestore (n > 0) pos in rewrite decidePrimScalarJust sc in rewrite decEqRefl decEqTy el in Refl)
-             (Right (n ** el ** (sc, Refl)))
+             (Right (n ** el ** (pos, sc, Refl)))
 aluFacts (ATBin (ABTAdd {w} {s}))        = MkAluFacts (decideBinIntSound       AluAdd    ABTAdd    w s) (Left PSInt)
 aluFacts (ATBin (ABTSub {w} {s}))        = MkAluFacts (decideBinIntSound       AluSub    ABTSub    w s) (Left PSInt)
 aluFacts (ATBin (ABTMul {w} {s}))        = MkAluFacts (decideBinIntSound       AluMul    ABTMul    w s) (Left PSInt)
@@ -491,10 +494,10 @@ aluFacts (ATBin (ABTFLe {flt}))          = MkAluFacts (decideFloatCmpSound     A
 aluFacts (ATBin (ABTLut4 {wIdx} {wTbl} {wDst} {okIdx} {okDst})) =
   MkAluFacts (rewrite boolTrueRestore (widthBits wIdx <= widthBits wTbl) okIdx in
               rewrite boolTrueRestore (widthBits wDst <= widthBits wTbl) okDst in Refl) (Left PSInt)
-aluFacts (ATBin (ABTExtract {el} {sc})) =
-  MkAluFacts (rewrite decidePrimScalarJust sc in rewrite decEqRefl decEqTy el in Refl) (Left sc)
-aluFacts (ATBin (ABTZipLo {n} {el} {sc})) = MkAluFacts (decideVecZipSound AluZipLo ABTZipLo n sc) (Right (n ** el ** (sc, Refl)))
-aluFacts (ATBin (ABTZipHi {n} {el} {sc})) = MkAluFacts (decideVecZipSound AluZipHi ABTZipHi n sc) (Right (n ** el ** (sc, Refl)))
+aluFacts (ATBin (ABTExtract {n} {el} {pos} {sc})) =
+  MkAluFacts (rewrite boolTrueRestore (n > 0) pos in rewrite decidePrimScalarJust sc in rewrite decEqRefl decEqTy el in Refl) (Left sc)
+aluFacts (ATBin (ABTZipLo {n} {el} {pos} {sc})) = MkAluFacts (decideVecZipSound AluZipLo ABTZipLo n pos sc) (Right (n ** el ** (pos, sc, Refl)))
+aluFacts (ATBin (ABTZipHi {n} {el} {pos} {sc})) = MkAluFacts (decideVecZipSound AluZipHi ABTZipHi n pos sc) (Right (n ** el ** (pos, sc, Refl)))
 aluFacts (ATDiv (ADTUDiv {w}))      = MkAluFacts (decideBinSignedSound AluUDiv      Unsigned (ATDiv ADTUDiv)      w) (Left PSInt)
 aluFacts (ATDiv (ADTURem {w}))      = MkAluFacts (decideBinSignedSound AluURem      Unsigned (ATDiv ADTURem)      w) (Left PSInt)
 aluFacts (ATDiv (ADTEuclidDiv {w})) = MkAluFacts (decideBinSignedSound AluEuclidDiv Signed   (ATDiv ADTEuclidDiv) w) (Left PSInt)
@@ -505,9 +508,9 @@ aluFacts (ATTernary (ATTLop3 {w} {s})) =
   MkAluFacts (rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness s in Refl) (Left PSInt)
 aluFacts (ATTernary (ATTPrmt {s})) =
   MkAluFacts (rewrite decEqRefl decEqSignedness s in Refl) (Left PSInt)
-aluFacts (ATTernary (ATTInsert {n} {el} {sc})) =
-  MkAluFacts (rewrite decidePrimScalarJust sc in rewrite decEqRefl decEq n in rewrite decEqRefl decEqTy el in Refl)
-             (Right (n ** el ** (sc, Refl)))
+aluFacts (ATTernary (ATTInsert {n} {el} {pos} {sc})) =
+  MkAluFacts (rewrite boolTrueRestore (n > 0) pos in rewrite decidePrimScalarJust sc in rewrite decEqRefl decEq n in rewrite decEqRefl decEqTy el in Refl)
+             (Right (n ** el ** (pos, sc, Refl)))
 
 ||| Soundness of `AluTyping` with respect to `aluTypesOk`.
 public export
@@ -528,7 +531,7 @@ aluTypesOkComplete op args res prf with (decideAluTyping op args res)
 public export
 0 aluResultIsPrimOrVec : {0 op : AluOp} -> {0 args : List Ty} -> {0 res : Ty} ->
                          AluTyping op args res ->
-                         Either (IsPrimScalar res) (n : Nat ** el : Ty ** (IsPrimScalar el, res = TVec n el))
+                         Either (IsPrimScalar res) (n : Nat ** el : Ty ** (n > 0 = True, IsPrimScalar el, res = TVec n el))
 aluResultIsPrimOrVec at = (aluFacts at).cls
 
 0 primScalarNotReuseTok : IsPrimScalar TReuseTok -> Void
@@ -545,15 +548,15 @@ primScalarNotVec (PSFloat f) = case f of {}
 public export
 0 aluNeverForgesReuseTok : {0 op : AluOp} -> {0 args : List Ty} -> AluTyping op args TReuseTok -> Void
 aluNeverForgesReuseTok at = case aluResultIsPrimOrVec at of
-  Left sc                  => primScalarNotReuseTok sc
-  Right (_ ** _ ** (_, eq)) => case eq of Refl impossible
+  Left sc                     => primScalarNotReuseTok sc
+  Right (_ ** _ ** (_, _, eq)) => case eq of Refl impossible
 
 ||| No ALU operation can ever fabricate a linear TRMC `THolePtr`.
 public export
 0 aluNeverForgesHolePtr : {0 op : AluOp} -> {0 args : List Ty} -> {0 b : Ty} -> AluTyping op args (THolePtr b) -> Void
 aluNeverForgesHolePtr at = case aluResultIsPrimOrVec at of
-  Left sc                  => primScalarNotHolePtr sc
-  Right (_ ** _ ** (_, eq)) => case eq of Refl impossible
+  Left sc                     => primScalarNotHolePtr sc
+  Right (_ ** _ ** (_, _, eq)) => case eq of Refl impossible
 
 ||| No ALU operation can ever construct a vector of linear capabilities or nested vectors.
 public export
@@ -561,16 +564,24 @@ public export
                          AluTyping op args (TVec n TReuseTok) -> Void
 aluNeverBuildsCapVec at = case aluResultIsPrimOrVec at of
   Left sc => primScalarNotVec sc
-  Right (_ ** _ ** (sc, eq)) => case eq of Refl => primScalarNotReuseTok sc
+  Right (_ ** _ ** (_, sc, eq)) => case eq of Refl => primScalarNotReuseTok sc
 
 public export
 0 aluNeverBuildsNestedVec : {0 op : AluOp} -> {0 args : List Ty} -> {0 n, m : Nat} -> {0 el : Ty} ->
                             AluTyping op args (TVec n (TVec m el)) -> Void
 aluNeverBuildsNestedVec at = case aluResultIsPrimOrVec at of
   Left sc => primScalarNotVec sc
-  Right (_ ** _ ** (sc, eq)) => case eq of Refl => primScalarNotVec sc
+  Right (_ ** _ ** (_, sc, eq)) => case eq of Refl => primScalarNotVec sc
 
-||| Verifier mirror: `aluTypesOk` rejects `TReuseTok` and `THolePtr` universally.
+||| No ALU operation can ever construct a zero-lane vector `TVec 0 el`.
+public export
+0 aluNeverBuildsEmptyVec : {0 op : AluOp} -> {0 args : List Ty} -> {0 el : Ty} ->
+                           AluTyping op args (TVec 0 el) -> Void
+aluNeverBuildsEmptyVec at = case aluResultIsPrimOrVec at of
+  Left sc => primScalarNotVec sc
+  Right (_ ** _ ** (pos, _, eq)) => case eq of Refl => absurd pos
+
+||| Verifier mirror: `aluTypesOk` rejects `TReuseTok`, `THolePtr`, and `TVec 0` universally.
 public export
 0 aluTypesOkRejectsReuseTok : (op : AluOp) -> (args : List Ty) -> aluTypesOk op args TReuseTok = False
 aluTypesOkRejectsReuseTok op args with (aluTypesOk op args TReuseTok) proof eq
@@ -582,6 +593,12 @@ public export
 aluTypesOkRejectsHolePtr op args b with (aluTypesOk op args (THolePtr b)) proof eq
   _ | False = Refl
   _ | True  = void (aluNeverForgesHolePtr (aluTypesOkComplete op args (THolePtr b) eq))
+
+public export
+0 aluTypesOkRejectsEmptyVec : (op : AluOp) -> (args : List Ty) -> (el : Ty) -> aluTypesOk op args (TVec 0 el) = False
+aluTypesOkRejectsEmptyVec op args el with (aluTypesOk op args (TVec 0 el)) proof eq
+  _ | False = Refl
+  _ | True  = void (aluNeverBuildsEmptyVec (aluTypesOkComplete op args (TVec 0 el) eq))
 
 -- 3. Scoped Hash-Consing & Pure Operational Semantics Soundness
 

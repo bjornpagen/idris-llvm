@@ -239,3 +239,29 @@ public export
   (v : Value (TInt (finBoundWidth bound) Unsigned)) ->
   narrowFinChecked src v = scalarCast (CTUIntFin {b = bound} {valid = finBoundSourceValid src}) v
 narrowFinCheckedAgrees _ _ = Refl
+
+public export
+0 emptyVecAluRejected :
+  (decideAluTyping AluSplat [TInt W32 Signed] (TVec 0 (TInt W32 Signed)) = Nothing,
+   decideAluTyping AluExtract [TVec 0 (TInt W32 Signed), TInt W32 Unsigned] (TInt W32 Signed) = Nothing,
+   decideAluTyping AluZipLo [TVec 0 (TInt W32 Signed), TVec 0 (TInt W32 Signed)] (TVec 0 (TInt W32 Signed)) = Nothing,
+   decideAluTyping AluZipHi [TVec 0 (TInt W32 Signed), TVec 0 (TInt W32 Signed)] (TVec 0 (TInt W32 Signed)) = Nothing,
+   decideAluTyping AluInsert [TVec 0 (TInt W32 Signed), TInt W32 Signed, TInt W32 Unsigned] (TVec 0 (TInt W32 Signed)) = Nothing,
+   isJust (decideAluTyping AluExtract [TVec 4 (TInt W32 Signed), TInt W32 Unsigned] (TInt W32 Signed)) = True,
+   isJust (decideAluTyping AluZipLo [TVec 4 (TInt W32 Signed), TVec 4 (TInt W32 Signed)] (TVec 4 (TInt W32 Signed))) = True,
+   isJust (decideAluTyping AluInsert [TVec 4 (TInt W32 Signed), TInt W32 Signed, TInt W32 Unsigned] (TVec 4 (TInt W32 Signed))) = True)
+emptyVecAluRejected = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+public export
+0 promotionRejectsMutableAndLinear :
+  (promotionDependencies (MkSumMeta 0 [[TBuilder]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TBuffer]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TIORef (TInt W64 Signed)]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TIOArray TBool]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[THolePtr TUnit]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TReuseTok]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TClosure 0]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TLArray 1 (TInt W64 Signed)]] False) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TInt W64 Signed]] True) = Nothing,
+   promotionDependencies (MkSumMeta 0 [[TInt W64 Signed, TFin 5, TStr]] False) = Just [])
+promotionRejectsMutableAndLinear = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)

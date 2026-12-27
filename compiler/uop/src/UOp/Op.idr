@@ -420,9 +420,9 @@ data AluBinTyping : AluOp -> Ty -> Ty -> Ty -> Type where
   ABTLut4     : {wTbl, wDst : Width} -> {auto 0 okIdx : widthBits wIdx <= widthBits wTbl = True} ->
                 {auto 0 okDst : widthBits wDst <= widthBits wTbl = True} ->
                 AluBinTyping AluLut4 (TInt wIdx sIdx) (TInt wTbl sTbl) (TInt wDst sDst)
-  ABTExtract  : {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluExtract (TVec n el) (TInt w s) el
-  ABTZipLo    : {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluZipLo   (TVec n el) (TVec n el) (TVec n el)
-  ABTZipHi    : {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluZipHi   (TVec n el) (TVec n el) (TVec n el)
+  ABTExtract  : {auto 0 pos : n > 0 = True} -> {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluExtract (TVec n el) (TInt w s) el
+  ABTZipLo    : {auto 0 pos : n > 0 = True} -> {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluZipLo   (TVec n el) (TVec n el) (TVec n el)
+  ABTZipHi    : {auto 0 pos : n > 0 = True} -> {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluZipHi   (TVec n el) (TVec n el) (TVec n el)
 
 ||| Data-driven guarded division/remainder ALU typing relation.
 public export
@@ -438,7 +438,7 @@ data AluTernaryTyping : AluOp -> Ty -> Ty -> Ty -> Ty -> Type where
   ATTFma    : {auto 0 flt : IsArithFloat t} -> AluTernaryTyping AluFma t t t t
   ATTLop3   : AluTernaryTyping (AluLop3 imm) (TInt w s) (TInt w s) (TInt w s) (TInt w s)
   ATTPrmt   : AluTernaryTyping AluPrmt (TInt W32 s) (TInt W32 s) (TInt W32 s) (TInt W32 s)
-  ATTInsert : {auto 0 sc : IsPrimScalar el} -> AluTernaryTyping AluInsert (TVec n el) el (TInt w s) (TVec n el)
+  ATTInsert : {auto 0 pos : n > 0 = True} -> {auto 0 sc : IsPrimScalar el} -> AluTernaryTyping AluInsert (TVec n el) el (TInt w s) (TVec n el)
 
 ||| Single authoritative ALU typing relation unifying unary, binary, guarded-div,
 ||| and ternary ALU ops; both `Typed` and `Arena.verifyFn` derive from this.
@@ -607,13 +607,15 @@ decideFloatCmp _ ctor [t1, t2] TBool =
 decideFloatCmp _ _ _ _ = Nothing
 
 public export
-decideVecZip : (op : AluOp) -> ({n : Nat} -> {el : Ty} -> {auto 0 sc : IsPrimScalar el} -> AluBinTyping op (TVec n el) (TVec n el) (TVec n el)) ->
+decideVecZip : (op : AluOp) ->
+               ({n : Nat} -> {el : Ty} -> {auto 0 pos : n > 0 = True} -> {auto 0 sc : IsPrimScalar el} ->
+                AluBinTyping op (TVec n el) (TVec n el) (TVec n el)) ->
                (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideVecZip _ ctor [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
-  case (decidePrimScalar e1, decEq n1 n2, decEq n1 n3) of
-    (Just sc, Yes Refl, Yes Refl) =>
-      case (decEqTy e1 e2, decEqTy e1 e3) of
-        (Yes Refl, Yes Refl) => Just (ATBin (ctor {sc}))
+  case (decBoolTrue (n1 > 0), decEq n1 n2, decEq n1 n3) of
+    (Just pos, Yes Refl, Yes Refl) =>
+      case (decidePrimScalar e1, decEqTy e1 e2, decEqTy e1 e3) of
+        (Just sc, Yes Refl, Yes Refl) => Just (ATBin (ctor {pos} {sc}))
         _ => Nothing
     _ => Nothing
 decideVecZip _ _ _ _ = Nothing
@@ -719,16 +721,16 @@ decideAluTyping AluLut4       [TInt wIdx _, TInt wTbl _] (TInt wDst _) =
     (Just okIdx, Just okDst) => Just (ATBin (ABTLut4 {okIdx} {okDst}))
     _ => Nothing
 decideAluTyping AluLut4       _ _ = Nothing
-decideAluTyping AluExtract    [TVec _ el, TInt _ _] r =
-  case (decidePrimScalar el, decEqTy el r) of
-    (Just sc, Yes Refl) => Just (ATBin (ABTExtract {sc}))
-    _                   => Nothing
+decideAluTyping AluExtract    [TVec n el, TInt _ _] r =
+  case (decBoolTrue (n > 0), decidePrimScalar el, decEqTy el r) of
+    (Just pos, Just sc, Yes Refl) => Just (ATBin (ABTExtract {pos} {sc}))
+    _                             => Nothing
 decideAluTyping AluExtract    _ _ = Nothing
 decideAluTyping AluInsert     [TVec n el, el', TInt _ _] (TVec n' el'') =
-  case (decidePrimScalar el, decEq n n') of
-    (Just sc, Yes Refl) =>
+  case (decBoolTrue (n > 0), decidePrimScalar el, decEq n n') of
+    (Just pos, Just sc, Yes Refl) =>
       case (decEqTy el el', decEqTy el el'') of
-        (Yes Refl, Yes Refl) => Just (ATTernary (ATTInsert {sc}))
+        (Yes Refl, Yes Refl) => Just (ATTernary (ATTInsert {pos} {sc}))
         _ => Nothing
     _ => Nothing
 decideAluTyping AluInsert     _ _ = Nothing
