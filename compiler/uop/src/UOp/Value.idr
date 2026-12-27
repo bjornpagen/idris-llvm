@@ -168,15 +168,11 @@ Show (Value t) where
 
 -- Exact binary powers (2^k, 2^-k, bitmask, exponent) from 512 down to 1.
 pow2Desc : List (Bits64, Int, Double, Double)
-pow2Desc =
-  let e1 = 2.0; e2 = e1 * e1; e4 = e2 * e2; e8 = e4 * e4; e16 = e8 * e8
-      e32 = e16 * e16; e64 = e32 * e32; e128 = e64 * e64; e256 = e128 * e128; e512 = e256 * e256
-      m1 = 0.5; m2 = m1 * m1; m4 = m2 * m2; m8 = m4 * m4; m16 = m8 * m8
-      m32 = m16 * m16; m64 = m32 * m32; m128 = m64 * m64; m256 = m128 * m128; m512 = m256 * m256
-  in [ (512, 512, e512, m512), (256, 256, e256, m256), (128, 128, e128, m128)
-     , (64,  64,  e64,  m64),  (32,  32,  e32,  m32),  (16,  16,  e16,  m16)
-     , (8,   8,   e8,   m8),   (4,   4,   e4,   m4),   (2,   2,   e2,   m2)
-     , (1,   1,   e1,   m1) ]
+pow2Desc = fst (foldl step ([], 2.0, 0.5) [1, 2, 4, 8, 16, 32, 64, 128, 256, 512])
+  where
+    step : (List (Bits64, Int, Double, Double), Double, Double) -> Int ->
+           (List (Bits64, Int, Double, Double), Double, Double)
+    step (acc, e, m) k = ((cast k, k, e, m) :: acc, e * e, m * m)
 
 scalePow2 : Double -> Int -> Double
 scalePow2 v e =
@@ -482,8 +478,7 @@ scalarCast _ _ = Stuck Unmodelled
 public export
 narrowFinChecked : {bound : Bits64} -> FinBoundSource bound ->
                    Value (TInt (finBoundWidth bound) Unsigned) -> Result (TFin bound)
-narrowFinChecked {bound} _ (VBits _ _ x) =
-  if rawBits x < cast bound then Exact (VFin bound (cast (rawBits x))) else Stuck OutOfFinRange
+narrowFinChecked {bound} src = scalarCast (CTUIntFin {b = bound} {valid = finBoundSourceValid src})
 
 ||| One step of a reduction.
 public export

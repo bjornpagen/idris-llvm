@@ -736,16 +736,22 @@ decideAluTyping AluInsert     [TVec n el, el', TInt _ _] (TVec n' el'') =
 decideAluTyping AluInsert     _ _ = Nothing
 decideAluTyping AluZipLo      args r = decideVecZip       AluZipLo ABTZipLo args r
 decideAluTyping AluZipHi      args r = decideVecZip       AluZipHi ABTZipHi args r
-decideAluTyping AluEq         [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp AluEq ABTEqInt [TInt w1 s1, TInt w2 s2] TBool
-decideAluTyping AluEq         [TBool, TBool]           TBool = Just (ATBin ABTEqBool)
-decideAluTyping AluEq         [TChar, TChar]           TBool = Just (ATBin ABTEqChar)
-decideAluTyping AluEq         [TFin b1, TFin b2]       TBool = case decEq b1 b2 of Yes Refl => Just (ATBin ABTEqFin); No _ => Nothing
-decideAluTyping AluEq         _                        _     = Nothing
-decideAluTyping AluNe         [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp AluNe ABTNeInt [TInt w1 s1, TInt w2 s2] TBool
-decideAluTyping AluNe         [TBool, TBool]           TBool = Just (ATBin ABTNeBool)
-decideAluTyping AluNe         [TChar, TChar]           TBool = Just (ATBin ABTNeChar)
-decideAluTyping AluNe         [TFin b1, TFin b2]       TBool = case decEq b1 b2 of Yes Refl => Just (ATBin ABTNeFin); No _ => Nothing
-decideAluTyping AluNe         _                        _     = Nothing
+decideEqNe : (op : AluOp) ->
+             ({w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) TBool) ->
+             AluBinTyping op TBool TBool TBool ->
+             AluBinTyping op TChar TChar TBool ->
+             ({b : Bits64} -> AluBinTyping op (TFin b) (TFin b) TBool) ->
+             (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideEqNe op cInt _     _     _    [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp op cInt [TInt w1 s1, TInt w2 s2] TBool
+decideEqNe _  _    cBool _     _    [TBool, TBool]           TBool = Just (ATBin cBool)
+decideEqNe _  _    _     cChar _    [TChar, TChar]           TBool = Just (ATBin cChar)
+decideEqNe _  _    _     _     cFin [TFin b1, TFin b2]       TBool = case decEq b1 b2 of
+  Yes Refl => Just (ATBin cFin)
+  No  _    => Nothing
+decideEqNe _  _    _     _     _    _                        _     = Nothing
+
+decideAluTyping AluEq args r = decideEqNe AluEq ABTEqInt ABTEqBool ABTEqChar ABTEqFin args r
+decideAluTyping AluNe args r = decideEqNe AluNe ABTNeInt ABTNeBool ABTNeChar ABTNeFin args r
 decideAluTyping AluSLt        args r = decideSignedIntCmp AluSLt Signed   ABTSLt args r
 decideAluTyping AluSLe        args r = decideSignedIntCmp AluSLe Signed   ABTSLe args r
 decideAluTyping AluULt        args r = decideSignedIntCmp AluULt Unsigned ABTULt args r
@@ -927,16 +933,10 @@ decideArithFloatDst : {b : Ty} -> (0 fltB : IsArithFloat b) -> (cop : CastOp) ->
 decideArithFloatDst fltB CastSIToFP (TInt _ Signed) = Just (CTSIToFP {flt = fltB})
 decideArithFloatDst fltB CastUIToFP (TInt _ Unsigned) = Just (CTUIToFP {flt = fltB})
 decideArithFloatDst _ CastBitcast a = map CTBitcast (decideBitcast a b)
-decideArithFloatDst fltB CastNumWiden a = case decideArithFloat a of
-  Just fltA => case decBoolTrue (floatRank a < floatRank b) of
-    Just ok => Just (CTNumWidenFloat {fltA} {fltB} {ok})
-    Nothing => Nothing
-  Nothing => Nothing
-decideArithFloatDst fltB CastNumNarrow a = case decideArithFloat a of
-  Just fltA => case decBoolTrue (floatRank b < floatRank a) of
-    Just ok => Just (CTNumNarrowFloat {fltA} {fltB} {ok})
-    Nothing => Nothing
-  Nothing => Nothing
+decideArithFloatDst fltB CastNumWiden a =
+  decideArithFloat a >>= \fltA => map (\ok => CTNumWidenFloat {fltA} {fltB} {ok}) (decBoolTrue (floatRank a < floatRank b))
+decideArithFloatDst fltB CastNumNarrow a =
+  decideArithFloat a >>= \fltA => map (\ok => CTNumNarrowFloat {fltA} {fltB} {ok}) (decBoolTrue (floatRank b < floatRank a))
 decideArithFloatDst _ _ _ = Nothing
 
 public export
@@ -946,18 +946,14 @@ decideBitcastOnly _           _ _ = Nothing
 
 public export
 decideBigDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TBig)
-decideBigDst CastNumWiden (TFin _) = Just CTFinWiden
-decideBigDst CastNumWiden a = case asIntTy a of
-  Just (_ ** _ ** Refl) => Just CTNumWiden
-  Nothing               => Nothing
-decideBigDst _ _ = Nothing
+decideBigDst CastNumWiden (TFin _)   = Just CTFinWiden
+decideBigDst CastNumWiden (TInt _ _) = Just CTNumWiden
+decideBigDst _            _          = Nothing
 
 public export
 decideCharDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TChar)
-decideCharDst CastNumNarrow a = case asIntTy a of
-  Just (_ ** _ ** Refl) => Just CTIntChar
-  Nothing               => Nothing
-decideCharDst _ _ = Nothing
+decideCharDst CastNumNarrow (TInt _ _) = Just CTIntChar
+decideCharDst _             _          = Nothing
 
 public export
 decideFinDst : (cop : CastOp) -> (a : Ty) -> (b : Bits64) -> Maybe (CastTyping cop a (TFin b))

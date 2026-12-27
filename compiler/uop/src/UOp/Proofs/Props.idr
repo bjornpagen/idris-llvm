@@ -65,6 +65,11 @@ extPropsLaws bs = CheckedProps Refl Refl (keepExt (builtinExtSym bs))
                 (not (canEliminate s.effects) || extSymInvalidatesHeapReads s) = True
     keepExt s h = rewrite h in Refl
 
+0 isRetainSlot : InstrProps -> Bool
+isRetainSlot p = case p.ownership of
+  IOwnRetainSlot => True
+  _              => False
+
 0 aluRowProps : {0 ins : Instruction} -> (b : Bool) ->
                 (0 eq : instrProps ins = aluProps b) ->
                 (0 inv : instInvalidatesHeapReads ins = False) ->
@@ -72,11 +77,11 @@ extPropsLaws bs = CheckedProps Refl Refl (keepExt (builtinExtSym bs))
                 PropsLaws ins
 aluRowProps True  eq inv ret = CheckedProps
   (trans (cong (.invalidatesHeapReads) eq) (sym inv))
-  (trans (cong (\p => case p.ownership of IOwnRetainSlot => True; _ => False) eq) (sym ret))
+  (trans (cong isRetainSlot eq) (sym ret))
   (\_ => cong (.mustKeep) eq)
 aluRowProps False eq inv ret = CheckedProps
   (trans (cong (.invalidatesHeapReads) eq) (sym inv))
-  (trans (cong (\p => case p.ownership of IOwnRetainSlot => True; _ => False) eq) (sym ret))
+  (trans (cong isRetainSlot eq) (sym ret))
   (\h => absurd (trans (sym (cong (canEliminate . (.effects)) eq)) h))
 
 public export

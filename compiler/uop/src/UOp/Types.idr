@@ -498,18 +498,12 @@ listNth (S k) (_ :: xs) = listNth k xs
 ||| Lookup the field type list of constructor `cid` of sum `sid`.
 public export
 lookupCtorFields : TypeEnv -> (sid : Nat) -> (cid : Nat) -> Maybe (List Ty)
-lookupCtorFields env sid cid =
-  case lookupSum sid env.sums of
-    Nothing => Nothing
-    Just sm => listNth cid sm.ctors
+lookupCtorFields env sid cid = lookupSum sid env.sums >>= \sm => listNth cid sm.ctors
 
 ||| Lookup the type of field `fidx` of constructor `cid` of sum `sid`.
 public export
 lookupFieldTy : TypeEnv -> (sid : Nat) -> (cid : Nat) -> (fidx : Nat) -> Maybe Ty
-lookupFieldTy env sid cid fidx =
-  case lookupCtorFields env sid cid of
-    Nothing => Nothing
-    Just fs => listNth fidx fs
+lookupFieldTy env sid cid fidx = lookupCtorFields env sid cid >>= listNth fidx
 
 -- A rewrite may inspect an array's elements. Sharing a call result
 -- would also share the container and therefore needs a stronger law.
@@ -549,16 +543,12 @@ inspectTy LocalOnly _ TReuseTok _ = Nothing
 inspectTy _ _ _ acc = Just acc
 
 inspectFields _ _ [] acc = Just acc
-inspectFields k visit (x :: xs) acc = case inspectTy k visit x acc of
-  Nothing => Nothing
-  Just acc' => inspectFields k visit xs acc'
+inspectFields k visit (x :: xs) acc = inspectTy k visit x acc >>= inspectFields k visit xs
 
 public export
 inspectCtors : Reachability -> (Nat -> a -> Maybe a) -> List (List Ty) -> a -> Maybe a
 inspectCtors _ _ [] acc = Just acc
-inspectCtors k visit (xs :: rest) acc = case inspectFields k visit xs acc of
-  Nothing => Nothing
-  Just acc' => inspectCtors k visit rest acc'
+inspectCtors k visit (xs :: rest) acc = inspectFields k visit xs acc >>= inspectCtors k visit rest
 
 public export
 inspectSum : Reachability -> (Nat -> a -> Maybe a) -> SumMeta -> a -> Maybe a
@@ -572,9 +562,8 @@ public export
 visitSum : Reachability -> TypeEnv -> List SumMeta -> Nat -> List Nat -> Maybe (List Nat)
 visitSum _ _ [] sid seen = if elem sid seen then Just seen else Nothing
 visitSum k e (_ :: rest) sid seen =
-  if elem sid seen then Just seen else case lookupSum sid e.sums of
-    Nothing => Nothing
-    Just sm => inspectSum k (visitSum k e rest) sm (sid :: seen)
+  if elem sid seen then Just seen
+  else lookupSum sid e.sums >>= \sm => inspectSum k (visitSum k e rest) sm (sid :: seen)
 
 public export
 isSendTy : TypeEnv -> Ty -> Bool
