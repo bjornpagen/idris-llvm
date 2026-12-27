@@ -135,16 +135,18 @@ wput : (1 _ : LArray [<n] Double) -> (i : Nat) -> (0 _ : LT i n) -> Double -> LA
 wput arr i ok val = LArray.write1 arr (natToFinLT i {prf = ok}) val
 
 relu : Double -> Double
-relu x = if x > 0.0 then x else 0.0
+relu x = if x <= 0.0 then 0.0 else x
 
 clamp01 : Double -> Double
 clamp01 x = if x < 0.0 then 0.0 else if x > 1.0 then 1.0 else x
 
-max2 : Double -> Double -> Double
-max2 a b = if b > a then b else a
-
+-- The numeric seed survives an all-NaN window. On a zero tie the sum
+-- is negative zero only if both inputs were negative zero.
 max4 : Double -> Double -> Double -> Double -> Double
-max4 a b c d = max2 (max2 a b) (max2 c d)
+max4 a b c d = step (step (step (step (-1.0 / 0.0) a) b) c) d
+  where
+    step : Double -> Double -> Double
+    step acc v = if v > acc then v else if acc == 0.0 && v == 0.0 then acc + v else acc
 
 ------------------------------------------------------------------------------
 -- Core primitive operators (first-order linear-array CPU reference oracle)
@@ -152,8 +154,8 @@ max4 a b c d = max2 (max2 a b) (max2 c d)
 
 -- Zero-multiply strided inner dot product:
 -- `inIdx` steps by +1, `kIdx` steps by +cout (zero BigInt multiplies per MAC!).
-conv3x3DotStrided :
-  {inLen, kLen : Nat} ->
+dotStrided :
+  {0 inLen, kLen : Nat} ->
   (cout : Nat) ->
   Vector inLen Double -> Vector kLen Double ->
   (co : Nat) -> (0 _ : LT co cout) ->
@@ -161,108 +163,96 @@ conv3x3DotStrided :
   (0 _ : LTE (inIdx + left) inLen) ->
   (0 _ : LTE (kIdx + left * cout) (kLen + co)) ->
   Double -> Double
-conv3x3DotStrided _ _ _ _ _ _ _ Z _ _ acc = acc
-conv3x3DotStrided cout input kernel co ltCo inIdx kIdx (S left) inFits kFits acc =
+dotStrided _ _ _ _ _ _ _ Z _ _ acc = acc
+dotStrided cout input kernel co ltCo inIdx kIdx (S left) inFits kFits acc =
   let xVal = vget input inIdx (unitHeadLt inFits)
       wVal = vget kernel kIdx (strideHeadLt ltCo kFits)
-  in conv3x3DotStrided cout input kernel co ltCo
+  in dotStrided cout input kernel co ltCo
        (S inIdx) (kIdx + cout) left (unitTailLte inFits) (strideTailLte kFits)
        (acc + xVal * wVal)
 
-conv3x3Tap :
-  {h, w : Nat} ->
-  (cin, cout : Nat) ->
-  Vector (h * w * cin) Double -> Vector (9 * cin * cout) Double ->
-  (iy : Nat) -> (0 _ : LT iy h) ->
-  (mx : Maybe (InBound w)) ->
-  (kPos : Nat) -> (0 _ : LT kPos 9) ->
-  (co : Nat) -> (0 _ : LT co cout) ->
-  Double -> Double
-conv3x3Tap _ _ _ _ _ _ Nothing _ _ _ _ acc = acc
-conv3x3Tap cin cout input kernel iy ltIy (Just (MkInBound ix ltIx)) kPos ltKPos co ltCo acc =
-  let 0 ltPix : LT (iy * w + ix) (h * w) = inGrid ltIy ltIx
-  in conv3x3DotStrided cout input kernel co ltCo
-       ((iy * w + ix) * cin) (kPos * cin * cout + co) cin
-       (initUnitLte ltPix) (initStrideLte ltKPos) acc
+-- Resolve the source once per pixel and tap. A border tap reads the
+-- shared +0 pixel so even an infinite weight participates in the dot.
+data Taps : Nat -> Nat -> Nat -> Type where
+  NoTaps : Taps k cin cout
+  Tap : Vector n Double -> (src, base : Nat) -> (0 _ : LTE (src + cin) n) ->
+        (0 _ : (co : Nat) -> LTE ((base + co) + cin * cout) (k + co)) ->
+        Taps k cin cout -> Taps k cin cout
 
-conv3x3Row3 :
-  {h, w : Nat} ->
-  (cin, cout : Nat) ->
-  Vector (h * w * cin) Double -> Vector (9 * cin * cout) Double ->
-  (my : Maybe (InBound h)) ->
-  (mx0 : Maybe (InBound w)) -> (x : Nat) -> (0 _ : LT x w) -> (mx2 : Maybe (InBound w)) ->
-  (k0 : Nat) -> (0 _ : LT k0 9) ->
-  (k1 : Nat) -> (0 _ : LT k1 9) ->
-  (k2 : Nat) -> (0 _ : LT k2 9) ->
-  (co : Nat) -> (0 _ : LT co cout) ->
-  Double -> Double
-conv3x3Row3 _ _ _ _ Nothing _ _ _ _ _ _ _ _ _ _ _ _ acc = acc
-conv3x3Row3 cin cout input kernel (Just (MkInBound iy ltIy)) mx0 x ltX mx2 k0 lt0 k1 lt1 k2 lt2 co ltCo acc =
-  let a1 = conv3x3Tap cin cout input kernel iy ltIy mx0 k0 lt0 co ltCo acc
-      a2 = conv3x3Tap cin cout input kernel iy ltIy (Just (MkInBound x ltX)) k1 lt1 co ltCo a1
-  in conv3x3Tap cin cout input kernel iy ltIy mx2 k2 lt2 co ltCo a2
+rowTaps : (w, cin, cout : Nat) -> Vector (h * w * cin) Double -> Vector cin Double ->
+          (ky : Nat) -> (0 _ : LT ky 3) -> Maybe (InBound h) ->
+          (a, b, c : Maybe (InBound w)) ->
+          Taps (9 * cin * cout) cin cout -> Taps (9 * cin * cout) cin cout
+rowTaps w cin cout input pad ky ltKy y a b c rest =
+  add 0 (LTESucc LTEZero) a (add 1 (LTESucc (LTESucc LTEZero)) b (add 2 reflexive c rest))
+  where
+    add : (kx : Nat) -> (0 _ : LT kx 3) -> Maybe (InBound w) ->
+          Taps (9 * cin * cout) cin cout -> Taps (9 * cin * cout) cin cout
+    add kx ltKx x tail =
+      let 0 fits : (co : Nat) -> LTE (((ky * 3 + kx) * cin * cout + co) + cin * cout) (9 * cin * cout + co)
+          fits = \co => initStrideLte {kPos = ky * 3 + kx} {cin} {cout} {co} (inGrid ltKy ltKx)
+      in case (y, x) of
+           (Just (MkInBound iy ltIy), Just (MkInBound ix ltIx)) =>
+             Tap input ((iy * w + ix) * cin) ((ky * 3 + kx) * cin * cout) (initUnitLte {b = cin} (inGrid ltIy ltIx)) fits tail
+           _ => Tap pad 0 ((ky * 3 + kx) * cin * cout) reflexive fits tail
 
-conv3x3LoopCo :
-  (h, w, cin, cout : Nat) ->
-  Vector (h * w * cin) Double -> Vector (9 * cin * cout) Double -> Vector cout Double ->
-  (my0 : Maybe (InBound h)) -> (y : Nat) -> (0 _ : LT y h) -> (my2 : Maybe (InBound h)) ->
-  (mx0 : Maybe (InBound w)) -> (x : Nat) -> (0 _ : LT x w) -> (mx2 : Maybe (InBound w)) ->
-  (0 _ : LT (y * w + x) (h * w)) ->
-  (outBase : Nat) -> (0 _ : LTE (outBase + cout) (h * w * cout)) ->
+sumTaps : (cin, cout : Nat) -> Vector k Double ->
+          (co : Nat) -> (0 _ : LT co cout) -> Taps k cin cout -> Double -> Double
+sumTaps _ _ _ _ _ NoTaps acc = acc
+sumTaps cin cout kernel co ltCo (Tap input src base srcFits baseFits rest) acc =
+  let next = dotStrided cout input kernel co ltCo src (base + co) cin srcFits (baseFits co) acc
+  in sumTaps cin cout kernel co ltCo rest next
+
+convReluChannels :
+  (cin, cout : Nat) -> Vector k Double -> Vector cout Double ->
+  Taps k cin cout -> (outBase : Nat) -> (0 _ : LTE (outBase + cout) len) ->
   (co, left : Nat) -> (0 _ : co + left = cout) ->
-  (1 _ : LArray [<h * w * cout] Double) -> LArray [<h * w * cout] Double
-conv3x3LoopCo _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Z _ out = out
-conv3x3LoopCo h w cin cout input kernel bias my0 y ltY my2 mx0 x ltX mx2 ltPix outBase outFits co (S left) fits out =
+  (1 _ : LArray [<len] Double) -> LArray [<len] Double
+convReluChannels _ _ _ _ _ _ _ _ Z _ out = out
+convReluChannels {len} cin cout kernel bias taps outBase outFits co (S left) fits out =
   let 0 next = trans (plusSuccRightSucc co left) fits
       0 ltCo : LT co cout = replace {p = LTE (S co)} next (lteAddRight (S co))
-      0 lt0 : LT 0 9 = lteAddRight {m = 8} 1
-      0 lt1 : LT 1 9 = lteAddRight {m = 7} 2
-      0 lt2 : LT 2 9 = lteAddRight {m = 6} 3
-      0 lt3 : LT 3 9 = lteAddRight {m = 5} 4
-      0 lt4 : LT 4 9 = lteAddRight {m = 4} 5
-      0 lt5 : LT 5 9 = lteAddRight {m = 3} 6
-      0 lt6 : LT 6 9 = lteAddRight {m = 2} 7
-      0 lt7 : LT 7 9 = lteAddRight {m = 1} 8
-      0 lt8 : LT 8 9 = reflexive
-      a1 = conv3x3Row3 cin cout input kernel my0 mx0 x ltX mx2 0 lt0 1 lt1 2 lt2 co ltCo 0.0
-      a2 = conv3x3Row3 cin cout input kernel (Just (MkInBound y ltY)) mx0 x ltX mx2 3 lt3 4 lt4 5 lt5 co ltCo a1
-      acc = conv3x3Row3 cin cout input kernel my2 mx0 x ltX mx2 6 lt6 7 lt7 8 lt8 co ltCo a2
+      acc = sumTaps cin cout kernel co ltCo taps 0.0
       b = vget bias co ltCo
-      0 ltOut : LT (outBase + co) (h * w * cout)
+      0 ltOut : LT (outBase + co) len
       ltOut = transitive (rewrite plusSuccRightSucc outBase co in plusLteMonotoneLeft outBase (S co) cout ltCo) outFits
-  in conv3x3LoopCo h w cin cout input kernel bias my0 y ltY my2 mx0 x ltX mx2 ltPix outBase outFits (S co) left next
+  in convReluChannels cin cout kernel bias taps outBase outFits (S co) left next
        (wput out (outBase + co) ltOut (relu (acc + b)))
 
 conv3x3LoopX :
   (h, w, cin, cout : Nat) ->
-  Vector (h * w * cin) Double -> Vector (9 * cin * cout) Double -> Vector cout Double ->
+  Vector (h * w * cin) Double -> Vector cin Double -> Vector (9 * cin * cout) Double -> Vector cout Double ->
   (my0 : Maybe (InBound h)) -> (y : Nat) -> (0 _ : LT y h) -> (my2 : Maybe (InBound h)) ->
   (x, left : Nat) -> (0 _ : x + left = w) ->
   (1 _ : LArray [<h * w * cout] Double) -> LArray [<h * w * cout] Double
-conv3x3LoopX _ _ _ _ _ _ _ _ _ _ _ _ Z _ out = out
-conv3x3LoopX h w cin cout input kernel bias my0 y ltY my2 x (S left) fits out =
+conv3x3LoopX _ _ _ _ _ _ _ _ _ _ _ _ _ Z _ out = out
+conv3x3LoopX h w cin cout input pad kernel bias my0 y ltY my2 x (S left) fits out =
   let 0 next = trans (plusSuccRightSucc x left) fits
       0 ltX : LT x w = replace {p = LTE (S x)} next (lteAddRight (S x))
       mx0 = neighborCoord x 0 w
+      mx1 = Just (MkInBound x ltX)
       mx2 = neighborCoord x 2 w
+      bottom = rowTaps w cin cout input pad 2 reflexive my2 mx0 mx1 mx2 NoTaps
+      middle = rowTaps w cin cout input pad 1 (LTESucc (LTESucc LTEZero)) (Just (MkInBound y ltY)) mx0 mx1 mx2 bottom
+      taps = rowTaps w cin cout input pad 0 (LTESucc LTEZero) my0 mx0 mx1 mx2 middle
       0 ltPix : LT (y * w + x) (h * w) = inGrid ltY ltX
-  in conv3x3LoopX h w cin cout input kernel bias my0 y ltY my2 (S x) left next
-       (conv3x3LoopCo h w cin cout input kernel bias my0 y ltY my2 mx0 x ltX mx2 ltPix
+  in conv3x3LoopX h w cin cout input pad kernel bias my0 y ltY my2 (S x) left next
+       (convReluChannels cin cout kernel bias taps
           ((y * w + x) * cout) (initUnitLte ltPix) 0 cout Refl out)
 
 conv3x3LoopY :
   (h, w, cin, cout : Nat) ->
-  Vector (h * w * cin) Double -> Vector (9 * cin * cout) Double -> Vector cout Double ->
+  Vector (h * w * cin) Double -> Vector cin Double -> Vector (9 * cin * cout) Double -> Vector cout Double ->
   (y, left : Nat) -> (0 _ : y + left = h) ->
   (1 _ : LArray [<h * w * cout] Double) -> LArray [<h * w * cout] Double
-conv3x3LoopY _ _ _ _ _ _ _ _ Z _ out = out
-conv3x3LoopY h w cin cout input kernel bias y (S left) fits out =
+conv3x3LoopY _ _ _ _ _ _ _ _ _ Z _ out = out
+conv3x3LoopY h w cin cout input pad kernel bias y (S left) fits out =
   let 0 next = trans (plusSuccRightSucc y left) fits
       0 ltY : LT y h = replace {p = LTE (S y)} next (lteAddRight (S y))
       my0 = neighborCoord y 0 h
       my2 = neighborCoord y 2 h
-      out' = conv3x3LoopX h w cin cout input kernel bias my0 y ltY my2 0 w Refl out
-  in conv3x3LoopY h w cin cout input kernel bias (S y) left next out'
+      out' = conv3x3LoopX h w cin cout input pad kernel bias my0 y ltY my2 0 w Refl out
+  in conv3x3LoopY h w cin cout input pad kernel bias (S y) left next out'
 
 ||| 3x3 same-padded stride-1 convolution followed by bias addition and ReLU.
 |||
@@ -280,23 +270,7 @@ conv2d3x3SameRelu :
   Vector (h * w * cout) Double
 conv2d3x3SameRelu h w cin cout input kernel bias =
   unrestricted $ withArray [<h * w * cout] 0.0 $ \out =>
-    freeze (conv3x3LoopY h w cin cout input kernel bias 0 h Refl out)
-
-conv1x1LoopCo :
-  {h, w : Nat} ->
-  (cin, cout : Nat) ->
-  Vector (h * w * cin) Double -> Vector (cin * cout) Double -> Vector cout Double ->
-  (pix : Nat) -> (0 _ : LT pix (h * w)) ->
-  (co, left : Nat) -> (0 _ : co + left = cout) ->
-  (1 _ : LArray [<h * w * cout] Double) -> LArray [<h * w * cout] Double
-conv1x1LoopCo _ _ _ _ _ _ _ _ Z _ out = out
-conv1x1LoopCo cin cout input kernel bias pix ltPix co (S left) fits out =
-  let 0 next = trans (plusSuccRightSucc co left) fits
-      0 ltCo : LT co cout = replace {p = LTE (S co)} next (lteAddRight (S co))
-      acc = conv3x3DotStrided cout input kernel co ltCo (pix * cin) co cin (initUnitLte ltPix) commLte 0.0
-      b   = vget bias co ltCo
-  in conv1x1LoopCo cin cout input kernel bias pix ltPix (S co) left next
-       (wput out (pix * cout + co) (inGrid ltPix ltCo) (relu (acc + b)))
+    freeze (conv3x3LoopY h w cin cout input (fill [<cin] 0.0) kernel bias 0 h Refl out)
 
 conv1x1LoopPix :
   {h, w : Nat} ->
@@ -308,8 +282,10 @@ conv1x1LoopPix _ _ _ _ _ _ Z _ out = out
 conv1x1LoopPix {h} {w} cin cout input kernel bias pix (S left) fits out =
   let 0 next = trans (plusSuccRightSucc pix left) fits
       0 ltPix : LT pix (h * w) = replace {p = LTE (S pix)} next (lteAddRight (S pix))
-      out' = conv1x1LoopCo cin cout input kernel bias pix ltPix 0 cout Refl out
-  in conv1x1LoopPix cin cout input kernel bias (S pix) left next out'
+      taps : Taps (cin * cout) cin cout
+      taps = Tap input (pix * cin) 0 (initUnitLte ltPix) (\_ => commLte) NoTaps
+  in conv1x1LoopPix cin cout input kernel bias (S pix) left next
+       (convReluChannels cin cout kernel bias taps (pix * cout) (initUnitLte ltPix) 0 cout Refl out)
 
 ||| 1x1 stride-1 convolution followed by bias addition and ReLU.
 |||
@@ -409,7 +385,7 @@ convTransLoopCo cin cout cskip input kernel bias inPix ltInPix outPix ltOutPix q
   let 0 next = trans (plusSuccRightSucc co left) fits
       0 ltCo : LT co cout = replace {p = LTE (S co)} next (lteAddRight (S co))
       0 ltSlot : LT (quad * cout + co) (4 * cout) = inGrid ltQuad ltCo
-      acc = conv3x3DotStrided (4 * cout) input kernel (quad * cout + co) ltSlot
+      acc = dotStrided (4 * cout) input kernel (quad * cout + co) ltSlot
               (inPix * cin) (quad * cout + co) cin (initUnitLte ltInPix) commLte 0.0
       b   = vget bias co ltCo
   in convTransLoopCo cin cout cskip input kernel bias inPix ltInPix outPix ltOutPix quad ltQuad (S co) left next
@@ -629,60 +605,49 @@ loadExact1D st name n = do
     then Right vec
     else Left (name ++ ": expected shape " ++ show [n] ++ ", got " ++ show shp)
 
-loadConv3x3 : SafetensorsFile -> String -> (cin, cout : Nat) ->
-              Either String (Vector (9 * cin * cout) Double, Vector cout Double)
-loadConv3x3 st layer cin cout = do
-  k <- loadExact2D st (kernelTensorName layer) (9 * cin) cout
-  b <- loadExact1D st (biasTensorName layer) cout
-  Right (k, b)
-
-loadConv1x1 : SafetensorsFile -> String -> (cin, cout : Nat) ->
-              Either String (Vector (cin * cout) Double, Vector cout Double)
-loadConv1x1 st layer cin cout = do
-  k <- loadExact2D st (kernelTensorName layer) cin cout
-  b <- loadExact1D st (biasTensorName layer) cout
-  Right (k, b)
-
-loadConvT2x2 : SafetensorsFile -> String -> (cin, cout : Nat) ->
-               Either String (Vector (cin * (4 * cout)) Double, Vector cout Double)
-loadConvT2x2 st layer cin cout = do
-  k <- loadExact2D st (kernelTensorName layer) cin (4 * cout)
-  b <- loadExact1D st (biasTensorName layer) cout
-  Right (k, b)
+-- Keep the product symbolic at the bind. Matching each pair at the call
+-- site specializes the remaining case tree to every large kernel extent.
+loadLayer : SafetensorsFile -> String -> (rows, cols, biases : Nat) ->
+            (Vector (rows * cols) Double -> Vector biases Double -> Either String UnetWeights) ->
+            Either String UnetWeights
+loadLayer st layer rows cols biases next = do
+  k <- loadExact2D st (kernelTensorName layer) rows cols
+  b <- loadExact1D st (biasTensorName layer) biases
+  next k b
 
 ||| Load and decode all 2,383,857 FP32 weights of the Swiss U-Net once into a
 ||| reusable `UnetWeights` structure.
 export
 loadUnetWeights : SafetensorsFile -> Either String UnetWeights
-loadUnetWeights st = do
-  (c1k, c1b)   <- loadConv3x3 st "conv2d_1"  1   16
-  (c2k, c2b)   <- loadConv3x3 st "conv2d_2"  16  16
-  (c3k, c3b)   <- loadConv3x3 st "conv2d_3"  16  32
-  (c4k, c4b)   <- loadConv3x3 st "conv2d_4"  32  32
-  (c5k, c5b)   <- loadConv3x3 st "conv2d_5"  32  64
-  (c6k, c6b)   <- loadConv3x3 st "conv2d_6"  64  64
-  (c7k, c7b)   <- loadConv3x3 st "conv2d_7"  64  128
-  (c8k, c8b)   <- loadConv3x3 st "conv2d_8"  128 128
-  (c9k, c9b)   <- loadConv3x3 st "conv2d_9"  128 128
-  (c10k, c10b) <- loadConv3x3 st "conv2d_10" 128 128
-  (c11k, c11b) <- loadConv3x3 st "conv2d_11" 128 256
-  (c12k, c12b) <- loadConv3x3 st "conv2d_12" 256 256
-  (t1k, t1b)   <- loadConvT2x2 st "conv2d_transpose_1" 256 128
-  (c13k, c13b) <- loadConv3x3 st "conv2d_13" 256 128
-  (c14k, c14b) <- loadConv3x3 st "conv2d_14" 128 128
-  (t2k, t2b)   <- loadConvT2x2 st "conv2d_transpose_2" 128 128
-  (c15k, c15b) <- loadConv3x3 st "conv2d_15" 256 64
-  (c16k, c16b) <- loadConv3x3 st "conv2d_16" 64  64
-  (t3k, t3b)   <- loadConvT2x2 st "conv2d_transpose_3" 64  64
-  (c17k, c17b) <- loadConv3x3 st "conv2d_17" 128 32
-  (c18k, c18b) <- loadConv3x3 st "conv2d_18" 32  32
-  (t4k, t4b)   <- loadConvT2x2 st "conv2d_transpose_4" 32  32
-  (c19k, c19b) <- loadConv3x3 st "conv2d_19" 64  16
-  (c20k, c20b) <- loadConv3x3 st "conv2d_20" 16  16
-  (t5k, t5b)   <- loadConvT2x2 st "conv2d_transpose_5" 16  16
-  (c21k, c21b) <- loadConv3x3 st "conv2d_21" 32  16
-  (c22k, c22b) <- loadConv3x3 st "conv2d_22" 16  16
-  (c23k, c23b) <- loadConv1x1 st "conv2d_23" 16  1
+loadUnetWeights st =
+  loadLayer st "conv2d_1"  (9 * 1)    16  16  $ \c1k, c1b =>
+  loadLayer st "conv2d_2"  (9 * 16)   16  16  $ \c2k, c2b =>
+  loadLayer st "conv2d_3"  (9 * 16)   32  32  $ \c3k, c3b =>
+  loadLayer st "conv2d_4"  (9 * 32)   32  32  $ \c4k, c4b =>
+  loadLayer st "conv2d_5"  (9 * 32)   64  64  $ \c5k, c5b =>
+  loadLayer st "conv2d_6"  (9 * 64)   64  64  $ \c6k, c6b =>
+  loadLayer st "conv2d_7"  (9 * 64)   128 128 $ \c7k, c7b =>
+  loadLayer st "conv2d_8"  (9 * 128)  128 128 $ \c8k, c8b =>
+  loadLayer st "conv2d_9"  (9 * 128)  128 128 $ \c9k, c9b =>
+  loadLayer st "conv2d_10" (9 * 128)  128 128 $ \c10k, c10b =>
+  loadLayer st "conv2d_11" (9 * 128)  256 256 $ \c11k, c11b =>
+  loadLayer st "conv2d_12" (9 * 256)  256 256 $ \c12k, c12b =>
+  loadLayer st "conv2d_transpose_1" 256 (4 * 128) 128 $ \t1k, t1b =>
+  loadLayer st "conv2d_13" (9 * 256)  128 128 $ \c13k, c13b =>
+  loadLayer st "conv2d_14" (9 * 128)  128 128 $ \c14k, c14b =>
+  loadLayer st "conv2d_transpose_2" 128 (4 * 128) 128 $ \t2k, t2b =>
+  loadLayer st "conv2d_15" (9 * 256)  64  64  $ \c15k, c15b =>
+  loadLayer st "conv2d_16" (9 * 64)   64  64  $ \c16k, c16b =>
+  loadLayer st "conv2d_transpose_3" 64 (4 * 64) 64 $ \t3k, t3b =>
+  loadLayer st "conv2d_17" (9 * 128)  32  32  $ \c17k, c17b =>
+  loadLayer st "conv2d_18" (9 * 32)   32  32  $ \c18k, c18b =>
+  loadLayer st "conv2d_transpose_4" 32 (4 * 32) 32 $ \t4k, t4b =>
+  loadLayer st "conv2d_19" (9 * 64)   16  16  $ \c19k, c19b =>
+  loadLayer st "conv2d_20" (9 * 16)   16  16  $ \c20k, c20b =>
+  loadLayer st "conv2d_transpose_5" 16 (4 * 16) 16 $ \t5k, t5b =>
+  loadLayer st "conv2d_21" (9 * 32)   16  16  $ \c21k, c21b =>
+  loadLayer st "conv2d_22" (9 * 16)   16  16  $ \c22k, c22b =>
+  loadLayer st "conv2d_23" 16 1 1 $ \c23k, c23b =>
   Right (MkUnetWeights
     c1k c1b c2k c2b c3k c3b c4k c4b c5k c5b c6k c6b
     c7k c7b c8k c8b c9k c9b c10k c10b c11k c11b c12k c12b

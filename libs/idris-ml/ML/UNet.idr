@@ -122,33 +122,40 @@ public export
 biasTensorName : String -> String
 biasTensorName layer = layer ++ ".bias"
 
+||| A transpose kernel stores four columns per output channel but only one bias.
+public export
+data WeightLayout : Type where
+  NoLayerWeights : WeightLayout
+  KernelAndBias : (rows, cols, biases : Nat) -> WeightLayout
+
+public export
+weightLayout : LayerOp -> WeightLayout
+weightLayout (Conv3x3Same cin cout _)      = KernelAndBias (9 * cin) cout cout
+weightLayout (Conv1x1 cin cout _)          = KernelAndBias cin cout cout
+weightLayout (ConvTranspose2x2 cin cout _) = KernelAndBias cin (4 * cout) cout
+weightLayout (MaxPool2x2 _)                = NoLayerWeights
+weightLayout (ConcatSkip _ _ _)            = NoLayerWeights
+weightLayout (CropClamp01 _)               = NoLayerWeights
+
 ||| Exact FP32 parameter count (kernel + bias) for one layer op.
 public export
 layerParamCount : LayerOp -> Nat
-layerParamCount (Conv3x3Same cin cout _)      = 9 * cin * cout + cout
-layerParamCount (Conv1x1 cin cout _)          = cin * cout + cout
-layerParamCount (MaxPool2x2 _)                = 0
-layerParamCount (ConvTranspose2x2 cin cout _) = 4 * cin * cout + cout
-layerParamCount (ConcatSkip _ _ _)            = 0
-layerParamCount (CropClamp01 _)               = 0
+layerParamCount op = case weightLayout op of
+  NoLayerWeights => 0
+  KernelAndBias rows cols biases => rows * cols + biases
+
+public export
+prependLayerWeights : LayerSpec -> List WeightTensorSpec -> List WeightTensorSpec
+prependLayerWeights l rest = case weightLayout l.op of
+  NoLayerWeights => rest
+  KernelAndBias rows cols biases =>
+    MkWeightTensorSpec (kernelTensorName l.name) [rows, cols] (rows * cols) ::
+    MkWeightTensorSpec (biasTensorName l.name) [biases] biases :: rest
 
 ||| Weight tensors required by a single layer in `.safetensors` contract order.
 public export
 layerWeightSpecs : LayerSpec -> List WeightTensorSpec
-layerWeightSpecs l = case l.op of
-  Conv3x3Same cin cout _ =>
-    [ MkWeightTensorSpec (kernelTensorName l.name) [9 * cin, cout] (9 * cin * cout)
-    , MkWeightTensorSpec (biasTensorName l.name)   [cout]          cout
-    ]
-  Conv1x1 cin cout _ =>
-    [ MkWeightTensorSpec (kernelTensorName l.name) [cin, cout] (cin * cout)
-    , MkWeightTensorSpec (biasTensorName l.name)   [cout]      cout
-    ]
-  ConvTranspose2x2 cin cout _ =>
-    [ MkWeightTensorSpec (kernelTensorName l.name) [cin, 4 * cout] (cin * (4 * cout))
-    , MkWeightTensorSpec (biasTensorName l.name)   [cout]          cout
-    ]
-  _ => []
+layerWeightSpecs l = prependLayerWeights l []
 
 ||| Total FP32 parameters across a list of layers.
 public export
@@ -161,66 +168,54 @@ totalParamCount (l :: ls) = layerParamCount l.op + totalParamCount ls
 public export
 unetSpecFromBase : (baseH, baseW, crop : Nat) -> List LayerSpec
 unetSpecFromBase h32 w32 crop =
-  let h16 = 2 * h32;  w16 = 2 * w32
-      h8  = 2 * h16;  w8  = 2 * w16
-      h4  = 2 * h8;   w4  = 2 * w8
-      h2  = 2 * h4;   w2  = 2 * w4
-      h   = 2 * h2;   w   = 2 * w2
-      oh  = minus h (2 * crop)
-      ow  = minus w (2 * crop)
-  in
-    [ -- Enc1 (h, w)
-      MkLayerSpec "conv2d_1"           "enc1"       (Conv3x3Same 1 16 ActRelu)         h   w   1   h   w   16  Nothing
-    , MkLayerSpec "conv2d_2"           "enc1"       (Conv3x3Same 16 16 ActRelu)        h   w   16  h   w   16  (Just "skip1")
-    , MkLayerSpec "max_pooling2d_1"    "enc1"       (MaxPool2x2 16)                    h   w   16  h2  w2  16  Nothing
-      -- Enc2 (h/2, w/2)
-    , MkLayerSpec "conv2d_3"           "enc2"       (Conv3x3Same 16 32 ActRelu)        h2  w2  16  h2  w2  32  Nothing
-    , MkLayerSpec "conv2d_4"           "enc2"       (Conv3x3Same 32 32 ActRelu)        h2  w2  32  h2  w2  32  (Just "skip2")
-    , MkLayerSpec "max_pooling2d_2"    "enc2"       (MaxPool2x2 32)                    h2  w2  32  h4  w4  32  Nothing
-      -- Enc3 (h/4, w/4)
-    , MkLayerSpec "conv2d_5"           "enc3"       (Conv3x3Same 32 64 ActRelu)        h4  w4  32  h4  w4  64  Nothing
-    , MkLayerSpec "conv2d_6"           "enc3"       (Conv3x3Same 64 64 ActRelu)        h4  w4  64  h4  w4  64  (Just "skip3")
-    , MkLayerSpec "max_pooling2d_3"    "enc3"       (MaxPool2x2 64)                    h4  w4  64  h8  w8  64  Nothing
-      -- Enc4 (h/8, w/8)
-    , MkLayerSpec "conv2d_7"           "enc4"       (Conv3x3Same 64 128 ActRelu)       h8  w8  64  h8  w8  128 Nothing
-    , MkLayerSpec "conv2d_8"           "enc4"       (Conv3x3Same 128 128 ActRelu)      h8  w8  128 h8  w8  128 (Just "skip4")
-    , MkLayerSpec "max_pooling2d_4"    "enc4"       (MaxPool2x2 128)                   h8  w8  128 h16 w16 128 Nothing
-      -- Enc5 (h/16, w/16)
-    , MkLayerSpec "conv2d_9"           "enc5"       (Conv3x3Same 128 128 ActRelu)      h16 w16 128 h16 w16 128 Nothing
-    , MkLayerSpec "conv2d_10"          "enc5"       (Conv3x3Same 128 128 ActRelu)      h16 w16 128 h16 w16 128 (Just "skip5")
-    , MkLayerSpec "max_pooling2d_5"    "enc5"       (MaxPool2x2 128)                   h16 w16 128 h32 w32 128 Nothing
-      -- Bottleneck (h/32, w/32)
-    , MkLayerSpec "conv2d_11"          "bottleneck" (Conv3x3Same 128 256 ActRelu)      h32 w32 128 h32 w32 256 Nothing
-    , MkLayerSpec "conv2d_12"          "bottleneck" (Conv3x3Same 256 256 ActRelu)      h32 w32 256 h32 w32 256 Nothing
-      -- Dec5 (h/16, w/16)
-    , MkLayerSpec "conv2d_transpose_1" "dec5"       (ConvTranspose2x2 256 128 ActLinear) h32 w32 256 h16 w16 128 Nothing
-    , MkLayerSpec "concatenate_1"      "dec5"       (ConcatSkip 128 128 "skip5")       h16 w16 128 h16 w16 256 Nothing
-    , MkLayerSpec "conv2d_13"          "dec5"       (Conv3x3Same 256 128 ActRelu)      h16 w16 256 h16 w16 128 Nothing
-    , MkLayerSpec "conv2d_14"          "dec5"       (Conv3x3Same 128 128 ActRelu)      h16 w16 128 h16 w16 128 Nothing
-      -- Dec4 (h/8, w/8)
-    , MkLayerSpec "conv2d_transpose_2" "dec4"       (ConvTranspose2x2 128 128 ActLinear) h16 w16 128 h8  w8  128 Nothing
-    , MkLayerSpec "concatenate_2"      "dec4"       (ConcatSkip 128 128 "skip4")       h8  w8  128 h8  w8  256 Nothing
-    , MkLayerSpec "conv2d_15"          "dec4"       (Conv3x3Same 256 64 ActRelu)       h8  w8  256 h8  w8  64  Nothing
-    , MkLayerSpec "conv2d_16"          "dec4"       (Conv3x3Same 64 64 ActRelu)        h8  w8  64  h8  w8  64  Nothing
-      -- Dec3 (h/4, w/4)
-    , MkLayerSpec "conv2d_transpose_3" "dec3"       (ConvTranspose2x2 64 64 ActLinear) h8  w8  64  h4  w4  64  Nothing
-    , MkLayerSpec "concatenate_3"      "dec3"       (ConcatSkip 64 64 "skip3")         h4  w4  64  h4  w4  128 Nothing
-    , MkLayerSpec "conv2d_17"          "dec3"       (Conv3x3Same 128 32 ActRelu)       h4  w4  128 h4  w4  32  Nothing
-    , MkLayerSpec "conv2d_18"          "dec3"       (Conv3x3Same 32 32 ActRelu)        h4  w4  32  h4  w4  32  Nothing
-      -- Dec2 (h/2, w/2)
-    , MkLayerSpec "conv2d_transpose_4" "dec2"       (ConvTranspose2x2 32 32 ActLinear) h4  w4  32  h2  w2  32  Nothing
-    , MkLayerSpec "concatenate_4"      "dec2"       (ConcatSkip 32 32 "skip2")         h2  w2  32  h2  w2  64  Nothing
-    , MkLayerSpec "conv2d_19"          "dec2"       (Conv3x3Same 64 16 ActRelu)        h2  w2  64  h2  w2  16  Nothing
-    , MkLayerSpec "conv2d_20"          "dec2"       (Conv3x3Same 16 16 ActRelu)        h2  w2  16  h2  w2  16  Nothing
-      -- Dec1 (h, w)
-    , MkLayerSpec "conv2d_transpose_5" "dec1"       (ConvTranspose2x2 16 16 ActLinear) h2  w2  16  h   w   16  Nothing
-    , MkLayerSpec "concatenate_5"      "dec1"       (ConcatSkip 16 16 "skip1")         h   w   16  h   w   32  Nothing
-    , MkLayerSpec "conv2d_21"          "dec1"       (Conv3x3Same 32 16 ActRelu)        h   w   32  h   w   16  Nothing
-    , MkLayerSpec "conv2d_22"          "dec1"       (Conv3x3Same 16 16 ActRelu)        h   w   16  h   w   16  Nothing
-      -- Head (h - 2*crop, w - 2*crop)
-    , MkLayerSpec "conv2d_23"          "head"       (Conv1x1 16 1 ActRelu)             h   w   16  h   w   1   Nothing
-    , MkLayerSpec "cropping2d_1"       "head"       (CropClamp01 crop)                 h   w   1   oh  ow  1   Nothing
-    ]
+  let s32 = (h32, w32)
+      s16 = twice s32
+      s8  = twice s16
+      s4  = twice s8
+      s2  = twice s4
+      (h, w) = twice s2
+      border = 2 * crop
+      -- Each skip fixes the channel count and both sides of the scale change.
+      e1 = ("skip1", the Nat 16,  (h, w), s2)
+      e2 = ("skip2", the Nat 32,  s2, s4)
+      e3 = ("skip3", the Nat 64,  s4, s8)
+      e4 = ("skip4", the Nat 128, s8, s16)
+      e5 = ("skip5", the Nat 128, s16, s32)
+  in encode "enc1" e1 1   "conv2d_1" "conv2d_2"  "max_pooling2d_1" $
+     encode "enc2" e2 16  "conv2d_3" "conv2d_4"  "max_pooling2d_2" $
+     encode "enc3" e3 32  "conv2d_5" "conv2d_6"  "max_pooling2d_3" $
+     encode "enc4" e4 64  "conv2d_7" "conv2d_8"  "max_pooling2d_4" $
+     encode "enc5" e5 128 "conv2d_9" "conv2d_10" "max_pooling2d_5" $
+     convPair "bottleneck" s32 128 256 "conv2d_11" "conv2d_12" Nothing $
+     decode "dec5" e5 256 128 "conv2d_transpose_1" "concatenate_1" "conv2d_13" "conv2d_14" $
+     decode "dec4" e4 128 64  "conv2d_transpose_2" "concatenate_2" "conv2d_15" "conv2d_16" $
+     decode "dec3" e3 64  32  "conv2d_transpose_3" "concatenate_3" "conv2d_17" "conv2d_18" $
+     decode "dec2" e2 32  16  "conv2d_transpose_4" "concatenate_4" "conv2d_19" "conv2d_20" $
+     decode "dec1" e1 16  16  "conv2d_transpose_5" "concatenate_5" "conv2d_21" "conv2d_22" $
+     [ MkLayerSpec "conv2d_23" "head" (Conv1x1 16 1 ActRelu) h w 16 h w 1 Nothing
+     , MkLayerSpec "cropping2d_1" "head" (CropClamp01 crop) h w 1 (minus h border) (minus w border) 1 Nothing ]
+  where
+    twice : (Nat, Nat) -> (Nat, Nat)
+    twice (y, x) = (2 * y, 2 * x)
+
+    convPair : String -> (Nat, Nat) -> Nat -> Nat -> String -> String -> Maybe String -> List LayerSpec -> List LayerSpec
+    convPair stage (y, x) cin cout first second save rest =
+      MkLayerSpec first stage (Conv3x3Same cin cout ActRelu) y x cin y x cout Nothing ::
+      MkLayerSpec second stage (Conv3x3Same cout cout ActRelu) y x cout y x cout save :: rest
+
+    encode : String -> (String, Nat, (Nat, Nat), (Nat, Nat)) -> Nat ->
+             String -> String -> String -> List LayerSpec -> List LayerSpec
+    encode stage (skip, c, (y, x), (dy, dx)) cin first second pool rest =
+      convPair stage (y, x) cin c first second (Just skip) $
+        MkLayerSpec pool stage (MaxPool2x2 c) y x c dy dx c Nothing :: rest
+
+    decode : String -> (String, Nat, (Nat, Nat), (Nat, Nat)) -> Nat -> Nat ->
+             String -> String -> String -> String -> List LayerSpec -> List LayerSpec
+    decode stage (skip, c, (y, x), (dy, dx)) cin cout up cat first second rest =
+      let merged = c + c in
+      MkLayerSpec up stage (ConvTranspose2x2 cin c ActLinear) dy dx cin y x c Nothing ::
+      MkLayerSpec cat stage (ConcatSkip c c skip) y x c y x merged Nothing ::
+      convPair stage (y, x) merged cout first second Nothing rest
 
 ||| Default production Swiss U-Net spec (`640 x 640`, crop `100` -> `440 x 440`).
 public export
@@ -231,7 +226,7 @@ unetDefault = unetSpecFromBase 20 20 100
 public export
 weightSpecsOf : List LayerSpec -> List WeightTensorSpec
 weightSpecsOf [] = []
-weightSpecsOf (l :: ls) = layerWeightSpecs l ++ weightSpecsOf ls
+weightSpecsOf (l :: ls) = prependLayerWeights l (weightSpecsOf ls)
 
 ||| All 56 required `.safetensors` weight tensors (28 parameterized layers x 2).
 public export
@@ -266,10 +261,9 @@ expectedWeightTensorCount = 56
 ||| Exact FP32 parameter count of one layer op as `Integer`.
 public export
 layerParamCountInt : LayerOp -> Integer
-layerParamCountInt (Conv3x3Same cin cout _)      = 9 * natToInteger cin * natToInteger cout + natToInteger cout
-layerParamCountInt (Conv1x1 cin cout _)          = natToInteger cin * natToInteger cout + natToInteger cout
-layerParamCountInt (ConvTranspose2x2 cin cout _) = 4 * natToInteger cin * natToInteger cout + natToInteger cout
-layerParamCountInt _                             = 0
+layerParamCountInt op = case weightLayout op of
+  NoLayerWeights => 0
+  KernelAndBias rows cols biases => natToInteger rows * natToInteger cols + natToInteger biases
 
 ||| Exact FP32 parameter count as `Integer` (reduces instantaneously during
 ||| elaboration without unary Peano expansion of millions).
