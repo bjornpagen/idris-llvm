@@ -715,15 +715,15 @@ finishRootProofE : (end : RegionEnd) -> Either FrontErr (Subset BuiltBody (\b =>
 finishRootProofE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishRootProof end)
 
 public export
-finishSubRegionM : RegionEnd -> LowerM (RegionId, FnBuilder)
+finishSubRegionM : {0 world : CheckedWorld} -> RegionEnd -> LowerM {world} (RegionId, FnBuilder)
 finishSubRegionM end = pure (finishSubE end)
 
 public export
-finishRootProofM : (end : RegionEnd) -> LowerM (Subset BuiltBody (\b => finishRoot end = Right b))
+finishRootProofM : {0 world : CheckedWorld} -> (end : RegionEnd) -> LowerM {world} (Subset BuiltBody (\b => finishRoot end = Right b))
 finishRootProofM end = pure (finishRootProofE end)
 
 public export
-emitApplyHandleM : FC -> ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
+emitApplyHandleM : {0 world : CheckedWorld} -> FC -> ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 emitApplyHandleM fc h clos args b = case emitApplyHandle h clos args b of
   Right r  => ok r
   Left err => failE (refuse RefType fc (show err)
@@ -865,7 +865,7 @@ requireClosHandle fc cid = do
                         "register closure signatures before constructing or applying closures")
 
 public export
-lookupSumInfo : Nat -> LowerM (Maybe SumInfo)
+lookupSumInfo : {0 world : CheckedWorld} -> Nat -> LowerM {world} (Maybe SumInfo)
 lookupSumInfo sid = get LSt >>= \st => ok (lookupSumInfoReg sid st.sumReg)
 
 public export

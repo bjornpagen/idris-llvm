@@ -400,10 +400,10 @@ record RewriteSite where
   expectedTy : Ty
 
 public export
-record RewriteHooks where
+record RewriteHooks (0 world : CheckedWorld) where
   constructor MkRewriteHooks
-  resolveFn   : FC -> Name -> List StaticArg -> LowerM (Maybe FnInfo)
-  resolveCtor : FC -> Name -> Ty -> LowerM (Maybe CtorInfo)
+  resolveFn   : FC -> Name -> List StaticArg -> LowerM {world} (Maybe FnInfo)
+  resolveCtor : FC -> Name -> Ty -> LowerM {world} (Maybe CtorInfo)
 
 ------------------------------------------------------------------------
 -- 2. Complete Enqueue-Marked Fail-Closed Graph Reachability
@@ -2640,9 +2640,9 @@ mutual
 ||| Budget-free: instantiates `decideLpoGT` under the actual matched substitution
 ||| and propagates invalid matched-rule emissions explicitly via `SiteInvalid`.
 export covering
-applyRewriteKernel : (pos : CallPos) -> CheckedRuleSet -> RewriteHooks ->
+applyRewriteKernel : {0 world : CheckedWorld} -> (pos : CallPos) -> CheckedRuleSet -> RewriteHooks world ->
                      ActiveValues -> RewriteSite -> FnBuilder -> RewriteStats ->
-                     LowerM (RewriteStats, Maybe (RewriteOut pos, ActiveValues))
+                     LowerM {world} (RewriteStats, Maybe (RewriteOut pos, ActiveValues))
 applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
   let (reset, act0) = syncActive False b0 rawAct
   if isNil rs.allRules || requiresPassage site.callee || not (all (isJust . tyOfNode b0) site.rtUids)
@@ -2744,9 +2744,9 @@ applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
 
 ||| Single callback entrypoint delegating directly to `applyRewriteKernel`.
 export covering
-tryCheckedRewrite : (pos : CallPos) -> CheckedRuleSet -> RewriteHooks ->
+tryCheckedRewrite : {0 world : CheckedWorld} -> (pos : CallPos) -> CheckedRuleSet -> RewriteHooks world ->
                     ActiveValues -> RewriteSite -> FnBuilder ->
-                    LowerM (Maybe (RewriteOut pos, ActiveValues))
+                    LowerM {world} (Maybe (RewriteOut pos, ActiveValues))
 tryCheckedRewrite pos rs hooks act site b0 =
   map snd <$> applyRewriteKernel pos rs hooks act site b0 emptyRewriteStats
 
@@ -2797,7 +2797,7 @@ resolveAndAdmitRules rawSpecs = do
 
 export covering
 runSessionRewrite : (pos : CallPos) -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                    {auto ls : Ref LSt (LowerState world)} -> Ref RW RewriteSession -> RewriteHooks ->
+                    {auto ls : Ref LSt (LowerState world)} -> Ref RW RewriteSession -> RewriteHooks world ->
                     FC -> Name -> List (Term vs) -> List StaticArg -> LocalEnv vs ->
                     List UOpId -> Ty -> FnBuilder -> Core (Either FrontErr (Maybe (RewriteOut pos)))
 runSessionRewrite pos rw hooks fc fullN callArgs sArgs lenv rtUids expTy b0 = do
@@ -2819,9 +2819,9 @@ runSessionRewrite pos rw hooks fc fullN callArgs sArgs lenv rtUids expTy b0 = do
         ok (Just out)
 
 covering
-recordSessionApp : Ref RW RewriteSession -> Maybe (List StaticArg) ->
+recordSessionApp : {0 world : CheckedWorld} -> Ref RW RewriteSession -> Maybe (List StaticArg) ->
                    (List ErasedArg -> ActiveValues -> ActiveValues) ->
-                   Name -> List (Term vs) -> LocalEnv vs -> LowerM ()
+                   Name -> List (Term vs) -> LocalEnv vs -> LowerM {world} ()
 recordSessionApp rw mSArgs rec fullN args lenv = do
   sess <- get RW @{rw}
   when (isJust (NameMap.lookup fullN sess.rwPureHeads)) $ do
@@ -2831,20 +2831,20 @@ recordSessionApp rw mSArgs rec fullN args lenv = do
   ok ()
 
 export covering
-recordSessionCall : Ref RW RewriteSession -> UOpId -> Name ->
+recordSessionCall : {0 world : CheckedWorld} -> Ref RW RewriteSession -> UOpId -> Name ->
                     List (Term vs) -> List StaticArg -> LocalEnv vs -> List UOpId -> Ty ->
-                    FnBuilder -> LowerM ()
+                    FnBuilder -> LowerM {world} ()
 recordSessionCall rw uid fullN callArgs sArgs lenv rtUids retTy b =
   recordSessionApp rw (Just sArgs) (\es => recordPureCall b uid fullN es rtUids retTy) fullN callArgs lenv
 
 export covering
-recordSessionCon : Ref RW RewriteSession -> UOpId -> Name ->
-                   List (Term vs) -> LocalEnv vs -> List UOpId -> Ty -> FnBuilder -> LowerM ()
+recordSessionCon : {0 world : CheckedWorld} -> Ref RW RewriteSession -> UOpId -> Name ->
+                   List (Term vs) -> LocalEnv vs -> List UOpId -> Ty -> FnBuilder -> LowerM {world} ()
 recordSessionCon rw uid fullN args lenv rtUids retTy b =
   recordSessionApp rw Nothing (\es => recordPureCon b uid fullN es rtUids retTy) fullN args lenv
 
 export
-recordSessionConst : Ref RW RewriteSession -> UOpId -> Constant -> Ty -> FnBuilder -> LowerM ()
+recordSessionConst : {0 world : CheckedWorld} -> Ref RW RewriteSession -> UOpId -> Constant -> Ty -> FnBuilder -> LowerM {world} ()
 recordSessionConst rw uid c ty b = do
   sess <- get RW @{rw}
   unless (isNil sess.rwRules.allRules) $

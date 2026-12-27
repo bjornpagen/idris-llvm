@@ -94,7 +94,7 @@ isPrimEqTy TChar = True;      isPrimEqTy TStr = True;     isPrimEqTy TBig = True
 isPrimEqTy TBool = True
 isPrimEqTy _ = False
 
-rejectSpec : SpecKey -> FrontErr -> LowerM a
+rejectSpec : {0 world : CheckedWorld} -> SpecKey -> FrontErr -> LowerM {world} a
 rejectSpec key err = do
   update LSt { instances $= putSpec key (SpecRejected err) }
   failE err
@@ -166,7 +166,7 @@ unzipAll (Element x px :: rest) = let Element ys pys = unzipAll rest in Element 
 
 mutual
   rwHooks : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
-            Ref RW RewriteSession -> RewriteHooks
+            Ref RW RewriteSession -> RewriteHooks world
   rwHooks world bds rw = MkRewriteHooks
     (\fc, fn, erasedSArgs => do
       Just params <- expandErasedStaticArgs fn erasedSArgs
@@ -204,7 +204,7 @@ mutual
     (\u, c, ty, b => recordSessionConst rw u c ty b)
 
   ensureFnMode : {0 vs : Scope} -> (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
-                 Ref RW RewriteSession -> Bool -> FC -> Name -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+                 Ref RW RewriteSession -> Bool -> FC -> Name -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM {world} FnInfo
   ensureFnMode world bds rw execIO fc fullN params lenv args = do
     Just (gdef ** owner) <- resolveDeclaration world fullN
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
@@ -214,7 +214,7 @@ mutual
   specialize : {0 vs : Scope} -> (world : CheckedWorld) ->
                Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
                Ref RW RewriteSession -> (execIO : Bool) -> Specialization owner execIO result -> (gdef : GlobalDef) ->
-               (owner : Declaration world gdef) -> FC -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM result
+               (owner : Declaration world gdef) -> FC -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM {world} result
   specialize world bds rw execIO need gdef owner fc params lenv args = do
     let fullN = declarationName owner
         staticArgs = maybe [] (mapMaybe (stepKey . snd) . (.steps)) params
@@ -320,7 +320,7 @@ mutual
                               "ensure called definitions have executable pattern-matching bodies")
 
   lowerPolySite : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
-                  Ref RW RewriteSession -> ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
+                  Ref RW RewriteSession -> ApplyKey -> PolyApplySite -> List PolyMember -> LowerM {world} ()
   lowerPolySite world bds rw key site mems = do
     let info = site.function
     let (polyUid :: rtUids, b0) = initFnBuilder info
@@ -355,7 +355,7 @@ mutual
             bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
 
   lowerPendingPolySites : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
-                          Ref RW RewriteSession -> LowerM ()
+                          Ref RW RewriteSession -> LowerM {world} ()
   lowerPendingPolySites world bds rw = do
     st <- get LSt
     case popPolyKey (st.pendingPolyQueue, st.pendingPolySet) of
@@ -515,7 +515,7 @@ checkMutableCycles entry fc sumInfos fns = do
 -- A definition may bind fewer arguments on its left side than its
 -- signature declares. Apply the remaining argument groups inside the
 -- wrapper so no closure ever crosses the wire.
-resultGroups : FC -> Ty -> LowerM (List ClosHandle, Ty)
+resultGroups : {0 world : CheckedWorld} -> FC -> Ty -> LowerM {world} (List ClosHandle, Ty)
 resultGroups fc (TClosure cid) =
   bindL (requireClosHandle fc cid) $ \h =>
   bindL (resultGroups fc h.retTy) $ \(rest, ret) => ok (h :: rest, ret)
@@ -526,7 +526,7 @@ entryImage Program = ProgramImage
 entryImage (Library api) = LibraryImage (renderContract Release api)
 
 adapters : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
-           Ref RW RewriteSession -> FC -> (entry : Entry world) -> BuiltBody -> LowerM (Adapters (entryImage entry))
+           Ref RW RewriteSession -> FC -> (entry : Entry world) -> BuiltBody -> LowerM {world} (Adapters (entryImage entry))
 adapters _ _ _ _ Program _ = ok RunAction
 adapters world bds rw fc (Library api) worker =
   let (_ ::: restOps) = rootDecls api
@@ -534,7 +534,7 @@ adapters world bds rw fc (Library api) worker =
        map (map (Operations first)) (more restOps)
   where
     more : List (o : Operation world ** Declaration world (opDef o)) ->
-           LowerM (List (FnInfo, List ClosHandle, Ty))
+           LowerM {world} (List (FnInfo, List ClosHandle, Ty))
     more [] = ok []
     more ((op ** owner) :: rest) =
       bindL (specialize world bds rw False Signature (opDef op) owner fc Nothing LNil []) $ \info =>
