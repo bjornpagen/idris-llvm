@@ -253,7 +253,7 @@ CafWrapSteps retTy oldRoot newRoot mId fId rId =
                  (prog : List FnGraph) -> (self : FnGraph) -> (nx : Nat) ->
                  (objs : List (Nat, (j : Kind ** State j))) ->
                  (cafs : List (CtorTag, (e : Ty ** Addr (Arrays e)))) ->
-                 (frames : List Frame) -> (traceRev : List Event) ->
+                 (frames : List EvalFrame) -> (traceRev : List Event) ->
                  (allocsMade, rcOpsCount : Nat) -> (uncounted : List Nat) ->
                  (0 ok : decEqTy retTy retTy = Yes Refl) ->
                  (0 eqNx : (nx == nx) = True) ->
@@ -305,3 +305,184 @@ failing "Mismatch between"
                                TailToCallSteps retTy rgnId termId callId c1 args ->
                                TailToCallSteps retTy rgnId termId callId c2 args
   negTailToCallWrongCallee _ _ _ _ _ _ _ law = law
+
+-- ---------------------------------------------------------------------------
+-- Proved-once operational law for StaticPromote (`FreshCell -> StaticCell`)
+-- ---------------------------------------------------------------------------
+
+0 headDropMapWhole : (idx : Nat) -> (vs : List Val) ->
+                     Either (head' (drop idx (map Whole vs)) = Nothing)
+                            (x : Val ** head' (drop idx (map Whole vs)) = Just (Whole x))
+headDropMapWhole _ [] = Left Refl
+headDropMapWhole Z (v :: _) = Right (v ** Refl)
+headDropMapWhole (S k) (_ :: vs) = headDropMapWhole k vs
+
+public export
+0 StaticPromoteStepLaw : Type
+StaticPromoteStepLaw =
+  (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
+  (u : UOpId) -> (r : RegionId) -> (xs : List UOpId) ->
+  (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
+  let tag = MkCtorTag sid cid
+      fs = map Whole vs
+      freshNd = (mkStmtNode u (TSum sid) r xs (InstCon sid cid FreshCell)).node
+      staticNd = (mkStmtNode u (TSum sid) r xs (InstCon sid cid StaticCell)).node
+      hFresh = snd (construct FreshCell tag fs h)
+      hStatic = snd (construct StaticCell tag fs h)
+      a = the (Addr Cells) (At h.next)
+      v = the Val (TSum sid ** VCell a)
+  in ( nextWith oracle prog self freshNd vs h = Done (Right (construct FreshCell tag fs h))
+     , nextWith oracle prog self staticNd vs h = Done (Right (construct StaticCell tag fs h))
+     , (ps : List Val) -> plain tag fs h = Just ps ->
+       construct StaticCell tag fs h = construct FreshCell tag fs h
+     , plain tag fs h = Nothing ->
+       ( map Builtin.fst (contents a hStatic) = Right (Cell tag fs)
+       , map Builtin.fst (contents a hFresh) = Right (Cell tag fs)
+       , (tu, tv : UOpId) -> (tr : RegionId) ->
+         ( nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node [v] hStatic
+             = Done (Right (word W32 Unsigned (cast cid), hStatic))
+         , nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node [v] hFresh
+             = Done (Right (word W32 Unsigned (cast cid), hFresh)) )
+       , (site : Site) -> (idx : Nat) -> (t : Ty) ->
+         readField site idx t [v] hStatic = readField site idx t [v] hFresh
+       , dupVal v hStatic = Right hStatic
+       , dropVal VDFull v hStatic = Right hStatic
+       , dropVal VDUnshare v hStatic = Right hStatic
+       , resetCell (VCell a) hStatic = Right (Nothing, hStatic)
+       , isUniqueVal v hStatic = Right False
+       , dropVal VDUniqueDeep v hStatic = Left (FaultDropStatic a)
+       , hStatic.liveAllocCount = h.liveAllocCount
+       , heapTrace hStatic = heapTrace h
+       , heapTrace hFresh = heapTrace h
+       , hStatic.frames = h.frames
+       , hStatic.uncounted = h.uncounted ) )
+
+0 staticCellObs :
+  (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
+  (sid, cid : Nat) -> (vs : List Val) -> (nx : Nat) ->
+  (objs : List (Nat, (j : Kind ** State j))) ->
+  (cafs : List (CtorTag, (e : Ty ** Addr (Arrays e)))) ->
+  (frames : List EvalFrame) -> (traceRev : List Event) ->
+  (allocsMade, rcOpsCount : Nat) -> (uncounted : List Nat) ->
+  (0 eqNx : (nx == nx) = True) ->
+  (0 plEq : plain (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted) = Nothing) ->
+  let tag = MkCtorTag sid cid
+      fs = map Whole vs
+      h = MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted
+      hFresh = snd (construct FreshCell tag fs h)
+      hStatic = snd (construct StaticCell tag fs h)
+      a = the (Addr Cells) (At nx)
+      v = the Val (TSum sid ** VCell a)
+  in ( map Builtin.fst (contents a hStatic) = Right (Cell tag fs)
+     , map Builtin.fst (contents a hFresh) = Right (Cell tag fs)
+     , (tu, tv : UOpId) -> (tr : RegionId) ->
+       ( nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node [v] hStatic
+           = Done (Right (word W32 Unsigned (cast cid), hStatic))
+       , nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node [v] hFresh
+           = Done (Right (word W32 Unsigned (cast cid), hFresh)) )
+     , (site : Site) -> (idx : Nat) -> (t : Ty) ->
+       readField site idx t [v] hStatic = readField site idx t [v] hFresh
+     , dupVal v hStatic = Right hStatic
+     , dropVal VDFull v hStatic = Right hStatic
+     , dropVal VDUnshare v hStatic = Right hStatic
+     , resetCell (VCell a) hStatic = Right (Nothing, hStatic)
+     , isUniqueVal v hStatic = Right False
+     , dropVal VDUniqueDeep v hStatic = Left (FaultDropStatic a)
+     , hStatic.liveAllocCount = h.liveAllocCount
+     , heapTrace hStatic = heapTrace h
+     , heapTrace hFresh = heapTrace h
+     , hStatic.frames = h.frames
+     , hStatic.uncounted = h.uncounted )
+staticCellObs _ _ _ _ _ _ _ _ _ _ _ _ _ eqNx plEq =
+  rewrite plEq in rewrite eqNx in
+    ( Refl
+    , Refl
+    , \_, _, _ => (Refl, Refl)
+    , \_, idx, _ => case headDropMapWhole idx vs of
+        Left _ => Refl
+        Right (_ ** _) => Refl
+    , Refl
+    , Refl
+    , Refl
+    , Refl
+    , Refl
+    , Refl
+    , Refl
+    , Refl
+    , Refl
+    , Refl
+    , Refl )
+
+0 staticConStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
+                  (u : UOpId) -> (r : RegionId) -> (xs : List UOpId) ->
+                  (sid, cid : Nat) -> (kind : Formation) -> (0 noHoles : holeMask kind = 0) ->
+                  (vs : List Val) -> (h : Heap) ->
+                  (0 ok : decEqTy (TSum sid) (TSum sid) = Yes Refl) ->
+                  nextWith oracle prog self (mkStmtNode u (TSum sid) r xs (InstCon sid cid kind)).node vs h
+                    = Done (Right (construct kind (MkCtorTag sid cid) (map Whole vs) h))
+staticConStep _ _ _ _ _ _ _ _ _ noHoles _ _ ok = rewrite noHoles in rewrite ok in Refl
+
+export
+0 staticPromoteStepLaw : StaticPromoteStepLaw
+staticPromoteStepLaw oracle prog self u r xs sid cid vs (MkHeap nx objs cs frs tr am rc unc)
+  with (decEqTy (TSum sid) (TSum sid)) proof ok
+  _ | No no = void (no Refl)
+  _ | Yes Refl =
+    ( staticConStep oracle prog self u r xs sid cid FreshCell Refl vs (MkHeap nx objs cs frs tr am rc unc) ok
+    , staticConStep oracle prog self u r xs sid cid StaticCell Refl vs (MkHeap nx objs cs frs tr am rc unc) ok
+    , \_, plEq => rewrite plEq in Refl
+    , \plEq => staticCellObs oracle prog self sid cid vs nx objs cs frs tr am rc unc (equalNatSelf nx) plEq )
+
+-- Concrete nested constant promotion positive observation on `emptyHeap`:
+-- inner = Con(0, 0, [10]), outer = Con(0, 1, [20, inner]).
+nestedInnerFields : List Field
+nestedInnerFields = [Whole (TInt W64 Signed ** word W64 Signed 10)]
+
+nestedOuterFields : Value (TSum 0) -> List Field
+nestedOuterFields vIn = [Whole (TInt W64 Signed ** word W64 Signed 20), Whole (TSum 0 ** vIn)]
+
+nestedFreshOuter : (Value (TSum 0), Heap)
+nestedFreshOuter =
+  let (vIn, h1) = construct FreshCell (MkCtorTag 0 0) nestedInnerFields emptyHeap
+  in construct FreshCell (MkCtorTag 0 1) (nestedOuterFields vIn) h1
+
+nestedStaticOuter : (Value (TSum 0), Heap)
+nestedStaticOuter =
+  let (vIn, h1) = construct StaticCell (MkCtorTag 0 0) nestedInnerFields emptyHeap
+  in construct StaticCell (MkCtorTag 0 1) (nestedOuterFields vIn) h1
+
+export
+0 nestedConstPromoObs :
+  let (vF, hF) = Sweep.nestedFreshOuter
+      (vS, hS) = Sweep.nestedStaticOuter
+      aOut = the (Addr Cells) (At 2)
+      aIn  = the (Addr Cells) (At 1)
+  in ( vF = VCell aOut
+     , vS = VCell aOut
+     , map Builtin.fst (contents aOut hS) = map Builtin.fst (contents aOut hF)
+     , map Builtin.fst (contents aIn hS) = map Builtin.fst (contents aIn hF)
+     , readField (Node (fst (allot emptyBound))) 0 (TInt W64 Signed) [(TSum 0 ** vS)] hS = Right (word W64 Signed 20)
+     , readField (Node (fst (allot emptyBound))) 0 (TInt W64 Signed) [(TSum 0 ** vF)] hF = Right (word W64 Signed 20)
+     , readField (Node (fst (allot emptyBound))) 0 (TInt W64 Signed) [(TSum 0 ** VCell aIn)] hS = Right (word W64 Signed 10)
+     , dupVal (TSum 0 ** vS) hS = Right hS
+     , dropVal VDFull (TSum 0 ** vS) hS = Right hS
+     , dropVal VDUnshare (TSum 0 ** vS) hS = Right hS
+     , dropVal VDUniqueDeep (TSum 0 ** vS) hS = Left (FaultDropStatic aOut)
+     , hS.liveAllocCount = 0 )
+nestedConstPromoObs = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+failing "Mismatch between"
+  0 negStaticPromoteChangedTag :
+    (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
+    (tu, tv : UOpId) -> (tr : RegionId) ->
+    let (_, hS) = Sweep.nestedStaticOuter
+    in nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
+         [(TSum 0 ** VCell (At 2))] hS
+         = Done (Right (word W32 Unsigned 0, hS))
+  negStaticPromoteChangedTag _ _ _ _ _ _ = Refl
+
+failing "Mismatch between"
+  0 negStaticDropUniqueOk :
+    let (_, hS) = Sweep.nestedStaticOuter
+    in dropVal VDUniqueDeep (TSum 0 ** VCell (At 2)) hS = Right hS
+  negStaticDropUniqueOk = Refl

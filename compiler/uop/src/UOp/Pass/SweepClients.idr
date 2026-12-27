@@ -7,6 +7,7 @@ module UOp.Pass.SweepClients
 import Control.WellFounded
 import Data.List
 import Data.List.Elem
+import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
 import Data.Vect
@@ -644,3 +645,205 @@ failing
     (0 fate : (u : UOpId) -> DefIn b u -> FateOut a) ->
     Edit pl p plain b
   forgedLocalNoLaw pre sig sameName fate = applyLocal a pre sig sameName fate []
+
+-- ---------------------------------------------------------------------------
+-- HQ 16:09 UTC P0: Sealed StaticPromote promotion law controls
+-- ---------------------------------------------------------------------------
+
+public export
+promoAllowed : NatMap ()
+promoAllowed = nmInsert 0 () NLeaf
+
+public export
+promoSums : List (Nat, List (List Ty))
+promoSums = [(0, [[clientI64], [clientI64, TSum 0]])]
+
+public export
+promoC1, promoC2, promoInF, promoInS, promoOutF, promoOutS, promoRet : UOpNode
+promoC1   = clientConst64 u7Id rTargetId 10
+promoC2   = clientConst64 u20Id rTargetId 20
+promoInF  = (mkStmtNode u9Id (TSum 0) rTargetId [u7Id] (InstCon 0 0 FreshCell)).node
+promoInS  = (mkStmtNode u9Id (TSum 0) rTargetId [u7Id] (InstCon 0 0 StaticCell)).node
+promoOutF = (mkStmtNode u10Id (TSum 0) rTargetId [u20Id, u9Id] (InstCon 0 1 FreshCell)).node
+promoOutS = (mkStmtNode u10Id (TSum 0) rTargetId [u20Id, u9Id] (InstCon 0 1 StaticCell)).node
+promoRet  = (mkTermNode u21Id rTargetId [u10Id] InstReturn).node
+
+public export
+promoRgn : RegionNode
+promoRgn = MkRegionNode rTargetId Nothing RgnFnBody [] [] [u7Id, u20Id, u9Id, u10Id] u21Id
+
+public export
+promoNestedFn, promoNestedAfter : FnGraph
+promoNestedFn    = MkFnGraph splitFnId "promo_nested" (TSum 0) rTargetId [promoC1, promoC2, promoInF, promoOutF, promoRet] [promoRgn]
+promoNestedAfter = MkFnGraph splitFnId "promo_nested" (TSum 0) rTargetId [promoC1, promoC2, promoInS, promoOutS, promoRet] [promoRgn]
+
+public export
+promoNestedMod, promoNestedAfterMod : UIRModule
+promoNestedMod      = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoNestedFn]
+promoNestedAfterMod = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoNestedAfter]
+
+0 promoNestedSumsOk : ClosedPromoSums SweepClients.promoNestedMod SweepClients.promoAllowed
+promoNestedSumsOk =
+  MkClosedPromoSums
+    [(promoSums ** [0, 0] ** (Here, Refl, [Refl, Refl]))]
+    [\_ => [[]]]
+
+0 promoNestedFnOk : FnPromoProof SweepClients.promoAllowed SweepClients.promoNestedFn SweepClients.promoNestedAfter
+promoNestedFnOk =
+  MkFnPromoProof
+    [u9Id, u10Id]
+    (promotedMapOf [u9Id, u10Id])
+    Refl Refl Refl Refl Refl
+    (Cons2 (PromoUnchanged Refl)
+      (Cons2 (PromoUnchanged Refl)
+        (Cons2 (PromoFreshToStatic 0 0 Refl Refl Refl Refl)
+          (Cons2 (PromoFreshToStatic 0 1 Refl Refl Refl Refl)
+            (Cons2 (PromoUnchanged Refl) Nil2)))))
+    (PromoOrderCons promoInF (There (There Here)) Refl 0 0 Refl Refl
+      [DepImmortal promoC1 Here Refl Refl]
+      (PromoOrderCons promoOutF (There (There (There Here))) Refl 0 1 Refl Refl
+        [DepImmortal promoC2 (There Here) Refl Refl, DepEarlier Here]
+        PromoOrderNil))
+    (promotedMapCovers [u9Id, u10Id])
+
+0 promoNestedRevisionOk :
+  {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+  (0 lBefore : LinkedProof PhPostArrays imports SweepClients.promoNestedMod) ->
+  (0 lAfter : LinkedProof PhPostArrays imports SweepClients.promoNestedAfterMod) ->
+  Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod SweepClients.promoNestedAfterMod
+promoNestedRevisionOk src lBefore lAfter =
+  promoteStaticRevision {allowed = SweepClients.promoAllowed}
+    lBefore lAfter Refl Refl Refl Refl
+    promoNestedSumsOk
+    (Cons2 promoNestedFnOk Nil2)
+
+0 promoNestedEvalMatches :
+  let (vF, hF) = Sweep.nestedFreshOuter
+      (vS, hS) = Sweep.nestedStaticOuter
+      aOut = the (Addr Cells) (At 2)
+      aIn  = the (Addr Cells) (At 1)
+  in ( vF = VCell aOut
+     , vS = VCell aOut
+     , map Builtin.fst (contents aOut hS) = map Builtin.fst (contents aOut hF)
+     , map Builtin.fst (contents aIn hS) = map Builtin.fst (contents aIn hF)
+     , readField (Node (fst (allot emptyBound))) 0 (TInt W64 Signed) [(TSum 0 ** vS)] hS = Right (word W64 Signed 20)
+     , readField (Node (fst (allot emptyBound))) 0 (TInt W64 Signed) [(TSum 0 ** vF)] hF = Right (word W64 Signed 20)
+     , readField (Node (fst (allot emptyBound))) 0 (TInt W64 Signed) [(TSum 0 ** VCell aIn)] hS = Right (word W64 Signed 10)
+     , dupVal (TSum 0 ** vS) hS = Right hS
+     , dropVal VDFull (TSum 0 ** vS) hS = Right hS
+     , dropVal VDUnshare (TSum 0 ** vS) hS = Right hS
+     , dropVal VDUniqueDeep (TSum 0 ** vS) hS = Left (FaultDropStatic aOut)
+     , hS.liveAllocCount = 0 )
+promoNestedEvalMatches = nestedConstPromoObs
+
+-- Negative #1a: dynamic BlockArg field rejected
+public export
+promoDynArgCon, promoDynArgRet : UOpNode
+promoDynArgCon = (mkStmtNode u9Id (TSum 0) rTargetId [u11Id] (InstCon 0 0 FreshCell)).node
+promoDynArgRet = (mkTermNode u21Id rTargetId [u9Id] InstReturn).node
+
+public export
+promoDynArgFn : FnGraph
+promoDynArgFn =
+  MkFnGraph splitFnId "promo_dyn_arg" (TSum 0) rTargetId
+    [promoDynArgCon, promoDynArgRet]
+    [MkRegionNode rTargetId Nothing RgnFnBody [MkBlockArg u11Id clientI64 Borrow] [] [u9Id] u21Id]
+
+0 promoDynArgRejected :
+  ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoDynArgFn [] [SweepClients.u9Id] -> Void
+promoDynArgRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepEarlier el] _) = absurd el
+promoDynArgRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ Here idEq _] _) = absurd idEq
+promoDynArgRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ (There Here) idEq _] _) = absurd idEq
+promoDynArgRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ (There (There p)) _ _] _) = absurd p
+promoDynArgRejected (PromoOrderCons _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
+promoDynArgRejected (PromoOrderCons _ (There (There p)) _ _ _ _ _ _ _) = absurd p
+
+-- Negative #1b: dynamic InstAlu field rejected
+public export
+promoDynAlu, promoDynAluCon, promoDynAluRet : UOpNode
+promoDynAlu    = (mkPureNode u9Id clientI64 rTargetId [u7Id, u7Id] (InstAlu AluAdd)).node
+promoDynAluCon = (mkStmtNode u10Id (TSum 0) rTargetId [u9Id] (InstCon 0 0 FreshCell)).node
+promoDynAluRet = (mkTermNode u21Id rTargetId [u10Id] InstReturn).node
+
+public export
+promoDynAluFn : FnGraph
+promoDynAluFn =
+  MkFnGraph splitFnId "promo_dyn_alu" (TSum 0) rTargetId
+    [promoC1, promoDynAlu, promoDynAluCon, promoDynAluRet]
+    [MkRegionNode rTargetId Nothing RgnFnBody [] [] [u7Id, u9Id, u10Id] u21Id]
+
+0 promoDynAluRejected :
+  ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoDynAluFn [] [SweepClients.u10Id] -> Void
+promoDynAluRejected (PromoOrderCons _ Here idEq _ _ _ _ _ _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepEarlier el] _) = absurd el
+promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ Here idEq _] _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There Here) _ imm] _) = absurd imm
+promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There (There Here)) idEq _] _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There (There (There Here))) idEq _] _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There (There (There (There p)))) _ _] _) = absurd p
+promoDynAluRejected (PromoOrderCons _ (There (There (There Here))) idEq _ _ _ _ _ _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ (There (There (There (There p)))) _ _ _ _ _ _ _) = absurd p
+
+-- Negative #2: changed constructor tag rejected (`cid 0 -> cid 1`)
+0 promoChangedTagRejected :
+  NodePromoRel SweepClients.promoAllowed (promotedMapOf [SweepClients.u9Id])
+    SweepClients.promoInF
+    (mkStmtNode SweepClients.u9Id (TSum 0) SweepClients.rTargetId [SweepClients.u7Id] (InstCon 0 1 StaticCell)).node ->
+  Void
+promoChangedTagRejected (PromoFreshToStatic _ _ Refl _ _ eq) = case eq of {}
+
+-- Negative #3: self-cycle rejected (`u9Id` depends on `u9Id`)
+public export
+promoSelfCycleCon : UOpNode
+promoSelfCycleCon = (mkStmtNode u9Id (TSum 0) rTargetId [u9Id] (InstCon 0 0 FreshCell)).node
+
+public export
+promoSelfCycleFn : FnGraph
+promoSelfCycleFn =
+  MkFnGraph splitFnId "promo_self_cycle" (TSum 0) rTargetId
+    [promoSelfCycleCon, promoDynArgRet]
+    [MkRegionNode rTargetId Nothing RgnFnBody [] [] [u9Id] u21Id]
+
+0 promoSelfCycleRejected :
+  ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoSelfCycleFn [] [SweepClients.u9Id] -> Void
+promoSelfCycleRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepEarlier el] _) = absurd el
+promoSelfCycleRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ Here Refl imm] _) = absurd imm
+promoSelfCycleRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ (There Here) idEq _] _) = absurd idEq
+promoSelfCycleRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ (There (There p)) _ _] _) = absurd p
+promoSelfCycleRejected (PromoOrderCons _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
+promoSelfCycleRejected (PromoOrderCons _ (There (There p)) _ _ _ _ _ _ _) = absurd p
+
+-- Negative #4: unique caller (non-identity) rejected
+public export
+promoUniqueField, promoUniqueRet : UOpNode
+promoUniqueField = (mkStmtNode u9Id clientI64 rTargetId [u11Id] (InstField 0 0 0)).node
+promoUniqueRet   = (mkTermNode u21Id rTargetId [u9Id] InstReturn).node
+
+public export
+promoUniqueFn : FnGraph
+promoUniqueFn =
+  MkFnGraph splitFnId "promo_unique_caller" clientI64 rTargetId
+    [promoUniqueField, promoUniqueRet]
+    [MkRegionNode rTargetId Nothing RgnFnBody [MkBlockArg u11Id (TSum 0) Unique] [] [u9Id] u21Id]
+
+public export
+promoUniqueCallerMod : UIRModule
+promoUniqueCallerMod =
+  MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoNestedFn, promoUniqueFn]
+
+0 promoUniqueCallerRejected :
+  ClosedPromoSums SweepClients.promoUniqueCallerMod SweepClients.promoAllowed -> Void
+promoUniqueCallerRejected closed =
+  let _ :: noU :: [] = closed.noUnique
+      [argOk] = noU Refl
+      bad = argOk Here
+  in absurd (bad Refl 0 Refl)
+
+-- Negative #5: `Sweep.unchanged` remains strictly `m -> m`
+failing "Mismatch between"
+  0 promoUnchangedRejectsDifferentOutput :
+    {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+    (0 lAfter : LinkedProof PhPostArrays imports SweepClients.promoNestedAfterMod) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod SweepClients.promoNestedAfterMod
+  promoUnchangedRejectsDifferentOutput src lAfter = unchanged lAfter

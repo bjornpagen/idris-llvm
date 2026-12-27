@@ -330,6 +330,117 @@ nmLookupInToList q v (NBin _ k v' l r) eq with (compare q k) proof cmp
 allElemGet (px :: _) Here = px
 allElemGet (_ :: pxs) (There el) = allElemGet pxs el
 
+0 allAppend : {0 p : a -> Type} -> {0 xs, ys : List a} ->
+              All p xs -> All p ys -> All p (xs ++ ys)
+allAppend [] pys = pys
+allAppend (px :: pxs) pys = px :: allAppend pxs pys
+
+0 allSplitAppend : {0 p : a -> Type} -> {0 xs, ys : List a} ->
+                   All p (xs ++ ys) -> (All p xs, All p ys)
+allSplitAppend {xs = []} pys = ([], pys)
+allSplitAppend {xs = (_ :: _)} (px :: rest) =
+  let (pxs, pys) = allSplitAppend rest in (px :: pxs, pys)
+
+0 allMap : {0 p, q : a -> Type} -> {0 xs : List a} ->
+           ({0 x : a} -> p x -> q x) -> All p xs -> All q xs
+allMap _ [] = []
+allMap f (px :: pxs) = f px :: allMap f pxs
+
+0 allNmNode : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
+              All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
+              All p (nmToList (nmNode k v l r))
+allNmNode _ _ _ _ pl pk pr = allAppend pl (pk :: pr)
+
+0 allBalLR : {0 p : (Nat, a) -> Type} -> (lk : Nat) -> (lv : a) -> (ll, lr : NatMap a) ->
+             (k : Nat) -> (v : a) -> (r : NatMap a) ->
+             All p (nmToList ll) -> p (lk, lv) -> All p (nmToList lr) ->
+             p (k, v) -> All p (nmToList r) ->
+             All p (nmToList (case lr of
+               NBin _ lrk lrv lrl lrr => nmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
+               NLeaf => nmNode k v (NBin (S (max (nmHeight ll) (nmHeight lr))) lk lv ll lr) r))
+allBalLR lk lv ll NLeaf k v r pll plk _ pk pr =
+  allNmNode k v (NBin (S (max (nmHeight ll) 0)) lk lv ll NLeaf) r (allAppend pll [plk]) pk pr
+allBalLR lk lv ll (NBin _ lrk lrv lrl lrr) k v r pll plk plr pk pr =
+  let (plrl, plrk :: plrr) = allSplitAppend plr
+  in allNmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
+       (allNmNode lk lv ll lrl pll plk plrl) plrk
+       (allNmNode k v lrr r plrr pk pr)
+
+0 allBalLeft : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
+               All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
+               All p (nmToList (case l of
+                 NBin _ lk lv ll lr =>
+                   if nmHeight ll >= nmHeight lr
+                     then nmNode lk lv ll (nmNode k v lr r)
+                     else case lr of
+                            NBin _ lrk lrv lrl lrr =>
+                              nmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
+                            NLeaf => nmNode k v l r
+                 NLeaf => nmNode k v l r))
+allBalLeft k v NLeaf r pl pk pr = allNmNode k v NLeaf r pl pk pr
+allBalLeft k v (NBin _ lk lv ll lr) r pl pk pr with (nmHeight ll >= nmHeight lr)
+  _ | True =
+        let (pll, plk :: plr) = allSplitAppend pl
+        in allNmNode lk lv ll (nmNode k v lr r) pll plk (allNmNode k v lr r plr pk pr)
+  _ | False =
+        let (pll, plk :: plr) = allSplitAppend pl
+        in allBalLR lk lv ll lr k v r pll plk plr pk pr
+
+0 allBalRL : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l : NatMap a) ->
+             (rk : Nat) -> (rv : a) -> (rl, rr : NatMap a) ->
+             All p (nmToList l) -> p (k, v) ->
+             All p (nmToList rl) -> p (rk, rv) -> All p (nmToList rr) ->
+             All p (nmToList (case rl of
+               NBin _ rlk rlv rll rlr => nmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
+               NLeaf => nmNode k v l (NBin (S (max (nmHeight rl) (nmHeight rr))) rk rv rl rr)))
+allBalRL k v l rk rv NLeaf rr pl pk _ prk prr =
+  allNmNode k v l (NBin (S (max 0 (nmHeight rr))) rk rv NLeaf rr) pl pk (prk :: prr)
+allBalRL k v l rk rv (NBin _ rlk rlv rll rlr) rr pl pk prl prk prr =
+  let (prll, prlk :: prlr) = allSplitAppend prl
+  in allNmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
+       (allNmNode k v l rll pl pk prll) prlk
+       (allNmNode rk rv rlr rr prlr prk prr)
+
+0 allBalRight : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
+                All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
+                All p (nmToList (case r of
+                  NBin _ rk rv rl rr =>
+                    if nmHeight rr >= nmHeight rl
+                      then nmNode rk rv (nmNode k v l rl) rr
+                      else case rl of
+                             NBin _ rlk rlv rll rlr =>
+                               nmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
+                             NLeaf => nmNode k v l r
+                  NLeaf => nmNode k v l r))
+allBalRight k v l NLeaf pl pk pr = allNmNode k v l NLeaf pl pk pr
+allBalRight k v l (NBin _ rk rv rl rr) pl pk pr with (nmHeight rr >= nmHeight rl)
+  _ | True =
+        let (prl, prk :: prr) = allSplitAppend pr
+        in allNmNode rk rv (nmNode k v l rl) rr (allNmNode k v l rl pl pk prl) prk prr
+  _ | False =
+        let (prl, prk :: prr) = allSplitAppend pr
+        in allBalRL k v l rk rv rl rr pl pk prl prk prr
+
+0 allNmBalance : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
+                 All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
+                 All p (nmToList (nmBalance k v l r))
+allNmBalance k v l r pl pk pr with (nmHeight l > S (nmHeight r))
+  _ | True = allBalLeft k v l r pl pk pr
+  _ | False with (nmHeight r > S (nmHeight l))
+    _ | True = allBalRight k v l r pl pk pr
+    _ | False = allNmNode k v l r pl pk pr
+
+0 allNmInsert : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (m : NatMap a) ->
+                p (k, v) -> All p (nmToList m) -> All p (nmToList (nmInsert k v m))
+allNmInsert _ _ NLeaf pk _ = [pk]
+allNmInsert k v (NBin _ k' v' l r) pk pm with (compare k k')
+  _ | LT = let (pl, pk' :: pr) = allSplitAppend pm
+           in allNmBalance k' v' (nmInsert k v l) r (allNmInsert k v l pk pl) pk' pr
+  _ | EQ = let (pl, _ :: pr) = allSplitAppend pm
+           in allNmNode k v l r pl pk pr
+  _ | GT = let (pl, pk' :: pr) = allSplitAppend pm
+           in allNmBalance k' v' l (nmInsert k v r) pl pk' (allNmInsert k v r pk pr)
+
 -- ---------------------------------------------------------------------------
 -- 3. Single unified pull classifier (replaces Sweep.ResidualJustified & ArraysFuse.pullST)
 -- ---------------------------------------------------------------------------
@@ -953,6 +1064,271 @@ ValidTailCallEdits byTerm byRgn edits before = All (TailEditValid byTerm byRgn b
                 All (\e => TailToCallSteps retTy e.rgnId e.termId e.callId e.callee e.args) edits
 allTailLaws _ [] = []
 allTailLaws retTy (e :: es) = tailToCallSteps retTy e.rgnId e.termId e.callId e.callee e.args :: allTailLaws retTy es
+
+-- ---------------------------------------------------------------------------
+-- 5c. Sealed StaticPromote algebra & single-pass worklist certifiers (HQ 16:09)
+-- ---------------------------------------------------------------------------
+
+public export
+isAllowedSum : NatMap () -> Nat -> Bool
+isAllowedSum tbl sid = isJust (nmLookup sid tbl)
+
+public export
+0 SumEntryPromoClosed : (0 allowed : NatMap ()) -> (0 mod : UIRModule) -> (0 sid : Nat) -> Type
+SumEntryPromoClosed allowed mod sid =
+  (ctors : List (List Ty) ** deps : List Nat **
+    ( Elem (sid, ctors) mod.sums
+    , promotionDependencies (MkSumMeta sid ctors False) = Just deps
+    , All (\dep => isAllowedSum allowed dep = True) deps ))
+
+public export
+0 NoUniqueArg : (0 allowed : NatMap ()) -> (0 fg : FnGraph) -> Type
+NoUniqueArg allowed fg =
+  isUniqueIdentityFn fg = False ->
+  All (\r => All (\a => a.argMode = Unique -> (sid : Nat) -> a.argTy = TSum sid -> isAllowedSum allowed sid = False) r.args) fg.regions
+
+public export
+record ClosedPromoSums (0 mod : UIRModule) (0 allowed : NatMap ()) where
+  constructor MkClosedPromoSums
+  0 sumsClosed : All (\kv => SumEntryPromoClosed allowed mod (Builtin.fst kv)) (nmToList allowed)
+  0 noUnique   : All (NoUniqueArg allowed) mod.fns
+
+export
+0 lookupClosedPromoSum : {0 mod : UIRModule} -> {0 allowed : NatMap ()} ->
+                         ClosedPromoSums mod allowed -> (sid : Nat) ->
+                         isAllowedSum allowed sid = True -> SumEntryPromoClosed allowed mod sid
+lookupClosedPromoSum closed sid ok with (nmLookup sid allowed) proof lk
+  _ | Nothing = absurd ok
+  _ | Just () = allElemGet closed.sumsClosed (nmLookupInToList sid () allowed lk)
+
+public export
+data NodePromoRel : (0 allowed : NatMap ()) -> (0 promoted : NatMap UOpId) ->
+                    (0 before, after : UOpNode) -> Type where
+  PromoUnchanged : (0 notPromoted : nmLookup nd.nodeId.ordinal promoted = Nothing) ->
+                   NodePromoRel allowed promoted nd nd
+  PromoFreshToStatic : (0 sid, cid : Nat) ->
+                       (0 isFresh : nd.instr = InstCon sid cid FreshCell) ->
+                       (0 sumOk : isAllowedSum allowed sid = True) ->
+                       (0 inPromoted : nmLookup nd.nodeId.ordinal promoted = Just nd.nodeId) ->
+                       (0 exactAfter : nd' = (mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid cid StaticCell)).node) ->
+                       NodePromoRel allowed promoted nd nd'
+
+export
+0 promoNodeSameId : NodePromoRel allowed promoted nd nd' -> nd'.nodeId = nd.nodeId
+promoNodeSameId (PromoUnchanged _) = Refl
+promoNodeSameId (PromoFreshToStatic _ _ _ _ _ Refl) = Refl
+
+export
+0 promoNodeSameHome : NodePromoRel allowed promoted nd nd' -> nd'.home = nd.home
+promoNodeSameHome (PromoUnchanged _) = Refl
+promoNodeSameHome (PromoFreshToStatic _ _ _ _ _ Refl) = Refl
+
+export
+0 promoNodeSameSrc : NodePromoRel allowed promoted nd nd' -> nd'.src = nd.src
+promoNodeSameSrc (PromoUnchanged _) = Refl
+promoNodeSameSrc (PromoFreshToStatic _ _ _ _ _ Refl) = Refl
+
+export
+0 promoNodeSameTy : NodePromoRel allowed promoted nd nd' -> nd'.ty = nd.ty
+promoNodeSameTy (PromoUnchanged _) = Refl
+promoNodeSameTy {nd} (PromoFreshToStatic sid cid isFresh _ _ Refl) =
+  sym (replace {p = \i => pick nd.ty (intrinsicResult i) = nd.ty} isFresh (fixedTy nd))
+
+public export
+data PromoDepOk : (0 before : FnGraph) -> (0 earlier : List UOpId) -> (0 u : UOpId) -> Type where
+  DepImmortal : (0 nd : UOpNode) -> (0 inB : Elem nd before.nodes) ->
+                (0 idEq : nd.nodeId = u) -> (0 imm : isImmortalVal nd = True) ->
+                PromoDepOk before earlier u
+  DepEarlier  : (0 inEarlier : Elem u earlier) -> PromoDepOk before earlier u
+
+public export
+data ClosedPromoOrder : (0 allowed : NatMap ()) -> (0 before : FnGraph) ->
+                        (0 earlier : List UOpId) -> (0 order : List UOpId) -> Type where
+  PromoOrderNil  : ClosedPromoOrder allowed before earlier []
+  PromoOrderCons : {0 u : UOpId} -> {0 rest : List UOpId} ->
+                   (0 nd : UOpNode) -> (0 inB : Elem nd before.nodes) -> (0 idEq : nd.nodeId = u) ->
+                   (0 sid, cid : Nat) -> (0 isFresh : nd.instr = InstCon sid cid FreshCell) ->
+                   (0 sumOk : isAllowedSum allowed sid = True) ->
+                   (0 depsOk : All (PromoDepOk before earlier) nd.src) ->
+                   ClosedPromoOrder allowed before (u :: earlier) rest ->
+                   ClosedPromoOrder allowed before earlier (u :: rest)
+
+public export
+0 OrderCoversPromoted : (0 order : List UOpId) -> (0 promoted : NatMap UOpId) -> Type
+OrderCoversPromoted order promoted = All (\kv => Elem (Builtin.snd kv) order) (nmToList promoted)
+
+public export
+promotedMapOf : List UOpId -> NatMap UOpId
+promotedMapOf [] = NLeaf
+promotedMapOf (u :: us) = nmInsert u.ordinal u (promotedMapOf us)
+
+public export
+0 promotedMapCovers : (order : List UOpId) -> OrderCoversPromoted order (promotedMapOf order)
+promotedMapCovers [] = []
+promotedMapCovers (u :: us) =
+  allNmInsert u.ordinal u (promotedMapOf us) Here (allMap There (promotedMapCovers us))
+
+public export
+record FnPromoProof (0 allowed : NatMap ()) (0 before, after : FnGraph) where
+  constructor MkFnPromoProof
+  0 order      : List UOpId
+  0 promoted   : NatMap UOpId
+  0 sameId     : after.fnId = before.fnId
+  0 sameName   : after.fnName = before.fnName
+  0 sameRet    : after.retTy = before.retTy
+  0 sameRoot   : after.root = before.root
+  0 sameRgns   : after.regions = before.regions
+  0 nodesRel   : All2 (NodePromoRel allowed promoted) before.nodes after.nodes
+  0 orderOk    : ClosedPromoOrder allowed before [] order
+  0 coverOrder : OrderCoversPromoted order promoted
+
+0 allNodesUnchanged : {0 allowed : NatMap ()} -> (ns : List UOpNode) ->
+                      All2 (NodePromoRel allowed NLeaf) ns ns
+allNodesUnchanged [] = Nil2
+allNodesUnchanged (nd :: rest) = Cons2 (PromoUnchanged Refl) (allNodesUnchanged rest)
+
+export
+0 fnPromoRefl : {0 allowed : NatMap ()} -> (0 fg : FnGraph) -> FnPromoProof allowed fg fg
+fnPromoRefl fg =
+  MkFnPromoProof [] NLeaf Refl Refl Refl Refl Refl (allNodesUnchanged fg.nodes) PromoOrderNil []
+
+indexSumMap : (0 allSums : List (Nat, List (List Ty))) ->
+              (xs : List (Nat, List (List Ty))) ->
+              (0 sub : All (\p => Elem p allSums) xs) ->
+              NatMap (Subset (Nat, List (List Ty)) (\p => Elem p allSums))
+indexSumMap _ [] [] = NLeaf
+indexSumMap allSums (x@(sid, _) :: xs) (el :: rest) =
+  nmInsert sid (Element x el) (indexSumMap allSums xs rest)
+
+checkSumDeps : (allowed : NatMap ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
+               Maybe (Subset () (\_ => (deps : List Nat ** (promotionDependencies (MkSumMeta sid cs False) = Just deps, All (\dep => isAllowedSum allowed dep = True) deps))))
+checkSumDeps allowed sid cs with (promotionDependencies (MkSumMeta sid cs False)) proof pEq
+  _ | Nothing = Nothing
+  _ | Just deps = do
+        Element () depsOk <- checkAll0 (\dep => case decideBool (isAllowedSum allowed dep) of
+          IsTrue ok => Just (Element () ok)
+          IsFalse _ => Nothing) deps
+        pure (Element () (deps ** (pEq, depsOk)))
+
+checkNoUniqueArg : (allowed : NatMap ()) -> (fg : FnGraph) ->
+                   Maybe (Subset () (\_ => NoUniqueArg allowed fg))
+checkNoUniqueArg allowed fg = case decideBool (isUniqueIdentityFn fg) of
+  IsTrue isId => Just (Element () (\notId => absurd (trans (sym notId) isId)))
+  IsFalse _ => do
+    Element () rOk <- checkAll0 (\r => checkAll0 (\a =>
+      case decEq a.argMode Unique of
+        No notU => Just (Element () (\eq => absurd (notU eq)))
+        Yes _ => case a.argTy of
+          TSum sid => case decideBool (isAllowedSum allowed sid) of
+            IsFalse dis => Just (Element () (\_, s, tyEq => case tyEq of Refl => dis))
+            IsTrue _ => Nothing
+          _ => Just (Element () (\_, _, tyEq => case tyEq of {}))) r.args) fg.regions
+    pure (Element () (\_ => rOk))
+
+export
+checkClosedPromoSums : (mod : UIRModule) -> (allowed : NatMap ()) ->
+                       Maybe (Subset () (\_ => ClosedPromoSums mod allowed))
+checkClosedPromoSums mod allowed = do
+  let sumMap = indexSumMap mod.sums mod.sums (allElemSelf mod.sums)
+  Element () sumsOk <- checkAll0 (\(sid, ()) => case nmLookup sid sumMap of
+    Nothing => Nothing
+    Just (Element (s, cs) el) => case decNat s sid of
+      No _ => Nothing
+      Yes Refl => do
+        Element () (deps ** (pdEq, dsOk)) <- checkSumDeps allowed sid cs
+        pure (Element () (cs ** deps ** (el, pdEq, dsOk)))) (nmToList allowed)
+  Element () noU <- checkAll0 (checkNoUniqueArg allowed) mod.fns
+  pure (Element () (MkClosedPromoSums sumsOk noU))
+
+ImmEntry : (0 fg : FnGraph) -> Type
+ImmEntry fg = Subset UOpNode (\nd => (Elem nd fg.nodes, isImmortalVal nd = True))
+
+PromoEntry : (0 allowed : NatMap ()) -> (0 fg : FnGraph) -> Type
+PromoEntry allowed fg =
+  Subset UOpNode (\nd => (Elem nd fg.nodes, (sid : Nat ** cid : Nat ** (nd.instr = InstCon sid cid FreshCell, isAllowedSum allowed sid = True))))
+
+rewriteAndIndexPromo :
+  (allowed : NatMap ()) -> (promoted : NatMap UOpId) -> (0 fg : FnGraph) ->
+  (xs : List UOpNode) -> (0 sub : All (\nd => Elem nd fg.nodes) xs) ->
+  NatMap (ImmEntry fg) -> NatMap (PromoEntry allowed fg) ->
+  Either String (ns : List UOpNode ** (All2 (NodePromoRel allowed promoted) xs ns, NatMap (ImmEntry fg), NatMap (PromoEntry allowed fg)))
+rewriteAndIndexPromo _ _ _ [] [] immMap prMap = Right ([] ** (Nil2, immMap, prMap))
+rewriteAndIndexPromo allowed promoted fg (nd :: rest) (el :: subRest) immMap prMap = do
+  let immMap' = case decideBool (isImmortalVal nd) of
+                  IsTrue imm => nmInsert nd.nodeId.ordinal (Element nd (el, imm)) immMap
+                  IsFalse _  => immMap
+  case nmLookup nd.nodeId.ordinal promoted of
+    Nothing => do
+      (ns ** (rel, iM, pM)) <- rewriteAndIndexPromo allowed promoted fg rest subRest immMap' prMap
+      Right (nd :: ns ** (Cons2 (PromoUnchanged Refl) rel, iM, pM))
+    Just u' => case decEq u' nd.nodeId of
+      No _ => Left ("promoted node id collision at " ++ show nd.nodeId)
+      Yes uEq => case nd.instr of
+        InstCon sid cid FreshCell => case decideBool (isAllowedSum allowed sid) of
+          IsFalse _ => Left ("promoted sum not eligible: " ++ show sid)
+          IsTrue sumOk => do
+            let nd' = (mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid cid StaticCell)).node
+                prMap' = nmInsert nd.nodeId.ordinal (Element nd (el, (sid ** cid ** (Refl, sumOk)))) prMap
+            (ns ** (rel, iM, pM)) <- rewriteAndIndexPromo allowed promoted fg rest subRest immMap' prMap'
+            Right (nd' :: ns ** (Cons2 (PromoFreshToStatic sid cid Refl sumOk (rewrite sym uEq in Refl) Refl) rel, iM, pM))
+        _ => Left ("promoted node is not FreshCell InstCon: " ++ show nd.nodeId)
+
+checkPromoDep : (0 fg : FnGraph) -> (0 earlier : List UOpId) ->
+                (earlierMap : NatMap UOpId) -> (0 eCov : All (\kv => Elem (Builtin.snd kv) earlier) (nmToList earlierMap)) ->
+                (immMap : NatMap (ImmEntry fg)) -> (dep : UOpId) ->
+                Either String (Subset () (\_ => PromoDepOk fg earlier dep))
+checkPromoDep fg earlier earlierMap eCov immMap dep =
+  case nmLookup dep.ordinal earlierMap of
+    Just e => case decEq e dep of
+      Yes Refl => Right (Element () (DepEarlier (allElemGet eCov (nmLookupInToList dep.ordinal dep earlierMap Refl))))
+      No _ => Left ("earlier map collision for " ++ show dep)
+    Nothing => case nmLookup dep.ordinal immMap of
+      Just (Element dNd (dEl, dImm)) => case decEq dNd.nodeId dep of
+        Yes idEq => Right (Element () (DepImmortal dNd dEl idEq dImm))
+        No _ => Left ("immortal map collision for " ++ show dep)
+      Nothing => Left ("promoted node dependency not immortal or earlier: " ++ show dep)
+
+checkPromoDeps : (0 fg : FnGraph) -> (0 earlier : List UOpId) ->
+                 (earlierMap : NatMap UOpId) -> (0 eCov : All (\kv => Elem (Builtin.snd kv) earlier) (nmToList earlierMap)) ->
+                 (immMap : NatMap (ImmEntry fg)) -> (deps : List UOpId) ->
+                 Either String (Subset () (\_ => All (PromoDepOk fg earlier) deps))
+checkPromoDeps _ _ _ _ _ [] = Right (Element () [])
+checkPromoDeps fg earlier earlierMap eCov immMap (d :: ds) = do
+  Element () hd <- checkPromoDep fg earlier earlierMap eCov immMap d
+  Element () tl <- checkPromoDeps fg earlier earlierMap eCov immMap ds
+  Right (Element () (hd :: tl))
+
+verifyPromoOrder : (allowed : NatMap ()) -> (0 fg : FnGraph) ->
+                   (immMap : NatMap (ImmEntry fg)) -> (prMap : NatMap (PromoEntry allowed fg)) ->
+                   (0 earlier : List UOpId) -> (earlierMap : NatMap UOpId) ->
+                   (0 eCov : All (\kv => Elem (Builtin.snd kv) earlier) (nmToList earlierMap)) ->
+                   (order : List UOpId) ->
+                   Either String (Subset () (\_ => ClosedPromoOrder allowed fg earlier order))
+verifyPromoOrder _ _ _ _ _ _ _ [] = Right (Element () PromoOrderNil)
+verifyPromoOrder allowed fg immMap prMap earlier earlierMap eCov (u :: rest) =
+  case nmLookup u.ordinal earlierMap of
+    Just _ => Left ("duplicate id in promotion order: " ++ show u)
+    Nothing => case nmLookup u.ordinal prMap of
+      Nothing => Left ("promoted id missing from function graph: " ++ show u)
+      Just (Element nd (el, (sid ** cid ** (isFresh, sumOk)))) => case decEq nd.nodeId u of
+        No _ => Left ("promoted map id mismatch at " ++ show u)
+        Yes idEq => do
+          Element () dOk <- checkPromoDeps fg earlier earlierMap eCov immMap nd.src
+          let earlierMap' = nmInsert u.ordinal u earlierMap
+              0 eCov' = allNmInsert u.ordinal u earlierMap Here (allMap There eCov)
+          Element () restOk <- verifyPromoOrder allowed fg immMap prMap (u :: earlier) earlierMap' eCov' rest
+          Right (Element () (PromoOrderCons nd el idEq sid cid isFresh sumOk dOk restOk))
+
+export
+promoteFnFromOrder : (allowed : NatMap ()) -> (fg : FnGraph) -> (order : List UOpId) ->
+                     Either String (Subset FnGraph (\after => FnPromoProof allowed fg after))
+promoteFnFromOrder _ fg [] = Right (Element fg (fnPromoRefl fg))
+promoteFnFromOrder allowed fg order = do
+  let promoted = promotedMapOf order
+  (ns ** (rel, immMap, prMap)) <- rewriteAndIndexPromo allowed promoted fg fg.nodes (allElemSelf fg.nodes) NLeaf NLeaf
+  Element () orderOk <- verifyPromoOrder allowed fg immMap prMap [] NLeaf [] order
+  let after = MkFnGraph fg.fnId fg.fnName fg.retTy fg.root ns fg.regions
+  Right (Element after (MkFnPromoProof order promoted Refl Refl Refl Refl Refl rel orderOk (promotedMapCovers order)))
 
 -- ---------------------------------------------------------------------------
 -- 5. Collapsed LocalPre + closed Rule algebra + live-intermediate chainEdit
@@ -1933,6 +2309,18 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
   CrossLayout : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 layouts : LayoutTable} ->
                 (0 cfg : OptNotesConfig) -> (0 linked : LinkedProof PhPostArrays imports m) ->
                 (0 exact : fst (computeLayoutsWithNotes cfg m hw) = layouts) -> Revision src Nothing (Just layouts) PhPostArrays PhPostArrays m m
+  PromoteStatic : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
+                  (0 allowed : NatMap ()) ->
+                  (0 linkedBefore : LinkedProof PhPostArrays imports before) ->
+                  (0 linkedAfter : LinkedProof PhPostArrays imports after) ->
+                  (0 sameRoots : after.roots = before.roots) ->
+                  (0 sameNext : after.nextFn = before.nextFn) ->
+                  (0 sameSums : after.sums = before.sums) ->
+                  (0 sameClosures : after.closures = before.closures) ->
+                  (0 sumsOk : ClosedPromoSums before allowed) ->
+                  (0 fnsOk : All2 (FnPromoProof allowed) before.fns after.fns) ->
+                  (0 stepLaw : StaticPromoteStepLaw) ->
+                  Revision src Nothing Nothing PhPostArrays PhPostArrays before after
 
 export
 0 revisionRoots : {0 x, y : UIRModule} -> Revision src pl0 pl1 p q x y -> y.roots = x.roots
@@ -1944,6 +2332,23 @@ revisionRoots (NoClosures _ _) = Refl
 revisionRoots (NoPulls _ _) = Refl
 revisionRoots (CompleteArrays prev _) = revisionRoots prev
 revisionRoots (CrossLayout _ _ _) = Refl
+revisionRoots (PromoteStatic _ _ _ sameRoots _ _ _ _ _ _) = sameRoots
+
+export
+0 promoteStaticRevision :
+  {0 hw : HwTarget} -> {0 imports : RustRegistry} -> {0 src : SourceGraph hw imports} ->
+  {0 before, after : UIRModule} -> {0 allowed : NatMap ()} ->
+  (0 linkedBefore : LinkedProof PhPostArrays imports before) ->
+  (0 linkedAfter : LinkedProof PhPostArrays imports after) ->
+  (0 sameRoots : after.roots = before.roots) ->
+  (0 sameNext : after.nextFn = before.nextFn) ->
+  (0 sameSums : after.sums = before.sums) ->
+  (0 sameClosures : after.closures = before.closures) ->
+  (0 sumsOk : ClosedPromoSums before allowed) ->
+  (0 fnsOk : All2 (FnPromoProof allowed) before.fns after.fns) ->
+  Revision src Nothing Nothing PhPostArrays PhPostArrays before after
+promoteStaticRevision linkedBefore linkedAfter sameRoots sameNext sameSums sameClosures sumsOk fnsOk =
+  PromoteStatic allowed linkedBefore linkedAfter sameRoots sameNext sameSums sameClosures sumsOk fnsOk staticPromoteStepLaw
 
 export
 0 alreadyClosed : (src : SourceGraph hw imports) -> defuncIdle src.input.mod = True ->
