@@ -1022,42 +1022,6 @@ decEqCpuRequest (CPUMatrix m1 n1) (CPUMatrix m2 n2) = case dec2 (decEq m1 m2) (d
 decEqCpuRequest CPUArray        (CPUMatrix _ _) = No (\case Refl impossible)
 decEqCpuRequest (CPUMatrix _ _) CPUArray        = No (\case Refl impossible)
 
-tkCode : ContractionTileKind -> Bits8
-tkCode TileScalarExact      = 0
-tkCode TileSimdgroupMma     = 1
-tkCode TileMetal4Coop       = 2
-tkCode TileAmpereMma        = 3
-tkCode TileBlackwellTcgen05 = 4
-tkCode TileCpuRegBlock      = 6
-
-tkFrom : Bits8 -> Maybe ContractionTileKind
-tkFrom 0 = Just TileScalarExact
-tkFrom 1 = Just TileSimdgroupMma
-tkFrom 2 = Just TileMetal4Coop
-tkFrom 3 = Just TileAmpereMma
-tkFrom 4 = Just TileBlackwellTcgen05
-tkFrom 6 = Just TileCpuRegBlock
-tkFrom _ = Nothing
-
-tkFromOk : (x : ContractionTileKind) -> tkFrom (tkCode x) = Just x
-tkFromOk TileScalarExact      = Refl
-tkFromOk TileSimdgroupMma     = Refl
-tkFromOk TileMetal4Coop       = Refl
-tkFromOk TileAmpereMma        = Refl
-tkFromOk TileBlackwellTcgen05 = Refl
-tkFromOk TileCpuRegBlock      = Refl
-
-tileKindInj : (x, y : ContractionTileKind) -> tkCode x = tkCode y -> x = y
-tileKindInj x y eq =
-  let j : (Just x = Just y)
-      j = trans (sym (tkFromOk x)) (trans (cong tkFrom eq) (tkFromOk y))
-  in case j of Refl => Refl
-
-decEqTileKind : (a, b : ContractionTileKind) -> Dec (a = b)
-decEqTileKind a b = case decEq (tkCode a) (tkCode b) of
-  Yes eq => Yes (tileKindInj a b eq)
-  No h   => No (\eq => h (cong tkCode eq))
-
 decEqContractionSchedule : (a, b : ContractionSchedule) -> Dec (a = b)
 decEqContractionSchedule
   (MkContractionSchedule a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18)
@@ -1068,7 +1032,7 @@ decEqContractionSchedule
                (dec3 (decEq a7 b7) (decEq a8 b8) (decEq a9 b9)))
          (dec3 (dec3 (decEq a10 b10) (decEq a11 b11) (decEq a12 b12))
                (dec3 (decEq a13 b13) (decEq a14 b14) (decEq a15 b15))
-               (dec3 (decEq a16 b16) (decEqTileKind a17 b17) (decEq a18 b18))) of
+               (dec3 (decEq a16 b16) (decEq a17 b17) (decEq a18 b18))) of
     Yes Refl => Yes Refl
     No h     => No (\case Refl => h Refl)
 
