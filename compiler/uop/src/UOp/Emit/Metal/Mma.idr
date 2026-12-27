@@ -347,7 +347,7 @@ emitMmaNLoop ind plan preamble loadRhs st0 =
 emitStreamWmmaStep : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
 emitStreamWmmaStep ind plan st0 =
   let matIn = fmtMatIn plan.contr.inputFormat
-      st1   = emitLines ind (matIn ++ " mA[TM];" :: unrollFor "mi" "TM" " {") st0
+      st1   = emitLines ind ((matIn ++ " mA[TM];") :: unrollFor "mi" "TM" " {") st0
       st2   = emitLines (S ind) (loadPairAssign plan.contr.inputFormat plan.alignedA "mA[mi]" "gA + ulong(mi * 8u) * ld_a + k") st1
   in emitMmaNLoop ind plan ["  " ++ matIn ++ " mB;"] (streamRhsLoadLines plan) (emitLine ind "}" st2)
 
@@ -682,5 +682,5 @@ emitMetalMma a m chosen = do
           in Right (emitSimdgroupMma plan store (emitHdr helpers))
         KindOnlineVocabStage1 vocabPlan =>
           Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.chunkLaw initMetalState)))
-    AmpereMatrix {} => absurd apple
-    TcGen05Matrix {} => absurd apple
+    AmpereMatrix {} => case apple of Refl impossible
+    TcGen05Matrix {} => case apple of Refl impossible

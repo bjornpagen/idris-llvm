@@ -388,8 +388,8 @@ emitPtxBody {tier} artifact params = dispatch (artifactSpec artifact).launch Ref
       emitWarpButterflyReducePlan artifact params wm (RowPerWarp {n} {w} rp rows picked) spanFn redStep
     dispatch (MapGlobalReduce w out wm) picked =
       emitWarpButterflyReducePlan artifact params wm (SingleCta {w} out picked) spanFn redStep
-    dispatch (MapGroupPerRow {isMetal} _ _ _ _ _) _ = absurd isMetal
-    dispatch (MapSingleGroup {isMetal} _ _) _ = absurd isMetal
+    dispatch (MapGroupPerRow {isMetal} _ _ _ _ _) _ = case isMetal of Refl impossible
+    dispatch (MapSingleGroup {isMetal} _ _) _ = case isMetal of Refl impossible
     dispatch MapScalar _ = direct RemNone
     dispatch (MapElement1D _) _ = direct RemExtentBounds
     dispatch (MapElement2D _ _) _ = direct RemExtentBounds
@@ -400,14 +400,14 @@ emitPtxKernelWithPlan tier artifact = do
   plan <- emitPtxBody artifact params
   cap <- validatePtxBody artifact params plan
   let spec = artifactSpec artifact
-      bill = boundBill (artifactLaunch artifact)
+      MkStaticBill _ _ _ _ _ stSh dynSh tmem _ _ _ _ = boundBill (artifactLaunch artifact)
       dims@(bx, by, bz) = launchBlockDims spec.launch
       binding = MkPtxBindingPlan tier spec.name (bindings params) dims (launchGridRules spec.launch)
-                  bill.staticSharedBytes bill.dynamicSharedBytes (bill.dynamicSharedBytes > 0)
-                  bill.tmemCols plan.vectorAlignBytes plan.remainderMode cap (remModeRequiresNoFmad plan.remainderMode)
+                  stSh dynSh (dynSh > 0)
+                  tmem plan.vectorAlignBytes plan.remainderMode cap (remModeRequiresNoFmad plan.remainderMode)
       reserve : PtxSharedAlloc -> String
       reserve a = "  .shared .align 16 .b8 " ++ sharedName a.object ++ "[" ++ show a.bytes ++ "];\n"
-      slabs = if bill.dynamicSharedBytes > 0 then "" else fastConcat (map reserve plan.sharedAllocs)
+      slabs = if dynSh > 0 then "" else fastConcat (map reserve plan.sharedAllocs)
       ps = map (\p => "  .param " ++ p.ptxParamTy ++ " " ++ p.name) (bindings params)
       body = ".visible .entry " ++ spec.name ++ "(\n" ++ fmtParams ps ++ ")\n"
           ++ ".reqntid " ++ show bx ++ ", " ++ show by ++ ", " ++ show bz ++ "\n"

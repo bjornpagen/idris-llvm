@@ -134,7 +134,7 @@ emitMetalWarp : {auto 0 apple : gpuBackend p = BackendMetal} -> (a : GpuArtifact
                 (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
                 MetalState -> Either MetalFault MetalState
 emitMetalWarp a plan dest _ stmt step st = do
-  (ind, merge, start) <- case dest of
+  (ind, merge, start) <- the (Either MetalFault (Nat, Merge, MetalState)) $ case dest of
     Left _ => Right (1, GlobalBlock, st)
     Right row => pure (2, RowWarp, !(openRow a "long(tgid) * long(tg_size >> 5u) + long(simd_id)" row st))
   pre <- emitStmtsSpanM a plan.preS ind stmt start
