@@ -1218,6 +1218,10 @@ modSimTrans (MkModuleSim sR1 sS1 rOk1) (MkModuleSim sR2 sS2 rOk2) =
 eqNatSelf Z = Refl
 eqNatSelf (S k) = eqNatSelf k
 
+0 equalNatSelf' : (n : Nat) -> equalNat n n = True
+equalNatSelf' Z = Refl
+equalNatSelf' (S k) = equalNatSelf' k
+
 0 decEqTyRefl : (t : Ty) -> decEqTy t t = Yes Refl
 decEqTyRefl t with (decEqTy t t)
   _ | No no = void (no Refl)
@@ -1274,7 +1278,7 @@ rowAtLookupWitness rows eq with (lookup a.number rows) proof lk
   _ | Nothing = absurd eq
   _ | Just (kind ** st) =
         case headRowEq (sameKind kind k) eq of
-          (Refl ** sEq) => rewrite sym sEq in lk
+          (Refl ** sEq) => trans lk (cong (\x => Just (k ** x)) sEq)
 
 0 sameKindRefl : (k : Kind) -> sameKind k k = Just Refl
 sameKindRefl Cells      = Refl
@@ -1315,7 +1319,7 @@ dupDropCellCancel {sid} a h@(MkHeap nx objs cafs frs tr am rc unc) {extra} {c} s
       0 restore : Equal (setAssoc a.number (Cells ** Live extra c) (setAssoc a.number (Cells ** Live (S extra) c) objs)) objs
       restore = setAssocNatRestore a.number (Cells ** Live extra c) (Cells ** Live (S extra) c) objs lk
       0 stepEq : Equal (dupVal (TSum sid ** VCell a) h >>= dropVal VDFull (TSum sid ** VCell a))
-                       (Right ({ rcOpsCount $= (S . S) } h))
+                       (Right {a = MachineFault} ({ rcOpsCount $= (S . S) } h))
       stepEq =
         rewrite st in
         rewrite putHit in
@@ -1333,14 +1337,14 @@ export
                         , nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
                             [(TSum sid ** vCell)] hCell
                             = Done (Right (word W32 Unsigned (cast cid), hCell)) )
-directConTagStep _ _ _ _ _ _ _ _ _ sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc)
+directConTagStep _ _ _ _ _ _ _ _ _ sid cid vs h
   with (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
   _ | Just ps with (decEqTy (TSum sid) (TSum sid))
     _ | No no = void (no Refl)
     _ | Yes Refl = rewrite plEq in (Refl, Refl)
   _ | Nothing with (decEqTy (TSum sid) (TSum sid))
     _ | No no = void (no Refl)
-    _ | Yes Refl = rewrite plEq in rewrite eqNatSelf nx in (Refl, Refl)
+    _ | Yes Refl = rewrite plEq in rewrite equalNatSelf' h.next in (Refl, Refl)
 
 export
 0 directConFieldStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
@@ -1353,7 +1357,7 @@ export
                             (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
                             [(TSum sid ** vCell)] hCell
                           = Done (Right (fv, hCell))
-directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs h@(MkHeap nx objs cafs frs tr am rc unc) hit
+directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs h hit
   with (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
   _ | Just ps =
         rewrite plEq in
@@ -1363,7 +1367,7 @@ directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs h@(MkHeap nx objs cafs 
         Refl
   _ | Nothing =
         rewrite plEq in
-        rewrite eqNatSelf nx in
+        rewrite equalNatSelf' h.next in
         rewrite headDropMapWhole idx vs (fieldTy ** fv) hit in
         rewrite decEqTyRefl fieldTy in
         Refl
@@ -1386,7 +1390,7 @@ directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) non
                    (MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) (map Whole vs)))) :: objs) cafs frs tr (S am) rc unc))
                    (Right (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S rc) unc))
       dropEq =
-        rewrite eqNatSelf nx in
+        rewrite equalNatSelf' nx in
         rewrite allFieldsPlain in
         Refl
       0 he : HeapEquiv (presentAddrRel h) h (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S rc) unc)
@@ -1442,7 +1446,7 @@ directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child h@(MkHeap nx obj
         let hDead = MkHeap (S nx) ((nx, (Cells ** Dead)) :: setAssoc child.number (Cells ** Live (S extra) childC) objs) cafs frs tr (S am) (S (S rc)) unc
         in rewrite childNeq in
            rewrite stChild in
-           rewrite eqNatSelf nx in
+           rewrite equalNatSelf' nx in
            rewrite scPlain in
            rewrite releasePlainIgnored (owed hDead.objects) scalarVal hDead scPlain in
            rewrite childNeq in
