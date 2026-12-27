@@ -6,7 +6,6 @@
 ||| analysis, and region-splitting helpers.
 module UOp.Pass.DropSpec
 
-import Data.Bits
 import Data.DPair
 import Data.Fin
 import Data.List
@@ -66,7 +65,7 @@ nodeAtST st = lookupNodeST st.arena
 -- with a single node-table deletion. Compact a reverse row when read,
 -- instead of copying a high-fanout row after every single removal.
 liveRow : Key k => STMap k s a -> STMap k s (List k) -> k -> ST s (List k)
-liveRow nodes rows at = lookupNatMapOr rows at [] >>= filterListST (containsNatMap nodes)
+liveRow nodes rows at = lookupNatMapOr rows at [] >>= filterListST (containsST nodes)
 
 export usersOfST : EditST s -> UOpId -> ST s (List UOpId)
 usersOfST st = liveRow st.arena.nodeMap st.users
@@ -80,14 +79,14 @@ unlinkSlot _ Nothing = Nothing
 unlinkSlot u (Just xs) = Just (filter (\x => not (x == u)) xs)
 
 removeUses : EditST s -> UOpNode -> ST s ()
-removeUses st n = forEachST n.src (\v => modifyNatMap st.users v (unlinkSlot n.nodeId))
+removeUses st n = forEachST n.src (\v => modifyST st.users v (unlinkSlot n.nodeId))
 
 -- Both field discovery and cross-arm cloning read exactly the relevant
 -- home rows. Moving a node changes the row even with unchanged operands.
 storeNode : EditST s -> Maybe RegionId -> UOpNode -> ST s ()
 storeNode st old n = do
   unlessST (old == Just n.home) (do
-    whenJustST old (\r => modifyNatMap st.homes r (unlinkSlot n.nodeId))
+    whenJustST old (\r => modifyST st.homes r (unlinkSlot n.nodeId))
     consNatMap st.homes n.home n.nodeId)
   TailLoop.putNodeST st.arena n
 
@@ -108,7 +107,7 @@ putRgnST st rn = do
   old <- lookupRegionST st.arena rn.rgnId
   let parent = old >>= (.parent)
   unlessST (parent == rn.parent) (do
-    whenJustST parent (\p => modifyNatMap st.children p (unlinkSlot rn.rgnId))
+    whenJustST parent (\p => modifyST st.children p (unlinkSlot rn.rgnId))
     whenJustST rn.parent (\p => consNatMap st.children p rn.rgnId))
   TailLoop.putRegionST st.arena rn
 
@@ -201,10 +200,10 @@ inferKnownTagST : LayoutTable -> STMap UOpId s UOpNode -> STMap UOpId s BlockArg
                   Nat -> RegionId -> UOpId -> ST s (Maybe KnownTag)
 inferKnownTagST layouts nMap args rMap maxSteps rgnId xId = do
   Just (TSum sid) <- lookupValueTyST nMap args xId | _ => pure Nothing
-  producer <- lookupNatMap nMap xId
+  producer <- lookupST nMap xId
   False <- pure (maybe False isImmortalVal producer) | True => pure Nothing
   let Just si = findSum sid layouts | Nothing => pure Nothing
-  cid <- knownCtorIdST si (lookupNatMap nMap) (lookupNatMap rMap) maxSteps rgnId xId
+  cid <- knownCtorIdST si (lookupST nMap) (lookupST rMap) maxSteps rgnId xId
   pure (cid >>= mkKnownTag layouts sid)
 
 export
@@ -270,7 +269,7 @@ transferred i xs = map projectionId (find (\x => x.fieldIdx == i) xs)
 public export anchoredFieldsOfCellST : EditST s -> UOpId -> KnownTag -> List UOpId -> ST s (STNatMap s UOpId)
 anchoredFieldsOfCellST st xId kt preKeep = do
   ex <- newSTNatMap (S (foldl (\m, sl => max m sl.logicalIdx) 0 (ctorFields kt.ctor)))
-  forEachST preKeep (\s => do mf <- fieldIdxOfCellST st xId kt s; whenJustST mf (\(fi, _) => insertNatMap ex fi s))
+  forEachST preKeep (\s => do mf <- fieldIdxOfCellST st xId kt s; whenJustST mf (\(fi, _) => insertST ex fi s))
   pure ex
 
 -- A successful probe transfers one credit per tracked field to the
@@ -284,7 +283,7 @@ emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
   let slots = transferSlots layouts kt
   grants <- mapListST (\sl => do
     Nothing <- pure (transferred sl.logicalIdx absorbed) | Just u => pure u
-    found <- lookupNatMap existing sl.logicalIdx
+    found <- lookupST existing sl.logicalIdx
     v <- case found of
       Just u => pure u
       Nothing => do
@@ -474,11 +473,11 @@ computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
         case cur of
           Just RawCell => pure ()
           Just (ReusedCell cs) =>
-            unlessST !(containsNatMap cs cid)
-              (insertNatMap cs cid () >> writeSTRef anyMarkedRef True)
+            unlessST !(containsST cs cid)
+              (insertST cs cid () >> writeSTRef anyMarkedRef True)
           Nothing => do
             cs <- newSTNatMap (the Nat 4)
-            insertNatMap cs cid ()
+            insertST cs cid ()
             writeSTArray unsized sl {ok} (Just (ReusedCell cs))
             writeSTRef anyMarkedRef True)
   forEachST m.fns (\fg =>

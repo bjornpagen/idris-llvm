@@ -159,7 +159,7 @@ valuesNatMap (Slots t) = do rev <- foldST (\acc, _, v => v :: acc) [] t; pure (r
 export fromListNatMap : Extent end k => end -> List (k, a) -> ST s (STMap k s a)
 fromListNatMap initCap kvs = do
   m <- newSTNatMap initCap
-  forEachST kvs (\(k, v) => insertNatMap m k v)
+  forEachST kvs (\(k, v) => insertST m k v)
   pure m
 
 public export

@@ -675,13 +675,13 @@ atomConstant ctx u si cl = do
       inner <- case mInner of
                  Just t  => pure t
                  Nothing => do t <- newSTNatMap (the Nat 4); ignore (putSumEntryChecked mod.atomPool sumId t); pure t
-      mGv <- lookupNatMap inner ctorId
+      mGv <- lookupST inner ctorId
       case mGv of
         Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
         Nothing => do
           let gv = "__idris_atom_s" ++ show sumId ++ "_c" ++ show ctorId
           addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant " ++ staticHeaderConst ctorId ++ ", align 8")
-          insertNatMap inner ctorId gv
+          insertST inner ctorId gv
           pure (mkConst lPtr (llvmGlobalRef gv))
 
 public export

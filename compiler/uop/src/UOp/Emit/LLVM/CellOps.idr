@@ -175,7 +175,7 @@ emitHole fc nd kind srcs = let ctx = fc.emit in case kind of
       pure slot
   HoleField fIdx => case (nd.src, srcs) of
     (sId :: _, s0 :: _) => do
-      Just src <- lookupNatMap fc.nodeMap sId | Nothing => failEmitVal ctx (ErrMissingNode sId)
+      Just src <- lookupST fc.nodeMap sId | Nothing => failEmitVal ctx (ErrMissingNode sId)
       let Just slot = holeSlot ctx.mod.layouts src fIdx | Nothing => bad
       gep8 ctx s0 slot.byteOffset
     _ => bad
@@ -272,7 +272,7 @@ emitCaf fc nd input = do
   let True = mdl.shardRole /= ShardMultiLeaf && hwBackend mdl.opts.target.hw == BackendCpu
     | False => failEmitVal ctx (ErrPhaseViolation PhPostFrames nd.op nd.nodeId)
   let [u] = nd.src | _ => invalid
-  seed <- lookupNatMap fc.nodeMap u
+  seed <- lookupST fc.nodeMap u
   let Just (sid, cid) = cafIdentity (const seed) nd
     | Nothing => invalid
   let ty = TSum sid

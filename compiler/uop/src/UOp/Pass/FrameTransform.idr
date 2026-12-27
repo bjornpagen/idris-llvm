@@ -425,7 +425,7 @@ terminalGrant grant = (grant.terminal, grant.roots)
 export
 copyGrantST : {0 table : LayoutTable} -> STMap UOpId s UOpId -> FrameGrant table -> ST s (Either OwnershipError (FrameGrant table))
 copyGrantST names grant = do
-  let copied = orMissing (`ErrUnverifiedCredit` CFMissingSuspensionSource) (lookupNatMap names)
+  let copied = orMissing (`ErrUnverifiedCredit` CFMissingSuspensionSource) (lookupST names)
   Right term <- copied grant.terminal | Left err => pure (Left err)
   Right roots <- mapCheckedST copied grant.roots | Left err => pure (Left err)
   let Just (cont, stores) = grant.suspended
@@ -443,7 +443,7 @@ record ReturnPoint where
 export
 activationST : {0 table : LayoutTable} -> STNatMap s ReturnPoint -> FnId -> FrameGrant table -> ST s (Either OwnershipError (Activation table))
 activationST returns caller (HeldAt site actuals (Just (cr, stores))) = do
-  Just point <- lookupNatMap returns cr.tag | Nothing => pure (Left (ErrUnverifiedCredit site CFInvalidFrameRoute))
+  Just point <- lookupST returns cr.tag | Nothing => pure (Left (ErrUnverifiedCredit site CFInvalidFrameRoute))
   pure (Right (Activated caller site cr.original cr.callId cr.tag cr.frame (savedExtent cr.rights)
               point.dispatcher point.region point.action stores point.reads
               actuals cr.destinations))
@@ -512,7 +512,7 @@ rebindLoansST names row = mapCheckedST bind (mapMaybe (\f => case f.role of Via 
   where
     bind : (UOpId, UOpId, List UOpId) -> ST s (Either VerifyError (UOpId, (UOpId, List UOpId)))
     bind (v, x, xs) = do
-      let known = orMissing ErrMissingNode (lookupNatMap names)
+      let known = orMissing ErrMissingNode (lookupST names)
       Right v' <- known v | Left e => pure (Left e)
       Right x' <- known x | Left e => pure (Left e)
       map (map (\xs' => (v', (x', xs')))) (mapCheckedST known xs)
@@ -609,7 +609,7 @@ bindCapturesST sccId next supply layouts g ledger reads callerArena call preBS t
   let param : UOpId -> Ty -> OwnershipMode -> ST s BlockArg
       param u t mode = do
         arg <- freshArgST contArena t mode
-        insertNatMap nodeRemap u arg.argId
+        insertST nodeRemap u arg.argId
         pure arg
   captured <- mapListST (\slot => param slot.source slot.ty (slotMode slot.role)) frame.saved
   result <- param site call.ty Owned
@@ -619,7 +619,7 @@ bindCapturesST sccId next supply layouts g ledger reads callerArena call preBS t
   Right _ <- mapCheckedST (\(u, t) => do
     Just cNew <- emitEmptyST layouts contArena t
       | Nothing => pure (Left (FrameTooWide original))
-    insertNatMap nodeRemap u cNew
+    insertST nodeRemap u cNew
     pure (Right ())) unitCaps | Left err => pure (Left err)
 
   tail <- filterListST (\nd => do

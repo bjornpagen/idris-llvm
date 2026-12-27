@@ -111,7 +111,7 @@ usesOf formals uses callers f = do
   -- Protected positions keep an irreducible use. A forwarding caller
   -- cannot lose its actual while the receiving formal still exists.
   _ <- foldListST (\k, a => do
-    insertNatMap ids a.argId k
+    insertST ids a.argId k
     unlessST (omissible a) (modifyIdTable uses k S)
     pure (S k)) root.first root.args
   forEachST f.nodes $ \n => do
@@ -120,7 +120,7 @@ usesOf formals uses callers f = do
           target <- factAt formals ct.callee
           if length n.src == target.arity then Just target.first else Nothing
     _ <- foldListST (\pos, u => do
-      Just k <- lookupNatMap ids u | Nothing => pure (map S pos)
+      Just k <- lookupST ids u | Nothing => pure (map S pos)
       modifyIdTable uses k S
       whenJustST pos (\j => consNatMap callers j k)
       pure (map S pos)) dst n.src
@@ -184,15 +184,15 @@ prepareDefuncCallsST input = do
 returnsValueST : STFnArena s -> STMap RegionId s Bool -> List RegionNode -> Instruction -> ST s Bool
 returnsValueST arena seen rs InstReturn = pure True
 returnsValueST arena seen (_ :: rs) (InstJump j) = do
-  Nothing <- lookupNatMap seen j | Just result => pure result
-  insertNatMap seen j False
+  Nothing <- lookupST seen j | Just result => pure result
+  insertST seen j False
   Just join <- lookupRegionST arena j | Nothing => pure False
   let (RgnJoin, [MkBlockArg p _ Owned], [], []) =
         (join.kind, join.args, join.decls, join.stmts) | _ => pure False
   Just exit <- lookupNodeST arena join.term | Nothing => pure False
   let True = exit.src == [p] | False => pure False
   result <- returnsValueST arena seen rs exit.instr
-  insertNatMap seen j result
+  insertST seen j result
   pure result
 returnsValueST _ _ _ _ = pure False
 

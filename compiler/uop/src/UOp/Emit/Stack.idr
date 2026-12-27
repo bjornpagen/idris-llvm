@@ -467,7 +467,7 @@ callsST tp order g fns tailCC f = do
               d <- definitionTableST f
               writeSTRef defs (Just d)
               pure d
-          Just arg <- lookupNatMap table x | Nothing => writeSTRef g.failed (Just (lost (ErrMissingNode x)))
+          Just arg <- lookupST table x | Nothing => writeSTRef g.failed (Just (lost (ErrMissingNode x)))
           case (nd.instr, defTy arg) of
             -- Fused unpack bypasses the helper, but its children fit the
             -- same entry bound (fusedDropBound).

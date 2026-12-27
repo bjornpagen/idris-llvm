@@ -76,8 +76,8 @@ resultAtST defs u = do
 -- owners flowing into it. Follow views and actual-to-slot edges at
 -- once. One unstable arrival changes the slot on *every* predecessor,
 -- even when further repeats only permute the slots.
-secureLoansST : FnIndexST s -> FnGraph -> ST s ()
-secureLoansST idx fg = whenST (any hasLoan fg.regions) $ do
+secureLoansST : LayoutTable -> FnIndexST s -> FnGraph -> ST s ()
+secureLoansST layouts idx fg = whenST (any hasLoan fg.regions) $ do
   uses <- newSTNatMap idx.nodeCap
   ownSeeds <- newSTVec 16
   let own : UOpId -> ST s ()
@@ -104,7 +104,7 @@ secureLoansST idx fg = whenST (any hasLoan fg.regions) $ do
   where
     hasLoan : RegionNode -> Bool
     hasLoan r = isLabelKind r.kind &&
-                any (\a => a.argMode == Borrow && isManagedTy a.argTy) r.args
+                any (\a => a.argMode == Borrow && isTrackedLayoutTy a.argTy layouts) r.args
 
     promote : VisitedView UOpId s -> RegionId -> BlockArg -> ST s BlockArg
     promote moving r a = do
@@ -153,7 +153,7 @@ buildFnIndexST layouts fg = do
     unlessST (isIsolatedKind rn.kind) $
       whenJustST rn.parent (\p => modifyST sCh p (\cur => Just (rn.rgnId :: fromMaybe [] cur))))
   let index = MkFnIndexST defs rTbl byRgn sCh trkNI ok0 vc0 pr0 nCap rCap rCnt
-  secureLoansST index fg
+  secureLoansST layouts index fg
   pure index
 
 homeOfST : FnIndexST s -> UOpId -> ST s (Maybe RegionId)

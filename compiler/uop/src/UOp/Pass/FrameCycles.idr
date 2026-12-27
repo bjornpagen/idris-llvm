@@ -245,7 +245,7 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
   scopes <- fromListNatMap (regionCapacity cfg) [(root.rgnId, rArm)]
   Right code <- mapCheckedST (relocateNodeST names scopes) body | Left err => pure (Left err)
   forEachST code (putNodeST dfgArena)
-  map (map Just) (orMissing ErrMissingNode (lookupNatMap names) root.term)
+  map (map Just) (orMissing ErrMissingNode (lookupST names) root.term)
 
 -- 3. Return dispatcher `__idr_ret_s<sccId>_r<rtIdx>(vVal : Owned retTy) -> Unit`
 
@@ -291,7 +291,7 @@ buildRetDispatcherST tbl group fns arms evidence = do
         pure (t, Continue cr.resume)
     putRegionST dfgArena (MkRegionNode rArm (Just rootId) RgnSwitchArm [] [] (loaded ++ [pop]) exit)
     modifySTRef restored (resumeAt exit pins)
-    insertNatMap arms cr.tag (Arm group.dispatcher rArm action loaded)
+    insertST arms cr.tag (Arm group.dispatcher rArm action loaded)
     pure (Right (cast cr.tag, rArm))) conts | Left err => pure (Left err)
 
   rDef <- allotST dfgArena.nextRgn
@@ -412,7 +412,7 @@ splitOrderST members arena fnRet regions = do
     case (loop, cyclicCalls) of
       (True, n :: _) => pure (Left (ErrPhaseViolation PhPostFrames n.op n.nodeId))
       _ => do
-        insertNatMap calls r.rgnId (map (.nodeId) cyclicCalls)
+        insertST calls r.rgnId (map (.nodeId) cyclicCalls)
         whenST (null needs) (modifySTRef readySeeds (r.rgnId ::))
         pure (Right ())) regions | Left err => pure (Left err)
   order <- newSTRef []
@@ -428,7 +428,7 @@ splitOrderST members arena fnRet regions = do
     toListSTVec nexts) | Left bad => pure (Left (ErrMissingRegion bad))
   Right _ <- visitST (\r => map (\seen => if seen then Right () else Left (ErrCyclicRegionTree r.rgnId))
                                 (memberVisited readyView r.rgnId)) regions | Left err => pure (Left err)
-  map (map concat) (mapCheckedST (orMissing ErrMissingRegion (lookupNatMap calls)) (reverse !(readSTRef order)))
+  map (map concat) (mapCheckedST (orMissing ErrMissingRegion (lookupST calls)) (reverse !(readSTRef order)))
 
 -- A tail in a value body still returns to this activation. Function
 -- tails already target internal workers, so neither form of direct call
@@ -533,7 +533,7 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
     | Left err => broken err
   Right suffix <- relocateRegionST names scopes ({ args := [], parent := Nothing } after)
     | Left err => broken err
-  moved <- filterListST (containsNatMap names . fst . terminalGrant) grants
+  moved <- filterListST (containsST names . fst . terminalGrant) grants
   Right copied <- mapCheckedST (copyGrantST names) moved | Left err => pure (Left (UnpaidFrame source.fnName err))
   forEachST code (putNodeST dest)
   let offset = length stmts
@@ -568,7 +568,7 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
     True <- memberVisited localDefs n.nodeId | False => pure ()
     unlessST !(testBitST inside n.home) (deleteNodeST arena n.nodeId))
   updated <- freezeFnArenaST arena
-  kept <- filterListST (containsNatMap arena.nodeMap . fst . terminalGrant) grants
+  kept <- filterListST (containsST arena.nodeMap . fst . terminalGrant) grants
   let Right cont = finish members (Built resumed copied aliases) | Left e => pure (Left e)
   Right tail <- splitAllST scc (S tag) next layouts members source credit reads arena (Built updated (saved :: kept) via) us
     | Left e => pure (Left e)

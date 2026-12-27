@@ -795,7 +795,7 @@ domainRiseStep (AtCtor i)   (Just (AtCtor j)) next eq with (i == j)
 request : Pressure s -> Domain -> Nat -> Nat -> ST s ()
 request asks want consumer k =
   ifST (k < asks.domainLimit)
-    (do cur <- map (map fst) (lookupNatMap asks.scope k)
+    (do cur <- map (map fst) (lookupST asks.scope k)
         tryStep cur)
     (writeSTRef asks.overflow True)
   where
@@ -807,7 +807,7 @@ request asks want consumer k =
             gain = minus (domainHeight (Just d)) (domainHeight cur)
         rem <- readSTRef asks.budget
         ifST (gain <= rem)
-          (writeSTRef asks.budget (minus rem gain) >> insertNatMap asks.scope k (d,consumer) >> ignore (pushWorklist asks.jobs k))
+          (writeSTRef asks.budget (minus rem gain) >> insertST asks.scope k (d,consumer) >> ignore (pushWorklist asks.jobs k))
           (writeSTRef asks.overflow True)
 
 public export
@@ -1055,7 +1055,7 @@ under blocks fuel home r = ifST (home == r) (pure Anywhere) (trace Data.SortedMa
     trace _ [] _ _ = pure Anywhere
     trace seen (_ :: rest) use path =
       if isJust (Data.SortedMap.lookup use seen) then pure Anywhere else do
-        Just block <- lookupNatMap blocks use | Nothing => pure Anywhere
+        Just block <- lookupST blocks use | Nothing => pure Anywhere
         Just p <- pure (previous block) | Nothing => pure Anywhere
         let longer = if block.kind == RgnSwitchArm then Choice p use path else path
         ifST (home == p) (pure longer) (trace (Data.SortedMap.insert use () seen) rest p longer)
@@ -1185,7 +1185,7 @@ indexSupply calls names links f = do
           prior => writeSTRef links.projections (Data.SortedMap.insert key (maybe fact (cover fact) prior) old)
         recordFields t c (S i) us
       refuse : Nat -> UOpId -> Objection -> ST s ()
-      refuse dst v why = insertNatMap links.lost dst (AtValue f.fnId v why)
+      refuse dst v why = insertST links.lost dst (AtValue f.fnId v why)
       link : Nat -> Nat -> ST s ()
       link dst k = consNatMap links.upstream dst (SameValue k) >> consNatMap links.downstream k dst
       -- Escapes through fields follow every ancestor (cycle-safe via reused dirty-cleared STBitSet).
@@ -1212,14 +1212,14 @@ indexSupply calls names links f = do
       sourceOf _ ((root,_) :: _) = root
       retainedLoan : UOpId -> ST s ()
       retainedLoan u = do
-        Just (_, source) <- lookupNatMap origin u | Nothing => pure ()
+        Just (_, source) <- lookupST origin u | Nothing => pure ()
         True <- testBitST links.loans source | False => pure ()
         ignore (pushSTVec links.retains source)
       -- A transferred extra credit can persist inside a different
       -- object even after the local count returns to one.
       siteOf : RegionId -> UOpId -> ST s Exposure
       siteOf r u = do
-        Just (home, _) <- lookupNatMap origin u | Nothing => pure Anywhere
+        Just (home, _) <- lookupST origin u | Nothing => pure Anywhere
         under blocks f.regions home r
       expose : Bool -> RegionId -> UOpId -> ST s ()
       expose dup r u = do
@@ -1231,8 +1231,8 @@ indexSupply calls names links f = do
             retainedLoan p
             consNatMap nested p (leaf,pc,site)
         retainedLoan u
-        if isNil edges then modifyNatMap copies u (unionSite site)
-           else modifyNatMap exposures u (if dup then retainAt site else const (Just Escaped))
+        if isNil edges then modifyST copies u (unionSite site)
+           else modifyST exposures u (if dup then retainAt site else const (Just Escaped))
       dominates : RegionId -> RegionId -> ST s Bool
       dominates a b = elem a <$> lookupNatMapOr histories b []
       findDom : (a -> RegionId) -> RegionId -> List a -> ST s (Maybe a)
@@ -1252,7 +1252,7 @@ indexSupply calls names links f = do
         Just (_, sz) <- pure (lookupKey sid links.variants) | Nothing => supplier parent
         if sz == 1 then pure (AtCtor 0) else do
           Just v <- resultAtST defs child | Nothing => pure EveryCtor
-          Nothing <- knownCtorIdWithCountST sz Nothing (resultAtST defs) (lookupNatMap blocks) (S (length f.regions)) v.home parent
+          Nothing <- knownCtorIdWithCountST sz Nothing (resultAtST defs) (lookupST blocks) (S (length f.regions)) v.home parent
             | Just i => pure (AtCtor i)
           supplier parent
       -- Each independently retained prefix starts a new lifetime. Its
@@ -1269,12 +1269,12 @@ indexSupply calls names links f = do
           MissingField => do
             EveryCtor <- pure observed | _ => pure False
             True <- pure (fn.internal && any (\a => a.argId == parent) (fromMaybe [] f.rootArgs)) | False => pure False
-            Just (_,k) <- lookupNatMap origin parent | Nothing => pure False
+            Just (_,k) <- lookupST origin parent | Nothing => pure False
             modifySTRef links.needsTag ((k,c,dst,AtValue f.fnId v Unproven) ::)
             pure True) | False => pure False
         table <- readSTRef paths
         Just (RetainedPaths _) <- pure (Data.SortedMap.lookup (parent,c,i) table) | _ => pure False
-        Just seen <- lookupNatMap exposures v
+        Just seen <- lookupST exposures v
           | Nothing => ifST (isNil rest) (pure False) (detach dst atUse after owner rest)
         Just copy <- findDom fst atUse !(lookupNatMapOr retained v []) | Nothing => pure False
         Just (retire,_) <- findDom (fst . fst) atUse !(lookupNatMapOr released owner []) | Nothing => pure False
@@ -1284,7 +1284,7 @@ indexSupply calls names links f = do
         detach dst atUse (Just retire) v rest
       intact : RegionId -> Nat -> UOpId -> RegionId -> ST s ()
       intact r dst root home = do
-        Just threat <- lookupNatMap copies root | Nothing => pure ()
+        Just threat <- lookupST copies root | Nothing => pure ()
         use <- under blocks f.regions home r
         case overlap threat use of
           Apart _ => pure ()
@@ -1313,20 +1313,20 @@ indexSupply calls names links f = do
         path <- ifST (isNil g.direct)
                   (ifST !(dominates f.root r) (siteOf r u) (pure Anywhere))
                   (pure Anywhere)
-        insertNatMap offers u ({ direct := dst :: g.direct, directPath := path } g)
+        insertST offers u ({ direct := dst :: g.direct, directPath := path } g)
         (cyc, edges) <- ancestry u
         whenST cyc (writeSTRef links.sealedInputs False)
         let root = sourceOf u edges
         forEachST edges $ \(p,_) => do
-          insertNatMap offers p !(projected r dst p !(readUses p))
-          Just (_,src) <- lookupNatMap origin p | Nothing => pure ()
+          insertST offers p !(projected r dst p !(readUses p))
+          Just (_,src) <- lookupST origin p | Nothing => pure ()
           whenST !(testBitST links.loans src) (consNatMap links.upstream dst (BorrowedParent src))
         whenST checkChildren $ forEachST !(lookupNatMapOr nested u []) $ \(leaf,pc,threat) => do
             use <- siteOf r root
             case overlap threat use of
               Apart _ => pure ()
               Possible => modifySTRef links.childLost ((dst,leaf,pc,AtValue f.fnId u SharedChild) ::)
-        Just (home, source) <- lookupNatMap origin root | Nothing => do
+        Just (home, source) <- lookupST origin root | Nothing => do
           Just v <- resultAtST defs u | Nothing => refuse dst root Unproven
           let AtCtor c = directTag v | EveryCtor => refuse dst root Unproven
           consNatMap links.failures dst (c,AtValue f.fnId root Unproven)
@@ -1345,7 +1345,7 @@ indexSupply calls names links f = do
       incoming _ [] = pure ()
       incoming dst (u :: us) = do
         d <- supplier u
-        modifyNatMap links.inbound dst (\old => Just (maybe d (cover d) old))
+        modifyST links.inbound dst (\old => Just (maybe d (cover d) old))
         incoming (S dst) us
       transfer : RegionId -> Endpoint -> List UOpId -> ST s ()
       transfer r dest args = do
@@ -1354,12 +1354,12 @@ indexSupply calls names links f = do
   forEachST f.regions $ \r => do
     whenJustST r.parent (\p => consNatMap children p r.rgnId)
     pos <- readSTRef next
-    insertNatMap sites r.rgnId pos
+    insertST sites r.rgnId pos
     forEachST r.args $ \a => do
       k <- readSTRef next
       writeSTRef next (S k)
       let TSum t = a.argTy | _ => pure ()
-      insertNatMap origin a.argId (r.rgnId,k)
+      insertST origin a.argId (r.rgnId,k)
       whenST (r.kind == RgnFnBody && not (fn.internal)) $
         modifySTRef links.boundaries ((t,k) ::)
       whenST (a.argMode == Borrow) (setBitST links.loans k)
@@ -1371,7 +1371,7 @@ indexSupply calls names links f = do
       unlessST (supplied && a.argMode /= Borrow) $
         refuse k a.argId (if a.argMode == Borrow then BorrowedInput else UnknownInput)
   forEachST f.nodes $ \n => do
-    let add = \k => insertNatMap origin n.nodeId (n.home,k)
+    let add = \k => insertST origin n.nodeId (n.home,k)
     case (n.ty,n.instr,n.src) of
       (TSum _, InstCall callee, _) => whenJustST (factAt names callee) (add . (.result))
       (_, InstField _ _ _, [_]) => pure ()
@@ -1412,10 +1412,10 @@ indexSupply calls names links f = do
   -- parent reaches its exit first. Never inherit the jumping arm's
   -- choice in the join. Loop and value bodies have fresh histories.
   Right _ <- visitOnceCheckedST height [f.root] (\rid => do
-    Just r <- lookupNatMap blocks rid | Nothing => pure []
+    Just r <- lookupST blocks rid | Nothing => pure []
     kids <- lookupNatMapOr children rid []
     path <- maybe (pure []) (\p => lookupNatMapOr histories p []) (previous r)
-    insertNatMap histories rid (rid :: path)
+    insertST histories rid (rid :: path)
     pos <- newSTRef 0
     forEachST (r.stmts ++ [r.term]) $ \id => do
       i <- readSTRef pos
@@ -1427,23 +1427,23 @@ indexSupply calls names links f = do
         (InstReset _,u :: _) => consNatMap released u ((r.rgnId,i),ResetCell)
         _ => pure ()
       whenJustST (fieldsOf n) $ \(t,c,xs) => do
-        Just (_,k) <- lookupNatMap origin id | Nothing => pure ()
+        Just (_,k) <- lookupST origin id | Nothing => pure ()
         actuals r.rgnId (S k) xs
         forRangeST 0 (length xs) (\j => consNatMap links.fields k ((t,c,j),S k + j))
 
       case n.instr of
         InstReset _ => whenJustST (head' n.src) $ \u => do
           tag <- do
-            Just subj <- lookupNatMap defs u | Nothing => pure Nothing
+            Just subj <- lookupST defs u | Nothing => pure Nothing
             let TSum sid = defTy subj | _ => pure Nothing
             let Just (_, sz) = lookupKey sid links.variants | Nothing => pure Nothing
             knownCtorIdWithCountST sz (if sz == 1 then Just 0 else Nothing)
-              (resultAtST defs) (lookupNatMap blocks) (S (length f.regions)) n.home u
+              (resultAtST defs) (lookupST blocks) (S (length f.regions)) n.home u
           let demand = maybe EveryCtor AtCtor tag
               mark = \k => do
-                modifyNatMap links.resetTags k (\old => Just (maybe demand (cover demand) old))
+                modifyST links.resetTags k (\old => Just (maybe demand (cover demand) old))
                 setBitST links.recycled k
-          case !(lookupNatMap origin u) of
+          case !(lookupST origin u) of
             Just (home,k) => do
               mark k
               g <- readUses u
@@ -1451,16 +1451,16 @@ indexSupply calls names links f = do
               borrowed <- testBitST links.loans k
               -- Only disjoint retirements can share an obligation.
               cut <- ifST (once && not borrowed) (map Just (siteOf n.home u)) (pure Nothing)
-              insertNatMap offers u (recordReset cut k g)
+              insertST offers u (recordReset cut k g)
               intact n.home k u home
-            Nothing => whenJustST !(lookupNatMap origin n.nodeId) $ \(_,k) => do
+            Nothing => whenJustST !(lookupST origin n.nodeId) $ \(_,k) => do
               offer False n.home k u
               (cyc, edges) <- ancestry u
               whenST cyc (writeSTRef links.sealedInputs False)
-              whenJustST !(lookupNatMap origin (sourceOf u edges)) (\(_,src) => consNatMap links.downstream src k)
+              whenJustST !(lookupST origin (sourceOf u edges)) (\(_,src) => consNatMap links.downstream src k)
               mark k
         InstJump r => do
-          Just slot <- lookupNatMap sites r | Nothing => pure ()
+          Just slot <- lookupST sites r | Nothing => pure ()
           actuals n.home slot n.src
         InstCall callee => whenJustST (factAt names callee) (\dst => transfer n.home dst n.src)
         InstTailCall callee => whenJustST (factAt names callee) (\dst => do
@@ -1471,7 +1471,7 @@ indexSupply calls names links f = do
           exits <- testBitST returns n.home
           whenST exits (forEachST n.src (offer True n.home fn.result))
         _ => unlessST (isNil (aliases n)) $ do
-          Just (_,k) <- lookupNatMap origin n.nodeId | _ => pure ()
+          Just (_,k) <- lookupST origin n.nodeId | _ => pure ()
           forEachST (aliases n) (offer True n.home k)
     pure kids) | Left _ => writeSTRef links.sealedInputs False
 
@@ -1507,7 +1507,7 @@ closeLoans size links = do
     forEachST sources (\source => do
       let a = case source of SameValue i => i; BorrowedParent i => i
       whenST !(testBitST links.loans a) (ignore (pushSTVec nexts a)))
-    toListSTVec nexts) | Left bad => insertNatMap links.lost bad AtBoundary
+    toListSTVec nexts) | Left bad => insertST links.lost bad AtBoundary
   groups <- readSTRef links.uses
   forEachST groups $ \(name,v,Group direct directPath priorUses later cut) => do
     -- Compare actual switch sites only after seeing every sibling.
@@ -1521,7 +1521,7 @@ closeLoans size links = do
     let post = foldl (compete directPath) [] (reverse later)
         (early,late) = foldl classify ([],post) priorUses
     let lose : Nat -> Nat -> ST s ()
-        lose loan k = insertNatMap links.lost k (AtValue name v (Retained loan))
+        lose loan k = insertST links.lost k (AtValue name v (Retained loan))
         prior : Nat -> ST s ()
         prior loan = forEachST direct (lose loan) >> whenJustST cut (lose loan . snd)
     Just (Retains loan _) <- retaining retainsView direct
@@ -1630,7 +1630,7 @@ checkUniquenessPromises m _ =
       fact <- lookupNatMapOr links.inbound k EveryCtor
       case identify fact c of
         KnownField _ => pure ()
-        MissingField => insertNatMap lost dst why
+        MissingField => insertST lost dst why
     closeLoans size links
     startSeeds <- toListSTVec starts
     Right startsView <- visitOnceCheckedST size startSeeds (\u => lookupNatMapOr down u [])
@@ -1664,7 +1664,7 @@ checkUniquenessPromises m _ =
             pressFields demand want key rest
     drain <- drainDomainST size required $ \k => do
       (want,consumer) <- lookupNatMapOr required.scope k (EveryCtor,k)
-      whenJustST !(lookupNatMap lost k) (\why => writeSTRef fault (Just (k,why)))
+      whenJustST !(lookupST lost k) (\why => writeSTRef fault (Just (k,why)))
       forEachST !(lookupNatMapOr failures k []) $ \(c,why) =>
         unlessST (restricts want (AtCtor c)) (writeSTRef fault (Just (k,why)))
       forEachST !(lookupNatMapOr up k []) $ \source => case source of
@@ -1684,10 +1684,10 @@ checkUniquenessPromises m _ =
     roots <- readSTRef outside
     let active = mapMaybe (\(key,val) => if isJust (fst val) then Just key else Nothing) (Data.SortedMap.toList keys)
     forEachST roots $ \(t,k) =>
-      whenST (any (\(a,_,_) => a == t) active && !(containsNatMap required.scope k))
+      whenST (any (\(a,_,_) => a == t) active && !(containsST required.scope k))
         (writeSTRef fault (Just (k,AtBoundary)))
     forEachST !(readSTRef childLost) $ \(k,leaf,pc,why) => do
-      Just (want,_) <- lookupNatMap required.scope k | Nothing => pure ()
+      Just (want,_) <- lookupST required.scope k | Nothing => pure ()
       let PossibleSite = arrival want pc | ExcludedSite _ => pure ()
       whenST (maybe False (isJust . fst) (Data.SortedMap.lookup leaf keys))
         (writeSTRef fault (Just (k,why)))

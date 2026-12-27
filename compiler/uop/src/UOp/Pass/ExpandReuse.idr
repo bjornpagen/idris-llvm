@@ -201,7 +201,7 @@ cloneSubtreeArmST : Bool -> UOpId -> KnownTag -> RegionNode -> RegionId -> Clone
 cloneSubtreeArmST isHot resetId kt rn armR (Cloned midIds nodes _) descRgns tokHot pfxStmts st = do
   let curR = rn.rgnId
   rCap <- regionBoundST st; nCap <- nodeBoundST st
-  rMap <- fromListNatMap rCap [(curR, armR)]; forEachST descRgns (\r => do nr <- freshRgnIdST st; insertNatMap rMap r.rgnId nr)
+  rMap <- fromListNatMap rCap [(curR, armR)]; forEachST descRgns (\r => do nr <- freshRgnIdST st; insertST rMap r.rgnId nr)
   let skipCold : UOpNode -> Bool; skipCold n = not isHot && n.instr == InstDrop DropMaybeToken && n.src == [resetId]
       keptNodes = if isHot then nodes else filter (not . skipCold) nodes
   nMap <- fromListNatMap nCap (if isHot then [(resetId, tokHot)] else [])
@@ -436,10 +436,10 @@ record ReuseMetrics where
 public export measureReuseMetrics : FnGraph -> ReuseMetrics
 measureReuseMetrics fg = runST (\s => do
   let nCap = definitionCapacity fg; rCap = regionCapacity fg
-  nMap <- newSTNatMap {s} nCap; forEachST fg.nodes (\n => insertNatMap nMap n.nodeId n); rootsVec <- newSTVec {s} 8
+  nMap <- newSTNatMap {s} nCap; forEachST fg.nodes (\n => insertST nMap n.nodeId n); rootsVec <- newSTVec {s} 8
   forEachST fg.nodes (\n => case (n.instr, n.src) of
     (InstSwitch arms defR, [sc]) => do
-      Just candidate <- lookupNatMap nMap sc | Nothing => pure ()
+      Just candidate <- lookupST nMap sc | Nothing => pure ()
       let (_, [x], InstIsUnique) = viewNode candidate | _ => pure ()
       forEachST (switchEntries arms defR) (\(r, fact) => whenST (branchFact x fact == Unpack x)
         (do _ <- pushSTVec rootsVec r; pure ()))

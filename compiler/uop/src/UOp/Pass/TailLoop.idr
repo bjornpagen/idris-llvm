@@ -64,15 +64,15 @@ loadFnArenaST fg = do
   rOrd <- newSTVec (max 4 (length fg.regions))
   nxtN <- newSTRef nCap
   nxtR <- newSTRef rCap
-  forEachST fg.nodes (\nd => insertNatMap nMap nd.nodeId nd >> ignore (pushSTVec nOrd nd.nodeId))
-  forEachST fg.regions (\rn => insertNatMap rMap rn.rgnId rn >> ignore (pushSTVec rOrd rn.rgnId))
+  forEachST fg.nodes (\nd => insertST nMap nd.nodeId nd >> ignore (pushSTVec nOrd nd.nodeId))
+  forEachST fg.regions (\rn => insertST rMap rn.rgnId rn >> ignore (pushSTVec rOrd rn.rgnId))
   pure (MkSTFnArena fg.fnId fg.fnName fg.retTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
 
 public export
 appendCheckedNodeST : {0 r : OpRole} -> STFnArena s -> CheckedNode r -> ST s UOpId
 appendCheckedNodeST arena cn = do
   let nd = cn.node
-  insertNatMap arena.nodeMap nd.nodeId nd
+  insertST arena.nodeMap nd.nodeId nd
   ignore (pushSTVec arena.nodeOrder nd.nodeId)
   pure nd.nodeId
 
@@ -106,21 +106,21 @@ appendFreshTermST arena home srcs ins {ok} = do
 
 public export
 lookupNodeST : STFnArena s -> UOpId -> ST s (Maybe UOpNode)
-lookupNodeST arena = lookupNatMap arena.nodeMap
+lookupNodeST arena = lookupST arena.nodeMap
 
 public export
 lookupRegionST : STFnArena s -> RegionId -> ST s (Maybe RegionNode)
-lookupRegionST arena = lookupNatMap arena.rgnMap
+lookupRegionST arena = lookupST arena.rgnMap
 
 public export
 putNodeST : STFnArena s -> UOpNode -> ST s ()
 putNodeST arena nd = do
-  has <- containsNatMap arena.nodeMap nd.nodeId
-  insertNatMap arena.nodeMap nd.nodeId nd
+  has <- containsST arena.nodeMap nd.nodeId
+  insertST arena.nodeMap nd.nodeId nd
   unlessST has $ ignore (pushSTVec arena.nodeOrder nd.nodeId) >> modifySTRef arena.nextNode (`widen` nd.nodeId)
 
 unbindArgsST : STFnArena s -> RegionNode -> ST s ()
-unbindArgsST arena rn = forEachST rn.args (deleteNatMap arena.argMap . argId)
+unbindArgsST arena rn = forEachST rn.args (deleteST arena.argMap . argId)
 
 public export
 putRegionST : STFnArena s -> RegionNode -> ST s ()
@@ -128,16 +128,16 @@ putRegionST arena rn = do
   case !(lookupRegionST arena rn.rgnId) of
     Just old => unbindArgsST arena old
     Nothing => ignore (pushSTVec arena.rgnOrder rn.rgnId) >> modifySTRef arena.nextRgn (`widen` rn.rgnId)
-  insertNatMap arena.rgnMap rn.rgnId rn
-  forEachST rn.args (\a => insertNatMap arena.argMap a.argId a >> modifySTRef arena.nextNode (`widen` a.argId))
+  insertST arena.rgnMap rn.rgnId rn
+  forEachST rn.args (\a => insertST arena.argMap a.argId a >> modifySTRef arena.nextNode (`widen` a.argId))
 
 public export
 deleteNodeST : STFnArena s -> UOpId -> ST s ()
-deleteNodeST arena = deleteNatMap arena.nodeMap
+deleteNodeST arena = deleteST arena.nodeMap
 
 public export
 deleteRegionST : STFnArena s -> RegionId -> ST s ()
-deleteRegionST arena rid = whenJustST !(lookupRegionST arena rid) (unbindArgsST arena) >> deleteNatMap arena.rgnMap rid
+deleteRegionST arena rid = whenJustST !(lookupRegionST arena rid) (unbindArgsST arena) >> deleteST arena.rgnMap rid
 
 survivors : STVec s (Id space) -> STMap (Id space) s a -> ST s (List a)
 survivors order entries = go !(lenSTVec order) []

@@ -388,8 +388,8 @@ emitArrayView : FnCtx s -> UOpNode -> ST s ()
 emitArrayView fc nd = do
   let views = fc.emit.mod.scratch.views
   Just view <- pure (viewLayout nd) | Nothing => recordError fc.emit.mod (malformed nd)
-  parent <- lookupNatMap views view.base
-  insertNatMap views nd.nodeId (attachParent view parent)
+  parent <- lookupST views view.base
+  insertST views nd.nodeId (attachParent view parent)
 
 insideAxis : EmitCtx s -> LlvmVal -> LlvmVal -> ST s LlvmVal
 insideAxis ctx ix extent = do
@@ -466,7 +466,7 @@ emitArrayIndex fc nd get require = do
   let ctx = fc.emit
       lays = ctx.mod.layouts
   buf :: indices <- pure nd.src | [] => failEmitVal ctx (malformed nd)
-  view <- lookupNatMap ctx.mod.scratch.views buf
+  view <- lookupST ctx.mod.scratch.views buf
   let raw = maybe buf (.base) view
   Just arrTy <- lookupValueTy fc raw | Nothing => failEmitVal ctx (ErrMissingNode raw)
   cell <- get raw

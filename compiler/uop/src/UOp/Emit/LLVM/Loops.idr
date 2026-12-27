@@ -81,7 +81,7 @@ emitCountedLoop : FnCtx s -> UOpId -> RegionId -> LlvmVal -> List LlvmVal -> Str
                   Maybe (LlvmTy, a -> LlvmVal -> LlvmVal -> ST s ()) -> ST s a
 emitCountedLoop fc u bodyRgn ext dims tag axis lowerRgn onCond result = do
   let ctx = fc.emit
-  mrn <- lookupNatMap fc.rgnMap bodyRgn
+  mrn <- lookupST fc.rgnMap bodyRgn
   preBB   <- getInsertBlock ctx
   condBB  <- mkBB ctx (tag ++ ".cond")
   bodyBB  <- mkBB ctx (tag ++ ".body")
@@ -108,7 +108,7 @@ emitCountedLoop fc u bodyRgn ext dims tag axis lowerRgn onCond result = do
       withInlineScope fc $ do
         setInsertPoint ctx bodyBB
         bindOrdinal fc (ErrTypeMismatch u (TCRRegionArgMismatch bodyRgn)) iv (reverse rn.params) (reverse dims)
-        insertNatMap fc.rgnEntryBB bodyRgn bodyBB
+        insertST fc.rgnEntryBB bodyRgn bodyBB
         lowerRgn fc bodyRgn (RMInlineExit (latchBB, map Builtin.fst mYield))
   setInsertPoint ctx latchBB
   whenJustST mYield (\(_, consume) => consume)
@@ -158,7 +158,7 @@ emitArrayUpdate : LowerRegionFn s -> FnCtx s -> UOpNode -> RegionId -> List Llvm
 emitArrayUpdate lowerRgn fc nd updRgn srcs = do
   let ctx = fc.emit
       invalid = recordError ctx.mod (ErrTypeMismatch nd.nodeId TCRInvalidArrayUpdate)
-  Just rn <- lookupNatMap fc.rgnMap updRgn | Nothing => recordError ctx.mod (ErrMissingRegion updRgn)
+  Just rn <- lookupST fc.rgnMap updRgn | Nothing => recordError ctx.mod (ErrMissingRegion updRgn)
   let ([p0], [s0, _], [bufVal, idxVal]) = (rn.params, nd.src, srcs) | _ => invalid
   Just bufTy@(TLArray 1 elemTy) <- lookupValueTy fc s0 | _ => invalid
   let lays   = ctx.mod.layouts
@@ -174,7 +174,7 @@ emitArrayUpdate lowerRgn fc nd updRgn srcs = do
     (newPhi, newPhiVal) <- createPhi ctx eLlvm "upd.new"
     withInlineScope fc $ do
       bindVal fc p0 oldVal
-      insertNatMap fc.rgnEntryBB updRgn bodyBB
+      insertST fc.rgnEntryBB updRgn bodyBB
       lowerRgn fc updRgn (RMInlineExit (afterBB, Just newPhi))
     setInsertPoint ctx afterBB
     storeAt ctx newPhiVal ptr 0 al
