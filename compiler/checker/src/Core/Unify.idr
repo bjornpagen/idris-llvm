@@ -1501,24 +1501,17 @@ mutual
              Sides -> UnifyInfo -> FC -> Env Term vars ->
              FC -> Name -> Binder (Closure vars) -> NF vars -> NF vars -> Core UnifyResult
   unifyEta sides mode loc env bfc bn b tmx tmy
-      = do let tag = case sides of
-                          InOrder => "EtaR"
-                          Swapped => "EtaL"
+      = do let (fn, other) = oriented sides tmx tmy
+           let (tag, _) = oriented sides "EtaR" "EtaL"
            logNF "unify" 10 tag env tmx
            logNF "unify" 10 "...with" env tmy
-           let other = case sides of
-                            InOrder => tmy
-                            Swapped => tmx
            if isHoleApp other
-              then do ok <- convert !(get Ctxt) env tmx tmy
-                      if not ok
-                         then unifyNoEta (lower mode) loc env tmx tmy
-                         else pure success
+              then do if !(convert !(get Ctxt) env tmx tmy) then pure success
+                        else unifyNoEta (lower mode) loc env tmx tmy
               else do let eta = etaExpanded bfc bn b env other
                       logNF "unify" 10 "Expand" env eta
-                      case sides of
-                           InOrder => unifyNF (lower mode) loc env tmx eta
-                           Swapped => unifyNF (lower mode) loc env eta tmy
+                      let (l, r) = oriented sides fn eta
+                      unifyNF (lower mode) loc env l r
 
   unifyNF : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
             UnifyInfo -> FC -> Env Term vars -> NF vars -> NF vars -> Core UnifyResult
@@ -1584,61 +1577,43 @@ mutual
         = do defs <- get Ctxt
              x0 <- evalClosureCleared defs x
              y0 <- evalClosureCleared defs y
-             if !(convertCleared defs env x0 y0)
-                then pure success
-                else case (x0, y0) of
-                       -- Both metas: reduce under full defs so solved metas unfold
-                       -- and equal metas do not create cycles.
-                       (NApp _ (NMeta {}) _, NApp _ (NMeta {}) _) =>
-                         do xnf <- evalClosure defs x
-                            ynf <- evalClosure defs y
-                            unifyNF mode loc env xnf ynf
-                       (NApp _ (NMeta _ i _) _, _) => tryOpenHole defs i InOrder x0 y0 y
-                       (_, NApp _ (NMeta _ i _) _) => tryOpenHole defs i Swapped x0 y0 x
-                       _ => unifyFull defs x0 y0
+             if !(convertCleared defs env x0 y0) then pure success
+               else case (isHoleApp x0, isHoleApp y0) of
+                 (True, True) => do unifyNF mode loc env !(evalClosure defs x) !(evalClosure defs y)
+                 (True, False) => oneHole defs InOrder x0 y0
+                 (False, True) => oneHole defs Swapped x0 y0
+                 _ => unifyFull defs x0 y0
       where
-        -- Whether a metavariable is still an unsolved hole (so evaluating
-        -- under full `defs` keeps the `NMeta` head rather than unfolding a
-        -- non-alwaysReduce solution).
-        isOpenHole : Defs -> Int -> Core Bool
-        isOpenHole defs i
-            = case !(lookupDefExact (Resolved i) (gamma defs)) of
-                   Just (Hole {}) => pure True
-                   _ => pure False
+        tryMeta : NF vars -> NF vars -> (() -> Core UnifyResult) -> Core UnifyResult
+        tryMeta a b retry = do
+          cs <- unifyNF mode loc env a b
+          maybe (pure cs) (\_ => retry ()) cs.constraints
 
         unifyFull : Defs -> NF vars -> NF vars -> Core UnifyResult
-        tryOpenHole : Defs -> Int -> Sides -> NF vars -> NF vars -> Closure vars -> Core UnifyResult
-        tryOpenHole defs i sides x0 y0 other
-            = if !(isOpenHole defs i)
-                 then do let (fastA, fastB) = oriented sides x0 y0
-                         cs <- unifyNF mode loc env fastA fastB
-                         case constraints cs of
-                              Nothing => pure cs
-                              _ => do defs' <- get Ctxt
-                                      onf <- evalClosure defs' other
-                                      case sides of
-                                           InOrder => unifyNF mode loc env x0 onf
-                                           Swapped => unifyNF mode loc env onf y0
-                 else unifyFull defs x0 y0
+        unifyFull defs x0 y0 = do
+          a <- evalClosure defs x
+          b <- evalClosure defs y
+          let both = \() => unifyNF mode loc env a b
+          case (isHoleApp a, isHoleApp b) of
+            (True, False) => tryMeta a y0 both
+            (False, True) => tryMeta b x0 both
+            _ => both ()
 
-        -- Reuse the unreduced `x0`/`y0` directly when one reduced side is a
-        -- meta, avoiding a quote + re-normalise round-trip, and reuse the
-        -- already-evaluated `xnf`/`ynf` if that postpones.
-        unifyMetaFull : NF vars -> NF vars -> NF vars -> NF vars -> Core UnifyResult
-        unifyMetaFull fastA fastB fullX fullY
-            = do cs <- unifyNF mode loc env fastA fastB
-                 case constraints cs of
-                      Nothing => pure cs
-                      _ => unifyNF mode loc env fullX fullY
-
-        unifyFull defs x0 y0
-            = do xnf <- evalClosure defs x
-                 ynf <- evalClosure defs y
-                 case (xnf, ynf) of
-                      (NApp _ (NMeta {}) _, NApp _ (NMeta {}) _) => unifyNF mode loc env xnf ynf
-                      (NApp _ (NMeta {}) _, _) => unifyMetaFull xnf y0 xnf ynf
-                      (_, NApp _ (NMeta {}) _) => unifyMetaFull ynf x0 xnf ynf
-                      _ => unifyNF mode loc env xnf ynf
+        -- A solved hole is evidence for conversion alone. Its nested holes
+        -- stay shared, and a mismatch returns to the original closures.
+        oneHole : Defs -> Sides -> NF vars -> NF vars -> Core UnifyResult
+        oneHole defs side x0 y0 = do
+          let (a, b) = oriented side x0 y0
+          let (cl, other) = oriented side x y
+          case !(holeView defs env cl a) of
+            OpenHole => tryMeta a b $ \() => do
+              v <- evalClosure !(get Ctxt) other
+              let (l, r) = oriented side a v
+              unifyNF mode loc env l r
+            HoleSolution v => do
+              let (l, r) = oriented side v b
+              if !(convertCleared defs env l r) then pure success else unifyFull defs x0 y0
+            WithheldHole => unifyFull defs x0 y0
 
 -- An unknown made invertible unifies differently, so the searches whose
 -- retry unifies with it are retried (`madeInvertible`). One already

@@ -423,6 +423,29 @@ evalClosureCleared : {auto c : Ref Ctxt Defs} ->
                      {0 free : Scope} -> Defs -> Closure free -> Core (NF free)
 evalClosureCleared = evalClosureWith ReturnsReducing
 
+||| An open hole still needs unification. A solved one can expose its
+||| head for comparison without making its solution globally transparent.
+public export
+data HoleView : Scoped where
+  OpenHole, WithheldHole : HoleView free
+  HoleSolution : NF free -> HoleView free
+
+export
+holeView : {auto c : Ref Ctxt Defs} -> {0 free : Scope} ->
+           Defs -> Env Term free -> Closure free -> NF free -> Core (HoleView free)
+holeView defs env cl (NApp fc (NMeta n i args) stk) = do
+  Just d <- lookupCtxtExactById i defs.gamma | Nothing => pure WithheldHole
+  case d.definition of
+    Hole {} => pure OpenHole
+    PMDef (MkPMDefInfo (SolvedHole _) _) _ _ => do
+      let ev = askedEvaluation defaultOpts (closureAsked cl)
+      let True = unfolds defs ev d | False => pure WithheldHole
+      let Walks _ vs body = defDecision ev (AnUnknown i) d | _ => pure WithheldHole
+      let s = UnknownStays fc n i args stk
+      HoleSolution <$> evalBody defs ev ReturnsReducing env s vs body (runsOn s stk)
+    _ => pure WithheldHole
+holeView _ _ _ _ = pure WithheldHole
+
 ||| A binder's scope applied to the argument the binder binds
 ||| (`ScopeClosure`), in the live context: what every reader of a binder's
 ||| value does with its scope.
