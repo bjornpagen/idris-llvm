@@ -373,7 +373,7 @@ StaticPromoteStepLaw =
         = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
     , dropVal VDUnshare (TSum sid ** VCell (At h.next)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
         = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
-    , resetCell (VCell (At h.next)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+    , resetCell (the (Value (TSum sid)) (VCell (At h.next))) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
         = Right (Nothing, snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
     , isUniqueVal (TSum sid ** VCell (At h.next)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
         = Right False
@@ -409,7 +409,7 @@ StaticPromoteStepLaw =
       = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
   , dropVal VDUnshare (TSum sid ** VCell (At nx)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
       = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
-  , resetCell (VCell (At nx)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+  , resetCell (the (Value (TSum sid)) (VCell (At nx))) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
       = Right (Nothing, snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
   , isUniqueVal (TSum sid ** VCell (At nx)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
       = Right False
