@@ -210,7 +210,7 @@ mutual
                 bindL (finishSubRegionM (CrashAt CrashPremiseFalse loc, enterArm b2)) $ \(defR, b3) =>
                   ok (BranchOn tagU arms defR, b3)
         update LSt { fnMap $= StringMap.delete building }
-        pure (result >>= finishRootE)
+        pure result
 
   ||| The one walk that brings a value to the layout of another type (`Fin 6 -> Fin 1`,
   ||| `(Nat -> Fin 6) -> (Nat -> Fin 1)`, `Maybe (Fin 6) -> Maybe (Fin 1)`). Every number

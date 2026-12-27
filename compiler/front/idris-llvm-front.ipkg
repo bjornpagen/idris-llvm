@@ -13,15 +13,9 @@ main = Front.Main
 executable = idris-llvm
 
 modules
-  = Front.Diag
-  , Front.Holes
-  , Front.Lower.Premise
-  , Front.Builder
-  , Front.Prims.Types
+  = Front.Holes
   , Front.Prims.Arith
   , Front.Prims.Hooks
-  , Front.Lower.Unify
-  , Front.Lower.Env
   , Front.Lower.State
   , Front.Lower.RelParam
   , Front.Lower.Types

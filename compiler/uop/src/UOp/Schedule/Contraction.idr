@@ -155,7 +155,7 @@ data KernelError
   | MissingRange UOpId | BadRange UOpId | RangeBinding UOpId
   | CpuLegality LegalErr | CpuRequestMismatch
   | CpuSlot Nat | CpuRows | CpuRhs | CpuOperand Ty MmaInputRounding
-  | CpuOutput Ty | CpuAccumulator Ty | CpuSymbol
+  | CpuOutput Ty | CpuAccumulator Ty
 
 public export
 Show KernelError where
@@ -177,7 +177,6 @@ Show KernelError where
   show (CpuOperand t r) = "unsupported CPU input " ++ show t ++ " with " ++ show r
   show (CpuOutput t) = "unsupported CPU result type " ++ show t
   show (CpuAccumulator t) = "CPU register tiles require F32 accumulation, got " ++ show t
-  show CpuSymbol = "CPU kernel name is empty or contains a control character"
 
 boundValue : (Nat -> Either StorageFault (Maybe Integer)) -> AffineBound -> Either StorageFault (Maybe Integer)
 boundValue _ (BoundNat n) = Right (Just (cast n))

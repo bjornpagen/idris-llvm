@@ -5,10 +5,12 @@
 ||| runtime entry trampoline, and consuming ordered emission.
 module UOp.Emit.LLVM.Module
 
+import Data.DPair
 import Data.List.Elem
 import Data.Maybe
 import Data.String
 import Linear.ST
+import System.File
 import UOp.Arena
 import UOp.TargetProofs
 import UOp.Pass.Pipeline
@@ -28,6 +30,7 @@ import UOp.Pass.Layout
 import UOp.Emit.Stack
 import UOp.Typed
 import UOp.Types
+import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -108,17 +111,36 @@ render kind opts image work idx shard assigned = do
   Nothing <- emissionError ctx | Just err => pure (Left (BrokenGraph err))
   Right <$> drainModule ctx bodies entry
 
--- Keep the traversal linear. Membership is carried at quantity zero.
 export
-consumeLlvmShards : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
-                    Distribution opts image -> (CguShard -> List String -> Build ()) -> Build ()
-consumeLlvmShards kind opts image work sink =
-  go (buildPlanIndex opts image work) (codeUnits (partitionPlan work)) (\p => p)
+unitPath : String -> CguShard -> String -> String
+unitPath dir sh suffix = dir ++ "/module.cgu" ++ show sh.shardIdx ++ suffix
+
+-- Lexically seal the evidence of a complete write. Neither a consumer nor
+-- a namespace descendant can replace a shard or acknowledge a skipped write.
+export
+stageLlvm : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+            (work : Distribution opts image) -> (dir : String) -> Exists (\done : Type => Build (Proven done))
+stageLlvm kind opts image work dir =
+  Evidence (Written work dir (codeUnits (partitionPlan work)))
+           (go (buildPlanIndex opts image work) (codeUnits (partitionPlan work)) (\p => p) id)
   where
+    data Written : Distribution opts image -> String -> List CguShard -> Type where [noHints]
+      Done : Written work dir []
+      Flushed : Written work dir tail -> Written work dir (sh :: tail)
+
+    putIr : File -> List String -> IO (Either FileError ())
+    putIr _ [] = pure (Right ())
+    putIr file (chunk :: rest) = do
+      Right () <- fPutStr file chunk | Left err => pure (Left err)
+      putIr file rest
+
     go : PlanIndex work -> (rest : List CguShard) ->
-         (0 assigned : {0 sh : CguShard} -> Elem sh rest -> Elem sh (codeUnits (partitionPlan work))) -> Build ()
-    go _ [] _ = pure ()
-    go idx (sh :: rest) assigned = do
+         (0 assigned : {0 sh : CguShard} -> Elem sh rest -> Elem sh (codeUnits (partitionPlan work))) ->
+         (0 close : Written work dir rest -> Written work dir (codeUnits (partitionPlan work))) ->
+         Build (Proven (Written work dir (codeUnits (partitionPlan work))))
+    go _ [] _ close = pure (Because (close Done))
+    go idx (sh :: rest) assigned close = do
       ir <- liftEither (runST (\s => render {s} kind opts image work idx sh (assigned Here)))
-      sink sh ir
-      go idx rest (\p => assigned (There p))
+      let path = unitPath dir sh ".ll"
+      onFile (WriteScratch path) (withFile path WriteTruncate pure (\file => putIr file ir))
+      go idx rest (\p => assigned (There p)) (\rest => close (Flushed rest))

@@ -19,7 +19,7 @@ import Core.TT.Term
 import Data.Buffer
 import Data.DPair
 import Data.List
-import Data.List.Quantifiers
+import Decidable.Equality
 import Data.List1
 import Data.Maybe
 import Data.SortedMap
@@ -228,18 +228,18 @@ mutual
                         coreLift (ignore $ fPutStrLn stderr ("[trace] while lowering " ++ info.mangledName ++
                           " parameters=" ++ show pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
                       rejectSpec key err
-                    Right term@(_, builder) => do
+                    Right term => do
                       case finishRootE term of
                         Left err => rejectSpec key err
                         Right fg  => do
                           st3 <- get LSt
                           let keep = st3.actionFlows
                               add = \step => SortedMap.insert info.fnId step keep
-                          flows <- case inspectAction keep st3.closTable fg of
+                          flows <- case inspectAction keep st3.closTable (bodyGraph fg) of
                                      Nothing => pure keep
                                      Just RunThen => pure (if !(sequenceInputs gdef.type ps) then add RunThen else keep)
                                      Just step => pure (add step)
-                          update LSt (installBody builder fg .
+                          update LSt (installBody fg .
                             { instances $= putSpec key (SpecResolved info), actionFlows := flows })
                           ok info
           ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
@@ -262,7 +262,7 @@ mutual
     bindL (buildArms polyUid rtUids mems b1) $ \(arms, b2) =>
       bindL (finishSubRegionM (CrashAt CrashPremiseFalse (fcToLoc site.paFc), enterArm b2)) $ \(defArm, b3) =>
       bindL (finishRootM (BranchOn tagUid arms defArm, b3)) $ \fg => do
-        update LSt (installBody b3 fg)
+        update LSt (installBody fg)
         ok ()
     where
       buildArms : UOpId -> List UOpId -> List PolyMember -> FnBuilder ->
@@ -290,7 +290,7 @@ mutual
     st <- get LSt
     let pending = filter (\(k, s) =>
           let cnt = length (fromMaybe [] (lookup (cast s.paPolySid) st.polyMems))
-          in s.paDoneCnt /= cnt || isNothing (lookup s.function.fnId st.fnGraphs)) (SortedMap.toList st.polySites)
+          in s.paDoneCnt /= cnt || isNothing (lookup s.function.fnId st.bodies)) (SortedMap.toList st.polySites)
     case pending of
       [] => ok ()
       ((k, s) :: _) =>
@@ -299,7 +299,7 @@ mutual
 
 -- The audit admits only a main of type IO t, so this call runs the action.
 -- Its result is dropped, even if it is another action.
-buildEntryWrapper : FC -> FnInfo -> LowerM FnGraph
+buildEntryWrapper : FC -> FnInfo -> LowerM BuiltBody
 buildEntryWrapper fc mainInfo = do
   self <- newFn "" [] TUnit
   let (_, b0) = initFnBuilder ({ mangledName := "idris_main" } self)
@@ -444,13 +444,6 @@ checkMutableCycles entry fc sumInfos fns = do
               ("reference cycle through mutable cell involving " ++ joinBy " -> " (map describe path))
               "break the mutable reference cycle so counted memory can reclaim all cells")
 
--- The fallback namespace Main can also belong to a dependency.
-findMain : CheckedWorld -> List Name -> Core (Maybe (Name, GlobalDef))
-findMain _ [] = pure Nothing
-findMain w (cand :: rest) = do
-  Just (gd ** owner) <- resolveDeclaration w cand | Nothing => findMain w rest
-  if producerModule owner == worldRoot w then pure (Just (cand, gd)) else findMain w rest
-
 -- A definition may bind fewer arguments on its left side than its
 -- signature declares. Apply the remaining argument groups inside the
 -- wrapper so no closure ever crosses the wire.
@@ -460,7 +453,7 @@ resultGroups fc (TClosure cid) =
   bindL (resultGroups fc h.retTy) $ \(rest, ret) => ok (h :: rest, ret)
 resultGroups _ ty = ok ([], ty)
 
-finishExport : FC -> List ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM FnGraph
+finishExport : FC -> List ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM BuiltBody
 finishExport _ [] value [] b = finishRootM (YieldValue value, b)
 finishExport _ [] _ _ b = failE (ErrInternal (builderFnName b) Misfit)
 finishExport fc (h :: rest) value args b =
@@ -468,7 +461,7 @@ finishExport fc (h :: rest) value args b =
   bindL (emitApplyHandleM fc h value xs b) $ \(next, b1) =>
   finishExport fc rest next more b1
 
-exportWrapper : FC -> Nat -> FnInfo -> LowerM FnGraph
+exportWrapper : FC -> Nat -> FnInfo -> LowerM BuiltBody
 exportWrapper fc i info =
   bindL (resultGroups fc info.retTy) $ \(groups, ret) => do
     self <- newFn "" (map (\(t, _) => (t, Owned)) (info.paramTys ++ concatMap (.argParams) groups)) ret
@@ -477,7 +470,7 @@ exportWrapper fc i info =
     bindL (pure (emitCall (fcToLoc fc) info direct b0)) $ \(value, b1) =>
       finishExport fc groups value trailing b1
 
-exportWrappers : FC -> Nat -> List FnInfo -> LowerM (List FnGraph)
+exportWrappers : FC -> Nat -> List FnInfo -> LowerM (List BuiltBody)
 exportWrappers _ _ [] = ok []
 exportWrappers fc i (info :: infos) =
   bindL (exportWrapper fc i info) $ \first => map (map (first ::)) (exportWrappers fc (S i) infos)
@@ -486,16 +479,6 @@ otherExports : Ref RW RewriteSession -> FC -> List Name -> LowerM (List FnInfo)
 otherExports _ _ [] = ok []
 otherExports rw fc (name :: names) =
   bindL (ensureFnMode rw False fc name Nothing LNil []) $ \callee => map (map (callee ::)) (otherExports rw fc names)
-
--- The same relocation that numbered calls assigns each elision its home.
-placements : (place : FnId -> Either WireError FnId) -> List CarrierOutcome ->
-             Either WireError (Subset (List Discharge) (All (PlacedAt place)))
-placements _ [] = Right (Element [] [])
-placements place (u :: us) with (place (fst (carrierSite u))) proof located
-  _ | Left err = Left err
-  _ | Right home = do
-    Element rest sites <- placements place us
-    Right (Element (Forwarded (carrierSite u) home (carrierBytes u) :: rest) (located :: sites))
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -507,15 +490,16 @@ lowerModule inputs entry world path = do
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrInternal (show mainMod) (NoSpace 8))
-  foundMain <- case entry of
-    Library api => findMain world [fst (head (roots api))]
-    Program => do
-      mainIdent <- intern "main"
-      findMain world [NS (miAsNamespace mainMod) (UN (Basic mainIdent)), NS mainNS (UN (Basic mainIdent))]
+  mainName <- case entry of
+    Library api => pure (fst (head (roots api)))
+    Program => pure (NS (miAsNamespace mainMod) (UN (Basic !(intern "main"))))
+  foundMain <- resolveDeclaration world mainName
   case foundMain of
     Nothing => failE (refuse RefUnsupported EmptyFC ("no entry point `main` found in module " ++ show mainMod)
                         "define `main : IO ()` in the main module")
-    Just (mainName, mainDef) => do
+    Just (mainDef ** owner) => do
+      Yes localRoot <- pure (decEq (producerModule owner == mainMod) True)
+        | No _ => failE (refuse RefUnsupported mainDef.location "entry belongs to a dependency" "define it in the root module")
       Right () <- auditSource mainMod mainDef | Left err => failE err
       Right execIO <- (case entry of
         Library {} => pure (Right False)
@@ -540,17 +524,22 @@ lowerModule inputs entry world path = do
         bindL (wrapFirst mainDef.location mainInfo) $ \first => bindL (exportWrappers mainDef.location 1 others) $ \rest => do
           stFin <- get LSt
           Just signatures <- pure (closureSignatures stFin.closTable)
-            | Nothing => failE (ErrInternal first.fnName Misfit)
+            | Nothing => failE (ErrInternal (bodyGraph first).fnName Misfit)
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              allFns  = attribute (concat (values stFin.premiseSites)) (values stFin.fnGraphs ++ first :: rest)
+              bodies = values stFin.bodies ++ first :: rest
+              allFns = assembled bodies
               image = case entry of Program => ProgramImage; Library api => LibraryImage (renderContract Release api)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => pure (finishSource image stFin (MkUIRModule first.fnId stFin.nextFn allSums signatures allFns))
+            Right () => pure (finishSource owner localRoot image bodies
+                                (MkUIRModule (bodyGraph first).fnId stFin.nextFn allSums signatures allFns) Refl)
   where
-    finishSource : ImageKind -> LowerState -> UIRModule -> Either FrontErr (Translation inputs world)
-    finishSource image st raw with (numbered raw) proof numbering
+    finishSource : {0 gd : GlobalDef} -> (0 owner : Declaration world gd) ->
+                   (0 localRoot : (producerModule owner == worldRoot world) = True) ->
+                   ImageKind -> (bodies : List BuiltBody) -> (raw : UIRModule) ->
+                   (0 exact : raw.fns = assembled bodies) -> Either FrontErr (Translation inputs world)
+    finishSource owner localRoot image bodies raw exact with (numbered raw) proof numbering
       _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
       _ | Right (m, place) with (checkLinked PhPreDefunc inputs.leaves m)
         _ | Left err = Left (ErrInternal path (Unadmitted (ErrAdmitVerify err)))
@@ -558,7 +547,8 @@ lowerModule inputs entry world path = do
           _ | Left err = Left (ErrInternal path (Unadmitted err))
           _ | Right () with (imageEntry image m.entry id (find (\f => f.fnId == m.entry) m.fns)) proof opened
             _ | Left err = Left (ErrInternal path (Unadmitted err))
-            _ | Right root = do
-              Element uses sites <- mapFst (ErrInternal path . Misbuilt . show) (placements place (concat (values st.useSites)))
-              Right (Element (Translated (execution inputs) image path (MkVerifiedModule m linked) (Interpreted (producerKeys world) uses)
-                           (Issued world Refl raw place numbering labels root opened sites)) (Refl, Refl))
+            _ | Right root with (placements place bodies) proof sites
+              _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
+              _ | Right uses = Right (Element (Translated {world} (execution inputs) image path (MkVerifiedModule m linked)
+                    (Interpreted (producerKeys world) uses)
+                    (Issued owner localRoot Refl bodies raw exact place numbering labels root opened sites)) (Refl, Refl))

@@ -33,6 +33,7 @@ modules
   , UOp.Contract
   , UOp.Rust
   , UOp.Codec
+  , Front.Diag, Front.Prims.Types, Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise, Front.Builder
   , Front, UOp.Request
   , UOp.Decide
   , UOp.DecideTest

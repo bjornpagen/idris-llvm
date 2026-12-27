@@ -894,9 +894,9 @@ mutual
     case pIds of
       (scrutP :: capParams) =>
         bindL (openCaptures hb0 (install capParams)) $ \inner =>
-        bindL (buildBranch scrutP inner hb0) $ \end@(_, hbEnd) =>
-        bindL (finishRootM end) $ \fg => do
-          update LSt (installBody hbEnd fg)
+        bindL (buildBranch scrutP inner hb0) $ \end =>
+        bindL (finishRootM end) $ \body => do
+          update LSt (installBody body)
           pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
       _ => failE (ErrInternal fnInfo.mangledName Misfit)
 

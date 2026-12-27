@@ -6,6 +6,7 @@ module UOp.Request
 
 import Data.List
 import Front
+import Front.Builder
 import Concurrent.Process
 import UOp.Arena
 import UOp.Contract
@@ -75,13 +76,11 @@ claim hw src =
     output EmitLlvm = [2]
     output EmitAsm = [3]
     output EmitUir = [4]
-    output EmitMetal = [5]
-    output EmitPtx = [6]
     output (EmitKernel k o) = [7, concreteTargetCode (hwTargetId (kernelHardware o))] ++
       encodeBool (isJust (productClaim k)) ++ order o
 
-    discharge : Discharge -> List Bits8
-    discharge d = encodeId d.home ++ encodeList (\b => [b]) (force d.law)
+    discharge : (FnId, CarrierOutcome) -> List Bits8
+    discharge (home, use) = encodeId home ++ encodeList (\b => [b]) (carrierBytes use)
 
     producer : (String, Bits64, Bits64, Bits64, Bits64) -> List Bits8
     producer (name,a,b,c,d) = encodeString name ++ encodeBits64LE a ++ encodeBits64LE b ++ encodeBits64LE c ++ encodeBits64LE d

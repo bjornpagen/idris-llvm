@@ -356,22 +356,36 @@ application owner fc names env args = do
   Just bytes <- coreLift (slice image.buf 0 image.used) | Nothing => throw (InternalError "invalid application extent")
   coreLift (hashRawSlices [bytes])
 
--- A site is numbered when entering the application, before its operand can
--- introduce another use. Tail sites point to the actual enclosing terminator.
+data CarrierUse : Type where
+  Elided : RegionId -> (depth : Nat) -> Loc -> (producer,family,substitution : Digest) ->
+           ConsOrder 4 -> BoundaryDirection -> Ty -> CallDest -> UOpId -> {0 actuals : List (Term vs)} ->
+           {0 bindings : LocalEnv vs} -> (0 license : Crossing w gd actuals) -> CarrierUse
+
+-- The prefix ends at the reserved ordinal. Its operand starts immediately
+-- after it, even when both select the same value or tail terminator.
+data UseSpan : (0 lo, hi : Nat) -> Type where
+  NoUses : UseSpan i i
+  NestedUse : (i : Nat) -> UseSpan lo i -> CarrierUse -> UseSpan start hi ->
+              (0 adjacent : start = S i) -> UseSpan lo hi
+
+data Reservations : Type where
+  Span : (lo, hi : Nat) -> UseSpan lo hi -> Reservations
+
 export
-data CarrierOutcome : Type where
-  Kept : (fn : FnId) -> RegionId -> (site, depth : Nat) -> Loc ->
-         (producer,family,substitution : Digest) -> ConsOrder 4 -> BoundaryDirection ->
-         Ty -> CallDest -> UOpId -> {0 actuals : List (Term vs)} ->
-         {0 bindings : LocalEnv vs} -> (0 license : Crossing w gd actuals) -> CarrierOutcome
+data CarrierOutcome = Kept FnId Nat CarrierUse
+
+orderedUses : FnId -> UseSpan lo hi -> List CarrierOutcome -> List CarrierOutcome
+orderedUses _ NoUses rest = rest
+orderedUses f (NestedUse i prior use nested _) rest =
+  orderedUses f prior (Kept f i use :: orderedUses f nested rest)
 
 export
 carrierSite : CarrierOutcome -> (FnId, RegionId, Nat, UOpId)
-carrierSite (Kept f r i _ _ _ _ _ _ _ _ _ u _) = (f,r,i,u)
+carrierSite (Kept f i (Elided r _ _ _ _ _ _ _ _ _ u _)) = (f,r,i,u)
 
 export
 carrierBytes : CarrierOutcome -> List Bits8
-carrierBytes (Kept f r i depth loc key family substitution slots dir ty dest u _) =
+carrierBytes (Kept f i (Elided r depth loc key family substitution slots dir ty dest u _)) =
   encodeId f ++ encodeId r ++ encodeNat i ++ encodeNat depth ++ encodeLoc loc ++
   digest key ++ digest family ++ digest substitution ++
   [order slots, cast (operandIndex dir), case dest of DestExpr => 0; DestTail => 1] ++
@@ -405,11 +419,7 @@ record FnBuilder where
   current         : OpenRegion
   parents         : Parents
   origins         : List (UOpId, Origin)
-  uses            : (Nat, SortedMap Nat CarrierOutcome)
-
-export
-carrierSites : FnBuilder -> List CarrierOutcome
-carrierSites b = SortedMap.values (snd b.uses)
+  uses            : Reservations
 
 -- What the next node to be emitted will be called.
 nextId : FnBuilder -> UOpId
@@ -422,10 +432,6 @@ remember site uid = { origins $= ((uid, site) ::) }
 export
 rememberResult : Origin -> FnBuilder -> FnBuilder
 rememberResult site b = remember site (nextId b) b
-
-export
-sitesFor : FnBuilder -> Sites
-sitesFor b = foldl (\acc, (u, site) => (b.self.fnId, u, site) :: acc) [] b.origins
 
 -- Arguments occupy SSA IDs, never scheduled instructions. Only the current
 -- region can gain bindings. Closing it restores the exact parent snapshot.
@@ -449,7 +455,7 @@ initFnBuilder : FnInfo -> (List UOpId, FnBuilder)
 initFnBuilder info =
   let (rid, rgns) = allot emptyBound
       (root, next) = openRegion rid info.retTy info.paramTys emptyBound SortedMap.empty SortedMap.empty
-  in (map argId root.args, MkFnBuilder info next rgns [] [] root AtRoot [] (0, SortedMap.empty))
+  in (map argId root.args, MkFnBuilder info next rgns [] [] root AtRoot [] (Span 0 0 NoUses))
 
 binding : FnBuilder -> UOpId -> Maybe LocalDef
 binding b uid = SortedMap.lookup uid b.current.bindings
@@ -562,17 +568,20 @@ lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) -> (args : List (Term
 lowerCrossing m args permit@(Structural decl fn fam rep dir x chosen) owner fc env ty b lower = do
   key <- application owner fc [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,
                               rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName] env args
-  let (i,old) = b.uses
+  let Span lo i prior = b.uses
       loc = fcToLoc fc
       keep : UOpId -> FnBuilder -> Either FrontErr FnBuilder
       keep u out = do
         True <- pure (builderFn b == builderFn out && builderRegionId b == builderRegionId out)
           | False => Left (badOperand loc "carrier left its lexical region")
-        let site = Kept (builderFn b) (builderRegionId b) i (envSize env).size loc
-                        (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty m u
-                        {actuals=args} {bindings=env} permit
-        Right ({ uses $= mapSnd (SortedMap.insert i site) } out)
-  Right result <- lower x ({ uses := (S i,old) } b) | Left err => pure (Left err)
+        let Span start hi nested = out.uses
+        Yes adjacent <- pure (decNat start (S i))
+          | No _ => Left (badOperand loc "carrier returned a different reservation")
+        let site = Elided (builderRegionId b) (envSize env).size loc
+                          (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty m u
+                          {actuals=args} {bindings=env} permit
+        Right ({ uses := Span lo hi (NestedUse i prior site nested adjacent) } out)
+  Right result <- lower x ({ uses := Span (S i) (S i) NoUses } b) | Left err => pure (Left err)
   case m of
     DestExpr => let (u,out) = result in pure $ do
       atSite loc (checkOperands out [u] [ty] "carrier")
@@ -626,17 +635,37 @@ finishSubRegion term = do
   (Arm, rid, b) <- close term | _ => Left (ErrBinding "expected switch arm")
   pure (rid, b)
 
+-- A nested operand may finish a region, but only a complete function owns
+-- the prefix starting at zero. Release the builder's scope tables here.
+completeBody : RegionEnd -> Either RegionError (FnGraph, Sites, List CarrierOutcome)
+completeBody (exit, b) = do
+  AtRoot <- pure b.parents | InSub {} => Left (ErrFinishWithOpenSub b.current.rgnId)
+  Span Z _ uses <- pure b.uses | Span (S _) _ _ => Left (ErrBinding "unfinished carrier reservation")
+  nd <- terminal exit b
+  let root = b.current
+      sealed = seal root Nothing RgnFnBody nd.nodeId
+      graph = MkFnGraph b.self.fnId b.self.mangledName root.result root.rgnId
+                (reverse (nd :: b.nodesRev)) (reverse (sealed :: b.finishedRgnsRev))
+      sites = foldl (\acc, (u, site) => (graph.fnId, u, site) :: acc) [] b.origins
+  Right (graph, sites, orderedUses graph.fnId uses [])
+
 export
-finishRoot : RegionEnd -> Either RegionError FnGraph
-finishRoot (exit, b) = do
-  case b.parents of
-    InSub _ _ _ => Left (ErrFinishWithOpenSub b.current.rgnId)
-    AtRoot => do
-      nd <- terminal exit b
-      let root = b.current
-          sealed = seal root Nothing RgnFnBody nd.nodeId
-      Right (MkFnGraph b.self.fnId b.self.mangledName root.result root.rgnId
-                  (reverse (nd :: b.nodesRev)) (reverse (sealed :: b.finishedRgnsRev)))
+data BuiltBody : Type where
+  Finalized : (0 end : RegionEnd) -> (body : (FnGraph, Sites, List CarrierOutcome)) ->
+              (0 exact : completeBody end = Right body) -> BuiltBody
+
+export bodyGraph : BuiltBody -> FnGraph
+bodyGraph (Finalized _ (graph, _, _) _) = graph
+export bodySites : BuiltBody -> Sites
+bodySites (Finalized _ (_, sites, _) _) = sites
+export bodyUses : BuiltBody -> List CarrierOutcome
+bodyUses (Finalized _ (_, _, uses) _) = uses
+
+export
+finishRoot : RegionEnd -> Either RegionError BuiltBody
+finishRoot end with (completeBody end) proof exact
+  _ | Left err = Left err
+  _ | Right body = Right (Finalized end body exact)
 
 define : UOpNode -> OpenRegion -> FnBuilder -> (UOpId, FnBuilder)
 define nd scope b =

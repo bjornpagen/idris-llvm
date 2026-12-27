@@ -12,7 +12,7 @@ workloads/resident_projection/run.sh sm_86 static relaxed-half 32 64 32
 workloads/resident_projection/run.sh sm_100a static relaxed-product 17 53 37
 ```
 
-The arguments select backend, row binding, operation, M, K and N. Only M may be dynamic. CPU requires a worker count including the caller. Replay from the artifact directory with `./consume 41 --workers=2`. The CPU producer writes `kernel.ll` and `plan.json`.
+The arguments select backend, row binding, operation, M, K and N. Only M may be dynamic. CPU requires a worker count including the caller. The client now requires checked sources and a target-specific order before these invocations can run. CPU code and its binding descriptor travel together through LLVM.
 
 Build `build/dev/runtime/libidris_rt.a` from this checkout or set `IDRIS_LLVM_RUNTIME_DIR` to its directory. Use `--workers=1` for the caller alone. A missing, zero or unavailable physical width fails. Setup includes opening the pool. Each nonempty call uses the admitted partition and joins before output reuse. An optional span limits each callback to whole rows with the original backing addresses, as in `./consume 41 --workers=2 5`.
 
@@ -47,7 +47,7 @@ The ordinary [pipeline](../../compiler/uop/src/UOp/Pass/Pipeline.idr) runs array
 
 The explicit bridge checks each concrete view against its backing. [Kernel verification](../../compiler/uop/src/UOp/Schedule/Contraction.idr) keeps the graph together with its array operation, seeded product or reason a specialized match failed. All three backends consume that classification. An unsupported contraction can still be a legal elementwise GPU loop.
 
-LLVM takes the checked CPU plan through `emitArrayModule` into a single dispatch entry. Its argument table contains original backing pointers followed by the runtime dimension when present. The caller supplies absolute bounds with `0 <= begin <= end <= M`. Independent output rows can be partitioned without rebasing inputs. Metal and PTX receive verified kernel specifications with physical launch geometry. Nonempty strict floating-point products require an ordered implementation.
+LLVM binds a private worker and its descriptor in `idris_cpu_product`. Its argument table contains original backing pointers followed by the runtime dimension when present. The caller supplies absolute bounds with `0 <= begin <= end <= M`. Independent output rows can be partitioned without rebasing inputs. Metal and PTX receive verified kernel specifications with physical launch geometry. Nonempty strict floating-point products require an ordered implementation.
 
 ## Operations and storage
 

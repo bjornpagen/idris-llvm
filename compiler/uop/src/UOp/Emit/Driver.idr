@@ -18,7 +18,7 @@ import Linear.String.Iterator as StrIter
 import System
 import System.Directory
 import System.File
-import System.File.Buffer
+import UOp.Wire
 import UOp.Arena
 import UOp.Codec
 import UOp.Emit.Analysis
@@ -136,8 +136,6 @@ parseEmitKind "obj"   = Just EmitObj
 parseEmitKind "llvm"  = Just EmitLlvm
 parseEmitKind "asm"   = Just EmitAsm
 parseEmitKind "uir"   = Just EmitUir
-parseEmitKind "metal" = Just EmitMetal
-parseEmitKind "ptx"   = Just EmitPtx
 parseEmitKind _       = Nothing
 
 public export
@@ -242,7 +240,7 @@ usageText =
   ++ "  --save-request=<path>         Save the canonical request and continue\n"
   ++ "  --replay-request=<path>       Require an exact match against current source and packages\n"
   ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|" ++ joinBy "|" (map show allGpuProfiles) ++ "|wasm64-unknown-unknown>\n"
-  ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
+  ++ "  --emit=<exe|obj|llvm|asm|uir>\n"
   ++ "  --tool-processes=N            Positive tool budget for native links and link flags\n"
   ++ "  --cgu=N                       Exact number of nonempty codegen units (default: 1)\n"
   ++ "  -o <path>                     Output file path\n"
@@ -288,11 +286,7 @@ parseCli args = go args emptyRawCli
       let bk = targetBackend (resolveHost r.config.targetSpec)
           em = case r.output of
                  OutputKind kind => kind
-                 _ => case bk of
-                        BackendMetal  => EmitMetal
-                        BackendPTX    => EmitPtx
-                        BackendCpu    => EmitExe
-                        BackendWasm64 => EmitExe
+                 _ => EmitExe
           cli = {inputPath := inp, emit := em} r.config
           nativeLink = case em of EmitExe => bk == BackendCpu; _ => False
           noLink = case (r.selection, r.output) of
@@ -659,40 +653,36 @@ baseName p = case pack (reverse (fst (break (== '/') (reverse (unpack p))))) of
   name => name
 
 export
-execution : BuildInputs -> Execution
+execution : (i : BuildInputs) -> Execution i.profile.hw i.leaves
 execution inputs@(Admitted env _ _) =
   let c = env.cli in
   Requested c.cguCount env.budget c.checkedRuntime c.optimize c.debugInfo c.enableLto
             env.options.rewriteRules (map (.digest) env.imports) c.emit (baseName c.outputPath) c.delivery (BoundInputs inputs)
 
-data SingleFile : EmitKind -> Type where
-  LlvmText : SingleFile EmitLlvm
-  NativeAsm : SingleFile EmitAsm
-  NativeObj : SingleFile EmitObj
-
-data WebFile : EmitKind -> Type where
-  WebLibrary : WebFile EmitExe
-  WebAsm : WebFile EmitAsm
-  WebObj : WebFile EmitObj
-
-data Artifact : EmitKind -> Maybe ProcessBudget -> Type where
-  Single : SingleFile emit -> Artifact emit Nothing
-  Web : WebFile emit -> Artifact emit Nothing
-  LinkNative : (grant : ProcessBudget) -> Artifact EmitExe (Just grant)
+data Artifact : BackendKind -> EmitKind -> Maybe ProcessBudget -> Type where
+  LlvmText : Artifact backend EmitLlvm Nothing
+  NativeAsm : Artifact BackendCpu EmitAsm Nothing
+  NativeObj : Artifact BackendCpu EmitObj Nothing
+  WebLibrary : Artifact BackendWasm64 EmitExe Nothing
+  WebAsm : Artifact BackendWasm64 EmitAsm Nothing
+  WebObj : Artifact BackendWasm64 EmitObj Nothing
+  LinkNative : (grant : ProcessBudget) -> Artifact BackendCpu EmitExe (Just grant)
 
 record Stage {0 src : SourceGraph hw imports} {0 image : Image src kind cg}
              (0 work : Distribution cg image) (0 emit : EmitKind) where
   constructor Staging
   env : Environment
   0 providers : rustLeaves env.imports = Right imports
-  0 exact : src.intent = execution (Admitted env imports providers)
+  0 exact : src.intent ~=~ execution (Admitted env imports providers)
   0 target : env.profile = cg.target
-  action : Artifact emit env.budget
+  action : Artifact (hwBackend env.profile.hw) emit env.budget
   0 chosen : emit = env.cli.emit
   name : String
   0 named : name = src.intent.programName
   tracer : TimeTracer
   outputPath : String
+  dir : String
+  0 written : (stageLlvm kind cg image work dir).fst
   reactor : RustStack
 
 llvmTargetArgs : TargetProfile -> List String
@@ -888,23 +878,14 @@ runStep label = runInput label ""
 optional : Build a -> IO ()
 optional = ignore . runEitherT
 
--- Every file of a unit is named here, from the unit alone.
-unitPath : String -> CguShard -> String -> String
-unitPath dir sh suffix = dir ++ "/module.cgu" ++ show sh.shardIdx ++ suffix
-
-unitIr : Stage work emit -> String -> CguShard -> String
-unitIr opts dir sh = case opts.action of
-  Single LlvmText => if opts.env.cli.optimize then dir ++ "/module.raw.ll" else opts.outputPath
-  Single _ => dir ++ "/module.raw.ll"
-  Web _ => dir ++ "/module.ll"
-  LinkNative _ => unitPath dir sh ".ll"
-
 fingerprint : Environment -> Bool
 fingerprint env = env.cli.enableLto && isJust env.cache
 
-buildCguJob : Environment -> String -> CguShard -> ParallelJob
-buildCguJob env dir sh =
-  let tc = env.tools
+buildCguJob : Stage work EmitExe -> CguShard -> ParallelJob
+buildCguJob opts sh =
+  let env = opts.env
+      dir = opts.dir
+      tc = env.tools
       tp = env.profile
       ir = unitPath dir sh ".ll"
       obj = unitPath dir sh ".o"
@@ -913,15 +894,6 @@ buildCguJob env dir sh =
   in if env.cli.enableLto
         then job (Invoke (optArgs env ThinSummary ir obj) Together) []
         else job (Invoke (emitObjArgs tc tp env.cli.optimize ir obj) (SaveStderr (unitPath dir sh ".warn.log"))) sizes
-
-putIr : File -> List String -> IO (Either FileError ())
-putIr file [] = pure (Right ())
-putIr file (chunk :: rest) = do
-  Right () <- fPutStr file chunk | Left err => pure (Left err)
-  putIr file rest
-
-writeIr : String -> List String -> IO (Either FileError ())
-writeIr path ir = withFile path WriteTruncate pure (\file => putIr file ir)
 
 runParallelJobs : ProcessBudget -> Stage work EmitExe -> List ParallelJob -> Build (List String)
 runParallelJobs budget opts = MkEitherT . map (mapFst ToolFailed) . runJobs budget environment
@@ -1060,74 +1032,53 @@ nativeStack work opts frames =
     chargePackage : RustStack -> RustPackage -> RustStack
     chargePackage acc pkg = foldl chargeLeaf (foldl charge acc pkg.helpers) pkg.leaves
 
+-- Only written units can feed a tool. All paths are projections of that
+-- same distribution and directory, including single-unit and Wasm output.
 covering
-runSingleArtifactPipeline : (work : Distribution cg image) -> SingleFile emit -> String -> Stage work emit -> String -> Build StackReport
-runSingleArtifactPipeline work file rawLl opts baseTmp = case file of
-  LlvmText => if opts.env.cli.optimize then text <$ optimized IRText outPath else pure text
-  NativeAsm => do
-    ignore (optimized IRBitcode postBc)
-    runStep "llc(asm)" (llcArgs opts.env ["-filetype=asm", "-relocation-model=pic"] postBc outPath) >>= measured smEmpty
-  NativeObj => do
-    diagnostics <- runStep "clang(obj)" (emitObjArgs tc tp opts.env.cli.optimize rawLl outPath)
-    section <- if tp.isDarwin then pure smEmpty else
-                 runStep "llvm-readobj" (readStackSizesArgs tc outPath) >>= liftEither . objectFrames outPath
-    measured section diagnostics
-  where
-    tc : ToolchainPaths
-    tc = opts.env.tools
-    tp : TargetProfile
-    tp = opts.env.profile
-    outPath : String
-    outPath = opts.outputPath
-    postBc : String
-    postBc = baseTmp ++ ".post.bc"
-    text : StackReport
-    text = MkStackReport 0 0
-    measured : StrMap Nat -> String -> Build StackReport
-    measured section diagnostics = liftEither $ nativeStack work opts <$>
-      (parseWarnStackSizes diagnostics >>= claimFrames opts.env.imports (stackPlan work) smEmpty . mergeFrameSizes section)
-    -- LLVM copies its input path into ModuleID. Read from stdin so that
-    -- temporary names never leak into the emitted text.
-    optimized : OptOutput -> String -> Build String
-    optimized output dest = runInput "opt" rawLl (optArgs opts.env output "-" dest)
-
--- No host startup, sysroot, hidden imports or native stack probes are
--- legal in a freestanding library. Its closed runtime links with wasm-ld.
-covering
-compileWasm : (work : Distribution cg image) -> WebFile emit -> String -> Stage work emit -> String -> Build StackReport
-compileWasm work file src opts tmp = do
-  let plan = stackPlan work
-      tc = opts.env.tools
-      tp = opts.env.profile
-      out = opts.outputPath
-      bc = tmp ++ ".bc"
-      (obj, format) = case file of
-        WebLibrary => (tmp ++ ".o", "-filetype=obj")
-        WebObj => (out, "-filetype=obj")
-        WebAsm => (out, "-filetype=asm")
-  ignore (runStep "opt(wasm64)" (optArgs opts.env IRBitcode src bc))
-  sizes <- runStep "llc(wasm64)" (llcArgs opts.env [format] bc obj)
-  frames <- liftEither (parseWarnStackSizes sizes >>= claimFrames opts.env.imports plan smEmpty)
-  let report = computeMaxStackBytes plan frames
-  WebLibrary <- pure file | _ => pure report
-  let exports = map ("--export=" ++) ["begin", "input", "run", "output", "length", "end"]
-      (stackBytes, _) = builtStackPlan tp report.maxStackBytes report.maxFrameBytes
-  report <$ runStep "wasm-ld" ([tc.llvmDir ++ "/wasm-ld", "-mwasm64", "--no-entry", "--export-memory", "--stack-first",
-                  "-z", "stack-size=" ++ show stackBytes,
-                  "--fatal-warnings", "--gc-sections", "--strip-debug"] ++ exports ++ [obj, tc.runtimeDir ++ "/wasm64-unknown-unknown/libidris_rt.a", "-o", out])
-
-covering
-compileShards : (work : Distribution cg image) -> Stage work emit -> String -> Build StackReport
-compileShards work opts dir = do
+compileShards : (work : Distribution cg image) -> Stage work emit -> Build StackReport
+compileShards work opts = do
   let works = codeUnits (partitionPlan work)
       plan = stackPlan work
-      baseTmp  = dir ++ "/module"
-      tc       = opts.env.tools
-      tp       = opts.env.profile
-      outPath  = opts.outputPath
+      dir = opts.dir
+      baseTmp = dir ++ "/module"
+      tc = opts.env.tools
+      tp = opts.env.profile
+      outPath = opts.outputPath
+      bc = baseTmp ++ ".bc"
+      raw = \sh => unitPath dir sh ".ll"
+      frames = \section, log => parseWarnStackSizes log >>=
+                 claimFrames opts.env.imports plan smEmpty . mergeFrameSizes section
+      native = \section, log => liftEither (nativeStack work opts <$> frames section log)
+      web : CguShard -> String -> String -> Build StackReport
+      web = \sh, format, obj => do
+        ignore (runStep "opt(wasm64)" (optArgs opts.env IRBitcode (raw sh) bc))
+        sizes <- runStep "llc(wasm64)" (llcArgs opts.env [format] bc obj)
+        computeMaxStackBytes plan <$> liftEither (frames smEmpty sizes)
   case (opts.action, works) of
-    (Single file, [sh]) => runSingleArtifactPipeline work file (unitIr opts dir sh) opts baseTmp
-    (Web file, [sh]) => compileWasm work file (unitIr opts dir sh) opts baseTmp
+    (LlvmText, [sh]) => do
+      -- stdin keeps the scratch name out of LLVM's ModuleID.
+      ignore $ if opts.env.cli.optimize
+        then runInput "opt" (raw sh) (optArgs opts.env IRText "-" outPath)
+        else runStep "publish IR" ["/bin/mv", "-f", "--", raw sh, outPath]
+      pure (MkStackReport 0 0)
+    (NativeAsm, [sh]) => do
+      ignore (runStep "opt" (optArgs opts.env IRBitcode (raw sh) bc))
+      runStep "llc(asm)" (llcArgs opts.env ["-filetype=asm", "-relocation-model=pic"] bc outPath) >>= native smEmpty
+    (NativeObj, [sh]) => do
+      log <- runStep "clang(obj)" (emitObjArgs tc tp opts.env.cli.optimize (raw sh) outPath)
+      section <- if tp.isDarwin then pure smEmpty else
+                   runStep "llvm-readobj" (readStackSizesArgs tc outPath) >>= liftEither . objectFrames outPath
+      native section log
+    (WebObj, [sh]) => web sh "-filetype=obj" outPath
+    (WebAsm, [sh]) => web sh "-filetype=asm" outPath
+    (WebLibrary, [sh]) => do
+      let obj = baseTmp ++ ".o"
+      report <- web sh "-filetype=obj" obj
+      let exports = map ("--export=" ++) ["begin", "input", "run", "output", "length", "end"]
+          (stackBytes, _) = builtStackPlan tp report.maxStackBytes report.maxFrameBytes
+      report <$ runStep "wasm-ld" ([tc.llvmDir ++ "/wasm-ld", "-mwasm64", "--no-entry", "--export-memory", "--stack-first",
+                    "-z", "stack-size=" ++ show stackBytes, "--fatal-warnings", "--gc-sections", "--strip-debug"] ++
+                    exports ++ [obj, tc.runtimeDir ++ "/wasm64-unknown-unknown/libidris_rt.a", "-o", outPath])
     (LinkNative budget, _ :: _) => do
       let builtLl     = baseTmp ++ ".built.ll"
           builtObj    = baseTmp ++ ".built.o"
@@ -1150,7 +1101,7 @@ compileShards work opts dir = do
               initial = nativeStack work opts smEmpty
           built initial
           ltoObjDir <- if opts.env.cli.debugInfo && tp.isDarwin then made "/lto_objs" else pure Nothing
-          let jobs = map (buildCguJob opts.env dir) works ++
+          let jobs = map (buildCguJob opts) works ++
                      [MkParallelJob "built.o" builtErr Nothing (Invoke object Together) []]
           keys <- traceIO opts.tracer "driver.opt_cgus" "driver"
                     [("cgus", show (length works))] (runParallelJobs budget opts jobs)
@@ -1181,7 +1132,7 @@ compileShards work opts dir = do
             liftIO (traceIO opts.tracer "driver.publish_cache" "driver" [] (publishFrames tc dir c sizes))
           report <$ dsym
         else do
-          let jobs = map (buildCguJob opts.env dir) works
+          let jobs = map (buildCguJob opts) works
           [] <- traceIO opts.tracer "driver.compile_cgus" "driver"
                   [("cgus", show (length works))] (runParallelJobs budget opts jobs)
             | _ => throwE BadFingerprints
@@ -1205,14 +1156,15 @@ taggedEntitlements =
   "</dict></plist>"
 
 covering
-taggedExecutable : (work : Distribution cg image) -> Stage work EmitExe -> String -> Build StackReport
-taggedExecutable work opts dir = do
-  let dest = opts.outputPath
+taggedExecutable : (work : Distribution cg image) -> Stage work EmitExe -> Build StackReport
+taggedExecutable work opts = do
+  let dir = opts.dir
+      dest = opts.outputPath
       image = dir ++ "/module.image"
       plist = dir ++ "/module.plist"
       staged = { outputPath := image } opts
   Left _ <- openDir dest | Right found => do closeDir found; throwE (OutputIsDirectory dest)
-  result <- compileShards work staged dir
+  result <- compileShards work staged
   onFile (WriteScratch plist) (writeFile plist taggedEntitlements)
   ignore (runStep "sign tagged executable" ["/usr/bin/codesign", "--force", "--sign", "-",
             "--timestamp=none", "--options", "runtime", "--entitlements", plist, image])
@@ -1224,7 +1176,7 @@ taggedExecutable work opts dir = do
   pure result
 
 covering
-launch : (work : Distribution cg image) -> Stage work emit -> String -> Build StackReport
+launch : (work : Distribution cg image) -> Stage work emit -> Build StackReport
 launch work job = case (job.action, isTaggedMacTarget job.env.profile.targetId) of
   (LinkNative _, True) => taggedExecutable work job
   _ => compileShards work job
@@ -1253,19 +1205,6 @@ runBuild build = runEitherT build >>= either stop pure
     stop : CompileError -> IO a
     stop (MiddleEnd (ErrRefusal d)) = ignore (fPutStrLn stderr (formatDiag d)) >> exitWith (ExitFailure 3)
     stop e = ignore (fPutStrLn stderr ("idris-llvm: error: " ++ show e)) >> exitWith (ExitFailure 1)
-
-readBufBytes : Buffer -> Int -> List Bits8 -> IO (List Bits8)
-readBufBytes buf i acc =
-  if i < 0 then pure acc
-  else do
-    b <- getBits8 buf i
-    readBufBytes buf (i - 1) (b :: acc)
-
-readBinaryFile : String -> Build (List Bits8)
-readBinaryFile path = do
-  buf <- onFile (OpenRequest path) (createBufferFromFile path)
-  sz <- rawSize buf
-  liftIO (readBufBytes buf (sz - 1) [])
 
 export
 targetProduct : TargetProfile -> SourceProduct
@@ -1368,7 +1307,7 @@ loadRust hw tc paths = do
   where
     load : (String, String) -> Build RustPackage
     load (dir, digest) = do
-      bs <- readBinaryFile (dir ++ "/native/imports.r2i")
+      bs <- bufferData' !(readArtifact (dir ++ "/native/imports.r2i") Nothing)
       pkg <- liftEither (mapFst BadRustPackage (decodeRustPackage hw dir bs))
       unless (pkg.digest == digest) (throwE (RustChanged dir))
       pure pkg
@@ -1397,27 +1336,25 @@ emitOptNotesOutput (OptNotesFile path _) notes =
 data OutputRoute : BackendKind -> ImageKind -> EmitKind -> Maybe ProcessBudget -> Type where
   InspectGraph : OutputRoute backend kind EmitUir Nothing
   Submit : (0 permit : Managed backend kind) -> (0 physical : machineOutput emit = True) ->
-           Artifact emit budget -> OutputRoute backend kind emit budget
+           Artifact backend emit budget -> OutputRoute backend kind emit budget
 
 destination : (backend : BackendKind) -> (kind : ImageKind) -> (emit : EmitKind) -> (budget : Maybe ProcessBudget) ->
               Either CompileError (OutputRoute backend kind emit budget)
 destination _ _ EmitUir Nothing = Right InspectGraph
-destination _ _ EmitMetal _ = Left MetalElsewhere
-destination _ _ EmitPtx _ = Left PtxElsewhere
 destination BackendMetal _ _ _ = Left MetalElsewhere
 destination BackendPTX _ _ _ = Left PtxElsewhere
 destination BackendCpu ProgramImage EmitExe (Just grant) = Right (Submit NativeImage Refl (LinkNative grant))
 destination BackendCpu ProgramImage EmitExe Nothing = Left NoBudget
-destination BackendCpu ProgramImage EmitAsm Nothing = Right (Submit NativeImage Refl (Single NativeAsm))
-destination BackendCpu ProgramImage EmitObj Nothing = Right (Submit NativeImage Refl (Single NativeObj))
-destination BackendCpu ProgramImage EmitLlvm Nothing = Right (Submit NativeImage Refl (Single LlvmText))
-destination BackendWasm64 (LibraryImage _) EmitExe Nothing = Right (Submit PortableImage Refl (Web WebLibrary))
-destination BackendWasm64 (LibraryImage _) EmitAsm Nothing = Right (Submit PortableImage Refl (Web WebAsm))
-destination BackendWasm64 (LibraryImage _) EmitObj Nothing = Right (Submit PortableImage Refl (Web WebObj))
-destination BackendWasm64 (LibraryImage _) EmitLlvm Nothing = Right (Submit PortableImage Refl (Single LlvmText))
+destination BackendCpu ProgramImage EmitAsm Nothing = Right (Submit NativeImage Refl NativeAsm)
+destination BackendCpu ProgramImage EmitObj Nothing = Right (Submit NativeImage Refl NativeObj)
+destination BackendCpu ProgramImage EmitLlvm Nothing = Right (Submit NativeImage Refl LlvmText)
+destination BackendWasm64 (LibraryImage _) EmitExe Nothing = Right (Submit PortableImage Refl WebLibrary)
+destination BackendWasm64 (LibraryImage _) EmitAsm Nothing = Right (Submit PortableImage Refl WebAsm)
+destination BackendWasm64 (LibraryImage _) EmitObj Nothing = Right (Submit PortableImage Refl WebObj)
+destination BackendWasm64 (LibraryImage _) EmitLlvm Nothing = Right (Submit PortableImage Refl LlvmText)
 destination _ _ _ _ = Left WrongImage
 
-outputFile : Artifact emit budget -> Parsed -> Either CompileError (Maybe String)
+outputFile : Artifact backend emit budget -> Parsed -> Either CompileError (Maybe String)
 outputFile action cli =
   let path = cli.outputPath
       file = \name => Just (if path == "" then name else path)
@@ -1425,21 +1362,21 @@ outputFile action cli =
       text = single (if path == "" || path == "-" then Nothing else Just path) in
   case action of
     LinkNative _ => Right (file "a.out")
-    Web WebLibrary => single (file "a.wasm")
-    Web WebObj => single (file "a.o")
-    Single NativeObj => single (file "a.o")
-    Web WebAsm => text
-    Single NativeAsm => text
-    Single LlvmText => text
+    WebLibrary => single (file "a.wasm")
+    WebObj => single (file "a.o")
+    NativeObj => single (file "a.o")
+    WebAsm => text
+    NativeAsm => text
+    LlvmText => text
 
 public export
 Translation : BuildInputs -> CheckedWorld -> Type
 Translation i w = Subset (SourceGraph i.profile.hw i.leaves)
-                         (\src => (src.intent = execution i, src.interpretation.producers = producerKeys w))
+                         (\src => (src.intent = execution i, src.checkedIn = w))
 
 export
 runModuleTraced : TimeTracer -> (i : BuildInputs) -> Exists (Translation i) -> Build ()
-runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element src (exact, producers))) = do
+runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element src (exact, sameWorld))) = do
   Just permission <- authorizeOutput env.profile.hw env.cli.outputPath src | Nothing => pure ()
   when env.options.dumpUir $ putStr (printModuleAscii src.input.mod)
   let cli = env.cli
@@ -1464,18 +1401,15 @@ runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element
       let isWasm = hwBackend tp.hw == BackendWasm64
           wantStdout = isNothing out
           emitOpts = llvmOptions src tp imports planned
-          image = renderImage src tp imports planned Refl Refl permit permission (rewrite exact in physical)
+          image = Rendering {src} {tp} planned Refl permit permission (rewrite exact in physical)
       work <- liftEither =<< tracePure tracer "llvm.partition_stack" "llvm"
                 [("fns", show (length mod.fns))] (\() => distribute src emitOpts image)
       reactor <- reactorFrames env.tools env.imports
       actualOut <- maybe stdoutTemp pure out
-      let job = the (Stage work cli.emit)
-                    (Staging env providers exact Refl action Refl src.intent.programName Refl tracer actualOut reactor)
       result <- tryError $ withScratch $ \dir => do
-        traceIO tracer "llvm.emit_write_shards" "llvm" [("cgus", show (length (codeUnits (partitionPlan work))))] $
-          consumeLlvmShards product emitOpts image work $ \sh, ir =>
-            let path = unitIr job dir sh in onFile (WriteScratch path) (writeIr path ir)
-        launch work job dir
+        Because written <- traceIO tracer "llvm.emit_write_shards" "llvm"
+          [("cgus", show (length (codeUnits (partitionPlan work))))] (stageLlvm product emitOpts image work dir).snd
+        launch work (Staging env providers exact Refl action Refl src.intent.programName Refl tracer actualOut dir written reactor)
       Right res <- pure result | Left err => do
         when wantStdout (ignore (removeFile actualOut))
         throwE err

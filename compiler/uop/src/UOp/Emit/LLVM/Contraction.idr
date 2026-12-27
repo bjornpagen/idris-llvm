@@ -26,22 +26,9 @@ bound : AffineBound -> String
 bound (BoundArg i) = arg i
 bound (BoundNat n) = show n
 
--- Quoted LLVM identifiers preserve source names such as Signal.sum'.
--- Object symbols must not contain a NUL or a target control prefix.
-dispatchName : String -> Either KernelError String
-dispatchName name =
-  let chars = unpack name in
-  if isNil chars || any (\c => ord c < 32) chars then Left CpuSymbol
-  else Right ("@\"" ++ concatMap escape chars ++ "_dispatch\"")
-  where
-    escape : Char -> String
-    escape '"' = "\\22"
-    escape '\\' = "\\5C"
-    escape c = singleton c
-
 -- Every partition sees the original argument table. A dynamic extent
 -- can also be a stride or a reduction bound, so it keeps its full value.
-abiAlignment : Nat
+export abiAlignment : Nat
 abiAlignment = 1
 
 alignment : String
@@ -301,40 +288,14 @@ arrayBody hw part action =
         SegmentedRows offsets indices weights samples => rows 1 (\_, row, _ =>
           segment offsets indices weights samples ++ sumOutput row 1 result)
 
--- A plan is internal to one binding. Neither the ABI nor the dispatch
--- symbol can be replaced between partitioning and emission.
+-- The host description and worker belong to the same binding. Only the
+-- caller that owns the source operation can close this fragment into IR.
 export
-data CpuArtifact : (0 v : VerifiedKernel) -> (0 args : List LaunchArg) -> (0 choice : CpuRequest) -> Type where
-  LinkedRows : (v : VerifiedKernel) -> (args : List LaunchArg) -> (hw : CpuProfileId) ->
-               (plan : CpuKernel hw) -> (name : String) ->
-               (0 target : kernelOrder v = Rows hw choice) ->
-               (0 exact : planCpuKernel hw v args choice target = Right plan) ->
-               (0 symbol : dispatchName v.graph.fnName = Right name) -> CpuArtifact v args choice
-
-export
-emitArrayModule : (v : VerifiedKernel) -> (args : List LaunchArg) -> (choice : CpuRequest) ->
-                  (hw : CpuProfileId) -> (0 target : kernelOrder v = Rows hw choice) ->
-                  Either KernelError (CpuArtifact v args choice)
-emitArrayModule v args choice hw target with (planCpuKernel hw v args choice target) proof exact
-  _ | Left err = Left err
-  _ | Right plan with (dispatchName v.graph.fnName) proof symbol
-    _ | Left err = Left err
-    _ | Right name = Right (LinkedRows v args hw plan name target exact symbol)
-
-export cpuEntry : CpuArtifact v args choice -> String
-cpuEntry (LinkedRows v _ _ _ _ _ _ _) = v.graph.fnName
-export cpuArguments : CpuArtifact v args choice -> List LaunchArg
-cpuArguments (LinkedRows _ args _ _ _ _ _ _) = args
-export cpuAlignments : CpuArtifact v args choice -> List Nat
-cpuAlignments (LinkedRows _ _ _ plan _ _ _ _) = map (const abiAlignment) plan.slots
-export cpuPartition : CpuArtifact v args choice -> RowPartition
-cpuPartition (LinkedRows _ _ _ plan _ _ _ _) = plan.partition
-export cpuTarget : CpuArtifact v args choice -> HwTarget
-cpuTarget (LinkedRows _ _ hw _ _ _ _ _) = cpuTargetOf hw
-
-export
-cpuIR : CpuArtifact v args choice -> String
-cpuIR (LinkedRows v _ hw kernel name _ _ _) =
+rowBody : (hw : CpuProfileId) -> (0 v : VerifiedKernel) -> (kernel : CpuKernel hw) ->
+          {0 args : List LaunchArg} -> {0 choice : CpuRequest} ->
+          (0 selected : kernelOrder v = Rows hw choice) ->
+          (0 exact : planCpuKernel hw v args choice selected = Right kernel) -> List String
+rowBody hw v kernel _ _ =
   -- A worker with no output rows has no views to borrow.
   let body = case (kernel.partition.rows, kernel.partition.cols) of
         (BoundNat 0, _) => []
@@ -346,6 +307,4 @@ cpuIR (LinkedRows v _ hw kernel name _ _ _) =
                 OrderedDot op => dot kernel.partition op
                 OrderedArray op => arrayBody hw kernel.partition op) ++
              ["  br label %done", "done:"]
-      entry = "define void " ++ name ++ "(ptr %args, i64 %begin, i64 %end) {"
-  in unlines (["target triple = \"" ++ targetTriple (hwTargetId (kernelTarget v)) ++ "\"", "",
-               entry, "entry:"] ++ body ++ ["  ret void", "}"])
+  in "entry:" :: body ++ ["  ret void"]

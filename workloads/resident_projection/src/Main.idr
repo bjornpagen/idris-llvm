@@ -100,8 +100,8 @@ report err = do
   _ <- fPutStrLn stderr (formatRefusal err)
   exitFailure
 
-main : IO ()
-main = do
+main : KernelSources -> ((t : DeviceTarget) -> ArrayCall -> Either Refusal (ArrayOrder t)) -> IO ()
+main origins select = do
   _ :: args <- getArgs | [] => exitFailure
   case args of
     ["--help"] => putStrLn usage
@@ -113,7 +113,6 @@ main = do
     _ => case request args of
       Left err => report err
       Right (dir, target, mode, call) => do
-        Right () <- compileArray dir target mode call | Left err => report err
-        case target of
-          TargetCpuNative => putStrLn (dir ++ "/plan.json")
-          TargetGpu _ => pure () -- compileArray already returned the independent GPUP receipt.
+        Right order <- pure (select target call) | Left err => report err
+        Right () <- compileArray origins dir target order mode call | Left err => report err
+        pure ()

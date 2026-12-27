@@ -13,7 +13,8 @@ opts = "--total"
 modules
   = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Op
   , UOp.Typed, UOp.Refusal, UOp.Id, UOp.Id.Numbered, UOp.Switch, UOp.HashName, UOp.DisplayName, UOp.Arena, UOp.Value, UOp.Digits, UOp.Wire, UOp.Contract, UOp.Rust, UOp.Codec, UOp.Props, UOp.TargetProofs
-  , UOp.Schedule.Spec, UOp.Schedule.Apply, Front, UOp.Eval, UOp.Proofs, UOp.WireProofs
+  , UOp.Schedule.Spec, UOp.Schedule.Apply, UOp.Eval, UOp.Proofs, UOp.WireProofs
+  , Front.Diag, Front.Prims.Types, Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise, Front.Builder, Front
   , UOp.Request, UOp.Pass.STTables, UOp.Pass.STDbm, UOp.Pass.OptNotes, UOp.Pass.Layout
   , UOp.Pass.DefuncTypes, UOp.Pass.DefuncGraph, UOp.Pass.DefuncLift
   , UOp.Pass.DefuncCollect, UOp.Pass.Defunc, UOp.Pass.Suspension

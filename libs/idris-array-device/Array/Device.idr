@@ -35,6 +35,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Op
 import UOp.Emit.LLVM.Contraction
+import UOp.Emit.LLVM.Types
 import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -569,29 +570,24 @@ writeInput scratch dir (Backing bid src) = do
     | Left (err, _) => pure (refuse CompileError (show err) "Supply a writable output directory.")
   pure (Right ())
 
-writeText : String -> String -> IO (Either Refusal ())
-writeText path str = do
-  Right () <- writeFile path str
-    | Left err => pure (refuse CompileError (show err) "Supply a writable output directory.")
-  pure (Right ())
-
--- The CPU worker has lost source labels, storage aliases and literals.
--- Only the operation that produced this worker and argument table may
--- supply them. Its dispatch extent and symbol come from the artifact.
-cpuMetadata : (p : ExecutionPlanDesc) -> {0 mode : RowBinding} -> {0 bits : Bits64} ->
+-- One immutable product binds the address of the worker to its descriptor.
+-- Neither a file lookup nor the operation's display name selects a callee.
+cpuProduct : (p : ExecutionPlanDesc) -> {0 mode : RowBinding} -> {0 bits : Bits64} ->
               {0 results : RowResult Bits64} -> {0 kernel : KernelSource} ->
-              {0 inputs : List Input} -> {0 rows : List Nat} -> {0 args : List LaunchArg} ->
-              {0 hw : HwTarget} -> {0 src : SourceGraph hw UOp.ExtSym.noImports} -> {0 v : VerifiedKernel} ->
+              {0 inputs : List Input} -> {0 rows : List Nat} -> (args : List LaunchArg) ->
+              (cpu : CpuProfileId) -> (v : VerifiedKernel) -> (choice : CpuRequest) ->
               (0 _ : lower mode p bits results = Right kernel) ->
               (0 _ : arguments p inputs rows = Right args) ->
-              (0 _ : (kernelTarget v = hw, kernelInput v = kernel, kernelSource v ~=~ src)) ->
-              {0 choice : CpuRequest} -> CpuArtifact v args choice -> Either Refusal String
-cpuMetadata p _ _ _ image = do
-  let actual = cpuArguments image
-      scalars = mapMaybe (\case IntArg _ _ n => Just n; _ => Nothing) actual
-  m <- case (cpuPartition image).rows of
+              {0 src : SourceGraph (cpuTargetOf cpu) UOp.ExtSym.noImports} ->
+              (0 _ : (kernelTarget v = cpuTargetOf cpu, kernelInput v = kernel, kernelSource v ~=~ src)) ->
+              (0 selected : kernelOrder v = Rows cpu choice) -> Either Refusal String
+cpuProduct p args cpu v choice _ _ _ selected = do
+  let Right (Element physical exact) = completed (planCpuKernel cpu v args choice selected)
+        | Left err => compiled (Left (show err))
+  let scalars = mapMaybe (\case IntArg _ _ n => Just n; _ => Nothing) args
+  m <- case physical.partition.rows of
     BoundNat n => Right n
-    BoundArg i => case drop i actual of
+    BoundArg i => case drop i args of
       IntArg W64 Signed n :: _ => Right (cast n)
       _ => refuse InvalidBounds "CPU row slot" "Bind the partition's signed i64 extent."
   let op = case p.opKind of
@@ -599,17 +595,29 @@ cpuMetadata p _ _ _ image = do
         OpRowReduce kind _ k x ys => OpRowReduce kind m k x ys
         OpScale _ n x => OpScale m n x
         OpWeightedRows _ n s x => OpWeightedRows m n s x
-      plan = {planName := cpuEntry image, opKind := op} p
-  Right ("{\"operation\":" ++ renderPlanJson plan ++ ",\"args\":" ++ show scalars ++
-         ",\"alignBytes\":" ++ show (cpuAlignments image) ++
-         ",\"profile\":" ++ show (targetName (hwTargetId (cpuTarget image))) ++ "}")
+      tid = hwTargetId (cpuTargetOf cpu)
+      plan = {planName := v.graph.fnName, opKind := op} p
+      desc = utf8Bytes ("{\"operation\":" ++ renderPlanJson plan ++ ",\"args\":" ++ show scalars ++
+              ",\"alignBytes\":" ++ show (map (const abiAlignment) physical.slots) ++
+              ",\"profile\":" ++ show (targetName tid) ++ "}")
+      size = show (length desc)
+  Right $ unlines (["target triple = \"" ++ targetTriple tid ++ "\"",
+    "@description = private constant [" ++ size ++ " x i8] c\"" ++ escapeBytes desc ++ "\"",
+    "@idris_cpu_product = constant {ptr,ptr,i64} {ptr @rows, ptr @description, i64 " ++ size ++ "}",
+    "define private void @rows(ptr %args, i64 %begin, i64 %end) {"] ++
+    rowBody cpu v physical {args} {choice} selected exact ++ ["}"])
+
+public export
+data ArrayOrder : DeviceTarget -> Type where
+  OnCpu : CpuProfileId -> CpuRequest -> ArrayOrder TargetCpuNative
+  OnGpu : (p : GpuProfileId) -> PlanRequest p -> ArrayOrder (TargetGpu p)
 
 ||| Verify one launch and emit its executable and backing storage.
 export
-compileArray : KernelSources -> String -> Either (CpuProfileId, CpuRequest) (p : GpuProfileId ** PlanRequest p) ->
+compileArray : KernelSources -> String -> (target : DeviceTarget) -> ArrayOrder target ->
                RowBinding -> ArrayCall -> IO (Either Refusal ())
-compileArray origins dir target mode call = do
-  let (p, sources) = describe (either (const TargetCpuNative) (\(g ** _) => TargetGpu g) target) call
+compileArray origins dir target order mode call = do
+  let (p, sources) = describe target call
       (rows, literal, results) = case p.opKind of
         OpProject m _ _ seed => (m, seed, RawRows)
         OpRowReduce _ m _ seed outs => (m, seed, outs)
@@ -631,21 +639,21 @@ compileArray origins dir target mode call = do
     ScaledRows f => ScaledRows <$> payload scratch f
     BothRows f => BothRows <$> payload scratch f
   let Right (Element kernel lowered) = completed (lower mode p bits outputs) | Left err => pure (Left err)
-  case target of
-    Right (profile ** request) => do
+  case order of
+    OnGpu profile request => do
       let selected : GpuSources profile = \k => (\src => (request ** src)) <$> origins (Grid profile request (arithmetic k.arith)) k.kernel
       Right (image,required) <- indexed profile selected p args kernel sources | Left err => pure (compiled (Left err))
       Right _ <- sequence <$> traverse (writeInput scratch dir) required | Left err => pure (Left err)
       compiled <$> publish dir image
-    Left (profile, choice) => do
+    OnCpu profile choice => do
       let order = Rows profile choice
       let Right (Element bindings actual) = completed (arguments p sources args) | Left err => pure (Left err)
       let Right (Element src authority) = origins order kernel | Left err => pure (compiled (Left err))
       let Right (Element verified issued) = verifySource order kernel src (fst authority) (snd authority)
             | Left err => pure (compiled (Left (show err)))
-      let Right image = emitArrayModule verified bindings choice profile (snd issued)
-            | Left err => pure (compiled (Left (show err)))
-      let Right metadata = cpuMetadata p lowered actual (fst issued) image | Left err => pure (Left err)
+      let Right product = cpuProduct p bindings profile verified choice lowered actual {src} (fst issued) (snd issued)
+            | Left err => pure (Left err)
       Right _ <- sequence <$> traverse (writeInput scratch dir) sources | Left err => pure (Left err)
-      Right () <- writeText (dir ++ "/kernel.ll") (cpuIR image) | Left err => pure (Left err)
-      writeText (dir ++ "/plan.json") (metadata ++ "\n")
+      Right () <- fPutStr stdout product
+        | Left err => pure (refuse CompileError (show err) "Supply a writable IR stream.")
+      pure (Right ())

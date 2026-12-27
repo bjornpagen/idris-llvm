@@ -32,8 +32,8 @@ else
   receipt=${IDRIS_LLVM_GPU_BUILD_RECEIPT:?supply the trusted compiler build receipt}
   [[ $receipt == /* && -f $receipt && -s $receipt ]] || { echo "expected nonempty absolute receipt" >&2; exit 2; }
 fi
-time "$timeout" 120 bin/resident_projection . "${@:1:6}" >producer.stdout
 if [[ $backend != cpu ]]; then
+  time "$timeout" 120 bin/resident_projection . "${@:1:6}" >producer.stdout
   read -r tag key <producer.stdout
   [[ $tag == GPUP && $key =~ ^[0-9a-f]{64}$ && -s plan.gpup && ! -e plan.json ]]
   printf 'GPUP %s\n' "$key" | cmp -s - producer.stdout
@@ -46,14 +46,13 @@ if [[ $backend != cpu ]]; then
   esac
   exec "$timeout" 180 "$runtime/idris-ml-run" --plan plan.gpup --expect-plan "$key" --calls 41 "${args[@]}"
 fi
-cat producer.stdout
-entry=$(plutil -extract operation.planName raw plan.json)
-"$timeout" 60 "$tc/llvm/bin/opt" -passes='verify,default<O3>' kernel.ll -o kernel.bc
-"$timeout" 60 "$tc/llvm/bin/llc" -O3 -filetype=obj kernel.bc -o kernel.o
+time "$timeout" 120 bin/resident_projection . "${@:1:6}" |
+  "$timeout" 120 "$tc/llvm/bin/opt" -passes='verify,default<O3>' - -o - |
+  "$timeout" 120 "$tc/llvm/bin/llc" -O3 -filetype=obj - -o kernel.o
 lib=$tc/llvm/lib
 "$timeout" 90 "$tc/llvm/bin/clang++" -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
   -mmacosx-version-min=15.0 -O3 -std=c++23 -fobjc-arc -Wall -Wextra -Werror \
-  -fuse-ld=lld -nostdlib++ "$here/consume.mm" "-DARRAY_ENTRY=${entry}_dispatch" "-I$root/runtime" \
+  -fuse-ld=lld -nostdlib++ "$here/consume.mm" "-I$root/runtime" \
   kernel.o "$runtime/libidris_rt.a" "$tc/sysroot/usr/lib/libgmp.a" \
   "$lib/libc++.a" "$lib/libc++abi.a" -framework Foundation -o consume
 shift 6

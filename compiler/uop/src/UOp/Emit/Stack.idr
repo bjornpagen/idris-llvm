@@ -56,7 +56,7 @@ llvmOptions src target imports result =
   let run = src.intent in MkLlvmEmitOptions target run.checked run.improve run.debug
                        run.programName imports (emissionRoles result)
 
-export
+public export
 data Image : (0 src : SourceGraph hw imports) -> (0 kind : ImageKind) -> (0 opts : LlvmEmitOptions) -> Type where
   Rendering : {0 src : SourceGraph hw imports} -> {0 tp : TargetProfile} ->
               (p : PipelineResult imports hw src) -> (0 same : tp.hw = hw) ->
@@ -67,15 +67,6 @@ data Image : (0 src : SourceGraph hw imports) -> (0 kind : ImageKind) -> (0 opts
 export
 (.result) : {0 src : SourceGraph hw imports} -> Image src kind opts -> PipelineResult imports hw src
 (.result) (Rendering result _ _ _ _) = result
-
-export
-renderImage : (src : SourceGraph hw imports) -> (tp : TargetProfile) -> (imports' : RustRegistry) ->
-              (planned : PipelineResult imports hw src) -> (0 same : tp.hw = hw) -> (0 registry : imports' = imports) ->
-              (0 managed : Managed (hwBackend hw) src.product) -> (0 permission : Permission src) ->
-              (0 physical : machineOutput src.intent.artifact = True) ->
-              Image src src.product (llvmOptions src tp imports' planned)
-renderImage src tp _ planned same Refl managed permission physical =
-  Rendering {src} {tp} planned same managed permission physical
 
 export
 (.redZoneBytes) : TargetProfile -> Nat

@@ -480,7 +480,6 @@ public export
 record LowerState where
   constructor MkLowerState
   world : CheckedWorld
-  useSites : SortedMap FnId (List CarrierOutcome)
   scratchBuf  : Buffer
   nextSum     : Nat
   polySums    : SortedMap (List KeyNode) Nat
@@ -491,7 +490,7 @@ record LowerState where
   fnMap       : StringMap SpecStatus
   instances   : Specializations
   operandMap  : SortedMap Operand Operand
-  fnGraphs    : SortedMap FnId FnGraph
+  bodies      : SortedMap FnId BuiltBody
   actionFlows : SortedMap FnId ActionFlow
   specStack   : SpecStack
   userMods    : List ModuleIdent
@@ -505,7 +504,6 @@ record LowerState where
   traceLower  : Bool
   polyMems         : IntMap (List PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
-  premiseSites     : SortedMap FnId Sites
   rustImports      : RustRegistry
   receiptTyMap     : NameMap (Maybe ReceiptSpec)
   ioNewtypeTyMap   : NameMap (Maybe IONewtypeSpec)
@@ -520,9 +518,9 @@ record LowerState where
 export
 initialLowerState : CheckedWorld -> Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
 initialLowerState world buf mods tracing imports =
-  MkLowerState world empty buf 0 empty (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
+  MkLowerState world buf 0 empty (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
     empty empty NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty
     imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty (0, empty)
 
@@ -559,9 +557,8 @@ newFn stem params retTy = do
 -- An expanded dispatcher can reuse an old node number for a different
 -- application. Publish the finished graph and replace its origins together.
 export
-installBody : FnBuilder -> FnGraph -> LowerState -> LowerState
-installBody builder graph = { fnGraphs $= insert graph.fnId graph, premiseSites $= insert graph.fnId (sitesFor builder)
-                            , useSites $= insert graph.fnId (carrierSites builder) }
+installBody : BuiltBody -> LowerState -> LowerState
+installBody body = { bodies $= SortedMap.insert (bodyGraph body).fnId body }
 
 public export
 LowerM : Type -> Type
@@ -609,7 +606,7 @@ finishSubE : RegionEnd -> Either FrontErr (RegionId, FnBuilder)
 finishSubE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishSubRegion end)
 
 export total
-finishRootE : RegionEnd -> Either FrontErr FnGraph
+finishRootE : RegionEnd -> Either FrontErr BuiltBody
 finishRootE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishRoot end)
 
 public export
@@ -617,7 +614,7 @@ finishSubRegionM : RegionEnd -> LowerM (RegionId, FnBuilder)
 finishSubRegionM end = pure (finishSubE end)
 
 public export
-finishRootM : RegionEnd -> LowerM FnGraph
+finishRootM : RegionEnd -> LowerM BuiltBody
 finishRootM end = pure (finishRootE end)
 
 public export

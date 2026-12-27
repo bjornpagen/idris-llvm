@@ -62,7 +62,12 @@ static bool validIndices(NSString *role, NSData *storage, NSDictionary *op) {
   return !offsets || previous == entries;
 }
 
-extern "C" void ARRAY_ENTRY(void **, int64_t begin, int64_t end);
+struct CpuProduct {
+  void (*dispatch)(void **, int64_t, int64_t);
+  const uint8_t *description;
+  uint64_t size;
+};
+extern "C" const CpuProduct idris_cpu_product;
 
 int main(int argc, char **argv) {
   @autoreleasepool {
@@ -83,8 +88,8 @@ int main(int argc, char **argv) {
       return 1;
     };
     NSError *error = nil;
-    NSData *raw = [NSData dataWithContentsOfFile:@"plan.json"];
-    if (!raw) return fail(@"missing plan.json");
+    const auto& product = idris_cpu_product;
+    NSData *raw = [NSData dataWithBytes:product.description length:product.size];
     NSDictionary *plan = [NSJSONSerialization JSONObjectWithData:raw options:0 error:&error];
     if (!plan) return fail(error.localizedDescription);
     NSDictionary *op = plan[@"operation"];
@@ -146,7 +151,7 @@ int main(int argc, char **argv) {
     int64_t span = std::max<int64_t>(1, rows);
     if (argc == 4 && !positive(argv[3], span)) return 2;
     IdrisRtRowPlan rowPlan{};
-    if (!idris_rt_shard_prepare_rows(&rowPlan, rows, span, ARRAY_ENTRY))
+    if (!idris_rt_shard_prepare_rows(&rowPlan, rows, span, product.dispatch))
       return fail(@"invalid CPU row plan");
     auto closePool = [](IdrisRtShardRuntime *rt) { idris_rt_shard_shutdown(rt, nullptr, nullptr); };
     IdrisRtShardRequest request{width, width, 0, 0};
