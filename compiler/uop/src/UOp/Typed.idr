@@ -20,7 +20,6 @@ import Data.List.Elem
 import Data.Nat
 import Data.Vect
 import UOp.Bits
-import UOp.Effects
 import UOp.ExtSym
 import public UOp.Module
 import UOp.Op

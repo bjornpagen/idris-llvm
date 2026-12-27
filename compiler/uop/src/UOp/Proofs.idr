@@ -238,14 +238,8 @@ castFacts (CTUIToFP {flt = AFF16})  = (Refl, Refl)
 castFacts (CTUIToFP {flt = AFBF16}) = (Refl, Refl)
 castFacts (CTUIToFP {flt = AFF32})  = (Refl, Refl)
 castFacts (CTUIToFP {flt = AFF64})  = (Refl, Refl)
-castFacts (CTFPToSI {flt = AFF16})  = (Refl, Refl)
-castFacts (CTFPToSI {flt = AFBF16}) = (Refl, Refl)
-castFacts (CTFPToSI {flt = AFF32})  = (Refl, Refl)
-castFacts (CTFPToSI {flt = AFF64})  = (Refl, Refl)
-castFacts (CTFPToUI {flt = AFF16})  = (Refl, Refl)
-castFacts (CTFPToUI {flt = AFBF16}) = (Refl, Refl)
-castFacts (CTFPToUI {flt = AFF32})  = (Refl, Refl)
-castFacts (CTFPToUI {flt = AFF64})  = (Refl, Refl)
+castFacts (CTFPToSI {flt}) = rewrite decideArithFloatJust flt in rewrite floatImmediate flt in (Refl, Refl)
+castFacts (CTFPToUI {flt}) = rewrite decideArithFloatJust flt in rewrite floatImmediate flt in (Refl, Refl)
 castFacts (CTBitcast bc) = go bc
   where
     go : {0 x, y : Ty} -> (c : CanBitcast x y) -> CastFacts CastBitcast x y

@@ -548,11 +548,8 @@ public export
 decideBinInt : (op : AluOp) -> ({w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) (TInt w s)) ->
                (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideBinInt _ ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
-  case (decEqWidth w1 w2, decEqWidth w1 w3) of
-    (Yes Refl, Yes Refl) =>
-      case (decEqSignedness s1 s2, decEqSignedness s1 s3) of
-        (Yes Refl, Yes Refl) => Just (ATBin ctor)
-        _ => Nothing
+  case (decEqWidth w1 w2, decEqWidth w1 w3, decEqSignedness s1 s2, decEqSignedness s1 s3) of
+    (Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Just (ATBin ctor)
     _ => Nothing
 decideBinInt _ _ _ _ = Nothing
 
@@ -561,11 +558,8 @@ decideBinSigned : (op : AluOp) -> (sgn : Signedness) ->
                   ({w : Width} -> AluTyping op [TInt w sgn, TInt w sgn] (TInt w sgn)) ->
                   (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideBinSigned _ sgn ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
-  case (decEqWidth w1 w2, decEqWidth w1 w3) of
-    (Yes Refl, Yes Refl) =>
-      case (decEqSignedness s1 sgn, decEqSignedness s2 sgn, decEqSignedness s3 sgn) of
-        (Yes Refl, Yes Refl, Yes Refl) => Just ctor
-        _ => Nothing
+  case (decEqWidth w1 w2, decEqWidth w1 w3, decEqSignedness s1 sgn, decEqSignedness s2 sgn, decEqSignedness s3 sgn) of
+    (Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Just ctor
     _ => Nothing
 decideBinSigned _ _ _ _ _ = Nothing
 
@@ -610,11 +604,8 @@ public export
 decideVecZip : (op : AluOp) -> ({n : Nat} -> {el : Ty} -> {auto 0 sc : IsPrimScalar el} -> AluBinTyping op (TVec n el) (TVec n el) (TVec n el)) ->
                (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideVecZip _ ctor [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
-  case (decidePrimScalar e1, decEq n1 n2, decEq n1 n3) of
-    (Just sc, Yes Refl, Yes Refl) =>
-      case (decEqTy e1 e2, decEqTy e1 e3) of
-        (Yes Refl, Yes Refl) => Just (ATBin (ctor {sc}))
-        _ => Nothing
+  case (decidePrimScalar e1, decEq n1 n2, decEq n1 n3, decEqTy e1 e2, decEqTy e1 e3) of
+    (Just sc, Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Just (ATBin (ctor {sc}))
     _ => Nothing
 decideVecZip _ _ _ _ = Nothing
 
@@ -694,19 +685,13 @@ decideAluTyping AluFMul       args r = decideBinFloat     AluFMul      ABTFMul  
 decideAluTyping AluFDiv       args r = decideBinFloat     AluFDiv      ABTFDiv  args r
 decideAluTyping AluFPow       args r = decideBinFloat     AluFPow      ABTFPow  args r
 decideAluTyping AluFma        [t1, t2, t3] r =
-  case decideArithFloat t1 of
-    Just flt =>
-      case (decEqTy t1 t2, decEqTy t1 t3, decEqTy t1 r) of
-        (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTFma {flt}))
-        _ => Nothing
-    Nothing => Nothing
+  case (decideArithFloat t1, decEqTy t1 t2, decEqTy t1 t3, decEqTy t1 r) of
+    (Just flt, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTFma {flt}))
+    _ => Nothing
 decideAluTyping AluFma        _ _ = Nothing
 decideAluTyping (AluLop3 _)   [TInt w1 s1, TInt w2 s2, TInt w3 s3] (TInt w4 s4) =
-  case (decEqWidth w1 w2, decEqWidth w1 w3, decEqWidth w1 w4) of
-    (Yes Refl, Yes Refl, Yes Refl) =>
-      case (decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
-        (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTLop3)
-        _ => Nothing
+  case (decEqWidth w1 w2, decEqWidth w1 w3, decEqWidth w1 w4, decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
+    (Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTLop3)
     _ => Nothing
 decideAluTyping (AluLop3 _)   _ _ = Nothing
 decideAluTyping AluPrmt       [TInt W32 s1, TInt W32 s2, TInt W32 s3] (TInt W32 s4) =
@@ -725,11 +710,8 @@ decideAluTyping AluExtract    [TVec _ el, TInt _ _] r =
     _                   => Nothing
 decideAluTyping AluExtract    _ _ = Nothing
 decideAluTyping AluInsert     [TVec n el, el', TInt _ _] (TVec n' el'') =
-  case (decidePrimScalar el, decEq n n') of
-    (Just sc, Yes Refl) =>
-      case (decEqTy el el', decEqTy el el'') of
-        (Yes Refl, Yes Refl) => Just (ATTernary (ATTInsert {sc}))
-        _ => Nothing
+  case (decidePrimScalar el, decEq n n', decEqTy el el', decEqTy el el'') of
+    (Just sc, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTInsert {sc}))
     _ => Nothing
 decideAluTyping AluInsert     _ _ = Nothing
 decideAluTyping AluZipLo      args r = decideVecZip       AluZipLo ABTZipLo args r
@@ -851,17 +833,11 @@ data CastTyping : CastOp -> Ty -> Ty -> Type where
                      CastTyping CastNumNarrow a b
 
 public export
-asIntTy : (t : Ty) -> Maybe (w : Width ** s : Signedness ** t = TInt w s)
-asIntTy (TInt w s) = Just (w ** s ** Refl)
-asIntTy _          = Nothing
-
-public export
 asIntOfWidth : (w : Width) -> (t : Ty) -> Maybe (s : Signedness ** t = TInt w s)
-asIntOfWidth w t = case asIntTy t of
-  Just (w2 ** s ** Refl) => case decEqWidth w w2 of
-    Yes Refl => Just (s ** Refl)
-    No  _    => Nothing
-  Nothing => Nothing
+asIntOfWidth w (TInt w2 s) = case decEqWidth w w2 of
+  Yes Refl => Just (s ** Refl)
+  No  _    => Nothing
+asIntOfWidth _ _ = Nothing
 
 public export
 bitcastFromInt : (w : Width) -> (s : Signedness) -> (b : Ty) -> Maybe (CanBitcast (TInt w s) b)
@@ -980,12 +956,6 @@ castFinBoundRequired : CastOp -> Ty -> Ty -> Maybe Bits64
 castFinBoundRequired CastBitcast (TInt w Unsigned) (TFin b) =
   if w == finBoundWidth b && isValidFinBound b then Just b else Nothing
 castFinBoundRequired _ _ _ = Nothing
-
-||| Whether a cast has a runtime domain precondition on its source operand
-||| (`GuardFinite` for float-to-int, or `< b` for `uN -> TFin b`).
-public export
-castHasPrecondition : CastOp -> Ty -> Ty -> Bool
-castHasPrecondition op a b = castNeedsFinite op || isJust (castFinBoundRequired op a b)
 
 ||| Certified evidence justifying narrowing an unsigned word
 ||| `TInt (finBoundWidth b) Unsigned` into `TFin b`.
@@ -1539,10 +1509,6 @@ foldArithmetic : FoldPermission -> FpContract
 foldArithmetic (Ordered c)      = c
 foldArithmetic (NonEmptyTree c) = c
 foldArithmetic (PaddedTree c _) = c
-
-export
-mayContract : FoldPermission -> Bool
-mayContract p = (foldArithmetic p).allowFma
 
 export
 mayReassociate : FoldPermission -> Bool

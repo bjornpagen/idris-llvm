@@ -153,12 +153,6 @@ instrProps (InstExtCall (RustCall _))     = callRow
 public export localEffects : Instruction -> Effects
 localEffects ins = (instrProps ins).effects
 
-public export instrMemory : Instruction -> InstrMemory
-instrMemory ins = (instrProps ins).memory
-
-public export instrOwnership : Instruction -> InstrOwnership
-instrOwnership ins = (instrProps ins).ownership
-
 public export instrInvalidatesHeapReads : Instruction -> Bool
 instrInvalidatesHeapReads ins = (instrProps ins).invalidatesHeapReads
 
@@ -175,12 +169,6 @@ instrDroppable ins = not (instrProps ins).mustKeep
 
 public export instrLlvmAttrs : Instruction -> LlvmInstrAttrs
 instrLlvmAttrs ins = (instrProps ins).llvm
-
-public export instrNoFree : Instruction -> Bool
-instrNoFree ins = (instrProps ins).llvm.noFree
-
-public export instrNoSync : Instruction -> Bool
-instrNoSync ins = (instrProps ins).llvm.noSync
 
 public export instrMustProgress : Instruction -> Bool
 instrMustProgress ins = (instrProps ins).llvm.mustProgress
