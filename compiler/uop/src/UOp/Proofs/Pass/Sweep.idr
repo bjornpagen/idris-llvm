@@ -237,31 +237,42 @@ public export
 0 CafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) -> Type
 CafWrapSteps retTy oldRoot newRoot mId fId rId =
   (prog : List FnGraph) -> (self : FnGraph) -> (h : Heap) ->
-  let mNd = (mkStmtNode mId (TMemo retTy) newRoot [] (InstMemoDelay True oldRoot)).node
-      fNd = (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
-      rNd = (mkTermNode rId newRoot [fId] InstReturn).node
-      memoAddr : Addr (Memos retTy)
-      memoAddr = At h.next
-      h1 : Heap
-      h1 = snd (allocMemo (Delayed self oldRoot []) h)
-      hForcing : Heap
-      hForcing = put memoAddr (Live 0 Forcing) h1
-  in ( next prog self mNd [] h = Done (Right (VMemo memoAddr, h1))
-     , next prog self fNd [(TMemo retTy ** VMemo memoAddr)] h1 =
-         Apart self oldRoot [] hForcing
-           (\v, h2 => orFault h2 (do
-             x <- found retTy (Leaving oldRoot) v
-             (_, cache) <- contents memoAddr h2
-             map (x,) (dupVal (retTy ** x) (cache (Forced x)))))
-     , (v : Val) -> next prog self rNd [v] h = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
+  ( next prog self (mkStmtNode mId (TMemo retTy) newRoot [] (InstMemoDelay True oldRoot)).node [] h
+      = Done (Right (VMemo (At h.next), snd (allocMemo {t = retTy} (Delayed self oldRoot []) h)))
+  , next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+      [(TMemo retTy ** VMemo (At h.next))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))
+      = Apart self oldRoot [] (put (At h.next) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h)))
+          (\v, h2 => orFault h2 (do
+            x <- found retTy (Leaving oldRoot) v
+            (_, cache) <- contents (the (Addr (Memos retTy)) (At h.next)) h2
+            map (x,) (dupVal (retTy ** x) (cache (Forced x)))))
+  , (v : Val) -> next prog self (mkTermNode rId newRoot [fId] InstReturn).node [v] h
+      = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
+
+0 cafForceStep : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
+                 (prog : List FnGraph) -> (self : FnGraph) -> (nx : Nat) ->
+                 (objs : List (Nat, (j : Kind ** State j))) ->
+                 (cafs : List (CtorTag, (e : Ty ** Addr (Arrays e)))) ->
+                 (frames : List Frame) -> (traceRev : List Event) ->
+                 (allocsMade, rcOpsCount : Nat) -> (uncounted : List Nat) ->
+                 (0 ok : decEqTy retTy retTy = Yes Refl) ->
+                 (0 eqNx : (nx == nx) = True) ->
+                 next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+                   [(TMemo retTy ** VMemo (At nx))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+                 = Apart self oldRoot [] (put (At nx) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
+                     (\v, h2 => orFault h2 (do
+                       x <- found retTy (Leaving oldRoot) v
+                       (_, cache) <- contents (the (Addr (Memos retTy)) (At nx)) h2
+                       map (x,) (dupVal (retTy ** x) (cache (Forced x)))))
+cafForceStep _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ok eqNx = rewrite ok in rewrite eqNx in Refl
 
 export
 0 cafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
                  CafWrapSteps retTy oldRoot newRoot mId fId rId
-cafWrapSteps retTy oldRoot newRoot mId fId rId prog self h
+cafWrapSteps retTy oldRoot newRoot mId fId rId prog self (MkHeap nx objs cs frs tr am rc unc)
   with (decEqTy retTy retTy) proof ok
   _ | No no = void (no Refl)
-  _ | Yes Refl = rewrite equalNatSelf h.next in rewrite ok in (Refl, Refl, \_ => Refl)
+  _ | Yes Refl = (Refl, cafForceStep retTy oldRoot newRoot mId fId prog self nx objs cs frs tr am rc unc ok (equalNatSelf nx), \_ => Refl)
 
 failing "Mismatch between"
   0 negCafWrapWrongRoot : (retTy : Ty) -> (r1, r2, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
@@ -275,12 +286,12 @@ public export
 TailToCallSteps retTy rgnId termId callId callee args =
   (prog : List FnGraph) -> (self, target : FnGraph) -> (vs : List Val) -> (h : Heap) ->
   find (\f => f.fnId == callee) prog = Just target ->
-  let tailNd = (mkTermNode termId rgnId args (InstTailCall callee)).node
-      callNd = (mkStmtNode callId retTy rgnId args (InstCall callee) {result = Refl}).node
-      retNd  = (mkTermNode termId rgnId [callId] InstReturn).node
-  in ( next prog self tailNd vs h = Leaves (StopFault (FaultMisplaced OpTailCall) h) (Become target)
-     , next prog self callNd vs h = Apart target target.root vs h (\v, h1 => orFault h1 (map (, h1) (found retTy (Leaving target.root) v)))
-     , (v : Val) -> next prog self retNd [v] h = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
+  ( next prog self (mkTermNode termId rgnId args (InstTailCall callee)).node vs h
+      = Leaves (StopFault (FaultMisplaced OpTailCall) h) (Become target)
+  , next prog self (mkStmtNode callId retTy rgnId args (InstCall callee) {result = Refl}).node vs h
+      = Apart target target.root vs h (\v, h1 => orFault h1 (map (, h1) (found retTy (Leaving target.root) v)))
+  , (v : Val) -> next prog self (mkTermNode termId rgnId [callId] InstReturn).node [v] h
+      = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
 
 export
 0 tailToCallSteps : (retTy : Ty) -> (rgnId : RegionId) -> (termId, callId : UOpId) ->
