@@ -463,11 +463,15 @@ public export
 strictlyLinearNotSendable env t h =
   rewrite strictlyLinearInspectNone LocalOnly (Left Refl) t h (visitSum LocalOnly env env.sums) [] in Refl
 
+0 leftNothing : {0 a, b : Type} -> {0 m : Maybe a} -> {0 f : a -> Maybe b} ->
+                m = Nothing -> (m >>= f) = Nothing
+leftNothing Refl = Refl
+
 public export
 0 strictlyLinearNotPromotable : (sid : Nat) -> (t : Ty) -> isStrictlyLinearTy t = True ->
                                 promotionDependencies (MkSumMeta sid [[t]] False) = Nothing
 strictlyLinearNotPromotable sid t h =
-  rewrite strictlyLinearInspectNone PromisedCell (Right Refl) t h (\s, ids => Just (s :: ids)) [] in Refl
+  leftNothing (strictlyLinearInspectNone PromisedCell (Right Refl) t h _ [])
 
 public export
 0 zeroSlotCoherent :
