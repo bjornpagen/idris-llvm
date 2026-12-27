@@ -69,12 +69,13 @@ pickSpan cap rem cPos rPos with (lte cap rem) proof eq
 verifyStream : File -> Buffer -> Nat -> IO (Either FileError Bool)
 verifyStream file expected totalBytes = do
   Right sz <- fileSize file | Left err => pure (Left err)
-  if sz /= cast totalBytes then pure (Right False) else case totalBytes of
-    Z => pure (Right True)
-    S r0 => do
-      let MkSpan bufCap capPos _ = pickSpan 65536 (S r0) (LTESucc LTEZero) (LTESucc LTEZero)
-      Just chunk <- newBuffer (cast bufCap) | Nothing => pure (Left FileReadError)
-      go chunk (S r0) bufCap capPos 0 (S r0) Refl (sizeAccessible (S r0))
+  if sz /= cast totalBytes then pure (Right False) else do
+    let Element bufCap capPos = the (Subset Nat (LT Z)) $ case totalBytes of
+          Z    => Element 1 (LTESucc LTEZero)
+          S r0 => let MkSpan c p _ = pickSpan 65536 (S r0) (LTESucc LTEZero) (LTESucc LTEZero)
+                  in Element c p
+    Just chunk <- newBuffer (cast bufCap) | Nothing => pure (Left FileReadError)
+    go chunk totalBytes bufCap capPos 0 totalBytes Refl (sizeAccessible totalBytes)
   where
     go : Buffer -> (0 tot : Nat) -> (bufCap : Nat) -> (0 capPos : LT Z bufCap) ->
          (base, rem : Nat) -> (0 eq : base + rem = tot) ->
