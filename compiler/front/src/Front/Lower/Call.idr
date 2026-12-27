@@ -255,7 +255,7 @@ mutual
     bindL (buildSumArms loc fc basis srcSid dstSid srcP srcTyTm rest dstTyTm dstInfo b1) $ \((more, b2) ** tlPrf) =>
       ok (((cast sc.ctorId, armR) :: more, b2) ** ArmsCons hdPrf tlPrf)
 
-  ensureSumTransportFn : FC -> Basis -> CastEnd src -> SumInfo -> CastEnd dst -> SumInfo -> LowerM FnInfo
+  ensureSumTransportFn : FC -> Basis -> CastEnd src -> SumInfo -> CastEnd dst -> SumInfo -> LowerM {world} FnInfo
   ensureSumTransportFn fc basis (AtBounds srcTyTm _) srcInfo (AtBounds dstTyTm _) dstInfo = do
     Right src <- shapeId fc (TSum srcInfo.sumId) srcTyTm | Left err => failE err
     Right dst <- shapeId fc (TSum dstInfo.sumId) dstTyTm | Left err => failE err
@@ -277,8 +277,9 @@ mutual
         initTransport info building key (initFnBuilder info) Refl
     where
       initTransport : (fnI : FnInfo) -> String -> String -> (init : (List UOpId, FnBuilder)) ->
-                      (0 initEq : initFnBuilder fnI = init) -> LowerM {world} FnInfo
+                      (0 initEq : initFnBuilder fnI = init) -> Core (Either FrontErr FnInfo)
       initTransport fnI building key ([srcP], b0) initEq = do
+        let loc = fcToLoc fc
         update LSt { fnMap $= StringMap.insert building (SpecPending fnI)
                             . StringMap.insert key (SpecPending fnI) }
         let reject : FrontErr -> Core (Either FrontErr FnInfo)
@@ -310,12 +311,14 @@ mutual
                                 No _ => bad
                                 Yes retOk => case decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys of
                                   Nothing => bad
-                                  Just fTysEq => do
-                                    let (_, acc) = sealSumSole srcInfo.sumId dstInfo.sumId inSrc inDst dstSum paramOk retOk initEq (rewrite sym fTysEq in flds) built sealed
-                                    st' <- get LSt
-                                    st'.installSupport body acc
-                                    update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved fnI) }
-                                    ok fnI
+                                  Just fTysEq => case decEqFnInfo (bodyInfo body) fnI of
+                                    No _ => bad
+                                    Yes infoEq => do
+                                      let 0 acc = Builtin.snd (sealSumSole srcInfo.sumId dstInfo.sumId inSrc inDst dstSum paramOk retOk (rewrite infoEq in initEq) (rewrite sym fTysEq in flds) built sealed)
+                                      st' <- get LSt
+                                      st'.installSupport body acc
+                                      update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved fnI) }
+                                      ok fnI
           cs => case checkE (emitTag loc srcP b0) of
             Left err => reject err
             Right (Element (tagU, b1) tagged) =>
@@ -326,10 +329,11 @@ mutual
                     case finishRootProofE (BranchOn tagU arms defR, b3) of
                       Left err => reject err
                       Right (Element body sealed) =>
-                        case (decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
+                        case (decEqFnInfo (bodyInfo body) fnI,
+                              decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
                               decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
-                          (Yes paramOk, Yes retOk) => do
-                            let (_, acc) = sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk initEq tagged armsOk defOk sealed
+                          (Yes infoEq, Yes paramOk, Yes retOk) => do
+                            let 0 acc = Builtin.snd (sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk (rewrite infoEq in initEq) tagged armsOk defOk sealed)
                             st' <- get LSt
                             st'.installSupport body acc
                             update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved fnI) }
