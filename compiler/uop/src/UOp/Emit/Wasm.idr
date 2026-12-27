@@ -247,12 +247,15 @@ cmpLt m n with (lte (S m) n) proof p
   _ | True  = IsLt (lteBoolSound (S m) n p)
   _ | False = NotLt (fromLteSucc (lteFalseGe (S m) n p))
 
-splitMid : (sp : Nat) -> (0 ge2 : LTE 2 sp) -> Subset Nat (\k => (LTE 1 k, LT k sp))
+data MidSplit : (0 sp : Nat) -> Type where
+  MkMidSplit : (mid : Nat) -> (0 ge1 : LTE 1 mid) -> (0 lt : LT mid sp) -> MidSplit sp
+
+splitMid : (sp : Nat) -> (0 ge2 : LTE 2 sp) -> MidSplit sp
 splitMid sp ge2 =
   let m = divNatNZ sp 2 ItIsSucc
   in case (cmpLt 0 m, cmpLt m sp) of
-       (IsLt gt0, IsLt ltSp) => Element m (gt0, ltSp)
-       _                     => Element 1 (LTESucc LTEZero, ge2)
+       (IsLt gt0, IsLt ltSp) => MkMidSplit m gt0 ltSp
+       _                     => MkMidSplit 1 (LTESucc LTEZero) ge2
 
 -- Balanced interval trie over the bounded slot domain `[0, sp)` tracking
 -- the exact count of still-unseen slots in the type index.
@@ -278,14 +281,16 @@ splitPair : (sp : Nat) -> (0 acc : SizeAccessible sp) -> (0 ge2 : LTE 2 sp) ->
             (idx : Nat) -> (0 idxIn : LT idx sp) -> (sid : Nat) -> (shape : WireShape) ->
             ClaimRes sp (minus sp 1)
 splitPair sp (Access rec) ge2 s sIn prevSid prevShape idx idxIn sid shape =
-  let Element mid (mGe1, mLt) = splitMid sp ge2
+  let MkMidSplit mid mGe1 mLt = splitMid sp ge2
       rSpan = minus sp mid
-      rLt : LT rSpan sp = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
+      0 rLt : LT rSpan sp
+      rLt = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
   in case (cmpLt s mid, cmpLt idx mid) of
        (IsLt sL, IsLt idxL) =>
-         let mGe2 : LTE 2 mid = case cmpLt idx s of
+         let 0 mGe2 : LTE 2 mid
+             mGe2 = case cmpLt idx s of
                IsLt lt  => ge2OfLtLt idx s mid lt sL
-               NotLt le => case cmpLt s idx of
+               NotLt _  => case cmpLt s idx of
                  IsLt lt => ge2OfLtLt s idx mid lt idxL
                  NotLt _ => ge2
          in case splitPair mid (rec mid mLt) mGe2 s sL prevSid prevShape idx idxL sid shape of
@@ -293,21 +298,26 @@ splitPair sp (Access rec) ge2 s sIn prevSid prevShape idx idxIn sid shape =
               Matched             => Matched
               Refused why         => Refused why
        (IsLt sL, NotLt idxR) =>
-         let idxInR : LT (minus idx mid) rSpan = ltRightOfSplit idx mid sp idxR idxIn
+         let 0 idxInR : LT (minus idx mid) rSpan
+             idxInR = ltRightOfSplit idx mid sp idxR idxIn
              lLeaf = OneSeen s sL prevSid prevShape
              rLeaf = OneSeen (minus idx mid) idxInR sid shape
          in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
        (NotLt sR, IsLt idxL) =>
-         let sInR : LT (minus s mid) rSpan = ltRightOfSplit s mid sp sR sIn
+         let 0 sInR : LT (minus s mid) rSpan
+             sInR = ltRightOfSplit s mid sp sR sIn
              lLeaf = OneSeen idx idxL sid shape
              rLeaf = OneSeen (minus s mid) sInR prevSid prevShape
          in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
        (NotLt sR, NotLt idxR) =>
-         let sInR : LT (minus s mid) rSpan = ltRightOfSplit s mid sp sR sIn
-             idxInR : LT (minus idx mid) rSpan = ltRightOfSplit idx mid sp idxR idxIn
-             rGe2 : LTE 2 rSpan = case cmpLt idx s of
+         let 0 sInR : LT (minus s mid) rSpan
+             sInR = ltRightOfSplit s mid sp sR sIn
+             0 idxInR : LT (minus idx mid) rSpan
+             idxInR = ltRightOfSplit idx mid sp idxR idxIn
+             0 rGe2 : LTE 2 rSpan
+             rGe2 = case cmpLt idx s of
                IsLt lt  => ge2OfLtLt (minus idx mid) (minus s mid) rSpan (subLtSub idx s mid idxR lt) sInR
-               NotLt le => case cmpLt s idx of
+               NotLt _  => case cmpLt s idx of
                  IsLt lt => ge2OfLtLt (minus s mid) (minus idx mid) rSpan (subLtSub s idx mid sR lt) idxInR
                  NotLt _ => ge2
          in case splitPair rSpan (rec rSpan rLt) rGe2 (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape of
@@ -340,7 +350,8 @@ claimSlot sp (Split leftSpan lGe1 lLt l r) idx idxIn sid shape =
       Refused why         => Refused why
     NotLt idxR =>
       let rSpan = minus sp leftSpan
-          idxInR : LT (minus idx leftSpan) rSpan = ltRightOfSplit idx leftSpan sp idxR idxIn
+          0 idxInR : LT (minus idx leftSpan) rSpan
+          idxInR = ltRightOfSplit idx leftSpan sp idxR idxIn
       in case claimSlot rSpan r (minus idx leftSpan) idxInR sid shape of
            Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (rewrite plusSuccRightSucc _ _ in cong (_ +) stepR)
            Matched             => Matched
@@ -392,14 +403,14 @@ descriptors ctx defs fs = do
     go defIdx slots (MkPendingSlot si shape :: rest) back (Access rec) = do
       (txt, moreFields) <- sumSpec ctx defIdx si shape
       MkDiscoverRes slots' back' dec <- discover defIdx slots back moreFields
-      let lt = workStepLt _ _ (length rest) (length back') (length back) dec
+      let 0 lt = workStepLt _ _ (length rest) (length back') (length back) dec
       (txt ::) <$> go defIdx slots' rest back' (rec _ lt)
     go defIdx slots [] back (Access rec) with (reverse back) proof revEq
       _ | [] = Right []
       _ | (MkPendingSlot si shape :: rest) = do
         (txt, moreFields) <- sumSpec ctx defIdx si shape
         MkDiscoverRes slots' back' dec <- discover defIdx slots [] moreFields
-        let lt = workFlipStepLt _ _ (length rest) (length back') back (cong length revEq) dec
+        let 0 lt = workFlipStepLt _ _ (length rest) (length back') back (cong length revEq) dec
         (txt ::) <$> go defIdx slots' rest back' (rec _ lt)
 
 callWasm : EmitCtx s -> RtSym -> List LlvmVal -> ST s LlvmVal
