@@ -305,14 +305,15 @@ Footprint : Type
 Footprint = SM.SortedMap FnId (String, ReturnLaw)
 
 public export
-record RoutePlan where
+record RoutePlan (0 before : UIRModule) where
   constructor MkRoutePlan
   selected    : Demands
   obligations : Footprint
-  foldMid     : Maybe UIRModule
+  foldSynth   : Maybe (FoldSynthesis before)
   transfers   : List DirectTransferStep
 
-routes : PromotedCalls imports -> Either DirectError (Maybe RoutePlan)
+routes : (calls : PromotedCalls imports) ->
+         Either DirectError (Maybe (RoutePlan (demandProgram (originalCalls calls))))
 
 export
 data DirectReturns : (0 src : SourceGraph hw imports) -> (0 calls : PromotedCalls imports) -> (0 selected : Demands) -> Type where
@@ -923,13 +924,13 @@ certifyDirectTransfers before after steps = do
   Right (Element () (MkDirectTransferBatch wm bFns aFns obs tails bRootsOk aRootsOk bAll aAll noAllocAll certs))
 
 routes calls = do
-  Just (m, observed) <- pure (synthesizeFolds calls)
+  Just fs <- pure (synthesizeFolds calls)
     | Nothing => map (map (\(out, laws, steps) => MkRoutePlan out laws Nothing steps)) (routeDirect (originalCalls calls))
-  let next = observeCalls m
+  let next = observeCalls fs.afterMod
   routed <- routeDirect next
   let (out, transfers, steps) = fromMaybe (next, SM.empty, []) routed
-      laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) transfers observed
-  pure (Just (MkRoutePlan out laws (Just m) steps))
+      laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) transfers fs.observed
+  pure (Just (MkRoutePlan out laws (Just fs) steps))
 
 export
 routeResults : (imports : RustRegistry) -> (0 src : SourceGraph hw imports) -> (calls : PromotedCalls imports) ->
@@ -942,7 +943,7 @@ routeResults imports src calls with (routes calls) proof exact
                    (unchanged (promotedCallsOk calls)))
   _ | Right (Just plan) = do
     let outMod = demandProgram plan.selected
-        baseMod = fromMaybe (demandProgram (originalCalls calls)) plan.foldMid
+        baseMod = maybe (demandProgram (originalCalls calls)) (.afterMod) plan.foldSynth
     _ <- mapFst BrokenTransfer (checkLinked PhPostArrays imports outMod)
     Element () _batch <- certifyDirectTransfers baseMod outMod plan.transfers
     -- @A5 Sweep + @A1 Eval boundary: single-pass batch certificate `_batch` retained erased
