@@ -284,7 +284,7 @@ emitMetalKernel artifact = dispatch (artifactSpec artifact).launch Refl
     dispatch : (lm : LaunchMapping p) -> (0 picked : (artifactSpec artifact).launch = lm) -> Either MetalFault MetalUnit
     dispatch (MapTiledMma m) picked = do
       st <- emitMetalMma artifact m picked
-      let coop = case m.engine of Metal4CoopMatrix => True; _ => False
+      let coop = case m.engine of Metal4CoopMatrix {} => True; _ => False
       Right (Rendered (text st) True coop False False False)
     dispatch (MapSingleGroup _ plan) picked =
       enclosed (emitMetalGroup artifact plan Nothing (rewrite picked in Refl) stmtStep redStep)

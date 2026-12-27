@@ -33,7 +33,6 @@ data MetalFault
   | MetalBf16Fma UOpId
   | MetalScratchLayout UOpId Nat
   | MetalMmaInputs Ty Ty Ty
-  | MetalBlockedTensor Nat
 
 public export
 Show MetalFault where
@@ -48,7 +47,6 @@ Show MetalFault where
   show (MetalBf16Fma u) = "unsupported Metal BF16 FMA: no single-rounding overload at v" ++ show u
   show (MetalScratchLayout u n) = "PTX scratch layout in Metal at v" ++ show u ++ " with " ++ show n ++ " lanes"
   show (MetalMmaInputs ty a b) = "Metal MMA expects " ++ show ty ++ " inputs, got " ++ show a ++ " and " ++ show b
-  show (MetalBlockedTensor n) = "blocked storage of width " ++ show n ++ " cannot form a Metal tensor"
 
 export
 metalArity : UOpNode -> MetalFault

@@ -118,10 +118,6 @@ data PtxFault
   | PtxParamCount Nat Nat | PtxSmLimits
   | PtxCta Nat | PtxShared Nat Nat Nat | PtxTmemTile Nat Nat | PtxTmem Nat
   | PtxGrid GridDim Nat | PtxDivisor GridDim Nat | PtxGridType Nat
-  | PtxStrides (RhsStorage Nat)
-  | PtxWarpShape Nat Nat (Nat, RhsStorage Nat, Nat)
-  | PtxTcShape Nat Nat Nat TcGen05Packing
-  | PtxEpilogue CheckedContractionKind
 
 public export
 Show PtxFault where
@@ -157,11 +153,6 @@ Show PtxFault where
   show (PtxGrid ax n) = "PTX grid outside bounds " ++ dimSuffix ax ++ "=" ++ show n
   show (PtxDivisor ax d) = "PTX dynamic grid divisor mismatch " ++ dimSuffix ax ++ "=" ++ show d
   show (PtxGridType sl) = "non-integer PTX grid parameter " ++ show sl
-  show (PtxStrides rhs) = "PTX MMA requires strided inputs, got " ++ show rhs
-  show (PtxWarpShape k n strides) = "warp MMA requires tight strides and complete eight-halfword packets, got " ++ show (k,n,strides)
-  show (PtxTcShape k n ld plan) = "tcgen05 requires complete K16 panels and a 128x64 CTA with 64 columns, (K,N,ld)=" ++
-    show (k,n,ld) ++ " TMEM=" ++ show plan.tmemCols ++ " (A,B,steps)=" ++ show (plan.stageBA,plan.stageBB,plan.kSteps)
-  show (PtxEpilogue kind) = "PTX MMA requires a dense product without an epilogue, got " ++ show kind
 
 export
 ptxArity : UOpNode -> Either PtxFault a

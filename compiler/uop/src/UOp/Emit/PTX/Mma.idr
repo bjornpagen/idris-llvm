@@ -81,16 +81,13 @@ addRowChunk _ Z = id
 addRowChunk r n = op3 "add.u32" r r (show n)
 
 emitWarpMma : (artifact : GpuArtifact (ProfPtx PtxSm86)) -> PtxParams artifact ->
-              (tile : CheckedContraction (ProfPtx PtxSm86)) -> (p : AmperePacking) ->
-              (0 chosen : (artifactSpec artifact).launch = MapTiledMma tile) -> (0 packed : tile.engine = AmpereMatrix p) ->
+              (tile : CheckedContraction (ProfPtx PtxSm86)) -> (p : AmperePacking) -> (0 ldB : Nat) ->
+              (0 chosen : (artifactSpec artifact).launch = MapTiledMma tile) -> (0 packed : tile.engine = AmpereMatrix p ldB) ->
               Either PtxFault (PtxBody (ProfPtx PtxSm86) artifact)
-emitWarpMma artifact params tile p _ _ = do
+emitWarpMma artifact params tile p _ _ _ = do
   let spec = artifactSpec artifact
-  let RhsStrided tr ldB = tile.rhsStorage | _ => Left (PtxStrides tile.rhsStorage)
-  unless (tile.lhsStride == tile.inner && ldB == (if tr then tile.inner else tile.cols) &&
-          tile.outStride == tile.cols && natMod tile.inner 8 == 0 && (tr || natMod tile.cols 8 == 0))
-    (Left (PtxWarpShape tile.inner tile.cols (tile.lhsStride,tile.rhsStorage,tile.outStride)))
-  let mElem = amperePtxElem p.inTy
+      tr = p.rhsTransposed
+      mElem = amperePtxElem p.inTy
       sc = tile.sched
       stages = sc.pipelineStages
   st1 <- loadValidatedParamsP artifact params
@@ -348,13 +345,10 @@ release (Consumed st) = writeOps st
 
 emitTcGen05 : (artifact : GpuArtifact (ProfPtx (PtxBlackwell arch))) -> PtxParams artifact ->
               (m : CheckedContraction (ProfPtx (PtxBlackwell arch))) -> (plan : TcGen05Packing) ->
-              (0 chosen : (artifactSpec artifact).launch = MapTiledMma m) -> (0 packed : m.engine = TcGen05Matrix plan) ->
+              (tr : Bool) -> (ldB : Nat) ->
+              (0 chosen : (artifactSpec artifact).launch = MapTiledMma m) -> (0 packed : m.engine = TcGen05Matrix plan tr ldB) ->
               Either PtxFault (PtxBody (ProfPtx (PtxBlackwell arch)) artifact)
-emitTcGen05 artifact params m plan _ _ = do
-  let RhsStrided tr ldB = m.rhsStorage | _ => Left (PtxStrides m.rhsStorage)
-  unless (m.inner > 0 && natMod m.inner 16 == 0 && m.outStride >= m.cols && plan.tmemCols == 64 &&
-          plan.stageBA == 4096 && plan.stageBB == 2048 && plan.kSteps == 1)
-     (Left (PtxTcShape m.inner m.cols m.outStride plan))
+emitTcGen05 artifact params m plan tr ldB _ _ = do
   st <- loadValidatedParamsP artifact params
   let param = operandReg (artifactSpec artifact) st
   a <- param m.desc.lhsSlot
@@ -368,8 +362,6 @@ export
 emitTensorMma : (a : GpuArtifact (ProfPtx tier)) -> PtxParams a ->
                 (m : CheckedContraction (ProfPtx tier)) -> (0 chosen : (artifactSpec a).launch = MapTiledMma m) ->
                 Either PtxFault (PtxBody (ProfPtx tier) a)
-emitTensorMma a params m chosen with (m.kind)
-  _ | CkDenseSingle with (m.engine) proof packed
-    _ | AmpereMatrix plan = emitWarpMma a params m plan chosen packed
-    _ | TcGen05Matrix plan = emitTcGen05 a params m plan chosen packed
-  _ | kind = Left (PtxEpilogue kind)
+emitTensorMma a params m chosen with (m.engine) proof packed
+  _ | AmpereMatrix plan ldB     = emitWarpMma a params m plan ldB chosen packed
+  _ | TcGen05Matrix plan tr ldB = emitTcGen05 a params m plan tr ldB chosen packed

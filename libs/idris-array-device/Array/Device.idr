@@ -376,10 +376,10 @@ denseShape kernel slots = do
           (r.rows,r.cols) == dims) (Left "product view shape mismatch")
 
 engine : MatrixEngine p -> Bits64
-engine AppleMatrix = 1
-engine Metal4CoopMatrix = 3
-engine (TcGen05Matrix _) = 9
-engine (AmpereMatrix _) = 1
+engine (AppleMatrix _ _) = 1
+engine (Metal4CoopMatrix _ _) = 3
+engine (TcGen05Matrix _ _ _) = 9
+engine (AmpereMatrix _ _) = 1
 
 features : GpuKernelSpec p -> Bits64
 features s =

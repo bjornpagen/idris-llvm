@@ -252,17 +252,16 @@ tensorView dst ty ptr dims pitch =
   "auto t" ++ dst ++ " = tensor<device " ++ ty ++ ", dextents<int32_t, 2>, tensor_inline>("
     ++ ptr ++ ", dextents<int32_t, 2>(" ++ dims ++ "), array<int32_t, 2>{1, int32_t(" ++ pitch ++ ")});"
 
-emitMetal4CoopTensorMma : MetalMmaPlanInfo (ProfMetal (MetalFamily fam)) -> MetalState -> Either MetalFault MetalState
-emitMetal4CoopTensorMma plan st2 = do
-  let m  = plan.contr
-      tc = m.sched
-  let RhsStrided tr _ = m.rhsStorage | RhsBlockedN width => Left (MetalBlockedTensor width)
-  let inTy  = fmtFragTy m.inputFormat
+emitMetal4CoopTensorMma : Bool -> MetalMmaPlanInfo (ProfMetal (MetalFamily fam)) -> MetalState -> MetalState
+emitMetal4CoopTensorMma tr plan st2 =
+  let m     = plan.contr
+      tc    = m.sched
+      inTy  = fmtFragTy m.inputFormat
       ptr   = \nm => "const_cast<device " ++ inTy ++ "*>(" ++ nm ++ ")"
       bDims = if tr then "int32_t(dim_k), int32_t(dim_n)" else "int32_t(dim_n), int32_t(dim_k)"
       bBase = if tr then "0, int32_t(col_base)" else "int32_t(col_base), 0"
       st2b  = emitLines 1 ["constexpr int32_t BM = " ++ show tc.tileM ++ ", BN = " ++ show tc.tileN ++ ";", matrixDims plan, tileCoordsLine] st2
-  Right $ emitLines 1
+  in emitLines 1
     [ "if (row_base >= dim_m || col_base >= dim_n) { return; }"
     , tensorView "A" inTy (ptr plan.pA.name) "int32_t(dim_k), int32_t(dim_m)" "ld_a"
     , tensorView "B" inTy (ptr plan.pB.name) bDims "ld_b"
@@ -675,13 +674,13 @@ emitMetalMma a m chosen = do
   let emitHdr : MetalState -> MetalState
       emitHdr s = {linesRev := start.linesRev ++ (mmaContractComment plan :: s.linesRev)} start
   case m.engine of
-    Metal4CoopMatrix => emitMetal4CoopTensorMma plan (emitHdr initMetalState)
-    AppleMatrix =>
+    Metal4CoopMatrix tr _ => Right (emitMetal4CoopTensorMma tr plan (emitHdr initMetalState))
+    AppleMatrix _ _ =>
       case plan.kindPlan of
         KindStore store =>
           let helpers = case store of StoreGeGlu {} => emitGeGluHelper initMetalState; _ => initMetalState
           in Right (emitSimdgroupMma plan store (emitHdr helpers))
         KindOnlineVocabStage1 vocabPlan =>
           Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.chunkLaw initMetalState)))
-    AmpereMatrix _ => absurd apple
-    TcGen05Matrix _ => absurd apple
+    AmpereMatrix {} => absurd apple
+    TcGen05Matrix {} => absurd apple

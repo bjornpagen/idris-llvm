@@ -207,25 +207,6 @@ data CheckedContractionKind : Type where
                         (chunkContract : FpContract) -> CheckedContractionKind
 
 public export
-Eq CheckedContractionKind where
-  CkDenseSingle   == CkDenseSingle   = True
-  CkGateUpGeGlu a == CkGateUpGeGlu b = a == b
-  CkOnlineVocabStage1 nc1 w1 it1 sc1 m1 ps1 pw1 pa1 f1 == CkOnlineVocabStage1 nc2 w2 it2 sc2 m2 ps2 pw2 pa2 f2 =
-    nc1 == nc2 && w1 == w2 && it1 == it2 && sc1 == sc2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
-  _ == _ = False
-
-public export
-Show CheckedContractionKind where
-  show CkDenseSingle         = "dense_single"
-  show (CkGateUpGeGlu upOff) = "gate_up_geglu(off=" ++ show upOff ++ ")"
-  show (CkOnlineVocabStage1 nc cc it sc m ps pw pa fpc) =
-    "online_vocab_stage1(chunks=" ++ show nc ++ ",chunkCols=" ++ show cc
-    ++ ",invTemp=p" ++ show it ++ ",softcap=p" ++ show sc
-    ++ maybe "" (\ms => ",mask=p" ++ show ms) m
-    ++ ",partSum=p" ++ show ps ++ ",partW=p" ++ show pw
-    ++ ",partArgmax=p" ++ show pa ++ ",chunkContract=" ++ show fpc ++ ")"
-
-public export
 data AmpereInputTy = AmpereF16 | AmpereBF16
 
 public export
@@ -246,13 +227,26 @@ record TcGen05Packing where
   kSteps   : Nat
   stageBA, stageBB : Nat
 
-||| Profile-indexed matrix engine: cross-profile engines are untypeable.
+||| Profile-indexed matrix engine: cross-profile engines, illegal epilogues, and
+||| blocked non-SIMD layouts are untypeable.
 public export
 data MatrixEngine : GpuProfileId -> Type where
-  AppleMatrix      : MatrixEngine (ProfMetal tier)
-  Metal4CoopMatrix : MatrixEngine (ProfMetal (MetalFamily family))
-  AmpereMatrix     : AmperePacking -> MatrixEngine (ProfPtx PtxSm86)
-  TcGen05Matrix    : TcGen05Packing -> MatrixEngine (ProfPtx (PtxBlackwell arch))
+  AppleMatrix      : CheckedContractionKind -> RhsStorage Nat -> MatrixEngine (ProfMetal tier)
+  Metal4CoopMatrix : (rhsTransposed : Bool) -> (ldB : Nat) -> MatrixEngine (ProfMetal (MetalFamily family))
+  AmpereMatrix     : AmperePacking -> (ldB : Nat) -> MatrixEngine (ProfPtx PtxSm86)
+  TcGen05Matrix    : TcGen05Packing -> (rhsTransposed : Bool) -> (ldB : Nat) -> MatrixEngine (ProfPtx (PtxBlackwell arch))
+
+public export
+engineKind : MatrixEngine p -> CheckedContractionKind
+engineKind (AppleMatrix k _) = k
+engineKind _                 = CkDenseSingle
+
+public export
+engineRhs : MatrixEngine p -> RhsStorage Nat
+engineRhs (AppleMatrix _ r)      = r
+engineRhs (Metal4CoopMatrix t l) = RhsStrided t l
+engineRhs (AmpereMatrix p l)     = RhsStrided p.rhsTransposed l
+engineRhs (TcGen05Matrix _ t l)  = RhsStrided t l
 
 packWarpMma : GpuLimits -> ContractionSchedule -> MmaInputFmt -> Bool -> Maybe AmperePacking
 packWarpMma lim s fmt trB = do
@@ -275,64 +269,66 @@ packWarpMma lim s fmt trB = do
   guard (a > 0 && b > 0 && natMod s.tileM a == 0 && natMod bRows b == 0)
   pure (PackedTile t trB shift wm wn m n (natDiv s.tileK atom.k) a (natDiv s.tileM a) b (natDiv bRows b) ba bb)
 
-matrixEngine : (p : GpuProfileId) -> ContractionSchedule -> MmaInputFmt -> Bool -> Maybe (MatrixEngine p)
-matrixEngine (ProfMetal tier) s fmt _ = do
+matrixEngine : (p : GpuProfileId) -> ContractionSchedule -> MmaInputFmt ->
+               CheckedContractionKind -> RhsStorage Nat -> Maybe (MatrixEngine p)
+matrixEngine (ProfMetal tier) s fmt kind rhs = do
   guard (not (s.stageLhsSmem || s.stageRhsSmem) && s.threadsY == 1)
   case s.tileKind of
-    TileSimdgroupMma => Just AppleMatrix
-    TileMetal4Coop => case tier of
-      MetalM2 => Nothing
-      MetalFamily _ => guard (fmt == FmtF32 || fmt == FmtF16 || fmt == FmtBf16Native) $> Metal4CoopMatrix
+    TileSimdgroupMma => Just (AppleMatrix kind rhs)
+    TileMetal4Coop => case (tier, kind, rhs) of
+      (MetalFamily _, CkDenseSingle, RhsStrided tr ldB) =>
+        guard (fmt == FmtF32 || fmt == FmtF16 || fmt == FmtBf16Native) $> Metal4CoopMatrix tr ldB
+      _ => Nothing
     _ => Nothing
-matrixEngine (ProfPtx PtxSm86) s fmt trB = case s.tileKind of
-  TileAmpereMma => AmpereMatrix <$> packWarpMma (gpuLimits (ProfPtx PtxSm86)) s fmt trB
+matrixEngine (ProfPtx PtxSm86) s fmt CkDenseSingle (RhsStrided tr ldB) = case s.tileKind of
+  TileAmpereMma => (`AmpereMatrix` ldB) <$> packWarpMma (gpuLimits (ProfPtx PtxSm86)) s fmt tr
   _ => Nothing
-matrixEngine (ProfPtx (PtxBlackwell arch)) s fmt _ = case s.tileKind of
+matrixEngine (ProfPtx (PtxBlackwell arch)) s fmt CkDenseSingle (RhsStrided tr ldB) = case s.tileKind of
   TileBlackwellTcgen05 => do
     MmaTcgen05Dense instr denseK _ <- pure (gpuLimits (ProfPtx (PtxBlackwell arch))).mma | _ => Nothing
     t <- case fmt of FmtF16 => Just AmpereF16; FmtBf16Native => Just AmpereBF16; _ => Nothing
-    guard (s.stageLhsSmem && s.stageRhsSmem && s.threadsY == 1 && s.tileM == instr.m && s.tileN == instr.n && s.tmemCols == instr.n)
-    let (ba, bb) = stageBytes 2 s
-    pure (TcGen05Matrix (MkTcGen05Packing t s.tmemCols (natDiv s.tileK denseK) ba bb))
+    let kSteps = natDiv s.tileK denseK
+        (ba, bb) = stageBytes 2 s
+    guard (s.stageLhsSmem && s.stageRhsSmem && s.threadsY == 1 && s.tileM == instr.m && s.tileN == instr.n
+           && s.tmemCols == instr.n && s.tmemCols == 64 && ba == 4096 && bb == 2048 && kSteps == 1)
+    pure (TcGen05Matrix (MkTcGen05Packing t s.tmemCols kSteps ba bb) tr ldB)
   _ => Nothing
-
-transposedB : ContractionDesc -> Bool
-transposedB d = case d.rhsStorage of RhsStrided True _ => True; _ => False
+matrixEngine _ _ _ _ _ = Nothing
 
 export
 data CheckedContraction : (p : GpuProfileId) -> Type where
   MkCheckedContraction :
     (desc : ContractionDesc) -> (valid : ValidContractionSchedule p desc) ->
     (rows, cols, inner, lhsStride, outStride : Nat) ->
-    (kind : CheckedContractionKind) -> (rhsStorage : RhsStorage Nat) ->
     (inputFormat : MmaInputFmt) -> (engine : MatrixEngine p) ->
+    {0 reqKind : CheckedContractionKind} -> {0 reqRhs : RhsStorage Nat} ->
     (0 selected : (mmaFragment p desc = Just inputFormat,
-                   matrixEngine p valid.sched inputFormat (transposedB desc) = Just engine)) -> CheckedContraction p
+                   matrixEngine p valid.sched inputFormat reqKind reqRhs = Just engine)) -> CheckedContraction p
 
 export (.desc)         : CheckedContraction p -> ContractionDesc
-(.desc) (MkCheckedContraction d _ _ _ _ _ _ _ _ _ _ _) = d
+(.desc) (MkCheckedContraction d _ _ _ _ _ _ _ _ _) = d
 export (.valid)        : (c : CheckedContraction p) -> ValidContractionSchedule p c.desc
-(.valid) (MkCheckedContraction _ v _ _ _ _ _ _ _ _ _ _) = v
+(.valid) (MkCheckedContraction _ v _ _ _ _ _ _ _ _) = v
 export (.sched)        : CheckedContraction p -> ContractionSchedule
-(.sched) (MkCheckedContraction _ v _ _ _ _ _ _ _ _ _ _) = v.sched
+(.sched) (MkCheckedContraction _ v _ _ _ _ _ _ _ _) = v.sched
 export (.rows)         : CheckedContraction p -> Nat
-(.rows) (MkCheckedContraction _ _ m _ _ _ _ _ _ _ _ _) = m
+(.rows) (MkCheckedContraction _ _ m _ _ _ _ _ _ _) = m
 export (.cols)         : CheckedContraction p -> Nat
-(.cols) (MkCheckedContraction _ _ _ n _ _ _ _ _ _ _ _) = n
+(.cols) (MkCheckedContraction _ _ _ n _ _ _ _ _ _) = n
 export (.inner)        : CheckedContraction p -> Nat
-(.inner) (MkCheckedContraction _ _ _ _ k _ _ _ _ _ _ _) = k
+(.inner) (MkCheckedContraction _ _ _ _ k _ _ _ _ _) = k
 export (.lhsStride)    : CheckedContraction p -> Nat
-(.lhsStride) (MkCheckedContraction _ _ _ _ _ la _ _ _ _ _ _) = la
+(.lhsStride) (MkCheckedContraction _ _ _ _ _ la _ _ _ _) = la
 export (.outStride)    : CheckedContraction p -> Nat
-(.outStride) (MkCheckedContraction _ _ _ _ _ _ lc _ _ _ _ _) = lc
-export (.kind)         : CheckedContraction p -> CheckedContractionKind
-(.kind) (MkCheckedContraction _ _ _ _ _ _ _ k _ _ _ _) = k
-export (.rhsStorage)   : CheckedContraction p -> RhsStorage Nat
-(.rhsStorage) (MkCheckedContraction _ _ _ _ _ _ _ _ r _ _ _) = r
+(.outStride) (MkCheckedContraction _ _ _ _ _ _ lc _ _ _) = lc
 export (.inputFormat)  : CheckedContraction p -> MmaInputFmt
-(.inputFormat) (MkCheckedContraction _ _ _ _ _ _ _ _ _ f _ _) = f
+(.inputFormat) (MkCheckedContraction _ _ _ _ _ _ _ f _ _) = f
 export (.engine)       : CheckedContraction p -> MatrixEngine p
-(.engine) (MkCheckedContraction _ _ _ _ _ _ _ _ _ _ e _) = e
+(.engine) (MkCheckedContraction _ _ _ _ _ _ _ _ e _) = e
+export (.kind)         : CheckedContraction p -> CheckedContractionKind
+(.kind) c = engineKind c.engine
+export (.rhsStorage)   : CheckedContraction p -> RhsStorage Nat
+(.rhsStorage) c = engineRhs c.engine
 
 export ampereCopyBytes : Nat
 ampereCopyBytes = 16
@@ -749,8 +745,8 @@ launchParams spec =
       align : Nat -> Nat -> Nat
       align = case spec.launch of
         MapTiledMma m => case m.engine of
-          AmpereMatrix _ => \i,w => if i == m.desc.lhsSlot || i == m.desc.rhsSlot then ampereCopyBytes else w
-          AppleMatrix =>
+          AmpereMatrix _ _ => \i,w => if i == m.desc.lhsSlot || i == m.desc.rhsSlot then ampereCopyBytes else w
+          AppleMatrix _ _ =>
             let (a,b,c) = applePairs m
             in \i,w => if (a && i == m.desc.lhsSlot) || (b && i == m.desc.rhsSlot) || (c && i == m.desc.outBufSlot)
                           then 2 * w else w
@@ -1348,8 +1344,6 @@ scheduleMma p ig kernel sched = do
   when (isJust d.rowOffSlot) (refuse DynamicRow)
   let Just (Element fmt selected) = decision (mmaFragment p d)
         | Nothing => Left (PlanLegalityError ErrTensorCoreUnsupported)
-  let Just (Element engine chosen) = decision (matrixEngine p vs.sched fmt (transposedB d))
-        | Nothing => Left (PlanLegalityError (ErrContractionGeometry vs.sched.tileKind vs.sched.threadsX vs.sched.threadsY))
   let needConst = \u => maybe (refuse (StaticOperand u)) Right (constI64InMap ig.nodeMap u)
   m <- needConst d.mExtent
   n <- needConst d.nExtent
@@ -1386,9 +1380,14 @@ scheduleMma p ig kernel sched = do
     RhsBlockedN bn => when (natMod offset bn /= 0) (refuse GateAlignment)
   let outCols = case kind of CkOnlineVocabStage1 nc _ _ _ _ _ _ _ _ => nc; _ => cast n
   _ <- checkBacking (rowPartition (BoundNat (cast m)) (BoundNat outCols) (BoundNat (cast ldC)))
+  when (vs.sched.tileKind /= TileSimdgroupMma) $ case rhsStor of
+    RhsBlockedN _ => refuse StridedB
+    _             => Right ()
+  let Just (Element engine chosen) = decision (matrixEngine p vs.sched fmt kind rhsStor)
+        | Nothing => Left (PlanLegalityError (ErrContractionGeometry vs.sched.tileKind vs.sched.threadsX vs.sched.threadsY))
   let sc = vs.sched
   case engine of
-    AppleMatrix => do
+    AppleMatrix _ _ => do
       when (alignUpNat (cast m) sc.tileM > maxGpuUint32 || alignUpNat (cast n) sc.tileN > maxGpuUint32)
            (refuse PaddedCoordinates)
       case kind of
@@ -1397,27 +1396,21 @@ scheduleMma p ig kernel sched = do
                      && sc.sgM == 2 && sc.sgN == 2 && sc.threadsX == 128 && sc.threadsY == 1))
                (refuse VocabTile)
         _ => Right ()
-    Metal4CoopMatrix => do
-      RhsStrided _ ldB <- pure rhsStor | _ => refuse StridedB
+    Metal4CoopMatrix _ ldB => do
       let i32Cap : Integer = 2147483647
           prodOk = \a, b => a * b <= i32Cap
       when (any (> i32Cap) [m,n,k,ldA,cast ldB,ldC]
             || not (prodOk m ldA && prodOk k (cast ldB) && prodOk n (cast ldB) && prodOk m ldC))
            (refuse CoopPitches)
-    AmpereMatrix _ => warp k n ldA ldC rhsStor
-    TcGen05Matrix _ => do
-      RhsStrided _ _ <- pure rhsStor | _ => refuse StridedB
+    AmpereMatrix pk ldB => do
+      when (ldA /= k || ldC /= n || mod k 8 /= 0) (refuse WarpPackedK)
+      if pk.rhsTransposed
+        then when (ldB /= cast k) (refuse WarpTransposed)
+        else when (ldB /= cast n || mod n 8 /= 0) (refuse WarpPackedN)
+    TcGen05Matrix _ _ _ =>
       when (mod k 16 /= 0) (refuse AlignK16)
   Right (MapTiledMma (MkCheckedContraction d vs (cast m) (cast n) (cast k)
-                        (cast ldA) (cast ldC) kind rhsStor fmt engine (selected, chosen)))
-  where
-    warp : Integer -> Integer -> Integer -> Integer -> RhsStorage Nat -> Either PlanFailure ()
-    warp k n ldA ldC rhs = do
-      when (ldA /= k || ldC /= n || mod k 8 /= 0) (refuse WarpPackedK)
-      case rhs of
-        RhsStrided False ldB => when (ldB /= cast n || mod n 8 /= 0) (refuse WarpPackedN)
-        RhsStrided True ldB => when (ldB /= cast k) (refuse WarpTransposed)
-        RhsBlockedN _ => refuse StridedB
+                        (cast ldA) (cast ldC) fmt engine (selected, chosen)))
 
 onePerRow : AffineBound -> OutputWrites -> (Nat, Ty, StorageDomain)
 onePerRow count write = (write.slot, write.element, rectangle count (BoundNat 1) (BoundNat 1))
