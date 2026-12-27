@@ -243,6 +243,8 @@ big_compile() { compile --prefix "$prefix" --checked --tool-processes=1 "$@" "$t
 python3 -I -c 'import sys; open(sys.argv[1],"w").write("module Main\nmain : IO ()\nmain = putStrLn \""+"a"*66000+"\"\n")' "$tmp/Big.idr"
 require_success big_compile --save-request="$tmp/big.uir" -o "$tmp/big.out"
 mutate_req "$tmp/big.uir" "$tmp/big.flip65536.uir" flip 65536
+mutate_req "$tmp/big.uir" "$tmp/big.trunc.uir" trunc 1
+mutate_req "$tmp/big.uir" "$tmp/big.suffix.uir" suffix 0
 for mode in warm cold; do
   target="$tmp/$mode/program"
   seed_out "$tmp/before" "$target"
@@ -261,8 +263,10 @@ for mode in warm cold; do
   seed_out "$tmp/big.out" "$big_target"
   require_success big_compile --replay-request="$tmp/big.uir" -o "$big_target"
   if [ "$mode" = cold ]; then rm -f "$big_target"; fi
-  refusal "$mode-flip65536" 1 "$stale_msg" big_compile --replay-request="$tmp/big.flip65536.uir" -o "$big_target"
-  assert_unchanged "$tmp/big.out" "$big_target"
+  for big_bad in flip65536 trunc suffix; do
+    refusal "$mode-big-$big_bad" 1 "$stale_msg" big_compile --replay-request="$tmp/big.$big_bad.uir" -o "$big_target"
+    assert_unchanged "$tmp/big.out" "$big_target"
+  done
   refusal "$mode-layout" 3 'stale interface Observe.*Sequence' layout new old
   test ! -e "$target.new.uir"
   assert_unchanged "$tmp/before" "$target"
