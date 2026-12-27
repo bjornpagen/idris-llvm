@@ -2355,21 +2355,26 @@ checkStrictAsc ((k1, _) :: rest@((k2, _) :: _)) = case compareNat k1 k2 of
 ||| Build a balanced BST from strictly ascending rows (no zero-budget or empty-right fallback).
 public export
 fromSortedGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) -> SumTree a
+
+public export
+fromSortedSplit : (k : Nat) -> (x, y : (Nat, a)) -> (rest : List (Nat, a)) ->
+                  (0 ok : LTE (length (x :: y :: rest)) (S k)) ->
+                  (sp : (List (Nat, a), List (Nat, a))) ->
+                  (0 spEq : splitMid (x :: y :: rest) (x :: y :: rest) = sp) -> SumTree a
+fromSortedSplit k x y rest ok (_, []) spEq =
+  void (splitMidSndNonEmpty (x :: y :: rest) (LTESucc (LTESucc LTEZero)) (cong snd spEq))
+fromSortedSplit k x y rest ok (l, (mKey, mVal) :: r) spEq =
+  STNode mKey mVal
+    (fromSortedGo k l (fromLteSucc (transitive (replace {p = \ys => LT (length ys) (length (x :: y :: rest))} (cong fst spEq)
+      (fst (splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero))))) ok)))
+    (fromSortedGo k r (fromLteSucc (transitive (lteSuccLeft (replace {p = \ys => LT (length ys) (length (x :: y :: rest))} (cong snd spEq)
+      (snd (splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero)))))) ok)))
+
 fromSortedGo _ [] _ = STLeaf
 fromSortedGo _ [(k, v)] _ = STNode k v STLeaf STLeaf
 fromSortedGo Z (_ :: _ :: _) ok = void (uninhabited ok)
 fromSortedGo (S k) (x :: y :: rest) ok =
-  aux (splitMid (x :: y :: rest) (x :: y :: rest)) Refl
-  where
-    aux : (sp : (List (Nat, a), List (Nat, a))) -> splitMid (x :: y :: rest) (x :: y :: rest) = sp -> SumTree a
-    aux (_, []) spEq =
-      void (splitMidSndNonEmpty (x :: y :: rest) (LTESucc (LTESucc LTEZero)) (cong snd spEq))
-    aux (l, (mKey, mVal) :: r) spEq =
-      STNode mKey mVal
-        (fromSortedGo k l (fromLteSucc (transitive (replace {p = \ys => LT (length ys) (length (x :: y :: rest))} (cong fst spEq)
-          (fst (splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero))))) ok)))
-        (fromSortedGo k r (fromLteSucc (transitive (lteSuccLeft (replace {p = \ys => LT (length ys) (length (x :: y :: rest))} (cong snd spEq)
-          (snd (splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero)))))) ok)))
+  fromSortedSplit k x y rest ok (splitMid (x :: y :: rest) (x :: y :: rest)) Refl
 
 public export
 fromSorted : List (Nat, a) -> SumTree a
@@ -2476,15 +2481,16 @@ sortByKeyGoElem (S _) [] _ _ p = p
 sortByKeyGoElem Z [_] _ _ p = p
 sortByKeyGoElem (S _) [_] _ _ p = p
 sortByKeyGoElem Z (_ :: _ :: _) ok _ _ = void (uninhabited ok)
-sortByKeyGoElem (S k) xs@(_ :: _ :: _) ok kv p =
-  let (hL, hR) = splitMidStrict xs xs reflexive (LTESucc (LTESucc LTEZero))
+sortByKeyGoElem (S k) (x :: y :: rest) ok kv p =
+  let (hL, hR) = splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero))
       lOk = fromLteSucc (transitive hL ok)
       rOk = fromLteSucc (transitive hR ok)
-      elSplit = case mergeByKeyElem (sortByKeyGo k (fst (splitMid xs xs)) lOk)
-                                    (sortByKeyGo k (snd (splitMid xs xs)) rOk) kv p of
-        Left l  => elemAppendLeft' (sortByKeyGoElem k (fst (splitMid xs xs)) lOk kv l)
-        Right r => elemAppendRight' (fst (splitMid xs xs)) (sortByKeyGoElem k (snd (splitMid xs xs)) rOk kv r)
-  in replace {p = Elem kv} (splitMidAppend xs xs) elSplit
+      elSplit = case mergeByKeyElem (sortByKeyGo k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) lOk)
+                                    (sortByKeyGo k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) rOk) kv p of
+        Left l  => elemAppendLeft' (sortByKeyGoElem k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) lOk kv l)
+        Right r => elemAppendRight' (fst (splitMid (x :: y :: rest) (x :: y :: rest)))
+                                    (sortByKeyGoElem k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) rOk kv r)
+  in replace {p = Elem kv} (splitMidAppend (x :: y :: rest) (x :: y :: rest)) elSplit
 
 public export
 0 elemSortByKeyGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) ->
@@ -2494,18 +2500,18 @@ elemSortByKeyGo (S _) [] _ _ p = p
 elemSortByKeyGo Z [_] _ _ p = p
 elemSortByKeyGo (S _) [_] _ _ p = p
 elemSortByKeyGo Z (_ :: _ :: _) ok _ _ = void (uninhabited ok)
-elemSortByKeyGo (S k) xs@(_ :: _ :: _) ok kv p =
-  let (hL, hR) = splitMidStrict xs xs reflexive (LTESucc (LTESucc LTEZero))
+elemSortByKeyGo (S k) (x :: y :: rest) ok kv p =
+  let (hL, hR) = splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero))
       lOk = fromLteSucc (transitive hL ok)
       rOk = fromLteSucc (transitive hR ok)
-      elApp = replace {p = Elem kv} (sym (splitMidAppend xs xs)) p
-  in case elemAppendSplit (fst (splitMid xs xs)) (snd (splitMid xs xs)) elApp of
-       Left l  => elemMergeByKeyLeft (sortByKeyGo k (fst (splitMid xs xs)) lOk)
-                                     (sortByKeyGo k (snd (splitMid xs xs)) rOk) kv
-                                     (elemSortByKeyGo k (fst (splitMid xs xs)) lOk kv l)
-       Right r => elemMergeByKeyRight (sortByKeyGo k (fst (splitMid xs xs)) lOk)
-                                      (sortByKeyGo k (snd (splitMid xs xs)) rOk) kv
-                                      (elemSortByKeyGo k (snd (splitMid xs xs)) rOk kv r)
+      elApp = replace {p = Elem kv} (sym (splitMidAppend (x :: y :: rest) (x :: y :: rest))) p
+  in case elemAppendSplit (fst (splitMid (x :: y :: rest) (x :: y :: rest))) (snd (splitMid (x :: y :: rest) (x :: y :: rest))) elApp of
+       Left l  => elemMergeByKeyLeft (sortByKeyGo k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) lOk)
+                                     (sortByKeyGo k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) rOk) kv
+                                     (elemSortByKeyGo k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) lOk kv l)
+       Right r => elemMergeByKeyRight (sortByKeyGo k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) lOk)
+                                      (sortByKeyGo k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) rOk) kv
+                                      (elemSortByKeyGo k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) rOk kv r)
 
 public export
 0 sortByKeyElem : (ss : List (Nat, a)) -> (kv : (Nat, a)) -> Elem kv (sortByKey ss) -> Elem kv ss
@@ -2749,8 +2755,8 @@ stToListFromSortedGo (S k) (x :: y :: rest) ok =
   aux (splitMid (x :: y :: rest) (x :: y :: rest)) Refl
   where
     aux : (sp : (List (Nat, a), List (Nat, a))) ->
-          (spEq : splitMid (x :: y :: rest) (x :: y :: rest) = sp) ->
-          stToList (fromSortedGo.aux {x} {y} {rest} {k} {ok} sp spEq) = x :: y :: rest
+          (0 spEq : splitMid (x :: y :: rest) (x :: y :: rest) = sp) ->
+          stToList (fromSortedSplit k x y rest ok sp spEq) = x :: y :: rest
     aux (_, []) spEq =
       void (splitMidSndNonEmpty (x :: y :: rest) (LTESucc (LTESucc LTEZero)) (cong snd spEq))
     aux (l, (mKey, mVal) :: r) spEq =
