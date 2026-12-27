@@ -964,7 +964,7 @@ scanPkgInRoot pkgName root = do
         else do
           let dir = root </> entry
               ttcDir = dir </> show ttcVersion
-          if !(System.File.exists ttcDir)
+          if !(System.File.Meta.exists ttcDir)
             then go rest (MkPackageDir name ver dir :: ok) bad
             else go rest ok ((dir ++ " (missing TTC version " ++ show ttcVersion ++ ")") :: bad)
 
@@ -980,7 +980,7 @@ configureCheckerDirs cfg = do
     checkRoots : List String -> Core (Either String ())
     checkRoots [] = pure (Right ())
     checkRoots (r :: rs) = do
-      True <- coreLift (System.File.exists r)
+      True <- coreLift (System.File.Meta.exists r)
         | False => pure (Left ("project checker package root does not exist: " ++ r))
       checkRoots rs
 
