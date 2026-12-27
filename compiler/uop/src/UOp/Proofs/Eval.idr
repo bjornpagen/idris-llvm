@@ -1264,7 +1264,7 @@ traverseWhole f onWhole (v :: vs) =
 plainMapWhole _ [] _ _ eq = sym (justInj eq)
 plainMapWhole tag (v :: vs) _ h eq with (elem tag.sumId h.uncounted)
   _ | False = absurd eq
-  _ | True = sym (justInj (trans (sym eq) (traverseWhole _ (\_ => Refl) (v :: vs))))
+  _ | True = justInj (trans (sym eq) (traverseWhole _ (\_ => Refl) (v :: vs)))
 
 0 rowAtLookupWitness : {0 k : Kind} -> {0 a : Addr k} -> {0 s : State k} ->
                        (rows : List (Nat, (j : Kind ** State j))) ->
@@ -1274,7 +1274,7 @@ rowAtLookupWitness rows eq with (lookup a.number rows) proof lk
   _ | Nothing = absurd eq
   _ | Just (kind ** st) =
         case headRowEq (sameKind kind k) eq of
-          (Refl ** Refl) => lk
+          (Refl ** sEq) => rewrite sym sEq in lk
 
 0 sameKindRefl : (k : Kind) -> sameKind k k = Just Refl
 sameKindRefl Cells      = Refl
@@ -1310,7 +1310,7 @@ export
 dupDropCellCancel {sid} a h@(MkHeap nx objs cafs frs tr am rc unc) {extra} {c} st cl clT =
   let 0 lk : Equal (lookup a.number objs) (Just (the (j : Kind ** State j) (Cells ** Live extra c)))
       lk = rowAtLookupWitness objs st
-      0 putHit : Equal (rowAt a (setAssoc a.number (Cells ** Live (S extra) c) objs)) (Right (Live (S extra) c))
+      0 putHit : Equal (rowAt a (setAssoc a.number (Cells ** Live (S extra) c) objs)) (Right {a = MachineFault} (Live (S extra) c))
       putHit = rowAtPutHit a (Live extra c) (Live (S extra) c) objs lk
       0 restore : Equal (setAssoc a.number (Cells ** Live extra c) (setAssoc a.number (Cells ** Live (S extra) c) objs)) objs
       restore = setAssocNatRestore a.number (Cells ** Live extra c) (Cells ** Live (S extra) c) objs lk
@@ -1337,10 +1337,10 @@ directConTagStep _ _ _ _ _ _ _ _ _ sid cid vs h@(MkHeap nx objs cafs frs tr am r
   with (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
   _ | Just ps with (decEqTy (TSum sid) (TSum sid))
     _ | No no = void (no Refl)
-    _ | Yes Refl = (Refl, Refl)
+    _ | Yes Refl = rewrite plEq in (Refl, Refl)
   _ | Nothing with (decEqTy (TSum sid) (TSum sid))
     _ | No no = void (no Refl)
-    _ | Yes Refl = rewrite eqNatSelf nx in (Refl, Refl)
+    _ | Yes Refl = rewrite plEq in rewrite eqNatSelf nx in (Refl, Refl)
 
 export
 0 directConFieldStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
@@ -1356,16 +1356,17 @@ export
 directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs h@(MkHeap nx objs cafs frs tr am rc unc) hit
   with (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
   _ | Just ps =
+        rewrite plEq in
         rewrite plainMapWhole (MkCtorTag sid cid) vs ps h plEq in
         rewrite hit in
         rewrite decEqTyRefl fieldTy in
         Refl
   _ | Nothing =
-        let 0 hd = headDropMapWhole idx vs (fieldTy ** fv) hit
-        in rewrite eqNatSelf nx in
-           rewrite hd in
-           rewrite decEqTyRefl fieldTy in
-           Refl
+        rewrite plEq in
+        rewrite eqNatSelf nx in
+        rewrite headDropMapWhole idx vs (fieldTy ** fv) hit in
+        rewrite decEqTyRefl fieldTy in
+        Refl
 
 export
 0 directFreshCellDropEquiv : (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
@@ -1380,7 +1381,7 @@ export
                               , HeapEquiv (presentAddrRel h) h hAfter )
 directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) nonPlain allPlain cl clT keys =
   let 0 allFieldsPlain : Equal (all UOp.Eval.isPlainVal (map Eval.fieldToVal (map Whole vs))) True
-      allFieldsPlain = goPlain vs allPlain
+      allFieldsPlain = rewrite mapFieldWhole vs in allPlain
       0 dropEq : Equal (dropVal VDFull (TSum sid ** VCell (At nx))
                    (MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) (map Whole vs)))) :: objs) cafs frs tr (S am) rc unc))
                    (Right (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S rc) unc))
@@ -1392,28 +1393,21 @@ directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) non
       he = heapEquivIgnoreCounters (heapEquivFreshDead {k0 = Cells} h cl clT keys)
   in rewrite nonPlain in (dropEq, he)
   where
-    0 goPlain : (xs : List Val) -> all UOp.Eval.isPlainVal xs = True -> all UOp.Eval.isPlainVal (map Eval.fieldToVal (map Whole xs)) = True
-    goPlain [] _ = Refl
-    goPlain (x :: xs) ok with (owns x)
-      _ | Plain         = goPlain xs ok
-      _ | Writer        = goPlain xs ok
-      _ | Credit _      = absurd ok
-      _ | Inline        = absurd ok
-      _ | Captures      = absurd ok
-      _ | Destination _ = absurd ok
-      _ | Storage _     = absurd ok
+    0 mapFieldWhole : (xs : List Val) -> map Eval.fieldToVal (map Whole xs) = xs
+    mapFieldWhole [] = Refl
+    mapFieldWhole (x :: xs) = cong (x ::) (mapFieldWhole xs)
 
 0 releasePlainIgnored : (bound : Nat) -> (v : Val) -> (h : Heap) ->
                         UOp.Eval.isPlainVal v = True ->
                         evalRelease bound VDFull v h = Right h
-releasePlainIgnored _ _ h ok with (owns v)
-  _ | Plain       = Refl
-  _ | Writer      = Refl
-  _ | Credit _    = absurd ok
-  _ | Inline      = absurd ok
-  _ | Captures    = absurd ok
-  _ | Destination _ = absurd ok
-  _ | Storage _   = absurd ok
+releasePlainIgnored bound v h ok with (owns v)
+  releasePlainIgnored _ _ _ _  | Plain         = Refl
+  releasePlainIgnored _ _ _ _  | Writer        = Refl
+  releasePlainIgnored _ _ _ ok | Credit _      = absurd ok
+  releasePlainIgnored _ _ _ ok | Inline        = absurd ok
+  releasePlainIgnored _ _ _ ok | Captures      = absurd ok
+  releasePlainIgnored _ _ _ ok | Destination _ = absurd ok
+  releasePlainIgnored _ _ _ ok | Storage _     = absurd ok
 
 export
 0 directFreshCellOwnedChildDropEquiv :
@@ -1436,7 +1430,7 @@ directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child h@(MkHeap nx obj
       childNeq = ltNotEq child.number nx (elemKeyLt below (rowAtToElem objs stChild))
       0 lkChild : Equal (lookup child.number objs) (Just (the (j : Kind ** State j) (Cells ** Live extra childC)))
       lkChild = rowAtLookupWitness objs stChild
-      0 putChildHit : Equal (rowAt child (setAssoc child.number (Cells ** Live (S extra) childC) objs)) (Right (Live (S extra) childC))
+      0 putChildHit : Equal (rowAt child (setAssoc child.number (Cells ** Live (S extra) childC) objs)) (Right {a = MachineFault} (Live (S extra) childC))
       putChildHit = rowAtPutHit child (Live extra childC) (Live (S extra) childC) objs lkChild
       0 restoreChild : Equal (setAssoc child.number (Cells ** Live extra childC) (setAssoc child.number (Cells ** Live (S extra) childC) objs)) objs
       restoreChild = setAssocNatRestore child.number (Cells ** Live extra childC) (Cells ** Live (S extra) childC) objs lkChild
