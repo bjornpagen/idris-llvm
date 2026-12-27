@@ -828,8 +828,11 @@ mutual
         Right (Just cert) <- discoverSequenceCertByDecl tgd tdecl
           | Left rej => failE (refuseSequenceRep fc rej)
           | Right Nothing => ok (raw ** SeqCanonId)
-        bindL (certifySeqCanon fc a) $ \(inner ** innerPrf) =>
-          ok (_ ** SeqCanonSeq {fc} hd cert innerPrf)
+        case checkBoolEq (isExactListName seqListN) of
+          Left _ => failE (refuse RefType fc "missing canonical List name" "report internal sum layout mismatch")
+          Right listOk =>
+            bindL (certifySeqCanon fc a) $ \(inner ** innerPrf) =>
+              ok (_ ** SeqCanonSeq {fc} {listTy = seqListN} hd cert listOk innerPrf)
       _ => ok (raw ** SeqCanonId)
 
   -- One-shot certification of a lowered field domain against `SumRegistry world`.
@@ -850,21 +853,24 @@ mutual
                 bindL (resolveTyConHeadW fDom) $ \case
                   Nothing => failEv "expected TyCon head"
                   Just (tgd ** tdecl ** rArgs ** hd) => case rArgs of
-                    [elemArg] => case checkBoolEq (isListDecl tdecl) of
-                      Left _ => failEv "not List carrier"
-                      Right isList =>
+                    [elemArg] => case (checkBoolEq (isListDecl tdecl), checkBoolEq (isExactListName seqListN)) of
+                      (Right isList, Right listOk) =>
                         bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
                           case checkBoolEq (nominalMatches reg sid seqListN [elemCanon]) of
                             Left _ => failEv "sequence-canonical List mismatch"
-                            Right regOk => ok (rewrite fTyEq in FieldListSeqCanon hd isList canonOk regOk)
+                            Right regOk => ok (rewrite fTyEq in FieldListSeqCanon hd isList listOk canonOk regOk)
+                      _ => failEv "not List carrier"
                     [elemArg, lenArg] => do
                       Right (Just cert) <- discoverSequenceCertByDecl tgd tdecl
                         | Left rej => failE (refuseSequenceRep fc rej)
                         | Right Nothing => failEv "not a certified sequence family"
-                      bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
-                        case checkBoolEq (nominalMatches reg sid seqListN [elemCanon]) of
-                          Left _ => failEv "sequence carrier List mismatch"
-                          Right regOk => ok (rewrite fTyEq in FieldSeqCarrier hd cert canonOk regOk)
+                      case checkBoolEq (isExactListName seqListN) of
+                        Left _ => failEv "missing canonical List name"
+                        Right listOk =>
+                          bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
+                            case checkBoolEq (nominalMatches reg sid seqListN [elemCanon]) of
+                              Left _ => failEv "sequence carrier List mismatch"
+                              Right regOk => ok (rewrite fTyEq in FieldSeqCarrier hd cert listOk canonOk regOk)
                     _ => failEv "nominal sum mismatch"
         tryWrapper : Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
         tryWrapper = bindL (resolveTyConHeadW fDom) $ \case
