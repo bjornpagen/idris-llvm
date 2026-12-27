@@ -106,12 +106,9 @@ expandAmbigName {vars} mode nest env orig args (IVar fc x) exp
     wrapDot _ _ _ _ _ (TCon {}) tm = tm
     -- Leave primitive applications alone, because they'll be inlined
     -- before compiling the case tree
-    wrapDot prim est (InLHS _) n' [arg] _ tm
-       = if n' == Resolved (defining est) || prim
-            then tm
-            else IMustUnify fc NotConstructor tm
-    wrapDot prim est (InLHS _) n' _ _ tm
-       = if n' == Resolved (defining est)
+    wrapDot prim est (InLHS _) n' args _ tm
+       = let oneArg = case args of { [_] => True; _ => False } in
+         if n' == Resolved (defining est) || (prim && oneArg)
             then tm
             else IMustUnify fc NotConstructor tm
     wrapDot _ _ _ _ _ _ tm = tm

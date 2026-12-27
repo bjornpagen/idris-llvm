@@ -483,36 +483,17 @@ mutual
                let vfc = virtualiseFC fc in
                pure $ IApp vfc (IVar vfc fi) (IPrimVal fc (BI x))
   desugarB side ps (PPrimVal fc (Ch x))
-      = case (!getPrimNames).fromCharName of
-             Nothing =>
-                pure $ IPrimVal fc (Ch x)
-             Just f =>
-               let vfc = virtualiseFC fc in
-               pure $ IApp vfc (IVar vfc f) (IPrimVal fc (Ch x))
+      = pure $ maybeIApp fc (!getPrimNames).fromCharName (IPrimVal fc (Ch x))
   desugarB side ps (PPrimVal fc (Db x))
-      = case (!getPrimNames).fromDoubleName of
-             Nothing =>
-                pure $ IPrimVal fc (Db x)
-             Just f =>
-               let vfc = virtualiseFC fc in
-               pure $ IApp vfc (IVar vfc f) (IPrimVal fc (Db x))
+      = pure $ maybeIApp fc (!getPrimNames).fromDoubleName (IPrimVal fc (Db x))
   desugarB side ps (PPrimVal fc x) = pure $ IPrimVal fc x
   desugarB side ps (PQuote fc tm)
-      = do let q = IQuote fc !(desugarB side ps tm)
-           case side of
-                AnyExpr => pure $ maybeIApp fc (!getPrimNames).fromTTImpName q
-                _ => pure q
+      = pure $ maybeIAppOn side fc (!getPrimNames).fromTTImpName (IQuote fc !(desugarB side ps tm))
   desugarB side ps (PQuoteName fc n)
-      = do let q = IQuoteName fc n
-           case side of
-                AnyExpr => pure $ maybeIApp fc (!getPrimNames).fromNameName q
-                _ => pure q
+      = pure $ maybeIAppOn side fc (!getPrimNames).fromNameName (IQuoteName fc n)
   desugarB side ps (PQuoteDecl fc x)
       = do xs <- traverse (desugarDecl ps) x
-           let dls = IQuoteDecl fc (concat xs)
-           case side of
-                AnyExpr => pure $ maybeIApp fc (!getPrimNames).fromDeclsName dls
-                _ => pure dls
+           pure $ maybeIAppOn side fc (!getPrimNames).fromDeclsName (IQuoteDecl fc (concat xs))
   desugarB side ps (PUnquote fc tm)
       = pure $ IUnquote fc !(desugarB side ps tm)
   desugarB side ps (PHole fc holename)
@@ -667,6 +648,10 @@ mutual
              Just f =>
                let fc = virtualiseFC fc in
                IApp fc (IVar fc f) tm
+
+  maybeIAppOn : Side -> FC -> Maybe Name -> RawImp -> RawImp
+  maybeIAppOn AnyExpr fc nm tm = maybeIApp fc nm tm
+  maybeIAppOn LHS _ _ tm = tm
 
   expandString : {auto s : Ref Syn SyntaxInfo} ->
                  {auto b : Ref Bang BangData} ->
@@ -856,30 +841,19 @@ mutual
                                 pure (PApp loc l' r')
              _ => desugarBinder binder
     where
+      appOp : PTerm -> PTerm -> Core PTerm
+      appOp l' r' = pure (PApp loc (PApp loc (PRef opFC op.toName) l') r')
+
+      lamOp : PTerm -> PTerm -> PTerm -> Core PTerm
+      lamOp pat ty body = appOp !(desugarTree side ps l) (PLam loc top Explicit pat ty body)
+
       desugarBinder : OperatorLHSInfo PTerm -> Core PTerm
-      -- normal operators
-      desugarBinder (NoBinder lhs)
-          = do l' <- desugarTree side ps l
-               r' <- desugarTree side ps r
-               pure (PApp loc (PApp loc (PRef opFC op.toName) l') r')
-      -- (x : ty) =@ f x ==>> (=@) ty (\x : ty => f x)
+      desugarBinder (NoBinder lhs) = appOp !(desugarTree side ps l) !(desugarTree side ps r)
       desugarBinder (BindType pat lhs)
           = do l' <- desugarTree side ps l
-               body <- desugarTree side ps r
-               pure $ PApp loc (PApp loc (PRef opFC op.toName) l')
-                          (PLam loc top Explicit pat l' body)
-      -- (x := exp) =@ f x ==>> (=@) exp (\x : ? => f x)
-      desugarBinder (BindExpr pat lhs)
-          = do l' <- desugarTree side ps l
-               body <- desugarTree side ps r
-               pure $ PApp loc (PApp loc (PRef opFC op.toName) l')
-                          (PLam loc top Explicit pat (PInfer opFC) body)
-      -- (x : ty := exp) =@ f x ==>> (=@) exp (\x : ty => f x)
-      desugarBinder (BindExplicitType pat ty expr)
-          = do l' <- desugarTree side ps l
-               body <- desugarTree side ps r
-               pure $ PApp loc (PApp loc (PRef opFC op.toName) l')
-                          (PLam loc top Explicit pat ty body)
+               appOp l' (PLam loc top Explicit pat l' !(desugarTree side ps r))
+      desugarBinder (BindExpr pat lhs) = lamOp pat (PInfer opFC) !(desugarTree side ps r)
+      desugarBinder (BindExplicitType pat ty expr) = lamOp pat ty !(desugarTree side ps r)
 
   desugarTree side ps (Pre loc opFC (op, _) arg)
       = case syntaxSymbol op of
@@ -1088,6 +1062,11 @@ mutual
           "Remove modifiers " ++ showModifiers totalities ++
           ", resulting in the default totality of " ++ showModifiers [def]
 
+  bindablesIfOn : {auto c : Ref Ctxt Defs} -> FC -> List Name -> List RawImp -> Core (List (Name, Name))
+  bindablesIfOn fc bound tms
+      = ifThenElse (not !isUnboundImplicits) (pure [])
+          $ map concat $ for tms $ findUniqueBindableNames fc True bound []
+
   -- Given a high level declaration, return a list of TTImp declarations
   -- which process it, and update any necessary state on the way.
   export
@@ -1108,16 +1087,12 @@ mutual
   -- The clauses won't necessarily all be from the same function, so split
   -- after desugaring, by function name
       = do ncs <- traverse (desugarClause ps False) clauses
-           defs <- traverse (uncurry $ toIDef . fromJust) ncs
-           pure (collectDefs defs)
+           pure (collectDefs (map (\(nm, c) => IDef (clauseFC c) (fromJust nm) [c]) ncs))
     where
-      toIDef : Name -> ImpClause -> Core ImpDecl
-      toIDef nm (PatClause fc lhs rhs)
-          = pure $ IDef fc nm [PatClause fc lhs rhs]
-      toIDef nm (WithClause fc lhs rig rhs prf flags cs)
-          = pure $ IDef fc nm [WithClause fc lhs rig rhs prf flags cs]
-      toIDef nm (ImpossibleClause fc lhs)
-          = pure $ IDef fc nm [ImpossibleClause fc lhs]
+      clauseFC : ImpClause -> FC
+      clauseFC (PatClause cfc _ _) = cfc
+      clauseFC (WithClause cfc _ _ _ _ _ _) = cfc
+      clauseFC (ImpossibleClause cfc _) = cfc
 
   desugarDecl ps dat@(MkFCVal _ $ PData doc vis mbtot ddecl)
       = pure [IData dat.fc vis mbtot !(desugarData ps doc ddecl)]
@@ -1129,10 +1104,7 @@ mutual
            let paramNames = map (.name.val) paramList
            pds' <- traverse (desugarDecl (ps ++ paramNames)) pds
            -- Look for implicitly bindable names in the parameters
-           pnames <- ifThenElse (not !isUnboundImplicits) (pure [])
-             $ map concat
-             $ for (map (boundType . val) paramList)
-             $ findUniqueBindableNames pp.fc True (ps ++ paramNames) []
+           pnames <- bindablesIfOn pp.fc (ps ++ paramNames) (map (boundType . val) paramList)
 
            let paramsb = map {f = List1} (map {f = WithRigName} (mapType (doBind pnames))) params'
            pure [IParameters pp.fc paramsb (concat pds')]
@@ -1174,10 +1146,7 @@ mutual
                               pure $ map (, rig, tm') (forget nm)
            -- Look for bindable names in all the constraints and parameters
            let mnames = map dropNS (definedIn (map val body))
-           bnames <- ifThenElse (not !isUnboundImplicits) (pure [])
-             $ map concat
-             $ for (map Builtin.snd cons' ++ map (snd . snd) params')
-             $ findUniqueBindableNames int.fc True (ps ++ mnames ++ paramNames) []
+           bnames <- bindablesIfOn int.fc (ps ++ mnames ++ paramNames) (map Builtin.snd cons' ++ map (snd . snd) params')
 
            let paramsb = map (\ (nm, (rig, tm)) =>
                                  let tm' = doBind bnames tm in
@@ -1215,10 +1184,7 @@ mutual
                         pure (n, tm')
            params' : List RawImp <- traverse (desugar AnyExpr ps) params
            -- Look for bindable names in all the constraints and parameters
-           bnames <- ifThenElse (not !isUnboundImplicits) (pure [])
-             $ map concat
-             $ for (map snd cons' ++ params')
-             $ findUniqueBindableNames impl.fc True ps []
+           bnames <- bindablesIfOn impl.fc ps (map snd cons' ++ params')
 
            let paramsb = map (doBind bnames) params'
            let isb = map (map (mapType (doBind bnames))) is'

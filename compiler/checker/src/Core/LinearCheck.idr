@@ -135,11 +135,9 @@ mutual
                                  TakesUse => c
                                  TakesNone => erased
                    pure (Bind bfc nm (Pi fc' c' e ty) scty)
-           else if elem v (map varIdx zs)
-                then do scty <- updateHoleType useInHole var zs sc as
-                        pure (Bind bfc nm (Pi fc' erased e ty) scty)
-                else do scty <- updateHoleType useInHole var zs sc as
-                        pure (Bind bfc nm (Pi fc' c e ty) scty)
+           else do scty <- updateHoleType useInHole var zs sc as
+                   let c' = if elem v (map varIdx zs) then erased else c
+                   pure (Bind bfc nm (Pi fc' c' e ty) scty)
   updateHoleType useInHole var zs (Bind bfc nm (Pi fc' c e ty) sc) (a :: as)
       = do ignore $ updateHoleUsage TakesNone var zs a
            scty <- updateHoleType useInHole var zs sc as

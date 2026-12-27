@@ -112,17 +112,6 @@ blockerRead defs ev scope b@(Waiting a w) stk = case w of
     heldWhere : Bool -> Core (Maybe Blocker)
     heldWhere holds = pure (if holds then Just b else Nothing)
 
--- What an alternative matches, for a message: a stored tree's terms are
--- not decoded to say why a match got stuck, so the alternative's tree is
--- not shown.
-matched : {auto c : Ref Ctxt Defs} -> CaseAlt' t vars -> Core String
-matched (ConCase n _ args _)
-    = do n' <- toFullNames n
-         pure (foldl (\acc, a => acc ++ " " ++ show a) (show n') args)
-matched (DelayCase _ arg _) = pure ("Delay " ++ show arg)
-matched (ConstCase c _) = pure (show c)
-matched (DefaultCase _) = pure "_"
-
 -- A value's arguments applied to more. To none they are themselves, which
 -- every read of a value already read asks.
 onto : Stack free -> Stack free -> Stack free
