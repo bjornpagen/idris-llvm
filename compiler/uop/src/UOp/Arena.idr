@@ -2786,9 +2786,8 @@ stToListFromSortedGo (S k) (x :: y :: rest) ok =
     aux (_, []) spEq =
       void (splitMidSndNonEmpty (x :: y :: rest) (LTESucc (LTESucc LTEZero)) (cong snd spEq))
     aux (l, (mKey, mVal) :: r) spEq =
-      let app = replace {p = \ys => fst (splitMid (x :: y :: rest) (x :: y :: rest)) ++ ys = x :: y :: rest} (cong snd spEq)
-                (replace {p = \ys => ys ++ snd (splitMid (x :: y :: rest) (x :: y :: rest)) = x :: y :: rest} (cong fst spEq)
-                  (splitMidAppend (x :: y :: rest) (x :: y :: rest)))
+      let app = replace {p = \sp => fst sp ++ snd sp = x :: y :: rest} spEq
+                  (splitMidAppend (x :: y :: rest) (x :: y :: rest))
       in rewrite stToListFromSortedGo k l (splitTreeLeftOk k x y rest ok spEq) in
          rewrite stToListFromSortedGo k r (splitTreeRightOk k x y rest ok spEq) in app
 
