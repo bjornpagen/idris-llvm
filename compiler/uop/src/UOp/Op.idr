@@ -636,6 +636,20 @@ decideVecZip _ ctor [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
     _ => Nothing
 decideVecZip _ _ _ _ = Nothing
 
+decideEqNe : (op : AluOp) ->
+             ({w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) TBool) ->
+             AluBinTyping op TBool TBool TBool ->
+             AluBinTyping op TChar TChar TBool ->
+             ({b : Bits64} -> AluBinTyping op (TFin b) (TFin b) TBool) ->
+             (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideEqNe op cInt _     _     _    [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp op cInt [TInt w1 s1, TInt w2 s2] TBool
+decideEqNe _  _    cBool _     _    [TBool, TBool]           TBool = Just (ATBin cBool)
+decideEqNe _  _    _     cChar _    [TChar, TChar]           TBool = Just (ATBin cChar)
+decideEqNe _  _    _     _     cFin [TFin b1, TFin b2]       TBool = case decEq b1 b2 of
+  Yes Refl => Just (ATBin cFin)
+  No  _    => Nothing
+decideEqNe _  _    _     _     _    _                        _     = Nothing
+
 ||| Single-source decision procedure for `AluTyping` (exhaustive over all 65 `AluOp`s).
 public export
 decideAluTyping : (op : AluOp) -> (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
@@ -736,22 +750,8 @@ decideAluTyping AluInsert     [TVec n el, el', TInt _ _] (TVec n' el'') =
 decideAluTyping AluInsert     _ _ = Nothing
 decideAluTyping AluZipLo      args r = decideVecZip       AluZipLo ABTZipLo args r
 decideAluTyping AluZipHi      args r = decideVecZip       AluZipHi ABTZipHi args r
-decideEqNe : (op : AluOp) ->
-             ({w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) TBool) ->
-             AluBinTyping op TBool TBool TBool ->
-             AluBinTyping op TChar TChar TBool ->
-             ({b : Bits64} -> AluBinTyping op (TFin b) (TFin b) TBool) ->
-             (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
-decideEqNe op cInt _     _     _    [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp op cInt [TInt w1 s1, TInt w2 s2] TBool
-decideEqNe _  _    cBool _     _    [TBool, TBool]           TBool = Just (ATBin cBool)
-decideEqNe _  _    _     cChar _    [TChar, TChar]           TBool = Just (ATBin cChar)
-decideEqNe _  _    _     _     cFin [TFin b1, TFin b2]       TBool = case decEq b1 b2 of
-  Yes Refl => Just (ATBin cFin)
-  No  _    => Nothing
-decideEqNe _  _    _     _     _    _                        _     = Nothing
-
-decideAluTyping AluEq args r = decideEqNe AluEq ABTEqInt ABTEqBool ABTEqChar ABTEqFin args r
-decideAluTyping AluNe args r = decideEqNe AluNe ABTNeInt ABTNeBool ABTNeChar ABTNeFin args r
+decideAluTyping AluEq         args r = decideEqNe AluEq ABTEqInt ABTEqBool ABTEqChar ABTEqFin args r
+decideAluTyping AluNe         args r = decideEqNe AluNe ABTNeInt ABTNeBool ABTNeChar ABTNeFin args r
 decideAluTyping AluSLt        args r = decideSignedIntCmp AluSLt Signed   ABTSLt args r
 decideAluTyping AluSLe        args r = decideSignedIntCmp AluSLe Signed   ABTSLe args r
 decideAluTyping AluULt        args r = decideSignedIntCmp AluULt Unsigned ABTULt args r
