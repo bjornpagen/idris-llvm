@@ -300,7 +300,7 @@ finishMemoForceMissingSlot _ _ _ _ _ _ _ okV badSlot = rewrite okV in rewrite ba
 export
 0 finishMemoForceCacheCredit : (retTy : Ty) -> (body : RegionId) -> (a : Addr (Memos retTy)) ->
                                (v : Val) -> (h : Heap) -> (x : Value retTy) ->
-                               (st : Memo retTy) -> (cache : Memo retTy -> Heap) ->
+                               (st : Contents (Memos retTy)) -> (cache : Contents (Memos retTy) -> Heap) ->
                                (0 okV : found retTy (Leaving body) v = Right x) ->
                                (0 okSlot : contents a h = Right (st, cache)) ->
                                finishMemoForce retTy body a v h = orFault h (observeVal x (cache (Forced x)))
@@ -309,7 +309,7 @@ finishMemoForceCacheCredit _ _ _ _ _ _ _ _ okV okSlot = rewrite okV in rewrite o
 export
 0 cafSecondForceCached : (retTy : Ty) -> (newRoot : RegionId) -> (mId, fId : UOpId) -> (loc : Loc) ->
                          (prog : List FnGraph) -> (self : FnGraph) -> (a : Addr (Memos retTy)) ->
-                         (h : Heap) -> (x : Value retTy) -> (replace : Memo retTy -> Heap) ->
+                         (h : Heap) -> (x : Value retTy) -> (replace : Contents (Memos retTy) -> Heap) ->
                          (0 hit : contents a h = Right (Forced x, replace)) ->
                          next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce loc) {result = Refl}).node
                            [(TMemo retTy ** VMemo a)] h = Done (orFault h (observeVal x h))
@@ -318,7 +318,7 @@ cafSecondForceCached retTy _ _ _ _ _ _ _ _ _ _ hit = rewrite decEqTyRefl retTy i
 export
 0 cafSelfForceBlackHole : (retTy : Ty) -> (newRoot : RegionId) -> (mId, fId : UOpId) -> (loc : Loc) ->
                           (prog : List FnGraph) -> (self : FnGraph) -> (a : Addr (Memos retTy)) ->
-                          (h : Heap) -> (replace : Memo retTy -> Heap) ->
+                          (h : Heap) -> (replace : Contents (Memos retTy) -> Heap) ->
                           (0 hit : contents a h = Right (Forcing, replace)) ->
                           next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce loc) {result = Refl}).node
                             [(TMemo retTy ** VMemo a)] h
