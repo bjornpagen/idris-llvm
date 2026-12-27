@@ -3,10 +3,7 @@
 ||| Human-readable layout diagnostics.
 module UOp.Emit.Analysis
 
-import Data.List
-import Data.Nat
 import Data.String
-import UOp.Bits
 import UOp.Pass.Layout
 import UOp.TargetProofs
 import UOp.Types
@@ -38,12 +35,18 @@ dumpLayoutTable lt =
         :: map dumpSlot (ctorFields cl)
 
     reprCounts : SumRepr -> (Nat, Nat)
-    reprCounts (SLPureEnum n)           = (0, n)
-    reprCounts (SLNullPtrOption _ _ _ _) = (0, 1)
-    reprCounts (SLScalarNiche _ _ _ _ _ _) = (0, 1)
-    reprCounts (SLInlineOption _ _ _ _) = (0, 1)
-    reprCounts (SLPtrNiche u n)         = (u, n)
-    reprCounts _                        = (0, 0)
+    reprCounts SLZeroWord                    = (0, 0)
+    reprCounts (SLPureEnum n)                = (0, n)
+    reprCounts (SLNullPtrOption _ _ _ _)     = (0, 1)
+    reprCounts (SLScalarNiche _ _ _ _ _ _)   = (0, 1)
+    reprCounts (SLScalarEither _ _ _ _ _ _ _) = (0, 0)
+    reprCounts (SLBitPacked _ _ _)           = (0, 0)
+    reprCounts (SLInlineProd _ _)            = (0, 0)
+    reprCounts (SLInlineOption _ _ _ _)      = (0, 1)
+    reprCounts (SLInlineEither _ _ _ _ _)    = (0, 0)
+    reprCounts SLSingle                      = (0, 0)
+    reprCounts (SLPtrNiche u n)              = (u, n)
+    reprCounts SLTagged                      = (0, 0)
 
     dumpSum : SumLayoutInfo -> String
     dumpSum si =

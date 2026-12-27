@@ -6,11 +6,6 @@ module FuzzUOp.Native
 
 import Data.List
 import Test.Search
-import UOp.Arena
-import UOp.ExtSym
-import UOp.Module
-import UOp.Pass.Layout
-import UOp.Pass.Pipeline
 import UOp.Request
 import UOp.TargetProofs
 import UOp.Wire
@@ -26,7 +21,7 @@ flipHead (b :: bs) = (b + 1) :: bs
 
 checkWire : (List Bits8 -> List Bits8) -> NativeCase -> Either String ()
 checkWire mutate nc = do
-  m <- context "number" (numbered nc.nMod)
+  (m, _) <- context "number" (numbered nc.nMod)
   src <- admitted m
   expected <- observe "input" Nothing m
   (layouts, _, frames, _) <- physical targetAppleM6 src

@@ -52,7 +52,6 @@ canMustTailRet hw order ty = either (const False) (<= hwResultLeaves hw) (result
 
 -- A function that allocates a TRMC destination hole on its own stack cannot
 -- replace its frame with a tail call.
-public export
 fnHasEscapingHole : FnGraph -> Bool
 fnHasEscapingHole fg = any (\nd => case nd.instr of
   InstHole HoleRoot => True

@@ -255,10 +255,10 @@ writeBytes path contents = do
   Right () <- writeBufferToFile path b n | Left _ => issue ("cannot write " ++ path)
   pure True
 
-prepareOut : ReplayMode -> String -> Maybe (List Bits8) -> IO ()
-prepareOut Cold out _         = ignore (removeFile out)
-prepareOut Warm out (Just bs) = ignore (writeBytes out bs)
-prepareOut Warm _   Nothing   = pure ()
+prepareOut : Driver -> ReplayMode -> Maybe (List Bits8) -> IO String
+prepareOut d Cold _         = let out = d.tmp ++ "/library.wasm" in ignore (removeFile out) $> out
+prepareOut d Warm (Just bs) = let out = d.tmp ++ "/library.wasm" in ignore (writeBytes out bs) $> out
+prepareOut d Warm Nothing   = pure (d.tmp ++ "/library.wasm")
 
 flipByte : Nat -> List Bits8 -> List Bits8
 flipByte k bs = case splitAt k bs of
@@ -277,8 +277,7 @@ rejectStandalone d = do
 
 rejectReplay : Driver -> ReplayMode -> List String -> List Bits8 -> String -> List Bits8 -> IO Bool
 rejectReplay d mode srcArgs beforeWasm reqName contents = do
-  let out = d.tmp ++ "/library.wasm"
-  prepareOut mode out (Just beforeWasm)
+  out <- prepareOut d mode (Just beforeWasm)
   True <- writeBytes (d.tmp ++ "/" ++ reqName) contents | False => pure False
   Right res <- replayWith d srcArgs reqName "library.wasm" | Left e => issue (snd (report e))
   msg <- text res.errors
@@ -292,8 +291,7 @@ rejectReplay d mode srcArgs beforeWasm reqName contents = do
 
 checkPositiveReplay : Driver -> ReplayMode -> List String -> String -> IO Bool
 checkPositiveReplay d mode srcArgs reqName = do
-  let out = d.tmp ++ "/library.wasm"
-  prepareOut mode out Nothing
+  out <- prepareOut d mode Nothing
   Right res <- replayWith d srcArgs reqName "library.wasm" | Left e => issue (snd (report e))
   if res.status == 0 && !(exists out) then pure True
     else issue ("expected positive replay for " ++ reqName ++ ": " ++ !(diagnostic res))
