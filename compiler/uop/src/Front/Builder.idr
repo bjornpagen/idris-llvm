@@ -963,6 +963,7 @@ startProofClosure w ledger roots = do
 ||| ONLY the named `Unchecked` node. Rejects immediately if still `Unchecked`.
 export
 resumeProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
+                     {0 roots : List (DeclHandle w)} ->
                      PendingClosure w roots -> Core (ClosureStep w roots)
 resumeProofClosure _ (MkPendingClosure ledger _ targetName targetSlot phase workBody workSig tentative rem visits) = do
   defs <- get Ctxt
@@ -1099,6 +1100,7 @@ startSealSequenceRep w ledger tgd tdecl = do
 ||| Resume a suspended sequence seal after settling the requested `Unchecked` node.
 export
 resumeSealSequenceRep : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
+                        {0 fam : DeclHandle w} ->
                         PendingSeqSeal w fam -> Core (SeqSealStep w fam)
 resumeSealSequenceRep w (MkPendingSeqSeal fk en z shape carrier f pend) = do
   clStep <- resumeProofClosure w pend
@@ -1108,23 +1110,23 @@ resumeSealSequenceRep w (MkPendingSeqSeal fk en z shape carrier f pend) = do
 export
 resolveTyConHead : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
                    Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** args : List ClosedTerm ** HeadDecl w tm args decl))
-resolveTyConHead w tm with (tyConHead tm) proof hEq
-  _ | Nothing = pure Nothing
-  _ | Just (tn, args) = do
+resolveTyConHead w tm = case unwindApp (stripWrap tm) of
+  (Ref _ (TyCon _) tn, args) => do
     full <- toFullNames tn
     Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
     pure (Just (gd ** decl ** args ** MkHeadDecl))
+  _ => pure Nothing
 
 ||| Resolve a closed term's `Func` head directly to its checked `Declaration w gd`.
 export
 resolveFuncHead : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
                   Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** HeadDecl w tm [] decl))
-resolveFuncHead w tm with (funcHead tm) proof hEq
-  _ | Nothing = pure Nothing
-  _ | Just fn = do
+resolveFuncHead w tm = case unwindApp (stripWrap tm) of
+  (Ref _ Func fn, _) => do
     full <- toFullNames fn
     Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
     pure (Just (gd ** decl ** MkHeadDecl))
+  _ => pure Nothing
 
 ||| Resolve a `Name` directly to its checked `Declaration w gd`.
 export

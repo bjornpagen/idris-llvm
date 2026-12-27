@@ -181,10 +181,11 @@ driveProofClosure : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                     Core (Maybe (TrustedClosure world roots))
 driveProofClosure roots = do
   st <- get LSt
-  rawStep <- startProofClosure st.checkedWorld
-               (withWorldEq st {p = ProofClosureLedger} st.closureLedger)
-               (withWorldEq st {p = \w => List (DeclHandle w)} roots)
-  loop (withWorldEq st {p = \w => ClosureStep w (withWorldEq st {p = \w' => List (DeclHandle w')} roots)} rawStep)
+  let startFn : ProofClosureLedger world -> (rs : List (DeclHandle world)) -> Core (ClosureStep world rs)
+      startFn = replace {p = \w => ProofClosureLedger w -> (rs : List (DeclHandle w)) -> Core (ClosureStep w rs)}
+                        st.worldEq (startProofClosure st.checkedWorld)
+  rawStep <- startFn st.closureLedger roots
+  loop rawStep
   where
     loop : {0 rs : List (DeclHandle world)} -> ClosureStep world rs -> Core (Maybe (TrustedClosure world rs))
     loop (ClosureTrusted ledger' cert) = do
@@ -196,9 +197,11 @@ driveProofClosure roots = do
     loop (ClosureNeedsCheck fc nm pend) = do
       ignore (checkTotal fc nm)
       st <- get LSt
-      rawNext <- resumeProofClosure st.checkedWorld
-                   (replace {p = \w => PendingClosure w (replace {p = \w' => List (DeclHandle w')} (sym st.worldEq) rs)} (sym st.worldEq) pend)
-      loop (replace {p = \w => ClosureStep w rs} st.worldEq rawNext)
+      let resumeFn : {0 rs' : List (DeclHandle world)} -> PendingClosure world rs' -> Core (ClosureStep world rs')
+          resumeFn = replace {p = \w => {0 rs' : List (DeclHandle w)} -> PendingClosure w rs' -> Core (ClosureStep w rs')}
+                             st.worldEq (resumeProofClosure st.checkedWorld)
+      rawNext <- resumeFn pend
+      loop rawNext
 
 ||| Trust a complete proof only when its entire reference closure is
 ||| total, covering, strictly positive, and escape-hatch-free in `world`.

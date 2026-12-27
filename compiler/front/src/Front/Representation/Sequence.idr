@@ -64,7 +64,7 @@ discoverSequenceCertByDecl tgd tdecl = do
   st0 <- get LSt
   case SortedMap.lookup h st0.seqCache of
     Just NoSeqRep => pure (Right Nothing)
-    Just (HasSeqRep (h' ** cert)) => case decEq h' h of
+    Just (HasSeqRep (h' ** cert)) => case decEq h' (declarationHandle tdecl) of
       Yes Refl => pure (Right (Just cert))
       No _     => pure (Left (RejNotOwnerScoped (declarationName tdecl)))
     Nothing => do
@@ -75,14 +75,11 @@ discoverSequenceCertByDecl tgd tdecl = do
           update LSt { seqCache $= SortedMap.insert h NoSeqRep }
           pure (Right Nothing)
         Nothing => do
-          let cw = st0.checkedWorld
-              0 eq = st0.worldEq
-              rawLedger = replace {p = ProofClosureLedger} (sym eq) st0.closureLedger
-              rawDecl   = replace {p = \w => Declaration w tgd} (sym eq) tdecl
-          rawStep <- startSealSequenceRep cw rawLedger tgd rawDecl
-          let step : SeqSealStep world h
-              step = replace {p = \w => SeqSealStep w (declarationHandle (replace {p = \w' => Declaration w' tgd} (sym eq) tdecl))} eq rawStep
-          loop h step
+          let startFn : ProofClosureLedger world -> (gd : GlobalDef) -> (d : Declaration world gd) -> Core (SeqSealStep world (declarationHandle d))
+              startFn = replace {p = \w => ProofClosureLedger w -> (gd : GlobalDef) -> (d : Declaration w gd) -> Core (SeqSealStep w (declarationHandle d))}
+                                st0.worldEq (startSealSequenceRep st0.checkedWorld)
+          step <- startFn st0.closureLedger tgd tdecl
+          loop (declarationHandle tdecl) step
   where
     loop : (h : DeclHandle world) -> SeqSealStep world h ->
            Core (Either RepReject (Maybe (CertifiedSequence world h)))
@@ -98,11 +95,11 @@ discoverSequenceCertByDecl tgd tdecl = do
     loop h (SeqNeedsCheck fc nm pend) = do
       ignore (checkTotal fc nm)
       st <- get LSt
-      let cw = st.checkedWorld
-          0 eq = st.worldEq
-          rawPend = replace {p = \w => PendingSeqSeal w (replace {p = \w' => DeclHandle w'} (sym eq) h)} (sym eq) pend
-      rawNext <- resumeSealSequenceRep cw rawPend
-      loop h (replace {p = \w => SeqSealStep w h} eq rawNext)
+      let resumeFn : {0 fam : DeclHandle world} -> PendingSeqSeal world fam -> Core (SeqSealStep world fam)
+          resumeFn = replace {p = \w => {0 fam : DeclHandle w} -> PendingSeqSeal w fam -> Core (SeqSealStep w fam)}
+                             st.worldEq (resumeSealSequenceRep st.checkedWorld)
+      next <- resumeFn pend
+      loop h next
 
 ||| Discover and cache a `CertifiedSequence` by name via `resolveDeclW`.
 export
