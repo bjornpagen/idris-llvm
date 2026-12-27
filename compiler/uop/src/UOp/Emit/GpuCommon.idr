@@ -1741,7 +1741,8 @@ emitKernelBatch fault emit = go SS.empty []
       let name = (artifactSpec k).name
       when (SS.contains name seen) (Left (fault (DuplicateKernel name)))
       res <- emit k
-      rewrite sym (plusSuccRightSucc n (length ks)) in go (SS.insert name seen) (res :: acc) ks
+      vs <- go (SS.insert name seen) (res :: acc) ks
+      Right (rewrite plusSuccRightSucc n (length ks) in vs)
 
 ||| Submission also requires the post-compile facts for this bound bill.
 export
