@@ -370,33 +370,13 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                                  show iname))
                Just n' => pure n'
 
-    updateApp : List (Name, Name) -> RawImp -> Core RawImp
-    updateApp ns (IVar fc n)
-        = do n' <- findMethName ns fc n
-             pure (IVar fc n')
-    updateApp ns (IApp fc f arg) = (\f' => IApp fc f' arg) <$> updateApp ns f
-    updateApp ns (IWithApp fc f arg) = (\f' => IWithApp fc f' arg) <$> updateApp ns f
-    updateApp ns (IAutoApp fc f arg) = (\f' => IAutoApp fc f' arg) <$> updateApp ns f
-    updateApp ns (INamedApp fc f x arg) = (\f' => INamedApp fc f' x arg) <$> updateApp ns f
-    updateApp ns tm
-        = throw (GenericMsg (getFC tm) "Invalid method definition")
-
-    updateClause : List (Name, Name) -> ImpClause ->
-                   Core ImpClause
-    updateClause ns (PatClause fc lhs rhs)
-        = do lhs' <- updateApp ns lhs
-             pure (PatClause fc lhs' rhs)
-    updateClause ns (WithClause fc lhs rig wval prf flags cs)
-        = do lhs' <- updateApp ns lhs
-             cs' <- traverse (updateClause ns) cs
-             pure (WithClause fc lhs' rig wval prf flags cs')
-    updateClause ns (ImpossibleClause fc lhs)
-        = do lhs' <- updateApp ns lhs
-             pure (ImpossibleClause fc lhs')
+    updateHead : List (Name, Name) -> RawImp -> Core RawImp
+    updateHead ns (IVar fc n) = IVar fc <$> findMethName ns fc n
+    updateHead _ tm = throw (GenericMsg (getFC tm) "Invalid method definition")
 
     updateBody : List (Name, Name) -> ImpDecl -> Core ImpDecl
     updateBody ns (IDef fc n cs)
-        = do cs' <- traverse (updateClause ns) cs
+        = do cs' <- traverse (mapClauseLHSM (mapAppHeadM (updateHead ns))) cs
              n' <- findMethName ns fc n
              pure (IDef fc n' cs')
     updateBody ns e

@@ -256,83 +256,105 @@ substVar : (bound : List Name) -> List (Name, RawImp) -> FC -> Name -> RawImp
 substVar bound ps fc n
     = if n `elem` bound then IVar fc n else maybe (IVar fc n) id (lookup n ps)
 
-data RawRewrite = RwNames (List Name) (List (Name, RawImp)) | RwLoc FC
+data RawRewrite
+    = RwNames (List Name) (List (Name, RawImp))
+    | RwBind (List (Name, Name))
+    | RwLoc FC
 
 rwFC : RawRewrite -> FC -> FC
-rwFC (RwNames _ _) fc = fc
-rwFC (RwLoc fc')   _  = fc'
+rwFC (RwLoc fc') _  = fc'
+rwFC _           fc = fc
 
 rwBind : RawRewrite -> Name -> RawRewrite
 rwBind (RwNames bound ps) n = RwNames (n :: bound) ps
+rwBind (RwBind ns)        n = RwBind (filter (\x => fst x /= n) ns)
 rwBind rw                 _ = rw
 
 rwBindMaybe : RawRewrite -> Maybe Name -> RawRewrite
 rwBindMaybe rw Nothing  = rw
 rwBindMaybe rw (Just n) = rwBind rw n
 
+rwArg : RawRewrite -> Maybe Name -> RawRewrite
+rwArg rw@(RwBind _) mn = rwBindMaybe rw mn
+rwArg rw            _  = rw
+
 rwBindMany : RawRewrite -> List Name -> RawRewrite
 rwBindMany (RwNames bound ps) ns = RwNames (ns ++ bound) ps
 rwBindMany rw                 _  = rw
 
+rwVar : RawRewrite -> FC -> Name -> RawImp
+rwVar (RwNames bound ps) fc n = substVar bound ps fc n
+rwVar (RwBind ns)        fc n = maybe (IVar fc n) (IBindVar fc) (lookup n ns)
+rwVar (RwLoc fc')        _  n = IVar fc' n
+
+rwRewrites : RawRewrite -> Name -> Bool
+rwRewrites (RwNames bound ps) n = not (n `elem` bound) && isJust (lookup n ps)
+rwRewrites (RwBind ns)        n = isJust (lookup n ns)
+rwRewrites (RwLoc _)          _ = False
+
 mutual
   rwTerm : RawRewrite -> RawImp -> RawImp
-  rwTerm rw@(RwNames bound ps) (IVar fc n) = substVar bound ps fc n
-  rwTerm rw@(RwLoc fc') (IVar _ n) = IVar fc' n
+  rwTerm (RwBind []) tm = tm
+  rwTerm rw (IVar fc n) = rwVar rw fc n
   rwTerm rw (IPi fc r p mn argTy retTy)
-      = IPi (rwFC rw fc) r (rwInfo rw p) mn (rwTerm rw argTy)
+      = IPi (rwFC rw fc) r (rwInfo rw p) mn (rwTerm (rwArg rw mn) argTy)
             (rwTerm (rwBindMaybe rw mn) retTy)
   rwTerm rw (ILam fc r p mn argTy scope)
-      = ILam (rwFC rw fc) r (rwInfo rw p) mn (rwTerm rw argTy)
+      = ILam (rwFC rw fc) r (rwInfo rw p) mn (rwTerm (rwArg rw mn) argTy)
              (rwTerm (rwBindMaybe rw mn) scope)
+  rwTerm (RwBind _) tm@(ILet {}) = tm
   rwTerm rw (ILet fc lhsFC r n nTy nVal scope)
       = ILet (rwFC rw fc) (rwFC rw lhsFC) r n (rwTerm rw nTy) (rwTerm rw nVal)
              (rwTerm (rwBind rw n) scope)
+  rwTerm (RwBind _) tm@(ICase {}) = tm
   rwTerm rw (ICase fc opts y ty xs)
       = ICase (rwFC rw fc) opts (rwTerm rw y) (rwTerm rw ty) (rwClauses rw xs)
+  rwTerm (RwBind _) tm@(ILocal {}) = tm
   rwTerm rw (ILocal fc xs y)
       = let rw' = case rw of
                     RwNames bound ps => RwNames (definedInBlock emptyNS xs ++ bound) ps
-                    RwLoc _          => rw
+                    _                => rw
         in ILocal (rwFC rw fc) (rwDecls rw' xs) (rwTerm rw' y)
   rwTerm rw (IApp fc fn arg) = IApp (rwFC rw fc) (rwTerm rw fn) (rwTerm rw arg)
   rwTerm rw (INamedApp fc fn y arg) = INamedApp (rwFC rw fc) (rwTerm rw fn) y (rwTerm rw arg)
   rwTerm rw (IAutoApp fc fn arg) = IAutoApp (rwFC rw fc) (rwTerm rw fn) (rwTerm rw arg)
   rwTerm rw (IWithApp fc fn arg) = IWithApp (rwFC rw fc) (rwTerm rw fn) (rwTerm rw arg)
-  rwTerm rw@(RwNames _ _) (IAlternative fc (UniqueDefault t) xs)
-      = IAlternative fc (UniqueDefault (rwTerm rw t)) (rwAll rw xs)
-  rwTerm rw (IAlternative fc y xs) = IAlternative (rwFC rw fc) y (rwAll rw xs)
-  rwTerm rw@(RwNames bound ps) (ITypeOrValue fc (DPairOf opFC nameFC n r))
-      = let under = rwTerm (RwNames (n :: bound) ps) r
-            same = ITypeOrValue fc (DPairOf opFC nameFC n under) in
-            case lookup n ps of
-                 Just _ =>
-                   if n `elem` bound
-                      then same
-                      else let var = substVar bound ps
-                               value = dpairValueReading var opFC nameFC (getFC r) n (rwTerm rw r) in
-                               IAlternative fc (UniqueDefault value)
-                                 [dpairTypeReading var opFC nameFC n under, value]
-                 Nothing => same
+  rwTerm rw (IAlternative fc y xs) = IAlternative (rwFC rw fc) (rwAlt rw y) (rwAll rw xs)
   rwTerm (RwLoc fc') (ITypeOrValue _ (DPairOf _ _ n r))
       = ITypeOrValue fc' (DPairOf fc' fc' n (rwTerm (RwLoc fc') r))
+  rwTerm rw (ITypeOrValue fc (DPairOf opFC nameFC n r))
+      = if rwRewrites rw n
+           then let var = rwVar rw
+                    value = dpairValueReading var opFC nameFC (getFC r) n (rwTerm rw r) in
+                    IAlternative fc (UniqueDefault value)
+                      [dpairTypeReading var opFC nameFC n (rwTerm (rwBind rw n) r), value]
+           else ITypeOrValue fc (DPairOf opFC nameFC n (rwTerm rw r))
   rwTerm rw (ITypeOrValue fc (PairOf l r))
       = ITypeOrValue (rwFC rw fc) (PairOf (rwTerm rw l) (rwTerm rw r))
   rwTerm rw (ITypeOrValue fc UnitOf) = ITypeOrValue (rwFC rw fc) UnitOf
   rwTerm rw@(RwNames _ _) (IRewrite fc rule t) = IRewrite fc (rwTerm rw rule) (rwTerm rw t)
   rwTerm rw@(RwNames _ _) (IUnifyLog fc lvl t) = IUnifyLog fc lvl (rwTerm rw t)
   rwTerm rw@(RwNames _ _) (IWithUnambigNames fc ns t) = IWithUnambigNames fc ns (rwTerm rw t)
+  rwTerm (RwBind _) tm@(ICoerced {}) = tm
   rwTerm rw (ICoerced fc y) = ICoerced (rwFC rw fc) (rwTerm rw y)
   rwTerm rw (IAs fc nameFC s y pat) = IAs (rwFC rw fc) (rwFC rw nameFC) s y (rwTerm rw pat)
   rwTerm rw (IMustUnify fc r pat) = IMustUnify (rwFC rw fc) r (rwTerm rw pat)
   rwTerm rw (IDelayed fc r t) = IDelayed (rwFC rw fc) r (rwTerm rw t)
   rwTerm rw (IDelay fc t) = IDelay (rwFC rw fc) (rwTerm rw t)
   rwTerm rw (IForce fc t) = IForce (rwFC rw fc) (rwTerm rw t)
+  rwTerm rw@(RwBind _) (IQuote fc t) = IQuote fc (rwTerm rw t)
+  rwTerm rw@(RwBind _) (IUnquote fc t) = IUnquote fc (rwTerm rw t)
   rwTerm rw (IUpdate fc updates tm) = IUpdate (rwFC rw fc) (rwUpdates rw updates) (rwTerm rw tm)
   rwTerm _ tm = tm
 
   rwInfo : RawRewrite -> PiInfo RawImp -> PiInfo RawImp
   rwInfo rw@(RwNames _ _) (DefImplicit t) = DefImplicit (rwTerm rw t)
   rwInfo _ p = p
+
+  rwAlt : RawRewrite -> AltType RawImp -> AltType RawImp
+  rwAlt (RwLoc _) u = u
+  rwAlt rw (UniqueDefault t) = UniqueDefault (rwTerm rw t)
+  rwAlt _ u = u
 
   rwAll : RawRewrite -> List RawImp -> List RawImp
   rwAll _ [] = []
@@ -348,6 +370,7 @@ mutual
   rwUpdates rw (ISetFieldApp path t :: upds) = ISetFieldApp path (rwTerm rw t) :: rwUpdates rw upds
 
   rwClause : RawRewrite -> ImpClause -> ImpClause
+  rwClause (RwBind _) cl = cl
   rwClause rw@(RwNames bound _) (PatClause fc lhs rhs)
       = PatClause fc lhs (rwTerm (rwBindMany rw (clauseScope [] lhs)) rhs)
   rwClause rw@(RwLoc fc') (PatClause _ lhs rhs)
@@ -403,6 +426,10 @@ substLoc fc' = rwTerm (RwLoc fc')
 export
 substLocClause : FC -> ImpClause -> ImpClause
 substLocClause fc' = rwClause (RwLoc fc')
+
+export
+bindImplicits : List (Name, Name) -> RawImp -> RawImp
+bindImplicits ns = rwTerm (RwBind ns)
 
 ||| The implicit arguments a type as written begins with.
 export

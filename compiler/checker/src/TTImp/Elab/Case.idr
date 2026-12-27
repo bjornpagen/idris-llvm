@@ -19,6 +19,8 @@ import TTImp.Utils
 
 import Data.Maybe
 import Data.String
+import Libraries.Data.IntMap
+import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Data.VarSet
@@ -26,54 +28,15 @@ import Libraries.Data.WithDefault
 
 %default covering
 
--- Each kind of node a term holds terms in is walked by a function of its
--- own rather than by `map`, so that every recursive call is on a part of
--- the term it was given.
-mutual
-  changeVarPi : (old : Var vs) -> (new : Var vs) -> PiInfo (Term vs) -> PiInfo (Term vs)
-  changeVarPi old new Implicit = Implicit
-  changeVarPi old new Explicit = Explicit
-  changeVarPi old new AutoImplicit = AutoImplicit
-  changeVarPi old new (DefImplicit t) = DefImplicit (changeVar old new t)
-
-  changeVarBinder : (old : Var vs) -> (new : Var vs) -> Binder (Term vs) -> Binder (Term vs)
-  changeVarBinder old new (Lam fc c p ty)
-      = Lam fc c (changeVarPi old new p) (changeVar old new ty)
-  changeVarBinder old new (Let fc c val ty)
-      = Let fc c (changeVar old new val) (changeVar old new ty)
-  changeVarBinder old new (Pi fc c p ty)
-      = Pi fc c (changeVarPi old new p) (changeVar old new ty)
-  changeVarBinder old new (PVar fc c p ty)
-      = PVar fc c (changeVarPi old new p) (changeVar old new ty)
-  changeVarBinder old new (PLet fc c val ty)
-      = PLet fc c (changeVar old new val) (changeVar old new ty)
-  changeVarBinder old new (PVTy fc c ty) = PVTy fc c (changeVar old new ty)
-
-  changeVars : (old : Var vs) -> (new : Var vs) -> List (Term vs) -> List (Term vs)
-  changeVars old new [] = []
-  changeVars old new (t :: ts) = changeVar old new t :: changeVars old new ts
-
-  changeVar : (old : Var vs) -> (new : Var vs) -> Term vs -> Term vs
-  changeVar old (MkVar new) (Local fc r idx p)
-      = if old == MkVar p
-           then Local fc r _ new
-           else Local fc r _ p
-  changeVar old new (Meta fc nm i args)
-      = Meta fc nm i (changeVars old new args)
-  changeVar (MkVar old) (MkVar new) (Bind fc x b sc)
-      = Bind fc x (changeVarBinder (MkVar old) (MkVar new) b)
-             (changeVar (MkVar (Later old)) (MkVar (Later new)) sc)
-  changeVar old new (App fc fn arg)
-      = App fc (changeVar old new fn) (changeVar old new arg)
-  changeVar old new (As fc s nm p)
-      = As fc s (changeVar old new nm) (changeVar old new p)
-  changeVar old new (TDelayed fc r p)
-      = TDelayed fc r (changeVar old new p)
-  changeVar old new (TDelay fc r t p)
-      = TDelay fc r (changeVar old new t) (changeVar old new p)
-  changeVar old new (TForce fc r p)
-      = TForce fc r (changeVar old new p)
-  changeVar old new tm = tm
+changeVar : {0 vs : Scope} -> (old : Var vs) -> (new : Var vs) -> Term vs -> Term vs
+changeVar old new tm = fromMaybe tm (mapTermOpt step tm)
+  where
+    step : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vs) -> Maybe (Term (outer ++ vs))
+    step outer (Local fc r _ p)
+        = if weakenNs outer old == MkVar p
+             then let MkVar new' = weakenNs outer new in Just (Local fc r _ new')
+             else Nothing
+    step _ _ = Nothing
 
 toRig1 : {idx : Nat} -> (0 p : IsVar nm idx vs) -> Env Term vs -> Env Term vs
 toRig1 First (b :: bs)
@@ -156,57 +119,25 @@ stillHole i
                      Hole {} => True
                      _ => False
 
+openHoles : {auto c : Ref Ctxt Defs} -> Term vs -> Core (IntMap ())
+openHoles tm = go IntMap.empty (IntMap.keys (termMetas IntMap.empty tm))
+  where
+    go : IntMap () -> List Int -> Core (IntMap ())
+    go acc [] = pure acc
+    go acc (i :: is) = go (if !(stillHole i) then IntMap.insert i () acc else acc) is
+
 -- A variable replaced by another in the arguments of every unsolved
 -- metavariable, and nowhere else.
-mutual
-  changeInHolesPi : {auto c : Ref Ctxt Defs} ->
-                    (old : Var vs) -> (new : Var vs) -> PiInfo (Term vs) ->
-                    Core (PiInfo (Term vs))
-  changeInHolesPi old new Implicit = pure Implicit
-  changeInHolesPi old new Explicit = pure Explicit
-  changeInHolesPi old new AutoImplicit = pure AutoImplicit
-  changeInHolesPi old new (DefImplicit t) = DefImplicit <$> changeInHoles old new t
-
-  changeInHolesBinder : {auto c : Ref Ctxt Defs} ->
-                        (old : Var vs) -> (new : Var vs) -> Binder (Term vs) ->
-                        Core (Binder (Term vs))
-  changeInHolesBinder old new (Lam fc r p ty)
-      = Lam fc r <$> changeInHolesPi old new p <*> changeInHoles old new ty
-  changeInHolesBinder old new (Let fc r val ty)
-      = Let fc r <$> changeInHoles old new val <*> changeInHoles old new ty
-  changeInHolesBinder old new (Pi fc r p ty)
-      = Pi fc r <$> changeInHolesPi old new p <*> changeInHoles old new ty
-  changeInHolesBinder old new (PVar fc r p ty)
-      = PVar fc r <$> changeInHolesPi old new p <*> changeInHoles old new ty
-  changeInHolesBinder old new (PLet fc r val ty)
-      = PLet fc r <$> changeInHoles old new val <*> changeInHoles old new ty
-  changeInHolesBinder old new (PVTy fc r ty) = PVTy fc r <$> changeInHoles old new ty
-
-  changeInHolesOf : {auto c : Ref Ctxt Defs} ->
-                    (old : Var vs) -> (new : Var vs) -> List (Term vs) ->
-                    Core (List (Term vs))
-  changeInHolesOf old new [] = pure []
-  changeInHolesOf old new (t :: ts)
-      = (::) <$> changeInHoles old new t <*> changeInHolesOf old new ts
-
-  changeInHoles : {auto c : Ref Ctxt Defs} ->
-                  (old : Var vs) -> (new : Var vs) -> Term vs -> Core (Term vs)
-  changeInHoles old new (Meta fc nm i args)
-      = if !(stillHole i)
-           then pure (Meta fc nm i (changeVars old new args))
-           else Meta fc nm i <$> changeInHolesOf old new args
-  changeInHoles (MkVar old) (MkVar new) (Bind fc x b sc)
-      = Bind fc x <$> changeInHolesBinder (MkVar old) (MkVar new) b
-                  <*> changeInHoles (MkVar (Later old)) (MkVar (Later new)) sc
-  changeInHoles old new (App fc f a)
-      = App fc <$> changeInHoles old new f <*> changeInHoles old new a
-  changeInHoles old new (As fc s n p)
-      = As fc s <$> changeInHoles old new n <*> changeInHoles old new p
-  changeInHoles old new (TDelayed fc r t) = TDelayed fc r <$> changeInHoles old new t
-  changeInHoles old new (TDelay fc r t a)
-      = TDelay fc r <$> changeInHoles old new t <*> changeInHoles old new a
-  changeInHoles old new (TForce fc r t) = TForce fc r <$> changeInHoles old new t
-  changeInHoles old new tm = pure tm
+changeInHoles : {0 vs : Scope} -> IntMap () -> (old : Var vs) -> (new : Var vs) ->
+                Term vs -> Term vs
+changeInHoles holes old new tm = fromMaybe tm (mapTermOpt step tm)
+  where
+    step : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vs) -> Maybe (Term (outer ++ vs))
+    step outer (Meta fc nm i args)
+        = if isJust (IntMap.lookup i holes)
+             then Just (Meta fc nm i (map (changeVar (weakenNs outer old) (weakenNs outer new)) args))
+             else Nothing
+    step _ _ = Nothing
 
 -- A case that splits a variable puts each clause's pattern in its place
 -- throughout the case function's type. A metavariable made outside the
@@ -231,16 +162,19 @@ splitTwice (S k) (Bind fc x b sc)
               | Nothing => pure Nothing
          pure (Just (Bind fc x b sc', copy))
 splitTwice Z (Bind fc x b@(Pi pfc _ _ ty) sc)
-    = do sc' <- changeInHoles (MkVar (Later First)) (MkVar First)
-                              (the (Term (x :: x :: vs)) (weaken sc))
-         -- The second is new to the scope, so a scope that does not mention
-         -- it held the first in no such metavariable.
-         let Nothing = shrink sc' (Drop Refl)
-               | Just _ => pure Nothing
-         copy <- genVarName (known Kscr)
-         pure (Just (Bind fc x b
-                       (Bind fc copy (Pi pfc erased Explicit (weaken ty)) (compat sc')),
-                     copy))
+    = do holes <- openHoles sc
+         if IntMap.isEmpty holes
+            then pure Nothing
+            else do let sc' = changeInHoles holes (MkVar (Later First)) (MkVar First)
+                                            (the (Term (x :: x :: vs)) (weaken sc))
+                    -- The second is new to the scope, so a scope that does not mention
+                    -- it held the first in no such metavariable.
+                    let Nothing = shrink sc' (Drop Refl)
+                          | Just _ => pure Nothing
+                    copy <- genVarName (known Kscr)
+                    pure (Just (Bind fc x b
+                                  (Bind fc copy (Pi pfc erased Explicit (weaken ty)) (compat sc')),
+                                copy))
 splitTwice _ _ = pure Nothing
 
 -- How a case function takes its scrutinee: as an argument after the

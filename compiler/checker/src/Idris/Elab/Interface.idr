@@ -424,32 +424,12 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
              idx <- undefinedEntry vdfc dn
              declareType vars [] vdfc vdfc sig.count (collapseDefault def_vis) [] dn idx Env.empty dty
 
-             let cs' = map (changeName dn) cs
+             cs' <- traverse (mapClauseLHSM (mapAppHeadM (\case
+                       IVar fc n' => pure (IVar fc (if n == n' then dn else n'))
+                       tm => pure tm))) cs
 
              processDecl [] nest env (IDef vdfc dn cs')
              pure (n, cs)
       where
         vdfc : FC
         vdfc = virtualiseFC dfc
-
-        changeNameTerm : Name -> RawImp -> RawImp
-        changeNameTerm dn (IVar fc n')
-            = IVar fc (if n == n' then dn else n')
-        changeNameTerm dn (IApp fc f arg)
-            = IApp fc (changeNameTerm dn f) arg
-        changeNameTerm dn (IWithApp fc f arg)
-            = IWithApp fc (changeNameTerm dn f) arg
-        changeNameTerm dn (IAutoApp fc f arg)
-            = IAutoApp fc (changeNameTerm dn f) arg
-        changeNameTerm dn (INamedApp fc f x arg)
-            = INamedApp fc (changeNameTerm dn f) x arg
-        changeNameTerm dn tm = tm
-
-        changeName : Name -> ImpClause -> ImpClause
-        changeName dn (PatClause fc lhs rhs)
-            = PatClause fc (changeNameTerm dn lhs) rhs
-        changeName dn (WithClause fc lhs rig wval prf flags cs)
-            = WithClause fc (changeNameTerm dn lhs) rig wval prf flags
-                         (map (changeName dn) cs)
-        changeName dn (ImpossibleClause fc lhs)
-            = ImpossibleClause fc (changeNameTerm dn lhs)

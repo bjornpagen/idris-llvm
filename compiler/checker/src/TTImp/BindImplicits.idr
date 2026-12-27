@@ -12,60 +12,7 @@ import Data.List
 
 export
 doBind : List (Name, Name) -> RawImp -> RawImp
-doBind [] tm = tm
-doBind ns (IVar fc nm)
-    = maybe (IVar fc nm) (IBindVar fc) (lookup nm ns)
-doBind ns (IPi fc rig p mn aty retty)
-    = let ns' = case mn of
-                     Just nm => filter (\x => fst x /= nm) ns
-                     _ => ns in
-          IPi fc rig p mn (doBind ns' aty) (doBind ns' retty)
-doBind ns (ILam fc rig p mn aty sc)
-    = let ns' = case mn of
-                     Just nm => filter (\x => fst x /= nm) ns
-                     _ => ns in
-          ILam fc rig p mn (doBind ns' aty) (doBind ns' sc)
-doBind ns (IApp fc fn av)
-    = IApp fc (doBind ns fn) (doBind ns av)
-doBind ns (IAutoApp fc fn av)
-    = IAutoApp fc (doBind ns fn) (doBind ns av)
-doBind ns (INamedApp fc fn n av)
-    = INamedApp fc (doBind ns fn) n (doBind ns av)
-doBind ns (IWithApp fc fn av)
-    = IWithApp fc (doBind ns fn) (doBind ns av)
-doBind ns (IAs fc nameFC s n pat)
-    = IAs fc nameFC s n (doBind ns pat)
-doBind ns (IMustUnify fc r pat)
-    = IMustUnify fc r (doBind ns pat)
-doBind ns (IDelayed fc r ty)
-    = IDelayed fc r (doBind ns ty)
-doBind ns (IDelay fc tm)
-    = IDelay fc (doBind ns tm)
-doBind ns (IForce fc tm)
-    = IForce fc (doBind ns tm)
-doBind ns (IQuote fc tm)
-    = IQuote fc (doBind ns tm)
-doBind ns (IUnquote fc tm)
-    = IUnquote fc (doBind ns tm)
-doBind ns (IAlternative fc u alts)
-    = IAlternative fc (mapAltType (doBind ns) u) (map (doBind ns) alts)
--- The dependent pair's type reading binds its name over its second part,
--- and its value reading refers to it: where that name is one being bound
--- implicitly, the value reading binds it and the type reading does not, so
--- the two readings are two terms, and the site is the generic alternative
--- over them.
-doBind ns (ITypeOrValue fc (DPairOf opFC nameFC n r))
-    = case lookup n ns of
-           Just _ =>
-             let value = doBind ns (valueReading fc (DPairOf opFC nameFC n r)) in
-                 IAlternative fc (UniqueDefault value)
-                   [doBind ns (typeReading fc (DPairOf opFC nameFC n r)), value]
-           Nothing => ITypeOrValue fc (DPairOf opFC nameFC n (doBind ns r))
-doBind ns (ITypeOrValue fc ovl)
-    = ITypeOrValue fc (mapOverlaid (doBind ns) ovl)
-doBind ns (IUpdate fc updates tm)
-    = IUpdate fc (map (mapFieldUpdateTerm $ doBind ns) updates) (doBind ns tm)
-doBind ns tm = tm
+doBind = bindImplicits
 
 export
 bindNames : {auto c : Ref Ctxt Defs} ->

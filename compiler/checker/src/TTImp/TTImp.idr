@@ -498,31 +498,40 @@ overlaidParts UnitOf = []
 overlaidParts (DPairOf _ _ _ r) = [r]
 
 export
+mapAppHeadM : Applicative f => (RawImp' nm -> f (RawImp' nm)) -> RawImp' nm -> f (RawImp' nm)
+mapAppHeadM h (IApp fc fn arg) = (\fn' => IApp fc fn' arg) <$> mapAppHeadM h fn
+mapAppHeadM h (IAutoApp fc fn arg) = (\fn' => IAutoApp fc fn' arg) <$> mapAppHeadM h fn
+mapAppHeadM h (INamedApp fc fn n arg) = (\fn' => INamedApp fc fn' n arg) <$> mapAppHeadM h fn
+mapAppHeadM h (IWithApp fc fn arg) = (\fn' => IWithApp fc fn' arg) <$> mapAppHeadM h fn
+mapAppHeadM h tm = h tm
+
+mutual
+  mapClausesLHSM : Applicative f => (RawImp' nm -> f (RawImp' nm)) ->
+                   List (ImpClause' nm) -> f (List (ImpClause' nm))
+  mapClausesLHSM _ [] = pure []
+  mapClausesLHSM h (c :: cs) = (::) <$> mapClauseLHSM h c <*> mapClausesLHSM h cs
+
+  export
+  mapClauseLHSM : Applicative f => (RawImp' nm -> f (RawImp' nm)) ->
+                  ImpClause' nm -> f (ImpClause' nm)
+  mapClauseLHSM h (PatClause fc lhs rhs) = (\lhs' => PatClause fc lhs' rhs) <$> h lhs
+  mapClauseLHSM h (WithClause fc lhs rig wval prf flags cs)
+      = (\lhs', cs' => WithClause fc lhs' rig wval prf flags cs')
+          <$> h lhs <*> mapClausesLHSM h cs
+  mapClauseLHSM h (ImpossibleClause fc lhs) = ImpossibleClause fc <$> h lhs
+
+export
 lhsInCurrentNS : {auto c : Ref Ctxt Defs} ->
                  NestedNames vars -> RawImp -> Core RawImp
-lhsInCurrentNS nest (IApp loc f a)
-    = do f' <- lhsInCurrentNS nest f
-         pure (IApp loc f' a)
-lhsInCurrentNS nest (IAutoApp loc f a)
-    = do f' <- lhsInCurrentNS nest f
-         pure (IAutoApp loc f' a)
-lhsInCurrentNS nest (INamedApp loc f n a)
-    = do f' <- lhsInCurrentNS nest f
-         pure (INamedApp loc f' n a)
-lhsInCurrentNS nest (IWithApp loc f a)
-    = do f' <- lhsInCurrentNS nest f
-         pure (IWithApp loc f' a)
-lhsInCurrentNS nest tm@(IVar loc (NS {})) = pure tm -- leave explicit NS alone
-lhsInCurrentNS nest (IVar loc n)
-    = case lookup n (names nest) of
-           Nothing =>
-              do n' <- inCurrentNS n
-                 pure (IVar loc n')
-           -- If it's one of the names in the current nested block, we'll
-           -- be rewriting it during elaboration to be in the scope of the
-           -- parent name.
-           Just _ => pure (IVar loc n)
-lhsInCurrentNS nest tm = pure tm
+lhsInCurrentNS nest = mapAppHeadM $ \case
+    tm@(IVar _ (NS {})) => pure tm -- leave explicit NS alone
+    IVar loc n => case lookup n (names nest) of
+        Nothing => IVar loc <$> inCurrentNS n
+        -- If it's one of the names in the current nested block, we'll
+        -- be rewriting it during elaboration to be in the scope of the
+        -- parent name.
+        Just _ => pure (IVar loc n)
+    tm => pure tm
 
 -- Covering: alternatives and record updates are reached through the
 -- prelude's maps.

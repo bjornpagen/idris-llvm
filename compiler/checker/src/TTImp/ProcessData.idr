@@ -56,19 +56,11 @@ checkFamily loc cn tn env nf
                     else throw $ BadDataConType loc cn tn
            _ => throw $ BadDataConType loc cn tn
 
-updateNS : Name -> Name -> RawImp -> RawImp
-updateNS orig ns (IPi fc c p n ty sc) = IPi fc c p n ty (updateNS orig ns sc)
-updateNS orig ns tm = updateNSApp tm
-  where
-    updateNSApp : RawImp -> RawImp
-    updateNSApp (IVar fc n) -- data type type, must be defined in this namespace
-        = if n == orig
-             then IVar fc ns
-             else IVar fc n
-    updateNSApp (IApp fc f arg) = IApp fc (updateNSApp f) arg
-    updateNSApp (IAutoApp fc f arg) = IAutoApp fc (updateNSApp f) arg
-    updateNSApp (INamedApp fc f n arg) = INamedApp fc (updateNSApp f) n arg
-    updateNSApp t = t
+updateNS : Name -> Name -> RawImp -> Core RawImp
+updateNS orig ns (IPi fc c p n ty sc) = IPi fc c p n ty <$> updateNS orig ns sc
+updateNS orig ns tm = mapAppHeadM (\case
+    IVar fc n => pure (IVar fc (if n == orig then ns else n))
+    t => pure t) tm
 
 checkCon : {vars : _} ->
            {auto c : Ref Ctxt Defs} ->
@@ -83,7 +75,7 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
     = do let cn_in = ty_raw.tyName
          let fc = ty_raw.fc
          cn <- inCurrentNS cn_in.val
-         let ty_raw = updateNS tn_in tn ty_raw.val
+         ty_raw <- updateNS tn_in tn ty_raw.val
          log "declare.data.constructor" 5 $ "Checking constructor type " ++ show cn
          log "declare.data.constructor" 10 $ "Updated " ++ show (tn_in, tn)
 
