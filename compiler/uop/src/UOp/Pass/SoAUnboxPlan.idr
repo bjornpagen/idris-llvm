@@ -390,14 +390,8 @@ bodyNodeCleanST gi bodyR rootId termId bn =
     _ => pure False
 
 export
-extentLiteral : UOpNode -> Maybe Integer
-extentLiteral nd = case nd.instr of
-  InstConst (CBits W64 Signed raw) => Just (interpBits W64 Signed raw)
-  _ => Nothing
-
-export
 literalExtentST : STMap UOpId s UOpNode -> UOpId -> ST s (Maybe Integer)
-literalExtentST nodes u = map (>>= extentLiteral) (lookupNatMap nodes u)
+literalExtentST nodes u = map (>>= extentLiteralVal) (lookupNatMap nodes u)
 
 export
 fitsExtentsST : (UOpId -> ST s (Maybe Integer)) -> Integer -> List UOpId -> ST s Bool

@@ -131,3 +131,7 @@ mutual
       InRight j _ eqR =>
         let (r' ** sp ** sb ** st ** (pEq, sEq, proj)) = soaListProjectionSound (base + leafCount t) (S fidx) ts j col eqR
         in (S r' ** sp ** sb ** st ** (trans pEq (cong (:: sp) (plusSuccRightSucc fidx r')), sEq, proj))
+
+failing "Mismatch between"
+  0 negStrUnboxed : isUnboxedScalar TStr = True
+  negStrUnboxed = soaScalarIsUnboxed TStr Refl

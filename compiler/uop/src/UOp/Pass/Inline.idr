@@ -35,6 +35,7 @@ import UOp.Pass.Rewrite
 import UOp.Pass.RewritePure
 import UOp.Pass.STTables
 import UOp.Pass.Sweep
+import UOp.Props
 import UOp.Rust
 import UOp.Typed
 import UOp.Types
@@ -552,7 +553,7 @@ simplifyJoinsST fg0 =
       forEachST fg0.regions (\rn =>
         whenJustST !(lookupST nm rn.term) (\tn => case tn.instr of
           InstJump j => do
-            c <- lookupOrST predCnt j (the Nat 0)
+            c <- lookupNatMapOr predCnt j (the Nat 0)
             insertST predCnt j (S c)
             insertST predOne j rn.rgnId
           _ => pure ()))
@@ -574,7 +575,7 @@ simplifyJoinsST fg0 =
             False <- testBitST deadRgns jr | True => pure (Right NoMerge)
             Just target <- lookupST rm jr | Nothing => pure (Right NoMerge)
             True <- pure (target.kind == RgnJoin && jr /= fg0.root) | False => pure (Right NoMerge)
-            1 <- lookupOrST predCnt jr (the Nat 0) | _ => pure (Right NoMerge)
+            1 <- lookupNatMapOr predCnt jr (the Nat 0) | _ => pure (Right NoMerge)
             Just rawPred <- lookupST predOne jr | Nothing => pure (Right NoMerge)
             Right predId <- resolveHomeST rCap homeMap homeVis rawPred | Left cyc => pure (Left (ErrRegionCycle cyc))
             False <- pure (predId == jr) | True => pure (Right NoMerge)
@@ -669,7 +670,7 @@ simplifyJoinsST fg0 =
                         Nothing => pure (Right Nothing)
                         Just p => map (map Just) (hOf p)
                       Right p' <- pure mp | Left err => pure (Left err)
-                      buf <- lookupOrST liveBufs r.rgnId (initLiveRgn r)
+                      buf <- lookupNatMapOr liveBufs r.rgnId (initLiveRgn r)
                       let flatS = flattenStmts buf.stmts
                           flatD = flattenDecls buf.decls
                       ds <- filterListST (\(_, k) => map not (testBitST deadRgns k)) flatD
@@ -797,7 +798,7 @@ sweepCaller env i = do
               TagOf k _ => selectInput k n.src
         True <- pure (cal.retTy == (if tail then f.retTy else n.ty) && length root.args == width) | False => pure ()
         True <- originalSite scope u | False => pure ()
-        count <- lookupOrST env.callCountTbl ci 0
+        count <- lookupNatMapOr env.callCountTbl ci 0
         retained <- isRetainedST env ci
         let whole = admitWholeBody info tail retained count
         choiceAt <- case whole of
@@ -823,7 +824,7 @@ sweepCaller env i = do
             if any (\nd => elem param.argId nd.src) cal.nodes then pure True
             else case !(indexedNode scope actual) of
               Nothing => pure (independentValue param.argTy && param.argMode /= Unique)
-              Just nd => pure (independentValue nd.ty && isPureTotalInstr nd.instr)) (zip root.args n.src)
+              Just nd => pure (independentValue nd.ty && instrDroppable nd.instr)) (zip root.args n.src)
         ifST (isNothing (SM.lookup label prior) && safeDrops) (do
           mEdit <- case choice of
             Body _ => spliceAt scope cal n cal.root Nothing

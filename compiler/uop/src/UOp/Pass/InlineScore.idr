@@ -117,6 +117,6 @@ classifyFnST fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean Pl
         ConsumesUnique => pure ConsumesUnique
         _ => do
           ok <- allListST (\u => map (maybe False (\nd => elem nd.op [OpReturn, OpCall, OpTailCall])) (lookupST nm u))
-                          !(lookupOrST readers a.argId [])
+                          !(lookupNatMapOr readers a.argId [])
           pure (combineUnique cur (if ok then Preserved else ConsumesUnique))) NoUnique rootUniques
     pure (MkFnInlineInfo opCls shape uUse hasExit nRgns !(classifySwitch nm root rt))

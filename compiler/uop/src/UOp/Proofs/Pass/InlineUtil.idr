@@ -59,3 +59,7 @@ public export
   in mergeSpecPatPositional p1 s1 [Just (4, 1, 0, (fn, u1)), Just (5, 2, 0, (fn, u2))]
      = [PCtor 3 0 [PCtor 4 1 [], PCtor 5 2 []]]
 nestedWrapAdmitted _ _ _ _ = Refl
+
+failing "Mismatch between"
+  0 negBackedgeAdmitted : (site : OrigConId) -> admitConOpening site [site] = True
+  negBackedgeAdmitted site = rewrite backedgeRejected site in Refl

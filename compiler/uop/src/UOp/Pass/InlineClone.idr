@@ -239,7 +239,7 @@ indexedConstructor ix r u = do
   findKnownConST rCap rVis ix.nodes ix.regions r u
 
 liveReaders : BodyIndex s -> UOpId -> ST s (List UOpId)
-liveReaders ix u = lookupOrST ix.readers u [] >>= filterListST (originalSite ix)
+liveReaders ix u = lookupNatMapOr ix.readers u [] >>= filterListST (originalSite ix)
 
 uniqueReaders : BodyIndex s -> List UOpId -> ST s (List UOpId)
 uniqueReaders _ [] = pure []
@@ -260,7 +260,7 @@ export
 onlyReader : BodyIndex s -> UOpId -> UOpId -> ST s Bool
 onlyReader ix arg user = do
   requireReaders ix
-  rows <- lookupOrST ix.readers arg []
+  rows <- lookupNatMapOr ix.readers arg []
   first :: more <- skipRetired ix rows | [] => deleteST ix.readers arg >> pure False
   rest <- skipRetired ix more
   insertST ix.readers arg (first :: rest)

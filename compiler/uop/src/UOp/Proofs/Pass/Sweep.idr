@@ -183,3 +183,7 @@ pullDenseSound extents coords inB body a h1 stored idx _ _ slotAgree =
       slotsEq : Equal (slotOf idx (map SlotVal (buildRowMajor extents body))) (Just (SlotVal (body coords)))
       slotsEq = trans slotAgree getEq
   in rewrite stored in rewrite slotsEq in Refl
+
+failing "Mismatch between"
+  0 negTranspose2x2 : listGetAt (flatOffset [2, 2] [0, 1]) (buildFrom 0 2 (\r => buildFrom 0 2 (\c => [r * 10 + c]))) = Just 10
+  negTranspose2x2 = Refl

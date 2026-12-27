@@ -65,7 +65,7 @@ export editedCalls : CallEdits s -> FnGraph -> ST s (Maybe FnGraph)
 editedCalls edits f = do
   True <- readSTRef edits.changed | False => pure Nothing
   let keep = \u => map not (testBitST edits.removed u)
-  ns <- foldListST (\acc, n => ifST !(keep n.nodeId) (pure (!(lookupOrST edits.changes n.nodeId n) :: acc)) (pure acc)) [] f.nodes
+  ns <- foldListST (\acc, n => ifST !(keep n.nodeId) (pure (!(lookupNatMapOr edits.changes n.nodeId n) :: acc)) (pure acc)) [] f.nodes
   rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
   pure (Just ({ nodes := reverse ns, regions := rs } f))
 

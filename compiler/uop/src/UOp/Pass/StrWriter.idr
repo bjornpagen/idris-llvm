@@ -293,7 +293,7 @@ tryLowerSelfRec writer label rootR arity fg0 = runST (\s => do
             pure (Just (!(filterNonEmptyST g.nodes xs), !(filterNonEmptyST g.nodes ys)))) | Nothing => pure False
           True <- readyValuesST g.nodes rootArgs !(readSTRef g.nextId) (lookupNatMap ready) pre | False => pure False
           unlessST (null pre && null post) (writeSTRef anyRecRef True)
-          let (beforeSp, _ :: remSt) = splitAtN sp oldSt | (_, []) => pure False
+          let (beforeSp, _ :: remSt) = splitAt sp oldSt | (_, []) => pure False
           (bIn, newStPre) <- ifST (null pre) (pure (bP, beforeSp)) (do
             (wId, preIds) <- emitStrPutChainST g rid bP pre Nothing; pure (wId, beforeSp ++ preIds))
           ifST (null post && allList (== retV) remSt)

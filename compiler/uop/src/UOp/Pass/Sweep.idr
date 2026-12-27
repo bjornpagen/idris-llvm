@@ -340,12 +340,6 @@ isArrayMutation nd = nd.op == OpExchange || nd.op == OpArrayUpdate
 0 notBuildOp : {0 o : Op} -> (o == OpArrayBuild) = False -> o = OpArrayBuild -> Void
 notBuildOp eq Refl = absurd eq
 
-public export
-extentLiteralVal : UOpNode -> Maybe Integer
-extentLiteralVal nd = case nd.instr of
-  InstConst (CBits W64 Signed raw) => Just (interpBits W64 Signed raw)
-  _ => Nothing
-
 fitsExtents : (UOpId -> Maybe Integer) -> Integer -> List UOpId -> Bool
 fitsExtents _     capacity []        = capacity > 0
 fitsExtents upper capacity (u :: us) = case upper u of

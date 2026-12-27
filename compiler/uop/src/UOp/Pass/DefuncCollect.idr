@@ -51,7 +51,7 @@ project : STMap RegionId s RegionNode -> Maybe (VisitedView UOpId s) ->
           UOpNode -> RegionId -> Nat -> ST s (Either VerifyError (UOpNode, List BlockArg))
 project regions live n r arity = do
   Just body <- lookupST regions r | Nothing => pure (Left (ErrMissingRegion r))
-  let (params, caps) = splitAtN arity body.args
+  let (params, caps) = splitAt arity body.args
   if length params /= arity || length caps /= length n.src
     then pure (Left (ErrTypeMismatch n.nodeId (TCRRegionArgMismatch r)))
     else case live of

@@ -11,10 +11,10 @@ import Data.SortedSet
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
+import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.STTables
-import UOp.Props
 import UOp.Typed
 import UOp.Types
 
@@ -70,14 +70,6 @@ classifyCapture (ty, mode) =
   if mode == Unique || isStrictlyLinearTy ty then LinearCap
   else if isManagedTy ty then ManagedCap
   else PureCap
-
-public export
-isEffectfulInstr : Instruction -> Bool
-isEffectfulInstr = instrMustKeep
-
-public export
-isPureTotalInstr : Instruction -> Bool
-isPureTotalInstr = instrDroppable
 
 -- Single finite-domain alias resolution: cycle-detecting, path-compressing
 -- (including self-roots `a -> b -> c -> c`), and fail-closed on cycles,
@@ -168,8 +160,10 @@ removeAt Z (_ :: xs) = xs
 removeAt (S k) (x :: xs) = x :: removeAt k xs
 
 public export
-splitAtN : Nat -> List a -> (List a, List a)
-splitAtN = splitAt
+extentLiteralVal : UOpNode -> Maybe Integer
+extentLiteralVal nd = case nd.instr of
+  InstConst (CBits W64 Signed raw) => Just (interpBits W64 Signed raw)
+  _ => Nothing
 
 export
 appendRegion : RegionNode -> RegionNode -> RegionNode
@@ -181,7 +175,7 @@ appendRegion a b =
 export
 splitAtStatement : Nat -> RegionNode -> (RegionNode, RegionNode)
 splitAtStatement i r =
-  let (before, rest) = splitAtN i r.stmts
+  let (before, rest) = splitAt i r.stmts
       (left, right) = span (\(j, _) => j <= i) r.decls
   in ({ stmts := before, decls := left } r,
       { stmts := drop 1 rest, decls := map (\(j, k) => (minus j (S i), k)) right } r)

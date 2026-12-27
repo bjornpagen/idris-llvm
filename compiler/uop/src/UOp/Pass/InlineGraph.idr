@@ -66,10 +66,6 @@ anyListST _ [] = pure False
 anyListST p (x :: xs) = p x >>= \found => ifST found (pure True) (anyListST p xs)
 
 public export
-lookupOrST : Key k => STMap k s a -> k -> a -> ST s a
-lookupOrST = lookupNatMapOr
-
-public export
 loadNodeTblST : List UOpNode -> ST s (STMap UOpId s UOpNode)
 loadNodeTblST nds = do
   tbl <- newSTTable (spanning (.nodeId) emptyBound nds)

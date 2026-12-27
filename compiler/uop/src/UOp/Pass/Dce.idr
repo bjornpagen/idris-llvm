@@ -62,6 +62,10 @@ public export
 0 barrierAlwaysKept : (permit : CallPermissions q) -> (sc : Sync) -> isMustKeepStmt permit (InstSync sc) = True
 barrierAlwaysKept _ _ = Refl
 
+failing "Mismatch between"
+  0 negEffectDropped : (p : CallPermissions q) -> (sc : Sync) -> (isMustKeepStmt p InstLoad, isMustKeepStmt p (InstSync sc)) = (False, False)
+  negEffectDropped _ _ = Refl
+
 scanBody : Lazy Bool -> Bool -> List UOpNode -> Bool
 scanBody acyclic jumped [] = not jumped || acyclic
 scanBody acyclic jumped (n :: ns) =

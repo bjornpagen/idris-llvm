@@ -18,6 +18,7 @@ import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Pass.STTables
+import UOp.Props
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -73,7 +74,7 @@ fnHasLocalImpure fg = anyList (\nd => case nd.instr of
   InstExtCall (BuiltinCall bs) =>
     let e = (builtinExtSym bs).effects
     in e.io || e.exit || e.wait || e.crash || e.diverge || not (canEliminate e)
-  _ => isEffectfulInstr nd.instr) fg.nodes
+  _ => instrMustKeep nd.instr) fg.nodes
 
 wrapCaf : (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
 wrapCaf fg0 =

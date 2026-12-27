@@ -28,6 +28,7 @@ import public UOp.Pass.RewritePure
 import UOp.Pass.STTables
 import UOp.Pass.Sweep
 import public UOp.Pass.Zone
+import UOp.Props
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -383,7 +384,7 @@ readProjection st sc n = case (n.instr, n.src) of
       Just m <- lookupNatMap st.nodes v | Nothing => do
         Just a <- lookupNatMap st.args v | Nothing => pure False
         pure (independentValue a.argTy && a.argMode /= Unique)
-      pure (independentValue m.ty && isPureTotalInstr m.instr)
+      pure (independentValue m.ty && instrDroppable m.instr)
     select : {0 pos : Maybe Nat} -> {0 ys : List UOpId} -> UOpId -> FieldAccess pos ys -> ST s SimplifyOutcome
     select _ (FirstInput x) = pure (SimpAlias x)
     select u (LaterInput j xs) = do
@@ -620,7 +621,7 @@ walkBodyST rules rows fg = do
       stats = MkRewriteStats fC cC gC sC 0
   case rules of
     SwitchesOnly => ifST (sC == 0) (pure (Right (fg, stats))) $ do
-      ns <- mapListST (\n => do v <- lookupOrST nodes n.nodeId n; maybe (pure v) (\r => pure (rehomeNode r v)) !(lookupST moves v.home)) fg.nodes
+      ns <- mapListST (\n => do v <- lookupNatMapOr nodes n.nodeId n; maybe (pure v) (\r => pure (rehomeNode r v)) !(lookupST moves v.home)) fg.nodes
       rs <- mapListST (movedParent moves) (catMaybes !(mapListST (lookupST rgns . (.rgnId)) fg.regions))
       pure (Right (withGraphBody ns rs fg, stats))
     Projections => ifST (fC == 0) (pure (Right (fg, stats))) $ do
@@ -817,12 +818,12 @@ expandSplits m notes = do
             insertST repls nd.nodeId (retargetCall nd ct.callee newSrc)
             modifySTRef callEditsRef (MkSplitCallEdit fg.fnId nd.nodeId ct.callee nd.src newSrc ::)
             modifySTRef callsRef S)))
-        let remap = \nd => map (withNodeSrc nd) (remapSrcM (\u => lookupOrST subst u u) nd.src)
-        baseN <- mapListST (\nd => lookupOrST repls nd.nodeId nd >>= remap) fg.nodes
+        let remap = \nd => map (withNodeSrc nd) (remapSrcM (\u => lookupNatMapOr subst u u) nd.src)
+        baseN <- mapListST (\nd => lookupNatMapOr repls nd.nodeId nd >>= remap) fg.nodes
         extraN <- mapListST remap !(toListSTVec added)
         rgns' <- mapListST (\rn => do
-          rn1 <- expandStmtsST (\u => if !(testBitST erased u) then pure [] else map (++ [u]) (lookupOrST preStmts u [])) rn
-          termPre <- lookupOrST preStmts rn.term []
+          rn1 <- expandStmtsST (\u => if !(testBitST erased u) then pure [] else map (++ [u]) (lookupNatMapOr preStmts u [])) rn
+          termPre <- lookupNatMapOr preStmts rn.term []
           let rn2 = if null termPre then rn1 else { stmts $= (++ termPre) } rn1
           pure (if rn2.rgnId == fg.root then { args := rootArgs' } rn2 else rn2)) fg.regions
         pure (compactInline ({ nodes := baseN ++ extraN, regions := rgns' } fg))

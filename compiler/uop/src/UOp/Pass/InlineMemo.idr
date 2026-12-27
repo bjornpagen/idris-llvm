@@ -131,7 +131,7 @@ splice ix delay body d = do
   let target = case d.exit of Just (InstJump j) => Just j; _ => Nothing
   returns <- newSTBitSet cap
   case result of
-    Just v => insertST subst d.force.nodeId !(lookupOrST subst v v)
+    Just v => insertST subst d.force.nodeId !(lookupNatMapOr subst v v)
     Nothing => do
       inner <- buildChildRgnTblST True g.regions
       rs <- collectSubtreeRegionsST cap inner body.rgnId
@@ -140,7 +140,7 @@ splice ix delay body d = do
   let killed = [delay.nodeId, d.force.nodeId, if isJust result then body.term else host.term]
       replace = \r => if r == body.rgnId then host.rgnId else r
   nodes <- mapListST (\n => do
-    inputs <- remapSrcM (\u => lookupOrST subst u u) n.src
+    inputs <- remapSrcM (\u => lookupNatMapOr subst u u) n.src
     let updated = relabelNode n.nodeId (replace n.home) n inputs
     Just j <- pure target | Nothing => pure updated
     True <- testBitST returns n.home | False => pure updated

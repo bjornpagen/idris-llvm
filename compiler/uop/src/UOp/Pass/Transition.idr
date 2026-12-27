@@ -99,7 +99,7 @@ reachable cap ws rows fs = do
   es <- newSTNatMap cap
   forEachST rows (\(_, d) => insertST es d.base (map (\(r, at) => (at, d.owner, r)) d.order))
   forEachST fs (transfers ws es)
-  Right seen <- visitOnceCheckedST cap [0] (\i => map (map fst) (lookupOrST es i []))
+  Right seen <- visitOnceCheckedST cap [0] (\i => map (map fst) (lookupNatMapOr es i []))
     | Left _ => case rows of
         (_, d) :: _ => pure (Left (ErrInFunction d.owner (ErrOrphanRegion d.root)))
         [] => map Right (emptyVisitedView cap)
