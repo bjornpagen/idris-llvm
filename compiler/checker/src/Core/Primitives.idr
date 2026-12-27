@@ -42,19 +42,19 @@ finite x = if negate infinity < x && x < infinity then Just x else Nothing
 number : Double -> Maybe Constant
 number x = if x == x then Just (Db x) else Nothing
 
--- Extract exact integer value from any integer constant.
-intOf : Constant -> Maybe Integer
-intOf (I i)   = Just (prim__cast_IntInteger i)
-intOf (I8 i)  = Just (prim__cast_Int8Integer i)
-intOf (I16 i) = Just (prim__cast_Int16Integer i)
-intOf (I32 i) = Just (prim__cast_Int32Integer i)
-intOf (I64 i) = Just (prim__cast_Int64Integer i)
-intOf (BI i)  = Just i
-intOf (B8 i)  = Just (prim__cast_Bits8Integer i)
-intOf (B16 i) = Just (prim__cast_Bits16Integer i)
-intOf (B32 i) = Just (prim__cast_Bits32Integer i)
-intOf (B64 i) = Just (prim__cast_Bits64Integer i)
-intOf _       = Nothing
+-- Extract type and exact integer value from any integer constant.
+intTypeOf : Constant -> Maybe (PrimType, Integer)
+intTypeOf (I i)   = Just (IntType,     prim__cast_IntInteger i)
+intTypeOf (I8 i)  = Just (Int8Type,    prim__cast_Int8Integer i)
+intTypeOf (I16 i) = Just (Int16Type,   prim__cast_Int16Integer i)
+intTypeOf (I32 i) = Just (Int32Type,   prim__cast_Int32Integer i)
+intTypeOf (I64 i) = Just (Int64Type,   prim__cast_Int64Integer i)
+intTypeOf (BI i)  = Just (IntegerType, i)
+intTypeOf (B8 i)  = Just (Bits8Type,   prim__cast_Bits8Integer i)
+intTypeOf (B16 i) = Just (Bits16Type,  prim__cast_Bits16Integer i)
+intTypeOf (B32 i) = Just (Bits32Type,  prim__cast_Bits32Integer i)
+intTypeOf (B64 i) = Just (Bits64Type,  prim__cast_Bits64Integer i)
+intTypeOf _       = Nothing
 
 -- Wrap an exact integer back to the target integer/bits/char/double type.
 ofInt : PrimType -> Integer -> Maybe Constant
@@ -79,27 +79,17 @@ castTo IntegerType [NPrimVal fc (Ch c)] = Just (NPrimVal fc (BI  (prim__cast_Cha
 castTo IntegerType [NPrimVal fc (Db d)] = NPrimVal fc . BI . prim__cast_DoubleInteger <$> finite d
 castTo IntType     [NPrimVal fc (Ch c)] = Just (NPrimVal fc (I   (prim__cast_CharInt c)))
 castTo IntType     [NPrimVal fc (Db d)] = NPrimVal fc . I  . prim__cast_DoubleInt <$> finite d
-castTo target      [NPrimVal fc x]      = NPrimVal fc <$> (intOf x >>= ofInt target)
+castTo target      [NPrimVal fc x]      = NPrimVal fc <$> (map snd (intTypeOf x) >>= ofInt target)
 castTo _           _                    = Nothing
 
-intTypeOf : Constant -> Maybe (PrimType, Integer)
-intTypeOf (I i)   = Just (IntType,     prim__cast_IntInteger i)
-intTypeOf (I8 i)  = Just (Int8Type,    prim__cast_Int8Integer i)
-intTypeOf (I16 i) = Just (Int16Type,   prim__cast_Int16Integer i)
-intTypeOf (I32 i) = Just (Int32Type,   prim__cast_Int32Integer i)
-intTypeOf (I64 i) = Just (Int64Type,   prim__cast_Int64Integer i)
-intTypeOf (BI i)  = Just (IntegerType, i)
-intTypeOf (B8 i)  = Just (Bits8Type,   prim__cast_Bits8Integer i)
-intTypeOf (B16 i) = Just (Bits16Type,  prim__cast_Bits16Integer i)
-intTypeOf (B32 i) = Just (Bits32Type,  prim__cast_Bits32Integer i)
-intTypeOf (B64 i) = Just (Bits64Type,  prim__cast_Bits64Integer i)
-intTypeOf _       = Nothing
-
-sameIntBin : (Integer -> Integer -> Integer) -> Constant -> Constant -> Maybe Constant
-sameIntBin f a b = do
+sameIntBinM : (Integer -> Integer -> Maybe Integer) -> Constant -> Constant -> Maybe Constant
+sameIntBinM f a b = do
   (ta, x) <- intTypeOf a
   (tb, y) <- intTypeOf b
-  if ta == tb then ofInt ta (f x y) else Nothing
+  if ta == tb then f x y >>= ofInt ta else Nothing
+
+sameIntBin : (Integer -> Integer -> Integer) -> Constant -> Constant -> Maybe Constant
+sameIntBin f = sameIntBinM (\x, y => Just (f x y))
 
 widthOf : PrimType -> Maybe Integer
 widthOf IntType    = Just 64
@@ -130,16 +120,10 @@ arithBin fi _  x      y      = sameIntBin fi x y
 
 div : Constant -> Constant -> Maybe Constant
 div (Db x) (Db y) = number (x / y)
-div x y = do
-  (tx, a) <- intTypeOf x
-  (ty, b) <- intTypeOf y
-  if tx /= ty then Nothing else quotient a b >>= ofInt tx
+div x y = sameIntBinM quotient x y
 
 mod : Constant -> Constant -> Maybe Constant
-mod x y = do
-  (tx, a) <- intTypeOf x
-  (ty, b) <- intTypeOf y
-  if tx /= ty then Nothing else remainder a b >>= ofInt tx
+mod = sameIntBinM remainder
 
 -- Fixed-width negation stays applied (backend-dependent wrapping).
 neg : Constant -> Maybe Constant
@@ -167,36 +151,7 @@ cmpOp : (Ordering -> Bool) -> Constant -> Constant -> Maybe Constant
 cmpOp p x y = (\o => I (if p o then 1 else 0)) <$> ordering x y
 
 doubleOp : (Double -> Double) -> Vect 1 (NF vars) -> Maybe (NF vars)
-doubleOp f [NPrimVal fc (Db x)] = NPrimVal fc <$> number (f x)
-doubleOp _ _ = Nothing
-
-strLength : Vect 1 (NF vars) -> Maybe (NF vars)
-strLength [NPrimVal fc (Str s)] = Just (NPrimVal fc (I (prim__strLength s)))
-strLength _ = Nothing
-
-strHead : Vect 1 (NF vars) -> Maybe (NF vars)
-strHead [NPrimVal fc (Str s)] = NPrimVal fc . Ch <$> stringHead s
-strHead _ = Nothing
-
-strTail : Vect 1 (NF vars) -> Maybe (NF vars)
-strTail [NPrimVal fc (Str s)] = NPrimVal fc . Str <$> stringTail s
-strTail _ = Nothing
-
-strIndex : Vect 2 (NF vars) -> Maybe (NF vars)
-strIndex [NPrimVal fc (Str s), NPrimVal _ (I i)] = NPrimVal fc . Ch <$> stringIndex s i
-strIndex _ = Nothing
-
-strCons : Vect 2 (NF vars) -> Maybe (NF vars)
-strCons [NPrimVal fc (Ch x), NPrimVal _ (Str y)] = Just (NPrimVal fc (Str (prim__strCons x y)))
-strCons _ = Nothing
-
-strAppend : Vect 2 (NF vars) -> Maybe (NF vars)
-strAppend [NPrimVal fc (Str x), NPrimVal _ (Str y)] = Just (NPrimVal fc (Str (prim__strAppend x y)))
-strAppend _ = Nothing
-
-strReverse : Vect 1 (NF vars) -> Maybe (NF vars)
-strReverse [NPrimVal fc (Str x)] = Just (NPrimVal fc (Str (prim__strReverse x)))
-strReverse _ = Nothing
+doubleOp f = unaryOp (\case Db x => number (f x); _ => Nothing)
 
 strSubstr : Vect 3 (NF vars) -> Maybe (NF vars)
 strSubstr [NPrimVal fc (I start), NPrimVal _ (I len), NPrimVal _ (Str s)] =
@@ -236,13 +191,13 @@ getOp (LTE _)       = binOp (cmpOp (/= GT))
 getOp (EQ _)        = binOp (cmpOp (== EQ))
 getOp (GTE _)       = binOp (cmpOp (/= LT))
 getOp (GT _)        = binOp (cmpOp (== GT))
-getOp StrLength     = strLength
-getOp StrHead       = strHead
-getOp StrTail       = strTail
-getOp StrIndex      = strIndex
-getOp StrCons       = strCons
-getOp StrAppend     = strAppend
-getOp StrReverse    = strReverse
+getOp StrLength     = unaryOp (\case Str s => Just (I (prim__strLength s)); _ => Nothing)
+getOp StrHead       = unaryOp (\case Str s => Ch <$> stringHead s; _ => Nothing)
+getOp StrTail       = unaryOp (\case Str s => Str <$> stringTail s; _ => Nothing)
+getOp StrIndex      = binOp (\case Str s => \case I i => Ch <$> stringIndex s i; _ => Nothing; _ => const Nothing)
+getOp StrCons       = binOp (\case Ch x => \case Str y => Just (Str (prim__strCons x y)); _ => Nothing; _ => const Nothing)
+getOp StrAppend     = binOp (\case Str x => \case Str y => Just (Str (prim__strAppend x y)); _ => Nothing; _ => const Nothing)
+getOp StrReverse    = unaryOp (\case Str x => Just (Str (prim__strReverse x)); _ => Nothing)
 getOp StrSubstr     = strSubstr
 getOp DoubleSqrt    = doubleOp prim__doubleSqrt
 getOp DoubleFloor   = doubleOp prim__doubleFloor
@@ -273,17 +228,7 @@ sharedOp op@(GTE IntegerType)           = getOp op
 sharedOp op@(GT IntegerType)            = getOp op
 sharedOp (Cast IntegerType DoubleType)  = exactDouble
 sharedOp op@(Cast IntegerType target)   =
-  case target of
-    IntType     => castTo target
-    Int8Type    => castTo target
-    Int16Type   => castTo target
-    Int32Type   => castTo target
-    Int64Type   => castTo target
-    Bits8Type   => castTo target
-    Bits16Type  => castTo target
-    Bits32Type  => castTo target
-    Bits64Type  => castTo target
-    _           => coercionOp op
+  if isJust (widthOf target) then castTo target else coercionOp op
 sharedOp op                             = coercionOp op
 
 arrows : List PrimType -> PrimType -> ClosedTerm
