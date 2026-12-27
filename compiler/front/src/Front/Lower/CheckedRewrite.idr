@@ -88,64 +88,23 @@ Eq BoundaryKind where
   BEffect a   == BEffect b   = a == b
   _ == _ = False
 
-||| Classify whether a UOp instruction crosses a rewrite boundary by reusing
-||| UOp's authoritative intrinsic effect and ownership-operation model.
+||| Classify whether a UOp instruction crosses a rewrite boundary by deriving
+||| directly from A4's authoritative `UOp.Props.instrProps`.
 ||| Pure memory-ordering invalidation is `BMemOrder`, distinct from `BEffect effIO`.
 public export
 boundaryOfInstr : Instruction -> Maybe BoundaryKind
-boundaryOfInstr (InstGuard {})     = Just BGuard
-boundaryOfInstr (InstReset {})     = Just BReset
-boundaryOfInstr (InstReuse {})     = Just BReset
-boundaryOfInstr (InstMemoDelay {}) = Just BSuspension
-boundaryOfInstr (InstMemoForce {}) = Just BSuspension
-boundaryOfInstr InstDup            = Just BBorrow
-boundaryOfInstr (InstDrop _)       = Just BBorrow
-boundaryOfInstr InstIsUnique       = Just BBorrow
-boundaryOfInstr (InstFrameOp _ _)  = Just BRegion
+boundaryOfInstr (InstGuard {}) = Just BGuard
 boundaryOfInstr ins =
-  let e = localEffects ins
-  in if not (canEliminate e) then Just (BEffect e)
-     else if opInvalidatesHeapReads (instructionOp ins) then Just BMemOrder
-     else Nothing
-
-||| Canonical law: every instruction whose op writes memory crosses a rewrite
-||| boundary, derived directly from `UOp.Op.opWritesImpliesInvalidates`.
-export
-0 writeCrossesBoundary : (ins : Instruction) -> opWritesMemory (instructionOp ins) = True ->
-                         isJust (boundaryOfInstr ins) = True
-writeCrossesBoundary (InstGuard {})     _ = Refl
-writeCrossesBoundary (InstReset {})     _ = Refl
-writeCrossesBoundary (InstReuse {})     _ = Refl
-writeCrossesBoundary (InstMemoDelay {}) _ = Refl
-writeCrossesBoundary (InstMemoForce {}) _ = Refl
-writeCrossesBoundary InstDup            _ = Refl
-writeCrossesBoundary (InstDrop _)       _ = Refl
-writeCrossesBoundary InstIsUnique       _ = Refl
-writeCrossesBoundary (InstFrameOp _ _)  _ = Refl
-writeCrossesBoundary (InstConst {})      p = absurd p
-writeCrossesBoundary (InstAlu {})        p = absurd p
-writeCrossesBoundary (InstCast {})       p = absurd p
-writeCrossesBoundary (InstWhere)         p = absurd p
-writeCrossesBoundary (InstTag)           p = absurd p
-writeCrossesBoundary (InstField {})      p = absurd p
-writeCrossesBoundary (InstCon {})        p = absurd p
-writeCrossesBoundary (InstLoad)          p = absurd p
-writeCrossesBoundary (InstStore)         _ = Refl
-writeCrossesBoundary (InstExchange {})   _ = Refl
-writeCrossesBoundary (InstAlloc {})      p = absurd p
-writeCrossesBoundary (InstLambda {})     p = absurd p
-writeCrossesBoundary (InstApply)         _ = Refl
-writeCrossesBoundary (InstCall {})       _ = Refl
-writeCrossesBoundary (InstTailCall {})   _ = Refl
-writeCrossesBoundary (InstExtCall e) prf with (canEliminate (localEffects (InstExtCall e)))
-  _ | False = Refl
-  _ | True  = rewrite opWritesImpliesInvalidates (instructionOp (InstExtCall e)) prf in Refl
-writeCrossesBoundary (InstReturn)        p = absurd p
-writeCrossesBoundary (InstSwitch {})     p = absurd p
-writeCrossesBoundary (InstCrash {})      p = absurd p
-writeCrossesBoundary (InstArrayBuild {})  p = absurd p
-writeCrossesBoundary (InstArrayUpdate {}) _ = Refl
-writeCrossesBoundary (InstHole {})        _ = Refl
+  let p = instrProps ins
+  in case p.ownership of
+       IOwnReuse      => Just BReset
+       IOwnSuspension => Just BSuspension
+       IOwnBorrowRC   => Just BBorrow
+       IOwnFrame      => Just BRegion
+       IOwnHole       => Just BMemOrder
+       _ => if not (canEliminate p.effects) then Just (BEffect p.effects)
+            else if p.invalidatesHeapReads then Just BMemOrder
+            else Nothing
 
 public export
 data RejectKind
@@ -2357,40 +2316,35 @@ data NormDriver : (0 o : PrecOrder) -> (0 t : FOPat) -> Type where
   TotalOrder   : (o : PrecOrder) -> (0 acc : Accessible LpoLT (toNatPat (ordRank o) t)) -> NormDriver o t
   ObserveSteps : {0 o : PrecOrder} -> {0 t : FOPat} -> (remaining : Nat) -> NormDriver o t
 
+addLpoStats : LpoStats -> LpoStats -> LpoStats
+addLpoStats a b = MkLpoStats
+  (a.demandedGt + b.demandedGt) (a.cacheHitsGt + b.cacheHitsGt)
+  (a.succeededGt + b.succeededGt) (a.failedGt + b.failedGt)
+  (a.demandedEq + b.demandedEq) (a.cacheHitsEq + b.cacheHitsEq)
+  (a.dagNodes + b.dagNodes)
+
+chainNormCert : {0 rules : List PatternRule} -> {0 a, b : FOPat} ->
+                (0 st : stepFO rules a = Just b) -> LpoStats ->
+                (NormCert rules b, Nat, LpoStats) -> (NormCert rules a, Nat, LpoStats)
+chainNormCert st l0 (IsNormalForm nf p nfStop, steps, lpo)     = (IsNormalForm nf (PathStep st p) nfStop, S steps, addLpoStats l0 lpo)
+chainNormCert st l0 (NormUnordered x y p stStep, steps, lpo)   = (NormUnordered x y (PathStep st p) stStep, S steps, addLpoStats l0 lpo)
+chainNormCert st l0 (NormInterrupted x y p stStep, steps, lpo) = (NormInterrupted x y (PathStep st p) stStep, S steps, addLpoStats l0 lpo)
+
 ||| Unified single normalization engine for both total proof-admitted
 ||| normalization and bounded observation. Zero duplicate `normalizeFO` loop.
 normalizeFOWithStats : {0 ord : PrecOrder} -> (rules : List PatternRule) -> (cur : FOPat) ->
                        NormDriver ord cur -> (NormCert rules cur, Nat, LpoStats)
 normalizeFOWithStats rules cur (ObserveSteps k) = goObs k cur
   where
-    chainCert : {0 a, b : FOPat} -> (0 st : stepFO rules a = Just b) ->
-                (NormCert rules b, Nat, LpoStats) -> (NormCert rules a, Nat, LpoStats)
-    chainCert st (IsNormalForm nf p nfStop, steps, lpo)     = (IsNormalForm nf (PathStep st p) nfStop, S steps, lpo)
-    chainCert st (NormUnordered x y p stStep, steps, lpo)   = (NormUnordered x y (PathStep st p) stStep, S steps, lpo)
-    chainCert st (NormInterrupted x y p stStep, steps, lpo) = (NormInterrupted x y (PathStep st p) stStep, S steps, lpo)
-
     goObs : Nat -> (tm : FOPat) -> (NormCert rules tm, Nat, LpoStats)
     goObs rem tm = goStep rem tm (stepFO rules tm) Refl
       where
         goStep : Nat -> (t0 : FOPat) -> (r : Maybe FOPat) -> (0 _ : stepFO rules t0 = r) -> (NormCert rules t0, Nat, LpoStats)
         goStep _     t0 Nothing     stopped = (IsNormalForm t0 PathRefl stopped, 0, zeroLpoStats)
         goStep Z     t0 (Just next) stopped = (NormInterrupted t0 next PathRefl stopped, 0, zeroLpoStats)
-        goStep (S n) t0 (Just next) stopped = chainCert stopped (goObs n next)
+        goStep (S n) t0 (Just next) stopped = chainNormCert stopped zeroLpoStats (goObs n next)
 normalizeFOWithStats rules cur (TotalOrder o0 acc0) = goOrd o0 cur acc0
   where
-    addLpo : LpoStats -> LpoStats -> LpoStats
-    addLpo a b = MkLpoStats
-      (a.demandedGt + b.demandedGt) (a.cacheHitsGt + b.cacheHitsGt)
-      (a.succeededGt + b.succeededGt) (a.failedGt + b.failedGt)
-      (a.demandedEq + b.demandedEq) (a.cacheHitsEq + b.cacheHitsEq)
-      (a.dagNodes + b.dagNodes)
-
-    chainCert : {0 a, b : FOPat} -> (0 st : stepFO rules a = Just b) -> LpoStats ->
-                (NormCert rules b, Nat, LpoStats) -> (NormCert rules a, Nat, LpoStats)
-    chainCert st l0 (IsNormalForm nf p nfStop, steps, lpo)     = (IsNormalForm nf (PathStep st p) nfStop, S steps, addLpo l0 lpo)
-    chainCert st l0 (NormUnordered x y p stStep, steps, lpo)   = (NormUnordered x y (PathStep st p) stStep, S steps, addLpo l0 lpo)
-    chainCert st l0 (NormInterrupted x y p stStep, steps, lpo) = (NormInterrupted x y (PathStep st p) stStep, S steps, addLpo l0 lpo)
-
     goOrd : (o : PrecOrder) -> (tm : FOPat) -> (0 acc : Accessible LpoLT (toNatPat (ordRank o) tm)) ->
             (NormCert rules tm, Nat, LpoStats)
     goOrd o tm (Access rec) = goStep (stepFO rules tm) Refl
@@ -2399,7 +2353,7 @@ normalizeFOWithStats rules cur (TotalOrder o0 acc0) = goOrd o0 cur acc0
         goStep Nothing     stopped = (IsNormalForm tm PathRefl stopped, 0, zeroLpoStats)
         goStep (Just next) stopped = case decideLpoDAG o tm next of
           (NotLpo,      lSt) => (NormUnordered tm next PathRefl stopped, 0, lSt)
-          (IsLpo ltPrf, lSt) => chainCert stopped lSt (goOrd o next (rec (toNatPat (ordRank o) next) ltPrf))
+          (IsLpo ltPrf, lSt) => chainNormCert stopped lSt (goOrd o next (rec (toNatPat (ordRank o) next) ltPrf))
 
 export
 normalizeFOWith : {0 ord : PrecOrder} -> (rules : List PatternRule) -> (cur : FOPat) ->
@@ -2491,19 +2445,27 @@ checkOverlapsWithStats unifyFn normPair rules = checkOuter zeroOverlapStats rule
       (st1, Right ()) => checkOuter st1 rest
       failRes         => failRes
 
+runNormPair : {0 ord : PrecOrder} -> List PatternRule ->
+              (cp1 : FOPat) -> NormDriver ord cp1 ->
+              (cp2 : FOPat) -> NormDriver ord cp2 ->
+              (Either (FOPat, FOPat) (FOPat, FOPat), Nat, Nat, LpoStats, LpoStats)
+runNormPair rules cp1 d1 cp2 d2 =
+  let (c1, s1, l1) = normalizeFOWithStats rules cp1 d1
+      (c2, s2, l2) = normalizeFOWithStats rules cp2 d2
+      r = case (c1, c2) of
+            (IsNormalForm nf1 _ _, IsNormalForm nf2 _ _) => Right (nf1, nf2)
+            _ => Left (cp1, cp2)
+  in (r, s1, s2, l1, l2)
+
 ||| Total budget-free critical-pair overlap check returning full normalization
 ||| and comparison counters.
 export
 checkAdmittedOverlapsWithStats : PrecOrder -> List PatternRule -> (OverlapStats, Either RewriteReject ())
 checkAdmittedOverlapsWithStats ord rules =
   checkOverlapsWithStats (\a, b => unifyFOTotal [(a, b)])
-    (\cp1, cp2 =>
-      let (c1, s1, l1) = normalizeFOWithStats {ord} rules cp1 (TotalOrder ord (lpoAcc (toNatPat (ordRank ord) cp1)))
-          (c2, s2, l2) = normalizeFOWithStats {ord} rules cp2 (TotalOrder ord (lpoAcc (toNatPat (ordRank ord) cp2)))
-          r = case (c1, c2) of
-                (IsNormalForm nf1 _ _, IsNormalForm nf2 _ _) => Right (nf1, nf2)
-                _ => Left (cp1, cp2)
-      in (r, s1, s2, l1, l2))
+    (\cp1, cp2 => runNormPair {ord} rules
+      cp1 (TotalOrder ord (lpoAcc (toNatPat (ordRank ord) cp1)))
+      cp2 (TotalOrder ord (lpoAcc (toNatPat (ordRank ord) cp2))))
     rules
 
 checkAdmittedOverlaps : PrecOrder -> List PatternRule -> Either RewriteReject ()
@@ -2516,14 +2478,7 @@ checkPatternOverlaps : (FOPat -> FOPat -> Nat) -> (FOPat -> FOPat -> Nat) ->
                        List PatternRule -> Either RewriteReject ()
 checkPatternOverlaps uBudget nBudget rules =
   snd $ checkOverlapsWithStats (\a, b => unifyDAG (Just (uBudget a b)) [(a, b)])
-    (\cp1, cp2 =>
-      let b = nBudget cp1 cp2
-          (c1, s1, l1) = normalizeFOWithStats {ord = emptyPrecOrder} rules cp1 (ObserveSteps b)
-          (c2, s2, l2) = normalizeFOWithStats {ord = emptyPrecOrder} rules cp2 (ObserveSteps b)
-          r = case (c1, c2) of
-                (IsNormalForm nf1 _ _, IsNormalForm nf2 _ _) => Right (nf1, nf2)
-                _ => Left (cp1, cp2)
-      in (r, s1, s2, l1, l2))
+    (\cp1, cp2 => let b = nBudget cp1 cp2 in runNormPair {ord = emptyPrecOrder} rules cp1 (ObserveSteps b) cp2 (ObserveSteps b))
     rules
 
 export covering
