@@ -368,7 +368,7 @@ mapArgTyFromSpecs (p1 :: ps1) (p2 :: ps2) eq =
 mapArgTyFromSpecs [] (_ :: _) eq = absurd eq
 mapArgTyFromSpecs (_ :: _) [] eq = absurd eq
 
-0 boolAndRightCong : (a : Bool) -> (b, c : Lazy Bool) -> force b = force c -> (a && b) = (a && c)
+0 boolAndRightCong : (a : Bool) -> (b, c : Bool) -> b = c -> (a && b) = (a && c)
 boolAndRightCong True  _ _ eq = eq
 boolAndRightCong False _ _ _  = Refl
 
