@@ -5,12 +5,10 @@
 ||| sharded CGU + ThinLTO + lld linking across all four first-class targets.
 module UOp.Emit.Driver
 
-import Data.Bits
 import Data.Buffer
 import Data.DPair
 import Idris.Snapshot
 import Data.List
-import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.String
@@ -107,7 +105,7 @@ describeTargetProfile tp =
   in "target: " ++ targetName tid ++ " (backend=" ++ backendName (hwBackend h) ++ ")\n"
   ++ "  triple: " ++ targetTriple tid ++ ", cpu: " ++ targetCpuFlag tid ++ "\n"
   ++ (if tp.features == "" then "" else "  features: " ++ tp.features ++ "\n")
-  ++ (case tp.mitigationFlags of [] => ""; ms => "  mitigations: " ++ joinBy " " ms ++ "\n")
+  ++ (case tp.mitigationFlags of [] => ""; ms => "  mitigations: " ++ fastJoinBy " " ms ++ "\n")
   ++ geom ++ "  flags:" ++ (if flags == "" then "" else " " ++ flags) ++ "\n"
 
 -- 2. Driver CLI Schema (representation-first: queries and builds are disjoint)

@@ -7,7 +7,6 @@
 ||| O(N + E) `Linear.ST` (`STTables`).
 module UOp.Pass.Tail
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedSet

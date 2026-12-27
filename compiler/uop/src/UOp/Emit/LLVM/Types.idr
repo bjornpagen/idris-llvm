@@ -11,7 +11,6 @@ import Data.Fin
 import Data.List
 import Data.List.Elem
 import Data.Maybe
-import Data.SortedMap as SM
 import Data.String
 import Linear.ST
 import Linear.String.Iterator as StrIter
@@ -693,7 +692,7 @@ renderFnBufST fb errors loc = do
           edges <- drainBackST pn.incoming (\_, edge, more => do
             known <- reached (fst edge)
             pure (if known then edge :: more else more)) []
-          preds <- lookupNatMap incoming bid
+          preds <- lookupST incoming bid
           let ordered = sortBy (\a, b => compare (fst a) (fst b)) edges
           let True = maybe False (\ps => matchesPhi pn.ty (sort ps) ordered) preds
             | False => do reject (ErrInvalidPhi bb.label pn.reg); pure rest
@@ -1032,9 +1031,9 @@ bindVal fc uid val = do
   let sc = fc.scratch
   d <- readSTRef sc.scopeDepth
   whenST (d > 0) $ do
-    prev <- lookupNatMap sc.vals uid
+    prev <- lookupST sc.vals uid
     ignore (pushSTVec sc.valTrail (uid, prev))
-  insertNatMap sc.vals uid val
+  insertST sc.vals uid val
 
 ||| Isolate inner `vals` mutations inside an inline loop/update sub-region so
 ||| inner SSA definitions can never escape to violate outer LLVM dominance.
@@ -1050,8 +1049,8 @@ withInlineScope fc act = do
   forRangeST mark curLen (\_ => do
     mp <- popSTVec sc.valTrail
     whenJustST mp (\(uid, mPrev) => case mPrev of
-      Just old => insertNatMap sc.vals uid old
-      Nothing  => deleteNatMap sc.vals uid))
+      Just old => insertST sc.vals uid old
+      Nothing  => deleteST sc.vals uid))
   pure res
 
 -- 6. Module-Level and Hot Per-Function IR Builder Primitives

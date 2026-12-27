@@ -8,7 +8,7 @@ module UOp.Pass.Perceus
 
 import Array.Core
 import Data.Bits
-import Data.DPair
+import Data.SortedSet as SS
 import Data.Fin
 import Data.List
 import Data.List.Elem
@@ -217,7 +217,9 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 whenST inSc $ do
                   mBl <- scopeLiveInST sc bR; mBr <- lookupST env.rgnTbl bR
                   let bPs = maybe [] (.params) mBr
-                  whenJustST mBl (\bl => forEachBitST bl (\u => unlessST (elem u bPs) (setLastNeed u j1))))
+                  whenJustST mBl (\bl => case bPs of
+                    [] => forEachBitST bl (\u => setLastNeed u j1)
+                    _  => let bSet = SS.fromList bPs in forEachBitST bl (\u => unlessST (SS.contains u bSet) (setLastNeed u j1))))
               roles <- scopeRolesST sc sid
               forEachST roles.consumed (markLastNeed j1)
               forEachST roles.borrowed (markLastNeed j1)))

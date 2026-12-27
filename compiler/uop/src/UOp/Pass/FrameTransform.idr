@@ -3,7 +3,6 @@
 ||| Contiguous LIFO frame layout, capture binding and IR builders.
 module UOp.Pass.FrameTransform
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Linear.ST

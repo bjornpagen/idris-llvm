@@ -6,7 +6,6 @@
 ||| orchestration in flat O(1) `Linear.ST` (`STTables`).
 module UOp.Pass.FrameCycles
 
-import Data.Bits
 import Data.DPair
 import Data.List
 import Data.Maybe

@@ -173,7 +173,7 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
     fmtZipMask : Nat -> Nat -> Nat -> String
     fmtZipMask n startOff k =
       let pairs = go startOff k
-      in "<" ++ show n ++ " x i32> <" ++ joinBy ", " (map (\i => "i32 " ++ show i) (take n pairs)) ++ ">"
+      in "<" ++ show n ++ " x i32> <" ++ fastJoinBy ", " (map (\i => "i32 " ++ show i) (take n pairs)) ++ ">"
       where
         go : Nat -> Nat -> List Nat
         go _ Z     = []

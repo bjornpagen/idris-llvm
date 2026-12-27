@@ -11,7 +11,6 @@ import Data.DPair
 import Data.Nat
 import Data.List
 import Data.List1
-import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap as SM
 import Data.SortedSet as SS
@@ -182,9 +181,10 @@ findCellST stage layouts st nCap rCap rn = go [] rn.stmts
 setupHotST : LayoutTable -> RegionId -> UOpId -> KnownTag -> List UOpId -> List FieldTransfer ->
              RegionId -> EditST s -> ST s (List UOpId, UOpId, UOpId, List UOpId)
 setupHotST layouts curR x kt pre absorbed hotR st = do
-  bits <- newSTBitSet !(nodeBoundST st)
-  forEachST absorbed (setBitST bits . dupId)
-  kept <- filterListST (map not . testBitST bits) pre
+  kept <- ifST (isNil absorbed) (pure pre) $ do
+    bits <- newSTBitSet !(nodeBoundST st)
+    forEachST absorbed (setBitST bits . dupId)
+    filterListST (map not . testBitST bits) pre
   existing <- anchoredFieldsOfCellST st x kt kept
   uniq <- freshStmtNodeST st TBool curR [x] InstIsUnique
   (tok, hot) <- emitHotUnpackPrefixST layouts x kt absorbed existing hotR st

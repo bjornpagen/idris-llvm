@@ -108,7 +108,7 @@ cellFreeMode : Maybe (UnsizedCells s) -> CtorLayout -> ST s CellFreeMode
 cellFreeMode Nothing cl = pure (FreeSized (ctorTotalBytes cl))
 cellFreeMode (Just RawSum) _ = pure FreeUnsized
 cellFreeMode (Just (ReusedCtors cs)) cl = do
-  reused <- containsNatMap cs cl.ctorId
+  reused <- containsST cs cl.ctorId
   pure (if reused then FreeUnsized else FreeSized (ctorTotalBytes cl))
 
 leafFreeMode : ModCtx s -> SumLayoutInfo -> ST s CellFreeMode
@@ -217,10 +217,10 @@ groupReleaseArms mod si includeFree = do
           Just idx => consNatMap armIds idx cl.ctorId
           Nothing => do
             idx <- pushSTVec armReps (cl, fm, not (isNil skeys))
-            insertNatMap armIds idx [cl.ctorId]
+            insertST armIds idx [cl.ctorId]
             writeSTRef keyMapRef (SM.insert key idx km))
       n <- lenSTVec armReps
-      foldListST (\acc, i => case (!(readSTVec armReps i), !(lookupNatMap armIds i)) of
+      foldListST (\acc, i => case (!(readSTVec armReps i), !(lookupST armIds i)) of
         (Just (cl, fm, hasM), Just ids) => pure (MkReleaseArm cl fm hasM (reverse ids) :: acc)
         _ => pure acc) [] (reverse [0 .. minus n 1])
 
