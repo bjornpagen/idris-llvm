@@ -88,23 +88,26 @@ Eq BoundaryKind where
   BEffect a   == BEffect b   = a == b
   _ == _ = False
 
+public export
+boundaryOfProps : InstrProps -> Maybe BoundaryKind
+boundaryOfProps p =
+  case p.ownership of
+    IOwnReuse      => Just BReset
+    IOwnSuspension => Just BSuspension
+    IOwnBorrowRC   => Just BBorrow
+    IOwnFrame      => Just BRegion
+    IOwnHole       => Just BMemOrder
+    _ => if not (canEliminate p.effects) then Just (BEffect p.effects)
+         else if p.invalidatesHeapReads then Just BMemOrder
+         else Nothing
+
 ||| Classify whether a UOp instruction crosses a rewrite boundary by deriving
 ||| directly from A4's authoritative `UOp.Props.instrProps`.
 ||| Pure memory-ordering invalidation is `BMemOrder`, distinct from `BEffect effIO`.
 public export
 boundaryOfInstr : Instruction -> Maybe BoundaryKind
 boundaryOfInstr (InstGuard {}) = Just BGuard
-boundaryOfInstr ins =
-  let p = instrProps ins
-  in case p.ownership of
-       IOwnReuse      => Just BReset
-       IOwnSuspension => Just BSuspension
-       IOwnBorrowRC   => Just BBorrow
-       IOwnFrame      => Just BRegion
-       IOwnHole       => Just BMemOrder
-       _ => if not (canEliminate p.effects) then Just (BEffect p.effects)
-            else if p.invalidatesHeapReads then Just BMemOrder
-            else Nothing
+boundaryOfInstr ins = boundaryOfProps (instrProps ins)
 
 public export
 data RejectKind
