@@ -687,26 +687,47 @@ seqClaims _ _ _ _ = False
 data SeqTrustPhase = PhaseSig | PhaseBody
 data SeqTrustGrade = SeqTrustSig | SeqTrustBody
 
+mutual
+  seqMentionsList : SeqTrustPhase -> List (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsList _   []        acc = acc
+  seqMentionsList src (t :: ts) acc = seqMentionsTerm src t (seqMentionsList src ts acc)
+
+  seqMentionsPiInfo : SeqTrustPhase -> PiInfo (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsPiInfo src (DefImplicit t) acc = seqMentionsTerm src t acc
+  seqMentionsPiInfo _   _               acc = acc
+
+  seqMentionsBinder : SeqTrustPhase -> Binder (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsBinder src (Lam _ _ pi ty)  acc = seqMentionsPiInfo src pi (seqMentionsTerm src ty acc)
+  seqMentionsBinder src (Let _ _ v ty)   acc = seqMentionsTerm src v (seqMentionsTerm src ty acc)
+  seqMentionsBinder src (Pi _ _ pi ty)   acc = seqMentionsPiInfo src pi (seqMentionsTerm src ty acc)
+  seqMentionsBinder src (PVar _ _ pi ty) acc = seqMentionsPiInfo src pi (seqMentionsTerm src ty acc)
+  seqMentionsBinder src (PLet _ _ v ty)  acc = seqMentionsTerm src v (seqMentionsTerm src ty acc)
+  seqMentionsBinder src (PVTy _ _ ty)    acc = seqMentionsTerm src ty acc
+
+  seqMentionsErased : SeqTrustPhase -> WhyErased (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsErased src (Dotted t) acc = seqMentionsTerm src t acc
+  seqMentionsErased _   _          acc = acc
+
+  seqMentionsTerm : SeqTrustPhase -> Term xs -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsTerm _   (Ref _ _ n)      acc = map (NameMap.insert n ()) acc
+  seqMentionsTerm src (Bind _ _ b sc)  acc = seqMentionsBinder src b (seqMentionsTerm src sc acc)
+  seqMentionsTerm src (App _ f a)      acc = seqMentionsTerm src f (seqMentionsTerm src a acc)
+  seqMentionsTerm src (As _ _ a t)     acc = seqMentionsTerm src a (seqMentionsTerm src t acc)
+  seqMentionsTerm src (TDelayed _ _ t) acc = seqMentionsTerm src t acc
+  seqMentionsTerm src (TDelay _ _ ty t) acc = seqMentionsTerm src ty (seqMentionsTerm src t acc)
+  seqMentionsTerm src (TForce _ _ t)   acc = seqMentionsTerm src t acc
+  seqMentionsTerm src (Meta _ n _ ts)  acc = case src of
+    PhaseBody => Nothing
+    PhaseSig  => seqMentionsList src ts (map (NameMap.insert n ()) acc)
+  seqMentionsTerm src (Erased _ what)  acc = case src of
+    PhaseBody => Nothing
+    PhaseSig  => seqMentionsErased src what acc
+  seqMentionsTerm _   (Local {})       acc = acc
+  seqMentionsTerm _   (PrimVal {})     acc = acc
+  seqMentionsTerm _   (TType {})       acc = acc
+
 seqMentions : SeqTrustPhase -> Term vs -> Maybe (NameMap ())
-seqMentions src tm = visit tm (Just NameMap.empty)
-  where
-    visit : {0 xs : Scope} -> Term xs -> Maybe (NameMap ()) -> Maybe (NameMap ())
-    visit (Ref _ _ n) acc = map (NameMap.insert n ()) acc
-    visit (Bind _ _ b sc) acc = foldr visit (visit sc acc) b
-    visit (App _ f a) acc = visit f (visit a acc)
-    visit (As _ _ a t) acc = visit a (visit t acc)
-    visit (TDelayed _ _ t) acc = visit t acc
-    visit (TDelay _ _ ty t) acc = visit ty (visit t acc)
-    visit (TForce _ _ t) acc = visit t acc
-    visit (Meta _ n _ ts) acc = case src of
-      PhaseBody => Nothing
-      PhaseSig  => foldr visit (map (NameMap.insert n ()) acc) ts
-    visit (Erased _ what) acc = case src of
-      PhaseBody => Nothing
-      PhaseSig  => foldr visit acc what
-    visit (Local {}) acc = acc
-    visit (PrimVal {}) acc = acc
-    visit (TType {}) acc = acc
+seqMentions src tm = seqMentionsTerm src tm (Just NameMap.empty)
 
 seqTrustedDef : GlobalDef -> Bool
 seqTrustedDef gd = case gd.definition of
@@ -779,7 +800,7 @@ sealSequenceRep w fam = do
   NS ns (UN (Basic _)) <- pure f | _ => pure (Right Nothing)
   if f == seqListN || isJust (classifyTyConName f) then pure (Right Nothing) else do
     Just (tgd ** tdecl) <- resolveDeclaration w f | Nothing => pure (Left (RejNotOwnerScoped f))
-    Yes Refl <- pure (decEq (declarationName tdecl) fam) | No _ => pure (Left (RejNotOwnerScoped f))
+    True <- pure (declarationName tdecl == f && f == fam) | False => pure (Left (RejNotOwnerScoped f))
     TCon 2 _ _ fl [] (Just [rawC0, rawC1]) _ <- pure tgd.definition | _ => pure (Right Nothing)
     if fl.external then pure (Right Nothing) else do
       tTy <- toFullNames (stripPiLets tgd.type)
@@ -790,7 +811,7 @@ sealSequenceRep w fam = do
       Just (gd0 ** d0) <- resolveDeclaration w c0 | Nothing => pure (Left (RejUntrustedFamily f))
       Just (gd1 ** d1) <- resolveDeclaration w c1 | Nothing => pure (Left (RejUntrustedFamily f))
       (DCon _ ar0 _, DCon _ ar1 _) <- pure (gd0.definition, gd1.definition) | _ => pure (Right Nothing)
-      let ((zgd ** zdecl), (sgd ** sdecl)) =
+      let ((zgd ** zdecl), (sgd ** sdecl)) : ((gd : GlobalDef ** Declaration w gd), (gd : GlobalDef ** Declaration w gd)) =
             if ar0 == 1 && ar1 == 4 then ((gd0 ** d0), (gd1 ** d1))
             else if ar1 == 1 && ar0 == 4 then ((gd1 ** d1), (gd0 ** d0))
             else ((gd0 ** d0), (gd1 ** d1))
@@ -821,7 +842,7 @@ sealSequenceRep w fam = do
           lc1 <- toFullNames rawLC1
           Just (lgd0 ** ld0) <- resolveDeclaration w lc0 | Nothing => pure (Left (RejMissingCarrier f))
           Just (lgd1 ** ld1) <- resolveDeclaration w lc1 | Nothing => pure (Left (RejMissingCarrier f))
-          let ((lnilGd ** lnilDecl), (lconsGd ** lconsDecl)) =
+          let ((lnilGd ** lnilDecl), (lconsGd ** lconsDecl)) : ((gd : GlobalDef ** Declaration w gd), (gd : GlobalDef ** Declaration w gd)) =
                 case (lgd0.definition, lgd1.definition) of
                   (DCon 0 1 _, DCon 1 3 _) => ((lgd0 ** ld0), (lgd1 ** ld1))
                   _ => ((lgd1 ** ld1), (lgd0 ** ld0))
@@ -877,10 +898,10 @@ checkCrossing gd decl actuals family _ cert dir = do
     ToCarrier => run spec.sourceNil spec.sourceCons spec.carrier.carrierNil spec.carrier.carrierCons
     FromCarrier => run spec.carrier.carrierNil spec.carrier.carrierCons spec.sourceNil spec.sourceCons)
     | Left () => pure Nothing
-  if length actuals == S (operandIndex dir) then select fn else throw (InternalError "unsaturated carrier operand")
+  if length actuals == S (operandIndex dir) then select spec fn else throw (InternalError "unsaturated carrier operand")
   where
-    select : Name -> Core (Maybe (Crossing w gd actuals))
-    select n with (getAt (operandIndex dir) actuals) proof chosen
+    select : SequenceLayout -> Name -> Core (Maybe (Crossing w gd actuals))
+    select spec n with (getAt (operandIndex dir) actuals) proof chosen
       _ | Just x = pure (Just (Structural decl n family spec dir x chosen))
       _ | Nothing = throw (InternalError "missing carrier operand")
 
