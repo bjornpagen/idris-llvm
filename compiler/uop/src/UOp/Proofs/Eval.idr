@@ -1783,11 +1783,15 @@ directCallerFromShiftedStep atZero shifted =
     (\oracle, okO, args, h, entry, k2 => (S k2 ** stepRelTraceBwd (shifted oracle okO args h entry k2)))
 
 public export
-data OtherRootEv {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0 pl : List Nat}
-                 (0 before : LinkedMod ph1 imports pl)
-                 (0 after  : LinkedMod ph2 imports pl)
-                 (0 rid : FnId) : Type where
-  UnchangedRootEv : (0 f : FnGraph) ->
+data OtherRootEv : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 pl : List Nat} ->
+                   (0 before : LinkedMod ph1 imports pl) ->
+                   (0 after  : LinkedMod ph2 imports pl) ->
+                   (0 rid : FnId) -> Type where
+  UnchangedRootEv : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 pl : List Nat} ->
+                    {0 before : LinkedMod ph1 imports pl} ->
+                    {0 after  : LinkedMod ph2 imports pl} ->
+                    {0 rid : FnId} ->
+                    (0 f : FnGraph) ->
                     (0 hitB : find (\x => x.fnId == rid) before.mod.fns = Just f) ->
                     (0 hitA : find (\x => x.fnId == rid) after.mod.fns = Just f) ->
                     (0 ok : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
@@ -1798,7 +1802,11 @@ data OtherRootEv {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0 pl : List Na
                                    (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk pl before.mod f args h) ->
                                    (k : Nat) -> runFnWith oracle k before.mod.fns f args h = runFnWith oracle k after.mod.fns f args h) ->
                     OtherRootEv before after rid
-  StepRootEv      : (0 f1, f2 : FnGraph) ->
+  StepRootEv      : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 pl : List Nat} ->
+                    {0 before : LinkedMod ph1 imports pl} ->
+                    {0 after  : LinkedMod ph2 imports pl} ->
+                    {0 rid : FnId} ->
+                    (0 f1, f2 : FnGraph) ->
                     (0 hitB : find (\x => x.fnId == rid) before.mod.fns = Just f1) ->
                     (0 hitA : find (\x => x.fnId == rid) after.mod.fns = Just f2) ->
                     (0 specsEq : RootParamSpecs f2 = RootParamSpecs f1) ->
