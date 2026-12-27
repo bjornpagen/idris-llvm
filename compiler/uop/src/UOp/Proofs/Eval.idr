@@ -391,12 +391,12 @@ uniqueAddrsOkFromSpecs (MkBlockArg _ _ Borrow :: ps1) (MkBlockArg _ _ Borrow :: 
   boolAndRightCong (disjointNats (linearAddrs v) sa) _ _ $
     boolAndRightCong (disjointNats (ownedAddrs v) ss) _ _ $
       uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa) (linearAddrs v ++ ss) (snd (consInj eq))
-uniqueAddrsOkFromSpecs (MkBlockArg _ _ Unique :: _) (MkBlockArg _ _ Owned :: _)  (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
-uniqueAddrsOkFromSpecs (MkBlockArg _ _ Unique :: _) (MkBlockArg _ _ Borrow :: _) (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
-uniqueAddrsOkFromSpecs (MkBlockArg _ _ Owned :: _)  (MkBlockArg _ _ Unique :: _) (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
-uniqueAddrsOkFromSpecs (MkBlockArg _ _ Owned :: _)  (MkBlockArg _ _ Borrow :: _) (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
-uniqueAddrsOkFromSpecs (MkBlockArg _ _ Borrow :: _) (MkBlockArg _ _ Unique :: _) (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
-uniqueAddrsOkFromSpecs (MkBlockArg _ _ Borrow :: _) (MkBlockArg _ _ Owned :: _)  (_ :: _) _ _ _ eq = absurd (cong Builtin.snd (fst (consInj eq)))
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Unique :: _) (MkBlockArg _ _ Owned :: _)  (_ :: _) _ _ _ eq = case cong Builtin.snd (fst (consInj eq)) of Refl impossible
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Unique :: _) (MkBlockArg _ _ Borrow :: _) (_ :: _) _ _ _ eq = case cong Builtin.snd (fst (consInj eq)) of Refl impossible
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Owned :: _)  (MkBlockArg _ _ Unique :: _) (_ :: _) _ _ _ eq = case cong Builtin.snd (fst (consInj eq)) of Refl impossible
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Owned :: _)  (MkBlockArg _ _ Borrow :: _) (_ :: _) _ _ _ eq = case cong Builtin.snd (fst (consInj eq)) of Refl impossible
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Borrow :: _) (MkBlockArg _ _ Unique :: _) (_ :: _) _ _ _ eq = case cong Builtin.snd (fst (consInj eq)) of Refl impossible
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ Borrow :: _) (MkBlockArg _ _ Owned :: _)  (_ :: _) _ _ _ eq = case cong Builtin.snd (fst (consInj eq)) of Refl impossible
 uniqueAddrsOkFromSpecs [] (_ :: _) _ _ _ _ eq = absurd eq
 uniqueAddrsOkFromSpecs (_ :: _) [] _ _ _ _ eq = absurd eq
 
