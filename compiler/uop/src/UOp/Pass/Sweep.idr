@@ -2424,10 +2424,10 @@ findUniqueFn (x :: xs) (DFCons _ _) x Here rid eq with (x.fnId == rid) proof cmp
   _ | True  = Refl
   _ | False = absurd (trans (sym (rewrite eq in eqIdSelf rid)) cmp)
 findUniqueFn (x :: xs) (DFCons fresh rest) f (There el) rid eq =
-  let 0 neq : Not (x.fnId = f.fnId)
+  let 0 neq : Not (f.fnId = x.fnId)
       neq = allElemGet fresh el
       0 xNeq : Not (x.fnId = rid)
-      xNeq = \h => neq (trans h (sym eq))
+      xNeq = \h => neq (trans eq (sym h))
       0 xFalse : (x.fnId == rid) = False
       xFalse = eqIdFalse x.fnId rid xNeq
   in rewrite xFalse in findUniqueFn xs rest f el rid eq
