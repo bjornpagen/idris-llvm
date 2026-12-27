@@ -530,6 +530,7 @@ written (Exact v)  = literal v
 written (Modelled _) = Nothing
 written (Stuck _)  = Nothing
 
+public export
 constants : (cs : List ConstVal) -> All Value (map UOp.Typed.constTy cs)
 constants [] = []
 constants (c :: cs) = constant c :: constants cs

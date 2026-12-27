@@ -5,6 +5,7 @@
 module UOp.Proofs.Value
 
 import Data.List.Elem
+import Data.Maybe
 import Decidable.Equality
 import UOp.Bits
 import UOp.Op
