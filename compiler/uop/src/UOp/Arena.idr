@@ -2382,18 +2382,23 @@ countTrueAllTrue (STNode _ _ l r) =
   cong S (cong2 (+) (countTrueAllTrue l) (countTrueAllTrue r))
 
 public export
+0 markedCount : (Bool, SumTree Bool) -> Nat
+markedCount (True,  t) = S (countTrue t)
+markedCount (False, t) = countTrue t
+
+public export
 0 stMarkFalseCount : (q : Nat) -> (t : SumTree Bool) ->
-                     (if fst (stMarkFalse q t) then S (countTrue (snd (stMarkFalse q t))) else countTrue (snd (stMarkFalse q t))) = countTrue t
+                     markedCount (stMarkFalse q t) = countTrue t
 stMarkFalseCount _ STLeaf = Refl
 stMarkFalseCount q (STNode k v l r) with (compare q k)
   _ | LT with (stMarkFalse q l) proof hl
     _ | (True, l') =
-      let ih = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue l} hl (stMarkFalseCount q l)
+      let ih = replace {p = \x => markedCount x = countTrue l} hl (stMarkFalseCount q l)
       in case v of
            True  => cong S (cong (+ countTrue r) ih)
            False => cong (+ countTrue r) ih
     _ | (False, l') =
-      let ih = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue l} hl (stMarkFalseCount q l)
+      let ih = replace {p = \x => markedCount x = countTrue l} hl (stMarkFalseCount q l)
       in case v of
            True  => cong S (cong (+ countTrue r) ih)
            False => cong (+ countTrue r) ih
@@ -2402,12 +2407,12 @@ stMarkFalseCount q (STNode k v l r) with (compare q k)
              False => Refl
   _ | GT with (stMarkFalse q r) proof hr
     _ | (True, r') =
-      let ih = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue r} hr (stMarkFalseCount q r)
+      let ih = replace {p = \x => markedCount x = countTrue r} hr (stMarkFalseCount q r)
       in case v of
            True  => cong S (trans (plusSuccRightSucc (countTrue l) (countTrue r')) (cong (countTrue l +) ih))
            False => trans (plusSuccRightSucc (countTrue l) (countTrue r')) (cong (countTrue l +) ih)
     _ | (False, r') =
-      let ih = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue r} hr (stMarkFalseCount q r)
+      let ih = replace {p = \x => markedCount x = countTrue r} hr (stMarkFalseCount q r)
       in case v of
            True  => cong S (cong (countTrue l +) ih)
            False => cong (countTrue l +) ih
@@ -2419,11 +2424,11 @@ enqueueBadMeasure _ _ [] = Refl
 enqueueBadMeasure good q (p :: ps) with (stMarkFalse p good) proof hp
   _ | (True, good') =
     let ih = enqueueBadMeasure good' (p :: q) ps
-        mc = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue good} hp (stMarkFalseCount p good)
+        mc = replace {p = \x => markedCount x = countTrue good} hp (stMarkFalseCount p good)
     in trans ih (trans (sym (plusSuccRightSucc (countTrue good') (length q))) (cong (+ length q) mc))
   _ | (False, good') =
     let ih = enqueueBadMeasure good' q ps
-        mc = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue good} hp (stMarkFalseCount p good)
+        mc = replace {p = \x => markedCount x = countTrue good} hp (stMarkFalseCount p good)
     in trans ih (cong (+ length q) mc)
 
 public export
@@ -2446,6 +2451,9 @@ initImmutableMeasure base (row :: rows) st =
   trans (initImmutableMeasure base rows (stepImmutable base st row))
         (stepImmutableMeasure base st row)
 
+0 emptyQueueBudget : (a, b : Nat) -> LTE (a + S b) Z -> Void
+emptyQueueBudget a b ok = uninhabited (replace {p = \n => LTE n Z} (sym (plusSuccRightSucc a b)) ok)
+
 ||| Drain the bad-sum reverse-edge queue under the exact invariant
 ||| `countTrue good + length q <= budget`. Each distinct sum flips from `True`
 ||| to `False` at most once, so `Z` with an inhabited queue is impossible.
@@ -2453,8 +2461,7 @@ public export
 propagateBad : (budget : Nat) -> (good : SumTree Bool) -> (q : List Nat) -> (rev : SumTree (List Nat)) ->
                (0 ok : LTE (countTrue good + length q) budget) -> SumTree Bool
 propagateBad _ good [] _ _ = good
-propagateBad Z good (_ :: q) _ ok =
-  case replace {p = \n => LTE n Z} (sym (plusSuccRightSucc (countTrue good) (length q))) ok of {}
+propagateBad Z good (_ :: q) _ ok = void (emptyQueueBudget (countTrue good) (length q) ok)
 propagateBad (S k) good (u :: q) rev ok =
   let bq = enqueueBad good q (fromMaybe [] (stLookup u rev))
   in propagateBad k (fst bq) (snd bq) rev
@@ -2466,8 +2473,8 @@ propagateBad (S k) good (u :: q) rev ok =
 ||| via reverse-edge BFS over unique sorted sum IDs (dense or sparse).
 public export
 computeImmutableSumTree : List (Nat, List (List Ty)) -> Either VerifyError (SumTree Bool)
-computeImmutableSumTree sums =
-  let sorted = sortByKey sums
+computeImmutableSumTree ss =
+  let sorted = sortByKey ss
   in case checkStrictAsc sorted of
        Left err => Left err
        Right () =>
@@ -2475,15 +2482,15 @@ computeImmutableSumTree sums =
              initGood = stMap (\_ => True) base
              initRev  = stMap (\_ => the (List Nat) []) base
              st0 = initImmutable base sorted (MkImmWork initGood [] initRev)
-             0 eq0 : countTrue st0.good + length st0.queue = stSize base
-             eq0 = trans (initImmutableMeasure base sorted (MkImmWork initGood [] initRev))
-                   (trans (plusZeroRightNeutral (countTrue initGood)) (countTrueAllTrue base))
          in Right (propagateBad (stSize base) st0.good st0.queue st0.rev
-                    (replace {p = \n => LTE n (stSize base)} (sym eq0) (lteReflNat (stSize base))))
+                    (replace {p = \n => LTE n (stSize base)}
+                      (sym (trans (initImmutableMeasure base sorted (MkImmWork initGood [] initRev))
+                                  (trans (plusZeroRightNeutral (countTrue initGood)) (countTrueAllTrue base))))
+                      (lteReflNat (stSize base))))
 
 public export
 sumsTypeEnv : List (Nat, List (List Ty)) -> TypeEnv
-sumsTypeEnv sums = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) sums)
+sumsTypeEnv ss = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) ss)
 
 public export
 sumTreeOk : SumTree Bool -> Nat -> Bool
@@ -2501,24 +2508,25 @@ immutableResultTyIn tbl t = isJust (inspectTy ImmutableResult (sumTreeVisit tbl)
 ||| `computeImmutableSumTree`. Constructor stays private so no caller can mint
 ||| an unproved table; A4 proves erased closure/maximality over `immutableTree`.
 export
-data ImmutableSumTable : (0 sums : List (Nat, List (List Ty))) -> Type where
-  MkImmutableSumTable : (table : SumTree Bool) ->
-                        (0 admitted : computeImmutableSumTree sums = Right table) ->
-                        ImmutableSumTable sums
+data ImmutableSumTable : (0 ss : List (Nat, List (List Ty))) -> Type where
+  MkImmutableSumTable : {0 ss : List (Nat, List (List Ty))} ->
+                        (table : SumTree Bool) ->
+                        (0 admitted : computeImmutableSumTree ss = Right table) ->
+                        ImmutableSumTable ss
 
 export
-admitImmutableSums : (sums : List (Nat, List (List Ty))) -> Either VerifyError (ImmutableSumTable sums)
-admitImmutableSums sums with (computeImmutableSumTree sums) proof eq
+admitImmutableSums : (ss : List (Nat, List (List Ty))) -> Either VerifyError (ImmutableSumTable ss)
+admitImmutableSums ss with (computeImmutableSumTree ss) proof eq
   _ | Left err = Left err
   _ | Right tbl = Right (MkImmutableSumTable tbl eq)
 
 export
-immutableTree : ImmutableSumTable sums -> SumTree Bool
+immutableTree : {0 ss : List (Nat, List (List Ty))} -> ImmutableSumTable ss -> SumTree Bool
 immutableTree (MkImmutableSumTable tbl _) = tbl
 
 export
-0 immutableTableAdmitted : (t : ImmutableSumTable sums) ->
-                           computeImmutableSumTree sums = Right (immutableTree t)
+0 immutableTableAdmitted : {0 ss : List (Nat, List (List Ty))} -> (t : ImmutableSumTable ss) ->
+                           computeImmutableSumTree ss = Right (immutableTree t)
 immutableTableAdmitted (MkImmutableSumTable _ eq) = eq
 
 ||| What a module declares around its functions. A body is checked against
@@ -2579,6 +2587,26 @@ declaredTy ix t =
 -- the dense prefix by population and preserve all higher identifiers.
 buildSums : List (Nat, List (List Ty)) -> Either VerifyError SumFields
 buildSums sums = buildById (length sums) ErrDuplicateSum (map (\(sid, cs) => (sid, ranked (map ranked cs))) sums)
+
+-- Each signature takes a slot of its own below the next id.
+buildSigs : Bound Functions -> List FnSig -> Either VerifyError Callees
+buildSigs end sigs =
+  unrestricted (LArray.withArray [<end.size] Nothing (fill end sigs))
+  where
+    fill : (lim : Bound Functions) -> List FnSig -> (1 arr : LArray [<lim.size] (Maybe FnSig)) ->
+           !* (Either VerifyError Callees)
+    fill lim [] arr = case LArray.freeze arr of
+      MkBang slots => MkBang (Right (MkCallees (MkFnFacts Nothing lim slots)))
+    fill lim (sig :: rest) arr = case checkIndex lim.size sig.fnId.ordinal of
+      Nothing => reject (ErrUnissuedFunction sig.fnId) arr
+      Just i => case LArray.exchange arr [<i] (Just sig) of
+        Nothing # next => fill lim rest next
+        Just _ # next => reject (ErrDuplicateFunction sig.fnId) next
+      where
+        reject : VerifyError -> (1 xs : LArray [<lim.size] (Maybe FnSig)) ->
+                 !* (Either VerifyError Callees)
+        reject err xs = case LArray.freeze xs of
+          MkBang _ => MkBang (Left err)
 
 checkDeclaredDecls : Declarations -> List (Nat, List (List Ty)) -> ClosEnv -> Either VerifyError ()
 checkDeclaredDecls ds sums closures = do
