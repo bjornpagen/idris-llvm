@@ -1,0 +1,144 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Erased standalone laws verifying `UOp.Props` agrees identically with
+||| `UOp.Arena` across all 38 instructions.
+module UOp.Proofs.Props
+
+import UOp.Arena
+import UOp.Effects
+import UOp.ExtSym
+import UOp.Op
+import UOp.Props
+
+%default total
+
+public export
+record PropsLaws (ins : Instruction) where
+  constructor CheckedProps
+  0 invEq       : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins
+  0 retEq       : instrRetainsInSlot ins = retainsInSlot ins
+  0 nonPureKept : canEliminate (localEffects ins) = False -> instrMustKeep ins = True
+
+0 okProps : {0 ins : Instruction} ->
+            {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
+            {auto 0 ret : instrRetainsInSlot ins = retainsInSlot ins} ->
+            (0 f : canEliminate (localEffects ins) = False -> instrMustKeep ins = True) ->
+            PropsLaws ins
+okProps f = CheckedProps inv ret f
+
+0 okKeep : {0 ins : Instruction} ->
+           {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
+           {auto 0 ret : instrRetainsInSlot ins = retainsInSlot ins} ->
+           {auto 0 np : instrMustKeep ins = True} ->
+           PropsLaws ins
+okKeep = okProps (\_ => np)
+
+0 okPure : {0 ins : Instruction} ->
+           {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
+           {auto 0 ret : instrRetainsInSlot ins = retainsInSlot ins} ->
+           {auto 0 pu : canEliminate (localEffects ins) = True} ->
+           PropsLaws ins
+okPure = okProps (\h => absurd (trans (sym pu) h))
+
+0 allocPropsLaws : (k : AllocKind) -> PropsLaws (InstAlloc k)
+allocPropsLaws AllocHeapUncounted = okKeep
+allocPropsLaws AllocHeapObject    = okKeep
+allocPropsLaws AllocBuffer        = okKeep
+allocPropsLaws AllocIORef         = okKeep
+allocPropsLaws AllocArena         = okKeep
+allocPropsLaws AllocLocal         = okKeep
+allocPropsLaws AllocShared        = okKeep
+allocPropsLaws AllocPeer          = okKeep
+allocPropsLaws AllocBuilder       = okKeep
+allocPropsLaws AllocCaf           = okKeep
+
+0 holePropsLaws : (hk : HoleKind) -> PropsLaws (InstHole hk)
+holePropsLaws HoleRoot      = okKeep
+holePropsLaws (HoleField _) = okKeep
+holePropsLaws HoleFill      = okKeep
+holePropsLaws HoleTake      = okKeep
+
+0 extPropsLaws : (bs : BuiltinSym) -> PropsLaws (InstExtCall (BuiltinCall bs))
+extPropsLaws bs = CheckedProps Refl Refl (keepExt (builtinExtSym bs))
+  where
+    0 keepExt : (s : ExtSym) -> canEliminate s.effects = False ->
+                (not (canEliminate s.effects) || extSymInvalidatesHeapReads s) = True
+    keepExt s h = rewrite h in Refl
+
+0 aluRowProps : {0 ins : Instruction} -> (b : Bool) ->
+                (0 eq : instrProps ins = aluProps b) ->
+                (0 inv : instInvalidatesHeapReads ins = False) ->
+                (0 ret : retainsInSlot ins = False) ->
+                PropsLaws ins
+aluRowProps True  eq inv ret = CheckedProps
+  (trans (cong (.invalidatesHeapReads) eq) (sym inv))
+  (trans (cong (\p => case p.ownership of IOwnRetainSlot => True; _ => False) eq) (sym ret))
+  (\_ => cong (.mustKeep) eq)
+aluRowProps False eq inv ret = CheckedProps
+  (trans (cong (.invalidatesHeapReads) eq) (sym inv))
+  (trans (cong (\p => case p.ownership of IOwnRetainSlot => True; _ => False) eq) (sym ret))
+  (\h => absurd (trans (sym (cong (canEliminate . (.effects)) eq)) h))
+
+public export
+0 instrPropsLaws : (ins : Instruction) -> PropsLaws ins
+instrPropsLaws (InstConst _)                  = okPure
+instrPropsLaws (InstAlu op)                   = aluRowProps (aluRequiresNonZero op) Refl Refl Refl
+instrPropsLaws (InstCast op)                  = aluRowProps (castNeedsFinite op) Refl Refl Refl
+instrPropsLaws InstWhere                      = okPure
+instrPropsLaws (InstJump _)                   = okPure
+instrPropsLaws (InstSwitch _ _)               = okPure
+instrPropsLaws InstReturn                     = okPure
+instrPropsLaws (InstCall _)                   = okKeep
+instrPropsLaws (InstTailCall _)               = okKeep
+instrPropsLaws (InstGuard _ _ _)              = okKeep
+instrPropsLaws (InstCrash _ _)                = okKeep
+instrPropsLaws (InstCon _ _ _)                = okPure
+instrPropsLaws (InstField _ _ _)              = okPure
+instrPropsLaws InstTag                        = okPure
+instrPropsLaws (InstLambda _ _)               = okPure
+instrPropsLaws InstApply                      = okKeep
+instrPropsLaws (InstMemoDelay _ _)            = okPure
+instrPropsLaws (InstMemoForce _)              = okKeep
+instrPropsLaws (InstArrayBuild _ _)           = okKeep
+instrPropsLaws InstArrayIndex                 = okKeep
+instrPropsLaws (InstArrayView _)              = okPure
+instrPropsLaws (InstRange _ _)                = okKeep
+instrPropsLaws (InstReduce _ _ _)             = okKeep
+instrPropsLaws (InstSync _)                   = okKeep
+instrPropsLaws (InstAlloc k)                  = allocPropsLaws k
+instrPropsLaws InstLoad                       = okKeep
+instrPropsLaws InstStore                      = okKeep
+instrPropsLaws (InstExchange _ _)             = okKeep
+instrPropsLaws (InstArrayUpdate _)            = okKeep
+instrPropsLaws (InstShuffle _)                = okKeep
+instrPropsLaws InstDup                        = okKeep
+instrPropsLaws (InstDrop _)                   = okKeep
+instrPropsLaws InstIsUnique                   = okPure
+instrPropsLaws (InstReset _)                  = okKeep
+instrPropsLaws (InstReuse _ _ _)              = okKeep
+instrPropsLaws (InstHole hk)                  = holePropsLaws hk
+instrPropsLaws (InstFrameOp _ _)              = okKeep
+instrPropsLaws (InstExtCall (BuiltinCall bs)) = extPropsLaws bs
+instrPropsLaws (InstExtCall (RustCall _))     = okKeep
+
+public export
+0 propsInvalidatesAgrees : (ins : Instruction) -> instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins
+propsInvalidatesAgrees ins = (instrPropsLaws ins).invEq
+
+public export
+0 propsRetainsAgrees : (ins : Instruction) -> instrRetainsInSlot ins = retainsInSlot ins
+propsRetainsAgrees ins = (instrPropsLaws ins).retEq
+
+public export
+0 droppableIsNotMustKeep : (ins : Instruction) -> instrDroppable ins = not (instrMustKeep ins)
+droppableIsNotMustKeep _ = Refl
+
+public export
+0 mustKeepCoversNonPure : (ins : Instruction) -> canEliminate (localEffects ins) = False -> instrMustKeep ins = True
+mustKeepCoversNonPure ins = (instrPropsLaws ins).nonPureKept
+
+public export
+0 pureEffDoesNotImplyDroppable :
+  (localEffects InstLoad = UOp.Effects.pureEff, instrMustKeep InstLoad = True,
+   localEffects (InstSync FenceDevice) = UOp.Effects.pureEff, instrMustKeep (InstSync FenceDevice) = True)
+pureEffDoesNotImplyDroppable = (Refl, Refl, Refl, Refl)

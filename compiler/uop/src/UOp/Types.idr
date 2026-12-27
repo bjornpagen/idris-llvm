@@ -150,6 +150,37 @@ finTyForBound n =
     BCWord w => if n == pow2Width w then TInt w Unsigned else TFin (cast n)
     BCBig    => TBig
 
+||| A `TFin b` is canonical iff `2 <= b < 2^(finBoundWidth b)`.
+||| Bounds 0 and 1 lower to `TUnit`; full byte-class powers of two
+||| (`256`, `65536`, `2^32`, `2^64`) lower to `TInt w Unsigned`.
+public export
+isValidFinBound : Bits64 -> Bool
+isValidFinBound b = b >= 2 && cast b < pow2Width (finBoundWidth b)
+
+||| Exclusive upper bound of a closed finite-domain scalar representation.
+||| Returns `Nothing` for non-canonical `TFin b` (`0`, `1`, `256`, ...).
+public export
+tyFinBound : Ty -> Maybe Integer
+tyFinBound TUnit             = Just 1
+tyFinBound (TFin b)          = if isValidFinBound b then Just (cast b) else Nothing
+tyFinBound (TInt w Unsigned) = Just (pow2Width w)
+tyFinBound _                 = Nothing
+
+||| Erased witness that `b` is a valid strict sub-word `TFin` bound.
+public export
+0 ValidFinBound : Bits64 -> Type
+ValidFinBound b = isValidFinBound b = True
+
+||| Erased witness that every value of `Fin src` fits inside `Fin dst` (`src <= dst`).
+public export
+0 FinSubset : Bits64 -> Bits64 -> Type
+FinSubset src dst = (isValidFinBound src = True, isValidFinBound dst = True, (src <= dst) = True)
+
+||| Erased witness that raw unsigned value `v` is strictly below valid bound `b`.
+public export
+0 FinValueBelow : Bits64 -> Bits64 -> Type
+FinValueBelow v b = (isValidFinBound b = True, (v < b) = True)
+
 public export
 tyTag : Ty -> Nat
 tyTag TUnit        = 0
@@ -200,6 +231,18 @@ decNat m n with (m == n) proof eq
   _ | True  = Yes (irrelevantEq (equalNatSound m n eq))
   _ | False = No (\Refl => void (absurd (trans (sym eq) (equalNatSelf m))))
 
+dec1 : {0 x, y : a} -> {0 f : a -> b} -> (inj : f x = f y -> x = y) ->
+       Dec (x = y) -> Dec (f x = f y)
+dec1 _   (Yes Refl) = Yes Refl
+dec1 inj (No neq)   = No (\eq => neq (inj eq))
+
+dec2 : {0 x1, x2 : a} -> {0 y1, y2 : b} -> {0 f : a -> b -> c} ->
+       (inj : f x1 y1 = f x2 y2 -> (x1 = x2, y1 = y2)) ->
+       Dec (x1 = x2) -> Dec (y1 = y2) -> Dec (f x1 y1 = f x2 y2)
+dec2 _   (Yes Refl) (Yes Refl) = Yes Refl
+dec2 inj (No neq)   _          = No (\eq => neq (fst (inj eq)))
+dec2 inj _          (No neq)   = No (\eq => neq (snd (inj eq)))
+
 public export
 decEqTy : (a, b : Ty) -> Dec (a = b)
 public export
@@ -210,80 +253,38 @@ decEqTy a b with (decNat (tyTag a) (tyTag b))
   decEqTy TUnit TUnit | Yes _ = Yes Refl
   decEqTy TBool TBool | Yes _ = Yes Refl
   decEqTy (TInt w1 s1) (TInt w2 s2) | Yes _ =
-    case (decEqWidth w1 w2, decEqSignedness s1 s2) of
-      (Yes Refl, Yes Refl) => Yes Refl
-      (No neq, _) => No (\case Refl => neq Refl)
-      (_, No neq) => No (\case Refl => neq Refl)
+    dec2 {f = TInt} (\case Refl => (Refl, Refl)) (decEqWidth w1 w2) (decEqSignedness s1 s2)
   decEqTy TF64 TF64 | Yes _ = Yes Refl
   decEqTy TChar TChar | Yes _ = Yes Refl
   decEqTy TBig TBig | Yes _ = Yes Refl
   decEqTy TStr TStr | Yes _ = Yes Refl
   decEqTy TBuilder TBuilder | Yes _ = Yes Refl
-  decEqTy (TSum a) (TSum b) | Yes _ =
-    case decNat a b of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
-  decEqTy (TProd xs) (TProd ys) | Yes _ =
-    case decEqTyList xs ys of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
+  decEqTy (TSum a) (TSum b) | Yes _ = dec1 {f = TSum} (\case Refl => Refl) (decNat a b)
+  decEqTy (TProd xs) (TProd ys) | Yes _ = dec1 {f = TProd} (\case Refl => Refl) (decEqTyList xs ys)
   decEqTy (TArray r1 a) (TArray r2 b) | Yes _ =
-    case (decNat r1 r2, decEqTy a b) of
-      (Yes Refl, Yes Refl) => Yes Refl
-      (No neq, _) => No (\case Refl => neq Refl)
-      (_, No neq) => No (\case Refl => neq Refl)
+    dec2 {f = TArray} (\case Refl => (Refl, Refl)) (decNat r1 r2) (decEqTy a b)
   decEqTy (TLArray r1 a) (TLArray r2 b) | Yes _ =
-    case (decNat r1 r2, decEqTy a b) of
-      (Yes Refl, Yes Refl) => Yes Refl
-      (No neq, _) => No (\case Refl => neq Refl)
-      (_, No neq) => No (\case Refl => neq Refl)
+    dec2 {f = TLArray} (\case Refl => (Refl, Refl)) (decNat r1 r2) (decEqTy a b)
   decEqTy TBuffer TBuffer | Yes _ = Yes Refl
-  decEqTy (TIORef a) (TIORef b) | Yes _ =
-    case decEqTy a b of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
-  decEqTy (TIOArray a) (TIOArray b) | Yes _ =
-    case decEqTy a b of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
-  decEqTy (TClosure a) (TClosure b) | Yes _ =
-    case decNat a b of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
-  decEqTy (TMemo a) (TMemo b) | Yes _ =
-    case decEqTy a b of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
-  decEqTy (THolePtr a) (THolePtr b) | Yes _ =
-    case decEqTy a b of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
+  decEqTy (TIORef a) (TIORef b) | Yes _ = dec1 {f = TIORef} (\case Refl => Refl) (decEqTy a b)
+  decEqTy (TIOArray a) (TIOArray b) | Yes _ = dec1 {f = TIOArray} (\case Refl => Refl) (decEqTy a b)
+  decEqTy (TClosure a) (TClosure b) | Yes _ = dec1 {f = TClosure} (\case Refl => Refl) (decNat a b)
+  decEqTy (TMemo a) (TMemo b) | Yes _ = dec1 {f = TMemo} (\case Refl => Refl) (decEqTy a b)
+  decEqTy (THolePtr a) (THolePtr b) | Yes _ = dec1 {f = THolePtr} (\case Refl => Refl) (decEqTy a b)
   decEqTy TReuseTok TReuseTok | Yes _ = Yes Refl
   decEqTy TF32 TF32 | Yes _ = Yes Refl
   decEqTy TF16 TF16 | Yes _ = Yes Refl
   decEqTy TBF16 TBF16 | Yes _ = Yes Refl
   decEqTy TF8E4M3 TF8E4M3 | Yes _ = Yes Refl
   decEqTy TF8E5M2 TF8E5M2 | Yes _ = Yes Refl
-  decEqTy (TPacked4 a) (TPacked4 b) | Yes _ =
-    case decEqPacked4Kind a b of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
+  decEqTy (TPacked4 a) (TPacked4 b) | Yes _ = dec1 {f = TPacked4} (\case Refl => Refl) (decEqPacked4Kind a b)
   decEqTy (TVec n1 a) (TVec n2 b) | Yes _ =
-    case (decNat n1 n2, decEqTy a b) of
-      (Yes Refl, Yes Refl) => Yes Refl
-      (No neq, _) => No (\case Refl => neq Refl)
-      (_, No neq) => No (\case Refl => neq Refl)
-  decEqTy (TFin a) (TFin b) | Yes _ =
-    case decEq a b of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
+    dec2 {f = TVec} (\case Refl => (Refl, Refl)) (decNat n1 n2) (decEqTy a b)
+  decEqTy (TFin a) (TFin b) | Yes _ = dec1 {f = TFin} (\case Refl => Refl) (decEq a b)
 
 decEqTyList [] [] = Yes Refl
 decEqTyList (x :: xs) (y :: ys) =
-  case (decEqTy x y, decEqTyList xs ys) of
-    (Yes Refl, Yes Refl) => Yes Refl
-    (No neq, _) => No (\case Refl => neq Refl)
-    (_, No neq) => No (\case Refl => neq Refl)
+  dec2 {f = (::)} (\case Refl => (Refl, Refl)) (decEqTy x y) (decEqTyList xs ys)
 decEqTyList [] (_ :: _) = No (\case Refl impossible)
 decEqTyList (_ :: _) [] = No (\case Refl impossible)
 
@@ -396,8 +397,8 @@ data CanBitcast : Ty -> Ty -> Type where
   BitcastI8Packed4  : CanBitcast (TInt W8 s) (TPacked4 k)
   BitcastPacked4I8  : CanBitcast (TPacked4 k) (TInt W8 s)
   BitcastCharU32    : CanBitcast TChar (TInt W32 Unsigned)
-  BitcastFinUInt    : CanBitcast (TFin b) (TInt (finBoundWidth b) Unsigned)
-  BitcastUIntFin    : CanBitcast (TInt (finBoundWidth b) Unsigned) (TFin b)
+  BitcastFinUInt    : {auto 0 valid : ValidFinBound b} ->
+                      CanBitcast (TFin b) (TInt (finBoundWidth b) Unsigned)
 
 ||| Whether values of a type require Perceus RC ownership tracking (heap-counted
 ||| or linear resource values that cannot be silently dropped or duplicated).
@@ -416,6 +417,11 @@ isManagedTy (TPacked4 _) = False
 isManagedTy (TVec _ a)   = isManagedTy a
 isManagedTy TChar        = False
 isManagedTy (TFin _)     = False
+isManagedTy (TProd ts)   = managedList ts
+  where
+    managedList : List Ty -> Bool
+    managedList []          = False
+    managedList (t :: rest) = isManagedTy t || managedList rest
 isManagedTy _            = True
 
 ||| An unboxed word can still carry a single-use ownership obligation.
@@ -424,6 +430,7 @@ isUnboxedScalar : Ty -> Bool
 isUnboxedScalar (TVec _ a)   = isUnboxedScalar a
 isUnboxedScalar (THolePtr _) = True
 isUnboxedScalar TReuseTok    = True
+isUnboxedScalar (TProd _)    = False
 isUnboxedScalar t            = not (isManagedTy t)
 
 public export

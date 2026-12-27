@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Intrinsic effects at the instruction boundary. Control progress belongs to the graph.
+||| Unified intrinsic instruction properties: effects, memory, ownership,
+||| heap-read invalidation, DCE/inline retention, and LLVM function attributes.
+||| Control progress across jumps belongs to the graph.
 module UOp.Props
 
 import UOp.Arena
@@ -13,66 +15,172 @@ import UOp.Op
 ||| Allocation kinds that take a signed extent or manage CAF storage may fail.
 public export
 allocEffects : AllocKind -> Effects
-allocEffects AllocBuilder       = pureEff
-allocEffects AllocIORef         = pureEff
-allocEffects AllocHeapUncounted = effCrash
-allocEffects AllocHeapObject    = effCrash
-allocEffects AllocBuffer        = effCrash
-allocEffects AllocArena         = effCrash
-allocEffects AllocLocal         = effCrash
-allocEffects AllocShared        = effCrash
-allocEffects AllocPeer          = effCrash
-allocEffects AllocCaf           = effCrash
+allocEffects AllocBuilder = pureEff
+allocEffects AllocIORef   = pureEff
+allocEffects _            = effCrash
 
-||| Exhaustive intrinsic effects across all 38 instructions.
+public export
+data InstrMemory = IMemPure | IMemAlloc | IMemRead | IMemWrite | IMemBarrier | IMemFull
+
+public export
+data InstrOwnership
+  = IOwnNone | IOwnRetainSlot | IOwnBorrowRC | IOwnReuse
+  | IOwnHole | IOwnFrame | IOwnSuspension
+
+public export
+record LlvmInstrAttrs where
+  constructor MkLlvmInstrAttrs
+  noFree, noSync, mustProgress : Bool
+
+public export
+record InstrProps where
+  constructor MkInstrProps
+  effects              : Effects
+  memory               : InstrMemory
+  ownership            : InstrOwnership
+  invalidatesHeapReads : Bool
+  mustKeep             : Bool
+  llvm                 : LlvmInstrAttrs
+
+public export
+llvmPure, llvmWrite, llvmSync, llvmUnknown : LlvmInstrAttrs
+llvmPure    = MkLlvmInstrAttrs True  True  True
+llvmWrite   = MkLlvmInstrAttrs False False True
+llvmSync    = MkLlvmInstrAttrs True  False True
+llvmUnknown = MkLlvmInstrAttrs False False False
+
+public export
+pureRow, crashRow, callRow : InstrProps
+pureRow  = MkInstrProps pureEff    IMemPure IOwnNone False False llvmPure
+crashRow = MkInstrProps effCrash   IMemPure IOwnNone False True  llvmUnknown
+callRow  = MkInstrProps allEffects IMemFull IOwnNone True  True  llvmUnknown
+
+public export
+barrierRow : Bool -> LlvmInstrAttrs -> InstrProps
+barrierRow inv attr = MkInstrProps pureEff IMemBarrier IOwnNone inv True attr
+
+public export
+writeRow : InstrOwnership -> Bool -> InstrProps
+writeRow own inv = MkInstrProps pureEff IMemWrite own inv True llvmWrite
+
+public export
+aluProps : Bool -> InstrProps
+aluProps True  = MkInstrProps effCrash IMemPure IOwnNone False True llvmPure
+aluProps False = pureRow
+
+public export
+allocRetains : AllocKind -> Bool
+allocRetains AllocIORef = True
+allocRetains AllocCaf   = True
+allocRetains _          = False
+
+public export
+allocProps : AllocKind -> InstrProps
+allocProps kind =
+  let ret = allocRetains kind
+      mem = if ret then IMemWrite else IMemAlloc
+      own = if ret then IOwnRetainSlot else IOwnNone
+  in MkInstrProps (allocEffects kind) mem own ret True llvmUnknown
+
+public export
+holeProps : HoleKind -> InstrProps
+holeProps HoleFill = MkInstrProps pureEff IMemWrite IOwnHole True  True llvmPure
+holeProps _        = MkInstrProps pureEff IMemRead  IOwnHole False True llvmPure
+
+public export
+extBuiltinProps : ExtSym -> InstrProps
+extBuiltinProps s =
+  let inv = extSymInvalidatesHeapReads s
+      mem = if inv then IMemWrite
+            else if s.allocates then IMemAlloc
+            else if s.mem == MemNone then IMemPure
+            else IMemRead
+      llvm = MkLlvmInstrAttrs (s.mem /= MemWrite) (canEliminate s.effects)
+               (not (s.effects.diverge || s.effects.wait))
+  in MkInstrProps s.effects mem IOwnNone inv (not (canEliminate s.effects) || inv) llvm
+
+||| Exhaustive intrinsic properties across all 38 instructions (zero wildcards).
 ||| Unknown callees and Rust imports provide no evidence of purity.
 public export
-localEffects : Instruction -> Effects
-localEffects ins =
-  case ins of
-    -- Group 1: Values & Pure Scalar (4)
-    InstConst _                  => pureEff
-    InstAlu op                   => if aluRequiresNonZero op then effCrash else pureEff
-    InstCast op                  => if castNeedsFinite op then effCrash else pureEff
-    InstWhere                    => pureEff
-    -- Group 2: Structured Regions, Control & Guards (7)
-    InstJump _                   => pureEff
-    InstSwitch _ _               => pureEff
-    InstReturn                   => pureEff
-    InstCall _                   => allEffects
-    InstTailCall _               => allEffects
-    InstGuard _ _ _              => effCrash
-    InstCrash _ _                => effCrash
-    -- Group 3: ADTs, Closures & Suspensions (7)
-    InstCon _ _ _                => pureEff
-    InstField _ _ _              => pureEff
-    InstTag                      => pureEff
-    InstLambda _ _               => pureEff
-    InstApply                    => allEffects
-    InstMemoDelay _ _            => pureEff
-    InstMemoForce _              => allEffects
-    -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (12)
-    InstArrayBuild _ _           => effCrash
-    InstArrayIndex               => effCrash
-    InstArrayView _              => pureEff
-    InstRange _ _                => pureEff
-    InstReduce _ _ _             => pureEff
-    InstSync _                => pureEff
-    InstAlloc kind               => allocEffects kind
-    InstLoad                     => pureEff
-    InstStore                    => pureEff
-    InstExchange _ _             => pureEff
-    InstArrayUpdate _            => pureEff
-    InstShuffle _                => pureEff
-    -- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
-    InstDup                      => pureEff
-    -- Release changes ownership even when no value is returned.
-    InstDrop _                   => allEffects
-    InstIsUnique                 => pureEff
-    InstReset _                  => pureEff
-    InstReuse _ _ _              => pureEff
-    InstHole _                   => pureEff
-    InstFrameOp _ _              => pureEff
-    -- Group 6: Builtin or Rust call (1)
-    InstExtCall (BuiltinCall bs) => (builtinExtSym bs).effects
-    InstExtCall (RustCall _)     => allEffects
+instrProps : Instruction -> InstrProps
+-- Group 1: Values & Pure Scalar (4)
+instrProps (InstConst _)                  = pureRow
+instrProps (InstAlu op)                   = aluProps (aluRequiresNonZero op)
+instrProps (InstCast op)                  = aluProps (castNeedsFinite op)
+instrProps InstWhere                      = pureRow
+-- Group 2: Structured Regions, Control & Guards (7)
+instrProps (InstJump _)                   = pureRow
+instrProps (InstSwitch _ _)               = pureRow
+instrProps InstReturn                     = pureRow
+instrProps (InstCall _)                   = callRow
+instrProps (InstTailCall _)               = callRow
+instrProps (InstGuard _ _ _)              = crashRow
+instrProps (InstCrash _ _)                = crashRow
+-- Group 3: ADTs, Closures & Suspensions (7)
+instrProps (InstCon _ _ _)                = MkInstrProps pureEff    IMemAlloc IOwnNone       False False llvmWrite
+instrProps (InstField _ _ _)              = pureRow
+instrProps InstTag                        = pureRow
+instrProps (InstLambda _ _)               = MkInstrProps pureEff    IMemAlloc IOwnNone       False False llvmPure
+instrProps InstApply                      = callRow
+instrProps (InstMemoDelay _ _)            = MkInstrProps pureEff    IMemAlloc IOwnSuspension False False llvmWrite
+instrProps (InstMemoForce _)              = MkInstrProps allEffects IMemFull  IOwnSuspension True  True  llvmUnknown
+-- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (12)
+instrProps (InstArrayBuild _ _)           = MkInstrProps effCrash   IMemBarrier IOwnNone True  True llvmWrite
+instrProps InstArrayIndex                 = MkInstrProps effCrash   IMemPure    IOwnNone False True llvmPure
+instrProps (InstArrayView _)              = pureRow
+instrProps (InstRange _ _)                = barrierRow True llvmPure
+instrProps (InstReduce _ _ _)             = barrierRow True llvmPure
+instrProps (InstSync _)                   = barrierRow True llvmSync
+instrProps (InstAlloc kind)               = allocProps kind
+instrProps InstLoad                       = MkInstrProps pureEff IMemRead IOwnNone False True llvmPure
+instrProps InstStore                      = writeRow IOwnRetainSlot True
+instrProps (InstExchange _ _)             = MkInstrProps pureEff IMemWrite IOwnNone True True llvmSync
+instrProps (InstArrayUpdate _)            = writeRow IOwnNone True
+instrProps (InstShuffle _)                = barrierRow False llvmPure
+-- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
+instrProps InstDup                        = writeRow IOwnBorrowRC False
+-- Release changes ownership even when no value is returned.
+instrProps (InstDrop _)                   = MkInstrProps allEffects IMemWrite IOwnBorrowRC True  True  llvmWrite
+instrProps InstIsUnique                   = MkInstrProps pureEff    IMemRead  IOwnBorrowRC False False llvmPure
+instrProps (InstReset _)                  = writeRow IOwnReuse True
+instrProps (InstReuse _ _ _)              = writeRow IOwnReuse True
+instrProps (InstHole hk)                  = holeProps hk
+instrProps (InstFrameOp _ _)              = writeRow IOwnFrame True
+-- Group 6: Builtin or Rust call (1)
+instrProps (InstExtCall (BuiltinCall bs)) = extBuiltinProps (builtinExtSym bs)
+instrProps (InstExtCall (RustCall _))     = callRow
+
+public export localEffects : Instruction -> Effects
+localEffects ins = (instrProps ins).effects
+
+public export instrMemory : Instruction -> InstrMemory
+instrMemory ins = (instrProps ins).memory
+
+public export instrOwnership : Instruction -> InstrOwnership
+instrOwnership ins = (instrProps ins).ownership
+
+public export instrInvalidatesHeapReads : Instruction -> Bool
+instrInvalidatesHeapReads ins = (instrProps ins).invalidatesHeapReads
+
+public export instrRetainsInSlot : Instruction -> Bool
+instrRetainsInSlot ins = case (instrProps ins).ownership of
+  IOwnRetainSlot => True
+  _              => False
+
+public export instrMustKeep : Instruction -> Bool
+instrMustKeep ins = (instrProps ins).mustKeep
+
+public export instrDroppable : Instruction -> Bool
+instrDroppable ins = not (instrProps ins).mustKeep
+
+public export instrLlvmAttrs : Instruction -> LlvmInstrAttrs
+instrLlvmAttrs ins = (instrProps ins).llvm
+
+public export instrNoFree : Instruction -> Bool
+instrNoFree ins = (instrProps ins).llvm.noFree
+
+public export instrNoSync : Instruction -> Bool
+instrNoSync ins = (instrProps ins).llvm.noSync
+
+public export instrMustProgress : Instruction -> Bool
+instrMustProgress ins = (instrProps ins).llvm.mustProgress

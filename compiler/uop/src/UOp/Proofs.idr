@@ -248,13 +248,6 @@ castFacts (CTFPToUI {flt = AFF32})  = (Refl, Refl)
 castFacts (CTFPToUI {flt = AFF64})  = (Refl, Refl)
 castFacts (CTBitcast bc) = go bc
   where
-    goBitcastUIntFin : (w : Width) -> (b : Bits64) -> (0 _ : finBoundWidth b = w) ->
-                       CastFacts CastBitcast (TInt w Unsigned) (TFin b)
-    goBitcastUIntFin W8  b hw = rewrite hw in (Refl, Refl)
-    goBitcastUIntFin W16 b hw = rewrite hw in (Refl, Refl)
-    goBitcastUIntFin W32 b hw = rewrite hw in (Refl, Refl)
-    goBitcastUIntFin W64 b hw = rewrite hw in (Refl, Refl)
-
     go : {0 x, y : Ty} -> (c : CanBitcast x y) -> CastFacts CastBitcast x y
     go (BitcastIntSign {w}) = rewrite decEqRefl decEqWidth w in (Refl, Refl)
     go BitcastI64F64        = (Refl, Refl)
@@ -272,8 +265,12 @@ castFacts (CTBitcast bc) = go bc
     go BitcastI8Packed4     = (Refl, Refl)
     go BitcastPacked4I8     = (Refl, Refl)
     go BitcastCharU32       = (Refl, Refl)
-    go (BitcastFinUInt {b}) = rewrite decEqRefl decEqWidth (finBoundWidth b) in (Refl, Refl)
-    go (BitcastUIntFin {b}) = goBitcastUIntFin (finBoundWidth b) b Refl
+    go (BitcastFinUInt {b} {valid}) =
+      rewrite decEqRefl decEqWidth (finBoundWidth b) in
+      rewrite boolTrueRestore (isValidFinBound b) valid in (Refl, Refl)
+castFacts (CTUIntFin {b} {valid}) =
+  rewrite decEqRefl decEqWidth (finBoundWidth b) in
+  rewrite boolTrueRestore (isValidFinBound b) valid in (Refl, Refl)
 castFacts CTNumWiden = (Refl, Refl)
 castFacts CTFinWiden = (Refl, Refl)
 castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFF16} {ok}) =
@@ -419,99 +416,115 @@ decideVecZipSound _ _ n {el} sc =
   rewrite decEqRefl decEq n in
   rewrite decEqRefl decEqTy el in Refl
 
+||| Joint ALU typing soundness and result classification in one exhaustive pass:
+||| every well-typed `OpAlu` satisfies `aluTypesOk` and produces either a
+||| primitive scalar (`IsPrimScalar`) or a 1-level vector of primitive scalars —
+||| NEVER a linear capability (`TReuseTok`, `THolePtr`), heap object (`TSum`,
+||| `TLArray`), or nested `TVec`.
+public export
+record AluFacts (op : AluOp) (args : List Ty) (res : Ty) where
+  constructor MkAluFacts
+  0 ok  : aluTypesOk op args res = True
+  0 cls : Either (IsPrimScalar res) (n : Nat ** el : Ty ** (IsPrimScalar el, res = TVec n el))
+
+public export
+0 aluFacts : {0 op : AluOp} -> {0 args : List Ty} -> {0 res : Ty} ->
+             AluTyping op args res -> AluFacts op args res
+aluFacts (ATUnary (AUTNeg {w} {s}))      = MkAluFacts (decideUnaryIntSound   AluNeg    AUTNeg    w s) (Left PSInt)
+aluFacts (ATUnary (AUTBitNot {w} {s}))   = MkAluFacts (decideUnaryIntSound   AluBitNot AUTBitNot w s) (Left PSInt)
+aluFacts (ATUnary AUTNot)                = MkAluFacts Refl (Left PSBool)
+aluFacts (ATUnary (AUTFNeg {flt}))       = MkAluFacts (decideUnaryFloatSound AluFNeg   AUTFNeg   flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTSqrt {flt}))       = MkAluFacts (decideUnaryFloatSound AluSqrt   AUTSqrt   flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTSin {flt}))        = MkAluFacts (decideUnaryFloatSound AluSin    AUTSin    flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTCos {flt}))        = MkAluFacts (decideUnaryFloatSound AluCos    AUTCos    flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTTan {flt}))        = MkAluFacts (decideUnaryFloatSound AluTan    AUTTan    flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTASin {flt}))       = MkAluFacts (decideUnaryFloatSound AluASin   AUTASin   flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTACos {flt}))       = MkAluFacts (decideUnaryFloatSound AluACos   AUTACos   flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTATan {flt}))       = MkAluFacts (decideUnaryFloatSound AluATan   AUTATan   flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTExp {flt}))        = MkAluFacts (decideUnaryFloatSound AluExp    AUTExp    flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTLog {flt}))        = MkAluFacts (decideUnaryFloatSound AluLog    AUTLog    flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTFloor {flt}))      = MkAluFacts (decideUnaryFloatSound AluFloor  AUTFloor  flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTCeil {flt}))       = MkAluFacts (decideUnaryFloatSound AluCeil   AUTCeil   flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTRecip {flt}))      = MkAluFacts (decideUnaryFloatSound AluRecip  AUTRecip  flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTPopcnt {w} {s}))   = MkAluFacts (decideUnaryIntSound   AluPopcnt AUTPopcnt w s) (Left PSInt)
+aluFacts (ATUnary (AUTClz {w} {s}))      = MkAluFacts (decideUnaryIntSound   AluClz    AUTClz    w s) (Left PSInt)
+aluFacts (ATUnary (AUTCtz {w} {s}))      = MkAluFacts (decideUnaryIntSound   AluCtz    AUTCtz    w s) (Left PSInt)
+aluFacts (ATUnary (AUTBswap {w} {s}))    = MkAluFacts (decideUnaryIntSound   AluBswap  AUTBswap  w s) (Left PSInt)
+aluFacts (ATUnary (AUTExp2 {flt}))       = MkAluFacts (decideUnaryFloatSound AluExp2   AUTExp2   flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTLog2 {flt}))       = MkAluFacts (decideUnaryFloatSound AluLog2   AUTLog2   flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTRsqrt {flt}))      = MkAluFacts (decideUnaryFloatSound AluRsqrt  AUTRsqrt  flt) (Left (PSFloat flt))
+aluFacts (ATUnary (AUTSplat {n} {el} {pos} {sc})) =
+  MkAluFacts (rewrite boolTrueRestore (n > 0) pos in rewrite decidePrimScalarJust sc in rewrite decEqRefl decEqTy el in Refl)
+             (Right (n ** el ** (sc, Refl)))
+aluFacts (ATBin (ABTAdd {w} {s}))        = MkAluFacts (decideBinIntSound       AluAdd    ABTAdd    w s) (Left PSInt)
+aluFacts (ATBin (ABTSub {w} {s}))        = MkAluFacts (decideBinIntSound       AluSub    ABTSub    w s) (Left PSInt)
+aluFacts (ATBin (ABTMul {w} {s}))        = MkAluFacts (decideBinIntSound       AluMul    ABTMul    w s) (Left PSInt)
+aluFacts (ATBin (ABTAnd {w} {s}))        = MkAluFacts (decideBinIntSound       AluAnd    ABTAnd    w s) (Left PSInt)
+aluFacts (ATBin (ABTOr {w} {s}))         = MkAluFacts (decideBinIntSound       AluOr     ABTOr     w s) (Left PSInt)
+aluFacts (ATBin (ABTXor {w} {s}))        = MkAluFacts (decideBinIntSound       AluXor    ABTXor    w s) (Left PSInt)
+aluFacts (ATBin (ABTShlS {w}))           = MkAluFacts (decideBinSignedIntSound AluShlS   Signed   ABTShlS w) (Left PSInt)
+aluFacts (ATBin (ABTShlU {w}))           = MkAluFacts (decideBinSignedIntSound AluShlU   Unsigned ABTShlU w) (Left PSInt)
+aluFacts (ATBin (ABTShrS {w}))           = MkAluFacts (decideBinSignedIntSound AluShrS   Signed   ABTShrS w) (Left PSInt)
+aluFacts (ATBin (ABTShrU {w}))           = MkAluFacts (decideBinSignedIntSound AluShrU   Unsigned ABTShrU w) (Left PSInt)
+aluFacts (ATBin (ABTMin {w} {s}))        = MkAluFacts (decideBinIntSound       AluMin    ABTMin    w s) (Left PSInt)
+aluFacts (ATBin (ABTMinFloat {flt = AFF16}))  = MkAluFacts Refl (Left (PSFloat AFF16))
+aluFacts (ATBin (ABTMinFloat {flt = AFBF16})) = MkAluFacts Refl (Left (PSFloat AFBF16))
+aluFacts (ATBin (ABTMinFloat {flt = AFF32}))  = MkAluFacts Refl (Left (PSFloat AFF32))
+aluFacts (ATBin (ABTMinFloat {flt = AFF64}))  = MkAluFacts Refl (Left (PSFloat AFF64))
+aluFacts (ATBin (ABTMax {w} {s}))        = MkAluFacts (decideBinIntSound       AluMax    ABTMax    w s) (Left PSInt)
+aluFacts (ATBin (ABTMaxFloat {flt = AFF16}))  = MkAluFacts Refl (Left (PSFloat AFF16))
+aluFacts (ATBin (ABTMaxFloat {flt = AFBF16})) = MkAluFacts Refl (Left (PSFloat AFBF16))
+aluFacts (ATBin (ABTMaxFloat {flt = AFF32}))  = MkAluFacts Refl (Left (PSFloat AFF32))
+aluFacts (ATBin (ABTMaxFloat {flt = AFF64}))  = MkAluFacts Refl (Left (PSFloat AFF64))
+aluFacts (ATBin (ABTRotl {w} {s}))       = MkAluFacts (decideBinIntSound       AluRotl   ABTRotl   w s) (Left PSInt)
+aluFacts (ATBin (ABTMulHi {w} {s}))      = MkAluFacts (decideBinIntSound       AluMulHi  ABTMulHi  w s) (Left PSInt)
+aluFacts (ATBin (ABTFAdd {flt}))         = MkAluFacts (decideBinFloatSound     AluFAdd   ABTFAdd   flt) (Left (PSFloat flt))
+aluFacts (ATBin (ABTFSub {flt}))         = MkAluFacts (decideBinFloatSound     AluFSub   ABTFSub   flt) (Left (PSFloat flt))
+aluFacts (ATBin (ABTFMul {flt}))         = MkAluFacts (decideBinFloatSound     AluFMul   ABTFMul   flt) (Left (PSFloat flt))
+aluFacts (ATBin (ABTFDiv {flt}))         = MkAluFacts (decideBinFloatSound     AluFDiv   ABTFDiv   flt) (Left (PSFloat flt))
+aluFacts (ATBin (ABTFPow {flt}))         = MkAluFacts (decideBinFloatSound     AluFPow   ABTFPow   flt) (Left (PSFloat flt))
+aluFacts (ATBin (ABTEqInt {w} {s}))      = MkAluFacts (decideIntCmpSound       AluEq     ABTEqInt  w s) (Left PSBool)
+aluFacts (ATBin ABTEqBool)               = MkAluFacts Refl (Left PSBool)
+aluFacts (ATBin ABTEqChar)               = MkAluFacts Refl (Left PSBool)
+aluFacts (ATBin (ABTEqFin {b}))          = MkAluFacts (rewrite decEqRefl decEq b in Refl) (Left PSBool)
+aluFacts (ATBin (ABTNeInt {w} {s}))      = MkAluFacts (decideIntCmpSound       AluNe     ABTNeInt  w s) (Left PSBool)
+aluFacts (ATBin ABTNeBool)               = MkAluFacts Refl (Left PSBool)
+aluFacts (ATBin ABTNeChar)               = MkAluFacts Refl (Left PSBool)
+aluFacts (ATBin (ABTNeFin {b}))          = MkAluFacts (rewrite decEqRefl decEq b in Refl) (Left PSBool)
+aluFacts (ATBin (ABTSLt {w}))            = MkAluFacts (decideSignedIntCmpSound AluSLt    Signed   ABTSLt w) (Left PSBool)
+aluFacts (ATBin (ABTSLe {w}))            = MkAluFacts (decideSignedIntCmpSound AluSLe    Signed   ABTSLe w) (Left PSBool)
+aluFacts (ATBin (ABTULt {w}))            = MkAluFacts (decideSignedIntCmpSound AluULt    Unsigned ABTULt w) (Left PSBool)
+aluFacts (ATBin (ABTULe {w}))            = MkAluFacts (decideSignedIntCmpSound AluULe    Unsigned ABTULe w) (Left PSBool)
+aluFacts (ATBin (ABTFEq {flt}))          = MkAluFacts (decideFloatCmpSound     AluFEq    ABTFEq    flt) (Left PSBool)
+aluFacts (ATBin (ABTFNe {flt}))          = MkAluFacts (decideFloatCmpSound     AluFNe    ABTFNe    flt) (Left PSBool)
+aluFacts (ATBin (ABTFLt {flt}))          = MkAluFacts (decideFloatCmpSound     AluFLt    ABTFLt    flt) (Left PSBool)
+aluFacts (ATBin (ABTFLe {flt}))          = MkAluFacts (decideFloatCmpSound     AluFLe    ABTFLe    flt) (Left PSBool)
+aluFacts (ATBin (ABTLut4 {wIdx} {wTbl} {wDst} {okIdx} {okDst})) =
+  MkAluFacts (rewrite boolTrueRestore (widthBits wIdx <= widthBits wTbl) okIdx in
+              rewrite boolTrueRestore (widthBits wDst <= widthBits wTbl) okDst in Refl) (Left PSInt)
+aluFacts (ATBin (ABTExtract {el} {sc})) =
+  MkAluFacts (rewrite decidePrimScalarJust sc in rewrite decEqRefl decEqTy el in Refl) (Left sc)
+aluFacts (ATBin (ABTZipLo {n} {el} {sc})) = MkAluFacts (decideVecZipSound AluZipLo ABTZipLo n sc) (Right (n ** el ** (sc, Refl)))
+aluFacts (ATBin (ABTZipHi {n} {el} {sc})) = MkAluFacts (decideVecZipSound AluZipHi ABTZipHi n sc) (Right (n ** el ** (sc, Refl)))
+aluFacts (ATDiv (ADTUDiv {w}))      = MkAluFacts (decideDivIntSound AluUDiv      Unsigned ADTUDiv      w) (Left PSInt)
+aluFacts (ATDiv (ADTURem {w}))      = MkAluFacts (decideDivIntSound AluURem      Unsigned ADTURem      w) (Left PSInt)
+aluFacts (ATDiv (ADTEuclidDiv {w})) = MkAluFacts (decideDivIntSound AluEuclidDiv Signed   ADTEuclidDiv w) (Left PSInt)
+aluFacts (ATDiv (ADTEuclidMod {w})) = MkAluFacts (decideDivIntSound AluEuclidMod Signed   ADTEuclidMod w) (Left PSInt)
+aluFacts (ATTernary (ATTFma {t} {flt})) =
+  MkAluFacts (rewrite decideArithFloatJust flt in rewrite decEqRefl decEqTy t in Refl) (Left (PSFloat flt))
+aluFacts (ATTernary (ATTLop3 {w} {s})) =
+  MkAluFacts (rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness s in Refl) (Left PSInt)
+aluFacts (ATTernary (ATTPrmt {s})) =
+  MkAluFacts (rewrite decEqRefl decEqSignedness s in Refl) (Left PSInt)
+aluFacts (ATTernary (ATTInsert {n} {el} {sc})) =
+  MkAluFacts (rewrite decidePrimScalarJust sc in rewrite decEqRefl decEq n in rewrite decEqRefl decEqTy el in Refl)
+             (Right (n ** el ** (sc, Refl)))
+
 ||| Soundness of `AluTyping` with respect to `aluTypesOk`.
 public export
 0 aluTypingSound : {0 op : AluOp} -> {0 args : List Ty} -> {0 res : Ty} ->
                    AluTyping op args res -> aluTypesOk op args res = True
-aluTypingSound (ATUnary (AUTNeg {w} {s}))      = decideUnaryIntSound   AluNeg    AUTNeg    w s
-aluTypingSound (ATUnary (AUTBitNot {w} {s}))   = decideUnaryIntSound   AluBitNot AUTBitNot w s
-aluTypingSound (ATUnary AUTNot)                = Refl
-aluTypingSound (ATUnary (AUTFNeg {flt}))       = decideUnaryFloatSound AluFNeg   AUTFNeg   flt
-aluTypingSound (ATUnary (AUTSqrt {flt}))       = decideUnaryFloatSound AluSqrt   AUTSqrt   flt
-aluTypingSound (ATUnary (AUTSin {flt}))        = decideUnaryFloatSound AluSin    AUTSin    flt
-aluTypingSound (ATUnary (AUTCos {flt}))        = decideUnaryFloatSound AluCos    AUTCos    flt
-aluTypingSound (ATUnary (AUTTan {flt}))        = decideUnaryFloatSound AluTan    AUTTan    flt
-aluTypingSound (ATUnary (AUTASin {flt}))       = decideUnaryFloatSound AluASin   AUTASin   flt
-aluTypingSound (ATUnary (AUTACos {flt}))       = decideUnaryFloatSound AluACos   AUTACos   flt
-aluTypingSound (ATUnary (AUTATan {flt}))       = decideUnaryFloatSound AluATan   AUTATan   flt
-aluTypingSound (ATUnary (AUTExp {flt}))        = decideUnaryFloatSound AluExp    AUTExp    flt
-aluTypingSound (ATUnary (AUTLog {flt}))        = decideUnaryFloatSound AluLog    AUTLog    flt
-aluTypingSound (ATUnary (AUTFloor {flt}))      = decideUnaryFloatSound AluFloor  AUTFloor  flt
-aluTypingSound (ATUnary (AUTCeil {flt}))       = decideUnaryFloatSound AluCeil   AUTCeil   flt
-aluTypingSound (ATUnary (AUTRecip {flt}))      = decideUnaryFloatSound AluRecip  AUTRecip  flt
-aluTypingSound (ATUnary (AUTPopcnt {w} {s}))   = decideUnaryIntSound   AluPopcnt AUTPopcnt w s
-aluTypingSound (ATUnary (AUTClz {w} {s}))      = decideUnaryIntSound   AluClz    AUTClz    w s
-aluTypingSound (ATUnary (AUTCtz {w} {s}))      = decideUnaryIntSound   AluCtz    AUTCtz    w s
-aluTypingSound (ATUnary (AUTBswap {w} {s}))    = decideUnaryIntSound   AluBswap  AUTBswap  w s
-aluTypingSound (ATUnary (AUTExp2 {flt}))       = decideUnaryFloatSound AluExp2   AUTExp2   flt
-aluTypingSound (ATUnary (AUTLog2 {flt}))       = decideUnaryFloatSound AluLog2   AUTLog2   flt
-aluTypingSound (ATUnary (AUTRsqrt {flt}))      = decideUnaryFloatSound AluRsqrt  AUTRsqrt  flt
-aluTypingSound (ATUnary (AUTSplat {n} {el} {pos} {sc})) =
-  rewrite boolTrueRestore (n > 0) pos in
-  rewrite decidePrimScalarJust sc in
-  rewrite decEqRefl decEqTy el in Refl
-aluTypingSound (ATBin (ABTAdd {w} {s}))        = decideBinIntSound       AluAdd    ABTAdd    w s
-aluTypingSound (ATBin (ABTSub {w} {s}))        = decideBinIntSound       AluSub    ABTSub    w s
-aluTypingSound (ATBin (ABTMul {w} {s}))        = decideBinIntSound       AluMul    ABTMul    w s
-aluTypingSound (ATBin (ABTAnd {w} {s}))        = decideBinIntSound       AluAnd    ABTAnd    w s
-aluTypingSound (ATBin (ABTOr {w} {s}))         = decideBinIntSound       AluOr     ABTOr     w s
-aluTypingSound (ATBin (ABTXor {w} {s}))        = decideBinIntSound       AluXor    ABTXor    w s
-aluTypingSound (ATBin (ABTShlS {w}))           = decideBinSignedIntSound AluShlS   Signed   ABTShlS w
-aluTypingSound (ATBin (ABTShlU {w}))           = decideBinSignedIntSound AluShlU   Unsigned ABTShlU w
-aluTypingSound (ATBin (ABTShrS {w}))           = decideBinSignedIntSound AluShrS   Signed   ABTShrS w
-aluTypingSound (ATBin (ABTShrU {w}))           = decideBinSignedIntSound AluShrU   Unsigned ABTShrU w
-aluTypingSound (ATBin (ABTMin {w} {s}))        = decideBinIntSound       AluMin    ABTMin    w s
-aluTypingSound (ATBin (ABTMinFloat {flt = AFF16}))  = Refl
-aluTypingSound (ATBin (ABTMinFloat {flt = AFBF16})) = Refl
-aluTypingSound (ATBin (ABTMinFloat {flt = AFF32}))  = Refl
-aluTypingSound (ATBin (ABTMinFloat {flt = AFF64}))  = Refl
-aluTypingSound (ATBin (ABTMax {w} {s}))        = decideBinIntSound       AluMax    ABTMax    w s
-aluTypingSound (ATBin (ABTMaxFloat {flt = AFF16}))  = Refl
-aluTypingSound (ATBin (ABTMaxFloat {flt = AFBF16})) = Refl
-aluTypingSound (ATBin (ABTMaxFloat {flt = AFF32}))  = Refl
-aluTypingSound (ATBin (ABTMaxFloat {flt = AFF64}))  = Refl
-aluTypingSound (ATBin (ABTRotl {w} {s}))       = decideBinIntSound       AluRotl   ABTRotl   w s
-aluTypingSound (ATBin (ABTMulHi {w} {s}))      = decideBinIntSound       AluMulHi  ABTMulHi  w s
-aluTypingSound (ATBin (ABTFAdd {flt}))         = decideBinFloatSound     AluFAdd   ABTFAdd   flt
-aluTypingSound (ATBin (ABTFSub {flt}))         = decideBinFloatSound     AluFSub   ABTFSub   flt
-aluTypingSound (ATBin (ABTFMul {flt}))         = decideBinFloatSound     AluFMul   ABTFMul   flt
-aluTypingSound (ATBin (ABTFDiv {flt}))         = decideBinFloatSound     AluFDiv   ABTFDiv   flt
-aluTypingSound (ATBin (ABTFPow {flt}))         = decideBinFloatSound     AluFPow   ABTFPow   flt
-aluTypingSound (ATBin (ABTEqInt {w} {s}))      = decideIntCmpSound       AluEq     ABTEqInt  w s
-aluTypingSound (ATBin ABTEqBool)               = Refl
-aluTypingSound (ATBin ABTEqChar)               = Refl
-aluTypingSound (ATBin (ABTEqFin {b}))          = rewrite decEqRefl decEq b in Refl
-aluTypingSound (ATBin (ABTNeInt {w} {s}))      = decideIntCmpSound       AluNe     ABTNeInt  w s
-aluTypingSound (ATBin ABTNeBool)               = Refl
-aluTypingSound (ATBin ABTNeChar)               = Refl
-aluTypingSound (ATBin (ABTNeFin {b}))          = rewrite decEqRefl decEq b in Refl
-aluTypingSound (ATBin (ABTSLt {w}))            = decideSignedIntCmpSound AluSLt    Signed   ABTSLt w
-aluTypingSound (ATBin (ABTSLe {w}))            = decideSignedIntCmpSound AluSLe    Signed   ABTSLe w
-aluTypingSound (ATBin (ABTULt {w}))            = decideSignedIntCmpSound AluULt    Unsigned ABTULt w
-aluTypingSound (ATBin (ABTULe {w}))            = decideSignedIntCmpSound AluULe    Unsigned ABTULe w
-aluTypingSound (ATBin (ABTFEq {flt}))          = decideFloatCmpSound     AluFEq    ABTFEq    flt
-aluTypingSound (ATBin (ABTFNe {flt}))          = decideFloatCmpSound     AluFNe    ABTFNe    flt
-aluTypingSound (ATBin (ABTFLt {flt}))          = decideFloatCmpSound     AluFLt    ABTFLt    flt
-aluTypingSound (ATBin (ABTFLe {flt}))          = decideFloatCmpSound     AluFLe    ABTFLe    flt
-aluTypingSound (ATBin (ABTLut4 {wIdx} {wTbl} {wDst} {okIdx} {okDst})) =
-  rewrite boolTrueRestore (widthBits wIdx <= widthBits wTbl) okIdx in
-  rewrite boolTrueRestore (widthBits wDst <= widthBits wTbl) okDst in Refl
-aluTypingSound (ATBin (ABTExtract {el} {sc})) =
-  rewrite decidePrimScalarJust sc in rewrite decEqRefl decEqTy el in Refl
-aluTypingSound (ATBin (ABTZipLo {n} {sc})) = decideVecZipSound AluZipLo ABTZipLo n sc
-aluTypingSound (ATBin (ABTZipHi {n} {sc})) = decideVecZipSound AluZipHi ABTZipHi n sc
-aluTypingSound (ATDiv (ADTUDiv {w}))      = decideDivIntSound AluUDiv      Unsigned ADTUDiv      w
-aluTypingSound (ATDiv (ADTURem {w}))      = decideDivIntSound AluURem      Unsigned ADTURem      w
-aluTypingSound (ATDiv (ADTEuclidDiv {w})) = decideDivIntSound AluEuclidDiv Signed   ADTEuclidDiv w
-aluTypingSound (ATDiv (ADTEuclidMod {w})) = decideDivIntSound AluEuclidMod Signed   ADTEuclidMod w
-aluTypingSound (ATTernary (ATTFma {t} {flt})) =
-  rewrite decideArithFloatJust flt in rewrite decEqRefl decEqTy t in Refl
-aluTypingSound (ATTernary (ATTLop3 {w} {s})) =
-  rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness s in Refl
-aluTypingSound (ATTernary (ATTPrmt {s})) =
-  rewrite decEqRefl decEqSignedness s in Refl
-aluTypingSound (ATTernary (ATTInsert {n} {el} {sc})) =
-  rewrite decidePrimScalarJust sc in rewrite decEqRefl decEq n in rewrite decEqRefl decEqTy el in Refl
+aluTypingSound at = (aluFacts at).ok
 
 ||| Completeness of `aluTypesOk`: every ALU op accepted by the verifier yields
 ||| a canonical `AluTyping` derivation.
@@ -522,103 +535,12 @@ aluTypesOkComplete op args res prf with (decideAluTyping op args res)
   _ | Just at = at
   _ | Nothing = absurd prf
 
-||| Universal ALU result classification: every well-typed `OpAlu` produces
-||| either a primitive numeric/bool scalar (`IsPrimScalar`) or a 1-level vector
-||| of primitive scalars — NEVER a linear capability (`TReuseTok`, `THolePtr`),
-||| heap object (`TSum`, `TLArray`), or nested `TVec`.
+||| Universal ALU result classification projected from `aluFacts`.
 public export
 0 aluResultIsPrimOrVec : {0 op : AluOp} -> {0 args : List Ty} -> {0 res : Ty} ->
                          AluTyping op args res ->
                          Either (IsPrimScalar res) (n : Nat ** el : Ty ** (IsPrimScalar el, res = TVec n el))
-aluResultIsPrimOrVec (ATUnary u)   = unaryRes u
-  where
-    unaryRes : {0 o : AluOp} -> {0 a, r : Ty} -> AluUnaryTyping o a r ->
-               Either (IsPrimScalar r) (n : Nat ** el : Ty ** (IsPrimScalar el, r = TVec n el))
-    unaryRes AUTNeg              = Left PSInt
-    unaryRes AUTBitNot           = Left PSInt
-    unaryRes AUTNot              = Left PSBool
-    unaryRes (AUTFNeg {flt})     = Left (PSFloat flt)
-    unaryRes (AUTSqrt {flt})     = Left (PSFloat flt)
-    unaryRes (AUTSin {flt})      = Left (PSFloat flt)
-    unaryRes (AUTCos {flt})      = Left (PSFloat flt)
-    unaryRes (AUTTan {flt})      = Left (PSFloat flt)
-    unaryRes (AUTASin {flt})     = Left (PSFloat flt)
-    unaryRes (AUTACos {flt})     = Left (PSFloat flt)
-    unaryRes (AUTATan {flt})     = Left (PSFloat flt)
-    unaryRes (AUTExp {flt})      = Left (PSFloat flt)
-    unaryRes (AUTLog {flt})      = Left (PSFloat flt)
-    unaryRes (AUTFloor {flt})    = Left (PSFloat flt)
-    unaryRes (AUTCeil {flt})     = Left (PSFloat flt)
-    unaryRes (AUTRecip {flt})    = Left (PSFloat flt)
-    unaryRes AUTPopcnt           = Left PSInt
-    unaryRes AUTClz              = Left PSInt
-    unaryRes AUTCtz              = Left PSInt
-    unaryRes AUTBswap            = Left PSInt
-    unaryRes (AUTExp2 {flt})     = Left (PSFloat flt)
-    unaryRes (AUTLog2 {flt})     = Left (PSFloat flt)
-    unaryRes (AUTRsqrt {flt})    = Left (PSFloat flt)
-    unaryRes (AUTSplat {n} {el} {sc}) = Right (n ** el ** (sc, Refl))
-aluResultIsPrimOrVec (ATBin b)     = binRes b
-  where
-    binRes : {0 o : AluOp} -> {0 a, c, r : Ty} -> AluBinTyping o a c r ->
-             Either (IsPrimScalar r) (n : Nat ** el : Ty ** (IsPrimScalar el, r = TVec n el))
-    binRes ABTAdd                  = Left PSInt
-    binRes ABTSub                  = Left PSInt
-    binRes ABTMul                  = Left PSInt
-    binRes ABTAnd                  = Left PSInt
-    binRes ABTOr                   = Left PSInt
-    binRes ABTXor                  = Left PSInt
-    binRes ABTShlS                 = Left PSInt
-    binRes ABTShlU                 = Left PSInt
-    binRes ABTShrS                 = Left PSInt
-    binRes ABTShrU                 = Left PSInt
-    binRes ABTMin                  = Left PSInt
-    binRes (ABTMinFloat {flt})     = Left (PSFloat flt)
-    binRes ABTMax                  = Left PSInt
-    binRes (ABTMaxFloat {flt})     = Left (PSFloat flt)
-    binRes ABTRotl                 = Left PSInt
-    binRes ABTMulHi                = Left PSInt
-    binRes (ABTFAdd {flt})         = Left (PSFloat flt)
-    binRes (ABTFSub {flt})         = Left (PSFloat flt)
-    binRes (ABTFMul {flt})         = Left (PSFloat flt)
-    binRes (ABTFDiv {flt})         = Left (PSFloat flt)
-    binRes (ABTFPow {flt})         = Left (PSFloat flt)
-    binRes ABTEqInt                = Left PSBool
-    binRes ABTEqBool               = Left PSBool
-    binRes ABTEqChar               = Left PSBool
-    binRes ABTEqFin                = Left PSBool
-    binRes ABTNeInt                = Left PSBool
-    binRes ABTNeBool               = Left PSBool
-    binRes ABTNeChar               = Left PSBool
-    binRes ABTNeFin                = Left PSBool
-    binRes ABTSLt                  = Left PSBool
-    binRes ABTSLe                  = Left PSBool
-    binRes ABTULt                  = Left PSBool
-    binRes ABTULe                  = Left PSBool
-    binRes ABTFEq                  = Left PSBool
-    binRes ABTFNe                  = Left PSBool
-    binRes ABTFLt                  = Left PSBool
-    binRes ABTFLe                  = Left PSBool
-    binRes ABTLut4                 = Left PSInt
-    binRes (ABTExtract {sc})       = Left sc
-    binRes (ABTZipLo {n} {el} {sc}) = Right (n ** el ** (sc, Refl))
-    binRes (ABTZipHi {n} {el} {sc}) = Right (n ** el ** (sc, Refl))
-aluResultIsPrimOrVec (ATDiv d)     = divRes d
-  where
-    divRes : {0 o : AluOp} -> {0 a : Ty} -> AluDivTyping o a ->
-             Either (IsPrimScalar a) (n : Nat ** el : Ty ** (IsPrimScalar el, a = TVec n el))
-    divRes ADTUDiv      = Left PSInt
-    divRes ADTURem      = Left PSInt
-    divRes ADTEuclidDiv = Left PSInt
-    divRes ADTEuclidMod = Left PSInt
-aluResultIsPrimOrVec (ATTernary t) = ternRes t
-  where
-    ternRes : {0 o : AluOp} -> {0 a, b, c, r : Ty} -> AluTernaryTyping o a b c r ->
-              Either (IsPrimScalar r) (n : Nat ** el : Ty ** (IsPrimScalar el, r = TVec n el))
-    ternRes (ATTFma {flt})            = Left (PSFloat flt)
-    ternRes ATTLop3                   = Left PSInt
-    ternRes ATTPrmt                   = Left PSInt
-    ternRes (ATTInsert {n} {el} {sc}) = Right (n ** el ** (sc, Refl))
+aluResultIsPrimOrVec at = (aluFacts at).cls
 
 0 primScalarNotReuseTok : IsPrimScalar TReuseTok -> Void
 primScalarNotReuseTok (PSFloat f) = case f of {}
@@ -739,6 +661,7 @@ shiftFactsNeverContainsHere fs el = go fs el Refl
     weakenNotHere (FGuardTag _ _)   Refl impossible
     weakenNotHere (FTag _ _)        Refl impossible
     weakenNotHere (FHoleFilled _)   Refl impossible
+    weakenNotHere (FFinBelow _ _)   Refl impossible
 
     0 go : {0 target : Fact (TInt w s :: ctx)} -> (gs : FactCtx ctx) ->
            Elem target (shiftFacts {u = TInt w s} gs) -> target = FNonZero Here -> Void

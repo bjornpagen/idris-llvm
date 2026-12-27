@@ -88,6 +88,7 @@ constTy (CFin b _)      = TFin b
 public export
 constValid : TypeEnv -> ConstVal -> Bool
 constValid tenv (CAtom sid cid) = lookupCtorFields tenv sid cid == Just []
+constValid _    (CFin b v)      = isValidFinBound b && v < b
 constValid _    _               = True
 
 -- Recipe interning and call reuse must agree even on noncanonical
@@ -294,6 +295,7 @@ data Fact : List Ty -> Type where
   FGuardTag   : Var ctx (TInt W32 Unsigned) -> Var ctx (TInt W32 Unsigned) -> Fact ctx
   FTag        : Var ctx (TSum sid) -> (cid : Nat) -> Fact ctx
   FHoleFilled : (a : Ty) -> Fact ctx
+  FFinBelow   : (b : Bits64) -> Var ctx (TInt (finBoundWidth b) Unsigned) -> Fact ctx
 
 public export
 FactCtx : List Ty -> Type
@@ -310,6 +312,7 @@ weakenFact (FInRange i o n)  = FInRange (There i) (There o) (There n)
 weakenFact (FGuardTag t e)   = FGuardTag (There t) (There e)
 weakenFact (FTag v cid)      = FTag (There v) cid
 weakenFact (FHoleFilled a)   = FHoleFilled a
+weakenFact (FFinBelow b v)   = FFinBelow b (There v)
 
 public export
 shiftFacts : FactCtx ctx -> FactCtx (u :: ctx)
@@ -331,6 +334,7 @@ weakenFactInj {f1 = FInRange _ _ _} {f2 = FInRange _ _ _} Refl = Refl
 weakenFactInj {f1 = FGuardTag _ _}  {f2 = FGuardTag _ _}  Refl = Refl
 weakenFactInj {f1 = FTag _ _}       {f2 = FTag _ _}       Refl = Refl
 weakenFactInj {f1 = FHoleFilled _}  {f2 = FHoleFilled _}  Refl = Refl
+weakenFactInj {f1 = FFinBelow _ _}  {f2 = FFinBelow _ _}  Refl = Refl
 
 0 unshiftFactElemEq : {0 u : Ty} -> {0 ctx : List Ty} -> {0 f : Fact ctx} ->
                       {0 fs : FactCtx ctx} -> {0 target : Fact (u :: ctx)} ->
@@ -386,9 +390,10 @@ DivGuard _ _          _ _    = Void
 
 public export
 0 CastDomain : (cop : CastOp) -> {a : Ty} -> Var ctx a -> (0 tyOk : CastTyping cop a resTy) -> FactCtx ctx -> Type
-CastDomain CastFPToSI v (CTFPToSI {flt}) fctx = Elem (FFinite {flt} v) fctx
-CastDomain CastFPToUI v (CTFPToUI {flt}) fctx = Elem (FFinite {flt} v) fctx
-CastDomain _          _ _                _    = ()
+CastDomain CastFPToSI  v (CTFPToSI {flt}) fctx = Elem (FFinite {flt} v) fctx
+CastDomain CastFPToUI  v (CTFPToUI {flt}) fctx = Elem (FFinite {flt} v) fctx
+CastDomain CastBitcast v (CTUIntFin {b})  fctx = Elem (FFinBelow b v) fctx
+CastDomain _           _ _                _    = ()
 
 ||| Scalar types eligible for warp/SIMD lane shuffle (`SShuffle`).
 public export

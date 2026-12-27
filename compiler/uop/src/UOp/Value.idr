@@ -261,12 +261,13 @@ f64Extremum pickMax a b =
 
 ||| Why a well-typed scalar operation gives no value.
 public export
-data ScalarFault = DivisionByZero | NotFinite | Unmodelled
+data ScalarFault = DivisionByZero | NotFinite | OutOfFinRange | Unmodelled
 
 public export
 Eq ScalarFault where
   DivisionByZero == DivisionByZero = True
   NotFinite      == NotFinite      = True
+  OutOfFinRange  == OutOfFinRange  = True
   Unmodelled     == Unmodelled     = True
   _              == _              = False
 
@@ -274,6 +275,7 @@ public export
 Show ScalarFault where
   show DivisionByZero = "unguarded division by zero"
   show NotFinite      = "nonfinite integer conversion"
+  show OutOfFinRange  = "finite bound violation"
   show Unmodelled     = "no reference semantics"
 
 ||| An exact result is the same on every machine, so the folder may write it
@@ -294,6 +296,7 @@ testWords : (Width -> Integer -> Integer -> Bool) -> Value (TInt w s) -> Value (
 testWords f (VBits w _ a) (VBits _ _ b) = Exact (VBool (f w (rawBits a) (rawBits b)))
 
 -- Only binary64 arithmetic is modelled.
+public export
 onDouble : {t : Ty} -> (Bits64 -> Result r) -> Value t -> Result r
 onDouble f v = case decEqTy t TF64 of
   Yes Refl => let VF64 x = v in f x
@@ -425,30 +428,43 @@ scalarAlu (ATBin ty) [a, b] = alu2 ty a b
 scalarAlu (ATDiv ty) [a, b] = aluDiv ty a b
 scalarAlu (ATTernary ty) [a, b, c] = alu3 ty a b c
 
+public export
 bitcast : {b : Ty} -> CanBitcast a b -> Value a -> Result b
-bitcast BitcastIntSign (VBits w _ x) {b = TInt _ s} = Exact (VBits w s x)
-bitcast BitcastI64F64 (VBits _ _ x) = Exact (VF64 (cast (rawBits x)))
-bitcast BitcastF64I64 (VF64 x) {b = TInt _ s} = Exact (word W64 s (cast x))
-bitcast BitcastI32F32 (VBits _ _ x) = Exact (VF32 (cast (rawBits x)))
-bitcast BitcastF32I32 (VF32 x) {b = TInt _ s} = Exact (word W32 s (cast x))
-bitcast BitcastI16F16 (VBits _ _ x) = Exact (VF16 (cast (rawBits x)))
-bitcast BitcastF16I16 (VF16 x) {b = TInt _ s} = Exact (word W16 s (cast x))
-bitcast BitcastI16BF16 (VBits _ _ x) = Exact (VBF16 (cast (rawBits x)))
-bitcast BitcastBF16I16 (VBF16 x) {b = TInt _ s} = Exact (word W16 s (cast x))
-bitcast BitcastCharU32 (VChar c) = Exact (word W32 Unsigned (cast (ord c)))
-bitcast BitcastFinUInt (VFin bound x) = Exact (word (finBoundWidth bound) Unsigned (cast x))
-bitcast BitcastUIntFin (VBits _ _ x) {b = TFin bound} =
-  if rawBits x < cast bound then Exact (VFin bound (cast (rawBits x))) else Stuck Unmodelled
-bitcast _ _ = Stuck Unmodelled
+bitcast {b = TInt _ s}   BitcastIntSign   (VBits w _ x)  = Exact (VBits w s x)
+bitcast {b = TInt _ s}   BitcastF64I64    (VF64 x)       = Exact (word W64 s (cast x))
+bitcast {b = TInt _ s}   BitcastF32I32    (VF32 x)       = Exact (word W32 s (cast x))
+bitcast {b = TInt _ s}   BitcastF16I16    (VF16 x)       = Exact (word W16 s (cast x))
+bitcast {b = TInt _ s}   BitcastBF16I16   (VBF16 x)      = Exact (word W16 s (cast x))
+bitcast {b = TInt _ _}   BitcastCharU32   (VChar c)      = Exact (word W32 Unsigned (cast (ord c)))
+bitcast {b = TInt _ _}   BitcastFinUInt   (VFin bound x) = Exact (word (finBoundWidth bound) Unsigned (cast x))
+bitcast {b = TInt _ _}   BitcastF8E4M3I8  _              = Stuck Unmodelled
+bitcast {b = TInt _ _}   BitcastF8E5M2I8  _              = Stuck Unmodelled
+bitcast {b = TInt _ _}   BitcastPacked4I8 _              = Stuck Unmodelled
+bitcast {b = TF64}       BitcastI64F64    (VBits _ _ x)  = Exact (VF64 (cast (rawBits x)))
+bitcast {b = TF32}       BitcastI32F32    (VBits _ _ x)  = Exact (VF32 (cast (rawBits x)))
+bitcast {b = TF16}       BitcastI16F16    (VBits _ _ x)  = Exact (VF16 (cast (rawBits x)))
+bitcast {b = TBF16}      BitcastI16BF16   (VBits _ _ x)  = Exact (VBF16 (cast (rawBits x)))
+bitcast {b = TF8E4M3}    BitcastI8F8E4M3  _              = Stuck Unmodelled
+bitcast {b = TF8E5M2}    BitcastI8F8E5M2  _              = Stuck Unmodelled
+bitcast {b = TPacked4 _} BitcastI8Packed4 _              = Stuck Unmodelled
 
+public export
 finite : {w : Width} -> {s : Signedness} -> Bits64 -> Result (TInt w s)
 finite b = case finiteF64ToBits w b of
   Just x  => Exact (word w s x)
   Nothing => Stuck NotFinite
 
 public export
+rawResultBits : Result (TInt w s) -> Either ScalarFault Integer
+rawResultBits (Exact (VBits _ _ x))    = Right (rawBits x)
+rawResultBits (Modelled (VBits _ _ x)) = Right (rawBits x)
+rawResultBits (Stuck f)                = Left f
+
+public export
 scalarCast : {a, b : Ty} -> CastTyping op a b -> Value a -> Result b
 scalarCast (CTBitcast ok) v = bitcast ok v
+scalarCast CTUIntFin (VBits _ _ x) {b = TFin bound} =
+  if rawBits x < cast bound then Exact (VFin bound (cast (rawBits x))) else Stuck OutOfFinRange
 scalarCast CTZExt (VBits w1 _ x) {b = TInt w2 s} = Exact (word w2 s (castZExtBits w1 w2 (rawBits x)))
 scalarCast CTSExt (VBits w1 _ x) {b = TInt w2 s} = Exact (word w2 s (castSExtBits w1 w2 (rawBits x)))
 scalarCast CTTrunc (VBits w1 _ x) {b = TInt w2 s} = Exact (word w2 s (castTruncBits w1 w2 (rawBits x)))
@@ -459,10 +475,17 @@ scalarCast CTNumNarrow (VBig n) {b = TInt w s} = Exact (word w s n)
 scalarCast CTSIToFP (VBits w _ x) = double (doubleToF64Bits (cast (toSignedWord w x)))
 scalarCast CTUIToFP (VBits _ _ x) = double (doubleToF64Bits (cast (rawBits x)))
 scalarCast CTFPToSI v {b = TInt _ _} = onDouble finite v
-scalarCast CTFPToUI v {b = TInt _ _} =
-  onDouble (\x => if (x .&. doubleSignBit) /= 0 && (x .&. doubleMagMask) /= 0
-                    then Stuck NotFinite else finite x) v
+scalarCast CTFPToUI v {b = TInt _ _} = onDouble finite v
 scalarCast _ _ = Stuck Unmodelled
+
+||| Checked narrowing of an unsigned machine word into `TFin bound` backed by
+||| a certified `FinBoundSource bound`; still fails closed with `OutOfFinRange`
+||| if runtime bits violate `bound`.
+public export
+narrowFinChecked : {bound : Bits64} -> FinBoundSource bound ->
+                   Value (TInt (finBoundWidth bound) Unsigned) -> Result (TFin bound)
+narrowFinChecked {bound} _ (VBits _ _ x) =
+  if rawBits x < cast bound then Exact (VFin bound (cast (rawBits x))) else Stuck OutOfFinRange
 
 ||| One step of a reduction.
 public export

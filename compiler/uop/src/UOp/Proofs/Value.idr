@@ -1,0 +1,141 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Erased standalone laws for the R5/R6 scalar finite-bound contract,
+||| `UOp.Value` narrowing/float-conversion semantics, and `UOp.Typed` domain guards.
+module UOp.Proofs.Value
+
+import Data.List.Elem
+import UOp.Bits
+import UOp.Op
+import UOp.Typed
+import UOp.Types
+import UOp.Value
+
+%default total
+
+public export
+0 bitcastRejectsUIntFin : (w : Width) -> (s : Signedness) -> (b : Bits64) ->
+                          CanBitcast (TInt w s) (TFin b) -> Void
+bitcastRejectsUIntFin _ _ _ _ impossible
+
+public export
+0 decideBitcastRejectsUIntFin : (w : Width) -> (s : Signedness) -> (b : Bits64) ->
+                                decideBitcast (TInt w s) (TFin b) = Nothing
+decideBitcastRejectsUIntFin _ _ _ = Refl
+
+public export
+0 finCanonicalBounds :
+  (finTyForBound 0 = TUnit, finTyForBound 1 = TUnit,
+   finTyForBound 2 = TFin 2, finTyForBound 256 = TInt W8 Unsigned,
+   isValidFinBound 0 = False, isValidFinBound 1 = False,
+   isValidFinBound 256 = False, isValidFinBound 65536 = False,
+   isValidFinBound 4294967296 = False, isValidFinBound 2 = True,
+   isValidFinBound 3 = True, isValidFinBound 5 = True,
+   isValidFinBound 0xFFFFFFFFFFFFFFFF = True)
+finCanonicalBounds =
+  (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+public export
+0 invalidFinBoundsRejected :
+  (decideCastTyping CastBitcast (TInt W8 Unsigned) (TFin 0) = Nothing,
+   decideCastTyping CastBitcast (TInt W8 Unsigned) (TFin 1) = Nothing,
+   decideCastTyping CastBitcast (TInt W8 Unsigned) (TFin 256) = Nothing,
+   decideBitcast (TFin 0) (TInt W8 Unsigned) = Nothing,
+   decideBitcast (TFin 1) (TInt W8 Unsigned) = Nothing,
+   decideBitcast (TFin 256) (TInt W8 Unsigned) = Nothing,
+   zeroSlotTy (TFin 0) = False, zeroSlotTy (TFin 1) = False,
+   zeroSlotTy (TFin 256) = False,
+   slotElementOk MoveSlot (TFin 0) = False, slotElementOk MoveSlot (TFin 1) = False,
+   slotElementOk MoveSlot (TFin 256) = False)
+invalidFinBoundsRejected =
+  (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+public export
+0 fin5Val4NotBelow3 : FinValueBelow 4 3 -> Void
+fin5Val4NotBelow3 (_, lt) = absurd lt
+
+public export
+0 fin5NotSubsetFin3 : FinSubset 5 3 -> Void
+fin5NotSubsetFin3 (_, _, le) = absurd le
+
+public export
+0 fin5RejectedForFin3 :
+  (decideFinConstBelow 4 3 = Nothing,
+   decideFinSubset 5 3 = Nothing,
+   decideFinGuardedBelow 5 3 = Nothing)
+fin5RejectedForFin3 = (Refl, Refl, Refl)
+
+public export
+0 fin3SubsetFin5 : FinSubset 3 5
+fin3SubsetFin5 = (Refl, Refl, Refl)
+
+public export
+0 finOutOfRangeFaults :
+  (b : Bits64) -> {auto 0 valid : ValidFinBound b} ->
+  (x : BitsWord (finBoundWidth b)) -> (rawBits x < cast b) = False ->
+  UOp.Value.scalarCast (CTUIntFin {b} {valid}) (VBits (finBoundWidth b) Unsigned x) = Stuck OutOfFinRange
+finOutOfRangeFaults _ _ oob = rewrite oob in Refl
+
+public export
+0 finNarrowInRangeExact :
+  (b : Bits64) -> {auto 0 valid : ValidFinBound b} ->
+  (x : BitsWord (finBoundWidth b)) -> (rawBits x < cast b) = True ->
+  UOp.Value.scalarCast (CTUIntFin {b} {valid}) (VBits (finBoundWidth b) Unsigned x) =
+  Exact (VFin b (cast (rawBits x)))
+finNarrowInRangeExact _ _ ok = rewrite ok in Refl
+
+public export
+0 finWideningBitcastExact :
+  (b : Bits64) -> {auto 0 valid : ValidFinBound b} -> (v : Bits64) ->
+  UOp.Value.scalarCast (CTBitcast (BitcastFinUInt {b} {valid})) (VFin b v) =
+  Exact (word (finBoundWidth b) Unsigned (cast v))
+finWideningBitcastExact _ _ = Refl
+
+public export
+0 fin5Val4StuckAtFin3 :
+  (x : BitsWord W8) -> rawBits x = 4 ->
+  UOp.Value.scalarCast (CTUIntFin {b = 3}) (VBits W8 Unsigned x) = Stuck OutOfFinRange
+fin5Val4StuckAtFin3 _ eq = rewrite eq in Refl
+
+public export
+0 managedProdScalar :
+  (isManagedTy (TProd []) = False,
+   isManagedTy (TProd [TInt W64 Signed, TBool, TFin 5]) = False,
+   isManagedTy (TProd [TInt W64 Signed, TStr]) = True,
+   isUnboxedScalar (TProd [TInt W64 Signed]) = False)
+managedProdScalar = (Refl, Refl, Refl, Refl)
+
+public export
+0 fpToUiAgreesWithFpToSi :
+  (w : Width) -> (bits : Bits64) ->
+  rawResultBits (UOp.Value.scalarCast (CTFPToUI {a = TF64} {w}) (VF64 bits)) =
+  rawResultBits (UOp.Value.scalarCast (CTFPToSI {a = TF64} {w}) (VF64 bits))
+fpToUiAgreesWithFpToSi w bits with (finiteF64ToBits w bits)
+  _ | Just _  = Refl
+  _ | Nothing = Refl
+
+public export
+0 typedRejectsBadCFin :
+  (constValid UOp.Types.emptyTypeEnv (CFin 0 0) = False,
+   constValid UOp.Types.emptyTypeEnv (CFin 1 0) = False,
+   constValid UOp.Types.emptyTypeEnv (CFin 256 0) = False,
+   constValid UOp.Types.emptyTypeEnv (CFin 3 4) = False,
+   constValid UOp.Types.emptyTypeEnv (CFin 5 4) = True,
+   constValid UOp.Types.emptyTypeEnv (CFin 3 2) = True)
+typedRejectsBadCFin = (Refl, Refl, Refl, Refl, Refl, Refl)
+
+public export
+0 typedRejectsUnguardedFin3Cast :
+  CastDomain CastBitcast {ctx = [TInt W8 Unsigned]} Here (CTUIntFin {b = 3}) [] -> Void
+typedRejectsUnguardedFin3Cast _ impossible
+
+public export
+0 typedRejectsFin5AsFin3Cast :
+  CastDomain CastBitcast {ctx = [TInt W8 Unsigned]} Here (CTUIntFin {b = 3}) [FFinBelow 5 Here] -> Void
+typedRejectsFin5AsFin3Cast Here impossible
+typedRejectsFin5AsFin3Cast (There _) impossible
+
+public export
+0 typedAdmitsGuardedFin3Cast :
+  Binding UOp.Types.emptyTypeEnv [TInt W8 Unsigned] [FFinBelow 3 Here] (TFin 3)
+typedAdmitsGuardedFin3Cast = ECast CastBitcast Here (TFin 3)
