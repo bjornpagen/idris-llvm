@@ -2162,8 +2162,8 @@ eqTailCallEdit (MkTailCallEdit r1 t1 c1 k1 a1) (MkTailCallEdit r2 t2 c2 k2 a2) =
 checkTailLookup : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
                   Maybe (Subset () (\_ => nmLookup k tbl = Just e))
 checkTailLookup tbl k e with (nmLookup k tbl) proof eq
-  _ | Nothing => Nothing
-  _ | Just e' => case eqTailCallEdit e' e of
+  _ | Nothing = Nothing
+  _ | Just e' = case eqTailCallEdit e' e of
     Yes Refl => Just (Element () eq)
     No _     => Nothing
 
@@ -2192,12 +2192,12 @@ wrapNoTails : {0 plain : List Nat} -> (fg : FnGraph) ->
               (0 noTails : anyList ((== OpTailCall) . (.op)) fg.nodes = False) ->
               Edit Nothing PhPostArrays plain fg
 wrapNoTails fg noTails with (fg.rootArgs) proof rEq
-  _ | Just [] => case sameSignatureDec (cafWrapGraph fg) fg of
+  _ | Just [] = case sameSignatureDec (cafWrapGraph fg) fg of
     No _      => keep
     Yes sigEq => Used (cafWrapGraph fg)
                       (CafWrapStep sigEq rEq noTails
                         (cafWrapSteps fg.retTy fg.root (cafWrapNewRoot fg) (cafWrapMId fg) (cafWrapFId fg) (cafWrapRId fg)))
-  _ | _ => keep
+  _ | _ = keep
 
 export
 wrapPureCaf : {0 plain : List Nat} -> (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
