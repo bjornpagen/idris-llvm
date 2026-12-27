@@ -2,7 +2,7 @@
 -- Copyright (c) 2020 Edwin Brady
 module TTImp.WithClause
 
-
+import Core.Context
 import TTImp.BindImplicits
 import TTImp.TTImp
 import TTImp.Elab.Check
