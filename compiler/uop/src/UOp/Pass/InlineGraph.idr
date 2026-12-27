@@ -195,12 +195,6 @@ regionsWhereST step rgnMap rgns rCap = do
   pure out
 
 public export
-collectSubtreeRegions : Bool -> FnGraph -> RegionId -> List RegionId
-collectSubtreeRegions stopAtNested fg start = runST (\s => do
-  cTbl <- buildChildRgnTblST {s} stopAtNested fg.regions
-  collectSubtreeRegionsST (regionCapacity fg) cTbl start)
-
-public export
 collectReachableRegionsST : Bound Regions -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode ->
                             RegionId -> ST s (List RegionId)
 collectReachableRegionsST rCap nm rm rootR = do

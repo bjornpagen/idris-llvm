@@ -810,15 +810,14 @@ sweepCaller env i = do
         Just choice <- pure choiceAt | Nothing => note (OptDeclined (either id (const DeclInlineSpliceFailed) whole))
         let armKey = case choice of Body _ => Nothing; Arm c _ _ => Just c
             label = (callerKey, specKeyOf env cal, armKey)
-            leaf = case (choice, info.opClass) of (Body _, LeafClean) => True; _ => False
+            usedNodes = case choice of Body _ => cal.nodes; Arm _ _ pl => pl.armNodes
         prior <- readSTRef env.spentInlines
-        -- Never bypass spent-key history for `LeafClean` (Bug #9a); guard dropped actuals (Bug #9c).
-        safeDrops <- ifST (not leaf) (pure True) $
-          allListST (\(param, actual) =>
-            if any (\nd => elem param.argId nd.src) cal.nodes then pure True
-            else case !(indexedNode scope actual) of
-              Nothing => pure (independentValue param.argTy && param.argMode /= Unique)
-              Just nd => pure (independentValue nd.ty && instrDroppable nd.instr)) (zip root.args n.src)
+        -- Never bypass spent-key history (Bug #9a); guard dropped actuals on ALL inlines (Bug #9c).
+        safeDrops <- allListST (\(param, actual) =>
+          if param.argMode == Borrow || any (\nd => elem param.argId nd.src) usedNodes then pure True
+          else case !(indexedNode scope actual) of
+            Nothing => pure (independentValue param.argTy && param.argMode /= Unique)
+            Just nd => pure (independentValue nd.ty && param.argMode /= Unique && instrDroppable nd.instr)) (zip root.args n.src)
         ifST (isNothing (SM.lookup label prior) && safeDrops) (do
           mEdit <- case choice of
             Body _ => spliceAt scope cal n cal.root Nothing

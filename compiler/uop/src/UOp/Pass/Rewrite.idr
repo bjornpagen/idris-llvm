@@ -111,7 +111,6 @@ record RwST (0 s : Type) where
   constructor MkRwST
   rules : Rules
   constructors : ConstructorRows
-  uses : STIdTable UOpId s Nat
   tails : STMap UOpId s (Slots UOpId)
   nodes : STMap UOpId s UOpNode
   args : STMap UOpId s BlockArg
@@ -433,7 +432,7 @@ mutual
       case simp of
         SimpAlias target => do
           Right _ <- foldToAliasST st dbm sid target | Left err => pure (Left err)
-          pure (Right (Nothing, if nd1.op == OpField then updateScopeLayer curR (insertCseLayer nd1) sc1 else sc1))
+          pure (Right (Nothing, sc1))
         SimpConst cv => do
           insertNatMap st.nodes sid (mkConstNode sid curR cv); modifySTRef st.foldedRef S; recordFactsSt st dbm sid; pure gone
         _ => case st.rules of
@@ -572,7 +571,6 @@ walkBodyST rules rows fg = do
   keep <- newSTBitSet scratch
   nextRef <- newSTRef nCap
   tails <- newSTTable emptyBound
-  uses <- newSTIdTable scratch Z
   moves <- newSTTable emptyBound
   fRef <- newSTRef Z
   cRef <- newSTRef Z
@@ -582,19 +580,17 @@ walkBodyST rules rows fg = do
     insertNatMap nodes nd.nodeId nd
     case rules of
       SwitchesOnly => pure ()
-      _ => do
-        forEachST nd.src (\u => modifyIdTable uses u S)
-        case (nd.instr, nd.src) of
-          (InstReset _, x :: _) => setBitST keep x
-          (InstExtCall (RustCall _), us) => forEachST us (setBitST keep)
-          _ => pure ()
+      _ => case (nd.instr, nd.src) of
+        (InstReset _, x :: _) => setBitST keep x
+        (InstExtCall (RustCall _), us) => forEachST us (setBitST keep)
+        _ => pure ()
     pure (used || usesBounds nd.instr)) False fg.nodes
   forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
   args <- case rules of SwitchesOnly => newSTTable emptyBound; _ => argumentTableST nCap fg.regions
   aVis <- newSTBitSet scratch
   pVis <- newSTBitSet scratch
   rVis <- newSTBitSet rCap
-  let st = MkRwST rules rows uses tails nodes args rgns moves nextRef aliases aVis pVis rCap rVis keep pDone fRef cRef gRef sRef
+  let st = MkRwST rules rows tails nodes args rgns moves nextRef aliases aVis pVis rCap rVis keep pDone fRef cRef gRef sRef
   dbm <- case rules of Optimizing _ _ _ => ifST need (map Just newSTDbm) (pure Nothing); _ => pure Nothing
   Right () <- rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st | Left err => pure (Left err)
   fC <- readSTRef fRef

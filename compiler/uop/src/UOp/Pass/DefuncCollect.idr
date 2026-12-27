@@ -164,9 +164,11 @@ partitionDispatches m families = do
           pure i
   forEachST m.sums (\(_, cs) => forEachST cs (\fs => forEachST fs markComp))
   forEachST families (\f => do
-    forEachST f.sig.argParams (markComp . fst)
+    forEachST f.sig.argParams (\(at, _) => do
+      markComp at
+      whenJustST (trackedClos at) (\ac => setBitST opaque f.closId >> setBitST opaque ac))
     markComp f.sig.resTy
-    whenST (isJust (trackedClos f.sig.resTy) || any (isJust . trackedClos . fst) f.sig.argParams) (setBitST opaque f.closId))
+    whenJustST (trackedClos f.sig.resTy) (\rc => setBitST opaque f.closId >> setBitST opaque rc))
   fnParams <- newSTTable {a = List (Nat, Nat)} m.nextFn
   fnRet <- newSTTable {a = Nat} m.nextFn
   forEachST m.fns (\fg => do
@@ -189,6 +191,10 @@ partitionDispatches m families = do
     closTbl <- newSTTable {a = Nat} cap
     flowTbl <- newSTTable {a = Nat} cap
     rgnTbl <- loadRgnTblST fg.regions
+    whenJustST (fastRootRegion fg) (\root =>
+      whenJustST !(lookupST fnParams fg.fnId) (\ps =>
+        forEachST ps (\(pos, fid) =>
+          whenJustST (listNth pos root.args) (\a => insertST flowTbl a.argId fid))))
     let getF : UOpId -> ST s Nat
         getF u = lookupST flowTbl u >>= maybe (do
           i <- allocF
@@ -214,10 +220,12 @@ partitionDispatches m families = do
           whenJustST !(lookupST rgnTbl lr) (\br =>
             forEachST (zip nd.src (drop (length fam.sig.argParams) br.args)) (\(su, ca) =>
               whenJustST !(lookupST closTbl ca.argId) (\_ => addEdge su ca.argId))))
-      InstApply => case nd.src of
-        fnU :: _ => whenJustST !(lookupST closTbl fnU) (\cid =>
-          getF fnU >>= (\fgId => ignore (pushSTVec apps (fg.fnId, nd.nodeId, cid, fgId))))
-        [] => pure ()
+      InstApply => do
+        whenJustST (trackedClos nd.ty) (setBitST opaque)
+        case nd.src of
+          fnU :: _ => whenJustST !(lookupST closTbl fnU) (\cid =>
+            getF fnU >>= (\fgId => ignore (pushSTVec apps (fg.fnId, nd.nodeId, cid, fgId))))
+          [] => pure ()
       InstMemoDelay _ mr => whenJustST !(lookupST rgnTbl mr) (\br =>
         forEachST (zip nd.src br.args) (\(su, ca) =>
           whenJustST !(lookupST closTbl ca.argId) (\_ => addEdge su ca.argId)))
@@ -238,8 +246,11 @@ partitionDispatches m families = do
         whenJustST !(lookupST fnParams fn) (\ps => forEachST ps (\(pos, dst) =>
           whenJustST (listNth pos nd.src) (\u => getF u >>= flip edge dst)))
         whenJustST !(lookupST fnRet fn) (\r => getF nd.nodeId >>= edge r)
-      InstTailCall fn => whenJustST !(lookupST fnParams fn) (\ps =>
-        forEachST ps (\(pos, dst) => whenJustST (listNth pos nd.src) (\u => getF u >>= flip edge dst)))
+      InstTailCall fn => do
+        whenJustST !(lookupST fnParams fn) (\ps =>
+          forEachST ps (\(pos, dst) => whenJustST (listNth pos nd.src) (\u => getF u >>= flip edge dst)))
+        whenJustST !(lookupST fnRet fn) (\rCallee =>
+          whenJustST !(lookupST fnRet fg.fnId) (\rCaller => edge rCallee rCaller))
       InstReturn => case nd.src of
         [v] => whenJustST !(lookupST closTbl v) (\_ => whenJustST !(lookupST fnRet fg.fnId) (\r => getF v >>= flip edge r))
         _ => pure ()
