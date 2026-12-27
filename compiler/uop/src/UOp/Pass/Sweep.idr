@@ -1633,10 +1633,6 @@ sameSignatureDec a b =
     mkEq {s1 = MkFnSig _ _ _} {s2 = MkFnSig _ _ _} Refl Refl Refl = Refl
 
 public export
-lteNotLt : (0 _ : LTE a Z) -> (0 _ : LT b a) -> Void
-lteNotLt LTEZero lt = absurd lt
-
-public export
 data PullRoundResult : (0 plain : List Nat) -> (0 f : FnGraph) -> Type where
   NoPullCandidates : (muts : List UOpId) -> (0 complete : FnArrayComplete f muts) ->
                      PullRoundResult plain f

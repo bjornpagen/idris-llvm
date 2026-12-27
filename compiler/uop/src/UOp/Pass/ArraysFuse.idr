@@ -6,6 +6,8 @@
 module UOp.Pass.ArraysFuse
 
 import Data.List
+import Data.List.Elem
+import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
 import Linear.ST
@@ -33,20 +35,44 @@ public export
 Show ArraysStats where
   show s = "ArraysStats{builds=" ++ show s.arrayBuildsLowered ++ ", larrayMoves=" ++ show s.larrayMovesVerified ++ "}"
 
--- Bounded by exact initial live `OpArrayBuild` count: every productive step
--- strictly shrinks `countBuilds cur` (`PullStep`), so `Z` can never see a
--- `FusedPullStep` (`absurd (lteNotLt bound lt)`). No speculative second pass,
--- no `pairs ++ ev.fusedPairs` append/rescan, no dead `evRef`, no 1-arg `offer`.
+0 countBuildsZeroEq : (0 _ : LTE n Z) -> n = Z
+countBuildsZeroEq LTEZero = Refl
+
+0 opEqBoolTrue : {0 o : Op} -> o = OpArrayBuild -> (o == OpArrayBuild) = True
+opEqBoolTrue Refl = Refl
+
+0 noBuildsIn : {0 fg : FnGraph} -> (0 ns : List UOpNode) -> (0 z : count (\nd => nd.op == OpArrayBuild) ns = Z) ->
+               All (\nd => nd.op = OpArrayBuild -> (why : ArrayResidualReason ** classifyPull fg nd = MustKeepPull why)) ns
+noBuildsIn [] _ = []
+noBuildsIn (nd :: ns) z with (nd.op == OpArrayBuild) proof eq
+  _ | True  = absurd z
+  _ | False = (\opEq => absurd (trans (sym eq) (opEqBoolTrue opEq))) :: noBuildsIn ns z
+
+collectMuts : (ns : List UOpNode) -> (ms : List UOpId ** All (\nd => isArrayMutation nd = True -> Elem nd.nodeId ms) ns)
+collectMuts [] = ([] ** [])
+collectMuts (nd :: ns) =
+  let (ms ** rest) = collectMuts ns
+  in case decideBool (isArrayMutation nd) of
+       IsTrue _  => (nd.nodeId :: ms ** (\_ => Here) :: shift rest)
+       IsFalse f => (ms ** (\t => absurd (trans (sym f) t)) :: rest)
+  where
+    0 shift : {0 x : UOpId} -> All (\n => isArrayMutation n = True -> Elem n.nodeId ms) xs ->
+              All (\n => isArrayMutation n = True -> Elem n.nodeId (x :: ms)) xs
+    shift [] = []
+    shift (p :: ps) = (\eq => There (p eq)) :: shift ps
+
+-- Bounded by exact initial live `OpArrayBuild` count: when budget hits `Z`,
+-- `bound` proves `countBuilds cur = Z` with zero runtime proof allocation.
+-- Every productive step strictly shrinks `countBuilds cur` (`PullStep`).
 lower : {0 plain : List Nat} -> STRef s ArraysStats -> STRef s EditDeltas ->
         (f : FnGraph) -> ST s (Either PullLookupError (ArrayFnDone plain f))
 lower stats deltasRef f = fuseAll (countBuilds f) f reflexive
   where
     fuseAll : (budget : Nat) -> (cur : FnGraph) -> (0 bound : LTE (countBuilds cur) budget) ->
               ST s (Either PullLookupError (ArrayFnDone plain cur))
-    fuseAll Z cur bound = fusePullRoundST {plain} cur >>= \case
-      NoPullCandidates muts complete => pure (Right (FnDoneSame muts complete))
-      FuseStepFailed err => pure (Left err)
-      FusedPullStep _ _ _ _ lt => absurd (lteNotLt bound lt)
+    fuseAll Z cur bound =
+      let (muts ** mutOk) = collectMuts cur.nodes
+      in pure (Right (FnDoneSame muts (noBuildsIn cur.nodes (countBuildsZeroEq bound), mutOk)))
     fuseAll (S k) cur bound = fusePullRoundST {plain} cur >>= \case
       NoPullCandidates muts complete => pure (Right (FnDoneSame muts complete))
       FuseStepFailed err => pure (Left err)
