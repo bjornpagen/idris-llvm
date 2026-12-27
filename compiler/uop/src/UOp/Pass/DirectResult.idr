@@ -513,37 +513,30 @@ finishStep p afterId pre pk pkId wit =
     p.exits p.branches p.captures p.stableCaptures p.carriedArgs p.extraParams p.literals
     p.callerOrig p.callerOrigId pre pk pkId wit
 
-0 finishStepPacked : (0 p : PendingTransfer) -> (0 afterId : UOpId) ->
-                     (0 pre, pk : FnGraph) -> (0 pkId : pk.fnId = p.callerId) ->
-                     (0 wit : PackedCallerSite pre pk p.beforeSite afterId) ->
-                     ((finishStep p afterId pre pk pkId wit).callerOrig = p.callerOrig,
-                      (finishStep p afterId pre pk pkId wit).callerPacked = pk)
-finishStepPacked _ _ _ _ _ _ = (Refl, Refl)
-
-bindPackedLocal : {0 preNorm, packed : FnGraph} ->
+bindPackedLocal : {0 preNorm, packed, orig : FnGraph} ->
                   {0 sites : List (UOpId, String)} -> {0 afterSites : List UOpId} ->
                   (0 notDense : isDense preNorm = False) ->
                   (0 exactPack : packCallerRun preNorm sites = Right (packed, afterSites)) ->
                   (0 pkId : packed.fnId = preNorm.fnId) ->
                   (sts : List PendingTransfer) -> (as : List UOpId) ->
-                  (0 origOk : All (\p => p.callerId = preNorm.fnId) sts) ->
+                  (0 origOk : All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) sts) ->
                   (0 liftZip : {0 x : ((UOpId, String), UOpId)} ->
                                Elem x (zip (map (\p => (p.beforeSite, p.workerName)) sts) as) ->
                                Elem x (zip sites afterSites)) ->
                   Either DirectError
                     (synced : List DirectTransferStep **
-                     All (\st => st.callerPacked = packed) synced)
+                     All (\st => (st.callerOrig = orig, st.callerPacked = packed)) synced)
 bindPackedLocal _ _ _ [] [] _ _ = Right ([] ** [])
-bindPackedLocal notDense exactPack pkId (p :: ps) (a :: as) (pId :: psId) liftZip = do
+bindPackedLocal notDense exactPack pkId (p :: ps) (a :: as) ((pOrig, pId) :: psId) liftZip = do
   (rest ** restOk) <- bindPackedLocal notDense exactPack pkId ps as psId (\el => liftZip (There el))
   let st = finishStep p a preNorm packed (trans pkId (sym pId)) (PackedDense notDense exactPack (liftZip Here))
-  Right (st :: rest ** Refl :: restOk)
+  Right (st :: rest ** (pOrig, Refl) :: restOk)
 bindPackedLocal _ _ _ _ _ _ _ = Left (LostTail "direct-results" "packed site count mismatch")
 
 -- Pack the caller once and bind each local step directly to the actual
 -- `(preNorm, packed)` dense pack producer without materializing a rename map.
--- Preserves `All (\st => st.callerPacked = packed) revSynced` and `Elem st.callerOrig`
--- through `OutSlot.PackedCaller` without graph comparison (HQ 17:20 / 17:28 UTC).
+-- Preserves `All (\st => (st.callerOrig = orig, st.callerPacked = packed)) synced`
+-- through `OutSlot.PackedCaller` without graph comparison (HQ 17:20 / 17:28 / 17:30 UTC).
 packCallerWithLocalSteps : (preNorm : FnGraph) -> (localPending : List PendingTransfer) ->
                            (0 origOk : All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) localPending) ->
                            Either DirectError
@@ -574,16 +567,8 @@ packCallerWithLocalSteps preNorm localPending origOk with (isDense preNorm) proo
       _ | Right (packed, afterSites) = case decEq packed.fnId preNorm.fnId of
         No _ => Left (LostTail preNorm.fnName "packed caller changed fnId")
         Yes pkId => do
-          let 0 idsOk = mapAllSteps snd okRev
-          (synced ** pkOk) <- bindPackedLocal notDense packEq pkId localRev afterSites idsOk id
-          Right (packed ** synced ** zipAll okRev pkOk)
-          where
-            0 zipAll : {0 ps : List PendingTransfer} -> {0 ss : List DirectTransferStep} ->
-                       All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) ps ->
-                       All (\st => st.callerPacked = packed) ss ->
-                       All (\st => (st.callerOrig = orig, st.callerPacked = packed)) ss
-            zipAll _ [] = []
-            zipAll ((eqO, _) :: os) (eqP :: ps) = (eqO, eqP) :: zipAll os ps
+          (synced ** pkOk) <- bindPackedLocal notDense packEq pkId localRev afterSites okRev id
+          Right (packed ** synced ** pkOk)
 
 export
 routeDirect : Demands -> Either DirectError (Maybe (RoutedDirect (demandProgram demands)))
