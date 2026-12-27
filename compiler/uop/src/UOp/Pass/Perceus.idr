@@ -56,24 +56,9 @@ Show MemoryStats where
         ++ ", drops=" ++ show s.dropsInserted ++ ", resets=" ++ show s.resetsInserted
         ++ ", reuses=" ++ show s.reusesPaired ++ "}"
 
-public export zeroMemoryStats : MemoryStats
-zeroMemoryStats = MkMemoryStats 0 0 0 0 0
-
 record MemCounters (0 s : Type) where
   constructor MkMemCounters
   dupsRef, dropsRef, resetsRef, reusesRef : STRef s Nat
-
-newMemCounters : MemoryStats -> ST s (MemCounters s)
-newMemCounters st = do
-  d1 <- newSTRef st.dupsInserted; d2 <- newSTRef st.dropsInserted
-  r1 <- newSTRef st.resetsInserted; r2 <- newSTRef st.reusesPaired
-  pure (MkMemCounters d1 d2 r1 r2)
-
-readMemStats : Nat -> MemCounters s -> ST s MemoryStats
-readMemStats bCnt c = do
-  dups <- readSTRef c.dupsRef; drops <- readSTRef c.dropsRef
-  resets <- readSTRef c.resetsRef; reuses <- readSTRef c.reusesRef
-  pure (MkMemoryStats bCnt dups drops resets reuses)
 
 -- A consumed occurrence can spend a local credit only once. A copy
 -- requires either a reserved credit or a loan from the old environment.
@@ -1764,21 +1749,6 @@ checkUniquenessPromises m _ =
         (_,consumer) <- lookupNatMapOr required.scope k (EveryCtor,k)
         pure (Left (refusal names m.fns k consumer why))
 
--- 5. Top-level memory pass orchestration
-
--- Reuse decisions can report an outcome, never inspect the log or its filter.
-runPerceusOnFnST : CalleeModes -> LayoutTable -> MemCounters s ->
-                   (OptSubject -> OptOutcome -> ST s ()) -> FnGraph -> ST s FnGraph
-runPerceusOnFnST calls layouts counters note fg =
-  ifST (isNil fg.nodes || isNil fg.regions) (pure fg) $ do
-    idx <- buildFnIndexST layouts fg
-    nxtRef <- newSTRef idx.nodeCap; newVec <- newSTVec 32
-    let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap (calleeParamCtors fg.fnId calls) counters note
-    let isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
-    forEachST (fg.root :: isoRoots) (runPerceusForScopeST calls idx env)
-    runReusePairingOnEnvST env layouts (map (.rgnId) fg.regions)
-    materializeFnST fg idx.defs idx.rgnTbl newVec
-
 -- There is one allocation. Each rewrite that removed an original call
 -- must transport its uniqueness obligation, even if the callee is dead.
 export
@@ -1786,15 +1756,25 @@ allocateRowsWithNotes : (0 src : SourceGraph hw imports) ->
                         (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (layouts : LayoutTable) ->
                         {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, layouts) d) ->
                         (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
-                        Change src PhPostArrays PhPostMemory (demandProgram d)
+                        Change src (Just layouts) PhPostArrays PhPostMemory (demandProgram d)
                           (\(r : (UIRModule, MemoryStats, List OptNote)) => fst r)
 allocateRowsWithNotes src cfg protect layouts job linked =
   case preparedCallsWithNotes src cfg protect layouts job linked of
-    Revised (calls, source, count, borrowed) modes =>
-      let (out, stats, notes) = runST (\s => do
-            counters <- newMemCounters {s} zeroMemoryStats
-            log <- newOptNoteLog cfg
-            bodies <- mapListST (\f => runPerceusOnFnST calls layouts counters
-                        (emitOptNoteST log PassPerceusReuse f.fnName) f) source.fns
-            pure ({ fns := bodies } source, !(readMemStats count counters), !(readOptNotesST log)))
-      in Revised (out, stats, borrowed ++ notes) (compose modes)
+    Revised (calls, count, borrowed) modes => runST $ \s => do
+      let source = calleeGraph calls
+      counters <- MkMemCounters <$> newSTRef {s} 0 <*> newSTRef 0 <*> newSTRef 0 <*> newSTRef 0
+      log <- newOptNoteLog cfg
+      bodies <- mapListST (\fg => do
+        False <- pure (isNil fg.nodes || isNil fg.regions) | True => pure fg
+        idx <- buildFnIndexST layouts fg
+        nxtRef <- newSTRef idx.nodeCap
+        newVec <- newSTVec 32
+        let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap
+                    (calleeParamCtors fg.fnId calls) counters (emitOptNoteST log PassPerceusReuse fg.fnName)
+            isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
+        forEachST (fg.root :: isoRoots) (runPerceusForScopeST calls idx env)
+        runReusePairingOnEnvST env layouts (map (.rgnId) fg.regions)
+        materializeFnST fg idx.defs idx.rgnTbl newVec) source.fns
+      stats <- MkMemoryStats count <$> readSTRef counters.dupsRef <*> readSTRef counters.dropsRef
+                                   <*> readSTRef counters.resetsRef <*> readSTRef counters.reusesRef
+      pure (Revised ({ fns := bodies } source, stats, borrowed ++ !(readOptNotesST log)) (compose modes))

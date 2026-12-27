@@ -428,11 +428,11 @@ export
 discoverDemands : (0 src : SourceGraph hw registry) -> (imports : RustRegistry) ->
                   {auto 0 same : registry = imports} -> (FnId -> String) -> (p : Program PhPostDefunc imports) ->
                   (0 linked : LinkedProof PhPostDefunc imports (programModule p)) ->
-                  Either VerifyError (Change src PhPostDefunc PhPostDefunc (programModule p)
+                  Either VerifyError (Change src Nothing PhPostDefunc PhPostDefunc (programModule p)
                     (\(r : DemandPlan imports) => programModule (plannedProgram r)))
 discoverDemands src imports nameFor p0 _ = do
     let m0 = programModule p0
-        idle : (p : Program PhPostDefunc imports) -> Change src PhPostDefunc PhPostDefunc (programModule p)
+        idle : (p : Program PhPostDefunc imports) -> Change src Nothing PhPostDefunc PhPostDefunc (programModule p)
                  (\(r : DemandPlan imports) => programModule (plannedProgram r))
         idle p = Pass.Revised (measure p) unchanged
     retained@(Pass.Revised result sharing) <- runST (\s => do
@@ -475,7 +475,7 @@ discoverDemands src imports nameFor p0 _ = do
           extra <- toListSTVec workers; end <- readSTRef next
           pure (Right (Pass.Revised (measure (withBodies p0 end (map (either id fresh) rows ++ map fresh extra))))))
     let m1 = demandProgram (plannedDemands result)
-        0 counted : Revision src hw PhPostDefunc PhPostDefunc m0 (demandProgram (plannedDemands result))
+        0 counted : Revision src Nothing PhPostDefunc PhPostDefunc m0 (demandProgram (plannedDemands result))
         counted = rewrite plannedGraph result in sharing
         zSums = SM.fromList (mapMaybe (\(sid, cs) => case cs of [[]] => Just (sid, ()); _ => Nothing) m1.sums)
     case mapMaybe (newtypeCandidate zSums) m1.sums of

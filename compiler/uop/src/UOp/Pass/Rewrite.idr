@@ -585,7 +585,7 @@ walkBodyST rules rows fg = do
       pure (withGraphBody ns rs fg, stats)
 
 export
-foldConstSwitchesST : (g : FnGraph) -> ST s (Edit PhPostDefunc plain g)
+foldConstSwitchesST : (g : FnGraph) -> ST s (Edit Nothing PhPostDefunc plain g)
 foldConstSwitchesST g =
   ifST (anyList (\n => n.op == OpSwitch) g.nodes)
     (do (out, stats) <- walkBodyST SwitchesOnly SM.empty g
@@ -593,7 +593,7 @@ foldConstSwitchesST g =
     (pure keep)
 
 export
-projectFieldsST : ConstructorRows -> (f : FnGraph) -> ST s (Edit PhPostDefunc plain f)
+projectFieldsST : ConstructorRows -> (f : FnGraph) -> ST s (Edit Nothing PhPostDefunc plain f)
 projectFieldsST rows f =
   ifST (anyList (\n => n.op == OpField || n.op == OpTag) f.nodes)
     (do (out, stats) <- walkBodyST Projections rows f
@@ -805,7 +805,7 @@ needsSplit plans fg = case factAt plans fg.fnId of
       Just _ => Just SplitCaller
       Nothing => caller ns
 
-expand : Plans -> STRef s Nat -> (fg : FnGraph) -> Needed -> ST s (Edit PhPostArrays plain fg)
+expand : Plans -> STRef s Nat -> (fg : FnGraph) -> Needed -> ST s (Edit Nothing PhPostArrays plain fg)
 expand plans callsRef fg why = do
     let myPlan = case why of SplitSelf pl => Just pl; SplitCaller => Nothing
         cap0 = definitionCapacity fg
@@ -932,7 +932,7 @@ export
 simplifyAfterArrays : (hw : HwTarget) -> (0 origin : SourceGraph hw imports) -> (cfg : OptNotesConfig) ->
                       {0 source : VerifiedModule PhPostArrays imports} ->
                       (1 job : Pipeline.Start SimplifyAt (hw, cfg) source) ->
-                      Change origin PhPostArrays PhPostArrays source.mod (\(r : Simplified hw cfg source.mod) => r.simplified)
+                      Change origin Nothing PhPostArrays PhPostArrays source.mod (\(r : Simplified hw cfg source.mod) => r.simplified)
 simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (\s => do
   let src = input.mod; old = rewritePermissions src; rows = constructorRows src.sums
       candidates = singleCtorTable src.sums
@@ -940,7 +940,7 @@ simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (
       width = if maySplit then src.nextFn.size else 0
   history <- newSTArray {s} width (the (Since hw cfg src) Unknown)
   stats <- newSTRef zeroRewriteStats
-  let visit : (plain : List Nat) -> CallPermissions ShareAndDiscard -> (f : FnGraph) -> Visit -> ST s (Edit PhPostArrays plain f)
+  let visit : (plain : List Nat) -> CallPermissions ShareAndDiscard -> (f : FnGraph) -> Visit -> ST s (Edit Nothing PhPostArrays plain f)
       visit plain facts f why = do
         Nothing <- pure (project plain f) | Just paid => do
           modifySTRef stats (\acc => addRewriteStats acc (MkRewriteStats 1 0 0 0 1))
@@ -952,13 +952,13 @@ simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (
                        g.regions == f.regions && sameNodes g.nodes f.nodes
               _ => False
         ifST fixed (writeSTArrayNat history f.fnId.ordinal UntouchedFixed >> pure keep) (pure (offer g))
-      finish : Completed origin hw PhPostArrays src -> ScalarSplitStats -> List OptNote ->
-               ST s (Change origin PhPostArrays PhPostArrays src (\(r : Simplified hw cfg src) => r.simplified))
+      finish : Completed origin Nothing PhPostArrays src -> ScalarSplitStats -> List OptNote ->
+               ST s (Change origin Nothing PhPostArrays PhPostArrays src (\(r : Simplified hw cfg src) => r.simplified))
       finish c counts ns = do
         totals <- readSTRef stats
         pure (Revised (Done (output c) totals counts ns) (evidence c))
   cold <- sweep {stable = \_ => Void} {task = \_ => Visit}
-                origin hw PhPostArrays src (\_ => pure (Run First)) (visit (copied hw src) old) (\_ => pure ())
+                origin Nothing PhPostArrays src (\_ => pure (Run First)) (visit (copied hw src) old) (\_ => pure ())
   let m = output cold
   True <- pure maySplit | False => finish cold zeroScalarSplitStats []
   notes <- newOptNoteLog cfg
@@ -970,11 +970,11 @@ simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (
   -- Only a positive split reaches here. Both rounds add to the same
   -- write set, including callers whose parameters did not change.
   calls <- newSTRef (the Nat 0)
-  let apply : Completed origin hw PhPostArrays src -> List (FnId, Maybe FnSplitPlan) -> ST s (Completed origin hw PhPostArrays src)
+  let apply : Completed origin Nothing PhPostArrays src -> List (FnId, Maybe FnSplitPlan) -> ST s (Completed origin Nothing PhPostArrays src)
       apply prior rows = do
         let input = output prior; plans = factsFrom Nothing input.nextFn rows
         done <- sweep {stable = \f => needsSplit plans f = Nothing} {task = \_ => Needed}
-                      origin hw PhPostArrays input (\f => pure (planned (needsSplit plans f))) (expand plans calls)
+                      origin Nothing PhPostArrays input (\f => pure (planned (needsSplit plans f))) (expand plans calls)
                       (\id => writeSTArrayNat history id.ordinal SplitEdit)
         pure (followedBy prior done)
   mid <- apply cold first
@@ -983,6 +983,6 @@ simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (
   let out = output split; fresh = rewritePermissions out
   seen <- freezeSTArray history
   warm <- sweep {stable = \f => (prior seen f = UntouchedFixed, sameAnswers old fresh f = True)}
-                {task = \_ => Visit} origin hw PhPostArrays out (revisit seen old fresh) (visit (copied hw out) fresh) (\_ => pure ())
+                {task = \_ => Visit} origin Nothing PhPostArrays out (revisit seen old fresh) (visit (copied hw out) fresh) (\_ => pure ())
   let counts = MkScalarSplitStats (S count + more) !(readSTRef calls)
   finish (followedBy split warm) counts !(readOptNotesST notes)))

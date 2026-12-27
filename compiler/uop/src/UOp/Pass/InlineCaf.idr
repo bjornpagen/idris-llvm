@@ -123,7 +123,7 @@ fnHasLocalImpure fg = anyList (\nd => case nd.instr of
   InstExtCall (BuiltinCall bs) => let e = (builtinExtSym bs).effects in e.io || e.exit || e.wait
   _ => False) fg.nodes
 
-wrapCaf : (fg : FnGraph) -> Edit PhPostArrays plain fg
+wrapCaf : (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
 wrapCaf fg0 =
   let fg1     = normalizeDenseIds fg0
       oldRoot = fg1.root
@@ -158,7 +158,7 @@ export (.cafCount) : Memoized hw cfg input -> Nat
 ||| `OpMemoDelay True` + `OpMemoForce` thunk.
 export
 memoizePureCafs : (0 src : SourceGraph hw imports) -> (done : Simplified hw cfg input) ->
-                  Change src PhPostArrays PhPostArrays done.simplified (\(m : Memoized hw cfg input) => m.memoized)
+                  Change src Nothing PhPostArrays PhPostArrays done.simplified (\(m : Memoized hw cfg input) => m.memoized)
 memoizePureCafs {hw} src done =
   let mod = done.simplified
       candidate = \fg => fg.fnId /= mod.entry && fg.retTy /= TUnit && maybe False null fg.rootArgs
@@ -242,5 +242,5 @@ memoizePureCafs {hw} src done =
              IsFalse no => Reuse no
        count <- newSTRef (the Nat 0)
        result <- sweep {stable = \f => factAt selected f.fnId = False} {task = \_ => ()}
-                  src hw PhPostArrays mod select (\f, _ => pure (wrapCaf f)) (\_ => modifySTRef count S)
+                  src Nothing PhPostArrays mod select (\f, _ => pure (wrapCaf f)) (\_ => modifySTRef count S)
        pure (Revised (Cached (output result) !(readSTRef count)) (evidence result)))

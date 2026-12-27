@@ -165,7 +165,7 @@ entryPoint f =
 
 export
 closeSuspensions : {hw : HwTarget} -> (0 src : SourceGraph hw imports) -> (prior : Written hw cfg input) ->
-                   Either VerifyError (Change src PhPostArrays PhPostArrays prior.written (the (UIRModule -> UIRModule) id))
+                   Either VerifyError (Change src Nothing PhPostArrays PhPostArrays prior.written (the (UIRModule -> UIRModule) id))
 closeSuspensions {hw} src prior = runST (\s => do
   let m = prior.written
       top = foldl (\k, (i,_) => max k (S i)) 0 m.sums

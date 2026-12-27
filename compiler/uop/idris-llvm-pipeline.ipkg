@@ -7,7 +7,7 @@ license = "0BSD"
 
 sourcedir = "src"
 builddir = "build/pipeline"
-depends = base, idris-linear, idris-array, idris-concurrency
+depends = base, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-hash
 opts = "--total"
 
 modules

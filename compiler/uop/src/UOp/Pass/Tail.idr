@@ -28,7 +28,6 @@ import UOp.Pass.Demand
 import UOp.Pass.ExpandReuse
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
-import UOp.Pass.Sweep
 import public UOp.Pass.TailLoop
 import UOp.Pass.TailTrmc
 
@@ -786,8 +785,11 @@ lowerSelfST f _ = do
   forEachST edges (\n => putNodeST arena (mkTermNode n.nodeId n.home n.src (InstJump body.rgnId)).node)
   Just <$> freezeFnArenaST arena
 
-lowerTails : OptNotesConfig -> VerifiedModule PhPostMemory imports -> LayoutTable -> (UIRModule, TailStats, List OptNote)
-lowerTails noteCfg (MkVerifiedModule mod1 _) layouts = runST (\s => do
+export
+runTailPassWithNotes : (0 src : SourceGraph hw imports) -> (cfg : OptNotesConfig) -> (layouts : LayoutTable) ->
+  {0 program : VerifiedModule PhPostMemory imports} -> (1 job : Pipeline.Start TailAt (cfg, layouts) program) ->
+  Change src (Just layouts) PhPostMemory PhPostTRMC program.mod (\(r : (UIRModule, TailStats, List OptNote)) => fst r)
+runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifiedModule mod1 _)) => runST (\s => do
     cg <- computeCallGraphST {s} mod1
     multi <- newSTBitSet mod1.nextFn
     forSuspendingST cg (\scc => case scc of
@@ -799,11 +801,12 @@ lowerTails noteCfg (MkVerifiedModule mod1 _) layouts = runST (\s => do
     next <- newSTRef mod1.nextFn
     workers <- newSTRef (the (List (FnId, List FnGraph)) [])
     stats <- newSTRef (MkTailStats cg.tailTransfers 0 0 0)
-    noteLog <- newOptNoteLog noteCfg
-    let lower : (f : FnGraph) -> Recurrent f -> ST s (Edit f)
+    noteLog <- newOptNoteLog cfg
+    let 0 row = Edit (Just layouts) PhPostMemory (plainAt (Just layouts) hw mod1)
+    let lower : (f : FnGraph) -> Recurrent f -> ST s (row f)
         lower f edge = do
-          let emit : (TailStats -> TailStats) -> FnGraph -> ST s (Edit f)
-              emit bump g = modifySTRef stats bump >> pure (Replace g.root g.nodes g.regions)
+          let emit : (TailStats -> TailStats) -> FnGraph -> ST s (row f)
+              emit bump g = modifySTRef stats bump >> pure (offer g %search)
           inMulti <- testBitST multi f.fnId
           plan <- ifST inMulti (pure Nothing) (planTrmcST noteLog layouts f)
           case plan of
@@ -821,32 +824,16 @@ lowerTails noteCfg (MkVerifiedModule mod1 _) layouts = runST (\s => do
               emit ({ trmcLoopsLowered $= S }) g
             Nothing => do
               Nothing <- lowerAccumInFnST CountedResult f | Just (_, g) => emit ({ accumLoopsLowered $= S }) g
-              False <- pure inMulti | True => pure Keep
+              False <- pure inMulti | True => pure keep
               Nothing <- lowerBoolAccumInFnST layouts plain totalFns f | Just g => emit ({ accumLoopsLowered $= S }) g
-              maybe (pure Keep) (emit ({ selfLoopsLowered $= S })) !(lowerSelfST f edge)
+              maybe (pure keep) (emit ({ selfLoopsLowered $= S })) !(lowerSelfST f edge)
     done <- sweep {stable = \f => recurs f = False} {task = \f => Recurrent f}
-                  mod1 tailGate lower (\_ => pure ())
+                  src (Just layouts) PhPostMemory mod1 tailGate lower (\_ => pure ())
     -- New workers follow their entries and never enter this input sweep.
     extra <- readSTRef workers
-    let entries = (output done).fns
-        bodies = case extra of
-          [] => entries
-          _ => let ws = factsFrom [] mod1.nextFn extra in concatMap (\f => f :: factAt ws f.fnId) entries
-    pure ({ fns := bodies, nextFn := !(readSTRef next) } mod1, !(readSTRef stats), !(readOptNotesST noteLog)))
-
-export
-data TailRun : (0 cfg : OptNotesConfig) -> (0 program : VerifiedModule PhPostMemory imports) ->
-               (0 layouts : LayoutTable) -> Type where
-  Lowered : {0 program : VerifiedModule PhPostMemory imports} -> (result : (UIRModule, TailStats, List OptNote)) ->
-            (0 exact : lowerTails cfg program layouts = result) -> TailRun cfg program layouts
-
-export
-tailOutput : TailRun cfg program layouts -> (UIRModule, TailStats, List OptNote)
-tailOutput (Lowered result _) = result
-
-export
-runTailPassWithNotes : (0 src : SourceGraph hw imports) -> (cfg : OptNotesConfig) -> (layouts : LayoutTable) ->
-                       {0 program : VerifiedModule PhPostMemory imports} ->
-                       (1 job : Pipeline.Start TailAt (cfg, layouts) program) ->
-                       Change src PhPostMemory PhPostTRMC program.mod (\(r : TailRun cfg program layouts) => fst (tailOutput r))
-runTailPassWithNotes src cfg layouts job = takeInput job (\(Given program) => Revised (Lowered (lowerTails cfg program layouts) Refl))
+    end <- readSTRef next
+    let out = case extra of
+          [] => output done
+          _ => let ws = factsFrom [] mod1.nextFn extra in
+               { fns $= concatMap (\f => f :: factAt ws f.fnId), nextFn := end } (output done)
+    pure (Revised (out, !(readSTRef stats), !(readOptNotesST noteLog)) (compose (evidence done) %search))))

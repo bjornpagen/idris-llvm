@@ -39,13 +39,13 @@ rewriteBody families fg =
 -- Even an empty family inventory can follow edits during call preparation.
 export
 defunctionalizeModuleChecked : (imports : RustRegistry) -> (source : SourceGraph hw imports) ->
-  Either VerifyError (Change source PhPreDefunc PhPostDefunc source.input.mod
+  Either VerifyError (Change source Nothing PhPreDefunc PhPostDefunc source.input.mod
                      (\(r : (Program PhPostDefunc imports, DefuncStats)) => programModule (fst r)))
 defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) proof idle
   _ | True with (openProgram PhPostDefunc imports source.input.mod) proof opened
     _ | Left err = Left err
     _ | Right p = Right (Revised (p, MkDefuncStats 0 0 0 0)
-       (alreadyClosed source.input idle (openedGraph PhPostDefunc imports source.input.mod opened)))
+       (alreadyClosed source idle (openedGraph PhPostDefunc imports source.input.mod opened)))
   _ | False = do
     (graph, stats) <- runST (\s => do
       Right (m, families, needed, calls) <- collectPlan {s} source.input | Left err => pure (Left err)

@@ -19,6 +19,7 @@ import Core.TT.Term
 import Data.Buffer
 import Data.DPair
 import Data.List
+import Data.List.Quantifiers
 import Data.List1
 import Data.Maybe
 import Data.SortedMap
@@ -41,7 +42,6 @@ import Front.Lower.SumType
 import Front.Lower.Tail
 import Front.Lower.Types
 import Front.Prims.Types
-import Hash.KT128
 import Idris.Snapshot
 import Idris.Syntax
 import Libraries.Data.IntMap
@@ -50,7 +50,7 @@ import Libraries.Data.NameMap
 import System.File
 import UOp.Arena
 import UOp.Contract
-import UOp.ExtSym
+import UOp.Emit.Driver
 import UOp.Module
 import UOp.Op
 import UOp.TargetProofs
@@ -161,8 +161,7 @@ mutual
 
   ensureFnMode : {0 vs : Scope} -> Ref RW RewriteSession -> Bool -> FC -> Name -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
   ensureFnMode rw execIO fc fullN params lenv args = do
-    defs <- get Ctxt
-    Just gdef <- lookupCtxtExact fullN defs.gamma
+    Just (gdef ** _) <- resolveDeclaration (!(get LSt)).world fullN
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
                             "ensure all referenced definitions are imported")
     let staticArgs = maybe [] (mapMaybe (stepKey . snd) . (.steps)) params
@@ -445,10 +444,12 @@ checkMutableCycles entry fc sumInfos fns = do
               ("reference cycle through mutable cell involving " ++ joinBy " -> " (map describe path))
               "break the mutable reference cycle so counted memory can reclaim all cells")
 
-findMain : Defs -> List Name -> Core (Maybe (Name, GlobalDef))
+-- The fallback namespace Main can also belong to a dependency.
+findMain : CheckedWorld -> List Name -> Core (Maybe (Name, GlobalDef))
 findMain _ [] = pure Nothing
-findMain defs (cand :: rest) =
-  maybe (findMain defs rest) (\gd => pure (Just (cand, gd))) !(lookupCtxtExact cand defs.gamma)
+findMain w (cand :: rest) = do
+  Just (gd ** owner) <- resolveDeclaration w cand | Nothing => findMain w rest
+  if producerModule owner == worldRoot w then pure (Just (cand, gd)) else findMain w rest
 
 -- A definition may bind fewer arguments on its left side than its
 -- signature declares. Apply the remaining argument groups inside the
@@ -486,38 +487,31 @@ otherExports _ _ [] = ok []
 otherExports rw fc (name :: names) =
   bindL (ensureFnMode rw False fc name Nothing LNil []) $ \callee => map (map (callee ::)) (otherExports rw fc names)
 
--- Operations and elisions come from the same lowering run. The emitter
--- cannot reconstruct this relation from a decoded list of functions.
-finishSource : (intent : Execution) -> (0 hw : HwTarget) -> (imports : RustRegistry) -> String -> Entry -> LowerState ->
-               UIRModule -> Either FrontErr (Subset (SourceGraph hw imports) (\src => src.intent = intent))
-finishSource intent hw imports path entry st raw = do
-  let malformed = ErrInternal path . Misbuilt . show
-  (m, place) <- mapFst malformed (numbered raw)
-  let image = case entry of Program => ProgramImage; Library api => LibraryImage (renderContract Release api)
-      reject = ErrInternal path . Unadmitted
-  checked <- mapFst (reject . ErrAdmitVerify) (verifyModule PhPreDefunc imports m)
-  mapFst reject (distinctLabels m.fns)
-  _ <- mapFst reject (imageEntry image m.entry id (find (\f => f.fnId == m.entry) m.fns))
-  let sources = map (mapSnd toWordsLE) (worldInputs st.world)
-  uses <- for (concat (values st.useSites)) $ \u => do
-    home <- mapFst malformed (place (fst (carrierSite u)))
-    Right (Forwarded (carrierSite u) home (carrierBytes u))
-  Right (Element (Translated intent image path checked (Interpreted sources uses)) Refl)
+-- The same relocation that numbered calls assigns each elision its home.
+placements : (place : FnId -> Either WireError FnId) -> List CarrierOutcome ->
+             Either WireError (Subset (List Discharge) (All (PlacedAt place)))
+placements _ [] = Right (Element [] [])
+placements place (u :: us) with (place (fst (carrierSite u))) proof located
+  _ | Left err = Left err
+  _ | Right home = do
+    Element rest sites <- placements place us
+    Right (Element (Forwarded (carrierSite u) home (carrierBytes u) :: rest) (located :: sites))
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              Entry -> CheckedWorld -> String -> Bool -> (intent : Execution) -> (0 hw : HwTarget) ->
-              (imports : RustRegistry) -> Core (Either FrontErr (Subset (SourceGraph hw imports) (\src => src.intent = intent)))
-lowerModule entry world path doTrace intent hw imports = do
+              (inputs : BuildInputs) -> Entry -> (world : CheckedWorld) -> String -> Core (Either FrontErr (Translation inputs world))
+lowerModule inputs entry world path = do
   let mainMod = worldRoot world
+      doTrace = inputs.options.traceLower
+      intent = execution inputs
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrInternal (show mainMod) (NoSpace 8))
   foundMain <- case entry of
-    Library api => findMain defs [fst (head (roots api))]
+    Library api => findMain world [fst (head (roots api))]
     Program => do
       mainIdent <- intern "main"
-      findMain defs [NS (miAsNamespace mainMod) (UN (Basic mainIdent)), NS mainNS (UN (Basic mainIdent))]
+      findMain world [NS (miAsNamespace mainMod) (UN (Basic mainIdent)), NS mainNS (UN (Basic mainIdent))]
   case foundMain of
     Nothing => failE (refuse RefUnsupported EmptyFC ("no entry point `main` found in module " ++ show mainMod)
                         "define `main : IO ()` in the main module")
@@ -528,7 +522,7 @@ lowerModule entry world path doTrace intent hw imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-      ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace imports)
+      ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace inputs.leaves)
       Right rwRules <- resolveAndAdmitRules intent.rules
         | Left rej => failE (refuse RefUnsupported mainDef.location
                                ("checked rewrite rule rejected: " ++ show rej)
@@ -549,7 +543,22 @@ lowerModule entry world path doTrace intent hw imports = do
             | Nothing => failE (ErrInternal first.fnName Misfit)
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
               allFns  = attribute (concat (values stFin.premiseSites)) (values stFin.fnGraphs ++ first :: rest)
+              image = case entry of Program => ProgramImage; Library api => LibraryImage (renderContract Release api)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => pure (finishSource intent hw imports path entry stFin (MkUIRModule first.fnId stFin.nextFn allSums signatures allFns))
+            Right () => pure (finishSource image stFin (MkUIRModule first.fnId stFin.nextFn allSums signatures allFns))
+  where
+    finishSource : ImageKind -> LowerState -> UIRModule -> Either FrontErr (Translation inputs world)
+    finishSource image st raw with (numbered raw) proof numbering
+      _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
+      _ | Right (m, place) with (checkLinked PhPreDefunc inputs.leaves m)
+        _ | Left err = Left (ErrInternal path (Unadmitted (ErrAdmitVerify err)))
+        _ | Right linked with (distinctLabels m.fns) proof labels
+          _ | Left err = Left (ErrInternal path (Unadmitted err))
+          _ | Right () with (imageEntry image m.entry id (find (\f => f.fnId == m.entry) m.fns)) proof opened
+            _ | Left err = Left (ErrInternal path (Unadmitted err))
+            _ | Right root = do
+              Element uses sites <- mapFst (ErrInternal path . Misbuilt . show) (placements place (concat (values st.useSites)))
+              Right (Element (Translated (execution inputs) image path (MkVerifiedModule m linked) (Interpreted (producerKeys world) uses)
+                           (Issued world Refl raw place numbering labels root opened sites)) (Refl, Refl))

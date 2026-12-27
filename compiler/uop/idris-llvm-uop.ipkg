@@ -7,7 +7,7 @@ authors = "Bjorn Pagen"
 license = "0BSD"
 
 sourcedir = "src"
-depends = base, idris-linear, idris-array, idris-concurrency
+depends = base, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-hash
 main = UOp.Main
 executable = uop-check
 opts = "--total"

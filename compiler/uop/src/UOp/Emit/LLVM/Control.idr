@@ -32,7 +32,6 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-public export
 formatCrashLoc : Loc -> String
 formatCrashLoc loc =
   if loc.file == "" then ""
@@ -82,11 +81,9 @@ materializeListGo bound fc (s :: ss) = do
   vs <- materializeListGo bound fc ss
   pure (v :: vs)
 
-public export
 materializeVal : FnCtx s -> UOpId -> ST s LlvmVal
 materializeVal fc uid = materializeGo fc.fg.nodes fc uid
 
-public export
 materializeSrcs : FnCtx s -> UOpNode -> ST s (List LlvmVal)
 materializeSrcs fc nd = case nd.instr of
   InstArrayView _ => pure []
@@ -606,9 +603,10 @@ roleTier Overflow = (OptColdSize, True)
 roleTier Shadowed = (OptColdSize, False)
 roleTier Shared   = (OptSize, False)
 
-definition : ModCtx s -> FnEmitSig -> ST s (String, Maybe Nat)
-definition mod sig = do
-  let fg = sig.graph
+definition : FnCtx s -> ST s String
+definition fc = do
+  let mod = fc.emit.mod
+      fg = fc.fg
       (fnTier, fnNoInline) = roleTier (factAt mod.opts.frameRoles fg.fnId)
   define <- defineFn mod fnTier fnNoInline (localFnAttrs fg)
   let dispName = displayFnName fg.fnName
@@ -619,10 +617,22 @@ definition mod sig = do
                (ShardSingle, LibraryImage _) => "dso_local "
                _ => "dso_local hidden "
       ra   = case valueAttrs mod.layouts fg.retTy of "" => ""; a => a ++ " "
-      hdr  = "\n" ++ define (qual ++ showCC mod.opts.target.hw sig.cc ++ ra ++ showLlvmTy sig.retTy
-             ++ " " ++ sig.globalRef ++ "(" ++ formatParamList mod.layouts fg.params ++ ")") dbgHdr
-  pure (hdr, dbgLoc)
+      hdr  = "\n" ++ define (qual ++ showCC mod.opts.target.hw fc.fnCC ++ ra ++ showLlvmTy (llvmTy mod.layouts fg.retTy)
+             ++ " " ++ llvmGlobalRef fg.fnName ++ "(" ++ formatParamList mod.layouts fg.params ++ ")") dbgHdr
+  emitFunctionBody fc
+  pure (fastConcat (hdr :: !(finishBlocks fc.emit dbgLoc)))
 
 export
-emitAssignedFunctions : ModCtx s -> ST s ()
-emitAssignedFunctions mod = withAssignedBodies mod (definition mod) emitFunctionBody
+data FunctionSection : (0 mod : ModCtx s) -> Type where
+  Compiled : {0 mod : ModCtx s} -> STVec s String -> FunctionSection mod
+
+export
+drainFunctions : {0 mod : ModCtx s} -> FunctionSection mod -> List String -> ST s (List String)
+drainFunctions (Compiled bodies) = drainBackST bodies (\_, body, acc => pure (body :: acc))
+
+export
+emitAssignedFunctions : (mod : ModCtx s) -> ST s (FunctionSection mod)
+emitAssignedFunctions mod = do
+  bodies <- newSTVec (max 16 (length mod.shard.fnEntries))
+  forAssigned mod (\fc => definition fc >>= ignore . pushSTVec bodies)
+  pure (Compiled bodies)

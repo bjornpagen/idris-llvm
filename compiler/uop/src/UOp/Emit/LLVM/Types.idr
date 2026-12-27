@@ -272,7 +272,7 @@ llvmGlobalRef s = "@" ++ llvmIdent s
 
 -- 3. Conventions, Extern Declarations & Function Signature Summary
 
-public export data HelperVis  = VisInternal | VisHidden
+data HelperVis = VisInternal | VisHidden
 public export data LlvmMemEff = EffDefault | EffNone | EffReadOnly | EffArgMemRead
 
 ||| Optimization tier for an emitted LLVM function.
@@ -365,12 +365,10 @@ Eq (STBlock s) where
 ||| instruction, an edge or a branch cannot name one that does not exist.
 record STFnBuf (0 s : Type) where
   constructor MkSTFnBuf
-  header       : String
   nextRegRef   : STRef s Nat
   curBlockRef  : STRef s (STBlock s)
   blocks       : STVec s (STBlock s)
   entryAllocas : STVec s String
-  dbgSuffix    : String
 
 public export
 forEachVecST : STVec s a -> (a -> ST s ()) -> ST s ()
@@ -385,15 +383,15 @@ newSTBlock bid lbl = do
   tr <- newSTRef (the (Maybe BlockTerm) Nothing)
   pure (MkSTBlock bid lbl ("%" ++ lbl) ps is tr)
 
-newSTFnBuf : String -> Maybe Nat -> ST s (STFnBuf s)
-newSTFnBuf hdr initDbgLoc = do
+newSTFnBuf : ST s (STFnBuf s)
+newSTFnBuf = do
   nr <- newSTRef (the Nat 0)
   bb0 <- newSTBlock 0 "entry"
   cb <- newSTRef bb0
   bs <- newSTVec 8
   _ <- pushSTVec bs bb0
   as <- newSTVec 4
-  pure (MkSTFnBuf hdr nr cb bs as (maybe "" (\lid => ", !dbg !" ++ show lid) initDbgLoc))
+  pure (MkSTFnBuf nr cb bs as)
 
 ||| Reusable per-function lowering scratch tables allocated once per module and
 ||| cleared on entry and exit of each assigned function.
@@ -446,8 +444,8 @@ drainBackST vec step acc = lenSTVec vec >>= go acc
 
 ||| The text of the blocks that the entry reaches. Its pieces are listed from
 ||| the last to the first, so each is copied once, into the finished text.
-renderFnBufST : STFnBuf s -> ST s String
-renderFnBufST fb = do
+renderFnBufST : STFnBuf s -> Maybe Nat -> ST s (List String)
+renderFnBufST fb loc = do
   wl <- newVisitWorklist !(lenSTVec fb.blocks)
   ignore (pushWorklist wl 0)
   drainVisitOnce wl (\bid => do
@@ -456,8 +454,9 @@ renderFnBufST fb = do
       mt <- readSTRef bb.termRef
       whenJustST mt (\tm => pushAllWorklist wl tm.succs)))
   let reached = testBitST (visitedSet wl)
+      suffix = maybe "" (\lid => ", !dbg !" ++ show lid) loc
       line : String -> List String -> List String
-      line text below = "  " :: text :: fb.dbgSuffix :: "\n" :: below
+      line text below = "  " :: text :: suffix :: "\n" :: below
       lines : STVec s String -> List String -> ST s (List String)
       lines texts = drainBackST texts (\_, text, below => pure (line text below))
   blocks <- drainBackST fb.blocks (\bid, bb, below => do
@@ -473,7 +472,7 @@ renderFnBufST fb = do
         let from = if isNil edges then "[ poison, %entry ]" else fastJoinBy ", " edges
         pure ("  " :: pn.reg :: " = phi " :: showLlvmTy pn.ty :: " " :: from :: "\n" :: rest)) start
       pure (bb.label :: ":\n" :: phis)) ["}\n"]
-  pure (fastConcat (fb.header :: "\n" :: blocks))
+  pure ("\n" :: blocks)
 
 -- 5. Module, Function-Builder, and Per-Function Lowering Contexts (`ModCtx`, `EmitCtx`, `FnCtx`)
 
@@ -501,15 +500,11 @@ data PlanIndex : (0 work : Distribution opts image) -> Type where
   Indexed : FnFacts (Maybe FnEmitSig) -> List (Nat, Either () (List Nat)) ->
             List (Nat, Nat) -> Bool -> PlanIndex work
 
-export
-planSharedPop : PlanIndex work -> Bool
-planSharedPop (Indexed _ _ _ pop) = pop
-
 record Buffers (0 s : Type) where
   constructor MkBuffers
   unsizedCells        : SumTable s (UnsizedCells s)
   externSeenRef       : STRef s (StrMap ())
-  externDecls, globals, helperFns, emittedFns : STVec s String
+  externDecls, globals, helperFns : STVec s String
   strPoolRef, textPoolRef : STRef s (StrMap String)
   atomPool            : SumTable s (STNatMap s String)
   sumReleaseKnown, sumReleaseChildDone : STBitSet s
@@ -552,18 +547,12 @@ namespace ModCtx
   (.opts) (MkModCtx _ opts _ _ _ _ _ _) = opts
   export (.fnSigs) : ModCtx s -> FnFacts (Maybe FnEmitSig)
   (.fnSigs) (MkModCtx _ _ _ (Indexed sigs _ _ _) _ _ _ _) = sigs
+  export (.sharedPop) : ModCtx s -> Bool
+  (.sharedPop) (MkModCtx _ _ _ (Indexed _ _ _ pop) _ _ _ _) = pop
   export (.shardRole) : ModCtx s -> ShardRole
   (.shardRole) m = m.shard.role
   export (.unsizedCells) : ModCtx s -> SumTable s (UnsizedCells s)
   (.unsizedCells) m = (buffers m).unsizedCells
-  export (.externDecls) : ModCtx s -> STVec s String
-  (.externDecls) m = (buffers m).externDecls
-  export (.globals) : ModCtx s -> STVec s String
-  (.globals) m = (buffers m).globals
-  export (.helperFns) : ModCtx s -> STVec s String
-  (.helperFns) m = (buffers m).helperFns
-  export (.emittedFns) : ModCtx s -> STVec s String
-  (.emittedFns) m = (buffers m).emittedFns
   export (.strPoolRef) : ModCtx s -> STRef s (StrMap String)
   (.strPoolRef) m = (buffers m).strPoolRef
   export (.textPoolRef) : ModCtx s -> STRef s (StrMap String)
@@ -578,16 +567,48 @@ namespace ModCtx
   (.sumSccGroup) m = (buffers m).sumSccGroup
   export (.cafGlobals) : ModCtx s -> STRef s (StrMap (), List (LlvmVal, Nat))
   (.cafGlobals) m = (buffers m).cafGlobals
-  export (.mdList) : ModCtx s -> STVec s String
-  (.mdList) m = (buffers m).mdList
   export (.debugCtx) : ModCtx s -> Maybe (DebugCtx s)
   (.debugCtx) m = (buffers m).debugCtx
-  export (.attrGroupList) : ModCtx s -> STVec s String
-  (.attrGroupList) m = (buffers m).attrGroupList
-  export (.errRef) : ModCtx s -> STRef s (Maybe AdmitError)
-  (.errRef) m = (buffers m).errRef
+  export emissionError : ModCtx s -> ST s (Maybe AdmitError)
+  emissionError m = readSTRef (buffers m).errRef
   export (.scratch) : ModCtx s -> FnScratch s
   (.scratch) m = (buffers m).scratch
+
+-- Drain in reverse to keep the canonical section order without copying text.
+drainPrefixed : STVec s String -> (Nat -> String -> List String -> List String) -> List String -> ST s (List String)
+drainPrefixed vec step rest =
+  ifST (!(lenSTVec vec) == 0) (pure rest) (map ("\n" ::) (drainBackST vec (\k, x => pure . step k x) rest))
+
+export
+drainDeclarations : ModCtx s -> List String -> ST s (List String)
+drainDeclarations mod rest = do
+  let buf = buffers mod
+      line = \_, txt, acc => txt :: "\n" :: acc
+  helpers <- drainBackST buf.helperFns (\_, body, acc => pure ("\n" :: body :: acc)) rest
+  drainPrefixed buf.externDecls line helpers >>= drainPrefixed buf.globals line
+
+export
+drainMetadata : ModCtx s -> ST s (List String)
+drainMetadata mod = do
+  let buf = buffers mod
+  baseMdLen <- lenSTVec buf.mdList
+  let pie = S baseMdLen
+      picPie = [(baseMdLen, "!{i32 8, !\"PIC Level\", i32 2}"), (pie, "!{i32 7, !\"PIE Level\", i32 2}")]
+      (flagNamed, flagExtra) : (List String, List (Nat, String)) =
+        if hwBackend mod.opts.target.hw == BackendWasm64
+          then ([], [])
+          else case mod.debugCtx of
+            Nothing => (["!llvm.module.flags = !{!" ++ show baseMdLen ++ ", !" ++ show pie ++ "}"], picPie)
+            Just d =>
+              (
+                [ "!llvm.dbg.cu = !{!" ++ show d.cuId ++ "}"
+                , "!llvm.module.flags = !{!" ++ show baseMdLen ++ ", !" ++ show pie ++ ", !" ++ show (S pie) ++ ", !" ++ show (S (S pie)) ++ "}" ]
+              , picPie ++ [(S pie, "!{i32 7, !\"Dwarf Version\", i32 4}"), (S (S pie), "!{i32 2, !\"Debug Info Version\", i32 3}")])
+      fmtMd = \mid, rhs => "!" ++ show mid ++ " = " ++ rhs ++ "\n"
+  numbered <- ifST (baseMdLen == 0 && isNil flagExtra) (pure [])
+                (map ("\n" ::) (drainBackST buf.mdList (\mid, rhs, acc => pure (fmtMd mid rhs :: acc)) (map (uncurry fmtMd) flagExtra)))
+  let named = case flagNamed of [] => numbered; ns => "\n" :: fastUnlines ns :: numbered
+  drainPrefixed buf.attrGroupList (\gid, txt, acc => ("attributes #" ++ show gid ++ " = { " ++ txt ++ " }\n") :: acc) named
 
 export
 record EmitCtx (0 s : Type) where
@@ -600,19 +621,19 @@ export (.mod) : EmitCtx s -> ModCtx s
 
 export
 data FnCtx : (0 s : Type) -> Type where
-  MkFnCtx : (ctx : EmitCtx s) -> (sig : FnEmitSig) -> Bound Regions ->
-            {0 fg : FnGraph} -> (0 assigned : Elem fg ctx.mod.shard.fnEntries) ->
+  MkFnCtx : (ctx : EmitCtx s) -> (fg : FnGraph) -> (sig : FnEmitSig) -> Bound Regions ->
+            (0 assigned : Elem fg ctx.mod.shard.fnEntries) ->
             (0 selected : factAt ctx.mod.fnSigs fg.fnId = Just sig) -> FnCtx s
 
 namespace FnCtx
   export (.emit) : FnCtx s -> EmitCtx s
-  (.emit) (MkFnCtx ctx _ _ _ _) = ctx
+  (.emit) (MkFnCtx ctx _ _ _ _ _) = ctx
   export (.fg) : FnCtx s -> FnGraph
-  (.fg) (MkFnCtx _ sig _ _ _) = sig.graph
+  (.fg) (MkFnCtx _ fg _ _ _ _) = fg
   export (.fnCC) : FnCtx s -> CallConv
-  (.fnCC) (MkFnCtx _ sig _ _ _) = sig.cc
+  (.fnCC) (MkFnCtx _ _ sig _ _ _) = sig.cc
   export (.rgnCap) : FnCtx s -> Bound Regions
-  (.rgnCap) (MkFnCtx _ _ cap _ _) = cap
+  (.rgnCap) (MkFnCtx _ _ _ cap _ _) = cap
   export (.scratch) : FnCtx s -> FnScratch s
   (.scratch) fc = fc.emit.mod.scratch
 
@@ -951,7 +972,6 @@ ctxFromPlanIndex kind opts image work ix@(Indexed _ us st _) shard assigned = do
   externDecls <- newSTVec 32
   globals <- newSTVec 32
   helperFns <- newSTVec 16
-  emittedFns <- newSTVec (max 16 (length shard.fnEntries))
   strPoolRef <- newSTRef (the (StrMap String) smEmpty)
   textPoolRef <- newSTRef (the (StrMap String) smEmpty)
   atomPool <- newSumTable lays
@@ -979,7 +999,7 @@ ctxFromPlanIndex kind opts image work ix@(Indexed _ us st _) shard assigned = do
   uniqueCounterRef <- newSTRef (the Nat 0)
   errRef <- newSTRef (the (Maybe AdmitError) Nothing)
   pure (MkModCtx kind opts image ix shard assigned VisInternal
-    (MkBuffers unsized externSeenRef externDecls globals helperFns emittedFns
+    (MkBuffers unsized externSeenRef externDecls globals helperFns
       strPoolRef textPoolRef atomPool sumReleaseKnown sumReleaseChildDone steps
       cafGlobals mdPoolRef mdList mDbg attrGroupMapRef attrGroupList uniqueCounterRef errRef scratch))
 
@@ -1015,16 +1035,12 @@ withInlineScope fc act = do
 -- 6. Module-Level and Hot Per-Function IR Builder Primitives
 
 public export
-recordRefusal : ModCtx s -> AdmitError -> ST s ()
-recordRefusal mod err = modifySTRef mod.errRef (<|> Just err)
-
-public export
 recordError : ModCtx s -> VerifyError -> ST s ()
-recordError mod = recordRefusal mod . ErrAdmitVerify
+recordError mod err = modifySTRef (buffers mod).errRef (<|> Just (ErrAdmitVerify err))
 
 public export
 hasError : ModCtx s -> ST s Bool
-hasError mod = do cur <- readSTRef mod.errRef; pure (isJust cur)
+hasError mod = isJust <$> emissionError mod
 
 public export
 failEmitVal : EmitCtx s -> VerifyError -> ST s LlvmVal
@@ -1045,7 +1061,7 @@ internAttrGroup mod txt = do
   case smLookup txt am of
     Just gid => pure (Just gid)
     Nothing  => do
-      gid <- pushSTVec mod.attrGroupList txt
+      gid <- pushSTVec (buffers mod).attrGroupList txt
       writeSTRef (buffers mod).attrGroupMapRef (smInsert txt gid am)
       pure (Just gid)
 
@@ -1056,21 +1072,21 @@ internMd mod body = do
   case smLookup body mp of
     Just mid => pure mid
     Nothing  => do
-      mid <- pushSTVec mod.mdList body
+      mid <- pushSTVec (buffers mod).mdList body
       writeSTRef (buffers mod).mdPoolRef (smInsert body mid mp)
       pure mid
 
 public export
 freshDistinctMd : ModCtx s -> String -> ST s Nat
-freshDistinctMd mod body = pushSTVec mod.mdList ("distinct " ++ body)
+freshDistinctMd mod body = pushSTVec (buffers mod).mdList ("distinct " ++ body)
 
 ||| Allocate a self-referencing distinct loop metadata node `!lid = distinct !{!lid, !m1, ...}`.
 public export
 freshSelfRefLoopMd : ModCtx s -> List Nat -> ST s Nat
 freshSelfRefLoopMd mod extras = do
-  lid <- lenSTVec mod.mdList
+  lid <- lenSTVec (buffers mod).mdList
   let refs = fastJoinBy ", " (map (\m => "!" ++ show m) (lid :: extras))
-  _ <- pushSTVec mod.mdList ("distinct !{" ++ refs ++ "}")
+  _ <- pushSTVec (buffers mod).mdList ("distinct !{" ++ refs ++ "}")
   pure lid
 
 declareExternWith : Bool -> ModCtx s -> ExternDecl -> ST s String
@@ -1080,7 +1096,7 @@ declareExternWith hidden mod decl = do
     Just _  => pure decl.name
     Nothing => do
       mGrp <- internAttrGroup mod decl.fnAttrs
-      ignore (pushSTVec mod.externDecls (formatExternDecl mod.opts.target.hw hidden mGrp decl))
+      ignore (pushSTVec (buffers mod).externDecls (formatExternDecl mod.opts.target.hw hidden mGrp decl))
       modifySTRef (buffers mod).externSeenRef (smInsert decl.name ())
       pure decl.name
 
@@ -1094,7 +1110,7 @@ declareHiddenExtern = declareExternWith True
 
 public export
 addGlobal : ModCtx s -> String -> ST s ()
-addGlobal mod l = do _ <- pushSTVec mod.globals l; pure ()
+addGlobal mod l = ignore (pushSTVec (buffers mod).globals l)
 
 promoteInternalToHidden : String -> String
 promoteInternalToHidden hdr =
@@ -1146,38 +1162,37 @@ attachFnDebug mod dispName linkName mLoc = case mod.debugCtx of
     locId <- internMd mod ("!DILocation(line: " ++ show ln ++ ", column: " ++ show col ++ ", scope: !" ++ show spId ++ ")")
     pure (" !dbg !" ++ show spId, Just locId)
 
-withFnBuf : ModCtx s -> STVec s String -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
-withFnBuf mod texts hdr dbgLoc body = do
-  fb <- newSTFnBuf hdr dbgLoc
-  body (MkEmitCtx mod fb)
-  ignore (pushSTVec texts !(renderFnBufST fb))
+export
+beginBlocks : ModCtx s -> ST s (EmitCtx s)
+beginBlocks mod = MkEmitCtx mod <$> newSTFnBuf
+
+export
+finishBlocks : EmitCtx s -> Maybe Nat -> ST s (List String)
+finishBlocks ctx = renderFnBufST ctx.fb
 
 export
 withHelperFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
-withHelperFnBuf mod@(MkModCtx _ _ _ _ _ _ vis _) hdr = withFnBuf mod mod.helperFns $ case vis of
-  VisInternal => hdr
-  VisHidden   => promoteInternalToHidden hdr
+withHelperFnBuf mod@(MkModCtx _ _ _ _ _ _ vis _) hdr loc body = do
+  let header = case vis of
+        VisInternal => hdr
+        VisHidden   => promoteInternalToHidden hdr
+  ctx <- beginBlocks mod
+  body ctx
+  ignore (pushSTVec (buffers mod).helperFns (fastConcat (header :: !(finishBlocks ctx loc))))
 
+-- The shard supplies the graph. Only the ABI comes from the global index.
 export
-withEmittedFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
-withEmittedFnBuf mod = withFnBuf mod mod.emittedFns
-
--- Header and body share a single lookup in this shard's image.
-export
-withAssignedBodies : (mod : ModCtx s) -> (FnEmitSig -> ST s (String, Maybe Nat)) ->
-                     (FnCtx s -> ST s ()) -> ST s ()
-withAssignedBodies mod header body = go mod.shard.fnEntries (\p => p)
+forAssigned : ModCtx s -> (FnCtx s -> ST s ()) -> ST s ()
+forAssigned mod visit = go mod.shard.fnEntries (\p => p)
   where
     emit : (fg : FnGraph) -> (0 assigned : Elem fg mod.shard.fnEntries) -> ST s ()
     emit fg assigned with (factAt mod.fnSigs fg.fnId) proof selected
       _ | Nothing = recordError mod (ErrMissingFunction fg.fnId)
       _ | Just sig = do
-        (hdr, loc) <- header sig
-        fb <- newSTFnBuf hdr loc
+        fb <- newSTFnBuf
         resetFnScratch mod.scratch
-        body (MkFnCtx (MkEmitCtx mod fb) sig (regionCapacity sig.graph) assigned selected)
+        visit (MkFnCtx (MkEmitCtx mod fb) fg sig (regionCapacity fg) assigned selected)
         resetFnScratch mod.scratch
-        ignore (pushSTVec mod.emittedFns !(renderFnBufST fb))
 
     go : (todo : List FnGraph) ->
          (0 owns : {0 fg : FnGraph} -> Elem fg todo -> Elem fg mod.shard.fnEntries) -> ST s ()

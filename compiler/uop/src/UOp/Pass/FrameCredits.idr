@@ -105,8 +105,7 @@ slots writer writeBase reader readBase a = go a.fields a.stores a.actuals a.load
 -- then change, while every copy resumes at the same dispatcher arm.
 record Route where
   constructor Routed
-  enter : List UOpId
-  leave : List UOpId
+  enter, leave : List UOpId
   exitId : UOpId
   params : List UOpId
 
@@ -127,7 +126,7 @@ route gs a = do
   site <- node caller a.site
   home <- denseLookup site.home caller.blocks
   let readBase = relative disp top a.bytes
-  let observed = [top,selector] ++ arm.stmts
+      observed = top :: selector :: arm.stmts
   case a.continuation of
     Sentinel => do
       base :: mark :: call :: rest <- pure home.stmts | _ => Nothing
@@ -192,9 +191,7 @@ seen us c = {checked $= \set => foldl (flip SS.insert) set us} c
 -- that value are live. The number of real references is conserved,
 -- including the non-null fact for a shallow RESET crossing the call.
 receive : List UOpId -> List (Maybe Credit) -> Coverage -> Coverage
-receive ids counts c =
-  let add = \m, (u, n) => SM.insert u n m
-  in {rights.received $= \m => foldl add m (zip ids counts)} c
+receive ids counts c = {rights.received $= SM.insertFrom (zip ids counts)} c
 
 send : UOpId -> List UOpId -> List (Maybe Credit) -> Coverage -> Coverage
 send term ids counts c =
@@ -227,8 +224,7 @@ suspends a = case a.continuation of Sentinel => False; Inlined => True; Continue
 amounts : Maybe (Suspension table) -> Activation -> Check (List (Maybe Credit))
 amounts origin a =
   if not (suspends a) then Right (map result a.fields) else do
-    Just input <- pure origin
-      | Nothing => Left (ErrUnverifiedCredit a.site CFMissingSuspensionSource)
+    Just input <- pure origin | Nothing => Left (ErrUnverifiedCredit a.site CFMissingSuspensionSource)
     traverse (saved input.siteCredits) a.fields
   where
     result : Spill a.packing -> Maybe Credit
@@ -339,29 +335,24 @@ recordSite layouts sources targets graphs all a = do
     Sentinel =>
       Right (update a.caller (receive a.loads counts)
             (update a.dispatch (send r.exitId a.actuals counts) start))
-    action => do
+    action =>
       let saved = update a.caller (send a.site a.actuals counts) start
-          restored = update a.dispatch (receive a.loads counts) saved
+          restored = update a.dispatch (receive a.loads counts) saved in
       case action of
-        Continue target => do
+        Continue target =>
           -- A normal Owned transfer already pays one credit per actual.
-          let Element extra _ = dispatchCredits counts
+          let Element extra _ = dispatchCredits counts in
           Right (update target (inherit layouts (origin >>= originView) a r . receive r.params counts)
                 (update a.dispatch (send r.exitId a.loads extra) restored))
         _ => Right restored
 
-participating : Activation -> List FnId
-participating a = a.caller :: a.dispatch :: case a.continuation of
-  Continue fn => [fn]
-  _ => []
-
-export
-verifyFrameCredits : (layouts : LayoutTable) -> (counted : Counted layouts originalGraph) -> (m : UIRModule) ->
-                     LinkedProof PhPostFrames imports m ->
-                     FrameLoans layouts originalGraph counted m -> Either OwnershipError ()
-verifyFrameCredits layouts counted m linked loans = do
+auditFrames : (layouts : LayoutTable) -> (counted : Counted layouts originalGraph) -> (m : UIRModule) ->
+              LinkedProof PhPostFrames imports m -> FrameLoans layouts originalGraph counted m -> Check ()
+auditFrames layouts counted m linked loans = do
   let rows = activations loans
       suspended = SS.fromList (map (.original) (filter suspends rows))
+      participating : Activation -> List FnId
+      participating = \a => a.caller :: a.dispatch :: (case a.continuation of Continue fn => [fn]; _ => [])
       used = SS.fromList (concatMap participating rows)
       graphs = SM.fromList (mapMaybe (\g => if SS.contains g.fnId used
                                 then Just (g.fnId, index g) else Nothing) m.fns)
@@ -369,7 +360,8 @@ verifyFrameCredits layouts counted m linked loans = do
       targets = SM.fromList (mapMaybe (target graphs) rows)
       sources = foldl (collectSource suspended need) SM.empty (countedRows counted)
   claims <- foldlM (recordSite layouts sources targets graphs) SM.empty rows
-  firstResult (inspect claims (linkedSignatures linked)) (fragments loans)
+  firstResult (\f => mapFst (ErrOwnershipInFunction f.graph.fnName) (audit claims (linkedSignatures linked) f))
+              (fragments loans)
   where
     audit : Claims -> Callees -> Fragment -> Check ()
     audit claims sigs (Built g grants via) = do
@@ -382,7 +374,15 @@ verifyFrameCredits layouts counted m linked loans = do
           rights = { grants := pins, via := via } c.rights
       verifyRestored rights layouts sigs g facts ok
 
-    inspect : Claims -> Callees -> Fragment -> Check ()
-    inspect claims sigs f = case audit claims sigs f of
-      Left err => Left (ErrOwnershipInFunction f.graph.fnName err)
-      Right () => Right ()
+export
+data FrameReceipt : (0 linked : LinkedProof PhPostFrames imports m) ->
+                    (0 loans : FrameLoans table original counted m) -> Type where
+  Paid : (0 ok : auditFrames table counted m linked loans = Right ()) -> FrameReceipt linked loans
+
+export
+verifyFrameCredits : (layouts : LayoutTable) -> (counted : Counted layouts original) -> (m : UIRModule) ->
+  (linked : LinkedProof PhPostFrames imports m) -> (loans : FrameLoans layouts original counted m) ->
+  Either OwnershipError (FrameReceipt linked loans)
+verifyFrameCredits layouts counted m linked loans with (auditFrames layouts counted m linked loans) proof ok
+  _ | Left err = Left err
+  _ | Right () = Right (Paid ok)

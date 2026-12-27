@@ -202,15 +202,15 @@ verifyLinearMoves updates fg = do
         pure (if any (\x => elem buf x.src) body then count else S count)
       _ => pure (S count)) 0 updates
 
-lower : STRef s ArraysStats -> (f : FnGraph) -> (Nat, List UOpId) -> ST s (Edit PhPostDefunc plain f)
+lower : STRef s ArraysStats -> (f : FnGraph) -> (Nat, List UOpId) -> ST s (Edit Nothing PhPostDefunc plain f)
 lower stats f (limit, updates) = fuse limit 0 f keep
   where
-    finish : Nat -> FnGraph -> Edit PhPostDefunc plain f -> ST s (Edit PhPostDefunc plain f)
+    finish : Nat -> FnGraph -> Edit Nothing PhPostDefunc plain f -> ST s (Edit Nothing PhPostDefunc plain f)
     finish n g edit = do
       moves <- verifyLinearMoves updates g
       modifySTRef stats (\st => MkArraysStats (st.arrayBuildsLowered + n) (st.larrayMovesVerified + moves))
       pure edit
-    fuse : Nat -> Nat -> FnGraph -> Edit PhPostDefunc plain f -> ST s (Edit PhPostDefunc plain f)
+    fuse : Nat -> Nat -> FnGraph -> Edit Nothing PhPostDefunc plain f -> ST s (Edit Nothing PhPostDefunc plain f)
     fuse Z n g edit = finish n g edit
     fuse (S k) n g edit = do
       Just (count, next) <- fusePulls g | Nothing => finish n g edit
@@ -219,12 +219,12 @@ lower stats f (limit, updates) = fuse limit 0 f keep
 
 export
 runArraysPassWithStats : (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
-  (input : Unboxed m) -> Change src PhPostDefunc PhPostArrays (unboxedModule input) (\(r : (UIRModule, ArraysStats)) => fst r)
+  (input : Unboxed m) -> Change src Nothing PhPostDefunc PhPostArrays (unboxedModule input) (\(r : (UIRModule, ArraysStats)) => fst r)
 runArraysPassWithStats {hw} src input = runST (\s => do
   let before = unboxedModule input
   IsFalse _ <- pure (decideBool (allList (isNothing . arrayWork) before.fns))
     | IsTrue idle => pure (Revised (before, zeroArraysStats) (noArrayWork before idle))
   stats <- newSTRef {s} zeroArraysStats
   done <- sweep {stable = \f => arrayWork f = Nothing} {task = \_ => (Nat, List UOpId)}
-                src hw PhPostDefunc before (pure . planned . arrayWork) (lower stats) (\_ => pure ())
+                src Nothing PhPostDefunc before (pure . planned . arrayWork) (lower stats) (\_ => pure ())
   pure (Revised (output done, !(readSTRef stats)) (compose (evidence done))))

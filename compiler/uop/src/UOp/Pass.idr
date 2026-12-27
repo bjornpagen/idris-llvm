@@ -6,20 +6,20 @@ import public Front
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.Layout
 import public UOp.Pass.Sweep
 import UOp.TargetProofs
 
 %default total
 
--- The observer is fixed by the receiving stage. A pass cannot hand back
--- a linked graph and a revision of a different projection of its answer.
+-- The receiving stage fixes the placement and the projection of the answer.
 public export
 data Change : {0 chip : HwTarget} -> {0 imports : RustRegistry} ->
-              (0 source : SourceGraph chip imports) -> (0 p, q : Phase) ->
+              (0 source : SourceGraph chip imports) -> (0 place : Maybe LayoutTable) -> (0 p, q : Phase) ->
               (0 before : UIRModule) -> (0 graph : a -> UIRModule) -> Type where
   Revised : {0 source : SourceGraph chip imports} -> (answer : a) ->
-            (0 meaning : Revision source chip p q before (graph answer)) ->
-            Change source p q before graph
+            (0 meaning : Revision source place p q before (graph answer)) ->
+            Change source place p q before graph
 
 namespace Pipeline
   public export

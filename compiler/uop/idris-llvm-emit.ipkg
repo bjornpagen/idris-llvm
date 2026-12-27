@@ -9,7 +9,7 @@ brief = "Typed planning, LLVM emission and replay"
 
 sourcedir = "src"
 builddir = "build/pipeline"
-depends = base, idris-linear, idris-array, idris-concurrency, idris-llvm-pipeline
+depends = base, idris-linear, idris-array, idris-concurrency, idris-llvm-pipeline, idris-llvm-checker
 
 modules
   = UOp.Schedule.Legality, UOp.Schedule.Search

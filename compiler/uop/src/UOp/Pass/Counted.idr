@@ -17,7 +17,6 @@ import UOp.Op
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
-import UOp.Pass.Sweep
 import UOp.Pass.Tail
 import UOp.Switch
 import UOp.TargetProofs
@@ -601,7 +600,7 @@ ranges m folds = scan (SM.fromList (mapMaybe store folds)) m.fns
     scan acc [] = acc
     scan acc (g :: gs) = if null acc then acc else scan (foldl (recordStart g) acc g.nodes) gs
 
-realizeFold : Origins -> (f : FnGraph) -> OrderedFold -> ST s (Edit f)
+realizeFold : Origins -> (f : FnGraph) -> OrderedFold -> ST s (Edit (Just layouts) PhPostTRMC plain f)
 realizeFold starts f plan =
   let range = case SM.lookup f.fnId starts of
                 Just (_, True) => storeRange plan
@@ -611,18 +610,19 @@ realizeFold starts f plan =
             Nothing => case closed plan of
               Just c => c
               Nothing => serial plan
-  in pure (Replace g.root g.nodes g.regions)
+  in pure (offer g %search)
 
 export
 lowerCountedLoops : (0 src : SourceGraph hw imports) -> (layouts : LayoutTable) ->
-  {0 program : VerifiedModule PhPostMemory imports} -> (tails : TailRun cfg program layouts) ->
-  Change src PhPostTRMC PhPostTRMC (fst (tailOutput tails)) (the (UIRModule -> UIRModule) id)
-lowerCountedLoops src layouts tails = let m = fst (tailOutput tails) in case mapMaybe orderedFold m.fns of
-  [] => Revised m unchanged
+  {0 before : UIRModule} ->
+  Change src (Just layouts) PhPostMemory PhPostTRMC before (\(r : (UIRModule, TailStats, List OptNote)) => fst r) ->
+  Change src (Just layouts) PhPostMemory PhPostTRMC before (\(r : (UIRModule, TailStats, List OptNote)) => fst r)
+lowerCountedLoops src layouts tails@(Revised (m, stats, notes) prior) = case mapMaybe orderedFold m.fns of
+  [] => tails
   folds => runST (\s => do
     let b = hwBackend layouts.target
         starts = if b == BackendCpu || b == BackendWasm64 then ranges m folds else SM.empty
         jobs = SM.fromList (map (\f => (f.source.fnId, f)) folds)
     done <- sweep {s} {stable = \f => SM.lookup f.fnId jobs = Nothing} {task = \_ => OrderedFold}
-                  m (\f => pure (planned (SM.lookup f.fnId jobs))) (realizeFold starts) (\_ => pure ())
-    pure (Revised (output done) (evidence done)))
+                  src (Just layouts) PhPostTRMC m (\f => pure (planned (SM.lookup f.fnId jobs))) (realizeFold starts) (\_ => pure ())
+    pure (Revised (output done, stats, notes) (compose prior (evidence done))))

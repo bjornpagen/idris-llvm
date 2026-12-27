@@ -7,6 +7,8 @@ module UOp.Emit.Driver
 
 import Data.Bits
 import Data.Buffer
+import Data.DPair
+import Idris.Snapshot
 import Data.List
 import Data.List1
 import Data.Maybe
@@ -1430,11 +1432,14 @@ outputFile action cli =
     Single NativeAsm => text
     Single LlvmText => text
 
--- No option, target, binding, grant or graph can be exchanged after lowering.
+public export
+Translation : BuildInputs -> CheckedWorld -> Type
+Translation i w = Subset (SourceGraph i.profile.hw i.leaves)
+                         (\src => (src.intent = execution i, src.interpretation.producers = producerKeys w))
+
 export
-runModuleTraced : TimeTracer -> (inputs : BuildInputs) -> (src : SourceGraph inputs.profile.hw inputs.leaves) ->
-                  (0 exact : src.intent = execution inputs) -> Build ()
-runModuleTraced tracer (Admitted env imports providers) src exact = do
+runModuleTraced : TimeTracer -> (i : BuildInputs) -> Exists (Translation i) -> Build ()
+runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element src (exact, producers))) = do
   Just permission <- authorizeOutput env.profile.hw env.cli.outputPath src | Nothing => pure ()
   when env.options.dumpUir $ putStr (printModuleAscii src.input.mod)
   let cli = env.cli
@@ -1444,10 +1449,10 @@ runModuleTraced tracer (Admitted env imports providers) src exact = do
   dest <- liftEither (destination (hwBackend tp.hw) product cli.emit env.budget)
   scheduled <- stage "middle.defunc_inline_arrays" [("fns", show (length src.input.mod.fns))]
                  (\() => prepareArrays opts tp.hw imports src)
-  rewritten <- stage "middle.rewrite_caf_str_susp" [("fns", show (length (arrayModule scheduled).fns))]
-                 (\() => rewriteArrays imports scheduled)
-  prepared <- stage "middle.layout_perceus_reuse" [] (\() => prepareMemory src rewritten)
-  planned <- stage "middle.tail_frames_verify" [] (\() => planFrames prepared)
+  memory <- stage "middle.rewrite_caf_str_susp" [("fns", show (length (arrayModule scheduled).fns))]
+              (\() => finishProgram src scheduled)
+  frames <- stage "middle.layout_perceus_reuse" [] memory
+  planned <- stage "middle.tail_frames_verify" [] frames
   let mod = emissionModule planned
   when cli.showStats $ ignore (fPutStrLn stderr (show (pipelineStats planned)))
   when cli.dumpLayout $ ignore (fPutStr stderr (dumpLayoutTable (emissionLayouts planned)))

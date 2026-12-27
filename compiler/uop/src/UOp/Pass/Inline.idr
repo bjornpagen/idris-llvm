@@ -586,7 +586,7 @@ planBody st edges held = do
 planWorkers : (0 src : SourceGraph hw registry) -> OptNotesConfig -> (imports : RustRegistry) ->
               {auto 0 same : registry = imports} -> (input : Program PhPostDefunc imports) ->
               (0 ok : LinkedProof PhPostDefunc imports (programModule input)) ->
-              Either InlineFailure (Change src PhPostDefunc PhPostDefunc (programModule input)
+              Either InlineFailure (Change src Nothing PhPostDefunc PhPostDefunc (programModule input)
                 (\(r : (ConstructorPlan imports, List OptNote)) => programModule (fst r).program))
 planWorkers src cfg imports input valid = do
   -- Fresh ids have distinct decimal stems. An underscore suffix can
@@ -1893,7 +1893,7 @@ runInlinePeelST env components = do
 -- Prepare every definition against the same constructor rows. Cleanup
 -- changes the call graph, so only its result can supply edges to peeling.
 inlineRound : (0 src : SourceGraph hw reg) -> OptNotesConfig -> (plan : ConstructorPlan reg) ->
-              (List FnId, Reentries) -> Change src PhPostDefunc PhPostDefunc (programModule plan.program)
+              (List FnId, Reentries) -> Change src Nothing PhPostDefunc PhPostDefunc (programModule plan.program)
                 (\(r : (Program PhPostDefunc reg, InlineStats, (List FnId, Reentries), List OptNote)) =>
                   programModule (fst r))
 inlineRound src noteCfg plan (pinned, reentries) = runST (\s => do
@@ -1972,7 +1972,7 @@ record Batch (0 imports : RustRegistry) where
 refine : (0 src : SourceGraph hw reg) -> OptNotesConfig -> (imports : RustRegistry) ->
          {auto 0 same : reg = imports} -> (List FnId, Reentries) -> (plan : ConstructorPlan imports) ->
          (0 smaller : SizeAccessible (calls (programModule plan.program))) ->
-         Either InlineFailure (Change src PhPostDefunc PhPostDefunc (programModule plan.program)
+         Either InlineFailure (Change src Nothing PhPostDefunc PhPostDefunc (programModule plan.program)
            (\(out : Batch imports) => programModule out.program))
 refine src cfg imports pinned plan (Access nextRound) = do
   let Revised (m, stats, next, notes) spliced = inlineRound src cfg plan pinned
@@ -2004,7 +2004,7 @@ runInlining : (0 src : SourceGraph hw reg) -> (cfg : OptNotesConfig) -> (imports
               {auto 0 same : reg = imports} -> {0 p : Program PhPostDefunc imports} ->
               (1 job : Pipeline.Start StartInline cfg p) ->
               (0 ok : LinkedProof PhPostDefunc imports (programModule p)) ->
-              Either InlineFailure (Change src PhPostDefunc PhPostDefunc (programModule p)
+              Either InlineFailure (Change src Nothing PhPostDefunc PhPostDefunc (programModule p)
                 (\(result : Inlined imports p) => fst result.inlinedModule))
 runInlining src cfg imports job ok = takeInput job (\(Given program) => do
   Revised (plan, prior) a <- planWorkers src cfg imports program ok

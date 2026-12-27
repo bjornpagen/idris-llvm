@@ -25,7 +25,6 @@ import UOp.Pass.InlineEnv
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
-import UOp.Pass.Sweep
 import UOp.Pass.TailLoop
 import UOp.Pass.TailTrmc
 
@@ -265,12 +264,12 @@ usesOf formals uses callers f = do
       pure (map S pos)) dst n.src
     pure ()
 
-prepareCalls : Demands -> UIRModule
-prepareCalls demands =
+projectFormals : Demands -> ST s (Maybe (List FnGraph))
+projectFormals demands =
   let m = demandProgram demands
       (rows, count) = indexFormals demands
-  in if null rows then m else runST (\s => do
-    uses <- newSTIdTable {s} count Z
+  in if null rows then pure Nothing else do
+    uses <- newSTIdTable count Z
     callers <- newSTNatMap count
     forEachST m.fns (usesOf (factsFrom Nothing m.nextFn (map (map Just) rows)) uses callers)
     dead <- newVisitWorklist count
@@ -284,7 +283,7 @@ prepareCalls demands =
         writeIdTable uses k n
         whenST (n == 0) (do _ <- pushWorklist dead k; pure ())
     masks <- foldListST (collect dead) [] rows
-    pure (if null masks then m else { fns $= map (projectCalls (factsFrom Nothing m.nextFn masks)) } m))
+    pure (if null masks then Nothing else Just (map (projectCalls (factsFrom Nothing m.nextFn masks)) m.fns))
   where
     collect : STWorklist Nat s VisitOnce -> List (FnId, Maybe CallMask) -> (FnId, Formals demands) ->
               ST s (List (FnId, Maybe CallMask))
@@ -312,7 +311,8 @@ prepareDefuncCallsST input = do
   let source = input.mod.fns
   Right packed <- ifST (allList packedSource source) (pure (Right source)) (mapCheckedST (\f =>
     ifST (packedSource f) (pure (Right f)) (packSourceST f)) source) | Left err => pure (Left err)
-  pure (Right (prepareCalls (observeCalls ({ fns := packed } input.mod))))
+  projected <- projectFormals (observeCalls ({ fns := packed } input.mod))
+  pure (Right ({ fns := fromMaybe packed projected } input.mod))
 
 -- An empty join returning its sole owned parameter is the same exit.
 -- Cache each answer, marking a pending chain false so cycles never qualify.
@@ -342,7 +342,8 @@ inspectCalls f = pure (case decideBool (hasCall f) of
   IsFalse none => Reuse none
   IsTrue seen => Run (HasSite seen))
 
-markTailCallsInFnST : STMap FnId s FnGraph -> (f : FnGraph) -> CallSite f -> ST s (Edit f)
+markTailCallsInFnST : STMap FnId s FnGraph -> (f : FnGraph) -> CallSite f ->
+                      ST s (Edit (Just layouts) PhPostArrays plain f)
 markTailCallsInFnST bodies f (HasSite _) = do
   arena <- loadFnArenaST f
   nCap <- readSTRef arena.nextNode
@@ -367,16 +368,15 @@ markTailCallsInFnST bodies f (HasSite _) = do
       putNodeST arena (mkTermNode term.nodeId term.home call.src (InstTailCall fn)).node
       setBitST removed v
       writeSTRef edited True
-  True <- readSTRef edited | False => pure Keep
-  g <- compactFnArenaST arena removed
-  pure (Replace g.root g.nodes g.regions)
+  True <- readSTRef edited | False => pure keep
+  pure (offer !(compactFnArenaST arena removed))
 
-exposeTailCalls : UIRModule -> UIRModule
-exposeTailCalls m = runST $ \s => do
-  bodies <- indexFnsST {s} m
-  done <- sweep {stable = \f => hasCall f = False} {task = \f => CallSite f}
-                m inspectCalls (markTailCallsInFnST bodies) (\_ => pure ())
-  pure (output done)
+exposeTailCalls : (0 src : SourceGraph hw imports) -> (0 layouts : LayoutTable) -> (m : UIRModule) ->
+                  ST s (Completed src (Just layouts) PhPostArrays m)
+exposeTailCalls src layouts m = do
+  bodies <- indexFnsST m
+  sweep {stable = \f => hasCall f = False} {task = CallSite}
+        src (Just layouts) PhPostArrays m inspectCalls (markTailCallsInFnST bodies) (\_ => pure ())
 
 -- Flat O(1) Linear.ST interprocedural borrow inference
 
@@ -651,18 +651,20 @@ applyBorrowToFn candBorrow meta = do
       replaceRoot r = if r.rgnId == root.rgnId then { args := args } root else r
   pure ({ regions $= map replaceRoot } meta.fg, S n)
 
-||| The slots and rewritten operands belong to this inference run.
-||| Only the function id crosses into a different run.
+||| The slot index and its rewritten callers leave inference together.
 export
-data CalleeModes = Resolved (DenseIndex FnId (List BlockArg, List (UOpId, Nat)))
+data CalleeModes = Resolved UIRModule (DenseIndex FnId (List BlockArg, List (UOpId, Nat)))
+
+export calleeGraph : CalleeModes -> UIRModule
+calleeGraph (Resolved m _) = m
 
 export
 calleeArgs : FnId -> CalleeModes -> Maybe (List BlockArg)
-calleeArgs fn (Resolved rows) = map fst (denseLookup fn rows)
+calleeArgs fn (Resolved _ rows) = map fst (denseLookup fn rows)
 
 export
 calleeParamCtors : FnId -> CalleeModes -> List (UOpId, Nat)
-calleeParamCtors fn (Resolved rows) = maybe [] snd (denseLookup fn rows)
+calleeParamCtors fn (Resolved _ rows) = maybe [] snd (denseLookup fn rows)
 
 -- An acyclic tail call passing an owned local value to a read-only callee's
 -- borrowed parameter is demoted to Call + Return so Perceus frees the value
@@ -719,10 +721,18 @@ preparedCallsWithNotes : (0 src : SourceGraph hw imports) ->
                          (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (table : LayoutTable) ->
                          {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, table) d) ->
                          (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
-                         Change src PhPostArrays PhPostArrays (demandProgram d)
-                           (\(r : (CalleeModes, UIRModule, Nat, List OptNote)) => fst (snd r))
+                         Change src (Just table) PhPostArrays PhPostArrays (demandProgram d)
+                           (\(r : (CalleeModes, Nat, List OptNote)) => calleeGraph (fst r))
 preparedCallsWithNotes src noteCfg protected layouts job _ = takeInput job (\(Given boundaries) => runST (\s => do
-    let mod = exposeTailCalls (prepareCalls boundaries)
+    projected <- projectFormals {s} boundaries
+    let input = demandProgram boundaries
+        formals : Completed src (Just layouts) PhPostArrays input
+        formals = case projected of
+          Nothing => Closed input unchanged
+          Just fs => Closed ({ fns := fs } input)
+    tails <- exposeTailCalls src layouts (output formals)
+    let prepared = followedBy formals tails
+        mod = output prepared
     (env, totP) <- buildBorrowEnv {s} noteCfg boundaries mod layouts
     nFns <- lenSTVec env.fnMetas
     adj <- newSTIdTable nFns (the (List Nat) [])
@@ -832,4 +842,4 @@ preparedCallsWithNotes src noteCfg protected layouts job _ = takeInput job (\(Gi
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
     calls <- freezeSTArray rows
     notes <- readOptNotesST env.optNotes
-    pure (Revised (Resolved (MkDenseIndex calls), { fns := fns' } mod, cnt, notes))))
+    pure (Revised (Resolved ({ fns := fns' } mod) (MkDenseIndex calls), cnt, notes) (compose (evidence prepared)))))

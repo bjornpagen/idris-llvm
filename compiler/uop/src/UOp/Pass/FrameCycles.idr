@@ -725,7 +725,7 @@ lowerCyclicSccST sccId layouts cycle next fns roles evidence = do
 public export
 runFrameCyclePlanningWithStats : (0 src : SourceGraph hw imports) -> (source : UIRModule) ->
   (layouts : LayoutTable) -> (counted : Counted layouts source) ->
-  Either FrameError (Change src PhPostTRMC PhPostFrames source
+  Either FrameError (Change src (Just layouts) PhPostTRMC PhPostFrames source
     (\(r : (m : UIRModule ** (FrameStats, FrameLoans layouts source counted m))) => fst r))
 runFrameCyclePlanningWithStats src mod0 layouts counted = runST (\s => do
   let end = mod0.nextFn

@@ -351,10 +351,10 @@ unboxedStats (ColumnsReady _ stats) = stats
 
 -- Each split consumes a distinct original build. New columns are scalar.
 -- Re-read uses after each change, including earlier declined roots.
-unbox : List (Nat, List (List Ty)) -> STRef s SoAStats -> (f : FnGraph) -> Candidate -> ST s (Edit PhPostDefunc plain f)
+unbox : List (Nat, List (List Ty)) -> STRef s SoAStats -> (f : FnGraph) -> Candidate -> ST s (Edit Nothing PhPostDefunc plain f)
 unbox sums stats f = go f.nodes f keep
   where
-    go : List UOpNode -> FnGraph -> Edit PhPostDefunc plain f -> Candidate -> ST s (Edit PhPostDefunc plain f)
+    go : List UOpNode -> FnGraph -> Edit Nothing PhPostDefunc plain f -> Candidate -> ST s (Edit Nothing PhPostDefunc plain f)
     go [] _ edit _ = pure edit
     go (_ :: left) fg edit c = do
       gi <- buildGraphIndexST fg
@@ -369,10 +369,10 @@ unbox sums stats f = go f.nodes f keep
 export
 runSoAUnbox : (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
               (1 job : Pipeline.Start ColumnsAt () m) ->
-              Change src PhPostDefunc PhPostDefunc m.mod (\(r : Unboxed m) => unboxedModule r)
+              Change src Nothing PhPostDefunc PhPostDefunc m.mod (\(r : Unboxed m) => unboxedModule r)
 runSoAUnbox {hw} src job = takeInput job (\(Given checked) => runST (\s => do
     stats <- newSTRef {s} zeroSoAStats
     done <- sweep {stable = \f => firstCandidate checked.mod.sums f.nodes = Nothing} {task = \_ => Candidate}
-                  src hw PhPostDefunc checked.mod (\f => pure (planned (firstCandidate checked.mod.sums f.nodes)))
+                  src Nothing PhPostDefunc checked.mod (\f => pure (planned (firstCandidate checked.mod.sums f.nodes)))
                   (unbox checked.mod.sums stats) (\_ => pure ())
     pure (Revised (ColumnsReady (output done) !(readSTRef stats)) (evidence done))))

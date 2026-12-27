@@ -1,8 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Transfer the fields of a fresh result to its sole consumer. The
-||| producer keeps its original parameters and their ownership obligations.
-||| Additional live values travel unchanged along its tail edges.
+||| Transfer a result to its sole consumer, retaining the producer's ownership obligations.
 module UOp.Pass.DirectResult
 
 import Data.List
@@ -11,16 +9,13 @@ import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
-import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
-import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.FoldPlan
+import UOp.Pass.FrameCredits
 import UOp.Pass.FrameCycles
 import UOp.Pass.InlineGraph
-import UOp.Pass.Layout
-import UOp.Pass.ExpandReuse
 import UOp.Pass.STTables
 import UOp.Pass.StaticPromote
 import UOp.Pass.Tail
@@ -76,9 +71,7 @@ producer g = do
       [v] <- pure ret.src | _ => Nothing
       con <- SM.lookup v nm
       case con.instr of
-        InstConst (CAtom s cid) => do
-          guard (s == sid)
-          pure (Returns cid v ret [])
+        InstConst (CAtom s cid) => Returns cid v ret [] <$ guard (s == sid)
         InstCon s cid FreshCell => do
           guard (s == sid && con.home == ret.home && not (null con.src))
           r <- SM.lookup ret.home rm
@@ -165,8 +158,7 @@ plan : FnGraph -> UOpNode -> Producer -> Maybe Transfer
 plan g call p = do
   root <- fastRootRegion g
   guard (null root.decls)
-  let (pre, suffix) = break (== call.nodeId) root.stmts
-  (_ :: post) <- pure suffix | _ => Nothing
+  let (pre, _ :: post) = break (== call.nodeId) root.stmts | _ => Nothing
   let early = SS.fromList pre
       kept = filter (\n => n.home == g.root && (SS.contains n.nodeId early || (n.op == OpConst && isImmortalVal n))) g.nodes
       ids = SS.fromList (root.params ++ map (.nodeId) kept)
@@ -258,75 +250,64 @@ lower tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFunction g.fn
     move : (UOpId -> Either VerifyError UOpId) -> RegionId -> UOpNode -> Either VerifyError UOpNode
     move rename home n = [| (\u, xs => relabelNode u home n xs) (rename n.nodeId) (remapSrcM rename n.src) |]
 
--- A transfer commits to a tail edge without a cell. An observation
--- commits to the scalar interface chosen by its original consumer.
--- The second may have an ordinary continuation or a frame wrapper.
+-- A framed observation keeps its scalar interface. A transfer must remain a tail edge.
 data ReturnLaw = TransferFields Nat | ObserveAs Ty FoldForm
+Footprint : Type
+Footprint = SM.SortedMap FnId (String, ReturnLaw)
+routes : PromotedCalls imports -> Either DirectError (Maybe (Demands, Footprint))
 
 export
-data DirectReturns = CheckedReturns (SM.SortedMap FnId (String, ReturnLaw))
+data DirectReturns : (0 src : SourceGraph hw imports) -> (0 calls : PromotedCalls imports) -> (0 selected : Demands) -> Type where
+  CheckedReturns : (laws : Footprint) ->
+    (0 exact : map (fromMaybe (originalCalls calls, SM.empty)) (routes calls) = Right (selected, laws)) ->
+    DirectReturns src calls selected
 
-export
-noDirectReturns : DirectReturns
-noDirectReturns = CheckedReturns SM.empty
-
-export
-isDirectTransfer : DirectReturns -> FnId -> Bool
-isDirectTransfer (CheckedReturns promised) fn = case SM.lookup fn promised of
+export isDirectTransfer : DirectReturns src calls selected -> FnId -> Bool
+isDirectTransfer (CheckedReturns promised _) fn = case SM.lookup fn promised of
   Just (_, TransferFields _) => True
   _ => False
 
-export
-checkDirectReturns : DirectReturns -> (m : UIRModule) -> FrameLoans table originalGraph credits m ->
-                     Either DirectError ()
-checkDirectReturns (CheckedReturns promised) m loans =
+auditReturns : DirectReturns src calls selected -> (m : UIRModule) -> FrameLoans table original credits m -> Either DirectError ()
+auditReturns (CheckedReturns promised _) m loans =
   if null promised then Right () else do
-    let wrappers = foldl (\s, a => case a.continuation of
-          Sentinel => if isJust (SM.lookup a.original promised) then SM.insert a.caller () s else s
-          _ => s) SM.empty (activations loans)
-        seen = foldl (collect wrappers) SM.empty m.fns
-        entries = foldl (entry seen) SM.empty (activations loans)
+    let wrappers = mapMaybe sentinel (activations loans)
+        callers = SS.fromList (map (.caller) wrappers)
+        seen = SM.fromList [(g.fnId, g) | g <- m.fns, SS.contains g.fnId callers || isJust (SM.lookup g.fnId promised)]
+        entries = SM.fromList (mapMaybe (entry seen) wrappers)
     reached <- runST (\s => do
-      incoming <- newSTRef {s} (Right SM.empty)
+      incoming <- newSTRef {s} (Right SS.empty)
       forEachST m.fns (\f => forEachCallST f (\callee, tail =>
         modifySTRef incoming (\state => state >>= visit entries f callee tail)))
       readSTRef incoming)
     traverse_ (check seen reached) (SM.toList promised)
   where
-    -- A framed recursive family has two real entry points. Recover
-    -- the internal one from the verified sentinel and its actual call.
-    -- The wrapper's own hop never witnesses an incoming observation.
-    entry : SM.SortedMap FnId FnGraph -> SM.SortedMap FnId FnId -> Activation -> SM.SortedMap FnId FnId
-    entry seen entries a = case a.continuation of
-      Sentinel => fromMaybe entries $ do
-        (_, ObserveAs _ ScalarWorker) <- SM.lookup a.original promised | _ => Nothing
-        wrapper <- SM.lookup a.caller seen
-        site <- lookupNode a.site wrapper.nodes
-        InstCall target <- pure site.instr | _ => Nothing
-        pure (SM.insert target a.original entries)
-      _ => entries
+    -- Only the sentinel's actual call identifies the worker behind a scalar wrapper.
+    sentinel : Activation -> Maybe Activation
+    sentinel a = do
+      Sentinel <- pure a.continuation | _ => Nothing
+      (_, ObserveAs _ ScalarWorker) <- SM.lookup a.original promised | _ => Nothing
+      pure a
+    entry : SM.SortedMap FnId FnGraph -> Activation -> Maybe (FnId, FnId)
+    entry seen a = do
+      wrapper <- SM.lookup a.caller seen
+      InstCall target <- map (.instr) (lookupNode a.site wrapper.nodes) | _ => Nothing
+      pure (target, a.original)
 
-    visit : SM.SortedMap FnId FnId -> FnGraph -> FnId -> Bool -> SM.SortedMap FnId () ->
-            Either DirectError (SM.SortedMap FnId ())
+    visit : SM.SortedMap FnId FnId -> FnGraph -> FnId -> Bool -> SS.SortedSet FnId -> Either DirectError (SS.SortedSet FnId)
     visit entries f callee tail acc = let owner = f.fnId in case SM.lookup callee promised of
       Nothing => Right $ case SM.lookup callee entries of
-        Just outer => if tail && owner /= outer && owner /= callee then SM.insert outer () acc else acc
+        Just outer => if tail && owner /= outer && owner /= callee then SS.insert outer acc else acc
         Nothing => acc
-      Just (name, law) =>
-        let next = if owner == callee then acc else SM.insert callee () acc
-        in case law of
-          ObserveAs _ _ => Right next
-          TransferFields _ =>
-            if tail then Right next else Left (LostTail f.fnName name)
+      Just (name, law) => do
+        case law of
+          TransferFields _ => unless tail (Left (LostTail f.fnName name))
+          ObserveAs _ _ => Right ()
+        Right (if owner == callee then acc else SS.insert callee acc)
 
-    collect : SM.SortedMap FnId () -> SM.SortedMap FnId FnGraph -> FnGraph -> SM.SortedMap FnId FnGraph
-    collect wrappers fs g =
-      if isJust (SM.lookup g.fnId promised) || isJust (SM.lookup g.fnId wrappers)
-        then SM.insert g.fnId g fs else fs
-    check : SM.SortedMap FnId FnGraph -> SM.SortedMap FnId () -> (FnId, String, ReturnLaw) -> Either DirectError ()
+    check : SM.SortedMap FnId FnGraph -> SS.SortedSet FnId -> (FnId, String, ReturnLaw) -> Either DirectError ()
     check seen reached (fn, name, law) = do
       Just g <- pure (SM.lookup fn seen) | Nothing => Left (LostWorker name)
-      Just () <- pure (SM.lookup fn reached) | Nothing => Left (LostIncoming name)
+      unless (SS.contains fn reached) (Left (LostIncoming name))
       case law of
         ObserveAs ty form => do
           when (g.retTy /= ty) (Left (LostResult name ty g.retTy))
@@ -339,15 +320,14 @@ checkDirectReturns (CheckedReturns promised) m loans =
 record Changes where
   constructor Changed
   bodies : SM.SortedMap FnId FnGraph
-  obligations : SM.SortedMap FnId (String, ReturnLaw)
+  obligations : Footprint
 
-routeDirect : Demands -> Either DirectError (Maybe (Demands, DirectReturns))
+routeDirect : Demands -> Either DirectError (Maybe (Demands, Footprint))
 routeDirect demands = do
   let m = demandProgram demands
       workers = SM.fromList (mapMaybe candidate m.fns)
   if null workers then pure Nothing else do
-    -- Frame splitting renames workers and converts outgoing transfers into
-    -- calls that resume a return dispatcher. Neither endpoint may be split.
+    -- A frame split would replace the promised transfer with a dispatcher call.
     let groups = nonTailGroups m
         framed = SM.fromList groups
         eligible = \g => isNothing (SM.lookup g.fnId framed) && not (isGpuKernelFn g)
@@ -355,20 +335,16 @@ routeDirect demands = do
     changes <- foldlM (process direct) (Changed SM.empty SM.empty) (filter eligible m.fns)
     let body = \g => fromMaybe g (SM.lookup g.fnId changes.bodies)
     if null changes.obligations then pure Nothing
-      else pure (Just (observeCalls ({ fns $= map body } m), CheckedReturns changes.obligations))
+      else pure (Just (observeCalls ({ fns $= map body } m), changes.obligations))
   where
-    safe : Ty -> Bool
-    safe = not . isStrictlyLinearTy
-
     candidate : FnGraph -> Maybe (FnId, Producer)
-    candidate f = do
-      guard (soleConsumer demands f.fnId)
-      (f.fnId,) <$> producer f
+    candidate f = if soleConsumer demands f.fnId then (f.fnId,) <$> producer f else Nothing
 
     siteAt : Changes -> FnGraph -> (UOpNode, Producer) -> Maybe Transfer
     siteAt done original (n, p) = do
       guard (isNothing (SM.lookup p.body.fnId done.bodies))
       let g = fromMaybe original (SM.lookup original.fnId done.bodies)
+          safe = not . isStrictlyLinearTy
       guard (n.ty == p.body.retTy && n.ty /= g.retTy && safe n.ty)
       t <- plan g n p
       guard (all (safe . snd) t.captures && all (safe . (.ty)) t.literals &&
@@ -376,42 +352,58 @@ routeDirect demands = do
       pure t
 
     process : SM.SortedMap FnId Producer -> Changes -> FnGraph -> Either DirectError Changes
-    process workers done g =
-      if isJust (SM.lookup g.fnId done.bodies) then Right done else
-        case fastRootRegion g of
-          Nothing => Right done
-          Just root => do
-            let select : UOpNode -> Maybe (UOpId, UOpNode, Producer)
-                select = \n => do
-                  InstCall j <- pure n.instr | _ => Nothing
-                  guard (n.home == g.root)
-                  p <- SM.lookup j workers
-                  pure (n.nodeId, n, p)
-                calls = SM.fromList (mapMaybe select g.nodes)
-            if null calls then Right done else do
-              let visit = \acc, u => case SM.lookup u calls >>= siteAt acc g of
-                    Nothing => Right acc
-                    Just t => do
-                      (start, worker) <- lower t
-                      let fs = SM.insert g.fnId start (SM.insert worker.fnId worker acc.bodies)
-                      Right (Changed fs (SM.insert worker.fnId (worker.fnName, TransferFields t.worker.sid) acc.obligations))
-              out <- foldlM visit done (reverse root.stmts)
-              pure (case SM.lookup g.fnId out.bodies of
-                Nothing => out
-                Just f => { bodies $= SM.insert g.fnId (normalizeDenseIds f) } out)
+    process workers done g = do
+      Nothing <- pure (SM.lookup g.fnId done.bodies) | Just _ => Right done
+      Just root <- pure (fastRootRegion g) | Nothing => Right done
+      let select : UOpNode -> Maybe (UOpId, UOpNode, Producer)
+          select = \n => do
+            InstCall j <- pure n.instr | _ => Nothing
+            guard (n.home == g.root)
+            (\worker => (n.nodeId, n, worker)) <$> SM.lookup j workers
+          calls = SM.fromList (mapMaybe select g.nodes)
+          visit = \acc, u => case SM.lookup u calls >>= siteAt acc g of
+            Nothing => Right acc
+            Just t => do
+              (start, worker) <- lower t
+              let fs = SM.insert g.fnId start (SM.insert worker.fnId worker acc.bodies)
+              Right (Changed fs (SM.insert worker.fnId (worker.fnName, TransferFields t.worker.sid) acc.obligations))
+      if null calls then Right done else do
+        out <- foldlM visit done (reverse root.stmts)
+        pure ({ bodies $= SM.updateExisting normalizeDenseIds g.fnId } out)
 
-||| Even a fold-only change owes a transfer of the original promises.
-export
-routeResults : (0 src : SourceGraph hw imports) -> (calls : PromotedCalls imports) ->
-               Either DirectError (Change src PhPostArrays PhPostArrays (demandProgram (originalCalls calls))
-                 (\(r : (Demands, DirectReturns)) => demandProgram (fst r)))
-routeResults src calls = do
-  Just (m, observed) <- pure (synthesizeFolds calls) | Nothing => do
-    Just routed <- routeDirect (originalCalls calls)
-      | Nothing => Right (Revised (originalCalls calls, noDirectReturns) unchanged)
-    Right (Revised routed)
+routes calls = do
+  Just (m, observed) <- pure (synthesizeFolds calls) | Nothing => routeDirect (originalCalls calls)
   let next = observeCalls m
   routed <- routeDirect next
-  let (out, CheckedReturns transfers) = fromMaybe (next, noDirectReturns) routed
+  let (out, transfers) = fromMaybe (next, SM.empty) routed
       laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) transfers observed
-  pure (Revised (out, CheckedReturns laws))
+  pure (Just (out, laws))
+
+export
+routeResults : (0 src : SourceGraph hw imports) -> (calls : PromotedCalls imports) ->
+  {auto 0 law : {0 d : Demands} -> (0 routed : DirectReturns src calls d) ->
+                Revision src Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (demandProgram d)} ->
+  Either DirectError (Change src Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls))
+    (\(r : (d : Demands ** DirectReturns src calls d)) => demandProgram (fst r)))
+routeResults src calls {law} with (routes calls) proof exact
+  _ | Left err = Left err
+  _ | Right Nothing = Right (Revised (originalCalls calls ** CheckedReturns SM.empty (rewrite exact in Refl)) unchanged)
+  _ | Right (Just (d, laws)) =
+    let routed = the (DirectReturns src calls d) (CheckedReturns laws (rewrite exact in Refl)) in
+    Right (Revised (d ** routed) (law routed))
+
+export
+data DirectReceipt : (0 returns : DirectReturns src calls selected) -> (0 loans : FrameLoans table original credits m) -> Type where
+  Settled : {0 src : SourceGraph hw imports} -> {0 linked : LinkedProof PhPostFrames imports m} ->
+    (0 returns : DirectReturns src calls selected) -> (0 loans : FrameLoans table original credits m) ->
+    (0 paid : FrameReceipt linked loans) -> (0 path : Revision src (Just table) PhPostArrays PhPostTRMC (demandProgram selected) original) ->
+    (0 ok : auditReturns returns m loans = Right ()) -> DirectReceipt returns loans
+
+export
+checkDirectReturns : {0 src : SourceGraph hw imports} -> (returns : DirectReturns src calls selected) ->
+  (m : UIRModule) -> {0 linked : LinkedProof PhPostFrames imports m} -> (loans : FrameLoans table original credits m) ->
+  (0 paid : FrameReceipt linked loans) -> (0 path : Revision src (Just table) PhPostArrays PhPostTRMC (demandProgram selected) original) ->
+  Either DirectError (DirectReceipt returns loans)
+checkDirectReturns returns m loans paid path with (auditReturns returns m loans) proof ok
+  _ | Left err = Left err
+  _ | Right () = Right (Settled returns loans paid path ok)

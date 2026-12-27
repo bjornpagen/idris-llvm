@@ -16,7 +16,6 @@ import Data.List
 import Data.List1
 import Data.Maybe
 import Data.String
-import Front
 import Front.Contract
 import Front.Diag
 import Front.Holes
@@ -38,16 +37,11 @@ import System.Directory
 import System.File
 import System.File.Buffer
 import Typecomb.Core.Cursor
-import UOp.Arena
 import UOp.Emit.Delivery
-import UOp.Contract
 import UOp.Emit.Driver
 import UOp.Emit.TimeTrace
-import UOp.Op
 import UOp.Rust
-import UOp.TargetProofs
 import UOp.Typed
-import UOp.Types
 
 %default covering
 
@@ -106,13 +100,18 @@ prepare cfg inputPath = do
     setWorkingDir dir
     ctxtPathToNS fname
 
--- Use an isolated package context so a generated primitive cannot grant
--- permission for an extern pragma in an application module.
-compileBinding : SourceOptions -> String -> RustPackage -> Core ()
-compileBinding cfg dir pkg = do
+-- Each root has its own checker. A generated binding cannot grant
+-- permission for an extern pragma in the application.
+freshChecker : VerbosityLvl ->
+               ({auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} -> Core a) -> Core a
+freshChecker level run = do
   c <- newRef Ctxt !initDefs
   s <- newRef Syn initSyntax
-  o <- newRef ROpts (defaultOpts ErrorLvl)
+  o <- newRef ROpts (defaultOpts level)
+  run
+
+compileBinding : SourceOptions -> String -> RustPackage -> Core ()
+compileBinding cfg dir pkg = freshChecker ErrorLvl $ do
   configureLibraries cfg
   parts <- traverse intern (forget (Data.String.split (== '.') pkg.rootModule))
   let root = nsAsModuleIdent (nsOf parts)
@@ -121,8 +120,8 @@ compileBinding cfg dir pkg = do
   file <- nsToSource EmptyFC root
   buildAll [(root, file)]
 
-rustBindings : {auto c : Ref Ctxt Defs} -> SourceOptions -> BuildInputs -> Core ()
-rustBindings cfg inputs = whenJust inputs.bindings $ \native => do
+rustBindings : {auto c : Ref Ctxt Defs} -> BuildInputs -> Core ()
+rustBindings inputs = whenJust inputs.bindings $ \native => do
   -- Record the verified Rust package key on the checker session so every
   -- module's KT128 BuildKey invalidates automatically when a provider changes.
   updateSession ({ nativeSourceKey := Just native.sourceKey })
@@ -135,7 +134,7 @@ rustBindings cfg inputs = whenJust inputs.bindings $ \native => do
     buildBinding pkg = do
       dirs <- getDirs
       let dir = rustBuildDir dirs.build_dir pkg.digest
-      compileBinding cfg dir pkg
+      compileBinding inputs.options dir pkg
       addPackageDir (MkPackageDir pkg.rootModule Nothing (dir </> "ttc"))
 
 readSource : List String -> IO (Either FileError SourceBuf)
@@ -148,14 +147,11 @@ readSource acc = do
 
 -- Checking a draft neither publishes a TTC nor asks the backend for a
 -- representable entry point. The checker still checks every declaration.
-checkDraft : SourceOptions -> BuildInputs -> String -> Core (Either FrontErr ())
-checkDraft cfg inputs input = do
-  c <- newRef Ctxt !initDefs
-  s <- newRef Syn initSyntax
-  o <- newRef ROpts (defaultOpts ErrorLvl)
+checkDraft : BuildInputs -> String -> Core (Either FrontErr ())
+checkDraft inputs input = freshChecker ErrorLvl $ do
   catch (do
-    origin <- prepare cfg input
-    rustBindings cfg inputs
+    origin <- prepare inputs.options input
+    rustBindings inputs
     Right bytes <- coreLift (sourceFromFile input) | Left err => throw (FileErr input err)
     let report : GoalReporter
         report = \fc, name, locals, ty => do
@@ -163,7 +159,7 @@ checkDraft cfg inputs input = do
           coreLift (putStrLn goal)
     ignore (checkSource (Just report) origin input bytes)
     pure (Right ()))
-    (\err => Left <$> errorToRefusal cfg err)
+    (\err => Left <$> errorToRefusal inputs.options err)
 
 -- Describe the parsed root while its names and locations are still in
 -- scope. Both products then audit the full graph, including private imports.
@@ -178,14 +174,11 @@ loadContract origin input bytes = do
 
 -- Errors and spans are delivered on the same channel as a successful
 -- projection. A failed elaboration cannot publish a stale signature.
-checkInterface : SourceOptions -> BuildInputs -> String -> Core (Either FrontErr ())
-checkInterface cfg inputs input = do
-  c <- newRef Ctxt !initDefs
-  s <- newRef Syn initSyntax
-  o <- newRef ROpts (defaultOpts ErrorLvl)
-  origin <- prepare cfg input
+checkInterface : BuildInputs -> String -> Core (Either FrontErr ())
+checkInterface inputs input = freshChecker ErrorLvl $ do
+  origin <- prepare inputs.options input
   catch (do
-    rustBindings cfg inputs
+    rustBindings inputs
     Right bytes <- coreLift (readSource []) | Left err => throw (FileErr input err)
     (contract, dependencies, _) <- loadContract origin input bytes
     let (_, gd) = head (roots contract)
@@ -197,7 +190,7 @@ checkInterface cfg inputs input = do
     pure audited)
     (\err => do
       send (diagnostic origin (fromMaybe EmptyFC (getErrorLoc err)) !(Idris.Error.errorText err))
-      Left <$> errorToRefusal cfg err)
+      Left <$> errorToRefusal inputs.options err)
 
 checkProduct : SourceProduct -> SourceProduct -> String -> Either FrontErr ()
 checkProduct PublicLibrary MainProgram path =
@@ -218,30 +211,23 @@ endSpan tr name cat detail t0 = do
   t1 <- coreLift nowMicros
   coreLift (recordSpanUs tr name cat t0 t1 detail)
 
-Translation : BuildInputs -> Type
-Translation i = Subset (SourceGraph i.profile.hw i.leaves) (\src => src.intent = execution i)
-
 lowerSource : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> TimeTracer ->
-              (inputs : BuildInputs) -> Entry -> CheckedWorld -> String -> Core (Either FrontErr (Translation inputs))
+              (inputs : BuildInputs) -> Entry -> CheckedWorld -> String -> Core (Either FrontErr (Exists (Translation inputs)))
 lowerSource tracer inputs entry world path = do
   tLow <- beginSpan tracer
-  result <- lowerModule entry world path inputs.options.traceLower (execution inputs) inputs.profile.hw inputs.leaves
+  result <- lowerModule inputs entry world path
   endSpan tracer "front.lower" "front" [] tLow
-  pure result
+  pure (map (Evidence world) result)
 
 compileFile : TimeTracer -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
-              Core (Either FrontErr (Translation inputs))
-compileFile tracer inputs product inputPath buildDir = do
-  let cfg = inputs.options
-  c <- newRef Ctxt !initDefs
-  s <- newRef Syn initSyntax
-  o <- newRef ROpts (defaultOpts ErrorLvl)
+              Core (Either FrontErr (Exists (Translation inputs)))
+compileFile tracer inputs product inputPath buildDir = freshChecker ErrorLvl $ do
   catch (do
     Right () <- pure (checkProduct product (targetProduct inputs.profile) inputPath)
       | Left err => pure (Left err)
-    mainMod <- prepare cfg inputPath
+    mainMod <- prepare inputs.options inputPath
     setBuildDir buildDir
-    rustBindings cfg inputs
+    rustBindings inputs
     tElab <- beginSpan tracer
     (entry, world) <- case product of
       PublicLibrary => do
@@ -251,22 +237,18 @@ compileFile tracer inputs product inputPath buildDir = do
       MainProgram => (Program,) <$> Idris.ModTree.buildMain mainMod inputPath []
     endSpan tracer "front.elaborate" "front" [("file", inputPath)] tElab
     lowerSource tracer inputs entry world inputPath)
-    (\err => Left <$> errorToRefusal cfg err)
+    (\err => Left <$> errorToRefusal inputs.options err)
 
 -- Only the lowered program and resolved installation paths survive the
 -- session. The linker runs in the caller's directory, as for source files.
 compilePackage : TimeTracer -> PackageAction -> BuildInputs ->
-                 Core (Either FrontErr (Maybe (i : BuildInputs ** Translation i), Core ()))
-compilePackage tracer cmd inputs = do
-  let cfg = inputs.options
-      file = inputs.command.inputPath
-  c <- newRef Ctxt !initDefs
-  s <- newRef Syn initSyntax
-  o <- newRef ROpts (defaultOpts InfoLvl)
+                 Core (Either FrontErr (Maybe (i : BuildInputs ** Exists (Translation i)), Core ()))
+compilePackage tracer cmd inputs = freshChecker InfoLvl $ do
+  let file = inputs.command.inputPath
   catch (withCtxt $ do
-    configureInput cfg
+    configureInput inputs.options
     tPkg <- beginSpan tracer
-    (pkg, program) <- buildPackage file (rustBindings cfg inputs)
+    (pkg, program) <- buildPackage file (rustBindings inputs)
     endSpan tracer "front.build_package" "front" [("pkg", file)] tPkg
     publish <- case cmd of
       BuildPackage => pure (pure ())
@@ -277,7 +259,7 @@ compilePackage tracer cmd inputs = do
         let out = namedOutput app.destination inputs
         map (\source => (Just (out ** source), publish)) <$>
           lowerSource tracer out Program app.world app.sourceFile)
-    (\err => Left <$> errorToRefusal cfg err)
+    (\err => Left <$> errorToRefusal inputs.options err)
 
 resolveOutputPath : String -> IO String
 resolveOutputPath p = if isAbsolute p then pure p else maybe p (</> p) <$> currentDir
@@ -320,10 +302,10 @@ buildSource product inputs path = do
   Just cwd <- currentDir | Nothing => throwE (NoPlace StartDirectory)
   let out = if cli.outputPath == "" || cli.outputPath == "-" then "a.out" else cli.outputPath
   buildDir <- liftIO (resolveOutputPath (out ++ ".idris-build"))
-  Element source exact <- checked (\e => "unsupported (elaboration): checker error at " ++ show (getErrorLoc e)) (ExitFailure 3)
-                            (compileFile tracer inputs product path buildDir)
+  source <- checked (\e => "unsupported (elaboration): checker error at " ++ show (getErrorLoc e)) (ExitFailure 3)
+                    (compileFile tracer inputs product path buildDir)
   True <- changeDir cwd | False => throwE (NoPlace OutputDirectory)
-  runModuleTraced tracer inputs source exact
+  runModuleTraced tracer inputs source
   finishTracer tracer
 
 perform : CliAction -> Build ()
@@ -333,8 +315,7 @@ perform (ActPackage opts cmd cli) = do
   cfg <- liftIO (resolvePkgPaths False opts)
   inputs <- loadInputs cli cfg
   (program, publish) <- checked packageError (ExitFailure 3) (compilePackage tracer cmd inputs)
-  for_ program $ \(out ** Element source exact) => do
-    runModuleTraced tracer out source exact
+  for_ program $ \(out ** source) => runModuleTraced tracer out source
   checked packageError (ExitFailure 1)
     (do tP <- beginSpan tracer; publish; endSpan tracer "front.publish_pkg" "front" [] tP; pure (Right ()))
   finishTracer tracer
@@ -343,8 +324,8 @@ perform (ActSource opts command cli) = do
   path <- liftIO (resolveOutputPath cli.inputPath)
   inputs <- loadInputs cli cfg
   case command of
-    CheckDraft => checked packageError (ExitFailure 3) (checkDraft cfg inputs path)
-    DescribeAPI => checked packageError (ExitFailure 3) (checkInterface cfg inputs path)
+    CheckDraft => checked packageError (ExitFailure 3) (checkDraft inputs path)
+    DescribeAPI => checked packageError (ExitFailure 3) (checkInterface inputs path)
     Lower product => buildSource product inputs path
 
 main : IO ()

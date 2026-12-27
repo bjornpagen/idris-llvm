@@ -32,13 +32,11 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
--- 1. Runtime Entry Trampoline (`__idris_body`, `__idris_release_cells`, `@main`)
-
-emitRuntimeEntry : ModCtx s -> String -> CallConv -> Ty -> ST s ()
-emitRuntimeEntry mod entryName entryCC entryRetTy = do
+emitRuntimeEntry : ModCtx s -> FnEmitSig -> ST s String
+emitRuntimeEntry mod entry = do
   bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC OptHot False (\ctx, _ => do
-    cr <- emitCall ctx entryCC (llvmTy mod.layouts entryRetTy) entryName []
-    whenST (isManagedTy entryRetTy) (emitDropOfTy ctx cr entryRetTy DropFull)
+    cr <- emitCallRef ctx entry.cc entry.retTy entry.globalRef []
+    whenST (isManagedTy entry.graph.retTy) (emitDropOfTy ctx cr entry.graph.retTy DropFull)
     emitRetVoid ctx)
   (rtTy, rtExtra) <- ifST mod.opts.checkedRuntime
     (do relSym <- emitHelperFn mod "__idris_release_cells" lVoid "" [] CCC OptColdSize False (\ctx, _ => do
@@ -55,14 +53,13 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
   (dbgHdr, dbgLoc) <- attachFnDebug mod "main" "main" Nothing
   let hdr = "\n" ++ define ("dso_local "
             ++ "i32 @main(i32 %argc, ptr %argv)") dbgHdr
-  withEmittedFnBuf mod hdr dbgLoc (\ctx => do
-    startSym <- declRt mod (if mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start")
-                  lVoid [lPtr, lI32, lPtr] EffDefault True False False
-    _ <- emitCall ctx CCC lVoid startSym
-           [mkConst lPtr "@__idris_program", mkReg lI32 "%argc", mkReg lPtr "%argv"]
-    emitUnreachable ctx)
-
--- 2. Module & Sharded CGU Function Emission Orchestration
+  ctx <- beginBlocks mod
+  startSym <- declRt mod (if mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start")
+                lVoid [lPtr, lI32, lPtr] EffDefault True False False
+  _ <- emitCall ctx CCC lVoid startSym
+         [mkConst lPtr "@__idris_program", mkReg lI32 "%argc", mkReg lPtr "%argv"]
+  emitUnreachable ctx
+  pure (fastConcat (hdr :: !(finishBlocks ctx dbgLoc)))
 
 -- Keep each definition together with the exact ABI selected for its body.
 -- A missing signature cannot be replaced with the C calling convention.
@@ -76,82 +73,40 @@ emitCrossCguFnDecl mod fn = do
   ignore $ declareHiddenExtern mod
     (MkExternDecl fg.fnName (valueAttrs mod.layouts fg.retTy) fnAttrs sig.retTy pSpecs True sig.cc)
 
-data EntryMode = LibraryOrKernel | ExecutableEntry FnEmitSig
-
-resolveEntry : ModCtx s -> Either AdmitError EntryMode
-resolveEntry mod =
-  if mod.shardRole == ShardMultiLeaf || hwBackend mod.opts.target.hw == BackendWasm64
-    then Right LibraryOrKernel
-    else ExecutableEntry <$> imageEntry ProgramImage mod.uir.entry (.graph) (factAt mod.fnSigs mod.uir.entry)
-
-emitShardST : ModCtx s -> Bool -> ST s ()
-emitShardST mod hasSharedPop = do
-  Right entryMode <- pure (resolveEntry mod) | Left err => recordRefusal mod err
-  let shard = mod.shard
-  emitSumReleases mod hasSharedPop shard.releases
-  forEachST shard.externCallees (emitCrossCguFnDecl mod)
-  emitAssignedFunctions mod
-  unlessST !(hasError mod) $ case entryMode of
-    LibraryOrKernel => pure ()
-    ExecutableEntry ef => emitRuntimeEntry mod ef.graph.fnName ef.cc ef.graph.retTy
-
--- Drain each module section in canonical byte order via `popSTVec`, releasing
--- every `ModCtx` vector slot without intermediate `chunks` or section copies.
-
-planBaseSrc : LlvmEmitOptions -> String
-planBaseSrc opts = if opts.programName == "" then "idris_module" else opts.programName
-
-drainPrefixed : STVec s String -> (Nat -> String -> List String -> List String) -> List String -> ST s (List String)
-drainPrefixed vec step tail =
-  ifST (!(lenSTVec vec) == 0) (pure tail) (map ("\n" ::) (drainBackST vec (\k, x => pure . step k x) tail))
-
-drainModuleWithNameST : ModCtx s -> String -> ST s (List String)
-drainModuleWithNameST mod srcName = do
-  baseMdLen <- lenSTVec mod.mdList
-  let pie = S baseMdLen
-      picPie = [(baseMdLen, "!{i32 8, !\"PIC Level\", i32 2}"), (pie, "!{i32 7, !\"PIE Level\", i32 2}")]
-      (flagNamed, flagExtra) : (List String, List (Nat, String)) =
-        if hwBackend mod.opts.target.hw == BackendWasm64
-          then ([], [])
-          else case mod.debugCtx of
-            Nothing => (["!llvm.module.flags = !{!" ++ show baseMdLen ++ ", !" ++ show pie ++ "}"], picPie)
-            Just d =>
-              (
-                [ "!llvm.dbg.cu = !{!" ++ show d.cuId ++ "}"
-                , "!llvm.module.flags = !{!" ++ show baseMdLen ++ ", !" ++ show pie ++ ", !" ++ show (S pie) ++ ", !" ++ show (S (S pie)) ++ "}" ]
-              , picPie ++ [(S pie, "!{i32 7, !\"Dwarf Version\", i32 4}"), (S (S pie), "!{i32 2, !\"Debug Info Version\", i32 3}")])
-      fmtMd = \mid, rhs => "!" ++ show mid ++ " = " ++ rhs ++ "\n"
-  sec8 <- ifST (baseMdLen == 0 && isNil flagExtra) (pure [])
-            (map ("\n" ::) (drainBackST mod.mdList (\mid, rhs, acc => pure (fmtMd mid rhs :: acc)) (map (uncurry fmtMd) flagExtra)))
-  let sec7 = case flagNamed of [] => sec8; ns => "\n" :: fastUnlines ns :: sec8
-  sec6 <- drainPrefixed mod.attrGroupList (\gid, txt, acc => ("attributes #" ++ show gid ++ " = { " ++ txt ++ " }\n") :: acc) sec7
-  sec5 <- drainBackST mod.emittedFns (\_, body, acc => pure (body :: acc)) sec6
-  sec4 <- drainBackST mod.helperFns (\_, body, acc => pure ("\n" :: body :: acc)) sec5
-  sec3 <- drainPrefixed mod.externDecls (\_, line, acc => line :: "\n" :: acc) sec4
-  sec2 <- drainPrefixed mod.globals (\_, line, acc => line :: "\n" :: acc) sec3
+drainModule : (mod : ModCtx s) -> FunctionSection mod -> Maybe String -> ST s (List String)
+drainModule mod bodies entry = do
+  metadata <- drainMetadata mod
+  functions <- drainFunctions bodies (maybe metadata (:: metadata) entry)
+  sections <- drainDeclarations mod functions
   let tid = mod.opts.target.targetId
+      srcName = case mod.shardRole of
+        ShardSingle => mod.opts.programName
+        _ => mod.opts.programName ++ ".cgu" ++ show mod.shard.shardIdx
   pure (fastUnlines [ "source_filename = \"" ++ escapeLlvmString srcName ++ "\""
                     , "target datalayout = \"" ++ targetDataLayout tid ++ "\""
-                    , "target triple = \"" ++ targetTriple tid ++ "\"" ] :: sec2)
-
+                    , "target triple = \"" ++ targetTriple tid ++ "\"" ] :: sections)
 
 render : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
          (work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
          (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> ST s (Either CompileError (List String))
 render kind opts image work idx shard assigned = do
   ctx <- ctxFromPlanIndex kind opts image work idx shard assigned
-  right <- case ctx.product of
-    ProgramImage => pure (Right (pure ()))
-    LibraryImage _ => prepareLibrary ctx
-  Right finish <- pure right | Left e => pure (Left e)
-  emitShardST ctx (planSharedPop idx)
-  Nothing <- readSTRef ctx.errRef | Just err => pure (Left (BrokenGraph err))
-  finish
-  Nothing <- readSTRef ctx.errRef | Just err => pure (Left (BrokenGraph err))
-  let name = case shard.role of
-        ShardSingle => planBaseSrc opts
-        _ => planBaseSrc opts ++ ".cgu" ++ show shard.shardIdx
-  Right <$> drainModuleWithNameST ctx name
+  let prepare : ST s (Either CompileError (ST s (Maybe String)))
+      prepare = case ctx.product of
+        LibraryImage _ => map (map (Nothing <$)) (prepareLibrary ctx)
+        ProgramImage => case shard.role of
+          ShardMultiLeaf => pure (Right (pure Nothing))
+          _ => case imageEntry ProgramImage ctx.uir.entry (.graph) (factAt ctx.fnSigs ctx.uir.entry) of
+            Left err => pure (Left (BrokenGraph err))
+            Right entry => pure (Right (Just <$> emitRuntimeEntry ctx entry))
+  Right finish <- prepare | Left e => pure (Left e)
+  emitSumReleases ctx ctx.sharedPop shard.releases
+  forEachST shard.externCallees (emitCrossCguFnDecl ctx)
+  bodies <- emitAssignedFunctions ctx
+  Nothing <- emissionError ctx | Just err => pure (Left (BrokenGraph err))
+  entry <- finish
+  Nothing <- emissionError ctx | Just err => pure (Left (BrokenGraph err))
+  Right <$> drainModule ctx bodies entry
 
 -- Keep the traversal linear. Membership is carried at quantity zero.
 export

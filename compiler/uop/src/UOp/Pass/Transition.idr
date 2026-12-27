@@ -334,7 +334,7 @@ rebind f g = install f.rootArgs g.rootArgs Refl Refl
 -- throughout. Retained rows are the original graph values.
 export
 optimizeTransitions : (0 src : SourceGraph hw imports) -> {0 v : VerifiedModule PhPostDefunc imports} ->
-  (1 job : Pipeline.Start TransitionsAt () v) -> Either VerifyError (Change src PhPostDefunc PhPostDefunc v.mod
+  (1 job : Pipeline.Start TransitionsAt () v) -> Either VerifyError (Change src Nothing PhPostDefunc PhPostDefunc v.mod
     (\(r : BodyRevision (\_ => ()) v.mod.fns) => revisedModule v.mod r))
 optimizeTransitions src job = takeInput job (\(Given (MkVerifiedModule m@(MkUIRModule _ _ _ _ fs) _)) => do
     let (cap, rows) = foldl (indexWorker m.entry) (1, []) m.fns
