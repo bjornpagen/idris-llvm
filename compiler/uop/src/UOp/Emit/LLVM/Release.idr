@@ -3,6 +3,7 @@
 module UOp.Emit.LLVM.Release
 
 import Array
+import Control.WellFounded
 import Data.DPair
 import Data.Fin
 import Data.List
@@ -194,3 +195,40 @@ rankOfSum : {tbl : LayoutTable} -> SumOrder tbl -> Nat -> Maybe (SumLayoutInfo, 
 rankOfSum order sid = do
   entry <- layoutPlanLookup tbl order.plan sid
   pure (index1 tbl.bySlot entry.slot, slotRank order entry.slot)
+
+releaseSlotsAt : {tbl : LayoutTable} -> (bound : Nat) -> (0 acc : SizeAccessible bound) ->
+                 SumOrder tbl -> Ty -> Either VerifyError (List (Fin tbl.sumCount))
+releaseSlotsAt bound acc order (TProd ts) = go bound acc ts
+  where
+    go : (b : Nat) -> (0 a : SizeAccessible b) -> List Ty -> Either VerifyError (List (Fin tbl.sumCount))
+    go _ _ []        = Right []
+    go b a (t :: rs) = [| (++) (releaseSlotsAt b a order t) (go b a rs) |]
+releaseSlotsAt bound (Access rec) order (TSum sid) = case rankOfSum order sid of
+  Nothing => Left (ErrOpenType (TSum sid))
+  Just (si, rk) => if not si.needsRC then Right [] else
+    let step : Ty -> Either VerifyError (List (Fin tbl.sumCount))
+        step t = case decLTE (S rk) bound of
+          EYes lt => releaseSlotsAt rk (rec rk lt) order t
+          ENo _   => Left (ErrOpenType (TSum sid))
+        stepAll : List Ty -> Either VerifyError (List (Fin tbl.sumCount))
+        stepAll []        = Right []
+        stepAll (t :: rs) = [| (++) (step t) (stepAll rs) |]
+    in case si.repr of
+      SLNullPtrOption _ _ _ ty   => step ty
+      SLInlineProd slots _       => stepAll (map snd slots)
+      SLInlineOption _ _ slots _ => stepAll (map snd slots)
+      SLInlineEither a _ b _ _   => if a == b then step a else [| (++) (step a) (step b) |]
+      _ => maybe (Left (ErrOpenType (TSum sid))) (Right . pure) (slotOfSum tbl sid)
+releaseSlotsAt bound acc order (TIORef t)    = releaseSlotsAt bound acc order t
+releaseSlotsAt bound acc order (TIOArray t)  = releaseSlotsAt bound acc order t
+releaseSlotsAt bound acc order (TArray _ t)  = releaseSlotsAt bound acc order t
+releaseSlotsAt bound acc order (TLArray _ t) = releaseSlotsAt bound acc order t
+releaseSlotsAt _ _ _ _ = Right []
+
+||| Fail-closed release-boundary heap-sum slots preserving field multiplicity
+||| across products and inline sums while sharing identical inline-either arms.
+export
+releaseTargetSlotsExact : {tbl : LayoutTable} -> SumOrder tbl -> Ty -> Either VerifyError (List (Fin tbl.sumCount))
+releaseTargetSlotsExact {tbl} order ty =
+  let b = 3 + sumCount tbl
+  in releaseSlotsAt b (sizeAccessible b) order ty

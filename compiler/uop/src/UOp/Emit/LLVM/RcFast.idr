@@ -181,40 +181,115 @@ emitInlineSum ctx pfx si val want stepOpt step onHeap = case si.repr of
       whenST !(want t) (withLlvmTy ctx t (\lt => emitExtractValue ctx val i lt >>= step t))
       stepFields (S i) ts
 
--- O(1) `rankOfSum` + erased `SizeAccessible` rank descent (no bound counter, no list scan).
-emitDupAt : (bound : Nat) -> (0 acc : SizeAccessible bound) -> EmitCtx s -> LlvmVal -> Ty -> ST s ()
-emitDupAt bound acc ctx val (TProd els) = dupProdAt bound acc ctx val 0 els
+record DupSink (0 s : Type) (v : Type) where
+  constructor MkDupSink
+  onErr       : VerifyError -> ST s ()
+  onField     : v -> Nat -> LlvmTy -> (v -> ST s ()) -> ST s ()
+  onBig       : v -> ST s ()
+  onOpt       : v -> Ty -> (v -> ST s ()) -> ST s ()
+  onInlineOpt : v -> ST s () -> ST s ()
+  onEither    : v -> LlvmTy -> (same : Bool) -> (v -> ST s ()) -> (v -> ST s ()) -> ST s ()
+  onHeapSum   : v -> SumLayoutInfo -> ST s ()
+  onBuilder   : v -> ST s ()
+  onPtr       : v -> ST s ()
+
+-- O(1) `rankOfSum` + erased `SizeAccessible` rank descent shared by LLVM emission and retain counting.
+walkDupAt : {tbl : LayoutTable} -> (bound : Nat) -> (0 acc : SizeAccessible bound) ->
+            (order : SumOrder tbl) -> PhysSumTable order -> DupSink s v -> v -> Ty -> ST s ()
+walkDupAt {tbl} bound acc order phys sink val (TProd els) = dupProdAt bound acc 0 els
   where
-    dupProdAt : (b : Nat) -> (0 a : SizeAccessible b) -> EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
-    dupProdAt _ _ _ _ _ [] = pure ()
-    dupProdAt b a ctx agg i (t :: ts) = do
-      whenST (isTrackedLayoutTy t ctx.mod.layouts) $ withLlvmTy ctx t $ \lt => do
-        fv <- emitExtractValue ctx agg i lt
-        emitDupAt b a ctx fv t
-      dupProdAt b a ctx agg (S i) ts
-emitDupAt _ _ ctx val TBig = emitOnHeapBig ctx val "incb" (emitRetain ctx)
-emitDupAt bound (Access rec) ctx val (TSum sid) = case rankOfSum ctx.mod.sumOrder sid of
-  Nothing => recordError ctx.mod (ErrOpenType (TSum sid))
+    dupProdAt : (b : Nat) -> (0 a : SizeAccessible b) -> Nat -> List Ty -> ST s ()
+    dupProdAt _ _ _ [] = pure ()
+    dupProdAt b a i (t :: ts) = do
+      whenST (isTrackedLayoutTy t tbl) $ case resolvePhysTy phys t of
+        Left err      => sink.onErr err
+        Right (lt, _) => sink.onField val i lt (\fv => walkDupAt b a order phys sink fv t)
+      dupProdAt b a (S i) ts
+walkDupAt _ _ _ _ sink val TBig = sink.onBig val
+walkDupAt {tbl} bound (Access rec) order phys sink val (TSum sid) = case rankOfSum order sid of
+  Nothing => sink.onErr (ErrOpenType (TSum sid))
   Just (si, rk) => whenST si.needsRC $
-    let stepChild = \ty, v => case decLTE (S rk) bound of
-          EYes lt => emitDupAt rk (rec rk lt) ctx v ty
-          ENo _   => recordError ctx.mod (ErrOpenType (TSum sid))
-    in emitInlineSum ctx "dup" si val (\t => pure (isTrackedLayoutTy t ctx.mod.layouts)) stepChild stepChild
-         (emitOnSumHeap ctx val si "dup" (emitRetain ctx val))
-emitDupAt _ _ ctx val TBuilder = do
-  cell <- emitExtractValue ctx val 0 lPtr
-  nn <- emitICmp ctx "ne" cell nullPtr
-  emitIfTrue ctx nn "dupb" (emitRetain ctx cell)
-emitDupAt _ _ ctx val ty = whenST (isTrackedLayoutTy ty ctx.mod.layouts) $ withLlvmTy ctx ty $ \lt =>
-  whenST (lt == lPtr) $ do
-    nn <- emitICmp ctx "ne" val nullPtr
-    emitIfTrue ctx nn "incm" (emitRetain ctx val)
+    let stepChild : Ty -> v -> ST s ()
+        stepChild ty v = case decLTE (S rk) bound of
+          EYes lt => walkDupAt rk (rec rk lt) order phys sink v ty
+          ENo _   => sink.onErr (ErrOpenType (TSum sid))
+        stepFields : Nat -> List Ty -> ST s ()
+        stepFields _ [] = pure ()
+        stepFields i (t :: ts) = do
+          whenST (isTrackedLayoutTy t tbl) $ case resolvePhysTy phys t of
+            Left err      => sink.onErr err
+            Right (lt, _) => sink.onField val i lt (stepChild t)
+          stepFields (S i) ts
+    in case si.repr of
+      SLNullPtrOption _ _ _ pty  => sink.onOpt val pty (stepChild pty)
+      SLInlineProd slots _       => stepFields 0 (map snd slots)
+      SLInlineOption _ _ slots _ => sink.onInlineOpt val (stepFields 1 (map snd slots))
+      SLInlineEither t0 _ t1 _ _ => case resolvePhysTy phys t0 of
+        Left err      => sink.onErr err
+        Right (lt, _) => sink.onEither val lt (t0 == t1) (stepChild t0) (stepChild t1)
+      _ => sink.onHeapSum val si
+walkDupAt _ _ _ _ sink val TBuilder = sink.onBuilder val
+walkDupAt {tbl} _ _ _ phys sink val ty = whenST (isTrackedLayoutTy ty tbl) $
+  case resolvePhysTy phys ty of
+    Left err      => sink.onErr err
+    Right (lt, _) => whenST (lt == lPtr) (sink.onPtr val)
+
+llvmDupSink : EmitCtx s -> DupSink s LlvmVal
+llvmDupSink ctx = MkDupSink
+  (recordError ctx.mod)
+  (\v, i, lt, k => emitExtractValue ctx v i lt >>= k)
+  (\v => emitOnHeapBig ctx v "incb" (emitRetain ctx))
+  (\v, pty, k => do
+    nn <- emitICmp ctx "ne" v (nullOptionVal pty)
+    emitIfTrue ctx nn "dup.opt" (k v))
+  (\v, k => do
+    tag8 <- emitExtractValue ctx v 0 lI8
+    isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
+    emitIfTrue ctx isP "dup.iopt" k)
+  (\v, lt, same, k0, k1 => do
+    fv <- emitExtractValue ctx v 1 lt
+    ifST same (k0 fv) $ do
+      tag8 <- emitExtractValue ctx v 0 lI8
+      is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
+      emitIfElse ctx is0 "dup.eith" (k0 fv) (k1 fv))
+  (\v, si => emitOnSumHeap ctx v si "dup" (emitRetain ctx v))
+  (\v => do
+    cell <- emitExtractValue ctx v 0 lPtr
+    nn <- emitICmp ctx "ne" cell nullPtr
+    emitIfTrue ctx nn "dupb" (emitRetain ctx cell))
+  (\v => do
+    nn <- emitICmp ctx "ne" v nullPtr
+    emitIfTrue ctx nn "incm" (emitRetain ctx v))
 
 public export
 emitDup : EmitCtx s -> LlvmVal -> Ty -> ST s ()
 emitDup ctx val ty =
   let b = 3 + sumCount ctx.mod.layouts
-  in emitDupAt b (sizeAccessible b) ctx val ty
+  in walkDupAt b (sizeAccessible b) ctx.mod.sumOrder ctx.mod.physSums (llvmDupSink ctx) val ty
+
+||| Count retain sites emitted by `emitDup` without constructing a sealed `ModCtx`.
+export
+countDupRetains : {tbl : LayoutTable} -> (order : SumOrder tbl) -> PhysSumTable order -> Ty -> Either VerifyError Nat
+countDupRetains {tbl} order phys ty = runST (\s => do
+  cnt <- newSTRef (the Nat 0)
+  err <- newSTRef (the (Maybe VerifyError) Nothing)
+  let bump : ST s ()
+      bump = modifySTRef cnt S
+      sink : DupSink s ()
+      sink = MkDupSink
+        (\e => modifySTRef err (\cur => maybe (Just e) Just cur))
+        (\_, _, _, k => k ())
+        (\_ => bump)
+        (\_, _, k => k ())
+        (\_, k => k)
+        (\_, _, same, k0, k1 => ifST same (k0 ()) (k0 () >> k1 ()))
+        (\_, _ => bump)
+        (\_ => bump)
+        (\_ => bump)
+      b = 3 + sumCount tbl
+  walkDupAt b (sizeAccessible b) order phys sink () ty
+  Nothing <- readSTRef err | Just e => pure (Left e)
+  Right <$> readSTRef cnt)
 
 public export
 emitIsUnique : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
