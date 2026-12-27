@@ -38,10 +38,6 @@ bindMode : Maybe Name -> ScanMode -> ScanMode
 bindMode mn (ScanBind _ env) = ScanBind True (maybe env (:: env) mn)
 bindMode _  ScanIBind        = ScanIBind
 
-updTerm : IFieldUpdate -> RawImp
-updTerm (ISetField _ t)    = t
-updTerm (ISetFieldApp _ t) = t
-
 -- Helper to traverse the inside of a quoted expression, looking for unquotes
 findBindableNamesQuot : List Name -> RawImp -> SnocList Name -> SnocList Name
 
@@ -53,7 +49,10 @@ collectIn _ [] acc = acc
 collectIn m (t :: ts) acc = collectIn m ts (collectScan m t acc)
 
 collectUpdated _ [] acc = acc
-collectUpdated m (u :: us) acc = collectUpdated m us (collectScan (argMode True m) (updTerm u) acc)
+collectUpdated m (ISetField _ t :: us) acc
+    = collectUpdated m us (collectScan (argMode True m) t acc)
+collectUpdated m (ISetFieldApp _ t :: us) acc
+    = collectUpdated m us (collectScan (argMode True m) t acc)
 
 -- Identify lower case names in argument position, which we can bind later.
 -- Don't go under case, let, or local bindings, or IAlternative.
@@ -158,8 +157,10 @@ quotedDecl _ (IBuiltin {}) acc = acc
 
 quotedUpdates : List Name -> List IFieldUpdate -> SnocList Name -> SnocList Name
 quotedUpdates _ [] acc = acc
-quotedUpdates env (u :: upds) acc
-    = quotedUpdates env upds (findBindableNamesQuot env (updTerm u) acc)
+quotedUpdates env (ISetField _ t :: upds) acc
+    = quotedUpdates env upds (findBindableNamesQuot env t acc)
+quotedUpdates env (ISetFieldApp _ t :: upds) acc
+    = quotedUpdates env upds (findBindableNamesQuot env t acc)
 
 collectScan m (IVar _ nm) acc = case m of
     ScanBind arg env => addBindableVar arg env nm acc
