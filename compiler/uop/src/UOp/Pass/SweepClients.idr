@@ -36,9 +36,12 @@ import UOp.Types
 0 emptyRel : AddrRel
 emptyRel = MkAddrRel (\_, _ => Void)
 
+0 noEmptyObj : {0 k : Kind} -> {0 a : Addr k} -> {0 s : State k} -> stateAt a UOp.Eval.emptyHeap = Right s -> Void
+noEmptyObj eq = case eq of {}
+
 0 emptyEq : HeapEquiv emptyRel UOp.Eval.emptyHeap UOp.Eval.emptyHeap
-emptyEq = MkHeapEquiv (\v, _ => case v of {}) (\v, _ => case v of {}) Nil2 Refl Refl
-                      (\v => case v of {}) (\_, eq => case eq of {}) (\_, eq => case eq of {})
+emptyEq = MkHeapEquiv (\v, _ => void v) (\v, _ => void v) Nil2 Refl Refl
+                      (\v => void v) (\_, eq => noEmptyObj eq) (\_, eq => noEmptyObj eq)
 
 -- HQ 06:12 falsifier 1: constant True cannot be equated to False under any AddrRel.
 0 boolDisjoint : {0 bij : AddrRel} -> ObsVal bij (TBool ** VBool True) (TBool ** VBool False) -> Void

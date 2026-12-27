@@ -100,7 +100,8 @@ callUses m = runST (\s => do
 export observeCalls : UIRModule -> Demands
 observeCalls m = Observed m (callUses m) Refl
 
-export data DemandPlan : (0 imports : RustRegistry) -> Type where
+export
+data DemandPlan : (0 imports : RustRegistry) -> Type where
   Measured : (p : Program PhPostDefunc imports) -> (d : Demands) ->
              (0 exact : demandProgram d = programModule p) -> DemandPlan imports
 export plannedProgram : DemandPlan imports -> Program PhPostDefunc imports; plannedProgram (Measured p _ _) = p
@@ -108,7 +109,8 @@ export plannedDemands : DemandPlan imports -> Demands; plannedDemands (Measured 
 export 0 plannedGraph : (r : DemandPlan imports) -> demandProgram (plannedDemands r) = programModule (plannedProgram r)
 plannedGraph (Measured _ _ exact) = exact
 
-export data PromotedCalls : (0 imports : RustRegistry) -> Type where
+export
+data PromotedCalls : (0 imports : RustRegistry) -> Type where
   FromPromotion : (d : Demands) -> (0 ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
 export afterPromotion : Promotion imports input -> PromotedCalls imports
 afterPromotion p = FromPromotion (observeCalls p.promoted) (promotionOk p)
