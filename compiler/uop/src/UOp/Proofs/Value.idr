@@ -159,19 +159,21 @@ public export
 invalidFinOpsRejected =
   (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
-0 bindNothingEq : (m : Maybe a) -> (0 f : a -> Maybe b) -> m = Nothing -> (m >>= f) = Nothing
-bindNothingEq Nothing  _ _ = Refl
-bindNothingEq (Just _) _ h = absurd h
+0 foldAluEqInvalidFin0 : foldAlu AluEq TBool [CFin 0 0, CFin 0 0] = Nothing
+foldAluEqInvalidFin0 with (decideAluTyping AluEq [TFin 0, TFin 0] TBool)
+  _ | Nothing = Refl
+  _ | Just (ATBin (ABTEqFin {valid})) = absurd valid
+
+0 foldCastWidenInvalidFin0 : foldCast CastNumWiden TBig (CFin 0 0) = Nothing
+foldCastWidenInvalidFin0 with (decideCastTyping CastNumWiden (TFin 0) TBig)
+  _ | Nothing = Refl
+  _ | Just (CTFinWiden {valid}) = absurd valid
 
 public export
 0 foldInvalidFinRejected :
   (foldAlu AluEq TBool [CFin 0 0, CFin 0 0] = Nothing,
    foldCast CastNumWiden TBig (CFin 0 0) = Nothing)
-foldInvalidFinRejected =
-  (bindNothingEq (decideAluTyping AluEq [TFin 0, TFin 0] TBool)
-                 (\ty => written (scalarAlu ty (constants [CFin 0 0, CFin 0 0]))) Refl,
-   bindNothingEq (decideCastTyping CastNumWiden (TFin 0) TBig)
-                 (\ty => written (scalarCast ty (constant (CFin 0 0)))) Refl)
+foldInvalidFinRejected = (foldAluEqInvalidFin0, foldCastWidenInvalidFin0)
 
 public export
 0 foldCastUIntFinOutOfRange :
