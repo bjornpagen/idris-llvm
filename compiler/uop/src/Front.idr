@@ -1380,7 +1380,7 @@ namespace Lower
       (KernelIssued owner localRoot site (sym prodEq) Builtin.Refl spec ord ck provenance Builtin.Refl labels Builtin.Refl))
       ((Builtin.Refl, intentEq), (Builtin.Refl, Builtin.Refl)))
 
-  DerivedKernel : (0 world : CheckedWorld) -> {0 gd : GlobalDef} -> (0 owner : Declaration world gd) -> Type
+  0 DerivedKernel : (0 world : CheckedWorld) -> {0 gd : GlobalDef} -> (0 owner : Declaration world gd) -> Type
   DerivedKernel world owner =
     (ord : KernelOrder ** spec : KernelConstruction **
      Subset (ConstructedKernel spec, KernelOrigin world gd owner (kernelSiteOf owner) spec ord)
