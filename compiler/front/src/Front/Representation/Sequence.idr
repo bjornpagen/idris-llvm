@@ -421,11 +421,11 @@ lookupSequenceCtor src = do
 export total
 placeCtor : SumInfo -> (src : Name) -> Maybe (CtorProjection src) -> Maybe (CtorInfo, Name, List Bool)
 placeCtor info src Nothing = do
-  ci <- find (\c => c.ctorName == src) info.ctors
+  ci <- find (\c => c.ctorName == src) (Front.Builder.SumInfo.ctors info)
   Just (ci, src, ci.erasedPos)
 placeCtor info src (Just (Project _ name tag mask)) = do
   guard (info.tyName == listN)
-  ci <- getAt tag info.ctors
+  ci <- getAt tag (Front.Builder.SumInfo.ctors info)
   let layout = if tag == 0 then [True] else [True,False,False]
   guard (ci.ctorName == name && ci.ctorId == tag && ci.ctorSum == info.sumId &&
          ci.arity == length layout && ci.erasedPos == layout && S (length ci.fieldTys) == ci.arity)
