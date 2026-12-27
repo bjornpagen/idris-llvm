@@ -264,10 +264,12 @@ record PendingTransfer where
   0 carriedArgs    : List UOpId
   0 extraParams    : List BlockArg
   0 literals       : List UOpNode
+  0 callerOrig     : FnGraph
+  0 callerOrigId   : callerOrig.fnId = callerId
 
 ||| Coupled direct-result transfer record capturing runtime IDs/names and erased
 ||| exit, branch, capture, parameter, and input/output-bound packing witness
-||| facts without copying per-transfer `FnGraph`s or rename maps (HQ 17:06 / 17:20 UTC).
+||| facts without copying per-transfer `FnGraph`s or rename maps (HQ 17:06 / 17:20 / 17:28 UTC).
 public export
 record DirectTransferStep where
   constructor MkDirectTransferStep
@@ -285,8 +287,11 @@ record DirectTransferStep where
   0 carriedArgs    : List UOpId
   0 extraParams    : List BlockArg
   0 literals       : List UOpNode
+  0 callerOrig     : FnGraph
+  0 callerOrigId   : callerOrig.fnId = callerId
   0 callerPrePack  : FnGraph
   0 callerPacked   : FnGraph
+  0 callerPackedId : callerPacked.fnId = callerId
   0 packedSite     : PackedCallerSite callerPrePack callerPacked beforeSite afterSite
 
 -- The only outputs of a successful plan are a tail transfer and the
@@ -336,7 +341,8 @@ lower origCaller tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFu
   pure (callerAfter, workerAfter,
         MkPendingTransfer
           origCaller.fnId g.fnId origCaller.fnName g.fnName tr.worker.sid tr.site.nodeId
-          tr.worker.exits tr.branches tr.captures (SM.toList stable) args params tr.literals)
+          tr.worker.exits tr.branches tr.captures (SM.toList stable) args params tr.literals
+          origCaller Refl)
   where
     invariant : SS.SortedSet UOpId -> List (Slots UOpId) -> (Nat, (UOpId, BlockArg)) -> Maybe (UOpId, UOpId)
     invariant captured steps (i, (v, param)) = do
@@ -364,6 +370,7 @@ record RoutePlan (0 before : UIRModule) where
   obligations : Footprint
   foldSynth   : Maybe (FoldSynthesis before)
   transfers   : List DirectTransferStep
+  0 stepInOut : All (StepInBounds (maybe before (.afterMod) foldSynth) (demandProgram selected)) transfers
 
 routes : (calls : PromotedCalls imports) ->
          Either DirectError (Maybe (RoutePlan (demandProgram (originalCalls calls))))
@@ -434,54 +441,152 @@ auditReturns (CheckedReturns promised _ _) m loans =
         TransferFields sid =>
           when (g.retTy == TSum sid || any (allocates sid) g.nodes) (Left (RebuiltSum name sid))
 
-record Changes where
-  constructor Changed
-  bodies : SM.SortedMap FnId FnGraph
+public export
+0 StepInBounds : (0 before, after : UIRModule) -> DirectTransferStep -> Type
+StepInBounds before after st =
+  (Elem st.callerOrig before.fns, Elem st.callerPacked after.fns)
+
+public export
+record RoutedDirect (0 before : UIRModule) where
+  constructor MkRoutedDirect
+  selected    : Demands
   obligations : Footprint
-  steps : List DirectTransferStep
+  steps       : List DirectTransferStep
+  0 stepInOut : All (StepInBounds before (demandProgram selected)) steps
+
+data OutSlot : (0 pk : Type) -> Type where
+  RawFn        : FnGraph -> OutSlot pk
+  PackedCaller : (g : FnGraph) -> OutSlot pk
+
+realizeSlot : SM.SortedMap FnId FnGraph -> OutSlot () -> FnGraph
+realizeSlot workers (RawFn f)        = fromMaybe f (SM.lookup f.fnId workers)
+realizeSlot _       (PackedCaller g) = g
+
+0 elemMapPacked : {0 ws : SM.SortedMap FnId FnGraph} -> {0 g : FnGraph} -> {0 xs : List (OutSlot ())} ->
+                  Elem (PackedCaller g) xs -> Elem g (map (realizeSlot ws) xs)
+elemMapPacked Here       = Here
+elemMapPacked (There el) = There (elemMapPacked el)
+
+0 elemRev : {0 xs : List a} -> {0 x : a} -> Elem x xs -> Elem x (reverse xs)
+elemRev {xs} el = go [] xs el
+  where
+    0 liftAcc : {0 acc, ys : List a} -> {0 y : a} -> Elem y acc -> Elem y (reverseOnto acc ys)
+    liftAcc {ys = []}      h = h
+    liftAcc {ys = z :: zs} h = liftAcc {acc = z :: acc} (There h)
+
+    0 go : (0 acc, ys : List a) -> Elem x ys -> Elem x (reverseOnto acc ys)
+    go acc []        e          = absurd e
+    go acc (_ :: ys) Here       = liftAcc Here
+    go acc (_ :: ys) (There e)  = go (_ :: acc) ys e
+
+0 mapAllSteps : {0 p, q : a -> Type} -> {0 xs : List a} ->
+                ({0 x : a} -> p x -> q x) -> All p xs -> All q xs
+mapAllSteps _ []        = []
+mapAllSteps f (x :: xs) = f x :: mapAllSteps f xs
+
+0 appendAllSteps : {0 p : a -> Type} -> {0 xs, ys : List a} ->
+                   All p xs -> All p ys -> All p (xs ++ ys)
+appendAllSteps []        ys = ys
+appendAllSteps (x :: xs) ys = x :: appendAllSteps xs ys
+
+0 revOntoAll : {0 p : a -> Type} -> {0 acc, xs : List a} ->
+               All p acc -> All p xs -> All p (reverseOnto acc xs)
+revOntoAll acc []        = acc
+revOntoAll acc (x :: xs) = revOntoAll (x :: acc) xs
+
+record Changes (0 beforeFns : List FnGraph) where
+  constructor Changed
+  bodies      : SM.SortedMap FnId FnGraph
+  obligations : Footprint
+  steps       : List DirectTransferStep
+  slotsRev    : List (OutSlot ())
+  0 stepWits  : All (\st => ( Elem st.callerOrig beforeFns
+                            , Elem (PackedCaller st.callerPacked) slotsRev )) steps
 
 finishStep : (p : PendingTransfer) -> (afterId : UOpId) ->
-             (0 pre, pk : FnGraph) -> (0 wit : PackedCallerSite pre pk p.beforeSite afterId) ->
+             (0 pre, pk : FnGraph) -> (0 pkId : pk.fnId = p.callerId) ->
+             (0 wit : PackedCallerSite pre pk p.beforeSite afterId) ->
              DirectTransferStep
-finishStep p afterId pre pk wit =
+finishStep p afterId pre pk pkId wit =
   MkDirectTransferStep
     p.callerId p.workerId p.callerName p.workerName p.sid p.beforeSite afterId
     p.exits p.branches p.captures p.stableCaptures p.carriedArgs p.extraParams p.literals
-    pre pk wit
+    p.callerOrig p.callerOrigId pre pk pkId wit
+
+0 finishStepPacked : (0 p : PendingTransfer) -> (0 afterId : UOpId) ->
+                     (0 pre, pk : FnGraph) -> (0 pkId : pk.fnId = p.callerId) ->
+                     (0 wit : PackedCallerSite pre pk p.beforeSite afterId) ->
+                     ((finishStep p afterId pre pk pkId wit).callerOrig = p.callerOrig,
+                      (finishStep p afterId pre pk pkId wit).callerPacked = pk)
+finishStepPacked _ _ _ _ _ _ = (Refl, Refl)
 
 bindPackedLocal : {0 preNorm, packed : FnGraph} ->
                   {0 sites : List (UOpId, String)} -> {0 afterSites : List UOpId} ->
                   (0 notDense : isDense preNorm = False) ->
                   (0 exactPack : packCallerRun preNorm sites = Right (packed, afterSites)) ->
+                  (0 pkId : packed.fnId = preNorm.fnId) ->
                   (sts : List PendingTransfer) -> (as : List UOpId) ->
+                  (0 origOk : All (\p => p.callerId = preNorm.fnId) sts) ->
                   (0 liftZip : {0 x : ((UOpId, String), UOpId)} ->
                                Elem x (zip (map (\p => (p.beforeSite, p.workerName)) sts) as) ->
                                Elem x (zip sites afterSites)) ->
-                  Either DirectError (List DirectTransferStep)
-bindPackedLocal _ _ [] [] _ = Right []
-bindPackedLocal notDense exactPack (p :: ps) (a :: as) liftZip = do
-  rest <- bindPackedLocal notDense exactPack ps as (\el => liftZip (There el))
-  Right (finishStep p a preNorm packed (PackedDense notDense exactPack (liftZip Here)) :: rest)
-bindPackedLocal _ _ _ _ _ = Left (LostTail "direct-results" "packed site count mismatch")
+                  Either DirectError
+                    (synced : List DirectTransferStep **
+                     All (\st => st.callerPacked = packed) synced)
+bindPackedLocal _ _ _ [] [] _ _ = Right ([] ** [])
+bindPackedLocal notDense exactPack pkId (p :: ps) (a :: as) (pId :: psId) liftZip = do
+  (rest ** restOk) <- bindPackedLocal notDense exactPack pkId ps as psId (\el => liftZip (There el))
+  let st = finishStep p a preNorm packed (trans pkId (sym pId)) (PackedDense notDense exactPack (liftZip Here))
+  Right (st :: rest ** Refl :: restOk)
+bindPackedLocal _ _ _ _ _ _ _ = Left (LostTail "direct-results" "packed site count mismatch")
 
 -- Pack the caller once and bind each local step directly to the actual
 -- `(preNorm, packed)` dense pack producer without materializing a rename map.
--- Returns `(packedCaller, revSyncedLocal)` so `process` appends with `reverseOnto`.
+-- Preserves `All (\st => st.callerPacked = packed) revSynced` and `Elem st.callerOrig`
+-- through `OutSlot.PackedCaller` without graph comparison (HQ 17:20 / 17:28 UTC).
 packCallerWithLocalSteps : (preNorm : FnGraph) -> (localPending : List PendingTransfer) ->
-                           Either DirectError (FnGraph, List DirectTransferStep)
-packCallerWithLocalSteps preNorm localPending with (isDense preNorm) proof denseEq
+                           (0 origOk : All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) localPending) ->
+                           Either DirectError
+                             (packed : FnGraph ** synced : List DirectTransferStep **
+                              All (\st => (st.callerOrig = orig, st.callerPacked = packed)) synced)
+packCallerWithLocalSteps preNorm localPending origOk with (isDense preNorm) proof denseEq
   _ | True =
-    Right (preNorm, map (\p => finishStep p p.beforeSite preNorm preNorm (PackedIdentity denseEq)) (reverse localPending))
-  _ | False = packWith (reverse localPending) denseEq
+    let revP = reverse localPending
+        build : (ps : List PendingTransfer) ->
+                (0 ok : All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) ps) ->
+                (synced : List DirectTransferStep **
+                 All (\st => (st.callerOrig = orig, st.callerPacked = preNorm)) synced)
+        build [] _ = ([] ** [])
+        build (p :: ps) ((eqO, eqId) :: restOk) =
+          let (rs ** rsOk) = build ps restOk
+              st = finishStep p p.beforeSite preNorm preNorm (sym eqId) (PackedIdentity denseEq)
+          in (st :: rs ** (eqO, Refl) :: rsOk)
+    in Right (preNorm ** build revP (revOntoAll [] origOk))
+  _ | False = packWith (reverse localPending) denseEq (revOntoAll [] origOk)
   where
     packWith : (localRev : List PendingTransfer) -> (0 notDense : isDense preNorm = False) ->
-               Either DirectError (FnGraph, List DirectTransferStep)
-    packWith localRev notDense with (packCallerRun preNorm (map (\p => (p.beforeSite, p.workerName)) localRev)) proof packEq
+               (0 okRev : All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) localRev) ->
+               Either DirectError
+                 (packed : FnGraph ** synced : List DirectTransferStep **
+                  All (\st => (st.callerOrig = orig, st.callerPacked = packed)) synced)
+    packWith localRev notDense okRev with (packCallerRun preNorm (map (\p => (p.beforeSite, p.workerName)) localRev)) proof packEq
       _ | Left err = Left err
-      _ | Right (packed, afterSites) = map (packed,) (bindPackedLocal notDense packEq localRev afterSites id)
+      _ | Right (packed, afterSites) = case decEq packed.fnId preNorm.fnId of
+        No _ => Left (LostTail preNorm.fnName "packed caller changed fnId")
+        Yes pkId => do
+          let 0 idsOk = mapAllSteps snd okRev
+          (synced ** pkOk) <- bindPackedLocal notDense packEq pkId localRev afterSites idsOk id
+          Right (packed ** synced ** zipAll okRev pkOk)
+          where
+            0 zipAll : {0 ps : List PendingTransfer} -> {0 ss : List DirectTransferStep} ->
+                       All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) ps ->
+                       All (\st => st.callerPacked = packed) ss ->
+                       All (\st => (st.callerOrig = orig, st.callerPacked = packed)) ss
+            zipAll _ [] = []
+            zipAll ((eqO, _) :: os) (eqP :: ps) = (eqO, eqP) :: zipAll os ps
 
 export
-routeDirect : Demands -> Either DirectError (Maybe (Demands, Footprint, List DirectTransferStep))
+routeDirect : Demands -> Either DirectError (Maybe (RoutedDirect (demandProgram demands)))
 routeDirect demands = do
   let m = demandProgram demands
       workers = SM.fromList (mapMaybe candidate m.fns)
@@ -491,15 +596,17 @@ routeDirect demands = do
         framed = SM.fromList groups
         eligible = \g => isNothing (SM.lookup g.fnId framed) && not (isGpuKernelFn g)
         direct = foldl (\ws, (fn, _) => SM.delete fn ws) workers groups
-    changes <- foldlM (process direct) (Changed SM.empty SM.empty []) (filter eligible m.fns)
-    let body = \g => fromMaybe g (SM.lookup g.fnId changes.bodies)
+    changes <- processAll direct eligible (Changed SM.empty SM.empty [] [] []) m.fns id
     if null changes.obligations then pure Nothing
-      else pure (Just (observeCalls ({ fns $= map body } m), changes.obligations, reverse changes.steps))
+      else do
+        let outFns = map (realizeSlot changes.bodies) (reverse changes.slotsRev)
+            0 stepInOut = mapAllSteps (\(oIn, pIn) => (oIn, elemMapPacked (elemRev pIn))) (revOntoAll [] changes.stepWits)
+        pure (Just (MkRoutedDirect (observeCalls ({ fns := outFns } m)) changes.obligations (reverse changes.steps) stepInOut))
   where
     candidate : FnGraph -> Maybe (FnId, Producer)
     candidate f = if soleConsumer demands f.fnId then (f.fnId,) <$> producer f else Nothing
 
-    siteAt : Changes -> FnGraph -> (UOpNode, Producer) -> Maybe Transfer
+    siteAt : Changes beforeFns -> FnGraph -> (UOpNode, Producer) -> Maybe Transfer
     siteAt done original (n, p) = do
       guard (isNothing (SM.lookup p.body.fnId done.bodies))
       let g = fromMaybe original (SM.lookup original.fnId done.bodies)
@@ -510,33 +617,66 @@ routeDirect demands = do
              all (\k => not (any (allocates p.sid) k.code)) t.branches)
       pure t
 
-    process : SM.SortedMap FnId Producer -> Changes -> FnGraph -> Either DirectError Changes
-    process workers done g = do
-      Nothing <- pure (SM.lookup g.fnId done.bodies) | Just _ => Right done
-      Just root <- pure (fastRootRegion g) | Nothing => Right done
-      let select : UOpNode -> Maybe (UOpId, UOpNode, Producer)
-          select = \n => do
-            InstCall j <- pure n.instr | _ => Nothing
-            guard (n.home == g.root)
-            (\worker => (n.nodeId, n, worker)) <$> SM.lookup j workers
-          calls = SM.fromList (mapMaybe select g.nodes)
-          visit = \(acc, localSteps), u => case SM.lookup u calls >>= siteAt acc g of
-            Nothing => Right (acc, localSteps)
-            Just t => do
-              (callerAfter, workerAfter, step) <- lower g t
-              let fs = SM.insert g.fnId callerAfter (SM.insert step.workerId workerAfter acc.bodies)
-              Right (Changed fs (SM.insert step.workerId (step.workerName, TransferFields step.sid) acc.obligations) acc.steps,
-                     step :: localSteps)
-      if null calls then Right done else do
-        (out, localSteps) <- foldlM visit (done, []) (reverse root.stmts)
-        case localSteps of
-          [] => Right out
-          _  => case SM.lookup g.fnId out.bodies of
-            Nothing => Right out
-            Just preNorm => do
-              (packedCaller, revSynced) <- packCallerWithLocalSteps preNorm localSteps
-              pure ({ bodies $= SM.insert g.fnId packedCaller
-                    , steps := reverseOnto out.steps revSynced } out)
+    process : SM.SortedMap FnId Producer -> (g : FnGraph) -> (0 gIn : Elem g beforeFns) ->
+              Changes beforeFns -> Either DirectError (Changes beforeFns)
+    process workers g gIn done =
+      case SM.lookup g.fnId done.bodies of
+        Just _  => Right (Changed done.bodies done.obligations done.steps (RawFn g :: done.slotsRev)
+                                  (mapAllSteps (\(o, p) => (o, There p)) done.stepWits))
+        Nothing => case fastRootRegion g of
+          Nothing => Right (Changed done.bodies done.obligations done.steps (RawFn g :: done.slotsRev)
+                                    (mapAllSteps (\(o, p) => (o, There p)) done.stepWits))
+          Just root =>
+            let select : UOpNode -> Maybe (UOpId, UOpNode, Producer)
+                select = \n => do
+                  InstCall j <- pure n.instr | _ => Nothing
+                  guard (n.home == g.root)
+                  (\worker => (n.nodeId, n, worker)) <$> SM.lookup j workers
+                calls = SM.fromList (mapMaybe select g.nodes)
+                pushRaw = \c => Changed c.bodies c.obligations c.steps (RawFn g :: c.slotsRev)
+                                        (mapAllSteps (\(o, p) => (o, There p)) c.stepWits)
+            in if null calls then Right (pushRaw done) else do
+              let visit : (Changes beforeFns, (ps : List PendingTransfer ** All (\p => (p.callerOrig = g, p.callerId = g.fnId)) ps)) ->
+                          UOpId ->
+                          Either DirectError (Changes beforeFns, (ps : List PendingTransfer ** All (\p => (p.callerOrig = g, p.callerId = g.fnId)) ps))
+                  visit = \(acc, (localSteps ** localOk)), u => case SM.lookup u calls >>= siteAt acc g of
+                    Nothing => Right (acc, (localSteps ** localOk))
+                    Just t => do
+                      (callerAfter, workerAfter, step) <- lower g t
+                      let fs = SM.insert g.fnId callerAfter (SM.insert step.workerId workerAfter acc.bodies)
+                          acc' = Changed fs (SM.insert step.workerId (step.workerName, TransferFields step.sid) acc.obligations)
+                                            acc.steps acc.slotsRev acc.stepWits
+                      Right (acc', (step :: localSteps ** (Refl, Refl) :: localOk))
+              (out, (localSteps ** localOk)) <- foldlM visit (done, ([] ** [])) (reverse root.stmts)
+              case localSteps of
+                [] => Right (pushRaw out)
+                _  => case SM.lookup g.fnId out.bodies of
+                  Nothing => Right (pushRaw out)
+                  Just preNorm => case decEq preNorm.fnId g.fnId of
+                    No _ => Left (LostTail g.fnName "lowered caller changed fnId")
+                    Yes preIdEq => do
+                      let 0 okPre = mapAllSteps (\(eqO, eqC) => (eqO, trans eqC (sym preIdEq))) localOk
+                      (packedCaller ** synced ** pkOk) <- packCallerWithLocalSteps preNorm localSteps okPre
+                      let slots' = PackedCaller packedCaller :: out.slotsRev
+                          oldWits = mapAllSteps (\(o, p) => (o, There p)) out.stepWits
+                          newWits = mapAllSteps (\(eqO, eqP) => (rewrite eqO in gIn, rewrite eqP in Here)) pkOk
+                      pure (Changed (SM.insert g.fnId packedCaller out.bodies) out.obligations
+                                    (revOnto out.steps synced) slots' (revOntoAll oldWits newWits))
+      where
+        revOnto : List a -> List a -> List a
+        revOnto = reverseOnto
+
+    processAll : SM.SortedMap FnId Producer -> (FnGraph -> Bool) ->
+                 Changes beforeFns -> (fns : List FnGraph) ->
+                 (0 liftFn : {0 x : FnGraph} -> Elem x fns -> Elem x beforeFns) ->
+                 Either DirectError (Changes beforeFns)
+    processAll _ _ acc [] _ = Right acc
+    processAll workers eligible acc (g :: gs) liftFn = do
+      next <- if eligible g
+                then process workers g (liftFn Here) acc
+                else Right (Changed acc.bodies acc.obligations acc.steps (RawFn g :: acc.slotsRev)
+                                    (mapAllSteps (\(o, p) => (o, There p)) acc.stepWits))
+      processAll workers eligible next gs (\el => liftFn (There el))
 
 0 eqNatTrue' : (a, b : Nat) -> (a == b) = True -> a = b
 eqNatTrue' Z     Z     _  = Refl
@@ -759,6 +899,47 @@ data DirectTransferBatch : (0 before, after : UIRModule) -> (0 steps : List Dire
                Elem x xs -> All p xs -> p x
 getAllElem Here       (h :: _)  = h
 getAllElem (There el) (_ :: hs) = getAllElem el hs
+
+0 justInj' : {0 a : Type} -> {0 x, y : a} -> Just x = Just y -> x = y
+justInj' Refl = Refl
+
+export
+0 fnEqByUniqueId : {0 fns : List FnGraph} -> {0 f1, f2 : FnGraph} -> {0 fid : FnId} ->
+                   DistinctFnIds fns ->
+                   Elem f1 fns -> f1.fnId = fid ->
+                   Elem f2 fns -> f2.fnId = fid ->
+                   f1 = f2
+fnEqByUniqueId uniq el1 id1 el2 id2 =
+  justInj' (trans (sym (findUniqueFn _ uniq f1 el1 fid id1))
+                  (findUniqueFn _ uniq f2 el2 fid id2))
+
+export
+0 batchToCallerOrigEq : {0 before, after : UIRModule} -> {0 steps : List DirectTransferStep} ->
+                        {0 st : DirectTransferStep} ->
+                        (0 uniqBefore : DistinctFnIds before.fns) ->
+                        (0 inSteps : Elem st steps) ->
+                        (0 bounds : All (StepInBounds before after) steps) ->
+                        DirectTransferBatch before after steps ->
+                        (callerBefore : FnGraph ** (Elem callerBefore before.fns, callerBefore = st.callerOrig))
+batchToCallerOrigEq uniqBefore inSteps bounds (MkDirectTransferBatch _ _ _ _ _ _ certs) =
+  let 0 cert = getAllElem inSteps certs
+      0 (origIn, _) = getAllElem inSteps bounds
+      0 eq = fnEqByUniqueId uniqBefore cert.callerBIn cert.callerBId origIn st.callerOrigId
+  in (cert.callerBefore ** (cert.callerBIn, eq))
+
+export
+0 batchToCallerPackedEq : {0 before, after : UIRModule} -> {0 steps : List DirectTransferStep} ->
+                          {0 st : DirectTransferStep} ->
+                          (0 uniqAfter : DistinctFnIds after.fns) ->
+                          (0 inSteps : Elem st steps) ->
+                          (0 bounds : All (StepInBounds before after) steps) ->
+                          DirectTransferBatch before after steps ->
+                          (callerAfter : FnGraph ** (Elem callerAfter after.fns, callerAfter = st.callerPacked))
+batchToCallerPackedEq uniqAfter inSteps bounds (MkDirectTransferBatch _ _ _ _ _ _ certs) =
+  let 0 cert = getAllElem inSteps certs
+      0 (_, pkIn) = getAllElem inSteps bounds
+      0 eq = fnEqByUniqueId uniqAfter cert.callerAIn cert.callerAId pkIn st.callerPackedId
+  in (cert.callerAfter ** (cert.callerAIn, eq))
 
 export
 0 batchToSoleObserver : {0 before, after : UIRModule} -> {0 steps : List DirectTransferStep} ->
@@ -1050,12 +1231,16 @@ certifyDirectTransfers before after steps = do
 
 routes calls = do
   Just fs <- pure (synthesizeFolds calls)
-    | Nothing => map (map (\(out, laws, steps) => MkRoutePlan out laws Nothing steps)) (routeDirect (originalCalls calls))
+    | Nothing => map (map (\r => MkRoutePlan r.selected r.obligations Nothing r.steps r.stepInOut)) (routeDirect (originalCalls calls))
   let next = observeCalls fs.afterMod
   routed <- routeDirect next
-  let (out, transfers, steps) = fromMaybe (next, SM.empty, []) routed
-      laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) transfers fs.observed
-  pure (Just (MkRoutePlan out laws (Just fs) steps))
+  case routed of
+    Nothing =>
+      let laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) SM.empty fs.observed
+      in pure (Just (MkRoutePlan next laws (Just fs) [] []))
+    Just r =>
+      let laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) r.obligations fs.observed
+      in pure (Just (MkRoutePlan r.selected laws (Just fs) r.steps r.stepInOut))
 
 export
 routeResults : (imports : RustRegistry) -> (0 src : SourceGraph hw imports) -> (calls : PromotedCalls imports) ->
