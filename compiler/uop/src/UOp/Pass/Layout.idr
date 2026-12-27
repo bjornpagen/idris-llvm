@@ -1298,7 +1298,6 @@ foldMaxBytes acc [] = acc
 foldMaxBytes (MkMaxAligned b p) (cl :: rest) =
   foldMaxBytes (MkMaxAligned (maxOf b (ctorTotalBytes cl)) (maxOfAligned8 p (ctorTotalAligned8 cl))) rest
 
-export
 public export
 data WasmRootClosureError
   = WasmMissingRootFn FnId
