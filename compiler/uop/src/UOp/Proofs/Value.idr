@@ -996,164 +996,159 @@ runDepsSimOk okSum v step (x :: xs) ok acc inv =
       (out ** (hx, invO)) = step x mid invM (ok x (elemConsHead x xs))
   in (out ** (rewrite hxs in hx, invO))
 
-ImmVisit : Type
-ImmVisit = (a : Type) -> (Nat -> a -> Maybe a) -> a -> Maybe a
+data ImmSubject = SubTy Ty | SubFields (List Ty) | SubCtors (List (List Ty))
 
-ImmDom : Type
-ImmDom = (Nat -> Bool) -> () -> Maybe ()
+0 inspectSub : Reachability -> (Nat -> a -> Maybe a) -> ImmSubject -> a -> Maybe a
+inspectSub k v (SubTy t)      acc = inspectTy k v t acc
+inspectSub k v (SubFields xs) acc = inspectFields k v xs acc
+inspectSub k v (SubCtors cs)  acc = inspectCtors k v cs acc
 
-data ImmDepsAt : (0 c : Maybe (List Nat)) -> (0 vf : ImmVisit) -> (0 ud : ImmDom) -> (0 ds : List Nat) -> Type where
-  ImmBad : (0 hCollect : c = Nothing) ->
-           (0 hVisit : (a : Type) -> (v : Nat -> a -> Maybe a) -> (acc : a) -> vf a v acc = Nothing) ->
-           ImmDepsAt c vf ud ds
-  ImmOk  : (deps : List Nat) ->
-           (0 hCollect : c = Just (deps ++ ds)) ->
-           (0 hVisit : (a : Type) -> (v : Nat -> a -> Maybe a) -> (acc : a) -> vf a v acc = runDeps v deps acc) ->
-           (0 hDom : (dom : Nat -> Bool) -> ud dom () = Just () -> (d : Nat) -> elem d deps = True -> dom d = True) ->
-           ImmDepsAt c vf ud ds
+0 ImmDepsAt : ImmSubject -> List Nat -> Type
+ImmDepsAt s ds =
+  Either
+    (inspectSub ImmutableResult (\d, xs => Just (d :: xs)) s ds = Nothing,
+     {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectSub ImmutableResult v s acc = Nothing)
+    (deps : List Nat **
+     (inspectSub ImmutableResult (\d, xs => Just (d :: xs)) s ds = Just (deps ++ ds),
+      {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectSub ImmutableResult v s acc = runDeps v deps acc,
+      (dom : Nat -> Bool) -> inspectSub (Undeclared (const True)) (sumTableVisit dom) s () = Just () ->
+      (d : Nat) -> elem d deps = True -> dom d = True))
 
-0 immNil : {0 ds : List Nat} -> ImmDepsAt (Just ds) (\_, _, acc => Just acc) (\_, u => Just u) ds
-immNil = ImmOk [] Refl (\_, _, _ => Refl) (\_, _, _, el => absurd el)
-
-0 immBind :
-  {0 c1 : Maybe (List Nat)} -> {0 vf1 : ImmVisit} -> {0 ud1 : ImmDom} -> {0 ds : List Nat} ->
-  {0 c2f : List Nat -> Maybe (List Nat)} -> {0 vf2 : ImmVisit} -> {0 ud2 : ImmDom} ->
-  ImmDepsAt c1 vf1 ud1 ds ->
-  ((d1 : List Nat) -> ImmDepsAt (c2f (d1 ++ ds)) vf2 ud2 (d1 ++ ds)) ->
-  ImmDepsAt (c1 >>= c2f)
-            (\a, v, acc => vf1 a v acc >>= vf2 a v)
-            (\dom, u => ud1 dom u >>= ud2 dom)
-            ds
-immBind (ImmBad hc hv) _ =
-  ImmBad (rewrite hc in Refl) (\a, v, acc => rewrite hv a v acc in Refl)
-immBind (ImmOk d1 hc1 hv1 hd1) k = case k d1 of
-  ImmBad hc2 hv2 =>
-    ImmBad (rewrite hc1 in hc2)
-           (\a, v, acc => rewrite hv1 a v acc in bindNothing (runDeps v d1 acc) (hv2 a v))
-  ImmOk d2 hc2 hv2 hd2 =>
-    ImmOk (d2 ++ d1)
-          (rewrite hc1 in rewrite hc2 in cong Just (sym (appAssoc d2 d1 ds)))
-          (\a, v, acc => rewrite hv1 a v acc in rewrite runDepsAppend v d2 d1 acc in bindEq (runDeps v d1 acc) (hv2 a v))
-          (\dom, hd, d, el =>
-            let (() ** (h1, h2)) = bindJustInv (ud1 dom ()) (ud2 dom) () hd
-            in case elemAppendOr d d2 d1 el of
-                 Left l  => hd2 dom h2 d l
-                 Right r => hd1 dom h1 d r)
+0 immCons :
+  {0 s1, s2, s12 : ImmSubject} -> {0 ds : List Nat} ->
+  (0 eqStep : (k : Reachability) -> {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) ->
+              inspectSub k v s12 acc = (inspectSub k v s1 acc >>= inspectSub k v s2)) ->
+  ImmDepsAt s1 ds ->
+  ((d1 : List Nat) -> ImmDepsAt s2 (d1 ++ ds)) ->
+  ImmDepsAt s12 ds
+immCons {s1} {s2} {s12} {ds} eqStep (Left (hc1, hv1)) _ =
+  Left (rewrite eqStep ImmutableResult (\d, xs => Just (d :: xs)) ds in rewrite hc1 in Refl,
+        \v, acc => rewrite eqStep ImmutableResult v acc in rewrite hv1 v acc in Refl)
+immCons {s1} {s2} {s12} {ds} eqStep (Right (d1 ** (hc1, hv1, hd1))) k = case k d1 of
+  Left (hc2, hv2) =>
+    Left (rewrite eqStep ImmutableResult (\d, xs => Just (d :: xs)) ds in rewrite hc1 in hc2,
+          \v, acc => rewrite eqStep ImmutableResult v acc in rewrite hv1 v acc in bindNothing (runDeps v d1 acc) (hv2 v))
+  Right (d2 ** (hc2, hv2, hd2)) =>
+    Right (d2 ++ d1 **
+      (rewrite eqStep ImmutableResult (\d, xs => Just (d :: xs)) ds in rewrite hc1 in rewrite hc2 in cong Just (sym (appAssoc d2 d1 ds)),
+       \v, acc => rewrite eqStep ImmutableResult v acc in rewrite hv1 v acc in rewrite runDepsAppend v d2 d1 acc in bindEq (runDeps v d1 acc) (hv2 v),
+       \dom, hd, d, el =>
+         let (() ** (h1, h2)) = bindJustInv (inspectSub (Undeclared (const True)) (sumTableVisit dom) s1 ())
+                                            (inspectSub (Undeclared (const True)) (sumTableVisit dom) s2) ()
+                                            (rewrite sym (eqStep (Undeclared (const True)) (sumTableVisit dom) ()) in hd)
+         in case elemAppendOr d d2 d1 el of
+              Left l  => hd2 dom h2 d l
+              Right r => hd1 dom h1 d r))
 
 mutual
-  0 inspectTyImmAsDeps :
-    (t : Ty) -> (ds : List Nat) ->
-    ImmDepsAt (inspectTy ImmutableResult (\d, xs => Just (d :: xs)) t ds)
-              (\a, v, acc => inspectTy ImmutableResult v t acc)
-              (\dom, u => inspectTy (Undeclared (const True)) (sumTableVisit dom) t u)
-              ds
+  0 inspectTyImmAsDeps : (t : Ty) -> (ds : List Nat) -> ImmDepsAt (SubTy t) ds
   inspectTyImmAsDeps (TSum sid) ds =
-    ImmOk [sid] Refl (\_, _, _ => Refl) (\dom, hd, d, el =>
+    Right ([sid] ** (Refl, \_, _ => Refl, \dom, hd, d, el =>
       case decEq d sid of
         Yes eq => rewrite eq in sumTableVisitJust dom sid () hd
-        No neq => absurd (notHeadEl d sid [] neq el))
+        No neq => absurd (notHeadEl d sid [] neq el)))
   inspectTyImmAsDeps (TProd xs) ds = inspectFieldsImmAsDeps xs ds
   inspectTyImmAsDeps (TVec lanes t) ds with (lanes > 0)
     _ | True  = inspectTyImmAsDeps t ds
-    _ | False = ImmBad Refl (\_, _, _ => Refl)
+    _ | False = Left (Refl, \_, _ => Refl)
   inspectTyImmAsDeps (TMemo t) ds = inspectTyImmAsDeps t ds
   inspectTyImmAsDeps (TFin b) ds with (isValidFinBound b)
-    _ | True  = immNil
-    _ | False = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps (TArray _ _) _  = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps (TLArray _ _) _ = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps (TClosure _) _  = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps TBuilder _      = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps TBuffer _       = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps (TIORef _) _    = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps (TIOArray _) _  = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps (THolePtr _) _  = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps TReuseTok _     = ImmBad Refl (\_, _, _ => Refl)
-  inspectTyImmAsDeps TUnit _         = immNil
-  inspectTyImmAsDeps TBool _         = immNil
-  inspectTyImmAsDeps (TInt _ _) _    = immNil
-  inspectTyImmAsDeps TF64 _          = immNil
-  inspectTyImmAsDeps TChar _         = immNil
-  inspectTyImmAsDeps TBig _          = immNil
-  inspectTyImmAsDeps TStr _          = immNil
-  inspectTyImmAsDeps TF32 _          = immNil
-  inspectTyImmAsDeps TF16 _          = immNil
-  inspectTyImmAsDeps TBF16 _         = immNil
-  inspectTyImmAsDeps TF8E4M3 _       = immNil
-  inspectTyImmAsDeps TF8E5M2 _       = immNil
-  inspectTyImmAsDeps (TPacked4 _) _  = immNil
+    _ | True  = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+    _ | False = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps (TArray _ _) _  = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps (TLArray _ _) _ = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps (TClosure _) _  = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps TBuilder _      = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps TBuffer _       = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps (TIORef _) _    = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps (TIOArray _) _  = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps (THolePtr _) _  = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps TReuseTok _     = Left (Refl, \_, _ => Refl)
+  inspectTyImmAsDeps TUnit _         = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TBool _         = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps (TInt _ _) _    = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TF64 _          = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TChar _         = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TBig _          = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TStr _          = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TF32 _          = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TF16 _          = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TBF16 _         = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TF8E4M3 _       = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps TF8E5M2 _       = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
+  inspectTyImmAsDeps (TPacked4 _) _  = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
 
-  0 inspectFieldsImmAsDeps :
-    (xs : List Ty) -> (ds : List Nat) ->
-    ImmDepsAt (inspectFields ImmutableResult (\d, ys => Just (d :: ys)) xs ds)
-              (\a, v, acc => inspectFields ImmutableResult v xs acc)
-              (\dom, u => inspectFields (Undeclared (const True)) (sumTableVisit dom) xs u)
-              ds
-  inspectFieldsImmAsDeps [] _ = immNil
+  0 inspectFieldsImmAsDeps : (xs : List Ty) -> (ds : List Nat) -> ImmDepsAt (SubFields xs) ds
+  inspectFieldsImmAsDeps [] _ = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
   inspectFieldsImmAsDeps (x :: xs) ds =
-    immBind (inspectTyImmAsDeps x ds) (\d1 => inspectFieldsImmAsDeps xs (d1 ++ ds))
+    immCons (\_, _, _ => Refl) (inspectTyImmAsDeps x ds) (\d1 => inspectFieldsImmAsDeps xs (d1 ++ ds))
 
-  0 inspectCtorsImmAsDeps :
-    (cs : List (List Ty)) -> (ds : List Nat) ->
-    ImmDepsAt (inspectCtors ImmutableResult (\d, ys => Just (d :: ys)) cs ds)
-              (\a, v, acc => inspectCtors ImmutableResult v cs acc)
-              (\dom, u => inspectCtors (Undeclared (const True)) (sumTableVisit dom) cs u)
-              ds
-  inspectCtorsImmAsDeps [] _ = immNil
+  0 inspectCtorsImmAsDeps : (cs : List (List Ty)) -> (ds : List Nat) -> ImmDepsAt (SubCtors cs) ds
+  inspectCtorsImmAsDeps [] _ = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
   inspectCtorsImmAsDeps (c :: cs) ds =
-    immBind (inspectFieldsImmAsDeps c ds) (\d1 => inspectCtorsImmAsDeps cs (d1 ++ ds))
+    immCons (\_, _, _ => Refl) (inspectFieldsImmAsDeps c ds) (\d1 => inspectCtorsImmAsDeps cs (d1 ++ ds))
 
--- Generic eliminators over `ImmDepsAt`
+0 inspectSubImmAsDeps : (s : ImmSubject) -> (ds : List Nat) -> ImmDepsAt s ds
+inspectSubImmAsDeps (SubTy t)      ds = inspectTyImmAsDeps t ds
+inspectSubImmAsDeps (SubFields xs) ds = inspectFieldsImmAsDeps xs ds
+inspectSubImmAsDeps (SubCtors cs)  ds = inspectCtorsImmAsDeps cs ds
+
+-- Generic eliminators over `ImmSubject`
 0 immDepsNone :
-  {0 c : Maybe (List Nat)} -> {0 vf : ImmVisit} -> {0 ud : ImmDom} ->
-  ImmDepsAt c vf ud Prelude.Nil -> c = Nothing ->
-  {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) -> vf a v acc = Nothing
-immDepsNone (ImmBad _ hv) _ v acc = hv _ v acc
-immDepsNone (ImmOk _ hc _ _) h _ _ = absurd (trans (sym h) hc)
+  (s : ImmSubject) ->
+  inspectSub ImmutableResult (\d, ys => Just (d :: ys)) s Prelude.Nil = Nothing ->
+  {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) ->
+  inspectSub ImmutableResult v s acc = Nothing
+immDepsNone s h v acc = case inspectSubImmAsDeps s Prelude.Nil of
+  Left (_, hv) => hv v acc
+  Right (_ ** (hc, _, _)) => absurd (trans (sym h) hc)
 
 0 immDepsTable :
-  {0 c : Maybe (List Nat)} -> {0 vf : ImmVisit} -> {0 ud : ImmDom} ->
-  ImmDepsAt c vf ud Prelude.Nil -> (deps : List Nat) -> c = Just deps ->
+  (s : ImmSubject) -> (deps : List Nat) ->
+  inspectSub ImmutableResult (\d, ys => Just (d :: ys)) s Prelude.Nil = Just deps ->
   (okSum : Nat -> Bool) ->
-  (vf () (sumTableVisit okSum) () = Just () -> (d : Nat) -> elem d deps = True -> okSum d = True,
-   ((d : Nat) -> elem d deps = True -> okSum d = True) -> vf () (sumTableVisit okSum) () = Just ())
-immDepsTable (ImmBad hc _) _ h _ = absurd (trans (sym h) hc)
-immDepsTable (ImmOk nd hc hv _) deps h okSum =
-  let eqD = trans (justEqInj (trans (sym h) hc)) (appNilR nd)
-  in (\ok, d, el => runDepsTableSound okSum nd (rewrite sym (hv () (sumTableVisit okSum) ()) in ok) d (rewrite sym eqD in el)
-     ,\all => rewrite hv () (sumTableVisit okSum) () in runDepsTableComplete okSum nd (\d, el => all d (rewrite eqD in el)))
+  (inspectSub ImmutableResult (sumTableVisit okSum) s () = Just () ->
+     (d : Nat) -> elem d deps = True -> okSum d = True,
+   ((d : Nat) -> elem d deps = True -> okSum d = True) ->
+     inspectSub ImmutableResult (sumTableVisit okSum) s () = Just ())
+immDepsTable s deps h okSum = case inspectSubImmAsDeps s Prelude.Nil of
+  Left (hc, _) => absurd (trans (sym h) hc)
+  Right (nd ** (hc, hv, _)) =>
+    let eqD = trans (justEqInj (trans (sym h) hc)) (appNilR nd)
+    in (\ok, d, el => runDepsTableSound okSum nd (rewrite sym (hv (sumTableVisit okSum) ()) in ok) d (rewrite sym eqD in el)
+       ,\all => rewrite hv (sumTableVisit okSum) () in runDepsTableComplete okSum nd (\d, el => all d (rewrite eqD in el)))
 
 0 immDepsMono :
-  {0 c : Maybe (List Nat)} -> {0 vf : ImmVisit} -> {0 ud : ImmDom} ->
-  ImmDepsAt c vf ud Prelude.Nil ->
-  (p, q : Nat -> Bool) -> ((sid : Nat) -> p sid = True -> q sid = True) ->
-  vf () (sumTableVisit p) () = Just () -> vf () (sumTableVisit q) () = Just ()
-immDepsMono (ImmBad _ hv) p _ _ h = absurd (trans (sym h) (hv () (sumTableVisit p) ()))
-immDepsMono (ImmOk nd _ hv _) p q pq h =
-  rewrite hv () (sumTableVisit q) () in
-  runDepsTableComplete q nd (\d, el => pq d (runDepsTableSound p nd (rewrite sym (hv () (sumTableVisit p) ()) in h) d el))
+  (s : ImmSubject) -> (p, q : Nat -> Bool) -> ((sid : Nat) -> p sid = True -> q sid = True) ->
+  inspectSub ImmutableResult (sumTableVisit p) s () = Just () ->
+  inspectSub ImmutableResult (sumTableVisit q) s () = Just ()
+immDepsMono s p q pq h = case inspectSubImmAsDeps s Prelude.Nil of
+  Left (_, hv) => absurd (trans (sym h) (hv (sumTableVisit p) ()))
+  Right (nd ** (_, hv, _)) =>
+    rewrite hv (sumTableVisit q) () in
+    runDepsTableComplete q nd (\d, el => pq d (runDepsTableSound p nd (rewrite sym (hv (sumTableVisit p) ()) in h) d el))
 
 0 immDepsAndDom :
-  {0 c : Maybe (List Nat)} -> {0 vf : ImmVisit} -> {0 ud : ImmDom} ->
-  ImmDepsAt c vf ud Prelude.Nil ->
-  (s, dom : Nat -> Bool) -> vf () (sumTableVisit s) () = Just () -> ud dom () = Just () ->
-  vf () (sumTableVisit (\x => s x && dom x)) () = Just ()
-immDepsAndDom (ImmBad _ hv) s _ hs _ = absurd (trans (sym hs) (hv () (sumTableVisit s) ()))
-immDepsAndDom (ImmOk nd _ hv domOf) s dom hs hd =
-  rewrite hv () (sumTableVisit (\x => s x && dom x)) () in
-  runDepsTableComplete (\x => s x && dom x) nd (\d, el =>
-    rewrite runDepsTableSound s nd (rewrite sym (hv () (sumTableVisit s) ()) in hs) d el in
-    domOf dom hd d el)
+  (s : ImmSubject) -> (p, dom : Nat -> Bool) ->
+  inspectSub ImmutableResult (sumTableVisit p) s () = Just () ->
+  inspectSub (Undeclared (const True)) (sumTableVisit dom) s () = Just () ->
+  inspectSub ImmutableResult (sumTableVisit (\x => p x && dom x)) s () = Just ()
+immDepsAndDom s p dom hp hd = case inspectSubImmAsDeps s Prelude.Nil of
+  Left (_, hv) => absurd (trans (sym hp) (hv (sumTableVisit p) ()))
+  Right (nd ** (_, hv, domOf)) =>
+    rewrite hv (sumTableVisit (\x => p x && dom x)) () in
+    runDepsTableComplete (\x => p x && dom x) nd (\d, el =>
+      rewrite runDepsTableSound p nd (rewrite sym (hv (sumTableVisit p) ()) in hp) d el in
+      domOf dom hd d el)
 
 0 immDepsVisitorExt :
-  {0 c : Maybe (List Nat)} -> {0 vf : ImmVisit} -> {0 ud : ImmDom} ->
-  ImmDepsAt c vf ud Prelude.Nil ->
-  {0 a : Type} -> (v1, v2 : Nat -> a -> Maybe a) ->
+  (s : ImmSubject) -> {0 a : Type} -> (v1, v2 : Nat -> a -> Maybe a) ->
   ((sid : Nat) -> (acc : a) -> v1 sid acc = v2 sid acc) ->
-  (acc : a) -> vf a v1 acc = vf a v2 acc
-immDepsVisitorExt (ImmBad _ hv) v1 v2 _ acc = trans (hv _ v1 acc) (sym (hv _ v2 acc))
-immDepsVisitorExt (ImmOk nd _ hv _) v1 v2 ext acc =
-  trans (hv _ v1 acc) (trans (runDepsExt v1 v2 ext nd acc) (sym (hv _ v2 acc)))
+  (acc : a) -> inspectSub ImmutableResult v1 s acc = inspectSub ImmutableResult v2 s acc
+immDepsVisitorExt s v1 v2 ext acc = case inspectSubImmAsDeps s Prelude.Nil of
+  Left (_, hv) => trans (hv v1 acc) (sym (hv v2 acc))
+  Right (nd ** (_, hv, _)) =>
+    trans (hv v1 acc) (trans (runDepsExt v1 v2 ext nd acc) (sym (hv v2 acc)))
 
 public export
 0 inspectCtorsImmDepsNone :
@@ -1161,7 +1156,7 @@ public export
   inspectCtors ImmutableResult (\d, ys => Just (d :: ys)) cs Prelude.Nil = Nothing ->
   {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) ->
   inspectCtors ImmutableResult v cs acc = Nothing
-inspectCtorsImmDepsNone cs = immDepsNone (inspectCtorsImmAsDeps cs Prelude.Nil)
+inspectCtorsImmDepsNone cs = immDepsNone (SubCtors cs)
 
 public export
 0 inspectCtorsImmDepsTable :
@@ -1172,7 +1167,7 @@ public export
      (d : Nat) -> elem d deps = True -> okSum d = True,
    ((d : Nat) -> elem d deps = True -> okSum d = True) ->
      inspectCtors ImmutableResult (sumTableVisit okSum) cs () = Just ())
-inspectCtorsImmDepsTable cs = immDepsTable (inspectCtorsImmAsDeps cs Prelude.Nil)
+inspectCtorsImmDepsTable cs = immDepsTable (SubCtors cs)
 
 public export
 0 inspectTyImmDepsNone :
@@ -1180,7 +1175,7 @@ public export
   inspectTy ImmutableResult (\d, ys => Just (d :: ys)) t Prelude.Nil = Nothing ->
   {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) ->
   inspectTy ImmutableResult v t acc = Nothing
-inspectTyImmDepsNone t = immDepsNone (inspectTyImmAsDeps t Prelude.Nil)
+inspectTyImmDepsNone t = immDepsNone (SubTy t)
 
 public export
 0 inspectTyImmDepsTable :
@@ -1191,7 +1186,7 @@ public export
      (d : Nat) -> elem d deps = True -> okSum d = True,
    ((d : Nat) -> elem d deps = True -> okSum d = True) ->
      inspectTy ImmutableResult (sumTableVisit okSum) t () = Just ())
-inspectTyImmDepsTable t = immDepsTable (inspectTyImmAsDeps t Prelude.Nil)
+inspectTyImmDepsTable t = immDepsTable (SubTy t)
 
 -- Closure, maximality, and invariance theorems for `isImmutableResultTy`
 0 ValidImmStep : TypeEnv -> List Nat -> List Nat -> Type
@@ -1210,7 +1205,7 @@ validImmStepTrans (subAB, clAB) (subBC, clBC) =
    \u, uc, notA => case decBoolVal (elem u b) of
      Left ub =>
        let (sm ** (lk, ins)) = clAB u ub notA
-       in (sm ** (lk, immDepsMono (inspectCtorsImmAsDeps sm.ctors Prelude.Nil) (\x => elem x b) (\x => elem x c) subBC ins))
+       in (sm ** (lk, immDepsMono (SubCtors sm.ctors) (\x => elem x b) (\x => elem x c) subBC ins))
      Right notB => clBC u uc notB)
 
 0 runDepsVisitStep :
@@ -1241,10 +1236,10 @@ visitSumImmSound env (_ :: rest) sid seen out h with (elem sid seen) proof el
   _ | False =
     let (sm ** (lk, ins)) = bindJustInv (lookupSum sid env.sums) (\sm => inspectCtors ImmutableResult (visitSum ImmutableResult env rest) sm.ctors (sid :: seen)) out h
     in case inspectCtorsImmAsDeps sm.ctors Prelude.Nil of
-         ImmBad _ hv => absurd (trans (sym ins) (hv _ (visitSum ImmutableResult env rest) (sid :: seen)))
-         ImmOk nd _ hv _ =>
-           let ((subOut, clOut), allIn) = runDepsVisitStep env (visitSum ImmutableResult env rest) (visitSumImmSound env rest) nd (sid :: seen) out (rewrite sym (hv _ (visitSum ImmutableResult env rest) (sid :: seen)) in ins)
-               okSm = rewrite hv () (sumTableVisit (\x => elem x out)) () in runDepsTableComplete (\x => elem x out) nd allIn
+         Left (_, hv) => absurd (trans (sym ins) (hv (visitSum ImmutableResult env rest) (sid :: seen)))
+         Right (nd ** (_, hv, _)) =>
+           let ((subOut, clOut), allIn) = runDepsVisitStep env (visitSum ImmutableResult env rest) (visitSumImmSound env rest) nd (sid :: seen) out (rewrite sym (hv (visitSum ImmutableResult env rest) (sid :: seen)) in ins)
+               okSm = rewrite hv (sumTableVisit (\x => elem x out)) () in runDepsTableComplete (\x => elem x out) nd allIn
                clSeenOut : (u : Nat) -> elem u out = True -> elem u seen = False ->
                            (sm' : SumMeta ** (lookupSum u env.sums = Just sm', inspectCtors ImmutableResult (sumTableVisit (\x => elem x out)) sm'.ctors () = Just ()))
                clSeenOut u uIn uNotSeen = case decEq u sid of
@@ -1270,9 +1265,9 @@ visitSumImmComplete env okSum cl (_ :: rest) sid seen bud okSid with (elem sid s
     let (sm ** (lk, okSm)) = cl sid okSid
         bud' = fromLteSucc (transitive (countUnvisitedStrict env.sums sid seen sm lk el) bud)
     in case inspectCtorsImmAsDeps sm.ctors Prelude.Nil of
-         ImmBad _ hv => absurd (trans (sym okSm) (hv () (sumTableVisit okSum) ()))
-         ImmOk nd _ hv _ =>
-           let okDeps = runDepsTableSound okSum nd (rewrite sym (hv () (sumTableVisit okSum) ()) in okSm)
+         Left (_, hv) => absurd (trans (sym okSm) (hv (sumTableVisit okSum) ()))
+         Right (nd ** (_, hv, _)) =>
+           let okDeps = runDepsTableSound okSum nd (rewrite sym (hv (sumTableVisit okSum) ()) in okSm)
                Inv : List Nat -> Type
                Inv s = (Subset (sid :: seen) s, LTE (countUnvisited env.sums s) (length rest))
                step : (u : Nat) -> (s : List Nat) -> Inv s -> okSum u = True ->
@@ -1282,7 +1277,7 @@ visitSumImmComplete env okSum cl (_ :: rest) sid seen bud okSid with (elem sid s
                  in (s' ** (hv', (\x, hx => subSS' x (subS x hx), transitive (countUnvisitedMono env.sums s s' subSS') budS)))
            in case runDepsSimOk okSum (visitSum ImmutableResult env rest) step nd okDeps (sid :: seen) (\_, hx => hx, bud') of
                 (out ** (hRun, (subOut, _))) =>
-                  (out ** (rewrite lk in rewrite hv _ (visitSum ImmutableResult env rest) (sid :: seen) in hRun,
+                  (out ** (rewrite lk in rewrite hv (visitSum ImmutableResult env rest) (sid :: seen) in hRun,
                            \x, hx => subOut x (elemConsTail x sid seen hx)))
 
 0 inspectTyImmVisitClosed :
@@ -1291,10 +1286,10 @@ visitSumImmComplete env okSum cl (_ :: rest) sid seen bud okSid with (elem sid s
   inspectTy ImmutableResult (visitSum ImmutableResult env fuel) t Prelude.Nil = Just final ->
   (ClosedSumTable ImmutableResult env (\x => elem x final), inspectTy ImmutableResult (sumTableVisit (\x => elem x final)) t () = Just ())
 inspectTyImmVisitClosed env fuel t final h = case inspectTyImmAsDeps t Prelude.Nil of
-  ImmBad _ hv => absurd (trans (sym h) (hv _ (visitSum ImmutableResult env fuel) Prelude.Nil))
-  ImmOk nd _ hv _ =>
-    let ((_, cl), allIn) = runDepsVisitStep env (visitSum ImmutableResult env fuel) (visitSumImmSound env fuel) nd Prelude.Nil final (rewrite sym (hv _ (visitSum ImmutableResult env fuel) Prelude.Nil) in h)
-    in (\u, uIn => cl u uIn Refl, rewrite hv () (sumTableVisit (\x => elem x final)) () in runDepsTableComplete (\x => elem x final) nd allIn)
+  Left (_, hv) => absurd (trans (sym h) (hv (visitSum ImmutableResult env fuel) Prelude.Nil))
+  Right (nd ** (_, hv, _)) =>
+    let ((_, cl), allIn) = runDepsVisitStep env (visitSum ImmutableResult env fuel) (visitSumImmSound env fuel) nd Prelude.Nil final (rewrite sym (hv (visitSum ImmutableResult env fuel) Prelude.Nil) in h)
+    in (\u, uIn => cl u uIn Refl, rewrite hv (sumTableVisit (\x => elem x final)) () in runDepsTableComplete (\x => elem x final) nd allIn)
 
 0 closedTableImpliesImmutable :
   (env : TypeEnv) -> (okSum : Nat -> Bool) ->
@@ -1302,9 +1297,9 @@ inspectTyImmVisitClosed env fuel t final h = case inspectTyImmAsDeps t Prelude.N
   (t : Ty) -> inspectTy ImmutableResult (sumTableVisit okSum) t () = Just () ->
   isImmutableResultTy env t = True
 closedTableImpliesImmutable env okSum cl t okT = case inspectTyImmAsDeps t Prelude.Nil of
-  ImmBad _ hv => absurd (trans (sym okT) (hv () (sumTableVisit okSum) ()))
-  ImmOk nd _ hv _ =>
-    let okDeps = runDepsTableSound okSum nd (rewrite sym (hv () (sumTableVisit okSum) ()) in okT)
+  Left (_, hv) => absurd (trans (sym okT) (hv (sumTableVisit okSum) ()))
+  Right (nd ** (_, hv, _)) =>
+    let okDeps = runDepsTableSound okSum nd (rewrite sym (hv (sumTableVisit okSum) ()) in okT)
         step : (sid : Nat) -> (s : List Nat) ->
                LTE (countUnvisited env.sums s) (length env.sums) -> okSum sid = True ->
                (s' : List Nat ** (visitSum ImmutableResult env env.sums sid s = Just s',
@@ -1315,7 +1310,7 @@ closedTableImpliesImmutable env okSum cl t okT = case inspectTyImmAsDeps t Prelu
         init : LTE (countUnvisited env.sums Prelude.Nil) (length env.sums)
         init = rewrite countUnvisitedNil env.sums in reflexive
     in case runDepsSimOk okSum (visitSum ImmutableResult env env.sums) step nd okDeps Prelude.Nil init of
-         (_ ** (hRun, _)) => rewrite hv _ (visitSum ImmutableResult env env.sums) Prelude.Nil in rewrite hRun in Refl
+         (_ ** (hRun, _)) => rewrite hv (visitSum ImmutableResult env env.sums) Prelude.Nil in rewrite hRun in Refl
 
 public export
 0 immutableTableExact :
@@ -1332,7 +1327,7 @@ immutableTableExact env okSum cl mx t with (inspectTy ImmutableResult (sumTableV
     _ | Nothing = Refl
     _ | Just final =
       let (clF, okF) = inspectTyImmVisitClosed env env.sums t final hv
-      in absurd (trans (sym ht) (immDepsMono (inspectTyImmAsDeps t Prelude.Nil) (\x => elem x final) okSum (mx (\x => elem x final) clF) okF))
+      in absurd (trans (sym ht) (immDepsMono (SubTy t) (\x => elem x final) okSum (mx (\x => elem x final) clF) okF))
 
 public export
 0 immutableResultAppendTrue :
@@ -1365,9 +1360,9 @@ immutableResultEnvDir env1 env2 dom t tDom eqLk domCl h1 with (inspectTy Immutab
           let (uF, dU) = splitAndTrue uAnd
               (sm ** (lk1, okSm)) = clF u uF
           in (sm ** (rewrite sym (eqLk u dU) in lk1,
-                     immDepsAndDom (inspectCtorsImmAsDeps sm.ctors Prelude.Nil) (\x => elem x final) dom okSm (domCl u sm dU lk1)))
+                     immDepsAndDom (SubCtors sm.ctors) (\x => elem x final) dom okSm (domCl u sm dU lk1)))
     in closedTableImpliesImmutable env2 (\x => elem x final && dom x) clAnd t
-         (immDepsAndDom (inspectTyImmAsDeps t Prelude.Nil) (\x => elem x final) dom okF tDom)
+         (immDepsAndDom (SubTy t) (\x => elem x final) dom okF tDom)
 
 public export
 0 immutableResultEnvAgree :
@@ -1404,9 +1399,9 @@ public export
 immutableResultRejectsMutableSum (MkTypeEnv []) _ _ lk _ = absurd lk
 immutableResultRejectsMutableSum (MkTypeEnv (_ :: rest)) sid sm lk bad =
   case inspectCtorsImmAsDeps sm.ctors Prelude.Nil of
-    ImmBad _ hv => rewrite lk in rewrite hv _ (visitSum ImmutableResult (MkTypeEnv _) rest) [sid] in Refl
-    ImmOk nd _ hv _ =>
-      absurd (trans (sym bad) (trans (hv () (\_, _ => Just ()) ()) (runDepsTableComplete (\_ => True) nd (\_, _ => Refl))))
+    Left (_, hv) => rewrite lk in rewrite hv (visitSum ImmutableResult (MkTypeEnv _) rest) [sid] in Refl
+    Right (nd ** (_, hv, _)) =>
+      absurd (trans (sym bad) (trans (hv (\_, _ => Just ()) ()) (runDepsTableComplete (\_ => True) nd (\_, _ => Refl))))
 
 public export
 0 strictlyLinearNotImmutable :
@@ -1958,7 +1953,7 @@ finishPropagateExact ss src initRes t =
         in case b of
              True  => rewrite hb in Refl
              False => absurd (trans (sym okC) (forcedBadNotInClosed ss src cand clC sid (drain.badSoundF sid hb)))
-  in trans (cong isJust (immDepsVisitorExt (inspectTyImmAsDeps t Prelude.Nil)
+  in trans (cong isJust (immDepsVisitorExt (SubTy t)
                            (UOp.Arena.sumTreeVisit (admittedSumTree ss))
                            (sumTableVisit (sumTreeOk (admittedSumTree ss)))
                            (\sid, () => case sumTreeOk (admittedSumTree ss) sid of
@@ -2009,6 +2004,16 @@ public export
   immutableResultTy (linkedDeclarations lp) t = isImmutableResultTy (sumsTypeEnv m.sums) t
 linkedImmutableResultExact lp t =
   rewrite sym (linkedDeclaredSums lp) in declarationsImmutableResultExact (linkedDeclarations lp) t
+
+public export
+0 declarationsSumTreeParity :
+  (ds : Declarations) ->
+  (q : Nat) ->
+  lookupSum q (sumsTypeEnv (declaredSums ds)).sums =
+  map (\cs => MkSumMeta q cs False) (stLookup q (declaredSumTree ds))
+declarationsSumTreeParity ds q =
+  let (asc ** _) = admittedImmutableParts (sumImmutableTable ds)
+  in rewrite declaredSumTreeEq ds in (indexSourceSums (declaredSums ds) asc).envParity q
 
 -- HQ 16:52 UTC concrete controls directly over A3's production `SumTree`
 -- construction (`sortByKey`/`fromSorted`/`initImmState`/`finishImmutable`),
