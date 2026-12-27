@@ -327,13 +327,10 @@ public export
 Ordinary n = opens (event n.ty n.instr) = False
 
 public export
-shallowReset : Event -> Bool
-shallowReset Shallow = True
-shallowReset _ = False
-
-public export
 takesFields : UOpNode -> Bool
-takesFields n = shallowReset (event n.ty n.instr)
+takesFields n = case event n.ty n.instr of
+  Shallow => True
+  _ => False
 
 hasHoleBinder : FnGraph -> Bool
 hasHoleBinder g = isHole g.retTy || anyList (anyList (isHole . argTy) . args) g.regions

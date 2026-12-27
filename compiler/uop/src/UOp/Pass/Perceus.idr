@@ -715,14 +715,8 @@ Eq UniquenessRefusal where
   a == b = a.what == b.what && a.guidance == b.guidance
 
 public export
-uniquenessDiagnostic : String -> UniquenessRefusal -> String
-uniquenessDiagnostic source r =
-  "unsupported (uniqueness): " ++ r.what ++ "\n  where: " ++ source ++
-  ":0:0\n  why: uniqueness\n  guidance: " ++ r.guidance
-
-public export
 Show UniquenessRefusal where
-  show = uniquenessDiagnostic "<module>"
+  show r = "unsupported (uniqueness): " ++ r.what ++ "\n  where: <module>:0:0\n  why: uniqueness\n  guidance: " ++ r.guidance
 
 -- A single live constructor refines an obligation. Different constructors
 -- meet at the full sum. Missing evidence never removes an incoming edge.

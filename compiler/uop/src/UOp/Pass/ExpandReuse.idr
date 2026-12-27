@@ -602,10 +602,6 @@ record Origins where
   fields : SM.SortedMap UOpId SlotKey
   saved : SM.SortedMap UOpId UOpNode
 
-public export
-noOrigins : Origins
-noOrigins = FromCall SM.empty SM.empty SM.empty
-
 -- A reset claims one exact tag. Check its provenance independently
 -- of the projection names, including tags transported by a frame.
 resetTags : Origins -> LayoutTable -> (fg : FnGraph) -> PendingChecks fg -> SM.SortedMap UOpId KnownTag
@@ -643,7 +639,7 @@ record FrameRights where
 
 public export
 noFrameRights : FrameRights
-noFrameRights = FrameRules SM.empty [] SM.empty SM.empty noOrigins
+noFrameRights = FrameRules SM.empty [] SM.empty SM.empty (FromCall SM.empty SM.empty SM.empty)
 
 -- A live credit stops the search at this value. An uncounted view
 -- instead depends on every possible backing value, including both

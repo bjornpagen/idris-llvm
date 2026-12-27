@@ -52,7 +52,6 @@ import UOp.Types
   TgtX86 _ => ["-fcf-protection=full"]
   t => if isArm64Target t then ["-mbranch-protection=standard"] else []
 
-public export
 cpuFlagsForTarget : TargetProfile -> String
 cpuFlagsForTarget tp = case tp.targetId of
   TgtMac MacHost => "-mcpu=apple-m1+nossbs"
@@ -79,7 +78,6 @@ thinLtoFlags : String -> List String
 thinLtoFlags lvl = ["-flto=thin", "-Wl,--lto-O" ++ lvl, "-Wl,--lto-CGO" ++ lvl]
 
 ||| Default link flags across all CPU targets: single-pass ThinLTO O3 + lld everywhere (never mold).
-public export
 linkFlagsForTarget : TargetProfile -> Maybe ProcessRequest -> Either CompileError String
 linkFlagsForTarget tp request =
   let triple = "--target=" ++ targetTriple tp.targetId in
@@ -89,7 +87,6 @@ linkFlagsForTarget tp request =
     (BackendCpu, Nothing) => Left NoLinkBudget
     _ => Left NoLinkFlags
 
-export
 describeTargetProfile : TargetProfile -> String
 describeTargetProfile tp =
   let tid = tp.targetId; h = tp.hw
@@ -429,7 +426,6 @@ Show ExternalPass where
   show LldGcSections      = "lld-gc-sections"
   show WasmLdGcStrip      = "wasm-ld-gc-strip"
 
-export
 externalOptBoundary : Environment -> List ExternalPass
 externalOptBoundary env =
   let opt = env.cli.optimize
@@ -483,7 +479,6 @@ resolveLinkSet env = do
 ||| Compute `(stackBytes, frameBytes)` embedded in `idris_rt_program_built`.
 ||| Uses a 128 KiB stack floor (64 KiB margin + up to 64 KiB acyclic frames)
 ||| and 4 KiB guard floor so virtually all programs link in one ThinLTO pass.
-public export
 builtStackPlan : TargetProfile -> Nat -> Nat -> (Nat, Nat)
 builtStackPlan tp maxStackBytes maxFrameBytes =
   ( maxOf (maxStackBytes + 65536) 131072
@@ -665,7 +660,6 @@ readStackSizesArgs tc objPath =
   [tc.llvmDir ++ "/llvm-readobj", "--stack-sizes", objPath]
 
 ||| Bounded 512 MiB ThinLTO disk cache policy (24h expiry, 1h prune interval).
-public export
 thinLtoCachePolicy : String
 thinLtoCachePolicy = "cache_size_bytes=536870912:prune_after=86400s:prune_interval=3600s"
 

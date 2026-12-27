@@ -366,7 +366,6 @@ computeCallGraphST mod = do
           (unlessST hasEdge (writeIdTable seen v (TailFrom u))))))
   MkSTCallGraph mod.nextFn <$> readSTRef marked <*> pure ntTbl <*> idComponentsST adjTbl
 
-public export
 sccHasIntraNonTailST : STCallGraph s -> STSet FnId s -> List FnId -> ST s Bool
 sccHasIntraNonTailST _ _ [] = pure False
 sccHasIntraNonTailST cg _ [u] = maybe False (elem u) <$> readIdTable cg.ntTbl u
