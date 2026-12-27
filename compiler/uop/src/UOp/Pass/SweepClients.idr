@@ -1096,6 +1096,32 @@ ctDistinctAfter =
   DFCons [ctIdNeq (\case Refl impossible)]
          (DFCons [] DFNil)
 
+0 ctPosPlan :
+  {0 imports : RustRegistry} -> {0 hw : HwTarget} ->
+  (0 lB : LinkedProof PhPostArrays imports SweepClients.ctBeforeMod) ->
+  (0 lA : LinkedProof PhPostArrays imports SweepClients.ctAfterMod) ->
+  (0 bodyObs : FnModLaw (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
+                        (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
+                        SweepClients.ctCallerB SweepClients.ctCallerA) ->
+  CoupledPlan imports PhPostArrays PhPostArrays (plainAt Nothing hw SweepClients.ctBeforeMod)
+              SweepClients.ctBeforeMod SweepClients.ctAfterMod lB lA
+              [SweepClients.ctCallerB, SweepClients.ctWorkerB] [SweepClients.ctCallerA, SweepClients.ctWorkerA]
+ctPosPlan lB lA bodyObs =
+  let 0 edit = MkCoupledTransferEdit
+                 SweepClients.ctCallerB SweepClients.ctCallerA SweepClients.ctWorkerB SweepClients.ctWorkerA
+                 0 SweepClients.ctSiteB SweepClients.ctSiteA [(SweepClients.ctSiteB, SweepClients.ctSiteA)]
+                 (ctIdNeq (\case Refl impossible)) Refl Refl
+                 (\case Here impossible)
+                 Refl Refl Refl Refl Refl
+                 [Refl, Refl]
+                 (SweepClients.ctCallB ** (Here, Refl, Refl))
+                 [[(), (), ()], [Right (Refl, Refl, Refl), (), ()]]
+                 Refl
+                 (SweepClients.ctTailA ** (Here, Refl, Refl))
+                 [[(), ()], [Refl]]
+                 bodyObs
+  in CPCons (CECoupledTransfer edit) CPNil
+
 0 ctPosTransfer :
   {0 imports : RustRegistry} -> {0 hw : HwTarget} -> {0 src : SourceGraph hw imports} ->
   (0 lB : LinkedProof PhPostArrays imports SweepClients.ctBeforeMod) ->
@@ -1105,27 +1131,12 @@ ctDistinctAfter =
                         SweepClients.ctCallerB SweepClients.ctCallerA) ->
   Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.ctBeforeMod SweepClients.ctAfterMod
 ctPosTransfer lB lA bodyObs =
-  let 0 edit = MkCoupledTransferEdit
-                 ctCallerB ctCallerA ctWorkerB ctWorkerA 0 ctSiteB ctSiteA [(ctSiteB, ctSiteA)]
-                 (ctIdNeq (\case Refl impossible)) Refl Refl
-                 (\case Here impossible)
-                 Refl Refl Refl Refl Refl
-                 [Refl, Refl]
-                 (ctCallB ** (Here, Refl, Refl))
-                 [[(), (), ()], [Right (Refl, Refl, Refl), (), ()]]
-                 Refl
-                 (ctTailA ** (Here, Refl, Refl))
-                 [[(), ()], [Refl]]
-                 bodyObs
-      0 plan : CoupledPlan imports PhPostArrays PhPostArrays (plainAt Nothing hw ctBeforeMod) ctBeforeMod ctAfterMod lB lA
-                           [ctCallerB, ctWorkerB] [ctCallerA, ctWorkerA]
-      plan = CPCons (CECoupledTransfer edit) CPNil
-  in commitCoupledStep Refl lB lA Refl
-       [Evidence ctCallerB (There Here, Refl)]
-       ctDistinctBefore ctDistinctAfter
-       (PermSwap ctCallerB ctWorkerB [])
-       (PermSwap ctCallerA ctWorkerA [])
-       plan
+  commitCoupledStep Refl lB lA Refl
+    [Evidence SweepClients.ctCallerB (There Here, Refl)]
+    ctDistinctBefore ctDistinctAfter
+    (PermSwap SweepClients.ctCallerB SweepClients.ctWorkerB [])
+    (PermSwap SweepClients.ctCallerA SweepClients.ctWorkerA [])
+    (ctPosPlan lB lA bodyObs)
 
 0 ctPosObs :
   {0 imports : RustRegistry} -> {0 hw : HwTarget} ->
@@ -1137,26 +1148,11 @@ ctPosTransfer lB lA bodyObs =
   LinkedModuleObs (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
                   (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
 ctPosObs lB lA bodyObs =
-  let 0 edit = MkCoupledTransferEdit
-                 ctCallerB ctCallerA ctWorkerB ctWorkerA 0 ctSiteB ctSiteA [(ctSiteB, ctSiteA)]
-                 (ctIdNeq (\case Refl impossible)) Refl Refl
-                 (\case Here impossible)
-                 Refl Refl Refl Refl Refl
-                 [Refl, Refl]
-                 (ctCallB ** (Here, Refl, Refl))
-                 [[(), (), ()], [Right (Refl, Refl, Refl), (), ()]]
-                 Refl
-                 (ctTailA ** (Here, Refl, Refl))
-                 [[(), ()], [Refl]]
-                 bodyObs
-      0 plan : CoupledPlan imports PhPostArrays PhPostArrays (plainAt Nothing hw ctBeforeMod) ctBeforeMod ctAfterMod lB lA
-                           [ctCallerB, ctWorkerB] [ctCallerA, ctWorkerA]
-      plan = CPCons (CECoupledTransfer edit) CPNil
-  in coupledStepObs [Evidence ctCallerB (There Here, Refl)]
-       ctDistinctBefore ctDistinctAfter
-       (PermSwap ctCallerB ctWorkerB [])
-       (PermSwap ctCallerA ctWorkerA [])
-       plan
+  coupledStepObs [Evidence SweepClients.ctCallerB (There Here, Refl)]
+    ctDistinctBefore ctDistinctAfter
+    (PermSwap SweepClients.ctCallerB SweepClients.ctWorkerB [])
+    (PermSwap SweepClients.ctCallerA SweepClients.ctWorkerA [])
+    (ctPosPlan lB lA bodyObs)
 
 0 ctPosRootAbi :
   {0 imports : RustRegistry} -> {0 hw : HwTarget} ->
@@ -1171,26 +1167,11 @@ ctPosObs lB lA bodyObs =
     , f2.params = f1.params
     , f2.retTy = f1.retTy ))
 ctPosRootAbi lB lA bodyObs =
-  let 0 edit = MkCoupledTransferEdit
-                 ctCallerB ctCallerA ctWorkerB ctWorkerA 0 ctSiteB ctSiteA [(ctSiteB, ctSiteA)]
-                 (ctIdNeq (\case Refl impossible)) Refl Refl
-                 (\case Here impossible)
-                 Refl Refl Refl Refl Refl
-                 [Refl, Refl]
-                 (ctCallB ** (Here, Refl, Refl))
-                 [[(), (), ()], [Right (Refl, Refl, Refl), (), ()]]
-                 Refl
-                 (ctTailA ** (Here, Refl, Refl))
-                 [[(), ()], [Refl]]
-                 bodyObs
-      0 plan : CoupledPlan imports PhPostArrays PhPostArrays (plainAt Nothing hw ctBeforeMod) ctBeforeMod ctAfterMod lB lA
-                           [ctCallerB, ctWorkerB] [ctCallerA, ctWorkerA]
-      plan = CPCons (CECoupledTransfer edit) CPNil
-  in coupledStepRootAbi [Evidence ctCallerB (There Here, Refl)]
-       ctDistinctBefore ctDistinctAfter
-       (PermSwap ctCallerB ctWorkerB [])
-       (PermSwap ctCallerA ctWorkerA [])
-       plan ctCallerId Here
+  coupledStepRootAbi [Evidence SweepClients.ctCallerB (There Here, Refl)]
+    ctDistinctBefore ctDistinctAfter
+    (PermSwap SweepClients.ctCallerB SweepClients.ctWorkerB [])
+    (PermSwap SweepClients.ctCallerA SweepClients.ctWorkerA [])
+    (ctPosPlan lB lA bodyObs) SweepClients.ctCallerId Here
 
 -- Positive folds-only CoupledPlan (CECaller + CERetire + CEGenerate)
 public export
@@ -1218,6 +1199,15 @@ ctFoldBeforeMod, ctFoldAfterMod : UIRModule
 ctFoldBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [ctFoldCallerB, ctFoldRetFn]
 ctFoldAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [ctFoldCallerA, ctFoldGenFn]
 
+0 ctFoldRetDead : UnreferencedIn SweepClients.ctFoldRetId SweepClients.ctFoldAfterMod.fns
+ctFoldRetDead _ Here _ Here _ eq = absurd eq
+ctFoldRetDead _ Here _ (There Here) _ eq = absurd eq
+ctFoldRetDead _ Here _ (There (There p)) _ _ = absurd p
+ctFoldRetDead _ (There Here) _ Here _ eq = absurd eq
+ctFoldRetDead _ (There Here) _ (There Here) _ eq = absurd eq
+ctFoldRetDead _ (There Here) _ (There (There p)) _ _ = absurd p
+ctFoldRetDead _ (There (There p)) _ _ _ _ = absurd p
+
 0 ctPosFoldsOnly :
   {0 imports : RustRegistry} -> {0 hw : HwTarget} -> {0 src : SourceGraph hw imports} ->
   (0 lB : LinkedProof PhPostArrays imports SweepClients.ctFoldBeforeMod) ->
@@ -1227,21 +1217,14 @@ ctFoldAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId)
                           SweepClients.ctFoldCallerB SweepClients.ctFoldCallerA) ->
   Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.ctFoldBeforeMod SweepClients.ctFoldAfterMod
 ctPosFoldsOnly lB lA callerObs =
-  let 0 dead : UnreferencedIn ctFoldRetId ctFoldAfterMod.fns
-      dead _ Here _ Here _ eq = absurd eq
-      dead _ Here _ (There Here) _ eq = absurd eq
-      dead _ Here _ (There (There p)) _ _ = absurd p
-      dead _ (There Here) _ Here _ eq = absurd eq
-      dead _ (There Here) _ (There Here) _ eq = absurd eq
-      dead _ (There Here) _ (There (There p)) _ _ = absurd p
-      dead _ (There (There p)) _ _ _ _ = absurd p
-      0 plan : CoupledPlan imports PhPostArrays PhPostArrays (plainAt Nothing hw ctFoldBeforeMod) ctFoldBeforeMod ctFoldAfterMod lB lA
-                           [ctFoldCallerB, ctFoldRetFn] [ctFoldCallerA, ctFoldGenFn]
-      plan = CPCons (CECaller ctFoldCallerB ctFoldCallerA Refl Refl Refl callerObs)
-               (CPCons (CERetire ctFoldRetFn (\case Here impossible) dead)
-                 (CPCons (CEGenerate ctFoldGenFn (\case Here impossible) IntroWorker) CPNil))
+  let 0 plan : CoupledPlan imports PhPostArrays PhPostArrays (plainAt Nothing hw SweepClients.ctFoldBeforeMod)
+                           SweepClients.ctFoldBeforeMod SweepClients.ctFoldAfterMod lB lA
+                           [SweepClients.ctFoldCallerB, SweepClients.ctFoldRetFn] [SweepClients.ctFoldCallerA, SweepClients.ctFoldGenFn]
+      plan = CPCons (CECaller SweepClients.ctFoldCallerB SweepClients.ctFoldCallerA Refl Refl Refl callerObs)
+               (CPCons (CERetire SweepClients.ctFoldRetFn (\case Here impossible) ctFoldRetDead)
+                 (CPCons (CEGenerate SweepClients.ctFoldGenFn (\case Here impossible) IntroWorker) CPNil))
   in commitCoupledStep Refl lB lA Refl
-       [Evidence ctFoldCallerB (Here, Refl)]
+       [Evidence SweepClients.ctFoldCallerB (Here, Refl)]
        (DFCons [ctIdNeq (\case Refl impossible)] (DFCons [] DFNil))
        (DFCons [ctIdNeq (\case Refl impossible)] (DFCons [] DFNil))
        (permRefl _) (permRefl _) plan
