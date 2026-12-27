@@ -269,26 +269,18 @@ castFacts (CTUIntFin {b} {valid}) =
   rewrite boolTrueRestore (isValidFinBound b) valid in (Refl, Refl)
 castFacts CTNumWiden = (Refl, Refl)
 castFacts (CTFinWiden {b} {valid}) = rewrite boolTrueRestore (isValidFinBound b) valid in (Refl, Refl)
-castFacts (CTNumWidenFloat {a} {b} {fltA} {fltB} {ok}) =
-  rewrite decideArithFloatJust fltA in
-  rewrite boolTrueRestore (floatRank a < floatRank b) ok in
-  rewrite floatImmediate fltA in
-  case fltB of
-    AFF16  => (Refl, Refl)
-    AFBF16 => (Refl, Refl)
-    AFF32  => (Refl, Refl)
-    AFF64  => (Refl, Refl)
+castFacts (CTNumWidenFloat {a} {fltA} {fltB} {ok}) = case fltB of
+  AFF16  => rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF16)  ok in rewrite floatImmediate fltA in (Refl, Refl)
+  AFBF16 => rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TBF16) ok in rewrite floatImmediate fltA in (Refl, Refl)
+  AFF32  => rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF32)  ok in rewrite floatImmediate fltA in (Refl, Refl)
+  AFF64  => rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF64)  ok in rewrite floatImmediate fltA in (Refl, Refl)
 castFacts CTIntChar = (Refl, Refl)
 castFacts CTNumNarrow = (Refl, Refl)
-castFacts (CTNumNarrowFloat {a} {b} {fltA} {fltB} {ok}) =
-  rewrite decideArithFloatJust fltA in
-  rewrite boolTrueRestore (floatRank b < floatRank a) ok in
-  rewrite floatImmediate fltA in
-  case fltB of
-    AFF16  => (Refl, Refl)
-    AFBF16 => (Refl, Refl)
-    AFF32  => (Refl, Refl)
-    AFF64  => (Refl, Refl)
+castFacts (CTNumNarrowFloat {a} {fltA} {fltB} {ok}) = case fltB of
+  AFF16  => rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF16  < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
+  AFBF16 => rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TBF16 < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
+  AFF32  => rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF32  < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
+  AFF64  => rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF64  < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
 
 ||| Completeness of `castTypesOk`: every cast accepted by the verifier yields a
 ||| canonical `CastTyping` derivation.
