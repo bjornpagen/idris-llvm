@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cassert>
 #include <cerrno>
 #include <charconv>
 #include <cstring>
@@ -166,6 +165,8 @@ bool validSchedule(std::string_view name, uint64_t features) {
          (name == "tiled_mma") == ((features & 0xbu) != 0u);
 }
 
+bool nonZeroBytes(Bytes s) { return s.find_first_not_of('\0') != Bytes::npos; }
+
 std::expected<Envelope, PlanError> envelope(
     Cursor& h, uint64_t length, Bytes exp_req = {}, Bytes exp_bld = {}) {
   if (length < 176 || length > INT64_MAX || h.take(4) != "GPUP" || h.n() != 2 || h.q() != length)
@@ -186,8 +187,7 @@ std::expected<Envelope, PlanError> envelope(
   if ((hdr.features & hdr.product->features) != hdr.features || h.q() != 1)
     return bad("unsupported GPU features or credits");
   const auto req = h.take(32), bld = h.take(32);
-  const auto nonZero = [](Bytes s) { return s.find_first_not_of('\0') != Bytes::npos; };
-  if (!nonZero(req) || !nonZero(bld)) return bad("missing producer identity");
+  if (!nonZeroBytes(req) || !nonZeroBytes(bld)) return bad("missing producer identity");
   std::memcpy(hdr.requests.data(), req.data(), 32);
   std::memcpy(hdr.build.data(), bld.data(), 32);
   if (!exp_req.empty() && hex(hdr.requests) != exp_req) return bad("untrusted requests digest pin");
@@ -384,7 +384,7 @@ std::expected<void, PlanError> decodeAllocs(
       const auto len = a.size();
       const auto key = a.take(32);
       const auto tensor = a.text();
-      if (!a.ok || role != 1 || len < 8 || key.find_first_not_of('\0') == Bytes::npos)
+      if (!a.ok || role != 1 || len < 8 || !nonZeroBytes(key))
         return bad("invalid safetensors binding", x.id);
       auto [it, fresh] = shards.try_emplace(file);
       auto& shard = it->second;
@@ -988,10 +988,9 @@ std::expected<ResolvedPlanDispatch, PlanError> resolvePlanDispatches(
       if (const auto* c = std::get_if<ScalarConstArg>(&b.payload)) scalars.push_back({b.slot, c->value});
       if (const auto* se = std::get_if<ScalarExtentArg>(&b.payload)) {
         const auto n = *xs[se->extent_idx];
-        ScalarValue val = n;
-        if (se->kind == ScalarKind::U32) val = static_cast<uint32_t>(n);
-        if (se->kind == ScalarKind::U64) val = static_cast<uint64_t>(n);
-        scalars.push_back({b.slot, val});
+        scalars.push_back({b.slot, se->kind == ScalarKind::U32 ? ScalarValue{static_cast<uint32_t>(n)}
+                                 : se->kind == ScalarKind::U64 ? ScalarValue{static_cast<uint64_t>(n)}
+                                 : ScalarValue{n}});
       }
     }
     if (!gx || !gy || !gz) {

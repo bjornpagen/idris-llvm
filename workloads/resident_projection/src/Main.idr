@@ -16,9 +16,9 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection --check-source FILE MOD DECL [REQ] | --from-source FILE MOD DECL DIR "
+usage = "resident_projection --check-source FILE MOD DECL [--save-request P|--revalidate-request P|--request-only P] | --from-source FILE MOD DECL DIR "
      ++ joinBy "|" ("cpu" :: map show allGpuProfiles)
-     ++ " static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N [REQ]"
+     ++ " static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N [--save-request P|--revalidate-request P|--request-only P]"
 
 refuse : String -> Either Refusal a
 refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)
@@ -102,12 +102,27 @@ report err = do
   _ <- fPutStrLn stderr (formatRefusal err)
   exitFailure
 
-runCompile : String -> String -> String -> Maybe String -> List String -> IO ()
-runCompile srcFile modName declName reqPath rest = case request rest of
+parseRequestMode : List String -> Either Refusal (RequestMode, List String)
+parseRequestMode args = go Nothing [] args
+  where
+    setMode : Maybe RequestMode -> RequestMode -> List String -> List String ->
+              Either Refusal (RequestMode, List String)
+    setMode (Just _) _ _ _ = refuse "conflicting request delivery flags"
+    setMode Nothing m acc rest = Right (m, reverse acc ++ rest)
+
+    go : Maybe RequestMode -> List String -> List String -> Either Refusal (RequestMode, List String)
+    go mode acc [] = Right (fromMaybe FreshDelivery mode, reverse acc)
+    go mode acc ("--save-request" :: p :: rest) = setMode mode (SaveRequest p) acc rest
+    go mode acc ("--revalidate-request" :: p :: rest) = setMode mode (RevalidateRequest p) acc rest
+    go mode acc ("--request-only" :: p :: rest) = setMode mode (RequestOnlyTo p) acc rest
+    go mode acc (x :: rest) = go mode (x :: acc) rest
+
+runCompile : String -> String -> String -> RequestMode -> List String -> IO ()
+runCompile srcFile modName declName reqMode rest = case request rest of
   Left err => report err
   Right (dir, target, mode, call) => do
     Right order <- pure (defaultArrayOrder target call) | Left err => report err
-    Right () <- compileArray (checkedSourceFor srcFile modName declName reqPath) dir target order mode call
+    Right () <- compileArray (checkedSourceFor srcFile modName declName reqMode) dir target order mode call
       | Left err => report err
     pure ()
 
@@ -115,6 +130,17 @@ envReq : String -> IO (Maybe String)
 envReq key = do
   val <- getEnv key
   pure (case val of Just s => if s == "" then Nothing else Just s; Nothing => Nothing)
+
+envRequestMode : IO RequestMode
+envRequestMode = do
+  reqOnly <- envReq "IDRIS_LLVM_KERNEL_REQUEST_ONLY"
+  case reqOnly of
+    Just p => pure (RequestOnlyTo p)
+    Nothing => do
+      reval <- envReq "IDRIS_LLVM_KERNEL_REVALIDATE"
+      case reval of
+        Just p => pure (RevalidateRequest p)
+        Nothing => maybe FreshDelivery SaveRequest <$> envReq "IDRIS_LLVM_KERNEL_REQUEST"
 
 export covering
 main : IO ()
@@ -127,19 +153,24 @@ main = do
       Right TargetCpuNative => putStrLn "cpu"
       Right (TargetGpu (ProfMetal _)) => putStrLn "metal"
       Right (TargetGpu (ProfPtx _)) => putStrLn "ptx"
-    ["--check-source", srcFile, modName, declName] => do
-      Right summary <- describeCheckedSourceFile srcFile modName declName Nothing
+    "--check-source" :: srcFile :: modName :: declName :: rest => do
+      Right (reqMode, tailArgs) <- pure (parseRequestMode rest) | Left err => report err
+      mode <- case tailArgs of
+        [] => pure reqMode
+        [reqPath] => case reqMode of
+          FreshDelivery => pure (SaveRequest reqPath)
+          _ => report (refuse "unexpected extra argument to --check-source")
+        _ => report (refuse "invalid --check-source arguments")
+      Right summary <- describeCheckedSourceFile srcFile modName declName mode
         | Left err => die err
       putStrLn summary
-    ["--check-source", srcFile, modName, declName, reqPath] => do
-      Right summary <- describeCheckedSourceFile srcFile modName declName (Just reqPath)
-        | Left err => die err
-      putStrLn summary
-    "--from-source" :: srcFile :: modName :: declName :: rest =>
-      case rest of
-        [dir, backend, mode, op, rows, inner, cols, reqPath] =>
-          runCompile srcFile modName declName (Just reqPath) [dir, backend, mode, op, rows, inner, cols]
-        _ => runCompile srcFile modName declName Nothing rest
+    "--from-source" :: srcFile :: modName :: declName :: rest => do
+      Right (reqMode, tailArgs) <- pure (parseRequestMode rest) | Left err => report err
+      case tailArgs of
+        [dir, backend, mode, op, rows, inner, cols, reqPath] => case reqMode of
+          FreshDelivery => runCompile srcFile modName declName (SaveRequest reqPath) [dir, backend, mode, op, rows, inner, cols]
+          _ => report (refuse "unexpected extra request path with delivery flag")
+        _ => runCompile srcFile modName declName reqMode tailArgs
     _ => do
       Just srcFile <- envReq "IDRIS_LLVM_KERNEL_SOURCE"
         | Nothing => report (refuse "missing IDRIS_LLVM_KERNEL_SOURCE; pass --from-source FILE MOD DECL")
@@ -147,5 +178,5 @@ main = do
         | Nothing => report (refuse "missing IDRIS_LLVM_KERNEL_MODULE; pass --from-source FILE MOD DECL")
       Just declName <- envReq "IDRIS_LLVM_KERNEL_DECL"
         | Nothing => report (refuse "missing IDRIS_LLVM_KERNEL_DECL; pass --from-source FILE MOD DECL")
-      reqPath <- envReq "IDRIS_LLVM_KERNEL_REQUEST"
-      runCompile srcFile modName declName reqPath args
+      reqMode <- envRequestMode
+      runCompile srcFile modName declName reqMode args

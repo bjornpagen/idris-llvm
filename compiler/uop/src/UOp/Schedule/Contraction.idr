@@ -786,25 +786,25 @@ AuthorizedKernel ord spec =
 ||| deliveries so every kernel passed to `verifySource` carries an output `Permission`.
 export
 authorizeAdmittedKernel :
-  {0 ord : KernelOrder} -> {0 spec : KernelConstruction} ->
+  (ord : KernelOrder) -> {0 spec : KernelConstruction} ->
   {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
   {0 world : _} ->
   String -> AdmittedKernel ord spec intent world ->
   Build (Either String (AuthorizedKernel ord spec))
-authorizeAdmittedKernel requestPath (Element src (bound, _)) = do
+authorizeAdmittedKernel ord requestPath (Element src (bound, _)) = do
   Just permit <- authorizeOutput (kernelHardware ord) requestPath src
     | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
   pure (Right (Element src (bound, permit)))
 
 export
 authorizeAdmittedKernelIO :
-  {0 ord : KernelOrder} -> {0 spec : KernelConstruction} ->
+  (ord : KernelOrder) -> {0 spec : KernelConstruction} ->
   {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
   {0 world : _} ->
   String -> AdmittedKernel ord spec intent world ->
   IO (Either String (AuthorizedKernel ord spec))
-authorizeAdmittedKernelIO requestPath admitted = do
-  Right out <- runEitherT (authorizeAdmittedKernel requestPath admitted)
+authorizeAdmittedKernelIO ord requestPath admitted = do
+  Right out <- runEitherT (authorizeAdmittedKernel ord requestPath admitted)
     | Left err => pure (Left (show err))
   pure out
 
@@ -830,7 +830,7 @@ deriveAndAuthorizeKernel world env owner mkIntent requestPath =
     (\case
       Left err => pure (Left (show err))
       Right (ord ** spec ** _ ** (ck ** admitted)) => do
-        Right authorized <- authorizeAdmittedKernelIO requestPath admitted | Left err => pure (Left err)
+        Right authorized <- authorizeAdmittedKernelIO ord requestPath admitted | Left err => pure (Left err)
         pure (Right (ord ** spec ** (ck, authorized))))
 
 ||| End-to-end A3↔A8 P0 caller: derives provenance from a checked `PMDef` via
@@ -853,20 +853,20 @@ deriveAndAuthorizeExactKernel world owner ord spec intent intentEq requestPath =
     (\err => pure (Left (show err)))
     (\case
       Left err => pure (Left (show err))
-      Right admitted => authorizeAdmittedKernelIO requestPath admitted)
+      Right admitted => authorizeAdmittedKernelIO ord requestPath admitted)
 
 public export
 kernelIntent :
-  Maybe (RequestUse, String) ->
+  (delivery : Delivery) ->
   (ord : KernelOrder) ->
   (spec : KernelConstruction) ->
   Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
          (\intent => intent.artifact = EmitKernel (constructKernel spec) ord)
-kernelIntent req ord spec =
+kernelIntent delivery ord spec =
   Element (Requested 1 Nothing True False False False [] []
              (EmitKernel (constructKernel spec) ord)
              (sourceGraph (constructKernel spec)).fnName
-             (GenerateCode req)
+             delivery
              (BoundInputs (ord, spec))) Refl
 
 covering
@@ -901,44 +901,64 @@ loadCheckedDecl sourcePath modName declName = do
     [one] => Right (world ** one)
     _     => Left ("ambiguous declaration: " ++ modName ++ "." ++ declName)
 
+||| Derive and admit a kernel declaration from source ONCE per `CheckedWorld`
+||| WITHOUT invoking `Delivery.authorizeOutput` or writing any request file.
+||| Callers may refine `ord` (e.g. reject `Rows` on GPU-only paths) before
+||| committing via `authorizeAdmittedKernelIO`.
+export covering
+deriveAdmittedSourceFile :
+  (sourcePath, modName, declName : String) ->
+  (delivery : Delivery) ->
+  IO (Either String
+    (world : CheckedWorld ** ord : KernelOrder ** spec : KernelConstruction **
+     intent : Execution (kernelHardware ord) UOp.ExtSym.noImports **
+     (ConstructedKernel spec, AdmittedKernel ord spec intent world)))
+deriveAdmittedSourceFile sourcePath modName declName delivery =
+  coreRun
+    (do Right (world ** (_ ** owner)) <- loadCheckedDecl sourcePath modName declName
+          | Left err => pure (Left err)
+        Right env <- resolveKernelEnv world sourcePath
+          | Left err => pure (Left (show err))
+        Right (ord ** spec ** intent ** (ck ** admitted)) <-
+          deriveAndAdmitKernelWithEnv world env owner (kernelIntent delivery) sourcePath
+          | Left err => pure (Left (show err))
+        pure (Right (world ** ord ** spec ** intent ** (ck, admitted))))
+    (\err => pure (Left (show err)))
+    pure
+
 ||| Check a kernel source file once, resolve `KernelEnv world` once per world,
 ||| derive the dependent `(ord, spec, ck, authorized)` proof, and authorize output.
 export covering
 checkKernelSourceFile :
   (sourcePath, modName, declName : String) ->
-  Maybe (RequestUse, String) ->
+  (delivery : Delivery) ->
+  (requestPath : String) ->
   IO (Either String
     (ord : KernelOrder ** spec : KernelConstruction **
      (ConstructedKernel spec, AuthorizedKernel ord spec)))
-checkKernelSourceFile sourcePath modName declName req = do
-  let reqPath = maybe sourcePath snd req
-  Right loaded <- coreRun
-    (do Right (world ** owner) <- loadCheckedDecl sourcePath modName declName
-          | Left err => pure (Left err)
-        Right env <- resolveKernelEnv world sourcePath
-          | Left err => pure (Left (show err))
-        pure (Right (world ** (env, owner))))
-    (\err => pure (Left (show err)))
-    pure
+checkKernelSourceFile sourcePath modName declName delivery requestPath = do
+  Right (_ ** ord ** spec ** _ ** (ck, admitted)) <-
+    deriveAdmittedSourceFile sourcePath modName declName delivery
     | Left err => pure (Left err)
-  let (world ** (env, (_ ** owner))) = loaded
-  deriveAndAuthorizeKernel world env owner (kernelIntent req) reqPath
+  Right authorized <- authorizeAdmittedKernelIO ord requestPath admitted
+    | Left err => pure (Left err)
+  pure (Right (ord ** spec ** (ck, authorized)))
 
 ||| Check a kernel source file against an independently supplied `(ord, spec)`
 ||| and return the authorized source carrying an output `Permission`.
 export covering
 checkKernelSourceExact :
   (sourcePath, modName, declName : String) ->
-  Maybe (RequestUse, String) ->
+  (delivery : Delivery) ->
+  (requestPath : String) ->
   (ord : KernelOrder) ->
   (spec : KernelConstruction) ->
   IO (Either String (AuthorizedKernel ord spec))
-checkKernelSourceExact sourcePath modName declName req ord spec = do
-  let reqPath = maybe sourcePath snd req
+checkKernelSourceExact sourcePath modName declName delivery requestPath ord spec = do
   Right (world ** (_ ** owner)) <- coreRun
     (loadCheckedDecl sourcePath modName declName)
     (\err => pure (Left (show err)))
     pure
     | Left err => pure (Left err)
-  let Element intent intentEq = kernelIntent req ord spec
-  deriveAndAuthorizeExactKernel world owner ord spec intent intentEq reqPath
+  let Element intent intentEq = kernelIntent delivery ord spec
+  deriveAndAuthorizeExactKernel world owner ord spec intent intentEq requestPath

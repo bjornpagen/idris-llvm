@@ -81,35 +81,56 @@ planAuthorizedGpu p req grant spec (Element src (bound, permit)) = do
   Element kspec selected <- mapFst show (planGpuKernel p req v grant (snd issued))
   Right (Element kspec (fst (snd selected), snd (snd selected)))
 
-||| End-to-end checked-source GPU planner: loads the declaration once, verifies
-||| `KernelEnv world` once, authorizes emission, and plans the GPU kernel.
+||| Explicit delivery mode preserving `Save`, `Revalidate`, and `RequestOnly`
+||| for executables that do not import `Front` directly.
+public export
+data RequestMode
+  = FreshDelivery
+  | SaveRequest String
+  | RevalidateRequest String
+  | RequestOnlyTo String
+
+deliveryOf : RequestMode -> (Delivery, String)
+deliveryOf FreshDelivery         = (GenerateCode Nothing, "")
+deliveryOf (SaveRequest p)       = (GenerateCode (Just (Save, p)), p)
+deliveryOf (RevalidateRequest p) = (GenerateCode (Just (Revalidate, p)), p)
+deliveryOf (RequestOnlyTo p)     = (RequestOnly, p)
+
+||| End-to-end checked-source GPU planner: derives and admits the declaration
+||| first, refines `ord` to `Grid` (rejecting CPU `Rows` before `authorizeOutput`
+||| can write any request file), then authorizes and plans the GPU kernel.
 export covering
 planCheckedSourceFile :
   (sourcePath, modName, declName : String) ->
-  Maybe String ->
+  (delivery : Delivery) ->
+  (requestPath : String) ->
   IO (Either String
     (p : GpuProfileId ** req : PlanRequest p ** grant : FpContract **
      Subset (GpuKernelSpec p) (\s => (plannedRequest s = req, plannedGrant s = grant))))
-planCheckedSourceFile sourcePath modName declName reqPath = do
-  Right (ord ** spec ** (_, authorized)) <-
-    checkKernelSourceFile sourcePath modName declName (map (Save,) reqPath)
+planCheckedSourceFile sourcePath modName declName delivery requestPath = do
+  Right (_ ** ord ** spec ** _ ** (_, admitted)) <-
+    deriveAdmittedSourceFile sourcePath modName declName delivery
     | Left err => pure (Left err)
-  pure $ case ord of
-    Rows _ _ => Left "checked declaration targets CPU Rows, expected GPU Grid"
+  case ord of
+    Rows _ _ => pure (Left "checked declaration targets CPU Rows, expected GPU Grid")
     Grid p planReq grant => do
-      planned <- planAuthorizedGpu p planReq grant spec authorized
-      Right (p ** planReq ** grant ** planned)
+      Right authorized <- authorizeAdmittedKernelIO (Grid p planReq grant) requestPath admitted
+        | Left err => pure (Left err)
+      pure $ do
+        planned <- planAuthorizedGpu p planReq grant spec authorized
+        Right (p ** planReq ** grant ** planned)
 
 ||| Human-readable summary of `planCheckedSourceFile` for executables that do
 ||| not depend directly on compiler packages.
 export covering
 describeCheckedSourceFile :
   (sourcePath, modName, declName : String) ->
-  Maybe String ->
+  RequestMode ->
   IO (Either String String)
-describeCheckedSourceFile sourcePath modName declName reqPath = do
+describeCheckedSourceFile sourcePath modName declName mode = do
+  let (delivery, reqPath) = deliveryOf mode
   Right (p ** _ ** _ ** Element kspec _) <-
-    planCheckedSourceFile sourcePath modName declName reqPath
+    planCheckedSourceFile sourcePath modName declName delivery reqPath
     | Left err => pure (Left err)
   pure (Right ("OK " ++ show p ++ " " ++ kspec.name
     ++ " launch=" ++ show (launchBlockDims kspec.launch)
@@ -119,10 +140,11 @@ describeCheckedSourceFile sourcePath modName declName reqPath = do
 export covering
 checkedSourceFor :
   (sourcePath, modName, declName : String) ->
-  Maybe String ->
+  RequestMode ->
   ConstructedSources
-checkedSourceFor sourcePath modName declName reqPath ord spec _ =
-  checkKernelSourceExact sourcePath modName declName (map (Save,) reqPath) ord spec
+checkedSourceFor sourcePath modName declName mode ord spec _ =
+  let (delivery, reqPath) = deliveryOf mode
+  in checkKernelSourceExact sourcePath modName declName delivery reqPath ord spec
 
 ||| Dispatch a `KernelSource` to its matching sealed `ConstructedSources` or
 ||| `IncomingSources` callback without ever upgrading an `Incoming` graph.

@@ -36,9 +36,7 @@ data CuteSwizzle = Swizzle343 | Swizzle243
 
 public export
 Eq CuteSwizzle where
-  Swizzle343 == Swizzle343 = True
-  Swizzle243 == Swizzle243 = True
-  _          == _          = False
+  Swizzle343 == Swizzle343 = True; Swizzle243 == Swizzle243 = True; _ == _ = False
 
 public export
 Show CuteSwizzle where
@@ -68,7 +66,6 @@ alignUpNat : Nat -> Nat -> Nat
 alignUpNat _ Z = 0
 alignUpNat x a = natCeilDiv x a * a
 
-public export
 maxGpuUint32 : Nat
 maxGpuUint32 = 4294967295
 
@@ -96,15 +93,9 @@ public export
 tySupportsWarpSimdCombine : BackendKind -> Ty -> Bool
 tySupportsWarpSimdCombine BackendMetal TF32         = True
 tySupportsWarpSimdCombine BackendMetal TF16         = True
-tySupportsWarpSimdCombine BackendMetal (TInt W32 _) = True
-tySupportsWarpSimdCombine BackendMetal (TInt W16 _) = True
-tySupportsWarpSimdCombine BackendMetal (TInt W8  _) = True
-tySupportsWarpSimdCombine BackendPTX   TF32         = True
-tySupportsWarpSimdCombine BackendPTX   TF16         = True
-tySupportsWarpSimdCombine BackendPTX   TBF16        = True
-tySupportsWarpSimdCombine BackendPTX   TF64         = True
-tySupportsWarpSimdCombine BackendPTX   (TInt W64 _) = True
-tySupportsWarpSimdCombine BackendPTX   (TInt W32 _) = True
+tySupportsWarpSimdCombine BackendMetal (TInt w _)   = w /= W64
+tySupportsWarpSimdCombine BackendPTX   (TInt w _)   = w == W32 || w == W64
+tySupportsWarpSimdCombine BackendPTX   t            = isArithFloat t
 tySupportsWarpSimdCombine _            _            = False
 
 -- 3. Closed Plan Requests, Failure Obligations, Matrix Engines & Sealed Contraction
@@ -374,8 +365,7 @@ public export
 data EmptyAxis = SkipAxis | KeepLeader
 
 emptyGroups : EmptyAxis -> Nat
-emptyGroups SkipAxis   = 0
-emptyGroups KeepLeader = 1
+emptyGroups SkipAxis = 0; emptyGroups KeepLeader = 1
 
 public export
 data GridAxisRule = AxisConst Nat | AxisParamDiv Nat Nat EmptyAxis
@@ -396,7 +386,6 @@ public export
 Show GridAxisRule where
   show = formatGridAxisRule
 
-public export
 paddingOf : SM.SortedMap UOpId UOpNode -> Reduction -> Maybe FoldPadding
 paddingOf nodes red = do
   n <- SM.lookup red.seed nodes
@@ -579,12 +568,6 @@ physicalSlots b = case b.space of
   LaneSlices threads => b.count * threads
   BlockTile          => b.count
 
-public export
-privateBytesPerThread : SharedBuffer -> Nat
-privateBytesPerThread b = case b.space of
-  LanePrivate => b.count * deviceStride b.ty
-  _           => 0
-
 -- 5. Footprints, Checked Intervals & Storage Validation
 
 data IndexValue = FixedIndex Integer | ScalarAt Nat
@@ -753,8 +736,6 @@ export (.buffers)        : GpuKernelSpec p -> List SharedBuffer
 (.buffers) spec = SM.values (realization spec).scratch
 export (.staticBill)     : GpuKernelSpec p -> StaticBill
 (.staticBill) spec = (realization spec).bill
-export (.staticAdmitted) : (spec : GpuKernelSpec p) -> StaticAdmitted p spec.staticBill
-(.staticAdmitted) spec = (realization spec).admitted
 export (.sharedMemBytes) : GpuKernelSpec p -> Nat
 (.sharedMemBytes) spec = spec.staticBill.staticSharedBytes + spec.staticBill.dynamicSharedBytes
 
@@ -993,7 +974,7 @@ gpuExpression n = case n.instr of
   InstArrayView _ => True; InstArrayIndex => True; _ => opRole n.op == RolePure
 
 ||| Resolve grid extent structurally over the graph's node list (zero Nat fuel).
-export resolveGridExtent : List UOpNode -> IndexedGraph -> RegionId -> UOpId -> Maybe AffineBound
+resolveGridExtent : List UOpNode -> IndexedGraph -> RegionId -> UOpId -> Maybe AffineBound
 resolveGridExtent [] _ _ _ = Nothing
 resolveGridExtent (_ :: rest) ig rootR u = do
   Just nd <- pure (findNodeM ig u)
@@ -1634,7 +1615,7 @@ realize p req kernel = do
         MapTiledMma c => c.valid.bill
         _ => MkStaticBill 0 bx by bz hasWarpOp (launchSharedBytes p lm) 0 0 0 1 0 Nothing
       scratchSh = sum (map (\b => alignUpNat (physicalSlots b * deviceStride b.ty) 16) scratch)
-      localB = sum (map privateBytesPerThread scratch)
+      localB = sum (map (\b => case b.space of LanePrivate => b.count * deviceStride b.ty; _ => 0) scratch)
       bill = { localBytesPerThread $= (+ localB),
                staticSharedBytes $= (+ scratchSh),
                bufferSlots := length ps + (if ig.hasImplicitOut then 1 else 0) } baseBill
@@ -1683,11 +1664,8 @@ export boundGrid     : BoundLaunch p spec -> DispatchGrid
 boundGrid (MkBoundLaunch _ _ g _ _ _) = g
 export boundBill     : BoundLaunch p spec -> StaticBill
 boundBill (MkBoundLaunch _ _ _ b _ _) = b
-export boundAdmitted : (bl : BoundLaunch p spec) -> StaticAdmitted p (boundBill bl)
-boundAdmitted (MkBoundLaunch _ _ _ _ _ adm) = adm
 
 ||| Grid arithmetic for diagnostics and binding. No storage or launch authority.
-export
 projectGrid : {p : GpuProfileId} -> LaunchMapping p -> (Nat -> Maybe Integer) ->
               Either PlanFailure DispatchGrid
 projectGrid {p} lm arg = do
@@ -1781,7 +1759,9 @@ data ClearedLaunch : (p : GpuProfileId) -> GpuArtifact p -> Type where
 export
 clearBoundLaunch : {p : GpuProfileId} -> (a : GpuArtifact p) -> (facts : PostCompileFacts) ->
                    Either PlanFailure (ClearedLaunch p a)
-clearBoundLaunch {p} a facts = MkClearedLaunch a facts <$> checkLegal (clearForLaunch p (boundAdmitted (artifactLaunch a)) facts)
+clearBoundLaunch {p} a facts =
+  let MkBoundLaunch _ _ _ _ _ adm = artifactLaunch a
+  in MkClearedLaunch a facts <$> checkLegal (clearForLaunch p adm facts)
 
 -- 9. Pure IEEE-754 Literal Codecs & On-Demand Pure Recipe Materialization
 
@@ -1798,9 +1778,6 @@ hexPad d n = pack (go d (if n < 0 then 0 else n) [])
 
 public export hexF64Bits : Bits64 -> String
 hexF64Bits b = "0d" ++ hexPad 16 (cast {to = Integer} b)
-
-public export f64BitsToF32Bits : Bits64 -> Bits32
-f64BitsToF32Bits = UOp.Schedule.Spec.f64BitsToF32Bits
 
 public export hexF32FromF64Bits : Bits64 -> String
 hexF32FromF64Bits b = "0f" ++ hexPad 8 (cast {to = Integer} (UOp.Schedule.Spec.f64BitsToF32Bits b))

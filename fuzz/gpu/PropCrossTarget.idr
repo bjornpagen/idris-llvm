@@ -155,10 +155,7 @@ balancedBracesC s = go (unpack s) 0
     go (_ :: cs) d = go cs d
 
 checkPtxStructural :
-  ((o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c ->
-   Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
-     (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel c)) [], src.intent.artifact = EmitKernel (constructKernel c) o), Permission src)))) ->
-  Product -> (String -> String) -> Either String ()
+  ConstructedIssuer -> Product -> (String -> String) -> Either String ()
 checkPtxStructural issue c mutate = do
   let p = ProfPtx c.tier
       dt = if c.bf16 then PrecBF16F32 else PrecF16F32
@@ -166,18 +163,25 @@ checkPtxStructural issue c mutate = do
       fp = if c.matrix then MkFpContract True True False False False else fpContractStrict
       specC = ConstructDenseProduct "fuzz_product" (FixedRows c.m) c.n c.k dt layout fp 0
       fg = constructKernel specC
-      order = Grid p (if c.matrix then ReqMatrixAuto else ReqElement) fp
       ty = if c.bf16 then TBF16 else TF16
       inp = \slot,size => BufferArg slot ParamReadOnly (TLArray 1 ty) (2 * size)
       args : List LaunchArg
       args = [inp 1 (c.m*c.k), inp 2 (c.k*c.n), BufferArg 3 ParamReadWrite (TLArray 1 TF32) (4*c.m*c.n)]
+  req <- if c.matrix then do
+           Just (Right (d, _, _, _)) <- pure (productClaim fg) | _ => Left "missing matrix descriptor"
+           let tile = case c.tier of
+                 PtxSm86 => MkContractionSchedule 64 64 32 2 2 128 1 True True 0 2 True False 0 1 1 TileAmpereMma 0
+                 PtxBlackwell _ => MkContractionSchedule 128 64 16 2 2 128 1 True True 0 1 False False 64 1 1 TileBlackwellTcgen05 0
+           Right (ReqMatrixFixed (withExactSharedBytes p d tile))
+         else Right ReqElement
+  let order = Grid p req fp
   Right ck <- pure (constructClaimed specC) | Left e => Left (show e)
   Element src (bound, permit) <- issue order specC ck
   Element vk issued <- mapFst show (verifySource order fg src bound permit)
-  for_ (filter (/= c.tier) allPtxTiers) $ \other => case planGpuKernel (ProfPtx other) ReqElement vk fp (snd issued) of
-    Left (PlanProfileError _) => Right ()
-    _ => Left "verified kernel accepted by a different profile"
-  Element spec _ <- mapFst show (planGpuKernel (ProfPtx c.tier) (if c.matrix then ReqMatrixAuto else ReqElement) vk fp (snd issued))
+  for_ (filter (/= c.tier) allPtxTiers) $ \other =>
+    when (gpuProfileTarget p == gpuProfileTarget (ProfPtx other))
+      (Left "aliased PTX profile target")
+  Element spec _ <- mapFst show (planGpuKernel (ProfPtx c.tier) req vk fp (snd issued))
   boundL <- mapFst show (bindLaunch spec args)
   Element image _ <- mapFst show (authorizeLaunch boundL)
   emitted <- mapFst show (emitPTX c.tier [image])
@@ -411,8 +415,7 @@ situationsOf c =
 public export
 ConstructedIssuer : Type
 ConstructedIssuer = (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c ->
-  Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
-    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel c)) [], src.intent.artifact = EmitKernel (constructKernel c) o), Permission src)))
+  Either String (AuthorizedKernel o c)
 
 checkCrossCase :
   ConstructedIssuer -> (String -> String) -> (shiftDelta : Nat) -> (scaleDrift : Nat) ->

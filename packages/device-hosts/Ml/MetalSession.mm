@@ -11,7 +11,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <sstream>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -639,10 +638,9 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
       ++metrics.cpu_waits;
 
       if (cb.status != MTLCommandBufferStatusCompleted) {
-        std::ostringstream os;
-        os << "MTLCommandBuffer failed with status=" << static_cast<int>(cb.status);
-        if (cb.error) os << " (" << nsErrText(cb.error, "") << ")";
-        return impl_->setFault(os.str(), "plan." + impl_->plan.name(),
+        std::string msg = "MTLCommandBuffer failed with status=" + std::to_string(static_cast<int>(cb.status));
+        if (cb.error) msg += " (" + nsErrText(cb.error, "") + ")";
+        return impl_->setFault(std::move(msg), "plan." + impl_->plan.name(),
                                "discard the session and inspect GPU fault and buffer bounds");
       }
 

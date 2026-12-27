@@ -56,28 +56,6 @@ data TensorFeat
   | FtOddTailShape
   | FtMultiTileSwizzle
 
-featCode : TensorFeat -> Nat
-featCode FtElemAffine       = 0
-featCode FtElemRelu         = 1
-featCode FtElemSilu         = 2
-featCode FtElemGelu         = 3
-featCode FtElemTranscend    = 4
-featCode FtElemBcast        = 5
-featCode FtElemPadSlice     = 6
-featCode FtReduceRow        = 7
-featCode FtSoftmax          = 8
-featCode FtLayerNorm        = 9
-featCode FtGemmF32          = 10
-featCode FtGemmF16          = 11
-featCode FtGemmBiasRelu     = 12
-featCode FtGemv             = 13
-featCode FtOddTailShape     = 14
-featCode FtMultiTileSwizzle = 15
-
-public export
-Eq TensorFeat where
-  a == b = featCode a == featCode b
-
 public export
 Show TensorFeat where
   show FtElemAffine       = "elem-affine"
@@ -164,6 +142,10 @@ Finite TensorFeat where
   fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))         = Refl
   fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))    = Refl
   fromTo (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))) = Refl
+
+public export
+Eq TensorFeat where
+  a == b = toFin a == toFin b
 
 ------------------------------------------------------------------------------
 -- 2. Closed Kernel Case Representation
@@ -294,7 +276,11 @@ compileTensorCase issue (TCaseGemm mode plan m n k seed) =
       fp = case plan of Direct => fpContractStrict; Matrix => MkFpContract True True False False False
       fg = if bias then generalKernel (mkBiased "fuzz_biased" m n k)
            else denseProduct "fuzz_gemm" (FixedRows m) n k prec RhsNormal fp 0
-      req = case plan of Direct => ReqElement; Matrix => ReqMatrixAuto
+      req = case (plan, productClaim fg) of
+              (Matrix, Just (Right (d, _, _, _))) =>
+                let tile = MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0
+                in ReqMatrixFixed (withExactSharedBytes (ProfMetal MetalM2) d tile)
+              _ => ReqElement
   in prepare issue (if bias then "GEMM_BIAS_RELU" else "GEMM") (if mode == GmF16F32 then "F16_F32" else show dt)
              fg args req fp m n k seed 0.0 0.0 "-" (out==EF16) (if out==EF16 then 8 else 24) (if out==EF16 then 6.0e-3 else 2.0e-6)
 compileTensorCase issue (TCaseGemv dt m k seed) =

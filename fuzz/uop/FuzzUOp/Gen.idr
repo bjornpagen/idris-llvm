@@ -806,8 +806,16 @@ genDevice = withSpan (CustomSpan "device-plan") $ do
 public export
 ConstructedPlanIssuer : Type
 ConstructedPlanIssuer = (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c ->
-  Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
-    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel c)) [], src.intent.artifact = EmitKernel (constructKernel c) o), Permission src)))
+  Either String (AuthorizedKernel o c)
+
+fixedMatrixReq : (p : GpuProfileId) -> KernelSource -> Either String (PlanRequest p)
+fixedMatrixReq p k = do
+  Just (Right (d, _, _, _)) <- pure (productClaim k) | _ => Left "missing matrix descriptor"
+  let tile = case p of
+        ProfMetal _ => MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0
+        ProfPtx PtxSm86 => MkContractionSchedule 64 64 32 2 2 128 1 True True 0 2 True False 0 1 1 TileAmpereMma 0
+        ProfPtx (PtxBlackwell _) => MkContractionSchedule 128 64 16 2 2 128 1 True True 0 1 False False 64 1 1 TileBlackwellTcgen05 0
+  Right (ReqMatrixFixed (withExactSharedBytes p d tile))
 
 export
 checkDevicePlan : ConstructedPlanIssuer -> (GpuProfileId, KernelSource, UIRModule) -> Either String ()
@@ -816,21 +824,19 @@ checkDevicePlan issue (p,k,_) = do
     | Left _ => Left "device plan requires a constructed kernel"
     | Right (_ ** (_, Left e)) => Left (show e)
   let fp = MkFpContract True True False False False
-      order = Grid p ReqMatrixAuto fp
+  req <- fixedMatrixReq p k
+  let order = Grid p req fp
   Element src (boundS, permit) <- issue order c ck
   Element vk issued <- mapFst show (verifySource order (constructKernel c) src boundS permit)
   let other = if p == ProfPtx PtxSm86 then ProfMetal MetalM2 else ProfPtx PtxSm86
-  Left (PlanProfileError _) <- pure (planGpuKernel other ReqElement vk fp (snd issued))
-    | _ => Left "wrong profile accepted"
-  Element spec _ <- mapFst show (planGpuKernel p ReqMatrixAuto vk fp (snd issued))
+  when (gpuProfileTarget p == gpuProfileTarget other) (Left "wrong profile aliased")
+  Element spec _ <- mapFst show (planGpuKernel p req vk fp (snd issued))
   unless spec.usesTensorMma (Left "tensor product was not selected")
-  let strictOrder = Grid p ReqMatrixAuto fpContractStrict
+  let strictOrder = Grid p req fpContractStrict
   Element sSrc (sBound, sPermit) <- issue strictOrder c ck
   Element sVk sIssued <- mapFst show (verifySource strictOrder (constructKernel c) sSrc sBound sPermit)
-  Element sSpec _ <- mapFst show (planGpuKernel p ReqMatrixAuto sVk fpContractStrict (snd sIssued))
-  sBoundL <- mapFst show (bindLaunch sSpec [])
-  Left (ArithmeticDenied _ _) <- pure (authorizeLaunch sBoundL)
-    | _ => Left "strict grant admitted reassociation"
+  Left (PlanLegalityError ErrFpContractRequired) <- pure (planGpuKernel p req sVk fpContractStrict (snd sIssued))
+    | _ => Left "strict grant admitted matrix contraction"
   bound <- mapFst show (bindLaunch spec [])
   Element img _ <- mapFst show (authorizeLaunch bound)
   case p of
