@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Core LLVM 24 text-IR emitter types, zero-alloc typed LLVM IR types/values,
-||| flat O(1) `Linear.ST` basic-block/PHI function buffer with `STWorklist`
+||| flat O(1) `Linear.ST` basic-block/PHI function buffer with closed one-shot
 ||| dead-block pruning, and split `ModCtx` / `EmitCtx` / `FnCtx` emission contexts.
 module UOp.Emit.LLVM.Types
 
@@ -34,6 +34,7 @@ import UOp.Pass.Layout
 import Front
 import UOp.Pass.Pipeline
 import UOp.Pass.STTables
+import UOp.Props
 import public UOp.Pass.TailLoop
 
 %hide Prelude.(>>)
@@ -196,11 +197,6 @@ llvmTyCheckedPhys phys ty = fst <$> resolvePhysTy phys ty
 export
 ptrFactsPhysChecked : PhysSumTable order -> Ty -> Either VerifyError PtrFacts
 ptrFactsPhysChecked phys ty = snd <$> resolvePhysTy phys ty
-
-||| Checked LLVM attribute string bound to the exact table and order.
-export
-valueAttrsChecked : PhysSumTable order -> Ty -> Either VerifyError String
-valueAttrsChecked phys ty = (snd . snd) <$> resolvePhysSlot phys ty
 
 export
 buildPhysSumTable : (tbl : LayoutTable) -> (order : SumOrder tbl) -> Either VerifyError (PhysSumTable order)
@@ -678,41 +674,43 @@ matchesPhi _ _ _ = False
 renderFnBufST : STFnBuf s -> STRef s (Maybe AdmitError) -> Maybe Nat -> ST s (List String)
 renderFnBufST fb errors loc = do
   size <- lenSTVec fb.blocks
-  wl <- newVisitWorklist size
-  incoming <- newSTNatMap {a = List Nat} size
-  let reject : AdmitError -> ST s ()
-      reject err = modifySTRef errors (<|> Just err)
-  ignore (pushWorklist wl 0)
-  reachedView <- drainToVisited wl (\bid => do
-    mbb <- readSTVec fb.blocks bid
-    whenJustST mbb (\bb => do
-      whenJustST !(readSTRef bb.termRef) (\tm => forEachST tm.succs (\dest => do
-        consNatMap incoming dest bid
-        ignore (pushWorklist wl dest)))))
-  let reached = memberVisited reachedView
-      suffix = maybe "" (\lid => ", !dbg !" ++ show lid) loc
-      line : String -> List String -> List String
-      line text below = "  " :: text :: suffix :: "\n" :: below
-      lines : STVec s String -> List String -> ST s (List String)
-      lines texts = drainBackST texts (\_, text, below => pure (line text below))
-  blocks <- drainBackST fb.blocks (\bid, bb, below => do
-    live <- reached bid
-    ifST (not live) (pure below) $ do
-      Just term <- readSTRef bb.termRef | Nothing => do reject (ErrUnterminatedBlock bb.label); pure below
-      insts <- lines bb.insts (line term.line below)
-      start <- ifST (bid == 0) (lines fb.entryAllocas insts) (pure insts)
-      phis <- drainBackST bb.phis (\_, pn, rest => do
-        edges <- drainBackST pn.incoming (\_, edge, more => do
-          known <- reached (fst edge)
-          pure (if known then edge :: more else more)) []
-        preds <- lookupNatMap incoming bid
-        let ordered = sortBy (\a, b => compare (fst a) (fst b)) edges
-        let True = maybe False (\ps => matchesPhi pn.ty (sort ps) ordered) preds
-          | False => do reject (ErrInvalidPhi bb.label pn.reg); pure rest
-        let from = fastJoinBy ", " (map (\(_, v, lbl) => "[ " ++ v.repr ++ ", " ++ lbl ++ " ]") edges)
-        pure ("  " :: pn.reg :: " = phi " :: showLlvmTy pn.ty :: " " :: from :: "\n" :: rest)) start
-      pure (bb.label :: ":\n" :: phis)) ["}\n"]
-  pure ("\n" :: blocks)
+  ifST (size == 0) (pure ["\n", "}\n"]) $ do
+    incoming <- newSTNatMap {a = List Nat} size
+    let reject : AdmitError -> ST s ()
+        reject err = modifySTRef errors (<|> Just err)
+    Right reachedView <- visitOnceCheckedST size [0] (\bid => do
+      mbb <- readSTVec fb.blocks bid
+      case mbb of
+        Nothing => pure []
+        Just bb => case !(readSTRef bb.termRef) of
+          Nothing => pure []
+          Just tm => do
+            forEachST tm.succs (\dest => consNatMap incoming dest bid)
+            pure tm.succs) | Left bad => reject (ErrAdmitVerify (ErrMissingRegion (idAt bad))) >> pure ["\n", "}\n"]
+    let reached = memberVisited reachedView
+        suffix = maybe "" (\lid => ", !dbg !" ++ show lid) loc
+        line : String -> List String -> List String
+        line text below = "  " :: text :: suffix :: "\n" :: below
+        lines : STVec s String -> List String -> ST s (List String)
+        lines texts = drainBackST texts (\_, text, below => pure (line text below))
+    blocks <- drainBackST fb.blocks (\bid, bb, below => do
+      live <- reached bid
+      ifST (not live) (pure below) $ do
+        Just term <- readSTRef bb.termRef | Nothing => do reject (ErrUnterminatedBlock bb.label); pure below
+        insts <- lines bb.insts (line term.line below)
+        start <- ifST (bid == 0) (lines fb.entryAllocas insts) (pure insts)
+        phis <- drainBackST bb.phis (\_, pn, rest => do
+          edges <- drainBackST pn.incoming (\_, edge, more => do
+            known <- reached (fst edge)
+            pure (if known then edge :: more else more)) []
+          preds <- lookupNatMap incoming bid
+          let ordered = sortBy (\a, b => compare (fst a) (fst b)) edges
+          let True = maybe False (\ps => matchesPhi pn.ty (sort ps) ordered) preds
+            | False => do reject (ErrInvalidPhi bb.label pn.reg); pure rest
+          let from = fastJoinBy ", " (map (\(_, v, lbl) => "[ " ++ v.repr ++ ", " ++ lbl ++ " ]") edges)
+          pure ("  " :: pn.reg :: " = phi " :: showLlvmTy pn.ty :: " " :: from :: "\n" :: rest)) start
+        pure (bb.label :: ":\n" :: phis)) ["}\n"]
+    pure ("\n" :: blocks)
 
 -- 5. Module, Function-Builder, and Per-Function Lowering Contexts (`ModCtx`, `EmitCtx`, `FnCtx`)
 
@@ -919,28 +917,7 @@ sumCtor lays sid cid = do
   cl <- findCtor cid si
   Just (si, cl)
 
--- Exhaustive effect summary per Instruction (zero wildcard fallback):
--- allocating, trapping, panicking, or synchronizing instructions cannot be
--- marked `nofree nosync mustprogress`.
-localEffects : UOpNode -> (Bool, Bool, Bool)
-localEffects n = case n.instr of
-  InstCon _ _ _ => w; InstDup => w; InstDrop _ => w; InstStore => w; InstArrayUpdate _ => w
-  InstArrayBuild _ _ => w; InstReset _ => w; InstReuse _ _ _ => w; InstFrameOp _ _ => w; InstMemoDelay _ _ => w
-  InstExchange _ _ => (True, False, True); InstSync _ => (True, False, True)
-  InstAlloc _ => u; InstGuard _ _ _ => u; InstCrash _ _ => u; InstMemoForce _ => u
-  InstCall _ => u; InstTailCall _ => u; InstApply => u; InstExtCall (RustCall _) => u
-  InstExtCall (BuiltinCall bs) =>
-    let s = builtinExtSym bs in (s.mem /= MemWrite, canEliminate s.effects, not (s.effects.diverge || s.effects.wait))
-  InstConst _ => p; InstAlu _ => p; InstCast _ => p; InstWhere => p; InstSwitch _ _ => p
-  InstField _ _ _ => p; InstTag => p; InstArrayIndex => p; InstArrayView _ => p; InstRange _ _ => p
-  InstReduce _ _ _ => p; InstLoad => p; InstShuffle _ => p; InstIsUnique => p; InstHole _ => p
-  InstReturn => p; InstJump _ => p; InstLambda _ _ => p
-  where p, w, u : (Bool, Bool, Bool); p = (True, True, True); w = (False, False, True); u = (False, False, False)
-
-export
-localProgress : UOpNode -> Bool
-localProgress = snd . snd . localEffects
-
+-- Delegate intrinsic instruction attributes directly to A4's canonical `UOp.Props`.
 export
 localFnAttrs : FnGraph -> List (Bool, String)
 localFnAttrs fg =
@@ -949,7 +926,7 @@ localFnAttrs fg =
   where
     step : (Bool, Bool, Bool, Bool) -> UOpNode -> (Bool, Bool, Bool, Bool)
     step (nf, ns, mp, j) n =
-      let (f, s, p) = localEffects n in (nf && f, ns && s, mp && p, j || n.op == OpJump)
+      let a = instrLlvmAttrs n.instr in (nf && a.noFree, ns && a.noSync, mp && a.mustProgress, j || n.op == OpJump)
 
 export
 abiSlotOf : TargetProfile -> PhysSumTable order -> Ty -> Either VerifyError AbiSlot

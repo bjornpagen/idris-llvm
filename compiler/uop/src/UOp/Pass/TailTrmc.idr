@@ -118,20 +118,20 @@ insertUniq x (y :: ys) = if x == y then y :: ys else if x < y then x :: y :: ys 
 dependsOnAnyST : STFnArena s -> STSet UOpId s -> UOpId -> ST s Bool
 dependsOnAnyST arena targets start = do
   nCap <- readSTRef arena.nextNode
-  wl <- newVisitWorklist nCap
-  _ <- pushWorklist wl start
   hit <- newSTRef False
-  drainVisitOnce wl (\u => do
+  res <- visitOnceCheckedST nCap [start] (\u => do
     isTgt <- testBitST targets u
-    ifST isTgt (writeSTRef hit True) $ do
-      Just nd <- lookupNodeST arena u | Nothing => pure ()
-      case nd.instr of
-        InstField _ _ _ => pushAllWorklist wl nd.src
-        InstDup         => pushAllWorklist wl nd.src
-        InstWhere       => pushAllWorklist wl (drop 1 nd.src)
-        InstGuard _ _ _ => pushAllWorklist wl (take 1 nd.src)
-        _               => pure ())
-  readSTRef hit
+    ifST isTgt (writeSTRef hit True >> pure []) $ do
+      Just nd <- lookupNodeST arena u | Nothing => pure []
+      pure $ case nd.instr of
+        InstField _ _ _ => nd.src
+        InstDup         => nd.src
+        InstWhere       => drop 1 nd.src
+        InstGuard _ _ _ => take 1 nd.src
+        _               => [])
+  case res of
+    Left _  => pure True
+    Right _ => readSTRef hit
 
 -- Reject promoting a Borrow slot if an unpromoted Borrow operand in the same
 -- self-call derives from it (otherwise dropping the owner leaves the view dangling).

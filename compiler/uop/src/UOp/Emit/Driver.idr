@@ -453,7 +453,7 @@ data RuntimeLinkSet : TargetProfile -> RuntimeMode -> Bool -> Type where
   LinkThinRelease   : (thinObj, rtLib, gmp : String) -> RuntimeLinkSet tp RtRelease True
   LinkDirectRelease : (rtLib, gmp : String)          -> RuntimeLinkSet tp RtRelease False
   LinkDirectChecked : (checkedLib, gmp : String)     -> RuntimeLinkSet tp RtChecked lto
-  LinkWasm64        : (wasmLib : String)             -> RuntimeLinkSet tp RtRelease False
+  LinkWasm64        : (wasmLib : String)             -> RuntimeLinkSet tp RtRelease lto
 
 linkSetPaths : RuntimeLinkSet tp mode lto -> List String
 linkSetPaths (LinkThinRelease thin rt gmp) = [thin, rt, gmp]
@@ -472,10 +472,9 @@ resolveLinkSet env = do
       mustExist : String -> Build ()
       mustExist p = exists p >>= \ok => unless ok (throwE (MissingArtifact p))
   if hwBackend env.profile.hw == BackendWasm64
-    then case (runtimeModeOf env.cli.checkedRuntime, env.cli.enableLto) of
-           (RtChecked, _)     => throwE CheckedWasm
-           (RtRelease, False) => mustExist wasm >> pure (LinkWasm64 wasm)
-           (RtRelease, True)  => throwE (ArchiveModeMismatch wasm)
+    then case runtimeModeOf env.cli.checkedRuntime of
+           RtChecked => throwE CheckedWasm
+           RtRelease => mustExist wasm >> pure (LinkWasm64 wasm)
     else case (runtimeModeOf env.cli.checkedRuntime, env.cli.enableLto) of
       (RtChecked, _)     => mustExist chk >> mustExist gmp >> pure (LinkDirectChecked chk gmp)
       (RtRelease, True)  => mustExist thin >> mustExist rel >> mustExist gmp >> pure (LinkThinRelease thin rel gmp)

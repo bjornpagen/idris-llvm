@@ -584,8 +584,9 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
     (\multiArm freePopPool arm => do
       children <- newSTRef (the (List (Ty, LlvmVal)) [])
       forEachManagedField ctx curCell arm.rep (\slot, fv => do
-        crossing <- anyListST (\sid => (== Just (RelStepped myGrp)) <$> releaseKindAt mod sid)
-                              (releaseTargetsOf mod.sumOrder slot.ty)
+        crossing <- case releaseTargetSlotsOf mod.sumOrder slot.ty of
+          Left err => recordError mod err >> pure False
+          Right slots => anyListST (\fi => (== Just (RelStepped myGrp)) <$> releaseKindAt mod (index1 mod.layouts.bySlot fi).sumId) slots
         ifST crossing (modifySTRef children ((slot.ty, fv) ::)) (emitDropOfTy ctx fv slot.ty DropFull))
       rev <- readSTRef children
       case rev of
@@ -735,8 +736,10 @@ emitIsClearHeapCell ctx val si = case si.repr of
   SLPtrNiche _ _ => emitIsHeapCell ctx val si
   _              => emitICmp ctx "ne" val nullPtr
 
-reachesClear : {lays : LayoutTable} -> SumOrder lays -> SumTable s Nat -> Ty -> ST s Bool
-reachesClear order idxTable t = anyListST (\tid => isJust <$> lookupSumEntry idxTable tid) (releaseTargetsOf order t)
+reachesClear : ModCtx s -> SumTable s Nat -> Ty -> ST s Bool
+reachesClear mod idxTable t = case releaseTargetSlotsOf mod.sumOrder t of
+  Left err => recordError mod err >> pure False
+  Right slots => anyListST (\fi => isJust <$> lookupSumEntry idxTable (index1 mod.layouts.bySlot fi).sumId) slots
 
 pushCafFrame : EmitCtx s -> CafTeardown s -> LlvmVal -> Nat -> ST s ()
 pushCafFrame ctx td val code = do
@@ -755,10 +758,10 @@ cafClearPlan mod roots = do
   idxTable <- newSumTable lays
   ifST (cap == 0 || isNil roots) (pure ([], idxTable)) $ do
     revAdj <- newSTIdTable {s} cap (the (List Nat) [])
-    let bfs = \wl, next => drainToVisited wl (\u => next u >>= flip forEachST (\v => ignore (pushWorklist wl v)))
     forRangeST 0 cap (\slot => whenJustST (checkIndex cap slot) (\fi =>
       forEachST (index1 order.helperAdj fi) (\target => modifyIdTable revAdj (finToNat target) (slot ::))))
-    inComp <- newSTBitSet cap; backWl <- newVisitWorklist cap
+    inComp <- newSTBitSet cap
+    backSeeds <- newSTVec 16
     forEachST order.helperSccs (\comp => case comp of
       [] => pure ()
       fi :: rest => do
@@ -771,14 +774,19 @@ cafClearPlan mod roots = do
                 Left err => recordError mod err >> pure False
                 Right ts => anyListST (\t => testBitST inComp (finToNat t)) ts) (ctorFields cl))
             (index1 lays.bySlot m).ctors) comp
-          whenST hasMut (forEachST comp (\m => ignore (pushWorklist backWl (finToNat m))))
-          forEachST comp (\m => clearBitST inComp (finToNat m))))
-    backView <- bfs backWl (\u => readIdTableOr revAdj u [])
-    fwdWl <- newVisitWorklist cap
+          whenST hasMut (forEachST comp (\m => ignore (pushSTVec backSeeds (finToNat m))))
+          forEachST comp (\m => clearBitST inComp (finToNat m)))
+    bSeeds <- toListSTVec backSeeds
+    Right backView <- visitOnceCheckedST cap bSeeds (\u => readIdTableOr revAdj u [])
+      | Left bad => recordError mod (ErrOpenType (TSum bad)) >> pure ([], idxTable)
+    fwdSeeds <- newSTVec 16
     forEachST roots (\(_, sid) => case releaseTargetSlotsOf order (TSum sid) of
       Left err => recordError mod err
-      Right ts => forEachST ts (\t => ignore (pushWorklist fwdWl (finToNat t))))
-    fwdView <- bfs fwdWl (\u => pure (maybe [] (map finToNat . index1 order.helperAdj) (checkIndex cap u)))
+      Right ts => forEachST ts (\t => ignore (pushSTVec fwdSeeds (finToNat t))))
+    fSeeds <- toListSTVec fwdSeeds
+    Right fwdView <- visitOnceCheckedST cap fSeeds (\u =>
+      pure (maybe [] (map finToNat . index1 order.helperAdj) (checkIndex cap u)))
+      | Left bad => recordError mod (ErrOpenType (TSum bad)) >> pure ([], idxTable)
     out <- newSTVec cap
     forRangeST 0 cap (\slot => do
       a <- memberVisited backView slot; b <- memberVisited fwdView slot
@@ -795,7 +803,7 @@ dropCafUnused _   CafBorrowed _   _  = pure ()
 
 withCafContainer : CafTeardown s -> EmitCtx s -> CafOwnership -> String -> LlvmVal -> Ty -> Ty -> ST s () -> ST s ()
 withCafContainer td ctx own label val ty el visit = do
-  True <- reachesClear ctx.mod.sumOrder td.idxTable el | False => dropCafUnused ctx own val ty
+  True <- reachesClear ctx.mod td.idxTable el | False => dropCafUnused ctx own val ty
   nn <- emitICmp ctx "ne" val nullPtr
   emitIfTrue ctx nn label $ do
     visit
@@ -840,19 +848,19 @@ visitCafAt bound (Access rec) td ctx own val (TSum sid) =
             fresh <- emitRuntime ctx enter [val]
             emitIfTrue ctx fresh "caf.ent" (pushCafFrame ctx td val (2 * idx))
         Nothing => whenST si.needsRC $ do
-          active <- case own of CafOwned => pure True; CafBorrowed => reachesClear ctx.mod.sumOrder td.idxTable ty
+          active <- case own of CafOwned => pure True; CafBorrowed => reachesClear ctx.mod td.idxTable ty
           whenST active $ case decLTE (S rk) bound of
             ENo _   => recordError ctx.mod (ErrOpenType ty)
             EYes lt =>
               let step = visitCafAt rk (rec rk lt) td ctx own
-                  want = \t => case own of CafOwned => pure (isManagedTy t); CafBorrowed => reachesClear ctx.mod.sumOrder td.idxTable t
+                  want = \t => case own of CafOwned => pure (isManagedTy t); CafBorrowed => reachesClear ctx.mod td.idxTable t
               in emitInlineSum ctx "caf" si val want step step (dropCafUnused ctx own val ty)
 visitCafAt bound acc td ctx own val (TProd els) = go 0 els
   where
     go : Nat -> List Ty -> ST s ()
     go _ [] = pure ()
     go i (t :: ts) = do
-      goF <- case own of CafOwned => pure (isManagedTy t); CafBorrowed => reachesClear ctx.mod.sumOrder td.idxTable t
+      goF <- case own of CafOwned => pure (isManagedTy t); CafBorrowed => reachesClear ctx.mod td.idxTable t
       whenST goF (withLlvmTy ctx t (\lt => emitExtractValue ctx val i lt >>= \fv => visitCafAt bound acc td ctx own fv t))
       go (S i) ts
 visitCafAt bound acc td ctx own val (TIORef el) =
@@ -873,12 +881,12 @@ walkCafSumCell td ctx si cell loopBB = do
   let lays = ctx.mod.layouts; bound = 3 + sumCount lays
   relVec <- newSTVec (length si.ctors)
   forEachST si.ctors (\cl => unlessST (ctorIsAtom cl) $ do
-    hit <- anyListST (\sl => ifST (managedSlot lays sl) (reachesClear ctx.mod.sumOrder td.idxTable sl.ty) (pure False)) (ctorFields cl)
+    hit <- anyListST (\sl => ifST (managedSlot lays sl) (reachesClear ctx.mod td.idxTable sl.ty) (pure False)) (ctorFields cl)
     whenST hit (ignore (pushSTVec relVec cl)))
   relCtors <- toListSTVec relVec
   let walkFields : CtorLayout -> ST s ()
       walkFields cl = do
-        forEachST (ctorFields cl) (\sl => whenST (managedSlot lays sl) $ whenST !(reachesClear ctx.mod.sumOrder td.idxTable sl.ty) $
+        forEachST (ctorFields cl) (\sl => whenST (managedSlot lays sl) $ whenST !(reachesClear ctx.mod td.idxTable sl.ty) $
           loadDecorated ctx sl.ty cell sl.byteOffset (max (alignBytes sl.align) 1) False True >>=
             \fv => visitCafAt bound (sizeAccessible bound) td ctx CafBorrowed fv sl.ty)
         emitBr ctx loopBB
@@ -907,7 +915,7 @@ emitReleaseCafRoots ctx roots = do
       -- Push DROP before WALK onto the LIFO frame stack so borrowed cells
       -- walked by WALK remain owned until nested slot detachments finish.
       forEachST roots (\(cell, sid) => let ty = TSum sid in
-        ifST !(reachesClear order idxTable ty)
+        ifST !(reachesClear ctx.mod idxTable ty)
           (emitDetachRefSlot ctx cell ty (\old => visitCafAt bound (sizeAccessible bound) td ctx CafOwned old ty))
           (withLlvmTy ctx ty (\lt => loadAt ctx lt cell cellHeaderBytes wordBytes >>= \v => emitDropOfTy ctx v ty DropFull)))
       loopBB <- mkBB ctx "caf.loop"; popBB <- mkBB ctx "caf.pop"; doneBB <- mkBB ctx "caf.done"

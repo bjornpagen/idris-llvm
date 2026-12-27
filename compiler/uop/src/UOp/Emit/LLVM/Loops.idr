@@ -22,6 +22,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.STTables
+import UOp.Props
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -41,7 +42,7 @@ loopBodyTerminatesST fc bodyRgn = do
     go : STBitSet s -> Bool -> List UOpNode -> ST s Bool
     go _ jumps [] = pure (not jumps || acyclicTransfers fc.fg)
     go desc jumps (n :: rest) =
-      ifST (n.op /= OpJump && localProgress n) (go desc jumps rest) $ do
+      ifST (n.op /= OpJump && instrMustProgress n.instr) (go desc jumps rest) $ do
         inside <- testBitST desc n.home
         ifST inside (ifST (n.op == OpJump) (go desc True rest) (pure False)) (go desc jumps rest)
 

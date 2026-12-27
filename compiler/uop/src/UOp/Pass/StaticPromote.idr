@@ -43,9 +43,9 @@ closedSumsST dependencies env fns = do
   let cap = length env.sums
       keys = ranks (.sumId) env.sums
   outer <- newSTNatMap cap
-  blocked <- newVisitWorklist cap
+  blockedSeeds <- newSTVec 16
   let forbid : Nat -> ST s ()
-      forbid i = do _ <- pushWorklist blocked i; pure ()
+      forbid i = ignore (pushSTVec blockedSeeds i)
       register : Nat -> SumMeta -> ST s Nat
       register i sm = do
         case dependencies sm of
@@ -56,8 +56,11 @@ closedSumsST dependencies env fns = do
         pure (S i)
   _ <- foldListST register 0 env.sums
   forEachST fns $ \f => forPromisedSumsST f (\sid => whenJustST (lookupKey sid keys) forbid)
-  denied <- drainToVisited blocked (\i => lookupNatMapOr outer i [] >>= pushAllWorklist blocked)
-  pure (\sid => maybe (pure False) (\i => map not (memberVisited denied i)) (lookupKey sid keys))
+  seeds <- toListSTVec blockedSeeds
+  res <- visitOnceCheckedST cap seeds (\i => lookupNatMapOr outer i [])
+  pure $ case res of
+    Left _ => \_ => pure False
+    Right denied => \sid => maybe (pure False) (\i => map not (memberVisited denied i)) (lookupKey sid keys)
 
 -- Only a fresh constructor can become static. A reference to a static
 -- literal by itself does not require a worklist.
@@ -67,9 +70,9 @@ canPromote fg = any (\n => case n.instr of InstCon _ _ FreshCell => True; _ => F
 promoteFnST : (Nat -> ST s Bool) -> STRef s Nat -> FnGraph -> ST s (Maybe (List UOpNode))
 promoteFnST eligible totalCells fg = do
     let nCap = definitionCapacity fg
-    immortals <- newSTBitSet nCap
-    ready     <- newVisitWorklist nCap
-    elig      <- newSTVec 16
+    immortals  <- newSTBitSet nCap
+    readySeeds <- newSTVec 16
+    elig       <- newSTVec 16
     forEachST fg.nodes $ \nd => case nd.instr of
       InstCon sid _ FreshCell => whenST !(eligible sid) $ do
         ignore (pushSTVec elig nd)
@@ -78,10 +81,8 @@ promoteFnST eligible totalCells fg = do
     ifST (nElig == 0) (pure Nothing) $ do
       waiting <- newSTTable nCap
       remDeps <- newSTArray nElig (the Nat 0)
-      let markReady : UOpNode -> ST s ()
-          markReady nd = ignore (pushWorklist ready nd.nodeId)
       -- Record one edge per outstanding operand, including repeated fields.
-      -- Initial satisfied `immortals` are kept strictly disjoint from `ready`
+      -- Initial satisfied `immortals` are kept strictly disjoint from `readySeeds`
       -- so an immortal can never appear in the promoted `VisitedView`.
       forRangeST 0 nElig $ \ci => do
         Just nd <- readSTVec elig ci | Nothing => pure ()
@@ -91,15 +92,18 @@ promoteFnST eligible totalCells fg = do
               consNatMap waiting u ci
               pure (S count)
         unk <- foldListST owe 0 nd.src
-        ifST (unk == 0) (markReady nd) (writeSTArrayNat remDeps ci unk)
+        ifST (unk == 0) (ignore (pushSTVec readySeeds nd.nodeId)) (writeSTArrayNat remDeps ci unk)
       before <- readSTRef totalCells
-      promoted <- drainToVisited ready $ \u => do
+      seeds <- toListSTVec readySeeds
+      Right promoted <- visitOnceCheckedST nCap seeds (\u => do
         modifySTRef totalCells S
+        nexts <- newSTVec 4
         forEachST !(lookupNatMapOr waiting u []) $ \ci => do
           Just (S k) <- readSTArrayNat remDeps ci | _ => pure ()
           writeSTArrayNat remDeps ci k
-          whenST (k == 0) $ do
-            whenJustST !(readSTVec elig ci) markReady
+          whenST (k == 0) $
+            whenJustST !(readSTVec elig ci) (\nd => ignore (pushSTVec nexts nd.nodeId))
+        toListSTVec nexts) | Left _ => pure Nothing
       tot <- readSTRef totalCells
       ifST (tot == before) (pure Nothing) $ do
         ns <- mapListST (\nd => case nd.instr of

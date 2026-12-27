@@ -408,10 +408,13 @@ connect g i j how = do
   insertST g.rows i ({ edges := (j,how) :: caller.edges } caller :: rest)
 
 dropValue : {lays : LayoutTable} -> SumOrder lays -> StackGraph s -> FnId -> Ty -> ST s ()
-dropValue order g i ty = forEachST (releaseTargetsOf order ty) (\sid => do
-  Just dest <- lookupSumEntry g.sums sid
-    | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum sid))))
-  connect g i dest.full RetainFrame)
+dropValue order g i ty = case releaseTargetSlotsOf order ty of
+  Left err => writeSTRef g.failed (Just (lost err))
+  Right slots => forEachST slots (\fi => do
+    let sid = (index1 lays.bySlot fi).sumId
+    Just dest <- lookupSumEntry g.sums sid
+      | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum sid))))
+    connect g i dest.full RetainFrame)
 
 -- Each full-release group is already maximal under musttail or an iterative
 -- spine loop. A reset retains the child helper even when it calls back into
@@ -607,70 +610,10 @@ tailConventionsOf d = snd (snd d.checked)
 
 -- One edge contributes its own retained bytes in addition to the depth
 -- reached below it. A replacement contributes no bytes across the call.
+public export
 edgeDemand : Transfer -> Nat -> Nat -> Nat -> Nat
 edgeDemand RetainFrame frame slot k = frame + slot + k
 edgeDemand ReplaceFrame _ _ k = k
-
--- The update retains the witness for every already-seen caller and
--- establishes the new obligation for any successor's eventual demand.
-0 coversBoth : (a,b : Nat) -> (LTE a (maxOf a b), LTE b (maxOf a b))
-coversBoth Z Z = (LTEZero, LTEZero)
-coversBoth Z (S b) = (LTEZero, reflexive)
-coversBoth (S a) Z = (reflexive, LTEZero)
-coversBoth (S a) (S b) with (coversBoth a b)
-  _ | (x,y) with (a <= b)
-    _ | True = (LTESucc x, LTESucc y)
-    _ | False = (LTESucc x, LTESucc y)
-
-0 underCall : (t : Transfer) -> (f, slot : Nat) -> LTE a b ->
-              LTE (edgeDemand t f slot a) (edgeDemand t f slot b)
-underCall ReplaceFrame _ _ le = le
-underCall RetainFrame _ _ le = plusLteMonotone reflexive le
-
-export
-0 coversEdge : {0 actual : Nat} -> (t : Transfer) -> (f, slot, best, k : Nat) -> LTE actual k ->
-               let bound = maxOf (edgeDemand t f slot k) best in
-               (LTE best bound, LTE (edgeDemand t f slot actual) bound)
-coversEdge t f slot best k ok =
-  let (next, old) = coversBoth (edgeDemand t f slot k) best
-  in (old, transitive (underCall t f slot ok) next)
-
--- A point reached after any finite sequence of transfers. The anchor
--- precedes incoming arguments. Only an ordinary call advances it.
-data StackPoint : Nat -> Nat -> Nat -> Type where
-  InFrame : LTE a area -> LTE l localCap -> LTE (area + localCap) k ->
-            StackPoint p k (p + (a + l))
-  Retarget : LTE (edgeDemand ReplaceFrame 0 0 kNext) k ->
-             StackPoint p kNext h -> StackPoint p k h
-  Descend : LTE a area -> LTE l localCap -> LTE s slotCap ->
-            LTE (edgeDemand RetainFrame (area + localCap) slotCap kNext) k ->
-            StackPoint (p + (a + l + s)) kNext h -> StackPoint p k h
-
-0 coversPoint : StackPoint p k h -> LTE h (p + k)
-coversPoint (InFrame args local row) =
-  plusLteMonotone reflexive (transitive (plusLteMonotone args local) row)
-coversPoint (Retarget edge rest) =
-  transitive (coversPoint rest) (plusLteMonotone reflexive edge)
-coversPoint {p} (Descend {a,l,s,kNext} args local ret edge rest) =
-  let charged = plusLteMonotone (plusLteMonotone args local) ret
-      below = transitive (plusLteMonotone charged reflexive) edge
-  in transitive (coversPoint rest)
-       (rewrite sym (plusAssociative p (a + l + s) kNext) in plusLteMonotone reflexive below)
-
--- Fusing an unpack can call a child directly. In a stepped component
--- the child already has its parent's depth. Across components the full
--- entry pays at least that much, including the retained return slot.
-0 fusedDropBound : (t : Transfer) -> (caller, parent, slot, child, best : Nat) ->
-    LTE (edgeDemand RetainFrame caller slot child)
-        (edgeDemand RetainFrame caller slot (maxOf (edgeDemand t parent slot child) best))
-fusedDropBound t caller parent slot child best =
-  underCall RetainFrame caller slot
-    (transitive (dominates t parent slot child) (fst (coversBoth (edgeDemand t parent slot child) best)))
-  where
-    0 dominates : (how : Transfer) -> (parent, slot, child : Nat) -> LTE child (edgeDemand how parent slot child)
-    dominates ReplaceFrame _ _ _ = reflexive
-    dominates RetainFrame parent slot child =
-      rewrite plusCommutative (parent + slot) child in lteAddRight child
 
 export
 computeMaxStackBytes : (plan : StackPlan) -> Measured plan -> Either CompileError StackReport

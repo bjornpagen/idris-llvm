@@ -76,11 +76,11 @@ omitSlot b ps with (omissible b) proof permit
   _ | True = Omit permit ps
   _ | False = Save ps
 
-projections : STWorklist Nat s VisitOnce -> Nat -> (xs : List BlockArg) -> ST s (Projection (length xs) xs)
+projections : VisitedView Nat s -> Nat -> (xs : List BlockArg) -> ST s (Projection (length xs) xs)
 projections _ _ [] = pure Rest
 projections dead i (x :: xs) = do
   more <- projections dead (S i) xs
-  if !(isVisited dead i) then pure (omitSlot x more)
+  if !(memberVisited dead i) then pure (omitSlot x more)
     else pure (case more of Rest => Rest; _ => Save more)
 
 record CallMask where
@@ -134,20 +134,23 @@ projectFormals demands =
     uses <- newSTIdTable count Z
     callers <- newSTNatMap count
     forEachST m.fns (usesOf (factsFrom Nothing m.nextFn (map (map Just) rows)) uses callers)
-    dead <- newVisitWorklist count
+    deadSeeds <- newSTVec 16
     forRangeST 0 count (\k => do
       Just 0 <- readIdTable uses k | _ => pure ()
-      _ <- pushWorklist dead k; pure ())
-    drainVisitOnce dead $ \j => do
+      ignore (pushSTVec deadSeeds k))
+    seeds <- toListSTVec deadSeeds
+    Right dead <- visitOnceCheckedST count seeds (\j => do
       edges <- lookupNatMapOr callers j []
+      nexts <- newSTVec 4
       forEachST edges $ \k => do
         Just (S n) <- readIdTable uses k | _ => pure ()
         writeIdTable uses k n
-        whenST (n == 0) (do _ <- pushWorklist dead k; pure ())
+        whenST (n == 0) (ignore (pushSTVec nexts k))
+      toListSTVec nexts) | Left _ => pure Nothing
     masks <- foldListST (collect dead) [] rows
     pure (if null masks then Nothing else Just (map (projectCalls (factsFrom Nothing m.nextFn masks)) m.fns))
   where
-    collect : STWorklist Nat s VisitOnce -> List (FnId, Maybe CallMask) -> (FnId, Formals demands) ->
+    collect : VisitedView Nat s -> List (FnId, Maybe CallMask) -> (FnId, Formals demands) ->
               ST s (List (FnId, Maybe CallMask))
     collect dead masks (fn, slot) = do
       ps <- projections dead slot.first slot.args
@@ -334,10 +337,10 @@ linkTailArg env caller calleeGs startId vis dirty stk reached = do
     nR <- lenSTVec reached
     forRangeST 0 nR (\i => do mg <- readSTVec reached i; whenJustST mg (\cgs => addClearDep env cgs calleeGs))
 
--- Follow field projections back to the owning root slot (cycle-safe via STBitSet).
-ownerSlot : FnBorrowMeta s -> UOpId -> ST s (Maybe Nat)
-ownerSlot meta start = do
-  seen <- newSTBitSet meta.nodeCap
+-- Follow field projections back to the owning root slot (cycle-safe via reused dirty-cleared trail).
+ownerSlot : FnBorrowMeta s -> STSet UOpId s -> STVec s UOpId -> UOpId -> ST s (Maybe Nat)
+ownerSlot meta seen dirty start = do
+  clearSTVec dirty
   curRef <- newSTRef start
   outRef <- newSTRef (the (Maybe Nat) Nothing)
   whileFuelST (S meta.nodeCap.size) $ do
@@ -345,18 +348,20 @@ ownerSlot meta start = do
     hit <- testBitST seen u
     ifST hit (pure False) $ do
       setBitST seen u
+      ignore (pushSTVec dirty u)
       Just nd <- lookupST meta.nodeTbl u | Nothing => do
         r <- lookupST meta.rootSlots u
         writeSTRef outRef r >> pure False
       case (nd.instr, nd.src) of
         (InstField _ _ _, [p]) => writeSTRef curRef p >> pure True
         _ => pure False
+  clearDirtyBitsST seen dirty
   readSTRef outRef
 
 -- Direct calls are handled while building the graph. Unresolved ones
 -- consume every root just like an instruction without a loan contract.
-fixedUses : BorrowEnv s -> FnBorrowMeta s -> UOpNode -> ST s ()
-fixedUses env meta nd = case nd.instr of
+fixedUses : BorrowEnv s -> FnBorrowMeta s -> STSet UOpId s -> STVec s UOpId -> UOpNode -> ST s ()
+fixedUses env meta vis dirty nd = case nd.instr of
   InstExtCall target => fixed (Just (externalModes target (length nd.src)))
   InstJump target => fixed (map (ByArguments . (.args)) !(lookupST meta.rgnTbl target))
   InstReturn => forEachST nd.src (\u => unlessST !(testBitST meta.destructed u) (consume u))
@@ -369,7 +374,7 @@ fixedUses env meta nd = case nd.instr of
     require : OwnershipMode -> UOpId -> ST s ()
     require Borrow _ = pure ()
     require Owned u = consume u
-    require Unique u = whenJustST !(ownerSlot meta u) (enqueueClear env)
+    require Unique u = whenJustST !(ownerSlot meta vis dirty u) (enqueueClear env)
 
     -- Without a resolved contract no actual may acquire a new loan.
     fixed : Maybe OperandModes -> ST s ()
@@ -609,21 +614,25 @@ preparedCallsWithNotes src noteCfg protected layouts job linked = takeInput job 
     cg <- computeCallGraphST mod
     hasNonTail <- newSTBitSet nFns
     paramTag <- newSTArray {s} totP TagUnseen
-    exclusive <- newVisitWorklist totP
+    exclSeeds <- newSTVec 16
     forwarded <- newSTTable {a = List Nat} totP
     let reserve : Nat -> ST s ()
-        reserve k = do _ <- pushWorklist exclusive k; pure ()
-        linkArgs : Bool -> FnBorrowMeta s -> Nat -> List BlockArg -> List UOpId -> ST s ()
-        linkArgs _ _ _ [] _ = pure ()
-        linkArgs _ _ _ _ [] = pure ()
-        linkArgs self caller gs (a :: as) (u :: us) = do
-          ifST (a.argMode == Unique)
-            (whenJustST !(ownerSlot caller u) reserve)
+        reserve k = ignore (pushSTVec exclSeeds k)
+        linkArgs : Bool -> FnBorrowMeta s -> STSet UOpId s -> STVec s UOpId -> Nat -> List BlockArg -> List UOpId -> ST s ()
+        linkArgs _ _ _ _ _ [] _ = pure ()
+        linkArgs _ _ _ _ _ _ [] = pure ()
+        linkArgs self caller vis dirty gs (a :: as) (u :: us) = do
+          let isUniq = a.argMode == Unique
+          ifST isUniq (pure ())
             (whenJustST !(lookupST caller.rootSlots u) (\k => whenST !(testBitST env.candBorrow k) (addClearDep env gs k)))
-          case a.argTy of
-            TSum sid => unlessST (self && u == a.argId) $ do
-              whenJustST !(ownerSlot caller u) $ \k =>
-                modifyST forwarded gs (\xs => Just (k :: fromMaybe [] xs))
+          let sumInfo = case a.argTy of
+                TSum sid => if self && u == a.argId then Nothing else Just sid
+                _ => Nothing
+          whenST (isUniq || isJust sumInfo) $ do
+            mOwner <- ownerSlot caller vis dirty u
+            whenST isUniq (whenJustST mOwner reserve)
+            whenJustST sumInfo (\sid => do
+              whenJustST mOwner (\k => modifyST forwarded gs (\xs => Just (k :: fromMaybe [] xs)))
               cur <- map (fromMaybe TagMixed) (readSTArrayNat paramTag gs)
               case cur of
                 TagMixed => pure ()
@@ -636,24 +645,26 @@ preparedCallsWithNotes src noteCfg protected layouts job linked = takeInput job 
                         TagUnseen => TagKnown c
                         TagKnown prev => if prev == c then TagKnown c else TagMixed
                         TagMixed => TagMixed
-                    Nothing => TagMixed
-            _ => pure ()
-          linkArgs self caller (S gs) as us
+                    Nothing => TagMixed)
+          linkArgs self caller vis dirty (S gs) as us
     forRangeST 0 nFns (\fi => whenJustST !(readSTVec env.fnMetas fi) (\meta => do
+      vis <- newSTBitSet meta.nodeCap
+      dirty <- newSTVec 8
       unlessST (privateBoundary boundaries meta.fg.fnId) $
         forRangeST 0 meta.pLen (\pi => writeSTArrayNat paramTag (meta.pOff + pi) TagMixed)
       forEachST meta.fg.nodes (\nd => do
-        Just ct <- pure (directCall nd) | Nothing => fixedUses env meta nd
+        Just ct <- pure (directCall nd) | Nothing => fixedUses env meta vis dirty nd
         let (cfi, _, _) = factAt env.fnSlots ct.callee
-        Just callee <- readSTVec env.fnMetas cfi | Nothing => fixedUses env meta nd
+        Just callee <- readSTVec env.fnMetas cfi | Nothing => fixedUses env meta vis dirty nd
         whenST (ct.kind == DirectCall) (setBitST hasNonTail cfi)
         True <- pure (length nd.src == callee.pLen) | False => do
           forRangeST 0 callee.pLen (\pi => writeSTArrayNat paramTag (callee.pOff + pi) TagMixed)
-          fixedUses env meta nd
-        linkArgs (fi == cfi) meta callee.pOff (maybe [] (.args) callee.mRoot) nd.src)))
-    drainVisitOnce exclusive $ \gs => do
+          fixedUses env meta vis dirty nd
+        linkArgs (fi == cfi) meta vis dirty callee.pOff (maybe [] (.args) callee.mRoot) nd.src)))
+    eSeeds <- toListSTVec exclSeeds
+    ignore $ visitOnceCheckedST totP eSeeds (\gs => do
       enqueueClear env gs
-      whenJustST !(lookupST forwarded gs) (\xs => forEachST xs reserve)
+      map (fromMaybe []) (lookupST forwarded gs))
     sccOf <- newSTIdTable nFns (the Nat 0)
     cyclic <- newSTBitSet nFns
     sccIdRef <- newSTRef (the Nat 0)
@@ -719,4 +730,4 @@ preparedCallsWithNotes src noteCfg protected layouts job linked = takeInput job 
     calls <- freezeSTArray rows
     notes <- readOptNotesST env.optNotes
     -- A4 R2 boundary: returns real Borrow-inferred & demoted module; needs A4's public Sweep.Simultaneous constructor.
-    pure (Revised (Resolved ({ fns := fns' } mod) (MkDenseIndex calls), cnt, notes) (evidence tails)))))
+    pure (Revised (Resolved ({ fns := fns' } mod) (MkDenseIndex calls), cnt, notes) (evidence tails))))

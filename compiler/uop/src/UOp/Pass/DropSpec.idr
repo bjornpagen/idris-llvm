@@ -20,6 +20,7 @@ import UOp.Op
 import UOp.Types
 import public UOp.Pass.Layout
 import UOp.Pass.Destination
+import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
@@ -171,16 +172,16 @@ lookupNodesST st = map reverse . foldListST (\ns, u => map (maybe ns (:: ns)) (n
 export
 subtreeST : EditST s -> Bound Regions -> List RegionId -> ST s (VisitedView RegionId s, List RegionNode)
 subtreeST st cap roots = do
-  work <- newVisitWorklist cap
   found <- newSTRef (the (List RegionNode) [])
-  pushAllWorklist work roots
-  inside <- drainToVisited work (\r => do
-    Just rn <- lookupRegionST st.arena r | Nothing => pure ()
+  res <- visitOnceCheckedST cap roots (\r => do
+    Just rn <- lookupRegionST st.arena r | Nothing => pure []
     modifySTRef found (rn ::)
-    kids <- lookupNatMapOr st.children r []
-    pushAllWorklist work kids)
-  regions <- readSTRef found
-  pure (inside, sortBy (\a, b => compare a.rgnId b.rgnId) regions)
+    lookupNatMapOr st.children r [])
+  case res of
+    Left _ => pure (!(emptyVisitedView cap), [])
+    Right inside => do
+      regions <- readSTRef found
+      pure (inside, sortBy (\a, b => compare a.rgnId b.rgnId) regions)
 
 export
 regionNodesST : EditST s -> List RegionNode -> ST s (List UOpNode)
@@ -305,16 +306,14 @@ public export
 visitSlice : EditST s -> RegionId -> List UOpId -> (UOpNode -> ST s ()) -> ST s (VisitedView UOpId s)
 visitSlice st curR roots visit = do
   cap <- readSTRef st.arena.nextNode
-  wl <- newVisitWorklist cap
-  pushAllWorklist wl roots
-  drainToVisited wl (\u => do
+  res <- visitOnceCheckedST cap roots (\u => do
     mn <- lookupNodeST st.arena u
     whenJustST mn visit
     deps <- lookupNatMapOr st.users u []
-    forEachST deps (\v => do
-      mv <- lookupNodeST st.arena v
-      whenJustST mv (\n => whenST (n.home == curR && floatingRecipe n)
-        (ignore (pushWorklist wl v)))))
+    filterListST (\v => map (maybe False (\n => n.home == curR && floatingRecipe n)) (lookupNodeST st.arena v)) deps)
+  case res of
+    Left _ => emptyVisitedView cap
+    Right view => pure view
 
 -- Moving a node can bypass reindexing only when it retains its key
 -- and every operand in the same order.
@@ -541,17 +540,19 @@ computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
       vs <- nodeKey dstSid (Just dstCid)
       forEachST us (\u => forEachST vs (\v =>
         modifyIdTable adj u ((v, dstSid, dstCid) ::))))
-    wl <- newVisitWorklist totalCtors
+    wlSeeds <- newSTVec 16
     forEachST table.sums (\si => whenJustST (sumPosition si.sumId table) (\(Element sl ok) => do
       cur <- readSTArray unsized sl {ok}
       case cur of
         Nothing => pure ()
-        Just RawCell => nodeKey si.sumId Nothing >>= flip forEachST (\u => ignore (pushWorklist wl u))
+        Just RawCell => nodeKey si.sumId Nothing >>= flip forEachST (\u => ignore (pushSTVec wlSeeds u))
         Just (ReusedCell cs) => forEachST !(toListNatMap cs) (\(cid, _) =>
-          nodeKey si.sumId (Just cid) >>= flip forEachST (\u => ignore (pushWorklist wl u)))))
-    drainVisitOnce wl (\u =>
-      forEachST !(readIdTableOr adj u []) (\(v, dstSid, dstCid) =>
-        markCtor dstSid dstCid >> ignore (pushWorklist wl v)))
+          nodeKey si.sumId (Just cid) >>= flip forEachST (\u => ignore (pushSTVec wlSeeds u)))))
+    seeds <- toListSTVec wlSeeds
+    ignore $ visitOnceCheckedST totalCtors seeds (\u => do
+      es <- readIdTableOr adj u []
+      forEachST es (\(_, dstSid, dstCid) => markCtor dstSid dstCid)
+      pure (map fst es))
   foldListST (\acc, si => case sumPosition si.sumId table of
     Nothing => pure acc
     Just (Element sl ok) => do

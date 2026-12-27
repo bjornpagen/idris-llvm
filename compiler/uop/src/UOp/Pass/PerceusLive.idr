@@ -79,9 +79,9 @@ resultAtST defs u = do
 secureLoansST : FnIndexST s -> FnGraph -> ST s ()
 secureLoansST idx fg = whenST (any hasLoan fg.regions) $ do
   uses <- newSTNatMap idx.nodeCap
-  moving <- newVisitWorklist idx.nodeCap
+  ownSeeds <- newSTVec 16
   let own : UOpId -> ST s ()
-      own u = do _ <- pushWorklist moving u; pure ()
+      own u = ignore (pushSTVec ownSeeds u)
   forEachST fg.regions (\r => forEachST r.args (\a => do
     whenST (a.argMode /= Borrow) (own a.argId)))
   forEachST fg.nodes (\n => do
@@ -95,9 +95,9 @@ secureLoansST idx fg = whenST (any hasLoan fg.regions) $ do
     Just r <- lookupST idx.rgnTbl target | Nothing => pure ()
     forEachST (zip n.src r.args) (\(u, a) =>
       whenST (a.argMode == Borrow) (consNatMap uses u a.argId)))
-  drainVisitOnce moving (\u => do
-    children <- lookupNatMapOr uses u []
-    pushAllWorklist moving children)
+  seeds <- toListSTVec ownSeeds
+  Right moving <- visitOnceCheckedST idx.nodeCap seeds (\u => lookupNatMapOr uses u [])
+    | Left _ => pure ()
   forEachST fg.regions (\r => whenST (hasLoan r) $ do
     args <- mapListST (promote moving r.rgnId) r.args
     insertST idx.rgnTbl r.rgnId ({ args := args } r))
@@ -106,10 +106,10 @@ secureLoansST idx fg = whenST (any hasLoan fg.regions) $ do
     hasLoan r = isLabelKind r.kind &&
                 any (\a => a.argMode == Borrow && isManagedTy a.argTy) r.args
 
-    promote : STWorklist UOpId s VisitOnce -> RegionId -> BlockArg -> ST s BlockArg
+    promote : VisitedView UOpId s -> RegionId -> BlockArg -> ST s BlockArg
     promote moving r a = do
       Just VOBorrowed <- lookupST idx.baseOwnKind a.argId | _ => pure a
-      True <- isVisited moving a.argId | False => pure a
+      True <- memberVisited moving a.argId | False => pure a
       insertST idx.baseOwnKind a.argId VOOwned
       let owner = { argMode := Owned } a
       insertST idx.defs a.argId (Argument r owner)
@@ -418,29 +418,41 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
         case cur of Just (h :: t) => if h == nd.home then cur else Just (nd.home :: h :: t); _ => Just [nd.home])))))
   ancOfR <- newSTBitSet idx.rgnCap; fwdSet <- newSTBitSet idx.rgnCap
   loopSet <- newSTBitSet idx.rgnCap
-  loopVec <- newSTVec 8
+  ancDirty <- newSTVec 8; fwdDirty <- newSTVec 16; loopVec <- newSTVec 8
   forEachST candidates (\rn => do
         let r = rn.rgnId
-        clearAllST ancOfR
-        _ <- anyAncestorST idx (\a => setBitST ancOfR a >> pure False) r
-        clearAllST fwdSet; clearAllST loopSet
-        fwdWork <- newVisitWorklist idx.rgnCap
+        _ <- anyAncestorST idx (\a => do
+          False <- testBitST ancOfR a | True => pure False
+          setBitST ancOfR a
+          ignore (pushSTVec ancDirty a)
+          pure False) r
         descAll <- collectSubtreeRegionsST idx.rgnCap idx.scopeChildren r
         let descRgns = filter (/= r) descAll
-        forEachST descRgns (setBitST fwdSet)
-        let classifyTgts : List RegionId -> ST s ()
-            classifyTgts ts = forEachST ts (\t => do
-              inSc <- testBitST scopeSet t; inFwd <- testBitST fwdSet t
-              whenST (inSc && t /= r && not inFwd) $ do
-                mTrn <- lookupST idx.rgnTbl t
-                whenJustST mTrn (\trn => do
-                  isAnc <- testBitST ancOfR t
-                  ifST (trn.kind == RgnLoop && isAnc) (setBitST loopSet t)
-                    (setBitST fwdSet t >> ignore (pushWorklist fwdWork t))))
-        whenJustST !(lookupST rgnOutTgts r) classifyTgts
-        forEachST descRgns (\d => whenJustST !(lookupST rgnOutTgts d) classifyTgts)
-        drainVisitOnce fwdWork (\cur => whenJustST !(lookupST rgnOutTgts cur) classifyTgts)
-        clearSTVec loopVec; forEachBitST loopSet (\lp => do _ <- pushSTVec loopVec lp; pure ())
+        let markFwd : RegionId -> ST s ()
+            markFwd d = do
+              False <- testBitST fwdSet d | True => pure ()
+              setBitST fwdSet d
+              ignore (pushSTVec fwdDirty d)
+        forEachST descRgns markFwd
+        let classifyTgts : List RegionId -> ST s (List RegionId)
+            classifyTgts ts = do
+              nexts <- newSTVec 8
+              forEachST ts (\t => do
+                inSc <- testBitST scopeSet t; inFwd <- testBitST fwdSet t
+                whenST (inSc && t /= r && not inFwd) $ do
+                  mTrn <- lookupST idx.rgnTbl t
+                  whenJustST mTrn (\trn => do
+                    isAnc <- testBitST ancOfR t
+                    ifST (trn.kind == RgnLoop && isAnc)
+                      (whenST (not !(testBitST loopSet t)) (setBitST loopSet t >> ignore (pushSTVec loopVec t)))
+                      (markFwd t >> ignore (pushSTVec nexts t))))
+              toListSTVec nexts
+        initVec <- newSTVec 8
+        whenJustST !(lookupST rgnOutTgts r) (\ts => classifyTgts ts >>= flip forEachST (\t => ignore (pushSTVec initVec t)))
+        forEachST descRgns (\d => whenJustST !(lookupST rgnOutTgts d) (\ts => classifyTgts ts >>= flip forEachST (\t => ignore (pushSTVec initVec t))))
+        initTgts <- toListSTVec initVec
+        ignore $ visitOnceCheckedST idx.rgnCap initTgts (\cur =>
+          maybe (pure []) classifyTgts !(lookupST rgnOutTgts cur))
         backLoops <- toListSTVec loopVec
         descHasCall <- anyInBitSetST rgnHasCall descRgns
         -- Sum IDs belong to the whole module. Index only constructors
@@ -556,7 +568,10 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
                     handoff <- testBitST delivered cid
                     pDesc <- ifST (descHasCall || dCon || rebuild || moves || handoff) (crosses stmtLen) (pure False)
                     whenST (pCon || pCall || pDesc || pSib) (setBitST promSet fid)
-                _ => pure ())))
+                _ => pure ()))
+        clearDirtyBitsST ancOfR ancDirty
+        clearDirtyBitsST fwdSet fwdDirty
+        clearDirtyBitsST loopSet loopVec)
   where
     checkBackLoops : RegionId -> List RegionId -> List RegionId -> ST s Bool
     checkBackLoops vHome uRgns = anyListST $ \lp => do

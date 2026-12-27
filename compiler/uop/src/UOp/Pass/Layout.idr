@@ -95,10 +95,6 @@ cellHeaderBytes : Nat
 cellHeaderBytes = 8
 
 public export
-ctorRcOffset : Nat
-ctorRcOffset = 0
-
-public export
 ctorTagOffset : Nat
 ctorTagOffset = 4
 
@@ -125,25 +121,6 @@ maxCellPointerNiches = 256
 public export
 moduleTypeEnvOf : UIRModule -> TypeEnv
 moduleTypeEnvOf m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums)
-
--- O(1) erased LTE decision (replaces unary Nat recursion)
-
-0 lteBoolSound : (m, n : Nat) -> lte m n = True -> LTE m n
-lteBoolSound Z     _     _  = LTEZero
-lteBoolSound (S _) Z     eq = absurd eq
-lteBoolSound (S m) (S n) eq = LTESucc (lteBoolSound m n eq)
-
-0 lteBoolFalse : (m, n : Nat) -> lte m n = False -> Not (LTE m n)
-lteBoolFalse Z     Z     eq _           = absurd eq
-lteBoolFalse Z     (S _) eq _           = absurd eq
-lteBoolFalse (S _) Z     _  p           = absurd p
-lteBoolFalse (S m) (S n) eq (LTESucc p) = lteBoolFalse m n eq p
-
-public export
-decLTE : (m, n : Nat) -> ErasedDec (LTE m n)
-decLTE m n with (lte m n) proof eq
-  _ | True  = EYes (lteBoolSound m n eq)
-  _ | False = ENo  (lteBoolFalse m n eq)
 
 -- Closed power-of-two alignments & O(1) alignment arithmetic
 
@@ -428,30 +405,6 @@ public export
 atFin : (xs : List a) -> Fin (length xs) -> a
 atFin (x :: _)  FZ     = x
 atFin (_ :: xs) (FS i) = atFin xs i
-
-0 notTrueFalse : {b : Bool} -> not b = True -> b = False
-notTrueFalse {b = False} _ = Refl
-notTrueFalse {b = True}  p = absurd p
-
-0 slotsScalarAtFin : (slots : List FieldSlot) -> SlotsScalarOnly slots ->
-                     (i : Fin (length slots)) -> (atFin slots i).isDmpPtr = False
-slotsScalarAtFin []        SSNil          i      = absurd i
-slotsScalarAtFin (_ :: _)  (SSCons sc _)  FZ     = notTrueFalse sc
-slotsScalarAtFin (_ :: ss) (SSCons _ scs) (FS i) = slotsScalarAtFin ss scs i
-
-public export
-0 slotsPtrFirstOrdered :
-  (slots : List FieldSlot) -> SlotsPtrFirst slots ->
-  (i, j : Fin (length slots)) ->
-  (atFin slots i).isDmpPtr = True ->
-  (atFin slots j).isDmpPtr = False ->
-  LTE (S (finToNat i)) (finToNat j)
-slotsPtrFirstOrdered slots (SPFScalars scs) i _ pi _ =
-  absurd (trans (sym pi) (slotsScalarAtFin slots scs i))
-slotsPtrFirstOrdered (_ :: _)  (SPFPtrCons hp _)   _      FZ     _  sj = absurd (trans (sym hp) sj)
-slotsPtrFirstOrdered (_ :: _)  (SPFPtrCons _  _)   FZ     (FS _) _  _  = LTESucc LTEZero
-slotsPtrFirstOrdered (_ :: ss) (SPFPtrCons _ rest) (FS i) (FS j) pi sj =
-  LTESucc (slotsPtrFirstOrdered ss rest i j pi sj)
 
 public export
 record PackResult where
@@ -848,11 +801,6 @@ isHeapDmpPtrWithReprs rm t =
 
 -- Unified ownership, RC-tracking, drop-kind & cell-size queries (single source of truth)
 
-public export isPerceusTrackedTy : Ty -> Bool
-isPerceusTrackedTy (THolePtr _) = False
-isPerceusTrackedTy TReuseTok    = False
-isPerceusTrackedTy t            = isManagedTy t
-
 public export dropKindForTy : Ty -> DropKind
 dropKindForTy TReuseTok = DropMaybeToken
 dropKindForTy _         = DropFull
@@ -869,9 +817,9 @@ Eq ValOwnKind where
 
 public export
 isTrackedLayoutTy : Ty -> LayoutTable -> Bool
-isTrackedLayoutTy t layouts =
-  if not (isPerceusTrackedTy t) then False
-  else managedTyWith (\sid => map (.needsRC) (findSum sid layouts)) t
+isTrackedLayoutTy (THolePtr _) _       = False
+isTrackedLayoutTy TReuseTok    _       = False
+isTrackedLayoutTy t            layouts = managedTyWith (\sid => map (.needsRC) (findSum sid layouts)) t
 
 export
 requiresCredit : LayoutTable -> Ty -> Bool
@@ -967,9 +915,7 @@ scalarRangeOf : (Nat -> Maybe SumRepr) -> Ty -> Maybe (Width, Integer)
 scalarRangeOf _ TBool    = Just (W8, 2)
 scalarRangeOf _ TChar    = Just (W32, 0x110000)
 scalarRangeOf _ (TFin b) =
-  let w = finBoundWidth b
-      hi = cast b
-  in if hi >= 2 && hi < pow2Width w then Just (w, hi) else Nothing
+  if isValidFinBound b then Just (finBoundWidth b, cast b) else Nothing
 scalarRangeOf rm (TSum sid) = case rm sid of
   Just (SLPureEnum nc) =>
     let w = if enumBits nc == 8 then W8 else W16
@@ -993,16 +939,12 @@ intRangeForTy tbl = scalarRangeOf (\sid => map (.repr) (findSum sid tbl))
 ||| tag `0` is the heap payload (non-null) and atoms occupy `1..atoms`; when
 ||| `payload > 0`, tag `0` is an atom encoded as `nullPtr`.
 public export
-ptrNicheIsNonNull : (payload : Nat) -> Bool
-ptrNicheIsNonNull Z     = True
-ptrNicheIsNonNull (S _) = False
-
-public export
 isNonNullPtrRepr : SumRepr -> Bool
-isNonNullPtrRepr SLSingle         = True
-isNonNullPtrRepr SLTagged         = True
-isNonNullPtrRepr (SLPtrNiche u _) = ptrNicheIsNonNull u
-isNonNullPtrRepr _                = False
+isNonNullPtrRepr SLSingle             = True
+isNonNullPtrRepr SLTagged             = True
+isNonNullPtrRepr (SLPtrNiche Z _)     = True
+isNonNullPtrRepr (SLPtrNiche (S _) _) = False
+isNonNullPtrRepr _                    = False
 
 public export
 record PtrPhysicalFacts where
@@ -1068,8 +1010,8 @@ ptrFactsForTy tbl t = case t of
                      []        => cellHeaderBytes
                      (b :: bs) => max cellHeaderBytes (foldl min b bs)
         in Just (MkPtrPhysicalFacts True wordBytes 0 minB minB False)
-      SLPtrNiche u _ =>
-        Just (MkPtrPhysicalFacts (ptrNicheIsNonNull u) 0 0 0 0 False)
+      sr@(SLPtrNiche _ _) =>
+        Just (MkPtrPhysicalFacts (isNonNullPtrRepr sr) 0 0 0 0 False)
       SLNullPtrOption _ _ _ pty =>
         map (\a => MkPtrPhysicalFacts False a 0 0 0 False) (nullOptInnerAlign tbl pty)
       _ => Nothing
@@ -1193,6 +1135,7 @@ fieldKeyNotPtr rm p (_, t) with (p t)
   _ | True  = \case Refl impossible
   _ | False = \_ => Refl
 
+public export
 0 allBoolApp : AllBool q xs -> AllBool q ys -> AllBool q (xs ++ ys)
 allBoolApp ABNil ys = ys
 allBoolApp (ABCons px rs) ys = ABCons px (allBoolApp rs ys)
@@ -1206,6 +1149,7 @@ lenConsMid (_ :: xs) ys x = cong S (lenConsMid xs ys x)
 lenAppLift []        eq = eq
 lenAppLift (_ :: xs) eq = cong S (lenAppLift xs eq)
 
+public export
 0 predPtrFirstConcat : AllBool (\ft => p (Builtin.snd ft)) ps ->
                        AllBool (\ft => not (p (Builtin.snd ft))) ss ->
                        PredPtrFirst p (ps ++ ss)
@@ -1260,19 +1204,6 @@ sortFieldsWithReprs : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> List (Nat, Ty) -
 sortFieldsWithReprs rm p xs = flattenBuckets (partitionFields rm p xs)
 
 public export
-0 sortFieldsWithReprsPtrFirst : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
-                                PredPtrFirst p (sortFieldsWithReprs rm p xs)
-sortFieldsWithReprsPtrFirst rm p xs with (partitionFields rm p xs)
-  _ | MkFieldBuckets _ _ _ _ _ _ bp b8 b4 b2 b1 =
-    predPtrFirstConcat bp (allBoolApp b8 (allBoolApp b4 (allBoolApp b2 b1)))
-
-public export
-0 sortFieldsWithReprsLength : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
-                              length (sortFieldsWithReprs rm p xs) = length xs
-sortFieldsWithReprsLength rm p xs with (partitionFields rm p xs)
-  _ | MkFieldBuckets _ _ _ _ _ ln _ _ _ _ _ = ln
-
-public export
 packFieldsWith : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> Nat -> Align -> List (Nat, Ty) -> PackResult
 packFieldsWith _  _ cur maxAl [] = MkPackResult cur maxAl []
 packFieldsWith rm p cur maxAl ((li, t) :: rest) =
@@ -1281,13 +1212,6 @@ packFieldsWith rm p cur maxAl ((li, t) :: rest) =
       let slot = MkFieldSlot li (alignUp cur al) bsz al (p t) t (alignUpAligned cur al)
           r    = packFieldsWith rm p (slot.byteOffset + bsz) (maxAlign maxAl al) rest
       in MkPackResult r.endOff r.maxAlign (slot :: r.slots)
-
-public export
-0 packFieldsWithLength : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
-                         (fs : List (Nat, Ty)) -> length (packFieldsWith rm p cur ma fs).slots = length fs
-packFieldsWithLength _  _ _   _  [] = Refl
-packFieldsWithLength rm p cur ma ((_, t) :: rest) with (tySizeAlignWithReprs rm t)
-  _ | MkSizeAlign bsz al = cong S (packFieldsWithLength rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
 
 0 packFieldsWithValid : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
                         (fs : List (Nat, Ty)) ->
@@ -1342,9 +1266,6 @@ classifySumWith z ctorsList =
          (EYes p1, EYes pMax) => SLPtrNiche solePayload atomCtors {hasAtom = p1} {fitsNiche = pMax}
          _ => SLTagged
      else SLTagged
-
-public export classifySum : List (List Ty) -> SumRepr
-classifySum = classifySumWith (const False)
 
 buildCtorPayload : (Nat -> Maybe SumRepr) -> Nat -> List Ty -> CtorLayout
 buildCtorPayload rm cid fs =
@@ -1452,6 +1373,14 @@ record SumGraphEntry (0 tbl : LayoutTable) where
   mutHelperTargets : List (Fin tbl.sumCount)       -- subset of helperEdges reached through TIORef/TIOArray (zero silent False)
   releaseGroup     : Nat                           -- dense SCC id in Managed Helper Graph (helperEdges)
 
+public export
+record LayoutPlanMetrics where
+  constructor MkLayoutPlanMetrics
+  examinedSlots : Nat
+  clearedBits   : Nat
+  coverComps    : Nat
+  helperOutSize : Nat
+
 export
 data LayoutPlan : (0 tbl : LayoutTable) -> Type where
   EmptyPlan : {0 tbl : LayoutTable} -> (0 zero : tbl.sumCount = 0) -> LayoutPlan tbl
@@ -1462,6 +1391,7 @@ data LayoutPlan : (0 tbl : LayoutTable) -> Type where
                  (evalOrder : List (Fin tbl.sumCount)) ->
                  (releaseSccs : List (List (Fin tbl.sumCount))) ->
                  (visitedEdges : Nat) ->
+                 (metrics : LayoutPlanMetrics) ->
                  (0 completeSlots : (i : Fin tbl.sumCount) -> Elem i leafFirst) ->
                  (0 strictInline : (i : Fin tbl.sumCount) ->
                     All (\c => LT (index1 entries c).inlineRank (index1 entries i).inlineRank)
@@ -1567,22 +1497,22 @@ checkStrict rows (i :: is) = do
         Right (Element () rest) => Right (Element () (lt :: rest))
       ENo _   => Left (CyclicByValueSum ((index1 rows i).sumId ::: [(index1 rows c).sumId]))
 
-finElem : {0 lim : Nat} -> (x : Fin lim) -> (xs : List (Fin lim)) -> Maybe (Subset () (\_ => Elem x xs))
-finElem _ [] = Nothing
-finElem x (y :: ys) = case decEq x y of
-  Yes eq => Just (Element () (rewrite eq in Here))
-  No _   => case finElem x ys of
-    Nothing => Nothing
-    Just (Element () el) => Just (Element () (There el))
+data SlotWitness : {0 lim : Nat} -> (0 xs : List (Fin lim)) -> Type where
+  MkSlotWitness : (slot : Fin lim) -> (0 here : Elem slot xs) -> SlotWitness xs
 
-checkCover : {0 n : Nat} -> (xs, ss : List (Fin n)) ->
-             Either (Fin n) (Subset () (\_ => All (\i => Elem i xs) ss))
-checkCover _ [] = Right (Element () [])
-checkCover xs (i :: is) = case finElem i xs of
-  Nothing => Left i
-  Just (Element () el) => case checkCover xs is of
-    Left m => Left m
-    Right (Element () rest) => Right (Element () (el :: rest))
+verifyInv : {0 lim : Nat} -> {0 xs : List (Fin lim)} ->
+            Vector lim (Maybe (SlotWitness xs)) -> (ss : List (Fin lim)) -> Nat ->
+            (Nat, Either (Fin lim) (Subset () (\_ => All (\i => Elem i xs) ss)))
+verifyInv _ [] comps = (comps, Right (Element () []))
+verifyInv inv (i :: is) comps = case index1 inv i of
+  Nothing => (S comps, Left i)
+  Just (MkSlotWitness j prf) => case decEq j i of
+    No _ => (S comps, Left i)
+    Yes eq =>
+      let (tot, restE) = verifyInv inv is (S comps)
+      in (tot, case restE of
+                 Left m => Left m
+                 Right (Element () rest) => Right (Element () (rewrite sym eq in prf :: rest)))
 
 export
 0 finLT : {0 lim : Nat} -> (f : Fin lim) -> LT (finToNat f) lim
@@ -1607,52 +1537,26 @@ partitionEdgeOrder xs kindOf = go xs [] [] []
       HeapNullable  => go rest b (fi :: nl) il
       ByValueInline => go rest b nl (fi :: il)
 
-extractSortedSlots : (lim : Nat) -> STBitSet s -> ST s (List (Fin lim))
-extractSortedSlots lim bs = go lim []
-  where
-    go : Nat -> List (Fin lim) -> ST s (List (Fin lim))
-    go Z acc = pure acc
-    go (S k) acc = do
-      hit <- testBitST bs k
-      go k (if hit then maybe acc (:: acc) (checkIndex lim k) else acc)
+markSlotST : {0 lim : Nat} -> STBitSet s -> STVec s (Fin lim) -> STRef s Nat -> Fin lim -> ST s ()
+markSlotST bs touch examRef t = do
+  modifySTRef examRef S
+  let idx = finToNat t
+  already <- testBitST bs idx
+  unlessST already $ do
+    setBitST bs idx
+    ignore (pushSTVec touch t)
 
-mutual
-  collectTyReachST : (tbl : LayoutTable) ->
-                     STArray s tbl.sumCount (List (Fin tbl.sumCount)) ->
-                     STArray s tbl.sumCount (List (Fin tbl.sumCount)) ->
-                     Bool -> Ty -> STBitSet s -> STBitSet s -> ST s ()
-  collectTyReachST tbl hrArr mrArr inMut (TSum sid) rBS mBS =
-    case sumPosition sid tbl of
-      Nothing => pure ()
-      Just (Element sl ok) => do
-        hrs <- readSTArray hrArr sl {ok}
-        mrs <- readSTArray mrArr sl {ok}
-        forEachST hrs (\t => do
-          setBitST rBS (finToNat t)
-          whenST inMut (setBitST mBS (finToNat t)))
-        forEachST mrs (\t => setBitST mBS (finToNat t))
-  collectTyReachST tbl hrArr mrArr inMut (TProd es) rBS mBS =
-    collectTyListReachST tbl hrArr mrArr inMut es rBS mBS
-  collectTyReachST tbl hrArr mrArr inMut (TVec _ el) rBS mBS =
-    collectTyReachST tbl hrArr mrArr inMut el rBS mBS
-  collectTyReachST tbl hrArr mrArr inMut (TArray _ el) rBS mBS =
-    collectTyReachST tbl hrArr mrArr inMut el rBS mBS
-  collectTyReachST tbl hrArr mrArr inMut (TLArray _ el) rBS mBS =
-    collectTyReachST tbl hrArr mrArr inMut el rBS mBS
-  collectTyReachST tbl hrArr mrArr _ (TIORef el) rBS mBS =
-    collectTyReachST tbl hrArr mrArr True el rBS mBS
-  collectTyReachST tbl hrArr mrArr _ (TIOArray el) rBS mBS =
-    collectTyReachST tbl hrArr mrArr True el rBS mBS
-  collectTyReachST _ _ _ _ _ _ _ = pure ()
-
-  collectTyListReachST : (tbl : LayoutTable) ->
-                         STArray s tbl.sumCount (List (Fin tbl.sumCount)) ->
-                         STArray s tbl.sumCount (List (Fin tbl.sumCount)) ->
-                         Bool -> List Ty -> STBitSet s -> STBitSet s -> ST s ()
-  collectTyListReachST _ _ _ _ [] _ _ = pure ()
-  collectTyListReachST tbl hrArr mrArr inMut (t :: ts) rBS mBS = do
-    collectTyReachST tbl hrArr mrArr inMut t rBS mBS
-    collectTyListReachST tbl hrArr mrArr inMut ts rBS mBS
+drainTouchedST : {0 lim : Nat} -> STBitSet s -> STVec s (Fin lim) -> STRef s Nat -> ST s (List (Fin lim))
+drainTouchedST bs touch clearRef = do
+  xs <- toListSTVec touch
+  forEachST xs (\t => do
+    clearBitST bs (finToNat t)
+    modifySTRef clearRef S)
+  clearSTVec touch
+  pure $ case xs of
+    []  => []
+    [x] => [x]
+    _   => sortBy (\a, b => compare (finToNat a) (finToNat b)) xs
 
 export
 buildLayoutPlan : (tbl : LayoutTable) -> Either LayoutPlanError (LayoutPlan tbl)
@@ -1675,25 +1579,31 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
       ordered <- checkInlineSccs [] inlineSccs
       let leafFirst = reverse ordered
           topDown   = ordered
-          (dupFound, seenCount, rankArr) : (Bool, Nat, Vector tbl.sumCount Nat) = runST (\s => do
+          (dupFound, rankArr, invVec) : (Bool, Vector tbl.sumCount Nat, Vector tbl.sumCount (Maybe (SlotWitness leafFirst))) = runST (\s => do
             a <- newSTArray {s} tbl.sumCount (the Nat 0)
-            seen <- newSTBitSet {s} tbl.sumCount
+            inv <- newSTArray {s} tbl.sumCount (the (Maybe (SlotWitness leafFirst)) Nothing)
             dupRef <- newSTRef False
-            cntRef <- newSTRef (the Nat 0)
-            _ <- foldListST (\r, fi => do
-              let idx = finToNat fi
-              already <- testBitST seen idx
-              ifST already (writeSTRef dupRef True) $ do
-                setBitST seen idx
-                modifySTRef cntRef S
-                writeSTArrayNat a idx r
-              pure (S r)) 0 leafFirst
-            pure (!(readSTRef dupRef), !(readSTRef cntRef), !(freezeSTArray a)))
-      if dupFound || seenCount /= tbl.sumCount
-        then Left (IncompletePlan tbl.sumCount seenCount)
-        else do
+            let indexLeaf : (ys : List (Fin tbl.sumCount)) ->
+                            (0 lift : {x : Fin tbl.sumCount} -> Elem x ys -> Elem x leafFirst) ->
+                            Nat -> ST s ()
+                indexLeaf [] _ _ = pure ()
+                indexLeaf (fi :: rest) lift r = do
+                  existing <- readSTArray inv (finToNat fi) {ok = finLT fi}
+                  case existing of
+                    Just _  => writeSTRef dupRef True
+                    Nothing => do
+                      writeSTArray inv (finToNat fi) {ok = finLT fi} (Just (MkSlotWitness fi (lift Here)))
+                      writeSTArrayNat a (finToNat fi) r
+                  indexLeaf rest (\p => lift (There p)) (S r)
+            indexLeaf leafFirst id 0
+            pure (!(readSTRef dupRef), !(freezeSTArray a), !(freezeSTArray inv)))
+          (coverComps, covRes) = verifyInv invVec (allSlots tbl.sumCount) 0
+      case (dupFound, covRes) of
+        (True, _) => Left (IncompletePlan tbl.sumCount coverComps)
+        (False, Left missing) => Left (IncompletePlan tbl.sumCount (finToNat missing))
+        (False, Right (Element () covOk)) => do
           let evalOrder = partitionEdgeOrder leafFirst (\fi => classifyEdgeKind (index1 tbl.bySlot fi).repr)
-              ((hrVec, mrVec), (heVec, meVec), (relSccsRaw, edgeTotal)) = runST (\s => do
+              ((hrVec, mrVec), (heVec, meVec), (relSccsRaw, edgeTotal, metrics)) = runST (\s => do
                 hrArr <- newSTArray {s} tbl.sumCount (the (List (Fin tbl.sumCount)) [])
                 mrArr <- newSTArray {s} tbl.sumCount (the (List (Fin tbl.sumCount)) [])
                 heArr <- newSTArray {s} tbl.sumCount (the (List (Fin tbl.sumCount)) [])
@@ -1701,45 +1611,69 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
                 rlAdj <- newSTIdTable {s} tbl.sumCount (the (List Nat) [])
                 rBS <- newSTBitSet {s} tbl.sumCount
                 mBS <- newSTBitSet {s} tbl.sumCount
+                rTouch <- newSTVec {s} (min tbl.sumCount 32)
+                mTouch <- newSTVec {s} (min tbl.sumCount 32)
                 eRef <- newSTRef (the Nat 0)
+                examRef <- newSTRef (the Nat 0)
+                clearRef <- newSTRef (the Nat 0)
+                outRef <- newSTRef (the Nat 0)
                 let rcOf = \sid => map (.needsRC) (findSum sid tbl)
+                    collectTy : Bool -> Ty -> ST s ()
+                    collectTyList : Bool -> List Ty -> ST s ()
+                    collectTy inMut (TSum sid) = whenJustST (sumPosition sid tbl) (\(Element sl ok) => do
+                      hrs <- readSTArray hrArr sl {ok}
+                      mrs <- readSTArray mrArr sl {ok}
+                      forEachST hrs (\t => do
+                        markSlotST rBS rTouch examRef t
+                        whenST inMut (markSlotST mBS mTouch examRef t))
+                      forEachST mrs (markSlotST mBS mTouch examRef))
+                    collectTy inMut (TProd es)     = collectTyList inMut es
+                    collectTy inMut (TVec _ el)    = collectTy inMut el
+                    collectTy inMut (TArray _ el)  = collectTy inMut el
+                    collectTy inMut (TLArray _ el) = collectTy inMut el
+                    collectTy _     (TIORef el)    = collectTy True el
+                    collectTy _     (TIOArray el)  = collectTy True el
+                    collectTy _     _              = pure ()
+                    collectTyList _ [] = pure ()
+                    collectTyList inMut (t :: ts) = collectTy inMut t >> collectTyList inMut ts
                 -- Pass 1: helperReach & mutReach in HeapBoxed -> HeapNullable -> ByValueInline leaf-first order.
                 forEachST evalOrder (\fi => do
                   let si = index1 tbl.bySlot fi
-                  clearAllST rBS
-                  clearAllST mBS
                   ifST (not si.needsRC) (pure ()) $
-                    ifST (sumHasHeapCell si.repr) (setBitST rBS (finToNat fi)) $
+                    ifST (sumHasHeapCell si.repr) (markSlotST rBS rTouch examRef fi) $
                       case si.repr of
-                        SLNullPtrOption _ _ _ pty => collectTyReachST tbl hrArr mrArr False pty rBS mBS
-                        _ => collectTyListReachST tbl hrArr mrArr False (inlineFieldTys si.repr) rBS mBS
-                  hrs <- extractSortedSlots tbl.sumCount rBS
-                  mrs <- extractSortedSlots tbl.sumCount mBS
+                        SLNullPtrOption _ _ _ pty => collectTy False pty
+                        _ => collectTyList False (inlineFieldTys si.repr)
+                  hrs <- drainTouchedST rBS rTouch clearRef
+                  mrs <- drainTouchedST mBS mTouch clearRef
                   writeSTArrayNat hrArr (finToNat fi) hrs
                   writeSTArrayNat mrArr (finToNat fi) mrs
-                  modifySTRef eRef (+ length hrs))
+                  modifySTRef eRef (+ length hrs)
+                  modifySTRef outRef (+ (length hrs + length mrs)))
                 -- Pass 2: exact Managed Helper Graph edges (heap-cell sums, managed slots only).
                 forEachST raw (\row => do
                   let si = index1 tbl.bySlot row.rawSlot
-                  clearAllST rBS
-                  clearAllST mBS
                   whenST (sumHasHeapCell si.repr) $
                     forEachST si.ctors (\cl =>
                       forEachST (ctorFields cl) (\sl =>
-                        whenST (managedSlotWith rcOf sl) (collectTyReachST tbl hrArr mrArr False sl.ty rBS mBS)))
-                  hes <- extractSortedSlots tbl.sumCount rBS
-                  mes <- extractSortedSlots tbl.sumCount mBS
+                        whenST (managedSlotWith rcOf sl) (collectTy False sl.ty)))
+                  hes <- drainTouchedST rBS rTouch clearRef
+                  mes <- drainTouchedST mBS mTouch clearRef
                   writeSTArrayNat heArr (finToNat row.rawSlot) hes
                   writeSTArrayNat meArr (finToNat row.rawSlot) mes
                   writeIdTable rlAdj (finToNat row.rawSlot) (map finToNat hes)
-                  modifySTRef eRef (+ (length row.rawBv + length hes)))
+                  modifySTRef eRef (+ (length row.rawBv + length hes))
+                  modifySTRef outRef (+ (length hes + length mes)))
                 sccs <- strongComponentsST rlAdj
                 hrV <- freezeSTArray hrArr
                 mrV <- freezeSTArray mrArr
                 heV <- freezeSTArray heArr
                 meV <- freezeSTArray meArr
                 eTot <- readSTRef eRef
-                pure ((hrV, mrV), (heV, meV), (sccs, eTot)))
+                ex <- readSTRef examRef
+                cl <- readSTRef clearRef
+                os <- readSTRef outRef
+                pure ((hrV, mrV), (heV, meV), (sccs, eTot, MkLayoutPlanMetrics ex cl coverComps os)))
           releaseSccs <- traverse (traverse (resolveSlot tbl)) relSccsRaw
           let entries : Vector tbl.sumCount (SumGraphEntry tbl)
               entries = runST (\s => do
@@ -1753,9 +1687,8 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
                        row.rawBv row.rawBranches (index1 hrVec row.rawSlot) (index1 mrVec row.rawSlot)
                        (index1 heVec row.rawSlot) (index1 meVec row.rawSlot) rel))
                 freezeSTArray a)
-          Element () covOk <- mapFst (const (IncompletePlan tbl.sumCount seenCount)) (checkCover leafFirst (allSlots tbl.sumCount))
           Element () strictOk <- checkStrict entries (allSlots tbl.sumCount)
-          Right (MkLayoutPlan entries leafFirst topDown evalOrder releaseSccs edgeTotal
+          Right (MkLayoutPlan entries leafFirst topDown evalOrder releaseSccs edgeTotal metrics
                    (\i => indexAll (allSlotsCovers tbl.sumCount i) covOk)
                    (\i => indexAll (allSlotsCovers tbl.sumCount i) strictOk))
   where
@@ -1775,7 +1708,7 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
 export
 layoutPlanEntry : LayoutPlan tbl -> Fin tbl.sumCount -> SumGraphEntry tbl
 layoutPlanEntry (EmptyPlan zero) i = absurd (replace {p = Fin} zero i)
-layoutPlanEntry (MkLayoutPlan entries _ _ _ _ _ _ _) i = index1 entries i
+layoutPlanEntry (MkLayoutPlan entries _ _ _ _ _ _ _ _) i = index1 entries i
 
 export
 layoutPlanLookup : (tbl : LayoutTable) -> LayoutPlan tbl -> Nat -> Maybe (SumGraphEntry tbl)
@@ -1786,39 +1719,44 @@ layoutPlanLookup tbl plan sid = do
 export
 layoutPlanLeafFirst : LayoutPlan tbl -> List (Fin tbl.sumCount)
 layoutPlanLeafFirst (EmptyPlan _) = []
-layoutPlanLeafFirst (MkLayoutPlan _ lf _ _ _ _ _ _) = lf
+layoutPlanLeafFirst (MkLayoutPlan _ lf _ _ _ _ _ _ _) = lf
 
 export
 layoutPlanTopDown : LayoutPlan tbl -> List (Fin tbl.sumCount)
 layoutPlanTopDown (EmptyPlan _) = []
-layoutPlanTopDown (MkLayoutPlan _ _ td _ _ _ _ _) = td
+layoutPlanTopDown (MkLayoutPlan _ _ td _ _ _ _ _ _) = td
 
 export
 layoutPlanEvalOrder : LayoutPlan tbl -> List (Fin tbl.sumCount)
 layoutPlanEvalOrder (EmptyPlan _) = []
-layoutPlanEvalOrder (MkLayoutPlan _ _ _ eo _ _ _ _) = eo
+layoutPlanEvalOrder (MkLayoutPlan _ _ _ eo _ _ _ _ _) = eo
 
 export
 layoutPlanReleaseSccs : LayoutPlan tbl -> List (List (Fin tbl.sumCount))
 layoutPlanReleaseSccs (EmptyPlan _) = []
-layoutPlanReleaseSccs (MkLayoutPlan _ _ _ _ rs _ _ _) = rs
+layoutPlanReleaseSccs (MkLayoutPlan _ _ _ _ rs _ _ _ _) = rs
 
 export
 layoutPlanVisitedEdges : LayoutPlan tbl -> Nat
 layoutPlanVisitedEdges (EmptyPlan _) = 0
-layoutPlanVisitedEdges (MkLayoutPlan _ _ _ _ _ ve _ _) = ve
+layoutPlanVisitedEdges (MkLayoutPlan _ _ _ _ _ ve _ _ _) = ve
+
+export
+layoutPlanMetrics : LayoutPlan tbl -> LayoutPlanMetrics
+layoutPlanMetrics (EmptyPlan _) = MkLayoutPlanMetrics 0 0 0 0
+layoutPlanMetrics (MkLayoutPlan _ _ _ _ _ _ ms _ _) = ms
 
 export
 0 layoutPlanComplete : (p : LayoutPlan tbl) -> (i : Fin tbl.sumCount) -> Elem i (layoutPlanLeafFirst p)
 layoutPlanComplete (EmptyPlan zero) i = absurd (replace {p = Fin} zero i)
-layoutPlanComplete (MkLayoutPlan _ _ _ _ _ _ cov _) i = cov i
+layoutPlanComplete (MkLayoutPlan _ _ _ _ _ _ _ cov _) i = cov i
 
 export
 0 layoutPlanStrictDescent : (p : LayoutPlan tbl) -> (i : Fin tbl.sumCount) ->
   All (\c => LT (layoutPlanEntry p c).inlineRank (layoutPlanEntry p i).inlineRank)
       (layoutPlanEntry p i).byValueFields
 layoutPlanStrictDescent (EmptyPlan zero) i = absurd (replace {p = Fin} zero i)
-layoutPlanStrictDescent (MkLayoutPlan _ _ _ _ _ _ _ strict) i = strict i
+layoutPlanStrictDescent (MkLayoutPlan _ _ _ _ _ _ _ _ strict) i = strict i
 
 ||| Bottom-up `SealedSumVec` builder that runs `step` exactly once per distinct
 ||| sum slot in `LayoutPlan` leaf-first order (zero diamond blowup), returning
@@ -1893,10 +1831,6 @@ checkFnClosedTys tbl fg = do
         _                            => Right ()
 
 ||| Admission-boundary closed-type check bound to a sealed sum vector.
-public export
-checkClosedTyIn : SealedSumVec tbl a -> Ty -> Either VerifyError ()
-checkClosedTyIn vec = checkClosedTy (sealedSumTable vec)
-
 public export
 checkFnClosedTysIn : SealedSumVec tbl a -> FnGraph -> Either VerifyError ()
 checkFnClosedTysIn vec = checkFnClosedTys (sealedSumTable vec)
@@ -2158,7 +2092,7 @@ computeLayouts mod tgt =
                  cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP) mod.sums
   in mkLayoutTable tgt sumList
 
-export
+public export
 computeLayoutsWithNotes : OptNotesConfig -> UIRModule -> HwTarget -> (LayoutTable, List OptNote)
 computeLayoutsWithNotes noteCfg mod tgt =
   let tbl = computeLayouts mod tgt in
@@ -2180,10 +2114,3 @@ computeLayoutsWithNotes noteCfg mod tgt =
             _ => Nothing
       in whenJustST out (emitOptNoteST log PassLayout nm (SubjSum si.sumId)))
     readOptNotesST log))
-
-public export
-0 layoutsIgnoreNotes : (cfg : OptNotesConfig) -> (m : UIRModule) -> (tgt : HwTarget) ->
-                       fst (computeLayoutsWithNotes cfg m tgt) = computeLayouts m tgt
-layoutsIgnoreNotes cfg m tgt with (optNotesEnabled cfg)
-  _ | False = Refl
-  _ | True  = Refl

@@ -394,7 +394,7 @@ splitOrderST members arena fnRet regions = do
   pending <- newSTIdTable cap (the Nat 0)
   users <- newSTNatMap cap
   calls <- newSTNatMap cap
-  ready <- newVisitWorklist cap
+  readySeeds <- newSTRef (the (List RegionId) [])
   Right _ <- visitST (\r => do
     Right nodes <- mapCheckedST (orMissing ErrMissingNode (lookupNodeST arena)) (r.term :: r.stmts)
       | Left err => pure (Left err)
@@ -414,18 +414,21 @@ splitOrderST members arena fnRet regions = do
       (True, n :: _) => pure (Left (ErrPhaseViolation PhPostFrames n.op n.nodeId))
       _ => do
         insertNatMap calls r.rgnId (map (.nodeId) cyclicCalls)
-        whenST (null needs) (ignore (pushWorklist ready r.rgnId))
+        whenST (null needs) (modifySTRef readySeeds (r.rgnId ::))
         pure (Right ())) regions | Left err => pure (Left err)
   order <- newSTRef []
-  drainVisitOnce ready (\rid => do
+  seeds <- readSTRef readySeeds
+  Right readyView <- visitOnceCheckedST cap seeds (\rid => do
     modifySTRef order (rid ::)
     parents <- lookupNatMapOr users rid []
+    nexts <- newSTVec 4
     forEachST parents (\p => do
       modifyIdTable pending p pred
       Just Z <- readIdTable pending p | _ => pure ()
-      ignore (pushWorklist ready p)))
+      ignore (pushSTVec nexts p))
+    toListSTVec nexts) | Left bad => pure (Left (ErrMissingRegion bad))
   Right _ <- visitST (\r => map (\seen => if seen then Right () else Left (ErrCyclicRegionTree r.rgnId))
-                                (isVisited ready r.rgnId)) regions | Left err => pure (Left err)
+                                (memberVisited readyView r.rgnId)) regions | Left err => pure (Left err)
   map (map concat) (mapCheckedST (orMissing ErrMissingRegion (lookupNatMap calls)) (reverse !(readSTRef order)))
 
 -- A tail in a value body still returns to this activation. Function
@@ -497,14 +500,16 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
   -- Close the suffix under pure uses. The reverse edges and the initial
   -- frontier are independent until the worklist starts draining.
   users <- newSTNatMap size
-  defs <- newVisitWorklist size
-  pushAllWorklist defs (u :: after.term :: after.stmts)
-  forEachST regions (pushAllWorklist defs . (.params))
+  defSeeds <- newSTVec 32
+  forEachST (u :: after.term :: after.stmts) (\v => ignore (pushSTVec defSeeds v))
+  forEachST regions (\r => forEachST r.params (\v => ignore (pushSTVec defSeeds v)))
   forEachST fg.nodes (\n => do
-    whenST !(testBitST inside n.home) (ignore (pushWorklist defs n.nodeId))
+    whenST !(testBitST inside n.home) (ignore (pushSTVec defSeeds n.nodeId))
     whenST (floatingRecipe n && n.op /= OpConst) $
       unlessST !(testBitST prior n.nodeId) (indexReaders users n))
-  localDefs <- drainToVisited defs (\v => lookupNatMapOr users v [] >>= pushAllWorklist defs)
+  dSeeds <- toListSTVec defSeeds
+  Right localDefs <- visitOnceCheckedST size dSeeds (\v => lookupNatMapOr users v [])
+    | Left bad => broken (ErrMissingNode bad)
   Right inputs <- bindCapturesST scc tag next layouts source credit reads arena call prior localDefs spines fg.nodes
     | Left err => pure (Left err)
   let BoundCaptures recordAt dest names params aliases prelude body = inputs
@@ -534,18 +539,23 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
 
   -- Remove only owned regions. An outer join reached by a jump remains
   -- in the caller, even though it also appears in the continuation.
-  removed <- newVisitWorklist cap
-  let removeOwned : UOpId -> ST s ()
-      removeOwned v = do
+  remSeeds <- newSTVec 16
+  let addOwned : UOpId -> ST s ()
+      addOwned v = do
         Just nd <- lookupNodeST arena v | Nothing => pure ()
-        pushAllWorklist removed (childRegionsOfNode nd)
-  forEachST (after.term :: after.stmts) removeOwned
-  forEachST rn.decls (ignore . pushWorklist removed . snd)
-  removedView <- drainToVisited removed (\rid => do
+        forEachST (childRegionsOfNode nd) (\cr => ignore (pushSTVec remSeeds cr))
+  forEachST (after.term :: after.stmts) addOwned
+  forEachST rn.decls (\(_, cr) => ignore (pushSTVec remSeeds cr))
+  rSeeds <- toListSTVec remSeeds
+  Right removedView <- visitOnceCheckedST cap rSeeds (\rid => do
+    nexts <- newSTVec 8
     whenJustST !(lookupRegionST arena rid) (\r => do
-      forEachST r.decls (ignore . pushWorklist removed . snd)
-      forEachST (r.term :: r.stmts) removeOwned)
-    deleteRegionST arena rid)
+      forEachST r.decls (\(_, cr) => ignore (pushSTVec nexts cr))
+      forEachST (r.term :: r.stmts) (\v =>
+        whenJustST !(lookupNodeST arena v) (\nd =>
+          forEachST (childRegionsOfNode nd) (\cr => ignore (pushSTVec nexts cr)))))
+    deleteRegionST arena rid
+    toListSTVec nexts) | Left bad => broken (ErrMissingRegion bad)
   (stores, saved) <- saveCapturesST arena rn.rgnId recordAt callee call.src
   putRegionST arena ({ decls := [], stmts := before.stmts ++ stores, term := fst (terminalGrant saved) } rn)
   forEachST fg.nodes (\n => do

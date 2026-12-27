@@ -7,6 +7,7 @@ module UOp.Proof.Layout
 import Data.Fin
 import Data.Nat
 import UOp.Pass.Layout
+import UOp.Proofs.Pass.Layout
 import UOp.Types
 
 %default total

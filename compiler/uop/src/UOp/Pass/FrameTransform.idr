@@ -38,10 +38,6 @@ public export
 frameSize : LayoutTable -> Ty -> Nat
 frameSize layouts t = (frameSizeAlign layouts t).byteSize
 
-public export
-frameSlotAlignment : LayoutTable -> Ty -> Align
-frameSlotAlignment layouts t = (frameSizeAlign layouts t).align
-
 -- Via names the backing sources in this activation's original namespace.
 -- Held is the exact residual multiplicity, not a count of storage slots.
 public export
@@ -486,26 +482,30 @@ roleST arena cap reads ledger site u = do
   let Right k = remainingCredit ledger site u | Left e => pure (Left e)
   ifST (k > 0) (pure (Right (Held k))) $
     ifST (readableAtSplit reads u) (pure (Right Pinned)) $ do
-      pending <- newVisitWorklist cap
       roots <- newSTRef []
       err <- newSTRef (the (Maybe OwnershipError) Nothing)
       let unbacked : UOpId -> OwnershipError
           unbacked v = ErrUnverifiedCredit v CFMissingSuspensionSource
-          parents : UOpId -> ST s ()
+          parents : UOpId -> ST s (Either OwnershipError (List UOpId))
           parents v = do
             def <- lookupNodeST arena v
-            case maybe [] loanParents def of
-              [] => writeSTRef err (Just (unbacked v))
-              ps => pushAllWorklist pending ps
-      parents u
-      drainVisitOnce pending (\v => do
-        Nothing <- readSTRef err | Just _ => pure ()
-        let Right amount = remainingCredit ledger site v | Left e => writeSTRef err (Just e)
-        ifST (amount > 0) (modifySTRef roots (v ::)) $
-          unlessST (readableAtSplit reads v) (parents v))
-      Nothing <- readSTRef err | Just e => pure (Left e)
-      x :: xs <- readSTRef roots | [] => pure (Left (unbacked u))
-      pure (Right (Via x xs))
+            pure $ case maybe [] loanParents def of
+              [] => Left (unbacked v)
+              ps => Right ps
+      Right ps0 <- parents u | Left e => pure (Left e)
+      res <- visitOnceCheckedST cap ps0 (\v => do
+        Nothing <- readSTRef err | Just _ => pure []
+        let Right amount = remainingCredit ledger site v | Left e => writeSTRef err (Just e) >> pure []
+        ifST (amount > 0) (modifySTRef roots (v ::) >> pure []) $
+          ifST (readableAtSplit reads v) (pure []) $ do
+            Right ps <- parents v | Left e => writeSTRef err (Just e) >> pure []
+            pure ps)
+      case res of
+        Left bad => pure (Left (unbacked bad))
+        Right _ => do
+          Nothing <- readSTRef err | Just e => pure (Left e)
+          x :: xs <- readSTRef roots | [] => pure (Left (unbacked u))
+          pure (Right (Via x xs))
 
 rebindLoansST : STMap UOpId s UOpId -> FrameLayout table 0 ->
                 ST s (Either VerifyError (List (UOpId, (UOpId, List UOpId))))

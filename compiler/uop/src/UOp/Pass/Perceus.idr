@@ -614,8 +614,9 @@ findBestConInArmST env layouts cell stmts = do
 -- entry to each inactive sibling. No token exists for an empty plan.
 pairCrossRegionST : FnMutEnv s -> LayoutTable ->
                     STSet RegionId s -> STVec s RegionId ->
-                    STVec s (RegionId, List RegionId) -> RegionId -> ST s ()
-pairCrossRegionST env layouts active work parents rgnId = do
+                    STSet RegionId s -> STVec s RegionId ->
+                    STVec s RegionId -> STVec s (RegionId, List RegionId) -> RegionId -> ST s ()
+pairCrossRegionST env layouts active activeDirty seen seenDirty work parents rgnId = do
   Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure ()
   rootSw <- switchArmTargetsST env rgnId
   let hasRoot = not (isNil rootSw) || length rn.decls == 1
@@ -623,21 +624,17 @@ pairCrossRegionST env layouts active work parents rgnId = do
     visitDrops env layouts rn.stmts $ \dropIdx,cell => do
       rootArms <- crossNextRegionsST env layouts cell.bytes (Just (S dropIdx)) rgnId
       unlessST (isNil rootArms) $ do
-        clearAllST active; clearSTVec work; clearSTVec parents
-        seen <- newSTBitSet env.rgnCap
+        clearSTVec work; clearSTVec parents
         hits <- newSTRef {a = List (Candidate cell)} []
         descend rgnId rootArms
         whileFuelST (S env.rgnCount) $ do
           Just cr <- popSTVec work | Nothing => pure False
-          dup <- testBitST seen cr
-          ifST dup (pure True) $ do
-            setBitST seen cr
-            Just arm <- lookupST env.rgnTbl cr | Nothing => pure True
-            hit <- findBestConInArmST env layouts cell arm.stmts
-            case hit of
-              Just con => setBitST active cr >> modifySTRef hits (con ::)
-              Nothing => descend cr !(crossNextRegionsST env layouts cell.bytes Nothing cr)
-            pure True
+          Just arm <- lookupST env.rgnTbl cr | Nothing => pure True
+          hit <- findBestConInArmST env layouts cell arm.stmts
+          case hit of
+            Just con => markActive cr >> modifySTRef hits (con ::)
+            Nothing => descend cr !(crossNextRegionsST env layouts cell.bytes Nothing cr)
+          pure True
         leftover <- lenSTVec work
         chosen <- ifST (leftover == 0) (readSTRef hits) (pure [])
         ifST (isNil chosen)
@@ -650,25 +647,36 @@ pairCrossRegionST env layouts active work parents rgnId = do
           forDownST !(lenSTVec parents) $ \i => do
             Just (parent,arms) <- readSTVec parents i | Nothing => pure ()
             whenST !(anyInBitSetST active arms) $ do
-              setBitST active parent
+              markActive parent
               forEachST arms $ \cr => do
                 False <- testBitST active cr | True => pure ()
                 Just arm <- lookupST env.rgnTbl cr | Nothing => pure ()
                 dropTok <- appendDropST env cr cell.release.nodeId DropMaybeToken
                 insertST env.rgnTbl cr (insertBindings arm (dropTok :: arm.stmts))
+        clearDirtyBitsST active activeDirty
+        clearDirtyBitsST seen seenDirty
   where
+    markActive : RegionId -> ST s ()
+    markActive r = do
+      False <- testBitST active r | True => pure ()
+      setBitST active r
+      ignore (pushSTVec activeDirty r)
+
     descend : RegionId -> List RegionId -> ST s ()
     descend _ [] = pure ()
     descend r arms = do
       _ <- pushSTVec parents (r,arms)
-      forEachST (reverse arms) (\cr => do _ <- pushSTVec work cr; pure ())
+      forEachST (reverse arms) (discoverST seen seenDirty work)
 
 runReusePairingOnEnvST : FnMutEnv s -> LayoutTable -> List RegionId -> ST s ()
 runReusePairingOnEnvST env layouts rgnIds = do
   forEachST rgnIds (pairSameRegionST env layouts)
   active <- newSTBitSet env.rgnCap
+  activeDirty <- newSTVec 16
+  seen <- newSTBitSet env.rgnCap
+  seenDirty <- newSTVec 16
   workVec <- newSTVec 16; orderVec <- newSTVec 16
-  forEachST rgnIds (pairCrossRegionST env layouts active workVec orderVec)
+  forEachST rgnIds (pairCrossRegionST env layouts active activeDirty seen seenDirty workVec orderVec)
 
 materializeFnST : FnGraph -> STMap UOpId s Definition -> STMap RegionId s RegionNode -> STVec s UOpNode -> ST s FnGraph
 materializeFnST fg nTbl rTbl newVec = do
@@ -746,7 +754,7 @@ record Pressure (0 s : Type) where
   -- is several forwarding calls upstream of the actual projection.
   domainLimit : Nat
   scope       : STNatMap s (Domain,Nat)
-  jobs        : STWorklist Nat s Requeue
+  jobs        : STWorklist Nat s
   budget      : STRef s Nat
   overflow    : STRef s Bool
 
@@ -930,7 +938,8 @@ record Supply (0 s : Type) where
   upstream : STNatMap s (List Ingress)
   downstream : STNatMap s (List Nat)
   lost : STNatMap s Obstacle
-  promised, recycled, retains : STWorklist Nat s VisitOnce
+  promised, retains : STVec s Nat
+  recycled : STBitSet s
   loans : STBitSet s
   uses : STRef s (List (FnId,UOpId,Offers))
   selected : STNatMap s (List (Nat,FieldKey,List FieldKey))
@@ -1193,8 +1202,7 @@ indexSupply calls names links f = do
       retainedLoan u = do
         Just (_, source) <- lookupNatMap origin u | Nothing => pure ()
         True <- testBitST links.loans source | False => pure ()
-        _ <- pushWorklist links.retains source
-        pure ()
+        ignore (pushSTVec links.retains source)
       -- A transferred extra credit can persist inside a different
       -- object even after the local count returns to one.
       siteOf : RegionId -> UOpId -> ST s Exposure
@@ -1343,7 +1351,7 @@ indexSupply calls names links f = do
       whenST (r.kind == RgnFnBody && not (fn.internal)) $
         modifySTRef links.boundaries ((t,k) ::)
       whenST (a.argMode == Borrow) (setBitST links.loans k)
-      whenJustST (rootPromise a) (\_ => ignore (pushWorklist links.promised k))
+      whenJustST (rootPromise a) (\_ => ignore (pushSTVec links.promised k))
       -- External entries can rely only on their declared contract.
       let supplied = case r.kind of
             RgnFnBody => a.argMode == Unique || fn.internal
@@ -1391,11 +1399,9 @@ indexSupply calls names links f = do
   -- Linked jumps into a join must be in the declaring scope. The
   -- parent reaches its exit first. Never inherit the jumping arm's
   -- choice in the join. Loop and value bodies have fresh histories.
-  work <- newVisitWorklist height
-  _ <- pushWorklist work f.root
-  drainVisitOnce work $ \rid => do
-    Just r <- lookupNatMap blocks rid | Nothing => pure ()
-    pushAllWorklist work !(lookupNatMapOr children rid [])
+  Right _ <- visitOnceCheckedST height [f.root] (\rid => do
+    Just r <- lookupNatMap blocks rid | Nothing => pure []
+    kids <- lookupNatMapOr children rid []
     path <- maybe (pure []) (\p => lookupNatMapOr histories p []) (previous r)
     insertNatMap histories rid (rid :: path)
     pos <- newSTRef 0
@@ -1424,8 +1430,7 @@ indexSupply calls names links f = do
           let demand = maybe EveryCtor AtCtor tag
               mark = \k => do
                 modifyNatMap links.resetTags k (\old => Just (maybe demand (cover demand) old))
-                _ <- pushWorklist links.recycled k
-                pure ()
+                setBitST links.recycled k
           case !(lookupNatMap origin u) of
             Just (home,k) => do
               mark k
@@ -1456,6 +1461,7 @@ indexSupply calls names links f = do
         _ => unlessST (isNil (aliases n)) $ do
           Just (_,k) <- lookupNatMap origin n.nodeId | _ => pure ()
           forEachST (aliases n) (offer True n.home k)
+    pure kids) | Left _ => writeSTRef links.sealedInputs False
 
   groups <- readSTRef links.uses
   writeSTRef links.uses !(foldIdMap (\acc, v, g => case g of
@@ -1480,15 +1486,16 @@ compete direct ks (path,k) = case overlap path direct of
 -- A borrower may retain a reference inside a different result. Trace
 -- that possibility through intervening forwarding loans. Count each
 -- group of actual uses once, even with many loans of the same object.
-closeLoans : Supply s -> ST s ()
-closeLoans links = do
-  drainVisitOnce links.retains $ \k => do
+closeLoans : Nat -> Supply s -> ST s ()
+closeLoans size links = do
+  retSeeds <- toListSTVec links.retains
+  Right retainsView <- visitOnceCheckedST size retSeeds (\k => do
     sources <- lookupNatMapOr links.upstream k []
-    forEachST sources $ \source => do
+    nexts <- newSTVec 4
+    forEachST sources (\source => do
       let a = case source of SameValue i => i; BorrowedParent i => i
-      True <- testBitST links.loans a | False => pure ()
-      _ <- pushWorklist links.retains a
-      pure ()
+      whenST !(testBitST links.loans a) (ignore (pushSTVec nexts a)))
+    toListSTVec nexts) | Left bad => insertNatMap links.lost bad AtBoundary
   groups <- readSTRef links.uses
   forEachST groups $ \(name,v,Group direct directPath priorUses later cut) => do
     -- Compare actual switch sites only after seeing every sibling.
@@ -1505,27 +1512,24 @@ closeLoans links = do
         lose loan k = insertNatMap links.lost k (AtValue name v (Retained loan))
         prior : Nat -> ST s ()
         prior loan = forEachST direct (lose loan) >> whenJustST cut (lose loan . snd)
-    Just (Retains loan _) <- retaining direct
+    Just (Retains loan _) <- retaining retainsView direct
       | Nothing => do
-          Just (Retains loan _) <- retaining early
-            | Nothing => whenJustST !(retaining late) (\x => forEachST direct (lose x.slot))
+          Just (Retains loan _) <- retaining retainsView early
+            | Nothing => whenJustST !(retaining retainsView late) (\x => forEachST direct (lose x.slot))
           prior loan
     prior loan
     forEachST early (lose loan)
     forEachST late (lose loan)
   where
-    retaining : (xs : List Nat) -> ST s (Maybe (Retainer xs))
-    retaining xs = seek xs (\x => x)
+    retaining : VisitedView Nat s -> (xs : List Nat) -> ST s (Maybe (Retainer xs))
+    retaining view xs = seek xs (\x => x)
       where
         seek : (ys : List Nat) -> (0 embed : {k : Nat} -> Elem k ys -> Elem k xs) ->
                ST s (Maybe (Retainer xs))
         seek [] _ = pure Nothing
         seek (x :: rest) embed = do
-          True <- isVisited links.retains x | False => seek rest (\p => embed (There p))
+          True <- memberVisited view x | False => seek rest (\p => embed (There p))
           pure (Just (Retains x (embed Here)))
-
-spread : STWorklist Nat s VisitOnce -> STNatMap s (List Nat) -> ST s ()
-spread jobs edges = drainVisitOnce jobs (\u => lookupNatMapOr edges u [] >>= pushAllWorklist jobs)
 
 -- Slots follow indexSlots. No node is kept alive by a diagnostic.
 slotLabel : FnFacts (Maybe Endpoint) -> List FnGraph -> Nat -> String
@@ -1592,9 +1596,9 @@ checkUniquenessPromises m _ =
     up <- newSTNatMap {s} size
     down <- newSTNatMap size
     lost <- newSTNatMap size
-    starts <- newVisitWorklist size
-    ends <- newVisitWorklist size
-    retains <- newVisitWorklist size
+    starts <- newSTVec 16
+    ends <- newSTBitSet size
+    retains <- newSTVec 16
     loans <- newSTBitSet size
     uses <- newSTRef []
     selected <- newSTNatMap size
@@ -1615,14 +1619,15 @@ checkUniquenessPromises m _ =
       case identify fact c of
         KnownField _ => pure ()
         MissingField => insertNatMap lost dst why
-    closeLoans links
-    spread starts down
+    closeLoans size links
+    startSeeds <- toListSTVec starts
+    Right startsView <- visitOnceCheckedST size startSeeds (\u => lookupNatMapOr down u [])
+      | Left bad => pure (Left (refusal names m.fns bad bad AtBoundary))
     -- Start exactly at reached resets. Traverse their predecessors
     -- with the observed discriminator, widening at conflicting uses.
     required <- pure (Needed size !(newSTNatMap size) !(newSTWorklist size) !(newSTRef (maxDomainHeight * size)) !(newSTRef False))
-    endsView <- sealVisited ends
-    forEachVisited endsView $ \k => do
-      True <- isVisited starts k | False => pure ()
+    forEachBitST ends $ \k => do
+      True <- memberVisited startsView k | False => pure ()
       request required !(lookupNatMapOr tags k EveryCtor) k k
     inventory <- readSTRef projects
     closed <- readSTRef sealed

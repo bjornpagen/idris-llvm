@@ -3,17 +3,12 @@
 module UOp.Emit.LLVM.Release
 
 import Array
-import Control.WellFounded
 import Data.DPair
 import Data.Fin
 import Data.List
-import Data.List.Quantifiers
 import Data.Maybe
-import Data.Nat
 import Linear.ST
 import UOp.Arena
-import UOp.ExtSym
-import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Types
@@ -100,17 +95,6 @@ export
 slotOfSum : (tbl : LayoutTable) -> Nat -> Maybe (Fin tbl.sumCount)
 slotOfSum tbl sid = sumSlot sid tbl >>= checkIndex tbl.sumCount
 
-mutual
-  leafCountWith : {tbl : LayoutTable} -> Vector tbl.sumCount Nat -> Ty -> Nat
-  leafCountWith vec (TSum sid) = maybe 1 (index1 vec) (slotOfSum tbl sid)
-  leafCountWith vec (TProd ts) = leafSumWith vec ts
-  leafCountWith _ TBuilder     = 4
-  leafCountWith _ _            = 1
-
-  leafSumWith : {tbl : LayoutTable} -> Vector tbl.sumCount Nat -> List Ty -> Nat
-  leafSumWith _ [] = 0
-  leafSumWith vec (t :: ts) = leafCountWith vec t + leafSumWith vec ts
-
 ||| Build sealed O(1) `SumOrder` directly from A6's proved `LayoutPlan tbl`
 ||| in a single `layoutPlanEvalOrder` pass (zero reachability or SCC rebuild).
 export
@@ -185,16 +169,22 @@ export releaseTargetSlotsOf, mutTargetSlotsOf : {tbl : LayoutTable} -> SumOrder 
 releaseTargetSlotsOf = collectTargetSlots False
 mutTargetSlotsOf     = collectTargetSlots True
 
-||| Deduplicated release-boundary target sum IDs for `ty` (O(1) slot lookup).
-export
-releaseTargetsOf : {tbl : LayoutTable} -> SumOrder tbl -> Ty -> List Nat
-releaseTargetsOf order ty =
-  either (const []) (map (\fi => (index1 tbl.bySlot fi).sumId)) (releaseTargetSlotsOf order ty)
+mutual
+  leafCountCheckedWith : {tbl : LayoutTable} -> Vector tbl.sumCount Nat -> Ty -> Either VerifyError Nat
+  leafCountCheckedWith vec (TSum sid) =
+    maybe (Left (ErrOpenType (TSum sid))) (Right . index1 vec) (slotOfSum tbl sid)
+  leafCountCheckedWith vec (TProd ts) = leafSumCheckedWith vec ts
+  leafCountCheckedWith _ TBuilder     = Right 4
+  leafCountCheckedWith _ _            = Right 1
 
-||| O(1) flattened scalar/pointer leaf count for `musttail` / `sret` legality.
+  leafSumCheckedWith : {tbl : LayoutTable} -> Vector tbl.sumCount Nat -> List Ty -> Either VerifyError Nat
+  leafSumCheckedWith _ [] = Right 0
+  leafSumCheckedWith vec (t :: ts) = [| (+) (leafCountCheckedWith vec t) (leafSumCheckedWith vec ts) |]
+
+||| Fail-closed flattened scalar/pointer leaf count (rejects missing `TSum` IDs).
 export
-resultLeafCountOf : {tbl : LayoutTable} -> SumOrder tbl -> Ty -> Nat
-resultLeafCountOf (MkSumOrder _ (cnts, _)) = leafCountWith cnts
+resultLeafCountChecked : {tbl : LayoutTable} -> SumOrder tbl -> Ty -> Either VerifyError Nat
+resultLeafCountChecked (MkSumOrder _ (cnts, _)) = leafCountCheckedWith cnts
 
 ||| Dense descent rank: `HeapBoxed => 0`, `HeapNullable => 1`, `ByValueInline => S (S inlineRank)`.
 export
@@ -210,32 +200,3 @@ rankOfSum : {tbl : LayoutTable} -> SumOrder tbl -> Nat -> Maybe (SumLayoutInfo, 
 rankOfSum order sid = do
   entry <- layoutPlanLookup tbl order.plan sid
   pure (index1 tbl.bySlot entry.slot, slotRank order entry.slot)
-
-||| Erased strict-descent witness on every by-value field edge, consuming A6's
-||| `layoutPlanStrictDescent` directly when `edgeKind` is `ByValueInline`.
-export
-0 inlineRankStrict : {tbl : LayoutTable} -> (order : SumOrder tbl) -> (i : Fin tbl.sumCount) ->
-                     (0 bvOnly : (layoutPlanEntry order.plan i).edgeKind = ByValueInline) ->
-                     All (\c => LT (slotRank order c) (slotRank order i))
-                         (layoutPlanEntry order.plan i).byValueFields
-inlineRankStrict so i bvOnly =
-  mapAll liftEdge (layoutPlanStrictDescent so.plan i)
-  where
-    0 mapAll : {0 p, q : a -> Type} -> ((x : a) -> p x -> q x) -> All p xs -> All q xs
-    mapAll _ []        = []
-    mapAll f (x :: xs) = f _ x :: mapAll f xs
-    0 notHeap : HeapBoxed = ByValueInline -> Void
-    notHeap Refl impossible
-    0 notNull : HeapNullable = ByValueInline -> Void
-    notNull Refl impossible
-    0 liftEdge : (c : Fin tbl.sumCount) ->
-                 LT (layoutPlanEntry so.plan c).inlineRank (layoutPlanEntry so.plan i).inlineRank ->
-                 LT (slotRank so c) (slotRank so i)
-    liftEdge c prf with ((layoutPlanEntry so.plan c).edgeKind)
-      _ | ck with ((layoutPlanEntry so.plan i).edgeKind) proof eqI
-        _ | ByValueInline = case ck of
-          HeapBoxed     => LTESucc LTEZero
-          HeapNullable  => LTESucc (LTESucc LTEZero)
-          ByValueInline => LTESucc (LTESucc prf)
-        _ | HeapBoxed     = absurd (notHeap (trans (sym eqI) bvOnly))
-        _ | HeapNullable  = absurd (notNull (trans (sym eqI) bvOnly))

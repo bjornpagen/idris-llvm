@@ -2,9 +2,11 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Flat O(1) mutable compiler data structures in rank-2 `Linear.ST`:
 ||| `STMap` (growable dense map), `STSet`, `STIdTable` (fixed `[0, cap)` array),
-||| `STWorklist` (mode-indexed dedup worklist), and `STUnionFind` (path-halving DSU).
+||| `STWorklist` (requeue worklist), and closed zero-escape one-shot traversals.
 module UOp.Pass.STTables
 
+import Concurrent.Parallel
+import Data.Fin
 import Data.List
 import Data.List.Quantifiers
 import Data.Maybe
@@ -18,19 +20,31 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
+-- O(1) erased LTE decision (shared by STTables, Layout, Drop, RcFast)
+
+public export
+0 lteBoolSound : (m, n : Nat) -> lte m n = True -> LTE m n
+lteBoolSound Z     _     _  = LTEZero
+lteBoolSound (S _) Z     eq = absurd eq
+lteBoolSound (S m) (S n) eq = LTESucc (lteBoolSound m n eq)
+
+0 lteBoolFalse : (m, n : Nat) -> lte m n = False -> Not (LTE m n)
+lteBoolFalse Z     Z     eq _           = absurd eq
+lteBoolFalse Z     (S _) eq _           = absurd eq
+lteBoolFalse (S _) Z     _  p           = absurd p
+lteBoolFalse (S m) (S n) eq (LTESucc p) = lteBoolFalse m n eq p
+
+public export
+decLTE : (m, n : Nat) -> ErasedDec (LTE m n)
+decLTE m n with (lte m n) proof eq
+  _ | True  = EYes (lteBoolSound m n eq)
+  _ | False = ENo  (lteBoolFalse m n eq)
+
 -- An ordinal always names a position in one specific source inventory.
 public export
 data SuffixAt : List a -> Nat -> List a -> Type where
   Start : SuffixAt fs 0 fs
   Next : SuffixAt fs i (f :: xs) -> SuffixAt fs (S i) xs
-
-export
-0 uniqueSuffix : {0 xs, ys : List a} -> SuffixAt fs i xs -> SuffixAt fs i ys -> xs = ys
-uniqueSuffix Start Start = Refl
-uniqueSuffix (Next l) (Next r) = tails (uniqueSuffix l r)
-  where
-    tails : {0 xs, ys : List a} -> x :: xs = y :: ys -> xs = ys
-    tails Refl = Refl
 
 -- A left fold over actions builds a growing closure around the entire
 -- prefix. Run each step before recursing, carrying only the actual value.
@@ -69,34 +83,6 @@ renameOnto f (u :: us) acc count = do
 export
 remapSrcM : Monad m => (UOpId -> m UOpId) -> (xs : List UOpId) -> m (Remap xs)
 remapSrcM f xs = renameOnto f xs [] (plusZeroRightNeutral (length xs))
-
--- If each successful lookup supplies the original value, simultaneous
--- substitution preserves the entire operand vector, including repeats.
--- This is the actual partial traversal used for cloning and projection.
-0 mapBack : (f : UOpId -> a) -> (ys, acc : List UOpId) ->
-            map f (reverseOnto ys acc) = reverseOnto (map f ys) (map f acc)
-mapBack f ys [] = Refl
-mapBack f ys (x :: xs) = mapBack f (x :: ys) xs
-
-export
-0 projectionReads : (resolveId : UOpId -> Maybe UOpId) -> (oldValue, newValue : UOpId -> a) ->
-                    (pays : (u, v : UOpId) -> resolveId u = Just v -> newValue v = oldValue u) ->
-                    (n : UOpNode) -> (moved : Remap n.src) ->
-                    remapSrcM resolveId n.src = Just moved ->
-                    map newValue (withNodeSrc n moved).src = map oldValue n.src
-projectionReads resolveId oldValue newValue pays n moved ok =
-  consume n.src [] (plusZeroRightNeutral (length n.src)) moved ok
-  where
-    0 consume : (us, acc : List UOpId) ->
-                (count : length us + length acc = length n.src) -> (r : Remap n.src) ->
-                renameOnto resolveId us acc count = Just r ->
-                map newValue (withNodeSrc n r).src = reverseOnto (map oldValue us) (map newValue acc)
-    consume [] acc count _ Refl = mapBack newValue [] acc
-    consume (u :: us) acc count r done with (resolveId u) proof found
-      consume (u :: us) acc count r Refl | Nothing impossible
-      _ | Just v =
-        rewrite sym (pays u v found) in
-        consume us (v :: acc) (trans (sym (plusSuccRightSucc (length us) (length acc))) count) r done
 
 -- Every pass that adds a declaration takes its id from the one supply it keeps.
 export
@@ -153,9 +139,6 @@ export clearNatMap : STMap k s a -> ST s ();                       clearNatMap =
 
 export toListNatMap : STNatMap s a -> ST s (List (Nat, a))
 toListNatMap (Slots t) = toListST t
-
-export foldNatMap : (acc -> Nat -> a -> acc) -> acc -> STNatMap s a -> ST s acc
-foldNatMap f z (Slots t) = foldST f z t
 
 export foldIdMap : (acc -> Id space -> a -> acc) -> acc -> STMap (Id space) s a -> ST s acc
 foldIdMap f z (Slots t) = foldST (\acc, i => f acc (idAt i)) z t
@@ -375,11 +358,6 @@ decodeRank : Nat -> Maybe (Id space)
 decodeRank Z = Nothing
 decodeRank (S index) = Just (idAt index)
 
-export
-0 rankStep : (x : a) -> (rev : List a) -> (n : Nat) -> n = length rev ->
-             (decodeRank (S n) = Just (idAt (length rev)), reverse (x :: rev) = reverse rev ++ [x])
-rankStep x rev _ exact = (cong (Just . idAt) exact, sym (revAppend [x] rev))
-
 -- An old number is never a substitute for a missing edge in the new graph.
 export
 relocate : STIdTable (Id space) s Nat -> Id space -> ST s (Maybe (Id space))
@@ -403,16 +381,6 @@ slotKey : SlotSpace k -> Nat -> k
 slotKey NatSpace n = n
 slotKey IdSpaceK n = idAt n
 
-export
-0 slotOrdInjective : (sp : SlotSpace k) -> {a, b : k} -> slotOrd sp a = slotOrd sp b -> a = b
-slotOrdInjective NatSpace eq = eq
-slotOrdInjective IdSpaceK eq = ordinalInjective eq
-
-export
-0 slotKeyOrd : (sp : SlotSpace k) -> (x : k) -> slotKey sp (slotOrd sp x) = x
-slotKeyOrd NatSpace _ = Refl
-slotKeyOrd IdSpaceK _ = ordinalInjective Refl
-
 public export
 interface DenseExtent end k | end where
   denseSpace : SlotSpace k
@@ -429,143 +397,185 @@ DenseExtent (Bound space) (Id space) where
   denseCap b = b.size
 
 public export
-data EnqueueResult = Enqueued | AlreadySeen | InvalidSlot | SealedQueue
+data EnqueueResult = Enqueued | AlreadySeen | InvalidSlot
 
 public export
 Eq EnqueueResult where
   Enqueued    == Enqueued    = True
   AlreadySeen == AlreadySeen = True
   InvalidSlot == InvalidSlot = True
-  SealedQueue == SealedQueue = True
   _           == _           = False
 
-||| `Requeue` clears membership on pop (fixpoints); `VisitOnce` charges each
-||| first insertion against `unseen` and seals permanently on `sealVisited` /
-||| `drainVisitOnce` / `drainToVisited` (no mutable bitset projection escapes).
-public export
-data WorkMode = Requeue | VisitOnce
-
-data WorkState : WorkMode -> (0 s : Type) -> Type where
-  OnceState    : (unseen : STRef s Nat) -> (closed : STRef s Bool) -> WorkState VisitOnce s
-  RequeueState : WorkState Requeue s
-
+||| Requeueing deduplicating worklist (for monotone fixpoints like `Perceus.drainDomainST`).
+||| One-shot traversals NEVER expose a mutable queue; use `visitOnceCheckedST`,
+||| `visitOnceInST`, or `visitTwoOnceCheckedST` instead.
 export
-data STWorklist : Type -> (0 s : Type) -> (0 m : WorkMode) -> Type where
+data STWorklist : Type -> (0 s : Type) -> Type where
   MkSTWorklist : (space : SlotSpace k) -> (cap : Nat) ->
-                 (stack : STVec s k) -> (bits : STBitSet s) ->
-                 WorkState m s -> STWorklist k s m
+                 (stack : STVec s k) -> (bits : STBitSet s) -> STWorklist k s
 
-export newSTWorklist : DenseExtent e k => e -> ST s (STWorklist k s Requeue)
+export newSTWorklist : DenseExtent e k => e -> ST s (STWorklist k s)
 newSTWorklist {e} {k} bound = do
   let cap = denseCap {end = e} {k} bound
   stk <- newSTVec (min cap 64)
   bs <- newSTBitSet cap
-  pure (MkSTWorklist (denseSpace {end = e} {k}) cap stk bs RequeueState)
+  pure (MkSTWorklist (denseSpace {end = e} {k}) cap stk bs)
 
-export newVisitWorklist : DenseExtent e k => e -> ST s (STWorklist k s VisitOnce)
-newVisitWorklist {e} {k} bound = do
-  let cap = denseCap {end = e} {k} bound
-  stk <- newSTVec (min cap 64)
-  bs <- newSTBitSet cap
-  unseen <- newSTRef cap
-  closed <- newSTRef False
-  pure (MkSTWorklist (denseSpace {end = e} {k}) cap stk bs (OnceState unseen closed))
+export worklistPending : STWorklist k s -> ST s Nat
+worklistPending (MkSTWorklist _ _ stk _) = lenSTVec stk
 
-export worklistCap : STWorklist k s m -> Nat
-worklistCap (MkSTWorklist _ cap _ _ _) = cap
-
-export worklistOrdinal : STWorklist k s m -> k -> Nat
-worklistOrdinal (MkSTWorklist sp _ _ _ _) = slotOrd sp
-
-export worklistPending : STWorklist k s m -> ST s Nat
-worklistPending (MkSTWorklist _ _ stk _ _) = lenSTVec stk
-
-export worklistUnseen : STWorklist k s VisitOnce -> ST s Nat
-worklistUnseen (MkSTWorklist _ _ _ _ (OnceState unseen _)) = readSTRef unseen
-
-export worklistSealed : STWorklist k s VisitOnce -> ST s Bool
-worklistSealed (MkSTWorklist _ _ _ _ (OnceState _ closed)) = readSTRef closed
-
-export pushWorklist : STWorklist k s m -> k -> ST s EnqueueResult
-pushWorklist (MkSTWorklist sp cap stk bs st) x =
+export pushWorklist : STWorklist k s -> k -> ST s EnqueueResult
+pushWorklist (MkSTWorklist sp cap stk bs) x =
   let ord = slotOrd sp x
-  in case st of
-       OnceState unseen closed => do
-         False <- readSTRef closed | True => pure SealedQueue
-         ifST (ord >= cap) (pure InvalidSlot) $ do
-           seen <- testBitST bs ord
-           ifST seen (pure AlreadySeen) $ do
-             S rem <- readSTRef unseen | Z => pure InvalidSlot
-             writeSTRef unseen rem
-             setBitST bs ord
-             ignore (pushSTVec stk x)
-             pure Enqueued
-       RequeueState =>
-         ifST (ord >= cap) (pure InvalidSlot) $ do
-           seen <- testBitST bs ord
-           ifST seen (pure AlreadySeen) $ do
-             setBitST bs ord
-             ignore (pushSTVec stk x)
-             pure Enqueued
+  in ifST (ord >= cap) (pure InvalidSlot) $ do
+       seen <- testBitST bs ord
+       ifST seen (pure AlreadySeen) $ do
+         setBitST bs ord
+         ignore (pushSTVec stk x)
+         pure Enqueued
 
-export enqueueIn : (wl : STWorklist k s VisitOnce) -> (x : k) ->
-                   (0 inBounds : LT (worklistOrdinal wl x) (worklistCap wl)) -> ST s EnqueueResult
-enqueueIn wl x _ = pushWorklist wl x
-
-export pushAllChecked : STWorklist k s m -> List k -> ST s (Maybe (k, EnqueueResult))
-pushAllChecked _ [] = pure Nothing
-pushAllChecked wl (x :: xs) = case !(pushWorklist wl x) of
-  InvalidSlot => pure (Just (x, InvalidSlot))
-  SealedQueue => pure (Just (x, SealedQueue))
-  _           => pushAllChecked wl xs
-
-export pushAllWorklist : STWorklist k s m -> List k -> ST s ()
-pushAllWorklist wl xs = forEachST xs (\x => ignore (pushWorklist wl x))
-
-export popWorklist : STWorklist k s Requeue -> ST s (Maybe k)
-popWorklist (MkSTWorklist sp _ stk bs RequeueState) = do
+export popWorklist : STWorklist k s -> ST s (Maybe k)
+popWorklist (MkSTWorklist sp _ stk bs) = do
   mx <- popSTVec stk
   whenJustST mx (\x => clearBitST bs (slotOrd sp x))
   pure mx
 
-export popVisitOnce : STWorklist k s VisitOnce -> ST s (Maybe k)
-popVisitOnce (MkSTWorklist _ _ stk _ (OnceState _ closed)) = do
-  True <- readSTRef closed | False => popSTVec stk
-  pure Nothing
+||| Proven in-bounds slot handle for zero-check `visitOnceInST`.
+public export
+data InExtent : (end : e) -> DenseExtent e k => Type where
+  InSlot : {0 end : e} -> {auto de : DenseExtent e k} -> (slot : k) ->
+           (0 ok : LT (slotOrd (denseSpace {end = e} {k}) slot) (denseCap {end = e} {k} end)) ->
+           InExtent end
 
-export isVisited : STWorklist k s VisitOnce -> k -> ST s Bool
-isVisited (MkSTWorklist sp cap _ bs _) x =
-  let ord = slotOrd sp x
-  in ifST (ord < cap) (testBitST bs ord) (pure False)
+public export
+inSlotVal : {0 end : e} -> {auto de : DenseExtent e k} -> InExtent end -> k
+inSlotVal (InSlot s _) = s
 
-||| Drains every reachable item in a direct tail-recursive loop bounded by `cap`
-||| and seals the queue on exit so no post-drain mutation is possible.
-export drainVisitOnce : STWorklist k s VisitOnce -> (k -> ST s ()) -> ST s ()
-drainVisitOnce (MkSTWorklist _ cap stk _ (OnceState _ closed)) f = go cap
-  where
-    go : Nat -> ST s ()
-    go Z = writeSTRef closed True
-    go (S rem) = do
-      False <- readSTRef closed | True => pure ()
-      Just x <- popSTVec stk | Nothing => writeSTRef closed True
-      f x
-      go rem
+0 finBoundLT : {0 n : Nat} -> (f : Fin n) -> LT (finToNat f) n
+finBoundLT FZ     = LTESucc LTEZero
+finBoundLT (FS x) = LTESucc (finBoundLT x)
 
-||| Zero-copy sealed read-only view of a `VisitOnce` visited set.
-||| Private constructor and queue sealing prevent any post-seal mutation.
+export
+inFin : {0 n : Nat} -> Fin n -> InExtent n
+inFin f = InSlot (finToNat f) (finBoundLT f)
+
+export
+checkInExtent : DenseExtent e k => (bound : e) -> k -> Maybe (InExtent bound)
+checkInExtent {e} {k} bound x =
+  case decLTE (S (slotOrd (denseSpace {end = e} {k}) x)) (denseCap {end = e} {k} bound) of
+    EYes ok => Just (InSlot x ok)
+    ENo _   => Nothing
+
+||| Zero-copy sealed read-only view of a completed one-shot traversal.
+||| Private constructor prevents any external mutation.
 export
 data VisitedView : Type -> (0 s : Type) -> Type where
   MkVisitedView : (space : SlotSpace k) -> (cap : Nat) -> (bits : STBitSet s) -> VisitedView k s
 
 export
-sealVisited : STWorklist k s VisitOnce -> ST s (VisitedView k s)
-sealVisited (MkSTWorklist sp cap _ bs (OnceState _ closed)) = do
-  writeSTRef closed True
-  pure (MkVisitedView sp cap bs)
+emptyVisitedView : DenseExtent e k => e -> ST s (VisitedView k s)
+emptyVisitedView {e} {k} bound = do
+  let cap = denseCap {end = e} {k} bound
+  bs <- newSTBitSet cap
+  pure (MkVisitedView (denseSpace {end = e} {k}) cap bs)
 
+offerListChecked : SlotSpace k -> Nat -> STVec s k -> STBitSet s -> List k -> ST s (Maybe k)
+offerListChecked _ _ _ _ [] = pure Nothing
+offerListChecked sp cap stk bs (x :: xs) =
+  let ord = slotOrd sp x
+  in ifST (ord >= cap) (pure (Just x)) $ do
+       seen <- testBitST bs ord
+       unlessST seen $ do
+         setBitST bs ord
+         ignore (pushSTVec stk x)
+       offerListChecked sp cap stk bs xs
+
+||| Closed zero-escape one-shot traversal. Callbacks NEVER receive any queue,
+||| pop, or seal handle; invalid slots abort immediately with `Left bad`.
 export
-drainToVisited : STWorklist k s VisitOnce -> (k -> ST s ()) -> ST s (VisitedView k s)
-drainToVisited wl f = drainVisitOnce wl f >> sealVisited wl
+visitOnceCheckedST : DenseExtent e k => e -> List k -> (k -> ST s (List k)) -> ST s (Either k (VisitedView k s))
+visitOnceCheckedST {e} {k} bound roots step = do
+  let sp  = denseSpace {end = e} {k}
+      cap = denseCap {end = e} {k} bound
+  stk <- newSTVec (min cap 64)
+  bs  <- newSTBitSet cap
+  Nothing <- offerListChecked sp cap stk bs roots | Just bad => pure (Left bad)
+  go sp cap stk bs cap
+  where
+    go : SlotSpace k -> Nat -> STVec s k -> STBitSet s -> Nat -> ST s (Either k (VisitedView k s))
+    go sp cap stk bs Z = pure (Right (MkVisitedView sp cap bs))
+    go sp cap stk bs (S rem) = do
+      Just x <- popSTVec stk | Nothing => pure (Right (MkVisitedView sp cap bs))
+      ns <- step x
+      Nothing <- offerListChecked sp cap stk bs ns | Just bad => pure (Left bad)
+      go sp cap stk bs rem
+
+||| Closed zero-escape one-shot traversal over proven in-bounds slots (no runtime bounds checks).
+export
+visitOnceInST : DenseExtent e k => (bound : e) -> List (InExtent bound) ->
+                (InExtent bound -> ST s (List (InExtent bound))) -> ST s (VisitedView k s)
+visitOnceInST {e} {k} bound roots step = do
+  let sp  = denseSpace {end = e} {k}
+      cap = denseCap {end = e} {k} bound
+  stk <- newSTVec (min cap 64)
+  bs  <- newSTBitSet cap
+  let offer : List (InExtent bound) -> ST s ()
+      offer [] = pure ()
+      offer (h :: hs) = do
+        let ord = slotOrd sp (inSlotVal h)
+        seen <- testBitST bs ord
+        unlessST seen $ do
+          setBitST bs ord
+          ignore (pushSTVec stk h)
+        offer hs
+  offer roots
+  let go : Nat -> ST s (VisitedView k s)
+      go Z = pure (MkVisitedView sp cap bs)
+      go (S rem) = do
+        Just h <- popSTVec stk | Nothing => pure (MkVisitedView sp cap bs)
+        ns <- step h
+        offer ns
+        go rem
+  go cap
+
+||| Closed zero-escape joint two-frontier one-shot traversal (for A5 `Dce.idr`).
+||| Both frontiers share one private tail-recursive loop; callbacks never hold a queue handle.
+export
+visitTwoOnceCheckedST : (DenseExtent e1 k1, DenseExtent e2 k2) =>
+                        e1 -> e2 -> List k1 -> List k2 ->
+                        (k1 -> ST s (List k1, List k2)) ->
+                        (k2 -> ST s (List k1, List k2)) ->
+                        ST s (Either (Either k1 k2) (VisitedView k1 s, VisitedView k2 s))
+visitTwoOnceCheckedST {e1} {k1} {e2} {k2} b1 b2 roots1 roots2 step1 step2 = do
+  let sp1  = denseSpace {end = e1} {k = k1}
+      cap1 = denseCap {end = e1} {k = k1} b1
+      sp2  = denseSpace {end = e2} {k = k2}
+      cap2 = denseCap {end = e2} {k = k2} b2
+  stk1 <- newSTVec (min cap1 64)
+  bs1  <- newSTBitSet cap1
+  stk2 <- newSTVec (min cap2 64)
+  bs2  <- newSTBitSet cap2
+  Nothing <- offerListChecked sp1 cap1 stk1 bs1 roots1 | Just bad1 => pure (Left (Left bad1))
+  Nothing <- offerListChecked sp2 cap2 stk2 bs2 roots2 | Just bad2 => pure (Left (Right bad2))
+  go sp1 cap1 stk1 bs1 sp2 cap2 stk2 bs2 (cap1 + cap2)
+  where
+    go : SlotSpace k1 -> Nat -> STVec s k1 -> STBitSet s ->
+         SlotSpace k2 -> Nat -> STVec s k2 -> STBitSet s ->
+         Nat -> ST s (Either (Either k1 k2) (VisitedView k1 s, VisitedView k2 s))
+    go sp1 cap1 _ bs1 sp2 cap2 _ bs2 Z =
+      pure (Right (MkVisitedView sp1 cap1 bs1, MkVisitedView sp2 cap2 bs2))
+    go sp1 cap1 stk1 bs1 sp2 cap2 stk2 bs2 (S rem) = do
+      stepRes <- case !(popSTVec stk2) of
+        Just y  => Just <$> step2 y
+        Nothing => case !(popSTVec stk1) of
+          Just x  => Just <$> step1 x
+          Nothing => pure Nothing
+      case stepRes of
+        Nothing => pure (Right (MkVisitedView sp1 cap1 bs1, MkVisitedView sp2 cap2 bs2))
+        Just (ns1, ns2) => do
+          Nothing <- offerListChecked sp1 cap1 stk1 bs1 ns1 | Just bad1 => pure (Left (Left bad1))
+          Nothing <- offerListChecked sp2 cap2 stk2 bs2 ns2 | Just bad2 => pure (Left (Right bad2))
+          go sp1 cap1 stk1 bs1 sp2 cap2 stk2 bs2 rem
 
 export
 memberVisited : VisitedView k s -> k -> ST s Bool
@@ -574,60 +584,13 @@ memberVisited (MkVisitedView sp cap bs) x =
   in ifST (ord < cap) (testBitST bs ord) (pure False)
 
 export
-forEachVisited : VisitedView k s -> (k -> ST s ()) -> ST s ()
-forEachVisited (MkVisitedView sp _ bs) f = forEachBitST bs (f . slotKey sp)
-
-export
 foldVisited : (acc -> k -> ST s acc) -> acc -> VisitedView k s -> ST s acc
 foldVisited step z (MkVisitedView sp _ bs) = do
   accRef <- newSTRef z
   forEachBitST bs (\i => do a <- readSTRef accRef; writeSTRef accRef !(step a (slotKey sp i)))
   readSTRef accRef
 
--- 4. STUnionFind: flat negative-size + path-halving DSU (zero-alloc find)
-
-||| Roots store `-(classSize)` (< 0); non-roots store parent index (>= 0).
-export
-data STUnionFind : (0 s : Type) -> Type where
-  MkSTUnionFind : (cap : Nat) -> (parent : STArray s cap Int) ->
-                  (cur : STRef s Nat) -> STUnionFind s
-
-readParent : STUnionFind s -> Nat -> ST s Int
-readParent (MkSTUnionFind _ arr _) i = do mv <- readSTArrayNat arr i; pure (fromMaybe (-1) mv)
-
-export newSTUnionFind : (cap : Nat) -> ST s (STUnionFind s)
-newSTUnionFind cap = do
-  arr <- newSTArray cap (the Int (-1)); cur <- newSTRef (the Nat 0)
-  pure (MkSTUnionFind cap arr cur)
-
-export findUF : STUnionFind s -> Nat -> ST s Nat
-findUF uf@(MkSTUnionFind cap arr curRef) x =
-  ifST (x < cap)
-    (do writeSTRef curRef x
-        whileFuelST cap (do
-          c <- readSTRef curRef; p <- readParent uf c
-          ifST (p < 0) (pure False)
-            (do let pn : Nat = cast p
-                gp <- readParent uf pn
-                ifST (gp < 0) (do writeSTRef curRef pn; pure False)
-                  (do writeSTArrayNat arr c gp; writeSTRef curRef (cast gp); pure True)))
-        readSTRef curRef)
-    (pure x)
-
-export unionUF : STUnionFind s -> Nat -> Nat -> ST s Bool
-unionUF uf@(MkSTUnionFind cap arr _) x y =
-  ifST (x < cap && y < cap)
-    (do rx <- findUF uf x; ry <- findUF uf y
-        ifST (rx == ry) (pure False)
-          (do sx <- readParent uf rx; sy <- readParent uf ry
-              let merged = sx + sy
-              ifST (sx <= sy)
-                (do writeSTArrayNat arr rx merged; writeSTArrayNat arr ry (cast rx))
-                (do writeSTArrayNat arr ry merged; writeSTArrayNat arr rx (cast ry))
-              pure True))
-    (pure False)
-
-||| Iterative Tarjan over dense vertex IDs. Components are returned sink first.
+-- 4. Iterative Tarjan SCC over dense vertex IDs
 export
 strongComponentsST : STIdTable Nat s (List Nat) -> ST s (List (List Nat))
 strongComponentsST adjTbl = do
