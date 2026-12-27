@@ -498,7 +498,7 @@ overlaidParts UnitOf = []
 overlaidParts (DPairOf _ _ _ r) = [r]
 
 export
-mapAppHeadM : Applicative f => (RawImp' nm -> f (RawImp' nm)) -> RawImp' nm -> f (RawImp' nm)
+mapAppHeadM : (RawImp' nm -> Core (RawImp' nm)) -> RawImp' nm -> Core (RawImp' nm)
 mapAppHeadM h (IApp fc fn arg) = (\fn' => IApp fc fn' arg) <$> mapAppHeadM h fn
 mapAppHeadM h (IAutoApp fc fn arg) = (\fn' => IAutoApp fc fn' arg) <$> mapAppHeadM h fn
 mapAppHeadM h (INamedApp fc fn n arg) = (\fn' => INamedApp fc fn' n arg) <$> mapAppHeadM h fn
@@ -506,14 +506,14 @@ mapAppHeadM h (IWithApp fc fn arg) = (\fn' => IWithApp fc fn' arg) <$> mapAppHea
 mapAppHeadM h tm = h tm
 
 mutual
-  mapClausesLHSM : Applicative f => (RawImp' nm -> f (RawImp' nm)) ->
-                   List (ImpClause' nm) -> f (List (ImpClause' nm))
+  mapClausesLHSM : (RawImp' nm -> Core (RawImp' nm)) ->
+                   List (ImpClause' nm) -> Core (List (ImpClause' nm))
   mapClausesLHSM _ [] = pure []
   mapClausesLHSM h (c :: cs) = (::) <$> mapClauseLHSM h c <*> mapClausesLHSM h cs
 
   export
-  mapClauseLHSM : Applicative f => (RawImp' nm -> f (RawImp' nm)) ->
-                  ImpClause' nm -> f (ImpClause' nm)
+  mapClauseLHSM : (RawImp' nm -> Core (RawImp' nm)) ->
+                  ImpClause' nm -> Core (ImpClause' nm)
   mapClauseLHSM h (PatClause fc lhs rhs) = (\lhs' => PatClause fc lhs' rhs) <$> h lhs
   mapClauseLHSM h (WithClause fc lhs rig wval prf flags cs)
       = (\lhs', cs' => WithClause fc lhs' rig wval prf flags cs')
