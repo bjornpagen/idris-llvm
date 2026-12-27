@@ -13,6 +13,7 @@ import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.InlineGraph
+import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
@@ -161,7 +162,7 @@ memoizePureCafs : (0 src : SourceGraph hw imports) -> (done : Simplified hw cfg 
                   Change src Nothing PhPostArrays PhPostArrays done.simplified (\(m : Memoized hw cfg input) => m.memoized)
 memoizePureCafs {hw} src done =
   let mod = done.simplified
-      candidate = \fg => fg.fnId /= mod.entry && fg.retTy /= TUnit && maybe False null fg.rootArgs
+      candidate = \fg => not (exposedRoot mod.roots fg) && fg.retTy /= TUnit && maybe False null fg.rootArgs
   in if not (anyList candidate mod.fns) then Revised (Cached mod 0) unchanged
      else runST (\s => do
        let end       = mod.nextFn
@@ -222,7 +223,7 @@ memoizePureCafs {hw} src done =
              False <- testBitST inCycle fg.fnId | True => pure False
              False <- testBitST escaped fg.fnId | True => pure False
              table <- testBitST tableRoots fg.fnId
-             pure (fg.fnId /= mod.entry && fg.retTy /= TUnit && freshNullary fg &&
+             pure (not (exposedRoot mod.roots fg) && fg.retTy /= TUnit && freshNullary fg &&
                    not (unique fg.retTy) && cafBodyOk table fg && pureReturn sumTbl sumBound table fg.retTy)
        eligible <- filterListST syntacticCafOk mod.fns
        False <- pure (isNil eligible) | True => pure (Revised (Cached mod 0) unchanged)

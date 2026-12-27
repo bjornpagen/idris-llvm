@@ -3,6 +3,7 @@
 module UOp.Emit.Stack
 
 import Data.List
+import Data.List1
 import Data.Maybe
 import Data.Nat
 import Linear.ST
@@ -432,26 +433,18 @@ callsST g fns tailCC f = do
       InstStore => whenJustST (head' (reverse nd.src)) release
       _ => pure ())
 
--- The stack graph and the Wasm boundary use the same decoded operation ids
--- and resolved roots. A prefix is never an entry in the export table.
 export
 invokeName : Nat -> String
 invokeName i = "__idris_invoke_" ++ show i
 
-export
-libraryEntries : UIRModule -> List Bits8 -> Either CompileError (List (WireOp,FnId), List WireDef)
-libraryEntries m contract = do
-  (ops, defs) <- mapFst WasmContract (decodeRelease contract)
-  roots <- for ops $ \op => do
-    let fn = libraryRoot op.id
-    Just root <- pure (if op.id == 0 then Just m.entry else (.fnId) <$> find ((== fn) . (.fnName)) m.fns)
-      | Nothing => Left (WasmRefused fn RefMissingLibraryRoot)
-    pure (op,root)
-  pure (roots,defs)
+-- The decoder proves the operation ids are consecutive from zero. Their
+-- positions select the same function ids for stack edges and wire adapters.
+public export
+data EntryPlan = ProgramRoot FnId | WireRoots (List Bits8) (List (WireOp, FnId)) (List WireDef)
 
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             ShardPlan (emissionModule image.result) (emissionLayouts image.result) ->
-            Either CompileError StackPlan
+            Either CompileError (StackPlan, EntryPlan)
 planStack src opts image plan = runST (\s => do
   let tp = opts.target
       checked = opts.checkedRuntime
@@ -467,19 +460,23 @@ planStack src opts image plan = runST (\s => do
     let incoming = incomingArea (Just lays) tp (if tail then CCTail else CCC) f.retTy f.params
     insertST rows f.fnId [Calls f.fnName incoming []])
   let groups = concatMap (.releases) (codeUnits plan)
-  Right root <- (case (src.product, codeUnits plan) of
+      ids = List1.forget m.roots
+  Right (root, boundary) <- (case (src.product, codeUnits plan) of
     (ProgramImage, _ :: _) => do
-      Just f <- lookupST fns m.entry | Nothing => pure (Left (lost (ErrMissingFunction m.entry)))
-      body <- addRow rows next [Calls bodyName 0 [(f.fnId, RetainFrame)]]
-      pure (Right (Just (body, f.retTy)))
+      [entry] <- pure ids | _ => pure (Left WrongImage)
+      Just f <- lookupST fns entry | Nothing => pure (Left (lost (ErrMissingFunction entry)))
+      body <- addRow rows next [Calls bodyName 0 [(entry, RetainFrame)]]
+      pure (Right (Just (body, f.retTy), ProgramRoot entry))
     (LibraryImage contract, [_]) => do
       False <- pure checked | True => pure (Left CheckedWasm)
-      Right (ops,_) <- pure (libraryEntries m contract) | Left e => pure (Left e)
+      Right (ops, defs) <- pure (decodeRelease contract) | Left e => pure (Left (WasmContract e))
+      True <- pure (length ops == length ids) | False => pure (Left (WasmContract ErrInvalidOperationTable))
+      let bound = zip ops ids
       edges <- mapReverseST (\(op,fn) => do
         adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
-        pure (adapter, RetainFrame)) ops
+        pure (adapter, RetainFrame)) bound
       _ <- addRow rows next [Calls "run" 0 edges]
-      pure (Right Nothing)
+      pure (Right (Nothing, WireRoots contract bound defs))
     _ => pure (Left WrongUnits))
     | Left e => pure (Left e)
   finalizer <- ifST checked
@@ -491,17 +488,18 @@ planStack src opts image plan = runST (\s => do
   forEachST m.fns (callsST g fns tailCC)
   Nothing <- readSTRef g.failed | Just e => pure (Left e)
   end <- readSTRef next
-  sealStackST opts src.intent.providers roots end fns tailCC rows)
+  map (map (, boundary)) (sealStackST opts src.intent.providers roots end fns tailCC rows))
 
 -- Every destination consumes a checked stack computed on this very split.
 export
 record Distribution (0 opts : LlvmEmitOptions) (0 image : Image src kind opts) where
   constructor Split
   jobs : ShardPlan (emissionModule image.result) (emissionLayouts image.result)
-  stack : StackPlan
+  checked : (StackPlan, EntryPlan)
   0 exact : partitionModule (emissionModule image.result) (emissionLayouts image.result)
               src.intent.units = Right jobs
-  0 safe : planStack src opts image jobs = Right stack
+  0 kept : (emissionModule image.result).roots = src.input.mod.roots
+  0 safe : planStack src opts image jobs = Right checked
 
 export
 distribute : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
@@ -511,7 +509,7 @@ distribute src opts image with (partitionModule (emissionModule image.result) (e
   _ | Left err = Left err
   _ | Right jobs with (planStack src opts image jobs) proof safe
     _ | Left err = Left err
-    _ | Right stack = Right (Split jobs stack cut safe)
+    _ | Right checked = Right (Split jobs checked cut (emissionRoots image.result) safe)
 
 export
 partitionPlan : Distribution opts image ->
@@ -520,7 +518,11 @@ partitionPlan = (.jobs)
 
 export
 stackPlan : Distribution opts image -> StackPlan
-stackPlan = (.stack)
+stackPlan = fst . (.checked)
+
+export
+entryPlan : Distribution opts image -> EntryPlan
+entryPlan = snd . (.checked)
 
 -- One edge contributes its own retained bytes in addition to the depth
 -- reached below it. A replacement contributes no bytes across the call.

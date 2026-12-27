@@ -183,7 +183,7 @@ std::expected<Envelope, PlanError> envelope(Cursor& h, uint64_t length) {
   const auto target = h.byte();
   header.product = productFor(static_cast<Profile>(h.byte()));
   if (!header.product || header.product->target != target || h.byte() != header.product->language ||
-      h.byte() != 0 || h.n() != 18) return bad("wrong GPU profile, language or wire");
+      h.byte() != 0 || h.n() != 19) return bad("wrong GPU profile, language or wire");
   header.features = h.q();
   if ((header.features & header.product->features) != header.features || h.q() != 1)
     return bad("unsupported GPU features or credits");

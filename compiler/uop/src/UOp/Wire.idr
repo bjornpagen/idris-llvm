@@ -27,7 +27,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 18
+wireVersion = 19
 
 ||| Closed container kinds for binary wire envelopes.
 public export
@@ -168,6 +168,7 @@ data WireError
   | ErrInvalidReductionStep AcOp Ty
   | ErrAlu AluWireErr
   | ErrNodeRead NodeReadError
+  | ErrModuleIdentity AdmitError
   | ErrUnwritable ConstVal
   | ErrUnwritableFunction FnId
 
@@ -187,6 +188,7 @@ Eq WireError where
   ErrInvalidReductionStep a1 t1 == ErrInvalidReductionStep a2 t2 = a1 == a2 && t1 == t2
   ErrAlu a                  == ErrAlu b                  = a == b
   ErrNodeRead a             == ErrNodeRead b             = a == b
+  ErrModuleIdentity a       == ErrModuleIdentity b       = a == b
   ErrUnwritable a           == ErrUnwritable b           = a == b
   ErrUnwritableFunction a   == ErrUnwritableFunction b   = a == b
   _                         == _                         = False
@@ -208,7 +210,8 @@ Show WireError where
   show (ErrAlu e)                  = show e
   show (ErrNodeRead e)             = show e
   show (ErrUnwritable _)           = "a constant would be read back as another"
-  show (ErrUnwritableFunction fn)  = "no name stands for function f" ++ show fn ++ " alone"
+  show (ErrUnwritableFunction fn)  = "invalid function ordinal f" ++ show fn
+  show (ErrModuleIdentity err) = show err
 
 ||| Combined decode-and-verify error for verified binary ingress.
 public export
@@ -1025,41 +1028,10 @@ public export
 0 fpFromCodeCanon : (b : Bits8) -> (fp : FpContract) -> fpFromCode b = Just fp -> fpCode fp = b
 fpFromCodeCanon = decodeCodeTableCanon fpCode allFpContracts
 
--- Functions on the wire
---
--- A function is written under its name and has no number there: its id is its
--- place in the module. A call can come before the function it names, so a reader
--- goes over the bodies twice, the first time only for their names.
-
-||| The functions that a writer can refer to.
+-- Function references use the same typed ordinals as the graph. A forward
+-- edge costs one integer and does not require a speculative decode.
 public export
-Bodies : Type
-Bodies = FnFacts (Maybe FnGraph)
-
-public export
-bodiesOf : Bound Functions -> List FnGraph -> Bodies
-bodiesOf end = factsFrom Nothing end . map (\f => (f.fnId, Just f))
-
-||| No reader takes a lone surrogate for a character, so a reference to no
-||| function is refused wherever it is read.
-public export
-encodeFnRef : Bodies -> FnId -> List Bits8
-encodeFnRef bodies fn = case factAt bodies fn of
-  Just f  => encodeString f.fnName
-  Nothing => encodeNat 1 ++ encodeNat 0xD800
-
-||| The function each name stands for, or a guess while only the names are read.
-public export
-0 Names : Type
-Names = Maybe FnNames
-
-public export
-decodeFnRef : Names -> List Bits8 -> Either WireError (FnId, List Bits8)
-decodeFnRef names bs = bindE (decodeString bs) $ \(name, rest) =>
-  bindE (maybe (Right (idAt 0)) (\rows => mapFst ErrNodeRead (functionNamed rows name)) names) $ \fn => Right (fn, rest)
-
-public export
-encodeFields : {bodies : Bodies} -> Instruction -> List Bits8
+encodeFields : Instruction -> List Bits8
 encodeFields InstWhere = []
 encodeFields InstTag = []
 encodeFields InstApply = []
@@ -1074,8 +1046,8 @@ encodeFields (InstAlu a)            = encodeAluOp a
 encodeFields (InstCast c)           = [castOpCode c]
 encodeFields (InstGuard g c l)      = guardKindCode g :: crashCauseCode c :: encodeLoc l
 encodeFields (InstCrash c l)        = crashCauseCode c :: encodeLoc l
-encodeFields (InstCall fn)          = encodeFnRef bodies fn
-encodeFields (InstTailCall fn)      = encodeFnRef bodies fn
+encodeFields (InstCall fn)          = encodeId fn
+encodeFields (InstTailCall fn)      = encodeId fn
 encodeFields (InstExtCall (RustCall key))  = 0 :: encodeString key
 encodeFields (InstExtCall (BuiltinCall s)) = [1, symCode s]
 encodeFields (InstJump r)           = encodeId r
@@ -1101,20 +1073,16 @@ encodeFields (InstSync sc)       = [syncCode sc]
 encodeFields (InstExchange sc ch)     = [memScopeCode sc, cacheHintCode ch]
 encodeFields (InstShuffle sm)       = [shuffleModeCode sm]
 
-||| Only what is read of a call depends on the names.
 public export
-data Fields = Plain (Either WireError (Instruction, List Bits8)) | Refers CallKind
-
-public export
-fieldsOf : Op -> List Bits8 -> Fields
-fieldsOf op rest = case op of
-    OpWhere => Plain $ Right (InstWhere, rest)
-    OpTag => Plain $ Right (InstTag, rest)
-    OpApply => Plain $ Right (InstApply, rest)
-    OpArrayIndex => Plain $ Right (InstArrayIndex, rest)
-    OpDup => Plain $ Right (InstDup, rest)
-    OpIsUnique => Plain $ Right (InstIsUnique, rest)
-    OpReset => Plain $
+decodeFields : Op -> List Bits8 -> Either WireError (Instruction, List Bits8)
+decodeFields op rest = case op of
+    OpWhere => Right (InstWhere, rest)
+    OpTag => Right (InstTag, rest)
+    OpApply => Right (InstApply, rest)
+    OpArrayIndex => Right (InstArrayIndex, rest)
+    OpDup => Right (InstDup, rest)
+    OpIsUnique => Right (InstIsUnique, rest)
+    OpReset =>
       bindE (decodeByte rest) $ \(tag, r) =>
       case decEq tag 0 of
         Yes _ => Right (InstReset ReleaseFields, r)
@@ -1123,24 +1091,24 @@ fieldsOf op rest = case op of
                    bindE (decodeNat r1) $ \(c, r2) =>
                    Right (InstReset (TakeFields s c), r2)
           No  _ => Left (ErrInvalidTag TagResetMode tag)
-    OpReturn => Plain $ Right (InstReturn, rest)
-    OpConst => Plain $ bindE (decodeConst rest) $ \(c, r1) => Right (InstConst c, r1)
-    OpAlu => Plain $ case decodeAluOp rest of
+    OpReturn => Right (InstReturn, rest)
+    OpConst => bindE (decodeConst rest) $ \(c, r1) => Right (InstConst c, r1)
+    OpAlu => case decodeAluOp rest of
       Right (a, r1) => Right (InstAlu a, r1)
       Left err      => Left (ErrAlu err)
-    OpCast => Plain $ bindE (decodeTag TagCast castOpFromCode rest) $ \(c, r1) => Right (InstCast c, r1)
-    OpGuard => Plain $
+    OpCast => bindE (decodeTag TagCast castOpFromCode rest) $ \(c, r1) => Right (InstCast c, r1)
+    OpGuard =>
       bindE (decodeTag TagGuard guardKindFromCode rest) $ \(g, r1) =>
       bindE (decodeTag TagCrash crashCauseFromCode r1) $ \(c, r2) =>
       bindE (decodeLoc r2) $ \(l, r3) =>
       Right (InstGuard g c l, r3)
-    OpCrash => Plain $
+    OpCrash =>
       bindE (decodeTag TagCrash crashCauseFromCode rest) $ \(c, r1) =>
       bindE (decodeLoc r1) $ \(l, r2) =>
       Right (InstCrash c l, r2)
-    OpCall => Refers DirectCall
-    OpTailCall => Refers TailCall
-    OpExtCall => Plain $
+    OpCall => bindE (decodeId rest) $ \(fn, r) => Right (InstCall fn, r)
+    OpTailCall => bindE (decodeId rest) $ \(fn, r) => Right (InstTailCall fn, r)
+    OpExtCall =>
       bindE (decodeByte rest) $ \(tag, r1) =>
       case decEq tag 0 of
         Yes _ => bindE (decodeString r1) $ \(key, r2) => Right (InstExtCall (RustCall key), r2)
@@ -1148,31 +1116,31 @@ fieldsOf op rest = case op of
           Yes _ => bindE (decodeTag TagBuiltinSym symFromCode r1) $ \(s, r2) =>
                    Right (InstExtCall (BuiltinCall s), r2)
           No  _ => Left (ErrInvalidTag TagExtTarget tag)
-    OpJump => Plain $ bindE (decodeId rest) $ \(r, r1) => Right (InstJump r, r1)
-    OpSwitch => Plain $
+    OpJump => bindE (decodeId rest) $ \(r, r1) => Right (InstJump r, r1)
+    OpSwitch =>
       bindE (decodeList (decodePair decodeInteger decodeId) rest) $ \(arms, r1) =>
       bindE (decodeId r1) $ \(d, r2) =>
       Right (InstSwitch arms d, r2)
-    OpCon => Plain $
+    OpCon =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
       bindE (decodeFormation r2) $ \(m, r3) =>
       Right (InstCon s c m, r3)
-    OpField => Plain $
+    OpField =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
       bindE (decodeNat r2) $ \(f, r3) =>
       Right (InstField s c f, r3)
-    OpLambda => Plain $ bindE (decodeNat rest) $ \(c, r1) => bindE (decodeId r1) $ \(r, r2) => Right (InstLambda c r, r2)
-    OpMemoDelay => Plain $ bindE (decodeBool rest) $ \(b, r1) => bindE (decodeId r1) $ \(r, r2) => Right (InstMemoDelay b r, r2)
-    OpMemoForce => Plain $ bindE (decodeLoc rest) $ \(l, r1) => Right (InstMemoForce l, r1)
-    OpArrayBuild => Plain $ bindE (decodeNat rest) $ \(rk, r1) => bindE (decodeId r1) $ \(r, r2) => Right (InstArrayBuild rk r, r2)
-    OpArrayView => Plain $ bindE (decodeNat rest) $ \(rk, r1) => Right (InstArrayView rk, r1)
-    OpRange => Plain $
+    OpLambda => bindE (decodeNat rest) $ \(c, r1) => bindE (decodeId r1) $ \(r, r2) => Right (InstLambda c r, r2)
+    OpMemoDelay => bindE (decodeBool rest) $ \(b, r1) => bindE (decodeId r1) $ \(r, r2) => Right (InstMemoDelay b r, r2)
+    OpMemoForce => bindE (decodeLoc rest) $ \(l, r1) => Right (InstMemoForce l, r1)
+    OpArrayBuild => bindE (decodeNat rest) $ \(rk, r1) => bindE (decodeId r1) $ \(r, r2) => Right (InstArrayBuild rk r, r2)
+    OpArrayView => bindE (decodeNat rest) $ \(rk, r1) => Right (InstArrayView rk, r1)
+    OpRange =>
       bindE (decodeTag TagAxis axisKindFromCode rest) $ \(ax, r1) =>
       bindE (decodeId r1) $ \(r, r2) =>
       Right (InstRange ax r, r2)
-    OpReduce => Plain $
+    OpReduce =>
       bindE (decodeTag TagAcOp acOpFromCode rest) $ \(ac, r1) =>
       bindE (decodeTag TagFpContract fpFromCode r1) $ \(fp, more) =>
       bindE (decodeTy more) $ \(t, tail) =>
@@ -1180,34 +1148,27 @@ fieldsOf op rest = case op of
       case scalarStep ac t of
         Just step => Right (InstReduce step fp r, r2)
         Nothing   => Left (ErrInvalidReductionStep ac t)
-    OpAlloc => Plain $ bindE (decodeTag TagAlloc allocKindFromCode rest) $ \(ak, r1) => Right (InstAlloc ak, r1)
-    OpLoad => Plain $ Right (InstLoad, rest)
-    OpStore => Plain $ Right (InstStore, rest)
-    OpArrayUpdate => Plain $ bindE (decodeId rest) $ \(r, r1) => Right (InstArrayUpdate r, r1)
-    OpDrop => Plain $ bindE (decodeTag TagDrop dropKindFromCode rest) $ \(dk, r1) => Right (InstDrop dk, r1)
-    OpReuse => Plain $
+    OpAlloc => bindE (decodeTag TagAlloc allocKindFromCode rest) $ \(ak, r1) => Right (InstAlloc ak, r1)
+    OpLoad => Right (InstLoad, rest)
+    OpStore => Right (InstStore, rest)
+    OpArrayUpdate => bindE (decodeId rest) $ \(r, r1) => Right (InstArrayUpdate r, r1)
+    OpDrop => bindE (decodeTag TagDrop dropKindFromCode rest) $ \(dk, r1) => Right (InstDrop dk, r1)
+    OpReuse =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
       bindE (decodeReusePlan r2) $ \(m, r3) =>
       Right (InstReuse s c m, r3)
-    OpHole => Plain $ bindE (decodeHoleKind rest) $ \(hk, r1) => Right (InstHole hk, r1)
-    OpFrameOp => Plain $
+    OpHole => bindE (decodeHoleKind rest) $ \(hk, r1) => Right (InstHole hk, r1)
+    OpFrameOp =>
       bindE (decodeTag TagFrame frameKindFromCode rest) $ \(fk, r1) =>
       bindE (decodeNat r1) $ \(n, r2) =>
       Right (InstFrameOp fk n, r2)
-    OpSync => Plain $ bindE (decodeTag TagSync syncFromCode rest) $ \(sc, r1) => Right (InstSync sc, r1)
-    OpExchange => Plain $
+    OpSync => bindE (decodeTag TagSync syncFromCode rest) $ \(sc, r1) => Right (InstSync sc, r1)
+    OpExchange =>
       bindE (decodeTag TagMemScope memScopeFromCode rest) $ \(sc, r1) =>
       bindE (decodeTag TagCacheHint cacheHintFromCode r1) $ \(ch, r2) =>
       Right (InstExchange sc ch, r2)
-    OpShuffle => Plain $ bindE (decodeTag TagShuffle shuffleModeFromCode rest) $ \(sm, r1) => Right (InstShuffle sm, r1)
-
-public export
-decodeFields : Names -> Op -> List Bits8 -> Either WireError (Instruction, List Bits8)
-decodeFields names op bs = case fieldsOf op bs of
-  Plain got         => got
-  Refers DirectCall => bindE (decodeFnRef names bs) $ \(fn, rest) => Right (InstCall fn, rest)
-  Refers TailCall   => bindE (decodeFnRef names bs) $ \(fn, rest) => Right (InstTailCall fn, rest)
+    OpShuffle => bindE (decodeTag TagShuffle shuffleModeFromCode rest) $ \(sm, r1) => Right (InstShuffle sm, r1)
 
 -- Decode the payload before deciding if a result annotation exists.
 -- A constructor already names its sum and a reduction carries its step.
@@ -1223,13 +1184,13 @@ decodeResult (Just ty) rest = Right (ty, rest)
 decodeResult Nothing   rest = decodeTy rest
 
 public export
-encodeNode : Bodies -> UOpNode -> List Bits8
-encodeNode bodies nd =
+encodeNode : UOpNode -> List Bits8
+encodeNode nd =
      encodeId nd.nodeId
   ++ [opCode nd.op]
   ++ encodeId nd.home
   ++ encodeList encodeId nd.src
-  ++ encodeFields {bodies} nd.instr
+  ++ encodeFields nd.instr
   ++ encodeResult nd
 
 public export
@@ -1241,13 +1202,13 @@ finishNode nid hm srcs (ins, bs) =
     Right nd => Right (nd, rest)
 
 public export
-decodeNode : Names -> List Bits8 -> Either WireError (UOpNode, List Bits8)
-decodeNode names bs =
+decodeNode : List Bits8 -> Either WireError (UOpNode, List Bits8)
+decodeNode bs =
   bindE (decodeId bs) $ \(nid, r1) =>
   bindE (decodeTag TagOp opFromCode r1) $ \(op, r2) =>
   bindE (decodeId r2) $ \(hm, r3) =>
   bindE (decodeList decodeId r3) $ \(srcs, r4) =>
-  bindE (decodeFields names op r4) (finishNode nid hm srcs)
+  bindE (decodeFields op r4) (finishNode nid hm srcs)
 
 public export
 encodeParameter : (Ty, OwnershipMode) -> List Bits8
@@ -1309,22 +1270,23 @@ decodeRegion bs =
   Right (MkRegionNode rid par knd args decls ss tm, r7)
 
 public export
-encodeFnBody : Bodies -> FnGraph -> List Bits8
-encodeFnBody bodies fg =
-     encodeString fg.fnName
+encodeFnBody : FnGraph -> List Bits8
+encodeFnBody fg =
+     encodeId fg.fnId
+  ++ encodeString fg.fnName
   ++ encodeTy fg.retTy
   ++ encodeId fg.root
-  ++ encodeList (encodeNode bodies) fg.nodes
+  ++ encodeList encodeNode fg.nodes
   ++ encodeList encodeRegion fg.regions
 
 public export
-decodeFnBody : Names -> List Bits8 -> Either WireError (FnGraph, List Bits8)
-decodeFnBody names bs =
-  bindE (decodeString bs) $ \(nm, r1) =>
-  bindE (decodeFnRef names bs) $ \(fn, _) =>
+decodeFnBody : List Bits8 -> Either WireError (FnGraph, List Bits8)
+decodeFnBody bs =
+  bindE (decodeId bs) $ \(fn, labels) =>
+  bindE (decodeString labels) $ \(nm, r1) =>
   bindE (decodeTy r1) $ \(rt, r2) =>
   bindE (decodeId r2) $ \(root, r3) =>
-  bindE (decodeList (decodeNode names) r3) $ \(nds, r4) =>
+  bindE (decodeList decodeNode r3) $ \(nds, r4) =>
   bindE (decodeList decodeRegion r4) $ \(rgs, r5) =>
   Right (MkFnGraph fn nm rt root nds rgs, r5)
 
@@ -1343,8 +1305,37 @@ decodeSumDecl : List Bits8 -> Either WireError ((Nat, List (List Ty)), List Bits
 decodeSumDecl = decodePair decodeNat (decodeList (decodeList decodeTy))
 
 public export
-moduleBodies : UIRModule -> Bodies
-moduleBodies m = bodiesOf m.nextFn m.fns
+encodeRoots : List1 FnId -> List Bits8
+encodeRoots (first ::: rest) = encodeId first ++ encodeList encodeId rest
+
+public export
+decodeRoots : List Bits8 -> Either WireError (List1 FnId, List Bits8)
+decodeRoots bytes =
+  bindE (decodeId bytes) $ \(first, more) =>
+  bindE (decodeList decodeId more) $ \(rest, tail) =>
+  Right (first ::: rest, tail)
+
+-- The body at i owns i. Check forward edges without resolving a spelling
+-- or asking the caller to supply a matching dictionary.
+public export
+addresses : List1 FnId -> Nat -> List FnGraph -> Either WireError ()
+addresses roots count fns = do
+  mapFst ErrModuleIdentity (distinctLabels fns)
+  mapFst (ErrModuleIdentity . ErrAdmitVerify) (checkRoots present roots)
+  walk 0 fns
+  where
+    present : FnId -> Bool
+    present fn = fn.ordinal < count
+    refers : UOpNode -> Either WireError ()
+    refers node = case directCall node of
+      Just call => unless (present call.callee) (Left (ErrUnwritableFunction call.callee))
+      Nothing => Right ()
+    walk : Nat -> List FnGraph -> Either WireError ()
+    walk i [] = unless (i == count) (Left (ErrUnwritableFunction (idAt i)))
+    walk i (f :: fs) = do
+      unless (f.fnId.ordinal == i) (Left (ErrUnwritableFunction f.fnId))
+      traverse_ refers f.nodes
+      walk (S i) fs
 
 ||| Frame the module's function bodies. A buffered writer can emit the
 ||| header with an empty tail, then encode one function at a time.
@@ -1352,7 +1343,7 @@ public export
 encodeModuleHeader : UIRModule -> List Bits8 -> List Bits8
 encodeModuleHeader m bodies =
      uirModMagic
-  ++ encodeFnRef (moduleBodies m) m.entry
+  ++ encodeRoots m.roots
   ++ encodeList encodeSumDecl m.sums
   ++ encodeList encodeClosSig m.closures
   ++ encodeNat (length m.fns)
@@ -1362,32 +1353,28 @@ encodeModuleHeader m bodies =
 export
 numbered : UIRModule -> Either WireError (UIRModule, FnId -> Either WireError FnId)
 numbered m = do
-  _ <- mapFst ErrNodeRead (nameTable (map (.fnName) m.fns))
   let positions = factsFrom Nothing m.nextFn (zipWith (\f, i => (f.fnId, Just (the FnId (idAt i)))) m.fns [0 .. length m.fns])
       place = \fn => maybe (Left (ErrUnwritableFunction fn)) Right (factAt positions fn)
       moved = \nd => maybe (Right nd) (\ct => (\fn => retargetCall nd fn nd.src) <$> place ct.callee) (directCall nd)
-  entry <- place m.entry
+  roots <- traverse place m.roots
   fns <- traverse (\f => do { fn <- place f.fnId; nodes <- traverse moved f.nodes; Right ({ fnId := fn, nodes := nodes } f) }) m.fns
-  Right ({ entry := entry, nextFn := boundAt (length fns), fns := fns } m, place)
+  Right ({ roots := roots, nextFn := boundAt (length fns), fns := fns } m, place)
 
 public export
 encodeModule : UIRModule -> List Bits8
-encodeModule m = encodeModuleHeader m (encodeListElems (encodeFnBody (moduleBodies m)) m.fns)
+encodeModule m = encodeModuleHeader m (encodeListElems encodeFnBody m.fns)
 
 public export
 decodeModule : List Bits8 -> Either WireError UIRModule
 decodeModule bytes =
   bindE (readWirePrefix (ErrBadMagic ContainerModule) uirModMagic bytes) $ \rest =>
-  bindE (decodeFnRef Nothing rest) $ \(_, r1) =>
+  bindE (decodeRoots rest) $ \(roots, r1) =>
   bindE (decodeList decodeSumDecl r1) $ \(sums, r2) =>
   bindE (decodeList decodeClosSig r2) $ \(families, r3) =>
   bindE (decodeNat r3) $ \(count, r4) =>
-  bindE (decodeListElems (decodeFnBody Nothing) count r4) $ \(seen, _) =>
-  bindE (mapFst ErrNodeRead (nameTable (map (.fnName) seen))) $ \names =>
-  bindE (decodeFnRef (Just names) rest) $ \(entry, _) =>
-  bindE (decodeListElems (decodeFnBody (Just names)) count r4) $ \(fns, trailing) =>
+  bindE (decodeListElems decodeFnBody count r4) $ \(fns, trailing) =>
   case trailing of
-    [] => Right (MkUIRModule entry (boundAt count) sums families fns)
+    [] => bindE (addresses roots count fns) $ \() => Right (MkUIRModule roots (boundAt count) sums families fns)
     _  => Left (ErrTrailingBytes ContainerModule)
 
 export

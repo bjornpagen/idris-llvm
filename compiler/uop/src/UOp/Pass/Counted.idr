@@ -591,7 +591,7 @@ ranges m folds = scan (SM.fromList (mapMaybe store folds)) m.fns
     store : OrderedFold -> Maybe (FnId, Nat, Bool)
     store f = do
       [write] <- pure f.step.stmts | _ => Nothing
-      _ <- guard (not (exposedRoot m.entry f.source) && null f.state.carried)
+      _ <- guard (not (exposedRoot m.roots f.source) && null f.state.carried)
       Just InstStore <- pure (map (.instr) (lookupNode write f.source.nodes)) | _ => Nothing
       (i, _) <- parameterAt f.root (defId f.state.index.seed)
       pure (f.source.fnId, i, False)

@@ -290,13 +290,44 @@ invalid, misplaced : FnCtx s -> UOpNode -> ST s ()
 invalid fc nd = recordError fc.emit.mod (malformed nd)
 misplaced fc nd = recordError fc.emit.mod (ErrPhaseViolation PhPostFrames nd.op nd.nodeId)
 
+-- Read both borrowed operands here, before any subsequent release. Equal
+-- words settle the result, and a distinct immediate cannot equal a heap word.
+emitBigCmp : FnCtx s -> UOpNode -> Maybe CmpUse -> LlvmVal -> LlvmVal -> ST s ()
+emitBigCmp fc nd use a b =
+  let ctx = fc.emit
+      ordering = emitExtCall ctx nd SymBigCmp [a, b]
+      decide : UOpId -> Bool -> ST s ()
+      decide user same = do
+        distinct <- emitICmp ctx "ne" a b
+        result <- emitIfValue ctx distinct (boolVal same) "bigeq" $ do
+          bits <- emitBinOp ctx "or" a b
+          low <- emitBinOp ctx "and" bits (ci64 1)
+          heaps <- emitICmp ctx "eq" low (ci64 0)
+          emitIfValue ctx heaps (boolVal (not same)) "bigeq.slow" $ do
+            value <- ordering
+            emitICmp ctx (if same then "eq" else "ne") value (ci32 0)
+        bindVal fc user result
+        insertNatMap fc.scratch.comparisons user FusedCmp
+  in case use of
+    Just (EqualAt user) => decide user True
+    Just (UnequalAt user) => decide user False
+    _ => ordering >>= bindVal fc nd.nodeId
+
 mutual
-  emitNodeWith : List RegionNode -> FnCtx s -> UOpId ->
-                 RegionExit s -> ST s ()
+  emitNodeWith : List RegionNode -> FnCtx s -> UOpId -> RegionExit s -> ST s ()
   emitNodeWith remRgns fc uid retMode = do
-    let ctx = fc.emit
     Just nd <- lookupNatMap fc.scratch.nodeMap uid
-      | Nothing => recordError ctx.mod (ErrMissingNode uid)
+      | Nothing => recordError fc.emit.mod (ErrMissingNode uid)
+    -- Floating consumers find the value in the usual scoped SSA table.
+    -- A scheduled one must have been discharged by its own producer.
+    case (nd.instr, !(lookupNatMap fc.scratch.comparisons uid)) of
+      (InstAlu _, Just FusedCmp) => unlessST !(containsNatMap fc.scratch.vals uid) (invalid fc nd)
+      (_, cmp) => emitScheduled remRgns fc nd cmp retMode
+
+  emitScheduled : List RegionNode -> FnCtx s -> UOpNode -> Maybe CmpUse -> RegionExit s -> ST s ()
+  emitScheduled remRgns fc nd cmp retMode = do
+    let ctx = fc.emit
+        uid = nd.nodeId
     srcs <- materializeSrcs fc nd
     let lowerSub : LowerRegionFn s
         lowerSub = case remRgns of
@@ -385,15 +416,7 @@ mutual
       InstFrameOp kind n => emitFrameOp ctx nd kind n srcs >>= bindVal fc uid
       InstExtCall (RustCall key) => emitRust fc nd key srcs >>= bindVal fc uid
       InstExtCall (BuiltinCall sym) => case (sym, srcs) of
-          (SymBigCmp, [va, vb]) => do
-            eqOnly <- containsNatMap fc.scratch.bigCmpEqOnly uid
-            ifST eqOnly
-              (do eq1 <- emitBigEq ctx va vb
-                  insertNatMap fc.scratch.bigCmpEqRes uid eq1
-                  -- Placeholder must not carry `VKConstInt 0`, or `emitAlu` on `0 == cmp`
-                  -- matches `(_, VKConstInt 0)` and misses `bigCmpEqRes[uid]`.
-                  bindVal fc uid (poisonVal lI32))
-              (emitExtCall ctx nd sym srcs >>= bindVal fc uid)
+          (SymBigCmp, [va, vb]) => emitBigCmp fc nd cmp va vb
           _ => emitExtCall ctx nd sym srcs >>= bindVal fc uid
 
   emitStmtsList : List RegionNode -> FnCtx s -> List UOpNode -> List UOpId ->
@@ -524,41 +547,36 @@ mutual
     blocks <- setupRegionBlocks fc treeRoot retMode order []
     emitRegionBodies remRgns fc blocks retMode
 
-data CmpUse = CmpUnused | CmpOne UOpId | CmpMulti
-
-markBigCmpEqOnly : FnScratch s -> FnGraph -> List UOpId -> ST s ()
-markBigCmpEqOnly _  _  [] = pure ()
-markBigCmpEqOnly sc fg cmpIds@(c0 :: _) = do
-  useState <- newSTTable (widen emptyBound c0)
-  forEachST cmpIds (\cid => insertNatMap useState cid CmpUnused)
-  forEachST fg.nodes (\n => forEachST n.src (\u =>
-    whenJustST !(lookupNatMap useState u) (\st =>
-      insertNatMap useState u (case st of CmpUnused => CmpOne n.nodeId; _ => CmpMulti))))
-  forEachST cmpIds (\cid => do
-    Just (CmpOne userId) <- lookupNatMap useState cid | _ => pure ()
-    Just un <- lookupNatMap sc.nodeMap userId | Nothing => pure ()
-    case (un.instr, un.src) of
-      (InstAlu op, [a, b]) => whenST (op == AluEq || op == AluNe) $ do
-        let other = if a == cid then Just b else if b == cid then Just a else Nothing
-        whenJustST other (\o => do
-          Just zn <- lookupNatMap sc.nodeMap o | Nothing => pure ()
-          whenST (zn.instr == InstConst (CBits W32 Signed 0)) (insertNatMap sc.bigCmpEqOnly cid ()))
-      _ => pure ())
+-- Only the first edge can license fusion. A second edge removes it for good.
+observeCmp : FnScratch s -> UOpNode -> UOpId -> ST s ()
+observeCmp sc user u = do
+  Just use <- lookupNatMap sc.comparisons u | Nothing => pure ()
+  let full = deleteNatMap sc.comparisons u
+  let UnusedCmp = use | _ => full
+  let [a, b] = user.src | _ => full
+  Just z <- lookupNatMap sc.nodeMap (if a == u then b else a) | Nothing => full
+  let InstConst (CBits W32 Signed 0) = z.instr | _ => full
+  case user.instr of
+    InstAlu AluEq => insertNatMap sc.comparisons u (EqualAt user.nodeId)
+    InstAlu AluNe => insertNatMap sc.comparisons u (UnequalAt user.nodeId)
+    _ => full
 
 emitFunctionBody : FnCtx s -> ST s ()
 emitFunctionBody fc0 = do
   let fg = fc0.fg
       sc = fc0.scratch
-  cmpIds <- foldListST (\cs, n => do
+  hasCmp <- foldListST (\seen, n => do
     insertNatMap sc.nodeMap n.nodeId n
-    pure (case n.instr of InstExtCall (BuiltinCall SymBigCmp) => n.nodeId :: cs; _ => cs)) [] fg.nodes
+    case n.instr of
+      InstExtCall (BuiltinCall SymBigCmp) => insertNatMap sc.comparisons n.nodeId UnusedCmp >> pure True
+      _ => pure seen) False fg.nodes
+  whenST hasCmp (forEachST fg.nodes (\n => forEachST n.src (observeCmp sc n)))
   forEachST fg.regions (\r => do
     insertNatMap sc.rgnMap r.rgnId r
     forEachST r.args (\a => insertNatMap sc.argMap a.argId a)
     forEachST r.decls (\(_, id) => consNatMap sc.bfsChildMap r.rgnId id)
     whenST (r.kind == RgnSwitchArm) $
       whenJustST r.parent (\p => consNatMap sc.bfsChildMap p r.rgnId))
-  markBigCmpEqOnly sc fg cmpIds
   lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn
 
 formatParamList : LayoutTable -> List (Ty, OwnershipMode) -> String

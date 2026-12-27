@@ -95,21 +95,14 @@ render : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src ki
          (work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
          (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> ST s (Either CompileError (List String))
 render kind opts image work idx shard assigned = do
-  ctx <- ctxFromPlanIndex kind opts image work idx shard assigned
-  let prepare : ST s (Either CompileError (ST s (Maybe String)))
-      prepare = case ctx.product of
-        LibraryImage _ => map (map (Nothing <$)) (prepareLibrary ctx)
-        ProgramImage => case shard.role of
-          ShardMultiLeaf => pure (Right (pure Nothing))
-          _ => case imageEntry ProgramImage ctx.uir.entry (.graph) (factAt ctx.fnSigs ctx.uir.entry) of
-            Left err => pure (Left (BrokenGraph err))
-            Right entry => pure (Right (Just <$> emitRuntimeEntry ctx entry))
-  Right finish <- prepare | Left e => pure (Left e)
+  Right (ctx, action) <- openShard kind opts image work idx shard assigned | Left e => pure (Left e)
   emitSumReleases ctx
   forEachST shard.externCallees (emitCrossCguFnDecl ctx)
   bodies <- emitAssignedFunctions ctx
   Nothing <- emissionError ctx | Just err => pure (Left (BrokenGraph err))
-  entry <- finish
+  entry <- case action of
+    Left fn => Just <$> emitRuntimeEntry ctx fn
+    Right finish => Nothing <$ finish
   Nothing <- emissionError ctx | Just err => pure (Left (BrokenGraph err))
   Right <$> drainModule ctx bodies entry
 

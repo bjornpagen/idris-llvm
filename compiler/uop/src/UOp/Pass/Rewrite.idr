@@ -713,7 +713,7 @@ collectSites mod singleMap = do
     let close = writeIdTable hits fg.fnId Nothing
         blockSrcs : List UOpId -> ST s ()
         blockSrcs us = forEachST us (\u => whenJustST !(lookupST defs u) (\d => blockTy (defTy d)))
-    whenST (exposedRoot mod.entry fg) close
+    whenST (exposedRoot mod.roots fg) close
     forPromisedSumsST fg (\sid => block sid >> close)
     forEachST fg.nodes (\nd => case nd.instr of
       InstExtCall _          => blockTy nd.ty >> blockSrcs nd.src

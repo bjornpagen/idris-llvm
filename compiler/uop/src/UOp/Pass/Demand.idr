@@ -96,8 +96,8 @@ soleConsumer d fn = let uses = usesOf d fn in uses.outside == 1 && not (uses.fix
 
 callUses m = runST (\s => do
   uses <- newSTIdTable {s} m.nextFn (Seen 0 False False)
+  forEachST (forget m.roots) (\fn => modifyIdTable uses fn { fixed := True, observesReturn := True })
   forEachST m.fns (\f => do
-    whenST (exposedRoot m.entry f) (modifyIdTable uses f.fnId { fixed := True, observesReturn := True })
     forEachST f.nodes (\n => case n.instr of
       InstCall fn => modifyIdTable uses fn (if fn == f.fnId then { observesReturn := True } else { outside $= S })
       InstTailCall fn => unlessST (fn == f.fnId) (modifyIdTable uses fn { outside $= S, observesReturn := True })

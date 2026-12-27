@@ -43,7 +43,7 @@ record Dispatch where
   order : List (RegionId, Nat)
   labels : SM.SortedMap Integer Nat
 
-dispatchOf : FnId -> Nat -> FnGraph -> Maybe Dispatch
+dispatchOf : List1 FnId -> Nat -> FnGraph -> Maybe Dispatch
 dispatchOf entry base g = do
   _ <- guard (not (exposedRoot entry g))
   r <- fastRootRegion g
@@ -75,7 +75,7 @@ Workers = FnFacts (Maybe Dispatch)
 
 -- State zero seeds unconditional calls. The root denotes an unknown
 -- argument. Shared destinations occupy one state, independent of raw IDs.
-indexWorker : FnId -> (Nat, List (FnId, Dispatch)) -> FnGraph -> (Nat, List (FnId, Dispatch))
+indexWorker : List1 FnId -> (Nat, List (FnId, Dispatch)) -> FnGraph -> (Nat, List (FnId, Dispatch))
 indexWorker entry acc@(base, ws) g = case dispatchOf entry base g of
   Nothing => acc
   Just d => (base + S (length d.order), (g.fnId, d) :: ws)
@@ -337,7 +337,7 @@ optimizeTransitions : (0 src : SourceGraph hw imports) -> {0 v : VerifiedModule 
   (1 job : Pipeline.Start TransitionsAt () v) -> Either VerifyError (Change src Nothing PhPostDefunc PhPostDefunc v.mod
     (\(r : BodyRevision (\_ => ()) v.mod.fns) => revisedModule v.mod r))
 optimizeTransitions src job = takeInput job (\(Given (MkVerifiedModule m@(MkUIRModule _ _ _ _ fs) _)) => do
-    let (cap, rows) = foldl (indexWorker m.entry) (1, []) m.fns
+    let (cap, rows) = foldl (indexWorker m.roots) (1, []) m.fns
     let same = Pass.Revised (Arena.Revised fs [] (retained fs)) unchanged
     if null rows then Right same else runST (\s => do
       let ws = factsFrom Nothing m.nextFn (map (\(f, d) => (f, Just d)) rows)

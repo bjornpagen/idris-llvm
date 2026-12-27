@@ -354,7 +354,7 @@ computeCallGraphST mod = do
   marked   <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
     let u = fg.fnId
-        internal = not (fg.fnName == "idris_main" || isGpuKernelFn fg)
+        internal = not (exposedRoot mod.roots fg)
     -- Count actual transfers before projecting the internal graph and
     -- merging repeated edges. A value body returns to its enclosing call.
     forEachCallST fg (\v, tail => do

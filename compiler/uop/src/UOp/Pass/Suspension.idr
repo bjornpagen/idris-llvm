@@ -190,4 +190,4 @@ closeSuspensions {hw} src prior = runST (\s => do
     body <- dispatchDelay (ForDelays fam)
     let shapes = map (map fst . capParams) fam.sites
     pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f, body])) entries
-  pure (Right (Revised (MkUIRModule m.entry !(readSTRef supply) (sums ++ map fst helpers) [] (fs ++ concatMap snd helpers ++ impl)))))
+  pure (Right (Revised (MkUIRModule m.roots !(readSTRef supply) (sums ++ map fst helpers) [] (fs ++ concatMap snd helpers ++ impl)))))

@@ -134,10 +134,9 @@ record FnRow where
   pinned : Bool
   callees : List FnId
 
--- Only the entry and the producers of its static cells are pinned.
-fnRow : FnId -> FnGraph -> FnRow
-fnRow entry g =
-  foldl step (MkFnRow (S (length g.regions)) (g.fnId == entry) []) g.nodes
+fnRow : List1 FnId -> FnGraph -> FnRow
+fnRow roots g =
+  foldl step (MkFnRow (S (length g.regions)) (elem g.fnId roots) []) g.nodes
   where
     step : FnRow -> UOpNode -> FnRow
     step r nd = let next = { weight $= S, callees $= maybe id ((::) . (.callee)) (directCall nd) } r in case nd.instr of
@@ -239,8 +238,8 @@ partitionModule uir lays count =
        else
          runST (\s => do
            let reqK = min count (length uir.fns + length helpers)
-               rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow uir.entry g)) uir.fns)
-           order <- callOrder uir.nextFn rows (uir.entry :: map (.fnId) uir.fns)
+               rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow uir.roots g)) uir.fns)
+           order <- callOrder uir.nextFn rows (forget uir.roots ++ map (.fnId) uir.fns)
            let (kept, free) = partition (\(_, r) => r.pinned) (map (\fn => (fn, factAt rows fn)) order)
                jobs = map EmitReleases helpers ++ map (\(i, r) => EmitFn i r.weight) free
                first = foldl (\w, (_, r) => w + r.weight) 0 kept

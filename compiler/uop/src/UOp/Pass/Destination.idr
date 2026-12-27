@@ -8,6 +8,7 @@ import Concurrent.Parallel
 import Data.Bits
 import Data.Fin
 import Data.List
+import Data.List1
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
@@ -100,6 +101,7 @@ Check = Either OwnershipError
 record Body where
   constructor InBody
   layouts : LayoutTable
+  roots : List1 FnId
   graph : FnGraph
   scope : Scope
   nodes : DenseIndex UOpId (UOpNode, Nat)
@@ -172,7 +174,7 @@ workerTarget : Body -> FnId -> Maybe Ty
 workerTarget b callee = do
   sig <- lookupCallee callee b.callees
   r :: h :: _ <- pure sig.params | _ => Nothing
-  guard (workerHead r h && (isJust b.handoff || fst r == sig.retTy))
+  guard (workerHead r h && (isJust b.handoff || fst r == sig.retTy) && not (elem callee b.roots))
   pure (fst r)
 
 -- Switch arms are checked independently in the same incoming scope.
@@ -220,7 +222,6 @@ isHole : Ty -> Bool
 isHole (THolePtr _) = True
 isHole _ = False
 
-export
 workerInput : FnGraph -> Maybe (Ty, (UOpId, UOpId))
 workerInput fg = do
   r :: h :: _ <- fg.rootArgs | _ => Nothing
@@ -234,12 +235,15 @@ workerPair fg = do
   guard (ty == fg.retTy)
   pure pair
 
-scopeOf : FnId -> FnGraph -> DenseIndex UOpId (UOpNode, Nat) -> Check Scope
-scopeOf entry fg nodes = do
+scopeOf : List1 FnId -> Maybe Handoff -> FnGraph -> DenseIndex UOpId (UOpNode, Nat) -> Check Scope
+scopeOf roots lifted fg nodes = do
   Just root <- pure (lookupRegion fg.root fg.regions)
     | Nothing => Left (ErrUnverifiedEntry fg.root CFMissingDestinationEntry)
   let invalid : Check Scope
       invalid = Left (ErrUnverifiedCredit root.term CFInvalidDestinationEntry)
+      worker = \(r, h) => if exposedRoot roots fg then invalid else Right (Worker r h)
+  Nothing <- pure (lifted >>= \row => row.resume <|> map snd (workerInput fg))
+    | Just pair => worker pair
   let isEntryDup : UOpId -> UOpId -> Bool
       isEntryDup holeId d = case denseLookup d nodes of
         Just (dn, _) => dn.instr == InstDup && all (\v => v /= holeId && any (\a => a.argId == v) root.args) dn.src
@@ -256,10 +260,7 @@ scopeOf entry fg nodes = do
       let scope = Local k u h.argId
       if loop.kind == RgnLoop && k == dest && x == u && ordinary scope xs &&
          argSpec h == (n.ty, Owned) then Right scope else invalid
-    (_, [], r :: h :: _) =>
-      if isJust (workerPair fg) then if exposedRoot entry fg then invalid else Right (Worker r.argId h.argId)
-      else Right Entry
-    (_, [], _) => Right Entry
+    (_, [], _) => maybe (Right Entry) worker (workerPair fg)
     _ => invalid
 
 -- Each terminal names a single transfer. This is read backing for that
@@ -267,8 +268,8 @@ scopeOf entry fg nodes = do
 Payloads : Type
 Payloads = SS.SortedSet (UOpId, UOpId)
 
-inspect : LayoutTable -> FnId -> Callees -> Maybe Handoff -> FnGraph -> Check Payloads
-inspect layouts entry sigs lifted fg = do
+inspect : LayoutTable -> List1 FnId -> Callees -> Maybe Handoff -> FnGraph -> Check Payloads
+inspect layouts roots sigs lifted fg = do
   let (ns, regions) = runST (\s => do
         uses <- countNodeUsesTableST {s} (definitionCapacity fg) fg.nodes
         rs <- fromListNatMap (regionCapacity fg) (map (\r => (r.rgnId, r)) fg.regions)
@@ -276,12 +277,8 @@ inspect layouts entry sigs lifted fg = do
         nodes <- mapListST (\n => map (n,) (map (fromMaybe 0) (readIdTable uses n.nodeId))) fg.nodes
         blocks <- mapListST (\r => do active <- testBitST returns r.rgnId; pure (r, active)) fg.regions
         pure (denseFromKeyed (nodeId . fst) nodes, blocks))
-  scope <- case lifted of
-    Nothing => scopeOf entry fg ns
-    Just row => case row.resume <|> map snd (workerInput fg) of
-      Just (r, h) => Right (Worker r h)
-      Nothing => scopeOf entry fg ns
-  let b = InBody layouts fg scope ns sigs lifted
+  scope <- scopeOf roots lifted fg ns
+  let b = InBody layouts roots fg scope ns sigs lifted
   foldlM (\_, n => case n.instr of
     InstHole _ => Right ()
     InstFrameOp FrameFieldLoad _ => if isHole n.ty && not (maybe False (\h => elem n.nodeId h.restored) lifted)
@@ -394,7 +391,7 @@ destinationFree g facts = checkedRows g facts.ordinaryRows
 export
 data Destinations : (0 g : FnGraph) -> Type where
   Closed : (0 none : NoDestination g) -> Destinations g
-  Checked : (held : Payloads) -> (0 ok : inspect table entry sigs lifted g = Right held) -> Destinations g
+  Checked : (held : Payloads) -> (0 ok : inspect table roots sigs lifted g = Right held) -> Destinations g
 
 export
 anchored : Destinations g -> UOpNode -> UOpId -> Bool
@@ -402,11 +399,11 @@ anchored (Closed _) _ _ = False
 anchored (Checked held _) t u = SS.contains (t.nodeId, u) held
 
 export
-relocated : LayoutTable -> FnId -> Callees -> Handoff -> (g : FnGraph) -> PendingChecks g ->
+relocated : LayoutTable -> List1 FnId -> Callees -> Handoff -> (g : FnGraph) -> PendingChecks g ->
             Either OwnershipError (Destinations g)
-relocated table entry sigs row g facts with (destinationFree g facts)
+relocated table roots sigs row g facts with (destinationFree g facts)
   _ | EYes evidence = Right (Closed evidence)
-  _ | ENo _ with (inspect table entry sigs (Just row) g) proof ok
+  _ | ENo _ with (inspect table roots sigs (Just row) g) proof ok
     _ | Left err = Left err
     _ | Right held = Right (Checked held ok)
 
@@ -460,21 +457,21 @@ failedRow Refl impossible
 -- Structural and operand typing come from the linked graph. Verify the
 -- residual linear protocol before any frame transformation hides edges.
 export
-linkedRow : LayoutTable -> FnId -> Callees -> (g : FnGraph) -> PendingChecks g ->
+linkedRow : LayoutTable -> List1 FnId -> Callees -> (g : FnGraph) -> PendingChecks g ->
             (Destinations g -> Either OwnershipError a) -> Either (String, OwnershipError) a
-linkedRow layouts entry sigs g facts check with (destinationFree g facts)
+linkedRow layouts roots sigs g facts check with (destinationFree g facts)
   _ | EYes evidence = named g.fnName (check (Closed evidence))
-  _ | ENo _ with (inspect layouts entry sigs Nothing g) proof ok
+  _ | ENo _ with (inspect layouts roots sigs Nothing g) proof ok
     _ | Left err = Left (g.fnName, err)
     _ | Right held = named g.fnName (check (Checked held ok))
 
 -- An early success already excludes open destinations. Reuse it only
 -- for the identical charge operation, on this exact function.
 export
-0 initialPaid : (layouts : LayoutTable) -> (entry : FnId) -> (sigs : Callees) ->
+0 initialPaid : (layouts : LayoutTable) -> (roots : List1 FnId) -> (sigs : Callees) ->
                 (g : FnGraph) -> (check : Destinations g -> Either OwnershipError ()) ->
-                initialRow g check = Right () -> linkedRow layouts entry sigs g (pendingChecks g) check = Right ()
-initialPaid layouts entry sigs g check paid with (destinationFree g (pendingChecks g))
+                initialRow g check = Right () -> linkedRow layouts roots sigs g (pendingChecks g) check = Right ()
+initialPaid layouts roots sigs g check paid with (destinationFree g (pendingChecks g))
   _ | ENo _ = void (failedRow paid)
   _ | EYes evidence with (check (Closed evidence))
     _ | Left _ = void (failedRow paid)

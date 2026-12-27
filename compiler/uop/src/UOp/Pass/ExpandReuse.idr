@@ -11,6 +11,7 @@ import Data.SortedMap.Dependent as DM
 import Data.DPair
 import Data.Nat
 import Data.List
+import Data.List1
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap as SM
@@ -1304,7 +1305,7 @@ verifySpecializations layoutTable m linked = do
     collect sigs suspending (g :: gs) = do
       let keep = factAt suspending g.fnId
       let facts = pendingChecks g
-      balance <- linkedRow layoutTable m.entry sigs g facts (recordSites keep layoutTable sigs g facts)
+      balance <- linkedRow layoutTable m.roots sigs g facts (recordSites keep layoutTable sigs g facts)
       Element rest same <- collect sigs suspending gs
       Right (Element ((g ** balance) :: rest) (cong (g ::) same))
 
@@ -1313,21 +1314,21 @@ verifyRestored : FrameRights -> LayoutTable -> Callees -> (fg : FnGraph) ->
                  PendingChecks fg -> Destinations fg -> Either OwnershipError ()
 verifyRestored = expanded audit ()
 
-specialized : LayoutTable -> FnId -> Callees -> FnGraph -> Either (String, OwnershipError) ()
-specialized layouts entry sigs f =
+specialized : LayoutTable -> List1 FnId -> Callees -> FnGraph -> Either (String, OwnershipError) ()
+specialized layouts roots sigs f =
   let facts = pendingChecks f in
-  linkedRow layouts entry sigs f facts (verifyRestored noFrameRights layouts sigs f facts)
+  linkedRow layouts roots sigs f facts (verifyRestored noFrameRights layouts sigs f facts)
 
 -- Without a shallow reset, the two walks have identical rights, layout,
 -- tag map and signature environment. A successful standalone check has
 -- also proved the absence of any open destination.
-0 kept : (table : LayoutTable) -> (entry : FnId) -> (sigs : Callees) ->
+0 kept : (table : LayoutTable) -> (roots : List1 FnId) -> (sigs : Callees) ->
          (f : FnGraph) -> NoShallow f -> verifyIndexed table sigs f = Right () ->
-         specialized table entry sigs f = Right ()
-kept table entry sigs f none ok =
-  trans (cong (\tags => linkedRow table entry sigs f (pendingChecks f)
+         specialized table roots sigs f = Right ()
+kept table roots sigs f none ok =
+  trans (cong (\tags => linkedRow table roots sigs f (pendingChecks f)
                   (checkBalance audit () noFrameRights table tags sigs f)) noTags)
-        (initialPaid table entry sigs f (checkBalance audit () noFrameRights table SM.empty sigs f) ok)
+        (initialPaid table roots sigs f (checkBalance audit () noFrameRights table SM.empty sigs f) ok)
   where
     0 noTags : resetTags ExpandReuse.noFrameRights.origins table f (pendingChecks f) = SM.empty
     noTags = rewrite trans (sym (pendingChecks f).exactResets) none in Refl
@@ -1342,15 +1343,15 @@ checkSpecializations : (table : LayoutTable) -> (m : UIRModule) ->
                        (linked : LinkedProof PhPostMemory imports (revisedModule m r)) ->
                        Subset (Either (String, OwnershipError) ())
                          (\answer => answer = firstResult
-                           (specialized table m.entry (linkedSignatures linked)) r.bodies)
+                           (specialized table m.roots (linkedSignatures linked)) r.bodies)
 checkSpecializations table m prior (Accepted _ _ paid) r admission =
-  Element (firstResult (specialized table m.entry (linkedSignatures admission)) r.pending) exact
+  Element (firstResult (specialized table m.roots (linkedSignatures admission)) r.pending) exact
   where
-    0 exact : firstResult (specialized table m.entry (linkedSignatures admission)) r.pending =
-              firstResult (specialized table m.entry (linkedSignatures admission)) r.bodies
+    0 exact : firstResult (specialized table m.roots (linkedSignatures admission)) r.pending =
+              firstResult (specialized table m.roots (linkedSignatures admission)) r.bodies
     exact =
       rewrite revisedSignatures m r prior admission in
       residual (verifyIndexed table (linkedSignatures prior))
-               (specialized table m.entry (linkedSignatures prior))
-               (kept table m.entry (linkedSignatures prior))
+               (specialized table m.roots (linkedSignatures prior))
+               (kept table m.roots (linkedSignatures prior))
                r.edits paid

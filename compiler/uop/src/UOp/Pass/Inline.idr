@@ -625,7 +625,7 @@ Reentries = SM.SortedMap FnId History
 
 record STInlineEnv (0 s : Type) where
   constructor MkSTInlineEnv
-  entry         : FnId
+  roots         : List1 FnId
   end           : Bound Functions
   sums          : List (Nat, List (List Ty))
   sumTbl        : ConstructorRows
@@ -1799,7 +1799,7 @@ inherit g args vs = do
 supplies : STInlineEnv s -> List (List FnId) -> ST s (List (FnId, Sites))
 supplies env components = do
   bodies <- map (map (.graph)) (valuesNatMap env.fnsTbl)
-  let d = observeCalls (MkUIRModule env.entry env.end env.sums [] bodies)
+  let d = observeCalls (MkUIRModule env.roots env.end env.sums [] bodies)
   inputs <- newSTTable env.end
   payloads <- newSTVec 0
   work <- newSTRef (the (List (FnId, Sites)) [])
@@ -1915,7 +1915,7 @@ inlineRound src noteCfg plan (pinned, reentries) = runST (\s => do
   retained <- carriersST hasUniqueSumParam mod edges
   components <- callComponentsST edges
   stats <- newSTRef ({ joinsSimplified := !(readSTRef j0Ref) } plan.stats)
-  let env = MkSTInlineEnv mod.entry mod.nextFn mod.sums plan.rows p0.declared table fixed retained
+  let env = MkSTInlineEnv mod.roots mod.nextFn mod.sums plan.rows p0.declared table fixed retained
               !(newSTTable mod.nextFn) !(newSTTable mod.nextFn) stats !(newOptNoteLog noteCfg) !(newSTRef reentries)
   forEachST plan.fixed (\i => setBitST fixed i >> setBitST retained i)
   forEachST pinned (setBitST retained)

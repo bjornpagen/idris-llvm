@@ -126,7 +126,7 @@ requests : (hw : HwTarget) -> RawStream s -> List (Capture hw) -> IO (Either Str
 requests _ _ [] = pure (Right ())
 requests hw stream (Element src _ :: fs) = do
   let m = src.input.mod
-      payload = encodeRequestHeader hw src ++ encodeListElems (encodeFnBody (moduleBodies m)) m.fns
+      payload = encodeRequestHeader hw src ++ encodeListElems encodeFnBody m.fns
       n = length payload
   Right buf <- materialize (extent n <+> Put n (\b,i => fillBuf b i payload $> True))
     | Left e => pure (Left e)

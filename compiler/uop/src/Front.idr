@@ -3,6 +3,7 @@
 module Front
 
 import Data.List
+import Data.List1
 import Data.List.Quantifiers
 import Core.Context
 import Core.FC
@@ -11,7 +12,6 @@ import Front.Diag
 import Hash.KT128
 import Idris.Snapshot
 import UOp.Arena
-import UOp.Contract
 import UOp.ExtSym
 import UOp.Schedule.Apply
 import UOp.Schedule.Spec
@@ -112,29 +112,28 @@ namespace Lower
 
   -- The first call takes its signature from the completed root itself.
   -- A library also applies any remaining closure groups inside the ABI.
-  export wrap : FC -> BuiltBody -> Adapters image -> Bound Functions -> Either FrontErr (BuiltBody, List BuiltBody, Bound Functions)
+  export wrap : FC -> BuiltBody -> Adapters image -> Bound Functions -> Either FrontErr (List1 BuiltBody, Bound Functions)
   wrap fc worker RunAction start = do
     let (self, end) = allot start
-        (_, b) = initFnBuilder (MkFnInfo self "idris_main" [] TUnit)
+        (_, b) = initFnBuilder (MkFnInfo self ("entry_" ++ show self) [] TUnit)
         info = bodyInfo worker
     (value, b1) <- emitCall (fcToLoc fc) info [] b
     let (result, b2) = case info.retTy of TUnit => (value, b1); _ => emitConst CUnit b1
-    pure (!(finish fc [] result [] b2), [], end)
-  wrap fc worker (Operations first more) start = go 0 start (bodyInfo worker, first) more
+    pure (!(finish fc [] result [] b2) ::: [], end)
+  wrap fc worker (Operations first more) start = go start (bodyInfo worker, first) more
     where
-      go : Nat -> Bound Functions -> (FnInfo, List ClosHandle, Ty) -> List (FnInfo, List ClosHandle, Ty) ->
-           Either FrontErr (BuiltBody, List BuiltBody, Bound Functions)
-      go i bound (info, groups, ret) rest = do
+      go : Bound Functions -> (FnInfo, List ClosHandle, Ty) -> List (FnInfo, List ClosHandle, Ty) ->
+           Either FrontErr (List1 BuiltBody, Bound Functions)
+      go bound (info, groups, ret) rest = do
         let (self, end) = allot bound
             params = map (\(t, _) => (t, Owned)) (info.paramTys ++ concatMap (.argParams) groups)
-            (args, b) = initFnBuilder (MkFnInfo self (libraryRoot i) params ret)
+            (args, b) = initFnBuilder (MkFnInfo self ("entry_" ++ show self) params ret)
             (direct, trailing) = splitAt (length info.paramTys) args
         (value, b1) <- emitCall (fcToLoc fc) info direct b
         top <- finish fc groups value trailing b1
         case rest of
-          [] => Right (top, [], end)
-          x :: xs => do (next, others, final) <- go (S i) end x xs
-                        Right (top, next :: others, final)
+          [] => Right (top ::: [], end)
+          x :: xs => mapFst (List1.cons top) <$> go end x xs
 
   export
   data Admission : CheckedWorld -> ImageKind -> VerifiedModule PhPreDefunc imports -> Interpretation -> Type where
@@ -144,10 +143,10 @@ namespace Lower
              (0 worker : BuiltBody) -> (0 source : Specialized owner (executes image) worker) ->
              (0 others : List BuiltBody) -> (0 workers : All (Accounted world) (worker :: others)) ->
              (0 plan : Adapters image) -> (0 targets : attached (worker :: others) plan) ->
-             (0 start : Bound Functions) -> (0 first : BuiltBody) -> (0 rest : List BuiltBody) -> (0 raw : UIRModule) ->
-             (0 wrapped : wrap gd.location worker plan start = Right (first, rest, raw.nextFn)) ->
-             (0 selected : raw.entry = (bodyGraph first).fnId) ->
-             (0 bodies : List BuiltBody) -> (0 listed : bodies = worker :: (others ++ first :: rest)) ->
+             (0 start : Bound Functions) -> (0 wrappers : List1 BuiltBody) -> (0 raw : UIRModule) ->
+             (0 wrapped : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
+             (0 selected : raw.roots = map ((.fnId) . bodyGraph) wrappers) ->
+             (0 bodies : List BuiltBody) -> (0 listed : bodies = worker :: (others ++ forget wrappers)) ->
              (0 exact : raw.fns = assembled bodies) ->
              (0 place : FnId -> Either WireError FnId) ->
              (0 numbering : numbered raw = Right (checked.mod, place)) ->

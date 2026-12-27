@@ -239,7 +239,7 @@ printModuleAscii m =
         "clos #" ++ show cid ++ " = ("
         ++ joinBy ", " (map showParam sig.argParams)
         ++ ") -> " ++ show sig.resTy ++ "\n"
-  in fastConcat ("; entry f" :: show m.entry :: "\n"
+  in fastConcat ("; roots " :: joinBy ", " (map (\fn => "f" ++ show fn) (forget m.roots)) :: "\n"
                  :: (map showSum m.sums
                      ++ map showClos (zip [0 .. length m.closures] m.closures)
                      ++ map printFn m.fns))

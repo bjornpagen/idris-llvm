@@ -47,7 +47,7 @@ claim hw src =
               LibraryImage api => libraryMagic ++ encodeNat (length api) ++ api
       facts = src.interpretation
       run = src.intent in
-  abi ++ [0x55, 0x49, 0x52, 0x51, 20, concreteTargetCode t] ++ output run.artifact ++
+  abi ++ [0x55, 0x49, 0x52, 0x51, 21, concreteTargetCode t] ++ output run.artifact ++
   encodeString run.programName ++
   maybe [] (\p => [gpuProfileCode p]) (executionProfile t) ++ encodeString src.origin ++
   encodeNat run.units ++ encodeMaybe (encodeNat . budgetProcesses) run.tools ++
@@ -98,7 +98,7 @@ public export
 CanonicalCapture : (hw : HwTarget) -> SourceGraph hw imports -> Type
 CanonicalCapture hw src =
   let m = src.input.mod in
-  (encodeRequestHeader hw src ++ encodeListElems (encodeFnBody (moduleBodies m)) m.fns = claim hw src ++ encodeModule m,
+  (encodeRequestHeader hw src ++ encodeListElems encodeFnBody m.fns = claim hw src ++ encodeModule m,
    decodeModule (encodeModule m) = Right m)
 
 export
@@ -111,6 +111,6 @@ captureProof hw src = do
   _ <- mapFst ErrRequestWire (wireStringRoundtrip src.intent.programName)
   Because body <- mapFst ErrRequestWire (wireModuleRoundtrip m)
   Right (Because (pushed (claim hw src) {bs = encodeModuleHeader m []} $
-    cong (uirModMagic ++) $ pushed (encodeFnRef (moduleBodies m) m.entry) $
+    cong (uirModMagic ++) $ pushed (encodeRoots m.roots) $
     pushed (encodeList encodeSumDecl m.sums) $ pushed (encodeList encodeClosSig m.closures) $
     pushed (encodeNat (length m.fns)) Refl, body))

@@ -239,6 +239,16 @@ export
 emissionModule : PipelineResult imports chip admitted -> UIRModule
 emissionModule res = res.postTail.mod
 
+-- The memory path belongs to the settled transfer, including its chosen
+-- demands. The promotion observation bridges the two logical revisions.
+export 0 emissionRoots : {0 src : SourceGraph hw imports} -> (p : PipelineResult imports hw src) ->
+                         (emissionModule p).roots = src.input.mod.roots
+emissionRoots p =
+  let path = p.physical in
+  trans (revisionRoots (compose (directMemory path.settled) path.framed)) $
+  trans (revisionRoots path.routed) $
+  trans (cong (.roots) (promotedGraph path.cells)) (revisionRoots (compose path.prior path.promoted))
+
 export
 emissionRoles : PipelineResult imports chip admitted -> FnFacts FrameRole
 emissionRoles res = res.roles

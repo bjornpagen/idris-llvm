@@ -10,7 +10,6 @@ import Data.Maybe
 import Data.SortedSet
 import Linear.ST
 import UOp.Arena
-import UOp.Contract
 import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.STTables
@@ -22,8 +21,8 @@ import UOp.Types
 
 ||| Called from outside the module.
 export
-exposedRoot : FnId -> FnGraph -> Bool
-exposedRoot entry f = f.fnId == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName || isGpuKernelFn f
+exposedRoot : List1 FnId -> FnGraph -> Bool
+exposedRoot roots f = elem f.fnId roots
 
 export
 indexFnsST : UIRModule -> ST s (STMap FnId s FnGraph)

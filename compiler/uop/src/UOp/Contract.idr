@@ -7,19 +7,9 @@ module UOp.Contract
 import Data.List
 import Data.String
 import Data.SortedSet as Set
-import UOp.HashName
 import UOp.Wire
 
 %default total
-
--- Separate from source names and from the names of specialized functions.
-export
-libraryRoot : Nat -> String
-libraryRoot n = "idris_export_" ++ show n
-
-export
-isLibraryRoot : String -> Bool
-isLibraryRoot = fastHasPrefix "idris_export_"
 
 public export
 libraryMagic : List Bits8

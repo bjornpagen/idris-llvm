@@ -369,7 +369,7 @@ auditFrames layouts counted m linked loans = do
       Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
         | Just n => Left (ErrUnverifiedCredit n.nodeId CFUnmatchedFrameOp)
       let facts = pendingChecks g
-      ok <- relocated layouts m.entry sigs c.passed g facts
+      ok <- relocated layouts m.roots sigs c.passed g facts
       let pins = foldl (\m, grant => let (u, roots) = terminalGrant grant in SM.insert u roots m) SM.empty grants
           rights = { grants := pins, via := via } c.rights
       verifyRestored rights layouts sigs g facts ok

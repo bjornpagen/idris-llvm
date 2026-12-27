@@ -422,6 +422,11 @@ data DirectReceipt : {0 src : SourceGraph hw imports} -> (0 returns : DirectRetu
     (0 path : MemoryPath src table (demandProgram selected) original credits) -> (0 paid : FrameReceipt linked loans) ->
     (0 ok : auditReturns returns m loans = Right ()) -> DirectReceipt returns linked loans
 
+export 0 directMemory : {0 returns : DirectReturns src calls selected} -> {0 loans : FrameLoans table original credits m} ->
+                        DirectReceipt returns linked loans ->
+                        Revision src (Just table) PhPostArrays PhPostTRMC (demandProgram selected) original
+directMemory (Settled _ _ path _ _) = compose path.allocated (compose path.reused path.loops)
+
 export
 checkDirectReturns : {0 src : SourceGraph hw imports} -> (returns : DirectReturns src calls selected) ->
   (m : UIRModule) -> {0 linked : LinkedProof PhPostFrames imports m} -> (loans : FrameLoans table original credits m) ->

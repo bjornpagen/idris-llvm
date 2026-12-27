@@ -542,7 +542,7 @@ initFlowCtxST m families = do
     let fi = fg.fnId
     insertST fnParamsTbl fi []
     markCompoundST opaqueCids fg.retTy
-    let mustPin = exposedRoot m.entry fg
+    let mustPin = exposedRoot m.roots fg
     whenJustST (fastRootRegion fg) (\root => do
       psRef <- newSTRef (the (List (Nat, Nat, UOpId, Nat)) [])
       forEachST (indexFrom 0 root.args) (\(pos, a) => do

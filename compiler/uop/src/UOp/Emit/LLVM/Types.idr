@@ -344,7 +344,7 @@ record STPhi (0 s : Type) where
   constructor MkSTPhi
   reg      : String
   ty       : LlvmTy
-  incoming : STVec s (String, Nat, String)
+  incoming : STVec s (Nat, LlvmVal, String)
 
 public export
 record STBlock (0 s : Type) where
@@ -393,6 +393,10 @@ newSTFnBuf = do
   as <- newSTVec 4
   pure (MkSTFnBuf nr cb bs as)
 
+-- A second operand occurrence retires the candidate, even in the same user.
+public export
+data CmpUse = UnusedCmp | EqualAt UOpId | UnequalAt UOpId | FusedCmp
+
 ||| Reusable per-function lowering scratch tables allocated once per module and
 ||| cleared on entry and exit of each assigned function.
 public export
@@ -410,8 +414,7 @@ record FnScratch (0 s : Type) where
   bfsChildMap  : STMap RegionId s (List RegionId)
   views        : STMap UOpId s StridedView
   bfsQueue     : STVec s RegionId
-  bigCmpEqOnly : STMap UOpId s ()
-  bigCmpEqRes  : STMap UOpId s LlvmVal
+  comparisons  : STMap UOpId s CmpUse
 
 newFnScratch : ST s (FnScratch s)
 newFnScratch = do
@@ -427,9 +430,7 @@ newFnScratch = do
   bc <- newSTTable emptyBound
   views <- newSTTable emptyBound
   bq <- newSTVec 32
-  bce <- newSTTable emptyBound
-  bcr <- newSTTable emptyBound
-  pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc views bq bce bcr)
+  pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc views bq !(newSTTable emptyBound))
 
 ||| Fold a vector from its last element to its first, emptying it.
 export
@@ -442,17 +443,30 @@ drainBackST vec step acc = lenSTVec vec >>= go acc
       Just x  => do next <- step k x acc; go next k
       Nothing => go acc k
 
+-- Match the sorted edge multisets. Parallel edges carry one typed SSA value.
+matchesPhi : LlvmTy -> List Nat -> List (Nat, LlvmVal, String) -> Bool
+matchesPhi _ [] [] = True
+matchesPhi ty (p :: ps) ((q, v, lbl) :: rest) =
+  let agrees = case rest of [] => True; (r, w, l) :: _ => q /= r || (v.repr == w.repr && lbl == l)
+  in p == q && ty == v.ty && agrees && matchesPhi ty ps rest
+matchesPhi _ _ _ = False
+
 ||| The text of the blocks that the entry reaches. Its pieces are listed from
 ||| the last to the first, so each is copied once, into the finished text.
-renderFnBufST : STFnBuf s -> Maybe Nat -> ST s (List String)
-renderFnBufST fb loc = do
-  wl <- newVisitWorklist !(lenSTVec fb.blocks)
+renderFnBufST : STFnBuf s -> STRef s (Maybe AdmitError) -> Maybe Nat -> ST s (List String)
+renderFnBufST fb errors loc = do
+  size <- lenSTVec fb.blocks
+  wl <- newVisitWorklist size
+  incoming <- newSTNatMap {a = List Nat} size
+  let reject : AdmitError -> ST s ()
+      reject err = modifySTRef errors (<|> Just err)
   ignore (pushWorklist wl 0)
   drainVisitOnce wl (\bid => do
     mbb <- readSTVec fb.blocks bid
     whenJustST mbb (\bb => do
-      mt <- readSTRef bb.termRef
-      whenJustST mt (\tm => pushAllWorklist wl tm.succs)))
+      whenJustST !(readSTRef bb.termRef) (\tm => forEachST tm.succs (\dest => do
+        consNatMap incoming dest bid
+        ignore (pushWorklist wl dest)))))
   let reached = testBitST (visitedSet wl)
       suffix = maybe "" (\lid => ", !dbg !" ++ show lid) loc
       line : String -> List String -> List String
@@ -462,14 +476,18 @@ renderFnBufST fb loc = do
   blocks <- drainBackST fb.blocks (\bid, bb, below => do
     live <- reached bid
     ifST (not live) (pure below) $ do
-      term <- readSTRef bb.termRef
-      insts <- lines bb.insts (maybe ("  unreachable\n" ::) (line . (.line)) term below)
+      Just term <- readSTRef bb.termRef | Nothing => do reject (ErrUnterminatedBlock bb.label); pure below
+      insts <- lines bb.insts (line term.line below)
       start <- ifST (bid == 0) (lines fb.entryAllocas insts) (pure insts)
       phis <- drainBackST bb.phis (\_, pn, rest => do
-        edges <- drainBackST pn.incoming (\_, (val, pred, lbl), more => do
-          known <- reached pred
-          pure (if known then ("[ " ++ val ++ ", " ++ lbl ++ " ]") :: more else more)) []
-        let from = if isNil edges then "[ poison, %entry ]" else fastJoinBy ", " edges
+        edges <- drainBackST pn.incoming (\_, edge, more => do
+          known <- reached (fst edge)
+          pure (if known then edge :: more else more)) []
+        preds <- lookupNatMap incoming bid
+        let ordered = sortBy (\a, b => compare (fst a) (fst b)) edges
+        let True = maybe False (\ps => matchesPhi pn.ty (sort ps) ordered) preds
+          | False => do reject (ErrInvalidPhi bb.label pn.reg); pure rest
+        let from = fastJoinBy ", " (map (\(_, v, lbl) => "[ " ++ v.repr ++ ", " ++ lbl ++ " ]") edges)
         pure ("  " :: pn.reg :: " = phi " :: showLlvmTy pn.ty :: " " :: from :: "\n" :: rest)) start
       pure (bb.label :: ":\n" :: phis)) ["}\n"]
   pure ("\n" :: blocks)
@@ -646,9 +664,6 @@ namespace FnCtx
   public export (.rgnEntryBB)  : FnCtx s -> STMap RegionId s (STBlock s)
   (.rgnEntryBB) fc = fc.scratch.rgnEntryBB
 
-  public export (.bigCmpEqRes) : FnCtx s -> STMap UOpId s LlvmVal
-  (.bigCmpEqRes) fc = fc.scratch.bigCmpEqRes
-
 resetFnScratch : FnScratch s -> ST s ()
 resetFnScratch sc = do
   clearNatMap sc.nodeMap; clearNatMap sc.argMap; clearNatMap sc.rgnMap
@@ -656,7 +671,7 @@ resetFnScratch sc = do
   writeSTRef sc.scopeDepth 0
   clearNatMap sc.rgnEntryBB; clearNatMap sc.rgnPhis
   clearNatMap sc.bfsChildMap; clearNatMap sc.views; clearSTVec sc.bfsQueue
-  clearNatMap sc.bigCmpEqOnly; clearNatMap sc.bigCmpEqRes
+  clearNatMap sc.comparisons
 
 -- Arguments and instruction results share an ID space. Only results
 -- have an instruction to inspect when choosing a lowering.
@@ -885,7 +900,7 @@ unsizedCtors uir lays = do
               orig <- case mTok of
                 Just (Result _) => localTokOriginST lays defs tok
                 Just (Argument rId _) =>
-                  ifST (rId == fg.root && fg.fnId /= uir.entry)
+                  ifST (rId == fg.root && not (elem fg.fnId uir.roots))
                     (pure (case findRootArgIdx tok rootArgs of
                        Just k => fromMaybe TokUnknown (SM.lookup (fg.fnId, k) paramMap)
                        Nothing => TokUnknown))
@@ -1163,7 +1178,7 @@ beginBlocks mod = MkEmitCtx mod <$> newSTFnBuf
 
 export
 finishBlocks : EmitCtx s -> Maybe Nat -> ST s (List String)
-finishBlocks ctx = renderFnBufST ctx.fb
+finishBlocks ctx = renderFnBufST ctx.fb (buffers ctx.mod).errRef
 
 export
 withHelperFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
@@ -1269,7 +1284,7 @@ createPhi ctx ty tag = do
 
 public export
 addPhiIncoming : STPhi s -> LlvmVal -> STBlock s -> ST s ()
-addPhiIncoming phi val pred = ignore (pushSTVec phi.incoming (val.repr, pred.bbId, pred.labelRef))
+addPhiIncoming phi val pred = ignore (pushSTVec phi.incoming (pred.bbId, val, pred.labelRef))
 
 -- Structured loops use the enclosing region emitter.
 

@@ -95,33 +95,6 @@ lookupSrcTy : FnCtx s -> List UOpId -> ST s (Maybe Ty)
 lookupSrcTy fc (s0 :: _) = lookupValueTy fc s0
 lookupSrcTy _  []        = pure Nothing
 
-public export
-emitBigEq : EmitCtx s -> LlvmVal -> LlvmVal -> ST s LlvmVal
-emitBigEq ctx va vb = do
-  eqBB <- getInsertBlock ctx
-  chkBB <- mkBB ctx "bigeq.chk"
-  slowBB <- mkBB ctx "bigeq.slow"
-  doneBB <- mkBB ctx "bigeq.done"
-  same <- emitICmp ctx "eq" va vb
-  emitCondBr ctx same doneBB chkBB
-  setInsertPoint ctx chkBB
-  orV <- emitBinOp ctx "or" va vb
-  low <- emitBinOp ctx "and" orV (ci64 1)
-  hasSmall <- emitICmp ctx "ne" low (ci64 0)
-  emitCondBr ctx hasSmall doneBB slowBB
-  setInsertPoint ctx slowBB
-  cmpFn <- declRt ctx.mod "idris_rt_big_cmp" lI32 [lI64, lI64] EffReadOnly False False False
-  c32 <- emitCall ctx CCC lI32 cmpFn [va, vb]
-  slowRes <- emitICmp ctx "eq" c32 (ci32 0)
-  slowEndBB <- getInsertBlock ctx
-  emitBr ctx doneBB
-  setInsertPoint ctx doneBB
-  (resPhi, resVal) <- createPhi ctx lI1 "bigeq.r"
-  addPhiIncoming resPhi (boolVal True) eqBB
-  addPhiIncoming resPhi (boolVal False) chkBB
-  addPhiIncoming resPhi slowRes slowEndBB
-  pure resVal
-
 -- Every op names the operands it takes, so only their number can be wrong.
 data Lowering : Type -> Type where
   Unary   : (LlvmVal -> ST s LlvmVal) -> Lowering s
@@ -148,16 +121,6 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
     math name = Unary (\a => intrinsic name a [a])
     binary : String -> Lowering s
     binary = Binary . emitBinOp ctx
-    -- A comparison of a big-integer comparison with zero was already emitted as equality.
-    equality : Bool -> LlvmVal -> LlvmVal -> ST s LlvmVal
-    equality same a b = do
-      known <- case (nd.src, a.kind, b.kind) of
-        ([u, _], _, VKConstInt 0) => lookupNatMap fc.bigCmpEqRes u
-        ([_, u], VKConstInt 0, _) => lookupNatMap fc.bigCmpEqRes u
-        _ => pure Nothing
-      case known of
-        Just eq => if same then pure eq else emitBinOp ctx "xor" eq (boolVal True)
-        Nothing => emitICmp ctx (if same then "eq" else "ne") a b
     emitSignedShift : EmitCtx s -> Bool -> Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal
     emitSignedShift ctx isLeft bw s0 s1 = do
       let zero = mkConstInt bw 0
@@ -293,8 +256,8 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
     lowering AluAnd = binary "and"
     lowering AluOr = binary "or"
     lowering AluXor = binary "xor"
-    lowering AluEq = Binary (equality True)
-    lowering AluNe = Binary (equality False)
+    lowering AluEq = Binary (emitICmp ctx "eq")
+    lowering AluNe = Binary (emitICmp ctx "ne")
     lowering AluSLt = Binary (emitICmp ctx "slt")
     lowering AluSLe = Binary (emitICmp ctx "sle")
     lowering AluULt = Binary (emitICmp ctx "ult")

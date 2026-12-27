@@ -155,6 +155,13 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
   NoPulls : {0 m : UIRModule} -> (0 idle : allList (isNothing . arrayWork) m.fns = True) ->
             Revision src Nothing PhPostDefunc PhPostArrays m m
 
+export 0 revisionRoots : {0 x, y : UIRModule} -> Revision src place p q x y -> y.roots = x.roots
+revisionRoots Still = Refl
+revisionRoots (Chain left right) = trans (revisionRoots right) (revisionRoots left)
+revisionRoots (Bodies {m = MkUIRModule _ _ _ _ _} _) = Refl
+revisionRoots (NoClosures _ _) = Refl
+revisionRoots (NoPulls _) = Refl
+
 export
 0 alreadyClosed : (src : SourceGraph hw imports) -> defuncIdle src.input.mod = True -> out = src.input.mod ->
                   Revision src Nothing PhPreDefunc PhPostDefunc src.input.mod out

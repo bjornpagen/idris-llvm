@@ -751,5 +751,5 @@ runFrameCyclePlanningWithStats src mod0 layouts counted = runST (\s => do
   acts <- toListSTVec evidence
   last <- readSTRef next
   parts <- readSTRef roles
-  pure (Right (Revised (MkUIRModule mod0.entry last mod0.sums mod0.closures (map graph rows) **
+  pure (Right (Revised (MkUIRModule mod0.roots last mod0.sums mod0.closures (map graph rows) **
                (stats, Delivered acts (factsFrom Direct last parts) rows Refl)))))

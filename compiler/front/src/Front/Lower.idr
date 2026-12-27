@@ -513,32 +513,32 @@ lowerModule inputs entry world path = do
           Right () <- auditAfterLower mainMod mainDef | Left err => failE err
           stFin <- get LSt
           when doTrace $ coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stFin.nextFn.size ++ " fns, " ++ show stFin.nextSum ++ " sums"))
-          Right (Element (first, rest, end) made) <- pure (wrapped (wrap mainDef.location worker plan stFin.nextFn))
+          Right (Element (wrappers, end) made) <- pure (wrapped (wrap mainDef.location worker plan stFin.nextFn))
             | Left err => failE err
           Just signatures <- pure (closureSignatures stFin.closTable)
-            | Nothing => failE (ErrInternal (bodyGraph first).fnName Misfit)
+            | Nothing => failE (ErrInternal (bodyGraph (head wrappers)).fnName Misfit)
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
               support = values stFin.bodies
-              bodies = worker :: (support ++ first :: rest)
+              bodies = worker :: (support ++ forget wrappers)
               allFns = assembled bodies
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => pure (finishSource owner localRoot image worker support plan stFin.nextFn first rest bodies
-                                (MkUIRModule (bodyGraph first).fnId end allSums signatures allFns) made Refl Refl Refl)
+            Right () => pure (finishSource owner localRoot image worker support plan stFin.nextFn wrappers bodies
+                                (MkUIRModule (map ((.fnId) . bodyGraph) wrappers) end allSums signatures allFns) made Refl Refl Refl)
   where
     finishSource : {0 gd : GlobalDef} -> (0 owner : Declaration world gd) ->
                    (0 localRoot : (producerModule owner == worldRoot world) = True) ->
                    (image : ImageKind) -> (0 worker : BuiltBody) -> (0 support : List BuiltBody) ->
-                   (0 plan : Adapters image) -> (0 start : Bound Functions) -> (0 first : BuiltBody) ->
-                   (0 rest : List BuiltBody) -> (bodies : List BuiltBody) -> (raw : UIRModule) ->
-                   (0 made : wrap gd.location worker plan start = Right (first, rest, raw.nextFn)) ->
-                   (0 selected : raw.entry = (bodyGraph first).fnId) ->
-                   (0 listed : bodies = worker :: (support ++ first :: rest)) -> (0 exact : raw.fns = assembled bodies) ->
+                   (0 plan : Adapters image) -> (0 start : Bound Functions) -> (0 wrappers : List1 BuiltBody) ->
+                   (bodies : List BuiltBody) -> (raw : UIRModule) ->
+                   (0 made : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
+                   (0 selected : raw.roots = map ((.fnId) . bodyGraph) wrappers) ->
+                   (0 listed : bodies = worker :: (support ++ forget wrappers)) -> (0 exact : raw.fns = assembled bodies) ->
                    (0 source : Specialized owner (executes image) worker) ->
                    (0 workers : All (Accounted world) support) ->
                    (0 targets : attached (worker :: support) plan) -> Either FrontErr (Translation inputs world)
-    finishSource owner localRoot image worker support plan start first rest bodies raw made selected listed exact
+    finishSource owner localRoot image worker support plan start wrappers bodies raw made selected listed exact
                  source workers targets with (numbered raw) proof numbering
       _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
       _ | Right (m, place) with (checkLinked PhPreDefunc inputs.leaves m)
@@ -551,5 +551,5 @@ lowerModule inputs entry world path = do
               _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
               _ | Right uses = Right (Element (Translated {world} (execution inputs) image path (MkVerifiedModule m linked)
                     (Interpreted (producerKeys world) uses)
-                    (Issued owner localRoot Refl worker source support (Worker source :: workers) plan targets start first rest raw made
+                    (Issued owner localRoot Refl worker source support (Worker source :: workers) plan targets start wrappers raw made
                             selected bodies listed exact place numbering labels root opened sites)) (Refl, Refl))

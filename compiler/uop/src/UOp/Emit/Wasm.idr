@@ -5,6 +5,7 @@
 module UOp.Emit.Wasm
 
 import Data.List
+import Data.List.Elem
 import Data.Maybe
 import Data.Nat
 import Data.String
@@ -14,6 +15,7 @@ import UOp.Bits
 import UOp.Contract
 import UOp.Emit.Error
 import UOp.Emit.LLVM.Constants
+import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Types
 import UOp.Emit.Stack
 import UOp.ExtSym
@@ -93,21 +95,18 @@ record Exported where
   arguments : List Field
   reply : Reply
 
-roots : Exported -> List Field
-roots e = e.arguments ++ case e.reply of
+wireFields : Exported -> List Field
+wireFields e = e.arguments ++ case e.reply of
   Direct f => [f]
   Fallible l r => [l.payload, r.payload]
 
-signature : ModCtx s -> (WireOp,FnId) -> Either CompileError Exported
+signature : ModCtx s -> (WireOp, FnId) -> Either CompileError Exported
 signature ctx (op,root) = do
-  Just sig <- pure (factAt ctx.fnSigs root)
-    | Nothing => refuse (libraryRoot op.id) RefMissingLibraryRoot
-  let name = sig.graph.fnName
-      params = sig.graph.params
-  True <- pure (length op.args == length params) | False => refuse name RefContractArityMismatch
-  args <- traverse (uncurry (checkField ctx.layouts name)) (zip op.args (map fst params))
-  result <- replyOf ctx.layouts sig.graph op.result op.failure
-  pure (MkExported op.id sig args result)
+  Just sig <- pure (factAt ctx.fnSigs root) | Nothing => refuse (invokeName op.id) RefMissingLibraryRoot
+  let f = sig.graph
+  unless (length op.args == length f.params) (refuse f.fnName RefContractArityMismatch)
+  args <- traverse (uncurry (checkField ctx.layouts f.fnName)) (zip op.args (map fst f.params))
+  MkExported op.id sig args <$> replyOf ctx.layouts f op.result op.failure
 
 -- Target-specific runtime dependencies have to be known before linking.
 -- Heap cells, internal algebraic data and the frame stack all live in
@@ -357,17 +356,25 @@ boundary ctx define ops ds =
       ["call" ++ i ++ ":", "%r" ++ i ++ " = call i32 @" ++ invokeName op.index ++ "()", "ret i32 %r" ++ i]
 
 export
-prepareLibrary : ModCtx s -> ST s (Either CompileError (ST s ()))
-prepareLibrary ctx = do
-  let LibraryImage contract = ctx.product | ProgramImage => pure (Left WrongImage)
-  Right (ops, defs) <- pure (libraryEntries ctx.uir contract) | Left err => pure (Left err)
-  Right () <- pure (traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns)
-    | Left err => pure (Left err)
-  Right entries <- pure (traverse (signature ctx) ops) | Left e => pure (Left e)
-  Right ds <- pure (descriptors ctx.layouts defs (concatMap roots entries)) | Left e => pure (Left e)
-  pure $ Right $ do
-    let quoted = formatLlvmBytes contract
-    ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
-    addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
-    define <- defineFn ctx OptHot False []
-    addGlobal ctx (boundary ctx define entries ds)
+openShard : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+            (work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
+            (0 assigned : Elem shard (codeUnits (partitionPlan work))) ->
+            ST s (Either CompileError (ModCtx s, Either FnEmitSig (ST s ())))
+openShard kind opts image work idx shard assigned = do
+  ctx <- ctxFromPlanIndex kind opts image work idx shard assigned
+  pure $ case entryPlan work of
+    ProgramRoot root => case shard.role of
+      ShardMultiLeaf => Right (ctx, Right (pure ()))
+      _ => do
+        entry <- mapFst BrokenGraph (imageEntry ProgramImage root (.graph) (factAt ctx.fnSigs root))
+        Right (ctx, Left entry)
+    WireRoots contract ops defs => do
+      traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
+      entries <- traverse (signature ctx) ops
+      ds <- descriptors ctx.layouts defs (concatMap wireFields entries)
+      Right (ctx, Right $ do
+        let quoted = formatLlvmBytes contract
+        ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
+        addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
+        define <- defineFn ctx OptHot False []
+        addGlobal ctx (boundary ctx define entries ds))

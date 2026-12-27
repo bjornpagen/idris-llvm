@@ -41,7 +41,7 @@ capture use hw path source _ = do
   let size = cast {to = Int} (length header)
   Just buf <- newBuffer size | Nothing => throwE (NoSpace size)
   liftIO (fillBuf buf 0 header)
-  writeFns (moduleBodies source.input.mod) buf size size source.input.mod.fns
+  writeFns buf size size source.input.mod.fns
   where
     match : Buffer -> Buffer -> Nat -> Build ()
     match _ _ Z = pure ()
@@ -51,21 +51,21 @@ capture use hw path source _ = do
       unless (x == y) (throwE (StaleRequest path))
       match buf expected i
 
-    writeFns : Bodies -> Buffer -> Int -> Int -> List FnGraph -> Build ()
-    writeFns _ buf _ used [] = case use of
+    writeFns : Buffer -> Int -> Int -> List FnGraph -> Build ()
+    writeFns buf _ used [] = case use of
       Save => onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
       Revalidate => do
         expected <- readArtifact path (Just used)
         match buf expected (cast used)
-    writeFns bodies buf cap used (fg :: rest) = do
-      let body = encodeFnBody bodies fg
+    writeFns buf cap used (fg :: rest) = do
+      let body = encodeFnBody fg
           end = used + cast (length body)
           size = if end > cap then max end (cap + cap) else cap
       when (end < used) (throwE (NoSpace end))
       Just dst <- the (Build (Maybe Buffer)) (if size == cap then pure (Just buf) else resizeBuffer buf size)
         | Nothing => throwE (NoSpace size)
       liftIO (fillBuf dst used body)
-      writeFns bodies dst size end rest
+      writeFns dst size end rest
 
 -- A private top-level constructor is visible in child namespaces. Keep
 -- the receipt constructor local to the action that earns it.

@@ -11,6 +11,7 @@ import Data.Bits
 import Data.DPair
 import Data.List
 import Data.List.Quantifiers
+import public Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.SortedMap as SM
@@ -303,20 +304,15 @@ arityOf Nothing _ = Yes Refl
 arityOf (Just k) ss = decNat k (length ss)
 
 public export
-data NodeReadError = ErrIncorrectOperandCount Op | ErrUnknownFunction String | ErrRepeatedFunction FnId
+data NodeReadError = ErrIncorrectOperandCount Op
 
 public export
 Eq NodeReadError where
   ErrIncorrectOperandCount a == ErrIncorrectOperandCount b = a == b
-  ErrUnknownFunction a       == ErrUnknownFunction b       = a == b
-  ErrRepeatedFunction a      == ErrRepeatedFunction b      = a == b
-  _                          == _                          = False
 
 public export
 Show NodeReadError where
   show (ErrIncorrectOperandCount o) = "incorrect operand count for " ++ opName o
-  show (ErrUnknownFunction name) = "no function is named @" ++ name
-  show (ErrRepeatedFunction fn) = "function f" ++ show fn ++ " has the name of an earlier one"
 
 public export
 readNode : UOpId -> Ty -> RegionId -> List UOpId -> Instruction -> Either NodeReadError UOpNode
@@ -894,16 +890,22 @@ Eq FnGraph where
 public export
 record UIRModule where
   constructor MkUIRModule
-  entry    : FnId
+  roots    : List1 FnId
   ||| Above every id given out so far, those of deleted functions included.
   nextFn   : Bound Functions
   sums     : List (Nat, List (List Ty))
   closures : ClosEnv
   fns      : List FnGraph
 
+-- The first root is the initial call. All roots participate in liveness,
+-- preservation of the external ABI and destination eligibility.
+public export
+(.entry) : UIRModule -> FnId
+(.entry) m = head m.roots
+
 public export
 Eq UIRModule where
-  a == b = a.entry == b.entry && a.nextFn.size == b.nextFn.size && a.sums == b.sums &&
+  a == b = a.roots == b.roots && a.nextFn.size == b.nextFn.size && a.sums == b.sums &&
            a.closures == b.closures && a.fns == b.fns
 
 ||| The role of a constructed instruction follows from its constructor.
@@ -959,7 +961,7 @@ kernelModule entry others =
   let (ids, end) = allotAll (length others) (widen emptyBound entry.fnId)
       named = \fn, g => { fnId := fn, nodes $= map (\n =>
         retargetCall n (if map (.callee) (directCall n) == Just g.fnId then fn else fst (allot end)) n.src) } g
-  in MkUIRModule entry.fnId end [] [] (entry :: zipWith named (toList ids) others)
+  in MkUIRModule (entry.fnId ::: []) end [] [] (entry :: zipWith named (toList ids) others)
 
 public export
 regionFromSpine : RegionId -> Maybe RegionId -> RegionKind -> List BlockArg -> List SpineItem -> UOpId -> RegionNode
@@ -2495,24 +2497,6 @@ export
 factAt : FnFacts a -> FnId -> a
 factAt (MkFnFacts absent end slots) fn = maybe absent (index1 slots) (checkIndex end.size fn.ordinal)
 
-||| Where a table holds the function of each name.
-export
-data FnNames = MkFnNames (StrMap FnId)
-
-export
-nameTable : List String -> Either NodeReadError FnNames
-nameTable = go emptyBound smEmpty
-  where
-    go : Bound Functions -> StrMap FnId -> List String -> Either NodeReadError FnNames
-    go _   rows []              = Right (MkFnNames rows)
-    go end rows (name :: names) =
-      let (fn, next) = allot end
-      in maybe (go next (smInsert name fn rows) names) (const (Left (ErrRepeatedFunction fn))) (smLookup name rows)
-
-export
-functionNamed : FnNames -> String -> Either NodeReadError FnId
-functionNamed (MkFnNames rows) name = maybe (Left (ErrUnknownFunction name)) Right (smLookup name rows)
-
 export
 data Callees : Type where
   MkCallees : FnFacts (Maybe FnSig) -> Callees
@@ -2606,11 +2590,21 @@ declare ph imports sums closures = do
     checkAll (declaredTy ds . fst) sig.argParams) closures
   Right ds
 
--- No two signatures can shadow one another, and the entry has one.
-calleesFor : FnId -> Bound Functions -> List FnSig -> Either VerifyError Callees
-calleesFor entry next sigs = do
+export
+checkRoots : (FnId -> Bool) -> List1 FnId -> Either VerifyError ()
+checkRoots present roots = go SS.empty (forget roots)
+  where
+    go : SS.SortedSet FnId -> List FnId -> Either VerifyError ()
+    go _ [] = Right ()
+    go seen (fn :: fs) = do
+      unless (present fn) (Left (ErrMissingEntryFn fn))
+      when (SS.contains fn seen) (Left (ErrDuplicateFunction fn))
+      go (SS.insert fn seen) fs
+
+calleesFor : List1 FnId -> Bound Functions -> List FnSig -> Either VerifyError Callees
+calleesFor roots next sigs = do
   callees <- buildSigs next sigs
-  maybe (Left (ErrMissingEntryFn entry)) (const (Right callees)) (lookupCallee entry callees)
+  callees <$ checkRoots (\fn => isJust (lookupCallee fn callees)) roots
 
 -- A revision preserves every signature in place. Replacing a body
 -- necessarily puts that exact new body in the residual input, in order.
@@ -2639,7 +2633,7 @@ signaturesPreserved Unedited = Refl
 signaturesPreserved (RetainedBody {f} _ rest) = cong (graphSignature f ::) (signaturesPreserved rest)
 signaturesPreserved (ReplacedBody same rest) = cong2 (::) same (signaturesPreserved rest)
 
-0 sameCallees : (entry : FnId) -> (next : Bound Functions) -> BodyEdits keep xs ys todo ->
+0 sameCallees : (entry : List1 FnId) -> (next : Bound Functions) -> BodyEdits keep xs ys todo ->
                 calleesFor entry next (map UOp.Arena.graphSignature ys) = calleesFor entry next (map UOp.Arena.graphSignature xs)
 sameCallees entry next edits = cong (calleesFor entry next) (signaturesPreserved edits)
 
@@ -3470,7 +3464,7 @@ export
 data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRModule) -> Type where
   MkLinkedProof : (ds : Declarations) -> (callees : Callees) ->
                   (0 declared : declare ph imports m.sums m.closures = Right ds) ->
-                  (0 named : calleesFor m.entry m.nextFn (map UOp.Arena.graphSignature m.fns) = Right callees) ->
+                  (0 named : calleesFor m.roots m.nextFn (map UOp.Arena.graphSignature m.fns) = Right callees) ->
                   (0 checks : firstResult (checkDefinition ph ds callees) m.fns = Right ()) ->
                   LinkedProof ph imports m
 
@@ -3506,7 +3500,7 @@ checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callee
 public export
 record Program (0 ph : Phase) (0 imports : RustRegistry) where
   constructor MkProgram
-  entry : FnId
+  roots : List1 FnId
   nextFn : Bound Functions
   sums : List (Nat, List (List Ty))
   closures : ClosEnv
@@ -3516,18 +3510,18 @@ record Program (0 ph : Phase) (0 imports : RustRegistry) where
 
 export
 programModule : Program ph imports -> UIRModule
-programModule p = MkUIRModule p.entry p.nextFn p.sums p.closures (map (.graph) p.bodies)
+programModule p = MkUIRModule p.roots p.nextFn p.sums p.closures (map (.graph) p.bodies)
 
 ||| The same declarations around other functions. Those kept keep their checks.
 public export
 withBodies : (p : Program ph imports) -> Bound Functions -> List (Function ph p.declared) -> Program ph imports
-withBodies p next fs = MkProgram p.entry next p.sums p.closures p.declared p.holds fs
+withBodies p next fs = MkProgram p.roots next p.sums p.closures p.declared p.holds fs
 
 export
 openProgram : (ph : Phase) -> (imports : RustRegistry) -> UIRModule -> Either VerifyError (Program ph imports)
 openProgram ph imports m with (declare ph imports m.sums m.closures) proof holds
   _ | Left err = Left err
-  _ | Right ds = Right (MkProgram m.entry m.nextFn m.sums m.closures ds holds (map fresh m.fns))
+  _ | Right ds = Right (MkProgram m.roots m.nextFn m.sums m.closures ds holds (map fresh m.fns))
 
 export
 0 openedGraph : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) ->
@@ -3539,7 +3533,7 @@ openedGraph ph imports (MkUIRModule e n ss cs fs) eq with (declare ph imports ss
 
 linkBodies : (m : UIRModule) -> (ds : Declarations) -> (0 declared : declare ph imports m.sums m.closures = Right ds) ->
              (fs : List (Function ph ds)) -> (0 same : map (.graph) fs = m.fns) -> Either VerifyError (LinkedProof ph imports m)
-linkBodies m ds declared fs same with (calleesFor m.entry m.nextFn (map graphSignature m.fns)) proof named
+linkBodies m ds declared fs same with (calleesFor m.roots m.nextFn (map graphSignature m.fns)) proof named
   _ | Left err = Left err
   _ | Right callees with (firstResult (\f => linkCalls callees f.body f.calls) fs) proof answer
     _ | Left err = Left err
@@ -3742,11 +3736,15 @@ data ImageKind = ProgramImage | LibraryImage (List Bits8)
 public export
 data AdmitError
   = ErrAdmitVerify VerifyError
+  | ErrUnterminatedBlock String
+  | ErrInvalidPhi String String
   | ErrDuplicateLabel String
   | ErrProgramEntryNeedsNoArgs String
 
 public export
 Eq AdmitError where
+  ErrUnterminatedBlock a == ErrUnterminatedBlock b = a == b
+  ErrInvalidPhi b r == ErrInvalidPhi c s = b == c && r == s
   ErrAdmitVerify a             == ErrAdmitVerify b             = a == b
   ErrDuplicateLabel a          == ErrDuplicateLabel b          = a == b
   ErrProgramEntryNeedsNoArgs a == ErrProgramEntryNeedsNoArgs b = a == b
@@ -3754,6 +3752,8 @@ Eq AdmitError where
 
 public export
 Show AdmitError where
+  show (ErrUnterminatedBlock b) = "unterminated block " ++ b
+  show (ErrInvalidPhi b r) = "invalid incoming values for " ++ r ++ " in " ++ b
   show (ErrAdmitVerify e)             = show e
   show (ErrDuplicateLabel name)       = "duplicate function name @" ++ name ++ " in UIRModule"
   show (ErrProgramEntryNeedsNoArgs n) = "program entry @" ++ n ++ " requires arguments"

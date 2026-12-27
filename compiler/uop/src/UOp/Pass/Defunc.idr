@@ -58,7 +58,7 @@ defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) p
         workers <- mapListST (\fam => dispatchClosure (ForClosures fam)) needed
         Right sums <- mapCheckedST (closeSum (Dispatch table)) (m.sums ++ layouts) | Left err => pure (Left err)
         Right fs <- mapCheckedST (rewriteBody table) (owners ++ lifted ++ workers) | Left err => pure (Left err)
-        let typed = MkUIRModule m.entry m.nextFn sums [] fs
+        let typed = MkUIRModule m.roots m.nextFn sums [] fs
         pure (Right (typed, MkDefuncStats (length sites) calls (length layouts) (length needed))))
     program <- openProgram PhPostDefunc imports graph
     Right (Revised (program, stats))
