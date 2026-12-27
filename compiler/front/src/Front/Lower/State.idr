@@ -448,12 +448,9 @@ data Passage : Type where
   UnverifiedTransfer : Passage
 
 public export
-data ProofTrust = BodyTrusted | SignatureTrusted | BodyRejected
-
-public export
-data SeqCache : (0 w : CheckedWorld) -> Type where
-  NoSeqRep  : SeqCache w
-  HasSeqRep : (fam : Name ** CertifiedSequence w fam) -> SeqCache w
+data SeqCacheEntry : (0 w : CheckedWorld) -> Type where
+  NoSeqRep  : SeqCacheEntry w
+  HasSeqRep : (h : DeclHandle w ** CertifiedSequence w h) -> SeqCacheEntry w
 
 public export
 record LowerState (0 world : CheckedWorld) where
@@ -478,7 +475,7 @@ record LowerState (0 world : CheckedWorld) where
   fnRelParamMap : NameMap (Maybe (Nat, NatSet))
   argSlotMap  : NameMap (List ArgSlot)
   bodyReadMap : SortedMap (Name, Nat) Bool
-  trustedMap  : NameMap ProofTrust
+  closureLedger : ProofClosureLedger world
   traceLower  : Bool
   polyMems         : IntMap (Nat, SnocList PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
@@ -496,7 +493,7 @@ record LowerState (0 world : CheckedWorld) where
   inlineActions : NameMap ActionFacts
   constructors : NameMap (Maybe ConstructorDecl)
   passages : NameMap (Maybe Passage)
-  seqCache : NameMap (SeqCache world)
+  seqCache : SortedMap (DeclHandle world) (SeqCacheEntry world)
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
 export
@@ -506,10 +503,10 @@ initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool
 initialLowerState world buf mods tracing imports providers installSupport =
   MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound empty NameMap.empty empty
     empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger tracing
     empty empty empty [] SSet.empty 0
     imports providers NameMap.empty NameMap.empty NameMap.empty NameMap.empty
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty (0, empty)
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty SortedMap.empty (0, empty)
 
 ||| Pure O(1) incremental worklist helpers for polymorphic dispatch sites.
 export total
@@ -678,19 +675,19 @@ record LowerCallbacks (0 cbWorld : CheckedWorld) where
 ||| Project the runtime `(UOpId, FnBuilder)` out of a sealed `cbLowerExpr` call.
 public export
 lowerExprU : {0 world : CheckedWorld} -> {0 vars : Scope} ->
-             LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+             LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerExprU cb fc env tm ty b0 = map (map (\(r ** _) => r)) (cb.cbLowerExpr fc env tm ty b0)
 
 ||| Project the runtime `RegionEnd` out of a sealed `cbLowerTail` call.
 public export
 lowerTailU : {0 world : CheckedWorld} -> {0 vars : Scope} ->
-             LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> LowerTarget -> FnBuilder -> LowerM RegionEnd
+             LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> LowerTarget -> FnBuilder -> LowerM {world} RegionEnd
 lowerTailU cb fc env tm tgt b0 = map (map (\(e ** _) => e)) (cb.cbLowerTail fc env tm tgt b0)
 
 ||| Project the runtime `(UOpId, FnBuilder)` out of a sealed `cbLowerExecIO` call.
 public export
 lowerExecIOU : {0 world : CheckedWorld} -> {0 vars : Scope} ->
-               LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+               LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerExecIOU cb fc env tm ty b0 = map (map (\(r ** _) => r)) (cb.cbLowerExecIO fc env tm ty b0)
 
 public export

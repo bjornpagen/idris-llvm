@@ -651,10 +651,34 @@ verifySeqListCarrier fam lgd lnilGd lconsGd c0 c1 full0 full1 lnilTy lconsTy = d
     then Right (MkCarrierInfo full0 (MkConsShape full1 ListOrder))
     else bad
 
-||| Sealed sequence-to-List representation certificate tied to a checked world
-||| and family name. Constructor is private: issued solely by `sealSequenceRep`.
+||| Exact structural check for `Prelude.Basics.List` (never ignores `DN` display names).
+public export
+isExactListName : Name -> Bool
+isExactListName (NS ns (UN (Basic idn))) = ns == basicsNS && identId idn == identId (known KList)
+isExactListName _ = False
+
+public export
+isListDecl : Declaration w gd -> Bool
+isListDecl = isExactListName . declarationName
+
+||| Sealed witness tying a term's `TyCon`/`Func` head and its argument spine
+||| to the exact resolved `Declaration w gd` in `CheckedWorld w`.
 export
-data CertifiedSequence : (0 w : CheckedWorld) -> (0 fam : Name) -> Type where
+data HeadDecl : (0 w : CheckedWorld) -> (0 tm : ClosedTerm) -> (0 args : List ClosedTerm) ->
+                {0 gd : GlobalDef} -> (0 decl : Declaration w gd) -> Type where
+  MkHeadDecl : HeadDecl w tm args decl
+
+||| Sealed witness tying a `Name` to the exact resolved `Declaration w gd` in `CheckedWorld w`.
+export
+data NamedDecl : (0 w : CheckedWorld) -> (0 nm : Name) ->
+                 {0 gd : GlobalDef} -> (0 decl : Declaration w gd) -> Type where
+  MkNamedDecl : NamedDecl w nm decl
+
+||| Sealed sequence-to-List representation certificate tied to a checked world
+||| and exact declaration handle (`DeclHandle w`, never display-name `Eq`).
+||| Constructor is private: issued solely by `startSealSequenceRep` / `resumeSealSequenceRep`.
+export
+data CertifiedSequence : (0 w : CheckedWorld) -> (0 fam : DeclHandle w) -> Type where
   MkCertifiedSequence : (layout : SequenceLayout) -> CertifiedSequence w fam
 
 export
@@ -681,22 +705,82 @@ seqClaims f d as (Bind _ _ (Pi _ _ _ t) sc) =
   seqClaims f (S d) (if isSeqTypeTerm t then d :: as else as) sc
 seqClaims _ _ _ _ = False
 
--- Total proof-closure audit matching `Front.Lower.Audit.isProofTermTrusted`.
--- `PhaseBody` checks termination, covering, strict positivity, and absence of
--- escape hatches over all body refs; `PhaseSig` checks all referenced types.
-data SeqTrustPhase = PhaseSig | PhaseBody
-data SeqTrustGrade = SeqTrustSig | SeqTrustBody
+-- ============================================================================
+-- Single world-indexed, resumable proof-closure auditor (HQ 16:04).
+-- Shared by `Front.Lower.Audit`, `Front.Representation.Sequence`,
+-- `Front.Lower.CheckedRewrite`, and `Front.Lower.Call`.
+-- ============================================================================
+
+public export
+data ClosureGrade = GradeSig | GradeBody
+
+mergeGrade : ClosureGrade -> ClosureGrade -> ClosureGrade
+mergeGrade GradeBody _ = GradeBody
+mergeGrade _ GradeBody = GradeBody
+mergeGrade GradeSig GradeSig = GradeSig
+
+data SlotAudit = SlotTrusted ClosureGrade | SlotRejected
+
+||| World-indexed settled proof-closure ledger. Constructor is private:
+||| tentative cycle nodes are NEVER committed until every reachable edge succeeds.
+export
+data ProofClosureLedger : (0 w : CheckedWorld) -> Type where
+  MkClosureLedger : (settled : IntMap SlotAudit) -> (visits : Nat) -> ProofClosureLedger w
+
+export
+emptyClosureLedger : ProofClosureLedger w
+emptyClosureLedger = MkClosureLedger IntMap.empty 0
+
+export
+closureLedgerVisits : ProofClosureLedger w -> Nat
+closureLedgerVisits (MkClosureLedger _ v) = v
+
+export
+closureLedgerHasTrusted : Int -> ClosureGrade -> ProofClosureLedger w -> Bool
+closureLedgerHasTrusted idx grade (MkClosureLedger settled _) = case IntMap.lookup idx settled of
+  Just (SlotTrusted GradeBody) => True
+  Just (SlotTrusted GradeSig)  => case grade of GradeSig => True; GradeBody => False
+  _ => False
+
+export
+closureLedgerHasRejected : Int -> ProofClosureLedger w -> Bool
+closureLedgerHasRejected idx (MkClosureLedger settled _) = case IntMap.lookup idx settled of
+  Just SlotRejected => True
+  _ => False
+
+||| Sealed witness that every reachable body and signature dependency of `roots`
+||| is total, covering, strictly positive, and escape-hatch-free in `w`.
+export
+data TrustedClosure : (0 w : CheckedWorld) -> (0 roots : List (DeclHandle w)) -> Type where
+  MkTrustedClosure : TrustedClosure w roots
+
+||| Suspended proof-closure state awaiting `checkTotal` on one `Unchecked` node.
+export
+data PendingClosure : (0 w : CheckedWorld) -> (0 roots : List (DeclHandle w)) -> Type where
+  MkPendingClosure : (ledger : ProofClosureLedger w) ->
+                     (targetFc : FC) -> (targetName : Name) -> (targetSlot : Int) ->
+                     (targetPhase : ClosureGrade) ->
+                     (workBody : List Name) -> (workSig : List Name) ->
+                     (tentative : IntMap ClosureGrade) ->
+                     (rem : Nat) -> (visits : Nat) ->
+                     PendingClosure w roots
+
+public export
+data ClosureStep : (0 w : CheckedWorld) -> (0 roots : List (DeclHandle w)) -> Type where
+  ClosureTrusted    : ProofClosureLedger w -> TrustedClosure w roots -> ClosureStep w roots
+  ClosureRejected   : ProofClosureLedger w -> Name -> ClosureStep w roots
+  ClosureNeedsCheck : (targetFc : FC) -> (targetName : Name) -> PendingClosure w roots -> ClosureStep w roots
 
 mutual
-  seqMentionsList : SeqTrustPhase -> List (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsList : ClosureGrade -> List (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
   seqMentionsList _   []        acc = acc
   seqMentionsList src (t :: ts) acc = seqMentionsTerm src t (seqMentionsList src ts acc)
 
-  seqMentionsPiInfo : SeqTrustPhase -> PiInfo (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsPiInfo : ClosureGrade -> PiInfo (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
   seqMentionsPiInfo src (DefImplicit t) acc = seqMentionsTerm src t acc
   seqMentionsPiInfo _   _               acc = acc
 
-  seqMentionsBinder : SeqTrustPhase -> Binder (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsBinder : ClosureGrade -> Binder (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
   seqMentionsBinder src (Lam _ _ pi ty)  acc = seqMentionsPiInfo src pi (seqMentionsTerm src ty acc)
   seqMentionsBinder src (Let _ _ v ty)   acc = seqMentionsTerm src v (seqMentionsTerm src ty acc)
   seqMentionsBinder src (Pi _ _ pi ty)   acc = seqMentionsPiInfo src pi (seqMentionsTerm src ty acc)
@@ -704,144 +788,281 @@ mutual
   seqMentionsBinder src (PLet _ _ v ty)  acc = seqMentionsTerm src v (seqMentionsTerm src ty acc)
   seqMentionsBinder src (PVTy _ _ ty)    acc = seqMentionsTerm src ty acc
 
-  seqMentionsErased : SeqTrustPhase -> WhyErased (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsErased : ClosureGrade -> WhyErased (Term xs) -> Maybe (NameMap ()) -> Maybe (NameMap ())
   seqMentionsErased src (Dotted t) acc = seqMentionsTerm src t acc
   seqMentionsErased _   _          acc = acc
 
-  seqMentionsTerm : SeqTrustPhase -> Term xs -> Maybe (NameMap ()) -> Maybe (NameMap ())
-  seqMentionsTerm _   (Ref _ _ n)      acc = map (NameMap.insert n ()) acc
-  seqMentionsTerm src (Bind _ _ b sc)  acc = seqMentionsBinder src b (seqMentionsTerm src sc acc)
-  seqMentionsTerm src (App _ f a)      acc = seqMentionsTerm src f (seqMentionsTerm src a acc)
-  seqMentionsTerm src (As _ _ a t)     acc = seqMentionsTerm src a (seqMentionsTerm src t acc)
-  seqMentionsTerm src (TDelayed _ _ t) acc = seqMentionsTerm src t acc
+  seqMentionsTerm : ClosureGrade -> Term xs -> Maybe (NameMap ()) -> Maybe (NameMap ())
+  seqMentionsTerm _   (Ref _ _ n)       acc = map (NameMap.insert n ()) acc
+  seqMentionsTerm src (Bind _ _ b sc)   acc = seqMentionsBinder src b (seqMentionsTerm src sc acc)
+  seqMentionsTerm src (App _ f a)       acc = seqMentionsTerm src f (seqMentionsTerm src a acc)
+  seqMentionsTerm src (As _ _ a t)      acc = seqMentionsTerm src a (seqMentionsTerm src t acc)
+  seqMentionsTerm src (TDelayed _ _ t)  acc = seqMentionsTerm src t acc
   seqMentionsTerm src (TDelay _ _ ty t) acc = seqMentionsTerm src ty (seqMentionsTerm src t acc)
-  seqMentionsTerm src (TForce _ _ t)   acc = seqMentionsTerm src t acc
-  seqMentionsTerm src (Meta _ n _ ts)  acc = case src of
-    PhaseBody => Nothing
-    PhaseSig  => seqMentionsList src ts (map (NameMap.insert n ()) acc)
-  seqMentionsTerm src (Erased _ what)  acc = case src of
-    PhaseBody => Nothing
-    PhaseSig  => seqMentionsErased src what acc
-  seqMentionsTerm _   (Local {})       acc = acc
-  seqMentionsTerm _   (PrimVal {})     acc = acc
-  seqMentionsTerm _   (TType {})       acc = acc
+  seqMentionsTerm src (TForce _ _ t)    acc = seqMentionsTerm src t acc
+  seqMentionsTerm src (Meta _ n _ ts)   acc = case src of
+    GradeBody => Nothing
+    GradeSig  => seqMentionsList src ts (map (NameMap.insert n ()) acc)
+  seqMentionsTerm src (Erased _ what)   acc = case src of
+    GradeBody => Nothing
+    GradeSig  => seqMentionsErased src what acc
+  seqMentionsTerm _   (Local {})        acc = acc
+  seqMentionsTerm _   (PrimVal {})      acc = acc
+  seqMentionsTerm _   (TType {})        acc = acc
 
-seqMentions : SeqTrustPhase -> Term vs -> Maybe (NameMap ())
+seqMentions : ClosureGrade -> Term vs -> Maybe (NameMap ())
 seqMentions src tm = seqMentionsTerm src tm (Just NameMap.empty)
 
-seqTrustedDef : GlobalDef -> Bool
-seqTrustedDef gd = case gd.definition of
-  PMDef {} => case (gd.totality.isCovering, gd.totality.isTerminating, gd.refersToM) of
-    (IsCovering, IsTerminating, Just _) => True
-    _ => False
+-- Three-valued check: `Left True` = needs `checkTotal` (still `Unchecked`);
+-- `Left False` = hard refusal; `Right ()` = already trusted.
+seqCheckDefStatus : GlobalDef -> Either Bool ()
+seqCheckDefStatus gd = case gd.definition of
+  PMDef {} => case (gd.totality.isCovering, gd.refersToM) of
+    (IsCovering, Just _) => case gd.totality.isTerminating of
+      IsTerminating => Right ()
+      Unchecked     => Left True
+      _             => Left False
+    _ => Left False
   TCon {} => case gd.totality.isTerminating of
-    IsTerminating => True
-    _ => False
-  DCon {} => isTrustedTotal gd
-  Builtin BelieveMe => False
-  Builtin Crash => False
-  Builtin _ => isTrustedTotal gd
-  _ => False
+    IsTerminating => Right ()
+    Unchecked     => Left True
+    _             => Left False
+  DCon {} => if isTrustedTotal gd then Right () else Left False
+  Builtin BelieveMe => Left False
+  Builtin Crash => Left False
+  Builtin _ => if isTrustedTotal gd then Right () else Left False
+  _ => Left False
 
-verifySeqProofClosure : {auto c : Ref Ctxt Defs} -> List Name -> Core Bool
-verifySeqProofClosure roots = do
+commitTentative : ProofClosureLedger w -> IntMap ClosureGrade -> Nat -> ProofClosureLedger w
+commitTentative (MkClosureLedger settled _) tentative visits =
+  let settled' = foldl (\acc, (k, g) => case IntMap.lookup k acc of
+        Just SlotRejected     => acc
+        Just (SlotTrusted g0) => IntMap.insert k (SlotTrusted (mergeGrade g0 g)) acc
+        Nothing               => IntMap.insert k (SlotTrusted g) acc) settled (IntMap.toList tentative)
+  in MkClosureLedger settled' visits
+
+rejectOnly : ProofClosureLedger w -> Int -> Nat -> ProofClosureLedger w
+rejectOnly (MkClosureLedger settled _) idx visits =
+  MkClosureLedger (IntMap.insert idx SlotRejected settled) visits
+
+putTentative : Int -> ClosureGrade -> IntMap ClosureGrade -> IntMap ClosureGrade
+putTentative idx g m = case IntMap.lookup idx m of
+  Just g0 => IntMap.insert idx (mergeGrade g0 g) m
+  Nothing => IntMap.insert idx g m
+
+hasGrade : Int -> ClosureGrade -> ProofClosureLedger w -> IntMap ClosureGrade -> Bool
+hasGrade idx g (MkClosureLedger settled _) tentative =
+  case (IntMap.lookup idx settled, IntMap.lookup idx tentative) of
+    (Just (SlotTrusted GradeBody), _) => True
+    (Just (SlotTrusted GradeSig), _)  => case g of GradeSig => True; GradeBody => False
+    (_, Just GradeBody)               => True
+    (_, Just GradeSig)                => case g of GradeSig => True; GradeBody => False
+    _                                 => False
+
+walkSigCl : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 roots : List (DeclHandle w)} ->
+            ProofClosureLedger w -> Nat -> Nat -> List Name -> IntMap ClosureGrade ->
+            Core (ClosureStep w roots)
+walkSigCl ledger _ visits [] tentative =
+  pure (ClosureTrusted (commitTentative ledger tentative visits) MkTrustedClosure)
+walkSigCl ledger Z visits (n :: _) _ =
+  pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) n)
+walkSigCl ledger (S r) visits (n :: ns) tentative = do
+  fullN <- toFullNames n
+  defs <- get Ctxt
+  Just (idx, gd) <- lookupCtxtExactI fullN defs.gamma
+    | Nothing => pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
+  if closureLedgerHasRejected idx ledger
+    then pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
+    else if hasGrade idx GradeSig ledger tentative
+      then walkSigCl ledger (S r) visits ns tentative
+      else do
+        let visits' = S visits
+            deps = refersTo gd
+        False <- pure (gd.isEscapeHatch || any snd deps ||
+                       elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
+          | True => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
+        case seqCheckDefStatus gd of
+          Left False => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
+          Left True  =>
+            pure (ClosureNeedsCheck gd.location fullN
+                    (MkPendingClosure ledger gd.location fullN idx GradeSig [] (n :: ns) tentative (S r) visits'))
+          Right () => case keys <$> seqMentions GradeSig gd.type of
+            Nothing => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
+            Just types =>
+              walkSigCl ledger r visits' (map fst deps ++ types ++ ns) (putTentative idx GradeSig tentative)
+
+walkBodyCl : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 roots : List (DeclHandle w)} ->
+             ProofClosureLedger w -> Nat -> Nat -> List Name -> List Name -> IntMap ClosureGrade ->
+             Core (ClosureStep w roots)
+walkBodyCl ledger rem visits [] later tentative = walkSigCl ledger rem visits later tentative
+walkBodyCl ledger Z visits (n :: _) _ _ =
+  pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) n)
+walkBodyCl ledger (S r) visits (n :: ns) later tentative = do
+  fullN <- toFullNames n
+  defs <- get Ctxt
+  Just (idx, gd) <- lookupCtxtExactI fullN defs.gamma
+    | Nothing => pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
+  if closureLedgerHasRejected idx ledger
+    then pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
+    else if hasGrade idx GradeBody ledger tentative
+      then walkBodyCl ledger (S r) visits ns later tentative
+      else do
+        let visits' = S visits
+            deps = refersTo gd
+        False <- pure (gd.isEscapeHatch || any snd deps ||
+                       elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
+          | True => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
+        case seqCheckDefStatus gd of
+          Left False => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
+          Left True  =>
+            pure (ClosureNeedsCheck gd.location fullN
+                    (MkPendingClosure ledger gd.location fullN idx GradeBody (n :: ns) later tentative (S r) visits'))
+          Right () => case keys <$> seqMentions GradeSig gd.type of
+            Nothing => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
+            Just types =>
+              walkBodyCl ledger r visits' (map fst deps ++ ns) (types ++ later) (putTentative idx GradeBody tentative)
+
+resolveRootNames : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> List (DeclHandle w) -> Core (List Name)
+resolveRootNames _ [] = pure []
+resolveRootNames w (h :: hs) = do
+  (gd ** decl ** _) <- resolveHandle w h
+  nm <- toFullNames (declarationName decl)
+  rest <- resolveRootNames w hs
+  pure (nm :: rest)
+
+||| Extract checked `DeclHandle w` roots from a proof term. Returns `Nothing` if
+||| any referenced name is unresolved or contains `Meta`/`Erased` in body position.
+export
+resolveProofTermRoots : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> ClosedTerm ->
+                        Core (Maybe (List (DeclHandle w)))
+resolveProofTermRoots w tm = case keys <$> seqMentions GradeBody tm of
+  Nothing => pure Nothing
+  Just ns => go ns []
+  where
+    go : List Name -> List (DeclHandle w) -> Core (Maybe (List (DeclHandle w)))
+    go [] acc = pure (Just (reverse acc))
+    go (n :: rest) acc = do
+      full <- toFullNames n
+      Just (_ ** d) <- resolveDeclaration w full | Nothing => pure Nothing
+      go rest (declarationHandle d :: acc)
+
+||| Start the sole world-indexed, resumable proof-closure audit.
+export
+startProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
+                    ProofClosureLedger w -> (roots : List (DeclHandle w)) ->
+                    Core (ClosureStep w roots)
+startProofClosure w ledger roots = do
   defs <- get Ctxt
   nEntries <- coreLift (readIORef defs.gamma.nextEntry)
   let bound : Nat = 2 * cast {to = Nat} (max 0 nEntries) + 1
-  walkBody bound roots [] NameMap.empty
-  where
-    walkSig : Nat -> List Name -> NameMap SeqTrustGrade -> Core Bool
-    walkSig _ [] _ = pure True
-    walkSig Z (_ :: _) _ = pure False
-    walkSig (S r) (n :: ns) seen = do
-      fullN <- toFullNames n
-      case NameMap.lookup fullN seen of
-        Just SeqTrustBody => walkSig (S r) ns seen
-        Just SeqTrustSig  => walkSig (S r) ns seen
-        Nothing => do
-          defs <- get Ctxt
-          Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
-          let deps = refersTo gd
-          False <- pure (gd.isEscapeHatch || any snd deps ||
-                         elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
-            | True => pure False
-          True <- pure (seqTrustedDef gd) | False => pure False
-          Just types <- pure (keys <$> seqMentions PhaseSig gd.type) | Nothing => pure False
-          walkSig r (map fst deps ++ types ++ ns) (NameMap.insert fullN SeqTrustSig seen)
+      MkClosureLedger _ visits0 = ledger
+  rootNames <- resolveRootNames w roots
+  walkBodyCl ledger bound visits0 rootNames [] IntMap.empty
 
-    walkBody : Nat -> List Name -> List Name -> NameMap SeqTrustGrade -> Core Bool
-    walkBody rem [] later seen = walkSig rem later seen
-    walkBody Z (_ :: _) _ _ = pure False
-    walkBody (S r) (n :: ns) later seen = do
-      fullN <- toFullNames n
-      case NameMap.lookup fullN seen of
-        Just SeqTrustBody => walkBody (S r) ns later seen
-        _ => do
-          defs <- get Ctxt
-          Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
-          let deps = refersTo gd
-          False <- pure (gd.isEscapeHatch || any snd deps ||
-                         elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
-            | True => pure False
-          True <- pure (seqTrustedDef gd) | False => pure False
-          Just types <- pure (keys <$> seqMentions PhaseSig gd.type) | Nothing => pure False
-          walkBody r (map fst deps ++ ns) (types ++ later) (NameMap.insert fullN SeqTrustBody seen)
-
-||| Sole issuer of `CertifiedSequence`: resolves family, constructors, ALL
-||| owner-module eliminator candidates, `Prelude.Basics.List` carrier, and the
-||| full transitive totality/positivity/escape-hatch proof closure strictly
-||| from `(w, fam)`. Zero caller-supplied declarations, terms, or Booleans.
+||| Resume a suspended proof-closure audit after the covering caller settled
+||| ONLY the named `Unchecked` node. Rejects immediately if still `Unchecked`.
 export
-sealSequenceRep : {auto c : Ref Ctxt Defs} ->
-                  (w : CheckedWorld) -> (fam : Name) ->
-                  Core (Either RepReject (Maybe (CertifiedSequence w fam)))
-sealSequenceRep w fam = do
-  f <- toFullNames fam
-  NS ns (UN (Basic _)) <- pure f | _ => pure (Right Nothing)
-  if f == seqListN || isJust (classifyTyConName f) then pure (Right Nothing) else do
-    Just (tgd ** tdecl) <- resolveDeclaration w f | Nothing => pure (Left (RejNotOwnerScoped f))
-    True <- pure (declarationName tdecl == f && f == fam) | False => pure (Left (RejNotOwnerScoped f))
-    TCon 2 _ _ fl [] (Just [rawC0, rawC1]) _ <- pure tgd.definition | _ => pure (Right Nothing)
-    if fl.external then pure (Right Nothing) else do
+resumeProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
+                     PendingClosure w roots -> Core (ClosureStep w roots)
+resumeProofClosure _ (MkPendingClosure ledger _ targetName targetSlot phase workBody workSig tentative rem visits) = do
+  defs <- get Ctxt
+  Just (idx, gd) <- lookupCtxtExactI targetName defs.gamma
+    | Nothing => pure (ClosureRejected (rejectOnly ledger targetSlot visits) targetName)
+  False <- pure (gd.isEscapeHatch || any snd (refersTo gd) ||
+                 elem targetName [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
+    | True => pure (ClosureRejected (rejectOnly ledger idx visits) targetName)
+  case seqCheckDefStatus gd of
+    Right () => case (rem, keys <$> seqMentions GradeSig gd.type) of
+      (S r, Just types) => case phase of
+        GradeBody =>
+          let tailWork = case workBody of [] => []; (_ :: rest) => rest
+          in walkBodyCl ledger r visits (map fst (refersTo gd) ++ tailWork) (types ++ workSig) (putTentative idx GradeBody tentative)
+        GradeSig =>
+          let tailWork = case workSig of [] => []; (_ :: rest) => rest
+          in walkSigCl ledger r visits (map fst (refersTo gd) ++ types ++ tailWork) (putTentative idx GradeSig tentative)
+      _ => pure (ClosureRejected (rejectOnly ledger idx visits) targetName)
+    _ => pure (ClosureRejected (rejectOnly ledger idx visits) targetName)
+
+||| Suspended sequence-representation seal awaiting proof-closure resumption.
+export
+data PendingSeqSeal : (0 w : CheckedWorld) -> (0 fam : DeclHandle w) -> Type where
+  MkPendingSeqSeal : {0 roots : List (DeclHandle w)} ->
+                     (familyKey : Digest) -> (eliminator : Name) -> (sourceNil : Name) ->
+                     (sourceCons : ConsShape 4) -> (carrier : CarrierInfo) ->
+                     (famName : Name) ->
+                     (pending : PendingClosure w roots) ->
+                     PendingSeqSeal w fam
+
+public export
+data SeqSealStep : (0 w : CheckedWorld) -> (0 fam : DeclHandle w) -> Type where
+  SeqNotApplicable : ProofClosureLedger w -> SeqSealStep w fam
+  SeqSealed        : ProofClosureLedger w -> CertifiedSequence w fam -> SeqSealStep w fam
+  SeqRejected      : ProofClosureLedger w -> RepReject -> SeqSealStep w fam
+  SeqNeedsCheck    : (targetFc : FC) -> (targetName : Name) -> PendingSeqSeal w fam -> SeqSealStep w fam
+
+wrapSeqClosure : {0 w : CheckedWorld} -> {0 fam : DeclHandle w} -> {0 roots : List (DeclHandle w)} ->
+                 Digest -> Name -> Name -> ConsShape 4 -> CarrierInfo -> Name ->
+                 ClosureStep w roots -> SeqSealStep w fam
+wrapSeqClosure fk en z shape carrier _ (ClosureTrusted ledger' _) =
+  SeqSealed ledger' (MkCertifiedSequence (Realization fk en z shape carrier))
+wrapSeqClosure _ _ _ _ _ f (ClosureRejected ledger' _) =
+  SeqRejected ledger' (RejUntrustedFamily f)
+wrapSeqClosure fk en z shape carrier f (ClosureNeedsCheck fc nm pend) =
+  SeqNeedsCheck fc nm (MkPendingSeqSeal fk en z shape carrier f pend)
+
+||| Sole issuer of `CertifiedSequence`: resolves constructors, ALL owner-module
+||| eliminator candidates, `Prelude.Basics.List` carrier, and the shared
+||| resumable `ProofClosureLedger` strictly from `(w, tdecl)`. Unrelated
+||| ordinary families return `SeqNotApplicable` with 0 proof-closure visits.
+export
+startSealSequenceRep : {auto c : Ref Ctxt Defs} ->
+                       (w : CheckedWorld) -> ProofClosureLedger w ->
+                       (tgd : GlobalDef) -> (tdecl : Declaration w tgd) ->
+                       Core (SeqSealStep w (declarationHandle tdecl))
+startSealSequenceRep w ledger tgd tdecl = do
+  f <- toFullNames (declarationName tdecl)
+  NS ns (UN (Basic _)) <- pure f | _ => pure (SeqNotApplicable ledger)
+  if isExactListName f || isJust (classifyTyConName f) then pure (SeqNotApplicable ledger) else do
+    TCon 2 _ _ fl [] (Just [rawC0, rawC1]) _ <- pure tgd.definition | _ => pure (SeqNotApplicable ledger)
+    if fl.external then pure (SeqNotApplicable ledger) else do
       tTy <- toFullNames (stripPiLets tgd.type)
-      Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret) <- pure tTy | _ => pure (Right Nothing)
-      True <- pure (isSeqTypeTerm domA && isSeqNatTy domN && isSeqTypeTerm ret) | False => pure (Right Nothing)
+      Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret) <- pure tTy | _ => pure (SeqNotApplicable ledger)
+      True <- pure (isSeqTypeTerm domA && isSeqNatTy domN && isSeqTypeTerm ret) | False => pure (SeqNotApplicable ledger)
       c0 <- toFullNames rawC0
       c1 <- toFullNames rawC1
-      Just (gd0 ** d0) <- resolveDeclaration w c0 | Nothing => pure (Left (RejUntrustedFamily f))
-      Just (gd1 ** d1) <- resolveDeclaration w c1 | Nothing => pure (Left (RejUntrustedFamily f))
-      (DCon _ ar0 _, DCon _ ar1 _) <- pure (gd0.definition, gd1.definition) | _ => pure (Right Nothing)
+      Just (gd0 ** d0) <- resolveDeclaration w c0 | Nothing => pure (SeqRejected ledger (RejUntrustedFamily f))
+      Just (gd1 ** d1) <- resolveDeclaration w c1 | Nothing => pure (SeqRejected ledger (RejUntrustedFamily f))
+      (DCon _ ar0 _, DCon _ ar1 _) <- pure (gd0.definition, gd1.definition) | _ => pure (SeqNotApplicable ledger)
       let ((zgd ** zdecl), (sgd ** sdecl)) : ((gd : GlobalDef ** Declaration w gd), (gd : GlobalDef ** Declaration w gd)) =
             if ar0 == 1 && ar1 == 4 then ((gd0 ** d0), (gd1 ** d1))
             else if ar1 == 1 && ar0 == 4 then ((gd1 ** d1), (gd0 ** d0))
             else ((gd0 ** d0), (gd1 ** d1))
-      (DCon zt 1 _, DCon st 4 _) <- pure (zgd.definition, sgd.definition) | _ => pure (Right Nothing)
+      (DCon zt 1 _, DCon st 4 _) <- pure (zgd.definition, sgd.definition) | _ => pure (SeqNotApplicable ledger)
       z <- toFullNames (declarationName zdecl)
       s <- toFullNames (declarationName sdecl)
       zTy <- toFullNames (stripPiLets zgd.type)
       sTy <- toFullNames (stripPiLets sgd.type)
-      True <- pure (seqEmptyCase f zTy) | False => pure (Right Nothing)
-      Just step <- pure (seqStepCase f s sgd.eraseArgs sTy) | Nothing => pure (Right Nothing)
-      -- Method uniqueness check strictly over all declarations of the owning module in `w`.
+      True <- pure (seqEmptyCase f zTy) | False => pure (SeqNotApplicable ledger)
+      Just step <- pure (seqStepCase f s sgd.eraseArgs sTy) | Nothing => pure (SeqNotApplicable ledger)
       modDecls <- moduleDeclarations w (producerModule tdecl)
-      candidates <- findMethods (producerModule tdecl) ns f modDecls
+      candidates <- findMethods (producerModule tdecl) f modDecls
       case sortBy (\a, b => contentOrder (fst a) (fst b)) candidates of
-        [] => pure (Right Nothing)
-        ((n1, _) :: (n2, _) :: _) => pure (Left (RejAmbiguousRealization n1 n2))
+        [] => pure (SeqNotApplicable ledger)
+        ((n1, _) :: (n2, _) :: _) => pure (SeqRejected ledger (RejAmbiguousRealization n1 n2))
         [(en, (egd ** (edecl, eTy)))] => do
-          True <- pure (producerModule edecl == producerModule tdecl) | False => pure (Left (RejNotOwnerScoped en))
-          True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
-          True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
-          Right shape <- pure step | Left err => pure (Left err)
-          Right sig <- pure (seqClassifyElimTelescope f z shape en eTy) | Left err => pure (Left err)
-          Right () <- seqVerifyElimBody z shape sig egd | Left err => pure (Left err)
-          Just (lgd ** ldecl) <- resolveDeclaration w seqListN | Nothing => pure (Left (RejMissingCarrier f))
-          True <- pure (declarationName ldecl == seqListN) | False => pure (Left (RejMissingCarrier f))
-          TCon 1 _ _ _ [] (Just [rawLC0, rawLC1]) _ <- pure lgd.definition | _ => pure (Left (RejMissingCarrier f))
+          True <- pure (producerModule edecl == producerModule tdecl) | False => pure (SeqRejected ledger (RejNotOwnerScoped en))
+          True <- pure (zt == 0) | False => pure (SeqRejected ledger (RejBadCtorTag z zt 0))
+          True <- pure (st == 1) | False => pure (SeqRejected ledger (RejBadCtorTag s st 1))
+          Right shape <- pure step | Left err => pure (SeqRejected ledger err)
+          Right sig <- pure (seqClassifyElimTelescope f z shape en eTy) | Left err => pure (SeqRejected ledger err)
+          Right () <- seqVerifyElimBody z shape sig egd | Left err => pure (SeqRejected ledger err)
+          Just (lgd ** ldecl) <- resolveDeclaration w seqListN | Nothing => pure (SeqRejected ledger (RejMissingCarrier f))
+          True <- pure (isListDecl ldecl) | False => pure (SeqRejected ledger (RejMissingCarrier f))
+          TCon 1 _ _ _ [] (Just [rawLC0, rawLC1]) _ <- pure lgd.definition | _ => pure (SeqRejected ledger (RejMissingCarrier f))
           lc0 <- toFullNames rawLC0
           lc1 <- toFullNames rawLC1
-          Just (lgd0 ** ld0) <- resolveDeclaration w lc0 | Nothing => pure (Left (RejMissingCarrier f))
-          Just (lgd1 ** ld1) <- resolveDeclaration w lc1 | Nothing => pure (Left (RejMissingCarrier f))
+          Just (lgd0 ** ld0) <- resolveDeclaration w lc0 | Nothing => pure (SeqRejected ledger (RejMissingCarrier f))
+          Just (lgd1 ** ld1) <- resolveDeclaration w lc1 | Nothing => pure (SeqRejected ledger (RejMissingCarrier f))
           let ((lnilGd ** lnilDecl), (lconsGd ** lconsDecl)) : ((gd : GlobalDef ** Declaration w gd), (gd : GlobalDef ** Declaration w gd)) =
                 case (lgd0.definition, lgd1.definition) of
                   (DCon 0 1 _, DCon 1 3 _) => ((lgd0 ** ld0), (lgd1 ** ld1))
@@ -851,17 +1072,19 @@ sealSequenceRep w fam = do
           lnilTy <- toFullNames (stripPiLets lnilGd.type)
           lconsTy <- toFullNames (stripPiLets lconsGd.type)
           Right carrier <- pure (verifySeqListCarrier f lgd lnilGd lconsGd lc0 lc1 lnilN lconsN lnilTy lconsTy)
-            | Left err => pure (Left err)
-          True <- verifySeqProofClosure [f, z, s, seqListN, carrier.carrierNil, carrier.carrierCons.ctorName, en]
-            | False => pure (Left (RejUntrustedFamily f))
-          pure (Right (Just (MkCertifiedSequence (Realization (producerKey tdecl) en z shape carrier))))
+            | Left err => pure (SeqRejected ledger err)
+          let roots = [declarationHandle tdecl, declarationHandle zdecl, declarationHandle sdecl,
+                       declarationHandle ldecl, declarationHandle lnilDecl, declarationHandle lconsDecl,
+                       declarationHandle edecl]
+          clStep <- startProofClosure w ledger roots
+          pure (wrapSeqClosure (producerKey tdecl) en z shape carrier f clStep)
   where
-    findMethods : ModuleIdent -> Namespace -> Name -> List (gd : GlobalDef ** Declaration w gd) ->
+    findMethods : ModuleIdent -> Name -> List (gd : GlobalDef ** Declaration w gd) ->
                   Core (List (Name, (gd : GlobalDef ** (Declaration w gd, ClosedTerm))))
-    findMethods _ _ _ [] = pure []
-    findMethods ownerMod ns f ((gd ** edecl) :: rest) = do
+    findMethods _ _ [] = pure []
+    findMethods ownerMod f ((gd ** edecl) :: rest) = do
       en <- toFullNames (declarationName edecl)
-      tl <- findMethods ownerMod ns f rest
+      tl <- findMethods ownerMod f rest
       case en of
         NS _ (UN (Basic _)) =>
           if producerModule edecl == ownerMod
@@ -873,13 +1096,52 @@ sealSequenceRep w fam = do
             else pure tl
         _ => pure tl
 
+||| Resume a suspended sequence seal after settling the requested `Unchecked` node.
 export
-checkCrossing : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 fam : Name} ->
+resumeSealSequenceRep : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
+                        PendingSeqSeal w fam -> Core (SeqSealStep w fam)
+resumeSealSequenceRep w (MkPendingSeqSeal fk en z shape carrier f pend) = do
+  clStep <- resumeProofClosure w pend
+  pure (wrapSeqClosure fk en z shape carrier f clStep)
+
+||| Resolve a closed term's `TyCon` head directly to its checked `Declaration w gd`.
+export
+resolveTyConHead : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
+                   Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** args : List ClosedTerm ** HeadDecl w tm args decl))
+resolveTyConHead w tm with (tyConHead tm) proof hEq
+  _ | Nothing = pure Nothing
+  _ | Just (tn, args) = do
+    full <- toFullNames tn
+    Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
+    pure (Just (gd ** decl ** args ** MkHeadDecl))
+
+||| Resolve a closed term's `Func` head directly to its checked `Declaration w gd`.
+export
+resolveFuncHead : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
+                  Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** HeadDecl w tm [] decl))
+resolveFuncHead w tm with (funcHead tm) proof hEq
+  _ | Nothing = pure Nothing
+  _ | Just fn = do
+    full <- toFullNames fn
+    Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
+    pure (Just (gd ** decl ** MkHeadDecl))
+
+||| Resolve a `Name` directly to its checked `Declaration w gd`.
+export
+resolveNamedDecl : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (nm : Name) ->
+                   Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** NamedDecl w nm decl))
+resolveNamedDecl w nm = do
+  full <- toFullNames nm
+  Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
+  pure (Just (gd ** decl ** MkNamedDecl))
+
+export
+checkCrossing : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 fam : DeclHandle w} ->
                 (gd : GlobalDef) -> Declaration w gd ->
-                (actuals : List (Term vs)) -> (family : Name) -> (0 sameFam : family = fam) ->
+                (actuals : List (Term vs)) -> (family : Name) ->
                 CertifiedSequence w fam -> BoundaryDirection ->
                 Core (Maybe (Crossing w gd actuals))
-checkCrossing gd decl actuals family _ cert dir = do
+checkCrossing gd decl actuals family cert dir = do
   let spec = certifiedLayout cert
   PMDef _ xs body <- pure gd.definition | _ => pure Nothing
   fn <- toFullNames (declarationName decl)
@@ -3901,17 +4163,20 @@ data CtorConflict : (0 w : CheckedWorld) -> (0 cTy : ClosedTerm) -> (0 tyArgs : 
                       CtorConflict w cTy tyArgs
 
 ||| Proof-carrying nested sequence-to-`List` canonicalization. Every sequence
-||| step demands a real `CertifiedSequence w tn` issued by `sealSequenceRep`.
+||| step demands a real `CertifiedSequence w (declarationHandle tdecl)`.
 public export
 data SeqCanon : (0 w : CheckedWorld) -> (0 raw : ClosedTerm) -> (0 canon : ClosedTerm) -> Type where
   SeqCanonId   : SeqCanon w t t
-  SeqCanonSeq  : {0 fc : FC} -> {0 tn : Name} -> {0 a, n, inner : ClosedTerm} ->
-                 (0 headOk : tyConHead raw = Just (tn, [a, n])) ->
-                 (0 seqRep : CertifiedSequence w tn) ->
+  SeqCanonSeq  : {0 fc : FC} -> {0 a, n, inner : ClosedTerm} ->
+                 {0 tgd : GlobalDef} -> {0 tdecl : Declaration w tgd} ->
+                 (0 hd : HeadDecl w raw [a, n] tdecl) ->
+                 (0 seqRep : CertifiedSequence w (declarationHandle tdecl)) ->
                  SeqCanon w a inner ->
                  SeqCanon w raw (App fc (Ref fc (TyCon 1) (NS basicsNS (knownUN KList))) inner)
   SeqCanonList : {0 fc : FC} -> {0 a, inner : ClosedTerm} ->
-                 (0 headOk : tyConHead raw = Just (NS basicsNS (knownUN KList), [a])) ->
+                 {0 lgd : GlobalDef} -> {0 ldecl : Declaration w lgd} ->
+                 (0 hd : HeadDecl w raw [a] ldecl) ->
+                 (0 isList : isListDecl ldecl = True) ->
                  SeqCanon w a inner ->
                  SeqCanon w raw (App fc (Ref fc (TyCon 1) (NS basicsNS (knownUN KList))) inner)
 
@@ -3952,38 +4217,34 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
   FieldType      : (0 isT : isTTypeTerm (stripWrap fDom) = True) ->
                    (0 bound : isNonErasedBound bMap pos = True) ->
                    FieldEvidence w reg bMap pos fDom TUnit
-  FieldFuncAlias : {0 fn : Name} -> {0 fgd : GlobalDef} ->
-                   (0 headOk : funcHead fDom = Just fn) ->
+  FieldFuncAlias : {0 fgd : GlobalDef} ->
                    (0 fdecl : Declaration w fgd) ->
-                   (0 sameFn : declarationName fdecl = fn) ->
+                   (0 hd : HeadDecl w fDom [] fdecl) ->
                    (0 isPm : isPMDef fgd.definition = True) ->
                    FieldEvidence w reg bMap pos fDom fTy
-  FieldWrapper   : {0 tn, dcon : Name} -> {0 args : List ClosedTerm} ->
+  FieldWrapper   : {0 dcon : Name} -> {0 args : List ClosedTerm} ->
                    {0 tgd, dgd : GlobalDef} -> {0 slot : Nat} -> {0 unwrapped : ClosedTerm} ->
-                   (0 headOk : tyConHead fDom = Just (tn, args)) ->
                    (0 tdecl : Declaration w tgd) ->
-                   (0 sameTy : declarationName tdecl = tn) ->
+                   (0 hd : HeadDecl w fDom args tdecl) ->
                    (0 single : isSingleCtorTCon tgd.definition = Just dcon) ->
                    (0 ddecl : Declaration w dgd) ->
-                   (0 sameDc : declarationName ddecl = dcon) ->
+                   (0 dcOk : NamedDecl w dcon ddecl) ->
                    (0 slotOk : nthLiveFieldDomain dgd.type args slot = Just unwrapped) ->
                    FieldEvidence w reg bMap pos unwrapped fTy ->
                    FieldEvidence w reg bMap pos fDom fTy
-  FieldSeqCarrier : {0 tn : Name} -> {0 args : List ClosedTerm} ->
-                    {0 sid : Nat} -> {0 listTy : Name} ->
-                    {0 elemArg, lenArg, elemCanon : ClosedTerm} ->
-                    (0 headOk : tyConHead fDom = Just (tn, args)) ->
-                    (0 listEq : listTy = NS basicsNS (knownUN KList)) ->
-                    (0 twoArgs : args = [elemArg, lenArg]) ->
-                    (0 seqRep : CertifiedSequence w tn) ->
+  FieldSeqCarrier : {0 sid : Nat} -> {0 elemArg, lenArg, elemCanon : ClosedTerm} ->
+                    {0 tgd : GlobalDef} -> {0 tdecl : Declaration w tgd} ->
+                    (0 hd : HeadDecl w fDom [elemArg, lenArg] tdecl) ->
+                    (0 seqRep : CertifiedSequence w (declarationHandle tdecl)) ->
                     (0 canonOk : SeqCanon w elemArg elemCanon) ->
-                    (0 regOk : nominalMatches reg sid listTy [elemCanon] = True) ->
+                    (0 regOk : nominalMatches reg sid (NS basicsNS (knownUN KList)) [elemCanon] = True) ->
                     FieldEvidence w reg bMap pos fDom (TSum sid)
-  FieldListSeqCanon : {0 listTy : Name} -> {0 elemArg, elemCanon : ClosedTerm} -> {0 sid : Nat} ->
-                      (0 listEq : listTy = NS basicsNS (knownUN KList)) ->
-                      (0 headOk : tyConHead fDom = Just (listTy, [elemArg])) ->
+  FieldListSeqCanon : {0 sid : Nat} -> {0 elemArg, elemCanon : ClosedTerm} ->
+                      {0 lgd : GlobalDef} -> {0 ldecl : Declaration w lgd} ->
+                      (0 hd : HeadDecl w fDom [elemArg] ldecl) ->
+                      (0 isList : isListDecl ldecl = True) ->
                       (0 canonOk : SeqCanon w elemArg elemCanon) ->
-                      (0 regOk : nominalMatches reg sid listTy [elemCanon] = True) ->
+                      (0 regOk : nominalMatches reg sid (NS basicsNS (knownUN KList)) [elemCanon] = True) ->
                       FieldEvidence w reg bMap pos fDom (TSum sid)
 
 ||| Positional telescope walk matching every non-erased `Pi` binder of a
@@ -4018,7 +4279,7 @@ data CtorEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                {0 ctag : Int} -> (car : Nat) -> {0 flag : Maybe (Bool, Nat)} ->
                {0 bMap : IntMap ClosedTerm} ->
                (0 cdecl : Declaration w cgd) ->
-               (0 sameName : declarationName cdecl = dconName) ->
+               (0 dcOk : NamedDecl w dconName cdecl) ->
                (0 isDCon : cgd.definition = DCon ctag car flag) ->
                (erasedPos : List Bool) ->
                (0 maskEq : erasedPos = ctorErasedMask cgd.type) ->
@@ -4031,7 +4292,7 @@ data CtorEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                      {0 dconName : Name} -> {0 cgd : GlobalDef} ->
                      {0 ctag : Int} -> (car : Nat) -> {0 flag : Maybe (Bool, Nat)} ->
                      (0 cdecl : Declaration w cgd) ->
-                     (0 sameName : declarationName cdecl = dconName) ->
+                     (0 dcOk : NamedDecl w dconName cdecl) ->
                      (0 isDCon : cgd.definition = DCon ctag car flag) ->
                      (0 conflict : CtorConflict w cgd.type keyArgs) ->
                      CtorEvidence w reg keyArgs dconName
@@ -4053,19 +4314,19 @@ pendingSumId (MkPendingNominal i _) = i
 export
 reserveNominalSum : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
                     (reg : SumRegistry w) ->
-                    (0 decl : Declaration w gd) ->
+                    (decl : Declaration w gd) ->
                     {0 ar : Nat} -> {0 paramPos, detPos : NatSet} ->
                     {0 flags : TypeFlags} -> {0 mut : List Name} -> {0 dcons : List Name} ->
                     {0 mdet : Maybe NatSet} ->
                     (0 isTCon : gd.definition = TCon ar paramPos detPos flags mut (Just dcons) mdet) ->
                     (0 closed : flags.external = False) ->
                     (0 uniq : distinctNames dcons = True) ->
-                    (tyName : Name) -> (0 sameTyName : declarationName decl = tyName) ->
                     (keyArgs : List ClosedTerm) ->
                     (0 arOk : length keyArgs = ar) ->
                     Either Nat (sid : Nat ** (SumRegistry w, PendingNominalSum w sid decl keyArgs dcons))
-reserveNominalSum reg _ _ _ _ tyName _ keyArgs _ =
-  let key = (tyName, map termKey keyArgs) in
+reserveNominalSum reg decl _ _ _ keyArgs _ =
+  let tyName = declarationName decl
+      key = (tyName, map termKey keyArgs) in
   case SortedMap.lookup key reg.srNominal of
     Just existing => Left existing
     Nothing =>
@@ -4087,21 +4348,21 @@ buildEvCtors sid nextTag (dc :: dcs) (CtorEvImpossible car _ _ _ _ :: rest) =
 ||| Finalize a reserved nominal sum by verifying every constructor against
 ||| `CtorEvidence`, deriving sequential tags `0, 1, ...` and `erasedPos`
 ||| inside `Builder`, and sealing the ONE `SumLayout` into `SumRegistry w`.
-||| Requires `isPendingAt reg sid tyName keyArgs = True`, rejecting stale,
-||| double, cross-registry, or cross-kind finalizations.
+||| Requires `isPendingAt reg sid (declarationName decl) keyArgs = True`.
 export
 finalizeNominalSum : {0 w : CheckedWorld} -> {0 sid : Nat} -> {0 gd : GlobalDef} ->
                      {0 decl : Declaration w gd} -> {0 keyArgs : List ClosedTerm} ->
                      {0 dcons : List Name} ->
                      (reg : SumRegistry w) ->
                      (pend : PendingNominalSum w sid decl keyArgs dcons) ->
-                     (tyName : Name) -> (0 sameTyName : declarationName decl = tyName) ->
-                     (0 stillPending : isPendingAt reg sid tyName keyArgs = True) ->
+                     (decl' : Declaration w gd) ->
+                     (0 stillPending : isPendingAt reg sid (declarationName decl') keyArgs = True) ->
                      (dconList : List Name) -> (0 sameDcons : dconList = dcons) ->
                      (specs : All (CtorEvidence w reg keyArgs) dcons) ->
-                     (SumRegistry w, (ctors : List CtorInfo ** SumLayout w sid tyName keyArgs ctors))
-finalizeNominalSum reg (MkPendingNominal pid pArgs) tyName _ _ dconList sameDcons specs =
-  let cInfos = buildEvCtors pid 0 dconList (rewrite sameDcons in specs)
+                     (SumRegistry w, (ctors : List CtorInfo ** SumLayout w sid (declarationName decl') keyArgs ctors))
+finalizeNominalSum reg (MkPendingNominal pid pArgs) decl' _ dconList sameDcons specs =
+  let tyName = declarationName decl'
+      cInfos = buildEvCtors pid 0 dconList (rewrite sameDcons in specs)
       entry = MkSumRegEntry pid tyName cInfos (NominalSealed pArgs MkSumLayout)
       reg' = MkSumRegistry reg.srNext reg.srNominal reg.srUnion reg.srPoly
                            (IntMap.insert (cast pid) entry reg.srEntries)

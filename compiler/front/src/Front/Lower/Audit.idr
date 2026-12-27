@@ -19,12 +19,14 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.String
+import Front.Builder
 import Front.Diag
 import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Prims.Hooks
 import Front.Prims.Types
+import Idris.Snapshot
 import Idris.Syntax.Pragmas
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
@@ -169,63 +171,45 @@ auditSource mainMod mainDef = do
         [] => audit defs ns
         e :: _ => pure (Left e)
 
-||| Trust a complete proof only when its entire reference closure is
-||| total, covering, strictly positive, and escape-hatch-free.
+||| Shared covering driver for the single world-indexed, resumable
+||| `Front.Builder` proof-closure auditor. Settles ONLY the exact `Unchecked`
+||| dependency requested by `ClosureNeedsCheck` and resumes the same ledger.
 export
-isProofTermTrusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core Bool
-isProofTermTrusted tm = maybe (pure False) (checkAll . keys) (mentions ProofArgument tm)
+driveProofClosure : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                    {auto ls : Ref LSt (LowerState world)} ->
+                    (roots : List (DeclHandle world)) ->
+                    Core (Maybe (TrustedClosure world roots))
+driveProofClosure roots = do
+  st <- get LSt
+  rawStep <- startProofClosure st.checkedWorld
+               (withWorldEq st {p = ProofClosureLedger} st.closureLedger)
+               (withWorldEq st {p = \w => List (DeclHandle w)} roots)
+  loop (withWorldEq st {p = \w => ClosureStep w (withWorldEq st {p = \w' => List (DeclHandle w')} roots)} rawStep)
   where
-    -- Generated functions can still be unchecked. Preserve existing
-    -- `CheckedWorld` file bindings by only invoking `checkTotal` when
-    -- termination is still `Unchecked` (since `checkTotal` mutates `Context`).
-    checked : Name -> GlobalDef -> Core Bool
-    checked fullN gd = case gd.totality.isTerminating of
-      IsTerminating => pure True
-      Unchecked     => (\case IsTerminating => True; _ => False) <$> checkTotal gd.location fullN
-      _             => pure False
+    loop : {0 rs : List (DeclHandle world)} -> ClosureStep world rs -> Core (Maybe (TrustedClosure world rs))
+    loop (ClosureTrusted ledger' cert) = do
+      update LSt { closureLedger := ledger' }
+      pure (Just cert)
+    loop (ClosureRejected ledger' _) = do
+      update LSt { closureLedger := ledger' }
+      pure Nothing
+    loop (ClosureNeedsCheck fc nm pend) = do
+      ignore (checkTotal fc nm)
+      st <- get LSt
+      rawNext <- resumeProofClosure st.checkedWorld
+                   (replace {p = \w => PendingClosure w (replace {p = \w' => List (DeclHandle w')} (sym st.worldEq) rs)} (sym st.worldEq) pend)
+      loop (replace {p = \w => ClosureStep w rs} st.worldEq rawNext)
 
-    trustedDef : Source -> Name -> GlobalDef -> Core Bool
-    trustedDef src fullN gd =
-      case gd.definition of
-        PMDef {} => case (gd.totality.isCovering, gd.refersToM) of
-          (IsCovering, Just _) => checked fullN gd
-          _ => pure False
-        TCon {} => checked fullN gd
-        DCon {} => pure (isTrustedTotal gd)
-        Builtin BelieveMe => pure False
-        Builtin Crash => pure False
-        Builtin _ => pure (isTrustedTotal gd)
-        _ => pure False
-
-    -- A visit breaks cycles locally. Publish it only after every remaining
-    -- body and signature succeeds, including the other exits from that cycle.
-    walk : Source -> List Name -> List Name -> NameMap ProofTrust -> Core Bool
-    walk _ [] [] seen = update LSt { trustedMap := seen } >> pure True
-    walk _ [] later seen = walk Signature later [] seen
-    walk src (n :: ns) later seen = do
-      fullN <- toFullNames n
-      case (src, lookup fullN seen) of
-        (_, Just BodyTrusted) => walk src ns later seen
-        (Signature, Just SignatureTrusted) => walk src ns later seen
-        (_, Just BodyRejected) => pure False
-        _ => do
-          Just gd <- lookupCtxtExact fullN (!(get Ctxt)).gamma | Nothing => pure False
-          let deps = refersTo gd
-          False <- pure (gd.isEscapeHatch || any snd deps ||
-                         elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
-            | True => pure False
-          True <- trustedDef src fullN gd | False => pure False
-          let Just types = signatureRefs gd | Nothing => pure False
-          let grade = case src of ProofArgument => BodyTrusted; Signature => SignatureTrusted
-          walk src (map fst deps ++ ns) (types ++ later) (insert fullN grade seen)
-
-    checkAll : List Name -> Core Bool
-    checkAll = allM $ \r => do
-      known <- (.trustedMap) <$> get LSt
-      True <- walk ProofArgument [r] [] known
-        | False => do fullR <- toFullNames r
-                      update LSt { trustedMap $= insert fullR BodyRejected } >> pure False
-      pure True
+||| Trust a complete proof only when its entire reference closure is
+||| total, covering, strictly positive, and escape-hatch-free in `world`.
+export
+isProofTermTrusted : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                     {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core Bool
+isProofTermTrusted tm = do
+  st <- get LSt
+  Just rawRoots <- resolveProofTermRoots st.checkedWorld tm | Nothing => pure False
+  let roots = withWorldEq st {p = \w => List (DeclHandle w)} rawRoots
+  isJust <$> driveProofClosure roots
 
 -- A builtin must present the same evidence as a local definition. Its
 -- name can force a refusal, never select an operand or the cast direction.
