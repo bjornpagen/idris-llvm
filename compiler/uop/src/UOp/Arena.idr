@@ -2293,7 +2293,7 @@ computeImmutableSums fields sums =
   where
     step : (SS.SortedSet Nat, List Nat, SM.SortedMap Nat (List Nat)) -> (Nat, List (List Ty)) ->
            (SS.SortedSet Nat, List Nat, SM.SortedMap Nat (List Nat))
-    step (bad, q, rev) (sid, cs) = case inspectCtors ImmutableResult (\d, ds => Just (d :: ds)) cs [] of
+    step (bad, q, rev) (sid, cs) = case inspectCtors ImmutableResult (\d, ds => Just (d :: ds)) cs (the (List Nat) []) of
       Nothing => (SS.insert sid bad, sid :: q, rev)
       Just deps =>
         if all (\d => isJust (atId d fields)) deps
