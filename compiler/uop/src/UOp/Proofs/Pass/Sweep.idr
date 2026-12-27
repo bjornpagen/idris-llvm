@@ -243,15 +243,10 @@ public export
 0 CafForceEq : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
                (prog : List FnGraph) -> (self : FnGraph) -> (h : Heap) -> Type
 CafForceEq retTy oldRoot newRoot mId fId prog self h =
-  (cont : Val -> Heap -> Either EvalStop (Value retTy, Heap) **
-    ( next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
-        [(TMemo retTy ** VMemo (At h.next))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))
-        = Apart self oldRoot [] (put {k = Memos retTy} (At h.next) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))) cont
-    , (v : Val) -> (h2 : Heap) ->
-        cont v h2 = orFault h2 (do
-          x <- found retTy (Leaving oldRoot) v
-          (_, cache) <- contents {k = Memos retTy} (At h.next) h2
-          map (x,) (dupVal (retTy ** x) (cache (Forced {t = retTy} x)))) ))
+  next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+    [(TMemo retTy ** VMemo (At h.next))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))
+    = Apart self oldRoot [] (put {k = Memos retTy} (At h.next) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h)))
+        (finishMemoForce retTy oldRoot (At h.next))
 
 public export
 0 CafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) -> Type
@@ -263,10 +258,6 @@ CafWrapSteps retTy oldRoot newRoot mId fId rId =
   , (v : Val) -> next prog self (mkTermNode rId newRoot [fId] InstReturn).node [v] h
       = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
 
-0 inspectEither : (e : Either a b) -> Either (l : a ** e = Left l) (r : b ** e = Right r)
-inspectEither (Left l)  = Left (l ** Refl)
-inspectEither (Right r) = Right (r ** Refl)
-
 0 cafForceStep : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
                  (prog : List FnGraph) -> (self : FnGraph) -> (nx : Nat) ->
                  (objs : List (Nat, (j : Kind ** State j))) ->
@@ -277,12 +268,7 @@ inspectEither (Right r) = Right (r ** Refl)
                  (0 eqNx : (nx == nx) = True) ->
                  CafForceEq retTy oldRoot newRoot mId fId prog self (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
 cafForceStep retTy oldRoot _ _ _ _ _ nx _ _ _ _ _ _ _ ok eqNx =
-  rewrite ok in rewrite eqNx in rewrite ok in rewrite eqNx in
-    (_ ** (Refl, \v, h2 => case inspectEither (found retTy (Leaving oldRoot) v) of
-      Left (_ ** p1) => rewrite p1 in Refl
-      Right (_ ** p1) => rewrite p1 in case inspectEither (contents {k = Memos retTy} (At nx) h2) of
-        Left (_ ** p2) => rewrite p2 in Refl
-        Right ((_, _) ** p2) => rewrite p2 in Refl))
+  rewrite ok in rewrite eqNx in rewrite ok in rewrite eqNx in Refl
 
 export
 0 cafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
@@ -295,6 +281,63 @@ failing "Mismatch between"
                           CafWrapSteps retTy r1 newRoot mId fId rId ->
                           CafWrapSteps retTy r2 newRoot mId fId rId
   negCafWrapWrongRoot _ _ _ _ _ _ _ law = law
+
+export
+0 finishMemoForceBadType : (retTy : Ty) -> (body : RegionId) -> (a : Addr (Memos retTy)) ->
+                           (v : Val) -> (h : Heap) -> (f : MachineFault) ->
+                           (0 bad : found retTy (Leaving body) v = Left f) ->
+                           finishMemoForce retTy body a v h = Left (StopFault f h)
+finishMemoForceBadType _ _ _ _ _ _ bad = rewrite bad in Refl
+
+export
+0 finishMemoForceMissingSlot : (retTy : Ty) -> (body : RegionId) -> (a : Addr (Memos retTy)) ->
+                               (v : Val) -> (h : Heap) -> (x : Value retTy) -> (f : MachineFault) ->
+                               (0 okV : found retTy (Leaving body) v = Right x) ->
+                               (0 badSlot : contents a h = Left f) ->
+                               finishMemoForce retTy body a v h = Left (StopFault f h)
+finishMemoForceMissingSlot _ _ _ _ _ _ _ okV badSlot = rewrite okV in rewrite badSlot in Refl
+
+export
+0 finishMemoForceCacheCredit : (retTy : Ty) -> (body : RegionId) -> (a : Addr (Memos retTy)) ->
+                               (v : Val) -> (h : Heap) -> (x : Value retTy) ->
+                               (st : Memo retTy) -> (cache : Memo retTy -> Heap) ->
+                               (0 okV : found retTy (Leaving body) v = Right x) ->
+                               (0 okSlot : contents a h = Right (st, cache)) ->
+                               finishMemoForce retTy body a v h = orFault h (observeVal x (cache (Forced x)))
+finishMemoForceCacheCredit _ _ _ _ _ _ _ _ okV okSlot = rewrite okV in rewrite okSlot in Refl
+
+export
+0 cafSecondForceCached : (retTy : Ty) -> (newRoot : RegionId) -> (mId, fId : UOpId) -> (loc : Loc) ->
+                         (prog : List FnGraph) -> (self : FnGraph) -> (a : Addr (Memos retTy)) ->
+                         (h : Heap) -> (x : Value retTy) -> (replace : Memo retTy -> Heap) ->
+                         (0 hit : contents a h = Right (Forced x, replace)) ->
+                         next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce loc) {result = Refl}).node
+                           [(TMemo retTy ** VMemo a)] h = Done (orFault h (observeVal x h))
+cafSecondForceCached retTy _ _ _ _ _ _ _ _ _ _ hit = rewrite decEqTyRefl retTy in rewrite hit in Refl
+
+export
+0 cafSelfForceBlackHole : (retTy : Ty) -> (newRoot : RegionId) -> (mId, fId : UOpId) -> (loc : Loc) ->
+                          (prog : List FnGraph) -> (self : FnGraph) -> (a : Addr (Memos retTy)) ->
+                          (h : Heap) -> (replace : Memo retTy -> Heap) ->
+                          (0 hit : contents a h = Right (Forcing, replace)) ->
+                          next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce loc) {result = Refl}).node
+                            [(TMemo retTy ** VMemo a)] h
+                            = Done (Left (reportCrash fId (BareCrash CrashSuspensionForcedItself) loc h))
+cafSelfForceBlackHole retTy _ _ _ _ _ _ _ _ _ hit = rewrite decEqTyRefl retTy in rewrite hit in Refl
+
+export
+0 cafForceFaultSlot : (retTy : Ty) -> (newRoot : RegionId) -> (mId, fId : UOpId) -> (loc : Loc) ->
+                      (prog : List FnGraph) -> (self : FnGraph) -> (a : Addr (Memos retTy)) ->
+                      (h : Heap) -> (f : MachineFault) ->
+                      (0 bad : contents a h = Left f) ->
+                      next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce loc) {result = Refl}).node
+                        [(TMemo retTy ** VMemo a)] h = Done (Left (StopFault f h))
+cafForceFaultSlot retTy _ _ _ _ _ _ _ _ _ bad = rewrite decEqTyRefl retTy in rewrite bad in Refl
+
+failing "Mismatch between"
+  0 negFinishMemoForceWrongRoot : (retTy : Ty) -> (r1, r2 : RegionId) -> (a : Addr (Memos retTy)) ->
+                                  finishMemoForce retTy r1 a = finishMemoForce retTy r2 a
+  negFinishMemoForceWrongRoot _ _ _ _ = Refl
 
 public export
 0 TailToCallSteps : (retTy : Ty) -> (rgnId : RegionId) -> (termId, callId : UOpId) ->
