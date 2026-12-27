@@ -3,11 +3,12 @@
 ||| Closed runtime symbols with a checked wire-code bijection and ABI metadata.
 module UOp.ExtSym
 
-import Concurrent.Parallel
 import Data.DPair
 import Data.List
 import Data.SortedMap as SM
 import Data.SortedSet as SS
+import Decidable.Decidable
+import Decidable.Equality
 import UOp.Bits
 import UOp.Effects
 import UOp.Types
@@ -19,20 +20,20 @@ public export
 data OwnershipMode = Borrow | Owned | Unique
 
 public export
-sameOwnership : (x, y : OwnershipMode) -> ErasedDec (x = y)
-sameOwnership Owned  Owned  = EYes Refl
-sameOwnership Borrow Borrow = EYes Refl
-sameOwnership Unique Unique = EYes Refl
-sameOwnership Borrow Unique = ENo (\Refl impossible)
-sameOwnership Borrow Owned  = ENo (\Refl impossible)
-sameOwnership Owned  Borrow = ENo (\Refl impossible)
-sameOwnership Owned  Unique = ENo (\Refl impossible)
-sameOwnership Unique Borrow = ENo (\Refl impossible)
-sameOwnership Unique Owned  = ENo (\Refl impossible)
+DecEq OwnershipMode where
+  decEq Owned  Owned  = Yes Refl
+  decEq Borrow Borrow = Yes Refl
+  decEq Unique Unique = Yes Refl
+  decEq Borrow Unique = No (\Refl impossible)
+  decEq Borrow Owned  = No (\Refl impossible)
+  decEq Owned  Borrow = No (\Refl impossible)
+  decEq Owned  Unique = No (\Refl impossible)
+  decEq Unique Borrow = No (\Refl impossible)
+  decEq Unique Owned  = No (\Refl impossible)
 
 public export
 Eq OwnershipMode where
-  a == b = bit (sameOwnership a b)
+  a == b = isYes (decEq a b)
 
 public export
 Show OwnershipMode where
@@ -47,11 +48,12 @@ ownershipCode Owned  = 1
 ownershipCode Unique = 2
 
 public export
+ownershipModes : List OwnershipMode
+ownershipModes = [Borrow, Owned, Unique]
+
+public export
 ownershipFromCode : Bits8 -> Maybe OwnershipMode
-ownershipFromCode 0 = Just Borrow
-ownershipFromCode 1 = Just Owned
-ownershipFromCode 2 = Just Unique
-ownershipFromCode _ = Nothing
+ownershipFromCode = decodeCodeTable ownershipCode ownershipModes
 
 ||| LLVM memory effect summary for external symbols.
 public export
