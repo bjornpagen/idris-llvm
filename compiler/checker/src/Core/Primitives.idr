@@ -308,7 +308,7 @@ allPrimitives =
   , MkPrim "prim__strAppend"     StrAppend     (arith StringType) unchecked False
   , MkPrim "prim__strReverse"    StrReverse    (arrows [StringType] StringType) unchecked False
   , MkPrim "prim__strSubstr"     StrSubstr     (arrows [IntType, IntType, StringType] StringType) unchecked False
-  , MkPrim "prim__believe_me"    BelieveMe     believeMeTy notCovering True
+  , MkPrim "prim__believe_me"    BelieveMe     believeMeTy unchecked True
   , MkPrim "prim__crash"         Crash         crashTy notCovering True
   , MkPrim "prim__doubleExp"     DoubleExp     double unchecked False
   , MkPrim "prim__doubleLog"     DoubleLog     double unchecked False
