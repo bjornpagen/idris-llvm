@@ -234,6 +234,7 @@ record DirectTransferStep where
   callerAfter    : FnGraph
   workerBefore   : FnGraph
   workerAfter    : FnGraph
+  callerPackMap  : List (UOpId, UOpId)
 
 public export
 record FoldSynthesisStep where
@@ -290,7 +291,7 @@ lower origCaller tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFu
   pure (MkDirectTransferStep
           origCaller.fnId g.fnId tr.worker.sid tr.site tr.site.nodeId
           tr.worker.exits tr.branches tr.captures (SM.toList stable) args params tr.literals
-          origCaller callerAfter g workerAfter)
+          origCaller callerAfter g workerAfter [])
   where
     invariant : SS.SortedSet UOpId -> List (Slots UOpId) -> (Nat, (UOpId, BlockArg)) -> Maybe (UOpId, UOpId)
     invariant captured steps (i, (v, param)) = do
@@ -393,11 +394,44 @@ record Changes where
   obligations : Footprint
   steps : List DirectTransferStep
 
-findTailSite : FnId -> List UOpNode -> Maybe UOpId
-findTailSite wid [] = Nothing
-findTailSite wid (n :: ns) = case n.instr of
-  InstTailCall t => if t == wid then Just n.nodeId else findTailSite wid ns
-  _ => findTailSite wid ns
+collectPackMapST : STIdTable UOpId s Nat -> List Definition -> ST s (List (UOpId, UOpId))
+collectPackMapST _ [] = pure []
+collectPackMapST ranks (d :: ds) = do
+  let u = defId d
+  mNew <- relocate ranks u
+  rest <- collectPackMapST ranks ds
+  pure $ case mNew of
+    Just v  => (u, v) :: rest
+    Nothing => rest
+
+syncPackedStepsST : FnId -> String -> FnGraph -> List (UOpId, UOpId) ->
+                    (UOpId -> ST s (Maybe UOpId)) ->
+                    List DirectTransferStep -> ST s (Either DirectError (List DirectTransferStep))
+syncPackedStepsST _ _ _ _ _ [] = pure (Right [])
+syncPackedStepsST origId origName packed renMap lookupNew (st :: rest) =
+  if st.callerId /= origId then
+    map (map (st ::)) (syncPackedStepsST origId origName packed renMap lookupNew rest)
+  else do
+    Just sidAfter <- lookupNew st.beforeSite.nodeId
+      | Nothing => pure (Left (LostTail origName st.workerAfter.fnName))
+    let st' = { callerAfter := packed, afterSiteId := sidAfter, callerPackMap := renMap } st
+    map (map (st' ::)) (syncPackedStepsST origId origName packed renMap lookupNew rest)
+
+-- Pack the caller once and record the exact node-ID renaming witness alongside
+-- each lowered step's post-packing `afterSiteId` (HQ 17:00 UTC).
+packCallerWithSteps : FnId -> FnGraph -> List DirectTransferStep ->
+                      Either DirectError (FnGraph, List DirectTransferStep)
+packCallerWithSteps origId preNorm steps = runST (\s => do
+  let ds = definitionsOf preNorm
+  ifST (isDense preNorm)
+    (let idMap = map (\d => (defId d, defId d)) ds
+     in map (map (preNorm,)) (syncPackedStepsST origId preNorm.fnName preNorm idMap (\u => pure (Just u)) steps))
+    (do ns <- rankLive {s} defId ds (idExtent defId ds emptyBound) (\_ => pure True)
+        rs <- rankLive (.rgnId) preNorm.regions (idExtent (.rgnId) preNorm.regions emptyBound) (\_ => pure True)
+        Right packed <- packGraphST preNorm ns rs pure
+          | Left err => pure (Left (BrokenTransfer err))
+        renMap <- collectPackMapST ns.ranks ds
+        map (map (packed,)) (syncPackedStepsST origId preNorm.fnName packed renMap (relocate ns.ranks) steps)))
 
 export
 routeDirect : Demands -> Either DirectError (Maybe (Demands, Footprint, List DirectTransferStep))
@@ -429,13 +463,6 @@ routeDirect demands = do
              all (\k => not (any (allocates p.sid) k.code)) t.branches)
       pure t
 
-    syncCallerStep : FnGraph -> FnGraph -> DirectTransferStep -> Either DirectError DirectTransferStep
-    syncCallerStep orig normCaller st =
-      if st.callerId /= orig.fnId then Right st
-      else case findTailSite st.workerId normCaller.nodes of
-        Nothing => Left (LostTail orig.fnName st.workerAfter.fnName)
-        Just sidAfter => Right ({ callerAfter := normCaller, afterSiteId := sidAfter } st)
-
     process : SM.SortedMap FnId Producer -> Changes -> FnGraph -> Either DirectError Changes
     process workers done g = do
       Nothing <- pure (SM.lookup g.fnId done.bodies) | Just _ => Right done
@@ -457,34 +484,77 @@ routeDirect demands = do
         case SM.lookup g.fnId out.bodies of
           Nothing => Right out
           Just preNorm => do
-            let normCaller = normalizeDenseIds preNorm
-            synced <- traverse (syncCallerStep g normCaller) out.steps
-            pure ({ bodies $= SM.insert g.fnId normCaller, steps := synced } out)
+            (packedCaller, synced) <- packCallerWithSteps g.fnId preNorm out.steps
+            pure ({ bodies $= SM.insert g.fnId packedCaller, steps := synced } out)
 
--- Constructive structural certifier matching A1's `UOp.Proofs.Eval` predicates.
--- Parameterized by `(beforeSiteId, afterSiteId)` because `normalizeDenseIds` may
--- renumber the caller's tail-call node after transfer lowering.
+-- Strict sole-call predicate: recursive self-edges in `target` must be
+-- tail calls, and the unique external edge is a DirectCall at `(ownerId, siteId)` (HQ 17:00 UTC).
+public export
+0 StrictSoleCall : (0 target, ownerId : FnId) -> (0 siteId : UOpId) -> FnGraph -> UOpNode -> Type
+StrictSoleCall target ownerId siteId fg nd =
+  case directCall nd of
+    Nothing => ()
+    Just ct => if ct.callee == target
+                 then Either (fg.fnId = target, ct.kind = TailCall)
+                             (fg.fnId = ownerId, nd.nodeId = siteId, ct.kind = DirectCall)
+                 else ()
+
+0 strictToWeakNode : {0 target, ownerId : FnId} -> {0 siteId : UOpId} ->
+                     {0 fg : FnGraph} -> {0 nd : UOpNode} ->
+                     StrictSoleCall target ownerId siteId fg nd ->
+                     NoOtherCallToNode target ownerId siteId fg nd
+strictToWeakNode {nd} h with (directCall nd)
+  _ | Nothing = ()
+  _ | Just ct with (ct.callee == target)
+    _ | False = ()
+    _ | True  = case h of
+      Left (eqSelf, _) => Left eqSelf
+      Right rhs        => Right rhs
+
+0 mapAllNodes : {0 p, q : FnGraph -> UOpNode -> Type} ->
+                {0 fg : FnGraph} -> {0 ns : List UOpNode} ->
+                ({0 nd : UOpNode} -> p fg nd -> q fg nd) ->
+                All (p fg) ns -> All (q fg) ns
+mapAllNodes _ [] = []
+mapAllNodes f (x :: xs) = f x :: mapAllNodes f xs
+
+0 strictToWeakAll : {0 target, ownerId : FnId} -> {0 siteId : UOpId} ->
+                    {0 fns : List FnGraph} ->
+                    All (\fg => All (StrictSoleCall target ownerId siteId fg) fg.nodes) fns ->
+                    All (\fg => All (NoOtherCallToNode target ownerId siteId fg) fg.nodes) fns
+strictToWeakAll [] = []
+strictToWeakAll (x :: xs) = mapAllNodes strictToWeakNode x :: strictToWeakAll xs
+
+-- Constructive structural certifier matching A1's `UOp.Proofs.Eval` predicates
+-- and HQ 17:00 UTC requirements: positive observed site, distinct caller/worker,
+-- tail-only self edges, packing renaming witness, and `caller.params` equality.
 public export
 record DirectTransferStructural (0 before, after : UIRModule)
                                 (0 callerId, workerId : FnId)
-                                (0 beforeSiteId, afterSiteId : UOpId) (0 sid : Nat) where
+                                (0 beforeSiteId, afterSiteId : UOpId)
+                                (0 sid : Nat) (0 packRen : List (UOpId, UOpId)) where
   constructor MkDirectTransferStructural
-  0 soleObserver  : SoleObserver before callerId workerId beforeSiteId
-  0 tailEdge      : TailTransferEdge after callerId workerId afterSiteId
-  0 workerBefore  : FnGraph
-  0 workerAfter   : FnGraph
-  0 callerBefore  : FnGraph
-  0 callerAfter   : FnGraph
-  0 workerBFound  : find (\f => f.fnId == workerId) before.fns = Just workerBefore
-  0 workerAFound  : find (\f => f.fnId == workerId) after.fns  = Just workerAfter
-  0 callerBFound  : find (\f => f.fnId == callerId) before.fns = Just callerBefore
-  0 callerAFound  : find (\f => f.fnId == callerId) after.fns  = Just callerAfter
-  0 rootArgsFixed : callerAfter.rootArgs = callerBefore.rootArgs
-  0 rootRetFixed  : callerAfter.retTy = callerBefore.retTy
-  0 workerOldSum  : workerBefore.retTy = TSum sid
-  0 workerNewRet  : workerAfter.retTy = callerBefore.retTy
-  0 workerNotSum  : (workerAfter.retTy == TSum sid) = False
-  0 noRebuiltSum  : NoFreshSumAlloc sid workerAfter
+  0 workerBefore   : FnGraph
+  0 workerAfter    : FnGraph
+  0 callerBefore   : FnGraph
+  0 callerAfter    : FnGraph
+  0 workerBFound   : find (\f => f.fnId == workerId) before.fns = Just workerBefore
+  0 workerAFound   : find (\f => f.fnId == workerId) after.fns  = Just workerAfter
+  0 callerBFound   : find (\f => f.fnId == callerId) before.fns = Just callerBefore
+  0 callerAFound   : find (\f => f.fnId == callerId) after.fns  = Just callerAfter
+  0 distinctFns    : Not (callerId = workerId)
+  0 observedSite   : (nd : UOpNode ** (Elem nd callerBefore.nodes, nd.nodeId = beforeSiteId,
+                                       directCall nd = Just (MkCallTarget DirectCall workerId)))
+  0 strictUnique   : All (\fg => All (StrictSoleCall workerId callerId beforeSiteId fg) fg.nodes) before.fns
+  0 soleObserver   : SoleObserver before callerId workerId beforeSiteId
+  0 tailEdge       : TailTransferEdge after callerId workerId afterSiteId
+  0 sitePackedOk   : lookup beforeSiteId packRen = Just afterSiteId
+  0 callerParamsEq : callerAfter.params = callerBefore.params
+  0 rootRetFixed   : callerAfter.retTy = callerBefore.retTy
+  0 workerOldSum   : workerBefore.retTy = TSum sid
+  0 workerNewRet   : workerAfter.retTy = callerBefore.retTy
+  0 workerNotSum   : (workerAfter.retTy == TSum sid) = False
+  0 noRebuiltSum   : NoFreshSumAlloc sid workerAfter
 
 decNotElem : DecEq a => (x : a) -> (xs : List a) -> Maybe (Subset () (\_ => Not (Elem x xs)))
 decNotElem _ [] = Just (Element () (\case {}))
@@ -500,30 +570,20 @@ decEqCallKind TailCall   TailCall   = Yes Refl
 decEqCallKind DirectCall TailCall   = No (\case Refl impossible)
 decEqCallKind TailCall   DirectCall = No (\case Refl impossible)
 
-decEqBlockArg : (a, b : BlockArg) -> Dec (a = b)
-decEqBlockArg (MkBlockArg i1 t1 m1) (MkBlockArg i2 t2 m2) =
-  case (decEq i1 i2, decEqTy t1 t2, decEq m1 m2) of
-    (Yes Refl, Yes Refl, Yes Refl) => Yes Refl
-    (No neq, _, _) => No (\case Refl => neq Refl)
-    (_, No neq, _) => No (\case Refl => neq Refl)
-    (_, _, No neq) => No (\case Refl => neq Refl)
-
-decEqBlockArgs : (xs, ys : List BlockArg) -> Dec (xs = ys)
-decEqBlockArgs [] [] = Yes Refl
-decEqBlockArgs (x :: xs) (y :: ys) = case (decEqBlockArg x y, decEqBlockArgs xs ys) of
+decEqParam : (a, b : (Ty, OwnershipMode)) -> Dec (a = b)
+decEqParam (t1, m1) (t2, m2) = case (decEqTy t1 t2, decEq m1 m2) of
   (Yes Refl, Yes Refl) => Yes Refl
   (No neq, _) => No (\case Refl => neq Refl)
   (_, No neq) => No (\case Refl => neq Refl)
-decEqBlockArgs [] (_ :: _) = No (\case Refl impossible)
-decEqBlockArgs (_ :: _) [] = No (\case Refl impossible)
 
-decEqMaybeArgs : (a, b : Maybe (List BlockArg)) -> Dec (a = b)
-decEqMaybeArgs Nothing Nothing = Yes Refl
-decEqMaybeArgs (Just xs) (Just ys) = case decEqBlockArgs xs ys of
-  Yes Refl => Yes Refl
-  No neq   => No (\case Refl => neq Refl)
-decEqMaybeArgs Nothing (Just _) = No (\case Refl impossible)
-decEqMaybeArgs (Just _) Nothing = No (\case Refl impossible)
+decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
+decEqParams [] [] = Yes Refl
+decEqParams (x :: xs) (y :: ys) = case (decEqParam x y, decEqParams xs ys) of
+  (Yes Refl, Yes Refl) => Yes Refl
+  (No neq, _) => No (\case Refl => neq Refl)
+  (_, No neq) => No (\case Refl => neq Refl)
+decEqParams [] (_ :: _) = No (\case Refl impossible)
+decEqParams (_ :: _) [] = No (\case Refl impossible)
 
 checkAllE : {0 p : a -> Type} ->
             ((x : a) -> Either DirectError (Subset () (\_ => p x))) ->
@@ -540,16 +600,16 @@ findFnChecked mod fid nm with (find (\f => f.fnId == fid) mod.fns) proof eq
   _ | Nothing = Left (LostWorker nm)
   _ | Just fg = Right (fg ** eq)
 
-checkNoOtherCall : (target, ownerId : FnId) -> (siteId : UOpId) ->
-                   (fg : FnGraph) -> (nd : UOpNode) ->
-                   Either DirectError (Subset () (\_ => NoOtherCallToNode target ownerId siteId fg nd))
-checkNoOtherCall target ownerId siteId fg nd with (directCall nd)
+checkStrictSoleCall : (target, ownerId : FnId) -> (siteId : UOpId) ->
+                      (fg : FnGraph) -> (nd : UOpNode) ->
+                      Either DirectError (Subset () (\_ => StrictSoleCall target ownerId siteId fg nd))
+checkStrictSoleCall target ownerId siteId fg nd with (directCall nd)
   _ | Nothing = Right (Element () ())
   _ | Just ct with (ct.callee == target)
     _ | False = Right (Element () ())
-    _ | True  = case decEq fg.fnId target of
-      Yes eqSelf => Right (Element () (Left eqSelf))
-      No _ => case (decEq fg.fnId ownerId, decEq nd.nodeId siteId, decEqCallKind ct.kind DirectCall) of
+    _ | True  = case (decEq fg.fnId target, decEqCallKind ct.kind TailCall) of
+      (Yes eqSelf, Yes eqTail) => Right (Element () (Left (eqSelf, eqTail)))
+      _ => case (decEq fg.fnId ownerId, decEq nd.nodeId siteId, decEqCallKind ct.kind DirectCall) of
         (Yes eqO, Yes eqS, Yes eqK) => Right (Element () (Right (eqO, eqS, eqK)))
         _ => Left (LostIncoming fg.fnName)
 
@@ -563,15 +623,23 @@ checkOnlyTailCall target fg nd with (directCall nd)
       Yes eqK => Right (Element () eqK)
       No _    => Left (LostTail fg.fnName (show target))
 
-findTailElem : (siteId : UOpId) -> (workerId : FnId) -> (ns : List UOpNode) ->
-               Maybe (nd : UOpNode ** (Elem nd ns, nd.nodeId = siteId, directCall nd = Just (MkCallTarget TailCall workerId)))
-findTailElem _ _ [] = Nothing
-findTailElem siteId workerId (n :: ns) with (directCall n) proof dc
-  _ | Just (MkCallTarget TailCall target) =
-    case (decEq n.nodeId siteId, decEq target workerId) of
-      (Yes eqS, Yes eqT) => Just (n ** (Here, eqS, rewrite dc in rewrite eqT in Refl))
-      _ => map (\(m ** (el, p1, p2)) => (m ** (There el, p1, p2))) (findTailElem siteId workerId ns)
-  _ | _ = map (\(m ** (el, p1, p2)) => (m ** (There el, p1, p2))) (findTailElem siteId workerId ns)
+findCallElem : (kind : CallKind) -> (siteId : UOpId) -> (workerId : FnId) -> (ns : List UOpNode) ->
+               Maybe (nd : UOpNode ** (Elem nd ns, nd.nodeId = siteId, directCall nd = Just (MkCallTarget kind workerId)))
+findCallElem _ _ _ [] = Nothing
+findCallElem kind siteId workerId (n :: ns) with (directCall n) proof dc
+  _ | Just (MkCallTarget k target) =
+    case (decEqCallKind k kind, decEq n.nodeId siteId, decEq target workerId) of
+      (Yes eqK, Yes eqS, Yes eqT) => Just (n ** (Here, eqS, rewrite dc in rewrite eqK in rewrite eqT in Refl))
+      _ => map (\(m ** (el, p1, p2)) => (m ** (There el, p1, p2))) (findCallElem kind siteId workerId ns)
+  _ | _ = map (\(m ** (el, p1, p2)) => (m ** (There el, p1, p2))) (findCallElem kind siteId workerId ns)
+
+checkSitePacked : (beforeId, afterId : UOpId) -> (ren : List (UOpId, UOpId)) -> String -> String ->
+                  Either DirectError (Subset () (\_ => lookup beforeId ren = Just afterId))
+checkSitePacked beforeId afterId ren cName wName with (lookup beforeId ren) proof lk
+  _ | Nothing  = Left (LostTail cName wName)
+  _ | Just got = case decEq got afterId of
+    Yes eq => Right (Element () (rewrite lk in cong Just eq))
+    No _   => Left (LostTail cName wName)
 
 checkNoFreshAlloc : (sid : Nat) -> (workerName : String) -> (nd : UOpNode) ->
                     Either DirectError (Subset () (\_ => NotAllocatesSum sid nd))
@@ -584,10 +652,12 @@ checkDirectTransferStructural :
   (before, after : UIRModule) -> (step : DirectTransferStep) ->
   Either DirectError
     (Subset () (\_ => DirectTransferStructural before after step.callerId step.workerId
-                        step.beforeSite.nodeId step.afterSiteId step.sid))
+                        step.beforeSite.nodeId step.afterSiteId step.sid step.callerPackMap))
 checkDirectTransferStructural before after step = do
   let wName = step.workerAfter.fnName
       cName = step.callerBefore.fnName
+  No distinct <- pure (decEq step.callerId step.workerId)
+    | Yes _ => Left (LostIncoming (cName ++ " == " ++ wName))
   Just (Element () notRootB) <- pure (decNotElem step.workerId (forget before.roots))
     | Nothing => Left (LostWorker (wName ++ " is a module root"))
   Just (Element () notRootA) <- pure (decNotElem step.workerId (forget after.roots))
@@ -596,11 +666,14 @@ checkDirectTransferStructural before after step = do
   (wa ** waFound) <- findFnChecked after  step.workerId wName
   (cb ** cbFound) <- findFnChecked before step.callerId cName
   (ca ** caFound) <- findFnChecked after  step.callerId cName
-  Element () uniqSites <- checkAllE (\fg => checkAllE (checkNoOtherCall step.workerId step.callerId step.beforeSite.nodeId fg) fg.nodes) before.fns
-  Just (tNd ** (tEl, tSiteEq, tCallEq)) <- pure (findTailElem step.afterSiteId step.workerId ca.nodes)
+  Just obsSite <- pure (findCallElem DirectCall step.beforeSite.nodeId step.workerId cb.nodes)
+    | Nothing => Left (LostIncoming cName)
+  Element () strictUniq <- checkAllE (\fg => checkAllE (checkStrictSoleCall step.workerId step.callerId step.beforeSite.nodeId fg) fg.nodes) before.fns
+  Just (tNd ** (tEl, tSiteEq, tCallEq)) <- pure (findCallElem TailCall step.afterSiteId step.workerId ca.nodes)
     | Nothing => Left (LostTail cName wName)
   Element () allTail <- checkAllE (\fg => checkAllE (checkOnlyTailCall step.workerId fg) fg.nodes) after.fns
-  Yes rootArgsEq <- pure (decEqMaybeArgs ca.rootArgs cb.rootArgs)
+  Element () packedOk <- checkSitePacked step.beforeSite.nodeId step.afterSiteId step.callerPackMap cName wName
+  Yes paramsEq <- pure (decEqParams ca.params cb.params)
     | No _ => Left (LostResult cName cb.retTy ca.retTy)
   Yes rootRetEq <- pure (decEqTy ca.retTy cb.retTy)
     | No _ => Left (LostResult cName cb.retTy ca.retTy)
@@ -614,11 +687,13 @@ checkDirectTransferStructural before after step = do
         _ | True  = Left (RebuiltSum wName step.sid)
   Element () wNotSum <- wNotSumOk
   Element () noAlloc <- checkAllE (checkNoFreshAlloc step.sid wName) wa.nodes
+  let 0 weakUniq = strictToWeakAll strictUniq
   Right (Element () (MkDirectTransferStructural
-    (MkSoleObserver notRootB (cb ** cbFound) (wb ** wbFound) uniqSites)
-    (MkTailTransferEdge notRootA (ca ** tNd ** (caFound, tEl, tSiteEq, tCallEq)) (wa ** waFound) allTail)
     wb wa cb ca wbFound waFound cbFound caFound
-    rootArgsEq rootRetEq wOldSum wNewRet wNotSum noAlloc))
+    distinct obsSite strictUniq
+    (MkSoleObserver notRootB (cb ** cbFound) (wb ** wbFound) weakUniq)
+    (MkTailTransferEdge notRootA (ca ** tNd ** (caFound, tEl, tSiteEq, tCallEq)) (wa ** waFound) allTail)
+    packedOk paramsEq rootRetEq wOldSum wNewRet wNotSum noAlloc))
 
 routes calls = do
   Just (m, observed) <- pure (synthesizeFolds calls)
