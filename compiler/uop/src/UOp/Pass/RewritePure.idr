@@ -168,7 +168,7 @@ cseKeyOf instr ss = CKOp (opCode (instructionOp instr)) ss
 -- identify a variant but must never manufacture its payload.
 public export
 data ConInfo
-  = BuiltCell Nat Nat Bits64 (List UOpId)
+  = BuiltCell Nat
   | CheckedTag Integer
   | DefaultEdgeOf (List (Integer,RegionId)) RegionId
 

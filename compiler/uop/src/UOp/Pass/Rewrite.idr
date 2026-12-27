@@ -71,6 +71,7 @@ record RwST (0 s : Type) where
   constructor MkRwST
   rules : Rules
   constructors : ConstructorRows
+  uses : STIdTable UOpId s Nat
   tails : STMap UOpId s (Slots UOpId)
   nodes : STMap UOpId s UOpNode; args : STMap UOpId s BlockArg; rgns : STMap RegionId s RegionNode
   moves : STMap RegionId s RegionId; nextId : STRef s (Bound Definitions); aliases : STMap UOpId s UOpId
@@ -118,13 +119,10 @@ updateScopeLayer target f (l :: ls) =
   if l.rgnId == target then f l :: ls
   else if l.isolated then l :: ls else l :: updateScopeLayer target f ls
 
-collectConstValsST : RwST s -> List UOpId -> ST s (Maybe (List ConstVal))
-collectConstValsST _ [] = pure (Just [])
-collectConstValsST st (u :: us) = do
+constantST : RwST s -> UOpId -> ST s (Maybe ConstVal)
+constantST st u = do
   Just nd <- lookupNatMap st.nodes u | Nothing => pure Nothing
-  case nd.instr of
-    InstConst cv => map (map (cv ::)) (collectConstValsST st us)
-    _            => pure Nothing
+  pure (case nd.instr of InstConst cv => Just cv; _ => Nothing)
 
 -- Unified CSE lookup/insertion + pure DAG resolution
 
@@ -311,8 +309,7 @@ refineTag : RwST s -> ScopeStack -> GuardView UOpId k xs -> ST s ScopeStack
 refineTag st sc check = do
   let MatchesTag rhs = check.condition | _ => pure sc
   Just cell <- map (liveTag sc) (lookupNatMap st.nodes check.subject) | Nothing => pure sc
-  Just key <- lookupNatMap st.nodes rhs | Nothing => pure sc
-  let InstConst (CBits W32 Unsigned i) = key.instr | _ => pure sc
+  Just (CBits W32 Unsigned i) <- constantST st rhs | _ => pure sc
   pure (remember cell (CheckedTag (maskBits W32 i)) sc)
 
 -- Ordered reads establish the payload, never the discriminant. Delay the
@@ -325,15 +322,13 @@ checkConEtaST st sc sid cid src = do
   let Just row = SM.lookup sid st.constructors | Nothing => pure Nothing
   let Just fs = slotAt cid row | Nothing => pure Nothing
   let True = actual == sid && length fs == length src && variant cell (slotCount row) | False => pure Nothing
-  base <- lookupNatMap st.nodes cell
-  pure $ case map (.instr) base of
-    Just (InstCon _ _ (OpenFields _ _)) => Nothing
-    _ => Just cell
+  Just (InstCon _ _ (OpenFields _ _)) <- map (map (.instr)) (lookupNatMap st.nodes cell) | _ => pure (Just cell)
+  pure Nothing
   where
     variant : UOpId -> Nat -> Bool
     variant _ 1 = True
     variant u count = case lookupCon sc u of
-      Just (BuiltCell actual c _ _) => actual == sid && c == cid
+      Just (BuiltCell c) => c == cid
       Just (CheckedTag k) => k == cast cid
       Just (DefaultEdgeOf arms def) => defaultCtor count arms def == Just cid
       Nothing => False
@@ -352,29 +347,31 @@ finalizeRgnST rid rev term st = do
   Just rn <- lookupNatMap st.rgns rid | Nothing => pure ()
   insertNatMap st.rgns rid (withSpine ({term := term} rn) (reverse rev))
 
--- Scoped forward region walk with O(1) `STDbm` scope rollback
-
 shareStmt : UOpNode -> ScopeStack -> GuardZone s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
 shareStmt n sc dbm st = do
   (kept, _, next) <- cseOrKeepST n.home n (isHeapReadOp n.op) sc dbm st
   pure (if kept then Just n.nodeId else Nothing, next)
 
--- Only index a tail on demand. Even a cached offset needs fresh authority
--- from this scope, which vanishes across a write or an isolated boundary.
-readProjection : RwST s -> ScopeStack -> UOpNode -> ST s SimplifyOutcome
-readProjection st sc n = case (n.instr, n.src) of
+-- A fresh cell consumed solely by this direct projection cannot escape.
+-- Substituting its input survives a barrier. Aliases need live scope facts.
+readProjection : RwST s -> ScopeStack -> UOpNode -> UOpNode -> ST s SimplifyOutcome
+readProjection st sc original n = case (n.instr, n.src) of
   (InstField sid cid i, [u]) => do
-    let Just (BuiltCell sId cId holes fields) = lookupCon sc u | _ => pure SimpNone
-    let True = sid == sId && cid == cId | False => pure SimpNone
-    select u (fieldAccess (packedField holes i) fields)
+    Just cell <- lookupNatMap st.nodes u | Nothing => pure SimpNone
+    let InstCon s c hm = cell.instr | _ => pure SimpNone
+    let True = sid == s && cid == c | False => pure SimpNone
+    case lookupCon sc u of
+      Just (BuiltCell _) => select u (fieldAccess (packedField (UOp.Op.holeMask hm) i) cell.src)
+      _ => do
+        let True = original.src == n.src && cell.home == n.home && hm == FreshCell | False => pure SimpNone
+        Just 1 <- readIdTable st.uses u | _ => pure SimpNone
+        pure (maybe SimpNone SimpAlias (nthList i cell.src))
   (InstTag, [u]) => case lookupCon sc u of
-    Just (BuiltCell _ c _ _) => pure (tag c)
+    Just (BuiltCell c) => pure (tag c)
     Just (CheckedTag key) => pure (SimpConst (canonicalBits W32 Unsigned key))
     _ => do
-      Just v <- lookupNatMap st.nodes u | Nothing => pure SimpNone
-      pure $ case v.instr of
-        InstConst (CAtom _ c) => tag c
-        _ => SimpNone
+      Just (CAtom _ c) <- constantST st u | _ => pure SimpNone
+      pure (tag c)
   _ => pure SimpNone
   where
     tag : Nat -> SimplifyOutcome
@@ -387,10 +384,7 @@ readProjection st sc n = case (n.instr, n.src) of
     select u (LaterInput j xs) = do
       row <- lookupST st.tails u >>= \case
         Just r => pure r
-        Nothing => do
-          let r = slotsOf xs
-          insertST st.tails u r
-          pure r
+        Nothing => let r = slotsOf xs in insertST st.tails u r $> r
       pure (maybe SimpNone SimpAlias (slotAt j row))
 
 inputsST : Nat -> ScopeStack -> GuardZone s -> (xs : List UOpId) -> RwST s -> ST s (Remap xs, ScopeStack)
@@ -412,7 +406,7 @@ mutual
     let full = case st.rules of Optimizing _ _ => True; _ => False
     if nd1.op == OpField || nd1.op == OpTag || (full && (isHeapReadOp nd1.op || nd1.op == OpCast)) then (do
       False <- testBitST st.keepBinding sid | True => pure keep
-      simp <- ifST (nd1.op == OpCast) (simplifyST st nd nd1) (readProjection st sc1 nd1)
+      simp <- ifST (nd1.op == OpCast) (simplifyST st nd nd1) (readProjection st sc1 nd nd1)
       case simp of
         SimpAlias target => do
           _ <- foldToAliasST st dbm sid target
@@ -444,7 +438,7 @@ mutual
               modifySTRef st.foldedRef S
             pure keep
       (InstExtCall (BuiltinCall bs), Optimizing _ _) => do
-        args <- collectConstValsST st nd1.src
+        args <- mapStrictST (constantST st) nd1.src
         case args >>= foldBuiltinExtCallWithTy bs nd1.ty of
           Just cv => foldToConstST st dbm curR sid cv $> gone
           Nothing => ifST (isPureExtNode nd1) (shareStmt nd1 sc1 dbm st)
@@ -462,7 +456,7 @@ mutual
           _ => pure Nothing
         case eta of
           Just base => do setAliasSt st sid base; modifySTRef st.foldedRef S; pure gone
-          Nothing => pure (Just sid, remember sid (BuiltCell sId cId (UOp.Op.holeMask hm) nd1.src) sc1)
+          Nothing => pure (Just sid, remember sid (BuiltCell cId) sc1)
       _ => do
         forEachST (childRegionsOfNode nd1) $ \childR => do
           Just child <- lookupNatMap st.rgns childR | Nothing => pure ()
@@ -537,21 +531,25 @@ walkBodyST rules rows fg = do
       scratch = case rules of SwitchesOnly => emptyBound; _ => nCap
   nodes <- newSTNatMap nCap; rgns <- newSTNatMap rCap; aliases <- newSTNatMap scratch; pDone <- newSTNatMap scratch
   keep <- newSTBitSet scratch; nextRef <- newSTRef nCap; tails <- newSTTable emptyBound
+  uses <- newSTIdTable scratch Z
   moves <- newSTTable emptyBound
   fRef <- newSTRef (the Nat 0); cRef <- newSTRef (the Nat 0); gRef <- newSTRef (the Nat 0); sRef <- newSTRef (the Nat 0)
   need <- foldListST (\used,nd => do
     insertNatMap nodes nd.nodeId nd
     -- A reset observes constructor identity. Rust slices observe the
     -- checked binder of their extent, not just its integer value.
-    case (rules, nd.instr, nd.src) of
-      (SwitchesOnly, _, _) => pure ()
-      (_, InstReset _, x :: _) => setBitST keep x
-      (_, InstExtCall (RustCall _), us) => forEachST us (setBitST keep)
-      _ => pure ()
+    case rules of
+      SwitchesOnly => pure ()
+      _ => do
+        forEachST nd.src (\u => modifyIdTable uses u S)
+        case (nd.instr, nd.src) of
+          (InstReset _, x :: _) => setBitST keep x
+          (InstExtCall (RustCall _), us) => forEachST us (setBitST keep)
+          _ => pure ()
     pure (used || usesBounds nd.instr)) False fg.nodes
   forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
   args <- case rules of SwitchesOnly => newSTTable emptyBound; _ => argumentTableST nCap fg.regions
-  let st = MkRwST rules rows tails nodes args rgns moves nextRef aliases keep pDone fRef cRef gRef sRef
+  let st = MkRwST rules rows uses tails nodes args rgns moves nextRef aliases keep pDone fRef cRef gRef sRef
   dbm <- case rules of
     Optimizing _ _ => ifST need (map Just newSTDbm) (pure Nothing)
     _ => pure Nothing
