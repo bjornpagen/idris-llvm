@@ -122,7 +122,7 @@ mutual
                                     "register the polymorphic function family before capturing it")
             newMem = MkPolyMember newCtor capTm capKey fc
         Right pair <- pure (emitCon (fcToLoc fc) newCtor (map fst capVals) b0) | Left err => failE err
-        put LSt (recordPolyMember sid newMem reg' st)
+        put LSt (recordPolyMember sid newMem st reg')
         ok pair
 
   lowerLambda : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term (x :: vars) ->

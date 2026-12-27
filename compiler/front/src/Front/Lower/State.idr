@@ -548,8 +548,8 @@ registerPolySite sid key site st =
      , pendingPolySet   := s' } st
 
 export total
-recordPolyMember : Nat -> PolyMember -> SumRegistry world -> LowerState -> LowerState
-recordPolyMember sid mem reg' st =
+recordPolyMember : Nat -> PolyMember -> (st : LowerState) -> SumRegistry st.world -> LowerState
+recordPolyMember sid mem st reg' =
   let (_, mems') = appendPolyMember sid mem st.polyMems
       (q', s')   = enqueuePolySid sid st.polySitesBySid (st.pendingPolyQueue, st.pendingPolySet)
   in { polyMems         := mems'
@@ -843,7 +843,7 @@ requireClosHandle fc cid = do
 
 public export
 lookupSumInfo : Nat -> LowerM (Maybe SumInfo)
-lookupSumInfo sid = ok . lookupSumInfoReg sid . (.sumReg) =<< get LSt
+lookupSumInfo sid = get LSt >>= \st => ok (lookupSumInfoReg sid st.sumReg)
 
 public export
 mkNS : {auto c : Ref Ctxt Defs} -> List String -> Core Namespace
