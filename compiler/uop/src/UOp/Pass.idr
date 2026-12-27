@@ -6,7 +6,7 @@ import public Front
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.Layout
+import public UOp.Pass.Layout
 import public UOp.Pass.Sweep
 import UOp.TargetProofs
 

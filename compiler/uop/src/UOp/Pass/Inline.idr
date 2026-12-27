@@ -147,19 +147,6 @@ bindFormals fresh (ra :: ras) (p :: rest) = let fa = argFormal p in if fa.argId 
     map (\(mfs, mos) => (fs ++ mfs, (a.argId, sid, cid, map argId fs) :: mos)) (bindFormals (spanning (.argId) fresh fs) ras rest)
 bindFormals _ _ _ = Nothing
 
-data LocalFold : InlineTask -> Type where
-  LocalFields : ConstructorRows -> LocalFold FoldFields
-  LocalSwitches : LocalFold FoldSwitches
-
-foldLocalST : LocalFold task -> (1 edit : InlineEdit task) -> ST s (FnGraph, Bool)
-foldLocalST choice edit = finishInline edit $ \g => do
-  change <- case choice of
-    LocalFields rows => projectFieldsST rows g
-    LocalSwitches => foldConstSwitchesST g
-  case the (Edit g) change of
-    Keep => pure (g, False)
-    Replace root ns rs => pure (MkFnGraph g.fnId g.fnName g.retTy root ns rs, True)
-
 ||| Specialize a consumer directly from checked argument choices.
 specializeST : Worker -> FnGraph -> List (ParamArg rows env) -> Bool -> ST s (Either VerifyError FnGraph)
 specializeST w f args retargetSelf = do
@@ -586,8 +573,8 @@ planBody st edges held = do
 planWorkers : (0 src : SourceGraph hw registry) -> OptNotesConfig -> (imports : RustRegistry) ->
               {auto 0 same : registry = imports} -> (input : Program PhPostDefunc imports) ->
               (0 ok : LinkedProof PhPostDefunc imports (programModule input)) ->
-              Either InlineFailure (Change src Nothing PhPostDefunc PhPostDefunc (programModule input)
-                (\(r : (ConstructorPlan imports, List OptNote)) => programModule (fst r).program))
+              Either InlineFailure (Change {a=(ConstructorPlan imports, List OptNote)} src Nothing
+                PhPostDefunc PhPostDefunc (programModule input) (\r => programModule (fst r).program))
 planWorkers src cfg imports input valid = do
   -- Fresh ids have distinct decimal stems. An underscore suffix can
   -- only be needed for a label already present in the input.
@@ -1893,9 +1880,8 @@ runInlinePeelST env components = do
 -- Prepare every definition against the same constructor rows. Cleanup
 -- changes the call graph, so only its result can supply edges to peeling.
 inlineRound : (0 src : SourceGraph hw reg) -> OptNotesConfig -> (plan : ConstructorPlan reg) ->
-              (List FnId, Reentries) -> Change src Nothing PhPostDefunc PhPostDefunc (programModule plan.program)
-                (\(r : (Program PhPostDefunc reg, InlineStats, (List FnId, Reentries), List OptNote)) =>
-                  programModule (fst r))
+              (List FnId, Reentries) -> Change {a=(Program PhPostDefunc reg, InlineStats, (List FnId, Reentries), List OptNote)}
+                src Nothing PhPostDefunc PhPostDefunc (programModule plan.program) (\r => programModule (fst r))
 inlineRound src noteCfg plan (pinned, reentries) = runST (\s => do
   let p0 = plan.program
       order = map (.graph.fnId) p0.bodies
@@ -1972,8 +1958,8 @@ record Batch (0 imports : RustRegistry) where
 refine : (0 src : SourceGraph hw reg) -> OptNotesConfig -> (imports : RustRegistry) ->
          {auto 0 same : reg = imports} -> (List FnId, Reentries) -> (plan : ConstructorPlan imports) ->
          (0 smaller : SizeAccessible (calls (programModule plan.program))) ->
-         Either InlineFailure (Change src Nothing PhPostDefunc PhPostDefunc (programModule plan.program)
-           (\(out : Batch imports) => programModule out.program))
+         Either InlineFailure (Change {a=Batch imports} src Nothing PhPostDefunc PhPostDefunc
+           (programModule plan.program) (\out => programModule out.program))
 refine src cfg imports pinned plan (Access nextRound) = do
   let Revised (m, stats, next, notes) spliced = inlineRound src cfg plan pinned
   ok <- mapFst InlineFailureAtLink (linkProgram m)
@@ -2004,8 +1990,8 @@ runInlining : (0 src : SourceGraph hw reg) -> (cfg : OptNotesConfig) -> (imports
               {auto 0 same : reg = imports} -> {0 p : Program PhPostDefunc imports} ->
               (1 job : Pipeline.Start StartInline cfg p) ->
               (0 ok : LinkedProof PhPostDefunc imports (programModule p)) ->
-              Either InlineFailure (Change src Nothing PhPostDefunc PhPostDefunc (programModule p)
-                (\(result : Inlined imports p) => fst result.inlinedModule))
+              Either InlineFailure (Change {a=Inlined imports p} src Nothing PhPostDefunc PhPostDefunc
+                (programModule p) (\result => fst result.inlinedModule))
 runInlining src cfg imports job ok = takeInput job (\(Given program) => do
   Revised (plan, prior) a <- planWorkers src cfg imports program ok
   Revised done b <- refine src cfg imports ([], SM.empty) plan (sizeAccessible (calls (programModule plan.program)))

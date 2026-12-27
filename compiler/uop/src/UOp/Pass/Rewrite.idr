@@ -434,7 +434,7 @@ mutual
           [one] => foldToAliasST st dbm sid one $> gone
           _ => do
             whenST (flat /= nd1.src) $ do
-              insertNatMap st.nodes sid (mkStmtNode sid nd1.ty curR flat (InstExtCall (BuiltinCall SymStrConcat))).node
+              insertNatMap st.nodes sid (mkStmtNode sid TStr curR flat (InstExtCall (BuiltinCall SymStrConcat)) {result=Refl}).node
               modifySTRef st.foldedRef S
             pure keep
       (InstExtCall (BuiltinCall bs), Optimizing _ _) => do
@@ -584,21 +584,24 @@ walkBodyST rules rows fg = do
       rs <- ifST (sC == 0) (pure live) (mapListST (movedParent moves) live)
       pure (withGraphBody ns rs fg, stats)
 
-export
-foldConstSwitchesST : (g : FnGraph) -> ST s (Edit Nothing PhPostDefunc plain g)
-foldConstSwitchesST g =
-  ifST (anyList (\n => n.op == OpSwitch) g.nodes)
-    (do (out, stats) <- walkBodyST SwitchesOnly SM.empty g
-        pure (if stats.switchesFolded == 0 then keep else offer out))
-    (pure keep)
+-- These folds are intermediate steps of the inliner's plan. They cannot
+-- issue a standalone revision or replace a body in a sweep.
+public export
+data LocalFold : InlineTask -> Type where
+  LocalFields : ConstructorRows -> LocalFold FoldFields
+  LocalSwitches : LocalFold FoldSwitches
 
 export
-projectFieldsST : ConstructorRows -> (f : FnGraph) -> ST s (Edit Nothing PhPostDefunc plain f)
-projectFieldsST rows f =
-  ifST (anyList (\n => n.op == OpField || n.op == OpTag) f.nodes)
-    (do (out, stats) <- walkBodyST Projections rows f
-        pure (if stats.folded == 0 then keep else offer out))
-    (pure keep)
+foldLocalST : LocalFold task -> (1 edit : InlineEdit task) -> ST s (FnGraph, Bool)
+foldLocalST choice edit = finishInline edit $ \g =>
+  let (rules, rows, relevant, count) : (Rules, ConstructorRows, UOpNode -> Bool, RewriteStats -> Nat) =
+        case choice of
+          LocalFields rs => (Projections, rs, \n => n.op == OpField || n.op == OpTag, (.folded))
+          LocalSwitches => (SwitchesOnly, SM.empty, \n => n.op == OpSwitch, (.switchesFolded))
+  in ifST (anyList relevant g.nodes)
+       (do (out, stats) <- walkBodyST rules rows g
+           pure (out, count stats /= 0))
+       (pure (g, False))
 
 -- No entry into this body, including its capacity scans, on reuse.
 data Visit = First | Edited | Unobserved | DifferentAnswers
@@ -932,7 +935,7 @@ export
 simplifyAfterArrays : (hw : HwTarget) -> (0 origin : SourceGraph hw imports) -> (cfg : OptNotesConfig) ->
                       {0 source : VerifiedModule PhPostArrays imports} ->
                       (1 job : Pipeline.Start SimplifyAt (hw, cfg) source) ->
-                      Change origin Nothing PhPostArrays PhPostArrays source.mod (\(r : Simplified hw cfg source.mod) => r.simplified)
+                      Change {a=Simplified hw cfg source.mod} origin Nothing PhPostArrays PhPostArrays source.mod (.simplified)
 simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (\s => do
   let src = input.mod; old = rewritePermissions src; rows = constructorRows src.sums
       candidates = singleCtorTable src.sums
@@ -953,7 +956,7 @@ simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (
               _ => False
         ifST fixed (writeSTArrayNat history f.fnId.ordinal UntouchedFixed >> pure keep) (pure (offer g))
       finish : Completed origin Nothing PhPostArrays src -> ScalarSplitStats -> List OptNote ->
-               ST s (Change origin Nothing PhPostArrays PhPostArrays src (\(r : Simplified hw cfg src) => r.simplified))
+               ST s (Change {a=Simplified hw cfg src} origin Nothing PhPostArrays PhPostArrays src (.simplified))
       finish c counts ns = do
         totals <- readSTRef stats
         pure (Revised (Done (output c) totals counts ns) (evidence c))

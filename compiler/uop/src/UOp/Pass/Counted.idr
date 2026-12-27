@@ -615,8 +615,8 @@ realizeFold starts f plan =
 export
 lowerCountedLoops : (0 src : SourceGraph hw imports) -> (layouts : LayoutTable) ->
   {0 before : UIRModule} ->
-  Change src (Just layouts) PhPostMemory PhPostTRMC before (\(r : (UIRModule, TailStats, List OptNote)) => fst r) ->
-  Change src (Just layouts) PhPostMemory PhPostTRMC before (\(r : (UIRModule, TailStats, List OptNote)) => fst r)
+  Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst ->
+  Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst
 lowerCountedLoops src layouts tails@(Revised (m, stats, notes) prior) = case mapMaybe orderedFold m.fns of
   [] => tails
   folds => runST (\s => do

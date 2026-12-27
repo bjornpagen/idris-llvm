@@ -1276,7 +1276,7 @@ verifyModulePerceus table m p with (map DropSpec.measureBody m.fns) proof same
 export
 runDropSpecAndExpandReuse : (0 src : SourceGraph hw imports) -> (table : LayoutTable) -> (m : UIRModule) ->
   Charged table sigs m.fns -> Either VerifyError
-    (Change src (Just table) PhPostMemory PhPostMemory m (\(r : BodyRevision NoShallow m.fns) => revisedModule m r))
+    (Change {a=BodyRevision NoShallow m.fns} src (Just table) PhPostMemory PhPostMemory m (revisedModule m))
 runDropSpecAndExpandReuse src table m (Accepted batch same _) =
   Revised <$> commit table m.fns batch same [] [] (\_, _, rest => rest)
 

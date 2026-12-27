@@ -159,7 +159,7 @@ export (.cafCount) : Memoized hw cfg input -> Nat
 ||| `OpMemoDelay True` + `OpMemoForce` thunk.
 export
 memoizePureCafs : (0 src : SourceGraph hw imports) -> (done : Simplified hw cfg input) ->
-                  Change src Nothing PhPostArrays PhPostArrays done.simplified (\(m : Memoized hw cfg input) => m.memoized)
+                  Change {a=Memoized hw cfg input} src Nothing PhPostArrays PhPostArrays done.simplified (.memoized)
 memoizePureCafs {hw} src done =
   let mod = done.simplified
       candidate = \fg => not (exposedRoot mod.roots fg) && fg.retTy /= TUnit && maybe False null fg.rootArgs

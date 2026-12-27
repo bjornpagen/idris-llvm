@@ -312,12 +312,12 @@ checkCrossing gd decl actuals family spec dir = do
     ToCarrier => run spec.sourceNil spec.sourceCons spec.carrier.carrierNil spec.carrier.carrierCons
     FromCarrier => run spec.carrier.carrierNil spec.carrier.carrierCons spec.sourceNil spec.sourceCons)
     | Left () => pure Nothing
-  select fn dir actuals
+  if length actuals == S (operandIndex dir) then select fn else throw (InternalError "unsaturated carrier operand")
   where
-    select : Name -> (d : BoundaryDirection) -> (args : List (Term vs)) -> Core (Maybe (Crossing w gd args))
-    select n ToCarrier [_,_,x] = pure (Just (Structural decl n family spec ToCarrier x Refl))
-    select n FromCarrier [_,x] = pure (Just (Structural decl n family spec FromCarrier x Refl))
-    select _ _ _ = throw (InternalError "unsaturated carrier operand")
+    select : Name -> Core (Maybe (Crossing w gd actuals))
+    select n with (getAt (operandIndex dir) actuals) proof chosen
+      _ | Just x = pure (Just (Structural decl n family spec dir x chosen))
+      _ | Nothing = throw (InternalError "missing carrier operand")
 
 -- Use the checker’s own binder, locale and full-name tables. One arena
 -- shares the actuals (including erased ones), refinements and captures.
@@ -620,16 +620,17 @@ lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) -> (args : List (Term
                 Crossing w gd args -> (owner : Maybe Name) -> (fc : FC) -> (env : LocalEnv vs) -> (ty : Ty) ->
                 (b : FnBuilder) -> OperandLowering w owner env ty m ->
                 Core (Either FrontErr (Subset (CallOut m) (Lowered w owner env ty (Ref fc Func gd.fullname, args) b m)))
-lowerCrossing m args law@(Structural _ fn fam rep _ x _) owner fc env ty b lower = do
-  key <- application owner fc [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,
-                              rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName] env args
-  Right (Element result operand) <- lower x (reserve b) | Left err => pure (Left err)
-  pure (finish key result operand)
+lowerCrossing m args law owner fc env ty b lower = do
+  key <- application owner fc (symbols law) env args
+  arg <- lower (selected law) (reserve b)
+  pure (arg >>= finish key)
   where
-    finish : (key : Digest) -> (result : CallOut m) ->
-             (0 operand : Lowered w owner env ty (unwindApp (selected law)) (reserve b) m result) ->
+    symbols : Crossing w gd args -> List Name
+    symbols (Structural _ fn fam rep _ _ _) =
+      [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName]
+    finish : (key : Digest) -> Subset (CallOut m) (Lowered w owner env ty (unwindApp (selected law)) (reserve b) m) ->
              Either FrontErr (Subset (CallOut m) (Lowered w owner env ty (Ref fc Func gd.fullname, args) b m))
-    finish key result operand with (discharge m args law fc env ty b key result) proof exact
+    finish key (Element result operand) with (discharge m args law fc env ty b key result) proof exact
       _ | Left err = Left err
       _ | Right out = Right (Element out (Crossed law operand exact))
 

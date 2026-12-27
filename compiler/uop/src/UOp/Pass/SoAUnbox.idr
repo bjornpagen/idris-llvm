@@ -369,7 +369,7 @@ unbox sums stats f = go f.nodes f keep
 export
 runSoAUnbox : (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
               (1 job : Pipeline.Start ColumnsAt () m) ->
-              Change src Nothing PhPostDefunc PhPostDefunc m.mod (\(r : Unboxed m) => unboxedModule r)
+              Change {a=Unboxed m} src Nothing PhPostDefunc PhPostDefunc m.mod SoAUnbox.unboxedModule
 runSoAUnbox {hw} src job = takeInput job (\(Given checked) => runST (\s => do
     stats <- newSTRef {s} zeroSoAStats
     done <- sweep {stable = \f => firstCandidate checked.mod.sums f.nodes = Nothing} {task = \_ => Candidate}

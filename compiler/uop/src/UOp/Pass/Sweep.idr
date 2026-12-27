@@ -2,8 +2,11 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Pass.Sweep
 
+import Control.Relation
+import Control.WellFounded
 import Data.List
 import Data.Maybe
+import Data.Nat
 import Decidable.Equality
 import Front
 import Linear.ST
@@ -36,7 +39,8 @@ data Group = Sites FnId (List UOpId) (List UOpId) (List UOpId)
 
 public export
 plainAt : Maybe LayoutTable -> HwTarget -> UIRModule -> List Nat
-plainAt place hw m = [s.sumId | s <- (fromMaybe (computeLayouts m hw) place).sums, not s.needsRC]
+plainAt place hw m = mapMaybe (\s => if s.needsRC then Nothing else Just s.sumId)
+                               (fromMaybe (computeLayouts m hw) place).sums
 
 public export copied : HwTarget -> UIRModule -> List Nat
 copied = plainAt Nothing
@@ -78,8 +82,8 @@ data Examined : (0 n : UOpNode) -> Type where
 examine : (n : UOpNode) -> Examined n
 examine n = Fields n.nodeId n.ty n.home n.src n.instr (allocatedReadback n)
 
-0 exact : {0 x, y : UOpNode} -> Right {a = NodeReadError} x = Right y -> x = y
-exact Refl = Refl
+0 exact : (n : UOpNode) -> readNode n.nodeId n.ty n.home n.src n.instr = Right m -> m = n
+exact n read = case trans (sym read) (allocatedReadback n) of Refl => Refl
 
 export
 project : (plain : List Nat) -> (f : FnGraph) -> Maybe (Edit Nothing PhPostArrays plain f)
@@ -88,16 +92,30 @@ project plain (MkFnGraph fn name TBool r [con,field,ret]
   let Fields i (TSum sid) h [first,second] (InstCon s cid FreshCell) box = examine con | _ => Nothing
   let Fields j TBool k [p] (InstField s' c 0) read = examine field | _ => Nothing
   let Fields z TUnit l [q] InstReturn give = examine ret | _ => Nothing
-  Yes Refl <- pure (decEq [i,j,z,first,second,p,q] [u,v,t,x,y,u,v]) | No _ => Nothing
-  Yes Refl <- pure (decEq [region,h,k,l] [r,r,r,r]) | No _ => Nothing
-  Yes Refl <- pure (decEq [s,s',c] [sid,sid,cid]) | No _ => Nothing
+  Yes ids <- pure (decEq [i,j,z,first,second,p,q] [u,v,t,x,y,u,v]) | No _ => Nothing
+  Yes homes <- pure (decEq [region,h,k,l] [r,r,r,r]) | No _ => Nothing
+  Yes tags <- pure (decEq [s,s',c] [sid,sid,cid]) | No _ => Nothing
   Yes apart <- pure (decEq (nub [x,y,u,v,t]) [x,y,u,v,t]) | No _ => Nothing
   IsTrue ok <- pure (decideBool (elem sid plain)) | IsFalse _ => Nothing
-  let args = [MkBlockArg x TBool a,MkBlockArg y TBool b]
-      out = MkFnGraph fn name TBool r [(mkTermNode t r [x] InstReturn).node] [MkRegionNode r Nothing RgnFnBody args [] [] t]
-  let 0 steps : HeadSteps sid cid con field ret (mkTermNode t r [x] InstReturn).node =
-        rewrite sym (exact box) in rewrite sym (exact read) in rewrite sym (exact give) in headSteps sid cid r x y u v t
-  Just (Used out (Head {x} {y} {a} {b} {sid} {cid} Refl apart ok box read give steps))
+  pure (issue sid cid ids homes tags apart ok box read give)
+  where
+    issue : (sid, cid : Nat) ->
+            (0 ids : [i,j,z,first,second,p,q] = [u,v,t,x,y,u,v]) ->
+            (0 homes : [home,h,k,l] = [r,r,r,r]) -> (0 tags : [s,s',c] = [sid,sid,cid]) ->
+            (0 apart : nub [x,y,u,v,t] = [x,y,u,v,t]) -> (0 ok : elem sid plain = True) ->
+            (0 box : readNode i (TSum sid) h [first,second] (InstCon s cid FreshCell) = Right con) ->
+            (0 read : readNode j TBool k [p] (InstField s' c 0) = Right field) ->
+            (0 give : readNode z TUnit l [q] InstReturn = Right ret) ->
+            Edit Nothing PhPostArrays plain (MkFnGraph fn name TBool r [con,field,ret]
+              [MkRegionNode home Nothing RgnFnBody [MkBlockArg x TBool a,MkBlockArg y TBool b] [] [u,v] t])
+    issue sid cid Refl Refl Refl apart ok box read give =
+      let 0 steps : HeadSteps sid cid con field ret (mkTermNode t r [x] InstReturn).node =
+            rewrite exact (allocatedNode u (TSum sid) r [x,y] (InstCon sid cid FreshCell)) box in
+            rewrite exact (allocatedNode v TBool r [u] (InstField sid cid 0)) read in
+            rewrite exact (mkTermNode t r [v] InstReturn).node give in headSteps sid cid r x y u v t
+      in Used (MkFnGraph fn name TBool r [(mkTermNode t r [x] InstReturn).node]
+                [MkRegionNode r Nothing RgnFnBody [MkBlockArg x TBool a,MkBlockArg y TBool b] [] [] t])
+              (Head {fn} {name} {a} {b} Refl apart ok box read give steps)
 project _ _ = Nothing
 
 -- Only a rule changes the consumed slot. The other two cases share the body.
@@ -147,18 +165,18 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
                 (0 place : Maybe LayoutTable) -> (0 p, q : Phase) -> (0 before, after : UIRModule) -> Type where
   Still : Revision src place p p m m
   Chain : (0 left : Revision src place p q x y) -> (0 right : Revision src place q r y z) -> Revision src place p r x z
-  Bodies : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+  Bodies : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 rev : List FnGraph} ->
            (0 trace : Sweep place p (plainAt place hw m) a b m.fns [] rev groups) ->
-           Revision src place p p m ({ fns := reverse rev } m)
+           Revision src place p p m (MkUIRModule m.roots m.nextFn m.sums m.closures (reverse rev))
   NoClosures : (0 src : SourceGraph hw imports) -> (0 idle : defuncIdle src.input.mod = True) ->
                Revision src Nothing PhPreDefunc PhPostDefunc src.input.mod src.input.mod
-  NoPulls : {0 m : UIRModule} -> (0 idle : allList (isNothing . arrayWork) m.fns = True) ->
+  NoPulls : {0 m : UIRModule} -> (0 idle : allList (Data.Maybe.isNothing . Sweep.arrayWork) m.fns = True) ->
             Revision src Nothing PhPostDefunc PhPostArrays m m
 
 export 0 revisionRoots : {0 x, y : UIRModule} -> Revision src place p q x y -> y.roots = x.roots
 revisionRoots Still = Refl
 revisionRoots (Chain left right) = trans (revisionRoots right) (revisionRoots left)
-revisionRoots (Bodies {m = MkUIRModule _ _ _ _ _} _) = Refl
+revisionRoots (Bodies _) = Refl
 revisionRoots (NoClosures _ _) = Refl
 revisionRoots (NoPulls _) = Refl
 
@@ -168,7 +186,7 @@ export
 alreadyClosed src idle Refl = NoClosures src idle
 
 export
-0 noArrayWork : (m : UIRModule) -> allList (isNothing . arrayWork) m.fns = True ->
+0 noArrayWork : (m : UIRModule) -> allList (Data.Maybe.isNothing . Sweep.arrayWork) m.fns = True ->
                 Revision src Nothing PhPostDefunc PhPostArrays m m
 noArrayWork m idle = NoPulls idle
 
@@ -199,7 +217,7 @@ sweep {hw} {stable} {task} src place p input decide worker changed = walk input.
   where
     walk : (fs, acc : List FnGraph) -> {0 ds : List Group} ->
            (0 trace : Sweep place p (plainAt place hw input) stable task input.fns fs acc ds) -> ST s (Completed src place p input)
-    walk [] acc trace = pure (Closed ({ fns := reverse acc } input) (Bodies trace))
+    walk [] acc trace = pure (Closed (MkUIRModule input.roots input.nextFn input.sums input.closures (reverse acc)) (Bodies trace))
     walk (f :: fs) acc trace = decide f >>= \case
       Reuse why => walk fs (f :: acc) (Kept trace (Reuse why))
       Run job => worker f job >>= \case

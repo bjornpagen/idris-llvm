@@ -219,7 +219,7 @@ lower stats f (limit, updates) = fuse limit 0 f keep
 
 export
 runArraysPassWithStats : (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
-  (input : Unboxed m) -> Change src Nothing PhPostDefunc PhPostArrays (unboxedModule input) (\(r : (UIRModule, ArraysStats)) => fst r)
+  (input : Unboxed m) -> Change {a=(UIRModule, ArraysStats)} src Nothing PhPostDefunc PhPostArrays (unboxedModule input) Builtin.fst
 runArraysPassWithStats {hw} src input = runST (\s => do
   let before = unboxedModule input
   IsFalse _ <- pure (decideBool (allList (isNothing . arrayWork) before.fns))

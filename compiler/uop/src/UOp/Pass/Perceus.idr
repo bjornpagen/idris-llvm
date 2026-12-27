@@ -1756,8 +1756,8 @@ allocateRowsWithNotes : (0 src : SourceGraph hw imports) ->
                         (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (layouts : LayoutTable) ->
                         {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, layouts) d) ->
                         (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
-                        Change src (Just layouts) PhPostArrays PhPostMemory (demandProgram d)
-                          (\(r : (UIRModule, MemoryStats, List OptNote)) => fst r)
+                        Change {a=(UIRModule, MemoryStats, List OptNote)} src (Just layouts)
+                          PhPostArrays PhPostMemory (demandProgram d) Builtin.fst
 allocateRowsWithNotes src cfg protect layouts job linked =
   case preparedCallsWithNotes src cfg protect layouts job linked of
     Revised (calls, count, borrowed) modes => runST $ \s => do

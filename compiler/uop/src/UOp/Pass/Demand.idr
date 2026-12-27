@@ -428,12 +428,12 @@ export
 discoverDemands : (0 src : SourceGraph hw registry) -> (imports : RustRegistry) ->
                   {auto 0 same : registry = imports} -> (FnId -> String) -> (p : Program PhPostDefunc imports) ->
                   (0 linked : LinkedProof PhPostDefunc imports (programModule p)) ->
-                  Either VerifyError (Change src Nothing PhPostDefunc PhPostDefunc (programModule p)
-                    (\(r : DemandPlan imports) => programModule (plannedProgram r)))
+                  Either VerifyError (Change {a=DemandPlan imports} src Nothing PhPostDefunc PhPostDefunc
+                    (programModule p) (\r => programModule (plannedProgram r)))
 discoverDemands src imports nameFor p0 _ = do
     let m0 = programModule p0
-        idle : (p : Program PhPostDefunc imports) -> Change src Nothing PhPostDefunc PhPostDefunc (programModule p)
-                 (\(r : DemandPlan imports) => programModule (plannedProgram r))
+        idle : (p : Program PhPostDefunc imports) -> Change {a=DemandPlan imports} src Nothing
+                 PhPostDefunc PhPostDefunc (programModule p) (\r => programModule (plannedProgram r))
         idle p = Pass.Revised (measure p) unchanged
     retained@(Pass.Revised result sharing) <- runST (\s => do
       let noSm = MkFnSummary [] [] False False False

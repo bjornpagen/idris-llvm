@@ -145,7 +145,7 @@ namespace Lower
              (0 plan : Adapters image) -> (0 targets : attached (worker :: others) plan) ->
              (0 start : Bound Functions) -> (0 wrappers : List1 BuiltBody) -> (0 raw : UIRModule) ->
              (0 wrapped : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
-             (0 selected : raw.roots = map ((.fnId) . bodyGraph) wrappers) ->
+             (0 selected : raw.roots = map (\w => (bodyGraph w).fnId) wrappers) ->
              (0 bodies : List BuiltBody) -> (0 listed : bodies = worker :: (others ++ forget wrappers)) ->
              (0 exact : raw.fns = assembled bodies) ->
              (0 place : FnId -> Either WireError FnId) ->

@@ -20,7 +20,7 @@ import Data.IORef
 import Data.List1
 import Data.SortedMap
 import Data.String
-import Hash.KT128
+import public Hash.KT128
 
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap

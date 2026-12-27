@@ -7,6 +7,7 @@ import Concurrent.Parallel
 import Data.DPair
 import Data.List
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import UOp.Bits
 import UOp.Effects
 import UOp.Types
@@ -964,49 +965,31 @@ mkRustLeaf modName bindName digest sig frameBytes = do
     Left (ErrRustName InvalidRustBinding bindName)
   Right (MkRustLeaf modName bindName digest sig frameBytes)
 
-data RustKeyKind = RustKeyPrimitive | RustKeySymbol
-
-data RustKey : RustKeyKind -> Type where
-  MkRustKey : String -> RustKey k
-
-Eq (RustKey k) where
-  MkRustKey a == MkRustKey b = a == b
-
-Ord (RustKey k) where
-  compare (MkRustKey a) (MkRustKey b) = compare a b
-
+-- Primitive names must be unique at installation. Only digest-qualified
+-- symbols remain addressable once the provider table has been sealed.
 export
-data RustRegistry =
-  Registry (SM.SortedMap (RustKey RustKeyPrimitive) RustLeaf)
-           (SM.SortedMap (RustKey RustKeySymbol) RustLeaf)
+data RustRegistry = Registry (SM.SortedMap String RustLeaf)
 
 export
 noImports : RustRegistry
-noImports = Registry SM.empty SM.empty
+noImports = Registry SM.empty
 
 export
 indexImports : List RustLeaf -> Either ExtSymError RustRegistry
-indexImports = foldlM register noImports
+indexImports = map snd . foldlM register (SS.empty, noImports)
   where
-    register : RustRegistry -> RustLeaf -> Either ExtSymError RustRegistry
-    register (Registry names keys) leaf = do
-      let pname = leaf.primitive
-          sym   = leaf.symbol
-          pk    = MkRustKey {k = RustKeyPrimitive} pname
-          sk    = MkRustKey {k = RustKeySymbol} sym
-      Nothing <- pure (SM.lookup pk names)
-        | Just _ => Left (ErrRustName AmbiguousRustPrim pname)
-      Nothing <- pure (SM.lookup sk keys)
-        | Just _ => Left (ErrRustName AmbiguousRustSymbol sym)
-      Right (Registry (SM.insert pk leaf names) (SM.insert sk leaf keys))
-
-export
-resolvePrimitive : RustRegistry -> String -> Maybe RustLeaf
-resolvePrimitive (Registry names _) name = SM.lookup (MkRustKey name) names
+    register : (SS.SortedSet String, RustRegistry) -> RustLeaf ->
+               Either ExtSymError (SS.SortedSet String, RustRegistry)
+    register (names, Registry keys) leaf = do
+      when (SS.contains leaf.primitive names) $
+        Left (ErrRustName AmbiguousRustPrim leaf.primitive)
+      Nothing <- pure (SM.lookup leaf.symbol keys)
+        | Just _ => Left (ErrRustName AmbiguousRustSymbol leaf.symbol)
+      Right (SS.insert leaf.primitive names, Registry (SM.insert leaf.symbol leaf keys))
 
 export
 resolveImport : RustRegistry -> String -> Maybe RustLeaf
-resolveImport (Registry _ keys) key = SM.lookup (MkRustKey key) keys
+resolveImport (Registry keys) key = SM.lookup key keys
 
 -- A builtin carries exactly its closed opcode. Imported calls carry
 -- only a digest-qualified symbol, checked in this module's registry.

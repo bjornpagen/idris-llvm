@@ -516,7 +516,7 @@ export (.writerStats) : Written hw cfg input -> StrWriterStats
 -- The wrapper calls a fresh helper. Neither can be installed separately.
 export
 lowerStringWriters : (0 src : SourceGraph hw imports) -> (prior : Memoized hw cfg input) ->
-                     Change src Nothing PhPostArrays PhPostArrays prior.memoized (\(r : Written hw cfg input) => r.written)
+                     Change {a=Written hw cfg input} src Nothing PhPostArrays PhPostArrays prior.memoized (.written)
 lowerStringWriters src prior = runST (\s => do
   let m = prior.memoized
   names <- newSTRef {s} (the (Maybe (SortedSet String)) Nothing)

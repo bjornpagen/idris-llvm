@@ -528,7 +528,7 @@ lowerModule inputs entry world path providers = do
           case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
             Left err => failE err
             Right () => pure (finishSource owner localRoot image worker support plan stFin.nextFn wrappers bodies
-                                (MkUIRModule (map ((.fnId) . bodyGraph) wrappers) end allSums signatures allFns) made Refl Refl Refl)
+                                (MkUIRModule (map (\w => (bodyGraph w).fnId) wrappers) end allSums signatures allFns) made Refl Refl Refl)
   where
     finishSource : {0 gd : GlobalDef} -> (0 owner : Declaration world gd) ->
                    (0 localRoot : (producerModule owner == worldRoot world) = True) ->
@@ -536,7 +536,7 @@ lowerModule inputs entry world path providers = do
                    (0 plan : Adapters image) -> (0 start : Bound Functions) -> (0 wrappers : List1 BuiltBody) ->
                    (bodies : List BuiltBody) -> (raw : UIRModule) ->
                    (0 made : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
-                   (0 selected : raw.roots = map ((.fnId) . bodyGraph) wrappers) ->
+                   (0 selected : raw.roots = map (\w => (bodyGraph w).fnId) wrappers) ->
                    (0 listed : bodies = worker :: (support ++ forget wrappers)) -> (0 exact : raw.fns = assembled bodies) ->
                    (0 source : Specialized owner (executes image) worker) ->
                    (0 workers : All (Accounted world) support) ->

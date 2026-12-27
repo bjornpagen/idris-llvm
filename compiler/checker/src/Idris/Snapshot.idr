@@ -9,7 +9,6 @@ import Core.Context.Log
 import Core.Directory
 import Core.Options
 import Core.UnifyState
-import Hash.KT128
 
 import Idris.Error
 import Idris.Parser
@@ -26,6 +25,7 @@ import Data.SortedMap
 import Data.SortedSet
 import Data.String
 import Libraries.Data.IntMap
+import Libraries.Data.NameMap
 import public Typecomb.Core.Cursor
 
 %default covering
@@ -136,7 +136,8 @@ worldInputs (FromRoot _ _ images _) = sort (map (\(m, key) => (show m, key)) (So
 
 export
 data Declaration : (0 world : CheckedWorld) -> (0 def : GlobalDef) -> Type where
-  OwnedBy : (binding : FileBinding ctx) -> (0 member : SortedMap.lookup (fst (fileEntry binding)) images = Just file) ->
+  OwnedBy : {0 img : CheckedTTC TTCHead ModuleFile} -> (binding : FileBinding ctx) ->
+            (0 member : SortedMap.lookup (fst (fileEntry binding)) images = Just img) ->
             Declaration (FromRoot root ctx images included) (snd (fileEntry binding))
 
 export total
@@ -167,7 +168,7 @@ resolveBinding (FromRoot root ctx images included) name = do
     issue : FileBinding ctx -> Maybe (Either (arity : Nat ** PrimFn arity) (d : GlobalDef ** Declaration (FromRoot root ctx images included) d))
     issue b with (SortedMap.lookup (fst (fileEntry b)) images) proof owner
       _ | Nothing = Nothing
-      _ | Just file = Just (Right (snd (fileEntry b) ** OwnedBy b owner))
+      _ | Just img = Just (Right (snd (fileEntry b) ** OwnedBy {img} b owner))
 
 export total
 resolveDeclaration : (w : CheckedWorld) -> Name -> Core (Maybe (d : GlobalDef ** Declaration w d))

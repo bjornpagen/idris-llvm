@@ -137,7 +137,7 @@ promotionOk (StaticCells _ ok _) = ok
 export
 runStaticPromotion : (0 src : SourceGraph hw imports) -> {0 m : UIRModule} ->
                      (1 job : Pipeline.Start PromoteAt imports m) -> LinkedProof PhPostArrays imports m ->
-                     Either VerifyError (Change src Nothing PhPostArrays PhPostArrays m (\(r : Promotion imports m) => r.promoted))
+                     Either VerifyError (Change {a=Promotion imports m} src Nothing PhPostArrays PhPostArrays m (.promoted))
 runStaticPromotion {imports} src job linked = takeInput job (\(Given input) => do
     let (revision, count) = runST (\s => do
           eligible <- closedSumsST {s} promotionDependencies (moduleTypeEnv input) input.fns

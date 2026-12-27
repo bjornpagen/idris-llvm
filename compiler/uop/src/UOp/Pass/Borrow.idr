@@ -721,8 +721,8 @@ preparedCallsWithNotes : (0 src : SourceGraph hw imports) ->
                          (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (table : LayoutTable) ->
                          {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, table) d) ->
                          (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
-                         Change src (Just table) PhPostArrays PhPostArrays (demandProgram d)
-                           (\(r : (CalleeModes, Nat, List OptNote)) => calleeGraph (fst r))
+                         Change {a=(CalleeModes, Nat, List OptNote)} src (Just table)
+                           PhPostArrays PhPostArrays (demandProgram d) (\r => calleeGraph (fst r))
 preparedCallsWithNotes src noteCfg protected layouts job _ = takeInput job (\(Given boundaries) => runST (\s => do
     projected <- projectFormals {s} boundaries
     let input = demandProgram boundaries

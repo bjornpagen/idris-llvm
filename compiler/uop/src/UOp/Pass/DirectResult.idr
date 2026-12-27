@@ -387,8 +387,8 @@ export
 routeResults : (0 src : SourceGraph hw imports) -> (calls : PromotedCalls imports) ->
   {auto 0 law : {0 d : Demands} -> (0 routed : DirectReturns src calls d) ->
                 Revision src Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (demandProgram d)} ->
-  Either DirectError (Change src Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls))
-    (\(r : (d : Demands ** DirectReturns src calls d)) => demandProgram (fst r)))
+  Either DirectError (Change {a=(d : Demands ** DirectReturns src calls d)} src Nothing
+    PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (\r => demandProgram (fst r)))
 routeResults src calls {law} with (routes calls) proof exact
   _ | Left err = Left err
   _ | Right Nothing = Right (Revised (originalCalls calls ** CheckedReturns SM.empty (rewrite exact in Refl)) unchanged)

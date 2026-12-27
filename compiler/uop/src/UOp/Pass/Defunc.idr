@@ -39,8 +39,8 @@ rewriteBody families fg =
 -- Even an empty family inventory can follow edits during call preparation.
 export
 defunctionalizeModuleChecked : (imports : RustRegistry) -> (source : SourceGraph hw imports) ->
-  Either VerifyError (Change source Nothing PhPreDefunc PhPostDefunc source.input.mod
-                     (\(r : (Program PhPostDefunc imports, DefuncStats)) => programModule (fst r)))
+  Either VerifyError (Change {a=(Program PhPostDefunc imports, DefuncStats)}
+    source Nothing PhPreDefunc PhPostDefunc source.input.mod (\r => programModule (fst r)))
 defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) proof idle
   _ | True with (openProgram PhPostDefunc imports source.input.mod) proof opened
     _ | Left err = Left err
