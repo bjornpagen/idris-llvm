@@ -38,7 +38,7 @@ import UOp.Types
 
 -- Smaller, single-source synth helper registration backed by `Front.Builder.buildSynthRecipe`.
 export
-ensureRecipeFn : {0 n : Nat} -> String -> String -> Vect n (Ty, OwnershipMode) -> Ty ->
+ensureRecipeFn : {0 world : CheckedWorld} -> {0 n : Nat} -> String -> String -> Vect n (Ty, OwnershipMode) -> Ty ->
                  SynthRecipe -> LowerM FnInfo
 ensureRecipeFn key stem params retTy recipe = do
   st <- get LSt
@@ -71,7 +71,7 @@ ensureRecipeFn key stem params retTy recipe = do
       Left err => rejectRecipe k err
       Right (Element body prf) => do
         st' <- get LSt
-        let 0 acc : Accounted st'.world body
+        let 0 acc : Accounted world body
             acc = case prf of (_ ** (built, sealed)) => DerivedSynth recipe built sealed
         st'.installSupport body acc
         update LSt { fnMap $= StringMap.insert k (SpecResolved info) }

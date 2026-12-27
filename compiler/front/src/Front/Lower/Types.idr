@@ -37,7 +37,7 @@ import UOp.Types
 ||| The type comes with its head open, as `normaliseHead` leaves it.
 public export
 isTypeData : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-             {auto ls : Ref LSt LowerState} -> ClosedTerm -> Core Bool
+             {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core Bool
 isTypeData (TType _ _)          = pure True
 isTypeData (Bind _ _ (Pi {}) s) = isTypeData !(normaliseHead (subst (Erased EmptyFC Placeholder) s))
 isTypeData tm = case unwindApp tm of
@@ -213,7 +213,7 @@ etaWrapLam fc x bfc r info sc = fromMaybe (Bind fc x (Lam bfc r info (Erased Emp
 
 -- Only a closed spine can supply closed higher-order arguments. Under
 -- a binder the same layout walk keeps its neutrals in their own scope.
-instancesAt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+instancesAt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               Env Term vs -> Name -> List (Term vs) -> Core (List (Nat, ClosedTerm))
 instancesAt [] n = extractHoInstClosed n
 instancesAt _ n = extractHoInst n []
@@ -230,7 +230,7 @@ indexHead _ t = pure t
 ||| Mask only layout-irrelevant arguments. Every closed subterm enters
 ||| through the same head reader, even when found under a binder.
 public export
-maskIndicesClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+maskIndicesClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                     Bool -> ClosedTerm -> Core ClosedTerm
 maskIndicesClosed expand = mask expand Env.empty
   where

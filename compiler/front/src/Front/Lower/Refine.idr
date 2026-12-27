@@ -80,14 +80,14 @@ fitsType cTy ty = do
 
 ||| Whether a constructor may build a value of a closed type.
 export
-mayBuild : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> Name -> Core Bool
+mayBuild : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Name -> Core Bool
 mayBuild ty cn = maybe (pure True) (\cTy => fitsType cTy ty) !(constructorType cn)
 
 ||| True when substituting the current branch's refined parameter values into
 ||| the enclosing function's telescope renders an erased indexed data parameter
 ||| uninhabited (zero constructors compatible by `mayBuild`).
 public export
-hasEmptyErasedWitness : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+hasEmptyErasedWitness : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                         LocalEnv vars -> Core Bool
 hasEmptyErasedWitness lenv = do
   st <- get LSt
@@ -150,7 +150,7 @@ resolveBindings env edges fields = gather (rows fields) (rows (edges ++ map (\(i
 ||| Resolve a source data constructor against a lowered `SumInfo`, mapping
 ||| certified sequence constructors onto their verified `List` carrier constructors.
 public export
-resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                  FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool)))
 resolveSumCtor fc sinfo fullC = case placeCtor sinfo fullC Nothing of
   Just match => ok (Just match)
@@ -185,7 +185,7 @@ refineFromEqWitnesses fc lenv = case collectEqWitnesses fc lenv of
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
 public export
-refineEnvForCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+refineEnvForCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                    {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
                    Name -> List LocalVal -> FnBuilder ->
                    Core (Either FrontErr (Maybe (LocalEnv vars, List LocalVal, List (Nat, Either Nat ClosedTerm), Maybe ClosedTerm, FnBuilder)))

@@ -1926,7 +1926,7 @@ universalArg _ = Nothing
 ||| Reject value premises before inspecting their erased arguments.
 covering
 walkHeadPi : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-             {auto ls : Ref LSt LowerState} ->
+             {auto ls : Ref LSt (LowerState world)} ->
              Maybe (List StaticArg) -> Name -> Maybe Nat -> Core (Maybe Params)
 walkHeadPi mSas rawN supplied = do
   Just gd <- lookupCtxtExact rawN (!(get Ctxt)).gamma | Nothing => pure Nothing
@@ -1960,13 +1960,13 @@ walkHeadPi mSas rawN supplied = do
 ||| A reconstructed call takes its arity from the definition.
 export covering
 expandErasedStaticArgs : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                         {auto ls : Ref LSt LowerState} -> Name -> List StaticArg -> Core (Maybe Params)
+                         {auto ls : Ref LSt (LowerState world)} -> Name -> List StaticArg -> Core (Maybe Params)
 expandErasedStaticArgs rawN sas = walkHeadPi (Just sas) rawN Nothing
 
 ||| The opened step has already consumed its own key, if it has one.
 covering
 extractErasedArgs : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                    {auto ls : Ref LSt LowerState} ->
+                    {auto ls : Ref LSt (LowerState world)} ->
                     Maybe (List StaticArg) -> Name -> List (Term vs) -> LocalEnv vs ->
                     Core (Maybe (List ErasedArg))
 extractErasedArgs mSas fullN args lenv = do
@@ -2054,7 +2054,7 @@ ruleBinder n i q t = case q of
 
 covering
 parseTermFO : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              {auto ls : Ref LSt LowerState} ->
+              {auto ls : Ref LSt (LowerState world)} ->
               Name -> Subst BinderDesc vs [] -> Bool -> Term vs -> Core (Either RewriteReject FOPat)
 parseTermFO rn env erased (Local _ _ i p) =
   let BoundArg k slot = Core.TT.Subst.Var.index env (MkVar p) in
@@ -2087,7 +2087,7 @@ parseTermFO rName env False tm = case unwindApp tm of
       pure (Right (PApp kind fullN erPs rtPs))
 
 covering
-checkPureHeadClosure : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+checkPureHeadClosure : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                        Name -> List Name -> Core (Either RewriteReject ())
 checkPureHeadClosure rName starts = checkClosure rName starts $ \n, gd => do
   -- The totality audit cannot authorize deletion of a checked transfer.
@@ -2104,7 +2104,7 @@ checkPureHeadClosure rName starts = checkClosure rName starts $ \n, gd => do
 -- Local rules require exact `PhysicalIdrSrc` module identity in `st.userMods`;
 -- only compiler primitives and Builtin.Equal/Refl are allowed outside `owner`.
 covering
-checkLocalRewriteAuthority : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+checkLocalRewriteAuthority : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                              Name -> GlobalDef -> Name -> List Name -> Core (Either RewriteReject ())
 checkLocalRewriteAuthority rName ruleDef lhsHead allHeads = do
   defs <- get Ctxt
@@ -2162,7 +2162,7 @@ openSlots _ _ _ _ = Nothing
 -- branch cannot close an equation. Even a default must cover every member
 -- of the declared family that reaches it.
 covering
-agreeOn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+agreeOn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
           {0 t : Scoped} -> Subst LawSlot vs [] -> Nat -> ClosedTerm -> ClosedTerm ->
           CaseTree' t vs -> Core Bool
 agreeOn env k lhs rhs tree = do
@@ -2205,7 +2205,7 @@ agreeOn env k lhs rhs tree = do
 
 covering
 parseCandidateRule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                     {auto ls : Ref LSt LowerState} ->
+                     {auto ls : Ref LSt (LowerState world)} ->
                      Name -> Core (Either RewriteReject AdmittedRule)
 parseCandidateRule rawN = do
   fullN <- toFullNames rawN
@@ -2483,7 +2483,7 @@ checkPatternOverlaps uBudget nBudget rules =
 
 export covering
 admitRuleSet : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-               {auto ls : Ref LSt LowerState} ->
+               {auto ls : Ref LSt (LowerState world)} ->
                List Name -> Core (Either RewriteReject CheckedRuleSet)
 admitRuleSet rawNames = do
   Right parsed <- collectRules parseCandidateRule rawNames | Left err => pure (Left err)
@@ -2774,7 +2774,7 @@ initRewriteSession rs =
 
 export covering
 resolveAndAdmitRules : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                       {auto ls : Ref LSt LowerState} ->
+                       {auto ls : Ref LSt (LowerState world)} ->
                        List String -> Core (Either RewriteReject CheckedRuleSet)
 resolveAndAdmitRules rawSpecs = do
   Right nms <- collectRules resolveOne rawSpecs | Left err => pure (Left err)
@@ -2797,7 +2797,7 @@ resolveAndAdmitRules rawSpecs = do
 
 export covering
 runSessionRewrite : (pos : CallPos) -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                    {auto ls : Ref LSt LowerState} -> Ref RW RewriteSession -> RewriteHooks ->
+                    {auto ls : Ref LSt (LowerState world)} -> Ref RW RewriteSession -> RewriteHooks ->
                     FC -> Name -> List (Term vs) -> List StaticArg -> LocalEnv vs ->
                     List UOpId -> Ty -> FnBuilder -> Core (Either FrontErr (Maybe (RewriteOut pos)))
 runSessionRewrite pos rw hooks fc fullN callArgs sArgs lenv rtUids expTy b0 = do

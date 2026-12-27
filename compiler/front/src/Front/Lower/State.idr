@@ -454,9 +454,10 @@ public export
 data SeqCache (0 w : CheckedWorld) = NoSeqRep | HasSeqRep (fam : Name ** CertifiedSequence w fam)
 
 public export
-record LowerState where
+record LowerState (0 world : CheckedWorld) where
   constructor MkLowerState
-  world : CheckedWorld
+  checkedWorld : CheckedWorld
+  0 worldEq    : checkedWorld = world
   scratchBuf  : Buffer
   sumReg      : SumRegistry world
   layoutPath  : (NameMap (List LayoutVisit), NameMap (List LayoutVisit))
@@ -499,9 +500,9 @@ record LowerState where
 export
 initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool ->
                     (imports : RustRegistry) -> Providers KnownFn world imports ->
-                    ((b : BuiltBody) -> (0 acc : Accounted world b) -> Core ()) -> LowerState
+                    ((b : BuiltBody) -> (0 acc : Accounted world b) -> Core ()) -> LowerState world
 initialLowerState world buf mods tracing imports providers installSupport =
-  MkLowerState world buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound empty NameMap.empty empty
+  MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound empty NameMap.empty empty
     empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing
     empty empty empty [] SSet.empty 0
@@ -538,7 +539,7 @@ polyMemberList sid tbl = case IntMap.lookup (cast sid) tbl of
   Just (cnt, snoc) => (cnt, snoc <>> [])
 
 export total
-registerPolySite : Nat -> ApplyKey -> PolyApplySite -> LowerState -> LowerState
+registerPolySite : {0 world : CheckedWorld} -> Nat -> ApplyKey -> PolyApplySite -> LowerState world -> LowerState world
 registerPolySite sid key site st =
   let prev = fromMaybe [] (IntMap.lookup (cast sid) st.polySitesBySid)
       (q', s') = enqueuePolyKey key (st.pendingPolyQueue, st.pendingPolySet)
@@ -548,8 +549,8 @@ registerPolySite sid key site st =
      , pendingPolySet   := s' } st
 
 export total
-recordPolyMember : Nat -> PolyMember -> (st : LowerState) -> SumRegistry st.world -> LowerState
-recordPolyMember sid mem st reg' =
+recordPolyMember : {0 world : CheckedWorld} -> Nat -> PolyMember -> SumRegistry world -> LowerState world -> LowerState world
+recordPolyMember sid mem reg' st =
   let (_, mems') = appendPolyMember sid mem st.polyMems
       (q', s')   = enqueuePolySid sid st.polySitesBySid (st.pendingPolyQueue, st.pendingPolySet)
   in { polyMems         := mems'
@@ -571,15 +572,31 @@ record SourceCall where
   selection : Maybe (Subset (Provider KnownFn) (Granted catalog origin))
 
 export
-resolveCall : LowerState -> Name -> Core (Maybe (Either (n : Nat ** PrimFn n) SourceCall))
-resolveCall st name = do
-  Just (Right (gd ** d)) <- resolveBinding st.world name
-    | Just (Left op) => pure (Just (Left op))
-    | Nothing => pure Nothing
-  pure (Just (Right (OnFile st.world gd d st.rustImports st.providers (provider st.providers gd d))))
+resolveDeclW : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+               {auto ls : Ref LSt (LowerState world)} ->
+               Name -> Core (Maybe (gd : GlobalDef ** Declaration world gd))
+resolveDeclW nm = do
+  st <- get LSt
+  case st.worldEq of Refl => resolveDeclaration st.checkedWorld nm
 
 export
-fileCall : {auto ls : Ref LSt LowerState} -> Name -> Core (Maybe SourceCall)
+resolveBindW : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+               {auto ls : Ref LSt (LowerState world)} ->
+               Name -> Core (Maybe (Either (n : Nat ** PrimFn n) (gd : GlobalDef ** Declaration world gd)))
+resolveBindW nm = do
+  st <- get LSt
+  case st.worldEq of Refl => resolveBinding st.checkedWorld nm
+
+export
+resolveCall : {0 world : CheckedWorld} -> LowerState world -> Name -> Core (Maybe (Either (n : Nat ** PrimFn n) SourceCall))
+resolveCall st name = do
+  Just (Right (gd ** d)) <- (case st.worldEq of Refl => resolveBinding st.checkedWorld name)
+    | Just (Left op) => pure (Just (Left op))
+    | Nothing => pure Nothing
+  pure (Just (Right (OnFile world gd d st.rustImports st.providers (provider st.providers gd d))))
+
+export
+fileCall : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core (Maybe SourceCall)
 fileCall name = do
   Just (Right call) <- resolveCall !(get LSt) name | _ => pure Nothing
   pure (Just call)
@@ -591,7 +608,7 @@ knownCall call = do
   Just meaning
 
 export
-family : {auto ls : Ref LSt LowerState} -> Name -> Core Family
+family : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core Family
 family fullN = do
   let Nothing = NameMap.lookup fullN (!(get LSt)).families | Just known => pure known
   let new = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty empty Nothing
@@ -599,18 +616,18 @@ family fullN = do
   pure new
 
 export
-note : {auto ls : Ref LSt LowerState} -> Name -> (Family -> Family) -> Core ()
+note : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Name -> (Family -> Family) -> Core ()
 note fullN f = family fullN >>= \fam => update LSt { families $= NameMap.insert fullN (f fam) }
 
 ||| An answer that is worked out when it is first asked for.
 export
-noted : {auto ls : Ref LSt LowerState} -> Maybe a -> (a -> Family -> Family) -> Name -> Core a -> Core a
+noted : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Maybe a -> (a -> Family -> Family) -> Name -> Core a -> Core a
 noted (Just known) _ _ _ = pure known
 noted Nothing keep fullN compute = do res <- compute; note fullN (keep res); pure res
 
 ||| A new function. Its name says which one it is only to a reader.
 export
-newFn : {auto ls : Ref LSt LowerState} -> String -> List (Ty, OwnershipMode) -> Ty -> Core FnInfo
+newFn : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> String -> List (Ty, OwnershipMode) -> Ty -> Core FnInfo
 newFn stem params retTy = do
   st <- get LSt
   let (self, end) = allot st.nextFn
@@ -618,9 +635,9 @@ newFn stem params retTy = do
   pure (MkFnInfo self (stem ++ "__f" ++ show self) params retTy)
 
 public export
-LowerM : Type -> Type
-LowerM a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-           {auto ls : Ref LSt LowerState} -> Core (Either FrontErr a)
+LowerM : {0 world : CheckedWorld} -> Type -> Type
+LowerM {world} a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+                   {auto ls : Ref LSt (LowerState world)} -> Core (Either FrontErr a)
 
 ||| Callback interface breaking circularity across `Hooks`, `Case`, `Expr`, and `Lower`.
 public export
@@ -850,7 +867,7 @@ mkNS : {auto c : Ref Ctxt Defs} -> List String -> Core Namespace
 mkNS segs = unsafeFoldNamespace . reverse <$> traverse intern segs
 
 public export
-isInterfaceTyCon : {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt LowerState} -> Name -> Family -> Core Bool
+isInterfaceTyCon : {0 world : CheckedWorld} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Family -> Core Bool
 isInterfaceTyCon nm fam = noted fam.isInterface (\b => { isInterface := Just b }) nm ((\syn => not (isNil (lookupName nm syn.ifaces))) <$> get Syn)
 
 export
@@ -879,7 +896,7 @@ isFromEqEscape fullN = case nameNS fullN of [b, a] => a.text == "Decidable" && b
     go (UN (Basic i)) = i.text == "primitiveEq" || i.text == "primitiveNotEq"; go _ = False
 
 export
-sourceAt : LowerState -> FC -> GlobalDef -> CallOrigin
+sourceAt : {0 world : CheckedWorld} -> LowerState world -> FC -> GlobalDef -> CallOrigin
 sourceAt st fc def =
   let user = isUserFC st.userMods def.location
       userCall = isUserFC st.userMods fc
@@ -898,7 +915,7 @@ functionScope n def origin ty arity =
     names _ = []
 
 public export total
-pickCallFc : LowerState -> FC -> FC -> FC
+pickCallFc : {0 world : CheckedWorld} -> LowerState world -> FC -> FC -> FC
 pickCallFc st fc rfc = if rfc == EmptyFC || (isUserFC st.userMods fc && not (isUserFC st.userMods rfc)) then fc else rfc
 
 ||| Index the active path by exact name. Within a name each slot keeps
@@ -932,6 +949,6 @@ enterSpecialization written nm sArgs stack = do
       (item ::) <$> slots (S i) args (map (drop 1) rows)
 
 public export
-crashLoc : LowerState -> FC -> Loc
+crashLoc : {0 world : CheckedWorld} -> LowerState world -> FC -> Loc
 crashLoc st fc =
   if not (isUserFC st.userMods fc) then fcToLoc (fromMaybe fc st.activeFn.userCallFc) else fcToLoc fc

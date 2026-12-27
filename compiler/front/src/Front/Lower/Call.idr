@@ -79,7 +79,7 @@ innerOf t = t
 
 -- A key finds a candidate. Only the actual scoped type can identify
 -- a shared subtree or a recursive call of the same transport helper.
-shapeId : {auto ls : Ref LSt LowerState} -> FC -> Ty -> ClosedTerm -> Core (Either FrontErr Nat)
+shapeId : {auto ls : Ref LSt (LowerState world)} -> FC -> Ty -> ClosedTerm -> Core (Either FrontErr Nat)
 shapeId fc layout t = do
   (next, ids) <- (.castShapes) <$> get LSt
   let key = (layout, termKey t)
@@ -99,7 +99,7 @@ record CastEnd (0 layout : Ty) where
   payload : ClosedTerm
   bounds : RangeNeed
 
-demands : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+demands : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
           FC -> ClosedTerm -> (ty : Ty) -> Core (Either FrontErr (CastEnd ty))
 demands fc tm ty = do
   Right payload <- transportPayload fc tm | Left err => failE err
@@ -133,7 +133,7 @@ data CastPlan : (0 src, dst : Ty) -> Type where
   KeepValue : (0 same : src = dst) -> CastPlan src dst
   CheckValue : IndexAgreement -> CastEnd src -> CastEnd dst -> CastPlan src dst
 
-casting : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+casting : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
           FC -> Basis -> ClosedTerm -> (s : Ty) -> ClosedTerm -> (d : Ty) -> Core (Either FrontErr (CastPlan s d))
 casting fc basis srcTm srcTy dstTm dstTy = do
   src <- evaluated srcTm; dst <- evaluated dstTm
@@ -466,7 +466,7 @@ coerceUnionVal fc uid actTy expTy b0 = do
 -- using a partial proof) lowers to `TBig`. Preserve that `TBig` binding at a
 -- `let` site so `finToNat` reads the un-truncated natural while any fixed-bound
 -- consumer checks `< N` on narrowing.
-isUntrustedOpenFinCall : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+isUntrustedOpenFinCall : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                          Term vars -> Core Bool
 isUntrustedOpenFinCall tm = case fst (unwindApp tm) of
   Ref _ Func fn => do
@@ -669,8 +669,7 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
             Just sinfo =>
               if sinfo.isUnion
                 then do
-                  st <- get LSt
-                  Just (cdef ** _) <- resolveDeclaration st.world fullN
+                  Just (cdef ** _) <- resolveDeclW fullN
                     | Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN) "check constructor declaration")
                   bindL (partitionCallArgs fc arity cdef args lenv) $ \(params, _) =>
                     bindL (lowerTypeTerm fc params.result) $ \innerTy =>
@@ -682,8 +681,7 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
                                      "ensure the constructor has a concrete result type")
                 else emitDirectSumCtor sinfo projection
         TUnit => do
-          st <- get LSt
-          case !(resolveDeclaration st.world fullN) of
+          case !(resolveDeclW fullN) of
             Just (cdef ** _) =>
               bindL (partitionCallArgs fc arity cdef args lenv) $ \(params, rtTerms) =>
                 map (map (emitConst CUnit)) (evaluateArgs cb fc params.steps rtTerms b0)
@@ -695,8 +693,8 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
 -- Removing the token from the representation still schedules the
 -- expression that produces it, including when the payload is unused.
 total
-0 receiptOrder : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                 {auto ls : Ref LSt LowerState} ->
+0 receiptOrder : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+                 {auto ls : Ref LSt (LowerState world)} ->
                  (cb : LowerCallbacks world) -> (fc : FC) -> (name : Name) ->
                  (0 isReceipt : classifyDataCon name = Just DCMkIORes) -> (tag : Int) -> (arity : Nat) ->
                  (a, value, world : Term vs) -> (env : LocalEnv vs) -> (ty : Ty) -> (b : FnBuilder) ->
@@ -811,7 +809,7 @@ lowerCrashTail cb callFc lenv args b0 = case reverse args of
   []           => ok (CrashAt CrashUserMessage (fcToLoc callFc), b0)
 
 export
-withInlineCallSite : {auto ls : Ref LSt LowerState} -> FC -> GlobalDef -> Core a -> Core a
+withInlineCallSite : {auto ls : Ref LSt (LowerState world)} -> FC -> GlobalDef -> Core a -> Core a
 withInlineCallSite fc gdef act = do
   st <- get LSt
   let prev = st.activeFn
@@ -900,7 +898,7 @@ ioSignature word tys ret raw = do
 
 -- Never adapt an arbitrary action by its type. Only a direct primitive
 -- application under the checked coercion wrapper can end in EXIT.
-exitOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> SourceCall -> LocalEnv vars ->
+exitOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> SourceCall -> LocalEnv vars ->
               List (Term vars) -> Core (Maybe (FC, SourceCall, Term vars))
 exitOperand wrapper env [target, source, App loc (Ref _ Func prim) code] = do
   Just call <- fileCall !(toFullNames prim) | _ => pure Nothing
@@ -996,7 +994,7 @@ directBindHead tm = do
 
 ||| Shared `IOUnwrap` / pre-world `IOExec` peel for IO execution and static analyzers.
 export
-peelIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+peelIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                  TokenScope vars -> Name -> List (Term vars) -> Core (Maybe (Term vars))
 peelIOUnwrapFn scope fullN args = do
   Just kind <- lookupIOUnwrapFn fullN | Nothing => pure Nothing
@@ -1026,7 +1024,7 @@ lowerUnitAction m cb fc fn gd args env ty b = do
         map Just <$> lowerExecAtDest m cb fc env (weakenClosed env inner) act more ty paid
 
 export
-unfoldStaticBind : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+unfoldStaticBind : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                    FC -> GlobalDef -> List RtArg -> List (Term vars) -> List (Term vars) -> LocalEnv vars ->
                    Core (Maybe (Term vars))
 unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv = do

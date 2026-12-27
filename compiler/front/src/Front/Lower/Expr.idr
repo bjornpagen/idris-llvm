@@ -122,7 +122,7 @@ mutual
                                     "register the polymorphic function family before capturing it")
             newMem = MkPolyMember newCtor capTm capKey fc
         Right pair <- pure (emitCon (fcToLoc fc) newCtor (map fst capVals) b0) | Left err => failE err
-        put LSt (recordPolyMember sid newMem st reg')
+        put LSt (recordPolyMember sid newMem reg' st)
         ok pair
 
   lowerLambda : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term (x :: vars) ->
@@ -152,7 +152,7 @@ mutual
 
       -- A lambda does not state its result, and its domain can be narrower than
       -- its member's. Only the sole function type of a union is surely its own.
-      functionMember : LowerState -> CtorInfo -> Maybe (CtorInfo, Ty)
+      functionMember : {0 w : CheckedWorld} -> LowerState w -> CtorInfo -> Maybe (CtorInfo, Ty)
       functionMember st ci = case ci.fieldTys of
         [ty@(TClosure _)] => Just (ci, ty)
         [ty@(TSum sid)] => case (.origin) <$> lookupSumInfoReg sid st.sumReg of

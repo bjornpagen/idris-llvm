@@ -101,7 +101,7 @@ rejectSpec key err = do
 
 -- The key contains closed, normalized data. Report the call before
 -- substitution so the recursive change remains visible to the caller.
-describeGrowth : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> {auto s : Ref Syn SyntaxInfo} ->
+describeGrowth : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto s : Ref Syn SyntaxInfo} ->
                  Name -> List (Name, ParamStep) -> LocalEnv vs -> List (Term vs) ->
                  Nat -> (StaticArg, Nat) -> (StaticArg, Nat) -> Core String
 describeGrowth nm steps env args slot (prev, oldSize) (next, newSize) = do

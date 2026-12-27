@@ -284,7 +284,7 @@ data Invocation : (0 evaluateOne : Lower vs) -> (0 inputs : Vect n (Term vs, Ty)
                   (0 ioSite : FC) -> (0 expTy : Ty) ->
                   (0 b : FnBuilder) -> (0 run : Core (Either FrontErr (UOpId,FnBuilder))) -> Type where
   CaptureAll : {auto 0 c : Ref Ctxt Defs} -> {auto 0 s : Ref Syn SyntaxInfo} ->
-           {auto 0 ls : Ref LSt LowerState} -> {0 values : Inputs n} -> {0 emit : Emit n} ->
+           {auto 0 ls : Ref LSt (LowerState world)} -> {0 values : Inputs n} -> {0 emit : Emit n} ->
            {0 evaluateOne : Lower vs} -> {0 inputs : Vect n (Term vs, Ty)} ->
            (0 paid : InOrder evaluateOne inputs b values) ->
            Invocation evaluateOne inputs [] emit ioSite ty b
@@ -313,7 +313,7 @@ lowerWithIOVect _ fc _ _ (_ :: _ :: _) _ _ _ = failE (ioMismatch fc)
 
 total
 0 invocationOrder : {0 world : CheckedWorld} -> {0 n : Nat} -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                    {auto ls : Ref LSt LowerState} ->
+                    {auto ls : Ref LSt (LowerState world)} ->
                     (cb : LowerCallbacks world) -> (fc : FC) -> (lenv : LocalEnv vs) ->
                     (inputs : Vect n (Term vs, Ty)) -> (worlds : List (Term vs)) ->
                     (expTy : Ty) -> (emit : Emit n) -> (b : FnBuilder) ->

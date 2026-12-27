@@ -48,7 +48,7 @@ import UOp.Types
 -- Neither a closure hidden in a template capture nor an ordinary unary
 -- function with the same representation establishes an IO action.
 export
-sequenceInputs : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> List ParamClass -> Core Bool
+sequenceInputs : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> List ParamClass -> Core Bool
 sequenceInputs ty [PRuntime _ Owned _, PRuntime _ Owned _] = do
   Bind _ _ (Pi _ _ _ dom) _ <- normaliseHead ty | _ => pure False
   isUnitStateAction dom
@@ -61,7 +61,7 @@ sequenceInputs ty (p :: ps) = do
     _ => pure False
 sequenceInputs _ [] = pure False
 
-bindActArgTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+bindActArgTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm)
 bindActArgTy gd args lenv = scrutTypeAt True gd.type args lenv >>= maybe (pure Nothing) extractUnitActionInnerTy
 
@@ -107,7 +107,7 @@ hasRuntimePi _ = False
 
 -- Single boundary peel for IO/newtype constructors, `fromPrim`/`toPrim`, and
 -- optionally including execution wrappers. Each must establish its token condition.
-peelIOWrapper : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+peelIOWrapper : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 Bool -> TokenScope vars -> Term vars -> Core (Maybe (Term vars))
 peelIOWrapper includeUnwrap scope tm@(App {}) = case unwindApp tm of
   (Ref _ (DataCon _ _) dn, args) => case !(unwrapIOCon dn args) of
@@ -126,7 +126,7 @@ peelIOWrapper _ _ _ = pure Nothing
 -- needs this fact for every live operand before the action can be deferred.
 data FormationSite = ClosureInput | ActionPayload
 
-formedAt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+formedAt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
            FormationSite -> TokenScope vs -> Term vs -> Core Bool
 formedAt _ _ (Bind _ _ (Lam {}) _) = pure True
 formedAt _ _ (TDelay {}) = pure True
@@ -151,7 +151,7 @@ formedAt site scope tm@(App {}) = case !(peelIOWrapper True scope tm) of
     allPiArgs (\_, rig, a => if isErased rig then pure True else formedAt site scope a) decl.telescope args
 formedAt _ _ _ = pure False
 
-captureStaticVal : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+captureStaticVal : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                    FC -> LocalEnv vars -> Term vars -> Core LocalVal
 captureStaticVal fc lenv val = do
   prepVal <- prepareStatic lenv val
@@ -196,7 +196,7 @@ data InlineBody : Scope -> Type where
   IBTerm     : Term vs -> InlineBody vs
   IBUnwrapIO : Core.TT.Var.Var vs -> Maybe (Term vs) -> (cargs : Scope) -> InlineBody (Scope.addInner vs cargs) -> InlineBody vs
 
-extractInlineBody : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+extractInlineBody : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                     {0 t : Scoped} -> {0 vs : Scope} ->
                     Leaves t -> CaseTree' t vs -> Core (Maybe (InlineBody vs))
 extractInlineBody leaf (STerm _ r) = do
@@ -222,7 +222,7 @@ extractInlineBody _ _ = pure Nothing
 
 -- A projection under a case may refer to one of the original arguments.
 -- A fresh field of an intervening case cannot establish a unit parameter.
-admitInline : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+admitInline : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               TokenScope vars -> List (Term vars) -> Body vs -> Core (Maybe (InlineBody vs))
 admitInline scope args body = do
   Just ib <- walkTree body extractInlineBody | Nothing => pure Nothing
@@ -237,7 +237,7 @@ admitInline scope args body = do
         Just ty => condHoldsForFnArgs (Just 0) InBody [ty]) | False => pure False
       fits (depth + length fields) next
 
-isInlineOrForward : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> GlobalDef -> Core Bool
+isInlineOrForward : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> GlobalDef -> Core Bool
 isInlineOrForward gd = do
   False <- checksPayload !(toFullNames gd.fullname) gd | True => pure False
   if elem Inline gd.flags then pure True else case gd.definition of
@@ -290,7 +290,7 @@ withInlineBody env (IBUnwrapIO ref _ cargs next) k =
        Just env' => withInlineBody env' next k
        Nothing   => Nothing
 
-matchBindSpec : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+matchBindSpec : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 TokenScope vars -> Name -> List (Term vars) -> Core (Maybe (IOBindSpec, Term vars, Term vars))
 matchBindSpec scope fullN args = do
   Just spec <- lookupIOBindFn fullN | Nothing => pure Nothing
@@ -302,7 +302,7 @@ strictAction : ActionFacts
 strictAction = Observed Nothing False
 
 -- Moving the sole use to the first execution may not cross a strict operand.
-firstOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+firstOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                TokenScope vars -> (Nat -> Nat -> Bool) -> GlobalDef -> ActionFacts -> List (Term vars) -> Core (Maybe Nat)
 firstOperand scope formed gd facts args = do
   Just p <- pure facts.firstRun | Nothing => pure Nothing
@@ -312,7 +312,7 @@ firstOperand scope formed gd facts args = do
 mutual
   -- Only the definition is shared. A back edge establishes no fact. Each
   -- occurrence still discharges its own token and argument obligations.
-  inlineFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+  inlineFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 Name -> InlineBody vs -> Core ActionFacts
   inlineFacts fn ib = cachedNameMap (.inlineActions) (\f,s => { inlineActions $= f } s) fn $ do
     update LSt { inlineActions $= NameMap.insert fn strictAction }
@@ -321,7 +321,7 @@ mutual
       Just p => if inlineUseCount p ib == 1 then facts else { firstRun := Nothing } facts
       Nothing => facts
 
-  bodyFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> InlineBody vs -> Core ActionFacts
+  bodyFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> InlineBody vs -> Core ActionFacts
   bodyFacts (IBTerm rhs) = actionFacts InBody rhs
   bodyFacts (IBUnwrapIO ref _ cargs next) = do
     facts <- bodyFacts next
@@ -330,7 +330,7 @@ mutual
         liftSlot i = if i == minus n 1 then Just ref.varIdx else toMaybe (i >= n) (minus i n)
     pure ({ firstRun := (facts.firstRun >>= liftSlot) } facts)
 
-  actionFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+  actionFacts : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 TokenScope vs -> Term vs -> Core ActionFacts
   actionFacts _ (Local _ _ i _) = pure (Observed (Just i) False)
   actionFacts _ (Bind _ _ (Lam {}) _) = pure (Observed Nothing True)
@@ -430,7 +430,7 @@ inlineBodyRefFuncs (IBUnwrapIO _ _ _ next) = inlineBodyRefFuncs next
 ||| function whose transitive `%inline` call graph is a finite DAG always
 ||| terminates (by multiset ordering on DAG height) without blocking nested
 ||| caller continuations such as sequential `do`-block binds.
-isAcyclicInlineVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+isAcyclicInlineVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                          List Name -> Name -> Core Bool
 isAcyclicInlineVisited visited rawN = do
   fullN <- toFullNames rawN
@@ -443,10 +443,10 @@ isAcyclicInlineVisited visited rawN = do
     Just ib <- walkTree body extractInlineBody | Nothing => pure True
     allM (isAcyclicInlineVisited (fullN :: visited)) (inlineBodyRefFuncs ib)
 
-isAcyclicInline : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> Core Bool
+isAcyclicInline : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core Bool
 isAcyclicInline = isAcyclicInlineVisited []
 
-matchPureReceiptReturn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+matchPureReceiptReturn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                          TokenScope vars -> Term vars -> Core (Maybe (Term vars))
 matchPureReceiptReturn scope tm = case unwindApp tm of
   (Ref _ (DataCon _ _) dn, args) => do
@@ -463,7 +463,7 @@ matchPureReceiptReturn scope tm = case unwindApp tm of
 -- A call that forms a pure action: its arity, the parameter the action returns,
 -- and the one that must be the unit state. Every other parameter is erased, at
 -- each step, since a runtime argument the action leaves out is still evaluated.
-pureOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+pureOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               List Name -> Name -> Core (Maybe (Nat, Nat, Maybe Nat))
 pureOperand path fn = do
   fullN <- toFullNames fn
@@ -496,14 +496,14 @@ pureOperand path fn = do
         pure (Just (x,unit))
       _ => pure Nothing
 
-unwrapPureAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+unwrapPureAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                    LocalEnv vars -> Term vars -> Core (Maybe (Term vars))
 unwrapPureAction lenv tm = do
   let (Ref _ Func fn, args) = unwindApp tm | _ => pure Nothing
   Just (ar, x, unit) <- pureOperand [] fn | Nothing => pure Nothing
   pure (if length args == ar && !(condHoldsForFnArgs unit (AtCall lenv) args) then getAt x args else Nothing)
 
-matchExecBind : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+matchExecBind : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 Name -> GlobalDef -> LocalEnv vars -> List (Term vars) ->
                 Core (Maybe (ClosedTerm, Term vars, Term vars))
 matchExecBind fullN gdef lenv args = case !(matchBindSpec (AtCall lenv) fullN args) of

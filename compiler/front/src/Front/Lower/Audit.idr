@@ -172,7 +172,7 @@ auditSource mainMod mainDef = do
 ||| Trust a complete proof only when its entire reference closure is
 ||| total, covering, strictly positive, and escape-hatch-free.
 export
-isProofTermTrusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> Core Bool
+isProofTermTrusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core Bool
 isProofTermTrusted tm = maybe (pure False) (checkAll . keys) (mentions ProofArgument tm)
   where
     -- Generated functions can still be unchecked. Preserve existing
@@ -264,7 +264,7 @@ forwardsPayload _ _ _ = False
 
 -- A direct variable under a sole, exhaustive erased split still denotes
 -- that argument. Never promote a failed split check to an ordinary call.
-projection : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+projection : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
              {0 t : Scoped} -> Leaves t -> Passage -> Nat -> Nat -> CaseTree' t vs -> Core (Maybe Passage)
 projection leaf path offset atArg (STerm _ rhs) = do
   Local _ _ i _ <- leafTerm leaf rhs | _ => pure Nothing
@@ -286,7 +286,7 @@ projection leaf path offset atArg (Case i _ ty [ConCase cn tag args sc]) = do
 projection _ _ _ _ _ = pure Nothing
 
 export
-passage : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+passage : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
           Name -> GlobalDef -> Core (Maybe Passage)
 passage name gd = cachedNameMap (.passages) (\f, s => { passages $= f } s) name $ do
   PMDef _ args body <- pure gd.definition | _ => pure Nothing
@@ -297,7 +297,7 @@ passage name gd = cachedNameMap (.passages) (\f, s => { passages $= f } s) name 
   pure (Just p)
 
 export
-checksPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> GlobalDef -> Core Bool
+checksPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> GlobalDef -> Core Bool
 checksPayload n gd = isJust <$> passage n gd
 
 -- All three terms live in the caller's scope. In particular, a dynamic
@@ -313,7 +313,7 @@ crossing UnverifiedTransfer _ = Nothing
 -- including user-defined equalities. A normal erased parameter transports
 -- nothing, even when supplied by a partial definition.
 export
-noteTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+noteTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 GlobalDef -> List (Term vars) -> LocalEnv vars -> FnBuilder -> Core FnBuilder
 noteTransport gd args env b = go gd.type args
   where

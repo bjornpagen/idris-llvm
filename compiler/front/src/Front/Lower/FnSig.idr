@@ -136,7 +136,7 @@ ctorShellForCod fc tm cod = do
   pure (Just (full, target, !(choose depth 1)))
 
 -- What types read an argument as, unless it is made already.
-indexOf : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> LocalEnv vars -> (Term vars, Maybe ClosedTerm) -> Core ClosedTerm
+indexOf : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> LocalEnv vars -> (Term vars, Maybe ClosedTerm) -> Core ClosedTerm
 indexOf lenv (a, made) = maybe (maskIndicesClosed False (substStaticEnv lenv a)) pure made
 
 -- No layout is read from the type of an erased binder that nothing past it
@@ -975,7 +975,7 @@ partsTaken tm = tm
 -- its body here can erase a strict computation under a lambda.
 export
 closedActual : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-               {auto ls : Ref LSt LowerState} -> (index : ClosedTerm -> Core ClosedTerm) -> ClosedTerm -> ClosedTerm -> Core ClosedTerm
+               {auto ls : Ref LSt (LowerState world)} -> (index : ClosedTerm -> Core ClosedTerm) -> ClosedTerm -> ClosedTerm -> Core ClosedTerm
 closedActual index dom tm = do
   domHead <- normaliseHead dom
   case domHead of

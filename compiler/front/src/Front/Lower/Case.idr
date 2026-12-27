@@ -80,7 +80,7 @@ bindCaseVars fc con cargs vals lenv =
                   "check constructor pattern arity")
 
 
-inFunction : {auto ls : Ref LSt LowerState} -> FnScope -> Core a -> Core a
+inFunction : {auto ls : Ref LSt (LowerState world)} -> FnScope -> Core a -> Core a
 inFunction current act = do
   prev <- activeFn <$> get LSt
   update LSt { activeFn := current }
@@ -136,7 +136,7 @@ mutual
   -- `others`? Such a clause took the enclosing erased value apart, and its
   -- patterns on runtime values all hold. The checker admits a pattern on an
   -- erased value only where those determine it, so it holds with them.
-  settles : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+  settles : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
             IntMap () -> List Bool -> CaseTree' t vs -> Core Bool
   settles others _ (STerm i _) = pure (isNothing (IntMap.lookup i others))
   settles others gone (Case i _ _ alts) = case getAt i gone of
@@ -145,14 +145,14 @@ mutual
     Just False => if !(namesEvery alts) then allM (settlesAlt others gone False) alts else pure False
   settles _ _ _ = pure False
 
-  settled : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+  settled : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
             IntMap () -> List Bool -> List (CaseAlt' t vs) -> Core (List (CaseAlt' t vs))
   settled others gone [alt] = filterM (settlesAlt others gone True) [alt]
   -- A clause that took nothing apart says nothing of the value it ignored.
   settled others gone alts =
     filterM (settlesAlt (sharedClauses others alts) gone True) (filter (not . isDefault) alts)
 
-  settlesAlt : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+  settlesAlt : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                IntMap () -> List Bool -> Bool -> CaseAlt' t vs -> Core Bool
   settlesAlt others gone erased (ConCase cn tag args sc) = do
     Just fields <- pure (!(constructorMask cn tag) >>= sourceMask (length args)) | Nothing => pure False
@@ -162,7 +162,7 @@ mutual
   settlesAlt others gone _ (DefaultCase sc) = settles others gone sc
 
   -- A value no alternative names would reach no clause at all.
-  namesEvery : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+  namesEvery : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                List (CaseAlt' t vs) -> Core Bool
   namesEvery alts = if any (\case DefaultCase _ => True; DelayCase _ _ _ => True; _ => False) alts then pure True else do
     let ConCase cn _ _ _ :: _ = alts | _ => pure False

@@ -68,21 +68,10 @@ Eq ClosBinder where
   RuntimeBinder t m == RuntimeBinder u n = t == u && m == n
   _ == _ = False
 
-decEqOwnership : (m, n : OwnershipMode) -> Dec (m = n)
-decEqOwnership Owned Owned   = Yes Refl
-decEqOwnership Borrow Borrow = Yes Refl
-decEqOwnership Unique Unique = Yes Refl
-decEqOwnership Owned Borrow  = No (\Refl impossible)
-decEqOwnership Owned Unique  = No (\Refl impossible)
-decEqOwnership Borrow Owned  = No (\Refl impossible)
-decEqOwnership Borrow Unique = No (\Refl impossible)
-decEqOwnership Unique Owned  = No (\Refl impossible)
-decEqOwnership Unique Borrow = No (\Refl impossible)
-
 public export
 decEqClosBinder : (a, b : ClosBinder) -> Dec (a = b)
 decEqClosBinder ErasedBinder ErasedBinder = Yes Refl
-decEqClosBinder (RuntimeBinder t m) (RuntimeBinder u n) = case (decEqTy t u, decEqOwnership m n) of
+decEqClosBinder (RuntimeBinder t m) (RuntimeBinder u n) = case (decEqTy t u, decEq m n) of
   (Yes Refl, Yes Refl) => Yes Refl
   (No neq, _)          => No (\case Refl => neq Refl)
   (_, No neq)          => No (\case Refl => neq Refl)
@@ -239,7 +228,7 @@ record FnInfo where
 
 public export
 decEqParam : (a, b : (Ty, OwnershipMode)) -> Dec (a = b)
-decEqParam (t1, m1) (t2, m2) = case (decEqTy t1 t2, decEqOwnership m1 m2) of
+decEqParam (t1, m1) (t2, m2) = case (decEqTy t1 t2, decEq m1 m2) of
   (Yes Refl, Yes Refl) => Yes Refl
   (No neq, _)          => No (\eq => neq (cong fst eq))
   (_, No neq)          => No (\eq => neq (cong snd eq))
@@ -623,17 +612,17 @@ seqVerifyElimBody z s sig gd = do
         (InductiveDelayed, [_]) => Left (RejStrictnessMismatch sig.elimName)
         _ => Left bad
 
-verifySeqListCarrier : Name -> GlobalDef -> GlobalDef -> GlobalDef -> Name -> Name -> Either RepReject CarrierInfo
-verifySeqListCarrier fam lgd lnilGd lconsGd full0 full1 = do
+verifySeqListCarrier : Name -> GlobalDef -> GlobalDef -> GlobalDef -> Name -> Name -> Name -> Name -> ClosedTerm -> ClosedTerm -> Either RepReject CarrierInfo
+verifySeqListCarrier fam lgd lnilGd lconsGd c0 c1 full0 full1 lnilTy lconsTy = do
   let bad : Either RepReject CarrierInfo = Left (RejMissingCarrier fam)
-  TCon 1 _ _ fl [] (Just [c0, c1]) _ <- pure lgd.definition | _ => bad
+  TCon 1 _ _ fl [] (Just [_, _]) _ <- pure lgd.definition | _ => bad
   False <- pure fl.external | True => bad
   DCon 0 1 _ <- pure lnilGd.definition | _ => bad
   DCon 1 3 _ <- pure lconsGd.definition | _ => bad
-  Bind _ _ (Pi _ q _ dom) end <- pure lnilGd.type | _ => bad
-  Bind _ _ (Pi _ rA _ dA) (Bind _ _ (Pi _ rH _ dH) (Bind _ _ (Pi _ rT _ dT) ret)) <- pure lconsGd.type | _ => bad
+  Bind _ _ (Pi _ q _ dom) end <- pure lnilTy | _ => bad
+  Bind _ _ (Pi _ rA _ dA) (Bind _ _ (Pi _ rH _ dH) (Bind _ _ (Pi _ rT _ dT) ret)) <- pure lconsTy | _ => bad
   let owned : Nat -> RigCount -> Bool = \i, r => not (isErased r || isLinear r || NatSet.elem i lconsGd.eraseArgs)
-  if (full0 == c0 && full1 == c1)
+  if ((full0 == c0 && full1 == c1) || (full0 == c1 && full1 == c0))
      && isErased q && isSeqTypeTerm dom && isSeqUnaryTyApp seqListN 1 0 end
      && isErased rA && isSeqTypeTerm dA
      && owned 1 rH && isSeqLocalPos 1 0 dH
@@ -663,32 +652,47 @@ sealSequenceRep : {auto c : Ref Ctxt Defs} ->
                   (zgd : GlobalDef) -> (zdecl : Declaration w zgd) ->
                   (sgd : GlobalDef) -> (sdecl : Declaration w sgd) ->
                   (egd : GlobalDef) -> (edecl : Declaration w egd) ->
-                  (elimSigTy : ClosedTerm) ->
                   (lgd : GlobalDef) -> (ldecl : Declaration w lgd) ->
                   (lnilGd : GlobalDef) -> (lnilDecl : Declaration w lnilGd) ->
                   (lconsGd : GlobalDef) -> (lconsDecl : Declaration w lconsGd) ->
                   Core (Either RepReject (Maybe (CertifiedSequence w fam)))
-sealSequenceRep tgd tdecl _ zgd zdecl sgd sdecl egd edecl elimSigTy lgd ldecl lnilGd lnilDecl lconsGd lconsDecl = do
-  let f = declarationName tdecl
-      z = declarationName zdecl
-      s = declarationName sdecl
-      n = declarationName edecl
-  TCon 2 _ _ fl [] (Just [c0, c1]) _ <- pure tgd.definition | _ => pure (Right Nothing)
+sealSequenceRep tgd tdecl _ zgd zdecl sgd sdecl egd edecl lgd ldecl lnilGd lnilDecl lconsGd lconsDecl = do
+  f <- toFullNames (declarationName tdecl)
+  z <- toFullNames (declarationName zdecl)
+  s <- toFullNames (declarationName sdecl)
+  n <- toFullNames (declarationName edecl)
+  lfn <- toFullNames (declarationName ldecl)
+  lnilN <- toFullNames (declarationName lnilDecl)
+  lconsN <- toFullNames (declarationName lconsDecl)
+  TCon 2 _ _ fl [] (Just [rawC0, rawC1]) _ <- pure tgd.definition | _ => pure (Right Nothing)
   if fl.external || f == seqListN then pure (Right Nothing) else do
+    c0 <- toFullNames rawC0
+    c1 <- toFullNames rawC1
     True <- pure ((z == c0 && s == c1) || (z == c1 && s == c0)) | False => pure (Left (RejUntrustedFamily f))
+    tTy <- toFullNames tgd.type
+    Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret) <- pure tTy | _ => pure (Right Nothing)
+    True <- pure (isSeqTypeTerm domA && isSeqNatTy domN && isSeqTypeTerm ret) | False => pure (Right Nothing)
     DCon zt 1 _ <- pure zgd.definition | _ => pure (Right Nothing)
     DCon st 4 _ <- pure sgd.definition | _ => pure (Right Nothing)
-    True <- pure (seqEmptyCase f zgd.type) | False => pure (Right Nothing)
-    Just step <- pure (seqStepCase f s sgd.eraseArgs sgd.type) | Nothing => pure (Right Nothing)
+    zTy <- toFullNames zgd.type
+    sTy <- toFullNames sgd.type
+    eTy <- toFullNames egd.type
+    True <- pure (seqEmptyCase f zTy) | False => pure (Right Nothing)
+    Just step <- pure (seqStepCase f s sgd.eraseArgs sTy) | Nothing => pure (Right Nothing)
     (PMDef {}, OwnDefinition) <- pure (egd.definition, egd.belongsTo) | _ => pure (Left (RejBadElimBody n))
     True <- pure (producerModule edecl == producerModule tdecl) | False => pure (Left (RejNotOwnerScoped n))
-    True <- pure (declarationName ldecl == seqListN) | False => pure (Left (RejMissingCarrier f))
+    True <- pure (lfn == seqListN) | False => pure (Left (RejMissingCarrier f))
+    TCon 1 _ _ _ [] (Just [rawLC0, rawLC1]) _ <- pure lgd.definition | _ => pure (Left (RejMissingCarrier f))
+    lc0 <- toFullNames rawLC0
+    lc1 <- toFullNames rawLC1
+    lnilTy <- toFullNames lnilGd.type
+    lconsTy <- toFullNames lconsGd.type
     True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
     True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
     Right shape <- pure step | Left err => pure (Left err)
-    Right sig <- pure (seqClassifyElimTelescope f z shape n elimSigTy) | Left err => pure (Left err)
+    Right sig <- pure (seqClassifyElimTelescope f z shape n eTy) | Left err => pure (Left err)
     Right () <- seqVerifyElimBody z shape sig egd | Left err => pure (Left err)
-    Right carrier <- pure (verifySeqListCarrier f lgd lnilGd lconsGd (declarationName lnilDecl) (declarationName lconsDecl))
+    Right carrier <- pure (verifySeqListCarrier f lgd lnilGd lconsGd lc0 lc1 lnilN lconsN lnilTy lconsTy)
       | Left err => pure (Left err)
     pure (Right (Just (MkCertifiedSequence (Realization (producerKey tdecl) n z shape carrier))))
 
@@ -3716,6 +3720,21 @@ data CtorConflict : (0 w : CheckedWorld) -> (0 cTy : ClosedTerm) -> (0 tyArgs : 
                       (0 clash : rigidConflict lhs rhs = True) ->
                       CtorConflict w cTy tyArgs
 
+||| Proof-carrying nested sequence-to-`List` canonicalization. Every sequence
+||| step demands a real `CertifiedSequence w tn` issued by `sealSequenceRep`.
+public export
+data SeqCanon : (0 w : CheckedWorld) -> (0 raw : ClosedTerm) -> (0 canon : ClosedTerm) -> Type where
+  SeqCanonId   : SeqCanon w t t
+  SeqCanonSeq  : {0 fc : FC} -> {0 tn : Name} -> {0 a, n, inner : ClosedTerm} ->
+                 (0 headOk : tyConHead raw = Just (tn, [a, n])) ->
+                 (0 seqRep : CertifiedSequence w tn) ->
+                 SeqCanon w a inner ->
+                 SeqCanon w raw (App fc (Ref fc (TyCon 1) (NS basicsNS (knownUN KList))) inner)
+  SeqCanonList : {0 fc : FC} -> {0 a, inner : ClosedTerm} ->
+                 (0 headOk : tyConHead raw = Just (NS basicsNS (knownUN KList), [a])) ->
+                 SeqCanon w a inner ->
+                 SeqCanon w raw (App fc (Ref fc (TyCon 1) (NS basicsNS (knownUN KList))) inner)
+
 ||| Exact per-field type evidence binding a lowered UOp `Ty` directly to the
 ||| instantiated `Pi` binder domain of the checked constructor declaration.
 ||| Prevents swapped same-arity fields (`[TStr, TBig]` vs `[TBig, TStr]`).
@@ -3772,13 +3791,20 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                    FieldEvidence w reg bMap pos fDom fTy
   FieldSeqCarrier : {0 tn : Name} -> {0 args : List ClosedTerm} ->
                     {0 sid : Nat} -> {0 listTy : Name} ->
-                    {0 elemArg, lenArg : ClosedTerm} ->
+                    {0 elemArg, lenArg, elemCanon : ClosedTerm} ->
                     (0 headOk : tyConHead fDom = Just (tn, args)) ->
                     (0 listEq : listTy = NS basicsNS (knownUN KList)) ->
                     (0 twoArgs : args = [elemArg, lenArg]) ->
                     (0 seqRep : CertifiedSequence w tn) ->
-                    (0 regOk : nominalMatches reg sid listTy [elemArg] = True) ->
+                    (0 canonOk : SeqCanon w elemArg elemCanon) ->
+                    (0 regOk : nominalMatches reg sid listTy [elemCanon] = True) ->
                     FieldEvidence w reg bMap pos fDom (TSum sid)
+  FieldListSeqCanon : {0 listTy : Name} -> {0 elemArg, elemCanon : ClosedTerm} -> {0 sid : Nat} ->
+                      (0 listEq : listTy = NS basicsNS (knownUN KList)) ->
+                      (0 headOk : tyConHead fDom = Just (listTy, [elemArg])) ->
+                      (0 canonOk : SeqCanon w elemArg elemCanon) ->
+                      (0 regOk : nominalMatches reg sid listTy [elemCanon] = True) ->
+                      FieldEvidence w reg bMap pos fDom (TSum sid)
 
 ||| Positional telescope walk matching every non-erased `Pi` binder of a
 ||| constructor's type to its exact `FieldEvidence` and lowered `Ty`.

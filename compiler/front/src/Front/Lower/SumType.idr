@@ -190,7 +190,7 @@ ctorFields fc bMap ty end step = go 0 [] ty
       step p (isErased rig) (instantiateAll sub dom)
         (go (S p) (fromMaybe (Erased fc Placeholder) (lookup (cast p) bMap) :: sub) sc)
 
-instantiateDConField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> List (Nat, Nat) -> Nat ->
+instantiateDConField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> List (Nat, Nat) -> Nat ->
                        List ClosedTerm -> Core (Maybe ClosedTerm)
 instantiateDConField dconName paramBinds targetIdx tyArgs = do
   Just cTy <- constructorType dconName | Nothing => pure Nothing
@@ -202,7 +202,7 @@ instantiateDConField dconName paramBinds targetIdx tyArgs = do
 data WrapperField : Type where
   FieldAt : {vs : Scope} -> Nat -> Env Term vs -> Term vs -> WrapperField
 
-singleCtorTCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+singleCtorTCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                  Name -> Nat -> Core (Maybe (Name, Nat, List (Nat, Nat), WrapperField, Maybe WrapperField))
 singleCtorTCon fullN extraFields = do
   defs <- get Ctxt
@@ -225,7 +225,7 @@ singleCtorTCon fullN extraFields = do
       walk _ _ _ _ _ _ = Nothing
   pure (walk Env.empty 0 SortedMap.empty Nothing Nothing cTy)
 
-lookupDConSpec : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupDConSpec : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                  (Name -> Core (Maybe a)) -> (a -> Name) -> (a -> Nat) -> Name -> Core (Maybe a)
 lookupDConSpec lookupTy getDCon getAr rawD = do
   fullD <- toFullNames rawD
@@ -248,7 +248,7 @@ unitCondition d params env dom = case !(classifyUnitDom d env dom) of
 ||| Classify a non-indexed single-constructor receipt pairing an unrestricted
 ||| payload with a linear state token (such as `Linear.ST.STRes`).
 public export
-lookupReceiptTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupReceiptTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                   Name -> Core (Maybe ReceiptSpec)
 lookupReceiptTy rawN = do
   fullN <- toFullNames rawN
@@ -259,12 +259,12 @@ lookupReceiptTy rawN = do
     map (MkReceiptSpec fullN dn ar (ar + 2) v t ps) <$> unitCondition t ps env tok
 
 public export
-lookupReceiptCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupReceiptCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                    Name -> Core (Maybe ReceiptSpec)
 lookupReceiptCon = lookupDConSpec lookupReceiptTy (.dconName) (.dconArity)
 
 public export
-instantiateUnitReceipt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+instantiateUnitReceipt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                          Name -> List ClosedTerm -> Core (Maybe ClosedTerm)
 instantiateUnitReceipt fullN args = case classifyTyConName fullN of
   Just STIORes => pure (case args of [a] => Just a; _ => Nothing)
@@ -275,7 +275,7 @@ instantiateUnitReceipt fullN args = case classifyTyConName fullN of
       then instantiateDConField spec.dconName spec.paramBinds spec.valIdx args else pure Nothing
 
 public export
-extractUnitReceiptVal : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+extractUnitReceiptVal : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                         ClosedTerm -> Core (Maybe ClosedTerm)
 extractUnitReceiptVal rawTy = do
   ty <- normaliseHead rawTy
@@ -284,7 +284,7 @@ extractUnitReceiptVal rawTy = do
     _ => pure Nothing
 
 mutual
-  analyzeActionDom : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+  analyzeActionDom : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                      {vs : Scope} -> List Name -> Nat -> List (Nat, Nat) ->
                      Env Term vs -> Term vs -> Core (Maybe UnitTokenCond)
   analyzeActionDom visited depth paramBinds env rawDom = do
@@ -328,7 +328,7 @@ mutual
           Just spec <- lookupReceiptTy n | Nothing => pure Nothing
           pure (toMaybe (ar == spec.numParams) spec.tokenCond)
 
-  lookupIONewtypeTyVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+  lookupIONewtypeTyVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                              List Name -> Name -> Core (Maybe IONewtypeSpec)
   lookupIONewtypeTyVisited visited rawN = do
     fullN <- toFullNames rawN
@@ -340,11 +340,11 @@ mutual
 ||| Classify a non-indexed single-constructor wrapper over a unit-state action
 ||| (such as `Core.Core.Core`, `Control.Monad.ST.ST`, or `Linear.ST.ST`).
 public export
-lookupIONewtypeTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupIONewtypeTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                     Name -> Core (Maybe IONewtypeSpec)
 lookupIONewtypeTy = lookupIONewtypeTyVisited []
 
-unitActionField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+unitActionField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                   Name -> List ClosedTerm -> Core (Maybe ClosedTerm)
 unitActionField n args = do
   Just spec <- lookupIONewtypeTy n | Nothing => pure Nothing
@@ -353,14 +353,14 @@ unitActionField n args = do
   instantiateDConField spec.dconName spec.paramBinds spec.fieldIdx args
 
 public export
-lookupIONewtypeCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupIONewtypeCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                      Name -> Core (Maybe IONewtypeSpec)
 lookupIONewtypeCon = lookupDConSpec lookupIONewtypeTy (.dconName) (S . (.numParams))
 
 ||| Unwrap a `MkIO` or certified `IONewtypeSpec` constructor application, returning
 ||| its inner action term and optional parameter-index condition.
 public export
-unwrapIOCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+unwrapIOCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               {0 vs : Scope} -> Name -> List (Term vs) -> Core (Maybe (Term vs, UnitTokenCond))
 unwrapIOCon dn dArgs = do
   fullD <- toFullNames dn
@@ -374,7 +374,7 @@ unwrapIOCon dn dArgs = do
 ||| or an instantiated `IONewtypeSpec` whose state parameter normalizes to unit),
 ||| return its inner result type `a`.
 public export
-extractUnitActionInnerTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+extractUnitActionInnerTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                            ClosedTerm -> Core (Maybe ClosedTerm)
 extractUnitActionInnerTy rawTy = case !(normaliseHead rawTy) of
   Bind _ _ (Pi _ rig _ dom) cod => do
@@ -390,7 +390,7 @@ extractUnitActionInnerTy rawTy = case !(normaliseHead rawTy) of
       Nothing   => unitActionField fullT args >>= maybe (pure Nothing) extractUnitActionInnerTy
 
 public export
-isUnitStateAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+isUnitStateAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                     ClosedTerm -> Core Bool
 isUnitStateAction ty = isJust <$> extractUnitActionInnerTy ty
 
@@ -428,7 +428,7 @@ mapAliasUnitPos ar extra argIdxs (Just tIdx) =
 ||| Recognize a pure single-argument action unwrap (`runCore act`, `runSTAct act`),
 ||| a two-argument state-execution unwrap (`execST act st`), or an eta-expanded
 ||| forwarding alias to one.
-lookupIOUnwrapFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupIOUnwrapFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                           List Name -> Name -> Core (Maybe IOUnwrapKind)
 lookupIOUnwrapFnVisited visited rawF = do
   fullF <- toFullNames rawF
@@ -506,11 +506,11 @@ lookupIOUnwrapFnVisited visited rawF = do
             Just s => toMaybe (required == mapped) (IOExec size pos s mapped)
 
 public export
-lookupIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                    Name -> Core (Maybe IOUnwrapKind)
 lookupIOUnwrapFn = lookupIOUnwrapFnVisited []
 
-lookupExecArity : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupExecArity : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                   Name -> Core (Maybe (Nat, Nat, Nat, Maybe Nat))
 lookupExecArity rawF = do
   fullF <- toFullNames rawF
@@ -526,7 +526,7 @@ checkRigs linearAct ar actIdx kIdx ty = allPiArgs (\pos, rig, () => pure (if pos
 
 ||| Recognize a unit-state monadic bind (`PrimIO.io_bind`, `Prelude.IO.(>>=)`,
 ||| `Linear.ST.stBind`, or a forwarding implementation method to one).
-lookupIOBindFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupIOBindFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                         List Name -> Name -> Core (Maybe IOBindSpec)
 lookupIOBindFnVisited visited rawF = do
   fullF <- toFullNames rawF
@@ -629,13 +629,13 @@ lookupIOBindFnVisited visited rawF = do
         admitted _ _ _ = pure Nothing
 
 public export
-lookupIOBindFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+lookupIOBindFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                  Name -> Core (Maybe IOBindSpec)
 lookupIOBindFn = lookupIOBindFnVisited []
 
 ||| Reopen exactly the declaration slots that produced this layout.
 export
-transportFields : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+transportFields : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                   FC -> ClosedTerm -> CtorInfo -> Core (Either FrontErr (List (ClosedTerm, Ty)))
 transportFields fc sumTyTm ct = do
   Right carrier <- canonicalizeSeqType normaliseHead sumTyTm
@@ -656,7 +656,7 @@ transportFields fc sumTyTm ct = do
 -- tracking the sum arguments across that boundary to detect growth.
 data Expansion = ReserveSum | OpenHead
 
-withinLayout : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+withinLayout : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                Expansion -> FC -> Name -> TypeArguments -> Lazy (Core (Either FrontErr a)) -> Core (Either FrontErr a)
 withinLayout step fc n args body = do
   path@(sums, heads) <- (.layoutPath) <$> get LSt
@@ -676,7 +676,7 @@ withinLayout step fc n args body = do
 
 -- Both storage and cast obligations follow exactly the same fields.
 -- Only a receipt changes ownership of the represented value.
-withPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+withPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               FC -> (a -> a) -> (ClosedTerm -> (ClosedTerm, List ClosedTerm) -> Core (Either FrontErr a)) ->
               ClosedTerm -> Core (Either FrontErr a)
 withPayload fc carry finish raw = do
@@ -690,7 +690,7 @@ withPayload fc carry finish raw = do
   finish ty app
 
 export
-transportPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+transportPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                    FC -> ClosedTerm -> Core (Either FrontErr ClosedTerm)
 transportPayload fc = withPayload fc id (\t, _ => ok t)
 
@@ -772,15 +772,37 @@ mutual
       Just (q ** (inRest, clash)) => Just (q ** (There inRest, clash))
       Nothing => Nothing
 
-  -- One-shot certification of a lowered field domain against `SumRegistry w`.
-  certifyField : {0 w : CheckedWorld} -> {0 bMap : IntMap ClosedTerm} ->
-                 List Name -> (reg : SumRegistry w) -> ClosTable -> FC -> (pos : Nat) ->
-                 (fDom : ClosedTerm) -> (fTy : Ty) -> LowerM (FieldEvidence w reg bMap pos fDom fTy)
+  -- Proof-carrying nested sequence canonicalization mirroring `canonicalizeSeqType`.
+  certifySeqCanon : {0 world : CheckedWorld} -> FC -> (raw : ClosedTerm) ->
+                    LowerM (canon : ClosedTerm ** SeqCanon world raw canon)
+  certifySeqCanon fc raw = case checkMaybeEq (tyConHead raw) of
+    Left _ => ok (raw ** SeqCanonId)
+    Right (Element (tn, args) headEq) =>
+      let listTy = NS basicsNS (knownUN KList) in
+      case (decEq tn listTy, args) of
+        (Yes listEq, [a]) =>
+          bindL (certifySeqCanon fc a) $ \(inner ** innerPrf) =>
+            ok (_ ** SeqCanonList {fc} (rewrite sym listEq in headEq) innerPrf)
+        (_, [a, n]) => do
+          Right (Just (fam' ** cert)) <- discoverSequenceCert tn
+            | Left rej => failE (refuseSequenceRep fc rej)
+            | Right Nothing => ok (raw ** SeqCanonId)
+          case decEq fam' tn of
+            No _ => ok (raw ** SeqCanonId)
+            Yes Refl =>
+              bindL (certifySeqCanon fc a) $ \(inner ** innerPrf) =>
+                ok (_ ** SeqCanonSeq {fc} headEq cert innerPrf)
+        _ => ok (raw ** SeqCanonId)
+
+  -- One-shot certification of a lowered field domain against `SumRegistry world`.
+  certifyField : {0 world : CheckedWorld} -> {0 bMap : IntMap ClosedTerm} ->
+                 List Name -> (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
+                 (fDom : ClosedTerm) -> (fTy : Ty) -> LowerM (FieldEvidence world reg bMap pos fDom fTy)
   certifyField seen reg tbl fc pos fDom fTy =
-    let failEv : String -> Core (Either FrontErr (FieldEvidence w reg bMap pos fDom fTy))
+    let failEv : String -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
         failEv why = failE (refuse RefType fc ("cannot certify constructor field layout (" ++ why ++ "): " ++ show fDom ++ " -> " ++ show fTy)
                               "report internal sum layout mismatch")
-        trySeqOrSum : Name -> List ClosedTerm -> Nat -> Core (Either FrontErr (FieldEvidence w reg bMap pos fDom fTy))
+        trySeqOrSum : Name -> List ClosedTerm -> Nat -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
         trySeqOrSum tn args sid = case checkMaybeEq (tyConHead fDom) of
           Left _ => failEv "expected TyCon head"
           Right (Element (tn', args') headEq) =>
@@ -788,30 +810,37 @@ mutual
               Right regOk => ok (FieldSum headEq regOk)
               Left _ =>
                 let listTy = NS basicsNS (knownUN KList) in
-                case args' of
-                  [elemArg, lenArg] => do
-                    Right (Just (fam' ** cert)) <- discoverSequenceCert w tn'
+                case (decEq tn' listTy, args') of
+                  (Yes listEq, [elemArg]) =>
+                    bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
+                      case checkBoolEq (nominalMatches reg sid listTy [elemCanon]) of
+                        Left _ => failEv "sequence-canonical List mismatch"
+                        Right regOk => ok (FieldListSeqCanon Refl (rewrite sym listEq in headEq) canonOk regOk)
+                  (_, [elemArg, lenArg]) => do
+                    Right (Just (fam' ** cert)) <- discoverSequenceCert tn'
                       | Left rej => failE (refuseSequenceRep fc rej)
                       | Right Nothing => failEv "not a certified sequence family"
                     case decEq fam' tn' of
                       No _ => failEv "sequence certificate family mismatch"
-                      Yes Refl => case checkBoolEq (nominalMatches reg sid listTy [elemArg]) of
-                        Left _ => failEv "sequence carrier List mismatch"
-                        Right regOk => ok (FieldSeqCarrier headEq Refl Refl cert regOk)
+                      Yes Refl =>
+                        bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
+                          case checkBoolEq (nominalMatches reg sid listTy [elemCanon]) of
+                            Left _ => failEv "sequence carrier List mismatch"
+                            Right regOk => ok (FieldSeqCarrier headEq Refl Refl cert canonOk regOk)
                   _ => failEv "nominal sum mismatch"
-        tryWrapper : Core (Either FrontErr (FieldEvidence w reg bMap pos fDom fTy))
+        tryWrapper : Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
         tryWrapper = case checkMaybeEq (tyConHead fDom) of
           Left _ => failEv "unrecognized field domain"
           Right (Element (tn, args) headEq) =>
             if elem tn seen then failEv "cyclic wrapper field" else do
-              Just (tgd ** tdecl) <- resolveDeclaration w tn | Nothing => failEv "unknown wrapper TyCon"
+              Just (tgd ** tdecl) <- resolveDeclW tn | Nothing => failEv "unknown wrapper TyCon"
               case (decEq (declarationName tdecl) tn, checkMaybeEq (isSingleCtorTCon tgd.definition)) of
                 (Yes sameTy, Right (Element dcon singleEq)) => do
-                  Just (dgd ** ddecl) <- resolveDeclaration w dcon | Nothing => failEv "unknown wrapper DCon"
+                  Just (dgd ** ddecl) <- resolveDeclW dcon | Nothing => failEv "unknown wrapper DCon"
                   case decEq (declarationName ddecl) dcon of
                     No _ => failEv "wrapper DCon name mismatch"
                     Yes sameDc =>
-                      let trySlots : List Nat -> Core (Either FrontErr (FieldEvidence w reg bMap pos fDom fTy))
+                      let trySlots : List Nat -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
                           trySlots [] = failEv "no matching wrapper field slot"
                           trySlots (sl :: sls) = case checkMaybeEq (nthLiveFieldDomain dgd.type args sl) of
                             Left _ => trySlots sls
@@ -856,7 +885,7 @@ mutual
                   _ => failEv "Type field must be bound non-erased and lower to TUnit"
                 Left _ => case checkMaybeEq (funcHead fDom) of
                   Right (Element fn fnEq) => do
-                    Just (fgd ** fdecl) <- resolveDeclaration w fn | Nothing => failEv "unknown function alias"
+                    Just (fgd ** fdecl) <- resolveDeclW fn | Nothing => failEv "unknown function alias"
                     case (decEq (declarationName fdecl) fn, checkBoolEq (isPMDef fgd.definition)) of
                       (Yes sameFn, Right pmEq) => ok (FieldFuncAlias fnEq fdecl sameFn pmEq)
                       _ => failEv "function alias is not a PMDef"
@@ -871,11 +900,11 @@ mutual
                           Left _   => tryWrapper
                       _ => tryWrapper
 
-  certifyTelescope : {0 w : CheckedWorld} -> {0 bMap : IntMap ClosedTerm} ->
-                     (reg : SumRegistry w) -> ClosTable -> FC -> (pos : Nat) ->
+  certifyTelescope : {0 world : CheckedWorld} -> {0 bMap : IntMap ClosedTerm} ->
+                     (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
                      {0 vs : Scope} -> (sub : SubstEnv vs []) ->
                      (tm : Term vs) -> (fts : List Ty) ->
-                     LowerM (TelescopeFields w reg bMap pos sub tm fts)
+                     LowerM (TelescopeFields world reg bMap pos sub tm fts)
   certifyTelescope reg tbl fc pos sub tm [] = case checkBoolEq (isPiTerm tm) of
     Left noMore => ok (TFieldsDone noMore)
     Right _ => failE (refuse RefType fc "constructor telescope has more live fields than lowered layout" "report internal sum layout mismatch")
@@ -892,11 +921,11 @@ mutual
             ok (TFieldsLive liveEq fEv tl)
     _ => failE (refuse RefType fc "constructor telescope ended before lowered field list" "report internal sum layout mismatch")
 
-  certifyCtor : {0 w : CheckedWorld} -> (reg : SumRegistry w) -> ClosTable -> FC ->
+  certifyCtor : {0 world : CheckedWorld} -> (reg : SumRegistry world) -> ClosTable -> FC ->
                 (keyArgs : List ClosedTerm) -> (dc : Name) -> Maybe (List Ty) ->
-                LowerM (CtorEvidence w reg keyArgs dc)
-  certifyCtor {w} reg tbl fc keyArgs dc mSpec = do
-    Just (cgd ** cdecl) <- resolveDeclaration w dc
+                LowerM (CtorEvidence world reg keyArgs dc)
+  certifyCtor reg tbl fc keyArgs dc mSpec = do
+    Just (cgd ** cdecl) <- resolveDeclW dc
       | Nothing => failE (refuse RefUnsupported fc ("missing data constructor declaration " ++ show dc) "ensure all imported data constructors are available")
     case (decEq (declarationName cdecl) dc, cgd.definition) of
       (Yes sameName, DCon ctag car flag) => case mSpec of
@@ -916,10 +945,10 @@ mutual
             _ => failE (refuse RefType fc ("constructor arity or index mismatch for " ++ show dc) "report internal sum layout mismatch")
       _ => failE (refuse RefType fc ("expected DCon declaration for " ++ show dc) "ensure constructor belongs to checked world")
 
-  certifyAllCtors : {0 w : CheckedWorld} -> (reg : SumRegistry w) -> ClosTable -> FC ->
+  certifyAllCtors : {0 world : CheckedWorld} -> (reg : SumRegistry world) -> ClosTable -> FC ->
                     (keyArgs : List ClosedTerm) -> (dcons : List Name) ->
                     All (\_ => Maybe (List Ty)) dcons ->
-                    LowerM (All (CtorEvidence w reg keyArgs) dcons)
+                    LowerM (All (CtorEvidence world reg keyArgs) dcons)
   certifyAllCtors _ _ _ _ [] [] = ok []
   certifyAllCtors reg tbl fc keyArgs (dc :: dcs) (mSpec :: rest) =
     bindL (certifyCtor reg tbl fc keyArgs dc mSpec) $ \hd =>
@@ -943,7 +972,7 @@ mutual
   ensureSum : FC -> Name -> List ClosedTerm -> LowerM Nat
   ensureSum fc fullN rawArgs = do
     st0 <- get LSt
-    Just (tdef ** tdecl) <- resolveDeclaration st0.world fullN
+    Just (tdef ** tdecl) <- resolveDeclW fullN
       | Nothing => failE (refuse RefUnsupported fc ("unknown type constructor " ++ show fullN)
                             "import the module defining this data type")
     let True <- pure (declarationName tdecl == fullN)
