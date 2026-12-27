@@ -295,6 +295,9 @@ data SlotMap : (0 sp : Nat) -> (0 unseen : Nat) -> Type where
               SlotMap (minus sp leftSpan) ru ->
               SlotMap sp (lu + ru)
 
+data SplitRes : (0 sp : Nat) -> Type where
+  MkSplitRes : (next : SlotMap sp u') -> (0 step : S u' = minus sp 1) -> SplitRes sp
+
 data ClaimRes : (0 sp : Nat) -> (0 unseen : Nat) -> Type where
   Claimed : (next : SlotMap sp u') -> (0 step : S u' = unseen) -> ClaimRes sp unseen
   Matched : ClaimRes sp unseen
@@ -304,7 +307,7 @@ splitPair : (sp : Nat) -> (0 acc : SizeAccessible sp) ->
             (s : Nat) -> (0 sIn : LT s sp) -> (prevSid : Nat) -> (prevShape : WireShape) ->
             (idx : Nat) -> (0 idxIn : LT idx sp) -> (sid : Nat) -> (shape : WireShape) ->
             (0 neq : Either (LT idx s) (LT s idx)) ->
-            ClaimRes sp (minus sp 1)
+            SplitRes sp
 splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
   let 0 ge2 : LTE 2 sp
       ge2 = case neq of
@@ -316,22 +319,18 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
              rLt = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
          in case (cmpLt s mid, cmpLt idx mid) of
               (IsLt sL, IsLt idxL) =>
-                case splitPair mid (rec mid mLt) s sL prevSid prevShape idx idxL sid shape neq of
-                     Claimed lNext stepL => Claimed (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
-                     Matched             => Matched
-                     Refused why         => Refused why
+                let MkSplitRes lNext stepL = splitPair mid (rec mid mLt) s sL prevSid prevShape idx idxL sid shape neq
+                in MkSplitRes (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
               (IsLt sL, NotLt idxR) =>
                 let 0 idxInR : LT (minus idx mid) (minus sp mid)
                     idxInR = ltRightOfSplit idx mid sp idxR idxIn
-                    lLeaf = OneSeen s sL prevSid prevShape
-                    rLeaf = OneSeen (minus idx mid) idxInR sid shape
-                in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
+                in MkSplitRes (Split mid mGe1 mLt (OneSeen s sL prevSid prevShape) (OneSeen (minus idx mid) idxInR sid shape))
+                              (splitClaimStep mid sp mGe1 mLt)
               (NotLt sR, IsLt idxL) =>
                 let 0 sInR : LT (minus s mid) (minus sp mid)
                     sInR = ltRightOfSplit s mid sp sR sIn
-                    lLeaf = OneSeen idx idxL sid shape
-                    rLeaf = OneSeen (minus s mid) sInR prevSid prevShape
-                in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
+                in MkSplitRes (Split mid mGe1 mLt (OneSeen idx idxL sid shape) (OneSeen (minus s mid) sInR prevSid prevShape))
+                              (splitClaimStep mid sp mGe1 mLt)
               (NotLt sR, NotLt idxR) =>
                 let 0 sInR : LT (minus s mid) (minus sp mid)
                     sInR = ltRightOfSplit s mid sp sR sIn
@@ -341,10 +340,8 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
                     rNeq = case neq of
                       Left lt  => Left (subLtSub idx s mid idxR lt)
                       Right lt => Right (subLtSub s idx mid sR lt)
-                in case splitPair (minus sp mid) (rec (minus sp mid) rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq of
-                     Claimed rNext stepR => Claimed (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
-                     Matched             => Matched
-                     Refused why         => Refused why
+                    MkSplitRes rNext stepR = splitPair (minus sp mid) (rec (minus sp mid) rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq
+                in MkSplitRes (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
 
 claimSlot : (sp : Nat) -> SlotMap sp unseen ->
             (idx : Nat) -> (0 idxIn : LT idx sp) ->
@@ -355,10 +352,12 @@ claimSlot sp AllUnseen idx idxIn sid shape =
 claimSlot sp (OneSeen s sIn prevSid prevShape) idx idxIn sid shape =
   case cmpLt idx s of
     IsLt idxLtS =>
-      splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Left idxLtS)
+      let MkSplitRes next step = splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Left idxLtS)
+      in Claimed next step
     NotLt _ => case cmpLt s idx of
       IsLt sLtIdx =>
-        splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Right sLtIdx)
+        let MkSplitRes next step = splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Right sLtIdx)
+        in Claimed next step
       NotLt _ =>
         if prevSid == sid && eqWireShape prevShape shape
           then Matched
@@ -378,12 +377,12 @@ claimSlot sp (Split {lu} {ru} leftSpan lGe1 lLt l r) idx idxIn sid shape =
            Refused why         => Refused why
 
 -- Descriptor walk over the bounded `LayoutTable` slot domain using a single
--- `SortedMap` definition index, O(1) `sumPosition`/`findSum`, a two-list FIFO
+-- `SortedMap` definition index, O(1) `sumPosition`/`bySlot`, a two-list FIFO
 -- queue, and erased `SizeAccessible (twice unseen + length front + length back)`.
 descriptors : ModCtx s -> List WireDef -> List Field -> Either CompileError (List String)
 descriptors ctx defs fs = do
   defIdx <- indexDefs defs
-  MkDiscoverRes slots back _ <- discover defIdx AllUnseen [] fs
+  MkDiscoverRes slots back _ <- discover AllUnseen [] fs
   go defIdx slots [] back (sizeAccessible _)
   where
     data PendingSlot : Type where
@@ -395,26 +394,25 @@ descriptors ctx defs fs = do
                       (0 dec : LTE (twice u' + length nextBack) (twice prevUnseen + prevBackLen)) ->
                       DiscoverRes prevUnseen prevBackLen
 
-    discover : SortedMap String WireDef ->
-               SlotMap ctx.layouts.sumCount unseen ->
+    discover : SlotMap ctx.layouts.sumCount unseen ->
                (back : List PendingSlot) ->
                List Field ->
                Either CompileError (DiscoverRes unseen (length back))
-    discover _ slots back [] = Right (MkDiscoverRes slots back reflexive)
-    discover defIdx slots back (Composite sid s _ :: rest) = do
+    discover slots back [] = Right (MkDiscoverRes slots back reflexive)
+    discover slots back (Composite sid s _ :: rest) = do
       Just (Element idx idxLt) <- pure (sumPosition sid ctx.layouts)
         | Nothing => refuse (shapeRef sid) RefMissingLayout
       case claimSlot ctx.layouts.sumCount slots idx idxLt sid s of
         Refused why => refuse (shapeRef sid) why
-        Matched     => discover defIdx slots back rest
+        Matched     => discover slots back rest
         Claimed slots' step => do
           Just fi <- pure (checkIndex ctx.layouts.sumCount idx)
             | Nothing => refuse (shapeRef sid) RefMissingLayout
           let si = index1 ctx.layouts.bySlot fi
           True <- pure (si.sumId == sid) | False => refuse (shapeRef sid) RefInconsistentShape
-          MkDiscoverRes slots'' back'' decRest <- discover defIdx slots' (MkPendingSlot si s :: back) rest
+          MkDiscoverRes slots'' back'' decRest <- discover slots' (MkPendingSlot si s :: back) rest
           Right (MkDiscoverRes slots'' back'' (transitive decRest (workClaimLte _ _ (length back) step)))
-    discover defIdx slots back (_ :: rest) = discover defIdx slots back rest
+    discover slots back (_ :: rest) = discover slots back rest
 
     go : SortedMap String WireDef ->
          SlotMap ctx.layouts.sumCount unseen ->
@@ -422,18 +420,27 @@ descriptors ctx defs fs = do
          (back : List PendingSlot) ->
          (0 acc : SizeAccessible (twice unseen + (length front + length back))) ->
          Either CompileError (List String)
-    go defIdx slots (MkPendingSlot si shape :: rest) back (Access rec) = do
-      (txt, moreFields) <- sumSpec ctx defIdx si shape
-      MkDiscoverRes slots' back' dec <- discover defIdx slots back moreFields
-      let 0 lt = workStepLt _ _ (length rest) (length back') (length back) dec
-      (txt ::) <$> go defIdx slots' rest back' (rec _ lt)
+    go defIdx slots (MkPendingSlot si shape :: rest) back (Access rec) =
+      stepQueue defIdx slots si shape rest back _ rec (\_, _, dec => workStepLt _ _ (length rest) _ (length back) dec)
     go defIdx slots [] back (Access rec) with (reverse back) proof revEq
       _ | [] = Right []
-      _ | (MkPendingSlot si shape :: rest) = do
-        (txt, moreFields) <- sumSpec ctx defIdx si shape
-        MkDiscoverRes slots' back' dec <- discover defIdx slots [] moreFields
-        let 0 lt = workFlipStepLt _ _ (length rest) (length back') back (cong length revEq) dec
-        (txt ::) <$> go defIdx slots' rest back' (rec _ lt)
+      _ | (MkPendingSlot si shape :: rest) =
+        stepQueue defIdx slots si shape rest [] _ rec (\_, _, dec => workFlipStepLt _ _ (length rest) _ back (cong length revEq) dec)
+
+    stepQueue : SortedMap String WireDef ->
+                SlotMap ctx.layouts.sumCount unseen ->
+                SumLayoutInfo -> WireShape ->
+                (rest, qBack : List PendingSlot) ->
+                (0 prevTot : Nat) ->
+                (0 rec : (y : Nat) -> LT y prevTot -> SizeAccessible y) ->
+                (0 bound : (0 u', b' : Nat) ->
+                           LTE (twice u' + b') (twice unseen + length qBack) ->
+                           LT (twice u' + (length rest + b')) prevTot) ->
+                Either CompileError (List String)
+    stepQueue di sl si sh rest qb _ rec bound = do
+      (txt, moreFields) <- sumSpec ctx di si sh
+      MkDiscoverRes sl' qb' dec <- discover sl qb moreFields
+      (txt ::) <$> go di sl' rest qb' (rec _ (bound _ _ dec))
 
 callWasm : EmitCtx s -> RtSym -> List LlvmVal -> ST s LlvmVal
 callWasm ctx sym args = declRtSym ctx.mod sym >>= \fn => emitRuntime ctx fn args
