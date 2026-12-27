@@ -1549,7 +1549,7 @@ mutual
               | Nothing => pure (AWInvalid "no matching Type arm in alias")
             walkAliasTree leaf (prependErased cargs env) extra sc
           TDelayed _ _ inner => case aliasFindDelay alts of
-            Just (ty ** arg ** sc) => walkAliasTree leaf (LCons {x = arg} (VStatic inner) (LCons {x = ty} VErased env)) extra sc
+            Just (ty ** arg ** sc) => walkAliasTree leaf (LCons {x = ty} VErased (LCons {x = arg} (VStatic inner) env)) extra sc
             Nothing => case aliasFindDefault alts of
               Just sc => walkAliasTree leaf env extra sc
               Nothing => pure (AWInvalid "no matching Delay arm in alias")
@@ -1570,11 +1570,11 @@ mutual
             Nothing => pure (AWInvalid "stuck alias scrutinee")
       _ => pure (AWInvalid "non-static alias scrutinee")
 
-checkGetAt : (idx : Nat) -> (xs : List a) -> Maybe (v : a ** getAt idx xs = Just v)
+checkGetAt : (idx : Nat) -> (xs : List a) -> Maybe (Subset a (\v => getAt idx xs = Just v))
 checkGetAt idx xs = go (getAt idx xs) Refl
   where
-    go : (r : Maybe a) -> (0 eq : getAt idx xs = r) -> Maybe (v : a ** getAt idx xs = Just v)
-    go (Just v) eq = Just (v ** eq)
+    go : (r : Maybe a) -> (0 eq : getAt idx xs = r) -> Maybe (Subset a (\v => getAt idx xs = Just v))
+    go (Just v) eq = Just (Element v eq)
     go Nothing  _  = Nothing
 
 ||| Total single-step evaluator for an applied type alias strictly in `CheckedWorld w`.
@@ -1601,7 +1601,7 @@ stepAppliedAlias w tm = case unwindApp (stripWrap tm) of
                    case out of
                      AWInvalid why => pure (AliasInvalid why)
                      AWNeedIdx idx => case checkGetAt idx args of
-                       Just (arg ** atIdx) => pure (AliasNeedArg decl args MkHeadDecl idx arg atIdx)
+                       Just (Element arg atIdx) => pure (AliasNeedArg decl args MkHeadDecl idx arg atIdx)
                        Nothing => pure (AliasInvalid "stuck on non-argument alias scrutinee")
                      AWLeaves [reduced] =>
                        if termKey reduced == termKey tm
