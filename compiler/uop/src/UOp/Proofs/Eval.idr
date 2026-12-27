@@ -220,10 +220,14 @@ mutual
   validValLive {fo} (_ ** VBuilder _)       _  = (Refl, foNil {fo} (\_ => Refl))
   validValLive {fo = False} (_ ** VPlain _ _ vs) ok =
     (fst (validValsLive {fo = False} {hp} vs (fst (splitAnd ok))), ())
-  validValLive {fo = True} (_ ** VPlain _ _ vs) ok =
+  validValLive {fo = True} (_ ** VPlain _ _ []) ok =
+    (Refl, (Refl, ok))
+  validValLive {fo = True} (_ ** VPlain _ _ (v :: vs)) ok =
     let (vOk, restOk) = splitAnd ok
-        (lv, (fnNil, wv)) = validValsLive {fo = True} {hp} vs vOk
-    in (lv, (fnNil, mkAnd wv restOk))
+        (vhOk, vtOk) = splitAnd vOk
+        (lh, (fh, wh)) = validValLive {fo = True} {hp} v vhOk
+        (lt, (ft, wt)) = validValsLive {fo = True} {hp} vs vtOk
+    in (mkAnd lh lt, (rewrite fh in ft, mkAnd (mkAnd wh wt) restOk))
   validValLive {fo} (_ ** VCell _)          ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VArray OfArray _) ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VArray OfShared _) ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
@@ -260,10 +264,13 @@ validFieldsLive {fo} (_ :: ts) (Whole v :: fs) ok =
       (lh, fh) = validValLive {fo} {hp} v hv
       (lt, ft) = validFieldsLive {fo} {hp} ts fs tOk
   in (mkAnd lh lt, foApp {fo} fh ft (\wv, wf => mkAnd (mkAnd wv ht) wf))
-validFieldsLive {fo} (_ :: ts) (Open _ :: fs) ok =
+validFieldsLive {fo = False} (_ :: ts) (Open _ :: fs) ok =
   let (hOk, tOk) = splitAnd ok
-      (lt, ft) = validFieldsLive {fo} {hp} ts fs tOk
-  in (mkAnd (addrMatchesAlive hOk) lt, foApp {fo} (foNil {fo} (\_ => hOk)) ft mkAnd)
+  in (mkAnd (addrMatchesAlive hOk) (fst (validFieldsLive {fo = False} {hp} ts fs tOk)), ())
+validFieldsLive {fo = True} (_ :: ts) (Open _ :: fs) ok =
+  let (hOk, tOk) = splitAnd ok
+      (lt, (fnNil, wf)) = validFieldsLive {fo = True} {hp} ts fs tOk
+  in (mkAnd (addrMatchesAlive hOk) lt, (fnNil, mkAnd hOk wf))
 validFieldsLive [] (_ :: _) ok = absurd ok
 validFieldsLive (_ :: _) [] ok = absurd ok
 

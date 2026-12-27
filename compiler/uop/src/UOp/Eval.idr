@@ -1819,6 +1819,18 @@ isTokenAddr a h = case stateAt a h of
   Right (Token _ _) => True
   _                 => False
 
+public export
+cellSumIs : Nat -> Contents Cells -> Bool
+cellSumIs sid (Cell tag _) = tag.sumId == sid
+
+public export
+viewFits : {0 n : Nat} -> {0 e : Ty} -> Integer -> Vect n (Integer, Integer) -> Contents (Arrays e) -> Bool
+viewFits off axes (Slots ss) = viewInBounds off axes (cast (length ss))
+
+public export
+holeHasTy : Ty -> Contents Holes -> Bool
+holeHasTy t (Hole mv) = maybe True (\x => fst x == t) mv
+
 mutual
   public export
   validVal : (fo : Bool) -> List (Nat, List (List Ty)) -> List Nat -> Heap -> Val -> Bool
@@ -1827,13 +1839,13 @@ mutual
     validVals fo sums plain h vs &&
     lookupCtorTys sums sid cid == Just (map DPair.fst vs) &&
     (case vs of [] => True; _ => elem sid plain)
-  validVal _  _    _     h (TSum sid ** VCell a)    = addrMatches (\case Cell tag _ => tag.sumId == sid) a h
+  validVal _  _    _     h (TSum sid ** VCell a)    = addrMatches (cellSumIs sid) a h
   validVal _  _    _     h (_ ** VArray OfArray a)  = addrMatches (\_ => True) a h
   validVal _  _    _     h (_ ** VArray OfShared a) = addrMatches (\_ => True) a h
   validVal _  _    _     h (_ ** VArray OfRef a)    = addrMatches (\_ => True) a h
   validVal _  _    _     h (_ ** VArray OfBuffer a) = addrMatches (\_ => True) a h
-  validVal _  _    _     h (_ ** VView a off axes)  = addrMatches (\case Slots ss => viewInBounds off axes (cast (length ss))) a h
-  validVal _  _    _     h (THolePtr t ** VHole a)  = addrMatches (\case Hole mv => maybe True (\x => fst x == t) mv) a h
+  validVal _  _    _     h (_ ** VView a off axes)  = addrMatches (viewFits off axes) a h
+  validVal _  _    _     h (THolePtr t ** VHole a)  = addrMatches (holeHasTy t) a h
   validVal fo _    _     h (_ ** VMemo a)           = not fo && addrMatches (\_ => True) a h
   validVal fo sums plain h (_ ** VClosure fg r cs)  = validVals fo sums plain h cs && not fo && isJust (lookupRegion r fg.regions)
   validVal _  _    _     _ (_ ** VToken Nothing)    = True
@@ -1848,7 +1860,7 @@ mutual
 public export
 validField : Bool -> List (Nat, List (List Ty)) -> List Nat -> Heap -> Ty -> Field -> Bool
 validField fo sums plain h t (Whole v) = validVal fo sums plain h v && fst v == t
-validField _  _    _     h t (Open a)  = addrMatches (\case Hole mv => maybe True (\x => fst x == t) mv) a h
+validField _  _    _     h t (Open a)  = addrMatches (holeHasTy t) a h
 
 public export
 validFields : Bool -> List (Nat, List (List Ty)) -> List Nat -> Heap -> List Ty -> List Field -> Bool
