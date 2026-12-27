@@ -88,10 +88,6 @@ adjust k f orig@(MkUNM m) =
     Just (_, v) => MkUNM (IntMap.insert key (k, f v) m)
 
 export
-Show v => Show (UserNameMap v) where
-  show m = show $ map (\(k, v) => show k ++ "->" ++ show v) $ UserNameMap.toList m
-
-export
 Semigroup v => Semigroup (UserNameMap v) where
   (<+>) = merge
 

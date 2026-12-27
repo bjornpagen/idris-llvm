@@ -17,7 +17,6 @@ import Core.UnifyState
 import Hash.KT128.Raw
 import Idris.Syntax.Pragmas
 
-import Data.Buffer
 import Data.SortedMap
 import System
 import System.Escape

@@ -15,7 +15,6 @@ import Parser.Lexer.Property
 import Parser.Lexer.Tables
 import Parser.Source
 import System
-import System.Directory
 import System.Escape
 import System.File
 

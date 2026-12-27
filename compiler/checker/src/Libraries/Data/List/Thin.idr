@@ -2,7 +2,6 @@
 -- Copyright (c) 2020 Edwin Brady
 module Libraries.Data.List.Thin
 
-import Libraries.Data.NatSet
 
 %default total
 

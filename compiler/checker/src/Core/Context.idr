@@ -40,7 +40,6 @@ import Libraries.Data.VarSet
 import Libraries.Data.WithDefault
 import Libraries.Text.Distance.Levenshtein
 
-import System.Clock
 import System.Directory
 import System.File.Error
 

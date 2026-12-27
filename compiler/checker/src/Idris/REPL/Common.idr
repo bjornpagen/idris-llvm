@@ -10,7 +10,6 @@ import public Idris.REPL.Opts
 import Idris.Syntax
 
 import Data.String
-import System.File
 
 %default covering
 

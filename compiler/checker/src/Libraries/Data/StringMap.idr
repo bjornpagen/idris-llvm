@@ -49,10 +49,6 @@ merge : Semigroup v => StringMap v -> StringMap v -> StringMap v
 merge (MkSM x) (MkSM y) = MkSM (mergeWith (<+>) x y)
 
 export
-Show v => Show (StringMap v) where
-  show m = show $ map (\(k, v) => k ++ "->" ++ show v) (StringMap.toList m)
-
-export
 Semigroup v => Semigroup (StringMap v) where
   (<+>) = merge
 

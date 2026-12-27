@@ -325,10 +325,6 @@ record SCCall where
      fnLoc : FC
 
 export
-Show SCCall where
-  show c = show (fnCall c) ++ ": " ++ show (fnArgs c)
-
-export
 Eq SCCall where
   x == y = fnCall x == fnCall y && fnArgs x == fnArgs y
 

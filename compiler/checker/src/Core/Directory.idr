@@ -10,7 +10,6 @@ import Idris.Package.Types
 
 import Parser.Unlit
 
-import Data.Buffer
 import Hash.KT128
 import Hash.KT128.Raw
 import Libraries.Utils.Path

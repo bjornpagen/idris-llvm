@@ -104,11 +104,6 @@ toList : NameMap v -> List (Name, v)
 toList (MkNM m) = concat (IntMap.values m)
 
 export
-Show v => Show (NameMap v) where
-  show m = if null m then "Empty NameMap"
-           else "NameMap: " ++ show (map (\(k, v) => show k ++ " -> " ++ show v) (NameMap.toList m))
-
-export
 keys : NameMap v -> List Name
 keys = map fst . NameMap.toList
 

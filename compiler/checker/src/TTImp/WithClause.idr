@@ -2,7 +2,6 @@
 -- Copyright (c) 2020 Edwin Brady
 module TTImp.WithClause
 
-import Core.Context.Log
 
 import TTImp.BindImplicits
 import TTImp.TTImp
