@@ -392,9 +392,16 @@ traverseNodeRegions f (BindNode u t h xs (InstReduce ac fp r) ty ar) =
   (\p => BindNode u t h xs (InstReduce ac fp p) ty ar) <$> f r
 traverseNodeRegions _ n = pure n
 
-mapArms : (RegionId -> RegionId) -> List (Integer, RegionId) -> List (Integer, RegionId)
-mapArms _ [] = []
-mapArms f ((k, r) :: rs) = (k, f r) :: mapArms f rs
+record IdF a where
+  constructor MkIdF
+  unIdF : a
+
+Functor IdF where
+  map f (MkIdF x) = MkIdF (f x)
+
+Applicative IdF where
+  pure = MkIdF
+  MkIdF f <*> MkIdF x = MkIdF (f x)
 
 public export
 armRegions : List (Integer, RegionId) -> List RegionId -> List RegionId
@@ -403,23 +410,7 @@ armRegions ((_, r) :: rs) tail = r :: armRegions rs tail
 
 public export
 mapNodeRegions : (RegionId -> RegionId) -> UOpNode -> UOpNode
-mapNodeRegions f (BindNode u t h xs (InstJump r) ty ar) =
-  BindNode u t h xs (InstJump (f r)) ty ar
-mapNodeRegions f (BindNode u t h xs (InstSwitch arms d) ty ar) =
-  BindNode u t h xs (InstSwitch (mapArms f arms) (f d)) ty ar
-mapNodeRegions f (BindNode u t h xs (InstLambda cid r) ty ar) =
-  BindNode u t h xs (InstLambda cid (f r)) ty ar
-mapNodeRegions f (BindNode u t h xs (InstMemoDelay caf r) ty ar) =
-  BindNode u t h xs (InstMemoDelay caf (f r)) ty ar
-mapNodeRegions f (BindNode u t h xs (InstArrayBuild rank r) ty ar) =
-  BindNode u t h xs (InstArrayBuild rank (f r)) ty ar
-mapNodeRegions f (BindNode u t h xs (InstArrayUpdate r) ty ar) =
-  BindNode u t h xs (InstArrayUpdate (f r)) ty ar
-mapNodeRegions f (BindNode u t h xs (InstRange ax r) ty ar) =
-  BindNode u t h xs (InstRange ax (f r)) ty ar
-mapNodeRegions f (BindNode u t h xs (InstReduce ac fp r) ty ar) =
-  BindNode u t h xs (InstReduce ac fp (f r)) ty ar
-mapNodeRegions _ n = n
+mapNodeRegions f n = unIdF (traverseNodeRegions (MkIdF . f) n)
 
 public export
 viewNode : UOpNode -> (Ty, List UOpId, Instruction)
@@ -1033,14 +1024,11 @@ Ord PureKey where
     ord => ord
 
 public export
-isRecipe : Ty -> Instruction -> Bool
-isRecipe t (InstCast op) = scalarCast op t
-isRecipe t InstWhere = not (isManagedTy t)
-isRecipe _ i = opCanHashCons (instructionOp i)
-
-public export
 floatingRecipe : UOpNode -> Bool
-floatingRecipe n = isRecipe n.ty n.instr
+floatingRecipe n = case n.instr of
+  InstCast op => scalarCast op n.ty
+  InstWhere   => not (isManagedTy n.ty)
+  i           => opCanHashCons (instructionOp i)
 
 -- A consumer requests the operands that actually execute at this point.
 -- The ready set belongs to that consumer's current activation. Traversing
@@ -1058,19 +1046,6 @@ foldRecipes inventory fetch ready missing bind = flip (foldlM (need inventory))
         unless (floatingRecipe n) (Left (missing u))
         prior <- foldlM (need rest) state n.src
         bind n prior
-
--- Skipping an available prefix leaves the first error and the final
--- state unchanged. A missed operand still owes the entire suffix.
-export
-0 readyPrefix : (inventory : List UOpNode) -> (fetch : UOpId -> Maybe UOpNode) ->
-                (ready : st -> UOpId -> Bool) -> (missing : UOpId -> err) ->
-                (bind : UOpNode -> st -> Either err st) -> (xs : List UOpId) -> (seed : st) ->
-                foldRecipes inventory fetch ready missing bind (dropWhile (ready seed) xs) seed =
-                foldRecipes inventory fetch ready missing bind xs seed
-readyPrefix _ _ _ _ _ [] _ = Refl
-readyPrefix inventory fetch ready missing bind (u :: us) seed with (ready seed u) proof hit
-  _ | False = rewrite hit in Refl
-  _ | True = readyPrefix inventory fetch ready missing bind us seed
 
 -- Origins compose in element units. A view replaces the shape and
 -- strides of its parent, retaining the actual backing identity.
@@ -1262,10 +1237,6 @@ initBuild = MkBuildState emptyBound emptyBound [] [] emptyScopes
 public export
 bumpNextNode : BuildState -> BuildState
 bumpNextNode (MkBuildState nn nr ns rs sc) = MkBuildState (snd (allot nn)) nr ns rs sc
-
-public export
-setScopes : ScopedTable -> BuildState -> BuildState
-setScopes sc (MkBuildState nn nr ns rs _) = MkBuildState nn nr ns rs sc
 
 public export
 enterRegionWithScopes : ScopedTable -> BuildState -> BuildState
@@ -1784,6 +1755,7 @@ data TypeCheckReason
   | TCRUnprovedVariant Ty Integer UOpId
   | TCRUnprovedNonZero UOpId UOpId
   | TCRUnprovedFinite UOpId UOpId
+  | TCRUnprovedFinBound UOpId Integer UOpId
   | TCRWrongScheduledRegion RegionId
   | TCRUnprovedRustPrefix UOpId UOpId
   | TCRMissingRustBufferLen
@@ -1818,6 +1790,7 @@ Eq TypeCheckReason where
   TCRUnprovedVariant t1 c1 u1 == TCRUnprovedVariant t2 c2 u2 = t1 == t2 && c1 == c2 && u1 == u2
   TCRUnprovedNonZero d1 u1 == TCRUnprovedNonZero d2 u2 = d1 == d2 && u1 == u2
   TCRUnprovedFinite v1 u1 == TCRUnprovedFinite v2 u2 = v1 == v2 && u1 == u2
+  TCRUnprovedFinBound v1 b1 u1 == TCRUnprovedFinBound v2 b2 u2 = v1 == v2 && b1 == b2 && u1 == u2
   TCRWrongScheduledRegion a == TCRWrongScheduledRegion b = a == b
   TCRUnprovedRustPrefix n1 b1 == TCRUnprovedRustPrefix n2 b2 = n1 == n2 && b1 == b2
   TCRMissingRustBufferLen == TCRMissingRustBufferLen = True
@@ -1853,6 +1826,7 @@ Show TypeCheckReason where
   show (TCRUnprovedVariant t c v) = "constructor " ++ show t ++ "." ++ show c ++ " not established for projection of v" ++ show v
   show (TCRUnprovedNonZero d u) = "divisor v" ++ show d ++ " not established nonzero at demand v" ++ show u
   show (TCRUnprovedFinite v u) = "unproved finite input v" ++ show v ++ " at demand v" ++ show u
+  show (TCRUnprovedFinBound v b u) = "unproved Fin<" ++ show b ++ "> bound on v" ++ show v ++ " at v" ++ show u
   show (TCRWrongScheduledRegion r) = "wrong scheduled region r" ++ show r
   show (TCRUnprovedRustPrefix n b) = "Rust prefix v" ++ show n ++ " not established for buffer v" ++ show b
   show TCRMissingRustBufferLen = "missing Rust buffer length"
@@ -2294,7 +2268,7 @@ graphSignature fg = MkFnSig fg.fnId fg.params fg.retTy
 
 mutual
   validFin : Ty -> Bool
-  validFin (TFin b)      = b >= 2
+  validFin (TFin b)      = isValidFinBound b
   validFin (TProd ts)    = validFinList ts
   validFin (TArray _ e)  = validFin e
   validFin (TLArray _ e) = validFin e
@@ -2483,14 +2457,9 @@ checkAllReachesRoot rgnMap rgnCount root retTy nodes yields slots =
       site <- entryPoint slots sig
       let path = if isIsolatedKind rn.kind then [] else (parent.here, site) :: parent.inherited
       scope <- if isValueSubRgnKind rn.kind
-                 then case sig of
-                   Nothing => Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
-                   Just s@(UpdateBody _) => case bodyResult nodes s of
-                     Just ret => Right (InRegion rn.rgnId path rn.rgnId ret)
-                     Nothing  => Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
-                   Just s => case bodyResult nodes s of
-                     Just ret => Right (InRegion rn.rgnId path rn.rgnId ret)
-                     Nothing  => Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
+                 then case sig >>= bodyResult nodes of
+                   Nothing  => Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
+                   Just ret => Right (InRegion rn.rgnId path rn.rgnId ret)
                  else Right (InRegion rn.rgnId path parent.destination parent.returns)
       extend (SM.insert rn.rgnId scope verified) scope rs
 
@@ -2537,6 +2506,50 @@ indexSchedule families fg = do
   scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy nodeMap yields slots fg.regions
   Right (Scheduled nodeMap rgnMap slots scopes yields)
 
+||| Build an authenticated `Schedule` for one function graph under a closed
+||| closure-signature environment.
+export
+indexFunctionSchedule : ClosEnv -> (g : FnGraph) -> Either VerifyError (UOp.Arena.Schedule g)
+indexFunctionSchedule closures fg = indexSchedule (ranked closures) fg
+
+||| Query the exact in-scope `(UOpId, Ty)` bindings visible at `uid` inside
+||| `rid` using an authenticated `Schedule`. Returns `Nothing` if `rid` or
+||| `uid` is missing, wrong-region, or unscheduled; respects isolated region
+||| boundaries and ancestor entry points without exposing later statements.
+export
+inScheduleScope : UOp.Arena.Schedule g -> RegionId -> UOpId -> Maybe (List (UOpId, Ty))
+inScheduleScope (Scheduled nodeMap rgnMap slots scopes _) rid uid = do
+  rn <- SM.lookup rid rgnMap
+  nd <- nodeAt uid nodeMap
+  guard (nd.home == rid)
+  scope <- SM.lookup rid scopes
+  site <- if uid == rn.term
+            then Just AtExit
+            else do
+              pos <- atId uid slots
+              Just (AtBinding pos)
+  let here = regionBinds rn site
+      ancs = concatMap ancestorBinds (reverse scope.inherited)
+  Just (ancs ++ here)
+  where
+    stmtBinds : List UOpId -> Point -> List (UOpId, Ty)
+    stmtBinds [] _ = []
+    stmtBinds (u :: us) pt =
+      let keep = case (atId u slots, pt) of
+                   (Just pos, _) => before pos pt
+                   (Nothing, _)  => False
+      in if keep
+           then case nodeAt u nodeMap of
+                  Just n  => (u, n.ty) :: stmtBinds us pt
+                  Nothing => stmtBinds us pt
+           else []
+
+    regionBinds : RegionNode -> Point -> List (UOpId, Ty)
+    regionBinds rn pt = map (\a => (a.argId, a.argTy)) rn.args ++ stmtBinds rn.stmts pt
+
+    ancestorBinds : (RegionId, Point) -> List (UOpId, Ty)
+    ancestorBinds (ar, pt) = maybe [] (`regionBinds` pt) (SM.lookup ar rgnMap)
+
 -- A guard establishes its own result. A literal establishes precisely
 -- those unary checks justified by its represented value.
 public export
@@ -2554,24 +2567,43 @@ establishesUnary needed n = case n.instr of
 -- in O(N log N) instead of rescanning ancestor spines at each demand.
 record GuardFacts where
   constructor MkGuardFacts
-  nonZero   : SS.SortedSet UOpId
-  finite    : SS.SortedSet UOpId
-  knownTags : SS.SortedSet (UOpId, Integer)
+  nonZero     : SS.SortedSet UOpId
+  finite      : SS.SortedSet UOpId
+  knownTags   : SS.SortedSet (UOpId, Integer)
+  upperBounds : SM.SortedMap UOpId Integer
 
 emptyGuardFacts : GuardFacts
-emptyGuardFacts = MkGuardFacts SS.empty SS.empty SS.empty
+emptyGuardFacts = MkGuardFacts SS.empty SS.empty SS.empty SM.empty
+
+recordUpper : UOpId -> Integer -> GuardFacts -> GuardFacts
+recordUpper v bnd facts =
+  let tight = maybe bnd (min bnd) (SM.lookup v facts.upperBounds)
+  in {upperBounds $= SM.insert v tight} facts
+
+nonZeroUpperBound : NodeMap -> UOpId -> Maybe (UOpId, Integer)
+nonZeroUpperBound nodes flagId = do
+  fn <- nodeAt flagId nodes
+  (InstWhere, [cond, one, zero]) <- pure (fn.instr, fn.src) | _ => Nothing
+  cn <- nodeAt cond nodes
+  on <- nodeAt one nodes
+  zn <- nodeAt zero nodes
+  (InstAlu AluULt, [x, lim], InstConst (CBits _ _ 1), InstConst (CBits _ _ 0)) <-
+    pure (cn.instr, cn.src, on.instr, zn.instr) | _ => Nothing
+  ln <- nodeAt lim nodes
+  InstConst (CBits w Unsigned k) <- pure ln.instr | _ => Nothing
+  Just (x, maskBits w k)
 
 recordStmtFact : NodeMap -> GuardFacts -> UOpNode -> GuardFacts
 recordStmtFact nodes facts n = case (n.instr, n.src) of
-  (InstGuard GuardNonZero _ _, [v]) => {nonZero $= SS.insert v} facts
-  (InstGuard GuardFinite  _ _, [v]) => {finite  $= SS.insert v} facts
-  (InstGuard GuardTag     _ _, [v, k]) =>
-    case (nodeAt v nodes, nodeAt k nodes) of
-      (Just tn, Just kn) => case (tn.instr, tn.src, kn.instr) of
-        (InstTag, [subj], InstConst (CBits W32 Unsigned i)) =>
-          {knownTags $= SS.insert (subj, maskBits W32 i)} facts
-        _ => facts
-      _ => facts
+  (InstGuard GuardNonZero _ _, [v]) =>
+    let f1 = {nonZero $= SS.insert v} facts
+    in maybe f1 (\(x, bnd) => recordUpper x bnd f1) (nonZeroUpperBound nodes v)
+  (InstGuard GuardFinite  _ _, [v]) => {finite $= SS.insert v} facts
+  (InstGuard GuardTag     _ _, [v, k]) => fromMaybe facts $ do
+    tn <- nodeAt v nodes
+    kn <- nodeAt k nodes
+    (InstTag, [subj], InstConst (CBits W32 Unsigned i)) <- pure (tn.instr, tn.src, kn.instr) | _ => Nothing
+    Just ({knownTags $= SS.insert (subj, maskBits W32 i)} facts)
   _ => facts
 
 record SwitchContext where
@@ -2601,7 +2633,9 @@ applySwitchFacts : Maybe SwitchContext -> RegionId -> GuardFacts -> GuardFacts
 applySwitchFacts Nothing _ facts = facts
 applySwitchFacts (Just sc) child facts =
   let f1 = case SM.lookup child sc.entryMap of
-             Just (SoleKey k)  => if k /= 0 then {nonZero $= SS.insert sc.scrutinee} facts else facts
+             Just (SoleKey k) =>
+               let f0 = if k /= 0 then {nonZero $= SS.insert sc.scrutinee} facts else facts
+               in if k >= 0 then recordUpper sc.scrutinee (k + 1) f0 else f0
              Just ExcludesZero => {nonZero $= SS.insert sc.scrutinee} facts
              _                 => facts
   in case sc.tagInfo of
@@ -2697,6 +2731,33 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
          Nothing => False)
       || SS.contains (d, c) facts.knownTags
 
+    constUint : UOpId -> Maybe Integer
+    constUint x = do
+      xn <- nodeAt x nodes
+      InstConst (CBits w Unsigned k) <- pure xn.instr | _ => Nothing
+      Just (maskBits w k)
+
+    finTyFits : UOpId -> Integer -> Bool
+    finTyFits src bnd = maybe False (\d => maybe False (<= bnd) (tyFinBound (defTy d))) (atId src nodes)
+
+    provedBelow : GuardFacts -> UOpId -> Integer -> Bool
+    provedBelow facts v bnd =
+      maybe False (<= bnd) (SM.lookup v facts.upperBounds) || case nodeAt v nodes of
+        Just n => case (n.instr, n.src) of
+          (InstConst (CBits w Unsigned val), []) => maskBits w val < bnd
+          (InstCast CastBitcast, [src]) => finTyFits src bnd
+          (InstCast CastZExt, [src]) =>
+            maybe False (<= bnd) (SM.lookup src facts.upperBounds)
+            || finTyFits src bnd
+            || maybe False (\sn => case (sn.instr, sn.src) of
+                 (InstCast CastBitcast, [finU]) => finTyFits finU bnd
+                 _ => False) (nodeAt src nodes)
+          (InstCast CastTrunc, [src]) => maybe False (<= bnd) (SM.lookup src facts.upperBounds)
+          (InstAlu AluURem, [_, d]) => maybe False (\m => m > 0 && m <= bnd) (constUint d)
+          (InstAlu AluAnd, [a, b]) => maybe False (< bnd) (constUint a) || maybe False (< bnd) (constUint b)
+          _ => False
+        Nothing => False
+
     require : GuardFacts -> UOpId -> UOpNode -> Either VerifyError ()
     require facts use n = case (n.instr, n.src) of
       -- Source images must justify the exact constructor before any
@@ -2708,9 +2769,13 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
       (InstAlu op, [_, d]) =>
         when (aluRequiresNonZero op && not (hasNonZero facts d))
           (Left (ErrTypeMismatch n.nodeId (TCRUnprovedNonZero d use)))
-      (InstCast op, [v]) =>
+      (InstCast op, [v]) => do
         when (castNeedsFinite op && not (hasFinite facts v))
           (Left (ErrTypeMismatch n.nodeId (TCRUnprovedFinite v use)))
+        case castFinBoundRequired op (maybe TUnit defTy (atId v nodes)) n.ty of
+          Just b => unless (provedBelow facts v (cast b))
+            (Left (ErrTypeMismatch n.nodeId (TCRUnprovedFinBound v (cast b) use)))
+          Nothing => Right ()
       _ => Right ()
 
     execute : Point -> Bool -> Seen -> GuardFacts -> UOpId -> Either VerifyError (Seen, UOpNode)
@@ -2805,7 +2870,7 @@ checkInstruction ph env returns nd tys = do
     InstConst (CAtom sid cid) => case ctorFieldsAt env.index sid cid of
       Just (RankedBy [] _ _) => Right ()
       _ => Left (ErrTypeMismatch nd.nodeId (TCRNonNullaryAtom (TSum sid) (cast cid)))
-    InstConst (CFin b v) => unless (b >= 2 && v < b) bad
+    InstConst (CFin b v) => unless (isValidFinBound b && v < b) bad
     InstConst _ => Right ()
     InstAlu aop => unless (aluTypesOk aop tys nd.ty) bad
     InstCast cop => case tys of [tIn] => unless (castTypesOk cop tIn nd.ty) bad; _ => bad
@@ -3157,6 +3222,13 @@ revisedSignatures (MkUIRModule entry next _ _ _) (Revised _ _ edits) (MkLinkedPr
     same : {0 u, v : Callees} -> the (Either VerifyError Callees) (Right u) = Right v -> u = v
     same Refl = Refl
 
+firstDuplicateLabel : List FnGraph -> Maybe FnGraph
+firstDuplicateLabel = go SS.empty
+  where
+    go : SS.SortedSet String -> List FnGraph -> Maybe FnGraph
+    go _ [] = Nothing
+    go seen (f :: fs) = if SS.contains f.fnName seen then Just f else go (SS.insert f.fnName seen) fs
+
 ||| Transport one revision without rebuilding the unchanged declarations
 ||| and signatures. The rows still owed have the answer of a complete scan.
 export
@@ -3166,17 +3238,10 @@ checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
 checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees declared named checks) (Revised bodies pending edits)
   with (firstResult (checkDefinition ph ds callees) pending) proof answer
   _ | Left err = Left err
-  _ | Right () = do
-      checkDistinctNames SS.empty bodies
-      Right (MkLinkedProof ds callees declared (trans (sameCallees entry next edits) named)
+  _ | Right () = case firstDuplicateLabel bodies of
+      Just dup => Left (ErrInFunction dup.fnName (ErrDuplicateFunction dup.fnId))
+      Nothing  => Right (MkLinkedProof ds callees declared (trans (sameCallees entry next edits) named)
         (trans (sym (residual (checkDefinition ph ds callees) (checkDefinition ph ds callees) (\_, _, ok => ok) edits checks)) answer))
-  where
-    checkDistinctNames : SS.SortedSet String -> List FnGraph -> Either VerifyError ()
-    checkDistinctNames _ [] = Right ()
-    checkDistinctNames seen (f :: fs) =
-      if SS.contains f.fnName seen
-        then Left (ErrInFunction f.fnName (ErrDuplicateFunction f.fnId))
-        else checkDistinctNames (SS.insert f.fnName seen) fs
 
 ||| A module whose functions keep their checks from one round to the next.
 public export
@@ -3427,6 +3492,8 @@ data AdmitError
   | ErrHelperArity String
   | ErrDuplicateLabel String
   | ErrProgramEntryNeedsNoArgs String
+  | ErrInvalidContract String
+  | ErrKernelOrigin String
 
 public export
 Eq AdmitError where
@@ -3436,6 +3503,8 @@ Eq AdmitError where
   ErrAdmitVerify a             == ErrAdmitVerify b             = a == b
   ErrDuplicateLabel a          == ErrDuplicateLabel b          = a == b
   ErrProgramEntryNeedsNoArgs a == ErrProgramEntryNeedsNoArgs b = a == b
+  ErrInvalidContract a         == ErrInvalidContract b         = a == b
+  ErrKernelOrigin a            == ErrKernelOrigin b            = a == b
   _                            == _                            = False
 
 public export
@@ -3446,6 +3515,8 @@ Show AdmitError where
   show (ErrAdmitVerify e)             = show e
   show (ErrDuplicateLabel name)       = "duplicate function name @" ++ name ++ " in UIRModule"
   show (ErrProgramEntryNeedsNoArgs n) = "program entry @" ++ n ++ " requires arguments"
+  show (ErrInvalidContract msg)       = "invalid library contract: " ++ msg
+  show (ErrKernelOrigin msg)          = "invalid kernel origin: " ++ msg
 
 ||| Only programs enter through a nullary call. Libraries keep the parameter
 ||| and result types of the first export, checked against the ABI at emission.
@@ -3478,9 +3549,4 @@ imageEntries (LibraryImage _) (r ::: rs) graph lookup = do
 ||| Two functions with one label would become one symbol for the linker.
 export
 distinctLabels : List FnGraph -> Either AdmitError ()
-distinctLabels = go SS.empty
-  where
-    go : SS.SortedSet String -> List FnGraph -> Either AdmitError ()
-    go _ [] = Right ()
-    go seen (f :: fs) =
-      if SS.contains f.fnName seen then Left (ErrDuplicateLabel f.fnName) else go (SS.insert f.fnName seen) fs
+distinctLabels fs = maybe (Right ()) (Left . ErrDuplicateLabel . (.fnName)) (firstDuplicateLabel fs)

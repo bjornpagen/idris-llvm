@@ -151,7 +151,7 @@ genWireCase pending = withSpan (CustomSpan "wire-case") $ do
       (fn, end) = allot m.nextFn
       entry = lowerToArena (caller fn m.entry)
       rows = if forward then entry :: m.fns else m.fns ++ [entry]
-      whole = { entry := fn, nextFn := end, fns := rows, sums := fuzzSums,
+      whole = { roots := fn ::: [], nextFn := end, fns := rows, sums := fuzzSums,
                 closures := if early then exampleClosEnv else [] } m
   pure (MkWireCase ("wire early=" ++ show early ++ " forward=" ++ show forward ++
                     " lop3=" ++ show imm ++ " prmt=" ++ show sel) whole)
@@ -199,10 +199,10 @@ execute m = do
     OutFault err _ => Left (show err)
     _ => Left "wire entry failed to return a word"
 
-checkBody : Bodies -> FnNames -> FnGraph -> Either String ()
-checkBody bodies names fg = do
+checkBody : FnGraph -> Either String ()
+checkBody fg = do
   let tail : List Bits8 = [0xaa, 0x55]
-  (decoded, rest) <- mapFst show (decodeFnBody (Just names) (encodeFnBody bodies fg ++ tail))
+  (decoded, rest) <- mapFst show (decodeFnBody (encodeFnBody fg ++ tail))
   unless (decoded == fg && rest == tail) (Left ("body roundtrip failed for " ++ fg.fnName))
   unless (isInfixOf ("@" ++ fg.fnName) (printFn decoded)) (Left ("missing printed name " ++ fg.fnName))
 
@@ -210,11 +210,11 @@ checkBytes : UIRModule -> List Bits8 -> Either String (List (Situation WireFeat)
 checkBytes m bytes = do
   let phase = if null m.closures then PhPostFrames else PhPreDefunc
   _ <- mapFst show (verifyModule phase noImports m)
-  canonical <- mapFst show (numbered m)
-  decoded <- mapFst show (decodeVerifiedModule phase noImports bytes)
+  (canonical, _) <- mapFst show (numbered m)
+  raw <- mapFst show (decodeModule bytes)
+  decoded <- mapFst show (verifyModule phase noImports raw)
   unless (decoded.mod == canonical && encodeModule decoded.mod == bytes) (Left "noncanonical module roundtrip")
-  names <- mapFst show (nameTable (map (.fnName) canonical.fns))
-  traverse_ (checkBody (moduleBodies canonical) names) canonical.fns
+  traverse_ checkBody canonical.fns
   before <- execute m
   after <- execute decoded.mod
   mapFst show (agree exactShow (MkSides ("pre-wire", before) ("post-wire", after) []))
@@ -229,11 +229,14 @@ checkWireCase wc = do
     (Left "wrong trailing byte result")
   unless (decodeModule (take (pred (length bytes)) bytes) == Left ErrEOF)
     (Left "wrong truncated module result")
+  unless (decodeConst (encodeConst (CFin 256 0)) == Left (ErrNonCanonicalFin 256 0) &&
+          decodeConst (encodeConst (CFin 5 255)) == Left (ErrNonCanonicalFin 5 255))
+    (Left "non-canonical Fin accepted or misclassified")
   -- Even a short tombstone must fail on the tag, before reading its payload.
-  unless (all (\t => decodeNode Nothing [0,t] == Left (ErrInvalidTag TagOp t))
+  unless (all (\t => decodeNode [0,t] == Left (ErrInvalidTag TagOp t))
               (the (List Bits8) [1,5,6,14,15,28,33,36,255])) (Left "retired opcode accepted or misclassified")
-  unless (decodeFields Nothing OpSync [5] == Left (ErrInvalidTag TagSync 5) &&
-          decodeFields Nothing OpExtCall [2] == Left (ErrInvalidTag TagExtTarget 2))
+  unless (decodeFields OpSync [5] == Left (ErrInvalidTag TagSync 5) &&
+          decodeFields OpExtCall [2] == Left (ErrInvalidTag TagExtTarget 2))
     (Left "invalid sync or external reference misclassified")
   pure result
 

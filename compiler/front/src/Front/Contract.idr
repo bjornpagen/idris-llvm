@@ -60,11 +60,10 @@ data Return = Value Shape | Fallible Shape Shape
 export
 record Operation (0 world : CheckedWorld) where
   constructor MkOperation
-  name : Name
   label : String
   loc : FC
   def : GlobalDef
-  0 owner : Declaration world def
+  owner : Declaration world def
   0 localRoot : (producerModule owner == worldRoot world) = True
   args : List Field
   result : Return
@@ -77,17 +76,16 @@ record Contract (0 world : CheckedWorld) where
   operations : List1 (Operation world)
   types : List Definition
 
-export
-roots : {0 w : CheckedWorld} -> Contract w -> List1 (Name, GlobalDef)
-roots contract = map (\o => (o.name, o.def)) contract.operations
-
 public export
 opDef : {0 w : CheckedWorld} -> Operation w -> GlobalDef
 opDef o = o.def
 
+mkRootDecl : {0 w : CheckedWorld} -> (o : Operation w) -> (x : Operation w ** Declaration w (opDef x))
+mkRootDecl o = (o ** o.owner)
+
 export
 rootDecls : {0 w : CheckedWorld} -> Contract w -> List1 (o : Operation w ** Declaration w (opDef o))
-rootDecls contract = map (\o => (o ** o.owner)) contract.operations
+rootDecls contract = map mkRootDecl contract.operations
 
 unsupported : FC -> String -> String -> Core a
 unsupported fc path why = throw (GenericMsg fc (path ++ ": " ++ why ++
@@ -195,7 +193,7 @@ operation world (raw, fc) = do
                           (shapeOf gd.location (path ++ ".result") r) |]
           else unsupported gd.location path "unregistered result family"
       _ => Value <$> shapeOf gd.location (path ++ ".result") ty
-    pure (Just (MkOperation name id.text fc gd owner localRoot args result))
+    pure (Just (MkOperation id.text fc gd owner localRoot args result))
 
 references : Shape -> List Name
 references (Named n) = [n]

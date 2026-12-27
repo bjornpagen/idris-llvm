@@ -671,45 +671,19 @@ tyTagFromCodeCanon = decodeCodeTableCanon tyTagCode allTyTags
 
 public export
 packed4Decode : Bits8 -> Maybe Packed4Kind
-packed4Decode b =
-  case decEq b 0 of
-    Yes _ => Just P4E2M1
-    No  _ => case decEq b 1 of
-      Yes _ => Just P4S4
-      No  _ => case decEq b 2 of
-        Yes _ => Just P4U4
-        No  _ => Nothing
+packed4Decode = decodeCodeTable packed4Code [P4E2M1, P4S4, P4U4]
 
 public export
 0 packed4FromCodeCanon : (b : Bits8) -> (k : Packed4Kind) -> packed4Decode b = Just k -> packed4Code k = b
-packed4FromCodeCanon b k eq with (decEq b 0)
-  _ | Yes p = case eq of Refl => sym p
-  _ | No _ with (decEq b 1)
-    _ | Yes p = case eq of Refl => sym p
-    _ | No _ with (decEq b 2)
-      _ | Yes p = case eq of Refl => sym p
-      _ | No _ = absurd eq
+packed4FromCodeCanon = decodeCodeTableCanon packed4Code [P4E2M1, P4S4, P4U4]
 
 public export
 ownershipDecode : Bits8 -> Maybe OwnershipMode
-ownershipDecode b =
-  case decEq b 0 of
-    Yes _ => Just Borrow
-    No  _ => case decEq b 1 of
-      Yes _ => Just Owned
-      No  _ => case decEq b 2 of
-        Yes _ => Just Unique
-        No  _ => Nothing
+ownershipDecode = decodeCodeTable ownershipCode [Borrow, Owned, Unique]
 
 public export
 0 ownershipFromCodeCanon : (b : Bits8) -> (m : OwnershipMode) -> ownershipDecode b = Just m -> ownershipCode m = b
-ownershipFromCodeCanon b m eq with (decEq b 0)
-  _ | Yes p = case eq of Refl => sym p
-  _ | No _ with (decEq b 1)
-    _ | Yes p = case eq of Refl => sym p
-    _ | No _ with (decEq b 2)
-      _ | Yes p = case eq of Refl => sym p
-      _ | No _ = absurd eq
+ownershipFromCodeCanon = decodeCodeTableCanon ownershipCode [Borrow, Owned, Unique]
 
 ||| Linear-time difference-list `Ty` encoder (exhaustive over all 26 constructors).
 public export
@@ -897,7 +871,7 @@ constTagFromCodeCanon = decodeCodeTableCanon constTagCode allConstTags
 
 public export
 canonFin : Bits64 -> Bits64 -> Bool
-canonFin b v = b >= 2 && v < b
+canonFin b v = isValidFinBound b && v < b
 
 public export
 checkCanonFin : (b, v : Bits64) -> List Bits8 -> BoolDec (canonFin b v) -> Either WireError (ConstVal, List Bits8)
@@ -1027,23 +1001,7 @@ fpCode (MkFpContract a b c d e) =
 public export
 allFpContracts : List FpContract
 allFpContracts =
-  [ MkFpContract False False False False False, MkFpContract False False False False True
-  , MkFpContract False False False True  False, MkFpContract False False False True  True
-  , MkFpContract False False True  False False, MkFpContract False False True  False True
-  , MkFpContract False False True  True  False, MkFpContract False False True  True  True
-  , MkFpContract False True  False False False, MkFpContract False True  False False True
-  , MkFpContract False True  False True  False, MkFpContract False True  False True  True
-  , MkFpContract False True  True  False False, MkFpContract False True  True  False True
-  , MkFpContract False True  True  True  False, MkFpContract False True  True  True  True
-  , MkFpContract True  False False False False, MkFpContract True  False False False True
-  , MkFpContract True  False False True  False, MkFpContract True  False False True  True
-  , MkFpContract True  False True  False False, MkFpContract True  False True  False True
-  , MkFpContract True  False True  True  False, MkFpContract True  False True  True  True
-  , MkFpContract True  True  False False False, MkFpContract True  True  False False True
-  , MkFpContract True  True  False True  False, MkFpContract True  True  False True  True
-  , MkFpContract True  True  True  False False, MkFpContract True  True  True  False True
-  , MkFpContract True  True  True  True  False, MkFpContract True  True  True  True  True
-  ]
+  [ MkFpContract a b c d e | a <- [False, True], b <- [False, True], c <- [False, True], d <- [False, True], e <- [False, True] ]
 
 public export
 fpFromCode : Bits8 -> Maybe FpContract

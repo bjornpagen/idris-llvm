@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Front
 
+import Data.DPair
 import Data.List
 import Data.List1
 import Data.List.Quantifiers
@@ -34,11 +35,24 @@ export
 placements : (FnId -> Either WireError FnId) -> List BuiltBody -> Either WireError (List (FnId, CarrierOutcome))
 placements place bodies = traverse (\u => map (\f => (f,u)) (place (fst (carrierSite u)))) (concatMap bodyUses bodies)
 
+||| Authentic source occurrence that requested a constructed kernel.
+public export
+record KernelSite where
+  constructor MkKernelSite
+  loc : Loc
+  ordinal : Nat
+  producer : (String, Bits64, Bits64, Bits64, Bits64)
+
+public export
+Eq KernelSite where
+  a == b = a.loc == b.loc && a.ordinal == b.ordinal && a.producer == b.producer
+
 public export
 record Interpretation where
   constructor Interpreted
   producers : List (String, Bits64, Bits64, Bits64, Bits64)
   uses : List (FnId, CarrierOutcome)
+  kernelOrigin : Maybe KernelSite
 
 public export
 record SiteAccount where
@@ -103,6 +117,67 @@ record Execution (0 hw : HwTarget) (0 imports : RustRegistry) where
   delivery : Delivery
   0 binding : CommandOrigin
 
+||| Exact compatibility between a closed `KernelConstruction` and its requested
+||| `KernelOrder`. Dense requirements stay specific to `ConstructDenseProduct`.
+public export
+kernelOrderMatchesSpec : KernelConstruction -> KernelOrder -> Bool
+kernelOrderMatchesSpec (ConstructDenseProduct _ _ _ _ _ _ law _) (Rows _ (CPUMatrix _ _)) = True
+kernelOrderMatchesSpec (ConstructDenseProduct _ _ _ _ _ _ law _) (Grid _ (ReqMatrixFixed _) g) = g == law
+kernelOrderMatchesSpec (ConstructDenseProduct _ _ _ _ _ _ law _) (Grid _ ReqElement g) = g == law
+kernelOrderMatchesSpec (ConstructRowScale _ _ _ _ _ _ _) (Rows _ CPUArray) = True
+kernelOrderMatchesSpec (ConstructRowScale _ _ _ _ _ _ _) (Grid _ ReqElement g) = g == fpContractStrict
+kernelOrderMatchesSpec (ConstructRowSum _ _ _ _ _ _ fp _ _) (Rows _ CPUArray) = True
+kernelOrderMatchesSpec (ConstructRowSum _ _ _ _ _ _ fp _ _) (Grid _ ReqElement g) = g == fp
+kernelOrderMatchesSpec (ConstructRowSum _ _ _ _ _ _ fp _ _) (Grid _ ReqWarpReduce g) = g == fp
+kernelOrderMatchesSpec (ConstructRowSum _ _ _ _ _ _ fp _ _) (Grid _ ReqGroupReduce g) = g == fp
+kernelOrderMatchesSpec (ConstructWeightedRows _ _ _) (Rows _ CPUArray) = True
+kernelOrderMatchesSpec (ConstructWeightedRows _ _ _) (Grid _ ReqElement g) = g == fpContractStrict
+kernelOrderMatchesSpec (ConstructWeightedRows _ _ _) (Grid _ ReqWarpReduce g) = g == fpContractStrict
+kernelOrderMatchesSpec (ConstructWeightedRows _ _ _) (Grid _ ReqGroupReduce g) = g == fpContractStrict
+kernelOrderMatchesSpec _ _ = False
+
+||| Sealed proof connecting a checked declaration and occurrence site to a
+||| concrete `KernelConstruction` and `KernelOrder`. No public constructor and
+||| no catch-all: neither an unrelated `Declaration` nor `generalKernel` can
+||| manufacture provenance.
+export
+data KernelProvenance : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
+                        (0 owner : Declaration world gd) -> KernelSite ->
+                        (spec : KernelConstruction) -> (ord : KernelOrder) -> Type where
+
+||| Sealed origin witness required by `admitKernel`.
+export
+data KernelOrigin : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
+                    (0 owner : Declaration world gd) -> KernelSite ->
+                    (spec : KernelConstruction) -> (ord : KernelOrder) -> Type where
+  OriginIssued : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
+                 {0 owner : Declaration world gd} -> {0 site : KernelSite} ->
+                 {0 spec : KernelConstruction} -> {0 ord : KernelOrder} ->
+                 (0 localRoot : (producerModule owner == worldRoot world) = True) ->
+                 (0 ck : ConstructedKernel spec) ->
+                 (0 orderOk : kernelOrderMatchesSpec spec ord = True) ->
+                 (0 siteProducer : site.producer = (show (producerModule owner), toWordsLE (producerKey owner))) ->
+                 (0 derived : KernelProvenance world gd owner site spec ord) ->
+                 KernelOrigin world gd owner site spec ord
+
+checkLibraryContract : ImageKind -> List1 FnGraph -> Either AdmitError ()
+checkLibraryContract ProgramImage _ = Right ()
+checkLibraryContract (LibraryImage contract) entryFns = do
+  (ops, _) <- mapFst (ErrInvalidContract . show) (decodeRelease contract)
+  mapFst (ErrInvalidContract . show) (verifyExportOrder ops (forget entryFns))
+
+checkOk : (r : Either e a) -> (e -> FrontErr) -> Either FrontErr (Subset a (\v => r = Right v))
+checkOk (Left err) f = Left (f err)
+checkOk (Right x)  _ = Right (Element x Builtin.Refl)
+
+checkTrue : (b : Bool) -> FrontErr -> Either FrontErr (Proven (b = True))
+checkTrue True  _   = Right (Because Builtin.Refl)
+checkTrue False err = Left err
+
+checkNonEmpty : (xs : List a) -> FrontErr -> Either FrontErr (Subset (List1 a) (\vs => xs = forget vs))
+checkNonEmpty []        err = Left err
+checkNonEmpty (x :: xs) _   = Right (Element (x ::: xs) Builtin.Refl)
+
 -- Only Front.Lower can issue a source. A linked module alone establishes
 -- nothing about its producer. Never retain the checker context in a plan.
 namespace Lower
@@ -158,10 +233,12 @@ namespace Lower
     Issued : {0 gd : GlobalDef} -> (0 owner : Declaration world gd) ->
              (0 localRoot : (producerModule owner == worldRoot world) = True) ->
              (0 fromWorld : facts.producers = producerKeys world) ->
+             (0 noKernel : facts.kernelOrigin = Nothing) ->
              (0 worker : BuiltBody) -> (0 source : Specialized owner (executes image) worker) ->
              (0 others : List BuiltBody) -> (0 workers : All (Accounted world) (worker :: others)) ->
              (0 plan : Adapters image) -> (0 targets : attached (worker :: others) plan) ->
-             (0 start : Bound Functions) -> (0 wrappers : List1 BuiltBody) -> (0 raw : UIRModule) ->
+             (0 start : Bound Functions) -> (0 workerInBound : within start (bodyGraph worker).fnId = True) ->
+             (0 wrappers : List1 BuiltBody) -> (0 raw : UIRModule) ->
              (0 wrapped : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
              (0 selected : raw.roots = map (\w => (bodyGraph w).fnId) wrappers) ->
              (0 bodies : List BuiltBody) -> (0 listed : bodies = worker :: (others ++ forget wrappers)) ->
@@ -169,26 +246,31 @@ namespace Lower
              (0 place : FnId -> Either WireError FnId) ->
              (0 numbering : numbered raw = Right (checked.mod, place)) ->
              (0 labels : distinctLabels checked.mod.fns = Right ()) ->
+             (0 entryFns : List1 FnGraph) ->
+             (0 entries : imageEntries image checked.mod.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) checked.mod.fns) = Right entryFns) ->
+             (0 contractOk : checkLibraryContract image entryFns = Right ()) ->
              (0 root : FnGraph) ->
-             (0 entry : imageEntry image checked.mod.entry id (find (\f => f.fnId == checked.mod.entry) checked.mod.fns) = Right root) ->
+             (0 entry : imageEntry image checked.mod.entry Prelude.Basics.id (find (\f => f.fnId == checked.mod.entry) checked.mod.fns) = Right root) ->
              (0 sites : placements place bodies = Right facts.uses) -> Admission world image checked facts
-    KernelIssued : {0 originImports : RustRegistry} -> {0 originImage : ImageKind} ->
-                   {0 originMod : VerifiedModule PhPreDefunc originImports} ->
-                   {0 originFacts : Interpretation} ->
-                   (0 origin : Admission world originImage originMod originFacts) ->
+    KernelIssued : {0 gd : GlobalDef} ->
+                   (0 owner : Declaration world gd) ->
+                   (0 localRoot : (producerModule owner == worldRoot world) = True) ->
+                   (0 site : KernelSite) ->
                    (0 fromWorld : facts.producers = producerKeys world) ->
-                   (0 sameProducers : facts.producers = originFacts.producers) ->
-                   (0 k : KernelSource) -> (0 ord : KernelOrder) ->
-                   (0 claim : (ContractionDesc, Bits32, UOpId, UOpId)) ->
-                   (0 claimed : productClaim k = Just (Right claim)) ->
-                   (0 exact : checked.mod = kernelModule (sourceGraph k) []) ->
                    (0 nonEmpty : isNil facts.producers = False) ->
+                   (0 spec : KernelConstruction) ->
+                   (0 ord : KernelOrder) ->
+                   (0 ck : ConstructedKernel spec) ->
+                   (0 origin : KernelOrigin world gd owner site spec ord) ->
+                   (0 exact : checked.mod = kernelModule (sourceGraph (constructKernel spec)) []) ->
+                   (0 labels : distinctLabels checked.mod.fns = Right ()) ->
+                   (0 siteRecorded : facts.kernelOrigin = Just site) ->
                    Admission world ProgramImage checked facts
 
   export
   0 admissionProducers : Admission world image checked facts -> facts.producers = producerKeys world
-  admissionProducers (Issued _ _ fromWorld _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = fromWorld
-  admissionProducers (KernelIssued _ fromWorld _ _ _ _ _ _ _) = fromWorld
+  admissionProducers (Issued _ _ fromWorld _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = fromWorld
+  admissionProducers (KernelIssued _ _ _ fromWorld _ _ _ _ _ _ _ _) = fromWorld
 
   export
   data SourceGraph : (0 hw : HwTarget) -> (0 imports : RustRegistry) -> Type where
@@ -209,6 +291,27 @@ namespace Lower
   export (.interpretation) : SourceGraph hw imports -> Interpretation
   (.interpretation) (Translated _ _ _ _ facts _) = facts
 
+  ||| Dependent result matching `UOp.Emit.Driver.Translation i w` without
+  ||| importing `Driver`. Carries erased intent and world equalities from the
+  ||| single construction site.
+  public export 0
+  AdmittedSource : (0 hw : HwTarget) -> (0 imports : RustRegistry) ->
+                   (0 intent : Execution hw imports) -> (0 world : CheckedWorld) -> Type
+  AdmittedSource hw imports intent world =
+    Subset (SourceGraph hw imports) (\src => (src.intent = intent, src.checkedIn = world))
+
+  ||| Dependent result for a source-issued constructed kernel binding graph,
+  ||| `EmitKernel` artifact, intent, and checked world together.
+  public export 0
+  AdmittedKernel : (0 ord : KernelOrder) -> (0 spec : KernelConstruction) ->
+                   (0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
+                   (0 world : CheckedWorld) -> Type
+  AdmittedKernel ord spec intent world =
+    Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
+           (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel spec)) [],
+                      src.intent.artifact = EmitKernel (constructKernel spec) ord),
+                     (src.intent = intent, src.checkedIn = world)))
+
   ||| Project ordered producer closure, ordered roots, and per-site carrier
   ||| accounting for downstream pass pipelines.
   export
@@ -220,18 +323,9 @@ namespace Lower
           in MkSiteAccount fn r ord u outcome
     in MkProgramAccount facts.producers src.input.mod.roots (map toSite facts.uses)
 
-  checkLibraryContract : ImageKind -> List1 FnGraph -> Either AdmitError ()
-  checkLibraryContract ProgramImage _ = Right ()
-  checkLibraryContract (LibraryImage contract) entryFns =
-    case decodeRelease contract of
-      Left err => Left (ErrDuplicateLabel (show err))
-      Right (ops, _) => case verifyExportOrder ops (forget entryFns) of
-        Left err => Left (ErrDuplicateLabel (show err))
-        Right () => Right ()
-
   ||| Sealed admission constructor verifying worker reservation bounds, dense
   ||| numbering, distinct linker labels, ordered roots, and (for libraries)
-  ||| IDRC export table order & arity.
+  ||| IDRC export table order & arity. Returns `AdmittedSource` directly.
   export
   admitTranslation : {0 gd : GlobalDef} -> {0 hw : HwTarget} ->
                      (imports : RustRegistry) ->
@@ -248,74 +342,47 @@ namespace Lower
                      (0 selected : raw.roots = map (\w => (bodyGraph w).fnId) wrappers) ->
                      (0 listed : bodies = worker :: (others ++ forget wrappers)) ->
                      (0 exact : raw.fns = assembled bodies) ->
-                     Either FrontErr (SourceGraph hw imports)
-  admitTranslation imports world intent image path owner localRoot worker source others workers plan targets start wrappers bodies raw made selected listed exact =
-    if not (within start (bodyGraph worker).fnId)
-      then Left (ErrInternal path (Unadmitted (ErrAdmitVerify (ErrUnissuedFunction (bodyGraph worker).fnId))))
-      else case numbered raw of
-        Left err => Left (ErrInternal path (Misbuilt (show err)))
-        Right (m, place) => admitNumbered m place Refl
-    where
-      admitSites : (m : UIRModule) -> (linked : LinkedProof PhPreDefunc imports m) ->
-                   (place : FnId -> Either WireError FnId) ->
-                   (0 numbering : numbered raw = Right (m, place)) ->
-                   (0 labels : distinctLabels m.fns = Right ()) ->
-                   (root : FnGraph) ->
-                   (0 entry : imageEntry image m.entry Prelude.Basics.id (find (\f => f.fnId == m.entry) m.fns) = Right root) ->
-                   Either FrontErr (SourceGraph hw imports)
-      admitSites m linked place numbering labels root entry with (placements place bodies) proof sites
-        _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
-        _ | Right uses =
-              Right (Translated {world} intent image path (MkVerifiedModule m linked)
-                (Interpreted (producerKeys world) uses)
-                (Issued owner localRoot Refl worker source others workers plan targets start wrappers raw
-                        made selected bodies listed exact place numbering labels root entry sites))
+                     Either FrontErr (AdmittedSource hw imports intent world)
+  admitTranslation imports world intent image path owner localRoot worker source others workers plan targets start wrappers bodies raw made selected listed exact = do
+    Because workerInBound <- checkTrue (within start (bodyGraph worker).fnId)
+      (ErrInternal path (Unadmitted (ErrAdmitVerify (ErrUnissuedFunction (bodyGraph worker).fnId))))
+    Element (m, place) numEq <- checkOk (numbered raw) (ErrInternal path . Misbuilt . show)
+    Element linked _ <- checkOk (checkLinked PhPreDefunc imports m) (ErrInternal path . Unadmitted . ErrAdmitVerify)
+    Element () labels <- checkOk (distinctLabels m.fns) (ErrInternal path . Unadmitted)
+    Element entryFns entries <- checkOk (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns)) (ErrInternal path . Unadmitted)
+    Element () contractOk <- checkOk (checkLibraryContract image entryFns) (ErrInternal path . Unadmitted)
+    Element root entry <- checkOk (imageEntry image m.entry Prelude.Basics.id (find (\f => f.fnId == m.entry) m.fns)) (ErrInternal path . Unadmitted)
+    Element uses sites <- checkOk (placements place bodies) (ErrInternal path . Misbuilt . show)
+    Right (Element (Translated {world} intent image path (MkVerifiedModule m linked)
+      (Interpreted (producerKeys world) uses Nothing)
+      (Issued owner localRoot Builtin.Refl Builtin.Refl worker source others workers plan targets start workerInBound
+              wrappers raw made selected bodies listed exact place numEq labels
+              entryFns entries contractOk root entry sites))
+      (Builtin.Refl, Builtin.Refl))
 
-      admitNumbered : (m : UIRModule) -> (place : FnId -> Either WireError FnId) ->
-                      (0 numbering : numbered raw = Right (m, place)) ->
-                      Either FrontErr (SourceGraph hw imports)
-      admitNumbered m place numbering with (checkLinked PhPreDefunc imports m)
-        _ | Left err = Left (ErrInternal path (Unadmitted (ErrAdmitVerify err)))
-        _ | Right linked with (distinctLabels m.fns) proof labels
-          _ | Left err = Left (ErrInternal path (Unadmitted err))
-          _ | Right () with (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns))
-            _ | Left err = Left (ErrInternal path (Unadmitted err))
-            _ | Right entryFns =
-              case checkLibraryContract image entryFns of
-                Left err => Left (ErrInternal path (Unadmitted err))
-                Right () => admitEntry m linked place numbering labels
-        where
-          admitEntry : (m : UIRModule) -> (linked : LinkedProof PhPreDefunc imports m) ->
-                       (place : FnId -> Either WireError FnId) ->
-                       (0 numbering : numbered raw = Right (m, place)) ->
-                       (0 labels : distinctLabels m.fns = Right ()) ->
-                       Either FrontErr (SourceGraph hw imports)
-          admitEntry m linked place numbering labels with (imageEntry image m.entry Prelude.Basics.id (find (\f => f.fnId == m.entry) m.fns)) proof entry
-            _ | Left err = Left (ErrInternal path (Unadmitted err))
-            _ | Right root = admitSites m linked place numbering labels root entry
-
-  ||| Product-indexed kernel admission derived from a real checked generating
-  ||| computation. General `Incoming` graphs cannot satisfy `productClaim`.
+  ||| Construction- and origin-indexed kernel admission covering all 4 closed
+  ||| `KernelConstruction` constructors. Requires a sealed `KernelOrigin`.
   export
-  admitKernel : {0 originHw : HwTarget} -> {0 originImports : RustRegistry} ->
-                (origin : SourceGraph originHw originImports) ->
-                (k : KernelSource) -> (ord : KernelOrder) ->
+  admitKernel : (world : CheckedWorld) ->
+                {0 gd : GlobalDef} ->
+                (0 owner : Declaration world gd) ->
+                (0 localRoot : (producerModule owner == worldRoot world) = True) ->
+                (site : KernelSite) ->
+                (spec : KernelConstruction) ->
+                (ord : KernelOrder) ->
+                (ck : ConstructedKernel spec) ->
+                (0 provenance : KernelOrigin world gd owner site spec ord) ->
                 (intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
-                (0 intentEq : intent.artifact = EmitKernel k ord) ->
+                (0 intentEq : intent.artifact = EmitKernel (constructKernel spec) ord) ->
                 (path : String) ->
-                Either FrontErr (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
-  admitKernel (Translated {world} _ _ _ _ originFacts originIssued) k ord intent _ path =
-    case productClaim k of
-      Nothing => Left (ErrInternal path (Unadmitted (ErrAdmitVerify (ErrMissingEntryFn (idAt 0)))))
-      Just (Left _) => Left (ErrInternal path (Unadmitted (ErrAdmitVerify (ErrMissingEntryFn (idAt 0)))))
-      Just (Right claim) =>
-        let m = kernelModule (sourceGraph k) []
-        in with (originFacts.producers) proof prodEq
-          _ | [] = Left (ErrInternal path (Unadmitted (ErrAdmitVerify (ErrMissingEntryFn (idAt 0)))))
-          _ | (p :: ps) = case checkLinked PhPreDefunc UOp.ExtSym.noImports m of
-            Left err => Left (ErrInternal path (Unadmitted (ErrAdmitVerify err)))
-            Right linked =>
-              Right (Translated {world} intent ProgramImage path
-                (MkVerifiedModule m linked)
-                (Interpreted (p :: ps) [])
-                (KernelIssued originIssued (trans (sym prodEq) (admissionProducers originIssued)) (sym prodEq) k ord claim Refl Refl Refl))
+                Either FrontErr (AdmittedKernel ord spec intent world)
+  admitKernel world owner localRoot site spec ord ck provenance intent intentEq path = do
+    Element (p ::: ps) prodEq <- checkNonEmpty (producerKeys world)
+      (ErrInternal path (Unadmitted (ErrKernelOrigin "empty checked world producer closure")))
+    Element () labels <- checkOk (distinctLabels (kernelModule (sourceGraph (constructKernel spec)) []).fns) (ErrInternal path . Unadmitted)
+    Element linked _ <- checkOk (checkLinked PhPreDefunc UOp.ExtSym.noImports (kernelModule (sourceGraph (constructKernel spec)) [])) (ErrInternal path . Unadmitted . ErrAdmitVerify)
+    Right (Element (Translated {world} intent ProgramImage path
+      (MkVerifiedModule (kernelModule (sourceGraph (constructKernel spec)) []) linked)
+      (Interpreted (p :: ps) [] (Just site))
+      (KernelIssued owner localRoot site (sym prodEq) Builtin.Refl spec ord ck provenance Builtin.Refl labels Builtin.Refl))
+      ((Builtin.Refl, intentEq), (Builtin.Refl, Builtin.Refl)))
