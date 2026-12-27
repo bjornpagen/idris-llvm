@@ -1407,7 +1407,7 @@ immutableResultRejectsMutableSum (MkTypeEnv []) _ _ lk _ = absurd lk
 immutableResultRejectsMutableSum (MkTypeEnv (s :: rest)) sid sm lk bad =
   case inspectCtorsImmAsDeps sm.ctors Prelude.Nil of
     Left (_, vNone) => rewrite lk in rewrite vNone (visitSum ImmutableResult (MkTypeEnv (s :: rest)) rest) [sid] in Refl
-    Right (nd ** (_, vEq)) =>
+    Right (nd ** (_, vEq, _)) =>
       absurd (trans (sym bad) (trans (vEq (\_, _ => Just ()) ()) (runDepsTableComplete (\_ => True) nd (\_, _ => Refl))))
 
 -- HQ 16:37 UTC: Erased reverse-edge fixed-point, closure, maximality, and queue-drain laws
@@ -1643,7 +1643,7 @@ runDepsExt v1 v2 ext (d :: ds) acc =
                            inspectTy ImmutableResult v1 t acc = inspectTy ImmutableResult v2 t acc
 inspectTyImmVisitorExt v1 v2 ext t acc = case inspectTyImmAsDeps t Prelude.Nil of
   Left (_, vNone) => trans (vNone v1 acc) (sym (vNone v2 acc))
-  Right (nd ** (_, vEq)) =>
+  Right (nd ** (_, vEq, _)) =>
     trans (vEq v1 acc) (trans (runDepsExt v1 v2 ext nd acc) (sym (vEq v2 acc)))
 
 0 allNatTrue : (p : Nat -> Bool) -> (xs : List Nat) ->
@@ -2388,7 +2388,9 @@ public export
       missing : List (Nat, List (List Ty))
       missing = [(50, [[TSum 9999]]), (20, [[TSum 10, TSum 9999]]), (10, [[TSum 20]]), (5, [[TBool]])]
       run : List (Nat, List (List Ty)) -> SumTree Bool
-      run = admittedSumTree
+      run ss = finishImmutable (stSize (fromSorted (sortByKey ss)))
+                 (initImmState (fromSorted (sortByKey ss)) (sortByKey ss))
+                 (initImmutableBudget (fromSorted (sortByKey ss)) (sortByKey ss))
   in (immutableResultTyIn (run sparsePerm) (TSum 1000) = True,
       immutableResultTyIn (run sparsePerm) (TSum 50000) = True,
       immutableResultTyIn (run sparsePerm) (TSum 7) = False,
