@@ -2880,7 +2880,7 @@ closedNatVal _ = Nothing
 public export
 data CtorFieldLayout : (0 w : CheckedWorld) -> Name -> Type where
   LayoutLive : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 dconName : Name} ->
-               {0 ctag : Int} -> {0 car : Nat} -> {0 flag : Maybe (Bool, Nat)} ->
+               {0 ctag : Int} -> (car : Nat) -> {0 flag : Maybe (Bool, Nat)} ->
                (0 decl : Declaration w gd) ->
                (0 sameName : declarationName decl = dconName) ->
                (0 isDCon : gd.definition = DCon ctag car flag) ->
@@ -2890,7 +2890,7 @@ data CtorFieldLayout : (0 w : CheckedWorld) -> Name -> Type where
                (0 liveOk : length (filter not erasedPos) = length fieldTys) ->
                CtorFieldLayout w dconName
   LayoutImpossible : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 dconName : Name} ->
-                     {0 ctag : Int} -> {0 car : Nat} -> {0 flag : Maybe (Bool, Nat)} ->
+                     {0 ctag : Int} -> (car : Nat) -> {0 flag : Maybe (Bool, Nat)} ->
                      (0 decl : Declaration w gd) ->
                      (0 sameName : declarationName decl = dconName) ->
                      (0 isDCon : gd.definition = DCon ctag car flag) ->
@@ -2908,9 +2908,9 @@ public export
 buildLayoutCtors : (sid : Nat) -> (nextTag : Nat) -> {0 w : CheckedWorld} ->
                    (dcons : List Name) -> All (CtorFieldLayout w) dcons -> List CtorInfo
 buildLayoutCtors _ _ [] [] = []
-buildLayoutCtors sid nextTag (dc :: dcs) (LayoutLive {car} _ _ _ es fts _ _ :: rest) =
+buildLayoutCtors sid nextTag (dc :: dcs) (LayoutLive car _ _ _ es fts _ _ :: rest) =
   MkCtorInfo sid dc nextTag car es fts False :: buildLayoutCtors sid (S nextTag) dcs rest
-buildLayoutCtors sid nextTag (dc :: dcs) (LayoutImpossible {car} _ _ _ :: rest) =
+buildLayoutCtors sid nextTag (dc :: dcs) (LayoutImpossible car _ _ _ :: rest) =
   MkCtorInfo sid dc nextTag car [] [] True :: buildLayoutCtors sid (S nextTag) dcs rest
 
 ||| Single authenticated closed sum layout for a checked world, sum ID, type name,
@@ -2933,7 +2933,7 @@ sealSumLayout : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
                 (sid : Nat) -> (tyArgs : List ClosedTerm) ->
                 (specs : All (CtorFieldLayout w) dcons) ->
                 SumLayout w sid (declarationName decl) tyArgs (buildLayoutCtors sid 0 dcons specs)
-sealSumLayout _ _ _ _ _ _ _ _ = MkSumLayout
+sealSumLayout _ _ _ _ _ _ _ = MkSumLayout
 
 ||| Positional refinement of a projected constructor field list.
 ||| Preserves every runtime `(u, ty)` in exact slot order (rejects same-typed swaps/dupes).
