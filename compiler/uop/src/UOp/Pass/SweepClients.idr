@@ -688,34 +688,42 @@ promoNestedSumsOk =
     [([[clientI64], [clientI64, TSum 0]] ** [0] ** (Here, Refl, [Refl]))]
     [\_ => [[]]]
 
-0 promoNestedFnOk : FnPromoProof SweepClients.promoAllowed SweepClients.promoNestedFn SweepClients.promoNestedAfter
-promoNestedFnOk =
-  MkFnPromoProof
-    [u9Id, u10Id]
-    (promotedMapOf [u9Id, u10Id])
-    Refl Refl Refl Refl Refl
-    (Cons2 (PromoUnchanged Refl)
-      (Cons2 (PromoUnchanged Refl)
-        (Cons2 (PromoFreshToStatic 0 0 Refl Refl Refl Refl)
-          (Cons2 (PromoFreshToStatic 0 1 Refl Refl Refl Refl)
-            (Cons2 (PromoUnchanged Refl) Nil2)))))
-    (PromoOrderCons (\el => absurd el) promoInF (There (There Here)) Refl 0 0 Refl Refl
-      [DepImmortal promoC1 Here Refl Refl]
-      (PromoOrderCons (\case Here impossible) promoOutF (There (There (There Here))) Refl 0 1 Refl Refl
-        [DepImmortal promoC2 (There Here) Refl Refl, DepEarlier Here]
-        PromoOrderNil))
-    (promotedMapCovers [u9Id, u10Id])
+0 promoNestedOrderOk : ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoNestedFn [] [SweepClients.u9Id, SweepClients.u10Id]
+promoNestedOrderOk =
+  PromoOrderCons (\el => absurd el) promoInF (There (There Here)) Refl 0 0 Refl Refl
+    [DepImmortal promoC1 Here Refl Refl]
+    (PromoOrderCons (\case Here impossible) promoOutF (There (There (There Here))) Refl 0 1 Refl Refl
+      [DepImmortal promoC2 (There Here) Refl Refl, DepEarlier Here]
+      PromoOrderNil)
 
-0 promoNestedRevisionOk :
+0 promoNestedNodesRel :
+  All2 (NodePromoRel SweepClients.promoAllowed (promotedMapOf [SweepClients.u9Id, SweepClients.u10Id]))
+       SweepClients.promoNestedFn.nodes SweepClients.promoNestedAfter.nodes
+promoNestedNodesRel =
+  Cons2 (PromoUnchanged Refl)
+    (Cons2 (PromoUnchanged Refl)
+      (Cons2 (PromoFreshToStatic 0 0 Refl Refl Refl Refl)
+        (Cons2 (PromoFreshToStatic 0 1 Refl Refl Refl Refl)
+          (Cons2 (PromoUnchanged Refl) Nil2))))
+
+promoNestedViaCertifier :
   {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
   (0 lBefore : LinkedProof PhPostArrays imports SweepClients.promoNestedMod) ->
-  (0 lAfter : LinkedProof PhPostArrays imports SweepClients.promoNestedAfterMod) ->
-  Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod SweepClients.promoNestedAfterMod
-promoNestedRevisionOk src lBefore lAfter =
-  promoteStaticRevision {allowed = SweepClients.promoAllowed}
-    lBefore lAfter Refl Refl Refl Refl
-    promoNestedSumsOk
-    (Cons2 promoNestedFnOk Nil2)
+  (0 lAfter : (after : FnGraph) -> LinkedProof PhPostArrays imports (MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after])) ->
+  Either String (after : FnGraph ** Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod (MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after]))
+promoNestedViaCertifier src lBefore lAfter = do
+  Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoNestedFn [SweepClients.u9Id, SweepClients.u10Id]
+  Right (after ** promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore (lAfter after) Refl Refl Refl Refl promoNestedSumsOk (Cons2 prf Nil2))
+
+failing "MkFnPromoProof is private"
+  forgedMkFnPromoProof : let _ = MkFnPromoProof in ()
+
+-- Negative #0b: untouched node claimed in promotion order rejected (HQ 16:24 UTC)
+0 promoUntouchedInOrderRejected :
+  NodePromoRel SweepClients.promoAllowed (promotedMapOf [SweepClients.u9Id])
+    SweepClients.promoInF SweepClients.promoInF -> Void
+promoUntouchedInOrderRejected (PromoUnchanged notProm) = absurd notProm
+promoUntouchedInOrderRejected (PromoFreshToStatic _ _ Refl _ _ eq) = case eq of {}
 
 0 promoNestedEvalMatches :
   let (vF, hF) = UOp.Proofs.Pass.Sweep.nestedFreshOuter

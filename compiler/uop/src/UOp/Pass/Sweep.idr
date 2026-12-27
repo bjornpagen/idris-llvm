@@ -245,31 +245,41 @@ nmNode : Nat -> a -> NatMap a -> NatMap a -> NatMap a
 nmNode k v l r = NBin (S (max (nmHeight l) (nmHeight r))) k v l r
 
 public export
+nmBalLR : Nat -> a -> NatMap a -> NatMap a -> Nat -> a -> NatMap a -> NatMap a
+nmBalLR lk lv ll (NBin _ lrk lrv lrl lrr) k v r =
+  nmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
+nmBalLR lk lv ll NLeaf k v r =
+  nmNode k v (NBin (S (max (nmHeight ll) 0)) lk lv ll NLeaf) r
+
+public export
+nmBalLeft : Nat -> a -> NatMap a -> NatMap a -> NatMap a
+nmBalLeft k v NLeaf r = nmNode k v NLeaf r
+nmBalLeft k v (NBin _ lk lv ll lr) r =
+  if nmHeight ll >= nmHeight lr
+    then nmNode lk lv ll (nmNode k v lr r)
+    else nmBalLR lk lv ll lr k v r
+
+public export
+nmBalRL : Nat -> a -> NatMap a -> Nat -> a -> NatMap a -> NatMap a -> NatMap a
+nmBalRL k v l rk rv (NBin _ rlk rlv rll rlr) rr =
+  nmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
+nmBalRL k v l rk rv NLeaf rr =
+  nmNode k v l (NBin (S (max 0 (nmHeight rr))) rk rv NLeaf rr)
+
+public export
+nmBalRight : Nat -> a -> NatMap a -> NatMap a -> NatMap a
+nmBalRight k v l NLeaf = nmNode k v l NLeaf
+nmBalRight k v l (NBin _ rk rv rl rr) =
+  if nmHeight rr >= nmHeight rl
+    then nmNode rk rv (nmNode k v l rl) rr
+    else nmBalRL k v l rk rv rl rr
+
+public export
 nmBalance : Nat -> a -> NatMap a -> NatMap a -> NatMap a
 nmBalance k v l r =
-  let hl = nmHeight l
-      hr = nmHeight r
-  in if hl > S hr
-       then case l of
-              NBin _ lk lv ll lr =>
-                if nmHeight ll >= nmHeight lr
-                  then nmNode lk lv ll (nmNode k v lr r)
-                  else case lr of
-                         NBin _ lrk lrv lrl lrr =>
-                           nmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
-                         NLeaf => nmNode k v l r
-              NLeaf => nmNode k v l r
-     else if hr > S hl
-       then case r of
-              NBin _ rk rv rl rr =>
-                if nmHeight rr >= nmHeight rl
-                  then nmNode rk rv (nmNode k v l rl) rr
-                  else case rl of
-                         NBin _ rlk rlv rll rlr =>
-                           nmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
-                         NLeaf => nmNode k v l r
-              NLeaf => nmNode k v l r
-     else nmNode k v l r
+  if nmHeight l > S (nmHeight r) then nmBalLeft k v l r
+  else if nmHeight r > S (nmHeight l) then nmBalRight k v l r
+  else nmNode k v l r
 
 public export
 nmLookup : Nat -> NatMap a -> Maybe a
@@ -305,10 +315,6 @@ elemAppendLeft (There p) = There (elemAppendLeft p)
 0 elemAppendRight : (xs : List a) -> Elem x ys -> Elem x (xs ++ ys)
 elemAppendRight [] p = p
 elemAppendRight (_ :: xs) p = There (elemAppendRight xs p)
-
-0 elemMap : (f : a -> b) -> {0 x : a} -> {0 xs : List a} -> Elem x xs -> Elem (f x) (map f xs)
-elemMap _ Here = Here
-elemMap f (There p) = There (elemMap f p)
 
 0 compareEqRefl : (q, k : Nat) -> compare q k = EQ -> q = k
 compareEqRefl Z Z _ = Refl
@@ -347,6 +353,21 @@ allSplitAppend {xs = (_ :: _)} (px :: rest) =
 allMap _ [] = []
 allMap f (px :: pxs) = f px :: allMap f pxs
 
+0 allElemSelf : (xs : List a) -> All (\x => Elem x xs) xs
+allElemSelf [] = []
+allElemSelf (x :: xs) = Here :: shiftAll (allElemSelf xs)
+  where
+    0 shiftAll : All (\y => Elem y ys) zs -> All (\y => Elem y (x :: ys)) zs
+    shiftAll [] = []
+    shiftAll (p :: ps) = There p :: shiftAll ps
+
+checkAll0 : ((x : a) -> Maybe (Subset () (\_ => p x))) -> (xs : List a) -> Maybe (Subset () (\_ => All p xs))
+checkAll0 _ [] = Just (Element () [])
+checkAll0 f (x :: xs) = do
+  Element () px <- f x
+  Element () ps <- checkAll0 f xs
+  pure (Element () (px :: ps))
+
 0 allNmNode : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
               All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
               All p (nmToList (nmNode k v l r))
@@ -356,70 +377,50 @@ allNmNode _ _ _ _ pl pk pr = allAppend pl (pk :: pr)
              (k : Nat) -> (v : a) -> (r : NatMap a) ->
              All p (nmToList ll) -> p (lk, lv) -> All p (nmToList lr) ->
              p (k, v) -> All p (nmToList r) ->
-             All p (nmToList (case lr of
-               NBin _ lrk lrv lrl lrr => nmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
-               NLeaf => nmNode k v (NBin (S (max (nmHeight ll) (nmHeight lr))) lk lv ll lr) r))
+             All p (nmToList (nmBalLR lk lv ll lr k v r))
 allBalLR lk lv ll NLeaf k v r pll plk _ pk pr =
   allNmNode k v (NBin (S (max (nmHeight ll) 0)) lk lv ll NLeaf) r (allAppend pll [plk]) pk pr
 allBalLR lk lv ll (NBin _ lrk lrv lrl lrr) k v r pll plk plr pk pr =
-  let (plrl, plrk :: plrr) = allSplitAppend plr
+  let (plrl, plrk :: plrr) = allSplitAppend {xs = nmToList lrl} plr
   in allNmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
        (allNmNode lk lv ll lrl pll plk plrl) plrk
        (allNmNode k v lrr r plrr pk pr)
 
 0 allBalLeft : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
                All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
-               All p (nmToList (case l of
-                 NBin _ lk lv ll lr =>
-                   if nmHeight ll >= nmHeight lr
-                     then nmNode lk lv ll (nmNode k v lr r)
-                     else case lr of
-                            NBin _ lrk lrv lrl lrr =>
-                              nmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
-                            NLeaf => nmNode k v l r
-                 NLeaf => nmNode k v l r))
+               All p (nmToList (nmBalLeft k v l r))
 allBalLeft k v NLeaf r pl pk pr = allNmNode k v NLeaf r pl pk pr
 allBalLeft k v (NBin _ lk lv ll lr) r pl pk pr with (nmHeight ll >= nmHeight lr)
   _ | True =
-        let (pll, plk :: plr) = allSplitAppend pl
+        let (pll, plk :: plr) = allSplitAppend {xs = nmToList ll} pl
         in allNmNode lk lv ll (nmNode k v lr r) pll plk (allNmNode k v lr r plr pk pr)
   _ | False =
-        let (pll, plk :: plr) = allSplitAppend pl
+        let (pll, plk :: plr) = allSplitAppend {xs = nmToList ll} pl
         in allBalLR lk lv ll lr k v r pll plk plr pk pr
 
 0 allBalRL : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l : NatMap a) ->
              (rk : Nat) -> (rv : a) -> (rl, rr : NatMap a) ->
              All p (nmToList l) -> p (k, v) ->
              All p (nmToList rl) -> p (rk, rv) -> All p (nmToList rr) ->
-             All p (nmToList (case rl of
-               NBin _ rlk rlv rll rlr => nmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
-               NLeaf => nmNode k v l (NBin (S (max (nmHeight rl) (nmHeight rr))) rk rv rl rr)))
+             All p (nmToList (nmBalRL k v l rk rv rl rr))
 allBalRL k v l rk rv NLeaf rr pl pk _ prk prr =
   allNmNode k v l (NBin (S (max 0 (nmHeight rr))) rk rv NLeaf rr) pl pk (prk :: prr)
 allBalRL k v l rk rv (NBin _ rlk rlv rll rlr) rr pl pk prl prk prr =
-  let (prll, prlk :: prlr) = allSplitAppend prl
+  let (prll, prlk :: prlr) = allSplitAppend {xs = nmToList rll} prl
   in allNmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
        (allNmNode k v l rll pl pk prll) prlk
        (allNmNode rk rv rlr rr prlr prk prr)
 
 0 allBalRight : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
                 All p (nmToList l) -> p (k, v) -> All p (nmToList r) ->
-                All p (nmToList (case r of
-                  NBin _ rk rv rl rr =>
-                    if nmHeight rr >= nmHeight rl
-                      then nmNode rk rv (nmNode k v l rl) rr
-                      else case rl of
-                             NBin _ rlk rlv rll rlr =>
-                               nmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
-                             NLeaf => nmNode k v l r
-                  NLeaf => nmNode k v l r))
+                All p (nmToList (nmBalRight k v l r))
 allBalRight k v l NLeaf pl pk pr = allNmNode k v l NLeaf pl pk pr
 allBalRight k v l (NBin _ rk rv rl rr) pl pk pr with (nmHeight rr >= nmHeight rl)
   _ | True =
-        let (prl, prk :: prr) = allSplitAppend pr
+        let (prl, prk :: prr) = allSplitAppend {xs = nmToList rl} pr
         in allNmNode rk rv (nmNode k v l rl) rr (allNmNode k v l rl pl pk prl) prk prr
   _ | False =
-        let (prl, prk :: prr) = allSplitAppend pr
+        let (prl, prk :: prr) = allSplitAppend {xs = nmToList rl} pr
         in allBalRL k v l rk rv rl rr pl pk prl prk prr
 
 0 allNmBalance : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
@@ -435,11 +436,11 @@ allNmBalance k v l r pl pk pr with (nmHeight l > S (nmHeight r))
                 p (k, v) -> All p (nmToList m) -> All p (nmToList (nmInsert k v m))
 allNmInsert _ _ NLeaf pk _ = [pk]
 allNmInsert k v (NBin _ k' v' l r) pk pm with (compare k k')
-  _ | LT = let (pl, pk' :: pr) = allSplitAppend pm
+  _ | LT = let (pl, pk' :: pr) = allSplitAppend {xs = nmToList l} pm
            in allNmBalance k' v' (nmInsert k v l) r (allNmInsert k v l pk pl) pk' pr
-  _ | EQ = let (pl, _ :: pr) = allSplitAppend pm
+  _ | EQ = let (pl, _ :: pr) = allSplitAppend {xs = nmToList l} pm
            in allNmNode k v l r pl pk pr
-  _ | GT = let (pl, pk' :: pr) = allSplitAppend pm
+  _ | GT = let (pl, pk' :: pr) = allSplitAppend {xs = nmToList l} pm
            in allNmBalance k' v' l (nmInsert k v r) pl pk' (allNmInsert k v r pk pr)
 
 -- ---------------------------------------------------------------------------
@@ -932,7 +933,7 @@ cafWrapRgn oldRoot newRoot rn =
 
 0 cafWrapRgnArgs : (oldRoot, newRoot : RegionId) -> (rn : RegionNode) ->
                    (cafWrapRgn oldRoot newRoot rn).args = rn.args
-cafWrapRgnArgs oldRoot newRoot rn with (rn.rgnId == oldRoot)
+cafWrapRgnArgs oldRoot newRoot (MkRegionNode rid par knd args ds ss trm) with (rid == oldRoot)
   _ | True  = Refl
   _ | False = Refl
 
@@ -950,7 +951,7 @@ cafWrapGraph fg =
 0 cafWrapSameName : (fg : FnGraph) -> (cafWrapGraph fg).fnName = fg.fnName
 cafWrapSameName _ = Refl
 
-export
+public export
 0 cafWrapFate : (0 fg : FnGraph) -> (u : UOpId) -> DefIn fg u -> FateOut (cafWrapGraph fg)
 cafWrapFate fg u (InNode nd nIn eq) =
   singleton (Survives (MkDefSite u (InNode nd (elemAppendLeft nIn) eq)))
@@ -959,7 +960,7 @@ cafWrapFate fg u (InFormal r rIn a aIn eq) =
       0 aIn' = replace {p = Elem a} (sym (cafWrapRgnArgs fg.root (cafWrapNewRoot fg) r)) aIn
   in singleton (Survives (MkDefSite u (InFormal (cafWrapRgn fg.root (cafWrapNewRoot fg) r) rIn' a aIn' eq)))
 
-export
+public export
 0 cafWrapIntros : (0 fg : FnGraph) -> List (DefSite (cafWrapGraph fg), IntroReason)
 cafWrapIntros fg =
   [ (MkDefSite (cafWrapMId fg) (InNode (cafWrapMNd fg) (elemAppendRight fg.nodes Here) Refl), IntroRewrite)
@@ -995,7 +996,7 @@ tailToCallRgn byRgn rn = case nmLookup rn.rgnId.ordinal byRgn of
 
 0 tailToCallRgnArgs : (byRgn : NatMap TailCallEdit) -> (rn : RegionNode) ->
                       (tailToCallRgn byRgn rn).args = rn.args
-tailToCallRgnArgs byRgn rn with (nmLookup rn.rgnId.ordinal byRgn)
+tailToCallRgnArgs byRgn (MkRegionNode rid par knd args ds ss trm) with (nmLookup rid.ordinal byRgn)
   _ | Just _  = Refl
   _ | Nothing = Refl
 
@@ -1037,9 +1038,8 @@ tailToCallFate byTerm byRgn edits fg u (InFormal r rIn a aIn eq) =
                        List (DefSite fg, IntroReason)
 tailToCallIntrosGo _ _ [] _ _ _ _ = []
 tailToCallIntrosGo retTy base (e :: es) full sub fg eqN =
-  let nd = tailToCallAddedNode retTy e
-      0 el = replace {p = Elem nd} (sym eqN) (elemAppendRight base (sub nd Here))
-  in (MkDefSite e.callId (InNode nd el Refl), IntroRewrite)
+  let 0 el = replace {p = Elem (tailToCallAddedNode retTy e)} (sym eqN) (elemAppendRight base (sub (tailToCallAddedNode retTy e) Here))
+  in (MkDefSite e.callId (InNode (tailToCallAddedNode retTy e) el Refl), IntroRewrite)
      :: tailToCallIntrosGo retTy base es full (\m, p => sub m (There p)) fg eqN
 
 export
@@ -1083,7 +1083,7 @@ SumEntryPromoClosed allowed mod sid =
     , All (\dep => isAllowedSum allowed dep = True) deps ))
 
 public export
-0 NoUniqueArg : (0 allowed : NatMap ()) -> (0 fg : FnGraph) -> Type
+0 NoUniqueArg : (0 allowed : NatMap ()) -> FnGraph -> Type
 NoUniqueArg allowed fg =
   isUniqueIdentityFn fg = False ->
   All (\r => All (\a => a.argMode = Unique -> (sid : Nat) -> a.argTy = TSum sid -> isAllowedSum allowed sid = False) r.args) fg.regions
@@ -1104,7 +1104,7 @@ lookupClosedPromoSum closed sid ok with (nmLookup sid allowed) proof lk
 
 public export
 data NodePromoRel : (0 allowed : NatMap ()) -> (0 promoted : NatMap UOpId) ->
-                    (0 before, after : UOpNode) -> Type where
+                    UOpNode -> UOpNode -> Type where
   PromoUnchanged : (0 notPromoted : nmLookup nd.nodeId.ordinal promoted = Nothing) ->
                    NodePromoRel allowed promoted nd nd
   PromoFreshToStatic : (0 sid, cid : Nat) ->
@@ -1133,10 +1133,10 @@ export
 0 promoNodeSameTy : NodePromoRel allowed promoted nd nd' -> nd'.ty = nd.ty
 promoNodeSameTy (PromoUnchanged _) = Refl
 promoNodeSameTy {nd} (PromoFreshToStatic sid cid isFresh _ _ Refl) =
-  sym (replace {p = \i => pick nd.ty (intrinsicResult i) = nd.ty} isFresh (fixedTy nd))
+  replace {p = \i => pick nd.ty (intrinsicResult i) = nd.ty} isFresh (fixedTy nd)
 
 public export
-data PromoDepOk : (0 before : FnGraph) -> (0 earlier : List UOpId) -> (0 u : UOpId) -> Type where
+data PromoDepOk : (0 before : FnGraph) -> (0 earlier : List UOpId) -> UOpId -> Type where
   DepImmortal : (0 nd : UOpNode) -> (0 inB : Elem nd before.nodes) ->
                 (0 idEq : nd.nodeId = u) -> (0 imm : isImmortalVal nd = True) ->
                 PromoDepOk before earlier u
@@ -1156,33 +1156,21 @@ data ClosedPromoOrder : (0 allowed : NatMap ()) -> (0 before : FnGraph) ->
                    ClosedPromoOrder allowed before earlier (u :: rest)
 
 public export
-0 OrderCoversPromoted : (0 order : List UOpId) -> (0 promoted : NatMap UOpId) -> Type
-OrderCoversPromoted order promoted = All (\kv => Elem (Builtin.snd kv) order) (nmToList promoted)
-
-public export
 promotedMapOf : List UOpId -> NatMap UOpId
 promotedMapOf [] = NLeaf
 promotedMapOf (u :: us) = nmInsert u.ordinal u (promotedMapOf us)
 
-public export
-0 promotedMapCovers : (order : List UOpId) -> OrderCoversPromoted order (promotedMapOf order)
-promotedMapCovers [] = []
-promotedMapCovers (u :: us) =
-  allNmInsert u.ordinal u (promotedMapOf us) Here (allMap There (promotedMapCovers us))
-
-public export
-record FnPromoProof (0 allowed : NatMap ()) (0 before, after : FnGraph) where
+export
+record FnPromoProof (0 allowed : NatMap ()) (before, after : FnGraph) where
   constructor MkFnPromoProof
-  0 order      : List UOpId
-  0 promoted   : NatMap UOpId
-  0 sameId     : after.fnId = before.fnId
-  0 sameName   : after.fnName = before.fnName
-  0 sameRet    : after.retTy = before.retTy
-  0 sameRoot   : after.root = before.root
-  0 sameRgns   : after.regions = before.regions
-  0 nodesRel   : All2 (NodePromoRel allowed promoted) before.nodes after.nodes
-  0 orderOk    : ClosedPromoOrder allowed before [] order
-  0 coverOrder : OrderCoversPromoted order promoted
+  0 order    : List UOpId
+  0 sameId   : after.fnId = before.fnId
+  0 sameName : after.fnName = before.fnName
+  0 sameRet  : after.retTy = before.retTy
+  0 sameRoot : after.root = before.root
+  0 sameRgns : after.regions = before.regions
+  0 nodesRel : All2 (NodePromoRel allowed (promotedMapOf order)) before.nodes after.nodes
+  0 orderOk  : ClosedPromoOrder allowed before [] order
 
 0 allNodesUnchanged : {0 allowed : NatMap ()} -> (ns : List UOpNode) ->
                       All2 (NodePromoRel allowed NLeaf) ns ns
@@ -1192,7 +1180,7 @@ allNodesUnchanged (nd :: rest) = Cons2 (PromoUnchanged Refl) (allNodesUnchanged 
 export
 0 fnPromoRefl : {0 allowed : NatMap ()} -> (0 fg : FnGraph) -> FnPromoProof allowed fg fg
 fnPromoRefl fg =
-  MkFnPromoProof [] NLeaf Refl Refl Refl Refl Refl (allNodesUnchanged fg.nodes) PromoOrderNil []
+  MkFnPromoProof [] Refl Refl Refl Refl Refl (allNodesUnchanged fg.nodes) PromoOrderNil
 
 export
 0 fnPromoSameSig : {0 allowed : NatMap ()} -> {0 before, after : FnGraph} ->
@@ -1233,12 +1221,15 @@ idInListOther j k xs neq with (decEq j k)
   _ | No _   = Refl
 
 private
+bit0 : Bits32 -> Bool
+bit0 b = (b .&. 1) /= 0
+
+private
 idGetAt : (d : Nat) -> Bits32 -> UOpId -> IdTrie d -> Bool
 idGetAt _ _ _ ITEmpty = False
 idGetAt Z _ u (ITLeaf xs) = idInList u xs
-idGetAt (S d) b u (ITNode l r) with ((b .&. 1) /= 0)
-  _ | True  = idGetAt d (shiftR b 1) u r
-  _ | False = idGetAt d (shiftR b 1) u l
+idGetAt (S d) b u (ITNode l r) =
+  if bit0 b then idGetAt d (shiftR b 1) u r else idGetAt d (shiftR b 1) u l
 
 private
 idGet : UOpId -> IdTrie 12 -> Bool
@@ -1247,13 +1238,15 @@ idGet u t = idGetAt 12 (cast u.ordinal) u t
 private
 idPutAt : (d : Nat) -> Bits32 -> UOpId -> IdTrie d -> IdTrie d
 idPutAt Z _ u ITEmpty = ITLeaf [u]
-idPutAt (S d) b u ITEmpty with ((b .&. 1) /= 0)
-  _ | True  = ITNode ITEmpty (idPutAt d (shiftR b 1) u ITEmpty)
-  _ | False = ITNode (idPutAt d (shiftR b 1) u ITEmpty) ITEmpty
+idPutAt (S d) b u ITEmpty =
+  if bit0 b
+    then ITNode ITEmpty (idPutAt d (shiftR b 1) u ITEmpty)
+    else ITNode (idPutAt d (shiftR b 1) u ITEmpty) ITEmpty
 idPutAt Z _ u (ITLeaf xs) = ITLeaf (u :: xs)
-idPutAt (S d) b u (ITNode l r) with ((b .&. 1) /= 0)
-  _ | True  = ITNode l (idPutAt d (shiftR b 1) u r)
-  _ | False = ITNode (idPutAt d (shiftR b 1) u l) r
+idPutAt (S d) b u (ITNode l r) =
+  if bit0 b
+    then ITNode l (idPutAt d (shiftR b 1) u r)
+    else ITNode (idPutAt d (shiftR b 1) u l) r
 
 private
 idPut : UOpId -> IdTrie 12 -> IdTrie 12
@@ -1264,10 +1257,10 @@ private
                 idGetAt d b u (idPutAt d b u t) = True
 idGetAtSelf Z _ u ITEmpty = idInListSelf u []
 idGetAtSelf Z _ u (ITLeaf xs) = idInListSelf u xs
-idGetAtSelf (S d) b u ITEmpty with ((b .&. 1) /= 0)
+idGetAtSelf (S d) b u ITEmpty with (bit0 b)
   _ | True  = idGetAtSelf d (shiftR b 1) u ITEmpty
   _ | False = idGetAtSelf d (shiftR b 1) u ITEmpty
-idGetAtSelf (S d) b u (ITNode l r) with ((b .&. 1) /= 0)
+idGetAtSelf (S d) b u (ITNode l r) with (bit0 b)
   _ | True  = idGetAtSelf d (shiftR b 1) u r
   _ | False = idGetAtSelf d (shiftR b 1) u l
 
@@ -1276,12 +1269,12 @@ private
                  Not (j = k) -> idGetAt d bj j (idPutAt d bk k t) = idGetAt d bj j t
 idGetAtOther Z _ _ j k ITEmpty neq = idInListOther j k [] neq
 idGetAtOther Z _ _ j k (ITLeaf xs) neq = idInListOther j k xs neq
-idGetAtOther (S d) bj bk j k ITEmpty neq with ((bk .&. 1) /= 0) | ((bj .&. 1) /= 0)
+idGetAtOther (S d) bj bk j k ITEmpty neq with (bit0 bk) | (bit0 bj)
   _ | True  | True  = idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k ITEmpty neq
   _ | True  | False = Refl
   _ | False | True  = Refl
   _ | False | False = idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k ITEmpty neq
-idGetAtOther (S d) bj bk j k (ITNode l r) neq with ((bk .&. 1) /= 0) | ((bj .&. 1) /= 0)
+idGetAtOther (S d) bj bk j k (ITNode l r) neq with (bit0 bk) | (bit0 bj)
   _ | True  | True  = idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k r neq
   _ | True  | False = Refl
   _ | False | True  = Refl
@@ -1369,10 +1362,10 @@ checkClosedPromoSums mod allowed = do
   Element () noU <- checkAll0 (checkNoUniqueArg allowed) mod.fns
   pure (Element () (MkClosedPromoSums sumsOk noU))
 
-ImmEntry : (0 fg : FnGraph) -> Type
+ImmEntry : FnGraph -> Type
 ImmEntry fg = Subset UOpNode (\nd => (Elem nd fg.nodes, isImmortalVal nd = True))
 
-PromoEntry : (0 allowed : NatMap ()) -> (0 fg : FnGraph) -> Type
+PromoEntry : NatMap () -> FnGraph -> Type
 PromoEntry allowed fg =
   Subset UOpNode (\nd => (Elem nd fg.nodes, (sid : Nat ** cid : Nat ** (nd.instr = InstCon sid cid FreshCell, isAllowedSum allowed sid = True))))
 
@@ -1380,37 +1373,37 @@ rewriteOnePromoNode :
   (allowed : NatMap ()) -> (promoted : NatMap UOpId) -> (0 fg : FnGraph) ->
   (nd : UOpNode) -> (0 el : Elem nd fg.nodes) ->
   (prMap : NatMap (PromoEntry allowed fg)) ->
-  Either String (nd' : UOpNode ** (NodePromoRel allowed promoted nd nd', NatMap (PromoEntry allowed fg)))
+  Either String (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
 rewriteOnePromoNode allowed promoted fg nd el prMap with (nmLookup nd.nodeId.ordinal promoted) proof lk
-  _ | Nothing = Right (nd ** (PromoUnchanged lk, prMap))
+  _ | Nothing = Right (nd ** (prMap, Element () (PromoUnchanged lk)))
   _ | Just u' = case decEq u' nd.nodeId of
       No _ => Left ("promoted node id collision at " ++ show nd.nodeId)
-      Yes uEq => checkFresh nd.instr Refl
+      Yes uEq => checkFresh (replace {p = \x => nmLookup nd.nodeId.ordinal promoted = Just x} uEq lk) nd.instr Refl
   where
-    checkFresh : (ins : Instruction) -> (0 insEq : nd.instr = ins) ->
-                 Either String (nd' : UOpNode ** (NodePromoRel allowed promoted nd nd', NatMap (PromoEntry allowed fg)))
-    checkFresh (InstCon sid cid FreshCell) insEq = case decideBool (isAllowedSum allowed sid) of
+    checkFresh : (0 lkSelf : nmLookup nd.nodeId.ordinal promoted = Just nd.nodeId) ->
+                 (ins : Instruction) -> (0 insEq : nd.instr = ins) ->
+                 Either String (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
+    checkFresh lkSelf (InstCon sid cid FreshCell) insEq = case decideBool (isAllowedSum allowed sid) of
       IsFalse _ => Left ("promoted sum not eligible: " ++ show sid)
       IsTrue sumOk =>
         let nd' = (mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid cid StaticCell)).node
-            0 lkSelf = replace {p = \x => nmLookup nd.nodeId.ordinal promoted = Just x} uEq lk
             prMap' = nmInsert nd.nodeId.ordinal (Element nd (el, (sid ** cid ** (insEq, sumOk)))) prMap
-        in Right (nd' ** (PromoFreshToStatic sid cid insEq sumOk lkSelf Refl, prMap'))
-    checkFresh _ _ = Left ("promoted node is not FreshCell InstCon: " ++ show nd.nodeId)
+        in Right (nd' ** (prMap', Element () (PromoFreshToStatic sid cid insEq sumOk lkSelf Refl)))
+    checkFresh _ _ _ = Left ("promoted node is not FreshCell InstCon: " ++ show nd.nodeId)
 
 rewriteAndIndexPromo :
   (allowed : NatMap ()) -> (promoted : NatMap UOpId) -> (0 fg : FnGraph) ->
   (xs : List UOpNode) -> (0 sub : All (\nd => Elem nd fg.nodes) xs) ->
   NatMap (ImmEntry fg) -> NatMap (PromoEntry allowed fg) ->
-  Either String (ns : List UOpNode ** (All2 (NodePromoRel allowed promoted) xs ns, NatMap (ImmEntry fg), NatMap (PromoEntry allowed fg)))
-rewriteAndIndexPromo _ _ _ [] [] immMap prMap = Right ([] ** (Nil2, immMap, prMap))
+  Either String (ns : List UOpNode ** (NatMap (ImmEntry fg), NatMap (PromoEntry allowed fg), Subset () (\_ => All2 (NodePromoRel allowed promoted) xs ns)))
+rewriteAndIndexPromo _ _ _ [] [] immMap prMap = Right ([] ** (immMap, prMap, Element () Nil2))
 rewriteAndIndexPromo allowed promoted fg (nd :: rest) (el :: subRest) immMap prMap = do
   let immMap' = case decideBool (isImmortalVal nd) of
                   IsTrue imm => nmInsert nd.nodeId.ordinal (Element nd (el, imm)) immMap
                   IsFalse _  => immMap
-  (nd' ** (relH, prMap')) <- rewriteOnePromoNode allowed promoted fg nd el prMap
-  (ns ** (relT, iM, pM)) <- rewriteAndIndexPromo allowed promoted fg rest subRest immMap' prMap'
-  Right (nd' :: ns ** (Cons2 relH relT, iM, pM))
+  (nd' ** (prMap', Element () relH)) <- rewriteOnePromoNode allowed promoted fg nd el prMap
+  (ns ** (iM, pM, Element () relT)) <- rewriteAndIndexPromo allowed promoted fg rest subRest immMap' prMap'
+  Right (nd' :: ns ** (iM, pM, Element () (Cons2 relH relT)))
 
 checkPromoDep : (0 fg : FnGraph) -> (0 earlier : List UOpId) ->
                 (earlierSet : IdKeySet earlier) ->
@@ -1419,8 +1412,8 @@ checkPromoDep : (0 fg : FnGraph) -> (0 earlier : List UOpId) ->
 checkPromoDep fg earlier earlierSet immMap dep with (idGet dep earlierSet.trie) proof eEq
   _ | True  = Right (Element () (DepEarlier (idSetElem dep earlierSet eEq)))
   _ | False = case nmLookup dep.ordinal immMap of
-      Just (Element dNd (dEl, dImm)) => case decEq dNd.nodeId dep of
-        Yes idEq => Right (Element () (DepImmortal dNd dEl idEq dImm))
+      Just (Element dNd dPrf) => case decEq dNd.nodeId dep of
+        Yes idEq => Right (Element () (DepImmortal dNd (Builtin.fst dPrf) idEq (Builtin.snd dPrf)))
         No _ => Left ("immortal map collision for " ++ show dep)
       Nothing => Left ("promoted node dependency not immortal or earlier: " ++ show dep)
 
@@ -1434,6 +1427,17 @@ checkPromoDeps fg earlier earlierSet immMap (d :: ds) = do
   Element () tl <- checkPromoDeps fg earlier earlierSet immMap ds
   Right (Element () (hd :: tl))
 
+0 mkPromoCons : {0 allowed : NatMap ()} -> {0 fg : FnGraph} -> {0 earlier, rest : List UOpId} ->
+                {0 u : UOpId} -> (0 notSeen : Not (Elem u earlier)) ->
+                (0 nd : UOpNode) ->
+                (0 prf : (Elem nd fg.nodes, (sid : Nat ** cid : Nat ** (nd.instr = InstCon sid cid FreshCell, isAllowedSum allowed sid = True)))) ->
+                (0 idEq : nd.nodeId = u) ->
+                (0 dOk : All (PromoDepOk fg earlier) nd.src) ->
+                (0 restOk : ClosedPromoOrder allowed fg (u :: earlier) rest) ->
+                ClosedPromoOrder allowed fg earlier (u :: rest)
+mkPromoCons notSeen nd (el, (sid ** cid ** (isFresh, sumOk))) idEq dOk restOk =
+  PromoOrderCons notSeen nd el idEq sid cid isFresh sumOk dOk restOk
+
 verifyPromoOrder : (allowed : NatMap ()) -> (0 fg : FnGraph) ->
                    (immMap : NatMap (ImmEntry fg)) -> (prMap : NatMap (PromoEntry allowed fg)) ->
                    (0 earlier : List UOpId) -> (earlierSet : IdKeySet earlier) ->
@@ -1444,24 +1448,23 @@ verifyPromoOrder allowed fg immMap prMap earlier earlierSet (u :: rest) with (id
   _ | True  = Left ("duplicate id in promotion order: " ++ show u)
   _ | False = case nmLookup u.ordinal prMap of
       Nothing => Left ("promoted id missing from function graph: " ++ show u)
-      Just (Element nd (el, (sid ** cid ** (isFresh, sumOk)))) => case decEq nd.nodeId u of
+      Just (Element nd prf) => case decEq nd.nodeId u of
         No _ => Left ("promoted map id mismatch at " ++ show u)
         Yes idEq => do
           Element () dOk <- checkPromoDeps fg earlier earlierSet immMap nd.src
           let earlierSet' = insertIdKeySet u earlierSet
           Element () restOk <- verifyPromoOrder allowed fg immMap prMap (u :: earlier) earlierSet' rest
-          Right (Element () (PromoOrderCons (idSetNotElem u earlierSet seenEq) nd el idEq sid cid isFresh sumOk dOk restOk))
+          Right (Element () (mkPromoCons (idSetNotElem u earlierSet seenEq) nd prf idEq dOk restOk))
 
 export
 promoteFnFromOrder : (allowed : NatMap ()) -> (fg : FnGraph) -> (order : List UOpId) ->
                      Either String (Subset FnGraph (\after => FnPromoProof allowed fg after))
 promoteFnFromOrder _ fg [] = Right (Element fg (fnPromoRefl fg))
 promoteFnFromOrder allowed fg order = do
-  let promoted = promotedMapOf order
-  (ns ** (rel, immMap, prMap)) <- rewriteAndIndexPromo allowed promoted fg fg.nodes (allElemSelf fg.nodes) NLeaf NLeaf
+  (ns ** (immMap, prMap, Element () rel)) <- rewriteAndIndexPromo allowed (promotedMapOf order) fg fg.nodes (allElemSelf fg.nodes) NLeaf NLeaf
   Element () orderOk <- verifyPromoOrder allowed fg immMap prMap [] emptyIdKeySet order
   let after = MkFnGraph fg.fnId fg.fnName fg.retTy fg.root ns fg.regions
-  Right (Element after (MkFnPromoProof order promoted Refl Refl Refl Refl Refl rel orderOk (promotedMapCovers order)))
+  Right (Element after (MkFnPromoProof order Refl Refl Refl Refl Refl rel orderOk))
 
 0 revAll2 : {0 r : a -> b -> Type} -> {0 xs, ys : List a} -> {0 zs, ws : List b} ->
             All2 r xs zs -> All2 r ys ws -> All2 r (reverseOnto ys xs) (reverseOnto ws zs)
@@ -1722,14 +1725,6 @@ indexElemMap (x :: xs) keyOf =
     mapNM _ NLeaf = NLeaf
     mapNM f (NBin h k v l r) = NBin h k (f v) (mapNM f l) (mapNM f r)
 
-0 allElemSelf : (xs : List a) -> All (\x => Elem x xs) xs
-allElemSelf [] = []
-allElemSelf (x :: xs) = Here :: shiftAll (allElemSelf xs)
-  where
-    0 shiftAll : All (\y => Elem y ys) zs -> All (\y => Elem y (x :: ys)) zs
-    shiftAll [] = []
-    shiftAll (p :: ps) = There p :: shiftAll ps
-
 lookupElemInMap : DecEq a => (xs : List a) -> (a -> Nat) -> NatMap (Subset a (\y => Elem y xs)) -> (x : a) -> Maybe (Subset () (\_ => Elem x xs))
 lookupElemInMap _ keyOf tbl x = case nmLookup (keyOf x) tbl of
   Nothing => Nothing
@@ -1760,13 +1755,6 @@ indexAfterDefs : (after : FnGraph) -> NatMap (Subset UOpId (\u => DefIn after u)
 indexAfterDefs after =
   indexRgnsDefMap after after.regions (allElemSelf after.regions)
     (indexNodesDefMap after after.nodes (allElemSelf after.nodes) NLeaf)
-
-checkAll0 : ((x : a) -> Maybe (Subset () (\_ => p x))) -> (xs : List a) -> Maybe (Subset () (\_ => All p xs))
-checkAll0 _ [] = Just (Element () [])
-checkAll0 f (x :: xs) = do
-  Element () px <- f x
-  Element () ps <- checkAll0 f xs
-  pure (Element () (px :: ps))
 
 checkNone : (m : Maybe a) -> Maybe (Subset () (\_ => m = Nothing))
 checkNone Nothing = Just (Element () Refl)
@@ -2164,8 +2152,15 @@ checkTailLookup : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit)
 checkTailLookup tbl k e with (nmLookup k tbl) proof eq
   _ | Nothing = Nothing
   _ | Just e' = case eqTailCallEdit e' e of
-    Yes Refl => Just (Element () eq)
-    No _     => Nothing
+    Yes eEq => Just (Element () (trans eq (cong Just eEq)))
+    No _    => Nothing
+
+0 liftTailNode : {0 e : TailCallEdit} -> {0 tn : UOpNode} -> {0 rest : List UOpNode} ->
+                 Exists (\m => (Elem m rest, m.nodeId = e.termId, m.home = e.rgnId,
+                                m.instr = InstTailCall e.callee, m.src = e.args)) ->
+                 Exists (\m => (Elem m (tn :: rest), m.nodeId = e.termId, m.home = e.rgnId,
+                                m.instr = InstTailCall e.callee, m.src = e.args))
+liftTailNode (Evidence m (el, p)) = Evidence m (There el, p)
 
 checkTailNode : (e : TailCallEdit) -> (ns : List UOpNode) ->
                 Maybe (Subset () (\_ => Exists (\tn => (Elem tn ns, tn.nodeId = e.termId, tn.home = e.rgnId,
@@ -2176,9 +2171,9 @@ checkTailNode e (tn :: rest) =
     (Yes idEq, Yes hEq, Yes sEq) => case tn.instr of
       InstTailCall fn => case decEq fn e.callee of
         Yes fnEq => Just (Element () (Evidence tn (Here, idEq, hEq, cong InstTailCall fnEq, sEq)))
-        No _     => map (\(Element () (Evidence m (el, p))) => Element () (Evidence m (There el, p))) (checkTailNode e rest)
-      _ => map (\(Element () (Evidence m (el, p))) => Element () (Evidence m (There el, p))) (checkTailNode e rest)
-    _ => map (\(Element () (Evidence m (el, p))) => Element () (Evidence m (There el, p))) (checkTailNode e rest)
+        No _     => map (\(Element () ex) => Element () (liftTailNode ex)) (checkTailNode e rest)
+      _ => map (\(Element () ex) => Element () (liftTailNode ex)) (checkTailNode e rest)
+    _ => map (\(Element () ex) => Element () (liftTailNode ex)) (checkTailNode e rest)
 
 checkValidTailEdits : (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) -> (before : FnGraph) ->
                       Maybe (Subset () (\_ => ValidTailCallEdits byTerm byRgn edits before))
@@ -2221,19 +2216,18 @@ wrapPureCaf {plain} fg = case decideBool (anyList ((== OpTailCall) . (.op)) fg.n
     in case edits of
       [] => keep
       (e :: es) =>
-        let allEdits = e :: es
-            byTerm = foldl (\m, ed => nmInsert ed.termId.ordinal ed m) NLeaf allEdits
-            byRgn = foldl (\m, ed => nmInsert ed.rgnId.ordinal ed m) NLeaf allEdits
-            fg1 = tailToCallGraph byTerm byRgn allEdits fg
-        in case checkValidTailEdits byTerm byRgn allEdits fg of
+        let byTerm = foldl (\m, ed => nmInsert ed.termId.ordinal ed m) NLeaf (e :: es)
+            byRgn = foldl (\m, ed => nmInsert ed.rgnId.ordinal ed m) NLeaf (e :: es)
+            fg1 = tailToCallGraph byTerm byRgn (e :: es) fg
+        in case checkValidTailEdits byTerm byRgn (e :: es) fg of
           Nothing => keep
           Just (Element () valid) => case sameSignatureDec fg1 fg of
             No _ => keep
             Yes sig1 => case decideBool (anyList ((== OpTailCall) . (.op)) fg1.nodes) of
               IsTrue _ => keep
               IsFalse noTails1 =>
-                let 0 r1 = TailToCallStep {plain} {before = fg} {byTerm} {byRgn} {edits = allEdits}
-                             sig1 IsNonEmpty valid (allTailLaws fg.retTy allEdits)
+                let 0 r1 = TailToCallStep {plain} {before = fg} {byTerm} {byRgn} {edits = e :: es}
+                             sig1 IsNonEmpty valid (allTailLaws fg.retTy (e :: es))
                 in chainEdit fg1 {eqG = Refl} r1 (wrapNoTails fg1 noTails1)
 
 -- Concrete positive & negative CAF-wrap controls
@@ -2251,11 +2245,11 @@ cafDemoBefore =
 
 0 cafDemoEndpoints :
   ( map Sweep.siteEndpoint (cafWrapFate Sweep.cafDemoBefore (Builtin.snd (Builtin.snd Sweep.cafDemoIds)) (InNode Sweep.cafDemoNd Here Refl)) =
-      singleton (KeptNode (Builtin.snd (Builtin.snd Sweep.cafDemoIds)))
-  , map (mapFst (map Sweep.siteEndpoint . singleton . Survives)) (cafWrapIntros Sweep.cafDemoBefore) =
-      [ (singleton (KeptNode (cafWrapMId Sweep.cafDemoBefore)), IntroRewrite)
-      , (singleton (KeptNode (cafWrapFId Sweep.cafDemoBefore)), IntroRewrite)
-      , (singleton (KeptNode (cafWrapRId Sweep.cafDemoBefore)), IntroRewrite) ] )
+      Data.List1.singleton (KeptNode (Builtin.snd (Builtin.snd Sweep.cafDemoIds)))
+  , map (mapFst (map Sweep.siteEndpoint . Data.List1.singleton . Survives)) (cafWrapIntros Sweep.cafDemoBefore) =
+      [ (Data.List1.singleton (KeptNode (cafWrapMId Sweep.cafDemoBefore)), IntroRewrite)
+      , (Data.List1.singleton (KeptNode (cafWrapFId Sweep.cafDemoBefore)), IntroRewrite)
+      , (Data.List1.singleton (KeptNode (cafWrapRId Sweep.cafDemoBefore)), IntroRewrite) ] )
 cafDemoEndpoints = (Refl, Refl)
 
 failing "Mismatch between"
