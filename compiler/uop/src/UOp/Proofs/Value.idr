@@ -1663,12 +1663,6 @@ allNatFalse p (x :: xs) d el pd with (p x) proof px
   _ | True  = case decNat d x of
     Yes eq => absurd (trans (sym pd) (rewrite eq in px))
     No neq => allNatFalse p xs d (notHeadEl d x xs neq el) pd
-  where
-    notHeadEl : (a, b : Nat) -> (rest : List Nat) -> (a = b -> Void) ->
-                elem a (b :: rest) = True -> elem a rest = True
-    notHeadEl a b rest neq h with (a == b) proof eq
-      _ | True  = absurd (neq (equalNatSound a b eq))
-      _ | False = h
 
 0 allNatFalseWitness : (p : Nat -> Bool) -> (xs : List Nat) ->
                        all p xs = False ->
@@ -1696,31 +1690,27 @@ isJustMap _ (Just _) = Refl
 lookupSumRowsIsJust q ss =
   rewrite lookupSumRowsEq q ss in isJustMap (\cs => MkSumMeta q cs False) (lookupRow q ss)
 
+0 mapJustInv : {0 f : a -> b} -> (m : Maybe a) -> {0 y : b} ->
+               map f m = Just y -> (x : a ** (m = Just x, f x = y))
+mapJustInv Nothing  h = absurd h
+mapJustInv (Just x) h = (x ** (Refl, justEqInj h))
+
+0 mapNothingInv : {0 f : a -> b} -> (m : Maybe a) -> map f m = Nothing -> m = Nothing
+mapNothingInv Nothing  _ = Refl
+mapNothingInv (Just _) h = absurd h
+
 0 lookupSumRowsJustInv : (q : Nat) -> (ss : List (Nat, List (List Ty))) -> (cs : List (List Ty)) ->
                          lookupSum q (rowsTypeEnv ss).sums = Just (MkSumMeta q cs False) ->
                          lookupRow q ss = Just cs
 lookupSumRowsJustInv q ss cs h =
-  let eq = trans (sym (lookupSumRowsEq q ss)) h
-  in go (lookupRow q ss) eq
-  where
-    go : (m : Maybe (List (List Ty))) ->
-         map (\cs' => MkSumMeta q cs' False) m = Just (MkSumMeta q cs False) ->
-         m = Just cs
-    go Nothing h' = absurd h'
-    go (Just cs') h' = case h' of Refl => Refl
+  let (cs' ** (lk, eqM)) = mapJustInv (lookupRow q ss) (trans (sym (lookupSumRowsEq q ss)) h)
+  in case eqM of Refl => lk
 
 0 lookupSumRowsNothingInv : (q : Nat) -> (ss : List (Nat, List (List Ty))) ->
                             lookupSum q (rowsTypeEnv ss).sums = Nothing ->
                             lookupRow q ss = Nothing
 lookupSumRowsNothingInv q ss h =
-  let eq = trans (sym (lookupSumRowsEq q ss)) h
-  in go (lookupRow q ss) eq
-  where
-    go : (m : Maybe (List (List Ty))) ->
-         map (\cs' => MkSumMeta q cs' False) m = Nothing ->
-         m = Nothing
-    go Nothing _ = Refl
-    go (Just _) h' = absurd h'
+  mapNothingInv (lookupRow q ss) (trans (sym (lookupSumRowsEq q ss)) h)
 
 0 sortedCompleteFromAsc : (ss : List (Nat, List (List Ty))) ->
                           checkStrictAsc (sortByKey ss) = Right () ->
@@ -1898,80 +1888,58 @@ finishEnqueueStep pNowFalse mono1 qSub1 newBad1 ih =
 enqueueBadSpec _ gd q [] dom bSnd qBad _ _ =
   MkEnqueueBadRes dom (\_, h => h) subRefl bSnd qBad (\_, h, e => (h, e)) (\_, el => absurd el)
 enqueueBadSpec ss gd q (p :: ps) dom bSnd qBad psDecl psSnd with (stMarkFalse p gd) proof hp
-  _ | (True, gd1) = stepTrue (cong fst hp) (cong snd hp)
-    where
-      0 stepTrue : fst (stMarkFalse p gd) = True -> snd (stMarkFalse p gd) = gd1 ->
-                   EnqueueBadRes ss gd q (p :: ps) (fst (enqueueBad gd1 (p :: q) ps)) (snd (enqueueBad gd1 (p :: q) ps))
-      stepTrue fstEq gd1Eq =
-        finishEnqueueStep pNowFalse mono1 (subCons p) newBad1
-          (enqueueBadSpec ss gd1 (p :: q) ps dom1 bSnd1 qBad1
-             (\r, er => psDecl r (elemConsTail r p ps er))
-             (\r, er => psSnd r (elemConsTail r p ps er)))
-        where
-          0 pWasTrue : stLookup p gd = Just True
-          pWasTrue = eqTrueFromBoolEq (stLookup p gd) (trans (sym (stMarkFalseTrueIff p gd)) fstEq)
-          0 pNowFalse : stLookup p gd1 = Just False
-          pNowFalse = replace {p = \t => stLookup p t = Just False} gd1Eq
+  _ | (True, gd1) =
+    let 0 gd1Eq = cong snd hp
+        0 pWasTrue = eqTrueFromBoolEq (stLookup p gd) (trans (sym (stMarkFalseTrueIff p gd)) (cong fst hp))
+        0 pNowFalse = replace {p = \t => stLookup p t = Just False} gd1Eq
                         (rewrite stLookupMarkFalseSame p gd in rewrite pWasTrue in Refl)
-          0 dom1 : GoodDomEq ss gd1
-          dom1 = replace {p = \t => GoodDomEq ss t} gd1Eq (markFalseDomEq ss p gd dom)
-          0 mono1 : (x : Nat) -> stLookup x gd = Just False -> stLookup x gd1 = Just False
-          mono1 x hx = case decNat x p of
-            Yes eq => rewrite eq in pNowFalse
-            No neq => replace {p = \t => stLookup x t = Just False} gd1Eq
-                        (rewrite stLookupMarkFalseOther x p neq gd in hx)
-          0 bSnd1 : (x : Nat) -> stLookup x gd1 = Just False -> ForcedBad ss x
-          bSnd1 x hx = case decNat x p of
-            Yes eq => rewrite eq in psSnd p (elemConsHead p ps)
-            No neq => bSnd x (rewrite sym (stLookupMarkFalseOther x p neq gd) in rewrite gd1Eq in hx)
-          0 qBad1 : (x : Nat) -> elem x (p :: q) = True -> stLookup x gd1 = Just False
-          qBad1 x el = case decNat x p of
-            Yes eq => rewrite eq in pNowFalse
-            No neq => mono1 x (qBad x (notHeadEl x p q neq el))
-          0 newBad1 : (x : Nat) -> stLookup x gd1 = Just False -> elem x (p :: q) = False ->
-                      (stLookup x gd = Just False, elem x q = False)
-          newBad1 x hx1 notPQ = case decNat x p of
-            Yes eq => absurd (trans (sym notPQ) (rewrite eq in elemConsHead p q))
-            No neq =>
-              (rewrite sym (stLookupMarkFalseOther x p neq gd) in rewrite gd1Eq in hx1,
-               notHeadFalse x p q neq notPQ)
-  _ | (False, gd1) = stepFalse (cong fst hp) (cong snd hp)
-    where
-      0 stepFalse : fst (stMarkFalse p gd) = False -> snd (stMarkFalse p gd) = gd1 ->
-                    EnqueueBadRes ss gd q (p :: ps) (fst (enqueueBad gd1 q ps)) (snd (enqueueBad gd1 q ps))
-      stepFalse fstEq gd1Eq =
-        finishEnqueueStep pNowFalse mono1 subRefl (\x, hx1, notQ => (rewrite sym (sameGood x) in hx1, notQ))
-          (enqueueBadSpec ss gd1 q ps dom1 bSnd1 qBad1
-             (\r, er => psDecl r (elemConsTail r p ps er))
-             (\r, er => psSnd r (elemConsTail r p ps er)))
-        where
-          0 chEq : (stLookup p gd == Just True) = False
-          chEq = trans (sym (stMarkFalseTrueIff p gd)) fstEq
-          0 pNowFalse : stLookup p gd1 = Just False
-          pNowFalse =
-            let (b ** hb) = domFalseInv ss gd dom p (psDecl p (elemConsHead p ps))
-            in replace {p = \t => stLookup p t = Just False} gd1Eq
-                 (rewrite stLookupMarkFalseSame p gd in rewrite hb in Refl)
-          0 dom1 : GoodDomEq ss gd1
-          dom1 = replace {p = \t => GoodDomEq ss t} gd1Eq (markFalseDomEq ss p gd dom)
-          0 mono1 : (x : Nat) -> stLookup x gd = Just False -> stLookup x gd1 = Just False
-          mono1 x hx = case decNat x p of
-            Yes eq => rewrite eq in pNowFalse
-            No neq => replace {p = \t => stLookup x t = Just False} gd1Eq
-                        (rewrite stLookupMarkFalseOther x p neq gd in hx)
-          0 sameGood : (x : Nat) -> stLookup x gd1 = stLookup x gd
-          sameGood x = case decNat x p of
-            Yes eq =>
-              rewrite eq in
-              replace {p = \t => stLookup p t = stLookup p gd} gd1Eq
-                (rewrite stLookupMarkFalseSame p gd in mapConstFalseEq (stLookup p gd) chEq)
-            No neq =>
-              replace {p = \t => stLookup x t = stLookup x gd} gd1Eq
-                (stLookupMarkFalseOther x p neq gd)
-          0 bSnd1 : (x : Nat) -> stLookup x gd1 = Just False -> ForcedBad ss x
-          bSnd1 x hx = bSnd x (rewrite sym (sameGood x) in hx)
-          0 qBad1 : (x : Nat) -> elem x q = True -> stLookup x gd1 = Just False
-          qBad1 x el = mono1 x (qBad x el)
+        0 mono1 : (x : Nat) -> stLookup x gd = Just False -> stLookup x gd1 = Just False
+        mono1 x hx = case decNat x p of
+          Yes eq => rewrite eq in pNowFalse
+          No neq => replace {p = \t => stLookup x t = Just False} gd1Eq
+                      (rewrite stLookupMarkFalseOther x p neq gd in hx)
+    in finishEnqueueStep pNowFalse mono1 (subCons p)
+         (\x, hx1, notPQ => case decNat x p of
+           Yes eq => absurd (trans (sym notPQ) (rewrite eq in elemConsHead p q))
+           No neq =>
+             (rewrite sym (stLookupMarkFalseOther x p neq gd) in rewrite gd1Eq in hx1,
+              notHeadFalse x p q neq notPQ))
+         (enqueueBadSpec ss gd1 (p :: q) ps
+            (replace {p = \t => GoodDomEq ss t} gd1Eq (markFalseDomEq ss p gd dom))
+            (\x, hx => case decNat x p of
+              Yes eq => rewrite eq in psSnd p (elemConsHead p ps)
+              No neq => bSnd x (rewrite sym (stLookupMarkFalseOther x p neq gd) in rewrite gd1Eq in hx))
+            (\x, el => case decNat x p of
+              Yes eq => rewrite eq in pNowFalse
+              No neq => mono1 x (qBad x (notHeadEl x p q neq el)))
+            (\r, er => psDecl r (elemConsTail r p ps er))
+            (\r, er => psSnd r (elemConsTail r p ps er)))
+  _ | (False, gd1) =
+    let 0 gd1Eq = cong snd hp
+        0 chEq = trans (sym (stMarkFalseTrueIff p gd)) (cong fst hp)
+        0 pNowFalse =
+          let (b ** hb) = domFalseInv ss gd dom p (psDecl p (elemConsHead p ps))
+          in replace {p = \t => stLookup p t = Just False} gd1Eq
+               (rewrite stLookupMarkFalseSame p gd in rewrite hb in Refl)
+        0 sameGood : (x : Nat) -> stLookup x gd1 = stLookup x gd
+        sameGood x = case decNat x p of
+          Yes eq =>
+            rewrite eq in
+            replace {p = \t => stLookup p t = stLookup p gd} gd1Eq
+              (rewrite stLookupMarkFalseSame p gd in mapConstFalseEq (stLookup p gd) chEq)
+          No neq =>
+            replace {p = \t => stLookup x t = stLookup x gd} gd1Eq
+              (stLookupMarkFalseOther x p neq gd)
+        0 mono1 : (x : Nat) -> stLookup x gd = Just False -> stLookup x gd1 = Just False
+        mono1 x hx = rewrite sameGood x in hx
+    in finishEnqueueStep pNowFalse mono1 subRefl
+         (\x, hx1, notQ => (rewrite sym (sameGood x) in hx1, notQ))
+         (enqueueBadSpec ss gd1 q ps
+            (replace {p = \t => GoodDomEq ss t} gd1Eq (markFalseDomEq ss p gd dom))
+            (\x, hx => bSnd x (rewrite sym (sameGood x) in hx))
+            (\x, el => mono1 x (qBad x el))
+            (\r, er => psDecl r (elemConsTail r p ps er))
+            (\r, er => psSnd r (elemConsTail r p ps er)))
 
 record DrainOut (0 ss : List (Nat, List (List Ty))) (0 rv : SumTree (List Nat)) (0 gd : SumTree Bool) (0 final : SumTree Bool) where
   constructor MkDrainOut

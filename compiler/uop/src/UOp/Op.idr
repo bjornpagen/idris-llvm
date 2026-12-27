@@ -2453,6 +2453,7 @@ record OpSpec where
   mem              : MemEffectClass
   window           : PhaseWindow
   intrinsicEff     : Effects
+  name             : String
   0 roleConsistent : role = RolePure -> (mem = MemPure, intrinsicEff = UOp.Effects.pureEff)
   0 effConsistent  : canEliminate intrinsicEff = False -> memMayHaveEffect mem = True
 
@@ -2464,66 +2465,66 @@ effImpOk e mc p h with (canEliminate e)
   _ | True  = absurd h
 
 public export
-pureOpSpec : Bits8 -> PhaseWindow -> OpSpec
-pureOpSpec c w = MkOpSpec c RolePure MemPure w pureEff (\_ => (Refl, Refl)) (\case Refl impossible)
+pureOpSpec : Bits8 -> PhaseWindow -> String -> OpSpec
+pureOpSpec c w nm = MkOpSpec c RolePure MemPure w pureEff nm (\_ => (Refl, Refl)) (\case Refl impossible)
 
 public export
-stmtOpSpec : Bits8 -> (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) ->
+stmtOpSpec : Bits8 -> (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) -> String ->
              {auto 0 ok : boolImplies (not (canEliminate eff)) (memMayHaveEffect m) = True} -> OpSpec
-stmtOpSpec c m w eff = MkOpSpec c RoleStmt m w eff (\case Refl impossible) (effImpOk eff m ok)
+stmtOpSpec c m w eff nm = MkOpSpec c RoleStmt m w eff nm (\case Refl impossible) (effImpOk eff m ok)
 
 public export
-termOpSpec : Bits8 -> (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) ->
+termOpSpec : Bits8 -> (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) -> String ->
              {auto 0 ok : boolImplies (not (canEliminate eff)) (memMayHaveEffect m) = True} -> OpSpec
-termOpSpec c m w eff = MkOpSpec c RoleTerm m w eff (\case Refl impossible) (effImpOk eff m ok)
+termOpSpec c m w eff nm = MkOpSpec c RoleTerm m w eff nm (\case Refl impossible) (effImpOk eff m ok)
 
 ||| Exhaustive 38-row opcode specification table (zero wildcards).
 public export
 opSpec : Op -> OpSpec
 -- Group 1: Values & Pure Scalar (4)
-opSpec OpConst       = pureOpSpec 0  winAll
-opSpec OpAlu         = pureOpSpec 2  winAll
-opSpec OpCast        = pureOpSpec 3  winAll
-opSpec OpWhere       = pureOpSpec 4  winAll
+opSpec OpConst       = pureOpSpec 0  winAll "const"
+opSpec OpAlu         = pureOpSpec 2  winAll "alu"
+opSpec OpCast        = pureOpSpec 3  winAll "cast"
+opSpec OpWhere       = pureOpSpec 4  winAll "where"
 -- Group 2: Structured Regions, Control & Guards (7)
-opSpec OpJump        = termOpSpec 7  MemEffectOnly   winAll        pureEff
-opSpec OpSwitch      = termOpSpec 8  MemEffectOnly   winAll        pureEff
-opSpec OpReturn      = termOpSpec 9  MemEffectOnly   winAll        pureEff
-opSpec OpCall        = stmtOpSpec 10 MemFull         winAll        allEffects
-opSpec OpTailCall    = termOpSpec 11 MemFull         winAll        allEffects
-opSpec OpGuard       = stmtOpSpec 12 MemEffectOnly   winAll        effCrash
-opSpec OpCrash       = termOpSpec 13 MemEffectOnly   winAll        effCrash
+opSpec OpJump        = termOpSpec 7  MemEffectOnly   winAll        pureEff    "jump"
+opSpec OpSwitch      = termOpSpec 8  MemEffectOnly   winAll        pureEff    "switch"
+opSpec OpReturn      = termOpSpec 9  MemEffectOnly   winAll        pureEff    "return"
+opSpec OpCall        = stmtOpSpec 10 MemFull         winAll        allEffects "call"
+opSpec OpTailCall    = termOpSpec 11 MemFull         winAll        allEffects "tail_call"
+opSpec OpGuard       = stmtOpSpec 12 MemEffectOnly   winAll        effCrash   "guard"
+opSpec OpCrash       = termOpSpec 13 MemEffectOnly   winAll        effCrash   "crash"
 -- Group 3: ADTs, Closures & Suspensions (7)
-opSpec OpCon         = stmtOpSpec 16 MemAlloc        winAll        pureEff
-opSpec OpField       = stmtOpSpec 17 MemPure         winAll        pureEff
-opSpec OpTag         = stmtOpSpec 18 MemPure         winAll        pureEff
-opSpec OpLambda      = stmtOpSpec 19 MemAlloc        winPreDefunc  pureEff
-opSpec OpApply       = stmtOpSpec 20 MemFull         winPreDefunc  allEffects
-opSpec OpMemoDelay   = stmtOpSpec 21 MemAlloc        winPreMemory  pureEff
-opSpec OpMemoForce   = stmtOpSpec 22 MemFull         winPreMemory  allEffects
+opSpec OpCon         = stmtOpSpec 16 MemAlloc        winAll        pureEff    "con"
+opSpec OpField       = stmtOpSpec 17 MemPure         winAll        pureEff    "field"
+opSpec OpTag         = stmtOpSpec 18 MemPure         winAll        pureEff    "tag"
+opSpec OpLambda      = stmtOpSpec 19 MemAlloc        winPreDefunc  pureEff    "lambda"
+opSpec OpApply       = stmtOpSpec 20 MemFull         winPreDefunc  allEffects "apply"
+opSpec OpMemoDelay   = stmtOpSpec 21 MemAlloc        winPreMemory  pureEff    "memo_delay"
+opSpec OpMemoForce   = stmtOpSpec 22 MemFull         winPreMemory  allEffects "memo_force"
 -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (12)
-opSpec OpArrayBuild  = stmtOpSpec 23 MemAllocBarrier winAll        effCrash
-opSpec OpArrayIndex  = stmtOpSpec 24 MemEffectOnly   winAll        effCrash
-opSpec OpArrayView   = stmtOpSpec 25 MemPure         winAll        pureEff
-opSpec OpRange       = stmtOpSpec 26 MemBarrier      winAll        pureEff
-opSpec OpReduce      = stmtOpSpec 27 MemBarrier      winAll        pureEff
-opSpec OpSync        = stmtOpSpec 45 MemBarrier      winAll        pureEff
-opSpec OpAlloc       = stmtOpSpec 29 MemAlloc        winAll        effCrash
-opSpec OpLoad        = stmtOpSpec 30 MemReadMut      winAll        pureEff
-opSpec OpStore       = stmtOpSpec 31 MemWrite        winAll        pureEff
-opSpec OpExchange    = stmtOpSpec 32 MemReadWrite    winAll        pureEff
-opSpec OpArrayUpdate = stmtOpSpec 34 MemReadWrite    winAll        pureEff
-opSpec OpShuffle     = stmtOpSpec 35 MemEffectOnly   winAll        pureEff
+opSpec OpArrayBuild  = stmtOpSpec 23 MemAllocBarrier winAll        effCrash   "array_build"
+opSpec OpArrayIndex  = stmtOpSpec 24 MemEffectOnly   winAll        effCrash   "array_index"
+opSpec OpArrayView   = stmtOpSpec 25 MemPure         winAll        pureEff    "array_view"
+opSpec OpRange       = stmtOpSpec 26 MemBarrier      winAll        pureEff    "range"
+opSpec OpReduce      = stmtOpSpec 27 MemBarrier      winAll        pureEff    "reduce"
+opSpec OpSync        = stmtOpSpec 45 MemBarrier      winAll        pureEff    "sync"
+opSpec OpAlloc       = stmtOpSpec 29 MemAlloc        winAll        effCrash   "alloc"
+opSpec OpLoad        = stmtOpSpec 30 MemReadMut      winAll        pureEff    "load"
+opSpec OpStore       = stmtOpSpec 31 MemWrite        winAll        pureEff    "store"
+opSpec OpExchange    = stmtOpSpec 32 MemReadWrite    winAll        pureEff    "exchange"
+opSpec OpArrayUpdate = stmtOpSpec 34 MemReadWrite    winAll        pureEff    "array_update"
+opSpec OpShuffle     = stmtOpSpec 35 MemEffectOnly   winAll        pureEff    "shuffle"
 -- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
-opSpec OpDup         = stmtOpSpec 37 MemWrite        winPostMemory pureEff
-opSpec OpDrop        = stmtOpSpec 38 MemWrite        winPostMemory allEffects
-opSpec OpIsUnique    = stmtOpSpec 39 MemReadMut      winPostMemory pureEff
-opSpec OpReset       = stmtOpSpec 40 MemReadWrite    winPostMemory pureEff
-opSpec OpReuse       = stmtOpSpec 41 MemAllocWrite   winPostMemory pureEff
-opSpec OpHole        = stmtOpSpec 42 MemFull         winPostTRMC   pureEff
-opSpec OpFrameOp     = stmtOpSpec 43 MemReadWrite    winPostFrames pureEff
+opSpec OpDup         = stmtOpSpec 37 MemWrite        winPostMemory pureEff    "dup"
+opSpec OpDrop        = stmtOpSpec 38 MemWrite        winPostMemory allEffects "drop"
+opSpec OpIsUnique    = stmtOpSpec 39 MemReadMut      winPostMemory pureEff    "is_unique"
+opSpec OpReset       = stmtOpSpec 40 MemReadWrite    winPostMemory pureEff    "reset"
+opSpec OpReuse       = stmtOpSpec 41 MemAllocWrite   winPostMemory pureEff    "reuse"
+opSpec OpHole        = stmtOpSpec 42 MemFull         winPostTRMC   pureEff    "hole"
+opSpec OpFrameOp     = stmtOpSpec 43 MemReadWrite    winPostFrames pureEff    "frame_op"
 -- Group 6: Builtin or Rust call (1)
-opSpec OpExtCall     = stmtOpSpec 44 MemFull         winAll        allEffects
+opSpec OpExtCall     = stmtOpSpec 44 MemFull         winAll        allEffects "ext_call"
 
 public export
 opCode : Op -> Bits8
@@ -2557,44 +2558,7 @@ Eq Op where
 
 public export
 opName : Op -> String
-opName OpConst       = "const"
-opName OpAlu         = "alu"
-opName OpCast        = "cast"
-opName OpWhere       = "where"
-opName OpJump        = "jump"
-opName OpSwitch      = "switch"
-opName OpReturn      = "return"
-opName OpCall        = "call"
-opName OpTailCall    = "tail_call"
-opName OpGuard       = "guard"
-opName OpCrash       = "crash"
-opName OpCon         = "con"
-opName OpField       = "field"
-opName OpTag         = "tag"
-opName OpLambda      = "lambda"
-opName OpApply       = "apply"
-opName OpMemoDelay   = "memo_delay"
-opName OpMemoForce   = "memo_force"
-opName OpArrayBuild  = "array_build"
-opName OpArrayIndex  = "array_index"
-opName OpArrayView   = "array_view"
-opName OpRange       = "range"
-opName OpReduce      = "reduce"
-opName OpSync        = "sync"
-opName OpAlloc       = "alloc"
-opName OpLoad        = "load"
-opName OpStore       = "store"
-opName OpExchange    = "exchange"
-opName OpArrayUpdate = "array_update"
-opName OpShuffle     = "shuffle"
-opName OpDup         = "dup"
-opName OpDrop        = "drop"
-opName OpIsUnique    = "is_unique"
-opName OpReset       = "reset"
-opName OpReuse       = "reuse"
-opName OpHole        = "hole"
-opName OpFrameOp     = "frame_op"
-opName OpExtCall     = "ext_call"
+opName o = (opSpec o).name
 
 public export
 Show Op where
