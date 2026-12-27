@@ -319,12 +319,12 @@ allPrimTypes =
 export
 Reify PrimType where
   reify defs val = case !(reifyCon defs reflectionTTNS "PrimType" val) of
-    (k, []) => maybe (cantReify val "PrimType") pure (findCon allPrimTypes)
-      where
-        findCon : List PrimType -> Maybe PrimType
-        findCon [] = Nothing
-        findCon (t :: ts) = if ordinal (primTypeCon t) == ordinal k then Just t else findCon ts
+    (k, []) => maybe (cantReify val "PrimType") pure (findCon k allPrimTypes)
     _ => cantReify val "PrimType"
+   where
+    findCon : Known -> List PrimType -> Maybe PrimType
+    findCon _ [] = Nothing
+    findCon k (t :: ts) = if ordinal (primTypeCon t) == ordinal k then Just t else findCon k ts
 
 -- A literal keeps its exact width and signedness in both directions.
 -- Only a reflected type has a constructor in place of a primitive payload.
