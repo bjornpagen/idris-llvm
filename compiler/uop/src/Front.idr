@@ -6,6 +6,7 @@ import Data.DPair
 import Data.List
 import Data.List1
 import Data.List.Quantifiers
+import Data.Maybe
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
@@ -145,54 +146,103 @@ kernelOrderMatchesSpec (ConstructWeightedRows _ _ _) (Grid _ ReqWarpReduce g) = 
 kernelOrderMatchesSpec (ConstructWeightedRows _ _ _) (Grid _ ReqGroupReduce g) = g == fpContractStrict
 kernelOrderMatchesSpec _ _ = False
 
-||| Exact structural Core-term decoders for the four closed
-||| `KernelConstruction` constructors and `KernelOrder`. No catch-alls,
-||| no `show`-based matching, and no `generalKernel` / `Incoming` route.
-modPathMatches : List String -> Name -> Maybe String
-modPathMatches want nm = do
-  (ns, leaf) <- splitLeaf nm
-  guard (reverse (map (.text) ns) == want)
-  Just leaf.text
+||| Authentic KT128 digests pinning the five compiler/GPU modules that define
+||| `KernelConstruction`, `KernelOrder`, `FpContract`, target tiers, and
+||| `GpuProfileId`. A matching module name with a different digest is rejected.
+public export
+record KernelProducers where
+  constructor MkKernelProducers
+  applyKey   : Digest
+  specKey    : Digest
+  opKey      : Digest
+  targetsKey : Digest
+  gpuKey     : Digest
 
-matchConApp : List String -> String -> ClosedTerm -> Maybe (List ClosedTerm)
-matchConApp modPath ctor tm = case unwindApp (stripWrap tm) of
-  (Ref _ (DataCon _ _) nm, args) => do
-    leaf <- modPathMatches modPath nm
-    guard (leaf == ctor)
-    Just args
+||| Exact singleton occurrence site derived strictly from the checked
+||| declaration. Callers cannot supply an arbitrary ordinal or location.
+public export
+kernelSiteOf : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
+               (owner : Declaration world gd) -> KernelSite
+kernelSiteOf owner =
+  MkKernelSite (fcToLoc (declarationDef owner).location) 0
+               (show (producerModule owner), toWordsLE (producerKey owner))
+
+record AuthCon where
+  constructor MkAuthCon
+  cName  : Name
+  cTag   : Int
+  cArity : Nat
+
+record AuthTable where
+  constructor MkAuthTable
+  -- Type constructors
+  tyPair, tyKC, tyKO : Name
+  -- Builtin / Prelude
+  cMkPair, cFalse, cTrue, cZ, cS : AuthCon
+  -- UOp.Op
+  cMkFp : AuthCon
+  strictFpName : Maybe Name
+  -- UOp.Schedule.Apply
+  cFixedRows, cArgRows : AuthCon
+  cPrecF32, cPrecF16F32, cPrecF16, cPrecBF16F32, cPrecBF16Via, cPrecF16Cast, cPrecBF16Cast : AuthCon
+  cRhsNormal, cRhsTransposed, cRhsBlockedN : AuthCon
+  cRawOut, cScaledOut, cBothOut : AuthCon
+  cDenseProd, cRowScale, cRowSum, cWeightedRows : AuthCon
+  -- UOp.TargetProofs
+  cMacHost, cMacM1, cMacM2, cMacM3, cMacM4, cMacM5, cMacM6 : AuthCon
+  cIosIPad, cIosIPhone18Pro : AuthCon
+  cArm4K, cArm16K : AuthCon
+  cZen3, cZen4, cZen5 : AuthCon
+  -- Array.Gpu
+  cApple10, cApple11, cSm100a, cSm103a : AuthCon
+  cMetalM2, cMetalFam, cPtxSm86, cPtxBW : AuthCon
+  cProfMetal, cProfPtx : AuthCon
+  -- UOp.Schedule.Spec
+  cCpuMac, cCpuIos, cCpuArm64, cCpuX86 : AuthCon
+  cCPUArray, cCPUMatrix : AuthCon
+  cTileScalar, cTileSimd, cTileM4, cTileAmpere, cTileBW, cTileCpu : AuthCon
+  cMkSched, cReqElem, cReqWarp, cReqGroup, cReqFixed, cRows, cGrid : AuthCon
+
+||| Sealed symbol table resolved strictly from authenticated `CheckedWorld`
+||| producer declarations (`moduleDeclarations` + verified producer digests).
+export
+data KernelEnv : (0 world : CheckedWorld) -> (0 auth : KernelProducers) -> Type where
+  MkKernelEnv : {0 world : CheckedWorld} -> {0 auth : KernelProducers} ->
+                (table : AuthTable) -> KernelEnv world auth
+
+matchAuthCon : AuthCon -> ClosedTerm -> Maybe (List ClosedTerm)
+matchAuthCon c tm = case unwindApp (stripWrap tm) of
+  (Ref _ (DataCon tag ar) nm, args) =>
+    if nm == c.cName && tag == c.cTag && ar == c.cArity
+      then Just args
+      else Nothing
   _ => Nothing
 
-decodeEnum : List String -> List (String, a) -> ClosedTerm -> Maybe a
-decodeEnum modPath table tm = case stripWrap tm of
-  Ref _ (DataCon _ _) nm => modPathMatches modPath nm >>= (`lookup` table)
-  _ => Nothing
+matchAuthEnum : List (AuthCon, a) -> ClosedTerm -> Maybe a
+matchAuthEnum [] _ = Nothing
+matchAuthEnum ((c, v) :: rest) tm = case matchAuthCon c tm of
+  Just [] => Just v
+  _       => matchAuthEnum rest tm
 
-||| Structurally recursive directly on `ClosedTerm` (never calls `stripWrap`
-||| before recurring on `As` or `DCS`).
-decodeNatTerm : ClosedTerm -> Maybe Nat
-decodeNatTerm (As _ _ _ p) = decodeNatTerm p
-decodeNatTerm (PrimVal _ (BI i)) = if i >= 0 then Just (cast i) else Nothing
-decodeNatTerm (App _ (Ref _ Func f) (PrimVal _ (BI i))) =
+||| Structurally recursive directly on `ClosedTerm` using authenticated `Z`/`S`.
+decodeNatTerm : AuthTable -> ClosedTerm -> Maybe Nat
+decodeNatTerm _   (As _ _ _ p) = decodeNatTerm tbl p
+  where tbl : AuthTable; tbl = ?unused_never_reached
+decodeNatTerm _   (PrimVal _ (BI i)) = if i >= 0 then Just (cast i) else Nothing
+decodeNatTerm _   (App _ (Ref _ Func f) (PrimVal _ (BI i))) =
   case naturalOperationNamed f of
     Just OfInteger => if i >= 0 then Just (cast i) else Nothing
     _ => Nothing
-decodeNatTerm (Ref _ (DataCon _ _) cn) =
-  case classifyDataCon cn of
-    Just DCZ => Just Z
-    _ => Nothing
-decodeNatTerm (App _ (Ref _ (DataCon _ _) cn) arg) =
-  case classifyDataCon cn of
-    Just DCS => S <$> decodeNatTerm arg
-    _ => Nothing
-decodeNatTerm _ = Nothing
+decodeNatTerm tbl (Ref _ (DataCon tag ar) cn) =
+  if cn == tbl.cZ.cName && tag == tbl.cZ.cTag && ar == tbl.cZ.cArity then Just Z else Nothing
+decodeNatTerm tbl (App _ (Ref _ (DataCon tag ar) cn) arg) =
+  if cn == tbl.cS.cName && tag == tbl.cS.cTag && ar == tbl.cS.cArity
+    then S <$> decodeNatTerm tbl arg
+    else Nothing
+decodeNatTerm _   _ = Nothing
 
-decodeBoolTerm : ClosedTerm -> Maybe Bool
-decodeBoolTerm tm = case stripWrap tm of
-  Ref _ (DataCon _ _) cn => case classifyDataCon cn of
-    Just DCFalse => Just False
-    Just DCTrue  => Just True
-    _ => Nothing
-  _ => Nothing
+decodeBoolTerm : AuthTable -> ClosedTerm -> Maybe Bool
+decodeBoolTerm tbl = matchAuthEnum [(tbl.cFalse, False), (tbl.cTrue, True)]
 
 decodeStrTerm : ClosedTerm -> Maybe String
 decodeStrTerm tm = case stripWrap tm of
@@ -204,197 +254,395 @@ decodeBits64Term tm = case stripWrap tm of
   PrimVal _ (B64 w) => Just w
   _ => Nothing
 
-decodeFpContract : ClosedTerm -> Maybe FpContract
-decodeFpContract tm = case stripWrap tm of
-  Ref _ Func nm => do
-    leaf <- modPathMatches ["UOp", "Op"] nm
-    guard (leaf == "fpContractStrict")
-    Just fpContractStrict
-  t => do
-    [a, b, c, d, e] <- matchConApp ["UOp", "Op"] "MkFpContract" t | _ => Nothing
-    [| MkFpContract (decodeBoolTerm a) (decodeBoolTerm b) (decodeBoolTerm c)
-                    (decodeBoolTerm d) (decodeBoolTerm e) |]
+decodeFpLit : AuthCon -> AuthCon -> AuthCon -> ClosedTerm -> Maybe FpContract
+decodeFpLit cFalse cTrue cMkFp tm = do
+  [a, b, c, d, e] <- matchAuthCon cMkFp tm | _ => Nothing
+  let bOf = matchAuthEnum [(cFalse, False), (cTrue, True)]
+  [| MkFpContract (bOf a) (bOf b) (bOf c) (bOf d) (bOf e) |]
 
-decodeRowExtent : ClosedTerm -> Maybe RowExtent
-decodeRowExtent tm =
-  case matchConApp ["UOp", "Schedule", "Apply"] "FixedRows" tm of
-    Just [m] => FixedRows <$> decodeNatTerm m
-    _ => case matchConApp ["UOp", "Schedule", "Apply"] "ArgumentRows" tm of
+decodeFpContract : AuthTable -> ClosedTerm -> Maybe FpContract
+decodeFpContract tbl tm = case stripWrap tm of
+  Ref _ Func nm => case tbl.strictFpName of
+    Just strictNm => if nm == strictNm then Just fpContractStrict else Nothing
+    Nothing       => Nothing
+  t => decodeFpLit tbl.cFalse tbl.cTrue tbl.cMkFp t
+
+decodeRowExtent : AuthTable -> ClosedTerm -> Maybe RowExtent
+decodeRowExtent tbl tm =
+  case matchAuthCon tbl.cFixedRows tm of
+    Just [m] => FixedRows <$> decodeNatTerm tbl m
+    _ => case matchAuthCon tbl.cArgRows tm of
       Just [] => Just ArgumentRows
       _ => Nothing
 
-decodeDensePrec : ClosedTerm -> Maybe DensePrec
-decodeDensePrec = decodeEnum ["UOp", "Schedule", "Apply"]
-  [ ("PrecF32",             PrecF32)
-  , ("PrecF16F32",          PrecF16F32)
-  , ("PrecF16",             PrecF16)
-  , ("PrecBF16F32",         PrecBF16F32)
-  , ("PrecBF16ViaF16F32",   PrecBF16ViaF16F32)
-  , ("PrecF16F32CastF16",   PrecF16F32CastF16)
-  , ("PrecBF16F32CastBF16", PrecBF16F32CastBF16)
+decodeDensePrec : AuthTable -> ClosedTerm -> Maybe DensePrec
+decodeDensePrec tbl = matchAuthEnum
+  [ (tbl.cPrecF32,      PrecF32)
+  , (tbl.cPrecF16F32,   PrecF16F32)
+  , (tbl.cPrecF16,      PrecF16)
+  , (tbl.cPrecBF16F32,  PrecBF16F32)
+  , (tbl.cPrecBF16Via,  PrecBF16ViaF16F32)
+  , (tbl.cPrecF16Cast,  PrecF16F32CastF16)
+  , (tbl.cPrecBF16Cast, PrecBF16F32CastBF16)
   ]
 
-decodeRhsLayout : ClosedTerm -> Maybe RhsLayout
-decodeRhsLayout tm =
-  case matchConApp ["UOp", "Schedule", "Apply"] "RhsNormal" tm of
+decodeRhsLayout : AuthTable -> ClosedTerm -> Maybe RhsLayout
+decodeRhsLayout tbl tm =
+  case matchAuthCon tbl.cRhsNormal tm of
     Just [] => Just RhsNormal
-    _ => case matchConApp ["UOp", "Schedule", "Apply"] "RhsTransposed" tm of
+    _ => case matchAuthCon tbl.cRhsTransposed tm of
       Just [] => Just RhsTransposed
-      _ => case matchConApp ["UOp", "Schedule", "Apply"] "RhsBlockedN" tm of
+      _ => case matchAuthCon tbl.cRhsBlockedN tm of
         Just [bnTm, _] => do
-          bn <- decodeNatTerm bnTm
+          bn <- decodeNatTerm tbl bnTm
           case decEq (isPow2Block bn) True of
             Yes validBn => Just (RhsBlockedN bn {validBn})
             No _ => Nothing
         _ => Nothing
 
-decodeRowResultSpec : ClosedTerm -> Maybe RowResultSpec
-decodeRowResultSpec tm =
-  case matchConApp ["UOp", "Schedule", "Apply"] "RawRowOut" tm of
+decodeRowResultSpec : AuthTable -> ClosedTerm -> Maybe RowResultSpec
+decodeRowResultSpec tbl tm =
+  case matchAuthCon tbl.cRawOut tm of
     Just [] => Just RawRowOut
-    _ => case matchConApp ["UOp", "Schedule", "Apply"] "ScaledRowOut" tm of
+    _ => case matchAuthCon tbl.cScaledOut tm of
       Just [b] => ScaledRowOut <$> decodeBits64Term b
-      _ => case matchConApp ["UOp", "Schedule", "Apply"] "BothRowOut" tm of
+      _ => case matchAuthCon tbl.cBothOut tm of
         Just [b] => BothRowOut <$> decodeBits64Term b
         _ => Nothing
 
-decodeKernelConstruction : ClosedTerm -> Maybe KernelConstruction
-decodeKernelConstruction tm =
-  case matchConApp ["UOp", "Schedule", "Apply"] "ConstructDenseProduct" tm of
+decodeKernelConstruction : AuthTable -> ClosedTerm -> Maybe KernelConstruction
+decodeKernelConstruction tbl tm =
+  case matchAuthCon tbl.cDenseProd tm of
     Just [nm, rows, cols, inner, prec, layout, law, seed] =>
-      [| ConstructDenseProduct (decodeStrTerm nm) (decodeRowExtent rows)
-                               (decodeNatTerm cols) (decodeNatTerm inner)
-                               (decodeDensePrec prec) (decodeRhsLayout layout)
-                               (decodeFpContract law) (decodeBits64Term seed) |]
-    _ => case matchConApp ["UOp", "Schedule", "Apply"] "ConstructRowScale" tm of
+      [| ConstructDenseProduct (decodeStrTerm nm) (decodeRowExtent tbl rows)
+                               (decodeNatTerm tbl cols) (decodeNatTerm tbl inner)
+                               (decodeDensePrec tbl prec) (decodeRhsLayout tbl layout)
+                               (decodeFpContract tbl law) (decodeBits64Term seed) |]
+    _ => case matchAuthCon tbl.cRowScale tm of
       Just [nm, rows, cols, rs, cs, off, bits] =>
-        [| ConstructRowScale (decodeStrTerm nm) (decodeRowExtent rows)
-                             (decodeNatTerm cols) (decodeNatTerm rs)
-                             (decodeNatTerm cs) (decodeNatTerm off)
+        [| ConstructRowScale (decodeStrTerm nm) (decodeRowExtent tbl rows)
+                             (decodeNatTerm tbl cols) (decodeNatTerm tbl rs)
+                             (decodeNatTerm tbl cs) (decodeNatTerm tbl off)
                              (decodeBits64Term bits) |]
-      _ => case matchConApp ["UOp", "Schedule", "Apply"] "ConstructRowSum" tm of
+      _ => case matchAuthCon tbl.cRowSum tm of
         Just [nm, rows, cols, rs, cs, off, law, bits, res] =>
-          [| ConstructRowSum (decodeStrTerm nm) (decodeRowExtent rows)
-                             (decodeNatTerm cols) (decodeNatTerm rs)
-                             (decodeNatTerm cs) (decodeNatTerm off)
-                             (decodeFpContract law) (decodeBits64Term bits)
-                             (decodeRowResultSpec res) |]
-        _ => case matchConApp ["UOp", "Schedule", "Apply"] "ConstructWeightedRows" tm of
+          [| ConstructRowSum (decodeStrTerm nm) (decodeRowExtent tbl rows)
+                             (decodeNatTerm tbl cols) (decodeNatTerm tbl rs)
+                             (decodeNatTerm tbl cs) (decodeNatTerm tbl off)
+                             (decodeFpContract tbl law) (decodeBits64Term bits)
+                             (decodeRowResultSpec tbl res) |]
+        _ => case matchAuthCon tbl.cWeightedRows tm of
           Just [nm, rows, bits] =>
-            [| ConstructWeightedRows (decodeStrTerm nm) (decodeRowExtent rows) (decodeBits64Term bits) |]
+            [| ConstructWeightedRows (decodeStrTerm nm) (decodeRowExtent tbl rows) (decodeBits64Term bits) |]
           _ => Nothing
 
-decodeCpuProfile : ClosedTerm -> Maybe CpuProfileId
-decodeCpuProfile tm =
-  let tp = ["UOp", "TargetProofs"]
-      mac = decodeEnum tp [("MacHost", MacHost), ("MacM1", MacM1), ("MacM2", MacM2),
-                           ("MacM3", MacM3), ("MacM4", MacM4), ("MacM5", MacM5), ("MacM6", MacM6)]
-      ios = decodeEnum tp [("IosIPad", IosIPad), ("IosIPhone18Pro", IosIPhone18Pro)]
-      arm = decodeEnum tp [("Arm64Linux4K", Arm64Linux4K), ("Arm64Linux16K", Arm64Linux16K)]
-      x86 = decodeEnum tp [("Zen3", Zen3), ("Zen4", Zen4), ("Zen5", Zen5)]
-      sp = ["UOp", "Schedule", "Spec"]
-  in case matchConApp sp "CpuMac" tm of
+decodeCpuProfile : AuthTable -> ClosedTerm -> Maybe CpuProfileId
+decodeCpuProfile tbl tm =
+  let mac = matchAuthEnum [(tbl.cMacHost, MacHost), (tbl.cMacM1, MacM1), (tbl.cMacM2, MacM2),
+                           (tbl.cMacM3, MacM3), (tbl.cMacM4, MacM4), (tbl.cMacM5, MacM5), (tbl.cMacM6, MacM6)]
+      ios = matchAuthEnum [(tbl.cIosIPad, IosIPad), (tbl.cIosIPhone18Pro, IosIPhone18Pro)]
+      arm = matchAuthEnum [(tbl.cArm4K, Arm64Linux4K), (tbl.cArm16K, Arm64Linux16K)]
+      x86 = matchAuthEnum [(tbl.cZen3, Zen3), (tbl.cZen4, Zen4), (tbl.cZen5, Zen5)]
+  in case matchAuthCon tbl.cCpuMac tm of
     Just [t] => CpuMac <$> mac t
-    _ => case matchConApp sp "CpuIos" tm of
+    _ => case matchAuthCon tbl.cCpuIos tm of
       Just [t] => CpuIos <$> ios t
-      _ => case matchConApp sp "CpuArm64" tm of
+      _ => case matchAuthCon tbl.cCpuArm64 tm of
         Just [t] => CpuArm64 <$> arm t
-        _ => case matchConApp sp "CpuX86" tm of
+        _ => case matchAuthCon tbl.cCpuX86 tm of
           Just [t] => CpuX86 <$> x86 t
           _ => Nothing
 
-decodeCpuRequest : ClosedTerm -> Maybe CpuRequest
-decodeCpuRequest tm =
-  case matchConApp ["UOp", "Schedule", "Spec"] "CPUArray" tm of
+decodeCpuRequest : AuthTable -> ClosedTerm -> Maybe CpuRequest
+decodeCpuRequest tbl tm =
+  case matchAuthCon tbl.cCPUArray tm of
     Just [] => Just CPUArray
-    _ => case matchConApp ["UOp", "Schedule", "Spec"] "CPUMatrix" tm of
-      Just [m, n] => [| CPUMatrix (decodeNatTerm m) (decodeNatTerm n) |]
+    _ => case matchAuthCon tbl.cCPUMatrix tm of
+      Just [m, n] => [| CPUMatrix (decodeNatTerm tbl m) (decodeNatTerm tbl n) |]
       _ => Nothing
 
-decodeGpuProfile : ClosedTerm -> Maybe GpuProfileId
-decodeGpuProfile tm =
-  let gp = ["Array", "Gpu"]
-      apple = decodeEnum gp [("Apple10", Apple10), ("Apple11", Apple11)]
-      bw = decodeEnum gp [("Sm100a", Sm100a), ("Sm103a", Sm103a)]
-      metal = \t => case matchConApp gp "MetalM2" t of
+decodeGpuProfile : AuthTable -> ClosedTerm -> Maybe GpuProfileId
+decodeGpuProfile tbl tm =
+  let apple = matchAuthEnum [(tbl.cApple10, Apple10), (tbl.cApple11, Apple11)]
+      bw = matchAuthEnum [(tbl.cSm100a, Sm100a), (tbl.cSm103a, Sm103a)]
+      metal = \t => case matchAuthCon tbl.cMetalM2 t of
         Just [] => Just MetalM2
-        _ => case matchConApp gp "MetalFamily" t of
+        _ => case matchAuthCon tbl.cMetalFam t of
           Just [f] => MetalFamily <$> apple f
           _ => Nothing
-      ptx = \t => case matchConApp gp "PtxSm86" t of
+      ptx = \t => case matchAuthCon tbl.cPtxSm86 t of
         Just [] => Just PtxSm86
-        _ => case matchConApp gp "PtxBlackwell" t of
+        _ => case matchAuthCon tbl.cPtxBW t of
           Just [a] => PtxBlackwell <$> bw a
           _ => Nothing
-  in case matchConApp gp "ProfMetal" tm of
+  in case matchAuthCon tbl.cProfMetal tm of
     Just [m] => ProfMetal <$> metal m
-    _ => case matchConApp gp "ProfPtx" tm of
+    _ => case matchAuthCon tbl.cProfPtx tm of
       Just [p] => ProfPtx <$> ptx p
       _ => Nothing
 
-decodeSchedule : ClosedTerm -> Maybe ContractionSchedule
-decodeSchedule tm = do
+decodeSchedule : AuthTable -> ClosedTerm -> Maybe ContractionSchedule
+decodeSchedule tbl tm = do
   [tm', tn', tk', sgm, sgn, tx, ty, sl, sr, pad, stg, swz, dyn, tmem, clu, spk, kind, sh] <-
-    matchConApp ["UOp", "Schedule", "Spec"] "MkContractionSchedule" tm | _ => Nothing
-  tk <- decodeEnum ["UOp", "Schedule", "Spec"]
-          [ ("TileScalarExact",      TileScalarExact)
-          , ("TileSimdgroupMma",     TileSimdgroupMma)
-          , ("TileMetal4Coop",       TileMetal4Coop)
-          , ("TileAmpereMma",        TileAmpereMma)
-          , ("TileBlackwellTcgen05", TileBlackwellTcgen05)
-          , ("TileCpuRegBlock",      TileCpuRegBlock)
+    matchAuthCon tbl.cMkSched tm | _ => Nothing
+  tk <- matchAuthEnum
+          [ (tbl.cTileScalar, TileScalarExact)
+          , (tbl.cTileSimd,   TileSimdgroupMma)
+          , (tbl.cTileM4,     TileMetal4Coop)
+          , (tbl.cTileAmpere, TileAmpereMma)
+          , (tbl.cTileBW,     TileBlackwellTcgen05)
+          , (tbl.cTileCpu,    TileCpuRegBlock)
           ] kind
   [| MkContractionSchedule
-      (decodeNatTerm tm') (decodeNatTerm tn') (decodeNatTerm tk')
-      (decodeNatTerm sgm) (decodeNatTerm sgn)
-      (decodeNatTerm tx) (decodeNatTerm ty)
-      (decodeBoolTerm sl) (decodeBoolTerm sr)
-      (decodeNatTerm pad) (decodeNatTerm stg)
-      (decodeBoolTerm swz) (decodeBoolTerm dyn)
-      (decodeNatTerm tmem) (decodeNatTerm clu)
-      (decodeNatTerm spk) (pure tk) (decodeNatTerm sh) |]
+      (decodeNatTerm tbl tm') (decodeNatTerm tbl tn') (decodeNatTerm tbl tk')
+      (decodeNatTerm tbl sgm) (decodeNatTerm tbl sgn)
+      (decodeNatTerm tbl tx) (decodeNatTerm tbl ty)
+      (decodeBoolTerm tbl sl) (decodeBoolTerm tbl sr)
+      (decodeNatTerm tbl pad) (decodeNatTerm tbl stg)
+      (decodeBoolTerm tbl swz) (decodeBoolTerm tbl dyn)
+      (decodeNatTerm tbl tmem) (decodeNatTerm tbl clu)
+      (decodeNatTerm tbl spk) (pure tk) (decodeNatTerm tbl sh) |]
 
-decodePlanRequest : (p : GpuProfileId) -> ClosedTerm -> Maybe (PlanRequest p)
-decodePlanRequest p tm =
-  let sp = ["UOp", "Schedule", "Spec"]
-      profOk : ClosedTerm -> Maybe ()
+decodePlanRequest : AuthTable -> (p : GpuProfileId) -> ClosedTerm -> Maybe (PlanRequest p)
+decodePlanRequest tbl p tm =
+  let profOk : ClosedTerm -> Maybe ()
       profOk pTm = case stripWrap pTm of
         Erased _ _ => Just ()
-        _ => guard (decodeGpuProfile pTm == Just p)
-  in case matchConApp sp "ReqElement" tm of
+        _ => guard (decodeGpuProfile tbl pTm == Just p)
+  in case matchAuthCon tbl.cReqElem tm of
     Just [pTm] => profOk pTm >> Just ReqElement
-    _ => case matchConApp sp "ReqWarpReduce" tm of
+    _ => case matchAuthCon tbl.cReqWarp tm of
       Just [pTm] => profOk pTm >> Just ReqWarpReduce
-      _ => case matchConApp sp "ReqGroupReduce" tm of
+      _ => case matchAuthCon tbl.cReqGroup tm of
         Just [pTm, _] => do
           profOk pTm
           case decEq (gpuBackend p) BackendMetal of
             Yes isMetal => Just (ReqGroupReduce {isMetal})
             No _ => Nothing
-        _ => case matchConApp sp "ReqMatrixFixed" tm of
-          Just [pTm, schedTm] => profOk pTm >> (ReqMatrixFixed <$> decodeSchedule schedTm)
+        _ => case matchAuthCon tbl.cReqFixed tm of
+          Just [pTm, schedTm] => profOk pTm >> (ReqMatrixFixed <$> decodeSchedule tbl schedTm)
           _ => Nothing
 
-decodeKernelOrder : ClosedTerm -> Maybe KernelOrder
-decodeKernelOrder tm =
-  case matchConApp ["UOp", "Schedule", "Spec"] "Rows" tm of
-    Just [c, r] => [| Rows (decodeCpuProfile c) (decodeCpuRequest r) |]
-    _ => case matchConApp ["UOp", "Schedule", "Spec"] "Grid" tm of
+decodeKernelOrder : AuthTable -> ClosedTerm -> Maybe KernelOrder
+decodeKernelOrder tbl tm =
+  case matchAuthCon tbl.cRows tm of
+    Just [c, r] => [| Rows (decodeCpuProfile tbl c) (decodeCpuRequest tbl r) |]
+    _ => case matchAuthCon tbl.cGrid tm of
       Just [pTm, reqTm, lawTm] => do
-        p <- decodeGpuProfile pTm
-        req <- decodePlanRequest p reqTm
-        law <- decodeFpContract lawTm
+        p <- decodeGpuProfile tbl pTm
+        req <- decodePlanRequest tbl p reqTm
+        law <- decodeFpContract tbl lawTm
         Just (Grid p req law)
       _ => Nothing
 
-||| Sole closed case-tree extractor producing `(KernelConstruction, KernelOrder)`
-||| strictly from a nullary `STerm _ (MkPair spec ord)` declaration body.
+||| Verify a declaration's type is exactly `(KernelConstruction, KernelOrder)`
+||| using the authenticated `TyCon` names resolved in `env`.
 public export
-extractKernelTree : CaseTree Scope.empty -> Maybe (KernelConstruction, KernelOrder)
-extractKernelTree (STerm _ rhs) = case matchConApp ["Builtin"] "MkPair" rhs of
-  Just [_, _, specTm, ordTm] => [| MkPair (decodeKernelConstruction specTm) (decodeKernelOrder ordTm) |]
+checkKernelDeclType : KernelEnv world auth -> ClosedTerm -> Bool
+checkKernelDeclType (MkKernelEnv tbl) tm = case unwindApp (stripWrap tm) of
+  (Ref _ (TyCon 2) pTy, [Ref _ (TyCon 0) kcTy, Ref _ (TyCon 0) koTy]) =>
+    pTy == tbl.tyPair && kcTy == tbl.tyKC && koTy == tbl.tyKO
+  _ => False
+
+||| Extract `(KernelConstruction, KernelOrder)` from a leaf RHS term strictly
+||| using the authenticated `CheckedWorld` constructor/function table.
+public export
+extractKernelTerm : KernelEnv world auth -> ClosedTerm -> Maybe (KernelConstruction, KernelOrder)
+extractKernelTerm (MkKernelEnv tbl) rhs = case matchAuthCon tbl.cMkPair rhs of
+  Just [_, _, specTm, ordTm] => [| MkPair (decodeKernelConstruction tbl specTm) (decodeKernelOrder tbl ordTm) |]
   _ => Nothing
-extractKernelTree _ = Nothing
+
+-- Resolve all kernel schema symbols strictly from authenticated `CheckedWorld`
+-- producer modules (unique module match, non-root, exact producer digest).
+findUniqueMod : (world : CheckedWorld) -> String -> Maybe Digest -> String ->
+                Either FrontErr ModuleIdent
+findUniqueMod world modName mKey path =
+  let matches = filter (\(m, _, _) => show m == modName) (worldProducers world) in
+  case matches of
+    [] => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("missing producer module " ++ modName))))
+    [(m, d, _)] =>
+      if m == worldRoot world
+        then Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("root module cannot impersonate producer " ++ modName))))
+        else case mKey of
+          Nothing => Right m
+          Just want =>
+            if d == want then Right m
+            else Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("producer digest mismatch for " ++ modName))))
+    _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("ambiguous producer module " ++ modName))))
+
+findLeaf : ModuleIdent -> String -> List (gd : GlobalDef ** Declaration world gd) ->
+           String -> Either FrontErr (gd : GlobalDef ** Declaration world gd)
+findLeaf mod leaf decls path =
+  let hits = filter (\(_ ** d) => declarationName d == NS (miAsNamespace mod) (UN (Basic (fromString leaf)))) decls in
+  case hits of
+    [one] => Right one
+    []    => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("missing declaration " ++ show mod ++ "." ++ leaf))))
+    _     => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("ambiguous declaration " ++ show mod ++ "." ++ leaf))))
+  where
+    fromString : String -> Ident
+    fromString _ = ?need_ident
+
+requireTyCon : ModuleIdent -> String -> List (gd : GlobalDef ** Declaration world gd) ->
+               String -> Either FrontErr Name
+requireTyCon mod leaf decls path = do
+  (_ ** d) <- findLeaf mod leaf decls path
+  case (declarationDef d).definition of
+    TCon {} => Right (declarationName d)
+    _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin (show mod ++ "." ++ leaf ++ " is not a TyCon"))))
+
+requireCon : ModuleIdent -> String -> List (gd : GlobalDef ** Declaration world gd) ->
+             String -> Either FrontErr AuthCon
+requireCon mod leaf decls path = do
+  (_ ** d) <- findLeaf mod leaf decls path
+  case (declarationDef d).definition of
+    DCon tag ar _ => Right (MkAuthCon (declarationName d) tag ar)
+    _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin (show mod ++ "." ++ leaf ++ " is not a DataCon"))))
+
+resolveStrictFp : AuthCon -> AuthCon -> AuthCon -> ModuleIdent ->
+                  List (gd : GlobalDef ** Declaration world gd) -> String ->
+                  Core (Either FrontErr (Maybe Name))
+resolveStrictFp cFalse cTrue cMkFp mod decls path =
+  case findLeaf mod "fpContractStrict" decls path of
+    Left _ => pure (Right Nothing)
+    Right (_ ** d) => case (declarationDef d).definition of
+      PMDef _ [] src => do
+        Element raw _ <- readTreeOf src
+        case raw of
+          STerm _ body => case decodeFpLit cFalse cTrue cMkFp body of
+            Just fp =>
+              if fp == fpContractStrict
+                then pure (Right (Just (declarationName d)))
+                else pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict body is not strict"))))
+            Nothing => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict body is unreadable"))))
+          _ => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict must be a closed value"))))
+      _ => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict must be a nullary PMDef"))))
+
+||| Resolve and authenticate every constructor, type constructor, and
+||| `fpContractStrict` definition from `world` against `auth` digests.
+export
+resolveKernelEnv : (world : CheckedWorld) -> (auth : KernelProducers) -> (path : String) ->
+                   Core (Either FrontErr (KernelEnv world auth))
+resolveKernelEnv world auth path =
+  case ( findUniqueMod world "Builtin" Nothing path
+       , findUniqueMod world "Prelude.Basics" Nothing path
+       , findUniqueMod world "Prelude.Types" Nothing path
+       , findUniqueMod world "UOp.Op" (Just auth.opKey) path
+       , findUniqueMod world "UOp.Schedule.Apply" (Just auth.applyKey) path
+       , findUniqueMod world "UOp.TargetProofs" (Just auth.targetsKey) path
+       , findUniqueMod world "Array.Gpu" (Just auth.gpuKey) path
+       , findUniqueMod world "UOp.Schedule.Spec" (Just auth.specKey) path ) of
+    (Right mBi, Right mPb, Right mPt, Right mOp, Right mAp, Right mTp, Right mGp, Right mSp) => do
+      dBi <- moduleDeclarations world mBi
+      dPb <- moduleDeclarations world mPb
+      dPt <- moduleDeclarations world mPt
+      dOp <- moduleDeclarations world mOp
+      dAp <- moduleDeclarations world mAp
+      dTp <- moduleDeclarations world mTp
+      dGp <- moduleDeclarations world mGp
+      dSp <- moduleDeclarations world mSp
+      case (do
+        tyPair <- requireTyCon mBi "Pair" dBi path
+        tyKC   <- requireTyCon mAp "KernelConstruction" dAp path
+        tyKO   <- requireTyCon mSp "KernelOrder" dSp path
+        cMkPair <- requireCon mBi "MkPair" dBi path
+        cFalse  <- requireCon mPb "False" dPb path
+        cTrue   <- requireCon mPb "True" dPb path
+        cZ      <- requireCon mPt "Z" dPt path
+        cS      <- requireCon mPt "S" dPt path
+        cMkFp   <- requireCon mOp "MkFpContract" dOp path
+        cFixedRows <- requireCon mAp "FixedRows" dAp path
+        cArgRows   <- requireCon mAp "ArgumentRows" dAp path
+        cPrecF32      <- requireCon mAp "PrecF32" dAp path
+        cPrecF16F32   <- requireCon mAp "PrecF16F32" dAp path
+        cPrecF16      <- requireCon mAp "PrecF16" dAp path
+        cPrecBF16F32  <- requireCon mAp "PrecBF16F32" dAp path
+        cPrecBF16Via  <- requireCon mAp "PrecBF16ViaF16F32" dAp path
+        cPrecF16Cast  <- requireCon mAp "PrecF16F32CastF16" dAp path
+        cPrecBF16Cast <- requireCon mAp "PrecBF16F32CastBF16" dAp path
+        cRhsNormal     <- requireCon mAp "RhsNormal" dAp path
+        cRhsTransposed <- requireCon mAp "RhsTransposed" dAp path
+        cRhsBlockedN   <- requireCon mAp "RhsBlockedN" dAp path
+        cRawOut    <- requireCon mAp "RawRowOut" dAp path
+        cScaledOut <- requireCon mAp "ScaledRowOut" dAp path
+        cBothOut   <- requireCon mAp "BothRowOut" dAp path
+        cDenseProd    <- requireCon mAp "ConstructDenseProduct" dAp path
+        cRowScale     <- requireCon mAp "ConstructRowScale" dAp path
+        cRowSum       <- requireCon mAp "ConstructRowSum" dAp path
+        cWeightedRows <- requireCon mAp "ConstructWeightedRows" dAp path
+        cMacHost <- requireCon mTp "MacHost" dTp path
+        cMacM1 <- requireCon mTp "MacM1" dTp path
+        cMacM2 <- requireCon mTp "MacM2" dTp path
+        cMacM3 <- requireCon mTp "MacM3" dTp path
+        cMacM4 <- requireCon mTp "MacM4" dTp path
+        cMacM5 <- requireCon mTp "MacM5" dTp path
+        cMacM6 <- requireCon mTp "MacM6" dTp path
+        cIosIPad <- requireCon mTp "IosIPad" dTp path
+        cIosIPhone18Pro <- requireCon mTp "IosIPhone18Pro" dTp path
+        cArm4K <- requireCon mTp "Arm64Linux4K" dTp path
+        cArm16K <- requireCon mTp "Arm64Linux16K" dTp path
+        cZen3 <- requireCon mTp "Zen3" dTp path
+        cZen4 <- requireCon mTp "Zen4" dTp path
+        cZen5 <- requireCon mTp "Zen5" dTp path
+        cApple10 <- requireCon mGp "Apple10" dGp path
+        cApple11 <- requireCon mGp "Apple11" dGp path
+        cSm100a <- requireCon mGp "Sm100a" dGp path
+        cSm103a <- requireCon mGp "Sm103a" dGp path
+        cMetalM2 <- requireCon mGp "MetalM2" dGp path
+        cMetalFam <- requireCon mGp "MetalFamily" dGp path
+        cPtxSm86 <- requireCon mGp "PtxSm86" dGp path
+        cPtxBW <- requireCon mGp "PtxBlackwell" dGp path
+        cProfMetal <- requireCon mGp "ProfMetal" dGp path
+        cProfPtx <- requireCon mGp "ProfPtx" dGp path
+        cCpuMac <- requireCon mSp "CpuMac" dSp path
+        cCpuIos <- requireCon mSp "CpuIos" dSp path
+        cCpuArm64 <- requireCon mSp "CpuArm64" dSp path
+        cCpuX86 <- requireCon mSp "CpuX86" dSp path
+        cCPUArray <- requireCon mSp "CPUArray" dSp path
+        cCPUMatrix <- requireCon mSp "CPUMatrix" dSp path
+        cTileScalar <- requireCon mSp "TileScalarExact" dSp path
+        cTileSimd <- requireCon mSp "TileSimdgroupMma" dSp path
+        cTileM4 <- requireCon mSp "TileMetal4Coop" dSp path
+        cTileAmpere <- requireCon mSp "TileAmpereMma" dSp path
+        cTileBW <- requireCon mSp "TileBlackwellTcgen05" dSp path
+        cTileCpu <- requireCon mSp "TileCpuRegBlock" dSp path
+        cMkSched <- requireCon mSp "MkContractionSchedule" dSp path
+        cReqElem <- requireCon mSp "ReqElement" dSp path
+        cReqWarp <- requireCon mSp "ReqWarpReduce" dSp path
+        cReqGroup <- requireCon mSp "ReqGroupReduce" dSp path
+        cReqFixed <- requireCon mSp "ReqMatrixFixed" dSp path
+        cRows <- requireCon mSp "Rows" dSp path
+        cGrid <- requireCon mSp "Grid" dSp path
+        Right (tyPair, tyKC, tyKO, cMkPair, cFalse, cTrue, cZ, cS, cMkFp,
+               (cFixedRows, cArgRows, cPrecF32, cPrecF16F32, cPrecF16, cPrecBF16F32, cPrecBF16Via, cPrecF16Cast, cPrecBF16Cast),
+               (cRhsNormal, cRhsTransposed, cRhsBlockedN, cRawOut, cScaledOut, cBothOut, cDenseProd, cRowScale, cRowSum, cWeightedRows),
+               (cMacHost, cMacM1, cMacM2, cMacM3, cMacM4, cMacM5, cMacM6, cIosIPad, cIosIPhone18Pro, cArm4K, cArm16K, cZen3, cZen4, cZen5),
+               (cApple10, cApple11, cSm100a, cSm103a, cMetalM2, cMetalFam, cPtxSm86, cPtxBW, cProfMetal, cProfPtx),
+               (cCpuMac, cCpuIos, cCpuArm64, cCpuX86, cCPUArray, cCPUMatrix, cTileScalar, cTileSimd, cTileM4, cTileAmpere, cTileBW, cTileCpu, cMkSched, cReqElem, cReqWarp, cReqGroup, cReqFixed, cRows, cGrid))) of
+        Left err => pure (Left err)
+        Right (tyPair, tyKC, tyKO, cMkPair, cFalse, cTrue, cZ, cS, cMkFp,
+               (cFixedRows, cArgRows, cPrecF32, cPrecF16F32, cPrecF16, cPrecBF16F32, cPrecBF16Via, cPrecF16Cast, cPrecBF16Cast),
+               (cRhsNormal, cRhsTransposed, cRhsBlockedN, cRawOut, cScaledOut, cBothOut, cDenseProd, cRowScale, cRowSum, cWeightedRows),
+               (cMacHost, cMacM1, cMacM2, cMacM3, cMacM4, cMacM5, cMacM6, cIosIPad, cIosIPhone18Pro, cArm4K, cArm16K, cZen3, cZen4, cZen5),
+               (cApple10, cApple11, cSm100a, cSm103a, cMetalM2, cMetalFam, cPtxSm86, cPtxBW, cProfMetal, cProfPtx),
+               (cCpuMac, cCpuIos, cCpuArm64, cCpuX86, cCPUArray, cCPUMatrix, cTileScalar, cTileSimd, cTileM4, cTileAmpere, cTileBW, cTileCpu, cMkSched, cReqElem, cReqWarp, cReqGroup, cReqFixed, cRows, cGrid)) => do
+          Right strictFp <- resolveStrictFp cFalse cTrue cMkFp mOp dOp path
+            | Left err => pure (Left err)
+          pure (Right (MkKernelEnv (MkAuthTable
+            tyPair tyKC tyKO cMkPair cFalse cTrue cZ cS cMkFp strictFp
+            cFixedRows cArgRows cPrecF32 cPrecF16F32 cPrecF16 cPrecBF16F32 cPrecBF16Via cPrecF16Cast cPrecBF16Cast
+            cRhsNormal cRhsTransposed cRhsBlockedN cRawOut cScaledOut cBothOut cDenseProd cRowScale cRowSum cWeightedRows
+            cMacHost cMacM1 cMacM2 cMacM3 cMacM4 cMacM5 cMacM6 cIosIPad cIosIPhone18Pro cArm4K cArm16K cZen3 cZen4 cZen5
+            cApple10 cApple11 cSm100a cSm103a cMetalM2 cMetalFam cPtxSm86 cPtxBW cProfMetal cProfPtx
+            cCpuMac cCpuIos cCpuArm64 cCpuX86 cCPUArray cCPUMatrix cTileScalar cTileSimd cTileM4 cTileAmpere cTileBW cTileCpu
+            cMkSched cReqElem cReqWarp cReqGroup cReqFixed cRows cGrid)))
+    (Left e, _, _, _, _, _, _, _) => pure (Left e)
+    (_, Left e, _, _, _, _, _, _) => pure (Left e)
+    (_, _, Left e, _, _, _, _, _) => pure (Left e)
+    (_, _, _, Left e, _, _, _, _) => pure (Left e)
+    (_, _, _, _, Left e, _, _, _) => pure (Left e)
+    (_, _, _, _, _, Left e, _, _) => pure (Left e)
+    (_, _, _, _, _, _, Left e, _) => pure (Left e)
+    (_, _, _, _, _, _, _, Left e) => pure (Left e)
 
 -- Exact structural equality helpers for KernelConstruction / KernelOrder.
 0 eqUnique : {0 x, y : a} -> (p, q : x = y) -> p = q
@@ -549,23 +797,28 @@ decEqKernelOrder (Grid p1 r1 f1) (Grid p2 r2 f2) = case decEq p1 p2 of
 decEqKernelOrder (Rows _ _) (Grid _ _ _) = No (\case Refl impossible)
 decEqKernelOrder (Grid _ _ _) (Rows _ _) = No (\case Refl impossible)
 
-||| Sealed proof connecting a checked declaration and occurrence site to a
-||| concrete `KernelConstruction` and `KernelOrder`. Private constructor only:
-||| neither an unrelated `Declaration`, a unit-returning source, nor
-||| `generalKernel` can manufacture provenance.
+||| Sealed proof connecting a checked declaration, authenticated producer
+||| table, declaration type, exact `DeclOccurrence`, and singleton site to a
+||| concrete `KernelConstruction` and `KernelOrder`. Private constructor only.
 export
 data KernelProvenance : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
                         (0 owner : Declaration world gd) -> KernelSite ->
                         (spec : KernelConstruction) -> (ord : KernelOrder) -> Type where
-  DerivedFromDecl : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
+  DerivedFromDecl : {0 world : CheckedWorld} -> {0 auth : KernelProducers} ->
+                    {0 gd : GlobalDef} ->
                     {0 owner : Declaration world gd} -> {0 site : KernelSite} ->
                     {0 spec : KernelConstruction} -> {0 ord : KernelOrder} ->
                     {0 meta : PMDefInfo} -> {0 source : Body Scope.empty} ->
                     {0 rawTree : CaseTree Scope.empty} ->
+                    {0 clIdx : Int} -> {0 rhs : ClosedTerm} ->
+                    (0 env : KernelEnv world auth) ->
                     (0 pm : gd.definition = PMDef meta Scope.empty source) ->
                     (0 raw : TreeOf source rawTree) ->
-                    (0 extracted : extractKernelTree rawTree = Just (spec, ord)) ->
-                    (0 siteLoc : site.loc = fcToLoc gd.location) ->
+                    (0 leafEq : rawTree = STerm clIdx rhs) ->
+                    (0 occ : DeclOccurrence world gd Scope.empty rhs) ->
+                    (0 typeOk : checkKernelDeclType env gd.type = True) ->
+                    (0 extracted : extractKernelTerm env rhs = Just (spec, ord)) ->
+                    (0 exactSite : site = kernelSiteOf owner) ->
                     KernelProvenance world gd owner site spec ord
 
 ||| Sealed origin witness required by `admitKernel`.
@@ -596,6 +849,10 @@ checkOk (Right x)  _ = Right (Element x Builtin.Refl)
 checkTrue : (b : Bool) -> FrontErr -> Either FrontErr (Proven (b = True))
 checkTrue True  _   = Right (Because Builtin.Refl)
 checkTrue False err = Left err
+
+checkJust : (x : Maybe a) -> FrontErr -> Either FrontErr (Subset a (\v => x = Just v))
+checkJust Nothing  err = Left err
+checkJust (Just v) _   = Right (Element v Builtin.Refl)
 
 checkNonEmpty : (xs : List a) -> FrontErr -> Either FrontErr (Subset (List1 a) (\vs => xs = forget vs))
 checkNonEmpty []        err = Left err
@@ -808,14 +1065,16 @@ namespace Lower
       ((Builtin.Refl, intentEq), (Builtin.Refl, Builtin.Refl)))
 
   ||| Pure total sealed origin issuer operating directly on an authenticated
-  ||| `TreeOf source rawTree`. Refuses non-local declarations, non-kernel or
-  ||| unit-returning trees, rejected constructions, and mismatched orders.
+  ||| `KernelEnv` and `TreeOf source rawTree`. Fixes the site strictly to
+  ||| `kernelSiteOf owner` (no caller-supplied ordinal) and captures
+  ||| extraction equality in a single pass.
   export
   deriveKernelOriginFromTree :
+    {0 auth : KernelProducers} ->
     (world : CheckedWorld) ->
+    (env : KernelEnv world auth) ->
     {0 gd : GlobalDef} ->
     (owner : Declaration world gd) ->
-    (ordinal : Nat) ->
     {0 meta : PMDefInfo} ->
     {0 source : Body Scope.empty} ->
     (0 pm : gd.definition = PMDef meta Scope.empty source) ->
@@ -823,68 +1082,72 @@ namespace Lower
     (0 raw : TreeOf source rawTree) ->
     (path : String) ->
     Either FrontErr
-      (ord : KernelOrder ** spec : KernelConstruction ** site : KernelSite **
+      (ord : KernelOrder ** spec : KernelConstruction **
        ((producerModule owner == worldRoot world) = True,
         ConstructedKernel spec,
-        KernelOrigin world gd owner site spec ord))
-  deriveKernelOriginFromTree world owner ordinal pm rawTree raw path = do
+        KernelOrigin world gd owner (kernelSiteOf owner) spec ord))
+  deriveKernelOriginFromTree world env owner pm rawTree raw path = do
     Because localRoot <- checkTrue (producerModule owner == worldRoot world)
       (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration does not belong to root module")))
-    Element (spec, ord) extEq <- case extractKernelTree rawTree of
-      Nothing => Left (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a closed (KernelConstruction, KernelOrder) pair")))
-      Just pair => case decEq (extractKernelTree rawTree) (Just pair) of
-        Yes eq => Right (Element pair eq)
-        No _   => Left (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel extraction mismatch")))
+    Because typeOk <- checkTrue (checkKernelDeclType env (declarationDef owner).type)
+      (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration type is not (KernelConstruction, KernelOrder)")))
+    (clIdx ** rhs ** leafEq) <- case rawTree of
+      STerm clIdx rhs => Right (clIdx ** rhs ** Builtin.Refl)
+      _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a single STerm leaf")))
+    Element (spec, ord) extEq <- checkJust (extractKernelTerm env rhs)
+      (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration body is not a closed authenticated (KernelConstruction, KernelOrder) pair")))
     ck <- mapFst (ErrInternal path . Unadmitted . ErrKernelOrigin . show) (constructClaimed spec)
     Because orderOk <- checkTrue (kernelOrderMatchesSpec spec ord)
       (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel order disagrees with construction contract")))
-    let def = declarationDef owner
-        site = MkKernelSite (fcToLoc def.location) ordinal (show (producerModule owner), toWordsLE (producerKey owner))
-        0 siteLoc : site.loc = fcToLoc gd.location
-        siteLoc = cong (\d => fcToLoc d.location) (declarationDefEq owner)
-        0 prov : KernelProvenance world gd owner site spec ord
-        prov = DerivedFromDecl pm raw extEq siteLoc
-        origin : KernelOrigin world gd owner site spec ord
+    let 0 gdTypeOk : checkKernelDeclType env gd.type = True
+        gdTypeOk = rewrite sym (declarationDefEq owner) in typeOk
+        0 occ : DeclOccurrence world gd Scope.empty rhs
+        occ = declOccurrence owner pm raw (rewrite leafEq in HereTree) HereTerm
+        0 prov : KernelProvenance world gd owner (kernelSiteOf owner) spec ord
+        prov = DerivedFromDecl env pm raw leafEq occ gdTypeOk extEq Builtin.Refl
+        origin : KernelOrigin world gd owner (kernelSiteOf owner) spec ord
         origin = OriginIssued localRoot ck orderOk Builtin.Refl prov
-    Right (ord ** spec ** site ** (localRoot, ck, origin))
+    Right (ord ** spec ** (localRoot, ck, origin))
 
   ||| Sole Core issuer deriving a sealed `KernelOrigin` from a checked world's
-  ||| actual `PMDef _ [] source` declaration body via `Core.Context.readTreeOf`.
+  ||| authenticated `KernelProducers` and actual `PMDef _ [] source` body.
   export
   deriveKernelOrigin :
     (world : CheckedWorld) ->
+    (auth : KernelProducers) ->
     {0 gd : GlobalDef} ->
     (owner : Declaration world gd) ->
-    (ordinal : Nat) ->
     (path : String) ->
     Core (Either FrontErr
-      (ord : KernelOrder ** spec : KernelConstruction ** site : KernelSite **
+      (ord : KernelOrder ** spec : KernelConstruction **
        ((producerModule owner == worldRoot world) = True,
         ConstructedKernel spec,
-        KernelOrigin world gd owner site spec ord)))
-  deriveKernelOrigin world owner ordinal path = go (declarationDef owner).definition Refl
+        KernelOrigin world gd owner (kernelSiteOf owner) spec ord)))
+  deriveKernelOrigin world auth owner path = do
+    Right env <- resolveKernelEnv world auth path | Left err => pure (Left err)
+    go env (declarationDef owner).definition Builtin.Refl
     where
-      go : (d : Def) -> (0 defEq : (declarationDef owner).definition = d) ->
+      go : KernelEnv world auth -> (d : Def) -> (0 defEq : (declarationDef owner).definition = d) ->
            Core (Either FrontErr
-             (ord : KernelOrder ** spec : KernelConstruction ** site : KernelSite **
+             (ord : KernelOrder ** spec : KernelConstruction **
               ((producerModule owner == worldRoot world) = True,
                ConstructedKernel spec,
-               KernelOrigin world gd owner site spec ord)))
-      go (PMDef meta [] source) defEq = do
+               KernelOrigin world gd owner (kernelSiteOf owner) spec ord)))
+      go env (PMDef meta [] source) defEq = do
         Element rawTree raw <- readTreeOf source
         let 0 pm : gd.definition = PMDef meta [] source
             pm = trans (cong (.definition) (sym (declarationDefEq owner))) defEq
-        pure (deriveKernelOriginFromTree world owner ordinal pm rawTree raw path)
-      go _ _ = pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration must be a nullary pattern-matching definition"))))
+        pure (deriveKernelOriginFromTree world env owner pm rawTree raw path)
+      go _ _ _ = pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration must be a nullary pattern-matching definition"))))
 
   ||| End-to-end sealed declaration derivation and admission matching A8's
   ||| `UOp.Schedule.Contraction` / `Array.Device` contract.
   export
   deriveAndAdmitKernel :
     (world : CheckedWorld) ->
+    (auth : KernelProducers) ->
     {0 gd : GlobalDef} ->
     (owner : Declaration world gd) ->
-    (ordinal : Nat) ->
     (mkIntent : (ord : KernelOrder) -> (spec : KernelConstruction) ->
                 Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
                        (\intent => intent.artifact = EmitKernel (constructKernel spec) ord)) ->
@@ -893,33 +1156,33 @@ namespace Lower
       (ord : KernelOrder ** spec : KernelConstruction **
        intent : Execution (kernelHardware ord) UOp.ExtSym.noImports **
        (ck : ConstructedKernel spec ** AdmittedKernel ord spec intent world)))
-  deriveAndAdmitKernel world owner ordinal mkIntent path = do
-    Right (ord ** spec ** site ** (localRoot, ck, origin)) <- deriveKernelOrigin world owner ordinal path
+  deriveAndAdmitKernel world auth owner mkIntent path = do
+    Right (ord ** spec ** (localRoot, ck, origin)) <- deriveKernelOrigin world auth owner path
       | Left err => pure (Left err)
     let Element intent intentEq = mkIntent ord spec
-    case admitKernel world owner localRoot site spec ord ck origin intent intentEq path of
+    case admitKernel world owner localRoot (kernelSiteOf owner) spec ord ck origin intent intentEq path of
       Left err => pure (Left err)
       Right admitted => pure (Right (ord ** spec ** intent ** (ck ** admitted)))
 
   ||| Exact-match issuer for `Array.Device.sourcesFromAdmitted`: rejects
-  ||| swapped same-signature declarations, swapped target/order, or
-  ||| unit-returning sources before admission.
+  ||| changed producers, rogue `fpContractStrict`, swapped same-signature
+  ||| declarations, swapped target/order, or unit-returning sources.
   export
   deriveAndAdmitExactKernel :
     (world : CheckedWorld) ->
+    (auth : KernelProducers) ->
     {0 gd : GlobalDef} ->
     (owner : Declaration world gd) ->
-    (ordinal : Nat) ->
     (ord : KernelOrder) ->
     (spec : KernelConstruction) ->
     (intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
     (0 intentEq : intent.artifact = EmitKernel (constructKernel spec) ord) ->
     (path : String) ->
     Core (Either FrontErr (AdmittedKernel ord spec intent world))
-  deriveAndAdmitExactKernel world owner ordinal ord spec intent intentEq path = do
-    Right (foundOrd ** foundSpec ** site ** (localRoot, ck, origin)) <- deriveKernelOrigin world owner ordinal path
+  deriveAndAdmitExactKernel world auth owner ord spec intent intentEq path = do
+    Right (foundOrd ** foundSpec ** (localRoot, ck, origin)) <- deriveKernelOrigin world auth owner path
       | Left err => pure (Left err)
     case (decEqKernelOrder foundOrd ord, decEqKernelConstruction foundSpec spec) of
-      (Yes Refl, Yes Refl) => pure (admitKernel world owner localRoot site spec ord ck origin intent intentEq path)
+      (Yes Refl, Yes Refl) => pure (admitKernel world owner localRoot (kernelSiteOf owner) spec ord ck origin intent intentEq path)
       (No _, _) => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration kernel order differs from requested order"))))
       (_, No _) => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "declaration kernel construction differs from requested spec"))))
