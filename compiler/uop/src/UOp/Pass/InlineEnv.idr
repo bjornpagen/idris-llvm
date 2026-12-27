@@ -44,8 +44,8 @@ public export Show InlineStats where
         ++ ",cafs=" ++ show s.cafsMemoized ++ ",joins=" ++ show s.joinsSimplified ++ ")"
 
 export
-reachableST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a)
-reachableST graph cap seeds order table = do
+reachablePartitionST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a, List FnId)
+reachablePartitionST graph cap seeds order table = do
   res <- visitOnceCheckedST cap (filter (within cap) seeds) (\fn => case !(lookupST table fn) of
     Nothing => pure []
     Just f => do
@@ -53,16 +53,22 @@ reachableST graph cap seeds order table = do
       targetsST (graph f).nodes (\callee => whenST (within cap callee) (ignore (pushSTVec ns callee)))
       toListSTVec ns)
   case res of
-    Left _ => pure []
-    Right live => map reverse $ foldListST (\out, fn => do
-      True <- memberVisited live fn | False => pure out
-      pure (maybe out (\f => f :: out) !(lookupST table fn))) [] order
+    Left _ => pure ([], order)
+    Right live => do
+      (kept, retired) <- foldListST (\(k, r), fn => do
+        True <- memberVisited live fn | False => pure (k, fn :: r)
+        pure (maybe k (\f => f :: k) !(lookupST table fn), r)) ([], []) order
+      pure (reverse kept, reverse retired)
 
-retire : (Demands, FnId -> Bool, UIRModule) -> UIRModule
-retire (owners, candidate, m) = runST (\s => do
+export
+reachableST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a)
+reachableST graph cap seeds order table = map Builtin.fst (reachablePartitionST graph cap seeds order table)
+
+export
+retireDetachedFns : (Demands, FnId -> Bool, UIRModule) -> (List FnGraph, List FnId)
+retireDetachedFns (owners, candidate, m) = runST (\s => do
   let seeds = map (.fnId) (filter (\f => not (candidate f.fnId && privateBoundary owners f.fnId)) m.fns)
-  fs <- reachableST {s} id m.nextFn seeds (map (.fnId) m.fns) !(indexFnsST m)
-  pure ({fns := fs} m))
+  reachablePartitionST {s} id m.nextFn seeds (map (.fnId) m.fns) !(indexFnsST m))
 
 export retireDetached : (Demands, FnId -> Bool, UIRModule) -> UIRModule
-retireDetached = retire
+retireDetached args@(_, _, m) = { fns := Builtin.fst (retireDetachedFns args) } m

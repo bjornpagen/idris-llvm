@@ -143,19 +143,43 @@ apply sources edits plan req = do
   _ <- replaceCall edits (retargetCall req.observe w req.args)
   pure ({ projected $= SM.insert req.original Nothing } next)
 
+public export
+record FoldSynthesis (0 before : UIRModule) where
+  constructor MkFoldSynthesis
+  afterMod     : UIRModule
+  observed     : List (FnGraph, Ty, FoldForm)
+  retiredIds   : List FnId
+  rewrittenIds : List FnId
+  0 generated  : List FnGraph
+  0 callerRel  : List (FnGraph, FnGraph)
+  0 sameRoots  : afterMod.roots = before.roots
+  0 sameSums   : afterMod.sums = before.sums
+
+record RewriteFoldAcc where
+  constructor MkRewriteFoldAcc
+  plan         : Maybe Plan
+  bodies       : List FnGraph
+  rewrittenIds : List FnId
+  0 callerRel  : List (FnGraph, FnGraph)
+
 -- The verified frame plan retains both the public and internal entry.
 -- No preliminary SCC walk is needed to predict their physical names.
-rewriteCaller : Sources -> Lazy Plan -> (Maybe Plan, List FnGraph) -> FnGraph -> (Maybe Plan, List FnGraph)
-rewriteCaller sources initial (plan, done) g = case requests sources g of
-  [] => (plan, g :: done)
+rewriteCaller : Sources -> Lazy Plan -> RewriteFoldAcc -> FnGraph -> RewriteFoldAcc
+rewriteCaller sources initial acc g = case requests sources g of
+  [] => { bodies $= (g ::) } acc
   sites => runST (\s => do
     edits <- callEdits {s} g
-    p <- foldListST (apply sources edits) (fromMaybe initial plan) sites
+    p <- foldListST (apply sources edits) (fromMaybe initial acc.plan) sites
     changed <- editedCalls edits g
-    pure (Just p, maybe g normalizeDenseIds changed :: done))
+    case changed of
+      Nothing => pure ({ plan := Just p, bodies $= (g ::) } acc)
+      Just raw =>
+        let after = normalizeDenseIds raw
+        in pure (MkRewriteFoldAcc (Just p) (after :: acc.bodies) (g.fnId :: acc.rewrittenIds) ((g, after) :: acc.callerRel)))
 
 export
-synthesizeFolds : PromotedCalls imports -> Maybe (UIRModule, List (FnGraph, Ty, FoldForm))
+synthesizeFolds : (calls : PromotedCalls imports) ->
+                  Maybe (FoldSynthesis (demandProgram (originalCalls calls)))
 synthesizeFolds calls = do
   let demands = originalCalls calls
   let m = demandProgram demands
@@ -166,14 +190,18 @@ synthesizeFolds calls = do
       sources = SourceGraph (SM.fromList (map (\f => (f.fnId, f)) m.fns)) folds demands
                             (count * length (SM.toList folds))
       start = delay (Workers count m.nextFn (moduleLabels m) SM.empty SS.empty [] SM.empty)
-  (Just plan, bodies) <- pure (foldl (rewriteCaller sources start) (Nothing, []) m.fns) | _ => Nothing
+  acc@(MkRewriteFoldAcc (Just plan) bodies rewrittenRev callerRelRev) <-
+    pure (foldl (rewriteCaller sources start) (MkRewriteFoldAcc Nothing [] [] []) m.fns)
+    | _ => Nothing
   guard (not (null plan.generated))
   let all = { fns := reverseOnto (reverse plan.generated) bodies, nextFn := plan.end } m
-      live = retireDetached (demands, (\fn => isJust (SM.lookup fn plan.projected)), all)
+      (liveFns, retiredIds) = retireDetachedFns (demands, (\fn => isJust (SM.lookup fn plan.projected)), all)
+      live = { fns := liveFns } all
       obligation = \f => do
         Just (ty, form) <- SM.lookup f.fnId plan.projected | Nothing => Nothing
         pure (f, ty, form)
-  pure (live, mapMaybe obligation live.fns)
+  pure (MkFoldSynthesis live (mapMaybe obligation liveFns) retiredIds
+          (reverse rewrittenRev) (reverse plan.generated) (reverse callerRelRev) Refl Refl)
   where
     observer : SM.SortedMap Nat SumMeta -> FnGraph -> Maybe (FnId, FoldSpec)
     observer sums g = do

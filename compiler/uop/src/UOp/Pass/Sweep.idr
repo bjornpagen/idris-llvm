@@ -2354,6 +2354,284 @@ data SimSweep : (0 imports : RustRegistry) -> (0 place : Maybe LayoutTable) -> (
   SimAdd : (0 g : FnGraph) -> (0 nonRoot : Not (Elem g.fnId (forget after.roots))) -> (0 origin : IntroReason) ->
            SimSweep imports place p q plain plans before after lBefore lAfter fs gs -> SimSweep imports place p q plain plans before after lBefore lAfter fs (g :: gs)
 
+-- ---------------------------------------------------------------------------
+-- 7b. Coupled multi-function revision algebra (HQ 16:46 / 17:00 / 17:06 UTC)
+-- ---------------------------------------------------------------------------
+
+public export
+data Perm : List a -> List a -> Type where
+  PermNil   : Perm [] []
+  PermSkip  : (0 x : a) -> Perm xs ys -> Perm (x :: xs) (x :: ys)
+  PermSwap  : (0 x, y : a) -> (0 xs : List a) -> Perm (x :: y :: xs) (y :: x :: xs)
+  PermTrans : Perm xs ys -> Perm ys zs -> Perm xs zs
+
+export
+0 permRefl : (0 xs : List a) -> Perm xs xs
+permRefl [] = PermNil
+permRefl (x :: xs) = PermSkip x (permRefl xs)
+
+export
+0 permSym : Perm xs ys -> Perm ys xs
+permSym PermNil = PermNil
+permSym (PermSkip x p) = PermSkip x (permSym p)
+permSym (PermSwap x y xs) = PermSwap y x xs
+permSym (PermTrans p q) = PermTrans (permSym q) (permSym p)
+
+export
+0 permElem : Perm xs ys -> Elem x xs -> Elem x ys
+permElem PermNil el = absurd el
+permElem (PermSkip _ _) Here = Here
+permElem (PermSkip _ p) (There el) = There (permElem p el)
+permElem (PermSwap _ _ _) Here = There Here
+permElem (PermSwap _ _ _) (There Here) = Here
+permElem (PermSwap _ _ _) (There (There el)) = There (There el)
+permElem (PermTrans p q) el = permElem q (permElem p el)
+
+export
+0 permElemRev : Perm xs ys -> Elem x ys -> Elem x xs
+permElemRev p el = permElem (permSym p) el
+
+public export
+data DistinctFnIds : List FnGraph -> Type where
+  DFNil  : DistinctFnIds []
+  DFCons : {0 f : FnGraph} -> {0 fs : List FnGraph} ->
+           (0 fresh : All (\g => Not (g.fnId = f.fnId)) fs) ->
+           DistinctFnIds fs -> DistinctFnIds (f :: fs)
+
+0 natEqSelf : (n : Nat) -> (n == n) = True
+natEqSelf Z = Refl
+natEqSelf (S k) = natEqSelf k
+
+0 natEqTrue : (a, b : Nat) -> (a == b) = True -> a = b
+natEqTrue Z Z _ = Refl
+natEqTrue (S a) (S b) eq = cong S (natEqTrue a b eq)
+natEqTrue Z (S _) eq = absurd eq
+natEqTrue (S _) Z eq = absurd eq
+
+0 eqIdSelf : (x : Id space) -> (x == x) = True
+eqIdSelf x = natEqSelf x.ordinal
+
+0 eqIdFalse : (x, y : Id space) -> Not (x = y) -> (x == y) = False
+eqIdFalse x y neq with (x.ordinal == y.ordinal) proof eq
+  _ | False = Refl
+  _ | True  = void (neq (ordinalInjective (natEqTrue x.ordinal y.ordinal eq)))
+
+export
+0 findUniqueFn : (fs : List FnGraph) -> DistinctFnIds fs -> (f : FnGraph) -> Elem f fs ->
+                 (rid : FnId) -> f.fnId = rid -> find (\g => g.fnId == rid) fs = Just f
+findUniqueFn [] _ _ el _ _ = absurd el
+findUniqueFn (x :: xs) (DFCons _ _) x Here rid eq with (x.fnId == rid) proof cmp
+  _ | True  = Refl
+  _ | False = absurd (trans (sym (rewrite eq in eqIdSelf rid)) cmp)
+findUniqueFn (x :: xs) (DFCons fresh rest) f (There el) rid eq =
+  let 0 neq : Not (x.fnId = f.fnId) = allElemGet fresh el
+      0 xNeq : Not (x.fnId = rid) = \h => neq (trans h (sym eq))
+      0 xFalse : (x.fnId == rid) = False = eqIdFalse x.fnId rid xNeq
+  in rewrite xFalse in findUniqueFn xs rest f el rid eq
+
+public export
+0 nodeAllocatesSumOp : Nat -> Instruction -> Bool
+nodeAllocatesSumOp _   (InstCon _ _ StaticCell) = False
+nodeAllocatesSumOp sid (InstCon s _ _)          = s == sid
+nodeAllocatesSumOp sid (InstReuse s _ _)        = s == sid
+nodeAllocatesSumOp _   _                        = False
+
+public export
+0 NotAllocatesSumOp : (0 sid : Nat) -> UOpNode -> Type
+NotAllocatesSumOp sid nd = nodeAllocatesSumOp sid nd.instr = False
+
+public export
+0 StrictSoleCallNode : (0 target, ownerId : FnId) -> (0 siteId : UOpId) ->
+                       FnGraph -> UOpNode -> Type
+StrictSoleCallNode target ownerId siteId fg nd =
+  case directCall nd of
+    Nothing => ()
+    Just ct => if ct.callee == target
+                 then Either (fg.fnId = target, ct.kind = TailCall)
+                             (fg.fnId = ownerId, nd.nodeId = siteId, ct.kind = DirectCall)
+                 else ()
+
+public export
+0 OnlyTailCallNode : (0 target : FnId) -> FnGraph -> UOpNode -> Type
+OnlyTailCallNode target fg nd =
+  case directCall nd of
+    Nothing => ()
+    Just ct => if ct.callee == target then ct.kind = TailCall else ()
+
+public export
+record CoupledTransferEdit (0 imports : RustRegistry) (0 p, q : Phase) (0 plain : List Nat)
+                           (0 before, after : UIRModule)
+                           (0 lBefore : LinkedProof p imports before)
+                           (0 lAfter  : LinkedProof q imports after) where
+  constructor MkCoupledTransferEdit
+  0 callerBefore   : FnGraph
+  0 callerAfter    : FnGraph
+  0 workerBefore   : FnGraph
+  0 workerAfter    : FnGraph
+  0 sid            : Nat
+  0 beforeSiteId   : UOpId
+  0 afterSiteId    : UOpId
+  0 packRen        : List (UOpId, UOpId)
+  0 distinct       : Not (callerBefore.fnId = workerBefore.fnId)
+  0 sameCallerId   : callerAfter.fnId = callerBefore.fnId
+  0 sameWorkerId   : workerAfter.fnId = workerBefore.fnId
+  0 workerNonRoot  : Not (Elem workerBefore.fnId (forget before.roots))
+  0 callerParamsEq : callerAfter.params = callerBefore.params
+  0 callerRetEq    : callerAfter.retTy = callerBefore.retTy
+  0 workerOldRet   : workerBefore.retTy = TSum sid
+  0 workerNewRet   : workerAfter.retTy = callerBefore.retTy
+  0 workerNotSum   : (workerAfter.retTy == TSum sid) = False
+  0 noRebuiltSum   : All (NotAllocatesSumOp sid) workerAfter.nodes
+  0 observedSite   : (nd : UOpNode ** (Elem nd callerBefore.nodes, nd.nodeId = beforeSiteId,
+                                       directCall nd = Just (MkCallTarget DirectCall workerBefore.fnId)))
+  0 soleBefore     : All (\fg => All (StrictSoleCallNode workerBefore.fnId callerBefore.fnId beforeSiteId fg) fg.nodes) before.fns
+  0 sitePacked     : lookup beforeSiteId packRen = Just afterSiteId
+  0 tailSite       : (nd : UOpNode ** (Elem nd callerAfter.nodes, nd.nodeId = afterSiteId,
+                                       directCall nd = Just (MkCallTarget TailCall workerBefore.fnId)))
+  0 onlyTailAfter  : All (\fg => All (OnlyTailCallNode workerBefore.fnId fg) fg.nodes) after.fns
+  0 callerObs      : FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) callerBefore callerAfter
+
+public export
+data CoupledEntry : (0 imports : RustRegistry) -> (0 p, q : Phase) -> (0 plain : List Nat) ->
+                    (0 before, after : UIRModule) ->
+                    (0 lBefore : LinkedProof p imports before) -> (0 lAfter : LinkedProof q imports after) ->
+                    (0 bs, as : List FnGraph) -> Type where
+  CEKeep : (0 f : FnGraph) ->
+           (0 bodyObs : FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) f f) ->
+           CoupledEntry imports p q plain before after lBefore lAfter [f] [f]
+  CECaller : (0 beforeFn, afterFn : FnGraph) ->
+             (0 sameId : afterFn.fnId = beforeFn.fnId) ->
+             (0 sameParams : afterFn.params = beforeFn.params) ->
+             (0 sameRet : afterFn.retTy = beforeFn.retTy) ->
+             (0 bodyObs : FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) beforeFn afterFn) ->
+             CoupledEntry imports p q plain before after lBefore lAfter [beforeFn] [afterFn]
+  CECoupledTransfer : (0 edit : CoupledTransferEdit imports p q plain before after lBefore lAfter) ->
+                      CoupledEntry imports p q plain before after lBefore lAfter
+                                   [edit.callerBefore, edit.workerBefore]
+                                   [edit.callerAfter, edit.workerAfter]
+  CERetire : (0 f : FnGraph) ->
+             (0 nonRoot : Not (Elem f.fnId (forget before.roots))) ->
+             (0 dead : UnreferencedIn f.fnId after.fns) ->
+             CoupledEntry imports p q plain before after lBefore lAfter [f] []
+  CEGenerate : (0 g : FnGraph) ->
+               (0 nonRoot : Not (Elem g.fnId (forget before.roots))) ->
+               (0 origin : IntroReason) ->
+               CoupledEntry imports p q plain before after lBefore lAfter [] [g]
+
+public export
+data CoupledPlan : (0 imports : RustRegistry) -> (0 p, q : Phase) -> (0 plain : List Nat) ->
+                   (0 before, after : UIRModule) ->
+                   (0 lBefore : LinkedProof p imports before) -> (0 lAfter : LinkedProof q imports after) ->
+                   (0 bs, as : List FnGraph) -> Type where
+  CPNil  : CoupledPlan imports p q plain before after lBefore lAfter [] []
+  CPCons : {0 bs, as, bsRest, asRest : List FnGraph} ->
+           (0 entry : CoupledEntry imports p q plain before after lBefore lAfter bs as) ->
+           (0 rest  : CoupledPlan imports p q plain before after lBefore lAfter bsRest asRest) ->
+           CoupledPlan imports p q plain before after lBefore lAfter (bs ++ bsRest) (as ++ asRest)
+
+0 elemAppendSplit : {0 xs, ys : List a} -> Elem x (xs ++ ys) -> Either (Elem x xs) (Elem x ys)
+elemAppendSplit {xs = []} el = Right el
+elemAppendSplit {xs = _ :: _} Here = Left Here
+elemAppendSplit {xs = _ :: _} (There el) = case elemAppendSplit el of
+  Left l  => Left (There l)
+  Right r => Right r
+
+0 coupledPlanRootIn :
+  {0 imports : RustRegistry} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
+  {0 before, after : UIRModule} ->
+  {0 lBefore : LinkedProof p imports before} -> {0 lAfter : LinkedProof q imports after} ->
+  {0 bs, as : List FnGraph} ->
+  CoupledPlan imports p q plain before after lBefore lAfter bs as ->
+  (f1 : FnGraph) -> Elem f1 bs -> (rid : FnId) -> f1.fnId = rid -> Elem rid (forget before.roots) ->
+  (f2 : FnGraph ** (Elem f2 as, f2.fnId = rid, f2.params = f1.params, f2.retTy = f1.retTy,
+                    FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) f1 f2))
+coupledPlanRootIn CPNil _ el _ _ _ = absurd el
+coupledPlanRootIn (CPCons entry rest) f1 el rid idEq isRoot = case elemAppendSplit el of
+  Right elR =>
+    let (f2 ** (elA, eq2, ps2, rt2, law)) = coupledPlanRootIn rest f1 elR rid idEq isRoot
+    in (f2 ** (elemAppendRight as elA, eq2, ps2, rt2, law))
+  Left elL => case entry of
+    CEKeep f law => case elL of
+      Here => (f ** (elemAppendLeft Here, idEq, Refl, Refl, law))
+    CECaller bf af sameId sameParams sameRet law => case elL of
+      Here => (af ** (elemAppendLeft Here, trans sameId idEq, sameParams, sameRet, law))
+    CECoupledTransfer edit => case elL of
+      Here => (edit.callerAfter ** (elemAppendLeft Here, trans edit.sameCallerId idEq, edit.callerParamsEq, edit.callerRetEq, edit.callerObs))
+      There Here => absurd (edit.workerNonRoot (rewrite idEq in isRoot))
+    CERetire _ nonRoot _ => case elL of
+      Here => absurd (nonRoot (rewrite idEq in isRoot))
+    CEGenerate _ _ _ => absurd elL
+
+export
+0 coupledStepRootMatch :
+  {0 imports : RustRegistry} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
+  {0 before, after : UIRModule} ->
+  {0 lBefore : LinkedProof p imports before} -> {0 lAfter : LinkedProof q imports after} ->
+  {0 bFns, aFns : List FnGraph} ->
+  (0 rootsInBefore : All (\rid => Exists (\f => (Elem f before.fns, f.fnId = rid))) (forget before.roots)) ->
+  (0 uniqBefore : DistinctFnIds before.fns) ->
+  (0 uniqAfter : DistinctFnIds after.fns) ->
+  (0 beforePart : Perm bFns before.fns) ->
+  (0 afterPart : Perm aFns after.fns) ->
+  (0 plan : CoupledPlan imports p q plain before after lBefore lAfter bFns aFns) ->
+  (rid : FnId) -> (0 isRoot : Elem rid (forget before.roots)) ->
+  (f1 : FnGraph ** f2 : FnGraph **
+    ( find (\g => g.fnId == rid) before.fns = Just f1
+    , find (\g => g.fnId == rid) after.fns = Just f2
+    , f2.params = f1.params
+    , f2.retTy = f1.retTy
+    , Elem f1 before.fns
+    , FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) f1 f2 ))
+coupledStepRootMatch rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot =
+  let 0 Evidence f1 (el1, id1) = allElemGet rootsInBefore isRoot
+      0 el1B = permElemRev beforePart el1
+      0 (f2 ** (el2A, id2, psEq, rtEq, law)) = coupledPlanRootIn plan f1 el1B rid id1 isRoot
+      0 el2 = permElem afterPart el2A
+      0 hit1 = findUniqueFn before.fns uniqBefore f1 el1 rid id1
+      0 hit2 = findUniqueFn after.fns uniqAfter f2 el2 rid id2
+  in (f1 ** f2 ** (hit1, hit2, psEq, rtEq, el1, law))
+
+export
+0 coupledStepObs :
+  {0 imports : RustRegistry} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
+  {0 before, after : UIRModule} ->
+  {0 lBefore : LinkedProof p imports before} -> {0 lAfter : LinkedProof q imports after} ->
+  {0 bFns, aFns : List FnGraph} ->
+  (0 rootsInBefore : All (\rid => Exists (\f => (Elem f before.fns, f.fnId = rid))) (forget before.roots)) ->
+  (0 uniqBefore : DistinctFnIds before.fns) ->
+  (0 uniqAfter : DistinctFnIds after.fns) ->
+  (0 beforePart : Perm bFns before.fns) ->
+  (0 afterPart : Perm aFns after.fns) ->
+  (0 plan : CoupledPlan imports p q plain before after lBefore lAfter bFns aFns) ->
+  LinkedModuleObs (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter)
+coupledStepObs rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot =
+  let 0 (f1 ** f2 ** (hit1, hit2, _, _, el1, law)) =
+        coupledStepRootMatch rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot
+  in rewrite hit1 in rewrite hit2 in fnModLawToRootObs el1 law
+
+export
+0 coupledStepRootAbi :
+  {0 imports : RustRegistry} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
+  {0 before, after : UIRModule} ->
+  {0 lBefore : LinkedProof p imports before} -> {0 lAfter : LinkedProof q imports after} ->
+  {0 bFns, aFns : List FnGraph} ->
+  (0 rootsInBefore : All (\rid => Exists (\f => (Elem f before.fns, f.fnId = rid))) (forget before.roots)) ->
+  (0 uniqBefore : DistinctFnIds before.fns) ->
+  (0 uniqAfter : DistinctFnIds after.fns) ->
+  (0 beforePart : Perm bFns before.fns) ->
+  (0 afterPart : Perm aFns after.fns) ->
+  (0 plan : CoupledPlan imports p q plain before after lBefore lAfter bFns aFns) ->
+  (rid : FnId) -> (0 isRoot : Elem rid (forget before.roots)) ->
+  (f1 : FnGraph ** f2 : FnGraph **
+    ( find (\g => g.fnId == rid) before.fns = Just f1
+    , find (\g => g.fnId == rid) after.fns = Just f2
+    , f2.params = f1.params
+    , f2.retTy = f1.retTy ))
+coupledStepRootAbi rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot =
+  let 0 (f1 ** f2 ** (hit1, hit2, psEq, rtEq, _, _)) =
+        coupledStepRootMatch rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot
+  in (f1 ** f2 ** (hit1, hit2, psEq, rtEq))
+
 data Sweep : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List Nat) ->
              (0 stable, task : FnGraph -> Type) -> (0 input, rest, rev : List FnGraph) -> Type where
   Begin : Sweep place p plain a b xs xs []
@@ -2408,6 +2686,19 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
                (0 sim : SimSweep imports pl p q (plainAt pl hw before) plans before after linkedBefore linkedAfter before.fns after.fns) ->
                (0 law : LinkedModuleObs (MkLinkedMod {plain = plainAt pl hw before} before linkedBefore)
                                         (MkLinkedMod {plain = plainAt pl hw before} after linkedAfter)) -> Revision src pl pl p q before after
+  CoupledStep : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
+                {0 bFns, aFns : List FnGraph} ->
+                (0 phaseOk : PhaseStep pl p q before after) ->
+                (0 linkedBefore : LinkedProof p imports before) ->
+                (0 linkedAfter : LinkedProof q imports after) ->
+                (0 sameRoots : after.roots = before.roots) ->
+                (0 rootsInBefore : All (\rid => Exists (\f => (Elem f before.fns, f.fnId = rid))) (forget before.roots)) ->
+                (0 uniqBefore : DistinctFnIds before.fns) ->
+                (0 uniqAfter : DistinctFnIds after.fns) ->
+                (0 beforePart : Perm bFns before.fns) ->
+                (0 afterPart : Perm aFns after.fns) ->
+                (0 plan : CoupledPlan imports p q (plainAt pl hw before) before after linkedBefore linkedAfter bFns aFns) ->
+                Revision src pl pl p q before after
   NoClosures : (0 src : SourceGraph hw imports) -> (0 idle : defuncIdle src.input.mod = True) ->
                Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod src.input.mod
   NoPulls : {0 m : UIRModule} -> (0 linked : LinkedProof PhPostDefunc imports m) ->
@@ -2440,6 +2731,7 @@ revisionRoots (Still _) = Refl
 revisionRoots (Chain l r) = trans (revisionRoots r) (revisionRoots l)
 revisionRoots (Bodies _ _) = Refl
 revisionRoots (ModuleStep _ _ _ _ _ same _ _) = same
+revisionRoots (CoupledStep _ _ _ same _ _ _ _ _ _) = same
 revisionRoots (NoClosures _ _) = Refl
 revisionRoots (NoPulls _ _) = Refl
 revisionRoots (CompleteArrays prev _) = revisionRoots prev
@@ -2492,6 +2784,22 @@ export
                                               (MkLinkedMod {plain = plainAt pl hw before} after linkedAfter)) ->
                      Revision src pl pl p q before after
 commitModuleStep = ModuleStep
+
+export
+0 commitCoupledStep : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
+                      {0 bFns, aFns : List FnGraph} ->
+                      (0 phaseOk : PhaseStep pl p q before after) ->
+                      (0 linkedBefore : LinkedProof p imports before) ->
+                      (0 linkedAfter : LinkedProof q imports after) ->
+                      (0 sameRoots : after.roots = before.roots) ->
+                      (0 rootsInBefore : All (\rid => Exists (\f => (Elem f before.fns, f.fnId = rid))) (forget before.roots)) ->
+                      (0 uniqBefore : DistinctFnIds before.fns) ->
+                      (0 uniqAfter : DistinctFnIds after.fns) ->
+                      (0 beforePart : Perm bFns before.fns) ->
+                      (0 afterPart : Perm aFns after.fns) ->
+                      (0 plan : CoupledPlan imports p q (plainAt pl hw before) before after linkedBefore linkedAfter bFns aFns) ->
+                      Revision src pl pl p q before after
+commitCoupledStep = CoupledStep
 
 export
 0 unchanged : (0 linked : LinkedProof p imports m) -> Revision src pl pl p p m m
