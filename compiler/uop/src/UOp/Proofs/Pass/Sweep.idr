@@ -234,32 +234,32 @@ failing "Mismatch between"
 -- Proved-once operational laws for CAF memoization wrap and tail-to-call
 -- ---------------------------------------------------------------------------
 
+0 decEqTyRefl : (t : Ty) -> decEqTy t t = Yes Refl
+decEqTyRefl t with (decEqTy t t) proof ok
+  _ | No no = void (no Refl)
+  _ | Yes Refl = ok
+
+public export
+0 CafForceEq : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
+               (prog : List FnGraph) -> (self : FnGraph) -> (h : Heap) -> Type
+CafForceEq retTy oldRoot newRoot mId fId prog self h =
+  next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+    [(TMemo retTy ** VMemo (At h.next))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))
+    = Apart self oldRoot [] (put {k = Memos retTy} (At h.next) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h)))
+        (\v, h2 => orFault h2 (do
+          x <- found retTy (Leaving oldRoot) v
+          (_, cache) <- contents {k = Memos retTy} (At h.next) h2
+          map (x,) (dupVal (retTy ** x) (cache (Forced {t = retTy} x)))))
+
 public export
 0 CafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) -> Type
 CafWrapSteps retTy oldRoot newRoot mId fId rId =
   (prog : List FnGraph) -> (self : FnGraph) -> (h : Heap) ->
   ( next prog self (mkStmtNode mId (TMemo retTy) newRoot [] (InstMemoDelay True oldRoot)).node [] h
       = Done (Right (VMemo (At h.next), snd (allocMemo {t = retTy} (Delayed self oldRoot []) h)))
-  , next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
-      [(TMemo retTy ** VMemo (At h.next))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))
-      = Apart self oldRoot [] (put (At h.next) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h)))
-          (\v, h2 => orFault h2 (do
-            x <- found retTy (Leaving oldRoot) v
-            (_, cache) <- contents (the (Addr (Memos retTy)) (At h.next)) h2
-            map (x,) (dupVal (retTy ** x) (cache (Forced x)))))
+  , CafForceEq retTy oldRoot newRoot mId fId prog self h
   , (v : Val) -> next prog self (mkTermNode rId newRoot [fId] InstReturn).node [v] h
       = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
-
-0 CafForceEq : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
-              (prog : List FnGraph) -> (self : FnGraph) -> (h : Heap) -> Type
-CafForceEq retTy oldRoot newRoot mId fId prog self h =
-  next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
-    [(TMemo retTy ** VMemo (At h.next))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))
-    = Apart self oldRoot [] (put (At h.next) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h)))
-        (\v, h2 => orFault h2 (do
-          x <- found retTy (Leaving oldRoot) v
-          (mc, cache) <- contents (the (Addr (Memos retTy)) (At h.next)) h2
-          map (x,) (dupVal (retTy ** x) (cache (Forced {t = retTy} x)))))
 
 0 cafForceStep : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
                  (prog : List FnGraph) -> (self : FnGraph) -> (nx : Nat) ->
@@ -270,15 +270,14 @@ CafForceEq retTy oldRoot newRoot mId fId prog self h =
                  (0 ok : decEqTy retTy retTy = Yes Refl) ->
                  (0 eqNx : (nx == nx) = True) ->
                  CafForceEq retTy oldRoot newRoot mId fId prog self (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
-cafForceStep _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ok eqNx = rewrite ok in rewrite eqNx in Refl
+cafForceStep _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ok eqNx =
+  rewrite ok in rewrite eqNx in rewrite ok in Refl
 
 export
 0 cafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
                  CafWrapSteps retTy oldRoot newRoot mId fId rId
-cafWrapSteps retTy oldRoot newRoot mId fId rId prog self (MkHeap nx objs cs frs tr am rc unc)
-  with (decEqTy retTy retTy) proof ok
-  _ | No no = void (no Refl)
-  _ | Yes Refl = (Refl, cafForceStep retTy oldRoot newRoot mId fId prog self nx objs cs frs tr am rc unc ok (equalNatSelf nx), \_ => Refl)
+cafWrapSteps retTy oldRoot newRoot mId fId rId prog self (MkHeap nx objs cs frs tr am rc unc) =
+  (Refl, cafForceStep retTy oldRoot newRoot mId fId prog self nx objs cs frs tr am rc unc (decEqTyRefl retTy) (equalNatSelf nx), \_ => Refl)
 
 failing "Mismatch between"
   0 negCafWrapWrongRoot : (retTy : Ty) -> (r1, r2, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
