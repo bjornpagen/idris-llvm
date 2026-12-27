@@ -577,7 +577,7 @@ wireParameterRoundtrip (t, m) = do
   Right (Back (\rest => rewrite ahead ty [ownershipCode m] rest in
     rewrite codeTableRoundtrip ownershipCode ownershipModes Refl m (elemOwn m) in Refl))
   where
-    0 elemOwn : (x : OwnershipMode) -> Elem x ownershipModes
+    0 elemOwn : (x : OwnershipMode) -> Elem x UOp.ExtSym.ownershipModes
     elemOwn Borrow = Here
     elemOwn Owned  = There Here
     elemOwn Unique = There (There Here)
