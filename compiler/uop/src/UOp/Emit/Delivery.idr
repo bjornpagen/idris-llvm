@@ -120,16 +120,17 @@ capture use hw path source _ = do
       let tmp = path ++ ".tmp." ++ show pid
           abort : CompileError -> Build a
           abort err = liftIO (ignore (removeFile tmp)) >> throwE err
+          checkWritten : (CompileError -> Build ()) -> String -> Build ()
+          checkWritten fail file = do
+            Right ok <- liftIO (verifyAt file buf used)
+              | Left err => fail (FileFailed (OpenRequest path) err)
+            unless ok (fail (ArtifactWriteFailed path))
       Right () <- liftIO (mapFst fst <$> writeBufferToFile tmp buf used)
         | Left err => abort (FileFailed (WriteRequest path) err)
-      Right ok <- liftIO (verifyAt tmp buf used)
-        | Left err => abort (FileFailed (OpenRequest path) err)
-      unless ok (abort (ArtifactWriteFailed path))
+      checkWritten abort tmp
       Right _ <- liftIO (runCommand "publish request" "" ["/bin/mv", "-f", "--", tmp, path])
         | Left err => abort (ToolFailed err)
-      Right published <- liftIO (verifyAt path buf used)
-        | Left err => throwE (FileFailed (OpenRequest path) err)
-      unless published (throwE (ArtifactWriteFailed path))
+      checkWritten throwE path
 
     writeFns : Buffer -> Int -> Int -> List FnGraph -> Build ()
     writeFns buf _ used [] = case use of

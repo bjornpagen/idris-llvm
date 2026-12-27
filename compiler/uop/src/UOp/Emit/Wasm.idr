@@ -23,7 +23,6 @@ import UOp.Emit.Stack
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
-import UOp.TargetProofs
 import UOp.Types
 
 %hide Prelude.(>>)

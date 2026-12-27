@@ -129,12 +129,7 @@ claimReleaseSums layIds seen (g :: gs) =
          >>= \(seen', _) => claimReleaseSums layIds seen' gs
 
 isPinnedFn : List1 FnId -> FnGraph -> Bool
-isPinnedFn roots g = elem g.fnId roots || any isCaf g.nodes
-  where
-    isCaf : UOpNode -> Bool
-    isCaf nd = case nd.instr of
-      InstAlloc AllocCaf => True
-      _                  => False
+isPinnedFn roots g = elem g.fnId roots || any (\nd => nd.instr == InstAlloc AllocCaf) g.nodes
 
 ||| Structural integrity check for an ordered CGU shard partition:
 ||| non-empty, indices strictly `0..n-1`, valid non-empty leaf roles, every entry

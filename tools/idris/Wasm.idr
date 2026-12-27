@@ -8,7 +8,6 @@ import Data.Buffer
 import Data.List
 import Data.String
 import System
-import System.Directory
 import System.File
 import System.File.Buffer
 
@@ -150,9 +149,7 @@ observed mode expected (handle :: input :: status :: output :: len :: payload ::
 observed _ _ _ = False
 
 issue : String -> IO Bool
-issue msg = do
-  ignore (fPutStrLn stderr ("wasm-library: " ++ msg))
-  pure False
+issue msg = fPutStrLn stderr ("wasm-library: " ++ msg) $> False
 
 send : File -> List Call -> IO Bool
 send f [] = pure True
@@ -189,15 +186,12 @@ record Driver where
   compiler, packages, fixture, tmp : String
   budget : Budget
 
-target : List String
-target = ["--target", "wasm64-unknown-unknown"]
-
 execute : Driver -> List String -> IO (Either Outcome Step)
 execute d args = invoke d.budget "wasm-library" d.tmp "/dev/null"
                   (d.tmp ++ "/out") (d.tmp ++ "/err") args
 
 compile : Driver -> List String -> IO (Either Outcome Step)
-compile d args = execute d (d.compiler :: target ++ args)
+compile d args = execute d (d.compiler :: "--target" :: "wasm64-unknown-unknown" :: args)
 
 replayWith : Driver -> List String -> String -> IO (Either Outcome Step)
 replayWith d srcArgs reqPath =
@@ -291,10 +285,10 @@ rejectReplay d mode srcArgs beforeWasm reqName contents = do
   if not (res.status > 0 && res.status < 128 && isInfixOf staleMsg msg)
     then issue ("expected clean rejection: " ++ msg)
     else case mode of
-      Cold => map not (exists out)
-      Warm => do
-        True <- exists out | False => issue "warm invalid replay deleted existing module"
-        (== beforeWasm) <$> bytes out
+      Cold => if !(exists out) then issue "cold invalid replay created module" else pure True
+      Warm => if not !(exists out) then issue "warm invalid replay deleted existing module"
+              else if !(bytes out) == beforeWasm then pure True
+              else issue "warm invalid replay mutated existing module"
 
 checkPositiveReplay : Driver -> ReplayMode -> List String -> String -> IO Bool
 checkPositiveReplay d mode srcArgs reqName = do
@@ -363,11 +357,10 @@ check d = allM id
 export
 run : List String -> IO Bool
 run [compiler, packages] = do
-  Just cwd <- currentDir | Nothing => issue "missing current directory"
   Just timer <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => issue "missing IDRIS_LLVM_TIMEOUT"
-  (== 0) <$> scratch (\tmp => do
-    let path = \s => if isPrefixOf "/" s then s else cwd ++ "/" ++ s
-    ok <- check (Toolchain (path compiler) (path packages) (cwd ++ "/tests/wasm-library")
-                 tmp (Limit timer 30))
-    pure (if ok then 0 else 1))
+  comp <- absolute compiler
+  pkgs <- absolute packages
+  fix  <- absolute "tests/wasm-library"
+  (== 0) <$> scratch (\tmp => map (\ok => if ok then 0 else 1)
+    (check (Toolchain comp pkgs fix tmp (Limit timer 30))))
 run _ = issue "expected compiler and package prefix"
