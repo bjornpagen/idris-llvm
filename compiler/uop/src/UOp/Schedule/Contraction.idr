@@ -34,6 +34,7 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Pipeline
+import UOp.Pass.Rangeify
 import UOp.Schedule.Apply
 import UOp.Schedule.Legality
 import UOp.Schedule.Search
@@ -351,7 +352,7 @@ binary fg ty op u = do
 inputMap : FnGraph -> UOpId -> UOpId -> UOpId -> Maybe (Nat, Nat, Nat)
 inputMap fg i j addr = do
   let Nothing = rowPitch (node fg) i j addr
-        | Just pitch => [| (,,) (pure 0) (constant fg pitch) (pure 1) |]
+        | Just pitch => map (\p => (0, p, 1)) (constant fg pitch)
   (base, offset) <- binary fg i64 AluAdd addr
   (row, col) <- binary fg i64 AluAdd base
   (x, rs) <- binary fg i64 AluMul row
@@ -524,12 +525,14 @@ record DenseBounds where
 ||| carries its own width and has no leading-dimension expression.
 export
 productBounds : Applicative f => (UOpId -> f AffineBound) -> ContractionDesc -> f DenseBounds
-productBounds bound d =
-  let rhs = case d.rhsStorage of
-              RhsStrided tr pitch => RhsStrided tr <$> bound pitch
-              RhsBlockedN width => pure (RhsBlockedN width)
-  in [| MkDenseBounds (bound d.mExtent) (bound d.nExtent) (bound d.kExtent)
-                      (bound d.lhsStride) rhs (bound d.outStride) |]
+productBounds {f} bound d =
+  let ap : {a, b : Type} -> f (a -> b) -> f a -> f b
+      ap = Prelude.Interfaces.(<*>)
+      rhs = case d.rhsStorage of
+              RhsStrided tr pitch => map (RhsStrided tr) (bound pitch)
+              RhsBlockedN width => Prelude.Interfaces.pure (RhsBlockedN width)
+  in ap (ap (ap (ap (ap (map MkDenseBounds (bound d.mExtent)) (bound d.nExtent)) (bound d.kExtent))
+                (bound d.lhsStride)) rhs) (bound d.outStride)
 
 directBounds : FnGraph -> ContractionDesc -> Either ContractionReject DenseBounds
 directBounds fg vc = do
@@ -719,7 +722,7 @@ record Admission (0 order : KernelOrder) (0 entry : FnGraph) (0 form : KernelFor
 export
 data VerifiedKernel : Type where
   Checked : (0 order : KernelOrder) -> (fg : FnGraph) -> (form : KernelForm) -> Admission order fg form ->
-            (0 owned : portModes (maybe [] id (entryArgs fg)) form = True) -> VerifiedKernel
+            (0 owned : portModes (fromMaybe [] (entryArgs fg)) form = True) -> VerifiedKernel
 
 export
 0 kernelOrder : VerifiedKernel -> KernelOrder
@@ -768,11 +771,11 @@ verifySource order input src bound permit with (prepareArrays OptNotesOff (kerne
   _ | Right plan with ((arrayModule plan).fns) proof exact
     _ | [entry] with (inspect input entry) proof matched
       _ | Left err = Left err
-      _ | Right (form, axes) = case decideBool (portModes (maybe [] id (entryArgs entry)) form) of
+      _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] (entryArgs entry)) form) of
         IsFalse _ => Left BadPorts
         IsTrue owned =>
-          let admitted = Planned src input bound permit plan scheduled exact axes matched
-          in Right (Element (Checked order entry form admitted owned) ((Refl, Refl, Refl), Refl))
+          Right (Element (Checked order entry form (Planned src input bound permit plan scheduled exact axes matched) owned)
+                         ((Refl, Refl, Refl), Refl))
     _ | _ = Left NotClosed
 
 ||| Authorized kernel source carrying an output `Permission` from `UOp.Emit.Delivery`.
