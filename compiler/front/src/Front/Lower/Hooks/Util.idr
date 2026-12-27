@@ -55,7 +55,7 @@ lowerConstant _ c      b = ok (emitConst (fromMaybe CUnit (constToUOp c)) b)
 
 public export
 lowerExprListH : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> List (Term vars, Ty) ->
-                 FnBuilder -> LowerM (List UOpId, FnBuilder)
+                 FnBuilder -> LowerM {world} (List UOpId, FnBuilder)
 lowerExprListH _ _ _ [] b = ok ([], b)
 lowerExprListH cb fc lenv ((t, ty) :: rs) b0 =
   bindL (lowerExprU cb fc lenv t ty b0) $ \(u, b1) =>
@@ -180,7 +180,7 @@ abstractRemaining _ _ _ _ _ (S _) _ = MissingBinder
 ||| or dropping supplied arguments.
 public export
 lowerPartialApp : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> NameType -> Name -> Nat -> List (Term vars) ->
-                  LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+                  LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
   defs <- get Ctxt
   Just gd <- lookupCtxtExact fullN defs.gamma
@@ -302,7 +302,7 @@ public export
 lowerWithIOVect : {0 world : CheckedWorld} -> {0 n : Nat} -> LowerCallbacks world -> FC -> LocalEnv vars -> Vect n (Term vars, Ty) ->
                   List (Term vars) -> Ty ->
                   (Vect n UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
-                  FnBuilder -> LowerM (UOpId, FnBuilder)
+                  FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerWithIOVect cb fc lenv inputs [] expTy emit b =
   bindL (lowerExprVect (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs b) $ \pair =>
   captureIO fc inputs expTy emit (ioMismatch fc) (fst pair) (snd pair)

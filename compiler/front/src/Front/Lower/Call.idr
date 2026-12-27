@@ -487,7 +487,7 @@ isUntrustedOpenFinCall tm = case fst (unwindApp tm) of
 ||| Classify and lower a `Let`/`PLet`/beta-reduced `Lam` argument into a `LocalVal`.
 public export
 bindLocalArg : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
-               FnBuilder -> LowerM (LocalVal, FnBuilder)
+               FnBuilder -> LowerM {world} (LocalVal, FnBuilder)
 bindLocalArg cb fc lenv rig val ty b0 =
   if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
   else let closedTy = substStaticEnv lenv ty in
@@ -503,7 +503,7 @@ bindLocalArg cb fc lenv rig val ty b0 =
 ||| evaluation of unused inert pattern/as-pattern reconstructions.
 public export
 bindLetArg : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
-             Term (x :: rest) -> FnBuilder -> LowerM (LocalVal, FnBuilder)
+             Term (x :: rest) -> FnBuilder -> LowerM {world} (LocalVal, FnBuilder)
 bindLetArg cb fc lenv rig val ty sc b0 =
   -- `bindLocalArg` keeps an erased value static.
   if !(if isErased rig || isLinear rig || NatSet.elem 0 (liveFreeIndicesSet 0 sc) then pure False else inertValue lenv val)
@@ -533,7 +533,7 @@ invalidApplication fc t = failE (refuse RefType fc ("unexpected application of "
 
 public export
 applyClosureArgs : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> UOpId -> Ty ->
-                   List (Term vars) -> FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
+                   List (Term vars) -> FnBuilder -> LowerM {world} (UOpId, Ty, FnBuilder)
 applyClosureArgs _ _ _ curUid curTy [] b = ok (curUid, curTy, b)
 applyClosureArgs cb fc lenv curUid curTy@(TSum sid) (a :: rest) b0 = do
   st <- get LSt
@@ -572,7 +572,7 @@ applyClosureArgs _ fc _ _ ty (_ :: _) _ = invalidApplication fc ty
 -- and argument vector determine the inner representation.
 lowerNamedCon : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> (name : Name) -> (kind : Maybe KnownDataCon) ->
                 (0 origin : classifyDataCon name = kind) -> Int -> Nat ->
-                List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+                List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
   let emitConstCoerce : ConstVal -> Core (Either FrontErr (UOpId, FnBuilder))
       emitConstCoerce cv = let (u, b1) = emitConst cv b0 in coerceUnionVal fc u (constTy cv) expTy b1
@@ -704,7 +704,7 @@ receiptOrder _ _ _ _ _ _ _ _ _ _ _ _ = Refl
 
 public export
 lowerDataCon : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Name -> Int -> Nat -> List (Term vars) -> LocalEnv vars ->
-               Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+               Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
   fullN <- toFullNames dconName
   lowerNamedCon cb fc fullN (classifyDataCon fullN) Refl tag arity args lenv expTy b0
@@ -713,8 +713,8 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
 -- Evaluate the declared operand even when the result is discarded.
 -- Additional actuals apply only to the computed result, in source order.
 supplied : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars ->
-           (Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)) ->
-           Term vars -> Term vars -> List (Term vars) -> FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
+           (Term vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)) ->
+           Term vars -> Term vars -> List (Term vars) -> FnBuilder -> LowerM {world} (UOpId, Ty, FnBuilder)
 supplied cb fc lenv evaluate tyTm value extra b0 =
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \source =>
   bindL (evaluate value source b0) $ \(u, paid) =>
@@ -736,12 +736,12 @@ castResult m fc t value = map (liftCallOut m) <$> asResult fc t value
 
 export
 lowerAtDest : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> LocalEnv ws -> Term ws -> Ty ->
-              FnBuilder -> LowerM (CallOut m)
+              FnBuilder -> LowerM {world} (CallOut m)
 lowerAtDest DestExpr cb fc env tm ty b = lowerExprU cb fc env tm ty b
 lowerAtDest DestTail cb fc env tm ty b = lowerTailU cb fc env tm (TargetReturn ty) b
 
 lowerExecAtDest : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> LocalEnv vars ->
-                  Term vars -> Term vars -> List (Term vars) -> Ty -> FnBuilder -> LowerM (CallOut m)
+                  Term vars -> Term vars -> List (Term vars) -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerExecAtDest m cb fc lenv tyTm actTm extra expTy b =
   let runSup = bindL (supplied cb fc lenv (lowerExecIOU cb fc lenv) tyTm actTm extra b) $ \v => asResult fc expTy v
       runTail : Core (Either FrontErr RegionEnd)
@@ -793,7 +793,7 @@ finishCallDest m callFc fnInfo aUids expRet b1 = case tailCompat m b1 fnInfo.ret
 
 export
 lowerHookAtDest : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> SourceCall world -> List (Term vars) ->
-                  LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
+                  LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerHookAtDest m cb fc call args lenv expTy b0 = do
   let Just (FnHook hook) = knownCall call | _ => failE (ErrInternal (show call.callee.fullname) Misfit)
   bindL (lowerExternalHook cb fc hook (declarationName call.origin) args lenv expTy b0) $ \(u, b1) =>
@@ -802,7 +802,7 @@ lowerHookAtDest m cb fc call args lenv expTy b0 = do
 
 export
 lowerCrashTail : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
-                 LowerM RegionEnd
+                 LowerM {world} RegionEnd
 lowerCrashTail cb callFc lenv args b0 = case reverse args of
   (msgTm :: _) => bindL (lowerExprU cb callFc lenv msgTm TStr b0) $ \(mUid, b1) =>
                     ok (CrashMessage (fcToLoc callFc) mUid, b1)
@@ -818,7 +818,7 @@ withInlineCallSite fc gdef act = do
     else act
 
 applyAndCoerce : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> LocalEnv vars -> UOpId -> Ty ->
-                 List (Term vars) -> Ty -> FnBuilder -> LowerM (CallOut m)
+                 List (Term vars) -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 applyAndCoerce m _ fc _ u ty [] expTy b = map (liftCallOut m) <$> coerceUnionVal fc u ty expTy b
 applyAndCoerce m cb fc lenv u ty extra expTy b =
   bindL (applyClosureArgs cb fc lenv u ty extra b) $ \(appU, appTy, b') =>
@@ -826,7 +826,7 @@ applyAndCoerce m cb fc lenv u ty extra expTy b =
 
 export
 lowerPrimAppMode : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> Name -> {arity : Nat} -> PrimFn arity ->
-                   List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
+                   List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerPrimAppMode m cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
   BelieveMe => do
     st <- get LSt
@@ -939,7 +939,7 @@ rustArgs loc _ _ _ =
 
 export
 lowerForeign : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> SourceCall world -> List (Term vars) -> LocalEnv vars ->
-               Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+               Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerForeign cb fc call args lenv expTy b = case (call.callee.definition, call.selection) of
   (ExternDef arity, Just (Element (ImportLeaf leaf) licensed)) => do
     True <- pure (arity == S (length leaf.operands)) | False => mismatch
@@ -1005,7 +1005,7 @@ peelIOUnwrapFn scope fullN args = do
   if fits && !(condHoldsForFnArgs unit scope args) then pure (getAt pos args) else pure Nothing
 
 lowerUnitAction : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> Name -> GlobalDef -> List (Term vs) ->
-                  LocalEnv vs -> Ty -> FnBuilder -> LowerM (Maybe (CallOut m))
+                  LocalEnv vs -> Ty -> FnBuilder -> LowerM {world} (Maybe (CallOut m))
 lowerUnitAction m cb fc fn gd args env ty b = do
   Just k <- lookupIOUnwrapFn fn | Nothing => ok Nothing
   let (arity,pos,unit) = case k of IOUnwrap a i u => (a,i,u); IOExec a i _ u => (a,i,u)
@@ -1041,7 +1041,7 @@ unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv = do
 
 lowerMonoCall : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> SourceCall world ->
                 List (Term vars) -> List (Term vars) -> Params -> List RtArg ->
-                LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
+                LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerMonoCall m cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
   let fullN = declarationName call.origin
       gdef  = call.callee in
@@ -1071,7 +1071,7 @@ export
 lowerPartitionedPm : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> SourceCall world ->
                      List (Term vars) -> List (Term vars) ->
                      Params -> List RtArg -> LocalEnv vars -> Ty ->
-                     FnBuilder -> LowerM (UOpId, FnBuilder)
+                     FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerPartitionedPm cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
   lowerMonoCall DestExpr cb fc call callArgs extraArgs params rtTerms lenv expTy b0
 
@@ -1097,7 +1097,7 @@ missingPassage fc n = failE (refuse RefType fc ("cannot establish the value tran
 -- Evaluate the value once in its original representation, before applying
 -- any remaining arguments to the transported result.
 lowerPassage : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> Name -> Passage ->
-               List (Term vars) -> List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
+               List (Term vars) -> List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerPassage m cb fc fn path args extra env target b = do
   Just (from, value, to) <- pure (crossing path args) | Nothing => missingPassage fc fn
   let src = substStaticEnv env from
@@ -1125,7 +1125,7 @@ lowerPassage m cb fc fn path args extra env target b = do
 ||| and tail (`DestTail`) lowering.
 export
 lowerResolvedFuncApp : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> FC -> SourceCall world ->
-                       List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
+                       List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
   st <- get LSt
   let userLoc = pickCallFc st callFc refFc
@@ -1226,7 +1226,7 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
 
 public export
 lowerFuncApp : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
-               FnBuilder -> LowerM (UOpId, FnBuilder)
+               FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
   st <- get LSt; fullN <- toFullNames fnName
   let fc = if refFc == EmptyFC then callFc else refFc

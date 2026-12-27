@@ -37,7 +37,7 @@ emitIsNullHandle fc hU = emitHookOp (fcToLoc fc) OpIsNullHandle [hU]
 
 withElemIOVect : {0 world : CheckedWorld} -> {0 n : Nat} -> LowerCallbacks world -> FC -> Term vars -> List (Term vars) -> LocalEnv vars -> Ty ->
                  (Ty -> Vect n (Term vars, Ty)) -> (Ty -> HookOp) ->
-                 FnBuilder -> LowerM (UOpId, FnBuilder)
+                 FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 withElemIOVect cb fc tyTm rest lenv expTy mkArgs mkOp b0 = do
   st <- get LSt; let loc = crashLoc st fc
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \elTy =>
@@ -45,7 +45,7 @@ withElemIOVect cb fc tyTm rest lenv expTy mkArgs mkOp b0 = do
 
 lowerArrayMut : {0 world : CheckedWorld} -> (UOpId -> ArrayAccess) -> LowerCallbacks world -> FC ->
                 Term vars -> Term vars -> Term vars -> Term vars -> List (Term vars) ->
-                LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+                LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerArrayMut op cb fc tyTm arrTm idxTm valTm rest lenv expTy b0 =
   withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64), (valTm, elTy)])
     (\_ => OpArrayMut op) b0
@@ -60,7 +60,7 @@ isDirectPrimIOHook h = case h of
   HookBuf _ => True; _ => False
 
 lowerRtCall : {0 world : CheckedWorld} -> Bool -> LowerCallbacks world -> FC -> Name -> PlainSym -> List (Term vars) ->
-              LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+              LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerRtCall isIO cb fc fullN bs args lenv expTy b0 =
   let argTys = map fst (builtinExtSym bs.rawSym).params in
   case supplied argTys args of
@@ -90,7 +90,7 @@ exitContinuation loc code value b ended ran = rewrite ran in Refl
 -- Only the exit primitive lacks a returning edge. The status is a strict
 -- input to action creation. The status check and exit await the World.
 exitAction : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Nat -> FnBuilder ->
-             LowerM (UOpId, FnBuilder)
+             LowerM {world} (UOpId, FnBuilder)
 exitAction cb fc env status cid b = do
   st <- get LSt
   Right h <- requireClosHandle fc cid | Left err => failE err
@@ -104,7 +104,7 @@ exitAction cb fc env status cid b = do
 
 public export
 lowerExternalHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> ExternalHook -> Name -> List (Term vars) ->
-                    LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+                    LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerExternalHook _ fc (HookRefuse k pre suf guid) fullN _ _ _ _ =
   let msg = if suf == "" then pre else pre ++ show fullN ++ suf in
   failE (refuse k fc msg guid)

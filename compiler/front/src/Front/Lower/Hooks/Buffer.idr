@@ -25,7 +25,7 @@ import UOp.Types
 
 public export
 lowerBufHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> BufHook -> List (Term vars) ->
-               LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+               LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerBufHook cb fc hook args lenv expTy b0 = do
   st <- get LSt
   let loc = crashLoc st fc

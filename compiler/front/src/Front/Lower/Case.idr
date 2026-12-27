@@ -176,7 +176,7 @@ mutual
   -- surviving branch can determine a result, regardless of source order.
   lowerErasedCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                     Maybe Nat -> String -> Core (Term vars) -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
-                    LowerM RegionEnd
+                    LowerM {world} RegionEnd
   lowerErasedCase cb fc leaf lenv mIdx origin scrutTyAct alts tgt b0 =
     case !(chosen (candidates !(reachable alts))) of
       [] => lowerTree cb fc leaf lenv Impossible tgt b0
@@ -235,7 +235,7 @@ mutual
 
   lowerStaticCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                     NF [] -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
-                    LowerM RegionEnd
+                    LowerM {world} RegionEnd
   lowerStaticCase _ fc _ _ _ [] _ b0 = emitUnmatchedCrash fc b0
   lowerStaticCase cb fc leaf env val (alt :: rest) tgt b0 = case (val, alt) of
     (_, DefaultCase sc) => enter env sc
@@ -280,7 +280,7 @@ mutual
 
   buildDefaultArm : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                     Maybe (CaseTree' t vars) -> LowerTarget -> FnBuilder ->
-                    LowerM (RegionId, FnBuilder)
+                    LowerM {world} (RegionId, FnBuilder)
   buildDefaultArm cb fc leaf lenv mDef tgt b0 =
     bindL (lowerTree cb fc leaf lenv (fromMaybe Unmatched mDef) tgt (enterArm b0)) (\end => finishSubRegionM end)
 
@@ -346,7 +346,7 @@ mutual
 
   lowerNatCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                  Maybe Nat -> UOpId -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) ->
-                 LowerTarget -> FnBuilder -> LowerM RegionEnd
+                 LowerTarget -> FnBuilder -> LowerM {world} RegionEnd
   lowerNatCase cb fc leaf lenv mScrutIdx scrutUid mShell scrutTyTerm alts mDef tgt b0 = do
     let (zBig, b1) = emitConst (CBig 0) b0
     Right (ord32, b2) <- pure (emitBuiltin (fcToLoc fc) SymBigCmp [scrutUid, zBig] b1) | Left err => failE err
@@ -360,7 +360,7 @@ mutual
 
   lowerFinCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                  Maybe Nat -> UOpId -> Ty -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) ->
-                 LowerTarget -> FnBuilder -> LowerM RegionEnd
+                 LowerTarget -> FnBuilder -> LowerM {world} RegionEnd
   lowerFinCase cb fc leaf lenv mScrutIdx scrutUid scrutTy mShell scrutTyTerm alts mDef tgt b0 = do
     let loc = fcToLoc fc
     Right fv <- pure (emitFinUnwrap loc scrutUid scrutTy b0) | Left err => failE err
@@ -375,7 +375,7 @@ mutual
   lowerNonScrutConstCases : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                             UOpId -> Ty -> List (Constant, CaseTree' t vars) ->
                             Maybe (CaseTree' t vars) -> LowerTarget -> FnBuilder ->
-                            LowerM RegionEnd
+                            LowerM {world} RegionEnd
   lowerNonScrutConstCases cb fc leaf lenv _ _ [] mDef tgt b0 =
     maybe (emitUnmatchedCrash fc b0) (\def => lowerTree cb fc leaf lenv def tgt b0) mDef
   lowerNonScrutConstCases cb fc leaf lenv scrutUid scrutTy ((c, armTree) :: rest) mDef tgt b0 =
@@ -400,7 +400,7 @@ mutual
 
   lowerRuntimeCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                      Maybe Nat -> UOpId -> Ty -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
-                     LowerM RegionEnd
+                     LowerM {world} RegionEnd
   lowerRuntimeCase cb fc leaf lenv mScrutIdx scrutUid scrutTy mShell scrutTyTerm alts tgt b0 =
     case alts of
       [DefaultCase sc]   => lowerTree cb fc leaf lenv sc tgt b0
@@ -640,7 +640,7 @@ mutual
   public export
   lowerTree : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
               CaseTree' t vars -> LowerTarget -> FnBuilder ->
-              LowerM RegionEnd
+              LowerM {world} RegionEnd
   lowerTree cb fc leaf lenv (STerm _ rhs) tgt b0 = do
     tm <- leafTerm leaf rhs
     lowerTailU cb fc lenv (replace {p = Term} (appendNilRightNeutral vars) tm) tgt b0

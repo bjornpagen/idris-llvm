@@ -126,7 +126,7 @@ mutual
         ok pair
 
   lowerLambda : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term (x :: vars) ->
-                Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+                Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
   lowerLambda cb fc lenv fullTm rig sc expTy b0 = do
     st <- get LSt
     case expTy of
@@ -178,7 +178,7 @@ mutual
                           "preserve the erased and runtime binders of the declared function type")
 
   lowerMemoDelay : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Term vars -> Ty ->
-                   FnBuilder -> LowerM (UOpId, FnBuilder)
+                   FnBuilder -> LowerM {world} (UOpId, FnBuilder)
   lowerMemoDelay cb fc lenv tyTm argTm expTy b0 =
     let resTyAct = case expTy of TMemo inner => ok inner; _ => lowerTypeTerm fc (substStaticEnv lenv tyTm) in
     bindL resTyAct $ \resTy => do
@@ -191,7 +191,7 @@ mutual
              coerceUnionVal fc mUid (TMemo resTy) expTy b4
 
   lowerApp : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> List (Term vars) -> Ty ->
-             FnBuilder -> LowerM (UOpId, FnBuilder)
+             FnBuilder -> LowerM {world} (UOpId, FnBuilder)
   lowerApp cb fc lenv (App _ f a) args expTy b0 = lowerApp cb fc lenv f (a :: args) expTy b0
   lowerApp cb fc lenv (Bind _ _ (Lam _ rig _ domTy) sc) (a :: as) expTy b0 =
     bindL (bindLocalArg cb fc lenv rig a domTy b0) $ \(lv, b1) =>
@@ -278,7 +278,7 @@ mutual
   public export
   lowerLet : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> (x : Name) -> RigCount -> Term vars -> Term vars ->
              Term (x :: vars) -> Ty -> FnBuilder -> (value : UOpId -> a) ->
-             (scope : LocalEnv (x :: vars) -> FnBuilder -> Core (Either FrontErr (a, FnBuilder))) -> LowerM (a, FnBuilder)
+             (scope : LocalEnv (x :: vars) -> FnBuilder -> Core (Either FrontErr (a, FnBuilder))) -> LowerM {world} (a, FnBuilder)
   lowerLet cb fc lenv x rig val ty sc expTy b0 value scope = case (case expTy of TMemo _ => unwrapDelayedLet sc; _ => Nothing) of
     Just body => do
       canDefer <- if isLinear rig then pure False else inertValue lenv val
@@ -289,7 +289,7 @@ mutual
 
   public export
   lowerExpr : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
-              LowerM (UOpId, FnBuilder)
+              LowerM {world} (UOpId, FnBuilder)
   lowerExpr cb fc lenv (Local _ _ idx p) expTy b0 = case lookupLocal idx lenv p of
     VStatic sTm => lowerExpr cb fc LNil sTm expTy b0
     VStaticCap capTm capVals =>

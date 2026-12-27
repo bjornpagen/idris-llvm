@@ -39,7 +39,7 @@ import UOp.Types
 -- Smaller, single-source synth helper registration backed by `Front.Builder.buildSynthRecipe`.
 export
 ensureRecipeFn : {0 world : CheckedWorld} -> {0 n : Nat} -> String -> String -> Vect n (Ty, OwnershipMode) -> Ty ->
-                 SynthRecipe -> LowerM FnInfo
+                 SynthRecipe -> LowerM {world} FnInfo
 ensureRecipeFn key stem params retTy recipe = do
   st <- get LSt
   case StringMap.lookup key st.fnMap of
@@ -118,12 +118,12 @@ ensureNamedSum : FC -> List String -> String -> List ClosedTerm -> LowerM Nat
 ensureNamedSum fc nsParts nm args = do ns <- mkNS nsParts; idn <- intern nm; ensureSum fc (NS ns (UN (Basic idn))) args
 
 lowerTwo : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Ty -> Ty -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
-           (UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) -> LowerM (UOpId, FnBuilder)
+           (UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) -> LowerM {world} (UOpId, FnBuilder)
 lowerTwo cb fc aTy bTy lenv (aTm :: bTm :: _) b0 f =
   bindL (lowerExprU cb fc lenv aTm aTy b0) $ \(aU, b1) => bindL (lowerExprU cb fc lenv bTm bTy b1) $ \(bU, b2) => pure (f aU bU b2)
 lowerTwo _ fc _ _ _ _ _ _ = failE (refuse RefPrimitive fc "binary primitive expects 2 arguments" "apply to 2 arguments")
 
-lowerListToStr : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> PrimType -> Ty -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM (UOpId, FnBuilder)
+lowerListToStr : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> PrimType -> Ty -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerListToStr cb fc pt elemTy xsTm lenv b0 =
   bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT pt)]) $ \lsid =>
   bindL (lowerExprU cb fc lenv xsTm (TSum lsid) b0) $ \(xsU, b1) => bindL (ensureListToStrFn (fcToLoc fc) lsid elemTy) $ \info =>
@@ -131,7 +131,7 @@ lowerListToStr cb fc pt elemTy xsTm lenv b0 =
 
 public export
 lowerStrNatHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> StrNatHook -> List (Term vars) ->
-                  LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+                  LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerStrNatHook cb fc StrByteLen (sTm :: _) lenv _ b0 =
   bindL (lowerExprU cb fc lenv sTm TStr b0) $ \(sU, b1) => pure (emitBuiltin (fcToLoc fc) SymStrBytesLength [sU] b1)
 lowerStrNatHook cb fc StrFastConcat (xsTm :: _) lenv _ b0 = lowerListToStr cb fc StringType TStr xsTm lenv b0
@@ -216,7 +216,7 @@ ensureDecEqFn fc argTy decSid [TSum eqSid] [TClosure noCid] =
     ErasedBinder => ok Nothing
 ensureDecEqFn _ _ _ _ _ = ok Nothing
 
-emitNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Ty -> Nat -> Term vars -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+emitNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Ty -> Nat -> Term vars -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM {world} (Maybe (UOpId, FnBuilder))
 emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 = bindL (lookupSumInfo decSid) $ \sinfo => case map (.ctors) sinfo of
   Just [cYes, cNo] =>
     bindM (ensureDecEqFn fc argTy decSid cYes.fieldTys cNo.fieldTys) $ \info =>
@@ -225,7 +225,7 @@ emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 = bindL (lookupSumInfo decSid) $
 
 public export
 tryLowerNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> DecEqKind -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
-                   FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+                   FnBuilder -> LowerM {world} (Maybe (UOpId, FnBuilder))
 tryLowerNatDecEq cb fc FastArrIdx1D _ [aTm, sTm, arrTm, idxTm] lenv expTy b0 = do
   let sCl = substStaticEnv lenv sTm; aCl = substStaticEnv lenv aTm
   Just jTm <- extractIndex1 idxTm | Nothing => ok Nothing
