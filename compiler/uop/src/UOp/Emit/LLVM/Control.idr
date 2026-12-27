@@ -47,7 +47,7 @@ emitCrashCall fc loc payload = do
         ExitStatus n    => ("idris_rt_crash_operand_at", [lI32, lI64, lPtr], [code CrashExitStatusOutOfRange, n, plTxt])
         BareCrash cause => ("idris_rt_crash_at", [lI32, lPtr], [code cause, plTxt])
   sym <- declRt ctx.mod nm lVoid argTys EffDefault True True False
-  ignore (emitCall ctx CCC lVoid sym args)
+  ignore (emitRuntime ctx sym args)
 
 -- A recipe first demanded in one switch arm need not dominate another.
 -- Only ordered bindings and block arguments outlive the emitting block.
@@ -134,8 +134,7 @@ emitGuard fc nd kind cc loc srcs = do
       a1  <- emitBinOp ctx "and" c2 c3
       emitBinOp ctx "and" a0 a1
     buildGuardCond ctx v0 NonEmptyString = do
-      lenSym <- rtStrBytesLen ctx.mod
-      len    <- emitCall ctx CCC lI64 lenSym [v0]
+      len <- emitRuntime ctx !(rtStrBytesLen ctx.mod) [v0]
       emitICmp ctx "ne" len (ci64 0)
     buildGuardCond ctx v0 FiniteFloat =
       let finiteCheck : Nat -> Integer -> ST s LlvmVal
@@ -262,11 +261,6 @@ emitChoice fc nd scrut arms defR = do
         | Nothing => recordError fc.emit.mod (ErrBadJumpTarget nd.home r)
       resolve w d rest ((makeMaskedIntConst w k, bb) :: acc)
 
-resolveCallee : ModCtx s -> UOpId -> FnId -> ST s (Maybe FnEmitSig)
-resolveCallee mod u fn = case factAt mod.fnSigs fn of
-  Just sig => pure (Just sig)
-  Nothing  => do recordError mod (ErrTypeMismatch u (TCRUnknownCallee fn)); pure Nothing
-
 -- The ownership verifier already established the probe and payload.
 -- A token carried through a frame may no longer name a local reset.
 knownTokenCell : FnCtx s -> UOpNode -> ST s (Maybe KnownTag)
@@ -329,7 +323,15 @@ mutual
     let ctx = fc.emit
         uid = nd.nodeId
     srcs <- materializeSrcs fc nd
-    let lowerSub : LowerRegionFn s
+    let invoke : CallKind -> FnId -> ST s ()
+        invoke kind fn = case factAt ctx.mod.fnSigs fn of
+          Nothing => recordError ctx.mod (ErrTypeMismatch uid (TCRUnknownCallee fn))
+          Just sig => case kind of
+            DirectCall => emitWorker ctx RetainFrame sig srcs >>= bindVal fc uid
+            TailCall => do
+              let transfer = tailTransfer retMode fc.fnSig.cc sig.cc fc.fg.retTy sig.graph.retTy
+              emitWorker ctx transfer sig srcs >>= emitExitVal ctx retMode
+        lowerSub : LowerRegionFn s
         lowerSub = case remRgns of
           [] => \c, r, _ => recordError c.emit.mod (ErrCyclicRegionTree r)
           _ :: rest => lowerRegionTreeWith rest
@@ -346,14 +348,8 @@ mutual
         [] => emitExitVal ctx retMode unitVal
         [rv] => emitExitVal ctx retMode rv
         _ => invalid fc nd
-      InstCall fn => do
-        Just sig <- resolveCallee ctx.mod uid fn | Nothing => pure ()
-        emitCallRef ctx sig.cc sig.retTy sig.globalRef srcs >>= bindVal fc uid
-      InstTailCall fn => do
-        Just sig <- resolveCallee ctx.mod uid fn | Nothing => pure ()
-        let transfer = tailTransfer retMode fc.fnCC sig.cc fc.fg.retTy sig.graph.retTy
-        res <- emitCallCore ctx transfer sig.cc sig.retTy sig.globalRef srcs
-        emitExitVal ctx retMode res
+      InstCall fn => invoke DirectCall fn
+      InstTailCall fn => invoke TailCall fn
       InstGuard kind cc loc => emitGuard fc nd kind cc loc srcs >>= bindVal fc uid
       InstCrash cc loc => case crashPayload cc srcs of
         Nothing => invalid fc nd
@@ -589,12 +585,6 @@ formatParamList tbl ps = fastJoinBy ", " (go 0 ps)
       in (showLlvmTy (llvmTy tbl t) ++ (if attrs == "" then " " else " " ++ attrs ++ " ") ++ "%arg" ++ show k)
          :: go (S k) rest
 
-export
-localFnAttrs : FnGraph -> List (Bool, String)
-localFnAttrs fg =
-  let (noFree, noSy) = fnIsNoFree fg
-  in [(noFree, "nofree"), (noFree && noSy, "nosync"), (fnIsMustProgress fg, "mustprogress")]
-
 firstRealLoc : List UOpNode -> Maybe Loc
 firstRealLoc [] = Nothing
 firstRealLoc (nd :: rest) = case nd.instr of
@@ -624,6 +614,7 @@ roleTier Shared   = (OptSize, False)
 definition : FnCtx s -> ST s String
 definition fc = do
   let mod = fc.emit.mod
+      sig = fc.fnSig
       fg = fc.fg
       (fnTier, fnNoInline) = roleTier (factAt mod.opts.frameRoles fg.fnId)
   define <- defineFn mod fnTier fnNoInline (localFnAttrs fg)
@@ -635,8 +626,8 @@ definition fc = do
                (ShardSingle, LibraryImage _) => "dso_local "
                _ => "dso_local hidden "
       ra   = case valueAttrs mod.layouts fg.retTy of "" => ""; a => a ++ " "
-      hdr  = "\n" ++ define (qual ++ showCC mod.opts.target.hw fc.fnCC ++ ra ++ showLlvmTy (llvmTy mod.layouts fg.retTy)
-             ++ " " ++ llvmGlobalRef fg.fnName ++ "(" ++ formatParamList mod.layouts fg.params ++ ")") dbgHdr
+      hdr  = "\n" ++ define (qual ++ showCC mod.opts.target.hw sig.cc ++ ra ++ showLlvmTy sig.retTy
+             ++ " " ++ sig.globalRef ++ "(" ++ formatParamList mod.layouts fg.params ++ ")") dbgHdr
   emitFunctionBody fc
   pure (fastConcat (hdr :: !(finishBlocks fc.emit dbgLoc)))
 

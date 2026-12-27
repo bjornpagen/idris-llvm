@@ -42,6 +42,7 @@ import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Tail
 import Front.Lower.Types
+import Front.Prims.Hooks
 import Front.Prims.Types
 import Idris.Snapshot
 import Idris.Syntax
@@ -150,7 +151,8 @@ mutual
   cbs : Ref RW RewriteSession -> LowerCallbacks
   -- Partial applications evaluate their supplied arguments eagerly. Request
   -- the recursive callbacks only when a lowering operation actually runs.
-  cbs rw = MkCallbacks (\fc, fn => ensureFnMode rw False fc fn . Just) (\fc, fn => ensureFnMode rw True fc fn . Just)
+  cbs rw = MkCallbacks (\fc, f => specialize rw Signature f.callee f.origin False fc . Just)
+             (\fc, f => specialize rw Signature f.callee f.origin True fc . Just)
              (\fc, env, tm, ty, b => lowerExpr (cbs rw) fc env tm ty b)
              (\fc, env, tm, tgt, b => lowerTail (cbs rw) fc env tm tgt b)
              (\fc, env, tm, ty, b => lowerExecIO (cbs rw) fc env tm ty b)
@@ -478,8 +480,9 @@ wrapped (Right out) = Right (Element out Refl)
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              (inputs : BuildInputs) -> Entry -> (world : CheckedWorld) -> String -> Core (Either FrontErr (Translation inputs world))
-lowerModule inputs entry world path = do
+              (inputs : BuildInputs) -> Entry -> (world : CheckedWorld) -> String ->
+              Providers KnownFn world inputs.leaves -> Core (Either FrontErr (Translation inputs world))
+lowerModule inputs entry world path providers = do
   let mainMod = worldRoot world
       doTrace = inputs.options.traceLower
       intent = execution inputs
@@ -501,7 +504,7 @@ lowerModule inputs entry world path = do
         | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
           image = entryImage entry
-      ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace inputs.leaves)
+      ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace inputs.leaves providers)
       Right rwRules <- resolveAndAdmitRules intent.rules
         | Left rej => failE (refuse RefUnsupported mainDef.location
                                ("checked rewrite rule rejected: " ++ show rej)

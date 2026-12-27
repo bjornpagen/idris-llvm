@@ -44,32 +44,41 @@ forEachManagedField ctx cell cl onF =
       fv <- loadDecorated ctx (llvmTy ctx.mod.layouts s.ty) s.ty cell s.byteOffset (max (alignBytes s.align) 1) False True
       onF s fv)
 
-public export rtCell : ModCtx s -> ST s String
-rtCell mod =
-  declRtFull mod "idris_rt_cell" lPtr "noalias nonnull align 8" [(lI64, "")] EffDefault False False
-    (if mod.opts.checkedRuntime then "" else "allocsize(0) allockind(\"alloc,uninitialized\") \"alloc-family\"=\"idris_rt_cell\"")
-
 public export emitAllocCell : EmitCtx s -> LlvmVal -> ST s LlvmVal
 emitAllocCell ctx bs = do
-  fn <- rtCell ctx.mod
-  raw <- emitCall ctx CCC lPtr fn [bs]
-  emitLaunderInvGroup ctx raw
+  fn <- declRtFull ctx.mod "idris_rt_cell" lPtr "noalias nonnull align 8" [(lI64, "")] EffDefault False False
+    (if ctx.mod.opts.checkedRuntime then "" else "allocsize(0) allockind(\"alloc,uninitialized\") \"alloc-family\"=\"idris_rt_cell\"")
+  emitRuntime ctx fn [bs] >>= emitLaunderInvGroup ctx
 
-public export declFreeRt : ModCtx s -> String -> List LlvmTy -> Bool -> ST s String
-declFreeRt mod nm ats nn0 =
-  let a0 = fmtAttrs [(nn0, "nonnull"), (True, "align 8"), (not mod.opts.checkedRuntime, "allocptr")]
-      ps = case ats of [] => []; (t :: ts) => (t, a0) :: map (\x => (x, "")) ts
-  in declRtFull mod nm lVoid "" ps EffDefault False False
-       (if mod.opts.checkedRuntime then "" else "allockind(\"free\") \"alloc-family\"=\"idris_rt_cell\"")
+public export data Deallocation = FreeToken | FreeMaybeToken | FreeStr | FreeBytes Nat
 
-public export rtFreeToken : ModCtx s -> ST s String
-rtFreeToken mod = declFreeRt mod "idris_rt_free_token" [lPtr] True
+export freeCell : EmitCtx s -> LlvmVal -> Deallocation -> ST s ()
+freeCell ctx cell how = do
+  let (name, nonnull, sizes) : (String, Bool, List LlvmVal) = case how of
+        FreeToken => ("idris_rt_free_token", True, [])
+        FreeMaybeToken => ("idris_rt_free_maybe_token", False, [])
+        FreeStr => ("idris_rt_free_str", True, [])
+        FreeBytes bytes => ("idris_rt_free_sized", True, [ci64 bytes])
+      attrs = fmtAttrs [(nonnull, "nonnull"), (True, "align 8"), (not ctx.mod.opts.checkedRuntime, "allocptr")]
+      params = (lPtr, attrs) :: map (\v => (v.ty, "")) sizes
+  fn <- declRtFull ctx.mod name lVoid "" params EffDefault False False
+    (if ctx.mod.opts.checkedRuntime then "" else "allockind(\"free\") \"alloc-family\"=\"idris_rt_cell\"")
+  ignore (emitRuntime ctx fn (cell :: sizes))
 
-public export emitFreeSized : EmitCtx s -> LlvmVal -> Nat -> ST s ()
-emitFreeSized ctx c bs = do
-  fn <- declFreeRt ctx.mod "idris_rt_free_sized" [lPtr, lI64] True
-  _ <- emitCall ctx CCC lVoid fn [c, ci64 bs]
-  pure ()
+export emitFramePush : EmitCtx s -> Nat -> ST s LlvmVal
+emitFramePush ctx bytes = do
+  fn <- declRt ctx.mod "idris_rt_frame_push" lPtr [lI64] EffDefault False False False
+  emitRuntime ctx fn [ci64 bytes]
+
+export emitFrameTop : EmitCtx s -> ST s LlvmVal
+emitFrameTop ctx = do
+  fn <- declRt ctx.mod "idris_rt_frame_top" lPtr [] EffDefault False False False
+  emitRuntime ctx fn []
+
+export emitFramePop : EmitCtx s -> Nat -> ST s ()
+emitFramePop ctx bytes = do
+  fn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
+  ignore (emitRuntime ctx fn [ci64 bytes])
 
 -- 2. Inline Perceus RC Fast Paths & Op::Dup / Op::IsUnique / Op::Reset
 
@@ -91,26 +100,33 @@ stepCount ctx cell tag step unique = do
   setInsertPoint ctx doneBB
   pure cnt
 
-checkedCount : EmitCtx s -> LlvmVal -> String -> LlvmTy -> LlvmMemEff -> ST s LlvmVal
-checkedCount ctx cell name ret eff = do
+data CountCall = IncCell | UnshareCell | UniqueCell | LastCell
+
+checkedCount : EmitCtx s -> LlvmVal -> CountCall -> ST s LlvmVal
+checkedCount ctx cell op = do
+  let (name, ret, eff) = case op of
+        IncCell => ("idris_rt_inc_cell", lVoid, EffDefault)
+        UnshareCell => ("idris_rt_unshare", lVoid, EffDefault)
+        UniqueCell => ("idris_rt_is_unique", lI1, EffArgMemRead)
+        LastCell => ("idris_rt_last_cell", lI1, EffDefault)
   fn <- declRt ctx.mod name ret [lPtr] eff False False False
-  emitCall ctx CCC ret fn [cell]
+  emitRuntime ctx fn [cell]
 
 emitRetain : EmitCtx s -> LlvmVal -> ST s ()
 emitRetain ctx cell = ignore $
-  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell "idris_rt_inc_cell" lVoid EffDefault)
+  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell IncCell)
     (stepCount ctx cell "inc" 1 Nothing)
 
 public export
 emitUnshareFast : EmitCtx s -> LlvmVal -> ST s ()
 emitUnshareFast ctx cell = ignore $
-  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell "idris_rt_unshare" lVoid EffDefault)
+  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell UnshareCell)
     (stepCount ctx cell "unsh" (-1) Nothing)
 
 public export
 emitIsUniqueFast : EmitCtx s -> LlvmVal -> ST s LlvmVal
 emitIsUniqueFast ctx cell =
-  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell "idris_rt_is_unique" lI1 EffArgMemRead)
+  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell UniqueCell)
     (do cnt <- loadAt ctx lI32 cell 0 4
         emitICmp ctx "eq" cnt (ci32 1))
 
@@ -119,7 +135,7 @@ public export
 emitOnLast : EmitCtx s -> LlvmVal -> String -> ST s () -> ST s ()
 emitOnLast ctx cell tag body =
   ifST ctx.mod.opts.checkedRuntime
-    (do dying <- checkedCount ctx cell "idris_rt_last_cell" lI1 EffDefault
+    (do dying <- checkedCount ctx cell LastCell
         emitIfTrue ctx dying tag body)
     (ignore (stepCount ctx cell tag (-1) (Just body)))
 
@@ -134,7 +150,7 @@ emitOnHeapBig ctx word tag body = do
 public export
 emitIsDyingSum : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
 emitIsDyingSum ctx cell si = emitOnSumHeapValue ctx cell si (boolVal False) "sh" $
-  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell "idris_rt_last_cell" lI1 EffDefault)
+  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell LastCell)
     (do cnt <- stepCount ctx cell "last" (-1) (Just (pure ()))
         emitICmp ctx "eq" cnt (ci32 1))
 

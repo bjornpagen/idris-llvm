@@ -14,7 +14,6 @@ import Core.Name.Ident
 import Core.Name.Namespace
 import Core.Name.Scoped
 import Core.Normalise
-import Core.Options
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
@@ -22,6 +21,7 @@ import Core.TT.Term
 import Core.TT.Term.Subst
 import Core.TT.Var
 import Core.Value
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -339,8 +339,9 @@ isUntrustedOpenFinCall : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerSta
 isUntrustedOpenFinCall tm = case fst (unwindApp tm) of
   Ref _ Func fn => do
     fullN <- toFullNames fn
-    Nothing <- pure (classifyKnownFn fullN) | Just _ => pure False
-    Just gdef <- lookupCtxtExact fullN (!(get Ctxt)).gamma | Nothing => pure False
+    Just call <- fileCall fullN | _ => pure False
+    Nothing <- pure (knownCall call) | Just _ => pure False
+    let gdef = call.callee
     let PMDef {} = gdef.definition | _ => pure False
     False <- checksPayload fullN gdef | True => pure False
     if !(isOpenFinRet gdef.type) then not <$> isProofTermTrusted (Ref EmptyFC Func fullN) else pure False
@@ -541,8 +542,7 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
             Just sinfo =>
               if sinfo.isUnion
                 then do
-                  defs <- get Ctxt
-                  Just cdef <- lookupCtxtExact fullN defs.gamma
+                  Just (cdef ** _) <- resolveDeclaration (!(get LSt)).world fullN
                     | Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN) "check constructor declaration")
                   bindL (partitionCallArgs fc arity cdef args lenv) $ \(params, _) =>
                     bindL (lowerTypeTerm fc params.result) $ \innerTy =>
@@ -554,9 +554,8 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
                                      "ensure the constructor has a concrete result type")
                 else emitDirectSumCtor sinfo projection
         TUnit => do
-          defs <- get Ctxt
-          case !(lookupCtxtExact fullN defs.gamma) of
-            Just cdef =>
+          case !(resolveDeclaration (!(get LSt)).world fullN) of
+            Just (cdef ** _) =>
               bindL (partitionCallArgs fc arity cdef args lenv) $ \(params, rtTerms) =>
                 map (map (emitConst CUnit)) (evaluateArgs cb fc params.steps rtTerms b0)
             Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN)
@@ -664,10 +663,11 @@ finishCallDest m callFc fnInfo aUids expRet b1 = case tailCompat m b1 fnInfo.ret
     map (liftCallOut m) <$> coerceUnionVal callFc rUid fnInfo.retTy expRet b2
 
 export
-lowerHookAtDest : (m : CallDest) -> LowerCallbacks -> FC -> ExternalHook -> Name -> List (Term vars) ->
+lowerHookAtDest : (m : CallDest) -> LowerCallbacks -> FC -> SourceCall -> List (Term vars) ->
                   LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
-lowerHookAtDest m cb fc hook fullN args lenv expTy b0 =
-  bindL (lowerExternalHook cb fc hook fullN args lenv expTy b0) $ \(u, b1) =>
+lowerHookAtDest m cb fc call args lenv expTy b0 = do
+  let Just (FnHook hook) = knownCall call | _ => failE (ErrInternal (show call.callee.fullname) Misfit)
+  bindL (lowerExternalHook cb fc hook (declarationName call.origin) args lenv expTy b0) $ \(u, b1) =>
   bindL (pure (operandTy (fcToLoc fc) b1 u)) $ \ty =>
     map (liftCallOut m) <$> coerceUnionVal fc u ty expTy b1
 
@@ -695,6 +695,7 @@ applyAndCoerce m cb fc lenv u ty extra expTy b =
   bindL (applyClosureArgs cb fc lenv u ty extra b) $ \(appU, appTy, b') =>
     map (liftCallOut m) <$> coerceUnionVal fc appU appTy expTy b'
 
+export
 lowerPrimAppMode : (m : CallDest) -> LowerCallbacks -> FC -> Name -> {arity : Nat} -> PrimFn arity ->
                    List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
 lowerPrimAppMode m cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
@@ -717,22 +718,9 @@ lowerPrimAppMode m cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
              bindL (pure (operandTy (fcToLoc fc) b2 u)) $ \ty =>
                coerceUnionVal fc u ty expTy b2
 
--- The checker remembers which TTC actually supplied a module. A package
--- earlier on the search path can declare the same name and telescope.
 export total
 rustBuildDir : String -> String -> String
 rustBuildDir build digest = build </> "rust" </> digest
-
-rustOrigin : {auto c : Ref Ctxt Defs} -> GlobalDef -> RustLeaf -> Core Bool
-rustOrigin def leaf = do
-  let NS ns (UN (Basic prim)) = def.fullname | _ => pure False
-  let MkFC (PhysicalIdrSrc source) _ _ = def.location | _ => pure False
-  True <- pure (nsAsModuleIdent ns == source) | False => pure False
-  defs <- get Ctxt
-  files <- get Files @{defs.files}
-  let Just (MkCheckedFile (OnDisk _) (InPackage pkg) _) = foundFile files source | _ => pure False
-  pure (pkg.dir == (rustBuildDir defs.options.dirs.build_dir leaf.contractDigest </> "ttc") &&
-        leaf.primitive == pkg.name ++ ".Internal.Native." ++ prim.text)
 
 -- Int and Int64 share a machine representation. Process services declare
 -- Int and generated Rust transports declare Int64, including each extent.
@@ -762,17 +750,10 @@ ioResult word tys raw = do
 -- Only bypass construction of a fresh primitive closure when exactly
 -- its linear World remains. No already executed result qualifies.
 export
-primitiveAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                  Name -> Nat -> Core Bool
-primitiveAction name count = do
-  let NS ns (UN (Basic _)) = name | _ => pure False
-  defs <- get Ctxt
-  Just def <- lookupCtxtExact name defs.gamma | _ => pure False
-  let MkFC (PhysicalIdrSrc source) _ _ = def.location | _ => pure False
-  st <- get LSt
-  True <- pure (nsAsModuleIdent ns == source && not (isUserFC st.userMods def.location)
-                && !(toFullNames def.fullname) == name) | _ => pure False
-  remaining count def.type
+primitiveAction : {auto c : Ref Ctxt Defs} -> SourceCall -> Nat -> Core Bool
+primitiveAction call count = do
+  let Just (FnHook hook) = knownCall call | _ => pure False
+  if isDirectPrimIOHook hook then remaining count call.callee.type else pure False
   where
     remaining : Nat -> ClosedTerm -> Core Bool
     remaining Z ty = isJust <$> ioResult IntType [] ty
@@ -788,25 +769,22 @@ ioSignature word tys ret raw = do
 
 -- Never adapt an arbitrary action by its type. Only a direct primitive
 -- application under the checked coercion wrapper can end in EXIT.
-exitOperand : {auto c : Ref Ctxt Defs} -> Name -> LocalEnv vars -> List (Term vars) ->
-              Core (Maybe (FC, Name, Term vars))
-exitOperand fn env [target, source, App loc (Ref _ Func prim) code] = do
-  name <- toFullNames prim
-  Just (FnHook HookExit) <- pure (classifyKnownFn name) | _ => pure Nothing
-  defs <- get Ctxt
-  Just def <- lookupCtxtExact name defs.gamma | Nothing => pure Nothing
-  let ForeignDef _ _ = def.definition | _ => pure Nothing
-  True <- ioSignature IntType [ti64] TUnit def.type | _ => pure Nothing
+exitOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> SourceCall -> LocalEnv vars ->
+              List (Term vars) -> Core (Maybe (FC, SourceCall, Term vars))
+exitOperand wrapper env [target, source, App loc (Ref _ Func prim) code] = do
+  Just call <- fileCall !(toFullNames prim) | _ => pure Nothing
+  let Just (FnHook HookExit) = knownCall call | _ => pure Nothing
+  let ForeignDef _ _ = call.callee.definition | _ => pure Nothing
+  True <- ioSignature IntType [ti64] TUnit call.callee.type | _ => pure Nothing
   True <- ioSignature IntType [] TUnit (substStaticEnv env source) | _ => pure Nothing
   Just _ <- ioResult IntType [] (substStaticEnv env target) | _ => pure Nothing
-  Just wrapper <- lookupCtxtExact fn defs.gamma | Nothing => pure Nothing
-  let PMDef _ [_,_,_] body = wrapper.definition | _ => pure Nothing
+  let PMDef _ [_,_,_] body = wrapper.callee.definition | _ => pure Nothing
   walkTree body $ \leaf, tree => case tree of
     STerm _ rhs => do
       let (Ref _ Func p, [Local _ _ 1 _, Local _ _ 0 _, Local _ _ 2 _]) = unwindApp !(leafTerm leaf rhs)
         | _ => pure Nothing
-      Just (Builtin BelieveMe) <- lookupDefExact !(toFullNames p) defs.gamma | _ => pure Nothing
-      pure (Just (loc, name, code))
+      Just (Left (_ ** BelieveMe)) <- resolveCall !(get LSt) !(toFullNames p) | _ => pure Nothing
+      pure (Just (loc, call, code))
     _ => pure Nothing
 exitOperand _ _ _ = pure Nothing
 
@@ -829,78 +807,42 @@ rustArgs loc _ _ _ =
   Left (refuseAt RefForeign loc "unexpected Rust operand count" "use the declared import arity")
 
 export
-lowerRust : LowerCallbacks -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars ->
-            Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerRust cb fc decl args lenv expTy b = do
-  st <- get LSt
-  let name = show decl.fullname
-  Just leaf <- pure (resolvePrimitive st.rustImports name)
-    | Nothing => failE (refuse RefForeign fc ("extern function " ++ name ++ " is forbidden")
-                          "use a generated Rust import with --rust-package")
-  True <- rustOrigin decl leaf
-    | False => failE (refuse RefForeign fc ("Rust binding origin mismatch for " ++ name)
-                        "import the generated module from the selected Rust package")
-  let types = leaf.operands
-      result = leaf.result
-      n = length types
-      mismatch = failE (refuse RefForeign fc ("Rust signature mismatch for " ++ name)
-                           "use the generated primitive at its declared type and arity")
-  let ExternDef arity = decl.definition | _ => mismatch
-  True <- pure (arity == S n) | False => mismatch
-  True <- ioSignature Int64Type types result decl.type | False => mismatch
-  let Saturated typed extra _ _ = supplied types args
-    | PartialArgs _ => lowerPartialApp cb fc Func decl.fullname n args lenv expTy b
-  let loc = crashLoc st fc
-      emit = \us, builder => do
-        (actual, next) <- rustArgs loc types us builder
-        emitImport loc st.rustImports leaf actual next
-  -- A PrimIO value captures its arguments now and invokes the leaf
-  -- inside the action. A supplied World is evaluated last, even though
-  -- the calling convention omits its representation.
-  case (extra, expTy) of
-    ([], TClosure cid) => bindL (requireClosHandle fc cid) $ \h =>
-      if h.closBinder == RuntimeBinder TUnit Owned && h.retTy == result
-        then lowerWithIOVect cb fc lenv typed extra expTy (emit . toList) b
-        else mismatch
-    ([_], _) => if expTy == result then lowerWithIOVect cb fc lenv typed extra expTy (emit . toList) b else mismatch
-    _ => mismatch
-
--- Only declared runtime services can cross this boundary. Any other
--- same-named Idris function remains an ordinary definition.
-export
-lowerForeign : LowerCallbacks -> FC -> Name -> List String -> ClosedTerm -> List (Term vars) ->
-               LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerForeign cb fc name conventions decl args lenv expTy b = do
-  let Just sym = service name | _ => forbidden
-  let abi = builtinExtSym sym
-  let tys = map fst abi.params
-  if elem ("idris-llvm:" ++ abi.name) conventions && !(ioSignature IntType tys abi.ret decl)
-    then lowerExternalHook cb fc (HookDirectRt sym) name args lenv expTy b
-    else forbidden
+lowerForeign : LowerCallbacks -> FC -> SourceCall -> List (Term vars) -> LocalEnv vars ->
+               Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+lowerForeign cb fc call args lenv expTy b = case (call.callee.definition, call.selection) of
+  (ExternDef arity, Just (Element (ImportLeaf leaf) licensed)) => do
+    True <- pure (arity == S (length leaf.operands)) | False => mismatch
+    st <- get LSt
+    let loc = crashLoc st fc
+    apply Int64Type leaf.operands leaf.result $ \us, builder => do
+      (actual, next) <- rustArgs loc leaf.operands us builder
+      emitImport loc call.registry {sources=call.catalog} {decl=call.origin} leaf licensed actual next
+  (ForeignDef _ conventions, Just (Element (Service sym) licensed)) => do
+    let abi = builtinExtSym sym
+    True <- pure (elem ("idris-llvm:" ++ abi.name) conventions) | False => mismatch
+    apply IntType (map fst abi.params) abi.ret
+      (emitService (fcToLoc fc) {sources=call.catalog} {decl=call.origin} sym licensed)
+  _ => failE (refuse RefForeign fc ("foreign function " ++ show (declarationName call.origin) ++ " is forbidden")
+                "use an approved runtime service or a generated Rust import with --rust-package")
   where
-    service : Name -> Maybe BuiltinSym
-    service n = case splitLeaf n of
-      Just ([p, c], leaf) =>
-        if c.text == "Concurrent" && p.text == "Process"
-          then case leaf.text of
-            "prim__grant" => Just SymIoGrant
-            "prim__jobs"  => Just SymIoJobs
-            _ => Nothing
-          else Nothing
-      Just ([m, p, c], leaf) =>
-        if c.text == "Hash" && p.text == "KT128" && m.text == "Internal"
-          then case leaf.text of
-            "prim__kt128Init"     => Just SymKt128Init
-            "prim__kt128Update"   => Just SymKt128Update
-            "prim__kt128Finalize" => Just SymKt128Finalize
-            "prim__kt128Oneshot"  => Just SymKt128Oneshot
-            _ => Nothing
-          else Nothing
-      _ => Nothing
+    mismatch : Core (Either FrontErr (UOpId, FnBuilder))
+    mismatch = failE (refuse RefForeign fc ("external signature mismatch for " ++ show (declarationName call.origin))
+                        "use the generated primitive at its declared type and arity")
 
-    forbidden : Core (Either FrontErr (UOpId, FnBuilder))
-    forbidden = failE (refuse RefForeign fc ("foreign function " ++ show name ++ " is forbidden")
-                          "replace %foreign calls with pure Idris or supported runtime primitives")
+    -- Capture operands now. A supplied World evaluates last, even though
+    -- the calling convention omits its representation.
+    apply : PrimType -> List Ty -> Ty -> (List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
+            Core (Either FrontErr (UOpId, FnBuilder))
+    apply word types result emit = do
+      True <- ioSignature word types result call.callee.type | False => mismatch
+      let Saturated typed extra _ _ = supplied types args
+        | PartialArgs _ => lowerPartialApp cb fc Func (declarationName call.origin) (length types) args lenv expTy b
+      let invoke = lowerWithIOVect cb fc lenv typed extra expTy (emit . toList) b
+      case (extra, expTy) of
+        ([], TClosure cid) => bindL (requireClosHandle fc cid) $ \h =>
+          if h.closBinder == RuntimeBinder TUnit Owned && h.retTy == result then invoke else mismatch
+        ([_], _) => if expTy == result then invoke else mismatch
+        _ => mismatch
 
 export
 directBindHead : ClosedTerm -> Maybe (Name, List ClosedTerm)

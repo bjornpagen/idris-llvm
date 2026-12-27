@@ -40,7 +40,7 @@ import UOp.Wire
 emitRuntimeEntry : ModCtx s -> FnEmitSig -> ST s String
 emitRuntimeEntry mod entry = do
   bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC OptHot False (\ctx, _ => do
-    cr <- emitCallRef ctx entry.cc entry.retTy entry.globalRef []
+    cr <- emitWorker ctx RetainFrame entry []
     whenST (isManagedTy entry.graph.retTy) (emitDropOfTy ctx cr entry.graph.retTy DropFull)
     emitRetVoid ctx)
   (rtTy, rtExtra) <- ifST mod.opts.checkedRuntime
@@ -59,9 +59,9 @@ emitRuntimeEntry mod entry = do
   let hdr = "\n" ++ define ("dso_local "
             ++ "i32 @main(i32 %argc, ptr %argv)") dbgHdr
   ctx <- beginBlocks mod
-  startSym <- declRt mod (if mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start")
+  startSym <- declRt ctx.mod (if ctx.mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start")
                 lVoid [lPtr, lI32, lPtr] EffDefault True False False
-  _ <- emitCall ctx CCC lVoid startSym
+  _ <- emitRuntime ctx startSym
          [mkConst lPtr "@__idris_program", mkReg lI32 "%argc", mkReg lPtr "%argv"]
   emitUnreachable ctx
   pure (fastConcat (hdr :: !(finishBlocks ctx dbgLoc)))

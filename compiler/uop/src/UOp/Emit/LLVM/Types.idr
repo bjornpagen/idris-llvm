@@ -319,13 +319,17 @@ formatExternDecl hw hidden mGrp d =
   in "declare " ++ vis ++ showCC hw d.cc ++ ra ++ showLlvmTy d.retTy ++ " " ++ llvmGlobalRef d.name ++ "(" ++ ps ++ ")" ++ ga
 
 ||| Unified per-function call signature computed once at module entry.
-public export
-record FnEmitSig where
-  constructor MkFnEmitSig
-  graph     : FnGraph
-  globalRef : String
-  cc        : CallConv
-  retTy     : LlvmTy
+export
+data FnEmitSig = Resolved FnGraph String CallConv LlvmTy
+
+export (.graph) : FnEmitSig -> FnGraph
+(.graph) (Resolved g _ _ _) = g
+export (.globalRef) : FnEmitSig -> String
+(.globalRef) (Resolved _ ref _ _) = ref
+export (.cc) : FnEmitSig -> CallConv
+(.cc) (Resolved _ _ cc _) = cc
+export (.retTy) : FnEmitSig -> LlvmTy
+(.retTy) (Resolved _ _ _ result) = result
 
 -- 4. Flat Linear.ST Basic Block, PHI, and Function IR Buffer
 
@@ -648,8 +652,8 @@ namespace FnCtx
   (.emit) (MkFnCtx ctx _ _ _ _ _) = ctx
   export (.fg) : FnCtx s -> FnGraph
   (.fg) (MkFnCtx _ fg _ _ _ _) = fg
-  export (.fnCC) : FnCtx s -> CallConv
-  (.fnCC) (MkFnCtx _ _ sig _ _ _) = sig.cc
+  export (.fnSig) : FnCtx s -> FnEmitSig
+  (.fnSig) (MkFnCtx _ _ sig _ _ _) = sig
   export (.rgnCap) : FnCtx s -> Bound Regions
   (.rgnCap) (MkFnCtx _ _ _ cap _ _) = cap
   export (.scratch) : FnCtx s -> FnScratch s
@@ -684,7 +688,7 @@ buildFnSigsST uir lays = do
   tails <- tailConventionsST uir
   factsFrom Nothing uir.nextFn <$> mapListST (\fg => do
     isTail <- testBitST tails fg.fnId
-    pure (fg.fnId, Just (MkFnEmitSig fg (llvmGlobalRef fg.fnName) (if isTail then CCTail else CCC) (llvmTy lays fg.retTy)))) uir.fns
+    pure (fg.fnId, Just (Resolved fg (llvmGlobalRef fg.fnName) (if isTail then CCTail else CCC) (llvmTy lays fg.retTy)))) uir.fns
 
 public export
 sumCtor : LayoutTable -> (sid, cid : Nat) -> Maybe (SumLayoutInfo, CtorLayout)
@@ -1043,6 +1047,10 @@ public export
 recordError : ModCtx s -> VerifyError -> ST s ()
 recordError mod err = modifySTRef (buffers mod).errRef (<|> Just (ErrAdmitVerify err))
 
+export
+recordHelperError : ModCtx s -> String -> ST s ()
+recordHelperError mod name = modifySTRef (buffers mod).errRef (<|> Just (ErrHelperArity name))
+
 public export
 hasError : ModCtx s -> ST s Bool
 hasError mod = isJust <$> emissionError mod
@@ -1094,7 +1102,7 @@ freshSelfRefLoopMd mod extras = do
   _ <- pushSTVec (buffers mod).mdList ("distinct !{" ++ refs ++ "}")
   pure lid
 
-declareExternWith : Bool -> ModCtx s -> ExternDecl -> ST s String
+declareExternWith : Bool -> ModCtx s -> ExternDecl -> ST s ()
 declareExternWith hidden mod decl = do
   seen <- readSTRef (buffers mod).externSeenRef
   case smLookup decl.name seen of
@@ -1103,19 +1111,17 @@ declareExternWith hidden mod decl = do
                 prior.retTy == decl.retTy && prior.params == decl.params &&
                 prior.retAttrs == decl.retAttrs && prior.fnAttrs == decl.fnAttrs)
         (modifySTRef (buffers mod).errRef (<|> Just (ErrDuplicateLabel decl.name)))
-      pure decl.name
     Nothing => do
       mGrp <- internAttrGroup mod decl.fnAttrs
       ignore (pushSTVec (buffers mod).externDecls (formatExternDecl mod.opts.target.hw hidden mGrp decl))
       modifySTRef (buffers mod).externSeenRef (smInsert decl.name (hidden, decl))
-      pure decl.name
 
 public export
-declareExtern : ModCtx s -> ExternDecl -> ST s String
+declareExtern : ModCtx s -> ExternDecl -> ST s ()
 declareExtern = declareExternWith False
 
 public export
-declareHiddenExtern : ModCtx s -> ExternDecl -> ST s String
+declareHiddenExtern : ModCtx s -> ExternDecl -> ST s ()
 declareHiddenExtern = declareExternWith True
 
 public export

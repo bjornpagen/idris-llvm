@@ -19,7 +19,9 @@ import Core.TT
 import Core.TT.Stored
 import Core.TT.Term
 import Core.TTC
+import Data.DPair
 import Data.List
+import Data.List.Elem
 import Data.Maybe
 import Front.Diag
 import Front.Lower.Env
@@ -1000,9 +1002,42 @@ export
 emitBuiltin : Loc -> BuiltinSym -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitBuiltin loc bs = emitExternal loc noImports (BuiltinCall bs) (builtinExtSym bs).ret
 
+public export
+data Provider hook = LibraryHook hook | Service BuiltinSym | ImportLeaf RustLeaf
+
+-- The approved image fixes the declaration, including its complete type,
+-- and the operation. Resolving the same name in a new image is insufficient.
+0 Permitted : RustRegistry -> Provider hook -> Type
+Permitted imports (ImportLeaf leaf) = resolveImport imports leaf.symbol = Just leaf
+Permitted _ (Service sym) = elem sym [SymIoGrant, SymIoJobs, SymKt128Init, SymKt128Update, SymKt128Finalize, SymKt128Oneshot] = True
+Permitted _ (LibraryHook _) = ()
+
 export
-emitImport : Loc -> RustRegistry -> RustLeaf -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitImport loc imports leaf = emitExternal loc imports (RustCall leaf.symbol) leaf.result
+record Providers (0 hook : Type) (0 w : CheckedWorld) (0 imports : RustRegistry) where
+  constructor ApprovedImages
+  0 rows : List (Digest, GlobalDef, Provider hook)
+  choose : (gd : GlobalDef) -> (decl : Declaration w gd) ->
+           Maybe (Subset (Provider hook) (\op => (Elem (producerKey decl, gd, op) rows, Permitted imports op)))
+
+export 0 Granted : Providers hook w imports -> Declaration w gd -> Provider hook -> Type
+Granted {gd} {imports} sources decl op = (Elem (producerKey decl, gd, op) sources.rows, Permitted imports op)
+
+export
+provider : (sources : Providers hook w imports) -> (gd : GlobalDef) -> (decl : Declaration w gd) ->
+           Maybe (Subset (Provider hook) (Granted sources decl))
+provider sources = sources.choose
+
+export
+emitImport : Loc -> (imports : RustRegistry) -> {0 sources : Providers hook w imports} ->
+             {0 decl : Declaration w gd} -> (leaf : RustLeaf) -> (0 allowed : Granted sources decl (ImportLeaf leaf)) ->
+             List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitImport loc imports leaf _ = emitExternal loc imports (RustCall leaf.symbol) leaf.result
+
+export
+emitService : Loc -> {0 sources : Providers hook w imports} -> {0 decl : Declaration w gd} ->
+              (sym : BuiltinSym) -> (0 allowed : Granted sources decl (Service sym)) ->
+              List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitService loc sym _ = emitBuiltin loc sym
 
 export
 emitAllocStmt : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

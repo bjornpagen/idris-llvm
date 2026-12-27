@@ -24,6 +24,7 @@ import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Emit.LLVM.Release
+import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Types
 
 %hide Prelude.(>>)
@@ -157,53 +158,45 @@ defineFn mod tier noInline extra = do
   pure (\signature, metadata =>
     "define " ++ signature ++ maybe "" (\g => " #" ++ show g) group ++ metadata ++ " {")
 
-public export
-fnIsNoFree : FnGraph -> (Bool, Bool)
-fnIsNoFree fg = go fg.nodes True
+-- Derive call effects once. A backedge needs an additional proof of progress.
+localEffects : UOpNode -> (Bool, Bool, Bool)
+localEffects n = case n.instr of
+  InstCall _ => unknown
+  InstTailCall _ => unknown
+  InstApply => unknown
+  InstExtCall (RustCall _) => unknown
+  InstExtCall (BuiltinCall bs) =>
+    let s = builtinExtSym bs in
+    (s.mem /= MemWrite, canEliminate s.effects, not (s.effects.diverge || s.effects.wait))
+  InstDrop _ => writes
+  InstStore => writes
+  InstReset _ => writes
+  InstReuse _ _ _ => writes
+  InstSync _ => (True, False, True)
+  _ => (True, True, True)
   where
-    go : List UOpNode -> Bool -> (Bool, Bool)
-    go [] ns = (True, ns)
-    go (nd :: rest) ns = case nd.instr of
-      InstDrop _        => (False, False)
-      InstStore         => (False, False)
-      InstReset _       => (False, False)
-      InstReuse _ _ _   => (False, False)
-      InstCall _      => (False, False)
-      InstTailCall _  => (False, False)
-      InstApply         => (False, False)
-      InstSync _     => go rest False
-      InstExtCall (RustCall _) => (False, False)
-      InstExtCall (BuiltinCall bs) =>
-        let s = builtinExtSym bs in
-          if s.mem == MemWrite then (False, False)
-          else go rest (ns && canEliminate s.effects)
-      _ => go rest ns
+    unknown, writes : (Bool, Bool, Bool)
+    unknown = (False, False, False)
+    writes = (False, False, True)
 
--- A declaration cannot diverge. Executable backedges need a separate
--- progress argument even if every individual action terminates.
 export
 localProgress : UOpNode -> Bool
-localProgress n = case n.instr of
-  InstCall _ => False
-  InstTailCall _ => False
-  InstExtCall (RustCall _) => False
-  InstExtCall (BuiltinCall bs) =>
-    let eff = (builtinExtSym bs).effects in not (eff.diverge || eff.wait)
-  _ => n.op /= OpApply
+localProgress = snd . snd . localEffects
 
-public export
-fnIsMustProgress : FnGraph -> Bool
-fnIsMustProgress fg = all localProgress fg.nodes &&
-  (not (any (\n => n.op == OpJump) fg.nodes) || acyclicTransfers fg)
-
-pow2Int : Nat -> Integer
-pow2Int Z     = 1
-pow2Int (S k) = 2 * pow2Int k
+export
+localFnAttrs : FnGraph -> List (Bool, String)
+localFnAttrs fg =
+  let (nf, ns, mp, jumps) = foldl step (True, True, True, False) fg.nodes
+  in [(nf, "nofree"), (nf && ns, "nosync"), (mp && (not jumps || acyclicTransfers fg), "mustprogress")]
+  where
+    step : (Bool, Bool, Bool, Bool) -> UOpNode -> (Bool, Bool, Bool, Bool)
+    step (nf, ns, mp, j) n =
+      let (f, s, p) = localEffects n in (nf && f, ns && s, mp && p, j || n.op == OpJump)
 
 public export
 makeMaskedIntConst : Nat -> Integer -> LlvmVal
 makeMaskedIntConst bw raw =
-  let m = pow2Int bw
+  let m = pow2Nat bw
       r = raw `mod` m
   in mkConstInt bw (if r < 0 then r + m else r)
 
@@ -257,7 +250,7 @@ public export
 loadWithRange : EmitCtx s -> LlvmTy -> LlvmVal -> Nat -> Nat -> Bool -> Nat -> Integer -> Integer -> ST s LlvmVal
 loadWithRange ctx ty p off al isInv bits lo hi =
   let base = if isInv then ["!invariant.group !0"] else []
-  in if lo == hi || (bits < 64 && hi >= pow2Int bits)
+  in if lo == hi || (bits < 64 && hi >= pow2Nat bits)
        then emitLoadRaw ctx ty p off al base
        else do
          m <- internMd ctx.mod ("!{i" ++ show bits ++ " " ++ show lo ++ ", i" ++ show bits ++ " " ++ show hi ++ "}")
@@ -405,65 +398,83 @@ emitInsertValue ctx agg val i = do
   emitLine ctx (r ++ " = insertvalue " ++ showLlvmTy agg.ty ++ " " ++ agg.repr ++ ", " ++ showLlvmTy val.ty ++ " " ++ val.repr ++ ", " ++ show i)
   pure (mkReg agg.ty r)
 
--- The Rust runtime returns predicates as i1 and takes an unsigned byte
--- at exit. Its C ABI extends both on Darwin and Wasm, only the byte on
--- x86-64 Linux. These attributes belong on declarations and calls alike.
--- Generated helpers and LLVM intrinsics have their own calling conventions.
-runtimeAttrs : TargetProfile -> String -> LlvmTy -> String -> String
-runtimeAttrs tp ref ty rest =
-  let isWasm = hwBackend tp.hw == BackendWasm64
-      extend = case ty of
-        LInt 1 => tp.isDarwin || isWasm
-        LInt 8 => tp.isDarwin || isWasm || isX86Target tp.targetId
-        _ => False
-  in if extend && isPrefixOf "@idris_rt_" ref
-       then if rest == "" then "zeroext" else "zeroext " ++ rest
-       else rest
-
+-- The ABI belongs to the selected declaration, never its spelling.
 export
-emitCallText : EmitCtx s -> Transfer -> CallConv -> LlvmTy -> String -> String -> List String -> ST s LlvmVal
-emitCallText ctx transfer cc rt ret ref args =
+data RuntimeFn : (0 mod : ModCtx s) -> Type where
+  Registered : ExternDecl -> RuntimeFn mod
+
+invoke : EmitCtx s -> Transfer -> CallConv -> LlvmTy -> String -> String -> List String -> ST s LlvmVal
+invoke ctx transfer cc rt attrs ref args =
   let verb = case transfer of
                ReplaceFrame => "musttail call "
                RetainFrame => "call "
-      rhs = verb ++ showCC ctx.mod.opts.target.hw cc ++ ret ++ " " ++ ref
+      ra = if attrs == "" then "" else attrs ++ " "
+      rhs = verb ++ showCC ctx.mod.opts.target.hw cc ++ ra ++ showLlvmTy rt ++ " " ++ ref
             ++ "(" ++ fastJoinBy ", " args ++ ")"
   in case rt of
     LVoid => do emitLine ctx rhs; pure unitVal
-    _     => do r <- freshReg ctx "c"; emitLine ctx (r ++ " = " ++ rhs); pure (mkReg rt r)
+    _ => do r <- freshReg ctx "c"; emitLine ctx (r ++ " = " ++ rhs); pure (mkReg rt r)
+
+export
+emitRuntime : (ctx : EmitCtx s) -> RuntimeFn ctx.mod -> List LlvmVal -> ST s LlvmVal
+emitRuntime ctx (Registered d) values = do
+  Just args <- pure (render d.params values)
+    | Nothing => do recordHelperError ctx.mod d.name; pure unitVal
+  invoke ctx RetainFrame d.cc d.retTy d.retAttrs (llvmGlobalRef d.name) args
+  where
+    render : List (LlvmTy, String) -> List LlvmVal -> Maybe (List String)
+    render [] [] = Just []
+    render ((t,a) :: ts) (v :: vs) = do
+      guard (t == v.ty)
+      let arg = if a == "" then showTypedVal v else showLlvmTy t ++ " " ++ a ++ " " ++ v.repr
+      pure (arg :: !(render ts vs))
+    render _ _ = Nothing
+
+export
+emitWorker : EmitCtx s -> Transfer -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
+emitWorker ctx transfer fn args =
+  invoke ctx transfer fn.cc fn.retTy "" fn.globalRef (map showTypedVal args)
 
 public export
-emitCallCore : EmitCtx s -> Transfer -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
-emitCallCore ctx transfer cc rt ref args =
-  let attrs = runtimeAttrs ctx.mod.opts.target ref
-  in emitCallText ctx transfer cc rt (attrs rt (showLlvmTy rt)) ref
-       (map (\v => showLlvmTy v.ty ++ " " ++ attrs v.ty v.repr) args)
+data ReleaseTarget = FullRelease Nat ReleaseKind | ChildRelease Nat
+
+export
+releaseABI : ReleaseKind -> (CallConv, List (LlvmTy, String))
+releaseABI (RelStepped _) = (CCTail, [(lPtr, cellArgAttrs 8), (lI64, "")])
+releaseABI _ = (CCC, [(lPtr, cellArgAttrs 8)])
+
+export
+emitReleaseCall : EmitCtx s -> ReleaseTarget -> LlvmVal -> ST s ()
+emitReleaseCall ctx target val =
+  let (ref, cc, args) = case target of
+        ChildRelease sid => (sumReleaseChildName sid, CCC, [val])
+        FullRelease sid kind => (sumReleaseName sid, fst (releaseABI kind),
+                                   if isSteppedKind kind then [val, ci64 0] else [val])
+  in ignore (invoke ctx RetainFrame cc lVoid "" (llvmGlobalRef ref) (map showTypedVal args))
 
 public export
-emitCall : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
-emitCall ctx cc rt nm = emitCallCore ctx RetainFrame cc rt (llvmGlobalRef nm)
+data ResumeTarget = ResumeRelease Nat | ResumePop
 
-public export
-emitCallRef : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
-emitCallRef ctx cc rt ref = emitCallCore ctx RetainFrame cc rt ref
-
-public export
-emitMustTailVoid : EmitCtx s -> String -> List LlvmVal -> ST s ()
-emitMustTailVoid ctx nm args = do
-  _ <- emitCallCore ctx ReplaceFrame CCTail lVoid (llvmGlobalRef nm) args
+resumeVoid : EmitCtx s -> String -> List LlvmVal -> ST s ()
+resumeVoid ctx ref args = do
+  _ <- invoke ctx ReplaceFrame CCTail lVoid "" ref (map showTypedVal args)
   emitRetVoid ctx
 
-public export
+export
+emitMustTailVoid : EmitCtx s -> ResumeTarget -> List LlvmVal -> ST s ()
+emitMustTailVoid ctx target = resumeVoid ctx (llvmGlobalRef (case target of
+  ResumeRelease sid => sumReleaseName sid
+  ResumePop => sccPopName))
+
+export
 emitMustTailIndirectVoid : EmitCtx s -> LlvmVal -> List LlvmVal -> ST s ()
-emitMustTailIndirectVoid ctx fp args = do
-  _ <- emitCallCore ctx ReplaceFrame CCTail lVoid fp.repr args
-  emitRetVoid ctx
+emitMustTailIndirectVoid ctx fp = resumeVoid ctx fp.repr
 
-public export
+export
 emitIntrinsic : EmitCtx s -> String -> LlvmTy -> List LlvmVal -> ST s LlvmVal
 emitIntrinsic ctx nm rt args = do
-  _ <- declareExtern ctx.mod (MkExternDecl nm "" "" rt (map (\v => (v.ty, "")) args) False CCC)
-  emitCall ctx CCC rt nm args
+  declareExtern ctx.mod (MkExternDecl nm "" "" rt (map (\v => (v.ty, "")) args) False CCC)
+  invoke ctx RetainFrame CCC rt "" (llvmGlobalRef nm) (map showTypedVal args)
 
 public export
 emitLaunderInvGroup : EmitCtx s -> LlvmVal -> ST s LlvmVal
@@ -568,41 +579,64 @@ emitIfElseValue ctx c tag tFn eFn = do
   addPhiIncoming pid fv fe
   pure pv
 
--- 4. Runtime ABI Declarations
+-- A provider carries the signedness checked before physical erasure.
+export
+emitProvider : (ctx : EmitCtx s) -> (0 key : String) -> (0 ts : List Ty) -> (0 out : Ty) ->
+               (leaf : RustLeaf) -> (0 selected : parseRustCall ctx.mod.opts.rustImports key ts out = Right leaf) ->
+               List LlvmVal -> ST s LlvmVal
+emitProvider ctx _ _ _ leaf _ args = do
+  let (result, ext) = rustReturn leaf
+      physical = llvmTy ctx.mod.layouts
+      rt = if result == TUnit then lVoid else physical result
+      ps = map (\(t, e) => (physical t, extend e)) (rustParams leaf)
+      fn = MkExternDecl leaf.symbol (extend ext) "nounwind" rt ps True CCC
+  declareExtern ctx.mod fn
+  emitRuntime ctx (Registered fn) args
+  where
+    extend : RustExtension -> String
+    extend RustPlain = ""
+    extend RustSignExt = "signext"
+    extend RustZeroExt = "zeroext"
 
-public export
-declRtFull : ModCtx s -> String -> LlvmTy -> String -> List (LlvmTy, String) -> LlvmMemEff -> Bool -> Bool -> String -> ST s String
-declRtFull mod name rt ra ps memEff noRet cold extra =
-  let access = showMemEff memEff
-      fna = fmtAttrs
-              [ (True, "nounwind")
-              , (memEff /= EffDefault && not noRet, "willreturn nofree nosync")
-              , (access /= "", access)
-              , (noRet, "noreturn")
-              , (cold, "cold")
-              , (extra /= "", extra) ]
-      attrs = runtimeAttrs mod.opts.target ("@" ++ name)
-      params = map (\(ty, a) => (ty, attrs ty a)) ps
-  in declareExtern mod (MkExternDecl name (attrs rt ra) fna rt params True CCC)
+-- Only runtime declarations acquire the platform's extension attributes.
+export
+declRtFull : (mod : ModCtx s) -> String -> LlvmTy -> String -> List (LlvmTy, String) ->
+             LlvmMemEff -> Bool -> Bool -> String -> ST s (RuntimeFn mod)
+declRtFull mod name rt ra ps eff noRet cold extra = do
+  let tp = mod.opts.target
+      small = tp.isDarwin || hwBackend tp.hw == BackendWasm64
+      attrs = \ty, a => case ty of
+        LInt 1 => if small then extend a else a
+        LInt 8 => if small || isX86Target tp.targetId then extend a else a
+        _ => a
+      access = showMemEff eff
+      flags = fmtAttrs [(True, "nounwind"), (eff /= EffDefault && not noRet, "willreturn nofree nosync"),
+                        (access /= "", access), (noRet, "noreturn"), (cold, "cold"), (extra /= "", extra)]
+      fn = MkExternDecl name (attrs rt ra) flags rt (map (\(t,a) => (t,attrs t a)) ps) True CCC
+  Registered fn <$ declareExtern mod fn
+  where
+    extend : String -> String
+    extend "" = "zeroext"
+    extend a = "zeroext " ++ a
 
-public export
-declRt : ModCtx s -> String -> LlvmTy -> List LlvmTy -> LlvmMemEff -> Bool -> Bool -> Bool -> ST s String
+export
+declRt : (mod : ModCtx s) -> String -> LlvmTy -> List LlvmTy -> LlvmMemEff -> Bool -> Bool -> Bool -> ST s (RuntimeFn mod)
 declRt mod nm rt ats me nr c fa =
   declRtFull mod nm rt (if fa then "noalias nonnull align 8" else "") (map (\t => (t, "")) ats) me nr c ""
 
-public export
-declStrLenRt : ModCtx s -> String -> ST s String
+export
+declStrLenRt : (mod : ModCtx s) -> String -> ST s (RuntimeFn mod)
 declStrLenRt mod nm =
   declRtFull mod nm lI64 "range(i64 0, 9223372036854775808)"
     [(lPtr, "nonnull readonly align 8 dereferenceable(24) captures(none)")]
     EffArgMemRead False False ""
 
-public export
-rtStrBytesLen : ModCtx s -> ST s String
+export
+rtStrBytesLen : (mod : ModCtx s) -> ST s (RuntimeFn mod)
 rtStrBytesLen mod = declStrLenRt mod "idris_rt_str_bytes_length"
 
-public export
-rtStrLen : ModCtx s -> ST s String
+export
+rtStrLen : (mod : ModCtx s) -> ST s (RuntimeFn mod)
 rtStrLen mod = declStrLenRt mod "idris_rt_str_length"
 
 -- 5. Static Constant Pools (Strings, Texts, BigInts, Atoms, Static Cells)

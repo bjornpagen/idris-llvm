@@ -158,9 +158,7 @@ emitReuse ctx nd sid cid plan srcs = do
         storeCtorFieldsWithHoles ctx nd cell cl fieldVals (reuseMask plan) (reuseHoleMask plan)
         pure cell
   ifST (ctorIsAtom cl)
-    (do fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False
-        _ <- emitCall ctx CCC lVoid fn [tok]
-        atomConstant ctx nd.nodeId si cl)
+    (freeCell ctx tok FreeMaybeToken >> atomConstant ctx nd.nodeId si cl)
     (ifST (needsToken plan) recycle $ do
        hasTok <- emitICmp ctx "ne" tok nullPtr
        emitIfElseValue ctx hasTok "reuse" recycle $ do
@@ -221,12 +219,9 @@ emitFrameOp ctx nd fk n srcs = do
   let addr = \v => if v.ty == lI64 then Just v else Nothing
   let Just op = frameAccess addr fk n nd.ty srcs | _ => failEmitVal ctx (malformed nd)
   case op of
-    FrameEnter bytes => pointer "idris_rt_frame_push" [lI64] [ci64 bytes]
-    FrameCursor => pointer "idris_rt_frame_top" [] []
-    FrameLeave bytes => do
-      fn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
-      _ <- emitCall ctx CCC lVoid fn [ci64 bytes]
-      pure unitVal
+    FrameEnter bytes => emitFramePush ctx bytes >>= pointer
+    FrameCursor => emitFrameTop ctx >>= pointer
+    FrameLeave bytes => emitFramePop ctx bytes >> pure unitVal
     FrameRead base off => do
       p <- emitCastInst ctx "inttoptr" base lPtr
       loadAt ctx (llvmTy ctx.mod.layouts nd.ty) p off (frameAlignment off)
@@ -235,11 +230,8 @@ emitFrameOp ctx nd fk n srcs = do
       storeAt ctx v p off (frameAlignment off)
       pure unitVal
   where
-    pointer : String -> List LlvmTy -> List LlvmVal -> ST s LlvmVal
-    pointer name tys args = do
-      fn <- declRt ctx.mod name lPtr tys EffDefault False False False
-      p <- emitCall ctx CCC lPtr fn args
-      emitCastInst ctx "ptrtoint" p lI64
+    pointer : LlvmVal -> ST s LlvmVal
+    pointer p = emitCastInst ctx "ptrtoint" p lI64
 
 export
 emitSequence : EmitCtx s -> UOpNode -> SlotLayout -> LlvmVal ->

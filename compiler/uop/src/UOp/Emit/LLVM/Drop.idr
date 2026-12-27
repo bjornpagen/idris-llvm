@@ -38,20 +38,16 @@ claimSymbol mod seen sid = do
   unlessST taken (setBitST seen slot)
   pure (not taken)
 
-releaseABI : ReleaseKind -> (CallConv, List (LlvmTy, String))
-releaseABI (RelStepped _) = (CCTail, [(lPtr, cellArgAttrs 8), (lI64, "")])
-releaseABI _ = (CCC, [(lPtr, cellArgAttrs 8)])
-
 -- Register all local definitions before emitting any body. An import
 -- consumes the same release kind as the definition in its owning shard.
 callRelease : EmitCtx s -> Nat -> ReleaseKind -> LlvmVal -> ST s ()
 callRelease ctx sid kind val = do
-  let nm = sumReleaseName sid
-      (cc, args) = releaseABI kind
   whenST (ctx.mod.shardRole /= ShardSingle) $ do
     fresh <- claimSymbol ctx.mod ctx.mod.sumReleaseKnown sid
-    whenST fresh $ ignore (declareHiddenExtern ctx.mod (MkExternDecl nm "" "nounwind" lVoid args True cc))
-  ignore (emitCall ctx cc lVoid nm (if isSteppedKind kind then [val, ci64 0] else [val]))
+    whenST fresh $ do
+      let (cc, args) = releaseABI kind
+      ignore (declareHiddenExtern ctx.mod (MkExternDecl (sumReleaseName sid) "" "nounwind" lVoid args True cc))
+  emitReleaseCall ctx (FullRelease sid kind) val
 
 callSumRelease : EmitCtx s -> Nat -> LlvmVal -> ST s ()
 callSumRelease ctx sid val = do
@@ -72,12 +68,6 @@ pureScalarSpine tbl si = case si.repr of
   _ => Nothing
 
 -- 2. Container and value drops
-
-freeStrCall : EmitCtx s -> LlvmVal -> ST s ()
-freeStrCall ctx v = do fn <- declFreeRt ctx.mod "idris_rt_free_str" [lPtr] True; _ <- emitCall ctx CCC lVoid fn [v]; pure ()
-
-freeTokCall : EmitCtx s -> LlvmVal -> ST s ()
-freeTokCall ctx v = do ft <- rtFreeToken ctx.mod; _ <- emitCall ctx CCC lVoid ft [v]; pure ()
 
 thenCmp : Ordering -> Ordering -> Ordering
 thenCmp EQ y = y
@@ -112,8 +102,8 @@ leafFreeMode mod si = case si.uniformCellBytes of
   Just sz => maybe (FreeSized sz) (const FreeUnsized) <$> lookupSumEntry mod.unsizedCells si.sumId
 
 emitCellFree : EmitCtx s -> LlvmVal -> CellFreeMode -> ST s ()
-emitCellFree ctx val FreeUnsized = freeTokCall ctx val
-emitCellFree ctx val (FreeSized sz) = emitFreeSized ctx val sz
+emitCellFree ctx val FreeUnsized = freeCell ctx val FreeToken
+emitCellFree ctx val (FreeSized sz) = freeCell ctx val (FreeBytes sz)
 
 -- Only use a sized release when the layout fixes the allocation class.
 public export
@@ -379,12 +369,6 @@ Sink s = Nat -> LlvmVal -> ST s ()
 
 data DropMode = DropSlot | DropVal DropKind
 
-dropMaybeToken : EmitCtx s -> LlvmVal -> ST s ()
-dropMaybeToken ctx val = do
-  fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False
-  _ <- emitCall ctx CCC lVoid fn [val]
-  pure ()
-
 dropIfNonZero : EmitCtx s -> DropMode -> LlvmVal -> ST s () -> ST s ()
 dropIfNonZero ctx DropSlot v act = case v.ty of
   LPtr    => do nn <- emitICmp ctx "ne" v nullPtr; emitIfTrue ctx nn "drop.nn" act
@@ -416,7 +400,7 @@ dropObjArrayLoop : EmitCtx s -> LlvmVal -> Ty -> Ty -> (LlvmVal -> ST s ()) -> S
 dropObjArrayLoop ctx val arrTy elTy onElem = do
   whenST (elementNeedsDrop ctx.mod.layouts elTy) $
     walkArraySlots ctx "drop.oarr" val arrTy elTy (\_, _, el => onElem el)
-  freeTokCall ctx val
+  freeCell ctx val FreeToken
 
 mutual
   -- Fuel bounds only unboxed sum expansions; structural type wrappers recurse
@@ -459,7 +443,7 @@ mutual
       whenST (elementNeedsDrop lays el) $ do
         v <- loadAt ctx (llvmTy lays el) val cellHeaderBytes (slotAlign slot)
         dropTyFuel fuel sink ctx v DropSlot el
-      emitFreeSized ctx val (refBytes slot)
+      freeCell ctx val (FreeBytes (refBytes slot))
   dropTyFuel fuel sink ctx val mode arrTy@(TIOArray el) =
     dropManagedCell ctx mode val (dropObjArrayLoop ctx val arrTy el (\x => dropTyFuel fuel sink ctx x DropSlot el))
   dropTyFuel fuel sink ctx val mode arrTy@(TArray _ el) =
@@ -469,16 +453,16 @@ mutual
   dropTyFuel _ _ ctx val mode TBuilder = dropIfNonZero ctx mode val $ do
     cell <- emitExtractValue ctx val 0 lPtr
     lfn <- declRt ctx.mod "idris_rt_last_maybe_cell" lI1 [lPtr] EffDefault False False False
-    isL <- emitCall ctx CCC lI1 lfn [cell]
-    emitIfTrue ctx isL "drop.bld" (freeStrCall ctx cell)
+    isL <- emitRuntime ctx lfn [cell]
+    emitIfTrue ctx isL "drop.bld" (freeCell ctx cell FreeStr)
   dropTyFuel _ _ ctx val (DropVal DropUnshare) TBig = emitUnshareFast ctx val
   dropTyFuel _ _ ctx val mode TBig = dropIfNonZero ctx mode val $
-    emitOnHeapBig ctx val "drop.heap" (\p => emitOnLast ctx p "drop.big" (freeTokCall ctx p))
-  dropTyFuel _ _ ctx val mode TStr = dropManagedCell ctx mode val (freeStrCall ctx val)
+    emitOnHeapBig ctx val "drop.heap" (\p => emitOnLast ctx p "drop.big" (freeCell ctx p FreeToken))
+  dropTyFuel _ _ ctx val mode TStr = dropManagedCell ctx mode val (freeCell ctx val FreeStr)
   dropTyFuel _ _ ctx val DropSlot TReuseTok = pure ()
-  dropTyFuel _ _ ctx val mode TReuseTok = dropManagedCell ctx mode val (freeTokCall ctx val)
+  dropTyFuel _ _ ctx val mode TReuseTok = dropManagedCell ctx mode val (freeCell ctx val FreeToken)
   dropTyFuel _ _ ctx val mode ty =
-    whenST (isManagedTy ty) (dropManagedCell ctx mode val (freeTokCall ctx val))
+    whenST (isManagedTy ty) (dropManagedCell ctx mode val (freeCell ctx val FreeToken))
 
   dropProdFuel : Nat -> Sink s -> EmitCtx s -> LlvmVal -> Nat -> DropMode -> List Ty -> ST s ()
   dropProdFuel _ _ _ _ _ _ [] = pure ()
@@ -489,8 +473,8 @@ mutual
     dropProdFuel fuel sink ctx agg (S i) mode ts
 
 dropValue : Sink s -> EmitCtx s -> LlvmVal -> Ty -> DropKind -> ST s ()
-dropValue _ ctx val ty DropToken      = whenST (isManagedTy ty || ty == TReuseTok) (freeTokCall ctx val)
-dropValue _ ctx val ty DropMaybeToken = whenST (isManagedTy ty || ty == TReuseTok) (dropMaybeToken ctx val)
+dropValue _ ctx val ty DropToken      = whenST (isManagedTy ty || ty == TReuseTok) (freeCell ctx val FreeToken)
+dropValue _ ctx val ty DropMaybeToken = whenST (isManagedTy ty || ty == TReuseTok) (freeCell ctx val FreeMaybeToken)
 dropValue sink ctx val ty dk          = dropTyFuel (S (sumCount ctx.mod.layouts)) sink ctx val (DropVal dk) ty
 
 public export
@@ -503,13 +487,13 @@ emitDropOfTy ctx = dropValue (callSumRelease ctx) ctx
 
 -- 3. Sum child release and recursive components
 
-ensureSumReleaseChildrenHelper : ModCtx s -> SumLayoutInfo -> ST s String
+ensureSumReleaseChildrenHelper : ModCtx s -> SumLayoutInfo -> ST s ()
 ensureSumReleaseChildrenHelper mod si = do
   let nm = sumReleaseChildName si.sumId
   fresh <- claimSymbol mod mod.sumReleaseChildDone si.sumId
   whenST fresh $ do
     let tier = if length si.ctors >= 8 then OptColdSize else OptCold
-    _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC tier True (\ctx, args => case args of
+    ignore $ emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC tier True (\ctx, args => case args of
       [cur] => do
         exitBB <- mkBB ctx "exit"
         arms <- groupReleaseArms ctx.mod si False
@@ -519,9 +503,7 @@ ensureSumReleaseChildrenHelper mod si = do
             forEachManagedField ctx cur arm.rep (\s, fv => emitDropOfTy ctx fv s.ty DropFull)
             emitBr ctx exitBB)
         setInsertPoint ctx exitBB; emitRetVoid ctx
-      _ => recordError mod (ErrOpenType (TSum si.sumId)))
-    pure ()
-  pure nm
+      _ => recordHelperError mod nm)
 
 mapStored : Step a -> (a -> ST s b) -> ST s (Step b)
 mapStored (Fixed sid) _ = pure (Fixed sid)
@@ -537,13 +519,12 @@ record PendingRelease where
   step : Step LlvmVal
 
 resume : EmitCtx s -> Step LlvmVal -> List LlvmVal -> ST s ()
-resume ctx (Fixed sid) = emitMustTailVoid ctx (sumReleaseName sid)
+resume ctx (Fixed sid) = emitMustTailVoid ctx (ResumeRelease sid)
 resume ctx (Stored fp) = emitMustTailIndirectVoid ctx fp
 
 pushRelease : EmitCtx s -> PendingRelease -> ST s ()
 pushRelease ctx item = do
-  push <- declRt ctx.mod "idris_rt_frame_push" lPtr [lI64] EffDefault False False False
-  frame <- emitCall ctx CCC lPtr push [ci64 (frameBytes item.step)]
+  frame <- emitFramePush ctx (frameBytes item.step)
   storeAt ctx item.cell frame 0 8
   _ <- mapStored item.step (\fp => storeAt ctx fp frame 8 8)
   pure ()
@@ -551,22 +532,22 @@ pushRelease ctx item = do
 popRelease : EmitCtx s -> Step () -> LlvmVal -> ST s ()
 popRelease ctx shape cnt = do
   let bytes = frameBytes shape
-  topFn <- declRt ctx.mod "idris_rt_frame_top" lPtr [] EffDefault False False False
-  popFn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
-  top <- emitCall ctx CCC lPtr topFn []
+  top <- emitFrameTop ctx
   frame <- gep8Signed ctx top (negate (cast bytes))
   cell <- loadAt ctx lPtr frame 0 8
   step <- mapStored shape (\_ => loadAt ctx lPtr frame 8 8)
-  _ <- emitCall ctx CCC lVoid popFn [ci64 bytes]
+  emitFramePop ctx bytes
   rem <- emitBinOpFlags ctx "sub" "nsw" cnt (ci64 1)
   resume ctx step [cell, rem]
 
+popParams : List (LlvmTy, String)
+popParams = [(lPtr, ""), (lI64, "")]
+
 emitSccPop : ModCtx s -> ST s ()
-emitSccPop mod = do
-  _ <- emitHelperFn mod sccPopName lVoid "" [(lPtr, ""), (lI64, "")] CCTail OptHot True (\ctx, args => case args of
+emitSccPop mod = ignore $
+  emitHelperFn mod sccPopName lVoid "" popParams CCTail OptHot True (\ctx, args => case args of
     [_, cnt] => popRelease ctx (Stored ()) cnt
-    _ => emitRetVoid ctx)
-  pure ()
+    _ => recordHelperError mod sccPopName)
 
 -- Allocate the cursor once, on the first arm that actually needs it.
 -- A spine has no cursor and never pushes a sibling.
@@ -626,8 +607,8 @@ emitSumSccStep mod myGrp shape si = emitStepBody
       setInsertPoint ctx retBB; emitRetVoid ctx; setInsertPoint ctx popBB
       case shape of
         Fixed _ => popRelease ctx shape popPushed
-        Stored _ => emitMustTailVoid ctx sccPopName [nullPtr, popPushed]
-      setInsertPoint ctx defBB; freeTokCall ctx curCell; addPhiIncoming popPushedPhi initPushed defBB; emitBr ctx popOrRetBB
+        Stored _ => emitMustTailVoid ctx ResumePop [nullPtr, popPushed]
+      setInsertPoint ctx defBB; freeCell ctx curCell FreeToken; addPhiIncoming popPushedPhi initPushed defBB; emitBr ctx popOrRetBB
       setInsertPoint ctx loopBB
       let selfRef = mkConst lPtr (llvmGlobalRef (sumReleaseName si.sumId))
       cache <- newSTRef (the (Maybe Cursor) Nothing)
@@ -877,7 +858,7 @@ emitSumSccStep mod myGrp shape si = emitStepBody
         tailOrPop has ns nc np)
       forEachVecST freePopList (\(sz, bb) => do
         setInsertPoint ctx bb
-        emitFreeSized ctx curCell sz
+        freeCell ctx curCell (FreeBytes sz)
         addPhiIncoming popPushedPhi initPushed bb
         emitBr ctx popOrRetBB)
 
@@ -887,7 +868,7 @@ emitSumSpineRelease mod si ctx argCell = do
       case (unknown, pureScalarSpine mod.layouts si) of
         (False, Just (cl, selfSlot)) => do
           fn <- declRt ctx.mod "idris_rt_free_spine" lVoid [lPtr, lI64, lI64] EffDefault False False False
-          _ <- emitCall ctx CCC lVoid fn [argCell, ci64 selfSlot.byteOffset, ci64 (ctorTotalBytes cl)]
+          _ <- emitRuntime ctx fn [argCell, ci64 selfSlot.byteOffset, ci64 (ctorTotalBytes cl)]
           emitRetVoid ctx
         _ => do
           entryBB <- getInsertBlock ctx
@@ -899,7 +880,7 @@ emitSumSpineRelease mod si ctx argCell = do
           (cellPhi, curCell) <- createPhi ctx lPtr "cur"
           addPhiIncoming cellPhi argCell entryBB
           setInsertPoint ctx retBB; emitRetVoid ctx
-          setInsertPoint ctx defBB; freeTokCall ctx curCell; emitBr ctx retBB
+          setInsertPoint ctx defBB; freeCell ctx curCell FreeToken; emitBr ctx retBB
           setInsertPoint ctx loopBB
           arms <- groupReleaseArms ctx.mod si True
           let multiArm = case arms of (_ :: _ :: _) => True; _ => False
@@ -966,7 +947,7 @@ emitSumSpineRelease mod si ctx argCell = do
             emitCondBr ctx e.dyingVal loopBB retBB)
           forEachVecST freeRetList (\(sz, bb) => do
             setInsertPoint ctx bb
-            emitFreeSized ctx curCell sz
+            freeCell ctx curCell (FreeBytes sz)
             emitBr ctx retBB)
 
 emitSumRelease : SumLayoutInfo -> EmitCtx s -> LlvmVal -> ST s ()
@@ -996,9 +977,9 @@ emitSumRelease si ctx cell = do
             (do emitCellFree ctx cell arm.freeMode; emitRetVoid ctx))
       forEachVecST freeSzList (\(sz, bb) => do
         setInsertPoint ctx bb
-        emitFreeSized ctx cell sz
+        freeCell ctx cell (FreeBytes sz)
         emitRetVoid ctx)
-      setInsertPoint ctx defBB; freeTokCall ctx cell; emitRetVoid ctx
+      setInsertPoint ctx defBB; freeCell ctx cell FreeToken; emitRetVoid ctx
 
 export
 emitSumReleases : ModCtx s -> ST s ()
@@ -1009,9 +990,8 @@ emitSumReleases mod = do
                ShardSingle => mod
                _ => hiddenHelpers mod
   case mod.shardRole of
-    ShardMultiLeaf => whenST (any needsSharedPop groups) $ do
-      _ <- declareHiddenExtern mod (MkExternDecl sccPopName "" "nounwind" lVoid [(lPtr, ""), (lI64, "")] True CCTail)
-      pure ()
+    ShardMultiLeaf => whenST (any needsSharedPop groups) $
+      ignore (declareHiddenExtern mod (MkExternDecl sccPopName "" "nounwind" lVoid popParams True CCTail))
     _ => whenST mod.sharedPop (emitSccPop defs)
   forEachST groups (\g => forEachST g.members (\si => do
     let (cc, params) = releaseABI g.releaseKind
@@ -1024,7 +1004,7 @@ emitSumReleases mod = do
         (RelAcyclic, [cell]) => emitSumRelease si ctx cell
         (RelSpine _, [cell]) => emitSumSpineRelease defs si ctx cell
         (RelStepped c, [cell, depth]) => emitSumSccStep defs c (stepShape g) si ctx cell depth
-        _ => recordError mod (ErrOpenType (TSum si.sumId)))))
+        _ => recordHelperError mod (sumReleaseName si.sumId))))
 
 public export emitReset : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitReset ctx cell (TSum sid) = do
@@ -1033,8 +1013,8 @@ emitReset ctx cell (TSum sid) = do
     uniq <- emitIsUniqueFast ctx cell
     emitIfElseValue ctx uniq "reset"
       (do whenST si.releasesFields $ do
-            fn <- ensureSumReleaseChildrenHelper ctx.mod si
-            ignore (emitCall ctx CCC lVoid fn [cell])
+            ensureSumReleaseChildrenHelper ctx.mod si
+            emitReleaseCall ctx (ChildRelease si.sumId) cell
           pure cell)
       (do emitUnshareFast ctx cell; pure nullPtr)
 emitReset ctx _ ty = failEmitVal ctx (ErrOpenType ty)
@@ -1047,8 +1027,6 @@ data CafArrAction = ArrClearDetach | ArrDupDetach | ArrWalk
 record CafTeardown (0 s : Type) where
   constructor MkCafTeardown
   idxTable  : SumTable s Nat
-  pushFn    : String
-  enterFn   : String
   depthSlot : LlvmVal
 
 zeroLlvmVal : LlvmTy -> LlvmVal
@@ -1066,7 +1044,7 @@ reachesClear idxTable lays t = anyListST (\tid => isJust <$> lookupSumEntry idxT
 
 pushCafFrame : EmitCtx s -> CafTeardown s -> LlvmVal -> Nat -> ST s ()
 pushCafFrame ctx td val code = do
-  frame <- emitCall ctx CCC lPtr td.pushFn [ci64 16]
+  frame <- emitFramePush ctx 16
   storeAt ctx val frame 0 8; storeAt ctx (ci64 code) frame 8 8
   old <- loadAt ctx lI64 td.depthSlot 0 8
   more <- emitBinOpFlags ctx "add" "nuw" old (ci64 1)
@@ -1186,7 +1164,8 @@ mutual
             ok <- emitIsClearHeapCell ctx val si
             emitIfTrue ctx ok (case own of CafOwned => "caf.det"; CafBorrowed => "caf.wk") $ do
               whenST (case own of CafOwned => True; CafBorrowed => False) (pushCafFrame ctx td val (S (2 * idx)))
-              fresh <- emitCall ctx CCC lI1 td.enterFn [val]
+              enter <- declRt ctx.mod "idris_rt_caf_enter" lI1 [lPtr] EffDefault False False False
+              fresh <- emitRuntime ctx enter [val]
               emitIfTrue ctx fresh "caf.ent" (pushCafFrame ctx td val (2 * idx))
           Nothing => whenST si.needsRC $ do
             active <- case own of CafOwned => pure True; CafBorrowed => reachesClear td.idxTable lays ty
@@ -1261,12 +1240,8 @@ emitReleaseCafRoots ctx roots = do
     [] => forEachST roots (\(cell, sid) => let ty = TSum sid in
       loadAt ctx (llvmTy lays ty) cell cellHeaderBytes wordBytes >>= \v => emitDropOfTy ctx v ty DropFull)
     _ => do
-      pushFn  <- declRt ctx.mod "idris_rt_frame_push" lPtr [lI64] EffDefault False False False
-      enterFn <- declRt ctx.mod "idris_rt_caf_enter" lI1 [lPtr] EffDefault False False False
-      topFn   <- declRt ctx.mod "idris_rt_frame_top" lPtr [] EffDefault False False False
-      popFn   <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
       depthSlot <- emitEntryAlloca ctx "caf.n" lI64 8; storeAt ctx (ci64 0) depthSlot 0 8
-      let td = MkCafTeardown idxTable pushFn enterFn depthSlot; fuel0 = S (sumCount lays)
+      let td = MkCafTeardown idxTable depthSlot; fuel0 = S (sumCount lays)
       -- Each detached payload pushes DROP before WALK onto the LIFO frame stack,
       -- so every borrowed cell walked by WALK remains owned by an underlying DROP
       -- until all nested slot detachments finish.
@@ -1278,9 +1253,9 @@ emitReleaseCafRoots ctx roots = do
       emitBr ctx loopBB; setInsertPoint ctx loopBB
       curN <- loadAt ctx lI64 depthSlot 0 8; more <- emitICmp ctx "ne" curN (ci64 0)
       emitCondBr ctx more popBB doneBB; setInsertPoint ctx popBB
-      top <- emitCall ctx CCC lPtr topFn []; frame <- gep8Signed ctx top (-16)
+      top <- emitFrameTop ctx; frame <- gep8Signed ctx top (-16)
       val <- loadAt ctx lPtr frame 0 8; code <- loadAt ctx lI64 frame 8 8
-      _ <- emitCall ctx CCC lVoid popFn [ci64 16]
+      emitFramePop ctx 16
       rem <- emitBinOpFlags ctx "sub" "nsw" curN (ci64 1); storeAt ctx rem depthSlot 0 8
       arms <- mapListST (\(idx, si) => do
         wBB <- mkBB ctx ("caf.walk." ++ show si.sumId); dBB <- mkBB ctx ("caf.drop." ++ show si.sumId)

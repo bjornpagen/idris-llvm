@@ -31,29 +31,19 @@ public export
 emitStrConcat : EmitCtx s -> List LlvmVal -> ST s LlvmVal
 emitStrConcat ctx [] = internStrConstant ctx.mod ""
 emitStrConcat ctx parts = do
-  lenBytesSym  <- rtStrBytesLen ctx.mod
-  lenScalarSym <- rtStrLen ctx.mod
-  (totB, totS) <- sumParts lenBytesSym lenScalarSym (ci64 0) (ci64 0) parts
-  allocSym     <- declRt ctx.mod "idris_rt_str_alloc" lPtr [lI64, lI64] EffDefault False False True
-  out          <- emitCall ctx CCC lPtr allocSym [totB, totS]
-  putSym       <- declRt ctx.mod "idris_rt_str_put_str" lI64 [lPtr, lI64, lPtr] EffDefault False False False
-  _            <- copyParts putSym out (ci64 0) parts
+  lb <- rtStrBytesLen ctx.mod
+  ls <- rtStrLen ctx.mod
+  (totB, totS) <- foldListST (\(b, n), p => do
+    pb <- emitRuntime ctx lb [p]
+    pn <- emitRuntime ctx ls [p]
+    b1 <- emitBinOp ctx "add" b pb
+    n1 <- emitBinOp ctx "add" n pn
+    pure (b1, n1)) (ci64 0, ci64 0) parts
+  alloc <- declRt ctx.mod "idris_rt_str_alloc" lPtr [lI64, lI64] EffDefault False False True
+  out <- emitRuntime ctx alloc [totB, totS]
+  put <- declRt ctx.mod "idris_rt_str_put_str" lI64 [lPtr, lI64, lPtr] EffDefault False False False
+  _ <- foldListST (\off, p => emitRuntime ctx put [out, off, p]) (ci64 0) parts
   pure out
-  where
-    sumParts : String -> String -> LlvmVal -> LlvmVal -> List LlvmVal -> ST s (LlvmVal, LlvmVal)
-    sumParts _ _ b s [] = pure (b, s)
-    sumParts lb ls b s (p :: ps) = do
-      pb  <- emitCall ctx CCC lI64 lb [p]
-      ps' <- emitCall ctx CCC lI64 ls [p]
-      b1  <- emitBinOp ctx "add" b pb
-      s1  <- emitBinOp ctx "add" s ps'
-      sumParts lb ls b1 s1 ps
-
-    copyParts : String -> LlvmVal -> LlvmVal -> List LlvmVal -> ST s LlvmVal
-    copyParts _ _ off [] = pure off
-    copyParts putSym out off (p :: ps) = do
-      off1 <- emitCall ctx CCC lI64 putSym [out, off, p]
-      copyParts putSym out off1 ps
 
 appendBuilderPart : EmitCtx s -> LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> Ty -> LlvmVal ->
                     ST s (LlvmVal, LlvmVal, LlvmVal, LlvmVal)
@@ -70,7 +60,7 @@ appendBuilderPart ctx cell bytes scalars room pTy rawArg = do
       emitCondBr ctx tooBig growBB putBB
       setInsertPoint ctx growBB
       growSym <- declRt ctx.mod "idris_rt_str_grow" lPtr [lPtr, lI64] EffDefault False True False
-      newCell <- emitCall ctx CCC lPtr growSym [cell, need]
+      newCell <- emitRuntime ctx growSym [cell, need]
       newRoom <- loadAt ctx lI64 newCell 8 0
       growEnd <- getInsertBlock ctx
       emitBr ctx putBB
@@ -82,7 +72,7 @@ appendBuilderPart ctx cell bytes scalars room pTy rawArg = do
       addPhiIncoming rIn room preBB
       addPhiIncoming rIn newRoom growEnd
       putSym   <- declRt ctx.mod putName lI64 [lPtr, lI64, putArg.ty] EffDefault False False False
-      bytes'   <- emitCall ctx CCC lI64 putSym [cPhi, bytes, putArg]
+      bytes'   <- emitRuntime ctx putSym [cPhi, bytes, putArg]
       scalars' <- emitBinOp ctx "add" scalars addS
       pure (cPhi, bytes', scalars', rPhi)
   where
@@ -90,12 +80,12 @@ appendBuilderPart ctx cell bytes scalars room pTy rawArg = do
     preparePart TStr arg = do
       lb <- rtStrBytesLen ctx.mod
       ls <- rtStrLen ctx.mod
-      ab <- emitCall ctx CCC lI64 lb [arg]
-      as <- emitCall ctx CCC lI64 ls [arg]
+      ab <- emitRuntime ctx lb [arg]
+      as <- emitRuntime ctx ls [arg]
       pure (Just (ab, as, "idris_rt_str_put_str", arg))
     preparePart TChar arg = do
       sb <- declRt ctx.mod "idris_rt_str_scalar_bytes" lI64 [lI32] EffNone False False False
-      ab <- emitCall ctx CCC lI64 sb [arg]
+      ab <- emitRuntime ctx sb [arg]
       pure (Just (ab, ci64 1, "idris_rt_str_put_char", arg))
     preparePart (TInt _ sign) arg = do
       let isSigned = sign == Signed
@@ -104,17 +94,17 @@ appendBuilderPart ctx cell bytes scalars room pTy rawArg = do
       let bFn = if isSigned then "idris_rt_text_bytes_s" else "idris_rt_text_bytes_u"
           pFn = if isSigned then "idris_rt_str_put_s" else "idris_rt_str_put_u"
       bs <- declRt ctx.mod bFn lI64 [lI64] EffNone False False False
-      ab <- emitCall ctx CCC lI64 bs [wide]
+      ab <- emitRuntime ctx bs [wide]
       pure (Just (ab, ab, pFn, wide))
     preparePart TF64 arg = do
       bs <- declRt ctx.mod "idris_rt_text_bytes_f64" lI64 [lF64] EffNone False False False
-      ab <- emitCall ctx CCC lI64 bs [arg]
+      ab <- emitRuntime ctx bs [arg]
       pure (Just (ab, ab, "idris_rt_str_put_f64", arg))
     preparePart TBig arg = do
       -- The freestanding formatter uses the operation's arena for scratch limbs.
       let eff = if hwBackend ctx.mod.opts.target.hw == BackendWasm64 then EffDefault else EffReadOnly
       bs <- declRt ctx.mod "idris_rt_text_bytes_big" lI64 [lI64] eff False False False
-      ab <- emitCall ctx CCC lI64 bs [arg]
+      ab <- emitRuntime ctx bs [arg]
       pure (Just (ab, ab, "idris_rt_str_put_big", arg))
     preparePart _ _ = pure Nothing
 
@@ -135,17 +125,11 @@ emitStrPut ctx partTy bVal partVal = do
 
 -- Allocation is a possible cost of a call, not a proof that all
 -- results are disjoint. The return carries only its layout facts.
-buildExtParamSpecs : LayoutTable -> Bool -> List LlvmVal -> List (Ty, OwnershipMode) ->
-                     List (LlvmTy, String)
-buildExtParamSpecs _ _ [] _ = []
-buildExtParamSpecs tbl roPtr (v :: vs) [] =
-  let ro = if roPtr && v.ty == lPtr then "readonly captures(none)" else ""
-  in (v.ty, ro) :: buildExtParamSpecs tbl roPtr vs []
-buildExtParamSpecs tbl roPtr (v :: vs) ((pTy, _) :: ps) =
-  let base = valueAttrs tbl pTy
-      ro   = if roPtr && v.ty == lPtr then "readonly captures(none)" else ""
-      attr = fmtAttrs [(base /= "", base), (ro /= "", ro)]
-  in (v.ty, attr) :: buildExtParamSpecs tbl roPtr vs ps
+paramSpec : LayoutTable -> Bool -> (Ty, OwnershipMode) -> (LlvmTy, String)
+paramSpec lays ro (ty, _) =
+  let t = llvmTy lays ty
+      base = valueAttrs lays ty
+  in (t, fmtAttrs [(base /= "", base), (ro && t == lPtr, "readonly captures(none)")])
 
 toLlvmMemEff : MemEffect -> LlvmMemEff
 toLlvmMemEff MemNone       = EffNone
@@ -164,17 +148,6 @@ builtinMemory s with (canEliminate s.effects) proof ok
   _ | False = Element EffDefault (Left Refl)
   _ | True  = Element (toLlvmMemEff s.mem) (Right (canEliminateOnlyPure s.effects ok, Refl))
 
--- The provider measured each extension before lowering erased signedness.
--- Produce the declaration and the actual argument from that same decision.
-rustAttr : RustExtension -> String
-rustAttr RustPlain = ""
-rustAttr RustSignExt = "signext"
-rustAttr RustZeroExt = "zeroext"
-
-annotate : String -> String -> String
-annotate "" v = v
-annotate a v = a ++ " " ++ v
-
 lookupArgTys : FnCtx s -> List UOpId -> ST s (Maybe (List Ty))
 lookupArgTys _  []        = pure (Just [])
 lookupArgTys fc (u :: us) = do
@@ -182,50 +155,43 @@ lookupArgTys fc (u :: us) = do
   Just ts <- lookupArgTys fc us | Nothing => pure Nothing
   pure (Just (t :: ts))
 
-rustArgList : FnCtx s -> List (Ty, RustExtension) -> List LlvmVal ->
-              ST s (Maybe (List (LlvmTy, String), List String))
-rustArgList _ [] [] = pure (Just ([], []))
-rustArgList fc ((t, ext) :: ts) (v :: vs) = do
-  let True = llvmTy fc.emit.mod.layouts t == v.ty | False => pure Nothing
-  Just (specs, args) <- rustArgList fc ts vs | Nothing => pure Nothing
-  arg <- ifST (t == TBuffer) (gep8 fc.emit v (arrayHeaderBytes TBuffer)) (pure v)
-  let a = rustAttr ext
-  pure (Just ((v.ty, a) :: specs, (showLlvmTy v.ty ++ " " ++ annotate a arg.repr) :: args))
+-- Check every physical argument before projecting any slice payload.
+rustArgList : EmitCtx s -> List Ty -> List LlvmVal -> ST s (Maybe (List LlvmVal))
+rustArgList _ [] [] = pure (Just [])
+rustArgList ctx (t :: ts) (v :: vs) = do
+  let True = llvmTy ctx.mod.layouts t == v.ty | False => pure Nothing
+  Just args <- rustArgList ctx ts vs | Nothing => pure Nothing
+  arg <- ifST (t == TBuffer) (gep8 ctx v (arrayHeaderBytes TBuffer)) (pure v)
+  pure (Just (arg :: args))
 rustArgList _ _ _ = pure Nothing
 
 export
 emitRust : FnCtx s -> UOpNode -> String -> List LlvmVal -> ST s LlvmVal
 emitRust fc nd key srcs = do
-  let ctx = fc.emit
   Just argTys <- lookupArgTys fc nd.src
-    | Nothing => failEmitVal ctx (malformed nd)
-  Right leaf <- pure (parseRustCall ctx.mod.opts.rustImports key argTys nd.ty)
-    | Left err => failEmitVal ctx (ErrTypeMismatch nd.nodeId (TCRExternal err))
-  let (result, ext) = rustReturn leaf
-  Just (ps, args) <- rustArgList fc (rustParams leaf) srcs
-    | Nothing => failEmitVal ctx (malformed nd)
-  let rt = if result == TUnit then lVoid else llvmTy ctx.mod.layouts result
-      ra = rustAttr ext
-  fn <- declRtFull ctx.mod leaf.symbol rt ra ps EffDefault False False ""
-  emitCallText ctx RetainFrame CCC rt (annotate ra (showLlvmTy rt)) (llvmGlobalRef fn) args
+    | Nothing => failEmitVal fc.emit (malformed nd)
+  resolve argTys
+  where
+    resolve : (argTys : List Ty) -> ST s LlvmVal
+    resolve argTys with (parseRustCall fc.emit.mod.opts.rustImports key argTys nd.ty) proof checked
+      _ | Left err = failEmitVal fc.emit (ErrTypeMismatch nd.nodeId (TCRExternal err))
+      _ | Right leaf = do
+        Just args <- rustArgList fc.emit argTys srcs | Nothing => failEmitVal fc.emit (malformed nd)
+        emitProvider fc.emit key argTys nd.ty leaf checked args
 
 public export
 emitExtCall : EmitCtx s -> UOpNode -> BuiltinSym -> List LlvmVal -> ST s LlvmVal
 emitExtCall ctx nd bs srcs =
   let sym = builtinExtSym bs
   in case (bs, srcs) of
-    (SymStrLength, [s]) => do
-      fnSym <- declStrLenRt ctx.mod sym.name
-      emitCall ctx CCC lI64 fnSym [s]
-    (SymStrBytesLength, [s]) => do
-      fnSym <- declStrLenRt ctx.mod sym.name
-      emitCall ctx CCC lI64 fnSym [s]
+    (SymStrLength, [s]) => rtStrLen ctx.mod >>= \fn => emitRuntime ctx fn [s]
+    (SymStrBytesLength, [s]) => rtStrBytesLen ctx.mod >>= \fn => emitRuntime ctx fn [s]
     (SymStrFreeze, [b]) => do
       c <- emitExtractValue ctx b 0 lPtr
       n <- emitExtractValue ctx b 1 lI64
       s <- emitExtractValue ctx b 2 lI64
       fnSym <- declRt ctx.mod "idris_rt_str_freeze" lPtr [lPtr, lI64, lI64] EffDefault False False False
-      emitCall ctx CCC lPtr fnSym [c, n, s]
+      emitRuntime ctx fnSym [c, n, s]
     (SymStrConcat, parts) => emitStrConcat ctx parts
     (SymStrPutS, [b, v])  => emitStrPut ctx TStr b v
     (SymStrPutC, [b, v])  => emitStrPut ctx TChar b v
@@ -235,12 +201,11 @@ emitExtCall ctx nd bs srcs =
     (SymStrPutB, [b, v])  => emitStrPut ctx TBig b v
     _ => do
       let lays        = ctx.mod.layouts
-          returnsUnit = nd.ty == TUnit
-          cRetTy      = if returnsUnit then lVoid else llvmTy lays nd.ty
+          returnsUnit = sym.ret == TUnit
+          cRetTy      = if returnsUnit then lVoid else llvmTy lays sym.ret
           roPtr       = sym.mem == MemRead || sym.mem == MemArgMemRead
-          retAttrs    = if returnsUnit then "" else valueAttrs lays nd.ty
-          pSpecs      = buildExtParamSpecs lays roPtr srcs (extCallParamSpecs bs (length srcs))
+          retAttrs    = if returnsUnit then "" else valueAttrs lays sym.ret
+          pSpecs      = map (paramSpec lays roPtr) (extCallParamSpecs bs (length srcs))
       let Element mem _ = builtinMemory sym
       fnSym <- declRtFull ctx.mod sym.name cRetTy retAttrs pSpecs mem (bs == SymExit) False ""
-      res   <- emitCall ctx CCC cRetTy fnSym srcs
-      pure (if returnsUnit then unitVal else res)
+      emitRuntime ctx fnSym srcs

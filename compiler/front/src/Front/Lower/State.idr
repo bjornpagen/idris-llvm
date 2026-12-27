@@ -21,6 +21,7 @@ import Core.TT.Term.Subst
 import Core.TT.Var
 import Core.Value
 import Data.Buffer
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap
@@ -28,6 +29,7 @@ import Data.String
 import public Front.Builder
 import Front.Diag
 import Front.Lower.Env
+import Front.Prims.Hooks
 import Front.Prims.Types
 import public Idris.Snapshot
 import public Idris.Syntax
@@ -505,6 +507,7 @@ record LowerState where
   polyMems         : IntMap (List PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
   rustImports      : RustRegistry
+  providers        : Providers KnownFn world rustImports
   receiptTyMap     : NameMap (Maybe ReceiptSpec)
   ioNewtypeTyMap   : NameMap (Maybe IONewtypeSpec)
   ioUnwrapFnMap    : NameMap (Maybe IOUnwrapKind)
@@ -516,16 +519,47 @@ record LowerState where
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
 export
-initialLowerState : CheckedWorld -> Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
-initialLowerState world buf mods tracing imports =
+initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool ->
+                    (imports : RustRegistry) -> Providers KnownFn world imports -> LowerState
+initialLowerState world buf mods tracing imports providers =
   MkLowerState world buf 0 empty (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
     empty empty NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty
-    imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty
+    imports providers NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty (0, empty)
 
 public export
 data LSt : Type where
+
+public export
+record SourceCall where
+  constructor OnFile
+  0 checked : CheckedWorld
+  callee : GlobalDef
+  origin : Declaration checked callee
+  registry : RustRegistry
+  0 catalog : Providers KnownFn checked registry
+  selection : Maybe (Subset (Provider KnownFn) (Granted catalog origin))
+
+export
+resolveCall : LowerState -> Name -> Core (Maybe (Either (n : Nat ** PrimFn n) SourceCall))
+resolveCall st name = do
+  Just (Right (gd ** d)) <- resolveBinding st.world name
+    | Just (Left op) => pure (Just (Left op))
+    | Nothing => pure Nothing
+  pure (Just (Right (OnFile st.world gd d st.rustImports st.providers (provider st.providers gd d))))
+
+export
+fileCall : {auto ls : Ref LSt LowerState} -> Name -> Core (Maybe SourceCall)
+fileCall name = do
+  Just (Right call) <- resolveCall !(get LSt) name | _ => pure Nothing
+  pure (Just call)
+
+export
+knownCall : SourceCall -> Maybe KnownFn
+knownCall call = do
+  Element (LibraryHook meaning) _ <- call.selection | _ => Nothing
+  Just meaning
 
 export
 family : {auto ls : Ref LSt LowerState} -> Name -> Core Family
@@ -569,15 +603,15 @@ LowerM a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
 public export
 record LowerCallbacks where
   constructor MkCallbacks
-  cbEnsureFn    : {0 vs : Scope} -> FC -> Name -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
-  cbEnsureFnIO  : {0 vs : Scope} -> FC -> Name -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  cbEnsureFn    : {0 vs : Scope} -> FC -> SourceCall -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  cbEnsureFnIO  : {0 vs : Scope} -> FC -> SourceCall -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
   cbLowerExpr   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
   cbLowerTail   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
                   LowerTarget -> FnBuilder -> LowerM RegionEnd
   cbLowerExecIO : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
-  cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> Name -> List (Term vars) ->
+  cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> SourceCall -> List (Term vars) ->
                     Nat -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
   cbTryRewriteExpr : {0 vars : Scope} -> FC -> Name -> List (Term vars) -> List StaticArg ->
                      LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))

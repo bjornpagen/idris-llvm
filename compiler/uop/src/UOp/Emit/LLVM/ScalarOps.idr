@@ -311,7 +311,7 @@ emitCast fc nd castOp srcVal = do
         (do let s = case srcTy of TInt _ Signed => True; _ => False
             w64 <- emitCastInst ctx (if s then "sext" else "zext") srcVal lI64
             fn <- declRt ctx.mod (if s then "idris_rt_big_from_int_s" else "idris_rt_big_from_int_u") lI64 [lI64] EffDefault False False False
-            emitCall ctx CCC lI64 fn [w64])
+            emitRuntime ctx fn [w64])
         (emitCastInst ctx "fpext" srcVal dst)
     CastNumNarrow => case (srcTy, nd.ty) of
       (TInt _ sign, TChar) => do
@@ -326,7 +326,7 @@ emitCast fc nd castOp srcVal = do
         emitSelect ctx ok raw (ci32 0)
       (TBig, _) => do
         fn <- declRt ctx.mod "idris_rt_big_to_int" lI64 [lI64] EffReadOnly False False False
-        v64 <- emitCall ctx CCC lI64 fn [srcVal]
+        v64 <- emitRuntime ctx fn [srcVal]
         emitCastInst ctx "trunc" v64 dst
       _ => emitCastInst ctx "fptrunc" srcVal dst
   where
@@ -335,7 +335,7 @@ emitCast fc nd castOp srcVal = do
     emitFPToInt : EmitCtx s -> LlvmVal -> LlvmTy -> ST s LlvmVal
     emitFPToInt ctx sv d = do
       fn <- declRt ctx.mod "idris_rt_to_int" lI64 [lF64] EffNone False False False
-      v64 <- emitCall ctx CCC lI64 fn [sv]
+      v64 <- emitRuntime ctx fn [sv]
       emitCastInst ctx "trunc" v64 d
 
 findInlineSlotPos : Nat -> Nat -> List (Nat, Ty) -> Maybe Nat

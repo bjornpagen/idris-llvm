@@ -3738,6 +3738,7 @@ data AdmitError
   = ErrAdmitVerify VerifyError
   | ErrUnterminatedBlock String
   | ErrInvalidPhi String String
+  | ErrHelperArity String
   | ErrDuplicateLabel String
   | ErrProgramEntryNeedsNoArgs String
 
@@ -3745,6 +3746,7 @@ public export
 Eq AdmitError where
   ErrUnterminatedBlock a == ErrUnterminatedBlock b = a == b
   ErrInvalidPhi b r == ErrInvalidPhi c s = b == c && r == s
+  ErrHelperArity a == ErrHelperArity b = a == b
   ErrAdmitVerify a             == ErrAdmitVerify b             = a == b
   ErrDuplicateLabel a          == ErrDuplicateLabel b          = a == b
   ErrProgramEntryNeedsNoArgs a == ErrProgramEntryNeedsNoArgs b = a == b
@@ -3754,6 +3756,7 @@ public export
 Show AdmitError where
   show (ErrUnterminatedBlock b) = "unterminated block " ++ b
   show (ErrInvalidPhi b r) = "invalid incoming values for " ++ r ++ " in " ++ b
+  show (ErrHelperArity name) = "physical operands disagree with the declared ABI of " ++ name
   show (ErrAdmitVerify e)             = show e
   show (ErrDuplicateLabel name)       = "duplicate function name @" ++ name ++ " in UIRModule"
   show (ErrProgramEntryNeedsNoArgs n) = "program entry @" ++ n ++ " requires arguments"
