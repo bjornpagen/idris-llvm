@@ -322,6 +322,11 @@ decBoolTrue : (b : Bool) -> Maybe (b = True)
 decBoolTrue True  = Just Refl
 decBoolTrue False = Nothing
 
+public export
+decBoolFalse : (b : Bool) -> Maybe (b = False)
+decBoolFalse False = Just Refl
+decBoolFalse True  = Nothing
+
 ||| Primitive numeric or boolean scalar elements eligible for SIMD vector ALU
 ||| (`AluSplat`, `AluExtract`, `AluInsert`, `AluZipLo`, `AluZipHi`) and raw
 ||| `TBuffer` byte-buffer loads/stores. Excludes linear capabilities (`TReuseTok`,
@@ -2018,7 +2023,7 @@ slotSignature op result args = isJust (decodeSlotAccess op result (map (, ()) ar
 public export
 memoCapturesOk : Bool -> List Ty -> Bool
 memoCapturesOk True  ts = null ts
-memoCapturesOk False _  = True
+memoCapturesOk False ts = slotElementOkList MoveSlot ts
 
 public export
 data DropKind
@@ -2056,20 +2061,23 @@ dropKindName DropUnshare    = "unshare"
 dropKindName DropToken      = "token"
 dropKindName DropMaybeToken = "maybe_token"
 
-||| Strictly typed input relation for `OpDrop` (token drops accept only `TReuseTok`).
+||| Strictly typed input relation for `OpDrop`:
+||| - `DropToken` / `DropMaybeToken` accept only `TReuseTok`.
+||| - `DropFull` / `DropUniqueDeep` reject `TReuseTok` (avoids `FaultTokenDropKind`).
+||| - `DropUnshare` rejects strictly linear values (`TReuseTok`, `THolePtr`, `TBuilder`, ...).
 public export
 data DropTyping : DropKind -> List Ty -> Type where
-  DTFull       : DropTyping DropFull       [t]
-  DTUniqueDeep : DropTyping DropUniqueDeep [t]
-  DTUnshare    : DropTyping DropUnshare    [t]
+  DTFull       : {auto 0 notTok : isReuseTokTy t = False} -> DropTyping DropFull [t]
+  DTUniqueDeep : {auto 0 notTok : isReuseTokTy t = False} -> DropTyping DropUniqueDeep [t]
+  DTUnshare    : {auto 0 notLin : isStrictlyLinearTy t = False} -> DropTyping DropUnshare [t]
   DTToken      : DropTyping DropToken      [TReuseTok]
   DTMaybeToken : DropTyping DropMaybeToken [TReuseTok]
 
 public export
 decideDropTyping : (dk : DropKind) -> (ts : List Ty) -> Maybe (DropTyping dk ts)
-decideDropTyping DropFull       [_]         = Just DTFull
-decideDropTyping DropUniqueDeep [_]         = Just DTUniqueDeep
-decideDropTyping DropUnshare    [_]         = Just DTUnshare
+decideDropTyping DropFull       [t]         = map (\notTok => DTFull {notTok}) (decBoolFalse (isReuseTokTy t))
+decideDropTyping DropUniqueDeep [t]         = map (\notTok => DTUniqueDeep {notTok}) (decBoolFalse (isReuseTokTy t))
+decideDropTyping DropUnshare    [t]         = map (\notLin => DTUnshare {notLin}) (decBoolFalse (isStrictlyLinearTy t))
 decideDropTyping DropToken      [TReuseTok] = Just DTToken
 decideDropTyping DropMaybeToken [TReuseTok] = Just DTMaybeToken
 decideDropTyping _              _           = Nothing

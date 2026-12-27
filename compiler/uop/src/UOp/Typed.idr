@@ -526,6 +526,7 @@ data Region : (0 tenv : TypeEnv) ->
   SLambda : {auto 0 ok : allowedInPhase ph OpLambda = True} ->
             (closId : Nat) -> (capTys : List Ty) -> (argPs : List (Ty, OwnershipMode)) -> (resTy : Ty) ->
             {auto 0 sigOk : lookupClosSig cenv closId = Just (MkClosSig argPs resTy)} ->
+            {auto 0 capsOk : slotElementOkList RetainSlot capTys = True} ->
             AllVars ctx capTys ->
             Region tenv sigs cenv ph [] [] (map Builtin.fst (argPs ++ map (\t => (t, Owned)) capTys)) [] resTy ->
             Region tenv sigs cenv ph joins loops (TClosure closId :: ctx) (shiftFacts fctx) retT ->
@@ -542,6 +543,7 @@ data Region : (0 tenv : TypeEnv) ->
   SMemoDelay : {auto 0 ok : allowedInPhase ph OpMemoDelay = True} ->
                (resTy : Ty) -> (isStaticCaf : Bool) -> (capTys : List Ty) ->
                {auto 0 closed : memoCapturesOk isStaticCaf capTys = True} ->
+               {auto 0 slotOk : slotElementOk RetainSlot resTy = True} ->
                AllVars ctx capTys ->
                Region tenv sigs cenv ph [] [] capTys [] resTy ->
                Region tenv sigs cenv ph joins loops (TMemo resTy :: ctx) (shiftFacts fctx) retT ->
@@ -609,7 +611,7 @@ data Region : (0 tenv : TypeEnv) ->
 
   -- Post-Memory Perceus RC & unforgeable FBIP Reuse
   SDup : {auto 0 ok : allowedInPhase ph OpDup = True} ->
-         {auto 0 dupOk : (not (isStrictlyLinearTy a) && isManagedTy a) = True} ->
+         {auto 0 dupOk : isShareableManagedTy a = True} ->
          Var ctx a ->
          Region tenv sigs cenv ph joins loops ctx fctx retT ->
          Region tenv sigs cenv ph joins loops ctx fctx retT
@@ -620,7 +622,7 @@ data Region : (0 tenv : TypeEnv) ->
           Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SIsUnique : {auto 0 ok : allowedInPhase ph OpIsUnique = True} ->
-              {auto 0 uniqOk : (isManagedTy a && not (isStrictlyLinearTy a)) = True} ->
+              {auto 0 uniqOk : isShareableManagedTy a = True} ->
               Var ctx a ->
               Region tenv sigs cenv ph joins loops (TBool :: ctx) (shiftFacts fctx) retT ->
               Region tenv sigs cenv ph joins loops ctx fctx retT

@@ -603,3 +603,86 @@ combineIntReduceExact AcMax (VBits w s x) (VBits _ _ y) = (word w s (bitMax w s 
 combineIntReduceExact AcAnd (VBits w s x) (VBits _ _ y) = (word w s (bitAnd w (rawBits x) (rawBits y)) ** Refl)
 combineIntReduceExact AcOr  (VBits w s x) (VBits _ _ y) = (word w s (bitOr w (rawBits x) (rawBits y)) ** Refl)
 combineIntReduceExact AcXor (VBits w s x) (VBits _ _ y) = (word w s (bitXor w (rawBits x) (rawBits y)) ** Refl)
+
+0 boolFalseRestore : (x : Bool) -> (0 ok : x = False) -> x = False
+boolFalseRestore False _    = Refl
+boolFalseRestore True  Refl impossible
+
+0 notTrueIsFalse : {0 b : Bool} -> not b = True -> b = False
+notTrueIsFalse {b = False} _ = Refl
+notTrueIsFalse {b = True}  p = absurd p
+
+public export
+0 dropTypingSound : {0 dk : DropKind} -> {0 ts : List Ty} ->
+                    DropTyping dk ts -> isJust (decideDropTyping dk ts) = True
+dropTypingSound (DTFull {t} {notTok}) =
+  rewrite boolFalseRestore (isReuseTokTy t) notTok in Refl
+dropTypingSound (DTUniqueDeep {t} {notTok}) =
+  rewrite boolFalseRestore (isReuseTokTy t) notTok in Refl
+dropTypingSound (DTUnshare {t} {notLin}) =
+  rewrite boolFalseRestore (isStrictlyLinearTy t) notLin in Refl
+dropTypingSound DTToken      = Refl
+dropTypingSound DTMaybeToken = Refl
+
+public export
+0 dropTypingComplete : (dk : DropKind) -> (ts : List Ty) ->
+                       isJust (decideDropTyping dk ts) = True -> DropTyping dk ts
+dropTypingComplete dk ts prf with (decideDropTyping dk ts)
+  _ | Just dt = dt
+  _ | Nothing = absurd prf
+
+public export
+0 valueDropRejectsReuseTok :
+  (DropTyping DropFull [TReuseTok] -> Void,
+   DropTyping DropUniqueDeep [TReuseTok] -> Void,
+   DropTyping DropUnshare [TReuseTok] -> Void,
+   decideDropTyping DropFull [TReuseTok] = Nothing,
+   decideDropTyping DropUniqueDeep [TReuseTok] = Nothing,
+   decideDropTyping DropUnshare [TReuseTok] = Nothing)
+valueDropRejectsReuseTok =
+  (\(DTFull {notTok}) => absurd notTok,
+   \(DTUniqueDeep {notTok}) => absurd notTok,
+   \(DTUnshare {notLin}) => absurd notLin,
+   Refl, Refl, Refl)
+
+public export
+0 unshareRejectsStrictlyLinear :
+  (t : Ty) -> isStrictlyLinearTy t = True ->
+  (DropTyping DropUnshare [t] -> Void, decideDropTyping DropUnshare [t] = Nothing)
+unshareRejectsStrictlyLinear t h =
+  (\(DTUnshare {notLin}) => absurd (trans (sym h) notLin),
+   rewrite h in Refl)
+
+public export
+0 tokenDropOnlyReuseTok :
+  {0 t : Ty} -> isReuseTokTy t = False ->
+  (DropTyping DropToken [t] -> Void, DropTyping DropMaybeToken [t] -> Void)
+tokenDropOnlyReuseTok h =
+  (\dt => case dt of DTToken => absurd h,
+   \dt => case dt of DTMaybeToken => absurd h)
+
+public export
+0 cafMemoRejectsCaptures : (x : Ty) -> (xs : List Ty) -> memoCapturesOk True (x :: xs) = False
+cafMemoRejectsCaptures _ _ = Refl
+
+public export
+0 nonCafMemoRejectsCapabilities :
+  (memoCapturesOk False [TReuseTok] = False,
+   memoCapturesOk False [THolePtr TUnit] = False,
+   memoCapturesOk False [TFin 0] = False,
+   memoCapturesOk False [TVec 0 (TInt W32 Signed)] = False,
+   memoCapturesOk False [TInt W64 Signed, TSum 1] = True)
+nonCafMemoRejectsCapabilities = (Refl, Refl, Refl, Refl, Refl)
+
+public export
+0 shareableManagedNotLinear :
+  (t : Ty) -> isShareableManagedTy t = True ->
+  (isManagedTy t = True, isStrictlyLinearTy t = False)
+shareableManagedNotLinear _ h =
+  let (mg, nl) = splitAndTrue h
+  in (mg, notTrueIsFalse nl)
+
+public export
+0 strictlyLinearNotShareable :
+  (t : Ty) -> isStrictlyLinearTy t = True -> isShareableManagedTy t = False
+strictlyLinearNotShareable t h = rewrite h in andFalseR (isManagedTy t)

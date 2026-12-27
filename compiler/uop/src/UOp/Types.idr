@@ -475,6 +475,15 @@ mutual
   isStrictlyLinearTyList []          = False
   isStrictlyLinearTyList (t :: rest) = isStrictlyLinearTy t || isStrictlyLinearTyList rest
 
+public export
+isReuseTokTy : Ty -> Bool
+isReuseTokTy TReuseTok = True
+isReuseTokTy _         = False
+
+public export
+isShareableManagedTy : Ty -> Bool
+isShareableManagedTy t = isManagedTy t && not (isStrictlyLinearTy t)
+
 -- Niche decoding
 
 -- A constructor with no payload uses its tag as the word. When the
