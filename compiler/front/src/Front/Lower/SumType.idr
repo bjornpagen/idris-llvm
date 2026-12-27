@@ -829,11 +829,11 @@ mutual
       _ => ok (raw ** SeqCanonId)
 
   -- One-shot certification of a lowered field domain against `SumRegistry world`.
-  certifyField : {0 world : CheckedWorld} -> {0 bMap : IntMap ClosedTerm} ->
+  certifyField : {0 world : CheckedWorld} -> (bMap : IntMap ClosedTerm) ->
                  List Name -> (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
                  (fDom : ClosedTerm) -> (fTy : Ty) -> LowerM {world} (FieldEvidence world reg bMap pos fDom fTy)
-  certifyField seen reg tbl fc pos fDom fTy =
-    let failEv : String -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
+  certifyField bMap seen reg tbl fc pos fDom fTy =
+    let failEv : {0 t : Ty} -> String -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom t))
         failEv why = failE (refuse RefType fc ("cannot certify constructor field layout (" ++ why ++ "): " ++ show fDom ++ " -> " ++ show fTy)
                               "report internal sum layout mismatch")
         trySeqOrSum : (sid : Nat) -> (0 fTyEq : fTy = TSum sid) -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
@@ -843,7 +843,6 @@ mutual
             case checkBoolEq (nominalMatches reg sid tn' args') of
               Right regOk => ok (rewrite fTyEq in FieldSum headEq regOk)
               Left _ =>
-                let listTy = NS basicsNS (knownUN KList) in
                 bindL (resolveTyConHeadW fDom) $ \case
                   Nothing => failEv "expected TyCon head"
                   Just (tgd ** tdecl ** rArgs ** hd) => case rArgs of
@@ -851,7 +850,7 @@ mutual
                       Left _ => failEv "not List carrier"
                       Right isList =>
                         bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
-                          case checkBoolEq (nominalMatches reg sid listTy [elemCanon]) of
+                          case checkBoolEq (nominalMatches reg sid (NS basicsNS (knownUN KList)) [elemCanon]) of
                             Left _ => failEv "sequence-canonical List mismatch"
                             Right regOk => ok (rewrite fTyEq in FieldListSeqCanon hd isList canonOk regOk)
                     [elemArg, lenArg] => do
@@ -859,7 +858,7 @@ mutual
                         | Left rej => failE (refuseSequenceRep fc rej)
                         | Right Nothing => failEv "not a certified sequence family"
                       bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
-                        case checkBoolEq (nominalMatches reg sid listTy [elemCanon]) of
+                        case checkBoolEq (nominalMatches reg sid (NS basicsNS (knownUN KList)) [elemCanon]) of
                           Left _ => failEv "sequence carrier List mismatch"
                           Right regOk => ok (rewrite fTyEq in FieldSeqCarrier hd cert canonOk regOk)
                     _ => failEv "nominal sum mismatch"
@@ -879,7 +878,7 @@ mutual
                         trySlots (sl :: sls) = case checkMaybeEq (nthLiveFieldDomain dgd.type args sl) of
                           Left _ => trySlots sls
                           Right (Element unwrapped slotOk) =>
-                            bindL (certifyField (tn :: seen) reg tbl fc pos unwrapped fTy) $ \innerEv =>
+                            bindL (certifyField bMap (tn :: seen) reg tbl fc pos unwrapped fTy) $ \innerEv =>
                               ok (FieldWrapper tdecl thd singleEq ddecl dcOk slotOk innerEv)
                     in trySlots [0, 1, 2, 3]
     in case checkMaybeEq (domainPrimTy fDom) of
@@ -894,18 +893,18 @@ mutual
           Right (Element inner ioEq) => case fTy of
             TClosure cid => case checkMaybeEq (lookupClosHandle cid tbl) of
               Right (Element h closEq) => case decEqClosBinder h.closBinder (RuntimeBinder TUnit Owned) of
-                Yes bOk => bindL (certifyField seen reg tbl fc pos inner h.retTy) $ \retEv =>
+                Yes bOk => bindL (certifyField bMap seen reg tbl fc pos inner h.retTy) $ \retEv =>
                              ok (FieldIO ioEq closEq bOk retEv)
                 No _ => failEv "IO closure binder mismatch"
               Left _ => failEv "missing IO closure handle"
             _ => tryWrapper
           Left _ => case checkMaybeEq (containerHead fDom) of
             Right (Element (False, inner) contEq) => case fTy of
-              TIOArray innerTy => bindL (certifyField seen reg tbl fc pos inner innerTy) $ \innerEv =>
+              TIOArray innerTy => bindL (certifyField bMap seen reg tbl fc pos inner innerTy) $ \innerEv =>
                 ok (FieldContainer contEq innerEv)
               _ => failEv "ArrayData expected TIOArray"
             Right (Element (True, inner) contEq) => case fTy of
-              TIORef innerTy => bindL (certifyField seen reg tbl fc pos inner innerTy) $ \innerEv =>
+              TIORef innerTy => bindL (certifyField bMap seen reg tbl fc pos inner innerTy) $ \innerEv =>
                 ok (FieldContainer contEq innerEv)
               _ => failEv "Mut expected TIORef"
             Left _ => case checkBoolEq (isPiTerm (stripWrap fDom)) of
@@ -913,8 +912,8 @@ mutual
                 Right callEq => ok (FieldPi piEq callEq)
                 Left _       => failEv "Pi field requires closure or poly sum"
               Left _ => case checkBoolEq (isTTypeTerm (stripWrap fDom)) of
-                Right tEq => case (checkBoolEq (isNonErasedBound bMap pos), fTy) of
-                  (Right bEq, TUnit) => ok (FieldType tEq bEq)
+                Right tEq => case (checkBoolEq (isNonErasedBound bMap pos), decEqTy fTy TUnit) of
+                  (Right bEq, Yes Refl) => ok (FieldType tEq bEq)
                   _ => failEv "Type field must be bound non-erased and lower to TUnit"
                 Left _ => case funcHead fDom of
                   Just _ => bindL (resolveFuncHeadW fDom) $ \case
@@ -922,11 +921,18 @@ mutual
                     Just (fgd ** fdecl ** fhd) => case checkBoolEq (isPMDef fgd.definition) of
                       Right pmEq => ok (FieldFuncAlias fdecl fhd pmEq)
                       Left _ => failEv "function alias is not a PMDef"
-                  Nothing => case (checkDelayed (stripWrap fDom), fTy) of
-                    (Just (_ ** _ ** inner ** delEq), TMemo innerTy) =>
-                      bindL (certifyField seen reg tbl fc pos inner innerTy) $ \innerEv =>
-                        ok (FieldDelayed delEq innerEv)
-                    _ => case (tyConHead fDom, fTy) of
+                  Nothing => case checkDelayed (stripWrap fDom) of
+                    Just (_ ** _ ** inner ** delEq) => case fTy of
+                      TMemo innerTy =>
+                        bindL (certifyField bMap seen reg tbl fc pos inner innerTy) $ \innerEv =>
+                          ok (FieldDelayed delEq innerEv)
+                      _ => case (tyConHead fDom, fTy) of
+                        (Just _, TSum sid) =>
+                          trySeqOrSum sid Refl >>= \case
+                            Right ev => ok ev
+                            Left _   => tryWrapper
+                        _ => tryWrapper
+                    Nothing => case (tyConHead fDom, fTy) of
                       (Just _, TSum sid) =>
                         trySeqOrSum sid Refl >>= \case
                           Right ev => ok ev
@@ -943,14 +949,13 @@ mutual
     Right _ => failE (refuse RefType fc "constructor telescope has more live fields than lowered layout" "report internal sum layout mismatch")
   certifyTelescope bMap reg tbl fc pos sub tm (fTy :: rest) = case tm of
     Bind bfc x (Pi bfc2 rig info dom) sc =>
-      let v = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap)
-      in case checkBoolEq (isErased rig) of
+      case checkBoolEq (isErased rig) of
         Right erEq =>
-          bindL (certifyTelescope bMap reg tbl fc (S pos) (v :: sub) sc (fTy :: rest)) $ \tl =>
+          bindL (certifyTelescope bMap reg tbl fc (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc (fTy :: rest)) $ \tl =>
             ok (TFieldsSkip erEq tl)
         Left liveEq =>
-          bindL (certifyField [] reg tbl fc pos (instantiateAll sub dom) fTy) $ \fEv =>
-          bindL (certifyTelescope bMap reg tbl fc (S pos) (v :: sub) sc rest) $ \tl =>
+          bindL (certifyField bMap [] reg tbl fc pos (instantiateAll sub dom) fTy) $ \fEv =>
+          bindL (certifyTelescope bMap reg tbl fc (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest) $ \tl =>
             ok (TFieldsLive liveEq fEv tl)
     _ => failE (refuse RefType fc "constructor telescope ended before lowered field list" "report internal sum layout mismatch")
 
