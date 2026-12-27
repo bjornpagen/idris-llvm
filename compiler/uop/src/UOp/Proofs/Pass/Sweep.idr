@@ -243,13 +243,15 @@ public export
 0 CafForceEq : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
                (prog : List FnGraph) -> (self : FnGraph) -> (h : Heap) -> Type
 CafForceEq retTy oldRoot newRoot mId fId prog self h =
-  next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
-    [(TMemo retTy ** VMemo (At h.next))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))
-    = Apart self oldRoot [] (put {k = Memos retTy} (At h.next) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h)))
-        (\v, h2 => orFault h2 (do
+  (cont : Val -> Heap -> Either EvalStop (Value retTy, Heap) **
+    ( next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+        [(TMemo retTy ** VMemo (At h.next))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))
+        = Apart self oldRoot [] (put {k = Memos retTy} (At h.next) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))) cont
+    , (v : Val) -> (h2 : Heap) ->
+        cont v h2 = orFault h2 (do
           x <- found retTy (Leaving oldRoot) v
           (_, cache) <- contents {k = Memos retTy} (At h.next) h2
-          map (x,) (dupVal (retTy ** x) (cache (Forced {t = retTy} x)))))
+          map (x,) (dupVal (retTy ** x) (cache (Forced {t = retTy} x)))) ))
 
 public export
 0 CafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) -> Type
@@ -270,8 +272,14 @@ CafWrapSteps retTy oldRoot newRoot mId fId rId =
                  (0 ok : decEqTy retTy retTy = Yes Refl) ->
                  (0 eqNx : (nx == nx) = True) ->
                  CafForceEq retTy oldRoot newRoot mId fId prog self (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
-cafForceStep _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ok eqNx =
-  rewrite ok in rewrite eqNx in rewrite ok in rewrite eqNx in Refl
+cafForceStep retTy oldRoot _ _ _ _ _ nx _ _ _ _ _ _ _ ok eqNx =
+  rewrite ok in rewrite eqNx in rewrite ok in rewrite eqNx in
+    (_ ** (Refl, \v, h2 =>
+      case found retTy (Leaving oldRoot) v of
+        Left _  => Refl
+        Right x => case contents {k = Memos retTy} (At nx) h2 of
+          Left _           => Refl
+          Right (_, cache) => Refl))
 
 export
 0 cafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
@@ -315,17 +323,17 @@ failing "Mismatch between"
 -- Proved-once operational law for StaticPromote (`FreshCell -> StaticCell`)
 -- ---------------------------------------------------------------------------
 
-0 fieldValAt : Nat -> List Val -> Heap -> Either MachineFault Val
-fieldValAt idx vs h =
-  maybe (Left (FaultFieldOutOfBounds idx)) Right (head' (drop idx (map Whole vs)))
+0 fieldValAt : Nat -> Nat -> List Val -> Heap -> Either MachineFault Val
+fieldValAt errIdx idx vs h =
+  maybe (Left (FaultFieldOutOfBounds errIdx)) Right (head' (drop idx (map Whole vs)))
     >>= (\case Whole x => Right x; Open hole => peekHole hole h)
 
-0 readFieldMapWholeEq : (idx : Nat) -> (vs : List Val) -> (h1, h2 : Heap) ->
-                        fieldValAt idx vs h1 = fieldValAt idx vs h2
-readFieldMapWholeEq Z     []        _ _ = Refl
-readFieldMapWholeEq (S _) []        _ _ = Refl
-readFieldMapWholeEq Z     (_ :: _)  _ _ = Refl
-readFieldMapWholeEq (S k) (_ :: vs) h1 h2 = readFieldMapWholeEq k vs h1 h2
+0 readFieldMapWholeEq : (errIdx, idx : Nat) -> (vs : List Val) -> (h1, h2 : Heap) ->
+                        fieldValAt errIdx idx vs h1 = fieldValAt errIdx idx vs h2
+readFieldMapWholeEq _ Z     []        _ _ = Refl
+readFieldMapWholeEq _ (S _) []        _ _ = Refl
+readFieldMapWholeEq _ Z     (_ :: _)  _ _ = Refl
+readFieldMapWholeEq e (S k) (_ :: vs) h1 h2 = readFieldMapWholeEq e k vs h1 h2
 
 public export
 0 StaticPromoteStepLaw : Type
@@ -416,12 +424,16 @@ StaticPromoteStepLaw =
       = heapTrace (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
   , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))).frames = frames
   , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))).uncounted = uncounted )
-staticCellObs _ _ _ _ _ vs _ _ _ _ _ _ _ _ eqNx plEq =
+staticCellObs _ _ _ sid cid vs nx objs cafs frames traceRev allocsMade rcOpsCount uncounted eqNx plEq =
   rewrite plEq in rewrite eqNx in
     ( Refl
     , Refl
     , \_, _, _ => (Refl, Refl)
-    , \site, idx, t => cong (\r => r >>= found t site) (readFieldMapWholeEq idx vs _ _)
+    , \site, idx, t =>
+        cong (\r => r >>= found t site)
+             (readFieldMapWholeEq idx idx vs
+               (snd (place (Static (Cell (MkCtorTag sid cid) (map Whole vs))) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+               (snd (allocate (Cell (MkCtorTag sid cid) (map Whole vs)) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
     , Refl
     , Refl
     , Refl
