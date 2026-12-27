@@ -16,6 +16,7 @@ import UOp.Pass.DefuncGraph
 import UOp.Pass.Layout
 import UOp.Pass.StaticPromote
 import UOp.Pass.STTables
+import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
 
@@ -265,5 +266,5 @@ discoverDemands src imports _ p0 linked =
       if null active then pure idle else do
         let sums' = mapMaybe (\(sid, cs) => if isJust (SM.lookup sid active) then Nothing else Just (sid, map (rewriteTyList active) cs)) m0.sums
         fns' <- mapCheckedST (unboxFnST zSums active) m0.fns
-        pure (fns' >>= \fs => map (\p => Pass.Revised (Measured p (observeCalls p.mod) Refl))
+        pure (fns' >>= \fs => map (\p => Pass.Revised (Measured p (observeCalls (programModule p)) Refl))
                 (openProgram PhPostDefunc imports ({ sums := sums', fns := fs } m0))))

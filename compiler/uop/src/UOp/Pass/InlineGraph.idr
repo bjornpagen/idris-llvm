@@ -6,6 +6,7 @@ module UOp.Pass.InlineGraph
 
 import Array
 import Data.List
+import Data.List.Elem
 import Data.Maybe
 import Data.SortedMap as SM
 import Linear.ST
@@ -348,6 +349,41 @@ denseReplacement fg =
 public export
 normalizeDenseIds : FnGraph -> FnGraph
 normalizeDenseIds fg = fromMaybe fg (denseReplacement fg)
+
+export
+relocateIdsST : STIdTable UOpId s Nat -> List UOpId -> ST s (Either UOpId (List UOpId))
+relocateIdsST _ [] = pure (Right [])
+relocateIdsST ranks (u :: rest) = do
+  Just v <- relocate ranks u | Nothing => pure (Left u)
+  map (map (v ::)) (relocateIdsST ranks rest)
+
+||| Single dense-pack producer that packs `preNorm` and relocates `sites` in the
+||| same `ST` pass without materializing a full renaming table (HQ 17:20 / 17:28 UTC).
+public export
+packWithSites : (preNorm : FnGraph) -> (sites : List UOpId) ->
+                Either (Either VerifyError UOpId) (FnGraph, List UOpId)
+packWithSites preNorm sites = runST (\s => do
+  let ds = definitionsOf preNorm
+  ns <- rankLive {s} defId ds (idExtent defId ds emptyBound) (\_ => pure True)
+  rs <- rankLive (.rgnId) preNorm.regions (idExtent (.rgnId) preNorm.regions emptyBound) (\_ => pure True)
+  Right packed <- packGraphST preNorm ns rs pure
+    | Left err => pure (Left (Left err))
+  map (mapFst Right . map (packed,)) (relocateIdsST ns.ranks sites))
+
+||| Input/output-bound witness tying `(preNorm, packed, beforeSite, afterSite)`
+||| directly to `isDense` / `packWithSites` (HQ 17:20 / 17:28 UTC).
+public export
+data DensePackedSite : (0 preNorm, packed : FnGraph) -> (0 beforeSite, afterSite : UOpId) -> Type where
+  DensePackId  : {0 preNorm : FnGraph} -> {0 site : UOpId} ->
+                 (0 dense : isDense preNorm = True) ->
+                 DensePackedSite preNorm preNorm site site
+  DensePackRun : {0 preNorm, packed : FnGraph} ->
+                 {0 sites, afterSites : List UOpId} ->
+                 {0 beforeSite, afterSite : UOpId} ->
+                 (0 notDense : isDense preNorm = False) ->
+                 (0 exactPack : packWithSites preNorm sites = Right (packed, afterSites)) ->
+                 (0 atSite : Elem (beforeSite, afterSite) (zip sites afterSites)) ->
+                 DensePackedSite preNorm packed beforeSite afterSite
 
 export
 data CallEdges : (0 s : Type) -> (0 m : UIRModule) -> Type where

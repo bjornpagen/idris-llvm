@@ -7,6 +7,7 @@ import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
 import Data.SortedSet as SS
+import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -144,38 +145,95 @@ apply sources edits plan req = do
   pure ({ projected $= SM.insert req.original Nothing } next)
 
 public export
+data FoldRewriteRel : (0 beforeFns, afterBodies : List FnGraph) ->
+                      (0 callerRel : List (FnGraph, FnGraph)) ->
+                      (0 rewrittenIds : List FnId) -> Type where
+  FRNil     : FoldRewriteRel [] [] [] []
+  FRKeep    : (0 g : FnGraph) ->
+              FoldRewriteRel bs as rel rids ->
+              FoldRewriteRel (g :: bs) (g :: as) rel rids
+  FRRewrite : (0 beforeFn, afterFn : FnGraph) ->
+              (0 sameId : afterFn.fnId = beforeFn.fnId) ->
+              FoldRewriteRel bs as rel rids ->
+              FoldRewriteRel (beforeFn :: bs) (afterFn :: as) ((beforeFn, afterFn) :: rel) (beforeFn.fnId :: rids)
+
+0 foldRewriteRevOnto : FoldRewriteRel bs as rel rids ->
+                       FoldRewriteRel bsAcc asAcc relAcc ridsAcc ->
+                       FoldRewriteRel (reverseOnto bsAcc bs) (reverseOnto asAcc as)
+                                      (reverseOnto relAcc rel) (reverseOnto ridsAcc rids)
+foldRewriteRevOnto FRNil acc = acc
+foldRewriteRevOnto (FRKeep g rest) acc = foldRewriteRevOnto rest (FRKeep g acc)
+foldRewriteRevOnto (FRRewrite bf af sameId rest) acc =
+  foldRewriteRevOnto rest (FRRewrite bf af sameId acc)
+
+public export
 record FoldSynthesis (0 before : UIRModule) where
   constructor MkFoldSynthesis
   afterMod     : UIRModule
   observed     : List (FnGraph, Ty, FoldForm)
   retiredIds   : List FnId
   rewrittenIds : List FnId
+  0 preBodies  : List FnGraph
   0 generated  : List FnGraph
   0 callerRel  : List (FnGraph, FnGraph)
+  0 rewriteRel : FoldRewriteRel before.fns preBodies callerRel rewrittenIds
+  0 retirePart : FnPartition (preBodies ++ generated) afterMod.fns retiredIds
   0 sameRoots  : afterMod.roots = before.roots
   0 sameSums   : afterMod.sums = before.sums
 
-record RewriteFoldAcc where
+record RewriteFoldAcc (0 processed : List FnGraph) where
   constructor MkRewriteFoldAcc
   plan         : Maybe Plan
   bodies       : List FnGraph
   rewrittenIds : List FnId
   0 callerRel  : List (FnGraph, FnGraph)
+  0 rel        : FoldRewriteRel processed bodies callerRel rewrittenIds
 
 -- The verified frame plan retains both the public and internal entry.
 -- No preliminary SCC walk is needed to predict their physical names.
-rewriteCaller : Sources -> Lazy Plan -> RewriteFoldAcc -> FnGraph -> RewriteFoldAcc
+rewriteCaller : Sources -> Lazy Plan -> RewriteFoldAcc processed -> (g : FnGraph) -> RewriteFoldAcc (g :: processed)
 rewriteCaller sources initial acc g = case requests sources g of
-  [] => { bodies $= (g ::) } acc
+  [] => MkRewriteFoldAcc acc.plan (g :: acc.bodies) acc.rewrittenIds acc.callerRel (FRKeep g acc.rel)
   sites => runST (\s => do
     edits <- callEdits {s} g
     p <- foldListST (apply sources edits) (fromMaybe initial acc.plan) sites
     changed <- editedCalls edits g
     case changed of
-      Nothing => pure ({ plan := Just p, bodies $= (g ::) } acc)
+      Nothing => pure (MkRewriteFoldAcc (Just p) (g :: acc.bodies) acc.rewrittenIds acc.callerRel (FRKeep g acc.rel))
       Just raw =>
         let after = normalizeDenseIds raw
-        in pure (MkRewriteFoldAcc (Just p) (after :: acc.bodies) (g.fnId :: acc.rewrittenIds) ((g, after) :: acc.callerRel)))
+        in case decEq after.fnId g.fnId of
+             Yes sameId =>
+               pure (MkRewriteFoldAcc (Just p) (after :: acc.bodies) (g.fnId :: acc.rewrittenIds)
+                                      ((g, after) :: acc.callerRel) (FRRewrite g after sameId acc.rel))
+             No _ =>
+               pure (MkRewriteFoldAcc (Just p) (g :: acc.bodies) acc.rewrittenIds acc.callerRel (FRKeep g acc.rel)))
+
+record FoldWalkResult (0 allFns : List FnGraph) where
+  constructor MkFoldWalkResult
+  plan         : Maybe Plan
+  preBodies    : List FnGraph
+  rewrittenIds : List FnId
+  0 callerRel  : List (FnGraph, FnGraph)
+  0 rewriteRel : FoldRewriteRel allFns preBodies callerRel rewrittenIds
+
+walkFoldCallers : {0 allFns : List FnGraph} ->
+                  Sources -> Lazy Plan -> (rem : List FnGraph) -> (0 done : List FnGraph) ->
+                  RewriteFoldAcc done ->
+                  (0 eqRev : reverseOnto done rem = reverse allFns) ->
+                  FoldWalkResult allFns
+walkFoldCallers sources initial [] done acc eqRev =
+  let 0 eqInput : reverse done = allFns
+      eqInput = trans (cong reverse eqRev) (reverseInvolutive allFns)
+      preB = reverse acc.bodies
+      rewI = reverse acc.rewrittenIds
+      0 cRel = reverse acc.callerRel
+      0 relOut : FoldRewriteRel allFns preB cRel rewI
+      relOut = replace {p = \xs => FoldRewriteRel xs preB cRel rewI}
+                       eqInput (foldRewriteRevOnto acc.rel FRNil)
+  in MkFoldWalkResult acc.plan preB rewI cRel relOut
+walkFoldCallers sources initial (g :: gs) done acc eqRev =
+  walkFoldCallers sources initial gs (g :: done) (rewriteCaller sources initial acc g) eqRev
 
 export
 synthesizeFolds : (calls : PromotedCalls imports) ->
@@ -190,18 +248,19 @@ synthesizeFolds calls = do
       sources = SourceGraph (SM.fromList (map (\f => (f.fnId, f)) m.fns)) folds demands
                             (count * length (SM.toList folds))
       start = delay (Workers count m.nextFn (moduleLabels m) SM.empty SS.empty [] SM.empty)
-  acc@(MkRewriteFoldAcc (Just plan) bodies rewrittenRev callerRelRev) <-
-    pure (foldl (rewriteCaller sources start) (MkRewriteFoldAcc Nothing [] [] []) m.fns)
+  MkFoldWalkResult (Just plan) preBodies rewrittenIds callerRel rewriteRel <-
+    pure (walkFoldCallers {allFns = m.fns} sources start m.fns [] (MkRewriteFoldAcc Nothing [] [] [] FRNil) Refl)
     | _ => Nothing
   guard (not (null plan.generated))
-  let all = { fns := reverseOnto (reverse plan.generated) bodies, nextFn := plan.end } m
-      (liveFns, retiredIds) = retireDetachedFns (demands, (\fn => isJust (SM.lookup fn plan.projected)), all)
-      live = { fns := liveFns } all
+  let gen = reverse plan.generated
+      all = { fns := preBodies ++ gen, nextFn := plan.end } m
+      part = retireDetachedPartition demands (\fn => isJust (SM.lookup fn plan.projected)) all
+      live = { fns := part.kept } all
       obligation = \f => do
         Just (ty, form) <- SM.lookup f.fnId plan.projected | Nothing => Nothing
         pure (f, ty, form)
-  pure (MkFoldSynthesis live (mapMaybe obligation liveFns) retiredIds
-          (reverse rewrittenRev) (reverse plan.generated) (reverse callerRelRev) Refl Refl)
+  pure (MkFoldSynthesis live (mapMaybe obligation part.kept) part.retired rewrittenIds
+          preBodies gen callerRel rewriteRel part.part Refl Refl)
   where
     observer : SM.SortedMap Nat SumMeta -> FnGraph -> Maybe (FnId, FoldSpec)
     observer sums g = do
