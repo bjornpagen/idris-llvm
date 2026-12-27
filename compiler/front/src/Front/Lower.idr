@@ -19,6 +19,7 @@ import Core.TT.Term
 import Data.Buffer
 import Data.DPair
 import Data.List
+import Data.List.Quantifiers
 import Decidable.Equality
 import Data.List1
 import Data.Maybe
@@ -49,7 +50,6 @@ import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 import System.File
 import UOp.Arena
-import UOp.Contract
 import UOp.Emit.Driver
 import UOp.Module
 import UOp.Op
@@ -92,7 +92,7 @@ isPrimEqTy TChar = True;      isPrimEqTy TStr = True;     isPrimEqTy TBig = True
 isPrimEqTy TBool = True
 isPrimEqTy _ = False
 
-rejectSpec : SpecKey -> FrontErr -> LowerM FnInfo
+rejectSpec : SpecKey -> FrontErr -> LowerM a
 rejectSpec key err = do
   update LSt { instances $= putSpec key (SpecRejected err) }
   failE err
@@ -123,6 +123,12 @@ describeGrowth nm steps env args slot (prev, oldSize) (next, newSize) = do
       (Just a, Just b) => ", growing it by " ++ show (minus b a) ++ " each round"
       _ => ""
     rankChange _ _ = ""
+
+-- Recursive calls can use the reserved signature. The entry must finish
+-- its own body and keeps it out of the replaceable dispatcher table.
+data Specialization : Type -> Type where
+  Signature : Specialization FnInfo
+  RootBody : Specialization BuiltBody
 
 mutual
   rwHooks : Ref RW RewriteSession -> RewriteHooks
@@ -161,10 +167,16 @@ mutual
 
   ensureFnMode : {0 vs : Scope} -> Ref RW RewriteSession -> Bool -> FC -> Name -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
   ensureFnMode rw execIO fc fullN params lenv args = do
-    Just (gdef ** _) <- resolveDeclaration (!(get LSt)).world fullN
+    Just (gdef ** owner) <- resolveDeclaration (!(get LSt)).world fullN
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
                             "ensure all referenced definitions are imported")
-    let staticArgs = maybe [] (mapMaybe (stepKey . snd) . (.steps)) params
+    specialize rw Signature gdef owner execIO fc params lenv args
+
+  specialize : {0 vs : Scope} -> Ref RW RewriteSession -> Specialization result -> (gdef : GlobalDef) ->
+               Declaration world gdef -> Bool -> FC -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM result
+  specialize rw need gdef owner execIO fc params lenv args = do
+    let fullN = declarationName owner
+        staticArgs = maybe [] (mapMaybe (stepKey . snd) . (.steps)) params
         inputs = map (\a => (a, operand a)) staticArgs
     (origin, key, mHit, curStack) <- do
       st <- get LSt
@@ -174,11 +186,12 @@ mutual
           effOrigin = { crashFc := siteFc } raw
           k = (fullN, execIO, site, map snd inputs)
       pure (effOrigin, k, lookupSpec k st.instances, st.specStack)
-    case mHit of
-      Just (SpecResolved info) => ok info
-      Just (SpecPending info)  => ok info
-      Just (SpecRejected err)  => failE err
-      Nothing => pastWritten (bimap fst (map (map growthDepth) . (>>= head') . NameMap.lookup fullN)) fullN (\most => enterSpecialization most fullN inputs curStack) >>= \case
+    case (need, mHit) of
+      (Signature, Just (SpecResolved info)) => ok info
+      (Signature, Just (SpecPending info)) => ok info
+      (_, Just (SpecRejected err)) => failE err
+      (RootBody, Just _) => failE (ErrInternal (show fullN) Misfit)
+      (_, Nothing) => pastWritten (bimap fst (map (map growthDepth) . (>>= head') . NameMap.lookup fullN)) fullN (\most => enterSpecialization most fullN inputs curStack) >>= \case
         Left (slot, prev, next) => do
           msg <- describeGrowth fullN (maybe [] (.steps) params) lenv args slot prev next
           rejectSpec key (refuse RefPolymorphism (fromMaybe fc origin.diagFc) msg
@@ -195,7 +208,9 @@ mutual
                              RuntimeBinder TUnit Owned => ok (True, h.retTy)
                              _ => ok (False, rawRetTy)
                        _ => ok (False, rawRetTy)) $ \(isIOFn, retTy) =>
-              if execIO && not isIOFn then ensureFnMode rw False fc fullN params lenv args else do
+              if execIO && not isIOFn then (case need of
+                RootBody => failE (ErrInternal (show fullN) Misfit)
+                Signature => specialize rw Signature gdef owner False fc params lenv args) else do
               let rtParams = runtimeParams pClasses
                   badFromEq = isFromEqEscape fullN
                               && case rtParams of ((t0, _) :: _) => not (isPrimEqTy t0); [] => False
@@ -239,9 +254,10 @@ mutual
                                      Nothing => pure keep
                                      Just RunThen => pure (if !(sequenceInputs gdef.type ps) then add RunThen else keep)
                                      Just step => pure (add step)
-                          update LSt (installBody fg .
-                            { instances $= putSpec key (SpecResolved info), actionFlows := flows })
-                          ok info
+                          let done = { instances $= putSpec key (SpecResolved info), actionFlows := flows }
+                          case need of
+                            Signature => do update LSt (installBody fg . done); ok info
+                            RootBody => do update LSt done; ok fg
           ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
           ExternDef _    => rejectSpec key (refuse RefForeign fc ("extern declaration " ++ show fullN ++ " is forbidden")
@@ -296,17 +312,6 @@ mutual
       ((k, s) :: _) =>
         let mems = fromMaybe [] (lookup (cast s.paPolySid) st.polyMems) in
         bindL (lowerPolySite rw k s mems) $ \() => lowerPendingPolySites rw
-
--- The audit admits only a main of type IO t, so this call runs the action.
--- Its result is dropped, even if it is another action.
-buildEntryWrapper : FC -> FnInfo -> LowerM BuiltBody
-buildEntryWrapper fc mainInfo = do
-  self <- newFn "" [] TUnit
-  let (_, b0) = initFnBuilder ({ mangledName := "idris_main" } self)
-  Right (mUid, b1) <- pure (emitCall (fcToLoc fc) mainInfo [] b0) | Left err => failE err
-  case mainInfo.retTy of
-    TUnit => finishRootM (YieldValue mUid, b1)
-    _ => let (uUnit, b2) = emitConst CUnit b1 in finishRootM (YieldValue uUnit, b2)
 
 ||| Only executable programs acquire the zero-argument IO wrapper. A library
 ||| keeps the concrete parameters and return of its checked operation.
@@ -453,32 +458,23 @@ resultGroups fc (TClosure cid) =
   bindL (resultGroups fc h.retTy) $ \(rest, ret) => ok (h :: rest, ret)
 resultGroups _ ty = ok ([], ty)
 
-finishExport : FC -> List ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM BuiltBody
-finishExport _ [] value [] b = finishRootM (YieldValue value, b)
-finishExport _ [] _ _ b = failE (ErrInternal (builderFnName b) Misfit)
-finishExport fc (h :: rest) value args b =
-  let (xs, more) = splitAt (length h.argParams) args in
-  bindL (emitApplyHandleM fc h value xs b) $ \(next, b1) =>
-  finishExport fc rest next more b1
+entryImage : Entry -> ImageKind
+entryImage Program = ProgramImage
+entryImage (Library api) = LibraryImage (renderContract Release api)
 
-exportWrapper : FC -> Nat -> FnInfo -> LowerM BuiltBody
-exportWrapper fc i info =
-  bindL (resultGroups fc info.retTy) $ \(groups, ret) => do
-    self <- newFn "" (map (\(t, _) => (t, Owned)) (info.paramTys ++ concatMap (.argParams) groups)) ret
-    let (args, b0) = initFnBuilder ({ mangledName := libraryRoot i } self)
-        (direct, trailing) = splitAt (length info.paramTys) args
-    bindL (pure (emitCall (fcToLoc fc) info direct b0)) $ \(value, b1) =>
-      finishExport fc groups value trailing b1
+adapters : Ref RW RewriteSession -> FC -> (entry : Entry) -> BuiltBody -> LowerM (Adapters (entryImage entry))
+adapters _ _ Program _ = ok RunAction
+adapters rw fc (Library api) worker =
+  bindL (resultGroups fc (bodyInfo worker).retTy) $ \first => map (map (Operations first)) (more (map fst (tail (roots api))))
+  where
+    more : List Name -> LowerM (List (FnInfo, List ClosHandle, Ty))
+    more [] = ok []
+    more (name :: rest) = bindL (ensureFnMode rw False fc name Nothing LNil []) $ \info =>
+      bindL (resultGroups fc info.retTy) $ \args => map (map ((info, args) ::)) (more rest)
 
-exportWrappers : FC -> Nat -> List FnInfo -> LowerM (List BuiltBody)
-exportWrappers _ _ [] = ok []
-exportWrappers fc i (info :: infos) =
-  bindL (exportWrapper fc i info) $ \first => map (map (first ::)) (exportWrappers fc (S i) infos)
-
-otherExports : Ref RW RewriteSession -> FC -> List Name -> LowerM (List FnInfo)
-otherExports _ _ [] = ok []
-otherExports rw fc (name :: names) =
-  bindL (ensureFnMode rw False fc name Nothing LNil []) $ \callee => map (map (callee ::)) (otherExports rw fc names)
+wrapped : (r : Either FrontErr a) -> Either FrontErr (Subset a (\out => r = Right out))
+wrapped (Left err) = Left err
+wrapped (Right out) = Right (Element out Refl)
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -501,45 +497,49 @@ lowerModule inputs entry world path = do
       Yes localRoot <- pure (decEq (producerModule owner == mainMod) True)
         | No _ => failE (refuse RefUnsupported mainDef.location "entry belongs to a dependency" "define it in the root module")
       Right () <- auditSource mainMod mainDef | Left err => failE err
-      Right execIO <- (case entry of
-        Library {} => pure (Right False)
-        Program => map (map (const True)) (auditMain mainMod mainName mainDef))
-          | Left err => failE err
+      Right () <- (case entry of Library {} => ok (); Program => auditMain mainMod mainName mainDef)
+        | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
+          image = entryImage entry
       ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace inputs.leaves)
       Right rwRules <- resolveAndAdmitRules intent.rules
         | Left rej => failE (refuse RefUnsupported mainDef.location
                                ("checked rewrite rule rejected: " ++ show rej)
                                "fix or remove the invalid --rewrite-rule declaration")
       rw <- newRef RW (initRewriteSession (if intent.improve then rwRules else emptyRuleSet))
-      bindL (ensureFnMode rw execIO mainDef.location mainName Nothing LNil []) $ \mainInfo =>
-        bindL (otherExports rw mainDef.location (case entry of Program => []; Library api => map fst (tail (roots api)))) $ \others =>
+      bindL (specialize rw RootBody mainDef owner (executes image) mainDef.location Nothing LNil []) $ \worker =>
+        bindL (adapters rw mainDef.location entry worker) $ \plan =>
         bindL (lowerPendingPolySites rw) $ \() => do
-        when doTrace $ do
-          stD <- get LSt
-          coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stD.nextFn.size ++ " fns, " ++ show stD.nextSum ++ " sums"))
-        Right () <- auditAfterLower mainMod mainDef | Left err => failE err
-        -- The wrappers come last, so the names of the functions do not depend on them.
-        let wrapFirst = case entry of Program => buildEntryWrapper; Library {} => \fc => exportWrapper fc 0
-        bindL (wrapFirst mainDef.location mainInfo) $ \first => bindL (exportWrappers mainDef.location 1 others) $ \rest => do
+          Right () <- auditAfterLower mainMod mainDef | Left err => failE err
           stFin <- get LSt
+          when doTrace $ coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stFin.nextFn.size ++ " fns, " ++ show stFin.nextSum ++ " sums"))
+          Right (Element (first, rest, end) made) <- pure (wrapped (wrap mainDef.location worker plan stFin.nextFn))
+            | Left err => failE err
           Just signatures <- pure (closureSignatures stFin.closTable)
             | Nothing => failE (ErrInternal (bodyGraph first).fnName Misfit)
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              bodies = values stFin.bodies ++ first :: rest
+              support = values stFin.bodies
+              bodies = worker :: (support ++ first :: rest)
               allFns = assembled bodies
-              image = case entry of Program => ProgramImage; Library api => LibraryImage (renderContract Release api)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => pure (finishSource owner localRoot image bodies
-                                (MkUIRModule (bodyGraph first).fnId stFin.nextFn allSums signatures allFns) Refl)
+            Right () => pure (finishSource owner localRoot image worker support plan stFin.nextFn first rest bodies
+                                (MkUIRModule (bodyGraph first).fnId end allSums signatures allFns) made Refl Refl Refl)
   where
     finishSource : {0 gd : GlobalDef} -> (0 owner : Declaration world gd) ->
                    (0 localRoot : (producerModule owner == worldRoot world) = True) ->
-                   ImageKind -> (bodies : List BuiltBody) -> (raw : UIRModule) ->
-                   (0 exact : raw.fns = assembled bodies) -> Either FrontErr (Translation inputs world)
-    finishSource owner localRoot image bodies raw exact with (numbered raw) proof numbering
+                   (image : ImageKind) -> (0 worker : BuiltBody) -> (0 support : List BuiltBody) ->
+                   (0 plan : Adapters image) -> (0 start : Bound Functions) -> (0 first : BuiltBody) ->
+                   (0 rest : List BuiltBody) -> (bodies : List BuiltBody) -> (raw : UIRModule) ->
+                   (0 made : wrap gd.location worker plan start = Right (first, rest, raw.nextFn)) ->
+                   (0 selected : raw.entry = (bodyGraph first).fnId) ->
+                   (0 listed : bodies = worker :: (support ++ first :: rest)) -> (0 exact : raw.fns = assembled bodies) ->
+                   (0 source : Specialized owner (executes image) worker) ->
+                   (0 workers : All (Accounted world) support) ->
+                   (0 targets : attached (worker :: support) plan) -> Either FrontErr (Translation inputs world)
+    finishSource owner localRoot image worker support plan start first rest bodies raw made selected listed exact
+                 source workers targets with (numbered raw) proof numbering
       _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
       _ | Right (m, place) with (checkLinked PhPreDefunc inputs.leaves m)
         _ | Left err = Left (ErrInternal path (Unadmitted (ErrAdmitVerify err)))
@@ -551,4 +551,5 @@ lowerModule inputs entry world path = do
               _ | Left err = Left (ErrInternal path (Misbuilt (show err)))
               _ | Right uses = Right (Element (Translated {world} (execution inputs) image path (MkVerifiedModule m linked)
                     (Interpreted (producerKeys world) uses)
-                    (Issued owner localRoot Refl bodies raw exact place numbering labels root opened sites)) (Refl, Refl))
+                    (Issued owner localRoot Refl worker source support (Worker source :: workers) plan targets start first rest raw made
+                            selected bodies listed exact place numbering labels root opened sites)) (Refl, Refl))

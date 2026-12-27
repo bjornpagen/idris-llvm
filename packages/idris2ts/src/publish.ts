@@ -9,17 +9,7 @@ import { defaultRoot, toolchain } from "./compiler.js"
 import { parseSection, section } from "./contract.js"
 import { codecs } from "./wire.js"
 
-function entry(path: string, stem: string) {
-  const module = new WebAssembly.Module(readFileSync(path))
-  const bytes = section(module)
-  codecs(parseSection(bytes))
-  const digest = createHash("sha256").update(new Uint8Array(bytes)).digest("hex")
-  const declaration = stem + ".d.ts"
-  if (existsSync(declaration) &&
-      !readFileSync(declaration, "utf8").includes(`export type ContractHash = "${digest}"`))
-    throw new Error(`${path}: mismatched declaration. Rebuild TypeScript and Wasm from the same source.`)
-  return `import { load } from "@idris-llvm/idris2ts"\nexport default load(import.meta.url, "${digest}")\n`
-}
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
 function build(source: string, out: string, paths: string[]) {
   const packages = []
@@ -42,8 +32,18 @@ function build(source: string, out: string, paths: string[]) {
     try {
       const wasm = join(tmp, "module.idr.wasm")
       execFileSync(tools.checker, ["--library", ...target, ...tools.args, file, "-o", wasm], exec)
-      writeFileSync(join(tmp, "entry.js"), entry(wasm, stem))
-      renameSync(wasm, stem + ".wasm")
+      const image = readFileSync(wasm)
+      const bytes = section(new WebAssembly.Module(image))
+      codecs(parseSection(bytes))
+      const digest = sha256(new Uint8Array(bytes))
+      const declaration = stem + ".d.ts"
+      if (existsSync(declaration) &&
+          !readFileSync(declaration, "utf8").includes(`export type ContractHash = "${digest}"`))
+        throw new Error(`${file}: mismatched declaration. Rebuild TypeScript and Wasm from the same source.`)
+      writeFileSync(join(tmp, "entry.js"),
+        `import { load } from "@idris-llvm/idris2ts"\nexport default load(import.meta.url, "${sha256(image)}", "${digest}")\n`)
+      writeFileSync(join(tmp, "entry.wasm"), image)
+      renameSync(join(tmp, "entry.wasm"), stem + ".wasm")
       renameSync(join(tmp, "entry.js"), stem + ".js")
     } finally {
       rmSync(tmp, { recursive: true, force: true })
@@ -52,13 +52,6 @@ function build(source: string, out: string, paths: string[]) {
 }
 
 const paths = process.argv.slice(2)
-if (paths[0] === "build" && paths[1] && paths[2]) {
-  build(resolve(paths[1]), resolve(paths[2]), paths.slice(3))
-} else if (paths.length && paths.every(path => path.endsWith(".idr.wasm"))) {
-  for (const path of paths) {
-    const stem = path.slice(0, -5)
-    writeFileSync(stem + ".js", entry(path, stem))
-  }
-} else {
-  throw new Error("Usage: idris2ts build <sourceDir> <outDir> [-p package] <file.idr> [...] or idris2ts <file.idr.wasm> [...]")
-}
+if (paths[0] !== "build" || !paths[1] || !paths[2])
+  throw new Error("Usage: idris2ts build <sourceDir> <outDir> [-p package] <file.idr> [...]")
+build(resolve(paths[1]), resolve(paths[2]), paths.slice(3))

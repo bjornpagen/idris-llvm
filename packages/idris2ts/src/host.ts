@@ -85,14 +85,15 @@ function acquire(abi: ReturnType<typeof bind>, operations: readonly Operation[])
   }
 }
 
+async function verify(bytes: ArrayBuffer, expected: string, label: string) {
+  const hash = await crypto.subtle.digest("SHA-256", bytes)
+  const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("")
+  if (expected !== actual) throw new Error(`Idris ${label} mismatch`)
+}
+
 export function loader(read: Source) {
   const failure = (error: unknown): ModuleLoadError => ({ _tag: "ModuleLoadError", detail: String(error) })
-  async function compile(url: string, signal: AbortSignal) {
-    const asset = new URL(url)
-    asset.pathname = asset.pathname.replace(/\.idr\.js$/, ".idr.wasm")
-    return WebAssembly.compile(await read(asset, signal))
-  }
-  return (asset: string | WebAssembly.Module, expected: string): {
+  return (url: string, imageHash: string, contractHash: string): {
     readonly open: Effect.Effect<Service, ModuleLoadError, Scope.Scope>
   } => {
     // Cache successful validation for this immutable import. Concurrent cold
@@ -100,11 +101,16 @@ export function loader(read: Source) {
     let instantiate: (() => ReturnType<typeof acquire>) | undefined
     const initialize = Effect.tryPromise({
       try: async signal => {
-        const module = typeof asset === "string" ? await compile(asset, signal) : asset
+        const asset = new URL(url)
+        if (!asset.pathname.endsWith(".idr.js")) throw new TypeError("Expected an Idris loader URL")
+        asset.pathname = asset.pathname.replace(/\.idr\.js$/, ".idr.wasm")
+        // Keep the bytes private from the reader across both async operations.
+        const image = new Uint8Array(await read(asset, signal)).slice().buffer
+        await verify(image, imageHash, "Wasm image")
+        signal.throwIfAborted()
+        const module = await WebAssembly.compile(image)
         const bytes = section(module)
-        const hash = await crypto.subtle.digest("SHA-256", bytes)
-        const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("")
-        if (expected !== actual) throw new Error("Idris export contract mismatch")
+        await verify(bytes, contractHash, "export contract")
         const operations = codecs(parseSection(bytes))
         signal.throwIfAborted()
         const create = () => acquire(bind(new WebAssembly.Instance(module)), operations)

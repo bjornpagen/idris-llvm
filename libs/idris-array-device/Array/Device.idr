@@ -338,9 +338,8 @@ compile origins abi vs k = do
     _ => Right ()
   Element v issued <- mapFst show (verifySource (Grid p req grant) k.kernel src (fst authority) (snd authority))
   Element spec chosen <- mapFst show (planGpuKernel p req v grant (snd issued))
-  Because canonical <- mapFst show (captureProof (gpuProfileTarget p) src)
   Element packet exact <- completed (encodeOp abi vs k spec)
-  pure (Recorded src canonical k v req issued spec chosen packet exact)
+  pure (Recorded src (canonicalOf (snd authority)) k v req issued spec chosen packet exact)
 
 record Batch (0 p : GpuProfileId) (0 abi : ABI) (0 vs : Registry Port) where
   constructor Acc

@@ -28,6 +28,7 @@ import Hash.KT128
 import Hash.KT128.Raw
 import Idris.Snapshot
 import Libraries.Data.List.SizeOf
+import Libraries.Data.NatSet
 import Libraries.Utils.Binary
 import Data.SortedMap
 import Libraries.Data.IntMap
@@ -558,16 +559,20 @@ CallOut : CallDest -> Type
 CallOut DestExpr = (UOpId, FnBuilder)
 CallOut DestTail = RegionEnd
 
--- Lower the one unrestricted operand once, at its original demand. Keep
--- the resulting builder intact, including effects, captures and drops.
-export
-lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) -> (args : List (Term vs)) ->
-                Crossing w gd args -> Maybe Name -> FC -> LocalEnv vs -> Ty ->
-                FnBuilder -> (Term vs -> FnBuilder -> Core (Either FrontErr (CallOut m))) ->
-                Core (Either FrontErr (CallOut m))
-lowerCrossing m args permit@(Structural decl fn fam rep dir x chosen) owner fc env ty b lower = do
-  key <- application owner fc [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,
-                              rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName] env args
+public export
+liftCallOut : (m : CallDest) -> (UOpId, FnBuilder) -> CallOut m
+liftCallOut DestExpr r      = r
+liftCallOut DestTail (u, b) = (YieldValue u, b)
+
+selected : {0 args : List (Term vs)} -> Crossing w gd args -> Term vs
+selected (Structural _ _ _ _ _ x _) = x
+
+reserve : FnBuilder -> FnBuilder
+reserve b = let Span _ i _ = b.uses in { uses := Span (S i) (S i) NoUses } b
+
+discharge : (m : CallDest) -> (args : List (Term vs)) -> Crossing w gd args ->
+            FC -> LocalEnv vs -> Ty -> FnBuilder -> Digest -> CallOut m -> Either FrontErr (CallOut m)
+discharge m args permit@(Structural decl _ _ rep dir _ _) fc env ty b key result =
   let Span lo i prior = b.uses
       loc = fcToLoc fc
       keep : UOpId -> FnBuilder -> Either FrontErr FnBuilder
@@ -581,12 +586,50 @@ lowerCrossing m args permit@(Structural decl fn fam rep dir x chosen) owner fc e
                           (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty m u
                           {actuals=args} {bindings=env} permit
         Right ({ uses := Span lo hi (NestedUse i prior site nested adjacent) } out)
-  Right result <- lower x ({ uses := Span (S i) (S i) NoUses } b) | Left err => pure (Left err)
-  case m of
-    DestExpr => let (u,out) = result in pure $ do
+  in case m of
+    DestExpr => let (u,out) = result in do
       atSite loc (checkOperands out [u] [ty] "carrier")
       (u,) <$> keep u out
-    DestTail => let (exit,out) = result in pure ((exit,) <$> keep (nextId out) out)
+    DestTail => let (exit,out) = result in (exit,) <$> keep (nextId out) out
+
+-- A local can only return its own slot. An application must account for
+-- its operand from the reserved builder before consuming that result.
+export
+data Lowered : CheckedWorld -> Maybe Name -> LocalEnv vs -> Ty -> (Term vs, List (Term vs)) ->
+               FnBuilder -> (m : CallDest) -> CallOut m -> Type where
+  ReadLocal : {0 p : IsVar nm i vs} -> (0 read : rtValOf (lookupLocal i env p) = Just (u,ty)) ->
+              Lowered w owner env ty (Local fc hint i p, []) b m (liftCallOut m (u,b))
+  Crossed : {0 args : List (Term vs)} -> (0 law : Crossing w gd args) ->
+            (0 operand : Lowered w owner env ty (unwindApp (selected law)) (reserve b) m result) ->
+            (0 exact : discharge m args law fc env ty b key result = Right out) ->
+            Lowered w owner env ty (Ref fc Func gd.fullname, args) b m out
+
+export 0 localRead : {0 p : IsVar nm i vs} -> rtValOf (lookupLocal i env p) = Just (u,ty) ->
+                     Lowered w owner env ty (Local fc hint i p, []) b m (liftCallOut m (u,b))
+localRead read = ReadLocal read
+
+public export
+0 OperandLowering : CheckedWorld -> Maybe Name -> LocalEnv vs -> Ty -> CallDest -> Type
+OperandLowering {vs} w owner env ty m = (x : Term vs) -> (start : FnBuilder) ->
+  Core (Either FrontErr (Subset (CallOut m) (Lowered w owner env ty (unwindApp x) start m)))
+
+export
+lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) -> (args : List (Term vs)) ->
+                Crossing w gd args -> (owner : Maybe Name) -> (fc : FC) -> (env : LocalEnv vs) -> (ty : Ty) ->
+                (b : FnBuilder) -> OperandLowering w owner env ty m ->
+                Core (Either FrontErr (Subset (CallOut m) (Lowered w owner env ty (Ref fc Func gd.fullname, args) b m)))
+lowerCrossing m args law@(Structural _ fn fam rep _ x _) owner fc env ty b lower = do
+  key <- application owner fc [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,
+                              rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName] env args
+  Right (Element result operand) <- lower x (reserve b) | Left err => pure (Left err)
+  pure (finish key result operand)
+  where
+    finish : (key : Digest) -> (result : CallOut m) ->
+             (0 operand : Lowered w owner env ty (unwindApp (selected law)) (reserve b) m result) ->
+             Either FrontErr (Subset (CallOut m) (Lowered w owner env ty (Ref fc Func gd.fullname, args) b m))
+    finish key result operand with (discharge m args law fc env ty b key result) proof exact
+      _ | Left err = Left err
+      _ | Right out = Right (Element out (Crossed law operand exact))
 
 checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> CallKind -> Either RegionError ()
 checkedCall b info ids ret kind = do
@@ -656,6 +699,10 @@ data BuiltBody : Type where
 
 export bodyGraph : BuiltBody -> FnGraph
 bodyGraph (Finalized _ (graph, _, _) _) = graph
+export bodyInfo : BuiltBody -> FnInfo
+bodyInfo b = let g = bodyGraph b in MkFnInfo g.fnId g.fnName g.params g.retTy
+export 0 bodyId : (b : BuiltBody) -> (bodyGraph b).fnId = (bodyInfo b).fnId
+bodyId b = Refl
 export bodySites : BuiltBody -> Sites
 bodySites (Finalized _ (_, sites, _) _) = sites
 export bodyUses : BuiltBody -> List CarrierOutcome
@@ -666,6 +713,23 @@ finishRoot : RegionEnd -> Either RegionError BuiltBody
 finishRoot end with (completeBody end) proof exact
   _ | Left err = Left err
   _ | Right body = Right (Finalized end body exact)
+
+-- A direct worker starts with exactly its declared arguments in order.
+-- Projected environments, IO execution and branching require their own rules.
+public export
+data Specialized : {0 gd : GlobalDef} -> Declaration w gd -> Bool -> BuiltBody -> Type where
+  DirectLeaf : {0 gd : GlobalDef} -> {0 decl : Declaration w gd} -> {0 b : BuiltBody} ->
+               (0 pm : gd.definition = PMDef meta vs source) -> (0 tree : TreeOf source (STerm i rhs)) ->
+               (0 runtime : gd.eraseArgs = NatSet.empty) ->
+               (0 bound : prependLocalsExact vs (zipWith (\u,p => VRuntime u (fst p))
+                            (fst (initFnBuilder (bodyInfo b))) (bodyInfo b).paramTys) LNil = Just env) ->
+               (0 lowered : Lowered w (Just (declarationName decl)) env (bodyInfo b).retTy
+                             (unwindApp (ownScope rhs)) (snd (initFnBuilder (bodyInfo b))) DestTail end) ->
+               (0 sealed : finishRoot end = Right b) -> Specialized decl False b
+
+public export
+data Accounted : CheckedWorld -> BuiltBody -> Type where
+  Worker : {0 decl : Declaration w gd} -> (0 source : Specialized decl execIO b) -> Accounted w b
 
 define : UOpNode -> OpenRegion -> FnBuilder -> (UOpId, FnBuilder)
 define nd scope b =

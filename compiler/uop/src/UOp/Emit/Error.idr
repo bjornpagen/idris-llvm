@@ -107,13 +107,13 @@ data CompileError
   = MiddleEnd PipelineError | BrokenGraph AdmitError
   | StaleRequest String
   | FileFailed FileUse FileError | NotWritable String RequestError | NoPlace Place | NoSpace Int | OutputIsDirectory String
-  | ToolFailed ToolFailure | BadBudget BudgetError | NoBudget | BadFingerprints
+  | ToolFailed ToolFailure | BadBudget BudgetError | NoBudget | BadCache
   | NoLinkBudget | NoLinkFlags
   | UnreadReport String | UnreadFrames String String | CutFrames String | UnownedFrame String
   | BadReactorStack | StackCycle String | StackMoved
   | EmptyUnits Nat Nat | WrongUnits | WrongImage | MetalElsewhere | PtxElsewhere
   | CheckedWasm | WasmContract ContractError | WasmRefused String WasmRefusal
-  | UnknownHost String String
+  | UnknownHost String String | MissingBinding String
   | BadRustReceipt | BadRustPackage RustDecodeError | RustChanged String | RustConflict ExtSymError
 
 export
@@ -129,7 +129,7 @@ Show CompileError where
   show (ToolFailed e)         = show e
   show (BadBudget e)          = show e
   show NoBudget               = "missing tool process budget request"
-  show BadFingerprints        = "invalid or incomplete codegen fingerprints"
+  show BadCache               = "cannot allocate the selected linker cache"
   show NoLinkBudget           = "native link flags require --tool-processes=N"
   show NoLinkFlags            = "unsupported link flags for this target or process request"
   show (UnreadReport line)    = "cannot read LLVM's report: stack frame size (" ++ line
@@ -150,6 +150,7 @@ Show CompileError where
     "unsupported (wasm): " ++ show why ++ "\n  where: " ++ fn
     ++ "\n  why: wasm\n  guidance: use a closed data type with freestanding operations"
   show (UnknownHost path txt) = "unrecognized host target descriptor in " ++ path ++ ": " ++ txt
+  show (MissingBinding key)   = "supply an absolute path for " ++ key
   show BadRustReceipt         = "invalid Rust package binding receipt"
   show (BadRustPackage e)     = show e
   show (RustChanged dir)      = "Rust package contract changed at " ++ dir

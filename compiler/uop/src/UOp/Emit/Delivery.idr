@@ -35,15 +35,13 @@ readArtifact path wanted = do
 -- Keep only the current wire record as a list. Grow one packed buffer
 -- before opening the file so allocation errors leave the destination alone.
 capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw imports) ->
-          Build (Proven (CanonicalCapture hw source))
-capture use hw path source = do
-  canonical <- liftEither (mapFst (NotWritable path) (captureProof hw source))
+          (0 canonical : CanonicalCapture hw source) -> Build ()
+capture use hw path source _ = do
   let header = encodeRequestHeader hw source
   let size = cast {to = Int} (length header)
   Just buf <- newBuffer size | Nothing => throwE (NoSpace size)
   liftIO (fillBuf buf 0 header)
   writeFns (moduleBodies source.input.mod) buf size size source.input.mod.fns
-  pure canonical
   where
     match : Buffer -> Buffer -> Nat -> Build ()
     match _ _ Z = pure ()
@@ -71,30 +69,38 @@ capture use hw path source = do
 
 -- A private top-level constructor is visible in child namespaces. Keep
 -- the receipt constructor local to the action that earns it.
-issue : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
+issue : (hw : HwTarget) -> (src : SourceGraph hw imports) -> (0 canonical : CanonicalCapture hw src) ->
         Exists (\r : (Maybe (RequestUse, String) -> Type) =>
                   (request : Maybe (RequestUse, String)) -> Build (Proven (r request)))
-issue hw src = Evidence Receipt perform
+issue hw src canonical = Evidence Receipt perform
   where
     data Receipt : Maybe (RequestUse, String) -> Type where [noHints]
       Fresh : Receipt Nothing
-      Captured : (0 canonical : CanonicalCapture hw src) -> Receipt (Just (use, path))
+      Captured : Receipt (Just (use, path))
 
     perform : (request : Maybe (RequestUse, String)) -> Build (Proven (Receipt request))
     perform Nothing = pure (Because Fresh)
-    perform (Just (use, file)) = do
-      Because canonical <- capture use hw file src
-      pure (Because (Captured canonical))
+    perform (Just (use, file)) = capture use hw file src canonical $> Because Captured
 
 export
 data Permission : (0 src : SourceGraph hw imports) -> Type where
   Granted : {0 src : SourceGraph hw imports} -> (0 selected : src.intent.delivery = GenerateCode request) ->
-            (0 done : (issue hw src).fst request) -> Permission src
+            (0 canonical : CanonicalCapture hw src) ->
+            (0 done : (issue hw src canonical).fst request) -> Permission src
+
+export
+0 canonicalOf : {0 src : SourceGraph hw imports} -> Permission src -> CanonicalCapture hw src
+canonicalOf (Granted _ canonical _) = canonical
 
 export
 authorizeOutput : (hw : HwTarget) -> String -> (src : SourceGraph hw imports) -> Build (Maybe (Permission src))
-authorizeOutput hw path src with (src.intent.delivery) proof selected
-  _ | RequestOnly = capture Save hw path src $> Nothing
-  _ | GenerateCode request = do
-    Because done <- (issue hw src).snd request
-    pure (Just (Granted selected done))
+authorizeOutput hw path src = do
+  Because canonical <- liftEither (mapFst (NotWritable path) (captureProof hw src))
+  dispatch canonical src.intent.delivery Refl
+  where
+    dispatch : (0 canonical : CanonicalCapture hw src) -> (mode : Delivery) ->
+               (0 selected : src.intent.delivery = mode) -> Build (Maybe (Permission src))
+    dispatch cert RequestOnly _ = capture Save hw path src cert $> Nothing
+    dispatch cert (GenerateCode request) selected = do
+      Because done <- (issue hw src cert).snd request
+      pure (Just (Granted selected cert done))

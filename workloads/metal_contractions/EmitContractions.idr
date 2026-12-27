@@ -17,6 +17,7 @@ import System.Directory
 import System.File
 import UOp.Arena
 import UOp.Bits
+import UOp.Emit.Delivery
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal
 import UOp.ExtSym
@@ -1259,7 +1260,6 @@ prepareWorkload inputs w = do
   let order = Grid p req meta.wmGrant
   Element src rights <- inputs.origins order meta.wmKernel
   Element kernel issued <- mapFst show (verifySource order meta.wmKernel src (fst rights) (snd rights))
-  Because canonical <- mapFst show (captureProof (gpuProfileTarget p) src)
   Element spec selected <- mapFst show (planGpuKernel p req kernel meta.wmGrant (snd issued))
   args <- inputs.arguments w.name
   ready <- mapFst show (bindLaunch spec args)
@@ -1270,7 +1270,7 @@ prepareWorkload inputs w = do
     WVocabFusedS1 _ _ _ chunks _ _ _ _ _ => unless (vl.gx == chunks) (Left ("wrong merge width for " ++ w.name))
     _ => Right ()
   code <- mapFst show (emitMetal {p = ProfMetal tier} [image])
-  let plan = Require tier src canonical kernel (snd (snd (fst issued))) spec (fst selected) ready image exact code
+  let plan = Require tier src (canonicalOf (snd rights)) kernel (snd (snd (fst issued))) spec (fst selected) ready image exact code
       source = code.metalSource
   unless (isPrefixOf ("// " ++ show p ++ "\n") source) (Left ("wrong profile for " ++ w.name))
   unless (isInfixOf ("kernel void " ++ w.name ++ "(") source) (Left ("missing entry point " ++ w.name))

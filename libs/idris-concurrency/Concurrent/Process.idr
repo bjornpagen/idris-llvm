@@ -60,12 +60,8 @@ public export
 record ParallelJob where
   constructor MkParallelJob
   jobLabel, errLog : String
-  hashPath : Maybe String
   first : Invocation
   rest : List Invocation
-
-public export
-data Fingerprints = NoFingerprints | FromSeed String (List String)
 
 %foreign "idris-llvm:idris_rt_io_grant"
          "scheme,chez:(lambda () ((foreign-procedure \"idris_rt_io_grant\" () integer-64)))"
@@ -132,15 +128,11 @@ runCommand label input args =
   dispatch ("C" ++ field label ++ field input ++ batch field args)
 
 export
-runJobs : ProcessBudget -> Fingerprints -> List ParallelJob -> IO (Either ToolFailure (List String))
-runJobs _ _ [] = pure (Right [])
-runJobs budget hashes jobs = do
-  output <- dispatch req
-  pure (map (lines . trim) output)
+runJobs : ProcessBudget -> List ParallelJob -> IO (Either ToolFailure ())
+runJobs _ [] = pure (Right ())
+runJobs budget jobs =
+  map (map (const ())) (dispatch ("J" ++ show (budgetProcesses budget) ++ ":" ++ field "" ++ batch encodeJob jobs))
   where
-    envStr : Fingerprints -> String
-    envStr NoFingerprints = field ""
-    envStr (FromSeed seed inputs) = field seed ++ batch field inputs
     step : Invocation -> String
     step (Invoke args dest) =
       let (out, err) = case dest of
@@ -149,8 +141,4 @@ runJobs budget hashes jobs = do
             SaveStdout path => (path, "")
       in field out ++ field err ++ batch field args
     encodeJob : ParallelJob -> String
-    encodeJob j = field j.jobLabel ++ field j.errLog ++ field (maybe "" id j.hashPath) ++
-                  batch step (j.first :: j.rest)
-    req : String
-    req = "B" ++ show (budgetProcesses budget) ++ ":" ++ field ""
-          ++ envStr hashes ++ batch encodeJob jobs
+    encodeJob j = field j.jobLabel ++ field j.errLog ++ batch step (j.first :: j.rest)

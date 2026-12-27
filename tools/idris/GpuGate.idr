@@ -113,7 +113,7 @@ run ["--plan", plan, "--expect-plan", digest] = do
   Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => failure "missing IDRIS_LLVM_ROOT"
   Just timeout <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => failure "missing IDRIS_LLVM_TIMEOUT"
   Just work <- getEnv "IDRIS_LLVM_WORK" | Nothing => failure "use ./dev"
-  runtime <- fromMaybe (root ++ "/build/dev/runtime") <$> getEnv "IDRIS_LLVM_RUNTIME_DIR"
+  Just runtime <- getEnv "IDRIS_LLVM_RUNTIME_DIR" | Nothing => failure "missing IDRIS_LLVM_RUNTIME_DIR"
   let tools = root ++ "/.toolchain"
       llvm = tools ++ "/llvm"
       ml = root ++ "/packages/device-hosts/Ml/"

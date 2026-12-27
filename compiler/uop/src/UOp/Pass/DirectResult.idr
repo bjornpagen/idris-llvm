@@ -3,6 +3,7 @@
 ||| Transfer a result to its sole consumer, retaining the producer's ownership obligations.
 module UOp.Pass.DirectResult
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -12,10 +13,13 @@ import UOp.Arena
 import UOp.Op
 import UOp.Pass
 import UOp.Pass.Demand
+import UOp.Pass.ExpandReuse
 import UOp.Pass.FoldPlan
 import UOp.Pass.FrameCredits
 import UOp.Pass.FrameCycles
 import UOp.Pass.InlineGraph
+import UOp.Pass.Layout
+import UOp.Pass.Perceus
 import UOp.Pass.STTables
 import UOp.Pass.StaticPromote
 import UOp.Pass.Tail
@@ -392,18 +396,37 @@ routeResults src calls {law} with (routes calls) proof exact
     let routed = the (DirectReturns src calls d) (CheckedReturns laws (rewrite exact in Refl)) in
     Right (Revised (d ** routed) (law routed))
 
+-- The initial charge covers the owned rows. The residual check certifies
+-- the entire edited spine before tail lowering changes it again.
+public export
+record MemoryPath (0 src : SourceGraph hw imports) (0 table : LayoutTable)
+                  (0 input : UIRModule) (0 counted : UIRModule) (0 credits : Counted table counted) where
+  constructor Accounted
+  0 owned : VerifiedModule PhPostMemory imports
+  0 allocated : Revision src (Just table) PhPostArrays PhPostMemory input owned.mod
+  0 unique : checkUniquenessPromises owned.mod owned.linked = Right ()
+  0 charged : Charged table (linkedSignatures owned.linked) owned.mod.fns
+  0 edited : BodyRevision NoShallow owned.mod.fns
+  0 reused : Revision src (Just table) PhPostMemory PhPostMemory owned.mod (revisedModule owned.mod edited)
+  0 verified : LinkedProof PhPostMemory imports (revisedModule owned.mod edited)
+  0 balanced : (checkSpecializations table owned.mod owned.linked charged edited verified).fst = Right ()
+  0 loops : Revision src (Just table) PhPostMemory PhPostTRMC (revisedModule owned.mod edited) counted
+  0 valid : LinkedProof PhPostTRMC imports counted
+  0 countedExactly : verifySpecializations table counted valid = Right credits
+
 export
-data DirectReceipt : (0 returns : DirectReturns src calls selected) -> (0 loans : FrameLoans table original credits m) -> Type where
+data DirectReceipt : {0 src : SourceGraph hw imports} -> (0 returns : DirectReturns src calls selected) ->
+                     (0 linked : LinkedProof PhPostFrames imports m) -> (0 loans : FrameLoans table original credits m) -> Type where
   Settled : {0 src : SourceGraph hw imports} -> {0 linked : LinkedProof PhPostFrames imports m} ->
     (0 returns : DirectReturns src calls selected) -> (0 loans : FrameLoans table original credits m) ->
-    (0 paid : FrameReceipt linked loans) -> (0 path : Revision src (Just table) PhPostArrays PhPostTRMC (demandProgram selected) original) ->
-    (0 ok : auditReturns returns m loans = Right ()) -> DirectReceipt returns loans
+    (0 path : MemoryPath src table (demandProgram selected) original credits) -> (0 paid : FrameReceipt linked loans) ->
+    (0 ok : auditReturns returns m loans = Right ()) -> DirectReceipt returns linked loans
 
 export
 checkDirectReturns : {0 src : SourceGraph hw imports} -> (returns : DirectReturns src calls selected) ->
   (m : UIRModule) -> {0 linked : LinkedProof PhPostFrames imports m} -> (loans : FrameLoans table original credits m) ->
-  (0 paid : FrameReceipt linked loans) -> (0 path : Revision src (Just table) PhPostArrays PhPostTRMC (demandProgram selected) original) ->
-  Either DirectError (DirectReceipt returns loans)
-checkDirectReturns returns m loans paid path with (auditReturns returns m loans) proof ok
+  (0 path : MemoryPath src table (demandProgram selected) original credits) -> (0 paid : FrameReceipt linked loans) ->
+  Either DirectError (DirectReceipt returns linked loans)
+checkDirectReturns returns m loans path paid with (auditReturns returns m loans) proof ok
   _ | Left err = Left err
-  _ | Right () = Right (Settled returns loans paid path ok)
+  _ | Right () = Right (Settled returns loans path paid ok)

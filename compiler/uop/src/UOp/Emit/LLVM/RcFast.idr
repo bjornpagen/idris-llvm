@@ -6,6 +6,7 @@ module UOp.Emit.LLVM.RcFast
 
 import Data.List
 import Linear.ST
+import UOp.Arena
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Emit.LLVM.Types
@@ -25,17 +26,16 @@ emitIsHeapCell ctx cell si = case si.repr of
       else do ai <- emitCastInst ctx "ptrtoint" cell lI64; emitICmp ctx "uge" ai (ci64 limit)
   _ => pure (boolVal True)
 
-public export emitOnSumHeap : EmitCtx s -> LlvmVal -> Maybe SumLayoutInfo -> String -> ST s () -> ST s ()
-emitOnSumHeap ctx cell (Just si) tag body = case si.repr of
+public export emitOnSumHeap : EmitCtx s -> LlvmVal -> SumLayoutInfo -> String -> ST s () -> ST s ()
+emitOnSumHeap ctx cell si tag body = case si.repr of
   SLPtrNiche _ _ => do c <- emitIsHeapCell ctx cell si; emitIfTrue ctx c tag body
   _ => body
-emitOnSumHeap _ _ Nothing _ body = body
 
-public export emitOnSumHeapValue : EmitCtx s -> LlvmVal -> Maybe SumLayoutInfo -> LlvmVal -> String -> ST s LlvmVal -> ST s LlvmVal
-emitOnSumHeapValue ctx cell (Just si) ev tag fn = case si.repr of
+export
+emitOnSumHeapValue : EmitCtx s -> LlvmVal -> SumLayoutInfo -> LlvmVal -> String -> ST s LlvmVal -> ST s LlvmVal
+emitOnSumHeapValue ctx cell si ev tag fn = case si.repr of
   SLPtrNiche _ _ => do c <- emitIsHeapCell ctx cell si; emitIfValue ctx c ev tag fn
   _ => fn
-emitOnSumHeapValue _ _ Nothing _ _ fn = fn
 
 public export forEachManagedField : EmitCtx s -> LlvmVal -> CtorLayout -> (FieldSlot -> LlvmVal -> ST s ()) -> ST s ()
 forEachManagedField ctx cell cl onF =
@@ -132,8 +132,8 @@ emitOnHeapBig ctx word tag body = do
   emitIfTrue ctx isHeap tag (emitCastInst ctx "inttoptr" word lPtr >>= body)
 
 public export
-emitIsDyingSum : EmitCtx s -> LlvmVal -> Maybe SumLayoutInfo -> ST s LlvmVal
-emitIsDyingSum ctx cell msi = emitOnSumHeapValue ctx cell msi (boolVal False) "sh" $
+emitIsDyingSum : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
+emitIsDyingSum ctx cell si = emitOnSumHeapValue ctx cell si (boolVal False) "sh" $
   ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell "idris_rt_last_cell" lI1 EffDefault)
     (do cnt <- stepCount ctx cell "last" (-1) (Just (pure ()))
         emitICmp ctx "eq" cnt (ci32 1))
@@ -143,9 +143,9 @@ mutual
   emitDupFuel : Nat -> EmitCtx s -> LlvmVal -> Ty -> ST s ()
   emitDupFuel fuel ctx val (TProd els) = dupProdFuel fuel ctx val 0 els
   emitDupFuel _ ctx val TBig = emitOnHeapBig ctx val "incb" (emitRetain ctx)
-  emitDupFuel Z _ _ (TSum _) = pure ()
-  emitDupFuel (S fuel) ctx val (TSum sid) =
-    whenJustST (findSum sid ctx.mod.layouts) (\si =>
+  emitDupFuel Z ctx _ (TSum sid) = recordError ctx.mod (ErrOpenType (TSum sid))
+  emitDupFuel (S fuel) ctx val (TSum sid) = do
+      Just si <- pure (findSum sid ctx.mod.layouts) | Nothing => recordError ctx.mod (ErrOpenType (TSum sid))
       whenST si.needsRC $ case si.repr of
         SLNullPtrOption _ _ _ pty => do
           nn <- emitICmp ctx "ne" val (nullOptionVal pty)
@@ -161,7 +161,7 @@ mutual
             tag8 <- emitExtractValue ctx val 0 lI8
             is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
             emitIfElse ctx is0 "dup.eith" (emitDupFuel fuel ctx fv t0) (emitDupFuel fuel ctx fv t1)
-        _ => emitOnSumHeap ctx val (Just si) "dup" (emitRetain ctx val))
+        _ => emitOnSumHeap ctx val si "dup" (emitRetain ctx val)
   emitDupFuel _ ctx val ty = whenST (isManagedTy ty) $ do
     nn <- emitICmp ctx "ne" val nullPtr
     emitIfTrue ctx nn "incm" (emitRetain ctx val)
@@ -183,29 +183,6 @@ emitIsUnique : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitIsUnique ctx val (TSum sid) =
   case findSum sid ctx.mod.layouts of
     Just si => ifST (si.maxCellBytes == 0) (pure (boolVal False))
-                 (emitOnSumHeapValue ctx val (Just si) (boolVal False) "uniq" (emitIsUniqueFast ctx val))
-    Nothing => pure (boolVal False)
+                 (emitOnSumHeapValue ctx val si (boolVal False) "uniq" (emitIsUniqueFast ctx val))
+    Nothing => failEmitVal ctx (ErrOpenType (TSum sid))
 emitIsUnique ctx val _ = emitIsUniqueFast ctx val
-
-||| Lower `Op::Reset` using a supplied sum child-release helper emitter.
-public export
-emitResetWith : (ModCtx s -> SumLayoutInfo -> ST s String) -> EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
-emitResetWith ensureRelChildren ctx cell ty = do
-  let msi = case ty of
-              TSum sid => findSum sid ctx.mod.layouts
-              _        => Nothing
-  case msi of
-    Just si => ifST (si.maxCellBytes == 0) (pure nullPtr) (goReset msi)
-    Nothing => goReset Nothing
-  where
-    goReset : Maybe SumLayoutInfo -> ST s LlvmVal
-    goReset msi = emitOnSumHeapValue ctx cell msi nullPtr "reset.heap" $ do
-      uniq <- emitIsUniqueFast ctx cell
-      emitIfElseValue ctx uniq "reset"
-        (do whenJustST msi (\si =>
-              whenST si.releasesFields $ do
-                fn <- ensureRelChildren ctx.mod si
-                _ <- emitCall ctx CCC lVoid fn [cell]
-                pure ())
-            pure cell)
-        (do emitUnshareFast ctx cell; pure nullPtr)

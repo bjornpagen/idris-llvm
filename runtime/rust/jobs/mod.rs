@@ -4,7 +4,6 @@
 //! Counts are decimal followed by ':'. Strings count Unicode scalars,
 //! matching Idris String.length regardless of encoded byte width.
 
-mod hash;
 #[path = "../shard/report.rs"]
 mod report;
 
@@ -18,7 +17,6 @@ use crate::{
 };
 use alloc::{format, string::String, vec, vec::Vec};
 use core::{ptr, slice, str};
-use hash::Hash;
 use report::Admission;
 
 struct Step<'a> {
@@ -30,7 +28,6 @@ struct Step<'a> {
 struct Job<'a> {
     label: &'a str,
     log: &'a str,
-    fingerprint: Option<(Hash, &'a str)>,
     steps: Vec<Step<'a>>,
 }
 
@@ -92,37 +89,15 @@ impl<'a> Fields<'a> {
         })
     }
 
-    // Only a cache-enabled request has ordered environment inputs.
-    fn seed(&mut self) -> Result<Option<Hash>, String> {
-        let text = self.text()?;
-        if text.is_empty() {
-            return Ok(None);
-        }
-        let mut seed = Hash::parse(text)?;
-        for _ in 0..self.count()? {
-            let path = self.text()?;
-            seed = seed
-                .file(path)
-                .map_err(|e| format!("cannot hash {path}: {e}"))?;
-        }
-        Ok(Some(seed))
-    }
-
-    fn job(&mut self, seed: Option<Hash>) -> Result<Job<'a>, &'static str> {
+    fn job(&mut self) -> Result<Job<'a>, &'static str> {
         let label = self.text()?;
         let log = self.text()?;
         if log.is_empty() {
             return Err("missing job log");
         }
-        // The built object has no per-CGU frame sidecar.
-        let fingerprint = match self.text()? {
-            "" => None,
-            path => Some((seed.ok_or("hash path without cache seed")?, path)),
-        };
         Ok(Job {
             label,
             log,
-            fingerprint,
             steps: self.list(Self::step)?,
         })
     }
@@ -232,30 +207,20 @@ impl<'a> Chain<'a> {
         )
         .map(Some)
     }
-    fn finish(self, status: Result<(), Failure>) -> Result<Option<Hash>, String> {
-        status
-            .and_then(|()| {
-                self.job
-                    .fingerprint
-                    .map(|(seed, path)| seed.file(path).map_err(|e| file_error(path, e)))
-                    .transpose()
-            })
-            .map_err(|(code, cause)| {
-                let mut message = format!("{} failed (exit {code}): ", self.job.label);
-                for path in self.logs {
-                    let text =
-                        File::contents(path).unwrap_or_else(|e| format!("{path}: OS error {e}"));
-                    message.push_str(&text);
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        message.push('\n');
-                    }
-                }
-                message.push_str(&cause);
-                if !message.ends_with('\n') {
-                    message.push('\n');
-                }
-                message
-            })
+    fn failure(self, (code, cause): Failure) -> String {
+        let mut message = format!("{} failed (exit {code}): ", self.job.label);
+        for path in self.logs {
+            let text = File::contents(path).unwrap_or_else(|e| format!("{path}: OS error {e}"));
+            message.push_str(&text);
+            if !text.is_empty() && !text.ends_with('\n') {
+                message.push('\n');
+            }
+        }
+        message.push_str(&cause);
+        if !message.ends_with('\n') {
+            message.push('\n');
+        }
+        message
     }
 }
 
@@ -267,12 +232,7 @@ fn wait_error(e: i32) -> String {
     }
 }
 
-fn supervise(
-    jobs: &[Job<'_>],
-    width: usize,
-    seed: Option<Hash>,
-    timeout: Option<u64>,
-) -> Result<String, String> {
+fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>) -> Result<(), String> {
     let mut queue =
         Queue::new(timeout).map_err(|e| format!("compiler completion queue: OS error {e}"))?;
     let mut active = Vec::new();
@@ -288,8 +248,8 @@ fn supervise(
             let i = chain.index;
             match chain.advance(&queue) {
                 Ok(Some(child)) => active.push((child, chain)),
-                Ok(None) => outcomes[i] = Some(chain.finish(Ok(()))),
-                Err(error) => outcomes[i] = Some(chain.finish(Err(error))),
+                Ok(None) => outcomes[i] = Some(Ok(())),
+                Err(error) => outcomes[i] = Some(Err(chain.failure(error))),
             }
         }
         if active.is_empty() {
@@ -300,21 +260,19 @@ fn supervise(
             resumed = Some(chain)
         } else {
             let i = chain.index;
-            outcomes[i] = Some(chain.finish(Err((code, String::new()))));
+            outcomes[i] = Some(Err(chain.failure((code, String::new()))));
         }
     }
     let mut failures = String::new();
-    let mut hashes = Vec::new();
     for outcome in outcomes {
-        match outcome.ok_or("incomplete job dispatch")? {
-            Ok(hash) => hashes.extend(hash),
-            Err(detail) => failures.push_str(&detail),
+        if let Err(detail) = outcome.ok_or("incomplete job dispatch")? {
+            failures.push_str(&detail);
         }
     }
     if !failures.is_empty() {
         return Err(failures);
     }
-    Ok(seed.map_or_else(String::new, |s| s.report(&hashes)))
+    Ok(())
 }
 
 unsafe extern "C" {
@@ -328,7 +286,7 @@ fn run(request: &str) -> Result<String, String> {
     if let Some(rest) = request.strip_prefix('C') {
         return command(Fields(rest));
     }
-    let mut fields = Fields(request.strip_prefix('B').ok_or("unknown process request")?);
+    let mut fields = Fields(request.strip_prefix('J').ok_or("unknown process request")?);
     let workers = u32::try_from(fields.count()?).map_err(|_| "invalid worker count")?;
     if workers == 0 {
         return Err("empty CPU grant".into());
@@ -337,8 +295,7 @@ fn run(request: &str) -> Result<String, String> {
         "" => None,
         ms => Some(ms.parse().map_err(|_| "invalid timeout")?),
     };
-    let seed = fields.seed()?;
-    let jobs = fields.list(|f| f.job(seed))?;
+    let jobs = fields.list(Fields::job)?;
     if !fields.0.is_empty() {
         return Err("trailing bytes after job list".into());
     }
@@ -349,7 +306,8 @@ fn run(request: &str) -> Result<String, String> {
             grant.reason(), grant.requested, grant.available, grant.physical, grant.bound, grant.error
         ));
     }
-    supervise(&jobs, grant.admitted as usize, seed, timeout)
+    supervise(&jobs, grant.admitted as usize, timeout)?;
+    Ok(String::new())
 }
 
 // A native compiler may already own a bound primary shard. Observe and lend

@@ -498,17 +498,17 @@ record DebugCtx (0 s : Type) where
 export
 data PlanIndex : (0 work : Distribution opts image) -> Type where
   Indexed : FnFacts (Maybe FnEmitSig) -> List (Nat, Either () (List Nat)) ->
-            List (Nat, Nat) -> Bool -> PlanIndex work
+            List (Nat, ReleaseKind) -> Bool -> PlanIndex work
 
 record Buffers (0 s : Type) where
   constructor MkBuffers
   unsizedCells        : SumTable s (UnsizedCells s)
-  externSeenRef       : STRef s (StrMap ())
+  externSeenRef       : STRef s (StrMap (Bool, ExternDecl))
   externDecls, globals, helperFns : STVec s String
   strPoolRef, textPoolRef : STRef s (StrMap String)
   atomPool            : SumTable s (STNatMap s String)
   sumReleaseKnown, sumReleaseChildDone : STBitSet s
-  sumSccGroup         : SumTable s Nat
+  releaseKinds        : SumTable s ReleaseKind
   cafGlobals          : STRef s (StrMap (), List (LlvmVal, Nat))
   mdPoolRef           : STRef s (StrMap Nat)
   mdList              : STVec s String
@@ -563,8 +563,8 @@ namespace ModCtx
   (.sumReleaseKnown) m = (buffers m).sumReleaseKnown
   export (.sumReleaseChildDone) : ModCtx s -> STBitSet s
   (.sumReleaseChildDone) m = (buffers m).sumReleaseChildDone
-  export (.sumSccGroup) : ModCtx s -> SumTable s Nat
-  (.sumSccGroup) m = (buffers m).sumSccGroup
+  export releaseKindAt : ModCtx s -> Nat -> ST s (Maybe ReleaseKind)
+  releaseKindAt m = lookupSumEntry (buffers m).releaseKinds
   export (.cafGlobals) : ModCtx s -> STRef s (StrMap (), List (LlvmVal, Nat))
   (.cafGlobals) m = (buffers m).cafGlobals
   export (.debugCtx) : ModCtx s -> Maybe (DebugCtx s)
@@ -918,14 +918,6 @@ unsizedCtors uir lays = do
       readSTRef changed)
   pure unsized
 
--- Resolve the entire plan before the first shard can import a release.
--- A recursive group owns one entry per sum, with initial depth zero.
-indexSteps : SumTable s Nat -> List ReleaseGroup -> ST s ()
-indexSteps steps groups = forEachST groups (\g =>
-  case g.releaseKind of
-    RelStepped c => forEachST g.members (\si => putSumEntry steps si.sumId c)
-    _ => pure ())
-
 export
 buildPlanIndex : (0 opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
                  (work : Distribution opts image) -> PlanIndex work
@@ -935,16 +927,13 @@ buildPlanIndex opts image work = runST (\s => do
       units = codeUnits (partitionPlan work)
   sigs <- buildFnSigsST {s} graph lays
   cells <- unsizedCtors graph lays
-  groups <- newSumTable lays
-  forEachST units (indexSteps groups . releases)
-  (us, steps) <- foldListST (\(us, st), si => do
-    us' <- case !(lookupSumEntry cells si.sumId) of
-             Nothing => pure us
-             Just RawSum => pure ((si.sumId, Left ()) :: us)
-             Just (ReusedCtors cm) => map (\cs => (si.sumId, Right (map fst cs)) :: us) (toListNatMap cm)
-    st' <- map (maybe st (\c => (si.sumId, c) :: st)) (lookupSumEntry groups si.sumId)
-    pure (us', st')) ([], []) lays.sums
-  pure (Indexed sigs us steps (any (any needsSharedPop . releases) units)))
+  us <- foldListST (\us, si => do
+    case !(lookupSumEntry cells si.sumId) of
+      Nothing => pure us
+      Just RawSum => pure ((si.sumId, Left ()) :: us)
+      Just (ReusedCtors cm) => map (\cs => (si.sumId, Right (map fst cs)) :: us) (toListNatMap cm)) [] lays.sums
+  let groups = concatMap (.releases) units
+  pure (Indexed sigs us [(si.sumId, g.releaseKind) | g <- groups, si <- g.members] (any needsSharedPop groups)))
 
 splitDebugPath : String -> (String, String)
 splitDebugPath path =
@@ -965,10 +954,12 @@ ctxFromPlanIndex kind opts image work ix@(Indexed _ us st _) shard assigned = do
   forEachST us (\(sid, e) => case e of
     Left () => putSumEntry unsized sid RawSum
     Right cs => fromListNatMap (length cs) (map (, ()) cs) >>= putSumEntry unsized sid . ReusedCtors)
-  steps <- newSumTable lays
-  forEachST st (\(sid, c) => putSumEntry steps sid c)
+  releases <- newSumTable lays
+  errRef <- newSTRef (the (Maybe AdmitError) Nothing)
+  forEachST st (\(sid, release) => do
+    whenJustST !(insertOwner releases sid release) (\err => modifySTRef errRef (<|> Just (ErrAdmitVerify err))))
   scratch <- newFnScratch
-  externSeenRef <- newSTRef (the (StrMap ()) smEmpty)
+  externSeenRef <- newSTRef (the (StrMap (Bool, ExternDecl)) smEmpty)
   externDecls <- newSTVec 32
   globals <- newSTVec 32
   helperFns <- newSTVec 16
@@ -997,10 +988,9 @@ ctxFromPlanIndex kind opts image work ix@(Indexed _ us st _) shard assigned = do
   attrGroupMapRef <- newSTRef (the (StrMap Nat) smEmpty)
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
-  errRef <- newSTRef (the (Maybe AdmitError) Nothing)
   pure (MkModCtx kind opts image ix shard assigned VisInternal
     (MkBuffers unsized externSeenRef externDecls globals helperFns
-      strPoolRef textPoolRef atomPool sumReleaseKnown sumReleaseChildDone steps
+      strPoolRef textPoolRef atomPool sumReleaseKnown sumReleaseChildDone releases
       cafGlobals mdPoolRef mdList mDbg attrGroupMapRef attrGroupList uniqueCounterRef errRef scratch))
 
 ||| Bind an SSA value in `fc.scratch.vals`, logging to `valTrail` only inside inline scopes.
@@ -1093,11 +1083,16 @@ declareExternWith : Bool -> ModCtx s -> ExternDecl -> ST s String
 declareExternWith hidden mod decl = do
   seen <- readSTRef (buffers mod).externSeenRef
   case smLookup decl.name seen of
-    Just _  => pure decl.name
+    Just (visibility, prior) => do
+      unlessST (visibility == hidden && prior.cc == decl.cc && prior.dsoLocal == decl.dsoLocal &&
+                prior.retTy == decl.retTy && prior.params == decl.params &&
+                prior.retAttrs == decl.retAttrs && prior.fnAttrs == decl.fnAttrs)
+        (modifySTRef (buffers mod).errRef (<|> Just (ErrDuplicateLabel decl.name)))
+      pure decl.name
     Nothing => do
       mGrp <- internAttrGroup mod decl.fnAttrs
       ignore (pushSTVec (buffers mod).externDecls (formatExternDecl mod.opts.target.hw hidden mGrp decl))
-      modifySTRef (buffers mod).externSeenRef (smInsert decl.name ())
+      modifySTRef (buffers mod).externSeenRef (smInsert decl.name (hidden, decl))
       pure decl.name
 
 public export

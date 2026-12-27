@@ -5,6 +5,7 @@ module UOp.Emit.LLVM.Release
 import Data.DPair
 import Data.Nat
 import Linear.ST
+import UOp.Arena
 import UOp.Pass.Layout
 import UOp.Types
 
@@ -35,6 +36,17 @@ putSumEntry : SumTable s a -> Nat -> a -> ST s ()
 putSumEntry (Slots layouts rows) sid val = case sumPosition sid layouts of
   Nothing => pure ()
   Just (Element slot room) => writeSTArray rows slot {ok = room} (Just val)
+
+-- A definition has one owner. Unlike a memo table, inserting it twice
+-- would silently change which helper supplies the ABI to other shards.
+export
+insertOwner : SumTable s a -> Nat -> a -> ST s (Maybe VerifyError)
+insertOwner (Slots layouts rows) sid val = case sumPosition sid layouts of
+  Nothing => pure (Just (ErrOpenType (TSum sid)))
+  Just (Element slot room) => do
+    Nothing <- readSTArray rows slot {ok = room} | Just _ => pure (Just (ErrDuplicateSum sid))
+    writeSTArray rows slot {ok = room} (Just val)
+    pure Nothing
 
 public export sumReleaseName, sumReleaseChildName : Nat -> String
 sumReleaseName      sid = "__idris_release_sum_" ++ show sid

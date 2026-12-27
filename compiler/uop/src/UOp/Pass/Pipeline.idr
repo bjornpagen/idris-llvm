@@ -163,8 +163,7 @@ record Physical (0 src : SourceGraph hw imports) (0 layouts : LayoutTable)
   0 credits : Counted layouts counted
   0 loans : FrameLoans layouts counted credits post.mod
   0 framed : Revision src (Just layouts) PhPostTRMC PhPostFrames counted post.mod
-  0 paid : FrameReceipt post.linked loans
-  0 settled : DirectReceipt returns loans
+  0 settled : DirectReceipt returns post.linked loans
   0 convention : roles = frameRoles loans
 
 export
@@ -182,6 +181,10 @@ record PipelineResult (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : Sour
 public export
 Next : Type -> Type
 Next a = () -> Either PipelineError a
+
+recorded : (e -> PipelineError) -> (r : Either e a) -> Either PipelineError (Subset a (\x => r = Right x))
+recorded err (Left e) = Left (err e)
+recorded _ (Right x) = Right (Element x Refl)
 
 export
 finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : SourceGraph hw imports) ->
@@ -207,14 +210,13 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
         Revised (owned, ms, borrowNotes) mem = allocateRowsWithNotes src cfg protect layouts
           (Begin MemoryAt (cfg, protect, layouts) selected) ok
     checked <- mapLeft (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
-    _ <- mapLeft (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc src.origin 0 0)))
-                 (checkUniquenessPromises owned checked)
+    Element () unique <- recorded (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc src.origin 0 0)))
+                                  (checkUniquenessPromises owned checked)
     charged <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts owned checked)
     let atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
     Revised edited reuse <- mapLeft atReuse (runDropSpecAndExpandReuse src layouts owned charged)
     verified <- mapLeft atReuse (checkRevision PhPostMemory imports owned checked edited)
-    let Element answer _ = checkSpecializations layouts owned checked charged edited verified
-    _ <- mapLeft (uncurry ErrSpecialized) answer
+    Element () balanced <- recorded (uncurry ErrSpecialized) (checkSpecializations layouts owned checked charged edited verified).fst
     let program = MkVerifiedModule (revisedModule owned edited) verified
         totals = stats cells.promotedCount ms
         log = notes ++ snd tables ++ borrowNotes
@@ -222,13 +224,15 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
       let tails = runTailPassWithNotes src cfg layouts (Begin TailAt (cfg, layouts) program)
           Revised (counted, ts, tNotes) loops = lowerCountedLoops src layouts tails
       valid <- mapLeft (ErrVerifyStage "tail+counted(PostTRMC)") (checkLinked PhPostTRMC imports counted)
-      credits <- mapLeft (uncurry ErrSpecialized) (verifySpecializations layouts counted valid)
+      Element credits countedExactly <- recorded (uncurry ErrSpecialized) (verifySpecializations layouts counted valid)
+      let 0 memory : MemoryPath src layouts (demandProgram selected) counted credits =
+            Accounted (MkVerifiedModule owned checked) mem unique charged edited reuse verified balanced loops valid countedExactly
       Revised (frames ** (fs, loans)) split <- mapLeft ErrFrames (runFrameCyclePlanningWithStats src counted layouts credits)
       final <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
       paid <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits layouts credits frames final loans)
-      settled <- mapLeft ErrDirectResult (checkDirectReturns returns frames loans paid (compose mem (compose reuse loops)))
+      settled <- mapLeft ErrDirectResult (checkDirectReturns returns frames loans memory paid)
       let 0 placed : Physical src layouts (MkVerifiedModule frames final) (frameRoles loans) =
-            Placed closed cfg prior Refl cells promoted selected routed returns counted credits loans split paid settled Refl
+            Placed closed cfg prior Refl cells promoted selected routed returns counted credits loans split settled Refl
       Right (Sealed layouts (MkVerifiedModule frames final) (frameRoles loans) placed (totals ts fs) (log ++ tNotes))
 
 export

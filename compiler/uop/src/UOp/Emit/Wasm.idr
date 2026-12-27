@@ -15,6 +15,7 @@ import UOp.Contract
 import UOp.Emit.Error
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.Types
+import UOp.Emit.Stack
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
@@ -97,11 +98,9 @@ roots e = e.arguments ++ case e.reply of
   Direct f => [f]
   Fallible l r => [l.payload, r.payload]
 
-signature : ModCtx s -> WireOp -> Either CompileError Exported
-signature ctx op = do
-  let root = if op.id == 0 then Just ctx.uir.entry
-             else (.fnId) <$> find ((== libraryRoot op.id) . (.fnName)) ctx.uir.fns
-  Just sig <- pure (root >>= factAt ctx.fnSigs)
+signature : ModCtx s -> (WireOp,FnId) -> Either CompileError Exported
+signature ctx (op,root) = do
+  Just sig <- pure (factAt ctx.fnSigs root)
     | Nothing => refuse (libraryRoot op.id) RefMissingLibraryRoot
   let name = sig.graph.fnName
       params = sig.graph.params
@@ -321,7 +320,7 @@ invoke ctx define op =
   let (reads, operands) = unzip (zipWith argument [0 .. length op.arguments] op.arguments)
       cc = showCC ctx.opts.target.hw op.entry.cc
   in fastUnlines $
-    [define ("internal i32 @__idris_invoke_" ++ show op.index ++ "()") ""] ++ concat reads ++
+    [define ("internal i32 @" ++ invokeName op.index ++ "()") ""] ++ concat reads ++
     [ "%state = call i32 @idris_wasm_ready()"
     , "%valid = icmp eq i32 %state, 0"
     , "br i1 %valid, label %invoke, label %invalid"
@@ -351,16 +350,17 @@ boundary ctx define ops ds =
     , "%op = call i32 @idris_wasm_operation(i32 %handle)"
     , "switch i32 %op, label %stale ["
     ] ++ map (\i => "i32 " ++ i ++ ", label %call" ++ i) ids ++
-    ["]", "stale:", "ret i32 2"] ++ concatMap branch ids ++ ["}"]
+    ["]", "stale:", "ret i32 2"] ++ concatMap branch ops ++ ["}"]
   where
-    branch : String -> List String
-    branch i = ["call" ++ i ++ ":", "%r" ++ i ++ " = call i32 @__idris_invoke_" ++ i ++ "()", "ret i32 %r" ++ i]
+    branch : Exported -> List String
+    branch op = let i = show op.index in
+      ["call" ++ i ++ ":", "%r" ++ i ++ " = call i32 @" ++ invokeName op.index ++ "()", "ret i32 %r" ++ i]
 
 export
 prepareLibrary : ModCtx s -> ST s (Either CompileError (ST s ()))
 prepareLibrary ctx = do
   let LibraryImage contract = ctx.product | ProgramImage => pure (Left WrongImage)
-  Right (ops, defs) <- pure (decodeRelease contract) | Left err => pure (Left (WasmContract err))
+  Right (ops, defs) <- pure (libraryEntries ctx.uir contract) | Left err => pure (Left err)
   Right () <- pure (traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns)
     | Left err => pure (Left err)
   Right entries <- pure (traverse (signature ctx) ops) | Left e => pure (Left e)

@@ -597,11 +597,6 @@ supplied cb fc lenv evaluate tyTm value extra b0 =
 asResult : FC -> Ty -> (UOpId, Ty, FnBuilder) -> LowerM (UOpId, FnBuilder)
 asResult fc target (v, ty, done) = coerceUnionVal fc v ty target done
 
-public export total
-liftCallOut : (m : CallDest) -> (UOpId, FnBuilder) -> CallOut m
-liftCallOut DestExpr r      = r
-liftCallOut DestTail (u, b) = (YieldValue u, b)
-
 -- Only the primitive can end a refutation. Its strict operand has
 -- already been evaluated at its own type. No unit result is required.
 castResult : (m : CallDest) -> FC -> Ty -> (UOpId, Ty, FnBuilder) -> LowerM (CallOut m)
@@ -1109,7 +1104,8 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
 
     dispatchRegular : (dm : CallDest) -> Bool -> FC -> Ty -> Core (Either FrontErr (CallOut dm))
     dispatchRegular dm tryInlineIO fc targetTy = do
-      Just binding <- resolveBinding (!(get LSt)).world fullN
+      site <- get LSt
+      Just binding <- resolveBinding site.world fullN
         | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN) "ensure symbol is defined and imported")
       let Right (gdef ** decl) = binding
         | Left (_ ** op) => lowerPrimAppMode dm cb fc fullN op args lenv targetTy b0
@@ -1123,8 +1119,7 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
                 Right Nothing <- tryCarrierIdentityCall gdef decl actuals
                   | Left rej => failE (refuseSequenceRep fc rej)
                   | Right (Just law) => case extra of
-                      [] => lowerCrossing dm actuals law (!(get LSt)).activeFn.owner rawFc lenv targetTy b0
-                              (\x, start => lowerAtDest dm cb fc lenv x targetTy start)
+                      [] => lowerCrossing dm actuals law site.activeFn.owner refFc lenv targetTy b0
                       _ => failE (refuseSequenceRep fc (RejPartialFamily fullN (length args)))
                 Nothing <- passage fullN gdef
                   | Just path => lowerPassage dm cb fc fullN path actuals extra lenv targetTy b0

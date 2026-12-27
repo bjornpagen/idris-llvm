@@ -3,13 +3,12 @@
 module UOp.Emit.Stack
 
 import Data.List
-import Data.List1
 import Data.Maybe
 import Data.Nat
-import Data.String
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
+import UOp.Contract
 import UOp.Emit.Error
 import UOp.Emit.Delivery
 import UOp.Emit.LLVM.Shard
@@ -186,30 +185,31 @@ record Component where
   depthBound : Nat
 
 export
-data StackPlan = Components TargetProfile (Bound Functions) (StrMap ()) (List Component)
+data StackPlan = Components TargetProfile (Bound Functions) RustRegistry (List String) (StrMap ()) (List Component)
 
--- Only our emitter asks LLVM for frame sizes, so every row is a function
--- of the plan, an export adapter or a function of an imported package.
--- LLVM names a copy after its original (`f.llvm.1.specialized.2`) and may
--- delete the original. The largest copy stands for it: a copy can lose
--- calls or absorb a callee, but it gains no callee the plan lacks. Any
--- other row would be a frame that the bound leaves out.
+-- A clone needs a backend ownership record. Its spelling proves nothing.
+ownership : List RustPackage -> StackPlan -> StrMap Nat -> Either CompileError ()
+ownership imports (Components _ _ registry keys names _) rows = do
+  unless (map (.digest) imports == keys) (Left BadRustReceipt)
+  for_ (smEntries rows) $ \(name,_) =>
+    unless (isJust (smLookup name names) || isJust (resolveImport registry name) ||
+            any (\p => isJust (lookup name p.helpers)) imports)
+           (Left (UnownedFrame name))
+
 export
-claimFrames : List RustPackage -> StackPlan -> StrMap Nat -> StrMap Nat -> Either CompileError (StrMap Nat)
-claimFrames imports (Components _ _ names _) measured rows =
-  foldlM (\acc, (name, size) => claim name size acc (reverse (forget (split (== '.') name)))) measured (smEntries rows)
-  where
-    known : String -> Bool
-    known name = isJust (smLookup name names) || isPrefixOf "__idris_invoke_" name
-      || any (\p => isJust (lookup name p.helpers) || any ((== name) . (.symbol)) p.leaves) imports
+data Measured : StackPlan -> Type where
+  Claimed : {0 imports : List RustPackage} -> (rows : StrMap Nat) ->
+            (0 exact : ownership imports plan rows = Right ()) -> Measured plan
 
-    claim : String -> Nat -> StrMap Nat -> List String -> Either CompileError (StrMap Nat)
-    claim name size acc parts =
-      let original = joinBy "." (reverse parts)
-      in if known original then Right (insertMaxStr original size acc) else case parts of
-           _ :: kind :: older => if kind == "llvm" || kind == "specialized" then claim name size acc older
-                                 else Left (UnownedFrame name)
-           _ => Left (UnownedFrame name)
+export
+claimFrames : List RustPackage -> (plan : StackPlan) -> StrMap Nat -> Either CompileError (Measured plan)
+claimFrames imports plan rows with (ownership imports plan rows) proof exact
+  _ | Left err = Left err
+  _ | Right () = Right (Claimed {imports} rows exact)
+
+export
+frameSizes : Measured plan -> StrMap Nat
+frameSizes (Claimed rows _) = rows
 
 -- Verify that every intra-component RetainFrame edge strictly decrements a
 -- trailing unsigned 32-bit countdown parameter checked for zero at entry, and
@@ -287,13 +287,13 @@ lost = BrokenGraph . ErrAdmitVerify
 
 -- Only entry-reachable components can contribute to the bound. All
 -- successors precede their callers in Tarjan order.
-sealStackST : TargetProfile -> (hosts : List String) -> (roots, end : Bound Functions) -> STMap FnId s FnGraph ->
+sealStackST : LlvmEmitOptions -> List String -> (roots, end : Bound Functions) -> STMap FnId s FnGraph ->
               STSet FnId s -> Vertices s -> ST s (Either CompileError StackPlan)
-sealStackST tp hosts roots end fns tailCC rows = do
+sealStackST opts providers roots end fns tailCC rows = do
   adj <- newSTIdTable end (the (List FnId) [])
   callersOf <- newSTIdTable end (the (List FnId) [])
   -- An unreachable function can still be emitted, so it keeps its name.
-  names <- newSTRef (foldr (\name => smInsert name ()) smEmpty hosts)
+  names <- newSTRef (if hwBackend opts.target.hw == BackendCpu then smInsert "main" () smEmpty else smEmpty)
   forIdsST end (\i => do
     Just members <- lookupST rows i | Nothing => pure ()
     modifySTRef names (\seen => foldr (\row => smInsert row.symbol ()) seen members)
@@ -334,7 +334,7 @@ sealStackST tp hosts roots end fns tailCC rows = do
       forEachST part (clearBitST inside)
       modifySTRef groups (TogetherAt part members bound ::))
   Nothing <- readSTRef err | Just e => pure (Left e)
-  Right <$> (Components tp end <$> readSTRef names <*> readSTRef groups)
+  Right <$> (Components opts.target end opts.rustImports providers <$> readSTRef names <*> readSTRef groups)
 
 record Disposal where
   constructor Release
@@ -432,6 +432,23 @@ callsST g fns tailCC f = do
       InstStore => whenJustST (head' (reverse nd.src)) release
       _ => pure ())
 
+-- The stack graph and the Wasm boundary use the same decoded operation ids
+-- and resolved roots. A prefix is never an entry in the export table.
+export
+invokeName : Nat -> String
+invokeName i = "__idris_invoke_" ++ show i
+
+export
+libraryEntries : UIRModule -> List Bits8 -> Either CompileError (List (WireOp,FnId), List WireDef)
+libraryEntries m contract = do
+  (ops, defs) <- mapFst WasmContract (decodeRelease contract)
+  roots <- for ops $ \op => do
+    let fn = libraryRoot op.id
+    Just root <- pure (if op.id == 0 then Just m.entry else (.fnId) <$> find ((== fn) . (.fnName)) m.fns)
+      | Nothing => Left (WasmRefused fn RefMissingLibraryRoot)
+    pure (op,root)
+  pure (roots,defs)
+
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             ShardPlan (emissionModule image.result) (emissionLayouts image.result) ->
             Either CompileError StackPlan
@@ -440,14 +457,7 @@ planStack src opts image plan = runST (\s => do
       checked = opts.checkedRuntime
       m = emissionModule image.result
       lays = emissionLayouts image.result
-      isWasm = hwBackend tp.hw == BackendWasm64
   Right () <- pure (distinctLabels m.fns) | Left err => pure (Left (BrokenGraph err))
-  let legal = case (src.product, codeUnits plan) of
-        (ProgramImage, _ :: _) => True
-        (LibraryImage _, [_]) => True
-        _ => False
-  True <- pure legal | False => pure (Left WrongUnits)
-  False <- pure (isWasm && checked) | True => pure (Left CheckedWasm)
   fns <- indexFnsST {s} m
   tailCC <- tailConventionsST m
   next <- newSTRef m.nextFn
@@ -457,12 +467,21 @@ planStack src opts image plan = runST (\s => do
     let incoming = incomingArea (Just lays) tp (if tail then CCTail else CCC) f.retTy f.params
     insertST rows f.fnId [Calls f.fnName incoming []])
   let groups = concatMap (.releases) (codeUnits plan)
-  entry <- ifST isWasm (pure Nothing) (lookupST fns m.entry)
-  root <- case entry of
-    Nothing => pure Nothing
-    Just f => do
+  Right root <- (case (src.product, codeUnits plan) of
+    (ProgramImage, _ :: _) => do
+      Just f <- lookupST fns m.entry | Nothing => pure (Left (lost (ErrMissingFunction m.entry)))
       body <- addRow rows next [Calls bodyName 0 [(f.fnId, RetainFrame)]]
-      pure (Just (body, f.retTy))
+      pure (Right (Just (body, f.retTy)))
+    (LibraryImage contract, [_]) => do
+      False <- pure checked | True => pure (Left CheckedWasm)
+      Right (ops,_) <- pure (libraryEntries m contract) | Left e => pure (Left e)
+      edges <- mapReverseST (\(op,fn) => do
+        adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
+        pure (adapter, RetainFrame)) ops
+      _ <- addRow rows next [Calls "run" 0 edges]
+      pure (Right Nothing)
+    _ => pure (Left WrongUnits))
+    | Left e => pure (Left e)
   finalizer <- ifST checked
     (Just <$> addRow rows next [Calls "__idris_release_cells" 0 []]) (pure Nothing)
   roots <- readSTRef next
@@ -472,8 +491,7 @@ planStack src opts image plan = runST (\s => do
   forEachST m.fns (callsST g fns tailCC)
   Nothing <- readSTRef g.failed | Just e => pure (Left e)
   end <- readSTRef next
-  -- `main` runs on the process stack, before the bounded one exists.
-  sealStackST tp (if isWasm then ["run"] else maybe [] (const ["main"]) root) roots end fns tailCC rows)
+  sealStackST opts src.intent.providers roots end fns tailCC rows)
 
 -- Every destination consumes a checked stack computed on this very split.
 export
@@ -572,45 +590,33 @@ fusedDropBound t caller parent slot child best =
       rewrite plusCommutative (parent + slot) child in lteAddRight child
 
 export
-computeMaxStackBytes : StackPlan -> StrMap Nat -> StackReport
-computeMaxStackBytes (Components tp n _ parts) frames = runST (\s => do
-  let maxFrame = foldl (\mx, (_, sz) => maxOf mx sz) 0 (smEntries frames)
-  depths <- newSTIdTable {s} n (the Nat 0)
+computeMaxStackBytes : (plan : StackPlan) -> Measured plan -> Either CompileError StackReport
+computeMaxStackBytes (Components tp n _ _ _ parts) measured = runST (\s => do
+  let frames = frameSizes measured
+      maxFrame = foldl (\mx, (_, sz) => maxOf mx sz) 0 (smEntries frames)
+      slot = returnSlot tp
+  depths <- newSTTable {s} n
+  inside <- newSTBitSet n
+  err <- newSTRef (the (Maybe CompileError) Nothing)
   peak <- newSTRef maxFrame
   forEachST parts (\group => do
-    ifST (group.depthBound == 0)
-      (do best <- newSTRef (the Nat 0)
-          forEachST group.frames (\row => do
-            let size = row.incoming + fromMaybe 0 (smLookup row.symbol frames)
-            modifySTRef best (maxOf size)
-            forEachST row.edges (\(v, transfer) => do
-              Just downstream <- readIdTable depths v | Nothing => pure ()
-              modifySTRef best (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
-          depth <- readSTRef best
-          forEachST group.indices (\i => writeIdTable depths i depth)
-          modifySTRef peak (maxOf depth))
-      (do inGroup <- newSTBitSet n
-          forEachST group.indices (setBitST inGroup)
-          maxSelfRef <- newSTRef (the Nat 0)
-          maxOutRef <- newSTRef (the Nat 0)
-          forEachST group.frames (\row => do
-            let size = row.incoming + fromMaybe 0 (smLookup row.symbol frames)
-            modifySTRef maxSelfRef (maxOf (size + returnSlot tp))
-            forEachST row.edges (\(v, transfer) => do
-              intra <- testBitST inGroup v
-              unlessST intra $ do
-                Just downstream <- readIdTable depths v | Nothing => pure ()
-                modifySTRef maxOutRef (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
-          maxSelf <- readSTRef maxSelfRef
-          maxOut <- readSTRef maxOutRef
-          let depth = group.depthBound * maxSelf + maxOf maxSelf maxOut
-          forEachST group.indices (\i => writeIdTable depths i depth)
-          modifySTRef peak (maxOf depth)))
+    forEachST group.indices (setBitST inside)
+    own <- newSTRef (the Nat 0)
+    outer <- newSTRef (the Nat 0)
+    forEachST group.frames (\row => do
+      Just localBytes <- pure (smLookup row.symbol frames)
+        | Nothing => writeSTRef err (Just (UnreadFrames row.symbol "missing measurement"))
+      let size = row.incoming + localBytes
+      modifySTRef own (maxOf (if group.depthBound == 0 then size else size + slot))
+      forEachST row.edges (\(v, transfer) => unlessST !(testBitST inside v) $ do
+        Just downstream <- lookupST depths v
+          | Nothing => writeSTRef err (Just (lost (ErrMissingFunction v)))
+        modifySTRef outer (maxOf (edgeDemand transfer size slot downstream))))
+    self <- readSTRef own
+    out <- readSTRef outer
+    let depth = group.depthBound * self + maxOf self out
+    forEachST group.indices (\i => do clearBitST inside i; insertST depths i depth)
+    modifySTRef peak (maxOf depth))
+  Nothing <- readSTRef err | Just e => pure (Left e)
   depth <- readSTRef peak
-  -- A Wasm export enters through run and exactly one generated invoke.
-  -- The application graph is independent of the export table, so bound
-  -- that one adapter by the largest reported frame.
-  let boundary = if hwBackend tp.hw == BackendWasm64
-                    then fromMaybe 0 (smLookup "run" frames) + maxFrame
-                    else returnSlot tp
-  pure (MkStackReport maxFrame (depth + boundary + tp.redZoneBytes)))
+  pure (Right (MkStackReport maxFrame (depth + slot + tp.redZoneBytes))))

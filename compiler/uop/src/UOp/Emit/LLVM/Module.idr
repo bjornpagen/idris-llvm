@@ -5,10 +5,12 @@
 ||| runtime entry trampoline, and consuming ordered emission.
 module UOp.Emit.LLVM.Module
 
+import Data.Buffer
 import Data.DPair
 import Data.List.Elem
 import Data.Maybe
 import Data.String
+import Decidable.Equality
 import Linear.ST
 import System.File
 import UOp.Arena
@@ -103,7 +105,7 @@ render kind opts image work idx shard assigned = do
             Left err => pure (Left (BrokenGraph err))
             Right entry => pure (Right (Just <$> emitRuntimeEntry ctx entry))
   Right finish <- prepare | Left e => pure (Left e)
-  emitSumReleases ctx ctx.sharedPop shard.releases
+  emitSumReleases ctx
   forEachST shard.externCallees (emitCrossCguFnDecl ctx)
   bodies <- emitAssignedFunctions ctx
   Nothing <- emissionError ctx | Just err => pure (Left (BrokenGraph err))
@@ -115,32 +117,65 @@ export
 unitPath : String -> CguShard -> String -> String
 unitPath dir sh suffix = dir ++ "/module.cgu" ++ show sh.shardIdx ++ suffix
 
--- Lexically seal the evidence of a complete write. Neither a consumer nor
--- a namespace descendant can replace a shard or acknowledge a skipped write.
+-- Close before readback. Keep just one chunk alongside the live shard.
+putIr : (path : String) -> (ir : List String) -> Exists (\done : Type => Build (Proven done))
+putIr path ir = Evidence (Readback path ir 0) $ onFile (WriteScratch path) $ do
+  Right () <- withFile path WriteTruncate pure (\file => write file ir) | Left err => pure (Left err)
+  withFile path Read pure (\file => inspect file ir 0 id)
+  where
+    data Readback : String -> List String -> Int -> Type where [noHints]
+      End : (0 size : Int) -> (0 exact : size = used) -> Readback path [] used
+      Chunk : (0 count : Int) -> (0 full : count = stringByteLength chunk) ->
+              (0 got : String) -> (0 same : got = chunk) ->
+              Readback path rest (used + count) -> Readback path (chunk :: rest) used
+
+    write : File -> List String -> IO (Either FileError ())
+    write _ [] = pure (Right ())
+    write file (chunk :: rest) = do
+      Right () <- fPutStr file chunk | Left err => pure (Left err)
+      write file rest
+
+    inspect : File -> (xs : List String) -> (used : Int) ->
+              (0 close : Readback path xs used -> Readback path ir 0) ->
+              IO (Either FileError (Proven (Readback path ir 0)))
+    inspect file [] used close = do
+      Right size <- fileSize file | Left err => pure (Left err)
+      Yes exact <- pure (decEq size used) | No _ => pure (Left FileWriteError)
+      pure (Right (Because (close (End size exact))))
+    inspect file (chunk :: rest) used close = do
+      let n = stringByteLength chunk
+      Just buf <- newBuffer n | Nothing => pure (Left FileReadError)
+      Right count <- readBufferData file buf 0 n | Left err => pure (Left err)
+      Yes full <- pure (decEq count n) | No _ => pure (Left FileReadError)
+      got <- getString buf 0 count
+      Yes same <- pure (decEq got chunk) | No _ => pure (Left FileWriteError)
+      inspect file rest (used + count) (\more => close (Chunk count full got same more))
+
+-- Each occurrence carries its exact rendering and matching write receipt.
 export
 stageLlvm : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (work : Distribution opts image) -> (dir : String) -> Exists (\done : Type => Build (Proven done))
 stageLlvm kind opts image work dir =
-  Evidence (Written work dir (codeUnits (partitionPlan work)))
-           (go (buildPlanIndex opts image work) (codeUnits (partitionPlan work)) (\p => p) id)
+  let idx = buildPlanIndex opts image work in
+  Evidence (Complete idx) (go idx (codeUnits (partitionPlan work)) (\_, p => p) id)
   where
-    data Written : Distribution opts image -> String -> List CguShard -> Type where [noHints]
-      Done : Written work dir []
-      Flushed : Written work dir tail -> Written work dir (sh :: tail)
+    Members : List CguShard -> Type
+    Members xs = (0 sh : CguShard) -> Elem sh xs -> Elem sh (codeUnits (partitionPlan work))
+    data Written : PlanIndex work -> String -> (xs : List CguShard) -> Members xs -> Type where [noHints]
+      Done : Written idx dir [] assigned
+      Flushed : (0 assigned : Members (sh :: tail)) -> (0 ir : List String) ->
+                (0 exact : runST (\s => render {s} kind opts image work idx sh (assigned sh Here)) = Right ir) ->
+                (0 stored : (putIr (unitPath dir sh ".ll") ir).fst) ->
+                Written idx dir tail (\x, p => assigned x (There p)) -> Written idx dir (sh :: tail) assigned
 
-    putIr : File -> List String -> IO (Either FileError ())
-    putIr _ [] = pure (Right ())
-    putIr file (chunk :: rest) = do
-      Right () <- fPutStr file chunk | Left err => pure (Left err)
-      putIr file rest
+    Complete : PlanIndex work -> Type
+    Complete idx = Written idx dir (codeUnits (partitionPlan work)) (\_, p => p)
 
-    go : PlanIndex work -> (rest : List CguShard) ->
-         (0 assigned : {0 sh : CguShard} -> Elem sh rest -> Elem sh (codeUnits (partitionPlan work))) ->
-         (0 close : Written work dir rest -> Written work dir (codeUnits (partitionPlan work))) ->
-         Build (Proven (Written work dir (codeUnits (partitionPlan work))))
+    go : (idx : PlanIndex work) -> (rest : List CguShard) -> (0 assigned : Members rest) ->
+         (0 close : Written idx dir rest assigned -> Complete idx) -> Build (Proven (Complete idx))
     go _ [] _ close = pure (Because (close Done))
-    go idx (sh :: rest) assigned close = do
-      ir <- liftEither (runST (\s => render {s} kind opts image work idx sh (assigned Here)))
-      let path = unitPath dir sh ".ll"
-      onFile (WriteScratch path) (withFile path WriteTruncate pure (\file => putIr file ir))
-      go idx rest (\p => assigned (There p)) (\rest => close (Flushed rest))
+    go idx (sh :: rest) assigned close with (runST (\s => render {s} kind opts image work idx sh (assigned sh Here))) proof exact
+      _ | Left err = throwE err
+      _ | Right ir = do
+        Because stored <- (putIr (unitPath dir sh ".ll") ir).snd
+        go idx rest (\x, p => assigned x (There p)) (\more => close (Flushed assigned ir exact stored more))
