@@ -1620,15 +1620,18 @@ step_chez() {
   finish
 }
 
-# Idris 2 on the pinned Chez Scheme. Its C support library is a shared
-# object in the Chez process, a host program, so the host's C compiler
-# builds it.
-# It is built in a copy of the checkout, with its patches applied, which is
-# no checkout of its own: Idris's Makefile is told the version it would
-# read from the checkout's git, nothing at a tagged release, else the
-# commit's 9-character hash.
+# The unpatched bootstrap image writes the compiler's own shell launcher.
+# A timeout must reach Chez even on installations predating this fix.
+install_idris_launcher() {
+  idris_launcher_ready "$idris2" && return 0
+  [ "$(tail -n 1 "$idris2")" = "${idris_exec#exec }" ] || die "unknown Idris launcher"
+  tmp_launcher=$(mktemp "$idris2.XXXXXXXX") || die "cannot stage Idris launcher"
+  sed '$s/^/exec /' "$idris2" > "$tmp_launcher" && chmod 755 "$tmp_launcher" &&
+    idris_launcher_ready "$tmp_launcher" && mv "$tmp_launcher" "$idris2" || die "cannot install Idris launcher"
+}
+
 step_idris() {
-  begin idris "Idris 2 and its API, on Chez Scheme $chez_tag" || return 0
+  begin idris "Idris 2 and its API, on Chez Scheme $chez_tag" || { install_idris_launcher; return; }
   require chez gmp
   need git make
   idris_revision=$(submodule third_party/Idris2) || exit 1
@@ -1642,14 +1645,12 @@ step_idris() {
   build_dir
   export_source "$root/third_party/Idris2" "$build/src" idris
   rm -rf "$idris_prefix"
-  # The patched source kept beside what it builds (tools/toolchain.sh
-  # idris_export), which the frontend's prefix is made from, so every
-  # carried Idris patch reaches the packages idris-llvm compiles against.
   export_source "$root/third_party/Idris2" "$idris_export" idris
   run bootstrap idris_make bootstrap
   run install idris_make install
-  run "install the API" idris_make install-api "IDRIS2_BOOT=$idris_prefix/bin/idris2"
-  "$idris_prefix/bin/idris2" --version > /dev/null 2>&1 || die "the installed idris2 does not run"
+  install_idris_launcher
+  run "install the API" idris_make install-api "IDRIS2_BOOT=$idris2"
+  "$idris2" --version > /dev/null 2>&1 || die "the installed idris2 does not run"
   write_stamp "$(stamp_of idris)" step idris idris2_revision "$idris_revision" scheme "$chez" \
     scheme_version "$("$chez" --version 2>&1 | head -n 1)" chez_revision "$chez_revision" \
     inputs "$step_inputs" patches "$(patch_stamp idris)" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1658,21 +1659,14 @@ step_idris() {
 
 # idris_make TARGET...: Idris 2's make, with no Idris environment of the
 # caller's (upstream's bootstrap sets its own prefix for its first stage).
-idris_make() {
-  (
-    unset IDRIS2_PATH IDRIS2_PACKAGE_PATH IDRIS2_INC_CGS IDRIS2_DATA IDRIS2_LIBS IDRIS2_CG \
-      IDRIS2_BOOT IDRIS2_PREFIX
-    CHEZ=$chez
-    PATH=$idris_prefix/bin:$PATH
-    export CHEZ PATH
-    # Idris's C support library uses GMP, the sysroot's, built against the
-    # system's C library, which the host's C compiler links too: through its
-    # include and library directories (command-line variables, which reach
-    # the sub-makes).
-    cd "$build/src" && make "$@" "CPPFLAGS=-I$sysroot/usr/include" "LDFLAGS=-L$sysroot/usr/lib" \
-      "PREFIX=$idris_prefix" "SCHEME=$chez" "VERSION_TAG=$idris_version_tag"
-  )
-}
+idris_make() (
+  unset IDRIS2_PATH IDRIS2_PACKAGE_PATH IDRIS2_INC_CGS IDRIS2_DATA IDRIS2_LIBS IDRIS2_CG \
+    IDRIS2_BOOT IDRIS2_PREFIX
+  export CHEZ="$chez" PATH="$idris_prefix/bin:$PATH"
+  # Propagate the sysroot's GMP to every sub-make building Chez support.
+  cd "$build/src" && exec make "$@" "CPPFLAGS=-I$sysroot/usr/include" "LDFLAGS=-L$sysroot/usr/lib" \
+    "PREFIX=$idris_prefix" "SCHEME=$chez" "VERSION_TAG=$idris_version_tag"
+)
 
 # --- Main ---------------------------------------------------------------
 

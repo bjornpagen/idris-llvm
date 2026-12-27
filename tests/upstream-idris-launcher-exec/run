@@ -1,29 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# upstream/136-idris-launcher-exec, carried: a program the stock Idris
-# builds is one process. Its launcher ran the program as its child and
-# waited, so the process a caller started was a shell: its footprint was
-# the shell's, a signal sent to it reached the shell, and the program's
-# death by a signal came back as the shell's exit status. With the patch the
-# launcher's last command execs the program. Pid.idr prints its process id;
-# a shell prints its own id and execs the launcher, so the two ids are one
-# exactly when the launcher became the program.
+# Put both launchers over the same PID reporter. Either can strand a child.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-dir=$root/upstream/136-idris-launcher-exec
-cp "$dir/Pid.idr" "$work/"
-if ! (cd "$work" && pinned_idris -o pid Pid.idr) > "$work/build.out" 2>&1; then
-  say "the stock Idris fails to build Pid.idr, which is not this bug"
-  show "$work/build.out"
-  exit 0
-fi
-bounded sh -c 'printf "%s\n" "$$"; exec "$1"' sh "$work/build/exec/pid" > "$work/out" 2> "$work/err"
-status=$?
-started=$(sed -n 1p "$work/out")
-program=$(sed -n 2p "$work/out")
-if [ "$status" -eq 0 ] && [ -n "$program" ] && [ "$program" = "$started" ]; then
-  say "Pid: the program is the process its caller started"
-else
-  say "Pid: still reproduces: the program is not the process its caller started (exit $status)"
-  show "$work/err"
-fi
+set -e
+cd "$work"
+cp "$root/upstream/136-idris-launcher-exec/Pid.idr" .
+pinned_idris -o idris2 Pid.idr >build.out 2>&1 || { show build.out; exit 1; }
+cp "$idris2" build/exec/bootstrap
+for launcher in build/exec/bootstrap build/exec/idris2; do
+  bounded sh -c 'echo "$$"; exec "$1"' sh "$launcher" > out
+  awk 'NR == 1 { pid = $0 } END { exit !(NR == 2 && pid ~ /^[0-9]+$/ && pid == $0) }' out ||
+    { say "Pid mismatch for $launcher"; show out; exit 1; }
+done
+say "Pid: the program is the process its caller started"

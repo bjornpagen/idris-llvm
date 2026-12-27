@@ -102,11 +102,10 @@ chez_prefix=$toolchain/chez
 # Idris 2 and its libraries, built from third_party/Idris2 on that Chez.
 idris_prefix=$toolchain/idris2
 idris2=$idris_prefix/bin/idris2
-# That source with the Idris patches the toolchain carries applied
-# (upstream/*/idris.patch), as the bootstrap's idris step exported and
-# built it, kept beside what it built: the packages the frontend's prefix
-# is made from, so the prelude and base our programs compile against are
-# the ones the stock host runs.
+# The compiler and its caller must share a PID across the launcher.
+idris_exec='exec "$DIR/idris2_app/idris2.so" "$@"'
+idris_launcher_ready() { [ -x "$1" ] && [ "$(tail -n 1 "$1")" = "$idris_exec" ]; }
+# Build the frontend's prefix from the same patched sources as the stock host.
 idris_export=$idris_prefix/src
 # Resolve one generation for this invocation, including all child tools.
 # Bootstrap may run before the first generation has been published.

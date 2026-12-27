@@ -121,7 +121,7 @@ check() {
       ;;
     seed)
       prefix=$idris_prefix
-      { [ -f "$prefix/provenance.json" ] && [ -f "$prefix/bin/idris2" ]; } ||
+      { [ -f "$prefix/provenance.json" ] && idris_launcher_ready "$idris2"; } ||
         fail "Build the local Idris 2 with tools/bootstrap.sh idris first"
       patched idris "$prefix/provenance.json"
       # Idris runs on the Chez Scheme it was built with: the pinned one.
