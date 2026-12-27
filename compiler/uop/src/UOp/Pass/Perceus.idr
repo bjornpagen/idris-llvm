@@ -1727,6 +1727,5 @@ allocateRowsWithNotes src cfg protect layouts job linked =
           (materializeFnST fg idx.defs idx.rgnTbl newVec)) source.fns
       stats <- MkMemoryStats count <$> readSTRef counters.dupsRef <*> readSTRef counters.dropsRef
                                    <*> readSTRef counters.resetsRef <*> readSTRef counters.reusesRef
-      -- A4 R1.1 request: allocateRowsWithNotes needs a public PhPostArrays -> PhPostMemory
-      -- constructor on Sweep.Revision certifying Perceus credit allocation.
+      -- @A5 Sweep boundary: needs PhPostArrays -> PhPostMemory Revision for `bodies` (not Borrow's `modes`).
       pure (Revised ({ fns := bodies } source, stats, borrowed ++ !(readOptNotesST log)) modes)

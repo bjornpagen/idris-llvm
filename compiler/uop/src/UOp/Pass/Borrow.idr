@@ -239,8 +239,7 @@ markTailCallsInFnST bodies f (HasSite _) = do
       setBitST removed v
       writeSTRef edited True
   True <- readSTRef edited | False => pure keep
-  -- A4 R2 boundary: compactFnArenaST produces the real tail-exposed FnGraph;
-  -- needs A4's public RSemStep constructor.
+  -- @A5 Sweep boundary: needs Rule constructor for tail-call exposure on compactFnArenaST output.
   pure (offer !(compactFnArenaST arena removed))
 
 exposeTailCalls : (0 src : SourceGraph hw imports) -> (0 layouts : LayoutTable) -> (m : UIRModule) ->
@@ -728,5 +727,5 @@ preparedCallsWithNotes src noteCfg protected layouts job linked = takeInput job 
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
     calls <- freezeSTArray rows
     notes <- readOptNotesST env.optNotes
-    -- A4 R2 boundary: returns real Borrow-inferred & demoted module; needs A4's public Sweep.Simultaneous constructor.
+    -- @A5 Sweep boundary: needs simultaneous borrow-inference/demotion Revision (not evidence tails).
     pure (Revised (Resolved ({ fns := fns' } mod) (MkDenseIndex calls), cnt, notes) (evidence tails))))

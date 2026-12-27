@@ -395,14 +395,11 @@ routeResults : (0 src : SourceGraph hw imports) -> (calls : PromotedCalls import
 routeResults src calls with (routes calls) proof exact
   _ | Left err = Left err
   _ | Right Nothing =
-    -- A4 R2 boundary: idle direct-return pass returns unchanged originalCalls;
-    -- needs LinkedProof threaded through routeResults (or public unchanged helper).
+    -- @A5 Demand request: export promotedCallsOk to supply LinkedProof to unchanged.
     Right (Revised (originalCalls calls ** CheckedReturns SM.empty (rewrite exact in Refl)) unchanged)
-  _ | Right (Just (d, laws)) =
-    -- A4 R2 boundary: returns real routed demands & DirectReturns;
-    -- needs A4's public Sweep constructor certifying producer/consumer tail-transfer rewrite.
-    let routed = the (DirectReturns src calls d) (CheckedReturns laws (rewrite exact in Refl)) in
-    Right (Revised (d ** routed) unchanged)
+  _ | Right (Just (_, _)) =
+    -- @A5 Sweep boundary: fail visibly instead of passing unchanged for a changed graph.
+    Left (LostTail "direct-results" "missing A5 Sweep.Revision rule for tail-transfer rewrite")
 
 -- The initial charge covers the owned rows. The residual check certifies
 -- the entire edited spine before tail lowering changes it again.

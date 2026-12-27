@@ -601,7 +601,7 @@ realizeFold starts f plan =
             Nothing => case closed plan of
               Just c => c
               Nothing => serial plan
-  -- A4 R2 boundary: counted-loop lowering produces real `g`; needs A4's public RSemStep constructor.
+  -- @A5 Sweep boundary: needs Rule constructor for counted-loop lowering output `g`.
   in pure (offer g)
 
 export

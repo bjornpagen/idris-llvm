@@ -1202,8 +1202,7 @@ runDropSpecAndExpandReuse : (0 src : SourceGraph hw imports) -> (table : LayoutT
   Charged table m.roots sigs m.fns -> Either VerifyError
     (Change {a=BodyRevision NoShallow m.fns} src (Just table) (Just table) PhPostMemory PhPostMemory m (revisedModule m))
 runDropSpecAndExpandReuse src table m (Accepted _) =
-  -- A4 R2 boundary: produces real BodyRevision; needs A4's public Sweep constructor
-  -- certifying credit-conserving drop specialization and cell reuse (Just table -> Just table).
+  -- @A5 Sweep boundary: needs Rule constructor for drop specialization and cell reuse (Just table -> Just table).
   Revised <$> commit table m.fns [] [] (\_, _, rest => rest)
 
 recordSites : {0 roots : List1 FnId} -> Bool -> (table : LayoutTable) -> (sigs : Callees) ->

@@ -823,6 +823,5 @@ runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifi
           [] => output done
           _ => let ws = factsFrom [] mod1.nextFn extra in
                { fns $= concatMap (\f => f :: factAt ws f.fnId), nextFn := end } (output done)
-    -- A4 R2 boundary: produces real TRMC/AccumLoop/BoolAccum/SelfLoop module;
-    -- needs A4's public PhPostMemory -> PhPostTRMC constructor on Sweep.Revision.
+    -- @A5 Sweep boundary: needs PhPostMemory -> PhPostTRMC Revision covering `extra` workers.
     pure (Revised (out, !(readSTRef stats), !(readOptNotesST noteLog)) (evidence done))))

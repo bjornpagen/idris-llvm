@@ -691,7 +691,6 @@ runFrameCyclePlanningWithStats src mod0 layouts counted = runST (\s => do
   acts <- toListSTVec evidence
   last <- readSTRef next
   parts <- readSTRef roles
-  -- A4 R2 boundary: returns real frame-lowered module + FrameLoans + BoundedCycleReceipt;
-  -- needs A4's public PhPostTRMC -> PhPostFrames constructor on Sweep.Revision.
+  -- @A5 Sweep boundary: needs PhPostTRMC -> PhPostFrames Revision constructor (currently missing proof arg).
   pure (Right (Revised (MkUIRModule mod0.roots last mod0.sums mod0.closures (map graph rows) **
                (stats, Delivered acts (factsFrom Direct last parts) rows Refl)))))
