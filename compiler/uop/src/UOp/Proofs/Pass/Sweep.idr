@@ -437,7 +437,7 @@ staticCellObs _ _ _ sid cid vs nx objs cafs frames traceRev allocsMade rcOpsCoun
   rewrite plEq in rewrite eqNx in
     ( Refl
     , Refl
-    , \_, _, _ => (Refl, Refl)
+    , \_, _, _ => (Refl, rewrite eqNx in Refl)
     , \_, idx, _ => case headDropAllWhole idx (map Whole vs) (mapWholeAll vs) of
         Left eq => rewrite eq in Refl
         Right (_ ** eq) => rewrite eq in Refl
