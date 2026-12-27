@@ -111,10 +111,13 @@ claimModFns modIds seen locals (x :: xs) =
     then claimModFns modIds (SS.insert x seen) (SS.insert x locals) xs
     else Nothing
 
+shardDirectCallees : List FnGraph -> List FnId
+shardDirectCallees = concatMap (\g => catMaybes (map (\nd => map (.callee) (directCall nd)) g.nodes))
+
 ||| Structural integrity check for an ordered CGU shard partition:
 ||| non-empty, indices strictly `0..n-1`, valid non-empty leaf roles, every entry
-||| in `m.fns` without duplicates, `externCallees` distinct in `m.fns` and outside
-||| each shard, and all `m.fns` covered.
+||| in `m.fns` without duplicates, `externCallees` exactly the distinct cross-shard
+||| direct callees of `fnEntries` in `m.fns`, and all `m.fns` covered.
 public export
 shardPlanValid : UIRModule -> List CguShard -> Bool
 shardPlanValid _ [] = False
@@ -132,10 +135,13 @@ shardPlanValid m units = go (SS.fromList (map (.fnId) m.fns)) 0 (length units) S
       case claimModFns modIds seen SS.empty (map (.fnId) sh.fnEntries) of
         Nothing => False
         Just (seen', locals) =>
-          sh.shardIdx == idx && roleOk idx totalCount sh.role
-            && not (sh.role == ShardMultiLeaf && isNil sh.fnEntries && isNil sh.releases)
-            && isJust (claimModFns modIds locals SS.empty sh.externCallees)
-            && go modIds (S idx) totalCount seen' rest
+          let needed = filter (\c => not (SS.contains c locals)) (shardDirectCallees sh.fnEntries)
+          in sh.shardIdx == idx && roleOk idx totalCount sh.role
+               && not (sh.role == ShardMultiLeaf && isNil sh.fnEntries && isNil sh.releases)
+               && all (\c => SS.contains c modIds) needed
+               && maybe False (\(_, declared) => all (\c => SS.contains c declared) needed)
+                    (claimModFns (SS.fromList needed) locals SS.empty sh.externCallees)
+               && go modIds (S idx) totalCount seen' rest
 
 export
 data ShardPlan : (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
