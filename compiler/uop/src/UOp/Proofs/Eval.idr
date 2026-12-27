@@ -379,10 +379,11 @@ uniqueAddrsOkFromSpecs (MkBlockArg _ _ m1 :: ps1) (MkBlockArg _ _ m2 :: ps2) (v 
   let (hd, tl) = consInj eq
       0 modeEq : Equal m2 m1
       modeEq = cong Builtin.snd hd
-  in rewrite modeEq in
-     rewrite uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa)
-               (case m1 of Unique => ownedAddrs v ++ linearAddrs v ++ ss; _ => linearAddrs v ++ ss) tl in
-     Refl
+  in case modeEq of
+       Refl =>
+         case uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa)
+                (case m1 of Unique => ownedAddrs v ++ linearAddrs v ++ ss; _ => linearAddrs v ++ ss) tl of
+           Refl => Refl
 uniqueAddrsOkFromSpecs [] (_ :: _) _ _ _ _ eq = absurd eq
 uniqueAddrsOkFromSpecs (_ :: _) [] _ _ _ _ eq = absurd eq
 
@@ -1771,11 +1772,10 @@ export
 directCallerFromShiftedStep atZero shifted =
   MkDirectCallerStepProof
     (\oracle, okO, args, h, entry, k =>
-      let 0 nf1 = case k of
-                    Z   => let (_ ** (eqZ, _)) = atZero oracle okO args h entry in rewrite eqZ in ()
-                    S j => fst (stepRelNoFault (shifted oracle okO args h entry j))
-          0 nf2 = snd (stepRelNoFault (shifted oracle okO args h entry k))
-      in (nf1, nf2))
+      ( case k of
+          Z   => let (_ ** (eqZ, _)) = atZero oracle okO args h entry in rewrite eqZ in ()
+          S j => fst (stepRelNoFault (shifted oracle okO args h entry j))
+      , snd (stepRelNoFault (shifted oracle okO args h entry k)) ))
     (\oracle, okO, args, h, entry, k1, fin1 => case k1 of
       Z   => let (_ ** (eqZ, _)) = atZero oracle okO args h entry in absurd (noFinAtFuel eqZ fin1)
       S j => let (f2 ** obs) = stepRelFwd (shifted oracle okO args h entry j) fin1 in (j ** f2 ** obs))
