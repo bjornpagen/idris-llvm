@@ -164,7 +164,7 @@ mutual
   wireTyAccRoundtrip (TPacked4 k) = Right (Because (\_, (Access _) =>
     (lteSuccRight (LTESucc reflexive) ** rewrite packed4Law k in Refl)))
     where
-      0 packed4Law : (x : Packed4Kind) -> packed4Decode (packed4Code x) = Just x
+      0 packed4Law : (x : Packed4Kind) -> packed4FromCode (packed4Code x) = Just x
       packed4Law P4E2M1 = Refl
       packed4Law P4S4   = Refl
       packed4Law P4U4   = Refl

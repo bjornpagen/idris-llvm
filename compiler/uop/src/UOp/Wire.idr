@@ -674,18 +674,6 @@ public export
 tyTagFromCodeCanon = decodeCodeTableCanon tyTagCode allTyTags
 
 public export
-allPacked4 : List Packed4Kind
-allPacked4 = [P4E2M1, P4S4, P4U4]
-
-public export
-packed4Decode : Bits8 -> Maybe Packed4Kind
-packed4Decode = decodeCodeTable packed4Code allPacked4
-
-public export
-0 packed4FromCodeCanon : (b : Bits8) -> (k : Packed4Kind) -> packed4Decode b = Just k -> packed4Code k = b
-packed4FromCodeCanon = decodeCodeTableCanon packed4Code allPacked4
-
-public export
 ownershipDecode : Bits8 -> Maybe OwnershipMode
 ownershipDecode = decodeCodeTable ownershipCode [Borrow, Owned, Unique]
 
@@ -801,7 +789,7 @@ decodeTyAcc (tag :: rest) (Access rec) =
     Just TyTF8E4M3   => Right (TF8E4M3, Element rest (LTESucc reflexive))
     Just TyTF8E5M2   => Right (TF8E5M2, Element rest (LTESucc reflexive))
     Just TyTPacked4 =>
-      bindE (decodeTagBound TagPacked4 packed4Decode rest) $ \(k, Element r1 q1) =>
+      bindE (decodeTagBound TagPacked4 packed4FromCode rest) $ \(k, Element r1 q1) =>
       Right (TPacked4 k, Element r1 (lteSuccRight q1))
     Just TyTVec =>
       bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
