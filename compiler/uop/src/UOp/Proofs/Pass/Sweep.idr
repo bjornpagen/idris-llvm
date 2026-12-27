@@ -250,6 +250,17 @@ CafWrapSteps retTy oldRoot newRoot mId fId rId =
   , (v : Val) -> next prog self (mkTermNode rId newRoot [fId] InstReturn).node [v] h
       = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
 
+0 CafForceEq : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
+              (prog : List FnGraph) -> (self : FnGraph) -> (h : Heap) -> Type
+CafForceEq retTy oldRoot newRoot mId fId prog self h =
+  next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+    [(TMemo retTy ** VMemo (At h.next))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h))
+    = Apart self oldRoot [] (put (At h.next) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) h)))
+        (\v, h2 => orFault h2 (do
+          x <- found retTy (Leaving oldRoot) v
+          (mc, cache) <- contents (the (Addr (Memos retTy)) (At h.next)) h2
+          map (x,) (dupVal (retTy ** x) (cache (Forced {t = retTy} x)))))
+
 0 cafForceStep : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
                  (prog : List FnGraph) -> (self : FnGraph) -> (nx : Nat) ->
                  (objs : List (Nat, (j : Kind ** State j))) ->
@@ -258,13 +269,7 @@ CafWrapSteps retTy oldRoot newRoot mId fId rId =
                  (allocsMade, rcOpsCount : Nat) -> (uncounted : List Nat) ->
                  (0 ok : decEqTy retTy retTy = Yes Refl) ->
                  (0 eqNx : (nx == nx) = True) ->
-                 next prog self (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
-                   [(TMemo retTy ** VMemo (At nx))] (snd (allocMemo {t = retTy} (Delayed self oldRoot []) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
-                 = Apart self oldRoot [] (put (At nx) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
-                     (\v, h2 => orFault h2 (do
-                       x <- found retTy (Leaving oldRoot) v
-                       (_, cache) <- contents {k = Memos retTy} (At nx) h2
-                       map (x,) (dupVal (retTy ** x) (cache (Forced x)))))
+                 CafForceEq retTy oldRoot newRoot mId fId prog self (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
 cafForceStep _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ok eqNx = rewrite ok in rewrite eqNx in Refl
 
 export
@@ -311,13 +316,15 @@ failing "Mismatch between"
 -- Proved-once operational law for StaticPromote (`FreshCell -> StaticCell`)
 -- ---------------------------------------------------------------------------
 
-0 headDropMapWhole : (idx : Nat) -> (vs : List Val) ->
-                     Either (head' (drop idx (map Whole vs)) = Nothing)
-                            (x : Val ** head' (drop idx (map Whole vs)) = Just (Whole x))
-headDropMapWhole Z [] = Left Refl
-headDropMapWhole (S _) [] = Left Refl
-headDropMapWhole Z (v :: _) = Right (v ** Refl)
-headDropMapWhole (S k) (_ :: vs) = headDropMapWhole k vs
+0 readFieldMapWholeEq : (idx : Nat) -> (vs : List Val) -> (h1, h2 : Heap) ->
+  (maybe (Left (FaultFieldOutOfBounds idx)) Right (head' (drop idx (map Whole vs)))
+     >>= (\case Whole x => Right x; Open hole => peekHole hole h1))
+  = (maybe (Left (FaultFieldOutOfBounds idx)) Right (head' (drop idx (map Whole vs)))
+     >>= (\case Whole x => Right x; Open hole => peekHole hole h2))
+readFieldMapWholeEq Z     []        _ _ = Refl
+readFieldMapWholeEq (S _) []        _ _ = Refl
+readFieldMapWholeEq Z     (_ :: _)  _ _ = Refl
+readFieldMapWholeEq (S k) (_ :: vs) h1 h2 = readFieldMapWholeEq k vs h1 h2
 
 public export
 0 StaticPromoteStepLaw : Type
@@ -408,14 +415,12 @@ StaticPromoteStepLaw =
       = heapTrace (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
   , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))).frames = frames
   , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))).uncounted = uncounted )
-staticCellObs _ _ _ _ vs _ _ _ _ _ _ _ _ _ eqNx plEq =
+staticCellObs _ _ _ _ _ vs _ _ _ _ _ _ _ _ eqNx plEq =
   rewrite plEq in rewrite eqNx in
     ( Refl
     , Refl
     , \_, _, _ => (Refl, Refl)
-    , \_, idx, _ => case headDropMapWhole idx vs of
-        Left _ => Refl
-        Right (_ ** _) => Refl
+    , \site, idx, t => cong (\r => r >>= found t site) (readFieldMapWholeEq idx vs _ _)
     , Refl
     , Refl
     , Refl
@@ -434,7 +439,8 @@ staticCellObs _ _ _ _ vs _ _ _ _ _ _ _ _ _ eqNx plEq =
                        (0 ok : decEqTy (TSum sid) (TSum sid) = Yes Refl) ->
                        nextWith oracle prog self (mkStmtNode u (TSum sid) r xs (InstCon sid cid FreshCell)).node vs h
                          = Done (Right (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
-staticConFreshStep _ _ _ _ _ _ _ _ _ _ ok = rewrite ok in Refl
+staticConFreshStep _ _ _ _ _ _ sid cid vs h ok with (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h)
+  _ | (v, h2) = rewrite ok in Refl
 
 0 staticConStaticStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
                         (u : UOpId) -> (r : RegionId) -> (xs : List UOpId) ->
@@ -442,7 +448,8 @@ staticConFreshStep _ _ _ _ _ _ _ _ _ _ ok = rewrite ok in Refl
                         (0 ok : decEqTy (TSum sid) (TSum sid) = Yes Refl) ->
                         nextWith oracle prog self (mkStmtNode u (TSum sid) r xs (InstCon sid cid StaticCell)).node vs h
                           = Done (Right (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
-staticConStaticStep _ _ _ _ _ _ _ _ _ _ ok = rewrite ok in Refl
+staticConStaticStep _ _ _ _ _ _ sid cid vs h ok with (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h)
+  _ | (v, h2) = rewrite ok in Refl
 
 export
 0 staticPromoteStepLaw : StaticPromoteStepLaw
@@ -495,9 +502,11 @@ export
      , dropVal VDUnshare (TSum 0 ** vS) hS = Right hS
      , dropVal VDUniqueDeep (TSum 0 ** vS) hS = Left (FaultDropStatic aOut)
      , hS.liveAllocCount = 0 )
-nestedConstPromoObs = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+nestedConstPromoObs with (decEqTy (TInt W64 Signed) (TInt W64 Signed))
+  _ | No no = void (no Refl)
+  _ | Yes Refl = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
-failing "Mismatch between"
+failing "Can't solve constraint"
   0 negStaticPromoteChangedTag :
     (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
     (tu, tv : UOpId) -> (tr : RegionId) ->
