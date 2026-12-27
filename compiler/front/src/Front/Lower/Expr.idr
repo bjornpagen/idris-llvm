@@ -36,15 +36,6 @@ export
 openCaptures : FnBuilder -> Maybe (LocalEnv vars) -> Core (Either FrontErr (LocalEnv vars))
 openCaptures b = maybe (failE (ErrInternal (builderFnName b) Misfit)) ok
 
-||| Unwrap `let`/`plet` chains around an elaborator-inserted `Delay` (`ByElaborator`).
-||| Explicit source `Delay` (`InSource`) keeps outer `let` bindings eager.
-public export total
-unwrapDelayedLet : Term vars -> Maybe (Term vars)
-unwrapDelayedLet (TDelay _ (MkDelaying _ ByElaborator) _ a) = Just a
-unwrapDelayedLet (Bind bfc x b@(Let {}) sc)  = Bind bfc x b <$> unwrapDelayedLet sc
-unwrapDelayedLet (Bind bfc x b@(PLet {}) sc) = Bind bfc x b <$> unwrapDelayedLet sc
-unwrapDelayedLet _                           = Nothing
-
 peelAppRetTys : FC -> Ty -> List (Term vars) -> LowerM (Maybe Ty)
 peelAppRetTys _ ty [] = ok (Just ty)
 peelAppRetTys fc (TClosure cid) (_ :: as) =

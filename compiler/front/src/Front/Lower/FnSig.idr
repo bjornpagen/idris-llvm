@@ -230,6 +230,34 @@ export
 runtimeParams : List ParamClass -> List (Ty, OwnershipMode)
 runtimeParams = concatMap (\case PRuntime t m _ => [(t, m)]; PStaticCap _ ts => map (, Owned) ts; _ => [])
 
+mapFstOwned : (ts : List Ty) -> map Builtin.fst (map (, Owned) ts) = ts
+mapFstOwned [] = Refl
+mapFstOwned (t :: ts) = cong (t ::) (mapFstOwned ts)
+
+public export total
+toParamBindsProof : (ps : List ParamClass) ->
+                    Maybe (bs : List ParamBind ** map Builtin.fst (runtimeParams ps) = runtimeTysOf bs)
+toParamBindsProof [] = Just ([] ** Refl)
+toParamBindsProof (PStatic s :: ps) = do
+  (bs ** eq) <- toParamBindsProof ps
+  Just (BindStatic s :: bs ** eq)
+toParamBindsProof (PErased :: ps) = do
+  (bs ** eq) <- toParamBindsProof ps
+  Just (BindErased :: bs ** eq)
+toParamBindsProof (PRuntime t m sh :: ps) = do
+  (bs ** eq) <- toParamBindsProof ps
+  Just (BindRuntime t sh :: bs ** cong (t ::) eq)
+toParamBindsProof (PStaticCap tm ts :: ps) = do
+  (bs ** eq) <- toParamBindsProof ps
+  Just (BindStaticCap tm ts :: bs ** rewrite mapFstAppend ts (runtimeParams ps) in
+                                      rewrite mapFstOwned ts in cong (ts ++) eq)
+  where
+    mapFstAppend : (xs : List Ty) -> (ys : List (Ty, OwnershipMode)) ->
+                   map Builtin.fst (map (, Owned) xs ++ ys) = map Builtin.fst (map (, Owned) xs) ++ map Builtin.fst ys
+    mapFstAppend [] _ = Refl
+    mapFstAppend (x :: xs) ys = cong (x ::) (mapFstAppend xs ys)
+toParamBindsProof (PUnbound :: _) = Nothing
+
 ||| Evaluate the live arguments of a value that stores none of them.
 export
 evaluateArgs : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> List (Name, ParamStep) -> List RtArg -> FnBuilder -> LowerM {world} FnBuilder

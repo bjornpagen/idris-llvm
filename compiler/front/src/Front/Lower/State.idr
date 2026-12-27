@@ -584,15 +584,6 @@ resolveDeclW nm = do
   pure (withWorldEq st {p = \w => Maybe (gd : GlobalDef ** Declaration w gd)} res)
 
 export
-resolveBindW : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-               {auto ls : Ref LSt (LowerState world)} ->
-               Name -> Core (Maybe (Either (n : Nat ** PrimFn n) (gd : GlobalDef ** Declaration world gd)))
-resolveBindW nm = do
-  st <- get LSt
-  res <- resolveBinding st.checkedWorld nm
-  pure (withWorldEq st {p = \w => Maybe (Either (n : Nat ** PrimFn n) (gd : GlobalDef ** Declaration w gd))} res)
-
-export
 resolveCall : {0 world : CheckedWorld} -> LowerState world -> Name -> Core (Maybe (Either (n : Nat ** PrimFn n) (SourceCall world)))
 resolveCall st name = do
   raw <- resolveBinding st.checkedWorld name
@@ -639,6 +630,21 @@ newFn stem params retTy = do
   let (self, end) = allot st.nextFn
   put LSt ({ nextFn := end } st)
   pure (MkFnInfo self (stem ++ "__f" ++ show self) params retTy)
+
+||| Reserve a checked-declaration worker `FnInfo` tied to its exact declaration,
+||| mode, and parameter bindings via `Front.Builder.reserveWorker`.
+export
+reserveWorkerM : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
+                 {auto ls : Ref LSt (LowerState world)} ->
+                 (decl : Declaration world gd) -> (execIO : Bool) ->
+                 (binds : List ParamBind) -> (rtParams : List (Ty, OwnershipMode)) ->
+                 (0 sameTys : map Builtin.fst rtParams = runtimeTysOf binds) ->
+                 (retTy : Ty) -> Core (info : FnInfo ** SpecializedRef world decl execIO binds info)
+reserveWorkerM decl execIO binds rtParams sameTys retTy = do
+  st <- get LSt
+  let (info ** (ref, end)) = reserveWorker decl execIO binds rtParams sameTys retTy st.nextFn
+  put LSt ({ nextFn := end } st)
+  pure (info ** ref)
 
 public export
 LowerM : {0 world : CheckedWorld} -> Type -> Type
@@ -705,10 +711,6 @@ bindL m k = m >>= either (pure . Left) k
 export total
 finishSubE : RegionEnd -> Either FrontErr (RegionId, FnBuilder)
 finishSubE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishSubRegion end)
-
-export total
-finishRootE : RegionEnd -> Either FrontErr BuiltBody
-finishRootE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishRoot end)
 
 export total
 finishRootProofE : (end : RegionEnd) -> Either FrontErr (Subset BuiltBody (\b => finishRoot end = Right b))

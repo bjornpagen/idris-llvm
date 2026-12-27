@@ -19,6 +19,7 @@ import Core.TT.Term
 import Data.Buffer
 import Data.DPair
 import Data.List
+import Data.List.HasLength
 import Data.List.Quantifiers
 import Decidable.Equality
 import Data.List1
@@ -321,38 +322,90 @@ mutual
 
   lowerPolySite : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
                   Ref RW RewriteSession -> ApplyKey -> PolyApplySite -> List PolyMember -> LowerM {world} ()
-  lowerPolySite world bds rw key site mems = do
+  lowerPolySite world bds rw key site mems =
     let info = site.function
-    let (polyUid :: rtUids, b0) = initFnBuilder info
-      | _ => failE (ErrInternal info.mangledName Misfit)
-    Right (tagUid, b1) <- pure (emitTag (fcToLoc site.paFc) polyUid b0) | Left err => failE err
-    st0 <- get LSt
-    put LSt ({ polySites $= insert key ({ paDischarged := length mems, paBuilt := True } site) } st0)
-    bindL (buildArms polyUid rtUids mems b1) $ \(arms, b2) =>
-      bindL (finishSubRegionM (CrashAt CrashPremiseFalse (fcToLoc site.paFc), enterArm b2)) $ \(defArm, b3) =>
-      bindL (finishRootProofM (BranchOn tagUid arms defArm, b3)) $ \(Element fg sealed) => do
-        installSupportBody fg (PolyDispatch site.paPolySid sealed)
-        ok ()
+        polySid = site.paPolySid
+        paArg = site.paArgument
+        paFc = site.paFc
+    in case decEqParams info.paramTys (polyParamTys polySid paArg) of
+      No _ => failE (ErrInternal info.mangledName Misfit)
+      Yes paramOk => initPoly info polySid paArg paFc paramOk (initFnBuilder info) Refl
     where
-      buildArms : UOpId -> List UOpId -> List PolyMember -> FnBuilder ->
-                  Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
-      buildArms _ _ [] b = ok ([], b)
-      buildArms pUid rtUids (m :: ms) b =
-        bindL (pure (emitFields (fcToLoc m.pmFc) m.pmCtor pUid (enterArm b))) $ \(capVals, ba1) =>
-        peelCapLams LNil m.pmCapTm capVals [] $ \capEnv, bodyTm, _ =>
-          let target = TargetReturn site.function.retTy
-              invoke = case (site.paArgument, rtUids) of
-                (Left arg, []) =>
-                  lowerTail (cbs world bds rw) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) target ba1
-                (Right (ty, _), [u]) =>
-                  let nm = MN (known Kx) 0
-                      env = LCons {x = nm} (VRuntime u ty) capEnv
-                  in lowerTail (cbs world bds rw) m.pmFc env (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) target ba1
-                _ => failE (refuse RefType m.pmFc "polymorphic call does not match its specialized signature"
-                              "supply one operand for a runtime parameter")
-          in bindL invoke $ \term =>
-            bindL (finishSubRegionM term) $ \(armR, ba3) =>
-            bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
+      invokeArg : {0 ws : Scope} -> (m : PolyMember) -> (info : FnInfo) -> (b, ba1 : FnBuilder) ->
+                  (capEnv : LocalEnv ws) -> (bodyTm : Term ws) ->
+                  (0 sameFn : builderFnId ba1 = builderFnId b) ->
+                  (paArg : Either ClosedTerm (Ty, OwnershipMode)) -> (rtUids : List UOpId) ->
+                  Core (Either FrontErr (armEnd : RegionEnd ** PolyApplied world capEnv bodyTm info.retTy paArg rtUids (builderFnId b) ba1 armEnd))
+      invokeArg m info b ba1 capEnv bodyTm sameFn (Left arg) [] =
+        bindL ((cbs world bds rw).cbLowerTail m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) (TargetReturn info.retTy) ba1) $ \(armEnd ** bodyOk) =>
+          ok (armEnd ** PolyAppStatic bodyOk sameFn)
+      invokeArg m info b ba1 capEnv bodyTm sameFn (Right (ty, _)) [u] =
+        case checkTyEq ba1 u ty of
+          Nothing => failE (refuse RefType m.pmFc "polymorphic argument operand does not match its declared type"
+                              "supply one operand matching the specialized parameter type")
+          Just argTy =>
+            bindL ((cbs world bds rw).cbLowerTail m.pmFc (LCons {x = MN (known Kx) 0} (VRuntime u ty) capEnv)
+                     (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) (TargetReturn info.retTy) ba1) $ \(armEnd ** bodyOk) =>
+              ok (armEnd ** PolyAppRt bodyOk argTy sameFn)
+      invokeArg m _ _ _ _ _ _ _ _ =
+        failE (refuse RefType m.pmFc "polymorphic call does not match its specialized signature"
+                 "supply one operand for a runtime parameter")
+
+      buildArms : (info : FnInfo) -> (polySid : Nat) -> (paArg : Either ClosedTerm (Ty, OwnershipMode)) ->
+                  (polyUid : UOpId) -> (rtUids : List UOpId) ->
+                  (ms : List PolyMember) -> (b : FnBuilder) ->
+                  Core (Either FrontErr (res : (List (Integer, RegionId), FnBuilder) **
+                    ArmSpine (PolyArm world polySid paArg info.retTy polyUid rtUids) ms b (Builtin.snd res) (Builtin.fst res)))
+      buildArms _ _ _ _ _ [] b = ok (([], b) ** ArmsNil)
+      buildArms info polySid paArg pUid rtUids (m :: ms) b =
+        case decEq m.pmCtor.ctorSum polySid of
+          No _ => failE (ErrInternal info.mangledName Misfit)
+          Yes inPoly => case decEq m.pmCtor.isImpossible False of
+            No _ => failE (ErrInternal info.mangledName Misfit)
+            Yes live => case emitFieldsInArm (fcToLoc m.pmFc) m.pmCtor pUid b of
+              Left err => failE err
+              Right (Element (capVals, ba1) armPrf) =>
+                let 0 fieldsEq = fst armPrf
+                    0 sameFn   = fst (snd armPrf)
+                    0 sameRgn  = snd (snd armPrf)
+                in case peelCapLamsProof LNil m.pmCapTm capVals [] of
+                  Nothing => failE (refuse RefType m.pmFc "polymorphic capture template does not match captured values"
+                                      "preserve the lambda binders of the captured closure")
+                  Just (MkPeeled _ capEnv bodyTm [] ** peeled) =>
+                    bindL (invokeArg m info b ba1 capEnv bodyTm sameFn paArg rtUids) $ \(armEnd ** applied) =>
+                      case checkE (finishSubRegion armEnd) of
+                        Left err => failE (ErrInternal (builderFnName (snd armEnd)) (Misbuilt (show err)))
+                        Right (Element (armR, ba3) closed) =>
+                          bindL (buildArms info polySid paArg pUid rtUids ms ba3) $ \((rest, bFin) ** restOk) =>
+                            ok (((cast m.pmCtor.ctorId, armR) :: rest, bFin) **
+                                  ArmsCons (PolyArmDerived inPoly live Refl fieldsEq peeled sameFn sameRgn applied closed) restOk)
+                  Just (_ ** _) => failE (ErrInternal info.mangledName Misfit)
+
+      initPoly : (info : FnInfo) -> (polySid : Nat) -> (paArg : Either ClosedTerm (Ty, OwnershipMode)) -> (paFc : FC) ->
+                 (0 paramOk : info.paramTys = polyParamTys polySid paArg) ->
+                 (init : (List UOpId, FnBuilder)) -> (0 initEq : initFnBuilder info = init) ->
+                 Core (Either FrontErr ())
+      initPoly info polySid paArg paFc paramOk (polyUid :: rtUids, b0) initEq =
+        case checkE (emitTag (fcToLoc paFc) polyUid b0) of
+          Left err => failE err
+          Right (Element (tagUid, b1) tagged) => do
+            st0 <- get LSt
+            put LSt ({ polySites $= insert key ({ paDischarged := length mems, paBuilt := True } site) } st0)
+            bindL (buildArms info polySid paArg polyUid rtUids mems b1) $ \((arms, b2) ** armsOk) =>
+              case checkE (finishSubRegion (CrashAt CrashPremiseFalse (fcToLoc paFc), enterArm b2)) of
+                Left err => failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
+                Right (Element (defArm, b3) defOk) =>
+                  bindL (finishRootProofM (BranchOn tagUid arms defArm, b3)) $ \(Element fg sealed) =>
+                    case decEqFnInfo (bodyInfo fg) info of
+                      No _ => failE (ErrInternal info.mangledName Misfit)
+                      Yes infoEq => do
+                        let 0 acc = Builtin.snd (sealPolyDispatch polySid paArg
+                                                   (rewrite infoEq in paramOk) (rewrite infoEq in initEq)
+                                                   tagged (rewrite infoEq in armsOk) defOk sealed)
+                        stFin <- get LSt
+                        stFin.installSupport fg acc
+                        ok ()
+      initPoly info _ _ _ _ _ _ = failE (ErrInternal info.mangledName Misfit)
 
   lowerPendingPolySites : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
                           Ref RW RewriteSession -> LowerM {world} ()

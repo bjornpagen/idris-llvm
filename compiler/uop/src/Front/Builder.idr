@@ -2352,14 +2352,6 @@ export
 finNonZeroBuilder : FinNonZeroVal -> FnBuilder
 finNonZeroBuilder (MkFinNonZeroVal _ _ _ b _) = b
 
-export
-finNonZeroRaw : FinNonZeroVal -> UOpId
-finNonZeroRaw (MkFinNonZeroVal raw _ _ _ _) = raw
-
-export
-finNonZeroBound : FinNonZeroVal -> Integer
-finNonZeroBound (MkFinNonZeroVal _ _ bnd _ _) = bnd
-
 ||| Extract unsigned raw bits and exact upper bound (`cast b` for canonical
 ||| `TFin b`, `pow2Width w` for `TInt w Unsigned`).
 export
@@ -3806,6 +3798,103 @@ export
 coerceViaUnit : (u : UOpId) -> (b0 : FnBuilder) -> (res : (UOpId, FnBuilder) ** CoercedVal b0 u TUnit (Builtin.fst res) (Builtin.snd res))
 coerceViaUnit _ b0 = (emitConst CUnit b0 ** MkCoercedVal)
 
+export
+coerceTrans : CoercedVal b0 u midTy u1 b1 -> CoercedVal b1 u1 dstTy u2 b2 -> CoercedVal b0 u dstTy u2 b2
+coerceTrans _ _ = MkCoercedVal
+
+export
+coerceUnionUnitIn : Loc -> (ci : CtorInfo) -> (0 noFields : ci.fieldTys = []) -> (u : UOpId) -> (b0 : FnBuilder) ->
+                    Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TSum ci.ctorSum) (Builtin.fst res) (Builtin.snd res))
+coerceUnionUnitIn loc ci _ _ b0 = map (\r => (r ** MkCoercedVal)) (emitCon loc ci [] b0)
+
+export
+coerceViaConst : (cv : ConstVal) -> (u : UOpId) -> (b0 : FnBuilder) ->
+                 (res : (UOpId, FnBuilder) ** CoercedVal b0 u (constTy cv) (Builtin.fst res) (Builtin.snd res))
+coerceViaConst cv _ b0 = (emitConst cv b0 ** MkCoercedVal)
+
+export
+coerceViaCast : Loc -> CastOp -> (dstTy : Ty) -> (u : UOpId) -> (b0 : FnBuilder) ->
+                Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u dstTy (Builtin.fst res) (Builtin.snd res))
+coerceViaCast loc op dstTy u b0 = map (\r => (r ** MkCoercedVal)) (emitCast loc op dstTy u b0)
+
+export
+coerceViaSynth : {0 end : RegionEnd} -> Loc -> (info : FnInfo) -> (0 recipe : SynthRecipe) ->
+                 (0 built : buildSynthRecipe recipe info = Right end) ->
+                 (u : UOpId) -> (args : List UOpId) -> (0 usesU : Elem u args) -> (b0 : FnBuilder) ->
+                 Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u info.retTy (Builtin.fst res) (Builtin.snd res))
+coerceViaSynth loc info _ _ _ args _ b0 = map (\r => (r ** MkCoercedVal)) (emitCall loc info args b0)
+
+export
+coerceViaCrash : {0 end : RegionEnd} -> {0 cLoc : Loc} -> {0 dstTy : Ty} -> Loc -> (info : FnInfo) ->
+                 (0 built : buildSynthRecipe (RFinCrash cLoc dstTy) info = Right end) ->
+                 (0 retEq : info.retTy = dstTy) -> (u : UOpId) -> (b0 : FnBuilder) ->
+                 Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u dstTy (Builtin.fst res) (Builtin.snd res))
+coerceViaCrash loc info _ _ _ b0 = map (\r => (r ** MkCoercedVal)) (emitCall loc info [] b0)
+
+export
+coerceViaClosWrapRt : {0 b0, b1, b2, b3 : FnBuilder} ->
+                      {0 argU, capU, argU', rawRes : UOpId} ->
+                      {0 sArgTy, dArgTy : Ty} -> {0 dMode : OwnershipMode} ->
+                      Loc -> (srcH, dstH : ClosHandle) -> (u : UOpId) ->
+                      (res' : UOpId) -> (b4 : FnBuilder) ->
+                      (0 dstBind : dstH.closBinder = RuntimeBinder dArgTy dMode) ->
+                      (0 srcBind : srcH.closBinder = RuntimeBinder sArgTy dMode) ->
+                      (0 entered : enterLambda loc dstH [(u, TClosure srcH.closId)] b0 = Right ([argU, capU], b1)) ->
+                      (0 argC : CoercedVal b1 argU sArgTy argU' b2) ->
+                      (0 appOk : emitApplyHandle srcH capU [argU'] b2 = Right (rawRes, b3)) ->
+                      (0 retC : CoercedVal b3 rawRes dstH.retTy res' b4) ->
+                      Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TClosure dstH.closId) (Builtin.fst res) (Builtin.snd res))
+coerceViaClosWrapRt loc _ _ _ res' b4 _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (finishBody loc (YieldValue res', b4))
+
+export
+coerceViaClosWrapEr : {0 b0, b1, b2 : FnBuilder} ->
+                      {0 capU, rawRes : UOpId} ->
+                      Loc -> (srcH, dstH : ClosHandle) -> (u : UOpId) ->
+                      (res' : UOpId) -> (b3 : FnBuilder) ->
+                      (0 dstBind : dstH.closBinder = ErasedBinder) ->
+                      (0 srcBind : srcH.closBinder = ErasedBinder) ->
+                      (0 entered : enterLambda loc dstH [(u, TClosure srcH.closId)] b0 = Right ([capU], b1)) ->
+                      (0 appOk : emitApplyHandle srcH capU [] b1 = Right (rawRes, b2)) ->
+                      (0 retC : CoercedVal b2 rawRes dstH.retTy res' b3) ->
+                      Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TClosure dstH.closId) (Builtin.fst res) (Builtin.snd res))
+coerceViaClosWrapEr loc _ _ _ res' b3 _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (finishBody loc (YieldValue res', b3))
+
+export
+coerceViaMemoWrap : {0 b0, b1, b2 : FnBuilder} ->
+                    {0 capU, forced : UOpId} ->
+                    {0 srcInner, dstInner : Ty} -> {0 forceLoc : Loc} ->
+                    Loc -> (u : UOpId) ->
+                    (res' : UOpId) -> (b3 : FnBuilder) ->
+                    (0 entered : enterMemo loc dstInner [(u, TMemo srcInner)] b0 = Right ([capU], b1)) ->
+                    (0 fOk : emitMemoForce forceLoc capU b1 = Right (forced, srcInner, b2)) ->
+                    (0 retC : CoercedVal b2 forced dstInner res' b3) ->
+                    Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TMemo dstInner) (Builtin.fst res) (Builtin.snd res))
+coerceViaMemoWrap loc _ res' b3 _ _ _ = map (\r => (r ** MkCoercedVal)) (finishBody loc (YieldValue res', b3))
+
+||| Unwrap `let`/`plet` chains around an elaborator-inserted `Delay` (`ByElaborator`).
+||| Explicit source `Delay` (`InSource`) keeps outer `let` bindings eager.
+public export
+unwrapDelayedLet : Term vars -> Maybe (Term vars)
+unwrapDelayedLet (TDelay _ (MkDelaying _ ByElaborator) _ a) = Just a
+unwrapDelayedLet (Bind bfc x b@(Let {}) sc)  = Bind bfc x b <$> unwrapDelayedLet sc
+unwrapDelayedLet (Bind bfc x b@(PLet {}) sc) = Bind bfc x b <$> unwrapDelayedLet sc
+unwrapDelayedLet _                           = Nothing
+
+||| Exact, total, O(N) application-spine witness tying `tm` to its real head
+||| and argument list without assuming identical `FC` across `App` nodes.
+public export
+data UnwoundApp : Term vs -> List (Term vs) -> Term vs -> List (Term vs) -> Type where
+  UnwindStop : UnwoundApp tm acc tm acc
+  UnwindStep : UnwoundApp f (a :: acc) h args -> UnwoundApp (App fc f a) acc h args
+
+public export
+unwindAppProof : (tm : Term vs) -> (acc : List (Term vs)) ->
+                 (h : Term vs ** args : List (Term vs) ** UnwoundApp tm acc h args)
+unwindAppProof (App _ f a) acc =
+  let (h ** args ** prf) = unwindAppProof f (a :: acc)
+  in (h ** args ** UnwindStep prf)
+unwindAppProof tm acc = (tm ** acc ** UnwindStop)
+
 -- Literals, unit terms, impossible, coercion, and lift-to-tail.
 export
 compileLiftTail : LoweredTerm w env tgt tm b0 DestExpr (u, b1) -> LoweredTerm w env tgt tm b0 DestTail (YieldValue u, b1)
@@ -3823,6 +3912,20 @@ compileLit : (fc : FC) -> (c : Constant) -> (cv : ConstVal) ->
              (b0 : FnBuilder) -> (m : CallDest) ->
              LoweredTerm w env tgt (PrimVal fc c) b0 m (liftCallOut m (emitConst cv b0))
 compileLit _ _ _ _ _ _ _ = MkLoweredTerm
+
+export
+compileDoubleLit : (fc : FC) -> (d : Double) -> (bits : Bits64) ->
+                   (0 _ : DoubleBits d bits) -> (0 _ : targetTy tgt = TF64) ->
+                   (b0 : FnBuilder) -> (m : CallDest) ->
+                   LoweredTerm w env tgt (PrimVal fc (Db d)) b0 m (liftCallOut m (emitConst (CF64 bits) b0))
+compileDoubleLit _ _ _ _ _ _ _ = MkLoweredTerm
+
+export
+compilePrimUnitLit : (fc : FC) -> (c : Constant) ->
+                     (0 _ : constToUOp c = Nothing) -> (0 _ : targetTy tgt = TUnit) ->
+                     (b0 : FnBuilder) -> (m : CallDest) ->
+                     LoweredTerm w env tgt (PrimVal fc c) b0 m (liftCallOut m (emitConst CUnit b0))
+compilePrimUnitLit _ _ _ _ _ _ = MkLoweredTerm
 
 export
 compileImpossible : (fc : FC) -> (loc : Loc) -> (b0 : FnBuilder) ->
@@ -3966,14 +4069,184 @@ compilePLet : BoundVal w env rig val b0 lv b1 ->
 compilePLet _ _ = MkLoweredTerm
 
 export
+compileLetUnusedInert : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                        {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                        {0 bfc, lfc : FC} -> {0 rig : RigCount} ->
+                        {0 val, ty : Term vs} -> {0 sc : Term (x :: vs)} ->
+                        {0 b0 : FnBuilder} -> {0 m : CallDest} -> {0 out : CallOut m} ->
+                        (0 notLin : isLinear rig = False) ->
+                        (0 unused : NatSet.elem 0 (liveFreeIndicesSet 0 sc) = False) ->
+                        LoweredTerm w (LCons {x} (VStatic (substStaticEnv env val)) env) tgt sc b0 m out ->
+                        LoweredTerm w env tgt (Bind bfc x (Let lfc rig val ty) sc) b0 m out
+compileLetUnusedInert _ _ _ = MkLoweredTerm
+
+export
+compilePLetUnusedInert : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                         {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                         {0 bfc, lfc : FC} -> {0 rig : RigCount} ->
+                         {0 val, ty : Term vs} -> {0 sc : Term (x :: vs)} ->
+                         {0 b0 : FnBuilder} -> {0 m : CallDest} -> {0 out : CallOut m} ->
+                         (0 notLin : isLinear rig = False) ->
+                         (0 unused : NatSet.elem 0 (liveFreeIndicesSet 0 sc) = False) ->
+                         LoweredTerm w (LCons {x} (VStatic (substStaticEnv env val)) env) tgt sc b0 m out ->
+                         LoweredTerm w env tgt (Bind bfc x (PLet lfc rig val ty) sc) b0 m out
+compilePLetUnusedInert _ _ _ = MkLoweredTerm
+
+export
+compileLetDeferredMemo : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                         {0 env : LocalEnv vs} -> {0 innerEnv : LocalEnv vs} ->
+                         {0 bfc, lfc : FC} -> {0 rig : RigCount} ->
+                         {0 val, ty : Term vs} -> {0 sc, body : Term (x :: vs)} ->
+                         {0 resTy : Ty} -> {0 caps : List (UOpId, Ty)} -> {0 pIds : List UOpId} ->
+                         {0 b0, b1 : FnBuilder} ->
+                         Loc -> (bodyEnd : RegionEnd) ->
+                         (0 notLin : isLinear rig = False) ->
+                         (0 unw : unwrapDelayedLet sc = Just body) ->
+                         (0 ent : enterMemo loc resTy caps b0 = Right (pIds, b1)) ->
+                         LoweredTerm w innerEnv (TargetReturn resTy) (Bind bfc x (Let lfc rig val ty) body) b1 DestTail bodyEnd ->
+                         Either FrontErr (res : (UOpId, FnBuilder) ** LoweredTerm w env (TargetReturn (TMemo resTy)) (Bind bfc x (Let lfc rig val ty) sc) b0 DestExpr res)
+compileLetDeferredMemo loc bodyEnd _ _ _ _ = map (\r => (r ** MkLoweredTerm)) (finishBody loc bodyEnd)
+
+export
+compilePLetDeferredMemo : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                          {0 env : LocalEnv vs} -> {0 innerEnv : LocalEnv vs} ->
+                          {0 bfc, lfc : FC} -> {0 rig : RigCount} ->
+                          {0 val, ty : Term vs} -> {0 sc, body : Term (x :: vs)} ->
+                          {0 resTy : Ty} -> {0 caps : List (UOpId, Ty)} -> {0 pIds : List UOpId} ->
+                          {0 b0, b1 : FnBuilder} ->
+                          Loc -> (bodyEnd : RegionEnd) ->
+                          (0 notLin : isLinear rig = False) ->
+                          (0 unw : unwrapDelayedLet sc = Just body) ->
+                          (0 ent : enterMemo loc resTy caps b0 = Right (pIds, b1)) ->
+                          LoweredTerm w innerEnv (TargetReturn resTy) (Bind bfc x (PLet lfc rig val ty) body) b1 DestTail bodyEnd ->
+                          Either FrontErr (res : (UOpId, FnBuilder) ** LoweredTerm w env (TargetReturn (TMemo resTy)) (Bind bfc x (PLet lfc rig val ty) sc) b0 DestExpr res)
+compilePLetDeferredMemo loc bodyEnd _ _ _ _ = map (\r => (r ** MkLoweredTerm)) (finishBody loc bodyEnd)
+
+export
 compileBeta : BoundVal w env rig a b0 lv b1 ->
               LoweredTerm w (LCons {x} lv env) tgt sc b1 m out ->
               LoweredTerm w env tgt (App afc (Bind bfc x (Lam lfc rig info dom) sc) a) b0 m out
 compileBeta _ _ = MkLoweredTerm
 
 export
+compileBetaSpine : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                   {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                   {0 tm : Term vs} -> {0 fc, bfc, lfc : FC} -> {0 rig : RigCount} ->
+                   {0 info : PiInfo (Term vs)} -> {0 dom, a : Term vs} -> {0 sc : Term (x :: vs)} ->
+                   {0 as : List (Term vs)} -> {0 b0, b1 : FnBuilder} -> {0 lv : LocalVal} ->
+                   {0 m : CallDest} -> {0 out : CallOut m} ->
+                   (0 sp : UnwoundApp tm [] (Bind bfc x (Lam lfc rig info dom) sc) (a :: as)) ->
+                   BoundVal w env rig a b0 lv b1 ->
+                   LoweredTerm w (LCons {x} lv env) tgt (apply fc sc (map (weakenTerm {x} {vs}) as)) b1 m out ->
+                   LoweredTerm w env tgt tm b0 m out
+compileBetaSpine _ _ _ = MkLoweredTerm
+
+export
+compileLetApp : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                {0 tm : Term vs} -> {0 fc, bfc, lfc : FC} -> {0 rig : RigCount} ->
+                {0 val, ty : Term vs} -> {0 sc : Term (x :: vs)} ->
+                {0 args : List (Term vs)} -> {0 b0, b1 : FnBuilder} -> {0 lv : LocalVal} ->
+                {0 m : CallDest} -> {0 out : CallOut m} ->
+                (0 sp : UnwoundApp tm [] (Bind bfc x (Let lfc rig val ty) sc) args) ->
+                BoundVal w env rig val b0 lv b1 ->
+                LoweredTerm w (LCons {x} lv env) tgt (apply fc sc (map (weakenTerm {x} {vs}) args)) b1 m out ->
+                LoweredTerm w env tgt tm b0 m out
+compileLetApp _ _ _ = MkLoweredTerm
+
+export
+compilePLetApp : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                 {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                 {0 tm : Term vs} -> {0 fc, bfc, lfc : FC} -> {0 rig : RigCount} ->
+                 {0 val, ty : Term vs} -> {0 sc : Term (x :: vs)} ->
+                 {0 args : List (Term vs)} -> {0 b0, b1 : FnBuilder} -> {0 lv : LocalVal} ->
+                 {0 m : CallDest} -> {0 out : CallOut m} ->
+                 (0 sp : UnwoundApp tm [] (Bind bfc x (PLet lfc rig val ty) sc) args) ->
+                 BoundVal w env rig val b0 lv b1 ->
+                 LoweredTerm w (LCons {x} lv env) tgt (apply fc sc (map (weakenTerm {x} {vs}) args)) b1 m out ->
+                 LoweredTerm w env tgt tm b0 m out
+compilePLetApp _ _ _ = MkLoweredTerm
+
+export
+compileLetAppUnusedInert : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                           {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                           {0 tm : Term vs} -> {0 fc, bfc, lfc : FC} -> {0 rig : RigCount} ->
+                           {0 val, ty : Term vs} -> {0 sc : Term (x :: vs)} ->
+                           {0 args : List (Term vs)} -> {0 b0 : FnBuilder} ->
+                           {0 m : CallDest} -> {0 out : CallOut m} ->
+                           (0 sp : UnwoundApp tm [] (Bind bfc x (Let lfc rig val ty) sc) args) ->
+                           (0 notLin : isLinear rig = False) ->
+                           (0 unused : NatSet.elem 0 (liveFreeIndicesSet 0 (apply fc sc (map (weakenTerm {x} {vs}) args))) = False) ->
+                           LoweredTerm w (LCons {x} (VStatic (substStaticEnv env val)) env) tgt (apply fc sc (map (weakenTerm {x} {vs}) args)) b0 m out ->
+                           LoweredTerm w env tgt tm b0 m out
+compileLetAppUnusedInert _ _ _ _ = MkLoweredTerm
+
+export
+compilePLetAppUnusedInert : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                            {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                            {0 tm : Term vs} -> {0 fc, bfc, lfc : FC} -> {0 rig : RigCount} ->
+                            {0 val, ty : Term vs} -> {0 sc : Term (x :: vs)} ->
+                            {0 args : List (Term vs)} -> {0 b0 : FnBuilder} ->
+                            {0 m : CallDest} -> {0 out : CallOut m} ->
+                            (0 sp : UnwoundApp tm [] (Bind bfc x (PLet lfc rig val ty) sc) args) ->
+                            (0 notLin : isLinear rig = False) ->
+                            (0 unused : NatSet.elem 0 (liveFreeIndicesSet 0 (apply fc sc (map (weakenTerm {x} {vs}) args))) = False) ->
+                            LoweredTerm w (LCons {x} (VStatic (substStaticEnv env val)) env) tgt (apply fc sc (map (weakenTerm {x} {vs}) args)) b0 m out ->
+                            LoweredTerm w env tgt tm b0 m out
+compilePLetAppUnusedInert _ _ _ _ = MkLoweredTerm
+
+export
 compileAs : LoweredTerm w env tgt p b0 m out -> LoweredTerm w env tgt (As afc u a p) b0 m out
 compileAs _ = MkLoweredTerm
+
+export
+compileAsApp : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+               {0 tm, a, p : Term vs} -> {0 fc, afc : FC} -> {0 u : _} ->
+               {0 args : List (Term vs)} -> {0 b0 : FnBuilder} -> {0 m : CallDest} -> {0 out : CallOut m} ->
+               (0 sp : UnwoundApp tm [] (As afc u a p) args) ->
+               LoweredTerm w env tgt (apply fc p args) b0 m out ->
+               LoweredTerm w env tgt tm b0 m out
+compileAsApp _ _ = MkLoweredTerm
+
+export
+compileLocalStaticApp : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 nm : Name} ->
+                        {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                        {0 tm : Term vs} -> {0 fc, lfc : FC} -> {0 hint : Maybe Bool} ->
+                        {0 idx : Nat} -> {0 p : IsVar nm idx vs} ->
+                        {0 sTm : ClosedTerm} -> {0 args : List (Term vs)} ->
+                        {0 b0 : FnBuilder} -> {0 m : CallDest} -> {0 out : CallOut m} ->
+                        (0 sp : UnwoundApp tm [] (Local lfc hint idx p) args) ->
+                        (0 isStat : lookupLocal idx env p = VStatic sTm) ->
+                        LoweredTerm w env tgt (apply fc (weakenClosed env sTm) args) b0 m out ->
+                        LoweredTerm w env tgt tm b0 m out
+compileLocalStaticApp _ _ _ = MkLoweredTerm
+
+export
+compileLocalStaticCapApp : {0 w : CheckedWorld} -> {0 vs, ws : Scope} -> {0 nm : Name} ->
+                           {0 env : LocalEnv vs} -> {0 extEnv : LocalEnv ws} -> {0 tgt : LowerTarget} ->
+                           {0 tm : Term vs} -> {0 fc, lfc : FC} -> {0 hint : Maybe Bool} ->
+                           {0 idx : Nat} -> {0 p : IsVar nm idx vs} ->
+                           {0 capTm : ClosedTerm} -> {0 capVals : List (UOpId, Ty)} ->
+                           {0 args : List (Term vs)} -> {0 bodyTm : Term ws} -> {0 wArgs : List (Term ws)} ->
+                           {0 b0 : FnBuilder} -> {0 m : CallDest} -> {0 out : CallOut m} ->
+                           (0 sp : UnwoundApp tm [] (Local lfc hint idx p) args) ->
+                           (0 isCap : lookupLocal idx env p = VStaticCap capTm capVals) ->
+                           PeeledCaps env (weakenClosed env capTm) capVals args (MkPeeled ws extEnv bodyTm wArgs) ->
+                           LoweredTerm w extEnv tgt (apply fc bodyTm wArgs) b0 m out ->
+                           LoweredTerm w env tgt tm b0 m out
+compileLocalStaticCapApp _ _ _ _ = MkLoweredTerm
+
+export
+compileLocalErasedApp : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 nm : Name} ->
+                        {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                        {0 tm : Term vs} -> {0 lfc : FC} -> {0 hint : Maybe Bool} ->
+                        {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 args : List (Term vs)} ->
+                        (0 sp : UnwoundApp tm [] (Local lfc hint idx p) args) ->
+                        (0 isEr : lookupLocal idx env p = VErased) ->
+                        (0 isUnit : targetTy tgt = TUnit) ->
+                        (b0 : FnBuilder) -> (m : CallDest) ->
+                        LoweredTerm w env tgt tm b0 m (liftCallOut m (emitConst CUnit b0))
+compileLocalErasedApp _ _ _ _ _ = MkLoweredTerm
 
 -- Lambda & Memo producers (real `enterLambda`/`enterMemo` + `finishBody`).
 export
@@ -3987,6 +4260,15 @@ compileLambdaClos : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
                     LoweredTerm w bodyEnv (TargetReturn h.retTy) sc b1 DestTail bodyEnd ->
                     Either FrontErr (res : (UOpId, FnBuilder) ** LoweredTerm w env (TargetReturn (TClosure h.closId)) (Bind bfc x (Lam lfc rig info dom) sc) b0 DestExpr res)
 compileLambdaClos loc _ _ _ bodyEnd _ _ = map (\r => (r ** MkLoweredTerm)) (finishBody loc bodyEnd)
+
+export
+compileLambdaUnit : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 x : Name} ->
+                    {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                    {0 bfc, lfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
+                    {0 dom : Term vs} -> {0 sc : Term (x :: vs)} ->
+                    (0 isUnit : targetTy tgt = TUnit) -> (b0 : FnBuilder) -> (m : CallDest) ->
+                    LoweredTerm w env tgt (Bind bfc x (Lam lfc rig info dom) sc) b0 m (liftCallOut m (emitConst CUnit b0))
+compileLambdaUnit _ _ _ = MkLoweredTerm
 
 export
 compileMemoDelay : {0 w : CheckedWorld} -> {0 vs : Scope} ->
@@ -4008,33 +4290,76 @@ compileMemoForce : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv v
                    Either FrontErr (res : (UOpId, FnBuilder) ** LoweredTerm w env (TargetReturn resTy) (TForce ffc r inner) b0 DestExpr res)
 compileMemoForce loc tU b1' _ _ = map (\(u, _, b2) => ((u, b2) ** MkLoweredTerm)) (emitMemoForce loc tU b1')
 
+export
+compileForceDelay : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                    {0 tgt : LowerTarget} -> {0 tm, tyTm, body : Term vs} ->
+                    {0 fc, ffc, dfc : FC} -> {0 r : LazyReason} -> {0 dr : Delaying} ->
+                    {0 args : List (Term vs)} -> {0 b0 : FnBuilder} ->
+                    {0 m : CallDest} -> {0 out : CallOut m} ->
+                    (0 sp : UnwoundApp tm [] (TForce ffc r (TDelay dfc dr tyTm body)) args) ->
+                    LoweredTerm w env tgt (apply fc body args) b0 m out ->
+                    LoweredTerm w env tgt tm b0 m out
+compileForceDelay _ _ = MkLoweredTerm
+
+export
+compileTyConApp : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                  {0 tgt : LowerTarget} -> {0 tm : Term vs} -> {0 rfc : FC} ->
+                  {0 ar : Nat} -> {0 tn : Name} -> {0 args : List (Term vs)} ->
+                  {0 tys : List Ty} -> {0 uids : List UOpId} -> {0 b0, b1 : FnBuilder} ->
+                  (0 sp : UnwoundApp tm [] (Ref rfc (TyCon ar) tn) args) ->
+                  (0 isUnit : targetTy tgt = TUnit) ->
+                  LoweredArgList w env args tys b0 uids b1 ->
+                  (m : CallDest) ->
+                  LoweredTerm w env tgt tm b0 m (liftCallOut m (emitConst CUnit b1))
+compileTyConApp _ _ _ _ = MkLoweredTerm
+
 -- Constructors (exact 1-to-1 `LoweredConArgs` against `ci.erasedPos`/`ci.fieldTys`).
 export
 compileCon : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-             {0 rfc : FC} -> {0 tag : Int} -> {0 ar : Nat} -> {0 dn : Name} -> {0 args : List (Term vs)} ->
+             {0 tm : Term vs} -> {0 rfc : FC} -> {0 tag : Int} -> {0 ar : Nat} -> {0 dn : Name} -> {0 args : List (Term vs)} ->
              {0 b0 : FnBuilder} ->
+             (0 sp : UnwoundApp tm [] (Ref rfc (DataCon tag ar) dn) args) ->
              (loc : Loc) -> (ci : CtorInfo) -> (0 _ : ci.ctorName = dn) ->
              (uids : List UOpId) -> (b1 : FnBuilder) ->
              LoweredConArgs w env ci.erasedPos ci.fieldTys args b0 uids b1 ->
              (m : CallDest) ->
-             Either FrontErr (out : CallOut m ** LoweredTerm w env tgt (apply rfc (Ref rfc (DataCon tag ar) dn) args) b0 m out)
-compileCon loc ci _ uids b1 _ m = map (\r => (liftCallOut m r ** MkLoweredTerm)) (emitCon loc ci uids b1)
+             Either FrontErr (out : CallOut m ** LoweredTerm w env tgt tm b0 m out)
+compileCon _ loc ci _ uids b1 _ m = map (\r => (liftCallOut m r ** MkLoweredTerm)) (emitCon loc ci uids b1)
 
 -- Calls: `compileDirectCall` binds exact `Declaration`, `SpecializedRef`,
 -- `LoweredCallArgs`, and `info.retTy = targetTy tgt`.
 export
 compileDirectCall : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
                     {0 tgt : LowerTarget} -> {0 execIO : Bool} -> {0 binds : List ParamBind} ->
-                    {0 rfc : FC} -> {0 fn : Name} -> {0 args : List (Term vs)} -> {0 b0 : FnBuilder} ->
+                    {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} -> {0 args : List (Term vs)} -> {0 b0 : FnBuilder} ->
+                    (0 sp : UnwoundApp tm [] (Ref rfc Func fn) args) ->
                     (loc : Loc) -> (0 decl : Declaration w gd) -> (0 _ : declarationName decl = fn) ->
                     (info : FnInfo) -> (0 ref : SpecializedRef w decl execIO binds info) ->
                     (0 _ : info.retTy = targetTy tgt) ->
                     (uids : List UOpId) -> (b1 : FnBuilder) ->
                     LoweredCallArgs w env binds args b0 uids b1 ->
                     (m : CallDest) ->
-                    Either FrontErr (out : CallOut m ** LoweredTerm w env tgt (apply rfc (Ref rfc Func fn) args) b0 m out)
-compileDirectCall loc _ _ info _ _ uids b1 _ DestTail = Right ((TailTo info uids, b1) ** MkLoweredTerm)
-compileDirectCall loc _ _ info _ _ uids b1 _ DestExpr = map (\r => (r ** MkLoweredTerm)) (emitCall loc info uids b1)
+                    Either FrontErr (out : CallOut m ** LoweredTerm w env tgt tm b0 m out)
+compileDirectCall _ loc _ _ info _ _ uids b1 _ DestTail = Right ((TailTo info uids, b1) ** MkLoweredTerm)
+compileDirectCall _ loc _ _ info _ _ uids b1 _ DestExpr = map (\r => (r ** MkLoweredTerm)) (emitCall loc info uids b1)
+
+export
+compileRewrittenCall : {0 w : CheckedWorld} -> {0 ruleGd : GlobalDef} -> {0 ruleRoots : List (DeclHandle w)} ->
+                       {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                       {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} ->
+                       {0 binds : List ParamBind} -> {0 args : List (Term vs)} ->
+                       {0 aUids : List UOpId} -> {0 b0, b1, b2 : FnBuilder} ->
+                       {0 m : CallDest} -> {0 out : CallOut m} ->
+                       (0 ruleDecl : Declaration w ruleGd) ->
+                       (0 ruleTrusted : TrustedClosure w ruleRoots) ->
+                       (0 sp : UnwoundApp tm [] (Ref rfc Func fn) args) ->
+                       LoweredCallArgs w env binds args b0 aUids b1 ->
+                       (0 resOk : case m of
+                                    DestExpr => (resU : UOpId ** (out = (resU, b2), tyOfNode b2 resU = Just (targetTy tgt)))
+                                    DestTail => Either (resU : UOpId ** (out = (YieldValue resU, b2), tyOfNode b2 resU = Just (targetTy tgt)))
+                                                       (rhsInfo : FnInfo ** rhsArgs : List UOpId ** (out = (TailTo rhsInfo rhsArgs, b2), rhsInfo.retTy = targetTy tgt))) ->
+                       LoweredTerm w env tgt tm b0 m out
+compileRewrittenCall _ _ _ _ _ = MkLoweredTerm
 
 -- Sealed `HookAction` issued ONLY by `Front.Builder` primitive/hook emitters.
 export
@@ -4090,71 +4415,91 @@ resolvePrimBinding w fn = do
 
 export
 compilePrimCall : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
-                  {0 tgt : LowerTarget} -> {0 rfc : FC} -> {0 fn : Name} ->
+                  {0 tgt : LowerTarget} -> {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} ->
                   {0 arity : Nat} -> {0 pfn : PrimFn arity} ->
                   {0 args : List (Term vs)} -> {0 b0, b1 : FnBuilder} ->
                   {0 uids : List UOpId} -> {0 loc : Loc} -> {0 res : (UOpId, FnBuilder)} ->
+                  (0 sp : UnwoundApp tm [] (Ref rfc Func fn) args) ->
                   (0 prim : PrimBinding w fn pfn) ->
                   LoweredArgList w env args (primArgTys pfn) b0 uids b1 ->
                   HookAction loc uids (targetTy tgt) b1 res ->
                   (m : CallDest) ->
-                  LoweredTerm w env tgt (apply rfc (Ref rfc Func fn) args) b0 m (liftCallOut m res)
-compilePrimCall _ _ _ _ = MkLoweredTerm
+                  LoweredTerm w env tgt tm b0 m (liftCallOut m res)
+compilePrimCall _ _ _ _ _ = MkLoweredTerm
+
+export
+compileCrashTail : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                   {0 tgt : LowerTarget} -> {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} ->
+                   {0 args : List (Term vs)} -> {0 b0, b1 : FnBuilder} ->
+                   {0 end : RegionEnd} ->
+                   (0 prim : PrimBinding w fn Crash) ->
+                   (0 sp : UnwoundApp tm [] (Ref rfc Func fn) args) ->
+                   (0 body : Either (loc : Loc ** msgTm : Term vs ** mU : UOpId **
+                                       (Elem msgTm args,
+                                        LoweredTerm w env (TargetReturn TStr) msgTm b0 DestExpr (mU, b1),
+                                        end = (CrashMessage loc mU, b1)))
+                                    (loc : Loc ** (args = [], end = (CrashAt CrashUserMessage loc, b0)))) ->
+                   LoweredTerm w env tgt tm b0 DestTail end
+compileCrashTail _ _ _ = MkLoweredTerm
 
 export
 compileServiceCall : {0 w : CheckedWorld} -> {0 hook : Type} -> {0 imports : RustRegistry} ->
                      {0 sources : Providers hook w imports} -> {0 gd : GlobalDef} ->
                      {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-                     {0 rfc : FC} -> {0 fn : Name} -> {0 sym : BuiltinSym} ->
+                     {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} -> {0 sym : BuiltinSym} ->
                      {0 args : List (Term vs)} -> {0 b0, b1 : FnBuilder} ->
                      {0 uids : List UOpId} -> {0 loc : Loc} -> {0 res : (UOpId, FnBuilder)} ->
+                     (0 sp : UnwoundApp tm [] (Ref rfc Func fn) args) ->
                      (0 decl : Declaration w gd) -> (0 _ : declarationName decl = fn) ->
                      (0 grant : Granted sources decl (Service sym)) ->
                      LoweredArgList w env args (map Builtin.fst (builtinExtSym sym).params) b0 uids b1 ->
                      HookAction loc uids (targetTy tgt) b1 res ->
                      (m : CallDest) ->
-                     LoweredTerm w env tgt (apply rfc (Ref rfc Func fn) args) b0 m (liftCallOut m res)
-compileServiceCall _ _ _ _ _ _ = MkLoweredTerm
+                     LoweredTerm w env tgt tm b0 m (liftCallOut m res)
+compileServiceCall _ _ _ _ _ _ _ = MkLoweredTerm
 
 export
 compileImportCall : {0 w : CheckedWorld} -> {0 hook : Type} -> {0 imports : RustRegistry} ->
                     {0 sources : Providers hook w imports} -> {0 gd : GlobalDef} ->
                     {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-                    {0 rfc : FC} -> {0 fn : Name} -> {0 leaf : RustLeaf} ->
+                    {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} -> {0 leaf : RustLeaf} ->
                     {0 args : List (Term vs)} -> {0 b0, b1 : FnBuilder} ->
                     {0 uids : List UOpId} -> {0 loc : Loc} -> {0 res : (UOpId, FnBuilder)} ->
+                    (0 sp : UnwoundApp tm [] (Ref rfc Func fn) args) ->
                     (0 decl : Declaration w gd) -> (0 _ : declarationName decl = fn) ->
                     (0 grant : Granted sources decl (ImportLeaf leaf)) ->
                     LoweredArgList w env args leaf.operands b0 uids b1 ->
                     HookAction loc uids (targetTy tgt) b1 res ->
                     (m : CallDest) ->
-                    LoweredTerm w env tgt (apply rfc (Ref rfc Func fn) args) b0 m (liftCallOut m res)
-compileImportCall _ _ _ _ _ _ = MkLoweredTerm
+                    LoweredTerm w env tgt tm b0 m (liftCallOut m res)
+compileImportCall _ _ _ _ _ _ _ = MkLoweredTerm
 
 export
 compileLibraryHookCall : {0 w : CheckedWorld} -> {0 hook : Type} -> {0 imports : RustRegistry} ->
                          {0 sources : Providers hook w imports} -> {0 gd : GlobalDef} ->
                          {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-                         {0 rfc : FC} -> {0 fn : Name} -> {0 h : hook} ->
+                         {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} -> {0 h : hook} ->
                          {0 args : List (Term vs)} -> {0 argTys : List Ty} ->
                          {0 b0, b1 : FnBuilder} -> {0 uids : List UOpId} ->
                          {0 loc : Loc} -> {0 res : (UOpId, FnBuilder)} ->
+                         (0 sp : UnwoundApp tm [] (Ref rfc Func fn) args) ->
                          (0 decl : Declaration w gd) -> (0 _ : declarationName decl = fn) ->
                          (0 grant : Granted sources decl (LibraryHook h)) ->
                          LoweredArgList w env args argTys b0 uids b1 ->
                          HookAction loc uids (targetTy tgt) b1 res ->
                          (m : CallDest) ->
-                         LoweredTerm w env tgt (apply rfc (Ref rfc Func fn) args) b0 m (liftCallOut m res)
-compileLibraryHookCall _ _ _ _ _ _ = MkLoweredTerm
+                         LoweredTerm w env tgt tm b0 m (liftCallOut m res)
+compileLibraryHookCall _ _ _ _ _ _ _ = MkLoweredTerm
 
 export
 compileIfBranch : {0 w : CheckedWorld} -> {0 hook : Type} -> {0 imports : RustRegistry} ->
                   {0 sources : Providers hook w imports} -> {0 gd : GlobalDef} ->
                   {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-                  {0 rfc : FC} -> {0 fn : Name} -> {0 h : hook} ->
+                  {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} -> {0 h : hook} ->
                   {0 tyArg, c, tRaw, fRaw, t, f : Term vs} ->
                   {0 b0, b1, b2, b3 : FnBuilder} -> {0 cU : UOpId} ->
                   {0 tEnd, fEnd : RegionEnd} -> {0 tArm, fArm : RegionId} ->
+                  (0 sp : UnwoundApp tm [] (Ref rfc Func fn) [tyArg, c, tRaw, fRaw]) ->
                   (0 decl : Declaration w gd) -> (0 _ : declarationName decl = fn) ->
                   (0 grant : Granted sources decl (LibraryHook h)) ->
                   LoweredTerm w env (TargetReturn TBool) c b0 DestExpr (cU, b1) ->
@@ -4162,8 +4507,8 @@ compileIfBranch : {0 w : CheckedWorld} -> {0 hook : Type} -> {0 imports : RustRe
                   (0 tClosed : finishSubRegion tEnd = Right (tArm, b2)) ->
                   LoweredTerm w env tgt f (enterArm b2) DestTail fEnd ->
                   (0 fClosed : finishSubRegion fEnd = Right (fArm, b3)) ->
-                  LoweredTerm w env tgt (apply rfc (Ref rfc Func fn) [tyArg, c, tRaw, fRaw]) b0 DestTail (BranchOn cU [(1, tArm)] fArm, b3)
-compileIfBranch _ _ _ _ _ _ _ _ = MkLoweredTerm
+                  LoweredTerm w env tgt tm b0 DestTail (BranchOn cU [(1, tArm)] fArm, b3)
+compileIfBranch _ _ _ _ _ _ _ _ _ = MkLoweredTerm
 
 ||| Lower a checked carrier-crossing application directly using a plain
 ||| operand lowerer — zero detached shadow tree.
@@ -4618,6 +4963,94 @@ isPolySumIn : SumRegistry w -> Nat -> Bool
 isPolySumIn reg sid = case IntMap.lookup (cast sid) reg.srEntries of
   Just (MkSumRegEntry _ _ _ (PolyOpen _)) => True
   _ => False
+
+||| Proof-carrying closure and polymorphic-family application spine.
+public export
+data AppliedClosure : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
+                      (0 fnU : UOpId) -> (0 fnTy : Ty) -> (0 args : List (Term vs)) ->
+                      (0 b0 : FnBuilder) -> (0 outU : UOpId) -> (0 outTy : Ty) -> (0 b1 : FnBuilder) -> Type where
+  AppClosNil        : AppliedClosure w env u ty [] b u ty b
+  AppClosEr         : {0 h : ClosHandle} -> {0 a : Term vs} -> {0 rest : List (Term vs)} ->
+                      {0 u, u1, outU : UOpId} -> {0 outTy : Ty} -> {0 b0, b1, b2 : FnBuilder} ->
+                      (0 er : h.closBinder = ErasedBinder) ->
+                      (0 appOk : emitApplyHandle h u [] b0 = Right (u1, b1)) ->
+                      AppliedClosure w env u1 h.retTy rest b1 outU outTy b2 ->
+                      AppliedClosure w env u (TClosure h.closId) (a :: rest) b0 outU outTy b2
+  AppClosRt         : {0 h : ClosHandle} -> {0 dom : Ty} -> {0 mode : OwnershipMode} ->
+                      {0 a : Term vs} -> {0 rest : List (Term vs)} ->
+                      {0 u, aU, u1, outU : UOpId} -> {0 outTy : Ty} -> {0 b0, b1, b2, b3 : FnBuilder} ->
+                      (0 rt : h.closBinder = RuntimeBinder dom mode) ->
+                      LoweredTerm w env (TargetReturn dom) a b0 DestExpr (aU, b1) ->
+                      (0 appOk : emitApplyHandle h u [aU] b1 = Right (u1, b2)) ->
+                      AppliedClosure w env u1 h.retTy rest b2 outU outTy b3 ->
+                      AppliedClosure w env u (TClosure h.closId) (a :: rest) b0 outU outTy b3
+  AppClosPolyStatic : {0 reg : SumRegistry w} -> {0 sid : Nat} -> {0 loc : Loc} ->
+                      {0 siteInfo : FnInfo} -> {0 a : Term vs} -> {0 rest : List (Term vs)} ->
+                      {0 u, u1, outU : UOpId} -> {0 outTy : Ty} -> {0 b0, b1, b2 : FnBuilder} ->
+                      (0 isPoly : isPolySumIn reg sid = True) ->
+                      (0 sigOk : siteInfo.paramTys = [(TSum sid, Owned)]) ->
+                      (0 callOk : emitCall loc siteInfo [u] b0 = Right (u1, b1)) ->
+                      AppliedClosure w env u1 siteInfo.retTy rest b1 outU outTy b2 ->
+                      AppliedClosure w env u (TSum sid) (a :: rest) b0 outU outTy b2
+  AppClosPolyRt     : {0 reg : SumRegistry w} -> {0 sid : Nat} -> {0 loc : Loc} ->
+                      {0 siteInfo : FnInfo} -> {0 dom : Ty} -> {0 mode : OwnershipMode} ->
+                      {0 a : Term vs} -> {0 rest : List (Term vs)} ->
+                      {0 u, aU, u1, outU : UOpId} -> {0 outTy : Ty} -> {0 b0, b1, b2, b3 : FnBuilder} ->
+                      (0 isPoly : isPolySumIn reg sid = True) ->
+                      (0 sigOk : siteInfo.paramTys = [(TSum sid, Owned), (dom, mode)]) ->
+                      LoweredTerm w env (TargetReturn dom) a b0 DestExpr (aU, b1) ->
+                      (0 callOk : emitCall loc siteInfo [u, aU] b1 = Right (u1, b2)) ->
+                      AppliedClosure w env u1 siteInfo.retTy rest b2 outU outTy b3 ->
+                      AppliedClosure w env u (TSum sid) (a :: rest) b0 outU outTy b3
+
+export
+compileApplyHead : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                   {0 tm, h : Term vs} -> {0 args : List (Term vs)} ->
+                   {0 hU, outU : UOpId} -> {0 hTy, outTy : Ty} -> {0 b0, b1, b2 : FnBuilder} ->
+                   (0 sp : UnwoundApp tm [] h args) ->
+                   LoweredTerm w env (TargetReturn hTy) h b0 DestExpr (hU, b1) ->
+                   AppliedClosure w env hU hTy args b1 outU outTy b2 ->
+                   LoweredTerm w env (TargetReturn outTy) tm b0 DestExpr (outU, b2)
+compileApplyHead _ _ _ = MkLoweredTerm
+
+export
+compileLambdaPoly : {0 w : CheckedWorld} -> {0 reg : SumRegistry w} -> {0 sid : Nat} ->
+                    {0 vs : Scope} -> {0 x : Name} -> {0 env : LocalEnv vs} ->
+                    {0 bfc, lfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
+                    {0 dom : Term vs} -> {0 sc : Term (x :: vs)} ->
+                    Loc -> (0 isPoly : isPolySumIn reg sid = True) ->
+                    (ci : CtorInfo) -> (0 inSum : ci.ctorSum = sid) ->
+                    (capUids : List UOpId) -> (b0 : FnBuilder) ->
+                    Either FrontErr (res : (UOpId, FnBuilder) ** LoweredTerm w env (TargetReturn (TSum sid)) (Bind bfc x (Lam lfc rig info dom) sc) b0 DestExpr res)
+compileLambdaPoly loc _ ci _ capUids b0 = map (\r => (r ** MkLoweredTerm)) (emitCon loc ci capUids b0)
+
+export
+compileForceApp : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                  {0 tm, inner : Term vs} -> {0 ffc : FC} -> {0 r : LazyReason} ->
+                  {0 args : List (Term vs)} -> {0 innerTy, outTy : Ty} ->
+                  {0 tU, fU, outU : UOpId} -> {0 b0, b1, b2, b3 : FnBuilder} ->
+                  (0 sp : UnwoundApp tm [] (TForce ffc r inner) args) ->
+                  LoweredTerm w env (TargetReturn (TMemo innerTy)) inner b0 DestExpr (tU, b1) ->
+                  (0 fOk : emitMemoForce loc tU b1 = Right (fU, innerTy, b2)) ->
+                  AppliedClosure w env fU innerTy args b2 outU outTy b3 ->
+                  LoweredTerm w env (TargetReturn outTy) tm b0 DestExpr (outU, b3)
+compileForceApp _ _ _ _ = MkLoweredTerm
+
+export
+compileOverDirectCall : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
+                        {0 execIO : Bool} -> {0 binds : List ParamBind} ->
+                        {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} ->
+                        {0 callArgs, extraArgs : List (Term vs)} ->
+                        {0 b0, b1, b2, b3 : FnBuilder} -> {0 resU, outU : UOpId} -> {0 outTy : Ty} ->
+                        (0 sp : UnwoundApp tm [] (Ref rfc Func fn) (callArgs ++ extraArgs)) ->
+                        (loc : Loc) -> (0 decl : Declaration w gd) -> (0 _ : declarationName decl = fn) ->
+                        (info : FnInfo) -> (0 ref : SpecializedRef w decl execIO binds info) ->
+                        (uids : List UOpId) ->
+                        LoweredCallArgs w env binds callArgs b0 uids b1 ->
+                        (0 callOk : emitCall loc info uids b1 = Right (resU, b2)) ->
+                        AppliedClosure w env resU info.retTy extraArgs b2 outU outTy b3 ->
+                        LoweredTerm w env (TargetReturn outTy) tm b0 DestExpr (outU, b3)
+compileOverDirectCall _ _ _ _ _ _ _ _ _ _ = MkLoweredTerm
 
 export
 unionMatches : SumRegistry w -> Nat -> Name -> List Ty -> Bool
