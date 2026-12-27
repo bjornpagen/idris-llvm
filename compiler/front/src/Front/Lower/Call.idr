@@ -27,6 +27,7 @@ import Data.Maybe
 import Data.Nat
 import Data.String
 import Data.Vect
+import Decidable.Equality
 import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
@@ -171,19 +172,19 @@ decEqListTy (x :: xs) (y :: ys) = do
 decEqListTy _ _ = Nothing
 
 mutual
-  coerceFields : {0 loc : Loc} -> FC -> Basis -> (srcP : UOpId) -> (sCtor : CtorInfo) -> (i : Nat) ->
+  coerceFields : (loc : Loc) -> FC -> Basis -> (srcP : UOpId) -> (sCtor : CtorInfo) -> (i : Nat) ->
                  (pairs : List ((ClosedTerm, Ty), (ClosedTerm, Ty))) -> (b0 : FnBuilder) ->
                  LowerM (res : (List UOpId, FnBuilder) **
                    TransportFields loc b0 (Builtin.snd res) sCtor srcP i (map (Builtin.snd . Builtin.snd) pairs) (Builtin.fst res))
-  coerceFields _ _ _ _ _ [] b = ok (([], b) ** TFieldsNil)
-  coerceFields fc basis srcP sCtor i (((sTm, sTy), (dTm, dTy)) :: rest) b0 =
+  coerceFields _ _ _ _ _ _ [] b = ok (([], b) ** TFieldsNil)
+  coerceFields loc fc basis srcP sCtor i (((sTm, sTy), (dTm, dTy)) :: rest) b0 =
     case checkE (emitField loc sCtor i srcP b0) of
       Left err => failE err
       Right (Element (fU, b1) fldEq) =>
         bindL (coerceTransport fc basis fU sTm sTy dTm dTy b1) $ \(fU', b2) =>
           case (checkTyEq b2 fU' dTy, checkSameFn b2 b1) of
             (Just tyEq, Just fnEq) =>
-              bindL (coerceFields {loc} fc basis srcP sCtor (S i) rest b2) $ \((fs, b3) ** restPrf) =>
+              bindL (coerceFields loc fc basis srcP sCtor (S i) rest b2) $ \((fs, b3) ** restPrf) =>
                 ok ((fU' :: fs, b3) ** TFieldsCons fldEq tyEq fnEq restPrf)
             _ => failE (refuse RefType fc "transported field failed type or function identity check"
                           "report this internal sum transport mismatch")
@@ -214,7 +215,7 @@ mutual
           Right src <- transportFields fc srcTyTm sCtor | Left err => failE err
           Right dst <- transportFields fc dstTyTm dCtor | Left err => failE err
           let pairs = zip src dst
-          bindL (coerceFields {loc} fc basis srcP sCtor 0 pairs (enterArm b0)) $ \(MkDPair (fUids, b1) flds) =>
+          bindL (coerceFields loc fc basis srcP sCtor 0 pairs (enterArm b0)) $ \(MkDPair (fUids, b1) flds) =>
             case checkE (emitCon loc dCtor fUids b1) of
               Left err => failE err
               Right (Element (u, b2) built) =>
@@ -264,13 +265,15 @@ mutual
         info <- newFn "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId)
         initTransport info building key (initFnBuilder info) Refl
     where
-      initTransport : FnInfo -> String -> String -> (init : (List UOpId, FnBuilder)) ->
-                      (0 initEq : initFnBuilder info = init) -> LowerM FnInfo
-      initTransport info building key ([srcP], b0) initEq = do
-        update LSt { fnMap $= StringMap.insert building (SpecPending info)
-                            . StringMap.insert key (SpecPending info) }
+      initTransport : (fnI : FnInfo) -> String -> String -> (init : (List UOpId, FnBuilder)) ->
+                      (0 initEq : initFnBuilder fnI = init) -> LowerM FnInfo
+      initTransport fnI building key ([srcP], b0) initEq = do
+        update LSt { fnMap $= StringMap.insert building (SpecPending fnI)
+                            . StringMap.insert key (SpecPending fnI) }
         let reject : FrontErr -> LowerM FnInfo
-            reject err = update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) } >> failE err
+            reject err = do
+              update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) }
+              failE err
         case srcInfo.ctors of
           [ct] => case findElem (matchTransportDst ct) dstInfo.ctors of
             Nothing => reject (ErrInternal (show ct.ctorName) Misfit)
@@ -278,7 +281,7 @@ mutual
               Right sFs <- transportFields fc srcTyTm ct | Left err => reject err
               Right dFs <- transportFields fc dstTyTm dCtor | Left err => reject err
               let pairs = zip sFs dFs
-              bindL (coerceFields {loc} fc basis srcP ct 0 pairs b0) $ \(MkDPair (fUids, b1) flds) =>
+              bindL (coerceFields loc fc basis srcP ct 0 pairs b0) $ \(MkDPair (fUids, b1) flds) =>
                 case checkE (emitCon loc dCtor fUids b1) of
                   Left err => reject err
                   Right (Element (u, b2) built) =>
@@ -294,9 +297,9 @@ mutual
                             let (_, acc) = sealSumSole srcInfo.sumId dstInfo.sumId inSrc inDst dstSum paramOk retOk initEq (rewrite sym fTysEq in flds) built sealed
                             st' <- get LSt
                             st'.installSupport body acc
-                            update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved info) }
-                            ok info
-                          _ => reject (ErrInternal info.mangledName Misfit)
+                            update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved fnI) }
+                            ok fnI
+                          _ => reject (ErrInternal fnI.mangledName Misfit)
           cs => case checkE (emitTag loc srcP b0) of
             Left err => reject err
             Right (Element (tagU, b1) tagged) =>
@@ -313,10 +316,10 @@ mutual
                             let (_, acc) = sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk initEq tagged armsOk defOk sealed
                             st' <- get LSt
                             st'.installSupport body acc
-                            update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved info) }
-                            ok info
-                          _ => reject (ErrInternal info.mangledName Misfit)
-      initTransport info _ _ _ _ = failE (ErrInternal info.mangledName Misfit)
+                            update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved fnI) }
+                            ok fnI
+                          _ => reject (ErrInternal fnI.mangledName Misfit)
+      initTransport fnI _ _ _ _ = failE (ErrInternal fnI.mangledName Misfit)
 
   ||| The one walk that brings a value to the layout of another type (`Fin 6 -> Fin 1`,
   ||| `(Nat -> Fin 6) -> (Nat -> Fin 1)`, `Maybe (Fin 6) -> Maybe (Fin 1)`). Every number
@@ -423,8 +426,11 @@ coerceUnionVal fc uid actTy expTy b0 = do
             held = numbers info
             asNumber = finStorage expTy && maybe (not (isNil held)) (\ci => any (\arm => arm.ctorId == ci.ctorId) held) member
         case (asNumber, held, member) of
-          (True, [ci@(MkCtorInfo _ _ _ _ _ [] _)], _) => project ci TUnit
-          (True, [ci@(MkCtorInfo _ _ _ _ _ [ty] _)], _) => project ci ty
+          (True, [ci], _) => case ci.fieldTys of
+            []   => project ci TUnit
+            [ty] => project ci ty
+            _    => bindL (ensureUnionFinFn fc info) $ \fn =>
+              bindL (pure (emitCall (fcToLoc fc) fn [uid] b0)) $ \(n, b1) => coerceUnionVal fc n TBig expTy b1
           (True, _, _) => bindL (ensureUnionFinFn fc info) $ \fn =>
             bindL (pure (emitCall (fcToLoc fc) fn [uid] b0)) $ \(n, b1) => coerceUnionVal fc n TBig expTy b1
           (False, _, Just ci) => project ci expTy
