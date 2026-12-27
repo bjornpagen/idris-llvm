@@ -616,6 +616,7 @@ dropToken _ (Just a) h = case tokenPayload a h of
 -- Give up one credit: the owners left beside this one, or `Nothing` when it
 -- was the last and the storage goes. A static drop of a unique value was
 -- proved, so it counts no RC operation.
+public export
 releaseCredit : ValueDropKind -> Addr k -> Nat -> Heap -> Either MachineFault (Maybe Nat, Heap)
 releaseCredit VDUnshare    a Z     _ = Left (FaultUnshareOnUnique a)
 releaseCredit VDUniqueDeep a (S k) _ = Left (FaultBadFreeCount a (S (S k)))
@@ -645,47 +646,51 @@ children {k = Memos t} (Forced v) = [(t ** v)]
 children (Hole v)           = toList v
 
 -- Only a freed object spends a heap step. Captures descend structurally.
-release : Nat -> ValueDropKind -> Val -> Heap -> Either MachineFault Heap
-releaseAll : Nat -> List Val -> Heap -> Either MachineFault Heap
-free : {k : Kind} -> Nat -> Addr k -> Contents k -> Heap -> Either MachineFault Heap
+public export
+evalRelease : Nat -> ValueDropKind -> Val -> Heap -> Either MachineFault Heap
+public export
+evalReleaseAll : Nat -> List Val -> Heap -> Either MachineFault Heap
+public export
+evalFree : {k : Kind} -> Nat -> Addr k -> Contents k -> Heap -> Either MachineFault Heap
 
-releaseAll _ [] h = Right h
-releaseAll bound [v] h = release bound VDFull v h
-releaseAll bound (v :: vs) h = release bound VDFull v h >>= releaseAll bound vs
+evalReleaseAll _ [] h = Right h
+evalReleaseAll bound [v] h = evalRelease bound VDFull v h
+evalReleaseAll bound (v :: vs) h = evalRelease bound VDFull v h >>= evalReleaseAll bound vs
 
-free Z _ _ _ = Left FaultReleaseCycle
-free (S bound) a c h = releaseAll bound (children c) (put a Dead h)
+evalFree Z _ _ _ = Left FaultReleaseCycle
+evalFree (S bound) a c h = evalReleaseAll bound (children c) (put a Dead h)
 
-release bound dk v h with (owns v)
-  release _ _ _ h | Plain = Right h
-  release _ _ _ h | Writer = Right h
-  release _ dk _ _ | Storage _ = Left (FaultTokenDropKind (valueDropToKind dk))
-  release bound _ (_ ** VPlain _ _ vs) h | Inline = releaseAll bound vs h
-  release bound _ (_ ** VClosure _ _ vs) h | Captures = releaseAll bound vs h
-  release _ VDUnshare _ _ | Destination a = Left (FaultUnshareOnUnique a)
-  release bound _ _ h | Destination a = stateAt a h >>= \case
+evalRelease bound dk v h with (owns v)
+  evalRelease _ _ _ h | Plain = Right h
+  evalRelease _ _ _ h | Writer = Right h
+  evalRelease _ dk _ _ | Storage _ = Left (FaultTokenDropKind (valueDropToKind dk))
+  evalRelease bound _ (_ ** VPlain _ _ vs) h | Inline = evalReleaseAll bound vs h
+  evalRelease bound _ (_ ** VClosure _ _ vs) h | Captures = evalReleaseAll bound vs h
+  evalRelease _ VDUnshare _ _ | Destination a = Left (FaultUnshareOnUnique a)
+  evalRelease bound _ _ h | Destination a = stateAt a h >>= \case
     Live _ (Hole Nothing)  => Left (FaultPrematureHoleRead a)
-    Live _ (Hole (Just v)) => free bound a (Hole (Just v)) h
+    Live _ (Hole (Just v)) => evalFree bound a (Hole (Just v)) h
     Static _               => Left (FaultDropStatic a)
     Dead                   => Left (FaultDoubleFree a)
-  release bound dk _ h | Credit a = stateAt a h >>= \case
+  evalRelease bound dk _ h | Credit a = stateAt a h >>= \case
     Dead => Left (FaultDoubleFree a)
     Token _ _ => Left (case dk of VDUnshare => FaultUseAfterFree a; _ => FaultDoubleFree a)
     Static _ => case dk of VDFull => Right h; VDUnshare => Right h; VDUniqueDeep => Left (FaultDropStatic a)
     Live extra c => releaseCredit dk a extra h >>= \case
-      (Nothing, h1) => free bound a c h1
+      (Nothing, h1) => evalFree bound a c h1
       (Just k, h1)  => Right (put a (Live k c) h1)
 
 public export
 isPlainVal : Val -> Bool
 isPlainVal v = case owns v of Plain => True; Writer => True; _ => False
 
+public export
 freeNode : {k : Kind} -> Addr k -> Contents k -> Heap -> Either MachineFault Heap
 freeNode a c h =
   let h1 = put a Dead h
       cs = children c
   in if all isPlainVal cs then Right h1
-     else releaseAll h1.liveAllocCount cs h1
+     else evalReleaseAll h1.liveAllocCount cs h1
 
 public export
 dropVals : List Val -> Heap -> Either MachineFault Heap
@@ -748,7 +753,7 @@ evalReset mode v h = do
     ReleaseFields =>
       let cs = children (Cell tag payload)
       in if all isPlainVal cs then Right (VToken (Just a), stored)
-         else map (VToken (Just a),) (releaseAll stored.liveAllocCount cs stored)
+         else map (VToken (Just a),) (evalReleaseAll stored.liveAllocCount cs stored)
   where
     settle : List Field -> Heap -> Either MachineFault (List Val, Heap)
     settle [] hp = Right ([], hp)
@@ -1186,6 +1191,7 @@ loopResult (Reducing _ sofar) h = (sofar, h)
 extent : {e : Ty} -> Addr (Arrays e) -> Heap -> Either MachineFault (Value (TInt W64 Signed))
 extent a h = map (\(Slots slots, _) => word W64 Signed (cast (length slots))) (contents a h)
 
+public export
 readTag : Site -> (t : Ty) -> List Val -> Heap -> Either MachineFault (Value t)
 readTag _ (TInt W32 Unsigned) [(_ ** VPlain _ cid _)] _ = Right (word W32 Unsigned (cast cid))
 readTag _ (TInt W32 Unsigned) [(_ ** VCell a)] h = map (\(Cell tag _, _) => word W32 Unsigned (cast tag.ctorId)) (contents a h)

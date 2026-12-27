@@ -1212,3 +1212,372 @@ export
 modSimTrans (MkModuleSim sR1 sS1 rOk1) (MkModuleSim sR2 sS2 rOk2) =
   MkModuleSim (trans sR2 sR1) (trans sS2 sS1) $ \rid, isRoot1 =>
     transPair sS1 (rOk1 rid isRoot1) (rOk2 rid (rewrite sR1 in isRoot1))
+
+-- Direct-result transfer and fold-synthesis operational laws (HQ 16:46 UTC)
+
+0 eqNatSelf : (n : Nat) -> (n == n) = True
+eqNatSelf Z = Refl
+eqNatSelf (S k) = eqNatSelf k
+
+0 decEqTyRefl : (t : Ty) -> decEqTy t t = Yes Refl
+decEqTyRefl t with (decEqTy t t)
+  _ | No no = void (no Refl)
+  _ | Yes Refl = Refl
+
+0 setAssocNatRestore : {0 v : Type} -> (n : Nat) -> (old, new : v) -> (rows : List (Nat, v)) ->
+                       lookup n rows = Just old ->
+                       setAssoc n old (setAssoc n new rows) = rows
+setAssocNatRestore _ _ _ [] eq = absurd eq
+setAssocNatRestore n old new ((k, w) :: rest) eq with (n == k) proof p
+  _ | True =
+        let 0 eqNK : n = k
+            eqNK = eqNatTrue n k p
+        in rewrite eqNK in rewrite eqNatSelf k in rewrite justInj eq in Refl
+  _ | False =
+        rewrite p in cong ((k, w) ::) (setAssocNatRestore n old new rest eq)
+
+0 setAssocNatHit : {0 v : Type} -> (n : Nat) -> (val : v) -> (rows : List (Nat, v)) ->
+                   lookup n rows = Just old ->
+                   lookup n (setAssoc n val rows) = Just val
+setAssocNatHit _ _ [] eq = absurd eq
+setAssocNatHit n val ((k, w) :: rest) eq with (n == k) proof p
+  _ | True = rewrite p in Refl
+  _ | False = rewrite p in setAssocNatHit n val rest eq
+
+0 headDropMapWhole : (idx : Nat) -> (vs : List Val) -> (x : Val) ->
+                     head' (drop idx vs) = Just x ->
+                     head' (drop idx (map Whole vs)) = Just (Whole x)
+headDropMapWhole _     []        _ eq = absurd eq
+headDropMapWhole Z     (_ :: _)  _ eq = cong (map Whole) eq
+headDropMapWhole (S k) (_ :: vs) x eq = headDropMapWhole k vs x eq
+
+0 traverseWhole : (vs : List Val) ->
+                  traverse (\case Whole w => Just w; Open _ => Nothing) (map Whole vs) = Just vs
+traverseWhole [] = Refl
+traverseWhole (_ :: vs) = rewrite traverseWhole vs in Refl
+
+0 plainMapWhole : (tag : CtorTag) -> (vs, ps : List Val) -> (h : Heap) ->
+                  Eval.plain tag (map Whole vs) h = Just ps -> ps = vs
+plainMapWhole _ [] _ _ eq = sym (justInj eq)
+plainMapWhole tag (v :: vs) _ h eq with (elem tag.sumId h.uncounted)
+  _ | False = absurd eq
+  _ | True = sym (justInj (trans (sym eq) (traverseWhole (v :: vs))))
+
+0 rowAtLookupWitness : {0 k : Kind} -> {0 a : Addr k} -> {0 s : State k} ->
+                       (rows : List (Nat, (j : Kind ** State j))) ->
+                       rowAt a rows = Right s ->
+                       lookup a.number rows = Just (k ** s)
+rowAtLookupWitness rows eq with (lookup a.number rows) proof lk
+  _ | Nothing = absurd eq
+  _ | Just (kind ** st) =
+        let 0 (Refl ** sEq) = headRowEq (sameKind kind k) eq
+        in rewrite sEq in Refl
+
+0 sameKindRefl : (k : Kind) -> sameKind k k = Just Refl
+sameKindRefl Cells      = Refl
+sameKindRefl (Arrays _) = Refl
+sameKindRefl (Memos _)  = Refl
+sameKindRefl Holes      = Refl
+
+0 rowAtPutHit : {0 k : Kind} -> (a : Addr k) -> (old, new : State k) ->
+                (rows : List (Nat, (j : Kind ** State j))) ->
+                lookup a.number rows = Just (k ** old) ->
+                rowAt a (setAssoc a.number (k ** new) rows) = Right new
+rowAtPutHit {k} a old new rows lk =
+  let 0 lk' = setAssocNatHit a.number (k ** new) rows lk
+      0 sk  = sameKindRefl k
+  in cong (lookupToRow a) lk' `trans` cong (headRowTy (sameKind k k) a) Refl `trans`
+     (rewrite sk in Refl)
+
+export
+0 heapEquivIgnoreCounters : {0 bij : AddrRel} -> {0 h1, h2 : Heap} -> {0 a', r' : Nat} ->
+                            HeapEquiv bij h1 h2 ->
+                            HeapEquiv bij h1 ({ allocsMade := a', rcOpsCount := r' } h2)
+heapEquivIgnoreCounters {h2 = MkHeap _ _ _ _ _ _ _ _} (MkHeapEquiv fn inj tr lv fr ob lc rc) =
+  MkHeapEquiv fn inj tr lv fr ob lc rc
+
+export
+0 dupDropCellCancel : {0 sid : Nat} -> (a : Addr Cells) -> (h : Heap) ->
+                      {0 extra : Nat} -> {0 c : Contents Cells} ->
+                      (0 st : stateAt a h = Right (Live extra c)) ->
+                      (0 cl : heapAddrsClosed h = True) ->
+                      (0 clT : heapTraceClosed h = True) ->
+                      ( (dupVal (TSum sid ** VCell a) h >>= dropVal VDFull (TSum sid ** VCell a))
+                          = Right ({ rcOpsCount $= (S . S) } h)
+                      , HeapEquiv (presentAddrRel h) h ({ rcOpsCount $= (S . S) } h) )
+dupDropCellCancel {sid} a h@(MkHeap nx objs cafs frs tr am rc unc) {extra} {c} st cl clT =
+  let 0 lk : lookup a.number objs = Just (Cells ** Live extra c)
+      lk = rowAtLookupWitness objs st
+      0 putHit : rowAt a (setAssoc a.number (Cells ** Live (S extra) c) objs) = Right (Live (S extra) c)
+      putHit = rowAtPutHit a (Live extra c) (Live (S extra) c) objs lk
+      0 restore : setAssoc a.number (Cells ** Live extra c) (setAssoc a.number (Cells ** Live (S extra) c) objs) = objs
+      restore = setAssocNatRestore a.number (Cells ** Live extra c) (Cells ** Live (S extra) c) objs lk
+      0 stepEq : (dupVal (TSum sid ** VCell a) h >>= dropVal VDFull (TSum sid ** VCell a))
+                   = Right ({ rcOpsCount $= (S . S) } h)
+      stepEq =
+        rewrite st in
+        rewrite putHit in
+        rewrite restore in
+        Refl
+  in (stepEq, heapEquivIgnoreCounters (heapEquivRefl h cl clT))
+
+export
+0 directConTagStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
+                     (conId, tagId, callId : UOpId) -> (r, r2 : RegionId) -> (xs : List UOpId) ->
+                     (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
+                     let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
+                     in ( nextWith oracle prog self (mkStmtNode conId (TSum sid) r xs (InstCon sid cid FreshCell)).node vs h
+                            = Done (Right (vCell, hCell))
+                        , nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
+                            [(TSum sid ** vCell)] hCell
+                            = Done (Right (word W32 Unsigned (cast cid), hCell)) )
+directConTagStep _ _ _ _ _ _ _ _ _ sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc)
+  with (Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
+  _ | Just ps =
+        rewrite decEqTyRefl (TSum sid) in
+        rewrite decEqTyRefl (TInt W32 Unsigned) in
+        (Refl, Refl)
+  _ | Nothing =
+        rewrite decEqTyRefl (TSum sid) in
+        rewrite decEqTyRefl (TInt W32 Unsigned) in
+        rewrite eqNatSelf nx in
+        (Refl, Refl)
+
+export
+0 directConFieldStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
+                       (fldId, callId : UOpId) -> (r2 : RegionId) ->
+                       (sid, cid, idx : Nat) -> (fieldTy : Ty) -> (fv : Value fieldTy) ->
+                       (vs : List Val) -> (h : Heap) ->
+                       (0 hit : head' (drop idx vs) = Just (fieldTy ** fv)) ->
+                       let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
+                       in nextWith oracle prog self
+                            (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
+                            [(TSum sid ** vCell)] hCell
+                          = Done (Right (fv, hCell))
+directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs h@(MkHeap nx objs cafs frs tr am rc unc) hit
+  with (Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
+  _ | Just ps =
+        rewrite plainMapWhole (MkCtorTag sid cid) vs ps h plEq in
+        rewrite hit in
+        rewrite decEqTyRefl fieldTy in
+        Refl
+  _ | Nothing =
+        let 0 hd = headDropMapWhole idx vs (fieldTy ** fv) hit
+        in rewrite eqNatSelf nx in
+           rewrite hd in
+           rewrite decEqTyRefl fieldTy in
+           Refl
+
+export
+0 directFreshCellDropEquiv : (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
+                           (0 nonPlain : Eval.plain (MkCtorTag sid cid) (map Whole vs) h = Nothing) ->
+                           (0 allPlain : all isPlainVal vs = True) ->
+                           (0 cl : heapAddrsClosed h = True) ->
+                           (0 clT : heapTraceClosed h = True) ->
+                           (0 keys : distinctKeysBelow h.next h.objects = True) ->
+                           let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
+                               hAfter = { next $= S, objects $= ((h.next, (Cells ** Dead)) ::), allocsMade $= S, rcOpsCount $= S } h
+                           in ( dropVal VDFull (TSum sid ** vCell) hCell = Right hAfter
+                              , HeapEquiv (presentAddrRel h) h hAfter )
+directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) nonPlain allPlain cl clT keys =
+  let 0 allFieldsPlain : all isPlainVal (map Eval.fieldToVal (map Whole vs)) = True
+      allFieldsPlain = goPlain vs allPlain
+      0 dropEq : dropVal VDFull (TSum sid ** VCell (At nx))
+                   (MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) (map Whole vs)))) :: objs) cafs frs tr (S am) rc unc)
+                   = Right (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S rc) unc)
+      dropEq =
+        rewrite eqNatSelf nx in
+        rewrite allFieldsPlain in
+        Refl
+      0 he : HeapEquiv (presentAddrRel h) h (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S rc) unc)
+      he = heapEquivIgnoreCounters (heapEquivFreshDead {k0 = Cells} h cl clT keys)
+  in rewrite nonPlain in (dropEq, he)
+  where
+    0 goPlain : (xs : List Val) -> all isPlainVal xs = True -> all isPlainVal (map Eval.fieldToVal (map Whole xs)) = True
+    goPlain [] _ = Refl
+    goPlain (x :: xs) ok =
+      let (hx, hxs) = splitAnd ok
+      in rewrite hx in goPlain xs hxs
+
+0 releasePlainIgnored : (bound : Nat) -> (v : Val) -> (h : Heap) ->
+                        isPlainVal v = True ->
+                        evalRelease bound VDFull v h = Right h
+releasePlainIgnored _ v h ok with (owns v)
+  _ | Plain       = Refl
+  _ | Writer      = Refl
+  _ | Credit _    = absurd ok
+  _ | Inline      = absurd ok
+  _ | Captures    = absurd ok
+  _ | Destination _ = absurd ok
+  _ | Storage _   = absurd ok
+
+export
+0 directFreshCellOwnedChildDropEquiv :
+  (sid, cid, csid : Nat) -> (scalarVal : Val) -> (child : Addr Cells) -> (h : Heap) ->
+  {0 extra : Nat} -> {0 childC : Contents Cells} ->
+  (0 scPlain : isPlainVal scalarVal = True) ->
+  (0 nonPlain : Eval.plain (MkCtorTag sid cid) (map Whole [scalarVal, (TSum csid ** VCell child)]) h = Nothing) ->
+  (0 stChild : stateAt child h = Right (Live extra childC)) ->
+  (0 cl : heapAddrsClosed h = True) ->
+  (0 clT : heapTraceClosed h = True) ->
+  (0 keys : distinctKeysBelow h.next h.objects = True) ->
+  let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole [scalarVal, (TSum csid ** VCell child)]) h
+      hAfter = { next $= S, objects $= ((h.next, (Cells ** Dead)) ::), allocsMade $= S, rcOpsCount $= (S . S . S) } h
+  in ( (dupVal (TSum csid ** VCell child) hCell >>= dropVal VDFull (TSum sid ** vCell)) = Right hAfter
+     , HeapEquiv (presentAddrRel h) h hAfter )
+directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child h@(MkHeap nx objs cafs frs tr am rc unc)
+                                   {extra} {childC} scPlain nonPlain stChild cl clT keys =
+  let 0 below = fst (splitAnd keys)
+      0 childNeq : (child.number == nx) = False
+      childNeq = ltNotEq child.number nx (elemKeyLt below (rowAtToElem objs stChild))
+      0 lkChild : lookup child.number objs = Just (Cells ** Live extra childC)
+      lkChild = rowAtLookupWitness objs stChild
+      0 putChildHit : rowAt child (setAssoc child.number (Cells ** Live (S extra) childC) objs) = Right (Live (S extra) childC)
+      putChildHit = rowAtPutHit child (Live extra childC) (Live (S extra) childC) objs lkChild
+      0 restoreChild : setAssoc child.number (Cells ** Live extra childC) (setAssoc child.number (Cells ** Live (S extra) childC) objs) = objs
+      restoreChild = setAssocNatRestore child.number (Cells ** Live extra childC) (Cells ** Live (S extra) childC) objs lkChild
+      0 stepEq : (dupVal (TSum csid ** VCell child)
+                    (MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) [Whole scalarVal, Whole (TSum csid ** VCell child)]))) :: objs) cafs frs tr (S am) rc unc)
+                  >>= dropVal VDFull (TSum sid ** VCell (At nx)))
+                   = Right (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S (S (S rc))) unc)
+      stepEq =
+        let hDead = MkHeap (S nx) ((nx, (Cells ** Dead)) :: setAssoc child.number (Cells ** Live (S extra) childC) objs) cafs frs tr (S am) (S (S rc)) unc
+        in rewrite childNeq in
+           rewrite stChild in
+           rewrite eqNatSelf nx in
+           rewrite scPlain in
+           rewrite releasePlainIgnored (owed hDead.objects) scalarVal hDead scPlain in
+           rewrite childNeq in
+           rewrite putChildHit in
+           rewrite restoreChild in
+           Refl
+      0 he : HeapEquiv (presentAddrRel h) h (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S (S (S rc))) unc)
+      he = heapEquivIgnoreCounters (heapEquivFreshDead {k0 = Cells} h cl clT keys)
+  in rewrite nonPlain in (stepEq, he)
+
+-- Structural absence, sole-observer, and tail-transfer edge predicates
+
+public export
+0 nodeAllocatesSum : Nat -> Instruction -> Bool
+nodeAllocatesSum _   (InstCon _ _ StaticCell) = False
+nodeAllocatesSum sid (InstCon s _ _)          = s == sid
+nodeAllocatesSum sid (InstReuse s _ _)        = s == sid
+nodeAllocatesSum _   _                        = False
+
+public export
+0 NotAllocatesSum : (0 sid : Nat) -> (0 nd : UOpNode) -> Type
+NotAllocatesSum sid nd = nodeAllocatesSum sid nd.instr = False
+
+public export
+0 NoFreshSumAlloc : (0 sid : Nat) -> (0 fg : FnGraph) -> Type
+NoFreshSumAlloc sid fg = All (NotAllocatesSum sid) fg.nodes
+
+public export
+0 NoOtherCallToNode : (0 target, ownerId : FnId) -> (0 siteId : UOpId) ->
+                      (0 fg : FnGraph) -> (0 nd : UOpNode) -> Type
+NoOtherCallToNode target ownerId siteId fg nd =
+  case directCall nd of
+    Nothing => ()
+    Just ct => if ct.callee == target
+                 then Either (fg.fnId = target) (fg.fnId = ownerId, nd.nodeId = siteId, ct.kind = DirectCall)
+                 else ()
+
+public export
+record SoleObserver (0 mod : UIRModule) (0 callerId, workerId : FnId) (0 siteId : UOpId) where
+  constructor MkSoleObserver
+  0 nonRoot    : Not (Elem workerId (forget mod.roots))
+  0 callerIn   : (caller : FnGraph ** find (\f => f.fnId == callerId) mod.fns = Just caller)
+  0 workerIn   : (worker : FnGraph ** find (\f => f.fnId == workerId) mod.fns = Just worker)
+  0 uniqueSite : All (\fg => All (NoOtherCallToNode workerId callerId siteId fg) fg.nodes) mod.fns
+
+public export
+0 OnlyTailCallToNode : (0 target : FnId) -> (0 fg : FnGraph) -> (0 nd : UOpNode) -> Type
+OnlyTailCallToNode target fg nd =
+  case directCall nd of
+    Nothing => ()
+    Just ct => if ct.callee == target then ct.kind = TailCall else ()
+
+public export
+record TailTransferEdge (0 mod : UIRModule) (0 callerId, workerId : FnId) (0 siteId : UOpId) where
+  constructor MkTailTransferEdge
+  0 nonRoot     : Not (Elem workerId (forget mod.roots))
+  0 tailSite    : (caller : FnGraph ** nd : UOpNode **
+                   (find (\f => f.fnId == callerId) mod.fns = Just caller,
+                    Elem nd caller.nodes,
+                    nd.nodeId = siteId,
+                    directCall nd = Just (MkCallTarget TailCall workerId)))
+  0 workerAlive : (worker : FnGraph ** find (\f => f.fnId == workerId) mod.fns = Just worker)
+  0 allTailIn   : All (\fg => All (OnlyTailCallToNode workerId fg) fg.nodes) mod.fns
+
+-- Root-level operational contracts built directly on `ModuleSim` / `liftModuleSim`
+
+public export
+record DirectTransferContract {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0 plain : List Nat}
+                              (0 before : LinkedMod ph1 imports plain)
+                              (0 after  : LinkedMod ph2 imports plain)
+                              (0 callerId, workerId : FnId) (0 siteId : UOpId) (0 sid : Nat) where
+  constructor MkDirectTransferContract
+  0 soleObserver  : SoleObserver before.mod callerId workerId siteId
+  0 tailEdge      : TailTransferEdge after.mod callerId workerId siteId
+  0 workerBefore  : FnGraph
+  0 workerAfter   : FnGraph
+  0 callerBefore  : FnGraph
+  0 callerAfter   : FnGraph
+  0 workerBFound  : find (\f => f.fnId == workerId) before.mod.fns = Just workerBefore
+  0 workerAFound  : find (\f => f.fnId == workerId) after.mod.fns  = Just workerAfter
+  0 callerBFound  : find (\f => f.fnId == callerId) before.mod.fns = Just callerBefore
+  0 callerAFound  : find (\f => f.fnId == callerId) after.mod.fns  = Just callerAfter
+  0 rootArgsFixed : callerAfter.rootArgs = callerBefore.rootArgs
+  0 rootRetFixed  : callerAfter.retTy = callerBefore.retTy
+  0 workerOldSum  : workerBefore.retTy = TSum sid
+  0 workerNewRet  : workerAfter.retTy = callerBefore.retTy
+  0 workerNotSum  : (workerAfter.retTy == TSum sid) = False
+  0 noRebuiltSum  : NoFreshSumAlloc sid workerAfter
+  0 moduleSim     : ModuleSim before after
+
+export
+0 directTransferObs : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
+                      {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
+                      {0 callerId, workerId : FnId} -> {0 siteId : UOpId} -> {0 sid : Nat} ->
+                      DirectTransferContract before after callerId workerId siteId sid ->
+                      LinkedModuleObs before after
+directTransferObs c = liftModuleSim c.moduleSim
+
+public export
+record FoldSynthesisContract {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0 plain : List Nat}
+                             (0 before : LinkedMod ph1 imports plain)
+                             (0 after  : LinkedMod ph2 imports plain)
+                             (0 foldWorkerId : FnId) (0 sid : Nat) where
+  constructor MkFoldSynthesisContract
+  0 nonRoot      : Not (Elem foldWorkerId (forget after.mod.roots))
+  0 foldWorker   : FnGraph
+  0 workerFound  : find (\f => f.fnId == foldWorkerId) after.mod.fns = Just foldWorker
+  0 workerNotSum : (foldWorker.retTy == TSum sid) = False
+  0 noRebuiltSum : NoFreshSumAlloc sid foldWorker
+  0 moduleSim    : ModuleSim before after
+
+export
+0 foldSynthesisObs : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
+                     {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
+                     {0 foldWorkerId : FnId} -> {0 sid : Nat} ->
+                     FoldSynthesisContract before after foldWorkerId sid ->
+                     LinkedModuleObs before after
+foldSynthesisObs c = liftModuleSim c.moduleSim
+
+export
+0 untouchedModuleObs : {0 ph : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
+                       (0 m : LinkedMod ph imports plain) ->
+                       (0 hasRoots : (rid : FnId) -> Elem rid (forget m.mod.roots) -> (f : FnGraph ** find (\x => x.fnId == rid) m.mod.fns = Just f)) ->
+                       (0 nf : (rid : FnId) -> (0 isRoot : Elem rid (forget m.mod.roots)) ->
+                               (f : FnGraph) -> find (\x => x.fnId == rid) m.mod.fns = Just f ->
+                               (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
+                               (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain m.mod f args h) ->
+                               (k : Nat) -> (NoMachineFault (runFnWith oracle k m.mod.fns f args h), OutcomeClosed (runFnWith oracle k m.mod.fns f args h))) ->
+                       LinkedModuleObs m m
+untouchedModuleObs m hasRoots nf = liftModuleSim (modSimRefl m hasRoots nf)
+
+export
+0 liftModSimTrans : {0 ph1, ph2, ph3 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
+                    {0 m1 : LinkedMod ph1 imports plain} -> {0 m2 : LinkedMod ph2 imports plain} -> {0 m3 : LinkedMod ph3 imports plain} ->
+                    ModuleSim m1 m2 -> ModuleSim m2 m3 -> LinkedModuleObs m1 m3
+liftModSimTrans s1 s2 = liftModuleSim (modSimTrans s1 s2)
