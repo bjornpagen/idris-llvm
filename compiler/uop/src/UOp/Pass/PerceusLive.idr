@@ -94,20 +94,22 @@ secureLoansST layouts idx fg = whenST (any hasLoan fg.regions) $ do
     forEachST (zip n.src r.args) (\(u, a) =>
       whenST (a.argMode == Borrow) (consNatMap uses u a.argId)))
   seeds <- toListSTVec ownSeeds
-  Right moving <- visitOnceCheckedST idx.nodeCap seeds (\u => lookupNatMapOr uses u [])
-    | Left _ => pure ()
-  forEachST fg.regions (\r => whenST (hasLoan r) $ do
-    args <- mapListST (promote moving r.rgnId) r.args
-    insertST idx.rgnTbl r.rgnId ({ args := args } r))
+  let promoteLoans : (UOpId -> ST s Bool) -> ST s ()
+      promoteLoans isMoving = forEachST fg.regions (\r => whenST (hasLoan r) $ do
+        args <- mapListST (promote isMoving r.rgnId) r.args
+        insertST idx.rgnTbl r.rgnId ({ args := args } r))
+  case !(visitOnceCheckedST idx.nodeCap seeds (\u => lookupNatMapOr uses u [])) of
+    Left _ => promoteLoans (\_ => pure True)
+    Right moving => promoteLoans (memberVisited moving)
   where
     hasLoan : RegionNode -> Bool
     hasLoan r = isLabelKind r.kind &&
                 any (\a => a.argMode == Borrow && isTrackedLayoutTy a.argTy layouts) r.args
 
-    promote : VisitedView UOpId s -> RegionId -> BlockArg -> ST s BlockArg
-    promote moving r a = do
+    promote : (UOpId -> ST s Bool) -> RegionId -> BlockArg -> ST s BlockArg
+    promote isMoving r a = do
       Just VOBorrowed <- lookupST idx.baseOwnKind a.argId | _ => pure a
-      True <- memberVisited moving a.argId | False => pure a
+      True <- isMoving a.argId | False => pure a
       insertST idx.baseOwnKind a.argId VOOwned
       let owner = { argMode := Owned } a
       insertST idx.defs a.argId (Argument r owner)
@@ -442,8 +444,11 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
         initVec <- newSTVec 8
         forEachST (r :: descRgns) (\d => whenJustST !(lookupST rgnOutTgts d) (\ts => classifyTgts ts >>= \ns => forEachST ns (ignore . pushSTVec initVec)))
         initTgts <- toListSTVec initVec
-        ignore $ visitOnceCheckedST idx.rgnCap initTgts (\cur =>
-          maybe (pure []) classifyTgts !(lookupST rgnOutTgts cur))
+        fwdOverflow <- newSTRef False
+        case !(visitOnceCheckedST idx.rgnCap initTgts (\cur =>
+          maybe (pure []) classifyTgts !(lookupST rgnOutTgts cur))) of
+          Left _  => writeSTRef fwdOverflow True
+          Right _ => pure ()
         backLoops <- toListSTVec loopVec
         descHasCall <- anyInBitSetST rgnHasCall descRgns
         -- Sum IDs belong to the whole module. Index only constructors
@@ -478,17 +483,18 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
         mTn <- resultAtST idx.defs rn.term; let termSrc = maybe [] (.src) mTn
         let usedAtOrAfter : Nat -> UOpId -> ST s Bool
             usedAtOrAfter startIdx val = do
-              mMaxJ <- local lastUse val
-              ifST (maybe False (>= startIdx) mMaxJ || elem val termSrc) (pure True) $ do
-                mUR <- lookupST useRgnsByVal val
-                case mUR of
-                  Nothing => pure False
-                  Just uRgns => do
-                    hitFwd <- anyInBitSetST fwdSet uRgns
-                    ifST hitFwd (pure True) $
-                      ifST (isNil backLoops) (pure False) $ do
-                        home <- homeOfST idx val
-                        case home of Nothing => pure False; Just h => checkBackLoops walkSeen walkDirty h uRgns backLoops
+              True <- readSTRef fwdOverflow | False => do
+                mMaxJ <- local lastUse val
+                ifST (maybe False (>= startIdx) mMaxJ || elem val termSrc) (pure True) $ do
+                  mUR <- lookupST useRgnsByVal val
+                  case mUR of
+                    Nothing => pure False
+                    Just uRgns => do
+                      hitFwd <- anyInBitSetST fwdSet uRgns
+                      ifST hitFwd (pure True) $
+                        ifST (isNil backLoops) (pure False) $ do
+                          home <- homeOfST idx val
+                          case home of Nothing => pure False; Just h => checkBackLoops walkSeen walkDirty h uRgns backLoops
         curIdxRef <- newSTRef (the Nat 0)
         forEachST rn.stmts (\fid => do
           curIdx <- readSTRef curIdxRef; writeSTRef curIdxRef (S curIdx)
