@@ -1327,16 +1327,6 @@ dupDropCellCancel {sid} a h@(MkHeap nx objs cafs frs tr am rc unc) {extra} {c} s
         Refl
   in (stepEq, heapEquivIgnoreCounters (heapEquivRefl h cl clT))
 
-export
-0 directConTagStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
-                     (conId, tagId, callId : UOpId) -> (r, r2 : RegionId) -> (xs : List UOpId) ->
-                     (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
-                     let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
-                     in ( nextWith oracle prog self (mkStmtNode conId (TSum sid) r xs (InstCon sid cid FreshCell)).node vs h
-                            = Done (Right (vCell, hCell))
-                        , nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
-                            [(TSum sid ** vCell)] hCell
-                            = Done (Right (word W32 Unsigned (cast cid), hCell)) )
 0 conStepVal : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
                (conId : UOpId) -> (r : RegionId) -> (xs : List UOpId) ->
                (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
@@ -1358,10 +1348,18 @@ export
                         , nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
                             [(TSum sid ** vCell)] hCell
                             = Done (Right (word W32 Unsigned (cast cid), hCell)) )
-directConTagStep oracle prog self conId tagId callId r r2 xs sid cid vs h
-  with (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
-  _ | Just ps = (conStepVal oracle prog self conId r xs sid cid vs h, Refl)
-  _ | Nothing = (conStepVal oracle prog self conId r xs sid cid vs h, rewrite equalNatSelf' h.next in Refl)
+directConTagStep oracle prog self conId tagId callId r r2 xs sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) =
+  ( conStepVal oracle prog self conId r xs sid cid vs h
+  , tagStep (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) Refl )
+  where
+    0 tagStep : (m : Maybe (List Val)) ->
+                (0 plEq : UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h = m) ->
+                let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
+                in nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
+                     [(TSum sid ** vCell)] hCell
+                   = Done (Right (word W32 Unsigned (cast cid), hCell))
+    tagStep (Just _) plEq = rewrite plEq in Refl
+    tagStep Nothing plEq = rewrite plEq in rewrite equalNatSelf' nx in Refl
 
 export
 0 directConFieldStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
@@ -1374,18 +1372,28 @@ export
                             (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
                             [(TSum sid ** vCell)] hCell
                           = Done (Right (fv, hCell))
-directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs h hit
-  with (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
-  _ | Just ps =
-        rewrite plainMapWhole (MkCtorTag sid cid) vs ps h plEq in
-        rewrite hit in
-        rewrite decEqTyRefl fieldTy in
-        Refl
-  _ | Nothing =
-        rewrite equalNatSelf' h.next in
-        rewrite headDropMapWhole idx vs (fieldTy ** fv) hit in
-        rewrite decEqTyRefl fieldTy in
-        Refl
+directConFieldStep oracle prog self fldId callId r2 sid cid idx fieldTy fv vs h@(MkHeap nx objs cafs frs tr am rc unc) hit =
+  go (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) Refl
+  where
+    0 go : (m : Maybe (List Val)) ->
+           (0 plEq : UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h = m) ->
+           let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
+           in nextWith oracle prog self
+                (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
+                [(TSum sid ** vCell)] hCell
+              = Done (Right (fv, hCell))
+    go (Just ps) plEq =
+      rewrite plEq in
+      rewrite plainMapWhole (MkCtorTag sid cid) vs ps h plEq in
+      rewrite hit in
+      rewrite decEqTyRefl fieldTy in
+      Refl
+    go Nothing plEq =
+      rewrite plEq in
+      rewrite equalNatSelf' nx in
+      rewrite headDropMapWhole idx vs (fieldTy ** fv) hit in
+      rewrite decEqTyRefl fieldTy in
+      Refl
 
 export
 0 directFreshCellDropEquiv : (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
@@ -1405,6 +1413,7 @@ directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) non
                    (MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) (map Whole vs)))) :: objs) cafs frs tr (S am) rc unc))
                    (Right {a = MachineFault} (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S rc) unc))
       dropEq =
+        rewrite equalNatSelf' nx in
         rewrite equalNatSelf' nx in
         rewrite allFieldsPlain in
         Refl
@@ -1453,21 +1462,31 @@ directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child h@(MkHeap nx obj
       putChildHit = rowAtPutHit child (Live extra childC) (Live (S extra) childC) objs lkChild
       0 restoreChild : Equal (setAssoc child.number (Cells ** Live extra childC) (setAssoc child.number (Cells ** Live (S extra) childC) objs)) objs
       restoreChild = setAssocNatRestore child.number (Cells ** Live extra childC) (Cells ** Live (S extra) childC) objs lkChild
-      0 stepEq : Equal (dupVal (TSum csid ** VCell child)
-                    (MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) [Whole scalarVal, Whole (TSum csid ** VCell child)]))) :: objs) cafs frs tr (S am) rc unc)
-                  >>= dropVal VDFull (TSum sid ** VCell (At nx)))
-                   (Right (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S (S (S rc))) unc))
-      stepEq =
-        let hDead = MkHeap (S nx) ((nx, (Cells ** Dead)) :: setAssoc child.number (Cells ** Live (S extra) childC) objs) cafs frs tr (S am) (S (S rc)) unc
-        in rewrite childNeq in
-           rewrite stChild in
-           rewrite scPlain in
-           rewrite releasePlainIgnored (owed hDead.objects) scalarVal hDead scPlain in
-           rewrite childNeq in
-           rewrite putChildHit in
-           rewrite restoreChild in
-           Refl
-      0 he : HeapEquiv (presentAddrRel h) h (MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S (S (S rc))) unc)
+      0 hCell : Heap
+      hCell = MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) [Whole scalarVal, Whole (TSum csid ** VCell child)]))) :: objs) cafs frs tr (S am) rc unc
+      0 hDup : Heap
+      hDup = MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) [Whole scalarVal, Whole (TSum csid ** VCell child)]))) :: setAssoc child.number (Cells ** Live (S extra) childC) objs) cafs frs tr (S am) (S rc) unc
+      0 hDead : Heap
+      hDead = MkHeap (S nx) ((nx, (Cells ** Dead)) :: setAssoc child.number (Cells ** Live (S extra) childC) objs) cafs frs tr (S am) (S (S rc)) unc
+      0 hAfter : Heap
+      hAfter = MkHeap (S nx) ((nx, (Cells ** Dead)) :: objs) cafs frs tr (S am) (S (S (S rc))) unc
+      0 dupEq : Equal (dupVal (TSum csid ** VCell child) hCell) (Right {a = MachineFault} hDup)
+      dupEq = rewrite childNeq in rewrite stChild in rewrite childNeq in Refl
+      0 dropEq : Equal (dropVal VDFull (TSum sid ** VCell (At nx)) hDup) (Right {a = MachineFault} hAfter)
+      dropEq =
+        rewrite equalNatSelf' nx in
+        rewrite equalNatSelf' nx in
+        rewrite scPlain in
+        rewrite releasePlainIgnored (owed hDead.objects) scalarVal hDead scPlain in
+        rewrite childNeq in
+        rewrite putChildHit in
+        rewrite childNeq in
+        rewrite restoreChild in
+        Refl
+      0 stepEq : Equal (dupVal (TSum csid ** VCell child) hCell >>= dropVal VDFull (TSum sid ** VCell (At nx)))
+                       (Right {a = MachineFault} hAfter)
+      stepEq = rewrite dupEq in dropEq
+      0 he : HeapEquiv (presentAddrRel h) h hAfter
       he = heapEquivIgnoreCounters (heapEquivFreshDead {k0 = Cells} h cl clT keys)
   in rewrite nonPlain in (stepEq, he)
 
