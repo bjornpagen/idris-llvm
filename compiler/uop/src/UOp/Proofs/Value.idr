@@ -168,8 +168,10 @@ public export
   (foldAlu AluEq TBool [CFin 0 0, CFin 0 0] = Nothing,
    foldCast CastNumWiden TBig (CFin 0 0) = Nothing)
 foldInvalidFinRejected =
-  (bindNothingEq (decideAluTyping AluEq [TFin 0, TFin 0] TBool) _ Refl,
-   bindNothingEq (decideCastTyping CastNumWiden (TFin 0) TBig) _ Refl)
+  (bindNothingEq (decideAluTyping AluEq [TFin 0, TFin 0] TBool)
+                 (\ty => written (scalarAlu ty (constants [CFin 0 0, CFin 0 0]))) Refl,
+   bindNothingEq (decideCastTyping CastNumWiden (TFin 0) TBig)
+                 (\ty => written (scalarCast ty (constant (CFin 0 0)))) Refl)
 
 public export
 0 foldCastUIntFinOutOfRange :
