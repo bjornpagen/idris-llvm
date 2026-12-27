@@ -6,6 +6,7 @@
 ||| Contains zero computational/executable code and zero `UOp.Pass.*` imports.
 module UOp.Proofs.Eval
 
+import Control.WellFounded
 import Data.List
 import Data.List.Elem
 import Data.List.Quantifiers
@@ -374,11 +375,14 @@ mapArgTyFromSpecs (_ :: _) [] eq = absurd eq
 uniqueAddrsOkFromSpecs [] [] [] _ _ _ _ = Refl
 uniqueAddrsOkFromSpecs [] [] (_ :: _) _ _ _ _ = Refl
 uniqueAddrsOkFromSpecs (p1 :: ps1) (p2 :: ps2) [] _ _ _ _ = Refl
-uniqueAddrsOkFromSpecs (p1 :: ps1) (p2 :: ps2) (v :: vs) h sa ss eq =
+uniqueAddrsOkFromSpecs (MkBlockArg _ _ m1 :: ps1) (MkBlockArg _ _ m2 :: ps2) (v :: vs) h sa ss eq =
   let (hd, tl) = consInj eq
-      0 modeEq : Equal p2.argMode p1.argMode
+      0 modeEq : Equal m2 m1
       modeEq = cong Builtin.snd hd
-  in rewrite modeEq in cong (\b => (disjointNats (linearAddrs v) sa && (case p1.argMode of Unique => allUniqueCredit v h && disjointNats (ownedAddrs v) sa; _ => disjointNats (ownedAddrs v) ss)) && b) (uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa) (case p1.argMode of Unique => ownedAddrs v ++ linearAddrs v ++ ss; _ => linearAddrs v ++ ss) tl)
+  in rewrite modeEq in
+     rewrite uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa)
+               (case m1 of Unique => ownedAddrs v ++ linearAddrs v ++ ss; _ => linearAddrs v ++ ss) tl in
+     Refl
 uniqueAddrsOkFromSpecs [] (_ :: _) _ _ _ _ eq = absurd eq
 uniqueAddrsOkFromSpecs (_ :: _) [] _ _ _ _ eq = absurd eq
 
