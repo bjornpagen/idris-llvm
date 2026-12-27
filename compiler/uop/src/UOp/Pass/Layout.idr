@@ -818,9 +818,7 @@ Eq ValOwnKind where
 
 public export
 isTrackedLayoutTy : Ty -> LayoutTable -> Bool
-isTrackedLayoutTy (THolePtr _) _       = False
-isTrackedLayoutTy TReuseTok    _       = False
-isTrackedLayoutTy t            layouts = managedTyWith (\sid => map (.needsRC) (findSum sid layouts)) t
+isTrackedLayoutTy t layouts = managedTyWith (\sid => map (.needsRC) (findSum sid layouts)) t
 
 export
 requiresCredit : LayoutTable -> Ty -> Bool

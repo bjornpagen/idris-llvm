@@ -31,7 +31,6 @@ import UOp.Types
 ||| True iff every node inside `bodyRgn` and its descendant regions is statically
 ||| guaranteed to terminate (licenses `!{!"llvm.loop.mustprogress"}`).
 ||| Uses a single-pass `STBitSet` descendant mark instead of O(L * N * d) parent walks.
-public export
 loopBodyTerminatesST : FnCtx s -> RegionId -> ST s Bool
 loopBodyTerminatesST fc bodyRgn = do
   let cap = fc.rgnCap

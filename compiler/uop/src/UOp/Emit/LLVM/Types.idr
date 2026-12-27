@@ -509,7 +509,6 @@ sigToExternDecl sig =
   MkExternDecl sig.graph.fnName sig.ret (map (.abi) sig.params) sig.fnAttrs True sig.cc
 
 -- Hot code calls the overflow entry, so that one also stays out of line.
-export
 roleTier : FrameRole -> (FnOptTier, Bool)
 roleTier Direct   = (OptHot, False)
 roleTier Overflow = (OptColdSize, True)
@@ -917,7 +916,6 @@ localFnAttrs fg =
     step (nf, ns, mp, j) n =
       let a = instrLlvmAttrs n.instr in (nf && a.noFree, ns && a.noSync, mp && a.mustProgress, j || n.op == OpJump)
 
-export
 abiSlotOf : TargetProfile -> PhysSumTable order -> Ty -> Either VerifyError AbiSlot
 abiSlotOf tp phys ty = do
   (lty, _, attrs) <- resolvePhysSlot phys ty

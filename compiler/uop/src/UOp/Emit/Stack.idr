@@ -88,14 +88,12 @@ export
   TgtX86 _ => 128
   _        => 0
 
-export
 insertMaxStr : String -> Nat -> StrMap Nat -> StrMap Nat
 insertMaxStr k v m =
   case smLookup k m of
     Just old => smInsert k (maxOf old v) m
     Nothing  => smInsert k v m
 
-export
 smEntries : StrMap v -> List (String, v)
 smEntries m = go m []
   where
@@ -244,7 +242,6 @@ readWhile hay keep = go []
 
 ||| Linear-time parser for LLVM's `warn-stack-size` diagnostics:
 ||| `stack frame size (64) exceeds limit (0) in function 'foo'`.
-export
 parseWarnStackSizes : String -> Either CompileError (StrMap Nat)
 parseWarnStackSizes txt = StrIter.withString txt (\it => go it smEmpty)
   where
@@ -268,7 +265,6 @@ parseWarnStackSizes txt = StrIter.withString txt (\it => go it smEmpty)
         Just (_, it') => go it' acc
 
 ||| Parse ELF `llvm-readobj --stack-sizes` output.
-export
 objectFrames : String -> String -> Either CompileError (StrMap Nat)
 objectFrames path txt = entries smEmpty (drop 1 (dropWhile (/= "StackSizes [") (map trim (lines txt))))
   where
