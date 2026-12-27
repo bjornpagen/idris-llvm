@@ -200,7 +200,7 @@ suffixST arena uses basis op result spine = do
 -- combines. Non-path operands stay where the original program bound them.
 consumerST : STFnArena s -> STIdTable UOpId s Nat -> AccumOp -> UOpNode -> UOpId ->
              List UOpNode -> ST s (Maybe (UOpNode, Operand UOpId))
-consumerST arena uses op top call inventory = walk [] inventory [top]
+consumerST arena uses op top call inventory = walk empty inventory [top]
   where
     push : UOpId -> List UOpNode -> ST s (List UOpNode)
     push u rest = do
@@ -208,18 +208,18 @@ consumerST arena uses op top call inventory = walk [] inventory [top]
       Just 1 <- readIdTable uses u | _ => pure rest
       pure (if n.home == top.home && classifyAccumComb n arena.retTy == Just op then n :: rest else rest)
 
-    walk : List UOpId -> List UOpNode -> List UOpNode -> ST s (Maybe (UOpNode, Operand UOpId))
+    walk : SortedSet UOpId -> List UOpNode -> List UOpNode -> ST s (Maybe (UOpNode, Operand UOpId))
     walk _ _ [] = pure Nothing
     walk _ [] (_ :: _) = pure Nothing
     walk seen (_ :: fuel) (n :: ns) =
-      if elem n.nodeId seen then walk seen fuel ns else do
+      if contains n.nodeId seen then walk seen fuel ns else do
         [x,y] <- pure n.src | _ => pure Nothing
         ifST (x == call) (pure (Just (n, Before y))) $
           ifST (y == call) (pure (Just (n, After x))) $
             ifST (isBigAccum op) (pure Nothing) $ do
               more <- push y ns
               next <- push x more
-              walk (n.nodeId :: seen) fuel next
+              walk (insert n.nodeId seen) fuel next
 
 armST : STFnArena s -> Basis -> STIdTable UOpId s Nat -> List UOpNode -> Nat -> RegionNode ->
         ST s (Maybe (AccumOp, AccumArm))

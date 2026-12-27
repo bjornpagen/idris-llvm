@@ -31,6 +31,7 @@ import UOp.Pass.OptNotes
 import UOp.Pass.InlineUtil
 import UOp.Pass.STTables
 import UOp.Pass.Tail
+import UOp.Props
 import public UOp.Pass.Borrow
 import public UOp.Pass.PerceusLive
 
@@ -139,7 +140,8 @@ runPerceusForScopeST calls idx env scopeRoot = do
   _ <- pushSTVec qVec scopeRoot
   lastNeed <- newSTIdTable nCap (the Nat 0); lnDirty <- newSTVec 32; termLive <- newSTBitSet nCap
   markStk <- newSTVec 32; stmtNeed <- newSTBitSet nCap; needDirty <- newSTVec 16
-  outStmts <- newSTVec 32; borAtTail <- newSTBitSet nCap; liveAny <- newSTBitSet nCap; keepAcross <- newSTBitSet nCap
+  outStmts <- newSTVec 32; borAtTail <- newSTBitSet nCap; borDirty <- newSTVec 8
+  liveAny <- newSTBitSet nCap; keepAcross <- newSTBitSet nCap
   let enqueueChild : RegionId -> Maybe (STSet UOpId s) -> Bool -> ST s ()
       enqueueChild childR mOwnedOut maskLive = do
         inSc <- testBitST sc.scopeSet childR
@@ -285,8 +287,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 dropDeadKeepMask r owned Nothing
                 stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts')
               InstTailCall nm => do
-                clearAllST borAtTail
-                forEachST termRoles.borrowed (markLiveIntoST idx sc borAtTail markStk)
+                forEachST termRoles.borrowed (markStmtNeedST idx sc markStk borAtTail borDirty)
                 demote <- intersectsST owned borAtTail
                 consumeWithPred r termRoles owned (testBitST borAtTail)
                 ifST demote
@@ -301,6 +302,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                       insertST env.rgnTbl r (insertBindings ({ term := retId } rn) stmts'))
                   (do dropDeadKeepMask r owned Nothing
                       stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts'))
+                clearDirtyBitsST borAtTail borDirty
               InstSwitch arms defR => emitBranchTerm r rn owned (switchTargets arms defR)
               InstJump targetR => do
                 clearAllST keepAcross
@@ -533,8 +535,10 @@ switchArmTargetsST env rgnId = do
 -- pre-join switch tree (every non-crash leaf jumps to that join and no
 -- pre-join arm allocates a matching cell), an unconsumed reuse token flows
 -- through every pre-join arm straight into the join without being dropped.
-postDomJoinST : FnMutEnv s -> LayoutTable -> Nat -> Maybe Nat -> RegionId -> ST s (Maybe RegionId)
-postDomJoinST env layouts bytes minDeclPos rgnId = do
+postDomJoinST : FnMutEnv s -> LayoutTable ->
+               STSet RegionId s -> STVec s RegionId -> STVec s RegionId ->
+               Nat -> Maybe Nat -> RegionId -> ST s (Maybe RegionId)
+postDomJoinST env layouts seen dirty chk bytes minDeclPos rgnId = do
   Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure Nothing
   let [(declPos, jId)] = rn.decls | _ => pure Nothing
   let True = maybe True (\req => declPos >= req) minDeclPos | False => pure Nothing
@@ -546,8 +550,7 @@ postDomJoinST env layouts bytes minDeclPos rgnId = do
     InstSwitch arms defR => do
       let seeds = switchTargets arms defR
       ifST (isNil seeds) (pure Nothing) $ do
-        chk <- newSTVec 8
-        seen <- newSTBitSet env.rgnCap
+        clearSTVec chk
         forEachST seeds (\a => ignore (pushSTVec chk a))
         okRef <- newSTRef True
         hitJRef <- newSTRef False
@@ -555,28 +558,31 @@ postDomJoinST env layouts bytes minDeclPos rgnId = do
           ok <- readSTRef okRef
           ifST (not ok) (pure False) $ do
             Just aId <- popSTVec chk | Nothing => pure False
-            dup <- testBitST seen aId
-            ifST dup (writeSTRef okRef False >> pure False) $ do
-              setBitST seen aId
-              Just aRn <- lookupST env.rgnTbl aId | Nothing => (writeSTRef okRef False >> pure False)
-              ifST (aRn.kind /= RgnSwitchArm || not (isNil aRn.decls))
-                (writeSTRef okRef False >> pure False) $ do
-                  hasCon <- hasMatchingConST aRn.stmts
-                  ifST hasCon (writeSTRef okRef False >> pure False) $ do
-                    Just aTerm <- resultAtST env.defs aRn.term
-                      | Nothing => (writeSTRef okRef False >> pure False)
-                    case aTerm.instr of
-                      InstJump dst =>
-                        ifST (dst == jId)
-                          (writeSTRef hitJRef True >> pure True)
-                          (writeSTRef okRef False >> pure False)
-                      InstCrash _ _ => pure True
-                      InstSwitch aArms aDef => do
-                        let kids = switchTargets aArms aDef
-                        ifST (isNil kids)
-                          (writeSTRef okRef False >> pure False)
-                          (forEachST kids (\k => ignore (pushSTVec chk k)) >> pure True)
-                      _ => writeSTRef okRef False >> pure False
+            ifST (aId.ordinal >= env.rgnCap.size) (writeSTRef okRef False >> pure False) $ do
+              dup <- testBitST seen aId
+              ifST dup (writeSTRef okRef False >> pure False) $ do
+                setBitST seen aId
+                ignore (pushSTVec dirty aId)
+                Just aRn <- lookupST env.rgnTbl aId | Nothing => (writeSTRef okRef False >> pure False)
+                ifST (aRn.kind /= RgnSwitchArm || not (isNil aRn.decls))
+                  (writeSTRef okRef False >> pure False) $ do
+                    hasCon <- hasMatchingConST aRn.stmts
+                    ifST hasCon (writeSTRef okRef False >> pure False) $ do
+                      Just aTerm <- resultAtST env.defs aRn.term
+                        | Nothing => (writeSTRef okRef False >> pure False)
+                      case aTerm.instr of
+                        InstJump dst =>
+                          ifST (dst == jId)
+                            (writeSTRef hitJRef True >> pure True)
+                            (writeSTRef okRef False >> pure False)
+                        InstCrash _ _ => pure True
+                        InstSwitch aArms aDef => do
+                          let kids = switchTargets aArms aDef
+                          ifST (isNil kids)
+                            (writeSTRef okRef False >> pure False)
+                            (forEachST kids (\k => ignore (pushSTVec chk k)) >> pure True)
+                        _ => writeSTRef okRef False >> pure False
+        clearDirtyBitsST seen dirty
         ok <- readSTRef okRef
         hitJ <- readSTRef hitJRef
         rem <- lenSTVec chk
@@ -591,9 +597,11 @@ postDomJoinST env layouts bytes minDeclPos rgnId = do
         Just nd => if conReuseBytes layouts nd == Just bytes then pure True else hasMatchingConST ss
         Nothing => hasMatchingConST ss
 
-crossNextRegionsST : FnMutEnv s -> LayoutTable -> Nat -> Maybe Nat -> RegionId -> ST s (List RegionId)
-crossNextRegionsST env layouts bytes minDeclPos rgnId = do
-  mJoin <- postDomJoinST env layouts bytes minDeclPos rgnId
+crossNextRegionsST : FnMutEnv s -> LayoutTable ->
+                     STSet RegionId s -> STVec s RegionId -> STVec s RegionId ->
+                     Nat -> Maybe Nat -> RegionId -> ST s (List RegionId)
+crossNextRegionsST env layouts joinSeen joinDirty joinWork bytes minDeclPos rgnId = do
+  mJoin <- postDomJoinST env layouts joinSeen joinDirty joinWork bytes minDeclPos rgnId
   case mJoin of
     Just jId => pure [jId]
     Nothing => switchArmTargetsST env rgnId
@@ -615,14 +623,15 @@ findBestConInArmST env layouts cell stmts = do
 pairCrossRegionST : FnMutEnv s -> LayoutTable ->
                     STSet RegionId s -> STVec s RegionId ->
                     STSet RegionId s -> STVec s RegionId ->
+                    STSet RegionId s -> STVec s RegionId -> STVec s RegionId ->
                     STVec s RegionId -> STVec s (RegionId, List RegionId) -> RegionId -> ST s ()
-pairCrossRegionST env layouts active activeDirty seen seenDirty work parents rgnId = do
+pairCrossRegionST env layouts active activeDirty seen seenDirty joinSeen joinDirty joinWork work parents rgnId = do
   Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure ()
   rootSw <- switchArmTargetsST env rgnId
   let hasRoot = not (isNil rootSw) || length rn.decls == 1
   whenST hasRoot $ do
     visitDrops env layouts rn.stmts $ \dropIdx,cell => do
-      rootArms <- crossNextRegionsST env layouts cell.bytes (Just (S dropIdx)) rgnId
+      rootArms <- crossNextRegionsST env layouts joinSeen joinDirty joinWork cell.bytes (Just (S dropIdx)) rgnId
       unlessST (isNil rootArms) $ do
         clearSTVec work; clearSTVec parents
         hits <- newSTRef {a = List (Candidate cell)} []
@@ -633,7 +642,7 @@ pairCrossRegionST env layouts active activeDirty seen seenDirty work parents rgn
           hit <- findBestConInArmST env layouts cell arm.stmts
           case hit of
             Just con => markActive cr >> modifySTRef hits (con ::)
-            Nothing => descend cr !(crossNextRegionsST env layouts cell.bytes Nothing cr)
+            Nothing => descend cr !(crossNextRegionsST env layouts joinSeen joinDirty joinWork cell.bytes Nothing cr)
           pure True
         leftover <- lenSTVec work
         chosen <- ifST (leftover == 0) (readSTRef hits) (pure [])
@@ -675,8 +684,11 @@ runReusePairingOnEnvST env layouts rgnIds = do
   activeDirty <- newSTVec 16
   seen <- newSTBitSet env.rgnCap
   seenDirty <- newSTVec 16
+  joinSeen <- newSTBitSet env.rgnCap
+  joinDirty <- newSTVec 8
+  joinWork <- newSTVec 8
   workVec <- newSTVec 16; orderVec <- newSTVec 16
-  forEachST rgnIds (pairCrossRegionST env layouts active activeDirty seen seenDirty workVec orderVec)
+  forEachST rgnIds (pairCrossRegionST env layouts active activeDirty seen seenDirty joinSeen joinDirty joinWork workVec orderVec)
 
 materializeFnST : FnGraph -> STMap UOpId s Definition -> STMap RegionId s RegionNode -> STVec s UOpNode -> ST s FnGraph
 materializeFnST fg nTbl rTbl newVec = do
@@ -1388,7 +1400,7 @@ indexSupply calls names links f = do
       InstLoad => unlessST (plainInput n.ty) (writeSTRef links.sealedInputs False)
       InstExtCall _ => unlessST (plainInput n.ty) (writeSTRef links.sealedInputs False)
       _ => pure ()
-    let retained = if retainsInSlot n.instr then n.src else case n.instr of
+    let retained = if instrRetainsInSlot n.instr then n.src else case n.instr of
           InstDup => n.src
           InstExchange _ _ => maybe [] (\(_, v) => [v]) (exchangeTransfer n.src)
           InstExtCall _ => n.src

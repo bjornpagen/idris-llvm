@@ -14,6 +14,7 @@ import Data.List1
 import Data.List.Quantifiers
 import Data.Nat
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
@@ -867,7 +868,7 @@ knownCtorIdWithCountST numCtors singleCtor nodeAt regionAt maxSteps start val = 
     Just (InstReuse _ cid _) => pure (Just cid)
     _ => case singleCtor of
       Just only => pure (Just only)
-      Nothing => ascend [] maxSteps start
+      Nothing => ascend SS.empty maxSteps start
   where
     atParent : RegionId -> RegionId -> ST s (Maybe Nat)
     atParent pr cur = do
@@ -878,14 +879,14 @@ knownCtorIdWithCountST numCtors singleCtor nodeAt regionAt maxSteps start val = 
       let (_, [x], InstTag) = viewNode tagNd | _ => pure Nothing
       ifST (x == val) (pure (armCtor numCtors cur arms defR)) (pure Nothing)
 
-    ascend : List RegionId -> Nat -> RegionId -> ST s (Maybe Nat)
+    ascend : SS.SortedSet RegionId -> Nat -> RegionId -> ST s (Maybe Nat)
     ascend _ Z _ = pure Nothing
     ascend seen (S k) cur =
-      if elem cur seen then pure Nothing else do
+      if SS.contains cur seen then pure Nothing else do
         Just rn <- regionAt cur | Nothing => pure Nothing
         let Just pr = rn.parent | Nothing => pure Nothing
         Nothing <- atParent pr cur | Just cid => pure (Just cid)
-        ascend (cur :: seen) k pr
+        ascend (SS.insert cur seen) k pr
 
 ||| Proven constructor tag from direct producer, single-ctor sum, or dominating
 ||| switch arm on `InstTag x` ONLY. Never infers a tag from unguarded `InstField`.
@@ -1195,13 +1196,9 @@ partitionFields _  _ []        = MkFieldBuckets [] [] [] [] [] Refl ABNil ABNil 
 partitionFields rm p (x :: xs) = consBucket x (fieldKey rm p x) Refl (partitionFields rm p xs)
 
 public export
-flattenBuckets : {0 rm : Nat -> Maybe SumRepr} -> {0 p : Ty -> Bool} -> {0 xs : List (Nat, Ty)} ->
-                 FieldBuckets rm p xs -> List (Nat, Ty)
-flattenBuckets (MkFieldBuckets ps a8 a4 a2 a1 _ _ _ _ _ _) = ps ++ a8 ++ a4 ++ a2 ++ a1
-
-public export
 sortFieldsWithReprs : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> List (Nat, Ty) -> List (Nat, Ty)
-sortFieldsWithReprs rm p xs = flattenBuckets (partitionFields rm p xs)
+sortFieldsWithReprs rm p xs = case partitionFields rm p xs of
+  MkFieldBuckets ps a8 a4 a2 a1 _ _ _ _ _ _ => ps ++ a8 ++ a4 ++ a2 ++ a1
 
 public export
 packFieldsWith : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> Nat -> Align -> List (Nat, Ty) -> PackResult
@@ -1835,7 +1832,6 @@ public export
 checkFnClosedTysIn : SealedSumVec tbl a -> FnGraph -> Either VerifyError ()
 checkFnClosedTysIn vec = checkFnClosedTys (sealedSumTable vec)
 
-export
 collectPinnedInlineSums : UIRModule -> SM.SortedMap Nat ()
 collectPinnedInlineSums mod = runST (\s => do
   pinRef <- newSTRef {s} (the (SM.SortedMap Nat ()) SM.empty)
@@ -1843,13 +1839,21 @@ collectPinnedInlineSums mod = runST (\s => do
       pin sid = modifySTRef pinRef (SM.insert sid ())
       pinTy : Ty -> ST s ()
       pinTy t = forEachST (collectSumIds t []) pin
+      needsDef : UOpNode -> Bool
+      needsDef nd = case nd.instr of
+        InstAlloc AllocCaf => True
+        InstExtCall _ => True
+        InstReset _ => True
+        InstIsUnique => True
+        InstHole _ => True
+        _ => False
   forEachST mod.fns (\fg => do
-    defs <- definitionTableST fg
-    let pinSrcs : List UOpId -> ST s ()
-        pinSrcs us = forEachST us (\u => whenJustST !(lookupST defs u) (pinTy . defTy))
     unlessST (isUniqueIdentityFn fg) $
       forEachST fg.regions (\r => forEachST r.args (\a =>
         whenST (a.argMode == Unique) (pinTy a.argTy)))
+    mDefs <- ifST (any needsDef fg.nodes) (Just <$> definitionTableST fg) (pure Nothing)
+    let pinSrcs : List UOpId -> ST s ()
+        pinSrcs us = whenJustST mDefs (\defs => forEachST us (\u => whenJustST !(lookupST defs u) (pinTy . defTy)))
     forEachST fg.nodes (\nd => case nd.instr of
       InstAlloc AllocCaf => pinTy nd.ty >> pinSrcs nd.src
       InstExtCall _ => pinTy nd.ty >> pinSrcs nd.src

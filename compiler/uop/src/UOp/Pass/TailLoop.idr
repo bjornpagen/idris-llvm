@@ -198,14 +198,15 @@ checkRegionAncestorST cap regionAt start target = do
   resRef <- newSTRef (the (Maybe ParentCheck) Nothing)
   whileFuelST (S cap.size) $ do
     cur <- readSTRef curRef
-    ifST (cur == target) (writeSTRef resRef (Just AncestorFound) >> pure False) $ do
-      hit <- testBitST seen cur
-      ifST hit (writeSTRef resRef (Just (CyclicRegion cur)) >> pure False) $ do
-        setBitST seen cur
-        mRn <- regionAt cur
-        case mRn >>= (.parent) of
-          Nothing => writeSTRef resRef (Just NotAncestor) >> pure False
-          Just parent => writeSTRef curRef parent >> pure True
+    ifST (cur == target) (writeSTRef resRef (Just AncestorFound) >> pure False) $
+      ifST (cur.ordinal >= cap.size) (writeSTRef resRef (Just (CyclicRegion cur)) >> pure False) $ do
+        hit <- testBitST seen cur
+        ifST hit (writeSTRef resRef (Just (CyclicRegion cur)) >> pure False) $ do
+          setBitST seen cur
+          mRn <- regionAt cur
+          case mRn >>= (.parent) of
+            Nothing => writeSTRef resRef (Just NotAncestor) >> pure False
+            Just parent => writeSTRef curRef parent >> pure True
   case !(readSTRef resRef) of
     Just r => pure r
     Nothing => CyclicRegion <$> readSTRef curRef

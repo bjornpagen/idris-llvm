@@ -214,23 +214,26 @@ classifyNodeOperandsST lookupCalleeArgs idx consVec borVec nd = do
 
 -- 3. Scope ancestors, field promotion, and O(1) worklist backward liveness
 
--- Include the isolating region and stop there (cycle-safe via STBitSet).
-anyAncestorST : FnIndexST s -> (RegionId -> ST s Bool) -> RegionId -> ST s Bool
-anyAncestorST idx visit start = do
-  seen <- newSTBitSet idx.rgnCap
+-- Include the isolating region and stop there (cycle-safe via caller-reused dirty-cleared trail).
+anyAncestorST : FnIndexST s -> STSet RegionId s -> STVec s RegionId ->
+                (RegionId -> ST s Bool) -> RegionId -> ST s Bool
+anyAncestorST idx seen dirty visit start = do
   curRef <- newSTRef start
   hitRef <- newSTRef False
   whileFuelST (S idx.rgnCap.size) $ do
     r <- readSTRef curRef
-    vis <- testBitST seen r
-    ifST vis (pure False) $ do
-      setBitST seen r
-      Just rn <- lookupST idx.rgnTbl r | Nothing => pure False
-      stop <- visit r
-      ifST stop (writeSTRef hitRef True >> pure False) $ do
-        case rn.parent of
-          Nothing => pure False
-          Just parent => ifST (isIsolatedKind rn.kind) (pure False) (writeSTRef curRef parent >> pure True)
+    ifST (r.ordinal >= idx.rgnCap.size) (pure False) $ do
+      vis <- testBitST seen r
+      ifST vis (pure False) $ do
+        setBitST seen r
+        ignore (pushSTVec dirty r)
+        Just rn <- lookupST idx.rgnTbl r | Nothing => pure False
+        stop <- visit r
+        ifST stop (writeSTRef hitRef True >> pure False) $ do
+          case rn.parent of
+            Nothing => pure False
+            Just parent => ifST (isIsolatedKind rn.kind) (pure False) (writeSTRef curRef parent >> pure True)
+  clearDirtyBitsST seen dirty
   readSTRef hitRef
 
 public export
@@ -419,9 +422,10 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
   ancOfR <- newSTBitSet idx.rgnCap; fwdSet <- newSTBitSet idx.rgnCap
   loopSet <- newSTBitSet idx.rgnCap
   ancDirty <- newSTVec 8; fwdDirty <- newSTVec 16; loopVec <- newSTVec 8
+  walkSeen <- newSTBitSet idx.rgnCap; walkDirty <- newSTVec 8
   forEachST candidates (\rn => do
         let r = rn.rgnId
-        _ <- anyAncestorST idx (\a => do
+        _ <- anyAncestorST idx walkSeen walkDirty (\a => do
           False <- testBitST ancOfR a | True => pure False
           setBitST ancOfR a
           ignore (pushSTVec ancDirty a)
@@ -497,7 +501,7 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
                     ifST hitFwd (pure True) $
                       ifST (isNil backLoops) (pure False) $ do
                         home <- homeOfST idx val
-                        case home of Nothing => pure False; Just h => checkBackLoops h uRgns backLoops
+                        case home of Nothing => pure False; Just h => checkBackLoops walkSeen walkDirty h uRgns backLoops
         curIdxRef <- newSTRef (the Nat 0)
         forEachST rn.stmts (\fid => do
           curIdx <- readSTRef curIdxRef; writeSTRef curIdxRef (S curIdx)
@@ -573,42 +577,35 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
         clearDirtyBitsST fwdSet fwdDirty
         clearDirtyBitsST loopSet loopVec)
   where
-    checkBackLoops : RegionId -> List RegionId -> List RegionId -> ST s Bool
-    checkBackLoops vHome uRgns = anyListST $ \lp => do
-      let inside = anyAncestorST idx (\r => pure (r == lp))
+    checkBackLoops : STSet RegionId s -> STVec s RegionId -> RegionId -> List RegionId -> List RegionId -> ST s Bool
+    checkBackLoops wSeen wDirty vHome uRgns = anyListST $ \lp => do
+      let inside = anyAncestorST idx wSeen wDirty (\r => pure (r == lp))
       False <- inside vHome | True => pure False
       anyListST inside uRgns
 
--- Worklist backward liveness fixpoint (O(1) monotone union + reverse-CFG wakeups)
+-- Worklist backward liveness fixpoint (canonical STWorklist + monotone union)
 
 computeLiveInFixpointST : FnIndexST s -> PerceusScopeST s -> STMap RegionId s (List RegionId) -> Nat -> ST s ()
 computeLiveInFixpointST idx sc preds edgeCount = do
-  workVec <- newSTVec (max 4 (length sc.scopeRgns)); inQueue <- newSTBitSet idx.rgnCap
+  wl <- newSTWorklist idx.rgnCap
   forEachST sc.scopeRgns (\r => do
-    bs <- newSTBitSet idx.nodeCap; insertST sc.liveInTbl r bs; setBitST inQueue r; _ <- pushSTVec workVec r
-    pure ())
+    bs <- newSTBitSet idx.nodeCap; insertST sc.liveInTbl r bs; ignore (pushWorklist wl r))
   curLive <- newSTBitSet idx.nodeCap; markStk <- newSTVec 32
   -- Monotone backward bitset fixpoint over finite `|R| * |V|` state space:
   -- each wake-up after the initial pass requires at least one new live bit.
   whileFuelST (length sc.scopeRgns + edgeCount * idx.nodeCap.size) $ do
-    mR <- popSTVec workVec
-    case mR of
-      Nothing => pure False
-      Just r => do
-        clearBitST inQueue r
-        mRn <- lookupST idx.rgnTbl r
-        whenJustST mRn (\rn => do
-          computeTermLiveIntoST idx sc curLive markStk rn
-          forEachST (reverse rn.stmts) (stepBackwardStmtIntoST idx sc curLive markStk)
-          forEachST rn.params (clearBitST curLive)
-          mLiveR <- lookupST sc.liveInTbl r
-          whenJustST mLiveR (\liveR => do
-            changed <- unionInPlaceChangedST liveR curLive
-            whenST changed $ do
-              mPs <- lookupST preds r
-              whenJustST mPs (\ps => forEachST ps (\p => do
-                q <- testBitST inQueue p; unlessST q (setBitST inQueue p >> (do _ <- pushSTVec workVec p; pure ()))))))
-        pure True
+    Just r <- popWorklist wl | Nothing => pure False
+    mRn <- lookupST idx.rgnTbl r
+    whenJustST mRn (\rn => do
+      computeTermLiveIntoST idx sc curLive markStk rn
+      forEachST (reverse rn.stmts) (stepBackwardStmtIntoST idx sc curLive markStk)
+      forEachST rn.params (clearBitST curLive)
+      mLiveR <- lookupST sc.liveInTbl r
+      whenJustST mLiveR (\liveR => do
+        changed <- unionInPlaceChangedST liveR curLive
+        whenST changed $
+          whenJustST !(lookupST preds r) (\ps => forEachST ps (ignore . pushWorklist wl))))
+    pure True
 
 ||| Full scope analysis in `Linear.ST`: scope discovery, `OpLoad` + cross-region
 ||| `OpField` ownership promotion, cached operand roles, and worklist liveness fixpoint.

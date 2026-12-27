@@ -188,16 +188,6 @@ resolvePhysSlot phys@(MkPhysSumTable sv) ty = do
         _ => ""
   Right (lty, pf, attrs)
 
-||| Checked LLVM physical type lookup bound to the exact table and order.
-export
-llvmTyCheckedPhys : PhysSumTable order -> Ty -> Either VerifyError LlvmTy
-llvmTyCheckedPhys phys ty = fst <$> resolvePhysTy phys ty
-
-||| Checked pointer facts lookup bound to the exact table and order.
-export
-ptrFactsPhysChecked : PhysSumTable order -> Ty -> Either VerifyError PtrFacts
-ptrFactsPhysChecked phys ty = snd <$> resolvePhysTy phys ty
-
 export
 buildPhysSumTable : (tbl : LayoutTable) -> (order : SumOrder tbl) -> Either VerifyError (PhysSumTable order)
 buildPhysSumTable tbl order = runST (\s => do
@@ -795,9 +785,9 @@ namespace ModCtx
   export (.physSums) : (m : ModCtx s) -> PhysSumTable m.sumOrder
   (.physSums) (MkModCtx _ _ _ (Indexed _ phys _ _ _ _) _ _ _ _) = phys
   export llvmTyChecked : ModCtx s -> Ty -> Either VerifyError LlvmTy
-  llvmTyChecked m = llvmTyCheckedPhys m.physSums
+  llvmTyChecked m ty = fst <$> resolvePhysTy m.physSums ty
   export ptrFactsChecked : ModCtx s -> Ty -> Either VerifyError PtrFacts
-  ptrFactsChecked m = ptrFactsPhysChecked m.physSums
+  ptrFactsChecked m ty = snd <$> resolvePhysTy m.physSums ty
   export (.shardRole) : ModCtx s -> ShardRole
   (.shardRole) m = m.shard.role
   export (.unsizedCells) : ModCtx s -> SumTable s (UnsizedCells s)

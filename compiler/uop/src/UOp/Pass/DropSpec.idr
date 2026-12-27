@@ -24,6 +24,7 @@ import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
+import UOp.Props
 
 %hide Prelude.(>>)
 %default total
@@ -212,21 +213,26 @@ editKnownTagST layouts st = inferKnownTagST layouts st.arena.nodeMap st.arena.ar
 
 -- 3. Soundness Barriers, Absorbed Dup Collection & Shared Unpack Emitters
 
-isFieldConsumeOp : UOpNode -> Bool
-isFieldConsumeOp nd = case nd.op of
-  OpDrop => True; OpReset => True; OpReuse => True; OpCon => True
-  OpCall => True; OpTailCall => True; OpExtCall => True
-  OpIsUnique => True; OpExchange => True; OpArrayUpdate => True
-  OpArrayBuild => True; OpRange => True; OpReduce => True
-  OpWhere => True; OpGuard => True; OpLoad => True
-  OpMemoDelay => True; OpMemoForce => True
-  OpHole => case nd.instr of InstHole HoleFill => True; _ => False
-  _ => retainsInSlot nd.instr
+-- Delegates memory classification directly to A4's canonical `UOp.Props`.
+isFieldConsumeOp : Instruction -> Bool
+isFieldConsumeOp ins@(InstAlloc _) = instrRetainsInSlot ins
+isFieldConsumeOp InstWhere         = True
+isFieldConsumeOp (InstGuard _ _ _) = True
+isFieldConsumeOp (InstExtCall _)   = True
+isFieldConsumeOp (InstLambda _ _)  = False
+isFieldConsumeOp (InstHole h)      = case h of HoleFill => True; _ => False
+isFieldConsumeOp InstDup           = False
+isFieldConsumeOp (InstFrameOp _ _) = False
+isFieldConsumeOp (InstSync _)      = False
+isFieldConsumeOp (InstShuffle _)   = False
+isFieldConsumeOp ins               = case (instrProps ins).memory of
+  IMemPure => False
+  _        => True
 
 isCellBarrier : UOpId -> UOpNode -> Bool
 isCellBarrier xId nd =
   not (null (childRegionsOfNode nd)) ||
-  (elem xId nd.src && (nd.op == OpDup || isFieldConsumeOp nd))
+  (elem xId nd.src && (nd.op == OpDup || isFieldConsumeOp nd.instr))
 
 public export fieldIdxOfCellST : EditST s -> UOpId -> KnownTag -> UOpId -> ST s (Maybe (Nat, Ty))
 fieldIdxOfCellST st xId kt uid = map (\mnd => mnd >>= (\nd => case (nd.instr, nd.src) of
@@ -252,7 +258,7 @@ absorbReversedST layouts st xId kt preRev = do
           setBitST blocked i
           walk blocked rest (if used || not (isTrackedLayoutTy ty layouts) then acc else Transfer i v uid :: acc)
         _ => do
-          whenST (isFieldConsumeOp nd) $ forEachST nd.src $ \v => do
+          whenST (isFieldConsumeOp nd.instr) $ forEachST nd.src $ \v => do
             mf <- fieldIdxOfCellST st xId kt v
             whenJustST mf (\p => setBitST blocked (fst p))
           walk blocked rest acc
@@ -475,14 +481,6 @@ computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
             insertNatMap cs cid ()
             writeSTArray unsized sl {ok} (Just (ReusedCell cs))
             writeSTRef anyMarkedRef True)
-      localOrigin : STMap UOpId s Definition -> UOpId -> ST s (Maybe (List (Nat, Maybe Nat, Nat)))
-      localOrigin defs tok = case !(lookupST defs tok) of
-        Just (Result rst) => pure $ case rst.instr of
-          InstReset (TakeFields srcSid srcCid) => do
-            (_, cl) <- lookupSC srcSid srcCid
-            if ctorIsAtom cl then Nothing else Just [(srcSid, Just srcCid, ctorTotalBytes cl)]
-          _ => Nothing
-        _ => pure Nothing
   forEachST m.fns (\fg =>
     whenST (any (\nd => nd.op == OpReuse || nd.op == OpAlloc) fg.nodes) $ do
       defs <- definitionTableST fg
@@ -501,7 +499,11 @@ computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
                       Just (TSum srcSid) =>
                         map (\b => [(srcSid, the (Maybe Nat) Nothing, b)]) (findSum srcSid table >>= (.uniformCellBytes))
                       _ => Nothing
-                  _ => localOrigin defs tok
+                  (InstReset (TakeFields srcSid srcCid), _) =>
+                    pure $ do
+                      (_, cl) <- lookupSC srcSid srcCid
+                      if ctorIsAtom cl then Nothing else Just [(srcSid, Just srcCid, ctorTotalBytes cl)]
+                  _ => pure Nothing
                 _ => pure Nothing
               case orig of
                 Just srcs@(_ :: _) =>
@@ -531,7 +533,7 @@ computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
           (Just (Element sl ok), Just si) => do
             off <- readSTArray offArr sl {ok}
             pure $ case mCid of
-              Nothing  => map (off +) (take (length si.ctors) [0 .. length si.ctors])
+              Nothing  => case length si.ctors of Z => []; S k => map (off +) [0 .. k]
               Just cid => maybe [] (\i => [off + i]) (findCtorIdx 0 cid si.ctors)
           _ => pure []
     adj <- newSTIdTable {s} totalCtors (the (List (Nat, Nat, Nat)) [])
