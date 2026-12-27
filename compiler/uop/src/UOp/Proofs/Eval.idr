@@ -1264,10 +1264,7 @@ traverseWhole f onWhole (v :: vs) =
 plainMapWhole _ [] _ _ eq = sym (justInj eq)
 plainMapWhole tag (v :: vs) _ h eq with (elem tag.sumId h.uncounted)
   _ | False = absurd eq
-  _ | True =
-        let 0 tw : Equal (traverse (\case Whole w => Just w; Open _ => Nothing) (map Whole (v :: vs))) (Just (v :: vs))
-            tw = traverseWhole (\case Whole w => Just w; Open _ => Nothing) (\_ => Refl) (v :: vs)
-        in sym (justInj (trans (sym eq) tw))
+  _ | True = sym (justInj (trans (sym eq) (traverseWhole _ (\_ => Refl) (v :: vs))))
 
 0 rowAtLookupWitness : {0 k : Kind} -> {0 a : Addr k} -> {0 s : State k} ->
                        (rows : List (Nat, (j : Kind ** State j))) ->
@@ -1277,7 +1274,7 @@ rowAtLookupWitness rows eq with (lookup a.number rows) proof lk
   _ | Nothing = absurd eq
   _ | Just (kind ** st) =
         case headRowEq (sameKind kind k) eq of
-          (Refl ** Refl) => Refl
+          (Refl ** Refl) => lk
 
 0 sameKindRefl : (k : Kind) -> sameKind k k = Just Refl
 sameKindRefl Cells      = Refl
@@ -1311,7 +1308,7 @@ export
                           = Right ({ rcOpsCount $= (S . S) } h)
                       , HeapEquiv (presentAddrRel h) h ({ rcOpsCount $= (S . S) } h) )
 dupDropCellCancel {sid} a h@(MkHeap nx objs cafs frs tr am rc unc) {extra} {c} st cl clT =
-  let 0 lk : Equal (lookup a.number objs) (Just (Cells ** Live extra c))
+  let 0 lk : Equal (lookup a.number objs) (Just (the (j : Kind ** State j) (Cells ** Live extra c)))
       lk = rowAtLookupWitness objs st
       0 putHit : Equal (rowAt a (setAssoc a.number (Cells ** Live (S extra) c) objs)) (Right (Live (S extra) c))
       putHit = rowAtPutHit a (Live extra c) (Live (S extra) c) objs lk
@@ -1338,15 +1335,12 @@ export
                             = Done (Right (word W32 Unsigned (cast cid), hCell)) )
 directConTagStep _ _ _ _ _ _ _ _ _ sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc)
   with (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
-  _ | Just ps =
-        rewrite decEqTyRefl (TSum sid) in
-        rewrite decEqTyRefl (TInt W32 Unsigned) in
-        (Refl, Refl)
-  _ | Nothing =
-        rewrite decEqTyRefl (TSum sid) in
-        rewrite decEqTyRefl (TInt W32 Unsigned) in
-        rewrite eqNatSelf nx in
-        (Refl, Refl)
+  _ | Just ps with (decEqTy (TSum sid) (TSum sid))
+    _ | No no = void (no Refl)
+    _ | Yes Refl = (Refl, Refl)
+  _ | Nothing with (decEqTy (TSum sid) (TSum sid))
+    _ | No no = void (no Refl)
+    _ | Yes Refl = rewrite eqNatSelf nx in (Refl, Refl)
 
 export
 0 directConFieldStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
@@ -1400,14 +1394,19 @@ directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) non
   where
     0 goPlain : (xs : List Val) -> all UOp.Eval.isPlainVal xs = True -> all UOp.Eval.isPlainVal (map Eval.fieldToVal (map Whole xs)) = True
     goPlain [] _ = Refl
-    goPlain (x :: xs) ok =
-      let (hx, hxs) = splitAnd ok
-      in rewrite hx in goPlain xs hxs
+    goPlain (x :: xs) ok with (owns x)
+      _ | Plain         = goPlain xs ok
+      _ | Writer        = goPlain xs ok
+      _ | Credit _      = absurd ok
+      _ | Inline        = absurd ok
+      _ | Captures      = absurd ok
+      _ | Destination _ = absurd ok
+      _ | Storage _     = absurd ok
 
 0 releasePlainIgnored : (bound : Nat) -> (v : Val) -> (h : Heap) ->
                         UOp.Eval.isPlainVal v = True ->
                         evalRelease bound VDFull v h = Right h
-releasePlainIgnored _ v h ok with (owns v)
+releasePlainIgnored _ _ h ok with (owns v)
   _ | Plain       = Refl
   _ | Writer      = Refl
   _ | Credit _    = absurd ok
@@ -1435,7 +1434,7 @@ directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child h@(MkHeap nx obj
   let 0 below = fst (splitAnd keys)
       0 childNeq : Equal (child.number == nx) False
       childNeq = ltNotEq child.number nx (elemKeyLt below (rowAtToElem objs stChild))
-      0 lkChild : Equal (lookup child.number objs) (Just (Cells ** Live extra childC))
+      0 lkChild : Equal (lookup child.number objs) (Just (the (j : Kind ** State j) (Cells ** Live extra childC)))
       lkChild = rowAtLookupWitness objs stChild
       0 putChildHit : Equal (rowAt child (setAssoc child.number (Cells ** Live (S extra) childC) objs)) (Right (Live (S extra) childC))
       putChildHit = rowAtPutHit child (Live extra childC) (Live (S extra) childC) objs lkChild
@@ -1470,16 +1469,16 @@ nodeAllocatesSum sid (InstReuse s _ _)        = s == sid
 nodeAllocatesSum _   _                        = False
 
 public export
-0 NotAllocatesSum : (0 sid : Nat) -> (0 nd : UOpNode) -> Type
+0 NotAllocatesSum : (0 sid : Nat) -> UOpNode -> Type
 NotAllocatesSum sid nd = nodeAllocatesSum sid nd.instr = False
 
 public export
-0 NoFreshSumAlloc : (0 sid : Nat) -> (0 fg : FnGraph) -> Type
+0 NoFreshSumAlloc : (0 sid : Nat) -> FnGraph -> Type
 NoFreshSumAlloc sid fg = All (NotAllocatesSum sid) fg.nodes
 
 public export
 0 NoOtherCallToNode : (0 target, ownerId : FnId) -> (0 siteId : UOpId) ->
-                      (0 fg : FnGraph) -> (0 nd : UOpNode) -> Type
+                      FnGraph -> UOpNode -> Type
 NoOtherCallToNode target ownerId siteId fg nd =
   case directCall nd of
     Nothing => ()
@@ -1496,7 +1495,7 @@ record SoleObserver (0 mod : UIRModule) (0 callerId, workerId : FnId) (0 siteId 
   0 uniqueSite : All (\fg => All (NoOtherCallToNode workerId callerId siteId fg) fg.nodes) mod.fns
 
 public export
-0 OnlyTailCallToNode : (0 target : FnId) -> (0 fg : FnGraph) -> (0 nd : UOpNode) -> Type
+0 OnlyTailCallToNode : (0 target : FnId) -> FnGraph -> UOpNode -> Type
 OnlyTailCallToNode target fg nd =
   case directCall nd of
     Nothing => ()
