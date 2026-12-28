@@ -26,6 +26,7 @@ import UOp.Pass.Carrier
 import UOp.Pass.Tail
 import UOp.Pass.Counted
 import UOp.Pass.Perceus
+import UOp.Pass.Rewrite
 import UOp.Pass.ExpandReuse
 import UOp.Pass.FrameCycles
 import UOp.Pass.FrameCredits
@@ -2749,6 +2750,19 @@ PhaseStep (Just _) PhPostMemory PhPostTRMC   b after = (after.sums = b.sums, aft
 PhaseStep (Just _) PhPostTRMC   PhPostFrames b after = (after.sums = b.sums, after.closures = [])
 PhaseStep _        p            q            _ _     = p = q
 
+-- The only projection available to this stage is the one carrying
+-- the field read, materialization and return simulation above.
+export
+simplifyAfterArrays : (hw : HwTarget) -> (cfg : OptNotesConfig) -> (m : UIRModule) ->
+                      Either RewriteError (Simplified hw cfg m)
+simplifyAfterArrays hw cfg m =
+  let plain = copied hw m
+      head : FnGraph -> Maybe FnGraph
+      head f = case project plain f of
+        Just (Used g _) => Just g
+        _ => Nothing
+  in rewriteRows hw cfg m plain head
+
 export
 data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
                 (0 pl0, pl1 : Maybe LayoutTable) -> (0 p, q : Phase) -> (0 before, after : UIRModule) -> Type where
@@ -2765,6 +2779,11 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
+  Simplification : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->
+    {0 done : Simplified hw cfg m} -> (0 input : LinkedProof PhPostArrays imports m) ->
+    (0 exact : simplifyAfterArrays hw cfg m = Right done) ->
+    (0 checked : LinkedProof PhPostArrays imports done.simplified) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays m done.simplified
   Allocated : {0 src : SourceGraph hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->
     {0 cfg : OptNotesConfig} -> {0 protect : FnId -> Bool} -> {0 fs : List FnGraph} ->
     {0 stats : MemoryStats} -> {0 notes : List OptNote} ->
@@ -2851,6 +2870,7 @@ export
 revisionRoots (Still _) = Refl
 revisionRoots (Pruned {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
 revisionRoots (SplitColumns {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
+revisionRoots (Simplification {done} _ _ _) = simplifiedRoots done
 revisionRoots (Allocated _ _ _ _ _) = Refl
 revisionRoots (LoopWorkers _ _ _ _ _) = Refl
 revisionRoots (Framed _ _ loans _ _) = frameRoots loans
@@ -2882,6 +2902,14 @@ export
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
 columnRevision = SplitColumns
+
+export
+0 rewriteRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->
+    {0 done : Simplified hw cfg m} -> (0 input : LinkedProof PhPostArrays imports m) ->
+    (0 exact : simplifyAfterArrays hw cfg m = Right done) ->
+    (0 checked : LinkedProof PhPostArrays imports done.simplified) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays m done.simplified
+rewriteRevision = Simplification
 
 export
 0 allocationRevision : {0 src : SourceGraph hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->

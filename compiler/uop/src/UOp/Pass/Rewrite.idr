@@ -18,7 +18,7 @@ import UOp.Effects
 import UOp.ExtSym
 import UOp.Id.Numbered
 import UOp.Op
-import UOp.Pass
+import UOp.Pass.Body
 import public UOp.Pass.Dce
 import UOp.Pass.DivConst
 import UOp.Pass.InlineFold
@@ -27,7 +27,6 @@ import UOp.Pass.InlineUtil
 import UOp.Pass.OptNotes
 import public UOp.Pass.RewritePure
 import UOp.Pass.STTables
-import UOp.Pass.Sweep
 import public UOp.Pass.Zone
 import UOp.Props
 import UOp.TargetProofs
@@ -55,6 +54,7 @@ Show RewriteStats where
     ", guards=" ++ show s.guardsEliminated ++ ", switches=" ++ show s.switchesFolded ++
     ", dced=" ++ show s.dced ++ "}"
 
+export
 zeroRewriteStats : RewriteStats
 zeroRewriteStats = MkRewriteStats 0 0 0 0 0
 
@@ -691,7 +691,7 @@ zeroSplitWitness = MkSplitEditWitness [] [] zeroDeltas
 
 data SplitOutcome : (0 input : UIRModule) -> Type where
   SplitUnchanged : List OptNote -> SplitOutcome input
-  SplitChanged   : (out : UIRModule) -> ScalarSplitStats -> SplitEditWitness -> List OptNote -> SplitOutcome input
+  SplitChanged   : (out : List FnGraph) -> ScalarSplitStats -> SplitEditWitness -> List OptNote -> SplitOutcome input
 
 -- Simultaneous caller+callee scalar parameter splitting (no heuristic 4/12 cutoffs,
 -- non-root only, exact `(Ty, OwnershipMode)` preservation). Returns full witness
@@ -752,7 +752,7 @@ expandSplits m notes = do
       fns' <- mapListST (\fg => rewriteSplitFn plans callsRef splitFnsRef callEditsRef removedRef addedRef fg) m.fns
       let witness = MkSplitEditWitness !(readSTRef splitFnsRef) !(readSTRef callEditsRef)
                       (MkEditDeltas !(readSTRef removedRef) !(readSTRef addedRef) 0 0 0 0 0 0 0)
-      pure (SplitChanged ({ fns := fns' } m) (MkScalarSplitStats pCount !(readSTRef callsRef)) witness !(readOptNotesST notes))
+      pure (SplitChanged fns' (MkScalarSplitStats pCount !(readSTRef callsRef)) witness !(readOptNotesST notes))
   where
     onlyProjected : FnGraph -> Nat -> BlockArg -> Nat -> Nat -> Bool
     onlyProjected fg slotIdx arg sid nF = all (\nd =>
@@ -837,18 +837,19 @@ expandSplits m notes = do
 
 export
 data Simplified : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where
-  Done : UIRModule -> RewriteStats -> ScalarSplitStats -> SplitEditWitness -> List OptNote -> Simplified hw cfg input
+  Done : (out : UIRModule) -> RewriteStats -> ScalarSplitStats -> SplitEditWitness -> List OptNote ->
+         (0 pinned : out.roots = input.roots) -> Simplified hw cfg input
 
 export (.simplified) : Simplified hw cfg input -> UIRModule
-(.simplified) (Done m _ _ _ _) = m
+(.simplified) (Done m _ _ _ _ _) = m
 export (.rewriteStats) : Simplified hw cfg input -> RewriteStats
-(.rewriteStats) (Done _ r _ _ _) = r
+(.rewriteStats) (Done _ r _ _ _ _) = r
 export (.splitStats) : Simplified hw cfg input -> ScalarSplitStats
-(.splitStats) (Done _ _ s _ _) = s
+(.splitStats) (Done _ _ s _ _ _) = s
 export (.splitWitness) : Simplified hw cfg input -> SplitEditWitness
-(.splitWitness) (Done _ _ _ w _) = w
+(.splitWitness) (Done _ _ _ w _ _) = w
 export (.splitNotes) : Simplified hw cfg input -> List OptNote
-(.splitNotes) (Done _ _ _ _ ns) = ns
+(.splitNotes) (Done _ _ _ _ ns _) = ns
 
 export
 (.rewriteDeltas) : Simplified hw cfg input -> EditDeltas
@@ -858,37 +859,38 @@ export
   in addDeltas (MkEditDeltas removed 0 0 0 0 0 0 0 0) s.splitWitness.deltas
 
 export
-simplifyAfterArrays : (hw : HwTarget) -> (0 origin : SourceGraph hw imports) -> (cfg : OptNotesConfig) ->
-                      {0 source : VerifiedModule PhPostArrays imports} ->
-                      (1 job : Pipeline.Start origin SimplifyAt (hw, cfg) source source.mod) ->
-                      Either RewriteError
-                        (Change {a=Simplified hw cfg source.mod} origin Nothing Nothing PhPostArrays PhPostArrays source.mod (.simplified))
-simplifyAfterArrays hw origin cfg job = takeInput job $ \(Given input) => runST $ \s => do
-  let src = input.mod
-      old = rewritePermissions src
+0 simplifiedRoots : (r : Simplified hw cfg input) -> r.simplified.roots = input.roots
+simplifiedRoots (Done _ _ _ _ _ pinned) = pinned
+
+-- Build call permissions and field layouts once. Never split parameters
+-- after a failed local rewrite, or mix pre-split callers with new workers.
+export
+rewriteRows : (hw : HwTarget) -> (cfg : OptNotesConfig) -> (src : UIRModule) ->
+              List Nat -> (FnGraph -> Maybe FnGraph) -> Either RewriteError (Simplified hw cfg src)
+rewriteRows hw cfg src plain headProjection = runST $ \s => do
+  let facts = rewritePermissions src
       rows = constructorRows src.sums
-  stats <- newSTRef zeroRewriteStats
-  errRef <- newSTRef (the (Maybe RewriteError) Nothing)
-  let visit = \plain, facts, f => do
-        Nothing <- pure (project plain f) | Just paid => modifySTRef stats (\a => addRewriteStats a (MkRewriteStats 1 0 0 0 1)) >> pure paid
-        case runST (\t => walkBodyST {s=t} (Optimizing hw plain facts) rows f) of
-          Left err => writeSTRef errRef (Just err) >> pure keep
-          Right (fg1, raw) => do
-            let (g, dced) = dceAndCompact facts fg1
-            modifySTRef stats (\a => addRewriteStats a ({ dced := dced } raw))
-            if raw == zeroRewriteStats && dced == 0 then pure keep
-              else case sameSignatureDec g f of
-                Yes _ => pure (offer g)
-                No _  => writeSTRef errRef (Just (ErrInvalidSplitPlan f.fnId)) >> pure keep
-  cold <- sweep {stable = \_ => Void} {task = \_ => ()}
-                origin Nothing PhPostArrays src input.linked (\_ => pure (Run ())) (\f, _ => visit (copied hw src) old f) (\_ => pure ())
-  case !(readSTRef errRef) of
-    Just err => pure (Left err)
-    Nothing => do
-      notes <- newOptNoteLog cfg
-      out <- expandSplits (output cold) notes
-      case out of
-        SplitUnchanged ns =>
-          pure (Right (Revised (Done (output cold) !(readSTRef stats) zeroScalarSplitStats zeroSplitWitness ns) (evidence cold)))
-        SplitChanged splitMod counts witness ns =>
-          pure (Right (Revised (Done splitMod !(readSTRef stats) counts witness ns) (compose (evidence cold))))
+  stats <- newSTRef {s} zeroRewriteStats
+  let visit : FnGraph -> ST s (Either RewriteError FnGraph)
+      visit f = case headProjection f of
+        Just g => do
+          modifySTRef stats (addRewriteStats (MkRewriteStats 1 0 0 0 1))
+          pure (Right g)
+        Nothing => do
+          Right (fg, raw) <- walkBodyST (Optimizing hw plain facts) rows f
+            | Left err => pure (Left err)
+          let (g, dced) = dceAndCompact facts fg
+          modifySTRef stats (addRewriteStats ({ dced := dced } raw))
+          if raw == zeroRewriteStats && dced == 0 then pure (Right f) else
+            case sameSignatureDec g f of
+              Yes _ => pure (Right g)
+              No _ => pure (Left (ErrInvalidSplitPlan f.fnId))
+  Right bodies <- mapCheckedST visit src.fns | Left err => pure (Left err)
+  notes <- newOptNoteLog cfg
+  let build : List FnGraph -> UIRModule
+      build fs = MkUIRModule src.roots src.nextFn src.sums src.closures fs
+  result <- expandSplits (build bodies) notes
+  final <- readSTRef stats
+  pure $ Right $ case result of
+    SplitUnchanged ns => Done (build bodies) final zeroScalarSplitStats zeroSplitWitness ns Refl
+    SplitChanged fs counts witness ns => Done (build fs) final counts witness ns Refl

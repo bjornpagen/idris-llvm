@@ -195,10 +195,11 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
   (preSusp, preSuspOk, revPreSusp, rwSt, cafAdd, swSt, rwNotes) <-
     if improve
       then do
-        Revised done a <- mapFst ErrRewrite (simplifyAfterArrays hw src cfg
-              (enterStage (AtSimplify hw cfg) input path input.linked))
+        Element done folded <- takeInput (enterStage (AtSimplify hw cfg) input path input.linked)
+          (\(Given unit) => recorded ErrRewrite (simplifyAfterArrays hw cfg unit.mod))
         doneOk <- mapFst (ErrVerifyStage "rewrite(PostArrays)") (checkLinked PhPostArrays imports done.simplified)
-        let Revised cached b = memoizePureCafs src done doneOk
+        let 0 a = rewriteRevision input.linked folded doneOk
+            Revised cached b = memoizePureCafs src done doneOk
         cachedOk <- mapFst (ErrVerifyStage "cafs(PostArrays)") (checkLinked PhPostArrays imports cached.memoized)
         let Revised writers c = lowerStringWriters src cached cachedOk
         writersOk <- mapFst (ErrVerifyStage "writers(PostArrays)") (checkLinked PhPostArrays imports writers.written)
