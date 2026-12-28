@@ -1049,22 +1049,29 @@ mutual
                 LowerM {world} (CtorEvidence world reg keyArgs dc)
   certifyCtor reg tbl fc keyArgs dc mSpec = bindL (resolveNamedDeclW dc) $ \case
     Nothing => failE (refuse RefUnsupported fc ("missing data constructor declaration " ++ show dc) "ensure all imported data constructors are available")
-    Just (cgd ** cdecl ** dcOk) => case checkDCon cgd.definition of
-      Just (ctag ** car ** flag ** dconEq) => case mSpec of
-        Nothing => case checkMaybeEq (bindCtorIndices cgd.type keyArgs) of
-          Left clashEq => ok (CtorEvImpossible car cdecl dcOk dconEq (ConflictIndices clashEq))
-          Right (Element bMap boundOk) => case findEqWitClash (instCtorEqWitnesses bMap cgd.type) of
+    Just (cgd ** cdecl ** dcOk) => do
+      let Just (ctag ** car ** flag ** dconEq) = checkDCon cgd.definition
+        | Nothing => failE (refuse RefType fc ("expected DCon declaration for " ++ show dc) "ensure constructor belongs to checked world")
+      st <- get LSt
+      let observe = withWorldEq st
+            {p = \w => (d : Declaration w cgd) -> Subset ClosedTerm (\t => declarationSpine w d = t)}
+            (\d => Element (declarationSpine st.checkedWorld d) Refl)
+          Element ty spine = observe cdecl
+      case checkMaybeEq (bindCtorIndices ty keyArgs) of
+        Left clashEq => case mSpec of
+          Nothing => ok (CtorEvImpossible car cdecl dcOk dconEq spine (ConflictIndices clashEq))
+          Just _ => failE (refuse RefType fc ("constructor index mismatch for " ++ show dc) "report internal sum layout mismatch")
+        Right (Element bMap boundOk) => case mSpec of
+          Nothing => case findEqWitClash (instCtorEqWitnesses bMap ty) of
             Just ((lhs, rhs) ** (hasEq, clashEq)) =>
-              ok (CtorEvImpossible car cdecl dcOk dconEq (ConflictEqWitness boundOk hasEq clashEq))
+              ok (CtorEvImpossible car cdecl dcOk dconEq spine (ConflictEqWitness boundOk hasEq clashEq))
             Nothing => failE (refuse RefType fc ("cannot construct total conflict proof for impossible constructor " ++ show dc)
                                 "check GADT index contradiction proof")
-        Just fts =>
-          case (decEq (length (ctorErasedMask cgd.type)) car, checkMaybeEq (bindCtorIndices cgd.type keyArgs)) of
-            (Yes arityOk, Right (Element bMap boundOk)) =>
-              bindL (certifyTelescope bMap reg tbl fc 0 [] cgd.type fts) $ \telPrf =>
-                ok (CtorEvLive car cdecl dcOk dconEq (ctorErasedMask cgd.type) Refl arityOk boundOk fts telPrf)
-            _ => failE (refuse RefType fc ("constructor arity or index mismatch for " ++ show dc) "report internal sum layout mismatch")
-      Nothing => failE (refuse RefType fc ("expected DCon declaration for " ++ show dc) "ensure constructor belongs to checked world")
+          Just fts => case decEq (length (ctorErasedMask ty)) car of
+            Yes arityOk =>
+              bindL (certifyTelescope bMap reg tbl fc 0 [] ty fts) $ \telPrf =>
+                ok (CtorEvLive car cdecl dcOk dconEq spine (ctorErasedMask ty) Refl arityOk boundOk fts telPrf)
+            No _ => failE (refuse RefType fc ("constructor arity mismatch for " ++ show dc) "report internal sum layout mismatch")
 
   certifyAllCtors : {0 world : CheckedWorld} -> (reg : SumRegistry world) -> ClosTable -> FC ->
                     (keyArgs : List ClosedTerm) -> (dcons : List Name) ->

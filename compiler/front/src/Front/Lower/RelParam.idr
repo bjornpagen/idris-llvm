@@ -303,9 +303,10 @@ constructorDecl : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState wor
 constructorDecl cn = do
   name <- toFullNames cn
   cachedNameMap (.constructors) (\f, s => { constructors $= f } s) name $ do
-    Just def <- lookupCtxtExact name (!(get Ctxt)).gamma | Nothing => pure Nothing
+    st <- get LSt
+    Just (def ** decl) <- resolveDeclaration st.checkedWorld name | Nothing => pure Nothing
     DCon tag ar _ <- pure def.definition | _ => pure Nothing
-    ty <- unfoldPiSpine Env.empty def.type >>= toFullNames
+    let ty = declarationSpine st.checkedWorld decl
     pure (Just (DeclaredCtor name tag ar def.eraseArgs ty (declaredFamily ty)))
 
 export

@@ -6,6 +6,12 @@ module Idris.Snapshot
 import Core.BuildKey
 import Core.Case.CaseTree
 import Core.Directory
+import Core.Env
+import Core.Normalise
+import Core.Normalise.Run
+import Core.TT.Binder
+import Core.TT.Term
+import Core.Value
 import Core.UnifyState
 
 import Idris.Error
@@ -17,6 +23,7 @@ import Idris.Pretty
 
 import Data.SortedMap
 import Data.SortedSet
+import Data.String
 import Decidable.Equality
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
@@ -127,6 +134,7 @@ record SlotTable where
   entries : IntMap SlotEntry
   names : NameMap Int
   next : Nat
+  spines : IntMap ClosedTerm
 
 export
 data CheckedWorld : Type where
@@ -457,6 +465,13 @@ export total
 worldSlotCount : CheckedWorld -> Nat
 worldSlotCount w = (worldSlots w).next
 
+||| Layout and its certificate see the same binder spine. Audits still
+||| see the written signature, including references to arrow aliases.
+export total
+declarationSpine : (w : CheckedWorld) -> Declaration w gd -> ClosedTerm
+declarationSpine w d = fromMaybe (declarationDef d).type
+  (IntMap.lookup (getSlot (declarationHandle d)) (worldSlots w).spines)
+
 worldPrims : CheckedWorld -> NameMap (arity : Nat ** PrimFn arity)
 worldPrims (FromRoot _ _ _ _ _ prims _ _ _) = prims
 
@@ -732,7 +747,7 @@ loadRoot (Just root) opts ids settled = do
       closure = map (\(m, k, cf, _) => (m, k, cf.foundIn)) rawClosure
   -- Collect immutable slots and local sources (InBuild only) in one pass per producer.
   (slots, localSourcesRev) <-
-    foldC (loadProducer files ids defs.gamma) (Slots IntMap.empty NameMap.empty 0, []) rawClosure
+    foldC (loadProducer files ids defs.gamma) (Slots IntMap.empty NameMap.empty 0 IntMap.empty, []) rawClosure
   let localSources = reverse localSourcesRev
   -- Collect primitives separately (never inside slots/Declaration).
   prims <- collectPrims defs.gamma
@@ -742,8 +757,37 @@ loadRoot (Just root) opts ids settled = do
     foldC _ acc [] = pure acc
     foldC f acc (x :: xs) = do acc' <- f acc x; foldC f acc' xs
 
+    -- Constructor layouts and external ABIs must see the arrows behind
+    -- aliases. Only open a hidden head, keeping the original declaration.
+    saveSpine : Int -> GlobalDef -> SlotTable -> Core SlotTable
+    saveSpine slot gd table = case gd.definition of
+      DCon _ ar _ => if exposed ar gd.type then pure table else store ar
+      ForeignDef ar cs => if any (Data.String.isPrefixOf "idris-llvm:") cs then store ar else pure table
+      ExternDef ar => store ar
+      _ => pure table
+      where
+        exposed : Nat -> Term vs -> Bool
+        exposed Z _ = True
+        exposed (S k) (Bind _ _ (Pi {}) sc) = exposed k sc
+        exposed _ _ = False
+
+        openSpine : {vs : Scope} -> Nat -> Env Term vs -> Term vs -> Core (Term vs)
+        openSpine Z _ t = pure t
+        openSpine (S k) env t = do
+          head <- case t of
+            Bind _ _ (Pi {}) _ => pure t
+            _ => do defs <- get Ctxt
+                    nfOpts (MkEvaluation TotalDefinitions RunsAllPrimitives RemovesAs) defs env t >>= quoteCleared defs env
+          let Bind fc x b@(Pi {}) sc = head | _ => pure head
+          Bind fc x b <$> openSpine k (b :: env) sc
+
+        store : Nat -> Core SlotTable
+        store ar = do
+          ty <- openSpine ar Env.empty gd.type >>= toFullNames
+          pure ({ spines $= IntMap.insert slot ty } table)
+
     insertDef : Context -> ModuleIdent -> Digest -> Found -> SlotTable -> (Name, ContextEntry) -> Core SlotTable
-    insertDef gam m k f table@(Slots slots byName nextSlot) (nm, entry) = do
+    insertDef gam m k f table@(Slots slots byName nextSlot spines) (nm, entry) = do
       raw <- Core.Context.decode gam KeepsCoded entry
       -- A layout is certified against this very constructor telescope after
       -- the context is gone. Its references must name declarations, not slots.
@@ -757,13 +801,13 @@ loadRoot (Just root) opts ids settled = do
           case IntMap.lookup existingSlot slots of
             Just (existingM, existingK, _, existingGd) =>
               if not (isDefined existingGd.definition) && isDefined gd.definition
-                then pure ({ entries := IntMap.insert existingSlot (m, k, f, gd) slots } table)
+                then saveSpine existingSlot gd ({ entries := IntMap.insert existingSlot (m, k, f, gd) slots } table)
                 else if isDefined existingGd.definition && isDefined gd.definition && (existingM /= m || existingK /= k)
                   then throw (GenericMsg EmptyFC ("duplicate definition " ++ show nm ++ " across " ++ show existingM ++ " and " ++ show m))
                   else pure table
             Nothing => pure table
         Nothing => let i : Int = cast nextSlot in
-          pure (Slots (IntMap.insert i (m, k, f, gd) slots) (NameMap.insert nm i byName) (S nextSlot))
+          saveSpine i gd (Slots (IntMap.insert i (m, k, f, gd) slots) (NameMap.insert nm i byName) (S nextSlot) spines)
 
     loadProducer : Ref Files ModuleFiles -> Ref Interned Idents -> Context ->
                    (SlotTable, List (ModuleIdent, List PragmaUse, SourceSpelling)) ->

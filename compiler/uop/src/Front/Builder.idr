@@ -2613,18 +2613,19 @@ ioAbiOk word = go
     go _ _ _ = False
 
 public export
-serviceDeclOk : BuiltinSym -> GlobalDef -> Bool
-serviceDeclOk sym gd =
+serviceDeclOk : (w : CheckedWorld) -> BuiltinSym -> Declaration w gd -> Bool
+serviceDeclOk w sym decl =
   let abi = builtinExtSym sym in
-  case gd.definition of
-    ForeignDef _ cs => elem ("idris-llvm:" ++ abi.name) cs && ioAbiOk IntType (map fst abi.params) abi.ret gd.type
+  case (declarationDef decl).definition of
+    ForeignDef ar cs => ar == S (length abi.params) && elem ("idris-llvm:" ++ abi.name) cs &&
+                        ioAbiOk IntType (map fst abi.params) abi.ret (declarationSpine w decl)
     _ => False
 
 public export
-importDeclOk : RustLeaf -> GlobalDef -> Bool
-importDeclOk leaf gd =
-  case gd.definition of
-    ExternDef ar => ar == S (length leaf.operands) && ioAbiOk Int64Type leaf.operands leaf.result gd.type
+importDeclOk : (w : CheckedWorld) -> RustLeaf -> Declaration w gd -> Bool
+importDeclOk w leaf decl =
+  case (declarationDef decl).definition of
+    ExternDef ar => ar == S (length leaf.operands) && ioAbiOk Int64Type leaf.operands leaf.result (declarationSpine w decl)
     _ => False
 
 -- The approved image binds the exact checked-world declaration, non-root
@@ -2637,13 +2638,13 @@ data Permitted : (0 w : CheckedWorld) -> (0 imports : RustRegistry) ->
                  (0 keyEq : (producerKey decl, declarationName decl) = key) ->
                  (0 notRoot : (producerModule decl /= worldRoot w) = True) ->
                  (0 resolved : (resolveImport imports leaf.symbol == Just leaf) = True) ->
-                 (0 abiOk : importDeclOk leaf gd = True) ->
+                 (0 abiOk : importDeclOk w leaf decl = True) ->
                  Permitted w imports key (ImportLeaf leaf)
   PermitService : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
                   (0 keyEq : (producerKey decl, declarationName decl) = key) ->
                   (0 notRoot : (producerModule decl /= worldRoot w) = True) ->
                   (0 allowed : isServiceSym sym = True) ->
-                  (0 abiOk : serviceDeclOk sym gd = True) ->
+                  (0 abiOk : serviceDeclOk w sym decl = True) ->
                   Permitted w imports key (Service sym)
   PermitRefusalHook : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
                       (0 keyEq : (producerKey decl, declarationName decl) = key) ->
@@ -2769,7 +2770,7 @@ sealProviders world imports rustLeaves userMods hooks = do
       let abi = builtinExtSym spec.serviceSym
       let ForeignDef _ _ = gd.definition
         | _ => pure (Left (refuse RefForeign gd.location ("invalid service definition for " ++ show nm) "expected %foreign idris-llvm service"))
-      Just abiPrf <- pure (checkTrue (serviceDeclOk spec.serviceSym gd))
+      Just abiPrf <- pure (checkTrue (serviceDeclOk world spec.serviceSym decl))
         | Nothing => pure (Left (refuse RefForeign gd.location ("service ABI/signature mismatch for " ++ show nm) ("expected idris-llvm:" ++ abi.name)))
       pure (insertUnique gd.location nm (producerKey decl, declarationName decl)
               (MkApprovedEntry _ (Service spec.serviceSym) (PermitService decl Refl nr spec.allowed abiPrf)) acc)
@@ -2793,7 +2794,7 @@ sealProviders world imports rustLeaves userMods hooks = do
         Just nr <- pure (notRootMod decl) | Nothing => pure (Right acc)
         let ExternDef _ = gd.definition
           | _ => pure (Left (refuse RefForeign gd.location ("invalid Rust import definition for " ++ show nm) "expected %extern declaration"))
-        Just abiPrf <- pure (checkTrue (importDeclOk leaf gd))
+        Just abiPrf <- pure (checkTrue (importDeclOk world leaf decl))
           | Nothing => pure (Left (refuse RefForeign gd.location ("Rust import signature mismatch for " ++ show nm) "regenerate bindings matching the Rust package ABI"))
         pure (insertUnique gd.location nm (producerKey decl, declarationName decl)
                 (MkApprovedEntry _ (ImportLeaf leaf) (PermitImport decl Refl nr resOk abiPrf)) acc)
@@ -4383,7 +4384,7 @@ data TelescopeFields : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                  TelescopeFields w reg bMap pos sub (Bind bfc x (Pi pfc rig info dom) sc) (fTy :: rest)
 
 ||| Checked evidence for one constructor of a nominal sum specialization.
-||| Constructor erasure mask is derived strictly from `cgd.type`; field types
+||| Constructor erasure mask is derived from the declaration's checked spine; field types
 ||| are proved positionally by `TelescopeFields`; impossibility requires `CtorConflict`.
 public export
 data CtorEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
@@ -4395,12 +4396,13 @@ data CtorEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                (0 cdecl : Declaration w cgd) ->
                (0 dcOk : NamedDecl w dconName cdecl) ->
                (0 isDCon : cgd.definition = DCon ctag car flag) ->
+               {0 ty : ClosedTerm} -> (0 spine : declarationSpine w cdecl = ty) ->
                (erasedPos : List Bool) ->
-               (0 maskEq : erasedPos = ctorErasedMask cgd.type) ->
+               (0 maskEq : erasedPos = ctorErasedMask ty) ->
                (0 arityOk : length erasedPos = car) ->
-               (0 boundOk : bindCtorIndices cgd.type keyArgs = Just bMap) ->
+               (0 boundOk : bindCtorIndices ty keyArgs = Just bMap) ->
                (fieldTys : List Ty) ->
-               (0 fieldsOk : TelescopeFields w reg bMap 0 [] cgd.type fieldTys) ->
+               (0 fieldsOk : TelescopeFields w reg bMap 0 [] ty fieldTys) ->
                CtorEvidence w reg keyArgs dconName
   CtorEvImpossible : {0 w : CheckedWorld} -> {0 reg : SumRegistry w} -> {0 keyArgs : List ClosedTerm} ->
                      {0 dconName : Name} -> {0 cgd : GlobalDef} ->
@@ -4408,7 +4410,8 @@ data CtorEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                      (0 cdecl : Declaration w cgd) ->
                      (0 dcOk : NamedDecl w dconName cdecl) ->
                      (0 isDCon : cgd.definition = DCon ctag car flag) ->
-                     (0 conflict : CtorConflict w cgd.type keyArgs) ->
+                     {0 ty : ClosedTerm} -> (0 spine : declarationSpine w cdecl = ty) ->
+                     (0 conflict : CtorConflict w ty keyArgs) ->
                      CtorEvidence w reg keyArgs dconName
 
 ||| Pending nominal sum reservation token. Private constructor guarantees
@@ -4454,9 +4457,9 @@ buildEvCtors : (sid : Nat) -> (nextTag : Nat) -> {0 w : CheckedWorld} -> {0 reg 
                {0 keyArgs : List ClosedTerm} ->
                (dcons : List Name) -> All (CtorEvidence w reg keyArgs) dcons -> List CtorInfo
 buildEvCtors _ _ [] [] = []
-buildEvCtors sid nextTag (dc :: dcs) (CtorEvLive car _ _ _ erasedPos _ _ _ fts _ :: rest) =
+buildEvCtors sid nextTag (dc :: dcs) (CtorEvLive car _ _ _ _ erasedPos _ _ _ fts _ :: rest) =
   MkCtorInfo sid dc nextTag car erasedPos fts False :: buildEvCtors sid (S nextTag) dcs rest
-buildEvCtors sid nextTag (dc :: dcs) (CtorEvImpossible car _ _ _ _ :: rest) =
+buildEvCtors sid nextTag (dc :: dcs) (CtorEvImpossible car _ _ _ _ _ :: rest) =
   MkCtorInfo sid dc nextTag car [] [] True :: buildEvCtors sid (S nextTag) dcs rest
 
 ||| Finalize a reserved nominal sum by verifying every constructor against
