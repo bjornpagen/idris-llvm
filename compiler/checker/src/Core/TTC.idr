@@ -1180,17 +1180,17 @@ readDefinition r a
            11 => UniverseLevel <$> fromBuf
            _ => corrupt "Def"
 
--- A definition's type, its definition's terms, and its totality's, frozen
--- into one arena: the type a reader reads for a name only a machine made
--- (`isUserName`), which keeps no type, stands for nothing, where the
--- definition is.
+-- A solved hole can occur in a proof's signature. Its dependencies and
+-- coverage remain observable after reload even when its name is generated.
 frozenGlobal : {auto b : BinCursor} -> {auto sp : Spelling} ->
                Context -> GlobalDef -> Core (FrozenTerms, (Pos [], Core (), CoveringAt))
 frozenGlobal gam gdef
-    = do let user = isUserName (fullname gdef)
-         let ty = if user then gdef.type else Erased (location gdef) Placeholder
+    = do let keep = case gdef.definition of
+                      PMDef (MkPMDefInfo (SolvedHole _) _) _ _ => True
+                      _ => isUserName gdef.fullname
+         let ty = if keep then gdef.type else Erased (location gdef) Placeholder
          defAt <- frozenDefinition gam (fullname gdef) (definition gdef)
-         let cov = if user then (totality gdef).isCovering else IsCovering
+         let cov = if keep then (totality gdef).isCovering else IsCovering
          pure (frozenArena (do tyAt <- freeze ty
                                d <- defAt
                                c <- frozenCovering cov

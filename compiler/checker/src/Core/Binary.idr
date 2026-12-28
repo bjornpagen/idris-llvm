@@ -281,51 +281,41 @@ moduleFile files idents found
          update Files @{files} { images $= insert m.number file }
          pure body
 
--- Pull out the list of GlobalDefs that we want to save, each written by
--- its full name (`writeGlobal`) sequentially into one shared growable
--- buffer, recording its half-open byte range `[start, end)`.
-getSaveDefs : {auto sp : Spelling} ->
-              (scratch : BinCursor) ->
-              List Name -> List SavedDef -> Defs ->
-              Core (List SavedDef)
-getSaveDefs _ [] acc _ = pure acc
-getSaveDefs scratch (n :: ns) acc defs
-    = do Just gdef <- lookupCtxtExact n (gamma defs)
-              | Nothing => getSaveDefs scratch ns acc defs -- 'n' really should exist though!
-         -- No need to save builtins
-         case definition gdef of
-              Builtin _ => getSaveDefs scratch ns acc defs
-              _ => do range <- captureRange scratch (writeGlobal {b = scratch} (gamma defs) gdef)
-                      getSaveDefs scratch ns (MkSavedDef (fullname gdef) range :: acc) defs
-
--- Mark for saving every metavariable a definition marked for saving refers
--- to, in its type or its case trees, and those their solutions refer to.
--- Idris saves the metavariables of a public definition's tree only, since
--- another module reduces only a public body; this compiler translates every
--- definition from its checked tree, whatever its visibility, so a
--- metavariable left in any saved definition must be saved with it, or it
--- dangles once the TTC is read back.
-saveMetas : {auto c : Ref Ctxt Defs} -> Core ()
-saveMetas = go . keys . toSave =<< get Ctxt
+-- Explicit save requests can themselves name imported metas. Close only
+-- local bindings over their types and all case trees, including private
+-- ones. Each file binding already belongs to the producer in its import
+-- closure, even if elaboration resolved it to a slot in this context.
+getSaveDefs : {auto sp : Spelling} -> BinCursor -> Defs -> Name -> Core (List SavedDef)
+getSaveDefs scratch defs atotal = collect NameMap.empty (keys defs.toSave) []
   where
-    metasOf : GlobalDef -> Core (List Name)
-    metasOf d
-        = do let ty = d.type
-             inTree <- case definition d of
-                            PMDef _ args body => keys . Core.Case.CaseTree.getMetas <$> treeOf body
-                            _ => pure []
-             pure (keys (getMetas ty) ++ inTree)
+    save : List GlobalDef -> List SavedDef -> Core (List SavedDef)
+    save [] acc = pure acc
+    save (d :: ds) acc = do
+      range <- captureRange scratch (writeGlobal {b = scratch} defs.gamma d)
+      save ds (MkSavedDef d.fullname range :: acc)
 
-    go : List Name -> Core ()
-    go [] = pure ()
-    go (n :: ns)
-        = do defs <- get Ctxt
-             Just d <- lookupCtxtExact n (gamma defs)
-               | Nothing => go ns
-             ms <- traverse (full (gamma defs)) !(metasOf d)
-             let new = nub (filter (\m => isNothing (lookup m (toSave defs))) ms)
-             traverse_ addToSave new
-             go (new ++ ns)
+    collect : NameMap () -> List Name -> List GlobalDef -> Core (List SavedDef)
+    collect _ [] ds = save (sortBy (\a, b => contentOrder a.fullname b.fullname) ds) []
+    collect seen (n :: ns) ds = do
+      let Nothing = NameMap.lookup n seen | Just _ => collect seen ns ds
+      let more = NameMap.insert n () seen
+      Just (Left d) <- lookupBinding n defs.gamma | _ => collect more ns ds
+      case d.definition of
+        Builtin _ => collect more ns ds
+        def => do
+          (saved, inTree) <- case def of
+            PMDef info _ body => do
+              tree <- treeOf body
+              -- A hole reached only through a constructor telescope has no
+              -- enclosing function to record its calls and assertions.
+              let entry = case (info.holeInfo, d.refersToM) of
+                    (SolvedHole _, Nothing) =>
+                      { refersToM := Just (NameMap.toList (CaseTree.addRefs atotal NameMap.empty tree)) } d
+                    _ => d
+              pure (entry, keys (CaseTree.getMetas tree))
+            _ => pure (d, [])
+          ms <- traverse (full defs.gamma) (keys (getMetas d.type) ++ inTree)
+          collect more (ms ++ ns) (saved :: ds)
 
 -- Stream finalized binary segments to a private sibling temp file and publish
 -- atomically via POSIX rename so aborted writes never leave a partial TTC on disk.
@@ -364,12 +354,12 @@ encodeTTCWithKey : (HasNames extra, TTC extra) =>
                    {auto u : Ref UST UState} ->
                    extra -> BuildKey -> List (ModuleIdent, Digest) -> Bool -> Core (List Binary)
 encodeTTCWithKey extradata bkey depDigs hadWarnings
-    = do saveMetas
-         defs <- get Ctxt
+    = do defs <- get Ctxt
          ust <- get UST
          sp <- initSpelling
          scratch <- initBinaryS 65536
-         gdefs <- getSaveDefs scratch (savedNames defs) [] defs
+         atotal <- resolved defs.gamma (NS builtinNS (knownUN Kassert_total))
+         gdefs <- getSaveDefs scratch defs atotal
          let totalReq = defs.options.session.totalReq
          let scratchExtent = case gdefs of
                                []     => 0
@@ -472,7 +462,7 @@ reads files from to = go empty [from]
 -- Adds the names a module's file holds to the session's `holders`, once a
 -- session and after those of the modules it imports. Another module that
 -- holds one is read by this one, which defines what that one declares; or
--- both hold a copy of one hole (`saveMetas`), of a module both read; or the
+-- both hold a copy of one hole of a module both read; or the
 -- name has two definitions.
 holdNames : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core ()
 holdNames m
