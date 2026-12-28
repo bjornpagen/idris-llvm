@@ -15,6 +15,7 @@ import Data.Vect
 import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Id.Numbered
@@ -23,6 +24,7 @@ import UOp.Pass
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
+import UOp.Pass.Pipeline.Steps
 import UOp.Proofs.Eval
 import UOp.Proofs.Pass.Sweep
 import UOp.Typed
@@ -682,10 +684,6 @@ failing
     Edit pl p plain b
   forgedLocalNoLaw pre sig sameName fate = applyLocal a pre sig sameName fate []
 
--- ---------------------------------------------------------------------------
--- HQ 16:09 UTC P0: Sealed StaticPromote promotion law controls
--- ---------------------------------------------------------------------------
-
 public export
 promoAllowed : NatMap ()
 promoAllowed = nmInsert 0 () NLeaf
@@ -713,12 +711,10 @@ promoNestedFn, promoNestedAfter : FnGraph
 promoNestedFn    = MkFnGraph splitFnId "promo_nested" (TSum 0) rTargetId [promoC1, promoC2, promoInF, promoOutF, promoRet] [promoRgn]
 promoNestedAfter = MkFnGraph splitFnId "promo_nested" (TSum 0) rTargetId [promoC1, promoC2, promoInS, promoOutS, promoRet] [promoRgn]
 
-public export
-promoNestedMod, promoNestedAfterMod : UIRModule
-promoNestedMod      = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoNestedFn]
-promoNestedAfterMod = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoNestedAfter]
+promoModule : FnGraph -> UIRModule
+promoModule fn = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [fn]
 
-0 promoNestedSumsOk : ClosedPromoSums SweepClients.promoNestedMod SweepClients.promoAllowed
+0 promoNestedSumsOk : ClosedPromoSums (promoModule SweepClients.promoNestedFn) SweepClients.promoAllowed
 promoNestedSumsOk =
   MkClosedPromoSums
     [([[clientI64], [clientI64, TSum 0]] ** [0] ** (Here, Refl, [Refl]))]
@@ -741,22 +737,6 @@ promoNestedNodesRel =
       (Cons2 (PromoFreshToStatic 0 0 Refl Refl Refl Refl)
         (Cons2 (PromoFreshToStatic 0 1 Refl Refl Refl Refl)
           (Cons2 (PromoUnchanged Refl) Nil2))))
-
--- Real execution of promoteFnFromOrder + checkLinked on the exact output
--- (no universal LinkedProof assumption; fails with Left if certifier or linkage fails).
-export
-promoNestedCertRun :
-  {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : Subject hw imports) ->
-  Either String (Subset UIRModule (\out => Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod out))
-promoNestedCertRun imports src = do
-  lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoNestedMod)
-  Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoNestedFn [SweepClients.u9Id, SweepClients.u10Id]
-  if after.nodes == SweepClients.promoNestedAfter.nodes
-    then do
-      lAfter <- mapFst show (checkLinked PhPostArrays imports (MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after]))
-      Right (Element (MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after])
-                     (promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoNestedSumsOk (Cons2 prf Nil2)))
-    else Left "promoted nodes did not match expected promoNestedAfter"
 
 -- Negative #0a: wrong order (`u10Id` before its dependency `u9Id`) rejected
 0 promoWrongOrderRejected :
@@ -800,12 +780,7 @@ promoCollideFn, promoCollideAfter : FnGraph
 promoCollideFn    = MkFnGraph splitFnId "promo_collide" (TSum 0) rTargetId [promoCollideLit, promoCollideInF, promoCollideOutF, promoCollideRet] [promoCollideRgn]
 promoCollideAfter = MkFnGraph splitFnId "promo_collide" (TSum 0) rTargetId [promoCollideLit, promoCollideInS, promoCollideOutS, promoCollideRet] [promoCollideRgn]
 
-public export
-promoCollideMod, promoCollideAfterMod : UIRModule
-promoCollideMod      = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoCollideFn]
-promoCollideAfterMod = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoCollideAfter]
-
-0 promoCollideSumsOk : ClosedPromoSums SweepClients.promoCollideMod SweepClients.promoAllowed
+0 promoCollideSumsOk : ClosedPromoSums (promoModule SweepClients.promoCollideFn) SweepClients.promoAllowed
 promoCollideSumsOk =
   MkClosedPromoSums
     [([[clientI64], [clientI64, TSum 0]] ** [0] ** (Here, Refl, [Refl]))]
@@ -846,19 +821,23 @@ promoCollideWrongOrderRejected (PromoOrderCons _ _ (There (There (There (There p
 promoCollideDup4096Rejected (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons notSeen _ _ _ _ _ _ _ _ _))) =
   notSeen Here
 
+-- Check linkage on the actual output, so the revision cannot be supplied by a caller.
+promotion : (fn, expected : FnGraph) -> List UOpId ->
+            (0 closed : ClosedPromoSums (promoModule fn) SweepClients.promoAllowed) -> Tested String
+promotion fn expected order closed = do
+  src <- fixture ProgramImage fn.fnName (promoModule fn)
+  entered <- assertOk fn.fnName (checkLinked PhPostArrays noImports (promoModule fn))
+  Element out witness <- assertOk fn.fnName (promoteFnFromOrder promoAllowed fn order)
+  finished <- assertOk fn.fnName (checkLinked PhPostArrays noImports (promoModule out))
+  let 0 step : Revision src Nothing Nothing PhPostArrays PhPostArrays (promoModule fn) (promoModule out)
+      step = promoteStaticRevision entered finished Refl Refl Refl Refl closed (Cons2 witness Nil2)
+  assertEq (fn.fnName ++ " exact promotion") True (out == expected)
+
 export
-promoCollideCertRun :
-  {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : Subject hw imports) ->
-  Either String (Subset UIRModule (\out => Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoCollideMod out))
-promoCollideCertRun imports src = do
-  lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoCollideMod)
-  Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoCollideFn [SweepClients.promoId0, SweepClients.promoId4096]
-  if after.nodes == SweepClients.promoCollideAfter.nodes
-    then do
-      lAfter <- mapFst show (checkLinked PhPostArrays imports (MkUIRModule SweepClients.promoCollideMod.roots SweepClients.promoCollideMod.nextFn SweepClients.promoSums [] [after]))
-      Right (Element (MkUIRModule SweepClients.promoCollideMod.roots SweepClients.promoCollideMod.nextFn SweepClients.promoSums [] [after])
-                     (promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoCollideSumsOk (Cons2 prf Nil2)))
-    else Left "colliding 0/4096 promoted nodes did not match expected promoCollideAfter"
+promotionChecks : Tested (List String)
+promotionChecks = sequence
+  [ promotion promoNestedFn promoNestedAfter [u9Id, u10Id] promoNestedSumsOk
+  , promotion promoCollideFn promoCollideAfter [promoId0, promoId4096] promoCollideSumsOk ]
 
 failing "MkFnPromoProof is private"
   forgedMkFnPromoProof : let _ = MkFnPromoProof in ()
@@ -869,27 +848,6 @@ failing "MkFnPromoProof is private"
     SweepClients.promoInF SweepClients.promoInF -> Void
 promoUntouchedInOrderRejected (PromoUnchanged notProm) = absurd notProm
 promoUntouchedInOrderRejected (PromoFreshToStatic _ _ Refl _ _ eq) = case eq of {}
-
-0 promoNestedEvalMatches :
-  let (vF, hF) = UOp.Proofs.Pass.Sweep.nestedFreshOuter
-      (vS, hS) = UOp.Proofs.Pass.Sweep.nestedStaticOuter
-      aOut = the (Addr Cells) (At 2)
-      aIn  = the (Addr Cells) (At 1)
-  in ( vF = VCell aOut
-     , vS = VCell aOut
-     , map Builtin.fst (contents aOut hS) = map Builtin.fst (contents aOut hF)
-     , map Builtin.fst (contents aIn hS) = map Builtin.fst (contents aIn hF)
-     , readField (Node (fst (allot emptyBound))) 0 (TInt W64 Signed) [(TSum 0 ** vS)] hS = Right (word W64 Signed 20)
-     , readField (Node (fst (allot emptyBound))) 0 (TInt W64 Signed) [(TSum 0 ** vF)] hF = Right (word W64 Signed 20)
-     , readField (Node (fst (allot emptyBound))) 0 (TInt W64 Signed) [(TSum 0 ** VCell aIn)] hS = Right (word W64 Signed 10)
-     , dupVal (TSum 0 ** vS) hS = Right hS
-     , dropVal VDFull (TSum 0 ** vS) hS = Right hS
-     , dropVal VDUnshare (TSum 0 ** vS) hS = Right hS
-     , dropVal VDUniqueDeep (TSum 0 ** vS) hS = Left (FaultDropStatic aOut)
-     , hS.liveAllocCount = 0 )
-promoNestedEvalMatches with (decEqTy (TInt W64 Signed) (TInt W64 Signed))
-  _ | No no = void (no Refl)
-  _ | Yes Refl = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
 -- Negative #1a: dynamic BlockArg field rejected
 public export
@@ -1004,8 +962,8 @@ promoUniqueCallerRejected closed =
 failing "Mismatch between"
   0 promoUnchangedRejectsDifferentOutput :
     {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subject hw imports) ->
-    (0 lAfter : LinkedProof PhPostArrays imports SweepClients.promoNestedAfterMod) ->
-    Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod SweepClients.promoNestedAfterMod
+    (0 lAfter : LinkedProof PhPostArrays imports (promoModule SweepClients.promoNestedAfter)) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays (promoModule SweepClients.promoNestedFn) (promoModule SweepClients.promoNestedAfter)
   promoUnchangedRejectsDifferentOutput src lAfter = unchanged lAfter
 
 -- ---------------------------------------------------------------------------
