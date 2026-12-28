@@ -150,9 +150,12 @@ prepareArrays cfg hw imports src = do
           (checkRevision PhPostDefunc imports inlined valid edits)
         let checked = MkVerifiedModule (revisedModule inlined edits) accepted
             0 revTrans = compose revInline (pruneRevision valid transition accepted)
-            Revised columns d = runSoAUnbox hw src (enterStage AtColumns checked revTrans accepted)
-            colMod = unboxedModule columns
-        colOk <- mapFst (ErrVerifyStage "columns(PostDefunc)") (checkLinked PhPostDefunc imports colMod)
+        Element (rows, _, _) columns <- takeInput (enterStage AtColumns checked revTrans accepted)
+          (\(Given unit) => recorded (ErrVerifyStage "column plan") (unboxColumns hw unit.mod))
+        colOk <- mapFst (ErrVerifyStage "columns(PostDefunc)")
+          (checkRevision PhPostDefunc imports checked.mod accepted rows)
+        let colMod = revisedModule checked.mod rows
+            0 d = columnRevision accepted columns colOk
         Right (colMod, colOk, compose revTrans d, done.inlinedStats, done.inlinedNotes)
       else
         Right (programModule closed, linked, a, MkInlineStats 0 0 0 0 0 0 0, [])

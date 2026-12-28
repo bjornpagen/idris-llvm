@@ -6,6 +6,8 @@
 module UOp.Pass.SoAUnbox
 
 import Control.Monad.Maybe
+import Control.WellFounded
+import Data.Nat
 import Data.Bits
 import Data.List
 import Data.Maybe
@@ -16,7 +18,8 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Pass
+import UOp.Pass.Body
+import UOp.Pass.InlineUtil
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
@@ -281,59 +284,59 @@ applySoAPlanST fg gi plan = do
       deltas = MkEditDeltas (length peeled) (length newN) 0 0 1 ncols 1 ncols 0
   pure (Just (fgClean, MkSoAStats 1 ncols readsRw (length plan.drops) 0, deltas))
 
-export
-data Unboxed : {0 imports : RustRegistry} -> (0 input : VerifiedModule PhPostDefunc imports) -> Type where
-  ColumnsReady : {0 input : VerifiedModule PhPostDefunc imports} -> UIRModule -> SoAStats -> EditDeltas -> Unboxed input
-
-export
-unboxedModule : {0 m : VerifiedModule PhPostDefunc imports} -> Unboxed m -> UIRModule
-unboxedModule (ColumnsReady out _ _) = out
-
--- Accumulate all valid SoA column splits from `f` into one final graph before
--- emitting a single `offer` anchored at `f` (never overwriting/discarding a prior
--- `Sweep.Edit`). Awaits A4's `Sweep.RSeq` / constructive `ColumnSplit` rule law.
-unbox : Maybe LayoutTable -> List (Nat, List (List Ty)) -> STRef s SoAStats -> STRef s EditDeltas ->
-        (f : FnGraph) -> Candidate -> ST s (Edit Nothing PhPostDefunc plain f)
-unbox place sums stats deltas f = go f.nodes False f
+-- Splitting may grow the node list. Only aggregate builds can be split,
+-- and every new column has a scalar element, so this measure must fall.
+products : FnGraph -> Nat
+products fg = count productBuild fg.nodes
   where
-    finishEdit : Bool -> FnGraph -> ST s (Edit Nothing PhPostDefunc plain f)
-    finishEdit False _ = pure keep
-    finishEdit True fg = case sameSignatureDec fg f of
-      Yes _ => pure (offer fg)
-      No _  => modifySTRef stats (\st => { candidatesDeclined $= S } st) >> pure keep
+    aggregate : Ty -> Bool
+    aggregate (TSum _) = True
+    aggregate (TProd _) = True
+    aggregate _ = False
 
-    go : List UOpNode -> Bool -> FnGraph -> Candidate -> ST s (Edit Nothing PhPostDefunc plain f)
-    go [] dirty fg _ = do
-      modifySTRef stats (\st => { candidatesDeclined $= S } st)
-      finishEdit dirty fg
-    go (_ :: left) dirty fg c = do
+    productBuild : UOpNode -> Bool
+    productBuild n = n.op == OpArrayBuild && case n.ty of
+      TArray _ t => aggregate t
+      TLArray _ t => aggregate t
+      _ => False
+
+unbox : LayoutTable -> List (Nat, List (List Ty)) -> STRef s SoAStats -> STRef s EditDeltas ->
+        (f : FnGraph) -> ST s (Either VerifyError (BodyAction (\_ => ()) f))
+unbox place sums stats deltas f = case firstCandidate sums f.nodes of
+  Nothing => pure (Right (Preserve ()))
+  Just c => go f Refl (Preserve ()) c (sizeAccessible (products f))
+  where
+    go : (fg : FnGraph) -> (0 same : graphSignature fg = graphSignature f) ->
+         BodyAction (\_ => ()) f -> Candidate -> (0 acc : Accessible LT (products fg)) ->
+         ST s (Either VerifyError (BodyAction (\_ => ()) f))
+    go fg same done c (Access rec) = do
       gi <- buildGraphIndexST fg
-      (Just plan, _) <- findFirstSoAPlanST place sums gi c
+      (Just plan, _) <- findFirstSoAPlanST (Just place) sums gi c
         | (Nothing, n) => do
             modifySTRef stats (\st => { candidatesDeclined $= (+ n) } st)
-            finishEdit dirty fg
-      Just (g, delta, dVec) <- applySoAPlanST fg gi plan
+            pure (Right done)
+      Just (g, delta, edits) <- applySoAPlanST fg gi plan
         | Nothing => do
             modifySTRef stats (\st => { candidatesDeclined $= S } st)
-            finishEdit dirty fg
-      case sameSignatureDec g fg of
-        No _ => do
-          modifySTRef stats (\st => { candidatesDeclined $= S } st)
-          finishEdit dirty fg
-        Yes _ => do
-          modifySTRef stats (addSoAStats delta)
-          modifySTRef deltas (addDeltas dVec)
-          let Just next = firstCandidate sums g.nodes | Nothing => finishEdit True g
-          go left True g next
+            pure (Right done)
+      Yes sig <- pure (sameSignatureDec g fg)
+        | No _ => pure (Left (ErrInFunction f.fnName (ErrBadRootRegion g.root)))
+      Yes smaller <- pure (isLTE (S (products g)) (products fg))
+        | No _ => pure (Left (ErrInFunction f.fnName (ErrBadRootRegion g.root)))
+      modifySTRef stats (addSoAStats delta)
+      modifySTRef deltas (addDeltas edits)
+      let 0 kept = trans sig same
+          next = Recheck {stable = \_ => ()} g kept
+      case firstCandidate sums g.nodes of
+        Nothing => pure (Right next)
+        Just more => go g kept next more (rec (products g) smaller)
 
 export
-runSoAUnbox : (hw : HwTarget) -> (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
-              (1 job : Pipeline.Start src ColumnsAt () m m.mod) ->
-              Change {a=Unboxed m} src Nothing Nothing PhPostDefunc PhPostDefunc m.mod SoAUnbox.unboxedModule
-runSoAUnbox hw src job = takeInput job (\(Given checked) => runST (\s => do
+unboxColumns : HwTarget -> (m : UIRModule) ->
+               Either VerifyError (BodyRevision (\_ => ()) m.fns, SoAStats, EditDeltas)
+unboxColumns hw m = runST (\s => do
   stats <- newSTRef {s} zeroSoAStats
   deltas <- newSTRef {s} zeroDeltas
-  done <- sweep {stable = \f => firstCandidate checked.mod.sums f.nodes = Nothing} {task = \_ => Candidate}
-                src Nothing PhPostDefunc checked.mod checked.linked (\f => pure (planned (firstCandidate checked.mod.sums f.nodes)))
-                (unbox (Just (computeLayouts checked.mod hw)) checked.mod.sums stats deltas) (\_ => pure ())
-  pure (Revised (ColumnsReady (output done) !(readSTRef stats) !(readSTRef deltas)) (evidence done))))
+  Right rows <- editBodies m.fns (unbox (computeLayouts m hw) m.sums stats deltas)
+    | Left err => pure (Left err)
+  pure (Right (rows, !(readSTRef stats), !(readSTRef deltas))))

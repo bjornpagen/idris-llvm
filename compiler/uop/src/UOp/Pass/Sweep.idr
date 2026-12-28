@@ -26,6 +26,7 @@ import UOp.Pass.Carrier
 import UOp.Pass.ExpandReuse
 import UOp.Pass.FrameCycles
 import UOp.Pass.FrameCredits
+import UOp.Pass.SoAUnbox
 import UOp.Pass.Transition
 import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
@@ -2765,6 +2766,12 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 exact : pruneDispatch m = Right r) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m r)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m r)
+  SplitColumns : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+    {0 edits : BodyRevision (\_ => ()) m.fns} -> {0 stats : SoAStats} -> {0 deltas : EditDeltas} ->
+    (0 prior : LinkedProof PhPostDefunc imports m) ->
+    (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
+    (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
+    Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
   Framed : {0 src : SourceGraph hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
     (0 prior : LinkedProof PhPostTRMC imports m) ->
     (0 credits : Counted table (linkedSignatures prior) m) ->
@@ -2832,6 +2839,7 @@ export
 0 revisionRoots : {0 x, y : UIRModule} -> Revision src pl0 pl1 p q x y -> y.roots = x.roots
 revisionRoots (Still _) = Refl
 revisionRoots (Pruned {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
+revisionRoots (SplitColumns {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
 revisionRoots (Framed _ _ loans _ _) = frameRoots loans
 revisionRoots (ReusedCells {m=MkUIRModule _ _ _ _ _} _ _ _ _ _) = Refl
 revisionRoots (CarrierImage _ _ step) = carrierRoots step
@@ -2852,6 +2860,15 @@ export
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m r)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m r)
 pruneRevision = Pruned
+
+export
+0 columnRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+    {0 edits : BodyRevision (\_ => ()) m.fns} -> {0 stats : SoAStats} -> {0 deltas : EditDeltas} ->
+    (0 prior : LinkedProof PhPostDefunc imports m) ->
+    (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
+    (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
+    Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
+columnRevision = SplitColumns
 
 export
 0 frameRevision : {0 src : SourceGraph hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
