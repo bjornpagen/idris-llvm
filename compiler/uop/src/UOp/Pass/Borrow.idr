@@ -19,8 +19,8 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Types
-import UOp.Pass
-import UOp.Pass.Demand
+import UOp.Pass.Body
+import UOp.Pass.Carrier
 import UOp.Pass.InlineEnv
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
@@ -208,7 +208,7 @@ inspectCalls f = pure (case decideBool (hasCall f) of
   IsTrue seen => Run (HasSite seen))
 
 markTailCallsInFnST : STMap FnId s FnGraph -> (f : FnGraph) -> CallSite f ->
-                      ST s (Edit (Just layouts) PhPostArrays plain f)
+                      ST s (Maybe FnGraph)
 markTailCallsInFnST bodies f (HasSite _) = do
   arena <- loadFnArenaST f
   nCap <- readSTRef arena.nextNode
@@ -230,25 +230,24 @@ markTailCallsInFnST bodies f (HasSite _) = do
     let InstCall fn = call.instr | _ => pure ()
     Just callee <- lookupST bodies fn | Nothing => pure ()
     Just cRoot <- pure (fastRootRegion callee) | Nothing => pure ()
-    Just fRoot <- pure (fastRootRegion f) | Nothing => pure ()
-    let sigOk = callee.retTy == f.retTy && length cRoot.args == length call.src
-             && allList (\(ca, fa) => ca.argTy == fa.argTy && ca.argMode == fa.argMode)
-                        (zip cRoot.args (take (length cRoot.args) fRoot.args))
-    whenST (callee.fnId == f.fnId && sigOk || (callee.retTy == f.retTy && length cRoot.args == length call.src)) $ do
+    whenST (callee.retTy == f.retTy && length cRoot.args == length call.src) $ do
       putNodeST arena (mkTermNode term.nodeId term.home call.src (InstTailCall fn)).node
       setBitST removed v
       writeSTRef edited True
-  True <- readSTRef edited | False => pure keep
-  -- @A5 Sweep boundary: needs Rule constructor for tail-call exposure on compactFnArenaST output.
-  pure (offer !(compactFnArenaST arena removed))
+  True <- readSTRef edited | False => pure Nothing
+  map Just (compactFnArenaST arena removed)
 
-exposeTailCalls : (0 src : SourceGraph hw imports) -> (0 layouts : LayoutTable) -> (m : UIRModule) ->
-                  (0 linked : LinkedProof PhPostArrays imports m) ->
-                  ST s (Completed src (Just layouts) PhPostArrays m)
-exposeTailCalls src layouts m linked = do
+-- Projection changes the call ABI, so the old callee index no longer
+-- describes this subject. Obtain a new link before borrowing from it.
+exposeTailCalls : (imports : RustRegistry) -> (m : UIRModule) ->
+                  ST s (Either VerifyError (VerifiedModule PhPostArrays imports))
+exposeTailCalls imports m = do
   bodies <- indexFnsST m
-  sweep {stable = \f => hasCall f = False} {task = CallSite}
-        src (Just layouts) PhPostArrays m linked inspectCalls (markTailCallsInFnST bodies) (\_ => pure ())
+  Right changes <- selectBodies {stable = \f => hasCall f = False} {task = \f => CallSite f}
+                     m inspectCalls (markTailCallsInFnST bodies)
+    | Left err => pure (Left err)
+  let out = revisedModule m changes
+  pure (map (\ok => MkVerifiedModule out ok) (checkLinked PhPostArrays imports out))
 
 -- Flat O(1) Linear.ST interprocedural borrow inference
 
@@ -543,10 +542,10 @@ applyBorrowToFn candBorrow meta = do
 
 ||| The slot index and its rewritten callers leave inference together.
 export
-data CalleeModes = Resolved UIRModule (DenseIndex FnId (List BlockArg, List (UOpId, Nat)))
+data CalleeModes = Resolved (List FnGraph) (DenseIndex FnId (List BlockArg, List (UOpId, Nat)))
 
-export calleeGraph : CalleeModes -> UIRModule
-calleeGraph (Resolved m _) = m
+export calleeBodies : CalleeModes -> List FnGraph
+calleeBodies (Resolved fs _) = fs
 
 export
 calleeArgs : FnId -> CalleeModes -> Maybe (List BlockArg)
@@ -595,18 +594,14 @@ data ParamTag = TagUnseen | TagKnown Nat | TagMixed
 -- Borrowing a fresh value across a returned call would require a drop on
 -- the way back. Expose transfers on the very graph whose formals survived.
 export
-preparedCallsWithNotes : (0 src : SourceGraph hw imports) ->
-                         (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (table : LayoutTable) ->
-                         {0 d : Demands} -> (1 job : Pipeline.Start src MemoryAt (cfg, protect, table) d (demandProgram d)) ->
-                         (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
-                         Change {a=(CalleeModes, Nat, List OptNote)} src (Just table) (Just table)
-                           PhPostArrays PhPostArrays (demandProgram d) (\r => calleeGraph (fst r))
-preparedCallsWithNotes src noteCfg protected layouts job linked = takeInput job (\(Given boundaries) => runST (\s => do
+preparedCallsWithNotes : RustRegistry -> OptNotesConfig -> (FnId -> Bool) -> LayoutTable ->
+                         Demands -> Either VerifyError (CalleeModes, Nat, List OptNote)
+preparedCallsWithNotes imports noteCfg protected layouts boundaries = runST (\s => do
     projected <- projectFormals {s} boundaries
     let input = demandProgram boundaries
         preparedIn = case projected of Nothing => input; Just fs => { fns := fs } input
-    tails <- exposeTailCalls src layouts preparedIn linked
-    let mod = output tails
+    Right prepared <- exposeTailCalls imports preparedIn | Left err => pure (Left err)
+    let mod = prepared.mod
     (env, totP) <- buildBorrowEnv {s} noteCfg boundaries mod layouts
     nFns <- lenSTVec env.fnMetas
     cg <- computeCallGraphST mod
@@ -729,5 +724,4 @@ preparedCallsWithNotes src noteCfg protected layouts job linked = takeInput job 
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
     calls <- freezeSTArray rows
     notes <- readOptNotesST env.optNotes
-    -- @A5 Sweep boundary: needs simultaneous borrow-inference/demotion Revision (not evidence tails).
-    pure (Revised (Resolved ({ fns := fns' } mod) (MkDenseIndex calls), cnt, notes) (evidence tails))))
+    pure (Right (Resolved fns' (MkDenseIndex calls), cnt, notes)))

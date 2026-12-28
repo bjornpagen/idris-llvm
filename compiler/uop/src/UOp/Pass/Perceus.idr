@@ -12,6 +12,7 @@ import Data.Fin
 import Data.List
 import Data.List.Elem
 import Data.Maybe
+import Data.Nat
 import Data.SortedMap
 import Linear.ST
 import UOp.DisplayName
@@ -22,8 +23,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Typed
-import UOp.Pass
-import UOp.Pass.Demand
+import UOp.Pass.Carrier
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
@@ -99,7 +99,7 @@ putResultST env n = insertST env.defs n.nodeId (Result n)
 freshResultIdST : FnMutEnv s -> ST s UOpId
 freshResultIdST env = allotST env.nextIdRef
 
-appendNodeST : FnMutEnv s -> CheckedNode role -> ST s ()
+appendNodeST : FnMutEnv s -> CheckedNode opClass -> ST s ()
 appendNodeST env checked = do
   putResultST env checked.node
   ignore (pushSTVec env.newNodesVec checked.node)
@@ -780,13 +780,13 @@ maxDomainHeight = domainHeight (Just EveryCtor)
 -- within `0 -> 1 -> 2`, proving at most `maxDomainHeight` (2) rises per key.
 0 domainRiseStep : (d : Domain) -> (cur : Maybe Domain) -> (next : Domain) ->
                    strengthen d cur = Just next ->
-                   (LT (domainHeight cur) (domainHeight (Just next)), LTE (domainHeight (Just next)) maxDomainHeight)
-domainRiseStep EveryCtor    Nothing           EveryCtor Refl = (LTESucc LTEZero, reflexive)
+                   (LT (domainHeight cur) (domainHeight (Just next)), LTE (domainHeight (Just next)) UOp.Pass.Perceus.maxDomainHeight)
+domainRiseStep EveryCtor    Nothing           EveryCtor Refl = (LTESucc LTEZero, LTESucc (LTESucc LTEZero))
 domainRiseStep (AtCtor _)   Nothing           (AtCtor _) Refl = (LTESucc LTEZero, LTESucc LTEZero)
-domainRiseStep EveryCtor    (Just (AtCtor _)) EveryCtor Refl = (LTESucc (LTESucc LTEZero), reflexive)
+domainRiseStep EveryCtor    (Just (AtCtor _)) EveryCtor Refl = (LTESucc (LTESucc LTEZero), LTESucc (LTESucc LTEZero))
 domainRiseStep (AtCtor i)   (Just (AtCtor j)) next eq with (i == j)
   domainRiseStep (AtCtor i) (Just (AtCtor j)) next Refl | True impossible
-  domainRiseStep (AtCtor i) (Just (AtCtor j)) EveryCtor Refl | False = (LTESucc (LTESucc LTEZero), reflexive)
+  domainRiseStep (AtCtor i) (Just (AtCtor j)) EveryCtor Refl | False = (LTESucc (LTESucc LTEZero), LTESucc (LTESucc LTEZero))
 
 request : Pressure s -> Domain -> Nat -> Nat -> ST s ()
 request asks want consumer k =
@@ -1157,7 +1157,7 @@ indexSupply calls names links f = do
   exposures <- newSTNatMap {a = Copies} cap
   nested <- newSTNatMap {a = List (FieldKey,Nat,Exposure)} cap
   children <- newSTNatMap height
-  histories <- newSTNatMap height
+  histories <- newSTNatMap {a=List RegionId} height
   paths <- newSTRef (the (SortedMap (UOpId,Nat,Nat) Copies) Data.SortedMap.empty)
   retained <- newSTNatMap {a = List (RegionId,Nat)} cap
   offers <- newSTNatMap {a = Offers} cap
@@ -1620,7 +1620,7 @@ checkUniquenessPromises m _ =
     sealed <- newSTRef True
     childLost <- newSTRef []
     let variants = keyIndex fst (map (\(t,cs) => (t,length cs)) m.sums)
-    let links = Links up down lost starts ends retains loans uses selected variants fields outside failures tags inbound needsTag projects sealed childLost
+    let links = Links up down lost starts retains ends loans uses selected variants fields outside failures tags inbound needsTag projects sealed childLost
     forEachST m.fns (indexSupply calls names links)
     forEachST !(readSTRef needsTag) $ \(k,c,dst,why) => do
       fact <- lookupNatMapOr links.inbound k EveryCtor
@@ -1640,7 +1640,7 @@ checkUniquenessPromises m _ =
     inventory <- readSTRef projects
     closed <- readSTRef sealed
     table <- newSTRef (the (SortedMap FieldKey (Maybe Domain, List Nat)) Data.SortedMap.empty)
-    fault <- newSTRef Nothing
+    fault <- newSTRef (the (Maybe (Nat, Obstacle)) Nothing)
     let demand : Domain -> FieldKey -> ST s ()
         demand want key = do
           old <- readSTRef table
@@ -1693,19 +1693,18 @@ checkUniquenessPromises m _ =
         (_,consumer) <- lookupNatMapOr required.scope k (EveryCtor,k)
         pure (Left (refusal names m.fns k consumer why))
 
+public export
+ownedGraph : Demands -> List FnGraph -> UIRModule
+ownedGraph d fs = let m = demandProgram d in MkUIRModule m.roots m.nextFn m.sums m.closures fs
+
 -- There is one allocation. Each rewrite that removed an original call
 -- must transport its uniqueness obligation, even if the callee is dead.
 export
-allocateRowsWithNotes : (0 src : SourceGraph hw imports) ->
-                        (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (layouts : LayoutTable) ->
-                        {0 d : Demands} -> (1 job : Pipeline.Start src MemoryAt (cfg, protect, layouts) d (demandProgram d)) ->
-                        (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
-                        Change {a=(UIRModule, MemoryStats, List OptNote)} src (Just layouts) (Just layouts)
-                          PhPostArrays PhPostMemory (demandProgram d) Builtin.fst
-allocateRowsWithNotes src cfg protect layouts job linked =
-  case preparedCallsWithNotes src cfg protect layouts job linked of
-    Revised (calls, count, borrowed) modes => runST $ \s => do
-      let source = calleeGraph calls
+allocateRowsWithNotes : RustRegistry -> OptNotesConfig -> (FnId -> Bool) -> LayoutTable ->
+                        Demands -> Either VerifyError (List FnGraph, MemoryStats, List OptNote)
+allocateRowsWithNotes imports cfg protect layouts d = do
+    (calls, count, borrowed) <- preparedCallsWithNotes imports cfg protect layouts d
+    runST $ \s => do
       counters <- MkMemCounters <$> newSTRef {s} 0 <*> newSTRef 0 <*> newSTRef 0 <*> newSTRef 0
       log <- newOptNoteLog cfg
       bodies <- mapListST (\fg => do
@@ -1724,8 +1723,7 @@ allocateRowsWithNotes src cfg protect layouts job linked =
         s1 <- readSTRef counters.resetsRef; u1 <- readSTRef counters.reusesRef
         ifST (d0 == d1 && r0 == r1 && s0 == s1 && u0 == u1)
           (pure fg)
-          (materializeFnST fg idx.defs idx.rgnTbl newVec)) source.fns
+          (materializeFnST fg idx.defs idx.rgnTbl newVec)) (calleeBodies calls)
       stats <- MkMemoryStats count <$> readSTRef counters.dupsRef <*> readSTRef counters.dropsRef
                                    <*> readSTRef counters.resetsRef <*> readSTRef counters.reusesRef
-      -- @A5 Sweep boundary: needs PhPostArrays -> PhPostMemory Revision for `bodies` (not Borrow's `modes`).
-      pure (Revised ({ fns := bodies } source, stats, borrowed ++ !(readOptNotesST log)) modes)
+      pure (Right (bodies, stats, borrowed ++ !(readOptNotesST log)))

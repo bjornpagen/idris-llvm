@@ -8,7 +8,7 @@ import Data.List.Quantifiers
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
-import UOp.Pass.Demand
+import UOp.Pass.Carrier
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
 import UOp.Types

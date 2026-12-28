@@ -27,6 +27,7 @@ import UOp.Pass.Rewrite
 import UOp.Pass.StrWriter
 import UOp.Pass.SoAUnbox
 import UOp.Pass.StaticPromote
+import UOp.Pass.Carrier
 import UOp.Pass.Borrow
 import UOp.Pass.Perceus
 import UOp.Pass.ExpandReuse
@@ -222,13 +223,16 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
     let 0 placed = crossLayout cfg layouts layoutNotes ok layoutExact
         0 preMem = compose (compose revPost (compose promoted routed)) placed
         protect = isDirectTransfer returns
-        Revised (owned, ms, borrowNotes) mem = allocateRowsWithNotes src cfg protect layouts
-          (enterStage (AtMemory cfg protect layouts plan planExact) selected preMem ok) ok
+    Element (fsOwned, ms, borrowNotes) allocated <- takeInput
+      (enterStage (AtMemory cfg protect layouts plan planExact) selected preMem ok)
+      (\(Given d) => recorded (ErrVerifyStage "borrow inference") (allocateRowsWithNotes imports cfg protect layouts d))
+    let owned = ownedGraph selected fsOwned
     checked <- mapFst (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
     Element () unique <- recorded (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc origin 0 0)))
                                   (checkUniquenessPromises owned checked)
     charged <- mapFst (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts owned checked)
-    let atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
+    let 0 mem = allocationRevision ok allocated checked unique charged
+        atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
     Element edited changed <- recorded atReuse (runDropSpecAndExpandReuse layouts owned charged)
     verified <- mapFst atReuse (checkRevision PhPostMemory imports owned checked edited)
     Element () balanced <- recorded (uncurry ErrSpecialized) (checkSpecializations layouts owned checked charged edited verified).fst

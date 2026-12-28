@@ -25,6 +25,7 @@ import public UOp.Pass.Body
 import UOp.Pass.Carrier
 import UOp.Pass.Tail
 import UOp.Pass.Counted
+import UOp.Pass.Perceus
 import UOp.Pass.ExpandReuse
 import UOp.Pass.FrameCycles
 import UOp.Pass.FrameCredits
@@ -2764,6 +2765,15 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
+  Allocated : {0 src : SourceGraph hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->
+    {0 cfg : OptNotesConfig} -> {0 protect : FnId -> Bool} -> {0 fs : List FnGraph} ->
+    {0 stats : MemoryStats} -> {0 notes : List OptNote} ->
+    (0 prior : LinkedProof PhPostArrays imports (demandProgram d)) ->
+    (0 exact : allocateRowsWithNotes imports cfg protect table d = Right (fs, stats, notes)) ->
+    (0 checked : LinkedProof PhPostMemory imports (ownedGraph d fs)) ->
+    (0 unique : checkUniquenessPromises (ownedGraph d fs) checked = Right ()) ->
+    (0 paid : Charged table (demandProgram d).roots (linkedSignatures checked) fs) ->
+    Revision src (Just table) (Just table) PhPostArrays PhPostMemory (demandProgram d) (ownedGraph d fs)
   LoopWorkers : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
     {0 cfg : OptNotesConfig} -> {0 entries, result : List FnGraph} -> {0 end : Bound Functions} ->
     {0 stats : TailStats} -> {0 notes : List OptNote} ->
@@ -2841,6 +2851,7 @@ export
 revisionRoots (Still _) = Refl
 revisionRoots (Pruned {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
 revisionRoots (SplitColumns {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
+revisionRoots (Allocated _ _ _ _ _) = Refl
 revisionRoots (LoopWorkers _ _ _ _ _) = Refl
 revisionRoots (Framed _ _ loans _ _) = frameRoots loans
 revisionRoots (ReusedCells {m=MkUIRModule _ _ _ _ _} _ _ _ _ _) = Refl
@@ -2871,6 +2882,18 @@ export
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
 columnRevision = SplitColumns
+
+export
+0 allocationRevision : {0 src : SourceGraph hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->
+    {0 cfg : OptNotesConfig} -> {0 protect : FnId -> Bool} -> {0 fs : List FnGraph} ->
+    {0 stats : MemoryStats} -> {0 notes : List OptNote} ->
+    (0 prior : LinkedProof PhPostArrays imports (demandProgram d)) ->
+    (0 exact : allocateRowsWithNotes imports cfg protect table d = Right (fs, stats, notes)) ->
+    (0 checked : LinkedProof PhPostMemory imports (ownedGraph d fs)) ->
+    (0 unique : checkUniquenessPromises (ownedGraph d fs) checked = Right ()) ->
+    (0 paid : Charged table (demandProgram d).roots (linkedSignatures checked) fs) ->
+    Revision src (Just table) (Just table) PhPostArrays PhPostMemory (demandProgram d) (ownedGraph d fs)
+allocationRevision = Allocated
 
 export
 0 loopRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
