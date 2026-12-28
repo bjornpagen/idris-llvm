@@ -490,26 +490,23 @@ linkSetPaths (LinkDirectChecked chk gmp)   = [chk, gmp]
 linkSetPaths (LinkWasm64 wasm)             = [wasm]
 
 resolveLinkSet : (env : Environment) -> Build (RuntimeLinkSet env.profile (runtimeModeOf env.cli.checkedRuntime) env.cli.enableLto)
-resolveLinkSet env = choose (hwBackend env.profile.hw) (runtimeModeOf env.cli.checkedRuntime) env.cli.enableLto
+resolveLinkSet env = do
+  selected <- choose (hwBackend env.profile.hw) (runtimeModeOf env.cli.checkedRuntime) env.cli.enableLto
+  traverse_ mustExist (linkSetPaths selected)
+  pure selected
   where
+    mustExist : String -> Build ()
+    mustExist p = exists p >>= \ok => unless ok (throwE (MissingArtifact p))
+
+    runtime : String -> String
+    runtime f = env.tools.runtimeDir ++ "/" ++ f
+
     choose : BackendKind -> (mode : RuntimeMode) -> (lto : Bool) -> Build (RuntimeLinkSet env.profile mode lto)
-    choose backend mode lto = do
-      let rt = env.tools.runtimeDir
-          gmp = env.tools.gmpArchive
-          chk = rt ++ "/libidris_rt_checked.a"
-          rel = rt ++ "/libidris_rt.a"
-          thin = rt ++ "/idris_rt.thin.o"
-          wasm = rt ++ "/wasm64-unknown-unknown/libidris_rt.a"
-          mustExist : String -> Build ()
-          mustExist p = exists p >>= \ok => unless ok (throwE (MissingArtifact p))
-      if backend == BackendWasm64
-        then case mode of
-               RtChecked => throwE CheckedWasm
-               RtRelease => mustExist wasm >> pure (LinkWasm64 wasm)
-        else case (mode, lto) of
-          (RtChecked, _)     => mustExist chk >> mustExist gmp >> pure (LinkDirectChecked chk gmp)
-          (RtRelease, True)  => mustExist thin >> mustExist rel >> mustExist gmp >> pure (LinkThinRelease thin rel gmp)
-          (RtRelease, False) => mustExist rel >> mustExist gmp >> pure (LinkDirectRelease rel gmp)
+    choose BackendWasm64 RtChecked _ = throwE CheckedWasm
+    choose BackendWasm64 RtRelease _ = pure (LinkWasm64 (runtime "wasm64-unknown-unknown/libidris_rt.a"))
+    choose _ RtChecked _ = pure (LinkDirectChecked (runtime "libidris_rt_checked.a") env.tools.gmpArchive)
+    choose _ RtRelease True = pure (LinkThinRelease (runtime "idris_rt.thin.o") (runtime "libidris_rt.a") env.tools.gmpArchive)
+    choose _ RtRelease False = pure (LinkDirectRelease (runtime "libidris_rt.a") env.tools.gmpArchive)
 
 ||| Compute `(stackBytes, frameBytes)` embedded in `idris_rt_program_built`.
 ||| Uses a 128 KiB stack floor (64 KiB margin + up to 64 KiB acyclic frames)
@@ -829,8 +826,10 @@ data Account : {0 work : Distribution cg image} -> {0 emit : EmitKind} -> Stage 
 -- Only written units can feed a tool. All paths come from the staged
 -- distribution, including single-unit and Wasm output.
 covering
-compileShards : (work : Distribution cg image) -> (opts : Stage work emit) -> Build (Account opts)
-compileShards work opts = do
+compileShards : (work : Distribution cg image) -> (opts : Stage work emit) ->
+                (action : Artifact backend emit budget) -> (0 actual : action ~=~ opts.action) ->
+                (0 granted : opts.env.budget = budget) -> Build (Account opts)
+compileShards work opts action actual granted = do
   let works = codeUnits (partitionPlan work)
       dir = opts.dir
       baseTmp = dir ++ "/module"
@@ -847,7 +846,7 @@ compileShards work opts = do
         sizes <- runStep "llc" (llcArgs opts.env flags bc obj)
         ignore (removeFile (raw sh))
         priced [] sizes
-  case (opts.action, works) of
+  case (action, works) of
     -- Fix live `--emit=llvm` bug: pass `raw sh` as input file path, not stdin.
     (LlvmText, [sh]) => Printed <$ runStep "opt" (optArgs opts.env IRText (raw sh) outPath)
     (NativeAsm, [sh]) => Sized <$> assembly sh ["-filetype=asm", "-relocation-model=pic"] outPath
@@ -867,7 +866,7 @@ compileShards work opts = do
       Sized account <$ runStep "wasm-ld" ([tc.llvmDir ++ "/wasm-ld", "-mwasm64", "--threads=1", "--no-entry", "--export-memory", "--stack-first",
                     "-z", "stack-size=" ++ show stackBytes, "--fatal-warnings", "--gc-sections", "--strip-debug"] ++
                     exports ++ [obj] ++ linkSetPaths linkSet ++ ["-o", outPath])
-    (LinkNative budget issued, _ :: _) => Sized <$> link opts budget issued opts.env.cli.enableLto Refl
+    (LinkNative budget issued, _ :: _) => Sized <$> link opts budget (trans granted issued) opts.env.cli.enableLto Refl
     _ => throwE WrongUnits
   where
     link : (opts : Stage work EmitExe) -> (grant : ProcessBudget) ->
@@ -1141,7 +1140,7 @@ prepareArtifact work job = Evidence (Ready job) build
 
     build : Build (Proven (Ready job))
     build = do
-      approved <- compileShards work job
+      approved <- compileShards work job job.action Refl Refl
       let cli = job.env.cli
           tp = job.env.profile
           path = productPath job
@@ -1200,7 +1199,8 @@ Translation i w = AdmittedSource i.profile.hw i.leaves (execution i) w
 
 export
 runModuleTraced : TimeTracer -> (i : BuildInputs) -> Exists (Translation i) -> Build ()
-runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element src (exact, sameWorld))) = do
+runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element src agreement)) = do
+  let 0 exact = Builtin.fst agreement
   distinctOutputs env
   Just permission <- authorizeOutput env.profile.hw env.cli.outputPath src | Nothing => pure ()
   when env.options.dumpUir $ putStr (printModuleAscii src.input.mod)
@@ -1212,7 +1212,7 @@ runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element
   scheduled <- stage "middle.defunc_inline_arrays" [("fns", show (length src.input.mod.fns))]
                  (\() => prepareArrays opts tp.hw imports (subjectOf src))
   memory <- stage "middle.rewrite_caf_str_susp" [("fns", show (length (arrayModule scheduled).fns))]
-              (\() => finishProgram (subjectOf src) scheduled)
+              (\() => finishProgram (subjectOf src) scheduled (\_, result => result))
   frames <- stage "middle.layout_perceus_reuse" [] memory
   planned <- stage "middle.tail_frames_verify" [] frames
   let mod = emissionModule planned

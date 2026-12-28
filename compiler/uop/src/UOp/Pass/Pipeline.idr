@@ -128,6 +128,15 @@ record ArrayProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : Subjec
   notes : List OptNote
 
 export
+arrayBody : ArrayProgram imports hw src -> VerifiedModule PhPostArrays imports
+arrayBody p = p.body
+
+export 0
+arrayPath : {0 src : Subject hw imports} -> (p : ArrayProgram imports hw src) ->
+            Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod (arrayBody p).mod
+arrayPath p = p.path
+
+export
 arrayModule : ArrayProgram imports chip src -> UIRModule
 arrayModule p = p.body.mod
 
@@ -269,8 +278,10 @@ writersFor imports src m ok prior with (lowerStringWriters m) proof made
 
 export
 finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : Subject hw imports) ->
-                ArrayProgram imports hw src -> Either PipelineError (Next (Next (PipelineResult imports hw src)))
-finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = do
+                ArrayProgram imports hw src ->
+                (VerifiedModule PhPostTRMC imports -> PipelineResult imports hw src -> a) ->
+                Either PipelineError (Next (Next a))
+finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) receive = do
   let origin = src.origin
       improve = src.improve
   Advanced preSusp preSuspOk revPreSusp (rwSt, cafAdd, swSt, rwNotes) <-
@@ -338,9 +349,10 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
       Element () audited <- recorded ErrDirectResult (auditReturns returns frames loans)
       let 0 split = frameRevision valid credits loans final paid
           0 full = compose preMem (compose (compose mem (compose reuse loops)) split)
-      Right (Sealed layouts plan planExact (demandProgram selected) (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid credits
+      Right $ receive (MkVerifiedModule (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid) $
+             Sealed layouts plan planExact (demandProgram selected) (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid credits
                     (MkVerifiedModule frames final) (computeUnsizedCtors layouts frames) (frameRoles loans)
-                    (Settled (afterPromotion cells) selected returns Refl memory loans paid audited) full (totals ts fs) (log ++ tNotes))
+                    (Settled (afterPromotion cells) selected returns Refl memory loans paid audited) full (totals ts fs) (log ++ tNotes)
 
 export emissionModule : PipelineResult imports chip admitted -> UIRModule
 emissionModule res = res.postTail.mod

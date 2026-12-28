@@ -84,7 +84,7 @@ admitSilentJump =
   , \k1 => case k1 of Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S _ => (1 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl)
   , \k2 => case k2 of Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S (S _) => (1 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl) )
 
-parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw imports)
+parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : Subject hw imports)
   0 lawfulChain : (cfg : OptNotesConfig) -> (m : UIRModule) -> (lay : LayoutTable) -> (notes : List OptNote) ->
                   (0 linked : LinkedProof PhPostArrays imports m) ->
                   (0 exact : computeLayoutsWithNotesForImage src.product cfg m hw = Right (lay, notes)) ->
@@ -117,7 +117,7 @@ parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw im
                        Revision src (Just layA) (Just layB) PhPostMemory PhPostMemory mA mC
     crossedLayouts r1 r2 = compose r1 r2
   failing "Mismatch between"
-    0 crossLayoutWrongSource : {0 srcOther : SourceGraph hw imports} ->
+    0 crossLayoutWrongSource : {0 srcOther : Subject hw imports} ->
                                (cfg : OptNotesConfig) -> (m : UIRModule) -> (lay : LayoutTable) -> (notes : List OptNote) ->
                                (0 linked : LinkedProof PhPostArrays imports m) ->
                                (0 exactOther : computeLayoutsWithNotesForImage srcOther.product cfg m hw = Right (lay, notes)) ->
@@ -159,7 +159,7 @@ failing "Mismatch between"
   movedEdit edit = edit
 
 failing "Pipeline.Begin is private"
-  forgedBegin : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+  forgedBegin : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subject hw imports) ->
                 (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
                 (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
                 (0 linked : LinkedProof PhPostArrays imports m.mod) ->
@@ -167,7 +167,7 @@ failing "Pipeline.Begin is private"
   forgedBegin src cfg m prev linked = Pipeline.Begin m prev linked
 
 -- HQ 16:02 UTC Stage-entry `Start` positive & negative controls
-sameWorldStartOk : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+sameWorldStartOk : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subject hw imports) ->
                    (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
                    (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
                    (0 linked : LinkedProof PhPostArrays imports m.mod) ->
@@ -175,7 +175,7 @@ sameWorldStartOk : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : S
 sameWorldStartOk src cfg m prev linked =
   takeInput (enterStage (AtSimplify hw cfg) m prev linked) id
 
-memoryPlanStartOk : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+memoryPlanStartOk : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subject hw imports) ->
                     (cfg : OptNotesConfig) -> (protect : FnId -> Bool) ->
                     (lay : LayoutTable) -> (plan : LayoutPlan lay) ->
                     (0 exact : buildLayoutPlan lay = Right plan) ->
@@ -188,7 +188,7 @@ memoryPlanStartOk src cfg protect lay plan exact x prev linked =
 
 failing "Mismatch between"
   startWrongSourceRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-                             (0 srcA, srcB : SourceGraph hw imports) ->
+                             (0 srcA, srcB : Subject hw imports) ->
                              (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
                              Start srcA SimplifyAt (hw, cfg) m m.mod ->
                              Start srcB SimplifyAt (hw, cfg) m m.mod
@@ -196,7 +196,7 @@ failing "Mismatch between"
 
 failing "Mismatch between"
   startWrongBeforeRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-                             (0 src : SourceGraph hw imports) ->
+                             (0 src : Subject hw imports) ->
                              (cfg : OptNotesConfig) -> (m1, m2 : VerifiedModule PhPostArrays imports) ->
                              (0 prev1 : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m1.mod) ->
                              (0 linked1 : LinkedProof PhPostArrays imports m1.mod) ->
@@ -206,7 +206,7 @@ failing "Mismatch between"
 
 failing "Mismatch between"
   startWrongChipRejected : {0 hw1, hw2 : HwTarget} -> {0 imports : RustRegistry} ->
-                           (0 src : SourceGraph hw1 imports) ->
+                           (0 src : Subject hw1 imports) ->
                            (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
                            (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
                            (0 linked : LinkedProof PhPostArrays imports m.mod) ->
@@ -216,7 +216,7 @@ failing "Mismatch between"
 
 failing "Mismatch between"
   startStaleLayoutRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-                             (0 src : SourceGraph hw imports) ->
+                             (0 src : Subject hw imports) ->
                              (cfg : OptNotesConfig) -> (protect : FnId -> Bool) ->
                              (layA, layB : LayoutTable) -> (planB : LayoutPlan layB) ->
                              (0 exactB : buildLayoutPlan layB = Right planB) ->
@@ -229,7 +229,7 @@ failing "Mismatch between"
 
 failing "Mismatch between"
   startWrongPhaseRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-                            (0 src : SourceGraph hw imports) ->
+                            (0 src : Subject hw imports) ->
                             (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
                             (0 prevDefunc : Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod m.mod) ->
                             (0 linked : LinkedProof PhPostArrays imports m.mod) ->
@@ -239,7 +239,7 @@ failing "Mismatch between"
 
 failing "Mismatch between"
   startWrongRegistryRejected : {0 hw : HwTarget} -> {0 reg1, reg2 : RustRegistry} ->
-                               (0 src : SourceGraph hw reg1) ->
+                               (0 src : Subject hw reg1) ->
                                (m : UIRModule) ->
                                (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
                                (0 linked : LinkedProof PhPostArrays reg1 m) ->
@@ -249,7 +249,7 @@ failing "Mismatch between"
 
 failing
   startDoubleConsumeRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-                               (0 src : SourceGraph hw imports) ->
+                               (0 src : Subject hw imports) ->
                                (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
                                (1 job : Start src SimplifyAt (hw, cfg) m m.mod) ->
                                (Taken m, Taken m)
@@ -668,7 +668,7 @@ demandCycleIsFault bad = bad
 
 failing
   forgedCompleteArraysMissingProof :
-    {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (src : SourceGraph hw imports) ->
+    {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (src : Subject hw imports) ->
     {0 b, a : UIRModule} -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc b a ->
     Revision src Nothing Nothing PhPostDefunc PhPostArrays b a
   forgedCompleteArraysMissingProof src prev = completeArrays prev
@@ -746,7 +746,7 @@ promoNestedNodesRel =
 -- (no universal LinkedProof assumption; fails with Left if certifier or linkage fails).
 export
 promoNestedCertRun :
-  {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : SourceGraph hw imports) ->
+  {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : Subject hw imports) ->
   Either String (Subset UIRModule (\out => Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod out))
 promoNestedCertRun imports src = do
   lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoNestedMod)
@@ -848,7 +848,7 @@ promoCollideDup4096Rejected (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons _ 
 
 export
 promoCollideCertRun :
-  {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : SourceGraph hw imports) ->
+  {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : Subject hw imports) ->
   Either String (Subset UIRModule (\out => Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoCollideMod out))
 promoCollideCertRun imports src = do
   lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoCollideMod)
@@ -1003,7 +1003,7 @@ promoUniqueCallerRejected closed =
 -- Negative #5: `Sweep.unchanged` remains strictly `m -> m`
 failing "Mismatch between"
   0 promoUnchangedRejectsDifferentOutput :
-    {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+    {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subject hw imports) ->
     (0 lAfter : LinkedProof PhPostArrays imports SweepClients.promoNestedAfterMod) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod SweepClients.promoNestedAfterMod
   promoUnchangedRejectsDifferentOutput src lAfter = unchanged lAfter
@@ -1248,7 +1248,7 @@ ctPosPlan lB lA packEq callerSteps =
     MPNil
 
 0 ctPosTransfer :
-  {0 imports : RustRegistry} -> {0 hw : HwTarget} -> {0 src : SourceGraph hw imports} ->
+  {0 imports : RustRegistry} -> {0 hw : HwTarget} -> {0 src : Subject hw imports} ->
   (0 lB : LinkedProof PhPostArrays imports SweepClients.ctBeforeMod) ->
   (0 lA : LinkedProof PhPostArrays imports SweepClients.ctAfterMod) ->
   (0 packEq : DensePackedSite SweepClients.ctCallerPrePack SweepClients.ctCallerA SweepClients.ctSiteB SweepClients.ctSiteA) ->
@@ -1353,7 +1353,7 @@ ctFoldProdDead _ (There Here) _ (There (There p)) _ _ _ = absurd p
 ctFoldProdDead _ (There (There p)) _ _ _ _ _ = absurd p
 
 0 ctPosFoldsOnly :
-  {0 imports : RustRegistry} -> {0 hw : HwTarget} -> {0 src : SourceGraph hw imports} ->
+  {0 imports : RustRegistry} -> {0 hw : HwTarget} -> {0 src : Subject hw imports} ->
   (0 lB : LinkedProof PhPostArrays imports SweepClients.ctFoldBeforeMod) ->
   (0 lA : LinkedProof PhPostArrays imports SweepClients.ctFoldAfterMod) ->
   (0 callerObs : FnModLaw (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctFoldBeforeMod} SweepClients.ctFoldBeforeMod lB)

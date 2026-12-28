@@ -333,7 +333,7 @@ framed cycles m = do
 
 lower : UIRModule -> Tested UIRModule
 lower m = do
-  (result, stats) <- tailed (computeLayouts m targetAppleM6) m
+  (result, stats) <- probeTail (computeLayouts m targetAppleM6) m
   expect "one TRMC plan" 1 stats.trmcLoopsLowered
   Right result
 
@@ -341,7 +341,7 @@ lower m = do
 reject : Walk -> Tested ()
 reject kind = do
   let m = walk kind
-  (_, stats) <- tailed (computeLayouts m targetAppleM6) m
+  (_, stats) <- probeTail (computeLayouts m targetAppleM6) m
   expect "unsafe destination" 0 stats.trmcLoopsLowered
 
 lend, own : Ty -> UOpId -> BlockArg
@@ -458,7 +458,7 @@ checkFolds = do
   for_ rows $ \(name, wrong, fns) => do
     seen <- for [False,True] $ \fine => do
       (_, out) <- both (fns fine)
-      (again, stats) <- tailed (computeLayouts out targetAppleM6) out
+      (again, stats) <- probeTail (computeLayouts out targetAppleM6) out
       expect "a second run folds nothing" (True, 0) (again == out, stats.accumLoopsLowered)
       wrong <$> entry out
     expect name [False,True] seen
@@ -476,7 +476,7 @@ checkFolds = do
     yes : Val
     yes = (_ ** VBool True)
     both : List FnGraph -> Tested (UIRModule, UIRModule)
-    both fns = let m = moduleOf 0 [(1, [[], [TBool,tree]])] [] fns in map (\(out,_) => (m, out)) (tailed (computeLayouts m targetAppleM6) m)
+    both fns = let m = moduleOf 0 [(1, [[], [TBool,tree]])] [] fns in map (\(out,_) => (m, out)) (probeTail (computeLayouts m targetAppleM6) m)
 
 public export
 runTailTrmcSuite : Tested (List String)

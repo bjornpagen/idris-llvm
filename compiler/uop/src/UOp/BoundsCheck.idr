@@ -68,7 +68,7 @@ banned = ["Either String", "Maybe String", "SortedMap String", "UOpId = Nat", "R
 
 -- The passes that code outside them may import.
 entries : List String
-entries = ["Pipeline", "Layout", "ProfileHints", "STTables", "InlineUtil", "InlineGraph", "TailLoop", "DropSpec", "FrameCycles", "RewritePure", "Rangeify"]
+entries = ["Pipeline", "Layout", "STTables", "InlineUtil", "InlineGraph", "TailLoop", "DropSpec", "FrameCycles", "RewritePure", "Rangeify"]
 
 -- How many exports of a pass hand out a graph or a module. Any other pass has
 -- none: a new stage goes through the pipeline.

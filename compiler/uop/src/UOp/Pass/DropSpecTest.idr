@@ -240,7 +240,7 @@ runDropSpecSuite : Tested (List String)
 runDropSpecSuite = do
   -- 1. RBTree.insert: Perceus -> ExpandResetReuse + DropSpec
   let rbPre = mkRBTreeMod; rbLay = computeLayouts rbPre targetAppleM6
-  (rbMem, _) <- placed rbPre
+  (rbMem, _) <- probeMemory rbPre
   (rbOpt, rbEdits) <- specialize rbLay rbMem
   rbMemFn <- findFn "rbtree_insert" rbMem; rbOptFn <- findFn "rbtree_insert" rbOpt
   let mPre = measureReuseMetrics rbMemFn; mOpt = measureReuseMetrics rbOptFn
@@ -288,7 +288,7 @@ runDropSpecSuite = do
 
   -- 2. List.map & inc_hd (Mode 1 same-region ExpandResetReuse)
   let lmPre = mkListMapMod; lmLay = computeLayouts lmPre targetAppleM6
-  (lmMem, _) <- placed lmPre
+  (lmMem, _) <- probeMemory lmPre
   (lmOpt, lmEdits) <- specialize lmLay lmMem
   lmPreFn <- findFn "list_map_inc" lmMem; lmOptFn <- findFn "list_map_inc" lmOpt
   ihPreFn <- findFn "inc_hd" lmMem; ihOptFn <- findFn "inc_hd" lmOpt
@@ -316,7 +316,7 @@ runDropSpecSuite = do
 
   -- 3. Ast.mapExpr: nested sum DropSpec (Ann c=0/1, Dup c=2) + ExpandReuse (Lit, Add, Let mask=1)
   let astPre = mkAstMapMod; astLay = computeLayouts astPre targetAppleM6
-  (astMem, _) <- placed astPre
+  (astMem, _) <- probeMemory astPre
   (astOpt, astEdits) <- specialize astLay astMem
   astPreFn <- findFn "ast_map_expr" astMem; astOptFn <- findFn "ast_map_expr" astOpt
   let astM = measureReuseMetrics astOptFn

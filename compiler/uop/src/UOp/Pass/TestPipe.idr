@@ -6,9 +6,12 @@ module UOp.Pass.TestPipe
 import Data.Bits
 import Data.Either
 import Data.List
+import Data.List1
 import Linear.ST
 import UOp.Arena
 import UOp.Id.Numbered
+import UOp.Pass
+import UOp.Pass.Transition
 import UOp.Pass.DefuncTypes
 import UOp.Pass.Layout
 import UOp.Pass.Perceus
@@ -48,7 +51,7 @@ evalFn m fnNm args h = do
 ||| Its numbering ends after the last function it is given.
 export
 moduleOf : FnId -> List (Nat, List (List Ty)) -> ClosEnv -> List FnGraph -> UIRModule
-moduleOf entry sums closures fns = MkUIRModule entry (spanning (.fnId) emptyBound fns) sums closures fns
+moduleOf entry sums closures fns = MkUIRModule (entry ::: []) (spanning (.fnId) emptyBound fns) sums closures fns
 
 public export
 i64Ty, u32Ty, u8Ty, listTy : Ty
@@ -333,8 +336,8 @@ mkFullPipelineDemoMod =
 
 mutualCalls : UIRModule -> Tested (List String)
 mutualCalls m = do
-  (memory, _) <- placed m
-  (out, _) <- tailed (computeLayouts m targetAppleM6) memory
+  (memory, _) <- probeMemory m
+  (out, _) <- probeTail (computeLayouts m targetAppleM6) memory
   evenFn <- findFn "is_even" out
   oddFn <- findFn "is_odd" out
   transfers <- assertEq "both recursive edges transfer in tail position" [1,1,0,0]
@@ -347,17 +350,16 @@ mutualCalls m = do
 pipeline : UIRModule -> Tested (List String)
 pipeline m = do
   raw <- assertOk "decode module" (decodeModule (encodeModule m))
-  names <- assertEq "wire preserves source coordinates through ingress" True (numbered m == Right raw)
-  input <- assertOk "admit source" (admitSource noImports ProgramImage "TestPipe" raw)
-  plan <- assertOk "prepare the full module" (prepareMiddleEnd targetAppleM6 noImports input)
-  let memory = (memoryProgram plan).mod
-  result <- assertOk "lower frames" (execute (PlanFrames plan))
-  let physical = emissionModule result
+  names <- assertEq "wire preserves source coordinates through ingress" True (map fst (numbered m) == Right raw)
+  input <- fixture ProgramImage "TestPipe" raw
+  (prior, result) <- assertOk "checked frames" (observe OptNotesOff input MkPair)
+  let memory = prior.mod
+      physical = emissionModule result
       stats = pipelineStats result
       nodes = concatMap (.nodes) physical.fns
       ops = map (.op) nodes
   decoded <- assertOk "decode verified module" (decodeVerifiedModule PhPostFrames noImports (encodeModule physical))
-  wire <- assertEq "post-frame graph survives verified binary round trip" True (numbered physical == Right decoded.mod)
+  wire <- assertEq "post-frame graph survives verified binary round trip" True (map fst (numbered physical) == Right decoded.mod)
   lowered <- assertEq "lambda and apply retire before emission"
                (1, False) (stats.defuncStats.lambdasLowered,
                  any (\op => elem op ops) [OpLambda, OpApply])
@@ -393,18 +395,23 @@ pipeline m = do
 promotion : Tested (List String)
 promotion = do
   let m = moduleOf staticCellFg.fnId listSums [] [buildRangeFg, staticCellFg, fibFg]
-      -- Every body is entered and one is edited, once to itself and once to nothing.
-      edits = map (\ns => runST (\s => reviseNodes {s} {stable = \_ => Void} {task = \_ => ()} m (\_ => pure (Run ()))
-                (\f, _ => pure (if f.fnId == fibFg.fnId then Just ns else Nothing)))) [fibFg.nodes, []]
-  linked <- assertOk "admit three bodies" (checkLinked PhPostArrays noImports m)
-  cells <- assertOk "promote closed cells" (promoted m linked)
-  let changed = [g.fnName | (f, g) <- zip m.fns cells.promoted.fns, f /= g]
-      whole = map (\r => map (const ()) (verifyModule PhPostArrays noImports (revisedModule m r))) edits
+  src <- fixture ProgramImage "promotion" m
+  arrays <- assertOk "array program" (prepareArrays OptNotesOff targetAppleM6 noImports src)
+  let base = (arrayBody arrays).mod
+  linked <- assertOk "admit three bodies" (checkLinked PhPostArrays noImports base)
+  Pass.Revised cells _ <- assertOk "promote closed cells" $
+    runStaticPromotion noImports src (enterStage (AtPromote noImports) base (arrayPath arrays) linked) linked
+  fib <- findFn "fib" base
+  edits <- traverse (\ns => assertOk "select fib" $ runST (\s =>
+    selectBodies {s} {stable = \_ => Void} {task = \_ => ()} base (\_ => pure (Run ()))
+      (\f, _ => pure (if f.fnId == fib.fnId then Just ({ nodes := ns } f) else Nothing)))) [fib.nodes, []]
+  let changed = [g.fnName | (f, g) <- zip base.fns cells.promoted.fns, f /= g]
+      whole = map (\r => map (const ()) (verifyModule PhPostArrays noImports (revisedModule base r))) edits
   traverse id
     [ assertEq "only the closed cell is promoted" (["mk_static_cell"], 1) (changed, cells.promotedCount)
     , assertEq "a revision holds the edited body and no other" [["fib"], ["fib"]] (map (map (.fnName) . (.pending)) edits)
     , assertEq "its check answers like the whole one" (whole, [True, False])
-        (map (\r => map (const ()) (checkRevision PhPostArrays noImports m linked r)) edits, map isRight whole) ]
+        (map (\r => map (const ()) (checkRevision PhPostArrays noImports base linked r)) edits, map isRight whole) ]
 
 -- The zero arm is unreachable at every call. Its exclusion is still
 -- the evidence that makes division in the default arm well formed.
@@ -426,7 +433,7 @@ divisionWitness = do
         [ MkRegionNode 0 Nothing RgnFnBody [] [] [] 1 ]
       m = moduleOf 1 [(1,[[],[]])] [] [fee,order]
   entered <- assertOk "admit guarded fee" (checkLinked PhPostDefunc noImports m)
-  change <- assertOk "plan transitions" (transitions (MkVerifiedModule m entered))
+  change <- assertOk "plan transitions" (pruneDispatch m)
   _ <- assertOk "preserve divisor evidence" (checkRevision PhPostDefunc noImports m entered change)
   (price, _) <- evalFn (revisedModule m change) "order" [] emptyHeap
   assertEq "a private constructor dispatch still protects its divisor" (mkVBits W32 Unsigned 10) price
