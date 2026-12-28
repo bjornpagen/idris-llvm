@@ -16,6 +16,7 @@ import UOp.Module
 import UOp.Types
 import UOp.Typed
 import UOp.Op
+import public UOp.Pass.Body
 import UOp.Pass.ArraysFuse
 import UOp.Pass.DropSpec
 import UOp.ExtSym

@@ -942,12 +942,16 @@ tailToCallIntros byTerm byRgn edits fg =
     (tailToCallAdded fg.retTy edits) (\_, p => p) (tailToCallGraph byTerm byRgn edits fg) Refl
 
 public export
+0 TailOrigin : FnGraph -> TailCallEdit -> Type
+TailOrigin before e = Exists (\tn => (Elem tn before.nodes, tn.nodeId = e.termId, tn.home = e.rgnId,
+                                      tn.instr = InstTailCall e.callee, tn.src = e.args))
+
+public export
 0 TailEditValid : NatMap TailCallEdit -> NatMap TailCallEdit -> FnGraph -> TailCallEdit -> Type
 TailEditValid byTerm byRgn before e =
   ( nmLookup e.termId.ordinal byTerm = Just e
   , nmLookup e.rgnId.ordinal byRgn = Just e
-  , Exists (\tn => (Elem tn before.nodes, tn.nodeId = e.termId, tn.home = e.rgnId,
-                    tn.instr = InstTailCall e.callee, tn.src = e.args)) )
+  , TailOrigin before e )
 
 public export
 0 ValidTailCallEdits : NatMap TailCallEdit -> NatMap TailCallEdit -> List TailCallEdit -> FnGraph -> Type
@@ -2024,61 +2028,38 @@ eqTailCallEdit (MkTailCallEdit r1 t1 c1 k1 a1) (MkTailCallEdit r2 t2 c2 k2 a2) =
             No bad => No (\case Refl => bad Refl)
             Yes Refl => Yes Refl
 
-checkTailLookupGo : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
-                    (res : Maybe TailCallEdit) -> (0 eq : nmLookup k tbl = res) ->
-                    Maybe (Subset () (\_ => nmLookup k tbl = Just e))
-checkTailLookupGo _ _ _ Nothing _ = Nothing
-checkTailLookupGo _ _ e (Just e') eq = case eqTailCallEdit e' e of
-  Yes eEq => Just (Element () (trans eq (cong Just eEq)))
-  No _    => Nothing
-
 checkTailLookup : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
                   Maybe (Subset () (\_ => nmLookup k tbl = Just e))
-checkTailLookup tbl k e = checkTailLookupGo tbl k e (nmLookup k tbl) Refl
+checkTailLookup tbl k e with (nmLookup k tbl)
+  _ | Nothing = Nothing
+  _ | Just got = case eqTailCallEdit got e of
+    Yes Refl => Just (Element () Refl)
+    No _ => Nothing
 
-0 liftTailNode : {0 e : TailCallEdit} -> {0 tn : UOpNode} -> {0 rest : List UOpNode} ->
-                 Exists (\m => (Elem m rest, m.nodeId = e.termId, m.home = e.rgnId,
-                                m.instr = InstTailCall e.callee, m.src = e.args)) ->
-                 Exists (\m => (Elem m (tn :: rest), m.nodeId = e.termId, m.home = e.rgnId,
-                                m.instr = InstTailCall e.callee, m.src = e.args))
-liftTailNode (Evidence m (el, p)) = Evidence m (There el, p)
+-- The original node is already in hand when a tail is selected. Carry its
+-- exact occurrence through the edit instead of searching the body again.
+selectTail : {0 fg : FnGraph} -> STRef s (Bound Definitions) ->
+             STVec s (Subset TailCallEdit (TailOrigin fg)) -> RegionId ->
+             Subset UOpNode (\nd => Elem nd fg.nodes) -> ST s Bool
+selectTail supply edits r (Element tn el) with (tn.instr) proof tailEq
+  _ | InstTailCall fn = case decEq tn.home r of
+    No _ => pure False
+    Yes home => do
+      cid <- allotST supply
+      ignore (pushSTVec edits (Element (MkTailCallEdit r tn.nodeId fn cid tn.src)
+                                      (Evidence tn (el, Refl, home, tailEq, Refl))))
+      pure True
+  _ | _ = pure True
 
-checkTailInstr : (e : TailCallEdit) -> (tn : UOpNode) -> (0 idEq : tn.nodeId = e.termId) ->
-                 (0 hEq : tn.home = e.rgnId) -> (0 sEq : tn.src = e.args) ->
-                 (ins : Instruction) -> (0 iEq : tn.instr = ins) ->
-                 Maybe (Subset () (\_ => Exists (\m => (Elem m [tn], m.nodeId = e.termId, m.home = e.rgnId,
-                                                        m.instr = InstTailCall e.callee, m.src = e.args))))
-checkTailInstr e tn idEq hEq sEq (InstTailCall fn) iEq = case decEq fn e.callee of
-  Yes fnEq => Just (Element () (Evidence tn (Here, idEq, hEq, trans iEq (cong InstTailCall fnEq), sEq)))
-  No _     => Nothing
-checkTailInstr _ _ _ _ _ _ _ = Nothing
-
-0 liftHereTail : {0 e : TailCallEdit} -> {0 tn : UOpNode} -> {0 rest : List UOpNode} ->
-                 Exists (\m => (Elem m [tn], m.nodeId = e.termId, m.home = e.rgnId,
-                                m.instr = InstTailCall e.callee, m.src = e.args)) ->
-                 Exists (\m => (Elem m (tn :: rest), m.nodeId = e.termId, m.home = e.rgnId,
-                                m.instr = InstTailCall e.callee, m.src = e.args))
-liftHereTail (Evidence m (Here, p)) = Evidence m (Here, p)
-
-checkTailNode : (e : TailCallEdit) -> (ns : List UOpNode) ->
-                Maybe (Subset () (\_ => Exists (\tn => (Elem tn ns, tn.nodeId = e.termId, tn.home = e.rgnId,
-                                                        tn.instr = InstTailCall e.callee, tn.src = e.args))))
-checkTailNode _ [] = Nothing
-checkTailNode e (tn :: rest) =
-  let fallback = map (\(Element () ex) => Element () (liftTailNode ex)) (checkTailNode e rest)
-  in case (decEq tn.nodeId e.termId, decEq tn.home e.rgnId, decEq tn.src e.args) of
-    (Yes idEq, Yes hEq, Yes sEq) => case checkTailInstr e tn idEq hEq sEq tn.instr Refl of
-      Just (Element () ex) => Just (Element () (liftHereTail ex))
-      Nothing => fallback
-    _ => fallback
-
-checkValidTailEdits : (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) -> (before : FnGraph) ->
+checkValidTailEdits : (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) ->
+                      (0 before : FnGraph) -> (0 sources : All (TailOrigin before) edits) ->
                       Maybe (Subset () (\_ => ValidTailCallEdits byTerm byRgn edits before))
-checkValidTailEdits byTerm byRgn edits before = checkAll0 (\e => do
+checkValidTailEdits _ _ [] _ [] = Just (Element () [])
+checkValidTailEdits byTerm byRgn (e :: es) before (source :: rest) = do
   Element () hT <- checkTailLookup byTerm e.termId.ordinal e
   Element () hR <- checkTailLookup byRgn e.rgnId.ordinal e
-  Element () hN <- checkTailNode e before.nodes
-  pure (Element () (hT, hR, hN))) edits
+  Element () valid <- checkValidTailEdits byTerm byRgn es before rest
+  pure (Element () ((hT, hR, source) :: valid))
 
 wrapNoTails : {0 plain : List Nat} -> (fg : FnGraph) ->
               (0 noTails : anyList ((== OpTailCall) . (.op)) fg.nodes = False) ->
@@ -2093,10 +2074,10 @@ wrapNoTails fg noTails with (fg.rootArgs) proof rEq
 
 wrapTailResult : {0 plain : List Nat} -> (fg : FnGraph) ->
                  (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) ->
-                 (0 ne : NonEmpty edits) ->
+                 (0 ne : NonEmpty edits) -> (0 sources : All (TailOrigin fg) edits) ->
                  Edit Nothing PhPostArrays plain fg
-wrapTailResult fg byTerm byRgn edits ne =
-  case checkValidTailEdits byTerm byRgn edits fg of
+wrapTailResult fg byTerm byRgn edits ne sources =
+  case checkValidTailEdits byTerm byRgn edits fg sources of
     Nothing => keep
     Just (Element () valid) => case sameSignatureDec (tailToCallGraph byTerm byRgn edits fg) fg of
       No _ => keep
@@ -2112,26 +2093,26 @@ wrapPureCaf : {0 plain : List Nat} -> (fg : FnGraph) -> Edit Nothing PhPostArray
 wrapPureCaf {plain} fg = case decideBool (anyList ((== OpTailCall) . (.op)) fg.nodes) of
   IsFalse noTails => wrapNoTails fg noTails
   IsTrue _ =>
-    let edits = runST (\s => do
-          nm <- loadNodeTblST {s} fg.nodes
+    let edits : Subset (List TailCallEdit) (All (TailOrigin fg))
+        edits = runST (\s => do
+          nm <- STTables.newSTTable {s} (spanning (.nodeId) emptyBound fg.nodes)
+          forEachST (All.pushIn fg.nodes (allElemSelf fg.nodes)) (\row@(Element nd _) => insertST nm nd.nodeId row)
           rm <- loadRgnTblST fg.regions
           kids <- buildChildRgnTblST True fg.regions
           sub <- collectSubtreeRegionsST (regionCapacity fg) kids fg.root
           nextN <- newSTRef (definitionCapacity fg)
           acc <- newSTVec 8
-          forEachST sub (\r => whenJustST !(lookupST rm r) (\rn =>
-            whenJustST !(lookupST nm rn.term) (\tn => case tn.instr of
-              InstTailCall fn => do
-                cid <- allotST nextN
-                ignore (pushSTVec acc (MkTailCallEdit r tn.nodeId fn cid tn.src))
-              _ => pure ())))
-          toListSTVec acc)
+          ok <- allListST (\r => do
+            Just rn <- lookupST rm r | Nothing => pure True
+            Just tn <- lookupST nm rn.term | Nothing => pure True
+            selectTail {fg} nextN acc r tn) sub
+          if ok then map All.pullOut (toListSTVec acc) else pure (Element [] []))
     in case edits of
-      [] => keep
-      (e :: es) =>
+      Element [] _ => keep
+      Element (e :: es) sources =>
         let byTerm = foldl (\m, ed => nmInsert ed.termId.ordinal ed m) NLeaf (e :: es)
             byRgn = foldl (\m, ed => nmInsert ed.rgnId.ordinal ed m) NLeaf (e :: es)
-        in wrapTailResult fg byTerm byRgn (e :: es) IsNonEmpty
+        in wrapTailResult fg byTerm byRgn (e :: es) IsNonEmpty sources
 
 -- Concrete positive & negative CAF-wrap controls
 cafDemoIds : (FnId, RegionId, UOpId)

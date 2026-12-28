@@ -393,7 +393,6 @@ readClosureRoots sec = do
       bindE (decodeBits64LE a2) $ \(c, a3) =>
       bindE (decodeBits64LE a3) $ \(d, rest) => Right ((nm, a, b, c, d), rest)
 
-export
 checkPlacements : UIRModule -> Either RequestError ()
 checkPlacements m = case find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) m.fns of
   Just f => Left (ErrUnboundPlacement f.fnName)

@@ -313,7 +313,7 @@ checkProfile origins tier args = do
   pure $ do
     image <- admitLaunch label spec args
     result <- assertOk ("emit " ++ label) (emitPTX tier [image])
-    let [binding] = result.bindingPlans | _ => Left (Broken "expected one PTX entry")
+    let binding = singleBinding result
         srcText = result.ptxSource
     expect label True (binding.tier == tier && binding.entryName == spec.name &&
           binding.blockDim == launchBlockDims spec.launch &&

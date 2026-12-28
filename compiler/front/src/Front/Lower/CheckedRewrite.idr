@@ -1105,7 +1105,7 @@ mutual
         rRes = internArgs o rs eRes.dagAfter
         eIds = map (\ch => ch.chRef.nrId) eRes.nodeRefs
         res  = internNode o rRes.dagAfter (DNApp k nm eIds rRes.nodeRefs)
-        0 eq : dagPat o res.dagAfter.tbl res.nodeRef.nrId = toNatPat (ordRank o) (PApp k nm es rs)
+        0 eq : (dagPat o res.dagAfter.tbl res.nodeRef.nrId = toNatPat (ordRank o) (PApp k nm es rs))
         eq = trans res.idEq (cong (NPApp k (headRk (ordRank o) k nm)) rRes.idsEq)
     in MkInternRes res.nodeRef res.dagAfter res.idLT eq
          (lteTransNat eRes.extLE (lteTransNat rRes.extLE res.extLE))
@@ -1118,7 +1118,7 @@ mutual
   internArgs o (p :: ps) dag =
     let hRes = internFOPat o p dag
         tRes = internArgs o ps hRes.dagAfter
-        0 hEq : dagPat o tRes.dagAfter.tbl hRes.nodeRef.nrId = toNatPat (ordRank o) p
+        0 hEq : (dagPat o tRes.dagAfter.tbl hRes.nodeRef.nrId = toNatPat (ordRank o) p)
         hEq = trans (tRes.extFn hRes.nodeRef.nrId hRes.idLT) hRes.idEq
         hCh = MkDAGChild hRes.nodeRef (lteTransNat hRes.idLT tRes.extLE)
     in MkInternListRes tRes.dagAfter (hCh :: tRes.nodeRefs)

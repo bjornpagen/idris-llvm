@@ -111,10 +111,9 @@ export
 lowerForTarget : IncomingIssuer -> (p : GpuProfileId) -> DecideTheorem -> IO (Tested (GpuKernelSpec p))
 lowerForTarget issue p th = do
   Right fg <- pure (lowerDecideGraph th) | Left e => pure (Left (Refused (th.name ++ " lowering") e))
-  let order = Grid p ReqWarpReduce fpContractStrict
-  Right (Element src rights) <- issue order fg | Left e => pure (Left (Broken (th.name ++ " origin: " ++ e)))
+  Right (Element src rights) <- issue (Grid p ReqWarpReduce fpContractStrict) fg | Left e => pure (Left (Broken (th.name ++ " origin: " ++ e)))
   pure $ do
-    Element vk issued <- assertOk (th.name ++ " kernel") (verifySource order (generalKernel fg) src (fst rights) (snd rights))
+    Element vk issued <- assertOk (th.name ++ " kernel") (verifySource (Grid p ReqWarpReduce fpContractStrict) (generalKernel fg) src (fst rights) (snd rights))
     (\(Element spec _) => spec) <$> assertOk (th.name ++ " plan") (planGpuKernel p ReqWarpReduce vk fpContractStrict (snd issued))
 
 export
@@ -135,20 +134,24 @@ checkLoweredEvalParity lbl th = do
       assertEq ("UOp.Eval parity: " ++ lbl) cpuAns evalAns
     _ => Left (Broken ("UOp.Eval parity: " ++ lbl ++ " unexpected outcome"))
 
+sourcesFor : IncomingIssuer -> DecideTheorem -> IO (Tested (String, String))
+sourcesFor issue th = do
+  metal <- lowerForTarget issue (ProfMetal MetalM2) th
+  ptx <- lowerForTarget issue (ProfPtx PtxSm86) th
+  pure $ do
+    m <- metal >>= (\s => admitLaunch th.name s [])
+    p <- ptx >>= (\s => admitLaunch th.name s [])
+    ms <- assertOk (th.name ++ " Metal M2") (emitMetal [m])
+    ps <- assertOk (th.name ++ " PTX sm_86") (emitPTX PtxSm86 [p])
+    pure (ms.metalSource, ps.ptxSource)
+
 export
 checkTheoremCodegen : IncomingIssuer -> DecideTheorem -> IO (List (Tested String))
 checkTheoremCodegen issue th = do
   let domN = domainSize th.domain
       rawExpect = fromMaybe noFailSentinel th.expectedFail
       corruptReject = isLeft (decodeOutcome domN domN)
-  metal <- lowerForTarget issue (ProfMetal MetalM2) th
-  ptx <- lowerForTarget issue (ProfPtx PtxSm86) th
-  let sources = do
-        m <- metal >>= (\s => admitLaunch th.name s [])
-        p <- ptx >>= (\s => admitLaunch th.name s [])
-        ms <- assertOk (th.name ++ " Metal M2") (emitMetal [m])
-        ps <- assertOk (th.name ++ " PTX sm_86") (emitPTX PtxSm86 [p])
-        pure (ms.metalSource, ps.ptxSource)
+  sources <- sourcesFor issue th
   pure $ case sources of
     Left why => [Left why]
     Right (msl, p86) =>
@@ -172,12 +175,12 @@ export
 runCodegenContractSuite : IncomingIssuer -> IO (List (Tested String))
 runCodegenContractSuite issue = do
   perTh <- concat <$> traverse (checkTheoremCodegen issue) allDecideTheorems
-  divM <- emitViaMetalM2 issue warrenDiv7Theorem
-  divP <- emitViaPtxSm86 issue warrenDiv7Theorem
-  pure (perTh ++
-    [ divM >>= assertHas "warren_div7 Metal M2 uses hardware mulhi:" "mulhi("
-    , divP >>= assertHas "warren_div7 PTX sm_86 uses hardware mul.hi.u32:" "mul.hi.u32"
-    ])
+  division <- sourcesFor issue warrenDiv7Theorem
+  pure $ perTh ++ case division of
+    Left why => [Left why]
+    Right (msl, ptx) =>
+      [ assertHas "warren_div7 Metal M2 uses hardware mulhi" "mulhi(" msl
+      , assertHas "warren_div7 PTX sm_86 uses hardware mul.hi.u32" "mul.hi.u32" ptx ]
 
 export
 runContractSuite : List (Tested String)
@@ -208,26 +211,22 @@ runContractSuite =
 
 -- 5. Monotonic-Clock CPU Baseline (`--cpu-bench`)
 
-benchOneCpu : DecideTheorem -> Nat -> IO ()
-benchOneCpu th scanN = do
+benchOneCpu : DecideTheorem -> IO ()
+benchOneCpu th = do
+  let n : Nat = cast (domainSize th.domain)
   t0 <- clockTime Monotonic
-  let res = checkRangeCpu th.pred 0 scanN
+  let res = checkRangeCpu th.pred 0 n
   t1 <- clockTime Monotonic
-  let domN : Integer = cast (domainSize th.domain)
-      elUs : Integer = ((seconds t1 - seconds t0) * 1000000000 + (nanoseconds t1 - nanoseconds t0)) `div` 1000
-      estFullUs : Integer = if scanN == 0 then 0 else (elUs * domN) `div` cast scanN
-      tag = if cast scanN == domN then "EXACT" else "SCALED_FROM_" ++ show scanN
-  putStrLn ("CPU_BENCH " ++ th.name ++ " domain=" ++ show domN ++ " scanned=" ++ show scanN
-            ++ " elapsed_us=" ++ show elUs ++ " full_est_us=" ++ show estFullUs
-            ++ " mode=" ++ tag ++ " outcome=" ++ show res)
+  let elUs : Integer = ((seconds t1 - seconds t0) * 1000000000 + (nanoseconds t1 - nanoseconds t0)) `div` 1000
+  putStrLn ("CPU_BENCH " ++ th.name ++ " domain=" ++ show n ++ " scanned=" ++ show n
+            ++ " elapsed_us=" ++ show elUs ++ " full_est_us=" ++ show elUs
+            ++ " mode=EXACT outcome=" ++ show res)
 
 main : IO ()
 main = do
   args <- getArgs
   case drop 1 args of
-    ["--cpu-bench"] => traverse_ (uncurry benchOneCpu)
-      [(swizzle343Theorem, 65536), (mxfp4MicroscaleTheorem, 65536), (warrenDiv7Theorem, 1048576),
-       (utf8BranchlessTheorem, 16777216), (bugInject24Theorem, 16777216)]
+    ["--cpu-bench"] => traverse_ benchOneCpu allDecideTheorems
     _ => do
       let results = runContractSuite
       traverse_ (putStrLn . either show id) results

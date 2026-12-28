@@ -396,21 +396,21 @@ promotion = do
   let m = moduleOf staticCellFg.fnId listSums [] [buildRangeFg, staticCellFg, fibFg]
   src <- fixture ProgramImage "promotion" m
   arrays <- assertOk "array program" (prepareArrays OptNotesOff targetAppleM6 noImports src)
-  let base = (arrayBody arrays).mod
-  linked <- assertOk "admit three bodies" (checkLinked PhPostArrays noImports base)
+  linked <- assertOk "admit three bodies" (checkLinked PhPostArrays noImports (arrayBody arrays).mod)
   Pass.Revised cells _ <- assertOk "promote closed cells" $
-    runStaticPromotion noImports src (enterStage (AtPromote noImports) base (arrayPath arrays) linked) linked
+    runStaticPromotion noImports src (enterStage (AtPromote noImports) (arrayBody arrays).mod (arrayPath arrays) linked) linked
+  let base = (arrayBody arrays).mod
   fib <- findFn "fib" base
   edits <- traverse (\ns => assertOk "select fib" $ runST (\s =>
-    selectBodies {s} {stable = \_ => Void} {task = \_ => ()} base (\_ => pure (Run ()))
+    selectBodies {s} {stable = \_ => Void} {task = \_ => ()} (arrayBody arrays).mod (\_ => pure (Run ()))
       (\f, _ => pure (if f.fnId == fib.fnId then Just ({ nodes := ns } f) else Nothing)))) [fib.nodes, []]
   let changed = [g.fnName | (f, g) <- zip base.fns cells.promoted.fns, f /= g]
-      whole = map (\r => map (const ()) (verifyModule PhPostArrays noImports (revisedModule base r))) edits
+      whole = map (\r => map (const ()) (verifyModule PhPostArrays noImports (revisedModule (arrayBody arrays).mod r))) edits
   traverse id
     [ assertEq "only the closed cell is promoted" (["mk_static_cell"], 1) (changed, cells.promotedCount)
     , assertEq "a revision holds the edited body and no other" [["fib"], ["fib"]] (map (map (.fnName) . (.pending)) edits)
     , assertEq "its check answers like the whole one" (whole, [True, False])
-        (map (\r => map (const ()) (checkRevision PhPostArrays noImports base linked r)) edits, map isRight whole) ]
+        (map (\r => map (const ()) (checkRevision PhPostArrays noImports (arrayBody arrays).mod linked r)) edits, map isRight whole) ]
 
 -- The zero arm is unreachable at every call. Its exclusion is still
 -- the evidence that makes division in the default arm well formed.

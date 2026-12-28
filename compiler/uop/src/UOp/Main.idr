@@ -444,7 +444,10 @@ checkUpdates = do
 checkRewrites : Tested (List String)
 checkRewrites = do
   let g = lowerToArena fnConstFoldTarget
-      replay = \name => checkPlacements ({ sums := sums } (kernelModule ({ fnName := name } g) []))
+      closure = encodeNat 0 ++ encodeString "test" ++ encodeString "main" ++ encodeRoots (g.fnId ::: [])
+      header = encodeClaimSections (MkClaimSections Nothing closure [] [] [] [] [] [])
+      replay = \name => decodeRequestEnvelope
+        (header ++ encodeModule ({ sums := sums } (kernelModule ({ fnName := name } g) [])))
   batch <- assertLeftEq "a retired batch symbol cannot dispatch or fall back"
              (ErrUnboundPlacement "idris_batch_0") (replay "idris_batch_0")
   home <- assertLeftEq "a retired home symbol cannot dispatch or fall back"
