@@ -5,6 +5,8 @@
 module UOp.Emit.Wasm
 
 import Array
+import Front
+import UOp.Emit.LLVM.PieceLayout
 import Control.WellFounded
 import Data.DPair
 import Data.List
@@ -25,6 +27,7 @@ import UOp.Emit.Stack
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
+import UOp.Pass.Pipeline
 import UOp.Proofs.Emit.Delivery
 import UOp.Proofs.Emit.LLVM.Shard
 import UOp.Proofs.Emit.Wasm
@@ -228,7 +231,7 @@ ctorSpec : ModCtx s -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
 ctorSpec ctx si (cl, shapes) = do
   let fn = shapeRef si.sumId ++ "_" ++ show cl.ctorId
   True <- pure (length shapes == length (ctorFields cl)) | False => refuse fn RefCtorArityMismatch
-  slots <- traverseSlots 0 shapes
+  slots <- traverseSlots fn 0 shapes
   -- An atom constructor has no bytes on the wire and no base address.
   let stored = if ctorIsAtom cl then [] else map fst slots
       fields = array fn "%idris_slot" stored
@@ -236,9 +239,9 @@ ctorSpec ctx si (cl, shapes) = do
              show (length stored) ++ ", ptr " ++ fn ++ " }"
   pure (fields, ctor, map snd slots)
   where
-    traverseSlots : Nat -> List WireShape -> Either CompileError (List (String, Field))
-    traverseSlots _ [] = Right []
-    traverseSlots i (sh :: rest) = (::) <$> slotSpec ctx fn cl i sh <*> traverseSlots (S i) rest
+    traverseSlots : String -> Nat -> List WireShape -> Either CompileError (List (String, Field))
+    traverseSlots _ _ [] = Right []
+    traverseSlots fn i (sh :: rest) = (::) <$> slotSpec ctx fn cl i sh <*> traverseSlots fn (S i) rest
 
 ctorsValid : Nat -> Nat -> List CtorLayout -> Bool
 ctorsValid _ _ [] = True
@@ -268,7 +271,7 @@ data CmpLt : (m, n : Nat) -> Type where
 
 cmpLt : (m, n : Nat) -> CmpLt m n
 cmpLt m n with (lte (S m) n) proof p
-  _ | True  = IsLt (lteBoolSound (S m) n p)
+  _ | True  = IsLt (Delivery.lteBoolSound (S m) n p)
   _ | False = NotLt (fromLteSucc (lteFalseGe (S m) n p))
 
 data MidSplit : (0 sp : Nat) -> Type where
@@ -469,11 +472,8 @@ emitArmReply ctx cell a = case a.slot.byteSize of
   S _ => case fieldAbi a.payload of
     (_, ty, _, _) => loadInv ctx ty cell a.slot.byteOffset (alignBytes a.slot.align) >>= \v => writeAnswer ctx v a.payload
 
-invokeDecl : Nat -> ExternDecl
-invokeDecl idx = MkExternDecl (invokeName idx) (plainAbi lI32) [] "" True CCC
-
-emitInvokeHelper : ModCtx s -> Exported -> ExternDecl -> ST s ()
-emitInvokeHelper mod op decl = ignore $ emitHelperFn mod decl.name decl.ret.ty decl.ret.declAttrs decl.params decl.cc OptHot False (\ctx, _ => do
+emitInvokeHelper : (mod : ModCtx s) -> Exported -> ST s (RuntimeFn mod)
+emitInvokeHelper mod op = emitHelperFn mod (invokeName op.index) lI32 "" [] CCC OptHot False (\ctx, _ => do
   args <- mapListST (readArgument ctx) op.arguments
   state <- callWasm ctx RtWasmReady []
   valid <- emitICmp ctx "eq" state (ci32 0)
@@ -483,7 +483,7 @@ emitInvokeHelper mod op decl = ignore $ emitHelperFn mod decl.name decl.ret.ty d
   setInsertPoint ctx badBB
   emitRet ctx state
   setInsertPoint ctx invBB
-  res <- emitWorker ctx RetainFrame op.entry args
+  res <- emitWorker ctx op.entry args
   case op.reply of
     Direct ty => writeAnswer ctx res ty >>= emitRet ctx
     Fallible l r => do
@@ -507,13 +507,12 @@ emitBoundary mod ops ds = do
     , "%idris_ctor = type { i64, i64, ptr }"
     , "%idris_shape = type { i64, i64, i64, ptr }"
     , "@idris_wasm_count = constant i32 " ++ show (length ops) ] ++ ds
-  let entries = map (\op => (op, invokeDecl op.index)) ops
-  forEachST entries (\(op, decl) => emitInvokeHelper mod op decl)
+  ctx <- beginBlocks mod
+  entries <- mapListST (\op => (op,) <$> emitInvokeHelper ctx.mod op) ops
   -- Exported `@run(i32 %handle)` dispatcher built through `STFnBuf` + `RtSym`.
   define <- defineFn mod OptHot False []
   let hdr = define (formatFnHeader mod.opts.target.hw LinkExported CCC (plainAbi lI32) "@run"
                                    [(plainAbi lI32, "%handle")]) ""
-  ctx <- beginBlocks mod
   opCode <- callWasm ctx RtWasmOperation [mkReg lI32 "%handle"]
   staleBB <- mkBB ctx "stale"
   branches <- mapListST (\(op, decl) => map (\bb => (op, decl, bb)) (mkBB ctx ("call" ++ show op.index))) entries
@@ -522,7 +521,7 @@ emitBoundary mod ops ds = do
   emitRet ctx (ci32 2)
   forEachST branches (\(_, decl, bb) => do
     setInsertPoint ctx bb
-    emitRuntime ctx (Registered decl) [] >>= emitRet ctx)
+    emitRuntime ctx decl [] >>= emitRet ctx)
   addGlobal mod (fastConcat (hdr :: !(finishBlocks ctx Nothing)))
 
 eqImageKind : ImageKind -> ImageKind -> Bool
@@ -562,7 +561,7 @@ openShard kind opts image work idx shard assigned = do
             else if opts.checkedRuntime then Left CheckedWasm
             else case shard.role of
               ShardSingle => do
-                traverse_ (\f => checkNodeTy f.fnName f.retTy
+                () <- traverse_ (\f => checkNodeTy f.fnName f.retTy
                               *> traverse_ (\r => traverse_ (checkNodeTy f.fnName . (.argTy)) r.args) f.regions
                               *> traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
                 entries <- bindExports ctx 0 ops (forget ctx.uir.roots)

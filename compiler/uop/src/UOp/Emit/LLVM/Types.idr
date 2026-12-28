@@ -6,6 +6,7 @@
 module UOp.Emit.LLVM.Types
 
 import Array
+import Front
 import Data.Bits
 import Data.Fin
 import Data.List
@@ -35,7 +36,6 @@ import public UOp.Pass.TailLoop
 
 %hide Prelude.(>>)
 %hide StrIter.unpack
-%hide StrIter.foldl
 %default total
 
 -- 2. Closed LLVM IR Type & Value Representations
@@ -157,15 +157,27 @@ data PhysSumTable : {0 tbl : LayoutTable} -> (0 order : SumOrder tbl) -> Type wh
 ||| Single-lookup physical type and pointer-fact resolver bound to `phys`.
 export
 resolvePhysTy : PhysSumTable order -> Ty -> Either VerifyError (LlvmTy, PtrFacts)
-resolvePhysTy (MkPhysSumTable sv) ty = case ty of
-  TSum sid => maybe (Left (ErrOpenType (TSum sid))) Right (lookupSealedSum sv sid)
-  TVec n el => do
-    (elt, _) <- resolvePhysTy (MkPhysSumTable sv) el
-    Right (LVec n elt, fromMaybe emptyPtrFacts (ptrFactsForTy (sealedSumTable sv) ty))
-  TProd els@(_ :: _) => do
-    elts <- traverse (\e => fst <$> resolvePhysTy (MkPhysSumTable sv) e) els
-    Right (LStruct False elts, fromMaybe emptyPtrFacts (ptrFactsForTy (sealedSumTable sv) ty))
-  _ => Right (scalarLlvmTy ty, fromMaybe emptyPtrFacts (ptrFactsForTy (sealedSumTable sv) ty))
+resolvePhysTy (MkPhysSumTable sv) = resolve
+  where
+    facts : Ty -> PtrFacts
+    facts = fromMaybe emptyPtrFacts . ptrFactsForTy (sealedSumTable sv)
+
+    mutual
+      resolve : Ty -> Either VerifyError (LlvmTy, PtrFacts)
+      resolve (TSum sid) = maybe (Left (ErrOpenType (TSum sid))) Right (lookupSealedSum sv sid)
+      resolve ty@(TVec n el) = do
+        (elt, _) <- resolve el
+        Right (LVec n elt, facts ty)
+      resolve ty@(TProd els@(_ :: _)) = do
+        elts <- fields els
+        Right (LStruct False elts, facts ty)
+      resolve ty = Right (scalarLlvmTy ty, facts ty)
+
+      fields : List Ty -> Either VerifyError (List LlvmTy)
+      fields [] = Right []
+      fields (t :: ts) = do
+        (lt, _) <- resolve t
+        map (lt ::) (fields ts)
 
 ||| Single-lookup physical type, pointer facts, and LLVM attributes (avoids
 ||| re-resolving the same `TSum` slot for attributes).
@@ -192,7 +204,7 @@ buildPhysSumTable tbl order = runST (\s => do
         readLT : Ty -> ST s (Either VerifyError LlvmTy)
         readLTList : List Ty -> ST s (Either VerifyError (List LlvmTy))
         readLT (TSum sid) = case slotOfSum tbl sid of
-          Just sl => Right . fst <$> readSlot sl
+          Just sl => Right . Builtin.fst <$> readSlot sl
           Nothing => pure (Left (ErrOpenType (TSum sid)))
         readLT (TVec k el) = map (map (LVec k)) (readLT el)
         readLT (TProd es@(_ :: _)) = map (map (LStruct False)) (readLTList es)
@@ -326,15 +338,10 @@ escapeLlvmString : String -> String
 escapeLlvmString = escapeBytes . utf8Bytes
 
 isBareLlvmIdent : String -> Bool
-isBareLlvmIdent s = StrIter.withString s $ \it =>
-  case StrIter.uncons s it of
-    Nothing => False
-    Just (c0, rest) => isBareIdentChar True c0 && scan s rest
+isBareLlvmIdent s = snd (StrIter.foldl step (True, True) s)
   where
-    scan : (str : String) -> StrIter.StringIterator str -> Bool
-    scan str it = case StrIter.uncons str it of
-      Nothing => True
-      Just (c, rest) => isBareIdentChar False c && scan str rest
+    step : (Bool, Bool) -> Char -> (Bool, Bool)
+    step (first, ok) c = (False, ok && isBareIdentChar first c)
 
 public export
 llvmIdent : String -> String
@@ -485,17 +492,29 @@ record FnParamSpec where
 ||| Drives body parameters, return attributes, calling convention, linkage,
 ||| cross-CGU declarations, worker call checks, and Wasm wrappers.
 export
-record FnEmitSig where
-  constructor Resolved
-  graph     : FnGraph
-  globalRef : String
-  cc        : CallConv
-  ret       : RetAbi
-  params    : List FnParamSpec
-  optTier   : FnOptTier
-  noInline  : Bool
-  fnAttrs   : String
-  linkage   : FnLinkage
+data FnEmitSig : Type where
+  Resolved : FnGraph -> String -> CallConv -> RetAbi -> List FnParamSpec ->
+             FnOptTier -> Bool -> String -> FnLinkage -> FnEmitSig
+
+namespace FnEmitSig
+  export (.graph) : FnEmitSig -> FnGraph
+  (.graph) (Resolved v _ _ _ _ _ _ _ _) = v
+  export (.globalRef) : FnEmitSig -> String
+  (.globalRef) (Resolved _ v _ _ _ _ _ _ _) = v
+  export (.cc) : FnEmitSig -> CallConv
+  (.cc) (Resolved _ _ v _ _ _ _ _ _) = v
+  export (.ret) : FnEmitSig -> RetAbi
+  (.ret) (Resolved _ _ _ v _ _ _ _ _) = v
+  export (.params) : FnEmitSig -> List FnParamSpec
+  (.params) (Resolved _ _ _ _ v _ _ _ _) = v
+  export (.optTier) : FnEmitSig -> FnOptTier
+  (.optTier) (Resolved _ _ _ _ _ v _ _ _) = v
+  export (.noInline) : FnEmitSig -> Bool
+  (.noInline) (Resolved _ _ _ _ _ _ v _ _) = v
+  export (.fnAttrs) : FnEmitSig -> String
+  (.fnAttrs) (Resolved _ _ _ _ _ _ _ v _) = v
+  export (.linkage) : FnEmitSig -> FnLinkage
+  (.linkage) (Resolved _ _ _ _ _ _ _ _ v) = v
 
 export (.retTy) : FnEmitSig -> LlvmTy
 (.retTy) sig = sig.ret.ty
@@ -670,7 +689,7 @@ renderFnBufST fb errors loc = do
           Nothing => pure []
           Just tm => do
             forEachST tm.succs (\dest => consNatMap incoming dest bid)
-            pure tm.succs) | Left bad => reject (ErrAdmitVerify (ErrMissingRegion (idAt bad))) >> pure ["\n", "}\n"]
+            pure tm.succs) | Left bad => reject (ErrUnterminatedBlock ("missing successor #" ++ show bad)) >> pure ["\n", "}\n"]
     let reached = memberVisited reachedView
         suffix = maybe "" (\lid => ", !dbg !" ++ show lid) loc
         line : String -> List String -> List String
@@ -720,7 +739,8 @@ record DebugCtx (0 s : Type) where
 export
 data PlanIndex : {0 opts : LlvmEmitOptions} -> {0 image : Image src kind opts} ->
                  (0 work : Distribution opts image) -> Type where
-  Indexed : (order : SumOrder (emissionLayouts image.result)) ->
+  IndexedPlan : {0 image : Image src kind opts} -> {0 work : Distribution opts image} ->
+            (order : SumOrder (emissionLayouts image.result)) ->
             (phys : PhysSumTable order) ->
             FnFacts (Maybe FnEmitSig) -> List (Nat, SumUnsizedState) ->
             List (Nat, ReleaseKind) -> Bool -> PlanIndex work
@@ -771,13 +791,13 @@ namespace ModCtx
   export (.opts) : ModCtx s -> LlvmEmitOptions
   (.opts) (MkModCtx _ opts _ _ _ _ _ _) = opts
   export (.fnSigs) : ModCtx s -> FnFacts (Maybe FnEmitSig)
-  (.fnSigs) (MkModCtx _ _ _ (Indexed _ _ sigs _ _ _) _ _ _ _) = sigs
+  (.fnSigs) (MkModCtx _ _ _ (IndexedPlan _ _ sigs _ _ _) _ _ _ _) = sigs
   export (.sharedPop) : ModCtx s -> Bool
-  (.sharedPop) (MkModCtx _ _ _ (Indexed _ _ _ _ _ pop) _ _ _ _) = pop
+  (.sharedPop) (MkModCtx _ _ _ (IndexedPlan _ _ _ _ _ pop) _ _ _ _) = pop
   export (.sumOrder) : (m : ModCtx s) -> SumOrder m.layouts
-  (.sumOrder) (MkModCtx _ _ _ (Indexed ord _ _ _ _ _) _ _ _ _) = ord
+  (.sumOrder) (MkModCtx _ _ _ (IndexedPlan ord _ _ _ _ _) _ _ _ _) = ord
   export (.physSums) : (m : ModCtx s) -> PhysSumTable m.sumOrder
-  (.physSums) (MkModCtx _ _ _ (Indexed _ phys _ _ _ _) _ _ _ _) = phys
+  (.physSums) (MkModCtx _ _ _ (IndexedPlan _ phys _ _ _ _) _ _ _ _) = phys
   export llvmTyChecked : ModCtx s -> Ty -> Either VerifyError LlvmTy
   llvmTyChecked m ty = fst <$> resolvePhysTy m.physSums ty
   export ptrFactsChecked : ModCtx s -> Ty -> Either VerifyError PtrFacts
@@ -905,7 +925,7 @@ sumCtor lays sid cid = do
 export
 localFnAttrs : FnGraph -> List (Bool, String)
 localFnAttrs fg =
-  let (nf, ns, mp, jumps) = foldl step (True, True, True, False) fg.nodes
+  let (nf, ns, mp, jumps) = Prelude.foldl step (True, True, True, False) fg.nodes
   in [(nf, "nofree"), (nf && ns, "nosync"), (mp && (not jumps || acyclicTransfers fg), "mustprogress")]
   where
     step : (Bool, Bool, Bool, Bool) -> UOpNode -> (Bool, Bool, Bool, Bool)
@@ -917,46 +937,44 @@ abiSlotOf tp phys ty = do
   (lty, _, attrs) <- resolvePhysSlot phys ty
   Right (MkAbiSlot lty (cAbiExt tp ty) attrs)
 
-describeParams : TargetProfile -> PhysSumTable order -> List (Ty, Ownership) -> Either VerifyError (List FnParamSpec)
+describeParams : TargetProfile -> PhysSumTable order -> List (Ty, OwnershipMode) -> Either VerifyError (List FnParamSpec)
 describeParams _ _ [] = Right []
 describeParams tp phys ((t, own) :: rest) = do
   slot <- abiSlotOf tp phys t
   (MkFnParamSpec t own slot ::) <$> describeParams tp phys rest
 
 describeAllFns : {0 tbl : LayoutTable} -> {0 order : SumOrder tbl} ->
-                 SealedSumVec tbl (LlvmTy, PtrFacts) -> PhysSumTable order ->
-                 LlvmEmitOptions -> FnFacts CallConv -> FnLinkage ->
+                 PhysSumTable order -> LlvmEmitOptions -> FnFacts CallConv -> FnLinkage ->
                  List FnGraph -> Either VerifyError (List (FnId, Maybe FnEmitSig))
-describeAllFns _ _ _ _ _ [] = Right []
-describeAllFns sv phys opts callConvs linkage (fg :: rest) = do
-  checkFnClosedTysIn sv fg
+describeAllFns _ _ _ _ [] = Right []
+describeAllFns phys@(MkPhysSumTable sv) opts callConvs linkage (fg :: rest) = do
+  () <- checkFnClosedTysIn sv fg
   retAbi <- abiSlotOf opts.target phys fg.retTy
   paramSpecs <- describeParams opts.target phys fg.params
   let fnAttrs = fmtAttrs ((True, "nounwind") :: localFnAttrs fg)
       (tier, noInl) = roleTier (factAt opts.frameRoles fg.fnId)
       sig = (fg.fnId, Just (Resolved fg (llvmGlobalRef fg.fnName) (factAt callConvs fg.fnId)
                                      retAbi paramSpecs tier noInl fnAttrs linkage))
-  (sig ::) <$> describeAllFns sv phys opts callConvs linkage rest
+  (sig ::) <$> describeAllFns phys opts callConvs linkage rest
 
 export
 buildPlanIndex : (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
                  (work : Distribution opts image) ->
                  Either VerifyError (PlanIndex work)
 buildPlanIndex opts image work = do
-  let lays = emissionLayouts image.result
-      order = sumOrderOf work
+  let order = sumOrderOf work
       graph = emissionModule image.result
       units = codeUnits (partitionPlan work)
       linkage = case units of
                   [_] => LinkInternal
                   _   => LinkHidden
       callConvs = tailConventionsOf work
-  phys@(MkPhysSumTable sv) <- buildPhysSumTable lays order
-  sigList <- describeAllFns sv phys opts callConvs linkage graph.fns
+  phys <- buildPhysSumTable (emissionLayouts image.result) order
+  sigList <- describeAllFns phys opts callConvs linkage graph.fns
   let sigs = factsFrom Nothing graph.nextFn sigList
       us = unsizedEntries (emissionUnsizedCtors image.result)
       groups = concatMap (.releases) units
-  Right (Indexed order phys sigs us
+  Right (IndexedPlan order phys sigs us
                  [(si.sumId, g.releaseKind) | g <- groups, si <- g.members]
                  (any needsSharedPop groups))
 
@@ -973,7 +991,7 @@ export
 ctxFromPlanIndex : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
                    (0 work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
                    (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> ST s (ModCtx s)
-ctxFromPlanIndex kind opts image work ix@(Indexed _ _ _ us st _) shard assigned = do
+ctxFromPlanIndex kind opts image work ix@(IndexedPlan _ _ _ us st _) shard assigned = do
   let lays = emissionLayouts image.result
   unsized <- newSumTable lays
   forEachST us (\(sid, state) => case state of

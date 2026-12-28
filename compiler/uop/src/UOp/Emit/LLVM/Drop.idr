@@ -6,6 +6,8 @@ module UOp.Emit.LLVM.Drop
 
 import Concurrent.Parallel
 import Control.WellFounded
+import Array
+import UOp.Emit.LLVM.PieceLayout
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -96,13 +98,14 @@ freeTag : CellFreeMode -> String
 freeTag FreeUnsized    = "tok"
 freeTag (FreeSized sz) = show sz
 
-Eq CellFreeMode where a == b = compare a b == EQ
+compareFree : CellFreeMode -> CellFreeMode -> Ordering
+compareFree FreeUnsized   FreeUnsized   = EQ
+compareFree FreeUnsized   (FreeSized _) = LT
+compareFree (FreeSized _) FreeUnsized   = GT
+compareFree (FreeSized a) (FreeSized b) = compare a b
 
-Ord CellFreeMode where
-  compare FreeUnsized   FreeUnsized   = EQ
-  compare FreeUnsized   (FreeSized _) = LT
-  compare (FreeSized _) FreeUnsized   = GT
-  compare (FreeSized a) (FreeSized b) = compare a b
+Eq CellFreeMode where a == b = compareFree a b == EQ
+Ord CellFreeMode where compare = compareFree
 
 cellFreeMode : Maybe (UnsizedCells s) -> CtorLayout -> ST s CellFreeMode
 cellFreeMode Nothing cl = pure (FreeSized (ctorTotalBytes cl))
@@ -137,17 +140,18 @@ data DropTargetKey
   | KeyLeafRef Nat
   | KeyExact Ty
 
-Eq DropTargetKey where a == b = compare a b == EQ
-
-Ord DropTargetKey where
-  compare (KeyLeafSum n1 a1 l1 f1) (KeyLeafSum n2 a2 l2 f2) = compare (n1, a1, l1, f1) (n2, a2, l2, f2)
-  compare (KeyLeafMaybeCell a1) (KeyLeafMaybeCell a2)       = compare a1 a2
-  compare (KeyLeafRef b1) (KeyLeafRef b2)                   = compare b1 b2
-  compare (KeyExact t1) (KeyExact t2)                       = cmpTy t1 t2
-  compare a b                                               = compare (tag a) (tag b)
+compareTarget : DropTargetKey -> DropTargetKey -> Ordering
+compareTarget (KeyLeafSum n1 a1 l1 f1) (KeyLeafSum n2 a2 l2 f2) = compare (n1, a1, l1, f1) (n2, a2, l2, f2)
+compareTarget (KeyLeafMaybeCell a1) (KeyLeafMaybeCell a2)       = compare a1 a2
+compareTarget (KeyLeafRef b1) (KeyLeafRef b2)                   = compare b1 b2
+compareTarget (KeyExact t1) (KeyExact t2)                       = cmpTy t1 t2
+compareTarget a b                                               = compare (tag a) (tag b)
     where
       tag : DropTargetKey -> Nat
       tag (KeyLeafSum _ _ _ _) = 0; tag (KeyLeafMaybeCell _) = 1; tag (KeyLeafRef _) = 2; tag (KeyExact _) = 3
+
+Eq DropTargetKey where a == b = compareTarget a b == EQ
+Ord DropTargetKey where compare = compareTarget
 
 SlotReleaseKey : Type
 SlotReleaseKey = (Nat, Nat, DropTargetKey)
@@ -293,11 +297,9 @@ dropHeapSum sink ctx val mode si = dropIfNonZero ctx mode val $ case mode of
   _ => emitOnSumHeap ctx val si "niche" $ emitOnLast ctx val "drop.sum" $
       ifST si.releasesFields (sink si.sumId val) (leafFreeMode ctx.mod si >>= emitCellFree ctx val)
 
-arrElemTy : Ty -> Maybe Ty
-arrElemTy (TIOArray el)  = Just el
-arrElemTy (TArray _ el)  = Just el
-arrElemTy (TLArray _ el) = Just el
-arrElemTy _              = Nothing
+inGroup : Nat -> ReleaseKind -> Bool
+inGroup target (RelStepped group) = target == group
+inGroup _ _ = False
 
 -- O(1) `rankOfSum` + erased `SizeAccessible` rank descent (no bound counter, no list scan).
 dropTyAt : (bound : Nat) -> (0 acc : SizeAccessible bound) -> Sink s -> EmitCtx s -> LlvmVal -> DropMode -> Ty -> ST s ()
@@ -334,9 +336,13 @@ dropTyAt _ _ _ ctx val mode TBig = dropIfNonZero ctx mode val $
 dropTyAt _ _ _ ctx val mode TStr      = dropManagedCell ctx mode val (freeCell ctx val FreeStr)
 dropTyAt _ _ _ _   _   DropSlot TReuseTok = pure ()
 dropTyAt _ _ _ ctx val mode TReuseTok = dropManagedCell ctx mode val (freeCell ctx val FreeToken)
-dropTyAt bound acc sink ctx val mode ty = case arrElemTy ty of
-  Just el => dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
-  Nothing => whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropManagedCell ctx mode val (freeCell ctx val FreeToken))
+dropTyAt bound acc sink ctx val mode ty@(TIOArray el) =
+  dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
+dropTyAt bound acc sink ctx val mode ty@(TArray _ el) =
+  dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
+dropTyAt bound acc sink ctx val mode ty@(TLArray _ el) =
+  dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
+dropTyAt _ _ _ ctx val mode ty = whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropManagedCell ctx mode val (freeCell ctx val FreeToken))
 
 dropValue : Sink s -> EmitCtx s -> LlvmVal -> Ty -> DropKind -> ST s ()
 dropValue _ ctx val ty DropToken      = whenST (isTrackedLayoutTy ty ctx.mod.layouts || ty == TReuseTok) (freeCell ctx val FreeToken)
@@ -475,7 +481,7 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
   let enqueue : Cursor -> Nat -> LlvmVal -> ST s ()
       enqueue (MkCursor ncS nsS npS) sid cell = do
         Just kind <- releaseKindAt mod sid | Nothing => recordError mod (ErrOpenType (TSum sid))
-        ifST (kind == RelStepped myGrp)
+        ifST (inGroup myGrp kind)
           (do prev <- loadAt ctx lPtr ncS 0 0
               has <- emitICmp ctx "ne" prev nullPtr
               emitIfTrue ctx has "scc.sp" $ do
@@ -582,12 +588,12 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
           (emitCellFree ctx curCell fm >> finishCursor cursor)
   emitReleaseSwitch ctx curCell si "c" "free.pop." defBB
     (\bb => addPhiIncoming popPushedPhi initPushed bb >> emitBr ctx popOrRetBB)
-    (\multiArm freePopPool arm => do
+    (\multiArm, freePopPool, arm => do
       children <- newSTRef (the (List (Ty, LlvmVal)) [])
       forEachManagedField ctx curCell arm.rep (\slot, fv => do
         crossing <- case releaseTargetSlotsOf mod.sumOrder slot.ty of
           Left err => recordError mod err >> pure False
-          Right slots => anyListST (\fi => (== Just (RelStepped myGrp)) <$> releaseKindAt mod (index1 mod.layouts.bySlot fi).sumId) slots
+          Right slots => anyListST (\fi => (maybe False (inGroup myGrp)) <$> releaseKindAt mod (index1 mod.layouts.bySlot fi).sumId) slots
         ifST crossing (modifySTRef children ((slot.ty, fv) ::)) (emitDropOfTy ctx fv slot.ty DropFull))
       rev <- readSTRef children
       case rev of
@@ -656,7 +662,7 @@ emitSumSpineRelease mod si ctx argCell = do
               pure (bb, dP, nP, dV, nV)
             curBB <- getInsertBlock ctx
             addPhiIncoming dP dying curBB; addPhiIncoming nP nextCell curBB; emitBr ctx bb
-      emitReleaseSwitch ctx curCell si "c" "free.ret." defBB (\_ => emitBr ctx retBB) (\multiArm freeRetPool arm => do
+      emitReleaseSwitch ctx curCell si "c" "free.ret." defBB (\_ => emitBr ctx retBB) (\multiArm, freeRetPool, arm => do
         selfRef <- newSTRef (the (Maybe LlvmVal) Nothing)
         forEachManagedField ctx curCell arm.rep (\slot, fv =>
           ifST (slot.ty == TSum si.sumId) (writeSTRef selfRef (Just fv)) (emitDropOfTy ctx fv slot.ty DropFull))
@@ -679,7 +685,7 @@ emitSumSpineRelease mod si ctx argCell = do
 emitSumRelease : SumLayoutInfo -> EmitCtx s -> LlvmVal -> ST s ()
 emitSumRelease si ctx cell = do
   defBB <- mkBB ctx "def"
-  emitReleaseSwitch ctx cell si "rel.c" "free.sz." defBB (\_ => emitRetVoid ctx) (\multiArm freeSzPool arm => do
+  emitReleaseSwitch ctx cell si "rel.c" "free.sz." defBB (\_ => emitRetVoid ctx) (\multiArm, freeSzPool, arm => do
     forEachManagedField ctx cell arm.rep (\slot, fv => emitDropOfTy ctx fv slot.ty DropFull)
     ifST multiArm
       (getFreeBlock ctx freeSzPool defBB "free.sz." arm.freeMode >>= emitBr ctx)
@@ -759,7 +765,7 @@ cafClearPlan mod roots = do
   idxTable <- newSumTable lays
   ifST (cap == 0 || isNil roots) (pure ([], idxTable)) $ do
     revAdj <- newSTIdTable {s} cap (the (List Nat) [])
-    forRangeST 0 cap (\slot => whenJustST (checkIndex cap slot) (\fi =>
+    forRangeST 0 cap (\slot => whenJustST (checkIndex mod.layouts.sumCount slot) (\fi =>
       forEachST (index1 order.helperAdj fi) (\target => modifyIdTable revAdj (finToNat target) (slot ::))))
     inComp <- newSTBitSet cap
     backSeeds <- newSTVec 16
@@ -774,7 +780,7 @@ cafClearPlan mod roots = do
               case mutTargetSlotsOf order sl.ty of
                 Left err => recordError mod err >> pure False
                 Right ts => anyListST (\t => testBitST inComp (finToNat t)) ts) (ctorFields cl))
-            (index1 lays.bySlot m).ctors) comp
+            (index1 mod.layouts.bySlot m).ctors) comp
           whenST hasMut (forEachST comp (\m => ignore (pushSTVec backSeeds (finToNat m))))
           forEachST comp (\m => clearBitST inComp (finToNat m)))
     bSeeds <- toListSTVec backSeeds
@@ -786,13 +792,13 @@ cafClearPlan mod roots = do
       Right ts => forEachST ts (\t => ignore (pushSTVec fwdSeeds (finToNat t))))
     fSeeds <- toListSTVec fwdSeeds
     Right fwdView <- visitOnceCheckedST cap fSeeds (\u =>
-      pure (maybe [] (map finToNat . index1 order.helperAdj) (checkIndex cap u)))
+      pure (maybe [] (map finToNat . index1 order.helperAdj) (checkIndex mod.layouts.sumCount u)))
       | Left bad => recordError mod (ErrOpenType (TSum bad)) >> pure ([], idxTable)
     out <- newSTVec cap
     forRangeST 0 cap (\slot => do
       a <- memberVisited backView slot; b <- memberVisited fwdView slot
-      whenST (a && b) $ whenJustST (checkIndex cap slot) (\fi => do
-        let si = index1 lays.bySlot fi
+      whenST (a && b) $ whenJustST (checkIndex mod.layouts.sumCount slot) (\fi => do
+        let si = index1 mod.layouts.bySlot fi
         idx <- lenSTVec out
         ignore (putSumEntryChecked idxTable si.sumId idx)
         ignore (pushSTVec out (idx, si))))
@@ -853,7 +859,7 @@ visitCafAt bound (Access rec) td ctx own val (TSum sid) =
           whenST active $ case decLTE (S rk) bound of
             ENo _   => recordError ctx.mod (ErrOpenType ty)
             EYes lt =>
-              let step = visitCafAt rk (rec rk lt) td ctx own
+              let step = flip (visitCafAt rk (rec rk lt) td ctx own)
                   want = \t => case own of CafOwned => pure (isTrackedLayoutTy t ctx.mod.layouts); CafBorrowed => reachesClear ctx.mod td.idxTable t
               in emitInlineSum ctx "caf" si val want step step (dropCafUnused ctx own val ty)
 visitCafAt bound acc td ctx own val (TProd els) = go 0 els
@@ -866,16 +872,18 @@ visitCafAt bound acc td ctx own val (TProd els) = go 0 els
       go (S i) ts
 visitCafAt bound acc td ctx own val (TIORef el) =
   withCafContainer td ctx own "caf.iref" val (TIORef el) el (emitDetachRefSlot ctx val el (\old => visitCafAt bound acc td ctx CafOwned old el))
-visitCafAt bound acc td ctx own val ty = case arrElemTy ty of
-  Just el =>
-    let (lbl, act, childOwn) = case (ty, own) of
-          (TIOArray _, _)         => ("caf.ioa", ArrClearDetach, CafOwned)
-          (TLArray _ _, CafOwned) => ("caf.larr", ArrDupDetach, CafOwned)
-          (TLArray _ _, _)        => ("caf.larr", ArrWalk, CafBorrowed)
-          (_, CafOwned)           => ("caf.arr", ArrDupDetach, CafOwned)
-          _                       => ("caf.arr", ArrWalk, CafBorrowed)
-    in withCafContainer td ctx own lbl val ty el (emitCafArrayLoop ctx act val ty el (\e => visitCafAt bound acc td ctx childOwn e el))
-  Nothing => whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropCafUnused ctx own val ty)
+visitCafAt bound acc td ctx own val ty@(TIOArray el) =
+  withCafContainer td ctx own "caf.ioa" val ty el
+    (emitCafArrayLoop ctx ArrClearDetach val ty el (\e => visitCafAt bound acc td ctx CafOwned e el))
+visitCafAt bound acc td ctx own val ty@(TArray _ el) =
+  let act = case own of CafOwned => ArrDupDetach; CafBorrowed => ArrWalk
+  in withCafContainer td ctx own "caf.arr" val ty el
+    (emitCafArrayLoop ctx act val ty el (\e => visitCafAt bound acc td ctx own e el))
+visitCafAt bound acc td ctx own val ty@(TLArray _ el) =
+  let act = case own of CafOwned => ArrDupDetach; CafBorrowed => ArrWalk
+  in withCafContainer td ctx own "caf.larr" val ty el
+    (emitCafArrayLoop ctx act val ty el (\e => visitCafAt bound acc td ctx own e el))
+visitCafAt _ _ _ ctx own val ty = whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropCafUnused ctx own val ty)
 
 walkCafSumCell : CafTeardown s -> EmitCtx s -> SumLayoutInfo -> LlvmVal -> STBlock s -> ST s ()
 walkCafSumCell td ctx si cell loopBB = do

@@ -310,15 +310,10 @@ mutual
         invoke kind fn = case factAt ctx.mod.fnSigs fn of
           Nothing => recordError ctx.mod (ErrTypeMismatch uid (TCRUnknownCallee fn))
           Just sig => case kind of
-            DirectCall => emitWorker ctx RetainFrame sig srcs >>= bindVal fc uid
+            DirectCall => emitWorker ctx sig srcs >>= bindVal fc uid
             TailCall => case retMode of
-              RMFnReturn => emitTail sig srcs
-              RMInlineExit _ => emitWorker ctx RetainFrame sig srcs >>= emitExitVal ctx retMode
-        emitTail : FnEmitSig -> List LlvmVal -> ST s ()
-        emitTail sig args with (tailTransfer ctx.mod.opts.target.hw ctx.mod.sumOrder RMFnReturn
-                                             fc.fnSig.cc sig.cc fc.fg.retTy sig.graph.retTy) proof ok
-          _ | ReplaceFrame = emitMustTailReturn ctx fc.fnSig sig ok args
-          _ | RetainFrame  = emitWorker ctx RetainFrame sig args >>= emitExitVal ctx RMFnReturn
+              RMFnReturn => emitTailReturn fc sig srcs
+              RMInlineExit _ => emitWorker ctx sig srcs >>= emitExitVal ctx retMode
         withFirstSrc : (LlvmVal -> Ty -> ST s ()) -> ST s ()
         withFirstSrc k = do
           Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()

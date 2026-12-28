@@ -23,6 +23,7 @@ import UOp.Types
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
+import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Types
@@ -299,25 +300,25 @@ emitRuntime ctx (Registered d) values = do
     | Nothing => do recordHelperError ctx.mod d.name; pure unitVal
   invoke ctx RetainFrame d.cc d.ret (llvmGlobalRef d.name) args
 
-export
-emitWorker : EmitCtx s -> Transfer -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
-emitWorker ctx transfer fn values = do
-  let actualTransfer = case (transfer, fn.cc) of
-                         (ReplaceFrame, CCTail) => ReplaceFrame
-                         _                      => RetainFrame
+callWorker : EmitCtx s -> Transfer -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
+callWorker ctx transfer fn values = do
   Just args <- pure (checkCallArgs (map (.abi) fn.params) values)
     | Nothing => do recordHelperError ctx.mod fn.graph.fnName; pure unitVal
-  invoke ctx actualTransfer fn.cc fn.ret fn.globalRef args
+  invoke ctx transfer fn.cc fn.ret fn.globalRef args
 
--- Indivisible `musttail call` + `ret` enforcing `tailTransfer = ReplaceFrame`
--- and checking every actual operand against the callee's declared `FnEmitSig`.
 export
-emitMustTailReturn : (ctx : EmitCtx s) -> (caller, callee : FnEmitSig) ->
-                     (0 ok : tailTransfer ctx.mod.opts.target.hw ctx.mod.sumOrder RMFnReturn
-                                          caller.cc callee.cc caller.graph.retTy callee.graph.retTy = ReplaceFrame) ->
-                     List LlvmVal -> ST s ()
-emitMustTailReturn ctx _ callee _ values = do
-  res <- emitWorker ctx ReplaceFrame callee values
+emitWorker : EmitCtx s -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
+emitWorker ctx = callWorker ctx RetainFrame
+
+-- Only the stack model's decision on this caller and callee can replace
+-- a frame. The call and return are emitted together.
+export
+emitTailReturn : FnCtx s -> FnEmitSig -> List LlvmVal -> ST s ()
+emitTailReturn fc callee values = do
+  let ctx = fc.emit
+      transfer = tailTransfer ctx.mod.opts.target.hw ctx.mod.sumOrder (returnSite True)
+                              fc.fnSig.cc callee.cc fc.fg.retTy callee.graph.retTy
+  res <- callWorker ctx transfer callee values
   case callee.ret.ty of
     LVoid => emitRetVoid ctx
     _     => emitRet ctx res
@@ -332,15 +333,16 @@ releaseABI _              = (CCC, [MkAbiSlot lPtr ExtNone (cellArgAttrs 8)])
 
 export
 emitReleaseCall : EmitCtx s -> ReleaseTarget -> LlvmVal -> ST s ()
-emitReleaseCall ctx target val =
-  let (ref, cc, params, values) = case target of
-        ChildRelease sid => (sumReleaseChildName sid, CCC, [MkAbiSlot lPtr ExtNone (cellArgAttrs 8)], [val])
-        FullRelease sid kind =>
-          let (c, ps) = releaseABI kind
-          in (sumReleaseName sid, c, ps, if isSteppedKind kind then [val, ci64 0] else [val])
-  in case checkCallArgs params values of
-       Nothing   => recordHelperError ctx.mod ref
-       Just args => ignore (invoke ctx RetainFrame cc (plainAbi lVoid) (llvmGlobalRef ref) args)
+emitReleaseCall ctx target val = case target of
+  ChildRelease sid => release (sumReleaseChildName sid) CCC [MkAbiSlot lPtr ExtNone (cellArgAttrs 8)] [val]
+  FullRelease sid kind =>
+    let (cc, ps) = releaseABI kind
+    in release (sumReleaseName sid) cc ps (if isSteppedKind kind then [val, ci64 0] else [val])
+  where
+    release : String -> CallConv -> List ParamAbi -> List LlvmVal -> ST s ()
+    release ref cc params values = case checkCallArgs params values of
+      Nothing   => recordHelperError ctx.mod ref
+      Just args => ignore (invoke ctx RetainFrame cc (plainAbi lVoid) (llvmGlobalRef ref) args)
 
 public export
 data ResumeTarget = ResumeRelease Nat | ResumePop
@@ -416,9 +418,13 @@ emitMemSetZero ctx dst len al = do
 
 -- 3. Helper Function Emitter & Structured Control-Flow Combinators
 
-public export
-emitHelperFn : ModCtx s -> String -> LlvmTy -> String -> List ParamAbi -> CallConv -> FnOptTier -> Bool ->
-               (EmitCtx s -> List LlvmVal -> ST s ()) -> ST s String
+export
+helperRef : RuntimeFn mod -> String
+helperRef (Registered decl) = llvmGlobalRef decl.name
+
+export
+emitHelperFn : (mod : ModCtx s) -> String -> LlvmTy -> String -> List ParamAbi -> CallConv -> FnOptTier -> Bool ->
+               (EmitCtx s -> List LlvmVal -> ST s ()) -> ST s (RuntimeFn mod)
 emitHelperFn mod name retTy retAttrs params cc tier noInline body = do
   define <- defineFn mod tier noInline []
   (dbgHdr, dbgLoc) <- attachFnDebug mod name name Nothing
@@ -426,7 +432,7 @@ emitHelperFn mod name retTy retAttrs params cc tier noInline body = do
       retAbi = MkAbiSlot retTy ExtNone retAttrs
       mkHdr  = \link => define (formatFnHeader mod.opts.target.hw link cc retAbi (llvmGlobalRef name) ps) dbgHdr
   withHelperFnBuf mod mkHdr dbgLoc (\subCtx => body subCtx argVals)
-  pure name
+  pure (Registered (MkExternDecl name retAbi params "" True cc))
   where
     mkP : Nat -> List ParamAbi -> (List (ParamAbi, String), List LlvmVal)
     mkP _ [] = ([], [])
@@ -482,7 +488,7 @@ emitProvider ctx _ _ _ leaf _ args = do
         Left err => recordError ctx.mod err >> pure Nothing
   rt <- if result == TUnit then pure (Just lVoid) else checkTy result
   Just rTy <- pure rt | Nothing => pure unitVal
-  let buildParams : List (Ty, RustExt) -> ST s (Maybe (List ParamAbi))
+  let buildParams : List (Ty, RustExtension) -> ST s (Maybe (List ParamAbi))
       buildParams [] = pure (Just [])
       buildParams ((t, e) :: rest) = do
         Just lt <- checkTy t | Nothing => pure Nothing
@@ -593,14 +599,14 @@ staticHeaderConst info = "{ i32, i32 } { i32 0, i32 " ++ show info ++ " }"
 
 internByteGlobal : ModCtx s -> STRef s (StrMap String) -> String ->
                    (String -> List Bits8 -> Nat -> String) -> String -> ST s LlvmVal
-internByteGlobal mod poolRef prefix fmt s = do
+internByteGlobal mod poolRef stem fmt s = do
   pool <- readSTRef poolRef
   case smLookup s pool of
     Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
     Nothing => do
       uid <- freshUnique mod
       let bs = utf8Bytes s
-          gv = prefix ++ show uid
+          gv = stem ++ show uid
       addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant " ++ fmt gv bs (length bs))
       writeSTRef poolRef (smInsert s gv pool)
       pure (mkConst lPtr (llvmGlobalRef gv))

@@ -6,6 +6,7 @@ module UOp.Emit.LLVM.RcFast
 
 import Concurrent.Parallel
 import Control.WellFounded
+import Data.Nat
 import Data.List
 import Linear.ST
 import UOp.Arena

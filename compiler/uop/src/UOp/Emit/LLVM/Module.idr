@@ -5,6 +5,8 @@
 ||| runtime entry trampoline, and consuming ordered emission.
 module UOp.Emit.LLVM.Module
 
+import Front
+import UOp.Emit.LLVM.PieceLayout
 import Data.Buffer
 import Data.DPair
 import Data.List.Elem
@@ -39,7 +41,7 @@ import UOp.Wire
 emitRuntimeEntry : ModCtx s -> FnEmitSig -> ST s String
 emitRuntimeEntry mod entry = do
   bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC OptHot False (\ctx, _ => do
-    cr <- emitWorker ctx RetainFrame entry []
+    cr <- emitWorker ctx entry []
     whenST (isTrackedLayoutTy entry.graph.retTy mod.layouts) (emitDropOfTy ctx cr entry.graph.retTy DropFull)
     emitRetVoid ctx)
   (rtTy, rtExtra) <- ifST mod.opts.checkedRuntime
@@ -48,10 +50,10 @@ emitRuntimeEntry mod entry = do
           (_, roots) <- readSTRef mod.cafGlobals
           emitReleaseCafRoots ctx roots
           emitRetVoid ctx)
-        pure (", ptr", ", ptr " ++ llvmGlobalRef relSym))
+        pure (", ptr", ", ptr " ++ helperRef relSym))
     (pure ("", ""))
   addGlobal mod ("@__idris_program = private constant { ptr, i64" ++ rtTy
-                 ++ " } { ptr " ++ llvmGlobalRef bodySym ++ ", i64 0" ++ rtExtra ++ " }, align 8")
+                 ++ " } { ptr " ++ helperRef bodySym ++ ", i64 0" ++ rtExtra ++ " }, align 8")
   -- External `main(i32 %argc, ptr %argv)` calling `idris_rt_start[_checked]`
   define <- defineFn mod OptHot False []
   (dbgHdr, dbgLoc) <- attachFnDebug mod "main" "main" Nothing

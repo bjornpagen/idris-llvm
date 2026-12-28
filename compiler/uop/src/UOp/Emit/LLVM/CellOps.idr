@@ -349,7 +349,7 @@ emitBufferAccess fc nd srcs = do
     ReadCell => case access.address of
       ExtentOf _ => loadWithRange ctx lI64 ptr 0 al True 64 0 9223372036854775808
       _ => loadDecorated ctx t ptr 0 al False False
-    WriteCell val => do
+    WriteCell val =>
       ifST (isTrackedLayoutTy t ctx.mod.layouts)
         (withLlvmTyVal ctx t $ \lt => do
            emitDup ctx val t
@@ -358,8 +358,7 @@ emitBufferAccess fc nd srcs = do
            emitDropIfNonNull ctx old t
            pure unitVal)
         (storeAt ctx val ptr 0 al >> pure unitVal)
-      pure unitVal
     ExchangeCell _ _ val => do
-      old <- loadDecorated ctx lt t ptr 0 al False False
+      old <- loadDecorated ctx t ptr 0 al False False
       storeAt ctx val ptr 0 al
       pure old
