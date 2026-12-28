@@ -385,11 +385,15 @@ pipeline m = do
   trmc <- assertEq "destination loop fills every selected element" ([1,3,5,7],0) (items,done.liveAllocCount)
   (rng, hr) <- evalFn physical "build_range" [mkVBits W64 Signed 5, (_ ** VPlain 1 0 [])] emptyHeap
   (ys, hy) <- evalFn physical "keep_odd" [rng] hr
-  (totalVal, ht) <- evalFn physical "sum_list" [ys] hy
+  -- sum_list consumes its argument. Keep a separate caller credit and
+  -- read it after the transfer, before retiring both lists.
+  shared <- assertOk "retain selected list for the caller" (dupVal ys hy)
+  (totalVal, ht) <- evalFn physical "sum_list" [ys] shared
+  selected <- readListVal ht ys
   h1 <- assertOk "drop range" (dropVal VDFull rng ht)
   h2 <- assertOk "drop selected list" (dropVal VDFull ys h1)
-  summary <- assertEq "range, filter and sum release all allocations" (mkVBits W64 Signed 9,0)
-             (totalVal, h2.liveAllocCount)
+  summary <- assertEq "range, filter and sum release all allocations" (mkVBits W64 Signed 9,[1,3,5],0)
+             (totalVal, selected, h2.liveAllocCount)
   Right [names,wire,lowered,frames,loops,static,accum,arrayResult,fibValue,output,trmc,summary]
 
 -- Promotion checks again only the bodies it edits, and that answers for the whole module.

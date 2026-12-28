@@ -271,13 +271,18 @@ target graphs a = do
   _ <- workerPair g.graph
   pure (a.site, a.original, worker, a.dispatch)
 
-destinations : {0 table : LayoutTable} -> Targets -> Activation table -> Route -> Claims -> Check Claims
-destinations targets a r all = case (a.continuation, a.destinations) of
-  (Sentinel _, []) => case SM.lookup a.original targets of
-    Nothing => Right all
-    Just ends => Right $ update (fst ends) (\c => {passed.exits := Just ends} c)
-                       $ update a.caller (\c => {passed.wrapper := Just a.site, passed.exits := Just ends} c) all
-  (_, []) => Right all
+-- Worker and resume functions return unit to the machine. Their destinations
+-- carry the result of the original function, even across a call of another type.
+destinations : {0 table : LayoutTable} -> Ty -> Targets -> Activation table -> Route -> Claims -> Check Claims
+destinations result targets a r all = case (a.continuation, a.destinations) of
+  (Sentinel worker, []) => do
+    let exits = SM.lookup a.original targets
+        framed = update worker (\c => {passed.expectedRet := Just result, passed.exits := exits} c) all
+    Just ends <- pure exits | Nothing => Right framed
+    [value] <- pure a.loads | _ => bad
+    Right $ update a.caller (\c => {passed.wrapper := Just (a.site, value), passed.exits := Just ends} c) framed
+  (Continue fn, []) => Right $ update fn (\c => {passed.expectedRet := Just result} c) all
+  (Inlined, []) => Right all
   (Continue fn, [(owner, cursor)]) => do
     Just ends <- pure (SM.lookup a.original targets) | Nothing => bad
     let move : List UOpId -> Maybe (UOpId, UOpId)
@@ -289,7 +294,7 @@ destinations targets a r all = case (a.continuation, a.destinations) of
     s1 <- updateM a.caller (\c => map (\m => {passed.saved := m} c)
             (insertUnique (\k => ErrUnverifiedCredit k CFBrokenFrameDestination) a.site pair c.passed.saved)) all
     Right $ update a.dispatch (\c => {passed.restored $= (h ::)} c)
-          $ update fn (\c => {passed.resume := Just incoming, passed.exits := Just ends} c) s1
+          $ update fn (\c => {passed.resume := Just incoming, passed.exits := Just ends, passed.expectedRet := Just result} c) s1
   _ => bad
   where
     bad : Check Claims
@@ -341,15 +346,17 @@ inherit layouts original a r c = case original of
       known <- mkKnownTag layouts sid cid
       pure (u, known)
 
-recordSite : {0 sigs : Callees} -> (layouts : LayoutTable) -> Sources layouts sigs -> Targets -> SM.SortedMap FnId View ->
+recordSite : {0 sigs : Callees} -> (layouts : LayoutTable) -> Callees -> Sources layouts sigs -> Targets -> SM.SortedMap FnId View ->
              Claims -> Activation layouts -> Check Claims
-recordSite layouts sources targets graphs all a = do
+recordSite layouts linked sources targets graphs all a = do
   let named = maybe id (\g => ErrOwnershipInFunction g.graph.fnName) (SM.lookup a.caller graphs)
   Just r <- pure (route graphs a)
     | Nothing => Left (named (ErrUnverifiedCredit a.site CFInvalidFrameRoute))
+  Just source <- pure (lookupCallee a.original linked)
+    | Nothing => Left (named (ErrUnverifiedCredit a.site CFMissingSuspensionSource))
   let origin = SM.lookup a.original sources
   counts <- amounts origin a
-  start <- mapFst named (destinations targets a r (update a.dispatch (seen r.leave) (update a.caller (seen r.enter) all)))
+  start <- mapFst named (destinations source.retTy targets a r (update a.dispatch (seen r.leave) (update a.caller (seen r.enter) all)))
   case a.continuation of
     Sentinel _ => do
       s1 <- updateM a.dispatch (send r.exitId a.actuals counts) start
@@ -378,7 +385,7 @@ auditFrames layouts counted m linked loans = do
       sources = foldl (collectSource suspended need) SM.empty (countedRows counted)
   targets <- foldlM (\m, (site, orig, pair) => insertUnique (\_ => ErrUnverifiedCredit site CFBrokenFrameDestination) orig pair m)
                SM.empty (mapMaybe (target graphs) rows)
-  claims <- foldlM (recordSite layouts sources targets graphs) SM.empty rows
+  claims <- foldlM (recordSite layouts (linkedSignatures linked) sources targets graphs) SM.empty rows
   firstResult (\f => mapFst (ErrOwnershipInFunction f.graph.fnName) (audit claims (linkedSignatures linked) f))
               (fragments loans)
   where

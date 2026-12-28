@@ -65,7 +65,9 @@ record Handoff where
   constructor Handover
   resume      : Maybe (UOpId, UOpId)
   saved       : SM.SortedMap UOpId (UOpId, UOpId)
-  wrapper     : Maybe UOpId
+  -- The worker receives the destination at the call, but its result comes
+  -- back through the sentinel slot. The call itself returns unit.
+  wrapper     : Maybe (UOpId, UOpId)
   restored    : List UOpId
   exits       : Maybe (FnId, FnId)
   expectedRet : Maybe Ty
@@ -148,7 +150,7 @@ step b active state u = do
     (Clear, InstCall callee, r :: h :: rest) =>
       if safe then Right Clear else do
         (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
-        if row.wrapper == Just u && map fst row.exits == Just callee &&
+        if map fst row.wrapper == Just u && map fst row.exits == Just callee &&
            root == r && cursor == h && ordinary b.scope rest then Right Clear else invalid
     _ => case state of
       Clear => if safe then Right Clear else invalid
@@ -185,7 +187,7 @@ finish b active state t =
         (Just row, Filled, [r]) => r == root && map snd row.exits == Just callee
         _ => direct root h callee xs
     (True, Worker _ _, InstReturn, Clear, [v]) =>
-      (b.handoff >>= (.wrapper)) == Just v && clean [v]
+      map snd (b.handoff >>= (.wrapper)) == Just v && clean [v]
     (True, Entry, InstTailCall callee, Open cell field _, r :: next :: rest) =>
       workerTarget b callee == Just cell.ty && r == cell.nodeId && next == field
     (_, _, InstSwitch _ _, Clear, _) => clean t.src
