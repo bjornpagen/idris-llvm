@@ -34,6 +34,7 @@ import public UOp.Emit.Stack
 import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.TimeTrace
 import UOp.Pass.Pipeline
+import UOp.Pass.StrWriter
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Rust
@@ -743,6 +744,26 @@ traceCgus : TimeTracer -> List CguShard -> List (String, String)
 traceCgus TracerOff _ = []
 traceCgus (TracerOn {}) units = [("cgus", show (length units))]
 
+-- Count generated allocation sites, never executions. Charge the graph
+-- scan to tracing itself so stage timings exclude observation overhead.
+traceSites : TimeTracer -> UIRModule -> PipelineStats -> IO ()
+traceSites TracerOff _ _ = pure ()
+traceSites (TracerOn tr) m stats = do
+  t0 <- nowMicros
+  let (shared, fresh, writers) = foldl (\acc, f => foldl countSite acc f.nodes) (0,0,0) m.fns
+      details = [("staticCafSites", show shared), ("ioRefSites", show fresh),
+                 ("builderSites", show writers), ("tailWriters", show stats.strWriterStats.tailAccLowered),
+                 ("recursiveWriters", show stats.strWriterStats.selfRecLowered)]
+  t1 <- nowMicros
+  recordSpanUs tr "trace.output_graph" "trace" t0 t1 details
+  where
+    countSite : (Nat,Nat,Nat) -> UOpNode -> (Nat,Nat,Nat)
+    countSite counts@(a,b,c) n = case n.instr of
+      InstAlloc AllocCaf => (S a,b,c)
+      InstAlloc AllocIORef => (a,S b,c)
+      InstAlloc AllocBuilder => (a,b,S c)
+      _ => counts
+
 buildCguJob : Stage work EmitExe -> CguShard -> ParallelJob
 buildCguJob opts sh =
   let env = opts.env
@@ -1011,9 +1032,14 @@ taggedEntitlements =
 covering
 withScratch : Maybe FileName -> (String -> Build ()) -> Build ()
 withScratch output build = do
+  -- Darwin strips the object prefix after making debug paths absolute.
+  Just cwd <- currentDir | Nothing => throwE (NoPlace StartDirectory)
   let args = case output of
         Nothing => []
-        Just file => [maybe "." (.text) (parentDir file.text) ++ "/.idris-llvm.XXXXXXXX"]
+        Just file =>
+          let parent = maybe cwd (.text) (parentDir file.text)
+              base = if isPrefixOf "/" parent then parent else cwd ++ "/" ++ parent
+          in [base ++ "/.idris-llvm.XXXXXXXX"]
   dir <- trim <$> runStep "compiler working directory" (["mktemp", "-d", "--"] ++ args)
   result <- tryError (build dir)
   traverse_ removeFlatDir
@@ -1324,6 +1350,7 @@ runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Eleme
   frames <- stage "middle.tail_counted" [] loops
   planned <- stage "middle.frames_verify" [] frames
   let mod = emissionModule planned
+  liftIO (traceSites tracer mod (pipelineStats planned))
   when cli.showStats $ ignore (fPutStrLn stderr (show (pipelineStats planned)))
   when cli.dumpLayout $ ignore (fPutStr stderr (dumpLayoutTable (emissionLayouts planned)))
   case cli.optNotes of
