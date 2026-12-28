@@ -168,25 +168,15 @@ checkSpine f (x :: xs) (y :: ys) = case fastConvClosures (f x) (f y) of
 checkSpine _ _ _ = Nothing
 
 mutual
-  allConvNF : {auto c : Ref Ctxt Defs} ->
-              {0 vars : Scope} ->
-              Comparison -> Ref QVar Int -> Defs -> Env Term vars ->
-              List (NF vars, NF vars) -> Core Bool
-  allConvNF ask q defs env [] = pure True
-  allConvNF ask q defs env ((x, y) :: rest)
-      = do ok <- allConvNF ask q defs env rest
-           if ok then convGen ask q defs env x y
-                 else pure False
-
-  -- return False if anything differs at the head, to quickly find
-  -- conversion failures without going deeply into all the arguments.
-  -- True means they might still match, as two local functions might.
-  quickConv : {auto c : Ref Ctxt Defs} ->
-              {0 vars : Scope} ->
-              Defs -> List (NF vars, NF vars) -> Core Bool
-  quickConv defs [] = pure True
-  quickConv defs ((x, y) :: rest)
-      = if !(quickConvArg x y) then quickConv defs rest else pure False
+  -- Inspect heads in argument order. A mismatch ends the comparison
+  -- before forcing later arguments. Deep conversion then consumes the
+  -- same values in the original right-to-left comparison order.
+  runSpineCheck : {auto c : Ref Ctxt Defs} ->
+                  {0 vars : Scope} ->
+                  Comparison -> Ref QVar Int -> Defs -> Env Term vars ->
+                  Maybe (List (Closure vars, Closure vars)) -> Core Bool
+  runSpineCheck _ _ _ _ Nothing = pure False
+  runSpineCheck ask q defs env (Just pending) = heads [] pending
     where
       quickConvHead : NHead vars -> NHead vars -> Core Bool
       quickConvHead (NLocal _ idx _) (NLocal _ idx' _) = pure $ idx == idx'
@@ -215,14 +205,12 @@ mutual
       quickConvArg _ (NErased {}) = pure True
       quickConvArg _ _ = pure False
 
-  runSpineCheck : {auto c : Ref Ctxt Defs} ->
-                  {0 vars : Scope} ->
-                  Comparison -> Ref QVar Int -> Defs -> Env Term vars ->
-                  Maybe (List (Closure vars, Closure vars)) -> Core Bool
-  runSpineCheck _ _ _ _ Nothing = pure False
-  runSpineCheck ask q defs env (Just rest)
-      = do nfs <- traverse (\(x, y) => (,) <$> evalClosureWith ask.scope defs x <*> evalClosureWith ask.scope defs y) rest
-           if !(quickConv defs nfs) then allConvNF ask q defs env nfs else pure False
+      heads : List (NF vars, NF vars) -> List (Closure vars, Closure vars) -> Core Bool
+      heads ready [] = allM (\(x, y) => convGen ask q defs env x y) ready
+      heads ready ((a, b) :: rest) = do
+        x <- evalClosureWith ask.scope defs a
+        y <- evalClosureWith ask.scope defs b
+        if !(quickConvArg x y) then heads ((x, y) :: ready) rest else pure False
 
   allConv : {auto c : Ref Ctxt Defs} ->
             {0 vars : Scope} ->
