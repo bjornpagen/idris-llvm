@@ -175,39 +175,53 @@ data Prepared : (0 src : Subject hw imports) -> (0 phase : Phase) -> Type -> Typ
              (0 path : Revision src Nothing Nothing PhPreDefunc phase src.input.mod m) ->
              detail -> Prepared src phase detail
 
+public export
+Next : Type -> Type
+Next a = () -> Either PipelineError a
+
+export
+prepareFunctions : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
+                (src : Subject hw imports) -> Either PipelineError (Next (Next (ArrayProgram imports hw src)))
+prepareFunctions cfg hw imports src = do
+  Revised (closed, ds) a <- mapFst ErrDefunc (defunctionalizeModuleChecked imports src)
+  linked <- mapFst (ErrVerifyStage "defunc(PostDefunc)") (linkProgram closed)
+  Right $ \() => do
+    Advanced preMod preLinked revPre (iStats, iNotes) <-
+      the (Either PipelineError (Prepared src PhPostDefunc (InlineStats, List OptNote))) $
+      if src.improve
+        then do
+          Revised observed discovery <- takeInput (enterStage (AtStartInline cfg) closed a linked)
+            (\(Given p) => mapFst ErrDemand (discoverDemands src imports p linked))
+          Element done inlinedExact <- recorded inlineError
+            (runInlining cfg (plannedProgram observed) (plannedDemands observed) (plannedGraph observed))
+          let valid = done.inlinedLink
+              0 revInline = compose (compose a discovery) (inlineRevision (plannedGraph observed) inlinedExact)
+          Element edits transition <- takeInput
+            (enterStage AtTransitions done.inlinedModule revInline valid)
+            (\(Given _) => recorded ErrDemand (pruneDispatch done.inlinedModule))
+          accepted <- mapFst (ErrVerifyStage "transitions(PostDefunc)")
+            (checkRevision PhPostDefunc imports done.inlinedModule valid edits)
+          let 0 revTrans = compose revInline (pruneRevision valid transition accepted)
+          Element (rows, _) columns <- takeInput (enterStage AtColumns (revisedModule done.inlinedModule edits) revTrans accepted)
+            (\(Given _) => recorded (ErrVerifyStage "column plan") (unboxColumns hw (revisedModule done.inlinedModule edits)))
+          colOk <- mapFst (ErrVerifyStage "columns(PostDefunc)")
+            (checkRevision PhPostDefunc imports (revisedModule done.inlinedModule edits) accepted rows)
+          let 0 d = columnRevision accepted columns colOk
+          Right (Advanced (revisedModule (revisedModule done.inlinedModule edits) rows) colOk (compose revTrans d) (done.inlinedStats, done.inlinedNotes))
+        else
+          Right (Advanced (programModule closed) linked a (emptyInlineStats, []))
+    Right $ \() => do
+      Revised (arrays, counts) e <- mapFst ErrArrays (runArraysPassWithStats src preMod preLinked)
+      ok <- mapFst (ErrVerifyStage "arrays(PostArrays)") (checkLinked PhPostArrays imports arrays)
+      Right (Scheduled (MkVerifiedModule arrays ok) (compose revPre e) cfg ds iStats counts iNotes)
+
 export
 prepareArrays : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
                 (src : Subject hw imports) -> Either PipelineError (ArrayProgram imports hw src)
 prepareArrays cfg hw imports src = do
-  Revised (closed, ds) a <- mapFst ErrDefunc (defunctionalizeModuleChecked imports src)
-  linked <- mapFst (ErrVerifyStage "defunc(PostDefunc)") (linkProgram closed)
-  Advanced preMod preLinked revPre (iStats, iNotes) <-
-    the (Either PipelineError (Prepared src PhPostDefunc (InlineStats, List OptNote))) $
-    if src.improve
-      then do
-        Revised observed discovery <- takeInput (enterStage (AtStartInline cfg) closed a linked)
-          (\(Given p) => mapFst ErrDemand (discoverDemands src imports p linked))
-        Element done inlinedExact <- recorded inlineError
-          (runInlining cfg (plannedProgram observed) (plannedDemands observed) (plannedGraph observed))
-        let valid = done.inlinedLink
-            0 revInline = compose (compose a discovery) (inlineRevision (plannedGraph observed) inlinedExact)
-        Element edits transition <- takeInput
-          (enterStage AtTransitions done.inlinedModule revInline valid)
-          (\(Given _) => recorded ErrDemand (pruneDispatch done.inlinedModule))
-        accepted <- mapFst (ErrVerifyStage "transitions(PostDefunc)")
-          (checkRevision PhPostDefunc imports done.inlinedModule valid edits)
-        let 0 revTrans = compose revInline (pruneRevision valid transition accepted)
-        Element (rows, _) columns <- takeInput (enterStage AtColumns (revisedModule done.inlinedModule edits) revTrans accepted)
-          (\(Given _) => recorded (ErrVerifyStage "column plan") (unboxColumns hw (revisedModule done.inlinedModule edits)))
-        colOk <- mapFst (ErrVerifyStage "columns(PostDefunc)")
-          (checkRevision PhPostDefunc imports (revisedModule done.inlinedModule edits) accepted rows)
-        let 0 d = columnRevision accepted columns colOk
-        Right (Advanced (revisedModule (revisedModule done.inlinedModule edits) rows) colOk (compose revTrans d) (done.inlinedStats, done.inlinedNotes))
-      else
-        Right (Advanced (programModule closed) linked a (emptyInlineStats, []))
-  Revised (arrays, counts) e <- mapFst ErrArrays (runArraysPassWithStats src preMod preLinked)
-  ok <- mapFst (ErrVerifyStage "arrays(PostArrays)") (checkLinked PhPostArrays imports arrays)
-  Right (Scheduled (MkVerifiedModule arrays ok) (compose revPre e) cfg ds iStats counts iNotes)
+  inline <- prepareFunctions cfg hw imports src
+  arrays <- inline ()
+  arrays ()
 
 -- The initial charge covers the owned rows. The residual check certifies
 -- the entire edited spine before tail lowering changes it again.
@@ -261,10 +275,6 @@ record PipelineResult (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : Subj
   stats : PipelineStats
   notes : List OptNote
 
-public export
-Next : Type -> Type
-Next a = () -> Either PipelineError a
-
 writersFor : (imports : RustRegistry) -> (0 src : Subject hw imports) ->
              (m : UIRModule) -> (0 ok : LinkedProof PhPostArrays imports m) ->
              (0 prior : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
@@ -281,7 +291,7 @@ export
 finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : Subject hw imports) ->
                 ArrayProgram imports hw src ->
                 (VerifiedModule PhPostTRMC imports -> PipelineResult imports hw src -> a) ->
-                Either PipelineError (Next (Next a))
+                Either PipelineError (Next (Next (Next (Next (Next (Next (Next a)))))))
 finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) receive = do
   let origin = src.origin
       improve = src.improve
@@ -299,61 +309,66 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) rec
         Right (Advanced written valid trail (done.rewriteStats, cached.cafCount, stats, done.splitNotes))
       else
         Right (Advanced input.mod input.linked path (zeroRewriteStats, 0, MkStrWriterStats 0 0, []))
-  Element image exact <- recorded ErrSuspension (closeSuspensions hw preSusp)
-  linked <- mapFst (ErrVerifyStage "rewrite+writers+closures(PostArrays)") (checkLinked PhPostArrays imports (installClosed preSusp image))
-  let 0 revPost = compose revPreSusp (delayRevision preSuspOk exact linked)
-      stats = MkPipelineStats ds ({ cafsMemoized $= (+ cafAdd) } counts) rwSt swSt as0
-      notes = ns ++ rwNotes
   Right $ \() => do
-    Revised cells promoted <- mapFst ErrStaticPromote
-                             (runStaticPromotion imports src (enterStage (AtPromote imports) (installClosed preSusp image) revPost linked) linked)
-    (selected ** returns) <- mapFst ErrDirectResult (routeResults imports src (afterPromotion cells))
-    let 0 routed = replace {p = \m => Revision src Nothing Nothing PhPostArrays PhPostArrays m (demandProgram selected)}
-                      (promotedGraph cells) (returnRevision returns)
-        0 ok = directReturnsOk returns
-    Element (layouts, layoutNotes) layoutExact <-
-      recorded ErrWasmRootClosure (computeLayoutsWithNotesForImage src.product cfg (demandProgram selected) hw)
-    Element plan planExact <- recorded ErrLayoutPlan (buildLayoutPlan layouts)
-    let 0 placed = crossLayout cfg layouts layoutNotes ok layoutExact
-        0 preMem = compose (compose revPost (compose promoted routed)) placed
-        protect = isDirectTransfer returns
-    Element (fsOwned, ms, borrowNotes) allocated <- takeInput
-      (enterStage (AtMemory cfg protect layouts plan planExact) selected preMem ok)
-      (\(Given d) => recorded (ErrVerifyStage "borrow inference") (allocateRowsWithNotes imports cfg protect layouts d))
-    checked <- mapFst (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports (ownedGraph selected fsOwned))
-    Element () unique <- recorded (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc origin 0 0)))
-                                  (checkUniquenessPromises (ownedGraph selected fsOwned) checked)
-    charged <- mapFst (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts (ownedGraph selected fsOwned) checked)
-    let 0 mem = allocationRevision ok allocated checked unique charged
-        atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
-    Element edited changed <- recorded atReuse (runDropSpecAndExpandReuse layouts (ownedGraph selected fsOwned) charged)
-    verified <- mapFst atReuse (checkRevision PhPostMemory imports (ownedGraph selected fsOwned) checked edited)
-    Element () balanced <- recorded (uncurry ErrSpecialized) (checkSpecializations layouts (ownedGraph selected fsOwned) checked charged edited verified).fst
-    let 0 reuse = cellRevision checked charged changed verified balanced
-        0 preTail = compose preMem (compose mem reuse)
-        totals = stats cells.promotedCount ms
-        log = notes ++ layoutNotes ++ borrowNotes
+    Element image exact <- recorded ErrSuspension (closeSuspensions hw preSusp)
+    linked <- mapFst (ErrVerifyStage "rewrite+writers+closures(PostArrays)") (checkLinked PhPostArrays imports (installClosed preSusp image))
+    let 0 revPost = compose revPreSusp (delayRevision preSuspOk exact linked)
+        stats = MkPipelineStats ds ({ cafsMemoized $= (+ cafAdd) } counts) rwSt swSt as0
+        notes = ns ++ rwNotes
     Right $ \() => do
-      Element (entries, end, ts, tNotes) lowered <- takeInput
-        (enterStage (AtTail cfg layouts plan planExact) (revisedModule (ownedGraph selected fsOwned) edited) preTail verified)
-        (\(Given _) => recorded (ErrVerifyStage "tail workers") (runTailPassWithNotes cfg layouts (revisedModule (ownedGraph selected fsOwned) edited)))
-      tailLinked <- mapFst (ErrVerifyStage "tail(PostTRMC)") (checkLinked PhPostTRMC imports (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end entries))
-      Element rows folded <- recorded (ErrVerifyStage "counted loops") (lowerCountedLoops layouts (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end entries))
-      valid <- mapFst (ErrVerifyStage "tail+counted(PostTRMC)") (checkLinked PhPostTRMC imports (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows))
-      Element credits countedExactly <- recorded (uncurry ErrSpecialized) (verifySpecializations layouts (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid)
-      let 0 loops = loopRevision verified lowered tailLinked folded valid
-          0 memory : MemoryPath src layouts (demandProgram selected) (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid credits =
-            Accounted (MkVerifiedModule (ownedGraph selected fsOwned) checked) mem unique charged edited reuse verified balanced loops countedExactly
-      (frames ** (fs, loans)) <- mapFst ErrFrames (runFrameCyclePlanningWithStats (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) layouts credits)
-      final <- mapFst (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
-      paid <- mapFst (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits layouts credits frames final loans)
-      Element () audited <- recorded ErrDirectResult (auditReturns returns frames loans)
-      let 0 split = frameRevision valid credits loans final paid
-          0 full = compose preMem (compose (compose mem (compose reuse loops)) split)
-      Right $ receive (MkVerifiedModule (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid) $
-             Sealed layouts plan planExact (demandProgram selected) (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid credits
-                    (MkVerifiedModule frames final) (computeUnsizedCtors layouts frames) (frameRoles loans)
-                    (Settled (afterPromotion cells) selected returns Refl memory loans paid audited) full (totals ts fs) (log ++ tNotes)
+      Revised cells promoted <- mapFst ErrStaticPromote
+                               (runStaticPromotion imports src (enterStage (AtPromote imports) (installClosed preSusp image) revPost linked) linked)
+      (selected ** returns) <- mapFst ErrDirectResult (routeResults imports src (afterPromotion cells))
+      let 0 routed = replace {p = \m => Revision src Nothing Nothing PhPostArrays PhPostArrays m (demandProgram selected)}
+                        (promotedGraph cells) (returnRevision returns)
+          0 ok = directReturnsOk returns
+      Right $ \() => do
+        Element (layouts, layoutNotes) layoutExact <-
+          recorded ErrWasmRootClosure (computeLayoutsWithNotesForImage src.product cfg (demandProgram selected) hw)
+        Element plan planExact <- recorded ErrLayoutPlan (buildLayoutPlan layouts)
+        let 0 placed = crossLayout cfg layouts layoutNotes ok layoutExact
+            0 preMem = compose (compose revPost (compose promoted routed)) placed
+            protect = isDirectTransfer returns
+        Right $ \() => do
+          Element (fsOwned, ms, borrowNotes) allocated <- takeInput
+            (enterStage (AtMemory cfg protect layouts plan planExact) selected preMem ok)
+            (\(Given d) => recorded (ErrVerifyStage "borrow inference") (allocateRowsWithNotes imports cfg protect layouts d))
+          checked <- mapFst (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports (ownedGraph selected fsOwned))
+          Element () unique <- recorded (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc origin 0 0)))
+                                        (checkUniquenessPromises (ownedGraph selected fsOwned) checked)
+          charged <- mapFst (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts (ownedGraph selected fsOwned) checked)
+          let 0 mem = allocationRevision ok allocated checked unique charged
+              atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
+          Right $ \() => do
+            Element edited changed <- recorded atReuse (runDropSpecAndExpandReuse layouts (ownedGraph selected fsOwned) charged)
+            verified <- mapFst atReuse (checkRevision PhPostMemory imports (ownedGraph selected fsOwned) checked edited)
+            Element () balanced <- recorded (uncurry ErrSpecialized) (checkSpecializations layouts (ownedGraph selected fsOwned) checked charged edited verified).fst
+            let 0 reuse = cellRevision checked charged changed verified balanced
+                0 preTail = compose preMem (compose mem reuse)
+                totals = stats cells.promotedCount ms
+                log = notes ++ layoutNotes ++ borrowNotes
+            Right $ \() => do
+              Element (entries, end, ts, tNotes) lowered <- takeInput
+                (enterStage (AtTail cfg layouts plan planExact) (revisedModule (ownedGraph selected fsOwned) edited) preTail verified)
+                (\(Given _) => recorded (ErrVerifyStage "tail workers") (runTailPassWithNotes cfg layouts (revisedModule (ownedGraph selected fsOwned) edited)))
+              tailLinked <- mapFst (ErrVerifyStage "tail(PostTRMC)") (checkLinked PhPostTRMC imports (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end entries))
+              Element rows folded <- recorded (ErrVerifyStage "counted loops") (lowerCountedLoops layouts (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end entries))
+              valid <- mapFst (ErrVerifyStage "tail+counted(PostTRMC)") (checkLinked PhPostTRMC imports (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows))
+              Element credits countedExactly <- recorded (uncurry ErrSpecialized) (verifySpecializations layouts (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid)
+              let 0 loops = loopRevision verified lowered tailLinked folded valid
+                  0 memory : MemoryPath src layouts (demandProgram selected) (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid credits =
+                    Accounted (MkVerifiedModule (ownedGraph selected fsOwned) checked) mem unique charged edited reuse verified balanced loops countedExactly
+              Right $ \() => do
+                (frames ** (fs, loans)) <- mapFst ErrFrames (runFrameCyclePlanningWithStats (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) layouts credits)
+                final <- mapFst (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
+                paid <- mapFst (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits layouts credits frames final loans)
+                Element () audited <- recorded ErrDirectResult (auditReturns returns frames loans)
+                let 0 split = frameRevision valid credits loans final paid
+                    0 full = compose preMem (compose (compose mem (compose reuse loops)) split)
+                Right $ receive (MkVerifiedModule (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid) $
+                       Sealed layouts plan planExact (demandProgram selected) (loopGraph (revisedModule (ownedGraph selected fsOwned) edited) end rows) valid credits
+                              (MkVerifiedModule frames final) (computeUnsizedCtors layouts frames) (frameRoles loans)
+                              (Settled (afterPromotion cells) selected returns Refl memory loans paid audited) full (totals ts fs) (log ++ tNotes)
 
 export emissionModule : PipelineResult imports chip admitted -> UIRModule
 emissionModule res = res.postTail.mod

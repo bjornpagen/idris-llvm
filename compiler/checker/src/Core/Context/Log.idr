@@ -120,12 +120,9 @@ showSeconds time
     addZeros [x,y] = "0" ++ cast x ++ cast y
     addZeros str = pack str
 
-export
-logTime : {auto c : Ref Ctxt Defs} ->
-          Nat -> Lazy String -> Core a -> Core a
-logTime lvl str act
-    = do opts <- getSession
-         let True = maybe False (lvl <=) (logTimings opts)
+timed : Maybe Nat -> Nat -> Lazy String -> Core a -> Core a
+timed limit lvl str act
+    = do let True = maybe False (lvl <=) limit
            | False => act
          clock <- coreLift (clockTime Process)
          let t = seconds clock * nano + nanoseconds clock
@@ -138,8 +135,29 @@ logTime lvl str act
            putStrLn $ header ++ str ++ ": " ++ showSeconds time
          pure res
 
--- Retain just the session tally across the action. A context reset replaces
--- the definitions but preserves that cell, including work done before a throw.
+-- Retain just the session tally across a context reset. Close every span,
+-- including a failing one, before propagating its result.
+measure : TimeTracer -> Ref Tally WorkDone -> String -> String ->
+          (Integer -> Bool -> Core (Maybe (List (String, String)))) -> Core a -> Core a
+measure tracer tally name category finish act = do
+  before <- get Tally @{tally}
+  start <- coreLift nowMicros
+  result <- breakpointCore act
+  end <- coreLift nowMicros
+  let failed = case result of
+                 Left _ => True
+                 Right _ => False
+  whenJust !(finish (end - start) failed) $ \details => do
+    after <- get Tally @{tally}
+    coreLift $ recordSpanUs tracer name category start end $
+      [ ("searches", show (minus after.searches before.searches))
+      , ("coverageTrees", show (minus after.coverageTrees before.coverageTrees))
+      , ("typeDecodes", show (minus after.typeDecodes before.typeDecodes))
+      , ("definitionRuns", show (minus after.definitionRuns before.definitionRuns))
+      , ("constraintJoinWork", show (minus after.constraintJoinWork before.constraintJoinWork))
+      ] ++ (if failed then [("outcome", "throw")] else []) ++ details
+  either throw pure result
+
 export
 traceCore : {auto c : Ref Ctxt Defs} ->
             (name : String) -> (category : String) -> (details : List (String, String)) ->
@@ -148,30 +166,75 @@ traceCore name category details act = do
   defs <- get Ctxt
   case defs.options.session.sessionTracer of
     TracerOff => act
-    tracer => measure tracer defs.gamma.workDone
-  where
-    measure : TimeTracer -> Ref Tally WorkDone -> Core a
-    measure tracer tally = do
-      before <- get Tally @{tally}
-      start <- coreLift nowMicros
-      result <- breakpointCore act
-      end <- coreLift nowMicros
-      after <- get Tally @{tally}
-      let outcome = case result of
-                      Left _ => [("outcome", "throw")]
-                      Right _ => []
-      coreLift $ recordSpanUs tracer name category start end $
-        [ ("searches", show (minus after.searches before.searches))
-        , ("coverageTrees", show (minus after.coverageTrees before.coverageTrees))
-        , ("typeDecodes", show (minus after.typeDecodes before.typeDecodes))
-        , ("definitionRuns", show (minus after.definitionRuns before.definitionRuns))
-        , ("constraintJoinWork", show (minus after.constraintJoinWork before.constraintJoinWork))
-        ] ++ outcome ++ details
-      either throw pure result
+    tracer => measure tracer defs.gamma.workDone name category (\_, _ => pure (Just details)) act
 
--- Only module phases enter the trace. Declaration-level logTime calls still
--- obey the standalone checker's CPU timing level.
+detailMinUs : Integer
+detailMinUs = 2000
+
+||| Each module owns a single accumulator, including its nested declarations.
+export
+traceModule : {auto c : Ref Ctxt Defs} -> List (String, String) -> Core a -> Core a
+traceModule details act = do
+  defs <- get Ctxt
+  let opts = defs.options.session
+  case opts.sessionTracer of
+    TracerOff => act
+    tracer => do
+      totals <- the (Core TraceDetails) (coreLift (newIORef (0, [])))
+      updateSession { traceDetails := Just totals }
+      measure tracer defs.gamma.workDone "checker.process" "checker" (\_, _ => do
+        updateSession { traceDetails := opts.traceDetails }
+        (_, small) <- coreLift (readIORef totals)
+        pure (Just (("detailMinUs", show detailMinUs) :: (details ++ concatMap summary small)))) act
+  where
+    summary : (String, Nat, Integer) -> List (String, String)
+    summary (name, count, us) =
+      [(name ++ ".omittedCount", show count), (name ++ ".omittedSelfUs", show us)]
+
+-- On return, nested intervals have already charged their own time. Replace
+-- their contribution by the enclosing duration, so each microsecond belongs
+-- to exactly one detail whether the leaf or its parent is displayed.
+detail : TimeTracer -> Ref Tally WorkDone -> TraceDetails ->
+         String -> Lazy String -> Core a -> Core a
+detail tracer tally totals name site act = do
+  base <- fst <$> coreLift (readIORef totals)
+  measure tracer tally name "checker" (\elapsed, failed => do
+    (charged, small) <- coreLift (readIORef totals)
+    let own = elapsed - (charged - base)
+        keep = failed || elapsed >= detailMinUs
+    coreLift (writeIORef totals (base + elapsed, if keep then small else recordSmall own small))
+    pure (if keep then Just [("site", force site), ("selfUs", show own)] else Nothing)) act
+  where
+    recordSmall : Integer -> List (String, Nat, Integer) -> List (String, Nat, Integer)
+    recordSmall us [] = [(name, 1, us)]
+    recordSmall us (x@(k, n, t) :: xs) =
+      if k == name then (k, S n, t + us) :: xs else x :: recordSmall us xs
+
+||| Choose the uninstrumented traversal once for the entire batch.
+export
+traceEach : {auto c : Ref Ctxt Defs} -> String -> (a -> String) ->
+            (a -> Core b) -> List a -> Core (List b)
+traceEach name label run xs = do
+  defs <- get Ctxt
+  let Just totals = defs.options.session.traceDetails | Nothing => traverse run xs
+  let tracer = defs.options.session.sessionTracer
+      tally = defs.gamma.workDone
+  traverse (\x => detail tracer tally totals name (label x) (run x)) xs
+
+export
+logTime : {auto c : Ref Ctxt Defs} ->
+          String -> Nat -> Lazy String -> Core a -> Core a
+logTime name lvl label act = do
+  defs <- get Ctxt
+  let opts = defs.options.session
+      run = timed opts.logTimings lvl label act
+  case opts.traceDetails of
+    Nothing => run
+    Just totals => detail opts.sessionTracer defs.gamma.workDone totals name label run
+
 export
 logPhase : {auto c : Ref Ctxt Defs} ->
            String -> Nat -> Lazy String -> Core a -> Core a
-logPhase name lvl label act = traceCore name "checker" [] (logTime lvl label act)
+logPhase name lvl label act = traceCore name "checker" [] $ do
+  opts <- getSession
+  timed opts.logTimings lvl label act

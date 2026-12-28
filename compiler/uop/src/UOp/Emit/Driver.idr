@@ -1285,12 +1285,19 @@ runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Eleme
   let cli = env.cli
       opts = optNotesConfigOf cli.optNotes
   dest <- liftEither (destination (hwBackend env.profile.hw) src.product env.cli.emit env.budget)
-  scheduled <- stage "middle.defunc_inline_arrays" [("fns", show (length src.input.mod.fns))]
-                 (\() => prepareArrays opts env.profile.hw imports (subjectOf src))
-  memory <- stage "middle.rewrite_caf_str_susp" [("fns", show (length (arrayModule scheduled).fns))]
-              (\() => finishProgram (subjectOf src) scheduled (\_, result => result))
-  frames <- stage "middle.layout_perceus_reuse" [] memory
-  planned <- stage "middle.tail_frames_verify" [] frames
+  inline <- stage "middle.defunc" (sizeOfModule src.input.mod)
+              (\() => prepareFunctions opts env.profile.hw imports (subjectOf src))
+  arrays <- stage "middle.inline_transitions_columns" [] inline
+  scheduled <- stage "middle.arrays" [] arrays
+  suspend <- stage "middle.rewrite_caf_writers" (sizeOfModule (arrayModule scheduled))
+               (\() => finishProgram (subjectOf src) scheduled (\_, result => result))
+  promote <- stage "middle.suspensions" [] suspend
+  layout <- stage "middle.promotion_direct_results" [] promote
+  allocate <- stage "middle.layout" [] layout
+  reuse <- stage "middle.perceus_ownership" [] allocate
+  loops <- stage "middle.reuse" [] reuse
+  frames <- stage "middle.tail_counted" [] loops
+  planned <- stage "middle.frames_verify" [] frames
   let mod = emissionModule planned
   when cli.showStats $ ignore (fPutStrLn stderr (show (pipelineStats planned)))
   when cli.dumpLayout $ ignore (fPutStr stderr (dumpLayoutTable (emissionLayouts planned)))
@@ -1307,7 +1314,7 @@ runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Eleme
       checkUnits action cli.cguCount
       let image = Rendering {src} {tp=env.profile} planned Refl permit permission (rewrite exact in physical)
       work <- liftEither =<< tracePure tracer "llvm.partition_stack" "llvm"
-                [("fns", show (length mod.fns))] (\() => distribute src (llvmOptions src env.profile imports planned) image)
+                (sizeOfModule mod) (\() => distribute src (llvmOptions src env.profile imports planned) image)
       reactor <- reactorFrames env.tools env.imports
       withScratch (outputFile env) $ \dir => do
         Because written <- traceBuild tracer "llvm.emit_write_shards" "llvm"
@@ -1315,5 +1322,10 @@ runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Eleme
         deliver work (Staging env providers exact Refl action Refl src.intent.programName Refl tracer dir written reactor)
 
   where
+    sizeOfModule : UIRModule -> List (String, String)
+    sizeOfModule input = case tracer of
+      TracerOff => []
+      _ => [("fns", show (length input.fns))]
+
     stage : String -> List (String, String) -> (() -> Either PipelineError a) -> Build a
     stage name detail run = liftEither . mapFst MiddleEnd =<< tracePure tracer name "middle" detail run

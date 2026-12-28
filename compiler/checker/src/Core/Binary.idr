@@ -354,12 +354,13 @@ encodeTTCWithKey : (HasNames extra, TTC extra) =>
                    {auto u : Ref UST UState} ->
                    extra -> BuildKey -> List (ModuleIdent, Digest) -> Bool -> Core (List Binary)
 encodeTTCWithKey extradata bkey depDigs hadWarnings
-    = do defs <- get Ctxt
+    = traceCore "checker.ttc.encode" "checker" [] $ do
+         defs <- get Ctxt
          ust <- get UST
          sp <- initSpelling
          scratch <- initBinaryS 65536
          atotal <- resolved defs.gamma (NS builtinNS (knownUN Kassert_total))
-         gdefs <- getSaveDefs scratch defs atotal
+         gdefs <- traceCore "checker.ttc.definitions" "checker" [] (getSaveDefs scratch defs atotal)
          let totalReq = defs.options.session.totalReq
          let scratchExtent = case gdefs of
                                []     => 0
@@ -427,9 +428,10 @@ writeToTTCWithKey : (HasNames extra, TTC extra) =>
 writeToTTCWithKey extradata ttcFileName bkey depDigs hadWarnings
     = do log "ttc.write" 5 $ "Writing " ++ ttcFileName
          parts <- encodeTTCWithKey extradata bkey depDigs hadWarnings
-         Right () <- coreLift $ writeSegmentsAtomic ttcFileName parts
-               | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
-         pure (OnDisk ttcFileName)
+         traceCore "checker.ttc.write" "checker" [] $ do
+           Right () <- coreLift $ writeSegmentsAtomic ttcFileName parts
+                 | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
+           pure (OnDisk ttcFileName)
 
 ||| The file of a module this snapshot settled, as every module read is.
 export

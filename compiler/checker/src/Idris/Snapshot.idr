@@ -932,7 +932,7 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
                 = case policy of
                     PublishDisk => msgPrefix <++> "Building" <++> buildMsg
                     PublishSessionOnly => pretty0 m.modIdent
-          (errs, pdecls) <- traceCore "checker.process" "checker" details $
+          (errs, pdecls) <- traceModule details $
                                processMod m.modFile banner m.modSource m.modIdent
           when (null errs && isRoot) $
             whenJust obs.needGoals reportGoals
@@ -953,12 +953,12 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
                 PublishDisk => do
                   makeBuildDirectory m.modIdent
                   src <- writeToTTCWithKey syn ttcFile bkey depDigs hadWarns
-                  verified <- openTTC defs0.gamma.idents src
+                  verified <- traceCore "checker.ttc.verify" "checker" [] (openTTC defs0.gamma.idents src)
                   settle src verified
                 PublishSessionOnly => do
                   img <- buildSessionTTC syn bkey depDigs hadWarns
                   let src = InSession m.modFile img
-                  verified <- openTTC defs0.gamma.idents src
+                  verified <- traceCore "checker.ttc.verify" "checker" [] (openTTC defs0.gamma.idents src)
                   memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img (cast img.used))
                   settle src verified
               stepMods rootSet (S num) totalLen ms decls' (ws ++ told) ({ modulesElaborated $= S } st)

@@ -59,8 +59,13 @@ observe : OptNotesConfig -> (src : Subject UOp.TargetProofs.targetAppleM6 UOp.Ex
           Either PipelineError a
 observe cfg src view = do
   arrays <- prepareArrays cfg targetAppleM6 noImports src
-  allocate <- finishProgram src arrays view
-  frame <- allocate ()
+  suspend <- finishProgram src arrays view
+  promote <- suspend ()
+  layout <- promote ()
+  allocate <- layout ()
+  reuse <- allocate ()
+  tail <- reuse ()
+  frame <- tail ()
   frame ()
 
 export

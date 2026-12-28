@@ -97,6 +97,12 @@ record ElabDirectives where
   -- default: yes
   prefixRecordProjections : Bool
 
+||| Time already charged to nested details, and the per-category count
+||| and exclusive microseconds of details too short to emit individually.
+public export
+TraceDetails : Type
+TraceDetails = IORef (Integer, List (String, Nat, Integer))
+
 public export
 record Session where
   constructor MkSessionOpts
@@ -110,6 +116,7 @@ record Session where
   logLevel : LogLevels
   logTimings : Maybe Nat -- log level, higher means more details
   sessionTracer : TimeTracer
+  traceDetails : Maybe TraceDetails
 
   -- Warnings
   warningsAsErrors : Bool
@@ -151,7 +158,7 @@ defaultPPrint = MkPPOpts
 
 defaultSession : Session
 defaultSession = MkSessionOpts False CoveringOnly False False
-                               defaultLogLevel Nothing TracerOff False True Nothing
+                               defaultLogLevel Nothing TracerOff Nothing False True Nothing
 
 defaultElab : ElabDirectives
 defaultElab = MkElabDirectives True True CoveringOnly 25 True

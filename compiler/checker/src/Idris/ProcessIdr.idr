@@ -64,10 +64,21 @@ processDecl decl
                         pure [err])
 
 processDecls decls
-    = do errs <- concat <$> traverse processDecl decls
+    = do errs <- concat <$> traceEach "checker.declaration" site processDecl decls
          Nothing <- checkDelayedHoles
              | Just err => pure (if null errs then [err] else errs)
          pure errs
+  where
+    site : PDecl -> String
+    site (MkFCVal fc decl) = case decl of
+      PClaim {} => "claim " ++ show fc
+      PDef {} => "definition " ++ show fc
+      PData {} => "data " ++ show fc
+      PMutual {} => "mutual " ++ show fc
+      PImplementation {} => "implementation " ++ show fc
+      PInterface {} => "interface " ++ show fc
+      PRecord {} => "record " ++ show fc
+      _ => show fc
 
 -- The type of each hole left, as its goal and the module's file show it: with
 -- no solved unknown, which the file does not keep. A later declaration may

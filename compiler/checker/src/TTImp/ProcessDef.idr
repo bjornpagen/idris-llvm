@@ -458,7 +458,7 @@ checkClause {vars} mult vis totreq n opts nest env (PatClause fc lhs_in rhs)
          let rhsMode = if isErased mult then InType else InExpr
          logEnv "declare.def.clause" 5 "In env" env'
 
-         rhstm <- logTime 3 ("Check RHS " ++ show fc) $
+         rhstm <- logTime "checker.rhs" 3 ("Check RHS " ++ show fc) $
                     wrapErrorC opts (InRHS fc !(getFullName (Resolved n))) $
                        checkTermSub n rhsMode opts nest' env' env sub' rhs (gnf env' lhsty')
 
@@ -785,7 +785,7 @@ processDef opts nest env fc n_in cs_in
        let clauses = rights cs
 
        (cargs ** (tree_ct, covers, unreachable)) <-
-           logTime 3 ("Building compile time case tree for " ++ show n) $
+           logTime "checker.case_tree" 3 ("Building compile time case tree for " ++ show n) $
               definitionTree fc mult n ty clauses
 
        traverse_ warnUnreachable unreachable
@@ -807,13 +807,13 @@ processDef opts nest env fc n_in cs_in
        addToSave n
 
        atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
-       logTime 3 ("Building size change graphs " ++ show n) $
+       logTime "checker.size_change" 3 ("Building size change graphs " ++ show n) $
          when (not (InCase `elem` opts)) $
            do calcRefs atotal (Resolved nidx)
               sc <- calculateSizeChange n clauses
               setSizeChange fc n sc
 
-       cov <- logTime 3 ("Checking Coverage " ++ show n) $
+       cov <- logTime "checker.coverage" 3 ("Checking Coverage " ++ show n) $
                 checkCoverage nidx ty mult (toMaybe (covers && all isRight cs) (cargs ** tree_ct)) clauses cs
        setCovering fc n cov
   where

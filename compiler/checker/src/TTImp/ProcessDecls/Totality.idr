@@ -49,7 +49,7 @@ checkTotalityOK n
 
     checkTotality : FC -> Core (Maybe Error)
     checkTotality fc
-        = do ignore $ logTime 3 ("Checking Termination " ++ show n) (checkTotal fc n)
+        = do ignore $ logTime "checker.termination" 3 ("Checking Termination " ++ show n) (checkTotal fc n)
              -- ^ checked lazily, so better calculate here
              t <- getTotality fc n
              err <- checkCovering fc (isCovering t)
@@ -70,5 +70,5 @@ getTotalityErrors
     = do defs <- get Ctxt
          traverse_ reopen (savedNames defs)
          traverse_ refuteType (savedNames defs)
-         errs <- traverse checkTotalityOK (savedNames defs)
+         errs <- traceEach "checker.totality_def" show checkTotalityOK (savedNames defs)
          pure (mapMaybe id errs)
