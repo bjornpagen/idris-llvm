@@ -4225,11 +4225,14 @@ isPendingAt reg sid tyName keyArgs = case IntMap.lookup (cast sid) reg.srEntries
 export
 nominalMatches : SumRegistry w -> Nat -> Name -> List ClosedTerm -> Bool
 nominalMatches reg sid tn args = case IntMap.lookup (cast sid) reg.srEntries of
-  Just (MkSumRegEntry _ nm _ (NominalPending tyArgs)) =>
-    nm == tn && length args == length tyArgs && not (any (uncurry nominalConflict) (zip args tyArgs))
-  Just (MkSumRegEntry _ nm _ (NominalSealed tyArgs _)) =>
-    nm == tn && length args == length tyArgs && not (any (uncurry nominalConflict) (zip args tyArgs))
+  Just (MkSumRegEntry _ nm _ (NominalPending ks)) => nm == tn && matches args ks
+  Just (MkSumRegEntry _ nm _ (NominalSealed ks _)) => nm == tn && matches args ks
   _ => False
+  where
+    matches : List ClosedTerm -> List ClosedTerm -> Bool
+    matches [] [] = True
+    matches (a :: as) (k :: ks) = not (nominalConflict a k) && matches as ks
+    matches _ _ = False
 
 export
 isPolySumIn : SumRegistry w -> Nat -> Bool
@@ -4328,8 +4331,9 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                    (0 isFin : isFinDomain fDom = Just mBound) ->
                    (0 ok : maybe (isFinLikeTy fTy) (\b => fTy == finTyForBound b) mBound = True) ->
                    FieldEvidence w reg bMap pos fDom fTy
-  FieldSum       : {0 tn : Name} -> {0 args : List ClosedTerm} -> {0 sid : Nat} ->
-                   (0 headOk : tyConHead fDom = Just (tn, args)) ->
+  FieldSum       : {0 tn : Name} -> {0 args : List ClosedTerm} -> {0 sid : Nat} -> {0 canon : ClosedTerm} ->
+                   (0 projected : SeqCanon w fDom canon) ->
+                   (0 headOk : tyConHead canon = Just (tn, args)) ->
                    (0 regOk : nominalMatches reg sid tn args = True) ->
                    FieldEvidence w reg bMap pos fDom (TSum sid)
   FieldDelayed   : {0 dfc : FC} -> {0 r : LazyReason} -> {0 inner : ClosedTerm} -> {0 innerTy : Ty} ->
@@ -4377,24 +4381,6 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                    (0 slotOk : nthLiveFieldDomain dgd.type args slot = Just unwrapped) ->
                    (0 nested : FieldEvidence w reg bMap pos unwrapped fTy) ->
                    FieldEvidence w reg bMap pos fDom fTy
-  FieldSeqCarrier : {0 sid : Nat} -> {0 elemArg, lenArg, elemCanon : ClosedTerm} ->
-                    {0 listTy : Name} ->
-                    {0 tgd : GlobalDef} -> {0 tdecl : Declaration w tgd} ->
-                    (0 hd : HeadDecl w fDom [elemArg, lenArg] tdecl) ->
-                    (0 seqRep : CertifiedSequence w (declarationHandle tdecl)) ->
-                    (0 listOk : isExactListName listTy = True) ->
-                    (0 canonOk : SeqCanon w elemArg elemCanon) ->
-                    (0 regOk : nominalMatches reg sid listTy [elemCanon] = True) ->
-                    FieldEvidence w reg bMap pos fDom (TSum sid)
-  FieldListSeqCanon : {0 sid : Nat} -> {0 elemArg, elemCanon : ClosedTerm} ->
-                      {0 listTy : Name} ->
-                      {0 lgd : GlobalDef} -> {0 ldecl : Declaration w lgd} ->
-                      (0 hd : HeadDecl w fDom [elemArg] ldecl) ->
-                      (0 isList : isListDecl ldecl = True) ->
-                      (0 listOk : isExactListName listTy = True) ->
-                      (0 canonOk : SeqCanon w elemArg elemCanon) ->
-                      (0 regOk : nominalMatches reg sid listTy [elemCanon] = True) ->
-                      FieldEvidence w reg bMap pos fDom (TSum sid)
 
 ||| Positional telescope walk matching every non-erased `Pi` binder of a
 ||| constructor's type to its exact `FieldEvidence` and lowered `Ty`.
