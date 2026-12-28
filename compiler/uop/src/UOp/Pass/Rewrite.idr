@@ -371,9 +371,8 @@ checkConEtaST st sc sid cid src = do
       let True = n.instr == InstField sid cid i && maybe True (== u) base && lookupCse sc n == Just f | False => pure Nothing
       fields (S i) (Just u) fs
 
--- Bug #6 fix: only fold `InstField` from a live, barrier-valid `BuiltCell`
--- (stale `st.uses == 1` bypass removed); under `Optimizing`, require `elem sid plain`
--- and safe non-linear/pure discarded sibling fields.
+-- A live constructor witnesses the field value until the next heap barrier.
+-- A scalar copy out of a fresh cell cannot transfer the cell's credit.
 readProjection : RwST s -> ScopeStack -> UOpNode -> ST s SimplifyOutcome
 readProjection st sc n = case (n.instr, n.src) of
   (InstField sid cid i, [u]) => do
@@ -381,10 +380,13 @@ readProjection st sc n = case (n.instr, n.src) of
     let InstCon s c hm = cell.instr | _ => pure SimpNone
     let True = sid == s && cid == c | False => pure SimpNone
     let plainOk = case st.rules of
-          Optimizing _ plain _ => elem sid plain
+          Optimizing _ plain _ => elem sid plain || case hm of
+            FreshCell => isUnboxedScalar n.ty && independentValue n.ty
+            _ => False
           _ => True
     True <- pure plainOk | False => pure SimpNone
-    Just (BuiltCell _) <- pure (lookupCon sc u) | _ => pure SimpNone
+    Just (BuiltCell tag) <- pure (lookupCon sc u) | _ => pure SimpNone
+    True <- pure (tag == cid) | False => pure SimpNone
     discOk <- case st.rules of
       Optimizing _ _ _ => allListST (\(j, v) => if j == i then pure True else safeDiscard v) (indexFrom 0 cell.src)
       _ => pure True
@@ -401,7 +403,9 @@ readProjection st sc n = case (n.instr, n.src) of
       Just m <- lookupNatMap st.nodes v | Nothing => do
         Just a <- lookupNatMap st.args v | Nothing => pure False
         pure (independentValue a.argTy && a.argMode /= Unique)
-      pure (independentValue m.ty && nodeDroppable m)
+      pure (nodeDroppable m && case m.instr of
+        InstConst (CAtom _ _) => True
+        _ => independentValue m.ty)
     select : {0 pos : Maybe Nat} -> {0 ys : List UOpId} -> UOpId -> FieldAccess pos ys -> ST s SimplifyOutcome
     select _ (FirstInput x) = pure (SimpAlias x)
     select u (LaterInput j xs) = do
@@ -920,17 +924,16 @@ export
 0 simplifiedRoots : (r : Simplified hw cfg input) -> r.simplified.roots = input.roots
 simplifiedRoots (Done _ _ _ _ pinned) = pinned
 
--- Build call permissions and field layouts once. Never split parameters
--- after a failed local rewrite, or mix pre-split callers with new workers.
+-- Splitting replaces parameters and callers together. Only the new graph
+-- can authorize sharing or discarding calls in the settling walk.
 export
 rewriteRows : (hw : HwTarget) -> (cfg : OptNotesConfig) -> (src : UIRModule) ->
               List Nat -> (FnGraph -> Maybe FnGraph) -> Either RewriteError (Simplified hw cfg src)
 rewriteRows hw cfg src plain headProjection = runST $ \s => do
-  let facts = rewritePermissions src
-      rows = constructorRows src.sums
+  let rows = constructorRows src.sums
   stats <- newSTRef {s} zeroRewriteStats
-  let visit : FnGraph -> ST s (Either RewriteError FnGraph)
-      visit f = case headProjection f of
+  let visit : CallPermissions ShareAndDiscard -> FnGraph -> ST s (Either RewriteError FnGraph)
+      visit facts f = case headProjection f of
         Just g => do
           modifySTRef stats (addRewriteStats (MkRewriteStats 1 0 0 0 1))
           pure (Right g)
@@ -943,12 +946,17 @@ rewriteRows hw cfg src plain headProjection = runST $ \s => do
             case sameSignatureDec g f of
               Yes _ => pure (Right g)
               No _ => pure (Left (ErrInvalidSplitPlan f.fnId))
-  Right bodies <- mapCheckedST visit src.fns | Left err => pure (Left err)
+  Right bodies <- mapCheckedST (visit (rewritePermissions src)) src.fns | Left err => pure (Left err)
   notes <- newOptNoteLog cfg
   let build : List FnGraph -> UIRModule
       build fs = MkUIRModule src.roots src.nextFn src.sums src.closures fs
   result <- expandSplits (build bodies) notes
-  final <- readSTRef stats
-  pure $ Right $ case result of
-    SplitUnchanged ns => Done (build bodies) final zeroScalarSplitStats ns Refl
-    SplitChanged fs counts ns => Done (build fs) final counts ns Refl
+  case result of
+    SplitUnchanged ns => do
+      final <- readSTRef stats
+      pure (Right (Done (build bodies) final zeroScalarSplitStats ns Refl))
+    SplitChanged fs counts ns => do
+      Right settled <- mapCheckedST (visit (rewritePermissions (build fs))) fs
+        | Left err => pure (Left err)
+      final <- readSTRef stats
+      pure (Right (Done (build settled) final counts ns Refl))

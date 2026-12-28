@@ -376,6 +376,8 @@ trySimplifyPureWith getTy getNd resolve nd = case (nd.instr, nd.src) of
 
     simplifyWhere : Maybe UOpNode -> UOpId -> UOpId -> UOpId -> SimplifyOutcome
     simplifyWhere mc c t f = if t == f then SimpAlias t else case (nd.ty, getC t, getC f) of
+      (TInt w s, Just (CBits _ _ a), Just (CBits _ _ b)) =>
+        if maskBits w a == maskBits w b then SimpAlias t else SimpNone
       (TBool, Just (CBool True), Just (CBool False)) => SimpAlias c
       (TBool, Just (CBool False), Just (CBool True)) => SimpRewriteNode (InstAlu AluNot) [c]
       _ => case mc of

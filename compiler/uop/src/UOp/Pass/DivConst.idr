@@ -214,10 +214,95 @@ tryDivisible gO res eqZ remId zeroId = do
 
 ||| Pure single-node peephole matcher covering constant div/mod, divisibility
 ||| tests, branchless range-checks, branchless `abs`, monus, and mask-select.
+-- Combine coefficients in the machine ring. A PVar always refers to an
+-- already scheduled value, including a shared or effectful producer.
+integerRecipe : (UOpId -> Maybe UOpNode) -> Width -> Signedness ->
+                AluOp -> UOpId -> UOpId -> Maybe PeepExpr
+integerRecipe g w s op x y = case op of
+  AluAdd => cancel x y <|> cancel y x <|> combine
+  AluMul => productOf x y <|> productOf y x
+  AluAnd => absorb AluOr x y <|> absorb AluOr y x <|> do
+    a <- complement x
+    b <- complement y
+    pure (PUnary AluBitNot ty (PBin AluOr ty (PVar a) (PVar b)))
+  AluOr => absorb AluAnd x y <|> absorb AluAnd y x <|> do
+    a <- complement x
+    b <- complement y
+    pure (PUnary AluBitNot ty (PBin AluAnd ty (PVar a) (PVar b)))
+  _ => Nothing
+  where
+    ty : Ty
+    ty = TInt w s
+    literal : UOpId -> Maybe Integer
+    literal u = do
+      (v, sign, k) <- getIntC g u
+      guard (w == v && sign == s)
+      pure k
+    operands : AluOp -> UOpId -> Maybe (List UOpId)
+    operands a u = do
+      n <- g u
+      guard (n.ty == ty && n.instr == InstAlu a)
+      pure n.src
+    complement : UOpId -> Maybe UOpId
+    complement u = do
+      [v] <- operands AluBitNot u | _ => Nothing
+      pure v
+    absorb : AluOp -> UOpId -> UOpId -> Maybe PeepExpr
+    absorb a u v = do
+      xs <- operands a v
+      guard (elem u xs)
+      pure (PVar u)
+    term : UOpId -> UOpId -> Maybe (UOpId, Integer)
+    term a b = map (a,) (literal b) <|> map (b,) (literal a)
+    cancel : UOpId -> UOpId -> Maybe PeepExpr
+    cancel u v = do
+      k <- literal v
+      [a,b] <- operands AluAdd u | _ => Nothing
+      (base, l) <- term a b
+      guard (maskBits w (l + k) == 0)
+      pure (PVar base)
+    shift : UOpId -> Integer -> Maybe PeepExpr
+    shift u k = do
+      let bits = maskBits w k
+      guard (bits > 1 && bitAnd w bits (bits - 1) == 0)
+      let by = pBits w s (cast (countTrailingZeros w bits))
+      pure $ case s of
+        Signed => PBin AluShlS ty (PVar u) by
+        Unsigned => PBin AluShlU ty (PVar u) by
+    productOf : UOpId -> UOpId -> Maybe PeepExpr
+    productOf u v = literal v >>= shift u
+    coefficient : UOpId -> (UOpId, Integer)
+    coefficient u = case operands AluMul u of
+      Just [a,b] => fromMaybe (u,1) (term a b)
+      _ => (u,1)
+    combine : Maybe PeepExpr
+    combine = do
+      let (a, p) = coefficient x
+          (b, q) = coefficient y
+      guard (a == b && (a /= x || b /= y))
+      let k = maskBits w (p + q)
+      if k == 0 then pure (pBits w s 0) else if k == 1 then pure (PVar a) else
+        shift a k <|> do
+          hi <- shift a (k - 2)
+          pure (PBin AluAdd ty hi (PBin AluAdd ty (PVar a) (PVar a)))
+
+-- A test for nonzero is the value itself precisely for a one-bit range.
+widenBit : (UOpId -> Maybe UOpNode) -> Width -> Signedness ->
+           UOpId -> UOpId -> UOpId -> UOpId -> Maybe PeepExpr
+widenBit g w s x y t f = do
+  guard (getIntC g t == Just (w, s, 1) && getIntC g f == Just (w, s, 0))
+  (v, z) <- (map (x,) (getIntC g y)) <|> (map (y,) (getIntC g x))
+  (TInt b Unsigned, [_, k], InstAlu op) <- map viewNode (g v) | _ => Nothing
+  guard (z == (b, Unsigned, 0) && widthBits b < widthBits w)
+  let one = getIntC g k
+  guard ((op == AluAnd && one == Just (b, Unsigned, 1)) ||
+         (op == AluShrU && one == Just (b, Unsigned, cast (minus (widthBits b) 1))))
+  pure (PCast CastZExt (TInt w s) (PVar v))
+
 public export tryPeepNodeWith : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> (UOpId -> Maybe UOpNode) -> UOpNode -> UOpNode -> Maybe PeepExpr
 tryPeepNodeWith gO res g ndOrig nd = case (nd.instr, nd.ty, nd.src) of
-  (InstAlu op, TInt w s, [x, y]) => if op == AluOr then tryBitMaskSelect g nd.ty x y
-    else do
+  (InstAlu op, TInt w s, [x, y]) => integerRecipe g w s op x y <|>
+    if op == AluOr then tryBitMaskSelect g nd.ty x y else do
       guard (aluRequiresNonZero op)
       (dw, ds, d) <- getIntC g y
       guard (dw == w && ds == s)
@@ -256,7 +341,7 @@ tryPeepNodeWith gO res g ndOrig nd = case (nd.instr, nd.ty, nd.src) of
   (InstWhere, TInt w s, [c, t, f]) => do
     (TBool, [x,y], InstAlu op) <- map viewNode (g c) | _ => Nothing
     let zero = \u => getIntC g u == Just (w, s, 0)
-    case s of
+    if op == AluNe then widenBit g w s x y t f else case s of
       Signed => do
         guard (op == AluSLt || op == AluSLe)
         v <- (guard (zero y && f == x && isOpSrc g t AluNeg [x]) $> PVar x) <|>

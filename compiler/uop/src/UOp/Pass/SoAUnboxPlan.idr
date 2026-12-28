@@ -344,9 +344,16 @@ bodyNodeCleanST gi bodyR rootId termId bn =
         _ => False
     _ => pure False
 
-export
-literalExtentST : STMap UOpId s UOpNode -> UOpId -> ST s (Maybe Integer)
-literalExtentST nodes u = map (>>= extentLiteralVal) (lookupNatMap nodes u)
+-- A zero extension preserves the source bits regardless of its signedness.
+-- Bound each axis before checking the product against both layouts.
+extentUpperST : STGraphIndex s -> UOpId -> ST s (Maybe Integer)
+extentUpperST gi u = do
+  Just nd <- lookupNatMap gi.nodeMap u | Nothing => pure Nothing
+  case (nd.instr, nd.src, nd.ty) of
+    (InstCast CastZExt, [x], TInt W64 Signed) => do
+      Just (TInt w _) <- lookupValueTyST gi.nodeMap gi.argMap x | _ => pure Nothing
+      pure (Just (widthMod w - 1))
+    _ => pure (extentLiteralVal nd)
 
 -- Reuse A6's target-exact `Layout.flatProductElemStride` & `InlineUtil.fitsExtentsM`.
 preservesExtentST : {rank : Nat} -> Maybe LayoutTable -> STGraphIndex s -> Columns rank -> Ty -> Ty ->
@@ -358,7 +365,7 @@ preservesExtentST place gi layout arr el exts (c :: cs) = do
       capacity = foldl (\n, col => min n (limit col)) (min original first) cs
   ifST (first == original && capacity == original)
        (pure True)
-       (fitsExtentsM (literalExtentST gi.nodeMap) capacity exts)
+       (fitsExtentsM (extentUpperST gi) capacity exts)
   where
     limit : SoAColumn -> Integer
     limit col = allocationLimit (arrayHeaderBytes (columnTy layout col.scalarTy)) (tySize col.scalarTy)
