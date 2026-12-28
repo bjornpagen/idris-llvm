@@ -107,10 +107,10 @@ retargetLambdaToClosureCtor sumId ctorId isZeroCap nd =
     then recipeNode nd.nodeId nd.home (PKConst (CAtom sumId ctorId))
     else (mkStmtNode nd.nodeId (TSum sumId) nd.home nd.src (InstCon sumId ctorId FreshCell)).node
 
-public export
-rewriteApplyToCall : FnId -> UOpNode -> UOpNode
-rewriteApplyToCall dispatcher nd =
-  (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstCall dispatcher)).node
+export
+rewriteApplyToCall : FnId -> List UOpId -> UOpNode -> UOpNode
+rewriteApplyToCall callee inputs nd =
+  (mkStmtNode nd.nodeId nd.ty nd.home inputs (InstCall callee)).node
 
 public export
 pruneCaptureNode : List UOpId -> UOpNode -> UOpNode

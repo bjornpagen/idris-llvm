@@ -41,12 +41,15 @@ liveCaptures fg regions =
     forEachST fg.nodes (\n => case target n of
       Nothing => forEachST n.src (\u => whenST (within cap u) (ignore (pushSTVec seeds u)))
       Just r => whenJustST !(lookupST regions r) (\br =>
-        forEachST (zip (drop (minus (length br.args) (length n.src)) br.args) n.src) (\(a, u) => insertST edges a.argId u)))
+        forEachST (zip (drop (minus (length br.args) (length n.src)) br.args) n.src) (\(a, u) => do
+          insertST edges a.argId u
+          -- A retained linear slot also keeps its source in every enclosing environment.
+          whenST (classifyCapture (argSpec a) == LinearCap) (ignore (pushSTVec seeds a.argId)))))
     res <- visitOnceCheckedST cap !(toListSTVec seeds) (\u =>
       map (maybe [] (\v => if within cap v then [v] else [])) (lookupST edges u))
     pure (either (const Nothing) Just res)
 
--- Never prune unused Unique or strictly-linear captures (Bug #10a).
+-- The same projection supplies the captured operands and the lifted parameters.
 project : STMap RegionId s RegionNode -> Maybe (VisitedView UOpId s) ->
           UOpNode -> RegionId -> Nat -> ST s (Either VerifyError (UOpNode, List BlockArg))
 project regions live n r arity = do
@@ -57,8 +60,7 @@ project regions live n r arity = do
     else case live of
       Nothing => pure (Right (n, caps))
       Just demand => do
-        kept <- filterListST (\(_, a) =>
-          ifST (classifyCapture (a.argTy, a.argMode) == LinearCap) (pure True) (memberVisited demand a.argId)) (zip n.src caps)
+        kept <- filterListST (memberVisited demand . argId . snd) (zip n.src caps)
         if length kept == length caps then pure (Right (n, caps))
           else let (xs, ps) = unzip kept
                in insertST regions r ({args := params ++ ps} body) >> pure (Right (pruneCaptureNode xs n, ps))
@@ -72,8 +74,9 @@ record FamilyRow where
 liftedNameFor : Nat -> UOpId -> String
 liftedNameFor i u = "__idris_lam_" ++ show i ++ "_" ++ show u
 
-collectFn : STRef s (Bound Functions) -> STNatMap s FamilyRow -> Nat -> FnGraph -> ST s (Either VerifyError FnGraph)
-collectFn supply families i fg =
+collectFn : STRef s (Bound Functions) -> STNatMap s FamilyRow -> STMap FnId s (List LambdaSite) ->
+            Nat -> FnGraph -> ST s (Either VerifyError FnGraph)
+collectFn supply families bySource i fg =
   if not (needsCollection fg) then pure (Right fg) else map (mapFst (ErrInFunction fg.fnName)) $ do
     regions <- loadRgnTblST fg.regions
     live <- liveCaptures fg regions
@@ -88,31 +91,72 @@ collectFn supply families i fg =
     collect regions limit live nd = case nd.instr of
       InstLambda cid r => do
         Just row <- lookupST families cid | Nothing => pure (Left (ErrClosureSigMismatch nd.nodeId cid ClosUndeclaredLambda))
-        Right (_, ps) <- project regions live nd r (length row.family.sig.argParams) | Left err => pure (Left err)
+        Right (lam, ps) <- project regions live nd r (length row.family.sig.argParams) | Left err => pure (Left err)
         Right depth <- regionDepthST limit regions fg.root r | Left err => pure (Left err)
         fn <- allotST supply
-        let site = MkLambdaSite fg.fnId cid depth row.nextTag nd.nodeId r fn (liftedNameFor i nd.nodeId) (map argSpec ps)
+        let site = MkLambdaSite fg.fnId cid depth row.nextTag lam.nodeId r fn (liftedNameFor i lam.nodeId) (map argSpec ps)
+        consNatMap bySource fg.fnId site
         insertST families cid ({ nextTag $= S, family->sites $= (site ::) } row)
-        pure (Right nd)
+        pure (Right lam)
       InstMemoDelay _ r => map (map fst) (project regions live nd r 0)
       _ => pure (Right nd)
 
-resolveFn : STNatMap s FamilyRow -> FnGraph -> ST s (Either VerifyError FnGraph)
-resolveFn families fg =
+-- A singleton flow set does not expose an environment. Only a concrete
+-- constructor in this block can supply repeatable operands to its worker.
+data Exposed : Type where
+  LocalSite : RegionId -> (site : LambdaSite) -> List UOpId ->
+              (0 reusable : allList (\p => classifyCapture p /= LinearCap) site.capParams = True) -> Exposed
+
+expose : RegionId -> LambdaSite -> List UOpId -> Maybe Exposed
+expose home site xs with (allList (\p => classifyCapture p /= LinearCap) site.capParams) proof ok
+  _ | True = Just (LocalSite home site xs ok)
+  _ | False = Nothing
+
+resolveFn : STNatMap s FamilyRow -> STMap FnId s (List LambdaSite) -> FnGraph -> ST s (Either VerifyError FnGraph)
+resolveFn families bySource fg =
   if not (anyList (\n => n.op == OpApply) fg.nodes) then pure (Right fg)
   else map (mapFst (ErrInFunction fg.fnName)) $ do
     defs <- definitionTableST fg
-    Right _ <- mapCheckedST (\nd => case nd.instr of
-      InstApply => case nd.src of
-        u :: _ => do
+    regions <- loadRgnTblST fg.regions
+    known <- newSTTable {a = Exposed} (definitionCapacity fg)
+    forEachST !(lookupNatMapOr bySource fg.fnId []) (\site => do
+      Just (Result n) <- lookupST defs site.lamNodeId | _ => pure ()
+      whenJustST (expose n.home site n.src) (insertST known n.nodeId))
+    -- Carry a returned constructor through its exact parameter substitution.
+    -- The first call still executes, even if none of its results stay live.
+    let carry : UOpNode -> LambdaSite -> List UOpId -> ST s ()
+        carry n site inputs = do
+          let TClosure _ = n.ty | _ => pure ()
+          Just body <- lookupST regions site.bodyRgn | _ => pure ()
+          True <- pure (allList (\a => a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) body.args)
+            | False => pure ()
+          Just (Result ret) <- lookupST defs body.term | _ => pure ()
+          let (InstReturn, [v]) = (ret.instr, ret.src) | _ => pure ()
+          Just (LocalSite h inner caps reusable) <- lookupST known v | _ => pure ()
+          True <- pure (h == body.rgnId && inner.lamNodeId == v) | False => pure ()
+          let subst = SM.fromList (zip body.params inputs)
+          Just xs <- pure (traverse (\u => SM.lookup u subst) caps) | _ => pure ()
+          insertST known n.nodeId (LocalSite n.home inner xs reusable)
+        visit : UOpId -> ST s (Either VerifyError ())
+        visit uid = do
+          Just (Result n) <- lookupST defs uid | _ => pure (Left (ErrMissingNode uid))
+          let InstApply = n.instr | _ => pure (Right ())
+          let u :: args = n.src | [] => pure (Left (ErrTypeMismatch uid (TCRInvalidApplyTarget [])))
           Just val <- lookupST defs u | Nothing => pure (Left (ErrMissingNode u))
-          let TClosure cid = defTy val | ty => pure (Left (ErrTypeMismatch nd.nodeId (TCRInvalidApplyTarget [ty])))
-          Just row <- lookupST families cid | Nothing => pure (Left (ErrClosureSigMismatch nd.nodeId cid ClosUndeclaredApply))
-          insertST families cid ({ calls $= S } row)
+          let TClosure cid = defTy val | ty => pure (Left (ErrTypeMismatch uid (TCRInvalidApplyTarget [ty])))
+          Just row <- lookupST families cid | Nothing => pure (Left (ErrClosureSigMismatch uid cid ClosUndeclaredApply))
+          case !(lookupST known u) of
+            Just (LocalSite h site caps _) => ifST (h == n.home && site.closId == cid) (do
+              let inputs = args ++ caps
+              insertST defs uid (Result (rewriteApplyToCall site.lifted inputs n))
+              carry n site inputs) (insertST families cid ({ calls $= S } row))
+            Nothing => insertST families cid ({ calls $= S } row)
           pure (Right ())
-        [] => pure (Left (ErrTypeMismatch nd.nodeId (TCRInvalidApplyTarget [])))
-      _ => pure (Right ())) fg.nodes | Left err => pure (Left err)
-    pure (Right fg)
+    Right _ <- mapCheckedST (mapCheckedST visit . (.stmts)) fg.regions | Left err => pure (Left err)
+    nodes <- mapListST (\n => do
+      Just (Result v) <- lookupST defs n.nodeId | _ => pure n
+      pure v) fg.nodes
+    pure (Right (withGraphNodes nodes fg))
 
 trackedClos : Ty -> Maybe Nat
 trackedClos (TClosure c) = Just c
@@ -138,8 +182,9 @@ mutual
 
 -- Single monovariant 0-CFA engine. Exhausting the finite-domain worklist marks
 -- unresolved closure families opaque (Bug #10b).
-partitionDispatches : UIRModule -> List ResolvedFamily -> ST s (UIRModule, List ResolvedFamily)
-partitionDispatches m families = do
+partitionDispatches : UIRModule -> List ResolvedFamily -> STMap FnId s (List LambdaSite) ->
+                      ST s (UIRModule, List ResolvedFamily)
+partitionDispatches m families bySource = do
   let nClos = length families
       famArr = slotsOf (map (\f => (f, slotsOf f.sites, length f.sig.argParams)) families)
   adj <- newSTVec {a = List Nat} 128
@@ -162,9 +207,7 @@ partitionDispatches m families = do
           modifySTRef sumFields (SM.insert k i)
           pure i
   forEachST m.sums (\(_, cs) => forEachST cs (\fs => forEachST fs markComp))
-  bySource <- newSTTable {a = List LambdaSite} m.nextFn
   forEachST families (\f => do
-    forEachST f.sites (\site => consNatMap bySource site.source site)
     forEachST f.sig.argParams (\(at, _) => do
       markComp at
       whenJustST (trackedClos at) (\ac => setBitST opaque f.closId >> setBitST opaque ac))
@@ -302,7 +345,7 @@ partitionDispatches m families = do
     ifST (null es) (pure fg) $ do
       tbl <- newSTTable (definitionCapacity fg)
       forEachST es (uncurry (insertST tbl))
-      ns <- mapListST (\nd => map (maybe nd (`rewriteApplyToCall` nd)) (lookupST tbl nd.nodeId)) fg.nodes
+      ns <- mapListST (\nd => map (maybe nd (\fn => rewriteApplyToCall fn nd.src nd)) (lookupST tbl nd.nodeId)) fg.nodes
       pure (withGraphNodes ns fg)) m.fns
   full <- filterListST (testBitST usedFull . (.closId)) families
   pure ({ fns := rewritten, nextFn := !(readSTRef supply) } m, full ++ !(toListSTVec narrowedVec))
@@ -318,21 +361,22 @@ collectPlan input = do
       applied = declared && anyList (anyList (\n => n.op == OpApply) . (.nodes)) m.fns
   supply <- newSTRef m.nextFn
   families <- newSTNatMap (length m.closures)
+  bySource <- newSTTable {a = List LambdaSite} m.nextFn
   forEachST (indexFrom 0 m.closures) (\(cid, sig) => do
     fn <- allotST supply
     insertST families cid (Row (MkResolvedFamily cid (start + cid) fn (dispatchNameFor cid) sig []) 0 0))
   let collect : Nat -> List FnGraph -> List FnGraph -> ST s (Either VerifyError (List FnGraph))
       collect _ rev [] = pure (Right (reverse rev))
       collect i rev (f :: fs) = do
-        Right g <- collectFn supply families i f | Left err => pure (Left err)
+        Right g <- collectFn supply families bySource i f | Left err => pure (Left err)
         collect (S i) (g :: rev) fs
   Right prepared <- collect 0 [] m.fns | Left e => pure (Left e)
-  Right originals <- ifST applied (mapCheckedST (resolveFn families) prepared) (pure (Right prepared)) | Left e => pure (Left e)
+  Right originals <- ifST applied (mapCheckedST (resolveFn families bySource) prepared) (pure (Right prepared)) | Left e => pure (Left e)
   rows <- valuesNatMap families
   end <- readSTRef supply
   let fams = map (\row => {sites $= reverse} row.family) rows
       totalCalls = foldl (\n, row => n + row.calls) 0 rows
       issued = { fns := originals, nextFn := end } m
   ifST (totalCalls == 0) (pure (Right (issued, fams, [], 0))) $ do
-    (dispatched, workers) <- partitionDispatches issued fams
+    (dispatched, workers) <- partitionDispatches issued fams bySource
     pure (Right (dispatched, fams, workers, totalCalls))

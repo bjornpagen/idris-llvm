@@ -1,20 +1,16 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Contract witnesses for `Front.Lower.CheckedRewrite` against live `main`
-||| `Core.Context.Defs`, `Front.Lower.Audit.isProofTermTrusted`, `Front.Lower.FnSig`,
-||| `Front.Builder`, `UOp.Arena`, and `UOp.Effects`.
 module Main
 
-import Algebra
-import Core.Case.CaseTree
 import Core.Context
 import Core.Core
-import Core.Env
+import Core.Directory
 import Core.FC
 import Core.Name
 import Core.Name.Ident
 import Core.Name.Namespace
 import Core.Name.Scoped
+import Core.Options
 import Core.Primitives.Names
 import Core.TT
 import Core.TT.Binder
@@ -26,19 +22,24 @@ import Data.List
 import Data.Maybe
 import Data.SortedMap
 import Data.Stream
+import Data.String
+import Decidable.Decidable
 import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
 import Front.Lower.CheckedRewrite
 import Front.Lower.Env
 import Front.Lower.State
-import Front.Lower.Unify
+import Front.Prims.Hooks
 import Front.Prims.Types
+import Front.Worker
+import Idris.Error
+import Idris.Package.Types
+import Idris.REPL.Opts
+import Idris.SetOptions
+import Idris.Snapshot
 import Idris.Syntax
-import Libraries.Data.IntMap
 import Libraries.Data.NameMap
-import Libraries.Data.NatSet
-import Libraries.Data.WithDefault
 import System
 import UOp.Arena
 import UOp.Bits
@@ -50,60 +51,36 @@ import UOp.Types
 
 %default covering
 
-------------------------------------------------------------------------
--- Fixture Builders for Real Core.Context.Defs & FnBuilder Witnesses
-------------------------------------------------------------------------
+-- Even at identical ABI a worker cannot change owner, calling convention or body.
+sameWorker : {d : Declaration w gd} -> {0 runsIO : Bool} -> Specialized d runsIO b -> Specialized d runsIO b
+sameWorker p = p
 
-fc0, fcMain : FC
-fc0    = EmptyFC
-fcMain = MkFC (PhysicalIdrSrc (nsAsModuleIdent mainNS)) (1, 0) (1, 1)
+failing "between"
+  changeMode : {d : Declaration w gd} -> Specialized d True b -> Specialized d False b
+  changeMode p = sameWorker p
+
+failing "between"
+  changeBody : {d : Declaration w gd} -> Specialized d runsIO b -> Specialized d runsIO other
+  changeBody p = sameWorker p
+
+failing "between"
+  changeOwner : {d, d' : Declaration w gd} -> Specialized d runsIO b -> Specialized d' runsIO b
+  changeOwner p = sameWorker p
+
+fc0 : FC
+fc0 = EmptyFC
 mkNSName : {auto c : Ref Ctxt Defs} -> Namespace -> String -> Core Name
 mkNSName ns s = pure (NS ns (UN (Basic !(intern s))))
 mkN : {auto c : Ref Ctxt Defs} -> String -> Core Name
 mkN = mkNSName mainNS
-eqTyCon, hetTyCon, reflCon : Name
-eqTyCon  = NS builtinNS (knownUN KEqual)
-hetTyCon = NS builtinNS (knownUN KHeteroEq)
-reflCon  = NS builtinNS (knownUN KRefl)
 
-addDefAt : {auto c : Ref Ctxt Defs} -> FC -> Name -> ClosedTerm -> Def -> List Name -> Bool -> Totality -> Core ()
-addDefAt fc nm ty def refs esc tot =
-  ignore (addDef nm (MkGlobalDef fc nm ty NatSet.empty NatSet.empty top [] (specified Export) tot esc []
-                       (Just (map (, False) refs)) False False True def [] OwnDefinition))
-addRealDef : {auto c : Ref Ctxt Defs} -> Name -> ClosedTerm -> Def -> List Name -> Bool -> Totality -> Core ()
-addRealDef = addDefAt fcMain
-totOK, totPartial, totNonCov : Totality
-totOK      = MkTotality IsTerminating IsCovering
-totPartial = MkTotality (NotTerminating (RecPath [])) IsCovering
-totNonCov  = MkTotality IsTerminating (MissingCases [])
-x0, x1, x2, x3 : Name
-x0 = MN (known Kx) 0; x1 = MN (known Kx) 1; x2 = MN (known Kx) 2; x3 = MN (known Kx) 3
-bodyPM : (sc : Scope) -> Term sc -> Def
-bodyPM sc rhs = PMDef defaultPI sc (LiveBody (STerm 0 rhs) [])
-dummyPM : Scope -> Def
-dummyPM sc = bodyPM sc (Erased fc0 Placeholder)
-addPM : {auto c : Ref Ctxt Defs} -> Name -> ClosedTerm -> Scope -> List Name -> Core ()
-addPM nm ty sc refs = addRealDef nm ty (dummyPM sc) refs False totOK
+tInt : ClosedTerm
+tInt = PrimVal fc0 (PrT IntType)
 
-piB : RigCount -> Term vs -> Term (MN (known Kx) 0 :: vs) -> Term vs
-piB rig dom sc = Bind fc0 (MN (known Kx) 0) (Pi fc0 rig Explicit dom) sc
-ap1 : Name -> Term vs -> Term vs
-ap1 fn a = App fc0 (Ref fc0 Func fn) a
-app2 : Term vs -> Term vs -> Term vs -> Term vs
-app2 f a b = App fc0 (App fc0 f a) b
-app3 : Term vs -> Term vs -> Term vs -> Term vs -> Term vs
-app3 f a b c = App fc0 (app2 f a b) c
-app4 : Term vs -> Term vs -> Term vs -> Term vs -> Term vs -> Term vs
-app4 f a b c d = App fc0 (app3 f a b c) d
-eqTm : Term vs -> Term vs -> Term vs -> Term vs
-eqTm ty l r = app4 (Ref fc0 (TyCon 4) eqTyCon) ty ty l r
-tType, tInt : Term vs
-tType = TType fc0 (MN (known Kx) 0)
-tInt  = PrimVal fc0 (PrT IntType)
-loc0 : Term (a :: vs); loc0 = Local fc0 Nothing 0 First
-loc1 : Term (a :: b :: vs); loc1 = Local fc0 Nothing 1 (Later First)
-loc2 : Term (a :: b :: c :: vs); loc2 = Local fc0 Nothing 2 (Later (Later First))
-loc3 : Term (a :: b :: c :: d :: vs); loc3 = Local fc0 Nothing 3 (Later (Later (Later First)))
+-- An invalid RHS is a hard refusal. An ordinary non-match still returns Right Nothing.
+invalidRhs : String -> Either FrontErr a -> Bool
+invalidRhs expected (Left (ErrDiag (MkDiag (MkRefusal RefUnsupported why _) _))) = why == expected
+invalidRhs _ _ = False
 
 checkCases : List (String, Bool) -> IO (Nat, Nat)
 checkCases cases = do
@@ -115,13 +92,6 @@ isRejectKind : RejectKind -> Either RewriteReject a -> Bool
 isRejectKind k = hasReject (== k)
 nestSPat : Name -> Nat -> FOPat -> FOPat
 nestSPat n k p = index k (iterate (\x => pCon n [] [x]) p)
-nestSTerm : Name -> Nat -> Term vs -> Term vs
-nestSTerm n k t = index k (iterate (App fc0 (Ref fc0 (DataCon 1 1) n)) t)
-
-------------------------------------------------------------------------
--- 1. Pure Graph, Unification, Purity, First-Order & Boundary Witnesses
-------------------------------------------------------------------------
-
 expectedPureCount, expectedAdmCount, expectedW5Count, expectedTotalCount : Nat
 expectedPureCount = 11; expectedAdmCount = 41; expectedW5Count = 16; expectedTotalCount = 68
 
@@ -151,17 +121,32 @@ packW5 : List Bool -> List (String, Bool)
 packW5 bs = if length bs == expectedW5Count then zip w5Labels bs else map (\l => (l, False)) w5Labels
 fn : Nat -> String -> List (Ty, OwnershipMode) -> Ty -> FnInfo
 fn n = MkFnInfo (fst (allot (index n (iterate (snd . allot) emptyBound))))
-dummyHooks : RewriteHooks
+dummyHooks : {0 w : CheckedWorld} -> RewriteHooks w
 dummyHooks = MkRewriteHooks (\_, _, _ => ok (Just (fn 7 "unused" [] TUnit))) (\_, _, _ => ok Nothing)
 eaInt : ErasedArg
 eaInt = MkErasedArg tInt (SAStatic tInt)
+
+-- Captures occupy physical slots but become a single lexical value.
+argumentPlan : Bool
+argumentPlan =
+  let formal : List ParamClass
+      formal = [PErased, PStatic tInt, PRuntime TStr Borrow Nothing,
+                PStaticCap tInt [TBig, TStr], PRuntime TBig Owned (Just tInt), PErased]
+      abi : List (Ty, OwnershipMode)
+      abi = [(TStr, Borrow), (TBig, Owned), (TStr, Owned), (TBig, Owned)]
+      ids = fst (initFnBuilder (fn 0 "binding" abi TUnit))
+  in isYes (decEqParams (runtimeParams formal) abi) && case (ids, bindFormals formal ids) of
+       ([a,b,c,d], Just [VErased, VStatic _, VRuntime i TStr, VStaticCap _ [(j,TBig),(k,TStr)], VRefined l TBig _, VErased]) =>
+         [i,j,k,l] == ids && isNothing (bindFormals formal [a,b]) &&
+         isNothing (bindFormals formal (a :: ids)) && isNothing (bindFormals [PUnbound] [])
+       _ => False
 
 denseEdges : Name -> List Name -> List (Name, List Name)
 denseEdges _ [] = []
 denseEdges h (x :: xs) = (x, if isNil xs then [h] else xs) :: denseEdges h xs
 
-runPureWitnesses : {auto c : Ref Ctxt Defs} -> Core (List (String, Bool))
-runPureWitnesses = do
+runPureWitnesses : {auto c : Ref Ctxt Defs} -> SumRegistry world -> Core (List (String, Bool))
+runPureWitnesses reg = do
   ruleH <- mkN "k12_ruleHead"
   vs <- traverse (\i => mkN ("k12_v" ++ show i)) [0..11]
   let adjMap = NameMap.fromList (denseEdges ruleH vs)
@@ -176,9 +161,7 @@ runPureWitnesses = do
       primGood = all id [primIsPureTotal (Add IntType), primIsPureTotal (Sub IntType),
                    primIsPureTotal (Mul IntType), primIsPureTotal (EQ IntType),
                    primIsPureTotal StrAppend, primIsPureTotal (Cast IntType IntegerType)]
-      sums = IntMap.insert 0 (MkSumInfo 0 ruleH [MkCtorInfo 0 ruleH 0 0 [] [] False, MkCtorInfo 0 ruleH 1 2 [False, False] [TBig, TSum 0] False] (Nominal []))
-           $ IntMap.insert 1 (MkSumInfo 1 ruleH [MkCtorInfo 1 ruleH 0 1 [False] [TClosure 0] False] (Nominal []))
-           $ IntMap.insert 2 (MkSumInfo 2 ruleH [MkCtorInfo 2 ruleH 0 1 [False] [TSum 1] False] (Nominal [])) IntMap.empty
+      sums = sumInfosMap reg
       foOk = all (isFirstOrderUOpTy sums) [TInt W64 Signed, TBig, TSum 0]
       foBad = not (any (isFirstOrderUOpTy sums) [TClosure 0, TMemo TBig, TIORef TBig, TIOArray TBig,
                 TBuffer, TBuilder, THolePtr TBig, TReuseTok, TSum 1, TSum 2, TSum 999])
@@ -223,85 +206,167 @@ runPureWitnesses = do
     , ("W4c boundaryOfInstr classifies IO/wait/exit/borrow/reset/guard/suspension from UOp.Effects", bInstrOk)
     ]
 
-------------------------------------------------------------------------
--- 2. Live Core.Context.Defs Admission & Single-Kernel Witnesses
-------------------------------------------------------------------------
+-- Build the proof ledger from the same checked images as the live terms.
+-- Every reachable edge goes through the real resolver, including omitted
+-- arguments, imported constructors and the densely shared dependency graph.
+fixtures : String
+fixtures = unlines $
+  [ "module Main", "import Builtin", "import Actions", "import Laws", "import Actions.Sub"
+  , "import Prelude.External", "import Builtin.External", "import Other.Opaque"
+  , "data NatT = ZT | ST NatT", "data BoolT = BT | BF", "data One = Only"
+  , "data ListT a = NilT | ConsT a (ListT a)", "data PairT = MkPairT One One"
+  , "rev : (0 a : Type) -> ListT a -> ListT a", "rev a xs = xs"
+  , "polyId : (0 a : Type) -> a -> a", "polyId a x = x"
+  , "data Law : (a : Type) -> a -> a -> Type where"
+  , "  MkLaw : (0 a : Type) -> (0 x, y : a) -> (0 p : x = y) -> Law a x y"
+  , "data Forged : (a : Type) -> a -> a -> Type where"
+  , "  MkForged : (0 a : Type) -> (0 x, y : a) -> (0 p : x = x) -> Forged a x y"
+  , "keepFirst : (0 a, b : Type) -> a -> b -> a", "keepFirst a b x y = x"
+  , "keepSecond : (0 a, b : Type) -> a -> b -> b", "keepSecond a b x y = y"
+  , "peelN : NatT -> NatT", "peelN x = x", "mirrorN : NatT -> NatT", "mirrorN x = x"
+  , "revLaw : (0 a : Type) -> (xs : ListT a) -> rev a (rev a xs) = xs", "revLaw a xs = Refl"
+  , "carrier : (0 a : Type) -> (x : a) -> Law a (polyId a x) x"
+  , "carrier a x = MkLaw a x x Refl"
+  , "unitId : One -> One", "unitId x = x"
+  , "linearLaw : (1 x : One) -> unitId (unitId x) = x", "linearLaw Only = Refl"
+  , "firstLaw : (0 a, b : Type) -> (x : a) -> (y : b) -> keepFirst a b x y = x"
+  , "firstLaw a b x y = Refl"
+  , "secondLaw : (0 a, b : Type) -> (x : a) -> (y : b) -> keepSecond a b x y = y"
+  , "secondLaw a b x y = Refl"
+  , "peelLaw : (x : NatT) -> peelN x = mirrorN x", "peelLaw x = Refl"
+  , "flipB : BoolT -> BoolT", "flipB BT = BF", "flipB BF = BT"
+  , "cond : (x : BoolT) -> (0 p : flipB x = x) -> flipB (flipB x) = x"
+  , "cond BT p = Refl", "cond BF p = Refl"
+  , "absentEr : (0 k : NatT) -> (x : BoolT) -> flipB (flipB x) = x"
+  , "absentEr k BT = Refl", "absentEr k BF = Refl"
+  , "absentTy : (0 a : Type) -> (x : BoolT) -> flipB (flipB x) = x"
+  , "absentTy a BT = Refl", "absentTy a BF = Refl"
+  , "emptyFn : NatT -> (0 p : BoolT) -> NatT", "emptyFn n p = n"
+  , "emptyLaw : (n : NatT) -> (0 p : BoolT) -> emptyFn n p = n", "emptyLaw n p = Refl"
+  , "familyFn : (n : NatT) -> (0 p : Law NatT n ZT) -> NatT", "familyFn n p = n"
+  , "familyLaw : (n : NatT) -> (0 p : Law NatT n ZT) -> familyFn n p = n", "familyLaw n p = Refl"
+  , "fake : (0 a : Type) -> (x : a) -> Forged a (polyId a x) x", "fake a x = MkForged a x x Refl"
+  , "het : (x : NatT) -> peelN x ~=~ x", "het x = Refl"
+  , "spec : (x : NatT) -> polyId NatT x = x", "spec x = Refl"
+  , "dupWrap : One -> PairT", "dupWrap x = MkPairT x x"
+  , "dropWrap : One -> One", "dropWrap _ = Only"
+  , "dupOnce : (1 x : One) -> dupWrap x = MkPairT x x", "dupOnce Only = Refl"
+  , "dropOnce : (1 x : One) -> dropWrap x = Only", "dropOnce Only = Refl"
+  , "dupMany : (x : One) -> dupWrap x = MkPairT x x", "dupMany x = Refl"
+  , "escapeLaw : (x : NatT) -> peelN x = x", "escapeLaw x = assert_total (escapeLaw x)"
+  , "partial", "loopLaw : (x : NatT) -> peelN x = x", "loopLaw x = loopLaw x"
+  , "partial", "missingLaw : (x : NatT) -> peelN x = x", "missingLaw ZT = Refl"
+  , "localIdem : Int -> Int", "localIdem x = x"
+  , "divLaw : (x, y : Int) -> localIdem (prim__div_Int x y) = prim__div_Int x y"
+  , "divLaw x y = Refl"
+  , "%foreign \"C:evil\"", "usesForeign : Int -> Int"
+  , "foreignLaw : (x : Int) -> localIdem (usesForeign x) = usesForeign x", "foreignLaw x = Refl"
+  , "hoWrap : (NatT -> NatT) -> NatT -> NatT", "hoWrap fn = fn"
+  , "higher : (fn : NatT -> NatT) -> hoWrap fn = fn", "higher fn = Refl"
+  , "localOk : (x : Int) -> localIdem (localIdem x) = localIdem x", "localOk x = Refl"
+  , "cross : (x : Int) -> Actions.passthrough x = x", "cross x = Refl"
+  , "wrapPass : Int -> Int", "wrapPass x = Actions.passthrough x"
+  , "viaWrap : (x : Int) -> wrapPass x = x", "viaWrap x = Laws.rule x"
+  , "wrapSub : Int -> Int", "wrapSub x = Actions.Sub.nestedPass x"
+  , "viaNested : (x : Int) -> wrapSub x = x", "viaNested x = Refl"
+  , "pulseId : Pulse -> Pulse", "pulseId x = x"
+  , "viaPrelude : (x : Pulse) -> pulseId x = x", "viaPrelude x = Refl"
+  , "viaBuiltin : (x : Int) -> localIdem (externalId x) = externalId x", "viaBuiltin x = Refl"
+  , "idOpaque : Opaque -> Opaque", "idOpaque x = x"
+  , "tyOnly : (x : Opaque) -> idOpaque x = x", "tyOnly x = Refl"
+  , "data Wrap = Wrapped Opaque", "idWrap : Wrap -> Wrap", "idWrap x = x"
+  , "wrapExt : (x : Wrap) -> idWrap x = x", "wrapExt x = Refl"
+  ] ++ concatMap (\n => [n ++ " : NatT -> NatT", n ++ " x = ZT"]) ["fnF","fnG","fnH","fnA","fnB"] ++
+  [ "failing \"between\"", "  falseId : (x : NatT) -> fnF x = x", "  falseId x = Refl"
+  , "reHead : NatT -> NatT", "reHead x = x"
+  ] ++ concatMap vertex (reverse [0..11]) ++
+  [ "reentry : (x : NatT) -> reHead x = k0 x", "reentry x = Refl"
+  , law "aIdem" "fnF (fnF x)" "fnF x", law "zIdem" "fnF (fnF x)" "fnF x"
+  , zero "aZero" "fnF (fnF ZT)" "ZT", zero "zZero" "fnF (fnF ZT)" "ZT"
+  , zero "joinZero" "fnF ZT" "ZT"
+  , law "expand" "fnF x" "fnG (fnG x)", law "fg" "fnF x" "fnG x", law "gf" "fnG x" "fnF x"
+  , law "ov1" "fnF (fnG x)" "fnA x", law "ov2" "fnG (fnH x)" "fnB x"
+  , law "ovA" (deep "fnF " "x") "fnA x", law "ovB" (deep "fnF " "x") "fnB x"
+  , law "subA" ("fnF (" ++ deep "fnG " "x" ++ ")") "fnA x", law "subB" (deep "fnG " "x") "fnB x"
+  , law "step63" (deep "fnF " "x") "fnF x", zero "zero63" (deep "fnF " "ZT") "ZT"
+  , zero "disjZ" (deep "fnF " "ZT") "fnA ZT", law "disjS" (deep "fnF " "(ST x)") "fnB x"
+  ]
+  where
+    law, zero : String -> String -> String -> String
+    law n l r = n ++ " : (x : NatT) -> " ++ l ++ " = " ++ r ++ "\n" ++ n ++ " x = Refl"
+    zero n l r = n ++ " : " ++ l ++ " = " ++ r ++ "\n" ++ n ++ " = Refl"
+    deep : String -> String -> String
+    deep f x = f ++ index 63 (iterate (\t => "(ST " ++ t ++ ")") x)
+    vertex : Nat -> List String
+    vertex i =
+      let n = "k" ++ show i
+          body = if i == 11 then "reHead x" else
+                   foldr (\j, acc => "k" ++ show j ++ " (" ++ acc ++ ")") "x" [S i..11]
+      in [n ++ " : NatT -> NatT", n ++ " x = " ++ body]
+
+fixtureWorld : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> Core CheckedWorld
+fixtureWorld = do
+  Just hosted <- coreLift (getEnv "IDRIS_LLVM_HOSTED") | Nothing => throw (InternalError "missing hosted prefix")
+  setPrefix (hosted ++ "/prefix")
+  pkgGlobalDirectory >>= addPackageSearchPath
+  addPkgDir "prelude" anyBounds
+  updateSession { noprelude := True }
+  o <- newRef ROpts (Idris.REPL.Opts.defaultOpts NoneLvl)
+  let root = nsAsModuleIdent mainNS
+      text : List (List String, String)
+      text = [ (["Main"], fixtures)
+             , (["Actions"], plain "Actions" "passthrough")
+             , (["Actions","Sub"], plain "Actions.Sub" "nestedPass")
+             , (["Builtin","External"], plain "Builtin.External" "externalId")
+             , (["Prelude","External"], "module Prelude.External\npublic export\ndata Pulse = Echo\n")
+             , (["Other","Opaque"], "module Other.Opaque\npublic export\ndata Opaque = Box\n")
+             , (["Laws"], "module Laws\nimport Builtin\nimport Actions\npublic export\nrule : (x : Int) -> passthrough x = x\nrule x = Refl\n") ]
+  buffers <- for text $ \(name, src) => do
+    ns <- mkNS name
+    buf <- coreLift (sourceFromString src)
+    pure (nsAsModuleIdent ns, (joinBy "/" name ++ ".idr", buf))
+  let snap = { overlays := SortedMap.fromList buffers } (emptySnapshot Nothing)
+  checked <- checkSnapshot snap PublishSessionOnly noExtraObservables noMemoryCache (Just root) [(root, Nothing)]
+  checked.reload
+  where
+    plain : String -> String -> String
+    plain m n = unlines ["module " ++ m, "public export", n ++ " : Int -> Int", n ++ " x = x"]
+
+admit : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+        {auto ls : Ref LSt (LowerState world)} -> List String -> Core (Either RewriteReject CheckedRuleSet)
+admit ns = traverse mkN ns >>= admitRuleSet
 
 runImportWitnesses : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                     {auto ls : Ref LSt LowerState} -> Core (List (String, Bool))
+                     {auto ls : Ref LSt (LowerState world)} -> Core (List (String, Bool))
 runImportWitnesses = do
-  modLocalId <- intern "LocalMod"; modLawsId <- intern "Laws"; modActId <- intern "Actions"
-  let modLocal = unsafeFoldModuleIdent [modLocalId]; nsLoc = miAsNamespace modLocal
-      modLaws  = unsafeFoldModuleIdent [modLawsId];  modAct = unsafeFoldModuleIdent [modActId]
-      fcLocal  = MkFC (PhysicalIdrSrc modLocal) (1, 0) (1, 10)
-      fcLaws   = MkFC (PhysicalIdrSrc modLaws) (1, 0) (1, 10)
-      fcAct    = MkFC (PhysicalIdrSrc modAct) (1, 0) (1, 10)
-      isImp    = hasReject (\case RjImportedAuthority _ => True; _ => False)
-  actPass  <- mkNSName (miAsNamespace modAct) "passthrough"; lawsRule <- mkNSName (miAsNamespace modLaws) "rule"
-  locCross <- mkNSName nsLoc "crossRule"; locWrap <- mkNSName nsLoc "wrapPass"; locTrans <- mkNSName nsLoc "transRule"
-  locPure  <- mkNSName nsLoc "localIdem"; locOkR <- mkNSName nsLoc "localOkRule"
-  subNS    <- mkNS ["Actions", "Sub"]; actSubFn <- mkNSName subNS "nestedPass"
-  locWrapS <- mkNSName nsLoc "wrapNested"; locNestR <- mkNSName nsLoc "nestedImpRule"
-  let i2i : ClosedTerm; i2i = piB top tInt (piB top tInt tInt)
-      eqPass : FC -> Name -> ClosedTerm
-      eqPass fc fn = piB top tInt (piB top tInt (eqTm tInt (app2 (Ref fc Func fn) loc1 loc0) loc1))
-  addDefAt fcAct actPass i2i (dummyPM [x0, x1]) [] False totOK
-  addDefAt fc0 actSubFn i2i (dummyPM [x0, x1]) [] False totOK
-  addDefAt fcLaws lawsRule (eqPass fcLaws actPass) (dummyPM [x0, x1]) [actPass] False totOK
-  addDefAt fcLocal locCross (eqPass fcLocal actPass) (dummyPM [x0, x1]) [actPass] False totOK
-  addDefAt fcLocal locWrap i2i (dummyPM [x0, x1]) [actPass] False totOK
-  addDefAt fcLocal locTrans (eqPass fcLocal locWrap) (dummyPM [x0, x1]) [locWrap, lawsRule] False totOK
-  addDefAt fcLocal locWrapS i2i (dummyPM [x0, x1]) [actSubFn] False totOK
-  addDefAt fcLocal locNestR (eqPass fcLocal locWrapS) (dummyPM [x0, x1]) [locWrapS] False totOK
-  addDefAt fcLocal locPure (piB top tInt tInt) (bodyPM [x0] loc0) [] False totOK
-  addDefAt fcLocal locOkR (piB top tInt (eqTm tInt (ap1 locPure (ap1 locPure loc0)) (ap1 locPure loc0))) (dummyPM [x0]) [locPure] False totOK
-  update Ctxt ({ allImported $= ([MkLoaded modLaws False (miAsNamespace modLaws) Nothing, MkLoaded modAct False (miAsNamespace modAct) Nothing] ++) })
-  update LSt ({ userMods := [modLocal] })
-  resImpStale <- admitRuleSet [lawsRule]; resImpCross <- admitRuleSet [locCross]
-  resImpTrans <- admitRuleSet [locTrans]; resImpNest  <- admitRuleSet [locNestR]; resLocOk <- admitRuleSet [locOkR]
-  absent <- mkN "absentDependency"; missing <- mkNSName nsLoc "viaAbsent"
-  addDefAt fcLocal missing (piB top tInt (eqTm tInt (ap1 locPure loc0) loc0)) (dummyPM [x0]) [locPure, absent] False totOK
-  rejectsMissing <- admitRuleSet [missing]
-  let foreignRule : String -> Def -> Core Bool
-      foreignRule root def = do
-        ns <- mkNS [root, "External"]; let mi = nsAsModuleIdent ns
-        dep <- mkNSName ns "Pulse"; rule <- mkNSName nsLoc ("via" ++ root)
-        addDefAt (MkFC (PhysicalIdrSrc mi) (1, 0) (1, 1)) dep tType def [] False totOK
-        update Ctxt ({ allImported $= (MkLoaded mi False ns Nothing ::) })
-        addDefAt fcLocal rule (piB top tInt (eqTm tInt (ap1 locPure loc0) loc0)) (dummyPM [x0]) [locPure, dep] False totOK
-        isImp <$> admitRuleSet [rule]
-  badPrelude <- foreignRule "Prelude" (TCon 0 NatSet.empty NatSet.empty defaultFlags [] (Just []) Nothing)
-  badBuiltin <- foreignRule "Builtin" (dummyPM [])
-  extTyNS <- mkNS ["Other", "Opaque"]; let extTyMI = nsAsModuleIdent extTyNS; fcExtTy = MkFC (PhysicalIdrSrc extTyMI) (1, 0) (1, 1)
-  extOpaque <- mkNSName extTyNS "Opaque"
-  addDefAt fcExtTy extOpaque tType (TCon 0 NatSet.empty NatSet.empty defaultFlags [] (Just []) Nothing) [] False totOK
-  update Ctxt ({ allImported $= (MkLoaded extTyMI False extTyNS Nothing ::) })
-  let tExtOp : {0 vs : Scope} -> Term vs; tExtOp = Ref fcExtTy (TyCon 0) extOpaque
-  locIdOp <- mkNSName nsLoc "idOpaque"; locTyOnlyR <- mkNSName nsLoc "tyOnlyExtRule"
-  addDefAt fcLocal locIdOp (piB top tExtOp tExtOp) (dummyPM [x0]) [] False totOK
-  addDefAt fcLocal locTyOnlyR (piB top tExtOp (eqTm tExtOp (ap1 locIdOp loc0) loc0)) (dummyPM [x0]) [locIdOp] False totOK
-  badTyOnly <- isImp <$> admitRuleSet [locTyOnlyR]
-  locWrapT <- mkNSName nsLoc "LocalWrap"; locWrapC <- mkNSName nsLoc "MkLocalWrap"
-  locIdW <- mkNSName nsLoc "idWrap"; locWrapR <- mkNSName nsLoc "wrapExtRule"
-  let tWrap : {0 vs : Scope} -> Term vs; tWrap = Ref fcLocal (TyCon 0) locWrapT
-  addDefAt fcLocal locWrapT tType (TCon 0 NatSet.empty NatSet.empty defaultFlags [] (Just [locWrapC]) Nothing) [] False totOK
-  addDefAt fcLocal locWrapC (piB top tExtOp tWrap) (DCon 0 1 Nothing) [] False totOK
-  addDefAt fcLocal locIdW (piB top tWrap tWrap) (dummyPM [x0]) [] False totOK
-  addDefAt fcLocal locWrapR (piB top tWrap (eqTm tWrap (ap1 locIdW loc0) loc0)) (dummyPM [x0]) [locIdW] False totOK
-  badWrapExt <- isImp <$> admitRuleSet [locWrapR]
+  let isImp = hasReject (\case RjImportedAuthority _ => True; _ => False)
+  laws <- mkNS ["Laws"]
+  imported <- mkNSName laws "rule"
+  resImpStale <- admitRuleSet [imported]
+  resImpCross <- admit ["cross"]
+  resImpTrans <- admit ["viaWrap"]
+  resImpNest <- admit ["viaNested"]
+  resLocOk <- admit ["localOk"]
+  badPrelude <- isImp <$> admit ["viaPrelude"]
+  badBuiltin <- isImp <$> admit ["viaBuiltin"]
+  badTyOnly <- isImp <$> admit ["tyOnly"]
+  badWrapExt <- isImp <$> admit ["wrapExt"]
+  localFn <- mkN "localIdem"
+  absent <- mkN "absentDependency"
+  rejectsMissing <- not <$> isProofTermTrusted (App fc0 (Ref fc0 Func localFn) (Ref fc0 Func absent))
   pure
     [ ("W2-pos8 freshly elaborated local module rule admitted with external imports present", isRight resLocOk)
-    , ("W2-neg17 imported B4/A5 .ttc rule rejected (no imported rewrite authority)", isImp resImpStale)
+    , ("W2-neg17 imported .ttc rule rejected (no imported rewrite authority)", isImp resImpStale)
     , ("W2-neg18 cross-module/orphan local rule over imported head rejected", isImp resImpCross)
     , ("W2-neg19 local rule transitively referencing imported proof/callee rejected", isImp resImpTrans)
-    , ("W2-neg20 local rule reaching nested imported sub-namespace with EmptyFC rejected", isImp resImpNest)
+    , ("W2-neg20 local rule reaching nested imported sub-namespace rejected", isImp resImpNest)
     , ("W2-neg21 external Prelude datatype confers no authority", badPrelude)
     , ("W2-neg22 external Builtin function confers no authority", badBuiltin)
-    , ("W2-neg23 missing proof dependency rejected", not (isRight rejectsMissing))
+    , ("W2-neg23 missing proof dependency rejected", rejectsMissing)
     , ("W2-neg24 type-only external datatype binder rejected", badTyOnly)
     , ("W2-neg25 local wrapper datatype over external type rejected", badWrapExt) ]
 
-runW5Rev : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt LowerState} ->
+runW5Rev : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt (LowerState world)} ->
            Name -> Name -> Either RewriteReject CheckedRuleSet -> Core (Either String (List Bool))
 runW5Rev revFn boolTy resRev = do
   Right rsRev <- pure resRev | Left _ => pure (Left "admit_rev")
@@ -315,7 +380,7 @@ runW5Rev revFn boolTy resRev = do
   Right rE <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 siteOk bMid | Left _ => pure (Left "try_expr")
   Right rT <- tryCheckedRewrite TailPos rsRev dummyHooks act0 siteOk bMid | Left _ => pure (Left "try_tail")
   bChecks <- traverse (\bk => tryCheckedRewrite ExprPos rsRev dummyHooks (crossBoundary bk act0) siteOk bMid)
-               [BRegion, BGuard, BReset, BSuspension, BBorrow, BEffect effIO, BEffect effWait, BEffect effExit, BEffect effCrash]
+               [BRegion, BGuard, BReset, BSuspension, BBorrow, BMemOrder, BEffect effIO, BEffect effWait, BEffect effExit, BEffect effCrash]
   let (uStr, bIO0) = emitConst (CStr "hi") bMid; (uI64, bWait0) = emitConst (CBits W64 Signed 1) bMid
       (uU8, bExit0) = emitConst (CBits W8 Unsigned 7) bMid; (uNz, bGrd0) = emitConst (CBits W64 Signed 0) bMid
   Right (_, bIO1)   <- pure (emitBuiltin (MkLoc "t" 2 1) SymIoPutStr [uStr] bIO0) | Left _ => pure (Left "emit_io")
@@ -327,7 +392,7 @@ runW5Rev revFn boolTy resRev = do
   stepB <- traverse (\ins => tryCheckedRewrite ExprPos rsRev dummyHooks (applyStepBoundary ins act0) siteOk bMid)
              [InstDup, InstDrop DropFull, InstReset ReleaseFields, InstReuse 0 0 RetagCell, InstMemoDelay True rootId, InstMemoForce (MkLoc "t" 2 5)]
   Right rAlt <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaBool] [uInner] (TSum 0)) bMid | Left _ => pure (Left "try_alt")
-  Right rRep <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaInt] [uInner] TBig) bMid | Left _ => pure (Left "try_rep")
+  rRep <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaInt] [uInner] TBig) bMid
   Right rFake <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 fakeRev [eaInt] [uInner] (TSum 0)) bMid | Left _ => pure (Left "try_fake")
   rw <- newRef RW (initRewriteSession rsRev)
   let ts = [tInt, Erased fc0 Placeholder]; sas = [SAStatic tInt]
@@ -338,13 +403,13 @@ runW5Rev revFn boolTy resRev = do
   pure $ Right
     [ case rE of Just ((u, _), _) => u == xsUid; _ => False
     , case rT of Just ((YieldValue u, bEnd), _) => u == xsUid && isRight (finishRoot (YieldValue u, bEnd)); _ => False
-    , all (\case Right Nothing => True; _ => False) bChecks, isNothing rAlt, isNothing rRep
+    , all (\case Right Nothing => True; _ => False) bChecks, isNothing rAlt, invalidRhs "rewrite variable binding type mismatch" rRep
     , case (expr, tail) of (Just (x, _), Just (YieldValue y, _)) => x == xsUid && y == xsUid; _ => False
-    , isNothing extra
+    , isNothing extra && argumentPlan
     , grdEmitted && all (\case Right (st, Nothing) => st.rwBoundaryResets == 1; _ => False) liveB && all (\case Right Nothing => True; _ => False) stepB
     , isNothing rFake ]
 
-runW5OrdPeel : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt LowerState} ->
+runW5OrdPeel : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt (LowerState world)} ->
                Name -> Name -> Name -> Name -> Name ->
                Either RewriteReject CheckedRuleSet -> Either RewriteReject CheckedRuleSet ->
                Either RewriteReject CheckedRuleSet -> Either RewriteReject CheckedRuleSet ->
@@ -367,27 +432,27 @@ runW5OrdPeel idFn keepFn keep2Fn peelFn mirFn resRen resKeep resKeep2 resPeel = 
   Right rOrd2 <- tryCheckedRewrite TailPos rsKeep2 dummyHooks emptyActive (MkRewriteSite fc0 keep2Fn [eaInt, eaInt] [uCrash, uExit] (TSum 0)) bOrd2 | Left _ => pure (Left "try_keep2")
   let chkOrder : UOpId -> Maybe (RegionEnd, ActiveValues) -> Bool
       chkOrder wantU (Just ((YieldValue u, bFin), _)) = case finishRoot (YieldValue u, bFin) of
-        Right fg => case fg.regions of [rgn] => u == wantU && rgn.stmts == [uCrash, uExit]; _ => False
+        Right fg => case (bodyGraph fg).regions of [rgn] => u == wantU && rgn.stmts == [uCrash, uExit]; _ => False
         Left _ => False
       chkOrder _ _ = False
   ([xsUid], bInit) <- pure (initFnBuilder (fn 0 "test_peel" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_peel")
   Right (stPE, rPeelE) <- applyRewriteKernel ExprPos rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit emptyRewriteStats | Left _ => pure (Left "kernel_peelE")
   Right (stPT, rPeelT) <- applyRewriteKernel TailPos rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit stPE | Left _ => pure (Left "kernel_peelT")
-  Right rPeelBor <- tryCheckedRewrite TailPos rsPeel borHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit | Left _ => pure (Left "try_peelBor")
-  let rhsSubstOk = (case rPeelE of Just ((uM, bM), _) => either (const False) (\fg => any (\nd => nd.instr == InstCall mirInfo.fnId && nd.src == [xsUid]) fg.nodes) (finishRoot (YieldValue uM, bM)); Nothing => False)
+  rPeelBor <- tryCheckedRewrite TailPos rsPeel borHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit
+  let rhsSubstOk = (case rPeelE of Just ((uM, bM), _) => either (const False) (\fg => any (\nd => nd.instr == InstCall mirInfo.fnId && nd.src == [xsUid]) (bodyGraph fg).nodes) (finishRoot (YieldValue uM, bM)); Nothing => False)
         && (case rPeelT of Just ((TailTo fi us, bM), _) => fi.fnId == mirInfo.fnId && fi.mangledName == mirInfo.mangledName && us == [xsUid] && isRight (finishRoot (TailTo fi us, bM)); _ => False)
         && stPT.rwAttempts == 2 && stPT.rwMatches == 2 && stPT.rwExprRewrites == 1 && stPT.rwTailRewrites == 1
-  pure $ Right [okHO, chkOrder uCrash rOrd1, chkOrder uExit rOrd2, isNothing rPeelBor, rhsSubstOk]
+  pure $ Right [okHO, chkOrder uCrash rOrd1, chkOrder uExit rOrd2, invalidRhs ("rewrite callee " ++ show mirFn ++ " ABI mismatch") rPeelBor, rhsSubstOk]
 
-runW5TriZ : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt LowerState} ->
-            Name -> Name -> Either RewriteReject CheckedRuleSet ->
+runW5TriZ : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt (LowerState world)} ->
+            CtorInfo -> Name -> Name -> Either RewriteReject CheckedRuleSet ->
             Either RewriteReject CheckedRuleSet -> Either RewriteReject CheckedRuleSet ->
             Core (Either String (List Bool))
-runW5TriZ zCon fFn resJ12 resTriA resTriB = do
+runW5TriZ zCtor zCon fFn resJ12 resTriA resTriB = do
   Right rsJoin <- pure resJ12 | Left _ => pure (Left "admit_join")
   Right rsTriA <- pure resTriA | Left _ => pure (Left "admit_triA")
   Right rsTriB <- pure resTriB | Left _ => pure (Left "admit_triB")
-  let zCtor = MkCtorInfo 0 zCon 0 0 [] [] False; fInfo = fn 4 "idr_f" [(TSum 0, Owned)] (TSum 0)
+  let fInfo = fn 4 "idr_f" [(TSum 0, Owned)] (TSum 0)
       zHooks = MkRewriteHooks (\_, fn, _ => ok (if fn == fFn then Just fInfo else Nothing)) (\_, cn, _ => ok (if cn == zCon then Just zCtor else Nothing))
       zTm : ClosedTerm; zTm = Ref fc0 (DataCon 0 0) zCon
       bTri0 = snd (initFnBuilder (fn 0 "test_tri" [] (TSum 0)))
@@ -415,154 +480,32 @@ runW5TriZ zCon fFn resJ12 resTriA resTriB = do
   pure $ Right [triSame, isJust rZ && isJust rPrev]
 
 runCompilerNativeWitnesses : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                             {auto ls : Ref LSt LowerState} -> Core (List (String, Bool), List (String, Bool))
-runCompilerNativeWitnesses = do
-  update LSt ({ userMods := [nsAsModuleIdent mainNS] })
-  let fcBuiltin = MkFC (PhysicalIdrSrc (nsAsModuleIdent builtinNS)) (1, 0) (1, 1)
-  for_ [eqTyCon, hetTyCon] $ \tn => addDefAt fcBuiltin tn (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 tType))))
-    (TCon 4 NatSet.empty NatSet.empty defaultFlags [] (Just [reflCon]) Nothing) [] False totOK
-  addDefAt fcBuiltin reflCon (piB erased tType (piB erased loc0 (eqTm loc1 loc0 loc0)))
-    (DCon 0 2 Nothing) [eqTyCon] False totOK
-  natTy <- mkN "NatT"; listTy <- mkN "ListT"; boolTy <- mkN "BoolT"; pairTy <- mkN "PairT"
-  zCon <- mkN "ZT"; sCon <- mkN "ST"; pairCon <- mkN "MkPairT"; natPairCon <- mkN "MkNatPair"
-  addRealDef natTy tType (TCon 0 NatSet.empty NatSet.empty defaultFlags [] (Just [zCon, sCon]) Nothing) [] False totOK
-  addRealDef boolTy tType (TCon 0 NatSet.empty NatSet.empty defaultFlags [] (Just []) Nothing) [] False totOK
-  addRealDef listTy (piB top tType tType) (TCon 1 NatSet.empty NatSet.empty defaultFlags [] (Just []) Nothing) [] False totOK
-  addRealDef pairTy (piB top tType (piB top tType tType)) (TCon 2 NatSet.empty NatSet.empty defaultFlags [] (Just [pairCon]) Nothing) [] False totOK
-  addRealDef zCon (Ref fc0 (TyCon 0) natTy) (DCon 0 0 Nothing) [natTy] False totOK
-  addRealDef sCon (piB top (Ref fc0 (TyCon 0) natTy) (Ref fc0 (TyCon 0) natTy)) (DCon 1 1 Nothing) [natTy] False totOK
-  addRealDef pairCon (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 (app2 (Ref fc0 (TyCon 2) pairTy) loc3 loc2))))) (DCon 0 4 Nothing) [pairTy] False totOK
-  addRealDef natPairCon (piB top (Ref fc0 (TyCon 0) natTy) (piB top (Ref fc0 (TyCon 0) natTy) (app2 (Ref fc0 (TyCon 2) pairTy) (Ref fc0 (TyCon 0) natTy) (Ref fc0 (TyCon 0) natTy)))) (DCon 1 2 Nothing) [pairTy, natTy] False totOK
-  let tNat : {0 vs : Scope} -> Term vs; tNat = Ref fc0 (TyCon 0) natTy
-      tBool : {0 vs : Scope} -> Term vs; tBool = Ref fc0 (TyCon 0) boolTy
-      tList : {0 vs : Scope} -> Term vs -> Term vs; tList a = App fc0 (Ref fc0 (TyCon 1) listTy) a
-      tPair : {0 vs : Scope} -> Term vs -> Term vs -> Term vs; tPair a b = app2 (Ref fc0 (TyCon 2) pairTy) a b
-      zTm : {0 vs : Scope} -> Term vs; zTm = Ref fc0 (DataCon 0 0) zCon
-  revFn <- mkN "rev"; idFn <- mkN "polyId"; flipFn <- mkN "flipB"; keepFn <- mkN "keepFirst"; keep2Fn <- mkN "keepSecond"
-  dupFn <- mkN "dupWrap"; dropFn <- mkN "dropWrap"; hoFn <- mkN "hoWrap"
-  fFn <- mkN "fnF"; gFn <- mkN "fnG"; hFn <- mkN "fnH"; aFn <- mkN "fnA"; bFn <- mkN "fnB"
+                             {auto ls : Ref LSt (LowerState world)} -> CtorInfo -> Core (List (String, Bool), List (String, Bool))
+runCompilerNativeWitnesses zCtor = do
+  revFn <- mkN "rev"; boolTy <- mkN "BoolT"; idFn <- mkN "polyId"
+  keepFn <- mkN "keepFirst"; keep2Fn <- mkN "keepSecond"
   peelFn <- mkN "peelN"; mirFn <- mkN "mirrorN"
-  addRealDef revFn (piB erased tType (piB top (tList loc0) (tList loc1))) (bodyPM [x0,x1] loc1) [listTy] False totOK
-  addRealDef idFn (piB erased tType (piB top loc0 loc1)) (bodyPM [x0,x1] loc1) [] False totOK
-  addPM flipFn (piB top tBool tBool) [x0] [boolTy]
-  addRealDef keepFn (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 loc3)))) (bodyPM [x0,x1,x2,x3] loc2) [] False totOK
-  addRealDef keep2Fn (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 loc2)))) (bodyPM [x0,x1,x2,x3] loc3) [] False totOK
-  addPM dupFn (piB top tNat (tPair tNat tNat)) [x0] [natTy, pairTy]
-  addPM dropFn (piB top tNat tNat) [x0] [natTy]
-  addPM hoFn (piB top (piB top tNat tNat) (piB top tNat tNat)) [x0] [natTy]
-  -- The overlap heads compute the same constant, but have distinct normal forms as patterns.
-  let unary = \fn,rhs,refs => addRealDef fn (piB top tNat tNat) (bodyPM [x0] rhs) (natTy :: refs) False totOK
-  traverse_ (\fn => unary fn zTm [zCon]) [fFn, gFn, hFn, aFn, bFn]
-  traverse_ (\fn => unary fn loc0 []) [peelFn, mirFn]
-  divPrim <- mkN "primDiv"; badDivFn <- mkN "usesDiv"; forFn <- mkN "usesForeign"
-  addRealDef divPrim (piB top tInt (piB top tInt tInt)) (Builtin (Div IntType)) [] False totOK
-  addPM badDivFn (piB top tNat tNat) [x0] [natTy, divPrim]
-  addRealDef forFn (piB top tNat tNat) (ForeignDef 1 ["C:evil"]) [] False totOK
-  -- Authenticated renamed carrier vs forged reflexive carrier
-  goodCar <- mkN "RenamedLawCarrier"; goodCarC <- mkN "MkRenamedLaw"
-  badCar <- mkN "ForgedReflCarrier"; badCarC <- mkN "MkForgedRefl"
-  let carTy : ClosedTerm; carTy = piB top tType (piB top loc0 (piB top loc1 tType))
-  addRealDef goodCar carTy (TCon 3 NatSet.empty NatSet.empty defaultFlags [] (Just [goodCarC]) Nothing) [] False totOK
-  addRealDef goodCarC (piB erased tType (piB erased loc0 (piB erased loc1 (piB erased (eqTm loc2 loc1 loc0) (app3 (Ref fc0 (TyCon 3) goodCar) loc3 loc2 loc1))))) (DCon 0 4 Nothing) [goodCar] False totOK
-  addRealDef badCar carTy (TCon 3 NatSet.empty NatSet.empty defaultFlags [] (Just [badCarC]) Nothing) [] False totOK
-  addRealDef badCarC (piB erased tType (piB erased loc0 (piB erased loc1 (piB erased (eqTm loc2 loc1 loc1) (app3 (Ref fc0 (TyCon 3) badCar) loc3 loc2 loc1))))) (DCon 0 4 Nothing) [badCar] False totOK
-  -- Positive & negative rules
-  rRevRev <- mkN "r_rev_rev"; rRenamedCar <- mkN "r_renamed_carrier"; rLinRev <- mkN "r_lin_rev"
-  rKeepFirst <- mkN "r_keep_first"; rKeepSecond <- mkN "r_keep_second"; rPeelMir <- mkN "r_peel_mirror"
-  rJoin1 <- mkN "r_join_idem"; rJoin2 <- mkN "r_join_zero"
-  rTriIdemA <- mkN "a_tri_idem"; rTriFFzZ <- mkN "z_tri_ffz"; rTriFFzA <- mkN "a_tri_ffz"; rTriIdemZ <- mkN "z_tri_idem"
-  addPM rRevRev (piB erased tType (piB top (tList loc0) (eqTm (tList loc1) (app2 (Ref fc0 Func revFn) loc1 (app2 (Ref fc0 Func revFn) loc1 loc0)) loc0))) [x0, x1] [revFn, listTy]
-  addPM rRenamedCar (piB erased tType (piB top loc0 (app3 (Ref fc0 (TyCon 3) goodCar) loc1 (app2 (Ref fc0 Func idFn) loc1 loc0) loc0))) [x0, x1] [idFn, goodCar]
-  addPM rLinRev (piB erased tType (piB linear (tList loc0) (eqTm (tList loc1) (app2 (Ref fc0 Func revFn) loc1 (app2 (Ref fc0 Func revFn) loc1 loc0)) loc0))) [x0, x1] [revFn, listTy]
-  addPM rKeepFirst (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 (eqTm loc3 (app4 (Ref fc0 Func keepFn) loc3 loc2 loc1 loc0) loc1))))) [x0, x1, x2, x3] [keepFn]
-  addPM rKeepSecond (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 (eqTm loc2 (app4 (Ref fc0 Func keep2Fn) loc3 loc2 loc1 loc0) loc0))))) [x0, x1, x2, x3] [keep2Fn]
-  addPM rPeelMir (piB top tNat (eqTm tNat (ap1 peelFn loc0) (ap1 mirFn loc0))) [x0] [peelFn, mirFn, natTy]
-  let idemTy : ClosedTerm; idemTy = piB top tNat (eqTm tNat (ap1 fFn (ap1 fFn loc0)) (ap1 fFn loc0))
-      ffzTy : ClosedTerm; ffzTy = eqTm tNat (ap1 fFn (ap1 fFn zTm)) zTm
-  for_ [rJoin1,rTriIdemA,rTriIdemZ] $ \r => addPM r idemTy [x0] [fFn, natTy]
-  addPM rJoin2 (eqTm tNat (ap1 fFn zTm) zTm) [] [fFn, zCon, natTy]
-  for_ [rTriFFzZ,rTriFFzA] $ \r => addPM r ffzTy [] [fFn, zCon, natTy]
-  rCond <- mkN "r_conditional"; rAbsentEr <- mkN "r_absent_erased"; rBadCar <- mkN "r_forged_carrier"
-  rHet <- mkN "r_hetero"; rTySpec <- mkN "r_type_specialized"; rLinDup <- mkN "r_lin_dup"
-  rLinDrop <- mkN "r_lin_drop"; rAffDup <- mkN "r_affine_dup"; rUntrusted <- mkN "r_escape_proof"
-  rPartial <- mkN "r_partial_proof"; rNonCov <- mkN "r_noncov_proof"; rImpureDiv <- mkN "r_impure_div"
-  rImpureFor <- mkN "r_impure_foreign"; rHO <- mkN "r_higher_order"; rExpand <- mkN "r_expand"
-  rPrec1 <- mkN "r_prec_fg"; rPrec2 <- mkN "r_prec_gf"; rOv1 <- mkN "r_ov_fg"; rOv2 <- mkN "r_ov_gh"
-  addPM rCond (piB top tBool (piB erased (eqTm tBool (ap1 flipFn loc0) loc0) (eqTm tBool (ap1 flipFn loc1) loc1))) [x0, x1] [flipFn, boolTy]
-  addPM rAbsentEr (piB erased tNat (piB top tBool (eqTm tBool (ap1 flipFn (ap1 flipFn loc0)) loc0))) [x0, x1] [flipFn, boolTy, natTy]
-  absentTy <- mkN "absentTy"
-  addPM absentTy (piB erased tType (piB top tBool (eqTm tBool (ap1 flipFn (ap1 flipFn loc0)) loc0))) [x0, x1] [flipFn, boolTy]
-  emptyFn <- mkN "emptyFn"; emptyLaw <- mkN "emptyLaw"
-  familyFn <- mkN "familyFn"; familyLaw <- mkN "familyLaw"
-  addPM emptyFn (piB top tNat (piB erased tBool tNat)) [x0,x1] [natTy,boolTy]
-  addPM emptyLaw (piB top tNat (piB erased tBool (eqTm tNat (app2 (Ref fc0 Func emptyFn) loc1 loc0) loc1))) [x0,x1] [emptyFn]
-  let cond : {0 vs : Scope} -> Term vs -> Term vs; cond x = app3 (Ref fc0 (TyCon 3) goodCar) tNat x zTm
-  addPM familyFn (piB top tNat (piB erased (cond loc0) tNat)) [x0,x1] [natTy,goodCar]
-  addPM familyLaw (piB top tNat (piB erased (cond loc0) (eqTm tNat (app2 (Ref fc0 Func familyFn) loc1 loc0) loc1))) [x0,x1] [familyFn]
-  addPM rBadCar (piB erased tType (piB top loc0 (app3 (Ref fc0 (TyCon 3) badCar) loc1 (app2 (Ref fc0 Func idFn) loc1 loc0) loc0))) [x0, x1] [idFn, badCar]
-  addPM rHet (piB top tNat (app4 (Ref fc0 (TyCon 4) hetTyCon) tNat tNat (ap1 fFn loc0) loc0)) [x0] [fFn, natTy]
-  addPM rTySpec (piB top tNat (eqTm tNat (app2 (Ref fc0 Func idFn) tNat loc0) loc0)) [x0] [idFn, natTy]
-  addPM rLinDup (piB linear tNat (eqTm (tPair tNat tNat) (ap1 dupFn loc0) (app2 (Ref fc0 (DataCon 1 2) natPairCon) loc0 loc0))) [x0] [dupFn, natPairCon, pairTy, natTy]
-  addPM rLinDrop (piB linear tNat (eqTm tNat (ap1 dropFn loc0) zTm)) [x0] [dropFn, zCon, natTy]
-  addPM rAffDup (piB top tNat (eqTm (tPair tNat tNat) (ap1 dupFn loc0) (app2 (Ref fc0 (DataCon 1 2) natPairCon) loc0 loc0))) [x0] [dupFn, natPairCon, pairTy, natTy]
-  let fIdTy : ClosedTerm; fIdTy = piB top tNat (eqTm tNat (ap1 fFn loc0) loc0)
-  addRealDef rUntrusted fIdTy (dummyPM [x0]) [fFn, natTy] True totOK
-  addRealDef rPartial   fIdTy (dummyPM [x0]) [fFn, natTy] False totPartial
-  addRealDef rNonCov    fIdTy (dummyPM [x0]) [fFn, natTy] False totNonCov
-  addPM rImpureDiv (piB top tNat (eqTm tNat (ap1 badDivFn loc0) loc0)) [x0] [badDivFn, natTy]
-  addPM rImpureFor (piB top tNat (eqTm tNat (ap1 forFn loc0) loc0)) [x0] [forFn, natTy]
-  addPM rHO (piB top (piB top tNat tNat) (eqTm (piB top tNat tNat) (ap1 hoFn loc0) loc0)) [x0] [hoFn, natTy]
-  addPM rExpand (piB top tNat (eqTm tNat (ap1 fFn loc0) (ap1 gFn (ap1 gFn loc0)))) [x0] [fFn, gFn, natTy]
-  addPM rPrec1 (piB top tNat (eqTm tNat (ap1 fFn loc0) (ap1 gFn loc0))) [x0] [fFn, gFn, natTy]
-  addPM rPrec2 (piB top tNat (eqTm tNat (ap1 gFn loc0) (ap1 fFn loc0))) [x0] [fFn, gFn, natTy]
-  addPM rOv1 (piB top tNat (eqTm tNat (ap1 fFn (ap1 gFn loc0)) (ap1 aFn loc0))) [x0] [fFn, gFn, aFn, natTy]
-  addPM rOv2 (piB top tNat (eqTm tNat (ap1 gFn (ap1 hFn loc0)) (ap1 bFn loc0))) [x0] [gFn, hFn, bFn, natTy]
-  -- Live Defs K12 re-entry cycle & 65-equation deep overlap/disjoint/joinable sets
-  reHead <- mkN "re_lhs_head"; kNodes <- traverse (\i => mkN ("re_k" ++ show i)) [0..11]
-  unary reHead loc0 []
-  for_ (denseEdges reHead kNodes) $ \(x, refs) => unary x loc0 refs
-  rDefsK12 <- mkN "r_defs_k12_reentry"
-  let v0N = fromMaybe reHead (head' kNodes)
-  addPM rDefsK12 (piB top tNat (eqTm tNat (ap1 reHead loc0) (ap1 v0N loc0))) [x0] [reHead, v0N, natTy]
-  rDeepOv1 <- mkN "r_deep63_ov1"; rDeepOv2 <- mkN "r_deep63_ov2"
-  rDeepSub1 <- mkN "r_deep63_sub1"; rDeepSub2 <- mkN "r_deep63_sub2"
-  rDeepJ1 <- mkN "r_deep63_join_step"; rDeepJ2 <- mkN "r_deep63_join_zero63"; rDeepJ3 <- mkN "r_deep63_join_zero"
-  rDeepDj1 <- mkN "r_deep63_disj_z"; rDeepDj2 <- mkN "r_deep63_disj_sy"
-  addPM rDeepOv1 (piB top tNat (eqTm tNat (ap1 fFn (nestSTerm sCon 63 loc0)) (ap1 aFn loc0))) [x0] [fFn, aFn, sCon, natTy]
-  addPM rDeepOv2 (piB top tNat (eqTm tNat (ap1 fFn (nestSTerm sCon 63 loc0)) (ap1 bFn loc0))) [x0] [fFn, bFn, sCon, natTy]
-  addPM rDeepSub1 (piB top tNat (eqTm tNat (ap1 fFn (ap1 gFn (nestSTerm sCon 63 loc0))) (ap1 aFn loc0))) [x0] [fFn, gFn, aFn, sCon, natTy]
-  addPM rDeepSub2 (piB top tNat (eqTm tNat (ap1 gFn (nestSTerm sCon 63 loc0)) (ap1 bFn loc0))) [x0] [gFn, bFn, sCon, natTy]
-  addPM rDeepJ1 (piB top tNat (eqTm tNat (ap1 fFn (nestSTerm sCon 63 loc0)) (ap1 fFn loc0))) [x0] [fFn, sCon, natTy]
-  addPM rDeepJ2 (eqTm tNat (ap1 fFn (nestSTerm sCon 63 zTm)) zTm) [] [fFn, sCon, zCon, natTy]
-  addPM rDeepJ3 (eqTm tNat (ap1 fFn zTm) zTm) [] [fFn, zCon, natTy]
-  addPM rDeepDj1 (eqTm tNat (ap1 fFn (nestSTerm sCon 63 zTm)) (ap1 aFn zTm)) [] [fFn, aFn, sCon, zCon, natTy]
-  addPM rDeepDj2 (piB top tNat (eqTm tNat (ap1 fFn (nestSTerm sCon 64 loc0)) (ap1 bFn loc0))) [x0] [fFn, bFn, sCon, natTy]
-  falseId <- mkN "r_zero_is_identity"
-  addPM falseId fIdTy [x0] [fFn, natTy]
-  resFalse <- admitRuleSet [falseId]
-  resRev <- admitRuleSet [rRevRev]; resRen <- admitRuleSet [rRenamedCar]; resLin <- admitRuleSet [rLinRev]
-  resKeep <- admitRuleSet [rKeepFirst]; resKeep2 <- admitRuleSet [rKeepSecond]; resPeel <- admitRuleSet [rPeelMir]
-  resJ12 <- admitRuleSet [rJoin1, rJoin2]; resJ21 <- admitRuleSet [rJoin2, rJoin1]
-  resTriA <- admitRuleSet [rTriIdemA, rTriFFzZ, rJoin2]; resTriB <- admitRuleSet [rJoin2, rTriFFzA, rTriIdemZ]
-  resCond <- admitRuleSet [rCond]; resAbs <- admitRuleSet [rAbsentEr]; resBadC <- admitRuleSet [rBadCar]
-  resTy <- admitRuleSet [absentTy]; resEmpty <- admitRuleSet [emptyLaw]; resFamily <- admitRuleSet [familyLaw]
-  resHet <- admitRuleSet [rHet]; resSpec <- admitRuleSet [rTySpec]; resLDup <- admitRuleSet [rLinDup]
-  resLDrp <- admitRuleSet [rLinDrop]; resADup <- admitRuleSet [rAffDup]; resEsc <- admitRuleSet [rUntrusted]
-  resPart <- admitRuleSet [rPartial]; resNCov <- admitRuleSet [rNonCov]; resDiv <- admitRuleSet [rImpureDiv]
-  resFor <- admitRuleSet [rImpureFor]; resHO <- admitRuleSet [rHO]; resExp <- admitRuleSet [rExpand]
-  resCyc <- admitRuleSet [rPrec1, rPrec2]; resOv <- admitRuleSet [rOv1, rOv2]; resK12D <- admitRuleSet [rDefsK12]
-  resDeepOv <- admitRuleSet [rDeepOv1, rDeepOv2]; resDeepSub <- admitRuleSet [rDeepSub1, rDeepSub2]
-  resDeepJ1 <- admitRuleSet [rDeepJ1, rDeepJ2, rDeepJ3]; resDeepJ2 <- admitRuleSet [rDeepJ3, rDeepJ2, rDeepJ1]
-  resDeepDj <- admitRuleSet [rDeepDj1, rDeepDj2]
+  fFn <- mkN "fnF"; reHead <- mkN "reHead"
+  let zCon = zCtor.ctorName
+  resFalse <- admit ["falseId"]
+  resRev <- admit ["revLaw"]; resRen <- admit ["carrier"]; resLin <- admit ["linearLaw"]
+  resKeep <- admit ["firstLaw"]; resKeep2 <- admit ["secondLaw"]; resPeel <- admit ["peelLaw"]
+  resJ12 <- admit ["aIdem", "joinZero"]; resJ21 <- admit ["joinZero", "aIdem"]
+  resTriA <- admit ["aIdem", "zZero", "joinZero"]; resTriB <- admit ["joinZero", "aZero", "zIdem"]
+  resCond <- admit ["cond"]; resAbs <- admit ["absentEr"]; resBadC <- admit ["fake"]
+  resTy <- admit ["absentTy"]; resEmpty <- admit ["emptyLaw"]; resFamily <- admit ["familyLaw"]
+  resHet <- admit ["het"]; resSpec <- admit ["spec"]; resLDup <- admit ["dupOnce"]
+  resLDrp <- admit ["dropOnce"]; resADup <- admit ["dupMany"]; resEsc <- admit ["escapeLaw"]
+  resPart <- admit ["loopLaw"]; resNCov <- admit ["missingLaw"]; resDiv <- admit ["divLaw"]
+  resFor <- admit ["foreignLaw"]; resHO <- admit ["higher"]; resExp <- admit ["expand"]
+  resCyc <- admit ["fg", "gf"]; resOv <- admit ["ov1", "ov2"]; resK12D <- admit ["reentry"]
+  resDeepOv <- admit ["ovA", "ovB"]; resDeepSub <- admit ["subA", "subB"]
+  resDeepJ1 <- admit ["step63", "zero63", "joinZero"]; resDeepJ2 <- admit ["joinZero", "zero63", "step63"]
+  resDeepDj <- admit ["disjZ", "disjS"]
   impCases <- runImportWitnesses
-  let zCtor = MkCtorInfo 0 zCon 0 0 [] [] False
-      listSumInfo = MkSumInfo 0 listTy [zCtor] (Nominal [])
-      closSumInfo = MkSumInfo 1 pairTy [MkCtorInfo 1 pairCon 0 1 [False] [TClosure 0] False] (Nominal [])
-      layouts = IntMap.fromList [(0,listSumInfo),(1,closSumInfo)]
-  update LSt { sumInfos := layouts, nextSum := length (IntMap.keys layouts) }
   trials <- sequence [runW5Rev revFn boolTy resRev,
                       runW5OrdPeel idFn keepFn keep2Fn peelFn mirFn resRen resKeep resKeep2 resPeel,
-                      runW5TriZ zCon fFn resJ12 resTriA resTriB]
+                      runW5TriZ zCtor zCon fFn resJ12 resTriA resTriB]
   rtResults <- either failW5 (pure . packW5 . concat) (sequence trials)
   let permSame : Either RewriteReject CheckedRuleSet -> Either RewriteReject CheckedRuleSet -> Nat -> Bool
       permSame (Right s1) (Right s2) n = admittedRuleNames s1 == admittedRuleNames s2 && length (admittedRuleNames s1) == n
@@ -590,8 +533,8 @@ runCompilerNativeWitnesses = do
      , ("W2-neg8a escape-hatch proof rejected by Audit", isRejectKind RjUntrustedProof resEsc)
      , ("W2-neg8b partial/non-terminating proof rejected by Audit", isRejectKind RjUntrustedProof resPart)
      , ("W2-neg8c non-covering proof rejected by Audit", isRejectKind RjUntrustedProof resNCov)
-     , ("W2-neg8d a total declaration cannot turn constant zero into identity", isRejectKind RjUntrustedProof resFalse)
-     , ("W2-neg9a crashing primitive Div head rejected", isRejectKind (RjImpureHead divPrim) resDiv)
+     , ("W2-neg8d a total declaration cannot turn constant zero into identity", isRejectKind RjUnknownDecl resFalse)
+     , ("W2-neg9a crashing primitive Div head rejected", hasReject (\case RjImpureHead n => show n == "prim__div_Int"; _ => False) resDiv)
      , ("W2-neg9b foreign head rejected by Audit", isRejectKind RjUntrustedProof resFor)
      , ("W2-neg10 higher-order binder rejected", isRejectKind (RjHigherOrderVar 0) resHO)
      , ("W2-neg11 expanding rule weight rejected", isRejectKind (RjWorkExpansion 2 3) resExp)
@@ -605,7 +548,7 @@ runCompilerNativeWitnesses = do
 
 main : IO ()
 main = do
-  (pureCases, admCases, w5Cases) <- coreRun runAll (\_ => putStrLn "CORE_ERR" >> exitFailure) pure
+  (pureCases, admCases, w5Cases) <- coreRun runAll (\e => die ("CORE_ERR " ++ show (getErrorLoc e))) pure
   (pPure, fPure) <- checkCases pureCases
   (pAdm, fAdm) <- checkCases admCases
   (pW5, fW5) <- checkCases w5Cases
@@ -616,12 +559,26 @@ main = do
   where
     runAll : Core (List (String, Bool), List (String, Bool), List (String, Bool))
     runAll = do
-      defs <- initDefs
-      c <- newRef Ctxt defs
+      c <- newRef Ctxt !initDefs
       s <- newRef Syn initSyntax
-      Just buf <- coreLift (newBuffer 8) | Nothing => coreLift (putStrLn "SETUP_FAIL: newBuffer" >> exitFailure)
-      let st0 = initialLowerState buf [] False noImports
-      ls <- newRef LSt st0
-      pureCases <- runPureWitnesses
-      (admCases, w5Cases) <- runCompilerNativeWitnesses
+      world <- catch fixtureWorld (\err => do
+        text <- Idris.Error.errorText err
+        coreLift (putStrLn text)
+        throw err)
+      Just buf <- coreLift (newBuffer 8) | Nothing => throw (InternalError "out of memory")
+      let mods = [worldRoot world]
+      Right providers <- sealProviders {hook = KnownFn} world noImports [] mods []
+        | Left err => throw (InternalError (formatFrontErr err))
+      let st0 = initialLowerState world buf mods False noImports providers
+                  (\_, _ => throw (InternalError "unexpected support worker in rewrite"))
+      z <- mkN "ZT"
+      (0, zCtor :: _, _, reg0) <- pure (registerUnionSum st0.sumReg z [TUnit, TBig, TSum 0] [])
+        | _ => throw (InternalError "missing recursive sum")
+      (1, _, _, reg1) <- pure (registerUnionSum reg0 z [TClosure 0] [])
+        | _ => throw (InternalError "missing closure sum")
+      (2, _, _, reg2) <- pure (registerUnionSum reg1 z [TSum 1] [])
+        | _ => throw (InternalError "missing nested sum")
+      ls <- newRef LSt ({ sumReg := reg2 } st0)
+      pureCases <- runPureWitnesses reg2
+      (admCases, w5Cases) <- runCompilerNativeWitnesses zCtor
       pure (pureCases, admCases, w5Cases)
