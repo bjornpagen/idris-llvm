@@ -301,9 +301,13 @@ buildRetDispatcherST tbl group fns arms evidence = do
     pure (Right (cast cr.tag, rArm))) conts | Left err => pure (Left err)
 
   rDef <- allotST dfgArena.nextRgn
+  -- This edge is born after Perceus. It owns the result but cannot forward it.
+  drops <- ifST (requiresCredit tbl retTy)
+    (map (\u => [u]) (appendFreshStmtST dfgArena TUnit rDef [vVal] (InstDrop (dropKindForTy retTy))))
+    (pure [])
   failure <- appendFreshTermST dfgArena rDef []
                (InstCrash CrashNoClauseMatched (MkLoc dfgArena.fnName 0 0))
-  putRegionST dfgArena (MkRegionNode rDef (Just rootId) RgnSwitchArm [] [] [] failure)
+  putRegionST dfgArena (MkRegionNode rDef (Just rootId) RgnSwitchArm [] [] drops failure)
   finishDispatchST dfgArena top arg ((0, rSent) :: contArms) rDef
   pure (Right (Built !(freezeFnArenaST dfgArena) !(readSTRef restored) []))
 
@@ -418,7 +422,8 @@ splitOrderST members arena fnRet regions = do
     case (loop, cyclicCalls) of
       (True, n :: _) => pure (Left (ErrPhaseViolation PhPostFrames n.op n.nodeId))
       _ => do
-        insertST calls r.rgnId (map (.nodeId) cyclicCalls)
+        -- A cut detaches the suffix, so split its later calls first.
+        insertST calls r.rgnId (foldl (\us, n => n.nodeId :: us) [] cyclicCalls)
         whenST (null needs) (modifySTRef readySeeds (r.rgnId ::))
         pure (Right ())) regions | Left err => pure (Left err)
   order <- newSTRef []
@@ -473,9 +478,8 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
 
   -- Number the reachable suffix by discovery, including outer joins
   -- reached by jumps. Hold the actual immutable regions in that order.
-  let savedAfter = after
-  putRegionST arena ({ rgnId := rn.rgnId } after)
-  foundIds <- filter (/= rn.rgnId) <$> collectReachableRegionsST cap arena.nodeMap arena.rgnMap rn.rgnId
+  putRegionST arena after
+  foundIds <- filter (/= rn.rgnId) <$> collectReachableRegionsST nodeRefRegions cap arena.nodeMap arena.rgnMap rn.rgnId
   putRegionST arena rn
   regions <- map reverse (foldListST (\acc, rid => map (maybe acc (:: acc)) (lookupRegionST arena rid)) [] foundIds)
   inside <- newSTBitSet cap

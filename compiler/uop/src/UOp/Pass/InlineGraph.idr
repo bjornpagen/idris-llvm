@@ -187,9 +187,9 @@ regionsWhereST step rgnMap rgns rCap = do
   pure out
 
 public export
-collectReachableRegionsST : Bound Regions -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode ->
-                            RegionId -> ST s (List RegionId)
-collectReachableRegionsST rCap nm rm rootR = do
+collectReachableRegionsST : (UOpNode -> List RegionId) -> Bound Regions -> STMap UOpId s UOpNode ->
+                            STMap RegionId s RegionNode -> RegionId -> ST s (List RegionId)
+collectReachableRegionsST edges rCap nm rm rootR = do
   let bound = widen rCap rootR
   out <- newSTVec 16
   _ <- visitOnceCheckedST bound [rootR] (\r => case !(lookupST rm r) of
@@ -200,7 +200,7 @@ collectReachableRegionsST rCap nm rm rootR = do
       forEachST (reverse (map snd rn.decls)) (\k => whenST (within bound k) (ignore (pushSTVec next k)))
       forEachST (rn.term :: reverse rn.stmts) (\u =>
         whenJustST !(lookupST nm u) (\nd =>
-          forEachST (reverse (childRegionsOfNode nd)) (\k => whenST (within bound k) (ignore (pushSTVec next k)))))
+          forEachST (reverse (edges nd)) (\k => whenST (within bound k) (ignore (pushSTVec next k)))))
       toListSTVec next)
   toListSTVec out
 

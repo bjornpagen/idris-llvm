@@ -491,7 +491,7 @@ simplifyJoinsST fg0 =
       nm <- loadNodeTblST fg0.nodes
       ps <- argumentTableST nCap fg0.regions
       rm <- loadRgnTblST fg0.regions
-      rq <- collectReachableRegionsST rCap nm rm fg0.root
+      rq <- collectReachableRegionsST childRegionsOfNode rCap nm rm fg0.root
       liveBufs <- newSTTable rCap
       anchors <- newSTTable nCap
       predOne <- newSTTable rCap
