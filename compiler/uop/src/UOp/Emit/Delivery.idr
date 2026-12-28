@@ -115,6 +115,8 @@ capture use hw path source _ = do
 
     saveAtomic : Buffer -> Int -> Build ()
     saveAtomic buf used = do
+      Right _ <- liftIO (runCommand "request path must not be a symlink" "" ["/bin/test", "!", "-L", path])
+        | Left err => throwE (ToolFailed err)
       Left _ <- liftIO (openDir path)
         | Right dir => liftIO (closeDir dir) >> throwE (OutputIsDirectory path)
       pid <- liftIO getPID

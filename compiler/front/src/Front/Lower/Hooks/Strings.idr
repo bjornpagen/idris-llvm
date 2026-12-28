@@ -15,6 +15,7 @@ import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.Vect
+import Decidable.Equality
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
@@ -36,6 +37,16 @@ import UOp.Types
 
 %default covering
 
+verifyRecipe : (info : FnInfo) -> (recipe : SynthRecipe) ->
+               Either FrontErr (Subset BuiltBody (\b => (end : RegionEnd ** (buildSynthRecipe recipe (bodyInfo b) = Right end, finishRoot end = Right b))))
+verifyRecipe info recipe with (buildSynthRecipe recipe info) proof built
+  _ | Left err = Left err
+  _ | Right end = case finishRootProofE end of
+    Left err => Left err
+    Right (Element body sealed) => case decEqFnInfo (bodyInfo body) info of
+      No _ => Left (ErrInternal info.mangledName Misfit)
+      Yes infoEq => Right (Element body (end ** (rewrite infoEq in built, sealed)))
+
 -- Smaller, single-source synth helper registration backed by `Front.Builder.buildSynthRecipe`.
 export
 ensureRecipeFn : {0 world : CheckedWorld} -> {0 n : Nat} -> String -> String -> Vect n (Ty, OwnershipMode) -> Ty ->
@@ -56,16 +67,6 @@ ensureRecipeFn key stem params retTy recipe = do
       update LSt { fnMap $= StringMap.insert k (SpecRejected err) }
       failE err
 
-    verifyRecipe : (info : FnInfo) -> (recipe : SynthRecipe) ->
-                   Either FrontErr (Subset BuiltBody (\b => (end : RegionEnd ** (buildSynthRecipe recipe (bodyInfo b) = Right end, finishRoot end = Right b))))
-    verifyRecipe info recipe with (buildSynthRecipe recipe info) proof built
-      _ | Left err = Left err
-      _ | Right end = case finishRootProofE end of
-        Left err => Left err
-        Right (Element body sealed) => case decEqFnInfo (bodyInfo body) info of
-          No _ => Left (ErrInternal info.mangledName Misfit)
-          Yes infoEq => Right (Element body (end ** (rewrite infoEq in built, sealed)))
-
     buildAndInstall : String -> FnInfo -> SynthRecipe -> Core (Either FrontErr FnInfo)
     buildAndInstall k info recipe = case verifyRecipe info recipe of
       Left err => rejectRecipe k err
@@ -76,6 +77,44 @@ ensureRecipeFn key stem params retTy recipe = do
         st'.installSupport body acc
         update LSt { fnMap $= StringMap.insert k (SpecResolved info) }
         ok info
+
+checkBoolTrue : (b : Bool) -> Maybe (b = True)
+checkBoolTrue True  = Just Refl
+checkBoolTrue False = Nothing
+
+ensureFinRecipeFn : {0 world : CheckedWorld} -> {0 n : Nat} ->
+                    String -> String -> (params : Vect n (Ty, OwnershipMode)) -> (retTy : Ty) ->
+                    (recipe : SynthRecipe) ->
+                    LowerM {world} (Subset FnInfo (\info => (SynthFn world recipe info, info.paramTys = toList params, info.retTy = retTy)))
+ensureFinRecipeFn key stem params retTy recipe = do
+  st <- get LSt
+  let reqParams = toList params
+  case StringMap.lookup key st.synthFinMap of
+    Just (Left err) => failE err
+    Just (Right (MkSealedSynth cachedRecipe info sf)) =>
+      case (checkEqFinRecipe cachedRecipe recipe, decEqParams info.paramTys reqParams, decEqTy info.retTy retTy) of
+        (Just rEq, Yes pEq, Yes retEq) => ok (Element info (replace {p = \r => SynthFn world r info} rEq sf, pEq, retEq))
+        _ => failE (ErrInternal info.mangledName Misfit)
+    Nothing => do
+      info <- newFn ("idr___" ++ stem) reqParams retTy
+      case verifyRecipe info recipe of
+        Left err => do
+          update LSt { synthFinMap $= StringMap.insert key (Left err) }
+          failE err
+        Right (Element body prf) => case (decEqFnInfo (bodyInfo body) info, decEqParams info.paramTys reqParams, decEqTy info.retTy retTy) of
+          (Yes infoEq, Yes pEq, Yes retEq) => do
+            st' <- get LSt
+            let 0 sealedPair : (SynthFn world recipe (bodyInfo body), Accounted world body)
+                sealedPair = case prf of (_ ** (built, sealed)) => sealSynthRecipeFn {w = world} recipe body built sealed
+            let 0 sf : SynthFn world recipe info
+                sf = replace {p = SynthFn world recipe} infoEq (Builtin.fst sealedPair)
+            st'.installSupport body (Builtin.snd sealedPair)
+            update LSt { synthFinMap $= StringMap.insert key (Right (MkSealedSynth recipe info sf)) }
+            ok (Element info (sf, pEq, retEq))
+          _ => do
+            let err = ErrInternal info.mangledName Misfit
+            update LSt { synthFinMap $= StringMap.insert key (Left err) }
+            failE err
 
 needCtor : Loc -> Nat -> Nat -> LowerM CtorInfo
 needCtor loc sid cid = get LSt >>= \st => pure (requireCtorReg loc st.sumReg sid cid)
@@ -264,69 +303,66 @@ tryLowerNatDecEq cb fc dk fullN args lenv (TSum decSid) b0 = case (dk, args) of
   _ => ok Nothing
 tryLowerNatDecEq _ _ _ _ _ _ _ _ = ok Nothing
 
-ensureFinNarrowBigFn : FC -> CrashCause -> Maybe Integer -> Ty -> LowerM FnInfo
-ensureFinNarrowBigFn fc cause bound dstTy = let loc = fcToLoc fc in
-  ensureRecipeFn ("__idr_fin_narrow_big[" ++ show dstTy ++ "," ++ show bound ++ "," ++ show cause ++ "@" ++ show loc ++ "]") "fin_narrow_big"
-    [(TBig, Borrow)] dstTy (RFinNarrowBig loc cause bound dstTy)
-
 export
-finStorage : Ty -> Bool
-finStorage t = t == TBig || isJust (tyFinBound t)
-
-export
-requireLiveFin : FC -> Ty -> UOpId -> UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
-requireLiveFin fc ty n x b = do
-  let loc = fcToLoc fc
-  Right fn <- ensureRecipeFn ("__idr_fin_live[" ++ show ty ++ "@" ++ show loc ++ "]") "fin_live"
-    [(TBig, Borrow), (TBig, Owned)] ty (RFinLive loc ty)
-    | Left err => failE err
-  pure (emitCall loc fn [n, x] b)
+requireLiveFin : {0 world : CheckedWorld} -> FC -> (ty : Ty) -> (n, x : UOpId) -> (b0 : FnBuilder) ->
+                 LowerM {world} (res : (UOpId, FnBuilder) ** CoercedVal b0 x TBig ty (Builtin.fst res) (Builtin.snd res))
+requireLiveFin fc ty n x b0 =
+  let loc = fcToLoc fc in
+  case (checkTyEq b0 n TBig, checkTyEq b0 x TBig, checkBoolTrue (finStorage ty)) of
+    (Just limOk, Just valOk, Just dstOk) =>
+      bindL (ensureFinRecipeFn ("__idr_fin_live[" ++ show ty ++ "@" ++ show loc ++ "]") "fin_live"
+               [(TBig, Borrow), (TBig, Owned)] ty (RFinLive loc ty)) $ \(Element fn (sf, pEq, retEq)) =>
+        pure (coerceFinLive loc n x ty fn b0 limOk valOk dstOk sf pEq retEq)
+    _ => failE (refuseAt RefType loc ("requireLiveFin expects TBig limit/value and Fin storage destination, got " ++ show ty) "use bounded Fin operands")
 
 public export
-ensureFinCrashFn : FC -> Ty -> LowerM FnInfo
-ensureFinCrashFn fc dstTy = let loc = fcToLoc fc in
-  ensureRecipeFn ("__idr_premise_crash[" ++ show dstTy ++ "@" ++ show loc ++ "]") "premise_crash"
-    [] dstTy (RFinCrash loc dstTy)
-
--- Check the mathematical value before converting it to the payload width.
-export
-finLiteral : Ty -> Maybe Integer -> Integer -> Maybe ConstVal
-finLiteral ty bound k = do
-  guard (k >= 0 && maybe True (k <) bound && maybe True (k <) (tyFinBound ty))
-  case ty of
-    TUnit => Just CUnit
-    TFin b => Just (CFin b (cast k))
-    TInt w Unsigned => Just (CBits w Unsigned k)
-    TBig => Just (CBig k)
-    _ => Nothing
+ensureFinCrashFn : {0 world : CheckedWorld} -> FC -> Ty -> LowerM {world} FnInfo
+ensureFinCrashFn fc dstTy =
+  let loc = fcToLoc fc in
+  map (map (\(Element info _) => info))
+    (ensureFinRecipeFn ("__idr_premise_crash[" ++ show dstTy ++ "@" ++ show loc ++ "]") "premise_crash"
+       [] dstTy (RFinCrash loc dstTy))
 
 public export
-emitFinCoerce : {default CrashPremiseFalse cause : CrashCause} ->
-                FC -> Maybe Integer -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+emitFinCoerce : {0 world : CheckedWorld} -> {default CrashPremiseFalse cause : CrashCause} ->
+                FC -> (mDstBound : Maybe Integer) -> (uid : UOpId) -> (actTy, expTy : Ty) -> (b0 : FnBuilder) ->
+                LowerM {world} (Maybe (res : (UOpId, FnBuilder) ** CoercedVal b0 uid actTy expTy (Builtin.fst res) (Builtin.snd res)))
 emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
-  let loc = fcToLoc fc
-      call1 : Core (Either FrontErr FnInfo) -> List UOpId -> Core (Either FrontErr (Maybe (UOpId, FnBuilder)))
-      call1 mkFn as = bindL mkFn $ \info => pure (map Just (emitCall loc info as b0))
-  in case (actTy, expTy) of
-    (TBig, TBig) => bindL (ensureFinNarrowBigFn fc cause mDstBound TUnit) $ \info => pure (map (\(_, b1) => Just (uid, b1)) (emitCall loc info [uid] b0))
-    (TUnit, _) => case finLiteral expTy mDstBound 0 of
-      Just CUnit => ok (Just (uid, b0))
-      Just cv => ok (Just (emitConst cv b0))
-      Nothing => if finStorage expTy
-        then call1 (ensureFinCrashFn fc expTy) [] else ok Nothing
-    (TBig, _) => maybe (ok Nothing) (\tyBnd => call1 (ensureFinNarrowBigFn fc cause (Just (maybe tyBnd (min tyBnd) mDstBound)) expTy) [uid]) (tyFinBound expTy)
-    _ => case tyFinBound actTy of
-      Just srcBnd => do
-        Just tyBnd <- pure (if expTy == TBig then Just srcBnd else tyFinBound expTy) | Nothing => ok Nothing
-        let bnd = maybe tyBnd (min tyBnd) mDstBound
-        if bnd <= 0 then call1 (ensureFinCrashFn fc expTy) []
-         else if actTy == expTy && srcBnd <= bnd then ok (Just (uid, b0))
-         else pure $ do
-          fv <- emitFinUnwrap loc uid actTy b0
-          (b2 ** prf) <- emitBelow loc fv.fvRaw fv.fvBound fv.fvBuilder fv.fvProof bnd
-          Just <$> if expTy == TBig then emitCast loc CastNumWiden TBig fv.fvRaw b2
-                                   else emitFinWrap loc fv.fvRaw (min fv.fvBound bnd) b2 prf expTy
-      Nothing => ok Nothing
+  let loc = fcToLoc fc in
+  case checkTyEq b0 uid actTy of
+    Nothing => ok Nothing
+    Just srcOk => dispatch loc srcOk (planFinCoerce mDstBound actTy expTy) Refl
+  where
+    runNarrow : (loc : Loc) -> (0 srcOk : tyOfNode b0 uid = Just actTy) ->
+                (plan : FinCoercePlan) -> (0 planned : planFinCoerce mDstBound actTy expTy = Just plan) ->
+                (bnd : Maybe Integer) -> (dstTy : Ty) ->
+                (0 recOk : finCoerceRecipe loc cause mDstBound expTy plan = Just (RFinNarrowBig loc cause bnd dstTy, [(TBig, Borrow)], dstTy)) ->
+                Core (Either FrontErr (Maybe (res : (UOpId, FnBuilder) ** CoercedVal b0 uid actTy expTy (Builtin.fst res) (Builtin.snd res))))
+    runNarrow loc srcOk plan planned bnd dstTy recOk =
+      let key = "__idr_fin_narrow_big[" ++ show dstTy ++ "," ++ show bnd ++ "," ++ show cause ++ "@" ++ show loc ++ "]"
+      in bindL (ensureFinRecipeFn key "fin_narrow_big" [(TBig, Borrow)] dstTy (RFinNarrowBig loc cause bnd dstTy)) $
+           \(Element info (sf, pEq, retEq)) =>
+             pure (map Just (coerceFinRecipe loc cause mDstBound uid actTy expTy plan info b0 srcOk planned recOk sf pEq retEq))
+
+    dispatch : (loc : Loc) -> (0 srcOk : tyOfNode b0 uid = Just actTy) ->
+               (mp : Maybe FinCoercePlan) -> (0 planned : planFinCoerce mDstBound actTy expTy = mp) ->
+               Core (Either FrontErr (Maybe (res : (UOpId, FnBuilder) ** CoercedVal b0 uid actTy expTy (Builtin.fst res) (Builtin.snd res))))
+    dispatch _ _ Nothing _ = ok Nothing
+    dispatch loc srcOk (Just FCKeep) planned =
+      pure (map Just (coerceFinDirect loc mDstBound uid actTy expTy FCKeep b0 srcOk planned Refl))
+    dispatch loc srcOk (Just (FCUnitZeroLit cv)) planned =
+      pure (map Just (coerceFinDirect loc mDstBound uid actTy expTy (FCUnitZeroLit cv) b0 srcOk planned Refl))
+    dispatch loc srcOk (Just (FCFinBounded bnd)) planned =
+      pure (map Just (coerceFinDirect loc mDstBound uid actTy expTy (FCFinBounded bnd) b0 srcOk planned Refl))
+    dispatch loc srcOk (Just FCBigGuard) planned =
+      runNarrow loc srcOk FCBigGuard planned mDstBound TUnit Refl
+    dispatch loc srcOk (Just (FCBigToFin bnd)) planned =
+      runNarrow loc srcOk (FCBigToFin bnd) planned (Just bnd) expTy Refl
+    dispatch loc srcOk (Just FCImpossibleCrash) planned =
+      bindL (ensureFinRecipeFn ("__idr_premise_crash[" ++ show expTy ++ "@" ++ show loc ++ "]") "premise_crash"
+               [] expTy (RFinCrash loc expTy)) $
+        \(Element info (sf, pEq, retEq)) =>
+          pure (map Just (coerceFinRecipe loc cause mDstBound uid actTy expTy FCImpossibleCrash info b0 srcOk planned Refl sf pEq retEq))
 
 -- Two paths into the same child share its conversion. Project the
 -- child only in its own arm and transfer it once to the tail call.

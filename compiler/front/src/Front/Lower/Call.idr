@@ -382,7 +382,7 @@ mutual
         then failE (refuse RefType fc "cannot establish the destination Fin bound for this transport"
                       "keep the bound live and transport the element before storing it")
       else bindL (emitFinCoerce fc mDstBnd uid srcTy dstTy b0) $ \case
-        Just res => ok res
+        Just (res ** _) => ok res
         Nothing => case (srcTy, dstTy) of
           (TClosure srcCid, TClosure dstCid) =>
             bindL (requireClosHandle fc srcCid) $ \srcH =>
@@ -458,7 +458,7 @@ coerceUnionVal fc uid actTy expTy b0 = do
           (False, _, Just ci) => project ci expTy
           (False, _, Nothing) => layoutMismatch fc actTy expTy
       Nothing => bindL (emitFinCoerce fc Nothing uid actTy expTy b0) $ \case
-        Just res => ok res
+        Just (res ** _) => ok res
         Nothing => coerceTransport fc SameType uid (Erased fc Placeholder) actTy (Erased fc Placeholder) expTy b0
   where
     unionOf : {0 w : CheckedWorld} -> SumRegistry w -> Ty -> Maybe SumInfo
@@ -1117,7 +1117,7 @@ lowerPassage m cb fc fn path args extra env target b = do
       Nothing <- pure limit
         | Just n => bindL (lowerExprU cb fc env value s b) $ \(v, b1) =>
                     bindL (coerceUnionVal fc v s TBig b1) $ \(x, b2) =>
-                    bindL (requireLiveFin fc d n x b2) $ \(u, next) => finish u next
+                    bindL (requireLiveFin fc d n x b2) $ \((u, next) ** _) => finish u next
       bindL (casting fc ByWitness src s dst d) $ \case
         KeepValue _ => direct
         CheckValue why left right =>

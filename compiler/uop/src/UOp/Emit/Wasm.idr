@@ -28,6 +28,7 @@ import UOp.Pass.Layout
 import UOp.Proofs.Emit.Delivery
 import UOp.Proofs.Emit.LLVM.Shard
 import UOp.Proofs.Emit.Wasm
+import UOp.TargetProofs
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -126,12 +127,16 @@ wireFields e = e.arguments ++ case e.reply of
   Direct f => [f]
   Fallible l r => [l.payload, r.payload]
 
+checkArgs : ModCtx s -> String -> List WireShape -> List (Ty, a) -> Either CompileError (List Field)
+checkArgs _   _  []        []             = Right []
+checkArgs ctx fn (s :: ss) ((t, _) :: ts) = (::) <$> checkField ctx fn s t <*> checkArgs ctx fn ss ts
+checkArgs _   fn _         _              = refuse fn RefContractArityMismatch
+
 signature : ModCtx s -> (WireOp, FnId) -> Either CompileError Exported
-signature ctx (op,root) = do
+signature ctx (op, root) = do
   Just sig <- pure (factAt ctx.fnSigs root) | Nothing => refuse (invokeName op.id) RefMissingLibraryRoot
   let f = sig.graph
-  unless (length op.args == length f.params) (refuse f.fnName RefContractArityMismatch)
-  args <- traverse (uncurry (checkField ctx f.fnName)) (zip op.args (map fst f.params))
+  args <- checkArgs ctx f.fnName op.args f.params
   MkExported op.id sig args <$> replyOf ctx f op.result op.failure
 
 -- Freestanding wasm64 builtins (default-deny for any new BuiltinSym).
@@ -520,9 +525,17 @@ emitBoundary mod ops ds = do
     emitRuntime ctx (Registered decl) [] >>= emitRet ctx)
   addGlobal mod (fastConcat (hdr :: !(finishBlocks ctx Nothing)))
 
-opsSequential : Nat -> List (WireOp, FnId) -> Bool
-opsSequential _ []              = True
-opsSequential i ((op, _) :: rs) = op.id == i && opsSequential (S i) rs
+eqImageKind : ImageKind -> ImageKind -> Bool
+eqImageKind ProgramImage     ProgramImage     = True
+eqImageKind (LibraryImage a) (LibraryImage b) = a == b
+eqImageKind _                _                = False
+
+bindExports : ModCtx s -> Nat -> List (WireOp, FnId) -> List FnId -> Either CompileError (List Exported)
+bindExports _   _ []                 []          = Right []
+bindExports ctx i ((op, root) :: rs) (fid :: fs) = do
+  True <- pure (op.id == i && root == fid) | False => refuse (invokeName i) RefInconsistentShape
+  (::) <$> signature ctx (op, root) <*> bindExports ctx (S i) rs fs
+bindExports _   i _                  _           = refuse (invokeName i) RefInconsistentShape
 
 export
 openShard : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
@@ -531,24 +544,33 @@ openShard : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src
             ST s (Either CompileError (ModCtx s, Either FnEmitSig (ST s ())))
 openShard kind opts image work idx shard assigned = do
   ctx <- ctxFromPlanIndex kind opts image work idx shard assigned
-  pure $ case entryPlan work of
-    ProgramRoot root => case shard.role of
-      ShardMultiLeaf => Right (ctx, Right (pure ()))
-      _ => do
-        entry <- mapFst BrokenGraph (imageEntry ProgramImage root (.graph) (factAt ctx.fnSigs root))
-        Right (ctx, Left entry)
-    WireRoots contract ops defs => case shard.role of
-      ShardSingle => do
-        True <- pure (opsSequential 0 ops) | False => refuse (invokeName 0) RefInconsistentShape
-        traverse_ (\f => checkNodeTy f.fnName f.retTy
-                      *> traverse_ (checkNodeTy f.fnName . fst) f.params
-                      *> traverse_ (\r => traverse_ (checkNodeTy f.fnName . (.argTy)) r.args) f.regions
-                      *> traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
-        entries <- traverse (signature ctx) ops
-        ds <- descriptors ctx defs (concatMap wireFields entries)
-        Right (ctx, Right $ do
-          let quoted = formatLlvmBytes contract
-          ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
-          addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
-          emitBoundary ctx entries ds)
-      _ => Left WrongUnits
+  pure $
+    if not (eqImageKind kind ctx.layouts.image && ctx.layouts.target == opts.target.hw)
+      then Left WrongImage
+      else case (kind, entryPlan work) of
+        (ProgramImage, ProgramRoot root) =>
+          if hwBackend opts.target.hw /= BackendCpu || ctx.uir.roots /= (root ::: [])
+            then Left WrongImage
+            else case shard.role of
+              ShardMultiLeaf => Right (ctx, Right (pure ()))
+              _ => do
+                entry <- mapFst BrokenGraph (imageEntry ProgramImage root (.graph) (factAt ctx.fnSigs root))
+                Right (ctx, Left entry)
+        (LibraryImage expected, WireRoots contract ops defs) =>
+          if hwBackend opts.target.hw /= BackendWasm64 || expected /= contract
+            then Left WrongImage
+            else if opts.checkedRuntime then Left CheckedWasm
+            else case shard.role of
+              ShardSingle => do
+                traverse_ (\f => checkNodeTy f.fnName f.retTy
+                              *> traverse_ (\r => traverse_ (checkNodeTy f.fnName . (.argTy)) r.args) f.regions
+                              *> traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
+                entries <- bindExports ctx 0 ops (forget ctx.uir.roots)
+                ds <- descriptors ctx defs (concatMap wireFields entries)
+                Right (ctx, Right $ do
+                  let quoted = formatLlvmBytes contract
+                  ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
+                  addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
+                  emitBoundary ctx entries ds)
+              _ => Left WrongUnits
+        _ => Left WrongImage

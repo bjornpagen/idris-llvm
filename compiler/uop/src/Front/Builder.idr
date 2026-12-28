@@ -3706,8 +3706,9 @@ data LoweredTree : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv v
   MkLoweredTree : LoweredTree w env tgt tree b0 end
 
 export
-data CoercedVal : (0 b0 : FnBuilder) -> (0 srcU : UOpId) -> (0 dstTy : Ty) -> (0 dstU : UOpId) -> (0 b1 : FnBuilder) -> Type where
-  MkCoercedVal : CoercedVal b0 srcU dstTy dstU b1
+data CoercedVal : (0 b0 : FnBuilder) -> (0 srcU : UOpId) -> (0 srcTy : Ty) ->
+                  (0 dstTy : Ty) -> (0 dstU : UOpId) -> (0 b1 : FnBuilder) -> Type where
+  MkCoercedVal : CoercedVal b0 srcU srcTy dstTy dstU b1
 
 export
 data BoundVal : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
@@ -3755,122 +3756,6 @@ emitFieldsInArm loc ci cell b = case checkE (checkCell loc ci cell (enterArm b))
   Right (Element () chkEq) =>
     emitFieldsInArmGo loc ci cell b chkEq (goFieldsP ci cell 0 ci.fieldTys (enterArm b)) Refl
 
--- Coercion issuers (sole route to `CoercedVal`).
-export
-coerceId : (b : FnBuilder) -> (u : UOpId) -> (ty : Ty) -> (0 _ : tyOfNode b u = Just ty) -> CoercedVal b u ty u b
-coerceId _ _ _ _ = MkCoercedVal
-
-export
-coerceUnionIn : Loc -> (ci : CtorInfo) -> (u : UOpId) -> (b0 : FnBuilder) ->
-                Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TSum ci.ctorSum) (Builtin.fst res) (Builtin.snd res))
-coerceUnionIn loc ci u b0 = map (\r => (r ** MkCoercedVal)) (emitCon loc ci [u] b0)
-
-export
-coerceUnionOut : Loc -> (isSole : Bool) -> (ci : CtorInfo) -> (u : UOpId) -> (dstTy : Ty) -> (b0 : FnBuilder) ->
-                 Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u dstTy (Builtin.fst res) (Builtin.snd res))
-coerceUnionOut loc isSole ci u _ b0 = map (\r => (r ** MkCoercedVal)) (emitSelectMember loc isSole ci u b0)
-
-export
-coerceViaIntConvert : Loc -> Width -> Signedness -> (u : UOpId) -> (b0 : FnBuilder) ->
-                      Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TInt w s) (Builtin.fst res) (Builtin.snd res))
-coerceViaIntConvert loc w s u b0 = map (\r => (r ** MkCoercedVal)) (emitIntConvert loc w s u b0)
-
-export
-coerceViaFinWrap : Loc -> (raw : UOpId) -> (below : Integer) -> (b0 : FnBuilder) ->
-                   (0 prf : FinBound b0 raw below) -> (dstTy : Ty) ->
-                   Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 raw dstTy (Builtin.fst res) (Builtin.snd res))
-coerceViaFinWrap loc raw below b0 prf dstTy = map (\r => (r ** MkCoercedVal)) (emitFinWrap loc raw below b0 prf dstTy)
-
-export
-coerceViaFinToI64 : Loc -> (u : UOpId) -> (srcTy : Ty) -> (b0 : FnBuilder) ->
-                    Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u ti64 (Builtin.fst res) (Builtin.snd res))
-coerceViaFinToI64 loc u srcTy b0 = map (\r => (r ** MkCoercedVal)) (emitFinToI64 loc u srcTy b0)
-
-export
-coerceViaSumTransport : {0 w : CheckedWorld} -> {0 srcSid, dstSid : Nat} ->
-                        Loc -> (info : FnInfo) -> (0 tr : SumTransportFn w srcSid dstSid info) ->
-                        (u : UOpId) -> (0 srcTy : tyOfNode b0 u = Just (TSum srcSid)) ->
-                        (0 dstTy : info.retTy = TSum dstSid) -> (b0 : FnBuilder) ->
-                        Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TSum dstSid) (Builtin.fst res) (Builtin.snd res))
-coerceViaSumTransport loc info _ u _ _ b0 = map (\r => (r ** MkCoercedVal)) (emitCall loc info [u] b0)
-
-export
-coerceViaUnit : (u : UOpId) -> (b0 : FnBuilder) -> (res : (UOpId, FnBuilder) ** CoercedVal b0 u TUnit (Builtin.fst res) (Builtin.snd res))
-coerceViaUnit _ b0 = (emitConst CUnit b0 ** MkCoercedVal)
-
-export
-coerceTrans : CoercedVal b0 u midTy u1 b1 -> CoercedVal b1 u1 dstTy u2 b2 -> CoercedVal b0 u dstTy u2 b2
-coerceTrans _ _ = MkCoercedVal
-
-export
-coerceUnionUnitIn : Loc -> (ci : CtorInfo) -> (0 noFields : ci.fieldTys = []) -> (u : UOpId) -> (b0 : FnBuilder) ->
-                    Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TSum ci.ctorSum) (Builtin.fst res) (Builtin.snd res))
-coerceUnionUnitIn loc ci _ _ b0 = map (\r => (r ** MkCoercedVal)) (emitCon loc ci [] b0)
-
-export
-coerceViaConst : (cv : ConstVal) -> (u : UOpId) -> (b0 : FnBuilder) ->
-                 (res : (UOpId, FnBuilder) ** CoercedVal b0 u (constTy cv) (Builtin.fst res) (Builtin.snd res))
-coerceViaConst cv _ b0 = (emitConst cv b0 ** MkCoercedVal)
-
-export
-coerceViaCast : Loc -> CastOp -> (dstTy : Ty) -> (u : UOpId) -> (b0 : FnBuilder) ->
-                Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u dstTy (Builtin.fst res) (Builtin.snd res))
-coerceViaCast loc op dstTy u b0 = map (\r => (r ** MkCoercedVal)) (emitCast loc op dstTy u b0)
-
-export
-coerceViaSynth : {0 end : RegionEnd} -> Loc -> (info : FnInfo) -> (0 recipe : SynthRecipe) ->
-                 (0 built : buildSynthRecipe recipe info = Right end) ->
-                 (u : UOpId) -> (args : List UOpId) -> (0 usesU : Elem u args) -> (b0 : FnBuilder) ->
-                 Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u info.retTy (Builtin.fst res) (Builtin.snd res))
-coerceViaSynth loc info _ _ _ args _ b0 = map (\r => (r ** MkCoercedVal)) (emitCall loc info args b0)
-
-export
-coerceViaCrash : {0 end : RegionEnd} -> {0 cLoc : Loc} -> {0 dstTy : Ty} -> Loc -> (info : FnInfo) ->
-                 (0 built : buildSynthRecipe (RFinCrash cLoc dstTy) info = Right end) ->
-                 (0 retEq : info.retTy = dstTy) -> (u : UOpId) -> (b0 : FnBuilder) ->
-                 Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u dstTy (Builtin.fst res) (Builtin.snd res))
-coerceViaCrash loc info _ _ _ b0 = map (\r => (r ** MkCoercedVal)) (emitCall loc info [] b0)
-
-export
-coerceViaClosWrapRt : {0 b0, b1, b2, b3 : FnBuilder} ->
-                      {0 argU, capU, argU', rawRes : UOpId} ->
-                      {0 sArgTy, dArgTy : Ty} -> {0 dMode : OwnershipMode} ->
-                      Loc -> (srcH, dstH : ClosHandle) -> (u : UOpId) ->
-                      (res' : UOpId) -> (b4 : FnBuilder) ->
-                      (0 dstBind : dstH.closBinder = RuntimeBinder dArgTy dMode) ->
-                      (0 srcBind : srcH.closBinder = RuntimeBinder sArgTy dMode) ->
-                      (0 entered : enterLambda loc dstH [(u, TClosure srcH.closId)] b0 = Right ([argU, capU], b1)) ->
-                      (0 argC : CoercedVal b1 argU sArgTy argU' b2) ->
-                      (0 appOk : emitApplyHandle srcH capU [argU'] b2 = Right (rawRes, b3)) ->
-                      (0 retC : CoercedVal b3 rawRes dstH.retTy res' b4) ->
-                      Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TClosure dstH.closId) (Builtin.fst res) (Builtin.snd res))
-coerceViaClosWrapRt loc _ _ _ res' b4 _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (finishBody loc (YieldValue res', b4))
-
-export
-coerceViaClosWrapEr : {0 b0, b1, b2 : FnBuilder} ->
-                      {0 capU, rawRes : UOpId} ->
-                      Loc -> (srcH, dstH : ClosHandle) -> (u : UOpId) ->
-                      (res' : UOpId) -> (b3 : FnBuilder) ->
-                      (0 dstBind : dstH.closBinder = ErasedBinder) ->
-                      (0 srcBind : srcH.closBinder = ErasedBinder) ->
-                      (0 entered : enterLambda loc dstH [(u, TClosure srcH.closId)] b0 = Right ([capU], b1)) ->
-                      (0 appOk : emitApplyHandle srcH capU [] b1 = Right (rawRes, b2)) ->
-                      (0 retC : CoercedVal b2 rawRes dstH.retTy res' b3) ->
-                      Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TClosure dstH.closId) (Builtin.fst res) (Builtin.snd res))
-coerceViaClosWrapEr loc _ _ _ res' b3 _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (finishBody loc (YieldValue res', b3))
-
-export
-coerceViaMemoWrap : {0 b0, b1, b2 : FnBuilder} ->
-                    {0 capU, forced : UOpId} ->
-                    {0 srcInner, dstInner : Ty} -> {0 forceLoc : Loc} ->
-                    Loc -> (u : UOpId) ->
-                    (res' : UOpId) -> (b3 : FnBuilder) ->
-                    (0 entered : enterMemo loc dstInner [(u, TMemo srcInner)] b0 = Right ([capU], b1)) ->
-                    (0 fOk : emitMemoForce forceLoc capU b1 = Right (forced, srcInner, b2)) ->
-                    (0 retC : CoercedVal b2 forced dstInner res' b3) ->
-                    Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TMemo dstInner) (Builtin.fst res) (Builtin.snd res))
-coerceViaMemoWrap loc _ res' b3 _ _ _ = map (\r => (r ** MkCoercedVal)) (finishBody loc (YieldValue res', b3))
-
 ||| Unwrap `let`/`plet` chains around an elaborator-inserted `Delay` (`ByElaborator`).
 ||| Explicit source `Delay` (`InSource`) keeps outer `let` bindings eager.
 public export
@@ -3902,7 +3787,7 @@ compileLiftTail _ = MkLoweredTerm
 
 export
 compileCoerce : LoweredTerm w env (TargetReturn actTy) tm b0 DestExpr (u, b1) ->
-                CoercedVal b1 u expTy u' b2 ->
+                CoercedVal b1 u actTy expTy u' b2 ->
                 LoweredTerm w env (TargetReturn expTy) tm b0 DestExpr (u', b2)
 compileCoerce _ _ = MkLoweredTerm
 
@@ -4699,6 +4584,22 @@ isFinLikeTy TBig              = True
 isFinLikeTy _                 = False
 
 public export
+finStorage : Ty -> Bool
+finStorage = isFinLikeTy
+
+-- Check the mathematical value before converting it to the payload width.
+public export
+finLiteral : Ty -> Maybe Integer -> Integer -> Maybe ConstVal
+finLiteral ty bound k = do
+  guard (k >= 0 && maybe True (k <) bound && maybe True (k <) (tyFinBound ty))
+  case ty of
+    TUnit => Just CUnit
+    TFin b => Just (CFin b (cast k))
+    TInt w Unsigned => Just (CBits w Unsigned k)
+    TBig => Just (CBig k)
+    _ => Nothing
+
+public export
 isFinDomain : ClosedTerm -> Maybe (Maybe Integer)
 isFinDomain tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) tn, [nTm]) =>
@@ -4933,6 +4834,290 @@ requireCtorReg loc reg sid cid =
 export
 lookupNominalSid : SumRegistry w -> Name -> List ClosedTerm -> Maybe Nat
 lookupNominalSid reg tyName keyArgs = SortedMap.lookup (tyName, map termKey keyArgs) reg.srNominal
+
+||| Sealed proof that `info` was built from `recipe` via `buildSynthRecipe`
+||| and sealed via `finishRoot` in `CheckedWorld` `w`. Constructible ONLY via
+||| `sealSynthRecipeFn`.
+export
+data SynthFn : (0 w : CheckedWorld) -> (0 recipe : SynthRecipe) -> (0 info : FnInfo) -> Type where
+  MkSynthFn : SynthFn w recipe info
+
+public export
+checkEqLoc : (a, b : Loc) -> Maybe (a = b)
+checkEqLoc (MkLoc f1 l1 c1) (MkLoc f2 l2 c2) =
+  case (decEq f1 f2, decEq l1 l2, decEq c1 c2) of
+    (Yes Refl, Yes Refl, Yes Refl) => Just Refl
+    _ => Nothing
+
+public export
+checkEqCrashCause : (a, b : CrashCause) -> Maybe (a = b)
+checkEqCrashCause CrashDivisionByZero         CrashDivisionByZero         = Just Refl
+checkEqCrashCause CrashIndexOutOfBounds       CrashIndexOutOfBounds       = Just Refl
+checkEqCrashCause CrashStringIndexOutOfRange  CrashStringIndexOutOfRange  = Just Refl
+checkEqCrashCause CrashHeadOfEmptyString      CrashHeadOfEmptyString      = Just Refl
+checkEqCrashCause CrashTailOfEmptyString      CrashTailOfEmptyString      = Just Refl
+checkEqCrashCause CrashByteRangeOutsideBuffer CrashByteRangeOutsideBuffer = Just Refl
+checkEqCrashCause CrashNonFiniteCast          CrashNonFiniteCast          = Just Refl
+checkEqCrashCause CrashNotAString             CrashNotAString             = Just Refl
+checkEqCrashCause CrashNoClauseMatched        CrashNoClauseMatched        = Just Refl
+checkEqCrashCause CrashSuspensionForcedItself CrashSuspensionForcedItself = Just Refl
+checkEqCrashCause CrashExitStatusOutOfRange   CrashExitStatusOutOfRange   = Just Refl
+checkEqCrashCause CrashPremiseFalse           CrashPremiseFalse           = Just Refl
+checkEqCrashCause CrashUserMessage            CrashUserMessage            = Just Refl
+checkEqCrashCause _                           _                           = Nothing
+
+public export
+checkEqMaybeInt : (a, b : Maybe Integer) -> Maybe (a = b)
+checkEqMaybeInt Nothing  Nothing  = Just Refl
+checkEqMaybeInt (Just x) (Just y) = case decEq x y of Yes Refl => Just Refl; No _ => Nothing
+checkEqMaybeInt _        _        = Nothing
+
+public export
+checkEqFinRecipe : (a, b : SynthRecipe) -> Maybe (a = b)
+checkEqFinRecipe (RFinNarrowBig l1 c1 m1 t1) (RFinNarrowBig l2 c2 m2 t2) = do
+  Refl <- checkEqLoc l1 l2
+  Refl <- checkEqCrashCause c1 c2
+  Refl <- checkEqMaybeInt m1 m2
+  Yes Refl <- pure (decEqTy t1 t2) | No _ => Nothing
+  Just Refl
+checkEqFinRecipe (RFinCrash l1 t1) (RFinCrash l2 t2) = do
+  Refl <- checkEqLoc l1 l2
+  Yes Refl <- pure (decEqTy t1 t2) | No _ => Nothing
+  Just Refl
+checkEqFinRecipe (RFinLive l1 t1) (RFinLive l2 t2) = do
+  Refl <- checkEqLoc l1 l2
+  Yes Refl <- pure (decEqTy t1 t2) | No _ => Nothing
+  Just Refl
+checkEqFinRecipe _ _ = Nothing
+
+||| Closed, single-source Fin coercion plan shared by `Front.Builder` and
+||| `Front.Lower.Hooks.Strings`.
+public export
+data FinCoercePlan
+  = FCKeep
+  | FCUnitZeroLit ConstVal
+  | FCFinBounded Integer
+  | FCBigGuard
+  | FCBigToFin Integer
+  | FCImpossibleCrash
+
+public export
+planFinCoerce : Maybe Integer -> Ty -> Ty -> Maybe FinCoercePlan
+planFinCoerce _         TBig  TBig  = Just FCBigGuard
+planFinCoerce mDstBound TUnit expTy = case finLiteral expTy mDstBound 0 of
+  Just CUnit => Just FCKeep
+  Just cv    => Just (FCUnitZeroLit cv)
+  Nothing    => if finStorage expTy then Just FCImpossibleCrash else Nothing
+planFinCoerce mDstBound TBig  expTy = case tyFinBound expTy of
+  Just tyBnd => Just (FCBigToFin (maybe tyBnd (min tyBnd) mDstBound))
+  Nothing    => Nothing
+planFinCoerce mDstBound actTy expTy = case tyFinBound actTy of
+  Nothing => Nothing
+  Just srcBnd => case (if expTy == TBig then Just srcBnd else tyFinBound expTy) of
+    Nothing => Nothing
+    Just tyBnd =>
+      let bnd = maybe tyBnd (min tyBnd) mDstBound in
+      if bnd <= 0 then Just FCImpossibleCrash
+      else if actTy == expTy && srcBnd <= bnd then Just FCKeep
+      else Just (FCFinBounded bnd)
+
+public export
+finCoerceIsDirect : FinCoercePlan -> Bool
+finCoerceIsDirect FCKeep            = True
+finCoerceIsDirect (FCUnitZeroLit _) = True
+finCoerceIsDirect (FCFinBounded _)  = True
+finCoerceIsDirect _                 = False
+
+public export
+finCoerceRecipe : Loc -> CrashCause -> Maybe Integer -> Ty -> FinCoercePlan ->
+                  Maybe (SynthRecipe, List (Ty, OwnershipMode), Ty)
+finCoerceRecipe loc cause mDstBound _     FCBigGuard        = Just (RFinNarrowBig loc cause mDstBound TUnit, [(TBig, Borrow)], TUnit)
+finCoerceRecipe loc cause _         expTy (FCBigToFin bnd)  = Just (RFinNarrowBig loc cause (Just bnd) expTy, [(TBig, Borrow)], expTy)
+finCoerceRecipe loc _     _         expTy FCImpossibleCrash = Just (RFinCrash loc expTy, [], expTy)
+finCoerceRecipe _   _     _         _     _                 = Nothing
+
+public export
+unionMemberFieldTy : CtorInfo -> Maybe Ty
+unionMemberFieldTy ci = case ci.fieldTys of
+  []   => Just TUnit
+  [ty] => Just ty
+  _    => Nothing
+
+public export
+isSingletonCtor : List CtorInfo -> Bool
+isSingletonCtor [_] = True
+isSingletonCtor _   = False
+
+-- Coercion issuers (sole route to `CoercedVal`). Every issuer binds `srcTy`
+-- to the actual node type in `b0` and ties conversions to the closed Fin plan,
+-- sealed union entry, sealed recipe, or sealed transport/wrapper body.
+export
+coerceId : (b : FnBuilder) -> (u : UOpId) -> (ty : Ty) -> (0 _ : tyOfNode b u = Just ty) ->
+           CoercedVal b u ty ty u b
+coerceId _ _ _ _ = MkCoercedVal
+
+export
+coerceTrans : CoercedVal b0 u srcTy midTy u1 b1 -> CoercedVal b1 u1 midTy dstTy u2 b2 ->
+              CoercedVal b0 u srcTy dstTy u2 b2
+coerceTrans _ _ = MkCoercedVal
+
+export
+coerceFinDirect : (loc : Loc) -> (mDstBound : Maybe Integer) -> (u : UOpId) ->
+                  (actTy, expTy : Ty) -> (plan : FinCoercePlan) -> (b0 : FnBuilder) ->
+                  (0 srcOk : tyOfNode b0 u = Just actTy) ->
+                  (0 planned : planFinCoerce mDstBound actTy expTy = Just plan) ->
+                  (0 isDir : finCoerceIsDirect plan = True) ->
+                  Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u actTy expTy (Builtin.fst res) (Builtin.snd res))
+coerceFinDirect _   _ u _     _     FCKeep             b0 _ _ _     = Right ((u, b0) ** MkCoercedVal)
+coerceFinDirect _   _ _ _     _     (FCUnitZeroLit cv) b0 _ _ _     = Right (emitConst cv b0 ** MkCoercedVal)
+coerceFinDirect loc _ u actTy expTy (FCFinBounded bnd) b0 _ _ _     = do
+  fv <- emitFinUnwrap loc u actTy b0
+  (b2 ** prf) <- emitBelow loc fv.fvRaw fv.fvBound fv.fvBuilder fv.fvProof bnd
+  res <- if expTy == TBig
+         then emitCast loc CastNumWiden TBig fv.fvRaw b2
+         else emitFinWrap loc fv.fvRaw (min fv.fvBound bnd) b2 prf expTy
+  Right (res ** MkCoercedVal)
+coerceFinDirect _   _ _ _     _     FCBigGuard         _  _ _ isDir = absurd isDir
+coerceFinDirect _   _ _ _     _     (FCBigToFin _)     _  _ _ isDir = absurd isDir
+coerceFinDirect _   _ _ _     _     FCImpossibleCrash  _  _ _ isDir = absurd isDir
+
+export
+coerceFinRecipe : {0 w : CheckedWorld} -> {0 recipe : SynthRecipe} ->
+                  {0 reqParams : List (Ty, OwnershipMode)} -> {0 reqRet : Ty} ->
+                  (loc : Loc) -> (cause : CrashCause) -> (mDstBound : Maybe Integer) ->
+                  (u : UOpId) -> (actTy, expTy : Ty) -> (plan : FinCoercePlan) ->
+                  (info : FnInfo) -> (b0 : FnBuilder) ->
+                  (0 srcOk : tyOfNode b0 u = Just actTy) ->
+                  (0 planned : planFinCoerce mDstBound actTy expTy = Just plan) ->
+                  (0 recOk : finCoerceRecipe loc cause mDstBound expTy plan = Just (recipe, reqParams, reqRet)) ->
+                  (0 sf : SynthFn w recipe info) ->
+                  (0 paramsOk : info.paramTys = reqParams) ->
+                  (0 retOk : info.retTy = reqRet) ->
+                  Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u actTy expTy (Builtin.fst res) (Builtin.snd res))
+coerceFinRecipe loc _ _ u _ _ FCBigGuard        info b0 _ _ _     _ _ _ = map (\(_, b1) => ((u, b1) ** MkCoercedVal)) (emitCall loc info [u] b0)
+coerceFinRecipe loc _ _ u _ _ (FCBigToFin _)    info b0 _ _ _     _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [u] b0)
+coerceFinRecipe loc _ _ _ _ _ FCImpossibleCrash info b0 _ _ _     _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [] b0)
+coerceFinRecipe _   _ _ _ _ _ FCKeep            _    _  _ _ recOk _ _ _ = absurd recOk
+coerceFinRecipe _   _ _ _ _ _ (FCUnitZeroLit _) _    _  _ _ recOk _ _ _ = absurd recOk
+coerceFinRecipe _   _ _ _ _ _ (FCFinBounded _)  _    _  _ _ recOk _ _ _ = absurd recOk
+
+export
+coerceFinLive : {0 w : CheckedWorld} ->
+                (loc : Loc) -> (n, x : UOpId) -> (dstTy : Ty) -> (info : FnInfo) -> (b0 : FnBuilder) ->
+                (0 limOk : tyOfNode b0 n = Just TBig) ->
+                (0 valOk : tyOfNode b0 x = Just TBig) ->
+                (0 dstOk : finStorage dstTy = True) ->
+                (0 sf : SynthFn w (RFinLive loc dstTy) info) ->
+                (0 paramsOk : info.paramTys = [(TBig, Borrow), (TBig, Owned)]) ->
+                (0 retOk : info.retTy = dstTy) ->
+                Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 x TBig dstTy (Builtin.fst res) (Builtin.snd res))
+coerceFinLive loc n x _ info b0 _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [n, x] b0)
+
+export
+coerceUnionIn : {0 w : CheckedWorld} -> {0 sid : Nat} ->
+                Loc -> (reg : SumRegistry w) -> (si : SumInfo) -> (ci : CtorInfo) ->
+                (u : UOpId) -> (srcTy : Ty) -> (b0 : FnBuilder) ->
+                (0 found : lookupSumInfoReg sid reg = Just si) ->
+                (0 isU : si.isUnion = True) ->
+                (0 mem : Elem ci si.ctors) ->
+                (0 fld : ci.fieldTys = [srcTy]) ->
+                (0 sumEq : ci.ctorSum = sid) ->
+                (0 srcOk : tyOfNode b0 u = Just srcTy) ->
+                Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u srcTy (TSum sid) (Builtin.fst res) (Builtin.snd res))
+coerceUnionIn loc _ _ ci u _ b0 _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCon loc ci [u] b0)
+
+export
+coerceUnionUnitIn : {0 w : CheckedWorld} -> {0 sid : Nat} ->
+                    Loc -> (reg : SumRegistry w) -> (si : SumInfo) -> (ci : CtorInfo) ->
+                    (u : UOpId) -> (b0 : FnBuilder) ->
+                    (0 found : lookupSumInfoReg sid reg = Just si) ->
+                    (0 isU : si.isUnion = True) ->
+                    (0 mem : Elem ci si.ctors) ->
+                    (0 noFields : ci.fieldTys = []) ->
+                    (0 sumEq : ci.ctorSum = sid) ->
+                    (0 srcOk : tyOfNode b0 u = Just TUnit) ->
+                    Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u TUnit (TSum sid) (Builtin.fst res) (Builtin.snd res))
+coerceUnionUnitIn loc _ _ ci _ b0 _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCon loc ci [] b0)
+
+export
+coerceUnionOut : {0 w : CheckedWorld} -> {0 sid : Nat} ->
+                 Loc -> (reg : SumRegistry w) -> (si : SumInfo) -> (isSole : Bool) ->
+                 (ci : CtorInfo) -> (u : UOpId) -> (dstTy : Ty) -> (b0 : FnBuilder) ->
+                 (0 found : lookupSumInfoReg sid reg = Just si) ->
+                 (0 isU : si.isUnion = True) ->
+                 (0 soleOk : isSole = isSingletonCtor si.ctors) ->
+                 (0 mem : Elem ci si.ctors) ->
+                 (0 fldOk : unionMemberFieldTy ci = Just dstTy) ->
+                 (0 sumEq : ci.ctorSum = sid) ->
+                 (0 srcOk : tyOfNode b0 u = Just (TSum sid)) ->
+                 Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TSum sid) dstTy (Builtin.fst res) (Builtin.snd res))
+coerceUnionOut loc _ _ isSole ci u _ b0 _ _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (emitSelectMember loc isSole ci u b0)
+
+export
+coerceUnionFin : {0 w : CheckedWorld} -> {0 sid : Nat} -> {0 armSpecs : List (CtorInfo, UnionArmRecipe)} ->
+                 Loc -> (reg : SumRegistry w) -> (si : SumInfo) ->
+                 (info : FnInfo) -> (u : UOpId) -> (b0 : FnBuilder) ->
+                 (0 found : lookupSumInfoReg sid reg = Just si) ->
+                 (0 isU : si.isUnion = True) ->
+                 (0 armsOk : map Builtin.fst armSpecs = numbers si) ->
+                 (0 sf : SynthFn w (RUnionFin loc armSpecs) info) ->
+                 (0 paramsOk : info.paramTys = [(TSum sid, Owned)]) ->
+                 (0 retOk : info.retTy = TBig) ->
+                 (0 srcOk : tyOfNode b0 u = Just (TSum sid)) ->
+                 Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TSum sid) TBig (Builtin.fst res) (Builtin.snd res))
+coerceUnionFin loc _ _ info u b0 _ _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [u] b0)
+
+export
+coerceViaSumTransport : {0 w : CheckedWorld} -> {0 srcSid, dstSid : Nat} ->
+                        Loc -> (info : FnInfo) -> (0 tr : SumTransportFn w srcSid dstSid info) ->
+                        (u : UOpId) -> (b0 : FnBuilder) ->
+                        (0 srcOk : tyOfNode b0 u = Just (TSum srcSid)) ->
+                        (0 dstTy : info.retTy = TSum dstSid) ->
+                        Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TSum srcSid) (TSum dstSid) (Builtin.fst res) (Builtin.snd res))
+coerceViaSumTransport loc info _ u b0 _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [u] b0)
+
+export
+coerceViaClosWrapRt : {0 b0, b1, b2, b3 : FnBuilder} ->
+                      {0 argU, capU, argU', rawRes : UOpId} ->
+                      {0 sArgTy, dArgTy : Ty} -> {0 dMode : OwnershipMode} ->
+                      Loc -> (srcH, dstH : ClosHandle) -> (u : UOpId) ->
+                      (res' : UOpId) -> (b4 : FnBuilder) ->
+                      (0 srcOk : tyOfNode b0 u = Just (TClosure srcH.closId)) ->
+                      (0 dstBind : dstH.closBinder = RuntimeBinder dArgTy dMode) ->
+                      (0 srcBind : srcH.closBinder = RuntimeBinder sArgTy dMode) ->
+                      (0 entered : enterLambda loc dstH [(u, TClosure srcH.closId)] b0 = Right ([argU, capU], b1)) ->
+                      (0 argC : CoercedVal b1 argU dArgTy sArgTy argU' b2) ->
+                      (0 appOk : emitApplyHandle srcH capU [argU'] b2 = Right (rawRes, b3)) ->
+                      (0 retC : CoercedVal b3 rawRes srcH.retTy dstH.retTy res' b4) ->
+                      Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TClosure srcH.closId) (TClosure dstH.closId) (Builtin.fst res) (Builtin.snd res))
+coerceViaClosWrapRt loc _ _ _ res' b4 _ _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (finishBody loc (YieldValue res', b4))
+
+export
+coerceViaClosWrapEr : {0 b0, b1, b2 : FnBuilder} ->
+                      {0 capU, rawRes : UOpId} ->
+                      Loc -> (srcH, dstH : ClosHandle) -> (u : UOpId) ->
+                      (res' : UOpId) -> (b3 : FnBuilder) ->
+                      (0 srcOk : tyOfNode b0 u = Just (TClosure srcH.closId)) ->
+                      (0 dstBind : dstH.closBinder = ErasedBinder) ->
+                      (0 srcBind : srcH.closBinder = ErasedBinder) ->
+                      (0 entered : enterLambda loc dstH [(u, TClosure srcH.closId)] b0 = Right ([capU], b1)) ->
+                      (0 appOk : emitApplyHandle srcH capU [] b1 = Right (rawRes, b2)) ->
+                      (0 retC : CoercedVal b2 rawRes srcH.retTy dstH.retTy res' b3) ->
+                      Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TClosure srcH.closId) (TClosure dstH.closId) (Builtin.fst res) (Builtin.snd res))
+coerceViaClosWrapEr loc _ _ _ res' b3 _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (finishBody loc (YieldValue res', b3))
+
+export
+coerceViaMemoWrap : {0 b0, b1, b2 : FnBuilder} ->
+                    {0 capU, forced : UOpId} ->
+                    {0 srcInner, dstInner : Ty} -> {0 forceLoc : Loc} ->
+                    Loc -> (u : UOpId) ->
+                    (res' : UOpId) -> (b3 : FnBuilder) ->
+                    (0 srcOk : tyOfNode b0 u = Just (TMemo srcInner)) ->
+                    (0 entered : enterMemo loc dstInner [(u, TMemo srcInner)] b0 = Right ([capU], b1)) ->
+                    (0 fOk : emitMemoForce forceLoc capU b1 = Right (forced, srcInner, b2)) ->
+                    (0 retC : CoercedVal b2 forced srcInner dstInner res' b3) ->
+                    Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u (TMemo srcInner) (TMemo dstInner) (Builtin.fst res) (Builtin.snd res))
+coerceViaMemoWrap loc _ res' b3 _ _ _ _ = map (\r => (r ** MkCoercedVal)) (finishBody loc (YieldValue res', b3))
 
 public export
 isPendingAt : SumRegistry w -> Nat -> Name -> List ClosedTerm -> Bool
@@ -6254,3 +6439,13 @@ export
                      (PolyDispatchFn w polySid key mems (bodyInfo body), Accounted w body)
 sealPolyDispatch polySid key paramOk init tagged armsOk defOk sealed =
   (MkPolyDispatchFn, DerivedPoly polySid key paramOk init tagged armsOk defOk sealed)
+
+||| Only a sealed `DerivedSynth` derivation whose `buildSynthRecipe` and
+||| `finishRoot` match `body` can issue a `SynthFn`.
+export
+0 sealSynthRecipeFn : {0 w : CheckedWorld} -> {0 end : RegionEnd} ->
+                      (recipe : SynthRecipe) -> (body : BuiltBody) ->
+                      (0 built : buildSynthRecipe recipe (bodyInfo body) = Right end) ->
+                      (0 sealed : finishRoot end = Right body) ->
+                      (SynthFn w recipe (bodyInfo body), Accounted w body)
+sealSynthRecipeFn recipe _ built sealed = (MkSynthFn, DerivedSynth recipe built sealed)

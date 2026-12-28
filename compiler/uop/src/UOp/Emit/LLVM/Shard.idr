@@ -123,10 +123,18 @@ releaseGroupShapeOk g = any (.releasesFields) g.members && case (g.releaseKind, 
   (RelStepped sid, si :: _) => si.sumId == sid
   _                         => False
 
+ctorsMatch : List CtorLayout -> List CtorLayout -> Bool
+ctorsMatch []        []        = True
+ctorsMatch (a :: as) (b :: bs) = a.ctorId == b.ctorId && ctorIsAtom a == ctorIsAtom b
+                              && ctorTotalBytes a == ctorTotalBytes b && ctorFields a == ctorFields b
+                              && ctorsMatch as bs
+ctorsMatch _         _         = False
+
 sumMatches : LayoutTable -> SumLayoutInfo -> Bool
 sumMatches lays si = maybe False (\orig =>
   orig.sumId == si.sumId && orig.repr == si.repr && orig.maxCellBytes == si.maxCellBytes
-    && orig.releasesFields == si.releasesFields && length orig.ctors == length si.ctors) (findSum si.sumId lays)
+    && orig.needsRC == si.needsRC && orig.releasesFields == si.releasesFields
+    && ctorsMatch orig.ctors si.ctors) (findSum si.sumId lays)
 
 isPinnedFn : SortedSet FnId -> FnGraph -> Bool
 isPinnedFn rootSet g = SS.contains g.fnId rootSet || any (\nd => nd.instr == InstAlloc AllocCaf) g.nodes
@@ -144,11 +152,16 @@ shardPlanValid m lays units =
       modMap  = SM.fromList (map (\fg => (fg.fnId, fg)) m.fns)
   in go rootSet modMap (length units) 0 SS.empty SS.empty units
   where
+    multiAllowed : Bool
+    multiAllowed = case lays.image of
+      ProgramImage   => True
+      LibraryImage _ => False
+
     roleOk : Nat -> Nat -> ShardRole -> Bool
-    roleOk _ 1 ShardSingle            = True
-    roleOk Z (S (S _)) ShardMultiRoot = True
-    roleOk (S _) (S (S _)) ShardMultiLeaf = True
-    roleOk _ _ _                      = False
+    roleOk _ 1 ShardSingle                = True
+    roleOk Z (S (S _)) ShardMultiRoot     = multiAllowed
+    roleOk (S _) (S (S _)) ShardMultiLeaf = multiAllowed
+    roleOk _ _ _                          = False
 
     claimRel : SortedSet Nat -> List ReleaseGroup -> Maybe (SortedSet Nat)
     claimRel seen [] = Just seen
@@ -168,6 +181,7 @@ shardPlanValid m lays units =
           let needSet  = SS.fromList (filter (\c => not (SS.contains c locals)) (concatMap fnDirectCallees sh.fnEntries))
               needList = Prelude.toList needSet
           in sh.shardIdx == idx && roleOk idx totalCount sh.role
+               && (idx /= 0 || all (\r => SS.contains r locals) (forget m.roots))
                && not (sh.role == ShardMultiLeaf && ((isNil sh.fnEntries && isNil sh.releases) || any (isPinnedFn rootSet) sh.fnEntries))
                && all (\c => isJust (SM.lookup c modMap)) needList
                && maybe False (\(_, declared) => all (\c => SS.contains c declared) needList)
@@ -306,38 +320,40 @@ sealPartition uir lays units with (shardPlanValid uir lays units) proof valid
 public export
 partitionModule : (uir : UIRModule) -> (lays : LayoutTable) -> SumOrder lays -> Nat -> Either ShardError (ShardPlan uir lays)
 partitionModule _ _ _ Z = Left ShardWrongUnits
-partitionModule uir lays order count = do
-  helpers <- releaseGroups lays order
-  if count <= 1
-    then sealPartition uir lays [MkCguShard 0 ShardSingle uir.fns helpers []]
-    else runST (\s => do
-      let reqK = min count (length uir.fns + length helpers)
-          rootSet = SS.fromList (forget uir.roots)
-          rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow rootSet g)) uir.fns)
-      Right ord <- callOrder uir.nextFn rows (forget uir.roots ++ map (.fnId) uir.fns)
-        | Left err => pure (Left err)
-      let (kept, free) = partition (\(_, r) => r.pinned) (map (\fn => (fn, factAt rows fn)) ord)
-          jobs = map EmitReleases helpers ++ map (\(i, r) => EmitFn i r.weight) free
-          first = foldl (\w, (_, r) => w + r.weight) 0 kept
-      owners <- newSTVec {s} uir.nextFn.size
-      unitHelpers <- newSTIdTable {s} reqK (the (List ReleaseGroup) [])
-      assign owners unitHelpers (foldl (\w, job => w + jobWeight job) first jobs) 0 first (length jobs) jobs
-      owner <- factsFrom 0 uir.nextFn <$> toListSTVec owners
-      unitFns <- newSTIdTable {s} reqK (the (List FnGraph) [])
-      forEachST (reverse uir.fns) (\g => modifyIdTable unitFns (factAt owner g.fnId) (g ::))
-      seen <- newSTBitSet {s} uir.nextFn
-      units <- newSTVec {s} reqK
-      forRangeST 0 reqK (\b => do
-        es <- readIdTableOr unitFns b []
-        defs <- readIdTableOr unitHelpers b []
-        whenST (b == 0 || not (isNil es && isNil defs)) $ do
-          forEachST es (\g => forEachST (factAt rows g.fnId).callees (\c =>
-            whenST (factAt owner c /= b) (setBitST seen c)))
-          calls <- newSTVec 16
-          forEachBitST seen (\c => ignore (pushSTVec calls c))
-          extCalls <- toListSTVec calls
-          forEachST extCalls (clearBitST seen)
-          sid <- lenSTVec units
-          ignore (pushSTVec units (MkCguShard sid (if b == 0 then ShardMultiRoot else ShardMultiLeaf) es (reverse defs) extCalls)))
-      found <- lenSTVec units
-      if found == count then sealPartition uir lays <$> toListSTVec units else pure (Left (ShardEmptyUnits count found)))
+partitionModule uir lays order count = case (lays.image, count) of
+  (LibraryImage _, S (S _)) => Left ShardWrongUnits
+  _ => do
+    helpers <- releaseGroups lays order
+    if count <= 1
+      then sealPartition uir lays [MkCguShard 0 ShardSingle uir.fns helpers []]
+      else runST (\s => do
+        let reqK = min count (length uir.fns + length helpers)
+            rootSet = SS.fromList (forget uir.roots)
+            rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow rootSet g)) uir.fns)
+        Right ord <- callOrder uir.nextFn rows (forget uir.roots ++ map (.fnId) uir.fns)
+          | Left err => pure (Left err)
+        let (kept, free) = partition (\(_, r) => r.pinned) (map (\fn => (fn, factAt rows fn)) ord)
+            jobs = map EmitReleases helpers ++ map (\(i, r) => EmitFn i r.weight) free
+            first = foldl (\w, (_, r) => w + r.weight) 0 kept
+        owners <- newSTVec {s} uir.nextFn.size
+        unitHelpers <- newSTIdTable {s} reqK (the (List ReleaseGroup) [])
+        assign owners unitHelpers (foldl (\w, job => w + jobWeight job) first jobs) 0 first (length jobs) jobs
+        owner <- factsFrom 0 uir.nextFn <$> toListSTVec owners
+        unitFns <- newSTIdTable {s} reqK (the (List FnGraph) [])
+        forEachST (reverse uir.fns) (\g => modifyIdTable unitFns (factAt owner g.fnId) (g ::))
+        seen <- newSTBitSet {s} uir.nextFn
+        units <- newSTVec {s} reqK
+        forRangeST 0 reqK (\b => do
+          es <- readIdTableOr unitFns b []
+          defs <- readIdTableOr unitHelpers b []
+          whenST (b == 0 || not (isNil es && isNil defs)) $ do
+            forEachST es (\g => forEachST (factAt rows g.fnId).callees (\c =>
+              whenST (factAt owner c /= b) (setBitST seen c)))
+            calls <- newSTVec 16
+            forEachBitST seen (\c => ignore (pushSTVec calls c))
+            extCalls <- toListSTVec calls
+            forEachST extCalls (clearBitST seen)
+            sid <- lenSTVec units
+            ignore (pushSTVec units (MkCguShard sid (if b == 0 then ShardMultiRoot else ShardMultiLeaf) es (reverse defs) extCalls)))
+        found <- lenSTVec units
+        if found == count then sealPartition uir lays <$> toListSTVec units else pure (Left (ShardEmptyUnits count found)))
