@@ -16,7 +16,7 @@ import UOp.Types
 %default total
 
 public export
-data SwitchInput = OtherSwitch | TagOf Nat UOpId
+data SwitchInput = OtherSwitch | FormalSwitch | TagOf Nat UOpId
 
 public export
 data OpClass = HardBlocked | SoftBlocked | SingleDelay | NonLeafClean | LeafClean
@@ -48,6 +48,7 @@ classifySwitch nm root (Just term) = do
   let ([sc], InstSwitch _ _) = (term.src, term.instr) | _ => pure OtherSwitch
   True <- pure (null root.decls) | False => pure OtherSwitch
   case root.stmts of
+    [] => pure (if any (\a => a.argId == sc) root.args then FormalSwitch else OtherSwitch)
     [u] => ifST (u /= sc) (pure OtherSwitch) $ do
       Just cand <- lookupST nm sc | Nothing => pure OtherSwitch
       let (_, [p], InstTag) = viewNode cand | _ => pure OtherSwitch
@@ -91,12 +92,18 @@ stepScan (MkScan cur scope ex end) nd =
 
 data OwnershipSite = Detached | InOwner
 
-forwards : OwnershipSite -> UOpNode -> Bool
-forwards InOwner n = elem n.op [OpReturn, OpCall, OpTailCall, OpCon]
-forwards Detached n = elem n.op [OpReturn, OpCall, OpTailCall]
+-- Moving a projection removes its formal. An ordinary downstream
+-- parameter cannot replace the start of an exclusivity obligation.
+forwards : (FnId -> ST s (Maybe FnGraph)) -> OwnershipSite -> UOpId -> UOpNode -> ST s Bool
+forwards bodies site u n = do
+  Just call <- pure (directCall n)
+    | Nothing => pure (case site of Detached => n.op == OpReturn; InOwner => n.op == OpReturn || n.op == OpCon)
+  Just f <- bodies call.callee | Nothing => pure False
+  Just args <- pure f.rootArgs | Nothing => pure False
+  pure (length n.src == length args && all (\(v,a) => v /= u || a.argMode == Unique) (zip n.src args))
 
-classify : OwnershipSite -> FnGraph -> ST s FnInlineInfo
-classify site fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean PlainScope False) fg.regions of
+classify : (FnId -> ST s (Maybe FnGraph)) -> OwnershipSite -> FnGraph -> ST s FnInlineInfo
+classify bodies site fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean PlainScope False) fg.regions of
   Scopes Nothing _ _ _ _ =>
     pure (MkFnInlineInfo HardBlocked HasScopedArgs ConsumesUnique False 0 OtherSwitch)
   Scopes (Just root) nRgns seed scope nested => do
@@ -120,27 +127,24 @@ classify site fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean P
       Just readers => foldListST (\cur, a => case cur of
         ConsumesUnique => pure ConsumesUnique
         _ => do
-          ok <- allListST (\u => map (maybe False (forwards site)) (lookupST nm u))
+          ok <- allListST (\u => lookupST nm u >>= maybe (pure False) (forwards bodies site a.argId))
                           !(lookupNatMapOr readers a.argId [])
           pure (combineUnique cur (if ok then Preserved else ConsumesUnique))) NoUnique rootUniques
     pure (MkFnInlineInfo opCls shape uUse hasExit nRgns !(classifySwitch nm root rt))
 
 public export
-classifyFnST : FnGraph -> ST s FnInlineInfo
-classifyFnST = classify Detached
+classifyFnST : (FnId -> ST s (Maybe FnGraph)) -> FnGraph -> ST s FnInlineInfo
+classifyFnST bodies = classify bodies Detached
 
 -- The continuation may repack a projected field only where its owner
 -- still exists. Every exclusive formal must have that provenance. An
 -- ordinary formal can carry the projected tail too.
 export
-classifyCaseST : (UOpId -> ST s (Maybe UOpNode)) -> List BlockArg ->
+classifyCaseST : STMap FnId s FnGraph -> (UOpId -> ST s (Maybe UOpNode)) -> List BlockArg ->
                  UOpNode -> FnGraph -> RegionNode -> ST s (Maybe FnInlineInfo)
-classifyCaseST read owners call cal root = do
+classifyCaseST bodies read owners call cal root = do
   True <- pure (null root.stmts && null root.decls && length call.src == length root.args)
     | False => pure Nothing
-  Just term <- pure (lookupNode root.term cal.nodes) | Nothing => pure Nothing
-  (InstSwitch _ _, [u]) <- pure (term.instr, term.src) | _ => pure Nothing
-  True <- pure (any (\a => a.argId == u) root.args) | False => pure Nothing
   projected <- newSTRef False
   True <- allListST (\(a,v) => do
     let other = pure (a.argMode /= Unique)
@@ -150,4 +154,6 @@ classifyCaseST read owners call cal root = do
     True <- pure (any (\p => p.argId == base && uniqueSumId p == Just sid) owners) | False => other
     writeSTRef projected True
     pure True) (zip root.args call.src) | False => pure Nothing
-  ifST !(readSTRef projected) (map Just (classify InOwner cal)) (pure Nothing)
+  True <- readSTRef projected | False => pure Nothing
+  info <- classify (lookupST bodies) InOwner cal
+  pure (case info.switchInput of FormalSwitch => Just info; _ => Nothing)

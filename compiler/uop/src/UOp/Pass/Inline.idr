@@ -727,7 +727,7 @@ peelAtDefinition env cal root cid = do
   targetsST cal.nodes (\k => modifyST env.callCountTbl k (Just . flip minus 1 . fromMaybe 0))
   targetsST g.nodes (\k => modifyST env.callCountTbl k (Just . S . fromMaybe 0))
   insertST env.fnsTbl fn (fresh g)
-  insertST env.infoTbl fn !(classifyFnST g)
+  insertST env.infoTbl fn !(classifyFnST (graphAt env) g)
   writeSTRef env.conOriginsRef (SM.insert fn carried cons)
   modifySTRef env.statsRef (\a => { armsPeeled $= S } a)
   pure True
@@ -750,36 +750,26 @@ export
 exposeOwnerCases : (FnId -> Bool) -> Demands -> Either VerifyError Demands
 exposeOwnerCases protected d = runST (\s => do
   let m = demandProgram d
-  bodies <- newSTTable {s} {a=FnGraph} m.nextFn
+      owners = mapMaybe candidate m.fns
+  False <- pure (null owners) | True => pure (Right d)
+  bodies <- indexFnsST {s} m
   pending <- newSTTable {a=(FnGraph, List BlockArg, BodyIndex s, UOpNode)} m.nextFn
   edits <- newSTTable {a=BodyIndex s} m.nextFn
   changed <- newSTRef False
   fault <- newSTRef (the (Maybe VerifyError) Nothing)
-  forEachST m.fns (\f => insertST bodies f.fnId f)
   let queue : FnGraph -> List BlockArg -> BodyIndex s -> List FnId -> UOpNode -> ST s (List FnId)
-      queue f owners ix todo n = do
-        InstTailCall k <- pure n.instr | _ => pure todo
-        True <- pure (k /= f.fnId && externalCalls d k == 1 && privateBoundary d k && not (protected k))
-          | False => pure todo
-        insertST pending k (f, owners, ix, n)
-        pure (k :: todo)
-      seed : List FnId -> FnGraph -> ST s (List FnId)
-      seed todo f = do
-        TSum sid <- pure f.retTy | _ => pure todo
-        Just root <- pure (fastRootRegion f) | Nothing => pure todo
-        let owners = filter (\a => uniqueSumId a == Just sid) root.args
-        False <- pure (null owners || protected f.fnId) | True => pure todo
-        True <- pure (any (\n => n.op == OpField && any (\a => elem a.argId n.src) owners) f.nodes &&
-                      any (\n => n.op == OpTailCall) f.nodes) | False => pure todo
-        ix <- indexBody f
-        foldListST (queue f owners ix) todo f.nodes
-  seeds <- foldListST seed [] m.fns
+      queue f args ix todo n = case target f n of
+        Nothing => pure todo
+        Just k => insertST pending k (f, args, ix, n) >> pure (k :: todo)
+  seeds <- foldListST (\todo,(f,args) => do
+    ix <- indexBody f
+    foldListST (queue f args ix) todo f.nodes) [] owners
   Right _ <- visitOnceCheckedST m.nextFn seeds (\k => do
-    Just (f,owners,ix,site) <- lookupST pending k | Nothing => pure []
+    Just (f,args,ix,site) <- lookupST pending k | Nothing => pure []
     Just cal <- lookupST bodies k | Nothing => pure []
     False <- pure (any (isSelfCall k) cal.nodes || cal.retTy /= f.retTy) | True => pure []
     Just root <- pure (fastRootRegion cal) | Nothing => pure []
-    Just info <- classifyCaseST (indexedNode ix) owners site cal root | Nothing => pure []
+    Just info <- classifyCaseST bodies (indexedNode ix) args site cal root | Nothing => pure []
     retained <- pure (not (privateBoundary d k))
     count <- pure (externalCalls d k)
     Right (AdmitRetire _ _ _) <- pure (admitWholeBody info True retained count True)
@@ -791,7 +781,7 @@ exposeOwnerCases protected d = runST (\s => do
     deleteST bodies k
     insertST edits f.fnId ix
     writeSTRef changed True
-    foldListST (queue f owners ix) [] (additions edit))
+    foldListST (queue f args ix) [] (additions edit))
       | Left k => pure (Left (ErrMissingFunction k))
   Nothing <- readSTRef fault | Just err => pure (Left err)
   True <- readSTRef changed | False => pure (Right d)
@@ -805,6 +795,19 @@ exposeOwnerCases protected d = runST (\s => do
     pure (Right (compactInline folded.graph))) live | Left err => pure (Left err)
   pure (Right (observeCalls ({fns := fs} m))))
   where
+    target : FnGraph -> UOpNode -> Maybe FnId
+    target f n = case n.instr of
+      InstTailCall k => if k /= f.fnId && externalCalls d k == 1 && privateBoundary d k && not (protected k)
+                          then Just k else Nothing
+      _ => Nothing
+    candidate : FnGraph -> Maybe (FnGraph, List BlockArg)
+    candidate f = case (f.retTy, f.rootArgs) of
+      (TSum sid, Just args) =>
+        let owned = filter (\a => uniqueSumId a == Just sid) args in
+        if not (null owned || protected f.fnId) && any (isJust . target f) f.nodes &&
+           any (\n => n.op == OpField && any (\a => elem a.argId n.src) owned) f.nodes
+          then Just (f, owned) else Nothing
+      _ => Nothing
     invalid : RewriteError -> VerifyError
     invalid (ErrPureDepCycle v) = ErrCyclicPureDag v
     invalid (ErrRegionCycle r) = ErrCyclicRegionTree r
@@ -833,8 +836,8 @@ sweepCaller env i = do
         Just info <- lookupST env.infoTbl ci | Nothing => pure ()
         Just root <- pure (fastRootRegion cal) | Nothing => pure ()
         let (width, key) = case info.switchInput of
-              OtherSwitch => (length n.src, Nothing)
               TagOf k _ => selectInput k n.src
+              _ => (length n.src, Nothing)
         True <- pure (cal.retTy == (if tail then f.retTy else n.ty) && length root.args == width) | False => pure ()
         True <- originalSite scope u | False => pure ()
         count <- lookupNatMapOr env.callCountTbl ci 0
@@ -907,7 +910,7 @@ sweepCaller env i = do
     writeSTRef env.conOriginsRef (SM.insert i carriedCons allCons)
     targetsST clean.nodes (\k => modifyST env.callCountTbl k (Just . S . fromMaybe 0))
     insertST env.fnsTbl i (fresh clean)
-    insertST env.infoTbl i !(classifyFnST clean)
+    insertST env.infoTbl i !(classifyFnST (graphAt env) clean)
     modifySTRef env.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
     pure (Right True)
 
@@ -983,7 +986,7 @@ inlineRound noteCfg plan (pinned, priorSpent) = runST (\s => do
       Right activeView <- visitOnceCheckedST mod.nextFn !(toListSTVec seedAct) (\i => case !(graphAt env i) of
         Nothing => pure []
         Just g => do
-          insertST env.infoTbl i !(classifyFnST g)
+          insertST env.infoTbl i !(classifyFnST (graphAt env) g)
           cs <- calleesST edges i
           forEachST cs (\j => modifyST env.callCountTbl j (Just . S . fromMaybe 0))
           pure (filter (within mod.nextFn) cs))

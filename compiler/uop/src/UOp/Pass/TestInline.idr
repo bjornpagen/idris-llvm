@@ -234,6 +234,27 @@ withWriters m = do
   first <- entryGraph done.written
   Right (done.written, first, done.writerStats)
 
+-- Use the post-rewrite entry point so inlining cannot erase the relay.
+-- Appending after a tail edge is legal only outside its cycle.
+writerTail : Bool -> Tested String
+writerTail cyclic = do
+  let arg = [MkBlockArg 0 i64Ty Borrow]
+      wrap = MkFnGraph 0 "wrap" TStr 0
+        ([ cI64 1 0 1, bindNode 2 i64Ty 0 [0, 1] (InstAlu AluSub)
+         , (mkTermNode 3 0 [0] (InstSwitch [(0, 1), (1, 2)] 3)).node
+         , cStr 4 1 "*", retN 5 1 4, bindNode 6 TStr 2 [2] (InstCall 0)
+         , (mkTermNode 11 3 [2] (InstTailCall 1)).node ] ++ wrapParen 7 2 "(" ")" 6)
+        [fnRoot arg [] 3, swArm 1 0 [] 5, swArm 2 0 [6, 9] 10, swArm 3 0 [] 11]
+      relay = if cyclic
+        then MkFnGraph 1 "relay" TStr 0 [(mkTermNode 1 0 [0] (InstTailCall 0)).node] [fnRoot arg [] 1]
+        else MkFnGraph 1 "relay" TStr 0 [cStr 1 0 "#", retN 2 0 1] [fnRoot arg [] 2]
+      input = moduleOf wrap.fnId [] [] [wrap, relay]
+      expected : (Nat, Nat, Val) = if cyclic then (0, 1, (_ ** VStr ['(', '*', ')'])) else (1, 0, (_ ** VStr ['#']))
+  (out, entry, stats) <- withWriters input
+  result <- eval out entry [signed 4] emptyHeap
+  assertEq (if cyclic then "Writer preserves mutual tail transfers" else "Writer accepts an acyclic tail exit")
+    expected (stats.selfRecLowered, countOp OpTailCall entry, result)
+
 mkPureCafMod : UIRModule
 mkPureCafMod =
   let work = MkFnGraph 0 "work_fn" i64Ty 0
@@ -617,6 +638,7 @@ inlineAndWriterChecks =
   , Delay (writer (joinedText OrderedPieces) tailAccLowered 1 [signed 3, (_ ** VBool True), (_ ** VStr ['!'])] "!xxx")
   , Delay (refusePiece (joinedText ReversedPieces) [signed 3, (_ ** VBool False), (_ ** VStr ['!'])] "yyy!")
   , Delay (refusePiece (joinedText SharedPrefix) [signed 3, (_ ** VBool False), (_ ** VStr ['!'])] "!!!!!!!!")
+  , Delay (writerTail True), Delay (writerTail False)
   , Delay (writer (nestedText False) selfRecLowered 3 [(_ ** VBool True), signed 2] "[[.]]")
   , Delay (refusePiece (nestedText True) [(_ ** VBool True), signed 2] "..]..]]")
   , Delay (writer mkSelfRecStrMod selfRecLowered 2 [signed 3] "(((*)))")

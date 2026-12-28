@@ -17,5 +17,22 @@ import Data.List.Elem
 data Inside : Nat -> Type where
   MkInside : Elem x (replicate 1099511627776 0) -> Inside x
 
+-- The suspended listing shares the environment containing Captured,
+-- but reads no slot from it. Forcing the tail would enumerate all cells.
+listing : Type -> Type
+listing _ = Elem Z (replicate 1099511627776 Z)
+
+data Captured : Type where
+  MkCaptured : listing Captured -> Captured
+
+-- The middle slot is read under one binder. Choosing either neighbor
+-- would lose the negative occurrence.
+through : Type -> Type -> Type -> Type
+through _ a _ = (Nat -> a) -> Nat
+
+failing "not strictly positive"
+  data Bad : Type where
+    MkBad : through Nat Bad Nat -> Bad
+
 main : IO ()
 main = putStrLn "checked"

@@ -108,7 +108,7 @@ reachesAny checked reachingNone start = go empty start
 
 -- Whether a closed closure's value can name a checked type constructor: a
 -- natural held as its count names none; a term the evaluator has not run
--- can only where its term or a local it holds reaches one; a closure a run
+-- can only where its term or a local it reads reaches one; a closure a run
 -- read, as what was applied; a `let`'s shared variable, as its value; a
 -- value already run may name any.
 mayName : {auto c : Ref Ctxt Defs} -> Question -> ClosedClosure -> Core Bool
@@ -117,14 +117,21 @@ mayName a (MkReadClosure applied _ _ _) = mayName a applied
 mayName a (MkMarkedClosure _ val) = mayName a val
 mayName a (MkSharedClosure _ val) = mayName a val
 mayName a (MkNFClosure _ _ _) = pure True
-mayName a (MkClosure _ _ locs _ tm) =
-  if !(a.reaches (keys (getRefs (UN Underscore) tm)))
-     then pure True
-     else locals locs
+mayName a (MkClosure _ _ locs _ tm) = do
+  False <- a.reaches (keys (getRefs (UN Underscore) tm)) | True => pure True
+  case locs of
+    EmptyL => pure False
+    _ => locals locs 0 (NatSet.toList (foldDependencies (\_, _ => id) NatSet.insert 0 NatSet.empty tm))
   where
-    locals : LocalEnv [] vs -> Core Bool
-    locals EmptyL = pure False
-    locals (ConsL cl cls) = if !(mayName a cl) then pure True else locals cls
+    -- A suspended argument shares its whole environment. Follow only free
+    -- slots, once each, without running it or expanding unused predecessors.
+    locals : LocalEnv [] vs -> Nat -> List Nat -> Core Bool
+    locals _ _ [] = pure False
+    locals EmptyL _ (_ :: _) = pure True
+    locals (ConsL cl cls) i wanted@(k :: ks) =
+      if i /= k then locals cls (S i) wanted else do
+        False <- mayName a cl | True => pure True
+        locals cls (S i) ks
 
 -- The types of a constructor's fields, the last first, and the type it
 -- builds, with each field's value a variable of its own, named beside it.
