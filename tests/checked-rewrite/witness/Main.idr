@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Main
 
+import Core.Case.CaseTree
 import Core.Context
 import Core.Core
 import Core.Directory
@@ -93,7 +94,7 @@ isRejectKind k = hasReject (== k)
 nestSPat : Name -> Nat -> FOPat -> FOPat
 nestSPat n k p = index k (iterate (\x => pCon n [] [x]) p)
 expectedPureCount, expectedAdmCount, expectedW5Count, expectedTotalCount : Nat
-expectedPureCount = 11; expectedAdmCount = 44; expectedW5Count = 16; expectedTotalCount = 71
+expectedPureCount = 11; expectedAdmCount = 46; expectedW5Count = 16; expectedTotalCount = 73
 
 w5Labels : List String
 w5Labels =
@@ -185,7 +186,9 @@ runPureWitnesses reg = do
       deepFZ = pFun pF [] [nestSPat pS 63 (pCon pZ [] [])]
       deepFSy = pFun pF [] [nestSPat pS 63 (pCon pS [] [PVar 2])]
       prOv1 = MkPatternRule pR1 deepFx (pFun pA [] [PVar 0]) 1
-      prOv2 = MkPatternRule pR2 (pFun pF [] [nestSPat pS 63 (PVar 0)]) (pFun pB [] [PVar 0]) 1
+      prOv2 = MkPatternRule pR2 deepFx (pFun pB [] [PVar 0]) 1
+      -- The two reducts are already normal until the joining rule is present.
+      pending = [prOv1, prOv2, MkPatternRule pA prOv1.prRhs prOv2.prRhs 1]
       prDj1 = MkPatternRule pD1 deepFZ (pFun pA [] [pCon pZ [] []]) 0
       prDj2 = MkPatternRule pD2 (pFun pF [] [nestSPat pS 63 (pCon pS [] [PVar 0])]) (pFun pB [] [PVar 0]) 1
       isUnif : FOUnifyResult -> Bool
@@ -197,7 +200,12 @@ runPureWitnesses reg = do
     , ("W1b insufficient reachability budget fails closed (never partial)", isLeft (reachComplete step 12 [rNm]))
     , ("W1c unifyFO f(S^63 x) vs f(S^63 y): budget 64 is Unknown, 65 is Unified", unifyFO 64 [(deepFx, deepFy)] == FOUnifyUnknown && isUnif (unifyFO 65 [(deepFx, deepFy)]))
     , ("W1d unifyFO f(S^63 Z) vs f(S^63 (S y)): budget 64 is Unknown, 65 is Disjoint", unifyFO 64 [(deepFZ, deepFSy)] == FOUnifyUnknown && unifyFO 65 [(deepFZ, deepFSy)] == FOUnifyDisjoint)
-    , ("W1e checkPatternOverlaps rejects unify & norm Unknown fail-closed", isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prOv1, prOv2]) && isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prDj1, prDj2]) && isUnk (checkPatternOverlaps unifyBudgetFor (\_, _ => 0) [prOv1, prOv2]))
+    , ("W1e checkPatternOverlaps rejects unify & norm Unknown fail-closed",
+       isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prOv1, prOv2]) &&
+       isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prDj1, prDj2]) &&
+       isUnj (checkPatternOverlaps unifyBudgetFor (\_, _ => 0) [prOv1, prOv2]) &&
+       isUnk (checkPatternOverlaps unifyBudgetFor (\_, _ => 0) pending) &&
+       isRight (checkPatternOverlaps unifyBudgetFor (\_, _ => 1) pending))
     , ("W1f size-derived unifyBudgetFor catches deep overlap & proves deep disjointness", isUnj (checkPatternOverlaps unifyBudgetFor normBudgetFor [prOv1, prOv2]) && isRight (checkPatternOverlaps unifyBudgetFor normBudgetFor [prDj1, prDj2]))
     , ("W3a exhaustive PrimFn impure/crashing rejection", primBad)
     , ("W3b exhaustive PrimFn pure-total acceptance", primGood)
@@ -237,6 +245,11 @@ fixtures = unlines $
   , "interface DictT a where", "  constructor MkDictT", "  slotT : a", "  invokeT : DictT a -> a"
   , "total", "readT : DictT NatT => NatT", "readT = slotT"
   , "covering", "applyT : DictT NatT -> NatT", "applyT (MkDictT x f) = f (MkDictT x f)"
+  , "covering", "probeT : NatT"
+  , "probeT = invokeT @{MkDictT ZT (\\d => invokeT @{d} d)} (MkDictT (ST ZT) (\\_ => ST ZT))"
+  , "interface DictP a where", "  constructor MkDictP", "  slotP : NatT", "  invokeP : a -> NatT"
+  , "total", "probeP : NatT"
+  , "probeP = invokeP @{MkDictP ZT (\\d => invokeP @{d} ZT)} (MkDictP (ST ZT) (\\_ => ST ZT))"
   , "mixedLaw : (x : NatT) -> peelN x = mirrorN x"
   , "mixedLaw ZT = peelLaw ZT", "mixedLaw (ST n) = assert_total (peelLaw (ST n))"
   , "flipB : BoolT -> BoolT", "flipB BT = BF", "flipB BF = BT"
@@ -262,7 +275,7 @@ fixtures = unlines $
   , "partial", "loopLaw : (x : NatT) -> peelN x = x", "loopLaw x = loopLaw x"
   , "partial", "missingLaw : (x : NatT) -> peelN x = x", "missingLaw ZT = Refl"
   , "localIdem : Int -> Int", "localIdem x = x"
-  , "divLaw : (x, y : Int) -> localIdem (prim__div_Int x y) = prim__div_Int x y"
+  , "partial", "divLaw : (x, y : Int) -> localIdem (prim__div_Int x y) = prim__div_Int x y"
   , "divLaw x y = Refl"
   , "%foreign \"C:evil\"", "usesForeign : Int -> Int"
   , "foreignLaw : (x : Int) -> localIdem (usesForeign x) = usesForeign x", "foreignLaw x = Refl"
@@ -351,6 +364,23 @@ dependency owner target = do
   refs <- for (refersTo gd) $ \(r, use) => pure (!(getFullName r), use)
   calls <- traverse getFullName (unasserted gd)
   pure (map snd (filter ((== n) . fst) refs), elem n calls, gd.totality.isTerminating)
+
+-- Normalize the checked RHS itself. Testing a reference to its enclosing
+-- function would let the wrapper's termination verdict hide a bad projection.
+projection : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+             String -> String -> Core (Bool, ClosedTerm)
+projection probe selector = do
+  defs <- get Ctxt
+  Just (PMDef _ [] body) <- lookupDefExact !(mkN probe) defs.gamma | _ => throw (InternalError probe)
+  STerm _ raw <- treeOf body | _ => throw (InternalError probe)
+  Ref _ Func hd <- pure (getFn raw) | _ => throw (InternalError probe)
+  sel <- mkN selector
+  True <- pure (!(getFullName hd) == sel) | _ => throw (InternalError selector)
+  Just gd <- lookupCtxtExact sel defs.gamma | Nothing => throw (InternalError selector)
+  MkTotality IsTerminating IsCovering <- pure gd.totality | _ => throw (InternalError selector)
+  out <- normaliseHead raw
+  trusted <- isProofTermTrusted (Ref fc0 Func sel)
+  pure (trusted, out)
 
 runImportWitnesses : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                      {auto ls : Ref LSt (LowerState world)} -> Core (List (String, Bool))
@@ -513,11 +543,21 @@ runCompilerNativeWitnesses zCtor = do
   resHet <- admit ["het"]; resSpec <- admit ["spec"]; resLDup <- admit ["dupOnce"]
   resLDrp <- admit ["dropOnce"]; resADup <- admit ["dupMany"]; resEsc <- admit ["escapeLaw"]
   field <- dependency "slotT" "MkDictT"
+  (unsafeTrust, withheld) <- projection "probeT" "invokeT"
+  (safeTrust, reduced) <- projection "probeP" "invokeP"
+  invoke <- mkN "invokeT"; dict <- mkN "MkDictT"; zt <- mkN "ZT"; st <- mkN "ST"
   payload <- dependency "applyT" "MkDictT"
   trustedPayload <- isProofTermTrusted (Ref fc0 Func !(mkN "applyT"))
   mixed <- dependency "mixedLaw" "peelLaw"
   resMixed <- admit ["mixedLaw"]
   resPart <- admit ["loopLaw"]; resNCov <- admit ["missingLaw"]; resDiv <- admit ["divLaw"]
+  -- Admission checks the proof before its endpoints. Check the checker's
+  -- actual refusal cause so an unrelated untrusted rule cannot pass here.
+  defs <- get Ctxt
+  Just divRule <- lookupCtxtExact !(mkN "divLaw") defs.gamma | Nothing => throw (InternalError "divLaw")
+  divCalls <- case divRule.totality.isCovering of
+    NonCoveringCall ns => traverse getFullName ns
+    _ => pure []
   resFor <- admit ["foreignLaw"]; resHO <- admit ["higher"]; resExp <- admit ["expand"]
   resCyc <- admit ["fg", "gf"]; resOv <- admit ["ov1", "ov2"]; resK12D <- admit ["reentry"]
   resDeepOv <- admit ["ovA", "ovB"]; resDeepSub <- admit ["subA", "subB"]
@@ -557,13 +597,22 @@ runCompilerNativeWitnesses zCtor = do
      , ("W2-neg8d a total declaration cannot turn constant zero into identity", isRejectKind RjUnknownDecl resFalse)
      , ("W2-pos9 nonpositive dictionary field read is total, with its pattern retained",
         case field of ([PatternOnly], False, IsTerminating) => True; _ => False)
+     , ("W2-neg8g a total selector cannot enter a nonpositive dictionary while normalizing indices",
+        case getFnArgs withheld of
+          (Ref _ Func f, [_, first, _]) => case getFnArgs first of
+            (Ref _ _ d, [_, Ref _ _ z, _]) => not unsafeTrust && f == invoke && d == dict && z == zt
+            _ => False
+          _ => False)
+     , ("W2-pos10 positive dictionary projections reduce through both selected fields",
+        case reduced of App _ (Ref _ _ s) (Ref _ _ z) => safeTrust && s == st && z == zt; _ => False)
      , ("W2-neg8e rebuilding the dictionary for self-application cannot prove termination",
         case payload of ([LeafUse], True, NotTerminating _) => not trustedPayload; _ => False)
      , ("W2-neg8f mixed calls retain both the call obligation and the assertion refusal",
         case mixed of
           ([BothUses], True, IsTerminating) => usesAssertion BothUses && isRejectKind RjUntrustedProof resMixed
           _ => False)
-     , ("W2-neg9a crashing primitive Div head rejected", hasReject (\case RjImpureHead n => show n == "prim__div_Int"; _ => False) resDiv)
+     , ("W2-neg9a crashing primitive Div head rejected", isRejectKind RjUntrustedProof resDiv &&
+        not (null divCalls) && all (\n => show n == "prim__div_Int") divCalls && not (primIsPureTotal (Div IntType)))
      , ("W2-neg9b foreign head rejected by Audit", isRejectKind RjUntrustedProof resFor)
      , ("W2-neg10 higher-order binder rejected", isRejectKind (RjHigherOrderVar 0) resHO)
      , ("W2-neg11 expanding rule weight rejected", isRejectKind (RjWorkExpansion 2 3) resExp)
