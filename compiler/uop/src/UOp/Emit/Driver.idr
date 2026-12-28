@@ -605,6 +605,10 @@ onNativeLink : Artifact backend emit budget -> Lazy (Build ()) -> Build ()
 onNativeLink (LinkNative _ _) act = act
 onNativeLink _ _ = pure ()
 
+checkUnits : Artifact backend emit budget -> Nat -> Build ()
+checkUnits (LinkNative _ _) _ = pure ()
+checkUnits _ n = unless (n == 1) (throwE WrongUnits)
+
 record Stage {0 src : SourceGraph hw imports} {0 image : Image src kind cg}
              (0 work : Distribution cg image) (0 emit : EmitKind) where
   constructor Staging
@@ -1068,13 +1072,13 @@ loadInputs (Command cli) cfg = do
       _ | Right imports = pure (Admitted env imports checked)
 
 data OutputRoute : BackendKind -> ImageKind -> EmitKind -> Maybe ProcessBudget -> Type where
-  InspectGraph : OutputRoute backend kind EmitUir Nothing
+  InspectGraph : (0 inspect : emit = EmitUir) -> (0 localOnly : budget = Nothing) -> OutputRoute backend kind emit budget
   Submit : (0 permit : Managed backend kind) -> (0 physical : machineOutput emit = True) ->
            Artifact backend emit budget -> OutputRoute backend kind emit budget
 
 destination : (backend : BackendKind) -> (kind : ImageKind) -> (emit : EmitKind) -> (budget : Maybe ProcessBudget) ->
               Either CompileError (OutputRoute backend kind emit budget)
-destination _ _ EmitUir Nothing = Right InspectGraph
+destination _ _ EmitUir Nothing = Right (InspectGraph Refl Refl)
 destination BackendMetal _ _ _ = Left MetalElsewhere
 destination BackendPTX _ _ _ = Left PtxElsewhere
 destination BackendCpu ProgramImage EmitExe (Just grant) = Right (Submit NativeImage Refl (LinkNative grant Refl))
@@ -1205,12 +1209,10 @@ runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element
   Just permission <- authorizeOutput env.profile.hw env.cli.outputPath src | Nothing => pure ()
   when env.options.dumpUir $ putStr (printModuleAscii src.input.mod)
   let cli = env.cli
-      tp = env.profile
-      product = src.product
       opts = optNotesConfigOf cli.optNotes
-  dest <- liftEither (destination (hwBackend tp.hw) product cli.emit env.budget)
+  dest <- liftEither (destination (hwBackend env.profile.hw) src.product env.cli.emit env.budget)
   scheduled <- stage "middle.defunc_inline_arrays" [("fns", show (length src.input.mod.fns))]
-                 (\() => prepareArrays opts tp.hw imports (subjectOf src))
+                 (\() => prepareArrays opts env.profile.hw imports (subjectOf src))
   memory <- stage "middle.rewrite_caf_str_susp" [("fns", show (length (arrayModule scheduled).fns))]
               (\() => finishProgram (subjectOf src) scheduled (\_, result => result))
   frames <- stage "middle.layout_perceus_reuse" [] memory
@@ -1223,22 +1225,19 @@ runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element
     OptNotesStderr _    => ignore (fPutStr stderr (renderOptNotesReport (pipelineOptNotes planned)))
     OptNotesFile path _ => onFile (WriteOptNotes path) (writeFile path (renderOptNotesReport (pipelineOptNotes planned)))
   case dest of
-    InspectGraph =>
+    InspectGraph _ _ =>
       let txt = printModuleAscii mod in
       if cli.outputPath == "" || cli.outputPath == "-"
         then onFile WriteStdout (fPutStr stdout txt) else onFile (WriteOutput cli.outputPath) (writeFile cli.outputPath txt)
     Submit permit physical action => do
-      case action of
-        LinkNative {} => pure ()
-        _ => unless (cli.cguCount == 1) (throwE WrongUnits)
-      let emitOpts = llvmOptions src tp imports planned
-          image = Rendering {src} {tp} planned Refl permit permission (rewrite exact in physical)
+      checkUnits action cli.cguCount
+      let image = Rendering {src} {tp=env.profile} planned Refl permit permission (rewrite exact in physical)
       work <- liftEither =<< tracePure tracer "llvm.partition_stack" "llvm"
-                [("fns", show (length mod.fns))] (\() => distribute src emitOpts image)
+                [("fns", show (length mod.fns))] (\() => distribute src (llvmOptions src env.profile imports planned) image)
       reactor <- reactorFrames env.tools env.imports
       withScratch (outputFile env) $ \dir => do
         Because written <- traceIO tracer "llvm.emit_write_shards" "llvm"
-          [("cgus", show (length (codeUnits (partitionPlan work))))] (stageLlvm product emitOpts image work dir).snd
+          [("cgus", show (length (codeUnits (partitionPlan work))))] (stageLlvm src.product (llvmOptions src env.profile imports planned) image work dir).snd
         deliver work (Staging env providers exact Refl action Refl src.intent.programName Refl tracer dir written reactor)
 
   where

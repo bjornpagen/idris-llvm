@@ -3676,8 +3676,8 @@ reserveWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
 reserveWorker decl execIO ps retTy start =
   let (fid, next) = allot start
       mangle = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (unpack (show (declarationName decl))))
-      info = MkFnInfo fid ("idr_" ++ mangle ++ (if execIO then "__io" else "") ++ "__f" ++ show fid) (runtimeParams ps) retTy
-  in (Element info (MkSpecRef, Refl, Refl), next)
+      name = "idr_" ++ mangle ++ (if execIO then "__io" else "") ++ "__f" ++ show fid
+  in (Element (MkFnInfo fid name (runtimeParams ps) retTy) (MkSpecRef, Refl, Refl), next)
 
 -- Single-pass sealed lowering evidence. Every constructor of `LoweredTerm`,
 -- `LoweredTree`, `CoercedVal`, `BoundVal`, and `HookAction` is PRIVATE to

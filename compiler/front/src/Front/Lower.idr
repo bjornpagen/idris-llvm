@@ -16,6 +16,7 @@ import Core.Options
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Term
+import Core.TT.Stored
 import Data.Buffer
 import Data.DPair
 import Data.List
@@ -165,6 +166,54 @@ unzipAll : {0 p : a -> Type} -> (xs : List (Subset a p)) -> Subset (List a) (All
 unzipAll [] = Element [] []
 unzipAll (Element x px :: rest) = let Element ys pys = unzipAll rest in Element (x :: ys) (px :: pys)
 
+-- A thunk worker runs only a registered, owned unit action. Ordinary
+-- closures retain their normal worker and cannot acquire an IO receipt.
+workerTarget : FC -> (io : Bool) -> (raw : Ty) ->
+               LowerM (Maybe (Subset LowerTarget (ActionMode io raw)))
+workerTarget _ False raw = ok (Just (Element (TargetReturn raw) ValueMode))
+workerTarget fc True (TClosure cid) =
+  bindL (requireClosHandle fc cid) $ \h =>
+    case decEq h.closId cid of
+      No _ => failE (ErrInternal (show fc) Misfit)
+      Yes same => case decEqClosBinder h.closBinder (RuntimeBinder TUnit Owned) of
+        No _ => ok Nothing
+        Yes unit => ok (Just (Element (TargetIOReturn h.retTy)
+          (replace {p = \i => ActionMode True (TClosure i) (TargetIOReturn h.retTy)} same (ExecIOMode h unit))))
+workerTarget _ True _ = ok Nothing
+
+present : (x : Maybe a) -> Maybe (Subset a (\v => x = Just v))
+present Nothing = Nothing
+present (Just v) = Just (Element v Refl)
+
+-- The reservation, lexical scope, projected definition and closed body
+-- belong to this one worker. No second pass reconstructs its signature.
+buildWorker : {0 world : CheckedWorld} -> {0 gd : GlobalDef} -> {0 io : Bool} ->
+              {0 original : Scope} -> {0 source : Body original} -> {0 meta : PMDefInfo} ->
+              {0 raw : Ty} -> (owner : Declaration world gd) ->
+              (0 exact : gd.definition = PMDef meta original source) ->
+              LowerCallbacks world -> FC -> (tgt : LowerTarget) -> (0 mode : ActionMode io raw tgt) ->
+              (body : ProjectedBody source) -> ReservedWorker owner io body.pClasses (targetTy tgt) ->
+              LowerM {world} (Subset BuiltBody (Specialized owner io))
+buildWorker owner exact cb fc tgt mode (MkProjectedBody args th tree proj _ ps rawOk projOk) (Element info reserved) = do
+  let init = initFnBuilder info
+  Just (Element vals valuesOk) <- pure (present (bindFormals ps (Builtin.fst init)))
+    | Nothing => failE (refuse RefType fc "runtime arguments do not match the specialized parameters"
+                          "check the number and types of captured arguments")
+  Just (Element rawEnv bound) <- pure (present (prependLocalsExact args vals LNil))
+    | Nothing => failE (refuse RefType fc "pattern arguments do not match the specialized signature"
+                          "check the function's declared arity")
+  let env = replace {p = LocalEnv} (appendNilRightNeutral args) rawEnv
+  bindL (lowerProjected cb fc env proj tgt (Builtin.snd init)) $ \(Element end treeOk) =>
+    bindL (finishRootProofM end) $ \(Element fg sealed) =>
+      case decEqFnInfo (bodyInfo fg) info of
+        No _ => failE (ErrInternal info.mangledName Misfit)
+        Yes infoEq => ok (Element fg
+          (SpecializedWorker {binds = ps} {rawEnv} {end} {vals} {b = fg} {bodyTgt = tgt}
+            (rewrite infoEq in Builtin.fst reserved) exact rawOk projOk mode
+            (rewrite infoEq in sym (Builtin.fst (Builtin.snd reserved)))
+            (rewrite infoEq in sym (Builtin.snd (Builtin.snd reserved)))
+            (rewrite infoEq in valuesOk) bound (rewrite infoEq in treeOk) sealed))
+
 mutual
   rwHooks : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
             Ref RW RewriteSession -> RewriteHooks world
@@ -210,13 +259,14 @@ mutual
     Just (gdef ** owner) <- resolveDeclaration world fullN
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
                             "ensure all referenced definitions are imported")
-    specialize world bds rw execIO Signature gdef owner fc params lenv args
+    specialize world bds rw execIO gdef owner Signature fc params lenv args
 
   specialize : {0 vs : Scope} -> (world : CheckedWorld) ->
                Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
-               Ref RW RewriteSession -> (execIO : Bool) -> Specialization owner execIO result -> (gdef : GlobalDef) ->
-               (owner : Declaration world gdef) -> FC -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM {world} result
-  specialize world bds rw execIO need gdef owner fc params lenv args = do
+               Ref RW RewriteSession -> (execIO : Bool) -> (gdef : GlobalDef) ->
+               (owner : Declaration world gdef) -> Specialization owner execIO result ->
+               FC -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM {world} result
+  specialize world bds rw execIO gdef owner need fc params lenv args = do
     let fullN = declarationName owner
         staticArgs = maybe [] (mapMaybe (stepKey . snd) . (.steps)) params
         inputs = map (\a => (a, operand a)) staticArgs
@@ -244,19 +294,15 @@ mutual
                  Core (Either FrontErr result)
       lowerDef active origin key curStack (PMDef meta original source) exactDef =
             bindL (maybe (toFullNames gdef.type >>= \ty => entryClasses fc (length original) (begin ty)) (\p => map (map (, p.result)) (paramClasses fc p.steps)) params) $ \(ps, retTyTerm) =>
-              bindL (projectBody fc original gdef.type source ps) $ \(pmArgs ** (fnTy, pClasses, body)) =>
+              bindL (projectBody fc original gdef.type source ps) $ \body =>
               bindL (lowerTypeTerm fc retTyTerm) $ \rawRetTy =>
-              bindL (case (execIO, rawRetTy) of
-                       (True, TClosure cid) =>
-                         bindL (requireClosHandle fc cid) $ \h =>
-                           case h.closBinder of
-                             RuntimeBinder TUnit Owned => ok (True, h.retTy)
-                             _ => ok (False, rawRetTy)
-                       _ => ok (False, rawRetTy)) $ \(isIOFn, retTy) =>
-              if execIO && not isIOFn then (case need of
-                RootBody => failE (ErrInternal (show fullN) Misfit)
-                Signature => specialize world bds rw False Signature gdef owner fc params lenv args) else do
-              let rtParams = runtimeParams pClasses
+              bindL (workerTarget fc execIO rawRetTy) $ \selection => do
+              Just (Element tgt mode) <- pure selection
+                | Nothing => case need of
+                    RootBody => failE (ErrInternal (show (declarationName owner)) Misfit)
+                    Signature => specialize world bds rw False gdef owner Signature fc params lenv args
+              let fullN = declarationName owner
+                  rtParams = runtimeParams body.pClasses
                   badFromEq = isFromEqEscape fullN
                               && case rtParams of ((t0, _) :: _) => not (isPrimEqTy t0); [] => False
               if badFromEq
@@ -264,53 +310,38 @@ mutual
                        "Decidable.Equality.FromEq reaches Builtin.believe_me on a non-primitive type"
                        "define DecEq by pattern matching instead of FromEq")
                 else do
-                  let current = functionScope fullN gdef origin fnTy (length pmArgs)
-                  (info, saved, key) <- do
-                    st1 <- get LSt
-                    let (key, seen) = sharedKey key st1.operandMap
-                    info <- newFn ("idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io" else "")) rtParams retTy
-                    when (st1.traceLower && mod (cast {to = Int} info.fnId.ordinal) 1000 == 0) $
-                      coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show info.fnId ++ " sums=" ++ show (registryNextSum st1.sumReg) ++ " " ++ show fullN))
-                    update LSt { operandMap := seen, instances $= putSpec key (SpecPending info)
-                               , specStack := active, activeFn := current }
-                    pure (info, st1.activeFn, key)
-                  let (paramUids, b0) = initFnBuilder info
-                      bodyFc = if gdef.location == EmptyFC then fc else gdef.location
-                      bodyTgt = if isIOFn then TargetIOReturn retTy else TargetReturn retTy
-                  res <- bindL (bindPmArgs bodyFc pmArgs pClasses paramUids) $ \env =>
-                    walkProjected body (\leaf, tree =>
-                      lowerTree (cbs world bds rw) bodyFc leaf env tree bodyTgt b0)
+                  let current = functionScope fullN gdef origin body.fnTy (length body.pmArgs)
+                  st1 <- get LSt
+                  let (key, seen) = sharedKey key st1.operandMap
+                  reserved <- reserveWorkerM owner execIO body.pClasses (targetTy tgt)
+                  let info = reserved.fst
+                  when (st1.traceLower && mod (cast {to = Int} info.fnId.ordinal) 1000 == 0) $
+                    coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show info.fnId ++ " sums=" ++ show (registryNextSum st1.sumReg) ++ " " ++ show fullN))
+                  update LSt { operandMap := seen, instances $= putSpec key (SpecPending info)
+                             , specStack := active, activeFn := current }
+                  let bodyFc = if gdef.location == EmptyFC then fc else gdef.location
+                  res <- buildWorker owner exactDef (cbs world bds rw) bodyFc tgt mode body reserved
                   st2 <- get LSt
-                  put LSt ({ specStack := curStack, activeFn := saved } st2)
+                  put LSt ({ specStack := curStack, activeFn := st1.activeFn } st2)
                   case res of
                     Left err => do
                       when st2.traceLower $
                         coreLift (ignore $ fPutStrLn stderr ("[trace] while lowering " ++ info.mangledName ++
-                          " parameters=" ++ show pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
+                          " parameters=" ++ show body.pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
                       rejectSpec key err
-                    Right term => do
-                      case finishRootProofE term of
-                        Left err => rejectSpec key err
-                        Right (Element fg sealed) => do
-                          st3 <- get LSt
-                          let keep = st3.actionFlows
-                              add = \step => SortedMap.insert info.fnId step keep
-                          flows <- case inspectAction keep st3.closTable (bodyGraph fg) of
-                                     Nothing => pure keep
-                                     Just RunThen => pure (if !(sequenceInputs gdef.type ps) then add RunThen else keep)
-                                     Just step => pure (add step)
-                          update LSt { instances $= putSpec key (SpecResolved info), actionFlows := flows }
-                          case need of
-                            Signature => do
-                              let 0 proofSpec : Specialized owner isIOFn fg = Projected exactDef isIOFn sealed
-                              update Bds (SortedMap.insert (bodyGraph fg).fnId (Element fg (Worker proofSpec)))
-                              ok info
-                            RootBody => case decEq isIOFn execIO of
-                              Yes sameMode =>
-                                let 0 proofSpec : Specialized owner execIO fg =
-                                      replace {p = \m => Specialized owner m fg} sameMode (Projected exactDef isIOFn sealed)
-                                in ok (Element fg proofSpec)
-                              No _ => rejectSpec key (ErrInternal (show fullN) Misfit)
+                    Right (Element fg sourceOk) => do
+                      let keep = st2.actionFlows
+                          add = \step => SortedMap.insert info.fnId step keep
+                      flows <- case inspectAction keep st2.closTable (bodyGraph fg) of
+                                 Nothing => pure keep
+                                 Just RunThen => pure (if !(sequenceInputs gdef.type ps) then add RunThen else keep)
+                                 Just step => pure (add step)
+                      update LSt { instances $= putSpec key (SpecResolved info), actionFlows := flows }
+                      case need of
+                        Signature => do
+                          update Bds (SortedMap.insert (bodyGraph fg).fnId (Element fg (Worker sourceOk)))
+                          ok info
+                        RootBody => ok (Element fg sourceOk)
       lowerDef _ _ key _ (ForeignDef _ _) _ = rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
       lowerDef _ _ key _ (ExternDef _) _ = rejectSpec key (refuse RefForeign fc ("extern declaration " ++ show fullN ++ " is forbidden")
@@ -590,7 +621,7 @@ adapters world bds rw fc (Library api) worker =
            LowerM {world} (List (FnInfo, List ClosHandle, Ty))
     more [] = ok []
     more ((op ** owner) :: rest) =
-      bindL (specialize world bds rw False Signature (opDef op) owner fc Nothing LNil []) $ \info =>
+      bindL (specialize world bds rw False (opDef op) owner Signature fc Nothing LNil []) $ \info =>
       bindL (resultGroups fc info.retTy) $ \args =>
         map (map ((info, args) ::)) (more rest)
 
@@ -637,7 +668,7 @@ lowerModule inputs world entry path providers = do
                                ("checked rewrite rule rejected: " ++ show rej)
                                "fix or remove the invalid --rewrite-rule declaration")
       rw <- newRef RW (initRewriteSession (if intent.improve then rwRules else emptyRuleSet))
-      bindL (specialize world bds rw (executes image) RootBody mainDef owner mainDef.location Nothing LNil []) $ \(Element worker source) =>
+      bindL (specialize world bds rw (executes image) mainDef owner RootBody mainDef.location Nothing LNil []) $ \(Element worker source) =>
         bindL (adapters world bds rw mainDef.location entry worker) $ \plan =>
         bindL (lowerPendingPolySites world bds rw) $ \() => do
           Right () <- auditAfterLower mainMod mainDef | Left err => failE err

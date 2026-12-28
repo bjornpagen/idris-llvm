@@ -93,22 +93,6 @@ data DefIn : (0 fg : FnGraph) -> (0 u : UOpId) -> Type where
   InNode   : (0 nd : UOpNode) -> (0 nIn : Elem nd fg.nodes) -> (0 eq : nd.nodeId = u) -> DefIn fg u
 
 public export
-0 nodeInDefGo : (0 fn : FnId) -> (0 nm : String) -> (0 rt : Ty) -> (0 root : RegionId) ->
-                (0 rs : List RegionNode) -> (0 u : UOpId) ->
-                (0 xs : List UOpNode) -> Elem u (map (.nodeId) xs) ->
-                DefIn (MkFnGraph fn nm rt root xs rs) u
-nodeInDefGo _ _ _ _ _ _ [] el = absurd el
-nodeInDefGo _ _ _ _ _ _ (nd :: _) Here = InNode nd Here Refl
-nodeInDefGo fn nm rt root rs u (_ :: rest) (There p) =
-  case nodeInDefGo fn nm rt root rs u rest p of
-    InNode nd' nIn eq => InNode nd' (There nIn) eq
-    InFormal r rIn a aIn eq => InFormal r rIn a aIn eq
-
-public export
-0 nodeInDef : {0 fg : FnGraph} -> {0 u : UOpId} -> Elem u (map (.nodeId) fg.nodes) -> DefIn fg u
-nodeInDef {fg = MkFnGraph fn nm rt root ns rs} el = nodeInDefGo fn nm rt root rs u ns el
-
-public export
 record DefSite (0 fg : FnGraph) where
   constructor MkDefSite
   id : UOpId
@@ -340,17 +324,9 @@ nmLookupInToList q v (NBin _ k v' l r) eq with (compare q k) proof cmp
     in rewrite qk in rewrite vv in elemAppendRight (nmToList l) Here
   _ | GT = elemAppendRight (nmToList l) (There (nmLookupInToList q v r eq))
 
-0 allElemGet : All p xs -> Elem x xs -> p x
-allElemGet (px :: _) Here = px
-allElemGet (_ :: pxs) (There el) = allElemGet pxs el
-
 0 allElemSelf : (xs : List a) -> All (\x => Elem x xs) xs
 allElemSelf [] = []
-allElemSelf (x :: xs) = Here :: shiftAll (allElemSelf xs)
-  where
-    0 shiftAll : All (\y => Elem y ys) zs -> All (\y => Elem y (x :: ys)) zs
-    shiftAll [] = []
-    shiftAll (p :: ps) = There p :: shiftAll ps
+allElemSelf (x :: xs) = Here :: All.mapProperty There (allElemSelf xs)
 
 checkAll0 : ((x : a) -> Maybe (Subset () (\_ => p x))) -> (xs : List a) -> Maybe (Subset () (\_ => All p xs))
 checkAll0 _ [] = Just (Element () [])
@@ -751,7 +727,7 @@ remapNodeKeepsId tbl nd with (remapSrcPure tbl nd.src)
                    (0 substOk : All (\kv => DefIn (pullApplyGraph tbl before) (Builtin.snd kv)) (nmToList tbl.substMap)) ->
                    (0 u, target : UOpId) -> (0 eq : nmLookup u.ordinal tbl.substMap = Just target) ->
                    DefIn (pullApplyGraph tbl before) target
-substTargetDef tbl substOk u target eq = allElemGet substOk (nmLookupInToList u.ordinal target tbl.substMap eq)
+substTargetDef tbl substOk u target eq = indexAll (nmLookupInToList u.ordinal target tbl.substMap eq) substOk
 
 public export
 findDefInNode : (u : UOpId) -> (ns : List UOpNode) -> Maybe (nd : UOpNode ** (Elem nd ns, nd.nodeId = u))
@@ -1016,7 +992,7 @@ export
                          isAllowedSum allowed sid = True -> SumEntryPromoClosed allowed mod sid
 lookupClosedPromoSum closed sid ok with (nmLookup sid allowed) proof lk
   _ | Nothing = absurd ok
-  _ | Just () = allElemGet closed.sumsClosed (nmLookupInToList sid () allowed lk)
+  _ | Just () = indexAll (nmLookupInToList sid () allowed lk) closed.sumsClosed
 
 public export
 data NodePromoRel : (0 allowed : NatMap ()) -> (0 promoted : NatMap UOpId) ->
@@ -1230,13 +1206,16 @@ private
 0 idSetElem : (u : UOpId) -> (ks : IdKeySet xs) -> idGet u ks.trie = True -> Elem u xs
 idSetElem u ks eq = ks.sound u eq
 
-indexSumMap : (0 allSums : List (Nat, List (List Ty))) ->
-              (xs : List (Nat, List (List Ty))) ->
-              (0 sub : All (\p => Elem p allSums) xs) ->
-              NatMap (Subset (Nat, List (List Ty)) (\p => Elem p allSums))
-indexSumMap _ [] [] = NLeaf
-indexSumMap allSums (x@(sid, _) :: xs) (el :: rest) =
-  nmInsert sid (Element x el) (indexSumMap allSums xs rest)
+-- Membership is relative to the original list from the start. Lifting an
+-- already-built tree through There at each insertion would copy every suffix.
+indexElemMap : (xs : List a) -> (a -> Nat) -> NatMap (Subset a (\x => Elem x xs))
+indexElemMap xs keyOf = build xs id
+  where
+    build : (ys : List a) -> (0 liftEl : {0 y : a} -> Elem y ys -> Elem y xs) ->
+            NatMap (Subset a (\x => Elem x xs))
+    build [] _ = NLeaf
+    build (y :: ys) liftEl =
+      nmInsert (keyOf y) (Element y (liftEl Here)) (build ys (\el => liftEl (There el)))
 
 checkSumDepsGo : (allowed : NatMap ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
                  (res : Maybe (List Nat)) ->
@@ -1291,7 +1270,7 @@ export
 checkClosedPromoSums : (mod : UIRModule) -> (allowed : NatMap ()) ->
                        Maybe (Subset () (\_ => ClosedPromoSums mod allowed))
 checkClosedPromoSums mod allowed = do
-  let sumMap = indexSumMap mod.sums mod.sums (allElemSelf mod.sums)
+  let sumMap = indexElemMap mod.sums Builtin.fst
   Element () sumsOk <- checkAll0 (\(sid, ()) => case nmLookup sid sumMap of
     Nothing => Nothing
     Just (Element (s, cs) el) => case decNat s sid of
@@ -1623,18 +1602,7 @@ data PullRoundResult : (0 plain : List Nat) -> (0 f : FnGraph) -> Type where
                      PullRoundResult plain f
   FuseStepFailed   : (err : PullLookupError) -> PullRoundResult plain f
 
-indexElemMap : (xs : List a) -> (a -> Nat) -> NatMap (Subset a (\x => Elem x xs))
-indexElemMap [] _ = NLeaf
-indexElemMap (x :: xs) keyOf =
-  let rest = indexElemMap xs keyOf
-      lifted = mapNM (\(Element y el) => Element y (There el)) rest
-  in nmInsert (keyOf x) (Element x Here) lifted
-  where
-    mapNM : (b -> c) -> NatMap b -> NatMap c
-    mapNM _ NLeaf = NLeaf
-    mapNM f (NBin h k v l r) = NBin h k (f v) (mapNM f l) (mapNM f r)
-
-lookupElemInMap : DecEq a => (xs : List a) -> (a -> Nat) -> NatMap (Subset a (\y => Elem y xs)) -> (x : a) -> Maybe (Subset () (\_ => Elem x xs))
+lookupElemInMap : DecEq a => (0 xs : List a) -> (a -> Nat) -> NatMap (Subset a (\y => Elem y xs)) -> (x : a) -> Maybe (Subset () (\_ => Elem x xs))
 lookupElemInMap _ keyOf tbl x = case nmLookup (keyOf x) tbl of
   Nothing => Nothing
   Just (Element y el) => case decEq y x of
@@ -1962,7 +1930,7 @@ transpose2x2Rejected eq = case eq of {}
       Sweep.pull2x2Tbl.remRgns) -> Void
 droppedStrictUseRejected v =
   let bad = v.noExtraNodeRem
-      elS = allElemGet bad (There (There (There (There (There (There (There Here)))))))
+      elS = indexAll (There (There (There (There (There (There (There Here))))))) bad
   in case elS Refl of
        There (There (There p)) => case p of {}
 
@@ -1974,8 +1942,8 @@ droppedStrictUseRejected v =
       Sweep.pull2x2Tbl.remNodes
       Sweep.pull2x2Tbl.remRgns) -> Void
 survivingFormalRetargetRejected v =
-  let fAll = allElemGet v.keepSurvFormalId Here Refl
-      (_, substEq) = allElemGet fAll Here
+  let fAll = indexAll Here v.keepSurvFormalId Refl
+      (_, substEq) = indexAll Here fAll
   in absurd substEq
 
 0 unrelatedRgnMoveRejected :
@@ -1986,7 +1954,7 @@ survivingFormalRetargetRejected v =
       Sweep.pull2x2Tbl.remNodes
       Sweep.pull2x2Tbl.remRgns) -> Void
 unrelatedRgnMoveRejected v =
-  let mvEq = allElemGet v.keepSurvRgnHome Here Refl
+  let mvEq = indexAll Here v.keepSurvRgnHome Refl
   in absurd mvEq
 
 0 pull2x2Endpoints :
@@ -2372,14 +2340,6 @@ export
 0 noRootNoPlans : (fn : FnId) -> isJust (Sweep.noPlans fn) = True -> Not (Elem fn rs)
 noRootNoPlans _ eq = absurd eq
 
-export
-0 callsUnplanned : (f : FnGraph) -> CallsAligned Sweep.noPlans f f (directCalls f) (directCalls f)
-callsUnplanned f = go (directCalls f)
-  where
-    0 go : (cs : List (UOpNode, CallTarget)) -> CallsAligned Sweep.noPlans f f cs cs
-    go [] = CallsNil
-    go ((_, _) :: rest) = CallsKept Refl Refl (go rest)
-
 public export
 0 CallRespectsPlans : (0 plans : CalleePlans) -> (0 before, after : FnGraph) -> Type
 CallRespectsPlans plans before after =
@@ -2635,7 +2595,7 @@ export
     , Elem f1 before.fns
     , FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) f1 f2 ))
 moduleStepRootMatch rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot =
-  let 0 Evidence f1 (el1, id1) = allElemGet rootsInBefore isRoot
+  let 0 Evidence f1 (el1, id1) = indexAll isRoot rootsInBefore
       0 el1B = permElemRev beforePart el1
       0 (f2 ** (el2A, id2, spEq, rtEq, law)) = modulePlanRootIn plan f1 el1B rid id1 isRoot
       0 el2 = permElem afterPart el2A

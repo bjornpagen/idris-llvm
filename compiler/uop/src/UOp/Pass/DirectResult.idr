@@ -1016,9 +1016,8 @@ scanTransfers wm fs valid check = scanFns SM.empty SM.empty fs id
     scanFns workers sites [] _ = Right (workers, sites, Element () [])
     scanFns workers sites (fg :: gs) liftFn = do
       let 0 fgIn = liftFn Here
-          worker = SM.lookup fg.fnId wm
-          next = if isJust worker then insertFirst fg.fnId (MkLocatedFn fg fgIn) workers else workers
-      (sites1, Element () ok) <- scanNodes fg fgIn worker sites fg.nodes id
+          next = if isJust (SM.lookup fg.fnId wm) then insertFirst fg.fnId (MkLocatedFn fg fgIn) workers else workers
+      (sites1, Element () ok) <- scanNodes fg fgIn (SM.lookup fg.fnId wm) sites fg.nodes id
       (workers2, sites2, Element () rest) <- scanFns next sites1 gs (\el => liftFn (There el))
       Right (workers2, sites2, Element () (ok :: rest))
 
@@ -1102,13 +1101,12 @@ certifyDirectTransfers before after steps = do
 routes calls = do
   Just fs <- pure (synthesizeFolds calls)
     | Nothing => map (map (\r => MkRoutePlan r.selected r.obligations Nothing r.steps r.sameRoots r.stepInOut)) (routeDirect (originalCalls calls))
-  let mid = observeCalls fs.afterMod
+  let 0 same = trans (cong (.roots) (callsGraph fs.afterMod)) fs.sameRoots
       laws : Footprint -> Footprint
       laws initial = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) initial fs.observed
-      0 same = trans (cong (.roots) (callsGraph fs.afterMod)) fs.sameRoots
-  routed <- routeDirect mid
+  routed <- routeDirect (observeCalls fs.afterMod)
   case routed of
-    Nothing => pure (Just (MkRoutePlan mid (laws SM.empty) (Just fs) [] same []))
+    Nothing => pure (Just (MkRoutePlan (observeCalls fs.afterMod) (laws SM.empty) (Just fs) [] same []))
     Just r => pure (Just (MkRoutePlan r.selected (laws r.obligations) (Just fs) r.steps (trans r.sameRoots same)
                          (replace {p = \m => All (StepInBounds m (demandProgram r.selected)) r.steps}
                                   (callsGraph fs.afterMod) r.stepInOut)))
