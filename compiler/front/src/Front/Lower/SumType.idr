@@ -837,7 +837,7 @@ mutual
 
   -- One-shot certification of a lowered field domain against `SumRegistry world`.
   certifyField : {0 world : CheckedWorld} -> (bMap : IntMap ClosedTerm) ->
-                 List Name -> List (DeclHandle world, List (List KeyNode)) ->
+                 List Name -> List (Either (List KeyNode) (DeclHandle world), List (List KeyNode)) ->
                  (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
                  (fDom : ClosedTerm) -> (fTy : Ty) -> LowerM {world} (FieldEvidence world reg bMap pos fDom fTy)
   certifyField bMap seen seenAliases reg tbl fc pos fDom fTy =
@@ -984,7 +984,7 @@ mutual
                        else bindL (certifyField bMap seen (key :: seenAliases) reg tbl fc pos reduced fTy) $ \innerEv =>
                               ok (FieldFuncAlias step innerEv)
                   AliasNeedArg fdecl args hd idx arg atIdx =>
-                    let key = (declarationHandle fdecl, map termKey args)
+                    let key = (Right (declarationHandle fdecl), map termKey args)
                     in if elem key seenAliases
                        then failEv "cyclic type alias argument"
                        else bindL (stepAppliedAliasW arg) $ \case
@@ -994,7 +994,7 @@ mutual
                                 ok (FieldFuncAlias lifted innerEv)
                          _ => failEv "stuck type alias argument"
                   AliasBranch h args leaves uStep =>
-                    let key = (h, map termKey args)
+                    let key = (Right h, map termKey args)
                     in if elem key seenAliases
                        then failEv "cyclic branching type alias"
                        else case checkSumTy fTy of

@@ -1295,6 +1295,9 @@ resolveFuncHead w tm = case unwindApp (stripWrap tm) of
 ||| Constructor is private: issued solely by `stepAppliedAlias` / `stepAliasArg`.
 export
 data AliasStep : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> (0 reduced : ClosedTerm) -> Type where
+  MkBetaStep     : {0 x : Name} -> {0 sc : Term [x]} -> {0 arg : ClosedTerm} -> {0 args : List ClosedTerm} ->
+                   (0 spine : unwindApp (stripWrap fDom) = (Bind fc x (Lam loc rig info dom) sc, arg :: args)) ->
+                   AliasStep w fDom (apply EmptyFC (subst arg sc) args)
   MkAliasStep    : {0 fgd : GlobalDef} -> (0 fdecl : Declaration w fgd) ->
                    (0 args : List ClosedTerm) -> (0 hd : HeadDecl w fDom args fdecl) ->
                    AliasStep w fDom reduced
@@ -1317,7 +1320,7 @@ public export
 data AliasStepResult : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> Type where
   AliasNotFunc : AliasStepResult w fDom
   AliasInvalid : String -> AliasStepResult w fDom
-  AliasReduced : (h : DeclHandle w) -> (args : List ClosedTerm) ->
+  AliasReduced : (h : Either (List KeyNode) (DeclHandle w)) -> (args : List ClosedTerm) ->
                  (reduced : ClosedTerm) -> (step : AliasStep w fDom reduced) ->
                  AliasStepResult w fDom
   AliasBranch  : (h : DeclHandle w) -> (args : List ClosedTerm) ->
@@ -1377,6 +1380,9 @@ classifyAliasScrut idx env p = case lookupLocal idx env p of
     let (hd, hArgs) = unwindApp scrutF
     case hd of
       Ref _ Func _ => pure (Left (AWNeedIdx idx))
+      Bind _ _ (Lam {}) _ => case hArgs of
+        [] => pure (Right (ASDefault "unapplied lambda in alias"))
+        _ => pure (Left (AWNeedIdx idx))
       Ref _ (DataCon dtag dar) dname => do
         fullD <- toFullNames dname
         pure (Right (ASCon fullD dtag dar hArgs))
@@ -1494,8 +1500,12 @@ checkGetAt idx xs = go (getAt idx xs) Refl
 export
 stepAppliedAlias : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
                    Core (AliasStepResult w tm)
-stepAppliedAlias w tm = case unwindApp (stripWrap tm) of
-  (Ref _ Func fn, args) => do
+stepAppliedAlias w tm with (unwindApp (stripWrap tm)) proof spine
+  -- Substituting a dependent field family can expose a lambda rather than
+  -- a declaration. Retain its exact binder, argument and residual spine.
+  _ | (hd@(Bind _ _ (Lam {}) sc), arg :: args) =
+    pure (AliasReduced (Left (termKey hd)) (arg :: args) (apply EmptyFC (subst arg sc) args) (MkBetaStep spine))
+  _ | (Ref _ Func fn, args) = do
     full <- toFullNames fn
     Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure (AliasInvalid ("unknown function alias " ++ show full))
     case gd.definition of
@@ -1517,11 +1527,11 @@ stepAppliedAlias w tm = case unwindApp (stripWrap tm) of
                      AWLeaves [reduced] =>
                        if termKey reduced == termKey tm
                          then pure (AliasInvalid ("non-progressing type alias " ++ show full))
-                         else pure (AliasReduced (declarationHandle decl) args reduced (MkAliasStep decl args MkHeadDecl))
+                         else pure (AliasReduced (Right (declarationHandle decl)) args reduced (MkAliasStep decl args MkHeadDecl))
                      AWLeaves leaves =>
                        pure (AliasBranch (declarationHandle decl) args leaves (MkAliasUnion decl args MkHeadDecl))
       _ => pure (AliasInvalid ("function alias is not a PMDef: " ++ show full))
-  _ => pure AliasNotFunc
+  _ | _ = pure AliasNotFunc
 
 ||| Resolve a `Name` directly to its checked `Declaration w gd`.
 export
