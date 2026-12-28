@@ -73,7 +73,7 @@ mutual
 
   public export
   0 stepFate : Group mid after -> FateOut mid -> FateOut after
-  stepFate g2 outs = concatMapL1 (stepOneFate g2) outs
+  stepFate g2 outs = outs >>= stepOneFate g2
 
 public export
 0 resolveIntros : Group before after -> List (FateOut after, IntroReason)
@@ -128,14 +128,18 @@ pullApplyGraph tbl fg =
     (survivors (isRemNode tbl . (.nodeId)) (pullRemapNode tbl) fg.nodes)
     (survivors (isRemRgn tbl . (.rgnId)) (pullRemapRegion tbl) fg.regions)
 
-0 resolvedTargetFate : {0 before : FnGraph} -> (0 tbl : PullEditTable) ->
-                      (0 substOk : All (\kv => DefIn (pullApplyGraph tbl before) (Builtin.snd kv)) (nmToList tbl.substMap)) ->
-                      (0 u, target : UOpId) -> (0 eq : nmLookup u.ordinal tbl.substMap = Just target) ->
-                      FateOut (pullApplyGraph tbl before)
-resolvedTargetFate {before} tbl substOk u target eq =
-  case findDefIn (pullApplyGraph tbl before) target of
-    Just d  => singleton (Survives (MkDefSite target d))
-    Nothing => singleton (Survives (MkDefSite target (indexAll (nmLookupInToList u.ordinal target tbl.substMap eq) substOk)))
+-- The validated substitution entry already carries its target in this graph.
+0 targetDef : {0 fg : FnGraph} -> (0 tbl : PullEditTable) ->
+              All (\kv => DefIn fg (Builtin.snd kv)) (nmToList tbl.substMap) ->
+              (u, v : UOpId) -> nmLookup u.ordinal tbl.substMap = Just v -> DefIn fg v
+targetDef tbl sites u v eq = indexAll (nmLookupInToList u.ordinal v tbl.substMap eq) sites
+
+0 retiredFate : {0 fg : FnGraph} -> (0 tbl : PullEditTable) ->
+                All (\kv => DefIn fg (Builtin.snd kv)) (nmToList tbl.substMap) ->
+                UOpId -> EraseReason -> FateOut fg
+retiredFate tbl sites u why with (nmLookup u.ordinal tbl.substMap) proof eq
+  _ | Nothing = singleton (Erased why)
+  _ | Just v = singleton (Survives (MkDefSite v (targetDef tbl sites u v eq)))
 
 export
 0 pullExactFate : (0 before : FnGraph) -> {0 cands : List PullCandidate} -> (0 tbl : PullEditTable) ->
@@ -145,16 +149,12 @@ pullExactFate fg tbl valid u (InNode nd nIn eq) with (isRemNode tbl nd.nodeId) p
   _ | False =
         let 0 el' = surviving (isRemNode tbl . (.nodeId)) (pullRemapNode tbl) nIn rem
         in singleton (Survives (MkDefSite u (InNode (pullRemapNode tbl nd) el' eq)))
-  _ | True with (nmLookup u.ordinal tbl.substMap) proof sEq
-    _ | Nothing = singleton (Erased EraseLoweredOp)
-    _ | Just target = resolvedTargetFate {before = fg} tbl valid.substTargetsDef u target sEq
+  _ | True = retiredFate tbl valid.substTargetsDef u EraseLoweredOp
 pullExactFate fg tbl valid u (InFormal r rIn a aIn eq) with (isRemRgn tbl r.rgnId) proof rem
   _ | False =
         let 0 rEl' = surviving (isRemRgn tbl . (.rgnId)) (pullRemapRegion tbl) rIn rem
         in singleton (Survives (MkDefSite u (InFormal (pullRemapRegion tbl r) rEl' a aIn eq)))
-  _ | True with (nmLookup u.ordinal tbl.substMap) proof sEq
-    _ | Nothing = singleton (Erased EraseDroppedFormal)
-    _ | Just target = resolvedTargetFate {before = fg} tbl valid.substTargetsDef u target sEq
+  _ | True = retiredFate tbl valid.substTargetsDef u EraseDroppedFormal
 
 -- All three wires come from one scan of the definition supply.
 cafIds : FnGraph -> (UOpId, UOpId, UOpId)
@@ -628,6 +628,12 @@ survivingFormalRetargetRejected v =
 unrelatedRgnMoveRejected v =
   excluded (isElem rRoot2 (candRetiredRgns [pull2x2Cand])) Refl (indexAll Here v.noExtraRgnRem Refl)
 
+0 nodeEndpoint : {0 fg : FnGraph} -> (0 u : UOpId) -> (0 d : DefIn fg u) ->
+                 All (\r => All (\a => Not (a.argId = u)) r.args) fg.regions ->
+                 Data.List1.singleton (Definitions.siteEndpoint (Survives (MkDefSite u d))) = singleton (KeptNode u)
+nodeEndpoint _ (InNode _ _ _) _ = Refl
+nodeEndpoint _ (InFormal _ rIn _ aIn eq) absent = absurd (indexAll aIn (indexAll rIn absent) eq)
+
 0 pull2x2Endpoints :
   (0 v : ValidPullTable Edits.pull2x2Before (pullApplyGraph Edits.pull2x2Tbl Edits.pull2x2Before) [Edits.pull2x2Cand] Edits.pull2x2Tbl) ->
   ( map Definitions.siteEndpoint (pullExactFate Edits.pull2x2Before Edits.pull2x2Tbl v Edits.uX2 (InFormal Edits.rootR2 Here (MkBlockArg Edits.uX2 Edits.i64Ty2x2 Borrow) Here Refl)) = singleton (KeptFormal Edits.rRoot2 Edits.uX2)
@@ -638,7 +644,12 @@ unrelatedRgnMoveRejected v =
   , map Definitions.siteEndpoint (pullExactFate Edits.pull2x2Before Edits.pull2x2Tbl v Edits.uPJ2 (InFormal Edits.bodyR2 (There Here) (MkBlockArg Edits.uPJ2 Edits.i64Ty2x2 Borrow) (There Here) Refl)) = singleton (KeptNode Edits.uC12)
   , map Definitions.siteEndpoint (pullExactFate Edits.pull2x2Before Edits.pull2x2Tbl v Edits.uB2 (InNode Edits.bNd2 (There (There (There (There Here)))) Refl)) = singleton (Lost EraseLoweredOp)
   , map Definitions.siteEndpoint (pullExactFate Edits.pull2x2Before Edits.pull2x2Tbl v Edits.uBT2 (InNode Edits.btNd2 (There (There (There (There (There Here))))) Refl)) = singleton (Lost EraseLoweredOp) )
-pull2x2Endpoints _ = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+pull2x2Endpoints v =
+  (Refl, Refl, Refl,
+   nodeEndpoint uC12 (targetDef pull2x2Tbl v.substTargetsDef uA2  uC12 Refl) [[excluded (decEq uX2 uC12) Refl]],
+   nodeEndpoint uC02 (targetDef pull2x2Tbl v.substTargetsDef uPI2 uC02 Refl) [[excluded (decEq uX2 uC02) Refl]],
+   nodeEndpoint uC12 (targetDef pull2x2Tbl v.substTargetsDef uPJ2 uC12 Refl) [[excluded (decEq uX2 uC12) Refl]],
+   Refl, Refl)
 
 0 formalNotLost : Data.List1.singleton (KeptFormal r u) = Data.List1.singleton (Lost reason) -> Void
 formalNotLost Refl impossible

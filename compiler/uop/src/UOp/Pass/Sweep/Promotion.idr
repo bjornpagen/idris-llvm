@@ -15,7 +15,6 @@ import UOp.Typed
 import UOp.Types
 import Concurrent.Parallel
 import Control.WellFounded
-import Data.Bits
 import Linear.ST
 import UOp.Bits
 import UOp.ExtSym
@@ -62,21 +61,43 @@ lookupClosedPromoSum closed sid ok with (nmLookup sid allowed) proof lk
   _ | Nothing = absurd ok
   _ | Just () = indexAll (nmLookupInToList sid () allowed lk) closed.sumsClosed
 
+-- Retain the entry's exact place in the producer's schedule. The same index
+-- selects rewrites and decides which operands are already available.
 public export
-data NodePromoRel : (0 allowed : NatMap ()) -> (0 promoted : NatMap UOpId) ->
+record PromoSlot (0 order : List UOpId) where
+  constructor ScheduledAt
+  item : UOpId
+  position : Nat
+  0 rest : List UOpId
+  0 here : SuffixAt order position (item :: rest)
+
+public export
+promotedMapOf : (order : List UOpId) -> NatMap (PromoSlot order)
+promotedMapOf order = number 0 order Start
+  where
+    number : (n : Nat) -> (us : List UOpId) -> (0 at : SuffixAt order n us) -> NatMap (PromoSlot order)
+    number _ [] _ = NLeaf
+    number n (u :: us) at = nmInsert u.ordinal (ScheduledAt u n us at) (number (S n) us (Next at))
+
+public export
+promoItem : NatMap (PromoSlot order) -> UOpId -> Maybe UOpId
+promoItem tbl u = map (.item) (nmLookup u.ordinal tbl)
+
+public export
+data NodePromoRel : {0 order : List UOpId} -> (0 allowed : NatMap ()) -> (0 promoted : NatMap (PromoSlot order)) ->
                     UOpNode -> UOpNode -> Type where
-  PromoUnchanged : (0 notPromoted : nmLookup nd.nodeId.ordinal promoted = Nothing) ->
+  PromoUnchanged : (0 notPromoted : promoItem promoted nd.nodeId = Nothing) ->
                    NodePromoRel allowed promoted nd nd
   PromoFreshToStatic : (0 sid, cid : Nat) ->
                        (0 isFresh : nd.instr = InstCon sid cid FreshCell) ->
                        (0 sumOk : isAllowedSum allowed sid = True) ->
-                       (0 inPromoted : nmLookup nd.nodeId.ordinal promoted = Just nd.nodeId) ->
+                       (0 inPromoted : promoItem promoted nd.nodeId = Just nd.nodeId) ->
                        (0 exactAfter : nd' = (mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid cid StaticCell)).node) ->
                        NodePromoRel allowed promoted nd nd'
 
 -- Replacing a fresh allocation can only change its storage class.
 export
-0 promoNodeInterface : NodePromoRel allowed promoted nd nd' ->
+0 promoNodeInterface : {0 promoted : NatMap (PromoSlot order)} -> NodePromoRel allowed promoted nd nd' ->
                        (nd'.nodeId, nd'.home, nd'.src, nd'.ty) = (nd.nodeId, nd.home, nd.src, nd.ty)
 promoNodeInterface (PromoUnchanged _) = Refl
 promoNodeInterface {nd} (PromoFreshToStatic sid cid isFresh _ _ exact) =
@@ -104,11 +125,6 @@ data ClosedPromoOrder : (0 allowed : NatMap ()) -> (0 before : FnGraph) ->
                    ClosedPromoOrder allowed before (u :: earlier) rest ->
                    ClosedPromoOrder allowed before earlier (u :: rest)
 
-public export
-promotedMapOf : List UOpId -> NatMap UOpId
-promotedMapOf [] = NLeaf
-promotedMapOf (u :: us) = nmInsert u.ordinal u (promotedMapOf us)
-
 export
 record FnPromoProof (0 allowed : NatMap ()) (before, after : FnGraph) where
   constructor MkFnPromoProof
@@ -122,7 +138,7 @@ record FnPromoProof (0 allowed : NatMap ()) (before, after : FnGraph) where
   0 orderOk  : ClosedPromoOrder allowed before [] order
 
 0 allNodesUnchanged : {0 allowed : NatMap ()} -> (ns : List UOpNode) ->
-                      All2 (NodePromoRel allowed NLeaf) ns ns
+                      All2 (NodePromoRel {order = []} allowed NLeaf) ns ns
 allNodesUnchanged [] = Nil2
 allNodesUnchanged (nd :: rest) = Cons2 (PromoUnchanged Refl) (allNodesUnchanged rest)
 
@@ -142,126 +158,41 @@ fnPromoSameSig {before = MkFnGraph _ _ _ _ _ _} {after = MkFnGraph _ _ _ _ _ _} 
       0 eqRs = prf.sameRgns
   in rewrite eqId in rewrite eqRet in rewrite eqRoot in rewrite eqRs in Refl
 
--- Private 12-level radix trie with linear bucket scan on low-12-bit collisions (zero axioms)
-private
-data IdTrie : (depth : Nat) -> Type where
-  ITEmpty : IdTrie d
-  ITLeaf  : List UOpId -> IdTrie 0
-  ITNode  : IdTrie d -> IdTrie d -> IdTrie (S d)
+0 sameSuffix : SuffixAt xs n ys -> SuffixAt xs n zs -> ys = zs
+sameSuffix Start Start = Refl
+sameSuffix (Next p) (Next q) = snd (consInjective (sameSuffix p q))
 
-private
-idInList : UOpId -> List UOpId -> Bool
-idInList _ [] = False
-idInList u (v :: vs) = case decEq u v of
-  Yes _ => True
-  No _  => idInList u vs
+slotOfId : NatMap (PromoSlot order) -> UOpId -> Maybe Nat
+slotOfId slots u = map (.position) (nmLookup u.ordinal slots)
 
-private
-0 idInListSelf : (u : UOpId) -> (xs : List UOpId) -> idInList u (u :: xs) = True
-idInListSelf u xs with (decEq u u)
-  _ | Yes _  = Refl
-  _ | No neq = void (neq Refl)
+-- The prefix is erased. Crossing its boundary both introduces the new
+-- operand and records that its position can never be admitted again.
+record PromoCursor (0 order, earlier : List UOpId) where
+  constructor AtPromotion
+  slots : NatMap (PromoSlot order)
+  next : Nat
+  0 available : (s : PromoSlot order) -> LT s.position next -> Elem s.item earlier
+  0 past : (u : UOpId) -> (j : Nat) -> Elem u earlier -> slotOfId slots u = Just j -> LT j next
 
-private
-0 idInListOther : (j, k : UOpId) -> (xs : List UOpId) -> Not (j = k) ->
-                  idInList j (k :: xs) = idInList j xs
-idInListOther j k xs neq with (decEq j k)
-  _ | Yes eq = void (neq eq)
-  _ | No _   = Refl
+advance : (cur : PromoCursor order earlier) ->
+          (0 at : SuffixAt order cur.next (u :: us)) ->
+          (0 here : slotOfId cur.slots u = Just cur.next) ->
+          PromoCursor order (u :: earlier)
+advance cur at here = AtPromotion cur.slots (S cur.next) available' past'
+  where
+    0 available' : (s : PromoSlot order) -> LT s.position (S cur.next) -> Elem s.item (u :: earlier)
+    available' s lt = case isLTE (S s.position) cur.next of
+      Yes p => There (cur.available s p)
+      No no =>
+        let 0 eq = antisymmetric (fromLteSucc lt) (notLTImpliesGTE no)
+            0 same = sameSuffix (replace {p = \i => SuffixAt order i (s.item :: s.rest)} eq s.here) at
+        in replace {p = \v => Elem v (u :: earlier)} (sym (fst (consInjective same))) Here
 
-private
-bit0 : Bits32 -> Bool
-bit0 b = (b .&. 1) /= 0
-
-private
-idGetAt : (d : Nat) -> Bits32 -> UOpId -> IdTrie d -> Bool
-idGetAt _ _ _ ITEmpty = False
-idGetAt Z _ u (ITLeaf xs) = idInList u xs
-idGetAt (S d) b u (ITNode l r) =
-  if bit0 b then idGetAt d (shiftR b 1) u r else idGetAt d (shiftR b 1) u l
-
-private
-idGet : UOpId -> IdTrie 12 -> Bool
-idGet u t = idGetAt 12 (cast u.ordinal) u t
-
-private
-idPutAt : (d : Nat) -> Bits32 -> UOpId -> IdTrie d -> IdTrie d
-idPutAt Z _ u ITEmpty = ITLeaf [u]
-idPutAt (S d) b u ITEmpty =
-  if bit0 b
-    then ITNode ITEmpty (idPutAt d (shiftR b 1) u ITEmpty)
-    else ITNode (idPutAt d (shiftR b 1) u ITEmpty) ITEmpty
-idPutAt Z _ u (ITLeaf xs) = ITLeaf (u :: xs)
-idPutAt (S d) b u (ITNode l r) =
-  if bit0 b
-    then ITNode l (idPutAt d (shiftR b 1) u r)
-    else ITNode (idPutAt d (shiftR b 1) u l) r
-
-private
-idPut : UOpId -> IdTrie 12 -> IdTrie 12
-idPut u t = idPutAt 12 (cast u.ordinal) u t
-
-private
-0 idGetAtSelf : (d : Nat) -> (b : Bits32) -> (u : UOpId) -> (t : IdTrie d) ->
-                idGetAt d b u (idPutAt d b u t) = True
-idGetAtSelf Z _ u ITEmpty = idInListSelf u []
-idGetAtSelf Z _ u (ITLeaf xs) = idInListSelf u xs
-idGetAtSelf (S d) b u ITEmpty with (bit0 b) proof eq
-  _ | True  = rewrite eq in idGetAtSelf d (shiftR b 1) u ITEmpty
-  _ | False = rewrite eq in idGetAtSelf d (shiftR b 1) u ITEmpty
-idGetAtSelf (S d) b u (ITNode l r) with (bit0 b) proof eq
-  _ | True  = rewrite eq in idGetAtSelf d (shiftR b 1) u r
-  _ | False = rewrite eq in idGetAtSelf d (shiftR b 1) u l
-
-private
-0 idGetAtOther : (d : Nat) -> (bj, bk : Bits32) -> (j, k : UOpId) -> (t : IdTrie d) ->
-                 Not (j = k) -> idGetAt d bj j (idPutAt d bk k t) = idGetAt d bj j t
-idGetAtOther Z _ _ j k ITEmpty neq = idInListOther j k [] neq
-idGetAtOther Z _ _ j k (ITLeaf xs) neq = idInListOther j k xs neq
-idGetAtOther (S d) bj bk j k ITEmpty neq with (bit0 bk) proof eqk | (bit0 bj) proof eqj
-  _ | True  | True  = rewrite eqj in idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k ITEmpty neq
-  _ | True  | False = rewrite eqj in Refl
-  _ | False | True  = rewrite eqj in Refl
-  _ | False | False = rewrite eqj in idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k ITEmpty neq
-idGetAtOther (S d) bj bk j k (ITNode l r) neq with (bit0 bk) proof eqk | (bit0 bj) proof eqj
-  _ | True  | True  = rewrite eqj in idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k r neq
-  _ | True  | False = rewrite eqj in Refl
-  _ | False | True  = rewrite eqj in Refl
-  _ | False | False = rewrite eqj in idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k l neq
-
-private
-record IdKeySet (0 xs : List UOpId) where
-  constructor MkIdKeySet
-  trie : IdTrie 12
-  0 sound    : (u : UOpId) -> idGet u trie = True -> Elem u xs
-  0 complete : (u : UOpId) -> Elem u xs -> idGet u trie = True
-
-private
-emptyIdKeySet : IdKeySet []
-emptyIdKeySet = MkIdKeySet ITEmpty (\_, eq => absurd eq) (\_, el => absurd el)
-
-private
-insertIdKeySet : (u : UOpId) -> IdKeySet xs -> IdKeySet (u :: xs)
-insertIdKeySet u ks = MkIdKeySet
-  (idPut u ks.trie)
-  (\j, eq => case decEq j u of
-    Yes Refl => Here
-    No neq =>
-      let 0 oldEq = trans (sym (idGetAtOther 12 (cast j.ordinal) (cast u.ordinal) j u ks.trie neq)) eq
-      in There (ks.sound j oldEq))
-  (\j, el => case el of
-    Here => idGetAtSelf 12 (cast u.ordinal) u ks.trie
-    There el' => case decEq j u of
-      Yes Refl => idGetAtSelf 12 (cast u.ordinal) u ks.trie
-      No neq => trans (idGetAtOther 12 (cast j.ordinal) (cast u.ordinal) j u ks.trie neq) (ks.complete j el'))
-
-private
-0 idSetNotElem : (u : UOpId) -> (ks : IdKeySet xs) -> idGet u ks.trie = False -> Not (Elem u xs)
-idSetNotElem u ks eq el = absurd (trans (sym eq) (ks.complete u el))
-
-private
-0 idSetElem : (u : UOpId) -> (ks : IdKeySet xs) -> idGet u ks.trie = True -> Elem u xs
-idSetElem u ks eq = ks.sound u eq
+    0 past' : (v : UOpId) -> (j : Nat) -> Elem v (u :: earlier) ->
+              slotOfId cur.slots v = Just j -> LT j (S cur.next)
+    past' _ _ Here eq =
+      replace {p = \i => LT i (S cur.next)} (injective (trans (sym here) eq)) reflexive
+    past' v j (There el) eq = lteSuccRight (cur.past v j el eq)
 
 checkSumDepsGo : (allowed : NatMap ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
                  (res : Maybe (List Nat)) ->
@@ -351,17 +282,17 @@ Show PromotionError where
   show (PromotionMismatch u) = "promoted map id mismatch at " ++ show u
 
 rewriteOnePromoNode :
-  (allowed : NatMap ()) -> (promoted : NatMap UOpId) -> (0 fg : FnGraph) ->
+  (allowed : NatMap ()) -> (promoted : NatMap (PromoSlot order)) -> (0 fg : FnGraph) ->
   (nd : UOpNode) -> (0 el : Elem nd fg.nodes) ->
   (prMap : NatMap (PromoEntry allowed fg)) ->
   Either PromotionError (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
-rewriteOnePromoNode allowed promoted fg nd el prMap with (nmLookup nd.nodeId.ordinal promoted) proof lk
+rewriteOnePromoNode allowed promoted fg nd el prMap with (promoItem promoted nd.nodeId) proof lk
   _ | Nothing = Right (nd ** (prMap, Element () (PromoUnchanged lk)))
   _ | Just u' = case decEq u' nd.nodeId of
       No _ => Left (NodeCollision nd.nodeId)
-      Yes uEq => checkFresh (replace {p = \x => nmLookup nd.nodeId.ordinal promoted = Just x} uEq lk) nd.instr Refl
+      Yes uEq => checkFresh (replace {p = \x => promoItem promoted nd.nodeId = Just x} uEq lk) nd.instr Refl
   where
-    checkFresh : (0 lkSelf : nmLookup nd.nodeId.ordinal promoted = Just nd.nodeId) ->
+    checkFresh : (0 lkSelf : promoItem promoted nd.nodeId = Just nd.nodeId) ->
                  (ins : Instruction) -> (0 insEq : nd.instr = ins) ->
                  Either PromotionError (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
     checkFresh lkSelf (InstCon sid cid FreshCell) insEq = case decideBool (isAllowedSum allowed sid) of
@@ -373,7 +304,7 @@ rewriteOnePromoNode allowed promoted fg nd el prMap with (nmLookup nd.nodeId.ord
     checkFresh _ _ _ = Left (NotFresh nd.nodeId)
 
 rewriteAndIndexPromo :
-  (allowed : NatMap ()) -> (promoted : NatMap UOpId) -> (0 fg : FnGraph) ->
+  (allowed : NatMap ()) -> (promoted : NatMap (PromoSlot order)) -> (0 fg : FnGraph) ->
   (xs : List UOpNode) -> (0 sub : All (\nd => Elem nd fg.nodes) xs) ->
   NatMap (ImmEntry fg) -> NatMap (PromoEntry allowed fg) ->
   Either PromotionError (ns : List UOpNode ** (NatMap (ImmEntry fg), NatMap (PromoEntry allowed fg), Subset () (\_ => All2 (NodePromoRel allowed promoted) xs ns)))
@@ -386,27 +317,27 @@ rewriteAndIndexPromo allowed promoted fg (nd :: rest) (el :: subRest) immMap prM
   (ns ** (iM, pM, Element () relT)) <- rewriteAndIndexPromo allowed promoted fg rest subRest immMap' prMap'
   Right (nd' :: ns ** (iM, pM, Element () (Cons2 relH relT)))
 
-checkPromoDep : (0 fg : FnGraph) -> (0 earlier : List UOpId) ->
-                (earlierSet : IdKeySet earlier) ->
-                (immMap : NatMap (ImmEntry fg)) -> (dep : UOpId) ->
-                Either PromotionError (Subset () (\_ => PromoDepOk fg earlier dep))
-checkPromoDep fg earlier earlierSet immMap dep with (idGet dep earlierSet.trie) proof eEq
-  _ | True  = Right (Element () (DepEarlier (idSetElem dep earlierSet eEq)))
-  _ | False = case nmLookup dep.ordinal immMap of
-      Just (Element dNd dPrf) => case decEq dNd.nodeId dep of
-        Yes idEq => Right (Element () (DepImmortal dNd (Builtin.fst dPrf) idEq (Builtin.snd dPrf)))
-        No _ => Left (ImmortalCollision dep)
-      Nothing => Left (UnavailableOperand dep)
-
-checkPromoDeps : (0 fg : FnGraph) -> (0 earlier : List UOpId) ->
-                 (earlierSet : IdKeySet earlier) ->
+checkPromoDeps : (0 fg : FnGraph) -> (cur : PromoCursor order earlier) ->
                  (immMap : NatMap (ImmEntry fg)) -> (deps : List UOpId) ->
                  Either PromotionError (Subset () (\_ => All (PromoDepOk fg earlier) deps))
-checkPromoDeps _ _ _ _ [] = Right (Element () [])
-checkPromoDeps fg earlier earlierSet immMap (d :: ds) = do
-  Element () hd <- checkPromoDep fg earlier earlierSet immMap d
-  Element () tl <- checkPromoDeps fg earlier earlierSet immMap ds
+checkPromoDeps _ _ _ [] = Right (Element () [])
+checkPromoDeps fg cur immMap (d :: ds) = do
+  Element () hd <- case nmLookup d.ordinal cur.slots of
+    Nothing => immortal
+    Just s => case decLTE (S s.position) cur.next of
+      ENo _ => immortal
+      EYes lt => case decEq s.item d of
+        No _ => Left (PromotionMismatch d)
+        Yes eq => Right (Element () (DepEarlier (replace {p = \v => Elem v earlier} eq (cur.available s lt))))
+  Element () tl <- checkPromoDeps fg cur immMap ds
   Right (Element () (hd :: tl))
+  where
+    immortal : Either PromotionError (Subset () (\_ => PromoDepOk fg earlier d))
+    immortal = case nmLookup d.ordinal immMap of
+      Just (Element nd evidence) => case decEq nd.nodeId d of
+        Yes eq => Right (Element () (DepImmortal nd (fst evidence) eq (snd evidence)))
+        No _ => Left (ImmortalCollision d)
+      Nothing => Left (UnavailableOperand d)
 
 0 mkPromoCons : {0 allowed : NatMap ()} -> {0 fg : FnGraph} -> {0 earlier, rest : List UOpId} ->
                 {0 u : UOpId} -> (0 notSeen : Not (Elem u earlier)) ->
@@ -421,21 +352,20 @@ mkPromoCons notSeen nd (el, (sid ** cid ** (isFresh, sumOk))) idEq dOk restOk =
 
 verifyPromoOrder : (allowed : NatMap ()) -> (0 fg : FnGraph) ->
                    (immMap : NatMap (ImmEntry fg)) -> (prMap : NatMap (PromoEntry allowed fg)) ->
-                   (0 earlier : List UOpId) -> (earlierSet : IdKeySet earlier) ->
-                   (order : List UOpId) ->
-                   Either PromotionError (Subset () (\_ => ClosedPromoOrder allowed fg earlier order))
-verifyPromoOrder _ _ _ _ _ _ [] = Right (Element () PromoOrderNil)
-verifyPromoOrder allowed fg immMap prMap earlier earlierSet (u :: rest) with (idGet u earlierSet.trie) proof seenEq
-  _ | True  = Left (DuplicatePromotion u)
-  _ | False = case nmLookup u.ordinal prMap of
-      Nothing => Left (MissingPromotion u)
-      Just (Element nd prf) => case decEq nd.nodeId u of
-        No _ => Left (PromotionMismatch u)
-        Yes idEq => do
-          Element () dOk <- checkPromoDeps fg earlier earlierSet immMap nd.src
-          let earlierSet' = insertIdKeySet u earlierSet
-          Element () restOk <- verifyPromoOrder allowed fg immMap prMap (u :: earlier) earlierSet' rest
-          Right (Element () (mkPromoCons (idSetNotElem u earlierSet seenEq) nd prf idEq dOk restOk))
+                   (cur : PromoCursor order earlier) ->
+                   (todo : List UOpId) -> (0 at : SuffixAt order cur.next todo) ->
+                   Either PromotionError (Subset () (\_ => ClosedPromoOrder allowed fg earlier todo))
+verifyPromoOrder _ _ _ _ _ [] _ = Right (Element () PromoOrderNil)
+verifyPromoOrder allowed fg immMap prMap cur (u :: rest) at with (slotOfId cur.slots u) proof lk
+  _ | Nothing = Left (MissingPromotion u)
+  _ | Just j = do
+    Yes eq <- pure (decNat j cur.next) | No _ => Left (DuplicatePromotion u)
+    Just (Element nd prf) <- pure (nmLookup u.ordinal prMap) | Nothing => Left (MissingPromotion u)
+    Yes idEq <- pure (decEq nd.nodeId u) | No _ => Left (PromotionMismatch u)
+    Element () dOk <- checkPromoDeps fg cur immMap nd.src
+    let 0 here = trans lk (cong Just eq)
+    Element () restOk <- verifyPromoOrder allowed fg immMap prMap (advance cur at here) rest (Next at)
+    Right (Element () (mkPromoCons (\el => succNotLTEpred (cur.past u cur.next el here)) nd prf idEq dOk restOk))
 
 public export
 record PromotedFunction (0 allowed : NatMap ()) (0 before : FnGraph) (0 order : List UOpId) where
@@ -448,11 +378,14 @@ export
 promoteFnFromOrder : (allowed : NatMap ()) -> (fg : FnGraph) -> (order : List UOpId) ->
                      Either PromotionError (PromotedFunction allowed fg order)
 promoteFnFromOrder _ fg [] = Right (PromotedFunctionBy fg (fnPromoRefl fg) Refl)
-promoteFnFromOrder allowed fg order = do
-  (ns ** (immMap, prMap, Element () rel)) <- rewriteAndIndexPromo allowed (promotedMapOf order) fg fg.nodes (allElemSelf fg.nodes) NLeaf NLeaf
-  Element () orderOk <- verifyPromoOrder allowed fg immMap prMap [] emptyIdKeySet order
-  Right (PromotedFunctionBy (MkFnGraph fg.fnId fg.fnName fg.retTy fg.root ns fg.regions)
-                 (MkFnPromoProof order Refl Refl Refl Refl Refl rel orderOk) Refl)
+promoteFnFromOrder allowed fg order with (promotedMapOf order) proof made
+  _ | slots = do
+    (ns ** (immMap, prMap, Element () rel)) <- rewriteAndIndexPromo allowed slots fg fg.nodes (allElemSelf fg.nodes) NLeaf NLeaf
+    Element () orderOk <- verifyPromoOrder {earlier = []} allowed fg immMap prMap
+      (AtPromotion slots 0 (\_, lt => absurd lt) (\_, _, el, _ => absurd el)) order Start
+    let 0 exact = replace {p = \m => All2 (NodePromoRel {order} allowed m) fg.nodes ns} (sym made) rel
+    Right (PromotedFunctionBy (MkFnGraph fg.fnId fg.fnName fg.retTy fg.root ns fg.regions)
+                   (MkFnPromoProof order Refl Refl Refl Refl Refl exact orderOk) Refl)
 
 0 revAll2 : {0 r : a -> b -> Type} -> {0 xs, ys : List a} -> {0 zs, ws : List b} ->
             All2 r xs zs -> All2 r ys ws -> All2 r (reverseOnto ys xs) (reverseOnto ws zs)

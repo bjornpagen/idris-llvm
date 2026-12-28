@@ -48,7 +48,6 @@ data PullLookupError
   = ErrMissingBuildBody UOpId RegionId
   | ErrMissingBuildTerm UOpId RegionId UOpId
   | ErrPullSubstUnresolved UOpId
-  | ErrPullRemapFailed UOpId
   | ErrPullNoDecrease Nat Nat
   | ErrPullSignatureChanged FnId
   | ErrPullTableInvalid String
@@ -58,7 +57,6 @@ Eq PullLookupError where
   ErrMissingBuildBody a r1 == ErrMissingBuildBody b r2 = a == b && r1 == r2
   ErrMissingBuildTerm a r1 t1 == ErrMissingBuildTerm b r2 t2 = a == b && r1 == r2 && t1 == t2
   ErrPullSubstUnresolved a == ErrPullSubstUnresolved b = a == b
-  ErrPullRemapFailed a == ErrPullRemapFailed b = a == b
   ErrPullNoDecrease a1 b1 == ErrPullNoDecrease a2 b2 = a1 == a2 && b1 == b2
   ErrPullSignatureChanged a == ErrPullSignatureChanged b = a == b
   ErrPullTableInvalid a == ErrPullTableInvalid b = a == b
@@ -69,7 +67,6 @@ Show PullLookupError where
   show (ErrMissingBuildBody p r) = "missing build body region " ++ show r ++ " for producer " ++ show p
   show (ErrMissingBuildTerm p r t) = "missing terminator " ++ show t ++ " in body region " ++ show r ++ " for producer " ++ show p
   show (ErrPullSubstUnresolved u) = "unresolved substitution for " ++ show u
-  show (ErrPullRemapFailed u) = "failed to remap operand for " ++ show u
   show (ErrPullNoDecrease after before) = "pull fusion did not reduce live builds: " ++ show after ++ " >= " ++ show before
   show (ErrPullSignatureChanged fn) = "pull fusion altered signature of function " ++ show fn
   show (ErrPullTableInvalid msg) = "invalid pull edit table: " ++ msg
@@ -497,36 +494,30 @@ buildPullTable fg0 ps = do
   subst <- newSTNatMap nCap
   vis <- newSTBitSet nCap
   removed <- newSTBitSet nCap
-  rawSubst <- newSTRef (the (List UOpId) [])
   rnRef <- newSTRef (the (NatMap ()) NLeaf)
   forEachST ps (\p => do
     forEachST p.bindings (\(u, v) => do
       insertNatMap subst u v
       setBitST removed u
-      modifySTRef rawSubst (u ::)
       modifySTRef rnRef (nmInsert u.ordinal ()))
     v <- lookupNatMapOr subst p.retVal p.retVal
     insertNatMap subst p.access.nodeId v
-    modifySTRef rawSubst (p.access.nodeId ::)
     forEachST [p.access.nodeId, p.producer.nodeId, p.body.term] (\x => do
       setBitST removed x
       modifySTRef rnRef (nmInsert x.ordinal ())))
+  -- All edges are installed. Record each surviving root at the point of
+  -- validation, checking every access before the first binding.
+  roots <- newSTRef (the (NatMap UOpId) NLeaf)
   let alive = \u => map not (testBitST removed u)
-      resolve = resolveSubstCapST nCap subst vis alive
-  badAccess <- findFirstBadST (\p => map isNothing (resolve p.access.nodeId)) ps
-  case badAccess of
-    Just p => pure (Left (ErrPullSubstUnresolved p.access.nodeId))
-    Nothing => do
-      badBind <- findFirstBadST (\p => map not (allListST (\(u, _) => map isJust (resolve u)) p.bindings)) ps
-      case badBind of
-        Just p => pure (Left (ErrPullSubstUnresolved p.producer.nodeId))
-        Nothing => do
-          sKeys <- readSTRef rawSubst
-          rnMap <- readSTRef rnRef
-          sMap <- foldListST (\tbl, u => do
-            Just t <- resolve u | Nothing => pure tbl
-            pure (nmInsert u.ordinal t tbl)) NLeaf sKeys
-          pure (Right (MkPullEditTable sMap mMap rnMap))
+      resolve = \u => do
+        Just t <- resolveSubstCapST nCap subst vis alive u | Nothing => pure False
+        modifySTRef roots (nmInsert u.ordinal t)
+        pure True
+  Nothing <- findFirstBadST (\p => map not (resolve p.access.nodeId)) ps
+    | Just p => pure (Left (ErrPullSubstUnresolved p.access.nodeId))
+  Nothing <- findFirstBadST (\p => map not (allListST (resolve . Builtin.fst) p.bindings)) ps
+    | Just p => pure (Left (ErrPullSubstUnresolved p.producer.nodeId))
+  pure (Right (MkPullEditTable !(readSTRef roots) mMap !(readSTRef rnRef)))
   where
     findFirstBadST : (a -> ST s Bool) -> List a -> ST s (Maybe a)
     findFirstBadST _ [] = pure Nothing
