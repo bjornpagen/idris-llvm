@@ -13,6 +13,7 @@ import Core.Name.Namespace
 import Core.Options
 import Data.Buffer
 import Data.DPair
+import Data.IORef
 import Data.List
 import Data.List1
 import Data.Maybe
@@ -300,8 +301,22 @@ beginTrace cli = case cli.timeTrace of
     Just cwd <- currentDir | Nothing => throwE (NoPlace StartDirectory)
     startTracer (fileName (cwd ++ "/" ++ path.text))
 
-completeTrace : TimeTracer -> Build () -> Build ()
-completeTrace tracer action = do
+-- Package checking discovers both source paths and the executable name.
+-- Until all outputs are distinct, even an error trace could replace an input.
+completeTrace : CompileCli -> (TimeTracer -> Build (Build ())) -> Build ()
+completeTrace cli prepare = do
+  tracer <- beginTrace cli
+  Right action <- tryError (prepare tracer)
+    | Left err => do
+        case tracer of
+          TracerOff => pure ()
+          TracerOn _ started ref => do
+            finished <- nowMicros
+            spans <- readIORef ref
+            writeIORef ref []
+            ignore (fPutStrLn stderr ("time-trace: withheld before output validation (error, "
+                    ++ show (max 0 (finished - started)) ++ " us, " ++ show (length spans) ++ " spans)"))
+        throwE err
   result <- tryError action
   finishTraceWith tracer (either (const False) (const True) result)
   liftEither result
@@ -319,8 +334,7 @@ buildSource tracer product inputs paths path = do
 
 perform : CliAction -> Build ()
 perform (ActQuery q tid) = runQuery q tid
-perform (ActPackage opts cmd cli) = do
-  tracer <- beginTrace cli
+perform (ActPackage opts cmd cli) = completeTrace cli $ \tracer => do
   cfg <- liftIO (resolvePkgPaths False opts)
   inputs <- loadInputs cli cfg
   (program, sources, publish) <- checked packageError (ExitFailure 3) (compilePackage tracer cmd inputs)
@@ -329,24 +343,21 @@ perform (ActPackage opts cmd cli) = do
     Just (out ** source) => do
       paths <- distinctOutputs out sources
       pure (runModuleTraced tracer out paths source)
-  completeTrace tracer $ do
+  pure $ do
     deliver
     checked packageError (ExitFailure 1) (Right <$> publish)
-perform (ActSource opts command cli) = do
+perform (ActSource opts command cli) = completeTrace cli $ \tracer => do
   cfg <- liftIO (resolvePkgPaths True opts)
   path <- liftIO (resolveOutputPath cli.inputPath)
   inputs <- loadInputs cli cfg
-  tracer <- beginTrace cli
-  let inspect : Core (Either FrontErr ()) -> Build ()
-      inspect act = do
-        inspectOutputs cli []
-        completeTrace tracer (checked packageError (ExitFailure 3) act)
+  let inspect : Core (Either FrontErr ()) -> Build (Build ())
+      inspect act = inspectOutputs cli [] $> checked packageError (ExitFailure 3) act
   case command of
     CheckDraft => inspect (checkDraft tracer inputs path)
     DescribeAPI => inspect (checkInterface tracer inputs path)
     Lower product => do
       paths <- distinctOutputs inputs []
-      completeTrace tracer (buildSource tracer product inputs paths path)
+      pure (buildSource tracer product inputs paths path)
 
 main : IO ()
 main = do

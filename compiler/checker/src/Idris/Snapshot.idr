@@ -770,8 +770,12 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
   let images = SortedMap.fromList (map (\(m, k, cf, img) => ((m, k), (cf.foundIn, img))) rawClosure)
       closure = map (\(m, k, cf, _) => (m, k, cf.foundIn)) rawClosure
   -- Collect immutable slots and local sources (InBuild only) in one pass per producer.
+  let label : ModuleIdent -> List (String, String)
+      label = case defs.options.session.sessionTracer of
+        TracerOff => const []
+        _ => \m => [("module", show m)]
   (slots, localSourcesRev) <- traceCore "checker.load_producers" "checker" [] $
-    foldC (loadProducer files ids defs.gamma images) (Slots IntMap.empty NameMap.empty 0 IntMap.empty, []) rawClosure
+    foldC (loadProducer label files ids defs.gamma images) (Slots IntMap.empty NameMap.empty 0 IntMap.empty, []) rawClosure
   let localSources = reverse localSourcesRev
   issue rootKey images closure slots prims localSources defs.externalHoleSites
   where
@@ -832,19 +836,22 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
         Nothing => let i : Int = cast nextSlot in
           saveSpine i gd (Slots (IntMap.insert i (owner, gd) slots) (NameMap.insert nm i byName) (S nextSlot) spines)
 
-    loadProducer : Ref Files ModuleFiles -> Ref Interned Idents -> Context -> (images : Images) ->
+    loadProducer : (ModuleIdent -> List (String, String)) ->
+                   Ref Files ModuleFiles -> Ref Interned Idents -> Context -> (images : Images) ->
                    (SlotTable images, List (ModuleIdent, List PragmaUse, SourceSpelling)) ->
                    (ModuleIdent, Digest, CheckedFile, CheckedTTC TTCHead ModuleFile) ->
                    Core (SlotTable images, List (ModuleIdent, List PragmaUse, SourceSpelling))
-    loadProducer files ids gam images (table, locals) (m, k, found, _)
+    loadProducer label files ids gam images (table, locals) (m, k, found, _)
         with (SortedMap.lookup (m, k) images) proof checked
       _ | Nothing = throw (ModuleNotFound EmptyFC m)
       _ | Just (f, file) = do
-        mf <- moduleFile files ids found
+        let owner = label m
+        mf <- traceCore "checker.open_producer" "checker" owner (moduleFile files ids found)
         let locals' = case f of
                         InBuild => (m, mf.uses, mf.spelling) :: locals
                         _ => locals
-        nextTable <- foldC (insertDef gam (InClosure m k f file checked)) table (producerOrder mf.definitions)
+        nextTable <- traceCore "checker.index_declarations" "checker" owner $
+          foldC (insertDef gam (InClosure m k f file checked)) table (producerOrder mf.definitions)
         pure (nextTable, locals')
 
     issue : Digest -> (images : Images) -> List (ModuleIdent, Digest, Found) ->

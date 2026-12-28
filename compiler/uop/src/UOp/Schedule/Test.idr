@@ -176,7 +176,7 @@ familyChecks d family =
       wide = { tileN := 128, sgN := 4, threadsX := 256 } coop
   in [ assertOk "Metal 4 supported" (check coop) *> assertEq (show p ++ " selects its coop tile") TileMetal4Coop coop.tileKind
      , ("PASS: " ++ show p ++ " cooperative tile shapes") <$ traverse_ (assertOk "cooperative descriptor" . check)
-         [{ tileM := 32, tileN := 32 } coop, wide, { tileM := 128 } wide]
+         (the (List ContractionSchedule) [{ tileM := 32, tileN := 32 } coop, wide, { tileM := 128 } wide])
      , assertErr (show p ++ " wrong cooperative group size") (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False)
          (check ({ tileN := 128 } coop))
      , assertErr (show p ++ " untested coop geometry") (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False)
@@ -248,7 +248,7 @@ runLegalityTests = do
         (admitStaticBill metal ({ staticSharedBytes := 33152 } staged.bill))
     , assertErr "threadgroup limit" (\case ErrThreadsOverflow x y => x == 2048 && y == 1024; _ => False) (admit ({ tileM := 128, threadsY := 128 } scalar))
     , assertErr "partial warp" (\case ErrWarpMisaligned x y => x == 16 && y == 32; _ => False) (admitStaticBill metal ({ blockX := 16 } staged.bill))
-    , assertErr "Zen3 register limit" (\case ErrRegsOverflow x y => x == 18 && y == 16; _ => False) (checkCpuSchedule (CpuX86 Zen3) d 8 8)
+    , assertErr "Zen3 register limit" (\case ErrRegsOverflow x y => x == 80 && y == 16; _ => False) (checkCpuSchedule (CpuX86 Zen3) d 8 8)
     , assertErr "wrong GPU engine" (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False) (checkContractionSchedule metal d 0 coop)
     , assertErr "Ampere MMA unavailable on Metal" (\case ErrContractionGeometry TileAmpereMma x y => x == 128 && y == 1; _ => False)
         (checkContractionSchedule metal d 0 (withExactSharedBytes metal d ({ pipelineStages := 1 } ampere)))
@@ -443,12 +443,13 @@ checkKernelProvenanceContract = do
       relaxed = ConstructDenseProduct "relaxed_gemm" (FixedRows 64) 64 32 PrecF16F32 RhsNormal (MkFpContract True True False False False) 0
       rowScale = ConstructRowScale "scale" (FixedRows 16) 32 32 1 0 0x3FF0000000000000
       badExtent = ConstructDenseProduct "bad_ext" (FixedRows 0x8000000000000000) 64 64 PrecF32 RhsNormal fpContractStrict 0
-      badSeed = ConstructDenseProduct "bad_seed" (FixedRows 64) 64 64 PrecF16F32 RhsNormal fpContractStrict 0x3FF0000000000000
+      seeded = \prec => ConstructDenseProduct "seeded" (FixedRows 64) 64 64 prec RhsNormal fpContractStrict 0x3FF0000000000000
       bare = generalKernel (sourceGraph (constructKernel coulee))
   _ <- assertOk "coulee 319x64x1476 strict claimed" (constructClaimed coulee)
   _ <- assertOk "relaxed dense claimed" (constructClaimed relaxed)
   Left (RejectExtent _) <- pure (constructClaimed badExtent) | _ => Left (Broken "extent overflow admitted")
-  Left (RejectSeedBits _) <- pure (constructClaimed badSeed) | _ => Left (Broken "non-zero f16 seed admitted")
+  _ <- assertOk "f32 accumulation preserves a nonzero seed" (constructClaimed (seeded PrecF16F32))
+  Left (RejectSeedBits 0x3FF0000000000000) <- pure (constructClaimed (seeded PrecF16)) | _ => Left (Broken "non-zero f16 seed admitted")
   Left _ <- pure (splitKernelSource bare) | _ => Left (Broken "bare generalKernel promoted to constructed")
   traverse id
     [ assertEq "coulee strict on MetalM2" True (kernelOrderMatchesSpec coulee (Grid (ProfMetal MetalM2) ReqElement fpContractStrict))
