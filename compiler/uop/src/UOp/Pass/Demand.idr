@@ -14,11 +14,11 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
 import public UOp.Pass.Carrier
-import UOp.Pass.DefuncGraph
+import UOp.Pass.Defunc.Graph
 import UOp.Pass.Layout
 import UOp.Pass.StaticPromote
 import UOp.Pass.STTables
-import UOp.Pass.TailLoop
+import UOp.Pass.Tail.Loop
 import UOp.Typed
 import UOp.Types
 

@@ -9,7 +9,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.Pass.OptNotes
 import UOp.Typed
 import UOp.Types

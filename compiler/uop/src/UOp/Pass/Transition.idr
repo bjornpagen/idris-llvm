@@ -14,8 +14,8 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Body
-import UOp.Pass.DefuncGraph
-import UOp.Pass.InlineGraph
+import UOp.Pass.Defunc.Graph
+import UOp.Pass.Inline.Graph
 import UOp.Pass.STTables
 import UOp.Switch
 import UOp.Types

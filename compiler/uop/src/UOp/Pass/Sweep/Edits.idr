@@ -30,8 +30,8 @@ import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Pass.Transition
 import UOp.TargetProofs
-import UOp.Pass.InlineGraph
-import UOp.Pass.InlineUtil
+import UOp.Pass.Inline.Graph
+import UOp.Pass.Inline.Util
 
 %hide Prelude.(>>)
 %hide UOp.Arena.before

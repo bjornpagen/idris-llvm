@@ -16,10 +16,10 @@ import UOp.Op
 import UOp.Types
 import public UOp.Pass.Layout
 import UOp.Pass.Destination
-import UOp.Pass.InlineGraph
-import UOp.Pass.InlineUtil
+import UOp.Pass.Inline.Graph
+import UOp.Pass.Inline.Util
 import UOp.Pass.STTables
-import UOp.Pass.TailLoop
+import UOp.Pass.Tail.Loop
 import UOp.Props
 
 %hide Prelude.(>>)
@@ -79,7 +79,7 @@ storeNode st old n = do
   unlessST (old == Just n.home) (do
     whenJustST old (\r => modifyST st.homes r (unlinkSlot n.nodeId))
     consNatMap st.homes n.home n.nodeId)
-  TailLoop.putNodeST st.arena n
+  Tail.Loop.putNodeST st.arena n
 
 insertNode : EditST s -> UOpNode -> ST s ()
 insertNode st n = do
@@ -100,7 +100,7 @@ putRgnST st rn = do
   unlessST (parent == rn.parent) (do
     whenJustST parent (\p => modifyST st.children p (unlinkSlot rn.rgnId))
     whenJustST rn.parent (\p => consNatMap st.children p rn.rgnId))
-  TailLoop.putRegionST st.arena rn
+  Tail.Loop.putRegionST st.arena rn
 
 export initEditST : FnGraph -> ST s (EditST s)
 initEditST fg = do

@@ -71,8 +71,8 @@ source name = "compiler/uop/src/UOp/" ++ name ++ ".idr"
 
 -- Match the imported module itself, before any local alias.
 entries : List String
-entries = map ("UOp.Pass." ++) ["Pipeline", "Layout", "STTables", "InlineUtil", "InlineGraph",
-                               "TailLoop", "DropSpec", "FrameCycles", "RewritePure", "Rangeify"]
+entries = map ("UOp.Pass." ++) ["Pipeline", "Layout", "STTables", "Inline.Util", "Inline.Graph",
+                               "Tail.Loop", "DropSpec", "FrameCycles", "Rewrite.Pure", "Rangeify"]
 
 privatePass : String -> Bool
 privatePass m = m == "UOp.Pass" || (isPrefixOf "UOp.Pass." m && not (elem m entries))
@@ -86,12 +86,12 @@ privateImport _ = False
 -- none: a new stage goes through the pipeline.
 graphs : List (String, Nat)
 graphs =
-  [ ("ArraysFuse", 1), ("Borrow", 2), ("Counted", 1), ("Dce", 2), ("Defunc", 1), ("DefuncCollect", 1)
-  , ("DefuncGraph", 2), ("DefuncLift", 4), ("Demand", 2), ("ExpandReuse/Ledger", 1), ("FoldPlan", 1), ("FoldWorker", 1)
-  , ("FrameCycles", 1), ("Inline", 1), ("Inline/Joins", 1), ("InlineCaf", 1), ("InlineClone", 1), ("InlineEnv", 2), ("InlineFold", 2)
-  , ("InlineGraph", 4), ("InlineMemo", 1), ("InlineUtil", 2), ("Perceus", 2), ("Pipeline", 2), ("Rewrite", 1)
-  , ("RewritePure", 2), ("SoAUnbox", 1), ("StaticPromote", 1), ("StrWriter", 1), ("Suspension", 1), ("Sweep", 1)
-  , ("Tail", 2), ("TailLoop", 2) ]
+  [ ("ArraysFuse", 1), ("Borrow", 2), ("Counted", 1), ("Dce", 2), ("Defunc", 1), ("Defunc/Collect", 1)
+  , ("Defunc/Graph", 2), ("Defunc/Lift", 4), ("ExpandReuse/Ledger", 1), ("Fold/Worker", 1)
+  , ("FrameCycles", 1), ("Inline", 1), ("Inline/Joins", 1), ("Inline/Caf", 1), ("Inline/Clone", 1), ("Inline/Env", 2), ("Inline/Fold", 1)
+  , ("Inline/Graph", 4), ("Inline/Memo", 1), ("Inline/Util", 1), ("Perceus", 2), ("Pipeline", 2), ("Rewrite", 1)
+  , ("Rewrite/Pure", 2), ("StaticPromote", 1), ("StrWriter", 1), ("Sweep", 1)
+  , ("Tail", 2), ("Tail/Loop", 2) ]
 
 results : List String -> List (List String)
 results [] = []
@@ -104,7 +104,7 @@ results (l :: ls) = if not (isPrefixOf "export" l || isPrefixOf "public export" 
 -- These test-only clients probe internal stages or share evaluator fixtures.
 clients : List String
 clients = map source ["Main", "Schedule/Test", "DecideTest", "Pass/Pipeline/Steps",
-                      "Pass/AegraphTest", "Pass/TestInline", "Pass/TestPipe"]
+                      "Pass/Test/Rewrite", "Pass/Test/Inline", "Pass/Test/Pipeline"]
 
 checkPass : String -> List (Nat, String) -> List Breach
 checkPass path code =

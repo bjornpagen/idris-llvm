@@ -16,7 +16,7 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
-import UOp.Pass.InlineUtil
+import UOp.Pass.Inline.Util
 import UOp.Pass.Sweep
 import UOp.Types
 

@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Miné Difference-Bound Matrix (DBM) zone guard elimination and boolean branch
 ||| refinement backed by `UOp.Pass.STDbm` and the single cycle-detecting
-||| `InlineUtil.resolveSubstCapST` resolver.
+||| `Inline.Util.resolveSubstCapST` resolver.
 module UOp.Pass.Zone
 
 import Data.List
@@ -11,7 +11,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Op
-import public UOp.Pass.InlineUtil
+import public UOp.Pass.Inline.Util
 import UOp.Pass.STTables
 import public UOp.Pass.STDbm
 import UOp.Typed

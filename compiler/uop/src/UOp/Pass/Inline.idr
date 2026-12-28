@@ -15,12 +15,12 @@ import UOp.Op
 import UOp.Module
 import UOp.Pass.Dce
 import UOp.Pass.Carrier
-import UOp.Pass.InlineClone
+import UOp.Pass.Inline.Clone
 import UOp.Pass.Inline.Joins
 import public UOp.Pass.Inline.Workers
-import UOp.Pass.InlineFold
-import UOp.Pass.InlineMemo
-import public UOp.Pass.InlineScore
+import UOp.Pass.Inline.Fold
+import UOp.Pass.Inline.Memo
+import public UOp.Pass.Inline.Score
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Props

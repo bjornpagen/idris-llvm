@@ -20,4 +20,4 @@ modules
   , Front.Prims.Types
   , Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise
   , Front.Builder
-  , UOp.Pass.STTables, UOp.Pass.RewritePure, UOp.Pass.DivConst
+  , UOp.Pass.STTables, UOp.Pass.Rewrite.Pure, UOp.Pass.DivConst

@@ -20,12 +20,12 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Layout
 import UOp.Pass.STTables
-import public UOp.Pass.TailLoop
-import public UOp.Pass.FrameTransform
+import public UOp.Pass.Tail.Loop
+import public UOp.Pass.FrameCycles.Transform
 
 %hide Prelude.(>>)
 %default total
@@ -57,7 +57,7 @@ plain f = Built f [] []
 public export
 data FrameRole = Direct | Overflow | Shadowed | Shared
 
--- BoundedCycleReceipt & verifyBoundedCycleST live in `UOp.Pass.TailLoop` (publicly re-exported).
+-- BoundedCycleReceipt & verifyBoundedCycleST live in `UOp.Pass.Tail.Loop` (publicly re-exported).
 
 export
 data FrameLoans : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 originalGraph : UIRModule) ->

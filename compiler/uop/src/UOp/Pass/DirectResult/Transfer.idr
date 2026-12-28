@@ -16,10 +16,10 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Carrier
-import UOp.Pass.FoldPlan
-import UOp.Pass.FrameTransform
-import UOp.Pass.InlineGraph
-import UOp.Pass.TailLoop
+import UOp.Pass.Fold.Plan
+import UOp.Pass.FrameCycles.Transform
+import UOp.Pass.Inline.Graph
+import UOp.Pass.Tail.Loop
 import UOp.Typed
 import UOp.Types
 
@@ -391,9 +391,7 @@ bindPackedLocal notDense exactPack pkId (p :: ps) (a :: as) ids liftZip = do
   Right (Element (finishStep p a preNorm packed (trans pkId (sym (snd (All.head ids)))) (DensePackRun notDense exactPack (liftZip Here)) :: rest) ((fst (All.head ids), Refl) :: restOk))
 bindPackedLocal _ _ _ _ _ _ _ = Left (LostTail "direct-results" "packed site count mismatch")
 
--- Pack the caller once via shared `InlineGraph.packWithSites` and bind each
--- local step directly to `(preNorm, packed)` via `DensePackedSite` (zero
--- duplicate pack producer, zero rename map, zero import cycle).
+-- Every local step must refer to the same packed caller.
 packCallerWithLocalSteps : (preNorm : FnGraph) -> (localPending : List PendingTransfer) ->
                            (0 origOk : All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) localPending) ->
                            Either DirectError

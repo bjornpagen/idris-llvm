@@ -18,9 +18,9 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.Destination
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.Pass.STTables
-import UOp.Pass.TailLoop
+import UOp.Pass.Tail.Loop
 import public UOp.Pass.DropSpec
 import public UOp.Pass.ExpandReuse.Ledger
 

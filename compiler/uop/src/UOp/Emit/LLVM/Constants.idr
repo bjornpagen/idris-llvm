@@ -20,7 +20,7 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Emit.LLVM.PieceLayout
@@ -729,7 +729,7 @@ emitStaticCellConstant mod cl fieldVals = do
       if t <= c then (ts, vs)
       else let pt = "[" ++ show (minus t c) ++ " x i8]" in (ts :< pt, vs :< (pt ++ " zeroinitializer"))
 
-    pack : UOp.Pass.InlineGraph.Slots LlvmVal -> (SnocList String, SnocList String, Nat) ->
+    pack : UOp.Pass.Inline.Graph.Slots LlvmVal -> (SnocList String, SnocList String, Nat) ->
            FieldSlot -> (SnocList String, SnocList String, Nat)
     pack row acc@(ts, vs, c) s =
       if s.byteSize == 0 then acc else case slotAt s.logicalIdx row of

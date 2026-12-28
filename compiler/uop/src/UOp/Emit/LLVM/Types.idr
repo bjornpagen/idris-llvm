@@ -32,7 +32,7 @@ import UOp.Pass.Layout
 import UOp.Pass.Pipeline
 import UOp.Pass.STTables
 import UOp.Props
-import public UOp.Pass.TailLoop
+import public UOp.Pass.Tail.Loop
 
 %hide Prelude.(>>)
 %hide StrIter.unpack

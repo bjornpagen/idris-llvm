@@ -14,7 +14,7 @@ import Decidable.Equality
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Pass.DirectResult.Transfer
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.Proofs.Eval
 import UOp.Typed
 import UOp.Types

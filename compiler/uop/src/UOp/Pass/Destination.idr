@@ -19,10 +19,10 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Types
-import UOp.Pass.InlineUtil
+import UOp.Pass.Inline.Util
 import UOp.Pass.Layout
 import UOp.Pass.STTables
-import UOp.Pass.TailLoop
+import UOp.Pass.Tail.Loop
 
 %default total
 

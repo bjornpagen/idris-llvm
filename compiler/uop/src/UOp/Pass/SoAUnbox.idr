@@ -19,13 +19,13 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.Body
-import UOp.Pass.InlineUtil
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Util
+import UOp.Pass.Inline.Graph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.TargetProofs
-import public UOp.Pass.SoAUnboxTypes
-import UOp.Pass.SoAUnboxPlan
+import public UOp.Pass.SoAUnbox.Types
+import UOp.Pass.SoAUnbox.Plan
 
 %hide Prelude.(>>)
 %default total

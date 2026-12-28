@@ -3410,7 +3410,7 @@ linkedSignatures : LinkedProof ph imports m -> Callees
 linkedSignatures (MkLinkedProof _ callees _ _ _) = callees
 
 ||| The declaration index built once at linked admission (carries precomputed
-||| per-sum `ImmutableResult` facts for downstream consumers such as `InlineCaf`).
+||| per-sum `ImmutableResult` facts for downstream consumers such as `Inline.Caf`).
 export
 linkedDeclarations : LinkedProof ph imports m -> Declarations
 linkedDeclarations (MkLinkedProof ds _ _ _ _) = ds

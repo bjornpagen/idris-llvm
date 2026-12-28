@@ -21,9 +21,9 @@ import UOp.Pass.Sweep.Edits
 import UOp.Pass.Body
 import UOp.Pass.Layout
 import UOp.Pass.Transition
-import UOp.Pass.InlineGraph
-import UOp.Pass.InlineUtil
-import UOp.Pass.DefuncTypes
+import UOp.Pass.Inline.Graph
+import UOp.Pass.Inline.Util
+import UOp.Pass.Defunc.Types
 import UOp.Pass.DirectResult
 
 %hide UOp.Arena.before

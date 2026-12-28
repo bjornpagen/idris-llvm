@@ -52,7 +52,7 @@ packages when it changes.
    [fill the result directly](compiler/uop/src/UOp/Pass/Destination.idr).
 6. **Stack.** Tail calls keep the native stack flat. Eligible recursion runs on the
    native stack within a [fixed budget](compiler/uop/src/UOp/Pass/FrameCycles.idr)
-   and then on a [separate frame stack](compiler/uop/src/UOp/Pass/FrameTransform.idr),
+   and then on a [separate frame stack](compiler/uop/src/UOp/Pass/FrameCycles/Transform.idr),
    whose [records](compiler/uop/src/UOp/Pass/FrameCredits.idr) tie each saved
    field to the continuation that reads it. The
    [driver](compiler/uop/src/UOp/Emit/Driver.idr) computes the native depth from
@@ -85,7 +85,7 @@ races a completion, poll, wait and cancel all report the same winner.
 
 ## Arrays and devices
 
-A [product array](compiler/uop/src/UOp/Pass/SoAUnboxPlan.idr) becomes one column
+A [product array](compiler/uop/src/UOp/Pass/SoAUnbox/Plan.idr) becomes one column
 per field when every access resolves to those columns. The first allocation must
 still reject an oversized shape before the initializer runs. An empty tensor may
 need no work, but eleven rows of width zero still produce eleven reduction seeds.

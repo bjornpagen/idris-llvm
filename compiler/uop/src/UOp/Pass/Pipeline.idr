@@ -27,7 +27,7 @@ import UOp.Pass.Counted
 import UOp.Pass.Demand
 import UOp.Pass.DirectResult
 import UOp.Pass.FrameCredits
-import UOp.Pass.InlineCaf
+import UOp.Pass.Inline.Caf
 import UOp.Pass.Transition
 import public UOp.Pass.OptNotes
 import UOp.Pass.Defunc

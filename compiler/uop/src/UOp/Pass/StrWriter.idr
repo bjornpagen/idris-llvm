@@ -12,8 +12,8 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Dce
-import UOp.Pass.InlineGraph
-import UOp.Pass.InlineUtil
+import UOp.Pass.Inline.Graph
+import UOp.Pass.Inline.Util
 import UOp.Pass.Rewrite
 import UOp.Pass.STTables
 import UOp.TargetProofs

@@ -13,8 +13,8 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Carrier
 import UOp.Pass.Layout
-import UOp.Pass.InlineGraph
-import UOp.Pass.TailLoop
+import UOp.Pass.Inline.Graph
+import UOp.Pass.Tail.Loop
 
 %hide Prelude.(>>)
 %default total

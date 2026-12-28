@@ -26,10 +26,10 @@ import UOp.Emit.LLVM.Release
 import UOp.Pass.Pipeline
 import UOp.Op
 import UOp.Pass.STTables
-import UOp.Pass.InlineGraph
-import UOp.Pass.InlineUtil
+import UOp.Pass.Inline.Graph
+import UOp.Pass.Inline.Util
 import UOp.Pass.Layout
-import UOp.Pass.TailLoop
+import UOp.Pass.Tail.Loop
 import UOp.Rust
 import UOp.TargetProofs
 import UOp.Typed
@@ -450,7 +450,7 @@ sealStackST m opts order providers roots end fns tailCC rows = do
       bound <- case !(readSTRef cycle) of
         Nothing => pure (the Nat 0)
         found => do
-          res <- TailLoop.verifyBoundedCycleST m isRetainEdge fns callersOf part inside
+          res <- Tail.Loop.verifyBoundedCycleST m isRetainEdge fns callersOf part inside
           case res of
             Right receipt => pure (receiptBudget receipt)
             Left _ => do

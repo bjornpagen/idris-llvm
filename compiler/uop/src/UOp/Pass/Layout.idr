@@ -18,7 +18,7 @@ import UOp.Bits
 import UOp.ExtSym
 import public UOp.HashName
 import UOp.Op
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import public UOp.Pass.Layout.Representation
 import public UOp.Pass.Layout.Plan
 import UOp.Pass.OptNotes
@@ -243,7 +243,7 @@ flatProductElemStride (Just lt) (TSum sid) =
   maybe (tySize (TSum sid)) (\sl => max 1 (sumReprSizeAlign sl.repr).byteSize) (findSum sid lt)
 flatProductElemStride _ ty = tySize ty
 
--- Shared aligned 4-bucket sorter (reused by FrameTransform)
+-- Shared aligned 4-bucket sorter (reused by FrameCycles.Transform)
 
 export
 partitionByAlign : (a -> Align) -> List a -> List a

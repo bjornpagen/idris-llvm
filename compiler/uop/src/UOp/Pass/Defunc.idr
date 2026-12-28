@@ -4,7 +4,7 @@
 ||| backed by rank-2 `Linear.ST` flat O(1) tables, bitsets, and growable vectors.
 |||
 ||| Coordinates dead-capture pruning, closure-family collection, deepest-first
-||| lambda lifting (`DefuncLift`), dispatcher synthesis and type closing.
+||| lambda lifting (`Defunc.Lift`), dispatcher synthesis and type closing.
 module UOp.Pass.Defunc
 
 import Data.List
@@ -12,8 +12,8 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import public UOp.Pass.DefuncCollect
-import UOp.Pass.DefuncLift
+import public UOp.Pass.Defunc.Collect
+import UOp.Pass.Defunc.Lift
 import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types

@@ -20,9 +20,9 @@ import UOp.ExtSym
 import Data.Vect
 import UOp.Pass.Layout
 import Linear.ST
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.Pass.Sweep.Definitions
-import UOp.Pass.InlineUtil
+import UOp.Pass.Inline.Util
 import public UOp.Pass.Sweep.Index
 
 %hide UOp.Arena.before

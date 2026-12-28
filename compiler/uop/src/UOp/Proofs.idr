@@ -27,7 +27,7 @@ import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
 import public UOp.Proofs.Alu
-import UOp.Pass.InlineUtil
+import UOp.Pass.Inline.Util
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types

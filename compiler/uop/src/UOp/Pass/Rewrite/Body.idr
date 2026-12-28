@@ -16,9 +16,9 @@ import UOp.Id.Numbered
 import UOp.Op
 import public UOp.Pass.Dce
 import UOp.Pass.DivConst
-import UOp.Pass.InlineFold
-import UOp.Pass.InlineGraph
-import public UOp.Pass.RewritePure
+import UOp.Pass.Inline.Fold
+import UOp.Pass.Inline.Graph
+import public UOp.Pass.Rewrite.Pure
 import public UOp.Pass.Zone
 import UOp.Props
 import UOp.Typed

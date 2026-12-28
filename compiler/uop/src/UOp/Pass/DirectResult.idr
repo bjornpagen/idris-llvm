@@ -18,7 +18,7 @@ import UOp.Pass.Carrier
 import public UOp.Pass.DirectResult.Transfer
 import public UOp.Pass.DirectResult.Certificate
 import UOp.Pass.ExpandReuse
-import UOp.Pass.FoldPlan
+import UOp.Pass.Fold.Plan
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Pass.Tail

@@ -55,7 +55,7 @@ import public UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Proofs.Alu
-import UOp.Pass.RewritePure
+import UOp.Pass.Rewrite.Pure
 import UOp.Typed
 import UOp.Types
 import UOp.Wire

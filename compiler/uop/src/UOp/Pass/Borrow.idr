@@ -21,13 +21,13 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Body
 import UOp.Pass.Carrier
-import UOp.Pass.InlineEnv
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Env
+import UOp.Pass.Inline.Graph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
-import UOp.Pass.PerceusLive
-import UOp.Pass.TailLoop
-import UOp.Pass.TailTrmc
+import UOp.Pass.Perceus.Live
+import UOp.Pass.Tail.Loop
+import UOp.Pass.Tail.Trmc
 
 %hide Prelude.(>>)
 %default total

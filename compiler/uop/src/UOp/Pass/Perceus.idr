@@ -27,7 +27,7 @@ import UOp.Pass.OptNotes
 import UOp.Pass.STTables
 import UOp.Props
 import public UOp.Pass.Borrow
-import public UOp.Pass.PerceusLive
+import public UOp.Pass.Perceus.Live
 import public UOp.Pass.Perceus.Uniqueness
 
 %hide Prelude.(>>)

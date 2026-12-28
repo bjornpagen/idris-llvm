@@ -23,7 +23,7 @@ import UOp.Proofs.Eval
 import UOp.Pass.Sweep.Index
 import UOp.Pass.STTables
 import UOp.Pass.Layout
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.TargetProofs
 
 %hide Prelude.(>>)

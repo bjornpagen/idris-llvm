@@ -7,7 +7,7 @@ import UOp.Arena
 import UOp.Emit.LLVM.Release
 import UOp.Op
 import UOp.Pass.Layout
-import UOp.Pass.TailLoop
+import UOp.Pass.Tail.Loop
 import UOp.TargetProofs
 import UOp.Types
 

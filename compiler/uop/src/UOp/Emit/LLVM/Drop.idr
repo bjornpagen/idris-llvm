@@ -18,10 +18,10 @@ import UOp.Bits
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.Emit.LLVM.Release
 import UOp.Pass.STTables
-import UOp.Pass.TailLoop
+import UOp.Pass.Tail.Loop
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast

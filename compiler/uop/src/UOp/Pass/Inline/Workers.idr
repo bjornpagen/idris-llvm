@@ -13,9 +13,9 @@ import UOp.Op
 import UOp.Module
 import UOp.Pass.Dce
 import UOp.Pass.Carrier
-import public UOp.Pass.InlineEnv
-import UOp.Pass.InlineFold
-import public UOp.Pass.InlineGraph
+import public UOp.Pass.Inline.Env
+import UOp.Pass.Inline.Fold
+import public UOp.Pass.Inline.Graph
 import UOp.Pass.Layout.Representation
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite

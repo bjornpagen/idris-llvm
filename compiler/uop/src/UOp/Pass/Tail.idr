@@ -23,10 +23,10 @@ import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Tail.Progress
 import UOp.Pass.ExpandReuse
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.Pass.STTables
-import public UOp.Pass.TailLoop
-import UOp.Pass.TailTrmc
+import public UOp.Pass.Tail.Loop
+import UOp.Pass.Tail.Trmc
 
 %hide Prelude.(>>)
 %default total

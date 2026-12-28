@@ -12,14 +12,14 @@ import Linear.ST
 import UOp.DisplayName
 import UOp.Effects
 import UOp.Props
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Graph
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Defunc
-import UOp.Pass.DefuncCollect
-import UOp.Pass.DefuncLift
+import UOp.Pass.Defunc.Collect
+import UOp.Pass.Defunc.Lift
 import UOp.Pass.STTables
 import UOp.TargetProofs
 import UOp.Typed

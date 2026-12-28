@@ -30,8 +30,8 @@ import UOp.Pass.FrameCycles
 import UOp.Pass.FrameCredits
 import UOp.Pass.SoAUnbox
 import UOp.Pass.Transition
-import UOp.Pass.DefuncTypes
-import UOp.Pass.InlineGraph
+import UOp.Pass.Defunc.Types
+import UOp.Pass.Inline.Graph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Proofs.Eval
@@ -58,12 +58,12 @@ data Sweep : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List 
 
 export
 defuncIdle : UIRModule -> Bool
-defuncIdle m = null m.closures && allList (allList (closedTys DefuncTypes.Functions) . snd) m.sums && allList ready m.fns
+defuncIdle m = null m.closures && allList (allList (closedTys Defunc.Types.Functions) . snd) m.sums && allList ready m.fns
   where
     settled : RegionNode -> Bool
     settled r = case r.kind of RgnLambda => False; RgnMemo => null r.args; RgnFnBody => not (anyList (\a => a.argMode == Owned) r.args); _ => True
     ready : FnGraph -> Bool
-    ready f = allList settled f.regions && packedSource f && allClosed DefuncTypes.Functions f && allList (allowedInPhase PhPostDefunc . (.op)) f.nodes
+    ready f = allList settled f.regions && packedSource f && allClosed Defunc.Types.Functions f && allList (allowedInPhase PhPostDefunc . (.op)) f.nodes
 
 export
 arrayWork : FnGraph -> Maybe (Nat, List UOpId)

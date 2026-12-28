@@ -19,8 +19,8 @@ import UOp.Typed
 import UOp.Types
 import UOp.Pass.Carrier
 import UOp.Pass.Layout
-import UOp.Pass.PerceusLive
-import UOp.Pass.TailLoop
+import UOp.Pass.Perceus.Live
+import UOp.Pass.Tail.Loop
 
 %hide Prelude.(>>)
 %default total

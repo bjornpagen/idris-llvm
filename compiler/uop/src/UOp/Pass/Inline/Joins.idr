@@ -10,8 +10,8 @@ import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.Op
-import UOp.Pass.InlineFold
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Fold
+import UOp.Pass.Inline.Graph
 import UOp.Pass.Rewrite
 import UOp.Types
 

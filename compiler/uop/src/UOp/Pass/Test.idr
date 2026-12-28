@@ -24,10 +24,10 @@ import UOp.Pass.Perceus
 import UOp.Pass.STTables
 import UOp.Pass.Suspension
 
-import UOp.Pass.TestInline
-import UOp.Pass.TestOpt
-import UOp.Pass.TestPipe
-import UOp.Pass.TestWave3
+import UOp.Pass.Test.Inline
+import UOp.Pass.Test.Optimization
+import UOp.Pass.Test.Pipeline
+import UOp.Pass.Test.Interactions
 import UOp.Switch
 import UOp.TargetProofs
 import UOp.Typed

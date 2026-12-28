@@ -10,8 +10,8 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.InlineGraph
-import UOp.Pass.RewritePure
+import UOp.Pass.Inline.Graph
+import UOp.Pass.Rewrite.Pure
 import UOp.Pass.STTables
 import UOp.Props
 import UOp.Types

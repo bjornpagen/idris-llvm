@@ -26,6 +26,10 @@ import UOp.Pass.Layout
 %hide Linear.ST.(>>)
 %default total
 
+-- The verifier can inspect a loan but cannot issue one.
+failing "Delivered is private"
+  issueOwnLoan : let _ = Delivered in ()
+
 Check : Type -> Type
 Check = Either OwnershipError
 

@@ -11,8 +11,8 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Body
-import UOp.Pass.InlineFold
-import UOp.Pass.InlineGraph
+import UOp.Pass.Inline.Fold
+import UOp.Pass.Inline.Graph
 import UOp.Pass.OptNotes
 import public UOp.Pass.Rewrite.Body
 import public UOp.Pass.Rewrite.Split
