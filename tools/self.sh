@@ -107,7 +107,7 @@ compile() {
   name=$1
   main=$2
   shift 2
-  phase "$name" "$prev/idris-llvm" --tool-processes="$ncpu" --no-lto-cache --stats \
+  phase "$name" "$prev/idris-llvm" --time-trace="$out/$name.trace.json" --tool-processes="$ncpu" --no-lto-cache --stats \
     --source-dir "$PWD" --prefix "$IDRIS2_PREFIX" "$@" --save-request="$out/$name.uirm" "$PWD/$main" -o "$out/$name"
 }
 
@@ -128,7 +128,7 @@ stage() {
   cp -R "$run/packages" "$out/packages"
   cd "$out/packages"
   while read -r pkg; do
-    phase "$pkg" "$prev/idris-llvm" --prefix "$IDRIS2_PREFIX" \
+    phase "$pkg" "$prev/idris-llvm" --time-trace="$out/$pkg.trace.json" --prefix "$IDRIS2_PREFIX" \
       --install-pkg "$pkg/$pkg.ipkg" </dev/null
     metadata=$(find "$IDRIS2_PREFIX" -name "$pkg.ipkg" -type f)
     [ -s "$metadata" ] || { echo "missing installed manifest for $pkg" >&2; exit 1; }
