@@ -210,8 +210,16 @@ isActiveSlot : ConsumerSlot rows -> Bool
 isActiveSlot (PlainSlot _) = False
 isActiveSlot _ = True
 
+-- Inlining can retire the last call and its worker. The key stays spent,
+-- but only a surviving body may supply the target of another call.
+data Reservation = RetiredSpec | LiveSpec Worker
+
 SpecCache : Type
-SpecCache = SM.SortedMap SpecKey Worker
+SpecCache = SM.SortedMap SpecKey Reservation
+
+carrySpec : FnFacts (Maybe (FnGraph, Bool)) -> Reservation -> Reservation
+carrySpec _ RetiredSpec = RetiredSpec
+carrySpec bodies live@(LiveSpec w) = maybe RetiredSpec (const live) (factAt bodies w.self)
 
 InlineSpent : Type
 InlineSpent = SM.SortedMap InlineKey ()
@@ -315,19 +323,21 @@ requestSpec st body args = do
   let calOrigin = fromMaybe (baseOrigin body) (SM.lookup body.fnId origs)
       newPat = mergeSpecPatPositional calOrigin.pat calOrigin.slotPaths slotOps
       key = (calOrigin.origFn, newPat)
-  Nothing <- pure (SM.lookup key sel) | Just known => pure (Just known)
-  let (fn, next) = allot end
-      w = AtWorker fn (st.nameFor fn)
-      calCons = fromMaybe SM.empty (SM.lookup body.fnId conMap)
-  Right (made, madeCons) <- specializeST w body args calCons
-    | Left err => writeSTRef st.error (Just err) >> pure Nothing
-  let MkCompactedMap f carriedCons = compactInlineMap madeCons made
-      newOrigin = MkSpecOrigin calOrigin.origFn newPat (extendSlotPositional calOrigin.slotPaths slotOps)
-  if not !(keepsPromises st body f) then pure Nothing
-    else do
-      writeSTRef st.emit (SM.insert key w sel, f :: ws, next, { specsCreated $= S } sts,
-                          SM.insert fn newOrigin origs, SM.insert fn carriedCons conMap, S nov)
-      pure (Just w)
+  case SM.lookup key sel of
+    Just (LiveSpec w) => pure (Just w)
+    prior => do
+      let (fn, next) = allot end
+          w = AtWorker fn (st.nameFor fn)
+          calCons = fromMaybe SM.empty (SM.lookup body.fnId conMap)
+      Right (made, madeCons) <- specializeST w body args calCons
+        | Left err => writeSTRef st.error (Just err) >> pure Nothing
+      let MkCompactedMap f carriedCons = compactInlineMap madeCons made
+          newOrigin = MkSpecOrigin calOrigin.origFn newPat (extendSlotPositional calOrigin.slotPaths slotOps)
+      if not !(keepsPromises st body f) then pure Nothing
+        else do
+          writeSTRef st.emit (SM.insert key (LiveSpec w) sel, f :: ws, next, { specsCreated $= S } sts,
+                              SM.insert fn newOrigin origs, SM.insert fn carriedCons conMap, maybe (S nov) (const nov) prior)
+          pure (Just w)
 
 planBody : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> CallEdges s m -> STRef s Bool ->
            {ds : Declarations} -> Function PhPostDefunc ds -> ST s (Function PhPostDefunc ds)
@@ -377,8 +387,9 @@ planWorkersWith cfg priorOrigins priorCons priorSpecs p demands observed valid p
       let local = privateBoundary demands f.fnId
       in pure ((f.fnId, Just (f, local && not (hasUniqueRgn f))) :: ts, if local then roots else f.fnId :: roots)) ([], []) m.fns
     err <- newSTRef (the (Maybe InlineFailure) Nothing)
-    st <- pure (Search {rows} {env = moduleTypeEnvOf m} label (factsFrom Nothing m.nextFn targets) promised !(newSTTable m.nextFn)
-      !(newSTRef (priorSpecs, [], m.nextFn, emptyInlineStats, priorOrigins, priorCons, 0)) !(newOptNoteLog cfg) err)
+    let current = factsFrom Nothing m.nextFn targets
+    st <- pure (Search {rows} {env = moduleTypeEnvOf m} label current promised !(newSTTable m.nextFn)
+      !(newSTRef (map (carrySpec current) priorSpecs, [], m.nextFn, emptyInlineStats, priorOrigins, priorCons, 0)) !(newOptNoteLog cfg) err)
     editedRef <- newSTRef False
     bodies <- mapListST (planBody st edges editedRef) p.bodies
     Nothing <- readSTRef err | Just e => pure (Left e)
@@ -940,7 +951,7 @@ refine cfg (S left) pinned plan = do
                   (observeCalls (programModule round.program)) (callsGraph (programModule round.program)) ok round.entries
   let notes = round.notes ++ more
   if q.newSpecs == 0 && round.novel == 0
-    then Right (Settled q.program q.linked q.entries round.counts notes round.residual zeroRes)
+    then Right (Settled q.program q.linked q.entries (combineInlineStats round.counts q.stats) notes round.residual zeroRes)
     else do
       out <- refine cfg left (round.promised, round.spent) q
       Right ({ counts $= combineInlineStats round.counts, notes $= (notes ++) } out)
