@@ -135,10 +135,10 @@ runStaticPromotion imports src job linked = takeInput job (\(Given input) =>
           allowed <- collectAllowedST eligible input.sums
           Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
             | Nothing => pure (Left ErrPromoSumsNotClosed)
-          Right (afterFns ** (tally, Element () fnsOk)) <-
+          Right (PromotedInOrder afterFns tally fnsOk) <-
             promoteFnsST allowed input.fns (\fg =>
               if hasFreshCon fg then promoteFnST eligible fg else pure Nothing)
-            | Left (fnNm, reason) => pure (Left (ErrPromoFnRejected fnNm reason))
+            | Left (fnNm, reason) => pure (Left (ErrPromoFnRejected fnNm (show reason)))
           pure (Right (MkPromoRun allowed afterFns tally sumsOk fnsOk)))
     in case res of
       Left err => Left err

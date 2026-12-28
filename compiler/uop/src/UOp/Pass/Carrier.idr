@@ -45,27 +45,6 @@ singleProducer scope site u = do
   Just 1 <- readIdTable scope.uses u | _ => pure Nothing
   pure (if first.home == site.home then Just (first, fn) else Nothing)
 
-public export
-record CallEdits (0 s : Type) where
-  constructor Revisions
-  changes : STMap UOpId s UOpNode
-  removed : STSet UOpId s
-  changed : STRef s Bool
-
-export callEdits : FnGraph -> ST s (CallEdits s)
-callEdits f = let cap = definitionCapacity f in pure (Revisions !(newSTTable cap) !(newSTBitSet cap) !(newSTRef False))
-
-export replaceCall : CallEdits s -> UOpNode -> ST s ()
-replaceCall edits n = insertST edits.changes n.nodeId n >> writeSTRef edits.changed True
-
-export editedCalls : CallEdits s -> FnGraph -> ST s (Maybe FnGraph)
-editedCalls edits f = do
-  True <- readSTRef edits.changed | False => pure Nothing
-  let keep = \u => map not (testBitST edits.removed u)
-  ns <- foldListST (\acc, n => ifST !(keep n.nodeId) (pure (!(lookupNatMapOr edits.changes n.nodeId n) :: acc)) (pure acc)) [] f.nodes
-  rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
-  pure (Just ({ nodes := reverse ns, regions := rs } f))
-
 -- Propagate rejected fields back to their containers once, including
 -- across cycles. Only promotion also seeds the Unique ABI boundaries.
 export closedSumsST : (SumMeta -> Maybe (List Nat)) -> TypeEnv -> List FnGraph -> ST s (Nat -> ST s Bool)
@@ -100,12 +79,17 @@ record Uses where
 callUses : UIRModule -> FnFacts Uses
 
 export
-data Demands : Type where
-  Observed : (m : UIRModule) -> (rows : FnFacts Uses) -> (0 exact : rows = callUses m) -> Demands
-export demandProgram : Demands -> UIRModule
-demandProgram (Observed m _ _) = m
+data CallFacts : (0 m : UIRModule) -> Type where
+  Observed : (rows : FnFacts Uses) -> (0 exact : rows = callUses m) -> CallFacts m
+
+public export
+record Demands where
+  constructor Analysed
+  demandProgram : UIRModule
+  callFacts : CallFacts demandProgram
+
 usesOf : Demands -> FnId -> Uses
-usesOf (Observed _ uses _) = factAt uses
+usesOf (Analysed _ (Observed uses _)) = factAt uses
 export externalCalls : Demands -> FnId -> Nat; externalCalls d fn = (usesOf d fn).outside
 export privateBoundary : Demands -> FnId -> Bool; privateBoundary d fn = not (usesOf d fn).fixed
 export canInferBorrow : Demands -> FnId -> Bool; canInferBorrow = privateBoundary
@@ -124,7 +108,7 @@ callUses m = runST (\s => do
   pure (factsFrom (Seen 0 True True) m.nextFn (mapMaybe (\(fn, row) => map (fn,) row) rows)))
 
 export observeCalls : UIRModule -> Demands
-observeCalls m = Observed m (callUses m) Refl
+observeCalls m = Analysed m (Observed (callUses m) Refl)
 
 export
 0 callsGraph : (m : UIRModule) -> demandProgram (observeCalls m) = m
@@ -316,11 +300,12 @@ carrierRoots (Exposed _ _) = Refl
 
 export
 exposeCarriers : (d : Demands) ->
-  Either VerifyError (Maybe (Subset UIRModule (CarrierStep (demandProgram d))))
+  Either VerifyError (Maybe (Subset Demands (\next => CarrierStep (demandProgram d) (demandProgram next))))
 exposeCarriers d with (unpack d) proof selected
   _ | Left err = Left err
   _ | Right Nothing = Right Nothing
-  _ | Right (Just (sums, fs)) = Right (Just (Element (image (demandProgram d) sums fs) (Exposed {ss=sums} {fs} d selected)))
+  _ | Right (Just (sums, fs)) =
+    Right (Just (Element (observeCalls (image (demandProgram d) sums fs)) (Exposed {ss=sums} {fs} d selected)))
 
 export
 data PromotedCalls : (0 imports : RustRegistry) -> Type where

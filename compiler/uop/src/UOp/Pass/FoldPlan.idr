@@ -18,6 +18,7 @@ import public UOp.Pass.FoldWorker
 import UOp.Pass.InlineEnv
 import UOp.Pass.InlineGraph
 import UOp.Pass.Tail
+import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
 
@@ -136,6 +137,28 @@ select sources key plan = maybe (Left ({failed $= SS.insert key} plan)) Right $ 
   (fn, pending) <- reserve (plan, []) key
   next <- family sources sources.pairs pending
   pure (next, fn)
+
+record CallEdits (0 s : Type) where
+  constructor Revisions
+  changes : STMap UOpId s UOpNode
+  removed : STSet UOpId s
+  changed : STRef s Bool
+
+callEdits : FnGraph -> ST s (CallEdits s)
+callEdits f = let cap = definitionCapacity f in pure (Revisions !(newSTTable cap) !(newSTBitSet cap) !(newSTRef False))
+
+replaceCall : CallEdits s -> UOpNode -> ST s ()
+replaceCall edits n = do
+  _ <- insertST edits.changes n.nodeId n
+  writeSTRef edits.changed True
+
+editedCalls : CallEdits s -> FnGraph -> ST s (Maybe FnGraph)
+editedCalls edits f = do
+  True <- readSTRef edits.changed | False => pure Nothing
+  let keep = \u => map not (testBitST edits.removed u)
+  ns <- foldListST (\acc, n => ifST !(keep n.nodeId) (pure (!(lookupNatMapOr edits.changes n.nodeId n) :: acc)) (pure acc)) [] f.nodes
+  rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
+  pure (Just ({ nodes := reverse ns, regions := rs } f))
 
 apply : Sources -> CallEdits s -> Plan -> Request -> ST s Plan
 apply sources edits plan req = do

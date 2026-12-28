@@ -191,8 +191,8 @@ summarizeProducer g _ _ fn name (ReadWith spec bodies links) workers = do
   out <- foldlM (lower spec bodies targets) start g.nodes
   worker <- finish ({fnId := fn, fnName := name, retTy := spec.result} g) out
   -- Only close fold into a loop when `whole == True` (prevents effect reordering, Bug #12b).
-  case (if whole then spec.basis else Nothing) >>= (\(op, seed) => closeFold (op, seed, worker)) of
-    Just loop => pure (loop, spec.result, if isClosedLoop loop then ClosedLoop else ScalarWorker)
+  case (if whole then spec.basis else Nothing) >>= (\(op, seed) => closeFold op seed worker) of
+    Just (LoweredFold loop _ _) => pure (loop, spec.result, if isClosedLoop loop then ClosedLoop else ScalarWorker)
     Nothing => pure (normalizeDenseIds worker, spec.result, ScalarWorker)
   where
     scalar : (Ty, OwnershipMode) -> Bool

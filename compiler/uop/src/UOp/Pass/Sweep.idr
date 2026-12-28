@@ -825,7 +825,6 @@ cafWrapRgnArgs oldRoot newRoot (MkRegionNode rid par knd args ds ss trm) with (r
   _ | True  = Refl
   _ | False = Refl
 
-public export
 cafWrapGraph : FnGraph -> FnGraph
 cafWrapGraph fg =
   let newRoot = cafWrapNewRoot fg
@@ -839,7 +838,6 @@ cafWrapGraph fg =
 0 cafWrapSameName : (fg : FnGraph) -> (cafWrapGraph fg).fnName = fg.fnName
 cafWrapSameName _ = Refl
 
-public export
 0 cafWrapFate : (0 fg : FnGraph) -> (u : UOpId) -> DefIn fg u -> FateOut (cafWrapGraph fg)
 cafWrapFate fg u (InNode nd nIn eq) =
   singleton (Survives (MkDefSite u (InNode nd (elemAppendLeft nIn) eq)))
@@ -848,7 +846,6 @@ cafWrapFate fg u (InFormal r rIn a aIn eq) =
       0 aIn' = replace {p = Elem a} (sym (cafWrapRgnArgs fg.root (cafWrapNewRoot fg) r)) aIn
   in singleton (Survives (MkDefSite u (InFormal (cafWrapRgn fg.root (cafWrapNewRoot fg) r) rIn' a aIn' eq)))
 
-public export
 0 cafWrapIntros : (0 fg : FnGraph) -> List (DefSite (cafWrapGraph fg), IntroReason)
 cafWrapIntros fg =
   [ (MkDefSite (cafWrapMId fg) (InNode (cafWrapMNd fg) (elemAppendRight fg.nodes Here) Refl), IntroRewrite)
@@ -896,7 +893,6 @@ public export
 tailToCallAdded : Ty -> List TailCallEdit -> List UOpNode
 tailToCallAdded retTy = map (tailToCallAddedNode retTy)
 
-public export
 tailToCallGraph : NatMap TailCallEdit -> NatMap TailCallEdit -> List TailCallEdit -> FnGraph -> FnGraph
 tailToCallGraph byTerm byRgn edits fg =
   MkFnGraph fg.fnId fg.fnName fg.retTy fg.root
@@ -907,7 +903,6 @@ tailToCallGraph byTerm byRgn edits fg =
                        (tailToCallGraph byTerm byRgn edits fg).fnName = fg.fnName
 tailToCallSameName _ _ _ _ = Refl
 
-export
 0 tailToCallFate : (0 byTerm, byRgn : NatMap TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
                    (u : UOpId) -> DefIn fg u -> FateOut (tailToCallGraph byTerm byRgn edits fg)
 tailToCallFate byTerm byRgn edits fg u (InNode nd nIn eq) =
@@ -930,7 +925,6 @@ tailToCallIntrosGo retTy base (e :: es) full sub fg eqN =
   in (MkDefSite e.callId (InNode (tailToCallAddedNode retTy e) el Refl), IntroRewrite)
      :: tailToCallIntrosGo retTy base es full (\m, p => sub m (There p)) fg eqN
 
-export
 0 tailToCallIntros : (0 byTerm, byRgn : NatMap TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
                      List (DefSite (tailToCallGraph byTerm byRgn edits fg), IntroReason)
 tailToCallIntros byTerm byRgn edits fg =
@@ -1277,33 +1271,49 @@ PromoEntry : NatMap () -> FnGraph -> Type
 PromoEntry allowed fg =
   Subset UOpNode (\nd => (Elem nd fg.nodes, (sid : Nat ** cid : Nat ** (nd.instr = InstCon sid cid FreshCell, isAllowedSum allowed sid = True))))
 
+public export
+data PromotionError = NodeCollision UOpId | IneligibleSum Nat | NotFresh UOpId
+                    | ImmortalCollision UOpId | UnavailableOperand UOpId
+                    | DuplicatePromotion UOpId | MissingPromotion UOpId | PromotionMismatch UOpId
+
+public export
+Show PromotionError where
+  show (NodeCollision u) = "promoted node id collision at " ++ show u
+  show (IneligibleSum sid) = "promoted sum not eligible: " ++ show sid
+  show (NotFresh u) = "promoted node is not FreshCell InstCon: " ++ show u
+  show (ImmortalCollision u) = "immortal map collision for " ++ show u
+  show (UnavailableOperand u) = "promoted node dependency not immortal or earlier: " ++ show u
+  show (DuplicatePromotion u) = "duplicate id in promotion order: " ++ show u
+  show (MissingPromotion u) = "promoted id missing from function graph: " ++ show u
+  show (PromotionMismatch u) = "promoted map id mismatch at " ++ show u
+
 rewriteOnePromoNode :
   (allowed : NatMap ()) -> (promoted : NatMap UOpId) -> (0 fg : FnGraph) ->
   (nd : UOpNode) -> (0 el : Elem nd fg.nodes) ->
   (prMap : NatMap (PromoEntry allowed fg)) ->
-  Either String (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
+  Either PromotionError (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
 rewriteOnePromoNode allowed promoted fg nd el prMap with (nmLookup nd.nodeId.ordinal promoted) proof lk
   _ | Nothing = Right (nd ** (prMap, Element () (PromoUnchanged lk)))
   _ | Just u' = case decEq u' nd.nodeId of
-      No _ => Left ("promoted node id collision at " ++ show nd.nodeId)
+      No _ => Left (NodeCollision nd.nodeId)
       Yes uEq => checkFresh (replace {p = \x => nmLookup nd.nodeId.ordinal promoted = Just x} uEq lk) nd.instr Refl
   where
     checkFresh : (0 lkSelf : nmLookup nd.nodeId.ordinal promoted = Just nd.nodeId) ->
                  (ins : Instruction) -> (0 insEq : nd.instr = ins) ->
-                 Either String (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
+                 Either PromotionError (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
     checkFresh lkSelf (InstCon sid cid FreshCell) insEq = case decideBool (isAllowedSum allowed sid) of
-      IsFalse _ => Left ("promoted sum not eligible: " ++ show sid)
+      IsFalse _ => Left (IneligibleSum sid)
       IsTrue sumOk =>
         let prMap' = nmInsert nd.nodeId.ordinal (Element nd (el, (sid ** cid ** (insEq, sumOk)))) prMap
         in Right ((mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid cid StaticCell)).node **
                   (prMap', Element () (PromoFreshToStatic sid cid insEq sumOk lkSelf Refl)))
-    checkFresh _ _ _ = Left ("promoted node is not FreshCell InstCon: " ++ show nd.nodeId)
+    checkFresh _ _ _ = Left (NotFresh nd.nodeId)
 
 rewriteAndIndexPromo :
   (allowed : NatMap ()) -> (promoted : NatMap UOpId) -> (0 fg : FnGraph) ->
   (xs : List UOpNode) -> (0 sub : All (\nd => Elem nd fg.nodes) xs) ->
   NatMap (ImmEntry fg) -> NatMap (PromoEntry allowed fg) ->
-  Either String (ns : List UOpNode ** (NatMap (ImmEntry fg), NatMap (PromoEntry allowed fg), Subset () (\_ => All2 (NodePromoRel allowed promoted) xs ns)))
+  Either PromotionError (ns : List UOpNode ** (NatMap (ImmEntry fg), NatMap (PromoEntry allowed fg), Subset () (\_ => All2 (NodePromoRel allowed promoted) xs ns)))
 rewriteAndIndexPromo _ _ _ [] [] immMap prMap = Right ([] ** (immMap, prMap, Element () Nil2))
 rewriteAndIndexPromo allowed promoted fg (nd :: rest) (el :: subRest) immMap prMap = do
   let immMap' = case decideBool (isImmortalVal nd) of
@@ -1316,19 +1326,19 @@ rewriteAndIndexPromo allowed promoted fg (nd :: rest) (el :: subRest) immMap prM
 checkPromoDep : (0 fg : FnGraph) -> (0 earlier : List UOpId) ->
                 (earlierSet : IdKeySet earlier) ->
                 (immMap : NatMap (ImmEntry fg)) -> (dep : UOpId) ->
-                Either String (Subset () (\_ => PromoDepOk fg earlier dep))
+                Either PromotionError (Subset () (\_ => PromoDepOk fg earlier dep))
 checkPromoDep fg earlier earlierSet immMap dep with (idGet dep earlierSet.trie) proof eEq
   _ | True  = Right (Element () (DepEarlier (idSetElem dep earlierSet eEq)))
   _ | False = case nmLookup dep.ordinal immMap of
       Just (Element dNd dPrf) => case decEq dNd.nodeId dep of
         Yes idEq => Right (Element () (DepImmortal dNd (Builtin.fst dPrf) idEq (Builtin.snd dPrf)))
-        No _ => Left ("immortal map collision for " ++ show dep)
-      Nothing => Left ("promoted node dependency not immortal or earlier: " ++ show dep)
+        No _ => Left (ImmortalCollision dep)
+      Nothing => Left (UnavailableOperand dep)
 
 checkPromoDeps : (0 fg : FnGraph) -> (0 earlier : List UOpId) ->
                  (earlierSet : IdKeySet earlier) ->
                  (immMap : NatMap (ImmEntry fg)) -> (deps : List UOpId) ->
-                 Either String (Subset () (\_ => All (PromoDepOk fg earlier) deps))
+                 Either PromotionError (Subset () (\_ => All (PromoDepOk fg earlier) deps))
 checkPromoDeps _ _ _ _ [] = Right (Element () [])
 checkPromoDeps fg earlier earlierSet immMap (d :: ds) = do
   Element () hd <- checkPromoDep fg earlier earlierSet immMap d
@@ -1350,55 +1360,67 @@ verifyPromoOrder : (allowed : NatMap ()) -> (0 fg : FnGraph) ->
                    (immMap : NatMap (ImmEntry fg)) -> (prMap : NatMap (PromoEntry allowed fg)) ->
                    (0 earlier : List UOpId) -> (earlierSet : IdKeySet earlier) ->
                    (order : List UOpId) ->
-                   Either String (Subset () (\_ => ClosedPromoOrder allowed fg earlier order))
+                   Either PromotionError (Subset () (\_ => ClosedPromoOrder allowed fg earlier order))
 verifyPromoOrder _ _ _ _ _ _ [] = Right (Element () PromoOrderNil)
 verifyPromoOrder allowed fg immMap prMap earlier earlierSet (u :: rest) with (idGet u earlierSet.trie) proof seenEq
-  _ | True  = Left ("duplicate id in promotion order: " ++ show u)
+  _ | True  = Left (DuplicatePromotion u)
   _ | False = case nmLookup u.ordinal prMap of
-      Nothing => Left ("promoted id missing from function graph: " ++ show u)
+      Nothing => Left (MissingPromotion u)
       Just (Element nd prf) => case decEq nd.nodeId u of
-        No _ => Left ("promoted map id mismatch at " ++ show u)
+        No _ => Left (PromotionMismatch u)
         Yes idEq => do
           Element () dOk <- checkPromoDeps fg earlier earlierSet immMap nd.src
           let earlierSet' = insertIdKeySet u earlierSet
           Element () restOk <- verifyPromoOrder allowed fg immMap prMap (u :: earlier) earlierSet' rest
           Right (Element () (mkPromoCons (idSetNotElem u earlierSet seenEq) nd prf idEq dOk restOk))
 
+public export
+record PromotedFunction (0 allowed : NatMap ()) (0 before : FnGraph) (0 order : List UOpId) where
+  constructor PromotedFunctionBy
+  after : FnGraph
+  0 law : FnPromoProof allowed before after
+  0 scheduled : law.order = order
+
 export
 promoteFnFromOrder : (allowed : NatMap ()) -> (fg : FnGraph) -> (order : List UOpId) ->
-                     Either String (Subset FnGraph (\after => FnPromoProof allowed fg after))
-promoteFnFromOrder _ fg [] = Right (Element fg (fnPromoRefl fg))
+                     Either PromotionError (PromotedFunction allowed fg order)
+promoteFnFromOrder _ fg [] = Right (PromotedFunctionBy fg (fnPromoRefl fg) Refl)
 promoteFnFromOrder allowed fg order = do
   (ns ** (immMap, prMap, Element () rel)) <- rewriteAndIndexPromo allowed (promotedMapOf order) fg fg.nodes (allElemSelf fg.nodes) NLeaf NLeaf
   Element () orderOk <- verifyPromoOrder allowed fg immMap prMap [] emptyIdKeySet order
-  Right (Element (MkFnGraph fg.fnId fg.fnName fg.retTy fg.root ns fg.regions)
-                 (MkFnPromoProof order Refl Refl Refl Refl Refl rel orderOk))
+  Right (PromotedFunctionBy (MkFnGraph fg.fnId fg.fnName fg.retTy fg.root ns fg.regions)
+                 (MkFnPromoProof order Refl Refl Refl Refl Refl rel orderOk) Refl)
 
 0 revAll2 : {0 r : a -> b -> Type} -> {0 xs, ys : List a} -> {0 zs, ws : List b} ->
             All2 r xs zs -> All2 r ys ws -> All2 r (reverseOnto ys xs) (reverseOnto ws zs)
 revAll2 Nil2 acc = acc
 revAll2 (Cons2 h t) acc = revAll2 t (Cons2 h acc)
 
+public export
+record PromotedFunctions (0 allowed : NatMap ()) (0 before : List FnGraph) where
+  constructor PromotedInOrder
+  after : List FnGraph
+  count : Nat
+  0 laws : All2 (FnPromoProof allowed) before after
+
 export
 promoteFnsST : (allowed : NatMap ()) -> (fns : List FnGraph) ->
                (discover : FnGraph -> ST s (Maybe (List UOpId))) ->
-               ST s (Either (String, String)
-                      (out : List FnGraph ** (Nat, Subset () (\_ => All2 (FnPromoProof allowed) fns out))))
+               ST s (Either (String, PromotionError) (PromotedFunctions allowed fns))
 promoteFnsST allowed fns discover = go fns [] [] Nil2 0
   where
     go : (rem : List FnGraph) -> (accIn, accOut : List FnGraph) ->
          (0 accPrf : All2 (FnPromoProof allowed) accIn accOut) -> (cnt : Nat) ->
-         ST s (Either (String, String)
-                (out : List FnGraph ** (Nat, Subset () (\_ => All2 (FnPromoProof allowed) (reverseOnto rem accIn) out))))
+         ST s (Either (String, PromotionError) (PromotedFunctions allowed (reverseOnto rem accIn)))
     go [] accIn accOut accPrf cnt =
-      pure (Right (reverseOnto [] accOut ** (cnt, Element () (revAll2 accPrf Nil2))))
+      pure (Right (PromotedInOrder (reverseOnto [] accOut) cnt (revAll2 accPrf Nil2)))
     go (fg :: rest) accIn accOut accPrf cnt = do
       mOrd <- discover fg
       case mOrd of
         Nothing => go rest (fg :: accIn) (fg :: accOut) (Cons2 (fnPromoRefl fg) accPrf) cnt
         Just ord => case promoteFnFromOrder allowed fg ord of
           Left err => pure (Left (fg.fnName, err))
-          Right (Element after prf) =>
+          Right (PromotedFunctionBy after prf _) =>
             go rest (fg :: accIn) (after :: accOut) (Cons2 prf accPrf) (cnt + length ord)
 
 -- ---------------------------------------------------------------------------
@@ -2537,7 +2559,6 @@ modulePlanRootIn (MPCons {as} entry rest) f1 el rid idEq isRoot = case elemAppen
     let (f2 ** (elA, eq2, sp2, rt2, law)) = moduleEntryRootIn entry f1 elL rid idEq isRoot
     in (f2 ** (elemAppendLeft elA, eq2, sp2, rt2, law))
 
-export
 0 moduleStepRootMatch :
   {0 imports : RustRegistry} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
   {0 plans : CalleePlans} ->
@@ -2587,6 +2608,14 @@ moduleStepObs rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid i
   in rewrite hit1 in rewrite hit2 in
      fnModLawToRootObs {m1 = MkLinkedMod {plain} before lBefore} {m2 = MkLinkedMod {plain} after lAfter} el1 law
 
+public export
+data RootAbi : (0 before, after : UIRModule) -> (0 rid : FnId) -> Type where
+  SameRootAbi : (0 f1, f2 : FnGraph) ->
+                (0 hit1 : find (\g => g.fnId == rid) before.fns = Just f1) ->
+                (0 hit2 : find (\g => g.fnId == rid) after.fns = Just f2) ->
+                (0 params : RootParamSpecs f2 = RootParamSpecs f1) ->
+                (0 result : f2.retTy = f1.retTy) -> RootAbi before after rid
+
 export
 0 moduleStepRootAbi :
   {0 imports : RustRegistry} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
@@ -2601,15 +2630,11 @@ export
   (0 afterPart : Perm aFns after.fns) ->
   (0 plan : ModulePlan imports p q plain plans before after lBefore lAfter bFns aFns) ->
   (rid : FnId) -> (0 isRoot : Elem rid (forget before.roots)) ->
-  (f1 : FnGraph ** f2 : FnGraph **
-    ( find (\g => g.fnId == rid) before.fns = Just f1
-    , find (\g => g.fnId == rid) after.fns = Just f2
-    , RootParamSpecs f2 = RootParamSpecs f1
-    , f2.retTy = f1.retTy ))
+  RootAbi before after rid
 moduleStepRootAbi rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot =
   let 0 (f1 ** f2 ** (hit1, hit2, spEq, rtEq, _, _)) =
         moduleStepRootMatch rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot
-  in (f1 ** f2 ** (hit1, hit2, spEq, rtEq))
+  in SameRootAbi f1 f2 hit1 hit2 spEq rtEq
 
 data Sweep : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List Nat) ->
              (0 stable, task : FnGraph -> Type) -> (0 input, rest, rev : List FnGraph) -> Type where

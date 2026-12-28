@@ -318,14 +318,23 @@ isClosedLoop g =
   anyList (\r => r.kind == RgnLoop) g.regions &&
   not (anyList (\n => elem n.op [OpFrameOp, OpCall, OpTailCall, OpExtCall, OpCon, OpReuse, OpAlloc, OpHole, OpDup, OpDrop]) g.nodes)
 
--- Matches A5 FoldWorker.idr:205 directly (no FoldProjection wrapper).
+public export
+record FoldLowering (0 source : FnGraph) where
+  constructor LoweredFold
+  loop : FnGraph
+  0 preservesABI : graphSignature loop = graphSignature source
+  0 discharged : allList (\n => maybe True (\ct => ct.callee /= source.fnId) (directCall n)) loop.nodes = True
+
 export
-closeFold : (AccumOp, ConstVal, FnGraph) -> Maybe FnGraph
-closeFold (wanted, seed, g) = do
+closeFold : AccumOp -> ConstVal -> (g : FnGraph) -> Maybe (FoldLowering g)
+closeFold wanted seed g = do
   _ <- guard (constTy seed == g.retTy && allList (\r => elem r.kind [RgnFnBody, RgnSwitchArm]) g.regions)
   (op, result) <- runST (\s => lowerAccumInFnST {s} (ObservedBase seed) g)
-  _ <- guard (wanted == op && allList (\n => maybe True (\ct => ct.callee /= g.fnId) (directCall n)) result.nodes)
-  pure result
+  _ <- guard (wanted == op)
+  Yes abi <- pure (sameSignatureDec result g) | No _ => Nothing
+  IsTrue done <- pure (decideBool (allList (\n => maybe True (\ct => ct.callee /= g.fnId) (directCall n)) result.nodes))
+    | IsFalse _ => Nothing
+  pure (LoweredFold result abi done)
 
 -- 2b. Boolean associative/commutative foldr loops (`BoolOr` / `BoolAnd`)
 --

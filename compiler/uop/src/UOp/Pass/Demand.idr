@@ -52,16 +52,16 @@ discoverDemands : (0 src : Subject hw registry) -> (imports : RustRegistry) ->
 discoverDemands src imports {same=Refl} p0 linked =
   lower (observeCalls (programModule p0)) (callsGraph (programModule p0))
   where
-    install : (m, out : UIRModule) -> (0 before : LinkedProof PhPostDefunc imports m) ->
-              (0 step : CarrierStep m out) -> (opened : Either VerifyError (Program PhPostDefunc imports)) ->
-              (0 exact : openProgram PhPostDefunc imports out = opened) ->
+    install : (m : UIRModule) -> (d : Demands) -> (0 before : LinkedProof PhPostDefunc imports m) ->
+              (0 step : CarrierStep m (demandProgram d)) -> (opened : Either VerifyError (Program PhPostDefunc imports)) ->
+              (0 exact : openProgram PhPostDefunc imports (demandProgram d) = opened) ->
               Either VerifyError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc
                 m (\r => programModule (plannedProgram r)))
     install _ _ _ _ (Left e) _ = Left e
-    install m out before step (Right p) exact = do
+    install m d before step (Right p) exact = do
       ok <- linkProgram p
-      let 0 sameGraph = openedGraph PhPostDefunc imports out exact
-      Right (Pass.Revised (Measured p (observeCalls (programModule p)) (callsGraph (programModule p)))
+      let 0 sameGraph = openedGraph PhPostDefunc imports (demandProgram d) exact
+      Right (Pass.Revised (Measured p d (sym sameGraph))
             (carrierRevision before ok (replace {p=CarrierStep m} (sym sameGraph) step)))
 
     lower : (d : Demands) -> (0 exact : demandProgram d = programModule p0) ->
@@ -70,5 +70,5 @@ discoverDemands src imports {same=Refl} p0 linked =
     lower d exact = do
       Just (Element out step) <- exposeCarriers d
         | Nothing => Right (Pass.Revised (Measured p0 d exact) (unchanged linked))
-      install (programModule p0) out linked (replace {p = \m => CarrierStep m out} exact step)
-        (openProgram PhPostDefunc imports out) Refl
+      install (programModule p0) out linked (replace {p = \m => CarrierStep m (demandProgram out)} exact step)
+        (openProgram PhPostDefunc imports (demandProgram out)) Refl

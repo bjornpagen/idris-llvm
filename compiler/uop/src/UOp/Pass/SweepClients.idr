@@ -811,7 +811,7 @@ promotion : (fn, expected : FnGraph) -> List UOpId ->
 promotion fn expected order closed = do
   src <- fixture ProgramImage fn.fnName (promoModule fn)
   entered <- assertOk fn.fnName (checkLinked PhPostArrays noImports (promoModule fn))
-  Element out witness <- assertOk fn.fnName (promoteFnFromOrder promoAllowed fn order)
+  PromotedFunctionBy out witness _ <- assertOk fn.fnName (promoteFnFromOrder promoAllowed fn order)
   finished <- assertOk fn.fnName (checkLinked PhPostArrays noImports (promoModule out))
   let 0 step : Revision src Nothing Nothing PhPostArrays PhPostArrays (promoModule fn) (promoModule out)
       step = promoteStaticRevision entered finished Refl Refl Refl Refl closed (Cons2 witness Nil2)
@@ -1219,11 +1219,13 @@ ctPosObs lB lA packEq callerSteps =
     , RootParamSpecs f2 = RootParamSpecs f1
     , f2.retTy = f1.retTy ))
 ctPosRootAbi lB lA packEq callerSteps =
-  moduleStepRootAbi [Evidence SweepClients.ctCallerB (There Here, Refl)]
-    ctDistinctBefore ctDistinctAfter
-    (PermSwap SweepClients.ctCallerB SweepClients.ctWorkerB [])
-    (PermSwap SweepClients.ctCallerA SweepClients.ctWorkerA [])
-    (ctPosPlan lB lA packEq callerSteps) SweepClients.ctCallerId Here
+  let 0 SameRootAbi f1 f2 hit1 hit2 specs result =
+        moduleStepRootAbi [Evidence SweepClients.ctCallerB (There Here, Refl)]
+          ctDistinctBefore ctDistinctAfter
+          (PermSwap SweepClients.ctCallerB SweepClients.ctWorkerB [])
+          (PermSwap SweepClients.ctCallerA SweepClients.ctWorkerA [])
+          (ctPosPlan lB lA packEq callerSteps) SweepClients.ctCallerId Here
+  in (f1 ** f2 ** (hit1, hit2, specs, result))
 
 -- Positive folds-only ModulePlan (MECaller + MERetire + MERetire + MEGenerate with FoldWorkerOrigin)
 ctFoldProdId : FnId
