@@ -121,15 +121,14 @@ findLinear top bound rig tm acc
                          UseLeft => findLinArg rig ty (p :: as) acc
                          UseRight => findLinArg rig ty (a :: as) acc
                else findLinArg rig ty (p :: as) !(findLinArg rig ty [a] acc)
-      findLinArg rig (NBind _ x (Pi _ c _ _) sc) (Local fc _ idx prf :: as) acc
-          = do defs <- get Ctxt
-               let acc' = if idx < bound then (nameAt prf, rigMult c rig) :: acc else acc
-               sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x))
-               findLinArg rig sc' as acc'
       findLinArg rig (NBind fc x (Pi _ c _ _) sc) (a :: as) acc
-          = do defs <- get Ctxt
-               acc' <- findLinear False bound (c |*| rig) a acc
-               sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x))
+          = do acc' <- case a of
+                    Local _ _ idx prf => pure (if idx < bound then (nameAt prf, rigMult c rig) :: acc else acc)
+                    _ => findLinear False bound (c |*| rig) a acc
+               let _ :: _ = as | [] => pure acc'
+               defs <- get Ctxt
+               let loc = case a of Local at _ _ _ => at; _ => fc
+               sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref loc Bound x))
                findLinArg rig sc' as acc'
       findLinArg rig ty (a :: as) acc
           = findLinArg rig ty as !(findLinear False bound rig a acc)
