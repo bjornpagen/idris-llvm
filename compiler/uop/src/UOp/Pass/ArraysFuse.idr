@@ -5,11 +5,8 @@
 ||| classification, bounded iteration, and phase completion to `UOp.Pass.Sweep`.
 module UOp.Pass.ArraysFuse
 
-import Data.DPair
 import Data.List
-import Data.List.Elem
 import Data.List.Quantifiers
-import Data.Maybe
 import Data.Nat
 import Linear.ST
 import UOp.Arena
@@ -49,14 +46,6 @@ noBuildsIn (nd :: ns) z with (nd.op == OpArrayBuild) proof eq
   _ | True  = absurd z
   _ | False = (\opEq => absurd (trans (sym eq) (opEqBoolTrue opEq))) :: noBuildsIn ns z
 
-collectMuts : (ns : List UOpNode) -> (ms : List UOpId ** Subset () (\_ => All (\nd => isArrayMutation nd = True -> Elem nd.nodeId ms) ns))
-collectMuts [] = ([] ** Element () [])
-collectMuts (nd :: ns) =
-  let (ms ** Element () rest) = collectMuts ns
-  in case decideBool (isArrayMutation nd) of
-       IsTrue _  => (nd.nodeId :: ms ** Element () ((\_ => Here) :: liftMutAll rest))
-       IsFalse f => (ms ** Element () ((\t => absurd (trans (sym f) t)) :: rest))
-
 -- Bounded by exact initial live `OpArrayBuild` count: when budget hits `Z`,
 -- `bound` proves `countBuilds cur = Z` with zero runtime proof allocation.
 -- Every productive step strictly shrinks `countBuilds cur` (`PullStep`).
@@ -67,10 +56,9 @@ lower stats f = fuseAll (countBuilds f) f reflexive
     fuseAll : (budget : Nat) -> (cur : FnGraph) -> (0 bound : LTE (countBuilds cur) budget) ->
               ST s (Either PullLookupError (ArrayFnDone plain cur))
     fuseAll Z cur bound =
-      let (muts ** Element () mutOk) = collectMuts cur.nodes
-      in pure (Right (FnDoneSame muts (noBuildsIn cur.nodes (countBuildsZeroEq bound), mutOk)))
+      pure (Right (FnDoneSame (noBuildsIn cur.nodes (countBuildsZeroEq bound), mutationSites cur.nodes)))
     fuseAll (S k) cur bound = fusePullRoundST {plain} cur >>= \case
-      NoPullCandidates muts complete => pure (Right (FnDoneSame muts complete))
+      NoPullCandidates complete => pure (Right (FnDoneSame complete))
       FuseStepFailed err => pure (Left err)
       FusedPullStep next rule fusedCount lt => do
         modifySTRef stats (\st => MkArraysStats (st.arrayBuildsLowered + fusedCount) st.larrayMovesVerified)
@@ -83,7 +71,7 @@ runArraysPassWithStats : (0 src : Subject hw imports) -> (before : UIRModule) ->
   Either PullLookupError
     (Change {a=(UIRModule, ArraysStats)} src Nothing Nothing PhPostDefunc PhPostArrays before Builtin.fst)
 runArraysPassWithStats src before linked = runST (\s => do
-  IsFalse _ <- pure (decideBool (allList (isNothing . arrayWork) before.fns))
+  IsFalse _ <- pure (decideBool (arraysIdle before))
     | IsTrue idle => pure (Right (Revised (before, MkArraysStats 0 0) (noArrayWork before linked idle)))
   stats <- newSTRef {s} (MkArraysStats 0 0)
   Right done <- sweepArraysST src before linked (lower stats) | Left err => pure (Left err)

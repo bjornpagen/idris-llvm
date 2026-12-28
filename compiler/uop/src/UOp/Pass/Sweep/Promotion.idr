@@ -405,7 +405,7 @@ promoteFnsST : (allowed : NatMap ()) -> (fns : List FnGraph) ->
                ST s (Either (String, PromotionError) (PromotedFunctions allowed fns))
 promoteFnsST allowed fns discover = go fns [] [] Nil2 0
   where
-    go : (rem : List FnGraph) -> (accIn, accOut : List FnGraph) ->
+    go : (rem : List FnGraph) -> (0 accIn : List FnGraph) -> (accOut : List FnGraph) ->
          (0 accPrf : All2 (FnPromoProof allowed) accIn accOut) -> (cnt : Nat) ->
          ST s (Either (String, PromotionError) (PromotedFunctions allowed (reverseOnto rem accIn)))
     go [] accIn accOut accPrf cnt =

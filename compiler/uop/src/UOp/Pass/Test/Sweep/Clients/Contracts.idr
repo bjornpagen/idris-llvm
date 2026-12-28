@@ -78,7 +78,7 @@ parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : Subject hw import
     0 inventedStill : {0 mFake : UIRModule} -> Revision src Nothing Nothing PhPostArrays PhPostArrays mFake mFake
     inventedStill = unchanged
   failing "Mismatch between"
-    0 inventedNoPulls : {0 mFake : UIRModule} -> allList (Data.Maybe.isNothing . Sweep.arrayWork) mFake.fns = True ->
+    0 inventedNoPulls : {0 mFake : UIRModule} -> Sweep.arraysIdle mFake = True ->
                       Revision src Nothing Nothing PhPostDefunc PhPostArrays mFake mFake
     inventedNoPulls idle = noArrayWork mFake idle
   failing "Can't solve constraint"

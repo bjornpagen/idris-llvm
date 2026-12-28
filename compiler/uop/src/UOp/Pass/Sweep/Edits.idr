@@ -467,8 +467,7 @@ project _ _ = Nothing
 
 public export
 data PullRoundResult : (0 plain : List Nat) -> (0 f : FnGraph) -> Type where
-  NoPullCandidates : (muts : List UOpId) -> (0 complete : FnArrayComplete f muts) ->
-                     PullRoundResult plain f
+  NoPullCandidates : (0 complete : CompleteArrayFn f) -> PullRoundResult plain f
   FusedPullStep    : (after : FnGraph) -> {0 grp : Group f after} ->
                      (0 rule : Rule Nothing PhPostDefunc plain f after grp) ->
                      (fusedCount : Nat) ->
@@ -514,7 +513,7 @@ fusePullRoundST : {0 plain : List Nat} -> (fg0 : FnGraph) -> ST s (PullRoundResu
 fusePullRoundST fg0 = do
   case scanNodes fg0 (buildPullIndex fg0) fg0.nodes (allElemSelf fg0.nodes) of
     ScanErr err => pure (FuseStepFailed err)
-    ScanKeep muts kept mutOk => pure (NoPullCandidates muts (kept, mutOk))
+    ScanKeep kept => pure (NoPullCandidates (kept, mutationSites fg0.nodes))
     ScanFuse fusable cands ne => do
       Right tbl <- buildPullTable fg0 fusable | Left err => pure (FuseStepFailed err)
       pure (finishPullRound fg0 fusable cands ne tbl)

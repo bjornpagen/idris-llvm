@@ -40,8 +40,14 @@ isRepeatingRegion RgnArrayBody  = True
 isRepeatingRegion _             = False
 
 public export
+arrayMutationOp : Op -> Bool
+arrayMutationOp OpExchange = True
+arrayMutationOp OpArrayUpdate = True
+arrayMutationOp _ = False
+
+public export
 isArrayMutation : UOpNode -> Bool
-isArrayMutation nd = nd.op == OpExchange || nd.op == OpArrayUpdate
+isArrayMutation nd = arrayMutationOp nd.op
 
 public export
 data PullLookupError
@@ -251,10 +257,26 @@ FnArrayComplete fg liveMuts =
   , All (\nd => isArrayMutation nd = True -> Elem nd.nodeId liveMuts) fg.nodes )
 
 public export
-record ArrayPhaseComplete (0 mod : UIRModule) where
-  constructor MkArrayPhaseComplete
-  liveMutations : List (FnId, List UOpId)
-  0 accounted   : All (\fg => (muts : List UOpId ** (Elem (fg.fnId, muts) liveMutations, FnArrayComplete fg muts))) mod.fns
+0 mutationIds : List UOpNode -> List UOpId
+mutationIds xs = map (.nodeId) (filter isArrayMutation xs)
+
+-- Mutation evidence is determined by the exact surviving graph. It needs no
+-- second table keyed by function, or mutable-state scan in the worker.
+export
+0 mutationSites : (xs : List UOpNode) ->
+                  All (\nd => isArrayMutation nd = True -> Elem nd.nodeId (mutationIds xs)) xs
+mutationSites [] = []
+mutationSites (nd :: ns) with (isArrayMutation nd) proof eq
+  _ | True  = (\_ => Here) :: All.mapProperty (\p, m => There (p m)) (mutationSites ns)
+  _ | False = (\m => absurd (trans (sym eq) m)) :: mutationSites ns
+
+public export
+0 CompleteArrayFn : FnGraph -> Type
+CompleteArrayFn f = FnArrayComplete f (mutationIds f.nodes)
+
+public export
+0 ArrayPhaseComplete : UIRModule -> Type
+ArrayPhaseComplete m = All CompleteArrayFn m.fns
 
 -- The law quantifies over every axis of the selected dense access.
 
@@ -435,20 +457,12 @@ VerifiedPull fg idx c =
 public export
 data ScanOut : (0 fg : FnGraph) -> (0 idx : PurePullIndex) -> (0 xs : List UOpNode) -> Type where
   ScanErr  : PullLookupError -> ScanOut fg idx xs
-  ScanKeep : (muts : List UOpId) ->
-             (0 kept : All (\nd => nd.op = OpArrayBuild -> (why : ArrayResidualReason ** classifyPullFrom idx nd = MustKeepPull why)) xs) ->
-             (0 mutOk : All (\nd => isArrayMutation nd = True -> Elem nd.nodeId muts) xs) ->
+  ScanKeep : (0 kept : All (\nd => nd.op = OpArrayBuild -> (why : ArrayResidualReason ** classifyPullFrom idx nd = MustKeepPull why)) xs) ->
              ScanOut fg idx xs
   ScanFuse : (cands : List PullCandidate) ->
              (0 verified : All (VerifiedPull fg idx) cands) ->
              (0 nonEmpty : NonEmpty cands) ->
              ScanOut fg idx xs
-
-export
-0 liftMutAll : {0 extra : UOpId} -> {0 ms : List UOpId} ->
-               All (\x => isArrayMutation x = True -> Elem x.nodeId ms) zs ->
-               All (\x => isArrayMutation x = True -> Elem x.nodeId (extra :: ms)) zs
-liftMutAll = All.mapProperty (\p, eq => There (p eq))
 
 0 mkVerified : {0 fg0 : FnGraph} -> {0 idx : PurePullIndex} -> {0 nd : UOpNode} ->
              (c : PullCandidate) -> (0 same : c.producer = nd) ->
@@ -466,18 +480,16 @@ scanBuild fg0 idx nd el dec eq (ScanFuse cs verified ne) = case dec of
   PullMalformed err => ScanErr err
   MustKeepPull _ => ScanFuse cs verified ne
   CanFusePull c same => ScanFuse (c :: cs) (mkVerified {fg0} {idx} c same el eq :: verified) IsNonEmpty
-scanBuild fg0 idx nd el dec eq (ScanKeep ms ks mutPs) = case dec of
+scanBuild fg0 idx nd el dec eq (ScanKeep ks) = case dec of
   PullMalformed err => ScanErr err
-  MustKeepPull why => case decEq (isArrayMutation nd) True of
-    Yes _ => ScanKeep (nd.nodeId :: ms) ((\_ => (why ** eq)) :: ks) ((\_ => Here) :: liftMutAll mutPs)
-    No bad => ScanKeep ms ((\_ => (why ** eq)) :: ks) ((\meq => absurd (bad meq)) :: mutPs)
+  MustKeepPull why => ScanKeep ((\_ => (why ** eq)) :: ks)
   CanFusePull c same => ScanFuse [c] [mkVerified {fg0} {idx} c same el eq] IsNonEmpty
 
 export
 scanNodes : (0 fg0 : FnGraph) -> (idx : PurePullIndex) ->
             (xs : List UOpNode) -> (0 sub : All (\nd => Elem nd fg0.nodes) xs) ->
             ScanOut fg0 idx xs
-scanNodes _ _ [] [] = ScanKeep [] [] []
+scanNodes _ _ [] [] = ScanKeep []
 scanNodes fg0 idx (nd :: rest) (el :: subRest) =
   scanBuild fg0 idx nd el (classifyPullFrom idx nd) Refl (scanNodes fg0 idx rest subRest)
 

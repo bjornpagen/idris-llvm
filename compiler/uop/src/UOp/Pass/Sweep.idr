@@ -65,23 +65,23 @@ defuncIdle m = null m.closures && allList (allList (closedTys Defunc.Types.Funct
     ready : FnGraph -> Bool
     ready f = allList settled f.regions && packedSource f && allClosed Defunc.Types.Functions f && allList (allowedInPhase PhPostDefunc . (.op)) f.nodes
 
+-- A pull needs both ends in one function. A mutation alone still requires
+-- the arrays phase, regardless of how many producers are present.
 export
-arrayWork : FnGraph -> Maybe (Nat, List UOpId)
-arrayWork f = scan f.nodes 0 0 []
+arraysIdle : UIRModule -> Bool
+arraysIdle m = allList (\f => scan False False f.nodes) m.fns
   where
-    scan : List UOpNode -> Nat -> Nat -> List UOpId -> Maybe (Nat, List UOpId)
-    scan [] b r us = case (min b r, us) of (0, []) => Nothing; job => Just job
-    scan (n :: ns) b r us = case n.op of
-      OpArrayBuild => scan ns (S b) r us
-      OpArrayIndex => scan ns b (S r) us
-      OpExchange => scan ns b r (n.nodeId :: us)
-      OpArrayUpdate => scan ns b r (n.nodeId :: us)
-      _ => scan ns b r us
+    scan : Bool -> Bool -> List UOpNode -> Bool
+    scan _ _ [] = True
+    scan build access (n :: ns) = case n.op of
+      OpArrayBuild => not access && scan True access ns
+      OpArrayIndex => not build && scan build True ns
+      op => not (arrayMutationOp op) && scan build access ns
 
 public export
 0 PhaseStep : Maybe LayoutTable -> Phase -> Phase -> UIRModule -> UIRModule -> Type
 PhaseStep Nothing  PhPreDefunc  PhPostDefunc _ after = defuncIdle after = True
-PhaseStep Nothing  PhPostDefunc PhPostArrays _ after = allList (Data.Maybe.isNothing . Sweep.arrayWork) after.fns = True
+PhaseStep Nothing  PhPostDefunc PhPostArrays _ after = arraysIdle after = True
 PhaseStep (Just _) PhPostArrays PhPostMemory b after = (after.sums = b.sums, after.closures = [])
 PhaseStep (Just _) PhPostMemory PhPostTRMC   b after = (after.sums = b.sums, after.closures = [])
 PhaseStep (Just _) PhPostTRMC   PhPostFrames b after = (after.sums = b.sums, after.closures = [])
@@ -194,7 +194,7 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subj
   NoClosures : (0 src : Subject hw imports) -> (0 idle : defuncIdle src.input.mod = True) ->
                Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod src.input.mod
   NoPulls : {0 m : UIRModule} -> (0 linked : LinkedProof PhPostDefunc imports m) ->
-            (0 idle : allList (Data.Maybe.isNothing . Sweep.arrayWork) m.fns = True) -> Revision src Nothing Nothing PhPostDefunc PhPostArrays m m
+            (0 idle : arraysIdle m = True) -> Revision src Nothing Nothing PhPostDefunc PhPostArrays m m
   CompleteArrays : {0 src : Subject hw imports} -> {0 before, after : UIRModule} ->
                    (0 prev : Revision src Nothing Nothing PhPostDefunc PhPostDefunc before after) ->
                    (0 done : ArrayPhaseComplete after) ->
@@ -269,7 +269,7 @@ alreadyClosed src idle Refl = NoClosures src idle
 
 export
 0 noArrayWork : (m : UIRModule) -> (0 linked : LinkedProof PhPostDefunc imports m) ->
-                allList (Data.Maybe.isNothing . Sweep.arrayWork) m.fns = True -> Revision src Nothing Nothing PhPostDefunc PhPostArrays m m
+                arraysIdle m = True -> Revision src Nothing Nothing PhPostDefunc PhPostArrays m m
 noArrayWork m linked idle = NoPulls linked idle
 
 export
@@ -346,22 +346,18 @@ sweep {hw} {stable} {task} src place p input linked decide worker changed = walk
 
 public export
 data ArrayFnDone : (0 plain : List Nat) -> (0 f : FnGraph) -> Type where
-  FnDoneSame : (muts : List UOpId) -> (0 done : FnArrayComplete f muts) ->
-               ArrayFnDone plain f
+  FnDoneSame : (0 done : CompleteArrayFn f) -> ArrayFnDone plain f
   FnDoneEdit : (after : FnGraph) -> {0 grp : Group f after} ->
                (0 rule : Rule Nothing PhPostDefunc plain f after grp) ->
-               (muts : List UOpId) -> (0 done : FnArrayComplete after muts) ->
-               ArrayFnDone plain f
+               (0 done : CompleteArrayFn after) -> ArrayFnDone plain f
 
 export
 chainFnDone : {0 f, g : FnGraph} -> {0 g1 : Group f g} ->
               (gLive : FnGraph) -> {0 eqG : gLive = g} ->
               (0 first : Rule Nothing PhPostDefunc plain f g g1) ->
               ArrayFnDone plain g -> ArrayFnDone plain f
-chainFnDone gLive {eqG = Refl} first (FnDoneSame muts done) =
-  FnDoneEdit gLive first muts done
-chainFnDone _ first (FnDoneEdit h second muts done) =
-  FnDoneEdit h (chainRule first second) muts done
+chainFnDone gLive {eqG = Refl} first (FnDoneSame done) = FnDoneEdit gLive first done
+chainFnDone _ first (FnDoneEdit h second done) = FnDoneEdit h (chainRule first second) done
 
 export
 data CompletedArrays : (0 src : Subject hw imports) -> (0 input : UIRModule) -> Type where
@@ -379,46 +375,21 @@ sweepArraysST : (0 src : Subject hw imports) -> (input : UIRModule) ->
                 (0 linked : LinkedProof PhPostDefunc imports input) ->
                 (worker : (f : FnGraph) -> ST s (Either PullLookupError (ArrayFnDone (plainAt Nothing hw input) f))) ->
                 ST s (Either PullLookupError (CompletedArrays src input))
-sweepArraysST {hw} src input linked worker = walk input.fns [] [] Begin []
+sweepArraysST {hw} src input linked worker = walk input.fns [] Begin []
   where
-    walk : (fs, acc : List FnGraph) -> (mutsAcc : List (FnId, List UOpId)) ->
-           (0 trace : Sweep Nothing PhPostDefunc (plainAt Nothing hw input) (\_ => ()) (\_ => ()) input.fns fs acc) ->
-           (0 doneAcc : All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) mutsAcc, FnArrayComplete fg ms))) acc) ->
-           ST s (Either PullLookupError (CompletedArrays src input))
-    walk [] acc mutsAcc trace doneAcc =
-      finish (reverse acc) Refl
-      where
-        0 revAll : All p xs -> All p ys -> All p (reverseOnto ys xs)
-        revAll [] ys = ys
-        revAll (px :: pxs) ys = revAll pxs (px :: ys)
+    0 revAll : All p xs -> All p ys -> All p (reverseOnto ys xs)
+    revAll [] ys = ys
+    revAll (px :: pxs) ys = revAll pxs (px :: ys)
 
-        finish : (outFns : List FnGraph) -> (0 eqFns : outFns = reverse acc) ->
-                 ST s (Either PullLookupError (CompletedArrays src input))
-        finish outFns eqFns =
-          let 0 prev : Revision src Nothing Nothing PhPostDefunc PhPostDefunc input
-                         (MkUIRModule input.roots input.nextFn input.sums input.closures outFns)
-              prev = replace {p = \fs => Revision src Nothing Nothing PhPostDefunc PhPostDefunc input
-                                           (MkUIRModule input.roots input.nextFn input.sums input.closures fs)}
-                             (sym eqFns) (Bodies linked trace)
-              0 doneOut : All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) mutsAcc, FnArrayComplete fg ms))) outFns
-              doneOut = replace {p = All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) mutsAcc, FnArrayComplete fg ms)))}
-                                (sym eqFns) (revAll doneAcc [])
-              0 complete : ArrayPhaseComplete (MkUIRModule input.roots input.nextFn input.sums input.closures outFns)
-              complete = MkArrayPhaseComplete mutsAcc doneOut
-          in pure (Right (ClosedArrays (MkUIRModule input.roots input.nextFn input.sums input.closures outFns)
-                                       (CompleteArrays prev complete)))
-    walk (f :: fs) acc mutsAcc trace doneAcc = do
+    walk : (fs, acc : List FnGraph) ->
+           (0 trace : Sweep Nothing PhPostDefunc (plainAt Nothing hw input) (\_ => ()) (\_ => ()) input.fns fs acc) ->
+           (0 doneAcc : All CompleteArrayFn acc) ->
+           ST s (Either PullLookupError (CompletedArrays src input))
+    walk [] acc trace doneAcc =
+      pure (Right (ClosedArrays (MkUIRModule input.roots input.nextFn input.sums input.closures (reverse acc))
+                                (CompleteArrays (Bodies linked trace) (revAll doneAcc []))))
+    walk (f :: fs) acc trace doneAcc = do
       Right res <- worker f | Left err => pure (Left err)
       case res of
-        FnDoneSame muts ok =>
-          walk fs (f :: acc) ((f.fnId, muts) :: mutsAcc) (Kept trace (Run ()))
-               ((muts ** (Here, ok)) :: mapAllThere doneAcc)
-        FnDoneEdit g rule muts ok =>
-          walk fs (g :: acc) ((g.fnId, muts) :: mutsAcc) (Changed trace () rule)
-               ((muts ** (Here, ok)) :: mapAllThere doneAcc)
-      where
-        0 mapAllThere : {0 hd : (FnId, List UOpId)} ->
-                        All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) mutsAcc, FnArrayComplete fg ms))) xs ->
-                        All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) (hd :: mutsAcc), FnArrayComplete fg ms))) xs
-        mapAllThere [] = []
-        mapAllThere ((ms ** (el, ok)) :: rest) = (ms ** (There el, ok)) :: mapAllThere rest
+        FnDoneSame ok => walk fs (f :: acc) (Kept trace (Run ())) (ok :: doneAcc)
+        FnDoneEdit g rule ok => walk fs (g :: acc) (Changed trace () rule) (ok :: doneAcc)
