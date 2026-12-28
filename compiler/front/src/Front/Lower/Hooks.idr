@@ -137,11 +137,8 @@ lowerExternalHook cb fc HookExit _ (codeTm :: rest) lenv expTy b0 = do
 lowerExternalHook cb fc HookOsClockValid _ (clkTm :: rest) lenv expTy b0 =
   lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy (\us => emitHookOp (fcToLoc fc) OpOsClockValid (toList us)) b0
 lowerExternalHook cb fc (HookOsClockPart cp) _ (clkTm :: rest) lenv expTy b0 =
-  let resTyAct = case expTy of
-                   TClosure cid => bindL (requireClosHandle fc cid) $ \h => ok h.retTy
-                   other        => ok other
-  in bindL resTyAct $ \resTy =>
-     lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy (\us => emitHookOp (fcToLoc fc) (OpOsClockPart (clockPartAluOp cp) resTy) (toList us)) b0
+  lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy
+    (\us => emitHookOp (fcToLoc fc) (OpOsClockPart (clockPartAluOp cp)) (toList us)) b0
 lowerExternalHook cb fc HookNewArray _ (tyTm :: lenTm :: defTm :: rest) lenv expTy b0 =
   withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(lenTm, ti64), (defTm, elTy)]) OpNewArray b0
 lowerExternalHook cb fc HookArrayGet _ (tyTm :: arrTm :: idxTm :: rest) lenv expTy b0 =

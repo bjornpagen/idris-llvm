@@ -3169,7 +3169,7 @@ data HookOp
   | OpGetChar
   | OpExit
   | OpOsClockValid
-  | OpOsClockPart AluOp Ty
+  | OpOsClockPart AluOp
   | OpNewArray Ty
   | OpArrayRead
   | OpArrayMut (UOpId -> ArrayAccess)
@@ -3223,10 +3223,10 @@ emitHookOp loc op args b = case (op, args) of
     let (z, ba) = emitConst (CBits W64 Signed 0) b
     (ge, bb) <- emitPrimAlu loc AluSLe TBool [z, clk] ba
     boolToInt64 loc ge bb
-  (OpOsClockPart alu resTy, [clk]) => do
+  (OpOsClockPart alu, [clk]) => do
     let (bil, ba) = emitConst (CBits W64 Signed 1000000000) b
     (v, bb) <- emitPrimAlu loc alu ti64 [clk, bil] ba
-    if resTy == ti64 then Right (v, bb) else emitCast loc CastNumWiden resTy v bb
+    emitIntConvert loc W64 Unsigned v bb
   (OpNewArray elTy, [len, def]) => emitArrayRepeat loc elTy len def b
   (OpArrayRead, [arr, idx]) => emitArrayAccess loc arr idx ReadSlot b
   (OpArrayMut mk, [arr, idx, val]) => emitArrayAccess loc arr idx (mk val) b
@@ -3818,21 +3818,28 @@ binderSubstAt bMap k (_ :: rest) =
       tm = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap)
   in tm :: binderSubstAt bMap k rest
 
-||| Pure domain classifiers for `FieldEvidence` (zero catch-all wildcards).
+||| Both the layout producer and its field evidence check arity even for phantom handle arguments.
+public export
+fixedDomainTy : SpecialTyCon -> Nat -> List ClosedTerm -> Maybe Ty
+fixedDomainTy STUnit    0 []  = Just TUnit
+fixedDomainTy STBool    0 []  = Just TBool
+fixedDomainTy STNat     0 []  = Just TBig
+fixedDomainTy STBuffer  0 []  = Just TBuffer
+fixedDomainTy STOSClock 0 []  = Just (TInt W64 Signed)
+fixedDomainTy STHandle  0 []  = Just (TInt W64 Signed)
+fixedDomainTy STHandle  1 [_] = Just (TInt W64 Signed)
+fixedDomainTy _ _ _           = Nothing
+
 public export
 domainPrimTy : ClosedTerm -> Maybe Ty
-domainPrimTy (As _ _ _ p) = domainPrimTy p
-domainPrimTy (PrimVal _ (PrT pt)) = Just (primTypeToTy pt)
-domainPrimTy (Ref _ (TyCon _) tn) = case classifyTyConName tn of
-  Just STUnit    => Just TUnit
-  Just STBool    => Just TBool
-  Just STNat     => Just TBig
-  Just STBuffer  => Just TBuffer
-  Just STOSClock => Just (TInt W64 Signed)
-  Just STHandle  => Just (TInt W64 Signed)
-  Nothing        => primTypeToTy <$> isConstantType tn
-  _              => Nothing
-domainPrimTy _ = Nothing
+domainPrimTy tm = case unwindApp (stripWrap tm) of
+  (PrimVal _ (PrT pt), []) => Just (primTypeToTy pt)
+  (Ref _ (TyCon arity) tn, args) => case classifyTyConName tn of
+    Just con => fixedDomainTy con arity args
+    Nothing => case (arity, args) of
+      (0, []) => primTypeToTy <$> isConstantType tn
+      _ => Nothing
+  _ => Nothing
 
 public export
 isFinLikeTy : Ty -> Bool

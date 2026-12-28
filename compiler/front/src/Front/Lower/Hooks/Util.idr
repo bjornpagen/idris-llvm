@@ -342,10 +342,3 @@ supplied (t :: ts) (a :: args) =
     PartialArgs short => PartialArgs (LTESucc short)
     Saturated xs more declared original =>
       Saturated ((a,t) :: xs) more (cong (t ::) declared) (cong (a ::) original)
-
-public export
-coerceI64ToExp : FC -> Ty -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-coerceI64ToExp fc TBig x b       = emitCast (fcToLoc fc) CastNumWiden TBig x b
-coerceI64ToExp fc (TInt w s) x b = emitIntConvert (fcToLoc fc) w s x b
-coerceI64ToExp fc expTy _ _      = Left (refuse RefType fc ("cannot convert i64 to " ++ show expTy)
-                                           "use an integer or Nat target type")

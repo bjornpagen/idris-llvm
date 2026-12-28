@@ -1200,16 +1200,13 @@ mutual
         Just fn => ok (Whole fn)
         Nothing => map (Whole . TSum) <$> ensurePolySum fc ty
       _ => case app of
-        (Ref _ (TyCon _) fullN, args) => do
+        (Ref _ (TyCon arity) fullN, args) => do
           let missing : Lazy FrontErr
               missing = refuse RefPolymorphism fc ("missing or invalid argument of " ++ show fullN)
                           "supply the declared type arguments before requesting a layout"
               headArg : (Ty -> Ty) -> Core (Either FrontErr Ty)
               headArg f = case args of [a] => map f <$> lowerTypeTerm fc a; _ => failE (force missing)
           case classifyTyConName fullN of
-            Just STUnit      => ok (Whole TUnit)
-            Just STBool      => ok (Whole TBool)
-            Just STNat       => ok (Whole TBig)
             Just STFin       => case args of
               [nTm] => do
                 mb <- closedNatBound nTm
@@ -1219,15 +1216,15 @@ mutual
             Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle (RuntimeBinder TUnit Owned) rTy) $ \h => ok (Whole (TClosure h.closId))
             Just STArrayData => map Whole <$> headArg TIOArray
             Just STMut       => map Whole <$> headArg TIORef
-            Just STBuffer    => ok (Whole TBuffer)
-            Just STOSClock   => ok (Whole (TInt W64 Signed))
-            Just STHandle    => ok (Whole (TInt W64 Signed))
             Just STRefuseFinalizer =>
               failE (refuse RefFinalizer fc ("GC finalizer pointer type " ++ show fullN ++ " is forbidden")
                 "the runtime uses counted memory without GC finalizers")
             Just STRefuseThread =>
               failE (refuse RefThreads fc ("concurrency primitive type " ++ show fullN ++ " is not supported")
                 "remove System.Concurrency thread primitives")
+            Just con => case fixedDomainTy con arity args of
+              Just t => ok (Whole t)
+              Nothing => failE (force missing)
             Nothing => do
               Right target <- carrierArg fullN args | Left rej => failE (refuseSequenceRep fc rej)
               Just (listTy, a) <- pure target | Nothing => map (Whole . TSum) <$> ensureSum fc fullN args
