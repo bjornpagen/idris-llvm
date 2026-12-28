@@ -1163,15 +1163,6 @@ walkBodyCl w ledger (S r) visits (h :: hs) later tentative = do
                 | Left bad => pure (ClosureRejected (rejectOnly ledger h visits') bad)
               walkBodyCl w ledger r visits' (bodyDeps ++ hs) (sigDeps ++ later) (putTentative h GradeBody tentative)
 
-countWorldSlots : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> Core Nat
-countWorldSlots w = go 0 (worldClosure w)
-  where
-    go : Nat -> List (ModuleIdent, Digest) -> Core Nat
-    go acc [] = pure acc
-    go acc ((m, _) :: rest) = do
-      ds <- moduleDeclarations w m
-      go (acc + length ds) rest
-
 ||| Extract checked `DeclHandle w` roots from a proof term via `resolveBinding w`.
 ||| Returns `Nothing` if any referenced name is unresolved, an untrusted primitive,
 ||| or contains `Meta`/`Erased` in body position.
@@ -1189,11 +1180,10 @@ export
 startProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
                     ProofClosureLedger w -> (roots : List (DeclHandle w)) ->
                     Core (ClosureStep w roots)
-startProofClosure w ledger roots = do
-  nSlots <- countWorldSlots w
-  let bound : Nat = 2 * nSlots + 1
+startProofClosure w ledger roots =
+  let bound : Nat = 2 * worldSlotCount w + 1
       MkClosureLedger _ visits0 = ledger
-  walkBodyCl w ledger bound visits0 roots [] SortedMap.empty
+  in walkBodyCl w ledger bound visits0 roots [] SortedMap.empty
 
 ||| Resume a suspended proof-closure audit after the covering caller settled
 ||| ONLY the named `Unchecked` node. Ties the runtime `defs.gamma` lookup back

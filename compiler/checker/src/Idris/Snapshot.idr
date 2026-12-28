@@ -120,14 +120,21 @@ SlotEntry = (ModuleIdent, Digest, Found, GlobalDef)
 slotEntryDef : SlotEntry -> GlobalDef
 slotEntryDef (_, _, _, gd) = gd
 
+-- Slots are dense. Replacing a declaration reuses its slot, so the next
+-- fresh ordinal is also the exact size of the frozen declaration world.
+record SlotTable where
+  constructor Slots
+  entries : IntMap SlotEntry
+  names : NameMap Int
+  next : Nat
+
 export
 data CheckedWorld : Type where
   FromRoot : (worldRootMod : ModuleIdent) ->
              (rootKey : Digest) ->
              (images : Images) ->
              (closure : List (ModuleIdent, Digest, Found)) ->
-             (slotMap : IntMap SlotEntry) ->
-             (byName : NameMap Int) ->
+             (slots : SlotTable) ->
              (prims : NameMap (arity : Nat ** PrimFn arity)) ->
              (localSources : List (ModuleIdent, List PragmaUse, SourceSpelling)) ->
              (externalHoles : List (Ident, FC)) ->
@@ -165,48 +172,48 @@ sameHandle = decEq
 
 export total
 worldRoot : CheckedWorld -> ModuleIdent
-worldRoot (FromRoot name _ _ _ _ _ _ _ _ _) = name
+worldRoot (FromRoot name _ _ _ _ _ _ _ _) = name
 
 export total
 worldProducers : CheckedWorld -> List (ModuleIdent, Digest, Found)
-worldProducers (FromRoot _ _ _ closure _ _ _ _ _ _) = closure
+worldProducers (FromRoot _ _ _ closure _ _ _ _ _) = closure
 
 export total
 worldClosure : CheckedWorld -> List (ModuleIdent, Digest)
-worldClosure (FromRoot _ _ _ closure _ _ _ _ _ _) = map (\(m, k, _) => (m, k)) closure
+worldClosure w = map (\(m, k, _) => (m, k)) (worldProducers w)
 
 export total
 worldInputs : CheckedWorld -> List (String, Digest)
-worldInputs (FromRoot _ _ _ closure _ _ _ _ _ _) = map (\(m, k, _) => (show m, k)) closure
+worldInputs w = map (\(m, k, _) => (show m, k)) (worldProducers w)
 
 export total
 worldLocalModules : CheckedWorld -> List ModuleIdent
-worldLocalModules (FromRoot _ _ _ closure _ _ _ _ _ _) =
-  mapMaybe (\(m, _, f) => case f of InBuild => Just m; _ => Nothing) closure
+worldLocalModules w =
+  mapMaybe (\(m, _, f) => case f of InBuild => Just m; _ => Nothing) (worldProducers w)
 
 export total
 worldLocalSources : CheckedWorld -> List (ModuleIdent, List PragmaUse, SourceSpelling)
-worldLocalSources (FromRoot _ _ _ _ _ _ _ locals _ _) = locals
+worldLocalSources (FromRoot _ _ _ _ _ _ locals _ _) = locals
 
 export total
 worldExternalHoles : CheckedWorld -> List (Ident, FC)
-worldExternalHoles (FromRoot _ _ _ _ _ _ _ _ holes _) = holes
+worldExternalHoles (FromRoot _ _ _ _ _ _ _ holes _) = holes
 
 export
 data Declaration : (0 world : CheckedWorld) -> (0 def : GlobalDef) -> Type where
   OwnedBy : {0 wRoot : ModuleIdent} -> {0 wKey : Digest} -> {0 wImages : Images} ->
-            {0 wClosure : List (ModuleIdent, Digest, Found)} -> {0 wSlots : IntMap SlotEntry} ->
-            {0 wByName : NameMap Int} -> {0 wPrims : NameMap (arity : Nat ** PrimFn arity)} ->
+            {0 wClosure : List (ModuleIdent, Digest, Found)} -> {0 wSlots : SlotTable} ->
+            {0 wPrims : NameMap (arity : Nat ** PrimFn arity)} ->
             {0 wLocals : List (ModuleIdent, List PragmaUse, SourceSpelling)} ->
             {0 wHoles : List (Ident, FC)} ->
             {0 wIncl : (rootFound : Found ** file : CheckedTTC TTCHead ModuleFile **
                         SortedMap.lookup (wRoot, wKey) wImages = Just (rootFound, file))} ->
             (slot : Int) ->
             (entry : SlotEntry) ->
-            (0 atSlot : IntMap.lookup slot wSlots = Just entry) ->
+            (0 atSlot : IntMap.lookup slot wSlots.entries = Just entry) ->
             (0 pair : (Found, CheckedTTC TTCHead ModuleFile)) ->
             (0 member : SortedMap.lookup (fst entry, fst (snd entry)) wImages = Just pair) ->
-            Declaration (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl)
+            Declaration (FromRoot wRoot wKey wImages wClosure wSlots wPrims wLocals wHoles wIncl)
                         (slotEntryDef entry)
 
 export total
@@ -443,19 +450,20 @@ matchOccurrence o1 o2 = case sameOccHandle (occHandle o1) (occHandle o2) of
   Yes prf => Yes (materializeSameOcc (occHandleDetermines o1 o2 prf))
   No contra => No (\(IsSameOcc eq) => contra (rewrite eq in Refl))
 
-worldSlots : CheckedWorld -> IntMap SlotEntry
-worldSlots (FromRoot _ _ _ _ slots _ _ _ _ _) = slots
+worldSlots : CheckedWorld -> SlotTable
+worldSlots (FromRoot _ _ _ _ slots _ _ _ _) = slots
 
-worldByName : CheckedWorld -> NameMap Int
-worldByName (FromRoot _ _ _ _ _ byName _ _ _ _) = byName
+export total
+worldSlotCount : CheckedWorld -> Nat
+worldSlotCount w = (worldSlots w).next
 
 worldPrims : CheckedWorld -> NameMap (arity : Nat ** PrimFn arity)
-worldPrims (FromRoot _ _ _ _ _ _ prims _ _ _) = prims
+worldPrims (FromRoot _ _ _ _ _ prims _ _ _) = prims
 
 lookupSlot : (w : CheckedWorld) -> (slot : Int) ->
              Maybe (d : GlobalDef ** decl : Declaration w d ** declarationHandle decl = MkDeclHandle slot)
-lookupSlot (FromRoot wRoot wKey wImages wClosure wSlots wByName wPrims wLocals wHoles wIncl) slot
-    with (IntMap.lookup slot wSlots) proof atSlot
+lookupSlot (FromRoot wRoot wKey wImages wClosure wSlots wPrims wLocals wHoles wIncl) slot
+    with (IntMap.lookup slot wSlots.entries) proof atSlot
   _ | Nothing = Nothing
   _ | Just entry with (SortedMap.lookup (fst entry, fst (snd entry)) wImages) proof member
     _ | Nothing = Nothing
@@ -478,7 +486,7 @@ resolveBinding _ (Resolved _) = pure Nothing
 resolveBinding w name =
   case NameMap.lookup name (worldPrims w) of
     Just p => pure (Just (Left p))
-    Nothing => case NameMap.lookup name (worldByName w) of
+    Nothing => case NameMap.lookup name (worldSlots w).names of
       Nothing => pure Nothing
       Just slot => pure (map (\(d ** decl ** _) => Right (d ** decl)) (lookupSlot w slot))
 
@@ -491,7 +499,7 @@ resolveDeclaration w name = do
 collectMatching : (w : CheckedWorld) ->
                   (ModuleIdent -> Found -> Bool) ->
                   List (d : GlobalDef ** Declaration w d)
-collectMatching w keep = go (IntMap.toList (worldSlots w)) []
+collectMatching w keep = go (IntMap.toList (worldSlots w).entries) []
   where
     go : List (Int, SlotEntry) ->
          List (d : GlobalDef ** Declaration w d) ->
@@ -723,22 +731,19 @@ loadRoot (Just root) opts ids settled = do
   let images = SortedMap.fromList (map (\(m, k, cf, img) => ((m, k), (cf.foundIn, img))) rawClosure)
       closure = map (\(m, k, cf, _) => (m, k, cf.foundIn)) rawClosure
   -- Collect immutable slots and local sources (InBuild only) in one pass per producer.
-  (slots, byName, _, localSourcesRev) <-
-    foldC (loadProducer files ids defs.gamma) (IntMap.empty, NameMap.empty, 0, []) rawClosure
+  (slots, localSourcesRev) <-
+    foldC (loadProducer files ids defs.gamma) (Slots IntMap.empty NameMap.empty 0, []) rawClosure
   let localSources = reverse localSourcesRev
   -- Collect primitives separately (never inside slots/Declaration).
   prims <- collectPrims defs.gamma
-  issue rootKey images closure slots byName prims localSources defs.externalHoleSites
+  issue rootKey images closure slots prims localSources defs.externalHoleSites
   where
     foldC : (a -> b -> Core a) -> a -> List b -> Core a
     foldC _ acc [] = pure acc
     foldC f acc (x :: xs) = do acc' <- f acc x; foldC f acc' xs
 
-    insertDef : Context -> ModuleIdent -> Digest -> Found ->
-                (IntMap SlotEntry, NameMap Int, Int) ->
-                (Name, ContextEntry) ->
-                Core (IntMap SlotEntry, NameMap Int, Int)
-    insertDef gam m k f (slots, byName, nextSlot) (nm, entry) = do
+    insertDef : Context -> ModuleIdent -> Digest -> Found -> SlotTable -> (Name, ContextEntry) -> Core SlotTable
+    insertDef gam m k f table@(Slots slots byName nextSlot) (nm, entry) = do
       decoded <- readBinding gam KeepsCoded entry
       let gd0 = either id snd decoded
           gd = maybe gd0 (\tot => { totality->isTerminating := tot } gd0) (NameMap.lookup nm gam.reachedVerdicts)
@@ -747,29 +752,27 @@ loadRoot (Just root) opts ids settled = do
           case IntMap.lookup existingSlot slots of
             Just (existingM, existingK, _, existingGd) =>
               if not (isDefined existingGd.definition) && isDefined gd.definition
-                then pure (IntMap.insert existingSlot (m, k, f, gd) slots, byName, nextSlot)
+                then pure ({ entries := IntMap.insert existingSlot (m, k, f, gd) slots } table)
                 else if isDefined existingGd.definition && isDefined gd.definition && (existingM /= m || existingK /= k)
                   then throw (GenericMsg EmptyFC ("duplicate definition " ++ show nm ++ " across " ++ show existingM ++ " and " ++ show m))
-                  else pure (slots, byName, nextSlot)
-            Nothing => pure (slots, byName, nextSlot)
-        Nothing =>
-          pure (IntMap.insert nextSlot (m, k, f, gd) slots,
-                NameMap.insert nm nextSlot byName,
-                nextSlot + 1)
+                  else pure table
+            Nothing => pure table
+        Nothing => let i : Int = cast nextSlot in
+          pure (Slots (IntMap.insert i (m, k, f, gd) slots) (NameMap.insert nm i byName) (S nextSlot))
 
     loadProducer : Ref Files ModuleFiles -> Ref Interned Idents -> Context ->
-                   (IntMap SlotEntry, NameMap Int, Int, List (ModuleIdent, List PragmaUse, SourceSpelling)) ->
+                   (SlotTable, List (ModuleIdent, List PragmaUse, SourceSpelling)) ->
                    (ModuleIdent, Digest, CheckedFile, CheckedTTC TTCHead ModuleFile) ->
-                   Core (IntMap SlotEntry, NameMap Int, Int, List (ModuleIdent, List PragmaUse, SourceSpelling))
-    loadProducer files ids gam (slots, byName, nextSlot, locals) (m, k, found, _) = do
+                   Core (SlotTable, List (ModuleIdent, List PragmaUse, SourceSpelling))
+    loadProducer files ids gam (table, locals) (m, k, found, _) = do
       mf <- moduleFile files ids found
       let f = found.foundIn
           locals' = case f of
                       InBuild => (m, mf.uses, mf.spelling) :: locals
                       _ => locals
           orderedDefs = sortBy (\a, b => contentOrder (fst a) (fst b)) mf.definitions
-      (slots', byName', nextSlot') <- foldC (insertDef gam m k f) (slots, byName, nextSlot) orderedDefs
-      pure (slots', byName', nextSlot', locals')
+      nextTable <- foldC (insertDef gam m k f) table orderedDefs
+      pure (nextTable, locals')
 
     collectPrims : Context -> Core (NameMap (arity : Nat ** PrimFn arity))
     collectPrims gam = foldC go NameMap.empty (NameMap.toList gam.resolvedAs)
@@ -782,13 +785,13 @@ loadRoot (Just root) opts ids settled = do
             _ => pure acc
 
     issue : Digest -> Images -> List (ModuleIdent, Digest, Found) ->
-            IntMap SlotEntry -> NameMap Int -> NameMap (arity : Nat ** PrimFn arity) ->
+            SlotTable -> NameMap (arity : Nat ** PrimFn arity) ->
             List (ModuleIdent, List PragmaUse, SourceSpelling) -> List (Ident, FC) ->
             Core CheckedWorld
-    issue key images closure slots byName prims locals holes with (SortedMap.lookup (root, key) images) proof included
+    issue key images closure slots prims locals holes with (SortedMap.lookup (root, key) images) proof included
       _ | Nothing = throw (ModuleNotFound EmptyFC root)
       _ | Just (rootFound, file) =
-            pure (FromRoot root key images closure slots byName prims locals holes (rootFound ** file ** included))
+            pure (FromRoot root key images closure slots prims locals holes (rootFound ** file ** included))
 
 export
 checkSnapshot : {auto c : Ref Ctxt Defs} ->
