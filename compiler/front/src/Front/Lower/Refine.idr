@@ -182,6 +182,33 @@ refineFromEqWitnesses fc lenv = case collectEqWitnesses fc lenv of
     normSide : ClosedTerm -> Core ClosedTerm
     normSide t = if hasFunc t then normaliseIn Env.empty t else toFullNames t
 
+-- A repeated index binds the fresh field to every occurrence in the outer
+-- scope. Keep the field in the same equality component until a later match
+-- supplies one agreed live value. Choosing an arbitrary alias here could
+-- hide conflicting observations.
+export
+linkCtorIndices : {auto c : Ref Ctxt Defs} -> FC -> Nat -> List (Nat, Either Nat ClosedTerm) ->
+                  Maybe ClosedTerm -> LocalEnv vs -> Core (LocalEnv vs)
+linkCtorIndices fc width links cTy env =
+  let (linked, eqs) = foldl attach (env, maybe [] ctorEqWitnesses cTy) (SortedMap.toList (rows links))
+  in if isNil eqs then pure linked else refineFromEqWitnesses fc (addEqWitnesses eqs linked)
+  where
+    sameLink : Either Nat ClosedTerm -> Either Nat ClosedTerm -> Bool
+    sameLink (Left i) (Left j) = i == j
+    sameLink (Right t) (Right u) = sameIndex Reopening t u
+    sameLink _ _ = False
+
+    ref : Nat -> ClosedTerm
+    ref i = Ref fc Bound (MN (known Kx) (cast i))
+
+    attach : (LocalEnv vs, List (ClosedTerm, ClosedTerm)) -> (Nat, List (Either Nat ClosedTerm)) ->
+             (LocalEnv vs, List (ClosedTerm, ClosedTerm))
+    attach acc@(scope, eqs) (pos, dests) = case agreed sameLink dests of
+      Just link => (linkField pos (minus width (S pos)) link scope, eqs)
+      Nothing => case valueAt pos scope of
+        Just VErased => (scope, mapMaybe (\case Left i => Just (ref pos, ref (width + i)); _ => Nothing) dests ++ eqs)
+        _ => acc
+
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
 public export
@@ -262,8 +289,4 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   bindL (resolveExtract pairs bOut) $ \(fromExt, bOut2) =>
     let resolved = if isNil fromExt then known else resolveBindings lenv eqPairs (fromExt ++ fromFields)
         refEnv0 = addEqWitnesses deferredEqs (refineLocalEnv resolved lenv)
-        sameLink : Either Nat ClosedTerm -> Either Nat ClosedTerm -> Bool
-        sameLink (Left i) (Left j) = i == j
-        sameLink (Right t) (Right u) = sameIndex Reopening t u
-        sameLink _ _ = False
-    in ok (Just (refEnv0, fVals', uniqueRows sameLink (indexLinks byIndex), Just cTy, bOut2))
+    in ok (Just (refEnv0, fVals', indexLinks byIndex, Just cTy, bOut2))

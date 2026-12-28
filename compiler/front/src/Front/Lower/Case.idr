@@ -495,11 +495,7 @@ mutual
                   else do
                     refEnv2 <- refineFromEqWitnesses fc refEnv1
                     bindL (bindCaseVars fc srcName cargs fVals' refEnv2) $ \innerEnv => do
-                      let width = length fVals'
-                          linked = foldl (\env, (pos, link) => linkField pos (minus width (S pos)) link env) innerEnv links
-                          eqWits = maybe [] ctorEqWitnesses mCTy
-                          withWits = addEqWitnesses eqWits linked
-                      finalEnv <- if isNil eqWits then pure withWits else refineFromEqWitnesses fc withWits
+                      finalEnv <- linkCtorIndices fc (length fVals') links mCTy innerEnv
                       lowerTreeWith cb onLeaf fc leaf finalEnv sc tgt bb'
 
       -- A singleton sum fixes the tag. The pattern still has to name that constructor.
