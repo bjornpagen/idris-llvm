@@ -68,7 +68,19 @@ physicalOrdinal : PhysicalHome root w home -> Fin w
 physicalOrdinal (AtHome i) = i
 
 public export
-data PhysicalRefusal = MissingCompilerLink | WidthRefused | DuplicateRoot | BusyDomain | AttachFailed
+data PhysicalRefusal = MissingCompilerLink | WidthRefused | DuplicateRoot | BusyDomain | AttachFailed | Cancelled
+
+||| Only scalar input and reply lanes can cross a physical worker boundary.
+public export
+data Transfer : (0 input, reply : Type) -> Type where
+  OnWord : Transfer Bits64 Bits64
+  OnPacked : Transfer Bits32 Double
+
+||| Dispatch consumes the closed, drained gate of the same physical root.
+export
+data Addressed : (0 root : Type) -> (0 w : Nat) -> (0 reply : Type) -> Type where
+  Dispatch : (1 gate : Gate root Closed next []) -> Fin w ->
+             Transfer a b -> (a -> b) -> a -> Addressed root w b
 
 ||| Rank-scoped physical root requiring exact nonzero width (`S extra`).
 ||| Stops at a refusal with zero kernel work when the typed compiler link is absent.
@@ -76,12 +88,13 @@ export
 withPhysicalDomain :
   (extra : Nat) ->
   (use : (0 root : Type) -> PhysicalDomain root (S extra) ->
-         (1 gate : Gate root Open Z []) -> Settled root a) ->
+         (1 gate : Gate root Open Z []) -> Addressed root (S extra) a) ->
   IO (Either PhysicalRefusal a)
 withPhysicalDomain _ _ = pure (Left MissingCompilerLink)
 
 ||| Same-domain physical home dispatch; cross-domain homes are rejected by `root`.
 export
 atPhysicalHome : PhysicalDomain root w -> PhysicalHome root w home ->
-                 (a -> b) -> a -> Either PhysicalRefusal b
-atPhysicalHome _ _ _ _ = Left MissingCompilerLink
+                 (1 gate : Gate root Closed next []) ->
+                 Transfer a b -> (a -> b) -> a -> Addressed root w b
+atPhysicalHome _ (AtHome i) gate channel kernel input = Dispatch gate i channel kernel input
