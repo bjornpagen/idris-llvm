@@ -414,17 +414,11 @@ data CycleRejectReason
 ||| caller supplies a constant `u32` budget.
 export
 data BoundedCycleReceipt : (0 m : UIRModule) -> (0 part : List FnId) -> Type where
-  MkBoundedCycleReceipt : (budget : Nat) -> (0 pos : LTE 1 budget) ->
-                          (checkedEdges : List (FnId, UOpId)) ->
-                          BoundedCycleReceipt m part
+  MkBoundedCycleReceipt : (budget : Nat) -> (0 pos : LTE 1 budget) -> BoundedCycleReceipt m part
 
 export
 receiptBudget : BoundedCycleReceipt m part -> Nat
-receiptBudget (MkBoundedCycleReceipt b _ _) = b
-
-export
-receiptCheckedEdges : BoundedCycleReceipt m part -> List (FnId, UOpId)
-receiptCheckedEdges (MkBoundedCycleReceipt _ _ es) = es
+receiptBudget (MkBoundedCycleReceipt b _) = b
 
 ||| Verify the bounded-cycle countdown invariant once over the actual graph.
 export
@@ -436,7 +430,6 @@ verifyBoundedCycleST : (0 m : UIRModule) ->
 verifyBoundedCycleST _ isRetainEdge fns callersOf part inside = do
   errRef <- newSTRef (the (Maybe CycleRejectReason) Nothing)
   budgetRef <- newSTRef (the Nat 0)
-  edgesRef <- newSTRef (the (List (FnId, UOpId)) [])
   let guardOk = \act => whenST (isNothing !(readSTRef errRef)) act
       reject  = \r => writeSTRef errRef (Just r)
   forEachST part (\i => guardOk $ do
@@ -469,8 +462,7 @@ verifyBoundedCycleST _ isRetainEdge fns callersOf part inside = do
               Just arg <- pure (last' nd.src) | Nothing => reject (CycleMissingDecrement i nd.nodeId)
               retain <- isRetainEdge fg callee nd
               ok <- if retain then isSubOne arg else ifST (arg == bId) (pure True) (isSubOne arg)
-              ifST ok (modifySTRef edgesRef ((i, nd.nodeId) ::))
-                (reject (CycleMissingDecrement i nd.nodeId))))))
+              unlessST ok (reject (CycleMissingDecrement i nd.nodeId))))))
   let cap = idTableCap callersOf
   checkedCallers <- newSTBitSet cap
   forEachST part (\v => guardOk $ do
@@ -490,24 +482,6 @@ verifyBoundedCycleST _ isRetainEdge fns callersOf part inside = do
                 _ => reject (CycleNonConstantBudget u ct.callee nd.nodeId)))))
   Nothing <- readSTRef errRef | Just err => pure (Left err)
   rawBudget <- readSTRef budgetRef
-  edges <- readSTRef edgesRef
   pure $ case rawBudget of
-    Z   => Right (MkBoundedCycleReceipt 1 (LTESucc LTEZero) edges)
-    S k => Right (MkBoundedCycleReceipt (S k) (LTESucc LTEZero) edges)
-
-||| Pure entry point for standalone verification and negative controls.
-export
-verifyBoundedCycle : (m : UIRModule) ->
-                     (isRetainEdge : FnGraph -> FnGraph -> UOpNode -> Bool) ->
-                     (part : List FnId) ->
-                     Either CycleRejectReason (BoundedCycleReceipt m part)
-verifyBoundedCycle m isRetainEdge part = runST (\s => do
-  fns <- newSTNatMap m.nextFn
-  callersOf <- newSTIdTable m.nextFn (the (List FnId) [])
-  inside <- newSTBitSet m.nextFn
-  forEachST m.fns (\fg => insertST fns fg.fnId fg)
-  forEachST part (setBitST inside)
-  forEachST m.fns (\fg =>
-    forEachST fg.nodes (\nd =>
-      whenJustST (directCall nd) (\ct => modifyIdTable callersOf ct.callee (fg.fnId ::))))
-  verifyBoundedCycleST m (\c, g, n => pure (isRetainEdge c g n)) fns callersOf part inside)
+    Z   => Right (MkBoundedCycleReceipt 1 (LTESucc LTEZero))
+    S k => Right (MkBoundedCycleReceipt (S k) (LTESucc LTEZero))

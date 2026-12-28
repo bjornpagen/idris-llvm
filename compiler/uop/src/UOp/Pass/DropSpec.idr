@@ -420,23 +420,7 @@ data SumUnsizedState = RawSumUnsized | ReusedCtorIds (List Nat)
 
 export
 data UnsizedCtors : (0 table : LayoutTable) -> (0 m : UIRModule) -> Type where
-  MkUnsizedCtors : (owner : LayoutTable) -> List (Nat, SumUnsizedState) -> UnsizedCtors owner m
-
-public export
-isRawUnsized : UnsizedCtors table m -> Nat -> Bool
-isRawUnsized (MkUnsizedCtors _ entries) sid = case lookup sid entries of
-  Just RawSumUnsized => True
-  _                  => False
-
--- Fails closed (`True`) when `sid` is absent from the owning `LayoutTable`.
-public export
-isUnsizedCtor : UnsizedCtors table m -> Nat -> Nat -> Bool
-isUnsizedCtor (MkUnsizedCtors owner entries) sid cid =
-  if isNothing (findSum sid owner) then True
-  else case lookup sid entries of
-    Just RawSumUnsized      => True
-    Just (ReusedCtorIds cs) => elem cid cs
-    Nothing                 => False
+  MkUnsizedCtors : (0 owner : LayoutTable) -> List (Nat, SumUnsizedState) -> UnsizedCtors owner m
 
 export
 unsizedEntries : UnsizedCtors table m -> List (Nat, SumUnsizedState)

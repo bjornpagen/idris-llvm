@@ -6,7 +6,6 @@
 module UOp.Pass.STTables
 
 import Concurrent.Parallel
-import Data.Fin
 import Data.List
 import Data.List.Quantifiers
 import Data.Maybe
@@ -403,8 +402,7 @@ Eq EnqueueResult where
   _           == _           = False
 
 ||| Requeueing deduplicating worklist (for monotone fixpoints like `Perceus.drainDomainST`).
-||| One-shot traversals NEVER expose a mutable queue; use `visitOnceCheckedST`,
-||| `visitOnceInST`, or `visitTwoOnceCheckedST` instead.
+||| One-shot traversals use `visitOnceCheckedST` or `visitTwoOnceCheckedST`.
 export
 data STWorklist : Type -> (0 s : Type) -> Type where
   MkSTWorklist : (space : SlotSpace k) -> (cap : Nat) ->
@@ -435,32 +433,6 @@ popWorklist (MkSTWorklist sp _ stk bs) = do
   mx <- popSTVec stk
   whenJustST mx (\x => clearBitST bs (slotOrd sp x))
   pure mx
-
-||| Proven in-bounds slot handle for zero-check `visitOnceInST`.
-public export
-data InExtent : (end : e) -> DenseExtent e k => Type where
-  InSlot : {0 end : e} -> {auto de : DenseExtent e k} -> (slot : k) ->
-           (0 ok : LT (slotOrd (denseSpace {end = e} {k}) slot) (denseCap {end = e} {k} end)) ->
-           InExtent end
-
-public export
-inSlotVal : {0 end : e} -> {auto de : DenseExtent e k} -> InExtent end -> k
-inSlotVal (InSlot s _) = s
-
-0 finBoundLT : {0 n : Nat} -> (f : Fin n) -> LT (finToNat f) n
-finBoundLT FZ     = LTESucc LTEZero
-finBoundLT (FS x) = LTESucc (finBoundLT x)
-
-export
-inFin : {0 n : Nat} -> Fin n -> InExtent n
-inFin f = InSlot (finToNat f) (finBoundLT f)
-
-export
-checkInExtent : DenseExtent e k => (bound : e) -> k -> Maybe (InExtent bound)
-checkInExtent {e} {k} bound x =
-  case decLTE (S (slotOrd (denseSpace {end = e} {k}) x)) (denseCap {end = e} {k} bound) of
-    EYes ok => Just (InSlot x ok)
-    ENo _   => Nothing
 
 ||| Zero-copy sealed read-only view of a completed one-shot traversal.
 ||| Private constructor prevents any external mutation.
@@ -506,34 +478,6 @@ visitOnceCheckedST {e} {k} bound roots step = do
       Nothing <- offerListChecked sp cap stk bs ns | Just bad => pure (Left bad)
       go sp cap stk bs rem
 
-||| Closed zero-escape one-shot traversal over proven in-bounds slots (no runtime bounds checks).
-export
-visitOnceInST : DenseExtent e k => (bound : e) -> List (InExtent bound) ->
-                (InExtent bound -> ST s (List (InExtent bound))) -> ST s (VisitedView k s)
-visitOnceInST {e} {k} bound roots step = do
-  let sp  = denseSpace {end = e} {k}
-      cap = denseCap {end = e} {k} bound
-  stk <- newSTVec (min cap 64)
-  bs  <- newSTBitSet cap
-  let offer : List (InExtent bound) -> ST s ()
-      offer [] = pure ()
-      offer (h :: hs) = do
-        let ord = slotOrd sp (inSlotVal h)
-        seen <- testBitST bs ord
-        unlessST seen $ do
-          setBitST bs ord
-          ignore (pushSTVec stk h)
-        offer hs
-  offer roots
-  let go : Nat -> ST s (VisitedView k s)
-      go Z = pure (MkVisitedView sp cap bs)
-      go (S rem) = do
-        Just h <- popSTVec stk | Nothing => pure (MkVisitedView sp cap bs)
-        ns <- step h
-        offer ns
-        go rem
-  go cap
-
 ||| Closed zero-escape joint two-frontier one-shot traversal (for A5 `Dce.idr`).
 ||| Both frontiers share one private tail-recursive loop; callbacks never hold a queue handle.
 export
@@ -578,13 +522,6 @@ memberVisited : VisitedView k s -> k -> ST s Bool
 memberVisited (MkVisitedView sp cap bs) x =
   let ord = slotOrd sp x
   in ifST (ord < cap) (testBitST bs ord) (pure False)
-
-export
-foldVisited : (acc -> k -> ST s acc) -> acc -> VisitedView k s -> ST s acc
-foldVisited step z (MkVisitedView sp _ bs) = do
-  accRef <- newSTRef z
-  forEachBitST bs (\i => do a <- readSTRef accRef; writeSTRef accRef !(step a (slotKey sp i)))
-  readSTRef accRef
 
 -- 4. Iterative Tarjan SCC over dense vertex IDs
 export
