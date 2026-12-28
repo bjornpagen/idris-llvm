@@ -59,10 +59,14 @@ calls initial (fn, fg) = foldl visit initial fg.nodes
       _ => acc
 
 -- A backedge via a chain of single-caller functions, including generated
--- case blocks, is part of the original invocation. Each function in the
--- finite caller graph is entered at most once.
-shared : Nat -> Callers -> FnId -> List Vertex -> Bool
-shared totalFns callers target = scan False
+-- case blocks, is part of the original invocation. Classify a callee
+-- once, even if many call sites ask to enter its body.
+entry : Nat -> Callers -> (FnId, FnGraph) -> Maybe (FnId, RegionNode)
+entry totalFns callers (target, fg) = do
+  case lookup target callers of
+    Just paths@(_ :: _ :: _) => guard (not (scan False paths))
+    _ => pure ()
+  (target,) <$> fastRootRegion fg
   where
     back : Nat -> SortedSet FnId -> FnId -> Bool
     back Z _ _ = False
@@ -79,8 +83,8 @@ shared totalFns callers target = scan False
 
 -- Follow operands and terminal decisions. A nested switch can witness a
 -- failed premise even when the excluding test was on an outer scrutinee.
-routes : Nat -> Callers -> SortedMap FnId RegionNode -> FnId -> FnGraph -> Edges -> Edges
-routes totalFns callers roots fn fg start =
+routes : Callers -> SortedMap FnId RegionNode -> FnId -> FnGraph -> Edges -> Edges
+routes callers roots fn fg start =
   let regions = fromList (map (\r => (r.rgnId, r)) fg.regions)
       extents = foldDefinitions (\s, u, t => if hasStoredExtent t then Seen.insert u s else s) Seen.empty fg
       exits = fromMaybe [] (lookup fn callers)
@@ -98,11 +102,6 @@ routes totalFns callers roots fn fg start =
       forward xs target ps (link (here x) (target, Just p) acc)
     forward _ _ _ acc = acc
 
-    entry : FnId -> Maybe RegionNode
-    entry target = case lookup target callers of
-      Just paths@(_ :: _ :: _) => if shared totalFns callers target paths then Nothing else lookup target roots
-      _ => lookup target roots
-
     arm : SortedMap RegionId RegionNode -> Vertex -> Edges -> RegionId -> Edges
     arm regions src acc rid = case lookup rid regions of
       Just r => link src (here r.term) acc
@@ -113,10 +112,10 @@ routes totalFns callers roots fn fg start =
       let out = here nd.nodeId
           result : Vertex = (fn, Nothing)
        in case nd.instr of
-         InstCall target => case entry target of
+         InstCall target => case lookup target roots of
            Just r => forward nd.src target r.params acc
            Nothing => acc
-         InstTailCall target => case entry target of
+         InstTailCall target => case lookup target roots of
            Just r =>
              let enter = link out (target, Just r.term) acc
                  leave = link out result enter
@@ -164,24 +163,24 @@ step _ (LoadFrom _) = Nothing
 fnVertBudget : FnGraph -> Nat
 fnVertBudget fg = 2 * (S (length fg.nodes + sum (map (length . (.params)) fg.regions)))
 
-follow : Nat -> Nat -> Nat ->
+follow : Nat -> Nat ->
          Callers -> SortedMap FnId RegionNode -> SortedMap FnId FnGraph ->
          Edges -> Marks -> List (Vertex, Maybe Origin) -> (Marks, SortedMap FnId FnGraph)
-follow _ _ _ _ _ pending _ visited [] = (visited, pending)
-follow totalFns pendLeft latLeft callers roots pending edges visited item@((u@(fn, _), incoming) :: todo) =
+follow _ _ _ _ pending _ visited [] = (visited, pending)
+follow pendLeft latLeft callers roots pending edges visited item@((u@(fn, _), incoming) :: todo) =
   case lookup fn pending of
     Just fg => case pendLeft of
-      S pk => follow totalFns pk latLeft callers roots (delete fn pending)
-                     (routes totalFns callers roots fn fg edges) visited item
+      S pk => follow pk latLeft callers roots (delete fn pending)
+                     (routes callers roots fn fg edges) visited item
       Z => (visited, pending)
     Nothing =>
       let dropHead : (Marks, SortedMap FnId FnGraph)
-          dropHead = follow totalFns pendLeft latLeft callers roots pending edges visited todo
+          dropHead = follow pendLeft latLeft callers roots pending edges visited todo
           spread : Maybe Origin -> (Marks, SortedMap FnId FnGraph)
           spread tag = case latLeft of
             S lk =>
-              let more = mapMaybe (step tag) (fromMaybe [] (lookup u edges)) ++ todo
-              in follow totalFns pendLeft lk callers roots pending edges (insert u tag visited) more
+              let more = foldl (\xs, r => maybe xs (\x => xs :< x) (step tag r)) [<] (fromMaybe [] (lookup u edges))
+              in follow pendLeft lk callers roots pending edges (insert u tag visited) (more <>> todo)
             Z => (visited, pending)
        in case lookup u visited of
          Nothing => spread incoming
@@ -238,9 +237,9 @@ attribute sites fns =
   let indexed = map (\f => (f.fnId, f)) fns
       totalFns = length fns
       totalLat = sum (map fnVertBudget fns)
-      roots = fromList (mapMaybe (\(i, f) => (\r => (i, r)) <$> find ((== f.root) . rgnId) f.regions) indexed)
+      callers = foldl calls empty indexed
+      roots = fromList (mapMaybe (entry totalFns callers) indexed)
       table = fromList indexed
       sources = mapMaybe (source table) sites
-      (marks, untouched) = follow totalFns totalFns totalLat
-                                  (foldl calls empty indexed) roots table empty empty sources
+      (marks, untouched) = follow totalFns totalLat callers roots table empty empty sources
    in map (\(i, f) => if isJust (lookup i untouched) then f else annotate marks i f) indexed
