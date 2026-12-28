@@ -39,6 +39,7 @@ import Decidable.Equality
 import Front.Diag
 import Front.Lower.Env
 import public Front.Lower.Premise
+import Front.Lower.Unify
 import Front.Prims.Types
 import Hash.KT128
 import Hash.KT128.Raw
@@ -3539,7 +3540,7 @@ polyParamTys sid (Right (dom, m)) = [(TSum sid, Owned), (dom, m)]
 
 ||| Sealed witness tying a sum-transport worker `FnInfo` to its exact checked
 ||| world, source sum ID, and destination sum ID. Constructible ONLY via
-||| `sealSumTransport` or `sealSumSole`.
+||| `sealSumTransport`.
 export
 data SumTransportFn : (0 w : CheckedWorld) -> (0 srcSid, dstSid : Nat) -> (0 info : FnInfo) -> Type where
   MkSumTransportFn : SumTransportFn w srcSid dstSid info
@@ -4593,19 +4594,46 @@ noLiveTransportDst : CtorInfo -> List CtorInfo -> Bool
 noLiveTransportDst sCtor =
   all (\dc => not (dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys))
 
+-- The storage key can omit an index that rules out a tag at this particular
+-- endpoint. Only a rigid contradiction in the declared result excludes it.
+public export
+excludesTag : Term vs -> ClosedTerm -> Bool
+excludesTag (Bind _ _ (Pi {}) sc) end = excludesTag sc end
+excludesTag ret end = case (unwindApp ret, unwindApp end) of
+  ((Ref _ (TyCon _) n, ps), (Ref _ (TyCon _) m, xs)) =>
+    n == m && length ps == length xs && any (\(x, p) => rigidConflict (bare x) p) (zip xs ps)
+  _ => False
+
+public export
+data ExcludedAt : (0 w : CheckedWorld) -> (0 endpoint : ClosedTerm) -> (0 ct : CtorInfo) -> Type where
+  ExcludedBy : {0 gd : GlobalDef} -> (0 decl : Declaration w gd) ->
+               (0 named : NamedDecl w ct.ctorName decl) ->
+               (0 clash : excludesTag (declarationSpine w decl) endpoint = True) -> ExcludedAt w endpoint ct
+
+public export
+data TransportBlock : (0 w : CheckedWorld) -> (0 originTy, targetForm : ClosedTerm) ->
+                      (0 ct : CtorInfo) -> (0 targets : List CtorInfo) -> Type where
+  ImpossibleSource : (0 _ : ct.isImpossible = True) -> TransportBlock w originTy targetForm ct targets
+  NoDestination : (0 _ : noLiveTransportDst ct targets = True) -> TransportBlock w originTy targetForm ct targets
+  OutsideSource : (0 _ : ExcludedAt w originTy ct) -> TransportBlock w originTy targetForm ct targets
+  OutsideTarget : {0 dc : CtorInfo} -> (0 _ : Elem dc targets) ->
+                  (0 _ : (dc.ctorName == ct.ctorName) = True) ->
+                  (0 _ : ExcludedAt w targetForm dc) -> TransportBlock w originTy targetForm ct targets
+
 ||| Exact per-constructor sum transport arm tied to `srcSid`, `dstSid`, `dstCtors`,
 ||| `srcP`, and the exact source constructor `sCtor`.
 public export
-data SumTransportArm : (0 loc : Loc) -> Nat -> Nat -> List CtorInfo -> UOpId -> CtorInfo ->
+data SumTransportArm : (0 w : CheckedWorld) -> (0 originTy, targetForm : ClosedTerm) ->
+                       (0 loc : Loc) -> Nat -> Nat -> List CtorInfo -> UOpId -> CtorInfo ->
                        FnBuilder -> FnBuilder -> (Integer, RegionId) -> Type where
   TransportDead : {0 loc : Loc} -> {0 srcSid, dstSid : Nat} -> {0 dstCtors : List CtorInfo} ->
                   {0 srcP : UOpId} -> {0 sCtor : CtorInfo} -> {0 b, b2 : FnBuilder} ->
                   {0 armKey : Integer} -> {0 rgnId : RegionId} ->
                   (0 inSrc : sCtor.ctorSum = srcSid) ->
                   (0 keyEq : cast sCtor.ctorId = armKey) ->
-                  (0 deadOk : Either (sCtor.isImpossible = True) (noLiveTransportDst sCtor dstCtors = True)) ->
+                  (0 deadOk : TransportBlock w originTy targetForm sCtor dstCtors) ->
                   (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b) = Right (rgnId, b2)) ->
-                  SumTransportArm loc srcSid dstSid dstCtors srcP sCtor b b2 (armKey, rgnId)
+                  SumTransportArm w originTy targetForm loc srcSid dstSid dstCtors srcP sCtor b b2 (armKey, rgnId)
   TransportCon  : {0 loc : Loc} -> {0 srcSid, dstSid : Nat} -> {0 dstCtors : List CtorInfo} ->
                   {0 srcP : UOpId} -> {0 sCtor, dCtor : CtorInfo} -> {0 b, b1, b2, b3 : FnBuilder} ->
                   {0 armKey : Integer} -> {0 rgnId : RegionId} -> {0 u : UOpId} -> {0 fUids : List UOpId} ->
@@ -4620,17 +4648,18 @@ data SumTransportArm : (0 loc : Loc) -> Nat -> Nat -> List CtorInfo -> UOpId -> 
                   (0 flds : TransportFields loc (enterArm b) b1 sCtor srcP 0 dCtor.fieldTys fUids) ->
                   (0 built : emitCon loc dCtor fUids b1 = Right (u, b2)) ->
                   (0 closed : finishSubRegion (YieldValue u, b2) = Right (rgnId, b3)) ->
-                  SumTransportArm loc srcSid dstSid dstCtors srcP sCtor b b3 (armKey, rgnId)
+                  SumTransportArm w originTy targetForm loc srcSid dstSid dstCtors srcP sCtor b b3 (armKey, rgnId)
 
 -- Non-source helpers are determined by a recipe or a complete transport.
 public export
 data SupportBody : (0 w : CheckedWorld) -> (0 b : BuiltBody) -> Type where
-  DerivedSynth         : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 end : RegionEnd} ->
+  DerivedSynth         : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 endpoint : RegionEnd} ->
                          (0 recipe : SynthRecipe) ->
-                         (0 built : buildSynthRecipe recipe (bodyInfo b) = Right end) ->
-                         (0 sealed : finishRoot end = Right b) ->
+                         (0 built : buildSynthRecipe recipe (bodyInfo b) = Right endpoint) ->
+                         (0 sealed : finishRoot endpoint = Right b) ->
                          SupportBody w b
   DerivedSumTransport  : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 loc : Loc} ->
+                         {0 originTy, targetForm : ClosedTerm} ->
                          {0 srcP, tagU : UOpId} -> {0 b0, b1, bDef0, bEnd : FnBuilder} ->
                          {0 srcCtors, dstCtors : List CtorInfo} -> {0 arms : List (Integer, RegionId)} ->
                          {0 defR : RegionId} ->
@@ -4639,28 +4668,14 @@ data SupportBody : (0 w : CheckedWorld) -> (0 b : BuiltBody) -> Type where
                          (0 retOk : (bodyInfo b).retTy = TSum dstSid) ->
                          (0 init : initFnBuilder (bodyInfo b) = ([srcP], b0)) ->
                          (0 tagged : emitTag loc srcP b0 = Right (tagU, b1)) ->
-                         (0 armsOk : ArmSpine (SumTransportArm loc srcSid dstSid dstCtors srcP) srcCtors b1 bDef0 arms) ->
+                         (0 armsOk : ArmSpine (SumTransportArm w originTy targetForm loc srcSid dstSid dstCtors srcP) srcCtors b1 bDef0 arms) ->
                          (0 defOk : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm bDef0) = Right (defR, bEnd)) ->
                          (0 sealed : finishRoot (BranchOn tagU arms defR, bEnd) = Right b) ->
-                         SupportBody w b
-  DerivedSumSole       : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 loc : Loc} ->
-                         {0 srcP, u : UOpId} -> {0 sCtor, dCtor : CtorInfo} ->
-                         {0 dstCtors : List CtorInfo} ->
-                         {0 b0, b1, b2 : FnBuilder} -> {0 fUids : List UOpId} ->
-                         (0 srcSid, dstSid : Nat) ->
-                         (0 inSrc : sCtor.ctorSum = srcSid) ->
-                         (0 inDst : Elem dCtor dstCtors) ->
-                         (0 dstSum : dCtor.ctorSum = dstSid) ->
-                         (0 paramOk : (bodyInfo b).paramTys = [(TSum srcSid, Owned)]) ->
-                         (0 retOk : (bodyInfo b).retTy = TSum dstSid) ->
-                         (0 init : initFnBuilder (bodyInfo b) = ([srcP], b0)) ->
-                         (0 flds : TransportFields loc b0 b1 sCtor srcP 0 dCtor.fieldTys fUids) ->
-                         (0 built : emitCon loc dCtor fUids b1 = Right (u, b2)) ->
-                         (0 sealed : finishRoot (YieldValue u, b2) = Right b) ->
                          SupportBody w b
 
 export
 0 sealSumTransport : {0 w : CheckedWorld} -> {0 body : BuiltBody} -> {0 loc : Loc} ->
+                     {0 originTy, targetForm : ClosedTerm} ->
                      {0 srcP, tagU : UOpId} -> {0 b0, b1, bDef0, bEnd : FnBuilder} ->
                      {0 srcCtors, dstCtors : List CtorInfo} -> {0 arms : List (Integer, RegionId)} ->
                      {0 defR : RegionId} ->
@@ -4669,30 +4684,12 @@ export
                      (0 retOk : (bodyInfo body).retTy = TSum dstSid) ->
                      (0 init : initFnBuilder (bodyInfo body) = ([srcP], b0)) ->
                      (0 tagged : emitTag loc srcP b0 = Right (tagU, b1)) ->
-                     (0 armsOk : ArmSpine (SumTransportArm loc srcSid dstSid dstCtors srcP) srcCtors b1 bDef0 arms) ->
+                     (0 armsOk : ArmSpine (SumTransportArm w originTy targetForm loc srcSid dstSid dstCtors srcP) srcCtors b1 bDef0 arms) ->
                      (0 defOk : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm bDef0) = Right (defR, bEnd)) ->
                      (0 sealed : finishRoot (BranchOn tagU arms defR, bEnd) = Right body) ->
                      (SumTransportFn w srcSid dstSid (bodyInfo body), SupportBody w body)
 sealSumTransport srcSid dstSid paramOk retOk init tagged armsOk defOk sealed =
   (MkSumTransportFn, DerivedSumTransport srcSid dstSid paramOk retOk init tagged armsOk defOk sealed)
-
-export
-0 sealSumSole : {0 w : CheckedWorld} -> {0 body : BuiltBody} -> {0 loc : Loc} ->
-                {0 srcP, u : UOpId} -> {0 sCtor, dCtor : CtorInfo} ->
-                {0 dstCtors : List CtorInfo} -> {0 b0, b1, b2 : FnBuilder} -> {0 fUids : List UOpId} ->
-                (0 srcSid, dstSid : Nat) ->
-                (0 inSrc : sCtor.ctorSum = srcSid) ->
-                (0 inDst : Elem dCtor dstCtors) ->
-                (0 dstSum : dCtor.ctorSum = dstSid) ->
-                (0 paramOk : (bodyInfo body).paramTys = [(TSum srcSid, Owned)]) ->
-                (0 retOk : (bodyInfo body).retTy = TSum dstSid) ->
-                (0 init : initFnBuilder (bodyInfo body) = ([srcP], b0)) ->
-                (0 flds : TransportFields loc b0 b1 sCtor srcP 0 dCtor.fieldTys fUids) ->
-                (0 built : emitCon loc dCtor fUids b1 = Right (u, b2)) ->
-                (0 sealed : finishRoot (YieldValue u, b2) = Right body) ->
-                (SumTransportFn w srcSid dstSid (bodyInfo body), SupportBody w body)
-sealSumSole srcSid dstSid inSrc inDst dstSum paramOk retOk init flds built sealed =
-  (MkSumTransportFn, DerivedSumSole srcSid dstSid inSrc inDst dstSum paramOk retOk init flds built sealed)
 
 ||| Only a sealed `DerivedSynth` derivation whose `buildSynthRecipe` and
 ||| `finishRoot` match `body` can issue a `SynthFn`.

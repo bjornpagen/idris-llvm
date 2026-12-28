@@ -636,10 +636,16 @@ lookupIOBindFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState worl
                  Name -> Core (Maybe IOBindSpec)
 lookupIOBindFn = lookupIOBindFnVisited []
 
-||| Reopen exactly the declaration slots that produced this layout.
+public export
+data TransportSlot : (0 w : CheckedWorld) -> (0 endpoint : ClosedTerm) -> (0 ct : CtorInfo) -> Type where
+  TransportBlocked : (0 clash : ExcludedAt w endpoint ct) -> TransportSlot w endpoint ct
+  AvailableFields : List (ClosedTerm, Ty) -> TransportSlot w endpoint ct
+
+||| A shared layout can contain tags excluded by the endpoint. A failed
+||| reconstruction alone never authorizes a crash.
 export
-transportFields : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  FC -> ClosedTerm -> CtorInfo -> Core (Either FrontErr (List (ClosedTerm, Ty)))
+transportFields : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                  FC -> (end : ClosedTerm) -> (ct : CtorInfo) -> Core (Either FrontErr (TransportSlot world end ct))
 transportFields fc sumTyTm ct = do
   Right carrier <- canonicalizeSeqType normaliseHead sumTyTm
     | Left rej => failE (refuseSequenceRep fc rej)
@@ -649,11 +655,17 @@ transportFields fc sumTyTm ct = do
   Just (DeclaredCtor _ _ ar _ cTy (Just parent)) <- constructorDecl ct.ctorName | _ => failE (mismatch "missing declaration")
   True <- pure (parent == !(toFullNames head) && ar == ct.arity) | False => failE (mismatch "declaration differs")
   used <- extractHoInstClosed parent args >>= relevantParamPos parent
-  Just bMap <- bindersAt (LayoutIndex fc used) cTy args | Nothing => failE (mismatch "incompatible result indices")
+  Just bMap <- bindersAt (LayoutIndex fc used) cTy (map bare args)
+    | Nothing => do
+        st <- get LSt
+        let bad = mismatch "incompatible result indices"
+        Just (_ ** decl ** named) <- resolveNamedDecl st.checkedWorld ct.ctorName | Nothing => failE bad
+        Just clash <- pure (checkTrue (excludesTag (declarationSpine st.checkedWorld decl) sumTyTm)) | Nothing => failE bad
+        ok (withWorldEq st {p = \w => TransportSlot w sumTyTm ct} (TransportBlocked (ExcludedBy decl named clash)))
   (es, terms) <- ctorFields fc bMap cTy (the (List Bool, List ClosedTerm) ([], [])) $ \_, erased, dom, rest =>
     (\(bs, ts) => (erased :: bs, if erased then ts else force dom :: ts)) <$> force rest
   if es == ct.erasedPos && length terms == length ct.fieldTys
-    then ok (zip terms ct.fieldTys) else failE (mismatch "erasure or field count differs")
+    then ok (AvailableFields (zip terms ct.fieldTys)) else failE (mismatch "erasure or field count differs")
 
 -- A fresh sum ties the knot for any transparent heads above it. Keep
 -- tracking the sum arguments across that boundary to detect growth.

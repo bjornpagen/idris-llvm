@@ -337,6 +337,7 @@ natConVsInt cn args n =
     _              => Nothing
 
 -- An evaluated natural is its maker applied to a number.
+export
 bare : Term vs -> Term vs
 bare t = case stripWrap t of
   App _ (Ref _ Func f) n@(PrimVal _ (BI i)) => case naturalOperationNamed f of Just OfInteger => if i >= 0 then n else t; _ => t
