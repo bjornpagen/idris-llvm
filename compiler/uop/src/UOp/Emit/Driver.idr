@@ -7,6 +7,7 @@ module UOp.Emit.Driver
 
 import Data.Buffer
 import Data.DPair
+import Hash.KT128
 import Idris.Snapshot
 import Data.List
 import Data.Maybe
@@ -647,7 +648,7 @@ optArgs env output src dest =
 llcArgs : Environment -> List String -> String -> String -> List String
 llcArgs env flags src dest =
   [env.tools.llvmDir ++ "/llc"] ++ flags ++ llvmTargetArgs env.profile
-  ++ [if env.cli.optimize then "-O3" else "-O0", src, "-o", dest]
+  ++ ["-pass-remarks-analysis=prolog-epilog", if env.cli.optimize then "-O3" else "-O0", src, "-o", dest]
 
 ||| Stage 3b: Emit native `.o` with `-fstack-size-section`, PIE, and CPU mitigations.
 emitObjArgs : ToolchainPaths -> TargetProfile -> Bool -> String -> String -> List String
@@ -658,6 +659,7 @@ emitObjArgs tc tp optimize inPath outObj =
   , "-c"
   , "-fPIE"
   , "-fstack-size-section"
+  , "-Rpass-analysis=prolog-epilog"
   , cpuFlagsForTarget tp
   , if optimize then "-O3" else "-O0"
   ]
@@ -682,7 +684,7 @@ thinLtoCacheArgs tp dir =
     else ["-Wl,--thinlto-cache-dir=" ++ dir.text, "-Wl,--thinlto-cache-policy=" ++ thinLtoCachePolicy]
 
 data LinkMode : Bool -> Type where
-  Thin : FileName -> Maybe FileName -> LinkMode True
+  Thin : FileName -> String -> LinkMode True
   Direct : LinkMode False
 
 -- Compile links using a `RuntimeMode`-verified `RuntimeLinkSet`.
@@ -699,7 +701,8 @@ linkCommand work opts budget _ mode rtLinks =
       linkFlags (Thin cache objs) =
           ("-O" ++ ltoLvl) :: thinLtoFlags ltoLvl
           ++ thinLtoCacheArgs tp cache
-          ++ maybe [] (\d => ["-Wl,-object_path_lto," ++ d.text]) objs
+          ++ ["-Wl,-mllvm,-pass-remarks-analysis=prolog-epilog",
+              if tp.isDarwin then "-Wl,-object_path_lto," ++ objs else "-Wl,--lto-obj-path=" ++ objs ++ "/unit"]
   in [ tc.llvmDir ++ "/clang"
      , "--target=" ++ targetTriple tp.targetId
      , "-Wno-override-module"
@@ -758,21 +761,66 @@ collectCguStackFrames expectDirect = foldlM capture [] . concatMap (\j => j.firs
                     else pure acc
       SaveStderr path => do
         txt <- onFile (ReadFrames path) (readFile path)
-        pure (StderrWarn txt :: acc)
+        pure (Codegen txt :: acc)
       SaveStdout path => do
         txt <- onFile (ReadFrames path) (readFile path)
         pure (ElfReadObj path txt :: acc)
 
--- The linker may reuse code, never a stack certificate. No archive or
--- sidecar is expanded into the namespace of the freshly staged objects.
+-- Keep unmeasured entries from previous compiler versions out of this cache.
 covering
 backendCache : Stage work EmitExe -> Build FileName
 backendCache stage = do
-  let path = maybe (stage.dir ++ "/lto_relink") (\d => d.text ++ "/backend") stage.env.cache
+  let path = maybe (stage.dir ++ "/lto_relink") (\d => d.text ++ "/backend-pei1") stage.env.cache
   ensureDirExists path
   Right h <- openDir path | Left err => throwE (FileFailed (WriteScratch path) err)
   closeDir h
   maybe (throwE BadCache) pure (fileName path)
+
+-- lld writes the exact backend objects, including cache hits. Its remarks
+-- only describe cache misses. A stored report names one object's contents,
+-- and must still cover its current symbols exactly before we can charge it.
+objectMeasurements : FileName -> String -> MachineRows -> List String -> Build FrameCapture
+objectMeasurements cache path fresh names = do
+  bytes <- readArtifact path Nothing
+  input <- wholeBuffer bytes
+  key <- toHex <$> hashTtcSlices [input]
+  let recordPath = cache.text ++ "/llvmcache-idris-pei-" ++ key
+      checksum : String -> Build String
+      checksum text = do
+        let n = stringByteLength text
+        Just buf <- newBuffer n | Nothing => throwE (NoSpace n)
+        setString buf 0 text
+        rows <- wholeBuffer buf
+        toHex <$> hashTtcSlices [input, rows]
+  case sizesFor fresh names of
+    Just text => do
+      stamp <- checksum text
+      pid <- liftIO getPID
+      let tmp = recordPath ++ ".tmp." ++ show pid
+      onFile (WriteScratch tmp) (writeFile tmp (stamp ++ "\n" ++ text))
+      ignore (runStep "publish object measurements" ["/bin/mv", "-f", "--", tmp, recordPath])
+      pure (LinkedObject names text)
+    Nothing => do
+      receipt <- readArtifact recordPath Nothing
+      stored <- getString receipt 0 !(rawSize receipt)
+      let (stamp, rest) = break (== '\n') (unpack stored)
+      (_ :: body) <- pure rest | _ => throwE (CutFrames recordPath)
+      let text = pack body
+      unless (pack stamp == !(checksum text)) (throwE (UnreadFrames recordPath "object mismatch"))
+      pure (LinkedObject names text)
+
+covering
+linkedFrames : ToolchainPaths -> StackPlan -> FileName -> String -> String -> Build (List FrameCapture)
+linkedFrames tc plan cache dir log = do
+  fresh <- liftEither (machineRows log)
+  files <- onFile (ReadFrames dir) (listDir dir)
+  when (null files) (throwE (MissingFrameReceipt dir))
+  captures <- for files $ \file => do
+    let obj = dir ++ "/" ++ file
+    report <- runStep "llvm-nm" [tc.llvmDir ++ "/llvm-nm", "--defined-only", "--just-symbol-name", "--no-sort", obj]
+    let names = objectSymbols plan report
+    if null names then pure Nothing else Just <$> objectMeasurements cache obj fresh names
+  pure (LinkWarnings log :: catMaybes captures)
 
 -- Object and assembly output have the same import obligations as a linked
 -- executable. A wait can poll a child in another package. Closed, acyclic
@@ -840,7 +888,7 @@ compileShards work opts action actual granted = do
       bc = baseTmp ++ ".bc"
       raw = \sh => unitPath dir sh ".ll"
       priced : List FrameCapture -> String -> Build (Charge opts)
-      priced = \extra, log => liftEither (chargeFrames work opts (StderrWarn log :: extra))
+      priced = \extra, log => liftEither (chargeFrames work opts (Codegen log :: extra))
       assembly : CguShard -> List String -> String -> Build (Charge opts)
       assembly = \sh, flags, obj => do
         ignore (runStep "opt" (optArgs opts.env IRBitcode (raw sh) bc))
@@ -909,13 +957,13 @@ compileShards work opts action actual granted = do
             compile (jobs ++ [MkParallelJob "built.o" (base ++ ".err.log") (Invoke object Together) []])
             unlinkIr
             cache <- backendCache opts
-            objects <- if opts.env.cli.debugInfo && tp.isDarwin then do
-                         let path = opts.dir ++ "/lto_objs"
-                         onFile (WriteScratch path) (createDir path)
-                         pure (fileName path)
-                       else pure Nothing
+            let objects = opts.dir ++ "/lto_objs"
+            onFile (WriteScratch objects) (createDir objects)
             let thin = Thin cache objects
-                measure = \log => liftEither (chargeFrames work opts [StderrWarn log])
+                measure : String -> Build (Charge opts)
+                measure log = do
+                  captures <- linkedFrames tc (stackPlan work) cache objects log
+                  liftEither (chargeFrames work opts captures)
             log <- traceIO opts.tracer "driver.thinlto_link" "driver" [("cgus", show (length jobs))]
                      (runStep "clang(thinlto+lld)" (cmd thin))
             charge <- measure log

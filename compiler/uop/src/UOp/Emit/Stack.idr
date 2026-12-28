@@ -287,24 +287,75 @@ objectFrames path txt = entries smEmpty (drop 1 (dropWhile (/= "StackSizes [") (
     entries _ (line :: _) = Left (UnreadFrames path line)
     entries _ [] = Left (CutFrames path)
 
--- Only backend receipts can produce a `Measured` value; raw `StrMap Nat`
--- cannot be forged outside `Stack.idr`.
+-- Prologue insertion reports every emitted machine function, including
+-- zero-byte leaves. Warnings cover only positive sizes and never constitute
+-- a census. Cross-check their sizes and retain unowned-clone diagnostics.
+export
+data MachineRows = Observed (StrMap Nat)
+
+export
+machineRows : String -> Either CompileError MachineRows
+machineRows text = do
+  warnings <- parseWarnStackSizes text
+  allRows <- foldlM parse smEmpty (lines text)
+  for_ (smEntries warnings) $ \(name, bytes) =>
+    unless (smLookup name allRows == Just bytes) (Left (UnreadFrames name "inconsistent backend report"))
+  pure (Observed allRows)
+  where
+    parse : StrMap Nat -> String -> Either CompileError (StrMap Nat)
+    parse rows line = scan (words line)
+      where
+        scan : List String -> Either CompileError (StrMap Nat)
+        scan (n :: "stack" :: "bytes" :: "in" :: "function" :: rest) = do
+          (sym :: _) <- pure rest | _ => Left (UnreadReport line)
+          Just size <- pure (parseDecNat n) | _ => Left (UnreadReport line)
+          let len = length sym
+          unless (len > 2 && isPrefixOf "'" sym && isSuffixOf "'" sym) (Left (UnreadReport line))
+          pure (insertMaxStr (substr 1 (minus len 2) sym) size rows)
+        scan (_ :: more) = scan more
+        scan [] = Right rows
+
+-- Object text is the authority for survival after ThinLTO. Cache hits
+-- have no remarks. Bind their measurements to the actual object bytes.
+export
+objectSymbols : StackPlan -> String -> List String
+objectSymbols (Components tp _ _ _ names _) report = mapMaybe symbol (lines report)
+  where
+    symbol : String -> Maybe String
+    symbol sym = do
+      let name = if tp.isDarwin then substr 1 (length sym) sym else sym
+      () <- smLookup name names
+      pure name
+
+export
+sizesFor : MachineRows -> List String -> Maybe String
+sizesFor (Observed rows) ns = unlines <$> traverse entry ns
+  where
+    entry : String -> Maybe String
+    entry n = (\size => show size ++ " stack bytes in function '" ++ n ++ "'") <$> smLookup n rows
+
 public export
-data FrameCapture = StderrWarn String | ElfReadObj String String
+data FrameCapture = Codegen String | ElfReadObj String String | LinkedObject (List String) String | LinkWarnings String
 
 export
 data Measured : StackPlan -> Type where
   Claimed : {0 imports : List RustPackage} -> (rows : StrMap Nat) ->
             (0 exact : ownership imports plan rows = Right ()) -> Measured plan
 
-parseCaptures : List FrameCapture -> Either CompileError (StrMap Nat)
-parseCaptures [] = Right smEmpty
-parseCaptures (c :: rest) = do
-  a <- case c of StderrWarn txt => parseWarnStackSizes txt; ElfReadObj path txt => objectFrames path txt
-  b <- parseCaptures rest
-  Right (Prelude.foldl (\acc, (k, v) => insertMaxStr k v acc) a (smEntries b))
+captureRows : FrameCapture -> Either CompileError (StrMap Nat)
+captureRows (ElfReadObj path txt) = objectFrames path txt
+captureRows (LinkWarnings txt) = parseWarnStackSizes txt
+captureRows (Codegen txt) = do
+  Observed rows <- machineRows txt
+  pure rows
+captureRows (LinkedObject ns txt) = do
+  measured@(Observed rows) <- machineRows txt
+  unless (sizesFor measured ns == Just txt) (Left (UnreadReport "object frame inventory"))
+  pure rows
 
--- Private so forged raw `StrMap Nat` cannot construct `Measured` outside `Stack`.
+-- The raw plan is an upper bound on calls. Inlined and removed bodies
+-- retain their edges but need no separate local frame. Complete the map
+-- only after checking the backend census and ownership.
 claimFrames : List RustPackage -> (plan : StackPlan) -> StrMap Nat -> Either CompileError (Measured plan)
 claimFrames imports plan rows with (ownership imports plan rows) proof exact
   _ | Left err = Left err
@@ -313,9 +364,17 @@ claimFrames imports plan rows with (ownership imports plan rows) proof exact
 export
 claimBackendFrames : List RustPackage -> (plan : StackPlan) -> List FrameCapture ->
                      Either CompileError (Measured plan)
-claimBackendFrames imports plan captures = do
-  rows <- parseCaptures captures
-  claimFrames imports plan rows
+claimBackendFrames imports plan@(Components tp _ _ _ names _) captures = do
+  rows <- foldlM merge smEmpty captures
+  let entry = if hwBackend tp.hw == BackendCpu then "main" else "run"
+  unless (isJust (smLookup entry rows)) (Left (MissingFrameReceipt entry))
+  let complete = Prelude.foldl (\acc, (n, _) => insertMaxStr n 0 acc) rows (smEntries names)
+  claimFrames imports plan complete
+  where
+    merge : StrMap Nat -> FrameCapture -> Either CompileError (StrMap Nat)
+    merge acc c = do
+      fresh <- captureRows c
+      pure (foldl (\m, (k, v) => insertMaxStr k v m) acc (smEntries fresh))
 
 export
 frameSizes : Measured plan -> StrMap Nat
