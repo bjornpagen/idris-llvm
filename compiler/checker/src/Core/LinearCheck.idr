@@ -239,10 +239,10 @@ localUses p fc available rig = do
 -- change to the telescope is expressible. The untouched suffix is shared.
 data CaseUse : {0 ns : Scope} -> (0 ty : Term ns) -> Type where
   KeepRest : CaseUse ty
-  KeepPi : CaseUse sc -> CaseUse (Bind fc n (Pi loc q info dom) sc)
-  ErasePi : CaseUse sc -> CaseUse (Bind fc n (Pi loc Rig1 info dom) sc)
+  KeepPi : CaseUse sc -> CaseUse (Bind bfc n (Pi pfc q argForm dom) sc)
+  ErasePi : CaseUse sc -> CaseUse (Bind bfc n (Pi pfc Rig1 argForm dom) sc)
 
-keepArg : CaseUse sc -> CaseUse (Bind fc n (Pi loc q info dom) sc)
+keepArg : CaseUse sc -> CaseUse (Bind bfc n (Pi pfc q argForm dom) sc)
 keepArg KeepRest = KeepRest
 keepArg use = KeepPi use
 
@@ -257,7 +257,7 @@ caseUses _ _ _ _ = KeepRest
 -- updates both the binder and its installed argument position.
 applyUses : Nat -> NatSet -> (ty : Term ns) -> CaseUse ty -> (Term ns, NatSet)
 applyUses _ es ty KeepRest = (ty, es)
-applyUses i es (Bind fc n b sc) (KeepPi rest) =
+applyUses i es (Bind fc n b@(Pi {}) sc) (KeepPi rest) =
   let (sc', out) = applyUses (S i) es sc rest in (Bind fc n b sc', out)
 applyUses i es (Bind fc n (Pi loc Rig1 info dom) sc) (ErasePi rest) =
   let (sc', out) = applyUses (S i) (NatSet.insert i es) sc rest in
