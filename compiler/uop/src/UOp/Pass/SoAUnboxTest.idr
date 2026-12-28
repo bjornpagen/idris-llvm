@@ -10,6 +10,7 @@ import Data.Nat
 import UOp.Arena
 import UOp.Id.Numbered
 import UOp.Pass.ExpandReuse
+import UOp.Pass.InlineUtil
 import UOp.Bits
 import UOp.Check
 import UOp.Eval

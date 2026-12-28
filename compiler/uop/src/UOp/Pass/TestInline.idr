@@ -18,6 +18,7 @@ import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Pass
+import UOp.Pass.DefuncTypes
 import UOp.Pass.Demand
 import UOp.Pass.Inline
 import UOp.Pass.InlineCaf

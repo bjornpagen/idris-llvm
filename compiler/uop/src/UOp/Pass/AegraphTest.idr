@@ -13,6 +13,7 @@ import UOp.Eval
 import UOp.ExtSym
 import UOp.Id.Numbered
 import UOp.Op
+import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Pass.TestPipe
 import UOp.TargetProofs

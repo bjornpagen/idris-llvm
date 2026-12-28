@@ -20,4 +20,4 @@ modules
   , Front.Proofs.Lower.CheckedRewrite
   , Front.Representation.Sequence
   , Front.Lower.Call, Front.Lower.Expr, Front.Lower.Tail
-  , Front.Contract
+  , Front.Contract, Front.Worker

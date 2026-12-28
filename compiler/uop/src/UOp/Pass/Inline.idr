@@ -63,12 +63,6 @@ UMap = SM.SortedMap UOpId
 isSelfCall : FnId -> UOpNode -> Bool
 isSelfCall nm n = maybe False ((== nm) . (.callee)) (directCall n)
 
-eqJust : ((x, y : a) -> Dec (x = y)) -> (m : Maybe a) -> (v : a) -> Maybe (m = Just v)
-eqJust d (Just x) v with (d x v)
-  eqJust d (Just x) x | Yes Refl = Just Refl
-  eqJust d (Just x) v | No _ = Nothing
-eqJust _ Nothing _ = Nothing
-
 -- Non-Unique ownership modes and sealed constructor payloads.
 data OpenMode : OwnershipMode -> Type where
   ModeOwned  : OpenMode Owned
@@ -83,9 +77,9 @@ fieldAllowed : TypeEnv -> {0 m : OwnershipMode} -> OpenMode m -> Ty -> Bool
 fieldAllowed _ ModeOwned t = not (isStrictlyLinearTy t)
 fieldAllowed env ModeBorrow t = isUnboxedScalar t && isSendTy env t
 
-zipExactFst : (ts : List Ty) -> List UOpId -> Maybe (fs : List (Ty, UOpId) ** map Builtin.fst fs = ts)
-zipExactFst [] [] = Just ([] ** Refl)
-zipExactFst (t :: ts) (u :: us) = map (\(fs ** eq) => ((t, u) :: fs ** cong (t ::) eq)) (zipExactFst ts us)
+zipExactFst : (ts : List Ty) -> List UOpId -> Maybe (Subset (List (Ty, UOpId)) (\fs => map Builtin.fst fs = ts))
+zipExactFst [] [] = Just (Element [] Refl)
+zipExactFst (t :: ts) (u :: us) = map (\(Element fs eq) => Element ((t, u) :: fs) (cong (t ::) eq)) (zipExactFst ts us)
 zipExactFst _ _ = Nothing
 
 0 FreshIf : List a -> UOpNode -> Nat -> Nat -> Type
@@ -102,17 +96,19 @@ checkPayload : (rows : ConstructorRows) -> (env : TypeEnv) -> {0 mode : Ownershi
                (sid : Nat) -> (n : UOpNode) -> Nat ->
                Either (Maybe OptDeclineReason) (CheckedPayload rows env mode sid n)
 checkPayload rows env om sid n uses with (n.instr) proof insEq
-  _ | InstConst (CAtom s c) = case decNat s sid of
-    Yes Refl => maybe (Left Nothing) (\rOk => Right (MkPayload c [] rOk ())) (eqJust decEqTyList (fieldsAt rows sid c) [])
-    No _ => Left Nothing
+  _ | InstConst (CAtom s c) with (decNat s sid)
+    _ | No _ = Left Nothing
+    _ | Yes _ with (fieldsAt rows sid c) proof shape
+      _ | Just [] = Right (MkPayload c [] shape ())
+      _ | _ = Left Nothing
   _ | InstCon s c FreshCell with (decNat s sid)
     _ | No _ = Left Nothing
     _ | Yes same with (fieldsAt rows sid c) proof shape
       _ | Nothing = Left Nothing
       _ | Just ts = case zipExactFst ts n.src of
         Nothing => Left Nothing
-        Just ([] ** fe) => Right (MkPayload c [] (trans shape (cong Just (sym fe))) ())
-        Just ((x :: xs) ** fe) =>
+        Just (Element [] fe) => Right (MkPayload c [] (trans shape (cong Just (sym fe))) ())
+        Just (Element (x :: xs) fe) =>
           if uses /= 1 then Left (Just DeclClosMultiUseVal)
           else if not (all (fieldAllowed env om) ts) then Left (Just DeclClosFieldNotAllowed)
           else Right (MkPayload c (x :: xs) (trans shape (cong Just (sym fe))) (trans insEq (cong (\i => InstCon i c FreshCell) same)))
@@ -127,10 +123,6 @@ data ParamArg : (0 rows : ConstructorRows) -> (0 env : TypeEnv) -> Type where
 argFormal : ParamArg rows env -> BlockArg
 argFormal (PassArg a _) = a
 argFormal (OpenArg a _ _ _ _ _) = a
-
-argShape : ParamArg rows env -> Maybe (Nat, Nat)
-argShape (PassArg _ _) = Nothing
-argShape (OpenArg _ sid _ _ (MkPayload c _ _ _) _) = Just (sid, c)
 
 argOpening : ParamArg rows env -> Maybe (Nat, Nat, Nat, OrigConId)
 argOpening (PassArg _ _) = Nothing
@@ -219,7 +211,7 @@ isActiveSlot (PlainSlot _) = False
 isActiveSlot _ = True
 
 SpecCache : Type
-SpecCache = SM.SortedMap SpecKey (Maybe Worker)
+SpecCache = SM.SortedMap SpecKey Worker
 
 InlineSpent : Type
 InlineSpent = SM.SortedMap InlineKey ()
@@ -244,29 +236,48 @@ record Planner (0 s : Type) (rows : ConstructorRows) (env : TypeEnv) where
   nameFor   : FnId -> String
   originals : FnFacts (Maybe (FnGraph, Bool))
   promised  : VisitedView FnId s
-  consumers : STMap FnId s (Maybe (FnGraph, List (ConsumerSlot rows)))
+  consumers : STMap FnId s (Maybe (List (ConsumerSlot rows)))
   emit      : STRef s (SpecCache, List FnGraph, Bound Functions, InlineStats, EditDeltas,
                        SM.SortedMap FnId SpecOrigin, SM.SortedMap FnId (SM.SortedMap UOpId OrigConId), Nat)
   optNotes  : OptNoteLog s
   error     : STRef s (Maybe InlineFailure)
 
-consumerST : {rows : ConstructorRows} -> FnGraph -> ST s (Maybe (FnGraph, List (ConsumerSlot rows)))
+-- The positional index occurs once per self call. A second occurrence of
+-- the same formal must be off-position, which retires it permanently.
+data SlotUse = Watching Nat Nat Nat Bool
+
+consumerST : {rows : ConstructorRows} -> FnGraph -> ST s (Maybe (List (ConsumerSlot rows)))
 consumerST f = do
   Just root <- pure (fastRootRegion f) | Nothing => pure Nothing
-  let (selfs, other) = partition (\n => isSelfCall f.fnId n) f.nodes
-      inv : Nat -> BlockArg -> Maybe (ConsumerSlot rows)
-      inv k (MkBlockArg aid (TSum sid) am) = do
-        om <- openMode am
-        True <- pure (all (\sc => listNth k sc.src == Just aid && count (== aid) sc.src == 1) selfs) | False => Nothing
-        True <- foldlM (\seen, n => if not (elem aid n.src) then pure seen else case n.instr of
-          InstTag => pure True
-          InstField s _ _ => if s == sid then pure True else Nothing
-          _ => Nothing) False other
-          | False => Nothing
-        pure (ObservedSlot (MkBlockArg aid (TSum sid) am) sid om Refl)
-      inv _ _ = Nothing
-      slots = map (\(k, a) => fromMaybe (PlainSlot a) (inv k a)) (zip [0 .. length root.args] root.args)
-  pure (if any isActiveSlot slots then Just (f, slots) else Nothing)
+  let seed : (Nat, BlockArg) -> Maybe (UOpId, SlotUse)
+      seed (k, MkBlockArg aid (TSum sid) _) = Just (aid, Watching k sid 0 False)
+      seed _ = Nothing
+      candidates = mapMaybe seed (indexFrom 0 root.args)
+  False <- pure (null candidates) | True => pure Nothing
+  uses <- fromListNatMap (spanning Builtin.fst emptyBound candidates) candidates
+  calls <- foldListST (\num, n =>
+    if isSelfCall f.fnId n then do
+      forEachST (indexFrom 0 n.src) (\(i, u) => modifyST uses u (\cur => do
+        Watching k sid hits seen <- cur
+        if i == k then Just (Watching k sid (S hits) seen) else Nothing))
+      pure (S num)
+    else do
+      forEachST n.src (\u => modifyST uses u (\cur => do
+        Watching k sid hits _ <- cur
+        let seen = Just (Watching k sid hits True)
+        case n.instr of
+          InstTag => seen
+          InstField s _ _ => if s == sid then seen else Nothing
+          _ => Nothing))
+      pure num) Z f.nodes
+  let classify : BlockArg -> ST s (ConsumerSlot rows)
+      classify a@(MkBlockArg aid (TSum sid) am) = do
+        Just (Watching _ _ hits True) <- lookupST uses aid | _ => pure (PlainSlot a)
+        Just om <- pure (openMode am) | Nothing => pure (PlainSlot a)
+        pure (if hits == calls then ObservedSlot (MkBlockArg aid (TSum sid) am) sid om Refl else PlainSlot a)
+      classify a = pure (PlainSlot a)
+  slots <- mapListST classify root.args
+  pure (if any isActiveSlot slots then Just slots else Nothing)
 
 argument : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> String -> CallScope s ->
            SM.SortedMap UOpId OrigConId -> UOpNode -> ((ConsumerSlot rows, (FormalPath, List OrigConId)), UOpId) -> ST s (ParamArg rows env)
@@ -285,7 +296,7 @@ argument st callerNm scope callerCons site ((ObservedSlot a sid om eq, (_, ancSi
       if admitConOpening origSite ancSites
         then pure (OpenArg a sid origSite om pay eq)
         else pure pass
-argument _ _ _ _ _ ((s, _), u) = pure (PassArg (case s of PlainSlot a => a; ObservedSlot a _ _ _ => a) u)
+argument _ _ _ _ _ ((PlainSlot a, _), u) = pure (PassArg a u)
 
 hasUniqueRgn : FnGraph -> Bool
 hasUniqueRgn f = any (\r => any (\a => a.argMode == Unique) r.args) f.regions
@@ -299,24 +310,24 @@ keepsPromises st orig spec = do
 
 requestSpec : Planner s rows env -> FnGraph -> List (ParamArg rows env) -> ST s (Maybe Worker)
 requestSpec st body args = do
-  snap@(sel, _, _, _, _, origs, conMap, _) <- readSTRef st.emit
+  let slotOps = map argOpening args
+  True <- pure (any isJust slotOps) | False => pure Nothing
+  (sel, ws, end, sts, dlts, origs, conMap, nov) <- readSTRef st.emit
   let calOrigin = fromMaybe (baseOrigin body) (SM.lookup body.fnId origs)
-      slotOps = map argOpening args
       newPat = mergeSpecPatPositional calOrigin.pat calOrigin.slotPaths slotOps
       key = (calOrigin.origFn, newPat)
-  Nothing <- pure (SM.lookup key sel) | Just known => pure known
-  let (_, ws, end, sts, dlts, origs, conMap, nov) = snap
-      (fn, next) = allot end
+  Nothing <- pure (SM.lookup key sel) | Just known => pure (Just known)
+  let (fn, next) = allot end
       w = AtWorker fn (st.nameFor fn)
       calCons = fromMaybe SM.empty (SM.lookup body.fnId conMap)
   Right (made, madeCons) <- specializeST w body args calCons
     | Left err => writeSTRef st.error (Just err) >> pure Nothing
   let MkCompactedMap f carriedCons = compactInlineMap madeCons made
       newOrigin = MkSpecOrigin calOrigin.origFn newPat (extendSlotPositional calOrigin.slotPaths slotOps)
-  if not !(keepsPromises st body f) then writeSTRef st.emit snap >> pure Nothing
+  if not !(keepsPromises st body f) then pure Nothing
     else do
       let d1 = addDeltas dlts ({ clonesCreated := 1, defsAdded := length f.nodes } zeroDeltas)
-      writeSTRef st.emit (SM.insert key (Just w) sel, f :: ws, next, { specsCreated $= S } sts, d1,
+      writeSTRef st.emit (SM.insert key w sel, f :: ws, next, { specsCreated $= S } sts, d1,
                           SM.insert fn newOrigin origs, SM.insert fn carriedCons conMap, S nov)
       pure (Just w)
 
@@ -331,15 +342,15 @@ planBody st edges editedRef held = do
     Just ct <- pure (directCall site) | Nothing => pure ()
     Just (cal, True) <- pure (factAt st.originals ct.callee) | _ => pure ()
     mc <- lookupST st.consumers cal.fnId >>= maybe (consumerST cal >>= (\c => insertST st.consumers cal.fnId c >> pure c)) pure
-    whenJustST mc (\(calBody, calSlots) => whenST (length site.src == length calSlots) $ do
+    whenJustST mc (\calSlots => whenST (length site.src == length calSlots) $ do
       (_, _, _, _, _, origs, conMap, _) <- readSTRef st.emit
-      let calOrigin = fromMaybe (baseOrigin calBody) (SM.lookup calBody.fnId origs)
+      let calOrigin = fromMaybe (baseOrigin cal) (SM.lookup cal.fnId origs)
           callerCons = fromMaybe SM.empty (SM.lookup f.fnId conMap)
       -- Positional check ensures `calOrigin.slotPaths` aligns 1-to-1 with `calSlots` and `site.src`.
       whenST (length calOrigin.slotPaths == length calSlots) $ do
         args <- mapListST (argument st f.fnName scope callerCons site) (zip (zip calSlots calOrigin.slotPaths) site.src)
-        whenST (any (isJust . argShape) args) $ whenJustST !(requestSpec st calBody args) (\w =>
-          emitOptNoteST st.optNotes PassClosureSpec f.fnName (SubjCallee calBody.fnName) (OptApplied AppClosureSpecialized) >>
+        whenJustST !(requestSpec st cal args) (\w =>
+          emitOptNoteST st.optNotes PassClosureSpec f.fnName (SubjCallee cal.fnName) (OptApplied AppClosureSpecialized) >>
           writeSTRef editedRef True >>
           replaceCall edits (retargetCall site w.self (actuals args)))))
   case !(editedCalls edits f) of
@@ -381,76 +392,47 @@ planWorkersWith cfg priorOrigins priorCons priorSpecs p demands observed valid p
         Right ok' <- pure (linkProgram (withBodies p end (bodies ++ map fresh (reverse ws)))) | Left e => pure (Left (PlanFailure e))
         pure (Right (Planned (withBodies p end (bodies ++ map fresh (reverse ws))) ok' pinned rows stats deltas m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))))
 
--- Single-pass indexed join merger (HQ 07:42 & 07:57 UTC): O(1)-merge size-indexed
--- StmtRope/DeclRope with erased tree indices, strictly tail-recursive O(1)-stack
--- flatteners (zero impossible clauses or silent Z truncation), 1 table build, zero
--- dense clears per lookup, lexicographic (liveLeft, pend) worklist termination,
--- fail-closed errors, and 1 final node relabel + region flatten pass.
-data StmtRope : Nat -> Type where
-  SLeaf : List UOpId -> StmtRope 1
-  SCat  : {0 n, m : Nat} -> StmtRope n -> StmtRope m -> StmtRope (S (n + m))
+-- Each join splices one ordered block. Its left statement count determines
+-- the declaration shift on the right, independent of how merges associate.
+-- The erased node count pays for one tail-recursive flattening traversal.
+data JoinRope : Nat -> Nat -> Type where
+  JLeaf : (ss : List UOpId) -> List (Nat, RegionId) -> JoinRope 1 (length ss)
+  JCat  : {0 n, m, b : Nat} -> {a : Nat} ->
+          JoinRope n a -> JoinRope m b -> JoinRope (S (n + m)) (a + b)
 
-data StmtStack : Nat -> Type where
-  SNil  : StmtStack 0
-  SCons : {0 n, m : Nat} -> StmtRope n -> StmtStack m -> StmtStack (n + m)
+data JoinStack : Nat -> Type where
+  JNil  : JoinStack 0
+  JCons : {0 n, m, w : Nat} -> Nat -> JoinRope n w -> JoinStack m -> JoinStack (n + m)
 
-data DeclRope : Nat -> Type where
-  DLeaf : List (Nat, RegionId) -> DeclRope 1
-  DCat  : {0 n, m : Nat} -> DeclRope n -> Nat -> DeclRope m -> DeclRope (S (n + m))
+record LiveRgn where
+  constructor MkLiveRgn
+  0 size  : Nat
+  stmtLen : Nat
+  rope    : JoinRope size stmtLen
+  term    : UOpId
 
-data DeclStack : Nat -> Type where
-  DNil  : DeclStack 0
-  DCons : {0 n, m : Nat} -> Nat -> DeclRope n -> DeclStack m -> DeclStack (n + m)
+initLiveRgn : RegionNode -> LiveRgn
+initLiveRgn rn = MkLiveRgn 1 (length rn.stmts) (JLeaf rn.stmts rn.decls) rn.term
 
-revPush : List a -> List a -> List a
-revPush [] acc = acc
-revPush (x :: xs) acc = revPush xs (x :: acc)
+splice : LiveRgn -> LiveRgn -> LiveRgn
+splice (MkLiveRgn n a l _) (MkLiveRgn m b r t) = MkLiveRgn (S (n + m)) (a + b) (JCat l r) t
 
-record SomeStmtRope where
-  constructor MkStmtRope
-  0 size : Nat
-  rope   : StmtRope size
-
-record SomeDeclRope where
-  constructor MkDeclRope
-  0 size : Nat
-  rope   : DeclRope size
-
-flattenStmts : SomeStmtRope -> List UOpId
-flattenStmts (MkStmtRope n r) = reverse (go n (sizeAccessible n) (replace {p = StmtStack} (plusZeroRightNeutral n) (SCons r SNil)) [])
-  where
-    go : (0 rem : Nat) -> (0 _ : Accessible LT rem) -> StmtStack rem -> List UOpId -> List UOpId
-    go 0 _ SNil acc = acc
-    go (S m) (Access rec) (SCons {m} (SLeaf xs) stk) acc =
-      go m (rec m reflexive) stk (revPush xs acc)
-    go (S ((nl + nr) + m)) (Access rec) (SCons {m} (SCat {n = nl} {m = nr} l r) stk) acc =
-      go ((nl + nr) + m) (rec ((nl + nr) + m) reflexive)
-         (replace {p = StmtStack} (plusAssociative nl nr m) (SCons l (SCons r stk))) acc
-
-flattenDecls : SomeDeclRope -> List (Nat, RegionId)
-flattenDecls (MkDeclRope n r) = reverse (go n (sizeAccessible n) (replace {p = DeclStack} (plusZeroRightNeutral n) (DCons 0 r DNil)) [])
+flattenJoin : LiveRgn -> (List UOpId, List (Nat, RegionId))
+flattenJoin (MkLiveRgn n _ r _) =
+  go n (sizeAccessible n) (replace {p = JoinStack} (plusZeroRightNeutral n) (JCons 0 r JNil)) [] []
   where
     revShift : Nat -> List (Nat, RegionId) -> List (Nat, RegionId) -> List (Nat, RegionId)
     revShift _ [] acc = acc
     revShift base ((i, k) :: ds) acc = revShift base ds ((base + i, k) :: acc)
 
-    go : (0 rem : Nat) -> (0 _ : Accessible LT rem) -> DeclStack rem -> List (Nat, RegionId) -> List (Nat, RegionId)
-    go 0 _ DNil acc = acc
-    go (S m) (Access rec) (DCons {m} base (DLeaf ds) stk) acc =
-      go m (rec m reflexive) stk (revShift base ds acc)
-    go (S ((nl + nr) + m)) (Access rec) (DCons {m} base (DCat {n = nl} {m = nr} l lLen r) stk) acc =
+    go : (0 rem : Nat) -> (0 _ : Accessible LT rem) -> JoinStack rem ->
+         List UOpId -> List (Nat, RegionId) -> (List UOpId, List (Nat, RegionId))
+    go 0 _ JNil ss ds = (reverse ss, reverse ds)
+    go (S m) (Access rec) (JCons {m} base (JLeaf xs ys) stk) ss ds =
+      go m (rec m reflexive) stk (reverseOnto ss xs) (revShift base ys ds)
+    go (S ((nl + nr) + m)) (Access rec) (JCons {m} base (JCat {n = nl} {m = nr} {a} l r) stk) ss ds =
       go ((nl + nr) + m) (rec ((nl + nr) + m) reflexive)
-         (replace {p = DeclStack} (plusAssociative nl nr m) (DCons base l (DCons (base + lLen) r stk))) acc
-
-record LiveRgn where
-  constructor MkLiveRgn
-  stmts   : SomeStmtRope
-  decls   : SomeDeclRope
-  stmtLen : Nat
-  term    : UOpId
-
-initLiveRgn : RegionNode -> LiveRgn
-initLiveRgn rn = MkLiveRgn (MkStmtRope 1 (SLeaf rn.stmts)) (MkDeclRope 1 (DLeaf rn.decls)) (length rn.stmts) rn.term
+         (replace {p = JoinStack} (plusAssociative nl nr m) (JCons base l (JCons (base + a) r stk))) ss ds
 
 -- Tail-recursive path-compressing representative lookup. Clears only touched
 -- bits on both success and failure (zero dense fillSlots clears per lookup).
@@ -567,18 +549,11 @@ simplifyJoinsST fg0 =
             let (InstJump jTgt) = jmp.instr | _ => pure (Right NoMerge)
             True <- pure (jTgt == jr && length jmp.src == length target.args) | False => pure (Right NoMerge)
             True <- ready jmp.src | False => pure (Right NoMerge)
-            let MkStmtRope sn1 sr1 = predBuf.stmts
-                MkStmtRope sn2 sr2 = bodyBuf.stmts
-                MkDeclRope dn1 dr1 = predBuf.decls
-                MkDeclRope dn2 dr2 = bodyBuf.decls
-                newStmts = MkStmtRope (S (sn1 + sn2)) (SCat sr1 sr2)
-                newDecls = MkDeclRope (S (dn1 + dn2)) (DCat dr1 predBuf.stmtLen dr2)
-                newLen = predBuf.stmtLen + bodyBuf.stmtLen
             forEachST (zip target.params jmp.src) (\(p, a) => insertST subst p a >> setBitST removed p)
             setBitST deadTerms predBuf.term
             setBitST deadRgns jr
             insertST homeMap jr predId
-            insertST liveBufs predId (MkLiveRgn newStmts newDecls newLen bodyBuf.term)
+            insertST liveBufs predId (splice predBuf bodyBuf)
             pushedRef <- newSTRef False
             whenJustST !(lookupST nm bodyBuf.term) (\bTerm => case bTerm.instr of
               InstJump nextJ => do
@@ -644,8 +619,7 @@ simplifyJoinsST fg0 =
                         Just p => map (map Just) (hOf p)
                       Right p' <- pure mp | Left err => pure (Left err)
                       buf <- lookupNatMapOr liveBufs r.rgnId (initLiveRgn r)
-                      let flatS = flattenStmts buf.stmts
-                          flatD = flattenDecls buf.decls
+                      let (flatS, flatD) = flattenJoin buf
                       ds <- filterListST (\(_, k) => map not (testBitST deadRgns k)) flatD
                       rebuildRgns rest (MkRegionNode r.rgnId p' r.kind r.args ds flatS buf.term :: acc)
               Right nds' <- relabelAll fg0.nodes [] | Left err => pure (Left err)

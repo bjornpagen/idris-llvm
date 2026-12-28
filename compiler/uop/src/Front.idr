@@ -23,6 +23,7 @@ import Front.Builder
 import Front.Diag
 import Front.Lower.Unify
 import Front.Prims.Types
+import Front.Worker
 import Hash.KT128
 import Idris.Snapshot
 import UOp.Arena

@@ -105,7 +105,8 @@ public export
 IncomingIssuer : Type
 IncomingIssuer = (o : KernelOrder) -> (g : FnGraph) ->
   IO (Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
-    (\src => ((src.input.mod = kernelModule g [], src.intent.artifact = EmitKernel (generalKernel g) o), Permission src))))
+    (\src => ((src.input.mod = kernelModule (sourceGraph (generalKernel g)) [],
+               src.intent.artifact = EmitKernel (generalKernel g) o), Permission src))))
 
 export
 lowerForTarget : IncomingIssuer -> (p : GpuProfileId) -> DecideTheorem -> IO (Tested (GpuKernelSpec p))

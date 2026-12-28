@@ -96,16 +96,6 @@ emitBitonicTop8Router ks st0 =
 blackwellProofBundle =
   (Refl, Refl, Refl, Refl, Refl, Refl, Refl, \_ => Refl, \_ => Refl, tcgen05DenseRejects16x16x16, tcgen05DenseKNotSparseK)
 
--- 2. Contract & Helper Utilities (Zero List/Vect Overload Ambiguity)
-
-allList : (a -> Bool) -> List a -> Bool
-allList _ []        = True
-allList p (x :: xs) = p x && allList p xs
-
-natRange : Nat -> List Nat
-natRange Z     = []
-natRange (S k) = natRange k ++ [k]
-
 countInfix : String -> String -> Nat
 countInfix needle hay = length (filter (isInfixOf needle) (lines hay))
 
@@ -207,27 +197,27 @@ simE4M3Word w =
 export
 runDequantSimSuite : Tested (List String)
 runDequantSimSuite =
-  let all16 : List Bits8 = map cast (natRange 16)
-      all256 : List Bits8 = map cast (natRange 256)
+  let all16 : List Bits8 = map cast (the (List Nat) [0..15])
+      all256 : List Bits8 = map cast (the (List Nat) [0..255])
       finiteE4 : List Bits8 = filter (\b => b /= 0x7F && b /= 0xFF) all256
       words : List Bits32 = [0x76543210, 0xFEDCBA98, 0x89018901, 0x08192A3B, 0x4C5D6E7F, 0xFFFFFFFF, 0x00000000]
   in traverse id
        [ assertEq "ALL 16 E2M1 codes bit-exact via ((b&8)<<12)|((b&7)<<9) * 2^14 (incl. -0.0, +-0.5)" True
-           (allList (\b => simE2M1ShiftOne b == e2m1SpecFp16 b) all16)
+           (all (\b => simE2M1ShiftOne b == e2m1SpecFp16 b) all16)
        , assertEq "ALL 16 E2M1 FP16 encodings obey low-byte-zero identity" True
-           (allList (\b => (e2m1SpecFp16 b .&. 0xFF) == 0) all16)
+           (all (\b => (e2m1SpecFp16 b .&. 0xFF) == 0) all16)
        , assertEq "MXFP4 shift+scale 8-nibble packed simulation bit-exact across 7 stress words" True
-           (allList (\w => simMxf4ShiftWord w == specMxf4Word w) words)
+           (all (\w => simMxf4ShiftWord w == specMxf4Word w) words)
        , assertEq "MXFP4 prmt.b32 LUT (0x3E3C3800/0x46444240) simulation bit-exact across 7 stress words" True
-           (allList (\w => simMxf4PrmtLutWord w == specMxf4Word w) words)
+           (all (\w => simMxf4PrmtLutWord w == specMxf4Word w) words)
        , assertEq "Marlin INT4 lop3 0xEA mantissa fabrication exact across all 16 codes (0..15)" True
-           (allList (\b => let w : Bits32 = cast b in
+           (all (\b => let w : Bits32 = cast b in
              (simLop3EA w marlinMaskLo marlinC6400 .&. 0xFFFF) == (0x6400 + w)
              && (simLop3EA (shiftL w 4) marlinMaskHi marlinC6400 .&. 0xFFFF) == (0x6400 + w * 16)) all16)
        , assertEq "FP8 E5M2 2x prmt.b32 bit-exact across ALL 256 encodings" True
-           (allList (\b => let w : Bits32 = cast b in (simPrmtB32 w 0 0x1404 .&. 0xFFFF) == shiftL w 8) all256)
+           (all (\b => let w : Bits32 = cast b in (simPrmtB32 w 0 0x1404 .&. 0xFFFF) == shiftL w 8) all256)
        , assertEq "FP8 E4M3FN 8-int + 2x 0x5C00 mul bit-exact across ALL 254 finite encodings" True
-           (allList (\b => let [h0, _] = simE4M3Word (cast b) in (h0 .&. 0xFFFF) == cast (e4m3SpecFp16 b)) finiteE4)
+           (all (\b => let [h0, _] = simE4M3Word (cast b) in (h0 .&. 0xFFFF) == cast (e4m3SpecFp16 b)) finiteE4)
        ]
 
 -- 4. Pure Idris 0-SMEM Warp Bitonic Top-8 / 256 Router Simulator & Reference Oracle
@@ -273,7 +263,7 @@ checkRouterCase : (Nat -> Bits32) -> Bool
 checkRouterCase scoreAt =
   let inp = mkLanes256 scoreAt; out = simWarpBitonicTop8 inp
       want = oracleTop8 (concatMap toList (toList inp))
-  in allList (\lane => toList lane == want) (toList out)
+  in all (\lane => toList lane == want) out
 
 lcg32 : Bits32 -> Bits32
 lcg32 x = x * 1664525 + 1013904223
@@ -281,20 +271,20 @@ lcg32 x = x * 1664525 + 1013904223
 export
 runRouterSimSuite : Tested (List String)
 runRouterSimSuite =
-  let zeroOneOk = allList (\mask =>
+  let zeroOneOk = all (\mask =>
                     isSortedDesc (toList (simNet8 localSort8Net
-                      (Data.Vect.Fin.tabulate (\i => shr32 (cast mask) (finToNat i) .&. 1))))) (natRange 256)
+                      (Data.Vect.Fin.tabulate (\i => shr32 (cast mask) (finToNat i) .&. 1))))) (the (List Nat) [0..255])
       tiedIds   = map (\k => minus 255 (cast {to=Nat} (k .&. 0xFF)))
                       (toList (index 0 (simWarpBitonicTop8 (mkLanes256 (\_ => 0x3F800000)))))
       mixedOk   = checkRouterCase (\i => if i < 20 then 0xBF800000 else if i < 40 then 0x40000000
                                          else if i == 255 then 0x40400000 else 0x80000000)
       monoOk    = checkRouterCase (\i => 0xC0000000 + cast (i * 0x1000))
                   && checkRouterCase (\i => 0x3F800000 + cast (i * 0x2000))
-      randOk    = allList (\seed => checkRouterCase (\i =>
+      randOk    = all (\seed => checkRouterCase (\i =>
                     let h = lcg32 (cast seed * 977 + cast i * 31337 + 1)
                     in if (cast {to=Bits32} seed .&. 3) == 0 then 0x3F800000 .|. (h .&. 0x000F0000)
                        else (h .&. 0x80000000) .|. shiftL (120 + (shiftR h 24 .&. 15)) 23 .|. (h .&. 0x007FFF00)))
-                    (natRange 16)
+                    (the (List Nat) [0..15])
   in traverse id
        [ assertEq "localSort8Net Zero-One Principle exhaustive check (all 256 binary 8-vectors)" True zeroOneOk
        , assertEq "Top-8/256 router all-256-tied deterministic tie-break == [0..7]" [0,1,2,3,4,5,6,7] tiedIds
