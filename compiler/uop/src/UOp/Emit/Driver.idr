@@ -734,6 +734,10 @@ ensureDirExists dir = unless !(exists dir) $ do
 runStep : String -> List String -> Build String
 runStep label = MkEitherT . map (mapFst ToolFailed) . runCommand label ""
 
+-- Stop the clock before propagating a failed build step.
+traceBuild : TimeTracer -> String -> String -> List (String, String) -> Build a -> Build a
+traceBuild tr name cat detail act = MkEitherT (traceIO tr name cat detail (runEitherT act))
+
 buildCguJob : Stage work EmitExe -> CguShard -> ParallelJob
 buildCguJob opts sh =
   let env = opts.env
@@ -940,7 +944,7 @@ compileShards work opts action actual granted = do
           bounds : StackReport -> (Nat, Nat)
           bounds r = builtStackPlan tp r.maxStackBytes r.maxFrameBytes
           compile : List ParallelJob -> Build ()
-          compile tasks = traceIO opts.tracer "driver.compile_cgus" "driver"
+          compile tasks = traceBuild opts.tracer "driver.compile_cgus" "driver"
                             [("cgus", show (length jobs))] (MkEitherT . map (mapFst ToolFailed) . runJobs grant $ tasks)
           unlinkIr : Build ()
           unlinkIr = traverse_ (\sh => ignore (removeFile (unitPath opts.dir sh ".ll"))) units
@@ -970,7 +974,7 @@ compileShards work opts action actual granted = do
                 measure dir log = do
                   captures <- linkedFrames opts.env (stackPlan work) cache dir log
                   liftEither (chargeFrames work opts captures)
-            log <- traceIO opts.tracer "driver.thinlto_link" "driver" [("cgus", show (length jobs))]
+            log <- traceBuild opts.tracer "driver.thinlto_link" "driver" [("cgus", show (length jobs))]
                      (runStep "clang(thinlto+lld)" (cmd thin))
             charge <- measure objects log
             if bounds charge.report == bounds initial then pure charge else do
@@ -1023,6 +1027,7 @@ runBuild : Build a -> IO a
 runBuild build = runEitherT build >>= either stop pure
   where
     stop : CompileError -> IO a
+    stop (CheckerFailed status text) = ignore (fPutStrLn stderr text) >> exitWith status
     stop (MiddleEnd (ErrRefusal d)) = ignore (fPutStrLn stderr (formatDiag d)) >> exitWith (ExitFailure 3)
     stop e = ignore (fPutStrLn stderr ("idris-llvm: error: " ++ show e)) >> exitWith (ExitFailure 1)
 
@@ -1164,16 +1169,17 @@ outputFile env =
 
 -- Compare directory identities even when neither basename exists yet.
 -- Existing aliases must also be disjoint as files. Reject symlink sinks.
-distinctOutputs : Environment -> Build ()
-distinctOutputs env = do
-  let cli = env.cli
-      req = case cli.delivery of GenerateCode (Just (_,p)) => Just p; _ => Nothing
+distinctFiles : Parsed -> Maybe FileName -> List String -> Build ()
+distinctFiles cli output sources = do
+  let req = case cli.delivery of GenerateCode (Just (_,p)) => Just p; _ => Nothing
       notes = case cli.optNotes of OptNotesFile p _ => Just p; _ => Nothing
-      files = catMaybes [map (.text) (outputFile env), req, notes, map (.text) cli.timeTrace]
+      files = catMaybes [map (.text) output, req, notes, map (.text) cli.timeTrace]
   for_ files $ \p => do
     different cli.inputPath p
     ignore (runStep "output path must not be a symlink" ["/bin/test","!","-L",p])
   disjoint files
+  for_ cli.timeTrace $ \path => do
+    when !(exists path.text) (traverse_ (apart path.text) sources)
   where
     apart : String -> String -> Build ()
     apart x y = ignore (runStep "overlapping compiler paths" ["/bin/test","!",x,"-ef",y])
@@ -1185,6 +1191,22 @@ distinctOutputs env = do
     disjoint : List String -> Build ()
     disjoint [] = pure ()
     disjoint (p :: ps) = traverse_ (different p) ps *> disjoint ps
+
+-- A checker-only command has no implicit executable destination.
+export
+inspectOutputs : CompileCli -> List String -> Build ()
+inspectOutputs (Command cli) sources =
+  when (isJust cli.timeTrace) (distinctFiles cli Nothing sources)
+
+-- A package rename changes the input, invalidating the old path check.
+export
+data Outputs : BuildInputs -> Type where
+  Distinct : Outputs i
+
+export
+distinctOutputs : (i : BuildInputs) -> List String -> Build (Outputs i)
+distinctOutputs (Admitted env _ _) sources =
+  Distinct <$ distinctFiles env.cli (outputFile env) sources
 
 -- Stack accounting alone cannot release a product. The only issuer
 -- also completes the post-link steps for this particular private path.
@@ -1201,7 +1223,7 @@ prepareArtifact work job = Evidence (Ready job) build
       let cli = job.env.cli
           tp = job.env.profile
           path = productPath job
-      onNativeLink job.action $ when (cli.debugInfo && tp.isDarwin) $ ignore $ traceIO job.tracer "driver.dsymutil" "driver" []
+      onNativeLink job.action $ when (cli.debugInfo && tp.isDarwin) $ ignore $ traceBuild job.tracer "driver.dsymutil" "driver" []
         (runStep "dsymutil" ["/usr/bin/dsymutil", "--oso-prepend-path", job.dir, path, "-o", path ++ ".dSYM"])
       onNativeLink job.action $ when (isTaggedMacTarget tp.targetId) $ do
           let plist = job.dir ++ "/module.plist"
@@ -1255,10 +1277,9 @@ Translation : (0 i : BuildInputs) -> CheckedWorld -> Type
 Translation i w = AdmittedSource i.profile.hw i.leaves (execution i) w
 
 export
-runModuleTraced : TimeTracer -> (i : BuildInputs) -> Exists (Translation i) -> Build ()
-runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element src agreement)) = do
+runModuleTraced : TimeTracer -> (i : BuildInputs) -> (0 paths : Outputs i) -> Exists (Translation i) -> Build ()
+runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Element src agreement)) = do
   let 0 exact = Builtin.fst agreement
-  distinctOutputs env
   Just permission <- authorizeOutput env.profile.hw env.cli.outputPath src | Nothing => pure ()
   when env.options.dumpUir $ putStr (printModuleAscii src.input.mod)
   let cli = env.cli
@@ -1289,7 +1310,7 @@ runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element
                 [("fns", show (length mod.fns))] (\() => distribute src (llvmOptions src env.profile imports planned) image)
       reactor <- reactorFrames env.tools env.imports
       withScratch (outputFile env) $ \dir => do
-        Because written <- traceIO tracer "llvm.emit_write_shards" "llvm"
+        Because written <- traceBuild tracer "llvm.emit_write_shards" "llvm"
           [("cgus", show (length (codeUnits (partitionPlan work))))] (stageLlvm src.product (llvmOptions src env.profile imports planned) image work dir).snd
         deliver work (Staging env providers exact Refl action Refl src.intent.programName Refl tracer dir written reactor)
 

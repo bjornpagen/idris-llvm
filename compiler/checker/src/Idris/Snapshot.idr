@@ -5,10 +5,12 @@ module Idris.Snapshot
 
 import Core.BuildKey
 import Core.Case.CaseTree
+import Core.Context.Log
 import Core.Directory
 import Core.Env
 import Core.Normalise
 import Core.Normalise.Run
+import Core.Trace
 import Core.TT.Binder
 import Core.TT.Term
 import Core.Value
@@ -732,25 +734,25 @@ collectClosure files idents root rootKey = do
 loadRoot : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
            (root : Maybe ModuleIdent) -> Options -> Ref Interned Idents -> ModuleFiles -> Core (Reload root)
 loadRoot Nothing _ _ _ = pure ()
-loadRoot (Just root) opts ids settled = do
+loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] $ do
   files <- newRef Files settled
   update Ctxt { files := files, options := opts, gamma->idents := ids }
   u <- newRef UST initUState
   main <- settledFile files EmptyFC root
   InBuild <- pure main.foundIn | _ => throw (ModuleNotFound EmptyFC root)
-  ignore (readAsMain root main.file)
+  ignore $ traceCore "checker.read_main" "checker" [] (readAsMain root main.file)
   defs <- get Ctxt
   ready <- get Files @{files}
   Just rootKey <- pure (settledKey ready root) | Nothing => throw (ModuleNotFound EmptyFC root)
-  rawClosure <- collectClosure files ids root rootKey
+  rawClosure <- traceCore "checker.collect_closure" "checker" [] (collectClosure files ids root rootKey)
   let images = SortedMap.fromList (map (\(m, k, cf, img) => ((m, k), (cf.foundIn, img))) rawClosure)
       closure = map (\(m, k, cf, _) => (m, k, cf.foundIn)) rawClosure
   -- Collect immutable slots and local sources (InBuild only) in one pass per producer.
-  (slots, localSourcesRev) <-
+  (slots, localSourcesRev) <- traceCore "checker.load_producers" "checker" [] $
     foldC (loadProducer files ids defs.gamma) (Slots IntMap.empty NameMap.empty 0 IntMap.empty, []) rawClosure
   let localSources = reverse localSourcesRev
   -- Collect primitives separately (never inside slots/Declaration).
-  prims <- collectPrims defs.gamma
+  prims <- traceCore "checker.primitives" "checker" [] (collectPrims defs.gamma)
   issue rootKey images closure slots prims localSources defs.externalHoleSites
   where
     foldC : (a -> b -> Core a) -> a -> List b -> Core a
@@ -853,8 +855,8 @@ checkSnapshot : {auto c : Ref Ctxt Defs} ->
                 (primaryRoot : Maybe ModuleIdent) ->
                 List (ModuleIdent, Maybe FileName) ->
                 Core (CheckedSnapshot (Reload primaryRoot))
-checkSnapshot snap policy obs memCache primaryRoot roots = do
-  mods <- walkSnapshot snap roots
+checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.snapshot" "checker" [] $ do
+  mods <- traceCore "checker.plan" "checker" [] (walkSnapshot snap roots)
   -- Header parsing may record warnings into Ctxt before per-module checking;
   -- clear so each module owns its own warning lifecycle cleanly.
   update Ctxt { warnings := [] }
@@ -881,10 +883,14 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
       setCurrentElabSource m.modSource
       let isRoot = maybe (SortedSet.contains m.modIdent rootSet) (== m.modIdent) primaryRoot
       defs0 <- get Ctxt
-      depEntries <- traverse resolveDep m.modImports
+      let details = case defs0.options.session.sessionTracer of
+                      TracerOff => []
+                      _ => [("file", m.modFile)]
+      depEntries <- traceCore "checker.dependencies" "checker" details (traverse resolveDep m.modImports)
       let effNativeKey = combineNativeKeys snap.nativeSourceKey defs0.options.session.nativeSourceKey
           litCls  = classifyLitSource m.modFile
-      bkey <- computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries
+      bkey <- traceCore "checker.build_key" "checker" details $
+                computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries
       ttcFile <- moduleFileName m.modIdent "ttc"
       slot <- moduleNumber defs0.files m.modIdent
       -- Settle the source's own inputs, never a key supplied by its cache.
@@ -895,7 +901,9 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
             { found $= IntMap.insert slot.number (MkCheckedFile src InBuild slot)
             , images $= IntMap.insert slot.number image
             , settled $= IntMap.insert slot.number (Just (buildKeyDigest bkey)) }
-      case !(reuse snap policy obs memCache isRoot m bkey depDigs ttcFile st) of
+      hit <- traceCore "checker.reuse" "checker" details $
+               reuse snap policy obs memCache isRoot m bkey depDigs ttcFile st
+      case hit of
         Just (src, file, next) => do
           settle src file
           stepMods rootSet (S num) totalLen ms decls ws next
@@ -912,7 +920,8 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
                 = case policy of
                     PublishDisk => msgPrefix <++> "Building" <++> buildMsg
                     PublishSessionOnly => pretty0 m.modIdent
-          (errs, pdecls) <- processMod m.modFile banner m.modSource m.modIdent
+          (errs, pdecls) <- traceCore "checker.process" "checker" details $
+                               processMod m.modFile banner m.modSource m.modIdent
           when (null errs && isRoot) $
             whenJust obs.needGoals reportGoals
           curDefs <- get Ctxt
@@ -928,7 +937,7 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
             [] => do
               syn <- get Syn
               let decls' = if isRoot then concatMap declarationNames pdecls else decls
-              case policy of
+              traceCore "checker.publish" "checker" details $ case policy of
                 PublishDisk => do
                   makeBuildDirectory m.modIdent
                   src <- writeToTTCWithKey syn ttcFile bkey depDigs hadWarns

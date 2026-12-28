@@ -7,6 +7,7 @@ module UOp.Emit.Error
 import Concurrent.Process
 import public Control.Monad.Either
 import Data.String
+import System
 import System.File
 import UOp.Arena
 import UOp.Contract
@@ -106,6 +107,7 @@ Show Place where
 public export
 data CompileError
   = MiddleEnd PipelineError | BrokenGraph AdmitError
+  | CheckerFailed ExitCode String
   | StaleRequest String
   | FileFailed FileUse FileError | NotWritable String RequestError | NoPlace Place | NoSpace Int | OutputIsDirectory String
   | ToolFailed ToolFailure | BadBudget BudgetError | NoBudget | BadCache
@@ -121,6 +123,7 @@ data CompileError
 
 export
 Show CompileError where
+  show (CheckerFailed _ text) = text
   show (MiddleEnd e)          = "middle-end failed: " ++ show e
   show (BrokenGraph e)        = show e
   show (StaleRequest path)    = "request differs from the current checked translation: " ++ path

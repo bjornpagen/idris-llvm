@@ -4,6 +4,7 @@ module Core.Context.Log
 
 import public Core.Context
 import Core.Options
+import Core.Trace
 
 import Data.String
 
@@ -136,3 +137,41 @@ logTime lvl str act
            let header = "TIMING " ++ replicate lvl '+' ++ ifThenElse (0 < lvl) " " ""
            putStrLn $ header ++ str ++ ": " ++ showSeconds time
          pure res
+
+-- Retain just the session tally across the action. A context reset replaces
+-- the definitions but preserves that cell, including work done before a throw.
+export
+traceCore : {auto c : Ref Ctxt Defs} ->
+            (name : String) -> (category : String) -> (details : List (String, String)) ->
+            Core a -> Core a
+traceCore name category details act = do
+  defs <- get Ctxt
+  case defs.options.session.sessionTracer of
+    TracerOff => act
+    tracer => measure tracer defs.gamma.workDone
+  where
+    measure : TimeTracer -> Ref Tally WorkDone -> Core a
+    measure tracer tally = do
+      before <- get Tally @{tally}
+      start <- coreLift nowMicros
+      result <- breakpointCore act
+      end <- coreLift nowMicros
+      after <- get Tally @{tally}
+      let outcome = case result of
+                      Left _ => [("outcome", "throw")]
+                      Right _ => []
+      coreLift $ recordSpanUs tracer name category start end $
+        [ ("searches", show (minus after.searches before.searches))
+        , ("coverageTrees", show (minus after.coverageTrees before.coverageTrees))
+        , ("typeDecodes", show (minus after.typeDecodes before.typeDecodes))
+        , ("definitionRuns", show (minus after.definitionRuns before.definitionRuns))
+        , ("constraintJoinWork", show (minus after.constraintJoinWork before.constraintJoinWork))
+        ] ++ outcome ++ details
+      either throw pure result
+
+-- Only module phases enter the trace. Declaration-level logTime calls still
+-- obey the standalone checker's CPU timing level.
+export
+logPhase : {auto c : Ref Ctxt Defs} ->
+           String -> Nat -> Lazy String -> Core a -> Core a
+logPhase name lvl label act = traceCore name "checker" [] (logTime lvl label act)

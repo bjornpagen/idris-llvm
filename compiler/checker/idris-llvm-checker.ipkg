@@ -54,6 +54,7 @@ modules =
     Core.Primitives.Host,
     Core.Primitives.Names,
     Core.Reflect,
+    Core.Trace,
     Core.TT,
     Core.TT.Binder,
     Core.TT.Primitive,

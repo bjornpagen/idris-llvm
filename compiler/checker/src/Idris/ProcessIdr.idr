@@ -6,6 +6,7 @@ module Idris.ProcessIdr
 -- that elaborates must load Core.AutoSearch, which nothing else imports.
 import Core.AutoSearch
 import Core.BuildKey
+import Core.Context.Log
 import Core.Directory
 import Core.Env
 import Core.Name.Naturals
@@ -305,7 +306,7 @@ processMod sourceFileName msg sourcebytes origin
 
         iputStrLn msg
         Right (ws, uses, spelling, mod) <-
-            logTime 2 ("Parsing " ++ sourceFileName) $
+            logPhase "checker.parse" 2 ("Parsing " ++ sourceFileName) $
               runParserBytes (PhysicalIdrSrc origin)
                              (isLitFile sourceFileName)
                              False
@@ -330,7 +331,7 @@ processMod sourceFileName msg sourcebytes origin
         -- read import ttcs in full here
         -- Note: We should only import .ttc - assumption is that there's
         -- a phase before this which builds the dependency graph
-        logTime 2 "Reading imports" $ do
+        logPhase "checker.imports" 2 "Reading imports" $ do
            traverse_ (readImport False) allImports
            holdProgram mod.headerLoc (map path allImports)
 
@@ -338,10 +339,10 @@ processMod sourceFileName msg sourcebytes origin
         update Ctxt { currentNS := miAsNamespace ns, ownNS := owner }
         provider <- coreLift (naturalProvider owner sourcebytes)
         update ROpts { naturalSource := provider }
-        errs <- logTime 2 "Processing decls" $
+        errs <- logPhase "checker.declarations" 2 "Processing decls" $
                     processDecls (decls mod)
         when (null errs) finishHoles
-        totErrs <- logTime 3 ("Totality check overall")
+        totErrs <- logPhase "checker.totality" 3 "Totality check overall"
                     getTotalityErrors
         pure (errs ++ totErrs, decls mod))
           (\err => pure ([err], []))

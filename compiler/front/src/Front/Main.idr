@@ -5,6 +5,7 @@
 module Front.Main
 
 import Core.Context
+import Core.Context.Log
 import Core.Core
 import Core.Directory
 import Core.FC
@@ -104,16 +105,17 @@ prepare cfg inputPath = do
 
 -- Each root has its own checker. A generated binding cannot grant
 -- permission for an extern pragma in the application.
-freshChecker : VerbosityLvl ->
+freshChecker : TimeTracer -> VerbosityLvl ->
                ({auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} -> Core a) -> Core a
-freshChecker level run = do
+freshChecker tracer level run = do
   c <- newRef Ctxt !initDefs
+  updateSession { sessionTracer := tracer }
   s <- newRef Syn initSyntax
   o <- newRef ROpts (defaultOpts level)
   run
 
-compileBinding : SourceOptions -> String -> RustPackage -> Core ()
-compileBinding cfg dir pkg = freshChecker ErrorLvl $ do
+compileBinding : TimeTracer -> SourceOptions -> String -> RustPackage -> Core ()
+compileBinding tracer cfg dir pkg = freshChecker tracer ErrorLvl $ do
   configureLibraries cfg
   parts <- traverse intern (forget (Data.String.split (== '.') pkg.rootModule))
   let root = nsAsModuleIdent (nsOf parts)
@@ -136,7 +138,8 @@ rustBindings inputs = whenJust inputs.bindings $ \native => do
     buildBinding pkg = do
       dirs <- getDirs
       let dir = rustBuildDir dirs.build_dir pkg.digest
-      compileBinding inputs.options dir pkg
+      session <- getSession
+      compileBinding session.sessionTracer inputs.options dir pkg
       addPackageDir (MkPackageDir pkg.rootModule Nothing (dir </> "ttc"))
 
 readSource : List String -> IO (Either FileError SourceBuf)
@@ -149,8 +152,8 @@ readSource acc = do
 
 -- Checking a draft neither publishes a TTC nor asks the backend for a
 -- representable entry point. The checker still checks every declaration.
-checkDraft : BuildInputs -> String -> Core (Either FrontErr ())
-checkDraft inputs input = freshChecker ErrorLvl $ do
+checkDraft : TimeTracer -> BuildInputs -> String -> Core (Either FrontErr ())
+checkDraft tracer inputs input = freshChecker tracer ErrorLvl $ do
   catch (do
     origin <- prepare inputs.options input
     rustBindings inputs
@@ -159,7 +162,7 @@ checkDraft inputs input = freshChecker ErrorLvl $ do
         report = \fc, name, locals, ty => do
           goal <- showGoal fc name locals ty
           coreLift (putStrLn goal)
-    ignore (checkSource (Just report) origin input bytes)
+    ignore $ traceCore "front.elaborate" "front" [("file", input)] (checkSource (Just report) origin input bytes)
     pure (Right ()))
     (\err => Left <$> errorToRefusal inputs.options err)
 
@@ -175,13 +178,14 @@ loadContract origin input bytes = do
 
 -- Errors and spans are delivered on the same channel as a successful
 -- projection. A failed elaboration cannot publish a stale signature.
-checkInterface : BuildInputs -> String -> Core (Either FrontErr ())
-checkInterface inputs input = freshChecker ErrorLvl $ do
+checkInterface : TimeTracer -> BuildInputs -> String -> Core (Either FrontErr ())
+checkInterface tracer inputs input = freshChecker tracer ErrorLvl $ do
   origin <- prepare inputs.options input
   catch (do
     rustBindings inputs
     Right bytes <- coreLift (readSource []) | Left err => throw (FileErr input err)
-    (world ** (contract, dependencies)) <- loadContract origin input bytes
+    (world ** (contract, dependencies)) <- traceCore "front.elaborate" "front" [("file", input)]
+                                          (loadContract origin input bytes)
     let gd = opDef (fst (head (rootDecls contract)))
         root = worldRoot world
     audited <- bindL (auditSource root gd) (const (auditAfterLower root gd))
@@ -203,65 +207,56 @@ checkProduct MainProgram PublicLibrary path =
           "compile a library with --library or select a native target")
 checkProduct _ _ _ = Right ()
 
-beginSpan : TimeTracer -> Core Integer
-beginSpan TracerOff = pure 0
-beginSpan _         = coreLift nowMicros
-
-endSpan : TimeTracer -> String -> String -> List (String, String) -> Integer -> Core ()
-endSpan TracerOff _ _ _ _ = pure ()
-endSpan tr name cat detail t0 = do
-  t1 <- coreLift nowMicros
-  coreLift (recordSpanUs tr name cat t0 t1 detail)
-
-lowerSource : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> TimeTracer ->
+lowerSource : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
               (inputs : BuildInputs) -> String -> (w : CheckedWorld ** Entry w) ->
               Core (Either FrontErr (Exists (Translation inputs)))
-lowerSource tracer inputs path (world ** entry) = do
-  tLow <- beginSpan tracer
+lowerSource inputs path (world ** entry) = traceCore "front.lower" "front" [] $ do
   result <- bindL (issueProviders inputs world) (lowerModule inputs world entry path)
-  endSpan tracer "front.lower" "front" [] tLow
   pure (map (Evidence world) result)
 
 compileFile : TimeTracer -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
               Core (Either FrontErr (Exists (Translation inputs)))
-compileFile tracer inputs product inputPath buildDir = freshChecker ErrorLvl $ do
+compileFile tracer inputs product inputPath buildDir = freshChecker tracer ErrorLvl $ do
   catch (do
     Right () <- pure (checkProduct product (targetProduct inputs.profile) inputPath)
       | Left err => pure (Left err)
     mainMod <- prepare inputs.options inputPath
     setBuildDir buildDir
     rustBindings inputs
-    tElab <- beginSpan tracer
-    entry <- the (Core (w : CheckedWorld ** Entry w)) $ case product of
+    entry <- traceCore "front.elaborate" "front" [("file", inputPath)] $
+             the (Core (w : CheckedWorld ** Entry w)) $ case product of
       PublicLibrary => do
         Right bytes <- coreLift (sourceFromFile inputPath) | Left err => throw (FileErr inputPath err)
         (w ** (api, _)) <- loadContract mainMod inputPath bytes
         pure (w ** Library api)
       MainProgram => map (\w => (w ** Program)) (Idris.ModTree.buildMain mainMod inputPath [])
-    endSpan tracer "front.elaborate" "front" [("file", inputPath)] tElab
-    lowerSource tracer inputs inputPath entry)
+    lowerSource inputs inputPath entry)
     (\err => Left <$> errorToRefusal inputs.options err)
 
 -- Only the lowered program and resolved installation paths survive the
 -- session. The linker runs in the caller's directory, as for source files.
 compilePackage : TimeTracer -> PackageAction -> BuildInputs ->
-                 Core (Either FrontErr (Maybe (i : BuildInputs ** Exists (Translation i)), Core ()))
-compilePackage tracer cmd inputs = freshChecker InfoLvl $ do
+                 Core (Either FrontErr (Maybe (i : BuildInputs ** Exists (Translation i)), List String, Core ()))
+compilePackage tracer cmd inputs = freshChecker tracer InfoLvl $ do
   let file = inputs.command.inputPath
   catch (withCtxt $ do
     configureInput inputs.options
-    tPkg <- beginSpan tracer
-    (pkg, program) <- buildPackage file (rustBindings inputs)
-    endSpan tracer "front.build_package" "front" [("pkg", file)] tPkg
-    publish <- case cmd of
+    (pkg, program) <- traceCore "front.build_package" "front" [("pkg", file)] (buildPackage file (rustBindings inputs))
+    install <- case cmd of
       BuildPackage => pure (pure ())
       InstallPackage => prepareInstall pkg
+    sources <- case tracer of
+      TracerOff => pure []
+      TracerOn {} => do
+        dir <- getWorkingDir
+        pure (map (\(_, src) => dir </> src) (maybe pkg.modules (:: pkg.modules) pkg.mainmod))
+    let publish = traceCore "front.publish_pkg" "front" [] install
     case program of
-      Nothing => pure (Right (Nothing, publish))
+      Nothing => pure (Right (Nothing, sources, publish))
       Just app => do
         let out = namedOutput app.destination inputs
-        map (\source => (Just (out ** source), publish)) <$>
-          lowerSource tracer out app.sourceFile (app.world ** Program))
+        map (\source => (Just (out ** source), sources, publish)) <$>
+          lowerSource out app.sourceFile (app.world ** Program))
     (\err => Left <$> errorToRefusal inputs.options err)
 
 resolveOutputPath : String -> IO String
@@ -290,46 +285,68 @@ packageError err = "fatal: package build failed: " ++ case err of
   UserError text => text
   _ => show (getErrorLoc err)
 
--- The checker reports its own failures, and nothing of the build has started.
+-- Preserve the checker's diagnostic and status through the build boundary.
 checked : (Error -> String) -> ExitCode -> Core (Either FrontErr a) -> Build a
-checked render code act = liftIO $ coreRun act (stop code . render)
-  (either (\e => stop (frontErrExit e) (formatFrontErr e)) pure)
-  where
-    stop : ExitCode -> String -> IO b
-    stop status text = ignore (fPutStrLn stderr text) >> exitWith status
+checked render code act = MkEitherT $ coreRun act
+  (\err => pure (Left (CheckerFailed code (render err))))
+  (pure . mapFst (\err => CheckerFailed (frontErrExit err) (formatFrontErr err)))
 
-buildSource : SourceProduct -> BuildInputs -> String -> Build ()
-buildSource product inputs path = do
+-- The checker can fail while still in the source directory. Pin the trace
+-- to the caller, but only publish it after all destinations are distinct.
+beginTrace : CompileCli -> Build TimeTracer
+beginTrace cli = case cli.timeTrace of
+  Nothing => pure TracerOff
+  Just path => if isAbsolute path.text then startTracer (Just path) else do
+    Just cwd <- currentDir | Nothing => throwE (NoPlace StartDirectory)
+    startTracer (fileName (cwd ++ "/" ++ path.text))
+
+completeTrace : TimeTracer -> Build () -> Build ()
+completeTrace tracer action = do
+  result <- tryError action
+  finishTraceWith tracer (either (const False) (const True) result)
+  liftEither result
+
+buildSource : TimeTracer -> SourceProduct -> (inputs : BuildInputs) -> (0 paths : Outputs inputs) -> String -> Build ()
+buildSource tracer product inputs paths path = do
   let cli = inputs.command
-  tracer <- startTracer cli.timeTrace
   Just cwd <- currentDir | Nothing => throwE (NoPlace StartDirectory)
   let out = if cli.outputPath == "" || cli.outputPath == "-" then "a.out" else cli.outputPath
   buildDir <- liftIO (resolveOutputPath (out ++ ".idris-build"))
   source <- checked (\e => "unsupported (elaboration): checker error at " ++ show (getErrorLoc e)) (ExitFailure 3)
                     (compileFile tracer inputs product path buildDir)
   True <- changeDir cwd | False => throwE (NoPlace OutputDirectory)
-  runModuleTraced tracer inputs source
-  finishTracer tracer
+  runModuleTraced tracer inputs paths source
 
 perform : CliAction -> Build ()
 perform (ActQuery q tid) = runQuery q tid
 perform (ActPackage opts cmd cli) = do
-  tracer <- startTracer cli.timeTrace
+  tracer <- beginTrace cli
   cfg <- liftIO (resolvePkgPaths False opts)
   inputs <- loadInputs cli cfg
-  (program, publish) <- checked packageError (ExitFailure 3) (compilePackage tracer cmd inputs)
-  for_ program $ \(out ** source) => runModuleTraced tracer out source
-  checked packageError (ExitFailure 1)
-    (do tP <- beginSpan tracer; publish; endSpan tracer "front.publish_pkg" "front" [] tP; pure (Right ()))
-  finishTracer tracer
+  (program, sources, publish) <- checked packageError (ExitFailure 3) (compilePackage tracer cmd inputs)
+  deliver <- case program of
+    Nothing => inspectOutputs cli sources $> the (Build ()) (pure ())
+    Just (out ** source) => do
+      paths <- distinctOutputs out sources
+      pure (runModuleTraced tracer out paths source)
+  completeTrace tracer $ do
+    deliver
+    checked packageError (ExitFailure 1) (Right <$> publish)
 perform (ActSource opts command cli) = do
   cfg <- liftIO (resolvePkgPaths True opts)
   path <- liftIO (resolveOutputPath cli.inputPath)
   inputs <- loadInputs cli cfg
+  tracer <- beginTrace cli
+  let inspect : Core (Either FrontErr ()) -> Build ()
+      inspect act = do
+        inspectOutputs cli []
+        completeTrace tracer (checked packageError (ExitFailure 3) act)
   case command of
-    CheckDraft => checked packageError (ExitFailure 3) (checkDraft inputs path)
-    DescribeAPI => checked packageError (ExitFailure 3) (checkInterface inputs path)
-    Lower product => buildSource product inputs path
+    CheckDraft => inspect (checkDraft tracer inputs path)
+    DescribeAPI => inspect (checkInterface tracer inputs path)
+    Lower product => do
+      paths <- distinctOutputs inputs []
+      completeTrace tracer (buildSource tracer product inputs paths path)
 
 main : IO ()
 main = do

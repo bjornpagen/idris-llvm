@@ -4,6 +4,7 @@ module Core.Options
 
 import Core.Core
 import public Core.Options.Log
+import Core.Trace
 import Core.TT
 
 import Libraries.Utils.Path
@@ -108,6 +109,7 @@ record Session where
                     -- any logging is enabled.
   logLevel : LogLevels
   logTimings : Maybe Nat -- log level, higher means more details
+  sessionTracer : TimeTracer
 
   -- Warnings
   warningsAsErrors : Bool
@@ -149,7 +151,7 @@ defaultPPrint = MkPPOpts
 
 defaultSession : Session
 defaultSession = MkSessionOpts False CoveringOnly False False
-                               defaultLogLevel Nothing False True Nothing
+                               defaultLogLevel Nothing TracerOff False True Nothing
 
 defaultElab : ElabDirectives
 defaultElab = MkElabDirectives True True CoveringOnly 25 True
