@@ -93,13 +93,6 @@ rowAtToElem rows eq with (lookup a.number rows) proof lk
         let (Refl ** sEq) = headRowEq (sameKind kind k) eq
         in rewrite sym sEq in lookupElemNat a.number (kind ** st) rows lk
 
-export
-0 findElem : (p : a -> Bool) -> (xs : List a) -> find p xs = Just x -> Elem x xs
-findElem _ [] eq = absurd eq
-findElem p (y :: ys) eq with (p y)
-  _ | True  = rewrite justInj eq in Here
-  _ | False = There (findElem p ys eq)
-
 public export
 0 rejectedExtNotChecked : {0 imports : RustRegistry} -> {0 ext : External} ->
                           {0 argTys : List Ty} -> {0 retTy : Ty} -> {0 err : ExtSymError} ->
@@ -1154,22 +1147,6 @@ runsTrans (nf1, f1, b1, tf1, tb1) (nf2, f2, b2, tf2, tb2) =
   , \k3 => let (k2 ** p2) = tb2 k3; (k1 ** p1) = tb1 k2 in (k1 ** obsTracePrefixTrans p2 p1) )
 
 export
-0 runsSameSteps : {0 r1, r2 : Nat -> EvalOutcome} ->
-                  ((k : Nat) -> (NoMachineFault (r1 k), OutcomeClosed (r1 k))) ->
-                  ((k : Nat) -> r1 k = r2 k) -> RunsEquiv r1 r2
-runsSameSteps ok eq =
-  ( \k => (fst (ok k), rewrite sym (eq k) in fst (ok k))
-  , \k, f1 => let (f2 ** m) = fst (step (eq k) (snd (ok k))) f1 in (k ** f2 ** m)
-  , \k, f2 => let (f1 ** m) = snd (step (eq k) (snd (ok k))) f2 in (k ** f1 ** m)
-  , \k => let (hc, tc) = outcomeClosedHeaps (snd (ok k)) in (k ** rewrite sym (eq k) in obsTracePrefixRefl (OutcomeHeap (r1 k)) hc tc)
-  , \k => let (hc, tc) = outcomeClosedHeaps (snd (ok k)) in (k ** rewrite sym (eq k) in obsTracePrefixRefl (OutcomeHeap (r1 k)) hc tc) )
-  where
-    0 step : {0 a, b : EvalOutcome} -> (0 e : a = b) -> (0 cl : OutcomeClosed a) ->
-             ((f1 : Finished a) -> (f2 : Finished b ** MatchObs a b f1 f2),
-              (f2 : Finished b) -> (f1 : Finished a ** MatchObs a b f1 f2))
-    step Refl cl = (\f => (f ** matchObsRefl f cl), \f => (f ** matchObsRefl f cl))
-
-export
 0 runsDelay : {0 r0, r1, r2 : Nat -> EvalOutcome} ->
               RunsEquiv r0 r1 ->
               (h : Heap ** (r2 Z = OutFault FaultOutOfFuel h, ObsTracePrefix h (OutcomeHeap (r1 Z)))) ->
@@ -1844,151 +1821,6 @@ directCallerFromShiftedStep atZero shifted =
              in (Z ** replace {p = \x => ObsTracePrefix x (OutcomeHeap (runFnWith oracle Z after.mod.fns callerAfter args h))} hEq prefZ)
       S j => (j ** stepRelTraceFwd (shifted oracle okO args h entry j)))
     (\oracle, okO, args, h, entry, k2 => (S k2 ** stepRelTraceBwd (shifted oracle okO args h entry k2)))
-
-public export
-data OtherRootEv : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 pl : List Nat} ->
-                   (0 before : LinkedMod ph1 imports pl) ->
-                   (0 after  : LinkedMod ph2 imports pl) ->
-                   (0 rid : FnId) -> Type where
-  UnchangedRootEv : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 pl : List Nat} ->
-                    {0 before : LinkedMod ph1 imports pl} ->
-                    {0 after  : LinkedMod ph2 imports pl} ->
-                    {0 rid : FnId} ->
-                    (0 f : FnGraph) ->
-                    (0 hitB : find (\x => x.fnId == rid) before.mod.fns = Just f) ->
-                    (0 hitA : find (\x => x.fnId == rid) after.mod.fns = Just f) ->
-                    (0 ok : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-                            (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk pl before.mod f args h) ->
-                            (k : Nat) -> (NoMachineFault (runFnWith oracle k before.mod.fns f args h),
-                                          OutcomeClosed (runFnWith oracle k before.mod.fns f args h))) ->
-                    (0 sameSteps : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-                                   (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk pl before.mod f args h) ->
-                                   (k : Nat) -> runFnWith oracle k before.mod.fns f args h = runFnWith oracle k after.mod.fns f args h) ->
-                    OtherRootEv before after rid
-  StepRootEv      : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 pl : List Nat} ->
-                    {0 before : LinkedMod ph1 imports pl} ->
-                    {0 after  : LinkedMod ph2 imports pl} ->
-                    {0 rid : FnId} ->
-                    (0 f1, f2 : FnGraph) ->
-                    (0 hitB : find (\x => x.fnId == rid) before.mod.fns = Just f1) ->
-                    (0 hitA : find (\x => x.fnId == rid) after.mod.fns = Just f2) ->
-                    (0 specsEq : RootParamSpecs f2 = RootParamSpecs f1) ->
-                    (0 retEq : f2.retTy = f1.retTy) ->
-                    (0 steps : DirectCallerStepProof before after f1 f2) ->
-                    OtherRootEv before after rid
-
-0 otherRootToPairSim : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                       {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                       {0 rid : FnId} -> OtherRootEv before after rid ->
-                       ModFnPairSim imports plain before.mod after.mod
-                         (find (\x => x.fnId == rid) before.mod.fns)
-                         (find (\x => x.fnId == rid) after.mod.fns)
-otherRootToPairSim (UnchangedRootEv _ hitB hitA ok same) =
-  rewrite hitB in rewrite hitA in
-    (Refl, Refl, \oracle, okO, args, h, entry => runsSameSteps (ok oracle okO args h entry) (same oracle okO args h entry))
-otherRootToPairSim (StepRootEv _ _ hitB hitA specsEq retEq steps) =
-  let 0 el = findElem (\x => x.fnId == rid) before.mod.fns hitB
-  in rewrite hitB in rewrite hitA in fnModLawToPairSim specsEq retEq el (stepProofToFnModLaw steps)
-
--- Root-level contracts: `ModuleSim` is CONSTRUCTED from operational step evidence,
--- never assumed as a field (HQ 17:00 UTC).
-
-public export
-record DirectTransferContract {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0 plain : List Nat}
-                              (0 before : LinkedMod ph1 imports plain)
-                              (0 after  : LinkedMod ph2 imports plain)
-                              (0 callerId, workerId : FnId)
-                              (0 beforeSiteId, afterSiteId : UOpId)
-                              (0 sid : Nat) (0 packRen : List (UOpId, UOpId)) where
-  constructor MkDirectTransferContract
-  0 sameRoots     : after.mod.roots = before.mod.roots
-  0 sameSums      : after.mod.sums  = before.mod.sums
-  0 soleObserver  : SoleObserver before.mod callerId workerId beforeSiteId
-  0 tailEdge      : TailTransferEdge after.mod callerId workerId afterSiteId
-  0 sitePackedOk  : lookup beforeSiteId packRen = Just afterSiteId
-  0 workerBefore  : FnGraph
-  0 workerAfter   : FnGraph
-  0 callerBefore  : FnGraph
-  0 callerAfter   : FnGraph
-  0 workerBFound  : find (\f => f.fnId == workerId) before.mod.fns = Just workerBefore
-  0 workerAFound  : find (\f => f.fnId == workerId) after.mod.fns  = Just workerAfter
-  0 callerBFound  : find (\f => f.fnId == callerId) before.mod.fns = Just callerBefore
-  0 callerAFound  : find (\f => f.fnId == callerId) after.mod.fns  = Just callerAfter
-  0 callerSpecsEq : RootParamSpecs callerAfter = RootParamSpecs callerBefore
-  0 rootRetFixed  : callerAfter.retTy = callerBefore.retTy
-  0 workerOldSum  : workerBefore.retTy = TSum sid
-  0 workerNewRet  : workerAfter.retTy = callerBefore.retTy
-  0 workerNotSum  : (workerAfter.retTy == TSum sid) = False
-  0 noRebuiltSum  : NoFreshSumAlloc sid workerAfter
-  0 callerStepOk  : DirectCallerStepProof before after callerBefore callerAfter
-  0 otherRootsOk  : (rid : FnId) -> Elem rid (forget before.mod.roots) -> Not (rid = callerId) ->
-                    OtherRootEv before after rid
-
-export
-0 directTransferCallerLaw : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                            {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                            {0 callerId, workerId : FnId} -> {0 beforeSiteId, afterSiteId : UOpId} ->
-                            {0 sid : Nat} -> {0 packRen : List (UOpId, UOpId)} ->
-                            (c : DirectTransferContract before after callerId workerId beforeSiteId afterSiteId sid packRen) ->
-                            FnModLaw before after c.callerBefore c.callerAfter
-directTransferCallerLaw c = stepProofToFnModLaw c.callerStepOk
-
-export
-0 directTransferModuleSim : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                            {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                            {0 callerId, workerId : FnId} -> {0 beforeSiteId, afterSiteId : UOpId} ->
-                            {0 sid : Nat} -> {0 packRen : List (UOpId, UOpId)} ->
-                            DirectTransferContract before after callerId workerId beforeSiteId afterSiteId sid packRen ->
-                            ModuleSim before after
-directTransferModuleSim c =
-  MkModuleSim c.sameRoots c.sameSums $ \rid, isRoot =>
-    case decEq rid callerId of
-      Yes eq =>
-        let 0 el = findElem (\f => f.fnId == callerId) before.mod.fns c.callerBFound
-        in rewrite eq in rewrite c.callerBFound in rewrite c.callerAFound in
-             fnModLawToPairSim c.callerSpecsEq c.rootRetFixed el (stepProofToFnModLaw c.callerStepOk)
-      No neq => otherRootToPairSim (c.otherRootsOk rid isRoot neq)
-
-export
-0 directTransferObs : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                      {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                      {0 callerId, workerId : FnId} -> {0 beforeSiteId, afterSiteId : UOpId} ->
-                      {0 sid : Nat} -> {0 packRen : List (UOpId, UOpId)} ->
-                      DirectTransferContract before after callerId workerId beforeSiteId afterSiteId sid packRen ->
-                      LinkedModuleObs before after
-directTransferObs c = liftModuleSim (directTransferModuleSim c)
-
-public export
-record FoldSynthesisContract {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0 plain : List Nat}
-                             (0 before : LinkedMod ph1 imports plain)
-                             (0 after  : LinkedMod ph2 imports plain)
-                             (0 foldWorkerId : FnId) (0 sid : Nat) where
-  constructor MkFoldSynthesisContract
-  0 sameRoots    : after.mod.roots = before.mod.roots
-  0 sameSums     : after.mod.sums  = before.mod.sums
-  0 nonRoot      : Not (Elem foldWorkerId (forget after.mod.roots))
-  0 foldWorker   : FnGraph
-  0 workerFound  : find (\f => f.fnId == foldWorkerId) after.mod.fns = Just foldWorker
-  0 workerNotSum : (foldWorker.retTy == TSum sid) = False
-  0 noRebuiltSum : NoFreshSumAlloc sid foldWorker
-  0 rootsStepOk  : (rid : FnId) -> Elem rid (forget before.mod.roots) -> OtherRootEv before after rid
-
-export
-0 foldSynthesisModuleSim : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                           {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                           {0 foldWorkerId : FnId} -> {0 sid : Nat} ->
-                           FoldSynthesisContract before after foldWorkerId sid ->
-                           ModuleSim before after
-foldSynthesisModuleSim c =
-  MkModuleSim c.sameRoots c.sameSums (\rid, isRoot => otherRootToPairSim (c.rootsStepOk rid isRoot))
-
-export
-0 foldSynthesisObs : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                     {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                     {0 foldWorkerId : FnId} -> {0 sid : Nat} ->
-                     FoldSynthesisContract before after foldWorkerId sid ->
-                     LinkedModuleObs before after
-foldSynthesisObs c = liftModuleSim (foldSynthesisModuleSim c)
 
 export
 0 untouchedModuleObs : {0 ph : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->

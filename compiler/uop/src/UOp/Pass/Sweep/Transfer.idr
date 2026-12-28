@@ -414,6 +414,15 @@ parameters {0 imports : RustRegistry} {0 p : Phase} {0 q : Phase} {0 plain : Lis
        fnModLawToRootObs {m1 = MkLinkedMod {plain} before lBefore} {m2 = MkLinkedMod {plain} after lAfter} el1 law
 
   export
+  0 moduleStepSim : (0 sameRoots : after.roots = before.roots) -> (0 sameSums : after.sums = before.sums) ->
+                    ModuleSim (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter)
+  moduleStepSim sameRoots sameSums =
+    MkModuleSim sameRoots sameSums $ \rid, isRoot =>
+      let 0 (f1 ** f2 ** (hit1, hit2, spEq, rtEq, el1, law)) = moduleStepRootMatch rid isRoot
+      in rewrite hit1 in rewrite hit2 in
+         fnModLawToPairSim {m1 = MkLinkedMod {plain} before lBefore} {m2 = MkLinkedMod {plain} after lAfter} spEq rtEq el1 law
+
+  export
   0 moduleStepRootAbi : (rid : FnId) -> (0 isRoot : Elem rid (forget before.roots)) ->
                         RootAbi before after rid
   moduleStepRootAbi rid isRoot =
