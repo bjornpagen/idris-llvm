@@ -9,9 +9,21 @@ import UOp.Types
 import Linear.ST
 import UOp.Arena
 import UOp.Module
+import UOp.Op
+import UOp.TargetProofs
 
 %hide Prelude.(>>)
 %default total
+
+-- The optimizer consumes precisely the verified graph and the choices
+-- visible to passes. Permission to emit stays with the source issuer.
+public export
+record Subject (0 hw : HwTarget) (0 imports : RustRegistry) where
+  constructor Optimize
+  input : VerifiedModule PhPreDefunc imports
+  product : ImageKind
+  improve : Bool
+  origin : String
 
 public export
 data Verdict : (0 stable, task : Type) -> Type where

@@ -85,7 +85,7 @@ export (.cafCount) : Memoized hw cfg input -> Nat
 (.cafCount) (Cached _ n) = n
 
 export
-memoizePureCafs : (0 src : SourceGraph hw imports) -> (done : Simplified hw cfg input) ->
+memoizePureCafs : (0 src : Subject hw imports) -> (done : Simplified hw cfg input) ->
                   (0 linked : LinkedProof PhPostArrays imports done.simplified) ->
                   Change {a=Memoized hw cfg input} src Nothing Nothing PhPostArrays PhPostArrays done.simplified (.memoized)
 memoizePureCafs {hw} src done linked =

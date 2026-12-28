@@ -85,7 +85,7 @@ lower stats deltasRef f = fuseAll (countBuilds f) f reflexive
         pure (Right (chainFnDone next {eqG = Refl} rule rest))
 
 export
-runArraysPassWithStats : (0 src : SourceGraph hw imports) -> (before : UIRModule) ->
+runArraysPassWithStats : (0 src : Subject hw imports) -> (before : UIRModule) ->
   (0 linked : LinkedProof PhPostDefunc imports before) ->
   Either PullLookupError
     (Change {a=(UIRModule, ArraysStats)} src Nothing Nothing PhPostDefunc PhPostArrays before Builtin.fst)

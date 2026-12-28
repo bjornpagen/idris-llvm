@@ -17,11 +17,11 @@ import public UOp.TargetProofs
 -- projection of the answer. Only a Revision can install a changed program.
 public export
 data Change : {0 chip : HwTarget} -> {0 imports : RustRegistry} ->
-              (0 source : SourceGraph chip imports) ->
+              (0 source : Subject chip imports) ->
               (0 pl0, pl1 : Maybe LayoutTable) ->
               (0 p, q : Phase) ->
               (0 before : UIRModule) -> (0 graph : a -> UIRModule) -> Type where
-  Revised : {0 source : SourceGraph chip imports} -> (answer : a) ->
+  Revised : {0 source : Subject chip imports} -> (answer : a) ->
             (0 meaning : Revision source pl0 pl1 p q before (graph answer)) ->
             Change source pl0 pl1 p q before graph
 
@@ -84,11 +84,11 @@ namespace Pipeline
 
   export
   data Start : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-               (0 src : SourceGraph hw imports) ->
+               (0 src : Subject hw imports) ->
                (0 at : Boundary) -> (0 context : StageCtx at) ->
                (0 subject : a) -> (0 before : UIRModule) -> Type where
     Begin : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-            {0 src : SourceGraph hw imports} ->
+            {0 src : Subject hw imports} ->
             {0 at : Boundary} -> {0 context : StageCtx at} ->
             {0 before : UIRModule} ->
             (x : a) ->
@@ -99,7 +99,7 @@ namespace Pipeline
   ||| Sole sealed stage-entry issuer (keeps `Begin` strictly private).
   export
   enterStage : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
-               {0 src : SourceGraph hw imports} ->
+               {0 src : Subject hw imports} ->
                {0 at : Boundary} -> {0 ctx : StageCtx at} ->
                {0 before : UIRModule} ->
                (0 spec : StageSpec hw imports at ctx) ->

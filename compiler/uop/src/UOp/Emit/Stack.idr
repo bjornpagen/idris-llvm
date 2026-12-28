@@ -65,7 +65,7 @@ data Managed : BackendKind -> ImageKind -> Type where
 -- Only the checked result determines the callable and runtime conventions.
 public export
 llvmOptions : (src : SourceGraph hw imports) -> TargetProfile -> RustRegistry ->
-              PipelineResult imports hw src -> LlvmEmitOptions
+              PipelineResult imports hw (subjectOf src) -> LlvmEmitOptions
 llvmOptions src target imports result =
   let run = src.intent in MkLlvmEmitOptions target run.checked run.improve run.debug
                        run.programName imports (emissionRoles result)
@@ -73,13 +73,13 @@ llvmOptions src target imports result =
 public export
 data Image : (0 src : SourceGraph hw imports) -> (0 kind : ImageKind) -> (0 opts : LlvmEmitOptions) -> Type where
   Rendering : {0 src : SourceGraph hw imports} -> {0 tp : TargetProfile} ->
-              (p : PipelineResult imports hw src) -> (0 same : tp.hw = hw) ->
+              (p : PipelineResult imports hw (subjectOf src)) -> (0 same : tp.hw = hw) ->
               (0 managed : Managed (hwBackend hw) src.product) -> (0 permission : Permission src) ->
               (0 physical : machineOutput src.intent.artifact = True) ->
               Image src src.product (llvmOptions src tp imports p)
 
 export
-(.result) : {0 src : SourceGraph hw imports} -> Image src kind opts -> PipelineResult imports hw src
+(.result) : {0 src : SourceGraph hw imports} -> Image src kind opts -> PipelineResult imports hw (subjectOf src)
 (.result) (Rendering result _ _ _ _) = result
 
 export
@@ -289,7 +289,7 @@ objectFrames path txt = entries smEmpty (drop 1 (dropWhile (/= "StackSizes [") (
 
 -- Only backend receipts can produce a `Measured` value; raw `StrMap Nat`
 -- cannot be forged outside `Stack.idr`.
-export
+public export
 data FrameCapture = StderrWarn String | ElfReadObj String String
 
 export

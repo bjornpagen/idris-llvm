@@ -44,7 +44,7 @@ export 0 promotedGraph : (p : Promotion imports input) -> demandProgram (origina
 promotedGraph p = trans (promotedInput (observeCalls p.promoted) (afterPromotionOk p)) (callsGraph p.promoted)
 
 export
-discoverDemands : (0 src : SourceGraph hw registry) -> (imports : RustRegistry) ->
+discoverDemands : (0 src : Subject hw registry) -> (imports : RustRegistry) ->
                   {auto 0 same : registry = imports} -> (p : Program PhPostDefunc imports) ->
                   (0 linked : LinkedProof PhPostDefunc imports (programModule p)) ->
                   Either VerifyError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc

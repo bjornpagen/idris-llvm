@@ -14,7 +14,6 @@ import Data.Nat
 import Data.SortedMap as SM
 import Data.Vect
 import Decidable.Equality
-import Front
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -2740,48 +2739,48 @@ simplifyAfterArrays hw cfg m =
   in rewriteRows hw cfg m plain head
 
 export
-data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subject hw imports) ->
                 (0 pl0, pl1 : Maybe LayoutTable) -> (0 p, q : Phase) -> (0 before, after : UIRModule) -> Type where
   Still : (0 linked : LinkedProof p imports m) -> Revision src pl pl p p m m
-  Pruned : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+  Pruned : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     {0 r : BodyRevision (\_ => ()) m.fns} ->
     (0 input : LinkedProof PhPostDefunc imports m) ->
     (0 exact : pruneDispatch m = Right r) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m r)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m r)
-  SplitColumns : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+  SplitColumns : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     {0 edits : BodyRevision (\_ => ()) m.fns} -> {0 stats : SoAStats} -> {0 deltas : EditDeltas} ->
     (0 prior : LinkedProof PhPostDefunc imports m) ->
     (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
-  LiftedFunctions : {0 src : SourceGraph hw imports} -> {0 out : ClosedImage} -> {0 stats : DefuncStats} ->
+  LiftedFunctions : {0 src : Subject hw imports} -> {0 out : ClosedImage} -> {0 stats : DefuncStats} ->
     {0 p : Program PhPostDefunc imports} -> (0 exact : liftFunctions src.input = Right (out, stats)) ->
     (0 opened : programModule p = installClosed src.input.mod out) ->
     Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
-  ClosedDelays : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
+  ClosedDelays : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
     (0 exact : closeSuspensions hw m = Right out) ->
     (0 checked : LinkedProof PhPostArrays imports (installClosed m out)) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m (installClosed m out)
-  WriterWorkers : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+  WriterWorkers : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
     (0 checked : LinkedProof PhPostArrays imports (lowerStringWriters m).written) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m (lowerStringWriters m).written
-  InlineImage : {0 src : SourceGraph hw imports} -> {0 cfg : OptNotesConfig} ->
+  InlineImage : {0 src : Subject hw imports} -> {0 cfg : OptNotesConfig} ->
     {0 p : Program PhPostDefunc imports} -> {0 d : Demands} -> {0 done : Inlined imports p.roots} ->
     (0 observed : demandProgram d = programModule p) ->
     (0 exact : runInlining cfg p d observed = Right done) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
-  Simplification : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->
+  Simplification : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->
     {0 done : Simplified hw cfg m} -> (0 input : LinkedProof PhPostArrays imports m) ->
     (0 exact : simplifyAfterArrays hw cfg m = Right done) ->
     (0 checked : LinkedProof PhPostArrays imports done.simplified) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m done.simplified
-  ReturnWorkers : {0 src : SourceGraph hw imports} -> {0 calls : PromotedCalls imports} -> {0 d : Demands} ->
+  ReturnWorkers : {0 src : Subject hw imports} -> {0 calls : PromotedCalls imports} -> {0 d : Demands} ->
     (0 receipt : DirectReturns src calls d) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (demandProgram d)
-  Allocated : {0 src : SourceGraph hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->
+  Allocated : {0 src : Subject hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->
     {0 cfg : OptNotesConfig} -> {0 protect : FnId -> Bool} -> {0 fs : List FnGraph} ->
     {0 stats : MemoryStats} -> {0 notes : List OptNote} ->
     (0 prior : LinkedProof PhPostArrays imports (demandProgram d)) ->
@@ -2790,7 +2789,7 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 unique : checkUniquenessPromises (ownedGraph d fs) checked = Right ()) ->
     (0 paid : Charged table (demandProgram d).roots (linkedSignatures checked) fs) ->
     Revision src (Just table) (Just table) PhPostArrays PhPostMemory (demandProgram d) (ownedGraph d fs)
-  LoopWorkers : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
+  LoopWorkers : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
     {0 cfg : OptNotesConfig} -> {0 entries, result : List FnGraph} -> {0 end : Bound Functions} ->
     {0 stats : TailStats} -> {0 notes : List OptNote} ->
     (0 input : LinkedProof PhPostMemory imports m) ->
@@ -2799,13 +2798,13 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 lowered : lowerCountedLoops table (loopGraph m end entries) = Right result) ->
     (0 valid : LinkedProof PhPostTRMC imports (loopGraph m end result)) ->
     Revision src (Just table) (Just table) PhPostMemory PhPostTRMC m (loopGraph m end result)
-  Framed : {0 src : SourceGraph hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
+  Framed : {0 src : Subject hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
     (0 prior : LinkedProof PhPostTRMC imports m) ->
     (0 credits : Counted table (linkedSignatures prior) m) ->
     (0 loans : FrameLoans table (linkedSignatures prior) m credits out) ->
     (0 checked : LinkedProof PhPostFrames imports out) -> (0 paid : FrameReceipt checked loans) ->
     Revision src (Just table) (Just table) PhPostTRMC PhPostFrames m out
-  ReusedCells : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+  ReusedCells : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     {0 table : LayoutTable} -> {0 r : BodyRevision NoShallow m.fns} ->
     (0 input : LinkedProof PhPostMemory imports m) ->
     (0 paid : Charged table m.roots (linkedSignatures input) m.fns) ->
@@ -2818,10 +2817,10 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
                  (0 step : CarrierStep x y) ->
                  Revision src Nothing Nothing PhPostDefunc PhPostDefunc x y
   Chain : (0 left : Revision src pl0 pl1 p q x y) -> (0 right : Revision src pl1 pl2 q r y z) -> Revision src pl0 pl2 p r x z
-  Bodies : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 rev : List FnGraph} ->
+  Bodies : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 rev : List FnGraph} ->
            (0 linked : LinkedProof p imports m) -> (0 trace : Sweep pl p (plainAt pl hw m) a b m.fns [] rev) ->
            Revision src pl pl p p m (MkUIRModule m.roots m.nextFn m.sums m.closures (reverse rev))
-  ModuleStep : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
+  ModuleStep : {0 src : Subject hw imports} -> {0 before, after : UIRModule} ->
                {0 bFns, aFns : List FnGraph} ->
                (0 phaseOk : PhaseStep pl p q before after) ->
                (0 linkedBefore : LinkedProof p imports before) ->
@@ -2836,20 +2835,20 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
                (0 afterPart : Perm aFns after.fns) ->
                (0 plan : ModulePlan imports p q (plainAt pl hw before) plans before after linkedBefore linkedAfter bFns aFns) ->
                Revision src pl pl p q before after
-  NoClosures : (0 src : SourceGraph hw imports) -> (0 idle : defuncIdle src.input.mod = True) ->
+  NoClosures : (0 src : Subject hw imports) -> (0 idle : defuncIdle src.input.mod = True) ->
                Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod src.input.mod
   NoPulls : {0 m : UIRModule} -> (0 linked : LinkedProof PhPostDefunc imports m) ->
             (0 idle : allList (Data.Maybe.isNothing . Sweep.arrayWork) m.fns = True) -> Revision src Nothing Nothing PhPostDefunc PhPostArrays m m
-  CompleteArrays : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
+  CompleteArrays : {0 src : Subject hw imports} -> {0 before, after : UIRModule} ->
                    (0 prev : Revision src Nothing Nothing PhPostDefunc PhPostDefunc before after) ->
                    (0 done : ArrayPhaseComplete after) ->
                    Revision src Nothing Nothing PhPostDefunc PhPostArrays before after
-  CrossLayout : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 layouts : LayoutTable} ->
+  CrossLayout : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 layouts : LayoutTable} ->
                 (0 cfg : OptNotesConfig) -> (0 notes : List OptNote) ->
                 (0 linked : LinkedProof PhPostArrays imports m) ->
                 (0 exact : computeLayoutsWithNotesForImage src.product cfg m hw = Right (layouts, notes)) ->
                 Revision src Nothing (Just layouts) PhPostArrays PhPostArrays m m
-  PromoteStatic : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
+  PromoteStatic : {0 src : Subject hw imports} -> {0 before, after : UIRModule} ->
                   (0 allowed : NatMap ()) ->
                   (0 linkedBefore : LinkedProof PhPostArrays imports before) ->
                   (0 linkedAfter : LinkedProof PhPostArrays imports after) ->
@@ -2888,7 +2887,7 @@ revisionRoots (CrossLayout _ _ _ _) = Refl
 revisionRoots (PromoteStatic _ _ _ sameRoots _ _ _ _ _ _) = sameRoots
 
 export
-0 pruneRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+0 pruneRevision : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     {0 r : BodyRevision (\_ => ()) m.fns} ->
     (0 input : LinkedProof PhPostDefunc imports m) ->
     (0 exact : pruneDispatch m = Right r) ->
@@ -2897,7 +2896,7 @@ export
 pruneRevision = Pruned
 
 export
-0 columnRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+0 columnRevision : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     {0 edits : BodyRevision (\_ => ()) m.fns} -> {0 stats : SoAStats} -> {0 deltas : EditDeltas} ->
     (0 prior : LinkedProof PhPostDefunc imports m) ->
     (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
@@ -2906,14 +2905,14 @@ export
 columnRevision = SplitColumns
 
 export
-0 functionRevision : {0 src : SourceGraph hw imports} -> {0 out : ClosedImage} -> {0 stats : DefuncStats} ->
+0 functionRevision : {0 src : Subject hw imports} -> {0 out : ClosedImage} -> {0 stats : DefuncStats} ->
     {0 p : Program PhPostDefunc imports} -> (0 exact : liftFunctions src.input = Right (out, stats)) ->
     (0 opened : programModule p = installClosed src.input.mod out) ->
     Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
 functionRevision = LiftedFunctions
 
 export
-0 delayRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
+0 delayRevision : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
     (0 exact : closeSuspensions hw m = Right out) ->
     (0 checked : LinkedProof PhPostArrays imports (installClosed m out)) ->
@@ -2921,14 +2920,14 @@ export
 delayRevision = ClosedDelays
 
 export
-0 writerRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+0 writerRevision : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
     (0 checked : LinkedProof PhPostArrays imports (lowerStringWriters m).written) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m (lowerStringWriters m).written
 writerRevision = WriterWorkers
 
 export
-0 inlineRevision : {0 src : SourceGraph hw imports} -> {0 cfg : OptNotesConfig} ->
+0 inlineRevision : {0 src : Subject hw imports} -> {0 cfg : OptNotesConfig} ->
     {0 p : Program PhPostDefunc imports} -> {0 d : Demands} -> {0 done : Inlined imports p.roots} ->
     (0 observed : demandProgram d = programModule p) ->
     (0 exact : runInlining cfg p d observed = Right done) ->
@@ -2936,7 +2935,7 @@ export
 inlineRevision = InlineImage
 
 export
-0 rewriteRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->
+0 rewriteRevision : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->
     {0 done : Simplified hw cfg m} -> (0 input : LinkedProof PhPostArrays imports m) ->
     (0 exact : simplifyAfterArrays hw cfg m = Right done) ->
     (0 checked : LinkedProof PhPostArrays imports done.simplified) ->
@@ -2944,13 +2943,13 @@ export
 rewriteRevision = Simplification
 
 export
-0 returnRevision : {0 src : SourceGraph hw imports} -> {0 calls : PromotedCalls imports} -> {0 d : Demands} ->
+0 returnRevision : {0 src : Subject hw imports} -> {0 calls : PromotedCalls imports} -> {0 d : Demands} ->
     (0 receipt : DirectReturns src calls d) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (demandProgram d)
 returnRevision = ReturnWorkers
 
 export
-0 allocationRevision : {0 src : SourceGraph hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->
+0 allocationRevision : {0 src : Subject hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->
     {0 cfg : OptNotesConfig} -> {0 protect : FnId -> Bool} -> {0 fs : List FnGraph} ->
     {0 stats : MemoryStats} -> {0 notes : List OptNote} ->
     (0 prior : LinkedProof PhPostArrays imports (demandProgram d)) ->
@@ -2962,7 +2961,7 @@ export
 allocationRevision = Allocated
 
 export
-0 loopRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
+0 loopRevision : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
     {0 cfg : OptNotesConfig} -> {0 entries, result : List FnGraph} -> {0 end : Bound Functions} ->
     {0 stats : TailStats} -> {0 notes : List OptNote} ->
     (0 input : LinkedProof PhPostMemory imports m) ->
@@ -2974,7 +2973,7 @@ export
 loopRevision = LoopWorkers
 
 export
-0 frameRevision : {0 src : SourceGraph hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
+0 frameRevision : {0 src : Subject hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
     (0 prior : LinkedProof PhPostTRMC imports m) ->
     (0 credits : Counted table (linkedSignatures prior) m) ->
     (0 loans : FrameLoans table (linkedSignatures prior) m credits out) ->
@@ -2983,7 +2982,7 @@ export
 frameRevision = Framed
 
 export
-0 cellRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+0 cellRevision : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     {0 table : LayoutTable} -> {0 r : BodyRevision NoShallow m.fns} ->
     (0 input : LinkedProof PhPostMemory imports m) ->
     (0 paid : Charged table m.roots (linkedSignatures input) m.fns) ->
@@ -2994,7 +2993,7 @@ export
 cellRevision = ReusedCells
 
 export
-0 carrierRevision : {0 src : SourceGraph hw imports} ->
+0 carrierRevision : {0 src : Subject hw imports} ->
                     (0 linkedBefore : LinkedProof PhPostDefunc imports x) ->
                     (0 linkedAfter : LinkedProof PhPostDefunc imports y) ->
                     (0 step : CarrierStep x y) ->
@@ -3003,7 +3002,7 @@ carrierRevision = CarrierImage
 
 export
 0 promoteStaticRevision :
-  {0 hw : HwTarget} -> {0 imports : RustRegistry} -> {0 src : SourceGraph hw imports} ->
+  {0 hw : HwTarget} -> {0 imports : RustRegistry} -> {0 src : Subject hw imports} ->
   {0 before, after : UIRModule} -> {0 allowed : NatMap ()} ->
   (0 linkedBefore : LinkedProof PhPostArrays imports before) ->
   (0 linkedAfter : LinkedProof PhPostArrays imports after) ->
@@ -3018,7 +3017,7 @@ promoteStaticRevision linkedBefore linkedAfter sameRoots sameNext sameSums sameC
   PromoteStatic allowed linkedBefore linkedAfter sameRoots sameNext sameSums sameClosures sumsOk fnsOk staticPromoteStepLaw
 
 export
-0 alreadyClosed : (src : SourceGraph hw imports) -> defuncIdle src.input.mod = True ->
+0 alreadyClosed : (src : Subject hw imports) -> defuncIdle src.input.mod = True ->
                   out = src.input.mod -> Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod out
 alreadyClosed src idle Refl = NoClosures src idle
 
@@ -3028,14 +3027,14 @@ export
 noArrayWork m linked idle = NoPulls linked idle
 
 export
-0 completeArrays : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
+0 completeArrays : {0 src : Subject hw imports} -> {0 before, after : UIRModule} ->
                    (0 _ : Revision src Nothing Nothing PhPostDefunc PhPostDefunc before after) ->
                    (0 _ : ArrayPhaseComplete after) ->
                    Revision src Nothing Nothing PhPostDefunc PhPostArrays before after
 completeArrays = CompleteArrays
 
 export
-0 commitModuleStep : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
+0 commitModuleStep : {0 src : Subject hw imports} -> {0 before, after : UIRModule} ->
                      {0 bFns, aFns : List FnGraph} ->
                      (0 phaseOk : PhaseStep pl p q before after) ->
                      (0 linkedBefore : LinkedProof p imports before) ->
@@ -3061,7 +3060,7 @@ export
 compose = Chain
 
 export
-0 crossLayout : {0 hw : HwTarget} -> {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+0 crossLayout : {0 hw : HwTarget} -> {0 src : Subject hw imports} -> {0 m : UIRModule} ->
                 (0 cfg : OptNotesConfig) -> (0 layouts : LayoutTable) -> (0 notes : List OptNote) ->
                 (0 linked : LinkedProof PhPostArrays imports m) ->
                 (0 exact : computeLayoutsWithNotesForImage src.product cfg m hw = Right (layouts, notes)) ->
@@ -3069,7 +3068,7 @@ export
 crossLayout cfg _ notes = CrossLayout cfg notes
 
 export
-data Completed : (0 src : SourceGraph hw imports) -> (0 place : Maybe LayoutTable) -> (0 p : Phase) -> (0 input : UIRModule) -> Type where
+data Completed : (0 src : Subject hw imports) -> (0 place : Maybe LayoutTable) -> (0 p : Phase) -> (0 input : UIRModule) -> Type where
   Closed : (out : UIRModule) -> (0 evidence : Revision src place place p p input out) -> Completed src place p input
 
 export
@@ -3081,7 +3080,7 @@ export
 evidence (Closed _ rev) = rev
 
 export
-sweep : {0 stable, task : FnGraph -> Type} -> (0 src : SourceGraph hw imports) -> (0 place : Maybe LayoutTable) ->
+sweep : {0 stable, task : FnGraph -> Type} -> (0 src : Subject hw imports) -> (0 place : Maybe LayoutTable) ->
         (0 p : Phase) -> (input : UIRModule) -> (0 linked : LinkedProof p imports input) ->
         (decide : (f : FnGraph) -> ST s (Verdict (stable f) (task f))) ->
         (worker : (f : FnGraph) -> task f -> ST s (Edit place p (plainAt place hw input) f)) ->
@@ -3123,7 +3122,7 @@ chainFnDone _ first (FnDoneEdit h second muts done) =
   FnDoneEdit h (RSeq first second) muts done
 
 export
-data CompletedArrays : (0 src : SourceGraph hw imports) -> (0 input : UIRModule) -> Type where
+data CompletedArrays : (0 src : Subject hw imports) -> (0 input : UIRModule) -> Type where
   ClosedArrays : (out : UIRModule) ->
                  (0 rev : Revision src Nothing Nothing PhPostDefunc PhPostArrays input out) ->
                  CompletedArrays src input
@@ -3134,7 +3133,7 @@ withCompletedArrays : CompletedArrays src input ->
 withCompletedArrays (ClosedArrays out rev) k = k out rev
 
 export
-sweepArraysST : (0 src : SourceGraph hw imports) -> (input : UIRModule) ->
+sweepArraysST : (0 src : Subject hw imports) -> (input : UIRModule) ->
                 (0 linked : LinkedProof PhPostDefunc imports input) ->
                 (worker : (f : FnGraph) -> ST s (Either PullLookupError (ArrayFnDone (plainAt Nothing hw input) f))) ->
                 ST s (Either PullLookupError (CompletedArrays src input))

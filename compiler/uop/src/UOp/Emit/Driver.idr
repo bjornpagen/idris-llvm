@@ -337,7 +337,9 @@ parseCli args = go args emptyRawCli
       let req = \mode, v, place, r => case r.saveRequest of
             Just _ => Left SaveAndRequest
             Nothing => named place v >>= \d => Right ({ saveRequest := Just (mode, d) } r)
+          withPath : (FileName -> RawCli -> RawCli) -> String -> ValuePlace -> RawCli -> Either UsageError RawCli
           withPath = \upd, v, place, r => named place v >>= \d => Right (upd d r)
+          pureSet : (String -> RawCli -> RawCli) -> String -> ValuePlace -> RawCli -> Either UsageError RawCli
           pureSet = \upd, v, _, r => Right (upd v r)
       in case k of
         "--tool-processes" => Just $ \v, _, r => case r.config.toolProcesses of
@@ -385,26 +387,27 @@ parseCli args = go args emptyRawCli
 
     go : List String -> RawCli -> Either UsageError CliAction
     go [] r = finish r
+    go ("--install-pkg" :: p :: more) r = select (SelectPkg InstallPackage p) r >>= go more
+    go ("--build-pkg" :: p :: more) r = select (SelectPkg BuildPackage p) r >>= go more
     go (arg :: rest) r =
       if arg == "--help" || arg == "-h" then Right (ActQuery QueryHelp r.config.targetSpec)
-      else case (lookup arg selectFlags, lookup arg boolFlags, arg, rest) of
-        (Just sel, _, _, _) => select sel r >>= go rest
-        (_, Just upd, _, _) => go rest (upd r)
-        (_, _, "--install-pkg", p :: more) => select (SelectPkg InstallPackage p) r >>= go more
-        (_, _, "--build-pkg", p :: more)   => select (SelectPkg BuildPackage p) r >>= go more
+      else case (lookup arg selectFlags, lookup arg boolFlags) of
+        (Just sel, _) => select sel r >>= go rest
+        (_, Just upd) => go rest (upd r)
         _ => case valueOption arg of
-        Just apply => case rest of
-          v :: more => apply v (After arg) r >>= go more
-          [] => Left (if arg == "--rewrite-rule" then MissingRule else MissingValue arg)
-        Nothing => if isPrefixOf "-" arg then
-          case break (== '=') (unpack arg) of
-            (k, '=' :: cs) =>
-              let key = pack k; val = pack cs
-              in maybe (Left (UnknownOption arg)) (\apply => apply val (Beside key) r >>= go rest) (valueOption key)
-            _ => Left (UnknownOption arg)
-        else case r.inputPath of
-          Nothing => go rest ({ inputPath := fileName arg } r)
-          Just _ => Left ManyInputs
+          Just apply => case rest of
+            v :: more => apply v (After arg) r >>= go more
+            [] => Left (if arg == "--rewrite-rule" then MissingRule else MissingValue arg)
+          Nothing =>
+            if isPrefixOf "-" arg then
+              case break (== '=') (unpack arg) of
+                (k, '=' :: cs) =>
+                  let key = pack k; val = pack cs
+                  in maybe (Left (UnknownOption arg)) (\apply => apply val (Beside key) r >>= go rest) (valueOption key)
+                _ => Left (UnknownOption arg)
+            else case r.inputPath of
+              Nothing => go rest ({ inputPath := fileName arg } r)
+              Just _ => Left ManyInputs
 
 -- 3. Pure `idris_rt_program_built` LLVM IR Emitter & External Opt Boundary
 
@@ -428,6 +431,32 @@ Show ExternalPass where
   show (LldThinLto False) = "lld-thinlto-O0"
   show LldGcSections      = "lld-gc-sections"
   show WasmLdGcStrip      = "wasm-ld-gc-strip"
+
+-- All native, checked and Wasm64 artifacts come from one runtime build.
+record ToolchainPaths where
+  constructor MkToolchainPaths
+  llvmDir    : String
+  runtimeDir : String
+  gmpArchive : String
+
+public export
+record NativeBindings where
+  constructor MkNativeBindings
+  sourceKey : String
+  providers : List RustPackage
+
+record Environment where
+  constructor Located
+  cli : Parsed
+  options : SourceOptions
+  profile : TargetProfile
+  tools : ToolchainPaths
+  cache : Maybe FileName
+  bindings : Maybe NativeBindings
+  budget : Maybe ProcessBudget
+
+(.imports) : Environment -> List RustPackage
+(.imports) env = maybe [] (.providers) env.bindings
 
 externalOptBoundary : Environment -> List ExternalPass
 externalOptBoundary env =
@@ -461,23 +490,26 @@ linkSetPaths (LinkDirectChecked chk gmp)   = [chk, gmp]
 linkSetPaths (LinkWasm64 wasm)             = [wasm]
 
 resolveLinkSet : (env : Environment) -> Build (RuntimeLinkSet env.profile (runtimeModeOf env.cli.checkedRuntime) env.cli.enableLto)
-resolveLinkSet env = do
-  let rt = env.tools.runtimeDir
-      gmp = env.tools.gmpArchive
-      chk = rt ++ "/libidris_rt_checked.a"
-      rel = rt ++ "/libidris_rt.a"
-      thin = rt ++ "/idris_rt.thin.o"
-      wasm = rt ++ "/wasm64-unknown-unknown/libidris_rt.a"
-      mustExist : String -> Build ()
-      mustExist p = exists p >>= \ok => unless ok (throwE (MissingArtifact p))
-  if hwBackend env.profile.hw == BackendWasm64
-    then case runtimeModeOf env.cli.checkedRuntime of
-           RtChecked => throwE CheckedWasm
-           RtRelease => mustExist wasm >> pure (LinkWasm64 wasm)
-    else case (runtimeModeOf env.cli.checkedRuntime, env.cli.enableLto) of
-      (RtChecked, _)     => mustExist chk >> mustExist gmp >> pure (LinkDirectChecked chk gmp)
-      (RtRelease, True)  => mustExist thin >> mustExist rel >> mustExist gmp >> pure (LinkThinRelease thin rel gmp)
-      (RtRelease, False) => mustExist rel >> mustExist gmp >> pure (LinkDirectRelease rel gmp)
+resolveLinkSet env = choose (hwBackend env.profile.hw) (runtimeModeOf env.cli.checkedRuntime) env.cli.enableLto
+  where
+    choose : BackendKind -> (mode : RuntimeMode) -> (lto : Bool) -> Build (RuntimeLinkSet env.profile mode lto)
+    choose backend mode lto = do
+      let rt = env.tools.runtimeDir
+          gmp = env.tools.gmpArchive
+          chk = rt ++ "/libidris_rt_checked.a"
+          rel = rt ++ "/libidris_rt.a"
+          thin = rt ++ "/idris_rt.thin.o"
+          wasm = rt ++ "/wasm64-unknown-unknown/libidris_rt.a"
+          mustExist : String -> Build ()
+          mustExist p = exists p >>= \ok => unless ok (throwE (MissingArtifact p))
+      if backend == BackendWasm64
+        then case mode of
+               RtChecked => throwE CheckedWasm
+               RtRelease => mustExist wasm >> pure (LinkWasm64 wasm)
+        else case (mode, lto) of
+          (RtChecked, _)     => mustExist chk >> mustExist gmp >> pure (LinkDirectChecked chk gmp)
+          (RtRelease, True)  => mustExist thin >> mustExist rel >> mustExist gmp >> pure (LinkThinRelease thin rel gmp)
+          (RtRelease, False) => mustExist rel >> mustExist gmp >> pure (LinkDirectRelease rel gmp)
 
 ||| Compute `(stackBytes, frameBytes)` embedded in `idris_rt_program_built`.
 ||| Uses a 128 KiB stack floor (64 KiB margin + up to 64 KiB acyclic frames)
@@ -513,13 +545,6 @@ emitProgramBuiltIR tp progName maxStackBytes maxFrameBytes =
 
 -- 5. Pure Toolchain Command Builders (opt, llc, clang, lld, llvm-readobj)
 
--- All native, checked and Wasm64 artifacts come from one runtime build.
-record ToolchainPaths where
-  constructor MkToolchainPaths
-  llvmDir    : String
-  runtimeDir : String
-  gmpArchive : String
-
 record RustStack where
   constructor MkRustStack
   depth : Nat
@@ -532,25 +557,6 @@ reactorFrames tc packages =
     text <- onFile ReadReactorStack (readFile (tc.runtimeDir ++ "/reactor-stack"))
     let [Just depth, Just frame] = map parseDecNat (lines (trim text)) | _ => throwE BadReactorStack
     if depth >= frame && frame > 0 then pure (MkRustStack depth frame) else throwE BadReactorStack
-
-public export
-record NativeBindings where
-  constructor MkNativeBindings
-  sourceKey : String
-  providers : List RustPackage
-
-record Environment where
-  constructor Located
-  cli : Parsed
-  options : SourceOptions
-  profile : TargetProfile
-  tools : ToolchainPaths
-  cache : Maybe FileName
-  bindings : Maybe NativeBindings
-  budget : Maybe ProcessBudget
-
-(.imports) : Environment -> List RustPackage
-(.imports) env = maybe [] (.providers) env.bindings
 
 export
 data BuildInputs : Type where
@@ -597,6 +603,10 @@ data Artifact : BackendKind -> EmitKind -> Maybe ProcessBudget -> Type where
   WebObj : Artifact BackendWasm64 EmitObj Nothing
   LinkNative : (grant : ProcessBudget) -> (0 issued : budget = Just grant) ->
                Artifact BackendCpu EmitExe budget
+
+onNativeLink : Artifact backend emit budget -> Lazy (Build ()) -> Build ()
+onNativeLink (LinkNative _ _) act = act
+onNativeLink _ _ = pure ()
 
 record Stage {0 src : SourceGraph hw imports} {0 image : Image src kind cg}
              (0 work : Distribution cg image) (0 emit : EmitKind) where
@@ -686,9 +696,9 @@ linkCommand work opts budget _ mode rtLinks =
       tp     = opts.env.profile
       dir    = opts.dir
       ltoLvl = if opts.env.cli.optimize then "3" else "0"
-      ltoArg = case mode of
-        Direct => []
-        Thin cache objs =>
+      linkFlags : LinkMode flag -> List String
+      linkFlags Direct = []
+      linkFlags (Thin cache objs) =
           ("-O" ++ ltoLvl) :: thinLtoFlags ltoLvl
           ++ thinLtoCacheArgs tp cache
           ++ maybe [] (\d => ["-Wl,-object_path_lto," ++ d.text]) objs
@@ -698,7 +708,7 @@ linkCommand work opts budget _ mode rtLinks =
      , "-fuse-ld=lld"
      , "-Wl,--threads=" ++ show (budgetProcesses budget)
      ]
-     ++ ltoArg
+     ++ linkFlags mode
      ++ (if opts.env.cli.debugInfo && tp.isDarwin then ["-Wl,-oso_prefix," ++ dir ++ "/"] else [])
      ++ tp.mitigationFlags
      ++ [cpuFlagsForTarget tp]
@@ -884,35 +894,36 @@ compileShards work opts = do
       let rtPaths = linkSetPaths linkSet
           command : LinkMode use -> List String
           command mode = linkCommand work opts grant issued (rewrite selected in mode) rtPaths
-          relink : Charge opts -> LinkMode use -> Build String
-          relink c mode = metadata c.report >> ignore (runStep "clang(built.o)" object) >> runStep "clang(lld)" (command mode)
-      case use of
-        False => do
-          compile jobs
-          captures <- collectCguStackFrames True jobs
-          unlinkIr
-          charge <- liftEither (chargeFrames work opts captures)
-          charge <$ relink charge Direct
-        True => do
-          let initial = MkStackReport 0 0
-          metadata initial
-          compile (jobs ++ [MkParallelJob "built.o" (base ++ ".err.log") (Invoke object Together) []])
-          unlinkIr
-          cache <- backendCache opts
-          objects <- if opts.env.cli.debugInfo && tp.isDarwin then do
-                       let path = opts.dir ++ "/lto_objs"
-                       onFile (WriteScratch path) (createDir path)
-                       pure (fileName path)
-                     else pure Nothing
-          let thin = Thin cache objects
-              measure = \log => liftEither (chargeFrames work opts [StderrWarn log])
-          log <- traceIO opts.tracer "driver.thinlto_link" "driver" [("cgus", show (length jobs))]
-                   (runStep "clang(thinlto+lld)" (command thin))
-          charge <- measure log
-          if bounds charge.report == bounds initial then pure charge else do
-            -- A relink creates a new image. Old frame rows cannot discharge it.
-            actual <- measure =<< relink charge thin
-            if bounds actual.report == bounds charge.report then pure actual else throwE StackMoved
+          relink : Charge opts -> List String -> Build String
+          relink c cmd = metadata c.report >> ignore (runStep "clang(built.o)" object) >> runStep "clang(lld)" cmd
+          run : (flag : Bool) -> (LinkMode flag -> List String) -> Build (Charge opts)
+          run False cmd = do
+            compile jobs
+            captures <- collectCguStackFrames True jobs
+            unlinkIr
+            charge <- liftEither (chargeFrames work opts captures)
+            charge <$ relink charge (cmd Direct)
+          run True cmd = do
+            let initial = MkStackReport 0 0
+            metadata initial
+            compile (jobs ++ [MkParallelJob "built.o" (base ++ ".err.log") (Invoke object Together) []])
+            unlinkIr
+            cache <- backendCache opts
+            objects <- if opts.env.cli.debugInfo && tp.isDarwin then do
+                         let path = opts.dir ++ "/lto_objs"
+                         onFile (WriteScratch path) (createDir path)
+                         pure (fileName path)
+                       else pure Nothing
+            let thin = Thin cache objects
+                measure = \log => liftEither (chargeFrames work opts [StderrWarn log])
+            log <- traceIO opts.tracer "driver.thinlto_link" "driver" [("cgus", show (length jobs))]
+                     (runStep "clang(thinlto+lld)" (cmd thin))
+            charge <- measure log
+            if bounds charge.report == bounds initial then pure charge else do
+              -- A relink creates a new image. Old frame rows cannot discharge it.
+              actual <- measure =<< relink charge (cmd thin)
+              if bounds actual.report == bounds charge.report then pure actual else throwE StackMoved
+      run use command
 
 -- The ISA flag lets LLVM use MTE. Process enforcement comes from the
 -- signature on the final executable, after any stack-size relink.
@@ -979,7 +990,7 @@ requireToolchain = do
       Just dir <- getEnv key | Nothing => throwE (MissingBinding key)
       if isPrefixOf "/" dir then pure dir else throwE (MissingBinding key)
 
-readHostTarget : ToolchainPaths -> Build TargetId
+readHostTarget : ToolchainPaths -> Build ConcreteTarget
 readHostTarget tc = do
   let path = tc.runtimeDir ++ "/rust-target"
   txt <- trim <$> onFile (ReadHostTarget path) (readFile path)
@@ -1011,15 +1022,16 @@ runQuery query spec = do
       putStrLn (flags ++ if hwBackend tp.hw == BackendWasm64 then "" else " " ++ tc.gmpArchive)
     QueryHelp => putStr usageText
 
+stripSlash : String -> String
+stripSlash s = case reverse (dropWhile (== '/') (reverse (unpack (trim s)))) of [] => "/"; cs => pack cs
+
 resolveLtoCacheDir : LtoCachePolicy -> Build (Maybe FileName)
 resolveLtoCacheDir LtoCacheDisabled = pure Nothing
 resolveLtoCacheDir (LtoCacheDir dir) = pure (fileName (stripSlash dir.text))
 resolveLtoCacheDir LtoCacheDefault = do
   base <- maybe "/tmp" (.text) . (>>= fileName) <$> getEnv "TMPDIR"
   pure (fileName (stripSlash base ++ "/idris-llvm-lto-cache"))
-  where
-    stripSlash : String -> String
-    stripSlash s = case reverse (dropWhile (== '/') (reverse (unpack (trim s)))) of [] => "/"; cs => pack cs
+
 
 loadRust : HwTarget -> ToolchainPaths -> List String -> Build NativeBindings
 loadRust hw tc paths = do
@@ -1049,7 +1061,7 @@ loadInputs (Command cli) cfg = do
   tp <- resolveRuntimeTarget tc cli.targetSpec
   cache <- resolveLtoCacheDir cli.ltoCache
   native <- if isNil cli.rustPackages then pure Nothing else Just <$> loadRust tp.hw tc cli.rustPackages
-  let env = Located cli cfg tp tc cache native budget in bind env
+  bind (Located cli cfg tp tc cache native budget)
   where
     bind : Environment -> Build BuildInputs
     bind env with (rustLeaves env.imports) proof checked
@@ -1133,19 +1145,14 @@ prepareArtifact work job = Evidence (Ready job) build
       let cli = job.env.cli
           tp = job.env.profile
           path = productPath job
-          symbols = case job.action of
-            LinkNative {} => cli.debugInfo && tp.isDarwin
-            _ => False
-      when symbols $ ignore $ traceIO job.tracer "driver.dsymutil" "driver" []
+      onNativeLink job.action $ when (cli.debugInfo && tp.isDarwin) $ ignore $ traceIO job.tracer "driver.dsymutil" "driver" []
         (runStep "dsymutil" ["/usr/bin/dsymutil", "--oso-prepend-path", job.dir, path, "-o", path ++ ".dSYM"])
-      case job.action of
-        LinkNative {} => when (isTaggedMacTarget tp.targetId) $ do
+      onNativeLink job.action $ when (isTaggedMacTarget tp.targetId) $ do
           let plist = job.dir ++ "/module.plist"
           onFile (WriteScratch plist) (writeFile plist taggedEntitlements)
           ignore (runStep "sign tagged executable" ["/usr/bin/codesign", "--force", "--sign", "-",
                     "--timestamp=none", "--options", "runtime", "--entitlements", plist, path])
           ignore (runStep "verify tagged executable" ["/usr/bin/codesign", "--verify", "--strict", path])
-        _ => pure ()
       when cli.showStats $ do
         let detail = case approved of Printed => ""; Sized charge => " " ++ show charge.report
             extOpt = case externalOptBoundary job.env of
@@ -1183,16 +1190,13 @@ deliver work job = do
           -- failed final write cannot leave a published `.dSYM` or claim success.
           ignore (runStep "publish" ["/bin/mv", "-f", "--", path, dest])
           verifyArtifactFile dest
-          case job.action of
-            LinkNative {} => when (job.env.cli.debugInfo && job.env.profile.isDarwin) $ do
+          onNativeLink job.action $ when (job.env.cli.debugInfo && job.env.profile.isDarwin) $ do
               ignore (runStep "existing dSYM" ["/bin/test", "!", "-e", dest ++ ".dSYM"])
               ignore (runStep "publish dSYM" ["/bin/mv", "-f", "--", path ++ ".dSYM", dest ++ ".dSYM"])
-            _ => pure ()
 
-public export
-Translation : BuildInputs -> CheckedWorld -> Type
-Translation i w = Subset (SourceGraph i.profile.hw i.leaves)
-                         (\src => (src.intent = execution i, src.checkedIn = w))
+public export 0
+Translation : (0 i : BuildInputs) -> CheckedWorld -> Type
+Translation i w = AdmittedSource i.profile.hw i.leaves (execution i) w
 
 export
 runModuleTraced : TimeTracer -> (i : BuildInputs) -> Exists (Translation i) -> Build ()
@@ -1206,9 +1210,9 @@ runModuleTraced tracer (Admitted env imports providers) (Evidence world (Element
       opts = optNotesConfigOf cli.optNotes
   dest <- liftEither (destination (hwBackend tp.hw) product cli.emit env.budget)
   scheduled <- stage "middle.defunc_inline_arrays" [("fns", show (length src.input.mod.fns))]
-                 (\() => prepareArrays opts tp.hw imports src)
+                 (\() => prepareArrays opts tp.hw imports (subjectOf src))
   memory <- stage "middle.rewrite_caf_str_susp" [("fns", show (length (arrayModule scheduled).fns))]
-              (\() => finishProgram src scheduled)
+              (\() => finishProgram (subjectOf src) scheduled)
   frames <- stage "middle.layout_perceus_reuse" [] memory
   planned <- stage "middle.tail_frames_verify" [] frames
   let mod = emissionModule planned

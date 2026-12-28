@@ -12,6 +12,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Analysis
+import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -36,7 +37,7 @@ loopBodyTerminatesST fc bodyRgn = do
   setBitST desc bodyRgn
   go desc False fc.fg.nodes
   where
-    go : STBitSet s -> Bool -> List UOpNode -> ST s Bool
+    go : STSet RegionId s -> Bool -> List UOpNode -> ST s Bool
     go _ jumps [] = pure (not jumps || acyclicTransfers fc.fg)
     go desc jumps (n :: rest) =
       ifST (n.op /= OpJump && instrMustProgress n.instr) (go desc jumps rest) $ do

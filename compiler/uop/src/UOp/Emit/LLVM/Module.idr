@@ -138,9 +138,8 @@ putIr path ir = Evidence (Readback path ir 0) $ onFile (WriteScratch path) $ do
       Yes exact <- pure (decEq size used) | No _ => pure (Left FileWriteError)
       pure (Right (Because (close (End size exact))))
     inspect file buf (chunk :: rest) used close = do
-      let n = stringByteLength chunk
-      Right count <- readBufferData file buf 0 n | Left err => pure (Left err)
-      Yes full <- pure (decEq count n) | No _ => pure (Left FileReadError)
+      Right count <- readBufferData file buf 0 (stringByteLength chunk) | Left err => pure (Left err)
+      Yes full <- pure (decEq count (stringByteLength chunk)) | No _ => pure (Left FileReadError)
       got <- getString buf 0 count
       Yes same <- pure (decEq got chunk) | No _ => pure (Left FileWriteError)
       inspect file buf rest (used + count) (\more => close (Chunk count full got same more))
@@ -156,7 +155,7 @@ stageLlvm kind opts image work dir =
     Right idx => Evidence (Complete idx) (go idx (codeUnits (partitionPlan work)) (\_, p => p) id)
   where
     Members : List CguShard -> Type
-    Members xs = (0 sh : CguShard) -> Elem sh xs -> Elem sh (codeUnits (partitionPlan work))
+    Members xs = (sh : CguShard) -> Elem sh xs -> Elem sh (codeUnits (partitionPlan work))
     data Written : PlanIndex work -> String -> (xs : List CguShard) -> Members xs -> Type where [noHints]
       Done : Written idx dir [] assigned
       Flushed : (0 assigned : Members (sh :: tail)) -> (0 ir : List String) ->

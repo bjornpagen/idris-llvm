@@ -16,7 +16,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import Front
+import UOp.Pass.Body
 import UOp.Module
 import UOp.TargetProofs
 import Concurrent.Parallel
@@ -1160,9 +1160,9 @@ routes calls = do
       in pure (Just (MkRoutePlan r.selected laws (Just fs) r.steps (trans r.sameRoots (trans (cong (.roots) (callsGraph fs.afterMod)) fs.sameRoots)) (replace {p = \m => All (StepInBounds m (demandProgram r.selected)) r.steps} (callsGraph fs.afterMod) r.stepInOut)))
 
 export
-data DirectReturns : (0 src : SourceGraph hw imports) -> (0 calls : PromotedCalls imports) -> (0 selected : Demands) -> Type where
+data DirectReturns : (0 src : Subject hw imports) -> (0 calls : PromotedCalls imports) -> (0 selected : Demands) -> Type where
   Idle : (0 idle : routes calls = Right Nothing) -> DirectReturns src calls (originalCalls calls)
-  Routed : {0 calls : PromotedCalls imports} -> {0 src : SourceGraph hw imports} ->
+  Routed : {0 calls : PromotedCalls imports} -> {0 src : Subject hw imports} ->
     (0 plan : RoutePlan (demandProgram (originalCalls calls))) ->
     (laws : Footprint) -> (0 same : laws = plan.obligations) ->
     (0 exact : routes calls = Right (Just plan)) ->
@@ -1172,7 +1172,7 @@ data DirectReturns : (0 src : SourceGraph hw imports) -> (0 calls : PromotedCall
     DirectReturns src calls plan.selected
 
 export
-0 directReturnsOk : {0 src : SourceGraph hw imports} -> {0 calls : PromotedCalls imports} ->
+0 directReturnsOk : {0 src : Subject hw imports} -> {0 calls : PromotedCalls imports} ->
                     DirectReturns src calls selected -> LinkedProof PhPostArrays imports (demandProgram selected)
 directReturnsOk {calls} (Idle _) = promotedCallsOk calls
 directReturnsOk (Routed _ _ _ _ ok _) = ok
@@ -1193,7 +1193,7 @@ isDirectTransfer returns fn = case SM.lookup fn (footprint returns) of
   _ => False
 
 export
-routeResults : (imports : RustRegistry) -> (0 src : SourceGraph hw imports) -> (calls : PromotedCalls imports) ->
+routeResults : (imports : RustRegistry) -> (0 src : Subject hw imports) -> (calls : PromotedCalls imports) ->
                Either DirectError (d : Demands ** DirectReturns src calls d)
 routeResults imports src calls with (routes calls) proof exact
   _ | Left err = Left err
@@ -1207,7 +1207,7 @@ routeResults imports src calls with (routes calls) proof exact
 export
 auditReturns : {0 table : LayoutTable} -> {0 sigs : Callees} ->
   {0 original : UIRModule} -> {0 credits : Counted table sigs original} ->
-  {0 src : SourceGraph hw imports} -> {0 calls : PromotedCalls imports} -> {0 selected : Demands} ->
+  {0 src : Subject hw imports} -> {0 calls : PromotedCalls imports} -> {0 selected : Demands} ->
   DirectReturns src calls selected -> (m : UIRModule) -> FrameLoans table sigs original credits m -> Either DirectError ()
 auditReturns returns m loans =
   if null promised then Right () else do

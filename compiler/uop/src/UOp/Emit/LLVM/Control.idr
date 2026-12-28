@@ -12,6 +12,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.DisplayName
 import UOp.Emit.LLVM.Shard
+import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -26,6 +27,7 @@ import UOp.Pass.DropSpec
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Pass.STTables
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 
@@ -476,8 +478,8 @@ mutual
       bindFnParams (spec :: sps) i (a :: ps) = do
         bindVal fc a.argId (mkReg spec.abi.ty ("%arg" ++ show i))
         bindFnParams sps (S i) ps
-      bindFnParams _ _ [] = pure ()
-      bindFnParams [] _ (a :: _) = recordError ctx.mod (ErrMissingNode a.argId)
+      bindFnParams [] _ [] = pure ()
+      bindFnParams _ _ _ = recordHelperError fc.emit.mod fc.fg.fnName
 
       createRegionPhis : EmitCtx s -> LayoutTable -> STBlock s -> List BlockArg -> List (STPhi s) -> ST s (List (STPhi s))
       createRegionPhis _ _ _ [] acc = pure (reverse acc)

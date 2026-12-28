@@ -46,6 +46,10 @@ import UOp.Pass.Sweep
 %default total
 
 public export
+subjectOf : SourceGraph hw imports -> Subject hw imports
+subjectOf src = Optimize src.input src.product src.intent.improve src.origin
+
+public export
 data PipelineError
   = ErrVerifyStage String VerifyError
   | ErrDefunc VerifyError
@@ -113,7 +117,7 @@ Show PipelineStats where
         ++ ", " ++ show s.tailStats ++ ", " ++ show s.frameStats ++ "}"
 
 export
-record ArrayProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : SourceGraph hw imports) where
+record ArrayProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : Subject hw imports) where
   constructor Scheduled
   body : VerifiedModule PhPostArrays imports
   0 path : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod body.mod
@@ -140,7 +144,7 @@ recorded _ (Right x) = Right (Element x Refl)
 
 -- Even an empty family inventory can follow edits during call preparation.
 export
-defunctionalizeModuleChecked : (imports : RustRegistry) -> (source : SourceGraph hw imports) ->
+defunctionalizeModuleChecked : (imports : RustRegistry) -> (source : Subject hw imports) ->
   Either VerifyError (Change {a=(Program PhPostDefunc imports, DefuncStats)}
     source Nothing Nothing PhPreDefunc PhPostDefunc source.input.mod (\r => programModule (fst r)))
 defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) proof idle
@@ -155,21 +159,21 @@ defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) p
       _ | Right p = Right (Revised (p, stats)
           (functionRevision {src=source} {p} exact (openedGraph PhPostDefunc imports (installClosed source.input.mod image) opened)))
 
-data Prepared : (0 src : SourceGraph hw imports) -> (0 phase : Phase) -> Type -> Type where
-  Advanced : {0 src : SourceGraph hw imports} -> (m : UIRModule) ->
+data Prepared : (0 src : Subject hw imports) -> (0 phase : Phase) -> Type -> Type where
+  Advanced : {0 src : Subject hw imports} -> (m : UIRModule) ->
              (0 valid : LinkedProof phase imports m) ->
              (0 path : Revision src Nothing Nothing PhPreDefunc phase src.input.mod m) ->
              detail -> Prepared src phase detail
 
 export
 prepareArrays : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
-                (src : SourceGraph hw imports) -> Either PipelineError (ArrayProgram imports hw src)
+                (src : Subject hw imports) -> Either PipelineError (ArrayProgram imports hw src)
 prepareArrays cfg hw imports src = do
   Revised (closed, ds) a <- mapFst ErrDefunc (defunctionalizeModuleChecked imports src)
   linked <- mapFst (ErrVerifyStage "defunc(PostDefunc)") (linkProgram closed)
   Advanced preMod preLinked revPre (iStats, iNotes) <-
     the (Either PipelineError (Prepared src PhPostDefunc (InlineStats, List OptNote))) $
-    if src.intent.improve
+    if src.improve
       then do
         Revised observed discovery <- takeInput (enterStage (AtStartInline cfg) closed a linked)
           (\(Given p) => mapFst ErrDemand (discoverDemands src imports p linked))
@@ -198,10 +202,10 @@ prepareArrays cfg hw imports src = do
 -- The initial charge covers the owned rows. The residual check certifies
 -- the entire edited spine before tail lowering changes it again.
 export
-data MemoryPath : (0 src : SourceGraph hw imports) -> (0 table : LayoutTable) ->
+data MemoryPath : (0 src : Subject hw imports) -> (0 table : LayoutTable) ->
     (0 input, counted : UIRModule) -> (0 valid : LinkedProof PhPostTRMC imports counted) ->
     (0 credits : Counted table (linkedSignatures valid) counted) -> Type where
-  Accounted : {0 src : SourceGraph hw imports} -> {0 table : LayoutTable} -> {0 input, counted : UIRModule} ->
+  Accounted : {0 src : Subject hw imports} -> {0 table : LayoutTable} -> {0 input, counted : UIRModule} ->
     {0 valid : LinkedProof PhPostTRMC imports counted} -> {0 credits : Counted table (linkedSignatures valid) counted} ->
     (0 owned : VerifiedModule PhPostMemory imports) ->
     (0 allocated : Revision src (Just table) (Just table) PhPostArrays PhPostMemory input owned.mod) ->
@@ -215,7 +219,7 @@ data MemoryPath : (0 src : SourceGraph hw imports) -> (0 table : LayoutTable) ->
     (0 countedExactly : verifySpecializations table counted valid = Right credits) ->
     MemoryPath src table input counted valid credits
 
-record DirectReceipt (0 src : SourceGraph hw imports) (0 table : LayoutTable)
+record DirectReceipt (0 src : Subject hw imports) (0 table : LayoutTable)
                      (0 input, counted : UIRModule) (0 valid : LinkedProof PhPostTRMC imports counted)
                      (0 credits : Counted table (linkedSignatures valid) counted)
                      (0 result : VerifiedModule PhPostFrames imports) where
@@ -230,7 +234,7 @@ record DirectReceipt (0 src : SourceGraph hw imports) (0 table : LayoutTable)
   0 audited : auditReturns returns result.mod loans = Right ()
 
 export
-record PipelineResult (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : SourceGraph hw imports) where
+record PipelineResult (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : Subject hw imports) where
   constructor Sealed
   layouts : LayoutTable
   layoutPlan : LayoutPlan layouts
@@ -251,7 +255,7 @@ public export
 Next : Type -> Type
 Next a = () -> Either PipelineError a
 
-writersFor : (imports : RustRegistry) -> (0 src : SourceGraph hw imports) ->
+writersFor : (imports : RustRegistry) -> (0 src : Subject hw imports) ->
              (m : UIRModule) -> (0 ok : LinkedProof PhPostArrays imports m) ->
              (0 prior : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
              Either PipelineError (Prepared src PhPostArrays StrWriterStats)
@@ -264,11 +268,11 @@ writersFor imports src m ok prior with (lowerStringWriters m) proof made
     Right (Advanced workers.written valid (compose prior revision) workers.writerStats)
 
 export
-finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : SourceGraph hw imports) ->
+finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : Subject hw imports) ->
                 ArrayProgram imports hw src -> Either PipelineError (Next (Next (PipelineResult imports hw src)))
 finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = do
   let origin = src.origin
-      improve = src.intent.improve
+      improve = src.improve
   Advanced preSusp preSuspOk revPreSusp (rwSt, cafAdd, swSt, rwNotes) <-
     the (Either PipelineError (Prepared src PhPostArrays (RewriteStats, Nat, StrWriterStats, List OptNote))) $
     if improve
@@ -340,7 +344,7 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
 
 export emissionModule : PipelineResult imports chip admitted -> UIRModule
 emissionModule res = res.postTail.mod
-export 0 emissionRoots : {0 src : SourceGraph hw imports} -> (p : PipelineResult imports hw src) ->
+export 0 emissionRoots : {0 src : Subject hw imports} -> (p : PipelineResult imports hw src) ->
                          (emissionModule p).roots = src.input.mod.roots
 emissionRoots p = revisionRoots p.path
 export 0 emissionLinked : (p : PipelineResult imports hw src) -> LinkedProof PhPostFrames imports (emissionModule p)
@@ -357,7 +361,7 @@ emissionLayoutPlan res = res.layoutPlan
 export 0 emissionLayoutPlanExact : (res : PipelineResult imports chip admitted) ->
                                    buildLayoutPlan (emissionLayouts res) = Right (emissionLayoutPlan res)
 emissionLayoutPlanExact res = res.planExact
-export 0 emissionMemoryPath : {0 src : SourceGraph hw imports} -> (res : PipelineResult imports hw src) ->
+export 0 emissionMemoryPath : {0 src : Subject hw imports} -> (res : PipelineResult imports hw src) ->
                               MemoryPath src (emissionLayouts res) res.preMemory res.postMemory res.postLinked res.credits
 emissionMemoryPath res = res.receipt.memory
 export pipelineStats : PipelineResult imports chip admitted -> PipelineStats
