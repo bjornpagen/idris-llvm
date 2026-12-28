@@ -158,15 +158,19 @@ measure tracer name category finish act = do
       ] ++ (if failed then [("outcome", "throw")] else []) ++ details
   either throw pure result
 
+-- An action that outlives the checker needs only the session's trace.
+export
+traceSession : TimeTracer -> String -> String -> List (String, String) -> Core a -> Core a
+traceSession TracerOff _ _ _ act = act
+traceSession (TracerOn tracer) name category details act =
+  measure tracer name category (\_, _ => pure (Just details)) act
+
 export
 traceCore : {auto c : Ref Ctxt Defs} ->
             (name : String) -> (category : String) -> (details : List (String, String)) ->
             Core a -> Core a
-traceCore name category details act = do
-  defs <- get Ctxt
-  case defs.gamma.sessionTrace of
-    TracerOff => act
-    TracerOn tracer => measure tracer name category (\_, _ => pure (Just details)) act
+traceCore name category details act =
+  traceSession (gamma !(get Ctxt)).sessionTrace name category details act
 
 detailMinUs : Integer
 detailMinUs = 2000

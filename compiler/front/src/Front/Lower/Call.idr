@@ -1083,10 +1083,17 @@ lowerPartitionedPm cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
 
 -- Open the family with neutral locals. Closing first equates unrelated
 -- erased placeholders, losing the witness for the destination bound.
-liveLimit : {auto c : Ref Ctxt Defs} -> LocalEnv vs -> Term vs -> Core (Maybe UOpId)
-liveLimit env ty = do
+data FinLimit = LiveLimit UOpId | ErasedLimit | NoLimit
+
+finLimit : {auto c : Ref Ctxt Defs} -> LocalEnv vs -> Term vs -> Core FinLimit
+finLimit env ty = do
   t <- normaliseOpts indexOpts !(get Ctxt) (neutral env) ty
-  pure (!(finIndex t) >>= liveNat env)
+  Just (Local _ _ i p) <- finIndex t | _ => pure NoLimit
+  pure $ case lookupLocal i env p of
+    VErased => ErasedLimit
+    v => case rtValOf v of
+      Just (n, TBig) => LiveLimit n
+      _ => NoLimit
   where
     neutral : LocalEnv xs -> Env Term xs
     neutral LNil = []
@@ -1116,16 +1123,25 @@ lowerPassage m cb fc fn path args extra env target b = do
           direct = if isNil extra && s == target then lowerAtDest m cb fc env value target b
                    else bindL (lowerExprU cb fc env value s b) $ \(u, next) => finish u next
       False <- pure (s == d && sameIndex Transporting from to) | True => direct
-      limit <- if finStorage s && finStorage d then liveLimit env to else pure Nothing
-      Nothing <- pure limit
-        | Just n => bindL (lowerExprU cb fc env value s b) $ \(v, b1) =>
-                    bindL (coerceUnionVal fc v s TBig b1) $ \(x, b2) =>
-                    bindL (requireLiveFin fc d n x b2) $ \((u, next) ** _) => finish u next
-      bindL (casting fc ByWitness src s dst d) $ \case
-        KeepValue _ => direct
-        CheckValue why left right =>
-          bindL (lowerExprU cb fc env value s b) $ \(v, b1) =>
-          bindL (checkTransport fc ByWitness why v s d left right b1) $ \(u, next) => finish u next
+      limit <- if finStorage s && finStorage d then finLimit env to else pure NoLimit
+      case limit of
+        LiveLimit n => bindL (lowerExprU cb fc env value s b) $ \(v, b1) =>
+                       bindL (coerceUnionVal fc v s TBig b1) $ \(x, b2) =>
+                       bindL (requireLiveFin fc d n x b2) $ \((u, next) ** _) => finish u next
+        _ => bindL (casting fc ByWitness src s dst d) $ \case
+          KeepValue _ => direct
+          CheckValue why left right =>
+            bindL (lowerExprU cb fc env value s b) $ \(v, b1) => do
+              let checked = bindL (checkTransport fc ByWitness why v s d left right b1) $ \(u, next) => finish u next
+              -- A direct open Fin keeps its whole, nonnegative coordinate.
+              -- Only a concrete consumer can establish the upper bound.
+              case (limit, why, s, d, right.bounds) of
+                (ErasedLimit, CompatibleIndices, TBig, TBig, UnknownRange) => do
+                  Just _ <- normaliseHead src >>= finIndex | Nothing => checked
+                  bindL (emitFinCoerce fc Nothing v TBig TBig b1) $ \case
+                    Just ((u, next) ** _) => finish u (remember (Coordinate (fcToLoc fc) Nothing) u next)
+                    Nothing => layoutMismatch fc s d
+                _ => checked
 
 ||| Single resolved function-application lowerer shared by expression (`DestExpr`)
 ||| and tail (`DestTail`) lowering.

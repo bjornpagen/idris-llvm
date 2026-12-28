@@ -250,7 +250,7 @@ compilePackage tracer cmd inputs = freshChecker tracer InfoLvl $ do
       TracerOn {} => do
         dir <- getWorkingDir
         pure (map (\(_, src) => dir </> src) (maybe pkg.modules (:: pkg.modules) pkg.mainmod))
-    let publish = traceCore "front.publish_pkg" "front" [] install
+    let publish = traceSession tracer "front.publish_pkg" "front" [] install
     case program of
       Nothing => pure (Right (Nothing, sources, publish))
       Just app => do

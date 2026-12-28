@@ -262,12 +262,14 @@ mkTailAccStrMod =
 -- append function. Even one edge forwarding the prefix would alias it.
 data PieceFlow = OrderedPieces | ReversedPieces | SharedPrefix
 
+pieceLeaf : List UOpId -> FnGraph
+pieceLeaf order = MkFnGraph 1 "pieces" TStr 0 [catStr 2 0 order, retN 3 0 2]
+  [fnRoot [MkBlockArg 0 TStr Borrow, MkBlockArg 1 TStr Borrow] [2] 3]
+
 joinedText : PieceFlow -> UIRModule
 joinedText flow =
   let order : List UOpId = case flow of ReversedPieces => [1, 0]; _ => [0, 1]
       other : UOpId = case flow of SharedPrefix => 2; _ => 14
-      leaf = MkFnGraph 1 "pieces" TStr 0 [catStr 2 0 order, retN 3 0 2]
-        [fnRoot [MkBlockArg 0 TStr Borrow, MkBlockArg 1 TStr Borrow] [2] 3]
       args = [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 TBool Borrow, MkBlockArg 2 TStr Owned]
       rep = MkFnGraph 0 "format" TStr 0
         (swRecHead 3 0 (retN 6 1 2) 7 ++
@@ -279,7 +281,25 @@ joinedText flow =
         [ fnRoot args [] 5, swArm 1 0 [] 6, MkRegionNode 2 (Just 0) RgnSwitchArm [] [(0, 3)] [] 9
         , MkRegionNode 3 (Just 2) RgnJoin [MkBlockArg 12 TStr Owned] [] [13] 16
         , swArm 4 2 [] 11, swArm 5 2 [] 15 ]
-  in moduleOf rep.fnId [] [] [rep, leaf]
+  in moduleOf rep.fnId [] [] [rep, pieceLeaf order]
+
+-- A right fold entered from a shared join. Its suffix goes through an
+-- identity after the self-call, then the enclosing append is a tail call.
+nestedText : Bool -> UIRModule
+nestedText duplicate =
+  let ident = MkFnGraph 2 "unchanged" TStr 0 [retN 1 0 0] [fnRoot [MkBlockArg 0 TStr Owned] [] 1]
+      fg = MkFnGraph 0 "nest" TStr 0
+        (swRecHead 2 1 (retN 6 1 5) 7 ++
+         [ cStr 5 1 ".", (mkTermNode 9 2 [0] (InstSwitch [(1, 4)] 5)).node
+         , cStr 10 4 "[", (mkTermNode 11 4 [10] (InstJump 3)).node
+         , cStr 12 5 "<", (mkTermNode 13 5 [12] (InstJump 3)).node
+         , bindNode 15 TStr 3 [0, 8] (InstCall 0), cStr 16 3 "]"
+         , bindNode 17 TStr 3 [16] (InstCall 2), catStr 18 3 [15, 17]
+         , (mkTermNode 19 3 [if duplicate then 15 else 14, 18] (InstTailCall 1)).node ])
+        [ fnRoot flagAndInt [] 4, swArm 1 0 [] 6, MkRegionNode 2 (Just 0) RgnSwitchArm [] [(0, 3)] [] 9
+        , MkRegionNode 3 (Just 2) RgnJoin [MkBlockArg 14 TStr Owned] [] [15, 17, 18] 19
+        , swArm 4 2 [] 11, swArm 5 2 [] 13 ]
+  in moduleOf fg.fnId [] [] [fg, pieceLeaf [0, 1], ident]
 
 mkSelfRecStrMod : UIRModule
 mkSelfRecStrMod =
@@ -581,12 +601,12 @@ nestedReset = do
     (refused badNested,
      case okNested of Right res => res.memStats.resetsInserted >= 2 && res.memStats.reusesPaired >= 2; _ => False)
 
-refusePiece : PieceFlow -> String -> Tested String
-refusePiece flow expected = do
-  (m, f, stats) <- withWriters (joinedText flow)
-  actual <- eval m f [signed 3, (_ ** VBool False), (_ ** VStr ['!'])] emptyHeap
+refusePiece : UIRModule -> List Val -> String -> Tested String
+refusePiece input args expected = do
+  (m, f, stats) <- withWriters input
+  actual <- eval m f args emptyHeap
   assertEq ("Preserve nonlinear or reordered append " ++ expected)
-    (0, (_ ** VStr (unpack expected))) (stats.tailAccLowered, actual)
+    (MkStrWriterStats 0 0, (_ ** VStr (unpack expected))) (stats, actual)
 
 export
 inlineAndWriterChecks : List (Lazy (Tested String))
@@ -595,7 +615,10 @@ inlineAndWriterChecks =
   , Delay conditionalTag, Delay threadJoin, Delay specializedClosure, Delay localMemo, Delay repeatedCaf
   , Delay (writer mkTailAccStrMod tailAccLowered 1 [signed 4, (_ ** VStr ['a', 'b']), (_ ** VStr ['!'])] "!abababab")
   , Delay (writer (joinedText OrderedPieces) tailAccLowered 1 [signed 3, (_ ** VBool True), (_ ** VStr ['!'])] "!xxx")
-  , Delay (refusePiece ReversedPieces "yyy!"), Delay (refusePiece SharedPrefix "!!!!!!!!")
+  , Delay (refusePiece (joinedText ReversedPieces) [signed 3, (_ ** VBool False), (_ ** VStr ['!'])] "yyy!")
+  , Delay (refusePiece (joinedText SharedPrefix) [signed 3, (_ ** VBool False), (_ ** VStr ['!'])] "!!!!!!!!")
+  , Delay (writer (nestedText False) selfRecLowered 3 [(_ ** VBool True), signed 2] "[[.]]")
+  , Delay (refusePiece (nestedText True) [(_ ** VBool True), signed 2] "..]..]]")
   , Delay (writer mkSelfRecStrMod selfRecLowered 2 [signed 3] "(((*)))")
   , Delay (writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool False), signed 3] "Wrap (Wrap (Wrap Open))")
   , Delay (writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool True), signed 3] "(Wrap (Wrap (Wrap Open)))")
