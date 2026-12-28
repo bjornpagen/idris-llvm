@@ -967,10 +967,19 @@ mkRustLeaf modName bindName digest sig frameBytes = do
     Left (ErrRustName InvalidRustBinding bindName)
   Right (MkRustLeaf modName bindName digest sig frameBytes)
 
--- Primitive names must be unique at installation. Only digest-qualified
--- symbols remain addressable once the provider table has been sealed.
+data ImportSpace = PrimitiveName | LinkSymbol
+data ImportKey : ImportSpace -> Type where
+  Spelling : String -> ImportKey space
+
+Eq (ImportKey space) where
+  Spelling x == Spelling y = x == y
+
+Ord (ImportKey space) where
+  compare (Spelling x) (Spelling y) = compare x y
+
+-- Only digest-qualified symbols remain addressable after installation.
 export
-data RustRegistry = Registry (SM.SortedMap String RustLeaf)
+data RustRegistry = Registry (SM.SortedMap (ImportKey LinkSymbol) RustLeaf)
 
 export
 noImports : RustRegistry
@@ -978,20 +987,22 @@ noImports = Registry SM.empty
 
 export
 indexImports : List RustLeaf -> Either ExtSymError RustRegistry
-indexImports = map snd . foldlM register (SS.empty, noImports)
+indexImports = go SS.empty noImports
   where
-    register : (SS.SortedSet String, RustRegistry) -> RustLeaf ->
-               Either ExtSymError (SS.SortedSet String, RustRegistry)
-    register (names, Registry keys) leaf = do
-      when (SS.contains leaf.primitive names) $
-        Left (ErrRustName AmbiguousRustPrim leaf.primitive)
-      Nothing <- pure (SM.lookup leaf.symbol keys)
-        | Just _ => Left (ErrRustName AmbiguousRustSymbol leaf.symbol)
-      Right (SS.insert leaf.primitive names, Registry (SM.insert leaf.symbol leaf keys))
+    go : SS.SortedSet (ImportKey PrimitiveName) -> RustRegistry -> List RustLeaf ->
+         Either ExtSymError RustRegistry
+    go _ registry [] = Right registry
+    go names (Registry keys) (leaf :: rest) = do
+      let prim = leaf.primitive
+      when (SS.contains (Spelling prim) names) $ Left (ErrRustName AmbiguousRustPrim prim)
+      let sym = leaf.symbol
+      Nothing <- pure (SM.lookup (Spelling sym) keys)
+        | Just _ => Left (ErrRustName AmbiguousRustSymbol sym)
+      go (SS.insert (Spelling prim) names) (Registry (SM.insert (Spelling sym) leaf keys)) rest
 
 export
 resolveImport : RustRegistry -> String -> Maybe RustLeaf
-resolveImport (Registry keys) key = SM.lookup key keys
+resolveImport (Registry keys) key = SM.lookup (Spelling key) keys
 
 -- A builtin carries exactly its closed opcode. Imported calls carry
 -- only a digest-qualified symbol, checked in this module's registry.

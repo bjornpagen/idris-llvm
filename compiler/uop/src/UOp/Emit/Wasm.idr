@@ -12,7 +12,6 @@ import Data.DPair
 import Data.List
 import Data.List.Elem
 import Data.Nat
-import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.String
 import Linear.ST
@@ -199,7 +198,7 @@ checkNode fn n = checkInstr *> checkNodeTy fn n.ty
 -- Static descriptions are shared by all occurrences of a monomorphic sum.
 -- Constructor fields follow the public order. Each carries its actual
 -- physical offset and width, so pointer-first packing stays private.
-variants : SortedMap String WireDef -> WireShape -> Either CompileError (Nat, List (List WireShape))
+variants : WireIndex -> WireShape -> Either CompileError (Nat, List (List WireShape))
 variants defIdx sh = case (sh, shapeVariants defIdx sh) of
   (Optional _,  Just cs)          => Right (1, cs)
   (Sequence _,  Just cs)          => Right (2, cs)
@@ -252,7 +251,7 @@ ctorsValid i imm (cl :: rest) =
        && (b == 0 || b >= cellHeaderBytes)
        && ctorsValid (S i) imm rest
 
-sumSpec : ModCtx s -> SortedMap String WireDef -> SumLayoutInfo -> WireShape -> Either CompileError (String, List Field)
+sumSpec : ModCtx s -> WireIndex -> SumLayoutInfo -> WireShape -> Either CompileError (String, List Field)
 sumSpec ctx defIdx si shape = do
   let fn = shapeRef si.sumId
   (kind, ctors) <- variants defIdx shape
@@ -423,7 +422,7 @@ descriptors ctx defs fs = do
           (trans (cong S (plusZeroRightNeutral (length rest)))
                  (trans (sym (cong length revEq)) (lengthRev back)))
 
-    go : SortedMap String WireDef ->
+    go : WireIndex ->
          SlotMap ctx.layouts.sumCount unseen ->
          (front, back : List PendingSlot) ->
          (0 acc : SizeAccessible (twice unseen + (length front + length back))) ->

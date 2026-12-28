@@ -303,25 +303,37 @@ eqWireShape (Sequence a)  (Sequence b)  = eqWireShape a b
 eqWireShape (Optional a)  (Optional b)  = eqWireShape a b
 eqWireShape _             _             = False
 
-public export
-shapeVariants : SM.SortedMap String WireDef -> WireShape -> Maybe (List (List WireShape))
-shapeVariants defMap (Named n)    = map (.constructors) (SM.lookup n defMap)
+data WireName = TypeName String
+
+Eq WireName where
+  TypeName x == TypeName y = x == y
+
+Ord WireName where
+  compare (TypeName x) (TypeName y) = compare x y
+
+||| Only duplicate-free definitions can supply the checker and Wasm codec.
+export
+data WireIndex = Indexed (SM.SortedMap WireName (List (List WireShape)))
+
+export
+shapeVariants : WireIndex -> WireShape -> Maybe (List (List WireShape))
+shapeVariants (Indexed defs) (Named n) = SM.lookup (TypeName n) defs
 shapeVariants _      (Optional s) = Just [[], [s]]
 shapeVariants _      (Sequence s) = Just [[], [s, Sequence s]]
 shapeVariants _      (Primitive _) = Nothing
 
 export
-indexWireDefs : List WireDef -> Either ContractError (SM.SortedMap String WireDef)
-indexWireDefs = go SM.empty
+indexWireDefs : List WireDef -> Either ContractError WireIndex
+indexWireDefs = go (Indexed SM.empty)
   where
-    go : SM.SortedMap String WireDef -> List WireDef -> Either ContractError (SM.SortedMap String WireDef)
+    go : WireIndex -> List WireDef -> Either ContractError WireIndex
     go acc [] = Right acc
-    go acc (d :: rest) = case SM.lookup d.name acc of
-      Just _  => Left (ErrDuplicateName d.name)
-      Nothing => go (SM.insert d.name d acc) rest
+    go (Indexed defs) (MkWireDef name cs :: rest) = case SM.lookup (TypeName name) defs of
+      Just _  => Left (ErrDuplicateName name)
+      Nothing => go (Indexed (SM.insert (TypeName name) cs defs)) rest
 
 mutual
-  checkShapeRec : (sumTree : SumTree (List (List Ty))) -> (defMap : SM.SortedMap String WireDef) ->
+  checkShapeRec : (sumTree : SumTree (List (List Ty))) -> (defMap : WireIndex) ->
                   Nat -> SM.SortedMap Nat WireShape -> WireShape -> Ty ->
                   Either ContractError (SM.SortedMap Nat WireShape)
   checkShapeRec _ _ _ seen (Primitive tag) ty =
@@ -341,7 +353,7 @@ mutual
                 else checkCtorsRec sumTree defMap k (SM.insert sid sh seen) expected cs
   checkShapeRec _ _ _ _ _ _ = Left ErrInvalidOperationTable
 
-  checkFieldsRec : (sumTree : SumTree (List (List Ty))) -> (defMap : SM.SortedMap String WireDef) ->
+  checkFieldsRec : (sumTree : SumTree (List (List Ty))) -> (defMap : WireIndex) ->
                    Nat -> SM.SortedMap Nat WireShape -> List WireShape -> List Ty ->
                    Either ContractError (SM.SortedMap Nat WireShape)
   checkFieldsRec _ _ _ seen [] [] = Right seen
@@ -350,7 +362,7 @@ mutual
     checkFieldsRec sumTree defMap k seen' ss ts
   checkFieldsRec _ _ _ _ _ _ = Left ErrInvalidOperationTable
 
-  checkCtorsRec : (sumTree : SumTree (List (List Ty))) -> (defMap : SM.SortedMap String WireDef) ->
+  checkCtorsRec : (sumTree : SumTree (List (List Ty))) -> (defMap : WireIndex) ->
                   Nat -> SM.SortedMap Nat WireShape -> List (List WireShape) -> List (List Ty) ->
                   Either ContractError (SM.SortedMap Nat WireShape)
   checkCtorsRec _ _ _ seen [] [] = Right seen
@@ -369,7 +381,7 @@ verifyExportShapesTree sumTree defs ops fns = do
   defMap <- indexWireDefs defs
   go (stSize sumTree) sumTree defMap 0 Set.empty SM.empty ops fns
   where
-    go : Nat -> SumTree (List (List Ty)) -> SM.SortedMap String WireDef ->
+    go : Nat -> SumTree (List (List Ty)) -> WireIndex ->
          Nat -> SortedSet String -> SM.SortedMap Nat WireShape ->
          List WireOp -> List FnGraph -> Either ContractError ()
     go _ _ _ _ _ _ [] [] = Right ()
