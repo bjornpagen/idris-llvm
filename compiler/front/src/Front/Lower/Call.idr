@@ -54,6 +54,7 @@ import Libraries.Data.NatSet
 import Libraries.Data.StringMap
 import Libraries.Utils.Path
 import Data.SortedMap
+import System.File
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -164,6 +165,9 @@ casting fc basis scope srcTm srcTy dstTm dstTy = do
   Right s <- demands fc src srcTy | Left err => failE err
   Right d <- demands fc dst dstTy | Left err => failE err
   case (same, compatible, s.bounds, d.bounds) of
+    (Yes eq, False, Inspect, InLayout) =>
+      ok (if byWitness basis && srcTy == TBig && integerToNat d.payload s.payload
+            then KeepValue eq else CheckValue ConflictingIndices s d)
     (Yes eq, True, InLayout, InLayout) => ok (KeepValue eq)
     (Yes eq, True, Inspect, Inspect) => do
       sameRoles <- transportInvariant !(commonFamily scope) s.payload d.payload
@@ -366,6 +370,8 @@ mutual
   checkTransport : FC -> Basis -> IndexAgreement -> UOpId -> (src, dst : Ty) -> CastEnd src -> CastEnd dst ->
                    FnBuilder -> LowerM (UOpId, FnBuilder)
   checkTransport fc basis why uid srcTy dstTy src dst b0 = do
+    when (traceLower !(get LSt)) $ coreLift (ignore $ fPutStrLn stderr
+      ("[transport] " ++ show src.payload ++ " (" ++ show srcTy ++ ") -> " ++ show dst.payload ++ " (" ++ show dstTy ++ ") at " ++ show fc))
     let loc = fcToLoc fc
         mDstBnd = case dst.bounds of CheckFin n => Just n; _ => Nothing
         missing = case dst.bounds of UnknownRange => byWitness basis; _ => False
@@ -387,7 +393,8 @@ mutual
           (_, _, TSum _, TSum _) => case (tyConHead src.payload, tyConHead dst.payload) of
             (Just (s, _), Just (d, _)) => s == d
             _ => False
-          _ => isJust (isFinDomain src.payload) && isJust (isFinDomain dst.payload)
+          _ => (srcTy == TBig && dstTy == TBig && integerToNat src.payload dst.payload) ||
+               (isJust (isFinDomain src.payload) && isJust (isFinDomain dst.payload))
     if not inspectable then failOrCrash
       else if missing
         then failE (refuse RefType fc "cannot establish the destination Fin bound for this transport"

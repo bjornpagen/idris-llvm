@@ -15,6 +15,7 @@ import Core.Name.Namespace
 import Core.Name.Scoped
 import Core.Termination
 import Core.TT
+import Core.TT.Primitive
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -265,6 +266,27 @@ crossing (Transfer bs v src dst) args = do
   (env, []) <- substEnvFor bs (reverse args) | _ => Nothing
   pure (instantiateAll env src, Core.TT.Subst.Var.index env v, instantiateAll env dst)
 crossing UnverifiedTransfer _ = Nothing
+
+-- Integer and Nat share a carrier. Only the inclusion into Integer is free.
+export
+integerToNat : ClosedTerm -> ClosedTerm -> Bool
+integerToNat (PrimVal _ (PrT IntegerType)) (Ref _ (TyCon _) n) = classifyTyConName n == Just STNat
+integerToNat _ _ = False
+
+-- natToFin checks both ends of the range and returns Nothing on failure.
+-- Fuse that check only with an immediate, proven single-operand projection.
+export
+finiteInput : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+              LocalEnv vs -> Term vs -> Core (Term vs)
+finiteInput env arg = do
+  (Ref _ Func n, args) <- pure (unwindApp arg) | _ => pure arg
+  full <- toFullNames n
+  Just gd <- lookupCtxtExact full (!(get Ctxt)).gamma | Nothing => pure arg
+  Just path <- passage full gd | Nothing => pure arg
+  Just (src, value, dst) <- pure (crossing path args) | Nothing => pure arg
+  s <- normaliseHead (substStaticEnv env src)
+  d <- normaliseHead (substStaticEnv env dst)
+  pure (if integerToNat s d then value else arg)
 
 -- Recognize witnesses whose only constructor identifies two indices,
 -- including user-defined equalities. A normal erased parameter transports

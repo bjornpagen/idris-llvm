@@ -199,7 +199,9 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
                         bindL (lowerExprU cb fc lenv nTm TBig b) $ \(nU, b1) => ok (if isJust mBnd then [] else [nU], b1)
                   if isStrengthen
                     then bindL (lowerN b0) $ \(ns, b1) => bindL (lowerExprU cb fc lenv xTm srcTy b1) $ \(xU, b2) => call srcTy (ns ++ [xU]) b2
-                    else bindL (lowerExprU cb fc lenv xTm srcTy b0) $ \(xU, b1) => bindL (lowerN b1) $ \(ns, b2) => call srcTy (ns ++ [xU]) b2
+                    else do
+                      input <- finiteInput lenv xTm
+                      bindL (lowerExprU cb fc lenv input srcTy b0) $ \(xU, b1) => bindL (lowerN b1) $ \(ns, b2) => call srcTy (ns ++ [xU]) b2
                 _ => bad
               _ => bad
             _ => bad
