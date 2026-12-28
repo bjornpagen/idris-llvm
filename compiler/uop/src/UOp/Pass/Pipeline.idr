@@ -251,6 +251,18 @@ public export
 Next : Type -> Type
 Next a = () -> Either PipelineError a
 
+writersFor : (imports : RustRegistry) -> (0 src : SourceGraph hw imports) ->
+             (m : UIRModule) -> (0 ok : LinkedProof PhPostArrays imports m) ->
+             (0 prior : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
+             Either PipelineError (Prepared src PhPostArrays StrWriterStats)
+writersFor imports src m ok prior with (lowerStringWriters m) proof made
+  _ | workers = do
+    valid <- mapFst (ErrVerifyStage "writers(PostArrays)") (checkLinked PhPostArrays imports workers.written)
+    let 0 admitted = replace {p = \w => LinkedProof PhPostArrays imports w.written} (sym made) valid
+        0 revision = replace {p = \w => Revision src Nothing Nothing PhPostArrays PhPostArrays m w.written}
+                             made (writerRevision ok admitted)
+    Right (Advanced workers.written valid (compose prior revision) workers.writerStats)
+
 export
 finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : SourceGraph hw imports) ->
                 ArrayProgram imports hw src -> Either PipelineError (Next (Next (PipelineResult imports hw src)))
@@ -267,11 +279,8 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
         let 0 a = rewriteRevision input.linked folded doneOk
             Revised cached b = memoizePureCafs src done doneOk
         cachedOk <- mapFst (ErrVerifyStage "cafs(PostArrays)") (checkLinked PhPostArrays imports cached.memoized)
-        let writers = lowerStringWriters cached.memoized
-        writersOk <- mapFst (ErrVerifyStage "writers(PostArrays)") (checkLinked PhPostArrays imports writers.written)
-        let 0 c = writerRevision cachedOk writersOk
-        Right (Advanced writers.written writersOk (compose path (compose a (compose b c)))
-               (done.rewriteStats, cached.cafCount, writers.writerStats, done.splitNotes))
+        Advanced written valid trail stats <- writersFor imports src cached.memoized cachedOk (compose path (compose a b))
+        Right (Advanced written valid trail (done.rewriteStats, cached.cafCount, stats, done.splitNotes))
       else
         Right (Advanced input.mod input.linked path (zeroRewriteStats, 0, MkStrWriterStats 0 0, []))
   Element image exact <- recorded ErrSuspension (closeSuspensions hw preSusp)
