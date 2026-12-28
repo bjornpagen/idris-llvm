@@ -228,7 +228,8 @@ convertErrorS Swapped loc env x y = convertError loc env y x
 -- What a dependency query collects from metavariable entries:
 -- - `BareFrontier`: unsolved unknowns reachable through solved definitions.
 -- - `WithTypeDeps`: also includes unknowns reachable from each open meta's type.
-data DepDemand = BareFrontier | WithTypeDeps
+-- - `SolutionGraph`: retain solved entries when replacing an existing definition.
+data DepDemand = BareFrontier | WithTypeDeps | SolutionGraph
 
 -- Per-query state for one shared dependency walk (never kept across mutable
 -- `Ctxt` generations). Separating `visiting` from `done` guarantees back edges
@@ -261,6 +262,7 @@ collectDeps : {auto c : Ref Ctxt Defs} -> DepDemand -> IntMap () -> Core (IntMap
 collectDeps demand seeds
     = do st1 <- walkSeeds (MkDepWalk IntMap.empty IntMap.empty IntMap.empty) (IntMap.keys seeds)
          case demand of
+              SolutionGraph => pure st1.done
               BareFrontier => pure st1.openSet
               WithTypeDeps =>
                 do gam <- gamma <$> get Ctxt
@@ -286,8 +288,13 @@ collectDeps demand seeds
             else if isJust (IntMap.lookup i st.visiting) then pure (st, FrCyclic, True)
             else if isJust (IntMap.lookup i st.done) then pure (st, FrShared, True)
             else do defs <- get Ctxt
-                    case !(lookupDefExact (Resolved i) (gamma defs)) of
-                         Just (PMDef _ _ body) =>
+                    case (demand, !(lookupDefExact (Resolved i) (gamma defs))) of
+                         -- A cached frontier contracts paths through solved entries.
+                         -- Here only reachability matters, so mark each entry on discovery.
+                         (SolutionGraph, Just (PMDef _ _ body)) => do
+                           seen <- walkSeeds ({ done $= IntMap.insert i () } st) !(entriesIn body)
+                           pure (seen, FrShared, True)
+                         (_, Just (PMDef _ _ body)) =>
                            do let st0 = { visiting $= IntMap.insert i () } st
                               (wasCached, children) <- case IntMap.lookup i (frontiers defs) of
                                 Just fr => pure (True, fr)
@@ -311,8 +318,8 @@ collectDeps demand seeds
                                        done $= IntMap.insert i () } st in
                            pure (st', FrExact [i], False)
 
-    walkSeeds : DepWalk -> List Int -> Core DepWalk
-    walkSeeds = foldlC (\s, i => fst <$> visitNode s i)
+      walkSeeds : DepWalk -> List Int -> Core DepWalk
+      walkSeeds = foldlC (\s, i => fst <$> visitNode s i)
 
     addTypeDeps : Context -> DepWalk -> Int -> Core DepWalk
     addTypeDeps gam st i
@@ -624,9 +631,9 @@ patternEnvTm = patternSpine (\case Local _ _ _ p => Just (MkVar p)
 -- still does, that's an error.
 occursCheck : {vars : _} ->
               {auto c : Ref Ctxt Defs} ->
-              FC -> Env Term vars -> UnifyInfo ->
+              FC -> Env Term vars ->
               Name -> (mref : Int) -> Term vars -> Core (Maybe (Term vars))
-occursCheck fc env mode mname mref tm
+occursCheck fc env mname mref tm
     = do unresolved <- unknownsOf BareFrontier tm
          case IntMap.lookup mref unresolved of
               Nothing => pure (Just tm)
@@ -734,10 +741,10 @@ solutionReduction tm = maybe KeepShared (const ReduceInline) (peel NatSet.empty 
 tryInstantiate : {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
                  {vars : Scope} ->
-                 FC -> UnifyInfo -> Env Term vars -> (dots : Bool) ->
+                 FC -> Env Term vars -> (dots : Bool) ->
                  (mref : Int) -> (numargs : Nat) -> Assignment ctx mref ->
                  SpineProj vars -> Term vars -> Core Bool
-tryInstantiate {vars} loc mode env dots mref num (LocalMeta mdef _) proj tm
+tryInstantiate {vars} loc env dots mref num (LocalMeta mdef _) proj tm
     = do logTerm "unify.instantiate" 5 ("Instantiating in " ++ show vars) tm
          case fullname mdef of
               PV pv pi => throw (PatternVariableUnifies loc (getLoc tm) env (PV pv pi) tm)
@@ -820,38 +827,43 @@ tryInstantiate {vars} loc mode env dots mref num (LocalMeta mdef _) proj tm
     mkDef (IdSpine k sameLen) abstracted = mkId k (sym sameLen) abstracted
     mkDef (SubSpine _ _ args) abstracted = mkSub args NoVars abstracted
 
--- update a solution that the machine found with the thing the programmer
--- actually wrote! We assume that we've already checked that they unify.
+data SolutionEdit = FillHole | Revise
+
+-- The elaborator supplies the exact argument it checked. Reducing away an
+-- occurrence here would install a different term and could lose an as-pattern.
+writeSolution : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                SolutionEdit -> Env Term vars -> Term vars -> Term vars -> Core Bool
+writeSolution FillHole env (Erased _ (Dotted mv)) rhs = writeSolution FillHole env mv rhs
+writeSolution edit env (Meta fc _ i args) rhs = do
+  defs <- get Ctxt
+  Just site@(LocalMeta def _) <- assignment defs.gamma i | Nothing => pure False
+  let Just demand = case (edit, def.definition) of
+        (_, Hole {}) => Just BareFrontier
+        (Revise, _) => Just SolutionGraph
+        _ => Nothing
+      | Nothing => pure False
+  let Just proj = patternEnvTm args | Nothing => pure False
+  let True = inDomain proj rhs | False => pure False
+  acyclic <- if def.noCycles then isNothing . IntMap.lookup i <$> unknownsOf demand rhs else pure True
+  let True = acyclic | False => pure False
+  dots <- isJust . openDots <$> get UST
+  tryInstantiate fc env dots i (projArity proj) site proj rhs
+writeSolution _ _ _ _ = pure False
+
+-- Replace an inferred solution with the checked argument after unification.
 export
 updateSolution : {vars : Scope} ->
                  {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
                  Env Term vars -> Term vars -> Term vars -> Core Bool
-updateSolution env (Meta fc mname idx args) soln
-    = do defs <- get Ctxt
-         Just site <- assignment defs.gamma idx | Nothing => pure False
-         let Just proj = patternEnvTm args | Nothing => pure False
-         if inDomain proj soln
-            then do dots <- isJust . openDots <$> get UST
-                    tryInstantiate fc inTerm env dots idx (projArity proj) site proj soln
-            else pure False
-updateSolution env metavar soln
-    = pure False
+updateSolution = writeSolution Revise
 
 export
 solveIfUndefined : {vars : _} ->
                    {auto c : Ref Ctxt Defs} ->
                    {auto u : Ref UST UState} ->
                    Env Term vars -> Term vars -> Term vars -> Core Bool
-solveIfUndefined env metavar@(Meta fc mname idx args) soln
-    = do defs <- get Ctxt
-         Just (Hole {}) <- lookupDefExact (Resolved idx) (gamma defs)
-              | _ => pure False
-         updateSolution env metavar soln
-solveIfUndefined env (Erased _ (Dotted metavar)) soln
-  = solveIfUndefined env metavar soln
-solveIfUndefined env metavar soln
-    = pure False
+solveIfUndefined = writeSolution FillHole
 
 -- What a pair of terms that does not convert becomes: a constraint
 -- postponed until more is known, or an error.
@@ -1017,7 +1029,7 @@ mutual
                         else postponePatVar
                 Just proj =>
                   do tm <- quoteType defs env tmnf
-                     Just tm <- occursCheck loc env mode mname mref tm
+                     Just tm <- occursCheck loc env mname mref tm
                          | _ => postponeHole "Occurs check failed"
 
                      let solveOrElse : Term vars -> Core UnifyResult
@@ -1025,7 +1037,7 @@ mutual
                            ust <- get UST
                            if solutionHeadSame || isJust (IntMap.lookup mref ust.noSolve)
                               then pure success
-                              else do ok <- tryInstantiate fc mode env (isJust ust.openDots) mref (length margs) site proj sol
+                              else do ok <- tryInstantiate fc env (isJust ust.openDots) mref (length margs) site proj sol
                                       if ok then pure solvedHole else postponeHole "Can't instantiate"
 
                      case proj of

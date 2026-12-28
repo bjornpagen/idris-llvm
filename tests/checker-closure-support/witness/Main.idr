@@ -98,6 +98,19 @@ exercise = do
   setInvertible EmptyFC (Resolved live)
   require "live hole failed to wake the guess" (map fst (nextReady Nothing (guesses !(get UST))) == Just guess)
 
+  require "self-assignment discharged a hole" (not !(solveIfUndefined Env.empty d d) && !(isCurrentHole dead))
+  require "acyclic dependency rejected" !(solveIfUndefined Env.empty d l)
+  require "cycle through another solution" (not !(solveIfUndefined Env.empty l d) && !(isCurrentHole live))
+  let ztm : ClosedTerm = PrimVal EmptyFC (I 0)
+  require "hole could not be solved after refusal" !(solveIfUndefined Env.empty l ztm)
+  require "fill replaced a solution" (not !(solveIfUndefined Env.empty d ztm))
+  -- d reaches l but has no open dependencies. A replacement must see both solved entries.
+  update Ctxt { frontiers $= IntMap.insert dead [] }
+  require "cached frontier hid a cycle" (not !(updateSolution Env.empty l d))
+  Just (PMDef _ _ (LiveBody (STerm _ (PrimVal _ (I 0))) _)) <- lookupDefExact (Resolved live) (gamma !(get Ctxt))
+    | _ => throw (InternalError "refusal changed the prior solution")
+  require "independent replacement rejected" !(updateSolution Env.empty d ztm)
+
 covering
 main : IO ()
 main = coreRun exercise failed (\_ => putStrLn "closure support passed")
