@@ -22,11 +22,13 @@ import UOp.Pass.Defunc
 import UOp.Pass.Layout
 import UOp.Pass.Perceus
 import UOp.Pass.STTables
+import UOp.Pass.Suspension
 
 import UOp.Pass.TestInline
 import UOp.Pass.TestOpt
 import UOp.Pass.TestPipe
 import UOp.Pass.TestWave3
+import UOp.Switch
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -149,6 +151,11 @@ closureChecks = do
     , answer "two captures" choice joined ((_ ** VBool False) :: args) 131
     , assertEq "dispatcher tests tag and recovers two fields" (True,2)
         (any (\n => n.op == OpSwitch) dispatch.nodes, fields dispatch)
+    , assertEq "exhaustive closure dispatch preserves first-force sharing" False
+        (any (blocksSharing OnFirstForce) joined.fns)
+    , assertEq "a missing, repeated or aliased tag cannot become an exact default" True
+        (isNothing (closedSwitch 3 [(0,1),(1,2)]) && isNothing (closedSwitch 2 [(0,1),(0,2)]) &&
+         isNothing (closedSwitch 2 [(0,1),(1,1)]))
     , assertEq "atom and allocated environment" (True,True) (any atom body.nodes, any stored body.nodes)
     , assertEq "one atom and an unboxed 24-byte inline environment"
         (SLInlineOption 0 1 [(0, word), (1, word)] (MkSizeAlign 24 A8), 0)

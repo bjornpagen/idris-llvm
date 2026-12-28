@@ -47,6 +47,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Switch
 import UOp.Typed
 import UOp.Types
 
@@ -566,12 +567,9 @@ mutual
       finishExhaustiveSwitch : UOpId -> Nat -> Maybe Integer -> List (Integer, RegionId) -> FnBuilder ->
                                Core (Either FrontErr RegionEnd)
       finishExhaustiveSwitch scrut fullCount knownKey arms b =
-        -- Both builders emit distinct keys drawn from the closed type.
-        -- Once every key is covered, one arm can serve as the default.
-        case (length arms == fullCount, arms) of
-          (True, (_, defR) :: arm :: rest) =>
-            ok (BranchOn scrut (arm :: rest) defR, b)
-          _ =>
+        case closedSwitch fullCount arms of
+          Just (OmitArm rest defR _ _) => ok (BranchOn scrut rest defR, b)
+          Nothing =>
             -- Keep the tag check when the known constructor excludes the default.
             let def = case knownKey of
                         Just k => if any ((== k) . fst) arms then Just Impossible else mDef

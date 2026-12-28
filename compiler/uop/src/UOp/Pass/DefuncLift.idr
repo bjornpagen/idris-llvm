@@ -12,6 +12,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.DefuncCollect
 import UOp.Pass.STTables
+import UOp.Switch
 import UOp.Typed
 import UOp.Types
 
@@ -146,8 +147,8 @@ liftDelays : (UIRModule, List (ResolvedFamily, LambdaSite)) ->
              ST s (Either VerifyError (List FnGraph, List FnGraph))
 liftDelays = liftGroup Suspensions
 
-dispatcherST : CloseStage -> ResolvedFamily -> ST s FnGraph
-dispatcherST stage fam = do
+dispatcherST : DispatchKind stage -> ResolvedFamily -> ST s FnGraph
+dispatcherST kind fam = do
   b <- newFnBuildST fam.dispatcher fam.dispatchName fam.sig.resTy
   clos <- emitArgST b (TSum fam.sumId, Owned)
   args <- mapListST (emitArgST b) fam.sig.argParams
@@ -170,24 +171,39 @@ dispatcherST stage fam = do
       emitSwitch : List LambdaSite -> ST s FnGraph
       emitSwitch sites = do
         tagId <- emitTagST b rootId closP
-        arms <- mapListST (\site => do
-          armId <- allocRegionIdST b
-          (stmts, termId) <- emitArm armId site
-          pure (cast {to=Integer} site.ctorId, armId, stmts, termId)) sites
-        defId <- allocRegionIdST b
-        miss <- emitCrashTermST b defId CrashNoClauseMatched (MkLoc fam.dispatchName 0 0)
-        swId <- emitSwitchTermST b rootId tagId (map (\(key,r,_,_) => (key,r)) arms) defId
-        addRootRegionST b rootId rootPs [tagId] swId
-        forEachST arms (\(_, armId, stmts, termId) => addChildRegionST b armId rootId RgnSwitchArm [] stmts termId)
-        addChildRegionST b defId rootId RgnSwitchArm [] [] miss
+        let build : LambdaSite -> ST s (Integer, RegionId, List UOpId, TermId)
+            build site = do
+              armId <- allocRegionIdST b
+              (stmts, termId) <- emitArm armId site
+              pure (cast site.ctorId, armId, stmts, termId)
+        arms <- mapListST build sites
+        let keys : List (Integer,RegionId)
+            keys = map (\(key,r,_,_) => (key,r)) arms
+            finish : List (Integer,RegionId) -> RegionId -> ST s ()
+            finish cases def = do
+              swId <- emitSwitchTermST b rootId tagId cases def
+              addRootRegionST b rootId rootPs [tagId] swId
+              forEachST arms (\(_, r, ss, term) => addChildRegionST b r rootId RgnSwitchArm [] ss term)
+            -- A narrowed site count is never the constructor domain.
+            covered : Maybe (ClosedSwitch (length sites) keys)
+            covered = case kind of
+              WholeClosure => closedSwitch (length sites) keys
+              _ => Nothing
+        case covered of
+          Just (OmitArm rest def _ _) => finish rest def
+          Nothing => do
+            defId <- allocRegionIdST b
+            miss <- emitCrashTermST b defId CrashNoClauseMatched (MkLoc fam.dispatchName 0 0)
+            finish keys defId
+            addChildRegionST b defId rootId RgnSwitchArm [] [] miss
         finishFnBuildST b rootId
   case fam.sites of
     [] => finishCrashRoot
     -- A narrowed closure dispatcher with one reachable site has no runtime
     -- alternative, whereas a suspension still shares its sum with Running/Cached.
-    [site] => case stage of
-      Suspensions => emitSwitch [site]
-      Functions => do
+    [site] => case kind of
+      ResumeDelay => emitSwitch [site]
+      _ => do
         (stmts, termId) <- emitArm rootId site
         addRootRegionST b rootId rootPs stmts termId
         finishFnBuildST b rootId
@@ -195,8 +211,8 @@ dispatcherST stage fam = do
 
 export
 dispatchDelay : ResolvedFamily -> ST s FnGraph
-dispatchDelay = dispatcherST Suspensions
+dispatchDelay = dispatcherST ResumeDelay
 
 export
-dispatchClosure : ResolvedFamily -> ST s FnGraph
-dispatchClosure = dispatcherST Functions
+dispatchClosure : (DispatchKind Functions, ResolvedFamily) -> ST s FnGraph
+dispatchClosure (kind, fam) = dispatcherST kind fam

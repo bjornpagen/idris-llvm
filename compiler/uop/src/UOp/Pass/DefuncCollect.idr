@@ -180,10 +180,18 @@ mutual
   compoundClosuresList [] = []
   compoundClosuresList (t :: ts) = compoundClosures True t ++ compoundClosuresList ts
 
+-- Partitioning knows which workers still see the entire sum. A suspension
+-- can never issue that evidence because two tags belong to the force path.
+public export
+data DispatchKind : CloseStage -> Type where
+  WholeClosure : DispatchKind Functions
+  NarrowClosure : DispatchKind Functions
+  ResumeDelay : DispatchKind Suspensions
+
 -- Single monovariant 0-CFA engine. Exhausting the finite-domain worklist marks
 -- unresolved closure families opaque (Bug #10b).
 partitionDispatches : UIRModule -> List ResolvedFamily -> STMap FnId s (List LambdaSite) ->
-                      ST s (UIRModule, List ResolvedFamily)
+                      ST s (UIRModule, List (DispatchKind Functions, ResolvedFamily))
 partitionDispatches m families bySource = do
   let nClos = length families
       famArr = slotsOf (map (\f => (f, slotsOf f.sites, length f.sig.argParams)) families)
@@ -337,7 +345,7 @@ partitionDispatches m families bySource = do
               fn <- allotST supply
               let nf = MkResolvedFamily cid fam.sumId fn (narrowDispatchNameFor cid sub) fam.sig (mapMaybe (`slotAt` byCtor) ctors)
               writeIdTable narrowed cid (SM.insert ctors nf cache)
-              ignore (pushSTVec narrowedVec nf)
+              ignore (pushSTVec narrowedVec (NarrowClosure, nf))
               pure fn
       modifyIdTable edits srcFn ((nid, tgt) ::))))
   rewritten <- mapListST (\fg => do
@@ -348,11 +356,11 @@ partitionDispatches m families bySource = do
       ns <- mapListST (\nd => map (maybe nd (\fn => rewriteApplyToCall fn nd.src nd)) (lookupST tbl nd.nodeId)) fg.nodes
       pure (withGraphNodes ns fg)) m.fns
   full <- filterListST (testBitST usedFull . (.closId)) families
-  pure ({ fns := rewritten, nextFn := !(readSTRef supply) } m, full ++ !(toListSTVec narrowedVec))
+  pure ({ fns := rewritten, nextFn := !(readSTRef supply) } m, map (WholeClosure,) full ++ !(toListSTVec narrowedVec))
 
 export
 collectPlan : VerifiedModule PhPreDefunc imports ->
-              ST s (Either VerifyError (UIRModule, List ResolvedFamily, List ResolvedFamily, Nat))
+              ST s (Either VerifyError (UIRModule, List ResolvedFamily, List (DispatchKind Functions, ResolvedFamily), Nat))
 collectPlan input = do
   Right m <- prepareDefuncCallsST input | Left err => pure (Left err)
   let declared = not (isNil m.closures)

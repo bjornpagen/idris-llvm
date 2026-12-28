@@ -34,7 +34,6 @@ import public UOp.Emit.Stack
 import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.TimeTrace
 import UOp.Pass.Pipeline
-import UOp.Pass.StrWriter
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Rust
@@ -751,9 +750,10 @@ traceSites TracerOff _ _ = pure ()
 traceSites (TracerOn tr) m stats = do
   t0 <- nowMicros
   let (shared, fresh, writers) = foldl (\acc, f => foldl countSite acc f.nodes) (0,0,0) m.fns
+      (tailCount, recCount) = writerCounts stats
       details = [("staticCafSites", show shared), ("ioRefSites", show fresh),
-                 ("builderSites", show writers), ("tailWriters", show stats.strWriterStats.tailAccLowered),
-                 ("recursiveWriters", show stats.strWriterStats.selfRecLowered)]
+                 ("builderSites", show writers), ("tailWriters", show tailCount),
+                 ("recursiveWriters", show recCount)]
   t1 <- nowMicros
   recordSpanUs tr "trace.output_graph" "trace" t0 t1 details
   where

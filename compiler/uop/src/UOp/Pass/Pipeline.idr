@@ -104,6 +104,10 @@ record PipelineStats where
   tailStats      : TailStats
   frameStats     : FrameStats
 
+export
+writerCounts : PipelineStats -> (Nat, Nat)
+writerCounts s = (s.strWriterStats.tailAccLowered, s.strWriterStats.selfRecLowered)
+
 public export
 Eq PipelineStats where
   a == b = a.defuncStats == b.defuncStats && a.inlineStats == b.inlineStats && a.rwStats == b.rwStats

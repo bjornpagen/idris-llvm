@@ -1561,6 +1561,13 @@ examine n = Fields n.nodeId n.ty n.home n.src n.instr (allocatedReadback n)
 0 exact : (n : UOpNode) -> readNode n.nodeId n.ty n.home n.src n.instr = Right m -> m = n
 exact n read = case trans (sym read) (allocatedReadback n) of Refl => Refl
 
+-- Transport the three wires together. Synthesising a rewrite motive at
+-- each wire unfolds the evaluator inside the law three times.
+0 atWires : {0 sid, cid : Nat} -> {0 con, con', field, field', ret, ret', direct : UOpNode} ->
+            (0 box : con = con') -> (0 read : field = field') -> (0 give : ret = ret') ->
+            HeadSteps sid cid con' field' ret' direct -> HeadSteps sid cid con field ret direct
+atWires Refl Refl Refl steps = steps
+
 export
 project : (plain : List Nat) -> (f : FnGraph) -> Maybe (Edit Nothing PhPostArrays plain f)
 project plain (MkFnGraph fn name TBool r [con,field,ret]
@@ -1568,12 +1575,12 @@ project plain (MkFnGraph fn name TBool r [con,field,ret]
   let Fields i (TSum sid) h [first,second] (InstCon s cid FreshCell) box = examine con | _ => Nothing
   let Fields j TBool k [p] (InstField s' c 0) read = examine field | _ => Nothing
   let Fields z TUnit l [q] InstReturn give = examine ret | _ => Nothing
-  Yes ids <- pure (decEq [i,j,z,first,second,p,q] [u,v,t,x,y,u,v]) | No _ => Nothing
-  Yes homes <- pure (decEq [region,h,k,l] [r,r,r,r]) | No _ => Nothing
-  Yes tags <- pure (decEq [s,s',c] [sid,sid,cid]) | No _ => Nothing
-  Yes apart <- pure (decEq (Data.List.nub [x,y,u,v,t]) [x,y,u,v,t]) | No _ => Nothing
-  IsTrue ok <- pure (decideBool (elem sid plain)) | IsFalse _ => Nothing
-  pure (issue sid cid ids homes tags apart ok box read give)
+  let Yes ids = decEq (the (List UOpId) [i,j,z,first,second,p,q]) (the (List UOpId) [u,v,t,x,y,u,v]) | No _ => Nothing
+  let Yes homes = decEq (the (List RegionId) [region,h,k,l]) (the (List RegionId) [r,r,r,r]) | No _ => Nothing
+  let Yes tags = decEq (the (List Nat) [s,s',c]) (the (List Nat) [sid,sid,cid]) | No _ => Nothing
+  let Yes apart = decEq (Data.List.nub [x,y,u,v,t]) (the (List UOpId) [x,y,u,v,t]) | No _ => Nothing
+  let IsTrue ok = decideBool (elem sid plain) | IsFalse _ => Nothing
+  Just (issue sid cid ids homes tags apart ok box read give)
   where
     issue : {0 home : RegionId} -> (sid, cid : Nat) ->
             (0 ids : the (List UOpId) [i,j,z,first,second,p,q] = [u,v,t,x,y,u,v]) ->
@@ -1590,8 +1597,8 @@ project plain (MkFnGraph fn name TBool r [con,field,ret]
       let 0 bEq = Sweep.exact (allocatedNode u (TSum sid) r [x,y] (InstCon sid cid FreshCell)) box
           0 rEq = Sweep.exact (allocatedNode v TBool r [u] (InstField sid cid 0)) read
           0 gEq = Sweep.exact (mkTermNode t r [v] InstReturn).node give
-          0 steps : HeadSteps sid cid con field ret (mkTermNode t r [x] InstReturn).node =
-            rewrite bEq in rewrite rEq in rewrite gEq in headSteps sid cid r x y u v t
+          0 steps = atWires {sid} {cid} {direct = (mkTermNode t r [x] InstReturn).node}
+                            bEq rEq gEq (headSteps sid cid r x y u v t)
       in Used (MkFnGraph fn name TBool r [(mkTermNode t r [x] InstReturn).node]
                 [MkRegionNode r Nothing RgnFnBody [MkBlockArg x TBool a,MkBlockArg y TBool b] [] [] t])
               (Head {fn} {name} {a} {b} Refl apart ok box read give

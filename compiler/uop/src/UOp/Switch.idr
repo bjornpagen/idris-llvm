@@ -452,6 +452,25 @@ defaultCtor size arms def =
          Single c _ => Just c
          _ => Nothing
 
+-- Dropping a key is sound only when precisely that constructor arrives
+-- at the new default. Keep the original arm list in the witness.
+public export
+data ClosedSwitch : Nat -> List (Integer,RegionId) -> Type where
+  OmitArm : (rest : List (Integer,RegionId)) -> (d : RegionId) -> {0 tag : Nat} ->
+            (0 removed : arms = (cast tag,d) :: rest) ->
+            (0 only : defaultCtor size rest d = Just tag) -> ClosedSwitch size arms
+
+export
+closedSwitch : (size : Nat) -> (arms : List (Integer,RegionId)) -> Maybe (ClosedSwitch size arms)
+closedSwitch size ((k,d) :: arm :: more) with (size == S (S (length more)))
+  _ | False = Nothing
+  _ | True with (defaultCtor size (arm :: more) d) proof exact
+    _ | Nothing = Nothing
+    _ | Just tag = case decEq k (cast tag) of
+      Yes eq => Just (OmitArm (arm :: more) d {tag} (cong (\key => (key,d) :: arm :: more) eq) exact)
+      No _ => Nothing
+closedSwitch _ _ = Nothing
+
 -- A machine switch can include keys outside the source sum. Only a
 -- lossless conversion into its domain identifies a live constructor.
 export
