@@ -334,9 +334,9 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
     Just srcOk => dispatch loc srcOk (planFinCoerce mDstBound actTy expTy) Refl
   where
     runNarrow : (loc : Loc) -> (0 srcOk : tyOfNode b0 uid = Just actTy) ->
-                (plan : FinCoercePlan) -> (0 planned : planFinCoerce mDstBound actTy expTy = Just plan) ->
+                (plan : RecipeFin) -> (0 planned : planFinCoerce mDstBound actTy expTy = Just (InvokeFin plan)) ->
                 (bnd : Maybe Integer) -> (dstTy : Ty) ->
-                (0 recOk : finCoerceRecipe loc cause mDstBound expTy plan = Just (RFinNarrowBig loc cause bnd dstTy, [(TBig, Borrow)], dstTy)) ->
+                (0 recOk : finCoerceRecipe loc cause mDstBound expTy plan = (RFinNarrowBig loc cause bnd dstTy, [(TBig, Borrow)], dstTy)) ->
                 Core (Either FrontErr (Maybe (res : (UOpId, FnBuilder) ** CoercedVal b0 uid actTy expTy (Builtin.fst res) (Builtin.snd res))))
     runNarrow loc srcOk plan planned bnd dstTy recOk =
       let key = "__idr_fin_narrow_big[" ++ show dstTy ++ "," ++ show bnd ++ "," ++ show cause ++ "@" ++ show loc ++ "]"
@@ -348,17 +348,13 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
                (mp : Maybe FinCoercePlan) -> (0 planned : planFinCoerce mDstBound actTy expTy = mp) ->
                Core (Either FrontErr (Maybe (res : (UOpId, FnBuilder) ** CoercedVal b0 uid actTy expTy (Builtin.fst res) (Builtin.snd res))))
     dispatch _ _ Nothing _ = ok Nothing
-    dispatch loc srcOk (Just FCKeep) planned =
-      pure (map Just (coerceFinDirect loc mDstBound uid actTy expTy FCKeep b0 srcOk planned Refl))
-    dispatch loc srcOk (Just (FCUnitZeroLit cv)) planned =
-      pure (map Just (coerceFinDirect loc mDstBound uid actTy expTy (FCUnitZeroLit cv) b0 srcOk planned Refl))
-    dispatch loc srcOk (Just (FCFinBounded bnd)) planned =
-      pure (map Just (coerceFinDirect loc mDstBound uid actTy expTy (FCFinBounded bnd) b0 srcOk planned Refl))
-    dispatch loc srcOk (Just FCBigGuard) planned =
+    dispatch loc srcOk (Just (InlineFin plan)) planned =
+      pure (map Just (coerceFinDirect loc mDstBound uid actTy expTy plan b0 srcOk planned))
+    dispatch loc srcOk (Just (InvokeFin FCBigGuard)) planned =
       runNarrow loc srcOk FCBigGuard planned mDstBound TUnit Refl
-    dispatch loc srcOk (Just (FCBigToFin bnd)) planned =
+    dispatch loc srcOk (Just (InvokeFin (FCBigToFin bnd))) planned =
       runNarrow loc srcOk (FCBigToFin bnd) planned (Just bnd) expTy Refl
-    dispatch loc srcOk (Just FCImpossibleCrash) planned =
+    dispatch loc srcOk (Just (InvokeFin FCImpossibleCrash)) planned =
       bindL (ensureFinRecipeFn ("__idr_premise_crash[" ++ show expTy ++ "@" ++ show loc ++ "]") "premise_crash"
                [] expTy (RFinCrash loc expTy)) $
         \(Element info (sf, pEq, retEq)) =>

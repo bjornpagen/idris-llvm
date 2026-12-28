@@ -4890,26 +4890,25 @@ checkEqFinRecipe (RFinLive l1 t1) (RFinLive l2 t2) = do
   Just Refl
 checkEqFinRecipe _ _ = Nothing
 
-||| Closed, single-source Fin coercion plan shared by `Front.Builder` and
-||| `Front.Lower.Hooks.Strings`.
 public export
-data FinCoercePlan
-  = FCKeep
-  | FCUnitZeroLit ConstVal
-  | FCFinBounded Integer
-  | FCBigGuard
-  | FCBigToFin Integer
-  | FCImpossibleCrash
+data DirectFin = FCKeep | FCUnitZeroLit ConstVal | FCFinBounded Integer
+
+public export
+data RecipeFin = FCBigGuard | FCBigToFin Integer | FCImpossibleCrash
+
+||| The choice of emitter determines which operations it can receive.
+public export
+data FinCoercePlan = InlineFin DirectFin | InvokeFin RecipeFin
 
 public export
 planFinCoerce : Maybe Integer -> Ty -> Ty -> Maybe FinCoercePlan
-planFinCoerce _         TBig  TBig  = Just FCBigGuard
+planFinCoerce _         TBig  TBig  = Just (InvokeFin FCBigGuard)
 planFinCoerce mDstBound TUnit expTy = case finLiteral expTy mDstBound 0 of
-  Just CUnit => Just FCKeep
-  Just cv    => Just (FCUnitZeroLit cv)
-  Nothing    => if finStorage expTy then Just FCImpossibleCrash else Nothing
+  Just CUnit => Just (InlineFin FCKeep)
+  Just cv    => Just (InlineFin (FCUnitZeroLit cv))
+  Nothing    => if finStorage expTy then Just (InvokeFin FCImpossibleCrash) else Nothing
 planFinCoerce mDstBound TBig  expTy = case tyFinBound expTy of
-  Just tyBnd => Just (FCBigToFin (maybe tyBnd (min tyBnd) mDstBound))
+  Just tyBnd => Just (InvokeFin (FCBigToFin (maybe tyBnd (min tyBnd) mDstBound)))
   Nothing    => Nothing
 planFinCoerce mDstBound actTy expTy = case tyFinBound actTy of
   Nothing => Nothing
@@ -4917,24 +4916,16 @@ planFinCoerce mDstBound actTy expTy = case tyFinBound actTy of
     Nothing => Nothing
     Just tyBnd =>
       let bnd = maybe tyBnd (min tyBnd) mDstBound in
-      if bnd <= 0 then Just FCImpossibleCrash
-      else if actTy == expTy && srcBnd <= bnd then Just FCKeep
-      else Just (FCFinBounded bnd)
+      if bnd <= 0 then Just (InvokeFin FCImpossibleCrash)
+      else if actTy == expTy && srcBnd <= bnd then Just (InlineFin FCKeep)
+      else Just (InlineFin (FCFinBounded bnd))
 
 public export
-finCoerceIsDirect : FinCoercePlan -> Bool
-finCoerceIsDirect FCKeep            = True
-finCoerceIsDirect (FCUnitZeroLit _) = True
-finCoerceIsDirect (FCFinBounded _)  = True
-finCoerceIsDirect _                 = False
-
-public export
-finCoerceRecipe : Loc -> CrashCause -> Maybe Integer -> Ty -> FinCoercePlan ->
-                  Maybe (SynthRecipe, List (Ty, OwnershipMode), Ty)
-finCoerceRecipe loc cause mDstBound _     FCBigGuard        = Just (RFinNarrowBig loc cause mDstBound TUnit, [(TBig, Borrow)], TUnit)
-finCoerceRecipe loc cause _         expTy (FCBigToFin bnd)  = Just (RFinNarrowBig loc cause (Just bnd) expTy, [(TBig, Borrow)], expTy)
-finCoerceRecipe loc _     _         expTy FCImpossibleCrash = Just (RFinCrash loc expTy, [], expTy)
-finCoerceRecipe _   _     _         _     _                 = Nothing
+finCoerceRecipe : Loc -> CrashCause -> Maybe Integer -> Ty -> RecipeFin ->
+                  (SynthRecipe, List (Ty, OwnershipMode), Ty)
+finCoerceRecipe loc cause mDstBound _     FCBigGuard        = (RFinNarrowBig loc cause mDstBound TUnit, [(TBig, Borrow)], TUnit)
+finCoerceRecipe loc cause _         expTy (FCBigToFin bnd)  = (RFinNarrowBig loc cause (Just bnd) expTy, [(TBig, Borrow)], expTy)
+finCoerceRecipe loc _     _         expTy FCImpossibleCrash = (RFinCrash loc expTy, [], expTy)
 
 public export
 unionMemberFieldTy : CtorInfo -> Maybe Ty
@@ -4963,33 +4954,29 @@ coerceTrans _ _ = MkCoercedVal
 
 export
 coerceFinDirect : (loc : Loc) -> (mDstBound : Maybe Integer) -> (u : UOpId) ->
-                  (actTy, expTy : Ty) -> (plan : FinCoercePlan) -> (b0 : FnBuilder) ->
+                  (actTy, expTy : Ty) -> (plan : DirectFin) -> (b0 : FnBuilder) ->
                   (0 srcOk : tyOfNode b0 u = Just actTy) ->
-                  (0 planned : planFinCoerce mDstBound actTy expTy = Just plan) ->
-                  (0 isDir : finCoerceIsDirect plan = True) ->
+                  (0 planned : planFinCoerce mDstBound actTy expTy = Just (InlineFin plan)) ->
                   Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u actTy expTy (Builtin.fst res) (Builtin.snd res))
-coerceFinDirect _   _ u _     _     FCKeep             b0 _ _ _     = Right ((u, b0) ** MkCoercedVal)
-coerceFinDirect _   _ _ _     _     (FCUnitZeroLit cv) b0 _ _ _     = Right (emitConst cv b0 ** MkCoercedVal)
-coerceFinDirect loc _ u actTy expTy (FCFinBounded bnd) b0 _ _ _     = do
+coerceFinDirect _   _ u _     _     FCKeep             b0 _ _ = Right ((u, b0) ** MkCoercedVal)
+coerceFinDirect _   _ _ _     _     (FCUnitZeroLit cv) b0 _ _ = Right (emitConst cv b0 ** MkCoercedVal)
+coerceFinDirect loc _ u actTy expTy (FCFinBounded bnd) b0 _ _ = do
   fv <- emitFinUnwrap loc u actTy b0
   (b2 ** prf) <- emitBelow loc fv.fvRaw fv.fvBound fv.fvBuilder fv.fvProof bnd
   res <- if expTy == TBig
          then emitCast loc CastNumWiden TBig fv.fvRaw b2
          else emitFinWrap loc fv.fvRaw (min fv.fvBound bnd) b2 prf expTy
   Right (res ** MkCoercedVal)
-coerceFinDirect _   _ _ _     _     FCBigGuard         _  _ _ isDir = absurd isDir
-coerceFinDirect _   _ _ _     _     (FCBigToFin _)     _  _ _ isDir = absurd isDir
-coerceFinDirect _   _ _ _     _     FCImpossibleCrash  _  _ _ isDir = absurd isDir
 
 export
 coerceFinRecipe : {0 w : CheckedWorld} -> {0 recipe : SynthRecipe} ->
                   {0 reqParams : List (Ty, OwnershipMode)} -> {0 reqRet : Ty} ->
                   (loc : Loc) -> (cause : CrashCause) -> (mDstBound : Maybe Integer) ->
-                  (u : UOpId) -> (actTy, expTy : Ty) -> (plan : FinCoercePlan) ->
+                  (u : UOpId) -> (actTy, expTy : Ty) -> (plan : RecipeFin) ->
                   (info : FnInfo) -> (b0 : FnBuilder) ->
                   (0 srcOk : tyOfNode b0 u = Just actTy) ->
-                  (0 planned : planFinCoerce mDstBound actTy expTy = Just plan) ->
-                  (0 recOk : finCoerceRecipe loc cause mDstBound expTy plan = Just (recipe, reqParams, reqRet)) ->
+                  (0 planned : planFinCoerce mDstBound actTy expTy = Just (InvokeFin plan)) ->
+                  (0 recOk : finCoerceRecipe loc cause mDstBound expTy plan = (recipe, reqParams, reqRet)) ->
                   (0 sf : SynthFn w recipe info) ->
                   (0 paramsOk : info.paramTys = reqParams) ->
                   (0 retOk : info.retTy = reqRet) ->
@@ -4997,9 +4984,6 @@ coerceFinRecipe : {0 w : CheckedWorld} -> {0 recipe : SynthRecipe} ->
 coerceFinRecipe loc _ _ u _ _ FCBigGuard        info b0 _ _ _     _ _ _ = map (\(_, b1) => ((u, b1) ** MkCoercedVal)) (emitCall loc info [u] b0)
 coerceFinRecipe loc _ _ u _ _ (FCBigToFin _)    info b0 _ _ _     _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [u] b0)
 coerceFinRecipe loc _ _ _ _ _ FCImpossibleCrash info b0 _ _ _     _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [] b0)
-coerceFinRecipe _   _ _ _ _ _ FCKeep            _    _  _ _ recOk _ _ _ = absurd recOk
-coerceFinRecipe _   _ _ _ _ _ (FCUnitZeroLit _) _    _  _ _ recOk _ _ _ = absurd recOk
-coerceFinRecipe _   _ _ _ _ _ (FCFinBounded _)  _    _  _ _ recOk _ _ _ = absurd recOk
 
 export
 coerceFinLive : {0 w : CheckedWorld} ->
