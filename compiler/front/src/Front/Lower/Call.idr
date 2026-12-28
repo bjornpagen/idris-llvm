@@ -1231,12 +1231,13 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
               lowerOp x start = lowerAtDest dm cb fc lenv x targetTy start
               lowerSat : List (Term vars) -> List (Term vars) -> Core (Either FrontErr (CallOut dm))
               lowerSat actuals extra = do
-                Right Nothing <- tryCarrierIdentityCall call.callee call.origin actuals
+                (carrier, transfer) <- callShape fullN call.callee
+                Right Nothing <- tryCarrierIdentityCall carrier call.callee call.origin actuals
                   | Left rej => failE (refuseSequenceRep fc rej)
                   | Right (Just law) => case extra of
                       [] => lowerCrossing dm actuals law site.activeFn.owner refFc lenv targetTy b0 lowerOp
                       _ => failE (refuseSequenceRep fc (RejPartialFamily fullN (length args)))
-                Nothing <- passage fullN call.callee
+                Nothing <- pure transfer
                   | Just path =>
                       let decl = call.callee.location
                           blame = if isUserFC site.userMods decl then decl else fc

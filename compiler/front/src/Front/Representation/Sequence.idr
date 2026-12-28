@@ -7,16 +7,8 @@ module Front.Representation.Sequence
 
 import Core.Context
 import Core.Core
-import Core.Env
-import Core.FC
-import Core.Name
-import Core.Name.Ident
-import Core.Name.Namespace
-import Core.Name.Scoped
 import Core.Termination
 import Core.TT
-import Core.TT.Binder
-import Core.TT.Term
 import Data.List
 import Data.Maybe
 import Data.SortedMap
@@ -39,9 +31,6 @@ import UOp.Types
 public export
 SequenceRep : (0 w : CheckedWorld) -> (0 fam : DeclHandle w) -> Type
 SequenceRep = CertifiedSequence
-
-listN : Name
-listN = NS basicsNS (knownUN KList)
 
 export total
 refuseSequenceRep : FC -> RepReject -> FrontErr
@@ -117,12 +106,12 @@ carrierArg : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
              {auto ls : Ref LSt (LowerState world)} ->
              Name -> List ClosedTerm -> Core (Either RepReject (Maybe (Name, ClosedTerm)))
 carrierArg fullN args =
-  if isExactListName fullN then pure (Right (case args of [a] => Just (listN, a); _ => Nothing))
+  if isExactListName fullN then pure (Right (case args of [a] => Just (seqListN, a); _ => Nothing))
   else case !(discoverSequenceCert fullN) of
     Left err => pure (Left err)
     Right Nothing => pure (Right Nothing)
     Right (Just _) => pure $ case args of
-      [a, _] => Right (Just (listN, a))
+      [a, _] => Right (Just (seqListN, a))
       _ => Left (RejPartialFamily fullN (length args))
 
 ||| Canonicalize any certified sequence family `F a n` (or nested `List (F a n)`)
@@ -181,19 +170,15 @@ placeCtor info src (Just (Project _ name tag mask)) = do
          ci.arity == length layout && ci.erasedPos == layout && S (length ci.fieldTys) == ci.arity)
   Just (ci, src, mask)
 
--- Read the complete telescope once. A non-structural traversal is real work,
--- even if its domain and codomain use identical storage.
+-- A non-structural traversal is real work, even with identical storage.
 export
 tryCarrierIdentityCall : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                          {auto ls : Ref LSt (LowerState world)} ->
-                         (gd : GlobalDef) -> Declaration world gd -> (args : List (Term vs)) ->
+                         Maybe (Name, BoundaryDirection) -> (gd : GlobalDef) ->
+                         Declaration world gd -> (args : List (Term vs)) ->
                          Core (Either RepReject (Maybe (Crossing world gd args)))
-tryCarrierIdentityCall gd decl args = do
-  PMDef _ xs _ <- pure gd.definition | _ => pure (Right Nothing)
-  let ar = length xs
-  True <- pure (ar == 2 || ar == 3) | False => pure (Right Nothing)
-  ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-  Just (famName, dir) <- pure (crossing ar 0 Nothing Nothing ty) | Nothing => pure (Right Nothing)
+tryCarrierIdentityCall Nothing _ _ _ = pure (Right Nothing)
+tryCarrierIdentityCall (Just (famName, dir)) gd decl args = do
   Right (Just (certH ** cert)) <- discoverSequenceCert famName
     | Left rejection => pure (Left rejection)
     | Right Nothing => pure (Right Nothing)
@@ -202,19 +187,3 @@ tryCarrierIdentityCall gd decl args = do
   True <- isProofTermTrusted (Ref EmptyFC Func (declarationName decl))
     | False => pure (Left (RejUntrustedFamily famName))
   pure (Right (Just law))
-  where
-    crossing : {0 ws : Scope} -> Nat -> Nat -> Maybe Nat -> Maybe Nat -> Term ws -> Maybe (Name, BoundaryDirection)
-    crossing ar d a n (Bind _ _ (Pi _ rig _ dom) sc) =
-      if isErased rig && isSeqTypeTerm dom && isNothing a then crossing ar (S d) (Just d) n sc
-      else if isErased rig && isSeqNatTy dom && isNothing n then crossing ar (S d) a (Just d) sc
-      else do
-        guard (not (isErased rig || isLinear rig) && S d == ar)
-        i <- a
-        case n of
-          Just j => do
-            (Ref _ (TyCon _) f, _) <- pure (unwindApp (stripWrap dom)) | _ => Nothing
-            toMaybe (isSeqFamilyApp f d i j dom && isSeqUnaryTyApp listN ar i sc) (f, ToCarrier)
-          Nothing => do
-            (Ref _ (TyCon _) f, [t, _]) <- pure (unwindApp (stripWrap sc)) | _ => Nothing
-            toMaybe (isSeqUnaryTyApp listN d i dom && isSeqLocalPos ar i t) (f, FromCarrier)
-    crossing _ _ _ _ _ = Nothing

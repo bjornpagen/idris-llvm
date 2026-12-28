@@ -492,7 +492,7 @@ record LowerState (0 world : CheckedWorld) where
   inlineAcyclicMap : NameMap Bool
   inlineActions : NameMap ActionFacts
   constructors : NameMap (Maybe ConstructorDecl)
-  passages : NameMap (Maybe Passage)
+  callShapes : NameMap (Maybe (Name, BoundaryDirection), Maybe Passage)
   seqCache : SortedMap (DeclHandle world) (SeqCacheEntry world)
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 

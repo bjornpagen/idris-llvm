@@ -245,16 +245,41 @@ projection leaf path offset atArg (Case i _ ty [ConCase cn tag args sc]) = do
   pure (Just p)
 projection _ _ _ _ _ = pure Nothing
 
+-- A signature can suggest a carrier crossing. Its structural law still
+-- needs the actual operand at each call.
+carrierShape : {0 ws : Scope} -> Nat -> Nat -> Maybe Nat -> Maybe Nat -> Term ws -> Maybe (Name, BoundaryDirection)
+carrierShape ar d a n (Bind _ _ (Pi _ rig _ dom) sc) =
+  if isErased rig && isSeqTypeTerm dom && isNothing a then carrierShape ar (S d) (Just d) n sc
+  else if isErased rig && isSeqNatTy dom && isNothing n then carrierShape ar (S d) a (Just d) sc
+  else do
+    guard (not (isErased rig || isLinear rig) && S d == ar)
+    i <- a
+    case n of
+      Just j => do
+        (Ref _ (TyCon _) f, _) <- pure (unwindApp (stripWrap dom)) | _ => Nothing
+        toMaybe (isSeqFamilyApp f d i j dom && isSeqUnaryTyApp seqListN ar i sc) (f, ToCarrier)
+      Nothing => do
+        (Ref _ (TyCon _) f, [t, _]) <- pure (unwindApp (stripWrap sc)) | _ => Nothing
+        toMaybe (isSeqUnaryTyApp seqListN d i dom && isSeqLocalPos ar i t) (f, FromCarrier)
+carrierShape _ _ _ _ _ = Nothing
+
+export
+callShape : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+            Name -> GlobalDef -> Core (Maybe (Name, BoundaryDirection), Maybe Passage)
+callShape name gd = cachedNameMap (.callShapes) (\f, s => { callShapes $= f } s) name $ do
+  PMDef _ args body <- pure gd.definition | _ => pure (Nothing, Nothing)
+  ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+  let ar = length args
+      dir = if ar == 2 || ar == 3 then carrierShape ar 0 Nothing Nothing ty else Nothing
+      ordinary = (dir, toMaybe (requiresPassage name) UnverifiedTransfer)
+  Just (i, path) <- pure (candidate args ty) | Nothing => pure ordinary
+  Just p <- walkTree body (\leaf => projection leaf path 0 i) | Nothing => pure ordinary
+  pure (dir, Just p)
+
 export
 passage : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
           Name -> GlobalDef -> Core (Maybe Passage)
-passage name gd = cachedNameMap (.passages) (\f, s => { passages $= f } s) name $ do
-  PMDef _ args body <- pure gd.definition | _ => pure Nothing
-  let ordinary : Core (Maybe Passage)
-      ordinary = pure (toMaybe (requiresPassage name) UnverifiedTransfer)
-  Just (i, path) <- pure (candidate args !(unfoldPiSpine Env.empty gd.type >>= toFullNames)) | Nothing => ordinary
-  Just p <- walkTree body (\leaf => projection leaf path 0 i) | Nothing => ordinary
-  pure (Just p)
+passage name gd = snd <$> callShape name gd
 
 export
 checksPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> GlobalDef -> Core Bool
