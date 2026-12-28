@@ -13,7 +13,9 @@ import Data.Either
 import Data.Fin
 import Data.List
 import Data.Maybe
-import Data.String
+import Data.DPair
+import Front
+import UOp.Emit.Delivery
 import System
 import System.Clock
 import UOp.Arena
@@ -54,23 +56,6 @@ public export
   , UOp.Decide.bugInject24Theorem.expectedFail = Just 13371337
   )
 domainContractProofs = (Refl, Refl, Refl, Refl, Refl)
-
--- 2. Contract & Structural Assertion Helpers (Check Contracts Only)
-
-balancedBraces : String -> Bool
-balancedBraces s = go (unpack s) 0
-  where
-    go : List Char -> Integer -> Bool
-    go [] d = d == 0
-    go ('{' :: cs) d = go cs (d + 1)
-    go ('}' :: cs) d = d > 0 && go cs (d - 1)
-    go (_ :: cs) d = go cs d
-
-assertHas : String -> String -> String -> Tested String
-assertHas lbl needle hay = assertEq (lbl ++ " has `" ++ needle ++ "`") True (isInfixOf needle hay)
-
-assertNo : String -> String -> String -> Tested String
-assertNo lbl needle hay = assertEq (lbl ++ " omits `" ++ needle ++ "`") False (isInfixOf needle hay)
 
 -- 3. Differential Oracles (Independent Reference Implementations)
 
@@ -122,30 +107,22 @@ IncomingIssuer = (o : KernelOrder) -> (g : FnGraph) ->
   IO (Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
     (\src => ((src.input.mod = kernelModule g [], src.intent.artifact = EmitKernel (generalKernel g) o), Permission src))))
 
+export
 lowerForTarget : IncomingIssuer -> (p : GpuProfileId) -> DecideTheorem -> IO (Tested (GpuKernelSpec p))
 lowerForTarget issue p th = do
   Right fg <- pure (lowerDecideGraph th) | Left e => pure (Left (Refused (th.name ++ " lowering") e))
   let order = Grid p ReqWarpReduce fpContractStrict
-  Right (Element src (bound, permit)) <- issue order fg | Left e => pure (Left (Broken (th.name ++ " origin: " ++ e)))
+  Right (Element src rights) <- issue order fg | Left e => pure (Left (Broken (th.name ++ " origin: " ++ e)))
   pure $ do
-    Element vk issued <- assertOk (th.name ++ " kernel") (verifySource order (generalKernel fg) src bound permit)
+    Element vk issued <- assertOk (th.name ++ " kernel") (verifySource order (generalKernel fg) src (fst rights) (snd rights))
     (\(Element spec _) => spec) <$> assertOk (th.name ++ " plan") (planGpuKernel p ReqWarpReduce vk fpContractStrict (snd issued))
 
-emitViaMetalM2 : IncomingIssuer -> DecideTheorem -> IO (Tested String)
-emitViaMetalM2 issue th = do
-  Right sp <- lowerForTarget issue (ProfMetal MetalM2) th | Left e => pure (Left e)
-  pure $ do
-    bound <- assertOk (th.name ++ " bind") (bindLaunch sp [])
-    Element img _ <- assertOk (th.name ++ " authorize") (authorizeLaunch bound)
-    assertOk (th.name ++ " Metal M2") (map (.metalSource) (emitMetal [img]))
-
-emitViaPtxSm86 : IncomingIssuer -> DecideTheorem -> IO (Tested String)
-emitViaPtxSm86 issue th = do
-  Right sp <- lowerForTarget issue (ProfPtx PtxSm86) th | Left e => pure (Left e)
-  pure $ do
-    bound <- assertOk (th.name ++ " bind") (bindLaunch sp [])
-    Element img _ <- assertOk (th.name ++ " authorize") (authorizeLaunch bound)
-    assertOk (th.name ++ " PTX sm_86") (map (.ptxSource) (emitPTX PtxSm86 [img]))
+export
+admitLaunch : {p : GpuProfileId} -> String -> GpuKernelSpec p -> List LaunchArg -> Tested (GpuArtifact p)
+admitLaunch label spec args = do
+  bound <- assertOk (label ++ " bind") (bindLaunch spec args)
+  Element img _ <- assertOk (label ++ " authorize") (authorizeLaunch bound)
+  pure img
 
 checkLoweredEvalParity : String -> DecideTheorem -> Tested String
 checkLoweredEvalParity lbl th = do
@@ -164,9 +141,15 @@ checkTheoremCodegen issue th = do
   let domN = domainSize th.domain
       rawExpect = fromMaybe noFailSentinel th.expectedFail
       corruptReject = isLeft (decodeOutcome domN domN)
-  em <- emitViaMetalM2 issue th
-  ep <- emitViaPtxSm86 issue th
-  pure $ case [| (em, ep) |] of
+  metal <- lowerForTarget issue (ProfMetal MetalM2) th
+  ptx <- lowerForTarget issue (ProfPtx PtxSm86) th
+  let sources = do
+        m <- metal >>= (\s => admitLaunch th.name s [])
+        p <- ptx >>= (\s => admitLaunch th.name s [])
+        ms <- assertOk (th.name ++ " Metal M2") (emitMetal [m])
+        ps <- assertOk (th.name ++ " PTX sm_86") (emitPTX PtxSm86 [p])
+        pure (ms.metalSource, ps.ptxSource)
+  pure $ case sources of
     Left why => [Left why]
     Right (msl, p86) =>
       let certM = mkDecideCertificate th (TgtGpu (ProfMetal MetalM2)) msl rawExpect 120

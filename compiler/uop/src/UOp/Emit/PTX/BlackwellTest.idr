@@ -3,7 +3,6 @@
 ||| Closed-profile emission and independent dequantization and router oracles.
 module UOp.Emit.PTX.BlackwellTest
 
-import Array.Device
 import Data.Bits
 import Data.DPair
 import Data.Fin
@@ -16,6 +15,8 @@ import System
 import UOp.Arena
 import UOp.Check
 import UOp.Decide
+import UOp.DecideTest
+import UOp.Schedule.Physical
 import UOp.Emit.GpuCommon
 import UOp.Emit.PTX.Kernel
 import UOp.Emit.PTX.Types
@@ -107,19 +108,6 @@ natRange (S k) = natRange k ++ [k]
 
 countInfix : String -> String -> Nat
 countInfix needle hay = length (filter (isInfixOf needle) (lines hay))
-
-balancedBraces : String -> Bool
-balancedBraces s = go (unpack s) 0
-  where
-    go : List Char -> Integer -> Bool
-    go [] d = d == 0; go ('{' :: cs) d = go cs (d + 1)
-    go ('}' :: cs) d = d > 0 && go cs (d - 1); go (_ :: cs) d = go cs d
-
-assertHas : String -> String -> String -> Tested String
-assertHas lbl needle hay = assertEq (lbl ++ " has `" ++ needle ++ "`") True (isInfixOf needle hay)
-
-assertLacks : String -> String -> String -> Tested String
-assertLacks lbl needle hay = assertEq (lbl ++ " lacks `" ++ needle ++ "`") False (isInfixOf needle hay)
 
 shr32 : Bits32 -> Nat -> Bits32
 shr32 x n = shiftR x (fromMaybe FZ (natToFin n 32))
@@ -315,22 +303,15 @@ runRouterSimSuite =
        , assertEq "Top-8/256 router 16 randomized/clustered-tie sweeps match oracle across all 32 lanes" True randOk
        ]
 
--- Exercise the ordinary checker, planner, and emitter through `IncomingSources`.
-checkProfile : IncomingSources -> PtxTier -> List LaunchArg -> IO (Tested String)
+-- Exercise the ordinary checker, planner, and emitter through `IncomingIssuer`.
+checkProfile : IncomingIssuer -> PtxTier -> List LaunchArg -> IO (Tested String)
 checkProfile origins tier args = do
   let p = ProfPtx tier
       tgt = TgtGpu p
       label = targetCpuFlag tgt
-      order = Grid p ReqWarpReduce fpContractStrict
-  Right fg <- pure (lowerDecideGraph warrenDiv7Theorem)
-    | Left err => pure (Left (Refused "lower division" err))
-  Right (Element src rights) <- origins order fg
-    | Left err => pure (Left (Broken (label ++ " origin: " ++ err)))
+  Right spec <- lowerForTarget origins p warrenDiv7Theorem | Left err => pure (Left err)
   pure $ do
-    Element vk issued <- assertOk ("verify " ++ label) (verifySource order (generalKernel fg) src (fst rights) (snd rights))
-    Element spec _ <- assertOk ("plan " ++ label) (planGpuKernel p ReqWarpReduce vk fpContractStrict (snd issued))
-    bound <- assertOk ("bind " ++ label) (bindLaunch spec args)
-    Element image _ <- assertOk ("authorize " ++ label) (authorizeLaunch bound)
+    image <- admitLaunch label spec args
     result <- assertOk ("emit " ++ label) (emitPTX tier [image])
     let [binding] = result.bindingPlans | _ => Left (Broken "expected one PTX entry")
         srcText = result.ptxSource
@@ -343,7 +324,7 @@ checkProfile origins tier args = do
     _ <- assertHas label (".version " ++ ptxIsa tier ++ "\n") srcText
     _ <- assertHas label (".visible .entry " ++ spec.name ++ "(") srcText
     _ <- assertHas label "mul.hi.u32" srcText
-    _ <- traverse (\s => assertLacks label s srcText)
+    _ <- traverse (\s => assertNo label s srcText)
          (the (List String) [".local", ".ftz", "tcgen05", "multimem.", "nanosleep", "st.release.sys", "ld.acquire.sys", "st.global.wt"])
     let Left (PtxDevice (DuplicateKernel name)) = emitPTX tier [image, image] | _ => Left (Broken "expected duplicate entry")
     assertEq (label ++ " admitted once with matching launch and no ungranted operation") spec.name name
@@ -373,7 +354,7 @@ runPtxContractSuite =
        ]
 
 export
-checkProfiles : IncomingSources -> List LaunchArg -> IO (Tested (List String))
+checkProfiles : IncomingIssuer -> List LaunchArg -> IO (Tested (List String))
 checkProfiles origins args = do
   results <- traverse (\t => checkProfile origins t args) [PtxSm86, PtxBlackwell Sm100a, PtxBlackwell Sm103a]
   pure (sequence results)

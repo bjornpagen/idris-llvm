@@ -3,6 +3,8 @@
 ||| The one result of every contract check. Its text is made where the types are still known.
 module UOp.Check
 
+import Data.String
+
 %default total
 
 public export
@@ -32,3 +34,21 @@ assertEq claim x y = ("PASS: " ++ claim) <$ expect claim x y
 export
 assertOk : Show e => String -> Either e a -> Tested a
 assertOk step = either (Left . Refused step) Right
+
+export
+balancedBraces : String -> Bool
+balancedBraces s = go (unpack s) 0
+  where
+    go : List Char -> Integer -> Bool
+    go [] d = d == 0
+    go ('{' :: cs) d = go cs (d + 1)
+    go ('}' :: cs) d = d > 0 && go cs (d - 1)
+    go (_ :: cs) d = go cs d
+
+export
+assertHas : String -> String -> String -> Tested String
+assertHas lbl needle hay = assertEq (lbl ++ " has `" ++ needle ++ "`") True (isInfixOf needle hay)
+
+export
+assertNo : String -> String -> String -> Tested String
+assertNo lbl needle hay = assertEq (lbl ++ " omits `" ++ needle ++ "`") False (isInfixOf needle hay)

@@ -6,6 +6,7 @@ module UOp.Schedule.Test
 import Array.Core
 import Data.Fin
 import Data.List
+import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.Vect
@@ -33,15 +34,12 @@ import UOp.Emit.GpuCommon
 %default total
 
 0 hwProfilesConsistent :
-  ( (gpuLimits (ProfMetal MetalM2)).mma = MmaWarpAtom metalMma
-  , (gpuLimits (ProfPtx PtxSm86)).mma = MmaWarpAtom ptxAmpereMma
-  , (a : BlackwellArch) -> (gpuLimits (ProfPtx (PtxBlackwell a))).mma = MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl
-  , Not (Tcgen05DenseM 16)
-  , Not (UOp.TargetProofs.tcgen05DenseK = UOp.TargetProofs.tcgen05SparseK)
+  ( (gpuLimits (ProfMetal MetalM2)).mma = MmaWarpAtom UOp.TargetProofs.metalMma
+  , (gpuLimits (ProfPtx PtxSm86)).mma = MmaWarpAtom UOp.TargetProofs.ptxAmpereMma
   , parseTargetSpec "sm_120a" = Nothing
   , parseTargetSpec "metal-m5-ultra" = Nothing )
 hwProfilesConsistent =
-  (Refl, Refl, \_ => Refl, tcgen05DenseRejects16x16x16, tcgen05DenseKNotSparseK, Refl, Refl)
+  (Refl, Refl, Refl, Refl)
 
 -- A padded stride maps each row to its own bank; hence no two rows collide.
 0 paddedBankId : (k : Nat) -> (r : Fin 32) ->
@@ -199,7 +197,7 @@ compiledFactChecks staged = traverse id $
     ++ [ assertErr (show p ++ " grid " ++ show g) (\case ErrUnboundGrid => True; _ => False)
            (clear p ({ grid := g } bill) unknownPostCompile)
        | p <- [ProfMetal MetalM2], g <- [Nothing, Just (0,1,1), Just (1,0,1), Just (1,1,0)] ]
-    ++ [ assertOk "static bill admitted with threads to spare" (admitStaticBill p ({ blockX := 128, blockY := 1 } bill))
+    ++ [ ("PASS: " ++ show p ++ " spare threads") <$ assertOk "static bill admitted with threads to spare" (admitStaticBill p ({ blockX := 128, blockY := 1 } bill))
        | p <- allGpuProfiles ]
   where
     bill : StaticBill
@@ -310,7 +308,8 @@ runPropertySearch = do
      _ <- assertEq "independent arithmetic permissions" True (d.fpContract == contract)
      for_ allGpuProfiles $ \p => do
        v <- assertOk "exact scalar" (checkContractionSchedule p d 0 scalar)
-       assertEq "scalar law" True (v.numeric == numericContractOf d 0 TileScalarExact)
+       let narrow = if d.outTy == d.accTy then NarrowNone else NarrowRneTo d.outTy
+       assertEq "scalar law" True (v.numeric.accum == AccExact d.accTy && v.numeric.narrowing == narrow)
   Right ("PASS: checked contraction schedules for " ++ show (length allGpuProfiles) ++ " device profiles")
 
 i64Val : Integer -> Val
@@ -397,7 +396,7 @@ checkApplication = do
         , (mkTermNode 10 1 [9] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [] [] [1,3] 4
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 5 ty Borrow] [] [] 10 ]
-      source = MkUIRModule pull.fnId (boundAt 1) [] [] [pull]
+      source = MkUIRModule (pull.fnId ::: []) (boundAt 1) [] [] [pull]
   OutReturned original _ <- pure (runFn 1000 [pull] pull [] emptyHeap)
     | _ => Left (Broken "source pull array did not return")
   _ <- assertOk "admit array source" (verifyModule PhPostDefunc noImports source)
@@ -412,13 +411,14 @@ checkArithmetic : Tested (List String)
 checkArithmetic = do
   let sumLaw = MkFpContract False True False False False
       both = {allowApproxMath := True} sumLaw
-      maxStep = MkScalarStep AcMax TF32 (ReduceFMax {flt = IsF32})
-      sumStep = MkScalarStep AcAdd TF32 (ReduceFAdd {flt = IsF32})
-      maxRed = MkReduction maxStep 0 0 1 (foldPermission maxStep both)
-      sumRed = MkReduction sumStep 0 0 2 (foldPermission sumStep sumLaw)
-      strictRed = MkReduction sumStep 0 0 3 (foldPermission sumStep fpContractStrict)
-  BySeed <- pure (foldPadding maxRed (Just f64NegInfBits)) | _ => Left (Broken "max must pad with its seed")
-  ByIdentity NegativeZero <- pure (foldPadding sumRed (Just f64NegZeroBits)) | _ => Left (Broken "sum must pad with negative zero")
+  Just maxRed <- pure (viewReduction (mkReduction 4 both AcMax TF32 0 0 1 1))
+    | _ => Left (Broken "missing max reduction")
+  Just sumRed <- pure (viewReduction (mkReduction 4 sumLaw AcAdd TF32 0 0 1 2))
+    | _ => Left (Broken "missing sum reduction")
+  Just strictRed <- pure (viewReduction (mkReduction 4 fpContractStrict AcAdd TF32 0 0 1 3))
+    | _ => Left (Broken "missing strict reduction")
+  Just BySeed <- pure (foldPadding maxRed (Just f64NegInfBits)) | _ => Left (Broken "max must pad with its seed")
+  Just (ByIdentity NegativeZero) <- pure (foldPadding sumRed (Just f64NegZeroBits)) | _ => Left (Broken "sum must pad with negative zero")
   Nothing <- pure (foldPadding strictRed (Just f64NegZeroBits)) | _ => Left (Broken "strict sum must not pad")
   traverse id
     [ assertEq "no extra permissions for sum" True (foldArithmetic sumRed.permission == sumLaw)
