@@ -11,8 +11,10 @@ import Data.Vect
 import Linear.ST
 import UOp.DisplayName
 import UOp.Arena
+import UOp.Bits
+import UOp.ExtSym
 import UOp.Op
-import UOp.Pass
+import UOp.Pass.Defunc
 import UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.STTables
@@ -174,10 +176,8 @@ entryPoint f =
   in MkFnGraph f.force (forceName f.sid) answer entry nodes blocks
 
 export
-closeSuspensions : {hw : HwTarget} -> (0 src : SourceGraph hw imports) -> (m : UIRModule) ->
-                   (0 linked : LinkedProof PhPostArrays imports m) ->
-                   Either VerifyError (Change src Nothing Nothing PhPostArrays PhPostArrays m (the (UIRModule -> UIRModule) id))
-closeSuspensions {hw} src m linked = runST (\s => do
+closeSuspensions : HwTarget -> UIRModule -> Either VerifyError ClosedImage
+closeSuspensions hw m = runST (\s => do
   let top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
   supply <- newSTRef m.nextFn
@@ -186,9 +186,10 @@ closeSuspensions {hw} src m linked = runST (\s => do
   Right rev <- prepare reg 0 [] m.fns | Left err => pure (Left err)
   families <- readSTRef groups
   -- Every conversion of a memo registers a family, including types in sums.
-  False <- pure (isNil families) | True => pure (case m.closures of
-    [] => Right (Revised m (unchanged linked))
-    _  => Left ErrResidualClosures)
+  False <- pure (isNil families)
+    | True => case m.closures of
+        [] => pure (Right (ClosedRows m.nextFn m.sums m.fns))
+        _ => pure (Left ErrResidualClosures)
   -- Evaluation is a zero-argument closure call. Its lift and dispatcher
   -- consume the same family, including the reserved Running/Cached tags.
   entries <- mapReverseST (\f => do
@@ -200,4 +201,4 @@ closeSuspensions {hw} src m linked = runST (\s => do
     body <- dispatchDelay fam
     let shapes = map (map fst . capParams) fam.sites
     pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f, body])) entries
-  pure (Right (Revised (MkUIRModule m.roots !(readSTRef supply) (sums ++ map fst helpers) [] (fs ++ concatMap snd helpers ++ impl)))))
+  pure (Right (ClosedRows !(readSTRef supply) (sums ++ map fst helpers) (fs ++ concatMap snd helpers ++ impl))))

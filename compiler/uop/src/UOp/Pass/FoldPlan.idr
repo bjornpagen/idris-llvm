@@ -209,61 +209,48 @@ rewriteCaller sources initial acc g = case requests sources g of
              No _ =>
                pure (MkRewriteFoldAcc (Just p) (g :: acc.bodies) acc.rewrittenIds acc.callerRel (FRKeep g acc.rel)))
 
-record FoldWalkResult (0 allFns : List FnGraph) where
-  constructor MkFoldWalkResult
-  plan         : Maybe Plan
-  preBodies    : List FnGraph
-  rewrittenIds : List FnId
-  0 callerRel  : List (FnGraph, FnGraph)
-  0 rewriteRel : FoldRewriteRel allFns preBodies callerRel rewrittenIds
-
 walkFoldCallers : {0 allFns : List FnGraph} ->
                   Sources -> Lazy Plan -> (rem : List FnGraph) -> (0 done : List FnGraph) ->
                   RewriteFoldAcc done ->
                   (0 eqRev : reverseOnto done rem = reverse allFns) ->
-                  FoldWalkResult allFns
+                  RewriteFoldAcc allFns
 walkFoldCallers sources initial [] done acc eqRev =
-  let 0 eqInput : reverse done = allFns
-      eqInput = trans (cong reverse eqRev) (reverseInvolutive allFns)
-      preB = reverse acc.bodies
-      rewI = reverse acc.rewrittenIds
-      0 cRel = reverse acc.callerRel
-      0 relOut : FoldRewriteRel allFns preB cRel rewI
-      relOut = replace {p = \xs => FoldRewriteRel xs preB cRel rewI}
-                       eqInput (foldRewriteRevOnto acc.rel FRNil)
-  in MkFoldWalkResult acc.plan preB rewI cRel relOut
+  replace {p = \fs => RewriteFoldAcc fs} (trans (cong reverse eqRev) (reverseInvolutive allFns))
+    (MkRewriteFoldAcc acc.plan (reverse acc.bodies) (reverse acc.rewrittenIds)
+                      (reverse acc.callerRel) (foldRewriteRevOnto acc.rel FRNil))
 walkFoldCallers sources initial (g :: gs) done acc eqRev =
   walkFoldCallers sources initial gs (g :: done) (rewriteCaller sources initial acc g) eqRev
 
-export
-synthesizeFolds : (calls : PromotedCalls imports) ->
-                  Maybe (FoldSynthesis (demandProgram (originalCalls calls)))
-synthesizeFolds calls = do
-  let demands = originalCalls calls
-  let m = demandProgram demands
-      sums = foldl (\ix, (sid, cs) => SM.insert sid (MkSumMeta sid cs False) ix) SM.empty m.sums
+buildFolds : (demands : Demands) -> (m : UIRModule) -> Maybe (FoldSynthesis m)
+buildFolds demands m = do
+  let sums = foldl (\ix, (sid, cs) => SM.insert sid (MkSumMeta sid cs False) ix) SM.empty m.sums
       folds = SM.fromList (mapMaybe (observer sums) m.fns)
   guard (not (null folds))
   let count = length m.fns
       sources = SourceGraph (SM.fromList (map (\f => (f.fnId, f)) m.fns)) folds demands
                             (count * length (SM.toList folds))
       start = delay (Workers count m.nextFn (moduleLabels m) SM.empty SS.empty [] SM.empty)
-  MkFoldWalkResult (Just plan) preBodies rewrittenIds callerRel rewriteRel <-
+  MkRewriteFoldAcc (Just plan) preBodies rewrittenIds callerRel rewriteRel <-
     pure (walkFoldCallers {allFns = m.fns} sources start m.fns [] (MkRewriteFoldAcc Nothing [] [] [] FRNil) Refl)
     | _ => Nothing
   guard (not (null plan.generated))
   let gen = reverse plan.generated
-      all = { fns := preBodies ++ gen, nextFn := plan.end } m
-      part = retireDetachedPartition demands (\fn => isJust (SM.lookup fn plan.projected)) all
-      live = { fns := part.kept } all
+      part = retireDetachedPartition demands (\fn => isJust (SM.lookup fn plan.projected))
+               (MkUIRModule m.roots plan.end m.sums m.closures (preBodies ++ gen))
       obligation = \f => do
         Just (ty, form) <- SM.lookup f.fnId plan.projected | Nothing => Nothing
         pure (f, ty, form)
-  pure (MkFoldSynthesis live (mapMaybe obligation part.kept) part.retired rewrittenIds
+  pure (MkFoldSynthesis (MkUIRModule m.roots plan.end m.sums m.closures part.kept)
+          (mapMaybe obligation part.kept) part.retired rewrittenIds
           preBodies gen callerRel rewriteRel part.part Refl Refl)
   where
     observer : SM.SortedMap Nat SumMeta -> FnGraph -> Maybe (FnId, FoldSpec)
     observer sums g = do
       spec <- recognizeFold sums g
-      guard (privateBoundary (originalCalls calls) g.fnId)
+      guard (privateBoundary demands g.fnId)
       pure (g.fnId, spec)
+
+export
+synthesizeFolds : (calls : PromotedCalls imports) ->
+                  Maybe (FoldSynthesis (demandProgram (originalCalls calls)))
+synthesizeFolds calls = buildFolds (originalCalls calls) (demandProgram (originalCalls calls))

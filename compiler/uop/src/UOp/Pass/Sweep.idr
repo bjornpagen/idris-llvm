@@ -27,6 +27,9 @@ import UOp.Pass.Tail
 import UOp.Pass.Counted
 import UOp.Pass.Perceus
 import UOp.Pass.Rewrite
+import UOp.Pass.Defunc
+import UOp.Pass.Suspension
+import UOp.Pass.StrWriter
 import UOp.Pass.ExpandReuse
 import UOp.Pass.FrameCycles
 import UOp.Pass.FrameCredits
@@ -2779,6 +2782,19 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
+  LiftedFunctions : {0 src : SourceGraph hw imports} -> {0 out : ClosedImage} -> {0 stats : DefuncStats} ->
+    {0 p : Program PhPostDefunc imports} -> (0 exact : liftFunctions src.input = Right (out, stats)) ->
+    (0 opened : programModule p = installClosed src.input.mod out) ->
+    Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
+  ClosedDelays : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
+    (0 prior : LinkedProof PhPostArrays imports m) ->
+    (0 exact : closeSuspensions hw m = Right out) ->
+    (0 checked : LinkedProof PhPostArrays imports (installClosed m out)) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays m (installClosed m out)
+  WriterWorkers : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+    (0 prior : LinkedProof PhPostArrays imports m) ->
+    (0 checked : LinkedProof PhPostArrays imports (lowerStringWriters m).written) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays m (lowerStringWriters m).written
   Simplification : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->
     {0 done : Simplified hw cfg m} -> (0 input : LinkedProof PhPostArrays imports m) ->
     (0 exact : simplifyAfterArrays hw cfg m = Right done) ->
@@ -2870,6 +2886,9 @@ export
 revisionRoots (Still _) = Refl
 revisionRoots (Pruned {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
 revisionRoots (SplitColumns {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
+revisionRoots (LiftedFunctions {p} _ opened) = cong (.roots) opened
+revisionRoots (ClosedDelays _ _ _) = Refl
+revisionRoots (WriterWorkers {m} _ _) = writerRoots (lowerStringWriters m)
 revisionRoots (Simplification {done} _ _ _) = simplifiedRoots done
 revisionRoots (Allocated _ _ _ _ _) = Refl
 revisionRoots (LoopWorkers _ _ _ _ _) = Refl
@@ -2902,6 +2921,28 @@ export
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
 columnRevision = SplitColumns
+
+export
+0 functionRevision : {0 src : SourceGraph hw imports} -> {0 out : ClosedImage} -> {0 stats : DefuncStats} ->
+    {0 p : Program PhPostDefunc imports} -> (0 exact : liftFunctions src.input = Right (out, stats)) ->
+    (0 opened : programModule p = installClosed src.input.mod out) ->
+    Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
+functionRevision = LiftedFunctions
+
+export
+0 delayRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
+    (0 prior : LinkedProof PhPostArrays imports m) ->
+    (0 exact : closeSuspensions hw m = Right out) ->
+    (0 checked : LinkedProof PhPostArrays imports (installClosed m out)) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays m (installClosed m out)
+delayRevision = ClosedDelays
+
+export
+0 writerRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+    (0 prior : LinkedProof PhPostArrays imports m) ->
+    (0 checked : LinkedProof PhPostArrays imports (lowerStringWriters m).written) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays m (lowerStringWriters m).written
+writerRevision = WriterWorkers
 
 export
 0 rewriteRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->

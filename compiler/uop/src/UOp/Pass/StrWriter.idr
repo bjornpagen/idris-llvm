@@ -11,12 +11,9 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass
 import UOp.Pass.Dce
-import UOp.Pass.InlineCaf
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
-import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Pass.STTables
 import UOp.TargetProofs
@@ -301,27 +298,28 @@ tryLowerSelfRec writer label rootR arity fg0 = runST (\s => do
       pure ok
 
 export
-data Written : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where
-  Writers : UIRModule -> StrWriterStats -> Written hw cfg input
+data Written : (0 input : UIRModule) -> Type where
+  Writers : (m : UIRModule) -> StrWriterStats -> (0 same : m.roots = input.roots) -> Written input
 
-export (.written) : Written hw cfg input -> UIRModule
-(.written) (Writers m _) = m
-export (.writerStats) : Written hw cfg input -> StrWriterStats
-(.writerStats) (Writers _ stats) = stats
+export (.written) : Written input -> UIRModule
+(.written) (Writers m _ _) = m
+export
+0 writerRoots : (w : Written input) -> w.written.roots = input.roots
+writerRoots (Writers _ _ same) = same
+
+export (.writerStats) : Written input -> StrWriterStats
+(.writerStats) (Writers _ stats _) = stats
 
 export
-(.writerDeltas) : Written hw cfg input -> EditDeltas
+(.writerDeltas) : Written input -> EditDeltas
 (.writerDeltas) w =
   let s = w.writerStats
       n = s.tailAccLowered + s.selfRecLowered
   in MkEditDeltas 0 0 0 0 0 n 0 0 n
 
 export
-lowerStringWriters : (0 src : SourceGraph hw imports) -> (prior : Memoized hw cfg input) ->
-                     (0 linked : LinkedProof PhPostArrays imports prior.memoized) ->
-                     Change {a=Written hw cfg input} src Nothing Nothing PhPostArrays PhPostArrays prior.memoized (.written)
-lowerStringWriters src prior linked = runST (\s => do
-  let m = prior.memoized
+lowerStringWriters : (m : UIRModule) -> Written m
+lowerStringWriters m = runST (\s => do
   names <- newSTRef {s} (the (Maybe (SortedSet String)) Nothing)
   facts <- newSTRef (the (Maybe (CallPermissions Discard)) Nothing)
   state <- newSTRef (m.nextFn, the (List FnGraph) [], MkStrWriterStats 0 0)
@@ -347,5 +345,5 @@ lowerStringWriters src prior linked = runST (\s => do
     pure wrapper) m.fns
   (end, added, stats) <- readSTRef state
   pure $ case added of
-    [] => Revised (Writers m stats) (unchanged linked)
-    _  => Revised (Writers ({ nextFn := end, fns := bodies ++ reverse added } m) stats))
+    [] => Writers m stats Refl
+    _  => Writers (MkUIRModule m.roots end m.sums m.closures (bodies ++ reverse added)) stats Refl)

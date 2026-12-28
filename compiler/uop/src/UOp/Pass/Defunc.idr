@@ -12,7 +12,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass
 import public UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.STTables
@@ -35,20 +34,24 @@ rewriteBody families fg =
       | Left err => pure (Left err)
     pure (Right (MkFnGraph fg.fnId fg.fnName ret fg.root nodes rs))
 
--- Even an empty family inventory can follow edits during call preparation.
+-- A lifted family supplies new declarations, never new public roots or
+-- a second closure environment. Delays and functions use the same image.
+public export
+record ClosedImage where
+  constructor ClosedRows
+  end : Bound UOp.Id.Functions
+  shapes : List (Nat, List (List Ty))
+  rows : List FnGraph
+
+public export
+installClosed : UIRModule -> ClosedImage -> UIRModule
+installClosed m r = MkUIRModule m.roots r.end r.shapes [] r.rows
+
 export
-defunctionalizeModuleChecked : (imports : RustRegistry) -> (source : SourceGraph hw imports) ->
-  Either VerifyError (Change {a=(Program PhPostDefunc imports, DefuncStats)}
-    source Nothing Nothing PhPreDefunc PhPostDefunc source.input.mod (\r => programModule (fst r)))
-defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) proof idle
-  _ | True with (openProgram PhPostDefunc imports source.input.mod) proof opened
-    _ | Left err = Left err
-    _ | Right p = Right (Revised (p, MkDefuncStats 0 0 0 0)
-       (alreadyClosed source idle (openedGraph PhPostDefunc imports source.input.mod opened)))
-  _ | False = do
-    (graph, stats) <- runST (\s => do
-      Right (m, families, needed, calls) <- collectPlan {s} source.input | Left err => pure (Left err)
-      ifST (isNil families) (ifST (isNil m.closures) (pure (Right (m, MkDefuncStats 0 0 0 0))) (pure (Left ErrResidualClosures))) $ do
+liftFunctions : VerifiedModule PhPreDefunc imports -> Either VerifyError (ClosedImage, DefuncStats)
+liftFunctions input = runST (\s => do
+      Right (m, families, needed, calls) <- collectPlan {s} input | Left err => pure (Left err)
+      ifST (isNil families) (ifST (isNil m.closures) (pure (Right (ClosedRows m.nextFn m.sums m.fns, MkDefuncStats 0 0 0 0))) (pure (Left ErrResidualClosures))) $ do
         let sites = concatMap (\f => map (f,) f.sites) families
             layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
         table <- newSTTable (length families)
@@ -57,7 +60,5 @@ defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) p
         workers <- mapListST (\fam => dispatchClosure fam) needed
         Right sums <- mapCheckedST (closeSum (Dispatch table)) (m.sums ++ layouts) | Left err => pure (Left err)
         Right fs <- mapCheckedST (rewriteBody table) (owners ++ lifted ++ workers) | Left err => pure (Left err)
-        let typed = MkUIRModule m.roots m.nextFn sums [] fs
+        let typed = ClosedRows m.nextFn sums fs
         pure (Right (typed, MkDefuncStats (length sites) calls (length layouts) (length needed))))
-    program <- openProgram PhPostDefunc imports graph
-    Right (Revised (program, stats))

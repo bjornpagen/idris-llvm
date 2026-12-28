@@ -91,14 +91,15 @@ memoizePureCafs : (0 src : SourceGraph hw imports) -> (done : Simplified hw cfg 
 memoizePureCafs {hw} src done linked =
   let mod = done.simplified
       cand = \fg => not (exposedRoot mod.roots fg) && fg.retTy /= TUnit && maybe False null fg.rootArgs
-  in if not (anyList cand mod.fns) then Revised (Cached mod 0) (unchanged linked)
+  in if not (anyList cand mod.fns) then Revised (Cached done.simplified 0) (unchanged linked)
      else runST (\s => do
        let end = mod.nextFn
            sumBound = S (length mod.sums)
-           uniqueArg = \acc@(sids, ts), a => if a.argMode /= Unique then acc else case a.argTy of
+           uniqueArg : (SS.SortedSet Nat, List Ty) -> BlockArg -> (SS.SortedSet Nat, List Ty)
+           uniqueArg acc@(sids, ts) a = if a.argMode /= Unique then acc else case a.argTy of
              TSum sid => (SS.insert sid sids, ts)
              ty => if elem ty ts then acc else (sids, ty :: ts)
-           (uniqSums, uniqOther) = foldl (\a, fg => foldl uniqueArg a (fromMaybe [] fg.rootArgs)) (SS.empty, []) mod.fns
+       let (uniqSums, uniqOther) = foldl (\a, fg => foldl uniqueArg a (fromMaybe [] fg.rootArgs)) (SS.empty, []) mod.fns
        called <- newSTBitSet {s} end
        multiSeeds <- newSTVec 8
        let repeats = \r => elem r.kind [RgnLoop, RgnRangeBody, RgnReduceBody, RgnArrayBody]
@@ -121,7 +122,7 @@ memoizePureCafs {hw} src done linked =
            _ => pure True
          whenST cyclic (forEachST comp (\u => setBitST inCycle u >> whenST (within end u) (ignore (pushSTVec multiSeeds u)))))
        Right mayMultiView <- visitOnceCheckedST end !(toListSTVec multiSeeds) (\u => map (filter (within end)) (calleesST edges u))
-         | Left _ => pure (Revised (Cached mod 0) (unchanged linked))
+         | Left _ => pure (Revised (Cached done.simplified 0) (unchanged linked))
        let sumTbl = keyIndex fst mod.sums
            unique = \t => case t of
              TSum sid => SS.contains sid uniqSums
@@ -131,15 +132,16 @@ memoizePureCafs {hw} src done linked =
          False <- testBitST inCycle fg.fnId | True => pure False
          pure (not (exposedRoot mod.roots fg) && fg.retTy /= TUnit && freshNullary fg &&
                not (unique fg.retTy) && cafBodyOk fg && pureReturn sumTbl sumBound fg.retTy)) mod.fns
-       False <- pure (isNil eligible) | True => pure (Revised (Cached mod 0) (unchanged linked))
+       False <- pure (isNil eligible) | True => pure (Revised (Cached done.simplified 0) (unchanged linked))
        impure <- carriersST fnHasLocalImpure mod edges
        cafs <- filterListST (map not . memberVisited impure . (.fnId)) eligible
-       False <- pure (isNil cafs) | True => pure (Revised (Cached mod 0) (unchanged linked))
+       False <- pure (isNil cafs) | True => pure (Revised (Cached done.simplified 0) (unchanged linked))
        let selected = factsFrom False end (map (\f => (f.fnId, True)) cafs)
+           select : (f : FnGraph) -> ST s (Verdict (factAt selected f.fnId = False) ())
            select = \f => pure $ case decideBool (factAt selected f.fnId) of
              IsTrue _ => Run ()
              IsFalse no => Reuse no
        count <- newSTRef (the Nat 0)
        result <- sweep {stable = \f => factAt selected f.fnId = False} {task = \_ => ()}
-                  src Nothing PhPostArrays mod linked select (\f, _ => pure (wrapPureCaf f)) (\_ => modifySTRef count S)
+                  src Nothing PhPostArrays done.simplified linked select (\f, _ => pure (wrapPureCaf f)) (\_ => modifySTRef count S)
        pure (Revised (Cached (output result) !(readSTRef count)) (evidence result)))

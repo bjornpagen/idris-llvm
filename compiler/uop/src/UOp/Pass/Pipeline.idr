@@ -130,6 +130,23 @@ recorded : (e -> PipelineError) -> (r : Either e a) -> Either PipelineError (Sub
 recorded err (Left e) = Left (err e)
 recorded _ (Right x) = Right (Element x Refl)
 
+-- Even an empty family inventory can follow edits during call preparation.
+export
+defunctionalizeModuleChecked : (imports : RustRegistry) -> (source : SourceGraph hw imports) ->
+  Either VerifyError (Change {a=(Program PhPostDefunc imports, DefuncStats)}
+    source Nothing Nothing PhPreDefunc PhPostDefunc source.input.mod (\r => programModule (fst r)))
+defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) proof idle
+  _ | True with (openProgram PhPostDefunc imports source.input.mod) proof opened
+    _ | Left err = Left err
+    _ | Right p = Right (Revised (p, MkDefuncStats 0 0 0 0)
+       (alreadyClosed source idle (openedGraph PhPostDefunc imports source.input.mod opened)))
+  _ | False with (liftFunctions source.input) proof exact
+    _ | Left err = Left err
+    _ | Right (image, stats) with (openProgram PhPostDefunc imports (installClosed source.input.mod image)) proof opened
+      _ | Left err = Left err
+      _ | Right p = Right (Revised (p, stats)
+          (functionRevision {src=source} {p} exact (openedGraph PhPostDefunc imports (installClosed source.input.mod image) opened)))
+
 export
 prepareArrays : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
                 (src : SourceGraph hw imports) -> Either PipelineError (ArrayProgram imports hw src)
@@ -201,16 +218,18 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
         let 0 a = rewriteRevision input.linked folded doneOk
             Revised cached b = memoizePureCafs src done doneOk
         cachedOk <- mapFst (ErrVerifyStage "cafs(PostArrays)") (checkLinked PhPostArrays imports cached.memoized)
-        let Revised writers c = lowerStringWriters src cached cachedOk
+        let writers = lowerStringWriters cached.memoized
         writersOk <- mapFst (ErrVerifyStage "writers(PostArrays)") (checkLinked PhPostArrays imports writers.written)
+        let 0 c = writerRevision cachedOk writersOk
         Right (writers.written, writersOk, compose path (compose a (compose b c)),
                done.rewriteStats, cached.cafCount, writers.writerStats, done.splitNotes)
       else
         Right (input.mod, input.linked, path, zeroRewriteStats, 0, MkStrWriterStats 0 0, [])
-  Revised closed d <- mapFst ErrSuspension (closeSuspensions src preSusp preSuspOk)
-  let 0 revPost = compose revPreSusp d
+  Element image exact <- recorded ErrSuspension (closeSuspensions hw preSusp)
+  let closed = installClosed preSusp image
   linked <- mapFst (ErrVerifyStage "rewrite+writers+closures(PostArrays)") (checkLinked PhPostArrays imports closed)
-  let stats = MkPipelineStats ds ({ cafsMemoized $= (+ cafAdd) } counts) rwSt swSt as0
+  let 0 revPost = compose revPreSusp (delayRevision preSuspOk exact linked)
+      stats = MkPipelineStats ds ({ cafsMemoized $= (+ cafAdd) } counts) rwSt swSt as0
       notes = ns ++ rwNotes
   Right $ \() => do
     Revised cells promoted <- mapFst ErrStaticPromote
