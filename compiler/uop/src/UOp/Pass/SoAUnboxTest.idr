@@ -25,10 +25,9 @@ import UOp.Pass.SoAUnbox
 import UOp.Proofs.Pass.SoAUnboxTypes
 import UOp.Pass.Pipeline as Pipeline
 import UOp.Pass.TestPipe
+import UOp.Pass.SoAUnboxTest.Escapes
 
 %default total
-
--- Contract Verifier & Evaluator Helpers
 
 probeColumns : UIRModule -> Tested (UIRModule, FnGraph, SoAStats)
 probeColumns m = do
@@ -39,20 +38,17 @@ probeColumns m = do
   first <- entryGraph out
   Right (out, first, st)
 
-verifyMod : Phase -> UIRModule -> Either VerifyError ()
-verifyMod ph m = map (const ()) (verifyModule ph noImports m)
-
 countOpWithTy : Op -> Ty -> FnGraph -> Nat
-countOpWithTy o t fg = length (filter (\n => n.op == o && n.ty == t) fg.nodes)
+countOpWithTy o t fg = count (\n => n.op == o && n.ty == t) fg.nodes
 
 countConInArrayBodies : FnGraph -> Nat
 countConInArrayBodies fg =
   let arrRgns = map (.rgnId) (filter (\r => r.kind == RgnArrayBody) fg.regions)
-  in length (filter (\n => n.op == OpCon && elem n.home arrRgns) fg.nodes)
+  in count (\n => n.op == OpCon && elem n.home arrRgns) fg.nodes
 
 countDirectScalarIndexes : Ty -> FnGraph -> Nat
 countDirectScalarIndexes elemTy fg =
-  length (filter isDirectScalarIdx fg.nodes)
+  count isDirectScalarIdx fg.nodes
   where
     isDirectScalarIdx : UOpNode -> Bool
     isDirectScalarIdx n =
@@ -92,13 +88,6 @@ evalEmpty m fnNm args = evalFn m fnNm args emptyHeap
 
 i32Ty : Ty
 i32Ty = TInt W32 Signed
-
--- Dynamic dimensions whose products fit both inline and split storage.
-sizeArg : UOpId -> BlockArg
-sizeArg u = MkBlockArg u (TInt W32 Unsigned) Borrow
-
-widenSize : UOpId -> UOpId -> UOpNode
-widenSize id arg = bindNode id i64Ty 0 [arg] (InstCast CastZExt)
 
 -- IEEE-754 double bit constants
 f64Zero : Bits64
@@ -475,128 +464,6 @@ mkLinearBuildDropMod =
         ]
   in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
 
--- G1: Escapes directly to opaque `OpExtCall`
-mkEscapeExtCallMod : UIRModule
-mkEscapeExtCallMod =
-  let pairTy = TSum 1
-      arrTy  = TArray 1 pairTy
-      fg = MkFnGraph 0 "escape_ext" i64Ty 0
-        [ bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
-        , bindNode 2 i64Ty  0 [1]    (InstExtCall (RustCall "opaque_arr_sink"))
-        , (mkTermNode 3 0 [2] InstReturn).node
-        , bindNode 5 (TSum 1) 1 [4, 4] (InstCon 1 0 FreshCell)
-        , (mkTermNode 6 1 [5] InstReturn).node
-        ]
-        [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] [1, 2] 3
-        , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 4 i64Ty Borrow] [] [5]    6
-        ]
-  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
-
--- G2: Escapes to an unknown `OpCall`
-mkEscapeCallMod : UIRModule
-mkEscapeCallMod =
-  let pairTy = TSum 1
-      arrTy  = TArray 1 pairTy
-      sinkFn = MkFnGraph 0 "sink_arr" i64Ty 0
-        [ bindNode 1 i64Ty 0 []  (InstConst (CBits W64 Signed 7))
-        , (mkTermNode 2 0 [1] InstReturn).node
-        ]
-        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 arrTy Borrow] [] [] 2 ]
-      caller = MkFnGraph 1 "escape_call" i64Ty 0
-        [ widenSize 0 7
-        , bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
-        , bindNode 2 i64Ty  0 [1]    (InstCall 0)
-        , (mkTermNode 3 0 [2] InstReturn).node
-        , bindNode 5 (TSum 1) 1 [4, 4] (InstCon 1 0 FreshCell)
-        , (mkTermNode 6 1 [5] InstReturn).node
-        ]
-        [ MkRegionNode 0 Nothing  RgnFnBody    [sizeArg 7] [] [1, 2] 3
-        , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 4 i64Ty Borrow] [] [5]    6
-        ]
-  in moduleOf 1 [(1, [[i64Ty, i64Ty]])] [] [sinkFn, caller]
-
--- G3: Escapes via `OpReturn`
-mkEscapeReturnMod : UIRModule
-mkEscapeReturnMod =
-  let pairTy = TSum 1
-      arrTy  = TArray 1 pairTy
-      fg = MkFnGraph 0 "escape_ret" arrTy 0
-        [ widenSize 0 6
-        , bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
-        , (mkTermNode 2 0 [1] InstReturn).node
-        , bindNode 4 (TSum 1) 1 [3, 3] (InstCon 1 0 FreshCell)
-        , (mkTermNode 5 1 [4] InstReturn).node
-        ]
-        [ MkRegionNode 0 Nothing  RgnFnBody    [sizeArg 6] [] [1] 2
-        , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 3 i64Ty Borrow] [] [4] 5
-        ]
-  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
-
--- The view belongs to its producer and cannot escape by call.
-mkEscapeViewMod : UIRModule
-mkEscapeViewMod =
-  let pairTy = TSum 1
-      arrTy  = TArray 1 pairTy
-      sink = MkFnGraph 0 "sink" i64Ty 0
-        [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 7))
-        , (mkTermNode 2 0 [1] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 arrTy Borrow] [] [] 2 ]
-      fg = MkFnGraph 1 "escape_view" i64Ty 0
-        [ bindNode 1 arrTy  0 [0]          (InstArrayBuild 1 1)
-        , bindNode 2 i64Ty  0 []           (InstConst (CBits W64 Signed 0))
-        , bindNode 3 i64Ty  0 []           (InstConst (CBits W64 Signed 1))
-        , bindNode 4 arrTy  0 [1, 2, 0, 3] (InstArrayView 1)
-        , bindNode 5 i64Ty  0 [4]          (InstCall 0)
-        , (mkTermNode 6 0 [5] InstReturn).node
-        , bindNode 8 (TSum 1) 1 [7, 7]       (InstCon 1 0 FreshCell)
-        , (mkTermNode 9 1 [8] InstReturn).node
-        ]
-        [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] [1, 4, 5] 6
-        , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 7 i64Ty Borrow] [] [8]    9
-        ]
-  in moduleOf 1 [(1, [[i64Ty, i64Ty]])] [] [fg, sink]
-
--- G5: Whole element `arr[0]` escapes via `OpReturn` (no `OpField` projection)
-mkEscapeElemMod : UIRModule
-mkEscapeElemMod =
-  let pairTy = TSum 1
-      arrTy  = TArray 1 pairTy
-      fg = MkFnGraph 0 "escape_elem" pairTy 0
-        [ widenSize 0 8
-        , bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
-        , bindNode 2 i64Ty  0 []     (InstConst (CBits W64 Signed 0))
-        , bindNode 3 pairTy 0 [1, 2] InstArrayIndex
-        , (mkTermNode 4 0 [3] InstReturn).node
-        , bindNode 6 (TSum 1) 1 [5, 5] (InstCon 1 0 FreshCell)
-        , (mkTermNode 7 1 [6] InstReturn).node
-        ]
-        [ MkRegionNode 0 Nothing  RgnFnBody    [sizeArg 8] [] [1, 3] 4
-        , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 5 i64Ty Borrow] [] [6]    7
-        ]
-  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
-
--- G6: Impure `OpArrayBuild` body (IO `OpExtCall` inside builder -> must preserve eager order!)
-mkImpureBodyMod : UIRModule
-mkImpureBodyMod =
-  let pairTy = TSum 1
-      arrTy  = TArray 1 pairTy
-      fg = MkFnGraph 0 "impure_build" i64Ty 0
-        [ widenSize 0 10
-        , bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
-        , bindNode 2 i64Ty  0 []     (InstConst (CBits W64 Signed 0))
-        , bindNode 3 pairTy 0 [1, 2] InstArrayIndex
-        , bindNode 4 i64Ty  0 [3]    (InstField 1 0 0)
-        , (mkTermNode 5 0 [4] InstReturn).node
-        -- Rgn 1 has an IO side effect (`SymIoPutS`)!
-        , bindNode 7 TUnit  1 [6]    (InstExtCall (BuiltinCall SymIoPutS))
-        , bindNode 8 (TSum 1) 1 [6, 6] (InstCon 1 0 FreshCell)
-        , (mkTermNode 9 1 [8] InstReturn).node
-        ]
-        [ MkRegionNode 0 Nothing  RgnFnBody    [sizeArg 10] [] [1, 3, 4] 5
-        , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 6 i64Ty Borrow] [] [7, 8]    9
-        ]
-  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
-
 mkMixedLocalAndEscapeMod : UIRModule
 mkMixedLocalAndEscapeMod =
   let pairTy = TSum 1
@@ -813,8 +680,6 @@ mkRank2GridMod input =
         ]
   in moduleOf 0 [(1, [[TF64, TF64, TF64]])] [] [fg]
 
--- Complete Verification Runner
-
 checkSizes : UIRModule -> String -> (Integer -> Integer) -> List Integer -> Tested ()
 checkSizes m name term = traverse_ check
   where
@@ -850,7 +715,7 @@ runSoAUnboxSuite = do
   clsMsgs <- testClassifierAndSearch
 
   let dotPre = mkDotProductF64Mod
-  _ <- assertOk "dot_pairs pre-pass verify" (verifyMod PhPostDefunc dotPre)
+  _ <- assertOk "dot_pairs pre-pass verify" (verifyModule PhPostDefunc noImports dotPre)
   dotPreFn <- findFn "dot_pairs" dotPre
   rDotPre <- assertEq "dot_pairs pre-pass: 1 OpCon in ArrayBody, 2 OpField, GPU=False"
                (1, 2, False)
@@ -887,18 +752,7 @@ runSoAUnboxSuite = do
   (linPost, _, rLin) <- checkLinear mkLinearBuildDropMod [mkVBits W64 Signed 6] 171
   _ <- assertEq "unbounded count retains the managed allocation limit" True (linPost == mkLinearBuildDropMod)
 
-  let negCases : List (String, UIRModule) =
-        [ ("escape_call",  mkEscapeCallMod)
-        , ("escape_ret",   mkEscapeReturnMod)
-        , ("escape_elem",  mkEscapeElemMod)
-        , ("impure_build", mkImpureBodyMod)
-        , ("unbounded i64 axes", mkRank2GridMod Nothing)
-        , ("overflowing product of individually bounded axes", mkRank2GridMod (Just W32))
-        ]
-  declines <- checkNegatives negCases
-  ext <- refused "undeclared array import" OpExtCall mkEscapeExtCallMod
-  view <- refused "array view escaping through a call" OpCall mkEscapeViewMod
-  let negMsgs = ext :: view :: declines
+  negMsgs <- checkEscapes decline mkRank2GridMod
 
   (mixPost, mixPostFn, mixSt) <- probeColumns mkMixedLocalAndEscapeMod
   rMix <- assertEq "mixed function: unboxes local (2 cols), safely declines escaping (1 OpCon kept)"
@@ -951,20 +805,7 @@ runSoAUnboxSuite = do
 
   Right (clsMsgs ++ [rDotPre, rDotPost, rSax, rNb, rN32, rEv, rLin] ++ negMsgs ++ [rMix, rCh, rWh, rLbo, rG2, rIdem])
   where
-    refused : String -> Op -> UIRModule -> Tested String
-    refused name op m = case verifyMod PhPostDefunc m of
-      Left (ErrInFunction fn (ErrTypeMismatch u _)) => do
-        f <- findFn fn m
-        Just n <- pure (lookupNode u f.nodes) | Nothing => Left (Broken ("unknown operand in " ++ name))
-        assertEq ("rejected " ++ name) (m.entryName,op) (fn,n.op)
-      Left e => Left (Refused ("unrelated refusal for " ++ name) e)
-      Right _ => Left (Broken ("admitted " ++ name))
-
-    checkNegatives : List (String, UIRModule) -> Tested (List String)
-    checkNegatives [] = Right []
-    checkNegatives ((nm, m) :: rest) = do
+    decline : String -> UIRModule -> Tested String
+    decline nm m = do
       (out, _, st) <- probeColumns m
-      msg <- assertEq (nm ++ " safely declined (untouched, declined=1)")
-               (MkSoAStats 0 0 0 0 1, True) (st, out == m)
-      rs <- checkNegatives rest
-      Right (msg :: rs)
+      assertEq (nm ++ " safely declined (untouched, declined=1)") (MkSoAStats 0 0 0 0 1, True) (st, out == m)

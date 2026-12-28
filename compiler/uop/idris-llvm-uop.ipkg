@@ -19,10 +19,12 @@ modules
   , UOp.LowerProofs
   , UOp.Proof.Layout, UOp.Proof.Targets, UOp.Proof.Quant
   , UOp.Schedule.Test
-  , UOp.Pass.DivConstTest, UOp.Pass.AegraphTest, UOp.Pass.SoAUnboxTest, UOp.Pass.DropSpecTest
+  , UOp.Pass.DivConstTest, UOp.Pass.AegraphTest, UOp.Pass.DropSpecTest
+  , UOp.Pass.SoAUnboxTest.Escapes, UOp.Pass.SoAUnboxTest
   , UOp.Pass.TailTrmcTest, UOp.Pass.TestOpt, UOp.Pass.TestInline, UOp.Pass.TestPipe
   , UOp.Pass.TestWave3
   , UOp.Pass.Pipeline.Steps
-  , UOp.Pass.SweepClients, UOp.Pass.Test
+  , UOp.Pass.SweepClients.Contracts, UOp.Pass.SweepClients.Occurrences
+  , UOp.Pass.SweepClients.Transfer, UOp.Pass.SweepClients, UOp.Pass.Test
   , UOp.Emit.PTX.BlackwellTest
   , UOp.Examples, UOp.BoundsCheck, UOp.Main

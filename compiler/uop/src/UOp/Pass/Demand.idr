@@ -65,7 +65,7 @@ discoverDemands src imports {same=Refl} p0 linked =
       ok <- linkProgram p
       let 0 sameGraph = openedGraph PhPostDefunc imports (demandProgram d) exact
       Right (Pass.Revised (Measured p d (sym sameGraph) ok)
-            (carrierRevision before ok (replace {p=CarrierStep m} (sym sameGraph) step)))
+            (recordStep (CarrierImage before ok (replace {p=CarrierStep m} (sym sameGraph) step))))
 
     lower : (d : Demands) -> (0 exact : demandProgram d = programModule p0) ->
             Either VerifyError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc

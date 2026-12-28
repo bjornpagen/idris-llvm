@@ -13,7 +13,6 @@ import Data.SortedSet
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
-import UOp.Effects
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -22,7 +21,7 @@ import UOp.Types
 import UOp.Pass.Body
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
-import UOp.Pass.Carrier
+import UOp.Pass.Tail.Progress
 import UOp.Pass.ExpandReuse
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
@@ -31,8 +30,6 @@ import UOp.Pass.TailTrmc
 
 %hide Prelude.(>>)
 %default total
-
--- Tail pass statistics
 
 public export
 record TailStats where
@@ -339,201 +336,37 @@ closeFold wanted seed g = do
     | IsFalse _ => Nothing
   pure (LoweredFold result abi done)
 
--- 2b. Boolean associative/commutative foldr loops (`BoolOr` / `BoolAnd`)
---
--- Handles self-recursive boolean functions where a self-call is followed by
--- pure/read-only work and combined at a single exit with `where(b, True, r)`
--- (`BoolOr`) or `where(b, r, False)` (`BoolAnd`). When all parameters are
--- borrowed or scalar and recursion is structurally decreasing on a sum
--- argument, lowers directly to a short-circuiting `RgnLoop` with no extra
--- accumulator; otherwise lowers to an accumulator `RgnLoop`.
-
-data BoolAccumOp = BoolOr | BoolAnd
-
-Eq BoolAccumOp where
-  BoolOr  == BoolOr  = True
-  BoolAnd == BoolAnd = True
-  _ == _ = False
-
-boolAbsorbing : BoolAccumOp -> Bool
-boolAbsorbing BoolOr  = True
-boolAbsorbing BoolAnd = False
-
+-- For both x || r and x && r the absorbing bit determines the operation,
+-- its identity and the short-circuit branch. The recursive input may
+-- occur on either side of the combiner.
 data ExitScan = NoExit | OneExit UOpNode | BlockedExit
 
 record BoolArm where
   constructor MkBoolArm
-  op     : BoolAccumOp
+  absorbing : Bool
   call   : UOpNode
   retNd  : UOpNode
   comb   : UOpNode
   peer   : UOpId
 
--- A discardable query of the world can still change across a call.
-immutableValuesST : UIRModule -> ST s (Ty -> Bool)
-immutableValuesST m = do
-  let reuseDeps = \sm => inspectSum (FirstOrder SharedCall) (\sid, ids => Just (sid :: ids)) sm []
-  good <- filterListST !(closedSumsST reuseDeps (moduleTypeEnvOf m) []) (map fst m.sums)
-  let keys = ranks id good
-  pure (\t => isJust (inspectTy (FirstOrder SharedCall) (\sid, _ => () <$ lookupKey sid keys) t ()))
-
-safeBuiltin : BuiltinSym -> Bool
-safeBuiltin b = canEliminate (builtinExtSym b).effects && elem b
-  [ SymBigAdd, SymBigSub, SymBigMul, SymBigNeg, SymBigAnd, SymBigOr, SymBigXor, SymBigCmp
-  , SymBigPred, SymNatFromBig, SymBigFromIntS, SymBigFromIntU, SymBigToInt, SymBigToDouble
-  , SymBigFromStr, SymSmallWord, SymStrLength, SymStrBytesLength, SymStrScalarBytes, SymStrCmp
-  , SymStrConcat, SymStrReverse, SymStrToInt, SymStrToDouble ]
-
-data Mobility = StableRead | ReadsState | LocalCredits
-
-combineReads : Mobility -> Mobility -> Mobility
-combineReads StableRead x = x
-combineReads ReadsState LocalCredits = LocalCredits
-combineReads ReadsState _ = ReadsState
-combineReads LocalCredits _ = LocalCredits
-
-localRead : Instruction -> Maybe Mobility
-localRead ins = case ins of
-  InstConst _ => Just StableRead
-  InstAlu op => if aluRequiresNonZero op then Nothing else Just StableRead
-  InstCast c => if castNeedsFinite c then Nothing else Just StableRead
-  InstWhere => Just StableRead
-  InstTag => Just StableRead
-  InstField _ _ _ => Just StableRead
-  InstDup => Just LocalCredits
-  InstDrop DropFull => Just LocalCredits
-  InstCon _ _ FreshCell => Just StableRead
-  InstCon _ _ StaticCell => Just StableRead
-  InstSwitch _ _ => Just StableRead
-  InstJump _ => Just StableRead
-  InstReturn => Just StableRead
-  InstExtCall (BuiltinCall bs) =>
-    let sym = builtinExtSym bs
-    in if not (canEliminate sym.effects) then Nothing else case sym.mem of
-      MemWrite => Nothing
-      MemRead => Just (if safeBuiltin bs then StableRead else ReadsState)
-      _ => Just StableRead
-  _ => Nothing
-
--- Track one column through an entire call component. A step either takes
--- a proper field or forwards the argument. Removing the strict steps must
--- leave a DAG, so every trip around the component consumes a constructor.
-record Transfers (0 s : Type) where
-  constructor Edges
-  source : Nat
-  params : List BlockArg
-  nodes : STMap UOpId s UOpNode
-  calls : List (Nat, List UOpId)
-
-descending : List (Transfers s) -> ST s Bool
-descending [] = pure True
-descending rows@(first :: _) = anyListST column (indexFrom 0 first.params)
-  where
-    step : STIdTable Nat s (List Nat) -> Nat -> Transfers s -> UOpId -> Nat ->
-           (Nat, List UOpId) -> ST s Bool
-    step same k row p sid (dest, inputs) = do
-      let u :: _ = drop k inputs | [] => pure False
-      let False = u == p
-            | True => ifST (row.source == dest) (pure False) (modifyIdTable same row.source (dest ::) >> pure True)
-      Just nd <- lookupST row.nodes u | Nothing => pure False
-      pure (case (nd.instr, nd.src) of
-        (InstField from _ _, [x]) => from == sid && x == p
-        _ => False)
-
-    column : (Nat, BlockArg) -> ST s Bool
-    column (k, a) = do
-      let TSum _ = a.argTy | _ => pure False
-      same <- newSTIdTable (length rows) (the (List Nat) [])
-      True <- allListST (\row => do
-        let b :: _ = drop k row.params | [] => pure False
-        let TSum sid = b.argTy | _ => pure False
-        allListST (step same k row b.argId sid) row.calls) rows | False => pure False
-      ifST (null (drop 1 rows)) (pure True)
-        (map (allList (\case [_] => True; _ => False)) (strongComponentsST same))
-
-data Progress = Unproven | Inside Nat | Returns Mobility
-
-returned : STIdTable FnId s Progress -> FnId -> ST s (Maybe Mobility)
-returned facts fn = do
-  Just (Returns reads) <- readIdTable facts fn | _ => pure Nothing
-  pure (Just reads)
-
-finiteTransfers : FnGraph -> Bool
-finiteTransfers f = not (any (\r => r.kind == RgnLoop) f.regions) &&
-                    (not (any (\n => n.op == OpJump) f.nodes) || acyclicTransfers f)
-
--- Consume the existing sink-first order. No unresolved dependency counts
--- as a return, even when every call into it is a tail transfer.
-computeTotalPureFnsST : UIRModule -> STCallGraph s -> ST s (STIdTable FnId s Progress)
-computeTotalPureFnsST mod cg = do
-  facts <- newSTIdTable mod.nextFn Unproven
-  let True = any (\f => f.retTy == TBool && any (\n => n.instr == InstCall f.fnId) f.nodes) mod.fns
-        | False => pure facts
-  bodies <- indexFnsST mod
-  forEachST cg.sccs $ \ids => do
-    Just fs <- mapStrictST (lookupST bodies) ids | Nothing => pure ()
-    let group = indexFrom 0 fs
-    forEachST group (\(k,f) => writeIdTable facts f.fnId (Inside k))
-    answer <- solve facts StableRead [] group
-    forEachST ids (\id => writeIdTable facts id answer)
-  pure facts
-  where
-    scan : STIdTable FnId s Progress -> Mobility -> List (Nat, List UOpId) ->
-           List UOpNode -> ST s (Maybe (Mobility, List (Nat, List UOpId)))
-    scan _ m calls [] = pure (Just (m, calls))
-    scan facts m calls (n :: ns) = case directCall n of
-      Just edge => do
-        status <- readIdTable facts edge.callee
-        case status of
-          Just (Inside k) => scan facts m ((k, n.src) :: calls) ns
-          Just (Returns r) => scan facts (combineReads m r) calls ns
-          _ => pure Nothing
-      Nothing => case localRead n.instr of
-        Just r => scan facts (combineReads m r) calls ns
-        Nothing => pure Nothing
-
-    solve : STIdTable FnId s Progress -> Mobility -> List (Transfers s) -> List (Nat, FnGraph) -> ST s Progress
-    solve _ m rows [] = do
-      True <- descending rows | False => pure Unproven
-      pure (Returns m)
-    solve facts m rows ((k,f) :: fs) = do
-      Just (reads, calls) <- scan facts m [] f.nodes | Nothing => pure Unproven
-      let True = finiteTransfers f | False => pure Unproven
-      let False = null calls | True => ifST (null rows && null fs) (pure (Returns reads)) (pure Unproven)
-      let Just root = fastRootRegion f | Nothing => pure Unproven
-      ns <- loadNodeTblST f.nodes
-      solve facts reads (Edges k root.args ns calls :: rows) fs
-
-matchBoolWhereST : STFnArena s -> UOpNode -> UOpId -> ST s (Maybe (BoolAccumOp, UOpId))
+matchBoolWhereST : STFnArena s -> UOpNode -> UOpId -> ST s (Maybe (Bool, UOpId))
 matchBoolWhereST arena comb callId = case (comb.instr, comb.ty, comb.src) of
-  (InstWhere, TBool, [x, y, z]) => do
-    my <- lookupNodeST arena y
-    mz <- lookupNodeST arena z
-    case my of
-      Just yn => case yn.instr of
-        InstConst (CBool True) =>
-          if x == callId then pure (Just (BoolOr, z))
-          else if z == callId then pure (Just (BoolOr, x))
-          else pure Nothing
-        _ => checkAnd mz x y
-      Nothing => checkAnd mz x y
+  (InstWhere, TBool, [x,y,z]) => do
+    let other : Bool -> UOpId -> Maybe (Bool, UOpId)
+        other bit v = if x == callId then Just (bit,v) else if v == callId then Just (bit,x) else Nothing
+    Just (InstConst (CBool True)) <- map (map (.instr)) (lookupNodeST arena y)
+      | _ => do
+          Just (InstConst (CBool False)) <- map (map (.instr)) (lookupNodeST arena z) | _ => pure Nothing
+          pure (other False y)
+    pure (other True z)
   _ => pure Nothing
-  where
-    checkAnd : Maybe UOpNode -> UOpId -> UOpId -> ST s (Maybe (BoolAccumOp, UOpId))
-    checkAnd (Just zn) x y = case zn.instr of
-      InstConst (CBool False) =>
-        if x == callId then pure (Just (BoolAnd, y))
-        else if y == callId then pure (Just (BoolAnd, x))
-        else pure Nothing
-      _ => pure Nothing
-    checkAnd Nothing _ _ = pure Nothing
 
 stmtsAfter : UOpId -> List UOpId -> List UOpId
 stmtsAfter _ [] = []
 stmtsAfter target (u :: us) = if u == target then us else stmtsAfter target us
 
-lowerBoolAccumInFnST : LayoutTable -> (Ty -> Bool) -> STIdTable FnId s Progress -> FnGraph -> ST s (Maybe FnGraph)
-lowerBoolAccumInFnST layouts plain totalFns fg = do
+lowerBoolAccumInFnST : LayoutTable -> Motion s -> FnGraph -> ST s (Maybe FnGraph)
+lowerBoolAccumInFnST layouts motion fg = do
   let True = fg.retTy == TBool && not (any (\r => r.kind == RgnLoop || isValueSubRgnKind r.kind) fg.regions)
              && not (any (\n => elem n.op [OpHole, OpFrameOp, OpTailCall]) fg.nodes)
       | False => pure Nothing
@@ -546,25 +379,7 @@ lowerBoolAccumInFnST layouts plain totalFns fg = do
   rCap <- readSTRef arena.nextRgn
   uses <- countNodeUsesTableST nCap fg.nodes
   returns <- computeFnRetRgnsST arena.rgnMap fg.regions rCap
-  -- The closed call group cannot mutate, allocate a mutable object or
-  -- inspect reference counts. Borrowed roots pin their mutable descendants
-  -- throughout the fold, including across a helper returning a projection.
-  reads <- returned totalFns fg.fnId
-  let safe = case reads of
-        Nothing => False
-        Just LocalCredits => allList (\a => a.argMode == Borrow || plain a.argTy) body.args
-        _ => True
-  let True = safe || finiteTransfers fg | False => pure Nothing
-  let permit : Maybe Mobility -> Bool
-      permit Nothing = False
-      permit (Just StableRead) = True
-      permit (Just ReadsState) = safe
-      permit (Just LocalCredits) = safe
-      canMove : STSet RegionId s -> UOpNode -> ST s Bool
-      canMove inside nd = case nd.instr of
-        InstJump to => testBitST inside to
-        InstCall fn => map permit (returned totalFns fn)
-        _ => pure (permit (localRead nd.instr))
+  Just (safe, canMove) <- moveAcrossCallST motion fg body | Nothing => pure Nothing
   let checkCall : UOpNode -> ST s (Maybe BoolArm)
       checkCall c = do
         Just 1 <- readIdTable uses c.nodeId | _ => pure Nothing
@@ -591,12 +406,12 @@ lowerBoolAccumInFnST layouts plain totalFns fg = do
         Just 1 <- readIdTable uses combId | _ => pure Nothing
         Just comb <- lookupNodeST arena combId | Nothing => pure Nothing
         let True = comb.home == retNd.home | False => pure Nothing
-        Just (op, peer) <- matchBoolWhereST arena comb c.nodeId | Nothing => pure Nothing
-        pure (Just (MkBoolArm op c retNd comb peer))
+        Just (bit, peer) <- matchBoolWhereST arena comb c.nodeId | Nothing => pure Nothing
+        pure (Just (MkBoolArm bit c retNd comb peer))
   Just arms <- mapStrictST checkCall selfCalls | Nothing => pure Nothing
   let first :: rest = arms | [] => pure Nothing
-  let op = first.op
-  let True = all (\a => a.op == op) rest | False => pure Nothing
+  let absorbing = first.absorbing
+  let True = all (\a => a.absorbing == absorbing) rest | False => pure Nothing
   -- A call can rely on a local owner until it returns. The replacement
   -- jump must support every loan after those credits have gone away.
   let support = prepareSplit layouts fg
@@ -609,12 +424,11 @@ lowerBoolAccumInFnST layouts plain totalFns fg = do
   -- The call closure already checked shrinking on these same self edges.
   -- No tail transfers or pre-existing loops reach this point.
   let borrowOnly = all (\a => a.argMode == Borrow || not (isTrackedLayoutTy a.argTy layouts)) body.args
-  let absorbing = boolAbsorbing op
+  removed <- newSTBitSet nCap
   ifST (borrowOnly && safe)
     (do root <- allotST arena.nextRgn
         enterLoopST arena root body [] []
         let loopR = body.rgnId
-        removed <- newSTBitSet nCap
         forEachST arms (\arm => do
           rHit <- allotST arena.nextRgn
           rMiss <- allotST arena.nextRgn
@@ -626,11 +440,9 @@ lowerBoolAccumInFnST layouts plain totalFns fg = do
           let swKey : Integer = if absorbing then 1 else 0
           putNodeST arena (mkTermNode arm.retNd.nodeId arm.retNd.home [arm.peer] (InstSwitch [(swKey, rHit)] rMiss)).node
           setBitST removed arm.call.nodeId
-          setBitST removed arm.comb.nodeId)
-        Just <$> compactFnArenaST arena removed)
+          setBitST removed arm.comb.nodeId))
     (do lp <- wrapFnBodyInStateLoopST arena body (IdentityValue (CBool (not absorbing)) Owned)
         changed <- newSTBitSet rCap
-        removed <- newSTBitSet nCap
         let inputs : RegionId -> UOpId -> ST s (UOpId, UOpId)
             inputs rid peer = do
               k <- appendFreshPureST arena TBool rid [] (InstConst (CBool absorbing))
@@ -642,8 +454,8 @@ lowerBoolAccumInFnST layouts plain totalFns fg = do
           setBitST changed arm.retNd.home
           setBitST removed arm.call.nodeId)
         rewriteStateLoopExitsST arena returns lp (testBitST changed) []
-          (\rid, val, _ => do (x, y) <- inputs rid val; appendFreshPureST arena TBool rid [lp.loopStateId, x, y] InstWhere)
-        Just <$> compactFnArenaST arena removed)
+          (\rid, val, _ => do (x, y) <- inputs rid val; appendFreshPureST arena TBool rid [lp.loopStateId, x, y] InstWhere))
+  Just <$> compactFnArenaST arena removed
 
 -- Every lowering and the TRMC decline note require a direct self edge.
 -- Include tail transfers even when the SCC projection omits them.
@@ -811,8 +623,7 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
     forSuspendingST cg (\scc => case scc of
       _ :: _ :: _ => forEachST scc (setBitST multi)
       _ => pure ())
-    totalFns <- computeTotalPureFnsST mod1 cg
-    plain <- immutableValuesST mod1
+    motion <- computeMotionST mod1 cg
     labels <- newSTRef (moduleLabels mod1)
     next <- newSTRef mod1.nextFn
     workers <- newSTRef (the (List (FnId, List FnGraph)) [])
@@ -840,7 +651,7 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
             Nothing => do
               Nothing <- lowerAccumInFnST CountedResult f | Just (_, g) => emit ({ accumLoopsLowered $= S }) g
               False <- pure inMulti | True => pure Nothing
-              Nothing <- lowerBoolAccumInFnST layouts plain totalFns f | Just g => emit ({ accumLoopsLowered $= S }) g
+              Nothing <- lowerBoolAccumInFnST layouts motion f | Just g => emit ({ accumLoopsLowered $= S }) g
               maybe (pure Nothing) (emit ({ selfLoopsLowered $= S })) !(lowerSelfST f edge)
     Right done <- selectBodies {stable = \f => recurs f = False} {task = \f => Recurrent f} mod1 tailGate lower
       | Left err => pure (Left err)

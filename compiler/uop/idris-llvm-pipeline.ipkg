@@ -21,17 +21,25 @@ modules
   , UOp.Proofs.Pass.InlineUtil, UOp.Proofs.Pass.SoAUnboxTypes
   , Front
   , UOp.Request
-  , UOp.Pass.STDbm, UOp.Pass.OptNotes, UOp.Pass.Layout, UOp.Pass.DefuncTypes
+  , UOp.Pass.STDbm, UOp.Pass.OptNotes
+  , UOp.Pass.Layout.Representation, UOp.Pass.Layout.Plan, UOp.Pass.Layout, UOp.Pass.DefuncTypes
   , UOp.Pass.DefuncGraph, UOp.Pass.DefuncLift, UOp.Pass.DefuncCollect, UOp.Pass.Defunc
   , UOp.Pass.Suspension, UOp.Pass.InlineUtil, UOp.Pass.InlineGraph, UOp.Pass.InlineScore
   , UOp.Pass.InlineFold, UOp.Pass.InlineClone, UOp.Pass.InlineMemo, UOp.Pass.InlineCaf
-  , UOp.Pass.InlineEnv, UOp.Pass.Body, UOp.Pass.Carrier, UOp.Pass.Demand, UOp.Pass.Inline
+  , UOp.Pass.InlineEnv, UOp.Pass.Body, UOp.Pass.Carrier, UOp.Pass.Demand
+  , UOp.Pass.Inline.Joins, UOp.Pass.Inline.Workers, UOp.Pass.Inline
   , UOp.Pass.Transition
   , UOp.Pass
-  , UOp.Pass.Sweep, UOp.Pass.Zone, UOp.Pass.Dce, UOp.Pass.Rewrite, UOp.Pass.StrWriter
+  , UOp.Pass.Sweep.Index, UOp.Pass.Sweep.Definitions, UOp.Pass.Sweep.Pull
+  , UOp.Pass.Sweep.Promotion, UOp.Pass.Sweep.Edits, UOp.Pass.Sweep.Transfer, UOp.Pass.Sweep
+  , UOp.Pass.Zone, UOp.Pass.Dce
+  , UOp.Pass.Rewrite.Split, UOp.Pass.Rewrite.Body, UOp.Pass.Rewrite, UOp.Pass.StrWriter
   , UOp.Pass.SoAUnboxTypes, UOp.Pass.SoAUnboxPlan, UOp.Pass.SoAUnbox, UOp.Pass.ArraysFuse
   , UOp.Pass.Rangeify, UOp.Pass.StaticPromote, UOp.Pass.Borrow, UOp.Pass.PerceusLive
-  , UOp.Pass.Perceus, UOp.Pass.DropSpec, UOp.Pass.ExpandReuse, UOp.Pass.TailLoop
-  , UOp.Pass.Destination, UOp.Pass.TailTrmc, UOp.Pass.Tail, UOp.Pass.FoldState
+  , UOp.Pass.Perceus.Uniqueness, UOp.Pass.Perceus, UOp.Pass.DropSpec
+  , UOp.Pass.ExpandReuse.Ledger, UOp.Pass.ExpandReuse, UOp.Pass.TailLoop
+  , UOp.Pass.Destination, UOp.Pass.TailTrmc, UOp.Pass.Tail.Progress, UOp.Pass.Tail, UOp.Pass.FoldState
   , UOp.Pass.FoldWorker, UOp.Pass.FoldPlan, UOp.Pass.Counted, UOp.Pass.FrameTransform
-  , UOp.Pass.FrameCycles, UOp.Pass.FrameCredits, UOp.Pass.DirectResult, UOp.Pass.Pipeline
+  , UOp.Pass.FrameCycles, UOp.Pass.FrameCredits
+  , UOp.Pass.DirectResult.Transfer, UOp.Pass.DirectResult.Certificate, UOp.Pass.DirectResult
+  , UOp.Pass.Pipeline

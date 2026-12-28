@@ -13,6 +13,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Proofs.Alu
 import UOp.Typed
 import UOp.Types
 import UOp.Value
@@ -194,22 +195,13 @@ public export
    isSendTy UOp.Types.emptyTypeEnv (TFin 5) = True)
 localOnlyRejectsLinear = (Refl, Refl, Refl, Refl, Refl)
 
-0 decEqReflWidth : (w : Width) -> decEqWidth w w = Yes Refl
-decEqReflWidth w with (decEqWidth w w)
-  _ | Yes Refl = Refl
-  _ | No  neq  = void (neq Refl)
-
-0 boolTrueRestore : (x : Bool) -> (0 ok : x = True) -> x = True
-boolTrueRestore True  _    = Refl
-boolTrueRestore False Refl impossible
-
 public export
 0 foldCastUIntFinOutOfRange :
   (b : Bits64) -> {auto 0 valid : ValidFinBound b} ->
   (n : Integer) -> (rawBits (bitsWord (finBoundWidth b) n) < cast b) = False ->
   foldCast CastBitcast (TFin b) (CBits (finBoundWidth b) Unsigned n) = Nothing
 foldCastUIntFinOutOfRange b {valid} n oob =
-  rewrite decEqReflWidth (finBoundWidth b) in
+  rewrite decEqRefl decEqWidth (finBoundWidth b) in
   rewrite boolTrueRestore (isValidFinBound b) valid in
   rewrite oob in Refl
 
@@ -220,7 +212,7 @@ public export
   foldCast CastBitcast (TFin b) (CBits (finBoundWidth b) Unsigned n) =
   Just (CFin b (cast (rawBits (bitsWord (finBoundWidth b) n))))
 foldCastUIntFinInRange b {valid} n ok =
-  rewrite decEqReflWidth (finBoundWidth b) in
+  rewrite decEqRefl decEqWidth (finBoundWidth b) in
   rewrite boolTrueRestore (isValidFinBound b) valid in
   rewrite ok in Refl
 

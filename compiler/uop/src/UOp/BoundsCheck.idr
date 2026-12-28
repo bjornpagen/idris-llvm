@@ -87,8 +87,8 @@ privateImport _ = False
 graphs : List (String, Nat)
 graphs =
   [ ("ArraysFuse", 1), ("Borrow", 2), ("Counted", 1), ("Dce", 2), ("Defunc", 1), ("DefuncCollect", 1)
-  , ("DefuncGraph", 2), ("DefuncLift", 4), ("Demand", 2), ("ExpandReuse", 1), ("FoldPlan", 1), ("FoldWorker", 1)
-  , ("FrameCycles", 1), ("Inline", 2), ("InlineCaf", 1), ("InlineClone", 1), ("InlineEnv", 2), ("InlineFold", 2)
+  , ("DefuncGraph", 2), ("DefuncLift", 4), ("Demand", 2), ("ExpandReuse/Ledger", 1), ("FoldPlan", 1), ("FoldWorker", 1)
+  , ("FrameCycles", 1), ("Inline", 1), ("Inline/Joins", 1), ("InlineCaf", 1), ("InlineClone", 1), ("InlineEnv", 2), ("InlineFold", 2)
   , ("InlineGraph", 4), ("InlineMemo", 1), ("InlineUtil", 2), ("Perceus", 2), ("Pipeline", 2), ("Rewrite", 1)
   , ("RewritePure", 2), ("SoAUnbox", 1), ("StaticPromote", 1), ("StrWriter", 1), ("Suspension", 1), ("Sweep", 1)
   , ("Tail", 2), ("TailLoop", 2) ]

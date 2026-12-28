@@ -26,11 +26,6 @@ import UOp.Wire
 
 %default total
 
-0 decEqRefl : {0 a : Type} -> (dec : (x, y : a) -> Dec (x = y)) -> (x : a) -> dec x x = Yes Refl
-decEqRefl dec x with (dec x x)
-  _ | Yes Refl = Refl
-  _ | No neq   = void (neq Refl)
-
 -- Round trips. Each walks the value once, compares its strings, characters,
 -- integers and 64-bit words with what their digits give back, and returns the
 -- proof that the whole value is read back, or the constant that is not.
