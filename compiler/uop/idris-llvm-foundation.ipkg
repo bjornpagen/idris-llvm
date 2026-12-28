@@ -1,0 +1,23 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-llvm-foundation
+version = 0.2.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+
+sourcedir = "src"
+builddir = "build/foundation"
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-hash
+opts = "--total"
+
+modules
+  = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Op, UOp.Typed, UOp.Refusal
+  , UOp.Id
+  , UOp.Id.Numbered
+  , UOp.Switch, UOp.HashName, UOp.Arena, UOp.Value, UOp.Digits, UOp.Wire, UOp.Contract, UOp.Rust
+  , UOp.Props, UOp.TargetProofs
+  , Front.Diag
+  , Front.Prims.Types
+  , Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise
+  , Front.Builder
+  , UOp.Pass.STTables, UOp.Pass.RewritePure, UOp.Pass.DivConst

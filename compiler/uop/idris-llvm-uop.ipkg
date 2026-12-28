@@ -7,158 +7,22 @@ authors = "Bjorn Pagen"
 license = "0BSD"
 
 sourcedir = "src"
-depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-hash
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-llvm-foundation, idris-llvm-pipeline, idris-llvm-emit, idris-llvm-device, idris-hash
 main = UOp.Main
 executable = uop-check
 opts = "--total"
 
 modules
-  = UOp.Bits
-  , UOp.Effects
-  , UOp.Types
-  , UOp.ExtSym
-  , UOp.Module
-  , UOp.Op
-  , UOp.Typed
-  , UOp.Refusal
-  , UOp.Switch
-  , UOp.HashName
-  , UOp.DisplayName
-  , UOp.Id
-  , UOp.Id.Numbered
-  , UOp.Arena
-  , UOp.Value
-  , UOp.Digits
-  , UOp.Wire
-  , UOp.Contract
-  , UOp.Rust
-  , UOp.Codec
-  , Front.Diag, Front.Prims.Types, Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise, Front.Builder
-  , Front, UOp.Request
-  , UOp.Decide
-  , UOp.DecideTest
-  , UOp.Check
-  , UOp.Eval
-  , UOp.Props
-  , UOp.Proofs
-  , UOp.Proofs.Eval, UOp.Proofs.Value, UOp.Proofs.Props, UOp.Proofs.Wire
-  , UOp.Proofs.TargetProofs, UOp.Proofs.Schedule.Legality, UOp.Proofs.Schedule.Physical
-  , UOp.Proofs.Pass.STTables, UOp.Proofs.Pass.Layout, UOp.Proofs.Pass.Sweep
-  , UOp.Proofs.Pass.InlineUtil, UOp.Proofs.Pass.SoAUnboxTypes
-  , UOp.Proofs.Emit.Stack, UOp.Proofs.Emit.Delivery
-  , UOp.Proofs.Emit.LLVM.PieceLayout, UOp.Proofs.Emit.LLVM.Shard
-  , UOp.WireProofs
+  = UOp.Decide, UOp.DecideTest, UOp.Check
+  , UOp.Proofs.TargetProofs
+  , UOp.Proofs.Schedule.Legality, UOp.Proofs.Schedule.Physical
   , UOp.LowerProofs
-  , UOp.TargetProofs
-  , UOp.Proof.Layout
-  , UOp.Proof.TensorCore
-  , UOp.Proof.Targets
-  , UOp.Proof.Quant
-  , UOp.Schedule.Spec
-  , UOp.Schedule.Legality
-  , UOp.Schedule.Apply
-  , UOp.Schedule.Search
-  , UOp.Schedule.Contraction
-  , UOp.Schedule.Physical
+  , UOp.Proof.Layout, UOp.Proof.Targets, UOp.Proof.Quant
   , UOp.Schedule.Test
-  , UOp.Pass.STTables
-  , UOp.Pass.STDbm
-  , UOp.Pass.OptNotes
-  , UOp.Pass.Layout
-  , UOp.Pass.DefuncTypes
-  , UOp.Pass.DefuncGraph
-  , UOp.Pass.DefuncLift
-  , UOp.Pass.DefuncCollect
-  , UOp.Pass.Suspension
-  , UOp.Pass.Defunc
-  , UOp.Pass.InlineUtil
-  , UOp.Pass.InlineGraph
-  , UOp.Pass.InlineScore
-  , UOp.Pass.InlineFold
-  , UOp.Pass.InlineClone
-  , UOp.Pass.InlineMemo
-  , UOp.Pass.InlineCaf
-  , UOp.Pass.InlineEnv
-  , UOp.Pass.Body, UOp.Pass.Carrier, UOp.Pass.Demand
-  , UOp.Pass.Inline
-  , UOp.Pass.Transition
-  , UOp.Pass, UOp.Pass.Sweep
-  , UOp.Pass.Zone
-  , UOp.Pass.RewritePure
-  , UOp.Pass.Dce
-  , UOp.Pass.Rewrite
-  , UOp.Pass.DivConst
-  , UOp.Pass.DivConstTest
-  , UOp.Pass.AegraphTest
-  , UOp.Pass.StrWriter
-  , UOp.Pass.SoAUnboxTypes
-  , UOp.Pass.SoAUnboxPlan
-  , UOp.Pass.SoAUnbox
-  , UOp.Pass.SoAUnboxTest
-  , UOp.Pass.ArraysFuse
-  , UOp.Pass.Rangeify
-  , UOp.Pass.StaticPromote
-  , UOp.Pass.Borrow
-  , UOp.Pass.PerceusLive
-  , UOp.Pass.Perceus
-  , UOp.Pass.DropSpec
-  , UOp.Pass.ExpandReuse
-  , UOp.Pass.DropSpecTest
-  , UOp.Pass.TailLoop
-  , UOp.Pass.Destination
-  , UOp.Pass.TailTrmc
-  , UOp.Pass.TailTrmcTest
-  , UOp.Pass.Tail
-  , UOp.Pass.FoldState
-  , UOp.Pass.FoldWorker
-  , UOp.Pass.FoldPlan
-  , UOp.Pass.DirectResult
-  , UOp.Pass.Counted
-  , UOp.Pass.FrameTransform
-  , UOp.Pass.FrameCycles
-  , UOp.Pass.FrameCredits
-  , UOp.Pass.Pipeline
-  , UOp.Pass.TestOpt
-  , UOp.Pass.TestInline
-  , UOp.Pass.TestPipe
+  , UOp.Pass.DivConstTest, UOp.Pass.AegraphTest, UOp.Pass.SoAUnboxTest, UOp.Pass.DropSpecTest
+  , UOp.Pass.TailTrmcTest, UOp.Pass.TestOpt, UOp.Pass.TestInline, UOp.Pass.TestPipe
   , UOp.Pass.TestWave3
-  , UOp.Pass.Pipeline.Steps, UOp.Pass.SweepClients
-  , UOp.Pass.Test
-  , UOp.Emit.Analysis
-  , UOp.Emit.LLVM.PieceLayout
-  , UOp.Emit.LLVM.Release
-  , UOp.Emit.Error
-  , UOp.Emit.Delivery
-  , UOp.Emit.LLVM.Shard
-  , UOp.Emit.TimeTrace
-  , UOp.Emit.Stack
-  , UOp.Emit.Driver
-  , UOp.Emit.LLVM.Types
-  , UOp.Emit.LLVM.Constants
-  , UOp.Emit.LLVM.RcFast
-  , UOp.Emit.LLVM.Drop
-  , UOp.Emit.LLVM.ScalarOps
-  , UOp.Emit.LLVM.CellOps
-  , UOp.Emit.LLVM.MemoStr
-  , UOp.Emit.LLVM.Loops
-  , UOp.Emit.LLVM.Control
-  , UOp.Emit.LLVM.Contraction
-  , UOp.Emit.LLVM.Module
-  , UOp.Emit.Wasm
-  , UOp.Emit.GpuCommon
-  , UOp.Emit.Metal.Types
-  , UOp.Emit.Metal.Expr
-  , UOp.Emit.Metal.Reduce
-  , UOp.Emit.Metal.Mma
-  , UOp.Emit.Metal.Kernel
-  , UOp.Emit.Metal
-  , UOp.Emit.PTX.Types
-  , UOp.Emit.PTX.Alu
-  , UOp.Emit.PTX.Reduce
-  , UOp.Emit.PTX.Mma
-  , UOp.Emit.PTX.Kernel
+  , UOp.Pass.Pipeline.Steps
+  , UOp.Pass.SweepClients, UOp.Pass.Test
   , UOp.Emit.PTX.BlackwellTest
-  , UOp.Emit.PTX
-  , UOp.Examples
-  , UOp.BoundsCheck
-  , UOp.Main
+  , UOp.Examples, UOp.BoundsCheck, UOp.Main

@@ -8,7 +8,7 @@ brief = "Metal and PTX consumers of checked array kernels"
 
 sourcedir = "src"
 builddir = "build/device"
-depends = base, idris-linear, idris-array, idris-llvm-emit
+depends = base, idris-linear, idris-array, idris-llvm-emit, idris-llvm-foundation, idris-llvm-pipeline
 opts = "--total"
 
 modules

@@ -7,30 +7,31 @@ license = "0BSD"
 
 sourcedir = "src"
 builddir = "build/pipeline"
-depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-hash
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-llvm-foundation, idris-llvm-worker, idris-hash
 opts = "--total"
 
 modules
-  = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Op
-  , UOp.Typed, UOp.Refusal, UOp.Id, UOp.Id.Numbered, UOp.Switch, UOp.HashName, UOp.DisplayName, UOp.Arena, UOp.Value, UOp.Digits, UOp.Wire, UOp.Contract, UOp.Rust, UOp.Codec, UOp.Props, UOp.TargetProofs
-  , UOp.Schedule.Spec, UOp.Schedule.Apply, UOp.Eval, UOp.Proofs, UOp.Proofs.Wire, UOp.WireProofs
-  , UOp.Proofs.Eval, UOp.Proofs.Value, UOp.Proofs.Props, UOp.Proofs.Pass.STTables, UOp.Proofs.Pass.Layout
-  , UOp.Proofs.Pass.Sweep, UOp.Proofs.Pass.InlineUtil, UOp.Proofs.Pass.SoAUnboxTypes
-  , Front.Diag, Front.Prims.Types, Front.Lower.Unify, Front.Lower.Env, Front.Lower.Premise, Front.Builder, Front
-  , UOp.Request, UOp.Pass.STTables, UOp.Pass.STDbm, UOp.Pass.OptNotes, UOp.Pass.Layout
-  , UOp.Pass.DefuncTypes, UOp.Pass.DefuncGraph, UOp.Pass.DefuncLift
-  , UOp.Pass.DefuncCollect, UOp.Pass.Defunc, UOp.Pass.Suspension
-  , UOp.Pass.InlineUtil, UOp.Pass.InlineGraph, UOp.Pass.InlineScore
-  , UOp.Pass.InlineFold, UOp.Pass.InlineClone, UOp.Pass.InlineMemo
-  , UOp.Pass.InlineCaf, UOp.Pass.InlineEnv
-  , UOp.Pass.Body, UOp.Pass.Carrier, UOp.Pass.Demand, UOp.Pass.Inline, UOp.Pass.Transition, UOp.Pass, UOp.Pass.Sweep
-  , UOp.Pass.Zone, UOp.Pass.RewritePure, UOp.Pass.Dce, UOp.Pass.Rewrite
-  , UOp.Pass.DivConst, UOp.Pass.StrWriter
-  , UOp.Pass.SoAUnboxTypes, UOp.Pass.SoAUnboxPlan
-  , UOp.Pass.SoAUnbox, UOp.Pass.ArraysFuse, UOp.Pass.Rangeify
-  , UOp.Pass.StaticPromote, UOp.Pass.Borrow, UOp.Pass.PerceusLive
-  , UOp.Pass.Perceus, UOp.Pass.DropSpec, UOp.Pass.ExpandReuse
-  , UOp.Pass.TailLoop, UOp.Pass.Destination, UOp.Pass.TailTrmc, UOp.Pass.Tail
-  , UOp.Pass.FoldState, UOp.Pass.FoldWorker, UOp.Pass.FoldPlan
-  , UOp.Pass.Counted, UOp.Pass.FrameTransform, UOp.Pass.FrameCycles, UOp.Pass.FrameCredits
-  , UOp.Pass.DirectResult, UOp.Pass.Pipeline
+  = UOp.DisplayName, UOp.Codec
+  , UOp.Schedule.Spec, UOp.Schedule.Apply
+  , UOp.Eval, UOp.Proofs
+  , UOp.Proofs.Wire
+  , UOp.WireProofs
+  , UOp.Proofs.Eval, UOp.Proofs.Value, UOp.Proofs.Props
+  , UOp.Proofs.Pass.STTables, UOp.Proofs.Pass.Layout, UOp.Proofs.Pass.Sweep
+  , UOp.Proofs.Pass.InlineUtil, UOp.Proofs.Pass.SoAUnboxTypes
+  , Front
+  , UOp.Request
+  , UOp.Pass.STDbm, UOp.Pass.OptNotes, UOp.Pass.Layout, UOp.Pass.DefuncTypes
+  , UOp.Pass.DefuncGraph, UOp.Pass.DefuncLift, UOp.Pass.DefuncCollect, UOp.Pass.Defunc
+  , UOp.Pass.Suspension, UOp.Pass.InlineUtil, UOp.Pass.InlineGraph, UOp.Pass.InlineScore
+  , UOp.Pass.InlineFold, UOp.Pass.InlineClone, UOp.Pass.InlineMemo, UOp.Pass.InlineCaf
+  , UOp.Pass.InlineEnv, UOp.Pass.Body, UOp.Pass.Carrier, UOp.Pass.Demand, UOp.Pass.Inline
+  , UOp.Pass.Transition
+  , UOp.Pass
+  , UOp.Pass.Sweep, UOp.Pass.Zone, UOp.Pass.Dce, UOp.Pass.Rewrite, UOp.Pass.StrWriter
+  , UOp.Pass.SoAUnboxTypes, UOp.Pass.SoAUnboxPlan, UOp.Pass.SoAUnbox, UOp.Pass.ArraysFuse
+  , UOp.Pass.Rangeify, UOp.Pass.StaticPromote, UOp.Pass.Borrow, UOp.Pass.PerceusLive
+  , UOp.Pass.Perceus, UOp.Pass.DropSpec, UOp.Pass.ExpandReuse, UOp.Pass.TailLoop
+  , UOp.Pass.Destination, UOp.Pass.TailTrmc, UOp.Pass.Tail, UOp.Pass.FoldState
+  , UOp.Pass.FoldWorker, UOp.Pass.FoldPlan, UOp.Pass.Counted, UOp.Pass.FrameTransform
+  , UOp.Pass.FrameCycles, UOp.Pass.FrameCredits, UOp.Pass.DirectResult, UOp.Pass.Pipeline
