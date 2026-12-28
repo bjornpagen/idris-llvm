@@ -453,30 +453,6 @@ record PossibleName where
   named : Name
   position : Int
 
-public export
-data UConstraint : Type where
-     ULE : Name -> Name -> UConstraint
-     ULT : Name -> Name -> UConstraint
-
-export
-Eq UConstraint where
-  ULE x y == ULE x' y' = x == x' && y == y'
-  ULT x y == ULT x' y' = x == x' && y == y'
-  _ == _ = False
-
-export
-Ord UConstraint where
-  compare (ULE {}) (ULT {}) = LT
-  compare (ULT {}) (ULE {}) = GT
-  compare (ULE x y) (ULE x' y')
-      = case compare x x' of
-             EQ => compare y y'
-             t => t
-  compare (ULT x y) (ULT x' y')
-      = case compare x x' of
-             EQ => compare y y'
-             t => t
-
 ||| Which definitions a context's lookups return: every one, or only those
 ||| that always reduce, as a cleared comparison shows them.
 public export
@@ -613,7 +589,6 @@ record Context where
     visibleNS : SortedMap Namespace ()
     lookupReturns : LookupScope
     hidden : NameMap () -- Never return these
-    uconstraints : List UConstraint
     -- The session's identifiers. One table holds every identifier a
     -- process meets, so it is shared by every context the process makes
     -- (a reload, a branch that backtracks) and never rebuilt.

@@ -113,7 +113,7 @@ wildcardHole rig env fc (Just gexpty)
          pure (nm, metaval, expty, gexpty)
 wildcardHole rig env fc Nothing
     = do nmty <- genName (known Kimplicit_type)
-         u <- uniVar fc
+         u <- uniVar
          ty <- metaVar fc erased env nmty (TType fc u)
          nm <- genName (known K_)
          metaval <- metaVar fc rig env nm ty
@@ -196,7 +196,7 @@ checkTerm rig elabinfo nest env (ISearch fc) (Just gexpty)
 checkTerm rig elabinfo nest env (ISearch fc) Nothing
     = do est <- get EST
          nmty <- genName (known KsearchTy)
-         u <- uniVar fc
+         u <- uniVar
          ty <- metaVar fc erased env nmty (TType fc u)
          nm <- genName (known Ksearch)
          sval <- searchVar fc rig (Resolved (defining est)) env nest nm ty
@@ -236,7 +236,7 @@ checkTerm rig elabinfo nest env (IUnquote fc tm) exp
 checkTerm rig elabinfo nest env (IPrimVal fc c) exp
     = checkExp rig elabinfo env fc (PrimVal fc c) !(getType env (PrimVal fc c)) exp
 checkTerm rig elabinfo nest env (IType fc) exp
-    = do u <- uniVar fc
+    = do u <- uniVar
          checkExp rig elabinfo env fc (TType fc u) (gType fc u) exp
 checkTerm rig elabinfo nest env (IHole fc str) exp
     = checkHole rig elabinfo nest env fc (Basic str) exp

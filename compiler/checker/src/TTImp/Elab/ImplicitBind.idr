@@ -47,7 +47,7 @@ mkOuterHole loc rig n topenv Nothing
          let sub = subEnv est
          let env = outerEnv est
          nm <- genName !(intern ("type_of_" ++ nameRoot n))
-         u <- uniVar loc
+         u <- uniVar
          ty <- metaVar loc erased env nm (TType loc u)
          log "elab.implicits" 10 $ "Made metavariable for type of " ++ show n ++ ": " ++ show nm
          put EST (addBindIfUnsolved nm loc rig Explicit topenv (thin ty sub) (TType loc u) est)

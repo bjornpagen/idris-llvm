@@ -34,7 +34,7 @@ checkHole rig elabinfo nest env fc n_in expected
          ty <- case expected of
                  Just g => getTerm g
                  Nothing => do nmty <- genName !(intern ("type_of_" ++ show n_in))
-                               metaVar fc erased env' nmty (TType fc !(uniVar fc))
+                               metaVar fc erased env' nmty (TType fc !uniVar)
          (_, metaval) <- newMeta fc rig env' nm ty (Hole (length env') WrittenGoal) True
          saveHole nm
          pure (metaval, fromMaybe (gnf env ty) expected)

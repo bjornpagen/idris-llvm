@@ -532,7 +532,7 @@ parameters {vars : Scope}
              logTerm "elab.with" 10 "Function " tm
              argn <- genName (known KargTy)
              retn <- genName (known KretTy)
-             ulvl <- uniVar fc
+             ulvl <- uniVar
              argTy <- metaVar fc erased env argn (TType fc ulvl)
              let argTyG = gnf env argTy
              retTy <- metaVar fc erased env retn (TType fc ulvl)

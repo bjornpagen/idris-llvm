@@ -50,7 +50,7 @@ processParams {vars} {c} {u} nest env fc ps ds
          -- the current namespace, which nothing a user writes can name and
          -- where nothing is ever defined.
          pidx <- resolveName !(genName (known KparamBlock))
-         u <- uniVar fc
+         u <- uniVar
          pty <- checkTerm pidx InType []
                           nest env pty_imp (gType fc u)
          let (vs ** (prf, env', nest')) = extend env Refl nest pty

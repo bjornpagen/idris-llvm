@@ -28,7 +28,7 @@ checkDelayed : {vars : _} ->
                FC -> LazyReason -> RawImp -> Maybe (Glued vars) ->
                Core (Term vars, Glued vars)
 checkDelayed rig elabinfo nest env fc r tm exp
-    = do u <- uniVar fc
+    = do u <- uniVar
          (tm', _) <- check rig elabinfo nest env tm (Just (gType fc u))
          checkExp rig elabinfo env fc (TDelayed fc r tm') (gType fc u) exp
 
@@ -89,7 +89,7 @@ checkDelay : {vars : _} ->
              Core (Term vars, Glued vars)
 checkDelay rig elabinfo nest env fc tm mexpected
     = do expected <- maybe (do nm <- genName (known KdelayTy)
-                               u <- uniVar fc
+                               u <- uniVar
                                ty <- metaVar fc erased env nm (TType fc u)
                                pure (gnf env ty))
                            pure mexpected

@@ -130,7 +130,7 @@ checkRunElab rig info nest env fc script exp = do
   checkExp rig info env fc term (gnf env expected) exp
   where
     unknown : Core (Term vars)
-    unknown = metaVar fc erased env !(genName (known KScriptTy)) (TType fc !(uniVar fc))
+    unknown = metaVar fc erased env !(genName (known KScriptTy)) (TType fc !uniVar)
 
     -- A delay of unknown reason stays at the head of what is expected: in
     -- the script's type an unknown could be solved to a type around it.

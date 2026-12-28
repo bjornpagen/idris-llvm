@@ -166,7 +166,7 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
               Nothing => processDecl [] nest env impTyDecl
               -- If impName exists, check that it is a forward declaration of the same type
               Just (tidx,gdef) =>
-                do u <- uniVar vfc
+                do u <- uniVar
                    -- If the definition is filled in, it wasn't a forward declaration
                    let None = definition gdef
                      | _ => throw (AlreadyDefined vfc impName)

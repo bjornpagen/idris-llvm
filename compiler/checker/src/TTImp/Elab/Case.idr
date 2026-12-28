@@ -238,7 +238,7 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
 
          caseretty_in <- getTerm expected
 
-         u <- uniVar fc
+         u <- uniVar
          let (caseretty, _) = bindImplicits fc (implicitMode elabinfo) fullImps caseretty_in (TType fc u)
          let casefnty
                = abstractFullEnvType fc (allow splitOn (mkExplicit env))
@@ -448,7 +448,7 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts exp
       = do scrty_exp <- case scrty_in of
                              Implicit {} => guessScrType alts
                              _ => pure scrty_in
-           u <- uniVar fc
+           u <- uniVar
            (scrtyv, scrtyt) <- check erased elabinfo nest env scrty_exp
                                      (Just (gType fc u))
            logTerm "elab.case" 10 "Expected scrutinee type" scrtyv

@@ -77,7 +77,6 @@ initCtxtS ids work s
             , visibleNS = SortedMap.empty
             , lookupReturns = ReturnsEvery
             , hidden = empty
-            , uconstraints = []
             , idents = ids
             , sessionTrace = work
             , resolvedIn = resolving
@@ -546,11 +545,6 @@ HasNames Name where
            pure n
   onNames ToFull _ n = pure n
   onNames ToResolved gam n = indexedNameM gam n
-
-export
-HasNames UConstraint where
-  onNames to gam (ULT x y) = [| ULT (onNames to gam x) (onNames to gam y) |]
-  onNames to gam (ULE x y) = [| ULE (onNames to gam x) (onNames to gam y) |]
 
 -- Making a term's names full and resolving them are one traversal, given
 -- what becomes of a name (`full` or `resolved` of the name) and of a

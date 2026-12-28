@@ -406,14 +406,12 @@ argVar : {vars : _} ->
 argVar fc rig env n ty
     = newMetaLets fc rig env n ty (Hole (length env) Inference) False True
 
+-- A universe has a fresh identity for sharing and readback. The name
+-- claim itself supplies the reverse mapping needed by the TTC writer.
 export
-uniVar : {auto c : Ref Ctxt Defs} ->
-         {auto u : Ref UST UState} ->
-         FC -> Core Name
-uniVar fc
-    = do n <- genName (known Ku)
-         idx <- addDef n (newDef fc n erased Scope.empty (Erased fc Placeholder) (specified Public) None)
-         pure (Resolved idx)
+uniVar : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core Name
+uniVar = do n <- genName (known Ku)
+            Resolved <$> resolveName n
 
 export
 searchVar : {vars : _} ->

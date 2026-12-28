@@ -177,7 +177,7 @@ processType {vars} eopts nest env fc rig vis opts ty_raw
          log "declare.type" 1 $ "Processing " ++ show n
          idx <- undefinedEntry fc n
 
-         u <- uniVar fc
+         u <- uniVar
          ty <-
              wrapErrorC eopts (InType fc n) $
                    checkTerm idx InType (HolesOkay :: eopts) nest env

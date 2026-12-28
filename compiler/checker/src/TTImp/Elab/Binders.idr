@@ -99,16 +99,16 @@ parameters {vars : Scope}
            let pirig = case elabMode elabinfo of
                             InLHS _ => rig
                             _ => erased
-           tyu <- uniVar fc
+           tyu <- uniVar
            (tyv, _) <- check pirig elabinfo nest env argTy (Just (gType fc tyu))
            info' <- checkPiInfo rigf elabinfo nest env info tyv
            (env', nest') <- extendScope ScopePi fc rigf info' n nest env tyv
-           scu <- uniVar fc
+           scu <- uniVar
            (scopev, _) <- inScope fc env' (\e' =>
                             check {e=e'} pirig elabinfo nest' env' retTy (Just (gType fc scu)))
            -- Universes are not stratified, so the function type's
            -- universe constrains neither its domain's nor its scope's.
-           piu <- uniVar fc
+           piu <- uniVar
            checkExp rig elabinfo env fc
                     (Bind fc n (Pi (getFC argTy) rigf info' tyv) scopev)
                     (gType fc piu) expTy
@@ -127,7 +127,7 @@ parameters {vars : Scope}
                                                         NBind _ _ (Pi _ rigp _ _) _ => rigp
                                                         _ => top
            let rigb = rigb_in `min` rigl
-           uni <- uniVar fc
+           uni <- uniVar
            (tyv, _) <- check erased elabinfo nest env argTy (Just (gType fc uni))
            info' <- checkPiInfo rigl elabinfo nest env info tyv
            (env', nest') <- extendScope ScopeLam fc rigb info' n nest env tyv
@@ -162,7 +162,7 @@ parameters {vars : Scope}
                                    quoteType d env !(nf d env expty)
            case exptynf of
                 Bind bfc bn (Pi fc' rigp _ pty) psc =>
-                   do uni <- uniVar fc'
+                   do uni <- uniVar
                       (tyv, _) <- check erased elabinfo nest env argTy (Just (gType fc uni))
                       info' <- checkPiInfo rigl elabinfo nest env info tyv
                       let originalPiType = Bind fc bn (Pi fc' rigp info' pty) psc
@@ -212,7 +212,7 @@ parameters {vars : Scope}
              Core (Term vars, Glued vars)
   checkLet rigc_in elabinfo nest env fc lhsFC rigl n nTy nVal scope expty
       = do let rigc = checkRig rigc_in
-           uni <- uniVar fc
+           uni <- uniVar
            (tyv, _) <- check erased elabinfo nest env nTy (Just (gType fc uni))
            let valRig = rigl |*| rigc
            let valExp = Just (gnf env tyv)

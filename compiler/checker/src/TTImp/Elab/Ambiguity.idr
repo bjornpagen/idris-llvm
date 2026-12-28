@@ -374,7 +374,7 @@ expectedOr : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState}
 expectedOr fc env (Just expected) = pure expected
 expectedOr fc env Nothing
     = do nm <- genName (known KaltTy)
-         u <- uniVar fc
+         u <- uniVar
          gnf env <$> metaVar fc erased env nm (TType fc u)
 
 solveMode : ElabInfo -> UnifyInfo
@@ -468,7 +468,7 @@ pairParts rig elabinfo nest env fc l r
     partType : Known -> Core (Term vars)
     partType root
         = do nm <- genName (known root)
-             u <- uniVar fc
+             u <- uniVar
              let ty = TType fc u
              meta <- metaVar fc erased env nm ty
              when (bindingVars elabinfo) $ update EST $
@@ -517,8 +517,8 @@ pairTypeOf : {vars : _} ->
              PairParts vars -> Glued vars -> Core (Term vars, Glued vars)
 pairTypeOf rig elabinfo nest env fc parts expected
     = do defs <- get Ctxt
-         ul <- uniVar fc
-         ur <- uniVar fc
+         ul <- uniVar
+         ur <- uniVar
          (l, _) <- checkExp (rig |*| top) elabinfo env fc parts.left
                             (gnf env parts.leftType) (Just (gType fc ul))
          (r, _) <- checkExp (rig |*| top) elabinfo env fc parts.right
@@ -529,7 +529,7 @@ pairTypeOf rig elabinfo nest env fc parts expected
                                             (trialPart parts.writtenRight)))
                     (Just expected)
          pairTy <- getCon fc defs pairname
-         u <- uniVar fc
+         u <- uniVar
          checkExp rig elabinfo env fc (apply fc pairTy [l, r]) (gType fc u) (Just expected)
 
 -- The value reading of elaborated parts: the pair of them, whose type is

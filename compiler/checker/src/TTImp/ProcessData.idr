@@ -80,7 +80,7 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
          log "declare.data.constructor" 10 $ "Updated " ++ show (tn_in, tn)
 
          idx <- undefinedEntry fc cn
-         u <- uniVar fc
+         u <- uniVar
          ty <-
              wrapErrorC opts (InCon cn_in) $
                    checkTerm idx InType opts nest env
@@ -274,7 +274,7 @@ processDataLater {vars} eopts nest env fc def_vis mbtot dfc n_in ty_raw
          ty_raw <- bindTypeNames fc [] (toList vars) ty_raw
 
          idx <- undefinedEntry fc n
-         u <- uniVar fc
+         u <- uniVar
          (ty, _) <-
              wrapErrorC eopts (InCon $ MkFCVal dfc n) $
                     elabTerm idx InType eopts nest env
@@ -324,7 +324,7 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
          mmetasfullty <- flip traverseOpt mty_raw $ \ ty_raw => do
            ty_raw <- bindTypeNames fc [] (toList vars) ty_raw
 
-           u <- uniVar fc
+           u <- uniVar
            (ty, _) <-
                wrapErrorC eopts (InCon $ MkFCVal fc n) $
                       elabTerm !(resolveName n) InType eopts nest env
