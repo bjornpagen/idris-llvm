@@ -1093,150 +1093,38 @@ internNode ord dag0 nd = case dagNodeKey nd of
     Just hit => hit
     Nothing  => internFresh ord dag0 (Just key) nd
 
--- Pre-interned substitution table preserving DAG sharing at every variable occurrence.
-data SubDAG : (0 o : PrecOrder) -> (0 d : LpoDAG) -> (0 s : List (Nat, FOPat)) -> Type where
-  SubNil  : SubDAG o d []
-  SubCons : {0 o : PrecOrder} -> {0 d : LpoDAG} -> {0 rest : List (Nat, FOPat)} ->
-            (v : Nat) -> {0 rhs : FOPat} -> (ref : NodeRef) ->
-            (0 lt : LT ref.nrId d.nextId) ->
-            (0 eq : dagPat o d.tbl ref.nrId = toNatPat (ordRank o) rhs) ->
-            SubDAG o d rest -> SubDAG o d ((v, rhs) :: rest)
-
-weakenSubDAG : {0 o : PrecOrder} -> {0 d0, d1 : LpoDAG} -> {0 sub : List (Nat, FOPat)} ->
-               (0 extLE : LTE d0.nextId d1.nextId) ->
-               (0 extFn : (c : Nat) -> LT c d0.nextId -> dagPat o d1.tbl c = dagPat o d0.tbl c) ->
-               SubDAG o d0 sub -> SubDAG o d1 sub
-weakenSubDAG _ _ SubNil = SubNil
-weakenSubDAG extLE extFn (SubCons v ref lt eq rest) =
-  SubCons v ref (lteTransNat lt extLE) (trans (extFn ref.nrId lt) eq) (weakenSubDAG extLE extFn rest)
-
-data SubLookup : (0 o : PrecOrder) -> (0 d : LpoDAG) -> (v : Nat) -> (sub : List (Nat, FOPat)) -> Type where
-  SubFound : {0 o : PrecOrder} -> {0 d : LpoDAG} -> {0 v : Nat} -> {0 sub : List (Nat, FOPat)} ->
-             {0 rhs : FOPat} -> (ref : NodeRef) ->
-             (0 lt : LT ref.nrId d.nextId) ->
-             (0 eq : dagPat o d.tbl ref.nrId = toNatPat (ordRank o) rhs) ->
-             (0 hit : lookup v sub = Just rhs) ->
-             SubLookup o d v sub
-  SubMiss  : {0 o : PrecOrder} -> {0 d : LpoDAG} -> {0 v : Nat} -> {0 sub : List (Nat, FOPat)} ->
-             (0 miss : lookup v sub = Nothing) -> SubLookup o d v sub
-
-lookupSubDAG : {0 o : PrecOrder} -> {0 d : LpoDAG} -> (v : Nat) -> (sub : List (Nat, FOPat)) ->
-               SubDAG o d sub -> SubLookup o d v sub
-lookupSubDAG _ [] SubNil = SubMiss Refl
-lookupSubDAG v ((k, rhs) :: rest) (SubCons _ ref lt eq tl) with (v == k) proof eqB
-  _ | True  = SubFound ref lt eq (rewrite eqB in Refl)
-  _ | False = case lookupSubDAG v rest tl of
-    SubFound r l e h => SubFound r l e (rewrite eqB in h)
-    SubMiss m        => SubMiss (rewrite eqB in m)
-
-record SubInternRes (o : PrecOrder) (dag0 : LpoDAG) (sub : List (Nat, FOPat)) where
-  constructor MkSubInternRes
-  dagAfter : LpoDAG
-  subDAG   : SubDAG o dagAfter sub
-  0 extLE  : LTE dag0.nextId dagAfter.nextId
-  0 extFn  : (c : Nat) -> LT c dag0.nextId -> dagPat o dagAfter.tbl c = dagPat o dag0.tbl c
-
-0 foldPatListSubst : (sub : List (Nat, FOPat)) -> (ps : List FOPat) ->
-                     foldPatList (\i => fromMaybe (PVar i) (lookup i sub)) PConst PApp ps = map (substPat sub) ps
-foldPatListSubst _   []        = Refl
-foldPatListSubst sub (p :: ps) = cong (substPat sub p ::) (foldPatListSubst sub ps)
-
-0 substPatApp : (sub : List (Nat, FOPat)) -> (k : AppKind) -> (nm : Name) -> (es, rs : List FOPat) ->
-                substPat sub (PApp k nm es rs) = PApp k nm (map (substPat sub) es) (map (substPat sub) rs)
-substPatApp sub k nm es rs = cong2 (PApp k nm) (foldPatListSubst sub es) (foldPatListSubst sub rs)
-
-0 substEmptyId : (p : FOPat) -> substPat [] p = p
-0 substEmptyList : (ps : List FOPat) -> map (substPat []) ps = ps
-substEmptyId (PVar _)          = Refl
-substEmptyId (PConst _)        = Refl
-substEmptyId (PApp k nm es rs) =
-  trans (substPatApp [] k nm es rs) (cong2 (PApp k nm) (substEmptyList es) (substEmptyList rs))
-substEmptyList []        = Refl
-substEmptyList (p :: ps) = cong2 (::) (substEmptyId p) (substEmptyList ps)
-
+-- Both sides enter the same DAG. Erased arguments still participate in
+-- the interning key, while only runtime arguments determine LPO descent.
 mutual
-  internPatWithSub : (o : PrecOrder) -> (sub : List (Nat, FOPat)) -> (p : FOPat) -> (dag0 : LpoDAG) ->
-                     (sd : SubDAG o dag0 sub) ->
-                     InternRes o dag0 (toNatPat (ordRank o) (substPat sub p))
-  internPatWithSub o sub (PVar v) dag0 sd = case lookupSubDAG v sub sd of
-    SubMiss miss =>
-      let res = internNode o dag0 (DNVar v)
-          0 eq : (dagPat o res.dagAfter.tbl res.nodeRef.nrId = toNatPat (ordRank o) (fromMaybe (PVar v) (lookup v sub)))
-          eq = rewrite miss in res.idEq
-      in MkInternRes res.nodeRef res.dagAfter res.idLT eq res.extLE res.extFn
-    SubFound ref lt eq hit =>
-      let 0 eq' : (dagPat o dag0.tbl ref.nrId = toNatPat (ordRank o) (fromMaybe (PVar v) (lookup v sub)))
-          eq' = rewrite hit in eq
-      in MkInternRes ref dag0 lt eq' lteReflNat (\_, _ => Refl)
-  internPatWithSub o _ (PConst c) dag0 _ =
-    internNode o dag0 (DNConst c)
-  internPatWithSub o sub (PApp k nm es rs) dag0 sd =
-    let eRes = internListWithSub o sub es dag0 sd
-        sdE  = weakenSubDAG eRes.extLE eRes.extFn sd
-        rRes = internListWithSub o sub rs eRes.dagAfter sdE
+  internFOPat : (o : PrecOrder) -> (p : FOPat) -> (dag : LpoDAG) ->
+                InternRes o dag (toNatPat (ordRank o) p)
+  internFOPat o (PVar v) dag = internNode o dag (DNVar v)
+  internFOPat o (PConst c) dag = internNode o dag (DNConst c)
+  internFOPat o (PApp k nm es rs) dag =
+    let eRes = internArgs o es dag
+        rRes = internArgs o rs eRes.dagAfter
         eIds = map (\ch => ch.chRef.nrId) eRes.nodeRefs
         res  = internNode o rRes.dagAfter (DNApp k nm eIds rRes.nodeRefs)
-        0 eq : (dagPat o res.dagAfter.tbl res.nodeRef.nrId = toNatPat (ordRank o) (substPat sub (PApp k nm es rs)))
-        eq = trans res.idEq
-                   (trans (cong (NPApp k (headRk (ordRank o) k nm)) rRes.idsEq)
-                          (sym (cong (toNatPat (ordRank o)) (substPatApp sub k nm es rs))))
+        0 eq : dagPat o res.dagAfter.tbl res.nodeRef.nrId = toNatPat (ordRank o) (PApp k nm es rs)
+        eq = trans res.idEq (cong (NPApp k (headRk (ordRank o) k nm)) rRes.idsEq)
     in MkInternRes res.nodeRef res.dagAfter res.idLT eq
          (lteTransNat eRes.extLE (lteTransNat rRes.extLE res.extLE))
          (\c, lt => trans (res.extFn c (lteTransNat lt (lteTransNat eRes.extLE rRes.extLE)))
                           (trans (rRes.extFn c (lteTransNat lt eRes.extLE)) (eRes.extFn c lt)))
 
-  internListWithSub : (o : PrecOrder) -> (sub : List (Nat, FOPat)) -> (ps : List FOPat) -> (dag0 : LpoDAG) ->
-                      (sd : SubDAG o dag0 sub) ->
-                      InternListRes o dag0 (toNatPatList (ordRank o) (map (substPat sub) ps))
-  internListWithSub o _ [] dag0 _ = MkInternListRes dag0 [] Refl lteReflNat (\_, _ => Refl)
-  internListWithSub o sub (p :: ps) dag0 sd =
-    let hRes = internPatWithSub o sub p dag0 sd
-        sdH  = weakenSubDAG hRes.extLE hRes.extFn sd
-        tRes = internListWithSub o sub ps hRes.dagAfter sdH
-        0 hEq' : (dagPat o tRes.dagAfter.tbl hRes.nodeRef.nrId = toNatPat (ordRank o) (substPat sub p))
-        hEq' = trans (tRes.extFn hRes.nodeRef.nrId hRes.idLT) hRes.idEq
-        hCh  = MkDAGChild hRes.nodeRef (lteTransNat hRes.idLT tRes.extLE)
+  internArgs : (o : PrecOrder) -> (ps : List FOPat) -> (dag : LpoDAG) ->
+               InternListRes o dag (toNatPatList (ordRank o) ps)
+  internArgs o [] dag = MkInternListRes dag [] Refl lteReflNat (\_, _ => Refl)
+  internArgs o (p :: ps) dag =
+    let hRes = internFOPat o p dag
+        tRes = internArgs o ps hRes.dagAfter
+        0 hEq : dagPat o tRes.dagAfter.tbl hRes.nodeRef.nrId = toNatPat (ordRank o) p
+        hEq = trans (tRes.extFn hRes.nodeRef.nrId hRes.idLT) hRes.idEq
+        hCh = MkDAGChild hRes.nodeRef (lteTransNat hRes.idLT tRes.extLE)
     in MkInternListRes tRes.dagAfter (hCh :: tRes.nodeRefs)
-                       (cong2 (::) hEq' tRes.idsEq)
-                       (lteTransNat hRes.extLE tRes.extLE)
-                       (\c, lt => trans (tRes.extFn c (lteTransNat lt hRes.extLE)) (hRes.extFn c lt))
-
-preInternSub : (o : PrecOrder) -> (sub : List (Nat, FOPat)) -> (dag0 : LpoDAG) ->
-               SubInternRes o dag0 sub
-preInternSub o [] dag0 = MkSubInternRes dag0 SubNil lteReflNat (\_, _ => Refl)
-preInternSub o ((v, rhs) :: rest) dag0 =
-  let hRes : InternRes o dag0 (toNatPat (ordRank o) (substPat [] rhs))
-      hRes = internPatWithSub o [] rhs dag0 SubNil
-      0 hEq0 : (dagPat o hRes.dagAfter.tbl hRes.nodeRef.nrId = toNatPat (ordRank o) rhs)
-      hEq0 = trans hRes.idEq (cong (toNatPat (ordRank o)) (substEmptyId rhs))
-      tRes : SubInternRes o hRes.dagAfter rest
-      tRes = preInternSub o rest hRes.dagAfter
-      0 hEq1 : (dagPat o tRes.dagAfter.tbl hRes.nodeRef.nrId = toNatPat (ordRank o) rhs)
-      hEq1 = trans (tRes.extFn hRes.nodeRef.nrId hRes.idLT) hEq0
-      0 hLT1 : LT hRes.nodeRef.nrId tRes.dagAfter.nextId
-      hLT1 = lteTransNat hRes.idLT tRes.extLE
-  in MkSubInternRes tRes.dagAfter (SubCons v hRes.nodeRef hLT1 hEq1 tRes.subDAG)
-       (lteTransNat hRes.extLE tRes.extLE)
-       (\c, lt => trans (tRes.extFn c (lteTransNat lt hRes.extLE)) (hRes.extFn c lt))
-
-||| Intern a single pattern into a shared `LpoDAG`.
-export
-internFOPat : (ord : PrecOrder) -> (p : FOPat) -> (dag0 : LpoDAG) ->
-              InternRes ord dag0 (toNatPat (ordRank ord) p)
-internFOPat ord p dag0 =
-  rewrite sym (substEmptyId p) in internPatWithSub ord [] p dag0 SubNil
-
-||| Intern a substitution application `substPat sub p` into a shared `LpoDAG`,
-||| pre-interning `sub` ONCE so repeated variables share DAG nodes in O(|sub|).
-export
-internSubstFOPat : (ord : PrecOrder) -> (sub : List (Nat, FOPat)) -> (p : FOPat) -> (dag0 : LpoDAG) ->
-                   InternRes ord dag0 (toNatPat (ordRank ord) (substPat sub p))
-internSubstFOPat ord sub p dag0 =
-  let sRes = preInternSub ord sub dag0
-      pRes = internPatWithSub ord sub p sRes.dagAfter sRes.subDAG
-  in MkInternRes pRes.nodeRef pRes.dagAfter pRes.idLT pRes.idEq
-       (lteTransNat sRes.extLE pRes.extLE)
-       (\c, lt => trans (pRes.extFn c (lteTransNat lt sRes.extLE)) (sRes.extFn c lt))
+         (cong2 (::) hEq tRes.idsEq)
+         (lteTransNat hRes.extLE tRes.extLE)
+         (\c, lt => trans (tRes.extFn c (lteTransNat lt hRes.extLE)) (hRes.extFn c lt))
 
 ||| Runtime statistics from a single `decideLpoDAG` invocation.
 public export
@@ -1551,10 +1439,6 @@ unifyBudgetFor a b = S (patTotalNodes a + patTotalNodes b)
 public export
 normBudgetFor : FOPat -> FOPat -> Nat
 normBudgetFor a b = S (64 + patTotalNodes a + patTotalNodes b)
-
-public export
-applySubstFOPat : List (Nat, FOPat) -> FOPat -> FOPat
-applySubstFOPat = substPat
 
 ------------------------------------------------------------------------
 -- 4b. Diamond-Safe Total DAG Unification & Well-Founded LPO Accessibility
@@ -2312,7 +2196,7 @@ data NormCert : List PatternRule -> FOPat -> Type where
                     (0 step : stepFO rules at = Just next) ->
                     NormCert rules orig
 
-||| Termination driver for the single unified `normalizeFOWith` engine:
+||| Termination driver for the shared normalizer
 ||| either a well-founded `PrecOrder` proof (total, budget-free) or an explicit
 ||| step observation bound returning `NormInterrupted` on a pending step.
 public export
@@ -2358,19 +2242,6 @@ normalizeFOWithStats rules cur (TotalOrder o0 acc0) = goOrd o0 cur acc0
         goStep (Just next) stopped = case decideLpoDAG o tm next of
           (NotLpo,      lSt) => (NormUnordered tm next PathRefl stopped, 0, lSt)
           (IsLpo ltPrf, lSt) => chainNormCert stopped lSt (goOrd o next (rec (toNatPat (ordRank o) next) ltPrf))
-
-export
-normalizeFOWith : {0 ord : PrecOrder} -> (rules : List PatternRule) -> (cur : FOPat) ->
-                  NormDriver ord cur -> NormCert rules cur
-normalizeFOWith rules cur drv = fst (normalizeFOWithStats rules cur drv)
-
-||| Total budget-free normalization driven by erased `Accessible LpoLT` and the
-||| memoized shared-DAG `decideLpoDAG` authority.
-export
-normalizeFOTotal : (ord : PrecOrder) -> (rules : List PatternRule) ->
-                   (start : FOPat) -> NormCert rules start
-normalizeFOTotal ord rules start =
-  normalizeFOWith {ord} rules start (TotalOrder ord (lpoAcc (toNatPat (ordRank ord) start)))
 
 ||| Cost counters for full critical-pair unification, normalization and comparison.
 public export
