@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Pass.Sweep
 
+import Concurrent.Parallel
 import Control.WellFounded
 import Data.Bits
 import Data.DPair
@@ -20,7 +21,10 @@ import UOp.Bits
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
+import public UOp.Pass.Body
 import UOp.Pass.Carrier
+import UOp.Pass.ExpandReuse
+import UOp.Pass.Transition
 import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
@@ -1607,33 +1611,6 @@ project _ _ = Nothing
 -- 6. Single-pass ST pull-fusion engine producing licensed PullStep / ArrayPhaseComplete
 -- ---------------------------------------------------------------------------
 
-decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
-decEqParams [] [] = Yes Refl
-decEqParams [] (_ :: _) = No (\case Refl impossible)
-decEqParams (_ :: _) [] = No (\case Refl impossible)
-decEqParams ((t1, m1) :: xs) ((t2, m2) :: ys) =
-  case decEqTy t1 t2 of
-    No bad => No (\case Refl => bad Refl)
-    Yes Refl => case decEq m1 m2 of
-      No bad => No (\case Refl => bad Refl)
-      Yes Refl => case decEqParams xs ys of
-        No bad => No (\case Refl => bad Refl)
-        Yes Refl => Yes Refl
-
-public export
-sameSignatureDec : (a, b : FnGraph) -> Dec (graphSignature a = graphSignature b)
-sameSignatureDec a b =
-  case decEq a.fnId b.fnId of
-    No bad => No (\eq => bad (cong (.fnId) eq))
-    Yes idEq => case decEqParams a.params b.params of
-      No bad => No (\eq => bad (cong (.params) eq))
-      Yes psEq => case decEqTy a.retTy b.retTy of
-        No bad => No (\eq => bad (cong (.retTy) eq))
-        Yes retEq => Yes (irrelevantEq (mkEq idEq psEq retEq))
-  where
-    0 mkEq : {0 s1, s2 : FnSig} -> s1.fnId = s2.fnId -> s1.params = s2.params -> s1.retTy = s2.retTy -> s1 = s2
-    mkEq {s1 = MkFnSig _ _ _} {s2 = MkFnSig _ _ _} Refl Refl Refl = Refl
-
 public export
 data PullRoundResult : (0 plain : List Nat) -> (0 f : FnGraph) -> Type where
   NoPullCandidates : (muts : List UOpId) -> (0 complete : FnArrayComplete f muts) ->
@@ -2780,6 +2757,20 @@ export
 data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
                 (0 pl0, pl1 : Maybe LayoutTable) -> (0 p, q : Phase) -> (0 before, after : UIRModule) -> Type where
   Still : (0 linked : LinkedProof p imports m) -> Revision src pl pl p p m m
+  Pruned : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+    {0 r : BodyRevision (\_ => ()) m.fns} ->
+    (0 input : LinkedProof PhPostDefunc imports m) ->
+    (0 exact : pruneDispatch m = Right r) ->
+    (0 checked : LinkedProof PhPostDefunc imports (revisedModule m r)) ->
+    Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m r)
+  ReusedCells : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+    {0 table : LayoutTable} -> {0 r : BodyRevision NoShallow m.fns} ->
+    (0 input : LinkedProof PhPostMemory imports m) ->
+    (0 paid : Charged table m.roots (linkedSignatures input) m.fns) ->
+    (0 exact : runDropSpecAndExpandReuse table m paid = Right r) ->
+    (0 checked : LinkedProof PhPostMemory imports (revisedModule m r)) ->
+    (0 balanced : (checkSpecializations table m input paid r checked).fst = Right ()) ->
+    Revision src (Just table) (Just table) PhPostMemory PhPostMemory m (revisedModule m r)
   CarrierImage : (0 linkedBefore : LinkedProof PhPostDefunc imports x) ->
                  (0 linkedAfter : LinkedProof PhPostDefunc imports y) ->
                  (0 step : CarrierStep x y) ->
@@ -2832,6 +2823,8 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
 export
 0 revisionRoots : {0 x, y : UIRModule} -> Revision src pl0 pl1 p q x y -> y.roots = x.roots
 revisionRoots (Still _) = Refl
+revisionRoots (Pruned {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
+revisionRoots (ReusedCells {m=MkUIRModule _ _ _ _ _} _ _ _ _ _) = Refl
 revisionRoots (CarrierImage _ _ step) = carrierRoots step
 revisionRoots (Chain l r) = trans (revisionRoots r) (revisionRoots l)
 revisionRoots (Bodies _ _) = Refl
@@ -2841,6 +2834,26 @@ revisionRoots (NoPulls _ _) = Refl
 revisionRoots (CompleteArrays prev _) = revisionRoots prev
 revisionRoots (CrossLayout _ _ _ _) = Refl
 revisionRoots (PromoteStatic _ _ _ sameRoots _ _ _ _ _ _) = sameRoots
+
+export
+0 pruneRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+    {0 r : BodyRevision (\_ => ()) m.fns} ->
+    (0 input : LinkedProof PhPostDefunc imports m) ->
+    (0 exact : pruneDispatch m = Right r) ->
+    (0 checked : LinkedProof PhPostDefunc imports (revisedModule m r)) ->
+    Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m r)
+pruneRevision = Pruned
+
+export
+0 cellRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
+    {0 table : LayoutTable} -> {0 r : BodyRevision NoShallow m.fns} ->
+    (0 input : LinkedProof PhPostMemory imports m) ->
+    (0 paid : Charged table m.roots (linkedSignatures input) m.fns) ->
+    (0 exact : runDropSpecAndExpandReuse table m paid = Right r) ->
+    (0 checked : LinkedProof PhPostMemory imports (revisedModule m r)) ->
+    (0 balanced : (checkSpecializations table m input paid r checked).fst = Right ()) ->
+    Revision src (Just table) (Just table) PhPostMemory PhPostMemory m (revisedModule m r)
+cellRevision = ReusedCells
 
 export
 0 carrierRevision : {0 src : SourceGraph hw imports} ->

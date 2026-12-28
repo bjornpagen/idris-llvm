@@ -18,7 +18,7 @@ import Data.SortedSet as SS
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
-import UOp.Pass
+import UOp.Pass.Body
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -376,30 +376,14 @@ export
 0 NoShallow : FnGraph -> Type
 NoShallow f = filter Destination.takesFields f.nodes = []
 
--- Only edited or unlicensed rows enter the residual. Both accumulators
--- preserve source order. The continuation records that fact at zero cost.
-commit : {0 source : List FnGraph} ->
-         LayoutTable -> (graphs : List FnGraph) ->
-         (out, todo : List FnGraph) ->
-         (0 resume : (xs, ys : List FnGraph) -> BodyEdits NoShallow graphs xs ys ->
-                     BodyEdits NoShallow source (reverseOnto xs out) (reverseOnto ys todo)) ->
-         Either VerifyError (BodyRevision NoShallow source)
-commit _ [] out todo resume =
-  Right (Revised (reverseOnto [] out) (reverseOnto [] todo) (resume [] [] Unedited))
-commit layouts (f :: fs) out todo resume with (editCells layouts f)
+cellAction : LayoutTable -> (f : FnGraph) -> Either VerifyError (BodyAction NoShallow f)
+cellAction layouts f with (editCells layouts f)
   _ | Nothing with ((pendingChecks f).shallowResets) proof sr
-    _ | [] =
-      commit layouts fs (f :: out) todo
-        (\xs, ys, rest => resume (f :: xs) ys
-          (RetainedBody (trans (pendingChecks f).exactResets sr) rest))
-    _ | (_ :: _) =
-      commit layouts fs (f :: out) (f :: todo)
-        (\xs, ys, rest => resume (f :: xs) (f :: ys) (ReplacedBody Refl rest))
+    _ | [] = Right (Preserve (trans (pendingChecks f).exactResets sr))
+    _ | (_ :: _) = Right (Recheck f Refl)
   _ | Just (ns, rs) = case newBody f ns rs of
     Left err => Left (ErrInFunction f.fnName err)
-    Right (Element g same) =>
-      commit layouts fs (g :: out) (g :: todo)
-        (\xs, ys, rest => resume (g :: xs) (g :: ys) (ReplacedBody same rest))
+    Right (Element g same) => Right (Recheck g same)
 
 -- 3. Hot-Path Quantitative Analyzer & Specialized Perceus Ownership Verifier
 
@@ -1199,12 +1183,9 @@ verifyModulePerceus table m p with (firstResult (verifyIndexed table m.roots (li
   _ | Right () = Right (Accepted valid)
 
 export
-runDropSpecAndExpandReuse : (0 src : SourceGraph hw imports) -> (table : LayoutTable) -> (m : UIRModule) ->
-  Charged table m.roots sigs m.fns -> Either VerifyError
-    (Change {a=BodyRevision NoShallow m.fns} src (Just table) (Just table) PhPostMemory PhPostMemory m (revisedModule m))
-runDropSpecAndExpandReuse src table m (Accepted _) =
-  -- @A5 Sweep boundary: needs Rule constructor for drop specialization and cell reuse (Just table -> Just table).
-  Revised <$> commit table m.fns [] [] (\_, _, rest => rest)
+runDropSpecAndExpandReuse : (table : LayoutTable) -> (m : UIRModule) ->
+  (0 paid : Charged table m.roots sigs m.fns) -> Either VerifyError (BodyRevision NoShallow m.fns)
+runDropSpecAndExpandReuse table m _ = runST (\s => editBodies {s} m.fns (\f => pure (cellAction table f)))
 
 recordSites : {0 roots : List1 FnId} -> Bool -> (table : LayoutTable) -> (sigs : Callees) ->
               (g : FnGraph) -> PendingChecks g ->

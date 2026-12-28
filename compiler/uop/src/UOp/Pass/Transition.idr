@@ -13,7 +13,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass
+import UOp.Pass.Body
 import UOp.Pass.DefuncGraph
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
@@ -154,17 +154,13 @@ rebind f g = case sameSignatureDec g f of
   No _   => Left (ErrInFunction f.fnName (ErrBadRootRegion g.root))
 
 export
-optimizeTransitions : (0 src : SourceGraph hw imports) -> {0 v : VerifiedModule PhPostDefunc imports} ->
-  (1 job : Pipeline.Start src TransitionsAt () v v.mod) -> Either VerifyError (Change {a=BodyRevision (\_ => ()) v.mod.fns}
-    src Nothing Nothing PhPostDefunc PhPostDefunc v.mod (revisedModule v.mod))
-optimizeTransitions src job = takeInput job (\(Given (MkVerifiedModule m@(MkUIRModule _ _ _ _ fs) linked)) => do
-  let (cap, rows) = foldl (indexWorker m.roots) (1, []) m.fns
-      same = Pass.Revised (Arena.Revised fs [] (retained fs)) (unchanged linked)
-  if null rows then Right same else runST (\s => do
+pruneDispatch : (m : UIRModule) -> Either VerifyError (BodyRevision (\_ => ()) m.fns)
+pruneDispatch m =
+  let (cap, rows) = foldl (indexWorker m.roots) (1, []) m.fns in
+  if null rows then Right (Arena.Revised m.fns [] (retained m.fns)) else runST (\s => do
     let ws = factsFrom Nothing m.nextFn (map (\(f, d) => (f, Just d)) rows)
     Right seen <- reachable {s} cap ws rows m.fns | Left err => pure (Left err)
-    Right r <- lower fs seen ws fs [] [] (\_, _, rest => rest) | Left err => pure (Left err)
-    pure (Right (if null r.pending then same else Pass.Revised r))))
+    editBodies m.fns (dispatch seen ws))
   where
     0 retained : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
     retained [] = Unedited
@@ -182,17 +178,12 @@ optimizeTransitions src job = takeInput job (\(Given (MkVerifiedModule m@(MkUIRM
             Left only => Just <$> project g d only def rs
             Right _ => Right Nothing
 
-    lower : (0 source : List FnGraph) -> VisitedView Nat s -> Workers -> (fs, out, todo : List FnGraph) ->
-            (0 resume : (xs, ys : List FnGraph) -> BodyEdits (\_ => ()) fs xs ys ->
-                       BodyEdits (\_ => ()) source (reverseOnto xs out) (reverseOnto ys todo)) ->
-            ST s (Either VerifyError (BodyRevision (\_ => ()) source))
-    lower _ _ _ [] out todo resume =
-      pure (Right (Arena.Revised (reverseOnto [] out) (reverseOnto [] todo) (resume [] [] Unedited)))
-    lower source seen ws (f :: more) out todo resume = do
-      Right result <- edit seen ws f | Left err => pure (Left err)
-      case result of
-        Nothing => lower source seen ws more (f :: out) todo (\xs, ys, rest => resume (f :: xs) ys (RetainedBody () rest))
-        Just changed => case rebind f changed of
-          Left err => pure (Left err)
-          Right (Element g same) => lower source seen ws more (g :: out) (g :: todo)
-            (\xs, ys, rest => resume (g :: xs) (g :: ys) (ReplacedBody same rest))
+    dispatch : VisitedView Nat s -> Workers -> (f : FnGraph) ->
+               ST s (Either VerifyError (BodyAction (\_ => ()) f))
+    dispatch seen ws f = do
+      Right (Just g) <- edit seen ws f
+        | Right Nothing => pure (Right (Preserve ()))
+        | Left e => pure (Left e)
+      pure $ do
+        Element h equal <- rebind f g
+        Right (Recheck h equal)

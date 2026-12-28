@@ -125,6 +125,10 @@ inlineError (InlineFailureAtLink e) = ErrVerifyStage "inline(PostDefunc)" e
 inlineError (InlineResidualFrontier n) = ErrInlineFrontier n
 inlineError (InlineRewriteFailed e) = ErrRewrite e
 
+recorded : (e -> PipelineError) -> (r : Either e a) -> Either PipelineError (Subset a (\x => r = Right x))
+recorded err (Left e) = Left (err e)
+recorded _ (Right x) = Right (Element x Refl)
+
 export
 prepareArrays : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
                 (src : SourceGraph hw imports) -> Either PipelineError (ArrayProgram imports hw src)
@@ -139,13 +143,13 @@ prepareArrays cfg hw imports src = do
             (enterStage (AtStartInline cfg) closed a linked) linked)
         let (inlined ** valid) = done.inlinedModule
             0 revInline = compose a b
-        Revised edits c <- mapFst ErrDemand
-          (optimizeTransitions src
-            (enterStage AtTransitions (MkVerifiedModule inlined valid) revInline valid))
+        Element edits transition <- takeInput
+          (enterStage AtTransitions (MkVerifiedModule inlined valid) revInline valid)
+          (\(Given unit) => recorded ErrDemand (pruneDispatch unit.mod))
         accepted <- mapFst (ErrVerifyStage "transitions(PostDefunc)")
           (checkRevision PhPostDefunc imports inlined valid edits)
         let checked = MkVerifiedModule (revisedModule inlined edits) accepted
-            0 revTrans = compose revInline c
+            0 revTrans = compose revInline (pruneRevision valid transition accepted)
             Revised columns d = runSoAUnbox hw src (enterStage AtColumns checked revTrans accepted)
             colMod = unboxedModule columns
         colOk <- mapFst (ErrVerifyStage "columns(PostDefunc)") (checkLinked PhPostDefunc imports colMod)
@@ -177,10 +181,6 @@ record PipelineResult (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : Sour
 public export
 Next : Type -> Type
 Next a = () -> Either PipelineError a
-
-recorded : (e -> PipelineError) -> (r : Either e a) -> Either PipelineError (Subset a (\x => r = Right x))
-recorded err (Left e) = Left (err e)
-recorded _ (Right x) = Right (Element x Refl)
 
 export
 finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : SourceGraph hw imports) ->
@@ -226,10 +226,11 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
                                   (checkUniquenessPromises owned checked)
     charged <- mapFst (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts owned checked)
     let atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
-    Revised edited reuse <- mapFst atReuse (runDropSpecAndExpandReuse src layouts owned charged)
+    Element edited changed <- recorded atReuse (runDropSpecAndExpandReuse layouts owned charged)
     verified <- mapFst atReuse (checkRevision PhPostMemory imports owned checked edited)
     Element () balanced <- recorded (uncurry ErrSpecialized) (checkSpecializations layouts owned checked charged edited verified).fst
     let program = MkVerifiedModule (revisedModule owned edited) verified
+        0 reuse = cellRevision checked charged changed verified balanced
         0 preTail = compose preMem (compose mem reuse)
         totals = stats cells.promotedCount ms
         log = notes ++ layoutNotes ++ borrowNotes

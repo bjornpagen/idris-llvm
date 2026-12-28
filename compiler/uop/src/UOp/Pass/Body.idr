@@ -1,0 +1,67 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+module UOp.Pass.Body
+
+import Decidable.Equality
+import UOp.ExtSym
+import UOp.Types
+import Linear.ST
+import UOp.Arena
+import UOp.Module
+
+%hide Prelude.(>>)
+%default total
+
+-- A retained row proves why it can skip the residual check. A changed
+-- row must include its exact output in that check, in source order.
+public export
+data BodyAction : (0 stable : FnGraph -> Type) -> (0 input : FnGraph) -> Type where
+  Preserve : (0 ok : stable f) -> BodyAction stable f
+  Recheck : (g : FnGraph) -> (0 sig : graphSignature g = graphSignature f) -> BodyAction stable f
+
+export
+editBodies : (source : List FnGraph) ->
+             ((f : FnGraph) -> ST s (Either VerifyError (BodyAction stable f))) ->
+             ST s (Either VerifyError (BodyRevision stable source))
+editBodies source visit = walk source [] [] (\_, _, rest => rest)
+  where
+    walk : (fs, out, todo : List FnGraph) ->
+           (0 resume : (xs, ys : List FnGraph) -> BodyEdits stable fs xs ys ->
+             BodyEdits stable source (reverseOnto xs out) (reverseOnto ys todo)) ->
+           ST s (Either VerifyError (BodyRevision stable source))
+    walk [] out todo resume =
+      pure (Right (Revised (reverse out) (reverse todo) (resume [] [] Unedited)))
+    walk (f :: fs) out todo resume = do
+      Right action <- visit f | Left err => pure (Left err)
+      case action of
+        Preserve ok => walk fs (f :: out) todo
+          (\xs, ys, rest => resume (f :: xs) ys (RetainedBody ok rest))
+        Recheck g sig => walk fs (g :: out) (g :: todo)
+          (\xs, ys, rest => resume (g :: xs) (g :: ys) (ReplacedBody sig rest))
+
+decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
+decEqParams [] [] = Yes Refl
+decEqParams [] (_ :: _) = No (\case Refl impossible)
+decEqParams (_ :: _) [] = No (\case Refl impossible)
+decEqParams ((t1, m1) :: xs) ((t2, m2) :: ys) =
+  case decEqTy t1 t2 of
+    No bad => No (\case Refl => bad Refl)
+    Yes Refl => case decEq m1 m2 of
+      No bad => No (\case Refl => bad Refl)
+      Yes Refl => case decEqParams xs ys of
+        No bad => No (\case Refl => bad Refl)
+        Yes Refl => Yes Refl
+
+public export
+sameSignatureDec : (a, b : FnGraph) -> Dec (graphSignature a = graphSignature b)
+sameSignatureDec a b =
+  case decEq a.fnId b.fnId of
+    No bad => No (\eq => bad (cong (.fnId) eq))
+    Yes idEq => case decEqParams a.params b.params of
+      No bad => No (\eq => bad (cong (.params) eq))
+      Yes psEq => case decEqTy a.retTy b.retTy of
+        No bad => No (\eq => bad (cong (.retTy) eq))
+        Yes retEq => Yes (irrelevantEq (mkEq idEq psEq retEq))
+  where
+    0 mkEq : {0 s1, s2 : FnSig} -> s1.fnId = s2.fnId -> s1.params = s2.params -> s1.retTy = s2.retTy -> s1 = s2
+    mkEq {s1 = MkFnSig _ _ _} {s2 = MkFnSig _ _ _} Refl Refl Refl = Refl
