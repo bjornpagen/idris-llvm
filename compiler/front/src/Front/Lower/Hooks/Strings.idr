@@ -72,7 +72,7 @@ ensureRecipeFn key stem params retTy recipe = do
       Left err => rejectRecipe k err
       Right (Element body prf) => do
         st' <- get LSt
-        let 0 acc : Accounted world body
+        let 0 acc : SupportBody world body
             acc = case prf of (_ ** (built, sealed)) => DerivedSynth recipe built sealed
         st'.installSupport body acc
         update LSt { fnMap $= StringMap.insert k (SpecResolved info) }
@@ -103,7 +103,7 @@ ensureFinRecipeFn key stem params retTy recipe = do
         Right (Element body prf) => case (decEqFnInfo (bodyInfo body) info, decEqParams info.paramTys (toList params), decEqTy info.retTy retTy) of
           (Yes infoEq, Yes pEq, Yes retEq) => do
             st' <- get LSt
-            let 0 sealedPair : (SynthFn world recipe (bodyInfo body), Accounted world body)
+            let 0 sealedPair : (SynthFn world recipe (bodyInfo body), SupportBody world body)
                 sealedPair = case prf of (_ ** (built, sealed)) => sealSynthRecipeFn {w = world} recipe body built sealed
             let 0 sf : SynthFn world recipe info
                 sf = replace {p = \v => SynthFn world recipe v} infoEq (Builtin.fst sealedPair)
