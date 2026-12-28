@@ -780,7 +780,9 @@ exposeOwnerCases protected d = runST (\s => do
     False <- pure (any (isSelfCall k) cal.nodes || cal.retTy /= f.retTy) | True => pure []
     Just root <- pure (fastRootRegion cal) | Nothing => pure []
     Just info <- classifyCaseST (indexedNode ix) owners site cal root | Nothing => pure []
-    Right (AdmitRetire _ _ _) <- pure (admitWholeBody info True (not (privateBoundary d k)) (externalCalls d k) True)
+    retained <- pure (not (privateBoundary d k))
+    count <- pure (externalCalls d k)
+    Right (AdmitRetire _ _ _) <- pure (admitWholeBody info True retained count True)
       | _ => pure []
     True <- keepsDrops ix cal.nodes root site | False => pure []
     Just edit <- spliceAt ix cal site cal.root Nothing

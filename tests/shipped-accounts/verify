@@ -25,7 +25,9 @@ if "$cc" "$@" --emit=obj --replay-request=tree.bad.uir Main.idr -o tree.o >/dev/
 references tree.o > refs
 # Checked increments are calls. Release increments now expand in the
 # emitter. Witness the large body in both via the actual allocation sites.
-if [ "${1-}" = --checked ]; then grep -q 'idris_rt_inc_' refs; fi
+for option do
+  if [ "$option" = --checked ]; then grep -q 'idris_rt_inc_' refs; fi
+done
 "$llvm/llvm-objdump" -r tree.o > relocations
 awk '/idris_rt_cell([^a-zA-Z0-9_]|$)/ {n++} END {exit n < 2047}' relocations
 awk 'NR==FNR {entry[$1]=1; next} $1 in entry {print; bad=1} END {exit bad}' entries refs
