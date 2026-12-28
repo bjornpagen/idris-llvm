@@ -12,7 +12,6 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.String
-import Linear.String.Iterator as StrIter
 import System
 import System.Directory
 import System.File
@@ -41,8 +40,6 @@ import public UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 
-%hide StrIter.unpack
-%hide StrIter.foldl
 %default total
 
 (.mitigationFlags) : TargetProfile -> List String

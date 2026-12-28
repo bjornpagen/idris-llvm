@@ -242,9 +242,10 @@ classifyExact [c, b, a] leaf = case a.text of
                    "prim__newArray" => hk HookNewArray; "prim__arrayGet" => hk HookArrayGet; "prim__arraySet" => hk HookArraySet; _ => Nothing
                  else Nothing
   "Linear"    => if b.text == "String" && c.text == "Iterator" then case leaf.text of
-                   "prim__scalarAt"  => pureRt SymStrScalarAt
-                   "prim__dropBytes" => pureRt SymStrDropBytes
-                   "scalarBytes"     => pureRt SymStrScalarBytes
+                   "cursorAt"        => pureRt SymStrScalarAt
+                   "cursorRest"      => pureRt SymStrDropBytes
+                   "cursorEnd"       => pureRt SymStrBytesLength
+                   "cursorWidth"     => pureRt SymStrScalarBytes
                    "strCharAt"       => hk (HookStrNat StrCharAt)
                    _                 => Nothing
                  else Nothing

@@ -43,9 +43,26 @@ fuse (DJoin DSemi left right SemiOut) body@(Join h (AtomLet _ (MkLetIx Z Refl)))
   useRel body + (case h of MkH n => n)
 fuse _ _ = 0
 
+-- Erased binders can follow the final live slot, even when there are no slots.
+data Fields : Type where
+  Ghost : (0 _ : Z = Z) -> Fields
+  Trailing : (x : Int) -> (0 _ : x = x) -> (0 _ : Z = Z) -> Fields
+  Mixed : (x : Int) -> (0 _ : x = x) -> (y : Int) -> (0 _ : y = y) -> Fields
+
+chooseFields : Int -> Fields
+chooseFields n = if n == 0 then Ghost Refl else
+                 if n == 1 then Trailing n Refl Refl else Mixed n Refl (n + 1) Refl
+
+slotsAgree : Fields -> Fields -> Fields -> Bool
+slotsAgree (Ghost _) (Trailing x _ _) (Mixed y _ z _) = x == 1 && y == 2 && z == 3
+slotsAgree _ _ _ = False
+
 main : IO ()
 main = do
   let h0 = MkH 5
   let r1 : Rel [h0] h0 = Join h0 (AtomLet h0 (MkLetIx 0 Refl))
   let r2 : Rel [] h0 = DJoin DSemi (Base h0) (Base h0) SemiOut
-  printLn (fuse r2 r1)
+  let k : Int = cast (length !(getLine))
+  if slotsAgree (chooseFields k) (chooseFields (k + 1)) (chooseFields (k + 2))
+    then printLn (fuse r2 r1)
+    else putStrLn "wrong constructor payload"

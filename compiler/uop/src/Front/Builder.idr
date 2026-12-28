@@ -706,21 +706,12 @@ seqClaims f d as (Bind _ _ (Pi _ _ _ t) sc) =
   seqClaims f (S d) (if isSeqTypeTerm t then d :: as else as) sc
 seqClaims _ _ _ _ = False
 
--- ============================================================================
--- Single world-indexed, resumable proof-closure auditor (HQ 16:04).
--- Shared by `Front.Lower.Audit`, `Front.Representation.Sequence`,
--- `Front.Lower.CheckedRewrite`, and `Front.Lower.Call`.
--- ============================================================================
-
+-- Root proofs cannot contain an unresolved or erased term. A declaration's
+-- type may contain either, so its signature scan follows their dependencies.
 public export
 data ClosureGrade = GradeSig | GradeBody
 
-mergeGrade : ClosureGrade -> ClosureGrade -> ClosureGrade
-mergeGrade GradeBody _ = GradeBody
-mergeGrade _ GradeBody = GradeBody
-mergeGrade GradeSig GradeSig = GradeSig
-
-data SlotAudit = SlotTrusted ClosureGrade | SlotRejected
+data SlotAudit = SlotTrusted | SlotRejected
 
 ||| Structural name equality that NEVER ignores `DN` display names and NEVER
 ||| treats bare session-local `Resolved` context indices as declaration identity.
@@ -949,11 +940,11 @@ export
 closureLedgerVisits : ProofClosureLedger w -> Nat
 closureLedgerVisits (MkClosureLedger _ v) = v
 
+-- Every settled declaration covers both its body and its signature.
 export
 closureLedgerHasTrusted : DeclHandle w -> ClosureGrade -> ProofClosureLedger w -> Bool
-closureLedgerHasTrusted h grade (MkClosureLedger settled _) = case SortedMap.lookup h settled of
-  Just (SlotTrusted GradeBody) => True
-  Just (SlotTrusted GradeSig)  => case grade of GradeSig => True; GradeBody => False
+closureLedgerHasTrusted h _ (MkClosureLedger settled _) = case SortedMap.lookup h settled of
+  Just SlotTrusted => True
   _ => False
 
 export
@@ -974,10 +965,8 @@ export
 data PendingClosure : (0 w : CheckedWorld) -> (0 roots : List (DeclHandle w)) -> Type where
   MkPendingClosure : (ledger : ProofClosureLedger w) ->
                      (targetHandle : DeclHandle w) ->
-                     (targetPhase : ClosureGrade) ->
-                     (workBody : List (DeclHandle w)) ->
-                     (workSig : List (DeclHandle w)) ->
-                     (tentative : SortedMap (DeclHandle w) ClosureGrade) ->
+                     (work : List (DeclHandle w)) ->
+                     (trial : SortedMap (DeclHandle w) SlotAudit) ->
                      (rem : Nat) -> (visits : Nat) ->
                      PendingClosure w roots
 
@@ -1049,31 +1038,9 @@ seqCheckDefStatus gd = case gd.definition of
   Builtin _ => if isTrustedTotal gd then Right () else Left False
   _ => Left False
 
-commitTentative : ProofClosureLedger w -> SortedMap (DeclHandle w) ClosureGrade -> Nat -> ProofClosureLedger w
-commitTentative (MkClosureLedger settled _) tentative visits =
-  let settled' = foldl (\acc, (k, g) => case SortedMap.lookup k acc of
-        Just SlotRejected     => acc
-        Just (SlotTrusted g0) => SortedMap.insert k (SlotTrusted (mergeGrade g0 g)) acc
-        Nothing               => SortedMap.insert k (SlotTrusted g) acc) settled (SortedMap.toList tentative)
-  in MkClosureLedger settled' visits
-
 rejectOnly : ProofClosureLedger w -> DeclHandle w -> Nat -> ProofClosureLedger w
 rejectOnly (MkClosureLedger settled _) h visits =
   MkClosureLedger (SortedMap.insert h SlotRejected settled) visits
-
-putTentative : DeclHandle w -> ClosureGrade -> SortedMap (DeclHandle w) ClosureGrade -> SortedMap (DeclHandle w) ClosureGrade
-putTentative h g m = case SortedMap.lookup h m of
-  Just g0 => SortedMap.insert h (mergeGrade g0 g) m
-  Nothing => SortedMap.insert h g m
-
-hasGrade : DeclHandle w -> ClosureGrade -> ProofClosureLedger w -> SortedMap (DeclHandle w) ClosureGrade -> Bool
-hasGrade h g (MkClosureLedger settled _) tentative =
-  case (SortedMap.lookup h settled, SortedMap.lookup h tentative) of
-    (Just (SlotTrusted GradeBody), _) => True
-    (Just (SlotTrusted GradeSig), _)  => case g of GradeSig => True; GradeBody => False
-    (_, Just GradeBody)               => True
-    (_, Just GradeSig)                => case g of GradeSig => True; GradeBody => False
-    _                                 => False
 
 isForbiddenHatchName : Name -> Bool
 isForbiddenHatchName n =
@@ -1098,70 +1065,40 @@ resolveDepsInWorld w = go []
           Right (_ ** decl) =>
             go (declarationHandle decl :: acc) ns
 
-walkSigCl : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> {0 roots : List (DeclHandle w)} ->
-            ProofClosureLedger w -> Nat -> Nat -> List (DeclHandle w) -> SortedMap (DeclHandle w) ClosureGrade ->
-            Core (ClosureStep w roots)
-walkSigCl _ ledger _ visits [] tentative =
-  pure (ClosureTrusted (commitTentative ledger tentative visits) MkTrustedClosure)
-walkSigCl w ledger Z visits (h :: _) _ = do
-  (_ ** decl ** _) <- resolveHandle w h
-  pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) (declarationName decl))
-walkSigCl w ledger (S r) visits (h :: hs) tentative = do
-  (gd ** decl ** _) <- resolveHandle w h
-  fullN <- toFullNames (declarationName decl)
-  if closureLedgerHasRejected h ledger
-    then pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
-    else if hasGrade h GradeSig ledger tentative
-      then walkSigCl w ledger (S r) visits hs tentative
-      else do
-        let visits' = S visits
-            deps = refersTo gd
-        False <- pure (gd.isEscapeHatch || any snd deps || isForbiddenHatchName fullN)
-          | True => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
-        case seqCheckDefStatus gd of
-          Left False => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
-          Left True  =>
-            pure (ClosureNeedsCheck gd.location fullN
-                    (MkPendingClosure ledger h GradeSig [] (h :: hs) tentative (S r) visits'))
-          Right () => case keys <$> seqMentions GradeSig gd.type of
-            Nothing => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
-            Just types => do
-              Right depHandles <- resolveDepsInWorld w (map fst deps ++ types)
-                | Left bad => pure (ClosureRejected (rejectOnly ledger h visits') bad)
-              walkSigCl w ledger r visits' (depHandles ++ hs) (putTentative h GradeSig tentative)
+closureDeps : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> Name -> GlobalDef ->
+              Core (Either Name (List (DeclHandle w)))
+closureDeps w name gd = case keys <$> seqMentions GradeSig gd.type of
+  Nothing => pure (Left name)
+  Just types => resolveDepsInWorld w (map fst (refersTo gd) ++ types)
 
-walkBodyCl : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> {0 roots : List (DeclHandle w)} ->
-             ProofClosureLedger w -> Nat -> Nat -> List (DeclHandle w) -> List (DeclHandle w) -> SortedMap (DeclHandle w) ClosureGrade ->
-             Core (ClosureStep w roots)
-walkBodyCl w ledger rem visits [] later tentative = walkSigCl w ledger rem visits later tentative
-walkBodyCl w ledger Z visits (h :: _) _ _ = do
-  (_ ** decl ** _) <- resolveHandle w h
-  pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) (declarationName decl))
-walkBodyCl w ledger (S r) visits (h :: hs) later tentative = do
-  (gd ** decl ** _) <- resolveHandle w h
-  fullN <- toFullNames (declarationName decl)
-  if closureLedgerHasRejected h ledger
-    then pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
-    else if hasGrade h GradeBody ledger tentative
-      then walkBodyCl w ledger (S r) visits hs later tentative
-      else do
+-- The trial map starts at the settled map and gains one entry per newly
+-- visited slot. A back edge skips that entry. Only an empty worklist can
+-- commit the trial, so a later rejection invalidates the whole pending cycle.
+walkClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> {0 roots : List (DeclHandle w)} ->
+              ProofClosureLedger w -> Nat -> Nat -> List (DeclHandle w) ->
+              SortedMap (DeclHandle w) SlotAudit -> Core (ClosureStep w roots)
+walkClosure _ _ _ visits [] trial =
+  pure (ClosureTrusted (MkClosureLedger trial visits) MkTrustedClosure)
+walkClosure w ledger rem visits (h :: hs) trial = case SortedMap.lookup h trial of
+  Just SlotTrusted => walkClosure w ledger rem visits hs trial
+  prior => do
+    (gd ** decl ** _) <- resolveHandle w h
+    fullN <- toFullNames (declarationName decl)
+    let MkClosureLedger settled _ = ledger
+    Nothing <- pure prior | Just _ => pure (ClosureRejected (MkClosureLedger settled visits) fullN)
+    case rem of
+      Z => pure (ClosureRejected (MkClosureLedger settled visits) fullN)
+      S r => do
         let visits' = S visits
-            deps = refersTo gd
-        False <- pure (gd.isEscapeHatch || any snd deps || isForbiddenHatchName fullN)
+        False <- pure (gd.isEscapeHatch || any snd (refersTo gd) || isForbiddenHatchName fullN)
           | True => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
         case seqCheckDefStatus gd of
           Left False => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
-          Left True  =>
-            pure (ClosureNeedsCheck gd.location fullN
-                    (MkPendingClosure ledger h GradeBody (h :: hs) later tentative (S r) visits'))
-          Right () => case keys <$> seqMentions GradeSig gd.type of
-            Nothing => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
-            Just types => do
-              Right bodyDeps <- resolveDepsInWorld w (map fst deps)
-                | Left bad => pure (ClosureRejected (rejectOnly ledger h visits') bad)
-              Right sigDeps <- resolveDepsInWorld w types
-                | Left bad => pure (ClosureRejected (rejectOnly ledger h visits') bad)
-              walkBodyCl w ledger r visits' (bodyDeps ++ hs) (sigDeps ++ later) (putTentative h GradeBody tentative)
+          Left True => pure (ClosureNeedsCheck gd.location fullN (MkPendingClosure ledger h hs trial r visits'))
+          Right () => do
+            Right deps <- closureDeps w fullN gd
+              | Left bad => pure (ClosureRejected (rejectOnly ledger h visits') bad)
+            walkClosure w ledger r visits' (deps ++ hs) (SortedMap.insert h SlotTrusted trial)
 
 ||| Extract checked `DeclHandle w` roots from a proof term via `resolveBinding w`.
 ||| Returns `Nothing` if any referenced name is unresolved, an untrusted primitive,
@@ -1180,10 +1117,8 @@ export
 startProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
                     ProofClosureLedger w -> (roots : List (DeclHandle w)) ->
                     Core (ClosureStep w roots)
-startProofClosure w ledger roots =
-  let bound : Nat = 2 * worldSlotCount w + 1
-      MkClosureLedger _ visits0 = ledger
-  in walkBodyCl w ledger bound visits0 roots [] SortedMap.empty
+startProofClosure w ledger@(MkClosureLedger settled visits) roots =
+  walkClosure w ledger (worldSlotCount w) visits roots settled
 
 ||| Resume a suspended proof-closure audit after the covering caller settled
 ||| ONLY the named `Unchecked` node. Ties the runtime `defs.gamma` lookup back
@@ -1193,7 +1128,7 @@ export
 resumeProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
                      {0 roots : List (DeclHandle w)} ->
                      PendingClosure w roots -> Core (ClosureStep w roots)
-resumeProofClosure w (MkPendingClosure ledger targetHandle phase workBody workSig tentative rem visits) = do
+resumeProofClosure w (MkPendingClosure ledger targetHandle work trial rem visits) = do
   (snapGd ** snapDecl ** _) <- resolveHandle w targetHandle
   targetName <- toFullNames (declarationName snapDecl)
   defs <- get Ctxt
@@ -1205,22 +1140,11 @@ resumeProofClosure w (MkPendingClosure ledger targetHandle phase workBody workSi
     | True => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
   True <- sameCheckedDeclForTotality snapDecl snapGd liveGd
     | False => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
-  case seqCheckDefStatus liveGd of
-    Right () => case (rem, keys <$> seqMentions GradeSig snapGd.type) of
-      (S r, Just types) => do
-        Right bodyDeps <- resolveDepsInWorld w (map fst (refersTo snapGd))
-          | Left bad => pure (ClosureRejected (rejectOnly ledger targetHandle visits) bad)
-        Right sigDeps <- resolveDepsInWorld w types
-          | Left bad => pure (ClosureRejected (rejectOnly ledger targetHandle visits) bad)
-        case phase of
-          GradeBody =>
-            let tailWork = case workBody of [] => []; (_ :: rest) => rest
-            in walkBodyCl w ledger r visits (bodyDeps ++ tailWork) (sigDeps ++ workSig) (putTentative targetHandle GradeBody tentative)
-          GradeSig =>
-            let tailWork = case workSig of [] => []; (_ :: rest) => rest
-            in walkSigCl w ledger r visits (bodyDeps ++ sigDeps ++ tailWork) (putTentative targetHandle GradeSig tentative)
-      _ => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
-    _ => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+  Right () <- pure (seqCheckDefStatus liveGd)
+    | Left _ => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+  Right deps <- closureDeps w targetName snapGd
+    | Left bad => pure (ClosureRejected (rejectOnly ledger targetHandle visits) bad)
+  walkClosure w ledger rem visits (deps ++ work) (SortedMap.insert targetHandle SlotTrusted trial)
 
 ||| Suspended sequence-representation seal awaiting proof-closure resumption.
 export
