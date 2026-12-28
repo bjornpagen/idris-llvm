@@ -368,98 +368,28 @@ namespace Bounds
   public export
   data Bounds : Scoped where
        None : Bounds Scope.empty
-       Add : (x : Name) -> Name -> Bounds xs -> Bounds (x :: xs)
+       NamedBound : (0 x : Name) -> Name -> SizeOf (x :: xs) -> Bounds xs -> Bounds (x :: xs)
 
+  -- Each prefix is reused for subsequent binder types and their local slots.
   export
   sizeOf : Bounds xs -> SizeOf xs
-  sizeOf None        = zero
-  sizeOf (Add _ _ b) = suc (sizeOf b)
+  sizeOf None = zero
+  sizeOf (NamedBound _ _ width _) = width
 
-addVars : SizeOf outer -> Bounds bound ->
-          NVar name (outer ++ vars) ->
-          NVar name (outer ++ (bound ++ vars))
-addVars p = insertNVarNames p . sizeOf
+  export
+  Add : (0 x : Name) -> Name -> Bounds xs -> Bounds (x :: xs)
+  Add x old bs = NamedBound x old (suc (sizeOf bs)) bs
 
--- The variable a name stands for: the first bound that replaces it, past
--- `outer` and the bounds `done` before it.
-resolveRef : SizeOf outer ->
-             SizeOf done ->
-             Bounds bound -> FC -> Name ->
-             Maybe (Var (outer ++ (done <>> (bound ++ vars))))
-resolveRef _ _ None _ _ = Nothing
-resolveRef {vars} p q (Add new old bs) fc n
-    = if n == old
-         then Just (weakenNs p (mkVarChiply q))
-         else resolveRef {vars} p (q :< new) bs fc n
-
-||| A name that resolves to a variable is the local at it; one that
-||| resolves to none stays as it was.
-resolvedOr : Lazy (Term vars) -> FC -> Maybe (Var vars) -> Term vars
-resolvedOr t fc Nothing = t
-resolvedOr t fc (Just (MkVar p)) = Local fc Nothing _ p
-
--- Each kind of node that holds terms is traversed by a function of its
--- own, so that every recursive call is on a part of its argument.
-mutual
-  mkLocalsPi : SizeOf outer -> Bounds bound ->
-               PiInfo (Term (outer ++ vars)) -> PiInfo (Term (outer ++ (bound ++ vars)))
-  mkLocalsPi outer bs Implicit = Implicit
-  mkLocalsPi outer bs Explicit = Explicit
-  mkLocalsPi outer bs AutoImplicit = AutoImplicit
-  mkLocalsPi outer bs (DefImplicit t) = DefImplicit (mkLocals outer bs t)
-
-  mkLocalsBinder : SizeOf outer -> Bounds bound ->
-                   Binder (Term (outer ++ vars)) -> Binder (Term (outer ++ (bound ++ vars)))
-  mkLocalsBinder outer bs (Lam fc c p ty)
-      = Lam fc c (mkLocalsPi outer bs p) (mkLocals outer bs ty)
-  mkLocalsBinder outer bs (Let fc c val ty)
-      = Let fc c (mkLocals outer bs val) (mkLocals outer bs ty)
-  mkLocalsBinder outer bs (Pi fc c p ty)
-      = Pi fc c (mkLocalsPi outer bs p) (mkLocals outer bs ty)
-  mkLocalsBinder outer bs (PVar fc c p ty)
-      = PVar fc c (mkLocalsPi outer bs p) (mkLocals outer bs ty)
-  mkLocalsBinder outer bs (PLet fc c val ty)
-      = PLet fc c (mkLocals outer bs val) (mkLocals outer bs ty)
-  mkLocalsBinder outer bs (PVTy fc c ty) = PVTy fc c (mkLocals outer bs ty)
-
-  mkLocalsTerms : SizeOf outer -> Bounds bound ->
-                  List (Term (outer ++ vars)) -> List (Term (outer ++ (bound ++ vars)))
-  mkLocalsTerms outer bs [] = []
-  mkLocalsTerms outer bs (t :: ts) = mkLocals outer bs t :: mkLocalsTerms outer bs ts
-
-  mkLocals : SizeOf outer -> Bounds bound ->
-             Term (outer ++ vars) -> Term (outer ++ (bound ++ vars))
-  mkLocals outer bs (Local fc r idx p)
-      = localAt fc r (addVars outer bs (MkNVar p))
-  mkLocals outer bs (Ref fc Bound name)
-      = resolvedOr (Ref fc Bound name) fc (resolveRef outer [<] bs fc name)
-  mkLocals outer bs (Ref fc nt name)
-      = Ref fc nt name
-  mkLocals outer bs (Meta fc name y xs)
-      = resolvedOr (Meta fc name y (mkLocalsTerms outer bs xs)) fc (resolveRef outer [<] bs fc name)
-  mkLocals outer bs (Bind fc x b scope)
-      = Bind fc x (mkLocalsBinder outer bs b)
-             (mkLocals (suc outer) bs scope)
-  mkLocals outer bs (App fc fn arg)
-      = App fc (mkLocals outer bs fn) (mkLocals outer bs arg)
-  mkLocals outer bs (As fc s as tm)
-      = As fc s (mkLocals outer bs as) (mkLocals outer bs tm)
-  mkLocals outer bs (TDelayed fc x y)
-      = TDelayed fc x (mkLocals outer bs y)
-  mkLocals outer bs (TDelay fc x t y)
-      = TDelay fc x (mkLocals outer bs t) (mkLocals outer bs y)
-  mkLocals outer bs (TForce fc r x)
-      = TForce fc r (mkLocals outer bs x)
-  mkLocals outer bs (PrimVal fc c) = PrimVal fc c
-  mkLocals outer bs (Erased fc Impossible) = Erased fc Impossible
-  mkLocals outer bs (Erased fc Placeholder) = Erased fc Placeholder
-  mkLocals outer bs (Erased fc (Dotted t)) = Erased fc (Dotted (mkLocals outer bs t))
-  mkLocals outer bs (TType fc u) = TType fc u
+-- Only the inserted names can be selected. The first match shadows the rest.
+resolveRef : SizeOf done -> Bounds bound -> Name -> Maybe (Var (done <>> bound))
+resolveRef _ None _ = Nothing
+resolveRef q (NamedBound new old _ bs) n =
+  if n == old then Just (mkVarChiply q) else resolveRef (q :< new) bs n
 
 export
 refsToLocals : Bounds bound -> Term vars -> Term (bound ++ vars)
 refsToLocals None y = y
-refsToLocals bs y = mkLocals zero bs y
+refsToLocals bs y = scopeTerm (BindNames zero (sizeOf bs) (resolveRef [<] bs)) y
 
 -- Replace any reference to 'x' with a locally bound name 'new'
 export

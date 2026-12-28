@@ -191,9 +191,9 @@ export
 localOfIdx (MkVar p) = IsLocalAt
 
 ------------------------------------------------------------------------
--- A scope action only decides how to cross a binder and how to read a
--- local. Substitution weakens an inserted value, never visits it again
--- with the substitution intended for its occurrence.
+-- Binding names inserts slots like weakening, but can also resolve a
+-- bound reference or meta into one of the new slots. Substitution
+-- weakens an inserted value without visiting it again.
 public export
 data ScopeMap : Scope -> Scope -> Type where
   RenInsert : SizeOf local -> SizeOf ns -> ScopeMap (local ++ outer) (local ++ (ns ++ outer))
@@ -205,10 +205,13 @@ data ScopeMap : Scope -> Scope -> Type where
   -- A complete environment has no residual tail to measure or search.
   FillScope : Weaken Term -> SizeOf outer -> Subst Term ds vars ->
               ScopeMap (outer ++ ds) (outer ++ vars)
+  BindNames : SizeOf local -> SizeOf ns -> (Name -> Maybe (Var ns)) ->
+              ScopeMap (local ++ outer) (local ++ (ns ++ outer))
 
 public export
 liftMap : ScopeMap xs ys -> ScopeMap (x :: xs) (x :: ys)
 liftMap (RenInsert out ns) = RenInsert (suc out) ns
+liftMap (BindNames out ns resolve) = BindNames (suc out) ns resolve
 liftMap RenEmbed = RenEmbed
 liftMap (RenCompat prf) = RenCompat (Ext prf)
 liftMap (RenThin th) = RenThin (Keep th)
@@ -219,6 +222,7 @@ public export
 mapLocal : ScopeMap xs ys -> FC -> Maybe Bool ->
            (idx : Nat) -> (0 _ : IsVar nm idx xs) -> Term ys
 mapLocal (RenInsert out ns) fc r idx p = Local fc r _ (insertIsVar out ns p)
+mapLocal (BindNames out ns _) fc r idx p = Local fc r _ (insertIsVar out ns p)
 mapLocal RenEmbed fc r idx p = Local fc r idx (embedIsVar p)
 mapLocal (RenCompat prf) fc r idx p = Local fc r idx (renamedIsVar prf p).snd
 mapLocal (RenThin th) fc r idx p = localOf fc r (thinIsVar p th)
@@ -257,7 +261,13 @@ mutual
   public export
   scopeTerm : ScopeMap xs ys -> Term xs -> Term ys
   scopeTerm m (Local fc r idx p) = mapLocal m fc r idx p
+  scopeTerm (BindNames out _ resolve) (Ref fc Bound name) = case resolve name of
+    Just (MkVar p) => Local fc Nothing _ (weakenIsVar out (embedIsVar p))
+    Nothing => Ref fc Bound name
   scopeTerm m (Ref fc nt name) = Ref fc nt name
+  scopeTerm m@(BindNames out _ resolve) (Meta fc name idx args) = case resolve name of
+    Just (MkVar p) => Local fc Nothing _ (weakenIsVar out (embedIsVar p))
+    Nothing => Meta fc name idx (scopeTerms m args)
   scopeTerm m (Meta fc name idx args) = Meta fc name idx (scopeTerms m args)
   scopeTerm m (Bind fc x b body) = Bind fc x (scopeBinder m b) (scopeTerm (liftMap m) body)
   scopeTerm m (App fc fn arg) = App fc (scopeTerm m fn) (scopeTerm m arg)
@@ -430,12 +440,6 @@ IsScoped Term where
   thin = thinTerm
   compatNs prf = compatTerm prf
 
-------------------------------------------------------------------------
--- A local by its index
-
--- A local is its location, its `let` hint and its index: the name and the
--- proof are erased, and two proofs that a name is at an index are one. So
--- a proof over terms reads off an operation which local it makes, by
 ------------------------------------------------------------------------
 -- Smart constructors
 

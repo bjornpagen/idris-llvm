@@ -18,8 +18,6 @@ import Data.DPair
 
 import Libraries.Data.List.SizeOf
 
-import Libraries.Data.Erased
-
 %default total
 
 ------------------------------------------------------------------------
@@ -119,22 +117,6 @@ locateIsVarGE (MkSizeOf Z Z) so v = rewrite minusZeroRight idx in v
 locateIsVarGE (MkSizeOf (S k) (S l)) so v = case v of
   Later v => locateIsVarGE (MkSizeOf k l) so v
 
--- Which side of `local` index `idx` is on, as `choose` decides it: a
--- function of its own, so that a proof follows the decision.
-locatedBy : {idx : Nat} -> (s : SizeOf local) ->
-  (0 p : IsVar x idx (local ++ outer)) ->
-  Either (So (idx < size s)) (So (not (idx < size s))) ->
-  Either (Erased (IsVar x idx local))
-         (Erased (IsVar x (idx `minus` size s) outer))
-locatedBy s p (Left so) = Left (MkErased (locateIsVarLT s so p))
-locatedBy s p (Right so) = Right (MkErased (locateIsVarGE s so p))
-
-locateIsVar : {idx : Nat} -> (s : SizeOf local) ->
-  (0 p : IsVar x idx (local ++ outer)) ->
-  Either (Erased (IsVar x idx local))
-         (Erased (IsVar x (idx `minus` size s) outer))
-locateIsVar s p = locatedBy s p (choose (idx < size s))
-
 ------------------------------------------------------------------------
 -- Variable in scope
 
@@ -198,25 +180,6 @@ namespace NVar
   later : NVar nm ns -> NVar nm (n :: ns)
   later (MkNVar p) = MkNVar (Later p)
 
-export
-forgetName : NVar nm vars -> Var vars
-forgetName (MkNVar p) = MkVar p
-
-recoverName : (v : Var vars) -> NVar (varNm v) vars
-recoverName (MkVar p) = MkNVar p
-
--- A named variable on the side its index was found on.
-nvarAt : {idx, k : Nat} ->
-         Either (Erased (IsVar nm idx local)) (Erased (IsVar nm (idx `minus` k) outer)) ->
-         Either (NVar nm local) (NVar nm outer)
-nvarAt (Left p) = Left (MkNVar (runErased p))
-nvarAt (Right p) = Right (MkNVar (runErased p))
-
-export
-locateNVar : SizeOf local -> NVar nm (local ++ outer) ->
-             Either (NVar nm local) (NVar nm outer)
-locateNVar s (MkNVar p) = nvarAt {k = size s} (locateIsVar s p)
-
 ------------------------------------------------------------------------
 -- Scope checking
 
@@ -229,11 +192,18 @@ isVar n [] = Nothing
 isVar n (m :: ms)
     = if n == m then pure first else later <$> isVar n ms
 
+-- The same decision indexes the result and its VarLocated proof.
+locatedBy : {idx : Nat} -> (s : SizeOf local) ->
+            (0 p : IsVar x idx (local ++ outer)) ->
+            Either (So (idx < size s)) (So (not (idx < size s))) ->
+            Either (Var local) (Var outer)
+locatedBy s p (Left so) = Left (MkVar (locateIsVarLT s so p))
+locatedBy s p (Right so) = Right (MkVar (locateIsVarGE s so p))
+
 export
 locateVar : SizeOf local -> Var (local ++ outer) ->
             Either (Var local) (Var outer)
-locateVar s v  = bimap forgetName forgetName
-  $ locateNVar s (recoverName v)
+locateVar s (MkVar {varIdx} p) = locatedBy s p (choose (varIdx < size s))
 
 ------------------------------------------------------------------------
 -- Weakening
@@ -268,29 +238,22 @@ insertNVarNames : GenWeakenable (NVar name)
 insertNVarNames p q (MkNVar v) = MkNVar (insertIsVar p q v)
 
 insertVarNames : GenWeakenable Var
-insertVarNames p q v = forgetName $ insertNVarNames p q (recoverName v)
+insertVarNames p q (MkVar v) = MkVar (insertIsVar p q v)
 
 ------------------------------------------------------------------------
 -- Strengthening
 
-strengthenIsVar : {n : Nat} -> (s : SizeOf inner) ->
-  (0 p : IsVar x n (inner ++ vars)) ->
-  Maybe (Erased (IsVar x (n `minus` size s) vars))
-strengthenIsVar s p = case locateIsVar s p of
-  Left _ => Nothing
-  Right p => pure p
-
 strengthenVar : SizeOf inner ->
   Var (inner ++ vars) -> Maybe (Var vars)
-strengthenVar s (MkVar p)
-  = do MkErased p <- strengthenIsVar s p
-       pure (MkVar p)
+strengthenVar s v = case locateVar s v of
+  Left _ => Nothing
+  Right w => Just w
 
 strengthenNVar : SizeOf inner ->
   NVar x (inner ++ vars) -> Maybe (NVar x vars)
-strengthenNVar s (MkNVar p)
-  = do MkErased p <- strengthenIsVar s p
-       pure (MkNVar p)
+strengthenNVar s (MkNVar {nvarIdx} p) = case choose (nvarIdx < size s) of
+  Left _ => Nothing
+  Right so => Just (MkNVar (locateIsVarGE s so p))
 
 ------------------------------------------------------------------------
 -- Reindexing
@@ -464,8 +427,7 @@ pastMinus (S n) (S m) (LTESucc lte) = cong S (pastMinus n m lte)
 
 0 locatedVarBy : {idx : Nat} -> (s : SizeOf local) -> (0 p : IsVar nm idx (local ++ outer)) ->
                  (c : Either (So (idx < size s)) (So (not (idx < size s)))) ->
-                 VarLocated {outer} s (MkVar p)
-                   (bimap TT.Var.forgetName TT.Var.forgetName (nvarAt {local} {outer} {k = size s} (locatedBy {outer} s p c)))
+                 VarLocated {outer} s (MkVar p) (locatedBy {outer} s p c)
 locatedVarBy s p (Left so) = LocatedIn Refl (ltOpReflectsLT idx (size s) so)
 locatedVarBy s p (Right so) = LocatedPast (sym (pastMinus (size s) idx (notLessIsAtLeast idx (size s) so)))
 
