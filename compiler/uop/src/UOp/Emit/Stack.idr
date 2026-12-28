@@ -177,9 +177,7 @@ record StackActivation where
   incoming : Nat
   edges : List (FnId, Transfer)
 
--- A release SCC already has a single depth. Keep each member's retained
--- calls paired with its own frame. The member with the largest frame need
--- not be the one with the deepest callee.
+-- A component shares one bound across all its entries.
 Vertices : Type -> Type
 Vertices s = STMap FnId s (List StackActivation)
 
@@ -193,13 +191,16 @@ export
 data StackPlan = Components TargetProfile (Bound Functions) RustRegistry (List String) (StrMap ()) (List Component)
 
 -- A clone needs a backend ownership record. Its spelling proves nothing.
+ownsFrame : List RustPackage -> StackPlan -> String -> Bool
+ownsFrame imports (Components _ _ registry _ names _) name =
+  isJust (smLookup name names) || isJust (resolveImport registry name) ||
+  any (\p => isJust (lookup name p.helpers)) imports
+
 ownership : List RustPackage -> StackPlan -> StrMap Nat -> Either CompileError ()
-ownership imports (Components _ _ registry keys names _) rows = do
+ownership imports plan@(Components _ _ _ keys _ _) rows = do
   unless (map (.digest) imports == keys) (Left BadRustReceipt)
   for_ (smEntries rows) $ \(name,_) =>
-    unless (isJust (smLookup name names) || isJust (resolveImport registry name) ||
-            any (\p => isJust (lookup name p.helpers)) imports)
-           (Left (UnownedFrame name))
+    unless (ownsFrame imports plan name) (Left (UnownedFrame name))
 
 mapShardError : ShardError -> CompileError
 mapShardError ShardWrongUnits         = WrongUnits
@@ -318,21 +319,21 @@ machineRows text = do
 -- Object text is the authority for survival after ThinLTO. Cache hits
 -- have no remarks. Bind their measurements to the actual object bytes.
 export
-objectSymbols : StackPlan -> String -> List String
-objectSymbols (Components tp _ _ _ names _) report = mapMaybe symbol (lines report)
+objectSymbols : List RustPackage -> StackPlan -> String -> List String
+objectSymbols imports plan@(Components tp _ _ _ _ _) report =
+  filter (ownsFrame imports plan) (map symbol (lines report))
   where
-    symbol : String -> Maybe String
-    symbol sym = do
-      let name = if tp.isDarwin then substr 1 (length sym) sym else sym
-      () <- smLookup name names
-      pure name
+    symbol : String -> String
+    symbol sym = if tp.isDarwin then substr 1 (length sym) sym else sym
 
 export
-sizesFor : MachineRows -> List String -> Maybe String
+sizesFor : MachineRows -> List String -> Either CompileError String
 sizesFor (Observed rows) ns = unlines <$> traverse entry ns
   where
-    entry : String -> Maybe String
-    entry n = (\size => show size ++ " stack bytes in function '" ++ n ++ "'") <$> smLookup n rows
+    entry : String -> Either CompileError String
+    entry n = case smLookup n rows of
+      Just size => Right (show size ++ " stack bytes in function '" ++ n ++ "'")
+      Nothing => Left (MissingFrameReceipt n)
 
 public export
 data FrameCapture = Codegen String | ElfReadObj String String | LinkedObject (List String) String | LinkWarnings String
@@ -350,7 +351,8 @@ captureRows (Codegen txt) = do
   pure rows
 captureRows (LinkedObject ns txt) = do
   measured@(Observed rows) <- machineRows txt
-  unless (sizesFor measured ns == Just txt) (Left (UnreadReport "object frame inventory"))
+  exact <- sizesFor measured ns
+  unless (exact == txt) (Left (UnreadReport "object frame inventory"))
   pure rows
 
 -- The raw plan is an upper bound on calls. Inlined and removed bodies
@@ -361,16 +363,31 @@ claimFrames imports plan rows with (ownership imports plan rows) proof exact
   _ | Left err = Left err
   _ | Right () = Right (Claimed {imports} rows exact)
 
+entrySymbols : StackPlan -> List String
+entrySymbols (Components tp _ _ _ names _) =
+  if hwBackend tp.hw == BackendCpu
+     then "main" :: bodyName :: ["__idris_release_cells" | isJust (smLookup "__idris_release_cells" names)]
+     else ["run"]
+
+completeFrames : StackPlan -> StrMap Nat -> StrMap Nat
+completeFrames (Components _ _ _ _ names _) rows =
+  foldl (\acc, (n, _) => insertMaxStr n 0 acc) rows (smEntries names)
+
 export
 claimBackendFrames : List RustPackage -> (plan : StackPlan) -> List FrameCapture ->
                      Either CompileError (Measured plan)
-claimBackendFrames imports plan@(Components tp _ _ _ names _) captures = do
-  rows <- foldlM merge smEmpty captures
-  let entry = if hwBackend tp.hw == BackendCpu then "main" else "run"
-  unless (isJust (smLookup entry rows)) (Left (MissingFrameReceipt entry))
-  let complete = Prelude.foldl (\acc, (n, _) => insertMaxStr n 0 acc) rows (smEntries names)
-  claimFrames imports plan complete
+claimBackendFrames imports plan captures = do
+  let (warnings, actual) = partition advisory captures
+  observed <- foldlM merge smEmpty actual
+  for_ (entrySymbols plan) $ \entry =>
+    unless (isJust (smLookup entry observed)) (Left (MissingFrameReceipt entry))
+  rows <- foldlM merge observed warnings
+  claimFrames imports plan (completeFrames plan rows)
   where
+    advisory : FrameCapture -> Bool
+    advisory (LinkWarnings _) = True
+    advisory _ = False
+
     merge : StrMap Nat -> FrameCapture -> Either CompileError (StrMap Nat)
     merge acc c = do
       fresh <- captureRows c
@@ -470,14 +487,19 @@ connect g i j how = do
     | _ => writeSTRef g.failed (Just (lost (ErrMissingFunction i)))
   insertST g.rows i ({ edges := (j,how) :: caller.edges } caller :: rest)
 
+-- A cell with scalar fields is owned, but freed inline. The same layout
+-- decision that selects a helper in Drop determines whether a call exists.
+withDisposal : StackGraph s -> SumLayoutInfo -> (Disposal -> ST s ()) -> ST s ()
+withDisposal g si use = whenST si.releasesFields $ do
+  Just dest <- lookupSumEntry g.sums si.sumId
+    | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum si.sumId))))
+  use dest
+
 dropValue : {lays : LayoutTable} -> SumOrder lays -> StackGraph s -> FnId -> Ty -> ST s ()
 dropValue order g i ty = case releaseTargetSlotsOf order ty of
   Left err => writeSTRef g.failed (Just (lost err))
-  Right slots => forEachST slots (\fi => do
-    let sid = (index1 lays.bySlot fi).sumId
-    Just dest <- lookupSumEntry g.sums sid
-      | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum sid))))
-    connect g i dest.full RetainFrame)
+  Right slots => forEachST slots (\fi =>
+    withDisposal g (index1 lays.bySlot fi) (\dest => connect g i dest.full RetainFrame))
 
 -- Each full-release group is already maximal under musttail or an iterative
 -- spine loop. A reset retains the child helper even when it calls back into
@@ -497,12 +519,11 @@ releaseGraph order tailBase g groups = do
     insertST g.rows node.full (Calls (sumReleaseName si.sumId) (if isSteppedKind node.kind then tailBase else 0) [] :: peers)
     case slotOfSum lays si.sumId of
       Nothing => failOpen si.sumId
-      Just fi => forEachST (index1 order.helperAdj fi) (\destFi => do
-        let sid = (index1 lays.bySlot destFi).sumId
-        Just dest <- lookupSumEntry g.sums sid | Nothing => failOpen sid
-        connect g node.children dest.full RetainFrame
-        unlessST (sameReleaseCycle node.kind dest.kind)
-                 (connect g node.full dest.full RetainFrame))))
+      Just fi => forEachST (index1 order.helperAdj fi) (\destFi =>
+        withDisposal g (index1 lays.bySlot destFi) $ \dest => do
+          connect g node.children dest.full RetainFrame
+          unlessST (sameReleaseCycle node.kind dest.kind)
+                   (connect g node.full dest.full RetainFrame))))
 
 -- Only subtrees of a value-producing region return into a continuation.
 -- The same parent walk classifies these sites during tail lowering.
@@ -535,9 +556,9 @@ callsST tp order g fns tailCC f = do
             -- Fused unpack bypasses the helper, but its children fit the
             -- same entry bound (fusedDropBound).
             (InstReset ReleaseFields, TSum id) => do
-              Just route <- lookupSumEntry g.sums id
+              Just si <- pure (findSum id lays)
                 | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum id))))
-              connect g f.fnId route.children RetainFrame
+              withDisposal g si (\route => connect g f.fnId route.children RetainFrame)
             (_, ty) => dropValue order g f.fnId ty
     case nd.instr of
       InstCall fn => call fn False
@@ -716,6 +737,19 @@ edgeDemand : Transfer -> Nat -> Nat -> Nat -> Nat
 edgeDemand RetainFrame frame slot k = frame + slot + k
 edgeDemand ReplaceFrame _ _ k = k
 
+-- If LLVM inlines a tail destination, its non-tail descendants now
+-- execute below the caller's frame. Preserve that suffix independently
+-- of the height of the original destination. Pure tail chains still
+-- contribute only their largest frame.
+record StackSpan where
+  constructor Span
+  height, below : Nat
+
+public export
+edgeBelow : Transfer -> Nat -> Nat -> Nat -> Nat
+edgeBelow RetainFrame slot height _ = slot + height
+edgeBelow ReplaceFrame _ _ below = below
+
 export
 computeMaxStackBytes : (plan : StackPlan) -> Measured plan -> Either CompileError StackReport
 computeMaxStackBytes (Components tp n _ _ _ parts) measured = runST (\s => do
@@ -729,7 +763,7 @@ computeMaxStackBytes (Components tp n _ _ _ parts) measured = runST (\s => do
   forEachST parts (\group => do
     forEachST group.indices (setBitST inside)
     own <- newSTRef (the Nat 0)
-    outer <- newSTRef (the Nat 0)
+    outer <- newSTRef (Span 0 0)
     forEachST group.frames (\row => do
       Just localBytes <- pure (smLookup row.symbol frames)
         | Nothing => writeSTRef err (Just (UnreadFrames row.symbol "missing measurement"))
@@ -738,11 +772,15 @@ computeMaxStackBytes (Components tp n _ _ _ parts) measured = runST (\s => do
       forEachST row.edges (\(v, transfer) => unlessST !(testBitST inside v) $ do
         Just downstream <- lookupST depths v
           | Nothing => writeSTRef err (Just (lost (ErrMissingFunction v)))
-        modifySTRef outer (maxOf (edgeDemand transfer size slot downstream))))
+        modifySTRef outer (\best =>
+          Span (maxOf best.height (edgeDemand transfer size slot downstream.height))
+               (maxOf best.below (edgeBelow transfer slot downstream.height downstream.below)))))
     self <- readSTRef own
     out <- readSTRef outer
-    let depth = group.depthBound * self + maxOf self out
-    forEachST group.indices (\i => do clearBitST inside i; insertST depths i depth)
+    let extra = group.depthBound * self
+        depth = extra + maxOf (self + out.below) out.height
+        span = Span depth (extra + out.below)
+    forEachST group.indices (\i => do clearBitST inside i; insertST depths i span)
     modifySTRef peak (maxOf depth))
   Nothing <- readSTRef err | Just e => pure (Left e)
   depth <- readSTRef peak

@@ -770,7 +770,7 @@ collectCguStackFrames expectDirect = foldlM capture [] . concatMap (\j => j.firs
 covering
 backendCache : Stage work EmitExe -> Build FileName
 backendCache stage = do
-  let path = maybe (stage.dir ++ "/lto_relink") (\d => d.text ++ "/backend-pei1") stage.env.cache
+  let path = maybe (stage.dir ++ "/lto_relink") (\d => d.text ++ "/backend-pei2") stage.env.cache
   ensureDirExists path
   Right h <- openDir path | Left err => throwE (FileFailed (WriteScratch path) err)
   closeDir h
@@ -793,14 +793,14 @@ objectMeasurements cache path fresh names = do
         rows <- wholeBuffer buf
         toHex <$> hashTtcSlices [input, rows]
   case sizesFor fresh names of
-    Just text => do
+    Right text => do
       stamp <- checksum text
       pid <- liftIO getPID
       let tmp = recordPath ++ ".tmp." ++ show pid
       onFile (WriteScratch tmp) (writeFile tmp (stamp ++ "\n" ++ text))
       ignore (runStep "publish object measurements" ["/bin/mv", "-f", "--", tmp, recordPath])
       pure (LinkedObject names text)
-    Nothing => do
+    Left _ => do
       receipt <- readArtifact recordPath Nothing
       stored <- getString receipt 0 !(rawSize receipt)
       let (stamp, rest) = break (== '\n') (unpack stored)
@@ -810,16 +810,22 @@ objectMeasurements cache path fresh names = do
       pure (LinkedObject names text)
 
 covering
-linkedFrames : ToolchainPaths -> StackPlan -> FileName -> String -> String -> Build (List FrameCapture)
-linkedFrames tc plan cache dir log = do
+linkedFrames : Environment -> StackPlan -> FileName -> String -> String -> Build (List FrameCapture)
+linkedFrames env plan cache dir log = do
   fresh <- liftEither (machineRows log)
   files <- onFile (ReadFrames dir) (listDir dir)
   when (null files) (throwE (MissingFrameReceipt dir))
   captures <- for files $ \file => do
     let obj = dir ++ "/" ++ file
-    report <- runStep "llvm-nm" [tc.llvmDir ++ "/llvm-nm", "--defined-only", "--just-symbol-name", "--no-sort", obj]
-    let names = objectSymbols plan report
-    if null names then pure Nothing else Just <$> objectMeasurements cache obj fresh names
+    -- ELF lld also saves a zero-byte slot for an unneeded backend.
+    nonempty <- if env.profile.isDarwin then pure True else
+      onFile (ReadFrames obj) $ withFile obj Read pure $ \h => do
+        Right sz <- fileSize h | Left e => pure (Left e)
+        pure (Right (sz > 0))
+    if not nonempty then pure Nothing else do
+      report <- runStep "llvm-nm" [env.tools.llvmDir ++ "/llvm-nm", "--defined-only", "--just-symbol-name", "--no-sort", obj]
+      let names = objectSymbols env.imports plan report
+      if null names then pure Nothing else Just <$> objectMeasurements cache obj fresh names
   pure (LinkWarnings log :: catMaybes captures)
 
 -- Object and assembly output have the same import obligations as a linked
@@ -960,16 +966,18 @@ compileShards work opts action actual granted = do
             let objects = opts.dir ++ "/lto_objs"
             onFile (WriteScratch objects) (createDir objects)
             let thin = Thin cache objects
-                measure : String -> Build (Charge opts)
-                measure log = do
-                  captures <- linkedFrames tc (stackPlan work) cache objects log
+                measure : String -> String -> Build (Charge opts)
+                measure dir log = do
+                  captures <- linkedFrames opts.env (stackPlan work) cache dir log
                   liftEither (chargeFrames work opts captures)
             log <- traceIO opts.tracer "driver.thinlto_link" "driver" [("cgus", show (length jobs))]
                      (runStep "clang(thinlto+lld)" (cmd thin))
-            charge <- measure log
+            charge <- measure objects log
             if bounds charge.report == bounds initial then pure charge else do
               -- A relink creates a new image. Old frame rows cannot discharge it.
-              actual <- measure =<< relink charge (cmd thin)
+              let finalObjects = opts.dir ++ "/lto_final"
+              onFile (WriteScratch finalObjects) (createDir finalObjects)
+              actual <- measure finalObjects =<< relink charge (cmd (Thin cache finalObjects))
               if bounds actual.report == bounds charge.report then pure actual else throwE StackMoved
       run use command
 
@@ -995,7 +1003,7 @@ withScratch output build = do
   dir <- trim <$> runStep "compiler working directory" (["mktemp", "-d", "--"] ++ args)
   result <- tryError (build dir)
   traverse_ removeFlatDir
-    [ dir ++ "/lto_objs", dir ++ "/lto_relink"
+    [ dir ++ "/lto_objs", dir ++ "/lto_final", dir ++ "/lto_relink"
     , dir ++ "/module.dSYM/Contents/Resources/DWARF"
     , dir ++ "/module.dSYM/Contents/Resources"
     , dir ++ "/module.dSYM/Contents", dir ++ "/module.dSYM", dir ]

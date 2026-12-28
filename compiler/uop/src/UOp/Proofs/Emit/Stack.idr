@@ -46,6 +46,16 @@ coversPoint {p} (Descend {a, l, s, kNext} args local ret edge rest) =
   in transitive (coversPoint rest)
        (rewrite sym (plusAssociative p (a + l + s) kNext) in plusLteMonotone reflexive below)
 
+||| Inlining a tail target can expose an ordinary call below this frame.
+||| Both that execution and the original tail transfer fit the new peak.
+export
+0 inlinedTailBound : (caller, slot, child, target : Nat) ->
+   let suffix = edgeBelow ReplaceFrame slot target (edgeBelow RetainFrame slot child 0)
+       peak = maxOf (caller + suffix) target in
+   (LTE (edgeDemand RetainFrame caller slot child) peak, LTE target peak)
+inlinedTailBound caller slot child target =
+  rewrite sym (plusAssociative caller slot child) in coversBoth (caller + (slot + child)) target
+
 ||| Fusing an unpack can call a child directly. In a stepped component
 ||| the child already has its parent's depth. Across components the full
 ||| entry pays at least that much, including the retained return slot.
