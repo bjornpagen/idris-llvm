@@ -50,7 +50,7 @@ NoUniqueArg allowed fg =
 public export
 record ClosedPromoSums (0 mod : UIRModule) (0 allowed : NatMap ()) where
   constructor MkClosedPromoSums
-  0 sumsClosed : All (\kv => SumEntryPromoClosed allowed mod (Builtin.fst kv)) (nmToList allowed)
+  0 sumsClosed : MapAll (\sid, _ => SumEntryPromoClosed allowed mod sid) allowed
   0 noUnique   : All (NoUniqueArg allowed) mod.fns
 
 export
@@ -59,7 +59,7 @@ export
                          isAllowedSum allowed sid = True -> SumEntryPromoClosed allowed mod sid
 lookupClosedPromoSum closed sid ok with (nmLookup sid allowed) proof lk
   _ | Nothing = absurd ok
-  _ | Just () = indexAll (nmLookupInToList sid () allowed lk) closed.sumsClosed
+  _ | Just () = nmAt sid () allowed closed.sumsClosed lk
 
 -- Retain the entry's exact place in the producer's schedule. The same index
 -- selects rewrites and decides which operands are already available.
@@ -248,13 +248,14 @@ checkClosedPromoSums : (mod : UIRModule) -> (allowed : NatMap ()) ->
                        Maybe (Subset () (\_ => ClosedPromoSums mod allowed))
 checkClosedPromoSums mod allowed = do
   let sumMap = indexElemMap mod.sums Builtin.fst
-  Element () sumsOk <- checkAll0 (\(sid, ()) => case nmLookup sid sumMap of
+  Element () sumsOk <- checkMap0 {p = \sid, _ => SumEntryPromoClosed allowed mod sid}
+                                 (\sid, () => case nmLookup sid sumMap of
     Nothing => Nothing
     Just (Element (s, cs) el) => case decNat s sid of
       No _ => Nothing
       Yes Refl => do
         Element () prf <- checkSumDeps allowed sid cs
-        pure (Element () (mkSumEntryClosed cs el prf))) (nmToList allowed)
+        pure (Element () (mkSumEntryClosed cs el prf))) allowed
   Element () noU <- checkAll0 (checkNoUniqueArg allowed) mod.fns
   pure (Element () (MkClosedPromoSums sumsOk noU))
 

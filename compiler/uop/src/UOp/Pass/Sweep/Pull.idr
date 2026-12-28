@@ -150,7 +150,7 @@ addPullIndexNode : NatMap RegionNode ->
                    (NatMap UOpNode, NatMap Nat, NatMap UOpNode, NatMap UOpId)
 addPullIndexNode rm (nm, um, im, bm) nd =
   let nm' = nmInsert nd.nodeId.ordinal nd nm
-      um' = foldl (\tbl, u => nmModify u.ordinal (maybe 1 S) tbl) um nd.src
+      um' = foldl (\tbl, u => nmInsertWith plus u.ordinal 1 tbl) um nd.src
       im' = case (nd.op, nd.src) of
               (OpArrayIndex, prodId :: _) => nmInsert prodId.ordinal nd im
               _ => im
@@ -360,7 +360,7 @@ record ValidPullTable (0 before, after : FnGraph) (0 cands : List PullCandidate)
   0 keepSurvFormalId : All (\rn => isRemRgn tbl rn.rgnId = False ->
                          All (\a => (isRemNode tbl a.argId = False, nmLookup a.argId.ordinal tbl.substMap = Nothing)) rn.args) before.regions
   0 candsExact       : All (CandExact tbl) cands
-  0 substTargetsDef  : All (\kv => DefIn after (Builtin.snd kv)) (nmToList tbl.substMap)
+  0 substTargetsDef  : MapAll (\_, u => DefIn after u) tbl.substMap
 
 lookupElemInMap : DecEq a => (0 xs : List a) -> (a -> Nat) -> NatMap (Subset a (\y => Elem y xs)) -> (x : a) -> Maybe (Subset () (\_ => Elem x xs))
 lookupElemInMap _ keyOf tbl x = case nmLookup (keyOf x) tbl of
@@ -369,29 +369,18 @@ lookupElemInMap _ keyOf tbl x = case nmLookup (keyOf x) tbl of
     Yes Refl => Just (Element () el)
     No _     => Nothing
 
-indexNodesDefMap : (0 fg : FnGraph) -> (ns : List UOpNode) -> (0 sub : All (\nd => Elem nd fg.nodes) ns) ->
-                   NatMap (Subset UOpId (\u => DefIn fg u)) -> NatMap (Subset UOpId (\u => DefIn fg u))
-indexNodesDefMap _ [] [] acc = acc
-indexNodesDefMap fg (nd :: rest) (el :: subRest) acc =
-  indexNodesDefMap fg rest subRest (nmInsert nd.nodeId.ordinal (Element nd.nodeId (InNode nd el Refl)) acc)
+foldMembers : (xs : List a) -> ((x : a) -> (0 el : Elem x xs) -> b -> b) -> b -> b
+foldMembers xs step initial = go xs (allElemSelf xs) initial
+  where
+    go : (ys : List a) -> (0 sub : All (\y => Elem y xs) ys) -> b -> b
+    go [] [] acc = acc
+    go (x :: ys) (el :: rest) acc = go ys rest (step x el acc)
 
-indexArgsDefMap : (0 fg : FnGraph) -> (0 r : RegionNode) -> (0 rIn : Elem r fg.regions) ->
-                  (as : List BlockArg) -> (0 sub : All (\a => Elem a r.args) as) ->
-                  NatMap (Subset UOpId (\u => DefIn fg u)) -> NatMap (Subset UOpId (\u => DefIn fg u))
-indexArgsDefMap _ _ _ [] [] acc = acc
-indexArgsDefMap fg r rIn (a :: rest) (el :: subRest) acc =
-  indexArgsDefMap fg r rIn rest subRest (nmInsert a.argId.ordinal (Element a.argId (InFormal r rIn a el Refl)) acc)
-
-indexRgnsDefMap : (0 fg : FnGraph) -> (rs : List RegionNode) -> (0 sub : All (\r => Elem r fg.regions) rs) ->
-                  NatMap (Subset UOpId (\u => DefIn fg u)) -> NatMap (Subset UOpId (\u => DefIn fg u))
-indexRgnsDefMap _ [] [] acc = acc
-indexRgnsDefMap fg (r :: rest) (rEl :: subRest) acc =
-  indexRgnsDefMap fg rest subRest (indexArgsDefMap fg r rEl r.args (allElemSelf r.args) acc)
-
-indexAfterDefs : (after : FnGraph) -> NatMap (Subset UOpId (\u => DefIn after u))
+indexAfterDefs : (after : FnGraph) -> NatMap (DefSite after)
 indexAfterDefs after =
-  indexRgnsDefMap after after.regions (allElemSelf after.regions)
-    (indexNodesDefMap after after.nodes (allElemSelf after.nodes) NLeaf)
+  foldMembers after.regions (\r, pr, acc =>
+    foldMembers r.args (\a, pa, m => nmInsert a.argId.ordinal (MkDefSite a.argId (InFormal r pr a pa Refl)) m) acc)
+    (foldMembers after.nodes (\n, pn, m => nmInsert n.nodeId.ordinal (MkDefSite n.nodeId (InNode n pn Refl)) m) NLeaf)
 
 checkNone : (m : Maybe a) -> Maybe (Subset () (\_ => m = Nothing))
 checkNone Nothing = Just (Element () Refl)
@@ -440,11 +429,11 @@ checkValidPullTableAt before cands tbl after = do
   Element () cEx <- maybe (Left (ErrPullTableInvalid "candidate table mismatch")) Right $
            checkAll0 (checkCandExact tbl) cands
   Element () sDef <- maybe (Left (ErrPullTableInvalid "subst target missing in after")) Right $
-            checkAll0 (\kv => case nmLookup (Builtin.snd kv).ordinal afterDefMap of
+            checkMap0 {p = \_, v => DefIn after v} (\_, v => case nmLookup v.ordinal afterDefMap of
               Nothing => Nothing
-              Just (Element u d) => case decEq u (Builtin.snd kv) of
+              Just (MkDefSite u d) => case decEq u v of
                 No _ => Nothing
-                Yes uEq => Just (Element () (replace {p = \w => DefIn after w} uEq d))) (nmToList tbl.substMap)
+                Yes Refl => Just (Element () d)) tbl.substMap
   Right (Element () (MkValidPullTable nRem rRem keepN keepF cEx sDef))
 
 -- Keep evidence alongside the list so the selector, table builder and

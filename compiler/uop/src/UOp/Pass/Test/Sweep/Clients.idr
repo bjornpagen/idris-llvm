@@ -2,12 +2,14 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Pass.Test.Sweep.Clients
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Nat
 import Decidable.Equality
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Check
@@ -50,12 +52,6 @@ promoNestedAfter = MkFnGraph splitFnId "promo_nested" (TSum 0) rTargetId [promoC
 
 promoModule : FnGraph -> UIRModule
 promoModule fn = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [fn]
-
-0 promoNestedSumsOk : ClosedPromoSums (promoModule Sweep.Clients.promoNestedFn) Sweep.Clients.promoAllowed
-promoNestedSumsOk =
-  MkClosedPromoSums
-    [([[clientI64], [clientI64, TSum 0]] ** [0] ** (Here, Refl, [Refl]))]
-    [\_ => [[]]]
 
 0 promoNestedOrderOk : ClosedPromoOrder Sweep.Clients.promoAllowed Sweep.Clients.promoNestedFn [] [Sweep.Clients.Contracts.u9Id, Sweep.Clients.Contracts.u10Id]
 promoNestedOrderOk =
@@ -113,12 +109,6 @@ promoCollideFn, promoCollideAfter : FnGraph
 promoCollideFn    = MkFnGraph splitFnId "promo_collide" (TSum 0) rTargetId [promoCollideLit, promoCollideInF, promoCollideOutF, promoCollideRet] [promoCollideRgn]
 promoCollideAfter = MkFnGraph splitFnId "promo_collide" (TSum 0) rTargetId [promoCollideLit, promoCollideInS, promoCollideOutS, promoCollideRet] [promoCollideRgn]
 
-0 promoCollideSumsOk : ClosedPromoSums (promoModule Sweep.Clients.promoCollideFn) Sweep.Clients.promoAllowed
-promoCollideSumsOk =
-  MkClosedPromoSums
-    [([[clientI64], [clientI64, TSum 0]] ** [0] ** (Here, Refl, [Refl]))]
-    [\_ => [[]]]
-
 0 promoCollideOrderOk : ClosedPromoOrder Sweep.Clients.promoAllowed Sweep.Clients.promoCollideFn [] [Sweep.Clients.promoId0, Sweep.Clients.promoId4096]
 promoCollideOrderOk =
   PromoOrderCons (\el => absurd el) promoCollideInF (There Here) Refl 0 0 Refl Refl
@@ -155,22 +145,40 @@ promoCollideDup4096Rejected (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons _ 
   notSeen Here
 
 -- Check linkage on the actual output, so the revision cannot be supplied by a caller.
-promotion : (fn, expected : FnGraph) -> List UOpId ->
-            (0 closed : ClosedPromoSums (promoModule fn) Sweep.Clients.promoAllowed) -> Tested String
-promotion fn expected order closed = do
+promotion : (fn, expected : FnGraph) -> List UOpId -> Tested String
+promotion fn expected order = do
   src <- fixture ProgramImage fn.fnName (promoModule fn)
   entered <- assertOk fn.fnName (checkLinked PhPostArrays noImports (promoModule fn))
+  Just (Element () closed) <- pure (checkClosedPromoSums (promoModule fn) promoAllowed)
+    | Nothing => Left (Broken (fn.fnName ++ " rejected closed sums"))
   PromotedFunctionBy out witness _ <- assertOk fn.fnName (promoteFnFromOrder promoAllowed fn order)
   finished <- assertOk fn.fnName (checkLinked PhPostArrays noImports (promoModule out))
   let 0 step : Revision src Nothing Nothing PhPostArrays PhPostArrays (promoModule fn) (promoModule out)
       step = promoteStaticRevision entered finished Refl Refl Refl Refl closed (Cons2 witness Nil2)
   assertEq (fn.fnName ++ " exact promotion") True (out == expected)
 
+-- The body returns j at [0,1]. Keep the strict use and the incoming formal;
+-- derive the expected wire directly from the fixture without the edit table.
+pullRound : Tested String
+pullRound =
+  let f = pull2x2Before
+      [e0,e1,i,j,_,_,_,s,r,t] = f.nodes | _ => Left (Broken "2x2 input nodes")
+      [root,_] = f.regions | _ => Left (Broken "2x2 input regions")
+      [x] = root.args | _ => Left (Broken "2x2 input formal")
+      result = allocatedNode r.nodeId r.ty root.rgnId [x.argId, j.nodeId, s.nodeId] (InstCon 0 0 FreshCell)
+      kept = [e0,e1,i,j,s,result]
+      expected = {nodes := kept ++ [t], regions := [{stmts := map (.nodeId) kept} root]} f
+  in case runST (\scope => fusePullRoundST {s=scope} {plain=[]} f (countBuilds f) Refl) of
+    NoPullCandidates _ => Left (Broken "2x2 missed pull")
+    FuseStepFailed err => Left (Refused "2x2 pull" err)
+    FusedPullStep out _ _ n left _ _ => assertEq "2x2 exact pull" (True, 1, 0) (out == expected, n, left)
+
 export
 promotionChecks : Tested (List String)
 promotionChecks = sequence
-  [ promotion promoNestedFn promoNestedAfter [u9Id, u10Id] promoNestedSumsOk
-  , promotion promoCollideFn promoCollideAfter [promoId0, promoId4096] promoCollideSumsOk ]
+  [ promotion promoNestedFn promoNestedAfter [u9Id, u10Id]
+  , promotion promoCollideFn promoCollideAfter [promoId0, promoId4096]
+  , pullRound ]
 
 failing "MkFnPromoProof is private"
   forgedMkFnPromoProof : let _ = MkFnPromoProof in ()

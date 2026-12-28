@@ -130,18 +130,12 @@ pullApplyGraph tbl fg =
     (survivors (isRemNode tbl . (.nodeId)) (pullRemapNode tbl) fg.nodes)
     (survivors (isRemRgn tbl . (.rgnId)) (pullRemapRegion tbl) fg.regions)
 
--- The validated substitution entry already carries its target in this graph.
-0 targetDef : {0 fg : FnGraph} -> (0 tbl : PullEditTable) ->
-              All (\kv => DefIn fg (Builtin.snd kv)) (nmToList tbl.substMap) ->
-              (u, v : UOpId) -> nmLookup u.ordinal tbl.substMap = Just v -> DefIn fg v
-targetDef tbl sites u v eq = indexAll (nmLookupInToList u.ordinal v tbl.substMap eq) sites
-
 0 retiredFate : {0 fg : FnGraph} -> (0 tbl : PullEditTable) ->
-                All (\kv => DefIn fg (Builtin.snd kv)) (nmToList tbl.substMap) ->
+                MapAll (\_, u => DefIn fg u) tbl.substMap ->
                 UOpId -> EraseReason -> FateOut fg
 retiredFate tbl sites u why with (nmLookup u.ordinal tbl.substMap) proof eq
   _ | Nothing = singleton (Erased why)
-  _ | Just v = singleton (Survives (MkDefSite v (targetDef tbl sites u v eq)))
+  _ | Just v = singleton (Survives (MkDefSite v (nmAt u.ordinal v tbl.substMap sites eq)))
 
 export
 0 pullExactFate : (0 before : FnGraph) -> {0 cands : List PullCandidate} -> (0 tbl : PullEditTable) ->
@@ -551,6 +545,7 @@ rootR2, bodyR2 : RegionNode
 rootR2 = MkRegionNode rRoot2 Nothing RgnFnBody [MkBlockArg uX2 i64Ty2x2 Borrow] [] [uE02, uE12, uC02, uC12, uB2, uA2, uS2, uRes2] uRet2
 bodyR2 = MkRegionNode rBody2 (Just rRoot2) RgnArrayBody [MkBlockArg uPI2 i64Ty2x2 Borrow, MkBlockArg uPJ2 i64Ty2x2 Borrow] [] [] uBT2
 
+export
 pull2x2Before : FnGraph
 pull2x2Before =
   MkFnGraph (idAt 0) "pull2x2" (TSum 0) rRoot2
@@ -632,9 +627,9 @@ nodeEndpoint _ (InFormal _ rIn _ aIn eq) absent = absurd (indexAll aIn (indexAll
   , map Definitions.siteEndpoint (pullExactFate Edits.pull2x2Before Edits.pull2x2Tbl v Edits.uBT2 (InNode Edits.btNd2 (There (There (There (There (There Here))))) Refl)) = singleton (Lost EraseLoweredOp) )
 pull2x2Endpoints v =
   (Refl, Refl, Refl,
-   nodeEndpoint uC12 (targetDef pull2x2Tbl v.substTargetsDef uA2  uC12 Refl) [[excluded (decEq uX2 uC12) Refl]],
-   nodeEndpoint uC02 (targetDef pull2x2Tbl v.substTargetsDef uPI2 uC02 Refl) [[excluded (decEq uX2 uC02) Refl]],
-   nodeEndpoint uC12 (targetDef pull2x2Tbl v.substTargetsDef uPJ2 uC12 Refl) [[excluded (decEq uX2 uC12) Refl]],
+   nodeEndpoint uC12 (nmAt uA2.ordinal  uC12 pull2x2Tbl.substMap v.substTargetsDef Refl) [[excluded (decEq uX2 uC12) Refl]],
+   nodeEndpoint uC02 (nmAt uPI2.ordinal uC02 pull2x2Tbl.substMap v.substTargetsDef Refl) [[excluded (decEq uX2 uC02) Refl]],
+   nodeEndpoint uC12 (nmAt uPJ2.ordinal uC12 pull2x2Tbl.substMap v.substTargetsDef Refl) [[excluded (decEq uX2 uC12) Refl]],
    Refl, Refl)
 
 0 formalNotLost : Data.List1.singleton (KeptFormal r u) = Data.List1.singleton (Lost reason) -> Void

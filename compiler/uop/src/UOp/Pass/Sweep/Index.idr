@@ -9,6 +9,7 @@ import Data.DPair
 import Data.Maybe
 import Data.Nat
 import Decidable.Equality
+import UOp.Switch
 
 %default total
 
@@ -28,40 +29,22 @@ nmNode : Nat -> a -> NatMap a -> NatMap a -> NatMap a
 nmNode k v l r = NBin (S (max (nmHeight l) (nmHeight r))) k v l r
 
 public export
-nmBalLR : Nat -> a -> NatMap a -> NatMap a -> Nat -> a -> NatMap a -> NatMap a
-nmBalLR lk lv ll (NBin _ lrk lrv lrl lrr) k v r =
-  nmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
-nmBalLR lk lv ll NLeaf k v r =
-  nmNode k v (NBin (S (max (nmHeight ll) 0)) lk lv ll NLeaf) r
-
-public export
-nmBalLeft : Nat -> a -> NatMap a -> NatMap a -> NatMap a
-nmBalLeft k v NLeaf r = nmNode k v NLeaf r
-nmBalLeft k v (NBin _ lk lv ll lr) r =
-  if nmHeight ll >= nmHeight lr
-    then nmNode lk lv ll (nmNode k v lr r)
-    else nmBalLR lk lv ll lr k v r
-
-public export
-nmBalRL : Nat -> a -> NatMap a -> Nat -> a -> NatMap a -> NatMap a -> NatMap a
-nmBalRL k v l rk rv (NBin _ rlk rlv rll rlr) rr =
-  nmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
-nmBalRL k v l rk rv NLeaf rr =
-  nmNode k v l (NBin (S (max 0 (nmHeight rr))) rk rv NLeaf rr)
-
-public export
-nmBalRight : Nat -> a -> NatMap a -> NatMap a -> NatMap a
-nmBalRight k v l NLeaf = nmNode k v l NLeaf
-nmBalRight k v l (NBin _ rk rv rl rr) =
-  if nmHeight rr >= nmHeight rl
-    then nmNode rk rv (nmNode k v l rl) rr
-    else nmBalRL k v l rk rv rl rr
-
-public export
 nmBalance : Nat -> a -> NatMap a -> NatMap a -> NatMap a
 nmBalance k v l r =
-  if nmHeight l > S (nmHeight r) then nmBalLeft k v l r
-  else if nmHeight r > S (nmHeight l) then nmBalRight k v l r
+  if nmHeight l > S (nmHeight r) then case l of
+    NLeaf => nmNode k v l r
+    NBin _ x a ll lr =>
+      if nmHeight ll >= nmHeight lr then nmNode x a ll (nmNode k v lr r)
+      else case lr of
+        NLeaf => nmNode k v (nmNode x a ll lr) r
+        NBin _ y b ml mr => nmNode y b (nmNode x a ll ml) (nmNode k v mr r)
+  else if nmHeight r > S (nmHeight l) then case r of
+    NLeaf => nmNode k v l r
+    NBin _ x a rl rr =>
+      if nmHeight rr >= nmHeight rl then nmNode x a (nmNode k v l rl) rr
+      else case rl of
+        NLeaf => nmNode k v l (nmNode x a rl rr)
+        NBin _ y b ml mr => nmNode y b (nmNode k v l ml) (nmNode x a mr rr)
   else nmNode k v l r
 
 public export
@@ -74,22 +57,35 @@ nmLookup q (NBin _ k v l r) =
     GT => nmLookup q r
 
 public export
-nmInsert : Nat -> a -> NatMap a -> NatMap a
-nmInsert k v NLeaf = NBin 1 k v NLeaf NLeaf
-nmInsert k v (NBin _ k' v' l r) =
+nmInsertWith : (a -> a -> a) -> Nat -> a -> NatMap a -> NatMap a
+nmInsertWith _ k v NLeaf = NBin 1 k v NLeaf NLeaf
+nmInsertWith merge k v (NBin _ k' v' l r) =
   case compare k k' of
-    LT => nmBalance k' v' (nmInsert k v l) r
-    EQ => nmNode k v l r
-    GT => nmBalance k' v' l (nmInsert k v r)
+    LT => nmBalance k' v' (nmInsertWith merge k v l) r
+    EQ => nmNode k (merge v v') l r
+    GT => nmBalance k' v' l (nmInsertWith merge k v r)
 
 public export
-nmModify : Nat -> (Maybe a -> a) -> NatMap a -> NatMap a
-nmModify k f tbl = nmInsert k (f (nmLookup k tbl)) tbl
+nmInsert : Nat -> a -> NatMap a -> NatMap a
+nmInsert = nmInsertWith const
 
-public export
-nmToList : NatMap a -> List (Nat, a)
-nmToList NLeaf = []
-nmToList (NBin _ k v l r) = nmToList l ++ ((k, v) :: nmToList r)
+-- Check every row in key order, including rows no lookup would reach in a
+-- malformed tree. Only the proof follows the tree; no entry list is built.
+export
+data MapAll : (0 p : Nat -> a -> Type) -> (0 m : NatMap a) -> Type where
+  LeafOK : MapAll p NLeaf
+  BinOK : (0 left : MapAll p l) -> (0 row : p k v) -> (0 right : MapAll p r) -> MapAll p (NBin h k v l r)
+
+export
+checkMap0 : {0 p : Nat -> a -> Type} ->
+            ((k : Nat) -> (v : a) -> Maybe (Subset () (\_ => p k v))) ->
+            (m : NatMap a) -> Maybe (Subset () (\_ => MapAll p m))
+checkMap0 _ NLeaf = Just (Element () LeafOK)
+checkMap0 f (NBin _ k v l r) = do
+  Element () pl <- checkMap0 f l
+  Element () row <- f k v
+  Element () pr <- checkMap0 f r
+  pure (Element () (BinOK pl row pr))
 
 public export
 0 elemAppendLeft : Elem x xs -> Elem x (xs ++ ys)
@@ -101,23 +97,14 @@ public export
 elemAppendRight [] p = p
 elemAppendRight (_ :: xs) p = There (elemAppendRight xs p)
 
-0 compareEqRefl : (q, k : Nat) -> compare q k = EQ -> q = k
-compareEqRefl Z Z _ = Refl
-compareEqRefl (S q) (S k) eq = cong S (compareEqRefl q k eq)
-compareEqRefl Z (S _) eq = case eq of {}
-compareEqRefl (S _) Z eq = case eq of {}
-
-public export
-0 nmLookupInToList : (q : Nat) -> (v : a) -> (m : NatMap a) ->
-                     nmLookup q m = Just v -> Elem (q, v) (nmToList m)
-nmLookupInToList _ _ NLeaf eq = absurd eq
-nmLookupInToList q v (NBin _ k v' l r) eq with (compare q k) proof cmp
-  _ | LT = elemAppendLeft (nmLookupInToList q v l eq)
-  _ | EQ =
-    let qk = compareEqRefl q k cmp
-        vv = injective eq
-    in rewrite qk in rewrite vv in elemAppendRight (nmToList l) Here
-  _ | GT = elemAppendRight (nmToList l) (There (nmLookupInToList q v r eq))
+export
+0 nmAt : (q : Nat) -> (v : a) -> (m : NatMap a) ->
+         MapAll p m -> nmLookup q m = Just v -> p q v
+nmAt _ _ NLeaf _ eq = absurd eq
+nmAt q v (NBin _ k v' l r) (BinOK pl row pr) eq with (compare q k) proof cmp
+  _ | LT = nmAt q v l pl eq
+  _ | EQ = rewrite compareSame q k cmp in rewrite sym (injective eq) in row
+  _ | GT = nmAt q v r pr eq
 
 public export
 0 allElemSelf : (xs : List a) -> All (\x => Elem x xs) xs
