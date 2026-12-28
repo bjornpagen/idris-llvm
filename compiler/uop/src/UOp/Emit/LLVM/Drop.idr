@@ -348,13 +348,13 @@ dropValue : Sink s -> EmitCtx s -> LlvmVal -> Ty -> DropKind -> ST s ()
 dropValue _ ctx val ty DropToken      = whenST (isTrackedLayoutTy ty ctx.mod.layouts || ty == TReuseTok) (freeCell ctx val FreeToken)
 dropValue _ ctx val ty DropMaybeToken = whenST (isTrackedLayoutTy ty ctx.mod.layouts || ty == TReuseTok) (freeCell ctx val FreeMaybeToken)
 dropValue sink ctx val ty dk =
-  let b = 3 + sumCount ctx.mod.layouts
+  let b = sumCount ctx.mod.layouts
   in dropTyAt b (sizeAccessible b) sink ctx val (DropVal dk) ty
 
 public export
 emitDropIfNonNull : EmitCtx s -> LlvmVal -> Ty -> ST s ()
 emitDropIfNonNull ctx elem elTy =
-  let b = 3 + sumCount ctx.mod.layouts
+  let b = sumCount ctx.mod.layouts
   in dropTyAt b (sizeAccessible b) (callSumRelease ctx) ctx elem DropSlot elTy
 
 public export
@@ -887,7 +887,7 @@ visitCafAt _ _ _ ctx own val ty = whenST (isTrackedLayoutTy ty ctx.mod.layouts) 
 
 walkCafSumCell : CafTeardown s -> EmitCtx s -> SumLayoutInfo -> LlvmVal -> STBlock s -> ST s ()
 walkCafSumCell td ctx si cell loopBB = do
-  let lays = ctx.mod.layouts; bound = 3 + sumCount lays
+  let lays = ctx.mod.layouts; bound = sumCount lays
   relVec <- newSTVec (length si.ctors)
   forEachST si.ctors (\cl => unlessST (ctorIsAtom cl) $ do
     hit <- anyListST (\sl => ifST (managedSlot lays sl) (reachesClear ctx.mod td.idxTable sl.ty) (pure False)) (ctorFields cl)
@@ -913,7 +913,7 @@ walkCafSumCell td ctx si cell loopBB = do
 public export
 emitReleaseCafRoots : EmitCtx s -> List (LlvmVal, Nat) -> ST s ()
 emitReleaseCafRoots ctx roots = do
-  let lays = ctx.mod.layouts; order = ctx.mod.sumOrder; bound = 3 + sumCount lays
+  let lays = ctx.mod.layouts; order = ctx.mod.sumOrder; bound = sumCount lays
   (items, idxTable) <- cafClearPlan ctx.mod roots
   case items of
     [] => forEachST roots (\(cell, sid) => let ty = TSum sid in

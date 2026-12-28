@@ -402,6 +402,11 @@ bindersAt demand ctorTy tyArgs = peel 0 ctorTy
     eta tm@(Bind _ _ (Lam {}) body) = maybe tm eta (etaDrop body)
     eta t = t
 
+    admitsHead : {0 vs : Scope} -> Name -> Term vs -> Core Bool
+    admitsHead n body = case appliedFamily body of
+      Just m => pure (!(toFullNames n) == !(toFullNames m))
+      Nothing => pure True
+
     meet : {0 vs : Scope} -> IndexDemand -> Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Core Found
 
     meets : {0 vs : Scope} -> IndexDemand -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Core Found
@@ -451,6 +456,8 @@ bindersAt demand ctorTy tyArgs = peel 0 ctorTy
           (Ref _ (DataCon _ _) pn, PrimVal _ (BI n)) => numeral (\sub, m => meet how d sub (PrimVal EmptyFC (BI m)) acc) pn pArgs n acc
           (PrimVal _ (BI n), Ref _ (DataCon _ _) vn) => numeral (\sub, m => meet {vs = []} how d (PrimVal EmptyFC (BI m)) sub acc) vn vArgs n acc
           (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) => meet how (S d) pSc (subst (Erased EmptyFC Placeholder) vSc) acc
+          (Bind _ _ (Lam {}) sc, Ref _ (TyCon _) n) => unlessConflict (not !(admitsHead n sc)) acc
+          (Ref _ (TyCon _) n, Bind _ _ (Lam {}) sc) => unlessConflict (not !(admitsHead n sc)) acc
           _ => unlessConflict (not (termCompat ph vh)) acc
 
     positions : {0 vs : Scope} -> Nat -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Core Found

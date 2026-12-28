@@ -271,11 +271,8 @@ mutual
              Term (x :: vars) -> Ty -> FnBuilder -> (value : UOpId -> a) ->
              (scope : LocalEnv (x :: vars) -> FnBuilder -> Core (Either FrontErr (a, FnBuilder))) -> LowerM {world} (a, FnBuilder)
   lowerLet cb fc lenv x rig val ty sc expTy b0 value scope = case (case expTy of TMemo _ => unwrapDelayedLet sc; _ => Nothing) of
-    Just body => do
-      canDefer <- if isLinear rig then pure False else inertValue lenv val
-      if canDefer
-        then bindL (lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind fc x (Let fc rig val ty) body) expTy b0) $ \(u, b1) => ok (value u, b1)
-        else bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) => scope (LCons lv lenv) b1
+    Just body => bindL (lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind fc x (Let fc rig val ty) body) expTy b0) $ \(u, b1) =>
+      ok (value u, b1)
     Nothing => bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) => scope (LCons lv lenv) b1
 
   public export

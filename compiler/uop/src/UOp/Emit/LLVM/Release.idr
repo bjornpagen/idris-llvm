@@ -183,19 +183,12 @@ export
 resultLeafCountChecked : {tbl : LayoutTable} -> SumOrder tbl -> Ty -> Either VerifyError Nat
 resultLeafCountChecked (MkSumOrder _ (cnts, _)) = leafCountCheckedWith cnts
 
-||| Dense descent rank: `HeapBoxed => 0`, `HeapNullable => 1`, `ByValueInline => S (S inlineRank)`.
-slotRank : {tbl : LayoutTable} -> SumOrder tbl -> Fin tbl.sumCount -> Nat
-slotRank order fi = let e = layoutPlanEntry order.plan fi in case e.edgeKind of
-  HeapBoxed     => 0
-  HeapNullable  => 1
-  ByValueInline => S (S e.inlineRank)
-
-||| O(1) layout info + strict descent rank for `RcFast`/`Drop` `SizeAccessible` walks.
+||| Layout and strict descent rank from the same checked slot.
 export
 rankOfSum : {tbl : LayoutTable} -> SumOrder tbl -> Nat -> Maybe (SumLayoutInfo, Nat)
 rankOfSum order sid = do
   entry <- layoutPlanLookup tbl order.plan sid
-  pure (index1 tbl.bySlot entry.slot, slotRank order entry.slot)
+  pure (index1 tbl.bySlot entry.slot, entry.inlineRank)
 
 releaseSlotsAt : {tbl : LayoutTable} -> (bound : Nat) -> (0 acc : SizeAccessible bound) ->
                  SumOrder tbl -> Ty -> Either VerifyError (List (Fin tbl.sumCount))
@@ -231,5 +224,5 @@ releaseSlotsAt _ _ _ _ = Right []
 export
 releaseTargetSlotsExact : {tbl : LayoutTable} -> SumOrder tbl -> Ty -> Either VerifyError (List (Fin tbl.sumCount))
 releaseTargetSlotsExact {tbl} order ty =
-  let b = 3 + sumCount tbl
+  let b = sumCount tbl
   in releaseSlotsAt b (sizeAccessible b) order ty

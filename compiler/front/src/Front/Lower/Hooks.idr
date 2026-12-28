@@ -208,9 +208,6 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
   FinToBig => case args of
       (_ :: xTm :: _) => lowerExprU cb fc lenv xTm TBig b0
       _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
-  FinWeaken 2 => case args of
-      (_ :: mTm :: xTm :: _) => bindL (lowerExprU cb fc lenv mTm TBig b0) $ \(_, b1) => lowerExprU cb fc lenv xTm expTy b1
-      _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinWeaken idx => maybe (lowerPartialApp cb fc Func fullN (S idx) args lenv expTy b0)
                          (\xTm => lowerExprU cb fc lenv xTm expTy b0) (getAt idx args)
   FinLast => case args of

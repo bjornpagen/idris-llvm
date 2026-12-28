@@ -925,7 +925,7 @@ mutual
         | Nothing => failE (refuse RefUnsupported callFc ("undefined symbol " ++ show fullN) "ensure symbol is defined and imported")
       case binding of
         Left (_ ** op) => case tgt of
-          TargetReturn retTy => lowerPrimAppMode DestTail cb fc fullN op args lenv retTy b0
+          TargetReturn retTy => lowerPrimAppMode DestTail cb callFc fullN op args lenv retTy b0
           TargetIOReturn _   => fallbackExpr
         Right call =>
           let known = knownCall call

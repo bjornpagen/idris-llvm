@@ -253,7 +253,7 @@ llvmDupSink ctx = MkDupSink
 public export
 emitDup : EmitCtx s -> LlvmVal -> Ty -> ST s ()
 emitDup ctx val ty =
-  let b = 3 + sumCount ctx.mod.layouts
+  let b = sumCount ctx.mod.layouts
   in walkDupAt b (sizeAccessible b) ctx.mod.sumOrder ctx.mod.physSums (llvmDupSink ctx) val ty
 
 ||| Count retain sites emitted by `emitDup` without constructing a sealed `ModCtx`.
@@ -273,7 +273,7 @@ countDupRetains {tbl} order phys ty = runST (\s => do
         (\_, _, same, k0, k1 => ifST same (k0 ()) (k0 () >> k1 ()))
       sink : DupSink s ()
       sink = MkDupSink inOps (\_ => bump) (\_, _ => bump) (\_ => bump) (\_ => bump)
-      b = 3 + sumCount tbl
+      b = sumCount tbl
   walkDupAt b (sizeAccessible b) order phys sink () ty
   Nothing <- readSTRef err | Just e => pure (Left e)
   Right <$> readSTRef cnt)

@@ -799,6 +799,11 @@ lowerHookAtDest : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks w
                   LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (CallOut m)
 lowerHookAtDest m cb fc call args lenv expTy b0 = do
   let Just (FnHook hook) = knownCall call | _ => failE (ErrInternal (show call.callee.fullname) Misfit)
+  True <- (case hook of
+             HookFin (FinWeaken i) => checkRigs False (S i) i i call.callee.type
+             _ => pure True)
+    | False => failE (refuse RefPrimitive fc ("invalid Fin weakening telescope for " ++ show call.callee.fullname)
+                        "use the standard weakening operation with all bounds erased")
   bindL (lowerExternalHook cb fc hook (declarationName call.origin) args lenv expTy b0) $ \(u, b1) =>
     bindL (pure (operandTy (fcToLoc fc) b1 u)) $ \ty =>
       map (liftCallOut m) <$> coerceUnionVal fc u ty expTy b1
@@ -1230,7 +1235,7 @@ lowerFuncApp : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> FC -> N
                FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
   st <- get LSt; fullN <- toFullNames fnName
-  let fc = if refFc == EmptyFC then callFc else refFc
+  let fc = pickCallFc st callFc refFc
   Just binding <- resolveCall st fullN
     | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN) "ensure symbol is defined and imported")
   case binding of

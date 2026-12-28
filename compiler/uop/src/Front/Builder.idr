@@ -1576,7 +1576,14 @@ stepAppliedAlias w tm with (unwindApp (stripWrap tm)) proof spine
                  Nothing => pure (AliasInvalid ("parameter arity mismatch in type alias " ++ show full))
                  Just rawEnv => do
                    let initEnv : LocalEnv ps = replace {p = LocalEnv} (appendNilRightNeutral ps) rawEnv
-                   out <- walkTree body (\leaf, tree => walkAliasTree leaf initEnv extra tree)
+                   -- The checker reads a counted natural back as its maker
+                   -- applied to a literal. Expose only the demanded successor.
+                   let literal = case args of
+                         [PrimVal _ (BI i)] => if i >= 1 then literalMaker fn (naturalOf gd.flags) else Nothing
+                         _ => Nothing
+                   out <- case literal of
+                     Just m => pure (AWLeaves [presentNatural [m] (stripWrap tm)])
+                     Nothing => walkTree body (\leaf, tree => walkAliasTree leaf initEnv extra tree)
                    case out of
                      AWInvalid why => pure (AliasInvalid why)
                      AWNeedIdx idx => case checkGetAt idx args of
@@ -3771,8 +3778,24 @@ headsOf f g = case (spineHeadDesc f, spineHeadDesc g) of
   (Just p, Just q) => if p == q then SameHeads else DistinctHeads
   _ => OpenHeads
 
+-- Supplying a lambda's arguments preserves a rigid result head. An
+-- unknown family, even under a binder, establishes no contradiction.
+export
+appliedFamily : Term vs -> Maybe Name
+appliedFamily (Bind _ _ (Lam {}) sc) = appliedFamily sc
+appliedFamily tm = case spineHeadDesc tm of
+  Just (Left (n, _)) => Just n
+  _ => Nothing
+
+primitiveClash : PrimType -> Term vs -> Bool
+primitiveClash c t = case spineHeadDesc t of
+  Just (Left (n, _)) => isConstantType n /= Just c
+  Just (Right _) => True
+  Nothing => False
+
 natLitConflict : Integer -> Term ws -> Bool
 natLitConflict n (As _ _ _ p) = natLitConflict n p
+natLitConflict n (PrimVal _ (BI m)) = n /= m
 natLitConflict n (Ref _ (DataCon _ _) vn) =
   if n < 0 then False
   else case classifyDataCon vn of
@@ -3801,9 +3824,8 @@ clash _ (Bind _ _ (Pi {}) _) (Ref _ (DataCon _ _) _) = True
 clash _ (Bind _ _ (Pi {}) _) (PrimVal {}) = True
 clash _ (Bind _ _ (Pi {}) _) (TType {}) = True
 clash RequireReplay (Bind _ _ (Lam {}) _) (Ref _ (TyCon _) _) = True
-clash ExcludeConstructor (Bind _ _ (Lam {}) sc) t@(Ref _ (TyCon _) _) = case etaDrop sc of
-  Just f => case headsOf f t of DistinctHeads => True; _ => False
-  Nothing => False
+clash ExcludeConstructor (Bind _ _ (Lam {}) sc) (Ref _ (TyCon _) n) = maybe False (/= n) (appliedFamily sc)
+clash ExcludeConstructor (Ref _ (TyCon _) n) (Bind _ _ (Lam {}) sc) = maybe False (/= n) (appliedFamily sc)
 clash _ (Bind _ _ (Lam {}) _) (PrimVal {}) = True
 clash d (App _ f a) (App _ g b) = case headsOf f g of
   DistinctHeads => True
@@ -3817,22 +3839,18 @@ clash d (App _ (Ref _ (DataCon _ _) pn) pArg) (PrimVal _ (BI n)) =
     Just DCS => if n == 0 then True else clash {ws = []} d pArg (PrimVal EmptyFC (BI (n - 1)))
     _        => False
 clash _ (PrimVal _ (BI n)) val = natLitConflict n val
-clash _ (Ref _ (TyCon a) pn) (Ref _ (TyCon b) vn) = pn /= vn || a /= b
-clash _ (Ref _ (DataCon i a) pn) (Ref _ (DataCon j b) vn) = pn /= vn || i /= j || a /= b
 clash _ (PrimVal _ (Db _)) (PrimVal _ (Db _)) = False
 clash _ (PrimVal _ c1) (PrimVal _ c2) = c1 /= c2
-clash _ (PrimVal _ (PrT c)) (Ref _ (TyCon _) n) = isConstantType n /= Just c
-clash _ (Ref _ (TyCon _) n) (PrimVal _ (PrT c)) = isConstantType n /= Just c
-clash _ (Ref _ (TyCon _) _) (PrimVal {}) = True
-clash _ (PrimVal {}) (Ref _ (TyCon _) _) = True
 clash _ (Ref _ (DataCon _ _) _) (Bind _ _ (Pi {}) _) = True
-clash _ (Ref _ (DataCon _ _) _) (PrimVal _ (PrT _)) = True
-clash _ (PrimVal _ (PrT _)) (Ref _ (DataCon _ _) _) = True
 clash _ (TType {}) (PrimVal _ (PrT _)) = True
 clash _ (PrimVal _ (PrT _)) (TType {}) = True
+clash _ (PrimVal _ (PrT c)) t = primitiveClash c t
+clash _ t (PrimVal _ (PrT c)) = primitiveClash c t
+clash _ (Ref _ (TyCon _) _) (PrimVal {}) = True
+clash _ (PrimVal {}) (Ref _ (TyCon _) _) = True
 clash _ (TType {}) (Ref _ (DataCon _ _) _) = True
 clash _ (Ref _ (DataCon _ _) _) (TType {}) = True
-clash _ _ _ = False
+clash _ p v = case headsOf p v of DistinctHeads => True; _ => False
 
 public export
 rigidConflict : Term vs -> Term ws -> Bool
