@@ -686,10 +686,6 @@ mkLayoutTableForImage img tgt xs =
   MkLayoutTable tgt xs (length xs) Refl
     (indexKeys xs (.sumId) (\i, inside, _ => Element i inside)) (Array.fromList xs) img
 
-public export
-mkLayoutTable : HwTarget -> List SumLayoutInfo -> LayoutTable
-mkLayoutTable tgt xs = mkLayoutTableForImage ProgramImage tgt xs
-
 export sumPosition : Nat -> (tbl : LayoutTable) -> Maybe (Subset Nat (\i => LT i (sumCount tbl)))
 sumPosition sid tbl = lookupKey sid tbl.sumIdx
 
@@ -1059,53 +1055,11 @@ canAccumulateOnTarget tgt lays ty =
       _ => False
     _ => True
 
--- Pre-ownership Column-Splitting Law (A6 -> A5 `SoAUnboxPlan` / `ArraysFuse`)
-
 public export
 flatProductElemStride : Maybe LayoutTable -> Ty -> Nat
 flatProductElemStride (Just lt) (TSum sid) =
   maybe (tySize (TSum sid)) (\sl => max 1 (sumReprSizeAlign sl.repr).byteSize) (findSum sid lt)
 flatProductElemStride _ ty = tySize ty
-
-public export
-columnSplitLimitOk : Maybe LayoutTable -> Ty -> Ty -> List Ty -> Bool
-columnSplitLimitOk place arr el cols =
-  let orig = allocationLimit (arrayHeaderBytes arr) (flatProductElemStride place el)
-      colArr = \c => case arr of
-        TArray r _ => TArray r c
-        TLArray r _ => TLArray r c
-        _ => arr
-  in allList (\c => allocationLimit (arrayHeaderBytes (colArr c)) (flatProductElemStride place c) >= orig) cols
-
-public export
-columnSplitUnpinned : Maybe LayoutTable -> Ty -> Bool
-columnSplitUnpinned (Just lt) (TSum sid) = maybe False (Prelude.Basics.not . (.needsRC)) (findSum sid lt)
-columnSplitUnpinned _ _ = True
-
-public export
-columnSplitScalarOk : List Ty -> Bool
-columnSplitScalarOk = allList (\c => Prelude.Basics.not (UOp.Types.isManagedTy c))
-
-public export
-record ColumnSplitLaw (0 hw : HwTarget) (0 place : Maybe LayoutTable)
-                      (0 arr : Ty) (0 el : Ty) (0 cols : List Ty) where
-  constructor MkColumnSplitLaw
-  0 nonEmptyCols    : NonEmpty cols
-  0 preservesLim    : columnSplitLimitOk place arr el cols = True
-  0 elementUnpinned : columnSplitUnpinned place el = True
-  0 scalarCols      : columnSplitScalarOk cols = True
-
-public export
-checkColumnSplitLaw : (hw : HwTarget) -> (place : Maybe LayoutTable) ->
-                      (arr, el : Ty) -> (cols : List Ty) ->
-                      Maybe (ColumnSplitLaw hw place arr el cols)
-checkColumnSplitLaw _ _ _ _ [] = Nothing
-checkColumnSplitLaw hw place arr el cols@(_ :: _) =
-  case (decideBool (columnSplitLimitOk place arr el cols),
-        decideBool (columnSplitUnpinned place el),
-        decideBool (columnSplitScalarOk cols)) of
-    (IsTrue l, IsTrue u, IsTrue s) => Just (MkColumnSplitLaw IsNonEmpty l u s)
-    _ => Nothing
 
 -- Shared aligned 4-bucket sorter (reused by FrameTransform)
 
@@ -1390,32 +1344,19 @@ record SumGraphEntry (0 tbl : LayoutTable) where
   edgeKind         : SumEdgeKind
   inlineRank       : Nat                           -- strict: child.inlineRank < parent.inlineRank on every byValueFields edge
   byValueFields    : List (Fin tbl.sumCount)       -- deduplicated by-value inline descent targets (nested TProd/TVec only)
-  valueBranches    : List (List (Fin tbl.sumCount)) -- outer = mutually exclusive alternatives; inner = simultaneous value slots w/ multiplicity
   helperReach      : List (Fin tbl.sumCount)       -- deduplicated heap-cell sum helpers reached when releasing a value of this sum
   mutReach         : List (Fin tbl.sumCount)       -- subset of helperReach reached through TIORef/TIOArray
   helperEdges      : List (Fin tbl.sumCount)       -- deduplicated managed-slot direct helper call edges (heap-cell sums only)
   mutHelperTargets : List (Fin tbl.sumCount)       -- subset of helperEdges reached through TIORef/TIOArray (zero silent False)
-  releaseGroup     : Nat                           -- dense SCC id in Managed Helper Graph (helperEdges)
-
-public export
-record LayoutPlanMetrics where
-  constructor MkLayoutPlanMetrics
-  examinedSlots : Nat
-  clearedBits   : Nat
-  coverComps    : Nat
-  helperOutSize : Nat
 
 export
 data LayoutPlan : (0 tbl : LayoutTable) -> Type where
   EmptyPlan : {0 tbl : LayoutTable} -> (0 zero : tbl.sumCount = 0) -> LayoutPlan tbl
   MkLayoutPlan : {0 tbl : LayoutTable} ->
                  (entries : Vector tbl.sumCount (SumGraphEntry tbl)) ->
-                 (leafFirst : List (Fin tbl.sumCount)) ->
-                 (topDown : List (Fin tbl.sumCount)) ->
+                 (0 leafFirst : List (Fin tbl.sumCount)) ->
                  (evalOrder : List (Fin tbl.sumCount)) ->
                  (releaseSccs : List (List (Fin tbl.sumCount))) ->
-                 (visitedEdges : Nat) ->
-                 (metrics : LayoutPlanMetrics) ->
                  (0 completeSlots : (i : Fin tbl.sumCount) -> Elem i leafFirst) ->
                  (0 strictInline : (i : Fin tbl.sumCount) ->
                     All (\c => LT (index1 entries c).inlineRank (index1 entries i).inlineRank)
@@ -1549,7 +1490,6 @@ record RawSumRow (0 tbl : LayoutTable) where
   rawSumId    : Nat
   rawKind     : SumEdgeKind
   rawBv       : List (Fin tbl.sumCount)
-  rawBranches : List (List (Fin tbl.sumCount))
 
 partitionEdgeOrder : {0 lim : Nat} -> List (Fin lim) -> (Fin lim -> SumEdgeKind) -> List (Fin lim)
 partitionEdgeOrder xs kindOf = go xs [] [] []
@@ -1561,21 +1501,18 @@ partitionEdgeOrder xs kindOf = go xs [] [] []
       HeapNullable  => go rest b (fi :: nl) il
       ByValueInline => go rest b nl (fi :: il)
 
-markSlotST : {0 lim : Nat} -> STBitSet s -> STVec s (Fin lim) -> STRef s Nat -> Fin lim -> ST s ()
-markSlotST bs touch examRef t = do
-  modifySTRef examRef S
+markSlotST : {0 lim : Nat} -> STBitSet s -> STVec s (Fin lim) -> Fin lim -> ST s ()
+markSlotST bs touch t = do
   let idx = finToNat t
   already <- testBitST bs idx
   unlessST already $ do
     setBitST bs idx
     ignore (pushSTVec touch t)
 
-drainTouchedST : {0 lim : Nat} -> STBitSet s -> STVec s (Fin lim) -> STRef s Nat -> ST s (List (Fin lim))
-drainTouchedST bs touch clearRef = do
+drainTouchedST : {0 lim : Nat} -> STBitSet s -> STVec s (Fin lim) -> ST s (List (Fin lim))
+drainTouchedST bs touch = do
   xs <- toListSTVec touch
-  forEachST xs (\t => do
-    clearBitST bs (finToNat t)
-    modifySTRef clearRef S)
+  forEachST xs (clearBitST bs . finToNat)
   clearSTVec touch
   pure $ case xs of
     []  => []
@@ -1594,15 +1531,14 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
         let si = index1 tbl.bySlot fi
             brRaw = rawValueBranches si
         bv <- traverse (resolveTarget tbl si.sumId) (rawByValueDeps si)
-        br <- traverse (traverse (resolveTarget tbl si.sumId)) brRaw
-        Right (MkRawSumRow fi si.sumId (classifyEdgeKind si.repr) bv br)) slots
+        () <- traverse_ (traverse_ (resolveTarget tbl si.sumId)) brRaw
+        Right (MkRawSumRow fi si.sumId (classifyEdgeKind si.repr) bv)) slots
       let inlineSccs = runST (\s => do
             bvAdj <- newSTIdTable {s} tbl.sumCount (the (List Nat) [])
             forEachST raw (\row => writeIdTable bvAdj (finToNat row.rawSlot) (map finToNat row.rawBv))
             strongComponentsST bvAdj)
       ordered <- checkInlineSccs [] inlineSccs
       let leafFirst = reverse ordered
-          topDown   = ordered
           (dupFound, rankArr, invVec) : (Bool, Vector tbl.sumCount Nat, Vector tbl.sumCount (Maybe (SlotWitness leafFirst))) = runST (\s => do
             a <- newSTArray {s} tbl.sumCount (the Nat 0)
             inv <- newSTArray {s} tbl.sumCount (the (Maybe (SlotWitness leafFirst)) Nothing)
@@ -1627,7 +1563,7 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
         (False, Left missing) => Left (IncompletePlan tbl.sumCount (finToNat missing))
         (False, Right (Element () covOk)) => do
           let evalOrder = partitionEdgeOrder leafFirst (\fi => classifyEdgeKind (index1 tbl.bySlot fi).repr)
-              ((hrVec, mrVec), (heVec, meVec), (relSccsRaw, edgeTotal, metrics)) = runST (\s => do
+              ((hrVec, mrVec), (heVec, meVec), relSccsRaw) = runST (\s => do
                 hrArr <- newSTArray {s} tbl.sumCount (the (List (Fin tbl.sumCount)) [])
                 mrArr <- newSTArray {s} tbl.sumCount (the (List (Fin tbl.sumCount)) [])
                 heArr <- newSTArray {s} tbl.sumCount (the (List (Fin tbl.sumCount)) [])
@@ -1637,10 +1573,6 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
                 mBS <- newSTBitSet {s} tbl.sumCount
                 rTouch <- newSTVec {s} (min tbl.sumCount 32)
                 mTouch <- newSTVec {s} (min tbl.sumCount 32)
-                eRef <- newSTRef (the Nat 0)
-                examRef <- newSTRef (the Nat 0)
-                clearRef <- newSTRef (the Nat 0)
-                outRef <- newSTRef (the Nat 0)
                 let rcOf = \sid => map (.needsRC) (findSum sid tbl)
                     collectTy : Bool -> Ty -> ST s ()
                     collectTyList : Bool -> List Ty -> ST s ()
@@ -1648,9 +1580,9 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
                       hrs <- readSTArray hrArr sl {ok}
                       mrs <- readSTArray mrArr sl {ok}
                       forEachST hrs (\t => do
-                        markSlotST rBS rTouch examRef t
-                        whenST inMut (markSlotST mBS mTouch examRef t))
-                      forEachST mrs (markSlotST mBS mTouch examRef))
+                        markSlotST rBS rTouch t
+                        whenST inMut (markSlotST mBS mTouch t))
+                      forEachST mrs (markSlotST mBS mTouch))
                     collectTy inMut (TProd es)     = collectTyList inMut es
                     collectTy inMut (TVec _ el)    = collectTy inMut el
                     collectTy inMut (TArray _ el)  = collectTy inMut el
@@ -1664,16 +1596,14 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
                 forEachST evalOrder (\fi => do
                   let si = index1 tbl.bySlot fi
                   ifST (not si.needsRC) (pure ()) $
-                    ifST (sumHasHeapCell si.repr) (markSlotST rBS rTouch examRef fi) $
+                    ifST (sumHasHeapCell si.repr) (markSlotST rBS rTouch fi) $
                       case si.repr of
                         SLNullPtrOption _ _ _ pty => collectTy False pty
                         _ => collectTyList False (inlineFieldTys si.repr)
-                  hrs <- drainTouchedST rBS rTouch clearRef
-                  mrs <- drainTouchedST mBS mTouch clearRef
+                  hrs <- drainTouchedST rBS rTouch
+                  mrs <- drainTouchedST mBS mTouch
                   writeSTArrayNat hrArr (finToNat fi) hrs
-                  writeSTArrayNat mrArr (finToNat fi) mrs
-                  modifySTRef eRef (+ length hrs)
-                  modifySTRef outRef (+ (length hrs + length mrs)))
+                  writeSTArrayNat mrArr (finToNat fi) mrs)
                 -- Pass 2: exact Managed Helper Graph edges (heap-cell sums, managed slots only).
                 forEachST raw (\row => do
                   let si = index1 tbl.bySlot row.rawSlot
@@ -1681,38 +1611,29 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
                     forEachST si.ctors (\cl =>
                       forEachST (ctorFields cl) (\sl =>
                         whenST (managedSlotWith rcOf sl) (collectTy False sl.ty)))
-                  hes <- drainTouchedST rBS rTouch clearRef
-                  mes <- drainTouchedST mBS mTouch clearRef
+                  hes <- drainTouchedST rBS rTouch
+                  mes <- drainTouchedST mBS mTouch
                   writeSTArrayNat heArr (finToNat row.rawSlot) hes
                   writeSTArrayNat meArr (finToNat row.rawSlot) mes
-                  writeIdTable rlAdj (finToNat row.rawSlot) (map finToNat hes)
-                  modifySTRef eRef (+ (length row.rawBv + length hes))
-                  modifySTRef outRef (+ (length hes + length mes)))
+                  writeIdTable rlAdj (finToNat row.rawSlot) (map finToNat hes))
                 sccs <- strongComponentsST rlAdj
                 hrV <- freezeSTArray hrArr
                 mrV <- freezeSTArray mrArr
                 heV <- freezeSTArray heArr
                 meV <- freezeSTArray meArr
-                eTot <- readSTRef eRef
-                ex <- readSTRef examRef
-                cl <- readSTRef clearRef
-                os <- readSTRef outRef
-                pure ((hrV, mrV), (heV, meV), (sccs, eTot, MkLayoutPlanMetrics ex cl coverComps os)))
+                pure ((hrV, mrV), (heV, meV), sccs))
           releaseSccs <- traverse (traverse (resolveSlot tbl)) relSccsRaw
           let entries : Vector tbl.sumCount (SumGraphEntry tbl)
               entries = runST (\s => do
-                relArr <- newSTArray {s} tbl.sumCount (the Nat 0)
-                _ <- foldListST (\g, comp => forEachST comp (\m => writeSTArrayNat relArr (finToNat m) g) >> pure (S g)) 0 releaseSccs
-                a <- newSTArray {s} tbl.sumCount (MkSumGraphEntry 0 s0 HeapBoxed 0 [] [] [] [] [] [] 0)
+                a <- newSTArray {s} tbl.sumCount (MkSumGraphEntry 0 s0 HeapBoxed 0 [] [] [] [] [])
                 forEachST raw (\row => do
-                  rel <- readSTArray relArr (finToNat row.rawSlot) {ok = finLT row.rawSlot}
                   writeSTArrayNat a (finToNat row.rawSlot)
                     (MkSumGraphEntry row.rawSumId row.rawSlot row.rawKind (index1 rankArr row.rawSlot)
-                       row.rawBv row.rawBranches (index1 hrVec row.rawSlot) (index1 mrVec row.rawSlot)
-                       (index1 heVec row.rawSlot) (index1 meVec row.rawSlot) rel))
+                       row.rawBv (index1 hrVec row.rawSlot) (index1 mrVec row.rawSlot)
+                       (index1 heVec row.rawSlot) (index1 meVec row.rawSlot)))
                 freezeSTArray a)
           Element () strictOk <- checkStrict entries (allSlots tbl.sumCount)
-          Right (MkLayoutPlan entries leafFirst topDown evalOrder releaseSccs edgeTotal metrics
+          Right (MkLayoutPlan entries leafFirst evalOrder releaseSccs
                    (\i => indexAll (allSlotsCovers tbl.sumCount i) covOk)
                    (\i => indexAll (allSlotsCovers tbl.sumCount i) strictOk))
   where
@@ -1732,7 +1653,7 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
 export
 layoutPlanEntry : LayoutPlan tbl -> Fin tbl.sumCount -> SumGraphEntry tbl
 layoutPlanEntry (EmptyPlan zero) i = absurd (replace {p = Fin} zero i)
-layoutPlanEntry (MkLayoutPlan entries _ _ _ _ _ _ _ _) i = index1 entries i
+layoutPlanEntry (MkLayoutPlan entries _ _ _ _ _) i = index1 entries i
 
 export
 layoutPlanLookup : (tbl : LayoutTable) -> LayoutPlan tbl -> Nat -> Maybe (SumGraphEntry tbl)
@@ -1741,75 +1662,14 @@ layoutPlanLookup tbl plan sid = do
   Just (layoutPlanEntry plan fi)
 
 export
-layoutPlanLeafFirst : LayoutPlan tbl -> List (Fin tbl.sumCount)
-layoutPlanLeafFirst (EmptyPlan _) = []
-layoutPlanLeafFirst (MkLayoutPlan _ lf _ _ _ _ _ _ _) = lf
-
-export
-layoutPlanTopDown : LayoutPlan tbl -> List (Fin tbl.sumCount)
-layoutPlanTopDown (EmptyPlan _) = []
-layoutPlanTopDown (MkLayoutPlan _ _ td _ _ _ _ _ _) = td
-
-export
 layoutPlanEvalOrder : LayoutPlan tbl -> List (Fin tbl.sumCount)
 layoutPlanEvalOrder (EmptyPlan _) = []
-layoutPlanEvalOrder (MkLayoutPlan _ _ _ eo _ _ _ _ _) = eo
+layoutPlanEvalOrder (MkLayoutPlan _ _ eo _ _ _) = eo
 
 export
 layoutPlanReleaseSccs : LayoutPlan tbl -> List (List (Fin tbl.sumCount))
 layoutPlanReleaseSccs (EmptyPlan _) = []
-layoutPlanReleaseSccs (MkLayoutPlan _ _ _ _ rs _ _ _ _) = rs
-
-export
-layoutPlanVisitedEdges : LayoutPlan tbl -> Nat
-layoutPlanVisitedEdges (EmptyPlan _) = 0
-layoutPlanVisitedEdges (MkLayoutPlan _ _ _ _ _ ve _ _ _) = ve
-
-export
-layoutPlanMetrics : LayoutPlan tbl -> LayoutPlanMetrics
-layoutPlanMetrics (EmptyPlan _) = MkLayoutPlanMetrics 0 0 0 0
-layoutPlanMetrics (MkLayoutPlan _ _ _ _ _ _ ms _ _) = ms
-
-export
-0 layoutPlanComplete : (p : LayoutPlan tbl) -> (i : Fin tbl.sumCount) -> Elem i (layoutPlanLeafFirst p)
-layoutPlanComplete (EmptyPlan zero) i = absurd (replace {p = Fin} zero i)
-layoutPlanComplete (MkLayoutPlan _ _ _ _ _ _ _ cov _) i = cov i
-
-export
-0 layoutPlanStrictDescent : (p : LayoutPlan tbl) -> (i : Fin tbl.sumCount) ->
-  All (\c => LT (layoutPlanEntry p c).inlineRank (layoutPlanEntry p i).inlineRank)
-      (layoutPlanEntry p i).byValueFields
-layoutPlanStrictDescent (EmptyPlan zero) i = absurd (replace {p = Fin} zero i)
-layoutPlanStrictDescent (MkLayoutPlan _ _ _ _ _ _ _ _ strict) i = strict i
-
-||| Bottom-up `SealedSumVec` builder that runs `step` exactly once per distinct
-||| sum slot in `LayoutPlan` leaf-first order (zero diamond blowup), returning
-||| the sealed vector paired with the exact number of slot evaluations.
-export
-buildSealedSumVecWithCount : (tbl : LayoutTable) -> (plan : LayoutPlan tbl) ->
-                             (defaultVal : a) ->
-                             (step : (Nat -> Maybe a) -> SumLayoutInfo -> Either e a) ->
-                             Either e (SealedSumVec tbl a, Nat)
-buildSealedSumVecWithCount tbl plan defaultVal step = runST (\s => do
-  arr <- newSTArray {s} tbl.sumCount defaultVal
-  seen <- newSTBitSet {s} tbl.sumCount
-  errRef <- newSTRef (the (Maybe e) Nothing)
-  cntRef <- newSTRef (the Nat 0)
-  forEachST (layoutPlanLeafFirst plan) (\fi =>
-    whenST (isNothing !(readSTRef errRef)) $ do
-      let si = index1 tbl.bySlot fi
-      deps <- foldListST (\acc, c =>
-        ifST !(testBitST seen (finToNat c))
-          (pure (((index1 tbl.bySlot c).sumId, !(readSTArray arr (finToNat c) {ok = finLT c})) :: acc))
-          (pure acc)) [] (layoutPlanEntry plan fi).byValueFields
-      modifySTRef cntRef S
-      case step (\sid => List.lookup sid deps) si of
-        Left e  => writeSTRef errRef (Just e)
-        Right v => do
-          writeSTArrayNat arr (finToNat fi) v
-          setBitST seen (finToNat fi))
-  Nothing <- readSTRef errRef | Just e => pure (Left e)
-  pure (Right (sealSumVec tbl !(freezeSTArray arr), !(readSTRef cntRef))))
+layoutPlanReleaseSccs (MkLayoutPlan _ _ _ rs _ _) = rs
 
 mutual
   ||| Admission-boundary closed-type check against a `LayoutTable`.
@@ -1935,13 +1795,6 @@ resolveWasmRootClosureST mod slots arr adj missing = do
         let sids = collectSumIds fg.retTy (collectSumIdsList (map fst fg.params) [])
         acc' <- resolveSids fid sids acc
         collectSeeds fnMap acc' rest
-
-||| Total Wasm64 root-closure check over a module's declared sum universe.
-public export
-wasmRootPinnedSums : UIRModule -> Either WasmRootClosureError (List Nat)
-wasmRootPinnedSums mod = runST (\s => do
-  (slots, arr, adj, missing, _) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
-  map (map SM.keys) (resolveWasmRootClosureST mod slots arr adj missing))
 
 isNonNullPtrTy : (Nat -> Maybe SumRepr) -> Ty -> Bool
 isNonNullPtrTy _ TStr = True
