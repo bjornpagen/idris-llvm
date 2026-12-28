@@ -335,21 +335,6 @@ isDense fg = go 0 fg.nodes
     go i [] = isDenseR 0 i fg.regions
     go i (n :: ns) = n.nodeId.ordinal == i && go (S i) ns
 
-public export
-denseReplacement : FnGraph -> Maybe FnGraph
-denseReplacement fg =
-  if isDense fg
-    then Nothing
-    else Just (runST (\s => do
-      let ds = definitionsOf fg
-      ns <- rankLive {s} defId ds (idExtent defId ds emptyBound) (\_ => pure True)
-      rs <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions emptyBound) (\_ => pure True)
-      map (either (const fg) id) (packGraphST fg ns rs pure)))
-
-public export
-normalizeDenseIds : FnGraph -> FnGraph
-normalizeDenseIds fg = fromMaybe fg (denseReplacement fg)
-
 export
 relocateIdsST : STIdTable UOpId s Nat -> List UOpId -> ST s (Either UOpId (List UOpId))
 relocateIdsST _ [] = pure (Right [])
@@ -369,6 +354,11 @@ packWithSites preNorm sites = runST (\s => do
   Right packed <- packGraphST preNorm ns rs pure
     | Left err => pure (Left (Left err))
   map (mapFst Right . map (packed,)) (relocateIdsST ns.ranks sites))
+
+public export
+normalizeDenseIds : FnGraph -> FnGraph
+normalizeDenseIds fg =
+  if isDense fg then fg else either (const fg) fst (packWithSites fg [])
 
 ||| Input/output-bound witness tying `(preNorm, packed, beforeSite, afterSite)`
 ||| directly to `isDense` / `packWithSites` (HQ 17:20 / 17:28 UTC).

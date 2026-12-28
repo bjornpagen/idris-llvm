@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Scoped UOp rewrite pass backed by `Linear.ST`: algebraic/constant folding,
 ||| scoped CSE with memory-barrier eviction, Miné DBM guard elimination,
-||| constant switch folding, string-concat flattening, constructor eta,
+||| switch folding and selection, string-concat flattening, constructor eta,
 ||| reachability DCE, and simultaneous non-root scalar parameter splitting.
 module UOp.Pass.Rewrite
 
@@ -409,6 +409,99 @@ readProjection st sc n = case (n.instr, n.src) of
       pure (maybe SimpNone SimpAlias (slotAt j row))
     select _ _ = pure SimpNone
 
+-- The same two keys feed dispatch whether the discriminant is a bit, a
+-- choice of literals, or the live tag of a choice of constructed values.
+-- Keep the disappearing payloads among the obligations for speculation.
+binaryKeys : RwST s -> ScopeStack -> UOpId -> Maybe UOpNode -> Maybe Ty ->
+             ST s (Maybe (UOpId, Integer, Integer, List UOpId))
+binaryKeys _ _ u _ (Just TBool) = pure (Just (u, 1, 0, []))
+binaryKeys st sc _ source _ = do
+  let tagged = liveTag sc source
+  Just n <- maybe (pure source) (lookupST st.nodes) tagged | Nothing => pure Nothing
+  let (InstWhere, [c, x, y]) = (n.instr, n.src) | _ => pure Nothing
+  Just TBool <- lookupValueTyST st.nodes st.args c | _ => pure Nothing
+  Just a <- lookupST st.nodes x | Nothing => pure Nothing
+  Just b <- lookupST st.nodes y | Nothing => pure Nothing
+  pure $ case tagged of
+    Nothing => do
+      t <- switchConstKey a
+      f <- switchConstKey b
+      pure (c, t, f, [])
+    Just _ => do
+      t <- tag n.ty a
+      f <- tag n.ty b
+      pure (c, t, f, a.src ++ b.src)
+  where
+    tag : Ty -> UOpNode -> Maybe Integer
+    tag ty n = do
+      (sid, cid) <- matchConOrAtom n
+      let True = ty == TSum sid | False => Nothing
+          key = maskBits W32 (cast cid)
+      case (n.instr, lookupCon sc n.nodeId) of
+        (InstConst _, _) => Just key
+        (InstCon _ _ FreshCell, Just (BuiltCell k)) => if cid == k then Just key else Nothing
+        _ => Nothing
+
+-- No body is copied. Only a leaf's floating, total scalar recipes can
+-- change home. A failed match leaves all arms in the lexical traversal.
+selectLeaves : RwST s -> ScopeStack -> UOpNode -> (Integer -> RegionId) ->
+               (UOpId, Integer, Integer, List UOpId) -> ST s (Either RewriteError Bool)
+selectLeaves st sc sw route (cond, yes, no, payload) = do
+  Just owner <- lookupST st.rgns sw.home | Nothing => pure (Left (ErrMissingRegion sw.home))
+  let False = isIsolatedKind owner.kind | True => pure (Right False)
+  Just a <- leaf (route yes) | Nothing => pure (Right False)
+  Just b <- leaf (route no) | Nothing => pure (Right False)
+  let True = a.instr == b.instr && length a.src == length b.src | False => pure (Right False)
+      Just finish = exitWith a.instr | Nothing => pure (Right False)
+  Just picks <- mapStrictST pair (zip a.src b.src) | Nothing => pure (Right False)
+  cap <- readSTRef st.nextId
+  True <- readyValuesST st.nodes st.args cap available (cond :: payload ++ a.src ++ b.src)
+    | False => pure (Right False)
+  Right out <- mapCheckedST render picks | Left err => pure (Left err)
+  insertST st.moves a.home sw.home
+  insertST st.moves b.home sw.home
+  insertST st.nodes sw.nodeId (finish out)
+  modifySTRef st.switchesRef S
+  pure (Right True)
+  where
+    leaf : RegionId -> ST s (Maybe UOpNode)
+    leaf r = do
+      Just rn <- lookupST st.rgns r | Nothing => pure Nothing
+      let True = rn.kind == RgnSwitchArm && rn.parent == Just sw.home &&
+                 null rn.args && null rn.stmts && null rn.decls | False => pure Nothing
+      lookupST st.nodes rn.term
+
+    exitWith : Instruction -> Maybe (List UOpId -> UOpNode)
+    exitWith InstReturn = Just (\xs => (mkTermNode sw.nodeId sw.home xs InstReturn).node)
+    exitWith (InstJump j) = Just (\xs => (mkTermNode sw.nodeId sw.home xs (InstJump j)).node)
+    exitWith _ = Nothing
+
+    available : UOpId -> ST s (Maybe Bool)
+    available u = map (map (\a => classifyCapture (a.argTy, a.argMode) == PureCap)) (lookupST st.args u)
+
+    pair : (UOpId, UOpId) -> ST s (Maybe PureKey)
+    pair (x, y) = do
+      Just t <- lookupValueTyST st.nodes st.args x | Nothing => pure Nothing
+      Just f <- lookupValueTyST st.nodes st.args y | Nothing => pure Nothing
+      let True = t == f && isUnboxedScalar t && independentValue t | False => pure Nothing
+          IsFalse scalar = decideBool (isManagedTy t) | IsTrue _ => pure Nothing
+      pure (Just (PKWhere t cond x y {scalar}))
+
+    emit : PureKey -> ST s (Either RewriteError UOpId)
+    emit key = map (Right . fst) (materialize st sw.home Nothing sc key)
+
+    -- Simplify the boolean carrier here. The ordinary scalar rewrite
+    -- still owns comparison signedness and floating-point semantics.
+    render : PureKey -> ST s (Either RewriteError UOpId)
+    render k@(PKWhere TBool _ _ _) = do
+      let n = recipeNode sw.nodeId sw.home k
+      Right out <- simplifyST st n n | Left err => pure (Left err)
+      case out of
+        SimpAlias u => pure (Right u)
+        SimpRewriteNode (InstAlu AluNot) [u] => emit (PKAlu AluNot TBool [u])
+        _ => emit k
+    render k = emit k
+
 inputsST : Nat -> ScopeStack -> GuardZone s -> (xs : List UOpId) -> RwST s -> ST s (Either RewriteError (Remap xs, ScopeStack))
 inputsST fuel sc dbm xs st = case st.rules of
   SwitchesOnly => pure (Right (sameSrc xs, sc))
@@ -551,6 +644,12 @@ mutual
             pure (maybe (Right ()) Left !(readSTRef errRef))
           (Nothing, _) => do
             fin; ty <- lookupValueTyST st.nodes st.args scrut
+            keys <- case st.rules of
+              Projections => binaryKeys st sc2 scrut msn ty
+              _ => pure Nothing
+            Right False <- maybe (pure (Right False)) (selectLeaves st sc2 tn1 (\k => dispatch k arms defR)) keys
+              | Right True => pure (Right ())
+              | Left err => pure (Left err)
             let subject = liveTag sc2 msn
             errRef <- newSTRef (the (Maybe RewriteError) Nothing)
             forEachST (switchEntries arms defR) (\(armR, fact) => whenST (isNothing !(readSTRef errRef)) $ do
@@ -619,7 +718,8 @@ walkBodyST rules rows fg = do
   (finalCap, remapVis) <- aliasVisForST st
   let remapped : UOpNode -> ST s (Either RewriteError UOpNode)
       remapped nd = do
-        h <- if sC == 0 then pure nd.home else movedHome moves nd.home
+        let fixed = case rules of Projections => not (floatingRecipe nd); _ => False
+        h <- if sC == 0 || fixed then pure nd.home else movedHome moves nd.home
         Right ss <- resolveRemapCapST finalCap st.aliases remapVis (const (pure True)) nd.src | Left bad => pure (Left (ErrPureDepCycle bad))
         pure (Right (relabelNode nd.nodeId h nd ss))
       stats = MkRewriteStats fC cC gC sC 0
@@ -628,8 +728,8 @@ walkBodyST rules rows fg = do
       ns <- mapListST (\n => do v <- lookupNatMapOr nodes n.nodeId n; maybe (pure v) (\r => pure (rehomeNode r v)) !(lookupST moves v.home)) fg.nodes
       rs <- mapListST (movedParent moves) (catMaybes !(mapListST (lookupST rgns . (.rgnId)) fg.regions))
       pure (Right (withGraphBody ns rs fg, stats))
-    Projections => ifST (fC == 0) (pure (Right (fg, stats))) $ do
-      Right ns <- mapCheckedST (\n => if !(containsNatMap aliases n.nodeId) then pure (Right (mkUnitTombstoneNode n.nodeId n.home)) else remapped (fromMaybe n !(lookupNatMap nodes n.nodeId))) fg.nodes
+    Projections => ifST (fC == 0 && sC == 0) (pure (Right (fg, stats))) $ do
+      Right ns <- mapCheckedST (\n => if !(containsNatMap aliases n.nodeId) then pure (Right (mkUnitTombstoneNode n.nodeId n.home)) else remapped n) !(valuesNatMap nodes)
         | Left err => pure (Left err)
       rs <- mapListST (\r => map (fromMaybe r) (lookupNatMap rgns r.rgnId)) fg.regions
       pure (Right (withGraphBody ns rs fg, stats))
@@ -650,7 +750,7 @@ export
 foldLocalST : LocalFold () -> FnGraph -> ST s (Either RewriteError FoldedBody)
 foldLocalST choice g =
   let (rules, rows, rel, cnt) = case choice of
-        LocalFields rs => (Projections, rs, \n => n.op == OpField || n.op == OpTag, (.folded))
+        LocalFields rs => (Projections, rs, \n => n.op == OpField || n.op == OpTag || n.op == OpSwitch, \s => s.folded + s.switchesFolded)
         LocalSwitches => (SwitchesOnly, SM.empty, \n => n.op == OpSwitch, (.switchesFolded))
   in if anyList rel g.nodes
        then do

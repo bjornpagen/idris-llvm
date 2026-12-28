@@ -7,7 +7,6 @@
 module UOp.Pass.Inline
 
 import Control.WellFounded
-import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -77,48 +76,22 @@ fieldAllowed : TypeEnv -> {0 m : OwnershipMode} -> OpenMode m -> Ty -> Bool
 fieldAllowed _ ModeOwned t = not (isStrictlyLinearTy t)
 fieldAllowed env ModeBorrow t = isUnboxedScalar t && isSendTy env t
 
-zipExactFst : (ts : List Ty) -> List UOpId -> Maybe (Subset (List (Ty, UOpId)) (\fs => map Builtin.fst fs = ts))
-zipExactFst [] [] = Just (Element [] Refl)
-zipExactFst (t :: ts) (u :: us) = map (\(Element fs eq) => Element ((t, u) :: fs) (cong (t ::) eq)) (zipExactFst ts us)
-zipExactFst _ _ = Nothing
-
-0 FreshIf : List a -> UOpNode -> Nat -> Nat -> Type
-FreshIf [] _ _ _ = Unit
-FreshIf (_ :: _) nd sid cid = nd.instr = InstCon sid cid FreshCell
-
-data CheckedPayload : (0 rows : ConstructorRows) -> (0 env : TypeEnv) -> (0 mode : OwnershipMode) ->
-                      (0 sid : Nat) -> (0 nd : UOpNode) -> Type where
-  MkPayload : (ctorId : Nat) -> (fields : List (Ty, UOpId)) ->
-              (0 _ : fieldsAt rows sid ctorId = Just (map Builtin.fst fields)) ->
-              (0 _ : FreshIf fields nd sid ctorId) -> CheckedPayload rows env mode sid nd
-
 checkPayload : (rows : ConstructorRows) -> (env : TypeEnv) -> {0 mode : OwnershipMode} -> OpenMode mode ->
                (sid : Nat) -> (n : UOpNode) -> Nat ->
-               Either (Maybe OptDeclineReason) (CheckedPayload rows env mode sid n)
-checkPayload rows env om sid n uses with (n.instr) proof insEq
-  _ | InstConst (CAtom s c) with (decNat s sid)
-    _ | No _ = Left Nothing
-    _ | Yes _ with (fieldsAt rows sid c) proof shape
-      _ | Just [] = Right (MkPayload c [] shape ())
-      _ | _ = Left Nothing
-  _ | InstCon s c FreshCell with (decNat s sid)
-    _ | No _ = Left Nothing
-    _ | Yes same with (fieldsAt rows sid c) proof shape
-      _ | Nothing = Left Nothing
-      _ | Just ts = case zipExactFst ts n.src of
-        Nothing => Left Nothing
-        Just (Element [] fe) => Right (MkPayload c [] (trans shape (cong Just (sym fe))) ())
-        Just (Element (x :: xs) fe) =>
-          if uses /= 1 then Left (Just DeclClosMultiUseVal)
-          else if not (all (fieldAllowed env om) ts) then Left (Just DeclClosFieldNotAllowed)
-          else Right (MkPayload c (x :: xs) (trans shape (cong Just (sym fe))) (trans insEq (cong (\i => InstCon i c FreshCell) same)))
-  _ | _ = Left Nothing
+               Either (Maybe OptDeclineReason) (ConstructorPayload rows sid n)
+checkPayload rows env om sid n uses = case matchPayload rows sid n of
+  Nothing => Left Nothing
+  Just p@(MkPayload _ [] _ _) => Right p
+  Just p@(MkPayload _ fs _ _) =>
+    if uses /= 1 then Left (Just DeclClosMultiUseVal)
+    else if all (fieldAllowed env om . Builtin.fst) fs then Right p
+    else Left (Just DeclClosFieldNotAllowed)
 
 data ParamArg : (0 rows : ConstructorRows) -> (0 env : TypeEnv) -> Type where
   PassArg : (formal : BlockArg) -> UOpId -> ParamArg rows env
   OpenArg : (formal : BlockArg) -> (sid : Nat) -> (origSite : OrigConId) ->
             {0 nd : UOpNode} -> (0 _ : OpenMode formal.argMode) ->
-            CheckedPayload rows env formal.argMode sid nd -> (0 _ : formal.argTy = TSum sid) -> ParamArg rows env
+            ConstructorPayload rows sid nd -> (0 _ : formal.argTy = TSum sid) -> ParamArg rows env
 
 argFormal : ParamArg rows env -> BlockArg
 argFormal (PassArg a _) = a
@@ -344,30 +317,33 @@ planBody : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> 
 planBody st edges editedRef held = do
   let f = held.graph
   False <- pure (null !(calleesST edges f.fnId) || isGpuKernelFn f) | True => pure held
+  -- New workers have fresh identities. Original constructor sites stay
+  -- fixed during this sweep, and a call can never be one of those sites.
+  (_, _, _, _, known, sites, _) <- readSTRef st.emit
+  Just callerCons <- pure (SM.lookup f.fnId sites) | Nothing => pure held
+  False <- pure (null callerCons) | True => pure held
   scope <- indexScope f
-  edits <- callEdits f
-  visitCalls scope f (\site, _ => unlessST !(testBitST edits.removed site.nodeId) $ do
+  changed <- newSTRef False
+  visitCalls scope f (\site, _ => do
     Just ct <- pure (directCall site) | Nothing => pure ()
     Just (cal, True) <- pure (factAt st.originals ct.callee) | _ => pure ()
     mc <- lookupST st.consumers cal.fnId >>= maybe (consumerST cal >>= (\c => insertST st.consumers cal.fnId c >> pure c)) pure
     whenJustST mc (\calSlots => whenST (length site.src == length calSlots) $ do
-      (_, _, _, _, origs, conMap, _) <- readSTRef st.emit
-      let calOrigin = fromMaybe (baseOrigin cal) (SM.lookup cal.fnId origs)
-          callerCons = fromMaybe SM.empty (SM.lookup f.fnId conMap)
+      let calOrigin = fromMaybe (baseOrigin cal) (SM.lookup cal.fnId known)
       -- Positional check ensures `calOrigin.slotPaths` aligns 1-to-1 with `calSlots` and `site.src`.
       whenST (length calOrigin.slotPaths == length calSlots) $ do
         args <- mapListST (argument st f.fnName scope callerCons site) (zip (zip calSlots calOrigin.slotPaths) site.src)
         whenJustST !(requestSpec st cal args) (\w =>
           emitOptNoteST st.optNotes PassClosureSpec f.fnName (SubjCallee cal.fnName) (OptApplied AppClosureSpecialized) >>
-          writeSTRef editedRef True >>
-          replaceCall edits (retargetCall site w.self (actuals args)))))
-  case !(editedCalls edits f) of
-    Nothing => pure held
-    Just g => do
-      (sel, ws, end, sts, origs, conMap, nov) <- readSTRef st.emit
-      let MkCompactedMap c carried = compactInlineMap (fromMaybe SM.empty (SM.lookup f.fnId conMap)) g
-      writeSTRef st.emit (sel, ws, end, sts, origs, SM.insert f.fnId carried conMap, nov)
-      pure (fresh c)
+          writeSTRef changed True >>
+          insertST scope.nodes site.nodeId (retargetCall site w.self (actuals args)))))
+  True <- readSTRef changed | False => pure held
+  writeSTRef editedRef True
+  ns <- mapListST (\n => lookupNatMapOr scope.nodes n.nodeId n) f.nodes
+  (sel, ws, end, sts, origs, conMap, nov) <- readSTRef st.emit
+  let MkCompactedMap c carried = compactInlineMap callerCons ({ nodes := ns } f)
+  writeSTRef st.emit (sel, ws, end, sts, origs, SM.insert f.fnId carried conMap, nov)
+  pure (fresh c)
 
 planWorkersWith : OptNotesConfig -> SM.SortedMap FnId SpecOrigin ->
                   SM.SortedMap FnId (SM.SortedMap UOpId OrigConId) -> SpecCache ->
@@ -492,11 +468,12 @@ isLiveDescST rCap homeMap homeVis ancVis rm start target = go (S rCap.size) [] s
 
 data MergeOutcome = NoMerge | MergedNoPush | MergedPushed
 
-simplifyJoinsST : FnGraph -> ST s (Either RewriteError (FnGraph, Nat))
-simplifyJoinsST fg0 =
-  if not (anyList (\nd => nd.op == OpJump) fg0.nodes)
-    then pure (Right (fg0, 0))
+simplifyJoinsST : ConstructorRows -> FnGraph -> ST s (Either RewriteError (FnGraph, Nat))
+simplifyJoinsST rows original =
+  if not (anyList (\nd => nd.op == OpJump) original.nodes)
+    then pure (Right (original, 0))
     else do
+      (fg0, opened) <- openJoinInputsST rows original
       let rCap = regionCapacity fg0
           nCap = definitionCapacity fg0
       nm <- loadNodeTblST fg0.nodes
@@ -605,7 +582,7 @@ simplifyJoinsST fg0 =
           Right () <- drainQueue liveInit seedCount 0 | Left err => pure (Left err)
           merges <- readSTRef mergesRef
           if merges == 0
-            then pure (Right (fg0, 0))
+            then pure (Right (fg0, opened))
             else do
               let hOf : RegionId -> ST s (Either RewriteError RegionId)
                   hOf h = map (mapFst ErrRegionCycle) (resolveHomeST rCap homeMap homeVis h)
@@ -633,7 +610,7 @@ simplifyJoinsST fg0 =
                       rebuildRgns rest (MkRegionNode r.rgnId p' r.kind r.args ds flatS buf.term :: acc)
               Right nds' <- relabelAll fg0.nodes [] | Left err => pure (Left err)
               Right rgs' <- rebuildRgns fg0.regions [] | Left err => pure (Left err)
-              pure (Right ({ nodes := nds', regions := rgs' } fg0, merges))
+              pure (Right ({ nodes := nds', regions := rgs' } fg0, opened + merges))
 
 -- Whole-body admissibility (erased 0-quantity proofs; zero raw-Bool bypasses).
 0 LegalOp : OpClass -> Type
@@ -714,7 +691,7 @@ cleanupAfterInlineST : STInlineEnv s -> SM.SortedMap UOpId OrigConId -> FnGraph 
                        ST s (Either RewriteError (FnGraph, SM.SortedMap UOpId OrigConId, Nat, Nat))
 cleanupAfterInlineST env conMap fg = do
   (g1, mCnt) <- inlineNonEscapingMemosST fg
-  Right (g2, j1) <- simplifyJoinsST g1 | Left err => pure (Left err)
+  Right (g2, j1) <- simplifyJoinsST env.sumTbl g1 | Left err => pure (Left err)
   Right f3 <- foldLocalST (LocalFields env.sumTbl) g2 | Left err => pure (Left err)
   Right f4 <- foldLocalST LocalSwitches f3.graph | Left err => pure (Left err)
   let MkCompactedMap c carried = compactInlineMap conMap f4.graph
@@ -732,6 +709,28 @@ preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) n
     _ => pure False) nodes
   ifST forwards (map (\u => if u then plan else Nothing) (onlyReader caller arg site.nodeId)) (pure plan)
 preserveFieldOwners _ _ _ _ plan = pure plan
+
+-- An exclusive call is a proof obligation at the memory boundary. For a
+-- private callee with a single incoming edge we can specialize the switch
+-- at its definition. Keep the call, the formal and every projection there.
+peelAtDefinition : STInlineEnv s -> FnGraph -> RegionNode -> Nat -> ST s Bool
+peelAtDefinition env cal root cid = do
+  [tag] <- pure root.stmts | _ => pure False
+  let known = map (\n => if n.nodeId == tag then knownTag n cid else n) cal.nodes
+      roots = replaceRegion (retainBindings root []) cal.regions
+  Right folded <- foldLocalST LocalSwitches (withGraphBody known roots cal) | Left _ => pure False
+  True <- pure folded.changed | False => pure False
+  cons <- readSTRef env.conOriginsRef
+  let fn = cal.fnId
+      MkCompactedMap g carried = compactInlineMap (fromMaybe SM.empty (SM.lookup fn cons)) folded.graph
+  True <- pure (hasUniqueSumParam g) | False => pure False
+  targetsST cal.nodes (\k => modifyST env.callCountTbl k (Just . flip minus 1 . fromMaybe 0))
+  targetsST g.nodes (\k => modifyST env.callCountTbl k (Just . S . fromMaybe 0))
+  insertST env.fnsTbl fn (fresh g)
+  insertST env.infoTbl fn !(classifyFnST g)
+  writeSTRef env.conOriginsRef (SM.insert fn carried cons)
+  modifySTRef env.statsRef (\a => { armsPeeled $= S } a)
+  pure True
 
 data Expansion = Body Bool | Arm Nat RegionId (PeelPlan UOpId)
 
@@ -762,6 +761,15 @@ sweepCaller env i = do
         count <- lookupNatMapOr env.callCountTbl ci 0
         retained <- isRetainedST env ci
         cyclic <- testBitST env.recursive ci
+        -- Consuming a Unique parameter cannot be justified by a projection
+        -- in the selected arm. Substitution could erase that very use.
+        False <- pure (case info.uniqueUse of ConsumesUnique => True; _ => False)
+          | True => case (count, cyclic, info.switchInput, key) of
+              (1, False, TagOf _ _, Just arg) => do
+                Just (_, cid, _) <- indexedConstructor scope n.home arg | Nothing => note (OptDeclined DeclInlineRetained)
+                ifST !(peelAtDefinition env cal root cid)
+                  (writeSTRef changed True >> note (OptApplied AppInlinePeel)) (note (OptDeclined DeclInlineRetained))
+              _ => note (OptDeclined DeclInlineRetained)
         let whole = admitWholeBody info tail retained count cyclic
         choiceAt <- case whole of
           Right (AdmitRetire _ _ _) => pure (Just (Body True))
@@ -849,12 +857,20 @@ inlineRound noteCfg plan (pinned, priorSpent) = runST (\s => do
   conOriginsRef <- newSTRef {s} plan.conOrigins
   prepErr <- newSTRef (the (Maybe RewriteError) Nothing)
   prepared <- mapListST (\f => do
-    let dr = denseReplacement f.graph
-        start = maybe f fresh dr
-    whenST (isJust dr) (writeSTRef anyEditRef True)
+    start <- if isDense f.graph then pure f else do
+      origins <- readSTRef conOriginsRef
+      let fn = f.graph.fnId
+          entries = SM.toList (fromMaybe SM.empty (SM.lookup fn origins))
+      Right (packed, moved) <- pure (packWithSites f.graph (map fst entries))
+        | Left (Left _) => writeSTRef prepErr (Just (ErrInvalidSplitPlan fn)) >> pure f
+        | Left (Right u) => writeSTRef prepErr (Just (ErrMissingRef u)) >> pure f
+      let carried = SM.fromList (zip moved (map snd entries))
+      writeSTRef conOriginsRef (SM.insert fn carried origins)
+      writeSTRef anyEditRef True
+      pure (fresh packed)
     case !(foldLocalST (LocalFields plan.rows) start.graph) of
       Left err => writeSTRef prepErr (Just err) >> pure start
-      Right f2 => case !(simplifyJoinsST f2.graph) of
+      Right f2 => case !(simplifyJoinsST plan.rows f2.graph) of
         Left err => writeSTRef prepErr (Just err) >> pure start
         Right (g3, j) => do
           modifySTRef j0Ref (+ j)

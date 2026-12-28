@@ -397,12 +397,12 @@ mkNestedFieldResetMod shared =
         [ fnRoot [MkBlockArg 0 i64Ty Borrow] (if shared then [1, 2, 3, 4, 5] else [1, 2, 3]) (if shared then 6 else 4) ]
   in moduleOf entry.fnId [(0, [[i64Ty, i64Ty, i64Ty, TSum 1]]), (1, [[], [i64Ty, TSum 1]])] [] [bump, entry]
 
-mkIfConvMinMod : UIRModule
-mkIfConvMinMod =
-  let fg = MkFnGraph 0 "min_i64" i64Ty 0
-        [ bindNode 2 TBool 0 [0, 1] (InstAlu AluSLt), (mkTermNode 3 0 [2] (InstSwitch [(1, 1)] 2)).node
+mkIfConvMinMod : Ty -> (cmp : AluOp) -> {auto 0 two : aluArity cmp = 2} -> UIRModule
+mkIfConvMinMod t cmp {two} =
+  let fg = MkFnGraph 0 "ordered_choice" t 0
+        [ bindNode 2 TBool 0 [0, 1] (InstAlu cmp) {arity = two}, (mkTermNode 3 0 [2] (InstSwitch [(1, 1)] 2)).node
         , retN 4 1 0, retN 5 2 1 ]
-        [ fnRoot twoInts [] 3, swArm 1 0 [] 4, swArm 2 0 [] 5 ]
+        [ fnRoot [MkBlockArg 0 t Borrow, MkBlockArg 1 t Borrow] [] 3, swArm 1 0 [] 4, swArm 2 0 [] 5 ]
   in moduleOf fg.fnId [] [] [fg]
 
 -- From here on a literal is a count.
@@ -488,7 +488,7 @@ repeatedCaf = do
   assertEq "Repeated pure nullary work uses a CAF delay and force"
     (1, True, 1, signed 84) (memoized, delayed, countOp OpMemoForce caf, twice)
 
-refuseSwitch, refuseNestedSwitch, signedMinimum : Tested String
+refuseSwitch, refuseNestedSwitch, signedMinimum, floatChoice : Tested String
 refuseSwitch = do
   (outSkip, fSkip, stSkip) <- withWriters mkSwitchSkipSelfMod
   let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outSkip.fns fSkip [(_ ** VBool True), signed 2] emptyHeap
@@ -509,7 +509,7 @@ refuseNestedSwitch = do
   assertEq "Nested switch self-rec refuses deep discarding leaf" 0 stNSkip.selfRecLowered
 
 signedMinimum = do
-  (inl, branch, _) <- inlined mkIfConvMinMod
+  (inl, branch, _) <- inlined (mkIfConvMinMod i64Ty AluSLt)
   (m11, f11, _) <- rewriteEntry inl
   right <- eval m11 f11 [signed 9, signed (-3)] emptyHeap
   left <- eval m11 f11 [signed (-4), signed 5] emptyHeap
@@ -517,6 +517,20 @@ signedMinimum = do
     (0, 1, 0, True, signed (-3), signed (-4))
     (countOp OpSwitch branch, countOp OpWhere branch, countOp OpWhere f11,
      any (\n => n.instr == InstAlu AluMin) f11.nodes, right, left)
+
+floatChoice = do
+  (inl, _, _) <- inlined (mkIfConvMinMod TF64 AluFLt)
+  (m, f, _) <- rewriteEntry inl
+  let fp : Bits64 -> Val
+      fp x = (TF64 ** VF64 x)
+      plus = fp f64PosZeroBits
+      minusZero = fp f64NegZeroBits
+      nan = fp 0x7FF8000000000042
+      one = fp 0x3FF0000000000000
+  values <- traverse (\xs => eval m f xs emptyHeap)
+    [[plus, minusZero], [minusZero, plus], [one, nan], [nan, one], [plus, one]]
+  assertEq "Ordered float choice preserves signed zero and NaN payload bits"
+    (0, 1, [minusZero, plus, nan, one, plus]) (countOp OpSwitch f, countOp OpWhere f, values)
 
 runPipe : String -> UIRModule -> Tested (Either PipelineError PipelineStats)
 runPipe nm m = map (\s => observe OptNotesOff s (\_, r => pipelineStats r)) (fixture (LibraryImage []) nm m)
@@ -556,4 +570,4 @@ inlineAndWriterChecks =
   , Delay refuseSwitch
   , Delay (writer mkNestedShowParensSelfRecMod selfRecLowered 5 [(_ ** VBool False), (_ ** VBool True), signed 3] "[Tag ([Tag ([Tag Open])])]")
   , Delay (writer mkNestedShowParensSelfRecMod selfRecLowered 5 [(_ ** VBool False), (_ ** VBool False), signed 3] "Tag (Tag (Tag Open))")
-  , Delay refuseNestedSwitch, Delay signedMinimum, Delay retainedPeel, Delay nestedReset ]
+  , Delay refuseNestedSwitch, Delay signedMinimum, Delay floatChoice, Delay retainedPeel, Delay nestedReset ]

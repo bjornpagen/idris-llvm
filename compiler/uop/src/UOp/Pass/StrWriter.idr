@@ -200,7 +200,10 @@ tryLowerTailAcc writer label rootR fg = runST (\s => do
         pure (Just (buildWrapper fg g.root.args writer (Just accIdx), MkFnGraph writer label TBuilder fg.root cleanNodes cleanRgns))
     tryParams _ _ _ _ = pure Nothing
 
--- Direct self-recursive `SymStrConcat` lowering (speculative nested switch distribution removed).
+-- A use in each alternative counts once along a path. The recursive
+-- result can only occur between already available pieces.
+data WriterFact = BeforeCall | AroundCall (List UOpId) (List UOpId)
+
 tryLowerSelfRec : FnId -> String -> RegionNode -> Nat -> FnGraph -> Maybe (FnGraph, FnGraph)
 tryLowerSelfRec writer label rootR arity fg0 = runST (\s => do
   g <- loadSwST {s} fg0 rootR; nCap <- readSTRef g.nextId
@@ -209,19 +212,36 @@ tryLowerSelfRec writer label rootR arity fg0 = runST (\s => do
   bParam <- allotST g.nextId; rootArgs <- argumentTableST nCap [rootR]
   insertNatMap g.rgns fg0.root ({ args $= (MkBlockArg bParam TBuilder Owned ::) } rootR)
   visited <- newSTBitSet g.rgnCap; ready <- newSTNatMap nCap; anyRecRef <- newSTRef False
-  True <- walk (S g.rgnCap.size) rootArgs uses visited ready anyRecRef g bParam nCap fg0.root | False => pure Nothing
+  True <- walk (S g.rgnCap.size) rootArgs uses visited ready anyRecRef g bParam nCap Nothing Nothing fg0.root | False => pure Nothing
   True <- readSTRef anyRecRef | False => pure Nothing
   True <- allListST (\rn => testBitST visited rn.rgnId) fg0.regions | False => pure Nothing
   ns <- valuesNatMap g.nodes; rs <- valuesNatMap g.rgns
   pure (Just (buildWrapper fg0 rootR.args writer Nothing, MkFnGraph writer label TBuilder fg0.root ns rs)))
   where
-    selfPosST : STMap UOpId s UOpNode -> Nat -> Maybe (Nat, UOpNode) -> List UOpId -> ST s (Maybe (Maybe (Nat, UOpNode)))
-    selfPosST _ _ found [] = pure (Just found)
-    selfPosST nodes idx found (u :: us) = do
-      Just nd <- lookupNatMap nodes u | Nothing => pure Nothing
-      ifST (calls OpCall fg0.fnId nd)
-        (ifST (isNothing found && length nd.src == arity) (selfPosST nodes (S idx) (Just (idx, nd)) us) (pure Nothing))
-        (selfPosST nodes (S idx) found us)
+    earlier : STMap UOpId s WriterFact -> STMap UOpId s BlockArg -> UOpId -> ST s (Maybe Bool)
+    earlier ready args u = do
+      Just fact <- lookupST ready u | Nothing => map (map (\a => a.argMode /= Unique && not (isStrictlyLinearTy a.argTy))) (lookupST args u)
+      pure (Just (case fact of BeforeCall => True; AroundCall _ _ => False))
+
+    -- Rewrite has flattened concatenations. A second occurrence, even
+    -- one reached through another result, is never ready before itself.
+    scan : SwST s -> STMap UOpId s WriterFact -> (List UOpId -> ST s Bool) ->
+           Maybe UOpNode -> List UOpId -> List UOpId -> ST s (Maybe (List UOpId, Maybe UOpNode))
+    scan _ _ _ pending kept [] = pure (Just (reverse kept, pending))
+    scan g ready available pending kept (u :: us) = do
+      Just nd <- lookupST g.nodes u | Nothing => pure Nothing
+      case pending of
+        Nothing => ifST (calls OpCall fg0.fnId nd)
+          (do True <- pure (length nd.src == arity) | False => pure Nothing
+              insertST ready u (AroundCall [] [])
+              scan g ready available (Just nd) kept us)
+          (insertST ready u BeforeCall >> scan g ready available Nothing (u :: kept) us)
+        Just call => do
+          let True = strConcat nd | False => pure Nothing
+              (pre, _ :: post) = break (== call.nodeId) nd.src | _ => pure Nothing
+          True <- available (pre ++ post) | False => pure Nothing
+          insertST ready u (AroundCall pre post)
+          scan g ready available pending kept us
 
     rewritePost : SwST s -> RegionId -> UOpId -> UOpId -> List UOpId -> UOpId -> List UOpId -> ST s (List UOpId)
     rewritePost g rid builder retV post termId stmts =
@@ -231,18 +251,26 @@ tryLowerSelfRec writer label rootR arity fg0 = runST (\s => do
         pure (spliceStmt retV ids stmts)
 
     walk : Nat -> STMap UOpId s BlockArg -> STIdTable UOpId s Nat -> STSet RegionId s ->
-           STMap UOpId s Bool -> STRef s Bool -> SwST s -> UOpId -> Bound Definitions -> RegionId -> ST s Bool
-    walk Z _ _ _ _ _ _ _ _ _ = pure False
-    walk (S fuel) rootArgs uses visited ready anyRecRef g bP nCap rid = do
+           STMap UOpId s WriterFact -> STRef s Bool -> SwST s -> UOpId -> Bound Definitions ->
+           Maybe RegionId -> Maybe UOpNode -> RegionId -> ST s Bool
+    walk Z _ _ _ _ _ _ _ _ _ _ _ = pure False
+    walk (S fuel) rootArgs uses visited ready anyRecRef g bP nCap parent incoming rid = do
       False <- testBitST visited rid | True => pure False
       setBitST visited rid
       Just rn <- lookupNatMap g.rgns rid | Nothing => pure False
-      Just selfPos <- selfPosST g.nodes 0 Nothing rn.stmts | Nothing => pure False
+      let True = rn.parent == parent | False => pure False
+          available = readyValuesST g.nodes rootArgs nCap (earlier ready rootArgs)
+      Just (kept, pending) <- scan g ready available incoming [] rn.stmts | Nothing => pure False
       Just tn <- lookupNatMap g.nodes rn.term | Nothing => pure False
       let oldSt = rn.stmts; termId = rn.term
-      whenST (isJust selfPos) $ ignore (foldListST (\i, u => insertNatMap ready u (maybe True (\p => i < fst p) selfPos) >> pure (S i)) 0 oldSt)
-      ok <- case (tn.instr, selfPos) of
-        (InstSwitch arms def, Nothing) => allListST (walk fuel rootArgs uses visited ready anyRecRef g bP nCap) (switchTargets arms def)
+      ok <- case (tn.instr, pending) of
+        (InstSwitch arms def, _) => do
+          True <- case pending of
+            Nothing => pure True
+            Just call => available (tn.src ++ if call.home == rid then call.src else [])
+            | False => pure False
+          insertST g.rgns rid ({ stmts := kept } rn)
+          allListST (walk fuel rootArgs uses visited ready anyRecRef g bP nCap (Just rid) pending) (switchTargets arms def)
         (InstCrash _ _, Nothing) => pure True
         (InstTailCall cn, Nothing) =>
           ifST (cn == fg0.fnId)
@@ -270,31 +298,23 @@ tryLowerSelfRec writer label rootR arity fg0 = runST (\s => do
               insertNatMap g.nodes termId (mkTermNode termId rid [out] InstReturn).node
               insertNatMap g.rgns rid ({ stmts := oldSt ++ [out] } rn)
           pure True
-        (InstReturn, Just (sp, selfNd)) => do
+        (InstReturn, Just call) => do
           let [retV] = tn.src | _ => pure False
-              selfId = selfNd.nodeId
-          Just 1 <- readIdTable uses selfId | _ => pure False
-          Just (pre, post) <- ifST (retV == selfId) (pure (Just (the (List UOpId) [], the (List UOpId) []))) (do
-            Just rv <- lookupNatMap g.nodes retV | Nothing => pure Nothing
-            Just 1 <- readIdTable uses retV | _ => pure Nothing
-            let True = strConcat rv && rv.home == rid | False => pure Nothing
-            Just False <- lookupNatMap ready retV | _ => pure Nothing
-            let (xs, _ :: ys) = break (== selfId) rv.src | _ => pure Nothing
-            pure (Just (!(filterNonEmptyST g.nodes xs), !(filterNonEmptyST g.nodes ys)))) | Nothing => pure False
-          True <- readyValuesST g.nodes rootArgs !(readSTRef g.nextId) (lookupNatMap ready) pre | False => pure False
+          Just (AroundCall xs ys) <- lookupST ready retV | _ => pure False
+          pre <- filterNonEmptyST g.nodes xs
+          post <- filterNonEmptyST g.nodes ys
           unlessST (null pre && null post) (writeSTRef anyRecRef True)
-          let (beforeSp, _ :: remSt) = splitAt sp oldSt | (_, []) => pure False
-          (bIn, newStPre) <- ifST (null pre) (pure (bP, beforeSp)) (do
-            (wId, preIds) <- emitStrPutChainST g rid bP pre Nothing; pure (wId, beforeSp ++ preIds))
-          ifST (null post && allList (== retV) remSt)
-            (do killSwNodeST g selfId rid; whenST (retV /= selfId) (killSwNodeST g retV rid)
-                insertNatMap g.nodes termId (mkTermNode termId rid (bIn :: selfNd.src) (InstTailCall writer)).node
-                insertNatMap g.rgns rid ({ stmts := newStPre } rn); pure True)
-            (do insertNatMap g.nodes selfId (mkStmtNode selfNd.nodeId TBuilder selfNd.home (bIn :: selfNd.src) (InstCall writer)).node
-                finalTail <- rewritePost g rid selfId retV post termId remSt
-                insertNatMap g.rgns rid ({ stmts := newStPre ++ (selfId :: finalTail) } rn); pure True)
+          (bIn, puts) <- emitStrPutChainST g rid bP pre Nothing
+          tail <- ifST (null post)
+            (insertST g.nodes termId (mkTermNode termId rid (bIn :: call.src) (InstTailCall writer)).node $> [])
+            (do child <- addSwStmtST g TBuilder rid (bIn :: call.src) (InstCall writer)
+                (out, ids) <- emitStrPutChainST g rid child post Nothing
+                insertST g.nodes termId (mkTermNode termId rid [out] InstReturn).node
+                pure (child :: ids))
+          insertST g.rgns rid ({ stmts := kept ++ puts ++ tail } rn)
+          pure True
         _ => pure False
-      whenST (isJust selfPos) (forEachST oldSt (deleteNatMap ready))
+      forEachST oldSt (deleteST ready)
       pure ok
 
 export
