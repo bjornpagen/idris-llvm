@@ -2269,9 +2269,54 @@ data SigPlan : List BlockArg -> List BlockArg -> Type where
   PlanNil : SigPlan [] []
   PlanCons : ParamEdit a bs -> SigPlan as cs -> SigPlan (a :: as) (bs ++ cs)
 
+-- A result change is shared by the definition and every incoming edge.
+-- Reconstruct its old observation only in the erased simulation law.
+public export
+data ResultPlan : Ty -> Ty -> Type where
+  KeepResult : ResultPlan t t
+  UnboxResult : (sid : Nat) -> (field : Ty) -> ResultPlan (TSum sid) field
+
+public export
+0 ResultLayout : List (Nat, List (List Ty)) -> List Nat -> ResultPlan x y -> Type
+ResultLayout _ _ KeepResult = ()
+ResultLayout sums plain (UnboxResult sid field) =
+  (Elem (sid, [[field]]) sums, Elem sid plain, slotElementOk RetainSlot field = True)
+
+public export
+0 observeResult : ResultPlan x y -> EvalOutcome -> EvalOutcome
+observeResult KeepResult out = out
+observeResult (UnboxResult sid _) (OutReturned v h) = OutReturned (TSum sid ** VPlain sid 0 [v]) h
+observeResult (UnboxResult _ _) out = out
+
+-- Each removed constructor forwards its single operand. Every other definition
+-- keeps its identity, and the reverse inclusion rules out invented sites.
+public export
+0 ForwardsField : Nat -> FnGraph -> FnGraph -> UOpId -> Type
+ForwardsField sid f g u =
+  (n : UOpNode ** v : UOpId ** (Elem n f.nodes, n.nodeId = u, n.instr = InstCon sid 0 FreshCell,
+                                 n.src = [v], DefIn g v))
+
+export
+0 unboxGroup : {0 f, g : FnGraph} -> (0 sid : Nat) ->
+               (0 worker : f.retTy = TSum sid) ->
+               (0 sameId : g.fnId = f.fnId) -> (0 sameName : g.fnName = f.fnName) ->
+               (0 forward : (u : UOpId) -> DefIn f u -> Either (DefIn g u) (ForwardsField sid f g u)) ->
+               (0 origin : (v : UOpId) -> DefIn g v -> DefIn f v) -> Group f g
+unboxGroup sid worker sameId sameName forward origin = GStep sameId sameName fate []
+  where
+    0 fate : (u : UOpId) -> DefIn f u -> FateOut g
+    fate u atSite = case forward u atSite of
+      Left kept => singleton (Survives (MkDefSite u kept))
+      Right (_ ** v ** (_, _, _, _, payload)) => singleton (Survives (MkDefSite v payload))
+
+public export
+data CallPlan : Type where
+  PlanCall : {0 old, new : List BlockArg} -> {0 x, y : Ty} ->
+             SigPlan old new -> ResultPlan x y -> CallPlan
+
 public export
 CalleePlans : Type
-CalleePlans = FnId -> Maybe (old : List BlockArg ** new : List BlockArg ** SigPlan old new)
+CalleePlans = FnId -> Maybe CallPlan
 
 public export
 data SplitField : (0 before, after : FnGraph) -> (0 sid : Nat) -> (0 oldArg : UOpId) ->
@@ -2308,13 +2353,26 @@ directCalls : FnGraph -> List (UOpNode, CallTarget)
 directCalls fg = mapMaybe (\n => map (n,) (directCall n)) fg.nodes
 
 public export
+0 ReadsPayload : Nat -> Ty -> UOpId -> UOpNode -> Type
+ReadsPayload sid field u n = (n.instr = InstField sid 0 0, n.src = [u], n.ty = field)
+
+public export
+0 ResultAtCall : ResultPlan x y -> FnGraph -> CallTarget -> UOpNode -> UOpNode -> Type
+ResultAtCall KeepResult _ _ n n' = n'.ty = n.ty
+ResultAtCall (UnboxResult sid field) caller ct n n' =
+  (ct.kind = DirectCall, n.ty = TSum sid, n'.ty = field,
+   Exists (\use => (Elem use caller.nodes, ReadsPayload sid field n.nodeId use)),
+   All (\use => Elem n.nodeId use.src -> ReadsPayload sid field n.nodeId use) caller.nodes)
+
+public export
 data CallsAligned : (0 plans : CalleePlans) -> (0 before, after : FnGraph) ->
                     List (UOpNode, CallTarget) -> List (UOpNode, CallTarget) -> Type where
   CallsNil : CallsAligned plans before after [] []
   CallsKept : (0 none : plans ct.callee = Nothing) -> (0 same : n' = n) ->
               CallsAligned plans before after oldCs newCs -> CallsAligned plans before after ((n, ct) :: oldCs) ((n', ct) :: newCs)
-  CallsEdit : (0 entry : plans ct.callee = Just (old ** new ** plan)) ->
-              (0 sameId : n'.nodeId = n.nodeId) -> (0 sameHome : n'.home = n.home) -> (0 sameTy : n'.ty = n.ty) ->
+  CallsEdit : (0 entry : plans ct.callee = Just (PlanCall plan result)) ->
+              (0 sameId : n'.nodeId = n.nodeId) -> (0 sameHome : n'.home = n.home) ->
+              (0 uses : ResultAtCall result before ct n n') ->
               (0 mapped : ActualsMap before after (inScopeAt before n.home n.nodeId) old new plan n.src n'.src) ->
               CallsAligned plans before after oldCs newCs -> CallsAligned plans before after ((n, ct) :: oldCs) ((n', ct) :: newCs)
 
@@ -2496,17 +2554,18 @@ data ModuleEntry : (0 imports : RustRegistry) -> (0 p, q : Phase) -> (0 plain : 
               (0 sameId : afterFn.fnId = beforeFn.fnId) ->
               (0 old, new : List BlockArg) ->
               (0 plan : SigPlan old new) ->
-              (0 entry : plans beforeFn.fnId = Just (old ** new ** plan)) ->
+              {0 result : ResultPlan beforeFn.retTy afterFn.retTy} ->
+              (0 entry : plans beforeFn.fnId = Just (PlanCall plan result)) ->
               (0 oldArgs : beforeFn.rootArgs = Just old) ->
               (0 newArgs : afterFn.rootArgs = Just new) ->
-              (0 sameRet : afterFn.retTy = beforeFn.retTy) ->
+              (0 layout : ResultLayout before.sums plain result) ->
               (0 sites : Group beforeFn afterFn) ->
               (0 callsOk : CallRespectsPlans plans beforeFn afterFn) ->
               (0 bodyOk : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
                           (xs, ys : List Val) -> PlanValsRel old new plan xs ys ->
                           (h : Heap) -> (0 ent : LegalEntry before plain beforeFn xs h) ->
                           RunsEquiv (\k => runFnWith oracle k before.fns beforeFn xs h)
-                                    (\k => runFnWith oracle k after.fns afterFn ys h)) ->
+                                    (\k => observeResult result (runFnWith oracle k after.fns afterFn ys h))) ->
               ModuleEntry imports p q plain plans before after lBefore lAfter [beforeFn] [afterFn]
   MECoupledTransfer : (0 edit : CoupledTransferEdit imports p q plain plans before after lBefore lAfter) ->
                       ModuleEntry imports p q plain plans before after lBefore lAfter
@@ -2537,29 +2596,17 @@ data ModulePlan : (0 imports : RustRegistry) -> (0 p, q : Phase) -> (0 plain : L
            (0 rest  : ModulePlan imports p q plain plans before after lBefore lAfter bsRest asRest) ->
            ModulePlan imports p q plain plans before after lBefore lAfter (bs ++ bsRest) (as ++ asRest)
 
--- Negative #6 (HQ 17:06 / 17:17): MEPlanned still rejects changed worker return type
 failing "Mismatch between"
-  0 mePlannedRejectsChangedRet :
-    {0 imports : RustRegistry} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
-    {0 plans : CalleePlans} -> {0 before, after : UIRModule} ->
-    {0 lB : LinkedProof p imports before} -> {0 lA : LinkedProof q imports after} ->
-    {0 old, new : List BlockArg} -> {0 plan : SigPlan old new} ->
-    {0 f, g : FnGraph} ->
-    (0 nonRoot : Not (Elem f.fnId (forget before.roots))) ->
-    (0 sameId : g.fnId = f.fnId) ->
-    (0 entry : plans f.fnId = Just (old ** new ** plan)) ->
-    (0 oldArgs : f.rootArgs = Just old) ->
-    (0 newArgs : g.rootArgs = Just new) ->
-    (0 fRet : f.retTy = TSum 0) -> (0 gRet : g.retTy = TBool) ->
-    (0 callsOk : CallRespectsPlans plans f g) ->
-    (0 obs : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-             (xs, ys : List Val) -> PlanValsRel old new plan xs ys ->
-             (h : Heap) -> (0 ent : LegalEntry before plain f xs h) ->
-             RunsEquiv (\k => runFnWith oracle k before.fns f xs h)
-                       (\k => runFnWith oracle k after.fns g ys h)) ->
-    ModuleEntry imports p q plain plans before after lB lA [f] [g]
-  mePlannedRejectsChangedRet nr sid ent oa na fRet gRet cOk obs =
-    MEPlanned nr sid old new plan ent oa na (rewrite fRet in rewrite gRet in Refl) (GId Refl) cOk obs
+  0 keepCannotChangeResult : ResultPlan (TSum 0) TBool
+  keepCannotChangeResult = KeepResult
+
+failing "Mismatch between"
+  0 otherFieldCannotLicense : ResultLayout [(0, [[TUnit]])] [0] (UnboxResult 0 TBool)
+  otherFieldCannotLicense = (Here, Here, Refl)
+
+failing "Mismatch between"
+  0 countedCannotLicense : ResultLayout [(0, [[TBool]])] [1] (UnboxResult 0 TBool)
+  countedCannotLicense = (Here, Here, Refl)
 
 0 elemAppendSplit : {0 xs, ys : List a} -> Elem x (xs ++ ys) -> Either (Elem x xs) (Elem x ys)
 elemAppendSplit {xs = []} el = Right el

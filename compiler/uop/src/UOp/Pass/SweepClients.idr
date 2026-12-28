@@ -1085,6 +1085,85 @@ ctBeforeMod     = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId)
 ctAfterMod      = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [ctWorkerA, ctCallerA]
 ctWrongAfterMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [ctWorkerWrongConst, ctCallerA]
 
+-- The same private worker can keep an ordinary caller. The old projection
+-- disappears, the call stays at its original site, and the result stays live.
+0 ordinaryCall : UOpNode
+ordinaryCall = (mkStmtNode ctSiteB clientI64 ctRgnC [] (InstCall ctWorkerId) {result = Refl}).node
+
+0 ordinaryCaller : FnGraph
+ordinaryCaller = MkFnGraph ctCallerId "ct_caller" clientI64 ctRgnC
+  [ordinaryCall, (mkTermNode ctRetC ctRgnC [ctSiteB] InstReturn).node]
+  [MkRegionNode ctRgnC Nothing RgnFnBody [MkBlockArg ctArgB clientI64 Borrow] [] [ctSiteB] ctRetC]
+
+0 ordinaryAfter : UIRModule
+ordinaryAfter = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) [] [] [ctWorkerA, ordinaryCaller]
+
+0 ordinaryPlans : CalleePlans
+ordinaryPlans fn = case fn.ordinal of
+  1 => Just (PlanCall PlanNil (UnboxResult 0 clientI64))
+  _ => Nothing
+
+0 ordinarySites : Group SweepClients.ctWorkerB SweepClients.ctWorkerA
+ordinarySites = unboxGroup 0 Refl Refl Refl forward origin
+  where
+    0 forward : (u : UOpId) -> DefIn SweepClients.ctWorkerB u ->
+                Either (DefIn SweepClients.ctWorkerA u) (ForwardsField 0 SweepClients.ctWorkerB SweepClients.ctWorkerA u)
+    forward _ (InFormal _ Here _ none _) = absurd none
+    forward _ (InFormal _ (There none) _ _ _) = absurd none
+    forward _ (InNode _ Here eq) = Left (InNode _ Here eq)
+    forward _ (InNode _ (There Here) eq) =
+      Right (ctConB ** ctLit10 ** (There Here, eq, Refl, Refl, InNode _ Here Refl))
+    forward _ (InNode _ (There (There Here)) eq) = Left (InNode _ (There Here) eq)
+    0 origin : (u : UOpId) -> DefIn SweepClients.ctWorkerA u -> DefIn SweepClients.ctWorkerB u
+    origin _ (InFormal _ Here _ none _) = absurd none
+    origin _ (InFormal _ (There none) _ _ _) = absurd none
+    origin _ (InNode _ Here eq) = InNode _ Here eq
+    origin _ (InNode _ (There Here) eq) = InNode _ (There (There Here)) eq
+
+0 ordinaryEdges : CallsAligned SweepClients.ordinaryPlans SweepClients.ctCallerB SweepClients.ordinaryCaller
+                    (directCalls SweepClients.ctCallerB) (directCalls SweepClients.ordinaryCaller)
+ordinaryEdges = CallsEdit {plan=PlanNil} {result=UnboxResult 0 clientI64} Refl Refl Refl
+  (Refl, Refl, Refl, Evidence ctFldB (There Here, Refl, Refl, Refl),
+   [\e => absurd e, \_ => (Refl, Refl, Refl), \case Here impossible; There e => absurd e])
+  MapNil CallsNil
+
+0 ordinaryObservation : (v : Val) -> (h : Heap) ->
+  observeResult (UnboxResult 0 SweepClients.clientI64) (OutReturned v h) =
+  OutReturned (TSum 0 ** VPlain 0 0 [v]) h
+ordinaryObservation _ _ = Refl
+
+0 noTailProjection : {0 n, m : UOpNode} ->
+  ResultAtCall (UnboxResult 0 SweepClients.clientI64) SweepClients.ctCallerB
+               (MkCallTarget TailCall SweepClients.ctWorkerId) n m -> Void
+noTailProjection (Refl, _) impossible
+
+0 noEscapingWrapper : {0 n, m, use : UOpNode} -> {0 f : FnGraph} -> {0 ct : CallTarget} ->
+  ResultAtCall (UnboxResult 0 SweepClients.clientI64) f ct n m ->
+  Elem use f.nodes -> Elem n.nodeId use.src -> use.instr = InstReturn -> Void
+noEscapingWrapper (_, _, _, _, allUses) pos consumes ret =
+  case trans (sym ret) (fst (indexAll pos allUses consumes)) of Refl impossible
+
+0 ordinaryPlan :
+  {0 imports : RustRegistry} ->
+  (0 lB : LinkedProof PhPostDefunc imports SweepClients.ctBeforeMod) ->
+  (0 lA : LinkedProof PhPostDefunc imports SweepClients.ordinaryAfter) ->
+  (0 workerLaw : (oracle : HostOracle) -> (0 ok : ValidOracle imports oracle) ->
+    (h : Heap) -> (0 ent : LegalEntry SweepClients.ctBeforeMod [0] SweepClients.ctWorkerB [] h) ->
+    RunsEquiv (\k => runFnWith oracle k SweepClients.ctBeforeMod.fns SweepClients.ctWorkerB [] h)
+              (\k => observeResult (UnboxResult 0 SweepClients.clientI64)
+                      (runFnWith oracle k SweepClients.ordinaryAfter.fns SweepClients.ctWorkerA [] h))) ->
+  (0 callerLaw : FnModLaw (MkLinkedMod {plain=[0]} SweepClients.ctBeforeMod lB)
+                          (MkLinkedMod {plain=[0]} SweepClients.ordinaryAfter lA)
+                          SweepClients.ctCallerB SweepClients.ordinaryCaller) ->
+  ModulePlan imports PhPostDefunc PhPostDefunc [0] SweepClients.ordinaryPlans
+             SweepClients.ctBeforeMod SweepClients.ordinaryAfter lB lA
+             [SweepClients.ctWorkerB, SweepClients.ctCallerB] [SweepClients.ctWorkerA, SweepClients.ordinaryCaller]
+ordinaryPlan lB lA workerLaw callerLaw =
+  MPCons (MEPlanned {beforeFn=ctWorkerB} {afterFn=ctWorkerA} {result=UnboxResult 0 clientI64}
+            (\case Here impossible) Refl [] [] PlanNil Refl Refl Refl (Here, Here, Refl)
+            ordinarySites (Right CallsNil) (\o, ok, _, _, PVNil, h, ent => workerLaw o ok h ent))
+    (MPCons (MECaller ctCallerB ordinaryCaller Refl Refl Refl Refl (Right ordinaryEdges) callerLaw) MPNil)
+
 0 ctIdNeq : {0 a, b : FnId} -> (a.ordinal = b.ordinal -> Void) -> Not (a = b)
 ctIdNeq f eq = f (cong (.ordinal) eq)
 
