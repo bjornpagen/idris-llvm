@@ -182,7 +182,7 @@ refined m = do
     takeInput (enterStage (AtStartInline OptNotesOff) closed rev linked)
       (\(Given p) => discoverDemands src noImports p linked)
   prior <- entryGraph (programModule (plannedProgram plan))
-  done <- assertOk "inline" (runInlining OptNotesOff (plannedProgram plan) (plannedDemands plan) (plannedGraph plan))
+  done <- assertOk "inline" (runInlining OptNotesOff (plannedProgram plan) (plannedDemands plan) (plannedGraph plan) (plannedLink plan))
   first <- entryGraph done.inlinedModule
   Right ((done.inlinedModule, first, done.inlinedStats), prior)
 

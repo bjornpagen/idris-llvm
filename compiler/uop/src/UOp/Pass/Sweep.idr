@@ -2718,8 +2718,9 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subj
     Revision src Nothing Nothing PhPostArrays PhPostArrays m (lowerStringWriters m).written
   InlineImage : {0 src : Subject hw imports} -> {0 cfg : OptNotesConfig} ->
     {0 p : Program PhPostDefunc imports} -> {0 d : Demands} -> {0 done : Inlined imports p.roots} ->
+    {0 valid : LinkedProof PhPostDefunc imports (programModule p)} ->
     (0 observed : demandProgram d = programModule p) ->
-    (0 exact : runInlining cfg p d observed = Right done) ->
+    (0 exact : runInlining cfg p d observed valid = Right done) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
   Simplification : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->
     {0 done : Simplified hw cfg m} -> (0 input : LinkedProof PhPostArrays imports m) ->
@@ -2878,8 +2879,9 @@ writerRevision = WriterWorkers
 export
 0 inlineRevision : {0 src : Subject hw imports} -> {0 cfg : OptNotesConfig} ->
     {0 p : Program PhPostDefunc imports} -> {0 d : Demands} -> {0 done : Inlined imports p.roots} ->
+    {0 valid : LinkedProof PhPostDefunc imports (programModule p)} ->
     (0 observed : demandProgram d = programModule p) ->
-    (0 exact : runInlining cfg p d observed = Right done) ->
+    (0 exact : runInlining cfg p d observed valid = Right done) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
 inlineRevision = InlineImage
 

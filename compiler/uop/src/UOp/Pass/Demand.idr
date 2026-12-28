@@ -28,11 +28,14 @@ import UOp.Types
 export
 data DemandPlan : (0 imports : RustRegistry) -> Type where
   Measured : (p : Program PhPostDefunc imports) -> (d : Demands) ->
-             (0 exact : demandProgram d = programModule p) -> DemandPlan imports
-export plannedProgram : DemandPlan imports -> Program PhPostDefunc imports; plannedProgram (Measured p _ _) = p
-export plannedDemands : DemandPlan imports -> Demands; plannedDemands (Measured _ d _) = d
+             (0 exact : demandProgram d = programModule p) ->
+             LinkedProof PhPostDefunc imports (programModule p) -> DemandPlan imports
+export plannedProgram : DemandPlan imports -> Program PhPostDefunc imports; plannedProgram (Measured p _ _ _) = p
+export plannedDemands : DemandPlan imports -> Demands; plannedDemands (Measured _ d _ _) = d
 export 0 plannedGraph : (r : DemandPlan imports) -> demandProgram (plannedDemands r) = programModule (plannedProgram r)
-plannedGraph (Measured _ _ exact) = exact
+plannedGraph (Measured _ _ exact _) = exact
+export plannedLink : (r : DemandPlan imports) -> LinkedProof PhPostDefunc imports (programModule (plannedProgram r))
+plannedLink (Measured _ _ _ ok) = ok
 
 0 afterPromotionOk : (p : Promotion imports input) -> LinkedProof PhPostArrays imports (demandProgram (observeCalls p.promoted))
 afterPromotionOk p = replace {p = \m => LinkedProof PhPostArrays imports m} (sym (callsGraph p.promoted)) (promotionOk p)
@@ -46,7 +49,7 @@ promotedGraph p = trans (promotedInput (observeCalls p.promoted) (afterPromotion
 export
 discoverDemands : (0 src : Subject hw registry) -> (imports : RustRegistry) ->
                   {auto 0 same : registry = imports} -> (p : Program PhPostDefunc imports) ->
-                  (0 linked : LinkedProof PhPostDefunc imports (programModule p)) ->
+                  (linked : LinkedProof PhPostDefunc imports (programModule p)) ->
                   Either VerifyError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc
                     (programModule p) (\r => programModule (plannedProgram r)))
 discoverDemands src imports {same=Refl} p0 linked =
@@ -61,7 +64,7 @@ discoverDemands src imports {same=Refl} p0 linked =
     install m d before step (Right p) exact = do
       ok <- linkProgram p
       let 0 sameGraph = openedGraph PhPostDefunc imports (demandProgram d) exact
-      Right (Pass.Revised (Measured p d (sym sameGraph))
+      Right (Pass.Revised (Measured p d (sym sameGraph) ok)
             (carrierRevision before ok (replace {p=CarrierStep m} (sym sameGraph) step)))
 
     lower : (d : Demands) -> (0 exact : demandProgram d = programModule p0) ->
@@ -69,6 +72,6 @@ discoverDemands src imports {same=Refl} p0 linked =
               (programModule p0) (\r => programModule (plannedProgram r)))
     lower d exact = do
       Just (Element out step) <- exposeCarriers d
-        | Nothing => Right (Pass.Revised (Measured p0 d exact) (unchanged linked))
+        | Nothing => Right (Pass.Revised (Measured p0 d exact linked) (unchanged linked))
       install (programModule p0) out linked (replace {p = \m => CarrierStep m (demandProgram out)} exact step)
         (openProgram PhPostDefunc imports (demandProgram out)) Refl

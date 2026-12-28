@@ -374,8 +374,9 @@ planWorkersWith cfg priorOrigins priorCons priorSpecs p demands observed valid p
     if nov == 0 && not anyEdited
       then pure (Right (Planned p valid pinned rows stats m.nextFn fixed origins conMap specs 0, !(readOptNotesST st.optNotes)))
       else do
-        Right ok' <- pure (linkProgram (withBodies p end (bodies ++ map fresh (reverse ws)))) | Left e => pure (Left (PlanFailure e))
-        pure (Right (Planned (withBodies p end (bodies ++ map fresh (reverse ws))) ok' pinned rows stats m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))))
+        let updated = bodies ++ map fresh (reverse ws)
+        Right ok' <- pure (linkProgram (withBodies p end updated)) | Left e => pure (Left (PlanFailure e))
+        pure (Right (Planned (withBodies p end updated) ok' pinned rows stats m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))))
 
 -- Each join splices one ordered block. Its left statement count determines
 -- the declaration shift on the right, independent of how merges associate.
@@ -917,6 +918,7 @@ sweepCaller env i = do
 record Round (0 imports : RustRegistry) (0 roots : List1 FnId) where
   constructor Spliced
   program : Program PhPostDefunc imports
+  retained : Maybe (LinkedProof PhPostDefunc imports (programModule program))
   0 entries : program.roots = roots
   counts : InlineStats
   promised : List FnId
@@ -1030,8 +1032,8 @@ inlineRound noteCfg plan (pinned, priorSpent) = runST (\s => do
           notesOut <- readOptNotesST env.optNotes
           novOut <- readSTRef env.novelSpent
           if not anyEdit && mFinal == 0 && length live == length order
-            then pure (Right (Spliced plan.program plan.entries statsOut promised spentOut consOut notesOut residual novOut))
-            else pure (Right (Spliced (withBodies plan.program plan.program.nextFn final) plan.entries statsOut promised spentOut consOut notesOut residual novOut)))
+            then pure (Right (Spliced plan.program (Just plan.linked) plan.entries statsOut promised spentOut consOut notesOut residual novOut))
+            else pure (Right (Spliced (withBodies plan.program plan.program.nextFn final) Nothing plan.entries statsOut promised spentOut consOut notesOut residual novOut)))
 
 export
 record Inlined (0 imports : RustRegistry) (0 roots : List1 FnId) where
@@ -1051,7 +1053,9 @@ refine cfg (S left) pinned plan = do
   round <- mapFst InlineRewriteFailed (inlineRound cfg plan pinned)
   Yes zeroRes <- pure (decEq round.residual 0)
     | No _ => Left (InlineResidualFrontier round.residual)
-  ok <- mapFst InlineFailureAtLink (linkProgram round.program)
+  ok <- case round.retained of
+    Just linked => Right linked
+    Nothing => mapFst InlineFailureAtLink (linkProgram round.program)
   (q, more) <- planWorkersWith cfg plan.origins round.cons plan.spentSpecs round.program
                   (observeCalls (programModule round.program)) (callsGraph (programModule round.program)) ok round.entries
   let notes = round.notes ++ more
@@ -1075,9 +1079,9 @@ export (.inlinedNotes) : Inlined imports roots -> List OptNote
 export
 runInlining : OptNotesConfig -> (p : Program PhPostDefunc imports) -> (d : Demands) ->
               (0 observed : demandProgram d = programModule p) ->
+              LinkedProof PhPostDefunc imports (programModule p) ->
               Either InlineFailure (Inlined imports p.roots)
-runInlining cfg p d observed = do
-  ok <- mapFst PlanFailure (linkProgram p)
+runInlining cfg p d observed ok = do
   (plan, prior) <- planWorkersWith cfg SM.empty (seedModuleCons (programModule p)) SM.empty p d observed ok Refl
   let m = programModule plan.program
       bound = S (foldl (\acc, cm => acc + length (SM.toList cm)) (length m.fns) (map snd (SM.toList plan.conOrigins)))

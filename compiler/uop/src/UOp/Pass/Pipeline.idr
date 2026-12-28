@@ -194,7 +194,7 @@ prepareFunctions cfg hw imports src = do
           Revised observed discovery <- takeInput (enterStage (AtStartInline cfg) closed a linked)
             (\(Given p) => mapFst ErrDemand (discoverDemands src imports p linked))
           Element done inlinedExact <- recorded inlineError
-            (runInlining cfg (plannedProgram observed) (plannedDemands observed) (plannedGraph observed))
+            (runInlining cfg (plannedProgram observed) (plannedDemands observed) (plannedGraph observed) (plannedLink observed))
           let valid = done.inlinedLink
               0 revInline = compose (compose a discovery) (inlineRevision (plannedGraph observed) inlinedExact)
           Element edits transition <- takeInput
