@@ -26,7 +26,6 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Pipeline
 import public UOp.Pass.Pipeline.Steps
 
@@ -71,21 +70,23 @@ loc0 = MkLoc "TestPipe.idr" 1 1
 extCall : BuiltinSym -> Instruction
 extCall bs = InstExtCall (BuiltinCall bs)
 
-public export
-readListVal : Nat -> Heap -> Val -> Tested (List Integer)
-readListVal Z _ _ = Left (Broken "readListVal depth exceeded")
-readListVal (S k) _ (_ ** VPlain 1 0 []) = Right []
-readListVal (S k) h (_ ** VCell a) =
-  case stateAt a h of
-    Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBits W64 Signed hd), Open ha])) => do
-      tl <- assertOk "peekHole" (peekHole ha h)
-      rest <- readListVal k h tl
-      Right (interpWord W64 Signed hd :: rest)
-    Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBits W64 Signed hd), Whole tl])) => do
-      rest <- readListVal k h tl
-      Right (interpWord W64 Signed hd :: rest)
-    _ => Left (Refused "unexpected cell at addr" a)
-readListVal _ _ v = Left (Refused "unexpected list val" v)
+-- Each cons needs a distinct heap object. Running out of rows before
+-- reaching nil is evidence of a cycle, even through destination holes.
+export
+readListVal : Heap -> Val -> Tested (List Integer)
+readListVal h = walk h.objects
+  where
+    walk : List a -> Val -> Tested (List Integer)
+    walk _ (_ ** VPlain 1 0 []) = Right []
+    walk [] _ = Left (Broken "cyclic list in evaluator heap")
+    walk (_ :: rows) (_ ** VCell addr) = do
+      Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBits W64 Signed hd), tail])) <- pure (stateAt addr h)
+        | _ => Left (Refused "unexpected list cell" addr)
+      next <- case tail of
+        Open hole => assertOk "peekHole" (peekHole hole h)
+        Whole v => Right v
+      (interpWord W64 Signed hd ::) <$> walk rows next
+    walk _ v = Left (Refused "unexpected list val" v)
 
 public export
 buildListHeap : List Integer -> Heap -> (Val, Heap)
@@ -349,8 +350,7 @@ mutualCalls m = do
 
 pipeline : UIRModule -> Tested (List String)
 pipeline m = do
-  raw <- assertOk "decode module" (decodeModule (encodeModule m))
-  names <- assertEq "wire preserves source coordinates through ingress" True (map fst (numbered m) == Right raw)
+  (raw,names) <- roundTrip "wire preserves source coordinates through ingress" PhPreDefunc m
   input <- fixture ProgramImage "TestPipe" raw
   (prior, result) <- assertOk "checked frames" (observe OptNotesOff input MkPair)
   let memory = prior.mod
@@ -358,8 +358,7 @@ pipeline m = do
       stats = pipelineStats result
       nodes = concatMap (.nodes) physical.fns
       ops = map (.op) nodes
-  decoded <- assertOk "decode verified module" (decodeVerifiedModule PhPostFrames noImports (encodeModule physical))
-  wire <- assertEq "post-frame graph survives verified binary round trip" True (map fst (numbered physical) == Right decoded.mod)
+  (_,wire) <- roundTrip "post-frame graph survives verified binary round trip" PhPostFrames physical
   lowered <- assertEq "lambda and apply retire before emission"
                (1, False) (stats.defuncStats.lambdasLowered,
                  any (\op => elem op ops) [OpLambda, OpApply])
@@ -378,7 +377,7 @@ pipeline m = do
               "idris-middle-end-result=132\n" (concat (heapStdout mainHeap))
   let (xs, h) = buildListHeap [1,2,3,4,5,6,7] emptyHeap
   (odds, kept) <- evalFn physical "keep_odd" [xs] h
-  items <- readListVal 20 kept odds
+  items <- readListVal kept odds
   clean <- assertOk "drop filtered output" (dropVal VDFull odds kept)
   done <- assertOk "drop borrowed input" (dropVal VDFull xs clean)
   trmc <- assertEq "destination loop fills every selected element" ([1,3,5,7],0) (items,done.liveAllocCount)

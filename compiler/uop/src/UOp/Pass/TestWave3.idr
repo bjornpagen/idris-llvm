@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Wave 3 contracts: opt-notes diagnostics, untrusted profile hints,
+||| Wave 3 contracts: diagnostic-only filters,
 ||| scalar field splitting, alignment-packed inline layouts, pure-call CSE,
 ||| aliased-call borrow inference, join-exit bool-switch collapse, and
 ||| borrowed-temp post-drop TRMC.
@@ -24,7 +24,6 @@ import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Perceus
 import UOp.Pass.Pipeline
-import UOp.Pass.ProfileHints
 import UOp.Pass.Rewrite
 import UOp.Pass.Tail
 import UOp.Pass.TestInline
@@ -45,14 +44,11 @@ bn u t h xs ins {arity} = allocatedNode u t h xs ins {arity}
 -- 1. OptNotes: structured emission, filtering, and zero codegen delta.
 checkOptNotes : Tested (List String)
 checkOptNotes = do
-  let demo = mkFullPipelineDemoMod
-  src <- assertOk "admit demo for opt-notes" (admitSource noImports ProgramImage "TestWave3" demo)
-  let optsOff  = defaultPipelineOptions
-      optsOn   = { optNotes := OptNotesOn "" } defaultPipelineOptions
-      optsFilt = { optNotes := OptNotesOn "keep_odd" } defaultPipelineOptions
-  resOff  <- assertOk "pipeline opt-notes off" (runMiddleEndWith optsOff targetAppleM6 noImports src)
-  resOn   <- assertOk "pipeline opt-notes on" (runMiddleEndWith optsOn targetAppleM6 noImports src)
-  resFilt <- assertOk "pipeline opt-notes filtered" (runMiddleEndWith optsFilt targetAppleM6 noImports src)
+  src <- fixture ProgramImage "TestWave3" mkFullPipelineDemoMod
+  let inspect = \opts => assertOk "opt notes" (observe opts src (\_, r => r))
+  resOff  <- inspect OptNotesOff
+  resOn   <- inspect (OptNotesOn "")
+  resFilt <- inspect (OptNotesOn "keep_odd")
   let notesAll  = pipelineOptNotes resOn
       notesFilt = pipelineOptNotes resFilt
       report    = renderOptNotesReport notesAll
@@ -70,54 +66,24 @@ checkOptNotes = do
              (True, True)
              (not (null notesFilt),
               all (\n => optNotesMatches (OptNotesOn "keep_odd") n.fnName) notesFilt)
-  traverse id [c1, c2, c3]
-
--- 2. ProfileHints: report + edge parsing, generation-suffix stripping, and untrusted safety.
-checkProfileHints : Tested (List String)
-checkProfileHints = do
-  let sampleReport = unlines
-        [ "# comment line"
-        , "garbage tokens that should be ignored safely"
-        , "Total samples: 10000"
-        , "=== TOP 35 SELF TIME ==="
-        , "  34.20%  ( 3420)  [user_code     ]  idr_Grizzle_Hot_loop__f1234"
-        , "   8.50%  (  850)  [user_code     ]  idr_Grizzle_Helper__f999__fast"
-        , "   2.50%  (  250)  idr_Caller__f10 -> idr_Callee__f20"
-        , "fn idr_Custom_Hot__f77 500"
-        , "edge idr_Caller2__f10 idr_Callee2__f20 300"
-        , "fn broken_count not_a_number"
-        ]
-      hints = parseProfileHints sampleReport
-      c1 = assertEq "profile parser extracts report counts, fn hints, and base-name matches"
-             (True, [3420, 3420, 850, 500, 250, 300])
-             (hasProfileHints hints,
-              [ fnSampleWeight hints "idr_Grizzle_Hot_loop__f1234"
-              , fnSampleWeight hints "idr_Grizzle_Hot_loop__f8888"
-              , fnSampleWeight hints "idr_Grizzle_Helper__f42"
-              , fnSampleWeight hints "idr_Custom_Hot__f77"
-              , edgeSampleWeight hints "idr_Caller__f99" "idr_Callee__f77"
-              , edgeSampleWeight hints "idr_Caller2__f99" "idr_Callee2__f77" ])
-      c2 = assertEq "hot classification respects total samples and ignores cold/unknown symbols"
-             (HotHint, True, ColdHint)
-             (fnHotness hints "idr_Grizzle_Hot_loop__f8888",
-              isHotCallEdge hints "idr_Caller__f99" "idr_Callee__f77",
-              fnHotness hints "idr_Never_Seen__f1")
-  let demo = mkFullPipelineDemoMod
-      advHints = parseProfileHints (unlines
+  -- External text can filter diagnostics, never rank a function or call.
+  let reportLines = unlines
         [ "fn keep_odd 10000"
         , "fn sum_list 9000"
         , "edge idris_main sum_list 8000"
-        , "edge idris_main nonexistent_fn 99999"
-        ])
-  src <- assertOk "admit demo for profile hints" (admitSource noImports ProgramImage "TestWave3" demo)
-  resPgo <- assertOk "pipeline with profile hints"
-              (runMiddleEndWith ({ profile := advHints } defaultPipelineOptions) targetAppleM6 noImports src)
-  let phys = emissionModule resPgo
-  _ <- assertOk "verify PGO physical module" (verifyModule PhPostFrames noImports phys)
+        , "edge idris_main nonexistent_fn 99999" ]
+  hostile <- inspect (OptNotesOn reportLines)
+  let phys = emissionModule hostile
+  _ <- assertOk "verify filtered image" (verifyModule PhPostFrames noImports phys)
   (arrV, arrH) <- evalFn phys "array_pipeline" [] emptyHeap
-  c3 <- assertEq "untrusted profile hints preserve verification and runtime semantics"
-          (mkVBits W64 Signed 28, 0) (arrV, arrH.liveAllocCount)
-  pure [!(c1), !(c2), c3]
+  traverse id [ c1, c2, c3
+    , assertEq "filter preserves complete note stream for exact matches" True
+        (notesFilt == filter (\n => isInfixOf "keep_odd" n.fnName) notesAll)
+    , assertEq "external counts cannot change pass decisions"
+        (True, True, True) (null (pipelineOptNotes hostile), pipelineStats hostile == pipelineStats resOff,
+                            phys == emissionModule resOff)
+    , assertEq "external counts preserve runtime semantics"
+        (mkVBits W64 Signed 28, 0) (arrV, arrH.liveAllocCount) ]
 
 -- 3. ScalarSplit: splits tail-recursive pair accumulator and removes all Con/Field.
 mkScalarSplitMod : UIRModule
@@ -150,7 +116,7 @@ mkScalarSplitMod =
 
 checkScalarSplit : Tested (List String)
 checkScalarSplit = do
-  (m1, entryFn, rest, st) <- simplified targetAppleM6 mkScalarSplitMod
+  (m1, entryFn, rest, st) <- rewriteEntry mkScalarSplitMod
   accFn   <- findFn "sum_acc" m1
   (v0, h0) <- evalFn m1 "split_entry" [mkVBits W64 Signed 0] emptyHeap
   (v1, h1) <- evalFn m1 "split_entry" [mkVBits W64 Signed 1] emptyHeap
@@ -181,7 +147,7 @@ checkCalleeAnswers = do
             , body 4 "unused_call" [0] pairTy [bn 0 i64Ty 0 [2, 3] (InstCall 2)] 3
             , body 5 "equal_calls" [0, 1] TStr
                 [bn 0 i64Ty 0 [4, 5] (InstCall 3), bn 1 i64Ty 0 [4, 5] (InstCall 3), bn 2 i64Ty 0 [0, 1] (InstAlu AluAdd)] 2 ]
-  (m1, _, _, st) <- simplified targetAppleM6 ({ fns $= (++ fns), nextFn := boundAt 6 } mkScalarSplitMod)
+  (m1, _, _, st) <- rewriteEntry ({ fns $= (++ fns), nextFn := boundAt 6 } mkScalarSplitMod)
   unused <- findFn "unused_call" m1
   equal <- findFn "equal_calls" m1
   (v, _) <- evalFn m1 "equal_calls" [(TStr ** VStr []), mkVBits W64 Signed 20] emptyHeap
@@ -197,7 +163,7 @@ checkSecondRewrite = do
         [ bn 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0)), bn 3 i64Ty 0 [2, 2] (InstAlu AluAdd)
         , bn 4 i64Ty 0 [1, 2, 3] InstWhere, bn 5 i64Ty 0 [0, 4] (InstAlu AluXor), (mkTermNode 6 0 [5] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 TBool Borrow] [] [] 6 ]
-  (out, _) <- simplified targetAppleM6 (moduleOf split.entry split.sums [] (split.fns ++ [settle]))
+  (out, _) <- rewriteEntry (moduleOf split.entry split.sums [] (split.fns ++ [settle]))
   done <- findFn "settle" out
   runs <- traverse (\b => map fst (evalFn out "settle" [mkVBits W64 Signed 7, (_ ** VBool b)] emptyHeap)) [False, True]
   assertEq "a split elsewhere does not keep a function from its second rewrite"
@@ -216,7 +182,7 @@ checkSplitEdit = do
       caller = MkFnGraph 3 "reread_entry" i64Ty 0
         [ bn 0 pairTy 0 [3, 3] (InstCon 0 0 FreshCell), bn 1 i64Ty 0 [0] (InstCall 2), (mkTermNode 2 0 [1] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 3 i64Ty Borrow] [] [0, 1] 2 ]
-  (out, _) <- simplified targetAppleM6 (moduleOf split.entry split.sums [] (split.fns ++ [reread, caller]))
+  (out, _) <- rewriteEntry (moduleOf split.entry split.sums [] (split.fns ++ [reread, caller]))
   done <- findFn "reread" out
   (v, _) <- evalFn out "reread_entry" [mkVBits W64 Signed 10] emptyHeap
   assertEq "a function that the split edits gets its second rewrite"
@@ -258,7 +224,7 @@ checkPureCallAndAllocCse = do
         , (mkTermNode 10 0 [9] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow, MkBlockArg 1 TBig Borrow] [] [2, 3, 4, 5, 6] 10 ]
       m0 = moduleOf 1 listSums [] [helper, caller]
-  (m1, fn1, _) <- simplified targetAppleM6 m0
+  (m1, fn1, _) <- rewriteEntry m0
   let (cAddr, h0) = allocCell 1 1 [mkVBits W64 Signed 20, (_ ** VPlain 1 0 [])] emptyHeap
   (v, _) <- evalFn m1 "cse_pure_entry" [(TSum 1 ** VCell cAddr), (_ ** VBig 5)] h0
   assertEq "pure allocating builtin preserves heapCse and pure calls deduplicate"
@@ -284,7 +250,7 @@ checkAliasedBorrow = do
         [ bn 1 listTy 0 [0, 0] (InstCall 0)
         , (mkTermNode 2 0 [1] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow] [] [1] 2 ]
-  (out, _) <- placed (moduleOf 1 listSums [] [helper, entry])
+  (out, _) <- probeMemory (moduleOf 1 listSums [] [helper, entry])
   hFn <- findFn "aliased_helper" out
   assertEq "always-aliased helper parameters infer Borrow instead of FBIP reservation"
     [(listTy, Borrow), (listTy, Borrow)] hFn.params
@@ -349,9 +315,7 @@ checkPostDropTrmc = do
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [8, 11, 12, 13] 14 ]
       m0 = moduleOf 0 listSums [] [fg]
       lt = computeLayouts m0 targetAppleM6
-  (m1, st) <- tailed lt m0
-  ok1 <- assertOk "verify post-TRMC post-drop" (checkLinked PhPostTRMC noImports m1)
-  _ <- assertOk "verify TRMC ownership & destination credits" (verifySpecializations lt m1 ok1)
+  (m1, st) <- probeTail lt m0
   fn1 <- findFn "build_with_temp" m1
   let (initCtx, h0) = allocCell 1 1 [mkVBits W64 Signed 99, (_ ** VPlain 1 0 [])] emptyHeap
   (resV, h1) <- evalFn m1 "build_with_temp" [mkVBits W64 Signed 3, (TSum 1 ** VCell initCtx)] h0
@@ -368,7 +332,6 @@ public export
 runWave3Suite : Tested (List String)
 runWave3Suite = do
   n <- checkOptNotes
-  p <- checkProfileHints
   s <- checkScalarSplit
   l <- checkPackedLayouts
   r <- checkPureCallAndAllocCse
@@ -378,4 +341,4 @@ runWave3Suite = do
   d <- checkSecondRewrite
   e <- checkSplitEdit
   c <- checkCalleeAnswers
-  Right (n ++ p ++ s ++ [l, r, b, j, t, c, d, e])
+  Right (n ++ s ++ [l, r, b, j, t, c, d, e])

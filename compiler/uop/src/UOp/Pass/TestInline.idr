@@ -17,6 +17,8 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
+import UOp.Pass
+import UOp.Pass.Demand
 import UOp.Pass.Inline
 import UOp.Pass.InlineCaf
 import UOp.Pass.Layout
@@ -168,16 +170,42 @@ signed = mkVBits W64 Signed
 eval : UIRModule -> FnGraph -> List Val -> Heap -> Tested Val
 eval m f args heap = map fst (evalFn m f.fnName args heap)
 
+-- Keep the exact caller before inlining, even when the planner edits its
+-- representation. The post-inline graph alone cannot show a lost obligation.
+refined : UIRModule -> Tested ((UIRModule, FnGraph, InlineStats), FnGraph)
+refined m = do
+  src <- fixture (LibraryImage []) m.entryName m
+  Pass.Revised (closed, _) rev <- assertOk "close" (defunctionalizeModuleChecked noImports src)
+  linked <- assertOk "link" (linkProgram closed)
+  Pass.Revised plan _ <- assertOk "demands" $
+    takeInput (enterStage (AtStartInline OptNotesOff) closed rev linked)
+      (\(Given p) => discoverDemands src noImports p linked)
+  prior <- entryGraph (programModule (plannedProgram plan))
+  done <- assertOk "inline" (runInlining OptNotesOff (plannedProgram plan) (plannedDemands plan) (plannedGraph plan))
+  first <- entryGraph done.inlinedModule
+  Right ((done.inlinedModule, first, done.inlinedStats), prior)
+
 export
 inlined : UIRModule -> Tested (UIRModule, FnGraph, InlineStats)
 inlined m = map fst (refined m)
 
--- The pipeline's own order: simplify, share constants, then build strings.
-shared : (m : VerifiedModule PhPostArrays UOp.ExtSym.noImports) -> Memoized UOp.TargetProofs.targetAppleM6 OptNotesOff m.mod
-shared m = memoizePureCafs (rewritten targetAppleM6 m)
+shared : UIRModule -> Tested (UIRModule, FnGraph, Nat)
+shared m = do
+  src <- fixture (LibraryImage []) m.entryName m
+  body <- probeSimplify targetAppleM6 m
+  valid <- assertOk "simplified" (checkLinked PhPostArrays noImports body.simplified)
+  let Pass.Revised done _ = memoizePureCafs src body valid
+  _ <- assertOk "memoized" (checkLinked PhPostArrays noImports done.memoized)
+  first <- entryGraph done.memoized
+  Right (done.memoized, first, done.cafCount)
 
 withWriters : UIRModule -> Tested (UIRModule, FnGraph, StrWriterStats)
-withWriters = through PhPostArrays $ \m => let done = lowerStringWriters (shared m) in (done.written, done.writerStats)
+withWriters m = do
+  (cached, _, _) <- shared m
+  let done = lowerStringWriters cached
+  _ <- assertOk "string writers" (checkLinked PhPostArrays noImports done.written)
+  first <- entryGraph done.written
+  Right (done.written, first, done.writerStats)
 
 mkPureCafMod : UIRModule
 mkPureCafMod =
@@ -356,18 +384,18 @@ mkIfConvMinMod =
 -- Follow the wrapper's call. The worker's generated name is immaterial.
 writer : UIRModule -> (StrWriterStats -> Nat) -> Nat -> List Val -> String -> Tested String
 writer m lowered puts args expected = do
-  source <- assertOk "admit writer" (admitSource noImports (LibraryImage []) m.entryName m)
+  source <- fixture (LibraryImage []) m.entryName m
   (out, wrapper, stats) <- withWriters m
   let [callee] = map (.callee) (mapMaybe directCall wrapper.nodes)
     | _ => Left (Broken ("expected a single writer call in @" ++ m.entryName))
   Just worker <- pure (find (\fg => fg.fnId == callee) out.fns) | Nothing => Left (Broken "missing writer")
   value <- eval out wrapper args emptyHeap
-  finished <- assertOk ("full pipeline @" ++ m.entryName) (runMiddleEnd targetAppleM6 noImports source)
+  finished <- assertOk ("full pipeline @" ++ m.entryName) (observe OptNotesOff source (\_, r => pipelineStats r))
   assertEq ("String writer @" ++ m.entryName ++ " appends pieces and freezes the builder")
     (1, 0, True, 0, True, (_ ** VStr (unpack expected)), 1)
     (lowered stats, calls SymStrConcat worker, calls SymStrPutS worker >= puts,
      calls SymStrConcat wrapper, calls SymStrFreeze wrapper >= 1, value,
-     lowered (pipelineStats finished).strWriterStats)
+     lowered finished.strWriterStats)
   where
     calls : BuiltinSym -> FnGraph -> Nat
     calls sym f = length (filter (\n => n.instr == InstExtCall (BuiltinCall sym)) f.nodes)
@@ -419,7 +447,7 @@ runInlineAndStrWriterSuite = do
   c7 <- assertEq "Inlining a local memo preserves its capture"
     (1, 0, 0, signed 22) (st7.memosInlined, countOp OpMemoDelay f7, countOp OpMemoForce f7, forced)
 
-  (m8, f8, memoized) <- through PhPostArrays (\m => let done = shared m in (done.memoized, done.cafCount)) mkPureCafMod
+  (m8, f8, memoized) <- shared mkPureCafMod
   caf <- findFn "big_const" m8
   let delayed = any (\n => case n.instr of InstMemoDelay True _ => True; _ => False) caf.nodes
   twice <- eval m8 f8 [] emptyHeap
@@ -436,7 +464,7 @@ runInlineAndStrWriterSuite = do
   (_, _, stGuard) <- withWriters mkSwitchGuardAfterSelfMod
   (_, _, stDup) <- withWriters mkSwitchDupSelfMod
   -- The rewriter leaves no concatenation inside another, so the writer sees both uses side by side.
-  (_, dup, _) <- simplified targetAppleM6 mkSwitchDupSelfMod
+  (_, dup, _) <- rewriteEntry mkSwitchDupSelfMod
   let joins = filter strConcat dup.nodes
   c10c <- assertEq "Switch self-rec refuses discarding arm, trailing effect, and duplicate self use"
     (0, 0, 0, False) (stSkip.selfRecLowered, stGuard.selfRecLowered, stDup.selfRecLowered,
@@ -449,7 +477,7 @@ runInlineAndStrWriterSuite = do
   c10f <- assertEq "Nested switch self-rec refuses deep discarding leaf" 0 stNSkip.selfRecLowered
 
   (inl, branch, _) <- inlined mkIfConvMinMod
-  (m11, f11, _) <- simplified targetAppleM6 inl
+  (m11, f11, _) <- rewriteEntry inl
   right <- eval m11 f11 [signed 9, signed (-3)] emptyHeap
   left <- eval m11 f11 [signed (-4), signed 5] emptyHeap
   c11 <- assertEq "If conversion exposes signed minimum to rewriting"
@@ -457,17 +485,16 @@ runInlineAndStrWriterSuite = do
     (countOp OpSwitch branch, countOp OpWhere branch, countOp OpWhere f11,
      any (\n => n.instr == InstAlu AluMin) f11.nodes, right, left)
 
-  let runPipe = \nm, m => map (\s => map pipelineStats (runMiddleEnd targetAppleM6 noImports s))
-                              (assertOk "admit" (admitSource noImports (LibraryImage []) nm m))
+  let runPipe = \nm, m => map (\s => observe OptNotesOff s (\_, r => pipelineStats r))
+                              (fixture (LibraryImage []) nm m)
       refused = \r => case r of Left (ErrRefusal _) => True; _ => False
-  ((_, _, st12), kept) <- refined (mkRetainedPeelMod True True)
-  uncopied <- traverse checkedEntry kept
+  ((_, _, st12), uncopied) <- refined (mkRetainedPeelMod True True)
   badPeelField <- runPipe "peel_entry" (mkRetainedPeelMod True True)
   badPeelNoField <- runPipe "peel_entry" (mkRetainedPeelMod False True)
   okPeel <- runPipe "peel_entry" (mkRetainedPeelMod True False)
   c12 <- assertEq "Retained Unique arm-peeling enforces exclusivity end-to-end with or without field reads"
-    (True, Just (1, 0), True, True, True)
-    (st12.armsPeeled > 0, map (\f => (countOp OpCall f, countOp OpSwitch f)) uncopied,
+    (True, (1, 0), True, True, True)
+    (st12.armsPeeled > 0, (countOp OpCall uncopied, countOp OpSwitch uncopied),
      refused badPeelField, refused badPeelNoField, either (const False) (const True) okPeel)
 
   badNested <- runPipe "nested_entry" (mkNestedFieldResetMod True)

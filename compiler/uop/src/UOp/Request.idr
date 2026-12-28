@@ -393,6 +393,12 @@ readClosureRoots sec = do
       bindE (decodeBits64LE a2) $ \(c, a3) =>
       bindE (decodeBits64LE a3) $ \(d, rest) => Right ((nm, a, b, c, d), rest)
 
+export
+checkPlacements : UIRModule -> Either RequestError ()
+checkPlacements m = case find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) m.fns of
+  Just f => Left (ErrUnboundPlacement f.fnName)
+  Nothing => Right ()
+
 ||| Validate and inspect a `UIRQ 22` byte stream without minting any executable
 ||| graph. Refuses `UIRQ <= 21`, truncated/reordered section frames, modified
 ||| late body bytes, root mismatches, and trailing bytes.
@@ -402,6 +408,7 @@ decodeRequestEnvelope bytes = do
   (secs, bodyBytes) <- readClaimPrefix bytes
   claimRoots <- readClosureRoots secs.closure
   decoded <- mapFst ErrRequestWire (decodeModule bodyBytes)
+  checkPlacements decoded
   unless (claimRoots == decoded.roots) (Left ErrMismatchedRequestRoots)
   traverse_ (\fg => traverse_ (mapFst (ErrRequestVerify . ErrInFunction fg.fnName) . checkNodePhase PhPreDefunc) fg.nodes) decoded.fns
   case secs.abi of
@@ -420,8 +427,7 @@ pushed as {bs} {tail} same = trans (sym (appendAssociative as bs tail)) (cong (a
 export
 captureProof : (hw : HwTarget) -> (src : SourceGraph hw imports) -> Either RequestError (Proven (CanonicalCapture hw src))
 captureProof hw src = do
-  Nothing <- pure (find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) src.input.mod.fns)
-    | Just f => Left (ErrUnboundPlacement f.fnName)
+  checkPlacements src.input.mod
   traverse_ (\s => mapFst ErrRequestWire (const () <$> wireStringRoundtrip s))
     (normalizeOrigin src.origin :: src.intent.programName :: src.intent.rules ++ src.intent.providers ++ map fst src.interpretation.producers)
   Because body <- mapFst ErrRequestWire (wireModuleRoundtrip src.input.mod)

@@ -269,9 +269,6 @@ insertTree = moduleOf 0 trees [] [MkFnGraph 0 "insert" tree 0
    arm 1 0 [5] 6, arm 2 0 [7,8,9] 11, arm 3 2 [13,12,14] 15, arm 4 2 [] 17,
    arm 5 4 [19,18,20] 21, arm 6 4 [22,23,24] 25]]
 
-entry : UIRModule -> Tested FnGraph
-entry m = findFn m.entryName m
-
 evaluate : UIRModule -> List Val -> Heap -> Tested (Val, Heap)
 evaluate m args h = evalFn m m.entryName args h
 
@@ -283,7 +280,7 @@ checkTree label m expected output t = do
   expect label (expected t) actual
   expect (label ++ " stdout") (output t) (concat (heapStdout h1))
   h2 <- assertOk "drop output" (dropVal VDFull val h1)
-  f <- entry m
+  f <- entryGraph m
   h3 <- case f.params of
     [(_,Borrow)] => assertOk "drop input" (dropVal VDFull arg h2)
     [(_,Owned)] => Right h2
@@ -460,12 +457,12 @@ checkFolds = do
       (_, out) <- both (fns fine)
       (again, stats) <- probeTail (computeLayouts out targetAppleM6) out
       expect "a second run folds nothing" (True, 0) (again == out, stats.accumLoopsLowered)
-      wrong <$> entry out
+      wrong <$> entryGraph out
     expect name [False,True] seen
   for_ [leaves False, leaves True] $ \fns => do
     (m, out) <- both fns
     for_ [m,out] $ \x => do
-      OutCrashed CrashDivisionByZero _ _ <- pure (runFn 2000 x.fns !(entry x) [yes, (_ ** VBool False), yes] emptyHeap)
+      OutCrashed CrashDivisionByZero _ _ <- pure (runFn 2000 x.fns !(entryGraph x) [yes, (_ ** VBool False), yes] emptyHeap)
         | _ => Left (Broken "lost the crash below a discarded result")
       Right ()
   let (list, h) = cell 1 1 [yes, (_ ** VPlain 1 0 [])] emptyHeap
@@ -483,14 +480,14 @@ runTailTrmcSuite : Tested (List String)
 runTailTrmcSuite = do
   one <- lower (walk InRange)
   _ <- assertOk "single loop post frames" (verifyModule PhPostFrames noImports one)
-  g <- entry one
+  g <- entryGraph one
   expect "single loop, left call and right destination" [1,1,1,1,2,1,1]
     [length one.fns, loops g, count (\n => n.op == OpCall) g, holes HoleRoot g, holes HoleFill g,
      holes (HoleField 2) g, holes HoleTake g]
   traverse_ (checkTree "single loop" one spine (const "")) examples
 
   split <- lower (walk MapNodes)
-  e <- entry split
+  e <- entryGraph split
   [w] <- pure (filter (\g => g.fnId /= split.entry) split.fns)
     | _ => Left (Broken "expected exactly one split worker")
   for_ [e,w] $ \f => expect "left call retained and right branch transferred" [0,0,1,1,1]
@@ -514,7 +511,7 @@ runTailTrmcSuite = do
 
   insert <- lower insertTree
   _ <- framed 0 insert
-  bst <- entry insert
+  bst <- entryGraph insert
   expect "one loop with left and right destinations" [1,1,1,4,2,1,1,0]
     [length insert.fns, loops bst, holes HoleRoot bst, holes HoleFill bst, holes HoleTake bst,
      holes (HoleField 0) bst, holes (HoleField 2) bst, count (\n => n.op == OpCall) bst]

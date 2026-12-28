@@ -29,6 +29,15 @@ import UOp.Pass.TestPipe
 
 -- Contract Verifier & Evaluator Helpers
 
+probeColumns : UIRModule -> Tested (UIRModule, FnGraph, SoAStats)
+probeColumns m = do
+  linked <- assertOk "column input" (checkLinked PhPostDefunc noImports m)
+  (rows, st, _) <- assertOk "columns" (unboxColumns targetAppleM6 m)
+  _ <- assertOk "column revision" (checkRevision PhPostDefunc noImports m linked rows)
+  let out = revisedModule m rows
+  first <- entryGraph out
+  Right (out, first, st)
+
 verifyMod : Phase -> UIRModule -> Either VerifyError ()
 verifyMod ph m = map (const ()) (verifyModule ph noImports m)
 
@@ -799,16 +808,17 @@ checkSizes m name term = traverse_ check
 -- clone that read, so the ordinary schedule has to lower the intact body.
 scheduleReads : UIRModule -> Tested String
 scheduleReads m = do
-  (out, _, st) <- unboxed m
+  (out, _, st) <- probeColumns m
   _ <- assertEq (m.entryName ++ " keeps scheduled reads intact") (True, 0) (out == m, st.arraysUnboxed)
-  program <- assertOk (m.entryName ++ " array scheduling") (Pipeline.prepareArrays targetAppleM6 noImports m)
+  src <- fixture (LibraryImage []) m.entryName m
+  program <- assertOk (m.entryName ++ " array scheduling") (Pipeline.prepareArrays OptNotesOff targetAppleM6 noImports src)
   _ <- findFn m.entryName (Pipeline.arrayModule program)
   Right ("PASS: scheduled " ++ m.entryName)
 
 checkLinear : UIRModule -> List Val -> Integer -> Tested (UIRModule, UIRModule, String)
 checkLinear m args expected = do
-  (out, _) <- unboxed m
-  (owned, _) <- placed out
+  (out, _) <- probeColumns m
+  (owned, _) <- probeMemory out
   (v, h) <- evalEmpty owned m.entryName args
   msg <- assertEq (m.entryName ++ " observes the old fields and releases all storage")
            (mkVBits W64 Signed expected,0) (v,h.liveAllocCount)
@@ -829,7 +839,7 @@ runSoAUnboxSuite = do
   rSax <- scheduleReads mkSaxpyF64Mod
 
   nbPreFn <- findFn "nbody_energy" mkNBodyVec3Mod
-  (nbPost, nbPostFn, nbSt) <- unboxed mkNBodyVec3Mod
+  (nbPost, nbPostFn, nbSt) <- probeColumns mkNBodyVec3Mod
   rNb <- assertEq "nbody_energy Vec3: GPU flips False->True, 0 OpCon, 0 OpField, 3 TArray TF64 cols, 6 direct scalar loads"
            ([False, True], MkSoAStats 1 3 6 0 0, [0, 0, 3, 6])
            ([fnIsGpuSimdReady nbPreFn, fnIsGpuSimdReady nbPostFn],
@@ -841,7 +851,7 @@ runSoAUnboxSuite = do
 
   rN32 <- scheduleReads mkNestedF32Mod
 
-  (evPost, evPostFn, evSt) <- unboxed mkEvalNestedViewI64Mod
+  (evPost, evPostFn, evSt) <- probeColumns mkEvalNestedViewI64Mod
   _ <- checkSizes evPost "eval_nested_view" (\i => (i + 1) * i * 3 + i * 5 + 2) [0, 1, 4, 8]
   rEv <- assertEq "eval_nested_view: 3 scalar cols, 3 scalar views, 0 OpCon, 0 OpField, bit-exact Eval + 0 heap cells"
            (MkSoAStats 1 3 3 0 0, [0, 0, 3, 3])
@@ -868,7 +878,7 @@ runSoAUnboxSuite = do
   view <- refused "array view escaping through a call" OpCall mkEscapeViewMod
   let negMsgs = ext :: view :: declines
 
-  (mixPost, mixPostFn, mixSt) <- unboxed mkMixedLocalAndEscapeMod
+  (mixPost, mixPostFn, mixSt) <- probeColumns mkMixedLocalAndEscapeMod
   rMix <- assertEq "mixed function: unboxes local (2 cols), safely declines escaping (1 OpCon kept)"
             (MkSoAStats 1 2 2 0 1, [2, 1, 1])
             (mixSt,
@@ -880,7 +890,7 @@ runSoAUnboxSuite = do
   rCh <- scheduleReads mkChainedPassThroughMod
   traverse_ (\n => checkLinear mkChainedPassThroughMod [mkVBits W64 Signed n] (2 * n * n + 9 * n)) [0,1,5,10]
 
-  (whPost, whPostFn, whSt) <- unboxed mkWhereConMod
+  (whPost, whPostFn, whSt) <- probeColumns mkWhereConMod
   _ <- checkSizes whPost "where_con" (\i => if i < 3 then 3 * i + 1 else 11 * i + 5) [0, 2, 6, 10]
   rWh <- assertEq "where_con: OpWhere over 2 OpCons splits into 2 scalar OpWheres, 0 OpCon, Eval exact"
            (MkSoAStats 1 2 2 0 0, [0, 0, 2, 2])
@@ -903,7 +913,7 @@ runSoAUnboxSuite = do
   _ <- assertEq "bounded update initializes both columns and eliminates product storage"
          (2, 0) (countOpWithTy OpArrayBuild (TLArray 1 i64Ty) initialized, countOp OpCon initialized)
 
-  (g2Post, g2PostFn, g2St) <- unboxed mkRank2GridMod
+  (g2Post, g2PostFn, g2St) <- probeColumns mkRank2GridMod
   rG2 <- assertEq "grid2d_vec3 (rank=2): 3 TArray 2 TF64 cols, 0 OpCon, 0 OpField, GPU=True"
            (MkSoAStats 1 3 3 0 0, [0, 0, 3], True)
            (g2St,
@@ -913,7 +923,7 @@ runSoAUnboxSuite = do
             fnIsGpuSimdReady g2PostFn)
 
   let done = [nbPost, evPost, linPost, mixPost, whPost, lboPost, g2Post]
-  again <- traverse unboxed done
+  again <- traverse probeColumns done
   rIdem <- assertEq "universal pass idempotence across transformed modules"
              (True, map (const 0) done) (map fst again == done, map (\(_, _, st) => st.arraysUnboxed) again)
 
@@ -931,7 +941,7 @@ runSoAUnboxSuite = do
     checkNegatives : List (String, UIRModule) -> Tested (List String)
     checkNegatives [] = Right []
     checkNegatives ((nm, m) :: rest) = do
-      (out, _, st) <- unboxed m
+      (out, _, st) <- probeColumns m
       msg <- assertEq (nm ++ " safely declined (untouched, declined=1)")
                (MkSoAStats 0 0 0 0 1, True) (st, out == m)
       rs <- checkNegatives rest

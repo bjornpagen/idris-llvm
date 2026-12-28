@@ -271,7 +271,7 @@ sharedViews n use =
 checkViews : Nat -> ViewUse -> Tested ()
 checkViews n use = do
   let m = sharedViews n use
-  (out, _) <- placed m
+  (out, _) <- probeMemory m
   case use of
     TailView => do
       target <- findFn "read" out
@@ -285,10 +285,10 @@ checkViews n use = do
           (y,h0) = allocCell 1 1 [mkVBits W64 Signed 22,(_ ** VPlain 1 0 [])] h
       (v,h1) <- evalFn m "choose" [(_ ** VBool c),(_ ** VBool d),(TSum 1 ** VCell x),(TSum 1 ** VCell y)] h0
       values <- case (use,v) of
-        (ReturnView,_) => readListVal 2 h1 v
+        (ReturnView,_) => readListVal h1 v
         (PackViews,(_ ** VCell a)) => do
           Right (Live _ (Cell (MkCtorTag 3 0) vs)) <- pure (stateAt a h1) | _ => Left (Broken "missing shared results")
-          concat <$> traverse (\case Whole x => readListVal 2 h1 x; Open _ => Left (Broken "open shared result")) vs
+          concat <$> traverse (\case Whole x => readListVal h1 x; Open _ => Left (Broken "open shared result")) vs
         (TailView,(_ ** VBits W64 Signed i)) => Right [interpWord W64 Signed i]
         _ => Left (Broken "wrong shared result type")
       h2 <- assertOk "release result" (dropVal VDFull v h1)
@@ -389,7 +389,7 @@ runOptAndMemorySuite = do
           (True, replicate 4 Nothing)
           (all (\i => maybe True (\sym => symCode sym == i) (symFromCode i)) ids, map symFromCode [12..15])
 
-  (algRw, algFg, algSt, _) <- simplified targetAppleM6 mkAlgebraMod
+  (algRw, algFg, algSt, _) <- rewriteEntry mkAlgebraMod
   o3 <- assertEq "algebra_test folds all ExtCall/SymStrConcat/Field/Tag/Con away"
           ([0, 0, 0, 0], True, True)
           ([countOp OpExtCall algFg,
@@ -400,12 +400,12 @@ runOptAndMemorySuite = do
   o4 <- assertEq "algebra branches yield 52 and 19"
           (mkVBits W64 Signed 52, mkVBits W64 Signed 19) (aPostT, aPostF)
 
-  (_, cseFg, cseSt, _) <- simplified targetAppleM6 mkCseBarrierMod
+  (_, cseFg, cseSt, _) <- rewriteEntry mkCseBarrierMod
   o5 <- assertEq "CSE deduplicates pre-barrier Field+ALU and preserves post-barrier Field"
           (2, 2, True)
           (countOp OpField cseFg, countOp OpAlu cseFg, cseSt.csed >= 2)
 
-  (zoneRw, zoneFg, zoneSt, _) <- simplified targetAppleM6 mkZoneMod
+  (zoneRw, zoneFg, zoneSt, _) <- rewriteEntry mkZoneMod
   let boundary = [mkVBits W64 Signed 9, mkVBits W64 Signed 10, mkVBits W8 Unsigned 0]
   OutCrashed CrashIndexOutOfBounds site _ <- pure (runFn 200 zoneRw.fns zoneFg boundary emptyHeap)
     | _ => Left (Broken "lost the guard for a two-byte read at the last position")
@@ -416,7 +416,7 @@ runOptAndMemorySuite = do
   o7 <- assertEq "zone checks preserve both outcomes"
           (mkVBits W64 Signed 205, mkVBits W64 Signed 0) (zPost1, zPost2)
 
-  (seRw, swFg, seSt, _) <- simplified targetAppleM6 mkSwitchAndEtaMod
+  (seRw, swFg, seSt, _) <- rewriteEntry mkSwitchAndEtaMod
   etaFg <- findFn "con_eta" seRw
   unproven <- findFn "fields_only" seRw
   o8 <- assertEq "constant switch folds and constructor eta requires the matching tag"
@@ -425,12 +425,12 @@ runOptAndMemorySuite = do
   (swV, _) <- evalFn seRw "const_switch" [] emptyHeap
   let (etaAddr, hEta) = allocCell 1 1 [mkVBits W64 Signed 99, (_ ** VPlain 1 0 [])] emptyHeap
   (etaPost, _) <- evalFn seRw  "con_eta" [(TSum 1 ** VCell etaAddr)] hEta
-  etaList <- readListVal 10 hEta etaPost
+  etaList <- readListVal hEta etaPost
   o9 <- assertEq "const_switch returns 42 and con_eta preserves exact list value"
           (mkVBits W64 Signed 42, (TSum 1 ** VCell etaAddr), [99])
           (swV, etaPost, etaList)
 
-  (memOut, memSt) <- placed mkMemorySuiteMod
+  (memOut, memSt) <- probeMemory mkMemorySuiteMod
   headFn  <- findFn "head_or_zero"  memOut
   callHFn <- findFn "call_head"     memOut
   incHdFn <- findFn "inc_hd"        memOut
@@ -453,7 +453,7 @@ runOptAndMemorySuite = do
   let (uAddr, hU0) = allocCell 1 1 [mkVBits W64 Signed 41, (_ ** VPlain 1 0 [])] emptyHeap
   let madeBefore = hU0.allocsMade
   (incPostU, hPostU) <- evalFn memOut "inc_hd" [(TSum 1 ** VCell uAddr)] hU0
-  postListU <- readListVal 10 hPostU incPostU
+  postListU <- readListVal hPostU incPostU
   hPostUDropped <- assertOk "drop inc_hd unique result" (dropVal VDFull incPostU hPostU)
   o13 <- assertEq "inc_hd returns [42] with same addr reused, 0 new allocs, 0 leaks"
            ([42], (TSum 1 ** VCell uAddr), madeBefore, 0)
@@ -462,8 +462,8 @@ runOptAndMemorySuite = do
   let (sAddr, hS0) = allocCell 1 1 [mkVBits W64 Signed 41, (_ ** VPlain 1 0 [])] emptyHeap
   hS1 <- assertOk "dup shared input" (dupVal (TSum 1 ** VCell sAddr) hS0)
   (incPostS, hPostS) <- evalFn memOut "inc_hd" [(TSum 1 ** VCell sAddr)] hS1
-  postListS <- readListVal 10 hPostS incPostS
-  origListS <- readListVal 10 hPostS (TSum 1 ** VCell sAddr)
+  postListS <- readListVal hPostS incPostS
+  origListS <- readListVal hPostS (TSum 1 ** VCell sAddr)
   hPostS1 <- assertOk "drop inc_hd shared result" (dropVal VDFull incPostS hPostS)
   hPostS2 <- assertOk "drop original shared input" (dropVal VDFull (TSum 1 ** VCell sAddr) hPostS1)
   o14 <- assertEq "shared inc_hd returns a fresh cell [42], original [41] intact, 0 leaks"
@@ -478,7 +478,7 @@ runOptAndMemorySuite = do
            (mkVBits W64 Signed 77, 0, mkVBits W64 Signed 55, 0)
            (mtPost, hMt.liveAllocCount, chPost, hCh2.liveAllocCount)
 
-  (crOut, _) <- placed mkCrossRegionReuseMod
+  (crOut, _) <- probeMemory mkCrossRegionReuseMod
   crFn <- findFn "maybe_inc" crOut
   let maybeTokDrops = length (filter (\n => n.instr == InstDrop DropMaybeToken) crFn.nodes)
   o16 <- assertEq "maybe_inc emits cross-region Reset + Reuse + sibling Drop(MaybeToken)"
@@ -488,7 +488,7 @@ runOptAndMemorySuite = do
   let (c1Addr, hC1) = allocCell 1 1 [mkVBits W64 Signed 10, (_ ** VPlain 1 0 [])] emptyHeap
   let madeC1 = hC1.allocsMade
   (crTruePost, hCrTPost) <- evalFn crOut "maybe_inc" [(TSum 1 ** VCell c1Addr), (_ ** VBool True)]  hC1
-  lCrTPost <- readListVal 10 hCrTPost crTruePost
+  lCrTPost <- readListVal hCrTPost crTruePost
   hCrTDrop <- assertOk "drop maybe_inc True result" (dropVal VDFull crTruePost hCrTPost)
   let (c2Addr, hC2) = allocCell 1 1 [mkVBits W64 Signed 10, (_ ** VPlain 1 0 [])] emptyHeap
   (crFalsePost, hCrFPost) <- evalFn crOut "maybe_inc" [(TSum 1 ** VCell c2Addr), (_ ** VBool False)] hC2

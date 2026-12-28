@@ -24,6 +24,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.Pipeline
+import UOp.Pass.TestPipe
 import UOp.Pass.ExpandReuse
 import UOp.Pass.AegraphTest
 import UOp.Pass.DropSpecTest
@@ -60,10 +61,8 @@ sums = map (\sm => (sm.sumId, sm.ctors)) exampleTypeEnv.sums
 checked : String -> Phase -> ClosEnv -> FnGraph -> Tested FnGraph
 checked label ph closures g = do
   let m = { sums := sums, closures := closures } (kernelModule g [])
-  Because _ <- assertOk (label ++ " is read back as written") (wireModuleRoundtrip m)
-  v <- assertOk (label ++ " wire decode") (decodeVerifiedModule ph noImports (encodeModule m))
-  _ <- assertEq (label ++ " wire round trip") True (m == v.mod)
-  Right g
+  (decoded, _) <- roundTrip (label ++ " wire round trip") ph m
+  entryGraph decoded
 
 owned : FnGraph -> Tested (Either OwnershipError ())
 owned g = do
@@ -74,21 +73,12 @@ owned g = do
 -- Exercise the public ingress and final frame verifier on the same image.
 compile : ClosEnv -> FnGraph -> Tested UIRModule
 compile closures g = do
-  source <- assertOk (g.fnName ++ " admit")
-              (admitSource noImports (LibraryImage []) g.fnName
-                           ({ sums := sums, closures := closures } (kernelModule g [])))
-  result <- assertOk g.fnName (runMiddleEnd targetAppleM6 noImports source)
-  let m = emissionModule result
-  written <- assertOk (g.fnName ++ " physical numbering") (numbered m)
-  decoded <- assertOk (g.fnName ++ " physical decode")
-               (decodeVerifiedModule PhPostFrames noImports (encodeModule m))
-  _ <- assertEq (g.fnName ++ " physical round trip") True (decoded.mod == written)
-  Right decoded.mod
+  source <- fixture (LibraryImage []) g.fnName ({ sums := sums, closures := closures } (kernelModule g []))
+  m <- assertOk g.fnName (observe OptNotesOff source (\_, r => emissionModule r))
+  map fst (roundTrip (g.fnName ++ " physical round trip") PhPostFrames m)
 
 invoke : UIRModule -> List Val -> Heap -> Tested EvalOutcome
-invoke m args h = case find (\g => g.fnId == m.entry) m.fns of
-  Nothing => Left (Broken ("missing entry " ++ show m.entry))
-  Just g => Right (runFn 256 m.fns g args h)
+invoke m args h = map (\g => runFn 256 m.fns g args h) (entryGraph m)
 
 execute : String -> Phase -> FnGraph -> List Val -> Heap -> Tested (EvalOutcome, String)
 execute label ph fn args h = do
@@ -99,26 +89,6 @@ execute label ph fn args h = do
       assertOk label verdict
     _ => Right ()
   Right (runFn 256 [g] g args h, "PASS: " ++ label ++ " verified wire")
-
-buildList : List Integer -> Heap -> (Val, Heap)
-buildList [] h = ((_ ** VPlain 1 0 []), h)
-buildList (x :: xs) h =
-  let (tl, h1) = buildList xs h
-      (a, h2)  = allocCell 1 1 [mkVBits W64 Signed x, tl] h1
-  in ((TSum 1 ** VCell a), h2)
-
-readList : Nat -> Val -> Heap -> Tested (List Integer)
-readList Z _ _ = Left (Broken "readList out of fuel")
-readList _ (_ ** VPlain 1 0 []) _ = Right []
-readList (S fuel) (_ ** VCell a) h =
-  case stateAt a h of
-    Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBits W64 Signed x), Open ha])) =>
-      case peekHole ha h of
-        Left f => Left (Refused "readList" f)
-        Right tl => map (toSignedWord W64 x ::) (readList fuel tl h)
-    Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBits W64 Signed x), Whole tl])) => map (toSignedWord W64 x ::) (readList fuel tl h)
-    _ => Left (Broken ("bad list cell " ++ show a))
-readList _ v _ = Left (Broken ("unexpected list value: " ++ show v))
 
 i64 : Ty
 i64 = TInt W64 Signed
@@ -272,11 +242,11 @@ runHardwareChecks = do
   hwDec <- checked "hardware" PhPostDefunc [] hwFn
   r72l <- assertEq "shuffle/sync/lop3/vector wire round trip" True (hwFn == hwDec)
   let bytes = map (cast {to = Bits8}) (the (List Nat) [0..255])
-      sig = encodeNode (bodiesOf emptyBound []) (bindNode 6 TUnit 0 [] (InstSync ArriveCta))
+      sig = encodeNode (bindNode 6 TUnit 0 [] (InstSync ArriveCta))
   r72m <- assertEq "synchronization ABI is closed" [0,1,2,3,4]
            (map syncCode (mapMaybe syncFromCode bytes))
   r72n <- assertEq "retired barrier and malformed rendezvous refuse" True
-           (all (\raw => case decodeNode Nothing raw of Left _ => True; _ => False)
+           (all (\raw => case decodeNode raw of Left _ => True; _ => False)
              [take 1 sig ++ [28] ++ drop 2 sig, take 4 sig, take 4 sig ++ [5] ++ drop 5 sig])
   r72o <- assertEq "target bytes and tombstones" (map (cast {to = Bits8}) (the (List Nat) ([0..14] ++ [16,21,22,26,27,28])))
            (map concreteTargetCode (mapMaybe concreteTargetFromCode bytes))
@@ -337,11 +307,11 @@ checkCells = do
              assertEq "fbip shared 0 leaks" 0 hD2.liveAllocCount
            _ => Left (Broken "fbip shared failed")
 
-  let (inList, hT0) = buildList [1, 2, 3, 4, 5, 6, 7] emptyHeap
+  let (inList, hT0) = buildListHeap [1, 2, 3, 4, 5, 6, 7] emptyHeap
   (outTrmc, r21) <- execute "keep_odd_trmc" PhPostTRMC (lowerToArena fnKeepOddTRMC) [inList] hT0
   r22 <- case outTrmc of
            OutReturned outList hEnd => do
-             xs <- readList 32 outList hEnd
+             xs <- readListVal hEnd outList
              _  <- assertEq "keepOdd [1..7] == [1,3,5,7]" [1, 3, 5, 7] xs
              hD1 <- assertOk "drop outList" (dropVal VDFull outList hEnd)
              hD2 <- assertOk "drop inList" (dropVal VDFull inList hD1)
@@ -474,10 +444,7 @@ checkUpdates = do
 checkRewrites : Tested (List String)
 checkRewrites = do
   let g = lowerToArena fnConstFoldTarget
-      replay = \name => let f = { fnName := name } g
-                            graph = { sums := sums } (kernelModule f [])
-                        in decodeRequest targetAppleM6
-                             (encodeRequestHeader targetAppleM6 "test" graph ++ encodeFnBody (moduleBodies graph) f)
+      replay = \name => checkPlacements ({ sums := sums } (kernelModule ({ fnName := name } g) []))
   batch <- assertLeftEq "a retired batch symbol cannot dispatch or fall back"
              (ErrUnboundPlacement "idris_batch_0") (replay "idris_batch_0")
   home <- assertLeftEq "a retired home symbol cannot dispatch or fall back"
@@ -524,23 +491,21 @@ checkStructure = do
   r67 <- reject "reject RgnUpdateBody outer-array breach" (ErrOperandNotDominating 0 0 1) (verifyFn PhPostMemory vEnv [] [] badIsolationBreach)
   Right [r55, r56, r57, r57b, r58, r59, r60, r61, r62, r63, r64, r65, r66, r67]
 
-||| All modules of up to three functions that each make one call, with ids at
-||| and past the end of the numbering. One is accepted exactly when its functions
-||| are issued and distinct, and the entry and every callee are among them. Its
-||| names alone make a file, which has no ids: that is read exactly when the names
-||| are distinct and hold the entry and every callee. An id is then a place.
+||| Enumerate up to three single-call functions and every possible bound.
+||| Input identities can be sparse. The wire carries dense ordinals, with
+||| separate duplicate-label and out-of-range reference checks.
 checkLinkage : Tested (List String)
 checkLinkage = do
   let calls = [(fn, callee) | fn <- ids, callee <- ids]
   traverse_ judge [(entry, end, rows) | end <- [0..3], entry <- ids, n <- the (List Nat) [0..3], rows <- traverse (const calls) (replicate n ())]
-  let good = file 2 [(1, 2), (2, 0), (0, 0)]
+  let good = encodeModule (image 2 3 [(0, 2), (1, 0), (2, 0)])
       others = filter (/= wireVersion) (map cast (the (List Nat) [0..255]))
   cut <- assertEq "no beginning of a file is read" [] (filter (\n => isRight (decodeModule (take n good))) [0 .. minus (length good) 1])
   more <- assertLeftEq "no byte may follow a file" (ErrTrailingBytes ContainerModule) (decodeModule (good ++ [0]))
   other <- assertEq "no other version is read" True
     (all (\v => decodeModule (take 4 good ++ v :: drop 5 good) == Left (ErrBadMagic ContainerModule)) others)
   Right ["PASS: a module links exactly when every id names one of its functions",
-         "PASS: a file is read exactly when every name in it is one function", cut, more, other]
+         "PASS: the wire admits only dense, uniquely labelled functions with resolved references", cut, more, other]
   where
     ids : List FnId
     ids = [0, 1, 2]
@@ -549,22 +514,24 @@ checkLinkage = do
     graph name fn callee = MkFnGraph fn ("f" ++ show name) TUnit 0
       [(mkTermNode 0 0 [] (InstTailCall callee)).node] [MkRegionNode 0 Nothing RgnFnBody [] [] [] 0]
 
-    file : FnId -> List (FnId, FnId) -> List Bits8
-    file entry rows =
-      let names = bodiesOf (boundAt 3) (map (\fn => graph fn fn fn) ids)
-      in uirModMagic ++ encodeFnRef names entry ++ encodeList encodeSumDecl [] ++ encodeList encodeClosSig []
-           ++ encodeList (\(fn, callee) => encodeFnBody names (graph fn fn callee)) rows
+    image : FnId -> Nat -> List (FnId, FnId) -> UIRModule
+    image root end rows = MkUIRModule (root ::: []) (boundAt end) [] [] (map (\(f,c) => graph f f c) rows)
 
     judge : (FnId, Nat, List (FnId, FnId)) -> Tested ()
-    judge (entry, end, rows) =
+    judge (root, end, rows) =
       let names = map fst rows
-          whole = nub names == names && all (\fn => elem fn names) (entry :: map snd rows)
+          whole = nub names == names && all (\fn => elem fn names) (root :: map snd rows)
           linked = whole && all (within (boundAt end)) names
-          numberedBy = \place, bound => MkUIRModule (place entry) bound [] [] (map (\(fn, callee) => graph fn (place fn) (place callee)) rows)
-          read = numberedBy (\fn => idAt (length (takeWhile (/= fn) names))) (boundAt (length rows))
-      in unless (isRight (verifyModule PhPostTRMC noImports (numberedBy id (boundAt end))) == linked
-                 && either (const Nothing) Just (decodeModule (file entry rows)) == (if whole then Just read else Nothing)) $
-           Left (Broken ("linkage of entry " ++ show entry ++ ", end " ++ show end ++ ", calls " ++ show rows))
+          dense = names == take (length rows) ids
+          source = image root end rows
+          place = \fn => idAt (length (takeWhile (/= fn) names))
+          read = MkUIRModule (place root ::: []) (boundAt (length rows)) [] []
+                 (map (\(fn, callee) => graph fn (place fn) (place callee)) rows)
+          packed = image root (length rows) rows
+      in unless (isRight (verifyModule PhPostTRMC noImports source) == linked
+                 && isRight (decodeModule (encodeModule packed)) == (dense && whole)
+                 && either (const Nothing) (Just . fst) (numbered (image root 3 rows)) == (if whole then Just read else Nothing)) $
+           Left (Broken ("linkage of entry " ++ show root ++ ", end " ++ show end ++ ", calls " ++ show rows))
 
 checkOwnership : Tested (List String)
 checkOwnership = do
@@ -626,8 +593,7 @@ checkWire = do
              True (parentFirst && escOk)
 
   let sampleMod = { sums := sums } $ kernelModule fnHello [lowerToArena fnKeepOddTRMC, lowerToArena fnUpdateHeadFBIP]
-  modDec <- assertOk "UIRModule wire decode" (decodeVerifiedModule PhPostTRMC noImports (encodeModule sampleMod))
-  r72e <- assertEq "UIRModule verified wire round trip" True (sampleMod == modDec.mod)
+  (_, r72e) <- roundTrip "UIRModule verified wire round trip" PhPostTRMC sampleMod
   _ <- assertOk "constants at the edges of their types are read back as written" $
          traverse_ (\c => map (const ()) (wireConstRoundtrip c))
            [ CBig 0, CBig (-1), CBig 18446744073709551616, CBig (-18446744073709551616)

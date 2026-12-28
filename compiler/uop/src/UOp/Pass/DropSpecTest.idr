@@ -302,12 +302,12 @@ runDropSpecSuite = do
   let (lu, hLu0) = buildListHeap [10, 20, 30, 40] emptyHeap; allocsLu = hLu0.allocsMade
   (luPreV, hLuPre) <- evalFn lmPre "list_map_inc" [lu, mkVBits W64 Signed 5] hLu0
   (luOptV, hLuOpt) <- evalFn lmOpt "list_map_inc" [lu, mkVBits W64 Signed 5] hLu0
-  lPre <- readListVal 20 hLuPre luPreV; lOpt <- readListVal 20 hLuOpt luOptV
+  lPre <- readListVal hLuPre luPreV; lOpt <- readListVal hLuOpt luOptV
   hLuCl <- assertOk "drop list unique" (dropVal VDFull luOptV hLuOpt)
   let (ls, hLs0) = buildListHeap [10, 20, 30, 40] emptyHeap
   hLs1 <- assertOk "dup shared list" (dupVal ls hLs0)
   (lsOptV, hLsOpt) <- evalFn lmOpt "list_map_inc" [ls, mkVBits W64 Signed 5] hLs1
-  lNewS <- readListVal 20 hLsOpt lsOptV; lOrigS <- readListVal 20 hLsOpt ls
+  lNewS <- readListVal hLsOpt lsOptV; lOrigS <- readListVal hLsOpt ls
   hLsC1 <- assertOk "drop list shared new" (dropVal VDFull lsOptV hLsOpt)
   hLsC2 <- assertOk "drop list shared orig" (dropVal VDFull ls hLsC1)
   r7 <- assertEq "List.map UNIQUE (0 allocs, 0 RC, same addr, 0 leaks) & SHARED (orig intact, 0 leaks)"

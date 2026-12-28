@@ -16,6 +16,8 @@ import UOp.ExtSym
 import UOp.Id.Numbered
 import UOp.Module
 import UOp.Op
+import UOp.Pass
+import UOp.Pass.Pipeline
 import UOp.Pass.Defunc
 import UOp.Pass.Layout
 import UOp.Pass.Perceus
@@ -28,7 +30,6 @@ import UOp.Pass.TestWave3
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -94,9 +95,6 @@ uninhabitedClosure =
             SLet (EConst CUnit) (TReturn Here)
   in { sums := [(0,[[TClosure 0]])] } m
 
-entry : UIRModule -> Tested FnGraph
-entry m = findFn m.entryName m
-
 runValue : UIRModule -> List Val -> Tested Integer
 runValue m args = do
   ((_ ** VBits W64 Signed raw), _) <- evalFn m m.entryName args emptyHeap
@@ -105,8 +103,9 @@ runValue m args = do
 
 close : UIRModule -> Tested (UIRModule,DefuncStats)
 close m = do
-  input <- assertOk m.entryName (verifyModule PhPreDefunc noImports m)
-  (result,stats) <- assertOk "defunctionalization" (defunctionalizeModuleChecked input)
+  input <- fixture (LibraryImage []) m.entryName m
+  Pass.Revised (closed,stats) _ <- assertOk "defunctionalization" (defunctionalizeModuleChecked noImports input)
+  let result = programModule closed
   _ <- assertOk "verify closed module" (verifyModule PhPostDefunc noImports result)
   _ <- assertEq "all definitions, block arguments and constructors closed" True
     (null result.closures && all (allClosed Functions) result.fns &&
@@ -127,9 +126,9 @@ closureChecks = do
   (nested, s3) <- close curried
   (pruned, _) <- close deadCapture
   (unused, s5) <- close uninhabitedClosure
-  (promoted, _) <- placed first
-  tail <- entry promoted
-  body <- entry joined
+  (promoted, _) <- probeMemory first
+  tail <- entryGraph promoted
+  body <- entryGraph joined
   let isTag = \f => any (\n => n.op == OpTag) f.nodes
       fields = \f => length (filter (\n => n.op == OpField) f.nodes)
       atom = \n => case n.instr of InstConst (CAtom _ _) => True; _ => False
@@ -139,7 +138,7 @@ closureChecks = do
   [(sid, _)] <- pure joined.sums | _ => Left (Broken "expected one closure family")
   Just layout <- pure (findSum sid (computeLayouts joined targetAppleM6))
     | Nothing => Left (Broken "missing closure layout")
-  copy <- assertOk "decode closed module" (decodeModule (encodeModule joined))
+  (_,wire) <- roundTrip "binary wire round trip" PhPostDefunc joined
   let malformed = { closures := [MkClosSig unary TBool] } single
   traverse id
     [ assertEq "known lambda enters its worker directly" (MkDefuncStats 1 0 1 0) s1
@@ -162,7 +161,7 @@ closureChecks = do
         (s5.sumsCreated,s5.dispatchFnsCreated,any (null . snd) unused.sums)
     , assertEq "wrong declared result rejected" True
         (case verifyModule PhPreDefunc noImports malformed of Left _ => True; Right _ => False)
-    , assertEq "binary wire round trip" True (numbered joined == Right copy) ]
+    , Right wire ]
 
 validSlots : CtorLayout -> Bool
 validSlots c =

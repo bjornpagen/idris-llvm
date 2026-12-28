@@ -19,6 +19,8 @@ import UOp.Pass.Rewrite
 import UOp.Pass.Sweep
 import UOp.Pass.Tail
 import UOp.TargetProofs
+import UOp.Wire
+import UOp.WireProofs
 
 %default total
 
@@ -27,8 +29,22 @@ findFn : String -> UIRModule -> Tested FnGraph
 findFn nm m = maybe (Left (Broken ("missing function " ++ nm))) Right (find (\fg => fg.fnName == nm) m.fns)
 
 export
+entryGraph : UIRModule -> Tested FnGraph
+entryGraph m = maybe (Left (Broken ("missing entry " ++ show m.entry))) Right (find (\fg => fg.fnId == m.entry) m.fns)
+
+export
 (.entryName) : UIRModule -> String
-(.entryName) m = maybe "no entry" (.fnName) (find (\fg => fg.fnId == m.entry) m.fns)
+(.entryName) m = either (const "no entry") (.fnName) (entryGraph m)
+
+export
+roundTrip : String -> Phase -> UIRModule -> Tested (UIRModule, String)
+roundTrip label ph m = do
+  (written, _) <- assertOk (label ++ " numbering") (numbered m)
+  Because _ <- assertOk (label ++ " codec proof") (wireModuleRoundtrip written)
+  decoded <- assertOk (label ++ " decode") (decodeModule (encodeModule written))
+  _ <- assertOk (label ++ " linkage") (checkLinked ph noImports decoded)
+  msg <- assertEq label True (decoded == written)
+  Right (decoded, msg)
 
 export
 fixture : ImageKind -> String -> UIRModule -> Tested (Subject UOp.TargetProofs.targetAppleM6 UOp.ExtSym.noImports)
@@ -63,7 +79,8 @@ probeMemory m = do
 export
 probeTail : LayoutTable -> UIRModule -> Tested (UIRModule, TailStats)
 probeTail layouts m = do
-  _ <- assertOk "tail input" (checkLinked PhPostMemory noImports m)
+  input <- assertOk "tail input" (checkLinked PhPostMemory noImports m)
+  _ <- assertOk "tail input credits" (verifyModulePerceus layouts m input)
   (rows, end, stats, _) <- assertOk "tail workers" (runTailPassWithNotes OptNotesOff layouts m)
   let out = loopGraph m end rows
   linked <- assertOk "tail linkage" (checkLinked PhPostTRMC noImports out)
@@ -77,3 +94,10 @@ probeSimplify hw m = do
   done <- assertOk "simplify" (simplifyAfterArrays hw OptNotesOff m)
   _ <- assertOk "rewritten bodies" (checkLinked PhPostArrays noImports done.simplified)
   Right done
+
+export
+rewriteEntry : UIRModule -> Tested (UIRModule, FnGraph, RewriteStats, ScalarSplitStats)
+rewriteEntry m = do
+  done <- probeSimplify targetAppleM6 m
+  first <- entryGraph done.simplified
+  Right (done.simplified, first, done.rewriteStats, done.splitStats)

@@ -52,8 +52,8 @@ body name params r stmts nodes value =
 export
 checked : HwTarget -> FnGraph -> Tested FnGraph
 checked hw fg = do
-  (out, _) <- simplified hw (moduleOf fg.fnId [] [] [fg])
-  let [result] = out.fns | _ => Left (Broken (fg.fnName ++ " lost function"))
+  done <- probeSimplify hw (moduleOf fg.fnId [] [] [fg])
+  let [result] = done.simplified.fns | _ => Left (Broken (fg.fnName ++ " lost function"))
   pure result
 
 export
