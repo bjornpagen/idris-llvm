@@ -321,3 +321,18 @@ exposeCarriers d with (unpack d) proof selected
   _ | Left err = Left err
   _ | Right Nothing = Right Nothing
   _ | Right (Just (sums, fs)) = Right (Just (Element (image (demandProgram d) sums fs) (Exposed {ss=sums} {fs} d selected)))
+
+export
+data PromotedCalls : (0 imports : RustRegistry) -> Type where
+  FromPromotion : (d : Demands) -> (0 ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
+export promotedCalls : (d : Demands) -> (0 ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
+promotedCalls = FromPromotion
+export originalCalls : PromotedCalls imports -> Demands; originalCalls (FromPromotion d _) = d
+export
+0 promotedCallsOk : (c : PromotedCalls imports) -> LinkedProof PhPostArrays imports (demandProgram (originalCalls c))
+promotedCallsOk (FromPromotion _ ok) = ok
+
+export
+0 promotedInput : (d : Demands) -> (0 ok : LinkedProof PhPostArrays imports (demandProgram d)) ->
+                  demandProgram (originalCalls (promotedCalls d ok)) = demandProgram d
+promotedInput _ _ = Refl

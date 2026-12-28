@@ -1583,7 +1583,7 @@ directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child h@(MkHeap nx obj
 -- Strict sole-observer, tail-transfer edge, and operational step evidence (HQ 17:00 UTC)
 
 public export
-0 nodeAllocatesSum : Nat -> Instruction -> Bool
+nodeAllocatesSum : Nat -> Instruction -> Bool
 nodeAllocatesSum _   (InstCon _ _ StaticCell) = False
 nodeAllocatesSum sid (InstCon s _ _)          = s == sid
 nodeAllocatesSum sid (InstReuse s _ _)        = s == sid

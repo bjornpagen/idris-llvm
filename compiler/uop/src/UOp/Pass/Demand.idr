@@ -34,19 +34,14 @@ export plannedDemands : DemandPlan imports -> Demands; plannedDemands (Measured 
 export 0 plannedGraph : (r : DemandPlan imports) -> demandProgram (plannedDemands r) = programModule (plannedProgram r)
 plannedGraph (Measured _ _ exact) = exact
 
-export
-data PromotedCalls : (0 imports : RustRegistry) -> Type where
-  FromPromotion : (d : Demands) -> (0 ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
-export afterPromotion : Promotion imports input -> PromotedCalls imports
-afterPromotion p = FromPromotion (observeCalls p.promoted)
-  (replace {p = \m => LinkedProof PhPostArrays imports m} (sym (callsGraph p.promoted)) (promotionOk p))
-export originalCalls : PromotedCalls imports -> Demands; originalCalls (FromPromotion d _) = d
-export 0 promotedGraph : (p : Promotion imports input) -> demandProgram (originalCalls (afterPromotion p)) = p.promoted
-promotedGraph p = callsGraph p.promoted
+0 afterPromotionOk : (p : Promotion imports input) -> LinkedProof PhPostArrays imports (demandProgram (observeCalls p.promoted))
+afterPromotionOk p = replace {p = \m => LinkedProof PhPostArrays imports m} (sym (callsGraph p.promoted)) (promotionOk p)
 
-export
-0 promotedCallsOk : (c : PromotedCalls imports) -> LinkedProof PhPostArrays imports (demandProgram (originalCalls c))
-promotedCallsOk (FromPromotion _ ok) = ok
+export afterPromotion : Promotion imports input -> PromotedCalls imports
+afterPromotion p = promotedCalls (observeCalls p.promoted) (afterPromotionOk p)
+
+export 0 promotedGraph : (p : Promotion imports input) -> demandProgram (originalCalls (afterPromotion p)) = p.promoted
+promotedGraph p = trans (promotedInput (observeCalls p.promoted) (afterPromotionOk p)) (callsGraph p.promoted)
 
 export
 discoverDemands : (0 src : SourceGraph hw registry) -> (imports : RustRegistry) ->

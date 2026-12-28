@@ -24,6 +24,7 @@ import UOp.Op
 import public UOp.Pass.Body
 import UOp.Pass.Carrier
 import UOp.Pass.Inline
+import public UOp.Pass.DirectResult
 import UOp.Pass.Tail
 import UOp.Pass.Counted
 import UOp.Pass.Perceus
@@ -2443,35 +2444,6 @@ export
 permElemRev p el = permElem (permSym p) el
 
 public export
-data DistinctFnIds : List FnGraph -> Type where
-  DFNil  : DistinctFnIds []
-  DFCons : {0 f : FnGraph} -> {0 fs : List FnGraph} ->
-           (0 fresh : All (\g => Not (g.fnId = f.fnId)) fs) ->
-           DistinctFnIds fs -> DistinctFnIds (f :: fs)
-
-0 eqIdSelf : (x : Id space) -> (x == x) = True
-eqIdSelf x = UOp.Arena.natEqSelf x.ordinal
-
-0 eqIdFalse : (x, y : Id space) -> Not (x = y) -> (x == y) = False
-eqIdFalse x y neq = UOp.Arena.natNeqBoolFalse x.ordinal y.ordinal (\h => neq (ordinalInjective h))
-
-export
-0 findUniqueFn : (fs : List FnGraph) -> DistinctFnIds fs -> (f : FnGraph) -> Elem f fs ->
-                 (rid : FnId) -> f.fnId = rid -> find (\g => g.fnId == rid) fs = Just f
-findUniqueFn [] _ _ el _ _ = absurd el
-findUniqueFn (x :: xs) (DFCons _ _) x Here rid eq with (x.fnId == rid) proof cmp
-  _ | True  = Refl
-  _ | False = absurd (trans (sym (rewrite eq in eqIdSelf rid)) cmp)
-findUniqueFn (x :: xs) (DFCons fresh rest) f (There el) rid eq =
-  let 0 neq : Not (f.fnId = x.fnId)
-      neq = allElemGet fresh el
-      0 xNeq : Not (x.fnId = rid)
-      xNeq = \h => neq (trans eq (sym h))
-      0 xFalse : (x.fnId == rid) = False
-      xFalse = eqIdFalse x.fnId rid xNeq
-  in rewrite xFalse in findUniqueFn xs rest f el rid eq
-
-public export
 record CoupledTransferEdit (0 imports : RustRegistry) (0 p, q : Phase) (0 plain : List Nat)
                            (0 plans : CalleePlans)
                            (0 before, after : UIRModule)
@@ -2806,6 +2778,9 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 exact : simplifyAfterArrays hw cfg m = Right done) ->
     (0 checked : LinkedProof PhPostArrays imports done.simplified) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m done.simplified
+  ReturnWorkers : {0 src : SourceGraph hw imports} -> {0 calls : PromotedCalls imports} -> {0 d : Demands} ->
+    (0 receipt : DirectReturns src calls d) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (demandProgram d)
   Allocated : {0 src : SourceGraph hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->
     {0 cfg : OptNotesConfig} -> {0 protect : FnId -> Bool} -> {0 fs : List FnGraph} ->
     {0 stats : MemoryStats} -> {0 notes : List OptNote} ->
@@ -2897,6 +2872,7 @@ revisionRoots (ClosedDelays _ _ _) = Refl
 revisionRoots (WriterWorkers {m} _ _) = writerRoots (lowerStringWriters m)
 revisionRoots (InlineImage {p} {done} _ _) = trans (inlineRoots done) (sym (programRoots p))
 revisionRoots (Simplification {done} _ _ _) = simplifiedRoots done
+revisionRoots (ReturnWorkers receipt) = directRoots receipt
 revisionRoots (Allocated _ _ _ _ _) = Refl
 revisionRoots (LoopWorkers _ _ _ _ _) = Refl
 revisionRoots (Framed _ _ loans _ _) = frameRoots loans
@@ -2966,6 +2942,12 @@ export
     (0 checked : LinkedProof PhPostArrays imports done.simplified) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m done.simplified
 rewriteRevision = Simplification
+
+export
+0 returnRevision : {0 src : SourceGraph hw imports} -> {0 calls : PromotedCalls imports} -> {0 d : Demands} ->
+    (0 receipt : DirectReturns src calls d) ->
+    Revision src Nothing Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (demandProgram d)
+returnRevision = ReturnWorkers
 
 export
 0 allocationRevision : {0 src : SourceGraph hw imports} -> {0 d : Demands} -> {0 table : LayoutTable} ->
