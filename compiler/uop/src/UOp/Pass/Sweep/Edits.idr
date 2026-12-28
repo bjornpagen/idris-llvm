@@ -8,6 +8,7 @@ import Data.List.Quantifiers
 import Data.DPair
 import Data.Maybe
 import Data.Nat
+import Decidable.Decidable
 import Decidable.Equality
 import UOp.Arena
 import UOp.Op
@@ -45,7 +46,6 @@ import UOp.Pass.Inline.Util
 -- tracked non-lossily to endpoints.
 export
 data Group : (0 before, after : FnGraph) -> Type where
-  GId    : (0 same : before = after) -> Group before after
   GStep  : (0 sameId : after.fnId = before.fnId) ->
            (0 sameName : after.fnName = before.fnName) ->
            (0 fate : (u : UOpId) -> DefIn before u -> FateOut after) ->
@@ -63,7 +63,6 @@ composeGroup = GChain
 mutual
   public export
   0 resolveFate : Group before after -> (u : UOpId) -> DefIn before u -> FateOut after
-  resolveFate (GId Refl) u el = singleton (Survives (MkDefSite u el))
   resolveFate (GStep _ _ fate _) u el = fate u el
   resolveFate (GChain g1 g2) u el = stepFate g2 (resolveFate g1 u el)
 
@@ -78,7 +77,6 @@ mutual
 
 public export
 0 resolveIntros : Group before after -> List (FateOut after, IntroReason)
-resolveIntros (GId _) = []
 resolveIntros (GStep _ _ _ is) = map (\(s, why) => (singleton (Survives s), why)) is
 resolveIntros (GChain g1 g2) = map (mapFst (stepFate g2)) (resolveIntros g1) ++ resolveIntros g2
 
@@ -102,71 +100,34 @@ resolveIntroEndpoints g = map (mapFst (map siteEndpoint)) (resolveIntros g)
     singleton (siteEndpoint (Survives (MkDefSite u11 e11)))
 chainNoDangling _ _ _ _ _ _ _ = Refl
 
-remapSrcPure : PullEditTable -> (xs : List UOpId) -> Remap xs
-remapSrcPure _   []        = sameSrc []
-remapSrcPure tbl (x :: xs) =
-  let Remapped rxs same = remapSrcPure tbl xs
-  in Remapped (pullResolve tbl x :: rxs) (cong S same)
-
 pullRemapNode : PullEditTable -> UOpNode -> UOpNode
-pullRemapNode tbl nd = relabelNode nd.nodeId (pullMove tbl nd.home) nd (remapSrcPure tbl nd.src)
+pullRemapNode tbl nd = relabelNode nd.nodeId (pullMove tbl nd.home) nd (remapSrc (pullResolve tbl) nd.src)
 
 pullRemapRegion : PullEditTable -> RegionNode -> RegionNode
 pullRemapRegion tbl rn =
   let stmts' = filter (\u => not (isRemNode tbl u)) rn.stmts
   in MkRegionNode rn.rgnId rn.parent rn.kind rn.args (retainBindings rn stmts').decls stmts' rn.term
 
-pullFilterMapNodes : PullEditTable -> List UOpNode -> List UOpNode
-pullFilterMapNodes _   []          = []
-pullFilterMapNodes tbl (nd :: rest) =
-  if isRemNode tbl nd.nodeId
-    then pullFilterMapNodes tbl rest
-    else pullRemapNode tbl nd :: pullFilterMapNodes tbl rest
+survivors : (a -> Bool) -> (a -> a) -> List a -> List a
+survivors _ _ [] = []
+survivors removed move (x :: xs) =
+  if removed x then survivors removed move xs else move x :: survivors removed move xs
 
-pullFilterMapRgns : PullEditTable -> List RegionNode -> List RegionNode
-pullFilterMapRgns _   []          = []
-pullFilterMapRgns tbl (rn :: rest) =
-  if isRemRgn tbl rn.rgnId
-    then pullFilterMapRgns tbl rest
-    else pullRemapRegion tbl rn :: pullFilterMapRgns tbl rest
+0 surviving : (removed : a -> Bool) -> (move : a -> a) -> {0 x : a} -> {0 xs : List a} ->
+              Elem x xs -> removed x = False -> Elem (move x) (survivors removed move xs)
+surviving removed move {x} Here keep with (removed x)
+  _ | False = Here
+  _ | True = absurd keep
+surviving removed move {xs = y :: ys} (There el) keep with (removed y)
+  _ | False = There (surviving removed move el keep)
+  _ | True = surviving removed move el keep
 
 pullApplyGraph : PullEditTable -> FnGraph -> FnGraph
-pullApplyGraph tbl (MkFnGraph fid fnm frt froot ns rs) =
-  MkFnGraph fid fnm frt froot (pullFilterMapNodes tbl ns) (pullFilterMapRgns tbl rs)
+pullApplyGraph tbl fg =
+  MkFnGraph fg.fnId fg.fnName fg.retTy fg.root
+    (survivors (isRemNode tbl . (.nodeId)) (pullRemapNode tbl) fg.nodes)
+    (survivors (isRemRgn tbl . (.rgnId)) (pullRemapRegion tbl) fg.regions)
 
-0 pullApplySameName : (tbl : PullEditTable) -> (fg : FnGraph) ->
-                      (pullApplyGraph tbl fg).fnName = fg.fnName
-pullApplySameName _ (MkFnGraph _ _ _ _ _ _) = Refl
-
-0 elemFilterMapNode : (tbl : PullEditTable) -> (nd : UOpNode) -> (ns : List UOpNode) ->
-                      Elem nd ns -> isRemNode tbl nd.nodeId = False ->
-                      Elem (pullRemapNode tbl nd) (pullFilterMapNodes tbl ns)
-elemFilterMapNode tbl nd (nd :: ns) Here keep with (isRemNode tbl nd.nodeId)
-  _ | False = Here
-  _ | True  = absurd keep
-elemFilterMapNode tbl nd (n :: ns) (There el) keep with (isRemNode tbl n.nodeId)
-  _ | False = There (elemFilterMapNode tbl nd ns el keep)
-  _ | True  = elemFilterMapNode tbl nd ns el keep
-
-0 elemFilterMapRgn : (tbl : PullEditTable) -> (rn : RegionNode) -> (rs : List RegionNode) ->
-                     Elem rn rs -> isRemRgn tbl rn.rgnId = False ->
-                     Elem (pullRemapRegion tbl rn) (pullFilterMapRgns tbl rs)
-elemFilterMapRgn tbl rn (rn :: rs) Here keep with (isRemRgn tbl rn.rgnId)
-  _ | False = Here
-  _ | True  = absurd keep
-elemFilterMapRgn tbl rn (r :: rs) (There el) keep with (isRemRgn tbl r.rgnId)
-  _ | False = There (elemFilterMapRgn tbl rn rs el keep)
-  _ | True  = elemFilterMapRgn tbl rn rs el keep
-
-0 remapNodeKeepsId : (tbl : PullEditTable) -> (nd : UOpNode) -> (pullRemapNode tbl nd).nodeId = nd.nodeId
-remapNodeKeepsId tbl nd with (remapSrcPure tbl nd.src)
-  _ | Remapped _ _ = Refl
-
-0 substTargetDef : {0 before : FnGraph} -> (0 tbl : PullEditTable) ->
-                   (0 substOk : All (\kv => DefIn (pullApplyGraph tbl before) (Builtin.snd kv)) (nmToList tbl.substMap)) ->
-                   (0 u, target : UOpId) -> (0 eq : nmLookup u.ordinal tbl.substMap = Just target) ->
-                   DefIn (pullApplyGraph tbl before) target
-substTargetDef tbl substOk u target eq = indexAll (nmLookupInToList u.ordinal target tbl.substMap eq) substOk
 0 resolvedTargetFate : {0 before : FnGraph} -> (0 tbl : PullEditTable) ->
                       (0 substOk : All (\kv => DefIn (pullApplyGraph tbl before) (Builtin.snd kv)) (nmToList tbl.substMap)) ->
                       (0 u, target : UOpId) -> (0 eq : nmLookup u.ordinal tbl.substMap = Just target) ->
@@ -174,57 +135,43 @@ substTargetDef tbl substOk u target eq = indexAll (nmLookupInToList u.ordinal ta
 resolvedTargetFate {before} tbl substOk u target eq =
   case findDefIn (pullApplyGraph tbl before) target of
     Just d  => singleton (Survives (MkDefSite target d))
-    Nothing => singleton (Survives (MkDefSite target (substTargetDef tbl substOk u target eq)))
+    Nothing => singleton (Survives (MkDefSite target (indexAll (nmLookupInToList u.ordinal target tbl.substMap eq) substOk)))
 
 export
 0 pullExactFate : (0 before : FnGraph) -> {0 cands : List PullCandidate} -> (0 tbl : PullEditTable) ->
                   (0 valid : ValidPullTable before (pullApplyGraph tbl before) cands tbl) ->
                   (u : UOpId) -> DefIn before u -> FateOut (pullApplyGraph tbl before)
-pullExactFate (MkFnGraph fid fnm frt froot ns rs) tbl valid u (InNode nd nIn eq) with (isRemNode tbl nd.nodeId) proof rem
+pullExactFate fg tbl valid u (InNode nd nIn eq) with (isRemNode tbl nd.nodeId) proof rem
   _ | False =
-        let 0 el' = elemFilterMapNode tbl nd ns nIn rem
-            0 idEq = trans (remapNodeKeepsId tbl nd) eq
-        in singleton (Survives (MkDefSite u (InNode (pullRemapNode tbl nd) el' idEq)))
+        let 0 el' = surviving (isRemNode tbl . (.nodeId)) (pullRemapNode tbl) nIn rem
+        in singleton (Survives (MkDefSite u (InNode (pullRemapNode tbl nd) el' eq)))
   _ | True with (nmLookup u.ordinal tbl.substMap) proof sEq
     _ | Nothing = singleton (Erased EraseLoweredOp)
-    _ | Just target = resolvedTargetFate {before = MkFnGraph fid fnm frt froot ns rs} tbl valid.substTargetsDef u target sEq
-pullExactFate (MkFnGraph fid fnm frt froot ns rs) tbl valid u (InFormal r rIn a aIn eq) with (isRemRgn tbl r.rgnId) proof rem
+    _ | Just target = resolvedTargetFate {before = fg} tbl valid.substTargetsDef u target sEq
+pullExactFate fg tbl valid u (InFormal r rIn a aIn eq) with (isRemRgn tbl r.rgnId) proof rem
   _ | False =
-        let 0 rEl' = elemFilterMapRgn tbl r rs rIn rem
+        let 0 rEl' = surviving (isRemRgn tbl . (.rgnId)) (pullRemapRegion tbl) rIn rem
         in singleton (Survives (MkDefSite u (InFormal (pullRemapRegion tbl r) rEl' a aIn eq)))
   _ | True with (nmLookup u.ordinal tbl.substMap) proof sEq
     _ | Nothing = singleton (Erased EraseDroppedFormal)
-    _ | Just target = resolvedTargetFate {before = MkFnGraph fid fnm frt froot ns rs} tbl valid.substTargetsDef u target sEq
+    _ | Just target = resolvedTargetFate {before = fg} tbl valid.substTargetsDef u target sEq
 
-public export
+-- All three wires come from one scan of the definition supply.
+cafIds : FnGraph -> (UOpId, UOpId, UOpId)
+cafIds fg =
+  let (m, next) = allot (definitionCapacity fg)
+      (f, last) = allot next
+  in (m, f, fst (allot last))
+
+cafNodes : FnGraph -> RegionId -> UOpId -> UOpId -> UOpId -> List UOpNode
+cafNodes fg root m f r =
+  [ (mkStmtNode m (TMemo fg.retTy) root [] (InstMemoDelay True fg.root)).node
+  , (mkStmtNode f fg.retTy root [m] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+  , (mkTermNode r root [f] InstReturn).node ]
+
 cafWrapNewRoot : FnGraph -> RegionId
 cafWrapNewRoot fg = fst (allot (regionCapacity fg))
 
-public export
-cafWrapMId : FnGraph -> UOpId
-cafWrapMId fg = fst (allot (definitionCapacity fg))
-
-public export
-cafWrapFId : FnGraph -> UOpId
-cafWrapFId fg = fst (allot (snd (allot (definitionCapacity fg))))
-
-public export
-cafWrapRId : FnGraph -> UOpId
-cafWrapRId fg = fst (allot (snd (allot (snd (allot (definitionCapacity fg))))))
-
-public export
-cafWrapMNd : FnGraph -> UOpNode
-cafWrapMNd fg = (mkStmtNode (cafWrapMId fg) (TMemo fg.retTy) (cafWrapNewRoot fg) [] (InstMemoDelay True fg.root)).node
-
-public export
-cafWrapFNd : FnGraph -> UOpNode
-cafWrapFNd fg = (mkStmtNode (cafWrapFId fg) fg.retTy (cafWrapNewRoot fg) [cafWrapMId fg] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
-
-public export
-cafWrapRNd : FnGraph -> UOpNode
-cafWrapRNd fg = (mkTermNode (cafWrapRId fg) (cafWrapNewRoot fg) [cafWrapFId fg] InstReturn).node
-
-public export
 cafWrapRgn : RegionId -> RegionId -> RegionNode -> RegionNode
 cafWrapRgn oldRoot newRoot rn =
   if rn.rgnId == oldRoot then { parent := Just newRoot, kind := RgnMemo } rn else rn
@@ -238,15 +185,10 @@ cafWrapRgnArgs oldRoot newRoot (MkRegionNode rid par knd args ds ss trm) with (r
 cafWrapGraph : FnGraph -> FnGraph
 cafWrapGraph fg =
   let newRoot = cafWrapNewRoot fg
-      mId = cafWrapMId fg
-      fId = cafWrapFId fg
-      rId = cafWrapRId fg
+      (mId, fId, rId) = cafIds fg
       rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
       rgs' = map (cafWrapRgn fg.root newRoot) fg.regions ++ [rootRgn]
-  in MkFnGraph fg.fnId fg.fnName fg.retTy newRoot (fg.nodes ++ [cafWrapMNd fg, cafWrapFNd fg, cafWrapRNd fg]) rgs'
-
-0 cafWrapSameName : (fg : FnGraph) -> (cafWrapGraph fg).fnName = fg.fnName
-cafWrapSameName _ = Refl
+  in MkFnGraph fg.fnId fg.fnName fg.retTy newRoot (fg.nodes ++ cafNodes fg newRoot mId fId rId) rgs'
 
 0 cafWrapFate : (0 fg : FnGraph) -> (u : UOpId) -> DefIn fg u -> FateOut (cafWrapGraph fg)
 cafWrapFate fg u (InNode nd nIn eq) =
@@ -256,11 +198,17 @@ cafWrapFate fg u (InFormal r rIn a aIn eq) =
       0 aIn' = replace {p = Elem a} (sym (cafWrapRgnArgs fg.root (cafWrapNewRoot fg) r)) aIn
   in singleton (Survives (MkDefSite u (InFormal (cafWrapRgn fg.root (cafWrapNewRoot fg) r) rIn' a aIn' eq)))
 
+0 introduced : {0 fg : FnGraph} -> (0 ns : List UOpNode) ->
+               (0 lift : {0 n : UOpNode} -> Elem n ns -> Elem n fg.nodes) ->
+               List (DefSite fg, IntroReason)
+introduced [] _ = []
+introduced (n :: ns) lift =
+  (MkDefSite n.nodeId (InNode n (lift Here) Refl), IntroRewrite) :: introduced ns (\el => lift (There el))
+
 0 cafWrapIntros : (0 fg : FnGraph) -> List (DefSite (cafWrapGraph fg), IntroReason)
 cafWrapIntros fg =
-  [ (MkDefSite (cafWrapMId fg) (InNode (cafWrapMNd fg) (elemAppendRight fg.nodes Here) Refl), IntroRewrite)
-  , (MkDefSite (cafWrapFId fg) (InNode (cafWrapFNd fg) (elemAppendRight fg.nodes (There Here)) Refl), IntroRewrite)
-  , (MkDefSite (cafWrapRId fg) (InNode (cafWrapRNd fg) (elemAppendRight fg.nodes (There (There Here))) Refl), IntroRewrite) ]
+  introduced (let (m, f, r) = cafIds fg in cafNodes fg (cafWrapNewRoot fg) m f r)
+             (\el => elemAppendRight fg.nodes el)
 
 public export
 record TailCallEdit where
@@ -271,19 +219,17 @@ record TailCallEdit where
   callId : UOpId
   args   : List UOpId
 
-public export
-tailToCallNode : Ty -> NatMap TailCallEdit -> UOpNode -> UOpNode
-tailToCallNode retTy byTerm nd = case nmLookup nd.nodeId.ordinal byTerm of
+tailToCallNode : NatMap TailCallEdit -> UOpNode -> UOpNode
+tailToCallNode byTerm nd = case nmLookup nd.nodeId.ordinal byTerm of
   Just e  => (mkTermNode nd.nodeId e.rgnId [e.callId] InstReturn).node
   Nothing => nd
 
-0 tailToCallNodeId : (retTy : Ty) -> (byTerm : NatMap TailCallEdit) -> (nd : UOpNode) ->
-                     (tailToCallNode retTy byTerm nd).nodeId = nd.nodeId
-tailToCallNodeId _ byTerm nd with (nmLookup nd.nodeId.ordinal byTerm)
+0 tailToCallNodeId : (byTerm : NatMap TailCallEdit) -> (nd : UOpNode) ->
+                     (tailToCallNode byTerm nd).nodeId = nd.nodeId
+tailToCallNodeId byTerm nd with (nmLookup nd.nodeId.ordinal byTerm)
   _ | Just _  = Refl
   _ | Nothing = Refl
 
-public export
 tailToCallRgn : NatMap TailCallEdit -> RegionNode -> RegionNode
 tailToCallRgn byRgn rn = case nmLookup rn.rgnId.ordinal byRgn of
   Just e  => { stmts := rn.stmts ++ [e.callId] } rn
@@ -295,51 +241,31 @@ tailToCallRgnArgs byRgn (MkRegionNode rid par knd args ds ss trm) with (nmLookup
   _ | Just _  = Refl
   _ | Nothing = Refl
 
-public export
 tailToCallAddedNode : Ty -> TailCallEdit -> UOpNode
 tailToCallAddedNode retTy e = (mkStmtNode e.callId retTy e.rgnId e.args (InstCall e.callee) {result = Refl}).node
-
-public export
-tailToCallAdded : Ty -> List TailCallEdit -> List UOpNode
-tailToCallAdded retTy = map (tailToCallAddedNode retTy)
 
 tailToCallGraph : NatMap TailCallEdit -> NatMap TailCallEdit -> List TailCallEdit -> FnGraph -> FnGraph
 tailToCallGraph byTerm byRgn edits fg =
   MkFnGraph fg.fnId fg.fnName fg.retTy fg.root
-    (map (tailToCallNode fg.retTy byTerm) fg.nodes ++ tailToCallAdded fg.retTy edits)
+    (map (tailToCallNode byTerm) fg.nodes ++ map (tailToCallAddedNode fg.retTy) edits)
     (map (tailToCallRgn byRgn) fg.regions)
-
-0 tailToCallSameName : (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) -> (fg : FnGraph) ->
-                       (tailToCallGraph byTerm byRgn edits fg).fnName = fg.fnName
-tailToCallSameName _ _ _ _ = Refl
 
 0 tailToCallFate : (0 byTerm, byRgn : NatMap TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
                    (u : UOpId) -> DefIn fg u -> FateOut (tailToCallGraph byTerm byRgn edits fg)
 tailToCallFate byTerm byRgn edits fg u (InNode nd nIn eq) =
-  let 0 el' = elemAppendLeft (elemMap (tailToCallNode fg.retTy byTerm) nIn)
-      0 idEq = trans (tailToCallNodeId fg.retTy byTerm nd) eq
-  in singleton (Survives (MkDefSite u (InNode (tailToCallNode fg.retTy byTerm nd) el' idEq)))
+  let 0 el' = elemAppendLeft (elemMap (tailToCallNode byTerm) nIn)
+      0 idEq = trans (tailToCallNodeId byTerm nd) eq
+  in singleton (Survives (MkDefSite u (InNode (tailToCallNode byTerm nd) el' idEq)))
 tailToCallFate byTerm byRgn edits fg u (InFormal r rIn a aIn eq) =
   let 0 rIn' = elemMap (tailToCallRgn byRgn) rIn
       0 aIn' = replace {p = Elem a} (sym (tailToCallRgnArgs byRgn r)) aIn
   in singleton (Survives (MkDefSite u (InFormal (tailToCallRgn byRgn r) rIn' a aIn' eq)))
 
-0 tailToCallIntrosGo : (0 retTy : Ty) -> (0 base : List UOpNode) -> (0 es : List TailCallEdit) ->
-                       (0 full : List UOpNode) ->
-                       (0 sub : (nd : UOpNode) -> Elem nd (map (tailToCallAddedNode retTy) es) -> Elem nd full) ->
-                       (0 fg : FnGraph) -> (0 eqN : fg.nodes = base ++ full) ->
-                       List (DefSite fg, IntroReason)
-tailToCallIntrosGo _ _ [] _ _ _ _ = []
-tailToCallIntrosGo retTy base (e :: es) full sub fg eqN =
-  let 0 el = replace {p = Elem (tailToCallAddedNode retTy e)} (sym eqN) (elemAppendRight base (sub (tailToCallAddedNode retTy e) Here))
-  in (MkDefSite e.callId (InNode (tailToCallAddedNode retTy e) el Refl), IntroRewrite)
-     :: tailToCallIntrosGo retTy base es full (\m, p => sub m (There p)) fg eqN
-
 0 tailToCallIntros : (0 byTerm, byRgn : NatMap TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
                      List (DefSite (tailToCallGraph byTerm byRgn edits fg), IntroReason)
 tailToCallIntros byTerm byRgn edits fg =
-  tailToCallIntrosGo fg.retTy (map (tailToCallNode fg.retTy byTerm) fg.nodes) edits
-    (tailToCallAdded fg.retTy edits) (\_, p => p) (tailToCallGraph byTerm byRgn edits fg) Refl
+  introduced (map (tailToCallAddedNode fg.retTy) edits)
+             (\el => elemAppendRight (map (tailToCallNode byTerm) fg.nodes) el)
 
 public export
 0 TailOrigin : FnGraph -> TailCallEdit -> Type
@@ -406,21 +332,21 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
               (GStep Refl Refl Definitions.headFate [])
   PullStep : {0 ps : List PullCandidate} -> {0 tbl : PullEditTable} ->
              (0 sig : graphSignature (pullApplyGraph tbl before) = graphSignature before) ->
-             (0 cands : All (\c => (Elem c.producer before.nodes, classifyPull before c.producer = CanFusePull c Refl)) ps) ->
+             (0 cands : All (VerifiedPull before (buildPullIndex before)) ps) ->
              (0 nonEmpty : NonEmpty ps) ->
              (0 valid : ValidPullTable before (pullApplyGraph tbl before) ps tbl) ->
              (0 laws : All PullCandidateLaw ps) ->
              (0 shrinks : LT (countBuilds (pullApplyGraph tbl before)) (countBuilds before)) ->
              Rule Nothing PhPostDefunc plain before (pullApplyGraph tbl before)
-               (GStep (cong (.fnId) sig) (pullApplySameName tbl before) (pullExactFate before tbl valid) [])
+               (GStep (cong (.fnId) sig) Refl (pullExactFate before tbl valid) [])
   CafWrapStep : {0 before : FnGraph} ->
                 (0 sig : graphSignature (cafWrapGraph before) = graphSignature before) ->
                 (0 nullary : before.rootArgs = Just []) ->
                 (0 noTails : anyList ((== OpTailCall) . (.op)) before.nodes = False) ->
-                (0 law : CafWrapSteps before.retTy before.root (cafWrapNewRoot before)
-                                      (cafWrapMId before) (cafWrapFId before) (cafWrapRId before)) ->
+                (0 law : let (m, f, r) = cafIds before in
+                         CafWrapSteps before.retTy before.root (cafWrapNewRoot before) m f r) ->
                 Rule Nothing PhPostArrays plain before (cafWrapGraph before)
-                  (GStep (cong (.fnId) sig) (cafWrapSameName before) (cafWrapFate before) (cafWrapIntros before))
+                  (GStep (cong (.fnId) sig) Refl (cafWrapFate before) (cafWrapIntros before))
   TailToCallStep : {0 before : FnGraph} -> {0 byTerm, byRgn : NatMap TailCallEdit} ->
                    {0 edits : List TailCallEdit} ->
                    (0 sig : graphSignature (tailToCallGraph byTerm byRgn edits before) = graphSignature before) ->
@@ -428,7 +354,7 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
                    (0 valid : ValidTailCallEdits byTerm byRgn edits before) ->
                    (0 laws : All (\e => TailToCallSteps before.retTy e.rgnId e.termId e.callId e.callee e.args) edits) ->
                    Rule Nothing PhPostArrays plain before (tailToCallGraph byTerm byRgn edits before)
-                     (GStep (cong (.fnId) sig) (tailToCallSameName byTerm byRgn edits before)
+                     (GStep (cong (.fnId) sig) Refl
                             (tailToCallFate byTerm byRgn edits before) (tailToCallIntros byTerm byRgn edits before))
   RSemStep : (0 pre : LocalPre place) ->
              (0 sig : graphSignature after = graphSignature before) ->
@@ -551,11 +477,12 @@ data PullRoundResult : (0 plain : List Nat) -> (0 f : FnGraph) -> Type where
   FuseStepFailed   : (err : PullLookupError) -> PullRoundResult plain f
 
 finishPullRound : {0 plain : List Nat} -> (fg0 : FnGraph) ->
-                  (fusable : List (VerifiedPull fg0 (buildPullIndex fg0))) ->
+                  (fusable : List PullCandidate) ->
+                  (0 cands : All (VerifiedPull fg0 (buildPullIndex fg0)) fusable) ->
                   (0 ne : NonEmpty fusable) ->
                   (tbl : PullEditTable) ->
                   PullRoundResult plain fg0
-finishPullRound {plain} fg0 fusable ne tbl =
+finishPullRound {plain} fg0 fusable cands ne tbl =
   go (pullApplyGraph tbl fg0) Refl
   where
     mkRes : (after : FnGraph) -> {0 g : FnGraph} -> (0 eq : after = g) ->
@@ -568,7 +495,7 @@ finishPullRound {plain} fg0 fusable ne tbl =
 
     go : (after : FnGraph) -> (0 eqAfter : after = pullApplyGraph tbl fg0) -> PullRoundResult plain fg0
     go after eqAfter =
-      case checkValidPullTableAt fg0 (map (.cand) fusable) tbl after of
+      case checkValidPullTableAt fg0 fusable tbl after of
            Left err => FuseStepFailed err
            Right (Element () checked) => case sameSignatureDec after fg0 of
              No _ => FuseStepFailed (ErrPullSignatureChanged fg0.fnId)
@@ -576,11 +503,10 @@ finishPullRound {plain} fg0 fusable ne tbl =
                No _ => FuseStepFailed (ErrPullNoDecrease (countBuilds after) (countBuilds fg0))
                Yes ltProof =>
                  let fusedCnt = length fusable
-                     0 valid = replace {p = \g => ValidPullTable fg0 g (map (.cand) fusable) tbl} eqAfter checked
-                     0 cands = toCandAll {fg0} fusable
+                     0 valid = replace {p = \g => ValidPullTable fg0 g fusable tbl} eqAfter checked
                      0 sigP = replace {p = \g => graphSignature g = graphSignature fg0} eqAfter sigEq
                      0 ltP = replace {p = \g => LT (countBuilds g) (countBuilds fg0)} eqAfter ltProof
-                     0 rule = PullStep {plain} {before = fg0} {tbl} sigP cands (nonEmptyMap ne) valid (allPullLaws (map (.cand) fusable)) ltP
+                     0 rule = PullStep {plain} {before = fg0} {tbl} sigP cands ne valid (allPullLaws fusable) ltP
                  in mkRes after eqAfter rule fusedCnt ltP
 
 export
@@ -589,9 +515,9 @@ fusePullRoundST fg0 = do
   case scanNodes fg0 (buildPullIndex fg0) fg0.nodes (allElemSelf fg0.nodes) of
     ScanErr err => pure (FuseStepFailed err)
     ScanKeep muts kept mutOk => pure (NoPullCandidates muts (kept, mutOk))
-    ScanFuse fusable ne => do
-      Right tbl <- buildPullTable fg0 (map (.cand) fusable) | Left err => pure (FuseStepFailed err)
-      pure (finishPullRound fg0 fusable ne tbl)
+    ScanFuse fusable cands ne => do
+      Right tbl <- buildPullTable fg0 fusable | Left err => pure (FuseStepFailed err)
+      pure (finishPullRound fg0 fusable cands ne tbl)
 
 -- Keep these counterexamples inside the constructor boundary so the failure
 -- is an invalid use of a rule, not a missing constructor.
@@ -666,6 +592,12 @@ pull2x2DenseDistinguishes = (Refl, Refl)
   listGetAt (flatOffset [2, 2] [0, 1]) (buildRowMajor [2, 2] (\cs => the (Value (TSum 0)) (VPlain 0 (index 1 cs) []))) = Just (VPlain 0 0 []) -> Void
 transpose2x2Rejected eq = case eq of {}
 
+-- Refute membership in the retired set directly. Reconstructing a coverage
+-- tree for a contradiction in the whole graph expands the table at each arm.
+0 excluded : (d : Dec p) -> isNo d = True -> p -> Void
+excluded (No refute) _ x = refute x
+excluded (Yes _) contra _ = absurd contra
+
 0 droppedStrictUseRejected :
   {0 after : FnGraph} -> ValidPullTable Edits.pull2x2Before after [Edits.pull2x2Cand]
     (MkPullEditTable
@@ -673,10 +605,8 @@ transpose2x2Rejected eq = case eq of {}
       Edits.pull2x2Tbl.moveMap
       (nmInsert Edits.uS2.ordinal () Edits.pull2x2Tbl.remNodes)) -> Void
 droppedStrictUseRejected v =
-  let bad = v.noExtraNodeRem
-      elS = indexAll (There (There (There (There (There (There (There Here))))))) bad
-  in case elS Refl of
-       There (There (There p)) => case p of {}
+  excluded (isElem uS2 (candRetiredNodes [pull2x2Cand])) Refl
+           (indexAll (There (There (There (There (There (There (There Here))))))) v.noExtraNodeRem Refl)
 
 0 survivingFormalRetargetRejected :
   {0 after : FnGraph} -> ValidPullTable Edits.pull2x2Before after [Edits.pull2x2Cand]
@@ -695,8 +625,8 @@ survivingFormalRetargetRejected v =
       Edits.pull2x2Tbl.substMap
       (nmInsert Edits.rRoot2.ordinal Edits.rBody2 Edits.pull2x2Tbl.moveMap)
       Edits.pull2x2Tbl.remNodes) -> Void
-unrelatedRgnMoveRejected v = case indexAll Here v.noExtraRgnRem Refl of
-  There el => case el of {}
+unrelatedRgnMoveRejected v =
+  excluded (isElem rRoot2 (candRetiredRgns [pull2x2Cand])) Refl (indexAll Here v.noExtraRgnRem Refl)
 
 0 pull2x2Endpoints :
   (0 v : ValidPullTable Edits.pull2x2Before (pullApplyGraph Edits.pull2x2Tbl Edits.pull2x2Before) [Edits.pull2x2Cand] Edits.pull2x2Tbl) ->
@@ -710,11 +640,14 @@ unrelatedRgnMoveRejected v = case indexAll Here v.noExtraRgnRem Refl of
   , map Definitions.siteEndpoint (pullExactFate Edits.pull2x2Before Edits.pull2x2Tbl v Edits.uBT2 (InNode Edits.btNd2 (There (There (There (There (There Here))))) Refl)) = singleton (Lost EraseLoweredOp) )
 pull2x2Endpoints _ = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
+0 formalNotLost : Data.List1.singleton (KeptFormal r u) = Data.List1.singleton (Lost reason) -> Void
+formalNotLost Refl impossible
+
 0 lyingFormalErasedRejected :
   (0 v : ValidPullTable Edits.pull2x2Before (pullApplyGraph Edits.pull2x2Tbl Edits.pull2x2Before) [Edits.pull2x2Cand] Edits.pull2x2Tbl) ->
   map Definitions.siteEndpoint (pullExactFate Edits.pull2x2Before Edits.pull2x2Tbl v Edits.uX2 (InFormal Edits.rootR2 Here (MkBlockArg Edits.uX2 Edits.i64Ty2x2 Borrow) Here Refl)) =
     singleton (Lost EraseLoweredOp) -> Void
-lyingFormalErasedRejected _ eq = case eq of {}
+lyingFormalErasedRejected v eq = formalNotLost (trans (sym (Builtin.fst (pull2x2Endpoints v))) eq)
 
 failing "Mismatch between"
   swappedSameTypeResultRejected :
@@ -747,27 +680,17 @@ failing "Mismatch between"
   omittedStrictUseAfterRejected =
     PullStep Refl cands IsNonEmpty valid (allPullLaws [Edits.pull2x2Cand]) (LTESucc LTEZero)
 
-eqTailCallEdit : (a, b : TailCallEdit) -> Dec (a = b)
-eqTailCallEdit (MkTailCallEdit r1 t1 c1 k1 a1) (MkTailCallEdit r2 t2 c2 k2 a2) =
-  case decEq r1 r2 of
-    No bad => No (\case Refl => bad Refl)
-    Yes Refl => case decEq t1 t2 of
-      No bad => No (\case Refl => bad Refl)
-      Yes Refl => case decEq c1 c2 of
-        No bad => No (\case Refl => bad Refl)
-        Yes Refl => case decEq k1 k2 of
-          No bad => No (\case Refl => bad Refl)
-          Yes Refl => case decEq a1 a2 of
-            No bad => No (\case Refl => bad Refl)
-            Yes Refl => Yes Refl
-
 checkTailLookup : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
                   Maybe (Subset () (\_ => nmLookup k tbl = Just e))
-checkTailLookup tbl k e with (nmLookup k tbl)
+checkTailLookup tbl k (MkTailCallEdit r t c u xs) with (nmLookup k tbl)
   _ | Nothing = Nothing
-  _ | Just got = case eqTailCallEdit got e of
-    Yes Refl => Just (Element () Refl)
-    No _ => Nothing
+  _ | Just (MkTailCallEdit r' t' c' u' ys) = do
+    Yes Refl <- pure (decEq r r') | No _ => Nothing
+    Yes Refl <- pure (decEq t t') | No _ => Nothing
+    Yes Refl <- pure (decEq c c') | No _ => Nothing
+    Yes Refl <- pure (decEq u u') | No _ => Nothing
+    Yes Refl <- pure (decEq xs ys) | No _ => Nothing
+    pure (Element () Refl)
 
 -- The original node is already in hand when a tail is selected. Carry its
 -- exact occurrence through the edit instead of searching the body again.
@@ -794,15 +717,23 @@ checkValidTailEdits byTerm byRgn (e :: es) before (source :: rest) = do
   Element () valid <- checkValidTailEdits byTerm byRgn es before rest
   pure (Element () ((hT, hR, source) :: valid))
 
+-- Inspect one materialized graph and pass its exact identity to the rule.
+admitCaf : (fg, result : FnGraph) ->
+           ((out : FnGraph) -> (0 same : out = result) ->
+            (0 sig : graphSignature result = graphSignature fg) -> Edit Nothing PhPostArrays plain fg) ->
+           Edit Nothing PhPostArrays plain fg
+admitCaf fg result issue = case sameSignatureDec result fg of
+  No _ => keep
+  Yes sig => issue result Refl sig
+
 wrapNoTails : {0 plain : List Nat} -> (fg : FnGraph) ->
               (0 noTails : anyList ((== OpTailCall) . (.op)) fg.nodes = False) ->
               Edit Nothing PhPostArrays plain fg
 wrapNoTails fg noTails with (fg.rootArgs) proof rEq
-  _ | Just [] = case sameSignatureDec (cafWrapGraph fg) fg of
-    No _      => keep
-    Yes sigEq => Used (cafWrapGraph fg)
-                      (CafWrapStep sigEq rEq noTails
-                        (cafWrapSteps fg.retTy fg.root (cafWrapNewRoot fg) (cafWrapMId fg) (cafWrapFId fg) (cafWrapRId fg)))
+  _ | Just [] = admitCaf fg (cafWrapGraph fg) $ \wrapped, same, sig =>
+    let 0 law = cafWrapSteps fg.retTy fg.root (cafWrapNewRoot fg)
+                  (fst (cafIds fg)) (fst (snd (cafIds fg))) (snd (snd (cafIds fg)))
+    in chainEdit wrapped {eqG = same} (CafWrapStep {before = fg} sig rEq noTails law) keep
   _ | _ = keep
 
 wrapTailResult : {0 plain : List Nat} -> (fg : FnGraph) ->
@@ -812,14 +743,14 @@ wrapTailResult : {0 plain : List Nat} -> (fg : FnGraph) ->
 wrapTailResult fg byTerm byRgn edits ne sources =
   case checkValidTailEdits byTerm byRgn edits fg sources of
     Nothing => keep
-    Just (Element () valid) => case sameSignatureDec (tailToCallGraph byTerm byRgn edits fg) fg of
-      No _ => keep
-      Yes sig1 => case decideBool (anyList ((== OpTailCall) . (.op)) (tailToCallGraph byTerm byRgn edits fg).nodes) of
+    Just (Element () valid) => admitCaf fg (tailToCallGraph byTerm byRgn edits fg) $ \out, same, sig =>
+      case decideBool (anyList ((== OpTailCall) . (.op)) out.nodes) of
         IsTrue _ => keep
         IsFalse noTails1 =>
           let 0 r1 = TailToCallStep {plain} {before = fg} {byTerm} {byRgn} {edits}
-                       sig1 ne valid (allTailLaws fg.retTy edits)
-          in chainEdit (tailToCallGraph byTerm byRgn edits fg) {eqG = Refl} r1 (wrapNoTails (tailToCallGraph byTerm byRgn edits fg) noTails1)
+                       sig ne valid (allTailLaws fg.retTy edits)
+          in chainEdit out {eqG = same} r1
+               (replace {p = \g => Edit Nothing PhPostArrays plain g} same (wrapNoTails out noTails1))
 
 export
 wrapPureCaf : {0 plain : List Nat} -> (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
@@ -861,12 +792,13 @@ cafDemoBefore =
     [MkRegionNode (Builtin.fst (Builtin.snd cafDemoIds)) Nothing RgnFnBody [] [] [] (Builtin.snd (Builtin.snd cafDemoIds))]
 
 0 cafDemoEndpoints :
+  let (m, f, r) = cafIds Edits.cafDemoBefore in
   ( map Definitions.siteEndpoint (cafWrapFate Edits.cafDemoBefore (Builtin.snd (Builtin.snd Edits.cafDemoIds)) (InNode Edits.cafDemoNd Here Refl)) =
       Data.List1.singleton (KeptNode (Builtin.snd (Builtin.snd Edits.cafDemoIds)))
   , map (mapFst (map Definitions.siteEndpoint . Data.List1.singleton . Survives)) (cafWrapIntros Edits.cafDemoBefore) =
-      [ (Data.List1.singleton (KeptNode (cafWrapMId Edits.cafDemoBefore)), IntroRewrite)
-      , (Data.List1.singleton (KeptNode (cafWrapFId Edits.cafDemoBefore)), IntroRewrite)
-      , (Data.List1.singleton (KeptNode (cafWrapRId Edits.cafDemoBefore)), IntroRewrite) ] )
+      [ (Data.List1.singleton (KeptNode m), IntroRewrite)
+      , (Data.List1.singleton (KeptNode f), IntroRewrite)
+      , (Data.List1.singleton (KeptNode r), IntroRewrite) ] )
 cafDemoEndpoints = (Refl, Refl)
 
 failing "Mismatch between"
@@ -874,11 +806,9 @@ failing "Mismatch between"
     {0 plain : List Nat} ->
     (0 sig : graphSignature Edits.cafDemoBefore = graphSignature Edits.cafDemoBefore) ->
     Rule Nothing PhPostArrays plain Edits.cafDemoBefore Edits.cafDemoBefore
-      (GStep (cong (.fnId) sig) (cafWrapSameName Edits.cafDemoBefore) (cafWrapFate Edits.cafDemoBefore) (cafWrapIntros Edits.cafDemoBefore))
+      (GStep (cong (.fnId) sig) Refl (cafWrapFate Edits.cafDemoBefore) (cafWrapIntros Edits.cafDemoBefore))
   forgedCafWrongGraphRejected sig =
-    CafWrapStep sig Refl Refl
-      (cafWrapSteps Edits.cafDemoBefore.retTy Edits.cafDemoBefore.root (cafWrapNewRoot Edits.cafDemoBefore)
-                    (cafWrapMId Edits.cafDemoBefore) (cafWrapFId Edits.cafDemoBefore) (cafWrapRId Edits.cafDemoBefore))
+    CafWrapStep {before = Edits.cafDemoBefore} sig Refl Refl (cafWrapSteps _ _ _ _ _ _)
 
 failing "Mismatch between"
   forgedCafNonNullaryRejected :
@@ -889,7 +819,7 @@ failing "Mismatch between"
                        [MkRegionNode (Builtin.fst (Builtin.snd Edits.cafDemoIds)) Nothing RgnFnBody [MkBlockArg argId TBool Borrow] [] [] (Builtin.snd (Builtin.snd Edits.cafDemoIds))]
     in (0 sig : graphSignature (cafWrapGraph nonNullary) = graphSignature nonNullary) ->
        Rule Nothing PhPostArrays plain nonNullary (cafWrapGraph nonNullary)
-         (GStep (cong (.fnId) sig) (cafWrapSameName nonNullary) (cafWrapFate nonNullary) (cafWrapIntros nonNullary))
+         (GStep (cong (.fnId) sig) Refl (cafWrapFate nonNullary) (cafWrapIntros nonNullary))
   forgedCafNonNullaryRejected sig =
     CafWrapStep sig Refl Refl
       (cafWrapSteps _ _ _ _ _ _)
@@ -903,7 +833,7 @@ failing "Mismatch between"
                      [MkRegionNode (Builtin.fst (Builtin.snd Edits.cafDemoIds)) Nothing RgnFnBody [] [] [] (Builtin.snd (Builtin.snd Edits.cafDemoIds))]
     in (0 sig : graphSignature (cafWrapGraph withTail) = graphSignature withTail) ->
        Rule Nothing PhPostArrays plain withTail (cafWrapGraph withTail)
-         (GStep (cong (.fnId) sig) (cafWrapSameName withTail) (cafWrapFate withTail) (cafWrapIntros withTail))
+         (GStep (cong (.fnId) sig) Refl (cafWrapFate withTail) (cafWrapIntros withTail))
   forgedCafWithTailCallRejected sig =
     CafWrapStep sig Refl Refl
       (cafWrapSteps _ _ _ _ _ _)

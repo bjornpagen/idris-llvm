@@ -44,10 +44,6 @@ isArrayMutation : UOpNode -> Bool
 isArrayMutation nd = nd.op == OpExchange || nd.op == OpArrayUpdate
 
 public export
-0 notBuildOp : {0 o : Op} -> (o == OpArrayBuild) = False -> o = OpArrayBuild -> Void
-notBuildOp eq Refl = absurd eq
-
-public export
 data PullLookupError
   = ErrMissingBuildBody UOpId RegionId
   | ErrMissingBuildTerm UOpId RegionId UOpId
@@ -432,12 +428,12 @@ checkValidPullTableAt before cands tbl after = do
                 Yes uEq => Just (Element () (replace {p = \w => DefIn after w} uEq d))) (nmToList tbl.substMap)
   Right (Element () (MkValidPullTable nRem rRem keepN keepF cEx sDef))
 
+-- Keep evidence alongside the list so the selector, table builder and
+-- signature check all consume the very same candidates.
 public export
-record VerifiedPull (0 fg : FnGraph) (0 idx : PurePullIndex) where
-  constructor MkVerifiedPull
-  cand      : PullCandidate
-  0 member  : Elem cand.producer fg.nodes
-  0 decided : classifyPullFrom idx cand.producer = CanFusePull cand Refl
+0 VerifiedPull : FnGraph -> PurePullIndex -> PullCandidate -> Type
+VerifiedPull fg idx c =
+  (Elem c.producer fg.nodes, classifyPullFrom idx c.producer = CanFusePull c Refl)
 
 public export
 data ScanOut : (0 fg : FnGraph) -> (0 idx : PurePullIndex) -> (0 xs : List UOpNode) -> Type where
@@ -446,38 +442,39 @@ data ScanOut : (0 fg : FnGraph) -> (0 idx : PurePullIndex) -> (0 xs : List UOpNo
              (0 kept : All (\nd => nd.op = OpArrayBuild -> (why : ArrayResidualReason ** classifyPullFrom idx nd = MustKeepPull why)) xs) ->
              (0 mutOk : All (\nd => isArrayMutation nd = True -> Elem nd.nodeId muts) xs) ->
              ScanOut fg idx xs
-  ScanFuse : (cands : List (VerifiedPull fg idx)) ->
+  ScanFuse : (cands : List PullCandidate) ->
+             (0 verified : All (VerifiedPull fg idx) cands) ->
              (0 nonEmpty : NonEmpty cands) ->
              ScanOut fg idx xs
 
+export
 0 liftMutAll : {0 extra : UOpId} -> {0 ms : List UOpId} ->
                All (\x => isArrayMutation x = True -> Elem x.nodeId ms) zs ->
                All (\x => isArrayMutation x = True -> Elem x.nodeId (extra :: ms)) zs
-liftMutAll [] = []
-liftMutAll (p :: ps) = (\eq => There (p eq)) :: liftMutAll ps
+liftMutAll = All.mapProperty (\p, eq => There (p eq))
 
-mkVerified : {0 fg0 : FnGraph} -> {0 idx : PurePullIndex} -> {0 nd : UOpNode} ->
+0 mkVerified : {0 fg0 : FnGraph} -> {0 idx : PurePullIndex} -> {0 nd : UOpNode} ->
              (c : PullCandidate) -> (0 same : c.producer = nd) ->
              (0 el : Elem nd fg0.nodes) ->
              (0 eq : classifyPullFrom idx nd = CanFusePull c same) ->
-             VerifiedPull fg0 idx
-mkVerified c Refl el eq = MkVerifiedPull c el eq
+             VerifiedPull fg0 idx c
+mkVerified c Refl el eq = (el, eq)
 
 scanBuild : {0 rest : List UOpNode} -> (0 fg0 : FnGraph) -> (idx : PurePullIndex) ->
             (nd : UOpNode) -> (0 el : Elem nd fg0.nodes) ->
             (dec : PullDecision nd) -> (0 eq : classifyPullFrom idx nd = dec) ->
             ScanOut fg0 idx rest -> ScanOut fg0 idx (nd :: rest)
 scanBuild _ _ _ _ _ _ (ScanErr err) = ScanErr err
-scanBuild fg0 idx nd el dec eq (ScanFuse cs ne) = case dec of
+scanBuild fg0 idx nd el dec eq (ScanFuse cs verified ne) = case dec of
   PullMalformed err => ScanErr err
-  MustKeepPull _ => ScanFuse cs ne
-  CanFusePull c same => ScanFuse (mkVerified c same el eq :: cs) IsNonEmpty
+  MustKeepPull _ => ScanFuse cs verified ne
+  CanFusePull c same => ScanFuse (c :: cs) (mkVerified {fg0} {idx} c same el eq :: verified) IsNonEmpty
 scanBuild fg0 idx nd el dec eq (ScanKeep ms ks mutPs) = case dec of
   PullMalformed err => ScanErr err
   MustKeepPull why => case decEq (isArrayMutation nd) True of
     Yes _ => ScanKeep (nd.nodeId :: ms) ((\_ => (why ** eq)) :: ks) ((\_ => Here) :: liftMutAll mutPs)
     No bad => ScanKeep ms ((\_ => (why ** eq)) :: ks) ((\meq => absurd (bad meq)) :: mutPs)
-  CanFusePull c same => ScanFuse [mkVerified c same el eq] IsNonEmpty
+  CanFusePull c same => ScanFuse [c] [mkVerified {fg0} {idx} c same el eq] IsNonEmpty
 
 export
 scanNodes : (0 fg0 : FnGraph) -> (idx : PurePullIndex) ->
@@ -485,25 +482,7 @@ scanNodes : (0 fg0 : FnGraph) -> (idx : PurePullIndex) ->
             ScanOut fg0 idx xs
 scanNodes _ _ [] [] = ScanKeep [] [] []
 scanNodes fg0 idx (nd :: rest) (el :: subRest) =
-  let tailRes = scanNodes fg0 idx rest subRest
-  in case decideBool (nd.op == OpArrayBuild) of
-    IsTrue _ => scanBuild fg0 idx nd el (classifyPullFrom idx nd) Refl tailRes
-    IsFalse neq => case tailRes of
-      ScanErr err => ScanErr err
-      ScanFuse cs ne => ScanFuse cs ne
-      ScanKeep ms ks mutPs => case decEq (isArrayMutation nd) True of
-        Yes _ => ScanKeep (nd.nodeId :: ms) ((\eq => absurd (notBuildOp neq eq)) :: ks) ((\_ => Here) :: liftMutAll mutPs)
-        No bad => ScanKeep ms ((\eq => absurd (notBuildOp neq eq)) :: ks) ((\meq => absurd (bad meq)) :: mutPs)
-
-export
-0 nonEmptyMap : {0 xs : List a} -> {0 f : a -> b} -> NonEmpty xs -> NonEmpty (map f xs)
-nonEmptyMap IsNonEmpty = IsNonEmpty
-
-export
-0 toCandAll : {0 fg0 : FnGraph} -> (fs : List (VerifiedPull fg0 (buildPullIndex fg0))) ->
-              All (\c => (Elem c.producer fg0.nodes, classifyPull fg0 c.producer = CanFusePull c Refl)) (map (.cand) fs)
-toCandAll [] = []
-toCandAll (MkVerifiedPull _ mem dec :: rest) = (mem, dec) :: toCandAll rest
+  scanBuild fg0 idx nd el (classifyPullFrom idx nd) Refl (scanNodes fg0 idx rest subRest)
 
 export
 0 allPullLaws : (ps : List PullCandidate) -> All PullCandidateLaw ps
