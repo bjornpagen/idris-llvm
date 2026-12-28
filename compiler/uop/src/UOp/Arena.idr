@@ -4336,6 +4336,10 @@ export
 programModule : Program ph imports -> UIRModule
 programModule p = MkUIRModule p.roots p.nextFn p.sums p.closures (map (.graph) p.bodies)
 
+export
+0 programRoots : (p : Program ph imports) -> (programModule p).roots = p.roots
+programRoots _ = Refl
+
 ||| The same declarations around other functions. Those kept keep their checks.
 public export
 withBodies : (p : Program ph imports) -> Bound Functions -> List (Function ph p.declared) -> Program ph imports

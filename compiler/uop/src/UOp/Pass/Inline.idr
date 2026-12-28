@@ -12,17 +12,17 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass
+import UOp.Module
 import UOp.Pass.Dce
-import UOp.Pass.Demand
+import UOp.Pass.Carrier
 import UOp.Pass.InlineClone
-import public UOp.Pass.InlineCaf
 import public UOp.Pass.InlineEnv
 import UOp.Pass.InlineFold
 import public UOp.Pass.InlineGraph
@@ -34,7 +34,6 @@ import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Pass.RewritePure
 import UOp.Pass.STTables
-import UOp.Pass.Sweep
 import UOp.Props
 import UOp.Typed
 import UOp.Types
@@ -106,17 +105,17 @@ checkPayload rows env om sid n uses with (n.instr) proof insEq
   _ | InstConst (CAtom s c) = case decNat s sid of
     Yes Refl => maybe (Left Nothing) (\rOk => Right (MkPayload c [] rOk ())) (eqJust decEqTyList (fieldsAt rows sid c) [])
     No _ => Left Nothing
-  _ | InstCon s c FreshCell = case decNat s sid of
-    Yes Refl => case fieldsAt rows sid c of
-      Just ts => case zipExactFst ts n.src of
-        Just ([] ** fe) => Right (MkPayload c [] (replace {p = \u => fieldsAt rows sid c = Just u} (sym fe) Refl) ())
+  _ | InstCon s c FreshCell with (decNat s sid)
+    _ | No _ = Left Nothing
+    _ | Yes same with (fieldsAt rows sid c) proof shape
+      _ | Nothing = Left Nothing
+      _ | Just ts = case zipExactFst ts n.src of
+        Nothing => Left Nothing
+        Just ([] ** fe) => Right (MkPayload c [] (trans shape (cong Just (sym fe))) ())
         Just ((x :: xs) ** fe) =>
           if uses /= 1 then Left (Just DeclClosMultiUseVal)
           else if not (all (fieldAllowed env om) ts) then Left (Just DeclClosFieldNotAllowed)
-          else Right (MkPayload c (x :: xs) (replace {p = \u => fieldsAt rows sid c = Just u} (sym fe) Refl) insEq)
-        Nothing => Left Nothing
-      Nothing => Left Nothing
-    No _ => Left Nothing
+          else Right (MkPayload c (x :: xs) (trans shape (cong Just (sym fe))) (trans insEq (cong (\i => InstCon i c FreshCell) same)))
   _ | _ = Left Nothing
 
 data ParamArg : (0 rows : ConstructorRows) -> (0 env : TypeEnv) -> Type where
@@ -131,16 +130,16 @@ argFormal (OpenArg a _ _ _ _ _) = a
 
 argShape : ParamArg rows env -> Maybe (Nat, Nat)
 argShape (PassArg _ _) = Nothing
-argShape (OpenArg _ sid _ (MkPayload c _ _ _) _) = Just (sid, c)
+argShape (OpenArg _ sid _ _ (MkPayload c _ _ _) _) = Just (sid, c)
 
 argOpening : ParamArg rows env -> Maybe (Nat, Nat, Nat, OrigConId)
 argOpening (PassArg _ _) = Nothing
-argOpening (OpenArg _ sid site (MkPayload c pfs _ _) _) = Just (sid, c, length pfs, site)
+argOpening (OpenArg _ sid site _ (MkPayload c pfs _ _) _) = Just (sid, c, length pfs, site)
 
 actuals : List (ParamArg rows env) -> List UOpId
 actuals [] = []
 actuals (PassArg _ u :: ps) = u :: actuals ps
-actuals (OpenArg _ _ _ (MkPayload _ fs _ _) _ :: ps) = map Builtin.snd fs ++ actuals ps
+actuals (OpenArg _ _ _ _ (MkPayload _ fs _ _) _ :: ps) = map Builtin.snd fs ++ actuals ps
 
 fieldSpec : OwnershipMode -> (Ty, UOpId) -> (Ty, OwnershipMode)
 fieldSpec m (t, _) = (t, m)
@@ -225,10 +224,11 @@ SpecCache = SM.SortedMap SpecKey (Maybe Worker)
 InlineSpent : Type
 InlineSpent = SM.SortedMap InlineKey ()
 
-record ConstructorPlan (0 imports : RustRegistry) where
+record ConstructorPlan (0 imports : RustRegistry) (0 roots : List1 FnId) where
   constructor Planned
   program : Program PhPostDefunc imports
-  0 linked : LinkedProof PhPostDefunc imports (programModule program)
+  linked : LinkedProof PhPostDefunc imports (programModule program)
+  0 entries : program.roots = roots
   rows : ConstructorRows
   stats : InlineStats
   deltas : EditDeltas
@@ -350,20 +350,17 @@ planBody st edges editedRef held = do
       writeSTRef st.emit (sel, ws, end, sts, dlts, origs, SM.insert f.fnId carried conMap, nov)
       pure (fresh c)
 
-planWorkersWith : (0 src : SourceGraph hw registry) -> OptNotesConfig -> (imports : RustRegistry) ->
-                 {auto 0 same : registry = imports} -> {0 before : UIRModule} ->
-                 SM.SortedMap FnId SpecOrigin ->
-                 SM.SortedMap FnId (SM.SortedMap UOpId OrigConId) ->
-                 SpecCache ->
-                 (input : Program PhPostDefunc imports) -> (demands : Demands) ->
-                 (0 ok : LinkedProof PhPostDefunc imports (programModule input)) ->
-                 (0 discovered : Revision src Nothing Nothing PhPostDefunc PhPostDefunc before (programModule input)) ->
-                 (FnId -> String) ->
-                 Either InlineFailure (Change {a=(ConstructorPlan imports, List OptNote)} src Nothing Nothing
-                   PhPostDefunc PhPostDefunc before (\r => programModule (fst r).program))
-planWorkersWith src cfg imports priorOrigins priorCons priorSpecs p demands valid discovered label =
+planWorkersWith : OptNotesConfig -> SM.SortedMap FnId SpecOrigin ->
+                  SM.SortedMap FnId (SM.SortedMap UOpId OrigConId) -> SpecCache ->
+                  (p : Program PhPostDefunc imports) -> (demands : Demands) ->
+                  (0 observed : demandProgram demands = programModule p) ->
+                  LinkedProof PhPostDefunc imports (programModule p) -> (0 pinned : p.roots = roots) ->
+                  Either InlineFailure (ConstructorPlan imports roots, List OptNote)
+planWorkersWith cfg priorOrigins priorCons priorSpecs p demands observed valid pinned =
   runST (\s => do
     let m = programModule p
+        used = moduleLabels m
+        label = \fn => freshLabel used ("__idris_demand_" ++ show fn.ordinal)
         rows = constructorRows m.sums
     edges <- callEdgesST {s} m
     promised <- carriersST hasUniqueRgn m edges
@@ -379,27 +376,10 @@ planWorkersWith src cfg imports priorOrigins priorCons priorSpecs p demands vali
     (specs, ws, end, stats, deltas, origins, conMap, nov) <- readSTRef st.emit
     anyEdited <- readSTRef editedRef
     if nov == 0 && not anyEdited
-      then pure (Right (Revised (Planned p ok rows stats deltas m.nextFn fixed origins conMap specs 0, !(readOptNotesST st.optNotes)) discovered))
+      then pure (Right (Planned p valid pinned rows stats deltas m.nextFn fixed origins conMap specs 0, !(readOptNotesST st.optNotes)))
       else do
-        let made = withBodies p end (bodies ++ map fresh (reverse ws))
-        Right ok' <- pure (linkProgram made) | Left e => pure (Left (PlanFailure e))
-        pure (Right (Revised (Planned made ok' rows stats deltas m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))
-                             (compose discovered))))
-
-planWorkers : (0 src : SourceGraph hw registry) -> OptNotesConfig -> (imports : RustRegistry) ->
-              {auto 0 same : registry = imports} ->
-              (input : Program PhPostDefunc imports) ->
-              (0 ok : LinkedProof PhPostDefunc imports (programModule input)) ->
-              Either InlineFailure (Change {a=(ConstructorPlan imports, List OptNote)} src Nothing Nothing
-                PhPostDefunc PhPostDefunc (programModule input) (\r => programModule (fst r).program))
-planWorkers src cfg imports input valid = do
-  let used = moduleLabels (programModule input)
-      label = \fn => freshLabel used ("__idris_demand_" ++ show fn.ordinal)
-  Revised result discovered <- mapFst DemandFailure (discoverDemands src imports label input valid)
-  let p = plannedProgram result
-      demands = plannedDemands result
-  ok <- mapFst PlanFailure (linkProgram p)
-  planWorkersWith src cfg imports SM.empty (seedModuleCons (programModule p)) SM.empty p demands ok discovered label
+        Right ok' <- pure (linkProgram (withBodies p end (bodies ++ map fresh (reverse ws)))) | Left e => pure (Left (PlanFailure e))
+        pure (Right (Planned (withBodies p end (bodies ++ map fresh (reverse ws))) ok' pinned rows stats deltas m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))))
 
 -- Single-pass indexed join merger (HQ 07:42 & 07:57 UTC): O(1)-merge size-indexed
 -- StmtRope/DeclRope with erased tree indices, strictly tail-recursive O(1)-stack
@@ -685,27 +665,28 @@ data Admitted : (0 op : OpClass) -> (0 u : UniqueUse) -> (0 ex : Bool) -> (0 ret
   AdmitRetire : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) -> Admitted op u ex False 1
   AdmitCopy   : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) -> Admitted op u ex ret cnt
 
+admitUse : (op : OpClass) -> ScopeShape -> (0 allowed : LegalUse u) ->
+           (tail, ret : Bool) -> (cnt : Nat) -> Either OptDeclineReason (Admitted op u True ret cnt)
+admitUse HardBlocked _ _ _ _ _ = Left DeclInlineSingleUseBlock
+admitUse SoftBlocked _ use True False 1 = Right (AdmitRetire () use Refl)
+admitUse SoftBlocked _ _ _ _ _ = Left DeclInlineHasBlockOp
+admitUse SingleDelay _ use _ False _ = Right (AdmitCopy () use Refl)
+admitUse SingleDelay _ _ _ True _ = Left DeclInlineRetained
+admitUse _ HasScopedArgs _ False _ _ = Left DeclInlineHasJoin
+admitUse _ HasJoins _ False True _ = Left DeclInlineRetained
+admitUse NonLeafClean _ use _ False 1 = Right (AdmitRetire () use Refl)
+admitUse LeafClean _ use _ False 1 = Right (AdmitRetire () use Refl)
+admitUse NonLeafClean _ _ False True _ = Left DeclInlineRetained
+admitUse NonLeafClean _ use _ _ _ = Right (AdmitCopy () use Refl)
+admitUse LeafClean _ use _ _ _ = Right (AdmitCopy () use Refl)
+
 admitWholeBody : (info : FnInlineInfo) -> (tail, ret : Bool) -> (cnt : Nat) ->
                  Either OptDeclineReason (Admitted info.opClass info.uniqueUse info.hasExitVal ret cnt)
 admitWholeBody (MkFnInlineInfo HardBlocked _ _ _ _ _) _ _ _ = Left DeclInlineSingleUseBlock
 admitWholeBody (MkFnInlineInfo _ _ ConsumesUnique _ _ _) _ _ _ = Left DeclInlineRetained
 admitWholeBody (MkFnInlineInfo _ _ _ False _ _) _ _ _ = Left DeclInlineNoExitVal
-admitWholeBody (MkFnInlineInfo SoftBlocked _ _ True _ _) tail ret cnt =
-  case (tail, ret, cnt) of (True, False, 1) => Right (AdmitRetire () () Refl); _ => Left DeclInlineHasBlockOp
-admitWholeBody (MkFnInlineInfo SingleDelay _ _ True _ _) _ False _ = Right (AdmitCopy () () Refl)
-admitWholeBody (MkFnInlineInfo SingleDelay _ _ True _ _) _ True _ = Left DeclInlineRetained
-admitWholeBody (MkFnInlineInfo op sc _ True _ _) t r c = case (op, sc, t, r, c) of
-  (NonLeafClean, HasScopedArgs, False, _, _) => Left DeclInlineHasJoin
-  (LeafClean, HasScopedArgs, False, _, _) => Left DeclInlineHasJoin
-  (NonLeafClean, HasJoins, False, True, _) => Left DeclInlineRetained
-  (LeafClean, HasJoins, False, True, _) => Left DeclInlineRetained
-  (NonLeafClean, _, _, False, 1) => Right (AdmitRetire () () Refl)
-  (LeafClean, _, _, False, 1) => Right (AdmitRetire () () Refl)
-  (NonLeafClean, _, _, False, _) => Right (AdmitCopy () () Refl)
-  (LeafClean, _, _, False, _) => Right (AdmitCopy () () Refl)
-  (LeafClean, _, _, True, _) => Right (AdmitCopy () () Refl)
-  (NonLeafClean, _, True, True, _) => Right (AdmitCopy () () Refl)
-  _ => Left DeclInlineRetained
+admitWholeBody (MkFnInlineInfo op sc NoUnique True _ _) t r c = admitUse op sc () t r c
+admitWholeBody (MkFnInlineInfo op sc Preserved True _ _) t r c = admitUse op sc () t r c
 
 -- Keyed on canonical `(callerSpecKey, calleeSpecKey, armKey)` so newly minted
 -- duplicate IDs cannot bypass history AND distinct specialized workers (`L`/`R`)
@@ -858,14 +839,23 @@ sweepCaller env i = do
     modifySTRef env.deltasRef (\d => addDeltas d (MkEditDeltas j 0 0 0 m 0 0 0 0))
     pure (Right True)
 
-inlineRound : (0 src : SourceGraph hw reg) -> OptNotesConfig -> (plan : ConstructorPlan reg) ->
-              (List FnId, InlineSpent) ->
-              Either RewriteError
-                (Change {a=(Program PhPostDefunc reg, InlineStats, EditDeltas, (List FnId, InlineSpent, SM.SortedMap FnId (SM.SortedMap UOpId OrigConId)), List OptNote, Nat, Nat)}
-                  src Nothing Nothing PhPostDefunc PhPostDefunc (programModule plan.program) (\r => programModule (fst r)))
-inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
-  let p0 = plan.program
-      order = map (.graph.fnId) p0.bodies
+record Round (0 imports : RustRegistry) (0 roots : List1 FnId) where
+  constructor Spliced
+  program : Program PhPostDefunc imports
+  0 entries : program.roots = roots
+  counts : InlineStats
+  deltas : EditDeltas
+  promised : List FnId
+  spent : InlineSpent
+  cons : SM.SortedMap FnId (SM.SortedMap UOpId OrigConId)
+  notes : List OptNote
+  residual : Nat
+  novel : Nat
+
+inlineRound : OptNotesConfig -> ConstructorPlan imports roots -> (List FnId, InlineSpent) ->
+              Either RewriteError (Round imports roots)
+inlineRound noteCfg plan (pinned, priorSpent) = runST (\s => do
+  let order = map (.graph.fnId) plan.program.bodies
   j0Ref <- newSTRef {s} (the Nat 0)
   anyEditRef <- newSTRef {s} False
   conOriginsRef <- newSTRef {s} plan.conOrigins
@@ -885,12 +875,12 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
             allCons <- readSTRef conOriginsRef
             let MkCompactedMap c carried = compactInlineMap (fromMaybe SM.empty (SM.lookup f.graph.fnId allCons)) g3
             writeSTRef conOriginsRef (SM.insert f.graph.fnId carried allCons)
-            pure (fresh c)) (pure start)) p0.bodies
+            pure (fresh c)) (pure start)) plan.program.bodies
   case !(readSTRef prepErr) of
     Just err => pure (Left err)
     Nothing => do
-      let mod = programModule (withBodies p0 p0.nextFn prepared)
-      table <- newSTTable {a = Function PhPostDefunc p0.declared} mod.nextFn
+      let mod = programModule (withBodies plan.program plan.program.nextFn prepared)
+      table <- newSTTable {a = Function PhPostDefunc plan.program.declared} mod.nextFn
       fixed <- newSTBitSet mod.nextFn
       pinnedSet <- newSTBitSet mod.nextFn
       edges <- callEdgesST mod
@@ -901,7 +891,7 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
       deltas <- newSTRef (addDeltas plan.deltas ({ defsRemoved := j0 } zeroDeltas))
       spentRef <- newSTRef priorSpent
       novelRef <- newSTRef (the Nat 0)
-      let env = MkSTInlineEnv mod.roots mod.nextFn plan.rows p0.declared plan.origins conOriginsRef table fixed pinnedSet retainedBase
+      let env = MkSTInlineEnv mod.roots mod.nextFn plan.rows plan.program.declared plan.origins conOriginsRef table fixed pinnedSet retainedBase
                   !(newSTTable mod.nextFn) !(newSTTable mod.nextFn) stats deltas !(newOptNoteLog noteCfg) spentRef novelRef
       forEachST plan.fixed (setBitST fixed)
       forEachST pinned (setBitST pinnedSet)
@@ -958,70 +948,60 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
           notesOut <- readOptNotesST env.optNotes
           novOut <- readSTRef env.novelSpent
           if not anyEdit && mFinal == 0 && length live == length order
-            then pure (Right (Revised (p0, statsOut, deltasOut, (promised, spentOut, consOut), notesOut, residual, novOut) (unchanged plan.linked)))
-            else pure (Right (Revised (withBodies p0 p0.nextFn final, statsOut, deltasOut, (promised, spentOut, consOut), notesOut, residual, novOut))))
+            then pure (Right (Spliced plan.program plan.entries statsOut deltasOut promised spentOut consOut notesOut residual novOut))
+            else pure (Right (Spliced (withBodies plan.program plan.program.nextFn final) plan.entries statsOut deltasOut promised spentOut consOut notesOut residual novOut)))
 
-record Batch (0 imports : RustRegistry) where
+export
+record Inlined (0 imports : RustRegistry) (0 roots : List1 FnId) where
   constructor Settled
   program : Program PhPostDefunc imports
-  0 linked : LinkedProof PhPostDefunc imports (programModule program)
+  linked : LinkedProof PhPostDefunc imports (programModule program)
+  0 entries : program.roots = roots
   counts : InlineStats
   deltas : EditDeltas
   notes : List OptNote
   residual : Nat
   0 emptyFrontier : residual = 0
 
-refine : (0 src : SourceGraph hw reg) -> OptNotesConfig -> (imports : RustRegistry) ->
-         {auto 0 same : reg = imports} -> Nat -> (List FnId, InlineSpent) -> (plan : ConstructorPlan imports) ->
-         Either InlineFailure (Change {a=Batch imports} src Nothing Nothing PhPostDefunc PhPostDefunc
-           (programModule plan.program) (\out => programModule out.program))
-refine _ _ _ Z _ _ = Left (InlineResidualFrontier 1)
-refine src cfg imports (S left) pinned plan = do
-  Revised (m, stats, deltas, (nextPromised, nextSpent, nextCons), notes, residual, novelSpent) spliced <-
-    mapFst InlineRewriteFailed (inlineRound src cfg plan pinned)
-  case decEq residual 0 of
-    No _ => Left (InlineResidualFrontier residual)
-    Yes zeroRes => do
-      ok <- mapFst InlineFailureAtLink (linkProgram m)
-      let used = moduleLabels (programModule m)
-          label = \fn => freshLabel used ("__idris_demand_" ++ show fn.ordinal)
-      Revised (q, more) workers <- planWorkersWith src cfg imports plan.origins nextCons plan.spentSpecs m (observeCalls (programModule m)) ok (unchanged ok) label
-      let 0 path = compose spliced workers
-          didWork = q.newSpecs > 0 || novelSpent > 0
-      if not didWork
-        then Right (Revised (Settled q.program q.linked stats (addDeltas deltas q.deltas) (notes ++ more) residual zeroRes) path)
-        else do
-          Revised out later <- refine src cfg imports left (nextPromised, nextSpent) q
-          Right (Revised (Settled out.program out.linked (combineInlineStats stats out.counts)
-                                (addDeltas (addDeltas deltas q.deltas) out.deltas)
-                                (notes ++ more ++ out.notes) out.residual out.emptyFrontier) (compose path later))
+refine : OptNotesConfig -> Nat -> (List FnId, InlineSpent) -> ConstructorPlan imports roots ->
+         Either InlineFailure (Inlined imports roots)
+refine _ Z _ _ = Left (InlineResidualFrontier 1)
+refine cfg (S left) pinned plan = do
+  round <- mapFst InlineRewriteFailed (inlineRound cfg plan pinned)
+  Yes zeroRes <- pure (decEq round.residual 0)
+    | No _ => Left (InlineResidualFrontier round.residual)
+  ok <- mapFst InlineFailureAtLink (linkProgram round.program)
+  (q, more) <- planWorkersWith cfg plan.origins round.cons plan.spentSpecs round.program
+                  (observeCalls (programModule round.program)) (callsGraph (programModule round.program)) ok round.entries
+  let deltas = addDeltas round.deltas q.deltas
+      notes = round.notes ++ more
+  if q.newSpecs == 0 && round.novel == 0
+    then Right (Settled q.program q.linked q.entries round.counts deltas notes round.residual zeroRes)
+    else do
+      out <- refine cfg left (round.promised, round.spent) q
+      Right ({ counts $= combineInlineStats round.counts, deltas $= addDeltas deltas, notes $= (notes ++) } out)
+
+export (.inlinedModule) : Inlined imports roots -> UIRModule
+(.inlinedModule) p = programModule p.program
+export (.inlinedLink) : (p : Inlined imports roots) -> LinkedProof PhPostDefunc imports p.inlinedModule
+(.inlinedLink) p = p.linked
+export 0 inlineRoots : (p : Inlined imports roots) -> p.inlinedModule.roots = roots
+inlineRoots p = trans (programRoots p.program) p.entries
+export (.inlinedStats) : Inlined imports roots -> InlineStats
+(.inlinedStats) p = p.counts
+export (.inlinedDeltas) : Inlined imports roots -> EditDeltas
+(.inlinedDeltas) p = p.deltas
+export (.inlinedNotes) : Inlined imports roots -> List OptNote
+(.inlinedNotes) p = p.notes
 
 export
-record Inlined (0 imports : RustRegistry) (0 input : Program PhPostDefunc imports) where
-  constructor Selected
-  final : Batch imports
-
-export (.inlinedModule) : Inlined imports input -> (m : UIRModule ** LinkedProof PhPostDefunc imports m)
-(.inlinedModule) p = (programModule p.final.program ** p.final.linked)
-export (.inlinedStats) : Inlined imports input -> InlineStats
-(.inlinedStats) p = p.final.counts
-export (.inlinedDeltas) : Inlined imports input -> EditDeltas
-(.inlinedDeltas) p = p.final.deltas
-export (.inlinedNotes) : Inlined imports input -> List OptNote
-(.inlinedNotes) p = p.final.notes
-
-export
-runInlining : (0 src : SourceGraph hw reg) -> (cfg : OptNotesConfig) -> (imports : RustRegistry) ->
-              {auto 0 same : reg = imports} -> {0 p : Program PhPostDefunc imports} ->
-              (1 job : Pipeline.Start src StartInline cfg p (programModule p)) ->
-              (0 ok : LinkedProof PhPostDefunc imports (programModule p)) ->
-              Either InlineFailure (Change {a=Inlined imports p} src Nothing Nothing PhPostDefunc PhPostDefunc
-                (programModule p) (\result => fst result.inlinedModule))
-runInlining src cfg imports job ok = takeInput job (\(Given program) => do
-  Revised (plan, prior) a <- planWorkers src cfg imports program ok
+runInlining : OptNotesConfig -> (p : Program PhPostDefunc imports) -> (d : Demands) ->
+              (0 observed : demandProgram d = programModule p) ->
+              Either InlineFailure (Inlined imports p.roots)
+runInlining cfg p d observed = do
+  ok <- mapFst PlanFailure (linkProgram p)
+  (plan, prior) <- planWorkersWith cfg SM.empty (seedModuleCons (programModule p)) SM.empty p d observed ok Refl
   let m = programModule plan.program
-      -- Runtime budget derived from distinct original constructor occurrences and functions;
-      -- non-empty residual frontiers ALWAYS fail closed with `InlineResidualFrontier`.
       bound = S (foldl (\acc, cm => acc + length (SM.toList cm)) (length m.fns) (map snd (SM.toList plan.conOrigins)))
-  Revised done b <- refine src cfg imports bound ([], SM.empty) plan
-  Right (Revised (Selected ({ notes $= (prior ++) } done)) (compose a b)))
+  done <- refine cfg bound ([], SM.empty) plan
+  Right ({ notes $= (prior ++) } done)

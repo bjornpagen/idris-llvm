@@ -22,6 +22,50 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
+public export
+record CallScope (0 s : Type) where
+  constructor Indexed
+  nodes : STMap UOpId s UOpNode
+  uses : STIdTable UOpId s Nat
+
+export indexScope : FnGraph -> ST s (CallScope s)
+indexScope f = pure (Indexed !(loadNodeTblST f.nodes) !(countNodeUsesTableST (definitionCapacity f) f.nodes))
+
+export visitCalls : CallScope s -> FnGraph -> (UOpNode -> List UOpId -> ST s ()) -> ST s ()
+visitCalls scope f act = forEachST f.regions (\r => scan (r.term :: reverse r.stmts))
+  where
+    scan : List UOpId -> ST s ()
+    scan [] = pure ()
+    scan (u :: rest) = whenJustST !(lookupST scope.nodes u) (\n => whenST (isCallNode n) (act n rest)) >> scan rest
+
+export singleProducer : CallScope s -> UOpNode -> UOpId -> ST s (Maybe (UOpNode, FnId))
+singleProducer scope site u = do
+  Just first <- lookupST scope.nodes u | Nothing => pure Nothing
+  InstCall fn <- pure first.instr | _ => pure Nothing
+  Just 1 <- readIdTable scope.uses u | _ => pure Nothing
+  pure (if first.home == site.home then Just (first, fn) else Nothing)
+
+public export
+record CallEdits (0 s : Type) where
+  constructor Revisions
+  changes : STMap UOpId s UOpNode
+  removed : STSet UOpId s
+  changed : STRef s Bool
+
+export callEdits : FnGraph -> ST s (CallEdits s)
+callEdits f = let cap = definitionCapacity f in pure (Revisions !(newSTTable cap) !(newSTBitSet cap) !(newSTRef False))
+
+export replaceCall : CallEdits s -> UOpNode -> ST s ()
+replaceCall edits n = insertST edits.changes n.nodeId n >> writeSTRef edits.changed True
+
+export editedCalls : CallEdits s -> FnGraph -> ST s (Maybe FnGraph)
+editedCalls edits f = do
+  True <- readSTRef edits.changed | False => pure Nothing
+  let keep = \u => map not (testBitST edits.removed u)
+  ns <- foldListST (\acc, n => ifST !(keep n.nodeId) (pure (!(lookupNatMapOr edits.changes n.nodeId n) :: acc)) (pure acc)) [] f.nodes
+  rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
+  pure (Just ({ nodes := reverse ns, regions := rs } f))
+
 -- Propagate rejected fields back to their containers once, including
 -- across cycles. Only promotion also seeds the Unique ABI boundaries.
 export closedSumsST : (SumMeta -> Maybe (List Nat)) -> TypeEnv -> List FnGraph -> ST s (Nat -> ST s Bool)

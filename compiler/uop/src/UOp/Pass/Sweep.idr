@@ -23,6 +23,7 @@ import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.Body
 import UOp.Pass.Carrier
+import UOp.Pass.Inline
 import UOp.Pass.Tail
 import UOp.Pass.Counted
 import UOp.Pass.Perceus
@@ -2795,6 +2796,11 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 prior : LinkedProof PhPostArrays imports m) ->
     (0 checked : LinkedProof PhPostArrays imports (lowerStringWriters m).written) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m (lowerStringWriters m).written
+  InlineImage : {0 src : SourceGraph hw imports} -> {0 cfg : OptNotesConfig} ->
+    {0 p : Program PhPostDefunc imports} -> {0 d : Demands} -> {0 done : Inlined imports p.roots} ->
+    (0 observed : demandProgram d = programModule p) ->
+    (0 exact : runInlining cfg p d observed = Right done) ->
+    Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
   Simplification : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->
     {0 done : Simplified hw cfg m} -> (0 input : LinkedProof PhPostArrays imports m) ->
     (0 exact : simplifyAfterArrays hw cfg m = Right done) ->
@@ -2889,6 +2895,7 @@ revisionRoots (SplitColumns {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
 revisionRoots (LiftedFunctions {p} _ opened) = cong (.roots) opened
 revisionRoots (ClosedDelays _ _ _) = Refl
 revisionRoots (WriterWorkers {m} _ _) = writerRoots (lowerStringWriters m)
+revisionRoots (InlineImage {p} {done} _ _) = trans (inlineRoots done) (sym (programRoots p))
 revisionRoots (Simplification {done} _ _ _) = simplifiedRoots done
 revisionRoots (Allocated _ _ _ _ _) = Refl
 revisionRoots (LoopWorkers _ _ _ _ _) = Refl
@@ -2943,6 +2950,14 @@ export
     (0 checked : LinkedProof PhPostArrays imports (lowerStringWriters m).written) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m (lowerStringWriters m).written
 writerRevision = WriterWorkers
+
+export
+0 inlineRevision : {0 src : SourceGraph hw imports} -> {0 cfg : OptNotesConfig} ->
+    {0 p : Program PhPostDefunc imports} -> {0 d : Demands} -> {0 done : Inlined imports p.roots} ->
+    (0 observed : demandProgram d = programModule p) ->
+    (0 exact : runInlining cfg p d observed = Right done) ->
+    Revision src Nothing Nothing PhPostDefunc PhPostDefunc (programModule p) done.inlinedModule
+inlineRevision = InlineImage
 
 export
 0 rewriteRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 cfg : OptNotesConfig} ->

@@ -8,6 +8,7 @@
 ||| with one unified layout- and phase-indexed Revision through emission.
 module UOp.Pass.Pipeline
 
+import Data.DPair
 import Data.List1
 import UOp.Arena
 import UOp.ExtSym
@@ -156,11 +157,13 @@ prepareArrays cfg hw imports src = do
   (preMod, preLinked, revPre, iStats, iNotes) <-
     if src.intent.improve
       then do
-        Revised done b <- mapFst inlineError
-          (runInlining src cfg imports
-            (enterStage (AtStartInline cfg) closed a linked) linked)
-        let (inlined ** valid) = done.inlinedModule
-            0 revInline = compose a b
+        Revised observed discovery <- takeInput (enterStage (AtStartInline cfg) closed a linked)
+          (\(Given p) => mapFst ErrDemand (discoverDemands src imports p linked))
+        Element done inlinedExact <- recorded inlineError
+          (runInlining cfg (plannedProgram observed) (plannedDemands observed) (plannedGraph observed))
+        let inlined = done.inlinedModule
+            valid = done.inlinedLink
+            0 revInline = compose (compose a discovery) (inlineRevision (plannedGraph observed) inlinedExact)
         Element edits transition <- takeInput
           (enterStage AtTransitions (MkVerifiedModule inlined valid) revInline valid)
           (\(Given unit) => recorded ErrDemand (pruneDispatch unit.mod))
