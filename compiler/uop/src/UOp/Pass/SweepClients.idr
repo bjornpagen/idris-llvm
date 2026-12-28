@@ -295,15 +295,12 @@ clientIds8 =
       (fn, _) = allot emptyBound
   in (us, rs, fn)
 
-public export
 clientI64 : Ty
 clientI64 = TInt W64 Signed
 
-public export
 clientConst64 : UOpId -> RegionId -> Integer -> UOpNode
 clientConst64 u r v = allocatedNode u clientI64 r [] (InstConst (CBits W64 Signed v))
 
-public export
 u7Id, u9Id, u10Id, u11Id, u20Id, u21Id : UOpId
 u7Id  = let ([a,_,_,_,_,_,_,_], _, _) = clientIds8 in a
 u9Id  = let ([_,a,_,_,_,_,_,_], _, _) = clientIds8 in a
@@ -312,16 +309,13 @@ u11Id = let ([_,_,_,a,_,_,_,_], _, _) = clientIds8 in a
 u20Id = let ([_,_,_,_,a,_,_,_], _, _) = clientIds8 in a
 u21Id = let ([_,_,_,_,_,a,_,_], _, _) = clientIds8 in a
 
-public export
 rTargetId, rOtherId : RegionId
 rTargetId = let (_, [a,_,_,_], _) = clientIds8 in a
 rOtherId  = let (_, [_,a,_,_], _) = clientIds8 in a
 
-public export
 splitFnId : FnId
 splitFnId = let (_, _, f) = clientIds8 in f
 
-public export
 rtNode, roNode : RegionNode
 rtNode = MkRegionNode rTargetId Nothing RgnFnBody [MkBlockArg u11Id clientI64 Borrow] [] [] u21Id
 roNode = MkRegionNode rOtherId (Just rTargetId) RgnSwitchArm [] [] [] u21Id
@@ -533,7 +527,6 @@ exGraph =
       rootR = MkRegionNode rRoot Nothing RgnFnBody [] [] [pEx] pEx
   in MkFnGraph fn "exchange" clientI64 rRoot [exNd] [rootR]
 
-public export
 exNodeId : UOpId
 exNodeId = let ([_, _, _, pEx, _, _, _, _], _, _) = clientIds8 in pEx
 
@@ -684,15 +677,12 @@ failing
     Edit pl p plain b
   forgedLocalNoLaw pre sig sameName fate = applyLocal a pre sig sameName fate []
 
-public export
 promoAllowed : NatMap ()
 promoAllowed = nmInsert 0 () NLeaf
 
-public export
 promoSums : List (Nat, List (List Ty))
 promoSums = [(0, [[clientI64], [clientI64, TSum 0]])]
 
-public export
 promoC1, promoC2, promoInF, promoInS, promoOutF, promoOutS, promoRet : UOpNode
 promoC1   = clientConst64 u7Id rTargetId 10
 promoC2   = clientConst64 u20Id rTargetId 20
@@ -702,11 +692,9 @@ promoOutF = (mkStmtNode u10Id (TSum 0) rTargetId [u20Id, u9Id] (InstCon 0 1 Fres
 promoOutS = (mkStmtNode u10Id (TSum 0) rTargetId [u20Id, u9Id] (InstCon 0 1 StaticCell)).node
 promoRet  = (mkTermNode u21Id rTargetId [u10Id] InstReturn).node
 
-public export
 promoRgn : RegionNode
 promoRgn = MkRegionNode rTargetId Nothing RgnFnBody [] [] [u7Id, u20Id, u9Id, u10Id] u21Id
 
-public export
 promoNestedFn, promoNestedAfter : FnGraph
 promoNestedFn    = MkFnGraph splitFnId "promo_nested" (TSum 0) rTargetId [promoC1, promoC2, promoInF, promoOutF, promoRet] [promoRgn]
 promoNestedAfter = MkFnGraph splitFnId "promo_nested" (TSum 0) rTargetId [promoC1, promoC2, promoInS, promoOutS, promoRet] [promoRgn]
@@ -755,14 +743,12 @@ promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There (There Here))))
 promoWrongOrderRejected (PromoOrderCons _ _ (There (There (There (There (There p))))) _ _ _ _ _ _ _) = absurd p
 
 -- HQ 16:44 UTC: Low-12-bit bucket-collision controls (IDs 0 and 4096 in the same function)
-public export
 promoId0, promoIdLit, promoIdRet, promoId4096 : UOpId
 promoId0    = idAt 0
 promoIdLit  = idAt 1
 promoIdRet  = idAt 2
 promoId4096 = idAt 4096
 
-public export
 promoCollideLit, promoCollideInF, promoCollideInS, promoCollideOutF, promoCollideOutS, promoCollideRet : UOpNode
 promoCollideLit  = clientConst64 promoIdLit rTargetId 10
 promoCollideInF  = (mkStmtNode promoId0 (TSum 0) rTargetId [promoIdLit] (InstCon 0 0 FreshCell)).node
@@ -771,11 +757,9 @@ promoCollideOutF = (mkStmtNode promoId4096 (TSum 0) rTargetId [promoIdLit, promo
 promoCollideOutS = (mkStmtNode promoId4096 (TSum 0) rTargetId [promoIdLit, promoId0] (InstCon 0 1 StaticCell)).node
 promoCollideRet  = (mkTermNode promoIdRet rTargetId [promoId4096] InstReturn).node
 
-public export
 promoCollideRgn : RegionNode
 promoCollideRgn = MkRegionNode rTargetId Nothing RgnFnBody [] [] [promoIdLit, promoId0, promoId4096] promoIdRet
 
-public export
 promoCollideFn, promoCollideAfter : FnGraph
 promoCollideFn    = MkFnGraph splitFnId "promo_collide" (TSum 0) rTargetId [promoCollideLit, promoCollideInF, promoCollideOutF, promoCollideRet] [promoCollideRgn]
 promoCollideAfter = MkFnGraph splitFnId "promo_collide" (TSum 0) rTargetId [promoCollideLit, promoCollideInS, promoCollideOutS, promoCollideRet] [promoCollideRgn]
@@ -850,12 +834,10 @@ promoUntouchedInOrderRejected (PromoUnchanged notProm) = absurd notProm
 promoUntouchedInOrderRejected (PromoFreshToStatic _ _ Refl _ _ eq) = case eq of {}
 
 -- Negative #1a: dynamic BlockArg field rejected
-public export
 promoDynArgCon, promoDynArgRet : UOpNode
 promoDynArgCon = (mkStmtNode u9Id (TSum 0) rTargetId [u11Id] (InstCon 0 0 FreshCell)).node
 promoDynArgRet = (mkTermNode u21Id rTargetId [u9Id] InstReturn).node
 
-public export
 promoDynArgFn : FnGraph
 promoDynArgFn =
   MkFnGraph splitFnId "promo_dyn_arg" (TSum 0) rTargetId
@@ -872,13 +854,11 @@ promoDynArgRejected (PromoOrderCons _ _ (There Here) idEq _ _ _ _ _ _) = absurd 
 promoDynArgRejected (PromoOrderCons _ _ (There (There p)) _ _ _ _ _ _ _) = absurd p
 
 -- Negative #1b: dynamic InstAlu field rejected
-public export
 promoDynAlu, promoDynAluCon, promoDynAluRet : UOpNode
 promoDynAlu    = (mkPureNode u9Id clientI64 rTargetId [u7Id, u7Id] (InstAlu AluAdd)).node
 promoDynAluCon = (mkStmtNode u10Id (TSum 0) rTargetId [u9Id] (InstCon 0 0 FreshCell)).node
 promoDynAluRet = (mkTermNode u21Id rTargetId [u10Id] InstReturn).node
 
-public export
 promoDynAluFn : FnGraph
 promoDynAluFn =
   MkFnGraph splitFnId "promo_dyn_alu" (TSum 0) rTargetId
@@ -907,11 +887,9 @@ promoDynAluRejected (PromoOrderCons _ _ (There (There (There (There p)))) _ _ _ 
 promoChangedTagRejected (PromoFreshToStatic _ _ Refl _ _ eq) = case eq of {}
 
 -- Negative #3: self-cycle rejected (`u9Id` depends on `u9Id`)
-public export
 promoSelfCycleCon : UOpNode
 promoSelfCycleCon = (mkStmtNode u9Id (TSum 0) rTargetId [u9Id] (InstCon 0 0 FreshCell)).node
 
-public export
 promoSelfCycleFn : FnGraph
 promoSelfCycleFn =
   MkFnGraph splitFnId "promo_self_cycle" (TSum 0) rTargetId
@@ -933,19 +911,16 @@ promoSelfCycleRejected (PromoOrderCons _ _ (There (There p)) _ _ _ _ _ _ _) = ab
 promoDuplicateOrderRejected (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons notSeen _ _ _ _ _ _ _ _ _)) = notSeen Here
 
 -- Negative #4: unique caller (non-identity) rejected
-public export
 promoUniqueField, promoUniqueRet : UOpNode
 promoUniqueField = (mkStmtNode u9Id clientI64 rTargetId [u11Id] (InstField 0 0 0)).node
 promoUniqueRet   = (mkTermNode u21Id rTargetId [u9Id] InstReturn).node
 
-public export
 promoUniqueFn : FnGraph
 promoUniqueFn =
   MkFnGraph splitFnId "promo_unique_caller" clientI64 rTargetId
     [promoUniqueField, promoUniqueRet]
     [MkRegionNode rTargetId Nothing RgnFnBody [MkBlockArg u11Id (TSum 0) Unique] [] [u9Id] u21Id]
 
-public export
 promoUniqueCallerMod : UIRModule
 promoUniqueCallerMod =
   MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId) promoSums [] [promoNestedFn, promoUniqueFn]
@@ -970,7 +945,6 @@ failing "Mismatch between"
 -- HQ 16:46 / 17:00 / 17:06 UTC: Coupled multi-function revision controls
 -- ---------------------------------------------------------------------------
 
-public export
 ctCallerId, ctWorkerId, ctOtherId, ctFoldGenId, ctFoldRetId : FnId
 ctCallerId  = Builtin.fst (allot emptyBound)
 ctWorkerId  = Builtin.fst (allot (widen emptyBound ctCallerId))
@@ -978,7 +952,6 @@ ctOtherId   = Builtin.fst (allot (widen emptyBound ctWorkerId))
 ctFoldGenId = Builtin.fst (allot (widen emptyBound ctOtherId))
 ctFoldRetId = Builtin.fst (allot (widen emptyBound ctFoldGenId))
 
-public export
 ctArgB, ctArgA, ctSiteB, ctSiteA, ctFld, ctRetC, ctLit10, ctLit20, ctCon, ctRetW : UOpId
 ctArgB  = idAt 0
 ctArgA  = idAt 5
@@ -991,16 +964,13 @@ ctLit20 = idAt 2
 ctCon   = idAt 3
 ctRetW  = idAt 4
 
-public export
 ctRgnC, ctRgnW : RegionId
 ctRgnC = Builtin.fst (allot emptyBound)
 ctRgnW = Builtin.fst (allot (widen emptyBound ctRgnC))
 
-public export
 ctSumDefs : List (Nat, List (List Ty))
 ctSumDefs = [(0, [[clientI64]])]
 
-public export
 ctCallB, ctFldB, ctRetCB, ctTailA, ctLit10Nd, ctConB, ctRetWB, ctLit20Nd, ctRetWA : UOpNode
 ctCallB   = (mkStmtNode ctSiteB (TSum 0) ctRgnC [] (InstCall ctWorkerId) {result = Refl}).node
 ctFldB    = (mkStmtNode ctFld clientI64 ctRgnC [ctSiteB] (InstField 0 0 0)).node
@@ -1012,7 +982,6 @@ ctRetWB   = (mkTermNode ctRetW ctRgnW [ctCon] InstReturn).node
 ctLit20Nd = clientConst64 ctLit20 ctRgnW 20
 ctRetWA   = (mkTermNode ctRetW ctRgnW [ctLit20] InstReturn).node
 
-public export
 ctCallerB, ctCallerA, ctWorkerB, ctWorkerA, ctWorkerWrongConst, ctWorkerRebuilt, ctCallerSecond : FnGraph
 ctCallerB = MkFnGraph ctCallerId "ct_caller" clientI64 ctRgnC
               [ctCallB, ctFldB, ctRetCB]
@@ -1037,7 +1006,6 @@ ctCallerSecond = MkFnGraph ctOtherId "ct_second" (TSum 0) ctRgnC
                (mkTermNode ctRetC ctRgnC [ctSiteB] InstReturn).node]
               [MkRegionNode ctRgnC Nothing RgnFnBody [] [] [ctSiteB] ctRetC]
 
-public export
 ctBeforeMod, ctAfterMod, ctWrongAfterMod : UIRModule
 ctBeforeMod     = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [ctWorkerB, ctCallerB]
 ctAfterMod      = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [ctWorkerA, ctCallerA]
@@ -1135,13 +1103,11 @@ ctDistinctAfter =
   DFCons [ctIdNeq (\case Refl impossible)]
          (DFCons [] DFNil)
 
-public export
 ctCallerPrePack : FnGraph
 ctCallerPrePack = MkFnGraph ctCallerId "ct_caller" clientI64 ctRgnC
                     [(mkTermNode ctSiteB ctRgnC [] (InstTailCall ctWorkerId)).node]
                     [MkRegionNode ctRgnC Nothing RgnFnBody [MkBlockArg ctArgB clientI64 Borrow] [] [] ctSiteB]
 
-public export
 ctDenseCaller : FnGraph
 ctDenseCaller = MkFnGraph ctCallerId "ct_dense" clientI64 ctRgnC
                   [(mkTermNode (idAt 0) ctRgnC [] (InstTailCall ctWorkerId)).node]
@@ -1260,11 +1226,9 @@ ctPosRootAbi lB lA packEq callerSteps =
     (ctPosPlan lB lA packEq callerSteps) SweepClients.ctCallerId Here
 
 -- Positive folds-only ModulePlan (MECaller + MERetire + MERetire + MEGenerate with FoldWorkerOrigin)
-public export
 ctFoldProdId : FnId
 ctFoldProdId = Builtin.fst (allot (widen emptyBound ctFoldRetId))
 
-public export
 ctFoldProdFn, ctFoldGenFn, ctFoldRetFn : FnGraph
 ctFoldProdFn = MkFnGraph ctFoldProdId "ct_fold_prod" (TSum 0) ctRgnW
                  [ctLit10Nd, ctConB, ctRetWB]
@@ -1276,7 +1240,6 @@ ctFoldRetFn  = MkFnGraph ctFoldRetId "ct_fold_ret" clientI64 ctRgnW
                  [ctLit10Nd, (mkTermNode ctRetW ctRgnW [ctLit10] InstReturn).node]
                  [MkRegionNode ctRgnW Nothing RgnFnBody [] [] [ctLit10] ctRetW]
 
-public export
 ctFoldCallerB, ctFoldCallerA : FnGraph
 ctFoldCallerB = MkFnGraph ctCallerId "ct_fold_caller" clientI64 ctRgnC
                   [(mkStmtNode ctSiteB clientI64 ctRgnC [] (InstCall ctFoldRetId) {result = Refl}).node,
@@ -1287,7 +1250,6 @@ ctFoldCallerA = MkFnGraph ctCallerId "ct_fold_caller" clientI64 ctRgnC
                    (mkTermNode ctRetC ctRgnC [ctSiteA] InstReturn).node]
                   [MkRegionNode ctRgnC Nothing RgnFnBody [] [] [ctSiteA] ctRetC]
 
-public export
 ctFoldBeforeMod, ctFoldAfterMod : UIRModule
 ctFoldBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldProdId) ctSumDefs [] [ctFoldCallerB, ctFoldRetFn, ctFoldProdFn]
 ctFoldAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldProdId) ctSumDefs [] [ctFoldCallerA, ctFoldGenFn]
@@ -1342,11 +1304,9 @@ ctPosFoldsOnly lB lA callerObs =
 -- Negative #1: HQ 17:00/17:06 critical soundness control —
 -- different result constant (True vs False) with identical signature, identical graph shape,
 -- and a real tail jump CANNOT satisfy `RunsEquiv` or obtain `CoupledTransferEdit`.
-public export
 wcSumDefs : List (Nat, List (List Ty))
 wcSumDefs = [(0, [[TBool]])]
 
-public export
 wcCallB, wcFldB, wcRetCB, wcTailA, wcLitT, wcLitF, wcConB, wcRetWB, wcRetWA : UOpNode
 wcCallB = (mkStmtNode ctSiteB (TSum 0) ctRgnC [] (InstCall ctWorkerId) {result = Refl}).node
 wcFldB  = (mkStmtNode ctFld TBool ctRgnC [ctSiteB] (InstField 0 0 0)).node
@@ -1358,7 +1318,6 @@ wcConB  = (mkStmtNode ctCon (TSum 0) ctRgnW [ctLit10] (InstCon 0 0 FreshCell)).n
 wcRetWB = (mkTermNode ctRetW ctRgnW [ctCon] InstReturn).node
 wcRetWA = (mkTermNode ctRetW ctRgnW [ctLit20] InstReturn).node
 
-public export
 wcCallerB, wcCallerA, wcWorkerB, wcWorkerA : FnGraph
 wcCallerB = MkFnGraph ctCallerId "wc_caller" TBool ctRgnC
               [wcCallB, wcFldB, wcRetCB]
@@ -1373,7 +1332,6 @@ wcWorkerA = MkFnGraph ctWorkerId "wc_worker" TBool ctRgnW
               [wcLitF, wcRetWA]
               [MkRegionNode ctRgnW Nothing RgnFnBody [] [] [ctLit20] ctRetW]
 
-public export
 wcBeforeMod, wcAfterMod : UIRModule
 wcBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) wcSumDefs [] [wcWorkerB, wcCallerB]
 wcAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) wcSumDefs [] [wcWorkerA, wcCallerA]
@@ -1490,7 +1448,6 @@ ctSecondCallerRejected (bad :: _) = case bad of
   Right (eq, _, _) => absurd (cong (.ordinal) eq)
 
 -- Negative #3: non-tail self-recursive call in worker rejected by NoOtherCallToNode
-public export
 ctSelfNonTailWorker : FnGraph
 ctSelfNonTailWorker =
   MkFnGraph ctWorkerId "ct_self_nontail" (TSum 0) ctRgnW
@@ -1512,7 +1469,6 @@ ctRebuiltSumRejected (_ :: bad :: _) = absurd bad
 
 -- Negative #4b (HQ 17:17): FoldWorkerOrigin rejects a worker that rebuilds the retired sum
 -- and DerivedWorkerOrigin rejects reusing an existing module function id.
-public export
 ctWorkerRebuiltFold : FnGraph
 ctWorkerRebuiltFold =
   MkFnGraph ctFoldProdId "ct_fold_rebuilt" clientI64 ctRgnW

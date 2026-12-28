@@ -66,9 +66,21 @@ banned : List String
 banned = ["Either String", "Maybe String", "SortedMap String", "UOpId = Nat", "RegionId = Nat", "Addr = Nat",
           "believe_me", " assert_total", " assert_smaller"]
 
--- The passes that code outside them may import.
+source : String -> String
+source name = "compiler/uop/src/UOp/" ++ name ++ ".idr"
+
+-- Match the imported module itself, before any local alias.
 entries : List String
-entries = ["Pipeline", "Layout", "STTables", "InlineUtil", "InlineGraph", "TailLoop", "DropSpec", "FrameCycles", "RewritePure", "Rangeify"]
+entries = map ("UOp.Pass." ++) ["Pipeline", "Layout", "STTables", "InlineUtil", "InlineGraph",
+                               "TailLoop", "DropSpec", "FrameCycles", "RewritePure", "Rangeify"]
+
+privatePass : String -> Bool
+privatePass m = m == "UOp.Pass" || (isPrefixOf "UOp.Pass." m && not (elem m entries))
+
+privateImport : List String -> Bool
+privateImport ("import" :: "public" :: m :: _) = privatePass m
+privateImport ("import" :: m :: _) = privatePass m
+privateImport _ = False
 
 -- How many exports of a pass hand out a graph or a module. Any other pass has
 -- none: a new stage goes through the pipeline.
@@ -89,15 +101,19 @@ results (l :: ls) = if not (isPrefixOf "export" l || isPrefixOf "public export" 
       result = tokensOf (unwords (takeWhile (/= "->") (reverse sig)))
   in if any (`elem` ["data", "record"]) (take 3 sig) then results ls else result :: results ls
 
+-- These test-only clients probe internal stages or share evaluator fixtures.
+clients : List String
+clients = map source ["Main", "Schedule/Test", "DecideTest", "Pass/Pipeline/Steps",
+                      "Pass/AegraphTest", "Pass/TestInline", "Pass/TestPipe"]
+
 checkPass : String -> List (Nat, String) -> List Breach
 checkPass path code =
-  if any (\m => isInfixOf m path) ["Test", "Pipeline/Steps.idr", "src/UOp/Main.idr"] then []
-  else if isInfixOf "/UOp/Pass/" path then
+  if elem path clients then []
+  else if any (\ns => path == source ns || isPrefixOf ("compiler/uop/src/UOp/" ++ ns ++ "/") path) ["Pass", "Proofs/Pass"] then
     let n = count (\r => elem "UIRModule" r || elem "FnGraph" r) (results (map snd code))
-        cap = maybe 0 snd (find (\(m, _) => isSuffixOf ("/" ++ m ++ ".idr") path) graphs)
+        cap = maybe 0 snd (find (\(m, _) => path == source ("Pass/" ++ m)) graphs)
     in if n > cap then [Above path "graph export" n cap] else []
-  else [Holds path n l | (n, l) <- code, isPrefixOf "import" l, isInfixOf " UOp.Pass." l,
-        not (any (\m => isSuffixOf ("UOp.Pass." ++ m) l) entries)]
+  else [Holds path n l | (n, l) <- code, privateImport (words l)]
 
 ||| The lines of a source without their texts and comments.
 readCode : String -> IO (Either Breach (List String))
@@ -107,7 +123,7 @@ readCode path = do
 
 checkCore : (String, Nat, Nat) -> IO (List Breach)
 checkCore (name, strings, nats) = do
-  let path = "compiler/uop/src/UOp/" ++ name ++ ".idr"
+  let path = source name
   Right code <- readCode path | Left err => pure [err]
   let toks = concatMap tokensOf code
   pure [Above path word n cap | (word, cap) <- [("String", strings), ("Nat", nats)], let n = count (== word) toks, n > cap]

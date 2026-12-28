@@ -811,7 +811,6 @@ fnEqByUniqueId uniq el1 id1 el2 id2 =
   justInj' (trans (sym (findUniqueFn _ uniq f1 el1 fid id1))
                   (findUniqueFn _ uniq f2 el2 fid id2))
 
-export
 0 batchToCallerOrigEq : {0 before, after : UIRModule} -> {0 steps : List DirectTransferStep} ->
                         {0 st : DirectTransferStep} ->
                         (0 uniqBefore : DistinctFnIds before.fns) ->
@@ -825,7 +824,6 @@ batchToCallerOrigEq uniqBefore inSteps bounds (MkDirectTransferBatch _ _ _ _ _ _
       0 eq = fnEqByUniqueId uniqBefore cert.callerBIn cert.callerBId origIn st.callerOrigId
   in (cert.callerBefore ** (cert.callerBIn, eq))
 
-export
 0 batchToCallerPackedEq : {0 before, after : UIRModule} -> {0 steps : List DirectTransferStep} ->
                           {0 st : DirectTransferStep} ->
                           (0 uniqAfter : DistinctFnIds after.fns) ->
