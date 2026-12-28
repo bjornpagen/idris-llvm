@@ -686,12 +686,3 @@ record TypedFn (0 tenv : TypeEnv) (0 sigs : List FnSig) (0 cenv : ClosEnv) (ph :
   params : List (Ty, OwnershipMode)
   retTy  : Ty
   body   : Region tenv sigs cenv ph [] [] (map Builtin.fst params) [] retTy
-
-public export
-TypedFnBody : TypeEnv -> List FnSig -> ClosEnv -> Phase -> FnSig -> Type
-TypedFnBody tenv sigs cenv ph sig =
-  Region tenv sigs cenv ph [] [] (map Builtin.fst sig.params) [] sig.retTy
-
-public export
-TypedProgram : Phase -> Type
-TypedProgram ph = TypedModule ph TypedFnBody

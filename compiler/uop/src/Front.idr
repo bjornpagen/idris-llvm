@@ -81,22 +81,6 @@ record Interpretation where
   uses : List (FnId, CarrierOutcome)
   kernelOrigin : Maybe KernelSite
 
-public export
-record SiteAccount where
-  constructor MkSiteAccount
-  fn : FnId
-  region : RegionId
-  ordinal : Nat
-  node : UOpId
-  outcome : CarrierOutcome
-
-public export
-record ProgramAccount where
-  constructor MkProgramAccount
-  producers : List (String, Bits64, Bits64, Bits64, Bits64)
-  roots : List1 FnId
-  sites : List SiteAccount
-
 export
 producerKeys : CheckedWorld -> List (String, Bits64, Bits64, Bits64, Bits64)
 producerKeys w = map (mapSnd toWordsLE) (worldInputs w)
@@ -1258,17 +1242,6 @@ namespace Lower
                       src.intent.artifact = EmitKernel (constructKernel spec) ord),
                      (src.intent = intent, src.checkedIn = world)))
 
-  ||| Project ordered producer closure, ordered roots, and per-site carrier
-  ||| accounting for downstream pass pipelines.
-  export
-  programAccount : SourceGraph hw imports -> ProgramAccount
-  programAccount src =
-    let facts = src.interpretation
-        toSite = \(fn, outcome) =>
-          let (_, r, ord, u) = carrierSite outcome
-          in MkSiteAccount fn r ord u outcome
-    in MkProgramAccount facts.producers src.input.mod.roots (map toSite facts.uses)
-
   ||| Sealed admission constructor verifying worker reservation bounds, dense
   ||| numbering, distinct linker labels, ordered roots, and (for libraries)
   ||| IDRC export table order & arity. Returns `AdmittedSource` directly.
@@ -1396,18 +1369,6 @@ namespace Lower
         pure (deriveKernelOriginFromTree world env owner pm rawTree raw path)
       go _ _ = pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration must be a nullary pattern-matching definition"))))
 
-  ||| Sole Core issuer deriving a sealed `KernelOrigin` from installed-package
-  ||| producers in `world` and the actual `PMDef _ [] source` body.
-  deriveKernelOrigin :
-    (world : CheckedWorld) ->
-    {0 gd : GlobalDef} ->
-    (owner : Declaration world gd) ->
-    (path : String) ->
-    Core (Either FrontErr (DerivedKernel world owner))
-  deriveKernelOrigin world owner path = do
-    Right env <- resolveKernelEnv world path | Left err => pure (Left err)
-    deriveKernelOriginWithEnv world env owner path
-
   ||| End-to-end sealed derivation & admission reusing a `KernelEnv` resolved
   ||| once per `CheckedWorld`. Returns dependent `(ord, spec, intent, ck,
   ||| AdmittedKernel)` directly without redeciding record equality.
@@ -1433,25 +1394,6 @@ namespace Lower
       Left err => pure (Left err)
       Right admitted => pure (Right (ord ** spec ** intent ** (ck ** admitted)))
 
-  ||| End-to-end sealed declaration derivation and admission matching A8's
-  ||| `UOp.Schedule.Contraction` / `Array.Device` contract.
-  export
-  deriveAndAdmitKernel :
-    (world : CheckedWorld) ->
-    {0 gd : GlobalDef} ->
-    (owner : Declaration world gd) ->
-    (mkIntent : (ord : KernelOrder) -> (spec : KernelConstruction) ->
-                Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
-                       (\intent => intent.artifact = EmitKernel (constructKernel spec) ord)) ->
-    (path : String) ->
-    Core (Either FrontErr
-      (ord : KernelOrder ** spec : KernelConstruction **
-       intent : Execution (kernelHardware ord) UOp.ExtSym.noImports **
-       (ck : ConstructedKernel spec ** AdmittedKernel ord spec intent world)))
-  deriveAndAdmitKernel world owner mkIntent path = do
-    Right env <- resolveKernelEnv world path | Left err => pure (Left err)
-    deriveAndAdmitKernelWithEnv world env owner mkIntent path
-
   ||| Exact-match issuer for external requests supplying an independent
   ||| `(ord, spec)`: rejects unauthorized producers, rogue `fpContractStrict`,
   ||| swapped same-signature declarations, swapped target/order, or
@@ -1468,7 +1410,8 @@ namespace Lower
     (path : String) ->
     Core (Either FrontErr (AdmittedKernel ord spec intent world))
   deriveAndAdmitExactKernel world owner ord spec intent intentEq path = do
-    Right (foundOrd ** foundSpec ** Element (ck, origin) localRoot) <- deriveKernelOrigin world owner path
+    Right env <- resolveKernelEnv world path | Left err => pure (Left err)
+    Right (foundOrd ** foundSpec ** Element (ck, origin) localRoot) <- deriveKernelOriginWithEnv world env owner path
       | Left err => pure (Left err)
     case (decEqKernelOrder foundOrd ord, decEqKernelConstruction foundSpec spec) of
       (Yes Refl, Yes Refl) => pure (admitKernel world owner localRoot (kernelSiteOf owner) spec ord ck origin intent intentEq path)
