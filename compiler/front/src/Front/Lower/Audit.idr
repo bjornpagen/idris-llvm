@@ -16,6 +16,7 @@ import Core.Name.Scoped
 import Core.Termination
 import Core.TT
 import Core.TT.Primitive
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -32,6 +33,7 @@ import Idris.Syntax.Pragmas
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
 import Parser.Lexer.Pragma
+import UOp.Id
 
 %default covering
 

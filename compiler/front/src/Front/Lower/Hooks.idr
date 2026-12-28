@@ -238,8 +238,10 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
             cause = if trusted || isNothing bound then CrashPremiseFalse else CrashIndexOutOfBounds
         case (trusted && inertX, evalClosedNat (substStaticEnv lenv xTm) >>= finLiteral expTy bound) of
           (True, Just cv) => ok (emitConst cv b0)
-          _ => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b1) =>
-                 coerceBig cause bound u (if trusted || checked then b1 else remember (Coordinate (fcToLoc fc) bound) u b1)
+          _ => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b1) => do
+                 st <- get LSt
+                 let mark = not (trusted || checked) && isUserFC st.userMods fc
+                 coerceBig cause bound u (if mark then remember (Coordinate (fcToLoc fc) bound) u b1 else b1)
       _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinNatToFin => case args of
       [xTm, nTm] => lowerMaybeFin "Data.Fin.natToFin" nTm xTm False

@@ -77,19 +77,24 @@ issueProviders inputs world = do
       rustLeaves = concatMap (.leaves) (maybe [] (.providers) inputs.bindings)
   sealProviders world inputs.leaves rustLeaves userMods hooks
 
-findBody : (ws : List BuiltBody) -> (info : FnInfo) -> Maybe (Any (\w => bodyInfo w = info) ws)
+-- Resolve every export, but do not allocate the path to its worker.
+findBody : (ws : List BuiltBody) -> (info : FnInfo) -> Maybe (Proven (Any (\w => bodyInfo w = info) ws))
 findBody [] _ = Nothing
 findBody (w :: ws) info = case decEqFnInfo (bodyInfo w) info of
-  Yes eq => Just (Here eq)
-  No _   => There <$> findBody ws info
+  Yes eq => Just (Because (Here eq))
+  No _   => do Because later <- findBody ws info
+               pure (Because (There later))
 
-findAttached : {0 image : ImageKind} -> (ws : List BuiltBody) -> (plan : Adapters image) -> Maybe (attached ws plan)
-findAttached _ RunAction = Just ()
+findAttached : {0 image : ImageKind} -> (ws : List BuiltBody) -> (plan : Adapters image) -> Maybe (Proven (attached ws plan))
+findAttached _ RunAction = Just (Because ())
 findAttached ws (Operations _ more) = go more
   where
-    go : (ops : List (FnInfo, List ClosHandle, Ty)) -> Maybe (All (\op => Any (\w => bodyInfo w = fst op) ws) ops)
-    go [] = Just []
-    go ((info, _, _) :: rest) = [| findBody ws info :: go rest |]
+    go : (ops : List (FnInfo, List ClosHandle, Ty)) -> Maybe (Proven (All (\op => Any (\w => bodyInfo w = fst op) ws) ops))
+    go [] = Just (Because [])
+    go ((info, _, _) :: rest) = do
+      Because here <- findBody ws info
+      Because later <- go rest
+      pure (Because (here :: later))
 
 unzipAll : {0 p : a -> Type} -> (xs : List (Subset a p)) -> Subset (List a) (All p)
 unzipAll [] = Element [] []
@@ -319,7 +324,7 @@ lowerModule inputs world entry path providers = do
             | Left err => failE err
           Just signatures <- pure (closureSignatures stFin.closTable)
             | Nothing => failE (ErrInternal (bodyGraph (head wrappers)).fnName Misfit)
-          Just targets <- pure (findAttached (worker :: support) plan)
+          Just (Because targets) <- pure (findAttached (worker :: support) plan)
             | Nothing => failE (ErrInternal path Misfit)
           let finSums = sumInfosMap stFin.sumReg
               allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values finSums)
