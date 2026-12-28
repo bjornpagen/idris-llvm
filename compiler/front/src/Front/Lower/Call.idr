@@ -1074,16 +1074,15 @@ lowerMonoCall m cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
   let sArgs = mapMaybe (stepKey . snd) params.steps
       emitFallback : Core (Either FrontErr (CallOut m))
       emitFallback = do
-        b1 <- noteTransport gdef callArgs lenv raw
-        Right (resUid, b2) <- pure (emitCall (fcToLoc fc) fnInfo aUids b1) | Left err => failE err
+        Right (resUid, b2) <- pure (emitCall (fcToLoc fc) fnInfo aUids raw) | Left err => failE err
         ignore (cb.cbRecordPureCall resUid fullN callArgs sArgs lenv aUids fnInfo.retTy b2)
         applyAndCoerce m cb fc lenv resUid fnInfo.retTy extraArgs expTy b2
-  in case extraArgs of
+  in flip bindL (noteTransport m gdef.location gdef callArgs lenv) $ case extraArgs of
     [] => case tailCompat m raw fnInfo.retTy expTy of
       DirectTail Refl =>
         bindL (cb.cbTryRewriteTail fc fullN callArgs sArgs lenv aUids fnInfo.retTy raw) $ \case
           Just end => ok end
-          Nothing  => do b1 <- noteTransport gdef callArgs lenv raw; ok (TailTo fnInfo aUids, b1)
+          Nothing  => ok (TailTo fnInfo aUids, raw)
       CoerceValue =>
         bindL (cb.cbTryRewriteExpr fc fullN callArgs sArgs lenv aUids fnInfo.retTy raw) $ \case
           Just (rwUid, b2) => map (liftCallOut m) <$> coerceUnionVal fc rwUid fnInfo.retTy expTy b2
@@ -1123,17 +1122,6 @@ finLimit env ty = do
 missingPassage : FC -> Name -> Core (Either FrontErr a)
 missingPassage fc n = failE (refuse RefType fc ("cannot establish the value transported by " ++ show n)
   "use one runtime payload and a direct projection through erased evidence")
-
--- A passage can return an existing SSA value or transfer directly to
--- another function. Mark the value where it leaves the passage, never
--- an instruction guessed before lowering its operand.
-markPassage : (m : CallDest) -> Loc -> CallOut m -> CallOut m
-markPassage DestExpr loc (u, b) = (u, remember (Transport loc) u b)
-markPassage DestTail loc (exit, b) =
-  if returnsFromFn b then (exit, rememberResult (ReturnedTransport loc) b)
-  else case exit of
-    YieldValue u => (exit, remember (Transport loc) u b)
-    _ => (exit, b)
 
 -- The declaration supplies the direction, including for a reversed rewrite.
 -- Evaluate the value once in its original representation, before applying
@@ -1252,9 +1240,8 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
                   | Just path =>
                       let decl = call.callee.location
                           blame = if isUserFC site.userMods decl then decl else fc
-                      in bindL (lowerPassage dm cb blame fullN path actuals extra lenv targetTy b0) $ \result => do
-                        Just (Transport loc) <- transportSite blame call.callee actuals lenv | _ => ok result
-                        ok (markPassage dm loc result)
+                      in bindL (lowerPassage dm cb blame fullN path actuals extra lenv targetTy b0)
+                               (noteTransport dm blame call.callee actuals lenv)
                 let ordinary : Core (Either FrontErr (CallOut dm))
                     ordinary =
                       bindL (partitionCallArgs {target=toMaybe (isNil extra) call.callee} fc ar call.callee actuals lenv) $ \(ps, rt) =>

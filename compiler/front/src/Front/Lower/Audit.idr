@@ -281,8 +281,9 @@ finiteInput : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)}
 finiteInput env arg = do
   (Ref _ Func n, args) <- pure (unwindApp arg) | _ => pure arg
   full <- toFullNames n
-  Just gd <- lookupCtxtExact full (!(get Ctxt)).gamma | Nothing => pure arg
-  Just path <- passage full gd | Nothing => pure arg
+  Just call <- fileCall full | Nothing => pure arg
+  Nothing <- pure call.selection | Just _ => pure arg
+  Just path <- passage full call.callee | Nothing => pure arg
   Just (src, value, dst) <- pure (crossing path args) | Nothing => pure arg
   s <- normaliseHead (substStaticEnv env src)
   d <- normaliseHead (substStaticEnv env dst)
@@ -291,7 +292,6 @@ finiteInput env arg = do
 -- Recognize witnesses whose only constructor identifies two indices,
 -- including user-defined equalities. A normal erased parameter transports
 -- nothing, even when supplied by a partial definition.
-export
 transportSite : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                 FC -> GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe Origin)
 transportSite fc gd args env = go gd.type args
@@ -328,9 +328,18 @@ transportSite fc gd args env = go gd.type args
     go (Bind _ _ (Pi {}) sc) (_ :: rest) = go sc rest
     go _ _ = pure Nothing
 
+-- A rewrite can return an existing value without emitting a call. An
+-- existing value stays unmarked when only the function result is retyped.
 export
 noteTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                GlobalDef -> List (Term vars) -> LocalEnv vars -> FnBuilder -> Core FnBuilder
-noteTransport gd args env b = do
-  Just site <- transportSite gd.location gd args env | Nothing => pure b
-  pure (rememberResult site b)
+                (m : CallDest) -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars ->
+                CallOut m -> Core (Either FrontErr (CallOut m))
+noteTransport m fc gd args env result = do
+  Just (Transport loc) <- transportSite fc gd args env | _ => ok result
+  case m of
+    DestExpr => let (u, b) = result in ok (u, remember (Transport loc) u b)
+    DestTail => let (exit, b) = result in
+      if returnsFromFn b then ok (exit, rememberResult (ReturnedTransport loc) b)
+      else case exit of
+        YieldValue u => ok (exit, remember (Transport loc) u b)
+        _ => ok result

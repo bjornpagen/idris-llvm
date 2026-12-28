@@ -714,8 +714,8 @@ mutual
                 Core (Either FrontErr (CallOut m))
       execute loc gdef callArgs info actuals = do
         let ordinary = bindL (lowerRtArgList cb loc actuals (map fst info.paramTys) b0) $ \(ids, raw) => do
-                          b1 <- noteTransport gdef callArgs lenv raw
-                          finishCallDest m loc info ids innerTy b1
+                          bindL (finishCallDest m loc info ids innerTy raw)
+                                (noteTransport m gdef.location gdef callArgs lenv)
         case (actuals, info.paramTys) of
           ([RtExpr env action], [_]) => do
             let (Ref rfc Func n, supplied) = unwindApp action | _ => ordinary
