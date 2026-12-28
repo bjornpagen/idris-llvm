@@ -9,6 +9,7 @@ unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$root/tools/toolchain.sh"
 : "${timeout_cmd:?$timeout_missing}"
+: "${date_cmd:?need coreutils date}"
 : "${mv_tool:?need coreutils mv}"
 : "${IDRIS_LLVM_HOSTED:?run ./dev build to publish the hosted compiler}"
 : "${sha256_tool:?need coreutils sha256sum}" "${sort_tool:?need coreutils sort}"
@@ -81,24 +82,45 @@ snapshot() {
   compiler_plan "$run" || { echo "invalid compiler plan" >&2; exit 1; }
 }
 
+# Append before propagating failure so a partial self-host has the same
+# index as a complete one. Paths are relative to this run, outside parity.
+printf 'stage\tstep\tprogram\toutcome\tstatus\tstart_epoch_us\twall_us\tmemory_metric\tpeak_kib\ttrace\n' > "$run/phases.tsv"
+record_phase() {
+  finished=$("$date_cmd" +%s%6N) || return 1
+  wall=$((finished - started))
+  seconds=$((finished / 1000000 - started / 1000000))
+  echo "$seconds" > "$log-seconds" || return 1
+  peak=-
+  if [ -s "$log-kib" ]; then read -r peak < "$log-kib" || peak=-; fi
+  if [ "$trace" != - ] && [ ! -s "$run/$trace" ]; then trace=missing; fi
+  echo "${out##*/} $label $1 $status in ${seconds}s, $memory_metric $peak KiB"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "${out##*/}" "$label" "${program#"$run"/}" "$1" "$status" "$started" "$wall" \
+    "$memory_metric" "$peak" "$trace" >> "$run/phases.tsv"
+}
+
 # Measure the process inside timeout, and forward signals to its group.
 phase() {
   label=$1
-  shift
+  program=$2
+  shift 2
   log=$out/$label
-  started=$(date +%s)
+  trace=-
+  if [ "$program" = "$prev/idris-llvm" ]; then
+    trace=${out##*/}/$label.trace.json
+    set -- "--time-trace=$run/$trace" "$@"
+  fi
+  started=$("$date_cmd" +%s%6N)
   "$timeout_cmd" -k 10 3600 sh -c '. "$0"; peak_memory "$@"' \
-    "$run/host.sh" "$log-kib" "$@" > "$log-stdout" 2> "$log-stderr" &
+    "$run/host.sh" "$log-kib" "$program" "$@" > "$log-stdout" 2> "$log-stderr" &
   child=$!
-  trap 'kill -TERM "$child" 2>/dev/null || :; wait "$child" || :; exit 1' HUP INT TERM
   status=0
+  trap 'kill -TERM "$child" 2>/dev/null || :; wait "$child" || status=$?; record_phase interrupted || :; exit 1' HUP INT TERM
   wait "$child" || status=$?
   trap - HUP INT TERM
-  seconds=$(($(date +%s) - started))
-  echo "$seconds" > "$log-seconds"
-  echo "${out##*/} $label exited $status in ${seconds}s, $memory_metric $(cat "$log-kib") KiB"
+  record_phase exited || echo "failed to record $log" >&2
   if [ "$status" -ne 0 ]; then
-    tail -30 "$log-stderr" >&2
+    tail -30 "$log-stderr" >&2 || :
     exit "$status"
   fi
 }
@@ -107,7 +129,7 @@ compile() {
   name=$1
   main=$2
   shift 2
-  phase "$name" "$prev/idris-llvm" --time-trace="$out/$name.trace.json" --tool-processes="$ncpu" --no-lto-cache --stats \
+  phase "$name" "$prev/idris-llvm" --tool-processes="$ncpu" --no-lto-cache --stats \
     --source-dir "$PWD" --prefix "$IDRIS2_PREFIX" "$@" --save-request="$out/$name.uirm" "$PWD/$main" -o "$out/$name"
 }
 
@@ -128,7 +150,7 @@ stage() {
   cp -R "$run/packages" "$out/packages"
   cd "$out/packages"
   while read -r pkg; do
-    phase "$pkg" "$prev/idris-llvm" --time-trace="$out/$pkg.trace.json" --prefix "$IDRIS2_PREFIX" \
+    phase "$pkg" "$prev/idris-llvm" --prefix "$IDRIS2_PREFIX" \
       --install-pkg "$pkg/$pkg.ipkg" </dev/null
     metadata=$(find "$IDRIS2_PREFIX" -name "$pkg.ipkg" -type f)
     [ -s "$metadata" ] || { echo "missing installed manifest for $pkg" >&2; exit 1; }
