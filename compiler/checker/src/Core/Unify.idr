@@ -1657,7 +1657,7 @@ retryGuess mode smode (hid, (loc, hname))
                           Gave (Found tm) end =>
                             do adopt [] end
                                logTermNF "unify.retry" 5 ("Solved " ++ show hname) Env.empty tm
-                               resolveDef def defaultPI tm
+                               resolveDef def (MkPMDefInfo SolvedSearch False) tm
                           -- Here, where the search is retried or refused, a
                           -- repeat is the failure it stands for.
                           Gave (Repeated r) _ => failed rig def

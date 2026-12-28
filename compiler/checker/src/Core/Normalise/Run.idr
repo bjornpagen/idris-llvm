@@ -422,7 +422,8 @@ unfolds defs opts res = case opts.unfolding of
   ByVisibility => visibleIn defs res
   KeepsAssertions => visibleIn defs res && not (asserts res)
   TotalDefinitions => case res.definition of
-    PMDef (MkPMDefInfo (SolvedHole _) _) _ _ => not res.isEscapeHatch
+    PMDef info _ _ => if isSolution info.holeInfo then not res.isEscapeHatch
+                       else isTrustedTotal res && not (asserts res)
     Builtin BelieveMe => False
     Builtin Crash => False
     Builtin _ => not res.isEscapeHatch && case res.totality.isCovering of IsCovering => True; _ => False

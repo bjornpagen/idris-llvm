@@ -536,11 +536,13 @@ export
 TTC HoleInfo where
   toBuf NotHole = tag 0
   toBuf (SolvedHole n) = do tag 1; toBuf n
+  toBuf SolvedSearch = tag 2
 
   fromBuf
       = case !getTag of
              0 => pure NotHole
              1 => SolvedHole <$> fromBuf
+             2 => pure SolvedSearch
              _ => corrupt "HoleInfo"
 
 export
@@ -1183,7 +1185,7 @@ frozenGlobal : {auto b : BinCursor} -> {auto sp : Spelling} ->
                Context -> GlobalDef -> Core (FrozenTerms, (Pos [], Core (), CoveringAt))
 frozenGlobal gam gdef
     = do let keep = case gdef.definition of
-                      PMDef (MkPMDefInfo (SolvedHole _) _) _ _ => True
+                      PMDef info _ _ => isSolution info.holeInfo || isUserName gdef.fullname
                       _ => isUserName gdef.fullname
          let ty = if keep then gdef.type else Erased (location gdef) Placeholder
          defAt <- frozenDefinition gam (fullname gdef) (definition gdef)

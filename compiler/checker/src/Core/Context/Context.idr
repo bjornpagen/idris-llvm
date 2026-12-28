@@ -44,6 +44,14 @@ public export
 data HoleInfo
         = NotHole
         | SolvedHole Nat
+        | SolvedSearch
+
+-- Both kinds substitute their solution. Only a unification hole can be
+-- assigned again. Search has already committed to a dictionary.
+public export
+isSolution : HoleInfo -> Bool
+isSolution NotHole = False
+isSolution _ = True
 
 public export
 record PMDefInfo where

@@ -310,8 +310,8 @@ getSaveDefs scratch defs atotal = collect NameMap.empty (keys defs.toSave) []
               tree <- treeOf body
               -- A hole reached only through a constructor telescope has no
               -- enclosing function to record its calls and assertions.
-              let entry = case (info.holeInfo, d.refersToM) of
-                    (SolvedHole _, Nothing) =>
+              let entry = case (isSolution info.holeInfo, d.refersToM) of
+                    (True, Nothing) =>
                       { refersToM := Just (NameMap.toList (CaseTree.addRefs atotal NameMap.empty tree)) } d
                     _ => d
               pure (entry, keys (CaseTree.getMetas tree))
