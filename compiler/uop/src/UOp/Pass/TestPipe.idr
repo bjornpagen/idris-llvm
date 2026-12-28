@@ -331,9 +331,11 @@ mainFg = MkFnGraph 9 "idris_main" TUnit 0
 public export
 mkFullPipelineDemoMod : UIRModule
 mkFullPipelineDemoMod =
-  moduleOf mainFg.fnId listSums [MkClosSig [(i64Ty, Borrow)] i64Ty]
-       [applyAdderFg, checkedStepFg, buildRangeFg, incHdFg, keepOddFg, sumListFg,
-        staticCellFg, fibFg, arrayPipeFg, mainFg]
+  -- The evaluator invokes these entries directly, independently of idris_main.
+  let roots = mainFg.fnId ::: map (.fnId) [arrayPipeFg, fibFg, keepOddFg, buildRangeFg, sumListFg]
+      fns = [applyAdderFg, checkedStepFg, buildRangeFg, incHdFg, keepOddFg, sumListFg,
+             staticCellFg, fibFg, arrayPipeFg, mainFg]
+  in MkUIRModule roots (spanning (.fnId) emptyBound fns) listSums [MkClosSig [(i64Ty, Borrow)] i64Ty] fns
 
 mutualCalls : UIRModule -> Tested (List String)
 mutualCalls m = do
@@ -393,7 +395,9 @@ pipeline m = do
 -- Promotion checks again only the bodies it edits, and that answers for the whole module.
 promotion : Tested (List String)
 promotion = do
-  let m = moduleOf staticCellFg.fnId listSums [] [buildRangeFg, staticCellFg, fibFg]
+  let roots = staticCellFg.fnId ::: [buildRangeFg.fnId, fibFg.fnId]
+      fns = [buildRangeFg, staticCellFg, fibFg, checkedStepFg]
+      m = MkUIRModule roots (spanning (.fnId) emptyBound fns) listSums [] fns
   src <- fixture ProgramImage "promotion" m
   arrays <- assertOk "array program" (prepareArrays OptNotesOff targetAppleM6 noImports src)
   linked <- assertOk "admit three bodies" (checkLinked PhPostArrays noImports (arrayBody arrays).mod)
@@ -407,7 +411,9 @@ promotion = do
   let changed = [g.fnName | (f, g) <- zip base.fns cells.promoted.fns, f /= g]
       whole = map (\r => map (const ()) (verifyModule PhPostArrays noImports (revisedModule (arrayBody arrays).mod r))) edits
   traverse id
-    [ assertEq "only the closed cell is promoted" (["mk_static_cell"], 1) (changed, cells.promotedCount)
+    [ assertEq "keep caller-visible bodies and delete the uncalled private one"
+        (True, False) (all (\r => any (\f => r == f.fnId) base.fns) roots, any (\f => f.fnId == checkedStepFg.fnId) base.fns)
+    , assertEq "only the closed cell is promoted" (["mk_static_cell"], 1) (changed, cells.promotedCount)
     , assertEq "a revision holds the edited body and no other" [["fib"], ["fib"]] (map (map (.fnName) . (.pending)) edits)
     , assertEq "its check answers like the whole one" (whole, [True, False])
         (map (\r => map (const ()) (checkRevision PhPostArrays noImports (arrayBody arrays).mod linked r)) edits, map isRight whole) ]

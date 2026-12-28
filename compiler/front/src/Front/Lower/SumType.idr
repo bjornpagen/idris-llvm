@@ -1026,20 +1026,23 @@ mutual
                      {0 vs : Scope} -> (sub : SubstEnv vs []) ->
                      (tm : Term vs) -> (fts : List Ty) ->
                      LowerM {world} (TelescopeFields world reg bMap pos sub tm fts)
-  certifyTelescope _ reg tbl fc pos sub tm [] = case checkBoolEq (isPiTerm tm) of
-    Left noMore => ok (TFieldsDone noMore)
-    Right _ => failE (refuse RefType fc "constructor telescope has more live fields than lowered layout" "report internal sum layout mismatch")
-  certifyTelescope bMap reg tbl fc pos sub tm (fTy :: rest) = case tm of
-    Bind bfc x (Pi bfc2 rig info dom) sc =>
-      case checkBoolEq (isErased rig) of
-        Right erEq =>
-          bindL (certifyTelescope bMap reg tbl fc (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc (fTy :: rest)) $ \tl =>
-            ok (TFieldsSkip erEq tl)
-        Left liveEq =>
+  -- A trailing proof is a binder even after the last physical field.
+  certifyTelescope bMap reg tbl fc pos sub (Bind _ _ (Pi _ rig _ dom) sc) fields =
+    case checkBoolEq (isErased rig) of
+      Right erEq =>
+        bindL (certifyTelescope bMap reg tbl fc (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc fields) $ \tl =>
+          ok (TFieldsSkip erEq tl)
+      Left liveEq => case fields of
+        [] => failE (refuse RefType fc "constructor telescope has more live fields than lowered layout" "report internal sum layout mismatch")
+        fTy :: rest =>
           bindL (certifyField bMap [] [] reg tbl fc pos (instantiateAll sub dom) fTy) $ \fEv =>
           bindL (certifyTelescope bMap reg tbl fc (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest) $ \tl =>
             ok (TFieldsLive liveEq fEv tl)
-    _ => failE (refuse RefType fc "constructor telescope ended before lowered field list" "report internal sum layout mismatch")
+  certifyTelescope _ _ _ fc _ _ tm [] = case checkBoolEq (isPiTerm tm) of
+    Left noMore => ok (TFieldsDone noMore)
+    Right _ => failE (refuse RefType fc "constructor telescope has more live fields than lowered layout" "report internal sum layout mismatch")
+  certifyTelescope _ _ _ fc _ _ _ (_ :: _) =
+    failE (refuse RefType fc "constructor telescope ended before lowered field list" "report internal sum layout mismatch")
 
   certifyCtor : {0 world : CheckedWorld} -> (reg : SumRegistry world) -> ClosTable -> FC ->
                 (keyArgs : List ClosedTerm) -> (dc : Name) -> Maybe (List Ty) ->
