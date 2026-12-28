@@ -288,13 +288,12 @@ lowerModule inputs world entry path providers = do
     Nothing => failE (refuse RefUnsupported EmptyFC ("no entry point `main` found in module " ++ show mainMod)
                         "define `main : IO ()` in the main module")
     Just (mainDef ** owner) => do
-      Yes localRoot <- pure (decEq (producerModule owner == mainMod) True)
+      Yes localRoot <- pure (decEq (producerModule owner == worldRoot world) True)
         | No _ => failE (refuse RefUnsupported mainDef.location "entry belongs to a dependency" "define it in the root module")
       Right () <- auditSource mainMod mainDef | Left err => failE err
       Right () <- (case entry of Library {} => ok (); Program => auditMain mainMod (declarationName owner) mainDef)
         | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          image = entryImage entry
       bds <- newRef Bds (the (SortedMap FnId (Subset BuiltBody (Accounted world))) SortedMap.empty)
       let addSupport : (b : BuiltBody) -> (0 acc : SupportBody world b) -> Core ()
           addSupport body acc = update Bds (SortedMap.insert (bodyGraph body).fnId (Element body (supportReceipt acc)))
@@ -304,7 +303,7 @@ lowerModule inputs world entry path providers = do
                                ("checked rewrite rule rejected: " ++ show rej)
                                "fix or remove the invalid --rewrite-rule declaration")
       rw <- newRef RW (initRewriteSession (if intent.improve then rwRules else emptyRuleSet))
-      bindL (specialize world bds rw (executes image) mainDef owner RootBody mainDef.location Nothing LNil []) $ \(Element worker source) =>
+      bindL (specialize world bds rw (executes (entryImage entry)) mainDef owner RootBody mainDef.location Nothing LNil []) $ \(Element worker source) =>
         bindL (adapters world bds rw mainDef.location entry worker) $ \plan =>
         bindL (lowerPendingPolySites world bds rw) $ \() => do
           Right () <- auditAfterLower mainMod mainDef | Left err => failE err
@@ -326,7 +325,7 @@ lowerModule inputs world entry path providers = do
           case checkMutableCycles entry mainDef.location finSums allFns of
             Left err => failE err
             Right () =>
-              pure (admitTranslation inputs.leaves world intent image path owner localRoot
+              pure (admitTranslation inputs.leaves world (execution inputs) (entryImage entry) path owner localRoot
                                         worker source support (workerReceipt source :: workers) plan targets
                                         stFin.nextFn wrappers bodies
                                         (MkUIRModule (map (\w => (bodyGraph w).fnId) wrappers) end allSums signatures allFns)

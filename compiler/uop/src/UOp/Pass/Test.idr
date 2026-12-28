@@ -220,6 +220,10 @@ layoutChecks = do
       ctor = \s, c => maybe (Left (Refused "missing constructor" c)) Right (findCtor c s)
       slots : CtorLayout -> List (Nat,Nat,Nat,Bool)
       slots = map (\s => (s.logicalIdx,s.byteOffset,s.byteSize,s.isDmpPtr)) . ctorFields
+      byte : String -> SumRepr -> SumLayoutInfo -> Tested String
+      byte = \label, expected, s =>
+        let size = sumReprSizeAlign s.repr
+        in assertEq label (expected,1,A1,False) (s.repr,size.byteSize,size.align,s.needsRC)
   [voidTy, unit, boolean, ordering, opt, file, mixed, ordered, eitherTy, inlineOpt,
    nullOpt, inlineProd, inlineEither, maybeFin5, maybeMaybeFin5, eitherFin5Fin10,
    packedTuple, maybePackedTuple, maybeFin256, middle] <- traverse fetch (the (List Nat) ([0..18] ++ [29]))
@@ -253,21 +257,14 @@ layoutChecks = do
     , assertEq "unboxed inline either"
         (SLInlineEither TStr 0 TStr 0 (MkSizeAlign 16 A8), True)
         (inlineEither.repr, inlineEither.needsRC)
-    , assertEq "1-byte niche Maybe (Fin 5)"
-        (SLScalarNiche 0 1 0 (TFin 5) W8 5, MkSizeAlign 1 A1, False)
-        (maybeFin5.repr, sumReprSizeAlign maybeFin5.repr, maybeFin5.needsRC)
-    , assertEq "1-byte nested Maybe (Maybe (Fin 5))"
-        (SLScalarNiche 0 1 0 (TSum 13) W8 6, MkSizeAlign 1 A1, False)
-        (maybeMaybeFin5.repr, sumReprSizeAlign maybeMaybeFin5.repr, maybeMaybeFin5.needsRC)
-    , assertEq "1-byte scalar Either (Fin 5) (Fin 10)"
-        (SLScalarEither (TFin 5) 0 5 (TFin 10) 0 W8 15, MkSizeAlign 1 A1, False)
-        (eitherFin5Fin10.repr, sumReprSizeAlign eitherFin5Fin10.repr, eitherFin5Fin10.needsRC)
-    , assertEq "1-byte bit-packed (Fin 4, Fin 8, Bool)"
-        (SLBitPacked [(0, TFin 4, 0, 2), (1, TFin 8, 2, 3), (2, TBool, 5, 1)] W8 6, MkSizeAlign 1 A1, False)
-        (packedTuple.repr, sumReprSizeAlign packedTuple.repr, packedTuple.needsRC)
-    , assertEq "1-byte niche Maybe (Fin 4, Fin 8, Bool)"
-        (SLScalarNiche 0 1 0 (TSum 16) W8 64, MkSizeAlign 1 A1, False)
-        (maybePackedTuple.repr, sumReprSizeAlign maybePackedTuple.repr, maybePackedTuple.needsRC)
+    , byte "1-byte niche Maybe (Fin 5)" (SLScalarNiche 0 1 0 (TFin 5) W8 5) maybeFin5
+    , byte "1-byte nested Maybe (Maybe (Fin 5))" (SLScalarNiche 0 1 0 (TSum 13) W8 6) maybeMaybeFin5
+    , byte "1-byte scalar Either (Fin 5) (Fin 10)"
+        (SLScalarEither (TFin 5) 0 5 (TFin 10) 0 W8 15) eitherFin5Fin10
+    , byte "1-byte bit-packed (Fin 4, Fin 8, Bool)"
+        (SLBitPacked [(0, TFin 4, 0, 2), (1, TFin 8, 2, 3), (2, TBool, 5, 1)] W8 6) packedTuple
+    , byte "1-byte niche Maybe (Fin 4, Fin 8, Bool)"
+        (SLScalarNiche 0 1 0 (TSum 16) W8 64) maybePackedTuple
     , assertEq "2-byte inline option Maybe (Fin 256) (no spare niche in u8)"
         (SLInlineOption 0 1 [(0, TInt W8 Unsigned)] (MkSizeAlign 2 A1), False)
         (maybeFin256.repr, maybeFin256.needsRC)
