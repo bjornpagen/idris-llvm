@@ -7,6 +7,7 @@ module Front.Lower
 import Algebra
 import Core.Case.CaseTree
 import Core.Context
+import Core.Context.Log
 import Core.Core
 import Core.FC
 import Core.Name
@@ -290,8 +291,9 @@ lowerModule inputs world entry path providers = do
     Just (mainDef ** owner) => do
       Yes localRoot <- pure (decEq (producerModule owner == worldRoot world) True)
         | No _ => failE (refuse RefUnsupported mainDef.location "entry belongs to a dependency" "define it in the root module")
-      Right () <- auditSource mainMod mainDef | Left err => failE err
-      Right () <- (case entry of Library {} => ok (); Program => auditMain mainMod (declarationName owner) mainDef)
+      Right () <- traceCore "front.audit_source" "front" [] (bindL (auditSource mainMod mainDef) $ \() => case entry of
+        Library {} => ok ()
+        Program => auditMain mainMod (declarationName owner) mainDef)
         | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
       bds <- newRef Bds (the (SortedMap FnId (Subset BuiltBody (Accounted world))) SortedMap.empty)
@@ -303,10 +305,12 @@ lowerModule inputs world entry path providers = do
                                ("checked rewrite rule rejected: " ++ show rej)
                                "fix or remove the invalid --rewrite-rule declaration")
       rw <- newRef RW (initRewriteSession (if intent.improve then rwRules else emptyRuleSet))
-      bindL (specialize world bds rw (executes (entryImage entry)) mainDef owner RootBody mainDef.location Nothing LNil []) $ \(Element worker source) =>
-        bindL (adapters world bds rw mainDef.location entry worker) $ \plan =>
-        bindL (lowerPendingPolySites world bds rw) $ \() => do
-          Right () <- auditAfterLower mainMod mainDef | Left err => failE err
+      bindL (traceCore "front.specialize" "front" [] $
+             specialize world bds rw (executes (entryImage entry)) mainDef owner RootBody mainDef.location Nothing LNil []) $ \(Element worker source) =>
+        bindL (traceCore "front.adapters" "front" [] (adapters world bds rw mainDef.location entry worker)) $ \plan =>
+        bindL (traceCore "front.poly_sites" "front" [] (lowerPendingPolySites world bds rw)) $ \() =>
+        bindL (traceCore "front.audit_lowered" "front" [] (auditAfterLower mainMod mainDef)) $ \() =>
+        traceCore "front.admit" "front" [] $ do
           stFin <- get LSt
           recorded <- get Bds
           let Element support workers = unzipAll (values recorded)

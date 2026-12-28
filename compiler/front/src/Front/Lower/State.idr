@@ -755,13 +755,7 @@ settled tm = do
     opens (TDelayed _ _ t) = opens t
     opens t = case getFn t of Ref _ Func _ => True; Local {} => True; _ => False
 
--- Opening a Pi, reading an erased argument and choosing a layout must
--- all leave the same non-total computations stuck.
-export
-indexOpts : Evaluation
-indexOpts = MkEvaluation TotalDefinitions RunsAllPrimitives RemovesAs
-
--- Inspecting the clauses of a stuck index is subject to the same rule.
+-- A storage projection never authorizes evaluation of a stuck index.
 export
 indexDefinition : {auto c : Ref Ctxt Defs} -> Name -> Core (Maybe GlobalDef)
 indexDefinition n = do

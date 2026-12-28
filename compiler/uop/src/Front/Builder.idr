@@ -17,6 +17,7 @@ import Core.Name
 import Core.Name.Ident
 import Core.Name.Namespace
 import Core.Name.Scoped
+import Core.Normalise.Run
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
@@ -1291,13 +1292,59 @@ resolveFuncHead w tm = case unwindApp (stripWrap tm) of
     pure (Just (gd ** decl ** args ** MkHeadDecl))
   _ => pure Nothing
 
+-- Every actual computation over indices uses this policy.
+export
+indexOpts : Evaluation
+indexOpts = MkEvaluation TotalDefinitions RunsAllPrimitives RemovesAs
+
+-- A declaration may describe a nonpositive carrier without calling it.
+-- Such an equation supplies a layout only when its sole leaf is a type
+-- constructor spine. No function (including the alias itself) can occur.
+export
+layoutEquation : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
+                 Declaration w gd -> Core (Maybe (ps : Scope ** Body ps))
+layoutEquation w decl = do
+  let def = declarationDef decl
+  PMDef _ ps body <- pure def.definition | _ => pure Nothing
+  False <- pure (unfolds !(get Ctxt) indexOpts def) | True => pure (Just (ps ** body))
+  MkTotality (NotTerminating (BadCall (n :: ns))) IsCovering <- pure def.totality
+    | _ => pure Nothing
+  False <- pure (def.isEscapeHatch || isForbiddenHatchName (declarationName decl) ||
+                 any (usesAssertion . snd) (refersTo def)) | True => pure Nothing
+  True <- pure (typeAt ps def.type) | False => pure Nothing
+  True <- allM nominal (n :: ns) | False => pure Nothing
+  inert <- walkTree body (\leaf, tree => case tree of
+    STerm _ rhs => shape True <$> leafTerm leaf rhs
+    _ => pure False)
+  pure (toMaybe inert (ps ** body))
+  where
+    typeAt : Scope -> Term vs -> Bool
+    typeAt [] (TType {}) = True
+    typeAt (_ :: ps) (Bind _ _ (Pi {}) sc) = typeAt ps sc
+    typeAt _ _ = False
+
+    nominal : Name -> Core Bool
+    nominal n = do
+      Just (d ** _) <- resolveDeclaration w !(toFullNames n) | Nothing => pure False
+      pure (case d.definition of TCon {} => not d.isEscapeHatch; _ => False)
+
+    shape : Bool -> Term vs -> Bool
+    shape _ (Ref _ (TyCon _) _) = True
+    shape _ (App _ f a) = shape True f && shape False a
+    shape False (Local {}) = True
+    shape False (PrimVal {}) = True
+    shape _ _ = False
+
 ||| Sealed single-step reduction witness for an applied type alias in `CheckedWorld w`.
-||| Constructor is private: issued solely by `stepAppliedAlias` / `stepAliasArg`.
+||| Only the reducers and argument congruence issue these witnesses.
 export
 data AliasStep : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> (0 reduced : ClosedTerm) -> Type where
   MkBetaStep     : {0 x : Name} -> {0 sc : Term [x]} -> {0 arg : ClosedTerm} -> {0 args : List ClosedTerm} ->
                    (0 spine : unwindApp (stripWrap fDom) = (Bind fc x (Lam loc rig info dom) sc, arg :: args)) ->
                    AliasStep w fDom (apply EmptyFC (subst arg sc) args)
+  MkEtaStep      : {0 x : Name} -> {0 sc : Term [x]} ->
+                   (0 head : stripWrap fDom = Bind fc x (Lam loc rig info dom) sc) ->
+                   (0 exact : etaDrop sc = Just reduced) -> AliasStep w fDom reduced
   MkAliasStep    : {0 fgd : GlobalDef} -> (0 fdecl : Declaration w fgd) ->
                    (0 args : List ClosedTerm) -> (0 hd : HeadDecl w fDom args fdecl) ->
                    AliasStep w fDom reduced
@@ -1307,6 +1354,17 @@ data AliasStep : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> (0 reduced : C
                    (0 atIdx : getAt idx args = Just arg) ->
                    (0 inner : AliasStep w arg arg') ->
                    AliasStep w fDom reduced
+
+-- Replay the key's forwarding-lambda contraction only at the matching
+-- nominal argument. Neither a stuck alias nor a different head suffices.
+export
+stepNominalEta : {0 w : CheckedWorld} -> (raw, target : ClosedTerm) ->
+                 Maybe (next : ClosedTerm ** AliasStep w raw next)
+stepNominalEta raw target with (stripWrap raw) proof atHead
+  _ | Bind _ _ (Lam {}) sc with (etaDrop sc) proof exact
+    _ | Just next = if termKey next == termKey target then Just (next ** MkEtaStep atHead exact) else Nothing
+    _ | Nothing = Nothing
+  _ | _ = Nothing
 
 ||| Sealed multi-branch alias expansion witness for an applied type alias in `CheckedWorld w`.
 ||| Constructor is private: issued solely by `stepAppliedAlias`.
@@ -1508,8 +1566,8 @@ stepAppliedAlias w tm with (unwindApp (stripWrap tm)) proof spine
   _ | (Ref _ Func fn, args) = do
     full <- toFullNames fn
     Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure (AliasInvalid ("unknown function alias " ++ show full))
-    case gd.definition of
-      PMDef _ ps body =>
+    case !(layoutEquation w decl) of
+      Just (ps ** body) =>
         if length args < length ps
           then pure (AliasInvalid ("under-applied type alias " ++ show full))
           else
@@ -1530,7 +1588,7 @@ stepAppliedAlias w tm with (unwindApp (stripWrap tm)) proof spine
                          else pure (AliasReduced (Right (declarationHandle decl)) args reduced (MkAliasStep decl args MkHeadDecl))
                      AWLeaves leaves =>
                        pure (AliasBranch (declarationHandle decl) args leaves (MkAliasUnion decl args MkHeadDecl))
-      _ => pure (AliasInvalid ("function alias is not a PMDef: " ++ show full))
+      Nothing => pure (AliasInvalid ("no checked layout equation for " ++ show full))
   _ | _ = pure AliasNotFunc
 
 ||| Resolve a `Name` directly to its checked `Declaration w gd`.
@@ -3706,13 +3764,12 @@ spineHeadDesc (Ref _ (TyCon a) n)     = Just (Left (n, a))
 spineHeadDesc (Ref _ (DataCon i a) n) = Just (Right (n, i, a))
 spineHeadDesc _                       = Nothing
 
-headConflict : Term vs -> Term ws -> Bool
-headConflict f g = case (spineHeadDesc f, spineHeadDesc g) of
-  (Just (Left (pn, pa)),     Just (Left (vn, va)))     => pn /= vn || pa /= va
-  (Just (Right (pn, pi, pa)), Just (Right (vn, vi, va))) => pn /= vn || pi /= vi || pa /= va
-  (Just (Left _),            Just (Right _))           => True
-  (Just (Right _),           Just (Left _))            => True
-  _                                                    => False
+data Heads = SameHeads | DistinctHeads | OpenHeads
+
+headsOf : Term vs -> Term ws -> Heads
+headsOf f g = case (spineHeadDesc f, spineHeadDesc g) of
+  (Just p, Just q) => if p == q then SameHeads else DistinctHeads
+  _ => OpenHeads
 
 natLitConflict : Integer -> Term ws -> Bool
 natLitConflict n (As _ _ _ p) = natLitConflict n p
@@ -3729,45 +3786,61 @@ natLitConflict n (App _ (Ref _ (DataCon _ _) vn) vArg) =
     _        => False
 natLitConflict _ _ = False
 
-||| Structurally recursive rigid head conflict check (returns `True` ONLY when
-||| two terms cannot possibly unify; stuck/erased/func heads always return `False`).
-public export
-rigidConflict : Term vs -> Term ws -> Bool
-rigidConflict (As _ _ _ p) val = rigidConflict p val
-rigidConflict pat (As _ _ _ v) = rigidConflict pat v
-rigidConflict (Erased _ _) _ = False
-rigidConflict _ (Erased _ _) = False
-rigidConflict (TDelayed _ r a) (TDelayed _ s b) = r == s && rigidConflict a b
-rigidConflict (Bind _ _ (Pi _ _ _ a) b) (Bind _ _ (Pi _ _ _ c) d) = rigidConflict a c || rigidConflict b d
-rigidConflict (Bind _ _ (Pi {}) _) (Ref _ (DataCon _ _) _) = True
-rigidConflict (Bind _ _ (Pi {}) _) (PrimVal {}) = True
-rigidConflict (Bind _ _ (Pi {}) _) (TType {}) = True
-rigidConflict (Bind _ _ (Lam {}) _) (Ref _ (TyCon _) _) = True
-rigidConflict (Bind _ _ (Lam {}) _) (PrimVal {}) = True
-rigidConflict (App _ f a) (App _ g b) =
-  if headConflict f g then True else rigidConflict f g || rigidConflict a b
-rigidConflict (App _ (Ref _ (DataCon _ _) pn) pArg) (PrimVal _ (BI n)) =
+-- A syntactic clash can require a layout reduction without proving a GADT
+-- arm dead. Only matching rigid heads license decomposition for exclusion.
+data ClashUse = RequireReplay | ExcludeConstructor
+
+clash : ClashUse -> Term vs -> Term ws -> Bool
+clash d (As _ _ _ p) val = clash d p val
+clash d pat (As _ _ _ v) = clash d pat v
+clash _ (Erased _ _) _ = False
+clash _ _ (Erased _ _) = False
+clash d (TDelayed _ r a) (TDelayed _ s b) = r == s && clash d a b
+clash d (Bind _ _ (Pi _ _ _ a) b) (Bind _ _ (Pi _ _ _ c) e) = clash d a c || clash d b e
+clash _ (Bind _ _ (Pi {}) _) (Ref _ (DataCon _ _) _) = True
+clash _ (Bind _ _ (Pi {}) _) (PrimVal {}) = True
+clash _ (Bind _ _ (Pi {}) _) (TType {}) = True
+clash RequireReplay (Bind _ _ (Lam {}) _) (Ref _ (TyCon _) _) = True
+clash ExcludeConstructor (Bind _ _ (Lam {}) sc) t@(Ref _ (TyCon _) _) = case etaDrop sc of
+  Just f => case headsOf f t of DistinctHeads => True; _ => False
+  Nothing => False
+clash _ (Bind _ _ (Lam {}) _) (PrimVal {}) = True
+clash d (App _ f a) (App _ g b) = case headsOf f g of
+  DistinctHeads => True
+  OpenHeads => case d of
+    ExcludeConstructor => False
+    RequireReplay => clash d f g || clash d a b
+  SameHeads => clash d f g || clash d a b
+clash d (App _ (Ref _ (DataCon _ _) pn) pArg) (PrimVal _ (BI n)) =
   if n < 0 then False
   else case classifyDataCon pn of
-    Just DCS => if n == 0 then True else rigidConflict {ws = []} pArg (PrimVal EmptyFC (BI (n - 1)))
+    Just DCS => if n == 0 then True else clash {ws = []} d pArg (PrimVal EmptyFC (BI (n - 1)))
     _        => False
-rigidConflict (PrimVal _ (BI n)) val = natLitConflict n val
-rigidConflict (Ref _ (TyCon a) pn) (Ref _ (TyCon b) vn) = pn /= vn || a /= b
-rigidConflict (Ref _ (DataCon i a) pn) (Ref _ (DataCon j b) vn) = pn /= vn || i /= j || a /= b
-rigidConflict (PrimVal _ (Db _)) (PrimVal _ (Db _)) = False
-rigidConflict (PrimVal _ c1) (PrimVal _ c2) = c1 /= c2
-rigidConflict (PrimVal _ (PrT c)) (Ref _ (TyCon _) n) = isConstantType n /= Just c
-rigidConflict (Ref _ (TyCon _) n) (PrimVal _ (PrT c)) = isConstantType n /= Just c
-rigidConflict (Ref _ (TyCon _) _) (PrimVal {}) = True
-rigidConflict (PrimVal {}) (Ref _ (TyCon _) _) = True
-rigidConflict (Ref _ (DataCon _ _) _) (Bind _ _ (Pi {}) _) = True
-rigidConflict (Ref _ (DataCon _ _) _) (PrimVal _ (PrT _)) = True
-rigidConflict (PrimVal _ (PrT _)) (Ref _ (DataCon _ _) _) = True
-rigidConflict (TType {}) (PrimVal _ (PrT _)) = True
-rigidConflict (PrimVal _ (PrT _)) (TType {}) = True
-rigidConflict (TType {}) (Ref _ (DataCon _ _) _) = True
-rigidConflict (Ref _ (DataCon _ _) _) (TType {}) = True
-rigidConflict _ _ = False
+clash _ (PrimVal _ (BI n)) val = natLitConflict n val
+clash _ (Ref _ (TyCon a) pn) (Ref _ (TyCon b) vn) = pn /= vn || a /= b
+clash _ (Ref _ (DataCon i a) pn) (Ref _ (DataCon j b) vn) = pn /= vn || i /= j || a /= b
+clash _ (PrimVal _ (Db _)) (PrimVal _ (Db _)) = False
+clash _ (PrimVal _ c1) (PrimVal _ c2) = c1 /= c2
+clash _ (PrimVal _ (PrT c)) (Ref _ (TyCon _) n) = isConstantType n /= Just c
+clash _ (Ref _ (TyCon _) n) (PrimVal _ (PrT c)) = isConstantType n /= Just c
+clash _ (Ref _ (TyCon _) _) (PrimVal {}) = True
+clash _ (PrimVal {}) (Ref _ (TyCon _) _) = True
+clash _ (Ref _ (DataCon _ _) _) (Bind _ _ (Pi {}) _) = True
+clash _ (Ref _ (DataCon _ _) _) (PrimVal _ (PrT _)) = True
+clash _ (PrimVal _ (PrT _)) (Ref _ (DataCon _ _) _) = True
+clash _ (TType {}) (PrimVal _ (PrT _)) = True
+clash _ (PrimVal _ (PrT _)) (TType {}) = True
+clash _ (TType {}) (Ref _ (DataCon _ _) _) = True
+clash _ (Ref _ (DataCon _ _) _) (TType {}) = True
+clash _ _ _ = False
+
+public export
+rigidConflict : Term vs -> Term ws -> Bool
+rigidConflict = clash ExcludeConstructor
+
+export
+nominalConflict : Term vs -> Term ws -> Bool
+nominalConflict = clash RequireReplay
 
 ||| Structurally total index binder matching between a constructor's `Pi`
 ||| telescope result spine and the specialized type arguments. Returns `Nothing`
@@ -3779,7 +3852,9 @@ bindCtorIndices ctorTy tyArgs = peel 0 ctorTy
     bindSlot : Int -> ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
     bindSlot key tm acc = case IntMap.lookup key acc of
       Nothing  => Just (IntMap.insert key tm acc)
-      Just old => if rigidConflict old tm then Nothing else Just acc
+      Just old => if termKey old == termKey tm then Just acc
+                  else if rigidConflict old tm then Nothing
+                  else Just (IntMap.insert key (Erased EmptyFC Placeholder) acc)
 
     meet : Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
     meet _ _ (Erased _ _) acc = Just acc
@@ -3787,8 +3862,10 @@ bindCtorIndices ctorTy tyArgs = peel 0 ctorTy
     meet d pat (As _ _ _ v) acc = meet d pat v acc
     meet d (Local _ _ i _) val acc = maybe (Just acc) (\bp => bindSlot (cast bp) val acc) (binderPos d i)
     meet d (TDelayed _ r a) (TDelayed _ s b) acc = if r == s then meet d a b acc else Nothing
-    meet d (App _ f a) (App _ g b) acc =
-      if headConflict f g then Nothing else meet d f g acc >>= meet d a b
+    meet d (App _ f a) (App _ g b) acc = case headsOf f g of
+      DistinctHeads => Nothing
+      SameHeads => meet d f g acc >>= meet d a b
+      OpenHeads => Just acc
     meet d (App _ (Ref _ (DataCon _ _) pn) pArg) (PrimVal _ (BI n)) acc =
       if n < 0 then Just acc
       else case classifyDataCon pn of
@@ -4240,9 +4317,9 @@ export
 nominalMatches : SumRegistry w -> Nat -> Name -> List ClosedTerm -> Bool
 nominalMatches reg sid tn args = case IntMap.lookup (cast sid) reg.srEntries of
   Just (MkSumRegEntry _ nm _ (NominalPending tyArgs)) =>
-    nm == tn && length args == length tyArgs && not (any (uncurry rigidConflict) (zip args tyArgs))
+    nm == tn && length args == length tyArgs && not (any (uncurry nominalConflict) (zip args tyArgs))
   Just (MkSumRegEntry _ nm _ (NominalSealed tyArgs _)) =>
-    nm == tn && length args == length tyArgs && not (any (uncurry rigidConflict) (zip args tyArgs))
+    nm == tn && length args == length tyArgs && not (any (uncurry nominalConflict) (zip args tyArgs))
   _ => False
 
 export

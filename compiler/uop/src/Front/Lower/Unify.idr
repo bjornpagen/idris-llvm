@@ -13,6 +13,7 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
+import Core.TT.Term.Subst
 import Data.List
 import Data.Maybe
 import Data.SortedMap
@@ -79,6 +80,14 @@ liveFreeIndicesSet d tm = freeVars FVLive d tm NatSet.empty
 public export
 freeIndicesTerm : Nat -> Term vars -> List Nat
 freeIndicesTerm d tm = NatSet.toList (freeIndicesSet d tm)
+
+-- Only a final, unmodified forwarding argument may disappear. Count every
+-- occurrence, including those in erased indices, before dropping its scope.
+export
+etaDrop : {0 x : Name} -> {0 vs : Scope} -> Term (x :: vs) -> Maybe (Term vs)
+etaDrop (App _ f (Local _ _ 0 _)) =
+  if NatSet.elem 0 (freeIndicesSet 0 f) then Nothing else Just (subst (Erased EmptyFC Placeholder) f)
+etaDrop _ = Nothing
 
 rigTag : RigCount -> String
 rigTag r = if isErased r then "0" else if isLinear r then "1" else "w"

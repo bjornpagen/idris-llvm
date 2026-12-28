@@ -699,7 +699,10 @@ mutual
   lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Representation
   lowerTypeFnUnion fc fn args origTy = do
     fullN <- toFullNames fn
-    Just leavesFull <- evalTyFnLeaves fc fullN args | Nothing => failUnk
+    snapshot <- get LSt
+    Just (_ ** decl) <- resolveDeclaration snapshot.checkedWorld fullN | Nothing => failUnk
+    Just (ps ** body) <- layoutEquation snapshot.checkedWorld decl | Nothing => failUnk
+    Just leavesFull <- evalTyFnLeaves fc ps body args | Nothing => failUnk
     bindL (withinLayout OpenHead fc fullN (map termKey args) (lowerAll leavesFull)) $ \case
       [] => failUnk
       x :: xs => case agreement x xs of
@@ -826,12 +829,12 @@ mutual
                 if declarationName sub == tn
                   then bindL (stepConflict arg sub subArgs subHd subKeys) (ok . map liftStep)
                   else ok Nothing
-              Nothing => ok Nothing
+              Nothing => ok (map liftStep (stepNominalEta arg target))
             Nothing => ok Nothing
           _ => ok Nothing
     where
       clash : Nat -> List ClosedTerm -> List ClosedTerm -> Maybe (Nat, ClosedTerm)
-      clash i (a :: as) (k :: ks) = if rigidConflict a k then Just (i, k) else clash (S i) as ks
+      clash i (a :: as) (k :: ks) = if nominalConflict a k then Just (i, k) else clash (S i) as ks
       clash _ _ _ = Nothing
 
   resolveNamedDeclW : {0 world : CheckedWorld} -> (nm : Name) ->

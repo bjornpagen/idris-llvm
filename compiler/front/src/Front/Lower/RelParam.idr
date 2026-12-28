@@ -340,13 +340,6 @@ openIndex index = do
       _ => pure tm)
     _ => pure tm
 
--- Only a final, unmodified forwarding argument may disappear.
-export
-etaDrop : {0 x : Name} -> {0 vs : Scope} -> Term (x :: vs) -> Maybe (Term vs)
-etaDrop (App _ f (Local _ _ 0 _)) =
-  if NatSet.elem 0 (freeIndicesSet 0 f) then Nothing else Just (subst (Erased EmptyFC Placeholder) f)
-etaDrop _ = Nothing
-
 -- Establish closure once, before descending into the application spine.
 export
 closedPatArg : Term vs -> ClosedTerm
@@ -376,10 +369,8 @@ collectTyFnLeaves fc leaf env extra (Case _ _ _ alts) acc =
 collectTyFnLeaves _ _ _ _ _ acc = pure acc
 
 export
-evalTyFnLeaves : {auto c : Ref Ctxt Defs} -> FC -> Name -> List ClosedTerm -> Core (Maybe (List ClosedTerm))
-evalTyFnLeaves fc fn args = do
-  Just gd <- indexDefinition fn | Nothing => pure Nothing
-  PMDef _ ps body <- pure gd.definition | _ => pure Nothing
+evalTyFnLeaves : {auto c : Ref Ctxt Defs} -> FC -> (ps : Scope) -> Body ps -> List ClosedTerm -> Core (Maybe (List ClosedTerm))
+evalTyFnLeaves fc ps body args = do
   let (pArgs, extra) = splitAt (length ps) args
       toVal = \a => case a of Erased _ _ => VErased; _ => VStatic a
   Just env <- pure (prependLocalsExact ps (map toVal pArgs) LNil) | Nothing => pure Nothing
@@ -445,15 +436,15 @@ bindersAt demand ctorTy tyArgs = peel 0 ctorTy
         case (ph, vh) of
           (Ref _ Func fn, _) => do
             LayoutIndex fc _ <- pure how | _ => pure (Just acc)
-            Just (x :: xs) <- evalTyFnLeaves fc !(toFullNames fn) (map closedPatArg pArgs) | _ => pure (Just acc)
+            Just gd <- indexDefinition !(toFullNames fn) | Nothing => pure (Just acc)
+            PMDef _ ps body <- pure gd.definition | _ => pure (Just acc)
+            Just (x :: xs) <- evalTyFnLeaves fc ps body (map closedPatArg pArgs) | _ => pure (Just acc)
             anyM (\leaf => (\t => termCompat t val) <$> normaliseHead leaf) (x :: xs) >>= \fits => unlessConflict (not fits) acc
           (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) => within (!(toFullNames pn) == !(toFullNames vn))
           (Ref _ (DataCon pt _) pn, Ref _ (DataCon vt _) vn) => within (pt == vt && !(toFullNames pn) == !(toFullNames vn))
           (Ref _ (DataCon _ _) pn, PrimVal _ (BI n)) => numeral (\sub, m => meet how d sub (PrimVal EmptyFC (BI m)) acc) pn pArgs n acc
           (PrimVal _ (BI n), Ref _ (DataCon _ _) vn) => numeral (\sub, m => meet {vs = []} how d (PrimVal EmptyFC (BI m)) sub acc) vn vArgs n acc
           (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) => meet how (S d) pSc (subst (Erased EmptyFC Placeholder) vSc) acc
-          (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure Nothing
-          (Bind _ _ (Lam {}) _, Ref _ (TyCon _) _) => pure Nothing
           _ => unlessConflict (not (termCompat ph vh)) acc
 
     positions : {0 vs : Scope} -> Nat -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Core Found
