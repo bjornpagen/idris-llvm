@@ -181,13 +181,10 @@ TTC Name where
 
   fromBuf {ids} = tableName ids <$> nameNumber
 
-||| A column of `n` numbers the buffer holds next, each as `putNatural`
-||| writes it, each the number of one of `S d` rows, read into an array as
-||| the bytes are read. Refused once it is read when the bytes do not hold
-||| it or a number is of no row, which only a file this compiler did not
-||| write gives.
-rowNumbers : {auto b : BinCursor} -> (n, d : Nat) -> Core (Vector n (Fin (S d)))
-rowNumbers {b} n d
+||| Resolve each occurrence to its shared location while reading the column.
+||| A missing or out-of-range number refuses the entire column before use.
+readLocations : {auto b : BinCursor} -> (n, d : Nat) -> Vector (S d) FC -> Core (Vector n FC)
+readLocations {b} n d rows
     = do buffer <- coreLift (readIORef b.bufRef)
          end <- coreLift (readIORef b.usedRef)
          ok <- coreLift (newIORef True)
@@ -196,15 +193,15 @@ rowNumbers {b} n d
            | False => corrupt "column"
          pure col
   where
-    cell : Buffer -> Int -> IORef Bool -> IO (Fin (S d))
+    cell : Buffer -> Int -> IORef Bool -> IO FC
     cell buffer end ok = fromPrim $ \w =>
       let MkIORes pos w1 = toPrim (readIORef b.locRef) w
           MkIORes read w2 = readNatural buffer pos end w1 in
       case read of
         NumberAt next k => case checkIndex (S d) (cast k) of
-          Just i => let MkIORes () w3 = toPrim (writeIORef b.locRef next) w2 in MkIORes i w3
-          Nothing => let MkIORes () w3 = toPrim (writeIORef ok False) w2 in MkIORes FZ w3
-        BadNumber _ _ => let MkIORes () w3 = toPrim (writeIORef ok False) w2 in MkIORes FZ w3
+          Just i => let MkIORes () w3 = toPrim (writeIORef b.locRef next) w2 in MkIORes (index1 rows i) w3
+          Nothing => let MkIORes () w3 = toPrim (writeIORef ok False) w2 in MkIORes EmptyFC w3
+        BadNumber _ _ => let MkIORes () w3 = toPrim (writeIORef ok False) w2 in MkIORes EmptyFC w3
 
 ||| A column of `n` cells read in order by `get`, into an array made as they
 ||| are read. A cell `get` cannot read (a file this compiler did not write)
@@ -783,7 +780,7 @@ distinctLocations (fc :: fcs) = go (SortedMap.singleton !(rowOf fc) 0) 1 [<fc] [
 ||| A definition's arena: how many nodes it has and how many location slots;
 ||| the nodes, by id, each after the nodes it holds; each distinct location
 ||| once (`distinctLocations`); then, for each slot, the number of its
-||| location, a column read as one pass over its bytes (`rowNumbers`).
+||| location, a column read as one pass over its bytes (`readLocations`).
 export
 writeArena : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> FrozenTerms -> Core ()
 writeArena gam a
@@ -827,7 +824,7 @@ readArena r
            | Z => corrupt "Arena"
          fits "Arena" (S d)
          locations <- readCells (S d) EmptyFC fromBuf
-         MkArena made . MkPlaces (S d) locations l <$> rowNumbers l d
+         MkArena made . MkPlaces l <$> readLocations l d locations
 
 ------------------------------------------------------------------------------
 -- Terms' places

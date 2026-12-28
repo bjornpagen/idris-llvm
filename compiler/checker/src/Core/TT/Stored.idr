@@ -8,15 +8,10 @@
 ||| environments', its clause patterns') are frozen once, where its
 ||| module's TTC is written, into one arena, in which every distinct
 ||| subterm is one node, shared by each of its occurrences, its children
-||| the nodes made before it; the TTC holds the arena's columns, and a
-||| definition read from it is stored as they are. A shared node has no one
-||| location, so the locations stand beside the nodes: each distinct
-||| location of the definition once, made where the arena is read, and a
-||| column with a row for each occurrence in the preorder of each term's
-||| unfolding, the terms in the order they were frozen, naming its location
-||| by number. No location is lost and no node needs one, and a decode makes
-||| none: every node a decode makes holds the arena's own location, one value
-||| however many occurrences and decodes name it. Definitions refer to one
+||| the nodes made before it. A shared node can have many locations. The
+||| reader makes each distinct location once and resolves the TTC's row
+||| numbers to those shared values in occurrence order. Each decoded node
+||| takes its location directly from that column. Definitions refer to one
 ||| another by name, never by a node of another arena, so nothing is shared
 ||| across definitions and no column grows under a read.
 |||
@@ -287,24 +282,17 @@ record Linked where
 -- The arena
 ------------------------------------------------------------------------------
 
-||| The locations of one definition's terms: each distinct one once, made
-||| where the arena is read, each in its own locale, since a definition's
-||| terms are not all its module's: the elaborator puts in terms made in
-||| another module (an interface's default, an inlined solution), with their
-||| locations there; and, for each slot, in the preorder of each term's
-||| unfolding, the terms in the order they were frozen, which of them is
-||| its, by its type, so a read of one checks nothing.
+||| One location per occurrence, in preorder across the frozen terms.
+||| Each retains its own locale, including imported defaults and solutions.
 public export
 record Places where
   constructor MkPlaces
-  locationCount : Nat
-  locations : Vector locationCount FC
   locCount : Nat
-  locationAt : Vector locCount (Fin locationCount)
+  locations : Vector locCount FC
 
 ||| The location of a slot: the one the slot names.
 locAt : (a : Places) -> (slot : Nat) -> (0 _ : LT slot (locCount a)) -> FC
-locAt a slot below = index1 (locations a) (index1 (locationAt a) (natToFinLT slot))
+locAt a slot below = index1 (locations a) (natToFinLT slot)
 
 ||| A stored term in scope `vars`: its definition's locations, its node, the
 ||| slot its first location is at, and, as reading found them, that its
