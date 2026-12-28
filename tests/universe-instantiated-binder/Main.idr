@@ -63,8 +63,28 @@ pick x n = n + 2
 held : {a : Type} -> a -> Nat
 held x = pick x 5
 
+-- The same result family crosses the Either field inside a stored action.
+data World = Loaded Int
+
+Reload : Maybe Int -> Type
+Reload Nothing = ()
+Reload (Just _) = World
+
+load : (k : Maybe Int) -> Core (Reload k)
+load Nothing = coreLift (pure ())
+load (Just n) = coreLift (pure (Loaded n))
+
+value : (k : Maybe Int) -> Reload k -> Int
+value Nothing () = 0
+value (Just _) (Loaded n) = n
+
+check : Maybe Int -> IO ()
+check k = coreRun (load k) putStrLn (printLn . value k)
+
 main : IO ()
 main = do
+  check Nothing
+  check (Just 42)
   counter <- newIORef (the Int 1)
   name <- newIORef "a"
   let c = MkRef {x = Ctxt} counter

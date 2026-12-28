@@ -11,12 +11,14 @@ import Core.Env
 import Core.FC
 import Core.Name
 import Core.Name.Scoped
+import Core.Normalise.Run
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Subst
 import Core.TT.Term
 import Core.TT.Term.Subst
+import Core.Value
 import Data.List
 import Libraries.Data.List.SizeOf
 import Data.SortedMap
@@ -156,6 +158,32 @@ hoParamPositions fullN fam = noted fam.functions (\ps => { functions := Just ps 
         Arrow {} => NatSet.insert i rest
         NonPi => rest
 
+-- A lambda keeps its own binder only. At a case leaf, a variable
+-- belongs to the caller only outside the intervening pattern binders.
+data RoleScope : Scope -> Scope -> Type where
+  BinderOnly : RoleScope (x :: vs) [x]
+  CaseArgs : List (Term ws) -> Nat -> RoleScope vs ws
+
+roleArg : RoleScope vs ws -> Term vs -> Maybe (Term ws)
+roleArg BinderOnly (Local fc nt Z _) = Just (Local fc nt 0 First)
+roleArg (CaseArgs args depth) (Local _ _ k _) = if k >= depth then getAt (minus k depth) args else Nothing
+roleArg _ (Ref fc nt n) = Just (Ref fc nt n)
+roleArg s (App fc f a) = [| App (pure fc) (roleArg s f) (roleArg s a) |]
+roleArg s (TDelayed fc r t) = TDelayed fc r <$> roleArg s t
+roleArg _ (PrimVal fc c) = Just (PrimVal fc c)
+roleArg _ (TType fc u) = Just (TType fc u)
+roleArg s (As _ _ _ p) = roleArg s p
+roleArg s (Erased _ (Dotted t)) = roleArg s t
+roleArg _ (Erased fc Placeholder) = Just (Erased fc Placeholder)
+roleArg _ (Erased fc Impossible) = Just (Erased fc Impossible)
+roleArg s@(CaseArgs args depth) (Bind fc x (Lam lfc rig p dom) body) = do
+  guard (not (NatSet.elem 0 (freeIndicesSet 0 body)))
+  p' <- traverse (roleArg s) p
+  d' <- roleArg s dom
+  b' <- roleArg (CaseArgs args (S depth)) body
+  pure (Bind fc x (Lam lfc rig p' d') (weaken b'))
+roleArg _ _ = Nothing
+
 extractAt : {auto c : Ref Ctxt Defs} -> NatSet -> List (Nat, ClosedTerm) -> List (Term vars) ->
             Core (List (Nat, ClosedTerm))
 extractAt positions hoBinds args =
@@ -163,16 +191,6 @@ extractAt positions hoBinds args =
   where
     normRef : FC -> NameType -> Name -> Core ClosedTerm
     normRef fc nt n = toFullNames n >>= normaliseHead . Ref fc nt
-
-    closeLamBody : {0 lx : Name} -> {0 vs : Scope} -> Term (lx :: vs) -> Maybe (Term [lx])
-    closeLamBody (Local lfc nt Z _)       = Just (Local lfc nt 0 First)
-    closeLamBody (Ref rfc nt n)           = Just (Ref rfc nt n)
-    closeLamBody (App afc f x)            = [| App (pure afc) (closeLamBody f) (closeLamBody x) |]
-    closeLamBody (TDelayed dfc r t)       = TDelayed dfc r <$> closeLamBody t
-    closeLamBody (PrimVal pfc c)          = Just (PrimVal pfc c); closeLamBody (TType tfc u) = Just (TType tfc u)
-    closeLamBody (As _ _ _ p)             = closeLamBody p;       closeLamBody (Erased _ (Dotted t)) = closeLamBody t
-    closeLamBody (Erased efc Placeholder) = Just (Erased efc Placeholder); closeLamBody (Erased efc Impossible) = Just (Erased efc Impossible)
-    closeLamBody _                        = Nothing
 
     go : Nat -> NatSet -> List (Term vars) -> Core (List (Nat, ClosedTerm))
     go _ _ [] = pure []
@@ -189,7 +207,7 @@ extractAt positions hoBinds args =
             _ => if not (NatSet.elem 0 (freeIndicesSet 0 body)) then pure ((i, mkLam (Erased EmptyFC Placeholder)) :: rest)
                  else case body of
                    App _ (Ref fc nt n) (Local _ _ 0 _) => (\v => (i, v) :: rest) <$> normRef fc nt n
-                   _ => pure (maybe rest (\cBody => (i, mkLam cBody) :: rest) (closeLamBody body))
+                   _ => pure (maybe rest (\cBody => (i, mkLam cBody) :: rest) (roleArg BinderOnly body))
         _ => pure rest
 
 public export
@@ -343,7 +361,7 @@ openIndex index = do
 -- Establish closure once, before descending into the application spine.
 export
 closedPatArg : Term vs -> ClosedTerm
-closedPatArg tm = if isNil (freeIndicesTerm 0 tm) then close tm else Erased EmptyFC Placeholder
+closedPatArg tm = if NatSet.isEmpty (freeIndicesSet 0 tm) then close tm else Erased EmptyFC Placeholder
   where
     close : Term xs -> ClosedTerm
     close (Ref fc nt n) = Ref fc nt n
@@ -513,6 +531,10 @@ agree (MkLeafSig n a xs) (MkLeafSig m b ys) = n == m && a == b && go xs ys
 -- `IO`), `Lazy`, or closure type fixes the enclosing aggregate/ABI layout.
 data FinMode = FinNever | FinSpine | FinField | FinAlways
 
+-- Only a closed call can reveal a fixed constructor without making
+-- any assumption about a binder of the enclosing declaration.
+data ReturnHead = DirectCtor | ClosedCall ClosedTerm | OpaqueHead
+
 -- A binder buried in a result index can change on each recursive step.
 -- Its Fin bound must stay open through nested records. Cache this query
 -- separately from the ordinary field layout at a fixed parameter.
@@ -527,12 +549,32 @@ relPosForSpecial : FinMode -> SpecialTyCon -> NatSet
 relPosForSpecial FinAlways STFin = NatSet.insert 0 NatSet.empty
 relPosForSpecial _         stc   = specialTyConRelPos stc
 
--- Only a bare family can pass unchanged through a constructor parameter.
--- A partial application could hide an index in its captured arguments.
+-- Roles depend only on how many slots a common head captures. Never
+-- store the caller's local names in the family cache.
+partialHead : Term vs -> Maybe ClosedTerm
+partialHead tm = do
+  let (Ref fc (TyCon ar) n, xs) = getFnArgs tm | _ => Nothing
+  guard (length xs < ar)
+  pure (foldl (\h, _ => App EmptyFC h (Erased EmptyFC Placeholder)) (Ref fc (TyCon ar) n) xs)
+
 transportHead : List (Nat, ClosedTerm) -> Term vs -> Maybe ClosedTerm
 transportHead _ (Ref fc (TyCon (S k)) n) = Just (Ref fc (TyCon (S k)) n)
 transportHead hb (Local _ _ k _) = lookup k hb
+transportHead _ tm@(App {}) = do
+  guard (NatSet.isEmpty (freeIndicesSet 0 tm))
+  partialHead tm
 transportHead _ _ = Nothing
+
+-- Only a complete, saturated family owns all its fields. Resolve it
+-- once, before asking the fixed point for the roles this use needs.
+transportFamily : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                  Name -> Nat -> Core (Maybe Name)
+transportFamily tn ar = do
+  n <- toFullNames tn
+  Just (TCon k _ _ flags _ (Just cs@(_ :: _)) _) <- lookupDefExact n (!(get Ctxt)).gamma | _ => pure Nothing
+  True <- pure (ar == k && not flags.external && isNothing (!(family n)).kind) | False => pure Nothing
+  valid <- allM (\cn => (\d => (d >>= (.resultFamily)) == Just n) <$> constructorDecl cn) cs
+  pure (toMaybe valid n)
 
 mutual
   discoverRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -546,16 +588,6 @@ mutual
 
   -- A stored type may itself carry a phantom index. A bound or a type
   -- function observes its argument whole, even across that phantom layer.
-  transportRoles : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
-                   Name -> Nat -> List (Nat, ClosedTerm) -> Core (Maybe (NatSet, NatSet))
-  transportRoles tn ar heads = do
-    n <- toFullNames tn
-    Just (TCon k _ _ flags _ (Just cs@(_ :: _)) _) <- lookupDefExact n (!(get Ctxt)).gamma | _ => pure Nothing
-    True <- pure (ar == k && not flags.external && isNothing (!(family n)).kind) | False => pure Nothing
-    True <- allM (\cn => (\d => (d >>= (.resultFamily)) == Just n) <$> constructorDecl cn) cs | False => pure Nothing
-    stored <- discoverRelPos (Left False) n !(family n) heads
-    pure (Just (stored, !(discoverRelPos (Left True) n !(family n) heads)))
-
   carries : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
             Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool
   carries observing _ i (Local _ _ j _) = pure (not observing && i == j)
@@ -565,10 +597,15 @@ mutual
     -- Applying t observes t itself. Whether it also observes its argument
     -- depends on the very same t throughout the recursive dependency graph.
     False <- pure (case h of Local _ _ j _ => i == j; _ => False) | True => pure True
-    Just (Ref _ (TyCon _) n) <- pure (transportHead hb h) | _ => pure True
-    let slots = zip [0 .. length args] args
+    Just head <- pure (transportHead hb h) | _ => pure True
+    let (Ref _ (TyCon _) n, captured) = getFnArgs head | _ => pure True
+    let start = length captured
+        arity = start + length args
+    Just full <- transportFamily n arity | Nothing => pure True
+    let slots = zip [start .. arity] args
         heads = mapMaybe (\(k, a) => map (k,) (transportHead hb a)) slots
-    Just (stored, observed) <- transportRoles n (length args) heads | Nothing => pure True
+    stored <- discoverRelPos (Left False) full !(family full) heads
+    observed <- discoverRelPos (Left True) full !(family full) heads
     anyM (\(k, a) => if NatSet.elem k observed then pure (NatSet.elem i (freeIndicesSet 0 a))
                      else if NatSet.elem k stored then carries observing hb i a else pure False) slots
 
@@ -605,13 +642,9 @@ mutual
   addFreeBinders k tm acc =
     foldl (\s, db => maybe s (\bp => NatSet.insert bp s) (binderPos k db)) acc (freeIndicesTerm 0 tm)
 
-  retBoundPositions : {0 vs : Scope} -> Nat -> Term vs -> NatSet
-  retBoundPositions d (Bind _ _ (Pi {}) sc) = retBoundPositions (S d) sc
-  retBoundPositions d ret = addFreeBinders d ret NatSet.empty
-
-  tyFnBoundPositions : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} -> Nat -> Term vs -> Core NatSet
-  tyFnBoundPositions d (Bind _ _ (Pi {}) sc) = tyFnBoundPositions (S d) sc
-  tyFnBoundPositions d ret = collect d ret NatSet.empty
+  boundPositions : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} -> Nat -> Term vs -> Core (NatSet, NatSet)
+  boundPositions d (Bind _ _ (Pi {}) sc) = boundPositions (S d) sc
+  boundPositions d ret = (addFreeBinders d ret NatSet.empty,) <$> collect d ret NatSet.empty
     where
       collect : {0 ws : Scope} -> Nat -> Term ws -> NatSet -> Core NatSet
       collectAll : {0 ws : Scope} -> Nat -> List (Term ws) -> NatSet -> Core NatSet
@@ -657,8 +690,8 @@ mutual
                     {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited Walk} ->
                     NameMap (List LayoutVisit) -> IntMap ClosedTerm -> ClosedTerm -> List ScanStep -> Core (Maybe (List ScanStep))
   walkExistential seen bMap cTy steps = do
-    tyFnBound <- tyFnBoundPositions 0 cTy
-    walk (retBoundPositions 0 cTy) tyFnBound [] 0 cTy steps
+    (retBound, tyFnBound) <- boundPositions 0 cTy
+    walk retBound tyFnBound [] 0 cTy steps
     where
       -- Keep the original telescope. Only a free erased binder asks about
       -- its entire scope. A stored field asks about its own domain.
@@ -748,18 +781,27 @@ mutual
     let allPairs = barePairs ++ concatMap (\(i, _, bs, _) => map (i,) (filter (not . flip elem bound) bs)) retArgs
     let fieldMode = \p => if exact && (elem p barePairs || not (elem p recursive)) then FinField else FinNever
     acc' <- walkCtorBinders barePairs (map (\p => (p, fieldMode p)) allPairs) 0 cTy acc
-    -- In a return index like xs ++ [x], the child forwards xs and x : a
-    -- is already checked at the bare parameter a. Neither use observes
-    -- that index. Its uses in field types still flow through allPairs.
+    -- A forwarded index can include erased offsets or payloads already
+    -- checked at a bare parameter. Every use in a live field type still
+    -- flows through allPairs, including bounds on stored Fin values.
     let forwarded = \i, bs =>
           let child = \p => elem (i, p) recursive
-              payload = \p => maybe False (flip elem bound) (lookup p fields)
+              payload = \p => maybe False (maybe True (flip elem bound)) (lookup p fields)
               ps = filter (not . flip elem bound) bs
            in any child ps && all (\p => child p || payload p) ps
-    let written = mapMaybe (\(i, b, bs, dc) => toMaybe (case policy of
-          Left _ => isNothing b && not dc && not (forwarded i bs)
-          Right _ => dc || declared && isNothing b) i) retArgs
-    let withWritten = foldl (flip NatSet.insert) acc' written
+    withWritten <- case policy of
+      Right _ => pure (foldl (\s, (i, b, _, h) => case h of
+        DirectCtor => NatSet.insert i s
+        _ => if declared && isNothing b then NatSet.insert i s else s) acc' retArgs)
+      Left _ => foldlC (\s, (i, b, bs, h) =>
+        if isJust b || NatSet.elem i s then pure s else
+        case h of
+          DirectCtor => pure s
+          OpaqueHead => pure (if forwarded i bs then s else NatSet.insert i s)
+          -- Read only the head. A held natural quotes as a literal call.
+          ClosedCall t => evaluateIn ReturnsEvery Env.empty t >>= \case
+            NDCon _ _ _ _ args => pure (if isNothing (literalIn args) then s else NatSet.insert i s)
+            _ => pure (NatSet.insert i s)) acc' retArgs
     acc'' <- if declared || NatSet.size withWritten == NatSet.size acc' then pure withWritten
                else do
                  let phKeys = replicate (length retArgs) [Form "_"]
@@ -768,17 +810,20 @@ mutual
                  pure withWritten
     scanCtorsRel query instArgs cns acc''
     where
-      isDataConArg : Term vs -> Bool
-      isDataConArg tm = case getFn (stripWrap tm) of Ref _ (DataCon _ _) _ => True; _ => False
+      returnHead : {vs : Scope} -> Term vs -> ReturnHead
+      returnHead tm = case (policy, getFn (stripWrap tm)) of
+        (_, Ref _ (DataCon _ _) _) => DirectCtor
+        (Left _, Ref _ Func _) => maybe OpaqueHead ClosedCall (shrink tm Thin.none)
+        _ => OpaqueHead
 
-      peelCtorRet : {0 vs : Scope} -> Nat -> Term vs -> (List (Nat, Maybe Nat, List Nat, Bool), List (Nat, Nat), List (Nat, Nat))
+      peelCtorRet : {vs : Scope} -> Nat -> Term vs -> (List (Nat, Maybe Nat, List Nat, ReturnHead), List (Nat, Nat), List (Nat, Maybe Nat))
       peelCtorRet d (Bind _ _ (Pi _ rig _ dom) sc) =
         let rest = peelCtorRet (S d) sc
             (args, rec, fields) = rest in
-        if isErased rig then rest else
+        if isErased rig then (args, rec, (d, Nothing) :: fields) else
         case getFnArgs dom of
           (Local _ _ k _, []) => case binderPos d k of
-            Just p => (args, rec, (d, p) :: fields)
+            Just p => (args, rec, (d, Just p) :: fields)
             Nothing => rest
           (Ref _ (TyCon _) n, xs) =>
             if n == tyName
@@ -789,7 +834,7 @@ mutual
       peelCtorRet d tm =
         let args = getArgs tm in
         (zipWith (\i, a => (i, case a of Local _ _ k _ => binderPos d k; _ => Nothing,
-                            mapMaybe (binderPos d) (freeIndicesTerm 0 a), isDataConArg a)) [0 .. length args] args, [], [])
+                            mapMaybe (binderPos d) (freeIndicesTerm 0 a), returnHead a)) [0 .. length args] args, [], [])
 
       checkPairsInDom : Nat -> Term vs -> List (Nat, Nat) -> List ((Nat, Nat), FinMode) -> NatSet -> Core NatSet
       checkPairsInDom pos dom bareP pairs acc = go pairs acc
@@ -880,22 +925,6 @@ mutual
           else checkFuncRel fullN args
       _ => checkPair mode seen hb idx h (checkAny mode args)
     where
-      subArg : {0 vs : Scope} -> List (Term vars) -> Nat -> Term vs -> Maybe (Term vars)
-      subArg as sh (Local _ _ k _)          = if k >= sh then getAt (minus k sh) as else Nothing
-      subArg _  _  (Ref rfc nt n)           = Just (Ref rfc nt n)
-      subArg as sh (App afc f x)            = [| App (pure afc) (subArg as sh f) (subArg as sh x) |]
-      subArg as sh (TDelayed dfc lr t)      = TDelayed dfc lr <$> subArg as sh t
-      subArg _  _  (PrimVal pfc c)          = Just (PrimVal pfc c); subArg _ _ (TType tfc u) = Just (TType tfc u)
-      subArg as sh (As _ _ _ p)             = subArg as sh p;       subArg as sh (Erased _ (Dotted t)) = subArg as sh t
-      subArg _  _  (Erased efc Placeholder) = Just (Erased efc Placeholder); subArg _ _ (Erased efc Impossible) = Just (Erased efc Impossible)
-      subArg as sh (Bind bfc x (Lam lfc rig p dom) body) =
-        if not (NatSet.elem 0 (freeIndicesSet 0 body))
-          then do p' <- traverse (subArg as sh) p
-                  d' <- subArg as sh dom; b' <- subArg as (S sh) body
-                  pure (Bind bfc x (Lam lfc rig p' d') (weaken b'))
-          else Nothing
-      subArg _  _  _                        = Nothing
-
       checkAny : FinMode -> List (Term vars) -> Core Bool
       checkAny m = anyM (isRelevantInTypeWith m seen hb idx)
 
@@ -941,7 +970,7 @@ mutual
               Nothing => do
                 hoPos <- hoParamPositions fullT fam
                 -- Only these positions are read. One that a case binds has no form here, so there is no answer.
-                let readArg = \i, a => if NatSet.elem i hoPos then subArg callArgs depth a else Just (Erased EmptyFC Placeholder)
+                let readArg = \i, a => if NatSet.elem i hoPos then roleArg (CaseArgs callArgs depth) a else Just (Erased EmptyFC Placeholder)
                     Just subArgs = sequence (zipWith readArg [0 .. length rhsArgs] rhsArgs) | Nothing => pure Nothing
                 relPos <- discoverRelPos !(layoutMode mode) fullT fam !(extractAt hoPos hb subArgs)
                 checkRelPosArgs fullT relPos hoPos rhsArgs extra
@@ -952,7 +981,7 @@ mutual
           checkPosList p relPos keyPos (a :: as) =
             if not (NatSet.elem p keyPos)
               then checkPosList (S p) relPos keyPos as
-              else case subArg callArgs depth a of
+              else case roleArg (CaseArgs callArgs depth) a of
                      -- Depends on a case-bound variable: branches cannot be proved identical.
                      Nothing => pure Nothing
                      Just subTm => do
@@ -1076,18 +1105,29 @@ relevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState wo
 relevantParamPos = relevantFor False
 
 export
-transportInvariant : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> ClosedTerm -> Core Bool
-transportInvariant src dst = do
+transportInvariant : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                     Maybe ClosedTerm -> ClosedTerm -> ClosedTerm -> Core Bool
+transportInvariant shared src dst = do
   let (Ref _ (TyCon _) n, xs) = getFnArgs src | _ => pure False
   let (Ref _ (TyCon _) m, ys) = getFnArgs dst | _ => pure False
-  True <- pure (n == m && length xs == length ys) | False => pure False
+  let ar = length xs
+  True <- pure (n == m && ar == length ys) | False => pure False
   rb <- newRef RelBatch freshBatch
-  let pairs = zip [0 .. length xs] (zip xs ys)
-      heads = mapMaybe (\(i, x, y) => do
-        t <- transportHead [] x
-        toMaybe (sameIndex Transporting t y) (i, t)) pairs
-  Just (used, _) <- settle (transportRoles n (length xs) heads) | Nothing => pure False
-  pure (all (\(i, x, y) => not (NatSet.elem i used) || sameIndex Transporting x y) pairs)
+  -- For a common predicate the only changing input is its binder. Its
+  -- captures can be opaque, so comparing two instantiations loses facts.
+  case shared of
+    Just (Bind _ _ (Lam {}) body) => case getFnArgs body of
+      (Ref _ (TyCon _) h, args) =>
+        if h == n && length args == ar
+           then not <$> settle (carries False [] 0 body)
+           else pure False
+      _ => pure False
+    _ => do
+      Just full <- transportFamily n ar | Nothing => pure False
+      let slots = zip [0 .. ar] (zipWith (\x, y => toMaybe (sameIndex Transporting x y) x) xs ys)
+          heads = mapMaybe (\(i, same) => map (i,) (same >>= partialHead)) slots
+      used <- settle (family full >>= \fam => discoverRelPos (Left False) full fam heads)
+      pure (all (\(i, same) => isJust same || not (NatSet.elem i used)) slots)
 
 public export
 isRelevantInType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->

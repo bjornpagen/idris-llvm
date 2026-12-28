@@ -133,9 +133,22 @@ data CastPlan : (0 src, dst : Ty) -> Type where
   KeepValue : (0 same : src = dst) -> CastPlan src dst
   CheckValue : IndexAgreement -> CastEnd src -> CastEnd dst -> CastPlan src dst
 
+-- A passage compares its two indices in one scope. Closing them for
+-- layout first would erase the identity of every captured parameter.
+data IndexScope : Basis -> Type where
+  StoredFields : IndexScope basis
+  CrossingAt : LocalEnv vs -> Term vs -> Term vs -> IndexScope ByWitness
+
+commonFamily : {auto c : Ref Ctxt Defs} -> IndexScope basis -> Core (Maybe ClosedTerm)
+commonFamily (CrossingAt env (App _ f _) (App _ g _)) =
+  -- Evaluation of an unknown applied function can erase its argument.
+  -- Role analysis must still see the binder at that application.
+  if sameIndex Transporting f g then Just <$> toFullNames (substStaticEnv env f) else pure Nothing
+commonFamily _ = pure Nothing
+
 casting : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-          FC -> Basis -> ClosedTerm -> (s : Ty) -> ClosedTerm -> (d : Ty) -> Core (Either FrontErr (CastPlan s d))
-casting fc basis srcTm srcTy dstTm dstTy = do
+          FC -> (basis : Basis) -> IndexScope basis -> ClosedTerm -> (s : Ty) -> ClosedTerm -> (d : Ty) -> Core (Either FrontErr (CastPlan s d))
+casting fc basis scope srcTm srcTy dstTm dstTy = do
   src <- evaluated srcTm; dst <- evaluated dstTm
   let compatible = termCompat src dst
       same = decEqTy srcTy dstTy
@@ -147,8 +160,9 @@ casting fc basis srcTm srcTy dstTm dstTy = do
   Right d <- demands fc dst dstTy | Left err => failE err
   case (same, compatible, s.bounds, d.bounds) of
     (Yes eq, True, InLayout, InLayout) => ok (KeepValue eq)
-    (Yes eq, True, Inspect, Inspect) =>
-      ok (if !(transportInvariant s.payload d.payload) then KeepValue eq else CheckValue CompatibleIndices s d)
+    (Yes eq, True, Inspect, Inspect) => do
+      sameRoles <- transportInvariant !(commonFamily scope) s.payload d.payload
+      ok (if sameRoles then KeepValue eq else CheckValue CompatibleIndices s d)
     _ => ok (CheckValue (if compatible then CompatibleIndices else ConflictingIndices) s d)
 
 layoutMismatch : FC -> Ty -> Ty -> Core (Either FrontErr a)
@@ -349,9 +363,11 @@ mutual
                     FnBuilder -> LowerM (UOpId, FnBuilder)
   coerceTransport fc basis uid srcGiven srcTy dstGiven dstTy b0 = do
     srcTyTm <- stated srcGiven srcTy; dstTyTm <- stated dstGiven dstTy
-    bindL (casting fc basis srcTyTm srcTy dstTyTm dstTy) $ \case
+    bindL (casting fc basis StoredFields srcTyTm srcTy dstTyTm dstTy) $ \case
       KeepValue _ => ok (uid, b0)
-      CheckValue why src dst => checkTransport fc basis why uid srcTy dstTy src dst b0
+      CheckValue why src dst => case (basis, why) of
+        (SameType, CompatibleIndices) => crossFamily fc uid srcTy dstTy src dst b0
+        _ => checkTransport fc basis why uid srcTy dstTy src dst b0
     where
       stated : ClosedTerm -> Ty -> Core ClosedTerm
       stated tm (TSum sid) = if byWitness basis then pure tm else
@@ -419,6 +435,37 @@ mutual
               (_, b1) => failE (ErrInternal (builderFnName b1) Misfit)
           _ => failOrCrash
 
+  -- A refined family may sit inside a field or the result of a closure.
+  -- Its tag is checked at the point of projection, at any nesting depth.
+  crossFamily : FC -> UOpId -> (s, d : Ty) -> CastEnd s -> CastEnd d -> FnBuilder -> LowerM (UOpId, FnBuilder)
+  crossFamily fc uid s d src dst b = do
+    reg <- (.sumReg) <$> get LSt
+    let loc = fcToLoc fc
+    Nothing <- pure (unionOf reg d >>= unionMember s)
+      | Just ci => pure (emitCon loc ci (if s == TUnit then [] else [uid]) b)
+    Just info <- pure (unionOf reg s)
+      | Nothing => checkTransport fc SameType CompatibleIndices uid s d src dst b
+    let sole = case info.ctors of [_] => True; _ => False
+        project = \ci, ty => bindL (pure (emitSelectMember loc sole ci uid b)) $ \(u, next) =>
+          coerceTransport fc SameType u (Erased fc Placeholder) ty dst.payload d next
+        member = unionMember d info
+        held = numbers info
+        numeric = finStorage d && maybe (not (isNil held)) (\ci => any (\arm => arm.ctorId == ci.ctorId) held) member
+    case (numeric, held, member) of
+      (True, [ci], _) => case ci.fieldTys of
+        [] => project ci TUnit
+        [ty] => project ci ty
+        _ => layoutMismatch fc s d
+      (True, _, _) => bindL (ensureUnionFinFn fc info) $ \fn =>
+        bindL (pure (emitCall loc fn [uid] b)) $ \(n, next) =>
+          coerceTransport fc SameType n (Erased fc Placeholder) TBig dst.payload d next
+      (False, _, Just ci) => project ci d
+      (False, _, Nothing) => layoutMismatch fc s d
+    where
+      unionOf : {0 w : CheckedWorld} -> SumRegistry w -> Ty -> Maybe SumInfo
+      unionOf reg (TSum sid) = lookupSumInfoReg sid reg >>= \si => toMaybe si.isUnion si
+      unionOf _ _ = Nothing
+
 ctorFields : List Bool -> List (Term vars) -> List Ty -> Maybe (List (Term vars, Ty))
 ctorFields mask args tys = sourceMask (length args) mask >>= \es => go es args tys
   where
@@ -428,42 +475,11 @@ ctorFields mask args tys = sourceMask (length args) mask >>= \es => go es args t
     go [] [] [] = Just []
     go _ _ _ = Nothing
 
-||| Inject into or project out of a closed type-function union sum when a
-||| statically refined branch meets a generalized type-function boundary.
-||| Only its tag says which member of a union holds a number, so where there are more
-||| than one it is read as a natural and tested against the bound asked for.
 public export
 coerceUnionVal : FC -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-coerceUnionVal fc uid actTy expTy b0 = do
-  False <- pure (actTy == expTy) | True => ok (uid, b0)
-  reg <- (.sumReg) <$> get LSt
-  case unionOf reg expTy >>= unionMember actTy of
-    Just ci => pure (emitCon (fcToLoc fc) ci (if actTy == TUnit then [] else [uid]) b0)
-    Nothing => case unionOf reg actTy of
-      Just info => do
-        let isSole = case info.ctors of [_] => True; _ => False
-            project = \ci, ty => bindL (pure (emitSelectMember (fcToLoc fc) isSole ci uid b0)) $ \(u, b1) =>
-              coerceUnionVal fc u ty expTy b1
-            member = unionMember expTy info
-            held = numbers info
-            asNumber = finStorage expTy && maybe (not (isNil held)) (\ci => any (\arm => arm.ctorId == ci.ctorId) held) member
-        case (asNumber, held, member) of
-          (True, [ci], _) => case ci.fieldTys of
-            []   => project ci TUnit
-            [ty] => project ci ty
-            _    => bindL (ensureUnionFinFn fc info) $ \fn =>
-              bindL (pure (emitCall (fcToLoc fc) fn [uid] b0)) $ \(n, b1) => coerceUnionVal fc n TBig expTy b1
-          (True, _, _) => bindL (ensureUnionFinFn fc info) $ \fn =>
-            bindL (pure (emitCall (fcToLoc fc) fn [uid] b0)) $ \(n, b1) => coerceUnionVal fc n TBig expTy b1
-          (False, _, Just ci) => project ci expTy
-          (False, _, Nothing) => layoutMismatch fc actTy expTy
-      Nothing => bindL (emitFinCoerce fc Nothing uid actTy expTy b0) $ \case
-        Just (res ** _) => ok res
-        Nothing => coerceTransport fc SameType uid (Erased fc Placeholder) actTy (Erased fc Placeholder) expTy b0
-  where
-    unionOf : {0 w : CheckedWorld} -> SumRegistry w -> Ty -> Maybe SumInfo
-    unionOf reg (TSum sid) = lookupSumInfoReg sid reg >>= \si => toMaybe si.isUnion si
-    unionOf _ _ = Nothing
+coerceUnionVal fc uid s d b =
+  if s == d then ok (uid, b)
+    else coerceTransport fc SameType uid (Erased fc Placeholder) s (Erased fc Placeholder) d b
 
 -- An open-bound Fin producer (such as `toFin : Nat -> {0 n : Nat} -> Fin n`
 -- using a partial proof) lowers to `TBig`. Preserve that `TBig` binding at a
@@ -1128,7 +1144,7 @@ lowerPassage m cb fc fn path args extra env target b = do
         LiveLimit n => bindL (lowerExprU cb fc env value s b) $ \(v, b1) =>
                        bindL (coerceUnionVal fc v s TBig b1) $ \(x, b2) =>
                        bindL (requireLiveFin fc d n x b2) $ \((u, next) ** _) => finish u next
-        _ => bindL (casting fc ByWitness src s dst d) $ \case
+        _ => bindL (casting fc ByWitness (CrossingAt env from to) src s dst d) $ \case
           KeepValue _ => direct
           CheckValue why left right =>
             bindL (lowerExprU cb fc env value s b) $ \(v, b1) => do

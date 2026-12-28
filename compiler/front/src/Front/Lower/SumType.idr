@@ -641,17 +641,17 @@ transportFields : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState wor
 transportFields fc sumTyTm ct = do
   Right carrier <- canonicalizeSeqType normaliseHead sumTyTm
     | Left rej => failE (refuseSequenceRep fc rej)
-  let mismatch = refuse RefType fc ("cannot recover the field layout of " ++ show ct.ctorName)
+  let mismatch = \why => refuse RefType fc ("cannot recover the field layout of " ++ show ct.ctorName ++ " (" ++ why ++ ")")
                    "supply a concrete constructor instance with the declared erasure and fields"
-  (Ref _ (TyCon _) head, args) <- pure (unwindApp carrier) | _ => failE mismatch
-  Just (DeclaredCtor _ _ ar _ cTy (Just parent)) <- constructorDecl ct.ctorName | _ => failE mismatch
-  True <- pure (parent == !(toFullNames head) && ar == ct.arity) | False => failE mismatch
+  (Ref _ (TyCon _) head, args) <- pure (unwindApp carrier) | _ => failE (mismatch "no type constructor")
+  Just (DeclaredCtor _ _ ar _ cTy (Just parent)) <- constructorDecl ct.ctorName | _ => failE (mismatch "missing declaration")
+  True <- pure (parent == !(toFullNames head) && ar == ct.arity) | False => failE (mismatch "declaration differs")
   used <- extractHoInstClosed parent args >>= relevantParamPos parent
-  Just bMap <- bindersAt (LayoutIndex fc used) cTy args | Nothing => failE mismatch
+  Just bMap <- bindersAt (LayoutIndex fc used) cTy args | Nothing => failE (mismatch "incompatible result indices")
   (es, terms) <- ctorFields fc bMap cTy (the (List Bool, List ClosedTerm) ([], [])) $ \_, erased, dom, rest =>
     (\(bs, ts) => (erased :: bs, if erased then ts else force dom :: ts)) <$> force rest
   if es == ct.erasedPos && length terms == length ct.fieldTys
-    then ok (zip terms ct.fieldTys) else failE mismatch
+    then ok (zip terms ct.fieldTys) else failE (mismatch "erasure or field count differs")
 
 -- A fresh sum ties the knot for any transparent heads above it. Keep
 -- tracking the sum arguments across that boundary to detect growth.
