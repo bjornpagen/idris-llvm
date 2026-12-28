@@ -9,6 +9,7 @@ module Main
 
 import Prelude
 import Data.Fin
+import Data.List.Views
 
 %default total
 
@@ -56,6 +57,11 @@ widenPairReplaceTail x = replace {p = \n => (Fin n, Bool)} widenEq x
 narrowClosReplaceTail : (Fin (plus (S Z) (S Z)) -> Nat) -> (Fin (S (S Z)) -> Nat)
 narrowClosReplaceTail f = replace {p = \n => Fin n -> Nat} narrowEq f
 
+-- The index is rebuilt by append, but every stored element keeps its bound.
+backwards : {0 xs : List (Fin 2)} -> Data.List.Views.SnocList xs -> List Nat
+backwards Empty = []
+backwards (Snoc x _ rest) = finToNat x :: backwards rest
+
 main : IO ()
 main = do
   c <- getChar
@@ -68,3 +74,5 @@ main = do
   putStrLn (showFixedPair (narrowPairRewriteTail (bigVal, flag)))
   putStrLn (showBigPair (widenPairReplaceTail (finVal, flag)))
   putStrLn (show (narrowClosReplaceTail finToNat finVal))
+  let rows : List (List (Fin 2)) = [[], [finVal], [finVal, FZ], [finVal, FS FZ]]
+  printLn (all (\xs => backwards (snocList xs) == reverse (map finToNat xs)) rows)
