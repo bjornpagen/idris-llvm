@@ -454,23 +454,10 @@ mkWithClause : FC -> RawImp' nm -> List1 (RigCount, RawImp' nm, Maybe (RigCount,
 mkWithClause fc lhs ((rig, wval, prf) ::: wps) flags cls
   = WithClause fc lhs rig wval prf flags (withClausesAfter fc lhs wps flags cls)
 
--- Extract the RawImp term from a FieldUpdate.
-getFieldUpdateTerm : IFieldUpdate' nm -> RawImp' nm
-getFieldUpdateTerm (ISetField    _ term) = term
-getFieldUpdateTerm (ISetFieldApp _ term) = term
-
-
 export
 getFieldUpdatePath : IFieldUpdate' nm -> List Ident
 getFieldUpdatePath (ISetField    path _) = path
 getFieldUpdatePath (ISetFieldApp path _) = path
-
-
-export
-mapFieldUpdateTerm : (RawImp' nm -> RawImp' nm) -> IFieldUpdate' nm -> IFieldUpdate' nm
-mapFieldUpdateTerm f (ISetField    x term) = ISetField    x (f term)
-mapFieldUpdateTerm f (ISetFieldApp x term) = ISetFieldApp x (f term)
-
 
 export
 isIPrimVal : RawImp' nm -> Maybe Constant
@@ -481,21 +468,6 @@ export
 mapAltType : (RawImp' nm -> RawImp' nm) -> AltType' nm -> AltType' nm
 mapAltType f (UniqueDefault x) = UniqueDefault (f x)
 mapAltType _ u = u
-
-||| The parts of the syntax for a type and its value alike, each with the
-||| function applied.
-export
-mapOverlaid : (RawImp' nm -> RawImp' nm) -> Overlaid' nm -> Overlaid' nm
-mapOverlaid f (PairOf l r) = PairOf (f l) (f r)
-mapOverlaid f UnitOf = UnitOf
-mapOverlaid f (DPairOf opFC nameFC n r) = DPairOf opFC nameFC n (f r)
-
-||| The parts the syntax for a type and its value alike holds, each once.
-export
-overlaidParts : Overlaid' nm -> List (RawImp' nm)
-overlaidParts (PairOf l r) = [l, r]
-overlaidParts UnitOf = []
-overlaidParts (DPairOf _ _ _ r) = [r]
 
 export
 mapAppHeadM : (RawImp' nm -> Core (RawImp' nm)) -> RawImp' nm -> Core (RawImp' nm)
@@ -533,45 +505,45 @@ lhsInCurrentNS nest = mapAppHeadM $ \case
         Just _ => pure (IVar loc n)
     tm => pure tm
 
--- Covering: alternatives and record updates are reached through the
--- prelude's maps.
-export covering
+-- Prepend each written binder to the names on its right. A left-associated
+-- application spine never copies the names of its function.
+export
 findIBinds : RawImp' nm -> List Ident
-findIBinds (IPi fc rig p mn aty retty)
-    = findIBinds aty ++ findIBinds retty
-findIBinds (ILam fc rig p n aty sc)
-    = findIBinds aty ++ findIBinds sc
-findIBinds (IApp fc fn av)
-    = findIBinds fn ++ findIBinds av
-findIBinds (IAutoApp fc fn av)
-    = findIBinds fn ++ findIBinds av
-findIBinds (INamedApp _ fn _ av)
-    = findIBinds fn ++ findIBinds av
-findIBinds (IWithApp fc fn av)
-    = findIBinds fn ++ findIBinds av
-findIBinds (IAs fc _ _ (UN (Basic n)) pat)
-    = n :: findIBinds pat
-findIBinds (IAs fc _ _ n pat)
-    = findIBinds pat
-findIBinds (IMustUnify fc r pat)
-    = findIBinds pat
-findIBinds (IAlternative fc u alts)
-    = concatMap findIBinds alts
-findIBinds (ITypeOrValue fc ovl)
-    = concatMap findIBinds (overlaidParts ovl)
-findIBinds (IDelayed fc _ ty) = findIBinds ty
-findIBinds (IDelay fc tm) = findIBinds tm
-findIBinds (IForce fc tm) = findIBinds tm
-findIBinds (IQuote fc tm) = findIBinds tm
-findIBinds (IUnquote fc tm) = findIBinds tm
-findIBinds (IRunElab fc tm) = findIBinds tm
-findIBinds (IBindHere _ _ tm) = findIBinds tm
-findIBinds (IBindVar _ (UN (Basic n))) = [n]
-findIBinds (IUpdate fc updates tm)
-    = findIBinds tm ++ concatMap (findIBinds . getFieldUpdateTerm) updates
--- We've skipped lambda, case, let and local - rather than guess where the
--- name should be bound, leave it to the programmer
-findIBinds tm = []
+findIBinds tm = collect tm []
+  where
+    mutual
+      collect : RawImp' nm -> List Ident -> List Ident
+      collect (IPi _ _ _ _ t r) ns = collect t (collect r ns)
+      collect (ILam _ _ _ _ t r) ns = collect t (collect r ns)
+      collect (IApp _ f a) ns = collect f (collect a ns)
+      collect (IAutoApp _ f a) ns = collect f (collect a ns)
+      collect (INamedApp _ f _ a) ns = collect f (collect a ns)
+      collect (IWithApp _ f a) ns = collect f (collect a ns)
+      collect (IAs _ _ _ (UN (Basic n)) t) ns = n :: collect t ns
+      collect (IAs _ _ _ _ t) ns = collect t ns
+      collect (IMustUnify _ _ t) ns = collect t ns
+      collect (IAlternative _ _ ts) ns = alts ts ns
+      collect (ITypeOrValue _ (PairOf l r)) ns = collect l (collect r ns)
+      collect (ITypeOrValue _ (DPairOf _ _ _ r)) ns = collect r ns
+      collect (IDelayed _ _ t) ns = collect t ns
+      collect (IDelay _ t) ns = collect t ns
+      collect (IForce _ t) ns = collect t ns
+      collect (IQuote _ t) ns = collect t ns
+      collect (IUnquote _ t) ns = collect t ns
+      collect (IRunElab _ t) ns = collect t ns
+      collect (IBindHere _ _ t) ns = collect t ns
+      collect (IBindVar _ (UN (Basic n))) ns = n :: ns
+      collect (IUpdate _ us t) ns = collect t (fields us ns)
+      collect _ ns = ns
+
+      alts : List (RawImp' nm) -> List Ident -> List Ident
+      alts [] ns = ns
+      alts (t :: ts) ns = collect t (alts ts ns)
+
+      fields : List (IFieldUpdate' nm) -> List Ident -> List Ident
+      fields [] ns = ns
+      fields (ISetField _ t :: ts) ns = collect t (fields ts ns)
+      fields (ISetFieldApp _ t :: ts) ns = collect t (fields ts ns)
 
 -- Update the lhs of a clause so that any implicits named in the type are
 -- bound as @-patterns (unless they're already explicitly bound or appear as
@@ -586,13 +558,9 @@ implicitsAs : {auto c : Ref Ctxt Defs} ->
 implicitsAs n defs ns tm
   = do let implicits = findIBinds tm
        log "declare.def.lhs.implicits" 30 $ "Found implicits: " ++ show implicits
-       setAs (map Just (map (UN . Basic) implicits)) [] tm
+       setAs (map (Just . UN . Basic) implicits) [] tm
   where
-    -- Takes the function application expression which is the lhs of a clause
-    -- and decomposes it into the underlying function symbol and the variables
-    -- bound by appearing as arguments, and then passes this onto `findImps`.
-    -- More precisely, implicit and explicit arguments are recorded separately,
-    -- into `is` and `es` respectively.
+    -- A named argument can discharge either an implicit or an explicit binder.
     setAs : List (Maybe Name) -> List (Maybe Name) -> RawImp -> Core RawImp
     setAs is es (IApp loc f a)
         = do f' <- setAs is (Nothing :: es) f
@@ -615,12 +583,9 @@ implicitsAs n defs ns tm
                   pure $ IVar loc nm
             Just ty =>
                do ty' <- nf defs Env.empty ty
-                  implicits <- findImps is es ns ty'
-                  pure $ impAs (virtualiseFC loc) implicits (IVar loc nm)
+                  insertMissing is es ns ty' (IVar loc nm)
       where
-        -- If there's an @{c} in the list of given implicits, that's the next
-        -- autoimplicit, so don't rewrite the LHS and update the list of given
-        -- implicits
+        -- A positional argument consumes the next binder in its own list.
         updateNs : Name -> List (Maybe Name) -> Maybe (List (Maybe Name))
         updateNs n (Nothing :: ns) = Just ns
         updateNs n (x :: ns)
@@ -630,69 +595,33 @@ implicitsAs n defs ns tm
                          pure (x :: ns')
         updateNs n [] = Nothing
 
-        -- Finds the missing implicits which should be added to the lhs of the
-        -- original pattern clause.
-        --
-        -- The first argument, `ns`, specifies which implicit variables alredy
-        -- appear in the lhs, and therefore need not be added.
-        -- The second argument, `es`, specifies which *explicit* variables appear
-        -- in the lhs: this is used to determine when to stop searching for further
-        -- implicits to add.
-        findImps : List (Maybe Name) -> List (Maybe Name) ->
-                   List Name -> ClosedNF ->
-                   Core (List (Name, PiInfo RawImp))
-        -- When we are in a local definition, we have an explicit telescope
-        -- corresponding to the variables bound in the parent function.
-        -- Parameter blocks also introduce additional telescope of implicit, auto,
-        -- and explicit variables. So we first peel off all of the quantifiers
-        -- corresponding to these variables.
-        findImps ns es (_ :: locals) (NBind fc x (Pi {}) sc)
-          = do body <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-               findImps ns es locals body
-        -- don't add implicits coming after explicits that aren't given
-        findImps ns es [] (NBind fc x (Pi _ _ Explicit _) sc)
-            = do body <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-                 case es of
-                   -- Explicits were skipped, therefore all explicits are given anyway
-                   Just (UN Underscore) :: _ => findImps ns es [] body
-                   -- Explicits weren't skipped, so we need to check
-                   _ => case updateNs x es of
-                          Nothing => pure [] -- explicit wasn't given
-                          Just es' => findImps ns es' [] body
-        -- if the implicit was given, skip it
-        findImps ns es [] (NBind fc x (Pi _ _ AutoImplicit _) sc)
-            = do body <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-                 case updateNs x ns of
-                   Nothing => -- didn't find explicit call
-                      pure $ (x, AutoImplicit) :: !(findImps ns es [] body)
-                   Just ns' => findImps ns' es [] body
-        findImps ns es [] (NBind fc x (Pi _ _ p _) sc)
-            = do body <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-                 if Just x `elem` ns
-                   then findImps ns es [] body
-                   else pure $ (x, forgetDef p) :: !(findImps ns es [] body)
-        findImps _ _ locals _
+        -- Peel the parent telescope, then apply missing binders directly to
+        -- the head in telescope order. Stop at the first absent explicit.
+        insertMissing : List (Maybe Name) -> List (Maybe Name) ->
+                        List Name -> ClosedNF -> RawImp -> Core RawImp
+        insertMissing given explicit locals (NBind fc x (Pi _ _ info _) sc) hd = do
+          body <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
+          let here = virtualiseFC loc
+          case locals of
+            _ :: rest => insertMissing given explicit rest body hd
+            [] => case info of
+              Explicit => case explicit of
+                Just (UN Underscore) :: _ => insertMissing given explicit [] body hd
+                _ => case updateNs x explicit of
+                  Nothing => pure hd
+                  Just rest => insertMissing given rest [] body hd
+              AutoImplicit => case updateNs x given of
+                Just rest => insertMissing rest explicit [] body hd
+                Nothing => case x of
+                  UN (Basic _) => insertMissing given explicit [] body (INamedApp here hd x (IBindVar here x))
+                  _ => insertMissing given explicit [] body hd
+              _ => let hd' = if Just x `elem` given then hd
+                             else INamedApp here hd x (IAs here EmptyFC UseLeft x (Implicit here True))
+                    in insertMissing given explicit [] body hd'
+        insertMissing _ _ locals _ hd
           = do log "declare.def.lhs.implicits" 50 $
                   "Giving up with the following locals left: " ++ show locals
-               pure []
-
-        impAs : FC -> List (Name, PiInfo RawImp) -> RawImp -> RawImp
-        impAs loc' [] tm = tm
-        impAs loc' ((nm@(UN (Basic _)), AutoImplicit) :: ns) tm
-            = impAs loc' ns $
-                 INamedApp loc' tm nm (IBindVar loc' nm)
-
-        impAs loc' ((n, Implicit) :: ns) tm
-            = impAs loc' ns $
-                 INamedApp loc' tm n
-                     (IAs loc' EmptyFC UseLeft n (Implicit loc' True))
-
-        impAs loc' ((n, DefImplicit t) :: ns) tm
-            = impAs loc' ns $
-                 INamedApp loc' tm n
-                     (IAs loc' EmptyFC UseLeft n (Implicit loc' True))
-
-        impAs loc' (_ :: ns) tm = impAs loc' ns tm
+               pure hd
     setAs is es tm = pure tm
 
 ||| `definedInBlock` is used to figure out which definitions should

@@ -91,6 +91,8 @@ insertImpLam {vars} env tm (Just ty)
     written (GlueErased {}) = pure (Just tm)
     written (GlueNF {}) = pure Nothing
     written (GlueClosure {}) = pure Nothing
+    written (GlueContinuation {}) = pure Nothing
+    written (GlueResult _ _ t) = bindLamTm t
 insertImpLam env tm _ = pure tm
 
 -- Main driver for checking terms, after implicits have been added.

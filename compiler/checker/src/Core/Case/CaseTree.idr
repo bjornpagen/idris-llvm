@@ -12,7 +12,6 @@ import Decidable.Equality
 
 import Libraries.Data.NameMap
 import Libraries.Data.List.SizeOf
-import Libraries.Data.List.Thin
 
 %default total
 
@@ -332,30 +331,6 @@ mutual
   substPats : (to : List (Name, Pat)) -> List Pat -> List Pat
   substPats to [] = []
   substPats to (p :: ps) = substPat to p :: substPats to ps
-
-------------------------------------------------------------------------------
--- Canonical CaseTree thinning (replaces downstream Front.Builder.smallerTree)
-------------------------------------------------------------------------------
-
-mutual
-  export
-  shrinkCaseTree : Thin xs ys -> CaseTree ys -> Maybe (CaseTree xs)
-  shrinkCaseTree th (Case {name} _ p ty alts) = do
-    MkNVar slot <- shrinkVar th p
-    pure (Case {name} _ slot !(shrink ty th) !(shrinkCaseAlts th alts))
-  shrinkCaseTree th (STerm i t) = STerm i <$> shrink t th
-  shrinkCaseTree _ Impossible = Just Impossible
-  shrinkCaseTree _ Unmatched = Just Unmatched
-
-  shrinkCaseAlts : Thin xs ys -> List (CaseAlt ys) -> Maybe (List (CaseAlt xs))
-  shrinkCaseAlts _ [] = Just []
-  shrinkCaseAlts th (a :: rest) = [| shrinkCaseAlt th a :: shrinkCaseAlts th rest |]
-
-  shrinkCaseAlt : Thin xs ys -> CaseAlt ys -> Maybe (CaseAlt xs)
-  shrinkCaseAlt th (ConCase n k args sc) = ConCase n k args <$> shrinkCaseTree (keeps args th) sc
-  shrinkCaseAlt th (ConstCase c sc) = ConstCase c <$> shrinkCaseTree th sc
-  shrinkCaseAlt th (DelayCase t a sc) = DelayCase t a <$> shrinkCaseTree (Keep (Keep th)) sc
-  shrinkCaseAlt th (DefaultCase sc) = DefaultCase <$> shrinkCaseTree th sc
 
 ------------------------------------------------------------------------------
 -- R3 Checked Occurrence Identities (CaseTree & Term)

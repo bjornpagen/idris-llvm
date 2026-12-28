@@ -380,26 +380,6 @@ tryCandidates RequireUnique fc env top target run xs
                Gave (Repeated _) _ => collect cs
                Threw _ => collect cs
 
--- We can only resolve things which are at unrestricted multiplicity. Expression
--- search happens before linearity checking and we can't guarantee that just
--- because something is apparently available now, it will be available by the
--- time we get to linearity checking.
--- It's also fine to use anything if we're working at multiplicity 0
-getUsableEnv : FC -> RigCount ->
-               SizeOf done ->
-               Env Term vars ->
-               List (Term (done ++ vars), Term (done ++ vars))
-getUsableEnv fc rigc p [] = []
-getUsableEnv {vars = v :: vs} {done} fc rigc p (b :: env)
-   = let rest = getUsableEnv fc rigc (sucR p) env in
-         if (multiplicity b == top || isErased rigc)
-            then let 0 var = mkIsVar (hasLength p) in
-                     (Local (binderLoc b) Nothing _ var,
-                       rewrite appendAssociative done (Scope.single v) vs in
-                          weakenNs (sucR p) (binderType b)) ::
-                               rewrite appendAssociative done (Scope.single v) vs in rest
-            else rewrite appendAssociative done (Scope.single v) vs in rest
-
 -- Look up a type constructor's determining positions and flags once, from
 -- visible/imported context entries only (`lookupCtxtExactI`).
 lookupTCon : Defs -> FC -> Name -> Core (NatSet, TypeFlags)
@@ -484,7 +464,7 @@ mutual
 -- what it gives is of the family or a pair (`findPos`), or is fixed by a
 -- pattern. An unknown is not: `findDirect` would solve it to the goal, and
 -- take a function that is only called for an instance.
-mayMeet : {vars : _} -> {auto c : Ref Ctxt Defs} -> Name -> Env Term vars -> NF vars -> Core Bool
+mayMeet : {0 vars : Scope} -> {auto c : Ref Ctxt Defs} -> Name -> Env Term vars -> NF vars -> Core Bool
 mayMeet goal _ (NTCon _ n _ _) = if n == goal then pure True else isPairType n
 mayMeet goal _ (NApp _ (NMeta (PV {}) _ _) _) = pure True
 mayMeet goal env (NBind fc _ (Pi {}) sc)
@@ -492,36 +472,53 @@ mayMeet goal env (NBind fc _ (Pi {}) sc)
 mayMeet goal env (NErased _ (Dotted t)) = mayMeet goal env t
 mayMeet _ _ _ = pure False
 
+data LocalHint : Scope -> Type where
+  HintAt : FC -> (i : Nat) -> (0 p : IsVar x i vs) -> NF vs -> LocalHint vs
+
+-- Search precedes linearity checking. Only erased goals may use restricted
+-- binders. Inspect each type in its defining tail before retaining the local.
+localCandidates : {auto c : Ref Ctxt Defs} -> {0 free, done, vars : Scope} ->
+                  Defs -> RigCount -> Env Term free -> NF free -> SizeOf done ->
+                  (0 same : done ++ vars = free) -> Env Term vars ->
+                  List (LocalHint free) -> Core (List (LocalHint free))
+localCandidates _ _ _ _ _ _ [] acc = pure (reverse acc)
+localCandidates {vars = v :: vs} {done} {free} defs rig full target p same (b :: env) acc = do
+  let shift = sucR {a = v} p
+      0 next = trans (sym (appendAssociative done (Scope.single v) vs)) same
+      0 var : IsVar v (size p) free
+      var = rewrite sym same in mkIsVar (hasLength p)
+  acc' <- if multiplicity b == top || isErased rig
+             then do ty <- nfTail defs next shift full (binderType b)
+                     keep <- case target of
+                       NTCon _ goal _ _ => mayMeet goal full ty
+                       _ => pure True
+                     pure (if keep then HintAt (binderLoc b) (size p) var ty :: acc else acc)
+             else pure acc
+  localCandidates defs rig full target shift next env acc'
+
 searchLocalVars : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                   FC -> RigCount -> (defaults : Bool) -> List (Term vars) ->
                   (track : Track) -> (defining : Name) -> (topTy : ClosedTerm) ->
                   Env Term vars -> (target : NF vars) -> Core (Searched (Term vars))
 searchLocalVars fc rig defaults trying track def top env target
     = do defs <- get Ctxt
-         usable <- traverse (traversePair (nf defs env)) (getUsableEnv fc rig zero env)
-         candidates <- filterM (candidate . snd) usable
+         candidates <- localCandidates defs rig env target zero Refl env []
          tryCandidates RequireUnique fc env top target (searchLocal defs) candidates
   where
-    candidate : NF vars -> Core Bool
-    candidate nty = case target of
-                         NTCon _ goal _ _ => mayMeet goal env nty
-                         _ => pure True
-
     clearEnvType : {idx : Nat} -> (0 p : IsVar nm idx vs) -> FC -> Env Term vs -> Env Term vs
     clearEnvType First fc (b :: env) = Lam (binderLoc b) (multiplicity b) Explicit (Erased fc Placeholder) :: env
     clearEnvType (Later p) fc (b :: env) = b :: clearEnvType p fc env
-
-    clearEnv : Term vars -> Env Term vars -> Env Term vars
-    clearEnv (Local fc _ _ p) env = clearEnvType p fc env
-    clearEnv _ env = env
 
     clash : NF vars -> NF vars -> Bool
     clash (NTCon _ n _ _) (NTCon _ goal _ _) = n /= goal
     clash _ _ = False
 
-    searchLocal : Defs -> (Term vars, NF vars) -> Core (Searched (Term vars))
-    searchLocal defs (prf, nty) = findPos [<] nty
+    searchLocal : Defs -> LocalHint vars -> Core (Searched (Term vars))
+    searchLocal defs (HintAt loc i var nty) = findPos [<] nty
       where
+        prf : Term vars
+        prf = Local loc Nothing i var
+
         part : SnocList (Name, Closure vars, Closure vars) -> Core (Term vars)
         part [<] = pure prf
         part path = quote defs env (partsShareLets !(nf defs env !(foldlC project prf path)))
@@ -541,7 +538,7 @@ searchLocalVars fc rig defaults trying track def top env target
                     then do head <- part path
                             logTermNF "auto" 10 "Local var candidate " env (apply fc head (map metaApp args))
                             solveSubgoals fc defaults trying False ({ via := ByLocal } track)
-                                          def top (clearEnv prf env) head args
+                                          def top (clearEnvType var loc env) head args
                     else do logNF "auto" 10 "Can't use " env ty
                             cantSolve fc top
 

@@ -213,19 +213,13 @@ mutual
   mightMatch defs _ (NErased {}) = pure Poly
   mightMatch _ _ _ = pure NoMatch
 
--- Return true if the given name could return something of the given target type
-couldBeName : {auto c : Ref Ctxt Defs} ->
-              {vars : _} ->
-              Defs -> NF vars -> Name -> Core TypeMatch
-couldBeName defs target n
-    = case !(lookupTyExact n (gamma defs)) of
-           Nothing => pure Poly -- could be a local name, don't rule it out
-           Just ty => mightMatchD defs target !(nf defs Env.empty ty)
-
 couldBeFn : {auto c : Ref Ctxt Defs} ->
             {vars : _} ->
             Defs -> NF vars -> RawImp -> Core TypeMatch
-couldBeFn defs ty (IVar _ n) = couldBeName defs ty n
+couldBeFn defs target (IVar _ n)
+    = case !(lookupTyExact n (gamma defs)) of
+           Nothing => pure Poly -- could be a local name, don't rule it out
+           Just ty => mightMatchD defs target !(nf defs Env.empty ty)
 couldBeFn defs ty (IAlternative {}) = pure Concrete
 couldBeFn defs ty _ = pure Poly
 
@@ -241,13 +235,12 @@ couldBe defs ty app = pure Poly
 -- The meanings the target type leaves, narrowed at each attempt from all of
 -- them: one whose type matches rules out one whose type only might, but may
 -- no longer match itself once more of the target is known.
-pruneByType : {vars : _} ->
-              {auto c : Ref Ctxt Defs} ->
-              Env Term vars -> NF vars -> List RawImp ->
-              Core (List RawImp)
-pruneByType env target alts
+pruneByType : {vars : _} -> {auto c : Ref Ctxt Defs} ->
+              NF vars -> List RawImp -> Core (List RawImp)
+pruneByType target alts
     = do defs <- get Ctxt
-         matches <- traverse (\alt => (, alt) <$> couldBe defs (stripDelay target) alt) alts
+         let result = stripDelay target
+         matches <- traverse (\alt => (, alt) <$> couldBe defs result alt) alts
          let sure = any (\case { (Concrete, _) => True; _ => False }) matches
          res <- map snd <$> filterM (keeps defs sure) matches
          -- if none of them work, better to show all the errors
@@ -260,6 +253,32 @@ pruneByType env target alts
     keeps defs True (Poly, alt) = case getFn alt of
       IVar _ n => isNothing <$> lookupCtxtExact n (gamma defs)
       _ => pure True
+
+-- An outer result can rule out a different rigid family, never prefer one
+-- survivor to another. Keep all competing readings for the ordinary solver,
+-- including defaults, ordered choices and results depending on arguments.
+initialReadings : {vars : _} -> {auto c : Ref Ctxt Defs} ->
+                  AltType -> List RawImp -> Glued vars -> Core (List RawImp)
+initialReadings choice alts expected = do
+  target <- getNF expected
+  let (Unique, GlueResult head _ _, NApp _ (NMeta {}) _) = (choice, expected, target)
+        | _ => pruneByType target alts
+  defs <- get Ctxt
+  [one] <- filterM (possible defs !(getFullName head)) alts | _ => pure alts
+  pure [one]
+  where
+    rigid : Term vs -> Maybe Name
+    rigid (Bind _ _ (Pi {}) sc) = rigid sc
+    rigid tm = case getFn tm of
+      Ref _ (TyCon _) n => Just n
+      _ => Nothing
+
+    possible : Defs -> Name -> RawImp -> Core Bool
+    possible defs head tm = do
+      let IVar _ n@(Resolved _) = getFn tm | _ => pure True
+      Just ty <- lookupTyExact n (gamma defs) | Nothing => pure True
+      let Just result = rigid ty | Nothing => pure True
+      pure (head == !(getFullName result))
 
 getName : RawImp -> Maybe Name
 getName (IVar _ n) = Just n
@@ -310,7 +329,7 @@ checkDefaultDelayed : {vars : _} ->
                       Core (Term vars, Glued vars)
 checkDefaultDelayed rig elabinfo nest env fc def alts solvemode delayed expected
     = do solveConstraints solvemode Normal
-         alts' <- pruneByType env !(getNF expected) alts
+         alts' <- pruneByType !(getNF expected) alts
 
          withDefault fc env delayed
            (map (\t => (getName t, checkImp rig elabinfo nest env t (Just expected))) alts')
@@ -329,7 +348,7 @@ checkAlternativeDelayed : {vars : _} ->
                           (delayed : Bool) -> (expected : Glued vars) ->
                           Core (Term vars, Glued vars)
 checkAlternativeDelayed rig elabinfo nest env fc uniq alts solvemode delayed expected
-    = do alts' <- pruneByType env !(getNF expected) alts
+    = do alts' <- pruneByType !(getNF expected) alts
          let tryall = case uniq of
                            FirstSuccess => anyOne fc
                            _ => exactlyOne' (not delayed) fc env
@@ -379,7 +398,7 @@ checkAlternative rig elabinfo nest env fc (UniqueDefault def) alts mexpected
              \dl, delayed, exp =>
                checkDefaultDelayed {dl} rig elabinfo nest env fc def alts (solveMode elabinfo) delayed exp
 checkAlternative rig elabinfo nest env fc uniq alts mexpected
-    = do Just [alt] <- traverseOpt (\exp => pruneByType env !(getNF exp) alts) mexpected
+    = do Just [alt] <- traverseOpt (initialReadings uniq alts) mexpected
            | _ => do expected <- expectedOr fc env mexpected
                      delayOnFailure fc rig env expected ambiguous Ambiguity $
                        \dl, delayed, exp =>

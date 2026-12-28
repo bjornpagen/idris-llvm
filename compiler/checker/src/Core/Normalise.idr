@@ -39,6 +39,10 @@ data Glued : Scoped where
   GlueErased     : FC -> Glued vars
   GlueNF         : Env Term vars -> NF vars -> Glued vars
   GlueClosure    : Env Term vars -> Closure vars -> Glued vars
+  -- A final argument checked before the application result. Only a lambda
+  -- with exactly that result can carry its eventual rigid head to the body.
+  GlueContinuation : Name -> NF vars -> Env Term vars -> Closure vars -> Glued vars
+  GlueResult       : Name -> Env Term vars -> Term vars -> Glued vars
 
 ||| Each argument crosses the preceding binders once, at its Pi.
 ||| A let adds a binder without consuming an argument.
@@ -57,6 +61,7 @@ export
 isFromTerm : Glued vars -> Bool
 isFromTerm (GlueNF {}) = False
 isFromTerm (GlueClosure {}) = False
+isFromTerm (GlueContinuation {}) = False
 isFromTerm _ = True
 
 export
@@ -68,6 +73,8 @@ getTerm (GlueType loc u) = pure (TType loc u)
 getTerm (GlueErased loc) = pure (Erased loc Placeholder)
 getTerm (GlueNF env nf) = do defs <- get Ctxt; quoteType defs env nf
 getTerm (GlueClosure env clos) = do defs <- get Ctxt; quoteType defs env clos
+getTerm (GlueContinuation _ _ env clos) = getTerm (GlueClosure env clos)
+getTerm (GlueResult _ _ tm) = pure tm
 
 export
 getNF : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Glued vars -> Core (NF vars)
@@ -78,6 +85,8 @@ getNF (GlueType loc u) = pure (NType loc u)
 getNF (GlueErased loc) = pure (NErased loc Placeholder)
 getNF (GlueNF _ nf) = pure nf
 getNF (GlueClosure _ clos) = do defs <- get Ctxt; evalClosure defs clos
+getNF (GlueContinuation _ _ env clos) = getNF (GlueClosure env clos)
+getNF (GlueResult _ env tm) = getNF (GlueTerm env tm)
 
 export
 gnf : {0 vars : Scope} -> Env Term vars -> Term vars -> Glued vars

@@ -155,6 +155,22 @@ needsDelay (InLHS _) _ tm = pure (needsDelayLHS tm)
 needsDelay _ (Known _) tm = needsDelayExpr tm
 needsDelay _ Unread _ = pure False
 
+-- Keep the application result unsolved until after its final argument:
+-- solving it now would give a concrete overload priority over a polymorphic
+-- one before checking their domains. Carry only its eventual rigid head.
+continuation : {auto c : Ref Ctxt Defs} ->
+               ElabMode -> Maybe (Glued vars) -> ScopeClosure vars -> NF vars ->
+               Env Term vars -> Closure vars -> Core (Glued vars)
+continuation InExpr (Just expected) (Evaluating _ _ _ _ body []) result@(NApp _ (NMeta {}) (_ :: _)) env ty = do
+  let True = foldDependencies (\_, _ => id) (\i, free => free && i /= 0) 0 True body
+        | False => pure (GlueClosure env ty)
+  case expected of
+    GlueResult head _ _ => pure (GlueContinuation head result env ty)
+    _ => case !(getNF expected) of
+           NTCon _ head _ _ => pure (GlueContinuation head result env ty)
+           _ => pure (GlueClosure env ty)
+continuation _ _ _ _ env ty = pure (GlueClosure env ty)
+
 checkValidPattern : {vars : Scope} ->
                     {auto c : Ref Ctxt Defs} ->
                     {auto u : Ref UST UState} ->
@@ -370,10 +386,14 @@ parameters {vars : Scope}
                    Core (Term vars, Glued vars)
     checkRestApp argRig tm x aty sc arg expargs autoargs namedargs known
        = do defs <- get Ctxt
-            rest <- case known of
-                         Unread => do sc' <- applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder))
-                                      pure (if !(concrete defs env sc') then Known False else Unread)
-                         _ => pure known
+            let ordinary = GlueClosure env aty
+            (rest, argument) <- case known of
+              Unread => do sc' <- applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder))
+                           False <- concrete defs env sc' | True => pure (Known False, ordinary)
+                           let (ILam _ _ Explicit _ _ (IApp {}), [], [], []) = (arg, expargs, autoargs, namedargs)
+                                 | _ => pure (Unread, ordinary)
+                           pure (Unread, !(continuation (elabMode elabinfo) expty sc sc' env aty))
+              _ => pure (known, ordinary)
             -- In theory we can check the arguments in any order. But it turns
             -- out that it's sometimes better to do the rightmost arguments
             -- first to give ambiguity resolution more to work with. So
@@ -422,14 +442,14 @@ parameters {vars : Scope}
                     -- implicit that we can't use yet because we don't know
                     -- about it. In that case, use checkLtoR
                       (\err => case (err, rest) of
-                                    (InvalidArgs _ _ [] _, Known waits) => Right <$> checkLtoR (Unfit waits)
-                                    (InvalidArgs {}, _) => Right <$> checkLtoR rest
+                                    (InvalidArgs _ _ [] _, Known waits) => Right <$> checkLtoR ordinary (Unfit waits)
+                                    (InvalidArgs {}, _) => Right <$> checkLtoR ordinary rest
                                     _ => throw err)
                       >>= either throw pure
-               else checkLtoR rest
+               else checkLtoR argument rest
       where
-        checkLtoR : Rest -> Core (Term vars, Glued vars)
-        checkLtoR rest
+        checkLtoR : Glued vars -> Rest -> Core (Term vars, Glued vars)
+        checkLtoR argument rest
           = do defs <- get Ctxt
                logNF "elab" 10 ("Full function type") env
                         (NBind fc x (Pi fc argRig Explicit aty) sc)
@@ -439,7 +459,7 @@ parameters {vars : Scope}
                                        expty
                            pure ("Overall expected type: " ++ show ety))
                res <- check argRig ({ topLevel := False } elabinfo)
-                                     nest env arg (Just (GlueClosure env aty))
+                                     nest env arg (Just argument)
                (argv, argt) <- checkValidPattern (elabMode elabinfo) rig env fc res
 
                logGlueNF "elab" 10 "Got arg type" env argt

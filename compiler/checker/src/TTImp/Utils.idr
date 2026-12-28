@@ -69,37 +69,25 @@ export
 findIBindVars : RawImp -> List Name
 findIBindVars tm = collectScan ScanIBind tm [<] <>> []
 
--- The terms of quoted declarations and clauses, searched for unquotes in
--- the order the declarations list them. What an enclosing form's own terms
--- gave stands once, `before` and `after` the first item it holds, if any.
+-- Only a nonempty block contributes its enclosing terms. A parameter
+-- block visits the first declaration before its parameters' types.
 quotedClause : List Name -> ImpClause -> SnocList Name -> SnocList Name
-quotedClauses : List Name -> (before : SnocList Name -> SnocList Name) ->
-                List ImpClause -> SnocList Name -> SnocList Name
-quotedClausesRest : List Name -> List ImpClause -> SnocList Name -> SnocList Name
+quotedClauses : List Name -> List ImpClause -> SnocList Name -> SnocList Name
 quotedDecl : List Name -> ImpDecl -> SnocList Name -> SnocList Name
-quotedDecls : List Name -> (before, after : SnocList Name -> SnocList Name) ->
-              List ImpDecl -> SnocList Name -> SnocList Name
-quotedDeclsRest : List Name -> List ImpDecl -> SnocList Name -> SnocList Name
+quotedDecls : List Name -> List ImpDecl -> SnocList Name -> SnocList Name
 
-quotedClausesRest _ [] acc = acc
-quotedClausesRest env (cl :: cls) acc = quotedClausesRest env cls (quotedClause env cl acc)
-
-quotedClauses _ _ [] acc = acc
-quotedClauses env before (cl :: cls) acc
-    = quotedClausesRest env cls (quotedClause env cl (before acc))
+quotedClauses _ [] acc = acc
+quotedClauses env (cl :: cls) acc = quotedClauses env cls (quotedClause env cl acc)
 
 quotedClause env (PatClause _ lhs rhs) acc
     = findBindableNamesQuot env rhs (findBindableNamesQuot env lhs acc)
+quotedClause _ (WithClause _ _ _ _ _ _ []) acc = acc
 quotedClause env (WithClause _ lhs _ wval _ _ cls) acc
-    = quotedClauses env (\a => findBindableNamesQuot env lhs (findBindableNamesQuot env wval a)) cls acc
+    = quotedClauses env cls (findBindableNamesQuot env lhs (findBindableNamesQuot env wval acc))
 quotedClause env (ImpossibleClause _ lhs) acc = findBindableNamesQuot env lhs acc
 
-quotedDeclsRest _ [] acc = acc
-quotedDeclsRest env (d :: ds) acc = quotedDeclsRest env ds (quotedDecl env d acc)
-
-quotedDecls _ _ _ [] acc = acc
-quotedDecls env before after (d :: ds) acc
-    = quotedDeclsRest env ds (after (quotedDecl env d (before acc)))
+quotedDecls _ [] acc = acc
+quotedDecls env (d :: ds) acc = quotedDecls env ds (quotedDecl env d acc)
 
 quotedMaybe : List Name -> Maybe RawImp -> SnocList Name -> SnocList Name
 quotedMaybe _ Nothing acc = acc
@@ -140,15 +128,16 @@ quotedDecl env (IClaim (MkFCVal _ (MkIClaimData _ _ _ (MkWithFCTyName _ _ ty))))
 quotedDecl env (IData _ _ _ (MkImpData _ _ tycon _ datacons)) acc
     = quotedTys env datacons (quotedMaybe env tycon acc)
 quotedDecl env (IData _ _ _ (MkImpLater _ _ tycon)) acc = findBindableNamesQuot env tycon acc
-quotedDecl env (IDef _ _ cls) acc = quotedClausesRest env cls acc
-quotedDecl env (IParameters _ (p ::: ps) ds) acc
-    = quotedDecls env id (\a => quotedParamTys env ps (quotedParamTy env p a)) ds acc
+quotedDecl env (IDef _ _ cls) acc = quotedClauses env cls acc
+quotedDecl _ (IParameters _ _ []) acc = acc
+quotedDecl env (IParameters _ (p ::: ps) (d :: ds)) acc
+    = quotedDecls env ds (quotedParamTys env ps (quotedParamTy env p (quotedDecl env d acc)))
 quotedDecl env (IRecord _ _ _ _ (MkFCVal _ (MkImpRecord (MkWithName _ (MkWithRigName _ _ bind :: params))
                                                         (MkWithNameOpts _ _ fields@(_ :: _))))) acc
     = quotedParams env params (quotedFields env fields (quotedBind env bind acc))
 quotedDecl _ (IRecord {}) acc = acc
-quotedDecl env (IFail _ _ ds) acc = quotedDeclsRest env ds acc
-quotedDecl env (INamespace _ _ ds) acc = quotedDeclsRest env ds acc
+quotedDecl env (IFail _ _ ds) acc = quotedDecls env ds acc
+quotedDecl env (INamespace _ _ ds) acc = quotedDecls env ds acc
 quotedDecl env (ITransform _ _ lhs rhs) acc
     = findBindableNamesQuot env rhs (findBindableNamesQuot env lhs acc)
 quotedDecl _ (IPragma _ _ _) acc = acc
@@ -195,7 +184,7 @@ collectScan m (IQuote _ t) acc = case m of
     ScanBind _ env => findBindableNamesQuot env t acc
     ScanIBind      => acc
 collectScan m (IQuoteDecl _ ds) acc = case m of
-    ScanBind _ env => quotedDeclsRest env ds acc
+    ScanBind _ env => quotedDecls env ds acc
     ScanIBind      => acc
 collectScan m (IAlternative _ _ alts) acc = collectIn m alts acc
 -- A name either reading would bind, each written part searched once (see PairOf/DPairOf).
@@ -216,10 +205,10 @@ findBindableNamesQuot env (ILam _ _ _ _ argTy lamTy) acc
     = findBindableNamesQuot env lamTy (findBindableNamesQuot env argTy acc)
 findBindableNamesQuot env (ILet _ _ _ _ nTy nVal scope) acc
     = findBindableNamesQuot env scope (findBindableNamesQuot env nVal (findBindableNamesQuot env nTy acc))
-findBindableNamesQuot env (ICase _ _ x ty cls) acc
-    = quotedClauses env (\a => findBindableNamesQuot env ty (findBindableNamesQuot env x a)) cls acc
-findBindableNamesQuot env (ILocal _ ds x) acc
-    = quotedDecls env (findBindableNamesQuot env x) id ds acc
+findBindableNamesQuot env (ICase _ _ x ty cls@(_ :: _)) acc
+    = quotedClauses env cls (findBindableNamesQuot env ty (findBindableNamesQuot env x acc))
+findBindableNamesQuot env (ILocal _ ds@(_ :: _) x) acc
+    = quotedDecls env ds (findBindableNamesQuot env x acc)
 findBindableNamesQuot env (ICaseLocal _ _ _ _ x) acc = findBindableNamesQuot env x acc
 findBindableNamesQuot env (IApp _ x y) acc
     = findBindableNamesQuot env y (findBindableNamesQuot env x acc)
@@ -245,17 +234,6 @@ findBindableNamesQuot env (IMustUnify _ _ y) acc = findBindableNamesQuot env y a
 findBindableNamesQuot env (IUnifyLog _ _ x) acc = findBindableNamesQuot env x acc
 findBindableNamesQuot _ _ acc = acc
 
--- The names in scope in a clause: those its left-hand side binds, whether
--- its variables are marked as bound yet or not, and those around it.
-clauseScope : (bound : List Name) -> (lhs : RawImp) -> List Name
-clauseScope bound lhs
-    = map snd (findBindableNames True bound lhs) ++ findIBindVars lhs ++ bound
-
--- A variable, substituted unless it is bound.
-substVar : (bound : List Name) -> List (Name, RawImp) -> FC -> Name -> RawImp
-substVar bound ps fc n
-    = if n `elem` bound then IVar fc n else maybe (IVar fc n) id (lookup n ps)
-
 data RawRewrite
     = RwNames (List Name) (List (Name, RawImp))
     | RwBind (List (Name, Name))
@@ -278,12 +256,14 @@ rwArg : RawRewrite -> Maybe Name -> RawRewrite
 rwArg rw@(RwBind _) mn = rwBindMaybe rw mn
 rwArg rw            _  = rw
 
-rwBindMany : RawRewrite -> List Name -> RawRewrite
-rwBindMany (RwNames bound ps) ns = RwNames (ns ++ bound) ps
-rwBindMany rw                 _  = rw
+-- Unmarked binders first, then IBindVars, then the surrounding scope.
+underClause : List Name -> List (Name, RawImp) -> RawImp -> RawRewrite
+underClause bound ps lhs =
+  let raw = collectScan (ScanBind True []) lhs [<]
+   in RwNames (collectScan ScanIBind lhs raw <>> bound) ps
 
 rwVar : RawRewrite -> FC -> Name -> RawImp
-rwVar (RwNames bound ps) fc n = substVar bound ps fc n
+rwVar (RwNames bound ps) fc n = if n `elem` bound then IVar fc n else maybe (IVar fc n) id (lookup n ps)
 rwVar (RwBind ns)        fc n = maybe (IVar fc n) (IBindVar fc) (lookup n ns)
 rwVar (RwLoc fc')        _  n = IVar fc' n
 
@@ -371,12 +351,12 @@ mutual
 
   rwClause : RawRewrite -> ImpClause -> ImpClause
   rwClause (RwBind _) cl = cl
-  rwClause rw@(RwNames bound _) (PatClause fc lhs rhs)
-      = PatClause fc lhs (rwTerm (rwBindMany rw (clauseScope [] lhs)) rhs)
+  rwClause (RwNames bound ps) (PatClause fc lhs rhs)
+      = PatClause fc lhs (rwTerm (underClause bound ps lhs) rhs)
   rwClause rw@(RwLoc fc') (PatClause _ lhs rhs)
       = PatClause fc' (rwTerm rw lhs) (rwTerm rw rhs)
-  rwClause rw@(RwNames _ _) (WithClause fc lhs rig wval prf flags cs)
-      = let rw' = rwBindMany rw (clauseScope [] lhs)
+  rwClause (RwNames bound ps) (WithClause fc lhs rig wval prf flags cs)
+      = let rw' = underClause bound ps lhs
             below = maybe rw' (\p => rwBind rw' (snd p)) prf in
             WithClause fc lhs rig (rwTerm rw' wval) prf flags (rwClauses below cs)
   rwClause rw@(RwLoc fc') (WithClause _ lhs rig wval prf flags cs)
@@ -443,18 +423,10 @@ etaExpandImplicits : {auto c : Ref Ctxt Defs} ->
                      {auto u : Ref UST UState} ->
                      FC -> (imps : List Name) -> (lhs, rhs : RawImp) ->
                      Core (RawImp, RawImp)
-etaExpandImplicits fc imps lhs rhs
-    = do namedImps <- for imps $ \nm => (nm,) <$> genVarName (known Karg)
-         let lhsArgs = namedImps <&> makeArg True
-         let rhsArgs = namedImps <&> makeArg False
-         pure (apply lhs lhsArgs, apply rhs rhsArgs)
-  where
-    ivar : (bind : Bool) -> Name -> RawImp
-    ivar True  = IBindVar fc
-    ivar False = IVar fc
-
-    makeArg : (bind : Bool) -> (Name, Name) -> Arg
-    makeArg bind (n, bindName) = Named fc n $ ivar bind bindName
+etaExpandImplicits fc [] lhs rhs = pure (lhs, rhs)
+etaExpandImplicits fc (n :: ns) lhs rhs = do
+  v <- genVarName (known Karg)
+  etaExpandImplicits fc ns (INamedApp fc lhs n (IBindVar fc v)) (INamedApp fc rhs n (IVar fc v))
 
 -- What follows makes fresh names, spelling candidates until one is free,
 -- and names arguments from what the evaluator makes of their types. A

@@ -169,9 +169,19 @@ parameters {vars : Scope}
                       let rigb = rigl `min` rigp
                       lambdaUnifyResult <- convert fc elabinfo env (gnf env tyv) (gnf env pty)
                       (env', nest') <- extendScope ScopeLam fc rigb info' n nest env tyv
+                      -- The continuation's result and the application's must
+                      -- agree before using any fact from outside this binder.
+                      let bodyTy = gnf env' (compat psc)
+                      expected <- case expty_in of
+                        GlueContinuation head result _ _ => do
+                          let Just ret = shrink psc (Drop Refl) | Nothing => pure bodyTy
+                          if eqTerm ret !(quoteType !(get Ctxt) env result)
+                             then pure (GlueResult head env' (compat psc))
+                             else pure bodyTy
+                        _ => pure bodyTy
                       (scopev, scopet) <- inScope fc env' (\e' =>
                                             check {e=e'} rig elabinfo nest' env' scope
-                                                  (Just (gnf env' (compat psc))))
+                                                  (Just expected))
                       let elaboratedPiType = Bind fc n (Pi fc' rigb info' tyv) !(getTerm scopet)
                       logTermNF "elab.binder" 10 "Lambda type" env exptynf
                       logGlueNF "elab.binder" 10 "Got scope type" env' scopet
