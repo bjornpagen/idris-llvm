@@ -462,40 +462,25 @@ normalisePrims viewConstant n args tm env
               | _ => pure Nothing
         let True = isPrimName !getPrimitiveNames !(getFullName n) -- is a primitive
               | _ => pure Nothing
-        -- A literal is its one form where its type writes its values as the
-        -- literal is, at every magnitude; one its type's conversion builds
-        -- keeps its conversion, at every magnitude, so its cost never grows
-        -- with the literal. A left-hand side's is a pattern (`checkApp`).
-        form <- formAt
+        -- Read the solved type argument before evaluating the conversion.
+        -- Building a Fin here can cost its entire magnitude, only to discard it.
+        let (_, ty :: _ :: _) = getFnArgs tm
+              | _ => pure Nothing
         defs <- get Ctxt
-        v <- nfOpts ({ running := RunsSharedPrimitives } defaultOpts) defs env tm
-        AsWritten <- pure (heldAs form v)
-          | _ => pure Nothing
-        tm' <- quote defs env v
-        -- A function that makes a closed natural's literal, applied to the
-        -- count, is the natural's value; any other is an application.
-        value <- allM (map isJust . makerOf defs) (functionsOf tm')
-        pure (toMaybe value tm')
+        case !(literalFormOf !(nf defs env ty)) of
+          Built => pure Nothing
+          AsWritten => readLiteral defs (const True)
+          AsCount => readLiteral defs (isJust . countedOf)
   where
-    -- A term's literal takes its form from the type its conversion is
-    -- applied to, the conversion's first argument, as the term holds it:
-    -- the type the literal's elaboration solved, which the application's
-    -- own result type may not yet show.
-    formAt : Core LiteralForm
-    formAt = case getFnArgs tm of
-      (_, ty :: _ :: _) => do defs <- get Ctxt
-                              literalFormOf !(nf defs env ty)
-      _ => pure Built
-
-    -- A natural's literal is its count only where the evaluator holds its
-    -- value by its count, as its value, taken to its head, shows: a held
-    -- count costs its digits to read back, where a natural the evaluator
-    -- builds a successor at a time would cost its magnitude. The head is
-    -- all that is evaluated, so the test costs nothing that grows with
-    -- the literal.
-    heldAs : LiteralForm -> NF vs -> LiteralForm
-    heldAs AsCount v = maybe Built (const AsWritten) (countedOf v)
-    heldAs form _ = form
+    -- Only quote a natural already held as a count. Any application left
+    -- after quoting must itself be a constructor for that count.
+    readLiteral : Defs -> (NF vs -> Bool) -> Core (Maybe (Term vs))
+    readLiteral defs compact = do
+      v <- nfOpts ({ running := RunsSharedPrimitives } defaultOpts) defs env tm
+      True <- pure (compact v) | False => pure Nothing
+      tm' <- quote defs env v
+      value <- allM (map isJust . makerOf defs) (functionsOf tm')
+      pure (toMaybe value tm')
 
 ||| A checked term with each literal whose type its elaboration did not yet
 ||| know (an unknown then, solved since) normalised as elaboration

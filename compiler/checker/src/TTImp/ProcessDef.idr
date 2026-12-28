@@ -660,27 +660,24 @@ checkClause {vars} mult vis totreq n opts nest env
              newlhs <- getNewLHS ploc drop nest wname wargnames lhs patlhs
              pure (ImpossibleClause ploc newlhs)
 
--- Calculate references for the given name, and recursively if they haven't
--- been calculated already: what its compile-time tree, the program the
--- frontend translates, refers to. The references are asked for first, so
--- that a definition whose references are known has its tree left as it is
--- held: every reference in the tree is read, so a stored tree is decoded.
-calcRefs : {auto c : Ref Ctxt Defs} ->
-           (aTotal : Name) -> (fn : Name) -> Core ()
-calcRefs at fn
-    = do defs <- get Ctxt
-         Just gdef <- lookupCtxtExact fn (gamma defs)
-              | _ => pure ()
-         let Nothing = refersToM gdef
-              | Just _ => pure () -- already done
-         let PMDef r cargs body = definition gdef
-              | _ => pure () -- not a function definition
-         tree_ct <- treeOf body
-         let metas = CaseTree.getMetas tree_ct
-         traverse_ addToSave (keys metas)
-         let refs = addRefs at empty tree_ct
-         ignore $ addDef fn ({ refersToM := Just (NameMap.toList refs) } gdef)
-         traverse_ (calcRefs at) (keys refs ++ keys (getRefs at gdef.type))
+-- Install the finished tree and its references together. Marking it before
+-- following edges closes cycles without looking up the new tree again.
+installTree : {auto c : Ref Ctxt Defs} ->
+              Name -> Name -> GlobalDef -> CaseTree vars -> Core ()
+installTree at fn def tree = do
+  let refs = addRefs at empty tree
+  ignore $ addDef fn ({ refersToM := Just (NameMap.toList refs) } def)
+  let metas = keys (CaseTree.getMetas tree)
+  log "declare.def" 10 $ "Saving from " ++ show def.fullname ++ ": " ++ show metas
+  traverse_ addToSave metas
+  traverse_ visit (keys refs ++ keys (getRefs at def.type))
+  where
+    visit : Name -> Core ()
+    visit n = do
+      Just dep <- lookupCtxtExact n (gamma !(get Ctxt)) | Nothing => pure ()
+      let Nothing = refersToM dep | Just _ => pure ()
+      let PMDef _ _ body = definition dep | _ => pure ()
+      installTree at n dep !(treeOf body)
 
 warnUnreachable : {auto c : Ref Ctxt Defs} ->
                   Clause -> Core ()
@@ -794,24 +791,19 @@ processDef opts nest env fc n_in cs_in
                do t <- toFullNames tree_ct
                   pure ("Case tree for " ++ show n ++ ": " ++ show t)
 
-       ignore $ addDef (Resolved nidx)
-                ({ definition := PMDef defaultPI cargs (LiveBody tree_ct clauses)
-                 } gdef)
-       when (collapseDefault (visibility gdef) == Public) $
-           do let rmetas = getMetas tree_ct
-              log "declare.def" 10 $ "Saving from " ++ show n ++ ": " ++ show (keys rmetas)
-              traverse_ addToSave (keys rmetas)
-       when (isUserName n && collapseDefault (visibility gdef) /= Private) $
-           do let tymetas = getMetas ty
-              traverse_ addToSave (keys tymetas)
-       addToSave n
-
-       atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
+       let finished = { definition := PMDef defaultPI cargs (LiveBody tree_ct clauses) } gdef
        logTime "checker.size_change" 3 ("Building size change graphs " ++ show n) $
-         when (not (InCase `elem` opts)) $
-           do calcRefs atotal (Resolved nidx)
-              sc <- calculateSizeChange n clauses
-              setSizeChange fc n sc
+         if InCase `elem` opts
+            then do ignore $ addDef (Resolved nidx) finished
+                    when (collapseDefault (visibility gdef) == Public) $
+                      traverse_ addToSave (keys (CaseTree.getMetas tree_ct))
+            else do atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
+                    installTree atotal (Resolved nidx) finished tree_ct
+                    sc <- calculateSizeChange n clauses
+                    setSizeChange fc n sc
+       when (isUserName n && collapseDefault (visibility gdef) /= Private) $
+           traverse_ addToSave (keys (getMetas ty))
+       addToSave n
 
        cov <- logTime "checker.coverage" 3 ("Checking Coverage " ++ show n) $
                 checkCoverage nidx ty mult (toMaybe (covers && all isRight cs) (cargs ** tree_ct)) clauses cs

@@ -314,9 +314,10 @@ mutual
                       LowerM {world} RegionEnd
   lowerZeroSuccCase cb onLeaf fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts mDef tgt
                     alwaysRefine isZCon isSCon dispatch = do
-    mShName <- shellHeadCtor mShell
-    let zDead = maybe False (isSCon . classifyDataCon) mShName || maybe False (> 0) (mShell >>= evalClosedNat)
-        sDead = maybe False (isZCon . classifyDataCon) mShName || (mShell >>= evalClosedNat) == Just 0
+    headCtor <- map (map classifyDataCon) (shellHeadCtor mShell)
+    let value = mShell >>= evalClosedNat
+        zDead = maybe False isSCon headCtor || maybe False (> 0) value
+        sDead = maybe False isZCon headCtor || value == Just 0
         deadArm : FnBuilder -> Core (Either FrontErr RegionEnd)
         deadArm bx = ok (CrashAt CrashPremiseFalse (fcToLoc fc), bx)
     dispatch False zDead sDead
