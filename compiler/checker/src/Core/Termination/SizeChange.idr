@@ -128,7 +128,7 @@ Work = SortedMap (Name, Name, Change) FC
 ------------------------------------------------------------------------
 
 total
-finAt : {n : Nat} -> (done, left : Nat) -> (0 _ : done + S left = n) -> Fin n
+finAt : {0 n : Nat} -> (done : Nat) -> (0 left : Nat) -> (0 _ : done + S left = n) -> Fin n
 finAt done left fits =
   let 0 next = trans (plusSuccRightSucc done left) fits in
   natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}
@@ -557,13 +557,11 @@ buildCalls w names revResolved =
 ||| Decide the Lee-Jones-Ben-Amram criterion for each function of an SCC.
 export total
 loopsTerminate : List (Name, SCCall) -> List Name -> List (Name, Loops)
-loopsTerminate calls mems = runFor (length mems) Refl
+loopsTerminate calls mems = runFor (length mems) (indexBy id mems) (Array.fromList mems)
   where
-    runFor : (m : Nat) -> (0 _ : length mems = m) -> List (Name, Loops)
-    runFor m eq =
-      let idOf = replace {p = \k => NameMap (Fin k)} eq (indexBy id mems)
-          names = replace {p = \k => Array.Core.Vector k Name} eq (Array.fromList mems)
-          resolved = mapMaybe (\(f, c) => [| (\i, j => (i, j, fnArgs c, fnLoc c)) (lookup f idOf) (lookup (fnCall c) idOf) |]) calls
+    runFor : (m : Nat) -> NameMap (Fin m) -> Array.Core.Vector m Name -> List (Name, Loops)
+    runFor m idOf names =
+      let resolved = mapMaybe (\(f, c) => [| (\i, j => (i, j, fnArgs c, fnLoc c)) (lookup f idOf) (lookup (fnCall c) idOf) |]) calls
           n = argCountResolved resolved
           searched : {len : Nat} -> (cap : Nat) -> Width len -> List (Name, Loops)
           searched cap w =

@@ -520,6 +520,13 @@ relPosForSpecial : FinMode -> SpecialTyCon -> NatSet
 relPosForSpecial FinAlways STFin = NatSet.insert 0 NatSet.empty
 relPosForSpecial _         stc   = specialTyConRelPos stc
 
+-- Only a bare family can pass unchanged through a constructor parameter.
+-- A partial application could hide an index in its captured arguments.
+transportHead : List (Nat, ClosedTerm) -> Term vs -> Maybe ClosedTerm
+transportHead _ (Ref fc (TyCon (S k)) n) = Just (Ref fc (TyCon (S k)) n)
+transportHead hb (Local _ _ k _) = lookup k hb
+transportHead _ _ = Nothing
+
 mutual
   discoverRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                    {auto rb : Ref RelBatch Dependencies} ->
@@ -533,24 +540,30 @@ mutual
   -- A stored type may itself carry a phantom index. A bound or a type
   -- function observes its argument whole, even across that phantom layer.
   transportRoles : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
-                   Name -> Nat -> Core (Maybe (NatSet, NatSet))
-  transportRoles tn ar = do
+                   Name -> Nat -> List (Nat, ClosedTerm) -> Core (Maybe (NatSet, NatSet))
+  transportRoles tn ar heads = do
     n <- toFullNames tn
     Just (TCon k _ _ flags _ (Just cs@(_ :: _)) _) <- lookupDefExact n (!(get Ctxt)).gamma | _ => pure Nothing
     True <- pure (ar == k && not flags.external && isNothing (!(family n)).kind) | False => pure Nothing
     True <- allM (\cn => (\d => (d >>= (.resultFamily)) == Just n) <$> constructorDecl cn) cs | False => pure Nothing
-    stored <- discoverRelPos (Left False) n !(family n) []
-    pure (Just (stored, !(discoverRelPos (Left True) n !(family n) [])))
+    stored <- discoverRelPos (Left False) n !(family n) heads
+    pure (Just (stored, !(discoverRelPos (Left True) n !(family n) heads)))
 
   carries : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> {auto rb : Ref RelBatch Dependencies} ->
-            Bool -> Nat -> Term vs -> Core Bool
-  carries observing i (Local _ _ j _) = pure (not observing && i == j)
-  carries observing i tm = do
+            Bool -> List (Nat, ClosedTerm) -> Nat -> Term vs -> Core Bool
+  carries observing _ i (Local _ _ j _) = pure (not observing && i == j)
+  carries observing hb i tm = do
     True <- pure (NatSet.elem i (freeIndicesSet 0 tm)) | False => pure False
-    let (Ref _ (TyCon _) n, args) = getFnArgs tm | _ => pure True
-    Just (stored, observed) <- transportRoles n (length args) | Nothing => pure True
+    let (h, args) = getFnArgs tm
+    -- Applying t observes t itself. Whether it also observes its argument
+    -- depends on the very same t throughout the recursive dependency graph.
+    False <- pure (case h of Local _ _ j _ => i == j; _ => False) | True => pure True
+    Just (Ref _ (TyCon _) n) <- pure (transportHead hb h) | _ => pure True
+    let slots = zip [0 .. length args] args
+        heads = mapMaybe (\(k, a) => map (k,) (transportHead hb a)) slots
+    Just (stored, observed) <- transportRoles n (length args) heads | Nothing => pure True
     anyM (\(k, a) => if NatSet.elem k observed then pure (NatSet.elem i (freeIndicesSet 0 a))
-                     else if NatSet.elem k stored then carries observing i a else pure False) (zip [0 .. length args] args)
+                     else if NatSet.elem k stored then carries observing hb i a else pure False) slots
 
   -- Both an initial miss and a recursive discovery have already computed
   -- the specialization key. Publish the lower bound before visiting a cycle.
@@ -786,7 +799,7 @@ mutual
               else do
                 let i = minus (minus pos 1) bPos
                 rel <- case policy of
-                  Left observing => carries observing i dom
+                  Left observing => carries observing hb i dom
                   Right _ => isRelevantInTypeWith mode [] hb i dom
                 go ps (if rel then NatSet.insert argIdx a else a)
 
@@ -1062,9 +1075,12 @@ transportInvariant src dst = do
   let (Ref _ (TyCon _) m, ys) = getFnArgs dst | _ => pure False
   True <- pure (n == m && length xs == length ys) | False => pure False
   rb <- newRef RelBatch freshBatch
-  Just (used, _) <- settle (transportRoles n (length xs)) | Nothing => pure False
-  pure (all (\(i, x, y) => not (NatSet.elem i used) || sameIndex Transporting x y)
-            (zip [0 .. length xs] (zip xs ys)))
+  let pairs = zip [0 .. length xs] (zip xs ys)
+      heads = mapMaybe (\(i, x, y) => do
+        t <- transportHead [] x
+        toMaybe (sameIndex Transporting t y) (i, t)) pairs
+  Just (used, _) <- settle (transportRoles n (length xs) heads) | Nothing => pure False
+  pure (all (\(i, x, y) => not (NatSet.elem i used) || sameIndex Transporting x y) pairs)
 
 public export
 isRelevantInType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
