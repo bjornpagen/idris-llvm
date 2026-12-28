@@ -2910,19 +2910,34 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
     finTyFits : UOpId -> Integer -> Bool
     finTyFits src bnd = maybe False (\d => maybe False (<= bnd) (tyFinBound (defTy d))) (atId src nodes)
 
-    provedBelow : GuardFacts -> UOpId -> Integer -> Bool
-    provedBelow facts v bnd =
-      maybe False (<= bnd) (SM.lookup v facts.upperBounds) || case nodeAt v nodes of
+    rawFits : GuardFacts -> UOpId -> Integer -> Bool
+    rawFits facts v bnd =
+      maybe False (<= bnd) (SM.lookup v facts.upperBounds) || finTyFits v bnd ||
+      case nodeAt v nodes of
         Just n => case (n.instr, n.src) of
           (InstConst (CBits w Unsigned val), []) => maskBits w val < bnd
           (InstCast CastBitcast, [src]) => finTyFits src bnd
-          (InstCast CastZExt, [src]) =>
-            maybe False (<= bnd) (SM.lookup src facts.upperBounds)
-            || finTyFits src bnd
-            || maybe False (\sn => case (sn.instr, sn.src) of
-                 (InstCast CastBitcast, [finU]) => finTyFits finU bnd
-                 _ => False) (nodeAt src nodes)
+          _ => False
+        Nothing => False
+
+    -- The unsigned successor may widen at a word boundary. Subtract
+    -- the addend from the exclusive bound in mathematical integers.
+    offsetFits : GuardFacts -> Integer -> UOpId -> UOpId -> Bool
+    offsetFits facts bnd x y = case constUint y of
+      Nothing => False
+      Just k => case nodeAt x nodes of
+        Just n => case (n.instr, n.src) of
+          (InstCast CastZExt, [src]) => rawFits facts src (bnd - k)
+          _ => rawFits facts x (bnd - k)
+        Nothing => rawFits facts x (bnd - k)
+
+    provedBelow : GuardFacts -> UOpId -> Integer -> Bool
+    provedBelow facts v bnd =
+      rawFits facts v bnd || case nodeAt v nodes of
+        Just n => case (n.instr, n.src) of
+          (InstCast CastZExt, [src]) => rawFits facts src bnd
           (InstCast CastTrunc, [src]) => maybe False (<= bnd) (SM.lookup src facts.upperBounds)
+          (InstAlu AluAdd, [x, y]) => offsetFits facts bnd x y || offsetFits facts bnd y x
           (InstAlu AluURem, [_, d]) => maybe False (\m => m > 0 && m <= bnd) (constUint d)
           (InstAlu AluAnd, [a, b]) => maybe False (< bnd) (constUint a) || maybe False (< bnd) (constUint b)
           _ => False

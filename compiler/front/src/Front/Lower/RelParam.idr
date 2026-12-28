@@ -358,19 +358,6 @@ openIndex index = do
       _ => pure tm)
     _ => pure tm
 
--- Establish closure once, before descending into the application spine.
-export
-closedPatArg : Term vs -> ClosedTerm
-closedPatArg tm = if NatSet.isEmpty (freeIndicesSet 0 tm) then close tm else Erased EmptyFC Placeholder
-  where
-    close : Term xs -> ClosedTerm
-    close (Ref fc nt n) = Ref fc nt n
-    close (PrimVal fc c) = PrimVal fc c
-    close (TType fc u) = TType fc u
-    close (App fc f a) = App fc (close f) (close a)
-    close (As _ _ _ p) = close p
-    close _ = Erased EmptyFC Placeholder
-
 -- Collect in reverse source order without copying the leaf list at every case.
 collectTyFnLeaves : {0 t : Scoped} -> {0 vs : Scope} -> FC -> Leaves t -> LocalEnv vs ->
                     List ClosedTerm -> CaseTree' t vs -> List ClosedTerm -> Core (List ClosedTerm)

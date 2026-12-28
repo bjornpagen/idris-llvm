@@ -777,15 +777,6 @@ mutual
   checkTCon (TCon ar pp dp fl mut (Just dcons) mdet) = Just (ar ** pp ** dp ** fl ** mut ** dcons ** mdet ** Refl)
   checkTCon _ = Nothing
 
-  findEqWitClash : (xs : List (ClosedTerm, ClosedTerm)) ->
-                   Maybe (p : (ClosedTerm, ClosedTerm) ** (Elem p xs, rigidConflict (fst p) (snd p) = True))
-  findEqWitClash [] = Nothing
-  findEqWitClash ((lhs, rhs) :: rest) = case checkBoolEq (rigidConflict lhs rhs) of
-    Right clash => Just ((lhs, rhs) ** (Here, clash))
-    Left _      => case findEqWitClash rest of
-      Just (q ** (inRest, clash)) => Just (q ** (There inRest, clash))
-      Nothing => Nothing
-
   resolveTyConHeadW : {0 world : CheckedWorld} -> (raw : ClosedTerm) ->
                       LowerM {world} (Maybe (tgd : GlobalDef ** tdecl : Declaration world tgd ** args : List ClosedTerm ** HeadDecl world raw args tdecl))
   resolveTyConHeadW raw = do
@@ -803,6 +794,26 @@ mutual
         f = replace {p = \w => (tm : ClosedTerm) -> Core (AliasStepResult w tm)}
                     st.worldEq (stepAppliedAlias st.checkedWorld)
     Right <$> f raw
+
+  -- An open case function is not itself a rigid head. Exclusion needs a
+  -- checked, nonempty split at the same index and a clash on every leaf.
+  branchConflict : {0 world : CheckedWorld} -> (ty : ClosedTerm) -> (keyArgs : List ClosedTerm) ->
+                   LowerM {world} (Maybe (CtorConflict world ty keyArgs))
+  branchConflict {world} ty keyArgs = go (ctorAliasPairs ty keyArgs) (\prf => prf)
+    where
+      go : (pairs : List (ClosedTerm, ClosedTerm)) ->
+           (0 embed : {0 p : (ClosedTerm, ClosedTerm)} -> Elem p pairs -> Elem p (ctorAliasPairs ty keyArgs)) ->
+           Core (Either FrontErr (Maybe (CtorConflict world ty keyArgs)))
+      go [] _ = ok Nothing
+      go ((lhs, rhs) :: rest) embed =
+        let more = \_ => go rest (\prf => embed (There prf))
+        in case lhs of
+          Erased {} => more ()
+          _ => bindL (stepAppliedAliasW lhs) $ \case
+            AliasBranch _ _ (x :: xs) split => case checkBoolEq (all (\leaf => rigidConflict leaf rhs) (x :: xs)) of
+              Right clash => ok (Just (ConflictBranches (embed Here) split clash))
+              Left _ => more ()
+            _ => more ()
 
   -- The layout key opens aliases under nested type constructors. Replay a
   -- single reduction at the conflicting argument and lift its proof back
@@ -1100,11 +1111,13 @@ mutual
           Nothing => ok (CtorEvImpossible car cdecl dcOk dconEq spine (ConflictIndices clashEq))
           Just _ => failE (refuse RefType fc ("constructor index mismatch for " ++ show dc) "report internal sum layout mismatch")
         Right (Element bMap boundOk) => case mSpec of
-          Nothing => case findEqWitClash (instCtorEqWitnesses bMap ty) of
+          Nothing => case findElem (uncurry rigidConflict) (instCtorEqWitnesses bMap ty) of
             Just ((lhs, rhs) ** (hasEq, clashEq)) =>
               ok (CtorEvImpossible car cdecl dcOk dconEq spine (ConflictEqWitness boundOk hasEq clashEq))
-            Nothing => failE (refuse RefType fc ("cannot construct total conflict proof for impossible constructor " ++ show dc)
-                                "check GADT index contradiction proof")
+            Nothing => bindL (branchConflict ty keyArgs) $ \case
+              Just contra => ok (CtorEvImpossible car cdecl dcOk dconEq spine contra)
+              Nothing => failE (refuse RefType fc ("cannot construct total conflict proof for impossible constructor " ++ show dc)
+                                  "check GADT index contradiction proof")
           Just fts => case decEq (length (ctorErasedMask ty)) car of
             Yes arityOk =>
               bindL (certifyTelescope bMap reg tbl fc 0 [] ty fts) $ \telPrf =>

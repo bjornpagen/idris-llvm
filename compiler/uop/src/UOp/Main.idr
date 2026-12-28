@@ -484,8 +484,18 @@ checkStructure = do
           , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 11
           , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 13 ]
       missing = ErrTypeMismatch 10 (TCRUnprovedFinBound 9 64 11)
+      shifted : Integer -> Either VerifyError ()
+      shifted k = verifyFn PhPreDefunc vEnv [] [] $
+        MkFnGraph 0 "fin_offset" (TFin 6) 0
+          [ bindNode 1 (TInt W8 Unsigned) 0 [0] (InstCast CastBitcast)
+          , bindNode 2 (TInt W8 Unsigned) 0 [] (InstConst (CBits W8 Unsigned k))
+          , bindNode 3 (TInt W8 Unsigned) 0 [1, 2] (InstAlu AluAdd)
+          , bindNode 4 (TFin 6) 0 [3] (InstCast CastBitcast), result 5 0 4 ]
+          [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TFin 5) Borrow] [] [] 5 ]
   fin <- sequence
-    [ assertEq "nested conjunction bounds the truncated Fin operand" (Right ()) (narrow 0 64 2 [1])
+    [ assertEq "Fin 5 plus one fits Fin 6" (Right ()) (shifted 1)
+    , reject "Fin 5 plus two can reach six" (ErrTypeMismatch 4 (TCRUnprovedFinBound 3 6 5)) (shifted 2)
+    , assertEq "nested conjunction bounds the truncated Fin operand" (Right ()) (narrow 0 64 2 [1])
     , reject "another operand's bound cannot license Fin" missing (narrow 1 64 2 [1])
     , reject "Fin bound absent on the alternate path" missing (narrow 0 64 3 [1])
     , reject "Fin bound absent on the false edge" missing (narrow 0 64 2 [0])

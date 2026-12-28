@@ -170,21 +170,13 @@ layoutMismatch fc actTy expTy = failE (refuse RefType fc
   ("type mismatch: value has type " ++ show actTy ++ ", expected " ++ show expTy)
   "ensure expressions have consistent concrete types across calls and branches")
 
-checkFalse : (b : Bool) -> Maybe (b = False)
-checkFalse False = Just Refl
-checkFalse True  = Nothing
+liveArm : (b : Bool) -> Either (b = True) (b = False)
+liveArm False = Right Refl
+liveArm True  = Left Refl
 
 matchTransportDst : CtorInfo -> CtorInfo -> Bool
 matchTransportDst sCtor dc =
   dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys
-
-decEqListTy : (a, b : List Ty) -> Maybe (a = b)
-decEqListTy [] [] = Just Refl
-decEqListTy (x :: xs) (y :: ys) = do
-  Yes Refl <- pure (decEqTy x y) | No _ => Nothing
-  Refl <- decEqListTy xs ys
-  Just Refl
-decEqListTy _ _ = Nothing
 
 mutual
   coerceFields : (loc : Loc) -> FC -> Basis -> (srcP : UOpId) -> (sCtor : CtorInfo) -> (i : Nat) ->
@@ -220,9 +212,9 @@ mutual
               Yes inSrc => ok (b2 ** rgnId ** TransportDead inSrc Refl deadOk closed)
               No _ => failE (refuse RefType fc "source constructor sum mismatch during transport"
                                "report this internal sum transport mismatch")
-    in case (checkTrue sCtor.isImpossible, checkFalse sCtor.isImpossible) of
-      (Just imp, _) => closeDead (Left imp)
-      (_, Just liveSrc) => case findElem (matchTransportDst sCtor) dstInfo.ctors of
+    in case liveArm sCtor.isImpossible of
+      Left imp => closeDead (Left imp)
+      Right liveSrc => case findElem (matchTransportDst sCtor) dstInfo.ctors of
         Nothing => case checkTrue (noLiveTransportDst sCtor dstInfo.ctors) of
           Just noDst => closeDead (Right noDst)
           Nothing    => failE (ErrInternal (show sCtor.ctorName) Misfit)
@@ -236,28 +228,16 @@ mutual
               Right (Element (u, b2) built) =>
                 case checkE (finishSubRegion (YieldValue u, b2)) of
                   Left err => failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
-                  Right (Element (rgnId, b3) closed) =>
-                    case decEq sCtor.ctorSum srcSid of
-                      No _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
-                                    "report this internal sum transport mismatch")
-                      Yes inSrc => case decEq dCtor.ctorSum dstSid of
-                        No _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
+                  Right (Element (rgnId, b3) closed) => do
+                    let bad = failE (refuse RefType fc "destination constructor mismatched during sum transport"
                                       "report this internal sum transport mismatch")
-                        Yes dstSum => case checkFalse dCtor.isImpossible of
-                          Nothing => failE (refuse RefType fc "destination constructor mismatched during sum transport"
-                                           "report this internal sum transport mismatch")
-                          Just liveDst => case checkTrue (dCtor.ctorName == sCtor.ctorName) of
-                            Nothing => failE (refuse RefType fc "destination constructor mismatched during sum transport"
-                                             "report this internal sum transport mismatch")
-                            Just sameName => case decEq (length dCtor.fieldTys) (length sCtor.fieldTys) of
-                              No _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
-                                            "report this internal sum transport mismatch")
-                              Yes sameArity => case decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys of
-                                Nothing => failE (refuse RefType fc "destination constructor mismatched during sum transport"
-                                                 "report this internal sum transport mismatch")
-                                Just fTysEq =>
-                                  ok (b3 ** rgnId ** TransportCon inSrc liveSrc inDst dstSum liveDst sameName sameArity Refl (rewrite sym fTysEq in flds) built closed)
-      _ => failE (ErrInternal (show sCtor.ctorName) Misfit)
+                    Yes inSrc <- pure (decEq sCtor.ctorSum srcSid) | No _ => bad
+                    Yes dstSum <- pure (decEq dCtor.ctorSum dstSid) | No _ => bad
+                    Right liveDst <- pure (liveArm dCtor.isImpossible) | Left _ => bad
+                    Just sameName <- pure (checkTrue (dCtor.ctorName == sCtor.ctorName)) | Nothing => bad
+                    Yes sameArity <- pure (decEq (length dCtor.fieldTys) (length sCtor.fieldTys)) | No _ => bad
+                    Yes fTysEq <- pure (decEqTyList (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) | No _ => bad
+                    ok (b3 ** rgnId ** TransportCon inSrc liveSrc inDst dstSum liveDst sameName sameArity Refl (rewrite sym fTysEq in flds) built closed)
 
   buildSumArms : (loc : Loc) -> FC -> Basis -> (srcSid, dstSid : Nat) -> (srcP : UOpId) ->
                  ClosedTerm -> (cs : List CtorInfo) -> ClosedTerm -> (dstInfo : SumInfo) -> (b0 : FnBuilder) ->
@@ -323,9 +303,9 @@ mutual
                               No _ => bad
                               Yes paramOk => case decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId) of
                                 No _ => bad
-                                Yes retOk => case decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys of
-                                  Nothing => bad
-                                  Just fTysEq => case decEqFnInfo (bodyInfo body) fnI of
+                                Yes retOk => case decEqTyList (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys of
+                                  No _ => bad
+                                  Yes fTysEq => case decEqFnInfo (bodyInfo body) fnI of
                                     No _ => bad
                                     Yes infoEq => do
                                       let 0 acc = Builtin.snd (sealSumSole srcInfo.sumId dstInfo.sumId inSrc inDst dstSum paramOk retOk (rewrite infoEq in initEq) (rewrite sym fTysEq in flds) built sealed)
@@ -382,7 +362,6 @@ mutual
                    FnBuilder -> LowerM (UOpId, FnBuilder)
   checkTransport fc basis why uid srcTy dstTy src dst b0 = do
     let loc = fcToLoc fc
-        clash = case why of CompatibleIndices => False; ConflictingIndices => True
         mDstBnd = case dst.bounds of CheckFin n => Just n; _ => Nothing
         missing = case dst.bounds of UnknownRange => byWitness basis; _ => False
     let failOrCrash : Core (Either FrontErr (UOpId, FnBuilder))
@@ -393,7 +372,18 @@ mutual
           (ByWitness, ConflictingIndices) => bindL (ensureFinCrashFn fc dstTy) $ \info => pure (emitCall loc info [] b0)
           (ByWitness, CompatibleIndices) => failE (refuse RefType fc
             "the cast requires an index check through an opaque value" "transport the element before storing it")
-    if clash then failOrCrash
+    -- Refuting the equation rules out a free cast. A Fin can still meet
+    -- its new bound, as can the fields of a constructor or a call result.
+    let inspectable = case (basis, why, srcTy, dstTy) of
+          (_, CompatibleIndices, _, _) => True
+          (SameType, _, _, _) => False
+          (_, _, TClosure _, TClosure _) => True
+          (_, _, TMemo _, TMemo _) => True
+          (_, _, TSum _, TSum _) => case (tyConHead src.payload, tyConHead dst.payload) of
+            (Just (s, _), Just (d, _)) => s == d
+            _ => False
+          _ => isJust (isFinDomain src.payload) && isJust (isFinDomain dst.payload)
+    if not inspectable then failOrCrash
       else if missing
         then failE (refuse RefType fc "cannot establish the destination Fin bound for this transport"
                       "keep the bound live and transport the element before storing it")

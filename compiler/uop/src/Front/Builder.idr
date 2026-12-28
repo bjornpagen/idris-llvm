@@ -4289,6 +4289,32 @@ isCallableTy _   (TClosure _) = True
 isCallableTy reg (TSum sid)   = isPolySumIn reg sid
 isCallableTy _   _            = False
 
+-- An open argument must expose *every* case of the function, never a
+-- default case chosen from an application containing an unknown variable.
+public export
+closedPatArg : Term vs -> ClosedTerm
+closedPatArg tm = if NatSet.isEmpty (freeIndicesSet 0 tm) then close tm else Erased EmptyFC Placeholder
+  where
+    close : Term xs -> ClosedTerm
+    close (Ref fc nt n) = Ref fc nt n
+    close (PrimVal fc c) = PrimVal fc c
+    close (TType fc u) = TType fc u
+    close (App fc f a) = App fc (close f) (close a)
+    close (As _ _ _ p) = close p
+    close _ = Erased EmptyFC Placeholder
+
+-- Keep the position of each result argument fixed relative to the
+-- specialization. Non-function heads cannot justify an alias split.
+public export
+ctorAliasPairs : Term vs -> List ClosedTerm -> List (ClosedTerm, ClosedTerm)
+ctorAliasPairs (Bind _ _ (Pi {}) sc) keys = ctorAliasPairs sc keys
+ctorAliasPairs tm keys = zip (map project (snd (unwindApp (stripWrap tm)))) keys
+  where
+    project : Term xs -> ClosedTerm
+    project pat = case unwindApp (stripWrap pat) of
+      (Ref fc Func n, args) => apply fc (Ref fc Func n) (map closedPatArg args)
+      _ => Erased EmptyFC Placeholder
+
 ||| Uninhabited for live constructors: genuine rigid conflict from `bindCtorIndices`,
 ||| instantiated `Equal` witness conflict, or rigid conflict on every syntactic leaf
 ||| of a declared pattern-matching function in `w`.
@@ -4303,6 +4329,11 @@ data CtorConflict : (0 w : CheckedWorld) -> (0 cTy : ClosedTerm) -> (0 tyArgs : 
                       (0 hasEq : Elem (lhs, rhs) (instCtorEqWitnesses bMap cTy)) ->
                       (0 clash : rigidConflict lhs rhs = True) ->
                       CtorConflict w cTy tyArgs
+  ConflictBranches : {0 lhs, rhs, first : ClosedTerm} -> {0 rest : List ClosedTerm} ->
+                     (0 aligned : Elem (lhs, rhs) (ctorAliasPairs cTy tyArgs)) ->
+                     (0 split : AliasUnion w lhs (first :: rest)) ->
+                     (0 clash : all (\leaf => rigidConflict leaf rhs) (first :: rest) = True) ->
+                     CtorConflict w cTy tyArgs
 
 ||| Proof-carrying nested sequence-to-`List` canonicalization. Every sequence
 ||| step demands a real `CertifiedSequence w (declarationHandle tdecl)`.
