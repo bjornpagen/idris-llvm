@@ -64,7 +64,8 @@ cloneFlatSliceST dstR nodes initPairs st = do
   forEachST nodes (numberClone st nMap . (.nodeId))
   forEachST nodes (\nd => do
     nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId
-    putNodeST st (relabelNode nid dstR nd !(remapIdsST nMap nd.src)))
+    inputs <- remapSrcM (\u => lookupNatMapOr nMap u u) nd.src
+    putNodeST st (relabelNode nid dstR nd inputs))
   pure nMap
 
 -- 2. Mode 1 (Same-Region) & Mode 2 (Cross-Region Switch Subtree) Expansion

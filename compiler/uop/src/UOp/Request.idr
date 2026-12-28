@@ -9,6 +9,7 @@ import Data.List
 import Data.List1
 import Data.Nat
 import Data.String
+import Decidable.Equality
 import Front
 import Front.Builder
 import Concurrent.Process
@@ -167,6 +168,9 @@ discharge (home, use) =
   let bs = carrierBytesAt home use
   in encodeId home ++ encodeNat (length bs) ++ bs
 
+encodeKernelSite : KernelSite -> List Bits8
+encodeKernelSite s = encodeLoc s.loc ++ encodeNat s.ordinal ++ encodeProducer s.producer
+
 -- Version the claim independently of `UIRM 19`. Seven length-framed sections
 -- separate closure, normalized carrier + kernel site, mandatory equations,
 -- physical layout, numerical mode, effects/providers, and process grant.
@@ -183,9 +187,7 @@ claimSections hw src =
       closureSec =
         encodeList encodeProducer facts.producers ++ encodeString (normalizeOrigin src.origin) ++
         encodeString run.programName ++ encodeRoots src.input.mod.roots
-      carrierSec =
-        encodeList discharge facts.uses ++
-        encodeMaybe (\s => encodeLoc s.loc ++ encodeNat s.ordinal ++ encodeProducer s.producer) facts.kernelOrigin
+      carrierSec = encodeList discharge facts.uses ++ encodeMaybe encodeKernelSite facts.kernelOrigin
       equationsSec = encodeBool run.improve ++ encodeList encodeString run.rules
       layoutSec =
         concreteTargetCode t :: maybe [] (\p => [gpuProfileCode p]) (executionProfile t) ++
@@ -230,20 +232,26 @@ requestBytes : (hw : HwTarget) -> SourceGraph hw imports -> List Bits8
 requestBytes hw src = encodeRequestHeader hw src ++ encodeListElems encodeFnBody src.input.mod.fns
 
 public export
-foldFnChunksM : Monad m => (acc -> List Bits8 -> m acc) -> acc -> List FnGraph -> m acc
-foldFnChunksM _    acc []         = pure acc
-foldFnChunksM step acc (fg :: fs) =
-  step acc (encodeFnBody fg) >>= \acc' => foldFnChunksM step acc' fs
+CanonicalCapture : (hw : HwTarget) -> SourceGraph hw imports -> Type
+CanonicalCapture hw src =
+  let m = src.input.mod in
+  (requestBytes hw src = claim hw src ++ encodeModule m, decodeModule (encodeModule m) = Right m)
+
+public export
+foldChunksM : Monad f => (a -> List Bits8) -> (acc -> List Bits8 -> f acc) -> acc -> List a -> f acc
+foldChunksM _ _ acc [] = pure acc
+foldChunksM enc step acc (x :: xs) =
+  step acc (enc x) >>= \next => foldChunksM enc step next xs
 
 ||| Single canonical streaming fold over the checked `UIRQ 22` request:
 ||| emits the framed header chunk followed by each encoded `FnGraph` body in
 ||| exact module order. Consumed by `Delivery` (`Save` / `Revalidate`) and
 ||| `GpuPlan` with bounded live scratch buffers (zero whole-request copy).
 public export
-foldRequestChunksM : Monad m => (acc -> List Bits8 -> m acc) -> acc ->
-                     (hw : HwTarget) -> SourceGraph hw imports -> m acc
+foldRequestChunksM : Monad f => (acc -> List Bits8 -> f acc) -> acc ->
+                     (hw : HwTarget) -> SourceGraph hw imports -> f acc
 foldRequestChunksM step init hw src =
-  step init (encodeRequestHeader hw src) >>= \a0 => foldFnChunksM step a0 src.input.mod.fns
+  step init (encodeRequestHeader hw src) >>= \a0 => foldChunksM encodeFnBody step a0 src.input.mod.fns
 
 ||| Pure specialization of `foldRequestChunksM` under `Identity` (exact same
 ||| single traversal, zero duplicated ordering or encoding logic).
@@ -251,7 +259,7 @@ public export
 foldRequestChunks : (acc -> List Bits8 -> acc) -> acc ->
                     (hw : HwTarget) -> SourceGraph hw imports -> acc
 foldRequestChunks step init hw src =
-  runIdentity (foldRequestChunksM {m = Identity} (\a, bs => Id (step a bs)) init hw src)
+  runIdentity (foldRequestChunksM {f = Identity} (\a, bs => Id (step a bs)) init hw src)
 
 ||| Stream the canonical `UIRQ 22` request chunk by chunk via `foldRequestChunksM`.
 export
@@ -268,18 +276,24 @@ requestByteLength = foldRequestChunks (\acc, chunk => acc + length chunk) 0
 lengthAppend [] _ = Refl
 lengthAppend (_ :: xs) ys = cong S (lengthAppend xs ys)
 
-0 foldFnConcat : (pref : List Bits8) -> (fns : List FnGraph) ->
-                 runIdentity (foldFnChunksM {m = Identity} (\a, bs => Id (a ++ bs)) pref fns) =
-                 pref ++ encodeListElems encodeFnBody fns
-foldFnConcat pref [] = sym (appendNilRightNeutral pref)
-foldFnConcat pref (fg :: fs) =
-  trans (foldFnConcat (pref ++ encodeFnBody fg) fs)
-        (sym (appendAssociative pref (encodeFnBody fg) (encodeListElems encodeFnBody fs)))
+-- Both consumers respect concatenation. Prove the traversal once without
+-- expanding the body codec or allocating a second list of chunks.
+0 foldMeasure : (enc : a -> List Bits8) -> (step : t -> List Bits8 -> t) ->
+                (0 done : (z : t) -> step z [] = z) ->
+                (0 split : (z : t) -> (xs, ys : List Bits8) -> step z (xs ++ ys) = step (step z xs) ys) ->
+                (z : t) -> (xs : List a) ->
+                runIdentity (foldChunksM {f=Identity} enc (\v, bs => Id (step v bs)) z xs) =
+                step z (encodeListElems enc xs)
+foldMeasure _ _ done _ z [] = sym (done z)
+foldMeasure enc step done split z (x :: xs) =
+  trans (foldMeasure enc step done split (step z (enc x)) xs)
+        (sym (split z (enc x) (encodeListElems enc xs)))
 
 export
 0 foldRequestConcat : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
                       foldRequestChunks (++) [] hw src = requestBytes hw src
-foldRequestConcat hw src = foldFnConcat (encodeRequestHeader hw src) src.input.mod.fns
+foldRequestConcat hw src = foldMeasure encodeFnBody (++) appendNilRightNeutral appendAssociative
+                                      (encodeRequestHeader hw src) src.input.mod.fns
 
 export
 0 foldRequestCanonical : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
@@ -287,21 +301,16 @@ export
                          foldRequestChunks (++) [] hw src = claim hw src ++ encodeModule src.input.mod
 foldRequestCanonical hw src (eq, _) = trans (foldRequestConcat hw src) eq
 
-0 foldFnLength : (n : Nat) -> (fns : List FnGraph) ->
-                 runIdentity (foldFnChunksM {m = Identity} (\a, bs => Id (a + length bs)) n fns) =
-                 n + length (encodeListElems encodeFnBody fns)
-foldFnLength n [] = sym (plusZeroRightNeutral n)
-foldFnLength n (fg :: fs) =
-  trans (foldFnLength (n + length (encodeFnBody fg)) fs)
-        (trans (sym (plusAssociative n (length (encodeFnBody fg)) (length (encodeListElems encodeFnBody fs))))
-               (cong (n +) (sym (lengthAppend (encodeFnBody fg) (encodeListElems encodeFnBody fs)))))
-
 export
 0 requestByteLengthExact : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
                            requestByteLength hw src = length (requestBytes hw src)
 requestByteLengthExact hw src =
-  trans (foldFnLength (length (encodeRequestHeader hw src)) src.input.mod.fns)
+  trans (foldMeasure encodeFnBody (\n, bs => n + length bs) plusZeroRightNeutral split
+                     (length (encodeRequestHeader hw src)) src.input.mod.fns)
         (sym (lengthAppend (encodeRequestHeader hw src) (encodeListElems encodeFnBody src.input.mod.fns)))
+  where
+    0 split : (n : Nat) -> (xs, ys : List Bits8) -> n + length (xs ++ ys) = (n + length xs) + length ys
+    split n xs ys = trans (cong (n +) (lengthAppend xs ys)) (plusAssociative n (length xs) (length ys))
 
 export
 0 requestByteLengthCanonical : (hw : HwTarget) -> (src : SourceGraph hw imports) ->
@@ -408,13 +417,6 @@ decodeRequestEnvelope bytes = do
 0 pushed : (as : List Bits8) -> {0 bs, tail, all : List Bits8} -> bs ++ tail = all -> (as ++ bs) ++ tail = as ++ all
 pushed as {bs} {tail} same = trans (sym (appendAssociative as bs tail)) (cong (as ++) same)
 
-public export
-CanonicalCapture : (hw : HwTarget) -> SourceGraph hw imports -> Type
-CanonicalCapture hw src =
-  let m = src.input.mod in
-  (encodeRequestHeader hw src ++ encodeListElems encodeFnBody m.fns = claim hw src ++ encodeModule m,
-   decodeModule (encodeModule m) = Right m)
-
 export
 captureProof : (hw : HwTarget) -> (src : SourceGraph hw imports) -> Either RequestError (Proven (CanonicalCapture hw src))
 captureProof hw src = do
@@ -444,33 +446,36 @@ readFramedRoundtrip tag body rest =
                          readSection tag (frameSection tag body ++ rest) = Right (body, rest)
 readSectionRoundtrip tag tagSelf body rest =
   rewrite tagSelf in
-  rewrite appendAssociative (encodeNat (length body)) body rest in
+  rewrite sym (appendAssociative (encodeNat (length body)) body rest) in
   readFramedRoundtrip tag body rest
 
 0 readAbiRoundtrip : (abi : Maybe (List Bits8)) -> (rest : List Bits8) ->
                      readAbi (encodeAbi abi ++ rest) = Right (abi, rest)
 readAbiRoundtrip Nothing _ = Refl
 readAbiRoundtrip (Just api) rest =
-  rewrite appendAssociative (encodeNat (length api)) api rest in
+  rewrite sym (appendAssociative (encodeNat (length api)) api rest) in
   rewrite readFramedRoundtrip 0 api rest in Refl
+
+0 frameAppend : (xs, ys, rest : List Bits8) -> (xs ++ ys) ++ rest = xs ++ (ys ++ rest)
+frameAppend xs ys rest = sym (appendAssociative xs ys rest)
+
+0 readAnother : (tag : Bits8) -> (0 ok : (tag == tag) = True) -> (body, more, rest : List Bits8) ->
+                readSection tag ((frameSection tag body ++ more) ++ rest) = Right (body, more ++ rest)
+readAnother tag ok body more rest =
+  trans (cong (readSection tag) (frameAppend (frameSection tag body) more rest))
+        (readSectionRoundtrip tag ok body (more ++ rest))
 
 0 readClaimPrefixRoundtrip : (s : ClaimSections) -> (rest : List Bits8) ->
                              readClaimPrefix (encodeClaimSections s ++ rest) = Right (s, rest)
 readClaimPrefixRoundtrip (MkClaimSections abi c1 c2 c3 c4 c5 c6 c7) rest =
-  rewrite appendAssociative (encodeAbi abi) (frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7)))))) rest in
-  rewrite readAbiRoundtrip abi (frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest))))))) in
-  rewrite appendAssociative (frameSection 1 c1) (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7))))) rest in
-  rewrite readSectionRoundtrip 1 Refl c1 (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest)))))) in
-  rewrite appendAssociative (frameSection 2 c2) (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7)))) rest in
-  rewrite readSectionRoundtrip 2 Refl c2 (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest))))) in
-  rewrite appendAssociative (frameSection 3 c3) (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7))) rest in
-  rewrite readSectionRoundtrip 3 Refl c3 (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest)))) in
-  rewrite appendAssociative (frameSection 4 c4) (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7)) rest in
-  rewrite readSectionRoundtrip 4 Refl c4 (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest))) in
-  rewrite appendAssociative (frameSection 5 c5) (frameSection 6 c6 ++ frameSection 7 c7) rest in
-  rewrite readSectionRoundtrip 5 Refl c5 (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest)) in
-  rewrite appendAssociative (frameSection 6 c6) (frameSection 7 c7) rest in
-  rewrite readSectionRoundtrip 6 Refl c6 (frameSection 7 c7 ++ rest) in
+  rewrite frameAppend (encodeAbi abi) (frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))))))) rest in
+  rewrite readAbiRoundtrip abi ((frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))))))) ++ rest) in
+  rewrite readAnother 1 Refl c1 (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7)))))) rest in
+  rewrite readAnother 2 Refl c2 (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))))) rest in
+  rewrite readAnother 3 Refl c3 (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7)))) rest in
+  rewrite readAnother 4 Refl c4 (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))) rest in
+  rewrite readAnother 5 Refl c5 (frameSection 6 c6 ++ (frameSection 7 c7)) rest in
+  rewrite readAnother 6 Refl c6 (frameSection 7 c7) rest in
   rewrite readSectionRoundtrip 7 Refl c7 rest in Refl
 
 public export
@@ -483,8 +488,8 @@ readDischarge bs = case mapFst ErrRequestWire (decodeId bs) of
 
 0 readDischargeRoundtrip : (fn : FnId) -> (bs, rest : List Bits8) ->
                            readDischarge (encodeId fn ++ (encodeNat (length bs) ++ (bs ++ rest))) = Right ((fn, bs), rest)
-readDischargeRoundtrip (MkId n) bs rest =
-  rewrite decodeNatLaw n (encodeNat (length bs) ++ (bs ++ rest)) in
+readDischargeRoundtrip fn bs rest =
+  rewrite decodeIdLaw fn (encodeNat (length bs) ++ (bs ++ rest)) in
   rewrite readFramedRoundtrip 2 bs rest in Refl
 
 public export
@@ -502,26 +507,35 @@ readDischarges bs = case mapFst ErrRequestWire (decodeNat bs) of
   Left err => Left err
   Right (n, r0) => readDischargesGo n r0
 
+public export
+dischargePayload : (FnId, CarrierOutcome) -> (FnId, List Bits8)
+dischargePayload (h, u) = (h, carrierBytesAt h u)
+
 0 readDischargesElemsRoundtrip : (xs : List (FnId, CarrierOutcome)) -> (rest : List Bits8) ->
-                                 readDischargesGo (length xs) (encodeListElems discharge xs ++ rest) =
-                                 Right (map (\(h, u) => (h, carrierBytesAt h u)) xs, rest)
+                                 readDischargesGo (length xs) (encodeListElems Request.discharge xs ++ rest) =
+                                 Right (map Request.dischargePayload xs, rest)
 readDischargesElemsRoundtrip [] _ = Refl
 readDischargesElemsRoundtrip ((h, u) :: xs) rest =
-  let bs = carrierBytesAt h u
-      tail = encodeListElems discharge xs ++ rest
-  in rewrite appendAssociative (discharge (h, u)) (encodeListElems discharge xs) rest in
-     rewrite appendAssociative (encodeId h) (encodeNat (length bs) ++ bs) tail in
-     rewrite appendAssociative (encodeNat (length bs)) bs tail in
-     rewrite readDischargeRoundtrip h bs tail in
-     rewrite readDischargesElemsRoundtrip xs rest in Refl
+  rewrite frameAppend (Request.discharge (h, u)) (encodeListElems Request.discharge xs) rest in
+  rewrite one h (carrierBytesAt h u) (encodeListElems Request.discharge xs ++ rest) in
+  rewrite readDischargesElemsRoundtrip xs rest in Refl
+  where
+    0 one : (fn : FnId) -> (bs, more : List Bits8) ->
+            readDischarge ((encodeId fn ++ encodeNat (length bs) ++ bs) ++ more) = Right ((fn, bs), more)
+    one fn bs more =
+      rewrite frameAppend (encodeId fn) (encodeNat (length bs) ++ bs) more in
+      rewrite frameAppend (encodeNat (length bs)) bs more in readDischargeRoundtrip fn bs more
 
 0 readDischargesRoundtrip : (xs : List (FnId, CarrierOutcome)) -> (rest : List Bits8) ->
-                            readDischarges (encodeList discharge xs ++ rest) =
-                            Right (map (\(h, u) => (h, carrierBytesAt h u)) xs, rest)
+                            readDischarges (encodeList Request.discharge xs ++ rest) =
+                            Right (map Request.dischargePayload xs, rest)
 readDischargesRoundtrip xs rest =
-  rewrite appendAssociative (encodeNat (length xs)) (encodeListElems discharge xs) rest in
-  rewrite decodeNatLaw (length xs) (encodeListElems discharge xs ++ rest) in
+  rewrite frameAppend (encodeNat (length xs)) (encodeListElems Request.discharge xs) rest in
+  rewrite decodeNatLaw (length xs) (encodeListElems Request.discharge xs ++ rest) in
   readDischargesElemsRoundtrip xs rest
+
+0 sameRight : {0 a, b : t} -> the (Either e t) (Right a) = Right b -> a = b
+sameRight Refl = Refl
 
 export
 0 requestBytesInjective : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
@@ -530,18 +544,15 @@ export
                           requestBytes hw1 src1 = requestBytes hw2 src2 ->
                           (claimSections hw1 src1 = claimSections hw2 src2, src1.input.mod = src2.input.mod)
 requestBytesInjective {hw1} {hw2} {src1} {src2} (eq1, dec1) (eq2, dec2) sameBytes =
-  let joined : claim hw1 src1 ++ encodeModule src1.input.mod = claim hw2 src2 ++ encodeModule src2.input.mod
+  let joined : (claim hw1 src1 ++ encodeModule src1.input.mod = claim hw2 src2 ++ encodeModule src2.input.mod)
       joined = trans (sym eq1) (trans sameBytes eq2)
       parsed = cong readClaimPrefix joined
-      both : the (Either RequestError (ClaimSections, List Bits8))
+      both : (the (Either RequestError (ClaimSections, List Bits8))
                  (Right (claimSections hw1 src1, encodeModule src1.input.mod)) =
-             Right (claimSections hw2 src2, encodeModule src2.input.mod)
+             Right (claimSections hw2 src2, encodeModule src2.input.mod))
       both = trans (sym (readClaimPrefixRoundtrip (claimSections hw1 src1) (encodeModule src1.input.mod)))
                    (trans parsed (readClaimPrefixRoundtrip (claimSections hw2 src2) (encodeModule src2.input.mod)))
-      eqSecs = cong fst (case both of Refl => Refl)
-      eqBody = cong snd (case both of Refl => Refl)
-      eqMod  = case trans (sym dec1) (trans (cong decodeModule eqBody) dec2) of Refl => Refl
-  in (eqSecs, eqMod)
+  in (cong fst (sameRight both), sameRight (trans (sym dec1) (trans (cong decodeModule (cong snd (sameRight both))) dec2)))
 
 export
 0 changedBodyCannotBorrowReceipt : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
@@ -595,16 +606,18 @@ export
 0 changedOccurrencesCannotBorrowReceipt : {0 hw1, hw2 : HwTarget} -> {0 i1, i2 : RustRegistry} ->
                                           {0 src1 : SourceGraph hw1 i1} -> {0 src2 : SourceGraph hw2 i2} ->
                                           CanonicalCapture hw1 src1 -> CanonicalCapture hw2 src2 ->
-                                          Not (map (\(h, u) => (h, carrierBytesAt h u)) src1.interpretation.uses =
-                                               map (\(h, u) => (h, carrierBytesAt h u)) src2.interpretation.uses) ->
+                                          Not (map Request.dischargePayload src1.interpretation.uses =
+                                               map Request.dischargePayload src2.interpretation.uses) ->
                                           Not (requestBytes hw1 src1 = requestBytes hw2 src2)
 changedOccurrencesCannotBorrowReceipt {hw1} {hw2} {src1} {src2} c1 c2 neq eq =
-  let eqCar = cong (.carrier) (fst (requestBytesInjective c1 c2 eq))
-      k1 = encodeMaybe (\s => encodeLoc s.loc ++ encodeNat s.ordinal ++ encodeProducer s.producer) src1.interpretation.kernelOrigin
-      k2 = encodeMaybe (\s => encodeLoc s.loc ++ encodeNat s.ordinal ++ encodeProducer s.producer) src2.interpretation.kernelOrigin
-      both : the (Either RequestError (List (FnId, List Bits8), List Bits8))
-                 (Right (map (\(h, u) => (h, carrierBytesAt h u)) src1.interpretation.uses, k1)) =
-             Right (map (\(h, u) => (h, carrierBytesAt h u)) src2.interpretation.uses, k2)
-      both = trans (sym (readDischargesRoundtrip src1.interpretation.uses k1))
-                   (trans (cong readDischarges eqCar) (readDischargesRoundtrip src2.interpretation.uses k2))
-  in neq (cong fst (case both of Refl => Refl))
+  neq (sameUses src1.interpretation.uses src2.interpretation.uses
+    (encodeMaybe encodeKernelSite src1.interpretation.kernelOrigin)
+    (encodeMaybe encodeKernelSite src2.interpretation.kernelOrigin)
+    (cong (.carrier) (fst (requestBytesInjective c1 c2 eq))))
+  where
+    0 sameUses : (xs, ys : List (FnId, CarrierOutcome)) -> (r1, r2 : List Bits8) ->
+                 encodeList Request.discharge xs ++ r1 = encodeList Request.discharge ys ++ r2 ->
+                 map Request.dischargePayload xs = map Request.dischargePayload ys
+    sameUses xs ys r1 r2 prf =
+      cong fst (sameRight (trans (sym (readDischargesRoundtrip xs r1))
+                          (trans (cong readDischarges prf) (readDischargesRoundtrip ys r2))))

@@ -730,7 +730,8 @@ expandSplits m notes = do
     (pCount, planRows) <- foldListST (\acc@(tot, rows), fg => do
       Just (Just sites) <- readIdTable hits fg.fnId | _ => pure acc
       Just root <- pure (fastRootRegion fg) | Nothing => pure acc
-      let choose = \idx, a => case a.argTy of
+      let choose : Nat -> BlockArg -> ST s (ParamSplit, Nat)
+          choose idx a = case a.argTy of
             TSum sid => case SM.lookup sid singleMap of
               Just fs => if a.argMode == Unique || isJust (SM.lookup sid blocked) || isNothing (SM.lookup idx sites)
                            || not (onlyProjected fg idx a sid (length fs))
@@ -739,8 +740,8 @@ expandSplits m notes = do
                               pure (SplitParam sid fs, 1)
               Nothing => pure (KeepParam, 0)
             _ => pure (KeepParam, 0)
-      (sp, cnt) <- foldListST (\(ps, c), (i, a) => map (\(p, d) => (p :: ps, c + d)) (choose i a)) ([], 0) (indexFrom 0 root.args)
-      pure (if cnt == 0 then acc else (tot + cnt, (fg.fnId, Just (MkFnSplitPlan (length root.args) (reverse sp))) :: rows))) (0, []) m.fns
+      (sp, cnt) <- foldListST (\(ps, c), (i, a) => map (\(p, d) => (p :: ps, c + d)) (choose i a)) ([], the Nat 0) (indexFrom 0 root.args)
+      pure (if cnt == 0 then acc else (tot + cnt, (fg.fnId, Just (MkFnSplitPlan (length root.args) (reverse sp))) :: rows))) (the Nat 0, []) m.fns
     if pCount == 0 then pure (SplitUnchanged !(readOptNotesST notes)) else do
       let plans = factsFrom Nothing m.nextFn planRows
       callsRef <- newSTRef (the Nat 0)
@@ -807,7 +808,8 @@ expandSplits m notes = do
               fid <- allotST nextRef; _ <- pushSTVec added (mkStmtNode fid t h [u] (InstField sid 0 fi) {result = Refl}).node
               modifySTRef addedRef S
               map (fid ::) (projLoop h sid (S fi) ts u)
-            fields = \h, sid, tys, u => case !(lookupST paramMap u) of
+            fields : RegionId -> Nat -> List Ty -> UOpId -> ST s (List UOpId, List UOpId)
+            fields h sid tys u = case !(lookupST paramMap u) of
               Just xs => pure (xs, [])
               Nothing => case !(findKnownConST rCap rVis nm rm h u) of
                 Just (k, 0, xs) => if k == sid && length xs == length tys then pure (xs, []) else map (\a => (a, a)) (projLoop h sid 0 tys u)
