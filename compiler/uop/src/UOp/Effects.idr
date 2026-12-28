@@ -7,8 +7,6 @@
 ||| deleting or moving a node.
 module UOp.Effects
 
-import Data.Bits
-
 %default total
 
 ||| Exact five-bit effect mask tracked on every op, external symbol, and function.
@@ -99,16 +97,6 @@ boolImplies True  y = y
 public export
 canEliminate : Effects -> Bool
 canEliminate e = not (e.io || e.crash || e.diverge || e.exit || e.wait)
-
-||| The five effects as the low five bits of a byte.
-public export
-effectsToBits : Effects -> Bits8
-effectsToBits e =
-      (if e.io      then 1  else 0)
-  .|. (if e.crash   then 2  else 0)
-  .|. (if e.diverge then 4  else 0)
-  .|. (if e.exit    then 8  else 0)
-  .|. (if e.wait    then 16 else 0)
 
 public export
 0 canEliminateOnlyPure : (e : Effects) -> canEliminate e = True -> e = UOp.Effects.pureEff

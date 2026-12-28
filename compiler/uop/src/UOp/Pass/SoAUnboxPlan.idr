@@ -37,12 +37,8 @@ columnTy : {rank : Nat} -> Columns rank -> Ty -> Ty
 columnTy IndexedColumns ty = TArray rank ty
 columnTy LinearColumns ty = TLArray 1 ty
 
-public export
-data ProjScope : Type where
-  BodyScope  : RegionId -> ProjScope
-  StoreScope : RegionId -> ProjScope
+data ProjScope = BodyScope RegionId | StoreScope
 
-public export
 data ProjError : Type where
   ErrProjCycle       : UOpId -> List Nat -> ProjError
   ErrProjInvalidPath : List Nat -> ProjError
@@ -50,43 +46,26 @@ data ProjError : Type where
   ErrProjNonSumField : UOpId -> ProjError
 
 public export
-Eq ProjError where
-  ErrProjCycle u1 p1 == ErrProjCycle u2 p2 = u1 == u2 && p1 == p2
-  ErrProjInvalidPath p1 == ErrProjInvalidPath p2 = p1 == p2
-  ErrProjUnclonable u1 == ErrProjUnclonable u2 = u1 == u2
-  ErrProjNonSumField u1 == ErrProjNonSumField u2 = u1 == u2
-  _ == _ = False
-
-public export
-Show ProjError where
-  show (ErrProjCycle u p) = "projection cycle at " ++ show u ++ " path=" ++ show p
-  show (ErrProjInvalidPath p) = "invalid projection path " ++ show p
-  show (ErrProjUnclonable u) = "unclonable dependency at " ++ show u
-  show (ErrProjNonSumField u) = "non-sum field step at " ++ show u
-
-public export
 data ProjNode : Type where
   PCloneDep     : UOpId -> ProjNode
-  PWhere        : UOpId -> (condIdx : Nat) -> (thenIdx : Nat) -> (elseIdx : Nat) -> Ty -> ProjNode
-  PFieldChain   : (baseIdx : Nat) -> List (Nat, Nat, Ty) -> Ty -> ProjNode
+  PWhere        : (condIdx : Nat) -> (thenIdx : Nat) -> (elseIdx : Nat) -> Ty -> ProjNode
+  PFieldChain   : (baseIdx : Nat) -> List (Nat, Nat, Ty) -> ProjNode
   PPeelStoreCon : (conId : UOpId) -> (childIdx : Nat) -> ProjNode
 
 public export
 record ProjDag where
   constructor MkProjDag
-  nodes      : List ProjNode
-  colRoots   : List (SoAColumn, Nat)
-  visitCount : Nat
-  stateCount : Nat
+  nodes      : Slots ProjNode
+  colRoots   : List Nat
 
 public export
 data ArrayKind : Type where
-  AKBuild : (rank : Nat) -> Columns rank -> RegionNode -> UOpId -> (exts : List UOpId) ->
+  AKBuild : (rank : Nat) -> Columns rank -> RegionNode -> (exts : List UOpId) ->
             (0 exact : rank = length exts) -> ProjDag -> ArrayKind
 
 isLinearKind : ArrayKind -> Bool
-isLinearKind (AKBuild _ LinearColumns _ _ _ _ _) = True
-isLinearKind (AKBuild _ IndexedColumns _ _ _ _ _) = False
+isLinearKind (AKBuild _ LinearColumns _ _ _ _) = True
+isLinearKind (AKBuild _ IndexedColumns _ _ _ _) = False
 
 columnShape : (rank : Nat) -> Ty -> Maybe (Columns rank, Ty)
 columnShape 1 (TLArray 1 t) = Just (LinearColumns, t)
@@ -108,7 +87,6 @@ record LeafProjection where
   constructor MkLeafProjection
   projNodeId : UOpId
   colIdx     : Nat
-  scalarTy   : Ty
 
 public export
 record ElemReadInfo where
@@ -127,7 +105,6 @@ record StoreInfo where
   storeId  : UOpId
   home     : RegionId
   idxId    : UOpId
-  valId    : UOpId
   storeDag : ProjDag
 
 public export
@@ -220,10 +197,8 @@ canCloneWithoutConST gi bodyR startId = do
     Left _ => pure False
     Right _ => readSTRef okRef
 
--- HQ 07:23 UTC: Single shared, memoized, typed projection DAG builder.
--- Eliminates exponential re-walks on correlated `InstWhere` diamonds,
--- eliminates fuel-zero fallback to unresolved sources, and fails closed on
--- cycles, invalid paths, and non-sum field steps.
+-- Share projections on correlated `InstWhere` diamonds. The memo key pairs
+-- a source node with a suffix of a field path, even when the path is empty.
 record DagBuildST (0 s : Type) where
   constructor MkDagBuildST
   gi       : STGraphIndex s
@@ -233,14 +208,6 @@ record DagBuildST (0 s : Type) where
   memo     : STMap Nat s Nat
   visiting : STBitSet s
   outNodes : STVec s ProjNode
-  visits   : STRef s Nat
-  states   : STRef s Nat
-
-dagNodePush : DagBuildST s -> ProjNode -> ST s Nat
-dagNodePush st pn = do
-  idx <- lenSTVec st.outNodes
-  ignore (pushSTVec st.outNodes pn)
-  pure idx
 
 dagKeyOf : DagBuildST s -> UOpId -> List Nat -> Maybe Nat
 dagKeyOf st u path = map (\si => u.ordinal * st.nSuffix + si) (findSuffixIdx st.suffixes path)
@@ -248,13 +215,13 @@ dagKeyOf st u path = map (\si => u.ordinal * st.nSuffix + si) (findSuffixIdx st.
 emitChainFromBase : DagBuildST s -> UOpId -> List Nat -> FlatTree -> ST s (Either ProjError Nat)
 emitChainFromBase st u path tree = case checkFieldPath tree path of
   Nothing => pure (Left (ErrProjInvalidPath path))
-  Just (leafTy ** fp) => case fieldPathSumSteps fp of
+  Just (_ ** fp) => case fieldPathSumSteps fp of
     Nothing => pure (Left (ErrProjNonSumField u))
     Just steps => do
-      baseIdx <- dagNodePush st (PCloneDep u)
+      baseIdx <- pushSTVec st.outNodes (PCloneDep u)
       if isNil steps
         then pure (Right baseIdx)
-        else map Right (dagNodePush st (PFieldChain baseIdx steps leafTy))
+        else map Right (pushSTVec st.outNodes (PFieldChain baseIdx steps))
 
 buildNodeProjST : DagBuildST s -> Nat -> UOpId -> List Nat -> FlatTree -> ST s (Either ProjError Nat)
 buildNodeProjST _ Z u path _ = pure (Left (ErrProjCycle u path))
@@ -263,14 +230,12 @@ buildNodeProjST st (S fuel) u path tree = do
   Nothing <- lookupNatMap st.memo key | Just hit => pure (Right hit)
   False <- testBitST st.visiting key | True => pure (Left (ErrProjCycle u path))
   setBitST st.visiting key
-  modifySTRef st.visits S
   res <- expand u path tree
   clearBitST st.visiting key
   case res of
     Left err => pure (Left err)
     Right dagIdx => do
       insertNatMap st.memo key dagIdx
-      modifySTRef st.states S
       pure (Right dagIdx)
   where
     leafTyOf : FlatTree -> List Nat -> Maybe Ty
@@ -278,19 +243,19 @@ buildNodeProjST st (S fuel) u path tree = do
 
     expand : UOpId -> List Nat -> FlatTree -> ST s (Either ProjError Nat)
     expand u [] tree = case st.scope of
-      StoreScope _ => do
+      StoreScope => do
         Just ty <- lookupValueTyST st.gi.nodeMap st.gi.argMap u | Nothing => pure (Left (ErrProjUnclonable u))
         if ty == flatTreeTy tree
-          then map Right (dagNodePush st (PCloneDep u))
+          then map Right (pushSTVec st.outNodes (PCloneDep u))
           else pure (Left (ErrProjInvalidPath []))
       BodyScope r => do
         True <- canCloneWithoutConST st.gi r u | False => pure (Left (ErrProjUnclonable u))
-        map Right (dagNodePush st (PCloneDep u))
+        map Right (pushSTVec st.outNodes (PCloneDep u))
     expand u p@(f :: rest) tree = do
       mnd <- lookupNatMap st.gi.nodeMap u
       case mnd of
         Nothing => case st.scope of
-          StoreScope _ => emitChainFromBase st u p tree
+          StoreScope => emitChainFromBase st u p tree
           BodyScope r => do
             True <- argumentPathST st.gi u p tree | False => pure (Left (ErrProjInvalidPath p))
             emitChainFromBase st u p tree
@@ -303,28 +268,24 @@ buildNodeProjST st (S fuel) u path tree = do
                   (Just childId, Just (_, sub)) => do
                     Right childDag <- buildNodeProjST st fuel childId rest sub | Left err => pure (Left err)
                     case sc of
-                      StoreScope _ => map Right (dagNodePush st (PPeelStoreCon nd.nodeId childDag))
+                      StoreScope => map Right (pushSTVec st.outNodes (PPeelStoreCon nd.nodeId childDag))
                       BodyScope _ => pure (Right childDag)
                   _ => pure (Left (ErrProjInvalidPath p))
             _ => pure (Left (ErrProjInvalidPath p))
-          (_, _, StoreScope _) =>
+          (_, _, StoreScope) =>
             if pathUsesOnlySums p tree
               then emitChainFromBase st u p tree
               else pure (Left (ErrProjNonSumField u))
           (InstWhere, [condId, tId, eId], BodyScope r) =>
             if nd.home /= r
-              then if pathUsesOnlySums p tree
-                     then do
-                       True <- canCloneWithoutConST st.gi r u | False => pure (Left (ErrProjUnclonable u))
-                       emitChainFromBase st u p tree
-                     else pure (Left (ErrProjNonSumField u))
+              then fallbackBody r
               else do
                 True <- canCloneWithoutConST st.gi r condId | False => pure (Left (ErrProjUnclonable condId))
                 let Just lTy = leafTyOf tree p | Nothing => pure (Left (ErrProjInvalidPath p))
-                condDag <- dagNodePush st (PCloneDep condId)
+                condDag <- pushSTVec st.outNodes (PCloneDep condId)
                 Right tDag <- buildNodeProjST st fuel tId p tree | Left err => pure (Left err)
                 Right eDag <- buildNodeProjST st fuel eId p tree | Left err => pure (Left err)
-                map Right (dagNodePush st (PWhere nd.nodeId condDag tDag eDag lTy))
+                map Right (pushSTVec st.outNodes (PWhere condDag tDag eDag lTy))
           (InstField sid 0 idx, [baseId], BodyScope r) => do
             mbase <- lookupNatMap st.gi.nodeMap baseId
             case mbase of
@@ -347,7 +308,6 @@ buildNodeProjST st (S fuel) u path tree = do
               emitChainFromBase st u p tree
             else pure (Left (ErrProjNonSumField u))
 
-export
 buildProjDagST : STGraphIndex s -> ProjScope -> UOpId -> FlatProduct -> ST s (Either ProjError ProjDag)
 buildProjDagST gi scope rootId fp = do
   let suffixes = treePathSuffixes fp.tree
@@ -356,21 +316,17 @@ buildProjDagST gi scope rootId fp = do
   memo <- newSTNatMap stateCap
   vis <- newSTBitSet stateCap
   out <- newSTVec 32
-  visits <- newSTRef (the Nat 0)
-  states <- newSTRef (the Nat 0)
-  let st = MkDagBuildST gi scope suffixes nSuf memo vis out visits states
+  let st = MkDagBuildST gi scope suffixes nSuf memo vis out
       fuel = S stateCap
   goCols st fuel fp.columns []
   where
-    goCols : DagBuildST s -> Nat -> List SoAColumn -> List (SoAColumn, Nat) -> ST s (Either ProjError ProjDag)
+    goCols : DagBuildST s -> Nat -> List SoAColumn -> List Nat -> ST s (Either ProjError ProjDag)
     goCols st _ [] acc = do
       ns <- toListSTVec st.outNodes
-      vs <- readSTRef st.visits
-      ss <- readSTRef st.states
-      pure (Right (MkProjDag ns (reverse acc) vs ss))
+      pure (Right (MkProjDag (slotsOf ns) (reverse acc)))
     goCols st fuel (c :: cs) acc = do
       Right rIdx <- buildNodeProjST st fuel rootId c.fieldPath fp.tree | Left err => pure (Left err)
-      goCols st fuel cs ((c, rIdx) :: acc)
+      goCols st fuel cs (rIdx :: acc)
 
 -- Restrict `InstField _ 0 _` inside `ArrayBuild` bodies to local `InstCon _ 0 FreshCell` in same region.
 bodyNodeCleanST : STGraphIndex s -> RegionId -> UOpId -> UOpId -> UOpNode -> ST s Bool
@@ -427,7 +383,7 @@ checkElemUsesST gi elemId rootTree = do
     visitUsers gi okRef curId (\uId, nd => do
       let (InstField sid 0 fidx, [srcId], FTSum tag _) = (nd.instr, nd.src, curTree) | _ => writeSTRef okRef False
       ifST (srcId /= curId || sid /= tag) (writeSTRef okRef False) (case stepFlatField curBase fidx curTree of
-        Just (ProjLeaf colIdx sTy _) => ignore (pushSTVec ls (MkLeafProjection uId colIdx sTy))
+        Just (ProjLeaf colIdx _ _) => ignore (pushSTVec ls (MkLeafProjection uId colIdx))
         Just (ProjSub nextBase subT) => do
           False <- containsNatMap states uId | True => writeSTRef okRef False
           insertNatMap states uId (nextBase, subT)
@@ -475,8 +431,8 @@ checkCandidateST gi rootNd arrKind fp = do
           ifST (base == arr && isLinearKind arrKind && idx /= arr) (readAt True [idx]) reject
         FromNode InstStore [base, idx, val] _ =>
           ifST (atRoot base && isLinearKind arrKind && idx /= arr && val /= arr) (do
-            Right sDag <- buildProjDagST gi (StoreScope nd.home) val fp | Left _ => reject
-            ignore (pushSTVec stores (MkStoreInfo u nd.home idx val sDag))) reject
+            Right sDag <- buildProjDagST gi StoreScope val fp | Left _ => reject
+            ignore (pushSTVec stores (MkStoreInfo u nd.home idx sDag))) reject
         FromNode (InstDrop dk) [base] _ =>
           ifST (atRoot base && dk /= DropToken && dk /= DropMaybeToken) (ignore (pushSTVec drops (MkDropInfo u nd.home dk))) reject
         FromNode InstDup [base] _ =>
@@ -519,7 +475,7 @@ tryPlan place gi (Build nd rank columns bodyR exts exact fp _) = do
   let (InstReturn, [result]) = (term.instr, term.src) | _ => pure Nothing
   True <- allListST (bodyNodeCleanST gi bodyR nd.nodeId body.term) !(lookupNatMapOr gi.rgnNodesMap bodyR []) | False => pure Nothing
   Right bDag <- buildProjDagST gi (BodyScope bodyR) result fp | Left _ => pure Nothing
-  checkCandidateST gi nd (AKBuild rank columns body result exts exact bDag) fp
+  checkCandidateST gi nd (AKBuild rank columns body exts exact bDag) fp
 
 export
 findFirstSoAPlanST : Maybe LayoutTable -> List (Nat, List (List Ty)) -> STGraphIndex s -> Candidate -> ST s (Maybe SoAPlan, Nat)

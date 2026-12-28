@@ -1660,50 +1660,6 @@ public export
 justInj : {0 a : Type} -> {0 x, y : a} -> the (Maybe a) (Just x) = Just y -> x = y
 justInj Refl = Refl
 
-public export
-decEqBuiltinSym : (x, y : BuiltinSym) -> Dec (x = y)
-decEqBuiltinSym x y = case decEq (symCode x) (symCode y) of
-  No neq => No (\eq => neq (cong symCode eq))
-  Yes eq => Yes (justInj (trans (sym (symCodeRoundtrip x))
-                                (trans (cong symFromCode eq) (symCodeRoundtrip y))))
-
-public export
-decEqTys : (xs, ys : List Ty) -> Dec (xs = ys)
-decEqTys [] [] = Yes Refl
-decEqTys (x :: xs) (y :: ys) = case (decEqTy x y, decEqTys xs ys) of
-  (Yes Refl, Yes Refl) => Yes Refl
-  (No neq, _)          => No (\Refl => neq Refl)
-  (_, No neq)          => No (\Refl => neq Refl)
-decEqTys [] (_ :: _) = No (\case Refl impossible)
-decEqTys (_ :: _) [] = No (\case Refl impossible)
-
-||| Single runtime constructor for `CheckedOpaque`, delegating external calls
-||| directly to `UOp.ExtSym.parseExternalCall`.
-public export
-checkOpaque : (imports : RustRegistry) -> (op : OpaqueOp) -> (argTys : List Ty) -> (retTy : Ty) ->
-              Maybe (CheckedOpaque imports op argTys retTy)
-checkOpaque _ (OpqSync s) [] TUnit = Just (CheckedSync s)
-checkOpaque _ (OpqSync _) _  _     = Nothing
-checkOpaque _ (OpqShuffle m) [valTy, TInt w sg] retTy =
-  case decEqTy valTy retTy of
-    Yes Refl => Just (CheckedShuffle m valTy w sg)
-    No _     => Nothing
-checkOpaque _ (OpqShuffle _) _ _ = Nothing
-checkOpaque imports (OpqExt (BuiltinCall s)) argTys retTy with (parseExternalCall imports (BuiltinCall s) argTys retTy) proof p
-  _ | Left _ = Nothing
-  _ | Right (CheckedBuiltin s') =
-        case (decEqBuiltinSym s' s, decEqTy retTy (builtinExtSym s).ret) of
-          (Yes Refl, Yes Refl) => Just (CheckedBuiltinOp s argTys p)
-          _                    => Nothing
-  _ | Right (CheckedRust _) = Nothing
-checkOpaque imports (OpqExt (RustCall nm)) argTys retTy with (parseExternalCall imports (RustCall nm) argTys retTy) proof p
-  _ | Left _ = Nothing
-  _ | Right (CheckedRust leaf) =
-        case (decEqTys argTys leaf.operands, decEqTy retTy leaf.result) of
-          (Yes Refl, Yes Refl) => Just (CheckedRustOp nm leaf p)
-          _                    => Nothing
-  _ | Right (CheckedBuiltin _) = Nothing
-
 -- Unified live/present address-closure checks (False excludes absent AND `Dead`; True allows `Dead` in historical trace events).
 mutual
   public export

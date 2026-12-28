@@ -116,7 +116,7 @@ emitStepChainST home curId ((sid, fidx, resTy) :: rest) extraFields rw = do
 emitProjRootST : Maybe (STMap UOpId s UOpNode, RegionId, Nat, STSet UOpId s, STMap UOpId s UOpId) ->
                  RegionId -> ProjDag -> Nat -> STVec s UOpId -> RwST s -> ST s (Maybe UOpId)
 emitProjRootST bodyCtx targetR dag rootIdx extraFields rw = do
-  let nNodes = length dag.nodes
+  let nNodes = slotCount dag.nodes
   emitted <- newSTNatMap (S nNodes)
   visiting <- newSTBitSet (S nNodes)
   emitAt (S nNodes) visiting emitted rootIdx
@@ -126,18 +126,18 @@ emitProjRootST bodyCtx targetR dag rootIdx extraFields rw = do
     emitAt (S fuel) visiting em idx = do
       Nothing <- lookupNatMap em idx | Just hit => pure (Just hit)
       False <- testBitST visiting idx | True => pure Nothing
-      let Just pn = listNth idx dag.nodes | Nothing => pure Nothing
+      let Just pn = slotAt idx dag.nodes | Nothing => pure Nothing
       setBitST visiting idx
       res <- case pn of
         PCloneDep u => case bodyCtx of
           Nothing => pure (Just u)
           Just (nodeMap, oldR, cFuel, cVis, cmap) => cloneBodyDepST nodeMap oldR targetR cFuel cVis u cmap rw
-        PWhere _ cIdx tIdx eIdx lTy => do
+        PWhere cIdx tIdx eIdx lTy => do
           Just c' <- emitAt fuel visiting em cIdx | Nothing => pure Nothing
           Just t' <- emitAt fuel visiting em tIdx | Nothing => pure Nothing
           Just e' <- emitAt fuel visiting em eIdx | Nothing => pure Nothing
           map Just (rwPure rw lTy targetR [c', t', e'] InstWhere)
-        PFieldChain bIdx steps _ => do
+        PFieldChain bIdx steps => do
           Just b' <- emitAt fuel visiting em bIdx | Nothing => pure Nothing
           map Just (emitStepChainST targetR b' steps extraFields rw)
         PPeelStoreCon conId chIdx => do
@@ -153,9 +153,9 @@ bindColumnsST rows rw u ids = insertNatMap rows u (slotsOf ids) >> insertNatMap 
 
 emitColumnsST : STGraphIndex s -> SoAPlan -> STMap UOpId s (Slots UOpId) -> RwST s -> ST s (Maybe (List UOpId))
 emitColumnsST gi plan rows rw = case plan.arrKind of
-  AKBuild rank layout body _ exts exact bodyDag => do
+  AKBuild rank layout body exts exact bodyDag => do
     let cols = plan.product.columns
-    Just _ <- pure (zipExact cols bodyDag.colRoots) | Nothing => pure Nothing
+    Just roots <- pure (zipExact cols bodyDag.colRoots) | Nothing => pure Nothing
     colIds <- mapStrictST (\(c, rIdx) => do
       colR <- allotST rw.nextRgn
       cmap <- newSTNatMap gi.nodeCap
@@ -171,7 +171,7 @@ emitColumnsST gi plan rows rw = case plan.arrKind of
         whenST (not (within bodyStart m)) (unlessST !(testBitST seen m) (setBitST seen m >> ignore (pushSTVec bStmts m)))))
       termId <- rwTerm rw colR [leafId] InstReturn
       ignore (pushSTVec rw.newRgns (MkRegionNode colR (Just plan.homeRgn) RgnArrayBody args [] (!(toListSTVec bStmts) ++ !(toListSTVec extraFields)) termId))
-      map Just (rwStmt rw (columnTy layout c.scalarTy) plan.homeRgn exts (InstArrayBuild rank colR) {arity = exact})) bodyDag.colRoots
+      map Just (rwStmt rw (columnTy layout c.scalarTy) plan.homeRgn exts (InstArrayBuild rank colR) {arity = exact})) roots
     case colIds of
       Nothing => pure Nothing
       Just cids => do
@@ -217,7 +217,7 @@ rewriteAllStoresST rootCols ss rw = allListST (\si => do
   case zipExact si.storeDag.colRoots rootCols of
     Nothing => pure False
     Just zipped => do
-      mSiL <- mapStrictST (\((_, rIdx), cArr) => do
+      mSiL <- mapStrictST (\(rIdx, cArr) => do
         Just leafId <- emitProjRootST Nothing si.home si.storeDag rIdx exF rw | Nothing => pure Nothing
         map Just (rwStmt rw TUnit si.home [cArr, si.idxId, leafId] InstStore)) zipped
       case mSiL of
