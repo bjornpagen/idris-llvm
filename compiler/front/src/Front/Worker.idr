@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Checked source workers. Only this module can seal the results of the
-||| concrete term and case-tree lowerers, before graph admission.
+||| Checked source workers consume the results sealed by the term and
+||| case-tree lowerers before graph admission.
 module Front.Worker
 
 import Algebra
@@ -59,44 +59,6 @@ import UOp.Typed
 import UOp.Types
 
 %default covering
-
--- The effectful action itself is the index. A returned value cannot be
--- reused as the answer to a different action, even at the same result type.
-receive : (action : Core (Either FrontErr RegionEnd)) ->
-          Exists (\r : (RegionEnd -> Type) => Core (Either FrontErr (Subset RegionEnd r)))
-receive action = Evidence (Received action) perform
-  where
-    data Received : (0 producer : Core (Either FrontErr RegionEnd)) -> RegionEnd -> Type where [noHints]
-      Returned : Received producer end
-
-    perform : Core (Either FrontErr (Subset RegionEnd (Received action)))
-    perform = do
-      Right end <- action | Left err => failE err
-      ok (Element end Returned)
-
-liveLeaves : Leaves Term
-liveLeaves = MkLeaves (\tm => pure (ownScope tm)) (\tm => pure (resultHead tm))
-
-data LoweredTree : (0 w : CheckedWorld) -> {0 vs : Scope} -> LocalEnv vs ->
-                   LowerTarget -> CaseTree vs -> FnBuilder -> RegionEnd -> Type where
-  RanTree : {0 cb : LowerCallbacks w} -> {0 fc : FC} ->
-            {0 c : Ref Ctxt Defs} -> {0 s : Ref Syn SyntaxInfo} -> {0 ls : Ref LSt (LowerState w)} ->
-            (0 done : (Front.Worker.receive (lowerTree cb fc Front.Worker.liveLeaves env tree tgt b {c} {s} {ls})).fst end) ->
-            LoweredTree w env tgt tree b end
-
-data LoweredTerm : (0 w : CheckedWorld) -> {0 vs : Scope} -> LocalEnv vs ->
-                   LowerTarget -> Term vs -> FnBuilder -> RegionEnd -> Type where
-  RanTail : {0 cb : LowerCallbacks w} -> {0 fc : FC} ->
-            {0 c : Ref Ctxt Defs} -> {0 s : Ref Syn SyntaxInfo} -> {0 ls : Ref LSt (LowerState w)} ->
-            (0 done : (Front.Worker.receive (lowerTail cb fc env tm tgt b {c} {s} {ls})).fst end) ->
-            LoweredTerm w env tgt tm b end
-
-runTail : {0 w : CheckedWorld} -> {0 vs : Scope} ->
-          LowerCallbacks w -> FC -> (env : LocalEnv vs) -> (tm : Term vs) -> (tgt : LowerTarget) -> (b : FnBuilder) ->
-          LowerM {world = w} (Subset RegionEnd (LoweredTerm w env tgt tm b))
-runTail cb fc env tm tgt b {c} {s} {ls} =
-  bindL (receive (lowerTail cb fc env tm tgt b)).snd $ \(Element end prf) =>
-    ok (Element end (RanTail {cb} {fc} {c} {s} {ls} prf))
 
 workerEnv : (args : Scope) -> List LocalVal -> Maybe (LocalEnv args)
 workerEnv args vals = map (\e => Builtin.replace {p = LocalEnv} (appendNilRightNeutral args) e)
@@ -347,7 +309,7 @@ buildWorker owner exact cb fc tgt mode (MkProjectedBody args th tree proj _ ps r
   Just (Element env bound) <- pure (present (workerEnv args vals))
     | Nothing => failE (refuse RefType fc "pattern arguments do not match the specialized signature"
                           "check the function's declared arity")
-  bindL (receive (lowerTree cb fc liveLeaves env proj tgt (Builtin.snd init))).snd $ \(Element end treeOk) =>
+  bindL (runTree cb fc env proj tgt (Builtin.snd init)) $ \(Element end treeOk) =>
     bindL (finishRootProofM end) $ \(Element fg sealed) =>
       case decEqFnInfo (bodyInfo fg) info of
         No _ => failE (ErrInternal info.mangledName Misfit)
@@ -357,7 +319,7 @@ buildWorker owner exact cb fc tgt mode (MkProjectedBody args th tree proj _ ps r
             (rewrite infoEq in sym (Builtin.fst (Builtin.snd reserved)))
             (rewrite infoEq in sym (Builtin.snd (Builtin.snd reserved)))
             (rewrite infoEq in rewrite ready in valuesOk) bound
-            (rewrite infoEq in rewrite ready in RanTree {env} {b = Builtin.snd init} {cb} {fc} {c} {s} {ls} treeOk) sealed))
+            (rewrite infoEq in rewrite ready in treeOk) sealed))
 
 record CertifiedBranchEnd (0 world : CheckedWorld) (0 fnInfo : FnInfo) where
   constructor MkBranchEnd
@@ -488,7 +450,7 @@ mutual
     (\fc, f => specialize world bds rw False f.callee f.origin Signature fc . Just)
     (\fc, f => specialize world bds rw True f.callee f.origin Signature fc . Just)
     (\fc, env, tm, ty, b => lowerExpr (cbs world bds rw) fc env tm ty b)
-    (\fc, env, tm, tgt, b => lowerTail (cbs world bds rw) fc env tm tgt b)
+    (\fc, env, tm, tgt, b => bindL (runTail (cbs world bds rw) fc env tm tgt b) $ \(Element end _) => ok end)
     (\fc, env, tm, ty, b => lowerExecIO (cbs world bds rw) fc env tm ty b)
     (\fc, env, u, shape, ty, a, b, start => buildBranch bds (cbs world bds rw) fc env u shape ty a b start)
     (\fc, env, fn, args, cid, b => lowerInlineIOValue (cbs world bds rw) fc env fn args cid b)

@@ -417,20 +417,20 @@ splice (MkLiveRgn n a l _) (MkLiveRgn m b r t) = MkLiveRgn (S (n + m)) (a + b) (
 
 flattenJoin : LiveRgn -> (List UOpId, List (Nat, RegionId))
 flattenJoin (MkLiveRgn n _ r _) =
-  go n (sizeAccessible n) (replace {p = JoinStack} (plusZeroRightNeutral n) (JCons 0 r JNil)) [] []
+  go (JCons 0 r JNil) (sizeAccessible (n + 0)) [] []
   where
     revShift : Nat -> List (Nat, RegionId) -> List (Nat, RegionId) -> List (Nat, RegionId)
     revShift _ [] acc = acc
     revShift base ((i, k) :: ds) acc = revShift base ds ((base + i, k) :: acc)
 
-    go : (0 rem : Nat) -> (0 _ : Accessible LT rem) -> JoinStack rem ->
+    go : {0 rem : Nat} -> JoinStack rem -> (0 _ : Accessible LT rem) ->
          List UOpId -> List (Nat, RegionId) -> (List UOpId, List (Nat, RegionId))
-    go 0 _ JNil ss ds = (reverse ss, reverse ds)
-    go (S m) (Access rec) (JCons {m} base (JLeaf xs ys) stk) ss ds =
-      go m (rec m reflexive) stk (reverseOnto ss xs) (revShift base ys ds)
-    go (S ((nl + nr) + m)) (Access rec) (JCons {m} base (JCat {n = nl} {m = nr} {a} l r) stk) ss ds =
-      go ((nl + nr) + m) (rec ((nl + nr) + m) reflexive)
-         (replace {p = JoinStack} (plusAssociative nl nr m) (JCons base l (JCons (base + a) r stk))) ss ds
+    go JNil _ ss ds = (reverse ss, reverse ds)
+    go (JCons {m} base (JLeaf xs ys) stk) (Access rec) ss ds =
+      go stk (rec m reflexive) (reverseOnto ss xs) (revShift base ys ds)
+    go (JCons {m} base (JCat {n = nl} {m = nr} {a} l r) stk) (Access rec) ss ds =
+      go (JCons base l (JCons (base + a) r stk))
+         (rec (nl + (nr + m)) (rewrite plusAssociative nl nr m in reflexive)) ss ds
 
 -- Tail-recursive path-compressing representative lookup. Clears only touched
 -- bits on both success and failure (zero dense fillSlots clears per lookup).

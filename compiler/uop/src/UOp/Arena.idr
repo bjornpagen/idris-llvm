@@ -3615,24 +3615,33 @@ recordUpper v bnd facts =
   let tight = maybe bnd (min bnd) (SM.lookup v facts.upperBounds)
   in {upperBounds $= SM.insert v tight} facts
 
-nonZeroUpperBound : NodeMap -> UOpId -> Maybe (UOpId, Integer)
-nonZeroUpperBound nodes flagId = do
-  fn <- nodeAt flagId nodes
-  (InstWhere, [cond, one, zero]) <- pure (fn.instr, fn.src) | _ => Nothing
-  cn <- nodeAt cond nodes
-  on <- nodeAt one nodes
-  zn <- nodeAt zero nodes
-  (InstAlu AluULt, [x, lim], InstConst (CBits _ _ 1), InstConst (CBits _ _ 0)) <-
-    pure (cn.instr, cn.src, on.instr, zn.instr) | _ => Nothing
-  ln <- nodeAt lim nodes
-  InstConst (CBits w Unsigned k) <- pure ln.instr | _ => Nothing
-  Just (x, maskBits w k)
+-- A set flag proves its comparison on exactly the value tested. In
+-- where p q p the false arm returns p itself, so a set result requires
+-- q. In where p x 0 it requires p. Each follows one recipe edge only.
+nonZeroUpperBound : List UOpNode -> NodeMap -> UOpId -> Maybe (UOpId, Integer)
+nonZeroUpperBound [] _ _ = Nothing
+nonZeroUpperBound (_ :: rest) nodes flag = do
+  n <- nodeAt flag nodes
+  case (n.instr, n.src) of
+    (InstAlu AluULt, [x, lim]) => do
+      ln <- nodeAt lim nodes
+      InstConst (CBits w Unsigned k) <- pure ln.instr | _ => Nothing
+      Just (x, maskBits w k)
+    (InstWhere, [p, q, alt]) =>
+      if p == alt then nonZeroUpperBound rest nodes q else do
+        z <- nodeAt alt nodes
+        InstConst (CBits _ _ 0) <- pure z.instr | _ => Nothing
+        nonZeroUpperBound rest nodes p
+    _ => Nothing
 
-recordStmtFact : NodeMap -> GuardFacts -> UOpNode -> GuardFacts
-recordStmtFact nodes facts n = case (n.instr, n.src) of
-  (InstGuard GuardNonZero _ _, [v]) =>
-    let f1 = {nonZero $= SS.insert v} facts
-    in maybe f1 (\(x, bnd) => recordUpper x bnd f1) (nonZeroUpperBound nodes v)
+recordSet : UOpId -> Maybe (UOpId, Integer) -> GuardFacts -> GuardFacts
+recordSet v implied facts =
+  let f = {nonZero $= SS.insert v} facts
+  in maybe f (\(x, bnd) => recordUpper x bnd f) implied
+
+recordStmtFact : List UOpNode -> NodeMap -> GuardFacts -> UOpNode -> GuardFacts
+recordStmtFact inventory nodes facts n = case (n.instr, n.src) of
+  (InstGuard GuardNonZero _ _, [v]) => recordSet v (nonZeroUpperBound inventory nodes v) facts
   (InstGuard GuardFinite  _ _, [v]) => {finite $= SS.insert v} facts
   (InstGuard GuardTag     _ _, [v, k]) => fromMaybe facts $ do
     tn <- nodeAt v nodes
@@ -3644,12 +3653,13 @@ recordStmtFact nodes facts n = case (n.instr, n.src) of
 record SwitchContext where
   constructor MkSwitchContext
   scrutinee : UOpId
+  implied   : Maybe (UOpId, Integer)
   entryMap  : SM.SortedMap RegionId SwitchFact
   tagInfo   : Maybe (UOpId, Ranked (Ranked Ty), Maybe Integer)
   defArm    : RegionId
 
-buildSwitchContext : Declarations -> NodeMap -> UOpId -> Maybe SwitchContext
-buildSwitchContext ix nodes termId = do
+buildSwitchContext : List UOpNode -> Declarations -> NodeMap -> UOpId -> Maybe SwitchContext
+buildSwitchContext inventory ix nodes termId = do
   tn <- nodeAt termId nodes
   ([v], InstSwitch arms def) <- pure (tn.src, tn.instr) | _ => Nothing
   let entryMap = SM.fromList (switchEntries arms def)
@@ -3662,16 +3672,16 @@ buildSwitchContext ix nodes termId = do
         ctors <- atId sid ix.sumFields
         let defC = map cast (defaultCtor (rankCount ctors) arms def)
         Just (subj, ctors, defC)
-  Just (MkSwitchContext v entryMap tagInfo def)
+  Just (MkSwitchContext v (nonZeroUpperBound inventory nodes v) entryMap tagInfo def)
 
 applySwitchFacts : Maybe SwitchContext -> RegionId -> GuardFacts -> GuardFacts
 applySwitchFacts Nothing _ facts = facts
 applySwitchFacts (Just sc) child facts =
   let f1 = case SM.lookup child sc.entryMap of
              Just (SoleKey k) =>
-               let f0 = if k /= 0 then {nonZero $= SS.insert sc.scrutinee} facts else facts
+               let f0 = if k /= 0 then recordSet sc.scrutinee sc.implied facts else facts
                in if k >= 0 then recordUpper sc.scrutinee (k + 1) f0 else f0
-             Just ExcludesZero => {nonZero $= SS.insert sc.scrutinee} facts
+             Just ExcludesZero => recordSet sc.scrutinee sc.implied facts
              _                 => facts
   in case sc.tagInfo of
        Nothing => f1
@@ -3710,7 +3720,7 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
   (_, seen, endFacts, remPending, readyRev) <- foldlM stepStmt (0, SS.empty, factsIn, byPos, []) rn.stmts
   _ <- execute AtExit True seen endFacts rn.term
   let remKids = concatMap (map (, endFacts) . reverse . snd) (SM.toList remPending)
-      swCtx = buildSwitchContext ix nodes rn.term
+      swCtx = buildSwitchContext inventory ix nodes rn.term
       exitKids = map (\c => (c, applySwitchFacts swCtx c.rgnId endFacts)) (reverse exitRev)
       isoKids = map (, emptyGuardFacts) (reverse isoRev)
   Right (reverse readyRev ++ remKids ++ exitKids ++ isoKids)
@@ -3826,7 +3836,7 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
             Nothing => (pending, acc)
             Just cs => (SM.delete pos pending, map (, facts) cs ++ acc)
       (seen', nd) <- execute (AtBinding pos) False seen facts u
-      Right (S pos, seen', recordStmtFact nodes facts nd, pending', acc')
+      Right (S pos, seen', recordStmtFact inventory nodes facts nd, pending', acc')
 
 record InstructionEnv where
   constructor MkInstructionEnv

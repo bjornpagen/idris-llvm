@@ -463,7 +463,34 @@ checkStructure = do
   r65 <- reject "reject floating OpStore outside stmts" (ErrFloatingStmt OpStore 2) (verifyFn PhPostMemory vEnv [] [] badFloatingStore)
   r66 <- assertLeftAny "reject forged CastBitcast -> TReuseTok" (verifyFn PhPostMemory vEnv [] [] badForgedCastToken)
   r67 <- reject "reject RgnUpdateBody outer-array breach" (ErrOperandNotDominating 0 0 1) (verifyFn PhPostMemory vEnv [] [] badIsolationBreach)
-  Right [r55, r56, r57, r57b, r58, r59, r60, r61, r62, r63, r64, r65, r66, r67]
+  -- The narrowing arm needs x < 64 on every incoming edge. Reusing a
+  -- predicate as its own false value encodes conjunction in a where node.
+  let wide = TInt W64 Unsigned
+      narrow : UOpId -> Integer -> UOpId -> List Integer -> Either VerifyError ()
+      narrow compared limit onFalse keys = verifyFn PhPreDefunc vEnv [] [] $
+        MkFnGraph 0 "fin_branch" (TFin 64) 0
+          [ bindNode 4 (TInt W64 Unsigned) 0 [] (InstConst (CBits W64 Unsigned limit))
+          , bindNode 5 TBool 0 [compared, 4] (InstAlu AluULt)
+          , bindNode 6 TBool 0 [2, 5, onFalse] InstWhere
+          , bindNode 7 TBool 0 [3, 6, 3] InstWhere
+          , (mkTermNode 8 0 [7] (InstSwitch (map (, 1) keys) 2)).node
+          , bindNode 9 (TInt W8 Unsigned) 1 [0] (InstCast CastTrunc)
+          , bindNode 10 (TFin 64) 1 [9] (InstCast CastBitcast), result 11 1 10
+          , bindNode 12 (TFin 64) 2 [] (InstConst (CFin 64 0)), result 13 2 12 ]
+          [ MkRegionNode 0 Nothing RgnFnBody
+              [MkBlockArg 0 wide Borrow, MkBlockArg 1 wide Borrow,
+               MkBlockArg 2 TBool Borrow, MkBlockArg 3 TBool Borrow] [] [] 8
+          , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 11
+          , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 13 ]
+      missing = ErrTypeMismatch 10 (TCRUnprovedFinBound 9 64 11)
+  fin <- sequence
+    [ assertEq "nested conjunction bounds the truncated Fin operand" (Right ()) (narrow 0 64 2 [1])
+    , reject "another operand's bound cannot license Fin" missing (narrow 1 64 2 [1])
+    , reject "Fin bound absent on the alternate path" missing (narrow 0 64 3 [1])
+    , reject "Fin bound absent on the false edge" missing (narrow 0 64 2 [0])
+    , reject "Fin bound absent on a shared arm" missing (narrow 0 64 2 [1,0])
+    , reject "below 65 cannot license Fin 64" missing (narrow 0 65 2 [1]) ]
+  Right ([r55, r56, r57, r57b, r58, r59, r60, r61, r62, r63, r64, r65, r66, r67] ++ fin)
 
 ||| Enumerate up to three single-call functions and every possible bound.
 ||| Input identities can be sparse. The wire carries dense ordinals, with

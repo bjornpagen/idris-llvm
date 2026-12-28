@@ -896,7 +896,6 @@ mutual
     matchTwoCtorControl isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv b0 fallbackAct $ \sid, mLeft, c1, t1, aIn, bIn, u, b1 =>
       cb.cbBranch fc lenv u (TaggedChoice sid mLeft c1 t1) innerTy aIn bIn b1
 
-  public export
   lowerTail : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
               FnBuilder -> LowerM {world} RegionEnd
   lowerTail cb fc lenv tm (TargetIOReturn innerTy) b0 =
@@ -949,3 +948,17 @@ mutual
       fallbackExpr =
         bindL (lowerExpr cb fc lenv tm (targetTy tgt) b0) $ \(vUid, b1) =>
           ok (YieldValue vUid, b1)
+
+%default total
+
+export
+data LoweredTerm : (0 w : CheckedWorld) -> {0 vs : Scope} -> LocalEnv vs ->
+                   LowerTarget -> Term vs -> FnBuilder -> RegionEnd -> Type where
+  RanTail : LoweredTerm w env tgt tm b end
+
+export covering
+runTail : {0 w : CheckedWorld} -> {0 vs : Scope} ->
+          LowerCallbacks w -> FC -> (env : LocalEnv vs) -> (tm : Term vs) -> (tgt : LowerTarget) -> (b : FnBuilder) ->
+          LowerM {world = w} (Subset RegionEnd (LoweredTerm w env tgt tm b))
+runTail cb fc env tm tgt b =
+  bindL (lowerTail cb fc env tm tgt b) $ \end => ok (Element end RanTail)

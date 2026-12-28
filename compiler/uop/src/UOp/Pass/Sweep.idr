@@ -1006,26 +1006,15 @@ data NodePromoRel : (0 allowed : NatMap ()) -> (0 promoted : NatMap UOpId) ->
                        (0 exactAfter : nd' = (mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid cid StaticCell)).node) ->
                        NodePromoRel allowed promoted nd nd'
 
+-- Replacing a fresh allocation can only change its storage class.
 export
-0 promoNodeSameId : NodePromoRel allowed promoted nd nd' -> nd'.nodeId = nd.nodeId
-promoNodeSameId (PromoUnchanged _) = Refl
-promoNodeSameId (PromoFreshToStatic _ _ _ _ _ Refl) = Refl
-
-export
-0 promoNodeSameHome : NodePromoRel allowed promoted nd nd' -> nd'.home = nd.home
-promoNodeSameHome (PromoUnchanged _) = Refl
-promoNodeSameHome (PromoFreshToStatic _ _ _ _ _ Refl) = Refl
-
-export
-0 promoNodeSameSrc : NodePromoRel allowed promoted nd nd' -> nd'.src = nd.src
-promoNodeSameSrc (PromoUnchanged _) = Refl
-promoNodeSameSrc (PromoFreshToStatic _ _ _ _ _ Refl) = Refl
-
-export
-0 promoNodeSameTy : NodePromoRel allowed promoted nd nd' -> nd'.ty = nd.ty
-promoNodeSameTy (PromoUnchanged _) = Refl
-promoNodeSameTy {nd} (PromoFreshToStatic sid cid isFresh _ _ Refl) =
-  replace {p = \i => pick nd.ty (intrinsicResult i) = nd.ty} isFresh (fixedTy nd)
+0 promoNodeInterface : NodePromoRel allowed promoted nd nd' ->
+                       (nd'.nodeId, nd'.home, nd'.src, nd'.ty) = (nd.nodeId, nd.home, nd.src, nd.ty)
+promoNodeInterface (PromoUnchanged _) = Refl
+promoNodeInterface {nd} (PromoFreshToStatic sid cid isFresh _ _ exact) =
+  let 0 sameTy : (TSum sid = nd.ty)
+        = replace {p = \i => pick nd.ty (intrinsicResult i) = nd.ty} isFresh (fixedTy nd)
+  in rewrite exact in cong (\ty => (nd.nodeId, nd.home, nd.src, ty)) sameTy
 
 public export
 data PromoDepOk : (0 before : FnGraph) -> (0 earlier : List UOpId) -> UOpId -> Type where

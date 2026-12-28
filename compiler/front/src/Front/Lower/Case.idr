@@ -18,6 +18,8 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
+import Core.TT.Stored
+import Data.DPair
 import Core.TT.Term.Subst
 import Core.Value
 import Data.List
@@ -780,8 +782,24 @@ mutual
       VRefined uid ty sh => scrutTyAct >>= \st => lowerRuntimeCase cb onLeaf fc leaf lenv (Just idx) uid ty (Just sh) st alts tgt b0
       VRuntime uid ty    => scrutTyAct >>= \st => lowerRuntimeCase cb onLeaf fc leaf lenv (Just idx) uid ty Nothing st alts tgt b0
 
-  public export
   lowerTree : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
               CaseTree' t vars -> LowerTarget -> FnBuilder ->
               LowerM {world} RegionEnd
   lowerTree cb = lowerTreeWith cb (MkLeafLower (lowerTailU cb))
+
+-- Only the producer can connect a checked tree to its actual exit. The
+-- type records the inputs and result without evaluating a lowering action.
+%default total
+
+export
+data LoweredTree : (0 w : CheckedWorld) -> {0 vs : Scope} -> LocalEnv vs ->
+                   LowerTarget -> CaseTree vs -> FnBuilder -> RegionEnd -> Type where
+  RanTree : LoweredTree w env tgt tree b end
+
+export covering
+runTree : {0 w : CheckedWorld} -> {0 vs : Scope} ->
+          LowerCallbacks w -> FC -> (env : LocalEnv vs) -> (tree : CaseTree vs) -> (tgt : LowerTarget) -> (b : FnBuilder) ->
+          LowerM {world = w} (Subset RegionEnd (LoweredTree w env tgt tree b))
+runTree cb fc env tree tgt b =
+  let live : Leaves Term = MkLeaves (\tm => pure (ownScope tm)) (\tm => pure (resultHead tm)) in
+  bindL (lowerTree cb fc live env tree tgt b) $ \end => ok (Element end RanTree)
