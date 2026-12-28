@@ -102,14 +102,14 @@ diffAgree lbl expr ref pts =
 -- 4. Ordinary UOp Lowering, Metal M2 / PTX sm_86 Emission, Evaluator Parity & Certificates
 
 public export
-IncomingIssuer : Type
-IncomingIssuer = (o : KernelOrder) -> (g : FnGraph) ->
-  IO (Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
+IncomingIssuer : (Type -> Type) -> Type
+IncomingIssuer m = (o : KernelOrder) -> (g : FnGraph) ->
+  m (Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
     (\src => ((src.input.mod = kernelModule (sourceGraph (generalKernel g)) [],
                src.intent.artifact = EmitKernel (generalKernel g) o), Permission src))))
 
 export
-lowerForTarget : IncomingIssuer -> (p : GpuProfileId) -> DecideTheorem -> IO (Tested (GpuKernelSpec p))
+lowerForTarget : Monad m => IncomingIssuer m -> (p : GpuProfileId) -> DecideTheorem -> m (Tested (GpuKernelSpec p))
 lowerForTarget issue p th = do
   Right fg <- pure (lowerDecideGraph th) | Left e => pure (Left (Refused (th.name ++ " lowering") e))
   Right (Element src rights) <- issue (Grid p ReqWarpReduce fpContractStrict) fg | Left e => pure (Left (Broken (th.name ++ " origin: " ++ e)))
@@ -118,9 +118,11 @@ lowerForTarget issue p th = do
     (\(Element spec _) => spec) <$> assertOk (th.name ++ " plan") (planGpuKernel p ReqWarpReduce vk fpContractStrict (snd issued))
 
 export
-admitLaunch : {p : GpuProfileId} -> String -> GpuKernelSpec p -> List LaunchArg -> Tested (GpuArtifact p)
-admitLaunch label spec args = do
-  bound <- assertOk (label ++ " bind") (bindLaunch spec args)
+admitDecision : {p : GpuProfileId} -> String -> GpuKernelSpec p -> Tested (GpuArtifact p)
+admitDecision label spec = do
+  let dst = BufferArg 1 ParamReadWrite (TLArray 1 (TInt W32 Unsigned))
+  Left _ <- pure (bindLaunch spec [dst 3]) | _ => Left (Broken (label ++ " admitted a truncated result word"))
+  bound <- assertOk (label ++ " bind") (bindLaunch spec [dst 4])
   Element img _ <- assertOk (label ++ " authorize") (authorizeLaunch bound)
   pure img
 
@@ -135,19 +137,19 @@ checkLoweredEvalParity lbl th = do
       assertEq ("UOp.Eval parity: " ++ lbl) cpuAns evalAns
     _ => Left (Broken ("UOp.Eval parity: " ++ lbl ++ " unexpected outcome"))
 
-sourcesFor : IncomingIssuer -> DecideTheorem -> IO (Tested (String, String))
+sourcesFor : IncomingIssuer IO -> DecideTheorem -> IO (Tested (String, String))
 sourcesFor issue th = do
   metal <- lowerForTarget issue (ProfMetal MetalM2) th
   ptx <- lowerForTarget issue (ProfPtx PtxSm86) th
   pure $ do
-    m <- metal >>= (\s => admitLaunch th.name s [])
-    p <- ptx >>= (\s => admitLaunch th.name s [])
+    m <- metal >>= admitDecision th.name
+    p <- ptx >>= admitDecision th.name
     ms <- assertOk (th.name ++ " Metal M2") (emitMetal [m])
     ps <- assertOk (th.name ++ " PTX sm_86") (emitPTX PtxSm86 [p])
     pure (ms.metalSource, ps.ptxSource)
 
 export
-checkTheoremCodegen : IncomingIssuer -> DecideTheorem -> IO (List (Tested String))
+checkTheoremCodegen : IncomingIssuer IO -> DecideTheorem -> IO (List (Tested String))
 checkTheoremCodegen issue th = do
   let domN = domainSize th.domain
       rawExpect = fromMaybe noFailSentinel th.expectedFail
@@ -173,7 +175,7 @@ checkTheoremCodegen issue th = do
          ]
 
 export
-runCodegenContractSuite : IncomingIssuer -> IO (List (Tested String))
+runCodegenContractSuite : IncomingIssuer IO -> IO (List (Tested String))
 runCodegenContractSuite issue = do
   perTh <- concat <$> traverse (checkTheoremCodegen issue) allDecideTheorems
   division <- sourcesFor issue warrenDiv7Theorem

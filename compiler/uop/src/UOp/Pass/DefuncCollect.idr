@@ -141,7 +141,7 @@ mutual
 partitionDispatches : UIRModule -> List ResolvedFamily -> ST s (UIRModule, List ResolvedFamily)
 partitionDispatches m families = do
   let nClos = length families
-      famArr = slotsOf (map (\f => (f, slotsOf f.sites)) families)
+      famArr = slotsOf (map (\f => (f, slotsOf f.sites, length f.sig.argParams)) families)
   adj <- newSTVec {a = List Nat} 128
   opaque <- newSTBitSet (max 1 nClos)
   sumFields <- newSTRef (the (SM.SortedMap (Nat, Nat, Nat) Nat) SM.empty)
@@ -162,26 +162,29 @@ partitionDispatches m families = do
           modifySTRef sumFields (SM.insert k i)
           pure i
   forEachST m.sums (\(_, cs) => forEachST cs (\fs => forEachST fs markComp))
+  bySource <- newSTTable {a = List LambdaSite} m.nextFn
   forEachST families (\f => do
+    forEachST f.sites (\site => consNatMap bySource site.source site)
     forEachST f.sig.argParams (\(at, _) => do
       markComp at
       whenJustST (trackedClos at) (\ac => setBitST opaque f.closId >> setBitST opaque ac))
     markComp f.sig.resTy
     whenJustST (trackedClos f.sig.resTy) (\rc => setBitST opaque f.closId >> setBitST opaque rc))
-  fnParams <- newSTTable {a = List (Nat, Nat)} m.nextFn
+  -- Keep a hole for every non-closure formal so actuals line up in one pass.
+  fnParams <- newSTTable {a = List (Maybe (UOpId, Nat))} m.nextFn
   fnRet <- newSTTable {a = Nat} m.nextFn
   forEachST m.fns (\fg => do
     markComp fg.retTy
     whenJustST (fastRootRegion fg) (\root => do
-      ps <- mapMaybe id <$> mapListST (\(pos, a) => do
+      ps <- mapListST (\a => do
         markComp a.argTy
         case trackedClos a.argTy of
           Nothing => pure Nothing
           Just pc => do
             whenST (exposedRoot m.roots fg) (setBitST opaque pc)
             fid <- allocF
-            pure (Just (pos, fid))) (indexFrom 0 root.args)
-      insertST fnParams fg.fnId ps)
+            pure (Just (a.argId, fid))) root.args
+      whenST (any isJust ps) (insertST fnParams fg.fnId ps))
     whenJustST (trackedClos fg.retTy) (\_ => allocF >>= insertST fnRet fg.fnId))
   lamStart <- newSTTable {a = Nat} m.nextFn
   apps <- newSTVec {a = (FnId, UOpId, Nat, Nat)} 32
@@ -190,10 +193,7 @@ partitionDispatches m families = do
     closTbl <- newSTTable {a = Nat} cap
     flowTbl <- newSTTable {a = Nat} cap
     rgnTbl <- loadRgnTblST fg.regions
-    whenJustST (fastRootRegion fg) (\root =>
-      whenJustST !(lookupST fnParams fg.fnId) (\ps =>
-        forEachST ps (\(pos, fid) =>
-          whenJustST (listNth pos root.args) (\a => insertST flowTbl a.argId fid))))
+    forEachST !(lookupNatMapOr fnParams fg.fnId []) (\p => whenJustST p (uncurry (insertST flowTbl)))
     let getF : UOpId -> ST s Nat
         getF u = lookupST flowTbl u >>= maybe (do
           i <- allocF
@@ -204,6 +204,13 @@ partitionDispatches m families = do
           gs <- getF s
           gd <- getF d
           edge gs gd
+        transfer : FnId -> List UOpId -> ST s ()
+        transfer fn us = whenJustST !(lookupST fnParams fn) (\ps =>
+          forEachST (zip ps us) (\(p, u) => whenJustST p (\(_, dst) => getF u >>= flip edge dst)))
+        bindArgs : RegionId -> Nat -> List UOpId -> ST s ()
+        bindArgs rid skip us = whenJustST !(lookupST rgnTbl rid) (\br =>
+          forEachST (zip us (drop skip br.args)) (\(su, a) =>
+            whenJustST !(lookupST closTbl a.argId) (\_ => addEdge su a.argId)))
         markOp : UOpId -> ST s ()
         markOp u = whenJustST !(lookupST closTbl u) (setBitST opaque)
     forEachST fg.regions (\r => forEachST r.args (\a =>
@@ -212,46 +219,37 @@ partitionDispatches m families = do
       markComp nd.ty >> whenJustST (trackedClos nd.ty) (insertST closTbl nd.nodeId))
     forEachST fg.nodes (\nd => case nd.instr of
       InstLambda cid lr => do
-        gS <- getF nd.nodeId
-        whenJustST (slotAt cid famArr) (\(fam, _) => do
-          forEachST fam.sites (\site => whenST (site.lamNodeId == nd.nodeId && site.source == fg.fnId) $
-            insertST lamStart site.lifted gS)
-          whenJustST !(lookupST rgnTbl lr) (\br =>
-            forEachST (zip nd.src (drop (length fam.sig.argParams) br.args)) (\(su, ca) =>
-              whenJustST !(lookupST closTbl ca.argId) (\_ => addEdge su ca.argId))))
+        ignore (getF nd.nodeId)
+        whenJustST (slotAt cid famArr) (\(_, _, arity) => bindArgs lr arity nd.src)
       InstApply => do
         whenJustST (trackedClos nd.ty) (setBitST opaque)
         case nd.src of
           fnU :: _ => whenJustST !(lookupST closTbl fnU) (\cid =>
             getF fnU >>= (\fgId => ignore (pushSTVec apps (fg.fnId, nd.nodeId, cid, fgId))))
           [] => pure ()
-      InstMemoDelay _ mr => whenJustST !(lookupST rgnTbl mr) (\br =>
-        forEachST (zip nd.src br.args) (\(su, ca) =>
-          whenJustST !(lookupST closTbl ca.argId) (\_ => addEdge su ca.argId)))
+      InstMemoDelay _ mr => bindArgs mr 0 nd.src
       InstMemoForce _ => whenJustST !(lookupST closTbl nd.nodeId) (setBitST opaque)
       InstWhere => case nd.src of
         [_, t1, t2] => whenJustST !(lookupST closTbl nd.nodeId) (\_ => addEdge t1 nd.nodeId >> addEdge t2 nd.nodeId)
         _ => pure ()
-      InstJump toR => whenJustST !(lookupST rgnTbl toR) (\br =>
-        forEachST (zip nd.src br.args) (\(su, ta) =>
-          whenJustST !(lookupST closTbl ta.argId) (\_ => addEdge su ta.argId)))
+      InstJump toR => bindArgs toR 0 nd.src
       InstCon sid ci _ => forEachST (indexFrom 0 nd.src) (\(fi, su) =>
         whenJustST !(lookupST closTbl su) (\_ => sfId (sid, ci, fi) >>= edge !(getF su)))
       InstField sid ci fi => whenJustST !(lookupST closTbl nd.nodeId) (\_ =>
         sfId (sid, ci, fi) >>= (\sf => getF nd.nodeId >>= edge sf))
       InstCall fn => do
-        whenJustST !(lookupST fnParams fn) (\ps => forEachST ps (\(pos, dst) =>
-          whenJustST (listNth pos nd.src) (\u => getF u >>= flip edge dst)))
+        transfer fn nd.src
         whenJustST !(lookupST fnRet fn) (\r => getF nd.nodeId >>= edge r)
       InstTailCall fn => do
-        whenJustST !(lookupST fnParams fn) (\ps =>
-          forEachST ps (\(pos, dst) => whenJustST (listNth pos nd.src) (\u => getF u >>= flip edge dst)))
+        transfer fn nd.src
         whenJustST !(lookupST fnRet fn) (\rCallee =>
           whenJustST !(lookupST fnRet fg.fnId) (\rCaller => edge rCallee rCaller))
       InstReturn => case nd.src of
         [v] => whenJustST !(lookupST closTbl v) (\_ => whenJustST !(lookupST fnRet fg.fnId) (\r => getF v >>= flip edge r))
         _ => pure ()
-      _ => markOp nd.nodeId >> forEachST nd.src markOp))
+      _ => markOp nd.nodeId >> forEachST nd.src markOp)
+    forEachST !(lookupNatMapOr bySource fg.fnId []) (\site =>
+      whenJustST !(lookupST flowTbl site.lamNodeId) (insertST lamStart site.lifted)))
   nNodes <- lenSTVec adj
   nApps <- lenSTVec apps
   appAt <- newSTIdTable nNodes (the (List Nat) [])
@@ -283,10 +281,10 @@ partitionDispatches m families = do
   narrowedVec <- newSTVec 16
   edits <- newSTIdTable m.nextFn (the (List (UOpId, FnId)) [])
   forRangeST 0 nApps (\ai => whenJustST !(readSTVec apps ai) (\(srcFn, nid, cid, _) =>
-    whenJustST (slotAt cid famArr) (\(fam, byCtor) => do
+    whenJustST (slotAt cid famArr) (\(fam, byCtor, _) => do
       tgt <- ifST !(testBitST opaque cid) (setBitST usedFull cid >> pure fam.dispatcher) $ do
         ctors <- map reverse (readIdTableOr appReach ai [])
-        ifST (length ctors == length fam.sites) (setBitST usedFull cid >> pure fam.dispatcher) $ do
+        ifST (length ctors == slotCount byCtor) (setBitST usedFull cid >> pure fam.dispatcher) $ do
           cache <- readIdTableOr narrowed cid SM.empty
           case SM.lookup ctors cache of
             Just nf => pure nf.dispatcher

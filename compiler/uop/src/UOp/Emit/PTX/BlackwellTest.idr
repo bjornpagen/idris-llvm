@@ -294,14 +294,14 @@ runRouterSimSuite =
        ]
 
 -- Exercise the ordinary checker, planner, and emitter through `IncomingIssuer`.
-checkProfile : IncomingIssuer -> PtxTier -> List LaunchArg -> IO (Tested String)
-checkProfile origins tier args = do
+checkProfile : IncomingIssuer IO -> PtxTier -> IO (Tested String)
+checkProfile origins tier = do
   let p = ProfPtx tier
       tgt = TgtGpu p
       label = targetCpuFlag tgt
   Right spec <- lowerForTarget origins p warrenDiv7Theorem | Left err => pure (Left err)
   pure $ do
-    image <- admitLaunch label spec args
+    image <- admitDecision label spec
     result <- assertOk ("emit " ++ label) (emitPTX tier [image])
     let binding = singleBinding result
         srcText = result.ptxSource
@@ -344,9 +344,9 @@ runPtxContractSuite =
        ]
 
 export
-checkProfiles : IncomingIssuer -> List LaunchArg -> IO (Tested (List String))
-checkProfiles origins args = do
-  results <- traverse (\t => checkProfile origins t args) [PtxSm86, PtxBlackwell Sm100a, PtxBlackwell Sm103a]
+checkProfiles : IncomingIssuer IO -> IO (Tested (List String))
+checkProfiles origins = do
+  results <- traverse (checkProfile origins) [PtxSm86, PtxBlackwell Sm100a, PtxBlackwell Sm103a]
   pure (sequence results)
 
 main : IO ()

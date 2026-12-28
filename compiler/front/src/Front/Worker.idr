@@ -27,6 +27,7 @@ import Decidable.Equality
 import Data.List1
 import Data.Maybe
 import Data.SortedMap
+import Data.SortedSet
 import Data.String
 import Front.Builder
 import Front.Diag
@@ -61,14 +62,17 @@ import UOp.Types
 
 -- The effectful action itself is the index. A returned value cannot be
 -- reused as the answer to a different action, even at the same result type.
-data Received : (0 action : Core (Either FrontErr RegionEnd)) -> RegionEnd -> Type where
-  Returned : Received action end
-
 receive : (action : Core (Either FrontErr RegionEnd)) ->
-          Core (Either FrontErr (Subset RegionEnd (Received action)))
-receive action = do
-  Right end <- action | Left err => failE err
-  ok (Element end Returned)
+          Exists (\r : (RegionEnd -> Type) => Core (Either FrontErr (Subset RegionEnd r)))
+receive action = Evidence (Received action) perform
+  where
+    data Received : (0 producer : Core (Either FrontErr RegionEnd)) -> RegionEnd -> Type where [noHints]
+      Returned : Received producer end
+
+    perform : Core (Either FrontErr (Subset RegionEnd (Received action)))
+    perform = do
+      Right end <- action | Left err => failE err
+      ok (Element end Returned)
 
 liveLeaves : Leaves Term
 liveLeaves = MkLeaves (\tm => pure (ownScope tm)) (\tm => pure (resultHead tm))
@@ -77,22 +81,26 @@ data LoweredTree : (0 w : CheckedWorld) -> {0 vs : Scope} -> LocalEnv vs ->
                    LowerTarget -> CaseTree vs -> FnBuilder -> RegionEnd -> Type where
   RanTree : {0 cb : LowerCallbacks w} -> {0 fc : FC} ->
             {0 c : Ref Ctxt Defs} -> {0 s : Ref Syn SyntaxInfo} -> {0 ls : Ref LSt (LowerState w)} ->
-            (0 done : Received (lowerTree cb fc liveLeaves env tree tgt b {c} {s} {ls}) end) ->
+            (0 done : (Front.Worker.receive (lowerTree cb fc Front.Worker.liveLeaves env tree tgt b {c} {s} {ls})).fst end) ->
             LoweredTree w env tgt tree b end
 
 data LoweredTerm : (0 w : CheckedWorld) -> {0 vs : Scope} -> LocalEnv vs ->
                    LowerTarget -> Term vs -> FnBuilder -> RegionEnd -> Type where
   RanTail : {0 cb : LowerCallbacks w} -> {0 fc : FC} ->
             {0 c : Ref Ctxt Defs} -> {0 s : Ref Syn SyntaxInfo} -> {0 ls : Ref LSt (LowerState w)} ->
-            (0 done : Received (lowerTail cb fc env tm tgt b {c} {s} {ls}) end) ->
+            (0 done : (Front.Worker.receive (lowerTail cb fc env tm tgt b {c} {s} {ls})).fst end) ->
             LoweredTerm w env tgt tm b end
 
 runTail : {0 w : CheckedWorld} -> {0 vs : Scope} ->
           LowerCallbacks w -> FC -> (env : LocalEnv vs) -> (tm : Term vs) -> (tgt : LowerTarget) -> (b : FnBuilder) ->
           LowerM {world = w} (Subset RegionEnd (LoweredTerm w env tgt tm b))
 runTail cb fc env tm tgt b {c} {s} {ls} =
-  bindL (receive (lowerTail cb fc env tm tgt b)) $ \(Element end prf) =>
+  bindL (receive (lowerTail cb fc env tm tgt b)).snd $ \(Element end prf) =>
     ok (Element end (RanTail {cb} {fc} {c} {s} {ls} prf))
+
+workerEnv : (args : Scope) -> List LocalVal -> Maybe (LocalEnv args)
+workerEnv args vals = map (\e => Builtin.replace {p = LocalEnv} (appendNilRightNeutral args) e)
+                          (prependLocalsExact args vals LNil)
 
 -- Single unified worker derivation tying declaration, `SpecializedRef`,
 -- `TreeOf`, `ProjectedTree`, `ActionMode`, `bindFormals`,
@@ -105,7 +113,7 @@ data Specialized : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w g
                       {0 rawTree : CaseTree original} -> {0 projTree : CaseTree pmArgs} ->
                       {0 th : Thin pmArgs original} -> {0 bodyTgt : LowerTarget} ->
                       {0 binds : List ParamClass} -> {0 vals : List LocalVal} ->
-                      {0 rawEnv : LocalEnv (pmArgs ++ Scope.empty)} -> {0 end : RegionEnd} ->
+                      {0 env : LocalEnv pmArgs} -> {0 end : RegionEnd} ->
                       (0 specRef : SpecializedRef w decl execIO binds (bodyInfo b)) ->
                       (0 pm : gd.definition = PMDef meta original source) ->
                       (0 raw : TreeOf source rawTree) ->
@@ -114,9 +122,8 @@ data Specialized : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w g
                       (0 retMatch : targetTy bodyTgt = (bodyInfo b).retTy) ->
                       (0 paramMatch : runtimeParams binds = (bodyInfo b).paramTys) ->
                       (0 boundVals : bindFormals binds (Builtin.fst (initFnBuilder (bodyInfo b))) = Just vals) ->
-                      (0 bound : prependLocalsExact pmArgs vals LNil = Just rawEnv) ->
-                      (0 treeOk : LoweredTree w (replace {p = LocalEnv} (appendNilRightNeutral pmArgs) rawEnv)
-                                               bodyTgt projTree (Builtin.snd (initFnBuilder (bodyInfo b))) end) ->
+                      (0 bound : Front.Worker.workerEnv pmArgs vals = Just env) ->
+                      (0 treeOk : LoweredTree w env bodyTgt projTree (Builtin.snd (initFnBuilder (bodyInfo b))) end) ->
                       (0 sealed : finishRoot end = Right b) ->
                       Specialized decl execIO b
 
@@ -320,6 +327,9 @@ present : (x : Maybe a) -> Maybe (Subset a (\v => x = Just v))
 present Nothing = Nothing
 present (Just v) = Just (Element v Refl)
 
+initial : (info : FnInfo) -> Subset (List UOpId, FnBuilder) (\p => initFnBuilder info = p)
+initial info = Element (initFnBuilder info) Refl
+
 -- The reservation, lexical scope, projected definition and closed body
 -- belong to this one worker. No second pass reconstructs its signature.
 buildWorker : {0 world : CheckedWorld} -> {0 gd : GlobalDef} -> {0 io : Bool} ->
@@ -330,24 +340,24 @@ buildWorker : {0 world : CheckedWorld} -> {0 gd : GlobalDef} -> {0 io : Bool} ->
               (body : ProjectedBody source) -> ReservedWorker owner io body.pClasses (targetTy tgt) ->
               LowerM {world} (Subset BuiltBody (Specialized owner io))
 buildWorker owner exact cb fc tgt mode (MkProjectedBody args th tree proj _ ps rawOk projOk) (Element info reserved) {c} {s} {ls} = do
-  let init = initFnBuilder info
+  let Element init ready = initial info
   Just (Element vals valuesOk) <- pure (present (bindFormals ps (Builtin.fst init)))
     | Nothing => failE (refuse RefType fc "runtime arguments do not match the specialized parameters"
                           "check the number and types of captured arguments")
-  Just (Element rawEnv bound) <- pure (present (prependLocalsExact args vals LNil))
+  Just (Element env bound) <- pure (present (workerEnv args vals))
     | Nothing => failE (refuse RefType fc "pattern arguments do not match the specialized signature"
                           "check the function's declared arity")
-  let env = replace {p = LocalEnv} (appendNilRightNeutral args) rawEnv
-  bindL (receive (lowerTree cb fc liveLeaves env proj tgt (Builtin.snd init))) $ \(Element end treeOk) =>
+  bindL (receive (lowerTree cb fc liveLeaves env proj tgt (Builtin.snd init))).snd $ \(Element end treeOk) =>
     bindL (finishRootProofM end) $ \(Element fg sealed) =>
       case decEqFnInfo (bodyInfo fg) info of
         No _ => failE (ErrInternal info.mangledName Misfit)
         Yes infoEq => ok (Element fg
-          (SpecializedWorker {binds = ps} {rawEnv} {end} {vals} {b = fg} {bodyTgt = tgt}
+          (SpecializedWorker {binds = ps} {env} {end} {vals} {b = fg} {bodyTgt = tgt}
             (rewrite infoEq in Builtin.fst reserved) exact rawOk projOk mode
             (rewrite infoEq in sym (Builtin.fst (Builtin.snd reserved)))
             (rewrite infoEq in sym (Builtin.snd (Builtin.snd reserved)))
-            (rewrite infoEq in valuesOk) bound (rewrite infoEq in RanTree {cb} {fc} {c} {s} {ls} treeOk) sealed))
+            (rewrite infoEq in rewrite ready in valuesOk) bound
+            (rewrite infoEq in rewrite ready in RanTree {env} {b = Builtin.snd init} {cb} {fc} {c} {s} {ls} treeOk) sealed))
 
 record CertifiedBranchEnd (0 world : CheckedWorld) (0 fnInfo : FnInfo) where
   constructor MkBranchEnd

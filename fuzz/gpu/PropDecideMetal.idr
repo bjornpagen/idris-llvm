@@ -5,6 +5,7 @@
 ||| adversarial single-point & multi-point injected faults and `DET=1` checks.
 module PropDecideMetal
 
+import Control.Monad.Identity
 import Data.Bits
 import Data.Fin
 import Data.List
@@ -15,7 +16,9 @@ import Data.String
 import Data.Vect
 import MetalBridge
 import Test.Search
+import UOp.Check
 import UOp.Decide
+import UOp.DecideTest
 import UOp.Arena
 import UOp.Bits
 import UOp.Op
@@ -257,15 +260,6 @@ buildTheorem c =
 -- 4. CPU vs Live Metal Differential Oracle + PTX Structural Verification
 ------------------------------------------------------------------------------
 
-balancedBraces : String -> Bool
-balancedBraces s = go (unpack s) 0
-  where
-    go : List Char -> Integer -> Bool
-    go [] d = d == 0
-    go ('{' :: cs) d = go cs (d + 1)
-    go ('}' :: cs) d = d > 0 && go cs (d - 1)
-    go (_ :: cs) d = go cs d
-
 situationsOf : DecideCase -> Maybe Bits32 -> List (Situation DecideFeat)
 situationsOf c cpuAns =
   let domN : Bits32 = cast (gridTotal c.grid)
@@ -287,43 +281,26 @@ situationsOf c cpuAns =
     pairsOf (a :: b :: rest) = Pair a b :: pairsOf (b :: rest)
     pairsOf _                = []
 
-public export
-IncomingIssuer : Type
-IncomingIssuer = (o : KernelOrder) -> (g : FnGraph) ->
-  Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
-    (\src => ((src.input.mod = kernelModule g [], src.intent.artifact = EmitKernel (generalKernel g) o), Permission src)))
+decision : IncomingIssuer Identity -> (p : GpuProfileId) -> DecideTheorem -> Either String (GpuArtifact p)
+decision issue p th = mapFst show (runIdentity (lowerForTarget issue p th) >>= admitDecision th.name)
 
-lower : IncomingIssuer -> (p : GpuProfileId) -> DecideTheorem -> Either String (GpuKernelSpec p)
-lower issue p th = do
-  fg <- mapFst show (lowerDecideGraph th)
-  let order = Grid p ReqWarpReduce fpContractStrict
-  Element src (bound, permit) <- issue order fg
-  Element vk issued <- mapFst show (verifySource order (generalKernel fg) src bound permit)
-  (\(Element spec _) => spec) <$> mapFst show (planGpuKernel p ReqWarpReduce vk fpContractStrict (snd issued))
-
-audit : IncomingIssuer -> DecideTheorem -> PtxTier -> Either String ()
+audit : IncomingIssuer Identity -> DecideTheorem -> PtxTier -> Either String ()
 audit issue th tier = do
-  sp <- lower issue (ProfPtx tier) th
-  bound <- mapFst show (bindLaunch sp [])
-  Element img _ <- mapFst show (authorizeLaunch bound)
+  img <- decision issue (ProfPtx tier) th
   out <- mapFst show (emitPTX tier [img])
   let text = out.ptxSource
   unless (balancedBraces text && not (isInfixOf ".local" text) && isInfixOf "min.u32" text)
     (Left "invalid PTX first-counterexample reduction")
 
-checkDecideWith : IncomingIssuer -> MetalServer -> (String -> String) -> DecideCase -> Either String (List (Situation DecideFeat))
+checkDecideWith : IncomingIssuer Identity -> MetalServer -> (String -> String) -> DecideCase -> Either String (List (Situation DecideFeat))
 checkDecideWith issue srv mutateMsl c = do
   th <- buildTheorem c
   let dynamic = \op => { pred := CmpU32 CmpEq (BinU32 op (LitU32 1) (Var 0)) (LitU32 0) } th
   Left ErrDynamicDiv <- pure (lowerDecideGraph (dynamic U32Div)) | _ => Left "dynamic div gate"
   Left ErrDynamicRem <- pure (lowerDecideGraph (dynamic U32Rem)) | _ => Left "dynamic rem gate"
   traverse_ (audit issue th) allPtxTiers
-  spec <- lower issue (ProfMetal MetalM2) th
-  let dst = \n => BufferArg 1 ParamReadWrite (TLArray 1 (TInt W32 Unsigned)) n
-  Left _ <- pure (bindLaunch spec [dst 3]) | _ => Left "admitted a truncated result word"
-  bound <- mapFst show (bindLaunch spec [dst 4])
-  let DispatchRun 1 1 1 tg 1 1 = boundGrid bound | _ => Left "unexpected first-failure grid"
-  Element img _ <- mapFst show (authorizeLaunch bound)
+  img <- decision issue (ProfMetal MetalM2) th
+  let DispatchRun 1 1 1 tg 1 1 = boundGrid (artifactLaunch img) | _ => Left "unexpected first-failure grid"
   mslSrc <- mapFst show (emitMetal [img])
   let dom = domainSize th.domain
       msl = mutateMsl mslSrc.metalSource
@@ -437,7 +414,7 @@ allDecideFeats =
   , DfBoundaryCoord, DfSwizzlePred, DfDivMul64Pred, DfLutForAllPred, DfRandomAstPred ]
 
 public export
-metalDecideProperty : IncomingIssuer -> MetalServer -> NamedProperty
+metalDecideProperty : IncomingIssuer Identity -> MetalServer -> NamedProperty
 metalDecideProperty issue srv =
   let kills : List (Kill DecideCase)
       kills =
