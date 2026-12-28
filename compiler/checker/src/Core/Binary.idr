@@ -431,17 +431,6 @@ writeToTTCWithKey extradata ttcFileName bkey depDigs hadWarnings
                | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
          pure (OnDisk ttcFileName)
 
-addGlobalDef : {auto c : Ref Ctxt Defs} ->
-               (modns : ModuleIdent) -> (importAs : Maybe Namespace) ->
-               (Name, ContextEntry) -> Core ()
-addGlobalDef modns asm (n, def)
-    = do defs <- get Ctxt
-         entry <- traverseOpt (decode defs.gamma KeepsCoded . snd) !(lookupContextEntry n defs.gamma)
-         unless (maybe False (isDefined . definition) entry) $
-           ignore $ writeEntry n def
-
-         whenJust asm $ \ as => addContextAlias (asName modns as n) n
-
 ||| The file of a module this snapshot settled, as every module read is.
 export
 settledFile : Ref Files ModuleFiles -> FC -> ModuleIdent -> Core CheckedFile
@@ -552,9 +541,31 @@ updatePrimNames p
 updatePrims : {auto c : Ref Ctxt Defs} -> PrimNames -> Core ()
 updatePrims p = update Ctxt { options->primnames $= updatePrimNames p }
 
-||| A new alias needs the definitions again, but only the first import
-||| installs the module's hints. Every alias also installs the real names.
+||| The first import installs the real names and hints. Each new alias
+||| adds its spellings, respecting declarations completed by other modules.
 data ImportStep = FirstImport | NewAlias | VisibilityOnly
+
+-- The context and the import share one settled image per numbered module.
+-- Only the very same coded row can be retained without asking isDefined:
+-- a definition would stay, and even a hole would be replaced by itself.
+-- The range distinguishes duplicate names within that image.
+sameRow : ImportStep -> ContextEntry -> ContextEntry -> Bool
+sameRow NewAlias (Coded m k n _ b) (Coded m' k' n' _ b') =
+  m.number == m'.number && m.moduleName == m'.moduleName && k == k'
+    && n == n' && b.loc == b'.loc && b.used == b'.used
+sameRow _ _ _ = False
+
+addGlobalDef : {auto c : Ref Ctxt Defs} ->
+               ImportStep -> ModuleIdent -> Maybe Namespace -> (Name, ContextEntry) -> Core ()
+addGlobalDef step modns asm (n, def) = do
+  defs <- get Ctxt
+  keep <- case !(lookupContextEntry n defs.gamma) of
+    Nothing => pure False
+    Just (_, old) => if sameRow step old def
+                       then pure True
+                       else isDefined . definition <$> decode defs.gamma KeepsCoded old
+  unless keep $ ignore (writeEntry n def)
+  whenJust asm $ \as => addContextAlias (asName modns as n) n
 
 importStep : ModuleIdent -> Maybe Namespace -> List Loaded -> ImportStep
 importStep name alias = scan FirstImport
@@ -596,7 +607,7 @@ readTTCAs nestedns loc modNS reexp importAs checked
          case importStep modNS as (allImported defs) of
             VisibilityOnly => pure (loading, ex, [])
             step => do
-               traverse_ (addGlobalDef modNS as) file.definitions
+               traverse_ (addGlobalDef step modNS as) file.definitions
                resetFirstEntry
                setNS file.inside
                when nestedns $ setNestedNS file.nested
