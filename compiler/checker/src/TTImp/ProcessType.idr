@@ -143,26 +143,19 @@ declareType locals eopts fc tfc rig vis opts n idx env ty
 
          let name = Resolved idx
          traverse_ (processFnOpt fc (isNothing (outerOf n)) name) opts
-         -- A function the evaluator computes on the counts of closed
-         -- naturals is one by its full name, flagged once, where its type
-         -- is declared, with the constructors its value is built of, named
-         -- as the context names them there, where the Prelude defines them.
-         -- Require the declaring module to be loaded with Prelude enabled
-         -- and every constructor name to resolve to a real definition.
-         whenJust (naturalOperationNamed n) $ \op =>
+         -- The Prelude defines its own operations with implicit imports off.
+         -- Only its checked source or base's may license counted evaluation.
+         whenJust (providedOperation (naturalSource !(get ROpts)) n) $ \op =>
            do defs <- get Ctxt
-              when (not defs.options.session.noprelude) $
-                do built <- traverseConstructors Core.pure Core.(<*>) (resolved (gamma defs)) (writtenConstructors (operationValued op))
-                   let isResolved : Name -> Bool
-                       isResolved (Resolved _) = True
-                       isResolved _ = False
-                       allResolved : {v : _} -> ValueConstructors v -> Bool
-                       allResolved (NaturalOf z s) = isResolved z && isResolved s
-                       allResolved (TruthOf f t) = isResolved f && isResolved t
-                       allResolved (OrderingOf lt eq gt) = isResolved lt && isResolved eq && isResolved gt
-                       allResolved IntegerOf = True
-                   when (allResolved built) $
-                     setFlag fc name (NaturalPrimitive (op ** built))
+              built <- traverseConstructors Core.pure Core.(<*>) (resolved (gamma defs)) (writtenConstructors (operationValued op))
+              let allResolved : {v : _} -> ValueConstructors v -> Bool
+                  allResolved (NaturalOf (Resolved _) (Resolved _)) = True
+                  allResolved (TruthOf (Resolved _) (Resolved _)) = True
+                  allResolved (OrderingOf (Resolved _) (Resolved _) (Resolved _)) = True
+                  allResolved IntegerOf = True
+                  allResolved _ = False
+              when (allResolved built) $
+                setFlag fc name (NaturalPrimitive (op ** built))
 
          traverse_ addToSave (keys (getMetas ty))
          addToSave n

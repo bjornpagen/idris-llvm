@@ -3,6 +3,7 @@
 module Idris.REPL.Opts
 
 import Idris.Syntax
+import Core.Name.Naturals
 
 import Typecomb.Core.Cursor
 
@@ -24,6 +25,7 @@ record REPLOpts where
   constructor MkREPLOpts
   verbosity : VerbosityLvl
   currentElabSource : Maybe SourceBuf
+  naturalSource : Maybe NaturalProvider
 
 export
 defaultOpts : VerbosityLvl -> REPLOpts
@@ -31,6 +33,7 @@ defaultOpts verbosity
     = MkREPLOpts
         { verbosity = verbosity
         , currentElabSource = Nothing
+        , naturalSource = Nothing
         }
 
 export
@@ -39,7 +42,7 @@ data ROpts : Type where
 export
 setCurrentElabSource : {auto o : Ref ROpts REPLOpts} ->
                        SourceBuf -> Core ()
-setCurrentElabSource src = update ROpts { currentElabSource := Just src }
+setCurrentElabSource src = update ROpts { currentElabSource := Just src, naturalSource := Nothing }
 
 export
 getCurrentElabSource : {auto o : Ref ROpts REPLOpts} ->

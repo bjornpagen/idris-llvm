@@ -275,13 +275,13 @@ data RuntimeFn : (0 mod : ModCtx s) -> Type where
 
 -- Emit a call using ONLY required ABI extensions (`zeroext`/`signext`),
 -- never declaration-only attributes (`allocptr`, `readonly`, `captures(none)`, etc.).
-invoke : EmitCtx s -> Transfer -> CallConv -> RetAbi -> String -> List String -> ST s LlvmVal
-invoke ctx transfer cc ret ref args =
+invoke : EmitCtx s -> Transfer -> CallConv -> RetAbi -> String -> List String -> String -> ST s LlvmVal
+invoke ctx transfer cc ret ref args site =
   let verb = case transfer of
                ReplaceFrame => "musttail call "
                RetainFrame  => "call "
       rhs  = verb ++ showCC ctx.mod.opts.target.hw cc ++ formatCallRet ret ++ " " ++ ref
-             ++ "(" ++ fastJoinBy ", " args ++ ")"
+             ++ "(" ++ fastJoinBy ", " args ++ ")" ++ site
   in case ret.ty of
     LVoid => do emitLine ctx rhs; pure unitVal
     _     => do r <- freshReg ctx "c"; emitLine ctx (r ++ " = " ++ rhs); pure (mkReg ret.ty r)
@@ -293,18 +293,21 @@ checkCallArgs (p :: ps) (v :: vs) = case formatCallArg p v of
   Right arg => (arg ::) <$> checkCallArgs ps vs
 checkCallArgs _ _ = Nothing
 
-export
-emitRuntime : (ctx : EmitCtx s) -> RuntimeFn ctx.mod -> List LlvmVal -> ST s LlvmVal
-emitRuntime ctx (Registered d) values = do
+runtimeCall : (ctx : EmitCtx s) -> RuntimeFn ctx.mod -> List LlvmVal -> String -> ST s LlvmVal
+runtimeCall ctx (Registered d) values site = do
   Just args <- pure (checkCallArgs d.params values)
     | Nothing => do recordHelperError ctx.mod d.name; pure unitVal
-  invoke ctx RetainFrame d.cc d.ret (llvmGlobalRef d.name) args
+  invoke ctx RetainFrame d.cc d.ret (llvmGlobalRef d.name) args site
+
+export
+emitRuntime : (ctx : EmitCtx s) -> RuntimeFn ctx.mod -> List LlvmVal -> ST s LlvmVal
+emitRuntime ctx fn values = runtimeCall ctx fn values ""
 
 callWorker : EmitCtx s -> Transfer -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
 callWorker ctx transfer fn values = do
   Just args <- pure (checkCallArgs (map (.abi) fn.params) values)
     | Nothing => do recordHelperError ctx.mod fn.graph.fnName; pure unitVal
-  invoke ctx transfer fn.cc fn.ret fn.globalRef args
+  invoke ctx transfer fn.cc fn.ret fn.globalRef args ""
 
 export
 emitWorker : EmitCtx s -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
@@ -342,7 +345,7 @@ emitReleaseCall ctx target val = case target of
     release : String -> CallConv -> List ParamAbi -> List LlvmVal -> ST s ()
     release ref cc params values = case checkCallArgs params values of
       Nothing   => recordHelperError ctx.mod ref
-      Just args => ignore (invoke ctx RetainFrame cc (plainAbi lVoid) (llvmGlobalRef ref) args)
+      Just args => ignore (invoke ctx RetainFrame cc (plainAbi lVoid) (llvmGlobalRef ref) args "")
 
 public export
 data ResumeTarget = ResumeRelease Nat | ResumePop
@@ -353,7 +356,7 @@ resumeVoid ctx ref values = do
   case checkCallArgs steppedParams values of
     Nothing   => recordHelperError ctx.mod ref
     Just args => do
-      _ <- invoke ctx ReplaceFrame CCTail (plainAbi lVoid) ref args
+      _ <- invoke ctx ReplaceFrame CCTail (plainAbi lVoid) ref args ""
       emitRetVoid ctx
 
 export
@@ -526,7 +529,6 @@ declRt mod nm rt ats me nr c fa =
 public export
 data RtSym
   = RtStart Bool           -- True = checked
-  | RtCell Bool            -- True = fixed-size cell (safe for allockind)
   | RtFreeToken | RtFreeMaybeToken | RtFreeStr | RtFreeSized
   | RtFramePush | RtFrameTop | RtFramePop | RtFreeSpine
   | RtIncCell | RtUnshare | RtIsUnique | RtLastCell | RtLastMaybeCell | RtCafEnter
@@ -556,8 +558,6 @@ declRtSym mod sym =
       crash  = \nm, ps => declRt mod nm lVoid ps MemWrite True True False
   in case sym of
     RtStart isChk      => declRt mod (if isChk then "idris_rt_start_checked" else "idris_rt_start") lVoid [lPtr, lI32, lPtr] MemWrite True False False
-    RtCell fixedSmall  => declRtFull mod "idris_rt_cell" lPtr "noalias nonnull align 8" [(lI64, "")] MemWrite False False
-                            (if chk || not fixedSmall then "" else "allocsize(0) allockind(\"alloc,uninitialized\") \"alloc-family\"=\"idris_rt_cell\"")
     RtFreeToken        => freeFn "idris_rt_free_token" True []; RtFreeMaybeToken => freeFn "idris_rt_free_maybe_token" False []
     RtFreeStr          => freeFn "idris_rt_free_str" True []; RtFreeSized => freeFn "idris_rt_free_sized" True [(lI64, "")]
     RtFramePush        => rt "idris_rt_frame_push" lPtr [lI64]; RtFrameTop => rt "idris_rt_frame_top" lPtr []
@@ -585,6 +585,21 @@ declRtSym mod sym =
     RtWasmReadVariant  => rt "idris_wasm_read_variant" lI64 [lPtr]; RtWasmWriteVariant => rt "idris_wasm_write_variant" lI32 [lPtr, lI64]
     RtWasmReady        => rt "idris_wasm_ready" lI32 []; RtWasmReply => rt "idris_wasm_reply" lI32 [lI64, lI32]
     RtWasmReplyText    => rt "idris_wasm_reply_text" lI32 [lPtr]; RtWasmReplyBuffer => rt "idris_wasm_reply_buffer" lI32 [lPtr]
+
+-- A dynamic size can fail at runtime. Only a fixed allocation in release
+-- mode licenses LLVM to eliminate the call together with its matching free.
+public export
+data CellBytes = FixedBytes Nat | RuntimeBytes LlvmVal
+
+export
+emitAllocCell : EmitCtx s -> CellBytes -> ST s LlvmVal
+emitAllocCell ctx size = do
+  fn <- declRt ctx.mod "idris_rt_cell" lPtr [lI64] MemWrite False False True
+  let (bytes, site) = case size of
+        RuntimeBytes v => (v, "")
+        FixedBytes n => (ci64 n, if ctx.mod.opts.checkedRuntime then "" else
+          " allocsize(0) allockind(\"alloc,uninitialized\") \"alloc-family\"=\"idris_rt_cell\"")
+  runtimeCall ctx fn [bytes] site >>= emitLaunderInvGroup ctx
 
 -- 5. Static Constant Pools (Strings, Texts, BigInts, Atoms, Static Cells)
 

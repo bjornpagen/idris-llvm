@@ -47,18 +47,6 @@ forEachManagedField ctx cell cl onF =
       fv <- loadDecorated ctx s.ty cell s.byteOffset (max (alignBytes s.align) 1) False True
       onF s fv)
 
--- Dynamic allocations omit `allockind("alloc,uninitialized")` so release `-O3`
--- cannot elide an OOM-aborting allocation+free pair and break strict failure.
-emitAllocCellFlag : EmitCtx s -> Bool -> LlvmVal -> ST s LlvmVal
-emitAllocCellFlag ctx fixedSmall bs =
-  declRtSym ctx.mod (RtCell fixedSmall) >>= \fn => emitRuntime ctx fn [bs] >>= emitLaunderInvGroup ctx
-
-public export emitAllocCellDyn : EmitCtx s -> LlvmVal -> ST s LlvmVal
-emitAllocCellDyn ctx = emitAllocCellFlag ctx False
-
-public export emitAllocCell : EmitCtx s -> LlvmVal -> ST s LlvmVal
-emitAllocCell ctx = emitAllocCellFlag ctx True
-
 public export data Deallocation = FreeToken | FreeMaybeToken | FreeStr | FreeBytes Nat
 
 export freeCell : EmitCtx s -> LlvmVal -> Deallocation -> ST s ()

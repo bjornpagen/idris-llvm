@@ -10,6 +10,9 @@ module Core.Name.Naturals
 
 import Core.Name
 import Core.Name.Namespace
+import Hash.KT128
+import Hash.KT128.Raw
+import Typecomb.Core.Cursor
 
 %default total
 
@@ -217,9 +220,25 @@ dataNatNS = nsOf [known KData, known KNat]
 eqOrdNS : Namespace
 eqOrdNS = nsOf [known KPrelude, known KEqOrd]
 
-||| The operation a definition's full name names, if it is one of the
-||| functions the evaluator computes on counts: each by the identifier and
-||| the namespace the Prelude and base define it under.
+-- Only the staged library sources implement these operations. A change to
+-- either source requires reviewing the equations before renewing its pin.
+export
+data NaturalProvider = Pinned Namespace
+
+export
+naturalProvider : Namespace -> SourceBuf -> IO (Maybe NaturalProvider)
+naturalProvider ns src =
+  if ns == typesNS then check "7470f5b6b911b6a2572af3851dc4c6d2f0d90346c367fe73e182f8fd486607b7"
+  else if ns == dataNatNS then check "86ab1ef37afb30fdb71090ef88d10aac88d6d94ff3b9627602f1024de4c7f475"
+  else pure Nothing
+  where
+    check : String -> IO (Maybe NaturalProvider)
+    check expected = do
+      Just bytes <- slice (sourceBuffer src) 0 (sourceLen src)
+        | Nothing => pure Nothing
+      actual <- toHex <$> hashRawSlices [bytes]
+      pure (if actual == expected then Just (Pinned ns) else Nothing)
+
 export
 naturalOperationNamed : Name -> Maybe NaturalOperation
 naturalOperationNamed (NS ns n) = case knownRoot n of
@@ -243,6 +262,12 @@ naturalOperationNamed (NS ns n) = case knownRoot n of
     under : Namespace -> NaturalOperation -> Maybe NaturalOperation
     under home op = if ns == home then Just op else Nothing
 naturalOperationNamed _ = Nothing
+
+export
+providedOperation : Maybe NaturalProvider -> Name -> Maybe NaturalOperation
+providedOperation (Just (Pinned owner)) n@(NS ns _) =
+  if ns == owner then naturalOperationNamed n else Nothing
+providedOperation _ _ = Nothing
 
 ||| The constructors of each kind of value by their full names, as the
 ||| Prelude defines them, each tagged in the order written: what the

@@ -731,8 +731,14 @@ mutual
     let allPairs = barePairs ++ concatMap (\(i, _, bs, _) => map (i,) (filter (not . flip elem bound) bs)) retArgs
     let fieldMode = \p => if exact && (elem p barePairs || not (elem p recursive)) then FinField else FinNever
     acc' <- walkCtorBinders barePairs (map (\p => (p, fieldMode p)) allPairs) 0 cTy acc
-    let written = mapMaybe (\(i, b, _, dc) => toMaybe (case policy of
-          Left _ => isNothing b && not dc
+    -- An index computed from the same slot of recursive children only
+    -- forwards their obligations. Seeding that cycle makes it its own
+    -- observer. Independent uses still propagate through allPairs.
+    let forwarded = \i, bs => case filter (not . flip elem bound) bs of
+          [] => False
+          ps => all (\p => elem (i, p) recursive) ps
+    let written = mapMaybe (\(i, b, bs, dc) => toMaybe (case policy of
+          Left _ => isNothing b && not dc && not (forwarded i bs)
           Right _ => dc || declared && isNothing b) i) retArgs
     let withWritten = foldl (flip NatSet.insert) acc' written
     acc'' <- if declared || NatSet.size withWritten == NatSet.size acc' then pure withWritten

@@ -116,7 +116,7 @@ emitCon ctx nd sid cid formation srcs = do
         (atomConstant ctx nd.nodeId si cl)
         (ifST static
            (emitStaticCellConstant ctx.mod cl srcs)
-           (do cell <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+           (do cell <- emitAllocCell ctx (FixedBytes (ctorTotalBytes cl))
                initCtorHeader ctx cell cl
                storeCtorFieldsWithHoles ctx nd cell cl srcs 0 (holeMask formation)
                pure cell))
@@ -160,7 +160,7 @@ emitReuse ctx nd sid cid plan srcs = do
        emitIfElseValue ctx hasTok "reuse" recycle $ do
          -- A missing token preserves no fields. Reuse operands include
          -- every logical field, even those unchanged on the hot path.
-         fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+         fresh <- emitAllocCell ctx (FixedBytes (ctorTotalBytes cl))
          initCtorHeader ctx fresh cl
          storeCtorFieldsWithHoles ctx nd fresh cl fieldVals 0 (reuseHoleMask plan)
          pure fresh)
@@ -245,9 +245,7 @@ emitSequence ctx nd slot countVal require = do
   -- not change their counted representation on the host.
   payload <- emitBinOp ctx "mul" safeCount (ci64 eb)
   totBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
-  -- Dynamic sequence allocations omit `allockind("alloc,uninitialized")` so
-  -- release `-O3` cannot elide OOM-inducing allocations.
-  cell <- emitAllocCellDyn ctx totBytes
+  cell <- emitAllocCell ctx (RuntimeBytes totBytes)
   storeBufferHeader ctx cell
   whenST storesLen (storeInv ctx safeCount cell cellHeaderBytes wordBytes)
   -- A build publishes only after its latch has written every ordinal.
@@ -303,7 +301,7 @@ emitAlloc fc nd input require =
     (InstAlloc AllocCaf, _) => emitCaf fc nd input
     (_, TIORef el) => do
       let slot = slotLayout lays el
-      cell <- emitAllocCell ctx (ci64 (refBytes slot))
+      cell <- emitAllocCell ctx (FixedBytes (refBytes slot))
       storeBufferHeader ctx cell
       emitDup ctx input el
       storeAt ctx input cell cellHeaderBytes (slotAlign slot)

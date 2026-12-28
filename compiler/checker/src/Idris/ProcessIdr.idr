@@ -8,8 +8,8 @@ import Core.AutoSearch
 import Core.BuildKey
 import Core.Directory
 import Core.Env
+import Core.Name.Naturals
 import Core.Unify
-
 
 import TTImp.Elab.Check
 import TTImp.ProcessDecls
@@ -334,7 +334,10 @@ processMod sourceFileName msg sourcebytes origin
            traverse_ (readImport False) allImports
            holdProgram mod.headerLoc (map path allImports)
 
-        update Ctxt { currentNS := miAsNamespace ns, ownNS := miAsNamespace origin }
+        let owner = miAsNamespace origin
+        update Ctxt { currentNS := miAsNamespace ns, ownNS := owner }
+        provider <- coreLift (naturalProvider owner sourcebytes)
+        update ROpts { naturalSource := provider }
         errs <- logTime 2 "Processing decls" $
                     processDecls (decls mod)
         when (null errs) finishHoles
