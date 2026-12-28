@@ -109,36 +109,6 @@ auditAfterLower mainMod mainDef = do
   defs <- get Ctxt
   pure (auditLoadedWith (\fc, _, sp => checkEscapes fc sp) (mainFcOf mainMod mainDef) defs)
 
--- The runtime call graph omits defaults, as-patterns and parts of types.
--- Both admission and locality need the full set. A placeholder in the
--- supplied proof is different from an omitted annotation in a signature.
-data Source = ProofArgument | Signature
-
-mentions : Source -> Term vs -> Maybe (NameMap ())
-mentions src tm = visit tm (Just empty)
-  where
-    visit : Term xs -> Maybe (NameMap ()) -> Maybe (NameMap ())
-    visit (Ref _ _ n) acc = map (insert n ()) acc
-    visit (Bind _ _ b sc) acc = foldr visit (visit sc acc) b
-    visit (App _ f a) acc = visit f (visit a acc)
-    visit (As _ _ a t) acc = visit a (visit t acc)
-    visit (TDelayed _ _ t) acc = visit t acc
-    visit (TDelay _ _ ty t) acc = visit ty (visit t acc)
-    visit (TForce _ _ t) acc = visit t acc
-    visit (Meta _ n _ ts) acc = case src of
-      ProofArgument => Nothing
-      Signature => foldr visit (map (insert n ()) acc) ts
-    visit (Erased _ what) acc = case src of
-      ProofArgument => Nothing
-      Signature => foldr visit acc what
-    visit (Local {}) acc = acc
-    visit (PrimVal {}) acc = acc
-    visit (TType {}) acc = acc
-
-export
-signatureRefs : GlobalDef -> Maybe (List Name)
-signatureRefs gd = keys <$> mentions Signature gd.type
-
 -- The checked tree keeps calls in erased arguments. Audit its references
 -- and the signature of every local declaration, including private imports.
 export

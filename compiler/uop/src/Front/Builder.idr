@@ -1058,9 +1058,15 @@ resolveDepsInWorld w = go []
           Right (_ ** decl) =>
             go (declarationHandle decl :: acc) ns
 
+-- Local admission and proof closure both visit every signature reference,
+-- including defaults and dotted terms absent from the runtime call graph.
+export
+signatureRefs : GlobalDef -> Maybe (List Name)
+signatureRefs gd = keys <$> seqMentions GradeSig gd.type
+
 closureDeps : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> Name -> GlobalDef ->
               Core (Either Name (List (DeclHandle w)))
-closureDeps w name gd = case keys <$> seqMentions GradeSig gd.type of
+closureDeps w name gd = case signatureRefs gd of
   Nothing => pure (Left name)
   Just types => resolveDepsInWorld w (map fst (refersTo gd) ++ types)
 
