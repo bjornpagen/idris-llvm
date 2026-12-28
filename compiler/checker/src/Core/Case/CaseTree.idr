@@ -256,29 +256,29 @@ Weaken CaseTree where
   weakenNs ns t = insertCaseNames zero ns t
 
 mutual
-  addTreeRefs : (aTotal : Name) -> NameMap Bool -> CaseTree vars -> NameMap Bool
-  addTreeRefs at ns (Case _ _ scTy alts) = addAltsRefs at (addRefs False at ns scTy) alts
-  addTreeRefs at ns (STerm _ tm) = addRefs False at ns tm
+  addTreeRefs : (aTotal : Name) -> NameMap RefUse -> CaseTree vars -> NameMap RefUse
+  addTreeRefs at ns (Case _ _ scTy alts) = addAltsRefs at (addRefs PatternOnly at ns scTy) alts
+  addTreeRefs at ns (STerm _ tm) = addRefs LeafUse at ns tm
   addTreeRefs _ ns Unmatched = ns
   addTreeRefs _ ns Impossible = ns
 
-  addAltsRefs : (aTotal : Name) -> NameMap Bool -> List (CaseAlt vars) -> NameMap Bool
+  addAltsRefs : (aTotal : Name) -> NameMap RefUse -> List (CaseAlt vars) -> NameMap RefUse
   addAltsRefs _ ns [] = ns
   addAltsRefs at ns (alt :: alts) = addAltsRefs at (addAltRefs at ns alt) alts
 
-  addAltRefs : (aTotal : Name) -> NameMap Bool -> CaseAlt vars -> NameMap Bool
-  addAltRefs at ns (ConCase cn _ _ sc) = addTreeRefs at (insertWith (\new, old => new && old) cn False ns) sc
+  addAltRefs : (aTotal : Name) -> NameMap RefUse -> CaseAlt vars -> NameMap RefUse
+  addAltRefs at ns (ConCase cn _ _ sc) = addTreeRefs at (insertWith mergeUse cn PatternOnly ns) sc
   addAltRefs at ns (DelayCase _ _ sc) = addTreeRefs at ns sc
   addAltRefs at ns (ConstCase _ sc) = addTreeRefs at ns sc
   addAltRefs at ns (DefaultCase sc) = addTreeRefs at ns sc
 
 export
-addRefs : (aTotal : Name) -> NameMap Bool -> CaseTree vars -> NameMap Bool
+addRefs : (aTotal : Name) -> NameMap RefUse -> CaseTree vars -> NameMap RefUse
 addRefs = addTreeRefs
 
 export
-getMetas : CaseTree vars -> NameMap Bool
-getMetas = foldLeaves (\ns, _, tm => addMetas ns tm) empty
+getMetas : CaseTree vars -> NameMap RefUse
+getMetas = foldLeaves (\ns, _, tm => foldMetas (\n, _, acc => insert n LeafUse acc) ns tm) empty
 
 -- The patterns a pattern holds are walked by a function of their own, so
 -- that every recursive call is on a part of its argument. An arrow's codomain

@@ -1599,7 +1599,7 @@ isTrustedTotal : GlobalDef -> Bool
 isTrustedTotal gd = case (gd.totality.isTerminating, gd.totality.isCovering) of
   (IsTerminating, IsCovering) =>
     not gd.isEscapeHatch &&
-    not (any snd (refersTo gd)) &&
+    not (any (usesAssertion . snd) (refersTo gd)) &&
     case gd.definition of
       PMDef {} => True
       DCon {} => True

@@ -796,7 +796,7 @@ exactNameListEq [] [] = True
 exactNameListEq (x :: xs) (y :: ys) = exactNameEq x y && exactNameListEq xs ys
 exactNameListEq _ _ = False
 
-exactRefListEq : List (Name, Bool) -> List (Name, Bool) -> Bool
+exactRefListEq : List (Name, RefUse) -> List (Name, RefUse) -> Bool
 exactRefListEq [] [] = True
 exactRefListEq ((n1, b1) :: xs) ((n2, b2) :: ys) = b1 == b2 && exactNameEq n1 n2 && exactRefListEq xs ys
 exactRefListEq _ _ = False
@@ -846,14 +846,14 @@ mutual
   exactTreeEq _ _ Impossible Impossible = pure True
   exactTreeEq _ _ _ _ = pure False
 
-exactRefersToEq : {auto c : Ref Ctxt Defs} -> Maybe (List (Name, Bool)) -> Maybe (List (Name, Bool)) -> Core Bool
+exactRefersToEq : {auto c : Ref Ctxt Defs} -> Maybe (List (Name, RefUse)) -> Maybe (List (Name, RefUse)) -> Core Bool
 exactRefersToEq Nothing Nothing = pure True
 exactRefersToEq (Just xs) (Just ys) = do
   fx <- normRefs xs
   fy <- normRefs ys
   pure (exactRefListEq fx fy)
   where
-    normRefs : List (Name, Bool) -> Core (List (Name, Bool))
+    normRefs : List (Name, RefUse) -> Core (List (Name, RefUse))
     normRefs [] = pure []
     normRefs ((n, b) :: rest) = do
       fn <- toFullNames n
@@ -1089,7 +1089,7 @@ walkClosure w ledger rem visits (h :: hs) trial = case SortedMap.lookup h trial 
       Z => pure (ClosureRejected (MkClosureLedger settled visits) fullN)
       S r => do
         let visits' = S visits
-        False <- pure (gd.isEscapeHatch || any snd (refersTo gd) || isForbiddenHatchName fullN)
+        False <- pure (gd.isEscapeHatch || any (usesAssertion . snd) (refersTo gd) || isForbiddenHatchName fullN)
           | True => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
         case seqCheckDefStatus gd of
           Left False => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
@@ -1134,7 +1134,7 @@ resumeProofClosure w (MkPendingClosure ledger targetHandle work trial rem visits
   Just liveGd <- lookupCtxtExact targetName defs.gamma
     | Nothing => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
   False <- pure (liveGd.isEscapeHatch || snapGd.isEscapeHatch ||
-                 any snd (refersTo liveGd) || any snd (refersTo snapGd) ||
+                 any (usesAssertion . snd) (refersTo liveGd) || any (usesAssertion . snd) (refersTo snapGd) ||
                  isForbiddenHatchName targetName)
     | True => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
   True <- sameCheckedDeclForTotality snapDecl snapGd liveGd

@@ -362,9 +362,8 @@ record GlobalDef where
   totality : Totality
   isEscapeHatch : Bool
   flags : List DefFlag
-  ||| The names it refers to, each with whether it is under an
-  ||| `assert_total`: every reader lists them, none looks one up.
-  refersToM : Maybe (List (Name, Bool))
+  ||| One entry per dependency, including names used only by patterns.
+  refersToM : Maybe (List (Name, RefUse))
   invertible : Bool -- for an ordinary definition, is it invertible in unification
   noCycles : Bool -- for metavariables, whether they can be cyclic (this
                   -- would only be allowed when using a metavariable as a
@@ -381,13 +380,13 @@ getDefNameType : GlobalDef -> NameType
 getDefNameType = fromMaybe Func . defNameType . definition
 
 export
-refersTo : GlobalDef -> List (Name, Bool)
+refersTo : GlobalDef -> List (Name, RefUse)
 refersTo def = fromMaybe [] (refersToM def)
 
-||| The names a definition refers to outside `assert_total`.
+||| Only right-hand sides outside `assert_total` create call obligations.
 export
 unasserted : GlobalDef -> List Name
-unasserted def = mapMaybe (\(n, asserted) => if asserted then Nothing else Just n) (refersTo def)
+unasserted def = mapMaybe (\(n, use) => if use == LeafUse || use == BothUses then Just n else Nothing) (refersTo def)
 
 export
 findSetTotal : List DefFlag -> Maybe TotalReq

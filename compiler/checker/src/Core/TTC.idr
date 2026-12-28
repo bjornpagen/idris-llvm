@@ -488,6 +488,13 @@ TTC UseSide where
   toBuf UseRight = tag 1
   fromBuf = getEnum "UseSide" [UseLeft, UseRight]
 
+TTC RefUse where
+  toBuf LeafUse = tag 0
+  toBuf AssertedUse = tag 1
+  toBuf PatternOnly = tag 2
+  toBuf BothUses = tag 3
+  fromBuf = getEnum "RefUse" [LeafUse, AssertedUse, PatternOnly, BothUses]
+
 export
 TTC Visibility where
   toBuf Private = tag 0
@@ -1252,7 +1259,7 @@ readGlobal r
          update Tally @{r.inContext.workDone} { typeDecodes $= S }
          refs <- case !getTag of
                       0 => pure Nothing
-                      1 => Just <$> readCounted [| MkPair (refName r) (fromBuf {a = Bool}) |]
+                      1 => Just <$> readCounted [| MkPair (refName r) (fromBuf {a = RefUse}) |]
                       _ => corrupt "refersTo"
          def <- readDefinition r a
          eargs <- fromBuf

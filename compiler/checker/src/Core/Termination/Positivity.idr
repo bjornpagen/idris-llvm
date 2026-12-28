@@ -95,7 +95,7 @@ mayName a (MkMarkedClosure _ val) = mayName a val
 mayName a (MkSharedClosure _ val) = mayName a val
 mayName a (MkNFClosure _ _ _) = pure True
 mayName a (MkClosure _ _ locs _ tm) =
-  if !(a.reaches (keys (TT.addRefs False (UN Underscore) (TT.getMetas tm) tm)))
+  if !(a.reaches (keys (getRefs (UN Underscore) tm)))
      then pure True
      else locals locs
   where

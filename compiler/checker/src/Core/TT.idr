@@ -535,19 +535,45 @@ export
 getMetas : Term vars -> NameMap Bool
 getMetas tm = addMetas empty tm
 
+||| Case metadata participates in admission and proof closure, but matching
+||| a constructor does not call it. A leaf can name the same definition both
+||| inside and outside assert_total. Neither occurrence cancels the other.
+public export
+data RefUse = PatternOnly | LeafUse | AssertedUse | BothUses
+
+export
+Eq RefUse where
+  PatternOnly == PatternOnly = True
+  LeafUse == LeafUse = True
+  AssertedUse == AssertedUse = True
+  BothUses == BothUses = True
+  _ == _ = False
+
+export
+mergeUse : RefUse -> RefUse -> RefUse
+mergeUse PatternOnly x = x
+mergeUse x PatternOnly = x
+mergeUse x y = if x == y then x else BothUses
+
+export
+usesAssertion : RefUse -> Bool
+usesAssertion AssertedUse = True
+usesAssertion BothUses = True
+usesAssertion _ = False
+
 mutual
-  addRefsArgs : (underAssert : Bool) -> (aTotal : Name) ->
-                NameMap Bool -> List (Term vars) -> NameMap Bool
+  addRefsArgs : RefUse -> (aTotal : Name) ->
+                NameMap RefUse -> List (Term vars) -> NameMap RefUse
   addRefsArgs ua at ns [] = ns
   addRefsArgs ua at ns (t :: ts) = addRefsArgs ua at (addRefs ua at ns t) ts
 
-  addRefsPi : (underAssert : Bool) -> (aTotal : Name) ->
-              NameMap Bool -> PiInfo (Term vars) -> NameMap Bool
+  addRefsPi : RefUse -> (aTotal : Name) ->
+              NameMap RefUse -> PiInfo (Term vars) -> NameMap RefUse
   addRefsPi ua at ns (DefImplicit d) = addRefs ua at ns d
   addRefsPi _ _ ns _ = ns
 
-  addRefsBinder : (underAssert : Bool) -> (aTotal : Name) ->
-                  NameMap Bool -> Binder (Term vars) -> NameMap Bool
+  addRefsBinder : RefUse -> (aTotal : Name) ->
+                  NameMap RefUse -> Binder (Term vars) -> NameMap RefUse
   addRefsBinder ua at ns (Let _ _ val ty) = addRefs ua at (addRefs ua at ns val) ty
   addRefsBinder ua at ns (Lam _ _ p ty) = addRefs ua at (addRefsPi ua at ns p) ty
   addRefsBinder ua at ns (Pi _ _ p ty) = addRefs ua at (addRefsPi ua at ns p) ty
@@ -556,15 +582,15 @@ mutual
   addRefsBinder ua at ns (PVTy _ _ ty) = addRefs ua at ns ty
 
   export
-  addRefs : (underAssert : Bool) -> (aTotal : Name) ->
-            NameMap Bool -> Term vars -> NameMap Bool
+  addRefs : RefUse -> (aTotal : Name) ->
+            NameMap RefUse -> Term vars -> NameMap RefUse
   addRefs ua at ns (Local fc x idx y) = ns
-  addRefs ua at ns (Ref fc x name) = insertWith (\new, old => new && old) name ua ns
-  addRefs ua at ns (Meta fc n i xs) = addRefsArgs ua at (insertWith (\new, old => new && old) n ua ns) xs
+  addRefs ua at ns (Ref fc x name) = insertWith mergeUse name ua ns
+  addRefs ua at ns (Meta fc n i xs) = addRefsArgs ua at (insertWith mergeUse n ua ns) xs
   addRefs ua at ns (Bind fc x b scope) = addRefs ua at (addRefsBinder ua at ns b) scope
   addRefs ua at ns (App _ (App _ fn@(Ref _ _ name) x) y)
       = if name == at
-           then addRefs True at (addRefs ua at (insert name True ns) x) y
+           then addRefs AssertedUse at (addRefs ua at (insertWith mergeUse name AssertedUse ns) x) y
            else addRefs ua at (addRefs ua at (addRefs ua at ns fn) x) y
   addRefs ua at ns (App fc fn arg)
       = addRefs ua at (addRefs ua at ns fn) arg
@@ -578,8 +604,6 @@ mutual
   addRefs ua at ns (Erased fc _) = ns
   addRefs ua at ns (TType fc u) = ns
 
--- As above, but for references, each with whether every use of the name is
--- under an 'assert_total': coverage and totality checking skip only those.
 export
-getRefs : (aTotal : Name) -> Term vars -> NameMap Bool
-getRefs at tm = addRefs False at empty tm
+getRefs : (aTotal : Name) -> Term vars -> NameMap RefUse
+getRefs at tm = addRefs LeafUse at empty tm
