@@ -19,10 +19,10 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Pass
+import UOp.Pass.Body
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
-import UOp.Pass.Demand
+import UOp.Pass.Carrier
 import UOp.Pass.ExpandReuse
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
@@ -358,6 +358,20 @@ record BoolArm where
   peer   : UOpId
 
 -- A discardable query of the world can still change across a call.
+immutableValuesST : UIRModule -> ST s (Ty -> Bool)
+immutableValuesST m = do
+  let reuseDeps = \sm => inspectSum (FirstOrder SharedCall) (\sid, ids => Just (sid :: ids)) sm []
+  good <- filterListST !(closedSumsST reuseDeps (moduleTypeEnvOf m) []) (map fst m.sums)
+  let keys = ranks id good
+  pure (\t => isJust (inspectTy (FirstOrder SharedCall) (\sid, _ => () <$ lookupKey sid keys) t ()))
+
+safeBuiltin : BuiltinSym -> Bool
+safeBuiltin b = canEliminate (builtinExtSym b).effects && elem b
+  [ SymBigAdd, SymBigSub, SymBigMul, SymBigNeg, SymBigAnd, SymBigOr, SymBigXor, SymBigCmp
+  , SymBigPred, SymNatFromBig, SymBigFromIntS, SymBigFromIntU, SymBigToInt, SymBigToDouble
+  , SymBigFromStr, SymSmallWord, SymStrLength, SymStrBytesLength, SymStrScalarBytes, SymStrCmp
+  , SymStrConcat, SymStrReverse, SymStrToInt, SymStrToDouble ]
+
 data Mobility = StableRead | ReadsState | LocalCredits
 
 combineReads : Mobility -> Mobility -> Mobility
@@ -772,11 +786,14 @@ lowerSelfST f _ = do
   forEachST edges (\n => putNodeST arena (mkTermNode n.nodeId n.home n.src (InstJump body.rgnId)).node)
   Just <$> freezeFnArenaST arena
 
+public export
+loopGraph : UIRModule -> Bound Functions -> List FnGraph -> UIRModule
+loopGraph m end fs = MkUIRModule m.roots end m.sums m.closures fs
+
 export
-runTailPassWithNotes : (0 src : SourceGraph hw imports) -> (cfg : OptNotesConfig) -> (layouts : LayoutTable) ->
-  {0 program : VerifiedModule PhPostMemory imports} -> (1 job : Pipeline.Start src TailAt (cfg, layouts) program program.mod) ->
-  Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) (Just layouts) PhPostMemory PhPostTRMC program.mod Builtin.fst
-runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifiedModule mod1 linked)) => runST (\s => do
+runTailPassWithNotes : OptNotesConfig -> LayoutTable -> (mod1 : UIRModule) ->
+                       Either VerifyError (List FnGraph, Bound Functions, TailStats, List OptNote)
+runTailPassWithNotes cfg layouts mod1 = runST (\s => do
     cg <- computeCallGraphST {s} mod1
     multi <- newSTBitSet mod1.nextFn
     forSuspendingST cg (\scc => case scc of
@@ -789,11 +806,10 @@ runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifi
     workers <- newSTRef (the (List (FnId, List FnGraph)) [])
     stats <- newSTRef (MkTailStats cg.tailTransfers 0 0 0)
     noteLog <- newOptNoteLog cfg
-    let 0 row = Edit (Just layouts) PhPostMemory (plainAt (Just layouts) hw mod1)
-    let lower : (f : FnGraph) -> Recurrent f -> ST s (row f)
+    let lower : (f : FnGraph) -> Recurrent f -> ST s (Maybe FnGraph)
         lower f edge = do
-          let emit : (TailStats -> TailStats) -> FnGraph -> ST s (row f)
-              emit bump g = modifySTRef stats bump >> pure (offer g)
+          let emit : (TailStats -> TailStats) -> FnGraph -> ST s (Maybe FnGraph)
+              emit bump g = modifySTRef stats bump >> pure (Just g)
           inMulti <- testBitST multi f.fnId
           plan <- ifST inMulti (pure Nothing) (planTrmcST noteLog layouts f)
           case plan of
@@ -811,17 +827,16 @@ runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifi
               emit ({ trmcLoopsLowered $= S }) g
             Nothing => do
               Nothing <- lowerAccumInFnST CountedResult f | Just (_, g) => emit ({ accumLoopsLowered $= S }) g
-              False <- pure inMulti | True => pure keep
+              False <- pure inMulti | True => pure Nothing
               Nothing <- lowerBoolAccumInFnST layouts plain totalFns f | Just g => emit ({ accumLoopsLowered $= S }) g
-              maybe (pure keep) (emit ({ selfLoopsLowered $= S })) !(lowerSelfST f edge)
-    done <- sweep {stable = \f => recurs f = False} {task = \f => Recurrent f}
-                  src (Just layouts) PhPostMemory mod1 linked tailGate lower (\_ => pure ())
+              maybe (pure Nothing) (emit ({ selfLoopsLowered $= S })) !(lowerSelfST f edge)
+    Right done <- selectBodies {stable = \f => recurs f = False} {task = \f => Recurrent f} mod1 tailGate lower
+      | Left err => pure (Left err)
     -- New workers follow their entries and never enter this input sweep.
     extra <- readSTRef workers
     end <- readSTRef next
     let out = case extra of
-          [] => output done
+          [] => done.bodies
           _ => let ws = factsFrom [] mod1.nextFn extra in
-               { fns $= concatMap (\f => f :: factAt ws f.fnId), nextFn := end } (output done)
-    -- @A5 Sweep boundary: needs PhPostMemory -> PhPostTRMC Revision covering `extra` workers.
-    pure (Revised (out, !(readSTRef stats), !(readOptNotesST noteLog)) (evidence done))))
+               concatMap (\f => f :: factAt ws f.fnId) done.bodies
+    pure (Right (out, end, !(readSTRef stats), !(readOptNotesST noteLog))))

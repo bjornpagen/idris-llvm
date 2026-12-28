@@ -238,13 +238,17 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
         totals = stats cells.promotedCount ms
         log = notes ++ layoutNotes ++ borrowNotes
     Right $ \() => do
-      let tails@(Revised (tailed, _, _) _) = runTailPassWithNotes src cfg layouts
-            (enterStage (AtTail cfg layouts plan planExact) program preTail verified)
+      Element (entries, end, ts, tNotes) lowered <- takeInput
+        (enterStage (AtTail cfg layouts plan planExact) program preTail verified)
+        (\(Given unit) => recorded (ErrVerifyStage "tail workers") (runTailPassWithNotes cfg layouts unit.mod))
+      let tailed = loopGraph program.mod end entries
       tailLinked <- mapFst (ErrVerifyStage "tail(PostTRMC)") (checkLinked PhPostTRMC imports tailed)
-      let Revised (counted, ts, tNotes) loops = lowerCountedLoops src layouts tails tailLinked
+      Element rows folded <- recorded (ErrVerifyStage "counted loops") (lowerCountedLoops layouts tailed)
+      let counted = loopGraph program.mod end rows
       valid <- mapFst (ErrVerifyStage "tail+counted(PostTRMC)") (checkLinked PhPostTRMC imports counted)
       Element credits countedExactly <- recorded (uncurry ErrSpecialized) (verifySpecializations layouts counted valid)
-      let 0 memory : MemoryPath src layouts (linkedSignatures valid) ready counted credits =
+      let 0 loops = loopRevision verified lowered tailLinked folded valid
+          0 memory : MemoryPath src layouts (linkedSignatures valid) ready counted credits =
             Accounted (MkVerifiedModule owned checked) mem unique charged edited reuse verified balanced loops valid countedExactly
       (frames ** (fs, loans)) <- mapFst ErrFrames (runFrameCyclePlanningWithStats counted layouts credits)
       final <- mapFst (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)

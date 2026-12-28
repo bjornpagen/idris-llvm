@@ -22,6 +22,32 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
+-- Propagate rejected fields back to their containers once, including
+-- across cycles. Only promotion also seeds the Unique ABI boundaries.
+export closedSumsST : (SumMeta -> Maybe (List Nat)) -> TypeEnv -> List FnGraph -> ST s (Nat -> ST s Bool)
+closedSumsST dependencies env fns = do
+  let cap = length env.sums
+      keys = ranks (.sumId) env.sums
+  outer <- newSTNatMap cap
+  blockedSeeds <- newSTVec 16
+  let forbid : Nat -> ST s ()
+      forbid i = ignore (pushSTVec blockedSeeds i)
+      register : Nat -> SumMeta -> ST s Nat
+      register i sm = do
+        case dependencies sm of
+          Nothing => forbid i
+          Just deps => forEachST deps $ \sid => case lookupKey sid keys of
+            Nothing => forbid i
+            Just j => consNatMap outer j i
+        pure (S i)
+  _ <- foldListST register 0 env.sums
+  forEachST fns $ \f => forPromisedSumsST f (\sid => whenJustST (lookupKey sid keys) forbid)
+  seeds <- toListSTVec blockedSeeds
+  res <- visitOnceCheckedST cap seeds (\i => lookupNatMapOr outer i [])
+  pure $ case res of
+    Left _ => \_ => pure False
+    Right denied => \sid => maybe (pure False) (\i => map not (memberVisited denied i)) (lookupKey sid keys)
+
 record Uses where
   constructor Seen
   outside : Nat

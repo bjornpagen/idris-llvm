@@ -23,6 +23,8 @@ import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.Body
 import UOp.Pass.Carrier
+import UOp.Pass.Tail
+import UOp.Pass.Counted
 import UOp.Pass.ExpandReuse
 import UOp.Pass.FrameCycles
 import UOp.Pass.FrameCredits
@@ -46,16 +48,6 @@ import UOp.Types
 %hide Data.List1.length
 %hide Data.Vect.length
 %default total
-
-public export
-data Verdict : (0 stable, task : Type) -> Type where
-  Reuse : (0 why : stable) -> Verdict stable task
-  Run : task -> Verdict stable task
-
-export
-planned : (job : Maybe a) -> Verdict (job = Nothing) a
-planned Nothing = Reuse Refl
-planned (Just work) = Run work
 
 -- ---------------------------------------------------------------------------
 -- 1. Non-lossy formal-aware occurrence & introduction algebra (HQ 07:02 UTC)
@@ -2772,6 +2764,15 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
+  LoopWorkers : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
+    {0 cfg : OptNotesConfig} -> {0 entries, result : List FnGraph} -> {0 end : Bound Functions} ->
+    {0 stats : TailStats} -> {0 notes : List OptNote} ->
+    (0 input : LinkedProof PhPostMemory imports m) ->
+    (0 exact : runTailPassWithNotes cfg table m = Right (entries, end, stats, notes)) ->
+    (0 checked : LinkedProof PhPostTRMC imports (loopGraph m end entries)) ->
+    (0 lowered : lowerCountedLoops table (loopGraph m end entries) = Right result) ->
+    (0 valid : LinkedProof PhPostTRMC imports (loopGraph m end result)) ->
+    Revision src (Just table) (Just table) PhPostMemory PhPostTRMC m (loopGraph m end result)
   Framed : {0 src : SourceGraph hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
     (0 prior : LinkedProof PhPostTRMC imports m) ->
     (0 credits : Counted table (linkedSignatures prior) m) ->
@@ -2840,6 +2841,7 @@ export
 revisionRoots (Still _) = Refl
 revisionRoots (Pruned {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
 revisionRoots (SplitColumns {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
+revisionRoots (LoopWorkers _ _ _ _ _) = Refl
 revisionRoots (Framed _ _ loans _ _) = frameRoots loans
 revisionRoots (ReusedCells {m=MkUIRModule _ _ _ _ _} _ _ _ _ _) = Refl
 revisionRoots (CarrierImage _ _ step) = carrierRoots step
@@ -2869,6 +2871,18 @@ export
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
 columnRevision = SplitColumns
+
+export
+0 loopRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
+    {0 cfg : OptNotesConfig} -> {0 entries, result : List FnGraph} -> {0 end : Bound Functions} ->
+    {0 stats : TailStats} -> {0 notes : List OptNote} ->
+    (0 input : LinkedProof PhPostMemory imports m) ->
+    (0 exact : runTailPassWithNotes cfg table m = Right (entries, end, stats, notes)) ->
+    (0 checked : LinkedProof PhPostTRMC imports (loopGraph m end entries)) ->
+    (0 lowered : lowerCountedLoops table (loopGraph m end entries) = Right result) ->
+    (0 valid : LinkedProof PhPostTRMC imports (loopGraph m end result)) ->
+    Revision src (Just table) (Just table) PhPostMemory PhPostTRMC m (loopGraph m end result)
+loopRevision = LoopWorkers
 
 export
 0 frameRevision : {0 src : SourceGraph hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->

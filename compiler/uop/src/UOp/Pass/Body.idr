@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Pass.Body
 
+import Data.DPair
 import Decidable.Equality
 import UOp.ExtSym
 import UOp.Types
@@ -11,6 +12,16 @@ import UOp.Module
 
 %hide Prelude.(>>)
 %default total
+
+public export
+data Verdict : (0 stable, task : Type) -> Type where
+  Reuse : (0 why : stable) -> Verdict stable task
+  Run : task -> Verdict stable task
+
+export
+planned : (job : Maybe a) -> Verdict (job = Nothing) a
+planned Nothing = Reuse Refl
+planned (Just work) = Run work
 
 -- A retained row proves why it can skip the residual check. A changed
 -- row must include its exact output in that check, in source order.
@@ -65,3 +76,19 @@ sameSignatureDec a b =
   where
     0 mkEq : {0 s1, s2 : FnSig} -> s1.fnId = s2.fnId -> s1.params = s2.params -> s1.retTy = s2.retTy -> s1 = s2
     mkEq {s1 = MkFnSig _ _ _} {s2 = MkFnSig _ _ _} Refl Refl Refl = Refl
+
+-- Decide once per original function. A selected worker may inspect a
+-- site and decline, but cannot install a change under a different ABI.
+export
+selectBodies : {0 stable, task : FnGraph -> Type} -> (m : UIRModule) ->
+               ((f : FnGraph) -> ST s (Verdict (stable f) (task f))) ->
+               ((f : FnGraph) -> task f -> ST s (Maybe FnGraph)) ->
+               ST s (Either VerifyError (BodyRevision (\f => Verdict (stable f) (task f)) m.fns))
+selectBodies m decide worker = editBodies m.fns $ \f => do
+  case !(decide f) of
+    Reuse why => pure (Right (Preserve (Reuse why)))
+    Run job => do
+      Just g <- worker f job | Nothing => pure (Right (Preserve (Run job)))
+      pure $ case sameSignatureDec g f of
+        Yes ok => Right (Recheck g ok)
+        No _ => Left (ErrInFunction f.fnName (ErrBadRootRegion g.root))

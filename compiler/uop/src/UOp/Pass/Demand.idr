@@ -92,20 +92,6 @@ export
 0 promotedCallsOk : (c : PromotedCalls imports) -> LinkedProof PhPostArrays imports (demandProgram (originalCalls c))
 promotedCallsOk (FromPromotion _ ok) = ok
 
-export immutableValuesST : UIRModule -> ST s (Ty -> Bool)
-immutableValuesST m = do
-  let reuseDeps = \sm => inspectSum (FirstOrder SharedCall) (\sid, ids => Just (sid :: ids)) sm []
-  good <- filterListST !(closedSumsST reuseDeps (moduleTypeEnvOf m) []) (map fst m.sums)
-  let keys = ranks id good
-  pure (\t => isJust (inspectTy (FirstOrder SharedCall) (\sid, _ => () <$ lookupKey sid keys) t ()))
-
-export safeBuiltin : BuiltinSym -> Bool
-safeBuiltin b = canEliminate (builtinExtSym b).effects && elem b
-  [ SymBigAdd, SymBigSub, SymBigMul, SymBigNeg, SymBigAnd, SymBigOr, SymBigXor, SymBigCmp
-  , SymBigPred, SymNatFromBig, SymBigFromIntS, SymBigFromIntU, SymBigToInt, SymBigToDouble
-  , SymBigFromStr, SymSmallWord, SymStrLength, SymStrBytesLength, SymStrScalarBytes, SymStrCmp
-  , SymStrConcat, SymStrReverse, SymStrToInt, SymStrToDouble ]
-
 export
 discoverDemands : (0 src : SourceGraph hw registry) -> (imports : RustRegistry) ->
                   {auto 0 same : registry = imports} -> (FnId -> String) -> (p : Program PhPostDefunc imports) ->

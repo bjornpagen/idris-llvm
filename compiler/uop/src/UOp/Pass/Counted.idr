@@ -10,7 +10,7 @@ import Data.So
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
-import UOp.Pass
+import UOp.Pass.Body
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
@@ -135,7 +135,7 @@ difference lane = do
 progression : SM.SortedMap UOpId Definition -> Lane -> Maybe (Direction, UOpId)
 progression ns lane = do
   TInt w _ <- pure lane.binder.argTy | _ => Nothing
-  By sign u <- difference lane | Nothing => Nothing
+  By sign u <- difference lane
   Result unit <- SM.lookup u ns | _ => Nothing
   InstConst (CBits _ _ bits) <- pure unit.instr | _ => Nothing
   let delta = case sign of
@@ -591,31 +591,21 @@ ranges m folds = scan (SM.fromList (mapMaybe store folds)) m.fns
     scan acc [] = acc
     scan acc (g :: gs) = if null acc then acc else scan (foldl (recordStart g) acc g.nodes) gs
 
-realizeFold : Origins -> (f : FnGraph) -> OrderedFold -> ST s (Edit (Just layouts) PhPostTRMC plain f)
-realizeFold starts f plan =
-  let range = case SM.lookup f.fnId starts of
-                Just (_, True) => storeRange plan
-                _ => Nothing
-      g = case range of
-            Just r => r
-            Nothing => case closed plan of
-              Just c => c
-              Nothing => serial plan
-  -- @A5 Sweep boundary: needs Rule constructor for counted-loop lowering output `g`.
-  in pure (offer g)
+realizeFold : Origins -> OrderedFold -> FnGraph
+realizeFold starts plan =
+  case SM.lookup plan.source.fnId starts >>= (\(_, enabled) => if enabled then storeRange plan else Nothing) of
+    Just r => r
+    Nothing => fromMaybe (serial plan) (closed plan)
 
 export
-lowerCountedLoops : (0 src : SourceGraph hw imports) -> (layouts : LayoutTable) ->
-  {0 before : UIRModule} ->
-  (tails : Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst) ->
-  (0 linked : LinkedProof PhPostTRMC imports (case tails of Revised (m, _, _) _ => m)) ->
-  Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst
-lowerCountedLoops src layouts tails@(Revised (m, stats, notes) prior) linked = case mapMaybe (orderedFold layouts) m.fns of
-  [] => tails
+lowerCountedLoops : (layouts : LayoutTable) -> (m : UIRModule) -> Either VerifyError (List FnGraph)
+lowerCountedLoops layouts m = case mapMaybe (orderedFold layouts) m.fns of
+  [] => Right m.fns
   folds => runST (\s => do
     let b = hwBackend layouts.target
         starts = if b == BackendCpu || b == BackendWasm64 then ranges m folds else SM.empty
         jobs = SM.fromList (map (\f => (f.source.fnId, f)) folds)
-    done <- sweep {s} {stable = \f => SM.lookup f.fnId jobs = Nothing} {task = \_ => OrderedFold}
-                  src (Just layouts) PhPostTRMC m linked (\f => pure (planned (SM.lookup f.fnId jobs))) (realizeFold starts) (\_ => pure ())
-    pure (Revised (output done, stats, notes) (compose prior (evidence done))))
+    Right done <- selectBodies {s} {stable = \f => SM.lookup f.fnId jobs = Nothing} {task = \_ => OrderedFold}
+                  m (\f => pure (planned (SM.lookup f.fnId jobs))) (\_, plan => pure (Just (realizeFold starts plan)))
+      | Left err => pure (Left err)
+    pure (Right done.bodies))
