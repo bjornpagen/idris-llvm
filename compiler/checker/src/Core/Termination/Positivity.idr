@@ -14,6 +14,7 @@ import Core.Termination.SizeChange
 import Data.List.Quantifiers
 import Data.String
 
+import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 
@@ -52,6 +53,28 @@ referred def = case (definition def, refersToM def) of
     named : Name -> Core (List Name)
     named con = maybe [] (\d => keys (getRefs (UN Underscore) d.type)) <$> lookupReached con
 
+-- A function's published edges are fixed, but their destinations may have
+-- acquired bodies. Share only the edges of an entirely read file row. Each
+-- walk resolves the targets afresh, including any constructor telescopes.
+immediate : {auto c : Ref Ctxt Defs} -> Name -> Core (Maybe (List Name))
+immediate n = do
+  Just (origin, start) <- codedRow n (gamma !(get Ctxt))
+    | Nothing => maybe (pure (Just [])) referred !(lookupReached n)
+  Nothing <- IntMap.lookup start <$> coreLift (readIORef origin.codedRefs)
+    | Just edges => pure (Just edges)
+  Just def <- lookupReached n | Nothing => pure (Just [])
+  case (def.definition, def.refersToM) of
+    (PMDef {}, Just refs) => do
+      edges <- traverse (getFullName . fst) refs
+      unless (any unresolved edges) $
+        coreLift (modifyIORef origin.codedRefs (IntMap.insert start edges))
+      pure (Just edges)
+    _ => referred def
+  where
+    unresolved : Name -> Bool
+    unresolved (Resolved _) = True
+    unresolved _ = False
+
 -- Whether the checked module, and no file it reads, was first to name `n`.
 ownName : Context -> Name -> Bool
 ownName gam n = maybe False (>= gam.firstEntry) (getNameID n gam)
@@ -79,7 +102,7 @@ reachesAny checked reachingNone start = go empty start
       if n `elem` checked then pure True else do
         none <- coreLift (readIORef reachingNone)
         if isJust (lookup n met) || isJust (lookup n none) then go met ns else do
-          Just refs <- maybe (pure (Just [])) referred !(lookupReached n)
+          Just refs <- immediate n
             | Nothing => pure True
           go (insert n () met) (refs ++ ns)
 

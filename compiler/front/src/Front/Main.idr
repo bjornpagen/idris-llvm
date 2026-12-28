@@ -109,8 +109,7 @@ prepare cfg inputPath = do
 freshChecker : TimeTracer -> VerbosityLvl ->
                ({auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} -> Core a) -> Core a
 freshChecker tracer level run = do
-  c <- newRef Ctxt !initDefs
-  updateSession { sessionTracer := tracer }
+  c <- newRef Ctxt !(initDefs {tracer})
   s <- newRef Syn initSyntax
   o <- newRef ROpts (defaultOpts level)
   run
@@ -139,8 +138,8 @@ rustBindings inputs = whenJust inputs.bindings $ \native => do
     buildBinding pkg = do
       dirs <- getDirs
       let dir = rustBuildDir dirs.build_dir pkg.digest
-      session <- getSession
-      compileBinding session.sessionTracer inputs.options dir pkg
+      defs <- get Ctxt
+      compileBinding defs.gamma.sessionTrace inputs.options dir pkg
       addPackageDir (MkPackageDir pkg.rootModule Nothing (dir </> "ttc"))
 
 readSource : List String -> IO (Either FileError SourceBuf)
@@ -310,7 +309,7 @@ completeTrace cli prepare = do
     | Left err => do
         case tracer of
           TracerOff => pure ()
-          TracerOn _ started ref => do
+          TracerOn (Recording _ started ref _) => do
             finished <- nowMicros
             spans <- readIORef ref
             writeIORef ref []

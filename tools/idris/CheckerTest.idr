@@ -134,6 +134,30 @@ testOptionSensitivity budget cli tmp = inDir tmp "opts" $ \dir => do
   True <- expectReq budget cli "opts" dir ["--total"] (\rc, m => rc /= 0 && isInfixOf "loop" m) "--total reused covering TTC" | False => pure False
   expectReq budget cli "opts" dir ["--no-prelude"] (\rc, _ => rc /= 0) "--no-prelude reused prelude TTC"
 
+-- The outer arrow keeps newtype discovery from forcing choose before positivity.
+-- Prime reaches slot as a declaration. Main must see its completed body.
+testReopenedPositivity : Budget -> List String -> String -> IO Bool
+testReopenedPositivity budget cli tmp = do
+  results <- for [("cold", []), ("primed", ["import Prime"])] $ \(label, imports) => do
+    good <- check (label ++ "-result") imports "Nat -> Main.Probe" (\rc, _ => rc == 0)
+    bad <- check (label ++ "-argument") imports "Main.Probe -> Nat"
+             (\rc, msg => rc == 3 && isInfixOf "Probe" msg && isInfixOf "not strictly positive" msg)
+    pure (good && bad)
+  pure (all id results)
+  where
+    check : String -> List String -> String -> (Int -> String -> Bool) -> IO Bool
+    check label imports body verdict = inDir tmp label $ \dir => do
+      writeStr (dir ++ "/Decl.idr") $ unlines
+        ["module Decl", "public export total", "slot : Type",
+         "public export", "choose : Bool -> Type", "choose False = Nat", "choose True = Decl.slot",
+         "public export", "field : Bool -> Type", "field b = choose b"]
+      writeStr (dir ++ "/Prime.idr") $ unlines
+        ["module Prime", "import Decl", "data Warm : Type where", "  MkWarm : (Nat -> Decl.field False) -> Warm"]
+      writeStr (dir ++ "/Main.idr") $ unlines $
+        ["module Main"] ++ imports ++ ["import Decl", "public export", "data Probe : Type where",
+         "  MkProbe : (Nat -> Decl.field True) -> Probe", "Decl.slot = " ++ body, "main : IO ()", "main = pure ()"]
+      expectReq budget cli label dir ["--total"] verdict body
+
 -- 5. Draft --check and --interface isolation (zero disk writes) + parity with --emit=request
 testDraftIsolationAndParity : Budget -> List String -> String -> IO Bool
 testDraftIsolationAndParity budget cli tmp = inDir tmp "draft" $ \dir => do
@@ -235,7 +259,8 @@ run compiler packages = do
   rc <- scratch $ \tmp => do
     oks <- traverse (\t => t budget cli tmp)
              [ testT02FixedAndSkewedTimestamps, testCorruptAndTruncatedTtc
-             , testOptionSensitivity, testDraftIsolationAndParity, testDeletedImport, testIdentity, testTimeTrace ]
+             , testOptionSensitivity, testReopenedPositivity, testDraftIsolationAndParity
+             , testDeletedImport, testIdentity, testTimeTrace ]
     when (all id oks) $ putStrLn (show (length oks) ++ " checks hold")
     pure (if all id oks then 0 else 1)
   pure (rc == 0)

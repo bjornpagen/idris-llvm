@@ -11,6 +11,7 @@ import public Core.Name
 import public Core.Name.Naturals
 import public Core.Options.Log
 import public Core.TT
+import public Core.Trace
 import public Core.WithData
 
 import public Algebra.SizeChange
@@ -410,37 +411,25 @@ public export
 LoadedDef : Type
 LoadedDef = ((ModuleIdent, Digest), GlobalDef)
 
+||| One origin per checked file body, shared by all its imports. Only the
+||| immediate full names read from a function may outlive the reading
+||| context. Within this image each length-prefixed row has its own start.
 public export
-data ContextEntry = Coded ModuleNumber Digest Name FileTables Binary
+record FileOrigin where
+  constructor MkFileOrigin
+  codedModule : ModuleNumber
+  codedDigest : Digest
+  codedTables : FileTables
+  codedRefs : IORef (IntMap (List Name))
+
+public export
+data ContextEntry = Coded FileOrigin Name Binary
                   | Decoded (Either GlobalDef LoadedDef)
 
 ||| What a context holds at a position it made: the name the position was
 ||| claimed for, while nothing is defined there (a declaration whose type is
 ||| being checked, which the blocks in that type are named by), or its
 ||| entry.
-||| Label for the session's tally of the work elaboration does.
-export
-data Tally : Type where
-
-||| The work elaboration has done in a session, each count kept where the
-||| work is done (`Context.countWork`), which the frontend's timing reports
-||| for the scaling fixtures to hold to a law: the searches the solver ran
-||| (each a goal tried against its hints, Core.Unify's search), the case
-||| trees built to find a definition's missing cases, the types decoded
-||| from TTCs (each where its definition is, `TTC.readGlobal`), the walks
-||| of a definition's case tree the evaluator began (`Eval.defRun`,
-||| `Eval.entryRun`), and the work of joining sets of postponed constraints,
-||| the constraints a join compares or copies (`Unify.union`: one per join,
-||| since two sets never share a constraint).
-public export
-record WorkDone where
-  constructor MkWorkDone
-  searches : Nat
-  coverageTrees : Nat
-  typeDecodes : Nat
-  definitionRuns : Nat
-  constraintJoinWork : Nat
-
 public export
 data ContextSlot : Type where
      ClaimedFor : Name -> ContextSlot
@@ -629,7 +618,7 @@ record Context where
     -- The work the session's elaboration has done, shared by every context
     -- the session makes, as `idents` is: work done stays done, so no
     -- restore of a saved context rolls it back.
-    workDone : Ref Tally WorkDone
+    sessionTrace : TimeTracer
     -- The names of each module's file as this context resolves them, by the
     -- module's dense sequential number: at a name's number in the file's
     -- table, its entry here once the context holds the name. A context made

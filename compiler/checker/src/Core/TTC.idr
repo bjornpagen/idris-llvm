@@ -1253,7 +1253,7 @@ readGlobal r
          name <- fromBuf
          a <- readArena r
          ty <- Stored.decode zero <$> readRoot a zero
-         update Tally @{r.inContext.workDone} { typeDecodes $= S }
+         chargeWork r.inContext.sessionTrace { typeDecodes $= S }
          refs <- case !getTag of
                       0 => pure Nothing
                       1 => Just <$> readCounted [| MkPair (refName r) (fromBuf {a = RefUse}) |]
@@ -1279,7 +1279,7 @@ readGlobal r
 -- no definition, so nothing else is decoded, or written into the table,
 -- meanwhile. Never overwrite the shared content array with a staged entry
 -- while inside a speculative branch.
-Core.Context.readBinding gam kept (Coded m key name tables bin)
+Core.Context.readBinding gam kept (Coded (MkFileOrigin m key tables _) name bin)
     = do names <- namesOfFile gam m tables
          def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (MkReadIn gam names))
          unless (name == def.fullname) (corrupt "TTC definition identity")

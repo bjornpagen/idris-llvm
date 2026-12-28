@@ -115,8 +115,7 @@ record Session where
                     -- any logging is enabled.
   logLevel : LogLevels
   logTimings : Maybe Nat -- log level, higher means more details
-  sessionTracer : TimeTracer
-  traceDetails : Maybe TraceDetails
+  traceDetails : Maybe (ActiveTrace, TraceDetails)
 
   -- Warnings
   warningsAsErrors : Bool
@@ -158,7 +157,7 @@ defaultPPrint = MkPPOpts
 
 defaultSession : Session
 defaultSession = MkSessionOpts False CoveringOnly False False
-                               defaultLogLevel Nothing TracerOff Nothing False True Nothing
+                               defaultLogLevel Nothing Nothing False True Nothing
 
 defaultElab : ElabDirectives
 defaultElab = MkElabDirectives True True CoveringOnly 25 True

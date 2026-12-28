@@ -373,7 +373,7 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
              pure "Cannot reduce under-applied \{show n}"
            pure (stuckValue s (UnderApplied more) start)
       AllGiven locs rest =>
-        do countWork { definitionRuns $= S }
+        do chargeWork defs.gamma.sessionTrace { definitionRuns $= S }
            walkTree body (\leaf, tree =>
              do AtLeaf locs' leafAt <- evalTree locs tree
                   | StuckWith b locs' =>

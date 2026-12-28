@@ -771,7 +771,7 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
       closure = map (\(m, k, cf, _) => (m, k, cf.foundIn)) rawClosure
   -- Collect immutable slots and local sources (InBuild only) in one pass per producer.
   let label : ModuleIdent -> List (String, String)
-      label = case defs.options.session.sessionTracer of
+      label = case defs.gamma.sessionTrace of
         TracerOff => const []
         _ => \m => [("module", show m)]
   (slots, localSourcesRev) <- traceCore "checker.load_producers" "checker" [] $
@@ -902,7 +902,7 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
       setCurrentElabSource m.modSource
       let isRoot = maybe (SortedSet.contains m.modIdent rootSet) (== m.modIdent) primaryRoot
       defs0 <- get Ctxt
-      let details = case defs0.options.session.sessionTracer of
+      let details = case defs0.gamma.sessionTrace of
                       TracerOff => []
                       _ => [("file", m.modFile)]
       depEntries <- traceCore "checker.dependencies" "checker" details (traverse resolveDep m.modImports)

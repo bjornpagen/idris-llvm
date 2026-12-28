@@ -137,10 +137,10 @@ timed limit lvl str act
 
 -- Retain just the session tally across a context reset. Close every span,
 -- including a failing one, before propagating its result.
-measure : TimeTracer -> Ref Tally WorkDone -> String -> String ->
+measure : ActiveTrace -> String -> String ->
           (Integer -> Bool -> Core (Maybe (List (String, String)))) -> Core a -> Core a
-measure tracer tally name category finish act = do
-  before <- get Tally @{tally}
+measure tracer name category finish act = do
+  before <- coreLift (readIORef tracer.counters)
   start <- coreLift nowMicros
   result <- breakpointCore act
   end <- coreLift nowMicros
@@ -148,7 +148,7 @@ measure tracer tally name category finish act = do
                  Left _ => True
                  Right _ => False
   whenJust !(finish (end - start) failed) $ \details => do
-    after <- get Tally @{tally}
+    after <- coreLift (readIORef tracer.counters)
     coreLift $ recordSpanUs tracer name category start end $
       [ ("searches", show (minus after.searches before.searches))
       , ("coverageTrees", show (minus after.coverageTrees before.coverageTrees))
@@ -164,9 +164,9 @@ traceCore : {auto c : Ref Ctxt Defs} ->
             Core a -> Core a
 traceCore name category details act = do
   defs <- get Ctxt
-  case defs.options.session.sessionTracer of
+  case defs.gamma.sessionTrace of
     TracerOff => act
-    tracer => measure tracer defs.gamma.workDone name category (\_, _ => pure (Just details)) act
+    TracerOn tracer => measure tracer name category (\_, _ => pure (Just details)) act
 
 detailMinUs : Integer
 detailMinUs = 2000
@@ -177,12 +177,12 @@ traceModule : {auto c : Ref Ctxt Defs} -> List (String, String) -> Core a -> Cor
 traceModule details act = do
   defs <- get Ctxt
   let opts = defs.options.session
-  case opts.sessionTracer of
+  case defs.gamma.sessionTrace of
     TracerOff => act
-    tracer => do
+    TracerOn tracer => do
       totals <- the (Core TraceDetails) (coreLift (newIORef (0, [])))
-      updateSession { traceDetails := Just totals }
-      measure tracer defs.gamma.workDone "checker.process" "checker" (\_, _ => do
+      updateSession { traceDetails := Just (tracer, totals) }
+      measure tracer "checker.process" "checker" (\_, _ => do
         updateSession { traceDetails := opts.traceDetails }
         (_, small) <- coreLift (readIORef totals)
         pure (Just (("detailMinUs", show detailMinUs) :: (details ++ concatMap summary small)))) act
@@ -194,11 +194,11 @@ traceModule details act = do
 -- On return, nested intervals have already charged their own time. Replace
 -- their contribution by the enclosing duration, so each microsecond belongs
 -- to exactly one detail whether the leaf or its parent is displayed.
-detail : TimeTracer -> Ref Tally WorkDone -> TraceDetails ->
+detail : ActiveTrace -> TraceDetails ->
          String -> Lazy String -> Core a -> Core a
-detail tracer tally totals name site act = do
+detail tracer totals name site act = do
   base <- fst <$> coreLift (readIORef totals)
-  measure tracer tally name "checker" (\elapsed, failed => do
+  measure tracer name "checker" (\elapsed, failed => do
     (charged, small) <- coreLift (readIORef totals)
     let own = elapsed - (charged - base)
         keep = failed || elapsed >= detailMinUs
@@ -216,10 +216,8 @@ traceEach : {auto c : Ref Ctxt Defs} -> String -> (a -> String) ->
             (a -> Core b) -> List a -> Core (List b)
 traceEach name label run xs = do
   defs <- get Ctxt
-  let Just totals = defs.options.session.traceDetails | Nothing => traverse run xs
-  let tracer = defs.options.session.sessionTracer
-      tally = defs.gamma.workDone
-  traverse (\x => detail tracer tally totals name (label x) (run x)) xs
+  let Just (tracer, totals) = defs.options.session.traceDetails | Nothing => traverse run xs
+  traverse (\x => detail tracer totals name (label x) (run x)) xs
 
 export
 logTime : {auto c : Ref Ctxt Defs} ->
@@ -230,7 +228,7 @@ logTime name lvl label act = do
       run = timed opts.logTimings lvl label act
   case opts.traceDetails of
     Nothing => run
-    Just totals => detail opts.sessionTracer defs.gamma.workDone totals name label run
+    Just (tracer, totals) => detail tracer totals name label run
 
 export
 logPhase : {auto c : Ref Ctxt Defs} ->

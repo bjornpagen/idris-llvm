@@ -736,7 +736,12 @@ runStep label = MkEitherT . map (mapFst ToolFailed) . runCommand label ""
 
 -- Stop the clock before propagating a failed build step.
 traceBuild : TimeTracer -> String -> String -> List (String, String) -> Build a -> Build a
+traceBuild TracerOff _ _ _ act = act
 traceBuild tr name cat detail act = MkEitherT (traceIO tr name cat detail (runEitherT act))
+
+traceCgus : TimeTracer -> List CguShard -> List (String, String)
+traceCgus TracerOff _ = []
+traceCgus (TracerOn {}) units = [("cgus", show (length units))]
 
 buildCguJob : Stage work EmitExe -> CguShard -> ParallelJob
 buildCguJob opts sh =
@@ -943,24 +948,32 @@ compileShards work opts action actual granted = do
             (writeFile (base ++ ".ll") (emitProgramBuiltIR tp opts.name r.maxStackBytes r.maxFrameBytes))
           bounds : StackReport -> (Nat, Nat)
           bounds r = builtStackPlan tp r.maxStackBytes r.maxFrameBytes
+          counts = traceCgus opts.tracer units
           compile : List ParallelJob -> Build ()
-          compile tasks = traceBuild opts.tracer "driver.compile_cgus" "driver"
-                            [("cgus", show (length jobs))] (MkEitherT . map (mapFst ToolFailed) . runJobs grant $ tasks)
+          compile tasks = traceBuild opts.tracer "driver.compile_cgus" "driver" counts
+                            (MkEitherT . map (mapFst ToolFailed) . runJobs grant $ tasks)
           unlinkIr : Build ()
           unlinkIr = traverse_ (\sh => ignore (removeFile (unitPath opts.dir sh ".ll"))) units
+          account : String -> Build (List FrameCapture) -> Build (Charge opts)
+          account phase collect = traceBuild opts.tracer "driver.stack_account" "driver" [("image", phase)] $ do
+            captures <- collect
+            liftEither (chargeFrames work opts captures)
       linkSet <- resolveLinkSet opts.env
       let rtPaths = linkSetPaths linkSet
           command : LinkMode use -> List String
           command mode = linkCommand work opts grant issued (rewrite selected in mode) rtPaths
-          relink : Charge opts -> List String -> Build String
-          relink c cmd = metadata c.report >> ignore (runStep "clang(built.o)" object) >> runStep "clang(lld)" cmd
+          relink : String -> Charge opts -> List String -> Build String
+          relink phase c cmd = traceBuild opts.tracer phase "driver" counts $ do
+            metadata c.report
+            ignore (runStep "clang(built.o)" object)
+            runStep "clang(lld)" cmd
           run : (flag : Bool) -> (LinkMode flag -> List String) -> Build (Charge opts)
           run False cmd = do
             compile jobs
-            captures <- collectCguStackFrames True jobs
-            unlinkIr
-            charge <- liftEither (chargeFrames work opts captures)
-            charge <$ relink charge (cmd Direct)
+            charge <- account "direct" $ do
+              captures <- collectCguStackFrames True jobs
+              captures <$ unlinkIr
+            charge <$ relink "driver.direct_link" charge (cmd Direct)
           run True cmd = do
             let initial = MkStackReport 0 0
             metadata initial
@@ -969,19 +982,16 @@ compileShards work opts action actual granted = do
             cache <- backendCache opts
             let objects = opts.dir ++ "/lto_objs"
             onFile (WriteScratch objects) (createDir objects)
-            let thin = Thin cache objects
-                measure : String -> String -> Build (Charge opts)
-                measure dir log = do
-                  captures <- linkedFrames opts.env (stackPlan work) cache dir log
-                  liftEither (chargeFrames work opts captures)
-            log <- traceBuild opts.tracer "driver.thinlto_link" "driver" [("cgus", show (length jobs))]
-                     (runStep "clang(thinlto+lld)" (cmd thin))
-            charge <- measure objects log
+            let measure = linkedFrames opts.env (stackPlan work) cache
+            log <- traceBuild opts.tracer "driver.thinlto_link" "driver" counts
+                     (runStep "clang(thinlto+lld)" (cmd (Thin cache objects)))
+            charge <- account "initial" (measure objects log)
             if bounds charge.report == bounds initial then pure charge else do
               -- A relink creates a new image. Old frame rows cannot discharge it.
               let finalObjects = opts.dir ++ "/lto_final"
               onFile (WriteScratch finalObjects) (createDir finalObjects)
-              actual <- measure finalObjects =<< relink charge (cmd (Thin cache finalObjects))
+              finalLog <- relink "driver.thinlto_relink" charge (cmd (Thin cache finalObjects))
+              actual <- account "final" (measure finalObjects finalLog)
               if bounds actual.report == bounds charge.report then pure actual else throwE StackMoved
       run use command
 
@@ -1057,9 +1067,14 @@ readHostTarget tc = do
   txt <- trim <$> onFile (ReadHostTarget path) (readFile path)
   maybe (throwE (UnknownHost path txt)) pure (parseRuntimeHostTarget txt)
 
-resolveRuntimeTarget : ToolchainPaths -> TargetSpec -> Build TargetProfile
-resolveRuntimeTarget tc SpecHost = targetProfileFor <$> readHostTarget tc
-resolveRuntimeTarget tc (SpecConcrete tid) = case targetBackend tid of
+-- An explicit profile is sufficient for IR, assembly and unlinked objects.
+-- Linking or admitting Rust providers also consumes the installed runtime.
+data TargetUse = ProfileOnly | InstalledRuntime
+
+resolveTarget : ToolchainPaths -> TargetUse -> TargetSpec -> Build TargetProfile
+resolveTarget tc _ SpecHost = targetProfileFor <$> readHostTarget tc
+resolveTarget _ ProfileOnly (SpecConcrete tid) = pure (targetProfileFor tid)
+resolveTarget tc InstalledRuntime (SpecConcrete tid) = case targetBackend tid of
   BackendWasm64 => do
     let wasm = tc.runtimeDir ++ "/wasm64-unknown-unknown/libidris_rt.a"
     ok <- exists wasm
@@ -1074,7 +1089,8 @@ runQuery : QueryKind -> TargetSpec -> Build ()
 runQuery QueryHelp _ = putStr usageText
 runQuery query spec = do
   tc <- requireToolchain
-  tp <- resolveRuntimeTarget tc spec
+  let use = case query of QueryLinkFlags _ => InstalledRuntime; _ => ProfileOnly
+  tp <- resolveTarget tc use spec
   case query of
     QueryCpuFlags => putStrLn (cpuFlagsForTarget tp)
     QueryTargetTriple => putStrLn (targetTriple tp.targetId)
@@ -1119,7 +1135,14 @@ loadInputs : CompileCli -> SourceOptions -> Build BuildInputs
 loadInputs (Command cli) cfg = do
   budget <- traverse (MkEitherT . map (mapFst BadBudget) . admitProcessBudget) cli.toolProcesses
   tc <- requireToolchain
-  tp <- resolveRuntimeTarget tc cli.targetSpec
+  -- Every native link carries a process grant. Only the Wasm library
+  -- consumes an archive without one. Saving or replaying never changes that.
+  let use = case (budget, cli.rustPackages) of
+        (Nothing, []) => case (cli.delivery, cli.emit, targetBackend (resolveHost cli.targetSpec)) of
+          (GenerateCode _, EmitExe, BackendWasm64) => InstalledRuntime
+          _ => ProfileOnly
+        _ => InstalledRuntime
+  tp <- resolveTarget tc use cli.targetSpec
   cache <- resolveLtoCacheDir cli.ltoCache
   native <- if isNil cli.rustPackages then pure Nothing else Just <$> loadRust tp.hw tc cli.rustPackages
   bind (Located cli cfg tp tc cache native budget)
@@ -1280,7 +1303,8 @@ export
 runModuleTraced : TimeTracer -> (i : BuildInputs) -> (0 paths : Outputs i) -> Exists (Translation i) -> Build ()
 runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Element src agreement)) = do
   let 0 exact = Builtin.fst agreement
-  Just permission <- authorizeOutput env.profile.hw env.cli.outputPath src | Nothing => pure ()
+  Just permission <- traceBuild tracer "driver.authorize_output" "driver" []
+                       (authorizeOutput env.profile.hw env.cli.outputPath src) | Nothing => pure ()
   when env.options.dumpUir $ putStr (printModuleAscii src.input.mod)
   let cli = env.cli
       opts = optNotesConfigOf cli.optNotes
@@ -1318,7 +1342,7 @@ runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Eleme
       reactor <- reactorFrames env.tools env.imports
       withScratch (outputFile env) $ \dir => do
         Because written <- traceBuild tracer "llvm.emit_write_shards" "llvm"
-          [("cgus", show (length (codeUnits (partitionPlan work))))] (stageLlvm src.product (llvmOptions src env.profile imports planned) image work dir).snd
+          (traceCgus tracer (codeUnits (partitionPlan work))) (stageLlvm src.product (llvmOptions src env.profile imports planned) image work dir).snd
         deliver work (Staging env providers exact Refl action Refl src.intent.programName Refl tracer dir written reactor)
 
   where

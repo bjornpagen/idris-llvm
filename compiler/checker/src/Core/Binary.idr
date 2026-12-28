@@ -257,8 +257,10 @@ readBody idents m head b
          pns <- fromBuf
          rws <- fromBuf
          prims <- fromBuf
+         refs <- coreLift (newIORef IntMap.empty)
+         let origin = MkFileOrigin m head.headKey tables refs
          pure (MkModuleFile tables deps uses spelling blob
-                 (map (\(n, bin) => (n, Coded m head.headKey n tables bin)) defs)
+                 (map (\(n, bin) => (n, Coded origin n bin)) defs)
                  autohs typehs nextv cns nns pns rws prims)
 
 ||| A module's TTC file, read once a session. A module it imports may have
@@ -552,7 +554,7 @@ data ImportStep = FirstImport | NewAlias | VisibilityOnly
 -- a definition would stay, and even a hole would be replaced by itself.
 -- The range distinguishes duplicate names within that image.
 sameRow : ImportStep -> ContextEntry -> ContextEntry -> Bool
-sameRow NewAlias (Coded m k n _ b) (Coded m' k' n' _ b') =
+sameRow NewAlias (Coded (MkFileOrigin m k _ _) n b) (Coded (MkFileOrigin m' k' _ _) n' b') =
   m.number == m'.number && m.moduleName == m'.moduleName && k == k'
     && n == n' && b.loc == b'.loc && b.used == b'.used
 sameRow _ _ _ = False

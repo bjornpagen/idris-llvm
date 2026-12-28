@@ -20,12 +20,13 @@ startTracer Nothing = pure TracerOff
 startTracer (Just path) = do
   t0 <- nowMicros
   ref <- newIORef (the (List TraceSpan) [])
-  pure (TracerOn path.text t0 ref)
+  counters <- newIORef (MkWorkDone 0 0 0 0 0)
+  pure (TracerOn (Recording path.text t0 ref counters))
 
 export
 traceIO : HasIO io => TimeTracer -> String -> String -> List (String, String) -> io a -> io a
 traceIO TracerOff _ _ _ act = act
-traceIO tr@(TracerOn _ _ _) name cat detail act = do
+traceIO (TracerOn tr) name cat detail act = do
   t0 <- nowMicros
   res <- act
   t1 <- nowMicros
@@ -35,7 +36,7 @@ traceIO tr@(TracerOn _ _ _) name cat detail act = do
 export
 tracePure : HasIO io => TimeTracer -> String -> String -> List (String, String) -> (() -> a) -> io a
 tracePure TracerOff _ _ _ f = pure (f ())
-tracePure tr@(TracerOn _ _ _) name cat detail f = do
+tracePure (TracerOn tr) name cat detail f = do
   t0 <- nowMicros
   let res = f ()
   t1 <- nowMicros
@@ -93,7 +94,7 @@ formatMs us =
 export
 finishTraceWith : HasIO io => TimeTracer -> Bool -> io ()
 finishTraceWith TracerOff _ = pure ()
-finishTraceWith (TracerOn path originUs ref) success = do
+finishTraceWith (TracerOn (Recording path originUs ref _)) success = do
   tEnd <- nowMicros
   spans <- readIORef ref
   writeIORef ref []

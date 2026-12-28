@@ -60,7 +60,7 @@ decode gam kept entry = either id snd <$> readBinding gam kept entry
 initSize : Int
 initSize = 10000
 
-initCtxtS : Ref Interned Idents -> Ref Tally WorkDone -> Int -> Core Context
+initCtxtS : Ref Interned Idents -> TimeTracer -> Int -> Core Context
 initCtxtS ids work s
     = do aref <- coreLift (Array.World.new s)
          resolving <- coreLift (Array.World.new 64)
@@ -79,7 +79,7 @@ initCtxtS ids work s
             , hidden = empty
             , uconstraints = []
             , idents = ids
-            , workDone = work
+            , sessionTrace = work
             , resolvedIn = resolving
             , unimported = unimporting
             , reachedVerdicts = empty
@@ -87,7 +87,7 @@ initCtxtS ids work s
             , holders = empty
             }
 
-initCtxt : Ref Interned Idents -> Ref Tally WorkDone -> Core Context
+initCtxt : Ref Interned Idents -> TimeTracer -> Core Context
 initCtxt ids work = initCtxtS ids work initSize
 
 addPossible : PossibleName ->
@@ -263,6 +263,23 @@ lookupUnimported n@(NS ns _) ctxt = rounds (allParents ns)
              coreLift (modifyIORef ctxt.unimported (applyWalked walked))
              rounds more
 lookupUnimported _ _ = pure Nothing
+
+-- Only an unchanged, visible file row answers a projection. Do not start
+-- a private walk here or consult a hidden or speculative binding.
+export
+codedRow : Name -> Context -> Core (Maybe (FileOrigin, Int))
+codedRow n gam = do
+  ReturnsEvery <- pure gam.lookupReturns | _ => pure Nothing
+  0 <- pure gam.branchDepth | _ => pure Nothing
+  Just (Coded origin actual bytes) <- current | _ => pure Nothing
+  pure (if n == actual then Just (origin, bytes.loc) else Nothing)
+  where
+    current : Core (Maybe ContextEntry)
+    current = case getNameID n gam of
+      Just i => entryById i gam
+      Nothing => case n of
+        NS _ _ => unimportedEntry n <$> coreLift (readIORef gam.unimported)
+        _ => pure Nothing
 
 -- Only a lookup in this context can issue a binding for it.
 export
@@ -512,7 +529,7 @@ definedName gam i
     = do Just entry <- entryById i gam
               | Nothing => pure Nothing
          case (entry, lookupReturns gam) of
-              (Coded _ _ n _ _, ReturnsEvery) => pure (Just n)
+              (Coded _ n _, ReturnsEvery) => pure (Just n)
               (_, scope) => map fullname <$> shownAt scope i gam entry
 
 export
@@ -1081,7 +1098,7 @@ data Ctxt : Type where
 ||| A context holding nothing, over the session's table of identifiers and
 ||| what the session found of the modules' files, and of the work it did.
 export
-initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> Ref Tally WorkDone -> Core Defs
+initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> TimeTracer -> Core Defs
 initDefsWith ids files work
     = do gam <- initCtxt ids work
          opts <- defaults
@@ -1112,12 +1129,11 @@ initDefsWith ids files work
 ||| The first context of a process, with the process's table of identifiers
 ||| and of what it finds of the modules' files.
 export
-initDefs : Core Defs
-initDefs
+initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
+initDefs {tracer}
     = do ids <- newRef Interned !(coreLift seededSession)
          files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty)
-         work <- newRef Tally (MkWorkDone 0 0 0 0 0)
-         initDefsWith ids files work
+         initDefsWith ids files tracer
 
 ||| A module's number in the session: the one it was given when the session
 ||| first found it, or the next, given now, where it is first found.
@@ -1180,12 +1196,17 @@ rootIdent (DN _ n) = rootIdent n
 rootIdent (Nested _ n) = rootIdent n
 rootIdent n = intern (nameRoot n)
 
-||| Counts work done, in the session's cell (`workDone`).
+-- No counter exists outside a recorded invocation. Readers which already
+-- own the context can charge it without fetching the current definitions.
+%inline
+export
+chargeWork : TimeTracer -> (WorkDone -> WorkDone) -> Core ()
+chargeWork TracerOff _ = pure ()
+chargeWork (TracerOn session) f = coreLift (modifyIORef session.counters f)
+
 export
 countWork : {auto c : Ref Ctxt Defs} -> (WorkDone -> WorkDone) -> Core ()
-countWork f
-    = do defs <- get Ctxt
-         update Tally @{defs.gamma.workDone} f
+countWork f = chargeWork (gamma !(get Ctxt)).sessionTrace f
 
 -- Reset the context, except for the options the session chose. Of what an
 -- earlier module set, only `%logging`, a session option, reaches the next.
@@ -1196,7 +1217,7 @@ clearCtxt
     = do defs <- get Ctxt
          let opts = defs.options
          put Ctxt ({ options := sessionOptions opts.dirs opts.printing opts.session }
-                   !(initDefsWith defs.gamma.idents defs.files defs.gamma.workDone))
+                   !(initDefsWith defs.gamma.idents defs.files defs.gamma.sessionTrace))
 
 -- Find similar looking names in the context
 export
