@@ -32,13 +32,15 @@ combineInlineStats a b = MkInlineStats
   (a.specsCreated + b.specsCreated) (a.memosInlined + b.memosInlined)
   (a.cafsMemoized + b.cafsMemoized) (a.joinsSimplified + b.joinsSimplified)
 
-public export Eq InlineStats where
+public export
+Eq InlineStats where
   a == b = a.callsInlined == b.callsInlined && a.tailCallsInlined == b.tailCallsInlined
         && a.armsPeeled == b.armsPeeled && a.dispatchesFused == b.dispatchesFused
         && a.specsCreated == b.specsCreated && a.memosInlined == b.memosInlined
         && a.cafsMemoized == b.cafsMemoized && a.joinsSimplified == b.joinsSimplified
 
-public export Show InlineStats where
+public export
+Show InlineStats where
   show s = "inline(calls=" ++ show s.callsInlined ++ ",tails=" ++ show s.tailCallsInlined
         ++ ",peels=" ++ show s.armsPeeled ++ ",fused=" ++ show s.dispatchesFused
         ++ ",specs=" ++ show s.specsCreated ++ ",memos=" ++ show s.memosInlined
@@ -111,7 +113,7 @@ retireDetachedPartition owners candidate m = runST (\s => do
          (0 eqRev : reverseOnto doneRev rem = reverse m.fns) ->
          ST s (DetachedPartition m.fns)
     go _ [] doneRev keptRev retRev pRev eqRev =
-      let 0 eqInput : reverse doneRev = m.fns
+      let 0 eqInput : (reverse doneRev = m.fns)
           eqInput = trans (cong reverse eqRev) (reverseInvolutive m.fns)
       in pure (MkDetachedPartition (reverse keptRev) (reverse retRev)
                 (replace {p = \xs => FnPartition xs (reverse keptRev) (reverse retRev)}

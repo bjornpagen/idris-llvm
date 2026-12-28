@@ -20,6 +20,7 @@ import UOp.Bits
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.Carrier
 import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
@@ -2779,6 +2780,10 @@ export
 data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
                 (0 pl0, pl1 : Maybe LayoutTable) -> (0 p, q : Phase) -> (0 before, after : UIRModule) -> Type where
   Still : (0 linked : LinkedProof p imports m) -> Revision src pl pl p p m m
+  CarrierImage : (0 linkedBefore : LinkedProof PhPostDefunc imports x) ->
+                 (0 linkedAfter : LinkedProof PhPostDefunc imports y) ->
+                 (0 step : CarrierStep x y) ->
+                 Revision src Nothing Nothing PhPostDefunc PhPostDefunc x y
   Chain : (0 left : Revision src pl0 pl1 p q x y) -> (0 right : Revision src pl1 pl2 q r y z) -> Revision src pl0 pl2 p r x z
   Bodies : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} -> {0 rev : List FnGraph} ->
            (0 linked : LinkedProof p imports m) -> (0 trace : Sweep pl p (plainAt pl hw m) a b m.fns [] rev) ->
@@ -2827,6 +2832,7 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
 export
 0 revisionRoots : {0 x, y : UIRModule} -> Revision src pl0 pl1 p q x y -> y.roots = x.roots
 revisionRoots (Still _) = Refl
+revisionRoots (CarrierImage _ _ step) = carrierRoots step
 revisionRoots (Chain l r) = trans (revisionRoots r) (revisionRoots l)
 revisionRoots (Bodies _ _) = Refl
 revisionRoots (ModuleStep _ _ _ _ _ same _ _ _ _ _ _) = same
@@ -2835,6 +2841,14 @@ revisionRoots (NoPulls _ _) = Refl
 revisionRoots (CompleteArrays prev _) = revisionRoots prev
 revisionRoots (CrossLayout _ _ _ _) = Refl
 revisionRoots (PromoteStatic _ _ _ sameRoots _ _ _ _ _ _) = sameRoots
+
+export
+0 carrierRevision : {0 src : SourceGraph hw imports} ->
+                    (0 linkedBefore : LinkedProof PhPostDefunc imports x) ->
+                    (0 linkedAfter : LinkedProof PhPostDefunc imports y) ->
+                    (0 step : CarrierStep x y) ->
+                    Revision src Nothing Nothing PhPostDefunc PhPostDefunc x y
+carrierRevision = CarrierImage
 
 export
 0 promoteStaticRevision :

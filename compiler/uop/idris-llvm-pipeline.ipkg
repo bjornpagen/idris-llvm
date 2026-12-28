@@ -23,7 +23,7 @@ modules
   , UOp.Pass.InlineUtil, UOp.Pass.InlineGraph, UOp.Pass.InlineScore
   , UOp.Pass.InlineFold, UOp.Pass.InlineClone, UOp.Pass.InlineMemo
   , UOp.Pass.InlineCaf, UOp.Pass.InlineEnv
-  , UOp.Pass.Demand, UOp.Pass.Inline, UOp.Pass.Transition, UOp.Pass, UOp.Pass.Sweep
+  , UOp.Pass.Carrier, UOp.Pass.Demand, UOp.Pass.Inline, UOp.Pass.Transition, UOp.Pass, UOp.Pass.Sweep
   , UOp.Pass.Zone, UOp.Pass.RewritePure, UOp.Pass.Dce, UOp.Pass.Rewrite
   , UOp.Pass.DivConst, UOp.Pass.StrWriter
   , UOp.Pass.SoAUnboxTypes, UOp.Pass.SoAUnboxPlan

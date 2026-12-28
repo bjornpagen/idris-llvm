@@ -3,6 +3,7 @@
 ||| Whole-program call observations and acyclic single-constructor newtype unboxing.
 module UOp.Pass.Demand
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -12,6 +13,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
+import public UOp.Pass.Carrier
 import UOp.Pass.DefuncGraph
 import UOp.Pass.Layout
 import UOp.Pass.StaticPromote
@@ -67,40 +69,6 @@ editedCalls edits f = do
   rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
   pure (Just ({ nodes := reverse ns, regions := rs } f))
 
-record Uses where
-  constructor Seen
-  outside : Nat
-  fixed, observesReturn : Bool
-
-callUses : UIRModule -> FnFacts Uses
-
-export
-data Demands : Type where
-  Observed : (m : UIRModule) -> (rows : FnFacts Uses) -> (0 exact : rows = callUses m) -> Demands
-export demandProgram : Demands -> UIRModule
-demandProgram (Observed m _ _) = m
-usesOf : Demands -> FnId -> Uses
-usesOf (Observed _ uses _) = factAt uses
-export externalCalls : Demands -> FnId -> Nat; externalCalls d fn = (usesOf d fn).outside
-export privateBoundary : Demands -> FnId -> Bool; privateBoundary d fn = not (usesOf d fn).fixed
-export canInferBorrow : Demands -> FnId -> Bool; canInferBorrow = privateBoundary
-export canStripParams : Demands -> FnId -> Bool; canStripParams d fn = privateBoundary d fn && externalCalls d fn /= 0
-export hasUniqueSumParam : FnGraph -> Bool; hasUniqueSumParam g = let root = promisedSum g in any (any (isJust . root) . (.args)) g.regions
-export soleConsumer : Demands -> FnId -> Bool; soleConsumer d fn = let u = usesOf d fn in u.outside == 1 && not (u.fixed || u.observesReturn)
-
-callUses m = runST (\s => do
-  uses <- newSTIdTable {s} m.nextFn (Seen 0 False False)
-  forEachST (forget m.roots) (\fn => modifyIdTable uses fn { fixed := True, observesReturn := True })
-  forEachST m.fns (\f => forEachST f.nodes (\n => case n.instr of
-    InstCall fn => modifyIdTable uses fn (if fn == f.fnId then { observesReturn := True } else { outside $= S })
-    InstTailCall fn => unlessST (fn == f.fnId) (modifyIdTable uses fn { outside $= S, observesReturn := True })
-    _ => pure ()))
-  rows <- mapListST (\f => map (f.fnId,) (readIdTable uses f.fnId)) m.fns
-  pure (factsFrom (Seen 0 True True) m.nextFn (mapMaybe (\(fn, row) => map (fn,) row) rows)))
-
-export observeCalls : UIRModule -> Demands
-observeCalls m = Observed m (callUses m) Refl
-
 export
 data DemandPlan : (0 imports : RustRegistry) -> Type where
   Measured : (p : Program PhPostDefunc imports) -> (d : Demands) ->
@@ -114,10 +82,11 @@ export
 data PromotedCalls : (0 imports : RustRegistry) -> Type where
   FromPromotion : (d : Demands) -> (0 ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
 export afterPromotion : Promotion imports input -> PromotedCalls imports
-afterPromotion p = FromPromotion (observeCalls p.promoted) (promotionOk p)
+afterPromotion p = FromPromotion (observeCalls p.promoted)
+  (replace {p = \m => LinkedProof PhPostArrays imports m} (sym (callsGraph p.promoted)) (promotionOk p))
 export originalCalls : PromotedCalls imports -> Demands; originalCalls (FromPromotion d _) = d
 export 0 promotedGraph : (p : Promotion imports input) -> demandProgram (originalCalls (afterPromotion p)) = p.promoted
-promotedGraph _ = Refl
+promotedGraph p = callsGraph p.promoted
 
 export
 0 promotedCallsOk : (c : PromotedCalls imports) -> LinkedProof PhPostArrays imports (demandProgram (originalCalls c))
@@ -137,134 +106,32 @@ safeBuiltin b = canEliminate (builtinExtSym b).effects && elem b
   , SymBigFromStr, SymSmallWord, SymStrLength, SymStrBytesLength, SymStrScalarBytes, SymStrCmp
   , SymStrConcat, SymStrReverse, SymStrToInt, SymStrToDouble ]
 
-record WrapperInfo where { constructor MkWrapperInfo; keepIdx : Nat; targetTy : Ty }
-Wrappers : Type
-Wrappers = SM.SortedMap Nat WrapperInfo
-
-zeroConstOf : SM.SortedMap Nat () -> Ty -> Maybe ConstVal
-zeroConstOf _ TUnit = Just CUnit
-zeroConstOf zSums (TSum zsid) = if isJust (SM.lookup zsid zSums) then Just (CAtom zsid 0) else Nothing
-zeroConstOf _ _ = Nothing
-
-newtypeCandidate : SM.SortedMap Nat () -> (Nat, List (List Ty)) -> Maybe (Nat, WrapperInfo)
-newtypeCandidate zSums (sid, [fs]) = findSole 0 fs
-  where
-    findSole : Nat -> List Ty -> Maybe (Nat, WrapperInfo)
-    findSole _ [] = Nothing
-    findSole i (t :: rest) = if isJust (zeroConstOf zSums t) then findSole (S i) rest else
-      toMaybe (slotElementOk RetainSlot t && all (isJust . zeroConstOf zSums) rest) (sid, MkWrapperInfo i t)
-newtypeCandidate _ _ = Nothing
-
-mutual
-  rewriteTy : Wrappers -> Ty -> Ty
-  rewriteTy tbl t@(TSum sid) = maybe t (.targetTy) (SM.lookup sid tbl)
-  rewriteTy tbl (TProd ts) = TProd (rewriteTyList tbl ts)
-  rewriteTy tbl (TArray r t) = TArray r (rewriteTy tbl t)
-  rewriteTy tbl (TLArray r t) = TLArray r (rewriteTy tbl t)
-  rewriteTy tbl (TIORef t) = TIORef (rewriteTy tbl t)
-  rewriteTy tbl (TIOArray t) = TIOArray (rewriteTy tbl t)
-  rewriteTy tbl (TMemo t) = TMemo (rewriteTy tbl t)
-  rewriteTy tbl (THolePtr t) = THolePtr (rewriteTy tbl t)
-  rewriteTy tbl (TVec n t) = TVec n (rewriteTy tbl t)
-  rewriteTy _ t = t
-  rewriteTyList : Wrappers -> List Ty -> List Ty
-  rewriteTyList _ [] = []
-  rewriteTyList tbl (t :: ts) = rewriteTy tbl t :: rewriteTyList tbl ts
-
-wrapperSafe : Instruction -> Bool
-wrapperSafe (InstCon _ _ FreshCell) = True
-wrapperSafe (InstAlloc AllocIORef) = True
-wrapperSafe (InstAlloc AllocBuffer) = True
-wrapperSafe (InstAlloc AllocBuilder) = True
-wrapperSafe ins = elem (instructionOp ins)
-  [ OpField, OpTag, OpWhere, OpCall, OpTailCall, OpReturn, OpJump
-  , OpArrayBuild, OpArrayIndex, OpArrayView, OpArrayUpdate, OpLoad, OpStore, OpExchange, OpMemoDelay, OpMemoForce ]
-
-unboxFnST : SM.SortedMap Nat () -> Wrappers -> FnGraph -> ST s (Either VerifyError FnGraph)
-unboxFnST zSums tbl fg = do
-  let selected = \sid => isJust (SM.lookup sid tbl)
-      touches = \t => isNothing (inspectTy (Undeclared (const True)) (\sid, _ => toMaybe (not (selected sid)) ()) t ())
-  if not (touches fg.retTy || any (any (touches . argTy) . (.args)) fg.regions || any (touches . (.ty)) fg.nodes) then pure (Right fg) else do
-    let cap = definitionCapacity fg
-        typed = { retTy := rewriteTy tbl fg.retTy, regions := map (\r => { args $= map (\a => { argTy $= rewriteTy tbl } a) } r) fg.regions } fg
-    defs <- definitionTableST fg; subst <- newSTTable cap; removed <- newSTBitSet cap; unsched <- newSTBitSet cap; constRepl <- newSTTable cap
-    badRef <- newSTRef (the (Maybe VerifyError) Nothing)
-    let alias = \u, x => insertST subst u x >> setBitST removed u
-    forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
-      (InstCon sid 0 FreshCell, srcs) => whenJustST (SM.lookup sid tbl >>= (\i => listNth i.keepIdx srcs)) (alias nd.nodeId)
-      (InstField sid 0 fidx, [x]) => whenJustST (SM.lookup sid tbl) (\info => if fidx == info.keepIdx then alias nd.nodeId x
-        else case zeroConstOf zSums nd.ty of
-          Just cv => setBitST unsched nd.nodeId >> insertST constRepl nd.nodeId cv
-          Nothing => writeSTRef badRef (Just (ErrOpenType (TSum sid))))
-      (InstTag, [p]) => whenJustST !(lookupST defs p) (\d => case defTy d of
-        TSum sid => whenST (selected sid) (setBitST unsched nd.nodeId >> insertST constRepl nd.nodeId (CBits W32 Unsigned 0)); _ => pure ())
-      _ => pure ())
-    Nothing <- readSTRef badRef | Just err => pure (Left (ErrInFunction fg.fnName err))
-    emptyRm <- isEmptyST removed
-    emptyUn <- isEmptyST unsched
-    mVis <- ifST emptyRm (pure Nothing) (map Just (newSTBitSet cap))
-    let alive = map not . testBitST removed
-    eNds <- mapCheckedST (\nd => case !(lookupST constRepl nd.nodeId) of
-      Just cv => pure (Right (mkPureNode nd.nodeId (constTy cv) nd.home [] (InstConst cv)).node)
-      Nothing => case mVis of
-        Nothing => pure (Right (withNodeTyAndSrc (rewriteTy tbl nd.ty) nd (sameSrc nd.src)))
-        Just vis => map (map (withNodeTyAndSrc (rewriteTy tbl nd.ty) nd)) (map (mapFst ErrMissingNode) (resolveRemapCapST cap subst vis alive nd.src))) fg.nodes
-    case eNds of
-      Left err => pure (Left (ErrInFunction fg.fnName err))
-      Right nds =>
-        let out = { nodes := nds } typed
-        in if emptyRm && emptyUn then pure (Right out)
-           else compactFnGraphCheckedST out removed !(newSTBitSet (regionCapacity fg)) (testBitST unsched)
-
 export
 discoverDemands : (0 src : SourceGraph hw registry) -> (imports : RustRegistry) ->
                   {auto 0 same : registry = imports} -> (FnId -> String) -> (p : Program PhPostDefunc imports) ->
                   (0 linked : LinkedProof PhPostDefunc imports (programModule p)) ->
                   Either VerifyError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc
                     (programModule p) (\r => programModule (plannedProgram r)))
-discoverDemands src imports _ p0 linked =
-  let m0 = programModule p0
-      d0 = observeCalls m0
-      idle = Right (Pass.Revised (Measured p0 d0 Refl) (unchanged linked))
-      zSums = SM.fromList (mapMaybe (\(sid, cs) => case cs of [[]] => Just (sid, ()); _ => Nothing) m0.sums)
-  in case mapMaybe (newtypeCandidate zSums) m0.sums of
-    [] => idle
-    candidates => runST (\s => do
-      tbl <- newSTRef {s} (SM.fromList candidates); pinnedRef <- newSTRef (the (List Nat) [])
-      forEachST m0.fns (\fg => do
-        unlessST (canInferBorrow d0 fg.fnId) (modifySTRef pinnedRef (collectSumIds fg.retTy (collectSumIdsList (map fst fg.params) []) ++))
-        forPromisedSumsST fg (\sid => modifySTRef tbl (SM.delete sid))
-        defs <- definitionTableST fg
-        let dropSum = \t => case t of TSum sid => modifySTRef tbl (SM.delete sid); _ => pure ()
-            dropSrc = \xs => forEachST xs (\u => whenJustST !(lookupST defs u) (dropSum . defTy))
-            pinAll = \xs => unlessST (null xs) (modifySTRef pinnedRef (xs ++))
-        forEachST fg.nodes (\nd => case nd.instr of
-          InstExtCall _ => pinAll (collectSumIds nd.ty []) >> forEachST nd.src (\u => whenJustST !(lookupST defs u) (\d => pinAll (collectSumIds (defTy d) [])))
-          InstAlloc AllocCaf => forEachST (collectSumIds nd.ty []) (\sid => modifySTRef tbl (SM.delete sid)) >> dropSrc nd.src
-          ins => unlessST (wrapperSafe ins) (dropSum nd.ty >> dropSrc nd.src)))
-      seeds <- readSTRef pinnedRef
-      unlessST (null seeds) $ do
-        rows <- fromListSTVec m0.sums
-        let slots = ranks fst m0.sums
-            nSums = length m0.sums
-            toSlots = \xs => filter (< nSums) (mapMaybe (flip lookupKey slots) xs)
-        _ <- visitOnceCheckedST nSums (toSlots seeds) (\i => case !(readSTVec rows i) of
-          Nothing => pure []
-          Just (sid, cs) => do
-            modifySTRef tbl (SM.delete sid)
-            pure (toSlots (concatMap (\fs => collectSumIdsList fs []) cs)))
-        pure ()
-      raw <- readSTRef tbl
-      (_, arr, adj, _, comps) <- orderedSumsST (SM.toList raw) (\info => collectSumIds info.targetTy [])
-      active <- foldListST (\act, comp => do
-        [i] <- pure comp | _ => pure act
-        False <- elem i <$> readIdTableOr adj i [] | True => pure act
-        Just (sid, info) <- readSTVec arr i | Nothing => pure act
-        let target = rewriteTy act info.targetTy
-        pure (if not (elem sid (collectSumIds target [])) && target /= TUnit && slotElementOk RetainSlot target
-              then SM.insert sid ({ targetTy := target } info) act else act)) SM.empty comps
-      if null active then pure idle else do
-        let sums' = mapMaybe (\(sid, cs) => if isJust (SM.lookup sid active) then Nothing else Just (sid, map (rewriteTyList active) cs)) m0.sums
-        fns' <- mapCheckedST (unboxFnST zSums active) m0.fns
-        pure (fns' >>= \fs => map (\p => Pass.Revised (Measured p (observeCalls (programModule p)) Refl))
-                (openProgram PhPostDefunc imports ({ sums := sums', fns := fs } m0))))
+discoverDemands src imports {same=Refl} _ p0 linked =
+  lower (observeCalls (programModule p0)) (callsGraph (programModule p0))
+  where
+    install : (m, out : UIRModule) -> (0 before : LinkedProof PhPostDefunc imports m) ->
+              (0 step : CarrierStep m out) -> (opened : Either VerifyError (Program PhPostDefunc imports)) ->
+              (0 exact : openProgram PhPostDefunc imports out = opened) ->
+              Either VerifyError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc
+                m (\r => programModule (plannedProgram r)))
+    install _ _ _ _ (Left e) _ = Left e
+    install m out before step (Right p) exact = do
+      ok <- linkProgram p
+      let 0 sameGraph = openedGraph PhPostDefunc imports out exact
+      Right (Pass.Revised (Measured p (observeCalls (programModule p)) (callsGraph (programModule p)))
+            (carrierRevision before ok (replace {p=CarrierStep m} (sym sameGraph) step)))
+
+    lower : (d : Demands) -> (0 exact : demandProgram d = programModule p0) ->
+            Either VerifyError (Change {a=DemandPlan imports} src Nothing Nothing PhPostDefunc PhPostDefunc
+              (programModule p0) (\r => programModule (plannedProgram r)))
+    lower d exact = do
+      Just (Element out step) <- exposeCarriers d
+        | Nothing => Right (Pass.Revised (Measured p0 d exact) (unchanged linked))
+      install (programModule p0) out linked (replace {p = \m => CarrierStep m out} exact step)
+        (openProgram PhPostDefunc imports out) Refl

@@ -79,7 +79,7 @@ modules
   , UOp.Pass.InlineMemo
   , UOp.Pass.InlineCaf
   , UOp.Pass.InlineEnv
-  , UOp.Pass.Demand
+  , UOp.Pass.Carrier, UOp.Pass.Demand
   , UOp.Pass.Inline
   , UOp.Pass.Transition
   , UOp.Pass, UOp.Pass.Sweep
