@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+step_limit=90 snapshot_witness "$here/witness/Main.idr"

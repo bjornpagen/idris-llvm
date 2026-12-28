@@ -488,42 +488,44 @@ substNames repls tm = if null repls then tm else fromMaybe tm (mapTermOpt step t
     step outer (Ref _ _ name) = weakenNs outer <$> lookup name repls
     step _ _ = Nothing
 
--- The unknowns a term holds, each met with its name and its entry, folded
--- into an accumulator.
-mutual
-  foldMetasArgs : (Name -> Int -> acc -> acc) -> acc -> List (Term vars) -> acc
-  foldMetasArgs f ns [] = ns
-  foldMetasArgs f ns (t :: ts) = foldMetasArgs f (foldMetas f ns t) ts
+-- The unresolved heads and the slots a term actually reads. A binder's
+-- annotation is outside its own scope, its body one level deeper.
+export
+foldDependencies : (Name -> Int -> acc -> acc) -> (Nat -> acc -> acc) ->
+                   Nat -> acc -> Term vars -> acc
+foldDependencies meta slot = go
+  where
+    go : {0 vs : Scope} -> Nat -> acc -> Term vs -> acc
+    args : {0 vs : Scope} -> Nat -> acc -> List (Term vs) -> acc
+    args _ ns [] = ns
+    args d ns (x :: xs) = args d (go d ns x) xs
 
-  foldMetasPi : (Name -> Int -> acc -> acc) -> acc -> PiInfo (Term vars) -> acc
-  foldMetasPi f ns (DefImplicit t) = foldMetas f ns t
-  foldMetasPi f ns _ = ns
+    info : {0 vs : Scope} -> Nat -> acc -> PiInfo (Term vs) -> acc
+    info d ns (DefImplicit t) = go d ns t
+    info _ ns _ = ns
 
-  foldMetasBinder : (Name -> Int -> acc -> acc) -> acc -> Binder (Term vars) -> acc
-  foldMetasBinder f ns (Lam _ _ p ty) = foldMetas f (foldMetasPi f ns p) ty
-  foldMetasBinder f ns (Let _ _ val ty) = foldMetas f (foldMetas f ns val) ty
-  foldMetasBinder f ns (Pi _ _ p ty) = foldMetas f (foldMetasPi f ns p) ty
-  foldMetasBinder f ns (PVar _ _ p ty) = foldMetas f (foldMetasPi f ns p) ty
-  foldMetasBinder f ns (PLet _ _ val ty) = foldMetas f (foldMetas f ns val) ty
-  foldMetasBinder f ns (PVTy _ _ ty) = foldMetas f ns ty
+    binder : {0 vs : Scope} -> Nat -> acc -> Binder (Term vs) -> acc
+    binder d ns (Lam _ _ p t) = go d (info d ns p) t
+    binder d ns (Let _ _ v t) = go d (go d ns v) t
+    binder d ns (Pi _ _ p t) = go d (info d ns p) t
+    binder d ns (PVar _ _ p t) = go d (info d ns p) t
+    binder d ns (PLet _ _ v t) = go d (go d ns v) t
+    binder d ns (PVTy _ _ t) = go d ns t
 
-  export
-  foldMetas : (Name -> Int -> acc -> acc) -> acc -> Term vars -> acc
-  foldMetas f ns (Local fc x idx y) = ns
-  foldMetas f ns (Ref fc x name) = ns
-  foldMetas f ns (Meta fc n i xs) = foldMetasArgs f (f n i ns) xs
-  foldMetas f ns (Bind fc x b scope) = foldMetas f (foldMetasBinder f ns b) scope
-  foldMetas f ns (App fc fn arg)
-      = foldMetas f (foldMetas f ns fn) arg
-  foldMetas f ns (As fc s as tm) = foldMetas f (foldMetas f ns as) tm
-  foldMetas f ns (TDelayed fc x y) = foldMetas f ns y
-  foldMetas f ns (TDelay fc x t y)
-      = foldMetas f (foldMetas f ns t) y
-  foldMetas f ns (TForce fc r x) = foldMetas f ns x
-  foldMetas f ns (PrimVal fc c) = ns
-  foldMetas f ns (Erased fc (Dotted t)) = foldMetas f ns t
-  foldMetas f ns (Erased fc _) = ns
-  foldMetas f ns (TType fc u) = ns
+    go d ns (Local _ _ i _) = if i < d then ns else slot (minus i d) ns
+    go d ns (Meta _ n i xs) = args d (meta n i ns) xs
+    go d ns (Bind _ _ b sc) = go (S d) (binder d ns b) sc
+    go d ns (App _ f a) = go d (go d ns f) a
+    go d ns (As _ _ a t) = go d (go d ns a) t
+    go d ns (TDelayed _ _ t) = go d ns t
+    go d ns (TDelay _ _ t v) = go d (go d ns t) v
+    go d ns (TForce _ _ t) = go d ns t
+    go d ns (Erased _ (Dotted t)) = go d ns t
+    go _ ns _ = ns
+
+export
+foldMetas : (Name -> Int -> acc -> acc) -> acc -> Term vars -> acc
+foldMetas meta = foldDependencies meta (\_ => id) 0
 
 ||| The unknowns a term holds, added to a map by their names.
 export

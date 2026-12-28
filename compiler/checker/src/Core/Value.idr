@@ -8,6 +8,7 @@ import public Core.Evaluation
 import Core.TT
 
 import Libraries.Data.IntMap
+import Libraries.Data.NatSet
 import Libraries.Data.List.SizeOf
 
 %default total
@@ -329,9 +330,24 @@ mutual
   binderClosMetas mg st (PLet _ _ v ty) = closureMetasSeen mg (closureMetasSeen mg st v) ty
   binderClosMetas mg st (PVTy _ _ ty) = closureMetasSeen mg st ty
 
-  localEnvMetas : Maybe Context -> (IntMap (), IntMap ()) -> LocalEnv free vs -> (IntMap (), IntMap ())
-  localEnvMetas _ st EmptyL = st
-  localEnvMetas mg st (ConsL c cs) = localEnvMetas mg (closureMetasSeen mg st c) cs
+  -- An application stores the entire immutable environment. Following
+  -- unreferenced entries turns shared predecessors into a branching tree.
+  localEnvMetas : Maybe Context -> (IntMap (), IntMap ()) -> LocalEnv free vs ->
+                  Nat -> List Nat -> (IntMap (), IntMap ())
+  localEnvMetas _ st EmptyL _ _ = st
+  localEnvMetas _ st _ _ [] = st
+  localEnvMetas mg st (ConsL c cs) i want@(k :: ks) =
+    if i == k then localEnvMetas mg (closureMetasSeen mg st c) cs (S i) ks
+              else localEnvMetas mg st cs (S i) want
+
+  captured : Maybe Context -> (IntMap (), IntMap ()) -> LocalEnv free vs ->
+             Nat -> Term scope -> (IntMap (), IntMap ())
+  captured _ (seen, acc) EmptyL _ tm = (seen, termMetas acc tm)
+  captured mg (seen, acc) locs depth tm =
+    let (found, slots) = foldDependencies (\_, i => mapFst (IntMap.insert i ()))
+                                         (\i => mapSnd (NatSet.insert i))
+                                         depth (acc, NatSet.empty) tm
+    in localEnvMetas mg (seen, found) locs 0 (NatSet.toList slots)
 
   headMetas : Maybe Context -> (IntMap (), IntMap ()) -> NHead vs -> (IntMap (), IntMap ())
   headMetas mg (seen, acc) (NMeta _ i args) = closListMetas mg (seen, IntMap.insert i () acc) args
@@ -340,8 +356,7 @@ mutual
 
   scopeMetas : Maybe Context -> (IntMap (), IntMap ()) -> ScopeClosure vs -> (IntMap (), IntMap ())
   scopeMetas mg st (Evaluating _ _ _ locs sc stk) =
-    let (seen', acc') = localEnvMetas mg st locs
-    in stackMetas mg (seen', termMetas acc' sc) stk
+    stackMetas mg (captured mg st locs 1 sc) stk
   scopeMetas mg st (Applied _ _ sc stk) = stackMetas mg (scopeMetas mg st sc) stk
   scopeMetas mg st (Sharing val sc) = scopeMetas mg (closureMetasSeen mg st val) sc
 
@@ -358,9 +373,7 @@ mutual
   nfMetasSeen _ st _ = st
 
   closureMetasSeen : Maybe Context -> (IntMap (), IntMap ()) -> Closure vs -> (IntMap (), IntMap ())
-  closureMetasSeen mg (seen, acc) (MkClosure _ _ locs _ tm) =
-    let (seen', acc') = localEnvMetas mg (seen, acc) locs
-    in (seen', termMetas acc' tm)
+  closureMetasSeen mg st (MkClosure _ _ locs _ tm) = captured mg st locs 0 tm
   closureMetasSeen mg st (MkNFClosure _ _ nf) = nfMetasSeen mg st nf
   closureMetasSeen _ st (MkNatClosure _ _) = st
   closureMetasSeen mg st (MkReadClosure applied _ _ nf) = nfMetasSeen mg (closureMetasSeen mg st applied) nf
