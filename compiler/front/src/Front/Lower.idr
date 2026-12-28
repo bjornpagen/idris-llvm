@@ -82,7 +82,7 @@ findBody (w :: ws) info = case decEqFnInfo (bodyInfo w) info of
   Yes eq => Just (Here eq)
   No _   => There <$> findBody ws info
 
-findAttached : (ws : List BuiltBody) -> (plan : Adapters image) -> Maybe (attached ws plan)
+findAttached : {0 image : ImageKind} -> (ws : List BuiltBody) -> (plan : Adapters image) -> Maybe (attached ws plan)
 findAttached _ RunAction = Just ()
 findAttached ws (Operations _ more) = go more
   where
@@ -254,16 +254,16 @@ adapters world bds rw fc (Library api) worker =
        map (map (Operations first)) (more restOps)
   where
     more : List (o : Operation world ** Declaration world (opDef o)) ->
-           LowerM {world} (List (FnInfo, List ClosHandle, Ty))
+           Core (Either FrontErr (List (FnInfo, List ClosHandle, Ty)))
     more [] = ok []
     more ((op ** owner) :: rest) =
       bindL (specialize world bds rw False (opDef op) owner Signature fc Nothing LNil []) $ \info =>
       bindL (resultGroups fc info.retTy) $ \args =>
         map (map ((info, args) ::)) (more rest)
 
-wrapped : (r : Either FrontErr a) -> Either FrontErr (Subset a (\out => r = Right out))
-wrapped (Left err) = Left err
-wrapped (Right out) = Right (Element out Refl)
+-- Share the exact spine between the cycle check and graph admission.
+share : (x : a) -> Subset a (\v => v = x)
+share x = Element x Refl
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -312,7 +312,7 @@ lowerModule inputs world entry path providers = do
           recorded <- get Bds
           let Element support workers = unzipAll (values recorded)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stFin.nextFn.size ++ " fns, " ++ show (registryNextSum stFin.sumReg) ++ " sums"))
-          Right (Element (wrappers, end) made) <- pure (wrapped (wrap mainDef.location worker plan stFin.nextFn))
+          Right (Element (wrappers, end) made) <- pure (checkE (wrap mainDef.location worker plan stFin.nextFn))
             | Left err => failE err
           Just signatures <- pure (closureSignatures stFin.closTable)
             | Nothing => failE (ErrInternal (bodyGraph (head wrappers)).fnName Misfit)
@@ -320,13 +320,14 @@ lowerModule inputs world entry path providers = do
             | Nothing => failE (ErrInternal path Misfit)
           let finSums = sumInfosMap stFin.sumReg
               allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values finSums)
-              bodies = worker :: (support ++ forget wrappers)
-              allFns = assembled bodies
+          let Element bodies listed = share (worker :: (support ++ forget wrappers))
+          let Element allFns exact = share (assembled bodies)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location finSums allFns of
             Left err => failE err
             Right () =>
-              let raw = MkUIRModule (map (\w => (bodyGraph w).fnId) wrappers) end allSums signatures allFns
-              in pure (admitTranslation inputs.leaves world intent image path owner localRoot
+              pure (admitTranslation inputs.leaves world intent image path owner localRoot
                                         worker source support (workerReceipt source :: workers) plan targets
-                                        stFin.nextFn wrappers bodies raw made Refl Refl Refl)
+                                        stFin.nextFn wrappers bodies
+                                        (MkUIRModule (map (\w => (bodyGraph w).fnId) wrappers) end allSums signatures allFns)
+                                        made Refl listed exact)

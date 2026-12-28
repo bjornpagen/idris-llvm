@@ -485,8 +485,8 @@ mutual
   -- Partial applications evaluate their supplied arguments eagerly. Request
   -- the recursive callbacks only when a lowering operation actually runs.
   cbs world bds rw = MkCallbacks
-    (\fc, f => ensureFnMode world bds rw False fc (declarationName f.origin) . Just)
-    (\fc, f => ensureFnMode world bds rw True fc (declarationName f.origin) . Just)
+    (\fc, f => specialize world bds rw False f.callee f.origin Signature fc . Just)
+    (\fc, f => specialize world bds rw True f.callee f.origin Signature fc . Just)
     (\fc, env, tm, ty, b => lowerExpr (cbs world bds rw) fc env tm ty b)
     (\fc, env, tm, tgt, b => lowerTail (cbs world bds rw) fc env tm tgt b)
     (\fc, env, tm, ty, b => lowerExecIO (cbs world bds rw) fc env tm ty b)

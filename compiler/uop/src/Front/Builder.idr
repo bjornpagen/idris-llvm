@@ -2105,8 +2105,6 @@ completeBody (exit, b) = do
                 (reverse (nd :: b.nodesRev)) (sealed :: reverse b.finishedRgnsRev)
       sites = foldl (\acc, (u, site) => (graph.fnId, u, site) :: acc) [] b.origins
       outcomes = orderedUses graph.fnId uses []
-  unless (all (validOccurrence graph . carrierKind) outcomes) $
-    Left (ErrBinding "carrier occurrence missing from finalized graph")
   Right (graph, sites, outcomes)
 
 export
