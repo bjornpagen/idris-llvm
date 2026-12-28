@@ -14,6 +14,7 @@ import Data.SortedSet as SS
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
+import UOp.SumIndex
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Body
@@ -563,7 +564,7 @@ routeDirect demands = do
       processAll workers eligible next gs (\el => liftFn (There el))
 
 0 eqIdTrue : (a, b : Id space) -> (a == b) = True -> a = b
-eqIdTrue a b eq = ordinalInjective (UOp.Arena.natEqSound a.ordinal b.ordinal eq)
+eqIdTrue a b eq = ordinalInjective (UOp.SumIndex.natEqSound a.ordinal b.ordinal eq)
 
 -- Expected transfer key indexed by unique `workerId` for O(|M| log T) single-pass
 -- batch certification (HQ 17:06 UTC).
@@ -777,10 +778,10 @@ data DistinctFnIds : List FnGraph -> Type where
            DistinctFnIds fs -> DistinctFnIds (f :: fs)
 
 0 eqIdSelf : (x : Id space) -> (x == x) = True
-eqIdSelf x = UOp.Arena.natEqSelf x.ordinal
+eqIdSelf x = UOp.SumIndex.natEqSelf x.ordinal
 
 0 eqIdFalse : (x, y : Id space) -> Not (x = y) -> (x == y) = False
-eqIdFalse x y neq = UOp.Arena.natNeqBoolFalse x.ordinal y.ordinal (\h => neq (ordinalInjective h))
+eqIdFalse x y neq = UOp.SumIndex.natNeqBoolFalse x.ordinal y.ordinal (\h => neq (ordinalInjective h))
 
 export
 0 findUniqueFn : (fs : List FnGraph) -> DistinctFnIds fs -> (f : FnGraph) -> Elem f fs ->

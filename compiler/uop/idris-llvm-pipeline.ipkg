@@ -13,7 +13,7 @@ opts = "--total"
 modules
   = UOp.DisplayName, UOp.Codec
   , UOp.Schedule.Spec, UOp.Schedule.Apply
-  , UOp.Eval, UOp.Proofs
+  , UOp.Eval.Store, UOp.Eval, UOp.Proofs
   , UOp.Proofs.Wire
   , UOp.WireProofs
   , UOp.Proofs.Eval, UOp.Proofs.Value, UOp.Proofs.Props
