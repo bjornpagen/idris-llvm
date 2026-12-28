@@ -14,6 +14,7 @@ import UOp.ExtSym
 import UOp.Pass.Pipeline
 import UOp.Request
 import UOp.Rust
+import UOp.TargetProofs
 import UOp.Types
 
 %default total

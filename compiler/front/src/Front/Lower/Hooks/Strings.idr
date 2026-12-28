@@ -88,26 +88,25 @@ ensureFinRecipeFn : {0 world : CheckedWorld} -> {0 n : Nat} ->
                     LowerM {world} (Subset FnInfo (\info => (SynthFn world recipe info, info.paramTys = toList params, info.retTy = retTy)))
 ensureFinRecipeFn key stem params retTy recipe = do
   st <- get LSt
-  let reqParams = toList params
   case StringMap.lookup key st.synthFinMap of
     Just (Left err) => failE err
     Just (Right (MkSealedSynth cachedRecipe info sf)) =>
-      case (checkEqFinRecipe cachedRecipe recipe, decEqParams info.paramTys reqParams, decEqTy info.retTy retTy) of
+      case (checkEqFinRecipe cachedRecipe recipe, decEqParams info.paramTys (toList params), decEqTy info.retTy retTy) of
         (Just rEq, Yes pEq, Yes retEq) => ok (Element info (replace {p = \r => SynthFn world r info} rEq sf, pEq, retEq))
         _ => failE (ErrInternal info.mangledName Misfit)
     Nothing => do
-      info <- newFn ("idr___" ++ stem) reqParams retTy
+      info <- newFn ("idr___" ++ stem) (toList params) retTy
       case verifyRecipe info recipe of
         Left err => do
           update LSt { synthFinMap $= StringMap.insert key (Left err) }
           failE err
-        Right (Element body prf) => case (decEqFnInfo (bodyInfo body) info, decEqParams info.paramTys reqParams, decEqTy info.retTy retTy) of
+        Right (Element body prf) => case (decEqFnInfo (bodyInfo body) info, decEqParams info.paramTys (toList params), decEqTy info.retTy retTy) of
           (Yes infoEq, Yes pEq, Yes retEq) => do
             st' <- get LSt
             let 0 sealedPair : (SynthFn world recipe (bodyInfo body), Accounted world body)
                 sealedPair = case prf of (_ ** (built, sealed)) => sealSynthRecipeFn {w = world} recipe body built sealed
             let 0 sf : SynthFn world recipe info
-                sf = replace {p = SynthFn world recipe} infoEq (Builtin.fst sealedPair)
+                sf = replace {p = \v => SynthFn world recipe v} infoEq (Builtin.fst sealedPair)
             st'.installSupport body (Builtin.snd sealedPair)
             update LSt { synthFinMap $= StringMap.insert key (Right (MkSealedSynth recipe info sf)) }
             ok (Element info (sf, pEq, retEq))
@@ -311,8 +310,8 @@ requireLiveFin fc ty n x b0 =
   case (checkTyEq b0 n TBig, checkTyEq b0 x TBig, checkBoolTrue (finStorage ty)) of
     (Just limOk, Just valOk, Just dstOk) =>
       bindL (ensureFinRecipeFn ("__idr_fin_live[" ++ show ty ++ "@" ++ show loc ++ "]") "fin_live"
-               [(TBig, Borrow), (TBig, Owned)] ty (RFinLive loc ty)) $ \(Element fn (sf, pEq, retEq)) =>
-        pure (coerceFinLive loc n x ty fn b0 limOk valOk dstOk sf pEq retEq)
+               [(TBig, Borrow), (TBig, Owned)] ty (RFinLive loc ty)) $ \(Element fn license) =>
+        pure (coerceFinLive loc n x ty fn b0 limOk valOk dstOk (fst license) (fst (snd license)) (snd (snd license)))
     _ => failE (refuseAt RefType loc ("requireLiveFin expects TBig limit/value and Fin storage destination, got " ++ show ty) "use bounded Fin operands")
 
 public export
@@ -341,8 +340,8 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
     runNarrow loc srcOk plan planned bnd dstTy recOk =
       let key = "__idr_fin_narrow_big[" ++ show dstTy ++ "," ++ show bnd ++ "," ++ show cause ++ "@" ++ show loc ++ "]"
       in bindL (ensureFinRecipeFn key "fin_narrow_big" [(TBig, Borrow)] dstTy (RFinNarrowBig loc cause bnd dstTy)) $
-           \(Element info (sf, pEq, retEq)) =>
-             pure (map Just (coerceFinRecipe loc cause mDstBound uid actTy expTy plan info b0 srcOk planned recOk sf pEq retEq))
+           \(Element info license) =>
+             pure (map Just (coerceFinRecipe loc cause mDstBound uid actTy expTy plan info b0 srcOk planned recOk (fst license) (fst (snd license)) (snd (snd license))))
 
     dispatch : (loc : Loc) -> (0 srcOk : tyOfNode b0 uid = Just actTy) ->
                (mp : Maybe FinCoercePlan) -> (0 planned : planFinCoerce mDstBound actTy expTy = mp) ->
@@ -357,8 +356,8 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
     dispatch loc srcOk (Just (InvokeFin FCImpossibleCrash)) planned =
       bindL (ensureFinRecipeFn ("__idr_premise_crash[" ++ show expTy ++ "@" ++ show loc ++ "]") "premise_crash"
                [] expTy (RFinCrash loc expTy)) $
-        \(Element info (sf, pEq, retEq)) =>
-          pure (map Just (coerceFinRecipe loc cause mDstBound uid actTy expTy FCImpossibleCrash info b0 srcOk planned Refl sf pEq retEq))
+        \(Element info license) =>
+          pure (map Just (coerceFinRecipe loc cause mDstBound uid actTy expTy FCImpossibleCrash info b0 srcOk planned Refl (fst license) (fst (snd license)) (snd (snd license))))
 
 -- Two paths into the same child share its conversion. Project the
 -- child only in its own arm and transfer it once to the tail call.

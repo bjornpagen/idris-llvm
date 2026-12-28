@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Emit.Stack
 
+import Array.Core
 import Data.DPair
 import Data.List
 import Data.List1
@@ -35,7 +36,6 @@ import UOp.Typed
 import UOp.Types
 
 %hide StrIter.unpack
-%hide StrIter.foldl
 %default total
 
 public export
@@ -212,6 +212,7 @@ parseRadixNat base s =
   let t = trim s
       body = if base == 16 && (isPrefixOf "0x" t || isPrefixOf "0X" t)
                then substr 2 (length t) t else t
+      digit : Char -> Maybe Nat
       digit = \c => if c >= '0' && c <= '9' then Just (cast (ord c - ord '0'))
                     else if base == 16 && c >= 'a' && c <= 'f' then Just (10 + cast (ord c - ord 'a'))
                     else if base == 16 && c >= 'A' && c <= 'F' then Just (10 + cast (ord c - ord 'A'))
@@ -224,47 +225,52 @@ public export
 parseDecNat : String -> Maybe Nat
 parseDecNat = parseRadixNat 10
 
-matchPrefixAt : (hay : String) -> StrIter.StringIterator hay -> String -> Maybe (StrIter.StringIterator hay)
-matchPrefixAt hay it pat = StrIter.withString pat (go it)
-  where
-    go : StrIter.StringIterator hay -> StrIter.StringIterator pat -> Maybe (StrIter.StringIterator hay)
-    go hit pit = case StrIter.uncons pat pit of
-      Nothing => Just hit
-      Just (pc, pit') => case StrIter.uncons hay hit of
-        Just (hc, hit') => if hc == pc then go hit' pit' else Nothing
-        Nothing => Nothing
+-- A warning can straddle any two iterator steps. Before the marker we
+-- ignore ordinary diagnostics. Once inside a report it must be complete.
+data ReportCursor = Seeking (List Char) Bool | SizeDigits (Maybe Nat)
+                  | Separator Nat (List Char) | Symbol Nat (List Char)
 
-readWhile : (hay : String) -> (Char -> Bool) -> StrIter.StringIterator hay -> (String, StrIter.StringIterator hay)
-readWhile hay keep = go []
-  where
-    go : List Char -> StrIter.StringIterator hay -> (String, StrIter.StringIterator hay)
-    go acc it = case StrIter.uncons hay it of
-      Just (c, it') => if keep c then go (c :: acc) it' else (pack (reverse acc), it)
-      Nothing => (pack (reverse acc), it)
-
-||| Linear-time parser for LLVM's `warn-stack-size` diagnostics:
-||| `stack frame size (64) exceeds limit (0) in function 'foo'`.
 parseWarnStackSizes : String -> Either CompileError (StrMap Nat)
-parseWarnStackSizes txt = StrIter.withString txt (\it => go it smEmpty)
+parseWarnStackSizes txt = do
+  (Seeking _ _, rows) <- StrIter.foldl step (Right (initial, smEmpty)) txt
+    | _ => Left (UnreadReport "incomplete stack frame size")
+  pure rows
   where
-    expectChar : Char -> StrIter.StringIterator txt -> Maybe (StrIter.StringIterator txt)
-    expectChar ch it = case StrIter.uncons txt it of
-      Just (c, it') => if c == ch then Just it' else Nothing
-      Nothing => Nothing
-    go : StrIter.StringIterator txt -> StrMap Nat -> Either CompileError (StrMap Nat)
-    go it acc = case matchPrefixAt txt it "stack frame size (" of
-      Just afterPfx => case do
-          let (digits, afterDig) = readWhile txt (\c => c >= '0' && c <= '9') afterPfx
-          sz <- parseDecNat digits
-          afterMid <- expectChar ')' afterDig >>= \i => matchPrefixAt txt i " exceeds limit (0) in function '"
-          let (fn, afterQ) = readWhile txt (/= '\'') afterMid
-          afterFn <- expectChar '\'' afterQ
-          if fn == "" then Nothing else Just (fn, sz, afterFn) of
-        Just (fn, sz, next) => go next (insertMaxStr fn sz acc)
-        Nothing => Left (UnreadReport (fst (readWhile txt (/= '\n') afterPfx)))
-      Nothing => case StrIter.uncons txt it of
-        Nothing => Right acc
-        Just (_, it') => go it' acc
+    marker : List Char
+    marker = unpack "stack frame size ("
+
+    initial : ReportCursor
+    initial = Seeking marker False
+
+    -- The only proper nonempty prefix that can recur inside the marker
+    -- is 's'. Keep it alive while matching the 's' of 'size'.
+    advance : ReportCursor -> StrMap Nat -> Char -> Either CompileError (ReportCursor, StrMap Nat)
+    advance (Seeking cs priorS) rows c =
+      let rest = case cs of
+            x :: xs => if x == c then xs else restart
+            [] => restart
+      in Right (case rest of [] => SizeDigits Nothing; _ => Seeking rest (c == 's'), rows)
+      where
+        restart : List Char
+        restart = if priorS && c == 't' then drop 2 marker else if c == 's' then drop 1 marker else marker
+    advance (SizeDigits n) rows c =
+      if c >= '0' && c <= '9'
+        then Right (SizeDigits (Just (fromMaybe 0 n * 10 + cast (ord c - ord '0'))), rows)
+        else case (n, c) of
+          (Just sz, ')') => Right (Separator sz (unpack " exceeds limit (0) in function '"), rows)
+          _ => Left (UnreadReport "bad stack frame size")
+    advance (Separator sz (x :: xs)) rows c =
+      if c /= x then Left (UnreadReport "bad stack frame warning")
+      else Right (if null xs then Symbol sz [] else Separator sz xs, rows)
+    advance (Separator _ []) _ _ = Left (UnreadReport "missing function")
+    advance (Symbol sz cs) rows '\'' = case cs of
+      [] => Left (UnreadReport "empty function")
+      _ => Right (initial, insertMaxStr (pack (reverse cs)) sz rows)
+    advance (Symbol _ _) _ '\n' = Left (UnreadReport "unterminated function")
+    advance (Symbol sz cs) rows c = Right (Symbol sz (c :: cs), rows)
+
+    step : Either CompileError (ReportCursor, StrMap Nat) -> Char -> Either CompileError (ReportCursor, StrMap Nat)
+    step acc c = acc >>= \(cursor, rows) => advance cursor rows c
 
 ||| Parse ELF `llvm-readobj --stack-sizes` output.
 objectFrames : String -> String -> Either CompileError (StrMap Nat)
@@ -276,7 +282,7 @@ objectFrames path txt = entries smEmpty (drop 1 (dropWhile (/= "StackSizes [") (
       if not (isPrefixOf "Functions: [" names && isSuffixOf "]" names) then Left (UnreadFrames path names) else
       case (if isPrefixOf "Size:" size then parseRadixNat 16 (substr 5 (length size) size) else Nothing) of
         Nothing => Left (UnreadFrames path size)
-        Just bytes => entries (foldl (\m, fn => insertMaxStr (trim fn) bytes m) acc
+        Just bytes => entries (Prelude.foldl (\m, fn => insertMaxStr (trim fn) bytes m) acc
                                      (forget (split (== ',') (substr 12 (minus (length names) 13) names)))) rest
     entries _ (line :: _) = Left (UnreadFrames path line)
     entries _ [] = Left (CutFrames path)
@@ -296,7 +302,7 @@ parseCaptures [] = Right smEmpty
 parseCaptures (c :: rest) = do
   a <- case c of StderrWarn txt => parseWarnStackSizes txt; ElfReadObj path txt => objectFrames path txt
   b <- parseCaptures rest
-  Right (foldl (\acc, (k, v) => insertMaxStr k v acc) a (smEntries b))
+  Right (Prelude.foldl (\acc, (k, v) => insertMaxStr k v acc) a (smEntries b))
 
 -- Private so forged raw `StrMap Nat` cannot construct `Measured` outside `Stack`.
 claimFrames : List RustPackage -> (plan : StackPlan) -> StrMap Nat -> Either CompileError (Measured plan)
@@ -505,11 +511,11 @@ lookupRootsST fns (fid :: rest) = case !(lookupST fns fid) of
       pure (Right (Element (fg :: fs) (cong2 (::) eqId eqRest)))
 
 pairExactRoots : (ops : List WireOp) -> (fns : List FnGraph) ->
-                 Either ContractError (Subset (List (WireOp, FnId)) (\ps => (map fst ps = ops, map snd ps = map (.fnId) fns)))
+                 Either ContractError (Subset (List (WireOp, FnId)) (\ps => (map Builtin.fst ps = ops, map Builtin.snd ps = map (.fnId) fns)))
 pairExactRoots [] [] = Right (Element [] (Refl, Refl))
 pairExactRoots (op :: ops) (fn :: fns) = do
-  Element rest (eqOps, eqFns) <- pairExactRoots ops fns
-  Right (Element ((op, fn.fnId) :: rest) (cong (op ::) eqOps, cong (fn.fnId ::) eqFns))
+  Element rest pair <- pairExactRoots ops fns
+  Right (Element ((op, fn.fnId) :: rest) (cong (op ::) (fst pair), cong (fn.fnId ::) (snd pair)))
 pairExactRoots _ _ = Left ErrInvalidOperationTable
 
 ||| Discharges the post-pass root signature obligation against the module's
@@ -521,13 +527,13 @@ verifyPostPassWireRoots : (rawSums : List (Nat, List (List Ty))) -> (defs : List
                           (ops : List WireOp) -> (rootFns : List FnGraph) ->
                           Either ContractError
                             (Subset (List (WireOp, FnId))
-                              (\ps => (map fst ps = ops, map snd ps = map (.fnId) rootFns,
+                              (\ps => (map Builtin.fst ps = ops, map Builtin.snd ps = map (.fnId) rootFns,
                                        verifyExportShapes rawSums defs ops rootFns = Right ())))
-verifyPostPassWireRoots rawSums defs ops rootFns with (verifyExportShapes rawSums defs ops rootFns) proof ok
+verifyPostPassWireRoots rawSums defs ops rootFns with (verifyExportShapes rawSums defs ops rootFns)
   _ | Left err = Left err
   _ | Right () = do
-    Element ps (eqOps, eqFns) <- pairExactRoots ops rootFns
-    Right (Element ps (eqOps, eqFns, ok))
+    Element ps pair <- pairExactRoots ops rootFns
+    Right (Element ps (fst pair, snd pair, Refl))
 
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (order : SumOrder (emissionLayouts image.result)) ->
@@ -539,7 +545,7 @@ planStack src opts image order plan = runST (\s => do
       m = emissionModule image.result
       lays = emissionLayouts image.result
   Right () <- pure (distinctLabels m.fns) | Left err => pure (Left (BrokenGraph err))
-  Right () <- pure (coversSumLayouts lays m) | Left err => pure (Left (BrokenGraph err))
+  Right () <- pure (coversSumLayouts lays m) | Left err => pure (Left (lost err))
   fns <- indexFnsST {s} m
   tailCC <- tailConventionsST tp.hw order m
   callConvs <- fnCallConvsST m.nextFn tailCC
@@ -551,7 +557,7 @@ planStack src opts image order plan = runST (\s => do
     insertST rows f.fnId [Calls f.fnName incoming []])
   let groups = concatMap (.releases) (codeUnits plan)
       ids = List1.forget m.roots
-      buildEntry : (img : ImageKind) -> ImageLibrary img -> List CodeUnit ->
+      buildEntry : (img : ImageKind) -> ImageLibrary img -> List CguShard ->
                    ST s (Either CompileError (Maybe (FnId, Ty), EntryPlan))
       buildEntry ProgramImage _ (_ :: _) = do
         [entry] <- pure ids | _ => pure (Left WrongImage)
@@ -565,10 +571,10 @@ planStack src opts image order plan = runST (\s => do
         let ops = libraryOps lib
             defs = libraryDefs lib
         Right (Element rootFns rootIdsEq) <- lookupRootsST fns ids | Left e => pure (Left e)
-        Right (Element bound (_, boundIdsEq, _)) <- pure (verifyPostPassWireRoots m.sums defs ops rootFns)
+        Right (Element bound admitted) <- pure (verifyPostPassWireRoots m.sums defs ops rootFns)
           | Left e => pure (Left (WasmContract e))
-        let 0 exactRoots : map snd bound = ids
-            exactRoots = trans boundIdsEq rootIdsEq
+        let 0 exactRoots : (map Builtin.snd bound = ids)
+            exactRoots = trans (fst (snd admitted)) rootIdsEq
         -- Reuse the Wasm root closure discharged by `computeLayoutsWithNotesForImage src.product` (HQ 16:42 / 16:54 UTC).
         case lays.image of
           ProgramImage   => pure (Left WrongImage)
@@ -610,9 +616,8 @@ export
 distribute : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
              Either CompileError (Distribution opts image)
 distribute src opts image =
-  let lays = emissionLayouts image.result
-      plan = emissionLayoutPlan image.result
-  in build (buildSumOrder lays plan) (buildSumOrderPlan lays plan)
+  build (buildSumOrder (emissionLayouts image.result) (emissionLayoutPlan image.result))
+        (buildSumOrderPlan (emissionLayouts image.result) (emissionLayoutPlan image.result))
   where
     build : (order : SumOrder (emissionLayouts image.result)) ->
             (0 samePlan : order.plan = emissionLayoutPlan image.result) ->
@@ -656,7 +661,7 @@ export
 computeMaxStackBytes : (plan : StackPlan) -> Measured plan -> Either CompileError StackReport
 computeMaxStackBytes (Components tp n _ _ _ parts) measured = runST (\s => do
   let frames = frameSizes measured
-      maxFrame = foldl (\mx, (_, sz) => maxOf mx sz) 0 (smEntries frames)
+      maxFrame = Prelude.foldl (\mx, (_, sz) => maxOf mx sz) 0 (smEntries frames)
       slot = returnSlot tp
   depths <- newSTTable {s} n
   inside <- newSTBitSet n

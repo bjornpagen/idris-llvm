@@ -12,6 +12,8 @@ import System
 import System.Directory
 import System.File
 import UOp.Arena
+import UOp.ExtSym
+import UOp.Op
 import UOp.Emit.Error
 import UOp.Proofs.Emit.Delivery
 import UOp.Request

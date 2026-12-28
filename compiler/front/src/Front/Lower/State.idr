@@ -509,7 +509,7 @@ initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool
                     (imports : RustRegistry) -> Providers KnownFn world imports ->
                     ((b : BuiltBody) -> (0 acc : Accounted world b) -> Core ()) -> LowerState world
 initialLowerState world buf mods tracing imports providers installSupport =
-  MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound empty NameMap.empty empty
+  MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound StringMap.empty StringMap.empty NameMap.empty
     empty empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger tracing
     empty empty empty [] SSet.empty 0

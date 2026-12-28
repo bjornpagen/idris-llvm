@@ -235,7 +235,7 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
         trusted <- isProofTermTrusted (substStaticEnv lenv prf)
         bound <- closedNatBound (substStaticEnv lenv nTm)
         Nothing <- pure (if finStorage expTy && isNothing bound then liveNat lenv nTm else Nothing)
-          | Just n => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b) => map (map Builtin.fst) (requireLiveFin fc expTy n u b)
+          | Just n => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b) => map (map (\(output ** _) => output)) (requireLiveFin fc expTy n u b)
         inertX <- inertValue lenv xTm
         -- A value checked here against its known bound cannot fail it later.
         let checked = isJust bound && isJust (tyFinBound expTy)
