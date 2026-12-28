@@ -9,15 +9,15 @@ module UOp.Pass.FrameCycles
 import Data.DPair
 import Data.List
 import Data.Maybe
-import Data.SortedMap as SM
+import Data.Nat
 import Data.Vect
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Pass
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.InlineGraph
@@ -63,19 +63,28 @@ export
 data FrameLoans : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 originalGraph : UIRModule) ->
                   (0 credits : Counted table sigs originalGraph) -> (0 m : UIRModule) -> Type where
   Delivered : List (Activation table) -> FnFacts FrameRole -> (rows : List (Fragment table)) ->
-              (0 exact : map Fragment.graph rows = m.fns) -> FrameLoans table sigs originalGraph credits m
+              (0 exact : map Fragment.graph rows = m.fns) ->
+              (0 roots : m.roots = originalGraph.roots) -> FrameLoans table sigs originalGraph credits m
 
 export
-activations : {0 table : LayoutTable} -> {0 sigs : Callees} -> FrameLoans table sigs originalGraph credits m -> List (Activation table)
-activations (Delivered xs _ _ _) = xs
+activations : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
+  {0 credits : Counted table sigs originalGraph} -> FrameLoans table sigs originalGraph credits m -> List (Activation table)
+activations (Delivered xs _ _ _ _) = xs
 
 export
-frameRoles : {0 table : LayoutTable} -> {0 sigs : Callees} -> FrameLoans table sigs originalGraph credits m -> FnFacts FrameRole
-frameRoles (Delivered _ roles _ _) = roles
+frameRoles : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
+  {0 credits : Counted table sigs originalGraph} -> FrameLoans table sigs originalGraph credits m -> FnFacts FrameRole
+frameRoles (Delivered _ roles _ _ _) = roles
 
 export
-fragments : {0 table : LayoutTable} -> {0 sigs : Callees} -> FrameLoans table sigs originalGraph credits m -> List (Fragment table)
-fragments (Delivered _ _ rows _) = rows
+fragments : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
+  {0 credits : Counted table sigs originalGraph} -> FrameLoans table sigs originalGraph credits m -> List (Fragment table)
+fragments (Delivered _ _ rows _ _) = rows
+
+export
+0 frameRoots : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
+  {0 credits : Counted table sigs originalGraph} -> FrameLoans table sigs originalGraph credits m -> m.roots = originalGraph.roots
+frameRoots (Delivered _ _ _ _ roots) = roots
 
 -- Helpers
 
@@ -186,10 +195,10 @@ buildFastWorker layouts source m own members = do
       (slowRgn, slowNodes) =
         if avoidMustTail
           then (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [slowCallId] slowRetId,
-                [(mkStmtNode slowCallId source.retTy rSlow (map argId origArgs) (InstCall m.overflow) {result = Refl}).node,
+                the (List UOpNode) [(mkStmtNode slowCallId source.retTy rSlow (map argId origArgs) (InstCall m.overflow) {result = Refl}).node,
                  (mkTermNode slowRetId rSlow [slowCallId] InstReturn).node])
           else (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [] slowCallId,
-                [(mkTermNode slowCallId rSlow (map argId origArgs) (InstTailCall m.overflow)).node])
+                the (List UOpNode) [(mkTermNode slowCallId rSlow (map argId origArgs) (InstTailCall m.overflow)).node])
       oneNode = (mkPureNode oneId (TInt W32 Unsigned) rBody [] (InstConst (CBits W32 Unsigned 1))).node
       decNode = (mkPureNode decId (TInt W32 Unsigned) rBody [bId, oneId] (InstAlu AluSub)).node
       callee : UOpId -> FnId -> List UOpId -> (FnId, List UOpId)
@@ -205,7 +214,7 @@ buildFastWorker layouts source m own members = do
                       :: (mkStmtNode call source.retTy nd.home args (InstCall target) {result = Refl}).node :: acc,
                 SM.insert nd.nodeId call terms)
           else (nxt, uncurry (retargetCall nd) (callee bId fn nd.src) :: acc, terms)
-        _ => (nxt, nd :: acc, terms)) (capN, [], SM.empty) source.nodes
+        _ => (nxt, nd :: acc, terms)) (capN, the (List UOpNode) [], SM.empty) source.nodes
       bodyNodes = reverse revBody
       usesDec = anyList (elem decId . (.src)) bodyNodes
       rewriteRgn : RegionNode -> RegionNode
@@ -246,7 +255,7 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
 
 -- 3. Return dispatcher `__idr_ret_s<sccId>_r<rtIdx>(vVal : Owned retTy) -> Unit`
 
-buildRetDispatcherST : {0 table : LayoutTable} -> {0 sigs : Callees} -> (tbl : LayoutTable) -> ReturnGroup table s -> STMap FnId s (FrameSlot table sigs) ->
+buildRetDispatcherST : {0 sigs : Callees} -> (table : LayoutTable) -> ReturnGroup table s -> STMap FnId s (FrameSlot table sigs) ->
                        STNatMap s ReturnPoint -> STVec s (Activation table) -> ST s (Either FrameError (Fragment table))
 buildRetDispatcherST tbl group fns arms evidence = do
   let result = group.reply
@@ -568,7 +577,8 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
     | Left e => pure (Left e)
   pure (Right (Resume recordAt cont tail))
 
-installST : {0 table : LayoutTable} -> (Fragment table -> ST s ()) -> Results table s -> Nat -> Pieces table members todo -> ST s (Either FrameError Nat)
+installST : {0 table : LayoutTable} -> {0 members : SM.SortedMap FnId (SccMember table)} ->
+            {0 todo : List UOpId} -> (Fragment table -> ST s ()) -> Results table s -> Nat -> Pieces table members todo -> ST s (Either FrameError Nat)
 installST add _ next (Worker worker) = do
   add worker.body
   pure (Right next)
@@ -663,11 +673,10 @@ lowerCyclicSccST sccId layouts cycle next fns roles evidence = do
   pure (Right count)
 
 public export
-runFrameCyclePlanningWithStats : {0 sigs : Callees} -> (0 src : SourceGraph hw imports) -> (source : UIRModule) ->
+runFrameCyclePlanningWithStats : {0 sigs : Callees} -> (source : UIRModule) ->
   (layouts : LayoutTable) -> (counted : Counted layouts sigs source) ->
-  Either FrameError (Change {a=(m : UIRModule ** (FrameStats, FrameLoans layouts sigs source counted m))}
-    src (Just layouts) (Just layouts) PhPostTRMC PhPostFrames source DPair.fst)
-runFrameCyclePlanningWithStats src mod0 layouts counted = runST (\s => do
+  Either FrameError (m : UIRModule ** (FrameStats, FrameLoans layouts sigs source counted m))
+runFrameCyclePlanningWithStats mod0 layouts counted = runST (\s => do
   let end = mod0.nextFn
   fns <- newSTNatMap {s, a = FrameSlot layouts sigs} end
   forEachST (countedRows counted) (\paid@(g ** _) => insertST fns g.fnId (Original paid))
@@ -691,6 +700,5 @@ runFrameCyclePlanningWithStats src mod0 layouts counted = runST (\s => do
   acts <- toListSTVec evidence
   last <- readSTRef next
   parts <- readSTRef roles
-  -- @A5 Sweep boundary: needs PhPostTRMC -> PhPostFrames Revision constructor (currently missing proof arg).
-  pure (Right (Revised (MkUIRModule mod0.roots last mod0.sums mod0.closures (map graph rows) **
-               (stats, Delivered acts (factsFrom Direct last parts) rows Refl)))))
+  pure (Right (MkUIRModule mod0.roots last mod0.sums mod0.closures (map graph rows) **
+               (stats, Delivered acts (factsFrom Direct last parts) rows Refl Refl))))

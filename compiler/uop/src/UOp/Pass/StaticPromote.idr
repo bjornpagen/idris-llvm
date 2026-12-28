@@ -26,21 +26,6 @@ import UOp.Proofs.Eval
 %hide Prelude.(>>)
 %default total
 
-||| A static cell is a closed constant expression. Traverse a cut's lexical
-||| prefix backwards to close the needed set over its fields. The returned
-||| cells run in definition order, with their literals marked in needed.
-export
-staticDependencies : (UOpId -> ST s (Maybe UOpNode)) -> STSet UOpId s -> List UOpId -> ST s (List UOpNode)
-staticDependencies nodeAt needed spine = do
-  cells <- newSTRef []
-  forEachST (reverse spine) (\u => do
-    True <- testBitST needed u | False => pure ()
-    Just n <- nodeAt u | Nothing => pure ()
-    whenST (n.op == OpCon && isImmortalVal n) $ do
-      forEachST n.src (setBitST needed)
-      modifySTRef cells (n ::))
-  readSTRef cells
-
 -- Propagate rejected fields back to their containers once, including
 -- across cycles. Only promotion also seeds the Unique ABI boundaries.
 export closedSumsST : (SumMeta -> Maybe (List Nat)) -> TypeEnv -> List FnGraph -> ST s (Nat -> ST s Bool)

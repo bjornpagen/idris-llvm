@@ -4,6 +4,7 @@
 ||| Link each receipt to the actual save, selected arm and restored binders.
 module UOp.Pass.FrameCredits
 
+import Concurrent.Parallel
 import Data.DPair
 import Data.List
 import Data.Maybe
@@ -186,10 +187,13 @@ seen : List UOpId -> Coverage -> Coverage
 seen us c = {checked $= \set => foldl (flip SS.insert) set us} c
 
 -- Reject conflicting overwrites when registering credits, targets, or origins.
-insertUnique : (Ord k, Eq v) => (k -> OwnershipError) -> k -> v -> SM.SortedMap k v -> Check (SM.SortedMap k v)
-insertUnique err k v m = case SM.lookup k m of
+insertBy : Ord k => (v -> v -> Bool) -> (k -> OwnershipError) -> k -> v -> SM.SortedMap k v -> Check (SM.SortedMap k v)
+insertBy same err k v m = case SM.lookup k m of
   Nothing => Right (SM.insert k v m)
-  Just prev => if prev == v then Right m else Left (err k)
+  Just prev => if same prev v then Right m else Left (err k)
+
+insertUnique : (Ord k, Eq v) => (k -> OwnershipError) -> k -> v -> SM.SortedMap k v -> Check (SM.SortedMap k v)
+insertUnique = insertBy (==)
 
 insertAllUnique : (Ord k, Eq v) => (k -> OwnershipError) -> List (k, v) -> SM.SortedMap k v -> Check (SM.SortedMap k v)
 insertAllUnique err [] m = Right m
@@ -260,14 +264,14 @@ amounts origin a =
 Targets : Type
 Targets = SM.SortedMap FnId (FnId, FnId)
 
-target : {0 table : LayoutTable} -> SM.SortedMap FnId View -> Activation table -> Maybe (FnId, FnId, FnId)
+target : {0 table : LayoutTable} -> SM.SortedMap FnId View -> Activation table -> Maybe (UOpId, FnId, FnId, FnId)
 target graphs a = do
   Sentinel <- pure a.continuation | _ => Nothing
   g <- SM.lookup a.caller graphs
   _ <- workerPair g.graph
   n <- node g a.site
   InstCall fn <- pure n.instr | _ => Nothing
-  pure (a.original, fn, a.dispatch)
+  pure (a.site, a.original, fn, a.dispatch)
 
 destinations : {0 table : LayoutTable} -> Targets -> Activation table -> Route -> Claims -> Check Claims
 destinations targets a r all = case (a.continuation, a.destinations) of
@@ -308,7 +312,9 @@ inherit layouts original a r c = case original of
       let row = zip a.fields r.params
           names = SM.fromList (zip (map (.source) a.fields) r.params)
       fields <- insertAllUnique (\k => ErrUnverifiedCredit k CFBrokenFrameDestination) (mapMaybe (project g names) row) SM.empty
-      tags   <- insertAllUnique (\k => ErrUnverifiedCredit k CFBrokenFrameDestination) (mapMaybe (tag g site.home) row) SM.empty
+      -- Both tags resolve through this one layout table.
+      tags <- foldlM (\m, (k,t) => insertBy sameTag (\u => ErrUnverifiedCredit u CFBrokenFrameDestination) k t m)
+                     SM.empty (mapMaybe (tag g site.home) row)
       saved  <- insertAllUnique (\k => ErrUnverifiedCredit k CFBrokenFrameDestination) (mapMaybe (origin g) row) SM.empty
       Right ({rights.origins := FromCall tags fields saved} c)
   where
@@ -324,6 +330,9 @@ inherit layouts original a r c = case original of
       (x, rest) <- projection (Result n)
       owner <- SM.lookup x names
       pure (u, owner, rest)
+
+    sameTag : KnownTag -> KnownTag -> Bool
+    sameTag x y = x.sumId == y.sumId && x.ctorId == y.ctorId
 
     tag : View -> RegionId -> (Spill table, UOpId) -> Maybe (UOpId, KnownTag)
     tag g region (f, u) = do
@@ -369,7 +378,7 @@ auditFrames layouts counted m linked loans = do
                                 then Just (g.fnId, index g) else Nothing) m.fns)
       need = SS.fromList (map (.original) (filter (needsOrigin graphs) rows))
       sources = foldl (collectSource suspended need) SM.empty (countedRows counted)
-  targets <- foldlM (\m, (orig, pair) => insertUnique (\_ => ErrUnverifiedCredit (fromMaybe (idAt 0) (head' (map (.site) rows))) CFBrokenFrameDestination) orig pair m)
+  targets <- foldlM (\m, (site, orig, pair) => insertUnique (\_ => ErrUnverifiedCredit site CFBrokenFrameDestination) orig pair m)
                SM.empty (mapMaybe (target graphs) rows)
   claims <- foldlM (recordSite layouts sources targets graphs) SM.empty rows
   firstResult (\f => mapFst (ErrOwnershipInFunction f.graph.fnName) (audit claims (linkedSignatures linked) f))
@@ -387,9 +396,12 @@ auditFrames layouts counted m linked loans = do
       verifyRestored rights layouts sigs g facts ok
 
 export
-data FrameReceipt : {0 sigs : Callees} -> (0 linked : LinkedProof PhPostFrames imports m) ->
+data FrameReceipt : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 original : UIRModule} ->
+                    {0 counted : Counted table sigs original} -> (0 linked : LinkedProof PhPostFrames imports m) ->
                     (0 loans : FrameLoans table sigs original counted m) -> Type where
-  Paid : {0 sigs : Callees} -> (0 ok : auditFrames table counted m linked loans = Right ()) -> FrameReceipt linked loans
+  Paid : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 original : UIRModule} ->
+         {0 counted : Counted table sigs original} -> {0 linked : LinkedProof PhPostFrames imports m} ->
+         {0 loans : FrameLoans table sigs original counted m} -> (0 ok : auditFrames table counted m linked loans = Right ()) -> FrameReceipt linked loans
 
 export
 verifyFrameCredits : {0 sigs : Callees} -> (layouts : LayoutTable) -> (counted : Counted layouts sigs original) -> (m : UIRModule) ->

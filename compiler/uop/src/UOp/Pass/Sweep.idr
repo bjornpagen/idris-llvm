@@ -24,6 +24,8 @@ import UOp.Op
 import public UOp.Pass.Body
 import UOp.Pass.Carrier
 import UOp.Pass.ExpandReuse
+import UOp.Pass.FrameCycles
+import UOp.Pass.FrameCredits
 import UOp.Pass.Transition
 import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
@@ -2763,6 +2765,12 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
     (0 exact : pruneDispatch m = Right r) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m r)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m r)
+  Framed : {0 src : SourceGraph hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
+    (0 prior : LinkedProof PhPostTRMC imports m) ->
+    (0 credits : Counted table (linkedSignatures prior) m) ->
+    (0 loans : FrameLoans table (linkedSignatures prior) m credits out) ->
+    (0 checked : LinkedProof PhPostFrames imports out) -> (0 paid : FrameReceipt checked loans) ->
+    Revision src (Just table) (Just table) PhPostTRMC PhPostFrames m out
   ReusedCells : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->
     {0 table : LayoutTable} -> {0 r : BodyRevision NoShallow m.fns} ->
     (0 input : LinkedProof PhPostMemory imports m) ->
@@ -2824,6 +2832,7 @@ export
 0 revisionRoots : {0 x, y : UIRModule} -> Revision src pl0 pl1 p q x y -> y.roots = x.roots
 revisionRoots (Still _) = Refl
 revisionRoots (Pruned {m=MkUIRModule _ _ _ _ _} _ _ _) = Refl
+revisionRoots (Framed _ _ loans _ _) = frameRoots loans
 revisionRoots (ReusedCells {m=MkUIRModule _ _ _ _ _} _ _ _ _ _) = Refl
 revisionRoots (CarrierImage _ _ step) = carrierRoots step
 revisionRoots (Chain l r) = trans (revisionRoots r) (revisionRoots l)
@@ -2843,6 +2852,15 @@ export
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m r)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m r)
 pruneRevision = Pruned
+
+export
+0 frameRevision : {0 src : SourceGraph hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
+    (0 prior : LinkedProof PhPostTRMC imports m) ->
+    (0 credits : Counted table (linkedSignatures prior) m) ->
+    (0 loans : FrameLoans table (linkedSignatures prior) m credits out) ->
+    (0 checked : LinkedProof PhPostFrames imports out) -> (0 paid : FrameReceipt checked loans) ->
+    Revision src (Just table) (Just table) PhPostTRMC PhPostFrames m out
+frameRevision = Framed
 
 export
 0 cellRevision : {0 src : SourceGraph hw imports} -> {0 m : UIRModule} ->

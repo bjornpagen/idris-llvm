@@ -18,11 +18,25 @@ import UOp.Pass.Layout
 import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
 import UOp.Pass.STTables
-import UOp.Pass.StaticPromote
 import UOp.Pass.TailLoop
 
 %hide Prelude.(>>)
 %default total
+
+||| A static cell is a closed constant expression. Traverse a cut's lexical
+||| prefix backwards to close the needed set over its fields. The returned
+||| cells run in definition order, with their literals marked in needed.
+export
+staticDependencies : (UOpId -> ST s (Maybe UOpNode)) -> STSet UOpId s -> List UOpId -> ST s (List UOpNode)
+staticDependencies nodeAt needed spine = do
+  cells <- newSTRef []
+  forEachST (reverse spine) (\u => do
+    True <- testBitST needed u | False => pure ()
+    Just n <- nodeAt u | Nothing => pure ()
+    whenST (n.op == OpCon && isImmortalVal n) $ do
+      forEachST n.src (setBitST needed)
+      modifySTRef cells (n ::))
+  readSTRef cells
 
 -- Only a nullary singleton can be reconstructed by CAtom. The empty
 -- type and products of Unit keep their SSA byte across a suspension.

@@ -243,11 +243,12 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
       Element credits countedExactly <- recorded (uncurry ErrSpecialized) (verifySpecializations layouts counted valid)
       let 0 memory : MemoryPath src layouts (linkedSignatures valid) ready counted credits =
             Accounted (MkVerifiedModule owned checked) mem unique charged edited reuse verified balanced loops valid countedExactly
-      Revised (frames ** (fs, loans)) split <- mapFst ErrFrames (runFrameCyclePlanningWithStats src counted layouts credits)
+      (frames ** (fs, loans)) <- mapFst ErrFrames (runFrameCyclePlanningWithStats counted layouts credits)
       final <- mapFst (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
       paid <- mapFst (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits layouts credits frames final loans)
       settled <- mapFst ErrDirectResult (checkDirectReturns returns frames loans memory paid)
-      let 0 full = compose preMem (compose (directMemory settled) split)
+      let 0 split = frameRevision valid credits loans final paid
+          0 full = compose preMem (compose (directMemory settled) split)
       Right (Sealed layouts plan planExact (linkedSignatures valid) ready counted credits
                     (MkVerifiedModule frames final) (computeUnsizedCtors layouts frames) (frameRoles loans) memory full (totals ts fs) (log ++ tNotes))
 
