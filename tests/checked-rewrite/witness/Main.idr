@@ -93,7 +93,7 @@ isRejectKind k = hasReject (== k)
 nestSPat : Name -> Nat -> FOPat -> FOPat
 nestSPat n k p = index k (iterate (\x => pCon n [] [x]) p)
 expectedPureCount, expectedAdmCount, expectedW5Count, expectedTotalCount : Nat
-expectedPureCount = 11; expectedAdmCount = 41; expectedW5Count = 16; expectedTotalCount = 68
+expectedPureCount = 11; expectedAdmCount = 44; expectedW5Count = 16; expectedTotalCount = 71
 
 w5Labels : List String
 w5Labels =
@@ -234,6 +234,11 @@ fixtures = unlines $
   , "secondLaw : (0 a, b : Type) -> (x : a) -> (y : b) -> keepSecond a b x y = y"
   , "secondLaw a b x y = Refl"
   , "peelLaw : (x : NatT) -> peelN x = mirrorN x", "peelLaw x = Refl"
+  , "interface DictT a where", "  constructor MkDictT", "  slotT : a", "  invokeT : DictT a -> a"
+  , "total", "readT : DictT NatT => NatT", "readT = slotT"
+  , "covering", "applyT : DictT NatT -> NatT", "applyT (MkDictT x f) = f (MkDictT x f)"
+  , "mixedLaw : (x : NatT) -> peelN x = mirrorN x"
+  , "mixedLaw ZT = peelLaw ZT", "mixedLaw (ST n) = assert_total (peelLaw (ST n))"
   , "flipB : BoolT -> BoolT", "flipB BT = BF", "flipB BF = BT"
   , "cond : (x : BoolT) -> (0 p : flipB x = x) -> flipB (flipB x) = x"
   , "cond BT p = Refl", "cond BF p = Refl"
@@ -335,6 +340,17 @@ fixtureWorld = do
 admit : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
         {auto ls : Ref LSt (LowerState world)} -> List String -> Core (Either RewriteReject CheckedRuleSet)
 admit ns = traverse mkN ns >>= admitRuleSet
+
+-- Inspect the actual reloaded dependency and termination verdict. Rejection
+-- alone would miss a dropped call edge masked by the assert_total reference.
+dependency : {auto c : Ref Ctxt Defs} -> String -> String -> Core (List RefUse, Bool, Terminating)
+dependency owner target = do
+  defs <- get Ctxt
+  Just gd <- lookupCtxtExact !(mkN owner) defs.gamma | Nothing => throw (InternalError owner)
+  n <- mkN target
+  refs <- for (refersTo gd) $ \(r, use) => pure (!(getFullName r), use)
+  calls <- traverse getFullName (unasserted gd)
+  pure (map snd (filter ((== n) . fst) refs), elem n calls, gd.totality.isTerminating)
 
 runImportWitnesses : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                      {auto ls : Ref LSt (LowerState world)} -> Core (List (String, Bool))
@@ -496,6 +512,11 @@ runCompilerNativeWitnesses zCtor = do
   resTy <- admit ["absentTy"]; resEmpty <- admit ["emptyLaw"]; resFamily <- admit ["familyLaw"]
   resHet <- admit ["het"]; resSpec <- admit ["spec"]; resLDup <- admit ["dupOnce"]
   resLDrp <- admit ["dropOnce"]; resADup <- admit ["dupMany"]; resEsc <- admit ["escapeLaw"]
+  field <- dependency "slotT" "MkDictT"
+  payload <- dependency "applyT" "MkDictT"
+  trustedPayload <- isProofTermTrusted (Ref fc0 Func !(mkN "applyT"))
+  mixed <- dependency "mixedLaw" "peelLaw"
+  resMixed <- admit ["mixedLaw"]
   resPart <- admit ["loopLaw"]; resNCov <- admit ["missingLaw"]; resDiv <- admit ["divLaw"]
   resFor <- admit ["foreignLaw"]; resHO <- admit ["higher"]; resExp <- admit ["expand"]
   resCyc <- admit ["fg", "gf"]; resOv <- admit ["ov1", "ov2"]; resK12D <- admit ["reentry"]
@@ -534,6 +555,14 @@ runCompilerNativeWitnesses zCtor = do
      , ("W2-neg8b partial/non-terminating proof rejected by Audit", isRejectKind RjUntrustedProof resPart)
      , ("W2-neg8c non-covering proof rejected by Audit", isRejectKind RjUntrustedProof resNCov)
      , ("W2-neg8d a total declaration cannot turn constant zero into identity", isRejectKind RjUnknownDecl resFalse)
+     , ("W2-pos9 nonpositive dictionary field read is total, with its pattern retained",
+        case field of ([PatternOnly], False, IsTerminating) => True; _ => False)
+     , ("W2-neg8e rebuilding the dictionary for self-application cannot prove termination",
+        case payload of ([LeafUse], True, NotTerminating _) => not trustedPayload; _ => False)
+     , ("W2-neg8f mixed calls retain both the call obligation and the assertion refusal",
+        case mixed of
+          ([BothUses], True, IsTerminating) => usesAssertion BothUses && isRejectKind RjUntrustedProof resMixed
+          _ => False)
      , ("W2-neg9a crashing primitive Div head rejected", hasReject (\case RjImpureHead n => show n == "prim__div_Int"; _ => False) resDiv)
      , ("W2-neg9b foreign head rejected by Audit", isRejectKind RjUntrustedProof resFor)
      , ("W2-neg10 higher-order binder rejected", isRejectKind (RjHigherOrderVar 0) resHO)
