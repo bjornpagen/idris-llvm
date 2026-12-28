@@ -644,32 +644,37 @@ LegalOp _ = ()
 LegalUse ConsumesUnique = Void
 LegalUse _ = ()
 
-data Admitted : (0 op : OpClass) -> (0 u : UniqueUse) -> (0 ex : Bool) -> (0 ret : Bool) -> (0 cnt : Nat) -> Type where
-  AdmitRetire : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) -> Admitted op u ex False 1
-  AdmitCopy   : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) -> Admitted op u ex ret cnt
+-- Retiring a single-use worker moves its body. Copying recursive bodies
+-- instead multiplies every path around the component, even from a caller
+-- outside it. A known constructor can still select just one arm.
+data Admitted : (0 op : OpClass) -> (0 u : UniqueUse) -> (0 ex : Bool) -> (0 ret : Bool) -> (0 cnt : Nat) -> (0 cyclic : Bool) -> Type where
+  AdmitRetire : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) -> Admitted op u ex False 1 cyclic
+  AdmitCopy   : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) -> Admitted op u ex ret cnt False
 
 admitUse : (op : OpClass) -> ScopeShape -> (0 allowed : LegalUse u) ->
-           (tail, ret : Bool) -> (cnt : Nat) -> Either OptDeclineReason (Admitted op u True ret cnt)
-admitUse HardBlocked _ _ _ _ _ = Left DeclInlineSingleUseBlock
-admitUse SoftBlocked _ use True False 1 = Right (AdmitRetire () use Refl)
-admitUse SoftBlocked _ _ _ _ _ = Left DeclInlineHasBlockOp
-admitUse SingleDelay _ use _ False _ = Right (AdmitCopy () use Refl)
-admitUse SingleDelay _ _ _ True _ = Left DeclInlineRetained
-admitUse _ HasScopedArgs _ False _ _ = Left DeclInlineHasJoin
-admitUse _ HasJoins _ False True _ = Left DeclInlineRetained
-admitUse NonLeafClean _ use _ False 1 = Right (AdmitRetire () use Refl)
-admitUse LeafClean _ use _ False 1 = Right (AdmitRetire () use Refl)
-admitUse NonLeafClean _ _ False True _ = Left DeclInlineRetained
-admitUse NonLeafClean _ use _ _ _ = Right (AdmitCopy () use Refl)
-admitUse LeafClean _ use _ _ _ = Right (AdmitCopy () use Refl)
+           (tail, ret : Bool) -> (cnt : Nat) -> (cyclic : Bool) -> Either OptDeclineReason (Admitted op u True ret cnt cyclic)
+admitUse HardBlocked _ _ _ _ _ _ = Left DeclInlineSingleUseBlock
+admitUse SoftBlocked _ use True False 1 _ = Right (AdmitRetire () use Refl)
+admitUse SoftBlocked _ _ _ _ _ _ = Left DeclInlineHasBlockOp
+admitUse SingleDelay _ _ _ False _ True = Left DeclInlineSelfRec
+admitUse SingleDelay _ use _ False _ False = Right (AdmitCopy () use Refl)
+admitUse SingleDelay _ _ _ True _ _ = Left DeclInlineRetained
+admitUse _ HasScopedArgs _ False _ _ _ = Left DeclInlineHasJoin
+admitUse _ HasJoins _ False True _ _ = Left DeclInlineRetained
+admitUse NonLeafClean _ use _ False 1 _ = Right (AdmitRetire () use Refl)
+admitUse LeafClean _ use _ False 1 _ = Right (AdmitRetire () use Refl)
+admitUse NonLeafClean _ _ False True _ _ = Left DeclInlineRetained
+admitUse _ _ _ _ _ _ True = Left DeclInlineSelfRec
+admitUse NonLeafClean _ use _ _ _ False = Right (AdmitCopy () use Refl)
+admitUse LeafClean _ use _ _ _ False = Right (AdmitCopy () use Refl)
 
-admitWholeBody : (info : FnInlineInfo) -> (tail, ret : Bool) -> (cnt : Nat) ->
-                 Either OptDeclineReason (Admitted info.opClass info.uniqueUse info.hasExitVal ret cnt)
-admitWholeBody (MkFnInlineInfo HardBlocked _ _ _ _ _) _ _ _ = Left DeclInlineSingleUseBlock
-admitWholeBody (MkFnInlineInfo _ _ ConsumesUnique _ _ _) _ _ _ = Left DeclInlineRetained
-admitWholeBody (MkFnInlineInfo _ _ _ False _ _) _ _ _ = Left DeclInlineNoExitVal
-admitWholeBody (MkFnInlineInfo op sc NoUnique True _ _) t r c = admitUse op sc () t r c
-admitWholeBody (MkFnInlineInfo op sc Preserved True _ _) t r c = admitUse op sc () t r c
+admitWholeBody : (info : FnInlineInfo) -> (tail, ret : Bool) -> (cnt : Nat) -> (cyclic : Bool) ->
+                 Either OptDeclineReason (Admitted info.opClass info.uniqueUse info.hasExitVal ret cnt cyclic)
+admitWholeBody (MkFnInlineInfo HardBlocked _ _ _ _ _) _ _ _ _ = Left DeclInlineSingleUseBlock
+admitWholeBody (MkFnInlineInfo _ _ ConsumesUnique _ _ _) _ _ _ _ = Left DeclInlineRetained
+admitWholeBody (MkFnInlineInfo _ _ _ False _ _) _ _ _ _ = Left DeclInlineNoExitVal
+admitWholeBody (MkFnInlineInfo op sc NoUnique True _ _) t r c cyc = admitUse op sc () t r c cyc
+admitWholeBody (MkFnInlineInfo op sc Preserved True _ _) t r c cyc = admitUse op sc () t r c cyc
 
 -- Keyed on canonical `(callerSpecKey, calleeSpecKey, armKey)` so newly minted
 -- duplicate IDs cannot bypass history AND distinct specialized workers (`L`/`R`)
@@ -684,6 +689,7 @@ record STInlineEnv (0 s : Type) where
   conOriginsRef : STRef s (SM.SortedMap FnId (SM.SortedMap UOpId OrigConId))
   fnsTbl : STMap FnId s (Function PhPostDefunc declared)
   fixed : STSet FnId s
+  recursive : STSet FnId s
   pinned : STSet FnId s
   retainedBase : VisitedView FnId s
   callCountTbl : STMap FnId s Nat
@@ -755,7 +761,8 @@ sweepCaller env i = do
         True <- originalSite scope u | False => pure ()
         count <- lookupNatMapOr env.callCountTbl ci 0
         retained <- isRetainedST env ci
-        let whole = admitWholeBody info tail retained count
+        cyclic <- testBitST env.recursive ci
+        let whole = admitWholeBody info tail retained count cyclic
         choiceAt <- case whole of
           Right (AdmitRetire _ _ _) => pure (Just (Body True))
           Right (AdmitCopy _ _ _) => pure (Just (Body False))
@@ -773,13 +780,15 @@ sweepCaller env i = do
             label = (callerKey, specKeyOf env cal, armKey)
             usedNodes = case choice of Body _ => cal.nodes; Arm _ _ pl => pl.armNodes
         prior <- readSTRef env.spentInlines
-        -- Never bypass spent-key history (Bug #9a); guard dropped actuals on ALL inlines (Bug #9c).
+        -- The drop check scans the selected body. A spent edge cannot
+        -- introduce new drops because it cannot splice again.
+        Nothing <- pure (SM.lookup label prior) | Just _ => note (OptDeclined DeclInlineHistorySeen)
         safeDrops <- allListST (\(param, actual) =>
           if param.argMode == Borrow || any (\nd => elem param.argId nd.src) usedNodes then pure True
           else case !(indexedNode scope actual) of
             Nothing => pure (independentValue param.argTy && param.argMode /= Unique)
             Just nd => pure (independentValue nd.ty && param.argMode /= Unique && nodeDroppable nd)) (zip root.args n.src)
-        ifST (isNothing (SM.lookup label prior) && safeDrops) (do
+        ifST safeDrops (do
           mEdit <- case choice of
             Body _ => spliceAt scope cal n cal.root Nothing
             Arm _ entry pl => spliceAt scope cal n entry (Just pl)
@@ -803,7 +812,7 @@ sweepCaller env i = do
           modifySTRef env.spentInlines (SM.insert label ())
           modifySTRef env.novelSpent S
           writeSTRef changed True
-          publish scope edit) (note (OptDeclined DeclInlineHistorySeen))
+          publish scope edit) (note (OptDeclined DeclInlineRetained))
   forEachST f.regions (\r => forEachST r.stmts visit >> visit r.term)
   did <- readSTRef changed
   if not did then pure (Right False) else do
@@ -865,11 +874,13 @@ inlineRound noteCfg plan (pinned, priorSpent) = runST (\s => do
       edges <- callEdgesST mod
       retainedBase <- carriersST hasUniqueSumParam mod edges
       components <- callComponentsST edges
+      recursive <- newSTBitSet mod.nextFn
+      forRecursiveST edges components (setBitST recursive)
       j0 <- readSTRef j0Ref
       stats <- newSTRef ({ joinsSimplified := j0 } plan.stats)
       spentRef <- newSTRef priorSpent
       novelRef <- newSTRef (the Nat 0)
-      let env = MkSTInlineEnv mod.roots mod.nextFn plan.rows plan.program.declared plan.origins conOriginsRef table fixed pinnedSet retainedBase
+      let env = MkSTInlineEnv mod.roots mod.nextFn plan.rows plan.program.declared plan.origins conOriginsRef table fixed recursive pinnedSet retainedBase
                   !(newSTTable mod.nextFn) !(newSTTable mod.nextFn) stats !(newOptNoteLog noteCfg) spentRef novelRef
       forEachST plan.fixed (setBitST fixed)
       forEachST pinned (setBitST pinnedSet)

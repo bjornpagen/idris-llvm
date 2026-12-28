@@ -404,6 +404,14 @@ export
 callComponentsST : CallEdges s m -> ST s (List (List FnId))
 callComponentsST (Calls edges) = idComponentsST edges
 
+-- Singletons are recursive exactly when they have a self-edge.
+export
+forRecursiveST : CallEdges s m -> List (List FnId) -> (FnId -> ST s ()) -> ST s ()
+forRecursiveST edges components visit =
+  forEachST components $ \case
+    [u] => whenST (elem u !(calleesST edges u)) (visit u)
+    comp => forEachST comp visit
+
 export
 carriersST : (FnGraph -> Bool) -> (m : UIRModule) -> CallEdges s m -> ST s (VisitedView FnId s)
 carriersST asks m edges = case filter asks m.fns of

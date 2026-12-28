@@ -127,36 +127,39 @@ clone callee curR entryR args arm site startN startR = do
     True <- pure (not binding || dropRet || maybe False (\t => t.op == OpTailCall) mEntryTerm) | False => pure Nothing
     nextNRef <- newSTRef startN
     forEachST addedRgns (\r => forEachST r.args (\a => allotST nextNRef >>= insertST nMap a.argId))
-    added <- newSTVec (length candNodes)
-    originPairs <- newSTVec (length candNodes)
-    forEachST candNodes (\n => unlessST (!(containsST nMap n.nodeId) || (dropRet && n.nodeId == entryTermId)) $ do
-      i <- allotST nextNRef
-      insertST nMap n.nodeId i
-      ignore (pushSTVec originPairs (n.nodeId, i))
-      ignore (pushSTVec added n))
-    let move = \n => do
+    -- Assign in source order, then relocate the reversed worklist onto
+    -- both outputs. The relocated id is the origin's exact destination.
+    added <- foldListST (\rev, n =>
+      ifST (!(containsST nMap n.nodeId) || (dropRet && n.nodeId == entryTermId)) (pure rev) $ do
+        i <- allotST nextNRef
+        insertST nMap n.nodeId i
+        pure (n :: rev)) [] candNodes
+    let move : List UOpNode -> List UOpNode -> List (UOpId, UOpId) -> ST s (Maybe (List UOpNode, List (UOpId, UOpId)))
+        move [] out pairs = pure (Just (out, pairs))
+        move (n :: ns) out pairs = do
           let src = if !(testBitST cloneCBits n.nodeId) then rehomeNode entryR n else n
           Right nd <- relocateNodeST nMap rMap src | Left _ => pure Nothing
-          pure $ Just $ case (site, n.nodeId == entryTermId, nd.instr) of
-            (BindCall ty, True, InstTailCall nm) => (mkStmtNode nd.nodeId ty nd.home nd.src (InstCall nm)).node
-            _ => nd
+          let emitted = case (site, n.nodeId == entryTermId, nd.instr) of
+                (BindCall ty, True, InstTailCall nm) => (mkStmtNode nd.nodeId ty nd.home nd.src (InstCall nm)).node
+                _ => nd
+          move ns (emitted :: out) ((n.nodeId, nd.nodeId) :: pairs)
         retain = \rn => ifST (null fieldSubst) (pure rn) $
           map (retainBindings rn) (filterListST (map not . containsST fSubstTbl) rn.stmts)
     next <- readSTRef nextNRef
-    mAddedNodes <- toListSTVec added >>= mapStrictST move
+    mAddedNodes <- move added [] []
     mFixedRgns <- mapCheckedST (\rn => retain rn >>= relocateRegionST nMap rMap) addedRgns
     entry <- retain cEntry
     mEst0 <- mapStrictST (lookupST nMap) entry.stmts
     mDecls <- mapStrictST (\(i, r) => map (map (i,)) (lookupST rMap r)) entry.decls
     case (mAddedNodes, mFixedRgns, mEst0, mDecls) of
-      (Just addedNodes, Right fixedRgns, Just est0, Just decls) => do
+      (Just (addedNodes, originPairs), Right fixedRgns, Just est0, Just decls) => do
         Just mapped <- (case (dropRet, map (.src) mEntryTerm) of
           (True, Just [v]) => lookupST nMap v
           (False, _) => lookupST nMap entryTermId
           _ => pure Nothing) | Nothing => pure Nothing
         Right items <- pure (orderedSpine ({ stmts := if binding && not dropRet then est0 ++ [mapped] else est0, decls := decls } entry))
           | Left _ => pure Nothing
-        pure (Just (Cloned addedNodes fixedRgns items mapped next !(toListSTVec originPairs)))
+        pure (Just (Cloned addedNodes fixedRgns items mapped next originPairs))
       _ => pure Nothing
 
 data Cursor = AtCut (List SpineItem) (List SpineItem)
@@ -185,25 +188,16 @@ record BodyIndex (0 s : Type) where
   pending    : STRef s (List UOpNode)
   readers    : STMap UOpId s (List UOpId)
   seen       : STMap UOpId s ()
-  calls      : STRef s (SM.SortedMap FnId Nat)
+  ancestors  : STRef s (Maybe (Nat, STSet RegionId s))
   retired    : STSet UOpId s
   nextNode   : STRef s (Bound Definitions)
   nextRegion : STRef s (Bound Regions)
-
-account : BodyIndex s -> UOpNode -> (Nat -> Nat) -> ST s ()
-account ix n f = whenJustST (directCall n) (\ct =>
-  modifySTRef ix.calls (\m => SM.insert ct.callee (f (fromMaybe 0 (SM.lookup ct.callee m))) m))
-
-indexSources : BodyIndex s -> UOpNode -> ST s ()
-indexSources ix n = do
-  indexReaders ix.readers n
-  account ix n S
 
 requireReaders : BodyIndex s -> ST s ()
 requireReaders ix = do
   pending <- readSTRef ix.pending
   unlessST (null pending) $ do
-    forEachST pending (indexSources ix)
+    forEachST pending (indexReaders ix.readers)
     writeSTRef ix.pending []
 
 export
@@ -218,7 +212,7 @@ indexBody g = do
     !(newSTRef g.nodes)
     !(newSTTable n)
     !(newSTTable n)
-    !(newSTRef SM.empty)
+    !(newSTRef Nothing)
     !(newSTBitSet n)
     !(newSTRef n)
     !(newSTRef rCap))
@@ -235,7 +229,15 @@ export
 indexedConstructor : BodyIndex s -> RegionId -> UOpId -> ST s (Maybe (Nat, Nat, List UOpId))
 indexedConstructor ix r u = do
   rCap <- readSTRef ix.nextRegion
-  rVis <- newSTBitSet rCap
+  -- An ancestry walk clears every mark before returning. Splicing can
+  -- extend the region numbering between walks, never during one.
+  cached <- readSTRef ix.ancestors
+  rVis <- case cached >>= (\(size, bits) => toMaybe (size == rCap.size) bits) of
+    Just bits => pure bits
+    Nothing => do
+      bits <- newSTBitSet rCap
+      writeSTRef ix.ancestors (Just (rCap.size, bits))
+      pure bits
   findKnownConST rCap rVis ix.nodes ix.regions r u
 
 liveReaders : BodyIndex s -> UOpId -> ST s (List UOpId)
@@ -412,11 +414,10 @@ publish : BodyIndex s -> Splice -> ST s ()
 publish ix edit = do
   let old = edit.removed.nodeId
   setBitST ix.retired old
-  account ix edit.removed pred
   deleteST ix.readers old
   whenJustST edit.substitute (\(v, users) =>
     unlessST (null users) (modifyST ix.readers v (\xs => Just (users ++ fromMaybe [] xs))))
-  commitRows ix.nodes nodeId (indexSources ix) (Just old) edit.changed edit.added
+  commitRows ix.nodes nodeId (indexReaders ix.readers) (Just old) edit.changed edit.added
   insertST ix.spines edit.owner.rgnId edit.cut
   commitRows ix.regions rgnId (\_ => pure ()) Nothing (edit.owner :: edit.written) []
   modifySTRef ix.nextRegion (\b => spanning (.rgnId) b edit.written)

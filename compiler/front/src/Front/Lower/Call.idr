@@ -879,20 +879,18 @@ ioResult word tys raw = do
       let (Ref _ (TyCon _) io, [inner]) = unwindApp !(normaliseHead rest) | _ => pure Nothing
       pure (if classifyTyConName !(toFullNames io) == Just STIORes then Just inner else Nothing)
 
--- Only bypass construction of a fresh primitive closure when exactly
--- its linear World remains. No already executed result qualifies.
+-- Instantiate the actual prefix: an erased element type can still occur
+-- in the result. Only a fresh action with exactly its linear World left qualifies.
 export
-primitiveAction : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> SourceCall world -> Nat -> Core Bool
-primitiveAction call count = do
-  let Just (FnHook hook) = knownCall call | _ => pure False
-  if isDirectPrimIOHook hook then remaining count call.callee.type else pure False
-  where
-    remaining : Nat -> ClosedTerm -> Core Bool
-    remaining Z ty = isJust <$> ioResult IntType [] ty
-    remaining (S k) ty = do
-      Bind _ _ (Pi {}) cod <- normaliseHead ty | _ => pure False
-      Just rest <- pure (shrink cod (Drop Refl)) | _ => pure False
-      remaining k rest
+primitiveAction : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> LowerState world ->
+                  Name -> List (Term vars) -> LocalEnv vars -> Core (Maybe (SourceCall world))
+primitiveAction st n supplied env = do
+  Just (Right call) <- resolveCall st !(toFullNames n) | _ => pure Nothing
+  let Just (FnHook hook) = knownCall call | _ => pure Nothing
+  True <- pure (isDirectPrimIOHook hook) | _ => pure Nothing
+  Just past <- typePast True call.callee.type supplied env | _ => pure Nothing
+  Just _ <- ioResult IntType [] (restOf past) | _ => pure Nothing
+  pure (Just call)
 
 ioSignature : {auto c : Ref Ctxt Defs} -> PrimType -> List Ty -> Ty -> ClosedTerm -> Core Bool
 ioSignature word tys ret raw = do

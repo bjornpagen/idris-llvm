@@ -190,6 +190,32 @@ export
 inlined : UIRModule -> Tested (UIRModule, FnGraph, InlineStats)
 inlined m = map fst (refined m)
 
+-- Both parity workers have an outside caller and a backedge. Only the relay
+-- on the even-to-odd edge can disappear without copying a recursive body.
+sharedCycle : Tested String
+sharedCycle = do
+  let arg = [MkBlockArg 0 i64Ty Borrow]
+      worker : FnId -> String -> Integer -> FnId -> FnGraph
+      worker fn name base next = MkFnGraph fn name i64Ty 0
+        (swRecHead 1 0 (retN 5 1 4) 6 ++
+          [cI64 4 1 base, (mkTermNode 8 2 [7] (InstTailCall next)).node])
+        [fnRoot arg [] 3, swArm 1 0 [] 5, swArm 2 0 [] 8]
+      relay = MkFnGraph 2 "relay" i64Ty 0 [(mkTermNode 1 0 [0] (InstTailCall 1)).node] [fnRoot arg [] 1]
+      entry = MkFnGraph 3 "parity" i64Ty 0
+        [ bindNode 2 i64Ty 0 [0] (InstCall 0), bindNode 3 i64Ty 0 [1] (InstCall 1)
+        , bindNode 4 i64Ty 0 [2, 3] (InstAlu AluSub), retN 5 0 4 ]
+        [fnRoot twoInts [2, 3] 5]
+  (m, root, stats) <- inlined (moduleOf entry.fnId [] [] [worker 0 "even" 1 2, worker 1 "odd" 0 0, relay, entry])
+  let [a,b] = filter (\f => f.fnId /= root.fnId) m.fns | _ => Left (Broken "expected two shared parity workers")
+  let calls = mapMaybe directCall root.nodes
+      linked : FnGraph -> FnGraph -> Bool
+      linked = \f, g => elem (MkCallTarget DirectCall f.fnId) calls &&
+                        mapMaybe directCall f.nodes == [MkCallTarget TailCall g.fnId]
+  values <- traverse (\(x,y) => eval m root [signed x, signed y] emptyHeap) (the (List (Integer, Integer)) [(2,4),(3,5),(2,3)])
+  assertEq "Inlining retires a private relay while keeping both recursive workers shared"
+    (True, True, 2, 0, map signed [1, -1, 0])
+    (stats.tailCallsInlined > 0, linked a b && linked b a, length calls, countOp OpSwitch root, values)
+
 shared : UIRModule -> Tested (UIRModule, FnGraph, Nat)
 shared m = do
   src <- fixture (LibraryImage []) m.entryName m
@@ -410,6 +436,7 @@ runInlineAndStrWriterSuite = do
     | _ => Left (Broken "inlined division by zero must crash at its guard")
   c1 <- assertEq "Guarded leaf is inlined and preserves division by zero"
     (1, 0, signed 7) (st1.callsInlined, countOp OpCall f1, quotient)
+  cycle <- sharedCycle
 
   (m2, f2, _) <- inlined mkConEtaMod
   let (address, heap) = allocCell 0 0 [signed 11, signed 31] emptyHeap
@@ -504,4 +531,4 @@ runInlineAndStrWriterSuite = do
     (True, True)
     (refused badNested,
      case okNested of Right res => res.memStats.resetsInserted >= 2 && res.memStats.reusesPaired >= 2; _ => False)
-  Right [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c10a, c10b, c10c, c10d, c10e, c10f, c11, c12, c13]
+  Right [c1, cycle, c2, c3, c4, c5, c6, c7, c8, c9, c10, c10a, c10b, c10c, c10d, c10e, c10f, c11, c12, c13]

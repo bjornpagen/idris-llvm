@@ -641,7 +641,7 @@ mutual
             _ => fallback
           Just (FnHook hook) =>
             if isDirectPrimIOHook hook
-              then lowerHookAtDest m cb callFc call (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
+              then runHook callFc call args lenv
               else fallback
           Just _ => fallback
           Nothing => do
@@ -689,6 +689,11 @@ mutual
       fallback : Core (Either FrontErr (CallOut m))
       fallback = lowerExecFallback m cb fc lenv tm innerTy b0
 
+      runHook : {0 ws : Scope} -> FC -> SourceCall world -> List (Term ws) -> LocalEnv ws ->
+                Core (Either FrontErr (CallOut m))
+      runHook loc call args env =
+        lowerHookAtDest m cb loc call (args ++ [PrimVal loc WorldVal]) env innerTy b0
+
       execViaPartitioned : FC -> SourceCall world -> List (Term vars) -> List (Term vars) ->
                            Params -> List RtArg -> Core (Either FrontErr (CallOut m))
       execViaPartitioned loc call callArgs extraArgs params rtTerms =
@@ -713,16 +718,12 @@ mutual
                           finishCallDest m loc info ids innerTy b1
         case (actuals, info.paramTys) of
           ([RtExpr env action], [_]) => do
-            let (Ref _ Func n, supplied) = unwindApp action | _ => ordinary
+            let (Ref rfc Func n, supplied) = unwindApp action | _ => ordinary
             True <- pure (info.retTy == innerTy) | _ => ordinary
             st <- get LSt
             Just RunAction <- pure (SortedMap.lookup info.fnId st.actionFlows) | _ => ordinary
-            name <- toFullNames n
-            Just pCall <- fileCall name | Nothing => ordinary
-            Just (FnHook hook) <- pure (knownCall pCall) | _ => ordinary
-            True <- pure (isDirectPrimIOHook hook) | _ => ordinary
-            True <- primitiveAction pCall (length supplied) | _ => ordinary
-            lowerExecMode m cb loc env action innerTy b0
+            Just call <- primitiveAction st n supplied env | _ => ordinary
+            runHook (pickCallFc st loc rfc) call supplied env
           ([RtExpr env action, RtExpr scope (TDelay _ _ ty next)], [(_, Owned), (_, Owned)]) => do
             True <- pure (info.retTy == innerTy) | _ => ordinary
             st <- get LSt

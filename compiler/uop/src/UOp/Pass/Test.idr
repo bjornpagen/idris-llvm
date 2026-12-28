@@ -313,14 +313,8 @@ tableChecks = map pure $ assertEq "an id reads the row at its place, and none pa
     subsets [] = [[]]
     subsets (x :: xs) = subsets xs ++ map (x ::) (subsets xs)
 
-public export
-runPassSuite : Tested (List String)
-runPassSuite = do
-  closures <- closureChecks
-  layouts <- layoutChecks
-  tables <- tableChecks
-  opt <- runOptAndMemorySuite
-  inlineChecks <- runInlineAndStrWriterSuite
-  pipeline <- runTailAndPipelineSuite
-  wave3 <- runWave3Suite
-  Right (closures ++ layouts ++ tables ++ opt ++ inlineChecks ++ pipeline ++ wave3)
+export
+passSuites : List (Lazy (Tested (List String)))
+passSuites =
+  [ Delay closureChecks, Delay layoutChecks, Delay tableChecks, Delay runOptAndMemorySuite
+  , Delay runInlineAndStrWriterSuite, Delay runTailAndPipelineSuite, Delay runWave3Suite ]

@@ -10,6 +10,7 @@ import Data.Maybe
 import Data.Nat
 import Data.String
 import System
+import System.File
 import UOp.Arena
 import UOp.Bits
 import UOp.Check
@@ -614,13 +615,17 @@ contracts = do
                            b <- [0, 1, -1, 7, -9223372036854775808], f <- [False, True]]
   pure <$> assertEq "200 arithmetic inputs through the physical module" 200 (sum counts)
 
-run : Nat -> List (Lazy (Tested (List String))) -> IO ()
-run count [] = putStrLn ("ALL " ++ show count ++ " UOP CONTRACT CHECKS PASSED")
+-- One failed group invalidates the total without hiding independent results.
+run : Maybe Nat -> List (Lazy (Tested (List String))) -> IO ()
+run Nothing [] = exitFailure
+run (Just count) [] = putStrLn ("ALL " ++ show count ++ " UOP CONTRACT CHECKS PASSED")
 run count (group :: groups) = case force group of
-  Left err => do printLn err; exitFailure
+  Left err => do
+    ignore (fPutStrLn stderr (show err))
+    run Nothing groups
   Right reports => do
     traverse_ putStrLn reports
-    run (count + length reports) groups
+    run (map (+ length reports) count) groups
 
 covering
 main : IO ()
@@ -629,10 +634,13 @@ main = do
   putStrLn ""
   putStrLn "--- Lowered keep_odd_trmc ---"
   putStr (printFn (lowerToArena fnKeepOddTRMC))
-  [] <- runBoundsCheck | breaches => die (unlines ("FAIL: what sources may not say" :: map show breaches))
-  putStrLn "PASS: core String and Nat ceilings, and no text errors in any source"
-  run 1
-    [Delay checkPrimitives,
+  breaches <- runBoundsCheck
+  let policy = case breaches of
+        [] => Right ["PASS: core String and Nat ceilings, and no text errors in any source"]
+        _ => Left (Broken (unlines ("what sources may not say" :: map show breaches)))
+  run (Just 0) $
+    [Delay policy,
+     Delay checkPrimitives,
      Delay checkHostCalls,
      Delay checkCells,
      Delay checkArrays,
@@ -645,14 +653,14 @@ main = do
      Delay checkOwnership,
      Delay checkWire,
      Delay runHardwareChecks,
-     Delay contracts,
-     Delay runPassSuite,
-     Delay promotionChecks,
+     Delay contracts] ++
+    passSuites ++
+    [Delay promotionChecks,
      Delay runDivConstSuite,
      Delay runTailTrmcSuite,
-     Delay runScheduleTestSuite,
-     Delay (sequence runContractSuite),
-     Delay runDequantSimSuite,
+     Delay runScheduleTestSuite] ++
+    map (\check => Delay (map (\s => [s]) check)) runContractSuite ++
+    [Delay runDequantSimSuite,
      Delay runRouterSimSuite,
      Delay runPtxContractSuite,
      Delay runDropSpecSuite,

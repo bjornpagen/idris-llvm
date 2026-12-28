@@ -116,11 +116,8 @@ memoizePureCafs {hw} src done linked =
            whenST ((again || inLoop) && within end ci) (ignore (pushSTVec multiSeeds ci)))))
        edges <- callEdgesST mod
        inCycle <- newSTBitSet end
-       forEachST !(callComponentsST edges) (\comp => do
-         cyclic <- case comp of
-           [u] => map (elem u) (calleesST edges u)
-           _ => pure True
-         whenST cyclic (forEachST comp (\u => setBitST inCycle u >> whenST (within end u) (ignore (pushSTVec multiSeeds u)))))
+       forRecursiveST edges !(callComponentsST edges) (\u =>
+         setBitST inCycle u >> whenST (within end u) (ignore (pushSTVec multiSeeds u)))
        Right mayMultiView <- visitOnceCheckedST end !(toListSTVec multiSeeds) (\u => map (filter (within end)) (calleesST edges u))
          | Left _ => pure (Revised (Cached done.simplified 0) (unchanged linked))
        let sumTbl = keyIndex fst mod.sums
