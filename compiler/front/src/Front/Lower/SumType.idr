@@ -542,7 +542,7 @@ lookupIOBindFnVisited visited rawF = do
       let MkFC (PhysicalIdrSrc source) _ _ = decl.location | _ => pure False
       st <- get LSt
       True <- pure (nsAsModuleIdent ns == source && not (isUserFC st.userMods decl.location) && !(toFullNames decl.fullname) == n) | False => pure False
-      checkRigs False 4 2 3 decl.type
+      allPiArgs (\pos, rig, () => pure (if pos < 2 then isErased rig else isLinear rig)) decl.type (replicate 4 ())
 
     unwrapWrapperCon : {0 vs : Scope} -> Nat -> Term vs -> Core (Maybe (Term vs, Maybe Nat))
     unwrapWrapperCon actIdx tm = do
@@ -803,6 +803,37 @@ mutual
                     st.worldEq (stepAppliedAlias st.checkedWorld)
     Right <$> f raw
 
+  -- The layout key opens aliases under nested type constructors. Replay a
+  -- single reduction at the conflicting argument and lift its proof back
+  -- through exactly those applications, retaining every sibling argument.
+  stepConflict : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
+                 (raw : ClosedTerm) -> (decl : Declaration world gd) -> (args : List ClosedTerm) ->
+                 HeadDecl world raw args decl -> List ClosedTerm ->
+                 LowerM {world} (Maybe (next : ClosedTerm ** AliasStep world raw next))
+  stepConflict raw decl args hd keys = case clash 0 args keys of
+    Nothing => ok Nothing
+    Just (idx, target) => case checkMaybeEq (getAt idx args) of
+      Left _ => ok Nothing
+      Right (Element arg atIdx) =>
+        let liftStep : (next : ClosedTerm ** AliasStep world arg next) ->
+                       (next : ClosedTerm ** AliasStep world raw next)
+            liftStep (next ** step) = stepAliasArg raw decl args hd idx next atIdx step
+        in bindL (stepAppliedAliasW arg) $ \case
+          AliasReduced _ _ next step => ok (Just (liftStep (next ** step)))
+          AliasNotFunc => case tyConHead target of
+            Just (tn, subKeys) => bindL (resolveTyConHeadW arg) $ \case
+              Just (_ ** sub ** subArgs ** subHd) =>
+                if declarationName sub == tn
+                  then bindL (stepConflict arg sub subArgs subHd subKeys) (ok . map liftStep)
+                  else ok Nothing
+              Nothing => ok Nothing
+            Nothing => ok Nothing
+          _ => ok Nothing
+    where
+      clash : Nat -> List ClosedTerm -> List ClosedTerm -> Maybe (Nat, ClosedTerm)
+      clash i (a :: as) (k :: ks) = if rigidConflict a k then Just (i, k) else clash (S i) as ks
+      clash _ _ _ = Nothing
+
   resolveNamedDeclW : {0 world : CheckedWorld} -> (nm : Name) ->
                       LowerM {world} (Maybe (gd : GlobalDef ** decl : Declaration world gd ** NamedDecl world nm decl))
   resolveNamedDeclW nm = do
@@ -892,26 +923,32 @@ mutual
                             bindL (certifyField bMap (tn :: seen) seenAliases reg tbl fc pos unwrapped fTy) $ \innerEv =>
                               ok (FieldWrapper tdecl thd singleEq ddecl dcOk slotOk innerEv)
                     in trySlots [0, 1, 2, 3]
+        tryUndelayed : Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
+        tryUndelayed = case checkSumTy fTy of
+          Nothing => tryWrapper
+          Just (sid ** sumEq) => trySeqOrSum sid sumEq >>= \case
+            Right ev => ok ev
+            Left _ => do
+              Just info <- pure (lookupSumInfoReg sid reg) | Nothing => failEv "unknown sum"
+              Nominal keys <- pure info.origin | _ => tryWrapper
+              Right (Just (_ ** decl ** args ** hd)) <- resolveTyConHeadW fDom
+                | _ => failEv "unrecognized field domain"
+              True <- pure (info.tyName == declarationName decl) | False => tryWrapper
+              let key = (Right (declarationHandle decl), map termKey args)
+              False <- pure (elem key seenAliases) | True => failEv "cyclic nominal argument"
+              bindL (stepConflict fDom decl args hd keys) $ \case
+                Nothing => failEv "nominal sum argument mismatch"
+                Just (next ** step) =>
+                  bindL (certifyField bMap seen (key :: seenAliases) reg tbl fc pos next fTy) $ \innerEv =>
+                    ok (FieldFuncAlias step innerEv)
         tryFallback : Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
         tryFallback = case checkDelayed (stripWrap fDom) of
+          Nothing => tryUndelayed
           Just (_ ** _ ** inner ** delEq) => case fTy of
             TMemo innerTy =>
               bindL (certifyField bMap seen seenAliases reg tbl fc pos inner innerTy) $ \innerEv =>
                 ok (FieldDelayed delEq innerEv)
-            _ => case checkSumTy fTy of
-              Just (sid ** sumEq) => case tyConHead fDom of
-                Just _ => trySeqOrSum sid sumEq >>= \case
-                  Right ev => ok ev
-                  Left _   => tryWrapper
-                Nothing => tryWrapper
-              Nothing => tryWrapper
-          Nothing => case checkSumTy fTy of
-            Just (sid ** sumEq) => case tyConHead fDom of
-              Just _ => trySeqOrSum sid sumEq >>= \case
-                Right ev => ok ev
-                Left _   => tryWrapper
-              Nothing => tryWrapper
-            Nothing => tryWrapper
+            _ => tryUndelayed
         certifyCommonLeaves : (ls : List ClosedTerm) ->
                               Core (Either FrontErr (All (\leaf => FieldEvidence world reg bMap pos leaf fTy) ls))
         certifyCommonLeaves [] = ok []
