@@ -42,14 +42,18 @@ record RewriteStats where
   constructor MkRewriteStats
   folded, csed, guardsEliminated, switchesFolded, dced : Nat
 
-public export Eq RewriteStats where
-  a == b = a.folded == b.folded && a.csed == b.csed && a.guardsEliminated == b.guardsEliminated
-        && a.switchesFolded == b.switchesFolded && a.dced == b.dced
+public export
+Eq RewriteStats where
+  a == b =
+    a.folded == b.folded && a.csed == b.csed && a.guardsEliminated == b.guardsEliminated &&
+    a.switchesFolded == b.switchesFolded && a.dced == b.dced
 
-public export Show RewriteStats where
-  show s = "RewriteStats{folded=" ++ show s.folded ++ ", csed=" ++ show s.csed
-        ++ ", guards=" ++ show s.guardsEliminated ++ ", switches=" ++ show s.switchesFolded
-        ++ ", dced=" ++ show s.dced ++ "}"
+public export
+Show RewriteStats where
+  show s =
+    "RewriteStats{folded=" ++ show s.folded ++ ", csed=" ++ show s.csed ++
+    ", guards=" ++ show s.guardsEliminated ++ ", switches=" ++ show s.switchesFolded ++
+    ", dced=" ++ show s.dced ++ "}"
 
 zeroRewriteStats : RewriteStats
 zeroRewriteStats = MkRewriteStats 0 0 0 0 0
@@ -66,10 +70,12 @@ record ScalarSplitStats where
 zeroScalarSplitStats : ScalarSplitStats
 zeroScalarSplitStats = MkScalarSplitStats 0 0
 
-public export Eq ScalarSplitStats where
+public export
+Eq ScalarSplitStats where
   a == b = a.paramsSplit == b.paramsSplit && a.callsRewritten == b.callsRewritten
 
-public export Show ScalarSplitStats where
+public export
+Show ScalarSplitStats where
   show s = "ScalarSplit{params=" ++ show s.paramsSplit ++ ", calls=" ++ show s.callsRewritten ++ "}"
 
 public export

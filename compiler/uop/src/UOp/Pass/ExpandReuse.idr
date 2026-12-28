@@ -3,6 +3,7 @@
 ||| Expand reset/reuse and check its branch-local ownership transfers.
 module UOp.Pass.ExpandReuse
 
+import Array
 import Concurrent.Parallel
 import Data.Bits
 import Data.Either
@@ -55,13 +56,12 @@ noDeadOrCellRefST layouts st xId kt absorbed = allListST (allListST live . (.src
     live u = do
       let False = u == xId | True => pure False
       Just (i, ty) <- fieldIdxOfCellST st xId kt u | Nothing => pure True
-      pure (not (isTrackedLayoutTy ty layouts) ||
-            maybe False (\t => t.projectionId == u) (transferred i absorbed))
+      pure (not (isTrackedLayoutTy ty layouts) || transferred i absorbed == Just u)
 
 cloneFlatSliceST : RegionId -> List UOpNode -> List (UOpId, UOpId) -> EditST s -> ST s (STMap UOpId s UOpId)
 cloneFlatSliceST dstR nodes initPairs st = do
   nMap <- fromListNatMap !(nodeBoundST st) initPairs
-  forEachST nodes (numberValueST st.arena.nextNode nMap . (.nodeId))
+  forEachST nodes (numberClone st nMap . (.nodeId))
   forEachST nodes (\nd => do
     nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId
     putNodeST st (relabelNode nid dstR nd !(remapIdsST nMap nd.src)))
@@ -87,7 +87,7 @@ noEscapeST : EditST s -> Bound Definitions -> List UOpId -> List UOpNode -> List
 noEscapeST st cap ids ps post allowed = do
   cloned <- makeCloneBitsST cap ids ps
   -- A scheduled pure node is also a use by the continuation itself.
-  False <- anyInBitSetST cloned post | True => pure False
+  False <- anyListST (testBitST cloned) post | True => pure False
   let checkUser : UOpId -> ST s Bool
       checkUser u = do
         False <- testBitST cloned u | True => pure True
@@ -157,9 +157,9 @@ findCellST stage layouts st nCap rCap rn = go [] rn.stmts
         tryCrossSubtree sid x kt pre rest absorbed
       SpecializeDrops => do
         let fields = ctorFields kt.ctor
-        let True = any (\sl => isTrackedLayoutTy sl.ty layouts) fields &&
-                   (not (isNil absorbed) || (not (any (\sl => sl.ty == TSum kt.sumId) fields) && sumKind kt.sumInfo /= Single))
-              | False => pure Nothing
+        let True = any (\sl => isTrackedLayoutTy sl.ty layouts) fields | False => pure Nothing
+        let False = isNil absorbed && (any (\sl => sl.ty == TSum kt.sumId) fields ||
+                        case sumKind kt.sumInfo of Single => True; _ => False) | True => pure Nothing
         map (map (\tail => PlanDrop sid x kt pre tail absorbed)) (planTailST st rn pre rest Nothing)
 
     cell : UOpNode -> Maybe UOpId
@@ -204,8 +204,8 @@ cloneSubtreeArmST isHot resetId kt rn armR (Cloned midIds nodes _) descRgns tokH
   let skipCold : UOpNode -> Bool; skipCold n = not isHot && n.instr == InstDrop DropMaybeToken && n.src == [resetId]
       keptNodes = if isHot then nodes else filter (not . skipCold) nodes
   nMap <- fromListNatMap nCap (if isHot then [(resetId, tokHot)] else [])
-  forEachST keptNodes (numberValueST st.arena.nextNode nMap . (.nodeId))
-  forEachST descRgns (\r => forEachST r.args (numberValueST st.arena.nextNode nMap . argId))
+  forEachST keptNodes (numberClone st nMap . (.nodeId))
+  forEachST descRgns (\r => forEachST r.args (numberClone st nMap . argId))
   forEachST keptNodes (\nd => do
     nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home
     let copyNode = do ss <- remapSrcM (\u => lookupNatMapOr nMap u u) nd.src

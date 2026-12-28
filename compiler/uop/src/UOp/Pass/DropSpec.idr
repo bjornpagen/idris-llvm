@@ -119,6 +119,9 @@ initEditST fg = do
 public export freshNodeIdST : EditST s -> ST s UOpId
 freshNodeIdST st = allotST st.arena.nextNode
 
+export numberClone : EditST s -> STMap UOpId s UOpId -> UOpId -> ST s ()
+numberClone st = numberValueST st.arena.nextNode
+
 public export freshStmtNodeST : EditST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
                                 {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
                                 {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
