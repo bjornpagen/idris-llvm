@@ -558,19 +558,14 @@ takeAllUnwalked u
              SortedMap Namespace UnimportedModule
     walked ms (ns, _) = insert ns Walked ms
 
-||| Adds the definitions of a module walked, each by its full name; a name
-||| held already keeps what it holds.
-export
-addWalked : List (Name, ContextEntry) -> Unimported -> Unimported
-addWalked defs
-    = { definitions $= \ds => foldl (\held, (n, entry) => NameMap.insertWith (\_, old => old) n entry held) ds defs }
-
 ||| Applies the result of walking an unimported module: installs its
-||| definitions and registers any further unimported modules it reached.
+||| definitions without replacing an existing one, and registers any
+||| further unimported modules it reached.
 export
 applyWalked : WalkedModule -> Unimported -> Unimported
 applyWalked (MkWalkedModule defs reached) u
-    = foldl (\acc, (ns, w) => reachUnimported ns w acc) (addWalked defs u) reached
+    = let held = foldl (\ds, (n, entry) => NameMap.insertWith (\_, old => old) n entry ds) u.definitions defs in
+      foldl (\acc, (ns, w) => reachUnimported ns w acc) ({ definitions := held } u) reached
 
 export
 unimportedEntry : Name -> Unimported -> Maybe ContextEntry

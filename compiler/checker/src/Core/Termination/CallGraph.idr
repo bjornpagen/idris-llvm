@@ -13,10 +13,10 @@ import Core.Value
 
 import Core.Termination.Positivity
 
-import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Data.SparseMatrix
 
+import Data.List
 import Data.List1
 import Data.SortedMap
 import Data.SortedSet
@@ -298,35 +298,36 @@ mutual
                   Just (Builtin _) => pure True
                   Just (TCon _ params _ _ _ _ _) =>
                     if NatSet.elem i params then usesPositively n i else pure False
-                  Just (PMDef _ args body) =>
-                    do tree <- treeOf body
-                       if i < length args then inTree defs (== i) tree else do
-                         -- `f x = g a` gives an argument past its own to `g`.
-                         let STerm _ tm = tree | _ => pure False
-                             (Ref _ _ g, given) = getFnArgs tm | _ => pure False
-                         asksNoMore defs g (length given + minus i (length args))
+                  Just (PMDef _ args body) => walkTree body $ \leaf, tree =>
+                    if i < length args then inTree defs leaf (== i) tree else do
+                        -- `f x = g a` gives an argument past its own to `g`.
+                        let STerm _ x = tree | _ => pure False
+                        tm <- leafTerm leaf x
+                        let (Ref _ _ g, given) = getFnArgs tm | _ => pure False
+                        asksNoMore defs g (length given + minus i (length args))
                   _ => pure False
 
   -- The same of the variables `mine` in what a match goes on to. Matching past
   -- a Delay forces it, and an arrow taken apart gives its left side.
   inTree : {vs : _} -> {auto c : Ref Ctxt Defs} -> {auto asked : Ref Asking (List (Name, Nat))} ->
-           Defs -> (mine : Nat -> Bool) -> CaseTree vs -> Core Bool
-  inTree {vs} defs mine (Case idx _ _ alts) = allM inAlt alts
+           {0 t : Scoped} -> Defs -> Leaves t -> (mine : Nat -> Bool) -> CaseTree' t vs -> Core Bool
+  inTree {vs} defs leaf mine (Case idx _ _ alts) = allM inAlt alts
     where
       binding : Nat -> Bool -> Nat -> Bool
       binding k new j = if j < k then new else mine (minus j k)
 
-      inAlt : CaseAlt vs -> Core Bool
+      inAlt : CaseAlt' t vs -> Core Bool
       inAlt (ConCase n _ args sc)
           = if mine idx && n == knownUN KArrow then pure False
-               else inTree defs (binding (length args) (mine idx)) sc
-      inAlt (DelayCase _ _ sc) = if mine idx then pure False else inTree defs (binding 2 False) sc
-      inAlt (ConstCase _ sc) = inTree defs mine sc
-      inAlt (DefaultCase sc) = inTree defs mine sc
-  inTree {vs} defs mine (STerm _ tm)
-      = do rhs <- normaliseOpts tcOnly defs (mkEnv (getLoc tm) vs) tm
-           inTerm defs mine (Just 0) (delazy defs rhs)
-  inTree _ _ _ = pure True
+               else inTree defs leaf (binding (length args) (mine idx)) sc
+      inAlt (DelayCase _ _ sc) = if mine idx then pure False else inTree defs leaf (binding 2 False) sc
+      inAlt (ConstCase _ sc) = inTree defs leaf mine sc
+      inAlt (DefaultCase sc) = inTree defs leaf mine sc
+  inTree {vs} defs leaf mine (STerm _ x) = do
+    let tm = Builtin.replace {p = Term} (appendNilRightNeutral vs) !(leafTerm leaf x)
+    rhs <- normaliseOpts tcOnly defs (mkEnv (getLoc tm) vs) tm
+    inTerm defs mine (Just 0) (delazy defs rhs)
+  inTree _ _ _ _ = pure True
 
   -- The same in a term. `over` is how many of the Delays around it no Force has
   -- used up: that much less is asked of it. Nothing where any amount may be.
