@@ -16,11 +16,12 @@ import UOp.Types
 %default total
 
 public export
-data Origin = Transport Loc | Coordinate Loc (Maybe Integer) | Stored Origin
+data Origin = Transport Loc | ReturnedTransport Loc | Coordinate Loc (Maybe Integer) | Stored Origin
 
 public export
 Eq Origin where
   Transport a == Transport b = a == b
+  ReturnedTransport a == ReturnedTransport b = a == b
   Coordinate a n == Coordinate b m = a == b && n == m
   Stored a == Stored b = a == b
   _ == _ = False
@@ -194,6 +195,8 @@ source table (i, u, loc) =
   let site = Just ((i, Just u), Just loc)
    in case loc of
      Transport _ => site
+     -- The returned value can be an alias used earlier at its original type.
+     ReturnedTransport at => Just ((i, Nothing), Just (Transport at))
      Stored _ => Nothing
      Coordinate _ _ => do
        fg <- lookup i table

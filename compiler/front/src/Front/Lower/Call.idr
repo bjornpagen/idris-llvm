@@ -150,7 +150,12 @@ casting : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
           FC -> (basis : Basis) -> IndexScope basis -> ClosedTerm -> (s : Ty) -> ClosedTerm -> (d : Ty) -> Core (Either FrontErr (CastPlan s d))
 casting fc basis scope srcTm srcTy dstTm dstTy = do
   src <- evaluated srcTm; dst <- evaluated dstTm
-  let compatible = termCompat src dst
+  -- Changing which arguments exist at runtime contradicts the function
+  -- type even when its domain and codomain would each transport.
+  let compatible = case (src, dst) of
+        (Bind _ _ (Pi _ r _ _) _, Bind _ _ (Pi _ s _ _) _) =>
+          isErased r == isErased s && termCompat src dst
+        _ => termCompat src dst
       same = decEqTy srcTy dstTy
       direct = case same of
         Yes eq => toMaybe (compatible && (not (byWitness basis) || sameIndex Transporting src dst)) eq
@@ -1112,6 +1117,17 @@ missingPassage : FC -> Name -> Core (Either FrontErr a)
 missingPassage fc n = failE (refuse RefType fc ("cannot establish the value transported by " ++ show n)
   "use one runtime payload and a direct projection through erased evidence")
 
+-- A passage can return an existing SSA value or transfer directly to
+-- another function. Mark the value where it leaves the passage, never
+-- an instruction guessed before lowering its operand.
+markPassage : (m : CallDest) -> Loc -> CallOut m -> CallOut m
+markPassage DestExpr loc (u, b) = (u, remember (Transport loc) u b)
+markPassage DestTail loc (exit, b) =
+  if returnsFromFn b then (exit, rememberResult (ReturnedTransport loc) b)
+  else case exit of
+    YieldValue u => (exit, remember (Transport loc) u b)
+    _ => (exit, b)
+
 -- The declaration supplies the direction, including for a reversed rewrite.
 -- Evaluate the value once in its original representation, before applying
 -- any remaining arguments to the transported result.
@@ -1229,7 +1245,9 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
                   | Just path =>
                       let decl = call.callee.location
                           blame = if isUserFC site.userMods decl then decl else fc
-                      in lowerPassage dm cb blame fullN path actuals extra lenv targetTy b0
+                      in bindL (lowerPassage dm cb blame fullN path actuals extra lenv targetTy b0) $ \result => do
+                        Just (Transport loc) <- transportSite blame call.callee actuals lenv | _ => ok result
+                        ok (markPassage dm loc result)
                 let ordinary : Core (Either FrontErr (CallOut dm))
                     ordinary =
                       bindL (partitionCallArgs {target=toMaybe (isNil extra) call.callee} fc ar call.callee actuals lenv) $ \(ps, rt) =>

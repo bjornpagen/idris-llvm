@@ -270,9 +270,9 @@ crossing UnverifiedTransfer _ = Nothing
 -- including user-defined equalities. A normal erased parameter transports
 -- nothing, even when supplied by a partial definition.
 export
-noteTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                GlobalDef -> List (Term vars) -> LocalEnv vars -> FnBuilder -> Core FnBuilder
-noteTransport gd args env b = go gd.type args
+transportSite : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                FC -> GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe Origin)
+transportSite fc gd args env = go gd.type args
   where
     same : Term vs -> Bool
     same (Bind _ _ (Pi {}) sc) = same sc
@@ -292,16 +292,23 @@ noteTransport gd args env b = go gd.type args
     result x y (Bind _ _ (Pi {}) sc) = result (weaken x) (weaken y) sc
     result x y ty = any (\a => x == a || y == a) (snd (unwindApp ty))
 
-    go : {0 vs : Scope} -> Term vs -> List (Term vars) -> Core FnBuilder
+    go : {0 vs : Scope} -> Term vs -> List (Term vars) -> Core (Maybe Origin)
     go (Bind _ _ (Pi _ rig _ dom@(App _ (App _ _ x) y)) sc) (a :: rest) = do
       if isErased rig && x /= y && result (weaken x) (weaken y) sc then do
         st <- get LSt
-        if not (isUserFC st.userMods gd.location) then pure b else do
+        if not (isUserFC st.userMods fc) then pure Nothing else do
           let prf = substStaticEnv env a
           Ref _ Func _ <- pure (fst (unwindApp prf)) | _ => go sc rest
           if not !(family dom) then go sc rest
             else if !(isProofTermTrusted prf) then go sc rest
-                 else pure (rememberResult (Transport (fcToLoc gd.location)) b)
+                 else pure (Just (Transport (fcToLoc fc)))
        else go sc rest
     go (Bind _ _ (Pi {}) sc) (_ :: rest) = go sc rest
-    go _ _ = pure b
+    go _ _ = pure Nothing
+
+export
+noteTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                GlobalDef -> List (Term vars) -> LocalEnv vars -> FnBuilder -> Core FnBuilder
+noteTransport gd args env b = do
+  Just site <- transportSite gd.location gd args env | Nothing => pure b
+  pure (rememberResult site b)
