@@ -26,6 +26,7 @@ import UOp.Effects
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Proofs.Alu
 import UOp.Typed
 import UOp.Types
 import UOp.HashName

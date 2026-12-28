@@ -12,7 +12,7 @@ opts = "--total"
 
 modules
   = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Control, UOp.Op, UOp.Typed, UOp.Refusal
-  , UOp.Id
+  , UOp.Proofs.Alu, UOp.Id
   , UOp.Id.Numbered
   , UOp.Switch, UOp.HashName, UOp.SumIndex, UOp.Arena, UOp.Value, UOp.Digits, UOp.Wire, UOp.Contract, UOp.Rust
   , UOp.Props, UOp.Target, UOp.TargetProofs

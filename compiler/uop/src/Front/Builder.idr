@@ -54,6 +54,7 @@ import UOp.Bits
 import public UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Proofs.Alu
 import UOp.Pass.RewritePure
 import UOp.Typed
 import UOp.Types
