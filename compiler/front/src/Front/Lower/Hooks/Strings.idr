@@ -275,7 +275,7 @@ tryLowerNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Dec
                    FnBuilder -> LowerM {world} (Maybe (UOpId, FnBuilder))
 tryLowerNatDecEq cb fc FastArrIdx1D _ [aTm, sTm, arrTm, idxTm] lenv expTy b0 = do
   let sCl = substStaticEnv lenv sTm; aCl = substStaticEnv lenv aTm
-  traceIndex fc ("axis " ++ show sTm) sCl
+  traceIndex fc "axis" sCl
   Just jTm <- extractIndex1 idxTm | Nothing => ok Nothing
   Just mAxisBound <- rank1AxisBound sCl | Nothing => ok Nothing
   let jTy = maybe TBig finTyForBound mAxisBound

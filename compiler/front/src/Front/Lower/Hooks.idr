@@ -230,7 +230,7 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
       (xTm :: nTm :: prf :: _) => do
         trusted <- isProofTermTrusted (substStaticEnv lenv prf)
         let index = substStaticEnv lenv nTm
-        traceIndex fc ("Fin " ++ show nTm ++ " value=" ++ show xTm) index
+        traceIndex fc ("Fin value=" ++ show (substStaticEnv lenv xTm)) index
         bound <- closedNatBound index
         Nothing <- pure (if finStorage expTy && isNothing bound then liveNat lenv nTm else Nothing)
           | Just n => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b) => map (map (\(output ** _) => output)) (requireLiveFin fc expTy n u b)
