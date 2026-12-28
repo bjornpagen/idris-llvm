@@ -24,6 +24,7 @@ import Idris.Syntax.TTC
 import Idris.Pretty
 
 import Libraries.Data.IntMap
+import Libraries.Data.NameMap
 
 import System
 import System.File
@@ -200,21 +201,19 @@ prelude : Import
 prelude = MkImport (MkFC (Virtual Interactive) (0, 0) (0, 0)) False
                      (nsAsModuleIdent preludeNS) preludeNS
 
--- Import a TTC for use as the main file (e.g. at the REPL), and give the
--- module as the session read it. It is read into a clean context, which
--- holds the primitives alone, so it is the first module the context
--- reads. It is read under the module its path
--- names (`mainIdent`), which the locations of its terms name, as every
--- module the session reads is under the module its locations name; read
--- as its own namespace, its definitions are added under no alias, as when
--- it was read under no name.
+-- Load the root under its own module name, without an alias. A TTC cannot
+-- define a primitive or replace one, so the installed table is already
+-- final when the first module enters the fresh context.
 export
 readAsMain : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             (mainIdent : ModuleIdent) -> TTCSource -> Core Loaded
+             (mainIdent : ModuleIdent) -> TTCSource ->
+             Core (Loaded, NameMap (arity : Nat ** PrimFn arity))
 readAsMain mainIdent source
-    = do resetContext
+    = do prims <- traceCore "checker.primitives" "checker" [] $
+                    resetContext {a = NameMap (arity : Nat ** PrimFn arity)}
+                      (\acc, n, ar, op => NameMap.insert n (ar ** op) acc) NameMap.empty
          defs0 <- get Ctxt
          number <- moduleNumber defs0.files mainIdent
          (loading, syn, more) <- readTTCAs {extra = SyntaxInfo} True EmptyFC
@@ -259,7 +258,7 @@ readAsMain mainIdent source
          setNS replNS
          update Ctxt { ownNS := miAsNamespace mainIdent }
          setNestedNS replNestedNS
-         pure loading
+         pure (loading, prims)
 
 -- Build ordering and TTC freshness depend on the imports elaboration reads.
 effectiveImports : Session -> Module -> List Import

@@ -762,7 +762,7 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
   u <- newRef UST initUState
   main <- settledFile files EmptyFC root
   InBuild <- pure main.foundIn | _ => throw (ModuleNotFound EmptyFC root)
-  ignore $ traceCore "checker.read_main" "checker" [] (readAsMain root main.file)
+  (_, prims) <- traceCore "checker.read_main" "checker" [] (readAsMain root main.file)
   defs <- get Ctxt
   ready <- get Files @{files}
   Just rootKey <- pure (settledKey ready root) | Nothing => throw (ModuleNotFound EmptyFC root)
@@ -773,8 +773,6 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
   (slots, localSourcesRev) <- traceCore "checker.load_producers" "checker" [] $
     foldC (loadProducer files ids defs.gamma images) (Slots IntMap.empty NameMap.empty 0 IntMap.empty, []) rawClosure
   let localSources = reverse localSourcesRev
-  -- Collect primitives separately (never inside slots/Declaration).
-  prims <- traceCore "checker.primitives" "checker" [] (collectPrims defs.gamma)
   issue rootKey images closure slots prims localSources defs.externalHoleSites
   where
     foldC : (a -> b -> Core a) -> a -> List b -> Core a
@@ -849,16 +847,6 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
         nextTable <- foldC (insertDef gam (InClosure m k f file checked)) table (producerOrder mf.definitions)
         pure (nextTable, locals')
 
-    collectPrims : Context -> Core (NameMap (arity : Nat ** PrimFn arity))
-    collectPrims gam = foldC go NameMap.empty (NameMap.toList gam.resolvedAs)
-      where
-        go : NameMap (arity : Nat ** PrimFn arity) -> (Name, Int) -> Core (NameMap (arity : Nat ** PrimFn arity))
-        go acc (nm, idx) = do
-          Just (Decoded (Left gd)) <- entryAt gam idx | _ => pure acc
-          case gd.definition of
-            Builtin {arity} op => pure (NameMap.insert nm (arity ** op) acc)
-            _ => pure acc
-
     issue : Digest -> (images : Images) -> List (ModuleIdent, Digest, Found) ->
             SlotTable images -> NameMap (arity : Nat ** PrimFn arity) ->
             List (ModuleIdent, List PragmaUse, SourceSpelling) -> List (Ident, FC) ->
@@ -932,7 +920,7 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
           settle src file
           stepMods rootSet (S num) totalLen ms decls ws next
         Nothing => do
-          resetContext
+          resetContext (\_, _, _, _ => ()) ()
           u <- newRef UST initUState
           dl <- newRef DLY (the DelayedElabs [])
           let pad = minus (length (show totalLen)) (length (show num))

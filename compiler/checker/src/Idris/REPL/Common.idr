@@ -85,5 +85,10 @@ emitWarningsAndErrors errs = do
 ||| The clean context a module is checked or reloaded in: it holds the
 ||| primitives alone, and no module's syntax.
 export
-resetContext : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> Core ()
-resetContext = do clearCtxt; addPrimitives; put Syn initSyntax
+resetContext : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+               (a -> Name -> (arity : Nat) -> PrimFn arity -> a) -> a -> Core a
+resetContext keep initial = do
+  clearCtxt
+  result <- addPrimitives keep initial
+  put Syn initSyntax
+  pure result
