@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 import { spawnSync } from "node:child_process"
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -25,11 +25,13 @@ export function isolated(t) {
 export function fixture(t) {
   const dir = isolated(t)
   cpSync(join(import.meta.dirname, "modules"), join(dir, "src"), { recursive: true })
-  cpSync(resolve(pkg, "../../tests/wasm-library/Admit.idr"), join(dir, "src/Admit.idr"))
+  cpSync(join(root, "tests/wasm-library/Admit.idr"), join(dir, "src/Admit.idr"))
   mkdirSync(join(dir, "node_modules/@idris-llvm"), { recursive: true })
-  symlinkSync(pkg, join(dir, "node_modules/@idris-llvm/idris2ts"))
-  symlinkSync(join(pkg, "node_modules/effect"), join(dir, "node_modules/effect"))
-  symlinkSync(join(pkg, "node_modules/typescript"), join(dir, "node_modules/typescript"))
+  const installed = join(dir, "node_modules/@idris-llvm/idris2ts")
+  for (const file of ["dist", "package.json"]) cpSync(join(pkg, file), join(installed, file), { recursive: true })
+  for (const dep of ["effect", "typescript"]) {
+    cpSync(realpathSync(join(pkg, "node_modules", dep)), join(dir, "node_modules", dep), { recursive: true })
+  }
   writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }))
   const mapper = { package: "@idris-llvm/idris2ts", extensions: [".idr"],
     options: { compilerRoot: root, sourceDir: "src", packages: ["idris-array"] } }

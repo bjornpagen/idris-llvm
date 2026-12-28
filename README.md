@@ -95,7 +95,7 @@ package directory.
 across executables, serialized requests, installed packages and TTC trees.
 Stage 3 then builds and runs a client using `idris-json`, builds the native
 `dev` tool and checks the runtime archive before atomically switching
-`build/self/native`. A failed build leaves the previous compiler in place.
+`build/self/native.run`. The selector names the physical run directory. A failed build leaves the previous compiler in place.
 
 ```sh
 ./dev build          # Build the Chez-hosted compiler, packages and runtimes

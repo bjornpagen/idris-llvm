@@ -21,7 +21,7 @@ fi
 export PATH="$toolchain/idris2/bin:$toolchain/chez/bin:$PATH"
 export IDRIS2_PREFIX="$toolchain/idris2" CHEZ="$toolchain/chez/bin/scheme"
 api=$(basename "$("$timeout_cmd" 10 idris2 --libdir)")
-export IDRIS2_PACKAGE_PATH="${IDRIS_LLVM_DEVICE_PREFIX:-$root/build/hosted/devices/host}/$api:$IDRIS2_PREFIX/$api"
+export IDRIS2_PACKAGE_PATH="${IDRIS_LLVM_DEVICE_PREFIX:?run ./dev devices}/$api:$IDRIS2_PREFIX/$api"
 "$timeout_cmd" 180 idris2 --quiet --build-dir "$work/ttc" --output-dir "$work/bin" \
   --build "$root/workloads/resident_projection/resident_projection.ipkg"
 

@@ -12,7 +12,7 @@
 set -ef
 rt=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
 lib=${IDRIS_RT_TEST_ARCHIVE:-$rt/libidris_rt_checked.a}
-cc=${1:-${IDRIS_LLVM_HOSTED:-$root/build/hosted/current}/exec/idris-llvm}
+cc=${1:-$idris_llvm}
 bounded "$cc" --tool-processes=1 --print-link-flags > "$work/link"
 bounded "$root/.toolchain/llvm/bin/clang" -O2 @"$lib.c-flags" "$here/start.c" \
   ${2:+"$2"} "$lib" @"$work/link" -o "$work/start"

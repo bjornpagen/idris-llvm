@@ -84,8 +84,9 @@ for name in cmake ninja chez llvm sysroot simdjson; do
     echo "Pinned $name: $(problem "$name")"
   fi
 done
+proofs=$(selected_run "$root/build/hosted" proofs) || proofs=
 for path in "${idris_llvm#"$root"/}" \
-            "build/hosted/proofs/check/uop-check"; do
+            "${proofs:+${proofs#"$root"/}/check/uop-check}"; do
   [ -n "$path" ] || { echo "hosted compiler: not built"; continue; }
   if [ -f "$root/$path" ]; then echo "$path: built"; else echo "$path: not built"; fi
 done

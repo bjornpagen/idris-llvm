@@ -17,15 +17,14 @@ case "$#:$last" in 0:3|1:[123]) ;; *) echo "usage: tools/self.sh [1|2|3]" >&2; e
 
 mkdir -p "$root/build/self"
 current_native() {
-  readlink "$root/build/self/native" || [ ! -L "$root/build/self/native" ]
+  selected_run "$root/build/self" native || :
 }
 parent=$(current_native)
 run=$(mktemp -d "$root/build/self/run.XXXXXXXX")
 echo "==> $run"
 mkdir "$run/src" "$run/stage0" "$run/client" "$run/source"
-ln -s "$toolchain" "$run/.toolchain"
 runtime=$IDRIS_LLVM_HOSTED/runtime
-export IDRIS_LLVM_ROOT="$run" IDRIS_LLVM_RUNTIME_DIR="$run/build/dev/runtime"
+export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="$run/build/dev/runtime"
 mkdir -p "$IDRIS_LLVM_RUNTIME_DIR/wasm64-unknown-unknown"
 export PATH="$chez_prefix/bin:$llvm_bin:$PATH" TMPDIR="$run"
 unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH DESTDIR
@@ -169,13 +168,12 @@ client() (
 
 # Publish the compiler, package tree and runtime together.
 publish() (
-  ln -s stage3/prefix "$run/prefix"
-  ln -s "${run##*/}/stage3" "$run/native"
+  printf '%s\n' "${run##*/}" > "$run/native.run"
   exec 9< "$root/build/self"
   lock_directory 9 || { echo "another self-host is publishing" >&2; exit 1; }
   [ "$(current_native)" = "$parent" ] ||
     { echo "another self-host already replaced the selected compiler" >&2; exit 1; }
-  "$mv_tool" -Tf "$run/native" "$root/build/self/native"
+  "$mv_tool" -Tf "$run/native.run" "$root/build/self/native.run"
 )
 
 cd "$root"

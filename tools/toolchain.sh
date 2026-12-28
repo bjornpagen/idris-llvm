@@ -107,14 +107,29 @@ idris_exec='exec "$DIR/idris2_app/idris2.so" "$@"'
 idris_launcher_ready() { [ -x "$1" ] && [ "$(tail -n 1 "$1")" = "$idris_exec" ]; }
 # Build the frontend's prefix from the same patched sources as the stock host.
 idris_export=$idris_prefix/src
+# A selector is one immutable run name. A reader resolves it once, before
+# opening any member of the release, so a publish cannot mix generations.
+selected_run() (
+  ref=$1/$2.run
+  [ -f "$ref" ] && [ ! -L "$ref" ] || exit 1
+  IFS= read -r name < "$ref" || exit 1
+  case "$name" in run.????????) ;; *) exit 1 ;; esac
+  case "$name" in *[!A-Za-z0-9.]*) exit 1 ;; esac
+  [ -d "$1/$name" ] && [ ! -L "$1/$name" ] || exit 1
+  printf '%s\n' "$1/$name"
+)
+
 # Resolve one generation for this invocation, including all child tools.
 # Bootstrap may run before the first generation has been published.
 if [ -n "${IDRIS_LLVM_HOSTED:-}" ]; then
   IDRIS_LLVM_HOSTED=$(cd "$IDRIS_LLVM_HOSTED" && pwd -P) || exit 1
 else
-  IDRIS_LLVM_HOSTED=$(cd "$root/build/hosted/current" 2>/dev/null && pwd -P) || IDRIS_LLVM_HOSTED=
+  IDRIS_LLVM_HOSTED=$(selected_run "$root/build/hosted" current) || IDRIS_LLVM_HOSTED=
 fi
 export IDRIS_LLVM_HOSTED
+if [ -z "${IDRIS_LLVM_DEVICE_PREFIX:-}" ] && devices=$(selected_run "$root/build/hosted" devices); then
+  export IDRIS_LLVM_DEVICE_PREFIX="$devices/host"
+fi
 checkout_prefix=${IDRIS_LLVM_HOSTED:+$IDRIS_LLVM_HOSTED/prefix}
 host_prefix=${IDRIS_LLVM_HOSTED:+$IDRIS_LLVM_HOSTED/host}
 idris_llvm=${IDRIS_LLVM_HOSTED:+$IDRIS_LLVM_HOSTED/exec/idris-llvm}
@@ -174,7 +189,7 @@ native_ready() {
   [ -s "$release/identity" ] && cmp -s "$release/identity" "$release/staged" &&
     cmp -s "$release/staged" "$release/finished" &&
     cmp -s "$root/toolchain.lock.json" "$release/client/toolchain.lock.json" &&
-    [ -d "$release/prefix" ] || return 1
+    [ -d "$native/prefix" ] || return 1
   compiler_plan "$release" && [ -x "$native/$compiler" ] && [ -s "$native/$compiler" ] &&
     [ "$(head -c 2 "$native/$compiler")" != '#!' ] || return 1
   for input in $runtime_inputs; do
@@ -183,14 +198,14 @@ native_ready() {
 }
 
 use_native_compiler() {
-  # Resolve the link once. A concurrent publication cannot change the
+  # Resolve the run once. A concurrent publication cannot change the
   # backend between reading an application's source and linking it.
-  native=$(cd "$root/build/self/native" 2>/dev/null && pwd -P) && native_ready ||
+  native=$(selected_run "$root/build/self" native)/stage3 && native_ready ||
     { echo "error: no matching native compiler, run ./dev self" >&2; return 1; }
   idris_llvm=$native/$compiler
-  checkout_prefix=$release/prefix
-  export IDRIS_LLVM_ROOT=$release
-  export IDRIS_LLVM_RUNTIME_DIR=$IDRIS_LLVM_ROOT/build/dev/runtime
+  checkout_prefix=$native/prefix
+  export IDRIS_LLVM_ROOT=$root
+  export IDRIS_LLVM_RUNTIME_DIR=$release/build/dev/runtime
 }
 
 # stamp_field PREFIX KEY: a string of PREFIX/provenance.json, the stamp a

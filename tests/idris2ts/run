@@ -5,13 +5,13 @@
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 from=$root/packages/idris2ts pkg=$work/packages/idris2ts
 [ -d "$from/node_modules" ] || cannot_run "packages/idris2ts is not installed (pnpm install)"
-mkdir -p "$pkg" "$work/build/hosted"
-ln -s "${idris_llvm%/exec/*}" "$work/build/hosted/current"
+mkdir -p "$pkg/node_modules"
+export IDRIS_LLVM_HOSTED=${idris_llvm%/exec/*}
 cp -R "$from/src" "$from/test" "$from/package.json" "$from/tsconfig.json" "$from/README.md" "$pkg"
-ln -s "$from/node_modules" "$pkg/node_modules"
-ln -s "$root/tests" "$root/.toolchain" "$work"
+for dep in .bin @types typescript effect; do cp -RL "$from/node_modules/$dep" "$pkg/node_modules/"; done
+cp -RL "$from/node_modules/.pnpm/node_modules/." "$pkg/node_modules/"
 cd "$pkg" || exit 1
-node() { IDRIS_LLVM_ROOT=$work step_limit=240 bounded node "$@" > "$work/log" 2>&1 || { show "$work/log"; exit 1; }; }
+node() { IDRIS_LLVM_ROOT=$root step_limit=240 bounded node "$@" > "$work/log" 2>&1 || { show "$work/log"; exit 1; }; }
 node node_modules/typescript/bin/tsc -p tsconfig.json
 for name in ${1:-wire.test mapper wasm}; do
   node --test "test/$name.mjs"

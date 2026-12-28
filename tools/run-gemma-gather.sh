@@ -16,14 +16,14 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/gemma.XXXXXXXX")
 cd "$work"
 work=$(pwd -P)
 echo "Gemma outputs in $work"
-hosted=${IDRIS_LLVM_HOSTED:-$root/build/hosted/current}
+hosted=${IDRIS_LLVM_HOSTED:?run ./dev build}
 compiler=$hosted/exec/idris-llvm
 export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="${IDRIS_LLVM_RUNTIME_DIR:-$hosted/runtime}"
 export CHEZ="$toolchain/chez/bin/scheme" IDRIS2_PREFIX="$toolchain/idris2"
 export PATH="$toolchain/chez/bin:$llvm_bin:$PATH"
 unset IDRIS2_PATH DESTDIR
 api=$(basename "$("$timeout_cmd" 10 "$idris2" --libdir)")
-export IDRIS2_PACKAGE_PATH="$IDRIS2_PREFIX/$api:$hosted/host/$api:${IDRIS_LLVM_DEVICE_PREFIX:-$root/build/hosted/devices/host}/$api"
+export IDRIS2_PACKAGE_PATH="$IDRIS2_PREFIX/$api:$hosted/host/$api:${IDRIS_LLVM_DEVICE_PREFIX:?run ./dev devices}/$api"
 
 for f in "$wl"/*.idr "$wl"/gemma-lower.ipkg "$wl"/gemma_runner.mm "$root/tools/run-gemma-gather.sh"; do
   head -n 3 "$f" | grep -q "SPDX-License-Identifier: 0BSD" || { echo "Missing SPDX in $f" >&2; exit 1; }

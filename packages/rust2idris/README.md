@@ -64,7 +64,7 @@ awaits a timer and cancels another. After `./dev build` in the repository
 root, run the following from the same shell.
 
 ```sh
-hosted=$(cd "$root/build/hosted/current" && pwd -P)
+hosted=$(selected_run "$root/build/hosted" current)
 export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_HOSTED="$hosted" IDRIS_LLVM_RUNTIME_DIR="$hosted/runtime"
 "$cli" generate --host both --manifest "$project/examples/wake/project/RustImports.toml" --out "$work/wake"
 "$cli" verify --out "$work/wake"

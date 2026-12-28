@@ -5,7 +5,8 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-tc=$root/.toolchain
+. "$root/tools/toolchain.sh"
+tc=$toolchain
 export PATH="$tc/idris2/bin:$tc/chez/bin:$tc/llvm/bin:$PATH"
 projection_usage() {
   echo 'usage: run.sh TARGET static|dynamic OP M K N [--workers=N required for CPU]' >&2
@@ -17,7 +18,7 @@ echo "Artifacts in $work"
 timeout=$(command -v gtimeout || command -v timeout)
 api=$(basename "$("$timeout" 10 "$tc/idris2/bin/idris2" --libdir)")
 export IDRIS2_PREFIX="$tc/idris2"
-export IDRIS2_PACKAGE_PATH="${IDRIS2_PACKAGE_PATH:+$IDRIS2_PACKAGE_PATH:}$tc/idris2/$api:${IDRIS_LLVM_DEVICE_PREFIX:-$root/build/hosted/devices/host}/$api"
+export IDRIS2_PACKAGE_PATH="${IDRIS2_PACKAGE_PATH:+$IDRIS2_PACKAGE_PATH:}$tc/idris2/$api:${IDRIS_LLVM_DEVICE_PREFIX:?run ./dev devices}/$api"
 export IDRIS_LLVM_RUNTIME_DIR=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
 runtime=$IDRIS_LLVM_RUNTIME_DIR
 "$timeout" 180 "$tc/idris2/bin/idris2" --quiet --build-dir "$work/ttc" --output-dir "$work/bin" \

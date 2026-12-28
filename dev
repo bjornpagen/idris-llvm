@@ -25,7 +25,7 @@ case "${1-}" in
   *) product= ;;
 esac
 published() {
-  if [ -L "$store/$product" ]; then (cd "$store/$product" && pwd -P); fi
+  selected_run "$store" "$product" || :
 }
 tmp=${TMPDIR:-/tmp}
 if [ -n "$product" ]; then
@@ -52,7 +52,7 @@ fi
 # A rebuild of the compiler always starts from the checked-out Idris source.
 # Other commands can use the tool installed with the last verified compiler.
 dev_sources "$root" "$work/src"
-if [ "${1-}" != self ] && native=$(cd "$root/build/self/native" 2>/dev/null && pwd -P) &&
+if [ "${1-}" != self ] && native=$(selected_run "$root/build/self" native)/stage3 &&
     native_ready && [ -x "$release/client/dev" ] && [ -s "$release/client/dev" ] &&
     diff -rq "$work/src" "$release/src/dev" >/dev/null 2>&1; then
   export IDRIS_LLVM_TOOL="$release/client/dev"
@@ -74,6 +74,6 @@ lock_directory 9 || { echo 'another build is publishing' >&2; exit 75; }
   { echo "a newer $product build was published" >&2; exit 75; }
 run=$(mktemp -d "$store/run.XXXXXXXX")
 "${mv_tool:?need coreutils mv}" -Tf "$work/hosted" "$run"
-ln -s "${run##*/}" "$work/publish"
-"$mv_tool" -Tf "$work/publish" "$store/$product"
+printf '%s\n' "${run##*/}" > "$work/publish"
+"$mv_tool" -Tf "$work/publish" "$store/$product.run"
 exec 9<&-

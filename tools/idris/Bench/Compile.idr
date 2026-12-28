@@ -40,13 +40,13 @@ export
 acquire : List String -> IO ()
 acquire compilers = when (elem "idris-llvm" compilers || elem "c" compilers) $ do
   root <- environment "IDRIS_LLVM_ROOT"
-  path <- tool root "use_native_compiler && printf '%s' \"$IDRIS_LLVM_ROOT\""
+  path <- tool root "use_native_compiler && printf '%s' \"$release\""
   True <- setEnv snapshot path True | False => die "cannot pass compiler release to workers"
   pure ()
 
 release : String -> List String
 release dir =
-  ["env","IDRIS_LLVM_ROOT=" ++ dir,"IDRIS_LLVM_RUNTIME_DIR=" ++ dir ++ "/build/dev/runtime"]
+  ["env","IDRIS_LLVM_RUNTIME_DIR=" ++ dir ++ "/build/dev/runtime"]
 
 compiler : String -> String -> IO Compiler
 compiler root cid = do
@@ -132,7 +132,7 @@ arguments root name dir c = do
   let packages = concatMap (\p => ["-p",p]) pkgs
       input = ["--source-dir",src,src ++ "/Main.idr"]
   pure $ case c of
-    Native path => release path ++ [path ++ "/stage3/idris-llvm","--prefix",path ++ "/prefix"] ++
+    Native path => release path ++ [path ++ "/stage3/idris-llvm","--prefix",path ++ "/stage3/prefix"] ++
                    emitFlags ++ packages ++ ["-o","prog"] ++ input
     Clang clang opts link => clang :: opts ++ [ref ++ "/main.c","-o","prog"] ++ link ++ pi
     Rust rustc opts => rustc :: opts ++ [ref ++ "/main.rs","-o","prog"] ++ pi

@@ -34,7 +34,7 @@ Cargo checks the archives against the lockfile on extraction. Regenerate the pac
 The selected runtime must supply the symbols required by `tools/chez-support.sh`. If the published native runtime predates that script, you can use the [hosted runtime](../../packages/rust2idris/README.md#poll-wait-and-cancel-on-both-hosts) for generation. With a matching hosted build, run the following after `use_native_compiler` and before `generate`. The final native compile selects its own release.
 
 ```sh
-hosted=$(cd "$root/build/hosted/current" && pwd -P)
+hosted=$(selected_run "$root/build/hosted" current)
 cmp "$IDRIS_LLVM_RUNTIME_DIR/rust-target" "$hosted/runtime/rust-target"
 export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_HOSTED="$hosted" IDRIS_LLVM_RUNTIME_DIR="$hosted/runtime"
 ```
