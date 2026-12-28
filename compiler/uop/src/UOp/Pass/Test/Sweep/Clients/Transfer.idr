@@ -216,7 +216,7 @@ parameters {0 imports : RustRegistry} {0 hw : HwTarget}
            (0 lA : LinkedProof PhPostArrays imports Sweep.Clients.Transfer.ctAfterMod)
            (0 packEq : DensePackedSite Sweep.Clients.Transfer.ctCallerPrePack Sweep.Clients.Transfer.ctCallerA
                                        Sweep.Clients.Transfer.ctSiteB Sweep.Clients.Transfer.ctSiteA)
-           (0 callerSteps : DirectCallerStepProof
+           (0 callerSteps : FnModLaw
                (MkLinkedMod {plain = plainAt Nothing hw Sweep.Clients.Transfer.ctBeforeMod} Sweep.Clients.Transfer.ctBeforeMod lB)
                (MkLinkedMod {plain = plainAt Nothing hw Sweep.Clients.Transfer.ctBeforeMod} Sweep.Clients.Transfer.ctAfterMod lA)
                Sweep.Clients.Transfer.ctCallerB Sweep.Clients.Transfer.ctCallerA)
@@ -247,8 +247,8 @@ parameters {0 imports : RustRegistry} {0 hw : HwTarget}
   0 ctPosObs :
     LinkedModuleObs (MkLinkedMod {plain = plainAt Nothing hw Sweep.Clients.Transfer.ctBeforeMod} Sweep.Clients.Transfer.ctBeforeMod lB)
                     (MkLinkedMod {plain = plainAt Nothing hw Sweep.Clients.Transfer.ctBeforeMod} Sweep.Clients.Transfer.ctAfterMod lA)
-  ctPosObs = moduleStepObs [Evidence ctCallerB (There Here, Refl)] ctDistinctBefore ctDistinctAfter
-               (PermSwap ctCallerB ctWorkerB []) (PermSwap ctCallerA ctWorkerA []) ctPosPlan
+  ctPosObs = liftModuleSim (moduleStepSim [Evidence ctCallerB (There Here, Refl)] ctDistinctBefore ctDistinctAfter
+               (PermSwap ctCallerB ctWorkerB []) (PermSwap ctCallerA ctWorkerA []) ctPosPlan Refl Refl)
 
   0 ctPosRootAbi :
     (f1 : FnGraph ** f2 : FnGraph **
@@ -450,8 +450,7 @@ wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
   (0 eqA : edit.callerAfter = Sweep.Clients.Transfer.wcCallerA) ->
   Void
 wcWrongConstBlocked oracle okO entry edit eqB eqA =
-  let 0 obs0 = stepProofToFnModLaw edit.callerSteps
-      0 obs1 = replace {p = \f => FnModLaw (MkLinkedMod {plain} wcBeforeMod lB) (MkLinkedMod {plain} wcAfterMod lA) f edit.callerAfter} eqB obs0
+  let 0 obs1 = replace {p = \f => FnModLaw (MkLinkedMod {plain} wcBeforeMod lB) (MkLinkedMod {plain} wcAfterMod lA) f edit.callerAfter} eqB edit.callerSteps
       0 obs2 = replace {p = \g => FnModLaw (MkLinkedMod {plain} wcBeforeMod lB) (MkLinkedMod {plain} wcAfterMod lA) wcCallerB g} eqA obs1
   in wcWrongConstNoRunsEquiv oracle (obs2 oracle okO [] UOp.Eval.emptyHeap entry)
 

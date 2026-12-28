@@ -1676,75 +1676,6 @@ data StepOutcomeRel : EvalOutcome -> EvalOutcome -> Type where
                  (0 obs : MatchObs o1 o2 fin1 fin2) ->
                  StepOutcomeRel o1 o2
 
-public export
-record DirectCallerStepProof {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0 plain : List Nat}
-                             (0 before : LinkedMod ph1 imports plain)
-                             (0 after  : LinkedMod ph2 imports plain)
-                             (0 callerBefore, callerAfter : FnGraph) where
-  constructor MkDirectCallerStepProof
-  0 noFaults : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
-               (k : Nat) -> (NoMachineFault (runFnWith oracle k before.mod.fns callerBefore args h),
-                             NoMachineFault (runFnWith oracle k after.mod.fns callerAfter args h))
-  0 fwdMatch : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
-               (k1 : Nat) -> (fin1 : Finished (runFnWith oracle k1 before.mod.fns callerBefore args h)) ->
-               (k2 : Nat ** fin2 : Finished (runFnWith oracle k2 after.mod.fns callerAfter args h) **
-                 MatchObs (runFnWith oracle k1 before.mod.fns callerBefore args h)
-                          (runFnWith oracle k2 after.mod.fns callerAfter args h) fin1 fin2)
-  0 bwdMatch : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
-               (k2 : Nat) -> (fin2 : Finished (runFnWith oracle k2 after.mod.fns callerAfter args h)) ->
-               (k1 : Nat ** fin1 : Finished (runFnWith oracle k1 before.mod.fns callerBefore args h) **
-                 MatchObs (runFnWith oracle k1 before.mod.fns callerBefore args h)
-                          (runFnWith oracle k2 after.mod.fns callerAfter args h) fin1 fin2)
-  0 traceFwd : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
-               (k1 : Nat) -> (k2 : Nat **
-                 ObsTracePrefix (OutcomeHeap (runFnWith oracle k1 before.mod.fns callerBefore args h))
-                                (OutcomeHeap (runFnWith oracle k2 after.mod.fns callerAfter args h)))
-  0 traceBwd : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-               (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
-               (k2 : Nat) -> (k1 : Nat **
-                 ObsTracePrefix (OutcomeHeap (runFnWith oracle k2 after.mod.fns callerAfter args h))
-                                (OutcomeHeap (runFnWith oracle k1 before.mod.fns callerBefore args h)))
-
-export
-0 stepProofToFnModLaw : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                        {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                        {0 callerBefore, callerAfter : FnGraph} ->
-                        DirectCallerStepProof before after callerBefore callerAfter ->
-                        FnModLaw before after callerBefore callerAfter
-stepProofToFnModLaw p oracle okO args h entry =
-  ( p.noFaults oracle okO args h entry
-  , p.fwdMatch oracle okO args h entry
-  , p.bwdMatch oracle okO args h entry
-  , p.traceFwd oracle okO args h entry
-  , p.traceBwd oracle okO args h entry )
-
-export
-0 fnModLawToStepProof : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                        {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                        {0 f1, f2 : FnGraph} ->
-                        FnModLaw before after f1 f2 ->
-                        DirectCallerStepProof before after f1 f2
-fnModLawToStepProof law =
-  MkDirectCallerStepProof
-    (\oracle, okO, args, h, entry => let (nf, _, _, _, _) = law oracle okO args h entry in nf)
-    (\oracle, okO, args, h, entry => let (_, fw, _, _, _) = law oracle okO args h entry in fw)
-    (\oracle, okO, args, h, entry => let (_, _, bw, _, _) = law oracle okO args h entry in bw)
-    (\oracle, okO, args, h, entry => let (_, _, _, tf, _) = law oracle okO args h entry in tf)
-    (\oracle, okO, args, h, entry => let (_, _, _, _, tb) = law oracle okO args h entry in tb)
-
-export
-0 stepProofToRootObs : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                       {0 before : LinkedMod ph1 imports plain} -> {0 after : LinkedMod ph2 imports plain} ->
-                       {0 callerBefore, callerAfter : FnGraph} ->
-                       Elem callerBefore before.mod.fns ->
-                       DirectCallerStepProof before after callerBefore callerAfter ->
-                       ModFnPairObs imports plain before.mod after.mod (Just callerBefore) (Just callerAfter)
-stepProofToRootObs el p = fnModLawToRootObs el (stepProofToFnModLaw p)
-
 0 stepRelNoFault : {0 o1, o2 : EvalOutcome} -> StepOutcomeRel o1 o2 -> (NoMachineFault o1, NoMachineFault o2)
 stepRelNoFault (StepBothFuel _ _)    = ((), ())
 stepRelNoFault (StepBothFin f1 f2 _) = (finNoFault f1, finNoFault f2)
@@ -1776,14 +1707,13 @@ export
            (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
            (k : Nat) -> StepOutcomeRel (runFnWith oracle k before.mod.fns callerBefore args h)
                                        (runFnWith oracle k after.mod.fns callerAfter args h)) ->
-  DirectCallerStepProof before after callerBefore callerAfter
-directCallerFromStepPair rel =
-  MkDirectCallerStepProof
-    (\oracle, okO, args, h, entry, k => stepRelNoFault (rel oracle okO args h entry k))
-    (\oracle, okO, args, h, entry, k, fin1 => let (f2 ** obs) = stepRelFwd (rel oracle okO args h entry k) fin1 in (k ** f2 ** obs))
-    (\oracle, okO, args, h, entry, k, fin2 => let (f1 ** obs) = stepRelBwd (rel oracle okO args h entry k) fin2 in (k ** f1 ** obs))
-    (\oracle, okO, args, h, entry, k => (k ** stepRelTraceFwd (rel oracle okO args h entry k)))
-    (\oracle, okO, args, h, entry, k => (k ** stepRelTraceBwd (rel oracle okO args h entry k)))
+  FnModLaw before after callerBefore callerAfter
+directCallerFromStepPair rel oracle okO args h entry =
+  ( \k => stepRelNoFault (rel oracle okO args h entry k)
+  , \k, fin1 => let (f2 ** obs) = stepRelFwd (rel oracle okO args h entry k) fin1 in (k ** f2 ** obs)
+  , \k, fin2 => let (f1 ** obs) = stepRelBwd (rel oracle okO args h entry k) fin2 in (k ** f1 ** obs)
+  , \k => (k ** stepRelTraceFwd (rel oracle okO args h entry k))
+  , \k => (k ** stepRelTraceBwd (rel oracle okO args h entry k)) )
 
 0 outFaultHeapInj : {0 h1, h2 : Heap} -> OutFault FaultOutOfFuel h1 = OutFault FaultOutOfFuel h2 -> h1 = h2
 outFaultHeapInj Refl = Refl
@@ -1801,26 +1731,25 @@ export
                (args : List Val) -> (h : Heap) -> (0 entry : LegalEntry before.mod plain callerBefore args h) ->
                (k : Nat) -> StepOutcomeRel (runFnWith oracle (S k) before.mod.fns callerBefore args h)
                                            (runFnWith oracle k after.mod.fns callerAfter args h)) ->
-  DirectCallerStepProof before after callerBefore callerAfter
-directCallerFromShiftedStep atZero shifted =
-  MkDirectCallerStepProof
-    (\oracle, okO, args, h, entry, k =>
+  FnModLaw before after callerBefore callerAfter
+directCallerFromShiftedStep atZero shifted oracle okO args h entry =
+  ( \k =>
       ( case k of
           Z   => ()
           S j => fst (stepRelNoFault (shifted oracle okO args h entry j))
-      , snd (stepRelNoFault (shifted oracle okO args h entry k)) ))
-    (\oracle, okO, args, h, entry, k1, fin1 => case k1 of
+      , snd (stepRelNoFault (shifted oracle okO args h entry k)) )
+  , \k1, fin1 => case k1 of
       Z   => let (_ ** (eqZ, _)) = atZero oracle okO args h entry in absurd (noFinAtFuel eqZ fin1)
-      S j => let (f2 ** obs) = stepRelFwd (shifted oracle okO args h entry j) fin1 in (j ** f2 ** obs))
-    (\oracle, okO, args, h, entry, k2, fin2 =>
-      let (f1 ** obs) = stepRelBwd (shifted oracle okO args h entry k2) fin2 in (S k2 ** f1 ** obs))
-    (\oracle, okO, args, h, entry, k1 => case k1 of
+      S j => let (f2 ** obs) = stepRelFwd (shifted oracle okO args h entry j) fin1 in (j ** f2 ** obs)
+  , \k2, fin2 =>
+      let (f1 ** obs) = stepRelBwd (shifted oracle okO args h entry k2) fin2 in (S k2 ** f1 ** obs)
+  , \k1 => case k1 of
       Z   => let (h0 ** (eqZ, prefZ)) = atZero oracle okO args h entry
                  0 hEq : Equal h0 h
                  hEq = sym (outFaultHeapInj eqZ)
              in (Z ** replace {p = \x => ObsTracePrefix x (OutcomeHeap (runFnWith oracle Z after.mod.fns callerAfter args h))} hEq prefZ)
-      S j => (j ** stepRelTraceFwd (shifted oracle okO args h entry j)))
-    (\oracle, okO, args, h, entry, k2 => (S k2 ** stepRelTraceBwd (shifted oracle okO args h entry k2)))
+      S j => (j ** stepRelTraceFwd (shifted oracle okO args h entry j))
+  , \k2 => (S k2 ** stepRelTraceBwd (shifted oracle okO args h entry k2)) )
 
 export
 0 untouchedModuleObs : {0 ph : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->

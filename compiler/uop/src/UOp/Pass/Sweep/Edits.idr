@@ -545,7 +545,6 @@ rootR2, bodyR2 : RegionNode
 rootR2 = MkRegionNode rRoot2 Nothing RgnFnBody [MkBlockArg uX2 i64Ty2x2 Borrow] [] [uE02, uE12, uC02, uC12, uB2, uA2, uS2, uRes2] uRet2
 bodyR2 = MkRegionNode rBody2 (Just rRoot2) RgnArrayBody [MkBlockArg uPI2 i64Ty2x2 Borrow, MkBlockArg uPJ2 i64Ty2x2 Borrow] [] [] uBT2
 
-export
 pull2x2Before : FnGraph
 pull2x2Before =
   MkFnGraph (idAt 0) "pull2x2" (TSum 0) rRoot2
@@ -554,6 +553,20 @@ pull2x2Before =
   where
     lit : UOpId -> Integer -> UOpNode
     lit u v = allocatedNode u i64Ty2x2 rRoot2 [] (InstConst (CBits W64 Signed v))
+
+-- Observe the real round without exporting the graph. The body returns
+-- j at [0,1]. Spell out the expected wire independently of the edit table.
+export
+pull2x2Result : Either PullLookupError (Bool, Nat, Nat)
+pull2x2Result =
+  let f = pull2x2Before
+      result = allocatedNode uRes2 (TSum 0) rRoot2 [uX2, uC12, uS2] (InstCon 0 0 FreshCell)
+      kept = take 4 f.nodes ++ [sNd2, result]
+      expected = {nodes := kept ++ [tNd2], regions := [{stmts := map (.nodeId) kept} rootR2]} f
+  in case runST (\scope => fusePullRoundST {s=scope} {plain=[]} f (countBuilds f) Refl) of
+    NoPullCandidates _ => Right (False, 0, countBuilds f)
+    FuseStepFailed err => Left err
+    FusedPullStep out _ _ n left _ _ => Right (out == expected, n, left)
 
 pull2x2Tbl : PullEditTable
 pull2x2Tbl = MkPullEditTable

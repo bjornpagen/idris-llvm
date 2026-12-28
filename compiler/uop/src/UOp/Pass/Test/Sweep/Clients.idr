@@ -9,7 +9,6 @@ import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Nat
 import Decidable.Equality
-import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Check
@@ -157,21 +156,10 @@ promotion fn expected order = do
       step = promoteStaticRevision entered finished Refl Refl Refl Refl closed (Cons2 witness Nil2)
   assertEq (fn.fnName ++ " exact promotion") True (out == expected)
 
--- The body returns j at [0,1]. Keep the strict use and the incoming formal;
--- derive the expected wire directly from the fixture without the edit table.
 pullRound : Tested String
-pullRound =
-  let f = pull2x2Before
-      [e0,e1,i,j,_,_,_,s,r,t] = f.nodes | _ => Left (Broken "2x2 input nodes")
-      [root,_] = f.regions | _ => Left (Broken "2x2 input regions")
-      [x] = root.args | _ => Left (Broken "2x2 input formal")
-      result = allocatedNode r.nodeId r.ty root.rgnId [x.argId, j.nodeId, s.nodeId] (InstCon 0 0 FreshCell)
-      kept = [e0,e1,i,j,s,result]
-      expected = {nodes := kept ++ [t], regions := [{stmts := map (.nodeId) kept} root]} f
-  in case runST (\scope => fusePullRoundST {s=scope} {plain=[]} f (countBuilds f) Refl) of
-    NoPullCandidates _ => Left (Broken "2x2 missed pull")
-    FuseStepFailed err => Left (Refused "2x2 pull" err)
-    FusedPullStep out _ _ n left _ _ => assertEq "2x2 exact pull" (True, 1, 0) (out == expected, n, left)
+pullRound = case pull2x2Result of
+  Left err => Left (Refused "2x2 pull" err)
+  Right observed => assertEq "2x2 exact pull" (True, 1, 0) observed
 
 export
 promotionChecks : Tested (List String)
