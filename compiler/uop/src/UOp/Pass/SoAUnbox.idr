@@ -5,6 +5,7 @@
 ||| returns an out-of-scope source id.
 module UOp.Pass.SoAUnbox
 
+import Control.Monad.Maybe
 import Data.Bits
 import Data.List
 import Data.Maybe
@@ -93,7 +94,9 @@ mutual
   cloneNormalST : STMap UOpId s UOpNode -> RegionId -> RegionId -> Nat ->
                   STSet UOpId s -> UOpNode -> STMap UOpId s UOpId -> RwST s -> ST s (Maybe UOpId)
   cloneNormalST nodeMap oldR newR fuel visiting nd cmap rw = do
-    Just newSrcs <- mapStrictST (\u => cloneBodyDepST nodeMap oldR newR fuel visiting u cmap rw) nd.src | Nothing => pure Nothing
+    Just newSrcs <- runMaybeT (remapSrcM {m=MaybeT (ST s)}
+                       (\u => MkMaybeT (cloneBodyDepST nodeMap oldR newR fuel visiting u cmap rw)) nd.src)
+      | Nothing => pure Nothing
     newId <- allotST rw.nextNode
     ignore (pushSTVec rw.newNodes (relabelNode newId newR nd newSrcs))
     insertNatMap cmap nd.nodeId newId; pure (Just newId)
@@ -324,10 +327,10 @@ unbox place sums stats deltas f = go f.nodes False f
           go left True g next
 
 export
-runSoAUnbox : (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
+runSoAUnbox : (hw : HwTarget) -> (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
               (1 job : Pipeline.Start src ColumnsAt () m m.mod) ->
               Change {a=Unboxed m} src Nothing Nothing PhPostDefunc PhPostDefunc m.mod SoAUnbox.unboxedModule
-runSoAUnbox {hw} src job = takeInput job (\(Given checked) => runST (\s => do
+runSoAUnbox hw src job = takeInput job (\(Given checked) => runST (\s => do
   stats <- newSTRef {s} zeroSoAStats
   deltas <- newSTRef {s} zeroDeltas
   done <- sweep {stable = \f => firstCandidate checked.mod.sums f.nodes = Nothing} {task = \_ => Candidate}

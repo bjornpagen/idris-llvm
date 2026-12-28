@@ -146,7 +146,7 @@ prepareArrays cfg hw imports src = do
           (checkRevision PhPostDefunc imports inlined valid edits)
         let checked = MkVerifiedModule (revisedModule inlined edits) accepted
             0 revTrans = compose revInline c
-            Revised columns d = runSoAUnbox src (enterStage AtColumns checked revTrans accepted)
+            Revised columns d = runSoAUnbox hw src (enterStage AtColumns checked revTrans accepted)
             colMod = unboxedModule columns
         colOk <- mapFst (ErrVerifyStage "columns(PostDefunc)") (checkLinked PhPostDefunc imports colMod)
         Right (colMod, colOk, compose revTrans d, done.inlinedStats, done.inlinedNotes)
