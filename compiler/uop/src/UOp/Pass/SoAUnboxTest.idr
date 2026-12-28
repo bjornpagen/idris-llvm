@@ -33,7 +33,7 @@ import UOp.Pass.TestPipe
 probeColumns : UIRModule -> Tested (UIRModule, FnGraph, SoAStats)
 probeColumns m = do
   linked <- assertOk "column input" (checkLinked PhPostDefunc noImports m)
-  (rows, st, _) <- assertOk "columns" (unboxColumns targetAppleM6 m)
+  (rows, st) <- assertOk "columns" (unboxColumns targetAppleM6 m)
   _ <- assertOk "column revision" (checkRevision PhPostDefunc noImports m linked rows)
   let out = revisedModule m rows
   first <- entryGraph out

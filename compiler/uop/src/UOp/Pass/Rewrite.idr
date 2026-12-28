@@ -670,32 +670,12 @@ singleCtorTable = foldl (\acc, (sid, cs) => case cs of
             then SM.insert sid fs acc else acc
   _ => acc) SM.empty
 
-public export
-record SplitCallEdit where
-  constructor MkSplitCallEdit
-  callerFn : FnId
-  callNode : UOpId
-  calleeFn : FnId
-  oldSrc   : List UOpId
-  newSrc   : List UOpId
-
-public export
-record SplitEditWitness where
-  constructor MkSplitEditWitness
-  splitFns  : List (FnId, List BlockArg, List BlockArg)
-  callEdits : List SplitCallEdit
-  deltas    : EditDeltas
-
-zeroSplitWitness : SplitEditWitness
-zeroSplitWitness = MkSplitEditWitness [] [] zeroDeltas
-
 data SplitOutcome : (0 input : UIRModule) -> Type where
   SplitUnchanged : List OptNote -> SplitOutcome input
-  SplitChanged   : (out : List FnGraph) -> ScalarSplitStats -> SplitEditWitness -> List OptNote -> SplitOutcome input
+  SplitChanged   : (out : List FnGraph) -> ScalarSplitStats -> List OptNote -> SplitOutcome input
 
--- Simultaneous caller+callee scalar parameter splitting (no heuristic 4/12 cutoffs,
--- non-root only, exact `(Ty, OwnershipMode)` preservation). Returns full witness
--- recording every split signature and every rewritten call/tail-call site.
+-- One plan rewrites each internal signature and its direct and tail calls.
+-- Fields keep their parameter's ownership mode.
 expandSplits : (m : UIRModule) -> OptNoteLog s -> ST s (SplitOutcome m)
 expandSplits m notes = do
   let singleMap = singleCtorTable m.sums
@@ -745,14 +725,8 @@ expandSplits m notes = do
     if pCount == 0 then pure (SplitUnchanged !(readOptNotesST notes)) else do
       let plans = factsFrom Nothing m.nextFn planRows
       callsRef <- newSTRef (the Nat 0)
-      splitFnsRef <- newSTRef (the (List (FnId, List BlockArg, List BlockArg)) [])
-      callEditsRef <- newSTRef (the (List SplitCallEdit) [])
-      removedRef <- newSTRef (the Nat 0)
-      addedRef <- newSTRef (the Nat 0)
-      fns' <- mapListST (\fg => rewriteSplitFn plans callsRef splitFnsRef callEditsRef removedRef addedRef fg) m.fns
-      let witness = MkSplitEditWitness !(readSTRef splitFnsRef) !(readSTRef callEditsRef)
-                      (MkEditDeltas !(readSTRef removedRef) !(readSTRef addedRef) 0 0 0 0 0 0 0)
-      pure (SplitChanged fns' (MkScalarSplitStats pCount !(readSTRef callsRef)) witness !(readOptNotesST notes))
+      fns' <- mapListST (rewriteSplitFn plans callsRef) m.fns
+      pure (SplitChanged fns' (MkScalarSplitStats pCount !(readSTRef callsRef)) !(readOptNotesST notes))
   where
     onlyProjected : FnGraph -> Nat -> BlockArg -> Nat -> Nat -> Bool
     onlyProjected fg slotIdx arg sid nF = all (\nd =>
@@ -768,10 +742,8 @@ expandSplits m notes = do
       map (newAs ++) (expandArgs nRef pMap as ps)
     expandArgs nRef pMap (a :: as) (KeepParam :: ps) = map (a ::) (expandArgs nRef pMap as ps)
     expandArgs _ _ as _ = pure as
-    rewriteSplitFn : FnFacts (Maybe FnSplitPlan) -> STRef s Nat ->
-                     STRef s (List (FnId, List BlockArg, List BlockArg)) ->
-                     STRef s (List SplitCallEdit) -> STRef s Nat -> STRef s Nat -> FnGraph -> ST s FnGraph
-    rewriteSplitFn plans callsRef splitFnsRef callEditsRef removedRef addedRef fg = do
+    rewriteSplitFn : FnFacts (Maybe FnSplitPlan) -> STRef s Nat -> FnGraph -> ST s FnGraph
+    rewriteSplitFn plans callsRef fg = do
       let myPlan = factAt plans fg.fnId
           hasCall = any (\n => maybe False (isJust . factAt plans . (.callee)) (directCall n)) fg.nodes
       if isNothing myPlan && not hasCall then pure fg else do
@@ -790,23 +762,19 @@ expandSplits m notes = do
         rootArgs' <- case (myPlan, fastRootRegion fg) of
           (Just pl, Just root) =>
             if length root.args == pl.origArity
-              then do
-                newAs <- expandArgs nextRef paramMap root.args pl.splits
-                modifySTRef splitFnsRef ((fg.fnId, root.args, newAs) ::)
-                pure newAs
+              then expandArgs nextRef paramMap root.args pl.splits
               else pure root.args
           (_, Just root) => pure root.args
           (_, Nothing) => pure []
         whenJustST myPlan (\_ => forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
           (InstField _ 0 fi, [p]) => whenJustST !(lookupST paramMap p) (\fids =>
-            whenJustST (listNth fi fids) (\fid => insertST subst nd.nodeId fid >> insertST repls nd.nodeId (mkUnitTombstoneNode nd.nodeId nd.home) >> setBitST erased nd.nodeId >> modifySTRef removedRef S))
-          (InstTag, [p]) => whenST !(containsST paramMap p) (insertST repls nd.nodeId (knownTag nd 0) >> setBitST erased nd.nodeId >> modifySTRef removedRef S)
+            whenJustST (listNth fi fids) (\fid => insertST subst nd.nodeId fid >> insertST repls nd.nodeId (mkUnitTombstoneNode nd.nodeId nd.home) >> setBitST erased nd.nodeId))
+          (InstTag, [p]) => whenST !(containsST paramMap p) (insertST repls nd.nodeId (knownTag nd 0) >> setBitST erased nd.nodeId)
           _ => pure ()))
         let projLoop : RegionId -> Nat -> Nat -> List Ty -> UOpId -> ST s (List UOpId)
             projLoop _ _ _ [] _ = pure []
             projLoop h sid fi (t :: ts) u = do
               fid <- allotST nextRef; _ <- pushSTVec added (mkStmtNode fid t h [u] (InstField sid 0 fi) {result = Refl}).node
-              modifySTRef addedRef S
               map (fid ::) (projLoop h sid (S fi) ts u)
             fields : RegionId -> Nat -> List Ty -> UOpId -> ST s (List UOpId, List UOpId)
             fields h sid tys u = case !(lookupST paramMap u) of
@@ -823,7 +791,6 @@ expandSplits m notes = do
             (newSrc, pre) <- expandCall nd.home pl.splits nd.src
             unlessST (null pre) (insertST preStmts nd.nodeId pre)
             insertST repls nd.nodeId (retargetCall nd ct.callee newSrc)
-            modifySTRef callEditsRef (MkSplitCallEdit fg.fnId nd.nodeId ct.callee nd.src newSrc ::)
             modifySTRef callsRef S)))
         let remap = \nd => map (withNodeSrc nd) (remapSrcM (\u => lookupNatMapOr subst u u) nd.src)
         baseN <- mapListST (\nd => lookupNatMapOr repls nd.nodeId nd >>= remap) fg.nodes
@@ -837,30 +804,21 @@ expandSplits m notes = do
 
 export
 data Simplified : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where
-  Done : (out : UIRModule) -> RewriteStats -> ScalarSplitStats -> SplitEditWitness -> List OptNote ->
+  Done : (out : UIRModule) -> RewriteStats -> ScalarSplitStats -> List OptNote ->
          (0 pinned : out.roots = input.roots) -> Simplified hw cfg input
 
 export (.simplified) : Simplified hw cfg input -> UIRModule
-(.simplified) (Done m _ _ _ _ _) = m
+(.simplified) (Done m _ _ _ _) = m
 export (.rewriteStats) : Simplified hw cfg input -> RewriteStats
-(.rewriteStats) (Done _ r _ _ _ _) = r
+(.rewriteStats) (Done _ r _ _ _) = r
 export (.splitStats) : Simplified hw cfg input -> ScalarSplitStats
-(.splitStats) (Done _ _ s _ _ _) = s
-export (.splitWitness) : Simplified hw cfg input -> SplitEditWitness
-(.splitWitness) (Done _ _ _ w _ _) = w
+(.splitStats) (Done _ _ s _ _) = s
 export (.splitNotes) : Simplified hw cfg input -> List OptNote
-(.splitNotes) (Done _ _ _ _ ns _) = ns
-
-export
-(.rewriteDeltas) : Simplified hw cfg input -> EditDeltas
-(.rewriteDeltas) s =
-  let r = s.rewriteStats
-      removed = r.dced + r.folded + r.csed + r.guardsEliminated + r.switchesFolded
-  in addDeltas (MkEditDeltas removed 0 0 0 0 0 0 0 0) s.splitWitness.deltas
+(.splitNotes) (Done _ _ _ ns _) = ns
 
 export
 0 simplifiedRoots : (r : Simplified hw cfg input) -> r.simplified.roots = input.roots
-simplifiedRoots (Done _ _ _ _ _ pinned) = pinned
+simplifiedRoots (Done _ _ _ _ pinned) = pinned
 
 -- Build call permissions and field layouts once. Never split parameters
 -- after a failed local rewrite, or mix pre-split callers with new workers.
@@ -892,5 +850,5 @@ rewriteRows hw cfg src plain headProjection = runST $ \s => do
   result <- expandSplits (build bodies) notes
   final <- readSTRef stats
   pure $ Right $ case result of
-    SplitUnchanged ns => Done (build bodies) final zeroScalarSplitStats zeroSplitWitness ns Refl
-    SplitChanged fs counts witness ns => Done (build fs) final counts witness ns Refl
+    SplitUnchanged ns => Done (build bodies) final zeroScalarSplitStats ns Refl
+    SplitChanged fs counts ns => Done (build fs) final counts ns Refl

@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Shared per-edit delta accounting, effect/capture classification, list
-||| utilities, and the single finite-domain cycle-detecting alias resolver.
+||| Shared capture classification, list utilities and cycle-detecting alias resolution.
 module UOp.Pass.InlineUtil
 
 import public Control.Monad.Identity
@@ -21,38 +20,6 @@ import UOp.Types
 
 %hide Prelude.(>>)
 %default total
-
--- Per-edit delta accounting vector derived once at each edit site
--- (no full-module rescanning and no global weighted scalar price as authority).
-public export
-record EditDeltas where
-  constructor MkEditDeltas
-  defsRemoved   : Nat
-  defsAdded     : Nat
-  callsRemoved  : Nat
-  callsAdded    : Nat
-  allocsRemoved : Nat
-  allocsAdded   : Nat
-  loopsRemoved  : Nat
-  loopsAdded    : Nat
-  clonesCreated : Nat
-
-public export
-zeroDeltas : EditDeltas
-zeroDeltas = MkEditDeltas 0 0 0 0 0 0 0 0 0
-
-public export
-addDeltas : EditDeltas -> EditDeltas -> EditDeltas
-addDeltas a b = MkEditDeltas
-  (a.defsRemoved + b.defsRemoved)
-  (a.defsAdded + b.defsAdded)
-  (a.callsRemoved + b.callsRemoved)
-  (a.callsAdded + b.callsAdded)
-  (a.allocsRemoved + b.allocsRemoved)
-  (a.allocsAdded + b.allocsAdded)
-  (a.loopsRemoved + b.loopsRemoved)
-  (a.loopsAdded + b.loopsAdded)
-  (a.clonesCreated + b.clonesCreated)
 
 -- Shared capture/effect classification.
 public export

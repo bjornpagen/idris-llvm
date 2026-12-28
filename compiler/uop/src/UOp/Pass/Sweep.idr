@@ -669,10 +669,6 @@ candRetiredRgns [] = []
 candRetiredRgns (c :: cs) = c.body.rgnId :: candRetiredRgns cs
 
 public export
-countRemovedNodes : PullEditTable -> FnGraph -> Nat
-countRemovedNodes tbl fg = count (\nd => isRemNode tbl nd.nodeId) fg.nodes
-
-public export
 0 BindPairOk : PullEditTable -> (UOpId, UOpId) -> Type
 BindPairOk tbl (p, i) = (isRemNode tbl p = True, pullResolve tbl p = pullResolve tbl i)
 
@@ -1601,7 +1597,7 @@ data PullRoundResult : (0 plain : List Nat) -> (0 f : FnGraph) -> Type where
                      PullRoundResult plain f
   FusedPullStep    : (after : FnGraph) -> {0 grp : Group f after} ->
                      (0 rule : Rule Nothing PhPostDefunc plain f after grp) ->
-                     (fusedCount : Nat) -> (deltas : EditDeltas) ->
+                     (fusedCount : Nat) ->
                      (0 shrinks : LT (countBuilds after) (countBuilds f)) ->
                      PullRoundResult plain f
   FuseStepFailed   : (err : PullLookupError) -> PullRoundResult plain f
@@ -1779,10 +1775,10 @@ finishPullRound {plain} fg0 fusable ne tbl =
     mkRes : (after : FnGraph) -> {0 g : FnGraph} -> (0 eq : after = g) ->
             {0 grp : Group fg0 g} ->
             (0 rule : Rule Nothing PhPostDefunc plain fg0 g grp) ->
-            (fusedCnt : Nat) -> (deltas : EditDeltas) ->
+            (fusedCnt : Nat) ->
             (0 lt : LT (countBuilds g) (countBuilds fg0)) ->
             PullRoundResult plain fg0
-    mkRes after Refl rule fc d lt = FusedPullStep after rule fc d lt
+    mkRes after Refl rule fc lt = FusedPullStep after rule fc lt
 
     go : (after : FnGraph) -> (0 eqAfter : after = pullApplyGraph tbl fg0) -> PullRoundResult plain fg0
     go after eqAfter =
@@ -1794,13 +1790,11 @@ finishPullRound {plain} fg0 fusable ne tbl =
                No _ => FuseStepFailed (ErrPullNoDecrease (countBuilds after) (countBuilds fg0))
                Yes ltProof =>
                  let fusedCnt = length fusable
-                     remCnt = countRemovedNodes tbl fg0
-                     deltas = MkEditDeltas remCnt 0 0 0 fusedCnt 0 fusedCnt 0 0
                      0 cands = toCandAll {fg0} fusable
                      0 sigP = replace {p = \g => graphSignature g = graphSignature fg0} eqAfter sigEq
                      0 ltP = replace {p = \g => LT (countBuilds g) (countBuilds fg0)} eqAfter ltProof
                      0 rule = PullStep {plain} {before = fg0} {tbl} sigP cands (nonEmptyMap ne) valid (allPullLaws (map (.cand) fusable)) ltP
-                 in mkRes after eqAfter rule fusedCnt deltas ltP
+                 in mkRes after eqAfter rule fusedCnt ltP
 
 export
 fusePullRoundST : {0 plain : List Nat} -> (fg0 : FnGraph) -> ST s (PullRoundResult plain fg0)
@@ -2690,9 +2684,9 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subj
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m r)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m r)
   SplitColumns : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
-    {0 edits : BodyRevision (\_ => ()) m.fns} -> {0 stats : SoAStats} -> {0 deltas : EditDeltas} ->
+    {0 edits : BodyRevision (\_ => ()) m.fns} -> {0 stats : SoAStats} ->
     (0 prior : LinkedProof PhPostDefunc imports m) ->
-    (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
+    (0 exact : unboxColumns hw m = Right (edits, stats)) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
   LiftedFunctions : {0 src : Subject hw imports} -> {0 out : ClosedImage} -> {0 stats : DefuncStats} ->
@@ -2838,9 +2832,9 @@ pruneRevision = Pruned
 
 export
 0 columnRevision : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
-    {0 edits : BodyRevision (\_ => ()) m.fns} -> {0 stats : SoAStats} -> {0 deltas : EditDeltas} ->
+    {0 edits : BodyRevision (\_ => ()) m.fns} -> {0 stats : SoAStats} ->
     (0 prior : LinkedProof PhPostDefunc imports m) ->
-    (0 exact : unboxColumns hw m = Right (edits, stats, deltas)) ->
+    (0 exact : unboxColumns hw m = Right (edits, stats)) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m edits)) ->
     Revision src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m edits)
 columnRevision = SplitColumns

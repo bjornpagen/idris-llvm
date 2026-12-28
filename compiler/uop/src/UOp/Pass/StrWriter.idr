@@ -311,13 +311,6 @@ export (.writerStats) : Written input -> StrWriterStats
 (.writerStats) (Writers _ stats _) = stats
 
 export
-(.writerDeltas) : Written input -> EditDeltas
-(.writerDeltas) w =
-  let s = w.writerStats
-      n = s.tailAccLowered + s.selfRecLowered
-  in MkEditDeltas 0 0 0 0 0 n 0 0 n
-
-export
 lowerStringWriters : (m : UIRModule) -> Written m
 lowerStringWriters m = runST (\s => do
   names <- newSTRef {s} (the (Maybe (SortedSet String)) Nothing)

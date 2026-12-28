@@ -197,7 +197,7 @@ prepareArrays cfg hw imports src = do
         accepted <- mapFst (ErrVerifyStage "transitions(PostDefunc)")
           (checkRevision PhPostDefunc imports done.inlinedModule valid edits)
         let 0 revTrans = compose revInline (pruneRevision valid transition accepted)
-        Element (rows, _, _) columns <- takeInput (enterStage AtColumns (revisedModule done.inlinedModule edits) revTrans accepted)
+        Element (rows, _) columns <- takeInput (enterStage AtColumns (revisedModule done.inlinedModule edits) revTrans accepted)
           (\(Given _) => recorded (ErrVerifyStage "column plan") (unboxColumns hw (revisedModule done.inlinedModule edits)))
         colOk <- mapFst (ErrVerifyStage "columns(PostDefunc)")
           (checkRevision PhPostDefunc imports (revisedModule done.inlinedModule edits) accepted rows)

@@ -66,9 +66,9 @@ collectMuts (nd :: ns) =
 -- Bounded by exact initial live `OpArrayBuild` count: when budget hits `Z`,
 -- `bound` proves `countBuilds cur = Z` with zero runtime proof allocation.
 -- Every productive step strictly shrinks `countBuilds cur` (`PullStep`).
-lower : {0 plain : List Nat} -> STRef s ArraysStats -> STRef s EditDeltas ->
+lower : {0 plain : List Nat} -> STRef s ArraysStats ->
         (f : FnGraph) -> ST s (Either PullLookupError (ArrayFnDone plain f))
-lower stats deltasRef f = fuseAll (countBuilds f) f reflexive
+lower stats f = fuseAll (countBuilds f) f reflexive
   where
     fuseAll : (budget : Nat) -> (cur : FnGraph) -> (0 bound : LTE (countBuilds cur) budget) ->
               ST s (Either PullLookupError (ArrayFnDone plain cur))
@@ -78,9 +78,8 @@ lower stats deltasRef f = fuseAll (countBuilds f) f reflexive
     fuseAll (S k) cur bound = fusePullRoundST {plain} cur >>= \case
       NoPullCandidates muts complete => pure (Right (FnDoneSame muts complete))
       FuseStepFailed err => pure (Left err)
-      FusedPullStep next rule fusedCount deltas lt => do
+      FusedPullStep next rule fusedCount lt => do
         modifySTRef stats (\st => MkArraysStats (st.arrayBuildsLowered + fusedCount) st.larrayMovesVerified)
-        modifySTRef deltasRef (`addDeltas` deltas)
         Right rest <- fuseAll k next (fromLteSucc (transitive lt bound)) | Left err => pure (Left err)
         pure (Right (chainFnDone next {eqG = Refl} rule rest))
 
@@ -93,7 +92,6 @@ runArraysPassWithStats src before linked = runST (\s => do
   IsFalse _ <- pure (decideBool (allList (isNothing . arrayWork) before.fns))
     | IsTrue idle => pure (Right (Revised (before, MkArraysStats 0 0) (noArrayWork before linked idle)))
   stats <- newSTRef {s} (MkArraysStats 0 0)
-  deltasRef <- newSTRef {s} zeroDeltas
-  Right done <- sweepArraysST src before linked (lower stats deltasRef) | Left err => pure (Left err)
+  Right done <- sweepArraysST src before linked (lower stats) | Left err => pure (Left err)
   st <- readSTRef stats
   pure (Right (withCompletedArrays done (\out, rev => Revised {graph = Builtin.fst} (out, st) rev))))

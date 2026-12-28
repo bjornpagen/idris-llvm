@@ -254,7 +254,7 @@ pruneDeadPeeledConsST nCap peeled fg0 = do
   rs <- mapListST (\rn => map (retainBindings rn) (filterListST (map not . memberVisited dead) rn.stmts)) fg0.regions
   pure ({ nodes := ns, regions := rs } fg0)
 
-applySoAPlanST : FnGraph -> STGraphIndex s -> SoAPlan -> ST s (Maybe (FnGraph, SoAStats, EditDeltas))
+applySoAPlanST : FnGraph -> STGraphIndex s -> SoAPlan -> ST s (Maybe (FnGraph, SoAStats))
 applySoAPlanST fg gi plan = do
   rw <- initRwST gi; arrCols <- newSTNatMap gi.nodeCap
   Just rootCols <- emitColumnsST gi plan arrCols rw | Nothing => pure Nothing
@@ -281,8 +281,7 @@ applySoAPlanST fg gi plan = do
   forEachST newR (ignore . pushSTVec allRVec)
   fgClean <- pruneDeadPeeledConsST !(readSTRef rw.nextNode) peeled ({ nodes := !(toListSTVec allNVec), regions := !(toListSTVec allRVec) } fg)
   let ncols = length rootCols
-      deltas = MkEditDeltas (length peeled) (length newN) 0 0 1 ncols 1 ncols 0
-  pure (Just (fgClean, MkSoAStats 1 ncols readsRw (length plan.drops) 0, deltas))
+  pure (Just (fgClean, MkSoAStats 1 ncols readsRw (length plan.drops) 0))
 
 -- Splitting may grow the node list. Only aggregate builds can be split,
 -- and every new column has a scalar element, so this measure must fall.
@@ -300,9 +299,9 @@ products fg = count productBuild fg.nodes
       TLArray _ t => aggregate t
       _ => False
 
-unbox : LayoutTable -> List (Nat, List (List Ty)) -> STRef s SoAStats -> STRef s EditDeltas ->
+unbox : LayoutTable -> List (Nat, List (List Ty)) -> STRef s SoAStats ->
         (f : FnGraph) -> ST s (Either VerifyError (BodyAction (\_ => ()) f))
-unbox place sums stats deltas f = case firstCandidate sums f.nodes of
+unbox place sums stats f = case firstCandidate sums f.nodes of
   Nothing => pure (Right (Preserve ()))
   Just c => go f Refl (Preserve ()) c (sizeAccessible (products f))
   where
@@ -315,7 +314,7 @@ unbox place sums stats deltas f = case firstCandidate sums f.nodes of
         | (Nothing, n) => do
             modifySTRef stats (\st => { candidatesDeclined $= (+ n) } st)
             pure (Right done)
-      Just (g, delta, edits) <- applySoAPlanST fg gi plan
+      Just (g, delta) <- applySoAPlanST fg gi plan
         | Nothing => do
             modifySTRef stats (\st => { candidatesDeclined $= S } st)
             pure (Right done)
@@ -324,7 +323,6 @@ unbox place sums stats deltas f = case firstCandidate sums f.nodes of
       Yes smaller <- pure (isLTE (S (products g)) (products fg))
         | No _ => pure (Left (ErrInFunction f.fnName (ErrBadRootRegion g.root)))
       modifySTRef stats (addSoAStats delta)
-      modifySTRef deltas (addDeltas edits)
       let 0 kept = trans sig same
           next = Recheck {stable = \_ => ()} g kept
       case firstCandidate sums g.nodes of
@@ -333,10 +331,9 @@ unbox place sums stats deltas f = case firstCandidate sums f.nodes of
 
 export
 unboxColumns : HwTarget -> (m : UIRModule) ->
-               Either VerifyError (BodyRevision (\_ => ()) m.fns, SoAStats, EditDeltas)
+               Either VerifyError (BodyRevision (\_ => ()) m.fns, SoAStats)
 unboxColumns hw m = runST (\s => do
   stats <- newSTRef {s} zeroSoAStats
-  deltas <- newSTRef {s} zeroDeltas
-  Right rows <- editBodies m.fns (unbox (computeLayouts m hw) m.sums stats deltas)
+  Right rows <- editBodies m.fns (unbox (computeLayouts m hw) m.sums stats)
     | Left err => pure (Left err)
-  pure (Right (rows, !(readSTRef stats), !(readSTRef deltas))))
+  pure (Right (rows, !(readSTRef stats))))

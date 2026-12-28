@@ -223,7 +223,6 @@ record ConstructorPlan (0 imports : RustRegistry) (0 roots : List1 FnId) where
   0 entries : program.roots = roots
   rows : ConstructorRows
   stats : InlineStats
-  deltas : EditDeltas
   originals : Bound Functions
   fixed : List FnId
   origins : SM.SortedMap FnId SpecOrigin
@@ -237,7 +236,7 @@ record Planner (0 s : Type) (rows : ConstructorRows) (env : TypeEnv) where
   originals : FnFacts (Maybe (FnGraph, Bool))
   promised  : VisitedView FnId s
   consumers : STMap FnId s (Maybe (List (ConsumerSlot rows)))
-  emit      : STRef s (SpecCache, List FnGraph, Bound Functions, InlineStats, EditDeltas,
+  emit      : STRef s (SpecCache, List FnGraph, Bound Functions, InlineStats,
                        SM.SortedMap FnId SpecOrigin, SM.SortedMap FnId (SM.SortedMap UOpId OrigConId), Nat)
   optNotes  : OptNoteLog s
   error     : STRef s (Maybe InlineFailure)
@@ -312,7 +311,7 @@ requestSpec : Planner s rows env -> FnGraph -> List (ParamArg rows env) -> ST s 
 requestSpec st body args = do
   let slotOps = map argOpening args
   True <- pure (any isJust slotOps) | False => pure Nothing
-  (sel, ws, end, sts, dlts, origs, conMap, nov) <- readSTRef st.emit
+  (sel, ws, end, sts, origs, conMap, nov) <- readSTRef st.emit
   let calOrigin = fromMaybe (baseOrigin body) (SM.lookup body.fnId origs)
       newPat = mergeSpecPatPositional calOrigin.pat calOrigin.slotPaths slotOps
       key = (calOrigin.origFn, newPat)
@@ -326,8 +325,7 @@ requestSpec st body args = do
       newOrigin = MkSpecOrigin calOrigin.origFn newPat (extendSlotPositional calOrigin.slotPaths slotOps)
   if not !(keepsPromises st body f) then pure Nothing
     else do
-      let d1 = addDeltas dlts ({ clonesCreated := 1, defsAdded := length f.nodes } zeroDeltas)
-      writeSTRef st.emit (SM.insert key w sel, f :: ws, next, { specsCreated $= S } sts, d1,
+      writeSTRef st.emit (SM.insert key w sel, f :: ws, next, { specsCreated $= S } sts,
                           SM.insert fn newOrigin origs, SM.insert fn carriedCons conMap, S nov)
       pure (Just w)
 
@@ -343,7 +341,7 @@ planBody st edges editedRef held = do
     Just (cal, True) <- pure (factAt st.originals ct.callee) | _ => pure ()
     mc <- lookupST st.consumers cal.fnId >>= maybe (consumerST cal >>= (\c => insertST st.consumers cal.fnId c >> pure c)) pure
     whenJustST mc (\calSlots => whenST (length site.src == length calSlots) $ do
-      (_, _, _, _, _, origs, conMap, _) <- readSTRef st.emit
+      (_, _, _, _, origs, conMap, _) <- readSTRef st.emit
       let calOrigin = fromMaybe (baseOrigin cal) (SM.lookup cal.fnId origs)
           callerCons = fromMaybe SM.empty (SM.lookup f.fnId conMap)
       -- Positional check ensures `calOrigin.slotPaths` aligns 1-to-1 with `calSlots` and `site.src`.
@@ -356,9 +354,9 @@ planBody st edges editedRef held = do
   case !(editedCalls edits f) of
     Nothing => pure held
     Just g => do
-      (sel, ws, end, sts, dlts, origs, conMap, nov) <- readSTRef st.emit
+      (sel, ws, end, sts, origs, conMap, nov) <- readSTRef st.emit
       let MkCompactedMap c carried = compactInlineMap (fromMaybe SM.empty (SM.lookup f.fnId conMap)) g
-      writeSTRef st.emit (sel, ws, end, sts, dlts, origs, SM.insert f.fnId carried conMap, nov)
+      writeSTRef st.emit (sel, ws, end, sts, origs, SM.insert f.fnId carried conMap, nov)
       pure (fresh c)
 
 planWorkersWith : OptNotesConfig -> SM.SortedMap FnId SpecOrigin ->
@@ -380,17 +378,17 @@ planWorkersWith cfg priorOrigins priorCons priorSpecs p demands observed valid p
       in pure ((f.fnId, Just (f, local && not (hasUniqueRgn f))) :: ts, if local then roots else f.fnId :: roots)) ([], []) m.fns
     err <- newSTRef (the (Maybe InlineFailure) Nothing)
     st <- pure (Search {rows} {env = moduleTypeEnvOf m} label (factsFrom Nothing m.nextFn targets) promised !(newSTTable m.nextFn)
-      !(newSTRef (priorSpecs, [], m.nextFn, emptyInlineStats, zeroDeltas, priorOrigins, priorCons, 0)) !(newOptNoteLog cfg) err)
+      !(newSTRef (priorSpecs, [], m.nextFn, emptyInlineStats, priorOrigins, priorCons, 0)) !(newOptNoteLog cfg) err)
     editedRef <- newSTRef False
     bodies <- mapListST (planBody st edges editedRef) p.bodies
     Nothing <- readSTRef err | Just e => pure (Left e)
-    (specs, ws, end, stats, deltas, origins, conMap, nov) <- readSTRef st.emit
+    (specs, ws, end, stats, origins, conMap, nov) <- readSTRef st.emit
     anyEdited <- readSTRef editedRef
     if nov == 0 && not anyEdited
-      then pure (Right (Planned p valid pinned rows stats deltas m.nextFn fixed origins conMap specs 0, !(readOptNotesST st.optNotes)))
+      then pure (Right (Planned p valid pinned rows stats m.nextFn fixed origins conMap specs 0, !(readOptNotesST st.optNotes)))
       else do
         Right ok' <- pure (linkProgram (withBodies p end (bodies ++ map fresh (reverse ws)))) | Left e => pure (Left (PlanFailure e))
-        pure (Right (Planned (withBodies p end (bodies ++ map fresh (reverse ws))) ok' pinned rows stats deltas m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))))
+        pure (Right (Planned (withBodies p end (bodies ++ map fresh (reverse ws))) ok' pinned rows stats m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))))
 
 -- Each join splices one ordered block. Its left statement count determines
 -- the declaration shift on the right, independent of how merges associate.
@@ -680,7 +678,6 @@ record STInlineEnv (0 s : Type) where
   callCountTbl : STMap FnId s Nat
   infoTbl : STMap FnId s FnInlineInfo
   statsRef : STRef s InlineStats
-  deltasRef : STRef s EditDeltas
   optNotes : OptNoteLog s
   spentInlines : STRef s InlineSpent
   novelSpent : STRef s Nat
@@ -785,7 +782,6 @@ sweepCaller env i = do
           modifySTRef env.statsRef (\a => case choice of
             Arm _ _ _ => { armsPeeled $= S } a
             Body _ => if tail then { tailCallsInlined $= S } a else { callsInlined $= S } a)
-          modifySTRef env.deltasRef (\d => addDeltas d (MkEditDeltas 0 (length (additions edit)) 1 0 0 0 0 0 1))
           -- Transport callee `OrigConId`s onto fresh cloned nodes in the caller via `spliceOriginMap`.
           allCons <- readSTRef env.conOriginsRef
           let calCons = fromMaybe SM.empty (SM.lookup ci allCons)
@@ -810,7 +806,6 @@ sweepCaller env i = do
     insertST env.fnsTbl i (fresh clean)
     insertST env.infoTbl i !(classifyFnST clean)
     modifySTRef env.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
-    modifySTRef env.deltasRef (\d => addDeltas d (MkEditDeltas j 0 0 0 m 0 0 0 0))
     pure (Right True)
 
 record Round (0 imports : RustRegistry) (0 roots : List1 FnId) where
@@ -818,7 +813,6 @@ record Round (0 imports : RustRegistry) (0 roots : List1 FnId) where
   program : Program PhPostDefunc imports
   0 entries : program.roots = roots
   counts : InlineStats
-  deltas : EditDeltas
   promised : List FnId
   spent : InlineSpent
   cons : SM.SortedMap FnId (SM.SortedMap UOpId OrigConId)
@@ -862,11 +856,10 @@ inlineRound noteCfg plan (pinned, priorSpent) = runST (\s => do
       components <- callComponentsST edges
       j0 <- readSTRef j0Ref
       stats <- newSTRef ({ joinsSimplified := j0 } plan.stats)
-      deltas <- newSTRef (addDeltas plan.deltas ({ defsRemoved := j0 } zeroDeltas))
       spentRef <- newSTRef priorSpent
       novelRef <- newSTRef (the Nat 0)
       let env = MkSTInlineEnv mod.roots mod.nextFn plan.rows plan.program.declared plan.origins conOriginsRef table fixed pinnedSet retainedBase
-                  !(newSTTable mod.nextFn) !(newSTTable mod.nextFn) stats deltas !(newOptNoteLog noteCfg) spentRef novelRef
+                  !(newSTTable mod.nextFn) !(newSTTable mod.nextFn) stats !(newOptNoteLog noteCfg) spentRef novelRef
       forEachST plan.fixed (setBitST fixed)
       forEachST pinned (setBitST pinnedSet)
       seedAct <- newSTVec 8
@@ -916,14 +909,13 @@ inlineRound noteCfg plan (pinned, priorSpent) = runST (\s => do
           mFinal <- readSTRef mFinalRef
           anyEdit <- readSTRef anyEditRef
           statsOut <- map (\a => { memosInlined $= (+ mFinal) } a) (readSTRef env.statsRef)
-          deltasOut <- map (\d => addDeltas d ({ allocsRemoved := mFinal } zeroDeltas)) (readSTRef env.deltasRef)
           spentOut <- readSTRef env.spentInlines
           consOut <- readSTRef conOriginsRef
           notesOut <- readOptNotesST env.optNotes
           novOut <- readSTRef env.novelSpent
           if not anyEdit && mFinal == 0 && length live == length order
-            then pure (Right (Spliced plan.program plan.entries statsOut deltasOut promised spentOut consOut notesOut residual novOut))
-            else pure (Right (Spliced (withBodies plan.program plan.program.nextFn final) plan.entries statsOut deltasOut promised spentOut consOut notesOut residual novOut)))
+            then pure (Right (Spliced plan.program plan.entries statsOut promised spentOut consOut notesOut residual novOut))
+            else pure (Right (Spliced (withBodies plan.program plan.program.nextFn final) plan.entries statsOut promised spentOut consOut notesOut residual novOut)))
 
 export
 record Inlined (0 imports : RustRegistry) (0 roots : List1 FnId) where
@@ -932,7 +924,6 @@ record Inlined (0 imports : RustRegistry) (0 roots : List1 FnId) where
   linked : LinkedProof PhPostDefunc imports (programModule program)
   0 entries : program.roots = roots
   counts : InlineStats
-  deltas : EditDeltas
   notes : List OptNote
   residual : Nat
   0 emptyFrontier : residual = 0
@@ -947,13 +938,12 @@ refine cfg (S left) pinned plan = do
   ok <- mapFst InlineFailureAtLink (linkProgram round.program)
   (q, more) <- planWorkersWith cfg plan.origins round.cons plan.spentSpecs round.program
                   (observeCalls (programModule round.program)) (callsGraph (programModule round.program)) ok round.entries
-  let deltas = addDeltas round.deltas q.deltas
-      notes = round.notes ++ more
+  let notes = round.notes ++ more
   if q.newSpecs == 0 && round.novel == 0
-    then Right (Settled q.program q.linked q.entries round.counts deltas notes round.residual zeroRes)
+    then Right (Settled q.program q.linked q.entries round.counts notes round.residual zeroRes)
     else do
       out <- refine cfg left (round.promised, round.spent) q
-      Right ({ counts $= combineInlineStats round.counts, deltas $= addDeltas deltas, notes $= (notes ++) } out)
+      Right ({ counts $= combineInlineStats round.counts, notes $= (notes ++) } out)
 
 export (.inlinedModule) : Inlined imports roots -> UIRModule
 (.inlinedModule) p = programModule p.program
@@ -963,8 +953,6 @@ export 0 inlineRoots : (p : Inlined imports roots) -> p.inlinedModule.roots = ro
 inlineRoots p = trans (programRoots p.program) p.entries
 export (.inlinedStats) : Inlined imports roots -> InlineStats
 (.inlinedStats) p = p.counts
-export (.inlinedDeltas) : Inlined imports roots -> EditDeltas
-(.inlinedDeltas) p = p.deltas
 export (.inlinedNotes) : Inlined imports roots -> List OptNote
 (.inlinedNotes) p = p.notes
 
