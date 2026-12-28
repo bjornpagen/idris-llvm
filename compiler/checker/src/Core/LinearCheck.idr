@@ -13,13 +13,13 @@ import Core.UnifyState
 import Core.Value
 
 import Libraries.Data.IntMap
+import Libraries.Data.NatSet
 import Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf
 
 import Array
 import Data.List
 import Data.Nat
-import Data.Vect
 import Linear.Notation
 
 %default covering
@@ -235,6 +235,34 @@ localUses p fc available rig = do
   when (available < rig) (throw (LinearMisuse fc (nameAt p) available rig))
   pure (if isLinear rig then [MkVar p] else [])
 
+-- A case can return an unused linear argument to its caller. No other
+-- change to the telescope is expressible. The untouched suffix is shared.
+data CaseUse : {0 ns : Scope} -> (0 ty : Term ns) -> Type where
+  KeepRest : CaseUse ty
+  KeepPi : CaseUse sc -> CaseUse (Bind fc n (Pi loc q info dom) sc)
+  ErasePi : CaseUse sc -> CaseUse (Bind fc n (Pi loc Rig1 info dom) sc)
+
+keepArg : CaseUse sc -> CaseUse (Bind fc n (Pi loc q info dom) sc)
+keepArg KeepRest = KeepRest
+keepArg use = KeepPi use
+
+caseUses : (ty : Term ns) -> List (Maybe (Var vs)) -> Uses vs -> Usage vs -> CaseUse ty
+caseUses (Bind _ _ (Pi _ Rig1 _ _) sc) (Just v :: args) uses taken =
+  let rest = caseUses sc args uses taken in
+  if isErased (uses !! binderOf v) && not (elem v taken) then ErasePi rest else keepArg rest
+caseUses (Bind _ _ (Pi {}) sc) (_ :: args) uses taken = keepArg (caseUses sc args uses taken)
+caseUses _ _ _ _ = KeepRest
+
+-- Keep the erasures already found under reduced types. Each new erasure
+-- updates both the binder and its installed argument position.
+applyUses : Nat -> NatSet -> (ty : Term ns) -> CaseUse ty -> (Term ns, NatSet)
+applyUses _ es ty KeepRest = (ty, es)
+applyUses i es (Bind fc n b sc) (KeepPi rest) =
+  let (sc', out) = applyUses (S i) es sc rest in (Bind fc n b sc', out)
+applyUses i es (Bind fc n (Pi loc Rig1 info dom) sc) (ErasePi rest) =
+  let (sc', out) = applyUses (S i) (NatSet.insert i es) sc rest in
+  (Bind fc n (Pi loc Rig0 info dom) sc', out)
+
 -- Linearity checking of an already checked term. This serves two purposes:
 --  + Checking correct usage of linear bindings
 --  + updating hole types to reflect usage counts correctly
@@ -391,42 +419,15 @@ mutual
   -- Each clause proposes the actual quantities of the case function.
   -- Matching a constructor consumes its linear argument. Only a local
   -- left unused by the entire clause can give that use back to the caller.
-  getArgUsage : {auto c : Ref Ctxt Defs} ->
-                {auto e : Ref UST UState} ->
-                FC -> RigCount -> ClosedTerm ->
-                List (vs ** (Env Term vs, Term vs, Term vs)) ->
-                Core (List RigCount, List (vs ** (Env Term vs, Term vs, Term vs)), Bool)
-  getArgUsage topfc rig ty pats
-      = do let (_ ** tel) = telescope ty
-           checked <- traverse (getPUsage tel) pats
-           let clauses = map (\(_, cl, _) => cl) checked
-           let changed = any (\(_, _, ch) => ch) checked
-           case map (\(u, _, _) => u) checked of
-                [] => pure ([], clauses, changed)
-                (u :: us) => do traverse_ (agree u) us
-                                pure (map snd (toList u), clauses, changed)
+  getArgUsage : {auto c : Ref Ctxt Defs} -> {auto e : Ref UST UState} ->
+                RigCount -> (ty : ClosedTerm) -> List Clause -> Core (CaseUse ty, List Clause, Bool)
+  getArgUsage rig ty pats = do
+    (use, cl, changed) :: rest <- traverse getPUsage pats | [] => pure (KeepRest, [], False)
+    traverse_ (\(other, _, _) => agree ty use other) rest
+    pure (use, cl :: map (\(_, c, _) => c) rest, changed || any (\(_, _, ch) => ch) rest)
     where
-      -- The type's arguments, each with its name and quantity: the one
-      -- coordinate every clause's usage is laid along, so the clauses'
-      -- usages have one length.
-      telescope : Term ns -> (k ** Vect k (Name, RigCount))
-      telescope (Bind _ n (Pi _ c _ _) sc)
-          = let (_ ** tel) = telescope sc in (_ ** (n, c) :: tel)
-      telescope _ = (_ ** [])
-
-      getCaseUsage : Vect k (Name, RigCount) -> List (Maybe (Var vs)) ->
-                     Uses vs -> (taken : Usage vs) -> Vect k (Name, RigCount)
-      getCaseUsage ((n, rig) :: tel) (arg :: args) uses taken
-          = (n, maybe rig quantity arg) :: getCaseUsage tel args uses taken
-        where
-          quantity : Var vs -> RigCount
-          quantity v = if isLinear rig && isErased (uses !! binderOf v) && not (elem v taken)
-                          then erased else rig
-      getCaseUsage tel _ _ _ = tel
-
-      getPUsage : Vect k (Name, RigCount) -> (vs ** (Env Term vs, Term vs, Term vs)) ->
-                  Core (Vect k (Name, RigCount), (vs ** (Env Term vs, Term vs, Term vs)), Bool)
-      getPUsage tel (_ ** (penv, lhs, rhs))
+      getPUsage : Clause -> Core (CaseUse ty, Clause, Bool)
+      getPUsage (MkClause penv lhs rhs un)
           = do logEnv "quantity" 10 "Env" penv
                logTerm "quantity" 10 "LHS" lhs
                logTerm "quantity" 5 "Linear check in case RHS" rhs
@@ -435,16 +436,16 @@ mutual
                let held = map heldIn (getArgs lhs)
                let uses = usesOf used
                taken <- checkEnvUsage (getLoc rhs) held [<] rig penv used uses rhs'
-               let ause = getCaseUsage tel held uses taken
-               log "quantity" 10 $ "Arg usage: " ++ show ause
-               pure (ause, (_ ** (penv, lhs, rhs')), rhs /= rhs')
+               pure (caseUses ty held uses taken, MkClause penv lhs rhs' un, rhs /= rhs')
 
-      agree : Vect k (Name, RigCount) -> Vect k (Name, RigCount) -> Core ()
-      agree [] [] = pure ()
-      agree ((n, x) :: xs) ((_, y) :: ys) = do
-        unless (x == y) $
-          throw (GenericMsg topfc ("Inconsistent usage of " ++ show n ++ " in case branches"))
-        agree xs ys
+      agree : (t : Term ns) -> CaseUse t -> CaseUse t -> Core ()
+      agree _ KeepRest KeepRest = pure ()
+      agree (Bind _ _ _ sc) (KeepPi xs) (KeepPi ys) = agree sc xs ys
+      agree (Bind _ _ _ sc) (KeepPi xs) KeepRest = agree sc xs KeepRest
+      agree (Bind _ _ _ sc) KeepRest (KeepPi ys) = agree sc KeepRest ys
+      agree (Bind _ _ _ sc) (ErasePi xs) (ErasePi ys) = agree sc xs ys
+      agree (Bind _ n _ _) _ _ =
+        throw (GenericMsg (getLoc ty) ("Inconsistent usage of " ++ show n ++ " in case branches"))
 
   lcheckDef : {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
@@ -467,13 +468,14 @@ mutual
                             do let Just idx = getNameID n (gamma defs)
                                      | Nothing => throw (UndefinedName fc n)
                                let ty = def.type
-                               (u, checked, changed) <- getArgUsage (getLoc ty) rig ty (map clauseSides cs)
-                               body <- if changed then rebuilt def info (zipWith rechecked cs checked)
-                                                  else pure def.definition
-                               log "quantity" 5 $ "Overall arg usage " ++ show u
-                               let ty' = updateUsage u ty
+                               (use, checked, changed) <- getArgUsage rig ty cs
+                               let (ty', es) = applyUses 0 def.eraseArgs ty use
+                               let revised = { type := ty', eraseArgs := es, linearChecked := True } def
+                               body <- case use of
+                                 KeepRest => if changed then rebuilt revised info checked else pure def.definition
+                                 _ => rebuilt revised info checked
                                ignore $ addDef (Resolved idx)
-                                    ({ definition := body, type := ty', linearChecked := True } def)
+                                    ({ definition := body } revised)
                                logTerm "quantity" 5 ("New type of " ++
                                           show (fullname def)) ty'
                                logTerm "quantity" 5 ("Updated from " ++
@@ -481,10 +483,6 @@ mutual
                                pure ty'
                         _ => pure def.type
     where
-      -- A clause as the check left it, with what it leaves to unification.
-      rechecked : Clause -> (vs ** (Env Term vs, Term vs, Term vs)) -> Clause
-      rechecked (MkClause _ _ _ un) (_ ** (env, lhs, rhs)) = MkClause env lhs rhs un
-
       -- A case block's tree is built before the check reads its clauses
       -- (`processDef` of the block, nested in its parent's elaboration), so
       -- the clauses the check changed, a let's quantity among them, are
@@ -493,11 +491,6 @@ mutual
       rebuilt def info cs
           = do (args ** (tree, _)) <- definitionTree def.location (multiplicity def) def.fullname def.type cs
                pure (PMDef info args (LiveBody tree cs))
-
-      updateUsage : List RigCount -> Term ns -> Term ns
-      updateUsage (u :: us) (Bind bfc n (Pi fc c e ty) sc)
-          = Bind bfc n (Pi fc u e ty) (updateUsage us sc)
-      updateUsage _ ty = ty
 
 
   -- An application whose head is no such unknown: asked once for a spine.
