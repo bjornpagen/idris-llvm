@@ -920,11 +920,6 @@ sameCheckedDeclForTotality snapDecl snapGd liveGd = do
             then pure False
             else exactRefersToEq snapGd.refersToM liveGd.refersToM
 
-isTrustedPrimFn : PrimFn ar -> Bool
-isTrustedPrimFn BelieveMe = False
-isTrustedPrimFn Crash = False
-isTrustedPrimFn _ = True
-
 ||| World-indexed settled proof-closure ledger keyed strictly by `DeclHandle w`.
 ||| Constructor is private: tentative cycle nodes are NEVER committed until every
 ||| reachable edge succeeds. No mutable `defs.gamma` context indices enter here.
@@ -1033,9 +1028,7 @@ seqCheckDefStatus gd = case gd.definition of
     Unchecked     => Left True
     _             => Left False
   DCon {} => if isTrustedTotal gd then Right () else Left False
-  Builtin BelieveMe => Left False
-  Builtin Crash => Left False
-  Builtin _ => if isTrustedTotal gd then Right () else Left False
+  Builtin op => if primIsPureTotal op && isTrustedTotal gd then Right () else Left False
   _ => Left False
 
 rejectOnly : ProofClosureLedger w -> DeclHandle w -> Nat -> ProofClosureLedger w
@@ -1061,7 +1054,7 @@ resolveDepsInWorld w = go []
         Just bound <- resolveBinding w fullN | Nothing => pure (Left fullN)
         case bound of
           Left (_ ** prim) =>
-            if isTrustedPrimFn prim then go acc ns else pure (Left fullN)
+            if primIsPureTotal prim then go acc ns else pure (Left fullN)
           Right (_ ** decl) =>
             go (declarationHandle decl :: acc) ns
 

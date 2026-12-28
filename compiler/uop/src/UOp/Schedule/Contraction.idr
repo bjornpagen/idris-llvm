@@ -908,8 +908,8 @@ resolveProjectCheckerConfig = do
 checkerPackages : List String
 checkerPackages =
   [ "prelude", "base", "contrib", "typecomb", "idris-linear", "idris-array"
-  , "idris-hash", "idris-concurrency", "idris-llvm-checker", "idris-llvm-pipeline"
-  , "idris-llvm-uop", "idris-llvm-emit", "idris-llvm-device", "idris-array-device"
+  , "idris-hash", "idris-concurrency", "idris-llvm-checker", "idris-llvm-foundation"
+  , "idris-llvm-worker", "idris-llvm-pipeline", "idris-llvm-emit", "idris-llvm-device", "idris-array-device"
   ]
 
 parseVersionSegment : String -> Maybe Nat

@@ -485,32 +485,6 @@ extractKernelTerm (MkKernelEnv tbl) rhs = case matchAuthCon tbl.base.cMkPair rhs
   Just [_, _, specTm, ordTm] => [| MkPair (decodeKernelConstruction tbl specTm) (decodeKernelOrder tbl ordTm) |]
   _ => Nothing
 
--- Resolve all kernel schema symbols strictly from installed-package
--- `CheckedWorld` producer modules (unique match, non-root, `InPackage`
--- belonging to the authorized package list, plus optional digest pin).
-findInstalledMod : (world : CheckedWorld) -> (wantSegs : List String) ->
-                   (allowedPkgs : List String) -> (expectedKey : Maybe Digest) ->
-                   (path : String) -> Either FrontErr (ModuleIdent, Digest)
-findInstalledMod world wantSegs allowedPkgs expectedKey path =
-  let modLabel = showSep "." wantSegs
-      matches = filter (\(m, _, _) => reverse (map (.text) (unsafeUnfoldModuleIdent m)) == wantSegs) (worldProducers world) in
-  case matches of
-    [] => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("missing producer module " ++ modLabel))))
-    [(m, d, found)] =>
-      if m == worldRoot world
-        then Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("root module cannot impersonate producer " ++ modLabel))))
-        else case found of
-          InPackage pkg =>
-            if elem pkg.name allowedPkgs
-              then case expectedKey of
-                Nothing => Right (m, d)
-                Just want =>
-                  if d == want then Right (m, d)
-                  else Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("producer digest mismatch for " ++ modLabel))))
-              else Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("producer " ++ modLabel ++ " came from unauthorized package " ++ pkg.name))))
-          _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("producer " ++ modLabel ++ " is not from an installed package"))))
-    _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("ambiguous producer module " ++ modLabel))))
-
 findLeaf : ModuleIdent -> String -> List (gd : GlobalDef ** Declaration world gd) ->
            String -> Either FrontErr (gd : GlobalDef ** Declaration world gd)
 findLeaf mod leaf decls path =
@@ -650,6 +624,25 @@ record SpecTyAuth where
 
 ModDecls : CheckedWorld -> Type
 ModDecls world = (ModuleIdent, List (gd : GlobalDef ** Declaration world gd))
+
+-- Resolve the exact installed owner before inspecting its declarations.
+-- A test executable and another package with the same exports cannot issue them.
+installed : (w : CheckedWorld) -> String -> String -> List String ->
+            Core (Either FrontErr (ModDecls w))
+installed w path owner parts =
+  let label = showSep "." parts
+      fail : String -> Core (Either FrontErr (ModDecls w))
+      fail = \why => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin (why ++ label)))))
+  in case filter (\(m, _, _) => reverse (map (.text) (unsafeUnfoldModuleIdent m)) == parts) (worldProducers w) of
+    [] => fail "missing producer module "
+    [(m, key, found)] => do
+      False <- pure (m == worldRoot w) | True => fail "root module cannot impersonate producer "
+      let InPackage pkg = found | _ => fail "producer is not from an installed package: "
+      True <- pure (pkg.name == owner) | False => fail ("unauthorized producer package " ++ pkg.name ++ " for ")
+      ds <- moduleDeclarations w m
+      True <- pure (all (\(_ ** d) => producerKey d == key) ds) | False => fail "producer digest mismatch for "
+      pure (Right (m, ds))
+    _ => fail "ambiguous producer module "
 
 resolveEnum : ModDecls world -> Name -> String -> List (String, a) ->
               Either FrontErr (List (AuthCon, a))
@@ -838,31 +831,14 @@ export
 resolveKernelEnv : (world : CheckedWorld) -> (path : String) ->
                    Core (Either FrontErr (KernelEnv world))
 resolveKernelEnv world path = do
-  let compilerPkgs = ["idris-llvm-uop", "idris-llvm-pipeline"]
-  Right (mBi, _)    <- pure (findInstalledMod world ["Builtin"] ["prelude"] Nothing path)
-    | Left e => pure (Left e)
-  Right (mPb, _)    <- pure (findInstalledMod world ["Prelude", "Basics"] ["prelude"] Nothing path)
-    | Left e => pure (Left e)
-  Right (mPt, _)    <- pure (findInstalledMod world ["Prelude", "Types"] ["prelude"] Nothing path)
-    | Left e => pure (Left e)
-  Right (mOp, _) <- pure (findInstalledMod world ["UOp", "Op"] compilerPkgs Nothing path)
-    | Left e => pure (Left e)
-  Right (mAp, _) <- pure (findInstalledMod world ["UOp", "Schedule", "Apply"] compilerPkgs Nothing path)
-    | Left e => pure (Left e)
-  Right (mTp, _) <- pure (findInstalledMod world ["UOp", "TargetProofs"] compilerPkgs Nothing path)
-    | Left e => pure (Left e)
-  Right (mGp, _) <- pure (findInstalledMod world ["Array", "Gpu"] ["idris-array"] Nothing path)
-    | Left e => pure (Left e)
-  Right (mSp, _) <- pure (findInstalledMod world ["UOp", "Schedule", "Spec"] compilerPkgs Nothing path)
-    | Left e => pure (Left e)
-  bi <- (mBi,) <$> moduleDeclarations world mBi
-  pb <- (mPb,) <$> moduleDeclarations world mPb
-  pt <- (mPt,) <$> moduleDeclarations world mPt
-  op <- (mOp,) <$> moduleDeclarations world mOp
-  ap <- (mAp,) <$> moduleDeclarations world mAp
-  tp <- (mTp,) <$> moduleDeclarations world mTp
-  gp <- (mGp,) <$> moduleDeclarations world mGp
-  sp <- (mSp,) <$> moduleDeclarations world mSp
+  Right bi <- installed world path "prelude" ["Builtin"] | Left e => pure (Left e)
+  Right pb <- installed world path "prelude" ["Prelude", "Basics"] | Left e => pure (Left e)
+  Right pt <- installed world path "prelude" ["Prelude", "Types"] | Left e => pure (Left e)
+  Right op <- installed world path "idris-llvm-foundation" ["UOp", "Op"] | Left e => pure (Left e)
+  Right ap <- installed world path "idris-llvm-pipeline" ["UOp", "Schedule", "Apply"] | Left e => pure (Left e)
+  Right tp <- installed world path "idris-llvm-foundation" ["UOp", "TargetProofs"] | Left e => pure (Left e)
+  Right gp <- installed world path "idris-array" ["Array", "Gpu"] | Left e => pure (Left e)
+  Right sp <- installed world path "idris-llvm-pipeline" ["UOp", "Schedule", "Spec"] | Left e => pure (Left e)
   Right tcs     <- pure (buildTyConAuth pb pt op ap path) | Left e => pure (Left e)
   Right st      <- pure (buildSpecTyAuth tp gp sp path) | Left e => pure (Left e)
   Right base    <- buildBaseAuth tcs st.tyKO bi pb pt op path | Left e => pure (Left e)

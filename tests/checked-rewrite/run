@@ -4,11 +4,5 @@
 # The witness program of Front.Lower.CheckedRewrite. It needs the compiler's
 # own packages, so it is kept in witness/, where no fixture is looked for.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-set -e
-step_limit=300
-packages=$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*)
-pinned_idris -p typecomb -p idris-linear -p idris-array -p idris-concurrency -p idris-hash \
-  -p idris-llvm-checker -p idris-llvm-foundation -p idris-llvm-worker --source-dir "$here/witness" \
-  --build-dir "$work/test" --output-dir "$work/bin" -o witness "$here/witness/Main.idr" >&2
-PATH="$chez_prefix/bin:$PATH" bounded "$work/bin/witness" > "$work/out" || { cat "$work/out"; exit 1; }
+step_limit=300 snapshot_witness "$here/witness/Main.idr" > "$work/out" || { rc=$?; cat "$work/out"; exit "$rc"; }
 grep -v '^PASS: ' "$work/out"

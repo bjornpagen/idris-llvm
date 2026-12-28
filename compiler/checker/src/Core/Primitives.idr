@@ -267,14 +267,9 @@ ordered = numbers ++ [StringType, CharType]
 
 castsFrom : PrimType -> List Prim
 castsFrom from =
-  map (\to => MkPrim "prim__cast_\{show from}\{show to}" (Cast from to) (arrows [from] to) (castTot to) False)
+  map (\to => MkPrim "prim__cast_\{show from}\{show to}" (Cast from to) (arrows [from] to) unchecked False)
       (filter (/= from) (wholes ++ others from))
   where
-    castTot : PrimType -> Totality
-    castTot to = case from of
-      DoubleType => if to `elem` wholes then notCovering else unchecked
-      _          => unchecked
-
     others : PrimType -> List PrimType
     others DoubleType = [StringType]
     others StringType = [DoubleType]
