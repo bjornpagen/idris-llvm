@@ -427,65 +427,69 @@ writer m lowered puts args expected = do
     calls : BuiltinSym -> FnGraph -> Nat
     calls sym f = length (filter (\n => n.instr == InstExtCall (BuiltinCall sym)) f.nodes)
 
-public export
-runInlineAndStrWriterSuite : Tested (List String)
-runInlineAndStrWriterSuite = do
+guardedDivision, etaPair, productJoin, conditionalTag, threadJoin : Tested String
+guardedDivision = do
   (m1, f1, st1) <- inlined mkGuardLeafMod
   quotient <- eval m1 f1 [signed 42, signed 6] emptyHeap
   let OutCrashed CrashDivisionByZero _ _ = runFn 512 m1.fns f1 [signed 42, signed 0] emptyHeap
     | _ => Left (Broken "inlined division by zero must crash at its guard")
-  c1 <- assertEq "Guarded leaf is inlined and preserves division by zero"
+  assertEq "Guarded leaf is inlined and preserves division by zero"
     (1, 0, signed 7) (st1.callsInlined, countOp OpCall f1, quotient)
-  cycle <- sharedCycle
 
+etaPair = do
   (m2, f2, _) <- inlined mkConEtaMod
   let (address, heap) = allocCell 0 0 [signed 11, signed 31] emptyHeap
   pair <- eval m2 f2 [(TSum 0 ** VCell address)] heap
-  c2 <- assertEq "Constructor eta reduction returns the input pair without rebuilding it"
+  assertEq "Constructor eta reduction returns the input pair without rebuilding it"
     (0, 0, (TSum 0 ** VCell address)) (countOp OpCon f2, countOp OpField f2, pair)
 
+productJoin = do
   (m3, f3, st3) <- inlined mkProductJoinMod
   forward <- eval m3 f3 [(_ ** VBool True), signed 53, signed 11] emptyHeap
   backward <- eval m3 f3 [(_ ** VBool False), signed 53, signed 11] emptyHeap
-  c3 <- assertEq "Unboxed product join preserves field order on both incoming edges"
+  assertEq "Unboxed product join preserves field order on both incoming edges"
     (True, 0, 0, signed 42, signed (-42))
     (st3.joinsSimplified > 0, countOp OpCon f3, countOp OpField f3, forward, backward)
 
+conditionalTag = do
   (m4, f4, _) <- inlined mkTagWhereMod
   present <- eval m4 f4 [(_ ** VBool True), signed 9] emptyHeap
   absent <- eval m4 f4 [(_ ** VBool False), signed 9] emptyHeap
-  c4 <- assertEq "Tag of conditional constructor collapses the boolean switch"
+  assertEq "Tag of conditional constructor collapses the boolean switch"
     (0, (_ ** VBool True), (_ ** VBool False)) (countOp OpSwitch f4, present, absent)
 
+threadJoin = do
   (m5, f5, st5) <- inlined mkThreadJoinMod
   some <- eval m5 f5 [(_ ** VBool True), signed 5] emptyHeap
   none <- eval m5 f5 [(_ ** VBool False), signed 5] emptyHeap
-  c5 <- assertEq "Known constructors thread both join edges without a box"
+  assertEq "Known constructors thread both join edges without a box"
     (True, False, 0, 0, signed 15, signed 0)
     (st5.joinsSimplified > 0, any (\r => r.kind == RgnJoin) f5.regions,
      countOp OpCon f5, countOp OpField f5, some, none)
 
+specializedClosure, localMemo, repeatedCaf : Tested String
+specializedClosure = do
   (m6, f6, st6) <- inlined mkSpecClosMod
   sum <- eval m6 f6 [signed 10, signed 4] emptyHeap
-  c6 <- assertEq "Specialization removes the invariant closure allocation"
+  assertEq "Specialization removes the invariant closure allocation"
     (True, 0, signed 50) (st6.specsCreated > 0, countOp OpCon f6, sum)
 
+localMemo = do
   (m7, f7, st7) <- inlined mkNonEscapingMemoMod
   forced <- eval m7 f7 [signed 7] emptyHeap
-  c7 <- assertEq "Inlining a local memo preserves its capture"
+  assertEq "Inlining a local memo preserves its capture"
     (1, 0, 0, signed 22) (st7.memosInlined, countOp OpMemoDelay f7, countOp OpMemoForce f7, forced)
 
+repeatedCaf = do
   (m8, f8, memoized) <- shared mkPureCafMod
   caf <- findFn "big_const" m8
   let delayed = any (\n => case n.instr of InstMemoDelay True _ => True; _ => False) caf.nodes
   twice <- eval m8 f8 [] emptyHeap
-  c8 <- assertEq "Repeated pure nullary work uses a CAF delay and force"
+  assertEq "Repeated pure nullary work uses a CAF delay and force"
     (1, True, 1, signed 84) (memoized, delayed, countOp OpMemoForce caf, twice)
 
-  c9 <- writer mkTailAccStrMod tailAccLowered 1 [signed 4, (_ ** VStr ['a', 'b']), (_ ** VStr ['!'])] "!abababab"
-  c10 <- writer mkSelfRecStrMod selfRecLowered 2 [signed 3] "(((*)))"
-  c10a <- writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool False), signed 3] "Wrap (Wrap (Wrap Open))"
-  c10b <- writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool True), signed 3] "(Wrap (Wrap (Wrap Open)))"
+refuseSwitch, refuseNestedSwitch, signedMinimum : Tested String
+refuseSwitch = do
   (outSkip, fSkip, stSkip) <- withWriters mkSwitchSkipSelfMod
   let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outSkip.fns fSkip [(_ ** VBool True), signed 2] emptyHeap
     | _ => Left (Broken "discarding arm after self-call must preserve eager crash")
@@ -494,41 +498,62 @@ runInlineAndStrWriterSuite = do
   -- The rewriter leaves no concatenation inside another, so the writer sees both uses side by side.
   (_, dup, _) <- rewriteEntry mkSwitchDupSelfMod
   let joins = filter strConcat dup.nodes
-  c10c <- assertEq "Switch self-rec refuses discarding arm, trailing effect, and duplicate self use"
+  assertEq "Switch self-rec refuses discarding arm, trailing effect, and duplicate self use"
     (0, 0, 0, False) (stSkip.selfRecLowered, stGuard.selfRecLowered, stDup.selfRecLowered,
                       any (\n => any (\u => any (\j => j.nodeId == u) joins) n.src) joins)
-  c10d <- writer mkNestedShowParensSelfRecMod selfRecLowered 5 [(_ ** VBool False), (_ ** VBool True), signed 3] "[Tag ([Tag ([Tag Open])])]"
-  c10e <- writer mkNestedShowParensSelfRecMod selfRecLowered 5 [(_ ** VBool False), (_ ** VBool False), signed 3] "Tag (Tag (Tag Open))"
+
+refuseNestedSwitch = do
   (outNSkip, fNSkip, stNSkip) <- withWriters mkNestedSwitchSkipSelfMod
   let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outNSkip.fns fNSkip [(_ ** VBool True), (_ ** VBool False), signed 2] emptyHeap
     | _ => Left (Broken "nested discarding leaf after self-call must preserve eager crash")
-  c10f <- assertEq "Nested switch self-rec refuses deep discarding leaf" 0 stNSkip.selfRecLowered
+  assertEq "Nested switch self-rec refuses deep discarding leaf" 0 stNSkip.selfRecLowered
 
+signedMinimum = do
   (inl, branch, _) <- inlined mkIfConvMinMod
   (m11, f11, _) <- rewriteEntry inl
   right <- eval m11 f11 [signed 9, signed (-3)] emptyHeap
   left <- eval m11 f11 [signed (-4), signed 5] emptyHeap
-  c11 <- assertEq "If conversion exposes signed minimum to rewriting"
+  assertEq "If conversion exposes signed minimum to rewriting"
     (0, 1, 0, True, signed (-3), signed (-4))
     (countOp OpSwitch branch, countOp OpWhere branch, countOp OpWhere f11,
      any (\n => n.instr == InstAlu AluMin) f11.nodes, right, left)
 
-  let runPipe = \nm, m => map (\s => observe OptNotesOff s (\_, r => pipelineStats r))
-                              (fixture (LibraryImage []) nm m)
-      refused = \r => case r of Left (ErrRefusal _) => True; _ => False
+runPipe : String -> UIRModule -> Tested (Either PipelineError PipelineStats)
+runPipe nm m = map (\s => observe OptNotesOff s (\_, r => pipelineStats r)) (fixture (LibraryImage []) nm m)
+
+refused : Either PipelineError PipelineStats -> Bool
+refused (Left (ErrRefusal _)) = True
+refused _ = False
+
+retainedPeel, nestedReset : Tested String
+retainedPeel = do
   ((_, _, st12), uncopied) <- refined (mkRetainedPeelMod True True)
   badPeelField <- runPipe "peel_entry" (mkRetainedPeelMod True True)
   badPeelNoField <- runPipe "peel_entry" (mkRetainedPeelMod False True)
   okPeel <- runPipe "peel_entry" (mkRetainedPeelMod True False)
-  c12 <- assertEq "Retained Unique arm-peeling enforces exclusivity end-to-end with or without field reads"
+  assertEq "Retained Unique arm-peeling enforces exclusivity end-to-end with or without field reads"
     (True, (1, 0), True, True, True)
     (st12.armsPeeled > 0, (countOp OpCall uncopied, countOp OpSwitch uncopied),
      refused badPeelField, refused badPeelNoField, either (const False) (const True) okPeel)
 
+nestedReset = do
   badNested <- runPipe "nested_entry" (mkNestedFieldResetMod True)
   okNested <- runPipe "nested_entry" (mkNestedFieldResetMod False)
-  c13 <- assertEq "Direct nested InstField reset refuses shared child and reuses unique child"
+  assertEq "Direct nested InstField reset refuses shared child and reuses unique child"
     (True, True)
     (refused badNested,
      case okNested of Right res => res.memStats.resetsInserted >= 2 && res.memStats.reusesPaired >= 2; _ => False)
-  Right [c1, cycle, c2, c3, c4, c5, c6, c7, c8, c9, c10, c10a, c10b, c10c, c10d, c10e, c10f, c11, c12, c13]
+
+export
+inlineAndWriterChecks : List (Lazy (Tested String))
+inlineAndWriterChecks =
+  [ Delay guardedDivision, Delay sharedCycle, Delay etaPair, Delay productJoin
+  , Delay conditionalTag, Delay threadJoin, Delay specializedClosure, Delay localMemo, Delay repeatedCaf
+  , Delay (writer mkTailAccStrMod tailAccLowered 1 [signed 4, (_ ** VStr ['a', 'b']), (_ ** VStr ['!'])] "!abababab")
+  , Delay (writer mkSelfRecStrMod selfRecLowered 2 [signed 3] "(((*)))")
+  , Delay (writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool False), signed 3] "Wrap (Wrap (Wrap Open))")
+  , Delay (writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool True), signed 3] "(Wrap (Wrap (Wrap Open)))")
+  , Delay refuseSwitch
+  , Delay (writer mkNestedShowParensSelfRecMod selfRecLowered 5 [(_ ** VBool False), (_ ** VBool True), signed 3] "[Tag ([Tag ([Tag Open])])]")
+  , Delay (writer mkNestedShowParensSelfRecMod selfRecLowered 5 [(_ ** VBool False), (_ ** VBool False), signed 3] "Tag (Tag (Tag Open))")
+  , Delay refuseNestedSwitch, Delay signedMinimum, Delay retainedPeel, Delay nestedReset ]

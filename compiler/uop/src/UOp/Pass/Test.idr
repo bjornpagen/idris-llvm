@@ -316,5 +316,6 @@ tableChecks = map pure $ assertEq "an id reads the row at its place, and none pa
 export
 passSuites : List (Lazy (Tested (List String)))
 passSuites =
-  [ Delay closureChecks, Delay layoutChecks, Delay tableChecks, Delay runOptAndMemorySuite
-  , Delay runInlineAndStrWriterSuite, Delay runTailAndPipelineSuite, Delay runWave3Suite ]
+  [ Delay closureChecks, Delay layoutChecks, Delay tableChecks, Delay runOptAndMemorySuite ] ++
+  map (\check => Delay (map (\s => [s]) (force check))) inlineAndWriterChecks ++
+  [ Delay runTailAndPipelineSuite, Delay runWave3Suite ]
