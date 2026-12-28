@@ -743,12 +743,6 @@ exactUseSideEq UseLeft UseLeft = True
 exactUseSideEq UseRight UseRight = True
 exactUseSideEq _ _ = False
 
-exactLazyReasonEq : LazyReason -> LazyReason -> Bool
-exactLazyReasonEq LInf LInf = True
-exactLazyReasonEq LLazy LLazy = True
-exactLazyReasonEq LUnknown LUnknown = True
-exactLazyReasonEq _ _ = False
-
 mutual
   exactPiInfoEq : {0 vs1, vs2 : Scope} -> PiInfo (Term vs1) -> PiInfo (Term vs2) -> Bool
   exactPiInfoEq Implicit Implicit = True
@@ -785,9 +779,9 @@ mutual
   exactTermEq (Bind _ _ b1 sc1) (Bind _ _ b2 sc2) = exactBinderEq b1 b2 && exactTermEq sc1 sc2
   exactTermEq (App _ f1 a1) (App _ f2 a2) = exactTermEq f1 f2 && exactTermEq a1 a2
   exactTermEq (As _ s1 a1 p1) (As _ s2 a2 p2) = exactUseSideEq s1 s2 && exactTermEq a1 a2 && exactTermEq p1 p2
-  exactTermEq (TDelayed _ r1 t1) (TDelayed _ r2 t2) = exactLazyReasonEq r1 r2 && exactTermEq t1 t2
-  exactTermEq (TDelay _ d1 ty1 a1) (TDelay _ d2 ty2 a2) = exactLazyReasonEq d1.reason d2.reason && exactTermEq ty1 ty2 && exactTermEq a1 a2
-  exactTermEq (TForce _ r1 t1) (TForce _ r2 t2) = exactLazyReasonEq r1 r2 && exactTermEq t1 t2
+  exactTermEq (TDelayed _ r1 t1) (TDelayed _ r2 t2) = r1 == r2 && exactTermEq t1 t2
+  exactTermEq (TDelay _ d1 ty1 a1) (TDelay _ d2 ty2 a2) = d1.reason == d2.reason && exactTermEq ty1 ty2 && exactTermEq a1 a2
+  exactTermEq (TForce _ r1 t1) (TForce _ r2 t2) = r1 == r2 && exactTermEq t1 t2
   exactTermEq (PrimVal _ c1) (PrimVal _ c2) = c1 == c2
   exactTermEq (Erased _ w1) (Erased _ w2) = exactWhyErasedEq w1 w2
   exactTermEq (TType _ n1) (TType _ n2) = exactNameEq n1 n2
@@ -856,11 +850,7 @@ exactRefersToEq (Just xs) (Just ys) = do
   pure (exactRefListEq fx fy)
   where
     normRefs : List (Name, RefUse) -> Core (List (Name, RefUse))
-    normRefs [] = pure []
-    normRefs ((n, b) :: rest) = do
-      fn <- toFullNames n
-      tl <- normRefs rest
-      pure ((fn, b) :: tl)
+    normRefs = traverse (\(n, b) => (\fn => (fn, b)) <$> toFullNames n)
 exactRefersToEq _ _ = pure False
 
 natSetEq : NatSet -> NatSet -> Bool
@@ -879,22 +869,15 @@ sameDefForTotality (TCon a1 p1 d1 fl1 m1 dc1 md1) (TCon a2 p2 d2 fl2 m2 dc2 md2)
   if a1 /= a2 || not (natSetEq p1 p2) || not (natSetEq d1 d2) || fl1.external /= fl2.external || not (maybeNatSetEq md1 md2)
     then pure False
     else do
-      fm1 <- normNames m1
-      fm2 <- normNames m2
+      fm1 <- traverse toFullNames m1
+      fm2 <- traverse toFullNames m2
       case (dc1, dc2) of
         (Nothing, Nothing) => pure (exactNameListEq fm1 fm2)
         (Just c1, Just c2) => do
-          fc1 <- normNames c1
-          fc2 <- normNames c2
+          fc1 <- traverse toFullNames c1
+          fc2 <- traverse toFullNames c2
           pure (exactNameListEq fm1 fm2 && exactNameListEq fc1 fc2)
         _ => pure False
-  where
-    normNames : List Name -> Core (List Name)
-    normNames [] = pure []
-    normNames (n :: ns) = do
-      fn <- toFullNames n
-      tl <- normNames ns
-      pure (fn :: tl)
 sameDefForTotality (DCon t1 a1 nt1) (DCon t2 a2 nt2) = pure (t1 == t2 && a1 == a2 && nt1 == nt2)
 sameDefForTotality _ _ = pure False
 
@@ -1748,21 +1731,11 @@ constToUOp (Ch ch) = Just (CChar ch)
 constToUOp (Str s) = Just (CStr s)
 constToUOp _       = Nothing
 
--- Single total thinning helper shared by `Front.Builder.ProjectedTree` and
--- `Front.Lower.FnSig.projectBody`.
-public export
-smallerVar : Thin xs ys -> {i : Nat} -> (0 p : IsVar n i ys) -> Maybe (NVar n xs)
-smallerVar Refl p = Just (MkNVar p)
-smallerVar (Drop _) First = Nothing
-smallerVar (Drop th) (Later p) = smallerVar th p
-smallerVar (Keep _) First = Just NVar.first
-smallerVar (Keep th) (Later p) = NVar.later <$> smallerVar th p
-
 mutual
   public export
   smallerTree : Thin xs ys -> CaseTree ys -> Maybe (CaseTree xs)
   smallerTree th (Case {name} _ p ty alts) = do
-    MkNVar slot <- smallerVar th p
+    MkNVar slot <- shrinkVar th p
     pure (Case {name} _ slot !(shrink ty th) !(smallerAlts th alts))
   smallerTree th (STerm i t) = STerm i <$> shrink t th
   smallerTree _ Impossible = Just Impossible
@@ -2437,28 +2410,22 @@ emitField loc ci i cell b = do
     | [] => Left (badOperand loc ("missing field " ++ show i ++ " of " ++ show ci.ctorName))
   Right (emitStmt (InstField ci.ctorSum ci.ctorId i) t [cell] b)
 
-0 defineParents : (nd : UOpNode) -> (sc : OpenRegion) -> (st : FnBuilder) ->
-                  Equal (Builtin.snd (define nd sc st)).parents st.parents
-defineParents _ _ (MkFnBuilder _ _ _ _ _ _ _ _ _) = Refl
-
-defineStep : (nd : UOpNode) -> (sc : OpenRegion) -> (st : FnBuilder) ->
-             Subset (UOpId, FnBuilder) (\em => Equal (Builtin.snd em).parents st.parents)
-defineStep nd sc st = Element (define nd sc st) (defineParents nd sc st)
-
-fstSub : {0 a : Type} -> {0 p : a -> Type} -> Subset a p -> a
-fstSub (Element x _) = x
+fieldStep : CtorInfo -> UOpId -> Nat -> Ty -> (st : FnBuilder) ->
+            Subset (UOpId, FnBuilder) (\em => Equal (Builtin.snd em).parents st.parents)
+fieldStep ci cell i t st@(MkFnBuilder _ _ _ _ _ _ _ _ _) =
+  Element (emitStmt (InstField ci.ctorSum ci.ctorId i) t [cell] st) Refl
 
 goFieldsP : (ci : CtorInfo) -> (cell : UOpId) -> (i : Nat) -> (ts : List Ty) -> (st : FnBuilder) ->
             Subset (List (UOpId, Ty), FnBuilder) (\res => Equal (Builtin.snd res).parents st.parents)
 goFieldsP _ _ _ [] st = Element ([], st) Refl
-goFieldsP ci cell i (t :: ts) st with (defineStep (bindNode (nextId st) t st.current.rgnId [cell] (InstField ci.ctorSum ci.ctorId i)) ({ stepsRev $= ((bindNode (nextId st) t st.current.rgnId [cell] (InstField ci.ctorSum ci.ctorId i)).nodeId ::) } st.current) st)
+goFieldsP ci cell i (t :: ts) st with (fieldStep ci cell i t st)
   _ | Element (u, st1) p1 with (goFieldsP ci cell (S i) ts st1)
     _ | Element (us, st2) p2 = Element ((u, t) :: us, st2) (trans p2 p1)
 
 emitFieldsFromChk : (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
                     Either FrontErr () -> Either FrontErr (List (UOpId, Ty), FnBuilder)
 emitFieldsFromChk _  _    _ (Left err) = Left err
-emitFieldsFromChk ci cell b (Right ()) = Right (fstSub (goFieldsP ci cell 0 ci.fieldTys b))
+emitFieldsFromChk ci cell b (Right ()) = Right (goFieldsP ci cell 0 ci.fieldTys b).fst
 
 -- Bulk projection consumes the layout once, including for large closure environments.
 export
@@ -3627,7 +3594,7 @@ checkTyEq b u ty with (tyOfNode b u)
 
 export
 checkSameFn : (b1, b0 : FnBuilder) -> Maybe (builderFnId b1 = builderFnId b0)
-checkSameFn b1 b0 = case decEq (builderFnId b1) (builderFnId b0) of Yes eq => Just eq; No _ => Nothing
+checkSameFn b1 b0 = maybeEq (builderFnId b1) (builderFnId b0)
 
 emitFieldsInArmGo : (loc : Loc) -> (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
                     (0 chkEq : checkCell loc ci cell (enterArm b) = Right ()) ->
@@ -4149,17 +4116,11 @@ checkEqCrashCause CrashUserMessage            CrashUserMessage            = Just
 checkEqCrashCause _                           _                           = Nothing
 
 public export
-checkEqMaybeInt : (a, b : Maybe Integer) -> Maybe (a = b)
-checkEqMaybeInt Nothing  Nothing  = Just Refl
-checkEqMaybeInt (Just x) (Just y) = case decEq x y of Yes Refl => Just Refl; No _ => Nothing
-checkEqMaybeInt _        _        = Nothing
-
-public export
 checkEqFinRecipe : (a, b : SynthRecipe) -> Maybe (a = b)
 checkEqFinRecipe (RFinNarrowBig l1 c1 m1 t1) (RFinNarrowBig l2 c2 m2 t2) = do
   Refl <- checkEqLoc l1 l2
   Refl <- checkEqCrashCause c1 c2
-  Refl <- checkEqMaybeInt m1 m2
+  Refl <- maybeEq m1 m2
   Yes Refl <- pure (decEqTy t1 t2) | No _ => Nothing
   Just Refl
 checkEqFinRecipe (RFinCrash l1 t1) (RFinCrash l2 t2) = do

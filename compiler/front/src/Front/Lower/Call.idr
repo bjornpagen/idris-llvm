@@ -1226,7 +1226,10 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
                       [] => lowerCrossing dm actuals law site.activeFn.owner refFc lenv targetTy b0 lowerOp
                       _ => failE (refuseSequenceRep fc (RejPartialFamily fullN (length args)))
                 Nothing <- passage fullN call.callee
-                  | Just path => lowerPassage dm cb fc fullN path actuals extra lenv targetTy b0
+                  | Just path =>
+                      let decl = call.callee.location
+                          blame = if isUserFC site.userMods decl then decl else fc
+                      in lowerPassage dm cb blame fullN path actuals extra lenv targetTy b0
                 let ordinary : Core (Either FrontErr (CallOut dm))
                     ordinary =
                       bindL (partitionCallArgs {target=toMaybe (isNil extra) call.callee} fc ar call.callee actuals lenv) $ \(ps, rt) =>
