@@ -90,7 +90,7 @@ emitBitonicTop8Router ks st0 =
   , ptxIsa (PtxBlackwell Sm100a) = "8.7", targetCpuFlag (TgtGpu (ProfPtx (PtxBlackwell Sm100a))) = "sm_100a"
   , (gpuLimits (ProfPtx PtxSm86)).tmem = Nothing
   , (a : BlackwellArch) -> (gpuLimits (ProfPtx (PtxBlackwell a))).tmem = Just (MkTmemLimits 262144 512 32)
-  , (a : BlackwellArch) -> (gpuLimits (ProfPtx (PtxBlackwell a))).mma = MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl
+  , (a : BlackwellArch) -> (gpuLimits (ProfPtx (PtxBlackwell a))).mma = MmaTcgen05Dense UOp.TargetProofs.ptxBlackwellEmittedDense 16 Refl
   , Not (Tcgen05DenseM 16)
   , Not (UOp.TargetProofs.tcgen05DenseK = UOp.TargetProofs.tcgen05SparseK) )
 blackwellProofBundle =
@@ -296,10 +296,8 @@ runRouterSimSuite =
 -- Exercise the ordinary checker, planner, and emitter through `IncomingIssuer`.
 checkProfile : IncomingIssuer IO -> PtxTier -> IO (Tested String)
 checkProfile origins tier = do
-  let p = ProfPtx tier
-      tgt = TgtGpu p
-      label = targetCpuFlag tgt
-  Right spec <- lowerForTarget origins p warrenDiv7Theorem | Left err => pure (Left err)
+  let label = targetCpuFlag (TgtGpu (ProfPtx tier))
+  Right spec <- lowerForTarget origins (ProfPtx tier) warrenDiv7Theorem | Left err => pure (Left err)
   pure $ do
     image <- admitDecision label spec
     result <- assertOk ("emit " ++ label) (emitPTX tier [image])

@@ -220,26 +220,13 @@ layoutChecks = do
       ctor = \s, c => maybe (Left (Refused "missing constructor" c)) Right (findCtor c s)
       slots : CtorLayout -> List (Nat,Nat,Nat,Bool)
       slots = map (\s => (s.logicalIdx,s.byteOffset,s.byteSize,s.isDmpPtr)) . ctorFields
-  voidTy <- fetch 0
-  unit <- fetch 1
-  boolean <- fetch 2
-  ordering <- fetch 3
-  opt <- fetch 4
-  file <- fetch 5
-  mixed <- fetch 6
-  ordered <- fetch 7
-  eitherTy <- fetch 8
-  inlineOpt <- fetch 9
-  nullOpt <- fetch 10
-  inlineProd <- fetch 11
-  inlineEither <- fetch 12
-  maybeFin5 <- fetch 13
-  maybeMaybeFin5 <- fetch 14
-  eitherFin5Fin10 <- fetch 15
-  packedTuple <- fetch 16
-  maybePackedTuple <- fetch 17
-  maybeFin256 <- fetch 18
-  middle <- fetch 29
+  [voidTy, unit, boolean, ordering, opt, file, mixed, ordered, eitherTy, inlineOpt,
+   nullOpt, inlineProd, inlineEither, maybeFin5, maybeMaybeFin5, eitherFin5Fin10,
+   packedTuple, maybePackedTuple, maybeFin256, middle] <- traverse fetch (the (List Nat) ([0..18] ++ [29]))
+    | _ => Left (Broken "incomplete layout table")
+  [ZeroWord, ZeroWord, Niched, Niched, Niched, Niched, Single, Tagged] <-
+    pure (map sumKind (the (List SumLayoutInfo) [voidTy, unit, boolean, ordering, opt, file, mixed, eitherTy]))
+    | kinds => Left (Refused "sum layout classes" kinds)
   c0 <- ctor opt 0
   c1 <- ctor opt 1
   payload <- ctor file 0
@@ -248,12 +235,12 @@ layoutChecks = do
   second <- ctor ordered 0
   let allPerms = permutations cons
   traverse id
-    [ assertEq "void and unit" (ZeroWord,0,ZeroWord,0)
-        (sumKind voidTy,voidTy.maxCellBytes,sumKind unit,unit.maxCellBytes)
-    , assertEq "pure enums" (Niched,SLPureEnum 2,0,Niched,SLPureEnum 3,0)
-        (sumKind boolean,boolean.repr,boolean.maxCellBytes,sumKind ordering,ordering.repr,ordering.maxCellBytes)
-    , assertEq "recursive niched payload" (Niched,SLPtrNiche 1 1,0,24,24)
-        (sumKind opt,opt.repr,ctorTotalBytes c0,ctorTotalBytes c1,opt.maxCellBytes)
+    [ assertEq "void and unit" (SLZeroWord,0,SLZeroWord,0)
+        (voidTy.repr,voidTy.maxCellBytes,unit.repr,unit.maxCellBytes)
+    , assertEq "pure enums" (SLPureEnum 2,0,SLPureEnum 3,0)
+        (boolean.repr,boolean.maxCellBytes,ordering.repr,ordering.maxCellBytes)
+    , assertEq "recursive niched payload" (SLPtrNiche 1 1,0,24,24)
+        (opt.repr,ctorTotalBytes c0,ctorTotalBytes c1,opt.maxCellBytes)
     , assertEq "unboxed inline option"
         (SLInlineOption 0 1 [(0, word)] (MkSizeAlign 16 A8), False)
         (inlineOpt.repr, inlineOpt.needsRC)
@@ -284,17 +271,17 @@ layoutChecks = do
     , assertEq "2-byte inline option Maybe (Fin 256) (no spare niche in u8)"
         (SLInlineOption 0 1 [(0, TInt W8 Unsigned)] (MkSizeAlign 2 A1), False)
         (maybeFin256.repr, maybeFin256.needsRC)
-    , assertEq "leading payload" (Niched,SLPtrNiche 0 5,16,0,16)
-        (sumKind file,file.repr,ctorTotalBytes payload,ctorTotalBytes lastAtom,file.maxCellBytes)
+    , assertEq "leading payload" (SLPtrNiche 0 5,16,0,16)
+        (file.repr,ctorTotalBytes payload,ctorTotalBytes lastAtom,file.maxCellBytes)
     , assertEq "immediate bounds preserve constructor discriminants" (1,6,3)
         (immediateLimit opt.repr,immediateLimit file.repr,immediateLimit middle.repr)
     , assertEq "managed fields precede aligned scalar fields"
-        (Single,2,40,A8,[(1,8,8,True),(3,16,8,True),(0,24,8,False),(2,32,1,False)])
-        (sumKind mixed,ctorPtrFieldCount first,ctorTotalBytes first,ctorAlign first,slots first)
+        (SLSingle,2,40,A8,[(1,8,8,True),(3,16,8,True),(0,24,8,False),(2,32,1,False)])
+        (mixed.repr,ctorPtrFieldCount first,ctorTotalBytes first,ctorAlign first,slots first)
     , assertEq "descending alignment removes internal padding"
         (2,40,[(1,8,8,True),(4,16,8,True),(3,24,8,False),(5,32,4,False),(2,36,2,False),(0,38,1,False)])
         (ctorPtrFieldCount second,ctorTotalBytes second,slots second)
-    , assertEq "two payload constructors" (Tagged,SLTagged,16) (sumKind eitherTy,eitherTy.repr,eitherTy.maxCellBytes)
+    , assertEq "two payload constructors" (SLTagged,16) (eitherTy.repr,eitherTy.maxCellBytes)
     , assertEq "aligned and disjoint slots" True (all validSlots (concatMap (.ctors) table.sums))
     , assertEq "all logical fields remain addressable" (True,True) (matchesFields first cons,matchesFields second packed)
     , assertEq "24 field permutations and sparse layout lookup" (24,True) (length allPerms, all checkPermutation allPerms) ]
