@@ -11,6 +11,7 @@ import Data.Nat
 import Decidable.Decidable
 import Decidable.Equality
 import UOp.Arena
+import UOp.Id.Numbered
 import UOp.Op
 import UOp.Typed
 import UOp.Types
@@ -35,6 +36,7 @@ import UOp.Pass.Inline.Graph
 import UOp.Pass.Inline.Util
 
 %hide Prelude.(>>)
+%hide UOp.Id.Numbered.fromInteger
 %hide UOp.Arena.before
 %hide UOp.Eval.place
 %hide UOp.Eval.plain
@@ -520,40 +522,27 @@ fusePullRoundST fg0 = do
 
 -- Keep these counterexamples inside the constructor boundary so the failure
 -- is an invalid use of a rule, not a missing constructor.
-ids2x2 : (Vect 16 UOpId, Vect 4 RegionId, FnId)
-ids2x2 =
-  let (us, _) = allotAll 16 emptyBound
-      (rs, _) = allotAll 4 emptyBound
-      (fn, _) = allot emptyBound
-  in (us, rs, fn)
-
 i64Ty2x2 : Ty
 i64Ty2x2 = TInt W64 Signed
 
-mkConst2x2 : UOpId -> RegionId -> Integer -> UOpNode
-mkConst2x2 u r v = allocatedNode u i64Ty2x2 r [] (InstConst (CBits W64 Signed v))
-
 uX2, uE02, uE12, uC02, uC12, uPI2, uPJ2, uB2, uBT2, uA2, uS2, uRes2, uRet2 : UOpId
-uX2   = index 0  (Builtin.fst ids2x2)
-uE02  = index 1  (Builtin.fst ids2x2)
-uE12  = index 2  (Builtin.fst ids2x2)
-uC02  = index 3  (Builtin.fst ids2x2)
-uC12  = index 4  (Builtin.fst ids2x2)
-uPI2  = index 5  (Builtin.fst ids2x2)
-uPJ2  = index 6  (Builtin.fst ids2x2)
-uB2   = index 7  (Builtin.fst ids2x2)
-uBT2  = index 8  (Builtin.fst ids2x2)
-uA2   = index 9  (Builtin.fst ids2x2)
-uS2   = index 10 (Builtin.fst ids2x2)
-uRes2 = index 11 (Builtin.fst ids2x2)
-uRet2 = index 12 (Builtin.fst ids2x2)
+uX2   = idAt 0
+uE02  = idAt 1
+uE12  = idAt 2
+uC02  = idAt 3
+uC12  = idAt 4
+uPI2  = idAt 5
+uPJ2  = idAt 6
+uB2   = idAt 7
+uBT2  = idAt 8
+uA2   = idAt 9
+uS2   = idAt 10
+uRes2 = idAt 11
+uRet2 = idAt 12
 
 rRoot2, rBody2 : RegionId
-rRoot2 = index 0 (Builtin.fst (Builtin.snd ids2x2))
-rBody2 = index 1 (Builtin.fst (Builtin.snd ids2x2))
-
-fn2Id : FnId
-fn2Id = Builtin.snd (Builtin.snd ids2x2)
+rRoot2 = idAt 0
+rBody2 = idAt 1
 
 bNd2, btNd2, aNd2, sNd2, rNd2, tNd2 : UOpNode
 bNd2  = allocatedNode uB2 (TArray 2 i64Ty2x2) rRoot2 [uE02, uE12] (InstArrayBuild 2 rBody2)
@@ -569,9 +558,12 @@ bodyR2 = MkRegionNode rBody2 (Just rRoot2) RgnArrayBody [MkBlockArg uPI2 i64Ty2x
 
 pull2x2Before : FnGraph
 pull2x2Before =
-  MkFnGraph fn2Id "pull2x2" (TSum 0) rRoot2
-    [mkConst2x2 uE02 rRoot2 2, mkConst2x2 uE12 rRoot2 2, mkConst2x2 uC02 rRoot2 0, mkConst2x2 uC12 rRoot2 1, bNd2, btNd2, aNd2, sNd2, rNd2, tNd2]
+  MkFnGraph (idAt 0) "pull2x2" (TSum 0) rRoot2
+    [lit uE02 2, lit uE12 2, lit uC02 0, lit uC12 1, bNd2, btNd2, aNd2, sNd2, rNd2, tNd2]
     [rootR2, bodyR2]
+  where
+    lit : UOpId -> Integer -> UOpNode
+    lit u v = allocatedNode u i64Ty2x2 rRoot2 [] (InstConst (CBits W64 Signed v))
 
 pull2x2Tbl : PullEditTable
 pull2x2Tbl = MkPullEditTable
@@ -659,36 +651,39 @@ formalNotLost Refl impossible
     singleton (Lost EraseLoweredOp) -> Void
 lyingFormalErasedRejected v eq = formalNotLost (trans (sym (Builtin.fst (pull2x2Endpoints v))) eq)
 
-failing "Mismatch between"
-  swappedSameTypeResultRejected :
-    {0 plain : List Nat} ->
-    {0 cands : All (\c => (Elem c.producer Edits.pull2x2Before.nodes, classifyPull Edits.pull2x2Before c.producer = CanFusePull c Refl)) [Edits.pull2x2Cand]} ->
-    {0 valid : ValidPullTable Edits.pull2x2Before (pullApplyGraph Edits.pull2x2Tbl Edits.pull2x2Before) [Edits.pull2x2Cand] Edits.pull2x2Tbl} ->
-    let swapped = MkFnGraph Edits.fn2Id "pull2x2" (TSum 0) Edits.rRoot2
-                    [ Edits.mkConst2x2 Edits.uE02 Edits.rRoot2 2, Edits.mkConst2x2 Edits.uE12 Edits.rRoot2 2, Edits.mkConst2x2 Edits.uC02 Edits.rRoot2 0, Edits.mkConst2x2 Edits.uC12 Edits.rRoot2 1
-                    , allocatedNode Edits.uS2 Edits.i64Ty2x2 Edits.rRoot2 [Edits.uX2, Edits.uC02] (InstAlu AluAdd)
-                    , allocatedNode Edits.uRes2 (TSum 0) Edits.rRoot2 [Edits.uC12, Edits.uX2, Edits.uS2] (InstCon 0 0 FreshCell)
-                    , allocatedNode Edits.uRet2 (TSum 0) Edits.rRoot2 [Edits.uRes2] InstReturn ]
-                    [ MkRegionNode Edits.rRoot2 Nothing RgnFnBody [MkBlockArg Edits.uX2 Edits.i64Ty2x2 Borrow] [] [Edits.uE02, Edits.uE12, Edits.uC02, Edits.uC12, Edits.uS2, Edits.uRes2] Edits.uRet2 ]
-    in Rule Nothing PhPostDefunc plain Edits.pull2x2Before swapped
-         (GStep Refl Refl (pullExactFate Edits.pull2x2Before Edits.pull2x2Tbl valid) [])
-  swappedSameTypeResultRejected =
-    PullStep Refl cands IsNonEmpty valid (allPullLaws [Edits.pull2x2Cand]) (LTESucc LTEZero)
+-- Reuse the real output in each mutation, including all unrelated node
+-- evidence. First require the same certificate to accept the unchanged graph.
+0 pull2x2After : FnGraph
+pull2x2After = pullApplyGraph pull2x2Tbl pull2x2Before
+
+0 Pull2x2Issue : FnGraph -> Type
+Pull2x2Issue out =
+  (plain : List Nat) ->
+  All (VerifiedPull pull2x2Before (buildPullIndex pull2x2Before)) [pull2x2Cand] ->
+  (v : ValidPullTable pull2x2Before pull2x2After [pull2x2Cand] pull2x2Tbl) ->
+  (g : Group pull2x2Before out ** Rule Nothing PhPostDefunc plain pull2x2Before out g)
+
+0 pull2x2Accepted : Pull2x2Issue Edits.pull2x2After
+pull2x2Accepted plain cands valid =
+  (_ ** PullStep {before = pull2x2Before} {tbl = pull2x2Tbl} Refl cands IsNonEmpty valid
+                  (allPullLaws [pull2x2Cand]) (LTESucc LTEZero))
+
+0 withResult : List UOpId -> FnGraph
+withResult args = { nodes $= map change } pull2x2After
+  where
+    change : UOpNode -> UOpNode
+    change n = if n.nodeId == uRes2 then allocatedNode uRes2 (TSum 0) rRoot2 args (InstCon 0 0 FreshCell) else n
 
 failing "Mismatch between"
-  omittedStrictUseAfterRejected :
-    {0 plain : List Nat} ->
-    {0 cands : All (\c => (Elem c.producer Edits.pull2x2Before.nodes, classifyPull Edits.pull2x2Before c.producer = CanFusePull c Refl)) [Edits.pull2x2Cand]} ->
-    {0 valid : ValidPullTable Edits.pull2x2Before (pullApplyGraph Edits.pull2x2Tbl Edits.pull2x2Before) [Edits.pull2x2Cand] Edits.pull2x2Tbl} ->
-    let dropped = MkFnGraph Edits.fn2Id "pull2x2" (TSum 0) Edits.rRoot2
-                    [ Edits.mkConst2x2 Edits.uE02 Edits.rRoot2 2, Edits.mkConst2x2 Edits.uE12 Edits.rRoot2 2, Edits.mkConst2x2 Edits.uC02 Edits.rRoot2 0, Edits.mkConst2x2 Edits.uC12 Edits.rRoot2 1
-                    , allocatedNode Edits.uRes2 (TSum 0) Edits.rRoot2 [Edits.uX2, Edits.uC12] (InstCon 0 0 FreshCell)
-                    , allocatedNode Edits.uRet2 (TSum 0) Edits.rRoot2 [Edits.uRes2] InstReturn ]
-                    [ MkRegionNode Edits.rRoot2 Nothing RgnFnBody [MkBlockArg Edits.uX2 Edits.i64Ty2x2 Borrow] [] [Edits.uE02, Edits.uE12, Edits.uC02, Edits.uC12, Edits.uRes2] Edits.uRet2 ]
-    in Rule Nothing PhPostDefunc plain Edits.pull2x2Before dropped
-         (GStep Refl Refl (pullExactFate Edits.pull2x2Before Edits.pull2x2Tbl valid) [])
-  omittedStrictUseAfterRejected =
-    PullStep Refl cands IsNonEmpty valid (allPullLaws [Edits.pull2x2Cand]) (LTESucc LTEZero)
+  0 swappedSameTypeResultRejected : Pull2x2Issue (Edits.withResult [Edits.uC12, Edits.uX2, Edits.uS2])
+  swappedSameTypeResultRejected = pull2x2Accepted
+
+failing "Mismatch between"
+  0 omittedStrictUseAfterRejected :
+    Pull2x2Issue ({ nodes $= filter (\n => n.nodeId /= Edits.uS2),
+                    regions $= map (\r => { stmts $= filter (/= Edits.uS2) } r) }
+                  (Edits.withResult [Edits.uX2, Edits.uC12]))
+  omittedStrictUseAfterRejected = pull2x2Accepted
 
 checkTailLookup : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
                   Maybe (Subset () (\_ => nmLookup k tbl = Just e))
@@ -788,23 +783,21 @@ wrapPureCaf {plain} fg = case decideBool (anyList ((== OpTailCall) . (.op)) fg.n
             byRgn = foldl (\m, ed => nmInsert ed.rgnId.ordinal ed m) NLeaf (e :: es)
         in wrapTailResult fg byTerm byRgn (e :: es) IsNonEmpty sources
 
--- Concrete positive & negative CAF-wrap controls
-cafDemoIds : (FnId, RegionId, UOpId)
-cafDemoIds = (fst (allot emptyBound), fst (allot emptyBound), fst (allot emptyBound))
+-- Each negative changes only the site being checked.
+0 cafDemo : List BlockArg -> UOpNode -> FnGraph
+cafDemo args nd = MkFnGraph (idAt 0) "caf_demo" TBool nd.home [nd]
+                    [MkRegionNode nd.home Nothing RgnFnBody args [] [] nd.nodeId]
 
-cafDemoNd : UOpNode
-cafDemoNd = (mkTermNode (Builtin.snd (Builtin.snd cafDemoIds)) (Builtin.fst (Builtin.snd cafDemoIds)) [] InstReturn).node
+0 cafDemoNd : UOpNode
+cafDemoNd = (mkTermNode (idAt 0) (idAt 0) [] InstReturn).node
 
-cafDemoBefore : FnGraph
-cafDemoBefore =
-  MkFnGraph (Builtin.fst cafDemoIds) "caf_demo" TBool (Builtin.fst (Builtin.snd cafDemoIds))
-    [cafDemoNd]
-    [MkRegionNode (Builtin.fst (Builtin.snd cafDemoIds)) Nothing RgnFnBody [] [] [] (Builtin.snd (Builtin.snd cafDemoIds))]
+0 cafDemoBefore : FnGraph
+cafDemoBefore = cafDemo [] cafDemoNd
 
 0 cafDemoEndpoints :
   let (m, f, r) = cafIds Edits.cafDemoBefore in
-  ( map Definitions.siteEndpoint (cafWrapFate Edits.cafDemoBefore (Builtin.snd (Builtin.snd Edits.cafDemoIds)) (InNode Edits.cafDemoNd Here Refl)) =
-      Data.List1.singleton (KeptNode (Builtin.snd (Builtin.snd Edits.cafDemoIds)))
+  ( map Definitions.siteEndpoint (cafWrapFate Edits.cafDemoBefore Edits.cafDemoNd.nodeId (InNode Edits.cafDemoNd Here Refl)) =
+      Data.List1.singleton (KeptNode Edits.cafDemoNd.nodeId)
   , map (mapFst (map Definitions.siteEndpoint . Data.List1.singleton . Survives)) (cafWrapIntros Edits.cafDemoBefore) =
       [ (Data.List1.singleton (KeptNode m), IntroRewrite)
       , (Data.List1.singleton (KeptNode f), IntroRewrite)
@@ -823,10 +816,7 @@ failing "Mismatch between"
 failing "Mismatch between"
   forgedCafNonNullaryRejected :
     {0 plain : List Nat} ->
-    let argId = fst (allot emptyBound)
-        nonNullary = MkFnGraph (Builtin.fst Edits.cafDemoIds) "caf_non_nullary" TBool (Builtin.fst (Builtin.snd Edits.cafDemoIds))
-                       [Edits.cafDemoNd]
-                       [MkRegionNode (Builtin.fst (Builtin.snd Edits.cafDemoIds)) Nothing RgnFnBody [MkBlockArg argId TBool Borrow] [] [] (Builtin.snd (Builtin.snd Edits.cafDemoIds))]
+    let nonNullary = Edits.cafDemo [MkBlockArg (idAt 1) TBool Borrow] Edits.cafDemoNd
     in (0 sig : graphSignature (cafWrapGraph nonNullary) = graphSignature nonNullary) ->
        Rule Nothing PhPostArrays plain nonNullary (cafWrapGraph nonNullary)
          (GStep (cong (.fnId) sig) Refl (cafWrapFate nonNullary) (cafWrapIntros nonNullary))
@@ -837,10 +827,7 @@ failing "Mismatch between"
 failing "Mismatch between"
   forgedCafWithTailCallRejected :
     {0 plain : List Nat} ->
-    let tailNd = (mkTermNode (Builtin.snd (Builtin.snd Edits.cafDemoIds)) (Builtin.fst (Builtin.snd Edits.cafDemoIds)) [] (InstTailCall (Builtin.fst Edits.cafDemoIds))).node
-        withTail = MkFnGraph (Builtin.fst Edits.cafDemoIds) "caf_tail" TBool (Builtin.fst (Builtin.snd Edits.cafDemoIds))
-                     [tailNd]
-                     [MkRegionNode (Builtin.fst (Builtin.snd Edits.cafDemoIds)) Nothing RgnFnBody [] [] [] (Builtin.snd (Builtin.snd Edits.cafDemoIds))]
+    let withTail = Edits.cafDemo [] (mkTermNode (idAt 0) (idAt 0) [] (InstTailCall (idAt 0))).node
     in (0 sig : graphSignature (cafWrapGraph withTail) = graphSignature withTail) ->
        Rule Nothing PhPostArrays plain withTail (cafWrapGraph withTail)
          (GStep (cong (.fnId) sig) Refl (cafWrapFate withTail) (cafWrapIntros withTail))
