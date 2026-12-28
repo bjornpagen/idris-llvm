@@ -127,11 +127,11 @@ route gs a = do
   let readBase = relative disp top a.bytes
       observed = top :: selector :: arm.stmts
   case a.continuation of
-    Sentinel => do
+    Sentinel worker => do
       base :: mark :: call :: rest <- pure home.stmts | _ => Nothing
       pop :: loads <- pure (reverse rest) | _ => Nothing
       InstCall callee <- pure site.instr | _ => Nothing
-      guard (callee == a.original && a.tag == 0 && call == site.nodeId && reverse loads == a.loads &&
+      guard (callee == worker && a.tag == 0 && call == site.nodeId && reverse loads == a.loads &&
              a.stores == arm.stmts && a.actuals == map (const ret.argId) a.stores &&
              caller.graph.retTy == ret.argTy && out.op == OpReturn)
       push caller base mark
@@ -166,7 +166,7 @@ route gs a = do
              map argSpec args.args == map (\f => (f.ty, slotMode f.role)) a.fields ++ [argSpec ret])
       pure (take (length a.fields) args.params)
     bind Inlined _ _ = Just []
-    bind Sentinel _ _ = Nothing
+    bind (Sentinel _) _ _ = Nothing
 
 record Coverage where
   constructor Covered
@@ -235,7 +235,7 @@ collectSource suspended need sources (g ** cs) =
 
 -- Synthetic sentinel rows have no suspended call.
 suspends : {0 table : LayoutTable} -> Activation table -> Bool
-suspends a = case a.continuation of Sentinel => False; Inlined => True; Continue _ => True
+suspends a = case a.continuation of Sentinel _ => False; Inlined => True; Continue _ => True
 
 amounts : {0 table : LayoutTable} -> {0 sigs : Callees} -> Maybe (Suspension table sigs) -> Activation table -> Check (List (Maybe Credit))
 amounts origin a =
@@ -266,16 +266,14 @@ Targets = SM.SortedMap FnId (FnId, FnId)
 
 target : {0 table : LayoutTable} -> SM.SortedMap FnId View -> Activation table -> Maybe (UOpId, FnId, FnId, FnId)
 target graphs a = do
-  Sentinel <- pure a.continuation | _ => Nothing
+  Sentinel worker <- pure a.continuation | _ => Nothing
   g <- SM.lookup a.caller graphs
   _ <- workerPair g.graph
-  n <- node g a.site
-  InstCall fn <- pure n.instr | _ => Nothing
-  pure (a.site, a.original, fn, a.dispatch)
+  pure (a.site, a.original, worker, a.dispatch)
 
 destinations : {0 table : LayoutTable} -> Targets -> Activation table -> Route -> Claims -> Check Claims
 destinations targets a r all = case (a.continuation, a.destinations) of
-  (Sentinel, []) => case SM.lookup a.original targets of
+  (Sentinel _, []) => case SM.lookup a.original targets of
     Nothing => Right all
     Just ends => Right $ update (fst ends) (\c => {passed.exits := Just ends} c)
                        $ update a.caller (\c => {passed.wrapper := Just a.site, passed.exits := Just ends} c) all
@@ -300,7 +298,7 @@ destinations targets a r all = case (a.continuation, a.destinations) of
 needsOrigin : {0 table : LayoutTable} -> SM.SortedMap FnId View -> Activation table -> Bool
 needsOrigin graphs a = case a.continuation of
   Continue fn => maybe False (.needsOrigins) (SM.lookup fn graphs)
-  Sentinel => False
+  Sentinel _ => False
   Inlined => False
 
 inherit : {0 table : LayoutTable} -> LayoutTable -> Maybe View -> Activation table -> Route -> Coverage -> Check Coverage
@@ -353,7 +351,7 @@ recordSite layouts sources targets graphs all a = do
   counts <- amounts origin a
   start <- mapFst named (destinations targets a r (update a.dispatch (seen r.leave) (update a.caller (seen r.enter) all)))
   case a.continuation of
-    Sentinel => do
+    Sentinel _ => do
       s1 <- updateM a.dispatch (send r.exitId a.actuals counts) start
       updateM a.caller (receive a.loads counts) s1
     action => do

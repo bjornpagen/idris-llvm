@@ -46,7 +46,7 @@ referred def = case (definition def, refersToM def) of
   (TCon _ _ _ _ _ cons _, _) => traverseOpt (\cs => concat <$> traverse named cs) cons
   (PMDef _ _ body, _) => do
     t <- treeOf body
-    pure (Just (keys (CaseTree.addRefs (UN Underscore) (CaseTree.getMetas t) t)))
+    pure (Just (keys (CaseTree.addRefs (UN Underscore) empty t)))
   _ => pure (Just [])
   where
     named : Name -> Core (List Name)

@@ -678,7 +678,7 @@ calcRefs at fn
          tree_ct <- treeOf body
          let metas = CaseTree.getMetas tree_ct
          traverse_ addToSave (keys metas)
-         let refs = addRefs at metas tree_ct
+         let refs = addRefs at empty tree_ct
          ignore $ addDef fn ({ refersToM := Just (NameMap.toList refs) } gdef)
          traverse_ (calcRefs at) (keys refs ++ keys (getRefs at gdef.type))
 

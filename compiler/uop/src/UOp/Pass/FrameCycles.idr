@@ -274,7 +274,7 @@ buildRetDispatcherST tbl group fns arms evidence = do
     Right (wrapper, call, loads) <- buildEntryWrapperST tbl m | Left err => pure (Left err)
     whenJustST m.fast (\native => install fns (plain !(buildFastTrampolineST m native.worker)))
     install fns (plain wrapper)
-    ignore (pushSTVec evidence (initialActivation group.dispatcher rSent result vVal stores m.overflow m.self call loads))
+    ignore (pushSTVec evidence (initialActivation m rSent vVal stores call loads))
     pure (Right ())) entries | Left err => pure (Left err)
   uConst  <- emitConstUnitST dfgArena rSent
   sentRet <- appendFreshTermST dfgArena rSent [uConst] InstReturn

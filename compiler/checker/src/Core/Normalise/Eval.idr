@@ -265,8 +265,18 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
         = evalAlts asked loc !(opened !(applyScopeWith scope defs sc (MkNFClosure topopts env (NErased fc Placeholder)))) (triedOnResult sc alts)
     evalAlts asked loc val (alt@(DefaultCase sc) :: _)
         = if concrete val then evalTree loc sc else evalStuck asked loc val alt
-    evalAlts asked loc val@(NDCon _ _ tag' _ args') (ConCase _ tag args sc :: alts)
-        = if tag == tag' then evalFields loc args' args sc else evalAlts asked loc val alts
+    -- A selector may terminate even when the value being destructured can
+    -- carry a self-application. Index evaluation needs the constructor's
+    -- own positivity verdict before exposing its fields.
+    evalAlts asked loc val@(NDCon _ cn tag' _ args') (ConCase _ tag args sc :: alts)
+        = if tag /= tag' then evalAlts asked loc val alts else
+            case (topopts.unfolding, args) of
+              (TotalDefinitions, _ :: _) => do
+                Just con <- lookupCtxtExactWith ReturnsEvery cn defs.gamma
+                  | Nothing => pure (StuckWith Rigid loc)
+                if unfolds defs topopts con then evalFields loc args' args sc
+                   else pure (StuckWith Rigid loc)
+              _ => evalFields loc args' args sc
     -- A constructor's name may be written full or resolved, so what is compared is its entry.
     evalAlts asked loc val@(NTCon _ nm _ args') (ConCase nm' _ args sc :: alts)
         = if !(resolved (gamma defs) nm) == !(resolved (gamma defs) nm') then evalFields loc args' args sc else evalAlts asked loc val alts

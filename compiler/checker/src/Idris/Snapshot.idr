@@ -744,9 +744,14 @@ loadRoot (Just root) opts ids settled = do
 
     insertDef : Context -> ModuleIdent -> Digest -> Found -> SlotTable -> (Name, ContextEntry) -> Core SlotTable
     insertDef gam m k f table@(Slots slots byName nextSlot) (nm, entry) = do
-      decoded <- readBinding gam KeepsCoded entry
-      let gd0 = either id snd decoded
-          gd = maybe gd0 (\tot => { totality->isTerminating := tot } gd0) (NameMap.lookup nm gam.reachedVerdicts)
+      raw <- Core.Context.decode gam KeepsCoded entry
+      -- A layout is certified against this very constructor telescope after
+      -- the context is gone. Its references must name declarations, not slots.
+      gd0 <- case raw.definition of
+        DCon {} => do ty <- full gam raw.type
+                      pure ({ type := ty } raw)
+        _ => pure raw
+      let gd = maybe gd0 (\tot => { totality->isTerminating := tot } gd0) (NameMap.lookup nm gam.reachedVerdicts)
       case NameMap.lookup nm byName of
         Just existingSlot =>
           case IntMap.lookup existingSlot slots of

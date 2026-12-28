@@ -1180,7 +1180,7 @@ auditReturns returns m loans =
     -- Only the sentinel's actual call identifies the worker behind a scalar wrapper.
     sentinel : Activation table -> Maybe (Activation table)
     sentinel a = do
-      Sentinel <- pure a.continuation | _ => Nothing
+      Sentinel _ <- pure a.continuation | _ => Nothing
       (_, ObserveAs _ ScalarWorker) <- SM.lookup a.original promised | _ => Nothing
       pure a
     entry : SM.SortedMap FnId FnGraph -> Activation table -> Maybe (FnId, FnId)

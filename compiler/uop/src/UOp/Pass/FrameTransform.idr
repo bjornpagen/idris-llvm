@@ -56,8 +56,10 @@ frameSize layouts t = (frameSizeAlign layouts t).byteSize
 public export
 data SpillRole = Plain | Held Nat | Pinned | Via UOpId (List UOpId)
 
+-- Sentinel names the framed worker. The original member owns the credits
+-- even when a separate overflow wrapper issues the call.
 public export
-data Continuation = Sentinel | Inlined | Continue FnId
+data Continuation = Sentinel FnId | Inlined | Continue FnId
 
 public export
 slotMode : SpillRole -> OwnershipMode
@@ -383,11 +385,11 @@ storeResultST arena arm top sent value = case sent.retLayout.saved of
     pure [store]
 
 export
-initialActivation : {0 table : LayoutTable} -> FnId -> RegionId -> ResultFrame table -> UOpId -> List UOpId ->
-                    FnId -> FnId -> UOpId -> List UOpId -> Activation table
-initialActivation disp arm sent value stores caller original site loads =
-  Activated caller site original site 0 sent.retLayout sent.resultFits
-            disp arm Sentinel stores loads (map (const value) stores) []
+initialActivation : {0 table : LayoutTable} -> SccMember table -> RegionId -> UOpId -> List UOpId ->
+                    UOpId -> List UOpId -> Activation table
+initialActivation m arm value stores site loads =
+  Activated m.overflow site m.self site 0 m.result.retLayout m.result.resultFits
+            m.dispatcher arm (Sentinel m.framed) stores loads (map (const value) stores) []
 
 -- A pinned actual must be read from a borrowed spill of this activation.
 -- Only the dispatcher owning that arm may use this witness.

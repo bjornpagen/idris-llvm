@@ -277,8 +277,8 @@ addRefs : (aTotal : Name) -> NameMap RefUse -> CaseTree vars -> NameMap RefUse
 addRefs = addTreeRefs
 
 export
-getMetas : CaseTree vars -> NameMap RefUse
-getMetas = foldLeaves (\ns, _, tm => foldMetas (\n, _, acc => insert n LeafUse acc) ns tm) empty
+getMetas : CaseTree vars -> NameMap Bool
+getMetas = foldLeaves (\ns, _, tm => addMetas ns tm) empty
 
 -- The patterns a pattern holds are walked by a function of their own, so
 -- that every recursive call is on a part of its argument. An arrow's codomain
