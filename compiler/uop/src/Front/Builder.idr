@@ -4306,13 +4306,13 @@ data SeqCanon : (0 w : CheckedWorld) -> (0 raw : ClosedTerm) -> (0 canon : Close
                  (0 hd : HeadDecl w raw [a, n] tdecl) ->
                  (0 seqRep : CertifiedSequence w (declarationHandle tdecl)) ->
                  (0 listOk : isExactListName listTy = True) ->
-                 SeqCanon w a inner ->
+                 (0 nested : SeqCanon w a inner) ->
                  SeqCanon w raw (App fc (Ref fc (TyCon 1) listTy) inner)
   SeqCanonList : {0 fc : FC} -> {0 a, inner : ClosedTerm} ->
                  {0 lgd : GlobalDef} -> {0 ldecl : Declaration w lgd} ->
                  (0 hd : HeadDecl w raw [a] ldecl) ->
                  (0 isList : isListDecl ldecl = True) ->
-                 SeqCanon w a inner ->
+                 (0 nested : SeqCanon w a inner) ->
                  SeqCanon w raw (App fc (Ref fc (TyCon 1) (declarationName ldecl)) inner)
 
 ||| Exact per-field type evidence binding a lowered UOp `Ty` directly to the
@@ -4334,17 +4334,17 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                    FieldEvidence w reg bMap pos fDom (TSum sid)
   FieldDelayed   : {0 dfc : FC} -> {0 r : LazyReason} -> {0 inner : ClosedTerm} -> {0 innerTy : Ty} ->
                    (0 isDel : stripWrap fDom = TDelayed dfc r inner) ->
-                   FieldEvidence w reg bMap pos inner innerTy ->
+                   (0 nested : FieldEvidence w reg bMap pos inner innerTy) ->
                    FieldEvidence w reg bMap pos fDom (TMemo innerTy)
   FieldContainer : {0 isRef : Bool} -> {0 inner : ClosedTerm} -> {0 innerTy : Ty} ->
                    (0 isCont : containerHead fDom = Just (isRef, inner)) ->
-                   FieldEvidence w reg bMap pos inner innerTy ->
+                   (0 nested : FieldEvidence w reg bMap pos inner innerTy) ->
                    FieldEvidence w reg bMap pos fDom (if isRef then TIORef innerTy else TIOArray innerTy)
   FieldIO        : {0 inner : ClosedTerm} -> {0 cid : Nat} -> {0 h : ClosHandle} -> {0 tbl : ClosTable} ->
                    (0 isIO : ioHead fDom = Just inner) ->
                    (0 clos : lookupClosHandle cid tbl = Just h) ->
                    (0 binderOk : h.closBinder = RuntimeBinder TUnit Owned) ->
-                   FieldEvidence w reg bMap pos inner h.retTy ->
+                   (0 nested : FieldEvidence w reg bMap pos inner h.retTy) ->
                    FieldEvidence w reg bMap pos fDom (TClosure cid)
   FieldPi        : (0 isPi : isPiTerm (stripWrap fDom) = True) ->
                    (0 isCall : isCallableTy reg fTy = True) ->
@@ -4354,18 +4354,18 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                    FieldEvidence w reg bMap pos fDom TUnit
   FieldFuncAlias  : {0 reduced : ClosedTerm} ->
                     (0 step : AliasStep w fDom reduced) ->
-                    FieldEvidence w reg bMap pos reduced fTy ->
+                    (0 nested : FieldEvidence w reg bMap pos reduced fTy) ->
                     FieldEvidence w reg bMap pos fDom fTy
   FieldFuncCommon : {0 leaves : List ClosedTerm} ->
                     (0 uStep : AliasUnion w fDom leaves) ->
                     (0 nonEmpty : NonEmpty leaves) ->
-                    All (\leaf => FieldEvidence w reg bMap pos leaf fTy) leaves ->
+                    (0 checks : All (\leaf => FieldEvidence w reg bMap pos leaf fTy) leaves) ->
                     FieldEvidence w reg bMap pos fDom fTy
   FieldFuncUnion  : {0 sid : Nat} -> {0 fName : Name} ->
                     {0 leaves : List ClosedTerm} -> {0 unionTys : List Ty} ->
                     (0 uStep : AliasUnion w fDom leaves) ->
                     (0 regOk : unionMatches reg sid fName unionTys = True) ->
-                    All (\leaf => (t : Ty ** (Elem t unionTys, FieldEvidence w reg bMap pos leaf t))) leaves ->
+                    (0 checks : All (\leaf => (t : Ty ** (Elem t unionTys, FieldEvidence w reg bMap pos leaf t))) leaves) ->
                     FieldEvidence w reg bMap pos fDom (TSum sid)
   FieldWrapper   : {0 dcon : Name} -> {0 args : List ClosedTerm} ->
                    {0 tgd, dgd : GlobalDef} -> {0 slot : Nat} -> {0 unwrapped : ClosedTerm} ->
@@ -4375,7 +4375,7 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                    (0 ddecl : Declaration w dgd) ->
                    (0 dcOk : NamedDecl w dcon ddecl) ->
                    (0 slotOk : nthLiveFieldDomain dgd.type args slot = Just unwrapped) ->
-                   FieldEvidence w reg bMap pos unwrapped fTy ->
+                   (0 nested : FieldEvidence w reg bMap pos unwrapped fTy) ->
                    FieldEvidence w reg bMap pos fDom fTy
   FieldSeqCarrier : {0 sid : Nat} -> {0 elemArg, lenArg, elemCanon : ClosedTerm} ->
                     {0 listTy : Name} ->
@@ -4408,13 +4408,13 @@ data TelescopeFields : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
   TFieldsSkip  : {0 x : Name} -> {0 bfc, pfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
                  {0 dom : Term vs} -> {0 sc : Term (x :: vs)} -> {0 rest : List Ty} ->
                  (0 erased : isErased rig = True) ->
-                 TelescopeFields w reg bMap (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest ->
+                 (0 later : TelescopeFields w reg bMap (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest) ->
                  TelescopeFields w reg bMap pos sub (Bind bfc x (Pi pfc rig info dom) sc) rest
   TFieldsLive  : {0 x : Name} -> {0 bfc, pfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
                  {0 dom : Term vs} -> {0 sc : Term (x :: vs)} -> {0 fTy : Ty} -> {0 rest : List Ty} ->
                  (0 live : isErased rig = False) ->
-                 FieldEvidence w reg bMap pos (instantiateAll sub dom) fTy ->
-                 TelescopeFields w reg bMap (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest ->
+                 (0 here : FieldEvidence w reg bMap pos (instantiateAll sub dom) fTy) ->
+                 (0 later : TelescopeFields w reg bMap (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest) ->
                  TelescopeFields w reg bMap pos sub (Bind bfc x (Pi pfc rig info dom) sc) (fTy :: rest)
 
 ||| Checked evidence for one constructor of a nominal sum specialization.
