@@ -927,28 +927,11 @@ sameCheckedDeclForTotality snapDecl snapGd liveGd = do
 ||| reachable edge succeeds. No mutable `defs.gamma` context indices enter here.
 export
 data ProofClosureLedger : (0 w : CheckedWorld) -> Type where
-  MkClosureLedger : (settled : SortedMap (DeclHandle w) SlotAudit) -> (visits : Nat) -> ProofClosureLedger w
+  MkClosureLedger : SortedMap (DeclHandle w) SlotAudit -> ProofClosureLedger w
 
 export
 emptyClosureLedger : ProofClosureLedger w
-emptyClosureLedger = MkClosureLedger SortedMap.empty 0
-
-export
-closureLedgerVisits : ProofClosureLedger w -> Nat
-closureLedgerVisits (MkClosureLedger _ v) = v
-
--- Every settled declaration covers both its body and its signature.
-export
-closureLedgerHasTrusted : DeclHandle w -> ClosureGrade -> ProofClosureLedger w -> Bool
-closureLedgerHasTrusted h _ (MkClosureLedger settled _) = case SortedMap.lookup h settled of
-  Just SlotTrusted => True
-  _ => False
-
-export
-closureLedgerHasRejected : DeclHandle w -> ProofClosureLedger w -> Bool
-closureLedgerHasRejected h (MkClosureLedger settled _) = case SortedMap.lookup h settled of
-  Just SlotRejected => True
-  _ => False
+emptyClosureLedger = MkClosureLedger SortedMap.empty
 
 ||| Sealed witness that every reachable body and signature dependency of `roots`
 ||| is total, covering, strictly positive, and escape-hatch-free in `w`.
@@ -964,7 +947,7 @@ data PendingClosure : (0 w : CheckedWorld) -> (0 roots : List (DeclHandle w)) ->
                      (targetHandle : DeclHandle w) ->
                      (work : List (DeclHandle w)) ->
                      (trial : SortedMap (DeclHandle w) SlotAudit) ->
-                     (rem : Nat) -> (visits : Nat) ->
+                     (rem : Nat) ->
                      PendingClosure w roots
 
 public export
@@ -1033,9 +1016,8 @@ seqCheckDefStatus gd = case gd.definition of
   Builtin op => if primIsPureTotal op && isTrustedTotal gd then Right () else Left False
   _ => Left False
 
-rejectOnly : ProofClosureLedger w -> DeclHandle w -> Nat -> ProofClosureLedger w
-rejectOnly (MkClosureLedger settled _) h visits =
-  MkClosureLedger (SortedMap.insert h SlotRejected settled) visits
+rejectOnly : ProofClosureLedger w -> DeclHandle w -> ProofClosureLedger w
+rejectOnly (MkClosureLedger settled) h = MkClosureLedger (SortedMap.insert h SlotRejected settled)
 
 isForbiddenHatchName : Name -> Bool
 isForbiddenHatchName n =
@@ -1076,30 +1058,27 @@ closureDeps w name gd = case signatureRefs gd of
 -- visited slot. A back edge skips that entry. Only an empty worklist can
 -- commit the trial, so a later rejection invalidates the whole pending cycle.
 walkClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> {0 roots : List (DeclHandle w)} ->
-              ProofClosureLedger w -> Nat -> Nat -> List (DeclHandle w) ->
+              ProofClosureLedger w -> Nat -> List (DeclHandle w) ->
               SortedMap (DeclHandle w) SlotAudit -> Core (ClosureStep w roots)
-walkClosure _ _ _ visits [] trial =
-  pure (ClosureTrusted (MkClosureLedger trial visits) MkTrustedClosure)
-walkClosure w ledger rem visits (h :: hs) trial = case SortedMap.lookup h trial of
-  Just SlotTrusted => walkClosure w ledger rem visits hs trial
+walkClosure _ _ _ [] trial = pure (ClosureTrusted (MkClosureLedger trial) MkTrustedClosure)
+walkClosure w ledger rem (h :: hs) trial = case SortedMap.lookup h trial of
+  Just SlotTrusted => walkClosure w ledger rem hs trial
   prior => do
     (gd ** decl ** _) <- resolveHandle w h
     fullN <- toFullNames (declarationName decl)
-    let MkClosureLedger settled _ = ledger
-    Nothing <- pure prior | Just _ => pure (ClosureRejected (MkClosureLedger settled visits) fullN)
+    Nothing <- pure prior | Just _ => pure (ClosureRejected ledger fullN)
     case rem of
-      Z => pure (ClosureRejected (MkClosureLedger settled visits) fullN)
+      Z => pure (ClosureRejected ledger fullN)
       S r => do
-        let visits' = S visits
         False <- pure (gd.isEscapeHatch || any (usesAssertion . snd) (refersTo gd) || isForbiddenHatchName fullN)
-          | True => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
+          | True => pure (ClosureRejected (rejectOnly ledger h) fullN)
         case seqCheckDefStatus gd of
-          Left False => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
-          Left True => pure (ClosureNeedsCheck gd.location fullN (MkPendingClosure ledger h hs trial r visits'))
+          Left False => pure (ClosureRejected (rejectOnly ledger h) fullN)
+          Left True => pure (ClosureNeedsCheck gd.location fullN (MkPendingClosure ledger h hs trial r))
           Right () => do
             Right deps <- closureDeps w fullN gd
-              | Left bad => pure (ClosureRejected (rejectOnly ledger h visits') bad)
-            walkClosure w ledger r visits' (deps ++ hs) (SortedMap.insert h SlotTrusted trial)
+              | Left bad => pure (ClosureRejected (rejectOnly ledger h) bad)
+            walkClosure w ledger r (deps ++ hs) (SortedMap.insert h SlotTrusted trial)
 
 ||| Extract checked `DeclHandle w` roots from a proof term via `resolveBinding w`.
 ||| Returns `Nothing` if any referenced name is unresolved, an untrusted primitive,
@@ -1118,8 +1097,8 @@ export
 startProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
                     ProofClosureLedger w -> (roots : List (DeclHandle w)) ->
                     Core (ClosureStep w roots)
-startProofClosure w ledger@(MkClosureLedger settled visits) roots =
-  walkClosure w ledger (worldSlotCount w) visits roots settled
+startProofClosure w ledger@(MkClosureLedger settled) roots =
+  walkClosure w ledger (worldSlotCount w) roots settled
 
 ||| Resume a suspended proof-closure audit after the covering caller settled
 ||| ONLY the named `Unchecked` node. Ties the runtime `defs.gamma` lookup back
@@ -1129,23 +1108,23 @@ export
 resumeProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
                      {0 roots : List (DeclHandle w)} ->
                      PendingClosure w roots -> Core (ClosureStep w roots)
-resumeProofClosure w (MkPendingClosure ledger targetHandle work trial rem visits) = do
+resumeProofClosure w (MkPendingClosure ledger targetHandle work trial rem) = do
   (snapGd ** snapDecl ** _) <- resolveHandle w targetHandle
   targetName <- toFullNames (declarationName snapDecl)
   defs <- get Ctxt
   Just liveGd <- lookupCtxtExact targetName defs.gamma
-    | Nothing => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+    | Nothing => pure (ClosureRejected (rejectOnly ledger targetHandle) targetName)
   False <- pure (liveGd.isEscapeHatch || snapGd.isEscapeHatch ||
                  any (usesAssertion . snd) (refersTo liveGd) || any (usesAssertion . snd) (refersTo snapGd) ||
                  isForbiddenHatchName targetName)
-    | True => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+    | True => pure (ClosureRejected (rejectOnly ledger targetHandle) targetName)
   True <- sameCheckedDeclForTotality snapDecl snapGd liveGd
-    | False => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+    | False => pure (ClosureRejected (rejectOnly ledger targetHandle) targetName)
   Right () <- pure (seqCheckDefStatus liveGd)
-    | Left _ => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+    | Left _ => pure (ClosureRejected (rejectOnly ledger targetHandle) targetName)
   Right deps <- closureDeps w targetName snapGd
-    | Left bad => pure (ClosureRejected (rejectOnly ledger targetHandle visits) bad)
-  walkClosure w ledger rem visits (deps ++ work) (SortedMap.insert targetHandle SlotTrusted trial)
+    | Left bad => pure (ClosureRejected (rejectOnly ledger targetHandle) bad)
+  walkClosure w ledger rem (deps ++ work) (SortedMap.insert targetHandle SlotTrusted trial)
 
 ||| Suspended sequence-representation seal awaiting proof-closure resumption.
 export
@@ -1276,19 +1255,6 @@ resolveTyConHead : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : Close
 resolveTyConHead w tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) tn, args) => do
     full <- toFullNames tn
-    Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
-    pure (Just (gd ** decl ** args ** MkHeadDecl))
-  _ => pure Nothing
-
-||| Resolve a closed term's `Func` head directly to its checked `Declaration w gd`,
-||| preserving the full application spine `args`. A nullary-only witness
-||| `HeadDecl w tm [] decl` literally requires an empty spine.
-export
-resolveFuncHead : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
-                  Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** args : List ClosedTerm ** HeadDecl w tm args decl))
-resolveFuncHead w tm = case unwindApp (stripWrap tm) of
-  (Ref _ Func fn, args) => do
-    full <- toFullNames fn
     Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
     pure (Just (gd ** decl ** args ** MkHeadDecl))
   _ => pure Nothing
@@ -1782,14 +1748,6 @@ constToUOp (Ch ch) = Just (CChar ch)
 constToUOp (Str s) = Just (CStr s)
 constToUOp _       = Nothing
 
-public export
-scalarConConst : KnownDataCon -> Maybe ConstVal
-scalarConConst DCMkUnit = Just CUnit
-scalarConConst DCFalse  = Just (CBool False)
-scalarConConst DCTrue   = Just (CBool True)
-scalarConConst DCZ      = Just (CBig 0)
-scalarConConst _        = Nothing
-
 -- Single total thinning helper shared by `Front.Builder.ProjectedTree` and
 -- `Front.Lower.FnSig.projectBody`.
 public export
@@ -2038,11 +1996,6 @@ data ActionMode : (execIO : Bool) -> (rawRet : Ty) -> (bodyTarget : LowerTarget)
   ExecIOMode : (h : ClosHandle) ->
                (0 unitBinder : h.closBinder = RuntimeBinder TUnit Owned) ->
                ActionMode True (TClosure h.closId) (TargetIOReturn h.retTy)
-
-public export
-callOutBuilder : (m : CallDest) -> CallOut m -> FnBuilder
-callOutBuilder DestExpr (_, b) = b
-callOutBuilder DestTail (_, b) = b
 
 checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> CallKind -> Either RegionError ()
 checkedCall b info ids ret kind = do
@@ -2469,12 +2422,6 @@ emitFinPred loc (MkFinNonZeroVal raw w srcBnd b0 _) predTy =
       let (oneU, b1) = emitConst (CBits w Unsigned 1) b0
       (subU, b2) <- emitPrimAlu loc AluSub (TInt w Unsigned) [raw, oneU] b1
       emitFinWrap loc subU (srcBnd - 1) b2 MkFinBound predTy
-
-||| Private arm-entry predecessor step for `EntryFinSucc`, keeping `raw`, `w`,
-||| `bound`, and `bArm` strictly tied to one `FnBuilder`.
-finSuccPredInArm : Loc -> FinVal -> FnBuilder -> Ty -> Either FrontErr (UOpId, FnBuilder)
-finSuccPredInArm loc fv bArm predTy =
-  emitFinPred loc (MkFinNonZeroVal fv.fvRaw fv.fvWidth fv.fvBound bArm MkFinBound) predTy
 
 checkCell : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr ()
 checkCell loc ci cell b = do
@@ -3905,15 +3852,6 @@ bindCtorIndices ctorTy tyArgs = peel 0 ctorTy
     peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
     peel d tm = matchSpine d tm (reverse tyArgs) IntMap.empty
 
-||| Build a closing substitution from a `bindCtorIndices` map for a telescope of length `k`.
-public export
-binderSubstAt : IntMap ClosedTerm -> (k : Nat) -> (vs : Scope) -> SubstEnv vs []
-binderSubstAt _ _ [] = []
-binderSubstAt bMap k (_ :: rest) =
-  let pos = length rest
-      tm = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap)
-  in tm :: binderSubstAt bMap k rest
-
 ||| Both the layout producer and its field evidence check arity even for phantom handle arguments.
 public export
 fixedDomainTy : SpecialTyCon -> Nat -> List ClosedTerm -> Maybe Ty
@@ -4005,11 +3943,6 @@ isNonErasedBound bMap pos = case IntMap.lookup (cast pos) bMap of
   Just (Erased _ _) => False
   Just _            => True
   Nothing           => False
-
-public export
-isPMDef : Def -> Bool
-isPMDef (PMDef {}) = True
-isPMDef _ = False
 
 public export
 isSingleCtorTCon : Def -> Maybe Name
@@ -4183,10 +4116,6 @@ requireCtorReg loc reg sid cid =
     Just ci => Right ci
     Nothing => Left (refuseAt RefType loc ("missing constructor " ++ show cid ++ " of sum#" ++ show sid)
                        "check the generated constructor layout")
-
-export
-lookupNominalSid : SumRegistry w -> Name -> List ClosedTerm -> Maybe Nat
-lookupNominalSid reg tyName keyArgs = SortedMap.lookup (tyName, map termKey keyArgs) reg.srNominal
 
 ||| Sealed proof that `info` was built from `recipe` via `buildSynthRecipe`
 ||| and sealed via `finishRoot` in `CheckedWorld` `w`. Constructible ONLY via
@@ -4535,10 +4464,6 @@ data PendingNominalSum : (0 w : CheckedWorld) -> (0 sid : Nat) -> {0 gd : Global
                          (0 decl : Declaration w gd) -> (0 keyArgs : List ClosedTerm) ->
                          (0 dcons : List Name) -> Type where
   MkPendingNominal : (pendId : Nat) -> (pendArgs : List ClosedTerm) -> PendingNominalSum w pendId decl pendArgs dcons
-
-export
-pendingSumId : PendingNominalSum w sid decl keyArgs dcons -> Nat
-pendingSumId (MkPendingNominal i _) = i
 
 ||| Reserve (or reuse) a nominal sum ID in `SumRegistry w`. Caller NEVER picks `sid`.
 export
