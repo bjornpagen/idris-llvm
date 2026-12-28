@@ -3534,20 +3534,19 @@ buildSynthRecipe recipe info =
       (more, b2) <- buildUnionArms loc cell rest b1
       Right ((cast ci.ctorId, armR) :: more, b2)
 
-||| Exact formal parameter binding description for `SpecializedWorker`.
+-- One binding plan supplies both the ABI and the lexical environment.
+-- Unbound slots must have been removed by projection before binding.
 public export
-data ParamBind
-  = BindRuntime Ty (Maybe ClosedTerm)
-  | BindStatic ClosedTerm
-  | BindStaticCap ClosedTerm (List Ty)
-  | BindErased
+data ParamClass
+  = PStatic ClosedTerm
+  | PUnbound
+  | PStaticCap ClosedTerm (List Ty)
+  | PErased
+  | PRuntime Ty OwnershipMode (Maybe ClosedTerm)
 
 public export
-runtimeTysOf : List ParamBind -> List Ty
-runtimeTysOf [] = []
-runtimeTysOf (BindRuntime ty _ :: rest) = ty :: runtimeTysOf rest
-runtimeTysOf (BindStaticCap _ cs :: rest) = cs ++ runtimeTysOf rest
-runtimeTysOf (_ :: rest) = runtimeTysOf rest
+runtimeParams : List ParamClass -> List (Ty, OwnershipMode)
+runtimeParams = concatMap (\case PRuntime t m _ => [(t, m)]; PStaticCap _ ts => map (, Owned) ts; _ => [])
 
 takeExact : (ts : List Ty) -> List UOpId -> Maybe (List (UOpId, Ty), List UOpId)
 takeExact [] us = Just ([], us)
@@ -3555,15 +3554,15 @@ takeExact (t :: ts) (u :: us) = mapFst ((u, t) ::) <$> takeExact ts us
 takeExact (_ :: _) [] = Nothing
 
 public export
-bindFormals : List ParamBind -> List UOpId -> Maybe (List LocalVal)
+bindFormals : List ParamClass -> List UOpId -> Maybe (List LocalVal)
 bindFormals [] [] = Just []
-bindFormals (BindRuntime ty Nothing :: bs) (u :: us) = (VRuntime u ty ::) <$> bindFormals bs us
-bindFormals (BindRuntime ty (Just sh) :: bs) (u :: us) = (VRefined u ty sh ::) <$> bindFormals bs us
-bindFormals (BindStatic tm :: bs) us = (VStatic tm ::) <$> bindFormals bs us
-bindFormals (BindStaticCap tm cs :: bs) us = do
+bindFormals (PRuntime ty _ Nothing :: bs) (u :: us) = (VRuntime u ty ::) <$> bindFormals bs us
+bindFormals (PRuntime ty _ (Just sh) :: bs) (u :: us) = (VRefined u ty sh ::) <$> bindFormals bs us
+bindFormals (PStatic tm :: bs) us = (VStatic tm ::) <$> bindFormals bs us
+bindFormals (PStaticCap tm cs :: bs) us = do
   (pairs, rest) <- takeExact cs us
   (VStaticCap tm pairs ::) <$> bindFormals bs rest
-bindFormals (BindErased :: bs) us = (VErased ::) <$> bindFormals bs us
+bindFormals (PErased :: bs) us = (VErased ::) <$> bindFormals bs us
 bindFormals _ _ = Nothing
 
 ||| Convert an erased-position mask and projected `(UOpId, Ty)` pairs into
@@ -3660,24 +3659,25 @@ data ArmSpine : (a -> FnBuilder -> FnBuilder -> (Integer, RegionId) -> Type) ->
 export
 data SpecializedRef : (0 w : CheckedWorld) -> {0 gd : GlobalDef} ->
                       (0 decl : Declaration w gd) -> (0 execIO : Bool) ->
-                      (0 binds : List ParamBind) -> (0 info : FnInfo) -> Type where
+                      (0 binds : List ParamClass) -> (0 info : FnInfo) -> Type where
   MkSpecRef : SpecializedRef w decl execIO binds info
 
-||| Allocate a worker `FnInfo` tied deterministically to `decl`, `execIO`,
-||| and `binds` (preserving exact ownership modes). Cannot inject an unrelated
-||| `FnInfo` or forge a reference for another declaration.
+public export
+ReservedWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
+                 Declaration w gd -> Bool -> List ParamClass -> Ty -> Type
+ReservedWorker {w} decl io ps ret =
+  Subset FnInfo (\i => (SpecializedRef w decl io ps i, i.retTy = ret, i.paramTys = runtimeParams ps))
+
 export
 reserveWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
                 (decl : Declaration w gd) -> (execIO : Bool) ->
-                (binds : List ParamBind) -> (rtParams : List (Ty, OwnershipMode)) ->
-                (0 sameTys : map Builtin.fst rtParams = runtimeTysOf binds) ->
-                (retTy : Ty) -> (start : Bound Functions) ->
-                (info : FnInfo ** (SpecializedRef w decl execIO binds info, Bound Functions))
-reserveWorker decl execIO binds rtParams _ retTy start =
+                (ps : List ParamClass) -> (retTy : Ty) -> (start : Bound Functions) ->
+                (ReservedWorker decl execIO ps retTy, Bound Functions)
+reserveWorker decl execIO ps retTy start =
   let (fid, next) = allot start
-      mangle = pack (map (\c => if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' then c else '_') (unpack (show (declarationName decl))))
-      info = MkFnInfo fid ("idr_" ++ mangle ++ (if execIO then "__io" else "") ++ "__f" ++ show fid) rtParams retTy
-  in (info ** (MkSpecRef, next))
+      mangle = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (unpack (show (declarationName decl))))
+      info = MkFnInfo fid ("idr_" ++ mangle ++ (if execIO then "__io" else "") ++ "__f" ++ show fid) (runtimeParams ps) retTy
+  in (Element info (MkSpecRef, Refl, Refl), next)
 
 -- Single-pass sealed lowering evidence. Every constructor of `LoweredTerm`,
 -- `LoweredTree`, `CoercedVal`, `BoundVal`, and `HookAction` is PRIVATE to
@@ -3883,19 +3883,19 @@ data LoweredConArgs : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEn
 
 public export
 data LoweredCallArgs : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
-                       (0 binds : List ParamBind) -> (0 args : List (Term vs)) ->
+                       (0 binds : List ParamClass) -> (0 args : List (Term vs)) ->
                        (0 b0 : FnBuilder) -> (0 uids : List UOpId) -> (0 b1 : FnBuilder) -> Type where
   CallArgsNil       : LoweredCallArgs w env [] [] b [] b
   CallArgsErased    : LoweredCallArgs w env bs as b0 us b1 ->
-                      LoweredCallArgs w env (BindErased :: bs) (a :: as) b0 us b1
+                      LoweredCallArgs w env (PErased :: bs) (a :: as) b0 us b1
   CallArgsStatic    : LoweredCallArgs w env bs as b0 us b1 ->
-                      LoweredCallArgs w env (BindStatic tm :: bs) (a :: as) b0 us b1
+                      LoweredCallArgs w env (PStatic tm :: bs) (a :: as) b0 us b1
   CallArgsStaticCap : LoweredArgList w env caps capTys b0 cus b1 ->
                       LoweredCallArgs w env bs as b1 us b2 ->
-                      LoweredCallArgs w env (BindStaticCap tm capTys :: bs) (a :: as) b0 (cus ++ us) b2
+                      LoweredCallArgs w env (PStaticCap tm capTys :: bs) (a :: as) b0 (cus ++ us) b2
   CallArgsRt        : LoweredTerm w env (TargetReturn ty) a b0 DestExpr (u, b1) ->
                       LoweredCallArgs w env bs as b1 us b2 ->
-                      LoweredCallArgs w env (BindRuntime ty sh :: bs) (a :: as) b0 (u :: us) b2
+                      LoweredCallArgs w env (PRuntime ty mode sh :: bs) (a :: as) b0 (u :: us) b2
 
 -- `BoundVal` issuers: non-erased `let`/`PLet`/beta MUST derive RHS `val` (`b0 -> b1`).
 export
@@ -4205,7 +4205,7 @@ compileCon _ loc ci _ uids b1 _ m = map (\r => (liftCallOut m r ** MkLoweredTerm
 -- `LoweredCallArgs`, and `info.retTy = targetTy tgt`.
 export
 compileDirectCall : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
-                    {0 tgt : LowerTarget} -> {0 execIO : Bool} -> {0 binds : List ParamBind} ->
+                    {0 tgt : LowerTarget} -> {0 execIO : Bool} -> {0 binds : List ParamClass} ->
                     {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} -> {0 args : List (Term vs)} -> {0 b0 : FnBuilder} ->
                     (0 sp : UnwoundApp tm [] (Ref rfc Func fn) args) ->
                     (loc : Loc) -> (0 decl : Declaration w gd) -> (0 _ : declarationName decl = fn) ->
@@ -4222,7 +4222,7 @@ export
 compileRewrittenCall : {0 w : CheckedWorld} -> {0 ruleGd : GlobalDef} -> {0 ruleRoots : List (DeclHandle w)} ->
                        {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
                        {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} ->
-                       {0 binds : List ParamBind} -> {0 args : List (Term vs)} ->
+                       {0 binds : List ParamClass} -> {0 args : List (Term vs)} ->
                        {0 aUids : List UOpId} -> {0 b0, b1, b2 : FnBuilder} ->
                        {0 m : CallDest} -> {0 out : CallOut m} ->
                        (0 ruleDecl : Declaration w ruleGd) ->
@@ -5197,7 +5197,7 @@ compileForceApp _ _ _ _ = MkLoweredTerm
 
 export
 compileOverDirectCall : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
-                        {0 execIO : Bool} -> {0 binds : List ParamBind} ->
+                        {0 execIO : Bool} -> {0 binds : List ParamClass} ->
                         {0 tm : Term vs} -> {0 rfc : FC} -> {0 fn : Name} ->
                         {0 callArgs, extraArgs : List (Term vs)} ->
                         {0 b0, b1, b2, b3 : FnBuilder} -> {0 resU, outU : UOpId} -> {0 outTy : Ty} ->
@@ -6163,7 +6163,7 @@ data Specialized : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w g
                       {0 rawRet : Ty} -> {0 original, pmArgs : Scope} -> {0 source : Body original} ->
                       {0 rawTree : CaseTree original} -> {0 projTree : CaseTree pmArgs} ->
                       {0 th : Thin pmArgs original} -> {0 bodyTgt : LowerTarget} ->
-                      {0 binds : List ParamBind} -> {0 vals : List LocalVal} ->
+                      {0 binds : List ParamClass} -> {0 vals : List LocalVal} ->
                       {0 rawEnv : LocalEnv (pmArgs ++ Scope.empty)} -> {0 end : RegionEnd} ->
                       (0 specRef : SpecializedRef w decl execIO binds (bodyInfo b)) ->
                       (0 pm : gd.definition = PMDef meta original source) ->
@@ -6171,7 +6171,7 @@ data Specialized : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w g
                       (0 proj : ProjectedTree th rawTree projTree) ->
                       (0 modeOk : ActionMode execIO rawRet bodyTgt) ->
                       (0 retMatch : targetTy bodyTgt = (bodyInfo b).retTy) ->
-                      (0 paramMatch : runtimeTysOf binds = map Builtin.fst (bodyInfo b).paramTys) ->
+                      (0 paramMatch : runtimeParams binds = (bodyInfo b).paramTys) ->
                       (0 boundVals : bindFormals binds (Builtin.fst (initFnBuilder (bodyInfo b))) = Just vals) ->
                       (0 bound : prependLocalsExact pmArgs vals LNil = Just rawEnv) ->
                       (0 treeOk : LoweredTree w (replace {p = LocalEnv} (appendNilRightNeutral pmArgs) rawEnv)

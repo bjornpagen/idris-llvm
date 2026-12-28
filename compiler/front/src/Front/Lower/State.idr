@@ -282,14 +282,6 @@ putSpec (n, key) status table =
   let bucket = fromMaybe SortedMap.empty (NameMap.lookup n table)
   in NameMap.insert n (SortedMap.insert key status bucket) table
 
-public export
-data ParamClass
-  = PStatic ClosedTerm
-  | PUnbound
-  | PStaticCap ClosedTerm (List Ty)
-  | PErased
-  | PRuntime Ty OwnershipMode (Maybe ClosedTerm)
-
 -- One binder of a function's type as its call site classified it. The
 -- specialization key and the callee's parameter both come from this value.
 public export
@@ -645,14 +637,12 @@ export
 reserveWorkerM : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
                  {auto ls : Ref LSt (LowerState world)} ->
                  (decl : Declaration world gd) -> (execIO : Bool) ->
-                 (binds : List ParamBind) -> (rtParams : List (Ty, OwnershipMode)) ->
-                 (0 sameTys : map Builtin.fst rtParams = runtimeTysOf binds) ->
-                 (retTy : Ty) -> Core (info : FnInfo ** SpecializedRef world decl execIO binds info)
-reserveWorkerM decl execIO binds rtParams sameTys retTy = do
+                 (ps : List ParamClass) -> (retTy : Ty) -> Core (ReservedWorker decl execIO ps retTy)
+reserveWorkerM decl execIO ps retTy = do
   st <- get LSt
-  let (info ** (ref, end)) = reserveWorker decl execIO binds rtParams sameTys retTy st.nextFn
+  let (reserved, end) = reserveWorker decl execIO ps retTy st.nextFn
   put LSt ({ nextFn := end } st)
-  pure (info ** ref)
+  pure reserved
 
 public export
 LowerM : {0 world : CheckedWorld} -> Type -> Type
@@ -738,10 +728,6 @@ emitApplyHandleM fc h clos args b = case emitApplyHandle h clos args b of
   Right r  => ok r
   Left err => failE (refuse RefType fc (show err)
                        "ensure closure application supplies the exact parameter arity")
-
-public export
-mangleIdent : String -> String
-mangleIdent s = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (unpack s))
 
 -- What a reading of a type meets below its head: whether a name to make full,
 -- and the functions, which stay as they are unless every context reduces them.

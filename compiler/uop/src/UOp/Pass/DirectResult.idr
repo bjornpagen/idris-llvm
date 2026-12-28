@@ -358,15 +358,13 @@ record RoutedDirect (0 before : UIRModule) where
   0 sameRoots : (demandProgram selected).roots = before.roots
   0 stepInOut : All (StepInBounds before (demandProgram selected)) steps
 
-data OutSlot : (0 pk : Type) -> Type where
-  RawFn        : FnGraph -> OutSlot pk
-  PackedCaller : (g : FnGraph) -> OutSlot pk
+data OutSlot = RawFn FnGraph | PackedCaller FnGraph
 
-realizeSlot : SM.SortedMap FnId FnGraph -> OutSlot () -> FnGraph
+realizeSlot : SM.SortedMap FnId FnGraph -> OutSlot -> FnGraph
 realizeSlot workers (RawFn f)        = fromMaybe f (SM.lookup f.fnId workers)
 realizeSlot _       (PackedCaller g) = g
 
-0 elemMapPacked : {0 ws : SM.SortedMap FnId FnGraph} -> {0 g : FnGraph} -> {0 xs : List (OutSlot ())} ->
+0 elemMapPacked : {0 ws : SM.SortedMap FnId FnGraph} -> {0 g : FnGraph} -> {0 xs : List OutSlot} ->
                   Elem (PackedCaller g) xs -> Elem g (map (realizeSlot ws) xs)
 elemMapPacked Here       = Here
 elemMapPacked (There el) = There (elemMapPacked el)
@@ -388,11 +386,6 @@ elemRev {xs} el = go [] xs el
 mapAllSteps _ []        = []
 mapAllSteps f (x :: xs) = f x :: mapAllSteps f xs
 
-0 appendAllSteps : {0 p : a -> Type} -> {0 xs, ys : List a} ->
-                   All p xs -> All p ys -> All p (xs ++ ys)
-appendAllSteps []        ys = ys
-appendAllSteps (x :: xs) ys = x :: appendAllSteps xs ys
-
 0 revOntoAll : {0 p : a -> Type} -> {0 acc, xs : List a} ->
                All p acc -> All p xs -> All p (reverseOnto acc xs)
 revOntoAll acc []        = acc
@@ -403,7 +396,7 @@ record Changes (0 beforeFns : List FnGraph) where
   bodies      : SM.SortedMap FnId FnGraph
   obligations : Footprint
   steps       : List DirectTransferStep
-  slotsRev    : List (OutSlot ())
+  slotsRev    : List OutSlot
   0 stepWits  : All (\st => ( Elem st.callerOrig beforeFns
                             , Elem (PackedCaller st.callerPacked) slotsRev )) steps
 
@@ -513,15 +506,17 @@ routeDirect demands = do
              all (\k => not (any (allocates p.sid) k.code)) t.branches)
       pure t
 
+    pushRaw : FnGraph -> Changes beforeFns -> Changes beforeFns
+    pushRaw g c = Changed c.bodies c.obligations c.steps (RawFn g :: c.slotsRev)
+                    (mapAllSteps (\(o, p) => (o, There p)) c.stepWits)
+
     process : SM.SortedMap FnId Producer -> (g : FnGraph) -> (0 gIn : Elem g beforeFns) ->
               Changes beforeFns -> Either DirectError (Changes beforeFns)
     process workers g gIn done =
       case SM.lookup g.fnId done.bodies of
-        Just _  => Right (Changed done.bodies done.obligations done.steps (RawFn g :: done.slotsRev)
-                                  (mapAllSteps (\(o, p) => (o, There p)) done.stepWits))
+        Just _  => Right (pushRaw g done)
         Nothing => case fastRootRegion g of
-          Nothing => Right (Changed done.bodies done.obligations done.steps (RawFn g :: done.slotsRev)
-                                    (mapAllSteps (\(o, p) => (o, There p)) done.stepWits))
+          Nothing => Right (pushRaw g done)
           Just root =>
             let select : UOpNode -> Maybe (UOpId, UOpNode, Producer)
                 select = \n => do
@@ -529,10 +524,7 @@ routeDirect demands = do
                   guard (n.home == g.root)
                   (\worker => (n.nodeId, n, worker)) <$> SM.lookup j workers
                 calls = SM.fromList (mapMaybe select g.nodes)
-                pushRaw : Changes beforeFns -> Changes beforeFns
-                pushRaw = \c => Changed c.bodies c.obligations c.steps (RawFn g :: c.slotsRev)
-                                        (mapAllSteps (\(o, p) => (o, There p)) c.stepWits)
-            in if null calls then Right (pushRaw done) else do
+            in if null calls then Right (pushRaw g done) else do
               let visit : (Changes beforeFns, (Subset (List PendingTransfer) (All (\p => (p.callerOrig = g, p.callerId = g.fnId))))) ->
                           UOpId ->
                           Either DirectError (Changes beforeFns, (Subset (List PendingTransfer) (All (\p => (p.callerOrig = g, p.callerId = g.fnId)))))
@@ -546,9 +538,9 @@ routeDirect demands = do
                       Right (acc', Element (step :: localSteps) (bound :: localOk))
               (out, Element localSteps localOk) <- foldlM visit (done, (Element [] [])) (reverse root.stmts)
               case localSteps of
-                [] => Right (pushRaw out)
+                [] => Right (pushRaw g out)
                 _  => case SM.lookup g.fnId out.bodies of
-                  Nothing => Right (pushRaw out)
+                  Nothing => Right (pushRaw g out)
                   Just preNorm => case decEq preNorm.fnId g.fnId of
                     No _ => Left (LostTail g.fnName "lowered caller changed fnId")
                     Yes preIdEq => do
@@ -567,18 +559,11 @@ routeDirect demands = do
     processAll workers eligible acc (g :: gs) liftFn = do
       next <- if eligible g
                 then process workers g (liftFn Here) acc
-                else Right (Changed acc.bodies acc.obligations acc.steps (RawFn g :: acc.slotsRev)
-                                    (mapAllSteps (\(o, p) => (o, There p)) acc.stepWits))
+                else Right (pushRaw g acc)
       processAll workers eligible next gs (\el => liftFn (There el))
 
-0 eqNatTrue' : (a, b : Nat) -> (a == b) = True -> a = b
-eqNatTrue' Z     Z     _  = Refl
-eqNatTrue' (S a) (S b) eq = cong S (eqNatTrue' a b eq)
-eqNatTrue' Z     (S _) eq = absurd eq
-eqNatTrue' (S _) Z     eq = absurd eq
-
 0 eqIdTrue : (a, b : Id space) -> (a == b) = True -> a = b
-eqIdTrue a b eq = ordinalInjective (eqNatTrue' a.ordinal b.ordinal eq)
+eqIdTrue a b eq = ordinalInjective (UOp.Arena.natEqSound a.ordinal b.ordinal eq)
 
 -- Expected transfer key indexed by unique `workerId` for O(|M| log T) single-pass
 -- batch certification (HQ 17:06 UTC).
@@ -631,17 +616,12 @@ BatchAfterNodeOk wm fg nd =
 
 public export
 0 AllocOkNode : Maybe WorkerExpect -> UOpNode -> Type
-AllocOkNode Nothing    _  = ()
-AllocOkNode (Just exp) nd = NotAllocatesSum exp.sid nd
-
-public export
-0 AllocOkNodes : Maybe WorkerExpect -> List UOpNode -> Type
-AllocOkNodes Nothing    _  = ()
-AllocOkNodes (Just exp) ns = All (NotAllocatesSum exp.sid) ns
+AllocOkNode Nothing = \_ => ()
+AllocOkNode (Just exp) = NotAllocatesSum exp.sid
 
 public export
 0 BatchNoAllocOk : SM.SortedMap FnId WorkerExpect -> FnGraph -> Type
-BatchNoAllocOk wm fg = AllocOkNodes (SM.lookup fg.fnId wm) fg.nodes
+BatchNoAllocOk wm fg = All (AllocOkNode (SM.lookup fg.fnId wm)) fg.nodes
 
 export
 0 batchToNoOtherCallNode : {0 wm : SM.SortedMap FnId WorkerExpect} ->
@@ -707,7 +687,7 @@ export
 batchToNoFreshAlloc {wm} {st} {wa} eqId lk (h :: _) Here =
   let 0 eqM : (SM.lookup wa.fnId wm = Just (expectOf st))
       eqM = trans (cong (\f => SM.lookup f wm) eqId) lk
-  in replace {p = \m => AllocOkNodes m wa.nodes} eqM h
+  in replace {p = \m => All (AllocOkNode m) wa.nodes} eqM h
 batchToNoFreshAlloc eqId lk (_ :: hs) (There el) = batchToNoFreshAlloc eqId lk hs el
 
 export
@@ -944,12 +924,12 @@ insertFirst k v m = if isJust (SM.lookup k m) then m else SM.insert k v m
 
 checkBeforeNode : {0 allFns : List FnGraph} ->
                   (wm : SM.SortedMap FnId WorkerExpect) -> (fg : FnGraph) ->
-                  (0 ownerIn : Elem fg allFns) ->
+                  (0 ownerIn : Elem fg allFns) -> Maybe WorkerExpect ->
                   (obs : SM.SortedMap FnId (LocatedSite allFns DirectCall)) ->
                   (nd : UOpNode) -> (0 ndIn : Elem nd fg.nodes) ->
                   Either DirectError (SM.SortedMap FnId (LocatedSite allFns DirectCall),
                     Subset () (\_ => BatchBeforeNodeOk wm fg nd))
-checkBeforeNode wm fg ownerIn obs nd ndIn with (directCall nd) proof dc
+checkBeforeNode wm fg ownerIn _ obs nd ndIn with (directCall nd) proof dc
   _ | Nothing = Right (obs, Element () ())
   _ | Just ct with (SM.lookup ct.callee wm)
     _ | Nothing  = Right (obs, Element () ())
@@ -962,37 +942,6 @@ checkBeforeNode wm fg ownerIn obs nd ndIn with (directCall nd) proof dc
           in Right (insertFirst ct.callee (MkLocatedSite fg nd ct.callee ownerIn ndIn callEq) obs,
                     Element () (Right (eqC, eqS, eqK)))
         _ => Left (LostIncoming fg.fnName)
-
-checkBeforeFnNodes : {0 allFns : List FnGraph} ->
-                     (wm : SM.SortedMap FnId WorkerExpect) -> (fg : FnGraph) ->
-                     (0 ownerIn : Elem fg allFns) ->
-                     (obs : SM.SortedMap FnId (LocatedSite allFns DirectCall)) ->
-                     (ns : List UOpNode) ->
-                     (0 liftNd : {0 x : UOpNode} -> Elem x ns -> Elem x fg.nodes) ->
-                     Either DirectError (SM.SortedMap FnId (LocatedSite allFns DirectCall),
-                       Subset () (\_ => All (BatchBeforeNodeOk wm fg) ns))
-checkBeforeFnNodes _ _ _ obs [] _ = Right (obs, Element () [])
-checkBeforeFnNodes wm fg ownerIn obs (nd :: ns) liftNd = do
-  (obs1, Element () p) <- checkBeforeNode wm fg ownerIn obs nd (liftNd Here)
-  (obs2, Element () ps) <- checkBeforeFnNodes wm fg ownerIn obs1 ns (\el => liftNd (There el))
-  Right (obs2, Element () (p :: ps))
-
-scanBeforePass : {0 allFns : List FnGraph} ->
-                 (wm : SM.SortedMap FnId WorkerExpect) ->
-                 (bFns : SM.SortedMap FnId (LocatedFn allFns)) ->
-                 (obs : SM.SortedMap FnId (LocatedSite allFns DirectCall)) ->
-                 (fns : List FnGraph) ->
-                 (0 liftFn : {0 x : FnGraph} -> Elem x fns -> Elem x allFns) ->
-                 Either DirectError (SM.SortedMap FnId (LocatedFn allFns),
-                   SM.SortedMap FnId (LocatedSite allFns DirectCall),
-                   Subset () (\_ => All (\fg => All (BatchBeforeNodeOk wm fg) fg.nodes) fns))
-scanBeforePass _ bFns obs [] _ = Right (bFns, obs, Element () [])
-scanBeforePass wm bFns obs (fg :: fns) liftFn = do
-  let 0 fgIn = liftFn Here
-      bFns1 = if isJust (SM.lookup fg.fnId wm) then insertFirst fg.fnId (MkLocatedFn fg fgIn) bFns else bFns
-  (obs1, Element () p) <- checkBeforeFnNodes wm fg fgIn obs fg.nodes id
-  (bFns2, obs2, Element () ps) <- scanBeforePass wm bFns1 obs1 fns (\el => liftFn (There el))
-  Right (bFns2, obs2, Element () (p :: ps))
 
 checkNotAllocNode : (sid : Nat) -> (fnName : String) -> (nd : UOpNode) ->
                     Either DirectError (Subset () (\_ => NotAllocatesSum sid nd))
@@ -1035,44 +984,43 @@ checkAfterNode wm fg ownerIn mExp tails nd ndIn = do
                         else ts
             in Right (ts1, Element () (eqK, aOk))
 
-checkAfterFnNodes : {0 allFns : List FnGraph} ->
-                    (wm : SM.SortedMap FnId WorkerExpect) -> (fg : FnGraph) ->
-                    (0 ownerIn : Elem fg allFns) ->
-                    (mExp : Maybe WorkerExpect) ->
-                    (tails : SM.SortedMap FnId (LocatedSite allFns TailCall)) ->
-                    (ns : List UOpNode) ->
-                    (0 liftNd : {0 x : UOpNode} -> Elem x ns -> Elem x fg.nodes) ->
-                    Either DirectError (SM.SortedMap FnId (LocatedSite allFns TailCall),
-                      Subset () (\_ => (All (BatchAfterNodeOk wm fg) ns, AllocOkNodes mExp ns)))
-checkAfterFnNodes _  _  _       Nothing    tails [] _ = Right (tails, Element () ([], ()))
-checkAfterFnNodes _  _  _       (Just _)   tails [] _ = Right (tails, Element () ([], []))
-checkAfterFnNodes wm fg ownerIn Nothing    tails (nd :: ns) liftNd = do
-  (tails1, Element () single) <- checkAfterNode wm fg ownerIn Nothing tails nd (liftNd Here)
-  (tails2, Element () rest) <- checkAfterFnNodes wm fg ownerIn Nothing tails1 ns (\el => liftNd (There el))
-  Right (tails2, Element () (fst single :: fst rest, ()))
-checkAfterFnNodes wm fg ownerIn (Just exp) tails (nd :: ns) liftNd = do
-  (tails1, Element () single) <- checkAfterNode wm fg ownerIn (Just exp) tails nd (liftNd Here)
-  (tails2, Element () rest) <- checkAfterFnNodes wm fg ownerIn (Just exp) tails1 ns (\el => liftNd (There el))
-  Right (tails2, Element () (fst single :: fst rest, snd single :: snd rest))
+-- Visit a function and its nodes with membership in the original spine.
+-- The two sides use the same scan but admit different call edges.
+Sites : (0 fs : List FnGraph) -> (0 k : CallKind) -> Type
+Sites fs k = SM.SortedMap FnId (LocatedSite fs k)
 
-scanAfterPass : {0 allFns : List FnGraph} ->
-                (wm : SM.SortedMap FnId WorkerExpect) ->
-                (aFns : SM.SortedMap FnId (LocatedFn allFns)) ->
-                (tails : SM.SortedMap FnId (LocatedSite allFns TailCall)) ->
-                (fns : List FnGraph) ->
-                (0 liftFn : {0 x : FnGraph} -> Elem x fns -> Elem x allFns) ->
-                Either DirectError (SM.SortedMap FnId (LocatedFn allFns),
-                  SM.SortedMap FnId (LocatedSite allFns TailCall),
-                  Subset () (\_ => (All (\fg => All (BatchAfterNodeOk wm fg) fg.nodes) fns,
-                                    All (\fg => BatchNoAllocOk wm fg) fns)))
-scanAfterPass _ aFns tails [] _ = Right (aFns, tails, Element () ([], []))
-scanAfterPass wm aFns tails (fg :: fns) liftFn = do
-  let 0 fgIn = liftFn Here
-      mExp = SM.lookup fg.fnId wm
-      aFns1 = if isJust mExp then insertFirst fg.fnId (MkLocatedFn fg fgIn) aFns else aFns
-  (tails1, Element () single) <- checkAfterFnNodes wm fg fgIn (SM.lookup fg.fnId wm) tails fg.nodes id
-  (aFns2, tails2, Element () rest) <- scanAfterPass wm aFns1 tails1 fns (\el => liftFn (There el))
-  Right (aFns2, tails2, Element () (fst single :: fst rest, snd single :: snd rest))
+scanTransfers : {0 k : CallKind} ->
+                (wm : SM.SortedMap FnId WorkerExpect) -> (fs : List FnGraph) ->
+                (0 valid : FnGraph -> Maybe WorkerExpect -> UOpNode -> Type) ->
+                ((fg : FnGraph) -> (0 ownerIn : Elem fg fs) -> (worker : Maybe WorkerExpect) ->
+                  Sites fs k -> (nd : UOpNode) -> (0 ndIn : Elem nd fg.nodes) ->
+                  Either DirectError (Sites fs k, Subset () (\_ => valid fg worker nd))) ->
+                Either DirectError (SM.SortedMap FnId (LocatedFn fs), Sites fs k,
+                  Subset () (\_ => All (\fg => All (valid fg (SM.lookup fg.fnId wm)) fg.nodes) fs))
+scanTransfers wm fs valid check = scanFns SM.empty SM.empty fs id
+  where
+    scanNodes : (fg : FnGraph) -> (0 ownerIn : Elem fg fs) -> (worker : Maybe WorkerExpect) ->
+                Sites fs k -> (ns : List UOpNode) ->
+                (0 liftNd : {0 x : UOpNode} -> Elem x ns -> Elem x fg.nodes) ->
+                Either DirectError (Sites fs k, Subset () (\_ => All (valid fg worker) ns))
+    scanNodes _ _ _ sites [] _ = Right (sites, Element () [])
+    scanNodes fg ownerIn worker sites (nd :: ns) liftNd = do
+      (sites1, Element () ok) <- check fg ownerIn worker sites nd (liftNd Here)
+      (sites2, Element () rest) <- scanNodes fg ownerIn worker sites1 ns (\el => liftNd (There el))
+      Right (sites2, Element () (ok :: rest))
+
+    scanFns : SM.SortedMap FnId (LocatedFn fs) -> Sites fs k -> (gs : List FnGraph) ->
+                (0 liftFn : {0 x : FnGraph} -> Elem x gs -> Elem x fs) ->
+                Either DirectError (SM.SortedMap FnId (LocatedFn fs), Sites fs k,
+                  Subset () (\_ => All (\fg => All (valid fg (SM.lookup fg.fnId wm)) fg.nodes) gs))
+    scanFns workers sites [] _ = Right (workers, sites, Element () [])
+    scanFns workers sites (fg :: gs) liftFn = do
+      let 0 fgIn = liftFn Here
+          worker = SM.lookup fg.fnId wm
+          next = if isJust worker then insertFirst fg.fnId (MkLocatedFn fg fgIn) workers else workers
+      (sites1, Element () ok) <- scanNodes fg fgIn worker sites fg.nodes id
+      (workers2, sites2, Element () rest) <- scanFns next sites1 gs (\el => liftFn (There el))
+      Right (workers2, sites2, Element () (ok :: rest))
 
 lookupMapChecked : (k : FnId) -> (m : SM.SortedMap FnId a) -> DirectError ->
                    Either DirectError (v : a ** SM.lookup k m = Just v)
@@ -1142,22 +1090,28 @@ certifyDirectTransfers before after steps = do
   wm <- buildWorkerMap steps
   Element () bRootsOk <- checkNotInWorkerMap wm (forget before.roots)
   Element () aRootsOk <- checkNotInWorkerMap wm (forget after.roots)
-  (bFns, obs, Element () bAll) <- scanBeforePass wm SM.empty SM.empty before.fns id
-  (aFns, tails, Element () scanned) <- scanAfterPass wm SM.empty SM.empty after.fns id
+  (bFns, obs, Element () bAll) <- scanTransfers {k=DirectCall} wm before.fns
+    (\fg, _ => BatchBeforeNodeOk wm fg) (checkBeforeNode wm)
+  (aFns, tails, Element () scanned) <- scanTransfers {k=TailCall} wm after.fns
+    (\fg, worker, nd => (BatchAfterNodeOk wm fg nd, AllocOkNode worker nd)) (checkAfterNode wm)
   Element () certs <- checkAllE (checkStepCert wm bFns aFns obs tails) steps
-  Right (Element () (MkDirectTransferBatch wm bRootsOk aRootsOk bAll (fst scanned) (snd scanned) certs))
+  Right (Element () (MkDirectTransferBatch wm bRootsOk aRootsOk bAll
+    (mapAllSteps (\ps => mapAllSteps fst ps) scanned)
+    (mapAllSteps (\ps => mapAllSteps snd ps) scanned) certs))
 
 routes calls = do
   Just fs <- pure (synthesizeFolds calls)
     | Nothing => map (map (\r => MkRoutePlan r.selected r.obligations Nothing r.steps r.sameRoots r.stepInOut)) (routeDirect (originalCalls calls))
-  routed <- routeDirect (observeCalls fs.afterMod)
+  let mid = observeCalls fs.afterMod
+      laws : Footprint -> Footprint
+      laws initial = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) initial fs.observed
+      0 same = trans (cong (.roots) (callsGraph fs.afterMod)) fs.sameRoots
+  routed <- routeDirect mid
   case routed of
-    Nothing =>
-      let laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) SM.empty fs.observed
-      in pure (Just (MkRoutePlan (observeCalls fs.afterMod) laws (Just fs) [] (trans (cong (.roots) (callsGraph fs.afterMod)) fs.sameRoots) []))
-    Just r =>
-      let laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) r.obligations fs.observed
-      in pure (Just (MkRoutePlan r.selected laws (Just fs) r.steps (trans r.sameRoots (trans (cong (.roots) (callsGraph fs.afterMod)) fs.sameRoots)) (replace {p = \m => All (StepInBounds m (demandProgram r.selected)) r.steps} (callsGraph fs.afterMod) r.stepInOut)))
+    Nothing => pure (Just (MkRoutePlan mid (laws SM.empty) (Just fs) [] same []))
+    Just r => pure (Just (MkRoutePlan r.selected (laws r.obligations) (Just fs) r.steps (trans r.sameRoots same)
+                         (replace {p = \m => All (StepInBounds m (demandProgram r.selected)) r.steps}
+                                  (callsGraph fs.afterMod) r.stepInOut)))
 
 export
 data DirectReturns : (0 src : Subject hw imports) -> (0 calls : PromotedCalls imports) -> (0 selected : Demands) -> Type where
