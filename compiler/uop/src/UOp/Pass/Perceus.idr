@@ -25,6 +25,7 @@ import UOp.Types
 import UOp.Typed
 import UOp.Pass.Carrier
 import UOp.Pass.ExpandReuse
+import UOp.Pass.Inline
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.STTables
@@ -1703,7 +1704,8 @@ export
 allocateRowsWithNotes : RustRegistry -> OptNotesConfig -> (FnId -> Bool) -> LayoutTable ->
                         Demands -> Either VerifyError (List FnGraph, MemoryStats, List OptNote)
 allocateRowsWithNotes imports cfg protect layouts d = do
-    (calls, count, borrowed) <- preparedCallsWithNotes imports cfg protect layouts d
+    exposed <- exposeOwnerCases protect d
+    (calls, count, borrowed) <- preparedCallsWithNotes imports cfg protect layouts exposed
     runST $ \s => do
       counters <- MkMemCounters <$> newSTRef {s} 0 <*> newSTRef 0 <*> newSTRef 0 <*> newSTRef 0
       log <- newOptNoteLog cfg

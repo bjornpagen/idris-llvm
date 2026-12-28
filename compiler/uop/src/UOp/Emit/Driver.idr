@@ -1303,9 +1303,10 @@ export
 runModuleTraced : TimeTracer -> (i : BuildInputs) -> (0 paths : Outputs i) -> Exists (Translation i) -> Build ()
 runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Element src agreement)) = do
   let 0 exact = Builtin.fst agreement
-  Just permission <- traceBuild tracer "driver.authorize_output" "driver" []
-                       (authorizeOutput env.profile.hw env.cli.outputPath src) | Nothing => pure ()
+  delivery <- traceBuild tracer "driver.authorize_output" "driver" []
+                (authorizeOutput env.profile.hw env.cli.outputPath src)
   when env.options.dumpUir $ putStr (printModuleAscii src.input.mod)
+  Just permission <- pure delivery | Nothing => pure ()
   let cli = env.cli
       opts = optNotesConfigOf cli.optNotes
   dest <- liftEither (destination (hwBackend env.profile.hw) src.product env.cli.emit env.budget)

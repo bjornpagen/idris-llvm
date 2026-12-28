@@ -89,9 +89,14 @@ stepScan (MkScan cur scope ex end) nd =
   in MkScan next (if op == OpJump then HasJoins else scope)
             (ex || op == OpReturn || op == OpTailCall) (widen end nd.nodeId)
 
-public export
-classifyFnST : FnGraph -> ST s FnInlineInfo
-classifyFnST fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean PlainScope False) fg.regions of
+data OwnershipSite = Detached | InOwner
+
+forwards : OwnershipSite -> UOpNode -> Bool
+forwards InOwner n = elem n.op [OpReturn, OpCall, OpTailCall, OpCon]
+forwards Detached n = elem n.op [OpReturn, OpCall, OpTailCall]
+
+classify : OwnershipSite -> FnGraph -> ST s FnInlineInfo
+classify site fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean PlainScope False) fg.regions of
   Scopes Nothing _ _ _ _ =>
     pure (MkFnInlineInfo HardBlocked HasScopedArgs ConsumesUnique False 0 OtherSwitch)
   Scopes (Just root) nRgns seed scope nested => do
@@ -115,7 +120,34 @@ classifyFnST fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean Pl
       Just readers => foldListST (\cur, a => case cur of
         ConsumesUnique => pure ConsumesUnique
         _ => do
-          ok <- allListST (\u => map (maybe False (\nd => elem nd.op [OpReturn, OpCall, OpTailCall])) (lookupST nm u))
+          ok <- allListST (\u => map (maybe False (forwards site)) (lookupST nm u))
                           !(lookupNatMapOr readers a.argId [])
           pure (combineUnique cur (if ok then Preserved else ConsumesUnique))) NoUnique rootUniques
     pure (MkFnInlineInfo opCls shape uUse hasExit nRgns !(classifySwitch nm root rt))
+
+public export
+classifyFnST : FnGraph -> ST s FnInlineInfo
+classifyFnST = classify Detached
+
+-- The continuation may repack a projected field only where its owner
+-- still exists. Every exclusive formal must have that provenance. An
+-- ordinary formal can carry the projected tail too.
+export
+classifyCaseST : (UOpId -> ST s (Maybe UOpNode)) -> List BlockArg ->
+                 UOpNode -> FnGraph -> RegionNode -> ST s (Maybe FnInlineInfo)
+classifyCaseST read owners call cal root = do
+  True <- pure (null root.stmts && null root.decls && length call.src == length root.args)
+    | False => pure Nothing
+  Just term <- pure (lookupNode root.term cal.nodes) | Nothing => pure Nothing
+  (InstSwitch _ _, [u]) <- pure (term.instr, term.src) | _ => pure Nothing
+  True <- pure (any (\a => a.argId == u) root.args) | False => pure Nothing
+  projected <- newSTRef False
+  True <- allListST (\(a,v) => do
+    let other = pure (a.argMode /= Unique)
+    True <- pure (a.argTy == cal.retTy) | False => other
+    Just n <- read v | Nothing => other
+    (InstField sid _ _, [base]) <- pure (n.instr, n.src) | _ => other
+    True <- pure (any (\p => p.argId == base && uniqueSumId p == Just sid) owners) | False => other
+    writeSTRef projected True
+    pure True) (zip root.args call.src) | False => pure Nothing
+  ifST !(readSTRef projected) (map Just (classify InOwner cal)) (pure Nothing)

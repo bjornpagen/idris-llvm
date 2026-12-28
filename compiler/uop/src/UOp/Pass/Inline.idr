@@ -734,6 +734,83 @@ peelAtDefinition env cal root cid = do
 
 data Expansion = Body Bool | Arm Nat RegionId (PeelPlan UOpId)
 
+keepsDrops : BodyIndex s -> List UOpNode -> RegionNode -> UOpNode -> ST s Bool
+keepsDrops scope usedNodes root n =
+  allListST (\(param, actual) =>
+    if param.argMode == Borrow || any (\nd => elem param.argId nd.src) usedNodes then pure True
+    else case !(indexedNode scope actual) of
+      Nothing => pure (independentValue param.argTy && param.argMode /= Unique)
+      Just nd => pure (independentValue nd.ty && param.argMode /= Unique && nodeDroppable nd)) (zip root.args n.src)
+
+-- Ownership is mandatory, even with optimization disabled. A private case
+-- continuation can split the last use of an exclusive cell from its rebuild.
+-- Move each such body once. It has one incoming edge and no self edge, so
+-- the move conserves every other call count, including mutual recursion.
+export
+exposeOwnerCases : (FnId -> Bool) -> Demands -> Either VerifyError Demands
+exposeOwnerCases protected d = runST (\s => do
+  let m = demandProgram d
+  bodies <- newSTTable {s} {a=FnGraph} m.nextFn
+  pending <- newSTTable {a=(FnGraph, List BlockArg, BodyIndex s, UOpNode)} m.nextFn
+  edits <- newSTTable {a=BodyIndex s} m.nextFn
+  changed <- newSTRef False
+  fault <- newSTRef (the (Maybe VerifyError) Nothing)
+  forEachST m.fns (\f => insertST bodies f.fnId f)
+  let queue : FnGraph -> List BlockArg -> BodyIndex s -> List FnId -> UOpNode -> ST s (List FnId)
+      queue f owners ix todo n = do
+        InstTailCall k <- pure n.instr | _ => pure todo
+        True <- pure (k /= f.fnId && externalCalls d k == 1 && privateBoundary d k && not (protected k))
+          | False => pure todo
+        insertST pending k (f, owners, ix, n)
+        pure (k :: todo)
+      seed : List FnId -> FnGraph -> ST s (List FnId)
+      seed todo f = do
+        TSum sid <- pure f.retTy | _ => pure todo
+        Just root <- pure (fastRootRegion f) | Nothing => pure todo
+        let owners = filter (\a => uniqueSumId a == Just sid) root.args
+        False <- pure (null owners || protected f.fnId) | True => pure todo
+        True <- pure (any (\n => n.op == OpField && any (\a => elem a.argId n.src) owners) f.nodes &&
+                      any (\n => n.op == OpTailCall) f.nodes) | False => pure todo
+        ix <- indexBody f
+        foldListST (queue f owners ix) todo f.nodes
+  seeds <- foldListST seed [] m.fns
+  Right _ <- visitOnceCheckedST m.nextFn seeds (\k => do
+    Just (f,owners,ix,site) <- lookupST pending k | Nothing => pure []
+    Just cal <- lookupST bodies k | Nothing => pure []
+    False <- pure (any (isSelfCall k) cal.nodes || cal.retTy /= f.retTy) | True => pure []
+    Just root <- pure (fastRootRegion cal) | Nothing => pure []
+    Just info <- classifyCaseST (indexedNode ix) owners site cal root | Nothing => pure []
+    Right (AdmitRetire _ _ _) <- pure (admitWholeBody info True (not (privateBoundary d k)) (externalCalls d k) True)
+      | _ => pure []
+    True <- keepsDrops ix cal.nodes root site | False => pure []
+    Just edit <- spliceAt ix cal site cal.root Nothing
+      | Nothing => writeSTRef fault (Just (ErrInFunction f.fnName (ErrBadRootRegion site.home))) >> pure []
+    publish ix edit
+    deleteST bodies k
+    insertST edits f.fnId ix
+    writeSTRef changed True
+    foldListST (queue f owners ix) [] (additions edit))
+      | Left k => pure (Left (ErrMissingFunction k))
+  Nothing <- readSTRef fault | Just err => pure (Left err)
+  True <- readSTRef changed | False => pure (Right d)
+  let rows = constructorRows m.sums
+  live <- filterListST (containsST bodies . (.fnId)) m.fns
+  Right fs <- mapCheckedST (\f => do
+    Just ix <- lookupST edits f.fnId | Nothing => pure (Right f)
+    after <- readBody ix f
+    Right folded <- foldLocalST (LocalFields rows) after
+      | Left err => pure (Left (ErrInFunction f.fnName (invalid err)))
+    pure (Right (compactInline folded.graph))) live | Left err => pure (Left err)
+  pure (Right (observeCalls ({fns := fs} m))))
+  where
+    invalid : RewriteError -> VerifyError
+    invalid (ErrPureDepCycle v) = ErrCyclicPureDag v
+    invalid (ErrRegionCycle r) = ErrCyclicRegionTree r
+    invalid (ErrMalformedSpine r) = ErrBadRootRegion r
+    invalid (ErrInvalidSplitPlan fn) = ErrMissingFunction fn
+    invalid (ErrMissingRef v) = ErrMissingNode v
+    invalid (UOp.Pass.Rewrite.ErrMissingRegion r) = UOp.Arena.ErrMissingRegion r
+
 sweepCaller : STInlineEnv s -> FnId -> ST s (Either RewriteError Bool)
 sweepCaller env i = do
   Just f <- graphAt env i | Nothing => pure (Right False)
@@ -791,11 +868,7 @@ sweepCaller env i = do
         -- The drop check scans the selected body. A spent edge cannot
         -- introduce new drops because it cannot splice again.
         Nothing <- pure (SM.lookup label prior) | Just _ => note (OptDeclined DeclInlineHistorySeen)
-        safeDrops <- allListST (\(param, actual) =>
-          if param.argMode == Borrow || any (\nd => elem param.argId nd.src) usedNodes then pure True
-          else case !(indexedNode scope actual) of
-            Nothing => pure (independentValue param.argTy && param.argMode /= Unique)
-            Just nd => pure (independentValue nd.ty && param.argMode /= Unique && nodeDroppable nd)) (zip root.args n.src)
+        safeDrops <- keepsDrops scope usedNodes root n
         ifST safeDrops (do
           mEdit <- case choice of
             Body _ => spliceAt scope cal n cal.root Nothing
