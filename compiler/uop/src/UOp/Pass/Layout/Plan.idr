@@ -68,31 +68,19 @@ Eq LayoutPlanError where
   _ == _ = False
 
 public export
-data SumEdgeKind = ByValueInline | HeapBoxed | HeapNullable
-
-public export
-Eq SumEdgeKind where
-  ByValueInline == ByValueInline = True
-  HeapBoxed     == HeapBoxed     = True
-  HeapNullable  == HeapNullable  = True
-  _ == _ = False
-
-public export
 record SumGraphEntry (0 tbl : LayoutTable) where
   constructor MkSumGraphEntry
   sumId            : Nat
   slot             : Fin tbl.sumCount
-  edgeKind         : SumEdgeKind
   inlineRank       : Nat                           -- strict: child.inlineRank < parent.inlineRank on every byValueFields edge
   byValueFields    : List (Fin tbl.sumCount)       -- sums reached by inline code, including container elements
   helperReach      : List (Fin tbl.sumCount)       -- deduplicated heap-cell sum helpers reached when releasing a value of this sum
   mutReach         : List (Fin tbl.sumCount)       -- subset of helperReach reached through TIORef/TIOArray
   helperEdges      : List (Fin tbl.sumCount)       -- deduplicated managed-slot direct helper call edges (heap-cell sums only)
-  mutHelperTargets : List (Fin tbl.sumCount)       -- subset of helperEdges reached through TIORef/TIOArray (zero silent False)
 
 export
 data LayoutPlan : (0 tbl : LayoutTable) -> Type where
-  EmptyPlan : {0 tbl : LayoutTable} -> (0 zero : tbl.sumCount = 0) -> LayoutPlan tbl
+  EmptyPlan : {0 tbl : LayoutTable} -> (0 empty : Fin tbl.sumCount -> Void) -> LayoutPlan tbl
   MkLayoutPlan : {0 tbl : LayoutTable} ->
                  (entries : Vector tbl.sumCount (SumGraphEntry tbl)) ->
                  (leafFirst : List (Fin tbl.sumCount)) ->
@@ -113,9 +101,13 @@ inlineFieldTys (SLInlineOption _ _ ps _) = map snd ps
 inlineFieldTys (SLInlineEither t0 _ t1 _ _) = [t0, t1]
 inlineFieldTys _                         = []
 
-classifyEdgeKind : SumRepr -> SumEdgeKind
-classifyEdgeKind (SLNullPtrOption _ _ _ _) = HeapNullable
-classifyEdgeKind sr = if sumReprIsUnboxed sr then ByValueInline else HeapBoxed
+-- Only inline payloads propagate mutable reach. Helper adjacency needs
+-- every target once, regardless of whether an intervening cell is mutable.
+data Reach = InlineReach | MutableReach | DirectEdges
+
+underMutable : Reach -> Reach
+underMutable DirectEdges = DirectEdges
+underMutable _ = MutableReach
 
 dedupNats : List Nat -> List Nat
 dedupNats = go SS.empty
@@ -207,11 +199,9 @@ drainTouchedST bs touch = do
 
 export
 buildLayoutPlan : (tbl : LayoutTable) -> Either LayoutPlanError (LayoutPlan tbl)
-buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
-  _ | Z = Right (EmptyPlan eqCount)
-  _ | S k = do
-      let s0 : Fin tbl.sumCount = replace {p = Fin} (sym eqCount) FZ
-      let Element slots coversSlot = slotEnumeration tbl.sumCount
+buildLayoutPlan tbl with (slotEnumeration tbl.sumCount)
+  _ | Element [] covers = Right (EmptyPlan (\i => absurd (covers i)))
+  _ | Element (s0 :: rest) coversSlot = do
       -- Validate the children of boxed cells too, without turning recursive
       -- helper calls into inline edges.
       raw <- traverse (\fi => do
@@ -223,7 +213,7 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
             Right []
           ts => traverse resolve (dedupNats (reverse (collectSumIdsList ts [])))
         if elem fi bv then Left (CyclicByValueSum (si.sumId ::: []))
-          else Right (fi, bv)) slots
+          else Right (fi, bv)) (s0 :: rest)
       let inlineSccs = runST (\s => do
             bvAdj <- newSTIdTable {s} tbl.sumCount (the (List Nat) [])
             forEachST raw (\(fi, bv) => writeIdTable bvAdj (finToNat fi) (map finToNat bv))
@@ -248,7 +238,7 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
                   indexLeaf rest (\p => lift (There p)) (S r)
             indexLeaf leafFirst id 0
             pure (!(readSTRef dupRef), !(freezeSTArray a), !(freezeSTArray inv)))
-          (coverComps, covRes) = verifyInv invVec slots 0
+          (coverComps, covRes) = verifyInv invVec (s0 :: rest) 0
       case (dupFound, covRes) of
         (True, _) => Left (IncompletePlan tbl.sumCount coverComps)
         (False, Left missing) => Left (IncompletePlan tbl.sumCount (finToNat missing))
@@ -256,37 +246,39 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
           let (entries, relSccsRaw) : (Vector tbl.sumCount (SumGraphEntry tbl), List (List Nat)) = runST (\s => do
                 hrArr <- newSTArray {s} tbl.sumCount (the (List (Fin tbl.sumCount)) [])
                 mrArr <- newSTArray {s} tbl.sumCount (the (List (Fin tbl.sumCount)) [])
-                rows <- newSTArray {s} tbl.sumCount (MkSumGraphEntry 0 s0 HeapBoxed 0 [] [] [] [] [])
+                rows <- newSTArray {s} tbl.sumCount (MkSumGraphEntry 0 s0 0 [] [] [] [])
                 rlAdj <- newSTIdTable {s} tbl.sumCount (the (List Nat) [])
                 rBS <- newSTBitSet {s} tbl.sumCount
                 mBS <- newSTBitSet {s} tbl.sumCount
                 rTouch <- newSTVec {s} (min tbl.sumCount 32)
                 mTouch <- newSTVec {s} (min tbl.sumCount 32)
                 let rcOf = \sid => map (.needsRC) (findSum sid tbl)
-                    collectTy : Bool -> Ty -> ST s ()
-                    collectTyList : Bool -> List Ty -> ST s ()
-                    collectTy inMut (TSum sid) = whenJustST (sumPosition sid tbl) (\(Element sl ok) => do
+                    collectTy : Reach -> Ty -> ST s ()
+                    collectTyList : Reach -> List Ty -> ST s ()
+                    collectTy reach (TSum sid) = whenJustST (sumPosition sid tbl) (\(Element sl ok) => do
                       hrs <- readSTArray hrArr sl {ok}
-                      mrs <- readSTArray mrArr sl {ok}
-                      forEachST hrs (\t => do
-                        markSlotST rBS rTouch t
-                        whenST inMut (markSlotST mBS mTouch t))
-                      forEachST mrs (markSlotST mBS mTouch))
-                    collectTy inMut (TProd es)     = collectTyList inMut es
-                    collectTy inMut (TVec _ el)    = collectTy inMut el
-                    collectTy inMut (TArray _ el)  = collectTy inMut el
-                    collectTy inMut (TLArray _ el) = collectTy inMut el
-                    collectTy _     (TIORef el)    = collectTy True el
-                    collectTy _     (TIOArray el)  = collectTy True el
+                      case reach of
+                        DirectEdges => forEachST hrs (markSlotST rBS rTouch)
+                        MutableReach => forEachST hrs (\t => markSlotST rBS rTouch t >> markSlotST mBS mTouch t)
+                        InlineReach => do
+                          forEachST hrs (markSlotST rBS rTouch)
+                          mrs <- readSTArray mrArr sl {ok}
+                          forEachST mrs (markSlotST mBS mTouch))
+                    collectTy reach (TProd es)     = collectTyList reach es
+                    collectTy reach (TVec _ el)    = collectTy reach el
+                    collectTy reach (TArray _ el)  = collectTy reach el
+                    collectTy reach (TLArray _ el) = collectTy reach el
+                    collectTy reach (TIORef el)    = collectTy (underMutable reach) el
+                    collectTy reach (TIOArray el)  = collectTy (underMutable reach) el
                     collectTy _     _              = pure ()
                     collectTyList _ [] = pure ()
-                    collectTyList inMut (t :: ts) = collectTy inMut t >> collectTyList inMut ts
+                    collectTyList reach (t :: ts) = collectTy reach t >> collectTyList reach ts
                 -- Resolve each payload before its parent, even across a container.
                 forEachST leafFirst (\fi => do
                   let si = index1 tbl.bySlot fi
                   ifST (not si.needsRC) (pure ()) $
                     ifST (sumHasHeapCell si.repr) (markSlotST rBS rTouch fi) $
-                      collectTyList False (inlineFieldTys si.repr)
+                      collectTyList InlineReach (inlineFieldTys si.repr)
                   hrs <- drainTouchedST rBS rTouch
                   mrs <- drainTouchedST mBS mTouch
                   writeSTArray hrArr (finToNat fi) {ok = finLT fi} hrs
@@ -297,17 +289,16 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
                   whenST (sumHasHeapCell si.repr) $
                     forEachST si.ctors (\cl =>
                       forEachST (ctorFields cl) (\sl =>
-                        whenST (managedSlotWith rcOf sl) (collectTy False sl.ty)))
+                        whenST (managedSlotWith rcOf sl) (collectTy DirectEdges sl.ty)))
                   hes <- drainTouchedST rBS rTouch
-                  mes <- drainTouchedST mBS mTouch
                   hrs <- readSTArray hrArr (finToNat fi) {ok = finLT fi}
                   mrs <- readSTArray mrArr (finToNat fi) {ok = finLT fi}
                   writeSTArray rows (finToNat fi) {ok = finLT fi}
-                    (MkSumGraphEntry si.sumId fi (classifyEdgeKind si.repr) (index1 rankArr fi) bv hrs mrs hes mes)
+                    (MkSumGraphEntry si.sumId fi (index1 rankArr fi) bv hrs mrs hes)
                   writeIdTable rlAdj (finToNat fi) (map finToNat hes))
                 pure (!(freezeSTArray rows), !(strongComponentsST rlAdj)))
           releaseSccs <- traverse (traverse (resolveSlot tbl)) relSccsRaw
-          Element () strictOk <- checkStrict entries slots
+          Element () strictOk <- checkStrict entries (s0 :: rest)
           Right (MkLayoutPlan entries leafFirst releaseSccs
                    (\i => indexAll (coversSlot i) covOk)
                    (\i => indexAll (coversSlot i) strictOk))
@@ -324,7 +315,7 @@ buildLayoutPlan tbl with (tbl.sumCount) proof eqCount
 
 export
 layoutPlanEntry : LayoutPlan tbl -> Fin tbl.sumCount -> SumGraphEntry tbl
-layoutPlanEntry (EmptyPlan zero) i = absurd (replace {p = Fin} zero i)
+layoutPlanEntry (EmptyPlan empty) i = void (empty i)
 layoutPlanEntry (MkLayoutPlan entries _ _ _ _) i = index1 entries i
 
 export

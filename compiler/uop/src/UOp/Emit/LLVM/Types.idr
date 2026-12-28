@@ -121,7 +121,7 @@ PtrFacts : Type
 PtrFacts = PtrPhysicalFacts
 
 emptyPtrFacts : PtrFacts
-emptyPtrFacts = MkPtrPhysicalFacts False 0 0 0 0 False
+emptyPtrFacts = MkPtrPhysicalFacts False 0 0
 
 scalarLlvmTy : Ty -> LlvmTy
 scalarLlvmTy TUnit = lI8; scalarLlvmTy TBool = lI1; scalarLlvmTy (TInt w _) = LInt (widthBits w)
@@ -230,7 +230,7 @@ buildPhysSumTable tbl order = runST (\s => do
         SLNullPtrOption _ _ _ (TSum inner) => case slotOfSum tbl inner of
           Just sl => do
             (_, innerPf) <- readSlot sl
-            pure (Right (lt, MkPtrPhysicalFacts False innerPf.align 0 0 0 False))
+            pure (Right (lt, MkPtrPhysicalFacts False innerPf.align 0))
           Nothing => pure (Left (ErrOpenType (TSum inner)))
         _ => pure (Right (lt, fromMaybe emptyPtrFacts (ptrFactsForTy tbl (TSum si.sumId)))))
   pure (map (MkPhysSumTable . sealSumVec tbl) res))

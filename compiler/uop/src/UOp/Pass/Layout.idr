@@ -145,12 +145,9 @@ isNonNullPtrRepr _                    = False
 public export
 record PtrPhysicalFacts where
   constructor MkPtrPhysicalFacts
-  nonNull          : Bool
-  align            : Nat
-  elemAlign        : Nat
-  derefBytes       : Nat
-  ownedHeaderBytes : Nat
-  hasView          : Bool
+  nonNull    : Bool
+  align      : Nat
+  derefBytes : Nat
 
 -- Non-recursive conservative alignment for `SLSingle`.
 singleMinAlign : List CtorLayout -> Maybe (Nat, Nat)
@@ -160,11 +157,14 @@ singleMinAlign (c :: cs) =
       minA = foldl (\a, x => min a (alignBytes (ctorAlign x))) (max wordBytes (alignBytes (ctorAlign c))) cs
   in Just (minA, minB)
 
+arrayPointerAlign : LayoutTable -> Ty -> Nat
+arrayPointerAlign tbl el = min wordBytes (slotAlign (slotLayout tbl el))
+
 -- Non-recursive conservative pointer alignment for `SLNullPtrOption`'s payload.
 nullOptInnerAlign : LayoutTable -> Ty -> Maybe Nat
 nullOptInnerAlign _ TBig = Nothing
-nullOptInnerAlign tbl (TArray _ el) = Just (min wordBytes (slotAlign (slotLayout tbl el)))
-nullOptInnerAlign tbl (TLArray _ el) = Just (min wordBytes (slotAlign (slotLayout tbl el)))
+nullOptInnerAlign tbl (TArray _ el) = Just (arrayPointerAlign tbl el)
+nullOptInnerAlign tbl (TLArray _ el) = Just (arrayPointerAlign tbl el)
 nullOptInnerAlign tbl (TSum inner) = do
   si <- findSum inner tbl
   case si.repr of
@@ -182,34 +182,27 @@ nullOptInnerAlign _ _            = Nothing
 public export
 ptrFactsForTy : LayoutTable -> Ty -> Maybe PtrPhysicalFacts
 ptrFactsForTy tbl t = case t of
-  TStr         => Just (MkPtrPhysicalFacts True wordBytes 1 strHeaderBytes strHeaderBytes False)
-  TBuffer      => let hdr = arrayHeaderBytes TBuffer
-                  in Just (MkPtrPhysicalFacts True wordBytes 1 hdr hdr False)
-  TIOArray el  => let sa = slotAlign (slotLayout tbl el)
-                      hdr = arrayHeaderBytes (TIOArray el)
-                  in Just (MkPtrPhysicalFacts True wordBytes sa hdr hdr False)
-  TArray r el  => let sa = slotAlign (slotLayout tbl el)
-                  in Just (MkPtrPhysicalFacts True (min wordBytes sa) sa 0 (denseArrayHeader r) True)
-  TLArray r el => let sa = slotAlign (slotLayout tbl el)
-                  in Just (MkPtrPhysicalFacts True (min wordBytes sa) sa 0 (arrayHeaderBytes (TLArray r el)) True)
-  TIORef el    => let sa = slotAlign (slotLayout tbl el)
-                      rb = refBytes (slotLayout tbl el)
-                  in Just (MkPtrPhysicalFacts True wordBytes sa rb rb False)
-  TReuseTok    => Just (MkPtrPhysicalFacts False wordBytes 0 0 0 False)
+  TStr         => Just (MkPtrPhysicalFacts True wordBytes strHeaderBytes)
+  TBuffer      => Just (MkPtrPhysicalFacts True wordBytes (arrayHeaderBytes t))
+  TIOArray _   => Just (MkPtrPhysicalFacts True wordBytes (arrayHeaderBytes t))
+  TArray _ el  => Just (MkPtrPhysicalFacts True (arrayPointerAlign tbl el) 0)
+  TLArray _ el => Just (MkPtrPhysicalFacts True (arrayPointerAlign tbl el) 0)
+  TIORef el    => Just (MkPtrPhysicalFacts True wordBytes (refBytes (slotLayout tbl el)))
+  TReuseTok    => Just (MkPtrPhysicalFacts False wordBytes 0)
   TSum sid     => do
     si <- findSum sid tbl
     case si.repr of
-      SLSingle => map (\(minA, minB) => MkPtrPhysicalFacts True minA 0 minB minB False) (singleMinAlign si.ctors)
+      SLSingle => map (\(minA, minB) => MkPtrPhysicalFacts True minA minB) (singleMinAlign si.ctors)
       SLTagged =>
         -- Static atom globals in SLTagged are 8-byte `staticHeaderConst` cells; include ALL ctors.
         let minB = case map ctorTotalBytes si.ctors of
                      []        => cellHeaderBytes
                      (b :: bs) => max cellHeaderBytes (foldl min b bs)
-        in Just (MkPtrPhysicalFacts True wordBytes 0 minB minB False)
+        in Just (MkPtrPhysicalFacts True wordBytes minB)
       sr@(SLPtrNiche _ _) =>
-        Just (MkPtrPhysicalFacts (isNonNullPtrRepr sr) 0 0 0 0 False)
+        Just (MkPtrPhysicalFacts (isNonNullPtrRepr sr) 0 0)
       SLNullPtrOption _ _ _ pty =>
-        map (\a => MkPtrPhysicalFacts False a 0 0 0 False) (nullOptInnerAlign tbl pty)
+        map (\a => MkPtrPhysicalFacts False a 0) (nullOptInnerAlign tbl pty)
       _ => Nothing
   _ => Nothing
 
