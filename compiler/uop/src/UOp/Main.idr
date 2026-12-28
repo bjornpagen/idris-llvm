@@ -657,8 +657,8 @@ main = do
     passSuites ++
     [Delay promotionChecks,
      Delay runDivConstSuite,
-     Delay runTailTrmcSuite,
-     Delay runScheduleTestSuite] ++
+     Delay runTailTrmcSuite] ++
+    scheduleSuites ++
     map (\check => Delay (map (\s => [s]) check)) runContractSuite ++
     [Delay runDequantSimSuite,
      Delay runRouterSimSuite,

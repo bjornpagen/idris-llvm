@@ -55,15 +55,6 @@ wordView sign _ (TInt w stored) x =
   Right (if sign == stored then x else reinterpret (TInt w stored) (TInt w sign) BitcastIntSign x)
 wordView _ u t _ = Left (MetalIntegerOperand u t)
 
-binMslCmp : AluOp -> Maybe (String, Bool)
-binMslCmp op = lookup op
-  [(AluEq, ("==", False)), (AluFEq, ("==", True)), (AluNe, ("!=", False)), (AluFNe, ("!=", True)),
-   (AluSLt, ("<", False)), (AluULt, ("<", False)), (AluFLt, ("<", True)),
-   (AluSLe, ("<=", False)), (AluULe, ("<=", False)), (AluFLe, ("<=", True))]
-
-binMslCall : AluOp -> Maybe String
-binMslCall op = lookup op [(AluFPow, "pow"), (AluRotl, "rotate"), (AluMulHi, "mulhi")]
-
 emitAluExpr : MetalState -> UOpNode -> AluOp -> Either MetalFault String
 emitAluExpr st nd op =
   let ty = nd.ty
@@ -103,14 +94,23 @@ emitAluExpr st nd op =
     (AluFDiv, [a,b]) => divide a b
     (AluURem, [a,b]) => two "%" a b
     (AluExtract, [a,b]) => Right ("(" ++ a ++ "[" ++ b ++ "])")
-    (_, [a,b]) => case binMslCmp op of
-      Just (s, isF) => if isF then cmp s a b else two s a b
-      Nothing => case binMslCall op of
-        Just fn => call fn a b
-        Nothing => case binaryArithmetic op ty of
-          Just (Combine step) => Right (mslCombine step a b)
-          Just (ShiftBits w sign left) => Right (shiftExpr w sign left a b)
-          Nothing => Left (MetalDevice (UnsupportedAlu nd.nodeId op ty 2))
+    (AluFPow, [a,b]) => call "pow" a b
+    (AluRotl, [a,b]) => call "rotate" a b
+    (AluMulHi, [a,b]) => call "mulhi" a b
+    (AluFEq, [a,b]) => cmp "==" a b
+    (AluFNe, [a,b]) => cmp "!=" a b
+    (AluFLt, [a,b]) => cmp "<" a b
+    (AluFLe, [a,b]) => cmp "<=" a b
+    (AluEq, [a,b]) => two "==" a b
+    (AluNe, [a,b]) => two "!=" a b
+    (AluSLt, [a,b]) => two "<" a b
+    (AluULt, [a,b]) => two "<" a b
+    (AluSLe, [a,b]) => two "<=" a b
+    (AluULe, [a,b]) => two "<=" a b
+    (_, [a,b]) => case binaryArithmetic op ty of
+      Just (Combine step) => Right (mslCombine step a b)
+      Just (ShiftBits w sign left) => Right (shiftExpr w sign left a b)
+      Nothing => Left (MetalDevice (UnsupportedAlu nd.nodeId op ty 2))
     (AluFma, [a,b,c]) => if ty == TBF16
       then Left (MetalBf16Fma nd.nodeId)
       else one "fma" (a ++ ", " ++ b ++ ", " ++ c)

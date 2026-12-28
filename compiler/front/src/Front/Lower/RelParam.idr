@@ -368,7 +368,6 @@ collectTyFnLeaves fc leaf env extra (Case _ _ _ alts) acc =
     DefaultCase sc    => collectTyFnLeaves fc leaf env extra sc out) acc alts
 collectTyFnLeaves _ _ _ _ _ acc = pure acc
 
-export
 evalTyFnLeaves : {auto c : Ref Ctxt Defs} -> FC -> (ps : Scope) -> Body ps -> List ClosedTerm -> Core (Maybe (List ClosedTerm))
 evalTyFnLeaves fc ps body args = do
   let (pArgs, extra) = splitAt (length ps) args
@@ -376,6 +375,13 @@ evalTyFnLeaves fc ps body args = do
   Just env <- pure (prependLocalsExact ps (map toVal pArgs) LNil) | Nothing => pure Nothing
   let initEnv : LocalEnv ps = replace {p = LocalEnv} (appendNilRightNeutral ps) env
   Just . reverse <$> walkTree body (\leaf, tree => collectTyFnLeaves fc leaf initEnv extra tree [])
+
+export
+layoutLeaves : {auto c : Ref Ctxt Defs} -> CheckedWorld -> FC -> Name -> List ClosedTerm -> Core (Maybe (List ClosedTerm))
+layoutLeaves w fc fullN args = do
+  Just (_ ** decl) <- resolveDeclaration w fullN | Nothing => pure Nothing
+  Just (ps ** body) <- layoutEquation w decl | Nothing => pure Nothing
+  evalTyFnLeaves fc ps body args
 
 public export
 data IndexDemand = WrittenIndex | ScrutineeIndex | LayoutIndex FC NatSet
@@ -716,18 +722,20 @@ mutual
   scanCtorsRel query@(tyName, policy) instArgs (cn :: cns) acc = do
     Just cTy <- constructorType cn | Nothing => scanCtorsRel query instArgs cns acc
     let (declared, exact) = case policy of Right p => p; Left _ => (True, False)
-    let (retArgs, recursive) = peelCtorRet 0 cTy
+    let (retArgs, recursive, fields) = peelCtorRet 0 cTy
     let barePairs = mapMaybe (\(i, b, _, _) => map (i,) b) retArgs
     let bound = map snd barePairs
     let allPairs = barePairs ++ concatMap (\(i, _, bs, _) => map (i,) (filter (not . flip elem bound) bs)) retArgs
     let fieldMode = \p => if exact && (elem p barePairs || not (elem p recursive)) then FinField else FinNever
     acc' <- walkCtorBinders barePairs (map (\p => (p, fieldMode p)) allPairs) 0 cTy acc
-    -- An index computed from the same slot of recursive children only
-    -- forwards their obligations. Seeding that cycle makes it its own
-    -- observer. Independent uses still propagate through allPairs.
-    let forwarded = \i, bs => case filter (not . flip elem bound) bs of
-          [] => False
-          ps => all (\p => elem (i, p) recursive) ps
+    -- In a return index like xs ++ [x], the child forwards xs and x : a
+    -- is already checked at the bare parameter a. Neither use observes
+    -- that index. Its uses in field types still flow through allPairs.
+    let forwarded = \i, bs =>
+          let child = \p => elem (i, p) recursive
+              payload = \p => maybe False (flip elem bound) (lookup p fields)
+              ps = filter (not . flip elem bound) bs
+           in any child ps && all (\p => child p || payload p) ps
     let written = mapMaybe (\(i, b, bs, dc) => toMaybe (case policy of
           Left _ => isNothing b && not dc && not (forwarded i bs)
           Right _ => dc || declared && isNothing b) i) retArgs
@@ -743,20 +751,25 @@ mutual
       isDataConArg : Term vs -> Bool
       isDataConArg tm = case getFn (stripWrap tm) of Ref _ (DataCon _ _) _ => True; _ => False
 
-      peelCtorRet : {0 vs : Scope} -> Nat -> Term vs -> (List (Nat, Maybe Nat, List Nat, Bool), List (Nat, Nat))
+      peelCtorRet : {0 vs : Scope} -> Nat -> Term vs -> (List (Nat, Maybe Nat, List Nat, Bool), List (Nat, Nat), List (Nat, Nat))
       peelCtorRet d (Bind _ _ (Pi _ rig _ dom) sc) =
-        let (args, rec) = peelCtorRet (S d) sc in
+        let rest = peelCtorRet (S d) sc
+            (args, rec, fields) = rest in
+        if isErased rig then rest else
         case getFnArgs dom of
+          (Local _ _ k _, []) => case binderPos d k of
+            Just p => (args, rec, (d, p) :: fields)
+            Nothing => rest
           (Ref _ (TyCon _) n, xs) =>
-            if n == tyName && not (isErased rig)
+            if n == tyName
               then (args, mapMaybe (\(i, x) => case x of Local _ _ k _ => map (i,) (binderPos d k); _ => Nothing)
-                                   (zip [0 .. length xs] xs) ++ rec)
-              else (args, rec)
-          _ => (args, rec)
+                                   (zip [0 .. length xs] xs) ++ rec, fields)
+              else rest
+          _ => rest
       peelCtorRet d tm =
         let args = getArgs tm in
         (zipWith (\i, a => (i, case a of Local _ _ k _ => binderPos d k; _ => Nothing,
-                            mapMaybe (binderPos d) (freeIndicesTerm 0 a), isDataConArg a)) [0 .. length args] args, [])
+                            mapMaybe (binderPos d) (freeIndicesTerm 0 a), isDataConArg a)) [0 .. length args] args, [], [])
 
       checkPairsInDom : Nat -> Term vs -> List (Nat, Nat) -> List ((Nat, Nat), FinMode) -> NatSet -> Core NatSet
       checkPairsInDom pos dom bareP pairs acc = go pairs acc

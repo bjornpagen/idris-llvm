@@ -700,9 +700,7 @@ mutual
   lowerTypeFnUnion fc fn args origTy = do
     fullN <- toFullNames fn
     snapshot <- get LSt
-    Just (_ ** decl) <- resolveDeclaration snapshot.checkedWorld fullN | Nothing => failUnk
-    Just (ps ** body) <- layoutEquation snapshot.checkedWorld decl | Nothing => failUnk
-    Just leavesFull <- evalTyFnLeaves fc ps body args | Nothing => failUnk
+    Just leavesFull <- layoutLeaves snapshot.checkedWorld fc fullN args | Nothing => failUnk
     bindL (withinLayout OpenHead fc fullN (map termKey args) (lowerAll leavesFull)) $ \case
       [] => failUnk
       x :: xs => case agreement x xs of

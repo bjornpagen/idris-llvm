@@ -168,7 +168,8 @@ data StaticAdmitted : (0 p : GpuProfileId) -> StaticBill -> Type where
 export
 data LaunchCleared : (0 p : GpuProfileId) -> StaticBill -> PostCompileFacts -> Type where
   MkLaunchCleared : (0 p : GpuProfileId) -> (0 bill : StaticBill) ->
-                    (0 facts : PostCompileFacts) -> LaunchCleared p bill facts
+                    (0 facts : PostCompileFacts) -> (0 bound : isJust bill.grid = True) ->
+                    LaunchCleared p bill facts
 
 export
 admitStaticBill : (p : GpuProfileId) -> (bill : StaticBill) -> Either LegalErr (StaticAdmitted p bill)
@@ -214,6 +215,8 @@ export
 clearForLaunch : (p : GpuProfileId) -> {0 bill : StaticBill} -> StaticAdmitted p bill ->
                  (facts : PostCompileFacts) -> Either LegalErr (LaunchCleared p bill facts)
 clearForLaunch p (MkStaticAdmitted _ b) f = do
+  -- Static admission already checked every dimension if a grid was given.
+  let IsTrue bound = decideBool (isJust b.grid) | IsFalse _ => Left ErrUnboundGrid
   case f of
     NoCompilation => Left (ErrUnknownPostCompile CompiledProfile)
     MetalPipeline tier w fixed cap => common (ProfMetal tier) w fixed cap
@@ -226,7 +229,7 @@ clearForLaunch p (MkStaticAdmitted _ b) f = do
       when (fixed + b.dynamicSharedBytes > maxStaticSharedOf lim.shared) $ do
         Known allowed <- pure opt | UnknownPostCompile => Left (ErrUnknownPostCompile DynamicOptIn)
         when (b.dynamicSharedBytes > allowed) (Left (ErrDynamicSharedNotOptedIn b.dynamicSharedBytes allowed))
-  Right (MkLaunchCleared p b f)
+  Right (MkLaunchCleared p b f bound)
   where
     lim : GpuLimits
     lim = gpuLimits p
@@ -235,7 +238,6 @@ clearForLaunch p (MkStaticAdmitted _ b) f = do
     common : GpuProfileId -> Nat -> Nat -> Nat -> Either LegalErr ()
     common actual w fixed cap = do
       when (actual /= p) (Left (ErrCompiledProfileMismatch p actual))
-      Just (S _, S _, S _) <- pure b.grid | _ => Left ErrUnboundGrid
       when (w /= lim.group.subgroupWidth) (Left (ErrSubgroupMismatch w lim.group.subgroupWidth))
       when (threads > cap) (Left (ErrThreadsOverflow threads cap))
       -- The admitted bill already bounds both static and combined storage.
@@ -337,7 +339,9 @@ contractionGeometry p s =
        (_, TileScalarExact) => not staged && s.threadsX == s.tileN && s.threadsY == s.tileM
        (ProfMetal _, TileSimdgroupMma) => metal
        (ProfMetal (MetalFamily _), TileMetal4Coop) =>
-         metal && s.threadsX <= lim.group.maxThreadsPerGroup && divides 32 s.tileM && divides 32 s.tileN
+         -- Cooperative descriptors bind both tile extents to a group size.
+         metal && elem (s.tileM, s.tileN, s.threadsX)
+                       [(32,32,128), (64,64,128), (64,128,256), (128,128,256)]
        (ProfPtx PtxSm86, TileAmpereMma) => ampere
        (ProfPtx (PtxBlackwell _), TileBlackwellTcgen05) => case lim.mma of
          MmaTcgen05Dense instr denseK _ =>

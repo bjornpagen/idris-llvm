@@ -173,7 +173,12 @@ familyChecks d family =
   let p = ProfMetal (MetalFamily family)
       coop = coopTile p d
       check = \s => map (const ()) (checkContractionSchedule p d 0 s)
+      wide = { tileN := 128, sgN := 4, threadsX := 256 } coop
   in [ assertOk "Metal 4 supported" (check coop) *> assertEq (show p ++ " selects its coop tile") TileMetal4Coop coop.tileKind
+     , ("PASS: " ++ show p ++ " cooperative tile shapes") <$ traverse_ (assertOk "cooperative descriptor" . check)
+         [{ tileM := 32, tileN := 32 } coop, wide, { tileM := 128 } wide]
+     , assertErr (show p ++ " wrong cooperative group size") (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False)
+         (check ({ tileN := 128 } coop))
      , assertErr (show p ++ " untested coop geometry") (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False)
          (check ({ tileN := 96 } coop)) ]
 
@@ -196,7 +201,7 @@ compiledFactChecks staged = traverse id $
         (clear p bill unknownPostCompile) | p <- allGpuProfiles ]
     ++ [ assertErr (show p ++ " grid " ++ show g) (\case ErrUnboundGrid => True; _ => False)
            (clear p ({ grid := g } bill) unknownPostCompile)
-       | p <- [ProfMetal MetalM2], g <- [Nothing, Just (0,1,1), Just (1,0,1), Just (1,1,0)] ]
+       | p <- allGpuProfiles, g <- [Nothing, Just (0,1,1), Just (1,0,1), Just (1,1,0)] ]
     ++ [ ("PASS: " ++ show p ++ " spare threads") <$ assertOk "static bill admitted with threads to spare" (admitStaticBill p ({ blockX := 128, blockY := 1 } bill))
        | p <- allGpuProfiles ]
   where
@@ -208,8 +213,8 @@ compiledFactChecks staged = traverse id $
       admitted <- admitStaticBill p b
       () <$ clearForLaunch p admitted facts
 
--- Two padded half-input tiles occupy 128*(64+1) + 64*(128+1) elements.
--- Double buffering exceeds the static PTX limit. Halving K admits it.
+-- The Ampere emitter XOR-swizzles unpadded tiles. Cost padded layouts
+-- independently: a valid shared-memory bill alone cannot admit a layout.
 runLegalityTests : Tested (List String)
 runLegalityTests = do
   let g = widenedProduct 128 relaxed
@@ -218,19 +223,27 @@ runLegalityTests = do
   reassoc <- productDesc (widenedProduct 128 (MkFpContract False True False False False))
   let metal = ProfMetal MetalM2
       ptx = ProfPtx PtxSm86
-      ampere = withExactSharedBytes ptx d (MkContractionSchedule 128 128 32 2 2 128 1 True True 1 2 False False 0 1 1 TileAmpereMma 0)
+      ampere = ampereTile ptx d
+      padded = withExactSharedBytes ptx d ({ smemPadElems := 1 } ampere)
       coop = coopTile (ProfMetal (MetalFamily Apple10)) d
       sm100 = blackwellTile (ProfPtx (PtxBlackwell Sm100a)) d
       admit = checkContractionSchedule ptx d 0
-  staged <- assertOk "padded double buffering" (admit ampere)
+  staged <- assertOk "XOR double buffering" (admit ampere)
+  _ <- assertOk "padded double buffering fits" (admitStaticBill ptx (contractionStaticBill ptx d padded))
   compiled <- compiledFactChecks staged.bill
   results <- traverse id $ concatMap (familyChecks d) (the (List AppleFamily) [Apple10,Apple11]) ++ concatMap (blackwellChecks d ampere) (the (List BlackwellArch) [Sm100a,Sm103a]) ++
-    [ assertEq "both padded stages count" 33408 staged.sched.sharedBytes
+    [ assertEq "both stages count" 32768 staged.sched.sharedBytes
+    , assertEq "both padded stages count" 33408 padded.sharedBytes
+    , assertErr "XOR forbids padding" (\case ErrContractionGeometry TileAmpereMma x y => x == 128 && y == 1; _ => False) (admit padded)
+    , assertErr "Ampere requires XOR" (\case ErrContractionGeometry TileAmpereMma x y => x == 128 && y == 1; _ => False)
+        (admit ({ useXorSwizzle := False } ampere))
     , assertErr "tcgen05 unavailable on Ampere" (\case ErrContractionGeometry TileBlackwellTcgen05 x y => x == 128 && y == 1; _ => False)
         (admit (withExactSharedBytes ptx d sm100))
-    , assertErr "forged shared bill" (\case ErrSharedMismatch x y => x == 0 && y == 33408; _ => False) (admit ({sharedBytes := 0} ampere))
+    , assertErr "forged shared bill" (\case ErrSharedMismatch x y => x == 0 && y == 33408; _ => False) (admit ({sharedBytes := 0} padded))
     , assertErr "static PTX storage limit" (\case ErrSharedOverflow x y => x == 66304 && y == 49152; _ => False)
-        (admit (withExactSharedBytes ptx d ({ tileK := 64 } ampere)))
+        (admitStaticBill ptx (contractionStaticBill ptx d ({ tileK := 64 } padded)))
+    , assertErr "four XOR stages exceed static PTX storage" (\case ErrSharedOverflow x y => x == 65536 && y == 49152; _ => False)
+        (admit (withExactSharedBytes ptx d ({ pipelineStages := 4 } ampere)))
     , assertErr "shared memory limit" (\case ErrSharedOverflow x y => x == 33152 && y == 32768; _ => False)
         (admitStaticBill metal ({ staticSharedBytes := 33152 } staged.bill))
     , assertErr "threadgroup limit" (\case ErrThreadsOverflow x y => x == 2048 && y == 1024; _ => False) (admit ({ tileM := 128, threadsY := 128 } scalar))
@@ -277,8 +290,8 @@ checkBinding = do
   _ <- assertOk "zero-K admission" $ checkProduct planning d k0 SameWidth
   let cDense = ConstructDenseProduct "dense" (FixedRows 128) 128 64 PrecF16F32 RhsNormal relaxed 0
       cOver  = ConstructDenseProduct "over"  (FixedRows 0x8000000000000000) 4 4 PrecF32 RhsNormal fpContractStrict 0
-      smallC = scheduleCostFor 128 64 (MkContractionSchedule 128 64 16 2 2 128 1 True True 0 1 False False 64 1 1 TileBlackwellTcgen05 6176)
-      bigC   = scheduleCostFor 128 64 (MkContractionSchedule 128 128 32 2 2 128 1 True True 0 2 True False 0 1 1 TileAmpereMma 33408)
+      smallC = scheduleCostFor 128 64 (blackwellTile (ProfPtx (PtxBlackwell Sm100a)) d)
+      bigC   = scheduleCostFor 128 64 (ampereTile (ProfPtx PtxSm86) d)
   _ <- assertOk "constructed dense claim" (constructClaimed cDense)
   traverse id
     [ assertErr "zero-K still binds inputs" (\case MissingBuffer 0 => True; _ => False) (checkProduct absent d k0 SameWidth)
@@ -445,13 +458,8 @@ checkKernelProvenanceContract = do
     , assertEq "rowScale relaxed rejected" False (kernelOrderMatchesSpec rowScale (Grid (ProfMetal MetalM2) ReqElement (MkFpContract True True False False False)))
     , assertEq "relaxed dense rejected on strict grant" False (kernelOrderMatchesSpec relaxed (Grid (ProfPtx PtxSm86) ReqElement fpContractStrict)) ]
 
-public export
-runScheduleTestSuite : Tested (List String)
-runScheduleTestSuite = do
-  legality <- runLegalityTests
-  binding <- checkBinding
-  matrix <- runPropertySearch
-  applications <- checkApplication
-  arithmetic <- checkArithmetic
-  provenance <- checkKernelProvenanceContract
-  Right (legality ++ binding ++ [matrix] ++ applications ++ arithmetic ++ provenance)
+export
+scheduleSuites : List (Lazy (Tested (List String)))
+scheduleSuites =
+  [ Delay runLegalityTests, Delay checkBinding, Delay (map (\s => [s]) runPropertySearch)
+  , Delay checkApplication, Delay checkArithmetic, Delay checkKernelProvenanceContract ]

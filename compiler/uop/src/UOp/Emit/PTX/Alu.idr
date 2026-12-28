@@ -211,9 +211,18 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
     (AluEq, PSBool, [TBool, _], [x, y]) =>
       let (t, s2) = rP st1 in finish (op2 "not.pred" dst t (op3 "xor.pred" t x y s2))
     (AluNe, PSBool, [TBool, _], [x, y]) => finish (op3 "xor.pred" dst x y st1)
-    (_, PSBool, [s, _], [x, y]) => case cmpOpc aop of
-      Just op => cmp op s x y
-      Nothing => unsupported
+    (_, PSBool, [s, _], [x, y]) => case aop of
+      AluEq  => cmp "eq" s x y
+      AluNe  => cmp "ne" s x y
+      AluSLt => cmp "lt" s x y
+      AluSLe => cmp "le" s x y
+      AluULt => cmp "lo" s x y
+      AluULe => cmp "ls" s x y
+      AluFEq => cmp "eq" s x y
+      AluFNe => cmp "neu" s x y
+      AluFLt => cmp "lt" s x y
+      AluFLe => cmp "le" s x y
+      _ => unsupported
     -- Ternary ops
     -- Narrow values live exactly in f32 registers. Restore their declared
     -- width before fusion so a rounded f32 result cannot create a false tie.
@@ -250,12 +259,6 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
       Nothing => unsupported
     _ => unsupported
   where
-    cmpOpc : AluOp -> Maybe String
-    cmpOpc op = Data.List.lookup op
-      [(AluEq, "eq"), (AluNe, "ne"), (AluSLt, "lt"), (AluSLe, "le"),
-       (AluULt, "lo"), (AluULe, "ls"), (AluFEq, "eq"), (AluFNe, "neu"),
-       (AluFLt, "lt"), (AluFLe, "le")]
-
     unsupported : Either PtxFault PtxState
     unsupported = Left (PtxDevice (UnsupportedAlu nd.nodeId aop nd.ty (length nd.src)))
 

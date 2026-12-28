@@ -261,19 +261,18 @@ export
 data KernelEnv : (0 world : CheckedWorld) -> Type where
   MkKernelEnv : {0 world : CheckedWorld} -> (table : AuthTable) -> KernelEnv world
 
+matchesCon : Name -> Int -> Nat -> AuthCon -> Bool
+matchesCon nm tag ar c = nm == c.cName && tag == c.cTag && ar == c.cArity
+
 matchAuthCon : AuthCon -> ClosedTerm -> Maybe (List ClosedTerm)
 matchAuthCon c tm = case unwindApp (stripWrap tm) of
-  (Ref _ (DataCon tag ar) nm, args) =>
-    if nm == c.cName && tag == c.cTag && ar == c.cArity
-      then Just args
-      else Nothing
+  (Ref _ (DataCon tag ar) nm, args) => toMaybe (matchesCon nm tag ar c) args
   _ => Nothing
 
 matchAuthEnum : List (AuthCon, a) -> ClosedTerm -> Maybe a
-matchAuthEnum [] _ = Nothing
-matchAuthEnum ((c, v) :: rest) tm = case matchAuthCon c tm of
-  Just [] => Just v
-  _       => matchAuthEnum rest tm
+matchAuthEnum cases tm = case unwindApp (stripWrap tm) of
+  (Ref _ (DataCon tag ar) nm, []) => map snd (find (matchesCon nm tag ar . fst) cases)
+  _ => Nothing
 
 ||| Structurally recursive directly on `ClosedTerm` using authenticated `Z`/`S`.
 decodeNatTerm : BaseAuth -> ClosedTerm -> Maybe Nat
@@ -284,20 +283,15 @@ decodeNatTerm _   (App _ (Ref _ Func f) (PrimVal _ (BI i))) =
     Just OfInteger => if i >= 0 then Just (cast i) else Nothing
     _ => Nothing
 decodeNatTerm tbl (Ref _ (DataCon tag ar) cn) =
-  if cn == tbl.cZ.cName && tag == tbl.cZ.cTag && ar == tbl.cZ.cArity then Just Z else Nothing
+  toMaybe (matchesCon cn tag ar tbl.cZ) Z
 decodeNatTerm tbl (App _ (Ref _ (DataCon tag ar) cn) arg) =
-  if cn == tbl.cS.cName && tag == tbl.cS.cTag && ar == tbl.cS.cArity
+  if matchesCon cn tag ar tbl.cS
     then S <$> decodeNatTerm tbl arg
     else Nothing
 decodeNatTerm _   _ = Nothing
 
 decodeBoolTerm : BaseAuth -> ClosedTerm -> Maybe Bool
 decodeBoolTerm tbl = matchAuthEnum [(tbl.cFalse, False), (tbl.cTrue, True)]
-
-decodeStrTerm : ClosedTerm -> Maybe String
-decodeStrTerm tm = case stripWrap tm of
-  PrimVal _ (Str s) => Just s
-  _ => Nothing
 
 decodeBits64Term : ClosedTerm -> Maybe Bits64
 decodeBits64Term tm = case stripWrap tm of
@@ -353,30 +347,28 @@ decodeRowResultSpec a tm =
         _ => Nothing
 
 decodeKernelConstruction : AuthTable -> ClosedTerm -> Maybe KernelConstruction
-decodeKernelConstruction tbl tm =
-  case matchAuthCon tbl.appCtor.cDenseProd tm of
-    Just [nm, rows, cols, inner, prec, layout, law, seed] =>
-      [| ConstructDenseProduct (decodeStrTerm nm) (decodeRowExtent tbl rows)
-                               (decodeNatTerm tbl.base cols) (decodeNatTerm tbl.base inner)
-                               (decodeDensePrec tbl.appCtor prec) (decodeRhsLayout tbl layout)
-                               (decodeFpContract tbl.base law) (decodeBits64Term seed) |]
-    _ => case matchAuthCon tbl.appCtor.cRowScale tm of
-      Just [nm, rows, cols, rs, cs, off, bits] =>
-        [| ConstructRowScale (decodeStrTerm nm) (decodeRowExtent tbl rows)
-                             (decodeNatTerm tbl.base cols) (decodeNatTerm tbl.base rs)
-                             (decodeNatTerm tbl.base cs) (decodeNatTerm tbl.base off)
-                             (decodeBits64Term bits) |]
-      _ => case matchAuthCon tbl.appCtor.cRowSum tm of
-        Just [nm, rows, cols, rs, cs, off, law, bits, res] =>
-          [| ConstructRowSum (decodeStrTerm nm) (decodeRowExtent tbl rows)
-                             (decodeNatTerm tbl.base cols) (decodeNatTerm tbl.base rs)
-                             (decodeNatTerm tbl.base cs) (decodeNatTerm tbl.base off)
-                             (decodeFpContract tbl.base law) (decodeBits64Term bits)
-                             (decodeRowResultSpec tbl.appCtor res) |]
-        _ => case matchAuthCon tbl.appCtor.cWeightedRows tm of
-          Just [nm, rows, bits] =>
-            [| ConstructWeightedRows (decodeStrTerm nm) (decodeRowExtent tbl rows) (decodeBits64Term bits) |]
-          _ => Nothing
+decodeKernelConstruction tbl tm = do
+  (Ref _ (DataCon tag ar) cn, nm :: rows :: args) <- pure (unwindApp (stripWrap tm)) | _ => Nothing
+  PrimVal _ (Str label) <- pure (stripWrap nm) | _ => Nothing
+  extent <- decodeRowExtent tbl rows
+  let isCtor = matchesCon cn tag ar
+      nat = decodeNatTerm tbl.base
+  case args of
+    [cols, inner, prec, layout, law, seed] => do
+      guard (isCtor tbl.appCtor.cDenseProd)
+      ConstructDenseProduct label extent <$> nat cols <*> nat inner <*> decodeDensePrec tbl.appCtor prec
+        <*> decodeRhsLayout tbl layout <*> decodeFpContract tbl.base law <*> decodeBits64Term seed
+    [cols, rs, cs, off, bits] => do
+      guard (isCtor tbl.appCtor.cRowScale)
+      ConstructRowScale label extent <$> nat cols <*> nat rs <*> nat cs <*> nat off <*> decodeBits64Term bits
+    [cols, rs, cs, off, law, bits, res] => do
+      guard (isCtor tbl.appCtor.cRowSum)
+      ConstructRowSum label extent <$> nat cols <*> nat rs <*> nat cs <*> nat off
+        <*> decodeFpContract tbl.base law <*> decodeBits64Term bits <*> decodeRowResultSpec tbl.appCtor res
+    [bits] => do
+      guard (isCtor tbl.appCtor.cWeightedRows)
+      ConstructWeightedRows label extent <$> decodeBits64Term bits
+    _ => Nothing
 
 decodeCpuProfile : AuthTable -> ClosedTerm -> Maybe CpuProfileId
 decodeCpuProfile tbl tm =
@@ -519,32 +511,29 @@ data ExpectedArgTy
   | ArgAnyErased
 
 public export
+data ExpectedBinder = PositionalArg | RecordField String | ErasedImplicit
+
+public export
 record ExpectedParam where
   constructor MkExpectedParam
-  wantName     : Maybe String
-  wantExplicit : Bool
-  wantQty      : RigCount
-  wantTy       : ExpectedArgTy
+  binderKind : ExpectedBinder
+  wantTy     : ExpectedArgTy
 
 epExp : ExpectedArgTy -> ExpectedParam
-epExp = MkExpectedParam Nothing True top
+epExp = MkExpectedParam PositionalArg
 
 epNamed : String -> ExpectedArgTy -> ExpectedParam
-epNamed nm = MkExpectedParam (Just nm) True top
+epNamed nm = MkExpectedParam (RecordField nm)
 
 epImp : ExpectedArgTy -> ExpectedParam
-epImp = MkExpectedParam Nothing False erased
+epImp = MkExpectedParam ErasedImplicit
 
-matchPiInfo : Bool -> PiInfo (Term vs) -> Bool
-matchPiInfo True  Explicit = True
-matchPiInfo False Explicit = False
-matchPiInfo False _        = True
-matchPiInfo True  _        = False
-
-matchBinderName : Maybe String -> Name -> Bool
-matchBinderName Nothing     _                  = True
-matchBinderName (Just want) (UN (Basic ident)) = ident.text == want
-matchBinderName (Just _)    _                  = False
+matchBinder : ExpectedBinder -> Name -> RigCount -> PiInfo (Term vs) -> Bool
+matchBinder PositionalArg _ q Explicit = q == top
+matchBinder (RecordField want) (UN (Basic ident)) q Explicit = q == top && ident.text == want
+matchBinder ErasedImplicit _ _ Explicit = False
+matchBinder ErasedImplicit _ q _ = q == erased
+matchBinder _ _ _ _ = False
 
 matchArgTy : ExpectedArgTy -> Term vs -> Bool
 matchArgTy ArgAnyErased _ = True
@@ -574,9 +563,7 @@ checkConSig [] wantRet tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) nm, _) => nm == wantRet
   _ => False
 checkConSig (p :: ps) wantRet (Bind _ x (Pi _ q info argTy) scope) =
-  matchPiInfo p.wantExplicit info
-    && q == p.wantQty
-    && matchBinderName p.wantName x
+  matchBinder p.binderKind x q info
     && matchArgTy p.wantTy argTy
     && checkConSig ps wantRet scope
 checkConSig _ _ _ = False

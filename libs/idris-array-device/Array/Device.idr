@@ -113,12 +113,12 @@ planCheckedSourceFile :
 planCheckedSourceFile cfg sourcePath modName declName delivery requestPath = do
   Right (_ ** ord ** spec ** _ ** (_, admitted)) <-
     deriveAdmittedSourceFile cfg sourcePath modName declName delivery
-    | Left err => pure (Left err)
+    | Left err => pure (Left (show err))
   case ord of
     Rows _ _ => pure (Left "checked declaration targets CPU Rows, expected GPU Grid")
     Grid p planReq grant => do
       Right authorized <- authorizeAdmittedKernelIO (Grid p planReq grant) requestPath admitted
-        | Left err => pure (Left err)
+        | Left err => pure (Left (show err))
       pure $ do
         planned <- planAuthorizedGpu p planReq grant spec authorized
         Right (p ** planReq ** grant ** planned)
@@ -149,7 +149,7 @@ describeCheckedSourceFile :
   RequestMode ->
   IO (Either String String)
 describeCheckedSourceFile sourcePath modName declName mode = do
-  Right cfg <- resolveProjectCheckerConfig | Left err => pure (Left err)
+  Right cfg <- resolveProjectCheckerConfig | Left err => pure (Left (show err))
   describeCheckedSourceFileWith cfg sourcePath modName declName mode
 
 ||| Exact `ConstructedSources` producer backed by `checkKernelSourceExact`
@@ -162,7 +162,7 @@ checkedSourceForWith :
   ConstructedSources
 checkedSourceForWith cfg sourcePath modName declName mode ord spec _ =
   let (delivery, reqPath) = deliveryOf mode
-  in checkKernelSourceExact cfg sourcePath modName declName delivery reqPath ord spec
+  in mapFst show <$> checkKernelSourceExact cfg sourcePath modName declName delivery reqPath ord spec
 
 ||| Resolve `ProjectCheckerConfig` once at the IO boundary for `compileArray`'s
 ||| exact `ConstructedSources` callback (fails closed without ambient fallback).
@@ -172,7 +172,7 @@ checkedSourceFor :
   RequestMode ->
   ConstructedSources
 checkedSourceFor sourcePath modName declName mode ord spec ck = do
-  Right cfg <- resolveProjectCheckerConfig | Left err => pure (Left err)
+  Right cfg <- resolveProjectCheckerConfig | Left err => pure (Left (show err))
   checkedSourceForWith cfg sourcePath modName declName mode ord spec ck
 
 ||| Fixed-order callback strictly for non-constructed `Incoming` graphs.

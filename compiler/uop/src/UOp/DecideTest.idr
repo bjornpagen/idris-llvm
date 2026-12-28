@@ -104,7 +104,7 @@ diffAgree lbl expr ref pts =
 public export
 IncomingIssuer : (Type -> Type) -> Type
 IncomingIssuer m = (o : KernelOrder) -> (g : FnGraph) ->
-  m (Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
+  m (Tested (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
     (\src => ((src.input.mod = kernelModule (sourceGraph (generalKernel g)) [],
                src.intent.artifact = EmitKernel (generalKernel g) o), Permission src))))
 
@@ -112,7 +112,8 @@ export
 lowerForTarget : Monad m => IncomingIssuer m -> (p : GpuProfileId) -> DecideTheorem -> m (Tested (GpuKernelSpec p))
 lowerForTarget issue p th = do
   Right fg <- pure (lowerDecideGraph th) | Left e => pure (Left (Refused (th.name ++ " lowering") e))
-  Right (Element src rights) <- issue (Grid p ReqWarpReduce fpContractStrict) fg | Left e => pure (Left (Broken (th.name ++ " origin: " ++ e)))
+  Right (Element src rights) <- issue (Grid p ReqWarpReduce fpContractStrict) fg
+    | Left (Broken e) => pure (Left (Broken (th.name ++ " origin: " ++ e)))
   pure $ do
     Element vk issued <- assertOk (th.name ++ " kernel") (verifySource (Grid p ReqWarpReduce fpContractStrict) (generalKernel fg) src (fst rights) (snd rights))
     (\(Element spec _) => spec) <$> assertOk (th.name ++ " plan") (planGpuKernel p ReqWarpReduce vk fpContractStrict (snd issued))
