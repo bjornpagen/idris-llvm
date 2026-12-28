@@ -982,7 +982,7 @@ mutual
                                     checkAt mode (\p => p >= arity || NatSet.elem p used) callArgs
                   let rhsScoped : Term pmArgs = replace {p = Term} (appendNilRightNeutral pmArgs) rhsTm
                   isRelevantInTypeWith mode (fullN :: seen) hb idx
-                    (apply EmptyFC (instantiateAll sub rhsScoped) extra)
+                    (applyCaptured EmptyFC sub rhsScoped extra)
                 _ => if elem fullN seen then checkAny mode callArgs else do
                   Just (Just _, r) <- walkCaseLeaves leaf callArgs arity 0 tree
                     | _ => do
