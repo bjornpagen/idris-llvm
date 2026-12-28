@@ -3,6 +3,7 @@
 /.toolchain
 build/
 build-emit/
+*.idris-build/
 __pycache__/
 *.pyc
 .DS_Store

@@ -77,22 +77,37 @@ calls op fn nd = nd.op == op && maybe False ((== fn) . (.callee)) (directCall nd
 
 data Writer = Accumulator RegionNode | Recursive RegionNode Nat
 
+-- An uninlined concatenation has the same accumulator edge, but only
+-- when the entire callee returns one append of its arguments in order.
+appendLeaf : FnGraph -> Bool
+appendLeaf fg = case (fg.regions, fg.nodes) of
+  ([r], [a, b]) => fg.retTy == TStr && null r.decls &&
+    allList (\p => p.argTy == TStr && p.argMode /= Unique) r.args &&
+    (exact r a b || exact r b a)
+  _ => False
+  where
+    exact : RegionNode -> UOpNode -> UOpNode -> Bool
+    exact r cat ret = r.stmts == [cat.nodeId] && strConcat cat &&
+      cat.src == map argId r.args && r.term == ret.nodeId &&
+      ret.instr == InstReturn && ret.src == [cat.nodeId]
+
 writerFor : FnGraph -> Maybe Writer
 writerFor fg = do
   let True = fg.retTy == TStr | False => Nothing
   root <- fastRootRegion fg
-  let True = allList (\rn => null rn.decls && (rn.kind == RgnFnBody || rn.kind == RgnSwitchArm)
-                && (rn.rgnId == fg.root || null rn.args)) fg.regions | False => Nothing
+  let True = allList (\rn => rn.rgnId == fg.root || rn.kind == RgnJoin ||
+                      (rn.kind == RgnSwitchArm && null rn.args)) fg.regions | False => Nothing
   scan root (length root.args) False False False fg.nodes
   where
     scan : RegionNode -> Nat -> Bool -> Bool -> Bool -> List UOpNode -> Maybe Writer
     scan r ar direct valid tail [] =
-      if valid then Just (Recursive r ar) else if tail && not direct then Just (Accumulator r) else Nothing
+      if tail && not direct then Just (Accumulator r)
+      else if valid && allList (null . (.decls)) fg.regions then Just (Recursive r ar) else Nothing
     scan r ar direct valid tail (nd :: ns) = case nd.instr of
       InstCall f => let self = f == fg.fnId in
         scan r ar (direct || self) (valid || (self && length nd.src == ar)) tail ns
       InstTailCall f => scan r ar direct valid (tail || f == fg.fnId) ns
-      _ => if elem nd.op [OpConst, OpAlu, OpCast, OpWhere, OpSwitch, OpReturn, OpGuard, OpCrash,
+      _ => if elem nd.op [OpConst, OpAlu, OpCast, OpWhere, OpSwitch, OpJump, OpReturn, OpGuard, OpCrash,
                           OpCon, OpField, OpTag, OpExtCall, OpMemoForce, OpArrayIndex, OpArrayView]
              then scan r ar direct valid tail ns else Nothing
 
@@ -114,14 +129,18 @@ buildWrapper fg params writer accIdx =
   in MkFnGraph fg.fnId fg.fnName fg.retTy rootId (stmts ++ [ret])
        [MkRegionNode rootId Nothing RgnFnBody params [] (map (.nodeId) stmts) retId]
 
-checkTailAccST : SwST s -> List UOpNode -> Nat -> UOpId -> ST s (Maybe (STSet UOpId s))
-checkTailAccST g outside accIdx accId = do
+checkTailAccST : FnFacts Bool -> SwST s -> List UOpNode -> Nat -> UOpId -> ST s (Maybe (STSet UOpId s))
+checkTailAccST appends g outside accIdx accId = do
   chain <- newSTBitSet !(readSTRef g.nextId); setBitST chain accId
-  let advance : UOpId -> List UOpId -> ST s (Maybe UOpId)
+  incoming <- newSTTable g.rgnCap
+  insertST incoming g.root.rgnId accId
+  let append : UOpNode -> Bool
+      append n = case n.instr of InstCall f => factAt appends f; _ => strConcat n
+      advance : UOpId -> List UOpId -> ST s (Maybe UOpId)
       advance cur [] = pure (Just cur)
       advance cur (u :: us) = do
         Just nd <- lookupNatMap g.nodes u | Nothing => pure Nothing
-        let follows = strConcat nd && head' nd.src == Just cur
+        let follows = append nd && head' nd.src == Just cur
         False <- anyListST (testBitST chain) (if follows then drop 1 nd.src else nd.src) | True => pure Nothing
         whenST follows (setBitST chain u)
         advance (if follows then u else cur) us
@@ -131,10 +150,18 @@ checkTailAccST g outside accIdx accId = do
         True <- ifST (i == accIdx) (pure (u == cur)) (map not (testBitST chain u)) | False => pure False
         forwards cur (S i) ps us
       forwards _ _ _ _ = pure False
-      walk : Nat -> Bool -> List (RegionId, UOpId) -> ST s Bool
+      -- Enter a region once. A shared join can capture the same current
+      -- accumulator on every edge, never a branch-local replacement.
+      arrive : UOpId -> List RegionId -> List RegionId -> ST s (Maybe (List RegionId))
+      arrive _ [] todo = pure (Just todo)
+      arrive cur (r :: rs) todo = case !(lookupST incoming r) of
+        Just v => ifST (v == cur) (arrive cur rs todo) (pure Nothing)
+        Nothing => insertST incoming r cur >> arrive cur rs (r :: todo)
+      walk : Nat -> Bool -> List RegionId -> ST s Bool
       walk _ found [] = pure found
       walk Z _ (_ :: _) = pure False
-      walk (S k) found ((rid, start) :: todo) = do
+      walk (S k) found (rid :: todo) = do
+        Just start <- lookupST incoming rid | Nothing => pure False
         Just rn <- lookupNatMap g.rgns rid | Nothing => pure False
         Just cur <- advance start rn.stmts | Nothing => pure False
         Just tn <- lookupNatMap g.nodes rn.term | Nothing => pure False
@@ -144,29 +171,33 @@ checkTailAccST g outside accIdx accId = do
           InstTailCall fn => do
             True <- forwards cur 0 g.root.args tn.src | False => pure False
             ifST (fn == g.self) (walk k seen todo) (pure False)
-          InstSwitch arms def => do
-            let [u] = tn.src | _ => pure False
-            False <- testBitST chain u | True => pure False
-            walk k seen (foldl (\xs, r => (r, cur) :: xs) todo (switchTargets arms def))
-          InstCrash _ _ => do
+          _ => do
             False <- anyListST (testBitST chain) tn.src | True => pure False
-            walk k seen todo
-          _ => pure False
-  True <- walk (S g.rgnCap.size) False [(g.root.rgnId, accId)] | False => pure Nothing
+            Just next <- case tn.instr of
+              InstSwitch arms def => arrive cur (switchTargets arms def) todo
+              InstJump j => arrive cur [j] todo
+              InstCrash _ _ => pure (Just todo)
+              _ => pure Nothing
+              | Nothing => pure False
+            walk k seen next
+  True <- walk g.rgnCap.size False [g.root.rgnId] | False => pure Nothing
+  True <- allListST (containsST incoming . (.rgnId)) !(valuesNatMap g.rgns) | False => pure Nothing
   False <- anyListST (anyListST (testBitST chain) . (.src)) outside | True => pure Nothing
   pure (Just chain)
 
-tryLowerTailAcc : FnId -> String -> RegionNode -> FnGraph -> Maybe (FnGraph, FnGraph)
-tryLowerTailAcc writer label rootR fg = runST (\s => do
+tryLowerTailAcc : FnFacts Bool -> FnId -> String -> RegionNode -> FnGraph -> Maybe (FnGraph, FnGraph)
+tryLowerTailAcc appends writer label rootR fg = runST (\s => do
   g <- loadSwST {s} fg rootR; nCap <- readSTRef g.nextId
   inSt <- newSTBitSet nCap
   forEachST fg.regions (\rn => setBitST inSt rn.term >> forEachST rn.stmts (setBitST inSt))
   outside <- filterListST (map not . testBitST inSt . (.nodeId)) fg.nodes
   tryParams g outside 0 rootR.args)
   where
-    rwStmts : SwST s -> STSet UOpId s -> STMap UOpId s UOpId -> RegionId -> List UOpId -> ST s (List UOpId)
+    rwStmts : SwST s -> STSet UOpId s -> STMap UOpId s UOpId -> RegionId -> List SpineItem -> ST s (List SpineItem)
     rwStmts _ _ _ _ [] = pure []
-    rwStmts g cats aliasMap rid (sid :: rest) = do
+    rwStmts g cats aliasMap rid (Declare j :: rest) =
+      map (Declare j ::) (rwStmts g cats aliasMap rid rest)
+    rwStmts g cats aliasMap rid (Execute sid :: rest) = do
       ifST !(testBitST cats sid)
         (do Just nd <- lookupNatMap g.nodes sid | Nothing => rwStmts g cats aliasMap rid rest
             case nd.src of
@@ -176,20 +207,22 @@ tryLowerTailAcc writer label rootR fg = runST (\s => do
                 ifST (null cl)
                   (killSwNodeST g sid rid >> insertNatMap aliasMap sid bIn >> rwStmts g cats aliasMap rid rest)
                   (do (_, ids) <- emitStrPutChainST g rid bIn cl (Just sid)
-                      map (ids ++) (rwStmts g cats aliasMap rid rest))
-              [] => map (sid ::) (rwStmts g cats aliasMap rid rest))
-        (map (sid ::) (rwStmts g cats aliasMap rid rest))
+                      map (map Execute ids ++) (rwStmts g cats aliasMap rid rest))
+              [] => map (Execute sid ::) (rwStmts g cats aliasMap rid rest))
+        (map (Execute sid ::) (rwStmts g cats aliasMap rid rest))
     tryParams : SwST s -> List UOpNode -> Nat -> List BlockArg -> ST s (Maybe (FnGraph, FnGraph))
     tryParams g outside accIdx (a :: ps) =
       ifST (a.argTy /= TStr) (tryParams g outside (S accIdx) ps) $ do
-        Just cats <- checkTailAccST g outside accIdx a.argId | Nothing => tryParams g outside (S accIdx) ps
+        Just cats <- checkTailAccST appends g outside accIdx a.argId | Nothing => tryParams g outside (S accIdx) ps
         nCap <- readSTRef g.nextId
         aliasMap <- newSTNatMap nCap
         let acc = { argTy := TBuilder, argMode := Owned } a
-        forEachST fg.regions (\rn => do
-          newStmts <- rwStmts g cats aliasMap rn.rgnId rn.stmts
+        True <- allListST (\rn => do
+          let Right items = orderedSpine rn | Left _ => pure False
+          newStmts <- rwStmts g cats aliasMap rn.rgnId items
           let body = if rn.rgnId == fg.root then { args $= setNth accIdx acc } rn else rn
-          insertNatMap g.rgns rn.rgnId ({ stmts := newStmts } body))
+          insertNatMap g.rgns rn.rgnId (withSpine body newStmts)
+          pure True) fg.regions | False => pure Nothing
         nCap' <- readSTRef g.nextId
         vis <- newSTBitSet nCap'
         mNodes <- mapStrictST (\nd => do
@@ -335,6 +368,7 @@ lowerStringWriters : (m : UIRModule) -> Written m
 lowerStringWriters m = runST (\s => do
   names <- newSTRef {s} (the (Maybe (SortedSet String)) Nothing)
   facts <- newSTRef (the (Maybe (CallPermissions Discard)) Nothing)
+  leaves <- newSTRef (the (Maybe (FnFacts Bool)) Nothing)
   state <- newSTRef (m.nextFn, the (List FnGraph) [], MkStrWriterStats 0 0)
   let cached : STRef s (Maybe a) -> Lazy a -> ST s a
       cached ref make = case !(readSTRef ref) of
@@ -346,7 +380,11 @@ lowerStringWriters m = runST (\s => do
     used <- cached names (moduleLabels m)
     let (writer, next) = allot end
         label = freshLabel used (fg.fnName ++ "__sw")
-        result = case job of Accumulator r => tryLowerTailAcc writer label r fg; Recursive r ar => tryLowerSelfRec writer label r ar fg
+    result <- case job of
+      Accumulator r => do
+        appends <- cached leaves (factsFrom False m.nextFn (map (\f => (f.fnId, appendLeaf f)) m.fns))
+        pure (tryLowerTailAcc appends writer label r fg)
+      Recursive r ar => pure (tryLowerSelfRec writer label r ar fg)
     Just (wrapper, sw) <- pure result | Nothing => pure fg
     (worker, counts) <- case job of
       Accumulator _ => pure (sw, { tailAccLowered $= S } stats)

@@ -308,7 +308,10 @@ lowerAccumInFnST basis fg = do
     rewriteTermToJumpST arena arm.term arm.result arm.call.src lp.loopR
     setBitST changed arm.call.home
     setBitST removed arm.call.nodeId)
-  rewriteStateLoopExitsST arena returns lp (testBitST changed) (finishAccumST basis arena op lp.loopStateId)
+  let crashDrops = case basis of
+        CountedResult => if isBigAccum op then [lp.loopStateId] else []
+        ObservedBase _ => []
+  rewriteStateLoopExitsST arena returns lp (testBitST changed) crashDrops (finishAccumST basis arena op lp.loopStateId)
   result <- compactFnArenaST arena removed
   pure (Just (op, result))
 
@@ -638,7 +641,7 @@ lowerBoolAccumInFnST layouts plain totalFns fg = do
           rewriteTermToJumpST arena arm.retNd.nodeId arm.comb.nodeId arm.call.src lp.loopR
           setBitST changed arm.retNd.home
           setBitST removed arm.call.nodeId)
-        rewriteStateLoopExitsST arena returns lp (testBitST changed)
+        rewriteStateLoopExitsST arena returns lp (testBitST changed) []
           (\rid, val, _ => do (x, y) <- inputs rid val; appendFreshPureST arena TBool rid [lp.loopStateId, x, y] InstWhere)
         Just <$> compactFnArenaST arena removed)
 
@@ -724,7 +727,7 @@ lowerSingleST f an slots = do
   openArms an.arena an.arms (Loop lp.loopR lp.loopStateId)
   unlessST (null slots) (forEachST an.arms (promoteArm an slots))
   let exits = promoted an.body.args
-  rewriteStateLoopExitsST an.arena an.fnRetBS lp (testBitST an.armRgnBS) (\rid, val, _ => do
+  rewriteStateLoopExitsST an.arena an.fnRetBS lp (testBitST an.armRgnBS) exits (\rid, val, _ => do
     drops <- mapListST (\u => appendFreshStmtST an.arena TUnit rid [u] (InstDrop DropFull)) exits
     fill <- appendFreshStmtST an.arena TUnit rid [lp.loopStateId, val] (InstHole HoleFill)
     takeId <- appendFreshStmtST an.arena f.retTy rid [lp.initStateId] (InstHole HoleTake) {result = Refl}

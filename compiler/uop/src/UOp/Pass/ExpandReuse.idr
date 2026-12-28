@@ -709,6 +709,7 @@ record Ledger where
   blocks : DenseIndex RegionId RegionNode
   creditLayouts : LayoutTable
   payload : UOpNode -> UOpId -> Bool
+  aborts : UOpId -> List UOpId
   known : SM.SortedMap UOpId KnownTag
   signatures : Callees
   frames : FrameRights
@@ -1018,7 +1019,8 @@ walk observe l depth headers rid entry seen = do
               after <- transfer l end (ByArguments target.args) t
               walk observe l less more dest after next
             (InstCrash _ _, _) => do
-              _ <- finish rid end
+              rest <- foldlM (debit l) end (l.aborts t.nodeId)
+              _ <- finish rid rest
               Right next
             _ => Left (ErrUnverifiedCredit t.nodeId CFInvalidTerminator)
   where
@@ -1091,7 +1093,7 @@ checkBalance : {0 roots : List1 FnId} -> {0 lifted : Maybe Handoff} ->
                (fg : FnGraph) -> Destinations layouts roots sigs lifted fg -> Own history
 checkBalance observe initial rights layouts known sigs fg ok = do
   let ledger = Accounts (valuesAt rights layouts fg) (denseFromKeyed (.rgnId) fg.regions)
-                        layouts (anchored ok) known sigs rights
+                        layouts (anchored ok) (abortCredits ok) known sigs rights
   seen <- walk observe ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty initial)
   _ <- verifyTransfers ledger fg.nodes
   Right seen.sites

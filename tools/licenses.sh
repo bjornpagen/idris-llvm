@@ -74,7 +74,7 @@ ours='2026 Bjorn Pagen'
 # else is adapted from Idris, which holds Idris's files and ours.
 parts() {
   cat << EOF
-compiler/checker/src/Core/BuildKey.idr -- 0BSD $ours
+compiler/checker/src/Core/BuildKey.idr compiler/checker/src/Core/Trace.idr -- 0BSD $ours
 compiler/checker/* libs/idris-json/* compiler/front/src/Front/Holes.idr -- BSD-3-Clause
 * -- 0BSD $ours
 EOF
@@ -143,6 +143,7 @@ awk -F'\t' -v ours="$ours" '
     open = ""; shut = ""
     for (j = 1; j <= nk; j++) if (f ~ kind[j]) { split(syntax[j], s, " "); open = s[1]; shut = s[2]; break }
     if (open == "" && at == 2) open = "#"
+    if (open == "" && line[1] ~ /^=== idris-llvm opt-notes summary \(total=[0-9]+, applied=[0-9]+, declined=[0-9]+\) ===$/) next
     for (j = 1; j <= np; j++) if (f ~ part[j]) { id = ident[j]; holder = owner[j]; break }
     head = line[at]
     k = index(head, "SPDX-License-Identifier: ")

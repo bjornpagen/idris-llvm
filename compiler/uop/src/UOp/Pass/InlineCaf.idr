@@ -15,6 +15,7 @@ import UOp.Pass
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
 import UOp.Pass.OptNotes
+import UOp.Pass.Suspension
 import UOp.Pass.Rewrite
 import UOp.Pass.STTables
 import UOp.Props
@@ -24,28 +25,6 @@ import UOp.Types
 
 %hide Prelude.(>>)
 %default total
-
-CafSums : Type
-CafSums = KeyIndex (Nat, List (List Ty))
-
--- Pop fields last-to-first over the finite sum table (no mutable/table CAF exception).
-pureReturn : CafSums -> Nat -> Ty -> Bool
-pureReturn sums bound ty = walk bound SS.empty [ty]
-  where
-    walk : Nat -> SS.SortedSet Nat -> List Ty -> Bool
-    walk _ _ [] = True
-    walk Z _ (_ :: _) = False
-    walk (S k) seen (t :: ts) = case t of
-      TSum sid => if SS.contains sid seen then walk k seen ts else case lookupKey sid sums of
-        Nothing => False
-        Just (_, cs) => walk k (SS.insert sid seen) (foldl reverseOnto ts cs)
-      TProd es => walk k seen (reverseOnto ts es)
-      TMemo a => walk k seen (a :: ts)
-      _ => (elem t [TBool, TF32, TF64, TChar, TBig, TStr, TUnit] ||
-            (case t of
-               TInt _ _ => True
-               TFin _ => True
-               _ => False)) && walk k seen ts
 
 freshNullary : FnGraph -> Bool
 freshNullary fg = case fastRootRegion fg of
@@ -64,17 +43,6 @@ cafBodyOk fg =
   (anyList (\r => r.kind == RgnLoop) fg.regions ||
    anyList (\nd => isCallNode nd || nd.op == OpExtCall) fg.nodes)
 
--- Transitive purity covering memory, alloc, sync, crash, guard, partial ALU/cast,
--- unknown apply, Rust FFI, IO, exit, wait, and divergence (Bug #1).
-fnHasLocalImpure : FnGraph -> Bool
-fnHasLocalImpure fg = anyList (\nd => case nd.instr of
-  InstCall _ => False
-  InstTailCall _ => False
-  InstExtCall (BuiltinCall bs) =>
-    let e = (builtinExtSym bs).effects
-    in e.io || e.exit || e.wait || e.crash || e.diverge || not (canEliminate e)
-  _ => nodeMustKeep nd) fg.nodes
-
 export
 data Memoized : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where
   Cached : UIRModule -> Nat -> Memoized hw cfg input
@@ -86,7 +54,7 @@ export (.cafCount) : Memoized hw cfg input -> Nat
 
 export
 memoizePureCafs : (0 src : Subject hw imports) -> (done : Simplified hw cfg input) ->
-                  (0 linked : LinkedProof PhPostArrays imports done.simplified) ->
+                  (linked : LinkedProof PhPostArrays imports done.simplified) ->
                   Change {a=Memoized hw cfg input} src Nothing Nothing PhPostArrays PhPostArrays done.simplified (.memoized)
 memoizePureCafs {hw} src done linked =
   let mod = done.simplified
@@ -94,7 +62,6 @@ memoizePureCafs {hw} src done linked =
   in if not (anyList cand mod.fns) then Revised (Cached done.simplified 0) (unchanged linked)
      else runST (\s => do
        let end = mod.nextFn
-           sumBound = S (length mod.sums)
            uniqueArg : (SS.SortedSet Nat, List Ty) -> BlockArg -> (SS.SortedSet Nat, List Ty)
            uniqueArg acc@(sids, ts) a = if a.argMode /= Unique then acc else case a.argTy of
              TSum sid => (SS.insert sid sids, ts)
@@ -120,7 +87,7 @@ memoizePureCafs {hw} src done linked =
          setBitST inCycle u >> whenST (within end u) (ignore (pushSTVec multiSeeds u)))
        Right mayMultiView <- visitOnceCheckedST end !(toListSTVec multiSeeds) (\u => map (filter (within end)) (calleesST edges u))
          | Left _ => pure (Revised (Cached done.simplified 0) (unchanged linked))
-       let sumTbl = keyIndex fst mod.sums
+       let ix = linkedDeclarations linked
            unique = \t => case t of
              TSum sid => SS.contains sid uniqSums
              _ => elem t uniqOther
@@ -128,9 +95,9 @@ memoizePureCafs {hw} src done linked =
          True <- memberVisited mayMultiView fg.fnId | False => pure False
          False <- testBitST inCycle fg.fnId | True => pure False
          pure (not (exposedRoot mod.roots fg) && fg.retTy /= TUnit && freshNullary fg &&
-               not (unique fg.retTy) && cafBodyOk fg && pureReturn sumTbl sumBound fg.retTy)) mod.fns
+               not (unique fg.retTy) && cafBodyOk fg && immutableResultTy ix fg.retTy)) mod.fns
        False <- pure (isNil eligible) | True => pure (Revised (Cached done.simplified 0) (unchanged linked))
-       impure <- carriersST fnHasLocalImpure mod edges
+       impure <- carriersST (blocksSharing EvaluateNow) mod edges
        cafs <- filterListST (map not . memberVisited impure . (.fnId)) eligible
        False <- pure (isNil cafs) | True => pure (Revised (Cached done.simplified 0) (unchanged linked))
        let selected = factsFrom False end (map (\f => (f.fnId, True)) cafs)

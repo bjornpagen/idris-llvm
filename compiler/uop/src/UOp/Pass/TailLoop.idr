@@ -310,9 +310,9 @@ rewriteTermToJumpST arena termId stateVal args loopR =
 
 public export
 rewriteStateLoopExitsST : STFnArena s -> STSet RegionId s -> StateLoopInfo ->
-                          (RegionId -> ST s Bool) ->
+                          (RegionId -> ST s Bool) -> List UOpId ->
                           (RegionId -> UOpId -> Bool -> ST s UOpId) -> ST s ()
-rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
+rewriteStateLoopExitsST arena fnRetBS lp skipRgn crashDrops finishVal = do
   rLen <- lenSTVec arena.rgnOrder
   forRangeST 0 rLen (\i => whenJustST !(readSTVec arena.rgnOrder i) (\rid => do
     skip <- ifST (rid == lp.newRootR) (pure True) $
@@ -329,6 +329,11 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
                 whenJustST !(lookupRegionST arena rid) (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                 resId <- finishVal rid callId True
                 putNodeST arena (mkTermNode rn.term rid [resId] InstReturn).node)
+        -- Only ownership introduced by this loop is new at an aborting exit.
+        -- An open destination has no value to drop and ends with the crash.
+        (InstCrash _ _, _) => unlessST (null crashDrops) $ do
+          drops <- mapListST (\v => appendFreshStmtST arena TUnit rid [v] (InstDrop DropFull)) crashDrops
+          putRegionST arena ({stmts $= (++ drops)} rn)
         _ => pure ()))))
 
 -- Interprocedural call-graph & iterative Tarjan SCC in Linear.ST

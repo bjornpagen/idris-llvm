@@ -2709,7 +2709,7 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subj
     Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
   ClosedDelays : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
-    (0 exact : closeSuspensions hw m = Right out) ->
+    (0 exact : closeSuspensions hw m prior = Right out) ->
     (0 checked : LinkedProof PhPostArrays imports (installClosed m out)) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m (installClosed m out)
   WriterWorkers : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
@@ -2863,7 +2863,7 @@ functionRevision = LiftedFunctions
 export
 0 delayRevision : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
-    (0 exact : closeSuspensions hw m = Right out) ->
+    (0 exact : closeSuspensions hw m prior = Right out) ->
     (0 checked : LinkedProof PhPostArrays imports (installClosed m out)) ->
     Revision src Nothing Nothing PhPostArrays PhPostArrays m (installClosed m out)
 delayRevision = ClosedDelays

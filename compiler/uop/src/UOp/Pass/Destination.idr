@@ -256,8 +256,13 @@ scopeOf roots lifted fg nodes regIdx = do
     (_, [], _) => maybe (Right Entry) worker (workerPair fg)
     _ => invalid
 
+-- A transfer keeps the constructor's fields readable. A crash instead
+-- consumes the current destination, never reading the unfilled field.
+-- Only a split worker also carries a credit for its unfinished root.
+data Passage = Carries (SS.SortedSet UOpId) | AbortLocal UOpId | AbortWorker UOpId UOpId
+
 Payloads : Type
-Payloads = SS.SortedSet (UOpId, UOpId)
+Payloads = SM.SortedMap UOpId Passage
 
 inspect : LayoutTable -> List1 FnId -> Callees -> Maybe Handoff -> FnGraph -> Check Payloads
 inspect layouts roots sigs lifted fg = do
@@ -278,7 +283,7 @@ inspect layouts roots sigs lifted fg = do
     _ => if isHole n.ty || (floatingRecipe n && not (ordinary scope n.src))
            then Left (ErrUnverifiedCredit n.nodeId CFDestinationEscapesScope)
            else Right ()) () fg.nodes
-  foldlM (block b) SS.empty regions
+  foldlM (block b) SM.empty regions
   where
     onlyJoins : DenseIndex RegionId RegionNode -> RegionNode -> Bool
     onlyJoins regIdx rn = allList (\(_, rid) => maybe False (\r => r.kind == RgnJoin) (denseLookup rid regIdx)) rn.decls
@@ -299,11 +304,13 @@ inspect layouts roots sigs lifted fg = do
         end <- foldlM (step b active) Clear rn.stmts
         (t, _) <- instruction b rn.term
         True <- pure (finish b active end t) | False => bad
-        let payload = case end of
-              Open _ _ fields => fields
-              Advanced _ fields => fields
-              _ => []
-        Right (foldl (\acc, field => SS.insert (rn.term, field) acc) held payload)
+        let recordExit = \exit => SM.insert rn.term exit held
+        Right $ case (end, active, t.instr, b.scope) of
+          (Open _ _ fields, _, _, _) => recordExit (Carries (SS.fromList fields))
+          (Advanced _ fields, _, _, _) => recordExit (Carries (SS.fromList fields))
+          (Clear, True, InstCrash _ _, Local _ _ h) => recordExit (AbortLocal h)
+          (Clear, True, InstCrash _ _, Worker root h) => recordExit (AbortWorker root h)
+          _ => held
 
 public export
 data Event = Release | Dispose | Shallow | Pending | Skip
@@ -389,7 +396,17 @@ data Destinations : (0 table : LayoutTable) -> (0 roots : List1 FnId) ->
 export
 anchored : {0 roots : List1 FnId} -> Destinations table roots sigs lifted g -> UOpNode -> UOpId -> Bool
 anchored (Closed _) _ _ = False
-anchored (Checked held _) t u = SS.contains (t.nodeId, u) held
+anchored (Checked held _) t u = case SM.lookup t.nodeId held of
+  Just (Carries fields) => SS.contains u fields
+  _ => False
+
+export
+abortCredits : {0 roots : List1 FnId} -> Destinations table roots sigs lifted g -> UOpId -> List UOpId
+abortCredits (Closed _) _ = []
+abortCredits (Checked held _) term = case SM.lookup term held of
+  Just (AbortLocal h) => [h]
+  Just (AbortWorker root h) => [root, h]
+  _ => []
 
 export
 relocated : (table : LayoutTable) -> (roots : List1 FnId) -> (sigs : Callees) ->

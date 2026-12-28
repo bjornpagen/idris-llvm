@@ -224,6 +224,10 @@ suffix InRange =
     call 17 3 5, bindNode 18 TUnit 3 [17] (InstDrop DropFull), recipeNode 19 3 (PKConst CUnit), ret 20 3 19], [28,8,11,12],12)
 suffix _ = (inc 2 6 9 10 1 ++ [call 8 2 5, call 11 2 7, node 12 2 8 10 11], [8,11,12],12)
 
+crashOnSkip : List RegionNode -> (List (Integer,RegionId), List UOpNode, List RegionNode)
+crashOnSkip rs = ([(1,2),(2,4)], [(mkTermNode 30 4 [] (InstCrash CrashDivisionByZero loc0)).node],
+                  arm 4 0 [] 30 :: rs)
+
 walk : Walk -> UIRModule
 walk which =
   let (ns,spine,out) = suffix which
@@ -241,7 +245,8 @@ walk which =
            field 19 i64 4 0 3 0, field 20 tree 4 0 3 1] ++ inc 4 19 21 22 10 ++
           [call 23 4 20, bindNode 24 (TSum 1) 4 [22,23] (InstCon 1 3 FreshCell), ret 25 4 24],
           [arm 3 0 [17] 18, arm 4 0 [19,20,23,24] 25])
-        InRange => ([(1,2)], [], [MkRegionNode 3 (Just 2) RgnRangeBody [MkBlockArg 29 i64 Borrow] [] [17,18] 20])
+        InRange => crashOnSkip [MkRegionNode 3 (Just 2) RgnRangeBody [MkBlockArg 29 i64 Borrow] [] [17,18] 20]
+        MapNodes => crashOnSkip []
         _ => ([(1,2)], [], [])
       graph = MkFnGraph 0 "walk" tree 0
         ([tag 1 0, switch 2 0 1 keys 1, recipeNode 3 1 (PKConst (CAtom 1 0)), ret 4 1 3,
@@ -333,6 +338,29 @@ lower m = do
   (result, stats) <- probeTail (computeLayouts m targetAppleM6) m
   expect "one TRMC plan" 1 stats.trmcLoopsLowered
   Right result
+
+-- Reach the crash after advancing the destination. It consumes the open
+-- cursor, but can never pay for a separate retain of the input tree.
+checkAbort : UIRModule -> Tested ()
+checkAbort m = do
+  let (arg,h) = encode (Node Leaf 0 (Skip Leaf)) emptyHeap
+  OutCrashed CrashDivisionByZero _ _ <- pure (runFn 2000 m.fns !(entryGraph m) [arg] h)
+    | _ => Left (Broken "lost the crash with an open destination")
+  [(g,x)] <- pure [(f,a.argId) | f <- m.fns, r <- f.regions,
+                    any (\b => b.argTy == THolePtr tree) r.args,
+                    a <- r.args, a.argTy == tree, a.argMode == Borrow]
+    | _ => Left (Broken "expected a borrowed tree beside the cursor")
+  [stop] <- pure (filter (\n => n.op == OpCrash) g.nodes)
+    | _ => Left (Broken "expected a crash in the destination owner")
+  let (u,_) = allot (definitionCapacity g)
+      retain = bindNode u TUnit stop.home [x] InstDup
+      leak = the (RegionNode -> RegionNode) $ \r => if r.term == stop.nodeId then {stmts $= (++ [u])} r else r
+      bad = {nodes := retain :: g.nodes, regions := map leak g.regions} g
+      changed = {fns $= map (\f => if f.fnId == g.fnId then bad else f)} m
+  shape <- assertOk "well-typed stray retain" (checkLinked PhPostTRMC noImports changed)
+  Left (_, ErrLeakAtTerminator [v] rid) <- pure (verifySpecializations (computeLayouts changed targetAppleM6) changed shape)
+    | _ => Left (Broken "crash hid a stray retain or lost its destination")
+  expect "only the extra credit leaks" (x,stop.home) (v,rid)
 
 -- A program that pays for its memory, but whose hole would move past a statement or a second use.
 reject : Walk -> Tested ()
@@ -487,6 +515,7 @@ runTailTrmcSuite = do
   traverse_ (checkTree "single loop" one spine (const "")) examples
 
   split <- lower (walk MapNodes)
+  traverse_ checkAbort [one,split]
   e <- entryGraph split
   [w] <- pure (filter (\g => g.fnId /= split.entry) split.fns)
     | _ => Left (Broken "expected exactly one split worker")

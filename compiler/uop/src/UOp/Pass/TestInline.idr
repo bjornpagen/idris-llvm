@@ -258,6 +258,29 @@ mkTailAccStrMod =
         [ fnRoot args [] 5, swArm 1 0 [] 6, swArm 2 0 [7] 10 ]
   in moduleOf rep.fnId [] [] [rep]
 
+-- A formatter joins two alternative pieces before calling a separate
+-- append function. Even one edge forwarding the prefix would alias it.
+data PieceFlow = OrderedPieces | ReversedPieces | SharedPrefix
+
+joinedText : PieceFlow -> UIRModule
+joinedText flow =
+  let order : List UOpId = case flow of ReversedPieces => [1, 0]; _ => [0, 1]
+      other : UOpId = case flow of SharedPrefix => 2; _ => 14
+      leaf = MkFnGraph 1 "pieces" TStr 0 [catStr 2 0 order, retN 3 0 2]
+        [fnRoot [MkBlockArg 0 TStr Borrow, MkBlockArg 1 TStr Borrow] [2] 3]
+      args = [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 TBool Borrow, MkBlockArg 2 TStr Owned]
+      rep = MkFnGraph 0 "format" TStr 0
+        (swRecHead 3 0 (retN 6 1 2) 7 ++
+         [ (mkTermNode 9 2 [1] (InstSwitch [(1, 4)] 5)).node
+         , cStr 10 4 "x", (mkTermNode 11 4 [10] (InstJump 3)).node
+         , cStr 14 5 "y", (mkTermNode 15 5 [other] (InstJump 3)).node
+         , bindNode 13 TStr 3 [2, 12] (InstCall 1)
+         , (mkTermNode 16 3 [8, 1, 13] (InstTailCall 0)).node ])
+        [ fnRoot args [] 5, swArm 1 0 [] 6, MkRegionNode 2 (Just 0) RgnSwitchArm [] [(0, 3)] [] 9
+        , MkRegionNode 3 (Just 2) RgnJoin [MkBlockArg 12 TStr Owned] [] [13] 16
+        , swArm 4 2 [] 11, swArm 5 2 [] 15 ]
+  in moduleOf rep.fnId [] [] [rep, leaf]
+
 mkSelfRecStrMod : UIRModule
 mkSelfRecStrMod =
   let wrap = MkFnGraph 0 "wrap_rec" TStr 0
@@ -558,12 +581,21 @@ nestedReset = do
     (refused badNested,
      case okNested of Right res => res.memStats.resetsInserted >= 2 && res.memStats.reusesPaired >= 2; _ => False)
 
+refusePiece : PieceFlow -> String -> Tested String
+refusePiece flow expected = do
+  (m, f, stats) <- withWriters (joinedText flow)
+  actual <- eval m f [signed 3, (_ ** VBool False), (_ ** VStr ['!'])] emptyHeap
+  assertEq ("Preserve nonlinear or reordered append " ++ expected)
+    (0, (_ ** VStr (unpack expected))) (stats.tailAccLowered, actual)
+
 export
 inlineAndWriterChecks : List (Lazy (Tested String))
 inlineAndWriterChecks =
   [ Delay guardedDivision, Delay sharedCycle, Delay etaPair, Delay productJoin
   , Delay conditionalTag, Delay threadJoin, Delay specializedClosure, Delay localMemo, Delay repeatedCaf
   , Delay (writer mkTailAccStrMod tailAccLowered 1 [signed 4, (_ ** VStr ['a', 'b']), (_ ** VStr ['!'])] "!abababab")
+  , Delay (writer (joinedText OrderedPieces) tailAccLowered 1 [signed 3, (_ ** VBool True), (_ ** VStr ['!'])] "!xxx")
+  , Delay (refusePiece ReversedPieces "yyy!"), Delay (refusePiece SharedPrefix "!!!!!!!!")
   , Delay (writer mkSelfRecStrMod selfRecLowered 2 [signed 3] "(((*)))")
   , Delay (writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool False), signed 3] "Wrap (Wrap (Wrap Open))")
   , Delay (writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool True), signed 3] "(Wrap (Wrap (Wrap Open)))")

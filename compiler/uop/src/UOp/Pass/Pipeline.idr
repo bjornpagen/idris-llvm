@@ -120,8 +120,9 @@ Show PipelineStats where
 export
 record ArrayProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : Subject hw imports) where
   constructor Scheduled
-  body : VerifiedModule PhPostArrays imports
-  0 path : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod body.mod
+  graph : UIRModule
+  checked : LinkedProof PhPostArrays imports graph
+  0 path : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod graph
   cfg : OptNotesConfig
   defunc : DefuncStats
   inline : InlineStats
@@ -130,7 +131,7 @@ record ArrayProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : Subjec
 
 export
 arrayBody : ArrayProgram imports hw src -> VerifiedModule PhPostArrays imports
-arrayBody p = p.body
+arrayBody p = MkVerifiedModule p.graph p.checked
 
 export 0
 arrayPath : {0 src : Subject hw imports} -> (p : ArrayProgram imports hw src) ->
@@ -139,7 +140,7 @@ arrayPath p = p.path
 
 export
 arrayModule : ArrayProgram imports chip src -> UIRModule
-arrayModule p = p.body.mod
+arrayModule p = p.graph
 
 inlineError : InlineFailure -> PipelineError
 inlineError (DemandFailure e) = ErrDemand e
@@ -171,7 +172,7 @@ defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) p
 
 data Prepared : (0 src : Subject hw imports) -> (0 phase : Phase) -> Type -> Type where
   Advanced : {0 src : Subject hw imports} -> (m : UIRModule) ->
-             (0 valid : LinkedProof phase imports m) ->
+             (valid : LinkedProof phase imports m) ->
              (0 path : Revision src Nothing Nothing PhPreDefunc phase src.input.mod m) ->
              detail -> Prepared src phase detail
 
@@ -213,7 +214,7 @@ prepareFunctions cfg hw imports src = do
     Right $ \() => do
       Revised (arrays, counts) e <- mapFst ErrArrays (runArraysPassWithStats src preMod preLinked)
       ok <- mapFst (ErrVerifyStage "arrays(PostArrays)") (checkLinked PhPostArrays imports arrays)
-      Right (Scheduled (MkVerifiedModule arrays ok) (compose revPre e) cfg ds iStats counts iNotes)
+      Right (Scheduled arrays ok (compose revPre e) cfg ds iStats counts iNotes)
 
 export
 prepareArrays : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
@@ -292,25 +293,25 @@ finishProgram : {hw : HwTarget} -> {imports : RustRegistry} -> (src : Subject hw
                 ArrayProgram imports hw src ->
                 (VerifiedModule PhPostTRMC imports -> PipelineResult imports hw src -> a) ->
                 Either PipelineError (Next (Next (Next (Next (Next (Next (Next a)))))))
-finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) receive = do
+finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 ns) receive = do
   let origin = src.origin
       improve = src.improve
   Advanced preSusp preSuspOk revPreSusp (rwSt, cafAdd, swSt, rwNotes) <-
     the (Either PipelineError (Prepared src PhPostArrays (RewriteStats, Nat, StrWriterStats, List OptNote))) $
     if improve
       then do
-        Element done folded <- takeInput (enterStage (AtSimplify hw cfg) input path input.linked)
-          (\(Given unit) => recorded ErrRewrite (simplifyAfterArrays hw cfg unit.mod))
+        Element done folded <- takeInput (enterStage (AtSimplify hw cfg) (MkVerifiedModule raw evidence) path evidence)
+          (\(Given _) => recorded ErrRewrite (simplifyAfterArrays hw cfg raw))
         doneOk <- mapFst (ErrVerifyStage "rewrite(PostArrays)") (checkLinked PhPostArrays imports done.simplified)
-        let 0 a = rewriteRevision input.linked folded doneOk
+        let 0 a = rewriteRevision evidence folded doneOk
             Revised cached b = memoizePureCafs src done doneOk
         cachedOk <- mapFst (ErrVerifyStage "cafs(PostArrays)") (checkLinked PhPostArrays imports cached.memoized)
         Advanced written valid trail stats <- writersFor imports src cached.memoized cachedOk (compose path (compose a b))
         Right (Advanced written valid trail (done.rewriteStats, cached.cafCount, stats, done.splitNotes))
       else
-        Right (Advanced input.mod input.linked path (zeroRewriteStats, 0, MkStrWriterStats 0 0, []))
+        Right (Advanced raw evidence path (zeroRewriteStats, 0, MkStrWriterStats 0 0, []))
   Right $ \() => do
-    Element image exact <- recorded ErrSuspension (closeSuspensions hw preSusp)
+    Element image exact <- recorded ErrSuspension (closeSuspensions hw preSusp preSuspOk)
     linked <- mapFst (ErrVerifyStage "rewrite+writers+closures(PostArrays)") (checkLinked PhPostArrays imports (installClosed preSusp image))
     let 0 revPost = compose revPreSusp (delayRevision preSuspOk exact linked)
         stats = MkPipelineStats ds ({ cafsMemoized $= (+ cafAdd) } counts) rwSt swSt as0

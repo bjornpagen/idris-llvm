@@ -10,6 +10,9 @@ import Data.Maybe
 import Data.Vect
 import Linear.ST
 import UOp.DisplayName
+import UOp.Effects
+import UOp.Props
+import UOp.Pass.InlineGraph
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -34,12 +37,43 @@ record Family (0 s : Type) where
   force, resume : FnId
   sites : STVec s LambdaSite
 
+public export
+data Evaluation = EvaluateNow | OnFirstForce
+
+-- A force cannot be removed from eager code. Inside a closed delayed
+-- computation every force still runs when demanded, including re-entry
+-- into the running cell. Propagate observable operations through all callees.
+export
+blocksSharing : Evaluation -> FnGraph -> Bool
+blocksSharing whenRun fg = anyList blocks fg.nodes
+  where
+    blocks : UOpNode -> Bool
+    blocks nd = case nd.instr of
+      InstCall _ => False
+      InstTailCall _ => False
+      InstMemoForce _ => case whenRun of EvaluateNow => True; OnFirstForce => False
+      InstIsUnique => True
+      InstLoad => True
+      InstExtCall (BuiltinCall bs) => not (canEliminate (builtinExtSym bs).effects)
+      _ => nodeMustKeep nd
+
 record Registry (0 s : Type) where
   constructor RegistryOf
   base : Nat
   groups : STRef s (List (Family s))
   supply : STRef s (Bound Functions)
-  staticCells : Bool
+  staticCells : Maybe (Declarations, VisitedView FnId s)
+
+-- Only a nullary definition can own a static site. A locally closed
+-- expression inside an applied function still gets a fresh cell.
+staticSite : Registry s -> FnGraph -> Bool -> Ty -> ST s Bool
+staticSite reg fg licensed ty = case reg.staticCells of
+  Nothing => pure False
+  Just (ix, blocked) =>
+    if licensed then pure True
+    else if maybe False null fg.rootArgs && immutableResultTy ix ty
+            then map not (memberVisited blocked fg.fnId)
+            else pure False
 
 forceName : Nat -> String
 forceName sid = "__idris_force_" ++ show sid
@@ -85,8 +119,8 @@ record Rewrite (0 s : Type) where
 
 -- Read and guard at the original force so black holes retain the exact
 -- failure location. The loaded payload stays owned across the busy store.
-replace : Registry s -> Rewrite s -> UOpNode -> ST s (Either VerifyError UOpNode)
-replace reg edit n = do
+replace : Registry s -> FnGraph -> Rewrite s -> UOpNode -> ST s (Either VerifyError UOpNode)
+replace reg fg edit n = do
   let u = n.nodeId
       h = n.home
   case (n.instr, n.ty, n.src) of
@@ -112,7 +146,8 @@ replace reg edit n = do
         insertST edit.before u [v])
       let cell : (k : AllocKind) -> {auto 0 one : allocArity k = 1} -> UOpNode
           cell k {one} = (mkStmtNode u (TIORef (TSum sid)) h [v] (InstAlloc k) {arity = one}).node
-      pure (Right (if caf && isNil caps && reg.staticCells then cell AllocCaf else cell AllocIORef))
+      shared <- ifST (isNil caps) (staticSite reg fg caf a) (pure False)
+      pure (Right (if shared then cell AllocCaf else cell AllocIORef))
     (InstMemoForce loc, a, [ref]) => do
       Right ty <- closeType (closing reg) a | Left err => pure (Left err)
       family <- intern reg ty
@@ -143,7 +178,7 @@ prepare reg i rev (f :: fs) =
       let cap = definitionCapacity f
       edit <- pure (Editing i f.fnId f.root !(loadRgnTblST rows) (length rows)
                             !(newSTRef cap) !(newSTTable cap) !(newSTVec 8))
-      Right ns <- mapCheckedST (replace reg edit) f.nodes | Left err => pure (Left err)
+      Right ns <- mapCheckedST (replace reg f edit) f.nodes | Left err => pure (Left err)
       added <- toListSTVec edit.extra
       rs <- mapListST (expandStmtsST (\u => do
         Just xs <- lookupST edit.before u | _ => pure [u]
@@ -176,12 +211,16 @@ entryPoint f =
   in MkFnGraph f.force (forceName f.sid) answer entry nodes blocks
 
 export
-closeSuspensions : HwTarget -> UIRModule -> Either VerifyError ClosedImage
-closeSuspensions hw m = runST (\s => do
+closeSuspensions : HwTarget -> (m : UIRModule) -> LinkedProof PhPostArrays imports m -> Either VerifyError ClosedImage
+closeSuspensions hw m checked = runST (\s => do
   let top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
   supply <- newSTRef m.nextFn
-  let reg = RegistryOf top groups supply (hwBackend hw /= BackendWasm64)
+  let closedSite = \n => n.op == OpMemoDelay && isNil n.src
+  sites <- ifST (hwBackend hw /= BackendWasm64 && anyList (anyList closedSite . (.nodes)) m.fns)
+    (do blocked <- carriersST (blocksSharing OnFirstForce) m !(callEdgesST m)
+        pure (Just (linkedDeclarations checked, blocked))) (pure Nothing)
+  let reg = RegistryOf top groups supply sites
   Right sums <- mapCheckedST (closeSum (closing reg)) m.sums | Left err => pure (Left err)
   Right rev <- prepare reg 0 [] m.fns | Left err => pure (Left err)
   families <- readSTRef groups

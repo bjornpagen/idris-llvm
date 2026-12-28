@@ -529,13 +529,12 @@ switchArmTargetsST env rgnId = do
   let InstSwitch arms defR = n.instr | _ => pure []
   pure (switchTargets arms defR)
 
--- When a region declares a single `RgnJoin` that strictly post-dominates its
--- pre-join switch tree (every non-crash leaf jumps to that join and no
--- pre-join arm allocates a matching cell), an unconsumed reuse token flows
--- through every pre-join arm straight into the join without being dropped.
+-- Collapse a switch tree with no matching cell to its join and the exits
+-- bypassing it. A token reused under the join still needs a drop at each
+-- crash leaf, just as it does on an inactive sibling of an ordinary arm.
 postDomJoinST : FnMutEnv s -> LayoutTable ->
                STSet RegionId s -> STVec s RegionId -> STVec s RegionId ->
-               Nat -> Maybe Nat -> RegionId -> ST s (Maybe RegionId)
+               Nat -> Maybe Nat -> RegionId -> ST s (Maybe (RegionId, List RegionId))
 postDomJoinST env layouts seen dirty chk bytes minDeclPos rgnId = do
   Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure Nothing
   let [(declPos, jId)] = rn.decls | _ => pure Nothing
@@ -544,7 +543,7 @@ postDomJoinST env layouts seen dirty chk bytes minDeclPos rgnId = do
   let True = jRn.kind == RgnJoin && jRn.parent == Just rgnId | False => pure Nothing
   Just termNd <- resultAtST env.defs rn.term | Nothing => pure Nothing
   case termNd.instr of
-    InstJump dst => pure (if dst == jId then Just jId else Nothing)
+    InstJump dst => pure (if dst == jId then Just (jId, []) else Nothing)
     InstSwitch arms defR => do
       let seeds = switchTargets arms defR
       ifST (isNil seeds) (pure Nothing) $ do
@@ -552,6 +551,7 @@ postDomJoinST env layouts seen dirty chk bytes minDeclPos rgnId = do
         forEachST seeds (\a => ignore (pushSTVec chk a))
         okRef <- newSTRef True
         hitJRef <- newSTRef False
+        crashes <- newSTRef []
         whileFuelST (S env.rgnCount) $ do
           ok <- readSTRef okRef
           ifST (not ok) (pure False) $ do
@@ -573,7 +573,7 @@ postDomJoinST env layouts seen dirty chk bytes minDeclPos rgnId = do
                           ifST (dst == jId)
                             (writeSTRef hitJRef True >> pure True)
                             (writeSTRef okRef False >> pure False)
-                        InstCrash _ _ => pure True
+                        InstCrash _ _ => modifySTRef crashes (aId ::) >> pure True
                         InstSwitch aArms aDef => do
                           let kids = switchTargets aArms aDef
                           ifST (isNil kids)
@@ -584,7 +584,7 @@ postDomJoinST env layouts seen dirty chk bytes minDeclPos rgnId = do
         ok <- readSTRef okRef
         hitJ <- readSTRef hitJRef
         rem <- lenSTVec chk
-        pure (if ok && hitJ && rem == 0 then Just jId else Nothing)
+        ifST (ok && hitJ && rem == 0) (pure (Just (jId, !(readSTRef crashes)))) (pure Nothing)
     _ => pure Nothing
   where
     hasMatchingConST : List UOpId -> ST s Bool
@@ -601,7 +601,7 @@ crossNextRegionsST : FnMutEnv s -> LayoutTable ->
 crossNextRegionsST env layouts joinSeen joinDirty joinWork bytes minDeclPos rgnId = do
   mJoin <- postDomJoinST env layouts joinSeen joinDirty joinWork bytes minDeclPos rgnId
   case mJoin of
-    Just jId => pure [jId]
+    Just (jId, crashes) => pure (jId :: crashes)
     Nothing => switchArmTargetsST env rgnId
 
 findBestConInArmST : FnMutEnv s -> LayoutTable -> (cell : DropCell) ->
