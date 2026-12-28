@@ -470,55 +470,50 @@ project _ _ = Nothing
 public export
 data PullRoundResult : (0 plain : List Nat) -> (0 f : FnGraph) -> Type where
   NoPullCandidates : (0 complete : CompleteArrayFn f) -> PullRoundResult plain f
-  FusedPullStep    : (after : FnGraph) -> {0 grp : Group f after} ->
-                     (0 rule : Rule Nothing PhPostDefunc plain f after grp) ->
-                     (fusedCount : Nat) ->
-                     (0 shrinks : LT (countBuilds after) (countBuilds f)) ->
+  FusedPullStep    : (after : FnGraph) -> {0 g : FnGraph} -> (0 same : after = g) ->
+                     {0 grp : Group f g} -> (0 rule : Rule Nothing PhPostDefunc plain f g grp) ->
+                     (fusedCount, remaining : Nat) -> (0 counted : countBuilds after = remaining) ->
+                     (0 shrinks : LT (countBuilds g) (countBuilds f)) ->
                      PullRoundResult plain f
   FuseStepFailed   : (err : PullLookupError) -> PullRoundResult plain f
 
 finishPullRound : {0 plain : List Nat} -> (fg0 : FnGraph) ->
+                  (live : Nat) -> (0 exact : countBuilds fg0 = live) ->
                   (fusable : List PullCandidate) ->
                   (0 cands : All (VerifiedPull fg0 (buildPullIndex fg0)) fusable) ->
                   (0 ne : NonEmpty fusable) ->
                   (tbl : PullEditTable) ->
                   PullRoundResult plain fg0
-finishPullRound {plain} fg0 fusable cands ne tbl =
+finishPullRound {plain} fg0 live exact fusable cands ne tbl =
   go (pullApplyGraph tbl fg0) Refl
   where
-    mkRes : (after : FnGraph) -> {0 g : FnGraph} -> (0 eq : after = g) ->
-            {0 grp : Group fg0 g} ->
-            (0 rule : Rule Nothing PhPostDefunc plain fg0 g grp) ->
-            (fusedCnt : Nat) ->
-            (0 lt : LT (countBuilds g) (countBuilds fg0)) ->
-            PullRoundResult plain fg0
-    mkRes after Refl rule fc lt = FusedPullStep after rule fc lt
-
     go : (after : FnGraph) -> (0 eqAfter : after = pullApplyGraph tbl fg0) -> PullRoundResult plain fg0
-    go after eqAfter =
-      case checkValidPullTableAt fg0 fusable tbl after of
-           Left err => FuseStepFailed err
-           Right (Element () checked) => case sameSignatureDec after fg0 of
-             No _ => FuseStepFailed (ErrPullSignatureChanged fg0.fnId)
-             Yes sigEq => case isLTE (S (countBuilds after)) (countBuilds fg0) of
-               No _ => FuseStepFailed (ErrPullNoDecrease (countBuilds after) (countBuilds fg0))
-               Yes ltProof =>
-                 let fusedCnt = length fusable
-                     0 valid = replace {p = \g => ValidPullTable fg0 g fusable tbl} eqAfter checked
-                     0 sigP = replace {p = \g => graphSignature g = graphSignature fg0} eqAfter sigEq
-                     0 ltP = replace {p = \g => LT (countBuilds g) (countBuilds fg0)} eqAfter ltProof
-                     0 rule = PullStep {plain} {before = fg0} {tbl} sigP cands ne valid (allPullLaws fusable) ltP
-                 in mkRes after eqAfter rule fusedCnt ltP
+    go after eqAfter with (countBuilds after) proof counted
+      _ | remaining = case checkValidPullTableAt fg0 fusable tbl after of
+        Left err => FuseStepFailed err
+        Right (Element () checked) => case sameSignatureDec after fg0 of
+          No _ => FuseStepFailed (ErrPullSignatureChanged fg0.fnId)
+          Yes sigEq => case decLTE (S remaining) live of
+            ENo _ => FuseStepFailed (ErrPullNoDecrease remaining live)
+            EYes lt =>
+              let 0 valid = replace {p = \g => ValidPullTable fg0 g fusable tbl} eqAfter checked
+                  0 sigP = replace {p = \g => graphSignature g = graphSignature fg0} eqAfter sigEq
+                  0 lower = replace {p = \n => LT n live} (sym counted) lt
+                  0 drops = replace {p = \n => LT (countBuilds after) n} (sym exact) lower
+                  0 smaller = replace {p = \g => LT (countBuilds g) (countBuilds fg0)} eqAfter drops
+                  0 rule = PullStep {plain} {before = fg0} {tbl} sigP cands ne valid (allPullLaws fusable) smaller
+              in FusedPullStep after eqAfter rule (length fusable) remaining counted smaller
 
 export
-fusePullRoundST : {0 plain : List Nat} -> (fg0 : FnGraph) -> ST s (PullRoundResult plain fg0)
-fusePullRoundST fg0 = do
+fusePullRoundST : {0 plain : List Nat} -> (fg0 : FnGraph) ->
+                  (live : Nat) -> (0 exact : countBuilds fg0 = live) -> ST s (PullRoundResult plain fg0)
+fusePullRoundST fg0 live exact = do
   case scanNodes fg0 (buildPullIndex fg0) fg0.nodes (allElemSelf fg0.nodes) of
     ScanErr err => pure (FuseStepFailed err)
     ScanKeep kept => pure (NoPullCandidates (kept, mutationSites fg0.nodes))
     ScanFuse fusable cands ne => do
       Right tbl <- buildPullTable fg0 fusable | Left err => pure (FuseStepFailed err)
-      pure (finishPullRound fg0 fusable cands ne tbl)
+      pure (finishPullRound fg0 live exact fusable cands ne tbl)
 
 -- Keep these counterexamples inside the constructor boundary so the failure
 -- is an invalid use of a rule, not a missing constructor.

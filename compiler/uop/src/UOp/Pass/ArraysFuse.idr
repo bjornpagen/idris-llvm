@@ -5,6 +5,7 @@
 ||| classification, bounded iteration, and phase completion to `UOp.Pass.Sweep`.
 module UOp.Pass.ArraysFuse
 
+import Control.WellFounded
 import Data.List
 import Data.List.Quantifiers
 import Data.Nat
@@ -33,9 +34,6 @@ public export
 Show ArraysStats where
   show s = "ArraysStats{builds=" ++ show s.arrayBuildsLowered ++ ", larrayMoves=" ++ show s.larrayMovesVerified ++ "}"
 
-0 countBuildsZeroEq : (0 _ : LTE n Z) -> n = Z
-countBuildsZeroEq LTEZero = Refl
-
 0 opEqBoolTrue : {0 o : Op} -> o = OpArrayBuild -> (o == OpArrayBuild) = True
 opEqBoolTrue Refl = Refl
 
@@ -46,23 +44,22 @@ noBuildsIn (nd :: ns) z with (nd.op == OpArrayBuild) proof eq
   _ | True  = absurd z
   _ | False = (\opEq => absurd (trans (sym eq) (opEqBoolTrue opEq))) :: noBuildsIn ns z
 
--- Bounded by exact initial live `OpArrayBuild` count: when budget hits `Z`,
--- `bound` proves `countBuilds cur = Z` with zero runtime proof allocation.
--- Every productive step strictly shrinks `countBuilds cur` (`PullStep`).
+-- One round can discharge many builds. Reuse its exact count so a finished
+-- graph never needs another index just to establish that nothing remains.
 lower : {0 plain : List Nat} -> STRef s ArraysStats ->
         (f : FnGraph) -> ST s (Either PullLookupError (ArrayFnDone plain f))
-lower stats f = fuseAll (countBuilds f) f reflexive
+lower stats f = fuseAll f (countBuilds f) Refl (sizeAccessible (countBuilds f))
   where
-    fuseAll : (budget : Nat) -> (cur : FnGraph) -> (0 bound : LTE (countBuilds cur) budget) ->
+    fuseAll : (cur : FnGraph) -> (live : Nat) -> (0 exact : countBuilds cur = live) ->
+              (0 acc : Accessible LT (countBuilds cur)) ->
               ST s (Either PullLookupError (ArrayFnDone plain cur))
-    fuseAll Z cur bound =
-      pure (Right (FnDoneSame (noBuildsIn cur.nodes (countBuildsZeroEq bound), mutationSites cur.nodes)))
-    fuseAll (S k) cur bound = fusePullRoundST {plain} cur >>= \case
+    fuseAll cur Z exact _ = pure (Right (FnDoneSame (noBuildsIn cur.nodes exact, mutationSites cur.nodes)))
+    fuseAll cur (S k) exact (Access rec) = fusePullRoundST {plain} cur (S k) exact >>= \case
       NoPullCandidates complete => pure (Right (FnDoneSame complete))
       FuseStepFailed err => pure (Left err)
-      FusedPullStep next rule fusedCount lt => do
+      FusedPullStep next Refl rule fusedCount remaining counted lt => do
         modifySTRef stats (\st => MkArraysStats (st.arrayBuildsLowered + fusedCount) st.larrayMovesVerified)
-        Right rest <- fuseAll k next (fromLteSucc (transitive lt bound)) | Left err => pure (Left err)
+        Right rest <- fuseAll next remaining counted (rec (countBuilds next) lt) | Left err => pure (Left err)
         pure (Right (chainFnDone next {eqG = Refl} rule rest))
 
 export
