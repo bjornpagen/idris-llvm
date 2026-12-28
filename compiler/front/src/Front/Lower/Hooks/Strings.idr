@@ -28,6 +28,7 @@ import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
 import Libraries.Data.StringMap
+import System.File
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -207,6 +208,14 @@ lowerStrNatHook _ fc _ _ _ _ _ =
 bindM : Core (Either FrontErr (Maybe a)) -> (a -> Core (Either FrontErr (Maybe b))) -> Core (Either FrontErr (Maybe b))
 bindM m k = bindL m (maybe (ok Nothing) k)
 
+export
+traceIndex : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+             FC -> Lazy String -> ClosedTerm -> Core ()
+traceIndex fc label closed = when (traceLower !(get LSt)) $ do
+  head <- normaliseHead closed
+  coreLift (ignore $ fPutStrLn stderr ("[index] " ++ show fc ++ " " ++ force label
+    ++ " closed=" ++ show closed ++ " head=" ++ show head))
+
 rank1AxisBound : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe (Maybe Integer))
 rank1AxisBound rawS = do
   (Ref _ (DataCon _ _) dn, args) <- unwindApp <$> normaliseHead rawS | _ => pure Nothing
@@ -266,6 +275,7 @@ tryLowerNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Dec
                    FnBuilder -> LowerM {world} (Maybe (UOpId, FnBuilder))
 tryLowerNatDecEq cb fc FastArrIdx1D _ [aTm, sTm, arrTm, idxTm] lenv expTy b0 = do
   let sCl = substStaticEnv lenv sTm; aCl = substStaticEnv lenv aTm
+  traceIndex fc ("axis " ++ show sTm) sCl
   Just jTm <- extractIndex1 idxTm | Nothing => ok Nothing
   Just mAxisBound <- rank1AxisBound sCl | Nothing => ok Nothing
   let jTy = maybe TBig finTyForBound mAxisBound
