@@ -26,7 +26,6 @@ import UOp.ExtSym
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.DropSpec
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Pass.Pipeline

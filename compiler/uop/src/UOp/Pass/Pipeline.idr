@@ -18,7 +18,6 @@ import UOp.Typed
 import UOp.Op
 import public UOp.Pass.Body
 import UOp.Pass.ArraysFuse
-import UOp.Pass.DropSpec
 import UOp.ExtSym
 import UOp.Refusal
 import UOp.Pass

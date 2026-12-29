@@ -23,7 +23,6 @@ import UOp.Emit.LLVM.MemoStr
 import UOp.Emit.LLVM.Loops
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.DropSpec
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Pass.STTables
@@ -136,58 +135,6 @@ emitGuard fc nd kind cc loc srcs = do
            LF16 => chk 16 0x7C00; LBF16 => chk 16 0x7F80; _ => failEmitVal ctx (malformed nd)
     buildGuardCond ctx v0 FitsByte = emitICmp ctx "ult" v0 (ci64 256)
     buildGuardCond ctx actual (MatchesTag expected) = emitICmp ctx "eq" actual expected
-
--- Fused unpack and region lowering
-
-record FieldDupInfo where
-  constructor MkFieldDupInfo
-  dupId      : UOpId
-  logicalIdx : Nat
-  fieldId    : UOpId
-  fieldTy    : Ty
-
--- Only a retain can transfer. Keep the intervening reads with it until
--- a barrier names the cell, instead of probing every projection's suffix.
-pendingUnpack : List UOpNode -> UOpNode -> Maybe UOpNode
-pendingUnpack rev n = case (n.instr, n.src) of
-  (InstDup, [_]) => Just n
-  _ => if not (isNil rev) && (n.op == OpField || floatingRecipe n) then Just n else Nothing
-
-plainIds : List UOpId -> List UOpNode -> List UOpId
-plainIds = foldl (\ids, n => n.nodeId :: ids)
-
-findUnpackST : FnCtx s -> List UOpNode -> Maybe UOpNode ->
-               ST s (Maybe (UOpId, KnownTag, List UOpId, List FieldDupInfo, Bool))
-findUnpackST _ [] _ = pure Nothing
-findUnpackST _ _ Nothing = pure Nothing
-findUnpackST fc pending (Just stop) = do
-  let [x] = stop.src | _ => pure Nothing
-  let reset = stop.instr == InstReset ReleaseFields
-  True <- pure (reset || stop.instr == InstDrop DropFull) | False => pure Nothing
-  let sc = fc.scratch
-  Just kt <- inferKnownTagST fc.emit.mod.layouts sc.nodeMap sc.argMap sc.rgnMap fc.rgnCap.size stop.home x
-    | Nothing => pure Nothing
-  (pre, ds) <- split x kt pending [] []
-  pure (if isNil ds then Nothing else Just (x, kt, pre, ds, reset))
-  where
-    -- A retain of the cell fences all earlier credits. Consing from
-    -- right to left restores the original order within both lists.
-    split : UOpId -> KnownTag -> List UOpNode -> List UOpId -> List FieldDupInfo ->
-            ST s (List UOpId, List FieldDupInfo)
-    split _ _ [] pre ds = pure (pre, ds)
-    split x kt rev@(n :: ns) pre ds = do
-      let keep = n.nodeId :: pre
-      let (InstDup, [v]) = (n.instr, n.src) | _ => split x kt ns keep ds
-      False <- pure (v == x) | True => pure (plainIds pre rev, ds)
-      Just field <- lookupST fc.scratch.nodeMap v | Nothing => split x kt ns keep ds
-      let (ty, [p], InstField sid cid i) = viewNode field | _ => split x kt ns keep ds
-      if p == x && sid == kt.sumId && cid == kt.ctorId && isTrackedLayoutTy ty fc.emit.mod.layouts
-        then split x kt ns pre (MkFieldDupInfo n.nodeId i v ty :: ds)
-        else split x kt ns keep ds
-
-repeatDup : EmitCtx s -> Nat -> LlvmVal -> Ty -> ST s ()
-repeatDup _   Z     _ _ = pure ()
-repeatDup ctx (S k) v t = do emitDup ctx v t; repeatDup ctx k v t
 
 emitExitVal : EmitCtx s -> RegionExit s -> LlvmVal -> ST s ()
 emitExitVal ctx RMFnReturn rv = emitRet ctx rv
@@ -383,47 +330,6 @@ mutual
           (SymBigCmp, [va, vb]) => emitBigCmp fc nd cmp va vb
           _ => emitExtCall ctx nd sym srcs >>= bindVal fc uid
 
-  emitStmtsList : List RegionNode -> FnCtx s -> List UOpNode -> List UOpId ->
-                  RegionExit s -> ST s ()
-  emitStmtsList remRgns fc rev [] retMode = emitPlainStmts remRgns fc (plainIds [] rev) retMode
-  emitStmtsList remRgns fc rev (endUid :: rest) retMode = do
-    let ctx = fc.emit
-    current <- lookupST fc.scratch.nodeMap endUid
-    let Nothing = current >>= pendingUnpack rev
-      | Just n => emitStmtsList remRgns fc (n :: rev) rest retMode
-    case !(findUnpackST fc rev current) of
-      Just (xId, kt, preStmts, fdups, isReset) => do
-        let cl = kt.ctor
-        emitPlainStmts remRgns fc preStmts retMode
-        xVal  <- materializeVal fc xId
-        fVals <- mapListST (\fd => map (fd,) (materializeVal fc fd.fieldId)) fdups
-        dupsByField <- newSTNatMap {a = (Nat, LlvmVal)} (max 4 (length (ctorFields cl)))
-        forEachST fVals (\(fd, v) =>
-          modifyST dupsByField fd.logicalIdx (\cur =>
-            Just (maybe (0, v) (\(extra, _) => (S extra, v)) cur)))
-        let onUniq : ST s ()
-            onUniq = do
-              forEachST (ctorFields cl) (\slot =>
-                whenST (managedSlot ctx.mod.layouts slot) $ do
-                  case !(lookupST dupsByField slot.logicalIdx) of
-                    Just (extra, rv) => repeatDup ctx extra rv slot.ty
-                    Nothing => do
-                      fv <- loadDecorated ctx slot.ty xVal slot.byteOffset
-                              (max (alignBytes slot.align) 1) False True
-                      emitDropOfTy ctx fv slot.ty DropFull)
-              unlessST isReset (freeSumCell ctx xVal kt.sumId cl)
-            onShared : ST s ()
-            onShared = do
-              forEachST fVals (\(fd, v) => emitDup ctx v fd.fieldTy)
-              emitUnshareFast ctx xVal
-        isUniq <- emitIsUniqueFast ctx xVal
-        ifST isReset
-          (emitIfElseValue ctx isUniq "unpk" (onUniq >> pure xVal) (onShared >> pure nullPtr) >>= bindVal fc endUid)
-          (emitIfElse ctx isUniq "unpk" onUniq onShared >> bindVal fc endUid unitVal)
-        forEachST fdups (\fd => bindVal fc fd.dupId unitVal)
-      Nothing => emitPlainStmts remRgns fc (plainIds [endUid] rev) retMode
-    emitStmtsList remRgns fc [] rest retMode
-
   emitPlainStmts : List RegionNode -> FnCtx s -> List UOpId ->
                    RegionExit s -> ST s ()
   emitPlainStmts _ _ [] _ = pure ()
@@ -431,23 +337,13 @@ mutual
     emitNodeWith remRgns fc s retMode
     emitPlainStmts remRgns fc ss retMode
 
-  -- A declaration is a lexical cut. Never move a retain across a cut
-  -- while fusing an unpack, even though it emits no machine instruction.
   emitSpine : List RegionNode -> FnCtx s -> RegionNode ->
               RegionExit s -> ST s ()
   emitSpine remRgns fc rn retMode = case rn.decls of
-    [] => flush rn.stmts
+    [] => emitPlainStmts remRgns fc rn.stmts retMode
     _ => case orderedSpine rn of
       Left (ErrInvalidDeclOffset r) => recordError fc.emit.mod (ErrBadChildRegion rn.rgnId r)
-      Right items => runs [] items
-    where
-      flush : List UOpId -> ST s ()
-      flush us = emitStmtsList remRgns fc [] us retMode
-
-      runs : List UOpId -> List SpineItem -> ST s ()
-      runs acc [] = flush (reverse acc)
-      runs acc (Execute u :: rest) = runs (u :: acc) rest
-      runs acc (Declare _ :: rest) = flush (reverse acc) >> runs [] rest
+      Right items => emitPlainStmts remRgns fc (mapMaybe (\case Execute u => Just u; Declare _ => Nothing) items) retMode
 
   setupRegionBlocks : FnCtx s -> RegionId -> RegionExit s -> List RegionId ->
                       List (RegionNode, STBlock s) -> ST s (List (RegionNode, STBlock s))

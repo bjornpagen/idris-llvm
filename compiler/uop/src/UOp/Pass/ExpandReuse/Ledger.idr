@@ -23,8 +23,8 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Destination
 import UOp.Pass.Inline.Graph
+import UOp.Pass.Layout
 import UOp.Pass.Tail.Loop
-import UOp.Pass.DropSpec
 import UOp.Props
 
 %hide Prelude.(>>)

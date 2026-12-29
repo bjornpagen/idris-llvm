@@ -36,7 +36,7 @@ modules
   , UOp.Pass.Rewrite.Split, UOp.Pass.Rewrite.Body, UOp.Pass.Rewrite, UOp.Pass.StrWriter
   , UOp.Pass.SoAUnbox.Types, UOp.Pass.SoAUnbox.Plan, UOp.Pass.SoAUnbox, UOp.Pass.ArraysFuse
   , UOp.Pass.Rangeify, UOp.Pass.StaticPromote, UOp.Pass.Borrow, UOp.Pass.Perceus.Live
-  , UOp.Pass.Perceus.Uniqueness, UOp.Pass.Perceus, UOp.Pass.DropSpec
+  , UOp.Pass.Perceus
   , UOp.Pass.ExpandReuse.Ledger, UOp.Pass.ExpandReuse, UOp.Pass.Tail.Loop
   , UOp.Pass.Destination, UOp.Pass.Tail.Trmc, UOp.Pass.Tail.Progress, UOp.Pass.Tail, UOp.Pass.Fold.State
   , UOp.Pass.Fold.Worker, UOp.Pass.Fold.Plan, UOp.Pass.Counted, UOp.Pass.FrameCycles.Transform

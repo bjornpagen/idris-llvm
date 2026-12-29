@@ -26,7 +26,6 @@ import UOp.Typed
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.Perceus
-import UOp.Pass.DropSpec
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Test.Pipeline
 

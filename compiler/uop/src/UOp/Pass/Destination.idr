@@ -48,6 +48,36 @@ enclosingField layouts cell child = do
   i <- findStmtIdx child.nodeId fields
   k <- natToFin i 64
   guard (not (testBit skip k))
+
+-- Field transfer records and shared constructor-tag inference.
+
+public export
+record FieldTransfer where
+  constructor Transfer
+  fieldIdx     : Nat
+  projectionId : UOpId
+  dupId        : UOpId
+
+export
+transferSlots : LayoutTable -> KnownTag -> List FieldSlot
+transferSlots layouts kt = filter (requiresCredit layouts . (.ty)) (ctorFields kt.ctor)
+
+public export
+transferred : Nat -> List FieldTransfer -> Maybe UOpId
+transferred i xs = map projectionId (find (\x => x.fieldIdx == i) xs)
+
+||| Infer proven non-atom heap constructor tag for `xId` inside `rgnId` via
+||| direct producers, single-ctor sums, explicit switch arms, and sole default arms.
+public export
+inferKnownTagST : LayoutTable -> STMap UOpId s UOpNode -> STMap UOpId s BlockArg -> STMap RegionId s RegionNode ->
+                  Nat -> RegionId -> UOpId -> ST s (Maybe KnownTag)
+inferKnownTagST layouts nMap args rMap maxSteps rgnId xId = do
+  Just (TSum sid) <- lookupValueTyST nMap args xId | _ => pure Nothing
+  producer <- lookupST nMap xId
+  False <- pure (maybe False isImmortalVal producer) | True => pure Nothing
+  let Just si = findSum sid layouts | Nothing => pure Nothing
+  cid <- knownCtorIdST si (lookupST nMap) (lookupST rMap) maxSteps rgnId xId
+  pure (cid >>= mkKnownTag layouts sid)
   _ <- storedField layouts sid cid i child.ty
   pure (i, fields)
 

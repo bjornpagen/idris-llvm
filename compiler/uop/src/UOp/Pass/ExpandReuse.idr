@@ -19,13 +19,300 @@ import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.Destination
 import UOp.Pass.Inline.Graph
+import UOp.Pass.Inline.Util
 import UOp.Pass.STTables
 import UOp.Pass.Tail.Loop
-import public UOp.Pass.DropSpec
+import UOp.Props
 import public UOp.Pass.ExpandReuse.Ledger
 
 %hide Prelude.(>>)
 %default total
+
+-- Compact arena editor, absorbed-dup unpack, and tail-join splitting.
+
+record EditST (0 s : Type) where
+  constructor MkEditST
+  arena    : STFnArena s
+  users    : STMap UOpId s (List UOpId)
+  homes    : STMap RegionId s (List UOpId)
+  children : STMap RegionId s (List RegionId)
+
+nodeBoundST : EditST s -> ST s (Bound Definitions)
+nodeBoundST st = readSTRef st.arena.nextNode
+
+regionBoundST : EditST s -> ST s (Bound Regions)
+regionBoundST st = readSTRef st.arena.nextRgn
+
+nodeAtST : EditST s -> UOpId -> ST s (Maybe UOpNode)
+nodeAtST st = lookupNodeST st.arena
+
+regionAtST : EditST s -> RegionId -> ST s (Maybe RegionNode)
+regionAtST st = lookupRegionST st.arena
+
+usersOfST : EditST s -> UOpId -> ST s (List UOpId)
+usersOfST st at = lookupNatMapOr st.users at [] >>= filterListST (containsST st.arena.nodeMap)
+
+unlinkSlot : Id space -> Maybe (List (Id space)) -> Maybe (List (Id space))
+unlinkSlot _ Nothing = Nothing
+unlinkSlot u (Just xs) = Just (filter (\x => not (x == u)) xs)
+
+storeNode : EditST s -> Maybe RegionId -> UOpNode -> ST s ()
+storeNode st old n = do
+  unlessST (old == Just n.home) $ do
+    whenJustST old (\r => modifyST st.homes r (unlinkSlot n.nodeId))
+    consNatMap st.homes n.home n.nodeId
+  Tail.Loop.putNodeST st.arena n
+
+insertNode : EditST s -> UOpNode -> ST s ()
+insertNode st n = indexReaders st.users n >> storeNode st Nothing n
+
+putNodeST : EditST s -> UOpNode -> ST s ()
+putNodeST st nd = do
+  Just old <- lookupNodeST st.arena nd.nodeId | Nothing => insertNode st nd
+  unlessST (old.src == nd.src) $ do
+    forEachST old.src (\v => modifyST st.users v (unlinkSlot old.nodeId))
+    indexReaders st.users nd
+  storeNode st (Just old.home) nd
+
+putRgnST : EditST s -> RegionNode -> ST s ()
+putRgnST st rn = do
+  old <- lookupRegionST st.arena rn.rgnId
+  let parent = old >>= (.parent)
+  unlessST (parent == rn.parent) $ do
+    whenJustST parent (\p => modifyST st.children p (unlinkSlot rn.rgnId))
+    whenJustST rn.parent (\p => consNatMap st.children p rn.rgnId)
+  Tail.Loop.putRegionST st.arena rn
+
+initEditST : FnGraph -> ST s (EditST s)
+initEditST fg = do
+  arena <- loadFnArenaST fg
+  st <- MkEditST arena <$> newSTNatMap !(readSTRef arena.nextNode)
+                       <*> newSTNatMap !(readSTRef arena.nextRgn)
+                       <*> newSTNatMap !(readSTRef arena.nextRgn)
+  forEachST fg.nodes (\nd => indexReaders st.users nd >> consNatMap st.homes nd.home nd.nodeId)
+  forEachST fg.regions (\rn => whenJustST rn.parent (\p => consNatMap st.children p rn.rgnId))
+  pure st
+
+freshNodeIdST : EditST s -> ST s UOpId
+freshNodeIdST st = allotST st.arena.nextNode
+
+freshRgnIdST : EditST s -> ST s RegionId
+freshRgnIdST st = allotST st.arena.nextRgn
+
+numberClone : EditST s -> STMap UOpId s UOpId -> UOpId -> ST s ()
+numberClone st = numberValueST st.arena.nextNode
+
+freshStmtNodeST : EditST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                  {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
+                  {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
+freshStmtNodeST st ty home srcs ins {ok} = do
+  nid <- freshNodeIdST st
+  insertNode st (mkStmtNode nid ty home srcs ins {ok}).node
+  pure nid
+
+freshTermNodeST : EditST s -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                  {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
+                  {auto 0 arity : Fits ins xs} -> ST s UOpId
+freshTermNodeST st home srcs ins {ok} = do
+  nid <- freshNodeIdST st
+  insertNode st (mkTermNode nid home srcs ins {ok}).node
+  pure nid
+
+delNodesST : EditST s -> List UOpId -> ST s ()
+delNodesST st ids = forEachST ids (deleteNodeST st.arena)
+
+delRgnsST : EditST s -> List RegionId -> ST s ()
+delRgnsST st ids = forEachST ids (deleteRegionST st.arena)
+
+materializeBodyST : EditST s -> ST s (List UOpNode, List RegionNode)
+materializeBodyST st = map (\fg => (fg.nodes, fg.regions)) (freezeFnArenaST st.arena)
+
+fullDropsST : EditST s -> ST s Nat
+fullDropsST st = foldIdMap (\i, _, nd => case nd.instr of InstDrop DropFull => S i; _ => i) 0 st.arena.nodeMap
+
+remapIdsST : STMap UOpId s UOpId -> List UOpId -> ST s (List UOpId)
+remapIdsST nm = mapListST (\u => lookupNatMapOr nm u u)
+
+lookupNodesST : EditST s -> List UOpId -> ST s (List UOpNode)
+lookupNodesST st = map reverse . foldListST (\ns, u => map (maybe ns (:: ns)) (nodeAtST st u)) []
+
+subtreeST : EditST s -> Bound Regions -> List RegionId -> ST s (Maybe (VisitedView RegionId s, List RegionNode))
+subtreeST st cap roots = do
+  found <- newSTRef (the (List RegionNode) [])
+  res <- visitOnceCheckedST cap roots (\r => do
+    Just rn <- lookupRegionST st.arena r | Nothing => pure []
+    modifySTRef found (rn ::)
+    lookupNatMapOr st.children r [])
+  case res of
+    Left _ => pure Nothing
+    Right inside => map (\rs => Just (inside, sortBy (\a, b => compare a.rgnId b.rgnId) rs)) (readSTRef found)
+
+regionNodesST : EditST s -> List RegionNode -> ST s (List UOpNode)
+regionNodesST st regions = do
+  ns <- foldListST (\acc, r => map (++ acc) (lookupNatMapOr st.homes r.rgnId [])) [] regions
+  lookupNodesST st (sort ns)
+
+makeCloneBitsST : Bound Definitions -> List UOpId -> List UOpNode -> ST s (STSet UOpId s)
+makeCloneBitsST nCap ids nds = do
+  bs <- newSTBitSet nCap; forEachST ids (setBitST bs); forEachST nds (\n => setBitST bs n.nodeId); pure bs
+
+editKnownTagST : LayoutTable -> EditST s -> Nat -> RegionId -> UOpId -> ST s (Maybe KnownTag)
+editKnownTagST layouts st = inferKnownTagST layouts st.arena.nodeMap st.arena.argMap st.arena.rgnMap
+
+isFieldConsumeOp : Instruction -> Bool
+isFieldConsumeOp ins@(InstAlloc _) = instrRetainsInSlot ins
+isFieldConsumeOp InstWhere         = True
+isFieldConsumeOp (InstGuard _ _ _) = True
+isFieldConsumeOp (InstExtCall _)   = True
+isFieldConsumeOp (InstLambda _ _)  = False
+isFieldConsumeOp (InstHole h)      = case h of HoleFill => True; _ => False
+isFieldConsumeOp InstDup           = False
+isFieldConsumeOp (InstFrameOp _ _) = False
+isFieldConsumeOp (InstSync _)      = False
+isFieldConsumeOp (InstShuffle _)   = False
+isFieldConsumeOp ins               = case (instrProps ins).memory of IMemPure => False; _ => True
+
+isCellBarrier : UOpId -> UOpNode -> Bool
+isCellBarrier xId nd = not (null (childRegionsOfNode nd)) || (elem xId nd.src && (nd.op == OpDup || isFieldConsumeOp nd.instr))
+
+fieldIdxOfCellST : EditST s -> UOpId -> KnownTag -> UOpId -> ST s (Maybe (Nat, Ty))
+fieldIdxOfCellST st xId kt uid = map (\mnd => mnd >>= (\nd => case (nd.instr, nd.src) of
+  (InstField sid cid fi, [c]) => if c == xId && sid == kt.sumId && cid == kt.ctorId then Just (fi, nd.ty) else Nothing
+  _ => Nothing)) (nodeAtST st uid)
+
+absorbReversedST : LayoutTable -> EditST s -> UOpId -> KnownTag -> List UOpId -> ST s (List FieldTransfer)
+absorbReversedST layouts st xId kt preRev = do
+  blocked <- newSTBitSet (length (ctorFields kt.ctor))
+  walk blocked preRev []
+  where
+    walk : STBitSet s -> List UOpId -> List FieldTransfer -> ST s (List FieldTransfer)
+    walk _ [] acc = pure acc
+    walk blocked (uid :: rest) acc = do
+      Just nd <- nodeAtST st uid | Nothing => pure acc
+      False <- pure (isCellBarrier xId nd) | True => pure acc
+      case (nd.instr, nd.src) of
+        (InstDup, [v]) => do
+          Just (i, ty) <- fieldIdxOfCellST st xId kt v | Nothing => walk blocked rest acc
+          used <- testBitST blocked i
+          setBitST blocked i
+          walk blocked rest (if used || not (isTrackedLayoutTy ty layouts) then acc else Transfer i v uid :: acc)
+        _ => do
+          whenST (isFieldConsumeOp nd.instr) $ forEachST nd.src (\v =>
+            whenJustST !(fieldIdxOfCellST st xId kt v) (\p => setBitST blocked (fst p)))
+          walk blocked rest acc
+
+anchoredFieldsOfCellST : EditST s -> UOpId -> KnownTag -> List UOpId -> ST s (STNatMap s UOpId)
+anchoredFieldsOfCellST st xId kt preKeep = do
+  ex <- newSTNatMap (S (foldl (\m, sl => max m sl.logicalIdx) 0 (ctorFields kt.ctor)))
+  forEachST preKeep (\s => whenJustST !(fieldIdxOfCellST st xId kt s) (\(fi, _) => insertST ex fi s))
+  pure ex
+
+emitHotUnpackPrefixST : LayoutTable -> UOpId -> KnownTag -> List FieldTransfer ->
+                        STNatMap s UOpId -> RegionId -> EditST s -> ST s (UOpId, List UOpId)
+emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
+  loads <- newSTVec 8
+  drops <- newSTVec 8
+  grants <- mapListST (\sl => do
+    Nothing <- pure (transferred sl.logicalIdx absorbed) | Just u => pure u
+    v <- case !(lookupST existing sl.logicalIdx) of
+      Just u => pure u
+      Nothing => do
+        u <- freshStmtNodeST st sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx) {result = Refl}
+        ignore (pushSTVec loads u)
+        pure u
+    drop <- freshStmtNodeST st TUnit hotR [v] (InstDrop DropFull)
+    ignore (pushSTVec drops drop)
+    pure v) (transferSlots layouts kt)
+  tok <- freshStmtNodeST st TReuseTok hotR (xId :: grants) (InstReset (TakeFields kt.sumId kt.ctorId))
+  ls <- toListSTVec loads
+  ds <- toListSTVec drops
+  pure (tok, ls ++ (tok :: ds))
+
+emitColdUnsharePrefixST : UOpId -> List FieldTransfer -> RegionId -> EditST s -> ST s (List UOpId)
+emitColdUnsharePrefixST xId absorbed coldR st = do
+  copies <- mapListST (\x => freshStmtNodeST st TUnit coldR [x.projectionId] InstDup) absorbed
+  unshare <- freshStmtNodeST st TUnit coldR [xId] (InstDrop DropUnshare)
+  pure (copies ++ [unshare])
+
+visitSlice : EditST s -> RegionId -> List UOpId -> (UOpNode -> ST s ()) -> ST s (Maybe (VisitedView UOpId s))
+visitSlice st curR roots visit = do
+  cap <- readSTRef st.arena.nextNode
+  res <- visitOnceCheckedST cap roots (\u => do
+    whenJustST !(lookupNodeST st.arena u) visit
+    deps <- lookupNatMapOr st.users u []
+    filterListST (\v => map (maybe False (\n => n.home == curR && floatingRecipe n)) (lookupNodeST st.arena v)) deps)
+  pure (either (const Nothing) Just res)
+
+record TailPlan where
+  constructor SealedTail
+  owner     : RegionId
+  remaining : List (Nat, RegionId)
+  rest      : List UOpId
+  final     : UOpId
+  moved     : List UOpNode
+  children  : List RegionId
+
+planTailST : EditST s -> RegionNode -> List UOpId -> List UOpId ->
+             Maybe UOpId -> ST s (Maybe TailPlan)
+planTailST st rn keep post param = do
+  let roots = rn.term :: post
+  moving <- newSTRef (the (List UOpNode) [])
+  Just moved <- visitSlice st rn.rgnId (maybe roots (:: roots) param) (\n => modifySTRef moving (n ::)) | Nothing => pure Nothing
+  True <- allListST (\u => not <$> memberVisited moved u) keep | False => pure Nothing
+  nodes <- readSTRef moving
+  let cut = minus (length rn.stmts) (length post)
+      tailDecls = mapMaybe (\(pos, r) => if pos >= cut then Just (minus pos cut, r) else Nothing) rn.decls
+      kids = map snd tailDecls ++ concatMap childRegionsOfNode nodes
+  cap <- regionBoundST st
+  True <- closed moved kids cap nodes | False => pure Nothing
+  pure (Just (SealedTail rn.rgnId tailDecls post rn.term nodes kids))
+  where
+    below : List RegionId -> Bound Regions -> RegionId -> ST s Bool
+    below kids cap atR =
+      ifST (atR == rn.rgnId) (pure False) $
+        anyListST (\k => ifST (k == rn.rgnId) (pure False)
+          (map (== AncestorFound) (checkRegionAncestorST cap (lookupRegionST st.arena) atR k))) kids
+
+    checkUses : VisitedView UOpId s -> List RegionId -> Bound Regions -> List UOpId -> ST s Bool
+    checkUses _ _ _ [] = pure True
+    checkUses moved kids cap (u :: us) = do
+      ifST !(memberVisited moved u) (checkUses moved kids cap us) $ do
+        Just user <- nodeAtST st u | Nothing => checkUses moved kids cap us
+        let False = user.home == rn.rgnId | True => pure False
+        True <- below kids cap user.home | False => pure False
+        checkUses moved kids cap us
+
+    closed : VisitedView UOpId s -> List RegionId -> Bound Regions -> List UOpNode -> ST s Bool
+    closed _ _ _ [] = pure True
+    closed moved kids cap (n :: ns) = do
+      uses <- lookupNatMapOr st.users n.nodeId []
+      True <- checkUses moved kids cap uses | False => pure False
+      closed moved kids cap ns
+
+directReturnTailST : EditST s -> TailPlan -> UOpId -> ST s (Maybe UOpId)
+directReturnTailST st tail resId =
+  if not (null tail.rest && null tail.remaining && null tail.children) then pure Nothing else do
+    mTerm <- nodeAtST st tail.final
+    pure (case mTerm of
+      Just tn => if tn.instr == InstReturn && tn.src == [resId] then Just tail.final else Nothing
+      Nothing => Nothing)
+
+moveTailToJoinST : TailPlan -> RegionId -> Maybe (UOpId, BlockArg) -> EditST s -> ST s ()
+moveTailToJoinST plan joinR param st = do
+  forEachST plan.moved (\n => storeNode st (Just n.home) (rehomeNode joinR n))
+  forEachST plan.children (\rid => whenJustST !(lookupRegionST st.arena rid) (\cr => putRgnST st ({ parent := Just joinR } cr)))
+  whenJustST param (\(old, new) =>
+    forEachST !(lookupNatMapOr st.users old []) (\u =>
+      whenJustST !(lookupNodeST st.arena u) (\nd =>
+        putNodeST st (withNodeSrc nd (remapSrc (\v => if v == old then new.argId else v) nd.src)))))
+  putRgnST st (MkRegionNode joinR (Just plan.owner) RgnJoin (maybe [] (\(_, v) => [v]) param) plan.remaining plan.rest plan.final)
+
+branchAt : RegionNode -> TailPlan -> List UOpId -> RegionId -> UOpId -> UOpId -> RegionNode
+branchAt rn plan kept joinR probe sw =
+  let cut = minus (length rn.stmts) (length plan.rest)
+      prior = takeWhile (\(pos, _) => pos < cut) rn.decls
+      start = retainBindings ({decls := prior} rn) kept
+  in {decls $= (++ [(length kept, joinR)]), stmts $= (++ [probe]), term := sw} start
 
 isSafeFlatStmt : UOpId -> UOpNode -> Bool
 isSafeFlatStmt xId nd = nd.op /= OpReset && not (elem xId nd.src) && null (childRegionsOfNode nd)

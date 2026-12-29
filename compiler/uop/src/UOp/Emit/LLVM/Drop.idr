@@ -166,6 +166,13 @@ record ReleaseArm where
   hasManaged : Bool
   ctorIds    : List Nat
 
+-- Collapse all three heap-array constructors onto a single element-type query.
+arrayElemTy : Ty -> Maybe Ty
+arrayElemTy (TIOArray el)  = Just el
+arrayElemTy (TArray _ el)  = Just el
+arrayElemTy (TLArray _ el) = Just el
+arrayElemTy _              = Nothing
+
 slotDropTargetKey : ModCtx s -> Ty -> ST s DropTargetKey
 slotDropTargetKey mod ty = case ty of
   TSum sid => case findSum sid mod.layouts of
@@ -176,19 +183,15 @@ slotDropTargetKey mod ty = case ty of
           Right pf => KeyLeafSum pf.nonNull pf.align (immediateLimit si.repr) <$> leafFreeMode mod si
         else pure (KeyExact ty)
     Nothing => do recordError mod (ErrOpenType ty); pure (KeyExact ty)
-  TBuffer      => pure (KeyLeafMaybeCell wordBytes)
-  TIOArray el  => arrayKey el
-  TArray _ el  => arrayKey el
-  TLArray _ el => arrayKey el
-  TIORef el    => pure (if isTrackedLayoutTy el mod.layouts then KeyExact ty else KeyLeafRef (refBytes (slotLayout mod.layouts el)))
-  _            => pure (KeyExact ty)
-  where
-    arrayKey : Ty -> ST s DropTargetKey
-    arrayKey el =
+  TBuffer   => pure (KeyLeafMaybeCell wordBytes)
+  TIORef el => pure (if isTrackedLayoutTy el mod.layouts then KeyExact ty else KeyLeafRef (refBytes (slotLayout mod.layouts el)))
+  _ => case arrayElemTy ty of
+    Just el =>
       if isTrackedLayoutTy el mod.layouts then pure (KeyExact ty)
       else case ptrFactsChecked mod ty of
         Left err => recordError mod err >> pure (KeyExact ty)
         Right pf => pure (KeyLeafMaybeCell pf.align)
+    Nothing => pure (KeyExact ty)
 
 ctorManagedKeys : ModCtx s -> CtorLayout -> ST s (List SlotReleaseKey)
 ctorManagedKeys mod cl = go (ctorFields cl) []
@@ -336,13 +339,9 @@ dropTyAt _ _ _ ctx val mode TBig = dropIfNonZero ctx mode val $
 dropTyAt _ _ _ ctx val mode TStr      = dropManagedCell ctx mode val (freeCell ctx val FreeStr)
 dropTyAt _ _ _ _   _   DropSlot TReuseTok = pure ()
 dropTyAt _ _ _ ctx val mode TReuseTok = dropManagedCell ctx mode val (freeCell ctx val FreeToken)
-dropTyAt bound acc sink ctx val mode ty@(TIOArray el) =
-  dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
-dropTyAt bound acc sink ctx val mode ty@(TArray _ el) =
-  dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
-dropTyAt bound acc sink ctx val mode ty@(TLArray _ el) =
-  dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
-dropTyAt _ _ _ ctx val mode ty = whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropManagedCell ctx mode val (freeCell ctx val FreeToken))
+dropTyAt bound acc sink ctx val mode ty = case arrayElemTy ty of
+  Just el => dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
+  Nothing => whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropManagedCell ctx mode val (freeCell ctx val FreeToken))
 
 dropValue : Sink s -> EmitCtx s -> LlvmVal -> Ty -> DropKind -> ST s ()
 dropValue _ ctx val ty DropToken      = whenST (isTrackedLayoutTy ty ctx.mod.layouts || ty == TReuseTok) (freeCell ctx val FreeToken)
@@ -508,12 +507,6 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
             addPhiIncoming cellPhi cell goBB; addPhiIncoming pushedPhi pushed goBB
             emitCondBr ctx isSelf loopBB otherBB; setInsertPoint ctx otherBB
             resume ctx (Stored fnVal) [cell, pushed]
-  let stepDirect : Nat -> LlvmVal -> LlvmVal -> ST s ()
-      stepDirect target cell pushed =
-        if target == si.sumId then do
-          bb <- getInsertBlock ctx
-          addPhiIncoming cellPhi cell bb; addPhiIncoming pushedPhi pushed bb; emitBr ctx loopBB
-        else resume ctx (Fixed target) [cell, pushed]
   let finishCursor : Cursor -> ST s ()
       finishCursor (MkCursor ncS nsS npS) = do
         nc <- loadAt ctx lPtr ncS 0 0; ns <- mapStored nsS (\slot => loadAt ctx lPtr slot 0 0)
@@ -521,7 +514,6 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
         tailOrPop has ns nc np
   cursorFreePool <- newMergePool {k = CellFreeMode} {v = STBlock s}
   singleTailPool <- newMergePool {k = (CellFreeMode, Nat)} {v = (STBlock s, STPhi s, STPhi s, STPhi s, LlvmVal, LlvmVal, LlvmVal)}
-  pairTailPool   <- newMergePool {k = (CellFreeMode, Nat, Nat)} {v = (STBlock s, STPhi s, STPhi s, STPhi s, STPhi s, LlvmVal, LlvmVal, LlvmVal, LlvmVal)}
   cursorFinishRef <- newSTRef (the (Maybe (STBlock s, Cursor)) Nothing)
   let getCursorFree : Cursor -> CellFreeMode -> ST s (STBlock s)
       getCursorFree cursor fm = do
@@ -539,43 +531,21 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
         curBB <- getInsertBlock ctx
         addPhiIncoming dP cond curBB; addPhiIncoming cP cellVal curBB; addPhiIncoming pP pushedVal curBB
         emitBr ctx bb
-  let branchPairTail : CellFreeMode -> Nat -> Nat -> LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
-      branchPairTail fm s1 s2 d1 fv1 d2 fv2 = do
-        (bb, d1P, v1P, d2P, v2P, _, _, _, _) <- internMerge pairTailPool (fm, s1, s2) $ do
-          bb <- mkBB ctx ("free.pair." ++ freeTag fm ++ ".s" ++ show s1 ++ "_" ++ show s2)
-          (d1P, d1V) <- createPhiIn ctx bb lI1 "fp.d1"; (v1P, v1V) <- createPhiIn ctx bb lPtr "fp.v1"
-          (d2P, d2V) <- createPhiIn ctx bb lI1 "fp.d2"; (v2P, v2V) <- createPhiIn ctx bb lPtr "fp.v2"
-          pure (bb, d1P, v1P, d2P, v2P, d1V, v1V, d2V, v2V)
-        curBB <- getInsertBlock ctx
-        addPhiIncoming d1P d1 curBB; addPhiIncoming v1P fv1 curBB
-        addPhiIncoming d2P d2 curBB; addPhiIncoming v2P fv2 curBB
-        emitBr ctx bb
-  let emitPairBody : Bool -> CellFreeMode -> Nat -> Nat -> LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
-      emitPairBody multiArm fm s1 s2 d1 fv1 d2 fv2 =
-        ifST (s1 == s2)
-          (do c1 <- emitSelect ctx d1 fv1 nullPtr
-              d2BB <- mkBB ctx "scc.d2"; spBB <- mkBB ctx "scc.sp"; doneBB <- mkBB ctx "scc.done"
-              curBB <- getInsertBlock ctx; emitCondBr ctx d2 d2BB doneBB; setInsertPoint ctx d2BB
-              has1 <- emitICmp ctx "ne" c1 nullPtr; emitCondBr ctx has1 spBB doneBB; setInsertPoint ctx spBB
-              pushRelease ctx c1 (stepOf shape s1); more <- emitBinOpFlags ctx "add" "nuw" initPushed (ci64 1)
-              spEndBB <- getInsertBlock ctx; emitBr ctx doneBB; setInsertPoint ctx doneBB
-              (nextPhi, nextCell) <- createPhi ctx lPtr "scc.nx"; (pushPhi, nextPushed) <- createPhi ctx lI64 "scc.np"
-              addPhiIncoming nextPhi c1 curBB; addPhiIncoming pushPhi initPushed curBB
-              addPhiIncoming nextPhi fv2 d2BB; addPhiIncoming pushPhi initPushed d2BB
-              addPhiIncoming nextPhi fv2 spEndBB; addPhiIncoming pushPhi more spEndBB
-              hasNext <- emitICmp ctx "ne" nextCell nullPtr
-              ifST multiArm (branchSingleTail fm s2 hasNext nextCell nextPushed)
-                (emitCellFree ctx curCell fm >> tailOrPop hasNext (Fixed s2) nextCell nextPushed))
-          (do emitCellFree ctx curCell fm
-              d2BB <- mkBB ctx "scc.d2"; not2BB <- mkBB ctx "scc.nd2"; bothBB <- mkBB ctx "scc.both"
-              only2BB <- mkBB ctx "scc.o2"; only1BB <- mkBB ctx "scc.o1"; noneBB <- mkBB ctx "scc.none"
-              emitCondBr ctx d2 d2BB not2BB; setInsertPoint ctx d2BB; emitCondBr ctx d1 bothBB only2BB
-              setInsertPoint ctx bothBB; pushRelease ctx fv1 (stepOf shape s1)
-              stepDirect s2 fv2 !(emitBinOpFlags ctx "add" "nuw" initPushed (ci64 1))
-              setInsertPoint ctx only2BB; stepDirect s2 fv2 initPushed
-              setInsertPoint ctx not2BB; emitCondBr ctx d1 only1BB noneBB
-              setInsertPoint ctx only1BB; stepDirect s1 fv1 initPushed
-              setInsertPoint ctx noneBB; addPhiIncoming popPushedPhi initPushed noneBB; emitBr ctx popOrRetBB)
+  let emitSamePairBody : Bool -> CellFreeMode -> Nat -> LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
+      emitSamePairBody multiArm fm s2 d1 fv1 d2 fv2 = do
+        c1 <- emitSelect ctx d1 fv1 nullPtr
+        d2BB <- mkBB ctx "scc.d2"; spBB <- mkBB ctx "scc.sp"; doneBB <- mkBB ctx "scc.done"
+        curBB <- getInsertBlock ctx; emitCondBr ctx d2 d2BB doneBB; setInsertPoint ctx d2BB
+        has1 <- emitICmp ctx "ne" c1 nullPtr; emitCondBr ctx has1 spBB doneBB; setInsertPoint ctx spBB
+        pushRelease ctx c1 (stepOf shape s2); more <- emitBinOpFlags ctx "add" "nuw" initPushed (ci64 1)
+        spEndBB <- getInsertBlock ctx; emitBr ctx doneBB; setInsertPoint ctx doneBB
+        (nextPhi, nextCell) <- createPhi ctx lPtr "scc.nx"; (pushPhi, nextPushed) <- createPhi ctx lI64 "scc.np"
+        addPhiIncoming nextPhi c1 curBB; addPhiIncoming pushPhi initPushed curBB
+        addPhiIncoming nextPhi fv2 d2BB; addPhiIncoming pushPhi initPushed d2BB
+        addPhiIncoming nextPhi fv2 spEndBB; addPhiIncoming pushPhi more spEndBB
+        hasNext <- emitICmp ctx "ne" nextCell nullPtr
+        ifST multiArm (branchSingleTail fm s2 hasNext nextCell nextPushed)
+          (emitCellFree ctx curCell fm >> tailOrPop hasNext (Fixed s2) nextCell nextPushed)
   let runCursor : Bool -> CellFreeMode -> List (Ty, LlvmVal) -> ST s ()
       runCursor multiArm fm fs = do
         cursor@(MkCursor ncS nsS npS) <- cursorFor ctx shape cache
@@ -610,24 +580,15 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
                   (emitCellFree ctx curCell arm.freeMode >> tailOrPop dying (Fixed cSid) fv initPushed))
             (runCursor multiArm arm.freeMode rev)
           Nothing => recordError mod (ErrOpenType (TSum cSid))
-        [(TSum sB, fvB), (TSum sA, fvA)] => case (findSum sA mod.layouts, findSum sB mod.layouts) of
-          (Just csiA, Just csiB) =>
-            ifST (sumHasHeapCell csiA.repr && sumHasHeapCell csiB.repr)
-              (do -- Prefer a self-link as the tail-looped second child.
-                  let ((s1, csi1, fv1), (s2, csi2, fv2)) =
-                        if sA == si.sumId && sB /= si.sumId
-                          then ((sB, csiB, fvB), (sA, csiA, fvA))
-                          else ((sA, csiA, fvA), (sB, csiB, fvB))
-                  d1 <- emitIsDyingSum ctx fv1 csi1; d2 <- emitIsDyingSum ctx fv2 csi2
-                  ifST multiArm
-                    (branchPairTail arm.freeMode s1 s2 d1 fv1 d2 fv2)
-                    (emitPairBody multiArm arm.freeMode s1 s2 d1 fv1 d2 fv2))
+        [(TSum sB, fvB), (TSum sA, fvA)] =>
+          if sA == sB then case findSum sA mod.layouts of
+            Just csi => ifST (sumHasHeapCell csi.repr)
+              (do d1 <- emitIsDyingSum ctx fvA csi; d2 <- emitIsDyingSum ctx fvB csi
+                  emitSamePairBody multiArm arm.freeMode sA d1 fvA d2 fvB)
               (runCursor multiArm arm.freeMode rev)
-          (Nothing, _) => recordError mod (ErrOpenType (TSum sA))
-          (_, Nothing) => recordError mod (ErrOpenType (TSum sB))
+            Nothing => recordError mod (ErrOpenType (TSum sA))
+          else runCursor multiArm arm.freeMode rev
         fs => runCursor multiArm arm.freeMode fs)
-  forEachVecST pairTailPool.items (\((fm, s1, s2), (bb, _, _, _, _, d1, v1, d2, v2)) =>
-    setInsertPoint ctx bb >> emitPairBody True fm s1 s2 d1 v1 d2 v2)
   forEachVecST singleTailPool.items (\((fm, tid), (bb, _, _, _, dV, cV, pV)) =>
     setInsertPoint ctx bb >> emitCellFree ctx curCell fm >> tailOrPop dV (Fixed tid) cV pV)
   mFin <- readSTRef cursorFinishRef
@@ -872,18 +833,15 @@ visitCafAt bound acc td ctx own val (TProd els) = go 0 els
       go (S i) ts
 visitCafAt bound acc td ctx own val (TIORef el) =
   withCafContainer td ctx own "caf.iref" val (TIORef el) el (emitDetachRefSlot ctx val el (\old => visitCafAt bound acc td ctx CafOwned old el))
-visitCafAt bound acc td ctx own val ty@(TIOArray el) =
-  withCafContainer td ctx own "caf.ioa" val ty el
-    (emitCafArrayLoop ctx ArrClearDetach val ty el (\e => visitCafAt bound acc td ctx CafOwned e el))
-visitCafAt bound acc td ctx own val ty@(TArray _ el) =
-  let act = case own of CafOwned => ArrDupDetach; CafBorrowed => ArrWalk
-  in withCafContainer td ctx own "caf.arr" val ty el
-    (emitCafArrayLoop ctx act val ty el (\e => visitCafAt bound acc td ctx own e el))
-visitCafAt bound acc td ctx own val ty@(TLArray _ el) =
-  let act = case own of CafOwned => ArrDupDetach; CafBorrowed => ArrWalk
-  in withCafContainer td ctx own "caf.larr" val ty el
-    (emitCafArrayLoop ctx act val ty el (\e => visitCafAt bound acc td ctx own e el))
-visitCafAt _ _ _ ctx own val ty = whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropCafUnused ctx own val ty)
+visitCafAt bound acc td ctx own val ty = case arrayElemTy ty of
+  Just el =>
+    let (lbl, act) = case ty of
+          TIOArray _ => ("caf.ioa", ArrClearDetach)
+          _ => ("caf.arr", case own of CafOwned => ArrDupDetach; CafBorrowed => ArrWalk)
+        childOwn = case ty of TIOArray _ => CafOwned; _ => own
+    in withCafContainer td ctx own lbl val ty el
+         (emitCafArrayLoop ctx act val ty el (\e => visitCafAt bound acc td ctx childOwn e el))
+  Nothing => whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropCafUnused ctx own val ty)
 
 walkCafSumCell : CafTeardown s -> EmitCtx s -> SumLayoutInfo -> LlvmVal -> STBlock s -> ST s ()
 walkCafSumCell td ctx si cell loopBB = do
@@ -913,7 +871,7 @@ walkCafSumCell td ctx si cell loopBB = do
 public export
 emitReleaseCafRoots : EmitCtx s -> List (LlvmVal, Nat) -> ST s ()
 emitReleaseCafRoots ctx roots = do
-  let lays = ctx.mod.layouts; order = ctx.mod.sumOrder; bound = sumCount lays
+  let lays = ctx.mod.layouts; bound = sumCount lays
   (items, idxTable) <- cafClearPlan ctx.mod roots
   case items of
     [] => forEachST roots (\(cell, sid) => let ty = TSum sid in
