@@ -54,7 +54,7 @@ replacementOf : UOpNode -> List UOpNode -> Maybe PeepExpr
 replacementOf n known = tryPeepNodeWith node id node n n
   where
     node : UOpId -> Maybe UOpNode
-    node u = lookupNode u known
+    node u = find (\n => n.nodeId == u) known
 
 -- A word without a wider word keeps its division unless a shift replaces it.
 -- Every other nonzero divisor has a replacement, and zero never has one.
@@ -127,7 +127,7 @@ holds i = do
   out <- checked targetAppleHost i.graph
   [answer] <- pure (concatMap (.src) (filter (\node => node.instr == InstReturn) i.graph.nodes))
     | _ => Left (Broken (i.graph.fnName ++ " returns no value"))
-  Just root <- pure (lookupNode answer i.graph.nodes)
+  Just root <- pure (find (\n => n.nodeId == answer) i.graph.nodes)
     | Nothing => Left (Broken (i.graph.fnName ++ " returns an argument"))
   expect (i.graph.fnName ++ " was not recognized") True (isJust (replacementOf root i.graph.nodes))
   expect (i.graph.fnName ++ " kept the operation") True (maybe True (\ins => count out ins == 0) i.gone)

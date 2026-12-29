@@ -588,22 +588,6 @@ public export
 argSpec : BlockArg -> (Ty, OwnershipMode)
 argSpec a = (a.argTy, a.argMode)
 
--- Retained for A5's `DirectResult.Certificate` until migrated to `decEq` on `map argSpec`.
-export
-argumentAgreement : (xs, ys : List BlockArg) ->
-                    ErasedDec (map UOp.Arena.argSpec xs = map UOp.Arena.argSpec ys)
-argumentAgreement [] [] = EYes Refl
-argumentAgreement [] (_ :: _) = ENo (\Refl impossible)
-argumentAgreement (_ :: _) [] = ENo (\Refl impossible)
-argumentAgreement (a :: xs) (b :: ys) =
-  case decEqTy a.argTy b.argTy of
-    No bad => ENo (\case Refl => bad Refl)
-    Yes ty => case decEq a.argMode b.argMode of
-      No bad => ENo (\case Refl => bad Refl)
-      Yes mode => case argumentAgreement xs ys of
-        ENo bad => ENo (\case Refl => bad Refl)
-        EYes tail => EYes (cong2 (::) (cong2 MkPair ty mode) tail)
-
 ||| Binder identities are local to their block, the transfer contract is not.
 export
 sameArgumentSpecs : List BlockArg -> List BlockArg -> Bool

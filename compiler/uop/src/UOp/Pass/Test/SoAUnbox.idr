@@ -55,7 +55,7 @@ countDirectScalarIndexes elemTy fg =
       case (n.op, n.src) of
         (OpArrayIndex, arrId :: _) =>
           n.ty == elemTy &&
-          (case lookupNode arrId fg.nodes of
+          (case find (\an => an.nodeId == arrId) fg.nodes of
              Just an => case an.ty of
                           TArray _ et => et == elemTy
                           _           => False

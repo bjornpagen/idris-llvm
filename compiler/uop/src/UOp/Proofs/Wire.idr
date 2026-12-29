@@ -134,8 +134,27 @@ decodeFinTyCanon _ b _ _ eTag eb with (isValidFinBound b)
 
 mutual
   0 decodeTyAccCanon : (bs : List Bits8) -> (acc : SizeAccessible bs) -> Yields (WroteTy bs) (decodeTyAcc bs acc)
+  0 decodeUnaryTyCanon : (mk : Ty -> Ty) -> (tTag : TyTag) ->
+                         (0 encEq : (el : Ty) -> (r : List Bits8) -> encodeTyOnto (mk el) r = tyTagCode tTag :: encodeTyOnto el r) ->
+                         (tag : Bits8) -> (rest : List Bits8) -> (acc : SizeAccessible (tag :: rest)) ->
+                         (0 eTag : tyTagCode tTag = tag) ->
+                         Yields (WroteTy (tag :: rest)) (decodeUnaryTy mk tag rest acc)
+  decodeUnaryTyCanon mk tTag encEq tag rest (Access rec) eTag =
+    andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(el, Element r _), et =>
+    Gave $ rewrite encEq el r in cons eTag et
+
+  0 decodeNatArgTyCanon : (mk : Nat -> Ty -> Ty) -> (tTag : TyTag) ->
+                          (0 encEq : (k : Nat) -> (el : Ty) -> (r : List Bits8) -> encodeTyOnto (mk k el) r = tyTagCode tTag :: (encodeNat k ++ encodeTyOnto el r)) ->
+                          (tag : Bits8) -> (rest : List Bits8) -> (acc : SizeAccessible (tag :: rest)) ->
+                          (0 eTag : tyTagCode tTag = tag) ->
+                          Yields (WroteTy (tag :: rest)) (decodeNatArgTy mk tag rest acc)
+  decodeNatArgTyCanon mk tTag encEq tag rest (Access rec) eTag =
+    andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(k, Element r1 q), en =>
+    andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(el, Element r2 _), et =>
+    Gave $ rewrite encEq k el r2 in cons eTag (trans (cong (encodeNat k ++) et) en)
+
   decodeTyAccCanon [] _ = Failed
-  decodeTyAccCanon (tag :: rest) (Access rec) with (tyTagFromCode tag) proof hit
+  decodeTyAccCanon (tag :: rest) acc@(Access rec) with (tyTagFromCode tag) proof hit
     _ | Nothing = Failed
     _ | Just TyTUnit     = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTUnit hit))
     _ | Just TyTBool     = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTBool hit))
@@ -168,30 +187,13 @@ mutual
     _ | Just TyTClosure =
       andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(_, Element _ _), en =>
       Gave $ cons (tyTagFromCodeCanon tag TyTClosure hit) en
-    _ | Just TyTArray =
-      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(k, Element r1 q), en =>
-      andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTArray hit) (trans (cong (encodeNat k ++) et) en)
-    _ | Just TyTLArray =
-      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(k, Element r1 q), en =>
-      andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTLArray hit) (trans (cong (encodeNat k ++) et) en)
-    _ | Just TyTVec =
-      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(k, Element r1 q), en =>
-      andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTVec hit) (trans (cong (encodeNat k ++) et) en)
-    _ | Just TyTIORef =
-      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTIORef hit) et
-    _ | Just TyTIOArray =
-      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTIOArray hit) et
-    _ | Just TyTMemo =
-      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTMemo hit) et
-    _ | Just TyTHolePtr =
-      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTHolePtr hit) et
+    _ | Just TyTArray   = decodeNatArgTyCanon TArray   TyTArray   (\_, _, _ => Refl) tag rest acc (tyTagFromCodeCanon tag TyTArray hit)
+    _ | Just TyTLArray  = decodeNatArgTyCanon TLArray  TyTLArray  (\_, _, _ => Refl) tag rest acc (tyTagFromCodeCanon tag TyTLArray hit)
+    _ | Just TyTVec     = decodeNatArgTyCanon TVec     TyTVec     (\_, _, _ => Refl) tag rest acc (tyTagFromCodeCanon tag TyTVec hit)
+    _ | Just TyTIORef   = decodeUnaryTyCanon  TIORef   TyTIORef   (\_, _ => Refl)    tag rest acc (tyTagFromCodeCanon tag TyTIORef hit)
+    _ | Just TyTIOArray = decodeUnaryTyCanon  TIOArray TyTIOArray (\_, _ => Refl)    tag rest acc (tyTagFromCodeCanon tag TyTIOArray hit)
+    _ | Just TyTMemo    = decodeUnaryTyCanon  TMemo    TyTMemo    (\_, _ => Refl)    tag rest acc (tyTagFromCodeCanon tag TyTMemo hit)
+    _ | Just TyTHolePtr = decodeUnaryTyCanon  THolePtr TyTHolePtr (\_, _ => Refl)    tag rest acc (tyTagFromCodeCanon tag TyTHolePtr hit)
     _ | Just TyTFin =
       andThen (boundedCanon (decodeBits64LE rest) (decodeBits64LECanon rest)) $ \(b, Element r1 q), en =>
       decodeFinTyCanon tag b r1 q (tyTagFromCodeCanon tag TyTFin hit) en

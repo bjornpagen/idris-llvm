@@ -729,86 +729,86 @@ encodeTyElemsOntoApp (t :: ts) acc =
   rewrite encodeTyElemsOntoApp ts acc in
   encodeTyOntoApp t (encodeTyElemsOnto ts acc)
 
-||| Fuel-free well-founded `Ty` decoder consuming strictly >= 1 byte per `Ty`.
-||| Both `SizeAccessible` and `Subset`'s proof are quantity-0 (erased at runtime),
-||| so decoding a `Ty` is O(|encoded Ty|) without ever scanning the remaining stream.
-public export
-decodeTyAcc : (bs : List Bits8) -> (0 _ : SizeAccessible bs) ->
-              Either WireError (Ty, Subset (List Bits8) (\r => LT (length r) (length bs)))
-public export
-decodeTyListAcc : (n : Nat) -> (bs : List Bits8) -> (0 _ : SizeAccessible bs) ->
-                  Either WireError (List Ty, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+mutual
+  ||| Fuel-free well-founded `Ty` decoder consuming strictly >= 1 byte per `Ty`.
+  ||| Both `SizeAccessible` and `Subset`'s proof are quantity-0 (erased at runtime),
+  ||| so decoding a `Ty` is O(|encoded Ty|) without ever scanning the remaining stream.
+  public export
+  decodeTyAcc : (bs : List Bits8) -> (0 _ : SizeAccessible bs) ->
+                Either WireError (Ty, Subset (List Bits8) (\r => LT (length r) (length bs)))
 
-decodeTyAcc [] _ = Left ErrEOF
-decodeTyAcc (tag :: rest) (Access rec) =
-  case tyTagFromCode tag of
-    Nothing => Left (ErrInvalidTag TagTy tag)
-    Just TyTUnit => Right (TUnit, Element rest (LTESucc reflexive))
-    Just TyTBool => Right (TBool, Element rest (LTESucc reflexive))
-    Just TyTInt =>
-      bindE (decodeTagBound TagWidth widthFromCode rest) $ \(w, Element r1 q1) =>
-      bindE (decodeTagBound TagSigned signedFromCode r1) $ \(s, Element r2 q2) =>
-      Right (TInt w s, Element r2 (transitive q2 (lteSuccRight (lteSuccLeft q1))))
-    Just TyTF64     => Right (TF64, Element rest (LTESucc reflexive))
-    Just TyTChar    => Right (TChar, Element rest (LTESucc reflexive))
-    Just TyTBig     => Right (TBig, Element rest (LTESucc reflexive))
-    Just TyTStr     => Right (TStr, Element rest (LTESucc reflexive))
-    Just TyTBuilder => Right (TBuilder, Element rest (LTESucc reflexive))
-    Just TyTSum =>
-      bindE (decodeNatBound rest) $ \(sid, Element r1 q) =>
-      Right (TSum sid, Element r1 (LTESucc q))
-    Just TyTProd =>
-      bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
-      bindE (decodeTyListAcc n r1 (rec r1 (LTESucc q))) $ \(ts, Element r2 q2) =>
-      Right (TProd ts, Element r2 (LTESucc (transitive q2 q)))
-    Just TyTArray =>
-      bindE (decodeNatBound rest) $ \(rk, Element r1 q) =>
-      bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
-      Right (TArray rk el, Element r2 (transitive p2 (lteSuccRight q)))
-    Just TyTLArray =>
-      bindE (decodeNatBound rest) $ \(rk, Element r1 q) =>
-      bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
-      Right (TLArray rk el, Element r2 (transitive p2 (lteSuccRight q)))
-    Just TyTBuffer => Right (TBuffer, Element rest (LTESucc reflexive))
-    Just TyTIORef =>
-      bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
-      Right (TIORef el, Element r1 (lteSuccRight p1))
-    Just TyTIOArray =>
-      bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
-      Right (TIOArray el, Element r1 (lteSuccRight p1))
-    Just TyTClosure =>
-      bindE (decodeNatBound rest) $ \(cid, Element r1 q) =>
-      Right (TClosure cid, Element r1 (LTESucc q))
-    Just TyTMemo =>
-      bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
-      Right (TMemo el, Element r1 (lteSuccRight p1))
-    Just TyTHolePtr =>
-      bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
-      Right (THolePtr el, Element r1 (lteSuccRight p1))
-    Just TyTReuseTok => Right (TReuseTok, Element rest (LTESucc reflexive))
-    Just TyTF32      => Right (TF32, Element rest (LTESucc reflexive))
-    Just TyTF16      => Right (TF16, Element rest (LTESucc reflexive))
-    Just TyTBF16     => Right (TBF16, Element rest (LTESucc reflexive))
-    Just TyTF8E4M3   => Right (TF8E4M3, Element rest (LTESucc reflexive))
-    Just TyTF8E5M2   => Right (TF8E5M2, Element rest (LTESucc reflexive))
-    Just TyTPacked4 =>
-      bindE (decodeTagBound TagPacked4 packed4FromCode rest) $ \(k, Element r1 q1) =>
-      Right (TPacked4 k, Element r1 (lteSuccRight q1))
-    Just TyTVec =>
-      bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
-      bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
-      Right (TVec n el, Element r2 (transitive p2 (lteSuccRight q)))
-    Just TyTFin =>
-      bindE (decodeBits64LEBound rest) $ \(b, Element r1 q) =>
-      if isValidFinBound b
-        then Right (TFin b, Element r1 (LTESucc q))
-        else Left (ErrNonCanonicalFin b 0)
+  public export
+  decodeTyListAcc : (n : Nat) -> (bs : List Bits8) -> (0 _ : SizeAccessible bs) ->
+                    Either WireError (List Ty, Subset (List Bits8) (\r => LTE (length r) (length bs)))
 
-decodeTyListAcc Z bs _ = Right ([], Element bs reflexive)
-decodeTyListAcc (S n) bs (Access rec) =
-  bindE (decodeTyAcc bs (Access rec)) $ \(t, Element r1 p1) =>
-  bindE (decodeTyListAcc n r1 (rec r1 p1)) $ \(ts, Element r2 q2) =>
-  Right (t :: ts, Element r2 (transitive q2 (lteSuccLeft p1)))
+  public export
+  decodeUnaryTy : (Ty -> Ty) -> (0 tag : Bits8) -> (rest : List Bits8) -> (0 _ : SizeAccessible (tag :: rest)) ->
+                  Either WireError (Ty, Subset (List Bits8) (\r => LT (length r) (length (tag :: rest))))
+  decodeUnaryTy mk _ rest (Access rec) =
+    bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
+    Right (mk el, Element r1 (lteSuccRight p1))
+
+  public export
+  decodeNatArgTy : (Nat -> Ty -> Ty) -> (0 tag : Bits8) -> (rest : List Bits8) -> (0 _ : SizeAccessible (tag :: rest)) ->
+                   Either WireError (Ty, Subset (List Bits8) (\r => LT (length r) (length (tag :: rest))))
+  decodeNatArgTy mk _ rest (Access rec) =
+    bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
+    bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
+    Right (mk n el, Element r2 (transitive p2 (lteSuccRight q)))
+
+  decodeTyAcc [] _ = Left ErrEOF
+  decodeTyAcc (tag :: rest) acc@(Access rec) =
+    case tyTagFromCode tag of
+      Nothing => Left (ErrInvalidTag TagTy tag)
+      Just TyTUnit => Right (TUnit, Element rest (LTESucc reflexive))
+      Just TyTBool => Right (TBool, Element rest (LTESucc reflexive))
+      Just TyTInt =>
+        bindE (decodeTagBound TagWidth widthFromCode rest) $ \(w, Element r1 q1) =>
+        bindE (decodeTagBound TagSigned signedFromCode r1) $ \(s, Element r2 q2) =>
+        Right (TInt w s, Element r2 (transitive q2 (lteSuccRight (lteSuccLeft q1))))
+      Just TyTF64     => Right (TF64, Element rest (LTESucc reflexive))
+      Just TyTChar    => Right (TChar, Element rest (LTESucc reflexive))
+      Just TyTBig     => Right (TBig, Element rest (LTESucc reflexive))
+      Just TyTStr     => Right (TStr, Element rest (LTESucc reflexive))
+      Just TyTBuilder => Right (TBuilder, Element rest (LTESucc reflexive))
+      Just TyTSum =>
+        bindE (decodeNatBound rest) $ \(sid, Element r1 q) =>
+        Right (TSum sid, Element r1 (LTESucc q))
+      Just TyTProd =>
+        bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
+        bindE (decodeTyListAcc n r1 (rec r1 (LTESucc q))) $ \(ts, Element r2 q2) =>
+        Right (TProd ts, Element r2 (LTESucc (transitive q2 q)))
+      Just TyTArray   => decodeNatArgTy TArray tag rest acc
+      Just TyTLArray  => decodeNatArgTy TLArray tag rest acc
+      Just TyTBuffer  => Right (TBuffer, Element rest (LTESucc reflexive))
+      Just TyTIORef   => decodeUnaryTy TIORef tag rest acc
+      Just TyTIOArray => decodeUnaryTy TIOArray tag rest acc
+      Just TyTClosure =>
+        bindE (decodeNatBound rest) $ \(cid, Element r1 q) =>
+        Right (TClosure cid, Element r1 (LTESucc q))
+      Just TyTMemo    => decodeUnaryTy TMemo tag rest acc
+      Just TyTHolePtr => decodeUnaryTy THolePtr tag rest acc
+      Just TyTReuseTok => Right (TReuseTok, Element rest (LTESucc reflexive))
+      Just TyTF32      => Right (TF32, Element rest (LTESucc reflexive))
+      Just TyTF16      => Right (TF16, Element rest (LTESucc reflexive))
+      Just TyTBF16     => Right (TBF16, Element rest (LTESucc reflexive))
+      Just TyTF8E4M3   => Right (TF8E4M3, Element rest (LTESucc reflexive))
+      Just TyTF8E5M2   => Right (TF8E5M2, Element rest (LTESucc reflexive))
+      Just TyTPacked4 =>
+        bindE (decodeTagBound TagPacked4 packed4FromCode rest) $ \(k, Element r1 q1) =>
+        Right (TPacked4 k, Element r1 (lteSuccRight q1))
+      Just TyTVec => decodeNatArgTy TVec tag rest acc
+      Just TyTFin =>
+        bindE (decodeBits64LEBound rest) $ \(b, Element r1 q) =>
+        if isValidFinBound b
+          then Right (TFin b, Element r1 (LTESucc q))
+          else Left (ErrNonCanonicalFin b 0)
+
+  decodeTyListAcc Z bs _ = Right ([], Element bs reflexive)
+  decodeTyListAcc (S n) bs (Access rec) =
+    bindE (decodeTyAcc bs (Access rec)) $ \(t, Element r1 p1) =>
+    bindE (decodeTyListAcc n r1 (rec r1 p1)) $ \(ts, Element r2 q2) =>
+    Right (t :: ts, Element r2 (transitive q2 (lteSuccLeft p1)))
 
 public export
 decodeTy : List Bits8 -> Either WireError (Ty, List Bits8)

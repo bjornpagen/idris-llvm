@@ -3,6 +3,7 @@
 ||| Whole-array escapes, effect barriers and invalid uses of borrowed views.
 module UOp.Pass.Test.SoAUnbox.Escapes
 
+import Data.List
 import Data.Maybe
 import UOp.Arena
 import UOp.Bits
@@ -113,7 +114,7 @@ checkEscapes decline grid = do
     refused name op m = case verifyModule PhPostDefunc noImports m of
       Left (ErrInFunction fn (ErrTypeMismatch u _)) => do
         f <- findFn fn m
-        Just n <- pure (lookupNode u f.nodes) | Nothing => Left (Broken ("unknown operand in " ++ name))
+        Just n <- pure (find (\x => x.nodeId == u) f.nodes) | Nothing => Left (Broken ("unknown operand in " ++ name))
         assertEq ("rejected " ++ name) (m.entryName,op) (fn,n.op)
       Left e => Left (Refused ("unrelated refusal for " ++ name) e)
       Right _ => Left (Broken ("admitted " ++ name))
