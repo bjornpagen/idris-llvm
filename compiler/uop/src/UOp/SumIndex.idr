@@ -323,14 +323,14 @@ ifKey False _ y = y
 ifKeyCong True  _ _  = Refl
 ifKeyCong False _ eq = eq
 
-0 stLookupStepL : compareNat q k = LT -> stLookup q (STNode c k v l r) = stLookup q l
-stLookupStepL h = rewrite h in Refl
+0 stLookupOrdL : compareNat q k = LT -> stLookupOrd (compareNat q k) q v l r = stLookup q l
+stLookupOrdL h = rewrite h in Refl
 
-0 stLookupStepE : compareNat q k = EQ -> stLookup q (STNode c k v l r) = Just v
-stLookupStepE h = rewrite h in Refl
+0 stLookupOrdE : compareNat q k = EQ -> stLookupOrd (compareNat q k) q v l r = Just v
+stLookupOrdE h = rewrite h in Refl
 
-0 stLookupStepG : compareNat q k = GT -> stLookup q (STNode c k v l r) = stLookup q r
-stLookupStepG h = rewrite h in Refl
+0 stLookupOrdG : compareNat q k = GT -> stLookupOrd (compareNat q k) q v l r = stLookup q r
+stLookupOrdG h = rewrite h in Refl
 
 ||| Linear row lookup matching `UOp.Types.lookupSum` on `rowsToSums`.
 public export
@@ -412,13 +412,13 @@ stNodeEqL c k k' q v v' l l' r ltKK' ih = go (compareNat q k') Refl
   where
     0 go : (ord : Ordering) -> (0 cmpQ : compareNat q k' = ord) ->
            stLookup q (STNode c k' v' l' r) = ifKey (k == q) (Just v) (stLookup q (STNode c k' v' l r))
-    go LT cmpQ = trans (stLookupStepL cmpQ) (trans ih (ifKeyCong (k == q) (Just v) (sym (stLookupStepL cmpQ))))
+    go LT cmpQ = trans (stLookupOrdL cmpQ) (trans ih (ifKeyCong (k == q) (Just v) (sym (stLookupOrdL cmpQ))))
     go EQ cmpQ =
       let notEQ = \e => succNotLTEpred (replace {p = \w => LT w k'} (trans e (compareSame q k' cmpQ)) ltKK')
-      in trans (stLookupStepE cmpQ) (rewrite natNeqBoolFalse k q notEQ in sym (stLookupStepE cmpQ))
+      in trans (stLookupOrdE cmpQ) (rewrite natNeqBoolFalse k q notEQ in sym (stLookupOrdE cmpQ))
     go GT cmpQ =
       let notEQ = \e => succNotLTEpred (ltTrans ltKK' (replace {p = \w => LT k' w} (sym e) (compareGreater q k' cmpQ)))
-      in trans (stLookupStepG cmpQ) (rewrite natNeqBoolFalse k q notEQ in sym (stLookupStepG cmpQ))
+      in trans (stLookupOrdG cmpQ) (rewrite natNeqBoolFalse k q notEQ in sym (stLookupOrdG cmpQ))
 
 0 stNodeEqR : (c : RBColor) -> (k, k', q : Nat) -> (v, v' : a) -> (l, r, r' : SumTree a) ->
               (0 gtKK' : LT k' k) ->
@@ -430,11 +430,11 @@ stNodeEqR c k k' q v v' l r r' gtKK' ih = go (compareNat q k') Refl
            stLookup q (STNode c k' v' l r') = ifKey (k == q) (Just v) (stLookup q (STNode c k' v' l r))
     go LT cmpQ =
       let notEQ = \e => succNotLTEpred (ltTrans (compareLess q k' cmpQ) (replace {p = \w => LT k' w} e gtKK'))
-      in trans (stLookupStepL cmpQ) (rewrite natNeqBoolFalse k q notEQ in sym (stLookupStepL cmpQ))
+      in trans (stLookupOrdL cmpQ) (rewrite natNeqBoolFalse k q notEQ in sym (stLookupOrdL cmpQ))
     go EQ cmpQ =
       let notEQ = \e => succNotLTEpred (replace {p = \w => LT k' w} (trans e (compareSame q k' cmpQ)) gtKK')
-      in trans (stLookupStepE cmpQ) (rewrite natNeqBoolFalse k q notEQ in sym (stLookupStepE cmpQ))
-    go GT cmpQ = trans (stLookupStepG cmpQ) (trans ih (ifKeyCong (k == q) (Just v) (sym (stLookupStepG cmpQ))))
+      in trans (stLookupOrdE cmpQ) (rewrite natNeqBoolFalse k q notEQ in sym (stLookupOrdE cmpQ))
+    go GT cmpQ = trans (stLookupOrdG cmpQ) (trans ih (ifKeyCong (k == q) (Just v) (sym (stLookupOrdG cmpQ))))
 
 0 stInsertGoLookup : (k : Nat) -> (v : a) -> (t, t' : SumTree a) ->
                      (0 bst : BST t) -> stInsertGo k v t = Right t' ->
