@@ -25,8 +25,14 @@ streamCap : Nat
 streamCap = 65536
 
 export
+parentDirOf : String -> String
+parentDirOf path = case break (== '/') (reverse (unpack path)) of
+  (_, '/' :: revDir) => let d = pack (reverse revDir) in if d == "" then "/" else d
+  _ => "."
+
+export
 fillBuf : Buffer -> Int -> List Bits8 -> IO ()
-fillBuf _ _ []            = pure ()
+fillBuf _ _ [] = pure ()
 fillBuf buf idx (b :: bs) = setBits8 buf idx b >> fillBuf buf (idx + 1) bs
 
 -- Structural Nat bound ensures totality even on adversarial zero-progress FDs.
@@ -38,11 +44,8 @@ readExact h buf off rem = go rem off rem
     go _ _ Z = pure (Right True)
     go Z _ (S _) = pure (Right False)
     go (S f) pos left = do
-      Right got <- readBufferData h buf (cast pos) (cast left)
-        | Left err => pure (Left err)
-      if got <= 0 || cast got > left
-        then pure (Right False)
-        else go f (pos + cast got) (minus left (cast got))
+      Right got <- readBufferData h buf (cast pos) (cast left) | Left err => pure (Left err)
+      if got <= 0 || cast got > left then pure (Right False) else go f (pos + cast got) (minus left (cast got))
 
 export
 writeExact : File -> Buffer -> (off, rem : Nat) -> IO (Either FileError ())
@@ -51,19 +54,13 @@ writeExact h buf off rem = go rem off rem
     go : (fuel, pos, left : Nat) -> IO (Either FileError ())
     go _ _ Z = pure (Right ())
     go Z _ (S _) = pure (Left FileWriteError)
-    go (S f) pos left = do
-      res <- writeBufferData h buf (cast pos) (cast left)
-      case res of
-        Right () => pure (Right ())
-        Left (err, wrote) =>
-          if wrote <= 0 || cast wrote >= left
-            then pure (Left err)
-            else go f (pos + cast wrote) (minus left (cast wrote))
+    go (S f) pos left = case !(writeBufferData h buf (cast pos) (cast left)) of
+      Right () => pure (Right ())
+      Left (err, wrote) =>
+        if wrote <= 0 || cast wrote >= left then pure (Left err) else go f (pos + cast wrote) (minus left (cast wrote))
 
 probeEof : File -> Buffer -> IO (Either FileError Bool)
-probeEof h buf = do
-  Right extra <- readBufferData h buf 0 1 | Left err => pure (Left err)
-  pure (Right (extra == 0))
+probeEof h buf = map (map (== 0)) (readBufferData h buf 0 1)
 
 -- File size is not evidence of a complete read. Loop on short reads and probe
 -- one trailing byte so zero-filled suffixes or post-stat growth fail closed.
@@ -74,132 +71,126 @@ readArtifact path wanted = do
     Right n <- fileSize h | Left err => pure (Left err)
     if n < 0 || maybe False (/= n) wanted then pure (Right Nothing) else do
       Just buf <- newBuffer n | Nothing => pure (Left FileReadError)
-      Right ok <- readExact h buf 0 (cast n) | Left err => pure (Left err)
-      if not ok then pure (Right Nothing) else do
-        Just probe <- newBuffer 1 | Nothing => pure (Left FileReadError)
-        Right eof <- probeEof h probe | Left err => pure (Left err)
-        pure (Right (if eof then Just buf else Nothing))
+      case !(readExact h buf 0 (cast n)) of
+        Left err => pure (Left err)
+        Right False => pure (Right Nothing)
+        Right True => do
+          Just probe <- newBuffer 1 | Nothing => pure (Left FileReadError)
+          Right eof <- probeEof h probe | Left err => pure (Left err)
+          pure (Right (if eof then Just buf else Nothing))
   maybe (throwE (StaleRequest path)) pure result
 
--- Stream the canonical `UIRQ 22` request through a single 64 KiB scratch buffer,
--- bridging arbitrary `List Bits8` chunk lengths across buffer seams.
-streamWriteRequest : File -> Buffer -> (hw : HwTarget) -> (src : SourceGraph hw imports) ->
-                     IO (Either FileError ())
+streamWriteRequest : File -> Buffer -> (hw : HwTarget) -> (src : SourceGraph hw imports) -> IO (Either FileError ())
 streamWriteRequest h buf hw src = do
-  Right used <- foldRequestChunksM pushChunk (the (Either FileError Nat) (Right 0)) hw src
-    | Left err => pure (Left err)
+  Right used <- foldRequestChunksM pushChunk (the (Either FileError Nat) (Right 0)) hw src | Left err => pure (Left err)
   if used == 0 then pure (Right ()) else writeExact h buf 0 used
   where
     pushBytes : Nat -> List Bits8 -> IO (Either FileError Nat)
     pushBytes used [] = pure (Right used)
     pushBytes used (b :: bs) =
-      if used == streamCap
-        then do
-          Right () <- writeExact h buf 0 used | Left err => pure (Left err)
-          setBits8 buf 0 b
-          pushBytes 1 bs
-        else do
-          setBits8 buf (cast used) b
-          pushBytes (S used) bs
-
+      if used == streamCap then do
+        Right () <- writeExact h buf 0 used | Left err => pure (Left err)
+        setBits8 buf 0 b >> pushBytes 1 bs
+      else setBits8 buf (cast used) b >> pushBytes (S used) bs
     pushChunk : Either FileError Nat -> List Bits8 -> IO (Either FileError Nat)
     pushChunk (Left err) _ = pure (Left err)
     pushChunk (Right used) bs = pushBytes used bs
 
-streamVerifyRequest : File -> Buffer -> (hw : HwTarget) -> (src : SourceGraph hw imports) ->
-                      IO (Either FileError Bool)
+streamVerifyRequest : File -> Buffer -> (hw : HwTarget) -> (src : SourceGraph hw imports) -> IO (Either FileError Bool)
 streamVerifyRequest h buf hw src = do
   Right sz <- fileSize h | Left err => pure (Left err)
-  let expected = requestByteLength hw src
-  if sz /= cast expected then pure (Right False) else do
+  if sz /= cast (requestByteLength hw src) then pure (Right False) else do
     Right state <- foldRequestChunksM checkChunk (the (Either FileError (Maybe (Nat, Nat))) (Right (Just (0, 0)))) hw src
       | Left err => pure (Left err)
     case state of
+      Just (pos, avail) => if pos /= avail then pure (Right False) else probeEof h buf
       Nothing => pure (Right False)
-      Just (pos, avail) =>
-        if pos /= avail
-          then pure (Right False)
-          else probeEof h buf
   where
     checkBytes : Nat -> Nat -> List Bits8 -> IO (Either FileError (Maybe (Nat, Nat)))
     checkBytes pos avail [] = pure (Right (Just (pos, avail)))
     checkBytes pos avail (b :: bs) =
-      if pos < avail
-        then do
-          actual <- getBits8 buf (cast pos)
-          if actual == b then checkBytes (S pos) avail bs else pure (Right Nothing)
-        else do
-          Right got <- readBufferData h buf 0 (cast streamCap)
-            | Left err => pure (Left err)
-          if got <= 0 || cast got > streamCap
-            then pure (Right Nothing)
-            else do
-              actual <- getBits8 buf 0
-              if actual == b then checkBytes 1 (cast got) bs else pure (Right Nothing)
-
-    checkChunk : Either FileError (Maybe (Nat, Nat))) -> List Bits8 ->
-                 IO (Either FileError (Maybe (Nat, Nat)))
-    checkChunk (Left err) _ = pure (Left err)
-    checkChunk (Right Nothing) _ = pure (Right Nothing)
+      if pos < avail then do
+        actual <- getBits8 buf (cast pos)
+        if actual == b then checkBytes (S pos) avail bs else pure (Right Nothing)
+      else do
+        Right got <- readBufferData h buf 0 (cast streamCap) | Left err => pure (Left err)
+        if got <= 0 || cast got > streamCap then pure (Right Nothing) else do
+          actual <- getBits8 buf 0
+          if actual == b then checkBytes 1 (cast got) bs else pure (Right Nothing)
+    checkChunk : Either FileError (Maybe (Nat, Nat))) -> List Bits8 -> IO (Either FileError (Maybe (Nat, Nat)))
     checkChunk (Right (Just (pos, avail))) bs = checkBytes pos avail bs
+    checkChunk st _ = pure st
 
-parentDir : String -> String
-parentDir path =
-  case break (== '/') (reverse (unpack path)) of
-    (_, '/' :: revDir) => let d = pack (reverse revDir) in if d == "" then "/" else d
-    _ => "."
-
-preflightPath : String -> Build ()
-preflightPath path = do
-  Right _ <- liftIO (runCommand "request path must not be a symlink" "" ["/bin/test", "!", "-L", path])
-    | Left err => throwE (ToolFailed err)
-  Left _ <- liftIO (openDir path)
-    | Right dir => liftIO (closeDir dir) >> throwE (OutputIsDirectory path)
+notDir : String -> (CompileError -> Build ()) -> Build ()
+notDir path fail = do
+  Left _ <- liftIO (openDir path) | Right d => liftIO (closeDir d) >> fail (OutputIsDirectory path)
   pure ()
+
+preflightPath : String -> String -> Build ()
+preflightPath label path = do
+  Right _ <- liftIO (runCommand label "" ["/bin/test", "!", "-L", path]) | Left err => throwE (ToolFailed err)
+  notDir path throwE
+
+atomicPublish : String -> String -> String -> (String -> Build (Either CompileError ())) ->
+                (String -> Build (Either CompileError ())) -> Build ()
+atomicPublish label prefix path write verify = do
+  preflightPath (label ++ " must not be a symlink") path
+  Right rawTmp <- liftIO (runCommand ("allocate temp " ++ label) "" ["mktemp", parentDirOf path ++ "/" ++ prefix ++ ".XXXXXX"])
+    | Left err => throwE (ToolFailed err)
+  let tmp = trim rawTmp
+      abort : CompileError -> Build a
+      abort err = liftIO (ignore (removeFile tmp)) >> throwE err
+      check : (CompileError -> Build ()) -> String -> Build ()
+      check fail file = either fail pure !(verify file)
+  when (tmp == "") (throwE (ArtifactWriteFailed path))
+  either abort pure !(write tmp)
+  check abort tmp
+  notDir path abort
+  Right _ <- liftIO (runCommand ("publish " ++ label) "" ["/bin/mv", "-f", "--", tmp, path])
+    | Left err => abort (ToolFailed err)
+  notDir path throwE
+  check throwE path
+
+export
+atomicWriteFile : FileUse -> String -> String -> Build ()
+atomicWriteFile use path content =
+  atomicPublish "output path" ".idris-out" path
+    (\tmp => map (mapFst (FileFailed use)) (liftIO (writeFile tmp content)))
+    (\_ => pure (Right ()))
+
+export
+atomicWriteRaw : String -> String -> String -> IO (Either FileError ())
+atomicWriteRaw prefix path content = do
+  Right _ <- runCommand "output path must not be a symlink" "" ["/bin/test", "!", "-L", path] | Left _ => pure (Left FileWriteError)
+  Left _ <- openDir path | Right d => closeDir d >> pure (Left FileWriteError)
+  Right rawTmp <- runCommand "allocate temp output" "" ["mktemp", parentDirOf path ++ "/" ++ prefix ++ ".XXXXXX"]
+    | Left _ => pure (Left FileWriteError)
+  let tmp = trim rawTmp
+  if tmp == "" then pure (Left FileWriteError) else case !(writeFile tmp content) of
+    Left err => ignore (removeFile tmp) >> pure (Left err)
+    Right () => do
+      Left _ <- openDir path | Right d => closeDir d >> ignore (removeFile tmp) >> pure (Left FileWriteError)
+      Right _ <- runCommand "publish output" "" ["/bin/mv", "-f", "--", tmp, path]
+        | Left _ => ignore (removeFile tmp) >> pure (Left FileWriteError)
+      Left _ <- openDir path | Right d => closeDir d >> pure (Left FileWriteError)
+      pure (Right ())
 
 capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw imports) ->
           (0 canonical : CanonicalCapture hw source) -> Build ()
 capture use hw path source _ = do
-  -- Reject symlinks and directories for BOTH Save and Revalidate before any
-  -- scratch buffer or temp-file allocation.
-  preflightPath path
+  preflightPath "request path must not be a symlink" path
   Just buf <- newBuffer (cast streamCap) | Nothing => throwE (NoSpace (cast streamCap))
+  let verifyAt = \file => withFile file Read pure (\h => streamVerifyRequest h buf hw source)
   case use of
     Revalidate => do
-      ok <- onFile (OpenRequest path) (verifyAt path buf)
+      ok <- onFile (OpenRequest path) (verifyAt path)
       unless ok (throwE (StaleRequest path))
-    Save => saveAtomic buf
-  where
-    verifyAt : String -> Buffer -> IO (Either FileError Bool)
-    verifyAt file buf = withFile file Read pure (\h => streamVerifyRequest h buf hw source)
-
-    checkNotDir : (CompileError -> Build ()) -> Build ()
-    checkNotDir fail = do
-      Left _ <- liftIO (openDir path)
-        | Right dir => liftIO (closeDir dir) >> fail (OutputIsDirectory path)
-      pure ()
-
-    saveAtomic : Buffer -> Build ()
-    saveAtomic buf = do
-      Right rawTmp <- liftIO (runCommand "allocate temp request" "" ["mktemp", parentDir path ++ "/.idris-req.XXXXXX"])
-        | Left err => throwE (ToolFailed err)
-      let tmp = trim rawTmp
-          abort : CompileError -> Build a
-          abort err = liftIO (ignore (removeFile tmp)) >> throwE err
-          checkWritten : (CompileError -> Build ()) -> String -> Build ()
-          checkWritten fail file = do
-            Right ok <- liftIO (verifyAt file buf)
-              | Left err => fail (FileFailed (OpenRequest file) err)
-            unless ok (fail (ArtifactWriteFailed file))
-      when (tmp == "") (throwE (ArtifactWriteFailed path))
-      Right () <- liftIO (withFile tmp WriteTruncate pure (\h => streamWriteRequest h buf hw source))
-        | Left err => abort (FileFailed (WriteScratch tmp) err)
-      checkWritten abort tmp
-      checkNotDir abort
-      Right _ <- liftIO (runCommand "publish request" "" ["/bin/mv", "-f", "--", tmp, path])
-        | Left err => abort (ToolFailed err)
-      checkNotDir throwE
-      checkWritten throwE path
+    Save => atomicPublish "request" ".idris-req" path
+      (\tmp => map (mapFst (FileFailed (WriteScratch tmp))) (liftIO (withFile tmp WriteTruncate pure (\h => streamWriteRequest h buf hw source))))
+      (\file => liftIO (verifyAt file) >>= \r => pure $ case r of
+        Left err => Left (FileFailed (OpenRequest file) err)
+        Right True => Right ()
+        Right False => Left (ArtifactWriteFailed file))
 
 -- A private top-level constructor is visible in child namespaces. Keep
 -- the receipt constructor local to the action that earns it.
@@ -211,7 +202,6 @@ issue hw src canonical = Evidence Receipt perform
     data Receipt : Maybe (RequestUse, String) -> Type where [noHints]
       Fresh : Receipt Nothing
       Captured : Receipt (Just (use, path))
-
     perform : (request : Maybe (RequestUse, String)) -> Build (Proven (Receipt request))
     perform Nothing = pure (Because Fresh)
     perform (Just (use, file)) = capture use hw file src canonical $> Because Captured
@@ -227,8 +217,8 @@ export
 canonicalOf (Granted _ canonical _) = canonical
 
 targetPath : String -> Delivery -> String
-targetPath _    (GenerateCode (Just (_, reqPath))) = reqPath
-targetPath path _                                  = path
+targetPath _ (GenerateCode (Just (_, reqPath))) = reqPath
+targetPath path _ = path
 
 export
 authorizeOutput : (hw : HwTarget) -> String -> (src : SourceGraph hw imports) -> Build (Maybe (Permission src))
