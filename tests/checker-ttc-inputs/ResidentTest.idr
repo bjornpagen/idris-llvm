@@ -519,7 +519,7 @@ main = do
         d2 = MkSolutionDelta ib [ia] [ia] [] False
     Left _ <- validateGroupDelta (MkGroupDelta ep [d1, d2])
       | Right () => coreLift (die "FAIL(resident): two-worker union cycle was admitted!")
-    -- (viii) Positive/negative read ledger & DeclGroupProposal validation
+    -- (viii) World-bound ReadCertificate, TargetWitness, and publishDeclGroup validation
     let modNS = nsOf [!(intern "ReadTest")]
         nmMiss = NS modNS (UN (Basic !(intern "ghost")))
         nmAmb  = UN (Basic !(intern "dupSym"))
@@ -527,42 +527,83 @@ main = do
         nmAmb2 = NS (nsOf [!(intern "OtherNS")]) nmAmb
         nmHintTgt = NS modNS (UN (Basic !(intern "HintTarget")))
         nmHintVal = NS modNS (UN (Basic !(intern "hintVal")))
-    (_, readsMiss) <- withReadLog (lookupCtxtExact nmMiss (gamma !(get Ctxt)))
-    (_, readsAmb)  <- withReadLog (lookupCtxtName nmAmb (gamma !(get Ctxt)))
-    (_, readsQual) <- withReadLog (lookupCtxtName nmAmb1 (gamma !(get Ctxt)))
-    (_, readsVis)  <- withReadLog (queryVisibleNS (gamma !(get Ctxt)) modNS)
-    (_, readsHint) <- withReadLog (do
+        nmDep  = NS modNS (UN (Basic !(intern "depVal")))
+        mkDummyDef : Name -> GlobalDef
+        mkDummyDef n = newDef EmptyFC n top [] tyNat defaulted None
+    (_, certMiss) <- withReadCert (lookupCtxtExact nmMiss (gamma !(get Ctxt)))
+    (_, certAmb)  <- withReadCert (lookupCtxtName nmAmb (gamma !(get Ctxt)))
+    (_, certQual) <- withReadCert (lookupCtxtName nmAmb1 (gamma !(get Ctxt)))
+    (_, certVis)  <- withReadCert (queryVisibleNS (gamma !(get Ctxt)) modNS)
+    (_, certHint) <- withReadCert (do
       defsH <- get Ctxt
       ignore (queryTypeHints defsH nmHintTgt)
       queryAutoHints defsH)
-    let allReads = readsMiss ++ readsAmb ++ readsQual ++ readsVis ++ readsHint
-        dOk1 = MkSolutionDelta ia [] [] [] False
-    -- Unchanged context + acyclic delta MUST pass
-    Right () <- validateDeclGroup (MkDeclGroupProposal ep allReads (Just (MkGroupDelta ep [dOk1])))
-      | Left msg => coreLift (die ("FAIL(resident): unchanged DeclGroupProposal refused: " ++ msg))
+    Right certAll <- mergeReadCerts [certMiss, certAmb, certQual, certVis, certHint]
+      | Left msg => coreLift (die ("FAIL(resident): same-world mergeReadCerts failed: " ++ msg))
+    -- Unchanged world + valid ReadCertificate MUST pass
+    Right () <- publishDeclGroup certAll []
+      | Left msg => coreLift (die ("FAIL(resident): unchanged ReadCertificate refused: " ++ msg))
+    -- Two-world cross-replay (same numeric ID, same UST.epoch, Hole 0 Inference, Integer vs String)
+    Just (twInt, _) <- captureTarget ia (gamma !(get Ctxt))
+      | Nothing => coreLift (die "FAIL(resident): captureTarget ia returned Nothing")
+    Right _ <- verifyTarget twInt (gamma !(get Ctxt))
+      | Left msg => coreLift (die ("FAIL(resident): fresh twInt rejected in own world: " ++ msg))
+    (_, certInt) <- withReadCert (lookupCtxtExact (Resolved ia) (gamma !(get Ctxt)))
+    let tyStr = PrimVal EmptyFC (PrT StringType)
+    initDefs2 <- initDefs
+    certStr <- coreLift $ runCore $ do
+      c2 <- newRef Ctxt initDefs2
+      u2 <- newRef UST initUState
+      na2 <- intern "cycA"
+      (ia2, _) <- newMeta EmptyFC top Env.empty (MN na2 0) tyStr (Hole 0 Inference) True
+      ep2 <- currentEpoch
+      unless (ia == ia2 && ep == ep2) $
+        coreLift (die "FAIL(resident): expected matching numeric ID and epoch across fresh worlds")
+      (_, cs) <- withReadCert (lookupCtxtExact (Resolved ia2) (gamma !(get Ctxt)))
+      Left _ <- verifyTarget twInt (gamma !(get Ctxt))
+        | Right _ => coreLift (die "FAIL(resident): cross-world TargetWitness was admitted!")
+      Left _ <- publishDeclGroup certInt []
+        | Right () => coreLift (die "FAIL(resident): cross-world ReadCertificate was admitted!")
+      pure cs
+    Left _ <- mergeReadCerts [certInt, certStr]
+      | Right _ => coreLift (die "FAIL(resident): cross-world mergeReadCerts succeeded!")
+    -- Same world, equal type, changed local dependency via ad hoc addDef (unchanged UST.epoch)
+    ignore (addDef nmDep (mkDummyDef nmDep))
+    (_, certDep) <- withReadCert (lookupCtxtExact nmDep (gamma !(get Ctxt)))
+    Right () <- publishDeclGroup certDep []
+      | Left msg => coreLift (die ("FAIL(resident): unchanged certDep refused: " ++ msg))
+    epBefore <- currentEpoch
+    ignore (addDef nmDep (mkDummyDef nmDep))
+    epAfter <- currentEpoch
+    unless (epBefore == epAfter) $
+      coreLift (die "FAIL(resident): expected unchanged UST.epoch across ad hoc addDef")
+    Left _ <- publishDeclGroup certDep []
+      | Right () => coreLift (die "FAIL(resident): local dep mutated via addDef was not invalidated!")
+    -- Same world, target slot mutated via ad hoc updateTy (unchanged UST.epoch)
+    updateTy ia tyStr
+    Left _ <- verifyTarget twInt (gamma !(get Ctxt))
+      | Right _ => coreLift (die "FAIL(resident): mutated target slot accepted by verifyTarget!")
     -- Negative read invalidated after sibling defines `ghost`
-    let mkDummyDef : Name -> GlobalDef
-        mkDummyDef n = newDef EmptyFC n top [] tyNat defaulted None
     ignore (addDef nmMiss (mkDummyDef nmMiss))
-    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsMiss Nothing)
+    Left _ <- publishDeclGroup certMiss []
       | Right () => coreLift (die "FAIL(resident): invalidated ReadDefMiss was admitted!")
     -- Adding `OtherNS.dupSym` invalidates unqualified `dupSym` but NOT qualified `ReadTest.dupSym`
     ignore (addDef nmAmb2 (mkDummyDef nmAmb2))
-    Right () <- validateDeclGroup (MkDeclGroupProposal ep readsQual Nothing)
+    Right () <- publishDeclGroup certQual []
       | Left msg => coreLift (die ("FAIL(resident): qualified ReadNameSet falsely invalidated by OtherNS.dupSym: " ++ msg))
-    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsAmb Nothing)
+    Left _ <- publishDeclGroup certAmb []
       | Right () => coreLift (die "FAIL(resident): invalidated unqualified ReadNameSet was admitted!")
     -- Adding `ReadTest.dupSym` DOES invalidate qualified `ReadTest.dupSym`
     ignore (addDef nmAmb1 (mkDummyDef nmAmb1))
-    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsQual Nothing)
+    Left _ <- publishDeclGroup certQual []
       | Right () => coreLift (die "FAIL(resident): invalidated qualified ReadNameSet was admitted!")
     -- Visibility read invalidated after `visibleNS` changes
     update Ctxt { gamma->visibleNS $= SortedMap.insert modNS () }
-    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsVis Nothing)
+    Left _ <- publishDeclGroup certVis []
       | Right () => coreLift (die "FAIL(resident): invalidated ReadVisibleNS was admitted!")
     -- Hint read invalidated after new type/auto hint arrives
     addHintFor EmptyFC nmHintTgt nmHintVal True False
-    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsHint Nothing)
+    Left _ <- publishDeclGroup certHint []
       | Right () => coreLift (die "FAIL(resident): invalidated hint read was admitted!")
     pure ()
 

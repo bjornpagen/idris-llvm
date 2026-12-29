@@ -67,6 +67,7 @@ initCtxtS ids work s
          resolving <- coreLift (Array.World.new 64)
          unimporting <- coreLift (newIORef noneUnimported)
          next <- coreLift (newIORef 0)
+         w <- coreLift newContextWorld
          pure $ MkContext
             { firstEntry = 0
             , nextEntry = next
@@ -86,6 +87,9 @@ initCtxtS ids work s
             , program = empty
             , holders = empty
             , readLog = Nothing
+            , world = w
+            , contextRev = 0
+            , slotRevs = empty
             }
 
 initCtxt : Ref Interned Idents -> TimeTracer -> Core Context
@@ -152,14 +156,20 @@ getPosition n ctxt = case getNameID n ctxt of
 -- If we're not at the top level, add it to the staging area.
 -- Either way the position is defined from here on: its name is its
 -- definition's.
+||| Revision of the last semantic write to slot `idx` in `ctxt` (`0` if untouched).
+export
+slotRevision : Int -> Context -> Int
+slotRevision idx ctxt = fromMaybe 0 (IntMap.lookup idx ctxt.slotRevs)
+
 addEntry : Name -> ContextEntry -> Context -> Core (Int, Context)
 addEntry n entry ctxt_in
-    = if branchDepth ctxt_in == 0
-         then do (idx, ctxt) <- getPosition n ctxt_in
-                 setEntry ctxt idx entry
-                 pure (idx, ctxt)
-         else do (idx, ctxt) <- getPosition n ctxt_in
-                 pure (idx, { staging $= insert idx entry } ctxt)
+    = do (idx, ctxt) <- getPosition n ctxt_in
+         let rev = ctxt.contextRev + 1
+             revs' = IntMap.insert idx rev ctxt.slotRevs
+         if branchDepth ctxt == 0
+            then do setEntry ctxt idx entry
+                    pure (idx, { contextRev := rev, slotRevs := revs' } ctxt)
+            else pure (idx, { staging $= insert idx entry, contextRev := rev, slotRevs := revs' } ctxt)
 
 returnDef : LookupScope -> GlobalDef -> Maybe GlobalDef
 returnDef ReturnsEvery def = Just def
@@ -335,7 +345,8 @@ lookupBinding n ctx = do
       let (owner, dig) = case entry' of
             Left _            => (Nothing, Nothing)
             Right ((m, k), _) => (Just m, Just k)
-      recordQuery ctx (ReadDefHit actual owner dig (collapseDefault gd'.visibility))
+          rev = maybe 0 (\i => slotRevision i ctx) (getNameID actual ctx)
+      recordQuery ctx (ReadDefHit actual owner dig (collapseDefault gd'.visibility) rev)
       pure (Just (map HeldHere entry'))
     else recordMiss ctx n
 
@@ -350,7 +361,7 @@ lookupCtxtExactWith scope n ctxt
                  (owner, dig) = case b of
                    Left _            => (Nothing, Nothing)
                    Right ((m, k), _) => (Just m, Just k)
-             recordQuery ctxt (ReadDefHit gd.fullname owner dig (collapseDefault gd.visibility))
+             recordQuery ctxt (ReadDefHit gd.fullname owner dig (collapseDefault gd.visibility) (slotRevision idx ctxt))
              pure (returnDef scope gd)
            Nothing => do
              Just entry <- lookupUnimported n ctxt | Nothing => recordMiss ctxt n
@@ -360,7 +371,7 @@ lookupCtxtExactWith scope n ctxt
                    Left _            => (Nothing, Nothing)
                    Right ((m, k), _) => (Just m, Just k)
                  def = maybe gd (\tot => { totality->isTerminating := tot } gd) (lookup n ctxt.reachedVerdicts)
-             recordQuery ctxt (ReadDefHit def.fullname owner dig (collapseDefault def.visibility))
+             recordQuery ctxt (ReadDefHit def.fullname owner dig (collapseDefault def.visibility) 0)
              pure (returnDef scope def)
 
 export
@@ -426,10 +437,10 @@ lookupHiddenCtxtName : Name -> Context -> Core (List (Name, Int, GlobalDef))
 lookupHiddenCtxtName = lookupCtxtName' FindsHidden
 
 hideName : Name -> Context -> Context
-hideName n ctxt = { hidden $= insert n () } ctxt
+hideName n ctxt = { hidden $= insert n (), contextRev $= (+ 1) } ctxt
 
 unhideName : Name -> Context -> Context
-unhideName n ctxt = { hidden $= delete n } ctxt
+unhideName n ctxt = { hidden $= delete n, contextRev $= (+ 1) } ctxt
 
 branchCtxt : Context -> Core Context
 branchCtxt ctxt = pure ({ branchDepth $= (+ 1) } ctxt)
@@ -1327,7 +1338,7 @@ addContextAlias alias full
                                             Nothing => False
                                             Just ps => any (\p => p.spelled == alias && p.named == full && p.position == idx) ps
          unless already $
-           put Ctxt ({ gamma := { possibles $= addPossible (MkPossibleName alias full idx) } gam } defs)
+           put Ctxt ({ gamma := { possibles $= addPossible (MkPossibleName alias full idx), contextRev $= (+ 1) } gam } defs)
 
 export
 addBuiltin : {arity : _} ->
@@ -1381,6 +1392,7 @@ writeUpdatedBinding n binding True = ignore $ writeEntry n (Decoded binding)
 writeUpdatedBinding n binding False
     = do defs <- get Ctxt
          coreLift (modifyIORef defs.gamma.unimported { definitions $= NameMap.insert n (Decoded binding) })
+         update Ctxt { gamma->contextRev $= (+ 1) }
 
 export
 updateDef : {auto c : Ref Ctxt Defs} ->
@@ -1689,10 +1701,12 @@ addHintFor fc tyn_in hintn_in direct loading
          if loading
             then put Ctxt
                      ({ typeHints $= insert tyn ((hintn, direct) :: hs)
+                      , gamma->contextRev $= (+ 1)
                       } defs)
             else put Ctxt
                      ({ typeHints $= insert tyn ((hintn, direct) :: hs),
                         saveTypeHints $= ((tyn, hintn, direct) :: )
+                      , gamma->contextRev $= (+ 1)
                       } defs)
 
 export
@@ -1701,14 +1715,16 @@ addGlobalHint : {auto c : Ref Ctxt Defs} ->
 addGlobalHint hintn_in isdef
     = do hintn <- toResolvedNames hintn_in
          update Ctxt { autoHints $= insert hintn isdef,
-                       saveAutoHints $= ((hintn, isdef) ::) }
+                       saveAutoHints $= ((hintn, isdef) ::),
+                       gamma->contextRev $= (+ 1) }
 
 export
 addLocalHint : {auto c : Ref Ctxt Defs} ->
                Name -> Core ()
 addLocalHint hintn_in
     = do hintn <- toResolvedNames hintn_in
-         update Ctxt { localHints $= insert hintn () }
+         update Ctxt { localHints $= insert hintn (),
+                       gamma->contextRev $= (+ 1) }
 
 ||| Run an action with a fresh read ledger, restoring any previous ledger on
 ||| both success and failure, and replaying captured reads into any enclosing
@@ -1785,16 +1801,17 @@ validateGroupReads defs qs = checkAll ({ gamma->readLog := Nothing } defs) qs
       Nothing <- lookupCtxtExact n d.gamma
         | Just _ => pure (Left ("negative read invalidated: " ++ show n ++ " is now defined"))
       pure (Right ())
-    checkOne d (ReadDefHit n owner dig vis) = do
+    checkOne d (ReadDefHit n owner dig vis rev) = do
       Just entry <- lookupBinding n d.gamma
         | Nothing => pure (Left ("positive read invalidated: " ++ show n ++ " is missing"))
       let (curOwner, curDig, curVis) = case entry of
             Left gd => (Nothing, Nothing, collapseDefault gd.visibility)
             Right fb => let ((m, k), gd) = fileEntry fb
                         in (Just m, Just k, collapseDefault gd.visibility)
-      if curOwner == owner && curDig == dig && curVis == vis
+          curRev = maybe 0 (\i => slotRevision i d.gamma) (getNameID n d.gamma)
+      if curOwner == owner && curDig == dig && curVis == vis && curRev == rev
         then pure (Right ())
-        else pure (Left ("positive read invalidated: " ++ show n ++ " changed origin/digest/visibility"))
+        else pure (Left ("positive read invalidated: " ++ show n ++ " changed origin/digest/visibility/revision"))
     checkOne d (ReadNameSet qn expected) =
       let cur = visibleCandidates d.gamma qn
       in if sameNameSet cur expected
@@ -1820,6 +1837,91 @@ validateGroupReads defs qs = checkAll ({ gamma->readLog := Nothing } defs) qs
     checkAll d (q :: rest) = do
       Right () <- checkOne d q | Left err => pure (Left err)
       checkAll d rest
+
+||| Test whether two `ContextWorld` handles denote the exact same initialized context.
+export
+sameContextWorld : ContextWorld -> ContextWorld -> Core Bool
+sameContextWorld w₁ w₂ = coreLift (sameContextWorldIO w₁ w₂)
+
+||| Sealed witness binding a target metavariable ID to its owning `ContextWorld`
+||| and the exact slot revision observed at capture time.
+export
+data TargetWitness : Type where
+  MkTargetWitness : (world : ContextWorld) -> (targetId : Int) -> (slotRev : Int) -> TargetWitness
+
+export
+witnessTargetId : TargetWitness -> Int
+witnessTargetId (MkTargetWitness _ tid _) = tid
+
+export
+witnessWorld : TargetWitness -> ContextWorld
+witnessWorld (MkTargetWitness w _ _) = w
+
+||| Capture a world- and revision-bound witness for `tid` alongside its current `GlobalDef`.
+export
+captureTarget : Int -> Context -> Core (Maybe (TargetWitness, GlobalDef))
+captureTarget tid ctxt = do
+  Just gd <- lookupCtxtExactById tid ctxt | Nothing => pure Nothing
+  pure (Just (MkTargetWitness ctxt.world tid (slotRevision tid ctxt), gd))
+
+||| Re-verify that `TargetWitness` still names the same slot revision in the same
+||| `ContextWorld` before returning its live `GlobalDef`.
+export
+verifyTarget : TargetWitness -> Context -> Core (Either String GlobalDef)
+verifyTarget (MkTargetWitness w tid rev) ctxt = do
+  True <- sameContextWorld w ctxt.world
+    | False => pure (Left ("Cross-world target witness rejected for meta " ++ show tid))
+  if slotRevision tid ctxt /= rev
+    then pure (Left ("Stale target revision for meta " ++ show tid))
+    else do
+      Just gd <- lookupCtxtExactById tid ctxt
+        | Nothing => pure (Left ("Target metavariable not found: " ++ show tid))
+      pure (Right gd)
+
+||| Sealed capability pairing an exact `QueryRead` ledger with the `ContextWorld`
+||| against which those positive and negative reads were recorded.
+export
+data ReadCertificate : Type where
+  MkReadCert : (world : ContextWorld) -> (reads : List QueryRead) -> ReadCertificate
+
+export
+certWorld : ReadCertificate -> ContextWorld
+certWorld (MkReadCert w _) = w
+
+export
+certReads : ReadCertificate -> List QueryRead
+certReads (MkReadCert _ qs) = qs
+
+||| Execute `act` under a fresh read ledger and seal the observed reads against
+||| the active `ContextWorld`.
+export
+withReadCert : {auto c : Ref Ctxt Defs} -> Core a -> Core (a, ReadCertificate)
+withReadCert act = do
+  w <- (.gamma.world) <$> get Ctxt
+  (res, qs) <- withReadLog act
+  pure (res, MkReadCert w qs)
+
+||| Combine certificates only when every certificate belongs to the same `ContextWorld`.
+export
+mergeReadCerts : List ReadCertificate -> Core (Either String ReadCertificate)
+mergeReadCerts [] = pure (Left "Cannot merge empty read certificate list")
+mergeReadCerts (MkReadCert w₀ rs₀ :: rest) = go w₀ ([<] <>< rs₀) rest
+  where
+    go : ContextWorld -> SnocList QueryRead -> List ReadCertificate -> Core (Either String ReadCertificate)
+    go w acc [] = pure (Right (MkReadCert w (acc <>> [])))
+    go w acc (MkReadCert w' rs :: more) = do
+      True <- sameContextWorld w w'
+        | False => pure (Left "Cannot merge read certificates from different context worlds")
+      go w (acc <>< rs) more
+
+||| Validate that a `ReadCertificate` belongs to `defs.gamma.world` and that
+||| every recorded positive and negative read (including slot revisions) still holds.
+export
+validateReadCert : Defs -> ReadCertificate -> Core (Either String ())
+validateReadCert defs (MkReadCert w qs) = do
+  True <- sameContextWorld w defs.gamma.world
+    | False => pure (Left "Cross-world read certificate rejected")
+  validateGroupReads defs qs
 
 -- Set the default namespace for new definitions
 export

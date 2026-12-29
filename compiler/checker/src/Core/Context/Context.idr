@@ -562,11 +562,32 @@ export
 unimportedEntry : Name -> Unimported -> Maybe ContextEntry
 unimportedEntry n u = lookup n u.definitions
 
+||| Opaque runtime identity of one initialized `Context` world (`initCtxtS`).
+||| Preserved across `branch`/`commit`/rollback inside one world; strictly
+||| distinct across any two independently initialized worlds.
+export
+data ContextWorld : Type where
+  MkContextWorld : IORef Bool -> ContextWorld
+
+export
+newContextWorld : IO ContextWorld
+newContextWorld = MkContextWorld <$> newIORef False
+
+export
+sameContextWorldIO : ContextWorld -> ContextWorld -> IO Bool
+sameContextWorldIO (MkContextWorld r₁) (MkContextWorld r₂) = do
+  prev <- readIORef r₁
+  let probe = not prev
+  writeIORef r₁ probe
+  seen <- readIORef r₂
+  writeIORef r₁ prev
+  pure (seen == probe)
+
 ||| Exact positive or negative query observation recorded during checking of a
 ||| declaration group against one immutable base context.
 public export
 data QueryRead : Type where
-  ReadDefHit      : Name -> (owner : Maybe ModuleIdent) -> (digest : Maybe Digest) -> Visibility -> QueryRead
+  ReadDefHit      : Name -> (owner : Maybe ModuleIdent) -> (digest : Maybe Digest) -> Visibility -> (slotRev : Int) -> QueryRead
   ReadDefMiss     : Name -> QueryRead
   ReadNameSet     : Name -> List Name -> QueryRead
   ReadVisibleNS   : Namespace -> Bool -> QueryRead
@@ -643,5 +664,11 @@ record Context where
     -- Optional task-local ledger capturing exact positive and negative reads
     -- (Nothing in untracked runs so zero allocation occurs).
     readLog : Maybe (IORef ReadLedger)
+    -- Opaque heap identity of this context world (preserved across branches of one world).
+    world : ContextWorld
+    -- Pure monotonic revision bumped on every semantic context write (rolls back with `Context`).
+    contextRev : Int
+    -- Per-slot pure revision of the last semantic write to each entry (rolls back with `Context`).
+    slotRevs : IntMap Int
 
 %name Context gam

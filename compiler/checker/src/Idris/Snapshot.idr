@@ -1277,42 +1277,23 @@ buildMain entry file others = do
   res.reload
 
 ------------------------------------------------------------------------------
--- Group Publication Gate (Reads + Solutions against one base epoch)
+-- Group Publication Gate (World-Bound ReadCertificate + Atomic Ticket Group)
 ------------------------------------------------------------------------------
 
-||| Candidate declaration-group publication proposal pairing its exact positive
-||| and negative `QueryRead` ledger with an optional `Core.Unify.GroupDelta`.
-public export
-record DeclGroupProposal where
-  constructor MkDeclGroupProposal
-  baseEpoch : Int
-  reads     : List QueryRead
-  solutions : Maybe GroupDelta
-
-||| Validate a candidate declaration group against the current context and
-||| solver epoch without mutating either store or any active read log.
+||| Publish a checked declaration group's solver tickets under a sealed
+||| `ReadCertificate` bound to the active `ContextWorld`. Rejects cross-world
+||| replay and invalidated positive/negative reads (including local slot
+||| revisions), then delegates atomic ticket validation and commit to
+||| `Core.Unify.commitTicketGroup` (zero duplicate epoch, target-uniqueness,
+||| assignability, or cycle walks).
 export
-validateDeclGroup : {auto c : Ref Ctxt Defs} ->
-                    {auto u : Ref UST UState} ->
-                    DeclGroupProposal -> Core (Either String ())
-validateDeclGroup prop = do
-  ep <- currentEpoch
-  if prop.baseEpoch /= ep
-    then pure (Left "Stale declaration group base epoch")
-    else do
-      defs <- get Ctxt
-      Right () <- validateGroupReads defs prop.reads
-        | Left err => pure (Left err)
-      case prop.solutions of
-        Nothing => pure (Right ())
-        Just gd =>
-          if gd.baseEpoch /= prop.baseEpoch
-            then pure (Left "Group delta base epoch differs from proposal base epoch")
-            else if hasDup IntMap.empty (map targetId gd.deltas)
-              then pure (Left "Duplicate targetId in group delta")
-              else validateGroupDelta gd
-  where
-    hasDup : IntMap () -> List Int -> Bool
-    hasDup _ [] = False
-    hasDup seen (i :: is) =
-      isJust (IntMap.lookup i seen) || hasDup (IntMap.insert i () seen) is
+publishDeclGroup : {auto c : Ref Ctxt Defs} ->
+                   {auto u : Ref UST UState} ->
+                   ReadCertificate -> List SolutionTicket -> Core (Either String ())
+publishDeclGroup cert tickets = do
+  defs <- get Ctxt
+  Right () <- validateReadCert defs cert
+    | Left err => pure (Left err)
+  case tickets of
+    [] => pure (Right ())
+    _  => commitTicketGroup [] tickets
