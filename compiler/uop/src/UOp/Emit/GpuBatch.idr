@@ -70,6 +70,7 @@ data BatchError
   | BatchRowCountMismatch Nat Nat
   | BatchTransferBytesMismatch Nat Nat Nat Nat
   | BatchInputMismatch Bits64 Bits64
+  | BatchOutputMismatch Bits64 Bits64
   | BatchMissingDispatch
   | BatchInvalidTimestamps Double Double
   | BatchMalformedJob String
@@ -101,6 +102,7 @@ Show BatchError where
   show (BatchRowCountMismatch e g) = "receipt row count " ++ show g ++ " /= expected " ++ show e
   show (BatchTransferBytesMismatch eh gh ed gd) = "transfer bytes mismatch h2d=" ++ show gh ++ "/" ++ show eh ++ " d2h=" ++ show gd ++ "/" ++ show ed
   show (BatchInputMismatch e g)    = "column batch digest mismatch " ++ show g ++ " /= expected " ++ show e
+  show (BatchOutputMismatch e g)   = "completed output digest mismatch " ++ show g ++ " /= observed " ++ show e
   show BatchMissingDispatch        = "receipt carries zero physical dispatches (prepared code only)"
   show (BatchInvalidTimestamps s e)= "invalid GPU timestamps start=" ++ show s ++ " end=" ++ show e
   show (BatchMalformedJob msg)     = "malformed expected dispatch job: " ++ msg
@@ -318,6 +320,57 @@ useCountBatchGraph rowCount =
 mix64 : Bits64 -> Bits64 -> Bits64
 mix64 h v = (xor h v) * 0x100000001b3
 
+fnvOffset64 : Bits64
+fnvOffset64 = 0xcbf29ce484222325
+
+fnvU64LE : Bits64 -> Bits64 -> Bits64
+fnvU64LE h0 v = go 8 h0 v
+  where
+    go : Nat -> Bits64 -> Bits64 -> Bits64
+    go Z h _ = h
+    go (S k) h cur = go k (mix64 h (cur .&. 0xFF)) (shiftR cur 8)
+
+fnvInt32LE : Bits64 -> Int32 -> Bits64
+fnvInt32LE h0 v =
+  let w : Bits64 = cast {to = Bits64} (cast {to = Integer} v) .&. 0xFFFFFFFF
+      h1 = mix64 h0 (w .&. 0xFF)
+      h2 = mix64 h1 (shiftR w 8 .&. 0xFF)
+      h3 = mix64 h2 (shiftR w 16 .&. 0xFF)
+  in mix64 h3 (shiftR w 24 .&. 0xFF)
+
+fnvNameAndLen : Bits64 -> String -> Nat -> Bits64
+fnvNameAndLen h0 name byteLen =
+  let cs = unpack name
+      h1 = fnvU64LE h0 (cast (length cs))
+      h2 = foldl (\h, c => mix64 h (cast {to = Bits64} (ord c) .&. 0xFF)) h1 cs
+  in fnvU64LE h2 (cast byteLen)
+
+fnvNamedInt32Vec : {n : Nat} -> Bits64 -> String -> Arr.Vector n Int32 -> Bits64
+fnvNamedInt32Vec {n} h0 name col =
+  Arr.foldlArray fnvInt32LE (fnvNameAndLen h0 name (n * 4)) col
+
+fnvNamedInt32List : Bits64 -> String -> List Int32 -> Bits64
+fnvNamedInt32List h0 name xs =
+  foldl fnvInt32LE (fnvNameAndLen h0 name (length xs * 4)) xs
+
+||| Exact byte-for-byte FNV-1a fingerprint matching `Runner.mm::hashNamedBuffers`
+||| over the 5 canonical input buffers sorted lexicographically by id:
+||| `intWidth`, `isZeroInt`, `lhsRow`, `opTag`, `rhsRow`.
+export
+columnInputsHash : ColumnBatch -> Bits64
+columnInputsHash b =
+  let h1 = fnvNamedInt32Vec fnvOffset64 "intWidth"  b.intWidth
+      h2 = fnvNamedInt32Vec h1          "isZeroInt" b.isZeroInt
+      h3 = fnvNamedInt32Vec h2          "lhsRow"    b.lhsRow
+      h4 = fnvNamedInt32Vec h3          "opTag"     b.opTag
+  in fnvNamedInt32Vec h4 "rhsRow" b.rhsRow
+
+||| Exact byte-for-byte FNV-1a fingerprint matching `Runner.mm::hashNamedBuffers`
+||| over the single canonical completed output buffer `"out"`.
+export
+outputSlotsHash : List Int32 -> Bits64
+outputSlotsHash = fnvNamedInt32List fnvOffset64 "out"
+
 ||| Deterministic 64-bit FNV-1a fingerprint binding a `ColumnBatch`'s exact
 ||| revision, function spans, row metadata, and aligned column contents.
 export
@@ -409,7 +462,7 @@ hex16 w = "0x" ++ pack (go 16 [] w)
     go (S k) acc cur = go k (hexNibble cur :: acc) (shiftR cur 4)
 
 ||| Receipt for prepared code (`MetalSession::prepare()`). Cannot be converted
-||| into a `PhysicalDispatchReceipt` because `dispatches == 0`.
+||| into an `ObservedDispatchReceipt` because `dispatches == 0`.
 public export
 record PreparedCodeReceipt where
   constructor MkPreparedCodeReceipt
@@ -421,8 +474,63 @@ record PreparedCodeReceipt where
   buildDigest    : String
   batchDigest    : Bits64
 
+||| Shared preparation-phase metadata (`PREPARED_UNRUN`). Distinct constructor
+||| from `ExpectedDispatchJob`, `ObservedDispatchReceipt`, and `CompletedBatchOutput`.
+public export
+record PreparedBatchMeta where
+  constructor MkPreparedBatchMeta
+  revisionId   : Bits64
+  deviceTarget : GpuProfileId
+  rowCount     : Nat
+  h2dBytes     : Nat
+  d2hBytes     : Nat
+  inputsHash   : Bits64
+  batchDigest  : Bits64
+
+export
+preparedBatchMeta : GpuProfileId -> ColumnBatch -> PreparedBatchMeta
+preparedBatchMeta dev batch =
+  MkPreparedBatchMeta batch.revisionId dev batch.defCount
+    (expectedAddZeroH2dBytes batch.defCount) (expectedAddZeroD2hBytes batch.defCount)
+    (columnInputsHash batch) (columnBatchDigest batch)
+
+export
+preparedMetaHeader : String
+preparedMetaHeader =
+  "revision_id\tdevice_target\trow_count\th2d_bytes\td2h_bytes\tinputs_hash\tbatch_digest\tschedule\tfp_contract\tdispatch_status"
+
+export
+formatPreparedMetaTsv : PreparedBatchMeta -> String
+formatPreparedMetaTsv m =
+  preparedMetaHeader ++ "\n"
+  ++ joinBy "\t"
+       [ show m.revisionId, show m.deviceTarget, show m.rowCount
+       , show m.h2dBytes, show m.d2hBytes, hex16 m.inputsHash, hex16 m.batchDigest
+       , "ReqElement", "strict", "PREPARED_UNRUN" ]
+  ++ "\n"
+
+export
+parsePreparedMetaTsv : String -> Either BatchError PreparedBatchMeta
+parsePreparedMetaTsv txt = case filter (/= "") (lines txt) of
+  [hdr, row] =>
+    if hdr /= preparedMetaHeader
+      then Left (BatchMalformedJob "prepared metadata header mismatch")
+      else case forget (Data.String.split (== '\t') row) of
+        [revS, devS, rowsS, h2dS, d2hS, inHS, digS, "ReqElement", "strict", "PREPARED_UNRUN"] => do
+          Just rev  <- pure (parseBits64Dec revS) | Nothing => Left (BatchMalformedJob "invalid revision_id")
+          Just dev  <- pure (parseGpuProfile devS) | Nothing => Left (BatchMalformedJob "invalid device_target")
+          Just rows <- pure (parseNatStrict rowsS) | Nothing => Left (BatchMalformedJob "invalid row_count")
+          Just h2d  <- pure (parseNatStrict h2dS)  | Nothing => Left (BatchMalformedJob "invalid h2d_bytes")
+          Just d2h  <- pure (parseNatStrict d2hS)  | Nothing => Left (BatchMalformedJob "invalid d2h_bytes")
+          Just inH  <- pure (parseHexBits64 inHS)  | Nothing => Left (BatchMalformedJob "invalid inputs_hash")
+          Just dig  <- pure (parseHexBits64 digS)  | Nothing => Left (BatchMalformedJob "invalid batch_digest")
+          Right (MkPreparedBatchMeta rev dev rows h2d d2h inH dig)
+        _ => Left (BatchMalformedJob "invalid prepared metadata row")
+  _ => Left (BatchMalformedJob "expected prepared metadata header and single row")
+
 ||| Expected physical job descriptor binding a receipt to one exact batch,
-||| device, registry, digests, row count, transfer sizes, and input fingerprint.
+||| device, registry, digests, row count, transfer sizes, raw input buffer hash,
+||| and full batch fingerprint.
 public export
 record ExpectedDispatchJob where
   constructor MkExpectedDispatchJob
@@ -435,13 +543,8 @@ record ExpectedDispatchJob where
   rowCount       : Nat
   h2dBytes       : Nat
   d2hBytes       : Nat
+  inputsHash     : Bits64
   batchDigest    : Bits64
-
-export expectedAddZeroH2dBytes : Nat -> Nat
-expectedAddZeroH2dBytes rows = 5 * (S rows) * 4
-
-export expectedAddZeroD2hBytes : Nat -> Nat
-expectedAddZeroD2hBytes rows = rows * 4
 
 export
 expectedAddZeroJob :
@@ -451,12 +554,13 @@ expectedAddZeroJob :
 expectedAddZeroJob dev reg planDig reqDig bldDig batch =
   MkExpectedDispatchJob batch.revisionId dev reg planDig reqDig bldDig
     batch.defCount (expectedAddZeroH2dBytes batch.defCount)
-    (expectedAddZeroD2hBytes batch.defCount) (columnBatchDigest batch)
+    (expectedAddZeroD2hBytes batch.defCount)
+    (columnInputsHash batch) (columnBatchDigest batch)
 
 export
 expectedJobHeader : String
 expectedJobHeader =
-  "revision_id\tdevice_target\tregistry_id\tplan_digest\trequests_digest\tbuild_digest\trow_count\th2d_bytes\td2h_bytes\tbatch_digest"
+  "revision_id\tdevice_target\tregistry_id\tplan_digest\trequests_digest\tbuild_digest\trow_count\th2d_bytes\td2h_bytes\tinputs_hash\tbatch_digest"
 
 export
 formatExpectedJobTsv : ExpectedDispatchJob -> String
@@ -465,7 +569,8 @@ formatExpectedJobTsv j =
   ++ joinBy "\t"
        [ show j.revisionId, show j.deviceTarget, hex16 j.registryId
        , j.planDigest, j.requestsDigest, j.buildDigest
-       , show j.rowCount, show j.h2dBytes, show j.d2hBytes, hex16 j.batchDigest ]
+       , show j.rowCount, show j.h2dBytes, show j.d2hBytes
+       , hex16 j.inputsHash, hex16 j.batchDigest ]
   ++ "\n"
 
 export
@@ -475,7 +580,7 @@ parseExpectedJobTsv txt = case filter (/= "") (lines txt) of
     if hdr /= expectedJobHeader
       then Left (BatchMalformedJob "header mismatch")
       else case forget (Data.String.split (== '\t') row) of
-        [revS, devS, regS, planS, reqS, bldS, rowsS, h2dS, d2hS, digS] => do
+        [revS, devS, regS, planS, reqS, bldS, rowsS, h2dS, d2hS, inHS, digS] => do
           Just rev  <- pure (parseBits64Dec revS) | Nothing => Left (BatchMalformedJob "invalid revision_id")
           Just dev  <- pure (parseGpuProfile devS) | Nothing => Left (BatchMalformedJob "invalid device_target")
           Just reg  <- pure (parseHexBits64 regS) | Nothing => Left (BatchMalformedJob "invalid registry_id")
@@ -485,29 +590,53 @@ parseExpectedJobTsv txt = case filter (/= "") (lines txt) of
           Just rows <- pure (parseNatStrict rowsS) | Nothing => Left (BatchMalformedJob "invalid row_count")
           Just h2d  <- pure (parseNatStrict h2dS)  | Nothing => Left (BatchMalformedJob "invalid h2d_bytes")
           Just d2h  <- pure (parseNatStrict d2hS)  | Nothing => Left (BatchMalformedJob "invalid d2h_bytes")
+          Just inH  <- pure (parseHexBits64 inHS)  | Nothing => Left (BatchMalformedJob "invalid inputs_hash")
           Just dig  <- pure (parseHexBits64 digS)  | Nothing => Left (BatchMalformedJob "invalid batch_digest")
-          Right (MkExpectedDispatchJob rev dev reg planS reqS bldS rows h2d d2h dig)
-        _ => Left (BatchMalformedJob "expected 10 tab-separated columns")
+          Right (MkExpectedDispatchJob rev dev reg planS reqS bldS rows h2d d2h inH dig)
+        _ => Left (BatchMalformedJob "expected 11 tab-separated columns")
   _ => Left (BatchMalformedJob "expected header and single job row")
 
-||| Authenticated receipt for a completed physical GPU dispatch (`MetalSession::execute()`).
+||| Observed runner receipt parsed strictly from `Runner.mm`'s `[receipt]` line.
+||| Carries ONLY facts actually measured and printed by the runner — never copies
+||| expected revision, row count, batch digest, or a hardcoded sentinel flag.
 public export
-record PhysicalDispatchReceipt where
-  constructor MkPhysicalDispatchReceipt
-  revisionId      : Bits64
-  deviceTarget    : GpuProfileId
-  registryId      : Bits64
-  planDigest      : String
-  requestsDigest  : String
-  buildDigest     : String
-  dispatchOrdinal : Nat
-  gpuStartSec     : Double
-  gpuEndSec       : Double
-  h2dBytes        : Nat
-  d2hBytes        : Nat
-  rowCount        : Nat
-  batchDigest     : Bits64
-  sentinelCleared : Bool
+record ObservedDispatchReceipt where
+  constructor MkObservedDispatchReceipt
+  deviceTarget      : GpuProfileId
+  registryId        : Bits64
+  planDigest        : String
+  requestsDigest    : String
+  buildDigest       : String
+  dispatchOrdinal   : Nat
+  dispatches        : Nat
+  gpuStartSec       : Double
+  gpuEndSec         : Double
+  h2dBytes          : Nat
+  d2hBytes          : Nat
+  outputsDownloaded : Nat
+  outputsTotal      : Nat
+  inputsHash        : Bits64
+  outputsHash       : Bits64
+
+||| Completed output observation derived strictly from the downloaded output buffer.
+public export
+record CompletedBatchOutput where
+  constructor MkCompletedBatchOutput
+  observedRowCount       : Nat
+  observedOutBytes       : Nat
+  outputsHash            : Bits64
+  firstUnclearedSentinel : Maybe Nat
+  rawSlots               : List Int32
+
+export
+observeBatchOutput : List Int32 -> CompletedBatchOutput
+observeBatchOutput raw =
+  let n = length raw
+  in MkCompletedBatchOutput n (n * 4) (outputSlotsHash raw) (findSentinel 0 raw) raw
+  where
+    findSentinel : Nat -> List Int32 -> Maybe Nat
+    findSentinel _ [] = Nothing
+    findSentinel r (x :: xs) = if x == noWriteSentinel then Just r else findSentinel (S r) xs
 
 splitKeyVal : String -> Either BatchError (String, String)
 splitKeyVal tok = case break (== '=') (unpack tok) of
@@ -528,12 +657,12 @@ reqReceiptKey k kvs = case lookup k kvs of
   Nothing => Left (BatchMalformedReceipt ("missing key: " ++ k))
 
 ||| Parse exact `[receipt] ...` lines emitted by `packages/device-hosts/Ml/Runner.mm`.
-||| Accepts optional `phase=prepare` lines, requires exactly one `phase=execute`
-||| line with `dispatches > 0` and `outputs=DL/TOT` (`1 <= DL <= TOT`).
+||| Takes ZERO expected arguments: accepts optional `phase=prepare` lines and
+||| requires exactly one `phase=execute` line with `dispatches > 0`,
+||| `outputs=DL/TOT` (`1 <= DL <= TOT`), and measured `inputs_hash` / `outputs_hash`.
 export
-parseRunnerReceipt : (rev : Bits64) -> (rowCount : Nat) -> (batchDigest : Bits64) ->
-                     String -> Either BatchError PhysicalDispatchReceipt
-parseRunnerReceipt rev rowCount batchDigest txt = do
+parseRunnerReceipt : String -> Either BatchError ObservedDispatchReceipt
+parseRunnerReceipt txt = do
   execs <- collect (lines txt) []
   case execs of
     []     => Left BatchMissingDispatch
@@ -553,7 +682,7 @@ parseRunnerReceipt rev rowCount batchDigest txt = do
           other     => Left (BatchMalformedReceipt ("unknown phase: " ++ other))
       _ => collect rest acc
 
-    decodeExec : List (String, String) -> Either BatchError PhysicalDispatchReceipt
+    decodeExec : List (String, String) -> Either BatchError ObservedDispatchReceipt
     decodeExec kvs = do
       tgtS  <- reqReceiptKey "target" kvs
       Just tgt <- pure (parseGpuProfile tgtS) | Nothing => Left (BatchMalformedReceipt ("unsupported target: " ++ tgtS))
@@ -575,38 +704,59 @@ parseRunnerReceipt rev rowCount batchDigest txt = do
       Just h2d <- pure (parseNatStrict h2dS) | Nothing => Left (BatchMalformedReceipt "invalid h2d")
       d2hS  <- reqReceiptKey "d2h" kvs
       Just d2h <- pure (parseNatStrict d2hS) | Nothing => Left (BatchMalformedReceipt "invalid d2h")
+      inHS  <- reqReceiptKey "inputs_hash" kvs
+      Just inH <- pure (parseHexBits64 inHS) | Nothing => Left (BatchMalformedReceipt "invalid inputs_hash")
+      outHS <- reqReceiptKey "outputs_hash" kvs
+      Just outH <- pure (parseHexBits64 outHS) | Nothing => Left (BatchMalformedReceipt "invalid outputs_hash")
       outS  <- reqReceiptKey "outputs" kvs
       case forget (Data.String.split (== '/') outS) of
         [dlS, totS] => do
           Just dl  <- pure (parseNatStrict dlS)  | Nothing => Left (BatchMalformedReceipt "invalid outputs downloaded count")
           Just tot <- pure (parseNatStrict totS) | Nothing => Left (BatchMalformedReceipt "invalid outputs total count")
           when (dl == 0 || dl > tot) (Left (BatchMalformedReceipt "missing downloaded output"))
-          Right (MkPhysicalDispatchReceipt rev tgt reg planS reqS bldS ord stSec enSec h2d d2h rowCount batchDigest True)
+          Right (MkObservedDispatchReceipt tgt reg planS reqS bldS ord dsp stSec enSec h2d d2h dl tot inH outH)
         _ => Left (BatchMalformedReceipt "invalid outputs field")
 
+||| Non-tautological cross-boundary check joining:
+|||   (1) expected dispatch job (`ExpectedDispatchJob`),
+|||   (2) current extracted graph batch (`ColumnBatch`),
+|||   (3) actual runner observation (`ObservedDispatchReceipt`), and
+|||   (4) actual completed output buffer (`CompletedBatchOutput`).
 export
-verifyDispatchReceipt : ExpectedDispatchJob -> ColumnBatch ->
-                        PhysicalDispatchReceipt -> Either BatchError ()
-verifyDispatchReceipt job batch r = do
+verifyDispatchCompletion :
+  ExpectedDispatchJob -> ColumnBatch ->
+  ObservedDispatchReceipt -> CompletedBatchOutput ->
+  Either BatchError ()
+verifyDispatchCompletion job batch obs completed = do
   when (batch.revisionId /= job.revisionId) (Left (BatchStaleRevision job.revisionId batch.revisionId))
-  when (r.revisionId /= job.revisionId) (Left (BatchStaleRevision job.revisionId r.revisionId))
-  when (r.deviceTarget /= job.deviceTarget) (Left (BatchWrongDevice job.deviceTarget r.deviceTarget))
-  when (job.registryId == 0 || r.registryId /= job.registryId) (Left (BatchWrongRegistry job.registryId r.registryId))
-  when (not (isHex64 job.planDigest) || r.planDigest /= job.planDigest) (Left (BatchBadDigest PlanDigest))
-  when (not (isHex64 job.requestsDigest) || r.requestsDigest /= job.requestsDigest) (Left (BatchBadDigest RequestsDigest))
-  when (not (isHex64 job.buildDigest) || r.buildDigest /= job.buildDigest) (Left (BatchBadDigest BuildDigest))
   when (batch.defCount /= job.rowCount) (Left (BatchRowCountMismatch job.rowCount batch.defCount))
-  when (r.rowCount /= job.rowCount) (Left (BatchRowCountMismatch job.rowCount r.rowCount))
-  when (r.h2dBytes /= job.h2dBytes || r.d2hBytes /= job.d2hBytes)
-       (Left (BatchTransferBytesMismatch job.h2dBytes r.h2dBytes job.d2hBytes r.d2hBytes))
   let actualDig = columnBatchDigest batch
+      actualInH = columnInputsHash batch
   when (job.batchDigest /= actualDig) (Left (BatchInputMismatch job.batchDigest actualDig))
-  when (r.batchDigest /= actualDig) (Left (BatchInputMismatch actualDig r.batchDigest))
-  when (r.dispatchOrdinal == 0) (Left BatchMissingDispatch)
-  when (not (r.gpuStartSec > 0.0 && r.gpuEndSec > r.gpuStartSec))
-       (Left (BatchInvalidTimestamps r.gpuStartSec r.gpuEndSec))
-  when (not r.sentinelCleared) (Left (BatchSentinelUncleared 0))
-  Right ()
+  when (job.inputsHash /= actualInH) (Left (BatchInputMismatch job.inputsHash actualInH))
+  when (obs.deviceTarget /= job.deviceTarget) (Left (BatchWrongDevice job.deviceTarget obs.deviceTarget))
+  when (job.registryId == 0 || obs.registryId /= job.registryId) (Left (BatchWrongRegistry job.registryId obs.registryId))
+  when (not (isHex64 job.planDigest) || obs.planDigest /= job.planDigest) (Left (BatchBadDigest PlanDigest))
+  when (not (isHex64 job.requestsDigest) || obs.requestsDigest /= job.requestsDigest) (Left (BatchBadDigest RequestsDigest))
+  when (not (isHex64 job.buildDigest) || obs.buildDigest /= job.buildDigest) (Left (BatchBadDigest BuildDigest))
+  when (obs.dispatchOrdinal == 0 || obs.dispatches == 0) (Left BatchMissingDispatch)
+  when (not (obs.gpuStartSec > 0.0 && obs.gpuEndSec > obs.gpuStartSec))
+       (Left (BatchInvalidTimestamps obs.gpuStartSec obs.gpuEndSec))
+  when (obs.outputsDownloaded == 0 || obs.outputsDownloaded > obs.outputsTotal)
+       (Left (BatchMalformedReceipt "missing downloaded output"))
+  when (obs.h2dBytes /= job.h2dBytes || obs.d2hBytes /= job.d2hBytes)
+       (Left (BatchTransferBytesMismatch job.h2dBytes obs.h2dBytes job.d2hBytes obs.d2hBytes))
+  when (obs.inputsHash == 0 || obs.inputsHash /= job.inputsHash)
+       (Left (BatchInputMismatch job.inputsHash obs.inputsHash))
+  when (completed.observedRowCount /= job.rowCount)
+       (Left (BatchRowCountMismatch job.rowCount completed.observedRowCount))
+  when (completed.observedOutBytes /= obs.d2hBytes)
+       (Left (BatchTransferBytesMismatch job.h2dBytes obs.h2dBytes obs.d2hBytes completed.observedOutBytes))
+  when (obs.outputsHash == 0 || completed.outputsHash /= obs.outputsHash)
+       (Left (BatchOutputMismatch obs.outputsHash completed.outputsHash))
+  case completed.firstUnclearedSentinel of
+    Just r  => Left (BatchSentinelUncleared r)
+    Nothing => Right ()
 
 ||| One function-qualified candidate rewrite from the GPU batch or CPU oracle.
 public export
@@ -736,10 +886,11 @@ validateProposalsForEditor :
   {0 imports : RustRegistry} -> {0 m : UIRModule} ->
   (lp : LinkedProof PhPostArrays imports m) ->
   (job : ExpectedDispatchJob) ->
-  PhysicalDispatchReceipt -> ColumnBatch -> List AddZeroProposal ->
+  ObservedDispatchReceipt -> CompletedBatchOutput ->
+  ColumnBatch -> List AddZeroProposal ->
   Either BatchError (ValidatedAddZeroBatch job.revisionId job.deviceTarget m)
-validateProposalsForEditor lp job receipt batch props = do
-  verifyDispatchReceipt job batch receipt
+validateProposalsForEditor lp job receipt completed batch props = do
+  verifyDispatchCompletion job batch receipt completed
   let bodies  = map (\cb => ((checkedGraph cb).fnId, MkKernelChecked cb)) (linkedBodies lp)
       bodyMap = byIdFromPairsWithSize (length bodies) bodies
   (fnList, totalAcc) <- go bodyMap Nothing SS.empty Nothing [] 0 props

@@ -532,39 +532,54 @@ checkGpuBatchAndControls = do
       bodiesAlt = [(idAt 1, MkKernelChecked cb1Alt), (idAt 2, kc2)]
   batch <- assertOk "extract multi-fn column batch" (extractColumnBatch 42 bodies)
   batchAlt <- assertOk "extract same-rev different-input batch" (extractColumnBatch 42 bodiesAlt)
+  batchRev43 <- assertOk "extract equal-size rev43 different-input batch" (extractColumnBatch 43 bodiesAlt)
   modBatch <- assertOk "extract linked 3-fn batch" (extractLinkedColumnBatch 42 modLnk)
   chainBatch <- assertOk "extract linked chain5 batch" (extractLinkedColumnBatch 42 chainLnk)
   let oracle = referenceAddZeroBatch batch
       oracleAlt = referenceAddZeroBatch batchAlt
+      oracleRev43 = referenceAddZeroBatch batchRev43
       modOracle = referenceAddZeroBatch modBatch
       chainOracle = referenceAddZeroBatch chainBatch
   [p1, p2] <- pure oracle | _ => Left (Broken ("expected 2 proposals, got " ++ show (length oracle)))
+  [a1, a2] <- pure oracleAlt | _ => Left (Broken ("expected 2 alt proposals, got " ++ show (length oracleAlt)))
   [mp1, mp2] <- pure modOracle | _ => Left (Broken ("expected 2 mod proposals, got " ++ show (length modOracle)))
   let planHex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       reqHex  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       bldHex  = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
       job     = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex batch
       jobAlt  = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex batchAlt
+      jobRev43 = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex batchRev43
       modJob  = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex modBatch
       chainJob = expectedAddZeroJob (ProfMetal MetalM2) 1 planHex reqHex bldHex chainBatch
       rawFor : Nat -> Int32
       rawFor r = if r == p1.row then cast p1.candidateBits else if r == p2.row then cast p2.candidateBits else 0
+      rawAltFor : Nat -> Int32
+      rawAltFor r = if r == a1.row then cast a1.candidateBits else if r == a2.row then cast a2.candidateBits else 0
       rawOk   = map rawFor (if batch.defCount == 0 then [] else [0 .. minus batch.defCount 1])
+      rawAlt  = map rawAltFor (if batchAlt.defCount == 0 then [] else [0 .. minus batchAlt.defCount 1])
       rawSent = map (\r => if r == p1.row then noWriteSentinel else rawFor r) (if batch.defCount == 0 then [] else [0 .. minus batch.defCount 1])
       rawBad  = map (\r => if r == p1.row then the Int32 9 else rawFor r) (if batch.defCount == 0 then [] else [0 .. minus batch.defCount 1])
       modRaw  = map (\r => if r == mp1.row then cast mp1.candidateBits else if r == mp2.row then cast mp2.candidateBits else 0)
                     (if modBatch.defCount == 0 then [] else [0 .. minus modBatch.defCount 1])
-      okRcpt  = MkPhysicalDispatchReceipt 42 (ProfMetal MetalM2) 1 planHex reqHex bldHex 1 10.0 10.5
-                  job.h2dBytes job.d2hBytes batch.defCount job.batchDigest True
-      modRcpt = MkPhysicalDispatchReceipt 42 (ProfMetal MetalM2) 1 planHex reqHex bldHex 2 11.0 11.5
-                  modJob.h2dBytes modJob.d2hBytes modBatch.defCount modJob.batchDigest True
-      chainRcpt = MkPhysicalDispatchReceipt 42 (ProfMetal MetalM2) 1 planHex reqHex bldHex 3 12.0 12.5
-                    chainJob.h2dBytes chainJob.d2hBytes chainBatch.defCount chainJob.batchDigest True
-      zeroOrd = { dispatchOrdinal := 0 } okRcpt
-      badTime = { gpuEndSec := 9.0 } okRcpt
-      badRev  = { revisionId := 41 } okRcpt
-      badDev  = { deviceTarget := ProfPtx PtxSm86 } okRcpt
-      noSent  = { sentinelCleared := False } okRcpt
+      chainRaw = map (\r => maybe (the Int32 0) (cast . (.candidateBits)) (find (\p => p.row == r) chainOracle))
+                     (if chainBatch.defCount == 0 then [] else [0 .. minus chainBatch.defCount 1])
+      completedOk    = observeBatchOutput rawOk
+      completedAlt   = observeBatchOutput rawAlt
+      completedSent  = observeBatchOutput rawSent
+      completedMod   = observeBatchOutput modRaw
+      completedChain = observeBatchOutput chainRaw
+      obsOk  = MkObservedDispatchReceipt (ProfMetal MetalM2) 1 planHex reqHex bldHex 1 1 10.0 10.5
+                 job.h2dBytes job.d2hBytes 1 1 job.inputsHash completedOk.outputsHash
+      obsAlt = MkObservedDispatchReceipt (ProfMetal MetalM2) 1 planHex reqHex bldHex 4 1 13.0 13.5
+                 jobRev43.h2dBytes jobRev43.d2hBytes 1 1 jobRev43.inputsHash completedAlt.outputsHash
+      obsSent = { outputsHash := completedSent.outputsHash } obsOk
+      obsMod = MkObservedDispatchReceipt (ProfMetal MetalM2) 1 planHex reqHex bldHex 2 1 11.0 11.5
+                 modJob.h2dBytes modJob.d2hBytes 1 1 modJob.inputsHash completedMod.outputsHash
+      obsChain = MkObservedDispatchReceipt (ProfMetal MetalM2) 1 planHex reqHex bldHex 3 1 12.0 12.5
+                   chainJob.h2dBytes chainJob.d2hBytes 1 1 chainJob.inputsHash completedChain.outputsHash
+      zeroOrd = { dispatchOrdinal := 0 } obsOk
+      badTime = { gpuEndSec := 9.0 } obsOk
+      badDev  = { deviceTarget := ProfPtx PtxSm86 } obsOk
       forgedFn   = { fnId := idAt 2 } p1
       forgedBits = { candidateBits := 2 } p1
       forgedNode = { nodeId := idAt 99 } p1
@@ -577,28 +592,47 @@ checkGpuBatchAndControls = do
                    ++ " gpu_start_s=10.000000 gpu_end_s=10.500000 gpu_ms=500.000 wall_ms=510.000"
                    ++ " h2d=" ++ show job.h2dBytes ++ " d2h=" ++ show job.d2hBytes
                    ++ " allocs=6 compiles=1 outputs=1/1"
+                   ++ " inputs_hash=" ++ hex16 job.inputsHash
+                   ++ " outputs_hash=" ++ hex16 completedOk.outputsHash
+      rcptMissingHash = "[receipt] phase=execute target=metal-m2-max registry_id=0x1 plan=" ++ planHex
+                          ++ " requests=" ++ reqHex ++ " build=" ++ bldHex
+                          ++ " dispatch_ordinal=1 dispatches=1 skipped_empty=0"
+                          ++ " gpu_start_s=10.000000 gpu_end_s=10.500000 gpu_ms=500.000 wall_ms=510.000"
+                          ++ " h2d=" ++ show job.h2dBytes ++ " d2h=" ++ show job.d2hBytes
+                          ++ " allocs=6 compiles=1 outputs=1/1"
       prepOnlyLine = "[receipt] phase=prepare target=metal-m2-max registry_id=0x1 plan=" ++ planHex
                        ++ " requests=" ++ reqHex ++ " build=" ++ bldHex
                        ++ " dispatch_ordinal=0 dispatches=0 skipped_empty=0"
                        ++ " gpu_start_s=0.000000 gpu_end_s=0.000000 gpu_ms=0.000 wall_ms=1.000"
                        ++ " h2d=0 d2h=0 allocs=6 compiles=1 outputs=0/1"
+                       ++ " inputs_hash=0x0000000000000000 outputs_hash=0x0000000000000000"
       zeroDspLine = "[receipt] phase=execute target=metal-m2-max registry_id=0x1 plan=" ++ planHex
                       ++ " requests=" ++ reqHex ++ " build=" ++ bldHex
                       ++ " dispatch_ordinal=1 dispatches=0 skipped_empty=1"
                       ++ " gpu_start_s=10.000000 gpu_end_s=10.500000 gpu_ms=0.000 wall_ms=1.000"
                       ++ " h2d=0 d2h=0 allocs=0 compiles=0 outputs=1/1"
+                      ++ " inputs_hash=" ++ hex16 job.inputsHash
+                      ++ " outputs_hash=" ++ hex16 completedOk.outputsHash
+      prepMeta = preparedBatchMeta (ProfMetal MetalM2) batch
+      badPrepMeta = unlines
+        [ preparedMetaHeader
+        , joinBy "\t" [ show prepMeta.revisionId, show prepMeta.deviceTarget, show prepMeta.rowCount
+                      , show prepMeta.h2dBytes, show prepMeta.d2hBytes, hex16 prepMeta.inputsHash
+                      , hex16 prepMeta.batchDigest, "ReqElement", "strict", "EXECUTED" ] ]
       sample  = MkCrossoverSample 37 True 100.0 10.0 25000.0 150.0 20.0 10.0 50.0 30.0
-  decoded <- assertOk "decode valid add-zero proposals" (decodeProposals batch rawOk)
-  modDecoded <- assertOk "decode linked 3-fn proposals" (decodeProposals modBatch modRaw)
-  validated <- assertOk "A5 validate multi-fn proposals" (validateProposalsForEditor pairLnk job okRcpt batch decoded)
-  modVal <- assertOk "A5 validate linked 3-fn proposals" (validateProposalsForEditor modLnk modJob modRcpt modBatch modDecoded)
-  chainVal <- assertOk "A5 validate chain5 proposals" (validateProposalsForEditor chainLnk chainJob chainRcpt chainBatch chainOracle)
+  decoded <- assertOk "decode valid add-zero proposals" (decodeProposals batch completedOk.rawSlots)
+  decodedAlt <- assertOk "decode alt add-zero proposals" (decodeProposals batchAlt completedAlt.rawSlots)
+  modDecoded <- assertOk "decode linked 3-fn proposals" (decodeProposals modBatch completedMod.rawSlots)
+  validated <- assertOk "A5 validate multi-fn proposals" (validateProposalsForEditor pairLnk job obsOk completedOk batch decoded)
+  modVal <- assertOk "A5 validate linked 3-fn proposals" (validateProposalsForEditor modLnk modJob obsMod completedMod modBatch modDecoded)
+  chainVal <- assertOk "A5 validate chain5 proposals" (validateProposalsForEditor chainLnk chainJob obsChain completedChain chainBatch chainOracle)
   (editedMod ** _) <- assertOk "applyValidatedAddZero 3-fn module" (applyValidatedAddZero mod3 modLnk modVal)
   (editedChainMod ** _) <- assertOk "applyValidatedAddZero chain5 module" (applyValidatedAddZero modChain chainLnk chainVal)
   [efn1, efn2, efn3] <- pure editedMod.fns | _ => Left (Broken "expected 3 edited functions")
   [efnChain] <- pure editedChainMod.fns | _ => Left (Broken "expected 1 edited chain function")
-  parsedRcpt <- assertOk "parse valid runner receipt" (parseRunnerReceipt 42 batch.defCount job.batchDigest (prepOnlyLine ++ "\n" ++ rcptLine ++ "\n"))
+  parsedRcpt <- assertOk "parse valid runner receipt" (parseRunnerReceipt (prepOnlyLine ++ "\n" ++ rcptLine ++ "\n"))
   parsedJob <- assertOk "roundtrip expected job TSV" (parseExpectedJobTsv (formatExpectedJobTsv job))
+  parsedMeta <- assertOk "roundtrip prepared batch meta TSV" (parsePreparedMetaTsv (formatPreparedMetaTsv prepMeta))
   diffEq <- assertOk "linear merge equal" (compareProposals decoded oracle)
   diffSameRow <- assertOk "linear merge same-row disagreement" (compareProposals [forgedNode, p2] oracle)
   diffOm <- assertOk "linear merge omission" (compareProposals (drop 1 decoded) oracle)
@@ -617,15 +651,15 @@ checkGpuBatchAndControls = do
     , assertEq "checked editor drops 1 AluAdd from fn2" (minus (length fn2.nodes) 1) (length efn2.nodes)
     , assertEq "checked editor preserves untouched fn3" (length fn3.nodes) (length efn3.nodes)
     , assertErr "validateProposalsForEditor rejects zero dispatch" (\case BatchMissingDispatch => True; _ => False)
-        (validateProposalsForEditor modLnk modJob ({ dispatchOrdinal := 0 } modRcpt) modBatch modDecoded)
+        (validateProposalsForEditor modLnk modJob ({ dispatchOrdinal := 0 } obsMod) completedMod modBatch modDecoded)
     , assertErr "validateProposalsForEditor rejects wrong device" (\case BatchWrongDevice _ _ => True; _ => False)
-        (validateProposalsForEditor modLnk modJob ({ deviceTarget := ProfPtx PtxSm86 } modRcpt) modBatch modDecoded)
+        (validateProposalsForEditor modLnk modJob ({ deviceTarget := ProfPtx PtxSm86 } obsMod) completedMod modBatch modDecoded)
     , assertErr "validateProposalsForEditor rejects stale revision" (\case BatchStaleRevision 42 41 => True; _ => False)
-        (validateProposalsForEditor modLnk modJob ({ revisionId := 41 } modRcpt) modBatch modDecoded)
+        (validateProposalsForEditor modLnk modJob obsMod completedMod ({ revisionId := 41 } modBatch) modDecoded)
     , assertErr "validateProposalsForEditor rejects forged candidateBits" (\case BatchInvalidProposal _ _ => True; _ => False)
-        (validateProposalsForEditor modLnk modJob modRcpt modBatch [{ candidateBits := 2 } mp1])
+        (validateProposalsForEditor modLnk modJob obsMod completedMod modBatch [{ candidateBits := 2 } mp1])
     , assertErr "validateProposalsForEditor rejects non-canonical row order" (\case BatchNonCanonicalRow _ _ => True; _ => False)
-        (validateProposalsForEditor pairLnk job okRcpt batch [p2, p1])
+        (validateProposalsForEditor pairLnk job obsOk completedOk batch [p2, p1])
     , assertEq "zero false positives" [] diffEq.falsePositives
     , assertEq "zero omissions" [] diffEq.omissions
     , assertEq "same-row false positive surfaced" 1 (length diffSameRow.falsePositives)
@@ -635,51 +669,69 @@ checkGpuBatchAndControls = do
         (compareProposals (forgedNode :: decoded) oracle)
     , assertErr "linear merge rejects non-canonical row order" (\case BatchNonCanonicalRow _ _ => True; _ => False)
         (compareProposals [p2, p1] oracle)
-    , assertOk "parsed runner receipt passes verifyDispatchReceipt" (verifyDispatchReceipt job batch parsedRcpt)
+    , assertOk "parsed runner receipt passes verifyDispatchCompletion" (verifyDispatchCompletion job batch parsedRcpt completedOk)
+    , assertErr "runner receipt missing inputs_hash/outputs_hash rejected" (\case BatchMalformedReceipt _ => True; _ => False)
+        (parseRunnerReceipt rcptMissingHash)
     , assertErr "prepare-only runner receipt rejected" (\case BatchMissingDispatch => True; _ => False)
-        (parseRunnerReceipt 42 batch.defCount job.batchDigest prepOnlyLine)
+        (parseRunnerReceipt prepOnlyLine)
     , assertErr "dispatches=0 runner receipt rejected" (\case BatchMissingDispatch => True; _ => False)
-        (parseRunnerReceipt 42 batch.defCount job.batchDigest zeroDspLine)
+        (parseRunnerReceipt zeroDspLine)
     , assertErr "ambiguous multi-execute runner receipt rejected" (\case BatchMalformedReceipt _ => True; _ => False)
-        (parseRunnerReceipt 42 batch.defCount job.batchDigest (rcptLine ++ "\n" ++ rcptLine))
-    , assertEq "expected job TSV round-trips fields" (job.revisionId, job.deviceTarget, job.registryId, job.rowCount, job.h2dBytes, job.d2hBytes, job.batchDigest)
-        (parsedJob.revisionId, parsedJob.deviceTarget, parsedJob.registryId, parsedJob.rowCount, parsedJob.h2dBytes, parsedJob.d2hBytes, parsedJob.batchDigest)
+        (parseRunnerReceipt (rcptLine ++ "\n" ++ rcptLine))
+    , assertEq "prepared batch meta TSV round-trips fields" (prepMeta.revisionId, prepMeta.deviceTarget, prepMeta.rowCount, prepMeta.h2dBytes, prepMeta.d2hBytes, prepMeta.inputsHash, prepMeta.batchDigest)
+        (parsedMeta.revisionId, parsedMeta.deviceTarget, parsedMeta.rowCount, parsedMeta.h2dBytes, parsedMeta.d2hBytes, parsedMeta.inputsHash, parsedMeta.batchDigest)
+    , assertErr "prepared meta TSV rejects EXECUTED status" (\case BatchMalformedJob _ => True; _ => False)
+        (parsePreparedMetaTsv badPrepMeta)
+    , assertEq "expected job TSV round-trips fields" (job.revisionId, job.deviceTarget, job.registryId, job.rowCount, job.h2dBytes, job.d2hBytes, job.inputsHash, job.batchDigest)
+        (parsedJob.revisionId, parsedJob.deviceTarget, parsedJob.registryId, parsedJob.rowCount, parsedJob.h2dBytes, parsedJob.d2hBytes, parsedJob.inputsHash, parsedJob.batchDigest)
     , assertErr "malformed job TSV rejected" (\case BatchMalformedJob _ => True; _ => False)
         (parseExpectedJobTsv "bad\theader\n")
     , assertErr "duplicate FnId rejected" (\case BatchDuplicateFn _ => True; _ => False) (extractColumnBatch 42 [(idAt 1, kc1), (idAt 1, kc1)])
     , assertErr "cross-function operand row rejected" (\case BatchCrossFunctionRow _ _ => True; _ => False) (decodeProposals crossBatch rawOk)
-    , assertErr "forged fnId rejected" (\case BatchWrongFunction _ _ => True; _ => False) (validateProposalsForEditor pairLnk job okRcpt batch [forgedFn])
-    , assertErr "forged candidateBits rejected" (\case BatchInvalidProposal _ _ => True; _ => False) (validateProposalsForEditor pairLnk job okRcpt batch [forgedBits])
-    , assertErr "forged nodeId rejected" (\case BatchForgedRow _ => True; _ => False) (validateProposalsForEditor pairLnk job okRcpt batch [forgedNode])
-    , assertErr "duplicate row rejected" (\case BatchDuplicateRow _ => True; _ => False) (validateProposalsForEditor pairLnk job okRcpt batch [p1, p1])
+    , assertErr "forged fnId rejected" (\case BatchWrongFunction _ _ => True; _ => False) (validateProposalsForEditor pairLnk job obsOk completedOk batch [forgedFn])
+    , assertErr "forged candidateBits rejected" (\case BatchInvalidProposal _ _ => True; _ => False) (validateProposalsForEditor pairLnk job obsOk completedOk batch [forgedBits])
+    , assertErr "forged nodeId rejected" (\case BatchForgedRow _ => True; _ => False) (validateProposalsForEditor pairLnk job obsOk completedOk batch [forgedNode])
+    , assertErr "duplicate row rejected" (\case BatchDuplicateRow _ => True; _ => False) (validateProposalsForEditor pairLnk job obsOk completedOk batch [p1, p1])
     , assertErr "no-write sentinel rejected" (\case BatchSentinelUncleared _ => True; _ => False) (decodeProposals batch rawSent)
     , assertErr "invalid proposal code rejected" (\case BatchInvalidCode _ 9 => True; _ => False) (decodeProposals batch rawBad)
-    , assertOk "valid physical dispatch receipt" (verifyDispatchReceipt job batch okRcpt)
+    , assertOk "valid physical dispatch completion" (verifyDispatchCompletion job batch obsOk completedOk)
+    , assertEq "equal-size different-revision jobs match size" (job.rowCount, job.h2dBytes, job.d2hBytes) (jobRev43.rowCount, jobRev43.h2dBytes, jobRev43.d2hBytes)
+    , assertErr "swapped completed output rejected (BatchOutputMismatch)" (\case BatchOutputMismatch _ _ => True; _ => False)
+        (verifyDispatchCompletion job batch obsOk completedAlt)
+    , assertErr "validateProposalsForEditor rejects swapped completed output" (\case BatchOutputMismatch _ _ => True; _ => False)
+        (validateProposalsForEditor pairLnk job obsOk completedAlt batch decodedAlt)
+    , assertErr "equal-size diff-rev swapped receipt+output rejected" (\case BatchInputMismatch _ _ => True; _ => False)
+        (verifyDispatchCompletion job batch obsAlt completedAlt)
+    , assertErr "validateProposalsForEditor rejects equal-size diff-rev swapped receipt+output" (\case BatchInputMismatch _ _ => True; _ => False)
+        (validateProposalsForEditor pairLnk job obsAlt completedAlt batch decodedAlt)
+    , assertErr "equal-size diff-rev stale revision rejected" (\case BatchStaleRevision 43 42 => True; _ => False)
+        (verifyDispatchCompletion jobRev43 batch obsOk completedOk)
     , assertErr "same-rev different-input receipt cross-replay rejected" (\case BatchInputMismatch _ _ => True; _ => False)
-        (verifyDispatchReceipt jobAlt batchAlt okRcpt)
+        (verifyDispatchCompletion jobAlt batchAlt obsOk completedAlt)
     , assertErr "validateProposalsForEditor rejects cross-replay receipt" (\case BatchInputMismatch _ _ => True; _ => False)
-        (validateProposalsForEditor altLnk jobAlt okRcpt batchAlt oracleAlt)
+        (validateProposalsForEditor altLnk jobAlt obsOk completedAlt batchAlt oracleAlt)
     , assertErr "wrong rowCount rejected" (\case BatchRowCountMismatch _ _ => True; _ => False)
-        (verifyDispatchReceipt job batch ({ rowCount := S batch.defCount } okRcpt))
+        (verifyDispatchCompletion job batch obsOk ({ observedRowCount := S batch.defCount } completedOk))
     , assertErr "zero registryId rejected" (\case BatchWrongRegistry _ _ => True; _ => False)
-        (verifyDispatchReceipt ({ registryId := 0 } job) batch ({ registryId := 0 } okRcpt))
+        (verifyDispatchCompletion ({ registryId := 0 } job) batch ({ registryId := 0 } obsOk) completedOk)
     , assertErr "mismatched registryId rejected" (\case BatchWrongRegistry _ _ => True; _ => False)
-        (verifyDispatchReceipt job batch ({ registryId := 99 } okRcpt))
+        (verifyDispatchCompletion job batch ({ registryId := 99 } obsOk) completedOk)
     , assertErr "wrong h2dBytes rejected" (\case BatchTransferBytesMismatch _ _ _ _ => True; _ => False)
-        (verifyDispatchReceipt job batch ({ h2dBytes := 0 } okRcpt))
+        (verifyDispatchCompletion job batch ({ h2dBytes := 0 } obsOk) completedOk)
     , assertErr "wrong d2hBytes rejected" (\case BatchTransferBytesMismatch _ _ _ _ => True; _ => False)
-        (verifyDispatchReceipt job batch ({ d2hBytes := 0 } okRcpt))
+        (verifyDispatchCompletion job batch ({ d2hBytes := 0 } obsOk) completedOk)
     , assertErr "non-64-hex planDigest rejected" (\case BatchBadDigest PlanDigest => True; _ => False)
-        (verifyDispatchReceipt ({ planDigest := "abc" } job) batch ({ planDigest := "abc" } okRcpt))
+        (verifyDispatchCompletion ({ planDigest := "abc" } job) batch ({ planDigest := "abc" } obsOk) completedOk)
     , assertErr "mismatched requestsDigest rejected" (\case BatchBadDigest RequestsDigest => True; _ => False)
-        (verifyDispatchReceipt job batch ({ requestsDigest := planHex } okRcpt))
+        (verifyDispatchCompletion job batch ({ requestsDigest := planHex } obsOk) completedOk)
     , assertErr "mismatched buildDigest rejected" (\case BatchBadDigest BuildDigest => True; _ => False)
-        (verifyDispatchReceipt job batch ({ buildDigest := planHex } okRcpt))
-    , assertErr "prepared-only zero dispatch rejected" (\case BatchMissingDispatch => True; _ => False) (verifyDispatchReceipt job batch zeroOrd)
-    , assertErr "invalid GPU timestamp rejected" (\case BatchInvalidTimestamps _ _ => True; _ => False) (verifyDispatchReceipt job batch badTime)
-    , assertErr "stale revision rejected" (\case BatchStaleRevision 42 41 => True; _ => False) (verifyDispatchReceipt job batch badRev)
-    , assertErr "wrong device rejected" (\case BatchWrongDevice _ _ => True; _ => False) (verifyDispatchReceipt job batch badDev)
-    , assertErr "uncleared sentinel receipt rejected" (\case BatchSentinelUncleared _ => True; _ => False) (verifyDispatchReceipt job batch noSent)
+        (verifyDispatchCompletion job batch ({ buildDigest := planHex } obsOk) completedOk)
+    , assertErr "prepared-only zero dispatch rejected" (\case BatchMissingDispatch => True; _ => False) (verifyDispatchCompletion job batch zeroOrd completedOk)
+    , assertErr "invalid GPU timestamp rejected" (\case BatchInvalidTimestamps _ _ => True; _ => False) (verifyDispatchCompletion job batch badTime completedOk)
+    , assertErr "stale revision rejected" (\case BatchStaleRevision 42 41 => True; _ => False) (verifyDispatchCompletion job ({ revisionId := 41 } batch) obsOk completedOk)
+    , assertErr "wrong device rejected" (\case BatchWrongDevice _ _ => True; _ => False) (verifyDispatchCompletion job batch badDev completedOk)
+    , assertErr "uncleared sentinel derived from output buffer rejected" (\case BatchSentinelUncleared _ => True; _ => False)
+        (verifyDispatchCompletion job batch obsSent completedSent)
     , assertEq "Unicode fα != fβ" False (sanitizeKernelName "fα" == sanitizeKernelName "fβ")
     , assertEq "0 != k_0" False (sanitizeKernelName "0" == sanitizeKernelName "k_0")
     , assertEq "empty != idris_kernel" False (sanitizeKernelName "" == sanitizeKernelName "idris_kernel")

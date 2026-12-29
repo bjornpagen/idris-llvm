@@ -1026,9 +1026,7 @@ prepareGpuAddZeroBatch profile rev inUirm outDir = do
   Right _ <- pure (mapFst show (checkLinked PhPostArrays UOp.ExtSym.noImports kmod)) | Left err => pure (Left err)
   Right () <- ensureOutDir outDir | Left err => pure (Left err)
   let colCount = S batch.defCount
-      h2dBytes = expectedAddZeroH2dBytes batch.defCount
-      d2hBytes = expectedAddZeroD2hBytes batch.defCount
-      digHex   = hex16 (columnBatchDigest batch)
+      metaRec  = preparedBatchMeta profile batch
   Right () <- writeInt32VectorFile (outDir ++ "/opTag.bin")     batch.opTag     colCount | Left err => pure (Left err)
   Right () <- writeInt32VectorFile (outDir ++ "/intWidth.bin")  batch.intWidth  colCount | Left err => pure (Left err)
   Right () <- writeInt32VectorFile (outDir ++ "/lhsRow.bin")    batch.lhsRow    colCount | Left err => pure (Left err)
@@ -1036,23 +1034,14 @@ prepareGpuAddZeroBatch profile rev inUirm outDir = do
   Right () <- writeInt32VectorFile (outDir ++ "/isZeroInt.bin") batch.isZeroInt colCount | Left err => pure (Left err)
   Right () <- writeSentinelFile    (outDir ++ "/out.sentinel.bin") batch.defCount        | Left err => pure (Left err)
   Right () <- writeBytesFile       (outDir ++ "/add_zero_batch.uirm") (encodeModule kmod) | Left err => pure (Left err)
-  let meta = unlines
-        [ "revision_id\t" ++ show rev
-        , "device_target\t" ++ show profile
-        , "row_count\t" ++ show batch.defCount
-        , "h2d_bytes\t" ++ show h2dBytes
-        , "d2h_bytes\t" ++ show d2hBytes
-        , "batch_digest\t" ++ digHex
-        , "schedule\tReqElement"
-        , "fp_contract\tstrict"
-        , "dispatch_status\tPREPARED_UNRUN" ]
-  Right () <- writeTextFile (outDir ++ "/batch-meta.tsv") meta | Left err => pure (Left err)
+  Right () <- writeTextFile (outDir ++ "/batch-meta.tsv") (formatPreparedMetaTsv metaRec) | Left err => pure (Left err)
   pure (Right ("PREPARED_UNRUN profile=" ++ show profile
-    ++ " rev=" ++ show rev
-    ++ " rows=" ++ show batch.defCount
-    ++ " h2d=" ++ show h2dBytes
-    ++ " d2h=" ++ show d2hBytes
-    ++ " batch_digest=" ++ digHex
+    ++ " rev=" ++ show metaRec.revisionId
+    ++ " rows=" ++ show metaRec.rowCount
+    ++ " h2d=" ++ show metaRec.h2dBytes
+    ++ " d2h=" ++ show metaRec.d2hBytes
+    ++ " inputs_hash=" ++ hex16 metaRec.inputsHash
+    ++ " batch_digest=" ++ hex16 metaRec.batchDigest
     ++ " dir=" ++ outDir
     ++ " physical_dispatch=UNRUN"))
 
@@ -1068,16 +1057,16 @@ commitGpuAddZeroBatch inUirm jobPath receiptPath outBinPath outUirm = do
   Right jobTxt <- readFile jobPath | Left err => pure (Left (show err))
   Right job <- pure (mapFst show (parseExpectedJobTsv jobTxt)) | Left err => pure (Left err)
   Right rcptTxt <- readFile receiptPath | Left err => pure (Left (show err))
-  Right receipt <- pure (mapFst show (parseRunnerReceipt job.revisionId job.rowCount job.batchDigest rcptTxt))
-    | Left err => pure (Left err)
+  Right observed <- pure (mapFst show (parseRunnerReceipt rcptTxt)) | Left err => pure (Left err)
   let expectedOutBytes = cast {to = Int} (expectedAddZeroD2hBytes job.rowCount)
   Right outBuf <- runEitherT (readArtifact outBinPath (Just expectedOutBytes))
     | Left err => pure (Left (show err))
   rawOut <- readInt32List outBuf job.rowCount
+  let completed = observeBatchOutput rawOut
   pureErr <- pure $ do
     batch <- mapFst show (extractLinkedColumnBatch job.revisionId lp)
-    decoded <- mapFst show (decodeProposals batch rawOut)
-    validated <- mapFst show (validateProposalsForEditor lp job receipt batch decoded)
+    decoded <- mapFst show (decodeProposals batch completed.rawSlots)
+    validated <- mapFst show (validateProposalsForEditor lp job observed completed batch decoded)
     (outMod ** _) <- mapFst show (applyValidatedAddZero m lp validated)
     Right (validatedCount validated, encodeModule outMod)
   case pureErr of

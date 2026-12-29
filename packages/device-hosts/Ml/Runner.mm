@@ -92,9 +92,38 @@ bool isHex64(std::string_view sv) {
   });
 }
 
+constexpr uint64_t kFnvOffset64 = 0xcbf29ce484222325ULL;
+constexpr uint64_t kFnvPrime64  = 0x100000001b3ULL;
+
+uint64_t fnvByte(uint64_t h, uint8_t b) { return (h ^ static_cast<uint64_t>(b)) * kFnvPrime64; }
+uint64_t fnvU64LE(uint64_t h, uint64_t v) {
+  for (unsigned shift = 0; shift < 64u; shift += 8u)
+    h = fnvByte(h, static_cast<uint8_t>((v >> shift) & 0xffULL));
+  return h;
+}
+
+struct NamedBytes {
+  std::string_view id;
+  std::span<const uint8_t> data;
+};
+
+uint64_t hashNamedBuffers(std::vector<NamedBytes> items) {
+  std::sort(items.begin(), items.end(), [](const NamedBytes& a, const NamedBytes& b) {
+    return a.id < b.id;
+  });
+  uint64_t h = kFnvOffset64;
+  for (const auto& item : items) {
+    h = fnvU64LE(h, static_cast<uint64_t>(item.id.size()));
+    for (unsigned char c : item.id) h = fnvByte(h, static_cast<uint8_t>(c));
+    h = fnvU64LE(h, static_cast<uint64_t>(item.data.size()));
+    for (uint8_t b : item.data) h = fnvByte(h, b);
+  }
+  return h;
+}
+
 void printReceipt(std::string_view phase, const DeviceInfo& d, const ValidatedPlan& plan,
                   std::string_view expect_plan, const CallMetrics& m, size_t outputs_dl,
-                  size_t outputs_total) {
+                  size_t outputs_total, uint64_t inputs_hash, uint64_t outputs_hash) {
   std::cout << "[receipt] phase=" << phase
             << " target=" << (d.target ? d.target : "unsupported")
             << " registry_id=0x" << std::hex << d.registry_id << std::dec
@@ -112,7 +141,10 @@ void printReceipt(std::string_view phase, const DeviceInfo& d, const ValidatedPl
             << " d2h=" << m.device_to_host_bytes
             << " allocs=" << m.allocations_made
             << " compiles=" << m.compilations_made
-            << " outputs=" << outputs_dl << "/" << outputs_total << "\n";
+            << " outputs=" << outputs_dl << "/" << outputs_total
+            << " inputs_hash=0x" << std::hex << std::setw(16) << std::setfill('0') << inputs_hash
+            << " outputs_hash=0x" << std::setw(16) << std::setfill('0') << outputs_hash
+            << std::setfill(' ') << std::dec << "\n";
 }
 
 std::optional<std::pair<std::string_view, std::string_view>> splitEq(std::string_view sv) {
@@ -410,7 +442,7 @@ int run(int argc, char** argv) {
     if (!m) failMsg("fatal: " + formatError(m.error()));
     else {
       printCallMetrics("prepare", *m);
-      printReceipt("prepare", sess.deviceInfo(), sess.plan(), *expected, *m, 0, total_caller_outputs);
+      printReceipt("prepare", sess.deviceInfo(), sess.plan(), *expected, *m, 0, total_caller_outputs, 0ULL, 0ULL);
     }
     return m.has_value();
   };
@@ -438,8 +470,21 @@ int run(int argc, char** argv) {
     summary.total_weight_xfer += m->weight_bytes_transferred;
     summary.peak_phys_footprint = std::max(summary.peak_phys_footprint, m->phys_footprint_peak_bytes);
     if (!quiet) {
+      std::vector<NamedBytes> in_bufs;
+      in_bufs.reserve(ci.caller_inputs.size());
+      for (const auto& u : ci.caller_inputs)
+        in_bufs.push_back({slots[u.alloc_idx].id, u.data});
+      const uint64_t inputs_hash = hashNamedBuffers(std::move(in_bufs));
+
+      std::vector<NamedBytes> out_bufs;
+      out_bufs.reserve(ci.caller_outputs.size());
+      for (const auto& d : ci.caller_outputs)
+        out_bufs.push_back({slots[d.alloc_idx].id, std::span<const uint8_t>(d.dst.data(), d.dst.size())});
+      const uint64_t outputs_hash = hashNamedBuffers(std::move(out_bufs));
+
       printCallMetrics(label, *m);
-      printReceipt("execute", sess.deviceInfo(), sess.plan(), *expected, *m, ci.caller_outputs.size(), total_caller_outputs);
+      printReceipt("execute", sess.deviceInfo(), sess.plan(), *expected, *m,
+                   ci.caller_outputs.size(), total_caller_outputs, inputs_hash, outputs_hash);
     }
     return true;
   };
