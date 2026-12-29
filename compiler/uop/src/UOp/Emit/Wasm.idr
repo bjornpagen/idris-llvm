@@ -331,7 +331,7 @@ openShard kind opts image work idx shard assigned = do
                         *> traverse_ (\r => traverse_ (checkNodeTy f.fnName . (.argTy)) r.args) f.regions
                         *> traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
           entries <- traverse (signature ctx lays) ops
-          ds <- descriptors lays wireIdx boundary
+          ds <- descriptors (emissionLayouts image.result) wireIdx boundary
           Right (ctx, Right $ do
             let quoted = formatLlvmBytes contract
             ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")

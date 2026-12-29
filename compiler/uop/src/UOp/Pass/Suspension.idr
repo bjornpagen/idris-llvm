@@ -7,6 +7,7 @@ module UOp.Pass.Suspension
 
 import Data.List
 import Data.Maybe
+import Data.Vect
 import Linear.ST
 import UOp.DisplayName
 import UOp.Effects
@@ -53,12 +54,12 @@ blocksSharing whenRun fg = anyList blocks fg.nodes
       InstIsUnique => True
       InstLoad => True
       InstExtCall (BuiltinCall bs) =>
-        not (canEliminate (builtinExtSym bs).effects) || elem bs
+        not (canEliminate (builtinExtSym bs).effects) || elem bs (the (List BuiltinSym)
           [ SymHandleFileTimeAtimeSec, SymHandleFileTimeAtimeNsec
           , SymHandleFileTimeMtimeSec, SymHandleFileTimeMtimeNsec
           , SymHandleFileTimeCtimeSec, SymHandleFileTimeCtimeNsec
           , SymHandleHoldsString, SymStrFreeze
-          , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB ]
+          , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB ])
       _ => nodeMustKeep nd
 
 record Registry (0 s : Type) where
@@ -234,10 +235,15 @@ data SuspensionResult : (0 m : UIRModule) -> Type where
   NoSuspensions  : (0 closed : m.closures = []) -> SuspensionResult m
   ClosedDelaysTo : ClosedSuspensions m -> SuspensionResult m
 
+alreadyClosed : (m : UIRModule) -> Either VerifyError (SuspensionResult m)
+alreadyClosed m with (m.closures) proof closed
+  _ | [] = Right (NoSuspensions closed)
+  _ | _ :: _ = Left ErrResidualClosures
+
 export
 closeSuspensions : HwTarget -> (m : UIRModule) -> LinkedProof PhPostArrays imports m ->
                    Either VerifyError (SuspensionResult m)
-closeSuspensions hw m@(MkUIRModule _ _ _ _ _) checked = runST (\s => do
+closeSuspensions hw m checked = runST (\s => do
   let top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
   supply <- newSTRef m.nextFn
@@ -251,16 +257,14 @@ closeSuspensions hw m@(MkUIRModule _ _ _ _ _) checked = runST (\s => do
   families <- readSTRef groups
   -- Every conversion of a memo registers a family, including types in sums.
   False <- pure (isNil families)
-    | True => pure $ case m.closures of
-        [] => Right (NoSuspensions Refl)
-        _ => Left ErrResidualClosures
+    | True => pure (alreadyClosed m)
   -- Evaluation is a zero-argument closure call. Its lift and dispatcher
   -- consume the same family, including the reserved Running/Cached tags.
   entries <- mapReverseST (\f => do
     arms <- toListSTVec f.sites
     pure (f, MkResolvedFamily f.sid f.sid f.resume ("__idris_resume_" ++ show f.sid) (MkClosSig [] f.answer) arms)) families
   let sites = concatMap (\(_, fam) => map (fam,) fam.sites) entries
-  Right (fs ** (liftDiff, impl)) <- liftDelays ({ sums := sums, fns := closedFns } m, sites) | Left err => pure (Left err)
+  Right (fs ** (liftDiff, impl)) <- liftDelays (MkUIRModule m.roots m.nextFn sums m.closures closedFns, sites) | Left err => pure (Left err)
   helpers <- mapListST (\(f, fam) => do
     body <- dispatchDelay fam
     let shapes = map (map fst . capParams) fam.sites
@@ -268,6 +272,5 @@ closeSuspensions hw m@(MkUIRModule _ _ _ _ _) checked = runST (\s => do
   sup <- readSTRef supply
   let addedSums = map fst helpers
       extra = concatMap snd helpers ++ impl
-      img = ClosedRows sup (sums ++ addedSums) (fs ++ extra)
-      diff = appendDiff (composeDiff prepDiff liftDiff)
-  pure (Right (ClosedDelaysTo (MkClosedSuspensions img (sums /= m.sums) addedSums diff chg))))
+      diff = appendDiff {extra} (composeDiff prepDiff liftDiff)
+  pure (Right (ClosedDelaysTo (MkClosedSuspensions (ClosedRows sup (sums ++ addedSums) (fs ++ extra)) (sums /= m.sums) addedSums diff chg))))

@@ -8,6 +8,7 @@
 ||| live in `UOp.Pass.Sweep` (A5 `#21c`, `6e8bac82`).
 module UOp.Pass.StaticPromote
 
+
 import Data.DPair
 import Data.List
 import Data.Maybe
@@ -126,10 +127,10 @@ export
 runStaticPromotion : (0 src : Subject hw imports) -> {0 m : UIRModule} ->
                      (1 job : Pipeline.Start src PromoteAt imports m) ->
                      Either StaticPromoteError (Change {a=Promotion imports m} src Nothing Nothing PhPostArrays PhPostArrays m (.promoted))
-runStaticPromotion src job = takeInput job $ \t =>
-  let AtPromote imports = stageSpec t
-      Element input Refl = stageSubject t
-      linked = stageLinked t
+runStaticPromotion src job = takeInput
+  (\x => Either StaticPromoteError (Change {a=Promotion imports x} src Nothing Nothing PhPostArrays PhPostArrays x (.promoted)))
+  job $ \spec, input, _, linked =>
+  let AtPromote imports = spec
       env = moduleTypeEnvOf input
       res : Either StaticPromoteError (PromoRun input)
       res = runST (\s => do

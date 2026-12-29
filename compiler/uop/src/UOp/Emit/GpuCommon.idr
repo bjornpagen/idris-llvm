@@ -16,6 +16,7 @@ import Data.String
 import Data.Vect
 import UOp.Arena
 import UOp.Bits
+import UOp.Codec
 import UOp.ExtSym
 import UOp.Op
 import UOp.Schedule.Contraction
@@ -759,14 +760,6 @@ Show DeviceFault where
 export scratchAt : GpuKernelSpec p -> UOpId -> Either DeviceFault SharedBuffer
 scratchAt spec u = maybe (Left (MissingScratch u)) Right (SM.lookup u (realization spec).scratch)
 
-hexLower : Integer -> String
-hexLower n =
-  let d : Integer -> Char
-      d k = if k < 10 then chr (ord '0' + cast k) else chr (ord 'a' + cast (k - 10))
-      go : List Char -> Integer -> List Char
-      go acc x = if x < 16 then d x :: acc else go (d (x `mod` 16) :: acc) (x `div` 16)
-  in pack (go [] (if n < 0 then 0 else n))
-
 reservedKernelWords : List String
 reservedKernelWords =
   [ "kernel", "device", "constant", "thread", "threadgroup", "void"
@@ -779,7 +772,7 @@ reservedKernelWords =
 ||| leading-digit, empty-string, and MSL/PTX helper collisions (`idris_*`, `smem_*`, keywords).
 public export
 sanitizeKernelName : String -> String
-sanitizeKernelName "" = "_xe_"
+sanitizeKernelName "" = "_xz_"
 sanitizeKernelName raw =
   let escChars : List Char -> List Char
       escChars [] = []
@@ -789,7 +782,8 @@ sanitizeKernelName raw =
         in if (code >= 48 && code <= 57) || (code >= 65 && code <= 90)
               || (code >= 97 && code <= 122) || c == '_'
              then c :: escChars rest
-             else unpack ("_x" ++ hexLower (cast code) ++ "_") ++ escChars rest
+             else let digits = if code == 0 then ['0'] else dropWhile (== '0') (hexDigits 6 (cast code) [])
+                  in '_' :: 'x' :: digits ++ ('_' :: escChars rest)
       body = pack (escChars (unpack raw))
       needsPrefix = case unpack raw of
         (c :: _) => isDigit c || isPrefixOf "idris_" raw || isPrefixOf "smem_" raw
@@ -1562,8 +1556,8 @@ realize p req kernel = do
         Just (row,col,b) =>
           let axis = \site,extent => MkElementAxis site (ruleForExtent SkipAxis extent elementWidth) elementWidth
           in Right (MapElement2D (axis row b.rows) (axis col b.cols), [])
-    ReqWarpReduce => reduceAt dests !(matchWarpLaunch p fg ig width)
-    ReqGroupReduce {isMetal} => reduceAt dests !(matchMetalGroup p {isMetal} fg ig width)
+    ReqWarpReduce => reduceAt ig dests !(matchWarpLaunch p fg ig width)
+    ReqGroupReduce {isMetal} => reduceAt ig dests !(matchMetalGroup p {isMetal} fg ig width)
     ReqMatrixFixed sched => do
       mapping <- scheduleMma p ig kernel sched
       Right (mapping, [])
@@ -1590,8 +1584,8 @@ realize p req kernel = do
   adm <- checkLegal (admitStaticBill p bill)
   Right (Realized ig ps lm rights storage bs bill adm)
   where
-    reduceAt : List OutputWrites -> LaunchMapping p -> Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
-    reduceAt dests lm = maybe (refuse ReductionDomain) (Right . MkPair lm) (cooperativeDomains ig kernel.graph dests lm)
+    reduceAt : IndexedGraph -> List OutputWrites -> LaunchMapping p -> Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
+    reduceAt ig dests lm = maybe (refuse ReductionDomain) (Right . MkPair lm) (cooperativeDomains ig kernel.graph dests lm)
 
     allocScratch : IndexedGraph -> Nat -> UOpNode -> Either PlanFailure SharedBuffer
     allocScratch ig threads n = maybe (refuse (BadAllocation n.nodeId)) Right $ do

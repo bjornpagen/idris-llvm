@@ -40,10 +40,6 @@ import public UOp.Value
 
 %default total
 
-lookupNode : UOpId -> List UOpNode -> Maybe UOpNode
-lookupNode _ [] = Nothing
-lookupNode u (n :: ns) = if n.nodeId == u then Just n else lookupNode u ns
-
 dominates : List RegionNode -> RegionId -> RegionId -> Bool
 dominates rs anc desc = go (S (length rs)) desc
   where
@@ -346,6 +342,7 @@ public export
 isPlainVal : Val -> Bool
 isPlainVal v = case owns v of Plain => True; Writer => True; _ => False
 
+public export
 freeChildren : List Val -> Heap -> Either MachineFault Heap
 freeChildren cs h = if all isPlainVal cs then Right h else evalReleaseAll h.liveAllocCount cs h
 

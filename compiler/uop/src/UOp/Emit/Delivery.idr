@@ -4,6 +4,7 @@ module UOp.Emit.Delivery
 
 import Concurrent.Process
 import Data.Buffer
+import Data.DPair
 import Data.List
 import Data.Nat
 import Data.String
@@ -117,7 +118,7 @@ streamVerifyRequest h buf hw src = do
         if got <= 0 || cast got > streamCap then pure (Right Nothing) else do
           actual <- getBits8 buf 0
           if actual == b then checkBytes 1 (cast got) bs else pure (Right Nothing)
-    checkChunk : Either FileError (Maybe (Nat, Nat))) -> List Bits8 -> IO (Either FileError (Maybe (Nat, Nat)))
+    checkChunk : Either FileError (Maybe (Nat, Nat)) -> List Bits8 -> IO (Either FileError (Maybe (Nat, Nat)))
     checkChunk (Right (Just (pos, avail))) bs = checkBytes pos avail bs
     checkChunk st _ = pure st
 
@@ -157,9 +158,9 @@ moveVerified label src dest onFail verify = do
 
 atomicPublish : String -> String -> String -> (String -> Build (Either CompileError ())) ->
                 (String -> Build (Either CompileError ())) -> Build ()
-atomicPublish label prefix path write verify = do
+atomicPublish label tempPrefix path write verify = do
   preflightPath (label ++ " must not be a symlink") path
-  Right rawTmp <- liftIO (runCommand ("allocate temp " ++ label) "" ["mktemp", parentDirOf path ++ "/" ++ prefix ++ ".XXXXXX"])
+  Right rawTmp <- liftIO (runCommand ("allocate temp " ++ label) "" ["mktemp", parentDirOf path ++ "/" ++ tempPrefix ++ ".XXXXXX"])
     | Left err => throwE (ToolFailed err)
   let tmp = trim rawTmp
       abort : CompileError -> Build ()
@@ -170,8 +171,8 @@ atomicPublish label prefix path write verify = do
   moveVerified label tmp path abort verify
 
 atomicWriteWith : String -> FileUse -> String -> String -> Build ()
-atomicWriteWith prefix use path content =
-  atomicPublish "output path" prefix path
+atomicWriteWith tempPrefix use path content =
+  atomicPublish "output path" tempPrefix path
     (\tmp => map (mapFst (FileFailed use)) (liftIO (writeVerifiedFile tmp content)))
     (\_ => pure (Right ()))
 
@@ -181,8 +182,8 @@ atomicWriteFile = atomicWriteWith ".idris-out"
 
 export
 atomicWriteRaw : String -> String -> String -> IO (Either FileError ())
-atomicWriteRaw prefix path content =
-  map (mapFst toFileErr) (runEitherT (atomicWriteWith prefix (WriteOutput path) path content))
+atomicWriteRaw tempPrefix path content =
+  map (mapFst toFileErr) (runEitherT (atomicWriteWith tempPrefix (WriteOutput path) path content))
 
 capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw imports) ->
           (0 canonical : CanonicalCapture hw source) -> Build ()

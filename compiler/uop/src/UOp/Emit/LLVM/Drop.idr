@@ -19,6 +19,7 @@ import UOp.Pass.Layout
 import UOp.Pass.Inline.Graph
 import UOp.Emit.LLVM.Release
 import UOp.Pass.STTables
+import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -336,9 +337,13 @@ dropTyAt _ _ _ ctx val mode TBig = dropIfNonZero ctx mode val $
 dropTyAt _ _ _ ctx val mode TStr      = dropManagedCell ctx mode val (freeCell ctx val FreeStr)
 dropTyAt _ _ _ _   _   DropSlot TReuseTok = pure ()
 dropTyAt _ _ _ ctx val mode TReuseTok = dropManagedCell ctx mode val (freeCell ctx val FreeToken)
-dropTyAt bound acc sink ctx val mode ty = case arrayElemTy ty of
-  Just el => dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
-  Nothing => whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropManagedCell ctx mode val (freeCell ctx val FreeToken))
+dropTyAt bound acc sink ctx val mode ty@(TIOArray el) =
+  dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
+dropTyAt bound acc sink ctx val mode ty@(TArray _ el) =
+  dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
+dropTyAt bound acc sink ctx val mode ty@(TLArray _ el) =
+  dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
+dropTyAt _ _ _ ctx val mode ty = whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropManagedCell ctx mode val (freeCell ctx val FreeToken))
 
 dropValue : Sink s -> EmitCtx s -> LlvmVal -> Ty -> DropKind -> ST s ()
 dropValue _ ctx val ty DropToken      = whenST (isTrackedLayoutTy ty ctx.mod.layouts || ty == TReuseTok) (freeCell ctx val FreeToken)
@@ -817,7 +822,7 @@ visitCafAt bound (Access rec) td ctx own val (TSum sid) =
           whenST active $ case decLTE (S rk) bound of
             ENo _   => recordError ctx.mod (ErrOpenType ty)
             EYes lt =>
-              let step = flip (visitCafAt rk (rec rk lt) td ctx own)
+              let step = \t, v => visitCafAt rk (rec rk lt) td ctx own v t
                   want = \t => case own of CafOwned => pure (isTrackedLayoutTy t ctx.mod.layouts); CafBorrowed => reachesClear ctx.mod td.idxTable t
               in emitInlineSum ctx "caf" si val want step step (dropCafUnused ctx own val ty)
 visitCafAt bound acc td ctx own val (TProd els) = go 0 els
@@ -830,15 +835,16 @@ visitCafAt bound acc td ctx own val (TProd els) = go 0 els
       go (S i) ts
 visitCafAt bound acc td ctx own val (TIORef el) =
   withCafContainer td ctx own "caf.iref" val (TIORef el) el (emitDetachRefSlot ctx val el (\old => visitCafAt bound acc td ctx CafOwned old el))
-visitCafAt bound acc td ctx own val ty = case arrayElemTy ty of
-  Just el =>
-    let (lbl, act) = case ty of
-          TIOArray _ => ("caf.ioa", ArrClearDetach)
-          _ => ("caf.arr", case own of CafOwned => ArrDupDetach; CafBorrowed => ArrWalk)
-        childOwn = case ty of TIOArray _ => CafOwned; _ => own
-    in withCafContainer td ctx own lbl val ty el
-         (emitCafArrayLoop ctx act val ty el (\e => visitCafAt bound acc td ctx childOwn e el))
-  Nothing => whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropCafUnused ctx own val ty)
+visitCafAt bound acc td ctx own val ty@(TIOArray el) =
+  withCafContainer td ctx own "caf.ioa" val ty el
+    (emitCafArrayLoop ctx ArrClearDetach val ty el (\e => visitCafAt bound acc td ctx CafOwned e el))
+visitCafAt bound acc td ctx own val ty@(TArray _ el) =
+  withCafContainer td ctx own "caf.arr" val ty el
+    (emitCafArrayLoop ctx (case own of CafOwned => ArrDupDetach; CafBorrowed => ArrWalk) val ty el (\e => visitCafAt bound acc td ctx own e el))
+visitCafAt bound acc td ctx own val ty@(TLArray _ el) =
+  withCafContainer td ctx own "caf.arr" val ty el
+    (emitCafArrayLoop ctx (case own of CafOwned => ArrDupDetach; CafBorrowed => ArrWalk) val ty el (\e => visitCafAt bound acc td ctx own e el))
+visitCafAt _ _ _ ctx own val ty = whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropCafUnused ctx own val ty)
 
 walkCafSumCell : CafTeardown s -> EmitCtx s -> SumLayoutInfo -> LlvmVal -> STBlock s -> ST s ()
 walkCafSumCell td ctx si cell loopBB = do

@@ -5,6 +5,7 @@
 ||| with pure-continuation inlining, and cyclic SCC lowering in `Linear.ST`.
 module UOp.Pass.FrameCycles
 
+import Data.Vect
 import Data.DPair
 import Data.List
 import Data.Maybe
@@ -35,10 +36,12 @@ record FrameStats where
   constructor MkFrameStats
   frameCyclesFound, frameOpsMarked : Nat
 
-public export Eq FrameStats where
+public export
+Eq FrameStats where
   a == b = a.frameCyclesFound == b.frameCyclesFound && a.frameOpsMarked == b.frameOpsMarked
 
-public export Show FrameStats where
+public export
+Show FrameStats where
   show s = "FrameStats{cycles=" ++ show s.frameCyclesFound ++ ", frameOps=" ++ show s.frameOpsMarked ++ "}"
 
 public export
@@ -176,9 +179,6 @@ visitST : (a -> ST s (Either e ())) -> List a -> ST s (Either e ())
 visitST _ [] = pure (Right ())
 visitST step (x :: xs) = step x >>= \case Left err => pure (Left err); Right () => visitST step xs
 
-findNode : UOpId -> List UOpNode -> Maybe UOpNode
-findNode u = find (\n => n.nodeId == u)
-
 emitConstI64ST : STFnArena s -> RegionId -> Integer -> ST s UOpId
 emitConstI64ST arena r val =
   appendFreshPureST arena (TInt W64 Signed) r [] (InstConst (CBits W64 Signed (maskBits W64 val)))
@@ -212,9 +212,9 @@ withLoopInitST arena r (Just iCv) args = do
 isCheapRematOp : UOpNode -> Bool
 isCheapRematOp nd = nd.ty /= TBig && case nd.instr of
   InstWhere => True
-  InstCast cop => elem cop [CastZExt, CastSExt, CastTrunc, CastBitcast]
-  InstAlu aop  => elem aop [AluNeg, AluBitNot, AluNot, AluAdd, AluSub, AluAnd, AluOr, AluXor,
-                            AluShlU, AluShrU, AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe, AluMin, AluMax]
+  InstCast cop => elem cop (the (List CastOp) [CastZExt, CastSExt, CastTrunc, CastBitcast])
+  InstAlu aop  => elem aop (the (List AluOp) [AluNeg, AluBitNot, AluNot, AluAdd, AluSub, AluAnd, AluOr, AluXor,
+                            AluShlU, AluShrU, AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe, AluMin, AluMax])
   _ => False
 
 record CapMeta (0 table : LayoutTable) where
@@ -238,9 +238,8 @@ packCapMetas [] cur =
 packCapMetas (c :: cs) cur =
   if c.capSA.byteSize == 0
     then let (frame, empty) = packCapMetas cs cur in (frame, (c.capUid, c.capTy) :: empty)
-    else let off = alignUp cur c.capSA.align
-             (frame, empty) = packCapMetas cs (off + c.capSA.byteSize)
-         in (prependCap cur c off (alignUpGe cur c.capSA.align) (alignUpAligned cur c.capSA.align) frame, empty)
+    else let (frame, empty) = packCapMetas cs (alignUp cur c.capSA.align + c.capSA.byteSize)
+         in (prependCap cur c (alignUp cur c.capSA.align) (alignUpGe cur c.capSA.align) (alignUpAligned cur c.capSA.align) frame, empty)
 
 savedDestination : Maybe (UOpId, UOpId) -> FrameLayout table 0 -> Maybe (List (UOpId, UOpId))
 savedDestination Nothing _ = Just []
@@ -297,7 +296,8 @@ copySaveST names (MkSaveSite term actuals cont stores) = do
 record ReturnGroup (0 table : LayoutTable) (0 s : Type) where
   constructor Returns
   dispatcher : FnId; name : String; retTy : Ty
-  retLayout : FrameLayout table 0; 0 retFits : Encoded retLayout 0
+  retLayout : FrameLayout table 0
+  0 retFits : Encoded retLayout 0
   callers : STRef s (List (SccMember table))
   resumes : STRef s (List (ContRec table, FnGraph))
 
@@ -348,7 +348,7 @@ buildEntryWrapperST table m = do
   mark <- emitFrameOpST arena rootId TUnit FrameFieldStore m.retLayout.tagOff [base, zero]
   call <- appendFreshStmtST arena TUnit rootId args (InstCall m.framed)
   mRes <- case m.retLayout.saved of
-    [] => map (map (\v => (v, []))) (emitEmptyST table arena m.retTy)
+    [] => map (map (\v => (v, the (List UOpId) []))) (emitEmptyST table arena m.retTy)
     slot :: _ => emitFrameOpST arena rootId slot.ty FrameFieldLoad slot.offset [base] {result = Refl} >>= \v => pure (Just (v, [v]))
   case mRes of
     Nothing => pure (Left (FrameTooWide m.name))
@@ -386,7 +386,7 @@ buildFastWorker layouts source m (ownWorker, ownGroup) members = do
           then ([(mkStmtNode callId source.retTy r args (InstCall tgt) {result = Refl}).node,
                  (mkTermNode retId r [callId] InstReturn).node], Just callId)
           else ([(mkTermNode callId r args (InstTailCall tgt)).node], Nothing)
-      (slowNodes, slowStmt) = emitTransfer rSlow slowCallId slowRetId m.overflow (map argId origArgs)
+  let (slowNodes, slowStmt) = emitTransfer rSlow slowCallId slowRetId m.overflow (map argId origArgs)
       slowRgn = MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] (maybe [] pure slowStmt) (if avoidMustTail then slowRetId else slowCallId)
       oneNode = (mkPureNode oneId (TInt W32 Unsigned) rBody [] (InstConst (CBits W32 Unsigned 1))).node
       decNode = (mkPureNode decId (TInt W32 Unsigned) rBody [bId, oneId] (InstAlu AluSub)).node
@@ -394,7 +394,7 @@ buildFastWorker layouts source m (ownWorker, ownGroup) members = do
       callee budget fn args = case SM.lookup fn members >>= (.fast) of
         Just (peerWorker, peerGroup) => if peerGroup == ownGroup then (peerWorker, args ++ [budget]) else (fn, args)
         Nothing => (fn, args)
-      (_, revBody, termCalls) = foldl (\(nxt, acc, terms), nd => case nd.instr of
+  let (_, revBody, termCalls) = foldl (\(nxt, acc, terms), nd => case nd.instr of
         InstCall fn => (nxt, uncurry (retargetCall nd) (callee decId fn nd.src) :: acc, terms)
         InstTailCall fn =>
           let (target, args) = callee (if avoidMustTail then decId else bId) fn nd.src in
@@ -425,7 +425,7 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
   let [root] = cfg.regions | _ => kept
   let True = null root.stmts && null root.decls && length root.args == length contArgs | False => kept
   let body = cfg.nodes
-  let Just exit = findNode root.term body | Nothing => pure (Left (ErrMissingNode root.term))
+  let Just exit = lookupNode root.term body | Nothing => pure (Left (ErrMissingNode root.term))
   let True = exit.op == OpTailCall && allList (\n => n.nodeId == root.term || floatingRecipe n) body
     | False => kept
   subσ <- fromListNatMap (definitionCapacity cfg) (zip root.params contArgs)
@@ -514,10 +514,10 @@ peelAccumLoopInPlaceST fg = do
   let Just loop = lookupRegion body fg.regions | Nothing => keep
   let Just EnterLoop = transferClass fg.root [] loop | _ => keep
   let acc :: args = loop.args | _ => keep
-  let Just jump = findNode root.term fg.nodes | Nothing => keep
+  let Just jump = lookupNode root.term fg.nodes | Nothing => keep
   let (InstJump target, ini :: rest) = (jump.instr, jump.src) | _ => keep
   let True = target == body && rest == root.params && sameArgumentSpecs args root.args | False => keep
-  let Just value = findNode ini fg.nodes | Nothing => keep
+  let Just value = lookupNode ini fg.nodes | Nothing => keep
   let InstConst literal = value.instr | _ => keep
   let True = value.ty == acc.argTy && isImmortalVal value && not (anyList (\n => n.op == OpHole) fg.nodes)
     | False => keep
@@ -559,7 +559,7 @@ roleST arena cap reads ledger site u = do
       res <- visitOnceCheckedST cap ps0 (\v => do
         Nothing <- readSTRef err | Just _ => pure []
         let Right amount = remainingCredit ledger site v | Left e => writeSTRef err (Just e) >> pure []
-        ifST (amount > 0) (modifySTRef roots (v ::) >> pure []) $
+        ifST (amount > 0) (modifySTRef roots (\acc => the (List UOpId) (v :: acc)) >> pure []) $
           ifST (readableAtSplit reads v) (pure []) $ do
             Right ps <- parents v | Left e => writeSTRef err (Just e) >> pure []
             pure ps)
@@ -605,7 +605,7 @@ rewriteFrReturnsST selfMem memMap frFg0 = do
           putNodeST arena (mkTermNode tn.nodeId rid newSrc (InstTailCall callee.framed)).node
           pure (Right ())
         Nothing => ifST (fn == selfMem.framed) (pure (Right ())) $ do
-          putNodeST arena (mkStmtNode tn.nodeId selfMem.retTy rid tn.src (InstCall fn)).node
+          putNodeST arena (mkStmtNode tn.nodeId selfMem.retTy rid tn.src (InstCall fn) {result = Refl}).node
           tcId <- appendFreshTermST arena rid [rn.term] (InstTailCall selfMem.dispatcher)
           putRegionST arena ({ stmts := rn.stmts ++ [rn.term], term := tcId } rn)
           pure (Right ())
@@ -643,16 +643,16 @@ splitOrderST members arena fnRet regions = do
         pure (Right ())) regions | Left err => pure (Left err)
   Nothing <- readSTRef selfErr | Just bad => pure (Left (ErrCyclicRegionTree bad))
   sccs <- idComponentsST adj
-  collect sccs []
+  collect live calls sccs []
   where
-    collect : List (List RegionId) -> List UOpId -> ST s (Either VerifyError (List UOpId))
-    collect [] acc = pure (Right (reverse acc))
-    collect ([] :: rest) acc = collect rest acc
-    collect ([r] :: rest) acc = do
+    collect : STSet RegionId s -> STMap RegionId s (List UOpId) -> List (List RegionId) -> List UOpId -> ST s (Either VerifyError (List UOpId))
+    collect _ _ [] acc = pure (Right (reverse acc))
+    collect live calls ([] :: rest) acc = collect live calls rest acc
+    collect live calls ([r] :: rest) acc = do
       ifST !(testBitST live r)
-        (lookupNatMapOr calls r [] >>= \cs => collect rest (reverseOnto cs acc))
-        (collect rest acc)
-    collect ((r :: _ :: _) :: _) _ = pure (Left (ErrCyclicRegionTree r))
+        (lookupNatMapOr calls r [] >>= \cs => collect live calls rest (reverseOnto cs acc))
+        (collect live calls rest acc)
+    collect _ _ ((r :: _ :: _) :: _) _ = pure (Left (ErrCyclicRegionTree r))
 
 splitAllST : {0 sigs : Callees} -> Nat -> STRef s Nat -> STRef s (Bound Functions) -> (layouts : LayoutTable) ->
              (members : SM.SortedMap FnId (SccMember layouts)) ->
@@ -661,7 +661,7 @@ splitAllST : {0 sigs : Callees} -> Nat -> STRef s Nat -> STRef s (Bound Function
              STRef s (List (FnId, FrameRole)) -> FrameRole -> FnId -> STVec s (FnId, SaveSite layouts) ->
              List (UOpId, (UOpId, List UOpId)) -> List (SaveSite layouts) ->
              (sites : List UOpId) -> ST s (Either FrameError (Fragment layouts))
-splitAllST _ _ _ _ members _ _ _ _ arena _ _ _ _ framedId made via saves [] = do
+splitAllST _ _ _ _ members _ _ _ arena _ _ _ _ framedId made via saves [] = do
   workerFg <- freezeFnArenaST arena
   case checkNoCycleCalls members workerFg of
     Left e   => pure (Left e)

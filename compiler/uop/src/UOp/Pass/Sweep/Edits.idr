@@ -10,6 +10,9 @@ import Data.Maybe
 import Data.Nat
 import Decidable.Equality
 import UOp.Arena
+import Concurrent.Parallel
+import UOp.ExtSym
+import UOp.Eval
 import UOp.Id.Numbered
 import UOp.Op
 import UOp.Typed

@@ -189,7 +189,7 @@ metalPrecision spec =
                   -- low `29 + (897 - exp)` mantissa bits zero (covers all exact TBF16
                   -- subnormals exp 890..896).
                   subMask = if exp >= 874 && exp <= 896
-                              then (the Bits64 1 `shiftL` cast (29 + (897 - exp))) - 1
+                              then cast {to = Bits64} (bitShl W64 Unsigned 1 (926 - cast exp) - 1)
                               else 0x1FFFFFFF
                   exact = (bits .&. 0x7FFFFFFFFFFFFFFF) == 0 || exp == 2047 ||
                           (exp >= 897 && exp <= 1150 && (bits .&. 0x1FFFFFFF) == 0) ||

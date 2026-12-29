@@ -78,7 +78,7 @@ decodeTagCanon canon bs with (decodeTagBound k fromCode bs) proof hit
   _ | Right (_, Element _ _) = Gave (answered (decodeTagBoundCanon canon bs) hit)
 
 public export
-0 decodeOpCanon : Canonical (encodeTag opCode) (Wire.decodeTag TagOp UOp.Op.opFromCode)
+0 decodeOpCanon : Canonical (encodeTag UOp.Op.opCode) (Wire.decodeTag TagOp UOp.Op.opFromCode)
 decodeOpCanon = decodeTagCanon opFromCodeCanon
 
 public export
@@ -96,7 +96,7 @@ public export
                    Canonical enc dec ->
                    Canonical (encodeIso to enc) (decodeIso from dec)
 decodeIsoCanon inv canon bs =
-  andThen (canon bs) $ \(y, _), ok => Gave (rewrite inv y in ok)
+  andThen (canon bs) $ \(y, r), ok => Gave (trans (cong (\z => enc z ++ r) (inv y)) ok)
 
 public export
 0 decodeMaybeCanon : {enc : a -> List Bits8} -> Canonical enc dec -> Canonical (encodeMaybe enc) (decodeMaybe dec)
@@ -133,38 +133,29 @@ WroteTy bs (t, Element r _) = encodeTyOnto t r = bs
 0 WroteTys : Nat -> List Bits8 -> (List Ty, Subset (List Bits8) p) -> Type
 WroteTys n bs (ts, Element r _) = (length ts = n, encodeTyElemsOnto ts r = bs)
 
-0 decodeFinTyCanon : {0 rest : List Bits8} -> (tag : Bits8) -> (b : Bits64) -> (r1 : List Bits8) ->
-                     (0 q : LTE (length r1) (length rest)) ->
-                     (0 eTag : tyTagCode TyTFin = tag) -> (0 eb : encodeBits64LE b ++ r1 = rest) ->
-                     Yields (WroteTy (tag :: rest))
-                       (if isValidFinBound b then Right (TFin b, Element r1 (LTESucc q)) else Left (ErrNonCanonicalFin b 0))
-decodeFinTyCanon _ b _ _ eTag eb with (isValidFinBound b)
-  _ | True  = Gave (cons eTag eb)
-  _ | False = Failed
-
 mutual
   0 decodeTyAccCanon : (bs : List Bits8) -> (acc : SizeAccessible bs) -> Yields (WroteTy bs) (decodeTyAcc bs acc)
   0 decodeUnaryTyCanon : (mk : Ty -> Ty) -> (tTag : TyTag) ->
                          (0 encEq : (el : Ty) -> (r : List Bits8) -> encodeTyOnto (mk el) r = tyTagCode tTag :: encodeTyOnto el r) ->
-                         (tag : Bits8) -> (rest : List Bits8) -> (acc : SizeAccessible (tag :: rest)) ->
+                         (tag : Bits8) -> (rest : List Bits8) -> (rec : (r : List Bits8) -> Smaller r (tag :: rest) -> SizeAccessible r) ->
                          (0 eTag : tyTagCode tTag = tag) ->
-                         Yields (WroteTy (tag :: rest)) (decodeUnaryTy mk tag rest acc)
-  decodeUnaryTyCanon mk tTag encEq tag rest (Access rec) eTag =
+                         Yields (WroteTy (tag :: rest)) (decodeUnaryTy mk tag rest (Access rec))
+  decodeUnaryTyCanon mk tTag encEq tag rest rec eTag =
     andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(el, Element r _), et =>
-    Gave $ rewrite encEq el r in cons eTag et
+    Gave $ trans (encEq el r) (cons eTag et)
 
   0 decodeNatArgTyCanon : (mk : Nat -> Ty -> Ty) -> (tTag : TyTag) ->
                           (0 encEq : (k : Nat) -> (el : Ty) -> (r : List Bits8) -> encodeTyOnto (mk k el) r = tyTagCode tTag :: (encodeNat k ++ encodeTyOnto el r)) ->
-                          (tag : Bits8) -> (rest : List Bits8) -> (acc : SizeAccessible (tag :: rest)) ->
+                          (tag : Bits8) -> (rest : List Bits8) -> (rec : (r : List Bits8) -> Smaller r (tag :: rest) -> SizeAccessible r) ->
                           (0 eTag : tyTagCode tTag = tag) ->
-                          Yields (WroteTy (tag :: rest)) (decodeNatArgTy mk tag rest acc)
-  decodeNatArgTyCanon mk tTag encEq tag rest (Access rec) eTag =
+                          Yields (WroteTy (tag :: rest)) (decodeNatArgTy mk tag rest (Access rec))
+  decodeNatArgTyCanon mk tTag encEq tag rest rec eTag =
     andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(k, Element r1 q), en =>
     andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(el, Element r2 _), et =>
-    Gave $ rewrite encEq k el r2 in cons eTag (trans (cong (encodeNat k ++) et) en)
+    Gave $ trans (encEq k el r2) (cons eTag (trans (cong (encodeNat k ++) et) en))
 
   decodeTyAccCanon [] _ = Failed
-  decodeTyAccCanon (tag :: rest) acc@(Access rec) with (tyTagFromCode tag) proof hit
+  decodeTyAccCanon (tag :: rest) (Access rec) with (tyTagFromCode tag) proof hit
     _ | Nothing = Failed
     _ | Just TyTUnit     = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTUnit hit))
     _ | Just TyTBool     = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTBool hit))
@@ -197,16 +188,19 @@ mutual
     _ | Just TyTClosure =
       andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(_, Element _ _), en =>
       Gave $ cons (tyTagFromCodeCanon tag TyTClosure hit) en
-    _ | Just TyTArray   = decodeNatArgTyCanon TArray   TyTArray   (\_, _, _ => Refl) tag rest acc (tyTagFromCodeCanon tag TyTArray hit)
-    _ | Just TyTLArray  = decodeNatArgTyCanon TLArray  TyTLArray  (\_, _, _ => Refl) tag rest acc (tyTagFromCodeCanon tag TyTLArray hit)
-    _ | Just TyTVec     = decodeNatArgTyCanon TVec     TyTVec     (\_, _, _ => Refl) tag rest acc (tyTagFromCodeCanon tag TyTVec hit)
-    _ | Just TyTIORef   = decodeUnaryTyCanon  TIORef   TyTIORef   (\_, _ => Refl)    tag rest acc (tyTagFromCodeCanon tag TyTIORef hit)
-    _ | Just TyTIOArray = decodeUnaryTyCanon  TIOArray TyTIOArray (\_, _ => Refl)    tag rest acc (tyTagFromCodeCanon tag TyTIOArray hit)
-    _ | Just TyTMemo    = decodeUnaryTyCanon  TMemo    TyTMemo    (\_, _ => Refl)    tag rest acc (tyTagFromCodeCanon tag TyTMemo hit)
-    _ | Just TyTHolePtr = decodeUnaryTyCanon  THolePtr TyTHolePtr (\_, _ => Refl)    tag rest acc (tyTagFromCodeCanon tag TyTHolePtr hit)
-    _ | Just TyTFin =
-      andThen (boundedCanon (decodeBits64LE rest) (decodeBits64LECanon rest)) $ \(b, Element r1 q), en =>
-      decodeFinTyCanon tag b r1 q (tyTagFromCodeCanon tag TyTFin hit) en
+    _ | Just TyTArray   = decodeNatArgTyCanon TArray   TyTArray   (\_, _, _ => Refl) tag rest rec (tyTagFromCodeCanon tag TyTArray hit)
+    _ | Just TyTLArray  = decodeNatArgTyCanon TLArray  TyTLArray  (\_, _, _ => Refl) tag rest rec (tyTagFromCodeCanon tag TyTLArray hit)
+    _ | Just TyTVec     = decodeNatArgTyCanon TVec     TyTVec     (\_, _, _ => Refl) tag rest rec (tyTagFromCodeCanon tag TyTVec hit)
+    _ | Just TyTIORef   = decodeUnaryTyCanon  TIORef   TyTIORef   (\_, _ => Refl)    tag rest rec (tyTagFromCodeCanon tag TyTIORef hit)
+    _ | Just TyTIOArray = decodeUnaryTyCanon  TIOArray TyTIOArray (\_, _ => Refl)    tag rest rec (tyTagFromCodeCanon tag TyTIOArray hit)
+    _ | Just TyTMemo    = decodeUnaryTyCanon  TMemo    TyTMemo    (\_, _ => Refl)    tag rest rec (tyTagFromCodeCanon tag TyTMemo hit)
+    _ | Just TyTHolePtr = decodeUnaryTyCanon  THolePtr TyTHolePtr (\_, _ => Refl)    tag rest rec (tyTagFromCodeCanon tag TyTHolePtr hit)
+    _ | Just TyTFin with (decodeBits64LEBound rest) proof read
+      _ | Left _ = Failed
+      _ | Right (b, Element r q) with (isValidFinBound b)
+        _ | False = Failed
+        _ | True = Gave (cons (tyTagFromCodeCanon tag TyTFin hit)
+                         (answered (boundedCanon (decodeBits64LE rest) (decodeBits64LECanon rest)) read))
 
   0 decodeTyListAccCanon : (n : _) -> (bs : List Bits8) -> (acc : SizeAccessible bs) ->
                            Yields (WroteTys n bs) (decodeTyListAcc n bs acc)
@@ -300,9 +294,12 @@ decodeFormationCanon (b :: bs) with (decEq b 0)
 readTwoCanon tag same bs tagEq =
   andThen (decodeBits64LECanon bs) $ \(k, r1), ek =>
   andThen (decodeBits64LECanon r1) $ \(h, r2), eh =>
-  Gave $ case same of
-    True  => cons (sym tagEq) (join (encodeBits64LE k) ek eh)
-    False => cons (sym tagEq) (join (encodeBits64LE k) ek eh)
+  Gave $ trans (cong (++ r2) (openCode same k h)) (cons (sym tagEq) (join (encodeBits64LE k) ek eh))
+  where
+    0 openCode : (s : Bool) -> (k, h : Bits64) ->
+                 encodeReusePlan (OpenReuse s k h) = (if s then 3 else 4) :: encodeBits64LE k ++ encodeBits64LE h
+    openCode True _ _ = Refl
+    openCode False _ _ = Refl
 
 public export
 0 decodeReusePlanCanon : Canonical Wire.encodeReusePlan Wire.decodeReusePlan
@@ -337,7 +334,7 @@ WroteFields op bs (ins, rest) = (instructionOp ins = op, CanonInstr ins, encodeF
                (0 encOk : (x : a) -> encodeFields (mk x) = enc x) ->
                (0 bs : List Bits8) -> Yields (WroteFields op bs) (decodeIso mk dec bs)
 canonInst1 mk canon opOk ciOk encOk bs =
-  andThen (canon bs) $ \(x, _), ok => Gave (opOk x, ciOk x, rewrite encOk x in ok)
+  andThen (canon bs) $ \(x, r), ok => Gave (opOk x, ciOk x, trans (cong (++ r) (encOk x)) ok)
 
 0 canonInst2 : {0 encA : a -> List Bits8} -> {0 encB : b -> List Bits8} ->
                {0 decA : List Bits8 -> Either WireError (a, List Bits8)} ->
@@ -349,8 +346,8 @@ canonInst1 mk canon opOk ciOk encOk bs =
                (0 encOk : (x : a) -> (y : b) -> encodeFields (mk x y) = encodePair encA encB (MkPair x y)) ->
                (0 bs : List Bits8) -> Yields (WroteFields op bs) (decode2 mk decA decB bs)
 canonInst2 mk cA cB opOk ciOk encOk bs =
-  andThen (decodePairCanon cA cB bs) $ \(MkPair x y, _), ok =>
-  Gave (opOk x y, ciOk x y, rewrite encOk x y in ok)
+  andThen (decodePairCanon cA cB bs) $ \(MkPair x y, r), ok =>
+  Gave (opOk x y, ciOk x y, trans (cong (++ r) (encOk x y)) ok)
 
 0 canonInst3 : {0 encA : a -> List Bits8} -> {0 encB : b -> List Bits8} -> {0 encC : c -> List Bits8} ->
                {0 decA : List Bits8 -> Either WireError (a, List Bits8)} ->
@@ -363,8 +360,8 @@ canonInst2 mk cA cB opOk ciOk encOk bs =
                (0 encOk : (x : a) -> (y : b) -> (z : c) -> encodeFields (mk x y z) = encodePair encA (encodePair encB encC) (MkPair x (MkPair y z))) ->
                (0 bs : List Bits8) -> Yields (WroteFields op bs) (decode3 mk decA decB decC bs)
 canonInst3 mk cA cB cC opOk ciOk encOk bs =
-  andThen (decodePairCanon cA (decodePairCanon cB cC) bs) $ \(MkPair x (MkPair y z), _), ok =>
-  Gave (opOk x y z, ciOk x y z, rewrite encOk x y z in ok)
+  andThen (decodePairCanon cA (decodePairCanon cB cC) bs) $ \(MkPair x (MkPair y z), r), ok =>
+  Gave (opOk x y z, ciOk x y z, trans (cong (++ r) (encOk x y z)) ok)
 
 public export
 0 decodeFieldsCanon : (op : Op) -> (bs : List Bits8) ->
@@ -414,30 +411,30 @@ decodeFieldsCanon OpReduce bs with (decodeTag TagAcOp acOpFromCode bs) proof hAc
                 tagged (answered (decodeTagCanon acOpFromCodeCanon bs) hAc) $
                 tagged (answered (decodeTagCanon fpFromCodeCanon r1) hFp) $
                 join (encodeTy t) (answered (decodeTyCanon more) hTy) (answered (decodeIdCanon tail) hR))
-decodeFieldsCanon OpCast        = canonInst1 InstCast (decodeTagCanon castOpFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpCall        = canonInst1 InstCall decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpTailCall    = canonInst1 InstTailCall decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpJump        = canonInst1 InstJump decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpMemoForce   = canonInst1 InstMemoForce decodeLocCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpArrayView   = canonInst1 InstArrayView decodeNatCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpAlloc       = canonInst1 InstAlloc (decodeTagCanon allocKindFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpArrayUpdate = canonInst1 InstArrayUpdate decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpDrop        = canonInst1 InstDrop (decodeTagCanon dropKindFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpHole        = canonInst1 InstHole decodeHoleKindCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpSync        = canonInst1 InstSync (decodeTagCanon syncFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpShuffle     = canonInst1 InstShuffle (decodeTagCanon shuffleModeFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
-decodeFieldsCanon OpCrash       = canonInst2 InstCrash (decodeTagCanon crashCauseFromCodeCanon) decodeLocCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
-decodeFieldsCanon OpSwitch      = canonInst2 InstSwitch (decodeListCanon (decodePairCanon decodeIntegerCanon decodeIdCanon)) decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
-decodeFieldsCanon OpLambda      = canonInst2 InstLambda decodeNatCanon decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
-decodeFieldsCanon OpMemoDelay   = canonInst2 InstMemoDelay decodeBoolCanon decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
-decodeFieldsCanon OpArrayBuild  = canonInst2 InstArrayBuild decodeNatCanon decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
-decodeFieldsCanon OpRange       = canonInst2 InstRange (decodeTagCanon axisKindFromCodeCanon) decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
-decodeFieldsCanon OpFrameOp     = canonInst2 InstFrameOp (decodeTagCanon frameKindFromCodeCanon) decodeNatCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
-decodeFieldsCanon OpExchange    = canonInst2 InstExchange (decodeTagCanon memScopeFromCodeCanon) (decodeTagCanon cacheHintFromCodeCanon) (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
-decodeFieldsCanon OpGuard       = canonInst3 InstGuard (decodeTagCanon guardKindFromCodeCanon) (decodeTagCanon crashCauseFromCodeCanon) decodeLocCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl)
-decodeFieldsCanon OpCon         = canonInst3 InstCon decodeNatCanon decodeNatCanon decodeFormationCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl)
-decodeFieldsCanon OpField       = canonInst3 InstField decodeNatCanon decodeNatCanon decodeNatCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl)
-decodeFieldsCanon OpReuse       = canonInst3 InstReuse decodeNatCanon decodeNatCanon decodeReusePlanCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl)
+decodeFieldsCanon OpCast        bs = canonInst1 InstCast (decodeTagCanon castOpFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpCall        bs = canonInst1 InstCall decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpTailCall    bs = canonInst1 InstTailCall decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpJump        bs = canonInst1 InstJump decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpMemoForce   bs = canonInst1 InstMemoForce decodeLocCanon (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpArrayView   bs = canonInst1 InstArrayView decodeNatCanon (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpAlloc       bs = canonInst1 InstAlloc (decodeTagCanon allocKindFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpArrayUpdate bs = canonInst1 InstArrayUpdate decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpDrop        bs = canonInst1 InstDrop (decodeTagCanon dropKindFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpHole        bs = canonInst1 InstHole decodeHoleKindCanon (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpSync        bs = canonInst1 InstSync (decodeTagCanon syncFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpShuffle     bs = canonInst1 InstShuffle (decodeTagCanon shuffleModeFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl) bs
+decodeFieldsCanon OpCrash       bs = canonInst2 InstCrash (decodeTagCanon crashCauseFromCodeCanon) decodeLocCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl) bs
+decodeFieldsCanon OpSwitch      bs = canonInst2 InstSwitch (decodeListCanon (decodePairCanon decodeIntegerCanon decodeIdCanon)) decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl) bs
+decodeFieldsCanon OpLambda      bs = canonInst2 InstLambda decodeNatCanon decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl) bs
+decodeFieldsCanon OpMemoDelay   bs = canonInst2 InstMemoDelay decodeBoolCanon decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl) bs
+decodeFieldsCanon OpArrayBuild  bs = canonInst2 InstArrayBuild decodeNatCanon decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl) bs
+decodeFieldsCanon OpRange       bs = canonInst2 InstRange (decodeTagCanon axisKindFromCodeCanon) decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl) bs
+decodeFieldsCanon OpFrameOp     bs = canonInst2 InstFrameOp (decodeTagCanon frameKindFromCodeCanon) decodeNatCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl) bs
+decodeFieldsCanon OpExchange    bs = canonInst2 InstExchange (decodeTagCanon memScopeFromCodeCanon) (decodeTagCanon cacheHintFromCodeCanon) (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl) bs
+decodeFieldsCanon OpGuard       bs = canonInst3 InstGuard (decodeTagCanon guardKindFromCodeCanon) (decodeTagCanon crashCauseFromCodeCanon) decodeLocCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl) bs
+decodeFieldsCanon OpCon         bs = canonInst3 InstCon decodeNatCanon decodeNatCanon decodeFormationCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl) bs
+decodeFieldsCanon OpField       bs = canonInst3 InstField decodeNatCanon decodeNatCanon decodeNatCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl) bs
+decodeFieldsCanon OpReuse       bs = canonInst3 InstReuse decodeNatCanon decodeNatCanon decodeReusePlanCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl) bs
 
 public export
 0 decodeParameterCanon : Canonical Wire.encodeParameter Wire.decodeParameter

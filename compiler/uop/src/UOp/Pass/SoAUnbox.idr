@@ -66,9 +66,9 @@ emitDepOps : RwST s -> STMap UOpId s UOpId -> RegionId -> DepOps s UOpId
 emitDepOps rw cmap newR = MkDepOps
   (\u => map Just (lookupNatMapOr cmap u u))
   (\_, cid => map Just (rwPure rw (TInt W32 Unsigned) newR [] (InstConst (CBits W32 Unsigned (cast cid)))))
-  (\nd, newSrcs => do
+  (\nd, (Mapped newSrcs same) => do
     newId <- allotST rw.nextNode
-    ignore (pushSTVec rw.newNodes (relabelNode newId newR nd newSrcs))
+    ignore (pushSTVec rw.newNodes (relabelNode newId newR nd (Remapped newSrcs same)))
     pure (Just newId))
 
 bindColumnsST : STMap UOpId s (Slots UOpId) -> RwST s -> UOpId -> List UOpId -> ST s ()

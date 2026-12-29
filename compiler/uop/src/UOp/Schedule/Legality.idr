@@ -286,7 +286,7 @@ contractionStaticBill p desc s =
   let totalSh = contractionSharedBytes p desc s
       (stSh, dynSh) = if s.dynamicSharedOptIn then (the Nat 0, totalSh) else (totalSh, the Nat 0)
       cl = max 1 s.clusterBlocks
-  in MkStaticBill 0 s.threadsX s.threadsY 1 (isMmaTileKind s.tileKind || s.threadsX * s.threadsY >= 32)
+  in MkStaticBill 0 s.threadsX s.threadsY 1 (isMmaTileKind s.tileKind)
                   stSh dynSh s.tmemCols 0 cl 3 Nothing
 
 ||| Erased witness tying multi-stage schedules (`pipelineStages >= 2`) to a

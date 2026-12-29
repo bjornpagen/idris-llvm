@@ -4,6 +4,7 @@
 ||| flat O(1) `Linear.ST` basic-block/PHI function buffer with closed one-shot
 ||| dead-block pruning, and split `ModCtx` / `EmitCtx` / `FnCtx` emission contexts.
 module UOp.Emit.LLVM.Types
+import Control.Monad.Identity
 
 import Array
 import Front
@@ -154,13 +155,6 @@ data PhysSumTable : {0 tbl : LayoutTable} -> (0 order : SumOrder tbl) -> Type wh
                    SealedSumVec tbl (LlvmTy, PtrFacts) -> PhysSumTable order
 
 export
-formatModuleHeader : ConcreteTarget -> String -> String
-formatModuleHeader tid srcName = fastUnlines
-  [ "source_filename = \"" ++ escapeLlvmString srcName ++ "\""
-  , "target datalayout = \"" ++ targetDataLayout tid ++ "\""
-  , "target triple = \"" ++ targetTriple tid ++ "\"" ]
-
-export
 picPieFlags : Nat -> (String, List (Nat, String))
 picPieFlags base =
   ( "!llvm.module.flags = !{!" ++ show base ++ ", !" ++ show (S base) ++ "}"
@@ -193,7 +187,7 @@ export
 resolvePhysTy : PhysSumTable order -> Ty -> Either VerifyError (LlvmTy, PtrFacts)
 resolvePhysTy (MkPhysSumTable sv) ty = do
   let tbl = sealedSumTable sv
-  lt <- translateLlvmTyM (\sid => maybe (Left (ErrOpenType (TSum sid))) (Right . Builtin.fst) (lookupSealedSum sv sid)) ty
+  lt <- runIdentity (translateLlvmTyM (\sid => Id $ maybe (Left (ErrOpenType (TSum sid))) (Right . Builtin.fst) (lookupSealedSum sv sid)) ty)
   Right (lt, fromMaybe emptyPtrFacts (ptrFactsForTy tbl ty))
 
 ||| Single-lookup physical type, pointer facts, and LLVM attributes (avoids
@@ -347,6 +341,14 @@ escapeBytes = pack . concatMap escape
 public export
 escapeLlvmString : String -> String
 escapeLlvmString = escapeBytes . utf8Bytes
+
+export
+formatModuleHeader : ConcreteTarget -> String -> String
+formatModuleHeader tid srcName = fastUnlines
+  [ "source_filename = \"" ++ escapeLlvmString srcName ++ "\""
+  , "target datalayout = \"" ++ targetDataLayout tid ++ "\""
+  , "target triple = \"" ++ targetTriple tid ++ "\"" ]
+
 
 isBareLlvmIdent : String -> Bool
 isBareLlvmIdent s = snd (StrIter.foldl step (True, True) s)
@@ -575,6 +577,10 @@ namespace FnEmitSig
 
 export (.retTy) : FnEmitSig -> LlvmTy
 (.retTy) sig = sig.ret.ty
+
+export
+localFnAttrList : LocalFnAttrs -> List (Bool, String)
+localFnAttrList a = [(a.noFree, "nofree"), (a.noSync, "nosync"), (a.mustProgress, "mustprogress")]
 
 export
 sigToExternDecl : FnEmitSig -> ExternDecl
@@ -993,10 +999,6 @@ computeLocalFnAttrs fg =
     step : (Bool, Bool, Bool, Bool) -> UOpNode -> (Bool, Bool, Bool, Bool)
     step (nf, ns, mp, j) n =
       let a = instrLlvmAttrs n.instr in (nf && a.noFree, ns && a.noSync, mp && a.mustProgress, j || n.op == OpJump)
-
-export
-localFnAttrList : LocalFnAttrs -> List (Bool, String)
-localFnAttrList a = [(a.noFree, "nofree"), (a.noSync, "nosync"), (a.mustProgress, "mustprogress")]
 
 abiSlotOf : TargetProfile -> PhysSumTable order -> Ty -> Either VerifyError AbiSlot
 abiSlotOf tp phys ty = do

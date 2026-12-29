@@ -435,7 +435,8 @@ resolveKernelEnv world path = runRes $ do
   let pkg = \owner, parts => MkRes (installed world path owner parts)
       tc  = \ma, nm => MkRes (requireTyCon world ma nm path)
       con = \ma, nm, ps, r => MkRes (requireConSig world ma nm ps r path)
-      en  = \ma, r, xs => matchAuthEnum <$> MkRes (resolveEnum world ma r path xs)
+      en : {0 a : Type} -> ModAuth -> Name -> List (String, a) -> Res (ClosedTerm -> Maybe a)
+      en ma r xs = matchAuthEnum <$> MkRes (resolveEnum world ma r path xs)
       t   = ArgTyCon
   bi <- pkg "prelude" ["Builtin"]
   pb <- pkg "prelude" ["Prelude", "Basics"]
@@ -539,13 +540,18 @@ resolveKernelEnv world path = runRes $ do
   cReqWarp       <- con sp "ReqWarpReduce" [epImp (t tyGpu)] tyPlan
   cReqGroup      <- con sp "ReqGroupReduce" [epImp (t tyGpu), epImp ArgAnyErased] tyPlan
   cReqFixed      <- con sp "ReqMatrixFixed" [epImp (t tyGpu), epExp (t tySched)] tyPlan
-  let nat = decodeNatTerm cZ cS
-      bl  = matchAuthEnum [(cFalse, False), (cTrue, True)]
-      fp  = \tm => case stripWrap tm of
+  let nat : ClosedTerm -> Maybe Nat
+      nat = decodeNatTerm cZ cS
+      bl : ClosedTerm -> Maybe Bool
+      bl = matchAuthEnum [(cFalse, False), (cTrue, True)]
+      fp : ClosedTerm -> Maybe FpContract
+      fp = \tm => case stripWrap tm of
               Ref _ Func nm => if strictFp == Just nm then Just fpContractStrict else Nothing
               other => decodeFpLit cFalse cTrue cMkFp other
+      dExtent : ClosedTerm -> Maybe RowExtent
       dExtent = pickCon [(cFixedRows, \case [m] => FixedRows <$> nat m; _ => Nothing),
                          (cArgRows,   \case [] => Just ArgumentRows; _ => Nothing)]
+      dLayout : ClosedTerm -> Maybe RhsLayout
       dLayout = pickCon [(cRhsNormal,     \case [] => Just RhsNormal; _ => Nothing),
                          (cRhsTransposed, \case [] => Just RhsTransposed; _ => Nothing),
                          (cRhsBlockedN,   \case
@@ -555,9 +561,11 @@ resolveKernelEnv world path = runRes $ do
                                Yes validBn => Just (RhsBlockedN bn {validBn})
                                No _ => Nothing)
                            _ => Nothing)]
+      dRowRes : ClosedTerm -> Maybe RowResultSpec
       dRowRes = pickCon [(cRawOut,    \case [] => Just RawRowOut; _ => Nothing),
                          (cScaledOut, \case [b] => ScaledRowOut <$> decodeBits64Term b; _ => Nothing),
                          (cBothOut,   \case [b] => BothRowOut <$> decodeBits64Term b; _ => Nothing)]
+      dKC : ClosedTerm -> Maybe KernelConstruction
       dKC = \tm => do
         (Ref _ (DataCon tag ar) cn, nm :: rows :: args) <- pure (unwindApp (stripWrap tm)) | _ => Nothing
         PrimVal _ (Str label) <- pure (stripWrap nm) | _ => Nothing
@@ -572,18 +580,24 @@ resolveKernelEnv world path = runRes $ do
             ConstructRowSum label ext <$> nat cols <*> nat rs <*> nat cs <*> nat off <*> fp law <*> decodeBits64Term bits <*> dRowRes res
           [bits] => guard (isC cWeightedRows) >> ConstructWeightedRows label ext <$> decodeBits64Term bits
           _ => Nothing
+      dCpu : ClosedTerm -> Maybe CpuProfileId
       dCpu = pickCon [(cCpuMac, \case [x] => CpuMac <$> dMac x; _ => Nothing),
                       (cCpuIos, \case [x] => CpuIos <$> dIos x; _ => Nothing),
                       (cCpuArm64, \case [x] => CpuArm64 <$> dArm x; _ => Nothing),
                       (cCpuX86, \case [x] => CpuX86 <$> dX86 x; _ => Nothing)]
+      dCpuReq : ClosedTerm -> Maybe CpuRequest
       dCpuReq = pickCon [(cCPUArray, \case [] => Just CPUArray; _ => Nothing),
                          (cCPUMatrix, \case [m, n] => [| CPUMatrix (nat m) (nat n) |]; _ => Nothing)]
+      dMetal : ClosedTerm -> Maybe MetalTier
       dMetal = pickCon [(cMetalM2, \case [] => Just MetalM2; _ => Nothing),
                         (cMetalFam, \case [f] => MetalFamily <$> dApple f; _ => Nothing)]
-      dPtx   = pickCon [(cPtxSm86, \case [] => Just PtxSm86; _ => Nothing),
+      dPtx : ClosedTerm -> Maybe PtxTier
+      dPtx = pickCon [(cPtxSm86, \case [] => Just PtxSm86; _ => Nothing),
                         (cPtxBW, \case [a] => PtxBlackwell <$> dBW a; _ => Nothing)]
-      dGpu   = pickCon [(cProfMetal, \case [m] => ProfMetal <$> dMetal m; _ => Nothing),
+      dGpu : ClosedTerm -> Maybe GpuProfileId
+      dGpu = pickCon [(cProfMetal, \case [m] => ProfMetal <$> dMetal m; _ => Nothing),
                         (cProfPtx, \case [p'] => ProfPtx <$> dPtx p'; _ => Nothing)]
+      dSched : ClosedTerm -> Maybe ContractionSchedule
       dSched = \tm => do
         [tm', tn', tk', sgm, sgn, tx, ty, sl, sr, pad, stg, swz, dyn, tmem, clu, spk, kind, sh] <- matchAuthCon cMkSched tm | _ => Nothing
         tk <- dTile kind
@@ -601,8 +615,16 @@ resolveKernelEnv world path = runRes $ do
                         No _ => Nothing)
                       _ => Nothing),
                     (cReqFixed, \case [pTm, sch] => profOk pTm >> (ReqMatrixFixed <$> dSched sch); _ => Nothing)]
+      dKO : ClosedTerm -> Maybe KernelOrder
       dKO = pickCon [(cRows, \case [c, r] => [| Rows (dCpu c) (dCpuReq r) |]; _ => Nothing),
-                     (cGrid, \case [pTm, rTm, lTm] => do p <- dGpu pTm; req <- dPlan p rTm; law <- fp lTm; Just (Grid p req law); _ => Nothing)]
+                     (cGrid, \case
+                       [pTm, rTm, lTm] => do
+                         p <- dGpu pTm
+                         req <- dPlan p rTm
+                         law <- fp lTm
+                         Just (Grid p req law)
+                       _ => Nothing)]
+      extract : ClosedTerm -> Maybe (KernelConstruction, KernelOrder)
       extract = \rhs => case matchAuthCon cMkPair rhs of
         Just [_, _, specTm, ordTm] => [| MkPair (dKC specTm) (dKO ordTm) |]
         _ => Nothing

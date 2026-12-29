@@ -223,7 +223,10 @@ mutual
         (lt, (ft, wt)) = validValsLive {fo = True} {hp} vs vtOk
     in (mkAnd lh lt, (rewrite fh in ft, mkAnd (mkAnd wh wt) restOk))
   validValLive {fo} (_ ** VCell _)          ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
-  validValLive {fo} (_ ** VArray _ _)        ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
+  validValLive {fo} (_ ** VArray OfArray _)        ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
+  validValLive {fo} (_ ** VArray OfRef _)        ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
+  validValLive {fo} (_ ** VArray OfBuffer _)        ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
+  validValLive {fo} (_ ** VArray OfShared _)        ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VView _ _ _)      ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VHole _)          ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo = False} (_ ** VMemo _) ok = (addrMatchesAlive ok, ())
@@ -665,7 +668,10 @@ mutual
   obsValRefl _ (_ ** VBuilder _)       _  = ObsScalar Refl Refl
   obsValRefl ad (_ ** VPlain _ _ vs)   ok = ObsPlain (obsValsRefl ad vs ok)
   obsValRefl ad (_ ** VCell _)         ok = ObsCell (Refl, addrOkPresent ad ok)
-  obsValRefl ad (_ ** VArray _ _)      ok = ObsArray (Refl, addrOkPresent ad ok)
+  obsValRefl ad (_ ** VArray OfArray _)      ok = ObsArray (Refl, addrOkPresent ad ok)
+  obsValRefl ad (_ ** VArray OfRef _)      ok = ObsArray (Refl, addrOkPresent ad ok)
+  obsValRefl ad (_ ** VArray OfBuffer _)      ok = ObsArray (Refl, addrOkPresent ad ok)
+  obsValRefl ad (_ ** VArray OfShared _)      ok = ObsArray (Refl, addrOkPresent ad ok)
   obsValRefl ad (_ ** VView _ _ _)     ok = ObsView (Refl, addrOkPresent ad ok)
   obsValRefl ad (_ ** VHole _)         ok = ObsHole (Refl, addrOkPresent ad ok)
   obsValRefl ad (_ ** VMemo _)         ok = ObsMemo (Refl, addrOkPresent ad ok)
@@ -1392,16 +1398,16 @@ export
                       ( (dupVal (TSum sid ** VCell a) h >>= dropVal VDFull (TSum sid ** VCell a))
                           = Right ({ rcOpsCount $= (S . S) } h)
                       , HeapEquiv (presentAddrRel h) h ({ rcOpsCount $= (S . S) } h) )
-dupDropCellCancel {sid} a h@(MkHeap nx objs cafs frs tr am rc unc) {extra} {c} st cl clT =
+dupDropCellCancel {sid} a (MkHeap nx objs cafs frs tr am rc unc) {extra} {c} st cl clT =
   let (putHit, restore) = bumpRestoreCell a extra c objs st
-      0 stepEq : Equal (dupVal (TSum sid ** VCell a) h >>= dropVal VDFull (TSum sid ** VCell a))
+      0 stepEq : Equal (dupVal (TSum sid ** VCell a) (MkHeap nx objs cafs frs tr am rc unc) >>= dropVal VDFull (TSum sid ** VCell a))
                        (Right {a = MachineFault} (MkHeap nx objs cafs frs tr am (S (S rc)) unc))
       stepEq =
         rewrite st in
         rewrite putHit in
         rewrite restore in
         Refl
-  in (stepEq, heapEquivIgnoreCounters (heapEquivRefl h cl clT))
+  in (stepEq, heapEquivIgnoreCounters (heapEquivRefl (MkHeap nx objs cafs frs tr am rc unc) cl clT))
 
 0 conStepVal : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
                (conId : UOpId) -> (r : RegionId) -> (xs : List UOpId) ->
@@ -1516,12 +1522,12 @@ export
       hAfter = { next $= S, objects $= ((h.next, (Cells ** Dead)) ::), allocsMade $= S, rcOpsCount $= (S . S . S) } h
   in ( (dupVal (TSum csid ** VCell child) hCell >>= dropVal VDFull (TSum sid ** vCell)) = Right hAfter
      , HeapEquiv (presentAddrRel h) h hAfter )
-directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child h@(MkHeap nx objs cafs frs tr am rc unc)
+directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child (MkHeap nx objs cafs frs tr am rc unc)
                                    {extra} {childC} scPlain nonPlain stChild cl clT keys =
-  let 0 below = fst (splitAnd keys)
+  let (putChildHit, restoreChild) = bumpRestoreCell child extra childC objs stChild
+      0 below = fst (splitAnd keys)
       0 childNeq : Equal (child.number == nx) False
       childNeq = ltNotEq child.number nx (elemKeyLt below (rowAtToElem objs stChild))
-      (putChildHit, restoreChild) = bumpRestoreCell child extra childC objs stChild
       0 hCell : Heap
       hCell = MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) [Whole scalarVal, Whole (TSum csid ** VCell child)]))) :: objs) cafs frs tr (S am) rc unc
       0 hDup : Heap
@@ -1546,8 +1552,8 @@ directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child h@(MkHeap nx obj
       0 stepEq : Equal (dupVal (TSum csid ** VCell child) hCell >>= dropVal VDFull (TSum sid ** VCell (At nx)))
                        (Right {a = MachineFault} hAfter)
       stepEq = rewrite dupEq in dropEq
-      0 he : HeapEquiv (presentAddrRel h) h hAfter
-      he = heapEquivIgnoreCounters (heapEquivFreshDead {k0 = Cells} h cl clT keys)
+      0 he : HeapEquiv (presentAddrRel (MkHeap nx objs cafs frs tr am rc unc)) (MkHeap nx objs cafs frs tr am rc unc) hAfter
+      he = heapEquivIgnoreCounters (heapEquivFreshDead {k0 = Cells} (MkHeap nx objs cafs frs tr am rc unc) cl clT keys)
   in rewrite nonPlain in (stepEq, he)
 
 -- Strict sole-observer, tail-transfer edge, and operational step evidence (HQ 17:00 UTC)
@@ -1706,7 +1712,7 @@ runsSpeedup d ok2 prefixFuel shifted =
   , \k1 => case splitShift d k1 of
       Left lt => let (_ ** (eq, pref)) = prefixFuel k1 lt in (Z ** rewrite eq in pref)
       Right (j ** eq) => (j ** traceByEq (trans (cong r1 eq) (shifted j)) (snd (ok2 j)))
-  , \k2 => (d + k2 ** traceByEq (sym (shifted k2)) (rewrite sym (shifted k2) in snd (ok2 k2))) )
+  , \k2 => (d + k2 ** traceByEq (sym (shifted k2)) (rewrite shifted k2 in snd (ok2 k2))) )
 
 export
 0 directCallerFromSpeedup :

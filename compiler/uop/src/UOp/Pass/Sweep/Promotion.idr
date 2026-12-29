@@ -11,6 +11,9 @@ import Data.Nat
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
+import Concurrent.Parallel
+import UOp.ExtSym
+import UOp.Proofs.Eval
 import UOp.Op
 import UOp.Pass.STTables
 import UOp.Pass.Sweep.Index

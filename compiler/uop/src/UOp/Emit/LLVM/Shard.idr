@@ -6,6 +6,7 @@
 ||| The entry unit owns all static cells. Each release component moves
 ||| as a unit so internal tail calls never cross codegen units.
 module UOp.Emit.LLVM.Shard
+import UOp.ExtSym
 
 import Array
 import Control.WellFounded

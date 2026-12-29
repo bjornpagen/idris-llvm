@@ -50,7 +50,7 @@ wireTagRoundtrip : {0 code : a -> Bits8} -> {0 fromCode : Bits8 -> Maybe a} -> {
 wireTagRoundtrip rt x = Right (Back (\_ => rewrite rt x in Refl))
 
 public export
-wireIsoRoundtrip : {0 to : b -> a} -> {0 from : a -> b} ->
+wireIsoRoundtrip : {to : b -> a} -> {0 from : a -> b} ->
                    {0 enc : a -> List Bits8} -> {0 dec : List Bits8 -> Either WireError (a, List Bits8)} ->
                    (0 inv : (x : b) -> from (to x) = x) ->
                    ((y : a) -> Either WireError (Reads enc dec y)) ->
@@ -179,6 +179,14 @@ mutual
       let (q ** eqN) = wireNatBoundLaw (length ts) (encodeTyElemsOnto ts rest)
           (q2 ** eqL) = elems rest (rec (encodeTyElemsOnto ts rest) (LTESucc q))
       in (LTESucc (transitive q2 q) ** rewrite eqN in rewrite eqL in Refl)))
+  wireTyAccRoundtrip (TArray n a)   = wireNatArgTyRoundtrip TArray   TyTArray   n a (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
+  wireTyAccRoundtrip (TLArray n a)  = wireNatArgTyRoundtrip TLArray  TyTLArray  n a (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
+  wireTyAccRoundtrip (TVec n a)     = wireNatArgTyRoundtrip TVec     TyTVec     n a (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
+  wireTyAccRoundtrip (TIORef a)     = wireUnaryTyRoundtrip  TIORef   TyTIORef   a   (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
+  wireTyAccRoundtrip (TIOArray a)   = wireUnaryTyRoundtrip  TIOArray TyTIOArray a   (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
+  wireTyAccRoundtrip (TMemo a)      = wireUnaryTyRoundtrip  TMemo    TyTMemo    a   (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
+  wireTyAccRoundtrip (THolePtr a)   = wireUnaryTyRoundtrip  THolePtr TyTHolePtr a   (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
+
   wireNatArgTyRoundtrip : (mk : Nat -> Ty -> Ty) -> (tTag : TyTag) -> (n : _) -> (a : Ty) ->
                           (0 decOk : (rest : List Bits8) -> (0 acc : SizeAccessible (tyTagCode tTag :: (encodeNat n ++ encodeTyOnto a rest))) ->
                                      decodeTyAcc (tyTagCode tTag :: (encodeNat n ++ encodeTyOnto a rest)) acc =
@@ -205,14 +213,6 @@ mutual
       Access rec =>
         let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
         in (lteSuccRight p1 ** rewrite decOk rest (Access rec) in rewrite eqA in Refl)))
-
-  wireTyAccRoundtrip (TArray n a)   = wireNatArgTyRoundtrip TArray   TyTArray   n a (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
-  wireTyAccRoundtrip (TLArray n a)  = wireNatArgTyRoundtrip TLArray  TyTLArray  n a (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
-  wireTyAccRoundtrip (TVec n a)     = wireNatArgTyRoundtrip TVec     TyTVec     n a (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
-  wireTyAccRoundtrip (TIORef a)     = wireUnaryTyRoundtrip  TIORef   TyTIORef   a   (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
-  wireTyAccRoundtrip (TIOArray a)   = wireUnaryTyRoundtrip  TIOArray TyTIOArray a   (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
-  wireTyAccRoundtrip (TMemo a)      = wireUnaryTyRoundtrip  TMemo    TyTMemo    a   (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
-  wireTyAccRoundtrip (THolePtr a)   = wireUnaryTyRoundtrip  THolePtr TyTHolePtr a   (\_, acc => case acc of Access _ => Refl) (\_ => Refl)
 
   wireTyListAccRoundtrip : (ts : List Ty) -> Either WireError (Proven (TysRead ts))
   wireTyListAccRoundtrip []        = Right (Because (\_, _ => (reflexive ** Refl)))
@@ -490,27 +490,27 @@ instructionRoundtrip (InstReduce step fp r) = do
     rewrite decodeIdLaw r rest in
     rewrite stepRoundtrip step in Refl))
 instructionRoundtrip (InstConst c)          = wireInst1 InstConst (wireConstRoundtrip c) Refl (\_ => Refl)
-instructionRoundtrip (InstCast c)           = wireInst1 InstCast (wireTagRoundtrip {k = TagCast} wireCastRoundtrip c) Refl (\_ => Refl)
+instructionRoundtrip (InstCast c)           = wireInst1 InstCast (wireTagRoundtrip {k = TagCast} {code = castOpCode} wireCastRoundtrip c) Refl (\_ => Refl)
 instructionRoundtrip (InstCall fn)          = wireInst1 InstCall (idReads fn) Refl (\_ => Refl)
 instructionRoundtrip (InstTailCall fn)      = wireInst1 InstTailCall (idReads fn) Refl (\_ => Refl)
 instructionRoundtrip (InstJump r)           = wireInst1 InstJump (idReads r) Refl (\_ => Refl)
 instructionRoundtrip (InstMemoForce l)      = wireInst1 InstMemoForce (wireLocRoundtrip l) Refl (\_ => Refl)
 instructionRoundtrip (InstArrayView rk)     = wireInst1 InstArrayView (natReads rk) Refl (\_ => Refl)
-instructionRoundtrip (InstAlloc ak)         = wireInst1 InstAlloc (wireTagRoundtrip {k = TagAlloc} wireAllocRoundtrip ak) Refl (\_ => Refl)
+instructionRoundtrip (InstAlloc ak)         = wireInst1 InstAlloc (wireTagRoundtrip {k = TagAlloc} {code = allocKindCode} wireAllocRoundtrip ak) Refl (\_ => Refl)
 instructionRoundtrip (InstArrayUpdate r)    = wireInst1 InstArrayUpdate (idReads r) Refl (\_ => Refl)
-instructionRoundtrip (InstDrop dk)          = wireInst1 InstDrop (wireTagRoundtrip {k = TagDrop} wireDropRoundtrip dk) Refl (\_ => Refl)
+instructionRoundtrip (InstDrop dk)          = wireInst1 InstDrop (wireTagRoundtrip {k = TagDrop} {code = dropKindCode} wireDropRoundtrip dk) Refl (\_ => Refl)
 instructionRoundtrip (InstHole hk)          = wireInst1 InstHole (wireHoleKindRoundtrip hk) Refl (\_ => Refl)
-instructionRoundtrip (InstSync sc)          = wireInst1 InstSync (wireTagRoundtrip {k = TagSync} wireSyncRoundtrip sc) Refl (\_ => Refl)
-instructionRoundtrip (InstShuffle sm)       = wireInst1 InstShuffle (wireTagRoundtrip {k = TagShuffle} wireShuffleRoundtrip sm) Refl (\_ => Refl)
-instructionRoundtrip (InstCrash c l)        = wireInst2 InstCrash (wireTagRoundtrip {k = TagCrash} wireCrashRoundtrip c) (wireLocRoundtrip l) Refl (\_ => Refl)
+instructionRoundtrip (InstSync sc)          = wireInst1 InstSync (wireTagRoundtrip {k = TagSync} {code = syncCode} wireSyncRoundtrip sc) Refl (\_ => Refl)
+instructionRoundtrip (InstShuffle sm)       = wireInst1 InstShuffle (wireTagRoundtrip {k = TagShuffle} {code = shuffleModeCode} wireShuffleRoundtrip sm) Refl (\_ => Refl)
+instructionRoundtrip (InstCrash c l)        = wireInst2 InstCrash (wireTagRoundtrip {k = TagCrash} {code = crashCauseCode} wireCrashRoundtrip c) (wireLocRoundtrip l) Refl (\_ => Refl)
 instructionRoundtrip (InstSwitch arms d)    = wireInst2 InstSwitch (wireListRoundtrip (wirePairRoundtrip integerReads idReads) arms) (idReads d) Refl (\_ => Refl)
 instructionRoundtrip (InstLambda c r)       = wireInst2 InstLambda (natReads c) (idReads r) Refl (\_ => Refl)
 instructionRoundtrip (InstMemoDelay b r)    = wireInst2 InstMemoDelay (boolReads b) (idReads r) Refl (\_ => Refl)
 instructionRoundtrip (InstArrayBuild rk r)  = wireInst2 InstArrayBuild (natReads rk) (idReads r) Refl (\_ => Refl)
-instructionRoundtrip (InstRange ax r)       = wireInst2 InstRange (wireTagRoundtrip {k = TagAxis} wireAxisRoundtrip ax) (idReads r) Refl (\_ => Refl)
-instructionRoundtrip (InstFrameOp fk n)     = wireInst2 InstFrameOp (wireTagRoundtrip {k = TagFrame} wireFrameRoundtrip fk) (natReads n) Refl (\_ => Refl)
-instructionRoundtrip (InstExchange sc ch)   = wireInst2 InstExchange (wireTagRoundtrip {k = TagMemScope} wireMemScopeRoundtrip sc) (wireTagRoundtrip {k = TagCacheHint} wireCacheHintRoundtrip ch) Refl (\_ => Refl)
-instructionRoundtrip (InstGuard g c l)      = wireInst3 InstGuard (wireTagRoundtrip {k = TagGuard} wireGuardRoundtrip g) (wireTagRoundtrip {k = TagCrash} wireCrashRoundtrip c) (wireLocRoundtrip l) Refl (\_ => Refl)
+instructionRoundtrip (InstRange ax r)       = wireInst2 InstRange (wireTagRoundtrip {k = TagAxis} {code = axisKindCode} wireAxisRoundtrip ax) (idReads r) Refl (\_ => Refl)
+instructionRoundtrip (InstFrameOp fk n)     = wireInst2 InstFrameOp (wireTagRoundtrip {k = TagFrame} {code = frameKindCode} wireFrameRoundtrip fk) (natReads n) Refl (\_ => Refl)
+instructionRoundtrip (InstExchange sc ch)   = wireInst2 InstExchange (wireTagRoundtrip {k = TagMemScope} {code = memScopeCode} wireMemScopeRoundtrip sc) (wireTagRoundtrip {k = TagCacheHint} {code = cacheHintCode} wireCacheHintRoundtrip ch) Refl (\_ => Refl)
+instructionRoundtrip (InstGuard g c l)      = wireInst3 InstGuard (wireTagRoundtrip {k = TagGuard} {code = guardKindCode} wireGuardRoundtrip g) (wireTagRoundtrip {k = TagCrash} {code = crashCauseCode} wireCrashRoundtrip c) (wireLocRoundtrip l) Refl (\_ => Refl)
 instructionRoundtrip (InstCon s c m)        = wireInst3 InstCon (natReads s) (natReads c) (wireFormationRoundtrip m) Refl (\_ => Refl)
 instructionRoundtrip (InstField s c f)      = wireInst3 InstField (natReads s) (natReads c) (natReads f) Refl (\_ => Refl)
 instructionRoundtrip (InstReuse s c m)      = wireInst3 InstReuse (natReads s) (natReads c) (wireReusePlanRoundtrip m) Refl (\_ => Refl)
@@ -554,7 +554,7 @@ wireNodeRoundtrip nd = do
 
 public export
 wireParameterRoundtrip : (p : (Ty, OwnershipMode)) -> Either WireError (Reads Wire.encodeParameter Wire.decodeParameter p)
-wireParameterRoundtrip = wirePairRoundtrip wireTyRoundtrip (wireTagRoundtrip {k = TagOwnership} ownRt)
+wireParameterRoundtrip = wirePairRoundtrip wireTyRoundtrip (wireTagRoundtrip {k = TagOwnership} {code = ownershipCode} ownRt)
   where
     0 ownRt : (m : OwnershipMode) -> ownershipFromCode (ownershipCode m) = Just m
     ownRt m = codeTableRoundtrip ownershipCode ownershipModes Refl m (elemOwn m)
@@ -578,7 +578,7 @@ public export
 wireRegionRoundtrip : (rn : RegionNode) -> Either WireError (Reads Wire.encodeRegion Wire.decodeRegion rn)
 wireRegionRoundtrip = wireIsoRoundtrip (\(MkRegionNode _ _ _ _ _ _ _) => Refl)
   (wirePairRoundtrip idReads (wirePairRoundtrip (wireMaybeRoundtrip idReads)
-    (wirePairRoundtrip (wireTagRoundtrip {k = TagRgnKind} wireRgnKindRoundtrip)
+    (wirePairRoundtrip (wireTagRoundtrip {k = TagRgnKind} {code = rgnKindCode} wireRgnKindRoundtrip)
       (wirePairRoundtrip (wireListRoundtrip wireBlockArgRoundtrip)
         (wirePairRoundtrip (wireListRoundtrip (wirePairRoundtrip natReads idReads))
           (wirePairRoundtrip (wireListRoundtrip idReads) idReads))))))

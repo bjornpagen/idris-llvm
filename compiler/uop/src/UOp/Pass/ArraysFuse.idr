@@ -62,14 +62,17 @@ lower stats f = fuseAll f (countBuilds f) Refl (sizeAccessible (countBuilds f))
         Right rest <- fuseAll next remaining counted (rec (countBuilds next) lt) | Left err => pure (Left err)
         pure (Right (chainFnDone next {eqG = Refl} rule rest))
 
+0 sameModule : (m : UIRModule) -> m = revisedModule m (unchangedRevision m.fns)
+sameModule (MkUIRModule _ _ _ _ _) = Refl
+
 export
 runArraysPassWithStats : (0 src : Subject hw imports) -> (before : UIRModule) ->
   (0 linked : LinkedProof PhPostDefunc imports before) ->
   Either PullLookupError
     (Change {a=(BodyRevision (\_ => ()) before.fns, ArraysStats)} src Nothing Nothing PhPostDefunc PhPostArrays before (\r => revisedModule before (fst r)))
-runArraysPassWithStats src before@(MkUIRModule _ _ _ _ _) linked = runST (\s => do
+runArraysPassWithStats src before linked = runST (\s => do
   IsFalse _ <- pure (decideBool (arraysIdle before))
-    | IsTrue idle => pure (Right (Revised (unchangedRevision before.fns, MkArraysStats 0 0) (noArrayWork before linked idle)))
+    | IsTrue idle => pure (Right (Revised (unchangedRevision before.fns, MkArraysStats 0 0) (replace {p = \out => Revision src Nothing Nothing PhPostDefunc PhPostArrays before out} (sameModule before) (noArrayWork before linked idle))))
   stats <- newSTRef {s} (MkArraysStats 0 0)
   Right done <- sweepArraysST src before linked (lower stats) | Left err => pure (Left err)
   st <- readSTRef stats

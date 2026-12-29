@@ -392,7 +392,7 @@ StaticPromoteStepLaw =
   (0 eqNx : (nx == nx) = True) ->
   (0 plEq : plain (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted) = Nothing) ->
   StaticCellObsLaw sid cid vs (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
-staticCellObs _ _ vs _ _ _ _ _ _ _ _ _ eqNx plEq =
+staticCellObs _ _ vs _ _ _ _ _ _ _ _ eqNx plEq =
   rewrite plEq in rewrite eqNx in
     ( Refl, Refl, Refl
     , \_, idx, _ => case headDropAllWhole idx (map Whole vs) (mapWholeAll vs) of

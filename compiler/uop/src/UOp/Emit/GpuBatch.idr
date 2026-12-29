@@ -12,7 +12,9 @@
 module UOp.Emit.GpuBatch
 
 import Array as Arr
+import Array.Core as AC
 import Data.Bits
+import Data.Vect
 import Data.List
 import Data.List1
 import Data.Maybe
@@ -135,7 +137,7 @@ record RowEntry where
   defId : UOpId
   span  : FnSpan
 
-||| Immutable aligned dense `Arr.Vector` columns extracted from checked `UOp`
+||| Immutable aligned dense `AC.Vector` columns extracted from checked `UOp`
 ||| graphs. Operand indices are resolved STRICTLY within each function's own
 ||| `ById` row map (absent operands point at the trailing sentinel row `defCount`).
 public export
@@ -144,17 +146,17 @@ record ColumnBatch where
   revisionId : Bits64
   fnSpans    : List FnSpan
   defCount   : Nat
-  rowMeta    : Arr.Vector defCount RowEntry
-  opTag      : Arr.Vector (S defCount) Int32   -- 1 iff pure non-pinned integer `InstAlu AluAdd`, else 0
-  intWidth   : Arr.Vector (S defCount) Int32   -- 8 | 16 | 32 | 64 for `TInt w _`, else 0
-  lhsRow     : Arr.Vector (S defCount) Int32   -- per-function dense row of operand 0, or `cast defCount`
-  rhsRow     : Arr.Vector (S defCount) Int32   -- per-function dense row of operand 1, or `cast defCount`
-  isZeroInt  : Arr.Vector (S defCount) Int32   -- 1 iff `InstConst (CBits w _ raw)` with `maskBits w raw == 0`
+  rowMeta    : AC.Vector defCount RowEntry
+  opTag      : AC.Vector (S defCount) Int32   -- 1 iff pure non-pinned integer `InstAlu AluAdd`, else 0
+  intWidth   : AC.Vector (S defCount) Int32   -- 8 | 16 | 32 | 64 for `TInt w _`, else 0
+  lhsRow     : AC.Vector (S defCount) Int32   -- per-function dense row of operand 0, or `cast defCount`
+  rhsRow     : AC.Vector (S defCount) Int32   -- per-function dense row of operand 1, or `cast defCount`
+  isZeroInt  : AC.Vector (S defCount) Int32   -- 1 iff `InstConst (CBits w _ raw)` with `maskBits w raw == 0`
 
 ||| O(1) bounds-checked vector lookup shared with `UOp.Emit.GpuBatch.Oracle`.
 export
-vecAt : {n : Nat} -> Nat -> Arr.Vector n a -> Maybe a
-vecAt {n} i v = map (Arr.index1 v) (Arr.checkIndex n i)
+vecAt : {n : Nat} -> Nat -> AC.Vector n a -> Maybe a
+vecAt {n} i v = map (AC.index1 v) (Arr.checkIndex n i)
 
 0 mapLength : (f : a -> b) -> (xs : List a) -> length (map f xs) = length xs
 mapLength _ [] = Refl
@@ -164,7 +166,7 @@ mapLength f (_ :: xs) = cong S (mapLength f xs)
 snocLength [] _ = Refl
 snocLength (_ :: xs) x = cong S (snocLength xs x)
 
-vecOfLen : (xs : List a) -> {0 n : Nat} -> (0 eq : length xs = n) -> Arr.Vector n a
+vecOfLen : (xs : List a) -> {0 n : Nat} -> (0 eq : length xs = n) -> AC.Vector n a
 vecOfLen xs Refl = Arr.fromList xs
 
 intWidthCode : Ty -> Int32
@@ -197,10 +199,10 @@ extractColumnBatch rev items = do
   let rows     = reverse rowsRev
       sentinel : Int32 = cast totalDefs
       fixSent  = \r => fromMaybe sentinel r
-      mkCol : (RowTuple -> Int32) -> Int32 -> Arr.Vector (S (length rows)) Int32
+      mkCol : (RowTuple -> Int32) -> Int32 -> AC.Vector (S (length rows)) Int32
       mkCol f sentVal =
-        let ys = map (f . snd) rows
-        in vecOfLen (ys ++ [sentVal]) (trans (snocLength ys sentVal) (cong S (mapLength (f . snd) rows)))
+        vecOfLen (map (f . snd) rows ++ [sentVal])
+          (trans (snocLength (map (f . snd) rows) sentVal) (cong S (mapLength (f . snd) rows)))
       metaVec = vecOfLen (map fst rows) (mapLength fst rows)
   Right $ MkColumnBatch rev (reverse spansRev) (length rows) metaVec
     (mkCol (\(t, _, _, _, _) => t) 0)
@@ -345,9 +347,9 @@ fnvNameAndLen h0 name byteLen =
       h2 = foldl (\h, c => mix64 h (cast {to = Bits64} (ord c) .&. 0xFF)) h1 cs
   in fnvU64LE h2 (cast byteLen)
 
-fnvNamedInt32Vec : {n : Nat} -> Bits64 -> String -> Arr.Vector n Int32 -> Bits64
+fnvNamedInt32Vec : {n : Nat} -> Bits64 -> String -> AC.Vector n Int32 -> Bits64
 fnvNamedInt32Vec {n} h0 name col =
-  Arr.foldlArray fnvInt32LE (fnvNameAndLen h0 name (n * 4)) col
+  AC.foldlArray fnvInt32LE (fnvNameAndLen h0 name (n * 4)) col
 
 fnvNamedInt32List : Bits64 -> String -> List Int32 -> Bits64
 fnvNamedInt32List h0 name xs =
@@ -378,9 +380,9 @@ columnBatchDigest : ColumnBatch -> Bits64
 columnBatchDigest b =
   let h0 = mix64 (mix64 0xcbf29ce484222325 b.revisionId) (cast b.defCount)
       h1 = foldl (\h, sp => mix64 (mix64 (mix64 (mix64 h (cast sp.fnId.ordinal)) (cast sp.startRow)) (cast sp.nodeEnd)) (cast sp.endRow)) h0 b.fnSpans
-      h2 = Arr.foldlArray (\h, rm => mix64 (mix64 h (cast rm.fnId.ordinal)) (cast rm.defId.ordinal)) h1 b.rowMeta
-      hCol : Bits64 -> Arr.Vector (S b.defCount) Int32 -> Bits64
-      hCol h0c col = Arr.foldlArray (\h, v => mix64 h (cast {to = Bits64} (cast {to = Integer} v))) (mix64 h0c 0x9e3779b97f4a7c15) col
+      h2 = AC.foldlArray (\h, rm => mix64 (mix64 h (cast rm.fnId.ordinal)) (cast rm.defId.ordinal)) h1 b.rowMeta
+      hCol : Bits64 -> AC.Vector (S b.defCount) Int32 -> Bits64
+      hCol h0c col = AC.foldlArray (\h, v => mix64 h (cast {to = Bits64} (cast {to = Integer} v))) (mix64 h0c 0x9e3779b97f4a7c15) col
   in hCol (hCol (hCol (hCol (hCol h2 b.opTag) b.intWidth) b.lhsRow) b.rhsRow) b.isZeroInt
 
 export
@@ -397,21 +399,19 @@ hexDigitVal c =
   else if c >= 'A' && c <= 'F' then Just (cast (10 + ord c - ord 'A'))
   else Nothing
 
-parseNatStrict : String -> Maybe Nat
-parseNatStrict s =
+parseBoundedDec : Maybe Integer -> Maybe Integer -> String -> Maybe Integer
+parseBoundedDec lo hi s =
   let cs = unpack s
   in if null cs || not (all isDigit cs) then Nothing
      else case parseInteger {a = Integer} s of
-       Just n => if n >= 0 then Just (cast n) else Nothing
+       Just n => if maybe True (n >=) lo && maybe True (n <=) hi then Just n else Nothing
        Nothing => Nothing
 
+parseNatStrict : String -> Maybe Nat
+parseNatStrict = map cast . parseBoundedDec (Just 0) Nothing
+
 parseBits64Dec : String -> Maybe Bits64
-parseBits64Dec s =
-  let cs = unpack s
-  in if null cs || not (all isDigit cs) then Nothing
-     else case parseInteger {a = Integer} s of
-       Just n => if n >= 0 && n <= 18446744073709551615 then Just (cast n) else Nothing
-       Nothing => Nothing
+parseBits64Dec = map cast . parseBoundedDec (Just 0) (Just 18446744073709551615)
 
 parseHexBits64 : String -> Maybe Bits64
 parseHexBits64 s = case unpack s of
@@ -431,22 +431,12 @@ pow10Double (S k) = 10.0 * pow10Double k
 
 parseDecimalDouble : String -> Maybe Double
 parseDecimalDouble s = case forget (Data.String.split (== '.') s) of
-  [whole] => do
-    w <- parseIntegerDigits whole
-    Just (cast w)
+  [whole] => cast <$> parseBoundedDec Nothing Nothing whole
   [whole, frac] => do
-    w <- parseIntegerDigits whole
-    let fs = unpack frac
-    if null fs || not (all isDigit fs) then Nothing
-      else do
-        f <- parseIntegerDigits frac
-        Just (cast w + cast f / pow10Double (length fs))
+    w <- parseBoundedDec Nothing Nothing whole
+    f <- parseBoundedDec Nothing Nothing frac
+    Just (cast w + cast f / pow10Double (length (unpack frac)))
   _ => Nothing
-  where
-    parseIntegerDigits : String -> Maybe Integer
-    parseIntegerDigits str =
-      let cs = unpack str
-      in if null cs || not (all isDigit cs) then Nothing else parseInteger {a = Integer} str
 
 hexNibble : Bits64 -> Char
 hexNibble v =
@@ -491,7 +481,7 @@ export
 preparedBatchMeta : GpuProfileId -> ColumnBatch -> PreparedBatchMeta
 preparedBatchMeta dev batch =
   MkPreparedBatchMeta batch.revisionId dev batch.defCount
-    (expectedAddZeroH2dBytes batch.defCount) (expectedAddZeroD2hBytes batch.defCount)
+    (5 * S batch.defCount * 4) (batch.defCount * 4)
     (columnInputsHash batch) (columnBatchDigest batch)
 
 export
@@ -509,24 +499,38 @@ formatPreparedMetaTsv m =
        , "ReqElement", "strict", "PREPARED_UNRUN" ]
   ++ "\n"
 
+parseJobField : (String -> Maybe a) -> String -> String -> Either BatchError a
+parseJobField parse msg s = maybe (Left (BatchMalformedJob msg)) Right (parse s)
+
+parseTsvSingleRow : String -> String -> String -> String -> Either BatchError (List String)
+parseTsvSingleRow expectedHdr hdrErr rowErr txt = case filter (/= "") (lines txt) of
+  [hdr, row] =>
+    if hdr /= expectedHdr then Left (BatchMalformedJob hdrErr)
+    else Right (forget (Data.String.split (== '\t') row))
+  _ => Left (BatchMalformedJob rowErr)
+
+parseBatchBaseCols : (revS, devS, rowsS, h2dS, d2hS, inHS, digS : String) ->
+                     Either BatchError (Bits64, GpuProfileId, Nat, Nat, Nat, Bits64, Bits64)
+parseBatchBaseCols revS devS rowsS h2dS d2hS inHS digS = do
+  rev  <- parseJobField parseBits64Dec  "invalid revision_id"   revS
+  dev  <- parseJobField parseGpuProfile "invalid device_target" devS
+  rows <- parseJobField parseNatStrict  "invalid row_count"     rowsS
+  h2d  <- parseJobField parseNatStrict  "invalid h2d_bytes"     h2dS
+  d2h  <- parseJobField parseNatStrict  "invalid d2h_bytes"     d2hS
+  inH  <- parseJobField parseHexBits64  "invalid inputs_hash"   inHS
+  dig  <- parseJobField parseHexBits64  "invalid batch_digest"  digS
+  Right (rev, dev, rows, h2d, d2h, inH, dig)
+
 export
 parsePreparedMetaTsv : String -> Either BatchError PreparedBatchMeta
-parsePreparedMetaTsv txt = case filter (/= "") (lines txt) of
-  [hdr, row] =>
-    if hdr /= preparedMetaHeader
-      then Left (BatchMalformedJob "prepared metadata header mismatch")
-      else case forget (Data.String.split (== '\t') row) of
-        [revS, devS, rowsS, h2dS, d2hS, inHS, digS, "ReqElement", "strict", "PREPARED_UNRUN"] => do
-          Just rev  <- pure (parseBits64Dec revS) | Nothing => Left (BatchMalformedJob "invalid revision_id")
-          Just dev  <- pure (parseGpuProfile devS) | Nothing => Left (BatchMalformedJob "invalid device_target")
-          Just rows <- pure (parseNatStrict rowsS) | Nothing => Left (BatchMalformedJob "invalid row_count")
-          Just h2d  <- pure (parseNatStrict h2dS)  | Nothing => Left (BatchMalformedJob "invalid h2d_bytes")
-          Just d2h  <- pure (parseNatStrict d2hS)  | Nothing => Left (BatchMalformedJob "invalid d2h_bytes")
-          Just inH  <- pure (parseHexBits64 inHS)  | Nothing => Left (BatchMalformedJob "invalid inputs_hash")
-          Just dig  <- pure (parseHexBits64 digS)  | Nothing => Left (BatchMalformedJob "invalid batch_digest")
-          Right (MkPreparedBatchMeta rev dev rows h2d d2h inH dig)
-        _ => Left (BatchMalformedJob "invalid prepared metadata row")
-  _ => Left (BatchMalformedJob "expected prepared metadata header and single row")
+parsePreparedMetaTsv txt = do
+  cols <- parseTsvSingleRow preparedMetaHeader "prepared metadata header mismatch"
+            "expected prepared metadata header and single row" txt
+  case cols of
+    [revS, devS, rowsS, h2dS, d2hS, inHS, digS, "ReqElement", "strict", "PREPARED_UNRUN"] => do
+      (rev, dev, rows, h2d, d2h, inH, dig) <- parseBatchBaseCols revS devS rowsS h2dS d2hS inHS digS
+      Right (MkPreparedBatchMeta rev dev rows h2d d2h inH dig)
+    _ => Left (BatchMalformedJob "invalid prepared metadata row")
 
 ||| Expected physical job descriptor binding a receipt to one exact batch,
 ||| device, registry, digests, row count, transfer sizes, raw input buffer hash,
@@ -552,10 +556,9 @@ expectedAddZeroJob :
   (planDigest, requestsDigest, buildDigest : String) ->
   (batch : ColumnBatch) -> ExpectedDispatchJob
 expectedAddZeroJob dev reg planDig reqDig bldDig batch =
-  MkExpectedDispatchJob batch.revisionId dev reg planDig reqDig bldDig
-    batch.defCount (expectedAddZeroH2dBytes batch.defCount)
-    (expectedAddZeroD2hBytes batch.defCount)
-    (columnInputsHash batch) (columnBatchDigest batch)
+  let meta = preparedBatchMeta dev batch
+  in MkExpectedDispatchJob meta.revisionId dev reg planDig reqDig bldDig
+       meta.rowCount meta.h2dBytes meta.d2hBytes meta.inputsHash meta.batchDigest
 
 export
 expectedJobHeader : String
@@ -575,26 +578,17 @@ formatExpectedJobTsv j =
 
 export
 parseExpectedJobTsv : String -> Either BatchError ExpectedDispatchJob
-parseExpectedJobTsv txt = case filter (/= "") (lines txt) of
-  [hdr, row] =>
-    if hdr /= expectedJobHeader
-      then Left (BatchMalformedJob "header mismatch")
-      else case forget (Data.String.split (== '\t') row) of
-        [revS, devS, regS, planS, reqS, bldS, rowsS, h2dS, d2hS, inHS, digS] => do
-          Just rev  <- pure (parseBits64Dec revS) | Nothing => Left (BatchMalformedJob "invalid revision_id")
-          Just dev  <- pure (parseGpuProfile devS) | Nothing => Left (BatchMalformedJob "invalid device_target")
-          Just reg  <- pure (parseHexBits64 regS) | Nothing => Left (BatchMalformedJob "invalid registry_id")
-          when (not (isHex64 planS)) (Left (BatchMalformedJob "invalid plan_digest"))
-          when (not (isHex64 reqS))  (Left (BatchMalformedJob "invalid requests_digest"))
-          when (not (isHex64 bldS))  (Left (BatchMalformedJob "invalid build_digest"))
-          Just rows <- pure (parseNatStrict rowsS) | Nothing => Left (BatchMalformedJob "invalid row_count")
-          Just h2d  <- pure (parseNatStrict h2dS)  | Nothing => Left (BatchMalformedJob "invalid h2d_bytes")
-          Just d2h  <- pure (parseNatStrict d2hS)  | Nothing => Left (BatchMalformedJob "invalid d2h_bytes")
-          Just inH  <- pure (parseHexBits64 inHS)  | Nothing => Left (BatchMalformedJob "invalid inputs_hash")
-          Just dig  <- pure (parseHexBits64 digS)  | Nothing => Left (BatchMalformedJob "invalid batch_digest")
-          Right (MkExpectedDispatchJob rev dev reg planS reqS bldS rows h2d d2h inH dig)
-        _ => Left (BatchMalformedJob "expected 11 tab-separated columns")
-  _ => Left (BatchMalformedJob "expected header and single job row")
+parseExpectedJobTsv txt = do
+  cols <- parseTsvSingleRow expectedJobHeader "header mismatch" "expected header and single job row" txt
+  case cols of
+    [revS, devS, regS, planS, reqS, bldS, rowsS, h2dS, d2hS, inHS, digS] => do
+      (rev, dev, rows, h2d, d2h, inH, dig) <- parseBatchBaseCols revS devS rowsS h2dS d2hS inHS digS
+      reg <- parseJobField parseHexBits64 "invalid registry_id" regS
+      when (not (isHex64 planS)) (Left (BatchMalformedJob "invalid plan_digest"))
+      when (not (isHex64 reqS))  (Left (BatchMalformedJob "invalid requests_digest"))
+      when (not (isHex64 bldS))  (Left (BatchMalformedJob "invalid build_digest"))
+      Right (MkExpectedDispatchJob rev dev reg planS reqS bldS rows h2d d2h inH dig)
+    _ => Left (BatchMalformedJob "expected 11 tab-separated columns")
 
 ||| Observed runner receipt parsed strictly from `Runner.mm`'s `[receipt]` line.
 ||| Carries ONLY facts actually measured and printed by the runner — never copies
@@ -684,30 +678,23 @@ parseRunnerReceipt txt = do
 
     decodeExec : List (String, String) -> Either BatchError ObservedDispatchReceipt
     decodeExec kvs = do
-      tgtS  <- reqReceiptKey "target" kvs
-      Just tgt <- pure (parseGpuProfile tgtS) | Nothing => Left (BatchMalformedReceipt ("unsupported target: " ++ tgtS))
-      regS  <- reqReceiptKey "registry_id" kvs
-      Just reg <- pure (parseHexBits64 regS) | Nothing => Left (BatchMalformedReceipt "invalid registry_id")
+      let reqField : {0 a : Type} -> String -> (String -> Maybe a) -> String -> Either BatchError a
+          reqField k parse msg = reqReceiptKey k kvs >>= maybe (Left (BatchMalformedReceipt msg)) Right . parse
+          reqTgt = \v => maybe (Left (BatchMalformedReceipt ("unsupported target: " ++ v))) Right (parseGpuProfile v)
+      tgt   <- reqReceiptKey "target" kvs >>= reqTgt
+      reg   <- reqField "registry_id"      parseHexBits64     "invalid registry_id"
       planS <- reqReceiptKey "plan" kvs
       reqS  <- reqReceiptKey "requests" kvs
       bldS  <- reqReceiptKey "build" kvs
-      ordS  <- reqReceiptKey "dispatch_ordinal" kvs
-      Just ord <- pure (parseNatStrict ordS) | Nothing => Left (BatchMalformedReceipt "invalid dispatch_ordinal")
-      dspS  <- reqReceiptKey "dispatches" kvs
-      Just dsp <- pure (parseNatStrict dspS) | Nothing => Left (BatchMalformedReceipt "invalid dispatches")
+      ord   <- reqField "dispatch_ordinal" parseNatStrict     "invalid dispatch_ordinal"
+      dsp   <- reqField "dispatches"       parseNatStrict     "invalid dispatches"
       when (dsp == 0) (Left BatchMissingDispatch)
-      stS   <- reqReceiptKey "gpu_start_s" kvs
-      Just stSec <- pure (parseDecimalDouble stS) | Nothing => Left (BatchMalformedReceipt "invalid gpu_start_s")
-      enS   <- reqReceiptKey "gpu_end_s" kvs
-      Just enSec <- pure (parseDecimalDouble enS) | Nothing => Left (BatchMalformedReceipt "invalid gpu_end_s")
-      h2dS  <- reqReceiptKey "h2d" kvs
-      Just h2d <- pure (parseNatStrict h2dS) | Nothing => Left (BatchMalformedReceipt "invalid h2d")
-      d2hS  <- reqReceiptKey "d2h" kvs
-      Just d2h <- pure (parseNatStrict d2hS) | Nothing => Left (BatchMalformedReceipt "invalid d2h")
-      inHS  <- reqReceiptKey "inputs_hash" kvs
-      Just inH <- pure (parseHexBits64 inHS) | Nothing => Left (BatchMalformedReceipt "invalid inputs_hash")
-      outHS <- reqReceiptKey "outputs_hash" kvs
-      Just outH <- pure (parseHexBits64 outHS) | Nothing => Left (BatchMalformedReceipt "invalid outputs_hash")
+      stSec <- reqField "gpu_start_s"      parseDecimalDouble "invalid gpu_start_s"
+      enSec <- reqField "gpu_end_s"        parseDecimalDouble "invalid gpu_end_s"
+      h2d   <- reqField "h2d"              parseNatStrict     "invalid h2d"
+      d2h   <- reqField "d2h"              parseNatStrict     "invalid d2h"
+      inH   <- reqField "inputs_hash"      parseHexBits64     "invalid inputs_hash"
+      outH  <- reqField "outputs_hash"     parseHexBits64     "invalid outputs_hash"
       outS  <- reqReceiptKey "outputs" kvs
       case forget (Data.String.split (== '/') outS) of
         [dlS, totS] => do
@@ -781,7 +768,7 @@ Show AddZeroProposal where
         ++ ", v" ++ show p.nodeId ++ " -> v" ++ show p.survivingOperand
         ++ ", code=" ++ show p.candidateBits ++ ")"
 
-||| Decode dense GPU output slots in O(N) via O(1) `Arr.Vector` lookups and
+||| Decode dense GPU output slots in O(N) via O(1) `AC.Vector` lookups and
 ||| embedded per-row `FnSpan`. Rejects length mismatch, uncleared sentinel `-1`,
 ||| invalid codes, BlockArg/out-of-span rows, and cross-function operand refs.
 export
@@ -792,10 +779,10 @@ decodeProposals batch raw = do
   where
     go : Nat -> List Int32 -> List AddZeroProposal -> Either BatchError (List AddZeroProposal)
     go _ [] acc = Right (reverse acc)
-    go r (c :: cs) acc
-      | c == noWriteSentinel = Left (BatchSentinelUncleared r)
-      | c == 0               = go (S r) cs acc
-      | c == 1 || c == 2     = do
+    go r (c :: cs) acc =
+      if c == noWriteSentinel then Left (BatchSentinelUncleared r)
+      else if c == 0 then go (S r) cs acc
+      else if c == 1 || c == 2 then do
           Just (MkRowEntry rowFn nid sp) <- pure (vecAt r batch.rowMeta) | Nothing => Left (BatchForgedRow r)
           when (r < sp.startRow || r >= sp.nodeEnd) (Left (BatchForgedRow r))
           when (rowFn /= sp.fnId) (Left (BatchWrongFunction sp.fnId rowFn))
@@ -808,7 +795,7 @@ decodeProposals batch raw = do
             | Nothing => Left (BatchRowOutOfRange sIdx batch.defCount)
           when (sFn /= sp.fnId) (Left (BatchWrongFunction sp.fnId sFn))
           go (S r) cs (MkAddZeroProposal batch.revisionId sp.fnId r nid sid (cast c) :: acc)
-      | otherwise            = Left (BatchInvalidCode r c)
+      else Left (BatchInvalidCode r c)
 
 ||| Per-function pre-flattened add-zero rewrite candidates verified against
 ||| A4's `CheckedBody`. Every eliminated node maps directly to its final
@@ -876,7 +863,7 @@ flattenFnSubst kc pairs =
 ||| A5 sole-editor validation hook: verifies full `ExpectedDispatchJob` receipt
 ||| binding (revision, device, registry, 64-hex digests, row count, transfer
 ||| bytes, input fingerprint, dispatch ordinal, timestamps, sentinel), strictly
-||| increasing canonical row order, O(1) `Arr.Vector` span & `rowMeta` ownership,
+||| increasing canonical row order, O(1) `AC.Vector` span & `rowMeta` ownership,
 ||| canonical `candidateBits` (`1` rhs-zero -> lhs, `2` lhs-zero -> rhs),
 ||| independently re-checks each `(fnId, nodeId, survivingOperand)` against A4's
 ||| `CheckedBody` (`KernelChecked`), and flattens final survivors once per
@@ -891,7 +878,7 @@ validateProposalsForEditor :
   Either BatchError (ValidatedAddZeroBatch job.revisionId job.deviceTarget m)
 validateProposalsForEditor lp job receipt completed batch props = do
   verifyDispatchCompletion job batch receipt completed
-  let bodies  = map (\cb => ((checkedGraph cb).fnId, MkKernelChecked cb)) (linkedBodies lp)
+  let bodies  = batchBodies lp
       bodyMap = byIdFromPairsWithSize (length bodies) bodies
   (fnList, totalAcc) <- go bodyMap Nothing SS.empty Nothing [] 0 props
   let fnById = byIdFromPairsWithSize (length fnList) fnList
@@ -959,7 +946,7 @@ extractLinkedColumnBatch :
   {0 imports : RustRegistry} -> {0 m : UIRModule} ->
   Bits64 -> LinkedProof PhPostArrays imports m -> Either BatchError ColumnBatch
 extractLinkedColumnBatch rev lp =
-  extractColumnBatch rev (map (\cb => ((checkedGraph cb).fnId, MkKernelChecked cb)) (linkedBodies lp))
+  extractColumnBatch rev (batchBodies lp)
 
 ||| Route a sealed `ValidatedAddZeroBatch` through A5's single checked editor
 ||| (`UOp.Pass.Body.editCheckedBodies`) and `checkRevision`. Remaps each kept
@@ -983,7 +970,7 @@ applyValidatedAddZero m lp validated = do
                    kept   = filter (\nd => isNothing (lookupFinalSurvivor cand nd.nodeId)) fg.nodes
                    nodes' = map (\nd => withNodeSrc nd (remapSrc repl nd.src)) kept
                    g      = { nodes := nodes' } fg
-               in case sameSignatureDec g fg of
+               in case sameSignatureDec g (checkedGraph cb) of
                     Yes ok => Right (Recheck g ok)
                     No _   => Left (ErrInFunction fg.fnName (ErrBadRootRegion g.root))
       editRes : Either VerifyError (BodyRevision (\_ => ()) m.fns)

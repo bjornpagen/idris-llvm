@@ -4,6 +4,7 @@
 ||| Its owner can move up a constructor chain before the next iteration.
 module UOp.Pass.Destination
 
+import Decidable.Equality
 import Data.Bits
 import Data.Fin
 import Data.List
@@ -14,6 +15,9 @@ import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
+import UOp.Module
+import UOp.ExtSym
+import Concurrent.Parallel
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
@@ -142,6 +146,26 @@ openSpec (InstReuse s k (OpenReuse _ keep m)) =
   if prim__and_Bits64 keep m == 0 then Just (s, k, m) else Nothing
 openSpec _ = Nothing
 
+0 PermitFill : Scope -> Bool -> UOpId -> UOpId -> Type
+PermitFill s live cursor payload =
+  (live = True, current s = Just cursor, ordinary s [payload] = True)
+
+advanceFill : (0 s : Scope) -> (0 live : Bool) -> (cursor : UOpId) -> (payload : UOpId) ->
+              (0 ok : PermitFill s live cursor payload) -> Progress -> Check Progress
+advanceFill _ _ _ _ _ Clear = Right Filled
+advanceFill _ _ h val _ (Open cell next fields) =
+  if cell.nodeId == val then Right (Advanced next fields) else Left (ErrDoubleHoleFillStatic h)
+advanceFill _ _ h _ _ _ = Left (ErrDoubleHoleFillStatic h)
+
+fill : Scope -> Bool -> UOpId -> UOpId -> UOpId -> Progress -> Check Progress
+fill s False atNode h v state = Left (ErrUnverifiedCredit atNode CFInvalidDestinationUse)
+fill s True atNode h v state with (decEq (current s) (Just h))
+  _ | No _ = Left (ErrUnverifiedCredit atNode CFInvalidDestinationUse)
+  _ | Yes here with (ordinary s [v]) proof clean
+    _ | False = Left (ErrUnverifiedCredit atNode CFInvalidDestinationUse)
+    _ | True = advanceFill s True h v (Refl, here, clean) state
+
+
 step : Body -> Bool -> Progress -> UOpId -> Check Progress
 step b active state u = do
   (n, uses) <- instruction b u
@@ -153,11 +177,10 @@ step b active state u = do
         (Just row, Worker root cursor) => Right (row, root, cursor)
         _ => Left (ErrUnverifiedCredit u CFInvalidDestinationUse)
   case (state, n.instr, n.src) of
+    (_, InstHole HoleFill, [h, v]) => fill b.scope active u h v state
     (Clear, _, _) => case openSpec n.instr of
       Just _ => if safe && active && uses == 2 then Right (Fresh n) else invalid
       Nothing => case (n.instr, n.src) of
-        (InstHole HoleFill, [h, _]) =>
-          if active && current b.scope == Just h && safe then Right Filled else invalid
         (InstHole HoleTake, [h]) => Left (ErrPrematureHoleTake h)
         (InstHole _, _) => invalid
         (InstFrameOp FrameFieldStore _, [base, val]) =>
@@ -180,11 +203,6 @@ step b active state u = do
          payload == fromMaybe b.graph.retTy (b.handoff >>= (.expectedRet)) &&
          cell.ty == TSum sid && destinationMask b.layouts sid cid i payload == Just mask
         then Right (Open cell u cell.src) else invalid
-    (Open cell next payload, InstHole HoleFill, [h, v]) =>
-      if not (active && current b.scope == Just h && ordinary b.scope [v]) then invalid
-      else if cell.nodeId == v then Right (Advanced next payload)
-      else Left (ErrDoubleHoleFillStatic h)
-    (_, InstHole HoleFill, [h, _]) => Left (ErrDoubleHoleFillStatic h)
     (Filled, InstHole HoleTake, [h]) => case b.scope of
       Local _ root _ => if h == root && uses == 1 then Right (Taken u) else invalid
       _ => invalid
@@ -471,3 +489,40 @@ initialPaid table roots sigs g check eq with (checkedRows g (pendingChecks g).or
   _ | EYes evidence with (check (Closed evidence))
     _ | Left _ = absurd eq
     _ | Right () = Refl
+
+export
+checkAdmissions : List (String, Bool)
+checkAdmissions =
+  let (root, a) = allot {space=Definitions} emptyBound
+      (cur, b) = allot a
+      (val, c) = allot b
+      (other, d) = allot c
+      (rid, _) = allot {space=Regions} emptyBound
+      loopScope = Local rid root cur
+      worker = Worker root cur
+      node = allocatedNode val TUnit rid [cur, other] (InstHole HoleFill) {arity=Refl}
+      opened = Open node other [root]
+      accept = \s, h, v, state => case fill s True other h v state of
+        Right Filled => True
+        _ => False
+      refuse = \s, active, h, v, state => case fill s active other h v state of
+        Left _ => True
+        _ => False
+      moved = case fill worker True other cur val opened of
+        Right (Advanced n [r]) => n == other && r == root
+        _ => False
+  in [ ("clear loopScope",accept loopScope cur val Clear)
+     , ("clear worker",accept worker cur val Clear)
+     , ("open worker",moved)
+     , ("no entry cursor",refuse Entry True cur val Clear)
+     , ("inactive",refuse worker False cur val Clear)
+     , ("wrong cursor",refuse loopScope True other val Clear)
+     , ("root as cursor",refuse worker True root val Clear)
+     , ("cursor as payload",refuse worker True cur cur Clear)
+     , ("root as payload",refuse loopScope True cur root Clear)
+     , ("wrong open cell",refuse worker True cur other opened)
+     , ("premature",refuse loopScope True cur val (Fresh node))
+     , ("filled",refuse loopScope True cur val Filled)
+     , ("taken",refuse worker True cur val (Taken val))
+     , ("advanced",refuse worker True cur val (Advanced cur [val]))
+     ]

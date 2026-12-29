@@ -13,6 +13,8 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Defunc.Graph
+import UOp.Pass.Layout.Plan
+import UOp.Pass.Layout.Representation
 import UOp.Pass.STTables
 import UOp.Pass.Tail.Loop
 import UOp.Typed
@@ -49,7 +51,7 @@ singleProducer scope site u = do
 export closedSumsST : (SumMeta -> Maybe (List Nat)) -> TypeEnv -> List FnGraph -> ST s (Nat -> ST s Bool)
 closedSumsST dependencies env fns = do
   let cap = length env.sums
-      keys = ranks (.sumId) env.sums
+      keys = Representation.ranks (.sumId) env.sums
   outer <- newSTNatMap cap
   blockedSeeds <- newSTVec 16
   let forbid : Nat -> ST s ()
@@ -263,7 +265,7 @@ unpack d0 =
       seeds <- readSTRef pinnedRef
       Right () <- ifST (null seeds) (pure (Right ())) (do
         rows <- fromListSTVec m0.sums
-        let slots = ranks fst m0.sums
+        let slots = Representation.ranks fst m0.sums
             nSums = length m0.sums
             toSlots = \xs => filter (< nSums) (mapMaybe (flip lookupKey slots) xs)
         Right _ <- visitOnceCheckedST nSums (toSlots seeds) (\i => case !(readSTVec rows i) of

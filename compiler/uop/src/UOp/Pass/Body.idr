@@ -115,13 +115,13 @@ editCheckedBodies : {0 ph : Phase} -> {0 imports : RustRegistry} -> {0 m : UIRMo
                        ST s (Either VerifyError (BodyAction stable (checkedGraph cb)))) ->
                     ST s (Either VerifyError (BodyRevision stable m.fns))
 editCheckedBodies lp visit =
-  map (map (replace {p = BodyRevision stable} (linkedBodiesGraphs lp)))
+  replace {p = \fs => ST s (Either VerifyError (BodyRevision stable fs))} (linkedBodiesGraphs lp)
       (walk (linkedBodies lp) [] [] (\_, _, rest => rest))
   where
     walk : (cbs : List (CheckedBody ph (linkedDeclarations lp))) -> (out, todo : List FnGraph) ->
-           (resume : (xs, ys : List FnGraph) -> BodyEdits stable (map checkedGraph cbs) xs ys ->
-             BodyEdits stable (map checkedGraph (linkedBodies lp)) (reverseOnto xs out) (reverseOnto ys todo)) ->
-           ST s (Either VerifyError (BodyRevision stable (map checkedGraph (linkedBodies lp))))
+           (resume : (xs, ys : List FnGraph) -> BodyEdits stable (map UOp.Arena.checkedGraph cbs) xs ys ->
+             BodyEdits stable (map UOp.Arena.checkedGraph (linkedBodies lp)) (reverseOnto xs out) (reverseOnto ys todo)) ->
+           ST s (Either VerifyError (BodyRevision stable (map UOp.Arena.checkedGraph (linkedBodies lp))))
     walk [] out todo resume =
       pure (Right (Revised (reverse out) (reverse todo) (resume [] [] Unedited)))
     walk (cb :: cbs) out todo resume = do

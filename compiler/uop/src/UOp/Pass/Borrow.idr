@@ -516,7 +516,7 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
                   STBitSet s -> STBitSet s -> STBitSet s ->
                   STMap UOpId s (List RegionId) -> STTable s (List RegionId) ->
                   STMap UOpId s Nat -> Bool -> Nat -> Nat -> List BlockArg -> ST s ()
-    initFnSlots _ _ _ _ _ _ _ _ _ _ _ _ _ [] = pure ()
+    initFnSlots _ _ _ _ _ _ _ _ _ _ _ _ [] = pure ()
     initFnSlots nlog fnNm tour origB candB aliased dRgns cRgns slots infer idx gs (a :: rest) = do
       insertST slots a.argId gs
       whenST (a.argMode == Borrow) (setBitST origB gs)

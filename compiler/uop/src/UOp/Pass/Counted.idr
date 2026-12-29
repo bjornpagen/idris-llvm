@@ -501,8 +501,7 @@ serial f = runST (\s => do
 
 -- A half-open traversal with no carried state and a single raw store has
 -- the narrower Range ABI, provided every caller actually supplies zero.
-storeRange : {0 ph : Phase} -> {0 ds : Declarations} ->
-              (UOpId -> Maybe UOpNode) -> OrderedFold -> Maybe FnGraph
+storeRange : (UOpId -> Maybe UOpNode) -> OrderedFold -> Maybe FnGraph
 storeRange fetch f = do
   Exclusive Signed <- pure f.endPoint | _ => Nothing
   Rising <- pure f.direction | _ => Nothing
@@ -578,9 +577,9 @@ recordStart callerCb plans call = case call.instr of
 
 -- The ordered realization works for arbitrary starts on every target.
 -- Only inspect other functions if we can actually use a zero-based range.
-ranges : {0 ph : Phase} -> {0 imports : RustRegistry} -> {0 m : UIRModule} ->
+ranges : {0 ph : Phase} -> {0 imports : RustRegistry} -> (m : UIRModule) ->
          LinkedProof ph imports m -> List OrderedFold -> Origins
-ranges linked folds = scan (SM.fromList (mapMaybe store folds)) (linkedBodies linked)
+ranges m linked folds = scan (SM.fromList (mapMaybe store folds)) (linkedBodies linked)
   where
     store : OrderedFold -> Maybe (FnId, Nat, Bool)
     store f = do
@@ -610,7 +609,7 @@ lowerCountedLoops layouts m linked = case mapMaybe (orderedFold layouts) (linked
   [] => Right (unchangedRevision m.fns)
   folds => runST (\s => do
     let b = hwBackend layouts.target
-        starts = if b == BackendCpu || b == BackendWasm64 then ranges linked folds else SM.empty
+        starts = if b == BackendCpu || b == BackendWasm64 then ranges m linked folds else SM.empty
         jobs = SM.fromList (map (\f => (f.source.fnId, f)) folds)
     editCheckedBodies {s} {stable = \_ => ()} linked $ \cb => do
       let fg = checkedGraph cb
@@ -618,6 +617,6 @@ lowerCountedLoops layouts m linked = case mapMaybe (orderedFold layouts) (linked
         Nothing => pure (Right (Preserve ()))
         Just plan =>
           let g = realizeFold cb starts plan
-          in pure $ case sameSignatureDec g fg of
+          in pure $ case sameSignatureDec g (checkedGraph cb) of
                Yes ok => Right (Recheck g ok)
                No _ => Left (ErrInFunction fg.fnName (ErrBadRootRegion g.root)))

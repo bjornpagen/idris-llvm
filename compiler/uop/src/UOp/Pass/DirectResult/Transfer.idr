@@ -3,6 +3,7 @@
 ||| Move each closed suffix into its unique producer, packing each caller once.
 module UOp.Pass.DirectResult.Transfer
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -20,15 +21,12 @@ import UOp.Types
 
 %default total
 
-public export
 record Exit where
   constructor Returns
   ctor : Nat
-  cell : UOpId
+  con : UOpNode
   term : UOpNode
-  fields : List UOpId
 
-public export
 record Producer where
   constructor Produces
   body : FnGraph
@@ -46,16 +44,14 @@ producer g = do
   -- A fixed borrow may keep an owner live until after the call. Only
   -- inferred borrows are recomputed against every new tail edge.
   args <- g.rootArgs
-  guard (all (\a => a.argMode /= Borrow) args &&
-         all (\r => elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin]) g.regions && all returnsHere g.nodes)
-  let cells = filter (\n => n.ty == g.retTy && (n.op == OpCon || n.op == OpReuse || n.op == OpConst)) g.nodes
-      made = length (filter (allocatesResultCell sid) cells)
+  let True = all (\a => a.argMode /= Borrow) args &&
+             all (\r => elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin]) g.regions | False => Nothing
+  (made, nm, rets) <- foldlM (scanNode sid) (Z, SM.empty, []) g.nodes
   guard (made /= 0)
-  let nm = SM.fromList (map (\n => (n.nodeId, n)) cells)
-      rm = SM.fromList (map (\r => (r.rgnId, r)) g.regions)
-  es <- traverse (exit nm rm sid) (filter (\n => n.op == OpReturn) g.nodes)
-  guard (made == foldl (\k, e => if null e.fields then k else S k) Z es)
-  let cs = SS.fromList (map (.cell) es)
+  let rm = SM.fromList (map (\r => (r.rgnId, r)) g.regions)
+  es <- traverse (exit nm rm sid) (reverse rets)
+  guard (made == foldl (\k, e => if null e.con.src then k else S k) Z es)
+  let cs = SS.fromList (map (\e => e.con.nodeId) es)
   guard (all (\n => n.op == OpReturn || not (any (SS.contains' cs) n.src)) g.nodes)
   pure (Produces g sid es)
   where
@@ -63,31 +59,56 @@ producer g = do
     returnsHere n = case directCall n of
       Just ct => (ct.kind == TailCall) == (ct.callee == g.fnId)
       Nothing => True
+    scanNode : Nat -> (Nat, SM.SortedMap UOpId UOpNode, List UOpNode) -> UOpNode ->
+               Maybe (Nat, SM.SortedMap UOpId UOpNode, List UOpNode)
+    scanNode resultSid (made, nm, rets) n = do
+      guard (returnsHere n)
+      let isCell = n.ty == g.retTy && (n.op == OpCon || n.op == OpReuse || n.op == OpConst)
+          made' = if isCell && allocatesResultCell resultSid n then S made else made
+          nm' = if isCell then SM.insert n.nodeId n nm else nm
+          rets' = if n.op == OpReturn then n :: rets else rets
+      pure (made', nm', rets')
     exit : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat -> UOpNode -> Maybe Exit
     exit nm rm sid ret = do
       [v] <- pure ret.src | _ => Nothing
       con <- SM.lookup v nm
       case con.instr of
-        InstConst (CAtom s cid) => Returns cid v ret [] <$ guard (s == sid)
+        InstConst (CAtom s cid) => Returns cid con ret <$ guard (s == sid)
         InstCon s cid FreshCell => do
           guard (s == sid && con.home == ret.home && not (null con.src))
           r <- SM.lookup ret.home rm
           guard (r.term == ret.nodeId && last' r.stmts == Just v)
-          pure (Returns cid v ret con.src)
+          pure (Returns cid con ret)
         _ => Nothing
 
--- The continuation of each constructor consists of a straight-line block.
--- Its projections bind fields by position, independently of projection order.
-public export
-record ExitBody where
+Bindings : Type
+Bindings = SM.SortedMap UOpId UOpId
+
+-- Each step consumes one node from the reversed suffix. A projection
+-- installs the exact field of this exit under its original definition.
+data Split : (0 sid : Nat) -> (0 call : UOpId) -> (0 e : Exit) ->
+             (0 input, todo : List UOpNode) -> (0 bs : Bindings) -> (0 code : List UOpNode) -> Type where
+  Begin : Split sumIdX call e ns ns SM.empty []
+  Keep : {0 n : UOpNode} -> (0 absent : elem call n.src = False) ->
+         (0 prev : Split sumIdX call e ns (n :: us) bs movedNs) ->
+         Split sumIdX call e ns us bs (n :: movedNs)
+  Project : {0 n : UOpNode} -> {0 e : Exit} -> {0 s,c,i : Nat} -> {0 v : UOpId} ->
+            (0 field : n.instr = InstField s c i) ->
+            (0 source : (s == sumIdX && c == e.ctor && n.src == [call]) = True) ->
+            (0 loaded : slotAt i (slotsOf e.con.src) = Just v) ->
+            (0 prev : Split sumIdX call e ns (n :: us) bs movedNs) ->
+            Split sumIdX call e ns us (SM.insert n.nodeId v bs) movedNs
+
+record ExitBody (0 sid : Nat) (0 call : UOpId) where
   constructor Resume
   result : Exit
-  binders : SM.SortedMap UOpId UOpId
+  0 input : List UOpNode
+  binders : Bindings
   code : List UOpNode
+  0 exact : Split sid call result input [] binders code
   stmts : List UOpId
   term : UOpId
 
-public export
 record Transfer where
   constructor Connect
   site : UOpNode
@@ -95,46 +116,72 @@ record Transfer where
   worker : Producer
   captures : List (UOpId, Ty)
   literals : List UOpNode
-  branches : List ExitBody
+  branches : List (ExitBody worker.sid site.nodeId)
 
-continuation : Nat -> UOpId -> Exit -> List UOpNode -> List UOpId -> UOpId -> Maybe ExitBody
+%inline
+inspect : (x : a) -> Subset a (\y => x = y)
+inspect x = Element x Refl
+
+splitExit : (sid : Nat) -> (call : UOpId) -> (e : Exit) ->
+            (slots : Slots UOpId) -> (0 table : slots = slotsOf e.con.src) ->
+            (ss : List UOpId) -> (t : UOpId) -> {0 input : List UOpNode} ->
+            (ns : List UOpNode) -> (bs : Bindings) -> (code : List UOpNode) ->
+            (0 exact : Split sid call e input ns bs code) -> Maybe (ExitBody sid call)
+splitExit sid call e slots table ss t [] bs code exact =
+  Just (Resume e _ bs code exact (filter (\u => isNothing (SM.lookup u bs)) ss) t)
+splitExit sid call e slots table ss t (n :: rest) bs code exact =
+  case inspect (elem call n.src) of
+    Element False use => splitExit sid call e slots table ss t rest bs (n :: code) (Keep use exact)
+    Element True _ =>
+      let Element (InstField s c i) field = inspect n.instr | _ => Nothing
+          Element True source = inspect (s == sid && c == e.ctor && n.src == [call]) | _ => Nothing
+          Element (Just v) loaded = inspect (slotAt i slots) | _ => Nothing
+      in splitExit sid call e slots table ss t rest (SM.insert n.nodeId v bs) code
+           (Project field source (trans (cong (slotAt i) (sym table)) loaded) exact)
+
+continuation : (sid : Nat) -> (call : UOpId) -> Exit -> List UOpNode -> List UOpId -> UOpId ->
+               Maybe (ExitBody sid call)
 continuation sid call e ns ss t = do
   end <- find (\n => n.nodeId == t) ns
   guard (elem end.op [OpReturn, OpTailCall, OpCrash] && all (null . childRegionsOfNode) ns)
-  let (fields, code) = partition (\n => elem call n.src) ns
-  -- Bind every occurrence to its original value. Absent fields have
-  -- already executed. Repeated fields share the definition and will
-  -- acquire individual credits in the same pass as any other use.
-  bs <- SM.fromList <$> traverse (bindField (slotsOf e.fields)) fields
-  pure (Resume e bs code (filter (\u => isNothing (SM.lookup u bs)) ss) t)
+  splitExit sid call e (slotsOf e.con.src) Refl ss t ns SM.empty [] Begin
+
+allDistinct : Ord a => List a -> Bool
+allDistinct = go SS.empty
   where
-    bindField : Slots UOpId -> UOpNode -> Maybe (UOpId, UOpId)
-    bindField slots n = do
-      InstField s c i <- pure n.instr | _ => Nothing
-      guard (s == sid && c == e.ctor && n.src == [call])
-      v <- slotAt i slots
-      pure (n.nodeId, v)
+    go : SS.SortedSet a -> List a -> Bool
+    go _ [] = True
+    go seen (x :: xs) = if SS.contains x seen then False else go (SS.insert x seen) xs
 
 -- Every live branch must be matched by exactly one producer exit. Sharing
 -- branch bodies would require cloning code or inventing missing fields.
-caseArms : FnGraph -> RegionNode -> Producer -> UOpId -> UOpId -> Maybe (List ExitBody)
+caseArms : FnGraph -> RegionNode -> (p : Producer) -> (call : UOpId) -> UOpId -> Maybe (List (ExitBody p.sid call))
 caseArms g root p call tag = do
-  tagNd <- find (\n => n.nodeId == tag) g.nodes
+  let (mTag, mSw, tagOk, homesRev) = foldl scan (Nothing, Nothing, True, SM.empty) g.nodes
+  tagNd <- mTag
   guard (tagNd.instr == InstTag && tagNd.src == [call])
-  sw <- find (\n => n.nodeId == root.term) g.nodes
+  sw <- mSw
   InstSwitch as def <- pure sw.instr | _ => Nothing
-  guard (sw.src == [tag] && all (\n => n.nodeId == root.term || not (elem tag n.src)) g.nodes)
+  guard (sw.src == [tag] && tagOk)
   let labels = SM.fromList (reverse as)
       targets = map (\e => fromMaybe def (SM.lookup (cast e.ctor) labels)) p.exits
-  guard (length (Prelude.toList (SS.fromList targets)) == length targets && S (length targets) == length g.regions)
+  guard (allDistinct targets && S (length targets) == length g.regions)
   let regions = SM.fromList (map (\r => (r.rgnId, r)) g.regions)
-      homes = foldl (\m, n => SM.insertWith (++) n.home [n] m) SM.empty (reverse g.nodes)
       arm = \(e, r) => do
         rn <- SM.lookup r regions
         guard (rn.kind == RgnSwitchArm && rn.parent == Just g.root && null rn.args)
-        ns <- SM.lookup r homes
+        ns <- SM.lookup r homesRev
         continuation p.sid call e ns rn.stmts rn.term
   traverse arm (zip p.exits targets)
+  where
+    scan : (Maybe UOpNode, Maybe UOpNode, Bool, SM.SortedMap RegionId (List UOpNode)) -> UOpNode ->
+           (Maybe UOpNode, Maybe UOpNode, Bool, SM.SortedMap RegionId (List UOpNode))
+    scan (mTag, mSw, ok, homes) n =
+      let mTag' = if isNothing mTag && n.nodeId == tag then Just n else mTag
+          mSw' = if isNothing mSw && n.nodeId == root.term then Just n else mSw
+          ok' = ok && (n.nodeId == root.term || not (elem tag n.src))
+          homes' = SM.insertWith (++) n.home [n] homes
+      in (mTag', mSw', ok', homes')
 
 -- A static field crossing the cut must remain a literal in the worker.
 -- Carrying its address as a parameter would break the enclosing constant.
@@ -165,7 +212,7 @@ plan g call p = do
   guard (all (\n => null (childRegionsOfNode n) && all known n.src) kept && all known call.src)
   let later = filter (\n => n.home == g.root && n.nodeId /= call.nodeId && not (known n.nodeId)) g.nodes
   ks <- case (p.exits, g.regions, post) of
-    ([e], [_], _) => map (\k => [k]) (continuation p.sid call.nodeId e later (filter (not . known) post) root.term)
+    ([e], [_], _) => map (\k => [k]) (continuation p.sid call.nodeId e (reverse later) (filter (not . known) post) root.term)
     (_, _, [tag]) => do
       guard (all (\n => elem n.nodeId [tag, root.term]) later)
       caseArms g root p call.nodeId tag
@@ -225,8 +272,8 @@ lower origCaller tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFu
       (subσ, _) = foldl (\(m, end), u => let (v, next) = allot end in (SM.insert u v m, next))
                         (SM.insertFrom (zip args extras) stable, spanning argId (definitionCapacity g) params) moved
       rename = \u => known u (SM.lookup u subσ)
-      removed : SM.SortedMap UOpId (Maybe ExitBody)
-      removed = SM.fromList (concatMap (\k => [(k.result.cell, Nothing), (k.result.term.nodeId, Just k)]) tr.branches)
+      removed : SM.SortedMap UOpId (Maybe (ExitBody tr.worker.sid tr.site.nodeId))
+      removed = SM.fromList (concatMap (\k => [(k.result.con.nodeId, Nothing), (k.result.term.nodeId, Just k)]) tr.branches)
       keep = filter (\n => isNothing (SM.lookup n.nodeId removed)) g.nodes
       recur : UOpNode -> Either VerifyError UOpNode
       recur n = case n.instr of
@@ -240,7 +287,7 @@ lower origCaller tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFu
         Just (Just k) => do
           rest <- traverse rename k.stmts
           end <- rename k.term
-          Right ({ stmts $= (++ rest), term := end } (retainBindings r (filter (/= k.result.cell) r.stmts)))
+          Right ({ stmts $= (++ rest), term := end } (retainBindings r (filter (/= k.result.con.nodeId) r.stmts)))
         _ => Right r
       jump = (mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall g.fnId)).node
   constants <- traverse (move rename g.root) tr.literals
@@ -277,14 +324,6 @@ public export
 Footprint : Type
 Footprint = SM.SortedMap FnId (String, ReturnLaw)
 
-public export
-record RoutedDirect (0 before : UIRModule) where
-  constructor MkRoutedDirect
-  selected    : Demands
-  obligations : Footprint
-  steps       : List DirectTransferStep
-  0 sameRoots : (demandProgram selected).roots = before.roots
-
 record Changes where
   constructor Changed
   bodies      : SM.SortedMap FnId FnGraph
@@ -308,22 +347,25 @@ installRoutes m bodies = MkUIRModule m.roots m.nextFn m.sums m.closures
   (map (\f => fromMaybe f (SM.lookup f.fnId bodies)) m.fns)
 
 export
-routeDirect : (demands : Demands) -> Either DirectError (Maybe (RoutedDirect (demandProgram demands)))
-routeDirect demands = do
+routeDirect : (demands : Demands) ->
+              ((output : Demands) -> Footprint -> List DirectTransferStep ->
+               (0 same : (demandProgram output).roots = (demandProgram demands).roots) -> a) ->
+              Either DirectError (Maybe a)
+routeDirect demands finish = do
   let m = demandProgram demands
       workers = SM.fromList (mapMaybe candidate m.fns)
   if null workers then pure Nothing else do
     -- A frame split would replace the promised transfer with a dispatcher call.
     let groups = nonTailGroups m
-        framed = SM.fromList groups
-        eligible = \g => isNothing (SM.lookup g.fnId framed) && not (isGpuKernelFn g)
+        framed = SS.fromList (map fst groups)
+        eligible = \g => not (SS.contains g.fnId framed) && not (isGpuKernelFn g)
         direct = foldl (\ws, (fn, _) => SM.delete fn ws) workers groups
     changes <- foldlM (\acc, g => if eligible g then process direct g acc else Right acc)
                       (Changed SM.empty SM.empty []) m.fns
     if null changes.obligations then pure Nothing
-      else let after = installRoutes m changes.bodies in
-           pure (Just (MkRoutedDirect (observeCalls after) changes.obligations (reverse changes.steps)
-                                      (cong (.roots) (callsGraph after))))
+      else pure (Just (finish (observeCalls (installRoutes (demandProgram demands) changes.bodies))
+                              changes.obligations (reverse changes.steps)
+                              (cong (.roots) (callsGraph (installRoutes (demandProgram demands) changes.bodies)))))
   where
     candidate : FnGraph -> Maybe (FnId, Producer)
     candidate f = if soleConsumer demands f.fnId then (f.fnId,) <$> producer f else Nothing

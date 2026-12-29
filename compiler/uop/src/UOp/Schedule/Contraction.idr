@@ -4,6 +4,7 @@
 ||| memory map and every arithmetic conversion together until scheduling.
 module UOp.Schedule.Contraction
 
+import Concurrent.Process
 import Core.Context
 import Core.Core
 import Core.Directory
@@ -183,6 +184,11 @@ export
 data KernelChecked : Type where
   MkKernelChecked : {0 ds : Declarations} -> CheckedBody PhPostArrays ds -> KernelChecked
 
+export
+batchBodies : {0 imports : RustRegistry} -> {0 m : UIRModule} ->
+              LinkedProof PhPostArrays imports m -> List (FnId, KernelChecked)
+batchBodies lp = map (\cb => ((checkedGraph cb).fnId, MkKernelChecked cb)) (linkedBodies lp)
+
 export kcGraph : KernelChecked -> FnGraph
 kcGraph (MkKernelChecked cb) = checkedGraph cb
 export kcNode : KernelChecked -> UOpId -> Maybe UOpNode
@@ -195,8 +201,6 @@ export kcIsSubtree : KernelChecked -> (anc, child : RegionId) -> Bool
 kcIsSubtree (MkKernelChecked cb) = bodyIsSubtree cb
 export kcHasPosition : KernelChecked -> UOpId -> Bool
 kcHasPosition (MkKernelChecked cb) = bodyHasPosition cb
-export kcScopeVisible : KernelChecked -> (siteR, ownerR : RegionId) -> Maybe Point
-kcScopeVisible (MkKernelChecked cb) = bodyScopeVisible cb
 export kcArg : KernelChecked -> UOpId -> Maybe (RegionId, Nat, BlockArg)
 kcArg (MkKernelChecked cb) u = case (bodyDef cb u, bodyArgOrdinal cb u) of
   (Just (Argument r a), Just slot) => Just (r, slot, a)
@@ -390,7 +394,9 @@ checkProduct env d b shape = do
   Just k <- boundExtent arg b.inner | Nothing => Right ()
   checkMatrix env (AtSlot d.lhsSlot) d.inputTy m k b.lhsPitch shift (Just 0) 0
   cols <- case shape of
-    SecondSlice offset => do Just off <- boundExtent arg offset | Nothing => Right jCols; Right (off + jCols)
+    SecondSlice displacement => do
+      Just off <- boundExtent arg displacement | Nothing => Right jCols
+      Right (off + jCols)
     _ => Right jCols
   let port = AtSlot d.rhsSlot
       reached = cols + extra
@@ -439,9 +445,10 @@ rhsLayoutMatches RhsTransposed    (RhsStrided True _)  = True
 rhsLayoutMatches (RhsBlockedN bn) (RhsBlockedN bn')    = bn == bn'
 rhsLayoutMatches _                _                    = False
 
-inspect : KernelChecked -> KernelSource -> FnGraph -> Either KernelError (KernelForm, Maybe (UOpId, UOpId))
-inspect kc input fg = do
-  let original = sourceGraph input
+inspect : KernelChecked -> KernelSource -> Either KernelError (KernelForm, Maybe (UOpId, UOpId))
+inspect kc input = do
+  let fg = kcGraph kc
+      original = sourceGraph input
   let Just fgArgs = fg.rootArgs | Nothing => Left NotClosed
       Just origArgs = original.rootArgs | Nothing => Left NotClosed
   unless (fg.fnId == original.fnId && sameArgumentSpecs fgArgs origArgs && fg.retTy == original.retTy)
@@ -488,7 +495,7 @@ inspect kc input fg = do
       unless (ext == bound) (Left (RangeBinding site))
       Right (site, body)
 
-record Admission (0 order : KernelOrder) (0 entry : FnGraph) (0 form : KernelForm) where
+record Admission (0 order : KernelOrder) (0 checked : KernelChecked) (0 form : KernelForm) where
   constructor Planned
   0 src : SourceGraph (kernelHardware order) UOp.ExtSym.noImports
   0 input : KernelSource
@@ -496,37 +503,33 @@ record Admission (0 order : KernelOrder) (0 entry : FnGraph) (0 form : KernelFor
   0 permit : Permission src
   0 plan : ArrayProgram UOp.ExtSym.noImports (kernelHardware order) (subjectOf src)
   0 scheduled : prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports (subjectOf src) = Right plan
-  0 exact : (arrayModule plan).fns = [entry]
-  0 checked : KernelChecked
+  0 exact : (arrayModule plan).fns = [kcGraph checked]
   axes : Maybe (UOpId, UOpId)
-  0 matched : inspect checked input entry = Right (form, axes)
+  0 matched : inspect checked input = Right (form, axes)
 
 export
 data VerifiedKernel : Type where
-  Checked : (0 order : KernelOrder) -> (fg : FnGraph) -> (form : KernelForm) ->
-            (cb : KernelChecked) -> (0 cbEq : kcGraph cb = fg) ->
-            Admission order fg form ->
-            (0 owned : portModes (fromMaybe [] fg.rootArgs) form = True) -> VerifiedKernel
+  Checked : (0 order : KernelOrder) -> (cb : KernelChecked) -> (form : KernelForm) ->
+            Admission order cb form ->
+            (0 owned : portModes (fromMaybe [] (kcGraph cb).rootArgs) form = True) -> VerifiedKernel
 
 export 0 kernelOrder : VerifiedKernel -> KernelOrder
-kernelOrder (Checked order _ _ _ _ _ _) = order
+kernelOrder (Checked order _ _ _ _) = order
 export 0 kernelTarget : VerifiedKernel -> HwTarget
 kernelTarget k = kernelHardware (kernelOrder k)
-export (.graph) : VerifiedKernel -> FnGraph
-(.graph) (Checked _ fg _ _ _ _ _) = fg
 export kernelChecked : VerifiedKernel -> KernelChecked
-kernelChecked (Checked _ _ _ cb _ _ _) = cb
-export 0 kernelCheckedEq : (k : VerifiedKernel) -> kcGraph (kernelChecked k) = k.graph
-kernelCheckedEq (Checked _ _ _ _ cbEq _ _) = cbEq
+kernelChecked (Checked _ cb _ _ _) = cb
+export (.graph) : VerifiedKernel -> FnGraph
+(.graph) = kcGraph . kernelChecked
 export 0 kernelSource : (k : VerifiedKernel) -> SourceGraph (kernelTarget k) UOp.ExtSym.noImports
-kernelSource (Checked _ _ _ _ _ a _) = a.src
+kernelSource (Checked _ _ _ a _) = a.src
 export 0 kernelInput : VerifiedKernel -> KernelSource
-kernelInput (Checked _ _ _ _ _ a _) = a.input
+kernelInput (Checked _ _ _ a _) = a.input
 export kernelForm : VerifiedKernel -> KernelForm
-kernelForm (Checked _ _ form _ _ _ _) = form
+kernelForm (Checked _ _ form _ _) = form
 
 export productGrid : VerifiedKernel -> Maybe (UOpId, UOpId, DenseBounds)
-productGrid (Checked _ _ (ProductForm _ _ (Right b)) _ _ admission _) = map (\(y, x) => (y, x, b)) admission.axes
+productGrid (Checked _ _ (ProductForm _ _ (Right b)) admission _) = map (\(y, x) => (y, x, b)) admission.axes
 productGrid _ = Nothing
 
 export
@@ -537,20 +540,15 @@ verifySource : (order : KernelOrder) -> (input : KernelSource) -> (src : SourceG
                  ((kernelTarget k = kernelHardware order, kernelInput k = input, kernelSource k ~=~ src), kernelOrder k = order)))
 verifySource order input src bound permit with (prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports (subjectOf src)) proof scheduled
   _ | Left err = Left (GraphPlan err)
-  _ | Right plan with ((arrayModule plan).fns) proof exact
-    _ | [entry] with (linkedBodies plan.checked) proof cbs
-      _ | [cb] with (inspect (MkKernelChecked cb) input entry) proof matched
-        _ | Left err = Left err
-        _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] entry.rootArgs) form) of
-          IsFalse _ => Left BadPorts
-          IsTrue owned =>
-            let kc = MkKernelChecked cb
-                0 cbEq : kcGraph kc = entry
-                cbEq = case trans (cong (map checkedGraph) (sym cbs)) (trans (linkedBodiesGraphs plan.checked) exact) of Refl => Refl
-            in Right (Element (Checked order entry form kc cbEq
-                                       (Planned src input bound permit plan scheduled exact kc axes matched) owned)
-                              ((Refl, Refl, Refl), Refl))
-      _ | _ = Left NotClosed
+  _ | Right plan with (linkedBodies (arrayLink plan)) proof cbs
+    _ | [cb] with (inspect (MkKernelChecked cb) input) proof matched
+      _ | Left err = Left err
+      _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] (checkedGraph cb).rootArgs) form) of
+        IsFalse _ => Left BadPorts
+        IsTrue owned => Right (Element (Checked order (MkKernelChecked cb) form
+          (Planned src input bound permit plan scheduled
+            (trans (sym (linkedBodiesGraphs (arrayLink plan))) (cong (map checkedGraph) cbs))
+            axes matched) owned) ((Refl, Refl, Refl), Refl))
     _ | _ = Left NotClosed
 
 ||| Authorized kernel source carrying an output `Permission` from `UOp.Emit.Delivery`.
@@ -762,10 +760,12 @@ runCheckedSource cfg sourcePath modName declName k =
               Right () <- (case SM.lookup (ByPackage "prelude") pkgIdx of
                 Nothing           => pure (Left (MissingPrelude roots))
                 Just (WrongTTC d) => pure (Left (IncompatiblePackage "prelude" d (show ttcVersion)))
-                Just (Compatible _ _) => foldlM (\acc, (ByPackage pkg, cand) => case acc of
+                Just (Compatible _ _) => foldlC (\acc, (ByPackage pkg, cand) => case acc of
                   Left e => pure (Left e)
                   Right () => case cand of
-                    Compatible p ps => traverse_ addPackageDir (selectWinningPackageDirs (p :: ps)) $> Right ()
+                    Compatible p ps => do
+                      traverse_ addPackageDir (selectWinningPackageDirs (p :: ps))
+                      pure (Right ())
                     WrongTTC d      => pure (Left (IncompatiblePackage pkg d (show ttcVersion)))) (Right ()) (SM.toList pkgIdx))
                 | Left err => pure (Left err)
               Right bytes <- coreLift (sourceFromFile sourcePath) | Left err => pure (Left (SourceRead sourcePath err))

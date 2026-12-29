@@ -18,6 +18,7 @@ import UOp.Types
 
 %default total
 
+export
 hexDigits : Nat -> Bits64 -> List Char -> List Char
 hexDigits Z _ acc = acc
 hexDigits (S k) x acc =

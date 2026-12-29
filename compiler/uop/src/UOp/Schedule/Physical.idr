@@ -85,7 +85,8 @@ kernelBindings : FnGraph -> (UOpId -> Bool) ->
                  Maybe (List KernelParam, SM.SortedMap Nat OutputWrites)
 kernelBindings fg scratch = do
   rootArgs <- fg.rootArgs
-  let rootSlots = foldl (\m, (i, a) => SM.insert a.argId (i, a) m) SM.empty (zip [0..length rootArgs] rootArgs)
+  let rootSlots : SM.SortedMap UOpId (Nat, BlockArg)
+      rootSlots = foldl (\m, (i, a) => SM.insert a.argId (i, a) m) SM.empty (zip [0..length rootArgs] rootArgs)
       viewBase  = foldl (\m, n => case (n.instr, n.src) of
                           (InstArrayView _, b :: _) => SM.insert n.nodeId b m
                           _                         => m) SM.empty fg.nodes

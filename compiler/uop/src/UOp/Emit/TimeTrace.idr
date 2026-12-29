@@ -7,6 +7,7 @@ import public Core.Trace
 
 import Concurrent.Process
 import Data.Bits
+import Data.Buffer
 import Data.IORef
 import Data.List
 import Data.Maybe
@@ -71,8 +72,8 @@ renderChromeTraceFull pid spans =
 
 export
 ingestProcessReceipts : HasIO io => ActiveTrace -> Nat -> String -> List StepReceipt -> io ()
-ingestProcessReceipts tr tid prefix receipts = for_ receipts $ \r =>
-  recordSpanTidUs tr tid (prefix ++ "." ++ show r.jobIdx ++ "." ++ show r.stepIdx) "process" r.startUs r.endUs
+ingestProcessReceipts tr tid groupName receipts = for_ receipts $ \r =>
+  recordSpanTidUs tr tid (groupName ++ "." ++ show r.jobIdx ++ "." ++ show r.stepIdx) "process" r.startUs r.endUs
     [("pid", show r.pid), ("userUs", show r.userUs), ("sysUs", show r.sysUs), ("maxRssKib", show r.maxRssKib), ("exit", show r.exitCode)]
 
 startsWithChars : List Char -> List Char -> Bool
@@ -104,7 +105,12 @@ extractJsonStr key line = map (MkJsonText . pack . takeStr) (findJsonAfter (unpa
 export
 ingestLldTimeTrace : HasIO io => ActiveTrace -> String -> Integer -> Integer -> io ()
 ingestLldTimeTrace tr path winStart winEnd = do
-  Right txt <- liftIO (readFile path) | Left _ => pure ()
+  Right txt <- liftIO (withFile path Read pure $ \h => do
+    Right n <- fileSize h | Left err => pure (Left err)
+    if n <= 0 then pure (Left FileReadError) else do
+      Right s <- fGetChars h n | Left e => pure (Left e)
+      pure (if stringByteLength s == n then Right s else Left FileReadError))
+    | Left _ => pure ()
   let spanΔ = max 0 (winEnd - winStart)
       parseRow : String -> Maybe (String, Integer, Integer)
       parseRow row = do

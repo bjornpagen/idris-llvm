@@ -41,10 +41,10 @@ public export
 data ProjScope = BodyScope RegionId | StoreScope
 
 public export
-data PeelHit = PeelMiss | PeelHit UOpId | PeelOob
+data PeelResult = PeelMiss | PeelHit UOpId | PeelOob
 
 public export
-peelFreshFieldST : STMap UOpId s UOpNode -> UOpId -> Nat -> Nat -> ST s PeelHit
+peelFreshFieldST : STMap UOpId s UOpNode -> UOpId -> Nat -> Nat -> ST s PeelResult
 peelFreshFieldST nodeMap baseId sid fidx = do
   Just bnd <- lookupNatMap nodeMap baseId | Nothing => pure PeelMiss
   case bnd.instr of
@@ -156,7 +156,7 @@ buildGraphIndexST fg = do
   pure (MkSTGraphIndex nCap rCap nm rm um cm rnm args)
 
 sumPathSteps : List Nat -> FlatTree -> Maybe (List (Nat, Nat, Ty))
-sumPathSteps path tree = checkFieldPath tree path >>= fieldPathSumSteps . DPair.snd
+sumPathSteps path tree = checkFieldPath tree path >>= \(_ ** steps) => fieldPathSumSteps steps
 
 argumentPathST : STGraphIndex s -> UOpId -> List Nat -> FlatTree -> ST s Bool
 argumentPathST gi u path tree = do
@@ -164,11 +164,22 @@ argumentPathST gi u path tree = do
   pure (a.argTy == flatTreeTy tree && isJust (sumPathSteps path tree))
 
 public export
+data MappedSources : Type -> (0 xs : List UOpId) -> Type where
+  Mapped : (ys : List r) -> (0 same : length ys = length xs) -> MappedSources r xs
+
+mapChildren : (UOpId -> ST s (Maybe r)) -> (xs : List UOpId) -> ST s (Maybe (MappedSources r xs))
+mapChildren _ [] = pure (Just (Mapped [] Refl))
+mapChildren f (x :: xs) = do
+  Just y <- f x | Nothing => pure Nothing
+  Just (Mapped ys same) <- mapChildren f xs | Nothing => pure Nothing
+  pure (Just (Mapped (y :: ys) (cong S same)))
+
+public export
 record DepOps (0 s : Type) (r : Type) where
   constructor MkDepOps
-  onArg  : UOpId -> ST s (Maybe r)
+  externalValue  : UOpId -> ST s (Maybe r)
   onTag  : UOpId -> Nat -> ST s (Maybe r)
-  onNode : UOpNode -> List r -> ST s (Maybe r)
+  onNode : (nd : UOpNode) -> MappedSources r nd.src -> ST s (Maybe r)
 
 export
 walkBodyDepST : STGraphIndex s -> RegionId -> Nat -> STSet UOpId s ->
@@ -177,8 +188,9 @@ walkBodyDepST _ _ Z _ _ _ _ = pure Nothing
 walkBodyDepST gi bodyR (S fuel) vis memo ops u = do
   Nothing <- lookupNatMap memo u | Just hit => pure (Just hit)
   False <- testBitST vis u | True => pure Nothing
-  Just nd <- lookupNatMap gi.nodeMap u | Nothing => ops.onArg u
-  ifST (nd.home /= bodyR) (ops.onArg u) $ do
+  Just nd <- lookupNatMap gi.nodeMap u
+    | Nothing => ifST !(containsNatMap gi.argMap u) (ops.externalValue u) (pure Nothing)
+  ifST (nd.home /= bodyR) (ops.externalValue u) $ do
     setBitST vis u
     res <- case (nd.instr, nd.src) of
       (InstField sid 0 fidx, [base]) => case !(peelFreshFieldST gi.nodeMap base sid fidx) of
@@ -197,7 +209,7 @@ walkBodyDepST gi bodyR (S fuel) vis memo ops u = do
   where
     walkNormal : UOpNode -> ST s (Maybe r)
     walkNormal nd = do
-      Just mapped <- mapStrictST (walkBodyDepST gi bodyR fuel vis memo ops) nd.src
+      Just mapped <- mapChildren (walkBodyDepST gi bodyR fuel vis memo ops) nd.src
         | Nothing => pure Nothing
       ops.onNode nd mapped
 
@@ -332,7 +344,7 @@ checkProjColsST gi scope rootId fp = do
   pCons <- newSTVec 8
   let depOps : DepOps s ()
       depOps = MkDepOps
-        (\u => map (\ok => if ok then Just () else Nothing) (containsNatMap gi.argMap u))
+        (const (pure (Just ())))
         (\_, _ => pure (Just ()))
         (\nd, _ => pure (if floatingRecipe nd || nd.op == OpTag || nd.op == OpField then Just () else Nothing))
       projOps : ProjOps s ()

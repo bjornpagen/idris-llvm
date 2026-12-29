@@ -184,30 +184,27 @@ checkSimplified : {0 imports : RustRegistry} -> (m : UIRModule) ->
                   (done : Simplified hw cfg m) ->
                   Either VerifyError (LinkedProof PhPostArrays imports done.simplified)
 checkSimplified m lk (Done (SameSigs _ rev eq) _ _ _) =
-  map (replace {p = \x => LinkedProof PhPostArrays imports x} (sym eq))
+  replace {p = \x => Either VerifyError (LinkedProof PhPostArrays imports x)} (sym eq)
       (checkRevision PhPostArrays imports m lk rev)
-checkSimplified m lk (Done (SplitSigs (MkUIRModule _ _ _ _ _) Refl outFns diff) _ _ _) =
-  checkBodyDiff (UpgradeRefl PhPostArrays) imports m lk m.nextFn outFns diff
+checkSimplified (MkUIRModule rs n sums cs fs) lk (Done (SplitSigs _ Refl outFns diff) _ _ _) =
+  checkBodyDiff (UpgradeRefl PhPostArrays) imports (MkUIRModule rs n sums cs fs) lk n outFns diff
 
 export
 rewriteRows : (hw : HwTarget) -> (cfg : OptNotesConfig) -> (src : UIRModule) ->
               List Nat -> Either RewriteError (Simplified hw cfg src)
-rewriteRows hw cfg src@(MkUIRModule _ _ _ _ _) plain = runST $ \s => do
-  let rows = constructorRows src.sums
+rewriteRows hw cfg (MkUIRModule roots next sums clos orig) plain = runST $ \s => do
+  let rows = constructorRows sums
   stats <- newSTRef {s} zeroRewriteStats
-  let build : List FnGraph -> UIRModule
-      build fs = MkUIRModule src.roots src.nextFn src.sums src.closures fs
-      facts1 = rewritePermissions src
-  Right rev1 <- rewriteBodies Nothing facts1 plain rows stats src | Left err => pure (Left err)
+  let facts1 = rewritePermissions (MkUIRModule roots next sums clos orig)
+  Right rev1 <- rewriteBodies Nothing facts1 plain rows stats (MkUIRModule roots next sums clos orig) | Left err => pure (Left err)
   notes <- newOptNoteLog cfg
-  let prepared = revisedModule src rev1
-  case !(planSplits prepared notes) of
-    Nothing => pure (Right (Done (SameSigs prepared rev1 Refl) !(readSTRef stats) (MkScalarSplitStats 0 0) !(readOptNotesST notes)))
+  case !(planSplits (revisedModule (MkUIRModule roots next sums clos orig) rev1) notes) of
+    Nothing => pure (Right (Done (SameSigs (revisedModule (MkUIRModule roots next sums clos orig) rev1) rev1 Refl) !(readSTRef stats) (MkScalarSplitStats 0 0) !(readOptNotesST notes)))
     Just plan => do
-      ((fs ** splitDiff), counts, dirty) <- applySplits prepared plan
-      forEachST rev1.pending (\g => whenST (within src.nextFn g.fnId) (setBitST dirty g.fnId))
-      let postSplit = build fs
+      ((fs ** splitDiff), counts, dirty) <- applySplits (revisedModule (MkUIRModule roots next sums clos orig) rev1) plan
+      forEachST rev1.pending (\g => whenST (within next g.fnId) (setBitST dirty g.fnId))
+      let postSplit = MkUIRModule roots next sums clos fs
           facts2 = rewritePermissions postSplit
-      Right rev2 <- rewriteBodies (Just (postSplit.nextFn, dirty, facts1)) facts2 plain rows stats postSplit | Left err => pure (Left err)
+      Right rev2 <- rewriteBodies (Just (next, dirty, facts1)) facts2 plain rows stats (MkUIRModule roots next sums clos fs) | Left err => pure (Left err)
       let diff = composeDiff (sameLenDiff rev1.edits) (composeDiff splitDiff (sameLenDiff rev2.edits))
-      pure (Right (Done (SplitSigs src Refl rev2.bodies diff) !(readSTRef stats) counts !(readOptNotesST notes)))
+      pure (Right (Done (SplitSigs (MkUIRModule roots next sums clos orig) Refl rev2.bodies diff) !(readSTRef stats) counts !(readOptNotesST notes)))

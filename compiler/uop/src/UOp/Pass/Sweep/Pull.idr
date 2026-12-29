@@ -13,8 +13,10 @@ import UOp.Arena
 import UOp.Op
 import UOp.Pass.Inline.Graph
 import UOp.Pass.Inline.Util
+import UOp.Pass.Layout.Representation
 import UOp.Pass.Sweep.Definitions
 import public UOp.Pass.Sweep.Index
+import UOp.Props
 import UOp.Typed
 import UOp.Types
 

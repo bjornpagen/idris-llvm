@@ -115,7 +115,7 @@ export
 0 subTrans : {0 a, b, c : List RegionNode} ->
              (0 _ : LTE (length a) (length b)) -> (0 _ : LTE (length b) (length c)) ->
              LTE (length a) (length c)
-subTrans = transitive
+subTrans x y = transitive x y
 
 -- Shared immutable context threaded through contraction matching.
 record SearchCtx where
@@ -467,8 +467,12 @@ matchOverflowSafeTanh ctx useRgn thId = do
     matchNegTwoAbs : UOpId -> Maybe (UOpId, UOpId, Bool)
     matchNegTwoAbs aId =
       (do (cA, aT, aF) <- domWhere ctx useRgn TF32 aId
-          let chk = \p, l, r => do u1 <- l; u2 <- r; guard (u1 == u2) $> (u1, cA, p)
-          chk True (matchNegTwoX aT) (matchTwoX aF) <|> chk False (matchNegTwoX aT) (matchTwoX aF))
+          let branch : Bool -> UOpId -> UOpId -> Maybe (UOpId, UOpId, Bool)
+              branch pol neg pos = do
+                u <- matchNegTwoX neg
+                v <- matchTwoX pos
+                guard (u == v) $> (u, cA, pol)
+          branch True aT aF <|> branch False aF aT)
         <|> (do (cA, aT, aF) <- matchNegTwoX aId >>= domWhere ctx useRgn TF32
                 (u, pol) <- pickSigned aT aF
                 pure (u, cA, pol))
@@ -590,11 +594,12 @@ parseSeededContraction :
   {0 ph : Phase} -> {0 ds : Declarations} ->
   CheckedBody ph ds -> Either ContractionReject (ContractionDesc, Bits32)
 parseSeededContraction cb =
-  let fg = checkedGraph cb
-      findRgn = bodyRegion cb
-  in if fg.retTy /= TUnit || any (not . null . decls) fg.regions then Left RejectNoContractionNest
-     else parseBody (MkSearchCtx (bodyNode cb) findRgn (bodyIsSubtree cb) fg.regions fg.root)
+  if fg.retTy /= TUnit || any (not . null . decls) fg.regions then Left RejectNoContractionNest
+  else parseBody (MkSearchCtx (bodyNode cb) (bodyRegion cb) (bodyIsSubtree cb) fg.regions fg.root)
   where
+    fg : FnGraph
+    fg = checkedGraph cb
+
     req : ContractionReject -> Maybe a -> Either ContractionReject a
     req e = maybe (Left e) Right
 
@@ -636,7 +641,7 @@ parseSeededContraction cb =
     extraOp : UOpNode -> ContractionReject
     extraOp nd = fromMaybe (RejectExtra nd.op nd.nodeId) $ do
       guard (nd.op == OpLoad || nd.op == OpArrayIndex)
-      root <- findRgn fg.root
+      root <- bodyRegion cb fg.root
       RejectUnaccountedLoad <$> (head' nd.src >>= rootSlot root)
 
     checkStatements : SearchCtx -> RegionNode -> UOpId -> Maybe UOpId -> Either ContractionReject ()
@@ -869,7 +874,8 @@ parseSeededContraction cb =
 
     matchDiffFromMax : Bool -> SearchCtx -> RegionId -> UOpId -> UOpId -> Maybe UOpId
     matchDiffFromMax zMinusMax ctx bodyRgn rMaxId u = do
-      let pick = \fw, (a, b) => if zMinusMax == fw then (guard (b == rMaxId) $> a) else (guard (a == rMaxId) $> b)
+      let pick : Bool -> (UOpId, UOpId) -> Maybe UOpId
+          pick fw (a, b) = if zMinusMax == fw then (guard (b == rMaxId) $> a) else (guard (a == rMaxId) $> b)
       nd <- ctx.findNode u
       guard (nd.home == bodyRgn && nd.ty == TF32)
       case (nd.instr, nd.src) of

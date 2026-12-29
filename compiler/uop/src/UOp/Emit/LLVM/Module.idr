@@ -7,6 +7,7 @@ module UOp.Emit.LLVM.Module
 
 import Front
 import UOp.Emit.LLVM.PieceLayout
+import Data.Buffer
 import Data.DPair
 import Data.List.Elem
 import Data.Maybe

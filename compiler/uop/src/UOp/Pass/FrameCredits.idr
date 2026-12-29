@@ -4,6 +4,7 @@
 ||| Link each receipt directly through the CheckedBody views of both LinkedProofs.
 module UOp.Pass.FrameCredits
 
+import Concurrent.Parallel
 import Data.DPair
 import Data.List
 import Data.Maybe
@@ -12,6 +13,7 @@ import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
+import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Typed
@@ -75,8 +77,8 @@ record Route where
   exitId : UOpId
   params : List UOpId
 
-route : {0 table : LayoutTable} -> {0 ph : Phase} -> {0 ds : Declarations} ->
-        LinkedProof ph imports m -> SM.SortedMap FnId (SM.SortedMap Integer RegionId) ->
+route : {0 table : LayoutTable} -> {0 ph : Phase} ->
+        (linked : LinkedProof ph imports m) -> SM.SortedMap FnId (SM.SortedMap Integer RegionId) ->
         Activation table -> Maybe Route
 route linked cases a = do
   caller <- linkedBody linked a.caller
@@ -122,7 +124,7 @@ route linked cases a = do
       names <- bind action out ret
       pure (Routed (base :: mark :: a.stores) observed arm.term names)
   where
-    push : CheckedBody ph ds -> UOpId -> UOpId -> Maybe ()
+    push : CheckedBody ph (linkedDeclarations linked) -> UOpId -> UOpId -> Maybe ()
     push cb base mark = do
       [] <- frameSrc cb base FramePush a.bytes | _ => Nothing
       [p, k] <- frameSrc cb mark FrameFieldStore a.tagOffset | _ => Nothing
@@ -277,7 +279,8 @@ destinations result targets a r all = case (a.continuation, a.destinations) of
   (Inlined, []) => Right all
   (Continue fn, [(owner, cursor)]) => do
     Just ends <- pure (SM.lookup a.original targets) | Nothing => bad
-    let move = \ids => let ren = zip (map (.source) a.fields) ids in [| MkPair (lookup owner ren) (lookup cursor ren) |]
+    let move : List UOpId -> Maybe (UOpId, UOpId)
+        move ids = let ren = zip (map (.source) a.fields) ids in [| MkPair (lookup owner ren) (lookup cursor ren) |]
     Just pair <- pure (move a.actuals) | Nothing => bad
     Just (_, h) <- pure (move a.loads) | Nothing => bad
     Just incoming <- pure (move r.params) | Nothing => bad

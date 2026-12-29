@@ -382,10 +382,10 @@ findCellST stage layouts st crossCloned crossBudget nCap rCap rn = go [] rn.stmt
               (InstReuse _ _ _, t :: _) => t == resetId
               (InstDrop DropMaybeToken, [t]) => t == resetId
               _ => False)
-      True <- allListST valid !(usersOfST st resetId) | False => pure False
+      True <- allListST valid !(usersOfST st resetId) | False => pure Nothing
       True <- noEscapeST st nCap midIds ps pre (\n => ifST (n.nodeId == rn.term) (pure True) (memberVisited inside n.home))
-        | False => pure False
-      True <- noDeadOrCellRefST layouts st xId kt absGrps (term :: nodes ++ ps ++ children) | False => pure False
+        | False => pure Nothing
+      True <- noDeadOrCellRefST layouts st xId kt absGrps (term :: nodes ++ ps ++ children) | False => pure Nothing
       let slice = Cloned midIds (ps ++ nodes ++ (term :: children)) (midIds ++ map (.nodeId) ps ++ map (.nodeId) children)
       pure (Just (PlanCrossSubtree resetId xId kt pre slice absGrps regions))
     plan : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldTransfer -> ST s (Maybe CellPlan)
@@ -532,10 +532,14 @@ splitCellsST layouts st stage n = do
   crossBudget <- newSTRef (the Nat 256)
   visit crossCloned crossBudget emptyBound (S n) False
   where
+    markNew : Nat -> Bound Regions -> SS.SortedSet RegionId -> SS.SortedSet RegionId
+    markNew Z _ acc = acc
+    markNew (S k) at acc =
+      let (rid, next) = allot at in markNew k next (SS.insert rid acc)
+
     markCrossST : STRef s (SS.SortedSet RegionId) -> STRef s Nat -> Bound Regions -> Bound Regions -> CellPlan -> ST s ()
     markCrossST cloned budget prevCap newCap (PlanCrossSubtree _ _ _ _ (Cloned _ ns _) _ _) = do
-      modifySTRef cloned (\s0 => foldl (\acc, rid => SS.insert (idAt rid) acc) s0
-        (if newCap.size > prevCap.size then [prevCap.size .. minus newCap.size 1] else []))
+      modifySTRef cloned (markNew (minus newCap.size prevCap.size) prevCap)
       modifySTRef budget (\b => minus b (S (length ns)))
     markCrossST _ _ _ _ _ = pure ()
 
@@ -578,7 +582,7 @@ editCells layouts cb =
     n <- if expanded then fullDropsST st else pure drops
     specialized <- splitCellsST layouts st SpecializeDrops n
     ifST (expanded || specialized)
-      (do fg <- commitTxST st.tx; pure (Just (fg.nodes, fg.regions)))
+      (map Just (commitTxST st.tx))
       (pure Nothing))
 
 rootBinders : (root : RegionId) -> (args : List BlockArg) -> List RegionNode ->

@@ -10,6 +10,8 @@ import Linear.ST
 import UOp.Arena
 import UOp.Eval
 import UOp.ExtSym
+import Concurrent.Parallel
+import UOp.Proofs.Eval
 import UOp.Op
 import public UOp.Pass.Body
 import UOp.Pass.Carrier
@@ -223,6 +225,11 @@ revisionRoots (CrossLayout _ _ _ _) = Refl
 revisionRoots (PromoteStatic _ _ _ sameRoots _ _ _ _ _ _) = sameRoots
 
 export
+0 unchanged : {0 src : Subject hw imports} -> (0 linked : LinkedProof p imports m) ->
+              Revision src pl pl p p m m
+unchanged linked = Still linked
+
+export
 0 recordStep : (0 step : StageEvidence src pl0 pl1 p q x y) -> Revision src pl0 pl1 p q x y
 recordStep = Observed
 
@@ -285,7 +292,7 @@ sweep : {0 stable, task : FnGraph -> Type} -> (0 src : Subject hw imports) -> (0
         (decide : (f : FnGraph) -> ST s (Verdict (stable f) (task f))) ->
         (worker : (f : FnGraph) -> task f -> ST s (Edit place p (plainAt place hw input) f)) ->
         (changed : FnId -> ST s ()) -> ST s (Swept src place p input)
-sweep {hw} {stable} {task} src place p input@(MkUIRModule _ _ _ _ _) linked decide worker changed =
+sweep {hw} {stable} {task} src place p input linked decide worker changed =
   walk False input.fns [] [] Begin (\_, _, rest => rest)
   where
     walk : (dirty : Bool) -> (fs, acc, todo : List FnGraph) ->
@@ -340,7 +347,7 @@ sweepArraysST : (0 src : Subject hw imports) -> (input : UIRModule) ->
                 (0 linked : LinkedProof PhPostDefunc imports input) ->
                 (worker : (f : FnGraph) -> ST s (Either PullLookupError (ArrayFnDone (plainAt Nothing hw input) f))) ->
                 ST s (Either PullLookupError (CompletedArrays src input))
-sweepArraysST {hw} src input@(MkUIRModule _ _ _ _ _) linked worker = walk input.fns [] [] Begin [] (\_, _, rest => rest)
+sweepArraysST {hw} src input linked worker = walk input.fns [] [] Begin [] (\_, _, rest => rest)
   where
     0 revAll : All p xs -> All p ys -> All p (reverseOnto ys xs)
     revAll [] ys = ys
