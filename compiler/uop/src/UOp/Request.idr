@@ -68,13 +68,20 @@ Show RequestError where
   show ErrMismatchedRequestRoots = "UIRQ claim roots do not match embedded UIRM body roots"
   show (ErrRequestVerify e) = show e
 
+-- Collapse duplicate slashes and trailing slash without stripping directories,
+-- so `/dirA/Main.idr` and `/dirB/Main.idr` remain distinct origins.
 normalizeOrigin : String -> String
-normalizeOrigin s = if isPrefixOf "/" s then basename (unpack s) [] else s
+normalizeOrigin s = pack (trimTrailing (collapse (unpack s)))
   where
-    basename : List Char -> List Char -> String
-    basename [] acc = pack (reverse acc)
-    basename ('/' :: cs) _ = basename cs []
-    basename (c :: cs) acc = basename cs (c :: acc)
+    collapse : List Char -> List Char
+    collapse ('/' :: '/' :: rest) = collapse ('/' :: rest)
+    collapse (c :: rest) = c :: collapse rest
+    collapse [] = []
+
+    trimTrailing : List Char -> List Char
+    trimTrailing cs = case reverse cs of
+      ('/' :: more@(_ :: _)) => reverse more
+      _                      => cs
 
 public export
 frameSection : Bits8 -> List Bits8 -> List Bits8
@@ -398,27 +405,56 @@ checkPlacements m = case find (\f => fastHasPrefix "idris_batch_" f.fnName || fa
   Just f => Left (ErrUnboundPlacement f.fnName)
   Nothing => Right ()
 
+checkClaimSections : ClaimSections -> Either RequestError ()
+checkClaimSections secs = do
+  (_, eq1) <- mapFst ErrRequestWire (decodeBool secs.equations)
+  (_, eqEnd) <- mapFst ErrRequestWire (decodeList decodeString eq1)
+  unless (null eqEnd) (Left (ErrMalformedRequestSection 3))
+  (_, num1) <- mapFst ErrRequestWire (decodeBool secs.numeric)
+  case num1 of
+    [0]    => Right ()
+    [1, b] => maybe (Left (ErrMalformedRequestSection 5)) (const (Right ())) (fpFromCode b)
+    _      => Left (ErrMalformedRequestSection 5)
+  (_, effEnd) <- mapFst ErrRequestWire (decodeList decodeString secs.effects)
+  unless (null effEnd) (Left (ErrMalformedRequestSection 6))
+  (_, grEnd) <- mapFst ErrRequestWire (decodeMaybe decodeNat secs.grant)
+  unless (null grEnd) (Left (ErrMalformedRequestSection 7))
+
+hasRustCall : UIRModule -> Bool
+hasRustCall m = any (\f => any (\n => case n.instr of InstExtCall (RustCall _) => True; _ => False) f.nodes) m.fns
+
 ||| Validate and inspect a `UIRQ 22` byte stream without minting any executable
-||| graph. Refuses `UIRQ <= 21`, truncated/reordered section frames, modified
-||| late body bytes, root mismatches, and trailing bytes.
+||| graph. Refuses `UIRQ <= 21`, truncated/reordered section frames, malformed
+||| section payloads, modified late body bytes, root mismatches, duplicate labels,
+||| multi-root program images, and trailing bytes.
 export
 decodeRequestEnvelope : List Bits8 -> Either RequestError RequestEnvelope
 decodeRequestEnvelope bytes = do
   (secs, bodyBytes) <- readClaimPrefix bytes
   claimRoots <- readClosureRoots secs.closure
+  checkClaimSections secs
   decoded <- mapFst ErrRequestWire (decodeModule bodyBytes)
   checkPlacements decoded
+  mapFst (ErrRequestWire . ErrModuleIdentity) (distinctLabels decoded.fns)
   unless (claimRoots == decoded.roots) (Left ErrMismatchedRequestRoots)
   traverse_ (\fg => traverse_ (mapFst (ErrRequestVerify . ErrInFunction fg.fnName) . checkNodePhase PhPreDefunc) fg.nodes) decoded.fns
   case secs.abi of
-    Nothing => Right ()
+    Nothing => case forget decoded.roots of
+      [_] => Right ()
+      _   => Left (ErrMalformedRequestSection 1)
     Just contractBytes => do
       let findRoot = \fn => find (\f => f.fnId == fn) decoded.fns
       Just rootFns <- pure (traverse findRoot (forget decoded.roots))
         | Nothing => Left (ErrMalformedRequestSection 0)
       _ <- mapFst (const (ErrMalformedRequestSection 0)) (admitLibraryContract contractBytes decoded.sums rootFns)
       Right ()
+  unless (hasRustCall decoded) $
+    mapFst ErrRequestVerify (dropLP (checkLinked PhPreDefunc noImports decoded))
   Right (MkRequestEnvelope requestVersion secs.abi claimRoots secs.grant bodyBytes)
+  where
+    dropLP : Either e a -> Either e ()
+    dropLP (Left err) = Left err
+    dropLP (Right _)  = Right ()
 
 0 pushed : (as : List Bits8) -> {0 bs, tail, all : List Bits8} -> bs ++ tail = all -> (as ++ bs) ++ tail = as ++ all
 pushed as {bs} {tail} same = trans (sym (appendAssociative as bs tail)) (cong (as ++) same)

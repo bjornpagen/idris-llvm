@@ -12,6 +12,8 @@ import Data.Bits
 import Data.DPair
 import Data.List
 import Data.Nat
+import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Decidable.Equality
 import Linear.Notation
 import UOp.Arena
@@ -793,7 +795,9 @@ decodeTyAcc (tag :: rest) (Access rec) =
       Right (TVec n el, Element r2 (transitive p2 (lteSuccRight q)))
     Just TyTFin =>
       bindE (decodeBits64LEBound rest) $ \(b, Element r1 q) =>
-      Right (TFin b, Element r1 (LTESucc q))
+      if isValidFinBound b
+        then Right (TFin b, Element r1 (LTESucc q))
+        else Left (ErrNonCanonicalFin b 0)
 
 decodeTyListAcc Z bs _ = Right ([], Element bs reflexive)
 decodeTyListAcc (S n) bs (Access rec) =
@@ -1323,15 +1327,15 @@ numbered m = do
       alreadyDense = isDense (idAt 0) m.fns
   if alreadyDense
     then do
+      mapFst ErrModuleIdentity (distinctLabels m.fns)
+      checkUniqueRoots SS.empty (forget m.roots)
       let ok = \fn => if fn.ordinal < count then Right fn else Left (ErrUnwritableFunction fn)
       traverse_ (\fn => ignore (ok fn)) (forget m.roots)
       traverse_ (\f => traverse_ (\nd => maybe (Right ()) (ignore . ok . (.callee)) (directCall nd)) f.nodes) m.fns
       Right ({ nextFn := boundAt count } m, ok)
     else do
       positions <- buildPositions m.nextFn m.fns
-      let place = \fn => case checkIndex m.nextFn.size fn.ordinal of
-                           Nothing => Left (ErrUnwritableFunction fn)
-                           Just k  => maybe (Left (ErrUnwritableFunction fn)) Right (index1 positions k)
+      let place = \fn => maybe (Left (ErrUnwritableFunction fn)) Right (SM.lookup fn positions)
       roots <- mapRoots place m.roots
       fns <- traverseE (remapFn place) m.fns []
       Right ({ roots := roots, nextFn := boundAt count, fns := fns } m, place)
@@ -1342,25 +1346,25 @@ numbered m = do
       Left err => Left err
       Right y  => traverseE f xs (y :: acc)
 
+    checkUniqueRoots : SS.SortedSet FnId -> List FnId -> Either WireError ()
+    checkUniqueRoots _ [] = Right ()
+    checkUniqueRoots seen (r :: rs) =
+      if SS.contains r seen then Left (ErrUnwritableFunction r)
+      else checkUniqueRoots (SS.insert r seen) rs
+
     isDense : FnId -> List FnGraph -> Bool
     isDense _ [] = True
     isDense i (f :: fs) = f.fnId == i && isDense (idAt (S i.ordinal)) fs
 
-    buildPositions : (b : Bound Functions) -> List FnGraph -> Either WireError (Vector b.size (Maybe FnId))
-    buildPositions end fs =
-      unrestricted (LArray.withArray [<end.size] Nothing (fill end (idAt 0) fs))
+    buildPositions : (b : Bound Functions) -> List FnGraph -> Either WireError (SM.SortedMap FnId FnId)
+    buildPositions end = go (idAt 0) SM.empty
       where
-        fill : (b : Bound Functions) -> FnId -> List FnGraph -> (1 arr : LArray [<b.size] (Maybe FnId)) ->
-               !* (Either WireError (Vector b.size (Maybe FnId)))
-        fill b _ [] arr = case LArray.freeze arr of
-          MkBang slots => MkBang (Right slots)
-        fill b i (f :: rest) arr = case checkIndex b.size f.fnId.ordinal of
-          Nothing => case LArray.freeze arr of
-            MkBang _ => MkBang (Left (ErrUnwritableFunction f.fnId))
-          Just k => case LArray.exchange arr [<k] (Just i) of
-            Just _  # next => case LArray.freeze next of
-              MkBang _ => MkBang (Left (ErrUnwritableFunction f.fnId))
-            Nothing # next => fill b (idAt (S i.ordinal)) rest next
+        go : FnId -> SM.SortedMap FnId FnId -> List FnGraph -> Either WireError (SM.SortedMap FnId FnId)
+        go _ acc [] = Right acc
+        go i acc (f :: rest) =
+          if f.fnId.ordinal >= end.size || isJust (SM.lookup f.fnId acc)
+            then Left (ErrUnwritableFunction f.fnId)
+            else go (idAt (S i.ordinal)) (SM.insert f.fnId i acc) rest
 
     remapNode : (FnId -> Either WireError FnId) -> UOpNode -> Either WireError UOpNode
     remapNode place nd = case directCall nd of

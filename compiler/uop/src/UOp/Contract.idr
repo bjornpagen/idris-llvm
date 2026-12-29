@@ -268,10 +268,10 @@ wirePrimTy WBytes  = Just TBuffer
 wirePrimTy _       = Nothing
 
 export
-decodeRelease : List Bits8 -> Either ContractError (List WireOp, List WireDef)
-decodeRelease bytes = do
+decodeReleaseNamed : List Bits8 -> Either ContractError (String, List WireOp, List WireDef)
+decodeReleaseNamed bytes = do
   True <- pure (isPrefixOf releaseHeader bytes) | _ => Left ErrExpectedRelease
-  (_, body) <- label (drop (length releaseHeader) bytes)
+  (iface, body) <- label (drop (length releaseHeader) bytes)
   (exports, types) <- members operation body
   (defs, []) <- members constructors types | _ => Left ErrTrailingContractBytes
   let ops = map (\(nm, (id, args, res, fail)) => MkWireOp nm id args res fail) exports
@@ -281,7 +281,7 @@ decodeRelease bytes = do
   True <- pure (all (validOp names) ops && all (all (all (valid names)) . snd) defs)
     | _ => Left ErrUnknownDataType
   productiveDefs wireDefs
-  pure (ops, wireDefs)
+  pure (iface, ops, wireDefs)
   where
     sequential : Nat -> List WireOp -> Bool
     sequential _ [] = True
@@ -294,6 +294,10 @@ decodeRelease bytes = do
     validOp : SortedSet String -> WireOp -> Bool
     validOp names op = all (valid names) op.args && valid names op.result &&
                        maybe True (valid names) op.failure
+
+export
+decodeRelease : List Bits8 -> Either ContractError (List WireOp, List WireDef)
+decodeRelease bytes = map (\(_, ops, defs) => (ops, defs)) (decodeReleaseNamed bytes)
 
 public export
 eqWireShape : WireShape -> WireShape -> Bool
@@ -332,15 +336,28 @@ indexWireDefs = go (Indexed SM.empty)
       Just _  => Left (ErrDuplicateName name)
       Nothing => go (Indexed (SM.insert (TypeName name) cs defs)) rest
 
+||| Separates nominal sum types from fallible `(err, ok)` export wrappers so
+||| the same `TSum` ID cannot alias both roles in `verifyExportShapesTree`.
+public export
+data SumRole = RoleNominal WireShape | RoleFallible WireShape WireShape
+
+public export
+eqSumRole : SumRole -> SumRole -> Bool
+eqSumRole (RoleNominal a)       (RoleNominal b)       = eqWireShape a b
+eqSumRole (RoleFallible e1 o1)  (RoleFallible e2 o2)  = eqWireShape e1 e2 && eqWireShape o1 o2
+eqSumRole _                     _                     = False
+
 mutual
   checkShapeRec : (sumTree : SumTree (List (List Ty))) -> (defMap : WireIndex) ->
-                  Nat -> SM.SortedMap Nat WireShape -> WireShape -> Ty ->
-                  Either ContractError (SM.SortedMap Nat WireShape)
+                  Nat -> SM.SortedMap Nat SumRole -> WireShape -> Ty ->
+                  Either ContractError (SM.SortedMap Nat SumRole)
   checkShapeRec _ _ _ seen (Primitive tag) ty =
     if wirePrimTy tag == Just ty then Right seen else Left ErrInvalidOperationTable
   checkShapeRec sumTree defMap fuel seen sh (TSum sid) =
     case SM.lookup sid seen of
-      Just prev => if eqWireShape prev sh then Right seen else Left ErrInvalidOperationTable
+      Just (RoleNominal prev) =>
+        if eqWireShape prev sh then Right seen else Left ErrInvalidOperationTable
+      Just (RoleFallible _ _) => Left ErrInvalidOperationTable
       Nothing => case fuel of
         Z => Left ErrInvalidOperationTable
         S k => case stLookup sid sumTree of
@@ -350,12 +367,12 @@ mutual
             Just expected =>
               if length cs /= length expected
                 then Left ErrInvalidOperationTable
-                else checkCtorsRec sumTree defMap k (SM.insert sid sh seen) expected cs
+                else checkCtorsRec sumTree defMap k (SM.insert sid (RoleNominal sh) seen) expected cs
   checkShapeRec _ _ _ _ _ _ = Left ErrInvalidOperationTable
 
   checkFieldsRec : (sumTree : SumTree (List (List Ty))) -> (defMap : WireIndex) ->
-                   Nat -> SM.SortedMap Nat WireShape -> List WireShape -> List Ty ->
-                   Either ContractError (SM.SortedMap Nat WireShape)
+                   Nat -> SM.SortedMap Nat SumRole -> List WireShape -> List Ty ->
+                   Either ContractError (SM.SortedMap Nat SumRole)
   checkFieldsRec _ _ _ seen [] [] = Right seen
   checkFieldsRec sumTree defMap k seen (s :: ss) (t :: ts) = do
     seen' <- checkShapeRec sumTree defMap k seen s t
@@ -363,28 +380,26 @@ mutual
   checkFieldsRec _ _ _ _ _ _ = Left ErrInvalidOperationTable
 
   checkCtorsRec : (sumTree : SumTree (List (List Ty))) -> (defMap : WireIndex) ->
-                  Nat -> SM.SortedMap Nat WireShape -> List (List WireShape) -> List (List Ty) ->
-                  Either ContractError (SM.SortedMap Nat WireShape)
+                  Nat -> SM.SortedMap Nat SumRole -> List (List WireShape) -> List (List Ty) ->
+                  Either ContractError (SM.SortedMap Nat SumRole)
   checkCtorsRec _ _ _ seen [] [] = Right seen
   checkCtorsRec sumTree defMap k seen (ss :: moreS) (ts :: moreT) = do
     seen' <- checkFieldsRec sumTree defMap k seen ss ts
     checkCtorsRec sumTree defMap k seen' moreS moreT
   checkCtorsRec _ _ _ _ _ _ = Left ErrInvalidOperationTable
 
-||| Verify ordered IDRC export operations against an already-built `SumTree`
-||| of declared sums (reused directly from `UOp.Arena.declaredSumTree` without
-||| re-sorting or rebuilding).
 public export
-verifyExportShapesTree : SumTree (List (List Ty)) -> List WireDef -> List WireOp -> List FnGraph ->
-                         Either ContractError ()
-verifyExportShapesTree sumTree defs ops fns = do
+verifyExportShapesTreeWith : SumTree (List (List Ty)) -> List WireDef -> List WireOp -> List FnGraph ->
+                             Either ContractError (WireIndex, List (Nat, SumRole))
+verifyExportShapesTreeWith sumTree defs ops fns = do
   defMap <- indexWireDefs defs
-  go (stSize sumTree) sumTree defMap 0 Set.empty SM.empty ops fns
+  seen <- go (stSize sumTree) sumTree defMap 0 Set.empty SM.empty ops fns
+  Right (defMap, SM.toList seen)
   where
     go : Nat -> SumTree (List (List Ty)) -> WireIndex ->
-         Nat -> SortedSet String -> SM.SortedMap Nat WireShape ->
-         List WireOp -> List FnGraph -> Either ContractError ()
-    go _ _ _ _ _ _ [] [] = Right ()
+         Nat -> SortedSet String -> SM.SortedMap Nat SumRole ->
+         List WireOp -> List FnGraph -> Either ContractError (SM.SortedMap Nat SumRole)
+    go _ _ _ _ _ seen [] [] = Right seen
     go budget sumTree defMap i seenNames seen (op :: moreOps) (fn :: moreFns) = do
       True <- pure (op.id == i) | _ => Left ErrInvalidOperationTable
       False <- pure (Set.contains op.name seenNames) | _ => Left (ErrDuplicateName op.name)
@@ -392,14 +407,29 @@ verifyExportShapesTree sumTree defs ops fns = do
       seen2 <- case op.failure of
         Nothing => checkShapeRec sumTree defMap budget seen1 op.result fn.retTy
         Just errSh => case fn.retTy of
-          TSum sid => case stLookup sid sumTree of
-            Just [[errTy], [okTy]] => do
-              seenErr <- checkShapeRec sumTree defMap budget seen1 errSh errTy
-              checkShapeRec sumTree defMap budget seenErr op.result okTy
-            _ => Left ErrInvalidOperationTable
+          TSum sid => case SM.lookup sid seen1 of
+            Just prev =>
+              if eqSumRole prev (RoleFallible errSh op.result)
+                then Right seen1
+                else Left ErrInvalidOperationTable
+            Nothing => case stLookup sid sumTree of
+              Just [[errTy], [okTy]] => do
+                let seen0 = SM.insert sid (RoleFallible errSh op.result) seen1
+                seenErr <- checkShapeRec sumTree defMap budget seen0 errSh errTy
+                checkShapeRec sumTree defMap budget seenErr op.result okTy
+              _ => Left ErrInvalidOperationTable
           _ => Left ErrInvalidOperationTable
       go budget sumTree defMap (S i) (Set.insert op.name seenNames) seen2 moreOps moreFns
     go _ _ _ _ _ _ _ _ = Left ErrInvalidOperationTable
+
+||| Verify ordered IDRC export operations against an already-built `SumTree`
+||| of declared sums (reused directly from `UOp.Arena.declaredSumTree` without
+||| re-sorting or rebuilding).
+public export
+verifyExportShapesTree : SumTree (List (List Ty)) -> List WireDef -> List WireOp -> List FnGraph ->
+                         Either ContractError ()
+verifyExportShapesTree sumTree defs ops fns =
+  map (const ()) (verifyExportShapesTreeWith sumTree defs ops fns)
 
 public export
 verifyExportShapesAfterAsc : List (Nat, List (List Ty)) -> List WireDef -> List WireOp -> List FnGraph ->
@@ -433,50 +463,83 @@ verifyExportShapesFromDecls ds defs ops fns ok =
         (trans (cong (\t => verifyExportShapesTree t defs ops fns) (sym (declaredSumTreeEq ds))) ok)
 
 ||| Sealed IDRC release contract verified once against the module's declared
-||| sums and ordered exported root functions. Shared by `Front.admitTranslation`,
-||| `Request.decodeRequestEnvelope`, and offered to `@A6` (`Emit.Stack`/`Layout`).
+||| sums and ordered exported root functions. Retains the interface name,
+||| indexed wire definitions, and ordered reachable sum roles.
 export
 record AdmittedContract (0 contract : List Bits8) (0 rawSums : List (Nat, List (List Ty))) (0 rootFns : List FnGraph) where
   constructor CheckedContract
-  ops  : List WireOp
-  defs : List WireDef
+  iface     : String
+  ops       : List WireOp
+  defs      : List WireDef
+  index     : WireIndex
+  reachable : List (Nat, SumRole)
   0 released : decodeRelease contract = Right (ops, defs)
   0 checked  : verifyExportShapes rawSums defs ops rootFns = Right ()
 
 export
+contractInterface : AdmittedContract contract ss rootFns -> String
+contractInterface (CheckedContract nm _ _ _ _ _ _) = nm
+
+export
 contractOps : AdmittedContract contract ss rootFns -> List WireOp
-contractOps (CheckedContract ops _ _ _) = ops
+contractOps (CheckedContract _ ops _ _ _ _ _) = ops
 
 export
 contractDefs : AdmittedContract contract ss rootFns -> List WireDef
-contractDefs (CheckedContract _ defs _ _) = defs
+contractDefs (CheckedContract _ _ defs _ _ _ _) = defs
+
+export
+contractIndex : AdmittedContract contract ss rootFns -> WireIndex
+contractIndex (CheckedContract _ _ _ ix _ _ _) = ix
+
+export
+contractReachable : AdmittedContract contract ss rootFns -> List (Nat, SumRole)
+contractReachable (CheckedContract _ _ _ _ rs _ _) = rs
 
 export
 0 contractReleased : (c : AdmittedContract contract ss rootFns) ->
                      decodeRelease contract = Right (contractOps c, contractDefs c)
-contractReleased (CheckedContract _ _ rel _) = rel
+contractReleased (CheckedContract _ _ _ _ _ rel _) = rel
 
 export
 0 contractChecked : (c : AdmittedContract contract ss rootFns) ->
                     verifyExportShapes ss (contractDefs c) (contractOps c) rootFns = Right ()
-contractChecked (CheckedContract _ _ _ chk) = chk
+contractChecked (CheckedContract _ _ _ _ _ _ chk) = chk
+
+0 releaseNamedEq : (bs : List Bits8) -> {0 nm : String} -> {0 ops : List WireOp} -> {0 defs : List WireDef} ->
+                   decodeReleaseNamed bs = Right (nm, ops, defs) ->
+                   decodeRelease bs = Right (ops, defs)
+releaseNamedEq bs ok = rewrite ok in Refl
+
+0 shapesWithEq : (st : SumTree (List (List Ty))) -> (defs : List WireDef) ->
+                 (ops : List WireOp) -> (fns : List FnGraph) ->
+                 {0 ix : WireIndex} -> {0 rs : List (Nat, SumRole)} ->
+                 verifyExportShapesTreeWith st defs ops fns = Right (ix, rs) ->
+                 verifyExportShapesTree st defs ops fns = Right ()
+shapesWithEq st defs ops fns ok = rewrite ok in Refl
 
 export
 admitLibraryContract : (contract : List Bits8) -> (rawSums : List (Nat, List (List Ty))) -> (rootFns : List FnGraph) ->
                        Either ContractError (AdmittedContract contract rawSums rootFns)
-admitLibraryContract contract rawSums rootFns with (decodeRelease contract) proof rel
+admitLibraryContract contract rawSums rootFns with (decodeReleaseNamed contract) proof rel
   _ | Left err = Left err
-  _ | Right (ops, defs) with (verifyExportShapes rawSums defs ops rootFns) proof chk
-    _ | Left err = Left err
-    _ | Right () = Right (CheckedContract ops defs rel chk)
+  _ | Right (nm, ops, defs) with (checkStrictAsc (sortByKey rawSums)) proof asc
+    _ | Left _ = Left ErrInvalidOperationTable
+    _ | Right () with (verifyExportShapesTreeWith (fromSorted (sortByKey rawSums)) defs ops rootFns) proof chk
+      _ | Left err = Left err
+      _ | Right (ix, rs) = Right (CheckedContract nm ops defs ix rs (releaseNamedEq contract rel)
+          (trans (cong (verifyExportShapesAfterAsc (sortByKey rawSums) defs ops rootFns) asc)
+                 (shapesWithEq (fromSorted (sortByKey rawSums)) defs ops rootFns chk)))
 
 ||| Admit a library contract by reusing the already-checked `SumTree` carried
 ||| on `UOp.Arena.Declarations` (zero re-sorting or rebuilding).
 export
 admitLibraryContractForDecls : (contract : List Bits8) -> (ds : Declarations) -> (rootFns : List FnGraph) ->
                                Either ContractError (AdmittedContract contract (declaredSums ds) rootFns)
-admitLibraryContractForDecls contract ds rootFns with (decodeRelease contract) proof rel
+admitLibraryContractForDecls contract ds rootFns with (decodeReleaseNamed contract) proof rel
   _ | Left err = Left err
-  _ | Right (ops, defs) with (verifyExportShapesTree (declaredSumTree ds) defs ops rootFns) proof chk
+  _ | Right (nm, ops, defs) with (verifyExportShapesTreeWith (declaredSumTree ds) defs ops rootFns) proof chk
     _ | Left err = Left err
-    _ | Right () = Right (CheckedContract ops defs rel (verifyExportShapesFromDecls ds defs ops rootFns chk))
+    _ | Right (ix, rs) = Right (CheckedContract nm ops defs ix rs (releaseNamedEq contract rel)
+        (verifyExportShapesFromDecls ds defs ops rootFns
+          (shapesWithEq (declaredSumTree ds) defs ops rootFns chk)))
