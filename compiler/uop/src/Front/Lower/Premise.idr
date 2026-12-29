@@ -230,33 +230,32 @@ source table (i, u, loc) =
              _ => site
            _ => site
 
-annotate : Marks -> FnId -> FnGraph -> FnGraph
-annotate marks fn = { nodes $= map adjust }
+annotateNode : Marks -> FnId -> UOpNode -> UOpNode
+annotateNode marks fn nd = case (nd.instr, nd.src) of
+  (InstCrash CrashPremiseFalse _, _) => case mark nd.nodeId of
+    Just (Transport loc) => (mkTermNode nd.nodeId nd.home nd.src (InstCrash CrashPremiseFalse loc)).node
+    Just (Coordinate loc _) => (mkTermNode nd.nodeId nd.home nd.src (InstCrash CrashPremiseFalse loc)).node
+    _ => nd
+  (InstGuard GuardInBounds CrashIndexOutOfBounds _, [idx, len]) =>
+    case (mark idx, mark len) of
+      (ix, Just (Transport loc)) =>
+        if isNothing ix || ix == Just (Transport loc)
+          then (mkStmtNode nd.nodeId nd.ty nd.home [idx, len] (InstGuard GuardInBounds CrashPremiseFalse loc)).node
+          else nd
+      (Just (Coordinate loc (Just _)), Nothing) =>
+        (mkStmtNode nd.nodeId nd.ty nd.home [idx, len] (InstGuard GuardInBounds CrashIndexOutOfBounds loc)).node
+      _ => nd
+  _ => nd
   where
     mark : UOpId -> Maybe Origin
     mark u = fromMaybe Nothing (lookup (fn, Just u, Nothing) marks)
 
-    adjust : UOpNode -> UOpNode
-    adjust nd = case (nd.instr, nd.src) of
-      (InstCrash CrashPremiseFalse _, _) => case mark nd.nodeId of
-        Just (Transport loc) => (mkTermNode nd.nodeId nd.home nd.src (InstCrash CrashPremiseFalse loc)).node
-        Just (Coordinate loc _) => (mkTermNode nd.nodeId nd.home nd.src (InstCrash CrashPremiseFalse loc)).node
-        _ => nd
-      (InstGuard GuardInBounds CrashIndexOutOfBounds _, [idx, len]) =>
-        case (mark idx, mark len) of
-          (ix, Just (Transport loc)) =>
-            if isNothing ix || ix == Just (Transport loc)
-              then (mkStmtNode nd.nodeId nd.ty nd.home [idx, len] (InstGuard GuardInBounds CrashPremiseFalse loc)).node
-              else nd
-          (Just (Coordinate loc (Just _)), Nothing) =>
-            (mkStmtNode nd.nodeId nd.ty nd.home [idx, len] (InstGuard GuardInBounds CrashIndexOutOfBounds loc)).node
-          _ => nd
-      _ => nd
-
+||| Compute per-function node-annotation transforms from premise origins so
+||| graph assembly and `CarriedUses` authorization share one producer.
 export
-attribute : Sites -> List FnGraph -> List FnGraph
-attribute [] fns = fns
-attribute sites fns =
+attributePlan : Sites -> List FnGraph -> List (FnGraph, Maybe (UOpNode -> UOpNode))
+attributePlan [] fns = map (\f => (f, Nothing)) fns
+attributePlan sites fns =
   let indexed = map (\f => (f.fnId, f)) fns
       totalFns = length fns
       totalLat = sum (map fnVertBudget fns)
@@ -265,4 +264,9 @@ attribute sites fns =
       table = fromList indexed
       sources = mapMaybe (source table) sites
       (marks, untouched) = follow totalFns totalLat callers roots table empty empty sources
-   in map (\(i, f) => if isJust (lookup i untouched) then f else annotate marks i f) indexed
+   in map (\(i, f) => if isJust (lookup i untouched) then (f, Nothing) else (f, Just (annotateNode marks i))) indexed
+
+export
+attribute : Sites -> List FnGraph -> List FnGraph
+attribute sites fns =
+  map (\(f, mAdj) => maybe f (\adj => { nodes $= map adj } f) mAdj) (attributePlan sites fns)

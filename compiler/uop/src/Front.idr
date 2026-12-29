@@ -46,31 +46,44 @@ export covering
 assembled : List BuiltBody -> List FnGraph
 assembled bodies = attribute (concatMap bodySites bodies) (map bodyGraph bodies)
 
+||| Per-body authorization witness linking each lowered `BuiltBody` to its
+||| attributed, relocated `FnGraph` and exact transported `CarrierOutcome`s.
+public export
+data AllCarried : List BuiltBody -> List FnGraph -> List CarrierOutcome -> Type where
+  AllCarriedNil  : AllCarried [] [] []
+  AllCarriedCons : {0 b : BuiltBody} -> {0 fg : FnGraph} -> {0 u1, us : List CarrierOutcome} ->
+                   (0 step : CarriedUses (bodyGraph b) fg (bodyUses b) u1) ->
+                   (0 rest : AllCarried bs fgs us) ->
+                   AllCarried (b :: bs) (fg :: fgs) (u1 ++ us)
+
+||| Mandatory production transport across premise annotation and function-ID
+||| numbering. Reuses `Front.Lower.Premise.attributePlan` directly (zero
+||| second side table, zero uncertified `placements` loop).
 export
-placements : List FnGraph -> (FnId -> Either WireError FnId) -> List BuiltBody -> Either WireError (List CarrierOutcome)
-placements numberedFns place bodies =
-  let fnMap = SM.fromList (map (\fg => (fg.fnId, fg)) numberedFns)
-  in go fnMap SS.empty [] (concatMap bodyUses bodies)
+transportAdmitted : (place : FnId -> Either WireError FnId) ->
+                    (bodies : List BuiltBody) ->
+                    (numberedFns : List FnGraph) ->
+                    Either TransportError (uses : List CarrierOutcome ** AllCarried bodies numberedFns uses)
+transportAdmitted place bodies numberedFns =
+  let plan = attributePlan (concatMap bodySites bodies) (map bodyGraph bodies)
+  in go SS.empty bodies plan numberedFns
   where
-    go : SM.SortedMap FnId FnGraph -> SS.SortedSet (Nat, Nat, Nat) ->
-         List CarrierOutcome -> List CarrierOutcome -> Either WireError (List CarrierOutcome)
-    go _ _ acc [] = Right (reverse acc)
-    go fnMap seen acc (u :: rest) =
-      let orig = carrierOrigin u
-      in case place orig.occFn of
-           Left err => Left err
-           Right f  =>
-             let u' = relocateCarrier f u
-                 orig' = carrierOrigin u'
-                 key = (f.ordinal, orig'.occRegion.ordinal, orig'.occOrdinal)
-             in if SS.contains key seen
-                  then Left (ErrUnwritableFunction f)
-                  else case SM.lookup f fnMap of
-                    Just fg =>
-                      if validOccurrence fg orig'
-                        then go fnMap (SS.insert key seen) (u' :: acc) rest
-                        else Left (ErrUnwritableFunction f)
-                    Nothing => Left (ErrUnwritableFunction f)
+    go : SS.SortedSet FnId -> (bs : List BuiltBody) -> List (FnGraph, Maybe (UOpNode -> UOpNode)) ->
+         (fgs : List FnGraph) -> Either TransportError (uses : List CarrierOutcome ** AllCarried bs fgs uses)
+    go _ [] _ [] = Right ([] ** AllCarriedNil)
+    go seen (b :: bs) ((_, mAdj) :: ps) (fg :: fgs) =
+      if SS.contains fg.fnId seen
+        then Left (ErrWrongFn (bodyGraph b).fnId fg.fnId)
+        else do
+          edit1 <- case mAdj of
+                     Nothing  => Right (keepBodyEdit (bodyGraph b) (bodyUses b))
+                     Just adj => annotateBodyEdit (bodyGraph b) adj (bodyUses b)
+          (u2 ** step2) <- relocateBodyEdit place edit1.editedGraph fg edit1.editedOutcomes
+          (rest ** restCarried) <- go (SS.insert fg.fnId seen) bs ps fgs
+          Right (u2 ++ rest ** AllCarriedCons (chainCarried edit1.carried step2) restCarried)
+    go _ (b :: _) _ [] = Left (ErrWrongFn (bodyGraph b).fnId (bodyGraph b).fnId)
+    go _ [] _ (fg :: _) = Left (ErrWrongFn fg.fnId fg.fnId)
+    go _ (b :: _) [] (fg :: _) = Left (ErrWrongFn (bodyGraph b).fnId fg.fnId)
 
 ||| Authentic source occurrence that requested a constructed kernel.
 public export
@@ -931,7 +944,7 @@ namespace Lower
              (0 entries : imageEntries img chk.mod.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) chk.mod.fns) = Right entryFns) ->
              (0 lib : ImageLibrary img) ->
              (0 contractOk : admitImageContract img (linkedDeclarations chk.linked) entryFns = Right lib) ->
-             (0 sites : placements chk.mod.fns place bodies = Right facts.uses) -> Admission world img chk facts
+             (0 transported : AllCarried bodies chk.mod.fns facts.uses) -> Admission world img chk facts
     KernelIssued : {0 chk : VerifiedModule PhPreDefunc imports} ->
                    {0 gd : GlobalDef} ->
                    (0 owner : Declaration world gd) ->
@@ -985,6 +998,12 @@ namespace Lower
   export
   bodyOriginsFor : FnId -> List OccurrenceOrigin -> List OccurrenceOrigin
   bodyOriginsFor fn = filter (\o => o.occFn == fn)
+
+  ||| Filter licensed `CarrierOutcome`s belonging to one function body (zero
+  ||| per-program side table; hand directly to `Front.Builder` body editors).
+  export
+  bodyOutcomesFor : FnId -> List CarrierOutcome -> List CarrierOutcome
+  bodyOutcomesFor fn = filter (\u => (carrierOrigin u).occFn == fn)
 
   ||| Single checked `Declarations` (incl. `declaredSumTree` and `sumImmutable`)
   ||| built once at admission and carried through downstream verification.
@@ -1057,12 +1076,12 @@ namespace Lower
     Element () labels <- checkOk (distinctLabels m.fns) (ErrInternal path . Unadmitted)
     Element entryFns entries <- checkOk (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns)) (ErrInternal path . Unadmitted)
     Element lib contractOk <- checkOk (admitImageContract image (linkedDeclarations linked) entryFns) (ErrInternal path . Unadmitted)
-    Element uses sites <- checkOk (placements m.fns place bodies) (ErrInternal path . Misbuilt . show)
+    (uses ** transported) <- mapFst (ErrInternal path . Misbuilt . show) (transportAdmitted place bodies m.fns)
     Right (Element (Translated {world} intent image path (MkVerifiedModule m linked)
       (Interpreted (producerKeys world) uses Nothing) (linkedDeclarations linked) Builtin.Refl lib
       (Issued owner localRoot Builtin.Refl Builtin.Refl worker source others workers plan targets start workersInBound
               wrappers raw made selected bodies listed exact place numEq labels
-              entryFns entries lib contractOk sites))
+              entryFns entries lib contractOk transported))
       (Builtin.Refl, Builtin.Refl))
 
   ||| Construction- and origin-indexed kernel admission covering all 4 closed

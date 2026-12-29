@@ -21,7 +21,6 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Core.TT.Var
-import Core.Termination
 import Data.DPair
 import Data.List
 import Data.List.Elem
@@ -50,9 +49,9 @@ import UOp.Wire
 
 %default covering
 
-||| Shared covering driver for the single world-indexed, resumable
-||| `Front.Builder` proof-closure auditor. Settles ONLY the exact `Unchecked`
-||| dependency requested by `ClosureNeedsCheck` and resumes the same ledger.
+||| Shared driver for the single world-indexed `Front.Builder` proof-closure
+||| auditor. `Idris.Snapshot.loadRoot` settles totality before freezing
+||| `CheckedWorld`, so proof closure completes synchronously in one pass.
 export
 driveProofClosure : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                     {auto ls : Ref LSt (LowerState world)} ->
@@ -63,24 +62,14 @@ driveProofClosure roots = do
   let startFn : ProofClosureLedger world -> (rs : List (DeclHandle world)) -> Core (ClosureStep world rs)
       startFn = replace {p = \w => ProofClosureLedger w -> (rs : List (DeclHandle w)) -> Core (ClosureStep w rs)}
                         st.worldEq (startProofClosure st.checkedWorld)
-  rawStep <- startFn st.closureLedger roots
-  loop rawStep
-  where
-    loop : {0 rs : List (DeclHandle world)} -> ClosureStep world rs -> Core (Maybe (TrustedClosure world rs))
-    loop (ClosureTrusted ledger' cert) = do
+  step <- startFn st.closureLedger roots
+  case step of
+    ClosureTrusted ledger' cert => do
       update LSt { closureLedger := ledger' }
       pure (Just cert)
-    loop (ClosureRejected ledger' _) = do
+    ClosureRejected ledger' _ => do
       update LSt { closureLedger := ledger' }
       pure Nothing
-    loop (ClosureNeedsCheck fc nm pend) = do
-      ignore (checkTotal fc nm)
-      st <- get LSt
-      let resumeFn : {0 rs' : List (DeclHandle world)} -> PendingClosure world rs' -> Core (ClosureStep world rs')
-          resumeFn = replace {p = \w => {0 rs' : List (DeclHandle w)} -> PendingClosure w rs' -> Core (ClosureStep w rs')}
-                             st.worldEq (resumeProofClosure st.checkedWorld)
-      rawNext <- resumeFn pend
-      loop rawNext
 
 ||| Trust a complete proof only when its entire reference closure is
 ||| total, covering, strictly positive, and escape-hatch-free in `world`.
@@ -121,27 +110,16 @@ discoverSequenceCertByDecl tgd tdecl = do
               startFn = replace {p = \w => ProofClosureLedger w -> (gd : GlobalDef) -> (d : Declaration w gd) -> Core (SeqSealStep w (declarationHandle d))}
                                 st0.worldEq (startSealSequenceRep st0.checkedWorld)
           step <- startFn st0.closureLedger tgd tdecl
-          loop (declarationHandle tdecl) step
-  where
-    loop : (h : DeclHandle world) -> SeqSealStep world h ->
-           Core (Either RepReject (Maybe (CertifiedSequence world h)))
-    loop h (SeqNotApplicable ledger') = do
-      update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h NoSeqRep }
-      pure (Right Nothing)
-    loop h (SeqSealed ledger' cert) = do
-      update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h (HasSeqRep (h ** cert)) }
-      pure (Right (Just cert))
-    loop _ (SeqRejected ledger' err) = do
-      update LSt { closureLedger := ledger' }
-      pure (Left err)
-    loop h (SeqNeedsCheck fc nm pend) = do
-      ignore (checkTotal fc nm)
-      st <- get LSt
-      let resumeFn : {0 fam : DeclHandle world} -> PendingSeqSeal world fam -> Core (SeqSealStep world fam)
-          resumeFn = replace {p = \w => {0 fam : DeclHandle w} -> PendingSeqSeal w fam -> Core (SeqSealStep w fam)}
-                             st.worldEq (resumeSealSequenceRep st.checkedWorld)
-      next <- resumeFn pend
-      loop h next
+          case step of
+            SeqNotApplicable ledger' => do
+              update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h NoSeqRep }
+              pure (Right Nothing)
+            SeqSealed ledger' cert => do
+              update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h (HasSeqRep (h ** cert)) }
+              pure (Right (Just cert))
+            SeqRejected ledger' err => do
+              update LSt { closureLedger := ledger' }
+              pure (Left err)
 
 ||| Discover and cache a `CertifiedSequence` by name via `resolveDeclW`.
 export
@@ -1010,40 +988,42 @@ mutual
     let declName = declarationName tdecl
     case tdef.definition of
       TCon ar _ _ fl _ (Just dcons) _ =>
-        case (decEq fl.external False, decEq (distinctNames dcons) True) of
-          (No _, _) => failE (refuse RefRawPointer fc ("external opaque type " ++ show declName ++ " is not supported")
-                                "replace external host pointers with algebraic data types")
-          (_, No _) => failE (refuse RefType fc ("duplicate constructors in " ++ show declName)
-                                "ensure data constructor names are distinct")
-          (Yes closedEq, Yes uniqEq) => do
-            relPos <- extractHoInstClosed declName rawArgs >>= relevantParamPos declName
-            rawKeyArgs <- maskPosList (\i => NatSet.elem i relPos) (maskIndicesClosed True) 0 rawArgs
-            keyArgs <- traverse (\a => case a of Erased _ _ => pure a; _ => normaliseHead a) rawKeyArgs
-            case decEq (length keyArgs) ar of
-              No _ => failE (refuse RefPolymorphism fc ("wrong type argument count for " ++ show declName)
-                               "supply all declared type arguments")
-              Yes arOk =>
-                case reserveNominalSum st0.sumReg tdecl Refl closedEq uniqEq keyArgs arOk of
-                  Left existing => ok existing
-                  Right (sid ** (reg1, pend)) => withinLayout ReserveSum fc declName (map termKey keyArgs) $ do
-                    st1 <- get LSt
-                    let userHook = isLNatTyCon declName && isUserFC st1.userMods tdef.location
-                    when st1.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ show declName))
-                    update LSt { sumReg := reg1 }
-                    bindL (lowerCtorSpecs fc relPos keyArgs dcons) $ \specs => do
-                      st2 <- get LSt
-                      case decEq (isPendingAt st2.sumReg sid (declarationName tdecl) keyArgs) True of
-                        No _ => failE (refuse RefType fc ("nominal sum reservation expired for " ++ show declName)
-                                         "report internal sum reservation conflict")
-                        Yes stillPending => do
-                          let (regFin, cInfos) = finalizeNominalSum st2.sumReg pend tdecl stillPending dcons Refl specs
-                          if userHook && length (filter (not . isNil . (.fieldTys)) cInfos) > 1
-                            then failE (refuse RefHook fc
-                                   ("in-place hook type " ++ show declName ++ " has more than one constructor with fields")
-                                   "an in-place type may have at most one constructor holding fields")
-                            else do
-                              update LSt { sumReg := regFin }
-                              ok sid
+        if fl.external then
+          failE (refuse RefRawPointer fc ("external opaque type " ++ show declName ++ " is not supported")
+                   "replace external host pointers with algebraic data types")
+        else if not (distinctNames dcons) then
+          failE (refuse RefType fc ("duplicate constructors in " ++ show declName)
+                   "ensure data constructor names are distinct")
+        else do
+          relPos <- extractHoInstClosed declName rawArgs >>= relevantParamPos declName
+          rawKeyArgs <- maskPosList (\i => NatSet.elem i relPos) (maskIndicesClosed True) 0 rawArgs
+          keyArgs <- traverse (\a => case a of Erased _ _ => pure a; _ => normaliseHead a) rawKeyArgs
+          if length keyArgs /= ar then
+            failE (refuse RefPolymorphism fc ("wrong type argument count for " ++ show declName)
+                     "supply all declared type arguments")
+          else
+            case reserveNominalSum st0.sumReg tdecl keyArgs of
+              Nothing => failE (refuse RefType fc ("invalid nominal sum declaration " ++ show declName)
+                                  "report internal sum layout mismatch")
+              Just (Left existing) => ok existing
+              Just (Right (sid, reg1)) => withinLayout ReserveSum fc declName (map termKey keyArgs) $ do
+                st1 <- get LSt
+                let userHook = isLNatTyCon declName && isUserFC st1.userMods tdef.location
+                when st1.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ show declName))
+                update LSt { sumReg := reg1 }
+                bindL (lowerCtorSpecs fc relPos keyArgs dcons) $ \specs => do
+                  st2 <- get LSt
+                  case finalizeNominalSum st2.sumReg sid tdecl keyArgs dcons specs of
+                    Nothing => failE (refuse RefType fc ("nominal sum reservation expired for " ++ show declName)
+                                        "report internal sum reservation conflict")
+                    Just (regFin, cInfos) =>
+                      if userHook && length (filter (not . isNil . (.fieldTys)) cInfos) > 1
+                        then failE (refuse RefHook fc
+                               ("in-place hook type " ++ show declName ++ " has more than one constructor with fields")
+                               "an in-place type may have at most one constructor holding fields")
+                        else do
+                          update LSt { sumReg := regFin }
+                          ok sid
       _ => failE (refuse RefUnsupported fc ("expected concrete TCon for " ++ show declName)
                       "ensure type aliases normalize to concrete data types")
 

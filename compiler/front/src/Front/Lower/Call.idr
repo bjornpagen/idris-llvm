@@ -176,90 +176,7 @@ layoutMismatch fc actTy expTy = failE (refuse RefType fc
   ("type mismatch: value has type " ++ show actTy ++ ", expected " ++ show expTy)
   "ensure expressions have consistent concrete types across calls and branches")
 
-liveArm : (b : Bool) -> Either (b = True) (b = False)
-liveArm False = Right Refl
-liveArm True  = Left Refl
-
-matchTransportDst : CtorInfo -> CtorInfo -> Bool
-matchTransportDst sCtor dc =
-  dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys
-
 mutual
-  coerceFields : (loc : Loc) -> FC -> Basis -> (srcP : UOpId) -> (sCtor : CtorInfo) -> (i : Nat) ->
-                 (pairs : List ((ClosedTerm, Ty), (ClosedTerm, Ty))) -> (b0 : FnBuilder) ->
-                 LowerM (res : (List UOpId, FnBuilder) **
-                   TransportFields loc b0 (Builtin.snd res) sCtor srcP i (map (Builtin.snd . Builtin.snd) pairs) (Builtin.fst res))
-  coerceFields _ _ _ _ _ _ [] b = ok (([], b) ** TFieldsNil)
-  coerceFields loc fc basis srcP sCtor i (((sTm, sTy), (dTm, dTy)) :: rest) b0 =
-    case checkE (emitField loc sCtor i srcP b0) of
-      Left err => failE err
-      Right (Element (fU, b1) fldEq) =>
-        bindL (coerceTransport fc basis fU sTm sTy dTm dTy b1) $ \(fU', b2) =>
-          case (checkTyEq b2 fU' dTy, checkSameFn b2 b1) of
-            (Just tyEq, Just fnEq) =>
-              bindL (coerceFields loc fc basis srcP sCtor (S i) rest b2) $ \((fs, b3) ** restPrf) =>
-                ok ((fU' :: fs, b3) ** TFieldsCons fldEq tyEq fnEq restPrf)
-            _ => failE (refuse RefType fc "transported field failed type or function identity check"
-                          "report this internal sum transport mismatch")
-
-  -- Construct a single constructor's transport body and its sealed `SumTransportArm` certificate in one pass.
-  buildCtorArm : {0 world : CheckedWorld} -> (loc : Loc) -> FC -> Basis -> (srcSid, dstSid : Nat) -> (srcP : UOpId) ->
-                 (srcTyTm : ClosedTerm) -> (sCtor : CtorInfo) -> (dstTyTm : ClosedTerm) -> (dstInfo : SumInfo) -> (b0 : FnBuilder) ->
-                 LowerM {world} (bFin : FnBuilder ** rgnId : RegionId **
-                   SumTransportArm world srcTyTm dstTyTm loc srcSid dstSid dstInfo.ctors srcP sCtor b0 bFin (cast sCtor.ctorId, rgnId))
-  buildCtorArm loc fc basis srcSid dstSid srcP srcTyTm sCtor dstTyTm dstInfo b0 =
-    let closeDead : (0 reason : TransportBlock world srcTyTm dstTyTm sCtor dstInfo.ctors) ->
-                    LowerM {world} (bFin : FnBuilder ** rgnId : RegionId **
-                      SumTransportArm world srcTyTm dstTyTm loc srcSid dstSid dstInfo.ctors srcP sCtor b0 bFin (cast sCtor.ctorId, rgnId))
-        closeDead deadOk = case checkE (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b0)) of
-          Left err => failE (ErrInternal (builderFnName b0) (Misbuilt (show err)))
-          Right (Element (rgnId, b2) closed) =>
-            case decEq sCtor.ctorSum srcSid of
-              Yes inSrc => ok (b2 ** rgnId ** TransportDead inSrc Refl deadOk closed)
-              No _ => failE (refuse RefType fc "source constructor sum mismatch during transport"
-                               "report this internal sum transport mismatch")
-    in case liveArm sCtor.isImpossible of
-      Left imp => closeDead (ImpossibleSource imp)
-      Right liveSrc => case findElem (matchTransportDst sCtor) dstInfo.ctors of
-        Nothing => case checkTrue (noLiveTransportDst sCtor dstInfo.ctors) of
-          Just noDst => closeDead (NoDestination noDst)
-          Nothing    => failE (ErrInternal (show sCtor.ctorName) Misfit)
-        Just (MkDPair dCtor (inDst, _)) => do
-          Just sameName <- pure (checkTrue (dCtor.ctorName == sCtor.ctorName))
-            | Nothing => failE (ErrInternal (show sCtor.ctorName) Misfit)
-          Right (AvailableFields src) <- transportFields fc srcTyTm sCtor
-            | Right (TransportBlocked excluded) => closeDead (OutsideSource excluded)
-            | Left err => failE err
-          Right (AvailableFields dst) <- transportFields fc dstTyTm dCtor
-            | Right (TransportBlocked excluded) => closeDead (OutsideTarget inDst sameName excluded)
-            | Left err => failE err
-          let pairs = zip src dst
-          bindL (coerceFields loc fc basis srcP sCtor 0 pairs (enterArm b0)) $ \(MkDPair (fUids, b1) flds) =>
-            case checkE (emitCon loc dCtor fUids b1) of
-              Left err => failE err
-              Right (Element (u, b2) built) =>
-                case checkE (finishSubRegion (YieldValue u, b2)) of
-                  Left err => failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
-                  Right (Element (rgnId, b3) closed) => do
-                    let bad = failE (refuse RefType fc "destination constructor mismatched during sum transport"
-                                      "report this internal sum transport mismatch")
-                    Yes inSrc <- pure (decEq sCtor.ctorSum srcSid) | No _ => bad
-                    Yes dstSum <- pure (decEq dCtor.ctorSum dstSid) | No _ => bad
-                    Right liveDst <- pure (liveArm dCtor.isImpossible) | Left _ => bad
-                    Yes sameArity <- pure (decEq (length dCtor.fieldTys) (length sCtor.fieldTys)) | No _ => bad
-                    Yes fTysEq <- pure (decEqTyList (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) | No _ => bad
-                    ok (b3 ** rgnId ** TransportCon inSrc liveSrc inDst dstSum liveDst sameName sameArity Refl (rewrite sym fTysEq in flds) built closed)
-
-  buildSumArms : {0 world : CheckedWorld} -> (loc : Loc) -> FC -> Basis -> (srcSid, dstSid : Nat) -> (srcP : UOpId) ->
-                 (srcTyTm : ClosedTerm) -> (cs : List CtorInfo) -> (dstTyTm : ClosedTerm) -> (dstInfo : SumInfo) -> (b0 : FnBuilder) ->
-                 LowerM {world} (res : (List (Integer, RegionId), FnBuilder) **
-                   ArmSpine (SumTransportArm world srcTyTm dstTyTm loc srcSid dstSid dstInfo.ctors srcP) cs b0 (Builtin.snd res) (Builtin.fst res))
-  buildSumArms _ _ _ _ _ _ _ [] _ _ b = ok (([], b) ** ArmsNil)
-  buildSumArms loc fc basis srcSid dstSid srcP srcTyTm (sc :: rest) dstTyTm dstInfo b0 =
-    bindL (buildCtorArm loc fc basis srcSid dstSid srcP srcTyTm sc dstTyTm dstInfo b0) $ \(b1 ** armR ** hdPrf) =>
-    bindL (buildSumArms loc fc basis srcSid dstSid srcP srcTyTm rest dstTyTm dstInfo b1) $ \((more, b2) ** tlPrf) =>
-      ok (((cast sc.ctorId, armR) :: more, b2) ** ArmsCons hdPrf tlPrf)
-
   ensureSumTransportFn : FC -> Basis -> CastEnd src -> SumInfo -> CastEnd dst -> SumInfo -> LowerM {world} FnInfo
   ensureSumTransportFn fc basis (AtBounds srcTyTm _) srcInfo (AtBounds dstTyTm _) dstInfo = do
     Right src <- shapeId fc (TSum srcInfo.sumId) srcTyTm | Left err => failE err
@@ -273,35 +190,25 @@ mutual
     False <- pure (isJust (StringMap.lookup building st.fnMap) && isNothing (StringMap.lookup key st.fnMap))
       | True => failE (refuse RefType fc "recursive transport changes its index obligations"
                          "transport the elements before building the recursive value")
-    withMemoFn key "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId) $ \fnI =>
-      initTransport fnI building (initFnBuilder fnI) Refl
-    where
-      initTransport : (fnI : FnInfo) -> String -> (init : (List UOpId, FnBuilder)) ->
-                      (0 initEq : initFnBuilder fnI = init) -> Core (Either FrontErr ())
-      initTransport fnI building ([srcP], b0) initEq = do
-        let loc = fcToLoc fc
-        update LSt { fnMap $= StringMap.insert building (SpecPending fnI) }
-        let dropGuard : Core ()
-            dropGuard = update LSt { fnMap $= StringMap.delete building }
-            reject : FrontErr -> Core (Either FrontErr ())
-            reject err = dropGuard >> failE err
-        Right (Element (tagU, b1) tagged) <- pure (checkE (emitTag loc srcP b0)) | Left err => reject err
-        Right ((arms, b2) ** armsOk) <- buildSumArms loc fc basis srcInfo.sumId dstInfo.sumId srcP srcTyTm srcInfo.ctors dstTyTm dstInfo b1
-          | Left err => reject err
-        Right (Element (defR, b3) defOk) <- pure (checkE (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b2)))
-          | Left err => reject (ErrInternal (builderFnName b2) (Misbuilt (show err)))
-        Right (Element body sealed) <- pure (finishRootProofE (BranchOn tagU arms defR, b3)) | Left err => reject err
-        case (decEqFnInfo (bodyInfo body) fnI,
-              decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
-              decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
-          (Yes infoEq, Yes paramOk, Yes retOk) => do
-            let 0 acc = sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk (rewrite infoEq in initEq) tagged armsOk defOk sealed
-            st' <- get LSt
-            st'.installSupport body acc
-            dropGuard
-            ok ()
-          _ => reject (ErrInternal fnI.mangledName Misfit)
-      initTransport fnI _ _ _ = failE (ErrInternal fnI.mangledName Misfit)
+    withMemoFn key "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId) $ \fnI => do
+      update LSt { fnMap $= StringMap.insert building (SpecPending fnI) }
+      res <- buildSumTransport {originTy = srcTyTm} {targetForm = dstTyTm} loc fnI srcInfo dstInfo $
+        \sCtor, dCtor, inDst, sameName => do
+          Right (AvailableFields srcFlds) <- transportFields fc srcTyTm sCtor
+            | Right (TransportBlocked excluded) => ok (ArmBlocked (OutsideSource excluded))
+            | Left err => failE err
+          Right (AvailableFields dstFlds) <- transportFields fc dstTyTm dCtor
+            | Right (TransportBlocked excluded) => ok (ArmBlocked (OutsideTarget inDst sameName excluded))
+            | Left err => failE err
+          ok (ArmFields (map (\((sTm, sTy), (dTm, dTy)) => \fU, b1 =>
+                coerceTransport fc basis fU sTm sTy dTm dTy b1) (zip srcFlds dstFlds)))
+      update LSt { fnMap $= StringMap.delete building }
+      case res of
+        Left err => failE err
+        Right (body ** acc) => do
+          st' <- get LSt
+          st'.installSupport body acc
+          ok ()
 
   ||| The one walk that brings a value to the layout of another type (`Fin 6 -> Fin 1`,
   ||| `(Nat -> Fin 6) -> (Nat -> Fin 1)`, `Maybe (Fin 6) -> Maybe (Fin 1)`). Every number
