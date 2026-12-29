@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: 0BSD
-module Main
+module ListBaseline
 
 %default total
 

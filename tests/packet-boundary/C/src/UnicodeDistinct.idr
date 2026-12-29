@@ -1,16 +1,20 @@
 -- SPDX-License-Identifier: 0BSD
-module Main
+module UnicodeDistinct
 
 %default total
 
--- Distinct Unicode identifiers that lossy ASCII mangling collapsed to `idr_Main_f_`.
+-- The runtime input keeps the two recursive workers live through optimization.
 fα : Nat -> Nat
-fα n = n + 10
+fα Z = 10
+fα (S n) = S (fα n)
 
 fβ : Nat -> Nat
-fβ n = n + 20
+fβ Z = 20
+fβ (S n) = S (fβ n)
 
 main : IO ()
 main = do
-  printLn (fα 1)
-  printLn (fβ 1)
+  n <- getLine
+  let k = S (length (unpack n))
+  printLn (fα k)
+  printLn (fβ k)
