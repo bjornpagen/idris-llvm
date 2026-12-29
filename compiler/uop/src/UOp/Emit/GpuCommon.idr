@@ -292,30 +292,18 @@ data CheckedContraction : (p : GpuProfileId) -> Type where
     (0 selected : (mmaFragment p desc = Just inputFormat,
                    matrixEngine p valid.sched inputFormat reqKind reqRhs = Just engine)) -> CheckedContraction p
 
-export (.desc)         : CheckedContraction p -> ContractionDesc
-(.desc) (MkCheckedContraction d _ _ _ _ _ _ _ _ _) = d
-export (.valid)        : (c : CheckedContraction p) -> ValidContractionSchedule p c.desc
-(.valid) (MkCheckedContraction _ v _ _ _ _ _ _ _ _) = v
-export (.sched)        : CheckedContraction p -> ContractionSchedule
-(.sched) (MkCheckedContraction _ v _ _ _ _ _ _ _ _) = v.sched
-export (.rows)         : CheckedContraction p -> Nat
-(.rows) (MkCheckedContraction _ _ m _ _ _ _ _ _ _) = m
-export (.cols)         : CheckedContraction p -> Nat
-(.cols) (MkCheckedContraction _ _ _ n _ _ _ _ _ _) = n
-export (.inner)        : CheckedContraction p -> Nat
-(.inner) (MkCheckedContraction _ _ _ _ k _ _ _ _ _) = k
-export (.lhsStride)    : CheckedContraction p -> Nat
-(.lhsStride) (MkCheckedContraction _ _ _ _ _ la _ _ _ _) = la
-export (.outStride)    : CheckedContraction p -> Nat
-(.outStride) (MkCheckedContraction _ _ _ _ _ _ lc _ _ _) = lc
-export (.inputFormat)  : CheckedContraction p -> MmaInputFmt
-(.inputFormat) (MkCheckedContraction _ _ _ _ _ _ _ f _ _) = f
-export (.engine)       : CheckedContraction p -> MatrixEngine p
-(.engine) (MkCheckedContraction _ _ _ _ _ _ _ _ e _) = e
-export (.kind)         : CheckedContraction p -> CheckedContractionKind
-(.kind) c = engineKind c.engine
-export (.rhsStorage)   : CheckedContraction p -> RhsStorage Nat
-(.rhsStorage) c = engineRhs c.engine
+export (.desc)        : CheckedContraction p -> ContractionDesc;       (.desc) (MkCheckedContraction d _ _ _ _ _ _ _ _ _) = d
+export (.valid)       : (c : CheckedContraction p) -> ValidContractionSchedule p c.desc; (.valid) (MkCheckedContraction _ v _ _ _ _ _ _ _ _) = v
+export (.sched)       : CheckedContraction p -> ContractionSchedule;   (.sched) (MkCheckedContraction _ v _ _ _ _ _ _ _ _) = v.sched
+export (.rows)        : CheckedContraction p -> Nat;                   (.rows) (MkCheckedContraction _ _ m _ _ _ _ _ _ _) = m
+export (.cols)        : CheckedContraction p -> Nat;                   (.cols) (MkCheckedContraction _ _ _ n _ _ _ _ _ _) = n
+export (.inner)       : CheckedContraction p -> Nat;                   (.inner) (MkCheckedContraction _ _ _ _ k _ _ _ _ _) = k
+export (.lhsStride)   : CheckedContraction p -> Nat;                   (.lhsStride) (MkCheckedContraction _ _ _ _ _ la _ _ _ _) = la
+export (.outStride)   : CheckedContraction p -> Nat;                   (.outStride) (MkCheckedContraction _ _ _ _ _ _ lc _ _ _) = lc
+export (.inputFormat) : CheckedContraction p -> MmaInputFmt;           (.inputFormat) (MkCheckedContraction _ _ _ _ _ _ _ f _ _) = f
+export (.engine)      : CheckedContraction p -> MatrixEngine p;        (.engine) (MkCheckedContraction _ _ _ _ _ _ _ _ e _) = e
+export (.kind)        : CheckedContraction p -> CheckedContractionKind; (.kind) c = engineKind c.engine
+export (.rhsStorage)  : CheckedContraction p -> RhsStorage Nat;        (.rhsStorage) c = engineRhs c.engine
 
 export ampereCopyBytes : Nat
 ampereCopyBytes = 16
@@ -676,32 +664,18 @@ data GpuKernelSpec : (p : GpuProfileId) -> Type where
 realization : GpuKernelSpec p -> Realization p
 realization (MkGpuKernelSpec _ _ _ _ r _) = r
 
-export plannedKernel : GpuKernelSpec p -> VerifiedKernel
-plannedKernel (MkGpuKernelSpec k _ _ _ _ _) = k
-export
-0 plannedRequest : GpuKernelSpec p -> PlanRequest p
-plannedRequest (MkGpuKernelSpec _ req _ _ _ _) = req
-export plannedGrant : GpuKernelSpec p -> FpContract
-plannedGrant (MkGpuKernelSpec _ _ grant _ _ _) = grant
-
-export (.profile)        : {p : GpuProfileId} -> GpuKernelSpec p -> GpuProfileId
-(.profile) {p} _ = p
-export (.body)           : GpuKernelSpec p -> FnGraph
-(.body) spec = (plannedKernel spec).graph
-export indexKernel       : GpuKernelSpec p -> IndexedGraph
-indexKernel spec = (realization spec).indexed
-export (.params)         : GpuKernelSpec p -> List KernelParam
-(.params) spec = (realization spec).ports
-export (.launch)         : GpuKernelSpec p -> LaunchMapping p
-(.launch) spec = (realization spec).mapping
-requiredArithmetic : GpuKernelSpec p -> FpContract
-requiredArithmetic spec = (realization spec).rights
-export (.buffers)        : GpuKernelSpec p -> List SharedBuffer
-(.buffers) spec = SM.values (realization spec).scratch
-export (.staticBill)     : GpuKernelSpec p -> StaticBill
-(.staticBill) spec = (realization spec).bill
-export (.sharedMemBytes) : GpuKernelSpec p -> Nat
-(.sharedMemBytes) spec = spec.staticBill.staticSharedBytes + spec.staticBill.dynamicSharedBytes
+export plannedKernel : GpuKernelSpec p -> VerifiedKernel; plannedKernel (MkGpuKernelSpec k _ _ _ _ _) = k
+export 0 plannedRequest : GpuKernelSpec p -> PlanRequest p; plannedRequest (MkGpuKernelSpec _ req _ _ _ _) = req
+export plannedGrant : GpuKernelSpec p -> FpContract; plannedGrant (MkGpuKernelSpec _ _ grant _ _ _) = grant
+export (.profile) : {p : GpuProfileId} -> GpuKernelSpec p -> GpuProfileId; (.profile) {p} _ = p
+export (.body) : GpuKernelSpec p -> FnGraph; (.body) spec = (plannedKernel spec).graph
+export indexKernel : GpuKernelSpec p -> IndexedGraph; indexKernel spec = (realization spec).indexed
+export (.params) : GpuKernelSpec p -> List KernelParam; (.params) spec = (realization spec).ports
+export (.launch) : GpuKernelSpec p -> LaunchMapping p; (.launch) spec = (realization spec).mapping
+requiredArithmetic : GpuKernelSpec p -> FpContract; requiredArithmetic spec = (realization spec).rights
+export (.buffers) : GpuKernelSpec p -> List SharedBuffer; (.buffers) spec = SM.values (realization spec).scratch
+export (.staticBill) : GpuKernelSpec p -> StaticBill; (.staticBill) spec = (realization spec).bill
+export (.sharedMemBytes) : GpuKernelSpec p -> Nat; (.sharedMemBytes) spec = spec.staticBill.staticSharedBytes + spec.staticBill.dynamicSharedBytes
 
 -- A slot used for both inputs must meet both accesses. Scalar arguments,
 -- ancillary buffers and the optional return keep their own natural ABI.

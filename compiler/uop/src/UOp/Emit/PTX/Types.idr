@@ -35,61 +35,47 @@ data PtxFloatTy = PF16 | PBF16 | PF32 | PF64
 
 public export
 Eq PtxFloatTy where
-  a == b = tag a == tag b where
-    tag : PtxFloatTy -> Nat
-    tag PF16 = 0; tag PBF16 = 1; tag PF32 = 2; tag PF64 = 3
+  PF16 == PF16 = True; PBF16 == PBF16 = True; PF32 == PF32 = True; PF64 == PF64 = True; _ == _ = False
 
 public export
 Show PtxFloatTy where
   show PF16 = "f16"; show PBF16 = "bf16"; show PF32 = "f32"; show PF64 = "f64"
 
 public export
-data PtxScalarTy
-  = PSBool
-  | PSInt Width Signedness
-  | PSFloat PtxFloatTy
+data PtxScalarTy = PSBool | PSInt Width Signedness | PSFloat PtxFloatTy
 
 public export
 Eq PtxScalarTy where
-  PSBool      == PSBool      = True
-  PSInt w1 s1 == PSInt w2 s2 = w1 == w2 && s1 == s2
-  PSFloat f1  == PSFloat f2  = f1 == f2
-  _           == _           = False
+  PSBool == PSBool = True; PSInt w1 s1 == PSInt w2 s2 = w1 == w2 && s1 == s2
+  PSFloat f1 == PSFloat f2 = f1 == f2; _ == _ = False
 
 public export
 record PtxScalarInfo where
   constructor MkPtxScalarInfo
-  dtypeName : String
-  memTy     : String
-  shift     : Nat
-  byteWidth : Nat
-  regClass  : PtxRegClass
+  dtypeName, memTy : String
+  shift, byteWidth : Nat
+  regClass         : PtxRegClass
 
 ||| Single authoritative table for PTX scalar ABI metadata (one fact, one place).
 public export
 ptxScalarInfo : PtxScalarTy -> PtxScalarInfo
-ptxScalarInfo PSBool                = MkPtxScalarInfo "bool" ".u8"  0 1 RC_Pred
-ptxScalarInfo (PSInt W8  Signed)    = MkPtxScalarInfo "i8"   ".s8"  0 1 RC_S32
-ptxScalarInfo (PSInt W8  Unsigned)  = MkPtxScalarInfo "u8"   ".u8"  0 1 RC_S32
-ptxScalarInfo (PSInt W16 Signed)    = MkPtxScalarInfo "i16"  ".s16" 1 2 RC_S32
-ptxScalarInfo (PSInt W16 Unsigned)  = MkPtxScalarInfo "u16"  ".u16" 1 2 RC_S32
-ptxScalarInfo (PSInt W32 Signed)    = MkPtxScalarInfo "i32"  ".s32" 2 4 RC_S32
-ptxScalarInfo (PSInt W32 Unsigned)  = MkPtxScalarInfo "u32"  ".u32" 2 4 RC_S32
-ptxScalarInfo (PSInt W64 Signed)    = MkPtxScalarInfo "i64"  ".s64" 3 8 RC_S64
-ptxScalarInfo (PSInt W64 Unsigned)  = MkPtxScalarInfo "u64"  ".u64" 3 8 RC_S64
-ptxScalarInfo (PSFloat PF16)        = MkPtxScalarInfo "f16"  ".b16" 1 2 RC_F32
-ptxScalarInfo (PSFloat PBF16)       = MkPtxScalarInfo "bf16" ".b16" 1 2 RC_F32
-ptxScalarInfo (PSFloat PF32)        = MkPtxScalarInfo "f32"  ".f32" 2 4 RC_F32
-ptxScalarInfo (PSFloat PF64)        = MkPtxScalarInfo "f64"  ".f64" 3 8 RC_F64
+ptxScalarInfo PSBool               = MkPtxScalarInfo "bool" ".u8"  0 1 RC_Pred
+ptxScalarInfo (PSInt W8  Signed)   = MkPtxScalarInfo "i8"   ".s8"  0 1 RC_S32
+ptxScalarInfo (PSInt W8  Unsigned) = MkPtxScalarInfo "u8"   ".u8"  0 1 RC_S32
+ptxScalarInfo (PSInt W16 Signed)   = MkPtxScalarInfo "i16"  ".s16" 1 2 RC_S32
+ptxScalarInfo (PSInt W16 Unsigned) = MkPtxScalarInfo "u16"  ".u16" 1 2 RC_S32
+ptxScalarInfo (PSInt W32 Signed)   = MkPtxScalarInfo "i32"  ".s32" 2 4 RC_S32
+ptxScalarInfo (PSInt W32 Unsigned) = MkPtxScalarInfo "u32"  ".u32" 2 4 RC_S32
+ptxScalarInfo (PSInt W64 Signed)   = MkPtxScalarInfo "i64"  ".s64" 3 8 RC_S64
+ptxScalarInfo (PSInt W64 Unsigned) = MkPtxScalarInfo "u64"  ".u64" 3 8 RC_S64
+ptxScalarInfo (PSFloat PF16)       = MkPtxScalarInfo "f16"  ".b16" 1 2 RC_F32
+ptxScalarInfo (PSFloat PBF16)      = MkPtxScalarInfo "bf16" ".b16" 1 2 RC_F32
+ptxScalarInfo (PSFloat PF32)       = MkPtxScalarInfo "f32"  ".f32" 2 4 RC_F32
+ptxScalarInfo (PSFloat PF64)       = MkPtxScalarInfo "f64"  ".f64" 3 8 RC_F64
 
-public export
-Show PtxScalarTy where
-  show = dtypeName . ptxScalarInfo
+public export Show PtxScalarTy where show = dtypeName . ptxScalarInfo
 
-public export
-data PtxParamTy
-  = PParamScalar PtxScalarTy
-  | PParamPtr PtxScalarTy
+public export data PtxParamTy = PParamScalar PtxScalarTy | PParamPtr PtxScalarTy
 
 public export
 data PtxFault
@@ -165,57 +151,29 @@ parsePtxParamTy (TArray _ el)  = map PParamPtr (parsePtxScalarTy el)
 parsePtxParamTy (TLArray _ el) = map PParamPtr (parsePtxScalarTy el)
 parsePtxParamTy t              = map PParamScalar (parsePtxScalarTy t)
 
-public export
-ptxScalarRegClass : PtxScalarTy -> PtxRegClass
-ptxScalarRegClass = regClass . ptxScalarInfo
+public export ptxScalarRegClass : PtxScalarTy -> PtxRegClass; ptxScalarRegClass = regClass . ptxScalarInfo
+public export ptxScalarMemTy    : PtxScalarTy -> String;      ptxScalarMemTy    = memTy . ptxScalarInfo
+public export ptxScalarShift    : PtxScalarTy -> Nat;         ptxScalarShift    = shift . ptxScalarInfo
+public export ptxScalarBytes    : PtxScalarTy -> Nat;         ptxScalarBytes    = byteWidth . ptxScalarInfo
 
-public export
-ptxScalarMemTy : PtxScalarTy -> String
-ptxScalarMemTy = memTy . ptxScalarInfo
+public export ptxIntSuffix : Width -> Signedness -> String
+ptxIntSuffix W64 Signed = ".s64"; ptxIntSuffix W64 Unsigned = ".u64"
+ptxIntSuffix _   Signed = ".s32"; ptxIntSuffix _   Unsigned = ".u32"
 
-public export
-ptxIntSuffix : Width -> Signedness -> String
-ptxIntSuffix W64 Signed   = ".s64"
-ptxIntSuffix W64 Unsigned = ".u64"
-ptxIntSuffix _   Signed   = ".s32"
-ptxIntSuffix _   Unsigned = ".u32"
+public export ptxBitSuffix : Width -> String
+ptxBitSuffix W64 = ".b64"; ptxBitSuffix _ = ".b32"
 
-public export
-ptxBitSuffix : Width -> String
-ptxBitSuffix W64 = ".b64"
-ptxBitSuffix _   = ".b32"
+public export isHalfFloat : PtxFloatTy -> Bool
+isHalfFloat PF16 = True; isHalfFloat PBF16 = True; isHalfFloat _ = False
 
-public export
-isHalfFloat : PtxFloatTy -> Bool
-isHalfFloat PF16  = True
-isHalfFloat PBF16 = True
-isHalfFloat _     = False
+public export ptxFloatSuffix : PtxFloatTy -> String
+ptxFloatSuffix PF64 = ".f64"; ptxFloatSuffix _ = ".f32"
 
-public export
-ptxFloatSuffix : PtxFloatTy -> String
-ptxFloatSuffix PF64 = ".f64"
-ptxFloatSuffix _    = ".f32"
+public export ptxScalarArithTy : PtxScalarTy -> String
+ptxScalarArithTy PSBool = ".pred"; ptxScalarArithTy (PSInt w s) = ptxIntSuffix w s; ptxScalarArithTy (PSFloat ft) = ptxFloatSuffix ft
 
-public export
-ptxScalarArithTy : PtxScalarTy -> String
-ptxScalarArithTy PSBool       = ".pred"
-ptxScalarArithTy (PSInt w s)  = ptxIntSuffix w s
-ptxScalarArithTy (PSFloat ft) = ptxFloatSuffix ft
-
-public export
-ptxScalarMoveTy : PtxScalarTy -> String
-ptxScalarMoveTy PSBool        = ".pred"
-ptxScalarMoveTy (PSInt W64 _) = ".b64"
-ptxScalarMoveTy (PSInt _ _)   = ".b32"
-ptxScalarMoveTy (PSFloat ft)  = ptxFloatSuffix ft
-
-public export
-ptxScalarShift : PtxScalarTy -> Nat
-ptxScalarShift = shift . ptxScalarInfo
-
-public export
-ptxScalarBytes : PtxScalarTy -> Nat
-ptxScalarBytes = byteWidth . ptxScalarInfo
+public export ptxScalarMoveTy : PtxScalarTy -> String
+ptxScalarMoveTy PSBool = ".pred"; ptxScalarMoveTy (PSInt W64 _) = ".b64"; ptxScalarMoveTy (PSInt _ _) = ".b32"; ptxScalarMoveTy (PSFloat ft) = ptxFloatSuffix ft
 
 isI64Min : Width -> Signedness -> Integer -> Bool
 isI64Min W64 Signed raw = interpBits W64 Signed raw == (-9223372036854775808)
@@ -437,26 +395,19 @@ formatPtxBindingPlan bp =
   let (bx, by, bz) = bp.blockDim
       (gx, gy, gz) = bp.gridRule
       hdrLine = "// @idris-ptx-binding entry=" ++ bp.entryName
-                ++ " arch=" ++ ptxArch bp.tier
-                ++ " ptx=" ++ ptxIsa bp.tier
-                ++ " profile=" ++ show (ProfPtx bp.tier)
-                ++ " status=emitted dir=reqntid"
+                ++ " arch=" ++ ptxArch bp.tier ++ " ptx=" ++ ptxIsa bp.tier
+                ++ " profile=" ++ show (ProfPtx bp.tier) ++ " status=emitted dir=reqntid"
                 ++ " block=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
                 ++ " grid=(" ++ show gx ++ "," ++ show gy ++ "," ++ show gz ++ ")"
                 ++ " smem_static=" ++ show bp.staticSharedBytes ++ "B"
                 ++ " smem_dyn=" ++ show bp.optInDynamicSharedBytes ++ "B"
                 ++ " smem_opt_in=" ++ (if bp.optInDynamicSmem then "true" else "false")
-                ++ " tmem_cols=" ++ show bp.tmemCols
-                ++ " vec_align=" ++ show bp.vectorAlignBytes ++ "B"
-                ++ " rem=" ++ show bp.remainderMode
-                ++ " reg_cap=" ++ show bp.maxRegsPerThread
+                ++ " tmem_cols=" ++ show bp.tmemCols ++ " vec_align=" ++ show bp.vectorAlignBytes ++ "B"
+                ++ " rem=" ++ show bp.remainderMode ++ " reg_cap=" ++ show bp.maxRegsPerThread
                 ++ " " ++ formatPtxArithmetic bp.remainderMode
-      pLines = map (\p => "// @idris-ptx-param " ++ show p) bp.params
-  in fastUnlines (hdrLine :: pLines)
+  in fastUnlines (hdrLine :: map (\p => "// @idris-ptx-param " ++ show p) bp.params)
 
-public export
-Show PtxBindingPlan where
-  show = formatPtxBindingPlan
+public export Show PtxBindingPlan where show = formatPtxBindingPlan
 
 -- 4. Pure PTX Kernel Emitter State & Instruction Combinators
 
@@ -516,43 +467,21 @@ public export rF32 : PtxState -> (String, PtxState); rF32 = allocS RC_F32
 public export rB32 : PtxState -> (String, PtxState); rB32 = allocS RC_B32
 public export rB16 : PtxState -> (String, PtxState); rB16 = allocS RC_B16
 
-public export
-hex32 : Bits32 -> String
-hex32 w = "0x" ++ hexPad 8 (cast w)
-
-public export
-bindP : UOpId -> String -> PtxState -> PtxState
-bindP u r st = { varMap := SM.insert u (BoundReg r) st.varMap } st
-
-public export
-markUnitEmittedP : UOpId -> PtxState -> PtxState
-markUnitEmittedP u st = { varMap := SM.insert u BoundUnit st.varMap } st
+public export hex32 : Bits32 -> String; hex32 w = "0x" ++ hexPad 8 (cast w)
+public export bindP : UOpId -> String -> PtxState -> PtxState; bindP u r st = { varMap := SM.insert u (BoundReg r) st.varMap } st
+public export markUnitEmittedP : UOpId -> PtxState -> PtxState; markUnitEmittedP u st = { varMap := SM.insert u BoundUnit st.varMap } st
+public export isEmittedP : PtxState -> UOpId -> Bool; isEmittedP st u = isJust (SM.lookup u st.varMap)
+public export op2 : String -> String -> String -> PtxState -> PtxState; op2 opc a b = insn (opc ++ " " ++ a ++ ", " ++ b ++ ";")
+public export op3 : String -> String -> String -> String -> PtxState -> PtxState; op3 opc a b c = insn (opc ++ " " ++ a ++ ", " ++ b ++ ", " ++ c ++ ";")
+public export selp : String -> String -> String -> String -> String -> PtxState -> PtxState
+selp ty dst tVal fVal pred = insn ("selp" ++ ty ++ " " ++ dst ++ ", " ++ tVal ++ ", " ++ fVal ++ ", " ++ pred ++ ";")
+public export mov : String -> String -> String -> PtxState -> PtxState; mov ty dst src = op2 ("mov" ++ ty) dst src
 
 public export
 lookupRegP : PtxState -> UOpId -> Either PtxFault String
 lookupRegP st u = case SM.lookup u st.varMap of
   Just (BoundReg r) => Right r
   _ => Left (PtxRegister u)
-
-public export
-isEmittedP : PtxState -> UOpId -> Bool
-isEmittedP st u = isJust (SM.lookup u st.varMap)
-
-public export
-op2 : String -> String -> String -> PtxState -> PtxState
-op2 opc a b = insn (opc ++ " " ++ a ++ ", " ++ b ++ ";")
-
-public export
-op3 : String -> String -> String -> String -> PtxState -> PtxState
-op3 opc a b c = insn (opc ++ " " ++ a ++ ", " ++ b ++ ", " ++ c ++ ";")
-
-public export
-selp : String -> String -> String -> String -> String -> PtxState -> PtxState
-selp ty dst tVal fVal pred = insn ("selp" ++ ty ++ " " ++ dst ++ ", " ++ tVal ++ ", " ++ fVal ++ ", " ++ pred ++ ";")
-
-public export
-mov : String -> String -> String -> PtxState -> PtxState
-mov ty dst src = op2 ("mov" ++ ty) dst src
 
 public export
 cvt64 : String -> PtxState -> (String, PtxState)

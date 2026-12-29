@@ -655,14 +655,18 @@ emitOnlineVocabStage1Mma plan vp st1 =
 
 mmaContractComment : MetalMmaPlanInfo p -> String
 mmaContractComment plan =
-  "// idris-mma-contract: in=" ++ show plan.contr.inputFormat
-  ++ " acc=" ++ matrixTy (accumulatorType plan.contr.valid.numeric.accum)
-  ++ " out=" ++ show plan.contr.desc.outTy
-  ++ " policy=" ++ show plan.contr.valid.numeric.accum
-  ++ " contract=" ++ fpContractName plan.contr.desc.fpContract
-  ++ case plan.kindPlan of
-       KindOnlineVocabStage1 v => " chunk=" ++ fpContractName v.chunkLaw
-       _ => ""
+  let accTy = accumulatorType plan.contr.valid.numeric.accum
+      accFmt = case plan.contr.engine of
+                 Metal4CoopMatrix _ _ => "tensor_coop_" ++ mslType accTy
+                 _                    => matrixTy accTy
+  in "// idris-mma-contract: in=" ++ show plan.contr.inputFormat
+     ++ " acc=" ++ accFmt
+     ++ " out=" ++ show plan.contr.desc.outTy
+     ++ " policy=" ++ show plan.contr.valid.numeric.accum
+     ++ " contract=" ++ fpContractName plan.contr.desc.fpContract
+     ++ case plan.kindPlan of
+          KindOnlineVocabStage1 v => " chunk=" ++ fpContractName v.chunkLaw
+          _ => ""
 
 export
 emitMetalMma : {0 p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
