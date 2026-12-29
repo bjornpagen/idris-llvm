@@ -42,7 +42,7 @@ runCompiler budget cwd args = do
   msg <- diagnostic res
   pure (Right (res.status, msg))
 
-writeChain : String -> String -> List String -> String -> List String -> String -> String -> IO ()
+writeChain : String -> String -> List String -> List String -> String -> String -> String -> IO ()
 writeChain dir leafVal viaLines mainHead subject expectVal action = do
   writeStr (dir ++ "/Leaf.idr")
     (unlines ["module Leaf", "public export", "value : Nat", "value = " ++ leafVal])
