@@ -308,10 +308,10 @@ total
 0 callMode : (q : RigCount) -> (k : Nat) -> parameter q (Whole (TClosure k)) = (TClosure k, Owned)
 callMode _ _ = Refl
 
-lookupPmDef : {auto c : Ref Ctxt Defs} -> Name -> Core (Maybe (GlobalDef, (pmArgs : Scope ** Body pmArgs)))
+lookupPmDef : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+              Name -> Core (Maybe (GlobalDef, (pmArgs : Scope ** Body pmArgs)))
 lookupPmDef fullN = do
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
+  Just (gd ** _) <- resolveDeclW fullN | Nothing => pure Nothing
   PMDef _ pmArgs body <- pure gd.definition | _ => pure Nothing
   pure (Just (gd, (pmArgs ** body)))
 
@@ -399,8 +399,8 @@ data WrapperField : Type where
 singleCtorTCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                  Name -> Nat -> Core (Maybe (Name, Nat, List (Nat, Nat), WrapperField, Maybe WrapperField))
 singleCtorTCon fullN extraFields = do
-  defs <- get Ctxt
-  Just (TCon arity paramPos _ fl _ (Just [dcon]) _) <- lookupDefExact fullN defs.gamma | _ => pure Nothing
+  Just (tgd ** _) <- resolveDeclW fullN | Nothing => pure Nothing
+  TCon arity paramPos _ fl _ (Just [dcon]) _ <- pure tgd.definition | _ => pure Nothing
   False <- pure (fl.external || NatSet.size paramPos /= arity) | True => pure Nothing
   Just (DeclaredCtor fullD _ dArity _ cTy _) <- constructorDecl dcon | _ => pure Nothing
   True <- pure (dArity == arity + extraFields) | False => pure Nothing
@@ -794,8 +794,7 @@ lookupIOBindFnVisited visited rawF = do
 
     compute : Name -> Core (Maybe IOBindSpec)
     compute fullF = do
-      defs <- get Ctxt
-      Just gdef <- lookupCtxtExact fullF defs.gamma | Nothing => pure Nothing
+      Just (gdef ** _) <- resolveDeclW fullF | Nothing => pure Nothing
       if !(primitiveIOBind fullF gdef) then pure (Just (MkIOBindSpec 2 Nothing)) else do
         PMDef _ pmArgs body <- pure gdef.definition | _ => pure Nothing
         let ar = length pmArgs
@@ -899,19 +898,6 @@ transportPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState wo
                    FC -> ClosedTerm -> Core (Either FrontErr ClosedTerm)
 transportPayload fc raw = normaliseHead raw >>= payloadAt fc id (\t, _ => ok t)
 
--- Run every check, but keep the proofs (including index transports) at
--- quantity zero all the way to the sealed constructor layout.
-certified : {0 p : Type} -> (0 evidence : p) -> Core (Either FrontErr (Proven p))
-certified evidence = ok (Because evidence)
-
-checkLeaves : {0 p : ClosedTerm -> Type} ->
-              ((t : ClosedTerm) -> Core (Either FrontErr (Proven (p t)))) ->
-              (ts : List ClosedTerm) -> Core (Either FrontErr (Proven (All p ts)))
-checkLeaves _ [] = certified []
-checkLeaves check (t :: ts) =
-  bindL (check t) $ \(Because hd) =>
-  bindL (checkLeaves check ts) $ \(Because tl) => certified (hd :: tl)
-
 mutual
   lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Representation
   lowerTypeFnUnion fc fn args origTy = do
@@ -970,347 +956,22 @@ mutual
           Left e    => failE e
           Right rep => map (physical rep ::) <$> force rest
 
-  checkBoolEq : (b : Bool) -> Either (b = False) (b = True)
-  checkBoolEq False = Left Refl
-  checkBoolEq True  = Right Refl
-
-  checkMaybeEq : (m : Maybe a) -> Either (m = Nothing) (Subset a (\v => m = Just v))
-  checkMaybeEq Nothing  = Left Refl
-  checkMaybeEq (Just v) = Right (Element v Refl)
-
-  %inline
-  observed : (v : a) -> Subset a (\x => v = x)
-  observed v = Element v Refl
-
-  resolveTyConHeadW : {0 world : CheckedWorld} -> (raw : ClosedTerm) ->
-                      LowerM {world} (Maybe (tgd : GlobalDef ** tdecl : Declaration world tgd ** args : List ClosedTerm ** HeadDecl world raw args tdecl))
-  resolveTyConHeadW raw = do
-    st <- get LSt
-    let f : (tm : ClosedTerm) -> Core (Maybe (tgd : GlobalDef ** tdecl : Declaration world tgd ** args : List ClosedTerm ** HeadDecl world tm args tdecl))
-        f = replace {p = \w => (tm : ClosedTerm) -> Core (Maybe (tgd : GlobalDef ** tdecl : Declaration w tgd ** args : List ClosedTerm ** HeadDecl w tm args tdecl))}
-                    st.worldEq (resolveTyConHead st.checkedWorld)
-    Right <$> f raw
-
-  stepAppliedAliasW : {0 world : CheckedWorld} -> (raw : ClosedTerm) ->
-                      LowerM {world} (AliasStepResult world raw)
-  stepAppliedAliasW raw = do
-    st <- get LSt
-    let f : (tm : ClosedTerm) -> Core (AliasStepResult world tm)
-        f = replace {p = \w => (tm : ClosedTerm) -> Core (AliasStepResult w tm)}
-                    st.worldEq (stepAppliedAlias st.checkedWorld)
-    Right <$> f raw
-
-  -- An open case function is not itself a rigid head. Exclusion needs a
-  -- checked, nonempty split at the same index and a clash on every leaf.
-  branchConflict : {0 world : CheckedWorld} -> (ty : ClosedTerm) -> (keyArgs : List ClosedTerm) ->
-                   LowerM {world} (Maybe (CtorConflict world ty keyArgs))
-  branchConflict {world} ty keyArgs = go (ctorAliasPairs ty keyArgs) (\prf => prf)
-    where
-      go : (pairs : List (ClosedTerm, ClosedTerm)) ->
-           (0 embed : {0 p : (ClosedTerm, ClosedTerm)} -> Elem p pairs -> Elem p (ctorAliasPairs ty keyArgs)) ->
-           Core (Either FrontErr (Maybe (CtorConflict world ty keyArgs)))
-      go [] _ = ok Nothing
-      go ((lhs, rhs) :: rest) embed =
-        let more = \_ => go rest (\prf => embed (There prf))
-        in case lhs of
-          Erased {} => more ()
-          _ => bindL (stepAppliedAliasW lhs) $ \case
-            AliasBranch _ _ (x :: xs) split => case checkBoolEq (all (\leaf => rigidConflict leaf rhs) (x :: xs)) of
-              Right clash => ok (Just (ConflictBranches (embed Here) split clash))
-              Left _ => more ()
-            _ => more ()
-
-  -- The layout key opens aliases under nested type constructors. Replay a
-  -- single reduction at the conflicting argument and lift its proof back
-  -- through exactly those applications, retaining every sibling argument.
-  stepConflict : {0 world : CheckedWorld} -> {0 gd : GlobalDef} ->
-                 (raw : ClosedTerm) -> (decl : Declaration world gd) -> (args : List ClosedTerm) ->
-                 HeadDecl world raw args decl -> List ClosedTerm ->
-                 LowerM {world} (Maybe (next : ClosedTerm ** AliasStep world raw next))
-  stepConflict raw decl args hd keys = case clash 0 args keys of
-    Nothing => ok Nothing
-    Just (idx, target) => case checkMaybeEq (getAt idx args) of
-      Left _ => ok Nothing
-      Right (Element arg atIdx) =>
-        let liftStep : (next : ClosedTerm ** AliasStep world arg next) ->
-                       (next : ClosedTerm ** AliasStep world raw next)
-            liftStep (next ** step) = stepAliasArg raw decl args hd idx next atIdx step
-        in bindL (stepAppliedAliasW arg) $ \case
-          AliasReduced _ _ next step => ok (Just (liftStep (next ** step)))
-          AliasNotFunc => case tyConHead target of
-            Just (tn, subKeys) => bindL (resolveTyConHeadW arg) $ \case
-              Just (_ ** sub ** subArgs ** subHd) =>
-                if declarationName sub == tn
-                  then bindL (stepConflict arg sub subArgs subHd subKeys) (ok . map liftStep)
-                  else ok Nothing
-              Nothing => ok (map liftStep (stepNominalEta arg target))
-            Nothing => ok Nothing
-          _ => ok Nothing
-    where
-      clash : Nat -> List ClosedTerm -> List ClosedTerm -> Maybe (Nat, ClosedTerm)
-      clash i (a :: as) (k :: ks) = if nominalConflict a k then Just (i, k) else clash (S i) as ks
-      clash _ _ _ = Nothing
-
-  resolveNamedDeclW : {0 world : CheckedWorld} -> (nm : Name) ->
-                      LowerM {world} (Maybe (gd : GlobalDef ** decl : Declaration world gd ** NamedDecl world nm decl))
-  resolveNamedDeclW nm = do
-    st <- get LSt
-    let f : (n : Name) -> Core (Maybe (gd : GlobalDef ** decl : Declaration world gd ** NamedDecl world n decl))
-        f = replace {p = \w => (n : Name) -> Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** NamedDecl w n decl))}
-                    st.worldEq (resolveNamedDecl st.checkedWorld)
-    Right <$> f nm
-
-  -- Proof-carrying nested sequence canonicalization mirroring `canonicalizeSeqType`
-  -- using exact `DeclHandle world` identity (never `Eq Name` / `DecEq Name`).
-  certifySeqCanon : {0 world : CheckedWorld} -> FC -> (raw : ClosedTerm) ->
-                    LowerM {world} (Subset ClosedTerm (\canon => SeqCanon world raw canon))
-  certifySeqCanon fc raw = bindL (resolveTyConHeadW raw) $ \case
-    Nothing => ok (Element raw SeqCanonId)
-    Just (tgd ** tdecl ** args ** hd) => case args of
-      [a] => case checkBoolEq (isListDecl tdecl) of
-        Right isList =>
-          bindL (certifySeqCanon fc a) $ \(Element inner innerPrf) =>
-            ok (Element _ (SeqCanonList {fc} hd isList innerPrf))
-        Left _ => ok (Element raw SeqCanonId)
-      [a, n] => do
-        Right (Just cert) <- discoverSequenceCertByDecl tgd tdecl
-          | Left rej => failE (refuseSequenceRep fc rej)
-          | Right Nothing => ok (Element raw SeqCanonId)
-        case checkBoolEq (isExactListName seqListN) of
-          Left _ => failE (refuse RefType fc "missing canonical List name" "report internal sum layout mismatch")
-          Right listOk =>
-            bindL (certifySeqCanon fc a) $ \(Element inner innerPrf) =>
-              ok (Element _ (SeqCanonSeq {fc} {listTy = seqListN} hd cert listOk innerPrf))
-      _ => ok (Element raw SeqCanonId)
-
-  -- One-shot certification of a lowered field domain against `SumRegistry world`.
-  certifyField : {0 world : CheckedWorld} -> (bMap : IntMap ClosedTerm) ->
-                 List Name -> List (Either (List KeyNode) (DeclHandle world), List (List KeyNode)) ->
-                 (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
-                 (fDom : ClosedTerm) -> (fTy : Ty) -> LowerM {world} (Proven (FieldEvidence world reg bMap pos fDom fTy))
-  certifyField bMap seen seenAliases reg tbl fc pos fDom fTy =
-    let failEv : {0 t : Ty} -> String -> Core (Either FrontErr (Proven (FieldEvidence world reg bMap pos fDom t)))
-        failEv why = failE (refuse RefType fc ("cannot certify constructor field layout (" ++ why ++ "): " ++ show fDom ++ " -> " ++ show fTy)
-                              "report internal sum layout mismatch")
-        asSum : (sid : Nat) -> (0 fTyEq : fTy = TSum sid) -> (canon : ClosedTerm) ->
-                (0 projected : SeqCanon world fDom canon) -> Maybe (Proven (FieldEvidence world reg bMap pos fDom fTy))
-        asSum sid fTyEq canon projected = do
-          Right (Element (tn, args) headEq) <- pure (checkMaybeEq (tyConHead canon)) | Left _ => Nothing
-          Right regOk <- pure (checkBoolEq (nominalMatches reg sid tn args)) | Left _ => Nothing
-          Just (Because (rewrite fTyEq in FieldSum projected headEq regOk))
-        trySeqOrSum : (sid : Nat) -> (0 same : fTy = TSum sid) ->
-                      Core (Maybe (Proven (FieldEvidence world reg bMap pos fDom fTy)))
-        trySeqOrSum sid same = do
-          Nothing <- pure (asSum sid same fDom SeqCanonId) | hit => pure hit
-          Right (Element canon projected) <- certifySeqCanon fc fDom | Left _ => pure Nothing
-          pure (asSum sid same canon projected)
-        tryWrapper : Core (Either FrontErr (Proven (FieldEvidence world reg bMap pos fDom fTy)))
-        tryWrapper = bindL (resolveTyConHeadW fDom) $ \case
-          Nothing => failEv "unrecognized field domain"
-          Just (tgd ** tdecl ** args ** thd) =>
-            let tn = declarationName tdecl
-            in if elem tn seen then failEv "cyclic wrapper field" else
-              case checkMaybeEq (isSingleCtorTCon tgd.definition) of
-                Left _ => failEv "not a single-constructor wrapper"
-                Right (Element dcon singleEq) => bindL (resolveNamedDeclW dcon) $ \case
-                  Nothing => failEv "unknown wrapper DCon"
-                  Just (dgd ** ddecl ** dcOk) =>
-                    let trySlots : List Nat -> Core (Either FrontErr (Proven (FieldEvidence world reg bMap pos fDom fTy)))
-                        trySlots [] = failEv "no matching wrapper field slot"
-                        trySlots (sl :: sls) = case checkMaybeEq (nthLiveFieldDomain dgd.type args sl) of
-                          Left _ => trySlots sls
-                          Right (Element unwrapped slotOk) =>
-                            bindL (certifyField bMap (tn :: seen) seenAliases reg tbl fc pos unwrapped fTy) $ \(Because innerEv) =>
-                              certified (FieldWrapper tdecl thd singleEq ddecl dcOk slotOk innerEv)
-                    in trySlots [0, 1, 2, 3]
-        tryUndelayed : Core (Either FrontErr (Proven (FieldEvidence world reg bMap pos fDom fTy)))
-        tryUndelayed = case observed fTy of
-          Element (TSum sid) sumEq => trySeqOrSum sid sumEq >>= \case
-            Just ev => ok ev
-            Nothing => do
-              Just info <- pure (lookupSumInfoReg sid reg) | Nothing => failEv "unknown sum"
-              Nominal keys <- pure info.origin | _ => tryWrapper
-              Right (Just (_ ** decl ** args ** hd)) <- resolveTyConHeadW fDom
-                | _ => failEv "unrecognized field domain"
-              True <- pure (info.tyName == declarationName decl) | False => tryWrapper
-              let key = (Right (declarationHandle decl), map termKey args)
-              False <- pure (elem key seenAliases) | True => failEv "cyclic nominal argument"
-              bindL (stepConflict fDom decl args hd keys) $ \case
-                Nothing => failEv "nominal sum argument mismatch"
-                Just (next ** step) =>
-                  bindL (certifyField bMap seen (key :: seenAliases) reg tbl fc pos next fTy) $ \(Because innerEv) =>
-                    certified (FieldFuncAlias step innerEv)
-          _ => tryWrapper
-        tryFallback : Core (Either FrontErr (Proven (FieldEvidence world reg bMap pos fDom fTy)))
-        tryFallback = case observed (stripWrap fDom) of
-          Element (TDelayed _ _ inner) delEq => case fTy of
-            TMemo innerTy =>
-              bindL (certifyField bMap seen seenAliases reg tbl fc pos inner innerTy) $ \(Because innerEv) =>
-                certified (FieldDelayed delEq innerEv)
-            _ => tryUndelayed
-          _ => tryUndelayed
-        common : (ls : List ClosedTerm) -> (0 split : AliasUnion world fDom ls) ->
-                 Core (Either FrontErr (Proven (FieldEvidence world reg bMap pos fDom fTy)))
-        common [] _ = failEv "empty alias expansion"
-        common ls@(_ :: _) split =
-          bindL (checkLeaves {p = \leaf => FieldEvidence world reg bMap pos leaf fTy}
-                   (\leaf => certifyField bMap seen seenAliases reg tbl fc pos leaf fTy) ls) $
-            \(Because evs) => certified (FieldFuncCommon split IsNonEmpty evs)
-        certifyLeafUnion : (unionTys : List Ty) -> (leaf : ClosedTerm) ->
-                           Core (Either FrontErr (Proven (t : Ty ** (Elem t unionTys, FieldEvidence world reg bMap pos leaf t))))
-        certifyLeafUnion unionTys leaf = tryAll unionTys (\prf => prf)
-          where
-            tryAll : (us : List Ty) -> (0 embed : {0 t : Ty} -> Elem t us -> Elem t unionTys) ->
-                     Core (Either FrontErr (Proven (t : Ty ** (Elem t unionTys, FieldEvidence world reg bMap pos leaf t))))
-            tryAll [] _ = failE (refuse RefType fc ("no union arm matches leaf " ++ show leaf) "report internal sum layout mismatch")
-            tryAll (u :: us) embed = certifyField bMap seen seenAliases reg tbl fc pos leaf u >>= \case
-              Right (Because ev) => certified (u ** (embed Here, ev))
-              Left _ => tryAll us (\prf => embed (There prf))
-    in case checkMaybeEq (domainPrimTy fDom) of
-      Right (Element pTy okEq) => case decEqTy pTy fTy of
-        Yes Refl => certified (FieldPrim okEq)
-        No _     => failEv ("primitive mismatch, expected " ++ show pTy)
-      Left _ => case checkMaybeEq (isFinDomain fDom) of
-        Right (Element mBnd finEq) => case checkBoolEq (maybe (isFinLikeTy fTy) (\b => fTy == finTyForBound b) mBnd) of
-          Right okB => certified (FieldFin finEq okB)
-          Left _    => failEv "Fin bound mismatch"
-        Left _ => case checkMaybeEq (ioHead fDom) of
-          Right (Element inner ioEq) => case fTy of
-            TClosure cid => case checkMaybeEq (lookupClosHandle cid tbl) of
-              Right (Element h closEq) => case decEqClosBinder h.closBinder (RuntimeBinder TUnit Owned) of
-                Yes bOk => bindL (certifyField bMap seen seenAliases reg tbl fc pos inner h.retTy) $ \(Because retEv) =>
-                             certified (FieldIO ioEq closEq bOk retEv)
-                No _ => failEv "IO closure binder mismatch"
-              Left _ => failEv "missing IO closure handle"
-            _ => tryWrapper
-          Left _ => case checkMaybeEq (containerHead fDom) of
-            Right (Element (False, inner) contEq) => case fTy of
-              TIOArray innerTy => bindL (certifyField bMap seen seenAliases reg tbl fc pos inner innerTy) $ \(Because innerEv) =>
-                certified (FieldContainer contEq innerEv)
-              _ => failEv "ArrayData expected TIOArray"
-            Right (Element (True, inner) contEq) => case fTy of
-              TIORef innerTy => bindL (certifyField bMap seen seenAliases reg tbl fc pos inner innerTy) $ \(Because innerEv) =>
-                certified (FieldContainer contEq innerEv)
-              _ => failEv "Mut expected TIORef"
-            Left _ => case checkBoolEq (isPiTerm (stripWrap fDom)) of
-              Right piEq => case checkBoolEq (isCallableTy reg fTy) of
-                Right callEq => certified (FieldPi piEq callEq)
-                Left _       => failEv "Pi field requires closure or poly sum"
-              Left _ => case checkBoolEq (isTTypeTerm (stripWrap fDom)) of
-                Right tEq => case (checkBoolEq (isNonErasedBound bMap pos), decEqTy fTy TUnit) of
-                  (Right bEq, Yes Refl) => certified (FieldType tEq bEq)
-                  _ => failEv "Type field must be bound non-erased and lower to TUnit"
-                Left _ => bindL (stepAppliedAliasW fDom) $ \case
-                  AliasNotFunc => tryFallback
-                  AliasInvalid why => failEv ("invalid type alias: " ++ why)
-                  AliasReduced h args reduced step =>
-                    let key = (h, map termKey args)
-                    in if elem key seenAliases
-                       then failEv "cyclic type alias"
-                       else bindL (certifyField bMap seen (key :: seenAliases) reg tbl fc pos reduced fTy) $ \(Because innerEv) =>
-                              certified (FieldFuncAlias step innerEv)
-                  AliasNeedArg fdecl args hd idx arg atIdx =>
-                    let key = (Right (declarationHandle fdecl), map termKey args)
-                    in if elem key seenAliases
-                       then failEv "cyclic type alias argument"
-                       else bindL (stepAppliedAliasW arg) $ \case
-                         AliasReduced _ _ arg' innerStep =>
-                           let (reduced ** lifted) = stepAliasArg fDom fdecl args hd idx arg' atIdx innerStep
-                           in bindL (certifyField bMap seen (key :: seenAliases) reg tbl fc pos reduced fTy) $ \(Because innerEv) =>
-                                certified (FieldFuncAlias lifted innerEv)
-                         _ => failEv "stuck type alias argument"
-                  AliasBranch h args leaves uStep =>
-                    let key = (Right h, map termKey args)
-                    in if elem key seenAliases
-                       then failEv "cyclic branching type alias"
-                       else case observed fTy of
-                         Element (TSum sid) sumEq => case lookupSumInfoReg sid reg of
-                           Just sinfo =>
-                             let unionTys = map (\ci => case ci.fieldTys of [t] => t; _ => TUnit) sinfo.ctors
-                             in case checkBoolEq (unionMatches reg sid sinfo.tyName unionTys) of
-                               Right regOk =>
-                                 bindL (checkLeaves {p = \leaf => (t : Ty ** (Elem t unionTys, FieldEvidence world reg bMap pos leaf t))}
-                                          (certifyLeafUnion unionTys) leaves) $ \(Because leafEvs) =>
-                                   certified (rewrite sumEq in FieldFuncUnion uStep regOk leafEvs)
-                               Left _ => common leaves uStep
-                           Nothing => common leaves uStep
-                         _ => common leaves uStep
-
-  certifyTelescope : {0 world : CheckedWorld} -> (bMap : IntMap ClosedTerm) ->
-                     (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
-                     {0 vs : Scope} -> (sub : SubstEnv vs []) ->
-                     (tm : Term vs) -> (fts : List Ty) ->
-                     LowerM {world} (Proven (TelescopeFields world reg bMap pos sub tm fts))
-  -- A trailing proof is a binder even after the last physical field.
-  certifyTelescope bMap reg tbl fc pos sub (Bind _ _ (Pi _ rig _ dom) sc) fields =
-    case checkBoolEq (isErased rig) of
-      Right erEq =>
-        bindL (certifyTelescope bMap reg tbl fc (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc fields) $ \(Because tl) =>
-          certified (TFieldsSkip erEq tl)
-      Left liveEq => case fields of
-        [] => failE (refuse RefType fc "constructor telescope has more live fields than lowered layout" "report internal sum layout mismatch")
-        fTy :: rest =>
-          bindL (certifyField bMap [] [] reg tbl fc pos (instantiateAll sub dom) fTy) $ \(Because fEv) =>
-          bindL (certifyTelescope bMap reg tbl fc (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest) $ \(Because tl) =>
-            certified (TFieldsLive liveEq fEv tl)
-  certifyTelescope _ _ _ fc _ _ tm [] = case checkBoolEq (isPiTerm tm) of
-    Left noMore => certified (TFieldsDone noMore)
-    Right _ => failE (refuse RefType fc "constructor telescope has more live fields than lowered layout" "report internal sum layout mismatch")
-  certifyTelescope _ _ _ fc _ _ _ (_ :: _) =
-    failE (refuse RefType fc "constructor telescope ended before lowered field list" "report internal sum layout mismatch")
-
-  certifyCtor : {0 world : CheckedWorld} -> (reg : SumRegistry world) -> ClosTable -> FC ->
-                (keyArgs : List ClosedTerm) -> (dc : Name) -> Maybe (List Ty) ->
-                LowerM {world} (CtorEvidence world reg keyArgs dc)
-  certifyCtor reg tbl fc keyArgs dc mSpec = bindL (resolveNamedDeclW dc) $ \case
-    Nothing => failE (refuse RefUnsupported fc ("missing data constructor declaration " ++ show dc) "ensure all imported data constructors are available")
-    Just (cgd ** cdecl ** dcOk) => do
-      let Element (DCon _ car _) dconEq = observed cgd.definition
-        | _ => failE (refuse RefType fc ("expected DCon declaration for " ++ show dc) "ensure constructor belongs to checked world")
-      st <- get LSt
-      let observe = withWorldEq st
-            {p = \w => (d : Declaration w cgd) -> Subset ClosedTerm (\t => declarationSpine w d = t)}
-            (\d => Element (declarationSpine st.checkedWorld d) Refl)
-          Element ty spine = observe cdecl
-      case checkMaybeEq (bindCtorIndices ty keyArgs) of
-        Left clashEq => case mSpec of
-          Nothing => ok (CtorEvImpossible car cdecl dcOk dconEq spine (ConflictIndices clashEq))
-          Just _ => failE (refuse RefType fc ("constructor index mismatch for " ++ show dc) "report internal sum layout mismatch")
-        Right (Element bMap boundOk) => case mSpec of
-          Nothing => case findElem (uncurry rigidConflict) (instCtorEqWitnesses bMap ty) of
-            Just ((lhs, rhs) ** (hasEq, clashEq)) =>
-              ok (CtorEvImpossible car cdecl dcOk dconEq spine (ConflictEqWitness boundOk hasEq clashEq))
-            Nothing => bindL (branchConflict ty keyArgs) $ \case
-              Just contra => ok (CtorEvImpossible car cdecl dcOk dconEq spine contra)
-              Nothing => failE (refuse RefType fc ("cannot construct total conflict proof for impossible constructor " ++ show dc)
-                                  "check GADT index contradiction proof")
-          Just fts => do
-            let Element mask maskEq = observed (ctorErasedMask ty)
-            Yes arityOk <- pure (decEq (length mask) car)
-              | No _ => failE (refuse RefType fc ("constructor arity mismatch for " ++ show dc) "report internal sum layout mismatch")
-            bindL (certifyTelescope bMap reg tbl fc 0 [] ty fts) $ \(Because telPrf) =>
-              ok (CtorEvLive car cdecl dcOk dconEq spine mask (sym maskEq) arityOk boundOk fts telPrf)
-
-  certifyAllCtors : {0 world : CheckedWorld} -> (reg : SumRegistry world) -> ClosTable -> FC ->
-                    (keyArgs : List ClosedTerm) -> (dcons : List Name) ->
-                    All (\_ => Maybe (List Ty)) dcons ->
-                    LowerM {world} (All (CtorEvidence world reg keyArgs) dcons)
-  certifyAllCtors _ _ _ _ [] [] = ok []
-  certifyAllCtors reg tbl fc keyArgs (dc :: dcs) (mSpec :: rest) =
-    bindL (certifyCtor reg tbl fc keyArgs dc mSpec) $ \hd =>
-    bindL (certifyAllCtors reg tbl fc keyArgs dcs rest) $ \tl =>
-      ok (hd :: tl)
-
-  -- Lower all constructors in declaration order (may register nested sums into `st.sumReg`),
-  -- then certify every constructor in O(N) lockstep and seal the ONE `SumLayout`.
-  lowerCtorSpecs : FC -> NatSet -> List ClosedTerm -> (dcons : List Name) -> LowerM (All (\_ => Maybe (List Ty)) dcons)
+  -- Lower all constructors in declaration order (may register nested sums into `st.sumReg`).
+  lowerCtorSpecs : FC -> NatSet -> List ClosedTerm -> (dcons : List Name) ->
+                   LowerM (All (\_ => (Nat, Maybe (List Bool, List Ty))) dcons)
   lowerCtorSpecs _ _ _ [] = ok []
   lowerCtorSpecs fc paramPos tyArgs (cn :: cns) = do
-    Just (DeclaredCtor fullC _ _ _ cTy _) <- constructorDecl cn
+    Just (DeclaredCtor fullC _ car _ cTy _) <- constructorDecl cn
       | Nothing => failE (refuse RefUnsupported fc ("missing data constructor " ++ show cn) "ensure all imported data constructors are available")
     mFields <- case !(bindersAt (LayoutIndex fc paramPos) cTy tyArgs) of
-      Nothing   => ok Nothing
-      Just bMap => map Just <$> lowerCtorFields fc fullC bMap cTy
+      Nothing   => ok (car, Nothing)
+      Just bMap =>
+        if any (uncurry rigidConflict) (instCtorEqWitnesses bMap cTy)
+          then ok (car, Nothing)
+          else let mask = ctorErasedMask cTy in
+               if length mask /= car
+                 then failE (refuse RefType fc ("constructor arity mismatch for " ++ show fullC) "report internal sum layout mismatch")
+                 else map (\fts => (car, Just (mask, fts))) <$> lowerCtorFields fc fullC bMap cTy
     bindL (pure mFields) $ \mf => bindL (lowerCtorSpecs fc paramPos tyArgs cns) $ \rest =>
       ok (mf :: rest)
 
@@ -1322,14 +983,14 @@ mutual
       | Nothing => failE (refuse RefUnsupported fc ("unknown type constructor " ++ show fullN)
                             "import the module defining this data type")
     let declName = declarationName tdecl
-    case observed tdef.definition of
-      Element (TCon ar _ _ fl _ (Just dcons) _) tconEq =>
-        case (checkBoolEq fl.external, checkBoolEq (distinctNames dcons)) of
-          (Right _, _) => failE (refuse RefRawPointer fc ("external opaque type " ++ show declName ++ " is not supported")
-                                   "replace external host pointers with algebraic data types")
-          (_, Left _) => failE (refuse RefType fc ("duplicate constructors in " ++ show declName)
-                                  "ensure data constructor names are distinct")
-          (Left closedEq, Right uniqEq) => do
+    case tdef.definition of
+      TCon ar _ _ fl _ (Just dcons) _ =>
+        case (decEq fl.external False, decEq (distinctNames dcons) True) of
+          (No _, _) => failE (refuse RefRawPointer fc ("external opaque type " ++ show declName ++ " is not supported")
+                                "replace external host pointers with algebraic data types")
+          (_, No _) => failE (refuse RefType fc ("duplicate constructors in " ++ show declName)
+                                "ensure data constructor names are distinct")
+          (Yes closedEq, Yes uniqEq) => do
             relPos <- extractHoInstClosed declName rawArgs >>= relevantParamPos declName
             rawKeyArgs <- maskPosList (\i => NatSet.elem i relPos) (maskIndicesClosed True) 0 rawArgs
             keyArgs <- traverse (\a => case a of Erased _ _ => pure a; _ => normaliseHead a) rawKeyArgs
@@ -1337,7 +998,7 @@ mutual
               No _ => failE (refuse RefPolymorphism fc ("wrong type argument count for " ++ show declName)
                                "supply all declared type arguments")
               Yes arOk =>
-                case reserveNominalSum st0.sumReg tdecl tconEq closedEq uniqEq keyArgs arOk of
+                case reserveNominalSum st0.sumReg tdecl Refl closedEq uniqEq keyArgs arOk of
                   Left existing => ok existing
                   Right (sid ** (reg1, pend)) => withinLayout ReserveSum fc declName (map termKey keyArgs) $ do
                     st1 <- get LSt
@@ -1346,19 +1007,18 @@ mutual
                     update LSt { sumReg := reg1 }
                     bindL (lowerCtorSpecs fc relPos keyArgs dcons) $ \specs => do
                       st2 <- get LSt
-                      case checkBoolEq (isPendingAt st2.sumReg sid (declarationName tdecl) keyArgs) of
-                        Left _ => failE (refuse RefType fc ("nominal sum reservation expired for " ++ show declName)
-                                           "report internal sum reservation conflict")
-                        Right stillPending =>
-                          bindL (certifyAllCtors st2.sumReg st2.closTable fc keyArgs dcons specs) $ \evs => do
-                            let (regFin, (cInfos ** _)) = finalizeNominalSum st2.sumReg pend tdecl stillPending dcons Refl evs
-                            if userHook && length (filter (not . isNil . (.fieldTys)) cInfos) > 1
-                              then failE (refuse RefHook fc
-                                     ("in-place hook type " ++ show declName ++ " has more than one constructor with fields")
-                                     "an in-place type may have at most one constructor holding fields")
-                              else do
-                                update LSt { sumReg := regFin }
-                                ok sid
+                      case decEq (isPendingAt st2.sumReg sid (declarationName tdecl) keyArgs) True of
+                        No _ => failE (refuse RefType fc ("nominal sum reservation expired for " ++ show declName)
+                                         "report internal sum reservation conflict")
+                        Yes stillPending => do
+                          let (regFin, cInfos) = finalizeNominalSum st2.sumReg pend tdecl stillPending dcons Refl specs
+                          if userHook && length (filter (not . isNil . (.fieldTys)) cInfos) > 1
+                            then failE (refuse RefHook fc
+                                   ("in-place hook type " ++ show declName ++ " has more than one constructor with fields")
+                                   "an in-place type may have at most one constructor holding fields")
+                            else do
+                              update LSt { sumReg := regFin }
+                              ok sid
       _ => failE (refuse RefUnsupported fc ("expected concrete TCon for " ++ show declName)
                       "ensure type aliases normalize to concrete data types")
 

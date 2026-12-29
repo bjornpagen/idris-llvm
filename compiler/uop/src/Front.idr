@@ -295,40 +295,49 @@ decodeFpContract tbl tm = case stripWrap tm of
     Nothing       => Nothing
   t => decodeFpLit tbl.cFalse tbl.cTrue tbl.cMkFp t
 
+matchConHead : ClosedTerm -> Maybe (Name, Int, Nat, List ClosedTerm)
+matchConHead tm = case unwindApp (stripWrap tm) of
+  (Ref _ (DataCon tag ar) nm, args) => Just (nm, tag, ar, args)
+  _ => Nothing
+
+pickCon : List (AuthCon, List ClosedTerm -> Maybe a) -> ClosedTerm -> Maybe a
+pickCon alts tm = do
+  (nm, tag, ar, args) <- matchConHead tm
+  go nm tag ar args alts
+  where
+    go : Name -> Int -> Nat -> List ClosedTerm -> List (AuthCon, List ClosedTerm -> Maybe a) -> Maybe a
+    go _ _ _ _ [] = Nothing
+    go nm tag ar args ((c, f) :: rest) =
+      if matchesCon nm tag ar c then f args else go nm tag ar args rest
+
 decodeRowExtent : AuthTable -> ClosedTerm -> Maybe RowExtent
-decodeRowExtent tbl tm =
-  case matchAuthCon tbl.appCtor.cFixedRows tm of
-    Just [m] => FixedRows <$> decodeNatTerm tbl.base m
-    _ => case matchAuthCon tbl.appCtor.cArgRows tm of
-      Just [] => Just ArgumentRows
-      _ => Nothing
+decodeRowExtent tbl = pickCon
+  [ (tbl.appCtor.cFixedRows, \case [m] => FixedRows <$> decodeNatTerm tbl.base m; _ => Nothing)
+  , (tbl.appCtor.cArgRows,   \case []  => Just ArgumentRows; _ => Nothing)
+  ]
 
 decodeDensePrec : ApplyCtorAuth -> ClosedTerm -> Maybe DensePrec
 decodeDensePrec a = matchAuthEnum a.precEnum
 
 decodeRhsLayout : AuthTable -> ClosedTerm -> Maybe RhsLayout
-decodeRhsLayout tbl tm =
-  case matchAuthCon tbl.appCtor.cRhsNormal tm of
-    Just [] => Just RhsNormal
-    _ => case matchAuthCon tbl.appCtor.cRhsTransposed tm of
-      Just [] => Just RhsTransposed
-      _ => case matchAuthCon tbl.appCtor.cRhsBlockedN tm of
-        Just [bnTm, _] => do
-          bn <- decodeNatTerm tbl.base bnTm
-          case decEq (isPow2Block bn) True of
-            Yes validBn => Just (RhsBlockedN bn {validBn})
-            No _ => Nothing
-        _ => Nothing
+decodeRhsLayout tbl = pickCon
+  [ (tbl.appCtor.cRhsNormal,     \case [] => Just RhsNormal; _ => Nothing)
+  , (tbl.appCtor.cRhsTransposed, \case [] => Just RhsTransposed; _ => Nothing)
+  , (tbl.appCtor.cRhsBlockedN,   \case
+      [bnTm, _] => do
+        bn <- decodeNatTerm tbl.base bnTm
+        case decEq (isPow2Block bn) True of
+          Yes validBn => Just (RhsBlockedN bn {validBn})
+          No _ => Nothing
+      _ => Nothing)
+  ]
 
 decodeRowResultSpec : ApplyCtorAuth -> ClosedTerm -> Maybe RowResultSpec
-decodeRowResultSpec a tm =
-  case matchAuthCon a.cRawOut tm of
-    Just [] => Just RawRowOut
-    _ => case matchAuthCon a.cScaledOut tm of
-      Just [b] => ScaledRowOut <$> decodeBits64Term b
-      _ => case matchAuthCon a.cBothOut tm of
-        Just [b] => BothRowOut <$> decodeBits64Term b
-        _ => Nothing
+decodeRowResultSpec a = pickCon
+  [ (a.cRawOut,    \case []  => Just RawRowOut; _ => Nothing)
+  , (a.cScaledOut, \case [b] => ScaledRowOut <$> decodeBits64Term b; _ => Nothing)
+  , (a.cBothOut,   \case [b] => BothRowOut <$> decodeBits64Term b; _ => Nothing)
+  ]
 
 decodeKernelConstruction : AuthTable -> ClosedTerm -> Maybe KernelConstruction
 decodeKernelConstruction tbl tm = do
@@ -355,42 +364,33 @@ decodeKernelConstruction tbl tm = do
     _ => Nothing
 
 decodeCpuProfile : AuthTable -> ClosedTerm -> Maybe CpuProfileId
-decodeCpuProfile tbl tm =
-  case matchAuthCon tbl.spcBase.cCpuMac tm of
-    Just [t] => CpuMac <$> matchAuthEnum tbl.tgts.macEnum t
-    _ => case matchAuthCon tbl.spcBase.cCpuIos tm of
-      Just [t] => CpuIos <$> matchAuthEnum tbl.tgts.iosEnum t
-      _ => case matchAuthCon tbl.spcBase.cCpuArm64 tm of
-        Just [t] => CpuArm64 <$> matchAuthEnum tbl.tgts.armEnum t
-        _ => case matchAuthCon tbl.spcBase.cCpuX86 tm of
-          Just [t] => CpuX86 <$> matchAuthEnum tbl.tgts.x86Enum t
-          _ => Nothing
+decodeCpuProfile tbl = pickCon
+  [ (tbl.spcBase.cCpuMac,   \case [t] => CpuMac <$> matchAuthEnum tbl.tgts.macEnum t; _ => Nothing)
+  , (tbl.spcBase.cCpuIos,   \case [t] => CpuIos <$> matchAuthEnum tbl.tgts.iosEnum t; _ => Nothing)
+  , (tbl.spcBase.cCpuArm64, \case [t] => CpuArm64 <$> matchAuthEnum tbl.tgts.armEnum t; _ => Nothing)
+  , (tbl.spcBase.cCpuX86,   \case [t] => CpuX86 <$> matchAuthEnum tbl.tgts.x86Enum t; _ => Nothing)
+  ]
 
 decodeCpuRequest : AuthTable -> ClosedTerm -> Maybe CpuRequest
-decodeCpuRequest tbl tm =
-  case matchAuthCon tbl.spcBase.cCPUArray tm of
-    Just [] => Just CPUArray
-    _ => case matchAuthCon tbl.spcBase.cCPUMatrix tm of
-      Just [m, n] => [| CPUMatrix (decodeNatTerm tbl.base m) (decodeNatTerm tbl.base n) |]
-      _ => Nothing
+decodeCpuRequest tbl = pickCon
+  [ (tbl.spcBase.cCPUArray,  \case []     => Just CPUArray; _ => Nothing)
+  , (tbl.spcBase.cCPUMatrix, \case [m, n] => [| CPUMatrix (decodeNatTerm tbl.base m) (decodeNatTerm tbl.base n) |]; _ => Nothing)
+  ]
 
 decodeGpuProfile : GpuAuth -> ClosedTerm -> Maybe GpuProfileId
-decodeGpuProfile g tm =
-  let metal = \t => case matchAuthCon g.cMetalM2 t of
-        Just [] => Just MetalM2
-        _ => case matchAuthCon g.cMetalFam t of
-          Just [f] => MetalFamily <$> matchAuthEnum g.appleEnum f
-          _ => Nothing
-      ptx = \t => case matchAuthCon g.cPtxSm86 t of
-        Just [] => Just PtxSm86
-        _ => case matchAuthCon g.cPtxBW t of
-          Just [a] => PtxBlackwell <$> matchAuthEnum g.bwEnum a
-          _ => Nothing
-  in case matchAuthCon g.cProfMetal tm of
-    Just [m] => ProfMetal <$> metal m
-    _ => case matchAuthCon g.cProfPtx tm of
-      Just [p] => ProfPtx <$> ptx p
-      _ => Nothing
+decodeGpuProfile g =
+  let metal = pickCon
+        [ (g.cMetalM2,  \case []  => Just MetalM2; _ => Nothing)
+        , (g.cMetalFam, \case [f] => MetalFamily <$> matchAuthEnum g.appleEnum f; _ => Nothing)
+        ]
+      ptx = pickCon
+        [ (g.cPtxSm86, \case []  => Just PtxSm86; _ => Nothing)
+        , (g.cPtxBW,   \case [a] => PtxBlackwell <$> matchAuthEnum g.bwEnum a; _ => Nothing)
+        ]
+  in pickCon
+       [ (g.cProfMetal, \case [m] => ProfMetal <$> metal m; _ => Nothing)
+       , (g.cProfPtx,   \case [p] => ProfPtx <$> ptx p; _ => Nothing)
+       ]
 
 decodeSchedule : AuthTable -> ClosedTerm -> Maybe ContractionSchedule
 decodeSchedule tbl tm = do
@@ -410,37 +410,36 @@ decodeSchedule tbl tm = do
       (decodeNatTerm b spk) (pure tk) (decodeNatTerm b sh) |]
 
 decodePlanRequest : AuthTable -> (p : GpuProfileId) -> ClosedTerm -> Maybe (PlanRequest p)
-decodePlanRequest tbl p tm =
+decodePlanRequest tbl p =
   let sc = tbl.spcSched
       profOk : ClosedTerm -> Maybe ()
       profOk pTm = case stripWrap pTm of
         Erased _ _ => Just ()
         _ => if decodeGpuProfile tbl.gpu pTm == Just p then Just () else Nothing
-  in case matchAuthCon sc.cReqElem tm of
-    Just [pTm] => do profOk pTm; Just ReqElement
-    _ => case matchAuthCon sc.cReqWarp tm of
-      Just [pTm] => do profOk pTm; Just ReqWarpReduce
-      _ => case matchAuthCon sc.cReqGroup tm of
-        Just [pTm, _] => do
-          profOk pTm
-          case decEq (gpuBackend p) BackendMetal of
-            Yes isMetal => Just (ReqGroupReduce {isMetal})
-            No _ => Nothing
-        _ => case matchAuthCon sc.cReqFixed tm of
-          Just [pTm, schedTm] => do profOk pTm; ReqMatrixFixed <$> decodeSchedule tbl schedTm
-          _ => Nothing
+  in pickCon
+       [ (sc.cReqElem,  \case [pTm] => profOk pTm >> Just ReqElement; _ => Nothing)
+       , (sc.cReqWarp,  \case [pTm] => profOk pTm >> Just ReqWarpReduce; _ => Nothing)
+       , (sc.cReqGroup, \case
+           [pTm, _] => do
+             profOk pTm
+             case decEq (gpuBackend p) BackendMetal of
+               Yes isMetal => Just (ReqGroupReduce {isMetal})
+               No _ => Nothing
+           _ => Nothing)
+       , (sc.cReqFixed, \case [pTm, schedTm] => profOk pTm >> (ReqMatrixFixed <$> decodeSchedule tbl schedTm); _ => Nothing)
+       ]
 
 decodeKernelOrder : AuthTable -> ClosedTerm -> Maybe KernelOrder
-decodeKernelOrder tbl tm =
-  case matchAuthCon tbl.spcBase.cRows tm of
-    Just [c, r] => [| Rows (decodeCpuProfile tbl c) (decodeCpuRequest tbl r) |]
-    _ => case matchAuthCon tbl.spcBase.cGrid tm of
-      Just [pTm, reqTm, lawTm] => do
+decodeKernelOrder tbl = pickCon
+  [ (tbl.spcBase.cRows, \case [c, r] => [| Rows (decodeCpuProfile tbl c) (decodeCpuRequest tbl r) |]; _ => Nothing)
+  , (tbl.spcBase.cGrid, \case
+      [pTm, reqTm, lawTm] => do
         p <- decodeGpuProfile tbl.gpu pTm
         req <- decodePlanRequest tbl p reqTm
         law <- decodeFpContract tbl.base lawTm
         Just (Grid p req law)
-      _ => Nothing
+      _ => Nothing)
+  ]
 
 ||| Verify a declaration's type is exactly `(KernelConstruction, KernelOrder)`
 ||| using the authenticated `TyCon` names resolved in `env`.
@@ -461,25 +460,22 @@ extractKernelTerm (MkKernelEnv tbl) rhs = case matchAuthCon tbl.base.cMkPair rhs
   Just [_, _, specTm, ordTm] => [| MkPair (decodeKernelConstruction tbl specTm) (decodeKernelOrder tbl ordTm) |]
   _ => Nothing
 
-findLeaf : ModuleIdent -> String -> List (gd : GlobalDef ** Declaration world gd) ->
-           String -> Either FrontErr (gd : GlobalDef ** Declaration world gd)
-findLeaf mod leaf decls path =
-  let targetNs = miAsNamespace mod
-      isMatch : (gd : GlobalDef ** Declaration world gd) -> Bool
-      isMatch (_ ** d) = case declarationName d of
-        NS ns (UN (Basic ident)) => ns == targetNs && ident.text == leaf
-        _ => False
-      hits = filter isMatch decls in
-  case hits of
-    [one] => Right one
-    []    => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("missing declaration " ++ show mod ++ "." ++ leaf))))
-    _     => Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("ambiguous declaration " ++ show mod ++ "." ++ leaf))))
+ModAuth : Type
+ModAuth = (ModuleIdent, Digest)
 
-requireTyCon : ModuleIdent -> String -> List (gd : GlobalDef ** Declaration world gd) ->
-               String -> Either FrontErr Name
-requireTyCon mod leaf decls path = do
-  (_ ** d) <- findLeaf mod leaf decls path
-  case (declarationDef d).definition of
+findDecl : (w : CheckedWorld) -> ModAuth -> String -> String ->
+           Core (Either FrontErr (gd : GlobalDef ** Declaration w gd))
+findDecl w (mod, key) leaf path = do
+  Just d@(_ ** decl) <- worldModuleDeclaration w mod leaf
+    | Nothing => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("missing or ambiguous declaration " ++ show mod ++ "." ++ leaf)))))
+  if producerKey decl == key
+    then pure (Right d)
+    else pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin ("producer digest mismatch for " ++ show mod ++ "." ++ leaf)))))
+
+requireTyCon : (w : CheckedWorld) -> ModAuth -> String -> String -> Core (Either FrontErr Name)
+requireTyCon w ma@(mod, _) leaf path = do
+  Right (_ ** d) <- findDecl w ma leaf path | Left e => pure (Left e)
+  pure $ case (declarationDef d).definition of
     TCon {} => Right (declarationName d)
     _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin (show mod ++ "." ++ leaf ++ " is not a TyCon"))))
 
@@ -552,12 +548,11 @@ checkConSig (p :: ps) wantRet (Bind _ x (Pi _ q info argTy) scope) =
     && checkConSig ps wantRet scope
 checkConSig _ _ _ = False
 
-requireConSig : ModuleIdent -> String -> List ExpectedParam -> Name ->
-                List (gd : GlobalDef ** Declaration world gd) ->
-                String -> Either FrontErr AuthCon
-requireConSig mod leaf params retTy decls path = do
-  (_ ** d) <- findLeaf mod leaf decls path
-  case (declarationDef d).definition of
+requireConSig : (w : CheckedWorld) -> ModAuth -> String -> List ExpectedParam -> Name ->
+                String -> Core (Either FrontErr AuthCon)
+requireConSig w ma@(mod, _) leaf params retTy path = do
+  Right (_ ** d) <- findDecl w ma leaf path | Left e => pure (Left e)
+  pure $ case (declarationDef d).definition of
     DCon tag ar _ =>
       if checkConSig params retTy (declarationDef d).type
         then Right (MkAuthCon (declarationName d) tag ar)
@@ -593,16 +588,13 @@ record SpecTyAuth where
   tyPlan   : Name
   tyKO     : Name
 
-ModDecls : CheckedWorld -> Type
-ModDecls world = (ModuleIdent, List (gd : GlobalDef ** Declaration world gd))
-
 -- Resolve the exact installed owner before inspecting its declarations.
 -- A test executable and another package with the same exports cannot issue them.
 installed : (w : CheckedWorld) -> String -> String -> List String ->
-            Core (Either FrontErr (ModDecls w))
+            Core (Either FrontErr ModAuth)
 installed w path owner parts =
   let label = showSep "." parts
-      fail : String -> Core (Either FrontErr (ModDecls w))
+      fail : String -> Core (Either FrontErr ModAuth)
       fail = \why => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin (why ++ label)))))
   in case filter (\(m, _, _) => reverse (map (.text) (unsafeUnfoldModuleIdent m)) == parts) (worldProducers w) of
     [] => fail "missing producer module "
@@ -610,165 +602,161 @@ installed w path owner parts =
       False <- pure (m == worldRoot w) | True => fail "root module cannot impersonate producer "
       let InPackage pkg = found | _ => fail "producer is not from an installed package: "
       True <- pure (pkg.name == owner) | False => fail ("unauthorized producer package " ++ pkg.name ++ " for ")
-      ds <- moduleDeclarations w m
-      True <- pure (all (\(_ ** d) => producerKey d == key) ds) | False => fail "producer digest mismatch for "
-      pure (Right (m, ds))
+      pure (Right (m, key))
     _ => fail "ambiguous producer module "
 
-resolveEnum : ModDecls world -> Name -> String -> List (String, a) ->
-              Either FrontErr (List (AuthCon, a))
-resolveEnum (mod, decls) retTy path = traverse (\(leaf, val) => (, val) <$> requireConSig mod leaf [] retTy decls path)
+resolveEnum : (w : CheckedWorld) -> ModAuth -> Name -> String -> List (String, a) ->
+              Core (Either FrontErr (List (AuthCon, a)))
+resolveEnum _ _ _ _ [] = pure (Right [])
+resolveEnum w ma retTy path ((leaf, val) :: rest) = do
+  Right con <- requireConSig w ma leaf [] retTy path | Left e => pure (Left e)
+  Right more <- resolveEnum w ma retTy path rest | Left e => pure (Left e)
+  pure (Right ((con, val) :: more))
 
-buildTyConAuth : ModDecls world -> ModDecls world -> ModDecls world -> ModDecls world ->
-                 String -> Either FrontErr TyConAuth
-buildTyConAuth (mPb, dPb) (mPt, dPt) (mOp, dOp) (mAp, dAp) path = do
-  tyBool   <- requireTyCon mPb "Bool" dPb path
-  tyNat    <- requireTyCon mPt "Nat" dPt path
-  tyFp     <- requireTyCon mOp "FpContract" dOp path
-  tyRowExt <- requireTyCon mAp "RowExtent" dAp path
-  tyPrec   <- requireTyCon mAp "DensePrec" dAp path
-  tyLayout <- requireTyCon mAp "RhsLayout" dAp path
-  tyRowRes <- requireTyCon mAp "RowResultSpec" dAp path
-  tyKC     <- requireTyCon mAp "KernelConstruction" dAp path
-  Right (MkTyConAuth tyBool tyNat tyFp tyRowExt tyPrec tyLayout tyRowRes tyKC)
+buildTyConAuth : (w : CheckedWorld) -> ModAuth -> ModAuth -> ModAuth -> ModAuth ->
+                 String -> Core (Either FrontErr TyConAuth)
+buildTyConAuth w pb pt op ap path = do
+  Right tyBool   <- requireTyCon w pb "Bool" path | Left e => pure (Left e)
+  Right tyNat    <- requireTyCon w pt "Nat" path | Left e => pure (Left e)
+  Right tyFp     <- requireTyCon w op "FpContract" path | Left e => pure (Left e)
+  Right tyRowExt <- requireTyCon w ap "RowExtent" path | Left e => pure (Left e)
+  Right tyPrec   <- requireTyCon w ap "DensePrec" path | Left e => pure (Left e)
+  Right tyLayout <- requireTyCon w ap "RhsLayout" path | Left e => pure (Left e)
+  Right tyRowRes <- requireTyCon w ap "RowResultSpec" path | Left e => pure (Left e)
+  Right tyKC     <- requireTyCon w ap "KernelConstruction" path | Left e => pure (Left e)
+  pure (Right (MkTyConAuth tyBool tyNat tyFp tyRowExt tyPrec tyLayout tyRowRes tyKC))
 
-buildSpecTyAuth : ModDecls world -> ModDecls world -> ModDecls world ->
-                  String -> Either FrontErr SpecTyAuth
-buildSpecTyAuth (mTp, dTp) (mGp, dGp) (mSp, dSp) path = do
-  tyMac    <- requireTyCon mTp "MacTier" dTp path
-  tyIos    <- requireTyCon mTp "IosTier" dTp path
-  tyArm    <- requireTyCon mTp "Arm64LinuxTier" dTp path
-  tyX86    <- requireTyCon mTp "X86Tier" dTp path
-  tyApple  <- requireTyCon mGp "AppleFamily" dGp path
-  tyBW     <- requireTyCon mGp "BlackwellArch" dGp path
-  tyMetal  <- requireTyCon mGp "MetalTier" dGp path
-  tyPtx    <- requireTyCon mGp "PtxTier" dGp path
-  tyGpu    <- requireTyCon mGp "GpuProfileId" dGp path
-  tyCpu    <- requireTyCon mSp "CpuProfileId" dSp path
-  tyCpuReq <- requireTyCon mSp "CpuRequest" dSp path
-  tyTile   <- requireTyCon mSp "ContractionTileKind" dSp path
-  tySched  <- requireTyCon mSp "ContractionSchedule" dSp path
-  tyPlan   <- requireTyCon mSp "PlanRequest" dSp path
-  tyKO     <- requireTyCon mSp "KernelOrder" dSp path
-  Right (MkSpecTyAuth tyMac tyIos tyArm tyX86 tyApple tyBW tyMetal tyPtx tyGpu tyCpu tyCpuReq tyTile tySched tyPlan tyKO)
+buildSpecTyAuth : (w : CheckedWorld) -> ModAuth -> ModAuth -> ModAuth ->
+                  String -> Core (Either FrontErr SpecTyAuth)
+buildSpecTyAuth w tp gp sp path = do
+  Right tyMac    <- requireTyCon w tp "MacTier" path | Left e => pure (Left e)
+  Right tyIos    <- requireTyCon w tp "IosTier" path | Left e => pure (Left e)
+  Right tyArm    <- requireTyCon w tp "Arm64LinuxTier" path | Left e => pure (Left e)
+  Right tyX86    <- requireTyCon w tp "X86Tier" path | Left e => pure (Left e)
+  Right tyApple  <- requireTyCon w gp "AppleFamily" path | Left e => pure (Left e)
+  Right tyBW     <- requireTyCon w gp "BlackwellArch" path | Left e => pure (Left e)
+  Right tyMetal  <- requireTyCon w gp "MetalTier" path | Left e => pure (Left e)
+  Right tyPtx    <- requireTyCon w gp "PtxTier" path | Left e => pure (Left e)
+  Right tyGpu    <- requireTyCon w gp "GpuProfileId" path | Left e => pure (Left e)
+  Right tyCpu    <- requireTyCon w sp "CpuProfileId" path | Left e => pure (Left e)
+  Right tyCpuReq <- requireTyCon w sp "CpuRequest" path | Left e => pure (Left e)
+  Right tyTile   <- requireTyCon w sp "ContractionTileKind" path | Left e => pure (Left e)
+  Right tySched  <- requireTyCon w sp "ContractionSchedule" path | Left e => pure (Left e)
+  Right tyPlan   <- requireTyCon w sp "PlanRequest" path | Left e => pure (Left e)
+  Right tyKO     <- requireTyCon w sp "KernelOrder" path | Left e => pure (Left e)
+  pure (Right (MkSpecTyAuth tyMac tyIos tyArm tyX86 tyApple tyBW tyMetal tyPtx tyGpu tyCpu tyCpuReq tyTile tySched tyPlan tyKO))
 
-resolveStrictFp : AuthCon -> AuthCon -> AuthCon -> ModDecls world -> String ->
+resolveStrictFp : (w : CheckedWorld) -> AuthCon -> AuthCon -> AuthCon -> ModAuth -> String ->
                   Core (Either FrontErr (Maybe Name))
-resolveStrictFp cFalse cTrue cMkFp (mod, decls) path =
-  case findLeaf mod "fpContractStrict" decls path of
-    Left _ => pure (Right Nothing)
-    Right (_ ** d) => case (declarationDef d).definition of
-      PMDef _ [] src => do
-        Element raw _ <- readTreeOf src
-        case raw of
-          STerm _ body => case decodeFpLit cFalse cTrue cMkFp body of
-            Just fp =>
-              if fp == fpContractStrict
-                then pure (Right (Just (declarationName d)))
-                else pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict body is not strict"))))
-            Nothing => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict body is unreadable"))))
-          _ => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict must be a closed value"))))
-      _ => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict must be a nullary PMDef"))))
+resolveStrictFp w cFalse cTrue cMkFp op path = do
+  Right (_ ** d) <- findDecl w op "fpContractStrict" path | Left _ => pure (Right Nothing)
+  case (declarationDef d).definition of
+    PMDef _ [] src => do
+      Element raw _ <- readTreeOf src
+      case raw of
+        STerm _ body => case decodeFpLit cFalse cTrue cMkFp body of
+          Just fp =>
+            if fp == fpContractStrict
+              then pure (Right (Just (declarationName d)))
+              else pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict body is not strict"))))
+          Nothing => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict body is unreadable"))))
+        _ => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict must be a closed value"))))
+    _ => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict must be a nullary PMDef"))))
 
-buildBaseAuth : TyConAuth -> Name ->
-                ModDecls world -> ModDecls world -> ModDecls world -> ModDecls world ->
+buildBaseAuth : (w : CheckedWorld) -> TyConAuth -> Name ->
+                ModAuth -> ModAuth -> ModAuth -> ModAuth ->
                 String -> Core (Either FrontErr BaseAuth)
-buildBaseAuth tcs tyKO (mBi, dBi) (mPb, dPb) (mPt, dPt) op@(mOp, dOp) path =
-  case (do
-    tyPair  <- requireTyCon mBi "Pair" dBi path
-    cMkPair <- requireConSig mBi "MkPair" [epImp ArgAnyErased, epImp ArgAnyErased, epExp ArgAnyErased, epExp ArgAnyErased] tyPair dBi path
-    cFalse  <- requireConSig mPb "False" [] tcs.tyBool dPb path
-    cTrue   <- requireConSig mPb "True" [] tcs.tyBool dPb path
-    cZ      <- requireConSig mPt "Z" [] tcs.tyNat dPt path
-    cS      <- requireConSig mPt "S" [epExp (ArgTyCon tcs.tyNat)] tcs.tyNat dPt path
-    cMkFp   <- requireConSig mOp "MkFpContract"
-      [ epNamed "allowFma"         (ArgTyCon tcs.tyBool)
-      , epNamed "allowReassoc"     (ArgTyCon tcs.tyBool)
-      , epNamed "allowScaleFactor" (ArgTyCon tcs.tyBool)
-      , epNamed "allowApproxMath"  (ArgTyCon tcs.tyBool)
-      , epNamed "allowAccWiden"    (ArgTyCon tcs.tyBool)
-      ] tcs.tyFp dOp path
-    Right (MkBaseAuth tyPair tcs.tyKC tyKO cMkPair cFalse cTrue cZ cS cMkFp Nothing)) of
-    Left err => pure (Left err)
-    Right b => do
-      Right strictFp <- resolveStrictFp b.cFalse b.cTrue b.cMkFp op path
-        | Left err => pure (Left err)
-      pure (Right ({ strictFpName := strictFp } b))
+buildBaseAuth w tcs tyKO bi pb pt op path = do
+  Right tyPair  <- requireTyCon w bi "Pair" path | Left e => pure (Left e)
+  Right cMkPair <- requireConSig w bi "MkPair" [epImp ArgAnyErased, epImp ArgAnyErased, epExp ArgAnyErased, epExp ArgAnyErased] tyPair path | Left e => pure (Left e)
+  Right cFalse  <- requireConSig w pb "False" [] tcs.tyBool path | Left e => pure (Left e)
+  Right cTrue   <- requireConSig w pb "True" [] tcs.tyBool path | Left e => pure (Left e)
+  Right cZ      <- requireConSig w pt "Z" [] tcs.tyNat path | Left e => pure (Left e)
+  Right cS      <- requireConSig w pt "S" [epExp (ArgTyCon tcs.tyNat)] tcs.tyNat path | Left e => pure (Left e)
+  Right cMkFp   <- requireConSig w op "MkFpContract"
+    [ epNamed "allowFma"         (ArgTyCon tcs.tyBool)
+    , epNamed "allowReassoc"     (ArgTyCon tcs.tyBool)
+    , epNamed "allowScaleFactor" (ArgTyCon tcs.tyBool)
+    , epNamed "allowApproxMath"  (ArgTyCon tcs.tyBool)
+    , epNamed "allowAccWiden"    (ArgTyCon tcs.tyBool)
+    ] tcs.tyFp path | Left e => pure (Left e)
+  Right strictFp <- resolveStrictFp w cFalse cTrue cMkFp op path | Left e => pure (Left e)
+  pure (Right (MkBaseAuth tyPair tcs.tyKC tyKO cMkPair cFalse cTrue cZ cS cMkFp strictFp))
 
-buildApplyCtorAuth : TyConAuth -> ModDecls world -> String -> Either FrontErr ApplyCtorAuth
-buildApplyCtorAuth tcs ap@(mAp, dAp) path = do
+buildApplyCtorAuth : (w : CheckedWorld) -> TyConAuth -> ModAuth -> String -> Core (Either FrontErr ApplyCtorAuth)
+buildApplyCtorAuth w tcs ap path = do
   let tc = ArgTyCon
-  cFixedRows     <- requireConSig mAp "FixedRows" [epExp (tc tcs.tyNat)] tcs.tyRowExt dAp path
-  cArgRows       <- requireConSig mAp "ArgumentRows" [] tcs.tyRowExt dAp path
-  precEnum       <- resolveEnum ap tcs.tyPrec path
+  Right cFixedRows     <- requireConSig w ap "FixedRows" [epExp (tc tcs.tyNat)] tcs.tyRowExt path | Left e => pure (Left e)
+  Right cArgRows       <- requireConSig w ap "ArgumentRows" [] tcs.tyRowExt path | Left e => pure (Left e)
+  Right precEnum       <- resolveEnum w ap tcs.tyPrec path
     [ ("PrecF32", PrecF32), ("PrecF16F32", PrecF16F32), ("PrecF16", PrecF16)
     , ("PrecBF16F32", PrecBF16F32), ("PrecBF16ViaF16F32", PrecBF16ViaF16F32)
     , ("PrecF16F32CastF16", PrecF16F32CastF16), ("PrecBF16F32CastBF16", PrecBF16F32CastBF16)
-    ]
-  cRhsNormal     <- requireConSig mAp "RhsNormal" [] tcs.tyLayout dAp path
-  cRhsTransposed <- requireConSig mAp "RhsTransposed" [] tcs.tyLayout dAp path
-  cRhsBlockedN   <- requireConSig mAp "RhsBlockedN" [epExp (tc tcs.tyNat), epImp ArgAnyErased] tcs.tyLayout dAp path
-  cRawOut        <- requireConSig mAp "RawRowOut" [] tcs.tyRowRes dAp path
-  cScaledOut     <- requireConSig mAp "ScaledRowOut" [epExp ArgB64] tcs.tyRowRes dAp path
-  cBothOut       <- requireConSig mAp "BothRowOut" [epExp ArgB64] tcs.tyRowRes dAp path
-  cDenseProd     <- requireConSig mAp "ConstructDenseProduct"
+    ] | Left e => pure (Left e)
+  Right cRhsNormal     <- requireConSig w ap "RhsNormal" [] tcs.tyLayout path | Left e => pure (Left e)
+  Right cRhsTransposed <- requireConSig w ap "RhsTransposed" [] tcs.tyLayout path | Left e => pure (Left e)
+  Right cRhsBlockedN   <- requireConSig w ap "RhsBlockedN" [epExp (tc tcs.tyNat), epImp ArgAnyErased] tcs.tyLayout path | Left e => pure (Left e)
+  Right cRawOut        <- requireConSig w ap "RawRowOut" [] tcs.tyRowRes path | Left e => pure (Left e)
+  Right cScaledOut     <- requireConSig w ap "ScaledRowOut" [epExp ArgB64] tcs.tyRowRes path | Left e => pure (Left e)
+  Right cBothOut       <- requireConSig w ap "BothRowOut" [epExp ArgB64] tcs.tyRowRes path | Left e => pure (Left e)
+  Right cDenseProd     <- requireConSig w ap "ConstructDenseProduct"
     [epExp ArgStr, epExp (tc tcs.tyRowExt), epExp (tc tcs.tyNat), epExp (tc tcs.tyNat),
-     epExp (tc tcs.tyPrec), epExp (tc tcs.tyLayout), epExp (tc tcs.tyFp), epExp ArgB64] tcs.tyKC dAp path
-  cRowScale      <- requireConSig mAp "ConstructRowScale"
+     epExp (tc tcs.tyPrec), epExp (tc tcs.tyLayout), epExp (tc tcs.tyFp), epExp ArgB64] tcs.tyKC path | Left e => pure (Left e)
+  Right cRowScale      <- requireConSig w ap "ConstructRowScale"
     [epExp ArgStr, epExp (tc tcs.tyRowExt), epExp (tc tcs.tyNat), epExp (tc tcs.tyNat),
-     epExp (tc tcs.tyNat), epExp (tc tcs.tyNat), epExp ArgB64] tcs.tyKC dAp path
-  cRowSum        <- requireConSig mAp "ConstructRowSum"
+     epExp (tc tcs.tyNat), epExp (tc tcs.tyNat), epExp ArgB64] tcs.tyKC path | Left e => pure (Left e)
+  Right cRowSum        <- requireConSig w ap "ConstructRowSum"
     [epExp ArgStr, epExp (tc tcs.tyRowExt), epExp (tc tcs.tyNat), epExp (tc tcs.tyNat),
-     epExp (tc tcs.tyNat), epExp (tc tcs.tyNat), epExp (tc tcs.tyFp), epExp ArgB64, epExp (tc tcs.tyRowRes)] tcs.tyKC dAp path
-  cWeightedRows  <- requireConSig mAp "ConstructWeightedRows"
-    [epExp ArgStr, epExp (tc tcs.tyRowExt), epExp ArgB64] tcs.tyKC dAp path
-  Right (MkApplyCtorAuth cFixedRows cArgRows precEnum cRhsNormal cRhsTransposed cRhsBlockedN cRawOut cScaledOut cBothOut cDenseProd cRowScale cRowSum cWeightedRows)
+     epExp (tc tcs.tyNat), epExp (tc tcs.tyNat), epExp (tc tcs.tyFp), epExp ArgB64, epExp (tc tcs.tyRowRes)] tcs.tyKC path | Left e => pure (Left e)
+  Right cWeightedRows  <- requireConSig w ap "ConstructWeightedRows"
+    [epExp ArgStr, epExp (tc tcs.tyRowExt), epExp ArgB64] tcs.tyKC path | Left e => pure (Left e)
+  pure (Right (MkApplyCtorAuth cFixedRows cArgRows precEnum cRhsNormal cRhsTransposed cRhsBlockedN cRawOut cScaledOut cBothOut cDenseProd cRowScale cRowSum cWeightedRows))
 
-buildTargetEnums : SpecTyAuth -> ModDecls world -> String -> Either FrontErr TargetEnums
-buildTargetEnums st tp path = do
-  macEnum <- resolveEnum tp st.tyMac path
+buildTargetEnums : (w : CheckedWorld) -> SpecTyAuth -> ModAuth -> String -> Core (Either FrontErr TargetEnums)
+buildTargetEnums w st tp path = do
+  Right macEnum <- resolveEnum w tp st.tyMac path
     [("MacHost", MacHost), ("MacM1", MacM1), ("MacM2", MacM2), ("MacM3", MacM3),
-     ("MacM4", MacM4), ("MacM5", MacM5), ("MacM6", MacM6)]
-  iosEnum <- resolveEnum tp st.tyIos path [("IosIPad", IosIPad), ("IosIPhone18Pro", IosIPhone18Pro)]
-  armEnum <- resolveEnum tp st.tyArm path [("Arm64Linux4K", Arm64Linux4K), ("Arm64Linux16K", Arm64Linux16K)]
-  x86Enum <- resolveEnum tp st.tyX86 path [("Zen3", Zen3), ("Zen4", Zen4), ("Zen5", Zen5)]
-  Right (MkTargetEnums macEnum iosEnum armEnum x86Enum)
+     ("MacM4", MacM4), ("MacM5", MacM5), ("MacM6", MacM6)] | Left e => pure (Left e)
+  Right iosEnum <- resolveEnum w tp st.tyIos path [("IosIPad", IosIPad), ("IosIPhone18Pro", IosIPhone18Pro)] | Left e => pure (Left e)
+  Right armEnum <- resolveEnum w tp st.tyArm path [("Arm64Linux4K", Arm64Linux4K), ("Arm64Linux16K", Arm64Linux16K)] | Left e => pure (Left e)
+  Right x86Enum <- resolveEnum w tp st.tyX86 path [("Zen3", Zen3), ("Zen4", Zen4), ("Zen5", Zen5)] | Left e => pure (Left e)
+  pure (Right (MkTargetEnums macEnum iosEnum armEnum x86Enum))
 
-buildGpuAuth : SpecTyAuth -> ModDecls world -> String -> Either FrontErr GpuAuth
-buildGpuAuth st gp@(mGp, dGp) path = do
+buildGpuAuth : (w : CheckedWorld) -> SpecTyAuth -> ModAuth -> String -> Core (Either FrontErr GpuAuth)
+buildGpuAuth w st gp path = do
   let tc = ArgTyCon
-  appleEnum  <- resolveEnum gp st.tyApple path [("Apple10", Apple10), ("Apple11", Apple11)]
-  bwEnum     <- resolveEnum gp st.tyBW path [("Sm100a", Sm100a), ("Sm103a", Sm103a)]
-  cMetalM2   <- requireConSig mGp "MetalM2" [] st.tyMetal dGp path
-  cMetalFam  <- requireConSig mGp "MetalFamily" [epExp (tc st.tyApple)] st.tyMetal dGp path
-  cPtxSm86   <- requireConSig mGp "PtxSm86" [] st.tyPtx dGp path
-  cPtxBW     <- requireConSig mGp "PtxBlackwell" [epExp (tc st.tyBW)] st.tyPtx dGp path
-  cProfMetal <- requireConSig mGp "ProfMetal" [epExp (tc st.tyMetal)] st.tyGpu dGp path
-  cProfPtx   <- requireConSig mGp "ProfPtx" [epExp (tc st.tyPtx)] st.tyGpu dGp path
-  Right (MkGpuAuth appleEnum bwEnum cMetalM2 cMetalFam cPtxSm86 cPtxBW cProfMetal cProfPtx)
+  Right appleEnum  <- resolveEnum w gp st.tyApple path [("Apple10", Apple10), ("Apple11", Apple11)] | Left e => pure (Left e)
+  Right bwEnum     <- resolveEnum w gp st.tyBW path [("Sm100a", Sm100a), ("Sm103a", Sm103a)] | Left e => pure (Left e)
+  Right cMetalM2   <- requireConSig w gp "MetalM2" [] st.tyMetal path | Left e => pure (Left e)
+  Right cMetalFam  <- requireConSig w gp "MetalFamily" [epExp (tc st.tyApple)] st.tyMetal path | Left e => pure (Left e)
+  Right cPtxSm86   <- requireConSig w gp "PtxSm86" [] st.tyPtx path | Left e => pure (Left e)
+  Right cPtxBW     <- requireConSig w gp "PtxBlackwell" [epExp (tc st.tyBW)] st.tyPtx path | Left e => pure (Left e)
+  Right cProfMetal <- requireConSig w gp "ProfMetal" [epExp (tc st.tyMetal)] st.tyGpu path | Left e => pure (Left e)
+  Right cProfPtx   <- requireConSig w gp "ProfPtx" [epExp (tc st.tyPtx)] st.tyGpu path | Left e => pure (Left e)
+  pure (Right (MkGpuAuth appleEnum bwEnum cMetalM2 cMetalFam cPtxSm86 cPtxBW cProfMetal cProfPtx))
 
-buildSpecBaseAuth : TyConAuth -> SpecTyAuth -> ModDecls world -> String -> Either FrontErr SpecBaseAuth
-buildSpecBaseAuth tcs st (mSp, dSp) path = do
+buildSpecBaseAuth : (w : CheckedWorld) -> TyConAuth -> SpecTyAuth -> ModAuth -> String -> Core (Either FrontErr SpecBaseAuth)
+buildSpecBaseAuth w tcs st sp path = do
   let tc = ArgTyCon
-  cCpuMac    <- requireConSig mSp "CpuMac" [epExp (tc st.tyMac)] st.tyCpu dSp path
-  cCpuIos    <- requireConSig mSp "CpuIos" [epExp (tc st.tyIos)] st.tyCpu dSp path
-  cCpuArm64  <- requireConSig mSp "CpuArm64" [epExp (tc st.tyArm)] st.tyCpu dSp path
-  cCpuX86    <- requireConSig mSp "CpuX86" [epExp (tc st.tyX86)] st.tyCpu dSp path
-  cCPUArray  <- requireConSig mSp "CPUArray" [] st.tyCpuReq dSp path
-  cCPUMatrix <- requireConSig mSp "CPUMatrix" [epExp (tc tcs.tyNat), epExp (tc tcs.tyNat)] st.tyCpuReq dSp path
-  cRows      <- requireConSig mSp "Rows" [epExp (tc st.tyCpu), epExp (tc st.tyCpuReq)] st.tyKO dSp path
-  cGrid      <- requireConSig mSp "Grid" [epExp (tc st.tyGpu), epExp (ArgTyAppAtVar st.tyPlan 0), epExp (tc tcs.tyFp)] st.tyKO dSp path
-  Right (MkSpecBaseAuth cCpuMac cCpuIos cCpuArm64 cCpuX86 cCPUArray cCPUMatrix cRows cGrid)
+  Right cCpuMac    <- requireConSig w sp "CpuMac" [epExp (tc st.tyMac)] st.tyCpu path | Left e => pure (Left e)
+  Right cCpuIos    <- requireConSig w sp "CpuIos" [epExp (tc st.tyIos)] st.tyCpu path | Left e => pure (Left e)
+  Right cCpuArm64  <- requireConSig w sp "CpuArm64" [epExp (tc st.tyArm)] st.tyCpu path | Left e => pure (Left e)
+  Right cCpuX86    <- requireConSig w sp "CpuX86" [epExp (tc st.tyX86)] st.tyCpu path | Left e => pure (Left e)
+  Right cCPUArray  <- requireConSig w sp "CPUArray" [] st.tyCpuReq path | Left e => pure (Left e)
+  Right cCPUMatrix <- requireConSig w sp "CPUMatrix" [epExp (tc tcs.tyNat), epExp (tc tcs.tyNat)] st.tyCpuReq path | Left e => pure (Left e)
+  Right cRows      <- requireConSig w sp "Rows" [epExp (tc st.tyCpu), epExp (tc st.tyCpuReq)] st.tyKO path | Left e => pure (Left e)
+  Right cGrid      <- requireConSig w sp "Grid" [epExp (tc st.tyGpu), epExp (ArgTyAppAtVar st.tyPlan 0), epExp (tc tcs.tyFp)] st.tyKO path | Left e => pure (Left e)
+  pure (Right (MkSpecBaseAuth cCpuMac cCpuIos cCpuArm64 cCpuX86 cCPUArray cCPUMatrix cRows cGrid))
 
-buildSpecSchedAuth : TyConAuth -> SpecTyAuth -> ModDecls world -> String -> Either FrontErr SpecSchedAuth
-buildSpecSchedAuth tcs st sp@(mSp, dSp) path = do
+buildSpecSchedAuth : (w : CheckedWorld) -> TyConAuth -> SpecTyAuth -> ModAuth -> String -> Core (Either FrontErr SpecSchedAuth)
+buildSpecSchedAuth w tcs st sp path = do
   let tc = ArgTyCon
-  tileEnum <- resolveEnum sp st.tyTile path
+  Right tileEnum <- resolveEnum w sp st.tyTile path
     [ ("TileScalarExact", TileScalarExact), ("TileSimdgroupMma", TileSimdgroupMma)
     , ("TileMetal4Coop", TileMetal4Coop), ("TileAmpereMma", TileAmpereMma)
     , ("TileBlackwellTcgen05", TileBlackwellTcgen05), ("TileCpuRegBlock", TileCpuRegBlock)
-    ]
-  cMkSched <- requireConSig mSp "MkContractionSchedule"
+    ] | Left e => pure (Left e)
+  Right cMkSched <- requireConSig w sp "MkContractionSchedule"
     [ epNamed "tileM"              (tc tcs.tyNat)
     , epNamed "tileN"              (tc tcs.tyNat)
     , epNamed "tileK"              (tc tcs.tyNat)
@@ -787,12 +775,12 @@ buildSpecSchedAuth tcs st sp@(mSp, dSp) path = do
     , epNamed "splitK"             (tc tcs.tyNat)
     , epNamed "tileKind"           (tc st.tyTile)
     , epNamed "sharedBytes"        (tc tcs.tyNat)
-    ] st.tySched dSp path
-  cReqElem  <- requireConSig mSp "ReqElement" [epImp (tc st.tyGpu)] st.tyPlan dSp path
-  cReqWarp  <- requireConSig mSp "ReqWarpReduce" [epImp (tc st.tyGpu)] st.tyPlan dSp path
-  cReqGroup <- requireConSig mSp "ReqGroupReduce" [epImp (tc st.tyGpu), epImp ArgAnyErased] st.tyPlan dSp path
-  cReqFixed <- requireConSig mSp "ReqMatrixFixed" [epImp (tc st.tyGpu), epExp (tc st.tySched)] st.tyPlan dSp path
-  Right (MkSpecSchedAuth tileEnum cMkSched cReqElem cReqWarp cReqGroup cReqFixed)
+    ] st.tySched path | Left e => pure (Left e)
+  Right cReqElem  <- requireConSig w sp "ReqElement" [epImp (tc st.tyGpu)] st.tyPlan path | Left e => pure (Left e)
+  Right cReqWarp  <- requireConSig w sp "ReqWarpReduce" [epImp (tc st.tyGpu)] st.tyPlan path | Left e => pure (Left e)
+  Right cReqGroup <- requireConSig w sp "ReqGroupReduce" [epImp (tc st.tyGpu), epImp ArgAnyErased] st.tyPlan path | Left e => pure (Left e)
+  Right cReqFixed <- requireConSig w sp "ReqMatrixFixed" [epImp (tc st.tyGpu), epExp (tc st.tySched)] st.tyPlan path | Left e => pure (Left e)
+  pure (Right (MkSpecSchedAuth tileEnum cMkSched cReqElem cReqWarp cReqGroup cReqFixed))
 
 ||| Closed installed-package producer resolver checked once per `CheckedWorld`.
 ||| Rejects non-`InPackage` modules, unauthorized packages, root impersonation,
@@ -810,14 +798,14 @@ resolveKernelEnv world path = do
   Right tp <- installed world path "idris-llvm-foundation" ["UOp", "Target"] | Left e => pure (Left e)
   Right gp <- installed world path "idris-array" ["Array", "Gpu"] | Left e => pure (Left e)
   Right sp <- installed world path "idris-llvm-pipeline" ["UOp", "Schedule", "Spec"] | Left e => pure (Left e)
-  Right tcs     <- pure (buildTyConAuth pb pt op ap path) | Left e => pure (Left e)
-  Right st      <- pure (buildSpecTyAuth tp gp sp path) | Left e => pure (Left e)
-  Right base    <- buildBaseAuth tcs st.tyKO bi pb pt op path | Left e => pure (Left e)
-  Right appCtor <- pure (buildApplyCtorAuth tcs ap path) | Left e => pure (Left e)
-  Right tgts    <- pure (buildTargetEnums st tp path) | Left e => pure (Left e)
-  Right gpu     <- pure (buildGpuAuth st gp path) | Left e => pure (Left e)
-  Right spcBase <- pure (buildSpecBaseAuth tcs st sp path) | Left e => pure (Left e)
-  Right spcSch  <- pure (buildSpecSchedAuth tcs st sp path) | Left e => pure (Left e)
+  Right tcs     <- buildTyConAuth world pb pt op ap path | Left e => pure (Left e)
+  Right st      <- buildSpecTyAuth world tp gp sp path | Left e => pure (Left e)
+  Right base    <- buildBaseAuth world tcs st.tyKO bi pb pt op path | Left e => pure (Left e)
+  Right appCtor <- buildApplyCtorAuth world tcs ap path | Left e => pure (Left e)
+  Right tgts    <- buildTargetEnums world st tp path | Left e => pure (Left e)
+  Right gpu     <- buildGpuAuth world st gp path | Left e => pure (Left e)
+  Right spcBase <- buildSpecBaseAuth world tcs st sp path | Left e => pure (Left e)
+  Right spcSch  <- buildSpecSchedAuth world tcs st sp path | Left e => pure (Left e)
   pure (Right (MkKernelEnv (MkAuthTable base appCtor tgts gpu spcBase spcSch)))
 
 -- Exact flat structural equality helpers for KernelConstruction / KernelOrder.
@@ -864,18 +852,22 @@ decEqDensePrec a b = case decEq (densePrecCode a) (densePrecCode b) of
   Yes eq => Yes (densePrecInj a b eq)
   No h   => No (\eq => h (cong densePrecCode eq))
 
+rhsLayoutCode : RhsLayout -> Bits8
+rhsLayoutCode RhsNormal       = 0
+rhsLayoutCode RhsTransposed   = 1
+rhsLayoutCode (RhsBlockedN _) = 2
+
 decEqRhsLayout : (a, b : RhsLayout) -> Dec (a = b)
-decEqRhsLayout RhsNormal     RhsNormal     = Yes Refl
-decEqRhsLayout RhsTransposed RhsTransposed = Yes Refl
-decEqRhsLayout (RhsBlockedN m {validBn = v1}) (RhsBlockedN n {validBn = v2}) = case decEq m n of
-  Yes Refl => Yes (rewrite eqUnique v1 v2 in Refl)
-  No h     => No (\case Refl => h Refl)
-decEqRhsLayout RhsNormal     RhsTransposed    = No (\case Refl impossible)
-decEqRhsLayout RhsNormal     (RhsBlockedN _)  = No (\case Refl impossible)
-decEqRhsLayout RhsTransposed RhsNormal        = No (\case Refl impossible)
-decEqRhsLayout RhsTransposed (RhsBlockedN _)  = No (\case Refl impossible)
-decEqRhsLayout (RhsBlockedN _) RhsNormal      = No (\case Refl impossible)
-decEqRhsLayout (RhsBlockedN _) RhsTransposed  = No (\case Refl impossible)
+decEqRhsLayout a b = case decEq (rhsLayoutCode a) (rhsLayoutCode b) of
+  No h   => No (\eq => h (cong rhsLayoutCode eq))
+  Yes eq => same a b eq
+  where
+    same : (x, y : RhsLayout) -> rhsLayoutCode x = rhsLayoutCode y -> Dec (x = y)
+    same RhsNormal     RhsNormal     Refl = Yes Refl
+    same RhsTransposed RhsTransposed Refl = Yes Refl
+    same (RhsBlockedN m {validBn = v1}) (RhsBlockedN n {validBn = v2}) Refl = case decEq m n of
+      Yes Refl => Yes (rewrite eqUnique v1 v2 in Refl)
+      No h     => No (\case Refl => h Refl)
 
 decEqFpContract : (a, b : FpContract) -> Dec (a = b)
 decEqFpContract (MkFpContract a1 a2 a3 a4 a5) (MkFpContract b1 b2 b3 b4 b5) =
@@ -883,69 +875,71 @@ decEqFpContract (MkFpContract a1 a2 a3 a4 a5) (MkFpContract b1 b2 b3 b4 b5) =
     Yes Refl => Yes Refl
     No h     => No (\case Refl => h Refl)
 
+rowResultCode : RowResultSpec -> Bits8
+rowResultCode RawRowOut        = 0
+rowResultCode (ScaledRowOut _) = 1
+rowResultCode (BothRowOut _)   = 2
+
 decEqRowResultSpec : (a, b : RowResultSpec) -> Dec (a = b)
-decEqRowResultSpec RawRowOut        RawRowOut        = Yes Refl
-decEqRowResultSpec (ScaledRowOut x) (ScaledRowOut y) = dec1 {f = ScaledRowOut} (\case Refl => Refl) (decEq x y)
-decEqRowResultSpec (BothRowOut x)   (BothRowOut y)   = dec1 {f = BothRowOut} (\case Refl => Refl) (decEq x y)
-decEqRowResultSpec RawRowOut        (ScaledRowOut _) = No (\case Refl impossible)
-decEqRowResultSpec RawRowOut        (BothRowOut _)   = No (\case Refl impossible)
-decEqRowResultSpec (ScaledRowOut _) RawRowOut        = No (\case Refl impossible)
-decEqRowResultSpec (ScaledRowOut _) (BothRowOut _)   = No (\case Refl impossible)
-decEqRowResultSpec (BothRowOut _)   RawRowOut        = No (\case Refl impossible)
-decEqRowResultSpec (BothRowOut _)   (ScaledRowOut _) = No (\case Refl impossible)
+decEqRowResultSpec a b = case decEq (rowResultCode a) (rowResultCode b) of
+  No h   => No (\eq => h (cong rowResultCode eq))
+  Yes eq => same a b eq
+  where
+    same : (x, y : RowResultSpec) -> rowResultCode x = rowResultCode y -> Dec (x = y)
+    same RawRowOut        RawRowOut        Refl = Yes Refl
+    same (ScaledRowOut x) (ScaledRowOut y) Refl = dec1 {f = ScaledRowOut} (\case Refl => Refl) (decEq x y)
+    same (BothRowOut x)   (BothRowOut y)   Refl = dec1 {f = BothRowOut} (\case Refl => Refl) (decEq x y)
+
+kcCode : KernelConstruction -> Bits8
+kcCode (ConstructDenseProduct {}) = 0
+kcCode (ConstructRowScale {})     = 1
+kcCode (ConstructRowSum {})       = 2
+kcCode (ConstructWeightedRows {}) = 3
 
 export
 decEqKernelConstruction : (a, b : KernelConstruction) -> Dec (a = b)
-decEqKernelConstruction (ConstructDenseProduct n1 r1 c1 k1 p1 l1 f1 s1) (ConstructDenseProduct n2 r2 c2 k2 p2 l2 f2 s2) =
-  case pairDec (pairDec (pairDec (decEq n1 n2) (decEqRowExtent r1 r2)) (pairDec (decEq c1 c2) (decEq k1 k2)))
-               (pairDec (pairDec (decEqDensePrec p1 p2) (decEqRhsLayout l1 l2)) (pairDec (decEqFpContract f1 f2) (decEq s1 s2))) of
-    Yes Refl => Yes Refl
-    No h     => No (\case Refl => h Refl)
-decEqKernelConstruction (ConstructRowScale n1 r1 c1 rs1 cs1 o1 b1) (ConstructRowScale n2 r2 c2 rs2 cs2 o2 b2) =
-  case pairDec (pairDec (decEq n1 n2) (decEqRowExtent r1 r2))
-               (pairDec (dec3 (decEq c1 c2) (decEq rs1 rs2) (decEq cs1 cs2)) (pairDec (decEq o1 o2) (decEq b1 b2))) of
-    Yes Refl => Yes Refl
-    No h     => No (\case Refl => h Refl)
-decEqKernelConstruction (ConstructRowSum n1 r1 c1 rs1 cs1 o1 f1 b1 res1) (ConstructRowSum n2 r2 c2 rs2 cs2 o2 f2 b2 res2) =
-  case dec3 (dec3 (decEq n1 n2) (decEqRowExtent r1 r2) (decEq c1 c2))
-            (dec3 (decEq rs1 rs2) (decEq cs1 cs2) (decEq o1 o2))
-            (dec3 (decEqFpContract f1 f2) (decEq b1 b2) (decEqRowResultSpec res1 res2)) of
-    Yes Refl => Yes Refl
-    No h     => No (\case Refl => h Refl)
-decEqKernelConstruction (ConstructWeightedRows n1 r1 b1) (ConstructWeightedRows n2 r2 b2) =
-  case dec3 (decEq n1 n2) (decEqRowExtent r1 r2) (decEq b1 b2) of
-    Yes Refl => Yes Refl
-    No h     => No (\case Refl => h Refl)
-decEqKernelConstruction (ConstructDenseProduct {}) (ConstructRowScale {})     = No (\case Refl impossible)
-decEqKernelConstruction (ConstructDenseProduct {}) (ConstructRowSum {})       = No (\case Refl impossible)
-decEqKernelConstruction (ConstructDenseProduct {}) (ConstructWeightedRows {}) = No (\case Refl impossible)
-decEqKernelConstruction (ConstructRowScale {})     (ConstructDenseProduct {}) = No (\case Refl impossible)
-decEqKernelConstruction (ConstructRowScale {})     (ConstructRowSum {})       = No (\case Refl impossible)
-decEqKernelConstruction (ConstructRowScale {})     (ConstructWeightedRows {}) = No (\case Refl impossible)
-decEqKernelConstruction (ConstructRowSum {})       (ConstructDenseProduct {}) = No (\case Refl impossible)
-decEqKernelConstruction (ConstructRowSum {})       (ConstructRowScale {})     = No (\case Refl impossible)
-decEqKernelConstruction (ConstructRowSum {})       (ConstructWeightedRows {}) = No (\case Refl impossible)
-decEqKernelConstruction (ConstructWeightedRows {}) (ConstructDenseProduct {}) = No (\case Refl impossible)
-decEqKernelConstruction (ConstructWeightedRows {}) (ConstructRowScale {})     = No (\case Refl impossible)
-decEqKernelConstruction (ConstructWeightedRows {}) (ConstructRowSum {})       = No (\case Refl impossible)
+decEqKernelConstruction a b = case decEq (kcCode a) (kcCode b) of
+  No h   => No (\eq => h (cong kcCode eq))
+  Yes eq => same a b eq
+  where
+    same : (x, y : KernelConstruction) -> kcCode x = kcCode y -> Dec (x = y)
+    same (ConstructDenseProduct n1 r1 c1 k1 p1 l1 f1 s1) (ConstructDenseProduct n2 r2 c2 k2 p2 l2 f2 s2) Refl =
+      case pairDec (pairDec (pairDec (decEq n1 n2) (decEqRowExtent r1 r2)) (pairDec (decEq c1 c2) (decEq k1 k2)))
+                   (pairDec (pairDec (decEqDensePrec p1 p2) (decEqRhsLayout l1 l2)) (pairDec (decEqFpContract f1 f2) (decEq s1 s2))) of
+        Yes Refl => Yes Refl
+        No h     => No (\case Refl => h Refl)
+    same (ConstructRowScale n1 r1 c1 rs1 cs1 o1 b1) (ConstructRowScale n2 r2 c2 rs2 cs2 o2 b2) Refl =
+      case pairDec (pairDec (decEq n1 n2) (decEqRowExtent r1 r2))
+                   (pairDec (dec3 (decEq c1 c2) (decEq rs1 rs2) (decEq cs1 cs2)) (pairDec (decEq o1 o2) (decEq b1 b2))) of
+        Yes Refl => Yes Refl
+        No h     => No (\case Refl => h Refl)
+    same (ConstructRowSum n1 r1 c1 rs1 cs1 o1 f1 b1 res1) (ConstructRowSum n2 r2 c2 rs2 cs2 o2 f2 b2 res2) Refl =
+      case dec3 (dec3 (decEq n1 n2) (decEqRowExtent r1 r2) (decEq c1 c2))
+                (dec3 (decEq rs1 rs2) (decEq cs1 cs2) (decEq o1 o2))
+                (dec3 (decEqFpContract f1 f2) (decEq b1 b2) (decEqRowResultSpec res1 res2)) of
+        Yes Refl => Yes Refl
+        No h     => No (\case Refl => h Refl)
+    same (ConstructWeightedRows n1 r1 b1) (ConstructWeightedRows n2 r2 b2) Refl =
+      case dec3 (decEq n1 n2) (decEqRowExtent r1 r2) (decEq b1 b2) of
+        Yes Refl => Yes Refl
+        No h     => No (\case Refl => h Refl)
+
+cpuProfCode : CpuProfileId -> Bits8
+cpuProfCode (CpuMac _)   = 0
+cpuProfCode (CpuIos _)   = 1
+cpuProfCode (CpuArm64 _) = 2
+cpuProfCode (CpuX86 _)   = 3
 
 decEqCpuProfile : (a, b : CpuProfileId) -> Dec (a = b)
-decEqCpuProfile (CpuMac x)   (CpuMac y)   = dec1 {f = CpuMac} (\case Refl => Refl) (decEq x y)
-decEqCpuProfile (CpuIos x)   (CpuIos y)   = dec1 {f = CpuIos} (\case Refl => Refl) (decEq x y)
-decEqCpuProfile (CpuArm64 x) (CpuArm64 y) = dec1 {f = CpuArm64} (\case Refl => Refl) (decEq x y)
-decEqCpuProfile (CpuX86 x)   (CpuX86 y)   = dec1 {f = CpuX86} (\case Refl => Refl) (decEq x y)
-decEqCpuProfile (CpuMac _)   (CpuIos _)   = No (\case Refl impossible)
-decEqCpuProfile (CpuMac _)   (CpuArm64 _) = No (\case Refl impossible)
-decEqCpuProfile (CpuMac _)   (CpuX86 _)   = No (\case Refl impossible)
-decEqCpuProfile (CpuIos _)   (CpuMac _)   = No (\case Refl impossible)
-decEqCpuProfile (CpuIos _)   (CpuArm64 _) = No (\case Refl impossible)
-decEqCpuProfile (CpuIos _)   (CpuX86 _)   = No (\case Refl impossible)
-decEqCpuProfile (CpuArm64 _) (CpuMac _)   = No (\case Refl impossible)
-decEqCpuProfile (CpuArm64 _) (CpuIos _)   = No (\case Refl impossible)
-decEqCpuProfile (CpuArm64 _) (CpuX86 _)   = No (\case Refl impossible)
-decEqCpuProfile (CpuX86 _)   (CpuMac _)   = No (\case Refl impossible)
-decEqCpuProfile (CpuX86 _)   (CpuIos _)   = No (\case Refl impossible)
-decEqCpuProfile (CpuX86 _)   (CpuArm64 _) = No (\case Refl impossible)
+decEqCpuProfile a b = case decEq (cpuProfCode a) (cpuProfCode b) of
+  No h   => No (\eq => h (cong cpuProfCode eq))
+  Yes eq => same a b eq
+  where
+    same : (x, y : CpuProfileId) -> cpuProfCode x = cpuProfCode y -> Dec (x = y)
+    same (CpuMac x)   (CpuMac y)   Refl = dec1 {f = CpuMac} (\case Refl => Refl) (decEq x y)
+    same (CpuIos x)   (CpuIos y)   Refl = dec1 {f = CpuIos} (\case Refl => Refl) (decEq x y)
+    same (CpuArm64 x) (CpuArm64 y) Refl = dec1 {f = CpuArm64} (\case Refl => Refl) (decEq x y)
+    same (CpuX86 x)   (CpuX86 y)   Refl = dec1 {f = CpuX86} (\case Refl => Refl) (decEq x y)
 
 decEqCpuRequest : (a, b : CpuRequest) -> Dec (a = b)
 decEqCpuRequest CPUArray          CPUArray          = Yes Refl
@@ -968,25 +962,24 @@ decEqContractionSchedule
     Yes Refl => Yes Refl
     No h     => No (\case Refl => h Refl)
 
+planReqCode : PlanRequest p -> Bits8
+planReqCode ReqElement         = 0
+planReqCode ReqWarpReduce      = 1
+planReqCode ReqGroupReduce     = 2
+planReqCode (ReqMatrixFixed _) = 3
+
 decEqPlanRequest : {0 p : GpuProfileId} -> (a, b : PlanRequest p) -> Dec (a = b)
-decEqPlanRequest ReqElement    ReqElement    = Yes Refl
-decEqPlanRequest ReqWarpReduce ReqWarpReduce = Yes Refl
-decEqPlanRequest (ReqGroupReduce {isMetal = m1}) (ReqGroupReduce {isMetal = m2}) =
-  Yes (rewrite eqUnique m1 m2 in Refl)
-decEqPlanRequest (ReqMatrixFixed s1) (ReqMatrixFixed s2) =
-  dec1 {f = ReqMatrixFixed} (\case Refl => Refl) (decEqContractionSchedule s1 s2)
-decEqPlanRequest ReqElement         ReqWarpReduce      = No (\case Refl impossible)
-decEqPlanRequest ReqElement         ReqGroupReduce     = No (\case Refl impossible)
-decEqPlanRequest ReqElement         (ReqMatrixFixed _) = No (\case Refl impossible)
-decEqPlanRequest ReqWarpReduce      ReqElement         = No (\case Refl impossible)
-decEqPlanRequest ReqWarpReduce      ReqGroupReduce     = No (\case Refl impossible)
-decEqPlanRequest ReqWarpReduce      (ReqMatrixFixed _) = No (\case Refl impossible)
-decEqPlanRequest ReqGroupReduce     ReqElement         = No (\case Refl impossible)
-decEqPlanRequest ReqGroupReduce     ReqWarpReduce      = No (\case Refl impossible)
-decEqPlanRequest ReqGroupReduce     (ReqMatrixFixed _) = No (\case Refl impossible)
-decEqPlanRequest (ReqMatrixFixed _) ReqElement         = No (\case Refl impossible)
-decEqPlanRequest (ReqMatrixFixed _) ReqWarpReduce      = No (\case Refl impossible)
-decEqPlanRequest (ReqMatrixFixed _) ReqGroupReduce     = No (\case Refl impossible)
+decEqPlanRequest a b = case decEq (planReqCode a) (planReqCode b) of
+  No h   => No (\eq => h (cong planReqCode eq))
+  Yes eq => same a b eq
+  where
+    same : (x, y : PlanRequest p) -> planReqCode x = planReqCode y -> Dec (x = y)
+    same ReqElement    ReqElement    Refl = Yes Refl
+    same ReqWarpReduce ReqWarpReduce Refl = Yes Refl
+    same (ReqGroupReduce {isMetal = m1}) (ReqGroupReduce {isMetal = m2}) Refl =
+      Yes (rewrite eqUnique m1 m2 in Refl)
+    same (ReqMatrixFixed s1) (ReqMatrixFixed s2) Refl =
+      dec1 {f = ReqMatrixFixed} (\case Refl => Refl) (decEqContractionSchedule s1 s2)
 
 export
 decEqKernelOrder : (a, b : KernelOrder) -> Dec (a = b)

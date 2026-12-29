@@ -66,9 +66,7 @@ import UOp.Types
 -- The terms in a plan have already been read with total definitions only.
 peelClosTerms : FC -> ClosedTerm -> (ClosedTerm, ClosedTerm)
 peelClosTerms fc (Bind _ _ (Pi _ _ _ dom) cod) = (dom, subst (Erased fc Placeholder) cod)
-peelClosTerms fc ty = (Erased fc Placeholder, case unwindApp ty of
-  (Ref _ (TyCon _) tn, [inner]) => if classifyTyConName tn == Just STIO then inner else Erased fc Placeholder
-  _ => Erased fc Placeholder)
+peelClosTerms fc ty = (Erased fc Placeholder, fromMaybe (Erased fc Placeholder) (ioHead ty))
 
 evaluated : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
 evaluated tm = normaliseOpts indexOpts !(get Ctxt) Env.empty tm >>= toFullNames
@@ -303,7 +301,7 @@ mutual
               decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
               decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
           (Yes infoEq, Yes paramOk, Yes retOk) => do
-            let 0 acc = Builtin.snd (sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk (rewrite infoEq in initEq) tagged armsOk defOk sealed)
+            let 0 acc = sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk (rewrite infoEq in initEq) tagged armsOk defOk sealed
             st' <- get LSt
             st'.installSupport body acc
             update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved fnI) }
@@ -369,7 +367,7 @@ mutual
         then failE (refuse RefType fc "cannot establish the destination Fin bound for this transport"
                       "keep the bound live and transport the element before storing it")
       else bindL (emitFinCoerce fc mDstBnd uid srcTy dstTy b0) $ \case
-        Just (res ** _) => ok res
+        Just res => ok res
         Nothing => case (srcTy, dstTy) of
           (TClosure srcCid, TClosure dstCid) =>
             bindL (requireClosHandle fc srcCid) $ \srcH =>
@@ -679,18 +677,6 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
                                  "import its declaration so every live argument can be evaluated")
         _     => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " has non-sum expected type " ++ show expTy)
                           "ensure constructor applications have concrete algebraic data types")
-
--- Removing the token from the representation still schedules the
--- expression that produces it, including when the payload is unused.
-total
-0 receiptOrder : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                 {auto ls : Ref LSt (LowerState world)} ->
-                 (cb : LowerCallbacks world) -> (fc : FC) -> (name : Name) ->
-                 (0 isReceipt : classifyDataCon name = Just DCMkIORes) -> (tag : Int) -> (arity : Nat) ->
-                 (a, value, world : Term vs) -> (env : LocalEnv vs) -> (ty : Ty) -> (b : FnBuilder) ->
-                 lowerNamedCon cb fc name (Just DCMkIORes) isReceipt tag arity [a, value, world] env ty b =
-                 lowerWithIOVect cb fc env [(value,ty)] [world] ty (\xs, done => Right (head xs, done)) b
-receiptOrder _ _ _ _ _ _ _ _ _ _ _ _ = Refl
 
 public export
 lowerDataCon : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Name -> Int -> Nat -> List (Term vars) -> LocalEnv vars ->
@@ -1118,7 +1104,7 @@ lowerPassage m cb fc call path args extra env target b = do
       case limit of
         LiveLimit n => moved $ bindL (lowerExprU cb fc env value s b) $ \(v, b1) =>
                        bindL (coerceUnionVal fc v s TBig b1) $ \(x, b2) =>
-                       bindL (requireLiveFin fc d n x b2) $ \((u, next) ** _) => finish u next
+                       bindL (requireLiveFin fc d n x b2) $ \(u, next) => finish u next
         _ => bindL (casting fc ByWitness (CrossingAt env from to) src s dst d) $ \case
           KeepValue SameType _ => direct
           KeepValue ByWitness _ => moved direct
@@ -1131,7 +1117,7 @@ lowerPassage m cb fc call path args extra env target b = do
                 (ErasedLimit, CompatibleIndices, TBig, TBig, UnknownRange) => do
                   Just _ <- normaliseHead src >>= finIndex | Nothing => checked
                   bindL (emitFinCoerce fc Nothing v TBig TBig b1) $ \case
-                    Just ((u, next) ** _) => finish u (remember (Coordinate (fcToLoc fc) Nothing) u next)
+                    Just (u, next) => finish u (remember (Coordinate (fcToLoc fc) Nothing) u next)
                     Nothing => layoutMismatch fc s d
                 _ => checked
 

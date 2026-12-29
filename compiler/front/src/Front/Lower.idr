@@ -296,7 +296,7 @@ lowerModule inputs world entry path providers = do
     Just (mainDef ** owner) => do
       Yes localRoot <- pure (decEq (producerModule owner == worldRoot world) True)
         | No _ => failE (refuse RefUnsupported mainDef.location "entry belongs to a dependency" "define it in the root module")
-      Right () <- traceCore "front.audit_source" "front" [] (bindL (auditSource mainMod mainDef) $ \() => case entry of
+      Right () <- traceCore "front.audit_source" "front" [] (bindL (auditSource world mainDef) $ \() => case entry of
         Library {} => ok ()
         Program => auditMain mainMod (declarationName owner) mainDef)
         | Left err => failE err

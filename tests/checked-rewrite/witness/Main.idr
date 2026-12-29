@@ -167,22 +167,20 @@ runPureWitnesses reg = do
       foBad = not (any (isFirstOrderUOpTy sums) [TClosure 0, TMemo TBig, TIORef TBig, TIOArray TBig,
                 TBuffer, TBuilder, THolePtr TBig, TReuseTok, TSum 1, TSum 2, TSum 999])
       loc1 = MkLoc "b" 1 1
-      ndOf : Ty -> Instruction -> UOpNode
-      ndOf ty ins = bindNode 0 ty 0 [] ins
-      bNodeOk = boundaryOfNode (ndOf TUnit (InstExtCall (BuiltinCall SymIoPutStr))) == Just (BEffect effIO)
-             && boundaryOfNode (ndOf TUnit (InstExtCall (BuiltinCall SymIoFileClose))) == Just (BEffect (joinEff effIO effWait))
-             && boundaryOfNode (ndOf TUnit (InstExtCall (BuiltinCall SymExit))) == Just (BEffect effExit)
-             && boundaryOfNode (ndOf TUnit InstDup) == Just BBorrow
-             && boundaryOfNode (ndOf TUnit (InstDrop DropFull)) == Just BBorrow
-             && boundaryOfNode (ndOf TUnit InstIsUnique) == Just BBorrow
-             && boundaryOfNode (ndOf TUnit (InstReset ReleaseFields)) == Just BReset
-             && boundaryOfNode (ndOf TUnit (InstReuse 0 0 RetagCell)) == Just BReset
-             && boundaryOfNode (ndOf TUnit (InstGuard GuardNonZero CrashDivisionByZero loc1)) == Just BGuard
-             && boundaryOfNode (ndOf TUnit (InstMemoDelay True rootId)) == Just BSuspension
-             && boundaryOfNode (ndOf TUnit (InstMemoForce loc1)) == Just BSuspension
-             && isNothing (boundaryOfNode (ndOf (TInt W64 Signed) (InstConst (CBits W64 Signed 0))))
-      bFinCastOk = boundaryOfNode (ndOf (TFin 4) (InstCast CastBitcast)) == Just (BEffect effCrash)
-                && isNothing (boundaryOfNode (ndOf (TInt W64 Unsigned) (InstCast CastBitcast)))
+      bNodeOk = boundaryOfNodeAt (InstExtCall (BuiltinCall SymIoPutStr)) TUnit == Just (BEffect effIO)
+             && boundaryOfNodeAt (InstExtCall (BuiltinCall SymIoFileClose)) TUnit == Just (BEffect (joinEff effIO effWait))
+             && boundaryOfNodeAt (InstExtCall (BuiltinCall SymExit)) TUnit == Just (BEffect effExit)
+             && boundaryOfNodeAt InstDup TUnit == Just BBorrow
+             && boundaryOfNodeAt (InstDrop DropFull) TUnit == Just BBorrow
+             && boundaryOfNodeAt InstIsUnique TUnit == Just BBorrow
+             && boundaryOfNodeAt (InstReset ReleaseFields) TUnit == Just BReset
+             && boundaryOfNodeAt (InstReuse 0 0 RetagCell) TUnit == Just BReset
+             && boundaryOfNodeAt (InstGuard GuardNonZero CrashDivisionByZero loc1) TUnit == Just BGuard
+             && boundaryOfNodeAt (InstMemoDelay True rootId) TUnit == Just BSuspension
+             && boundaryOfNodeAt (InstMemoForce loc1) TUnit == Just BSuspension
+             && isNothing (boundaryOfNodeAt (InstConst (CBits W64 Signed 0)) (TInt W64 Signed))
+      bFinCastOk = boundaryOfNodeAt (InstCast CastBitcast) (TFin 4) == Just (BEffect effCrash)
+                && isNothing (boundaryOfNodeAt (InstCast CastBitcast) (TInt W64 Unsigned))
   pF <- mkN "p_f"; pS <- mkN "p_S"; pZ <- mkN "p_Z"; pA <- mkN "p_a"; pB <- mkN "p_b"
   pR1 <- mkN "p_r_deep1"; pR2 <- mkN "p_r_deep2"; pD1 <- mkN "p_r_disj1"; pD2 <- mkN "p_r_disj2"
   let deepFx = pFun pF [] [nestSPat pS 63 (PVar 0)]
@@ -203,10 +201,10 @@ runPureWitnesses reg = do
     , ("W1b reachGraph fails closed when an edge leaves the finite universe", isLeft (reachGraph step vs [rNm]))
     , ("W1c unifyFOTotal f(S^63 x) vs f(S^63 y) unifies cleanly via shared TermDAG", isUnif (unifyFOTotal [(deepFx, deepFy)]))
     , ("W1d unifyFOTotal f(S^63 Z) vs f(S^63 (S y)) is Disjoint", unifyFOTotal [(deepFZ, deepFSy)] == Just FOUnifyDisjoint)
-    , ("W1e checkAdmittedOverlapsWithStats rejects unjoinable and accepts joinable critical pairs",
-       isUnj (snd (checkAdmittedOverlapsWithStats emptyPrecOrder [prOv1, prOv2])) &&
-       isRight (snd (checkAdmittedOverlapsWithStats emptyPrecOrder pending)))
-    , ("W1f checkAdmittedOverlapsWithStats proves deep disjointness", isRight (snd (checkAdmittedOverlapsWithStats emptyPrecOrder [prDj1, prDj2])))
+    , ("W1e checkAdmittedOverlaps rejects unjoinable and accepts joinable critical pairs",
+       isUnj (checkAdmittedOverlaps emptyPrecOrder [prOv1, prOv2]) &&
+       isRight (checkAdmittedOverlaps emptyPrecOrder pending))
+    , ("W1f checkAdmittedOverlaps proves deep disjointness", isRight (checkAdmittedOverlaps emptyPrecOrder [prDj1, prDj2]))
     , ("W3a exhaustive PrimFn impure/crashing rejection", primBad)
     , ("W3b exhaustive PrimFn pure-total acceptance", primGood)
     , ("W4a post-spec first-order UOp scalar & recursive ADT accepted", foOk)
@@ -434,9 +432,9 @@ runW5Rev revFn boolTy resRev = do
   Right (_, bWait1) <- pure (emitBuiltin (MkLoc "t" 2 2) SymIoFileClose [uI64] bWait0) | Left _ => pure (Left "emit_wait")
   Right (_, bExit1) <- pure (emitBuiltin (MkLoc "t" 2 3) SymExit [uU8] bExit0) | Left _ => pure (Left "emit_exit")
   Right (_, bGrd1)  <- pure (emitGuardVal GuardNonZero CrashDivisionByZero (MkLoc "t" 2 4) uNz [] bGrd0) | Left _ => pure (Left "emit_guard")
-  let bRgn1 = enterArm bMid; grdEmitted = builderStepsRev bGrd1 /= builderStepsRev bMid
+  let bRgn1 = enterArm bMid; grdEmitted = builderFrontier bGrd1 /= builderFrontier bMid
   liveB <- traverse (\bx => applyRewriteKernel DestExpr rsRev dummyHooks act0 siteOk bx) [bIO1, bWait1, bExit1, bGrd1, bRgn1]
-  stepB <- traverse (\ins => tryCheckedRewrite DestExpr rsRev dummyHooks (applyNodeBoundary (bindNode 0 TUnit 0 [] ins) act0) siteOk bMid)
+  stepB <- traverse (\ins => tryCheckedRewrite DestExpr rsRev dummyHooks (applyNodeBoundaryAt ins TUnit act0) siteOk bMid)
              [InstDup, InstDrop DropFull, InstReset ReleaseFields, InstReuse 0 0 RetagCell, InstMemoDelay True rootId, InstMemoForce (MkLoc "t" 2 5)]
   Right rAlt <- tryCheckedRewrite DestExpr rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaBool] [uInner] (TSum 0)) bMid | Left _ => pure (Left "try_alt")
   rRep <- tryCheckedRewrite DestExpr rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaInt] [uInner] TBig) bMid

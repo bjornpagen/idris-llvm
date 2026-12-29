@@ -66,7 +66,7 @@ workerEnv args vals = map (\e => Builtin.replace {p = LocalEnv} (appendNilRightN
 
 -- Single unified worker derivation tying declaration, `SpecializedRef`,
 -- `TreeOf`, `ProjectedTree`, `ActionMode`, `bindFormals`,
--- `prependLocalsExact`, `LoweredTree`, and `finishRoot` to `b`.
+-- `prependLocalsExact`, and `finishRoot` to `b`.
 export
 data Specialized : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w gd -> Bool -> BuiltBody -> Type where
   SpecializedWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 decl : Declaration w gd} ->
@@ -85,106 +85,16 @@ data Specialized : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w g
                       (0 paramMatch : runtimeParams binds = (bodyInfo b).paramTys) ->
                       (0 boundVals : bindFormals binds (Builtin.fst (initFnBuilder (bodyInfo b))) = Just vals) ->
                       (0 bound : Front.Worker.workerEnv pmArgs vals = Just env) ->
-                      (0 treeOk : LoweredTree w env bodyTgt projTree (Builtin.snd (initFnBuilder (bodyInfo b))) end) ->
                       (0 sealed : finishRoot end = Right b) ->
                       Specialized decl execIO b
 
-||| Exact applied body for one polymorphic member dispatch arm, tying `key`
-||| to the actual applied term via sealed `LoweredTerm`.
-data PolyApplied : (0 w : CheckedWorld) -> {0 vs : Scope} -> LocalEnv vs -> Term vs -> Ty ->
-                   Either ClosedTerm (Ty, OwnershipMode) -> List UOpId ->
-                   FnId -> FnBuilder -> RegionEnd -> Type where
-  PolyAppStatic : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
-                  {0 bodyTm : Term vs} -> {0 retTy : Ty} -> {0 arg : ClosedTerm} ->
-                  {0 fc : FC} -> {0 siteFnId : FnId} -> {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
-                  (0 bodyOk : LoweredTerm w env (TargetReturn retTy) (App fc bodyTm (weakenClosed env arg)) b0 end) ->
-                  (0 sameFn : builderFnId b0 = siteFnId) ->
-                  PolyApplied w env bodyTm retTy (Left arg) [] siteFnId b0 end
-  PolyAppRt     : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} ->
-                  {0 bodyTm : Term vs} -> {0 retTy, dom : Ty} -> {0 mode : OwnershipMode} ->
-                  {0 u : UOpId} -> {0 nm : Name} -> {0 fc : FC} ->
-                  {0 siteFnId : FnId} -> {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
-                  (0 bodyOk : LoweredTerm w (LCons {x = nm} (VRuntime u dom) env) (TargetReturn retTy)
-                                           (App fc (weaken bodyTm) (Local fc Nothing 0 First)) b0 end) ->
-                  (0 argTy : tyOfNode b0 u = Just dom) ->
-                  (0 sameFn : builderFnId b0 = siteFnId) ->
-                  PolyApplied w env bodyTm retTy (Right (dom, mode)) [u] siteFnId b0 end
-
-||| Exact per-member polymorphic dispatch arm indexed by `polySid`, `key`,
-||| `retTy`, `pUid`, `rtUids`, and the exact `PolyMember`.
-data PolyArm : (0 w : CheckedWorld) -> Nat -> Either ClosedTerm (Ty, OwnershipMode) -> Ty ->
-               UOpId -> List UOpId -> PolyMember ->
-               FnBuilder -> FnBuilder -> (Integer, RegionId) -> Type where
-  PolyArmDerived : {0 w : CheckedWorld} -> {0 polySid : Nat} ->
-                   {0 key : Either ClosedTerm (Ty, OwnershipMode)} -> {0 retTy : Ty} ->
-                   {0 pUid : UOpId} -> {0 rtUids : List UOpId} -> {0 m : PolyMember} ->
-                   {0 b, b1, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
-                   {0 armEnd : RegionEnd} -> {0 capVals : List (UOpId, Ty)} ->
-                   {0 ws : Scope} -> {0 capEnv : LocalEnv ws} -> {0 bodyTm : Term ws} -> {0 wArgs : List (Term ws)} ->
-                   (0 inPoly : m.pmCtor.ctorSum = polySid) ->
-                   (0 live : m.pmCtor.isImpossible = False) ->
-                   (0 keyEq : cast m.pmCtor.ctorId = armKey) ->
-                   (0 fields : emitFields (fcToLoc (pmFc m)) m.pmCtor pUid (enterArm b) = Right (capVals, b1)) ->
-                   (0 peeled : PeeledCaps LNil m.pmCapTm capVals [] (MkPeeled ws capEnv bodyTm wArgs)) ->
-                   (0 sameFn : builderFnId b1 = builderFnId b) ->
-                   (0 sameRgn : ArmParents b1 b) ->
-                   (0 applied : PolyApplied w capEnv bodyTm retTy key rtUids (builderFnId b) b1 armEnd) ->
-                   (0 closed : finishSubRegion armEnd = Right (rgnId, b2)) ->
-                   PolyArm w polySid key retTy pUid rtUids m b b2 (armKey, rgnId)
-
-data TwoCtorBranchArm : (0 w : CheckedWorld) -> (0 loc : Loc) -> (0 scrutP : UOpId) ->
-                        (0 innerTy : Ty) -> (0 bIn : FnBuilder) -> (0 end : RegionEnd) -> Type where
-  ArmDirect : {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tm : Term vs} ->
-              (0 arm : LoweredTerm w env (TargetIOReturn innerTy) tm bIn end) ->
-              TwoCtorBranchArm w loc scrutP innerTy bIn end
-  ArmField  : {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 x : Name} ->
-              {0 ci : CtorInfo} -> {0 fTy : Ty} -> {0 fUid : UOpId} -> {0 b1 : FnBuilder} ->
-              {0 tm : Term (x :: vs)} ->
-              (0 fieldOk : emitField loc ci 0 scrutP bIn = Right (fUid, b1)) ->
-              (0 arm : LoweredTerm w (LCons {x} (VRuntime fUid fTy) env) (TargetIOReturn innerTy) tm b1 end) ->
-              TwoCtorBranchArm w loc scrutP innerTy bIn end
-
 export
 data Accounted : (0 w : CheckedWorld) -> (b : BuiltBody) -> Type where
-  Worker               : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 execIO : Bool} -> {0 b : BuiltBody} ->
-                         {0 decl : Declaration w gd} -> (0 source : Specialized decl execIO b) -> Accounted w b
-  Support : (0 source : SupportBody w b) -> Accounted w b
-  DerivedPoly          : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 loc : Loc} ->
-                         {0 mems : List PolyMember} -> {0 rtUids : List UOpId} ->
-                         {0 polyUid, tagU : UOpId} -> {0 b0, b1, bDef0, bEnd : FnBuilder} ->
-                         {0 arms : List (Integer, RegionId)} -> {0 defArm : RegionId} ->
-                         (0 polySid : Nat) ->
-                         (0 key : Either ClosedTerm (Ty, OwnershipMode)) ->
-                         (0 paramOk : (bodyInfo b).paramTys = polyParamTys polySid key) ->
-                         (0 init : initFnBuilder (bodyInfo b) = (polyUid :: rtUids, b0)) ->
-                         (0 tagged : emitTag loc polyUid b0 = Right (tagU, b1)) ->
-                         (0 armsOk : ArmSpine (PolyArm w polySid key (bodyInfo b).retTy polyUid rtUids) mems b1 bDef0 arms) ->
-                         (0 defOk : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm bDef0) = Right (defArm, bEnd)) ->
-                         (0 sealed : finishRoot (BranchOn tagU arms defArm, bEnd) = Right b) ->
-                         Accounted w b
-  DerivedBranchBool    : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 vs : Scope} ->
-                         {0 env : LocalEnv vs} -> {0 innerTy : Ty} -> {0 tTm, fTm : Term vs} ->
-                         {0 condU : UOpId} -> {0 capParams : List UOpId} -> {0 b0, b1, b2 : FnBuilder} ->
-                         {0 tEnd, fEnd : RegionEnd} -> {0 tArm, fArm : RegionId} ->
-                         (0 init : initFnBuilder (bodyInfo b) = (condU :: capParams, b0)) ->
-                         (0 tOk : LoweredTerm w env (TargetIOReturn innerTy) tTm (enterArm b0) tEnd) ->
-                         (0 tClosed : finishSubRegion tEnd = Right (tArm, b1)) ->
-                         (0 fOk : LoweredTerm w env (TargetIOReturn innerTy) fTm (enterArm b1) fEnd) ->
-                         (0 fClosed : finishSubRegion fEnd = Right (fArm, b2)) ->
-                         (0 sealed : finishRoot (BranchOn condU [(1, tArm)] fArm, b2) = Right b) ->
-                         Accounted w b
-  DerivedBranchTwoCtor : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 loc : Loc} ->
-                         {0 innerTy : Ty} ->
-                         {0 scrutP, tagU : UOpId} -> {0 capParams : List UOpId} -> {0 b0, b1, b2, b3 : FnBuilder} ->
-                         {0 aEnd, bEnd : RegionEnd} -> {0 arm0, arm1 : RegionId} ->
-                         (0 init : initFnBuilder (bodyInfo b) = (scrutP :: capParams, b0)) ->
-                         (0 tagged : emitTag loc scrutP b0 = Right (tagU, b1)) ->
-                         (0 aOk : TwoCtorBranchArm w loc scrutP innerTy (enterArm b1) aEnd) ->
-                         (0 aClosed : finishSubRegion aEnd = Right (arm0, b2)) ->
-                         (0 bOk : TwoCtorBranchArm w loc scrutP innerTy (enterArm b2) bEnd) ->
-                         (0 bClosed : finishSubRegion bEnd = Right (arm1, b3)) ->
-                         (0 sealed : finishRoot (BranchOn tagU [(0, arm0)] arm1, b3) = Right b) ->
-                         Accounted w b
+  Worker        : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 execIO : Bool} -> {0 b : BuiltBody} ->
+                  {0 decl : Declaration w gd} -> (0 source : Specialized decl execIO b) -> Accounted w b
+  Support       : (0 source : SupportBody w b) -> Accounted w b
+  DerivedHelper : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 end : RegionEnd} ->
+                  (0 sealed : finishRoot end = Right b) -> Accounted w b
 
 -- Non-termination is divergence, never a missing-clause crash. Only library
 -- definitions that are non-covering, escape-hatched, or in stdlib modules
@@ -309,7 +219,7 @@ buildWorker owner exact cb fc tgt mode (MkProjectedBody args th tree proj _ ps r
   Just (Element env bound) <- pure (present (workerEnv args vals))
     | Nothing => failE (refuse RefType fc "pattern arguments do not match the specialized signature"
                           "check the function's declared arity")
-  bindL (runTree cb fc env proj tgt (Builtin.snd init)) $ \(Element end treeOk) =>
+  bindL (runTree cb fc env proj tgt (Builtin.snd init)) $ \end =>
     bindL (finishRootProofM end) $ \(Element fg sealed) =>
       case decEqFnInfo (bodyInfo fg) info of
         No _ => failE (ErrInternal info.mangledName Misfit)
@@ -318,87 +228,24 @@ buildWorker owner exact cb fc tgt mode (MkProjectedBody args th tree proj _ ps r
             (rewrite infoEq in Builtin.fst reserved) exact rawOk projOk mode
             (rewrite infoEq in sym (Builtin.fst (Builtin.snd reserved)))
             (rewrite infoEq in sym (Builtin.snd (Builtin.snd reserved)))
-            (rewrite infoEq in rewrite ready in valuesOk) bound
-            (rewrite infoEq in rewrite ready in treeOk) sealed))
-
-record CertifiedBranchEnd (0 world : CheckedWorld) (0 fnInfo : FnInfo) where
-  constructor MkBranchEnd
-  branchEnd : RegionEnd
-  0 branchAcc : (body : BuiltBody) -> (0 _ : bodyInfo body = fnInfo) ->
-                (0 _ : finishRoot branchEnd = Right body) -> Accounted world body
-
-emitTwoCtorSwitchCertified : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
-                             Maybe (CtorInfo, Ty) -> CtorInfo -> Ty ->
-                             Term vars -> Term vars -> (fnInfo : FnInfo) ->
-                             (scrutP : UOpId) -> (capParams : List UOpId) -> (b0 : FnBuilder) ->
-                             (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, b0)) ->
-                             LocalEnv vars -> (innerTy : Ty) ->
-                             LowerM {world} (CertifiedBranchEnd world fnInfo)
-emitTwoCtorSwitchCertified cb fc mLeft c1 ty1 arm0Tm arm1Tm fnInfo scrutP capParams b0 initEq lenv innerTy =
-  let loc = fcToLoc fc
-      runArm0 : (bIn : FnBuilder) -> Core (Either FrontErr (aEnd : RegionEnd ** TwoCtorBranchArm world loc scrutP innerTy bIn aEnd))
-      runArm0 bIn = case mLeft of
-        Nothing =>
-          bindL (runTail cb fc lenv arm0Tm (TargetIOReturn innerTy) bIn) $ \(Element aEnd aOk) =>
-            ok (aEnd ** ArmDirect aOk)
-        Just (c0, t0) =>
-          case checkE (emitField loc c0 0 scrutP bIn) of
-            Left err => failE err
-            Right (Element (fUid, bb) fieldOk) =>
-              bindL (runTail cb fc (LCons {x = MN (known Kx) 0} (VRuntime fUid t0) lenv)
-                       (App fc (weaken arm0Tm) (Local fc Nothing 0 First)) (TargetIOReturn innerTy) bb) $ \(Element aEnd aOk) =>
-                ok (aEnd ** ArmField fieldOk aOk)
-      runArm1 : (bIn : FnBuilder) -> Core (Either FrontErr (bEnd : RegionEnd ** TwoCtorBranchArm world loc scrutP innerTy bIn bEnd))
-      runArm1 bIn =
-        case checkE (emitField loc c1 0 scrutP bIn) of
-          Left err => failE err
-          Right (Element (fUid, bb) fieldOk) =>
-            bindL (runTail cb fc (LCons {x = MN (known Kx) 0} (VRuntime fUid ty1) lenv)
-                     (App fc (weaken arm1Tm) (Local fc Nothing 0 First)) (TargetIOReturn innerTy) bb) $ \(Element bEnd bOk) =>
-              ok (bEnd ** ArmField fieldOk bOk)
-  in case checkE (emitTag loc scrutP b0) of
-       Left err => failE err
-       Right (Element (tagUid, b1) tagged) =>
-         bindL (runArm0 (enterArm b1)) $ \(aEnd ** aArm) =>
-         case checkE (finishSubRegion aEnd) of
-           Left err => failE (ErrInternal (builderFnName (snd aEnd)) (Misbuilt (show err)))
-           Right (Element (arm0, b2) aClosed) =>
-             bindL (runArm1 (enterArm b2)) $ \(bEnd ** bArm) =>
-             case checkE (finishSubRegion bEnd) of
-               Left err => failE (ErrInternal (builderFnName (snd bEnd)) (Misbuilt (show err)))
-               Right (Element (arm1, b3) bClosed) =>
-                 ok (MkBranchEnd (BranchOn tagUid [(0, arm0)] arm1, b3)
-                     (\body, infoEq, sealed =>
-                       DerivedBranchTwoCtor (rewrite infoEq in initEq) tagged aArm aClosed bArm bClosed sealed))
+            (rewrite infoEq in rewrite ready in valuesOk) bound sealed))
 
 ||| Emit a function for a non-tail `ifThenElse`, `either` or `maybe` action,
 ||| so it lowers by `OpSwitch` with no closure and one continuation.
 emitExecBranchHelper : {0 world : CheckedWorld} -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) -> FC -> LocalEnv vars -> NatSet -> UOpId -> Ty -> Ty ->
-                       ((fnInfo : FnInfo) -> (scrutP : UOpId) -> (capParams : List UOpId) ->
-                        (bInit : FnBuilder) -> (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, bInit)) ->
-                        LocalEnv vars ->
-                        Core (Either FrontErr (CertifiedBranchEnd world fnInfo))) ->
+                       (UOpId -> FnBuilder -> LocalEnv vars -> LowerM {world} RegionEnd) ->
                        FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 emitExecBranchHelper bds fc lenv freeSet scrutUid scrutTy innerTy buildBranch b0 = do
   let (captured, install) = prepareCaptures freeSet lenv
   fnInfo <- newFn "__io_br" ((scrutTy, Owned) :: map (\(_, ty) => (ty, Owned)) captured) innerTy
-  go fnInfo captured install (initFnBuilder fnInfo) Refl
-  where
-    go : (fnInfo : FnInfo) -> (captured : List (UOpId, Ty)) ->
-         (install : List UOpId -> Maybe (LocalEnv vars)) ->
-         (init : (List UOpId, FnBuilder)) -> (0 initEq : initFnBuilder fnInfo = init) ->
-         Core (Either FrontErr (UOpId, FnBuilder))
-    go fnInfo captured install ((scrutP :: capParams), hb0) initEq =
+  case initFnBuilder fnInfo of
+    (scrutP :: capParams, hb0) =>
       bindL (openCaptures hb0 (install capParams)) $ \inner =>
-      bindL (buildBranch fnInfo scrutP capParams hb0 initEq inner) $ \(MkBranchEnd end mkAcc) =>
-      bindL (finishRootProofM end) $ \(Element body sealed) =>
-        case decEqFnInfo (bodyInfo body) fnInfo of
-          No _ => failE (ErrInternal fnInfo.mangledName Misfit)
-          Yes infoEq => do
-            let 0 acc = mkAcc body infoEq sealed
-            update Bds (SortedMap.insert (bodyGraph body).fnId (Element body acc))
-            pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
-    go fnInfo _ _ _ _ = failE (ErrInternal fnInfo.mangledName Misfit)
+      bindL (buildBranch scrutP hb0 inner) $ \end =>
+      bindL (finishRootProofM end) $ \(Element body sealed) => do
+        update Bds (SortedMap.insert (bodyGraph body).fnId (Element body (DerivedHelper sealed)))
+        pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
+    _ => failE (ErrInternal fnInfo.mangledName Misfit)
 
 buildBranch : {0 world : CheckedWorld} -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
               LowerCallbacks world -> FC -> LocalEnv vars -> UOpId -> BranchShape -> Ty ->
@@ -408,21 +255,15 @@ buildBranch bds cb fc lenv u shape innerTy a b b1 = do
   sb <- prepareStatic lenv b
   let scrutTy = case shape of BooleanChoice => TBool; TaggedChoice sid _ _ _ => TSum sid
   emitExecBranchHelper bds fc lenv (NatSet.union (freeIndicesSet 0 sa) (freeIndicesSet 0 sb)) u scrutTy innerTy
-    (\fnInfo, p, capParams, hb0, initEq, hEnv => case shape of
+    (\p, hb0, hEnv => case shape of
       TaggedChoice _ left ci ty =>
-        emitTwoCtorSwitchCertified cb fc left ci ty sa sb fnInfo p capParams hb0 initEq hEnv innerTy
+        emitTwoCtorSwitch cb fc left ci ty sa sb p hEnv (TargetIOReturn innerTy) hb0
       BooleanChoice =>
-        bindL (runTail cb fc hEnv sa (TargetIOReturn innerTy) (enterArm hb0)) $ \(Element tEnd tOk) =>
-        case checkE (finishSubRegion tEnd) of
-          Left err => failE (ErrInternal (builderFnName (snd tEnd)) (Misbuilt (show err)))
-          Right (Element (tArm, hb1) tClosed) =>
-            bindL (runTail cb fc hEnv sb (TargetIOReturn innerTy) (enterArm hb1)) $ \(Element fEnd fOk) =>
-            case checkE (finishSubRegion fEnd) of
-              Left err => failE (ErrInternal (builderFnName (snd fEnd)) (Misbuilt (show err)))
-              Right (Element (fArm, hb2) fClosed) =>
-                ok (MkBranchEnd (BranchOn p [(1, tArm)] fArm, hb2)
-                      (\body, infoEq, sealed =>
-                        DerivedBranchBool (rewrite infoEq in initEq) tOk tClosed fOk fClosed sealed))) b1
+        bindL (lowerTail cb fc hEnv sa (TargetIOReturn innerTy) (enterArm hb0)) $ \tEnd =>
+        bindL (finishSubRegionM tEnd) $ \(tArm, hb1) =>
+        bindL (lowerTail cb fc hEnv sb (TargetIOReturn innerTy) (enterArm hb1)) $ \fEnd =>
+        bindL (finishSubRegionM fEnd) $ \(fArm, hb2) =>
+          ok (BranchOn p [(1, tArm)] fArm, hb2)) b1
 
 mutual
   rwHooks : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
@@ -450,7 +291,7 @@ mutual
     (\fc, f => specialize world bds rw False f.callee f.origin Signature fc . Just)
     (\fc, f => specialize world bds rw True f.callee f.origin Signature fc . Just)
     (\fc, env, tm, ty, b => lowerExpr (cbs world bds rw) fc env tm ty b)
-    (\fc, env, tm, tgt, b => bindL (runTail (cbs world bds rw) fc env tm tgt b) $ \(Element end _) => ok end)
+    (\fc, env, tm, tgt, b => lowerTail (cbs world bds rw) fc env tm tgt b)
     (\fc, env, tm, ty, b => lowerExecIO (cbs world bds rw) fc env tm ty b)
     (\fc, env, u, shape, ty, a, b, start => buildBranch bds (cbs world bds rw) fc env u shape ty a b start)
     (\fc, env, fn, args, cid, b => lowerInlineIOValue (cbs world bds rw) fc env fn args cid b)
@@ -569,87 +410,51 @@ mutual
         polySid = site.paPolySid
         paArg = site.paArgument
         paFc = site.paFc
-    in case decEqParams info.paramTys (polyParamTys polySid paArg) of
-      No _ => failE (ErrInternal info.mangledName Misfit)
-      Yes paramOk => initPoly info polySid paArg paFc paramOk (initFnBuilder info) Refl
+    in case initFnBuilder info of
+      (polyUid :: rtUids, b0) => do
+        stLoc <- get LSt
+        let paLoc = crashLoc stLoc paFc
+        bindL (pure (emitTag paLoc polyUid b0)) $ \(tagUid, b1) => do
+          st0 <- get LSt
+          put LSt ({ polySites $= insert key ({ paState := SiteBuiltAt (length mems) info } site) } st0)
+          bindL (buildArms info polySid paArg polyUid rtUids mems b1) $ \(arms, b2) =>
+          bindL (finishSubRegionM (CrashAt CrashPremiseFalse paLoc, enterArm b2)) $ \(defArm, b3) =>
+          bindL (finishRootProofM (BranchOn tagUid arms defArm, b3)) $ \(Element fg sealed) => do
+            update Bds (SortedMap.insert (bodyGraph fg).fnId (Element fg (DerivedHelper sealed)))
+            ok ()
+      _ => failE (ErrInternal info.mangledName Misfit)
     where
-      invokeArg : {0 ws : Scope} -> (m : PolyMember) -> (info : FnInfo) -> (b, ba1 : FnBuilder) ->
+      invokeArg : {0 ws : Scope} -> (m : PolyMember) -> (info : FnInfo) -> (ba1 : FnBuilder) ->
                   (capEnv : LocalEnv ws) -> (bodyTm : Term ws) ->
-                  (0 sameFn : builderFnId ba1 = builderFnId b) ->
                   (paArg : Either ClosedTerm (Ty, OwnershipMode)) -> (rtUids : List UOpId) ->
-                  Core (Either FrontErr (armEnd : RegionEnd ** PolyApplied world capEnv bodyTm info.retTy paArg rtUids (builderFnId b) ba1 armEnd))
-      invokeArg m info b ba1 capEnv bodyTm sameFn (Left arg) [] =
-        bindL (runTail (cbs world bds rw) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) (TargetReturn info.retTy) ba1) $ \(Element armEnd bodyOk) =>
-          ok (armEnd ** PolyAppStatic bodyOk sameFn)
-      invokeArg m info b ba1 capEnv bodyTm sameFn (Right (ty, _)) [u] =
-        case checkTyEq ba1 u ty of
-          Nothing => failE (refuse RefType m.pmFc "polymorphic argument operand does not match its declared type"
-                              "supply one operand matching the specialized parameter type")
-          Just argTy =>
-            bindL (runTail (cbs world bds rw) m.pmFc (LCons {x = MN (known Kx) 0} (VRuntime u ty) capEnv)
-                     (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) (TargetReturn info.retTy) ba1) $ \(Element armEnd bodyOk) =>
-              ok (armEnd ** PolyAppRt bodyOk argTy sameFn)
-      invokeArg m _ _ _ _ _ _ _ _ =
+                  Core (Either FrontErr RegionEnd)
+      invokeArg m info ba1 capEnv bodyTm (Left arg) [] =
+        lowerTail (cbs world bds rw) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) (TargetReturn info.retTy) ba1
+      invokeArg m info ba1 capEnv bodyTm (Right (ty, _)) [u] =
+        lowerTail (cbs world bds rw) m.pmFc (LCons {x = MN (known Kx) 0} (VRuntime u ty) capEnv)
+          (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) (TargetReturn info.retTy) ba1
+      invokeArg m _ _ _ _ _ _ =
         failE (refuse RefType m.pmFc "polymorphic call does not match its specialized signature"
                  "supply one operand for a runtime parameter")
 
       buildArms : (info : FnInfo) -> (polySid : Nat) -> (paArg : Either ClosedTerm (Ty, OwnershipMode)) ->
                   (polyUid : UOpId) -> (rtUids : List UOpId) ->
                   (ms : List PolyMember) -> (b : FnBuilder) ->
-                  Core (Either FrontErr (res : (List (Integer, RegionId), FnBuilder) **
-                    ArmSpine (PolyArm world polySid paArg info.retTy polyUid rtUids) ms b (Builtin.snd res) (Builtin.fst res)))
-      buildArms _ _ _ _ _ [] b = ok (([], b) ** ArmsNil)
+                  Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
+      buildArms _ _ _ _ _ [] b = ok ([], b)
       buildArms info polySid paArg pUid rtUids (m :: ms) b =
-        case decEq m.pmCtor.ctorSum polySid of
-          No _ => failE (ErrInternal info.mangledName Misfit)
-          Yes inPoly => case decEq m.pmCtor.isImpossible False of
-            No _ => failE (ErrInternal info.mangledName Misfit)
-            Yes live => case emitFieldsInArm (fcToLoc m.pmFc) m.pmCtor pUid b of
-              Left err => failE err
-              Right (Element (capVals, ba1) armPrf) =>
-                let 0 fieldsEq = fst armPrf
-                    0 sameFn   = fst (snd armPrf)
-                    0 sameRgn  = snd (snd armPrf)
-                in case peelCapLamsProof LNil m.pmCapTm capVals [] of
-                  Nothing => failE (refuse RefType m.pmFc "polymorphic capture template does not match captured values"
-                                      "preserve the lambda binders of the captured closure")
-                  Just (MkPeeled _ capEnv bodyTm [] ** peeled) =>
-                    bindL (invokeArg m info b ba1 capEnv bodyTm sameFn paArg rtUids) $ \(armEnd ** applied) =>
-                      case checkE (finishSubRegion armEnd) of
-                        Left err => failE (ErrInternal (builderFnName (snd armEnd)) (Misbuilt (show err)))
-                        Right (Element (armR, ba3) closed) =>
-                          bindL (buildArms info polySid paArg pUid rtUids ms ba3) $ \((rest, bFin) ** restOk) =>
-                            ok (((cast m.pmCtor.ctorId, armR) :: rest, bFin) **
-                                  ArmsCons (PolyArmDerived inPoly live Refl fieldsEq peeled sameFn sameRgn applied closed) restOk)
-                  Just (_ ** _) => failE (ErrInternal info.mangledName Misfit)
-
-      initPoly : (info : FnInfo) -> (polySid : Nat) -> (paArg : Either ClosedTerm (Ty, OwnershipMode)) -> (paFc : FC) ->
-                 (0 paramOk : info.paramTys = polyParamTys polySid paArg) ->
-                 (init : (List UOpId, FnBuilder)) -> (0 initEq : initFnBuilder info = init) ->
-                 Core (Either FrontErr ())
-      initPoly info polySid paArg paFc paramOk (polyUid :: rtUids, b0) initEq = do
-        stLoc <- get LSt
-        let paLoc = crashLoc stLoc paFc
-        case checkE (emitTag paLoc polyUid b0) of
-          Left err => failE err
-          Right (Element (tagUid, b1) tagged) => do
-            st0 <- get LSt
-            put LSt ({ polySites $= insert key ({ paState := SiteBuiltAt (length mems) info } site) } st0)
-            bindL (buildArms info polySid paArg polyUid rtUids mems b1) $ \((arms, b2) ** armsOk) =>
-              case checkE (finishSubRegion (CrashAt CrashPremiseFalse paLoc, enterArm b2)) of
-                Left err => failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
-                Right (Element (defArm, b3) defOk) =>
-                  bindL (finishRootProofM (BranchOn tagUid arms defArm, b3)) $ \(Element fg sealed) =>
-                    case decEqFnInfo (bodyInfo fg) info of
-                      No _ => failE (ErrInternal info.mangledName Misfit)
-                      Yes infoEq => do
-                        let 0 acc : Accounted world fg
-                            acc = DerivedPoly polySid paArg
-                                                   (rewrite infoEq in paramOk) (rewrite infoEq in initEq)
-                                                   tagged (rewrite infoEq in armsOk) defOk sealed
-                        update Bds (SortedMap.insert (bodyGraph fg).fnId (Element fg acc))
-                        ok ()
-      initPoly info _ _ _ _ _ _ = failE (ErrInternal info.mangledName Misfit)
+        if m.pmCtor.ctorSum /= polySid || m.pmCtor.isImpossible
+          then failE (ErrInternal info.mangledName Misfit)
+          else bindL (pure (emitFields (fcToLoc m.pmFc) m.pmCtor pUid (enterArm b))) $ \(capVals, ba1) =>
+            case peelCapLamsProof LNil m.pmCapTm capVals [] of
+              Nothing => failE (refuse RefType m.pmFc "polymorphic capture template does not match captured values"
+                                  "preserve the lambda binders of the captured closure")
+              Just (MkPeeled _ capEnv bodyTm [] ** _) =>
+                bindL (invokeArg m info ba1 capEnv bodyTm paArg rtUids) $ \armEnd =>
+                bindL (finishSubRegionM armEnd) $ \(armR, ba3) =>
+                bindL (buildArms info polySid paArg pUid rtUids ms ba3) $ \(rest, bFin) =>
+                  ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
+              Just (_ ** _) => failE (ErrInternal info.mangledName Misfit)
 
   sealAllPolySums : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Core ()
   sealAllPolySums = do

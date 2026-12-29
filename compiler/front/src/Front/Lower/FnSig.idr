@@ -856,12 +856,6 @@ data TemplateRoute : TemplateKind -> Bool -> Type where
   Residual : (0 allowed : Either (ready = True) (k = StrictData)) ->
              ClosedTerm -> List (RtArg, Ty) -> TemplateRoute k ready
 
-total
-0 strictType : (choice : TemplateRoute TypeOnly False) -> choice = Demand
-strictType Demand = Refl
-strictType (Residual (Left Builtin.Refl) _ _) impossible
-strictType (Residual (Right Builtin.Refl) _ _) impossible
-
 data TemplateInput : TemplateKind -> Type where
   Checked : (0 ready : Bool) -> TemplateRoute k ready -> TemplateInput k
 

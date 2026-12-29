@@ -66,10 +66,6 @@ staticValTerm (VStaticCap tm caps) = residualData tm caps
 staticValTerm (VRefined _ _ tm) = tm
 staticValTerm _                 = Erased EmptyFC Placeholder
 
-total
-0 closedField : (source : ClosedTerm) -> staticValTerm (VStaticCap source []) = source
-closedField _ = Refl
-
 -- A function's type past some arguments. `uses` has the variables that the
 -- rest past each binder mentions, or nothing if the rest computes.
 public export
@@ -362,15 +358,6 @@ peelCapLams : {0 vars : Scope} -> LocalEnv vars -> Term vars -> List (UOpId, Ty)
 peelCapLams lenv (Bind _ x (Lam {}) sc) ((u, t) :: rest) args k =
   peelCapLams (LCons (VRuntime u t) lenv) sc rest (map weaken args) k
 peelCapLams lenv tm _ args k = k lenv tm args
-
-||| Static substitution terms corresponding to each lexical binding in `lenv`.
-public export
-localSubsts : LocalEnv vars -> List ClosedTerm
-localSubsts LNil         = []
-localSubsts (LCons v vs) = staticValTerm v :: localSubsts vs
-localSubsts (LIndex _ vs) = Erased EmptyFC Placeholder :: localSubsts vs
-localSubsts (LTerm _ v vs) = staticValTerm v :: localSubsts vs
-localSubsts (LWitness _ vs) = localSubsts vs
 
 public export
 setLocalVal : Nat -> LocalVal -> LocalEnv vars -> LocalEnv vars

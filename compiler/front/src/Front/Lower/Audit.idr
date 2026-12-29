@@ -3,7 +3,6 @@
 ||| Pre/post-lowering user-module audit and transitive proof-totality check.
 module Front.Lower.Audit
 
-import Core.Binary
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
@@ -25,7 +24,7 @@ import Front.Diag
 import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
-import Front.Lower.SumType
+import Front.Lower.SumType as SumType
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Idris.Snapshot
@@ -115,15 +114,14 @@ auditAfterLower mainMod mainDef = do
 -- The checked tree keeps calls in erased arguments. Audit its references
 -- and the signature of every local declaration, including private imports.
 export
-auditSource : {auto c : Ref Ctxt Defs} -> ModuleIdent -> GlobalDef -> Core (Either FrontErr ())
-auditSource mainMod mainDef = do
+auditSource : {auto c : Ref Ctxt Defs} -> CheckedWorld -> GlobalDef -> Core (Either FrontErr ())
+auditSource world mainDef = do
   defs <- get Ctxt
+  let mainMod = worldRoot world
   Right () <- pure (auditLoadedWith checkSource (mainFcOf mainMod mainDef) defs) | Left err => pure (Left err)
   Nothing <- externalHole defs | Just (h,fc) => pure (unsolvedHole h fc)
-  names <- for (mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported) $ \m => do
-    file <- moduleFile defs.files defs.gamma.idents !(settledFile defs.files EmptyFC m)
-    pure (map fst file.definitions)
-  audit defs (savedNames defs ++ concat names)
+  decls <- localDeclarations world
+  audit (map fst decls)
   where
     forbidden : FC -> Name -> Maybe FrontErr
     forbidden fc n = do
@@ -131,17 +129,16 @@ auditSource mainMod mainDef = do
       let err = Just (refuse k fc (pre ++ show n ++ suf) how)
       case k of RefThreads => err; RefFinalizer => err; _ => Nothing
 
-    audit : Defs -> List Name -> Core (Either FrontErr ())
-    audit _ [] = pure (Right ())
-    audit defs (n :: ns) = do
-      Just gd <- lookupCtxtExact n defs.gamma | Nothing => throw (UndefinedName EmptyFC n)
-      let Just sig = signatureRefs gd | Nothing => throw (InternalError ("cannot resolve signature of " ++ show n))
+    audit : List GlobalDef -> Core (Either FrontErr ())
+    audit [] = pure (Right ())
+    audit (gd :: gds) = do
+      let Just sig = signatureRefs gd | Nothing => throw (InternalError ("cannot resolve signature of " ++ show gd.fullname))
       deps <- case (gd.definition, gd.refersToM) of
         (PMDef _ _ body, Nothing) => keys . CaseTree.addRefs (NS builtinNS (knownUN Kassert_total)) empty <$> treeOf body
         _ => pure (map fst (refersTo gd))
       refs <- traverse toFullNames (deps ++ sig)
       case mapMaybe (forbidden gd.location) refs of
-        [] => audit defs ns
+        [] => audit gds
         e :: _ => pure (Left e)
 
 public export

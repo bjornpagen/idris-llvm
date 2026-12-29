@@ -180,7 +180,7 @@ lowerExternalHook cb fc (HookStrNat sh) fullN args lenv expTy b0 =
 lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
   let coerceBig : CrashCause -> Maybe Integer -> UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
       coerceBig cause mBnd u b1 = bindL (emitFinCoerce {cause} fc mBnd u TBig expTy b1) $
-        maybe (failE (refuse RefPrimitive fc "expected a Fin result" "check return type")) (\(res ** _) => ok res)
+        maybe (failE (refuse RefPrimitive fc "expected a Fin result" "check return type")) ok
       lowerMaybeFin : String -> Term vars -> Term vars -> Bool -> Core (Either FrontErr (UOpId, FnBuilder))
       lowerMaybeFin label nTm xTm isStrengthen =
         let bad = failE (refuse RefPrimitive fc (label ++ " expects Maybe (Fin n)") "check return type") in
@@ -231,7 +231,7 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
         traceIndex fc ("Fin value=" ++ show (substStaticEnv lenv xTm)) index
         bound <- closedNatBound index
         Nothing <- pure (if finStorage expTy && isNothing bound then liveNat lenv nTm else Nothing)
-          | Just n => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b) => map (map (\(output ** _) => output)) (requireLiveFin fc expTy n u b)
+          | Just n => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b) => requireLiveFin fc expTy n u b
         inertX <- inertValue lenv xTm
         -- A value checked here against its known bound cannot fail it later.
         let checked = isJust bound && isJust (tyFinBound expTy)

@@ -188,7 +188,7 @@ checkInterface tracer inputs input = freshChecker tracer ErrorLvl $ do
                                           (loadContract origin input bytes)
     let gd = opDef (fst (head (rootDecls contract)))
         root = worldRoot world
-    audited <- bindL (auditSource root gd) (const (auditAfterLower root gd))
+    audited <- bindL (auditSource world gd) (const (auditAfterLower root gd))
     -- Audit errors carry a location in the text but no editor span.
     send (case audited of
             Left err => diagnostic origin EmptyFC (formatFrontErr err)

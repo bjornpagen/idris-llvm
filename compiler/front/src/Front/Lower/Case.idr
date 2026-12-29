@@ -794,15 +794,10 @@ mutual
 -- type records the inputs and result without evaluating a lowering action.
 %default total
 
-export
-data LoweredTree : (0 w : CheckedWorld) -> {0 vs : Scope} -> LocalEnv vs ->
-                   LowerTarget -> CaseTree vs -> FnBuilder -> RegionEnd -> Type where
-  RanTree : LoweredTree w env tgt tree b end
-
 export covering
 runTree : {0 w : CheckedWorld} -> {0 vs : Scope} ->
           LowerCallbacks w -> FC -> (env : LocalEnv vs) -> (tree : CaseTree vs) -> (tgt : LowerTarget) -> (b : FnBuilder) ->
-          LowerM {world = w} (Subset RegionEnd (LoweredTree w env tgt tree b))
+          LowerM {world = w} RegionEnd
 runTree cb fc env tree tgt b =
   let live : Leaves Term = MkLeaves (\tm => pure (ownScope tm)) (\tm => pure (resultHead tm)) in
-  bindL (lowerTree cb fc live env tree tgt b) $ \end => ok (Element end RanTree)
+  lowerTree cb fc live env tree tgt b

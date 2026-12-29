@@ -37,6 +37,6 @@ export
 0 invalidatesCrossesBoundary : (nd : UOpNode) ->
                                (nodeProps nd).invalidatesHeapReads = True ->
                                isJust (boundaryOfNode nd) = True
-invalidatesCrossesBoundary nd inv with (case nd.instr of InstGuard {} => True; _ => False)
+invalidatesCrossesBoundary nd inv with (isGuardInstr nd.instr)
   _ | True  = Refl
   _ | False = boundaryOfPropsInvalidates (nodeProps nd) inv

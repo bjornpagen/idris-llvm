@@ -427,13 +427,6 @@ data Passage : Type where
   UnverifiedTransfer : Passage
 
 public export
-record SealedSynth (0 w : CheckedWorld) where
-  constructor MkSealedSynth
-  ssRecipe  : SynthRecipe
-  ssInfo    : FnInfo
-  0 ssProof : SynthFn w ssRecipe ssInfo
-
-public export
 data SeqCacheEntry : (0 w : CheckedWorld) -> Type where
   NoSeqRep  : SeqCacheEntry w
   HasSeqRep : (h : DeclHandle w ** CertifiedSequence w h) -> SeqCacheEntry w
@@ -449,7 +442,6 @@ record LowerState (0 world : CheckedWorld) where
   closTable   : ClosTable
   nextFn      : Bound Functions
   fnMap       : StringMap SpecStatus
-  synthFinMap : StringMap (Either FrontErr (SealedSynth world))
   instances   : Specializations
   operandMap  : SortedMap Operand Operand
   actionFlows : SortedMap FnId ActionFlow
@@ -487,7 +479,7 @@ initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool
                     (imports : RustRegistry) -> Providers KnownFn world imports ->
                     ((b : BuiltBody) -> (0 acc : SupportBody world b) -> Core ()) -> LowerState world
 initialLowerState world buf mods tracing imports providers installSupport =
-  MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound StringMap.empty StringMap.empty NameMap.empty
+  MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound StringMap.empty NameMap.empty
     empty empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger tracing
     empty empty empty [] SSet.empty

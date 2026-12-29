@@ -34,6 +34,7 @@ import Data.List.Elem
 import Data.List.HasLength
 import Data.List.Quantifiers
 import Data.Maybe
+import Data.Nat
 import Data.String
 import Decidable.Equality
 import Front.Diag
@@ -363,6 +364,12 @@ public export
 data BoundaryDirection = ToCarrier | FromCarrier
 
 public export
+Eq BoundaryDirection where
+  ToCarrier   == ToCarrier   = True
+  FromCarrier == FromCarrier = True
+  _ == _ = False
+
+public export
 operandIndex : BoundaryDirection -> Nat
 operandIndex ToCarrier = 2
 operandIndex FromCarrier = 1
@@ -464,7 +471,7 @@ refuseSequenceRep fc rej =
 
 ||| Resolve a data constructor to its certified `CertifiedSequence` and role when
 ||| its owning family lowers to `List`. Refuses malformed contracted families.
-export
+public export
 data CtorProjection : (0 source : Name) -> Type where
   Project : {0 w : CheckedWorld} -> {0 fam : DeclHandle w} -> {0 source : Name} ->
             (0 rep : CertifiedSequence w fam) -> Name -> Nat -> List Bool -> CtorProjection source
@@ -730,13 +737,6 @@ isExactListName _ = False
 public export
 isListDecl : Declaration w gd -> Bool
 isListDecl = isExactListName . declarationName
-
-||| Sealed witness tying a term's `TyCon`/`Func` head and its argument spine
-||| to the exact resolved `Declaration w gd` in `CheckedWorld w`.
-export
-data HeadDecl : (0 w : CheckedWorld) -> (0 tm : ClosedTerm) -> (0 args : List ClosedTerm) ->
-                {0 gd : GlobalDef} -> (0 decl : Declaration w gd) -> Type where
-  MkHeadDecl : HeadDecl w tm args decl
 
 ||| Sealed witness tying a `Name` to the exact resolved `Declaration w gd` in `CheckedWorld w`.
 export
@@ -1306,17 +1306,6 @@ resumeSealSequenceRep w (MkPendingSeqSeal fk en z shape carrier f pend) = do
   clStep <- resumeProofClosure w pend
   pure (wrapSeqClosure fk en z shape carrier f clStep)
 
-||| Resolve a closed term's `TyCon` head directly to its checked `Declaration w gd`.
-export
-resolveTyConHead : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
-                   Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** args : List ClosedTerm ** HeadDecl w tm args decl))
-resolveTyConHead w tm = case unwindApp (stripWrap tm) of
-  (Ref _ (TyCon _) tn, args) => do
-    full <- toFullNames tn
-    Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
-    pure (Just (gd ** decl ** args ** MkHeadDecl))
-  _ => pure Nothing
-
 -- Every actual computation over indices uses this policy.
 export
 indexOpts : Evaluation
@@ -1359,269 +1348,6 @@ layoutEquation w decl = do
     shape False (Local {}) = True
     shape False (PrimVal {}) = True
     shape _ _ = False
-
-||| Sealed single-step reduction witness for an applied type alias in `CheckedWorld w`.
-||| Only the reducers and argument congruence issue these witnesses.
-export
-data AliasStep : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> (0 reduced : ClosedTerm) -> Type where
-  MkBetaStep     : {0 x : Name} -> {0 sc : Term [x]} -> {0 arg : ClosedTerm} -> {0 args : List ClosedTerm} ->
-                   (0 spine : unwindApp (stripWrap fDom) = (Bind fc x (Lam loc rig info dom) sc, arg :: args)) ->
-                   AliasStep w fDom (apply EmptyFC (subst arg sc) args)
-  MkEtaStep      : {0 x : Name} -> {0 sc : Term [x]} ->
-                   (0 head : stripWrap fDom = Bind fc x (Lam loc rig info dom) sc) ->
-                   (0 exact : etaDrop sc = Just reduced) -> AliasStep w fDom reduced
-  MkAliasStep    : {0 fgd : GlobalDef} -> (0 fdecl : Declaration w fgd) ->
-                   (0 args : List ClosedTerm) -> (0 hd : HeadDecl w fDom args fdecl) ->
-                   AliasStep w fDom reduced
-  MkAliasArgStep : {0 fgd : GlobalDef} -> (0 fdecl : Declaration w fgd) ->
-                   (0 args : List ClosedTerm) -> (0 hd : HeadDecl w fDom args fdecl) ->
-                   (0 idx : Nat) -> {0 arg, arg' : ClosedTerm} ->
-                   (0 atIdx : getAt idx args = Just arg) ->
-                   (0 inner : AliasStep w arg arg') ->
-                   AliasStep w fDom reduced
-
--- Replay the key's forwarding-lambda contraction only at the matching
--- nominal argument. Neither a stuck alias nor a different head suffices.
-export
-stepNominalEta : {0 w : CheckedWorld} -> (raw, target : ClosedTerm) ->
-                 Maybe (next : ClosedTerm ** AliasStep w raw next)
-stepNominalEta raw target with (stripWrap raw) proof atHead
-  _ | Bind _ _ (Lam {}) sc with (etaDrop sc) proof exact
-    _ | Just next = if termKey next == termKey target then Just (next ** MkEtaStep atHead exact) else Nothing
-    _ | Nothing = Nothing
-  _ | _ = Nothing
-
-||| Sealed multi-branch alias expansion witness for an applied type alias in `CheckedWorld w`.
-||| Constructor is private: issued solely by `stepAppliedAlias`.
-export
-data AliasUnion : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> (0 leaves : List ClosedTerm) -> Type where
-  MkAliasUnion : {0 fgd : GlobalDef} -> (0 fdecl : Declaration w fgd) ->
-                 (0 args : List ClosedTerm) -> (0 hd : HeadDecl w fDom args fdecl) ->
-                 AliasUnion w fDom leaves
-
-public export
-data AliasStepResult : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> Type where
-  AliasNotFunc : AliasStepResult w fDom
-  AliasInvalid : String -> AliasStepResult w fDom
-  AliasReduced : (h : Either (List KeyNode) (DeclHandle w)) -> (args : List ClosedTerm) ->
-                 (reduced : ClosedTerm) -> (step : AliasStep w fDom reduced) ->
-                 AliasStepResult w fDom
-  AliasBranch  : (h : DeclHandle w) -> (args : List ClosedTerm) ->
-                 (leaves : List ClosedTerm) -> (uStep : AliasUnion w fDom leaves) ->
-                 AliasStepResult w fDom
-  AliasNeedArg : {0 fgd : GlobalDef} -> (fdecl : Declaration w fgd) ->
-                 (args : List ClosedTerm) -> (hd : HeadDecl w fDom args fdecl) ->
-                 (idx : Nat) -> (arg : ClosedTerm) -> (0 atIdx : getAt idx args = Just arg) ->
-                 AliasStepResult w fDom
-
-replaceAtList : Nat -> a -> List a -> List a
-replaceAtList _ _ [] = []
-replaceAtList Z x (_ :: xs) = x :: xs
-replaceAtList (S k) x (y :: xs) = y :: replaceAtList k x xs
-
-||| Lift a single-step reduction of one argument at index `idx` into a reduction
-||| of the enclosing applied type alias without losing its checked head or spine.
-export
-stepAliasArg : {0 w : CheckedWorld} -> (fDom : ClosedTerm) -> {0 fgd : GlobalDef} ->
-               (fdecl : Declaration w fgd) -> (args : List ClosedTerm) ->
-               (hd : HeadDecl w fDom args fdecl) ->
-               (idx : Nat) -> {0 arg : ClosedTerm} -> (arg' : ClosedTerm) ->
-               (0 atIdx : getAt idx args = Just arg) ->
-               AliasStep w arg arg' ->
-               (reduced : ClosedTerm ** AliasStep w fDom reduced)
-stepAliasArg fDom fdecl args hd idx arg' atIdx inner =
-  let fc = case stripWrap fDom of
-             App f _ _ => f
-             _ => EmptyFC
-      args' = replaceAtList idx arg' args
-      reduced = case unwindApp (stripWrap fDom) of
-                  (h, _) => apply fc h args'
-  in (reduced ** MkAliasArgStep fdecl args hd idx atIdx inner)
-
-toAliasLocalVals : List ClosedTerm -> List LocalVal
-toAliasLocalVals [] = []
-toAliasLocalVals (Erased _ _ :: rest) = VErased :: toAliasLocalVals rest
-toAliasLocalVals (a :: rest) = VStatic a :: toAliasLocalVals rest
-
-data AliasWalkOut = AWLeaves (List ClosedTerm) | AWNeedIdx Nat | AWInvalid String
-
-data AliasScrutMode
-  = ASAll
-  | ASCon Name Int Nat (List ClosedTerm)
-  | ASNamed Name (List LocalVal)
-  | ASConst Constant
-  | ASDelay ClosedTerm
-  | ASDefault String
-
-classifyAliasScrut : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
-                     (idx : Nat) -> LocalEnv vars -> (0 p : IsVar nm idx vars) ->
-                     Core (Either AliasWalkOut AliasScrutMode)
-classifyAliasScrut idx env p = case lookupLocal idx env p of
-  VErased => pure (Right ASAll)
-  VStatic scrut => do
-    scrutF <- toFullNames (stripWrap scrut)
-    let (hd, hArgs) = unwindApp scrutF
-    case hd of
-      Ref _ Func _ => pure (Left (AWNeedIdx idx))
-      Bind _ _ (Lam {}) _ => case hArgs of
-        [] => pure (Right (ASDefault "unapplied lambda in alias"))
-        _ => pure (Left (AWNeedIdx idx))
-      Ref _ (DataCon dtag dar) dname => do
-        fullD <- toFullNames dname
-        pure (Right (ASCon fullD dtag dar hArgs))
-      Ref _ (TyCon _) tname => do
-        fullT <- toFullNames tname
-        pure (Right (ASNamed fullT (toAliasLocalVals hArgs)))
-      PrimVal _ cv => pure (Right (ASConst cv))
-      TType _ _ => pure (Right (ASNamed (knownUN KType) []))
-      TDelayed _ _ inner => pure (Right (ASDelay inner))
-      Bind _ _ (Pi _ r info dom) cod =>
-        if plainArrow r info
-          then pure (Right (ASNamed (knownUN KArrow) [VStatic dom, VStatic (subst (Erased EmptyFC Placeholder) cod)]))
-          else pure (Right (ASDefault "non-plain Pi cannot match arrow in alias"))
-      _ => pure (Right (ASDefault "stuck alias scrutinee"))
-  _ => pure (Left (AWInvalid "non-static alias scrutinee"))
-
-mutual
-  walkAliasAlts : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
-                  Leaves t -> LocalEnv vars -> List ClosedTerm -> AliasScrutMode -> List (CaseAlt' t vars) ->
-                  Core AliasWalkOut
-  walkAliasAlts _ _ _ ASAll [] = pure (AWLeaves [])
-  walkAliasAlts _ _ _ (ASCon fullD _ _ _) [] = pure (AWInvalid ("no matching constructor arm for " ++ show fullD))
-  walkAliasAlts _ _ _ (ASNamed target _) [] = pure (AWInvalid ("no matching arm for " ++ show target))
-  walkAliasAlts _ _ _ (ASConst _) [] = pure (AWInvalid "no matching constant arm in alias")
-  walkAliasAlts _ _ _ (ASDelay _) [] = pure (AWInvalid "no matching Delay arm in alias")
-  walkAliasAlts _ _ _ (ASDefault msg) [] = pure (AWInvalid msg)
-  walkAliasAlts leaf env extra ASAll (ConCase _ _ cargs sc :: rest) = do
-    hd <- walkAliasTree leaf (prependErased cargs env) extra sc
-    case hd of
-      AWLeaves ls => do
-        tl <- walkAliasAlts leaf env extra ASAll rest
-        case tl of
-          AWLeaves rs => pure (AWLeaves (ls ++ rs))
-          other => pure other
-      other => pure other
-  walkAliasAlts leaf env extra ASAll (DelayCase _ _ sc :: rest) = do
-    hd <- walkAliasTree leaf (LCons VErased (LCons VErased env)) extra sc
-    case hd of
-      AWLeaves ls => do
-        tl <- walkAliasAlts leaf env extra ASAll rest
-        case tl of
-          AWLeaves rs => pure (AWLeaves (ls ++ rs))
-          other => pure other
-      other => pure other
-  walkAliasAlts leaf env extra ASAll (ConstCase _ sc :: rest) = do
-    hd <- walkAliasTree leaf env extra sc
-    case hd of
-      AWLeaves ls => do
-        tl <- walkAliasAlts leaf env extra ASAll rest
-        case tl of
-          AWLeaves rs => pure (AWLeaves (ls ++ rs))
-          other => pure other
-      other => pure other
-  walkAliasAlts leaf env extra ASAll (DefaultCase sc :: rest) = do
-    hd <- walkAliasTree leaf env extra sc
-    case hd of
-      AWLeaves ls => do
-        tl <- walkAliasAlts leaf env extra ASAll rest
-        case tl of
-          AWLeaves rs => pure (AWLeaves (ls ++ rs))
-          other => pure other
-      other => pure other
-  walkAliasAlts leaf env extra (ASCon fullD dtag dar hArgs) (ConCase cn ctag cargs sc :: rest) = do
-    fullC <- toFullNames cn
-    if exactNameEq fullD fullC && ctag == dtag && length cargs == dar
-      then let vals : List LocalVal = if isNil cargs then [] else toAliasLocalVals hArgs
-           in case prependLocalsExact cargs vals env of
-                Just env' => walkAliasTree leaf env' extra sc
-                Nothing   => pure (AWInvalid ("constructor arity mismatch for " ++ show fullD))
-      else walkAliasAlts leaf env extra (ASCon fullD dtag dar hArgs) rest
-  walkAliasAlts leaf env extra (ASNamed target vals) (ConCase cn _ cargs sc :: rest) = do
-    fullC <- toFullNames cn
-    if exactNameEq target fullC
-      then let vs : List LocalVal = if isNil cargs then [] else vals
-           in case prependLocalsExact cargs vs env of
-                Just env' => walkAliasTree leaf env' extra sc
-                Nothing   => pure (AWInvalid ("arity mismatch for " ++ show target))
-      else walkAliasAlts leaf env extra (ASNamed target vals) rest
-  walkAliasAlts leaf env extra (ASConst cv) (ConstCase c' sc :: rest) =
-    if cv == c' then walkAliasTree leaf env extra sc else walkAliasAlts leaf env extra (ASConst cv) rest
-  walkAliasAlts leaf env extra (ASDelay inner) (DelayCase ty arg sc :: _) =
-    walkAliasTree leaf (LCons {x = ty} VErased (LCons {x = arg} (VStatic inner) env)) extra sc
-  walkAliasAlts leaf env extra _ (DefaultCase sc :: _) =
-    walkAliasTree leaf env extra sc
-  walkAliasAlts leaf env extra mode (_ :: rest) =
-    walkAliasAlts leaf env extra mode rest
-
-  walkAliasTree : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
-                  Leaves t -> LocalEnv vars -> List ClosedTerm -> CaseTree' t vars ->
-                  Core AliasWalkOut
-  walkAliasTree leaf env extra (STerm _ rhs) = do
-    rawRhs <- leafTerm leaf rhs
-    rhsTm <- toFullNames (replace {p = Term} (appendNilRightNeutral vars) rawRhs)
-    let inst = closeUnderEnv (\_, v => staticValTerm v) env rhsTm
-        out = apply EmptyFC inst extra
-    pure (AWLeaves [out])
-  walkAliasTree _ _ _ Unmatched = pure (AWInvalid "unmatched alias branch")
-  walkAliasTree _ _ _ Impossible = pure (AWLeaves [])
-  walkAliasTree leaf env extra (Case idx p _ alts) = do
-    mMode <- classifyAliasScrut idx env p
-    case mMode of
-      Left out => pure out
-      Right mode => walkAliasAlts leaf env extra mode alts
-
-checkGetAt : (idx : Nat) -> (xs : List a) -> Maybe (Subset a (\v => getAt idx xs = Just v))
-checkGetAt idx xs = go (getAt idx xs) Refl
-  where
-    go : (r : Maybe a) -> (0 eq : getAt idx xs = r) -> Maybe (Subset a (\v => getAt idx xs = Just v))
-    go (Just v) eq = Just (Element v eq)
-    go Nothing  _  = Nothing
-
-||| Total single-step evaluator for an applied type alias strictly in `CheckedWorld w`.
-||| Preserves the full application spine, enforces structural progress, and returns
-||| sealed `AliasStep` / `AliasUnion` witnesses (never mints `FieldEvidence` freely).
-export
-stepAppliedAlias : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
-                   Core (AliasStepResult w tm)
-stepAppliedAlias w tm with (unwindApp (stripWrap tm)) proof spine
-  -- Substituting a dependent field family can expose a lambda rather than
-  -- a declaration. Retain its exact binder, argument and residual spine.
-  _ | (hd@(Bind _ _ (Lam {}) sc), arg :: args) =
-    pure (AliasReduced (Left (termKey hd)) (arg :: args) (apply EmptyFC (subst arg sc) args) (MkBetaStep spine))
-  _ | (Ref _ Func fn, args) = do
-    full <- toFullNames fn
-    Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure (AliasInvalid ("unknown function alias " ++ show full))
-    case !(layoutEquation w decl) of
-      Just (ps ** body) =>
-        if length args < length ps
-          then pure (AliasInvalid ("under-applied type alias " ++ show full))
-          else
-            let (pArgs, extra) = splitAt (length ps) args
-            in case prependLocalsExact ps (toAliasLocalVals pArgs) LNil of
-                 Nothing => pure (AliasInvalid ("parameter arity mismatch in type alias " ++ show full))
-                 Just rawEnv => do
-                   let initEnv : LocalEnv ps = replace {p = LocalEnv} (appendNilRightNeutral ps) rawEnv
-                   -- The checker reads a counted natural back as its maker
-                   -- applied to a literal. Expose only the demanded successor.
-                   let literal = case args of
-                         [PrimVal _ (BI i)] => if i >= 1 then literalMaker fn (naturalOf gd.flags) else Nothing
-                         _ => Nothing
-                   out <- case literal of
-                     Just m => pure (AWLeaves [presentNatural [m] (stripWrap tm)])
-                     Nothing => walkTree body (\leaf, tree => walkAliasTree leaf initEnv extra tree)
-                   case out of
-                     AWInvalid why => pure (AliasInvalid why)
-                     AWNeedIdx idx => case checkGetAt idx args of
-                       Just (Element arg atIdx) => pure (AliasNeedArg decl args MkHeadDecl idx arg atIdx)
-                       Nothing => pure (AliasInvalid "stuck on non-argument alias scrutinee")
-                     AWLeaves [reduced] =>
-                       if termKey reduced == termKey tm
-                         then pure (AliasInvalid ("non-progressing type alias " ++ show full))
-                         else pure (AliasReduced (Right (declarationHandle decl)) args reduced (MkAliasStep decl args MkHeadDecl))
-                     AWLeaves leaves =>
-                       pure (AliasBranch (declarationHandle decl) args leaves (MkAliasUnion decl args MkHeadDecl))
-      Nothing => pure (AliasInvalid ("no checked layout equation for " ++ show full))
-  _ | _ = pure AliasNotFunc
 
 ||| Resolve a `Name` directly to its checked `Declaration w gd`.
 export
@@ -1937,10 +1663,6 @@ builderPrevFrontier b = case b.current.stepsRev of
   [_] => Just (MkScopeFrontier b.self.mangledName b.current.rgnId 0 Nothing)
   (_ :: prev :: _) => Just (MkScopeFrontier b.self.mangledName b.current.rgnId (pred b.current.stepCount) (Just prev))
 
-export
-builderStepsRev : FnBuilder -> List UOpId
-builderStepsRev b = b.current.stepsRev
-
 -- A call between a witness and this import could split them into separate
 -- continuations. Reuse only an adjacent extent or extent-and-guard pair.
 export
@@ -2149,14 +1871,10 @@ export bodyGraph : BuiltBody -> FnGraph
 bodyGraph (Finalized _ graph _ _ _ _) = graph
 export bodyInfo : BuiltBody -> FnInfo
 bodyInfo b = let g = bodyGraph b in MkFnInfo g.fnId g.fnName g.params g.retTy
-export 0 bodyId : (b : BuiltBody) -> (bodyGraph b).fnId = (bodyInfo b).fnId
-bodyId b = Refl
 export bodySites : BuiltBody -> Sites
 bodySites (Finalized _ _ sites _ _ _) = sites
 export bodyUses : BuiltBody -> List CarrierOutcome
 bodyUses (Finalized _ _ _ uses _ _) = uses
-export 0 bodyUsesValid : (b : BuiltBody) -> allValidUses (bodyGraph b) (bodyUses b) = True
-bodyUsesValid (Finalized _ _ _ _ _ ok) = ok
 
 export
 finishRoot : RegionEnd -> Either RegionError BuiltBody
@@ -2408,6 +2126,17 @@ emitBelow loc raw below b0 _ bnd =
     (b1 ** _) <- guardFinBelow loc raw bnd b0
     Right (b1 ** MkFinBound)
 
+emitFinWrapChecked : Loc -> (raw : UOpId) -> (bnd : Integer) -> (b1 : FnBuilder) ->
+                     (0 prf : FinBound b1 raw bnd) -> (ty : Ty) -> Either FrontErr (UOpId, FnBuilder)
+emitFinWrapChecked loc raw _ b1 _ ty =
+  case ty of
+    TFin b => do
+      (bits, b2) <- emitIntConvert loc (finBoundWidth b) Unsigned raw b1
+      v <- resolveOperand loc b2 bits
+      castValue loc CastBitcast ty v b2
+    TInt v _ => emitIntConvert loc v Unsigned raw b1
+    _ => Right (emitConst CUnit b1)
+
 ||| The sole constructor of a bounded `Fin` whose bound LLVM trusts. Requires
 ||| an unforgeable `FinBound` proof; narrows with a dominating guard whenever
 ||| `below > dstBnd` and emits zero guard when `below <= dstBnd`.
@@ -2416,14 +2145,8 @@ emitFinWrap : Loc -> (raw : UOpId) -> (below : Integer) -> (b0 : FnBuilder) ->
               (0 prf : FinBound b0 raw below) -> (ty : Ty) -> Either FrontErr (UOpId, FnBuilder)
 emitFinWrap loc raw below b0 prf ty = do
   Just bnd <- pure (tyFinBound ty) | Nothing => Left (badOperand loc ("expected bounded Fin destination, got " ++ show ty))
-  (b1 ** _) <- emitBelow loc raw below b0 prf bnd
-  case ty of
-    TFin b => do
-      (bits, b2) <- emitIntConvert loc (finBoundWidth b) Unsigned raw b1
-      v <- resolveOperand loc b2 bits
-      castValue loc CastBitcast ty v b2
-    TInt v _ => emitIntConvert loc v Unsigned raw b1
-    _ => Right (emitConst CUnit b1)
+  (b1 ** prf') <- emitBelow loc raw below b0 prf bnd
+  emitFinWrapChecked loc raw (min below bnd) b1 prf' ty
 
 ||| Construct `FS` on a bounded `Fin`/`TInt Unsigned`, guarding overflow when
 ||| `predBound + 1` exceeds the destination width.
@@ -2442,22 +2165,7 @@ emitFinSucc loc xU predTy dstTy b0 = do
     else do
       Just dstBnd <- pure (tyFinBound dstTy) | Nothing => Left (badOperand loc ("expected bounded Fin destination, got " ++ show dstTy))
       (b4 ** prf) <- guardFinBelow loc sumU dstBnd b3
-      emitFinWrap loc sumU dstBnd b4 prf dstTy
-
-||| Unconditionally emit a dominating unsigned `!= 0` guard on `fv` in its own
-||| builder and issue a builder-tied `FinNonZeroVal`.
-export
-guardFinNonZero : Loc -> (fv : FinVal) -> Either FrontErr FinNonZeroVal
-guardFinNonZero loc fv = do
-  TInt w Unsigned <- operandTy loc fv.fvBuilder fv.fvRaw
-    | t => Left (badOperand loc ("expected raw Fin bits, got " ++ show t))
-  let (zU, b1) = emitConst (CBits w Unsigned 0) fv.fvBuilder
-      (one, b2) = emitConst (CBits W8 Unsigned 1) b1
-      (zero, b3) = emitConst (CBits W8 Unsigned 0) b2
-  (nz, b4) <- emitPrimAlu loc AluNe TBool [fv.fvRaw, zU] b3
-  (flag, b5) <- emitWhere loc nz one zero b4
-  (_, b6) <- emitGuardVal GuardNonZero CrashPremiseFalse loc flag [] b5
-  Right (MkFinNonZeroVal fv.fvRaw fv.fvWidth fv.fvBound b6 MkFinBound)
+      emitFinWrapChecked loc sumU dstBnd b4 prf dstTy
 
 ||| Branch on `fv.fvRaw == 0`: grants a builder-tied `FinNonZeroVal` ONLY inside
 ||| the successor arm (never in the zero arm), reusing the exact same test.
@@ -2512,35 +2220,19 @@ emitField loc ci i cell b = do
     | [] => Left (badOperand loc ("missing field " ++ show i ++ " of " ++ show ci.ctorName))
   Right (emitStmt (InstField ci.ctorSum ci.ctorId i) t [cell] b)
 
-fieldStep : CtorInfo -> UOpId -> Nat -> Ty -> (st : FnBuilder) ->
-            Subset (UOpId, FnBuilder) (\em => Equal (Builtin.snd em).parents st.parents)
-fieldStep ci cell i t st@(MkFnBuilder _ _ _ _ _ _ _ _ _) =
-  Element (emitStmt (InstField ci.ctorSum ci.ctorId i) t [cell] st) Refl
-
-goFieldsP : (ci : CtorInfo) -> (cell : UOpId) -> (i : Nat) -> (ts : List Ty) -> (st : FnBuilder) ->
-            Subset (List (UOpId, Ty), FnBuilder) (\res => Equal (Builtin.snd res).parents st.parents)
-goFieldsP _ _ _ [] st = Element ([], st) Refl
-goFieldsP ci cell i (t :: ts) st with (fieldStep ci cell i t st)
-  _ | Element (u, st1) p1 with (goFieldsP ci cell (S i) ts st1)
-    _ | Element (us, st2) p2 = Element ((u, t) :: us, st2) (trans p2 p1)
-
-emitFieldsFromChk : (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
-                    Either FrontErr () -> Either FrontErr (List (UOpId, Ty), FnBuilder)
-emitFieldsFromChk _  _    _ (Left err) = Left err
-emitFieldsFromChk ci cell b (Right ()) = Right (goFieldsP ci cell 0 ci.fieldTys b).fst
-
 -- Bulk projection consumes the layout once, including for large closure environments.
 export
 emitFields : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr (List (UOpId, Ty), FnBuilder)
-emitFields loc ci cell b = emitFieldsFromChk ci cell b (checkCell loc ci cell b)
-
-0 emitFieldsEq : (loc : Loc) -> (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
-                 (0 res : (List (UOpId, Ty), FnBuilder)) ->
-                 (0 sp : Equal (Builtin.snd res).parents b.parents) ->
-                 (0 chk : checkCell loc ci cell b = Right ()) ->
-                 (0 go : goFieldsP ci cell 0 ci.fieldTys b = Element res sp) ->
-                 emitFields loc ci cell b = Right res
-emitFieldsEq loc ci cell b res sp chk go = rewrite chk in rewrite go in Refl
+emitFields loc ci cell b = do
+  checkCell loc ci cell b
+  Right (go 0 ci.fieldTys b)
+  where
+    go : Nat -> List Ty -> FnBuilder -> (List (UOpId, Ty), FnBuilder)
+    go _ [] st = ([], st)
+    go i (t :: ts) st =
+      let (u, st1) = emitStmt (InstField ci.ctorSum ci.ctorId i) t [cell] st
+          (us, st2) = go (S i) ts st1
+      in ((u, t) :: us, st2)
 
 export
 emitTag : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -2553,29 +2245,28 @@ public export
 builderFnId : FnBuilder -> FnId
 builderFnId b = b.self.fnId
 
+guardTagIfNeeded : Loc -> Bool -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr FnBuilder
+guardTagIfNeeded _   True  _  _    b = Right b
+guardTagIfNeeded loc False ci cell b = do
+  (actual, next) <- emitTag loc cell b
+  let (expected, lit) = emitConst (CBits W32 Unsigned (cast ci.ctorId)) next
+  snd <$> emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
+
 ||| Select a constructor (guarding the tag when non-sole) and project field `idx`.
 export
 emitSelectField : Loc -> (isSole : Bool) -> CtorInfo -> Nat -> UOpId -> FnBuilder ->
                   Either FrontErr (UOpId, FnBuilder)
-emitSelectField loc isSole ci idx cell b = do
-  selected <- if isSole then Right b else do
-    (actual, next) <- emitTag loc cell b
-    let (expected, lit) = emitConst (CBits W32 Unsigned (cast ci.ctorId)) next
-    snd <$> emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
-  emitField loc ci idx cell selected
+emitSelectField loc isSole ci idx cell b =
+  guardTagIfNeeded loc isSole ci cell b >>= emitField loc ci idx cell
 
 ||| Select and project a constructor payload (guarding the tag when non-sole).
 export
 emitSelectMember : Loc -> (isSole : Bool) -> CtorInfo -> UOpId -> FnBuilder ->
                    Either FrontErr (UOpId, FnBuilder)
 emitSelectMember loc isSole ci cell b =
-  if isNil ci.fieldTys then do
-    selected <- if isSole then Right b else do
-      (actual, next) <- emitTag loc cell b
-      let (expected, lit) = emitConst (CBits W32 Unsigned (cast ci.ctorId)) next
-      snd <$> emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
-    Right (emitConst CUnit selected)
-  else emitSelectField loc isSole ci 0 cell b
+  if isNil ci.fieldTys
+    then emitConst CUnit <$> guardTagIfNeeded loc isSole ci cell b
+    else emitSelectField loc isSole ci 0 cell b
 
 export
 emitCon : Loc -> CtorInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -2585,22 +2276,6 @@ emitCon loc ci fields b = do
   Right $ case fields of
     [] => emitConst (CAtom ci.ctorSum ci.ctorId) b
     _  => emitStmt (InstCon ci.ctorSum ci.ctorId FreshCell) (TSum ci.ctorSum) fields b
-
--- Bind the operand order seen by projection to the real scheduled
--- instructions. The checks refer to the state before each emission.
-0 freshPairOrder : (loc : Loc) -> (ci : CtorInfo) -> (x, y : UOpId) -> (b : FnBuilder) ->
-  (t, other : Ty) -> ci.isImpossible = False -> ci.fieldTys = [t, other] ->
-  atSite loc (checkOperands b [x,y] [t,other] (show ci.ctorName)) = Right () ->
-  let (u, mid) = emitStmt (InstCon ci.ctorSum ci.ctorId FreshCell) (TSum ci.ctorSum) [x,y] b
-      (v, out) = emitStmt (InstField ci.ctorSum ci.ctorId 0) t [u] mid
-  in checkCell loc ci u mid = Right () ->
-     (emitCon loc ci [x,y] b = Right (u, mid),
-      emitField loc ci 0 u mid = Right (v, out),
-      builderStepsRev out = v :: u :: builderStepsRev b,
-      fieldAccess (packedField (holeMask FreshCell) 0) [x,y] = FirstInput {xs = [y]} x)
-freshPairOrder loc ci x y (MkFnBuilder _ _ _ _ _ (MkOpenRegion _ _ _ _ _ _ _) _ _ _) t other live fields supplied cell =
-  (rewrite live in rewrite fields in rewrite supplied in Refl,
-   rewrite cell in rewrite fields in Refl, Refl, Refl)
 
 export
 emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -3639,13 +3314,6 @@ polyParamTys : Nat -> Either ClosedTerm (Ty, OwnershipMode) -> List (Ty, Ownersh
 polyParamTys sid (Left _)         = [(TSum sid, Owned)]
 polyParamTys sid (Right (dom, m)) = [(TSum sid, Owned), (dom, m)]
 
-||| Sealed witness tying a sum-transport worker `FnInfo` to its exact checked
-||| world, source sum ID, and destination sum ID. Constructible ONLY via
-||| `sealSumTransport`.
-export
-data SumTransportFn : (0 w : CheckedWorld) -> (0 srcSid, dstSid : Nat) -> (0 info : FnInfo) -> Type where
-  MkSumTransportFn : SumTransportFn w srcSid dstSid info
-
 ||| Shared member-indexed arm spine for polymorphic dispatch and sum transport.
 ||| `ArmsNil` matches ONLY the empty member/constructor list.
 public export
@@ -3713,7 +3381,7 @@ mangleIdentChar '_' = "__"
 mangleIdentChar c =
   let code = cast {to = Nat} (ord c) in
   if (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-    then singleton c
+    then pack [c]
     else "_x" ++ hexCodePoint code ++ "_"
 
 export
@@ -3728,11 +3396,6 @@ reserveWorker decl execIO ps retTy start =
   in (Element (MkFnInfo fid name (runtimeParams ps) retTy) (MkSpecRef, Refl, Refl), next)
 
 export
-data CoercedVal : (0 b0 : FnBuilder) -> (0 srcU : UOpId) -> (0 srcTy : Ty) ->
-                  (0 dstTy : Ty) -> (0 dstU : UOpId) -> (0 b1 : FnBuilder) -> Type where
-  MkCoercedVal : CoercedVal b0 srcU srcTy dstTy dstU b1
-
-export
 checkTyEq : (b : FnBuilder) -> (u : UOpId) -> (ty : Ty) -> Maybe (tyOfNode b u = Just ty)
 checkTyEq b u ty with (tyOfNode b u)
   _ | Nothing = Nothing
@@ -3741,35 +3404,6 @@ checkTyEq b u ty with (tyOfNode b u)
 export
 checkSameFn : (b1, b0 : FnBuilder) -> Maybe (builderFnId b1 = builderFnId b0)
 checkSameFn b1 b0 = maybeEq (builderFnId b1) (builderFnId b0)
-
-emitFieldsInArmGo : (loc : Loc) -> (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
-                    (0 chkEq : checkCell loc ci cell (enterArm b) = Right ()) ->
-                    (go : Subset (List (UOpId, Ty), FnBuilder) (\res => Equal (Builtin.snd res).parents (enterArm b).parents)) ->
-                    (0 goEq : goFieldsP ci cell 0 ci.fieldTys (enterArm b) = go) ->
-                    Either FrontErr (Subset (List (UOpId, Ty), FnBuilder) (\res =>
-                      (emitFields loc ci cell (enterArm b) = Right res,
-                       builderFnId (Builtin.snd res) = builderFnId b,
-                       (Builtin.snd res).parents = (enterArm b).parents)))
-emitFieldsInArmGo loc ci cell b chkEq (Element res sameParents) goEq = case checkSameFn (Builtin.snd res) b of
-  Just sameFn => Right (Element res (emitFieldsEq loc ci cell (enterArm b) res sameParents chkEq goEq, sameFn, sameParents))
-  Nothing => Left (badOperand loc "emitFields changed owning function")
-
-export
-ArmParents : FnBuilder -> FnBuilder -> Type
-ArmParents child outer = child.parents = (enterArm outer).parents
-
-||| Emit all constructor fields inside an opened arm, returning erased proofs
-||| that `emitFields` produced `res` with unchanged function and region parent stack.
-export
-emitFieldsInArm : (loc : Loc) -> (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
-                  Either FrontErr (Subset (List (UOpId, Ty), FnBuilder) (\res =>
-                    (emitFields loc ci cell (enterArm b) = Right res,
-                     builderFnId (Builtin.snd res) = builderFnId b,
-                     ArmParents (Builtin.snd res) b)))
-emitFieldsInArm loc ci cell b = case checkE (checkCell loc ci cell (enterArm b)) of
-  Left err => Left err
-  Right (Element () chkEq) =>
-    emitFieldsInArmGo loc ci cell b chkEq (goFieldsP ci cell 0 ci.fieldTys (enterArm b)) Refl
 
 ||| Unwrap `let`/`plet` chains around an elaborator-inserted `Delay` (`ByElaborator`).
 ||| Explicit source `Delay` (`InSource`) keeps outer `let` bindings eager.
@@ -3926,54 +3560,6 @@ public export
 rigidConflict : Term vs -> Term ws -> Bool
 rigidConflict = clash ExcludeConstructor
 
-export
-nominalConflict : Term vs -> Term ws -> Bool
-nominalConflict = clash RequireReplay
-
-||| Structurally total index binder matching between a constructor's `Pi`
-||| telescope result spine and the specialized type arguments. Returns `Nothing`
-||| ONLY on a genuine rigid conflict or inconsistent repeated binding.
-public export
-bindCtorIndices : ClosedTerm -> List ClosedTerm -> Maybe (IntMap ClosedTerm)
-bindCtorIndices ctorTy tyArgs = peel 0 ctorTy
-  where
-    bindSlot : Int -> ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
-    bindSlot key tm acc = case IntMap.lookup key acc of
-      Nothing  => Just (IntMap.insert key tm acc)
-      Just old => if termKey old == termKey tm then Just acc
-                  else if rigidConflict old tm then Nothing
-                  else Just (IntMap.insert key (Erased EmptyFC Placeholder) acc)
-
-    meet : Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
-    meet _ _ (Erased _ _) acc = Just acc
-    meet d (As _ _ _ p) val acc = meet d p val acc
-    meet d pat (As _ _ _ v) acc = meet d pat v acc
-    meet d (Local _ _ i _) val acc = maybe (Just acc) (\bp => bindSlot (cast bp) val acc) (binderPos d i)
-    meet d (TDelayed _ r a) (TDelayed _ s b) acc = if r == s then meet d a b acc else Nothing
-    meet d (App _ f a) (App _ g b) acc = case headsOf f g of
-      DistinctHeads => Nothing
-      SameHeads => meet d f g acc >>= meet d a b
-      OpenHeads => Just acc
-    meet d (App _ (Ref _ (DataCon _ _) pn) pArg) (PrimVal _ (BI n)) acc =
-      if n < 0 then Just acc
-      else case classifyDataCon pn of
-        Just DCS => if n == 0 then Nothing else meet d pArg (PrimVal EmptyFC (BI (n - 1))) acc
-        _        => Just acc
-    meet _ pat val acc = if rigidConflict pat val then Nothing else Just acc
-
-    matchSpine : Nat -> Term vs -> List ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
-    matchSpine d (As _ _ _ p) vs acc = matchSpine d p vs acc
-    matchSpine d (App _ f a) (v :: vs) acc = matchSpine d f vs acc >>= meet d a v
-    matchSpine _ (App _ _ _) []        _   = Nothing
-    matchSpine _ (Ref _ (TyCon _) _) [] acc = Just acc
-    matchSpine _ (Ref _ (TyCon _) _) _  _   = Nothing
-    matchSpine _ _           []        acc = Just acc
-    matchSpine _ _           _         _   = Nothing
-
-    peel : Nat -> Term vs -> Maybe (IntMap ClosedTerm)
-    peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
-    peel d tm = matchSpine d tm (reverse tyArgs) IntMap.empty
-
 ||| Both the layout producer and its field evidence check arity even for phantom handle arguments.
 public export
 fixedDomainTy : SpecialTyCon -> Nat -> List ClosedTerm -> Maybe Ty
@@ -3987,27 +3573,12 @@ fixedDomainTy STHandle  1 [_] = Just (TInt W64 Signed)
 fixedDomainTy _ _ _           = Nothing
 
 public export
-domainPrimTy : ClosedTerm -> Maybe Ty
-domainPrimTy tm = case unwindApp (stripWrap tm) of
-  (PrimVal _ (PrT pt), []) => Just (primTypeToTy pt)
-  (Ref _ (TyCon arity) tn, args) => case classifyTyConName tn of
-    Just con => fixedDomainTy con arity args
-    Nothing => case (arity, args) of
-      (0, []) => primTypeToTy <$> isConstantType tn
-      _ => Nothing
-  _ => Nothing
-
-public export
-isFinLikeTy : Ty -> Bool
-isFinLikeTy TUnit             = True
-isFinLikeTy (TFin b)          = isValidFinBound b
-isFinLikeTy (TInt _ Unsigned) = True
-isFinLikeTy TBig              = True
-isFinLikeTy _                 = False
-
-public export
 finStorage : Ty -> Bool
-finStorage = isFinLikeTy
+finStorage TUnit             = True
+finStorage (TFin b)          = isValidFinBound b
+finStorage (TInt _ Unsigned) = True
+finStorage TBig              = True
+finStorage _                 = False
 
 -- Check the mathematical value before converting it to the payload width.
 public export
@@ -4035,29 +3606,10 @@ tyConHead tm = case unwindApp (stripWrap tm) of
   _ => Nothing
 
 public export
-containerHead : ClosedTerm -> Maybe (Bool, ClosedTerm)
-containerHead tm = case unwindApp (stripWrap tm) of
-  (Ref _ (TyCon _) tn, [inner]) => case classifyTyConName tn of
-    Just STArrayData => Just (False, inner)
-    Just STMut       => Just (True, inner)
-    _                => Nothing
-  _ => Nothing
-
-public export
 ioHead : ClosedTerm -> Maybe ClosedTerm
 ioHead tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) tn, [inner]) => if classifyTyConName tn == Just STIO then Just inner else Nothing
   _ => Nothing
-
-public export
-isPiTerm : {0 vs : Scope} -> Term vs -> Bool
-isPiTerm (Bind _ _ (Pi {}) _) = True
-isPiTerm _ = False
-
-public export
-isTTypeTerm : ClosedTerm -> Bool
-isTTypeTerm (TType _ _) = True
-isTTypeTerm _ = False
 
 public export
 isNonErasedBound : IntMap ClosedTerm -> Nat -> Bool
@@ -4065,24 +3617,6 @@ isNonErasedBound bMap pos = case IntMap.lookup (cast pos) bMap of
   Just (Erased _ _) => False
   Just _            => True
   Nothing           => False
-
-public export
-isSingleCtorTCon : Def -> Maybe Name
-isSingleCtorTCon (TCon _ _ _ fl _ (Just [dc]) _) = if fl.external then Nothing else Just dc
-isSingleCtorTCon _ = Nothing
-
-||| Return the instantiated domain of the `i`-th `Pi` binder in a constructor telescope.
-public export
-nthLiveFieldDomain : ClosedTerm -> List ClosedTerm -> Nat -> Maybe ClosedTerm
-nthLiveFieldDomain cTy args target = go [] 0 cTy
-  where
-    go : SubstEnv vs [] -> Nat -> Term vs -> Maybe ClosedTerm
-    go sub pos (Bind _ _ (Pi _ rig _ dom) sc) =
-      if pos == target
-        then if isErased rig then Nothing else Just (instantiateAll sub dom)
-        else let v = fromMaybe (Erased EmptyFC Placeholder) (getAt pos args)
-             in go (v :: sub) (S pos) sc
-    go _ _ _ = Nothing
 
 ||| Extract `Equal lhs rhs` field types structurally from a constructor's `Pi`
 ||| telescope, closing earlier binder references via `bMap`.
@@ -4106,14 +3640,6 @@ instCtorEqWitnesses bMap = go 0 []
       in if isErased rig then rest else maybe rest (:: rest) (witness sub dom)
     go _ _ _ = []
 
-||| Single authenticated closed sum layout for a checked world, sum ID, type name,
-||| specialized type arguments, and exact sequential constructor list.
-||| Private constructor prevents caller-fabricated tags, duplicates, or permutations.
-export
-data SumLayout : (0 w : CheckedWorld) -> (0 sid : Nat) -> (0 tyName : Name) ->
-                 (0 tyArgs : List ClosedTerm) -> (0 ctors : List CtorInfo) -> Type where
-  MkSumLayout : SumLayout w sid tyName tyArgs ctors
-
 ||| Pairwise distinctness check for declaration constructor names.
 public export
 distinctNames : List Name -> Bool
@@ -4123,8 +3649,7 @@ distinctNames (n :: ns) = not (elem n ns) && distinctNames ns
 data SumRegKind : (0 w : CheckedWorld) -> (0 sid : Nat) -> (0 tyName : Name) ->
                   (0 ctors : List CtorInfo) -> Type where
   NominalPending : (tyArgs : List ClosedTerm) -> SumRegKind w sid tyName []
-  NominalSealed  : (tyArgs : List ClosedTerm) -> (0 layout : SumLayout w sid tyName tyArgs ctors) ->
-                   SumRegKind w sid tyName ctors
+  NominalSealed  : (tyArgs : List ClosedTerm) -> SumRegKind w sid tyName ctors
   UnionSealed    : (arms : List CtorInfo) -> SumRegKind w sid tyName ctors
   PolyOpen       : (sigKey : ClosedTerm) -> SumRegKind w sid tyName ctors
   PolySealed     : (sigKey : ClosedTerm) -> SumRegKind w sid tyName ctors
@@ -4222,7 +3747,7 @@ numbers _ = []
 
 entryToSumInfo : SumRegEntry w -> SumInfo
 entryToSumInfo (MkSumRegEntry sid nm []    (NominalPending tyArgs))  = MkSumInfo sid nm []    (Nominal tyArgs)
-entryToSumInfo (MkSumRegEntry sid nm ctors (NominalSealed tyArgs _)) = MkSumInfo sid nm ctors (Nominal tyArgs)
+entryToSumInfo (MkSumRegEntry sid nm ctors (NominalSealed tyArgs))   = MkSumInfo sid nm ctors (Nominal tyArgs)
 entryToSumInfo (MkSumRegEntry sid nm ctors (UnionSealed arms))       = MkSumInfo sid nm ctors (Union arms)
 entryToSumInfo (MkSumRegEntry sid nm ctors (PolyOpen sigKey))        = MkSumInfo sid nm ctors (Functions sigKey)
 entryToSumInfo (MkSumRegEntry sid nm ctors (PolySealed sigKey))      = MkSumInfo sid nm ctors (Functions sigKey)
@@ -4246,55 +3771,6 @@ requireCtorReg loc reg sid cid =
     Just ci => Right ci
     Nothing => Left (refuseAt RefType loc ("missing constructor " ++ show cid ++ " of sum#" ++ show sid)
                        "check the generated constructor layout")
-
-||| Sealed proof that `info` was built from `recipe` via `buildSynthRecipe`
-||| and sealed via `finishRoot` in `CheckedWorld` `w`. Constructible ONLY via
-||| `sealSynthRecipeFn`.
-export
-data SynthFn : (0 w : CheckedWorld) -> (0 recipe : SynthRecipe) -> (0 info : FnInfo) -> Type where
-  MkSynthFn : SynthFn w recipe info
-
-public export
-checkEqLoc : (a, b : Loc) -> Maybe (a = b)
-checkEqLoc (MkLoc f1 l1 c1) (MkLoc f2 l2 c2) =
-  case (decEq f1 f2, decEq l1 l2, decEq c1 c2) of
-    (Yes Refl, Yes Refl, Yes Refl) => Just Refl
-    _ => Nothing
-
-public export
-checkEqCrashCause : (a, b : CrashCause) -> Maybe (a = b)
-checkEqCrashCause CrashDivisionByZero         CrashDivisionByZero         = Just Refl
-checkEqCrashCause CrashIndexOutOfBounds       CrashIndexOutOfBounds       = Just Refl
-checkEqCrashCause CrashStringIndexOutOfRange  CrashStringIndexOutOfRange  = Just Refl
-checkEqCrashCause CrashHeadOfEmptyString      CrashHeadOfEmptyString      = Just Refl
-checkEqCrashCause CrashTailOfEmptyString      CrashTailOfEmptyString      = Just Refl
-checkEqCrashCause CrashByteRangeOutsideBuffer CrashByteRangeOutsideBuffer = Just Refl
-checkEqCrashCause CrashNonFiniteCast          CrashNonFiniteCast          = Just Refl
-checkEqCrashCause CrashNotAString             CrashNotAString             = Just Refl
-checkEqCrashCause CrashNoClauseMatched        CrashNoClauseMatched        = Just Refl
-checkEqCrashCause CrashSuspensionForcedItself CrashSuspensionForcedItself = Just Refl
-checkEqCrashCause CrashExitStatusOutOfRange   CrashExitStatusOutOfRange   = Just Refl
-checkEqCrashCause CrashPremiseFalse           CrashPremiseFalse           = Just Refl
-checkEqCrashCause CrashUserMessage            CrashUserMessage            = Just Refl
-checkEqCrashCause _                           _                           = Nothing
-
-public export
-checkEqFinRecipe : (a, b : SynthRecipe) -> Maybe (a = b)
-checkEqFinRecipe (RFinNarrowBig l1 c1 m1 t1) (RFinNarrowBig l2 c2 m2 t2) = do
-  Refl <- checkEqLoc l1 l2
-  Refl <- checkEqCrashCause c1 c2
-  Refl <- maybeEq m1 m2
-  Yes Refl <- pure (decEqTy t1 t2) | No _ => Nothing
-  Just Refl
-checkEqFinRecipe (RFinCrash l1 t1) (RFinCrash l2 t2) = do
-  Refl <- checkEqLoc l1 l2
-  Yes Refl <- pure (decEqTy t1 t2) | No _ => Nothing
-  Just Refl
-checkEqFinRecipe (RFinLive l1 t1) (RFinLive l2 t2) = do
-  Refl <- checkEqLoc l1 l2
-  Yes Refl <- pure (decEqTy t1 t2) | No _ => Nothing
-  Just Refl
-checkEqFinRecipe _ _ = Nothing
 
 public export
 data DirectFin = FCKeep | FCUnitZeroLit ConstVal | FCFinBounded Integer
@@ -4326,57 +3802,18 @@ planFinCoerce mDstBound actTy expTy = case tyFinBound actTy of
       else if actTy == expTy && srcBnd <= bnd then Just (InlineFin FCKeep)
       else Just (InlineFin (FCFinBounded bnd))
 
-public export
-finCoerceRecipe : Loc -> CrashCause -> Maybe Integer -> Ty -> RecipeFin ->
-                  (SynthRecipe, List (Ty, OwnershipMode), Ty)
-finCoerceRecipe loc cause mDstBound _     FCBigGuard        = (RFinNarrowBig loc cause mDstBound TUnit, [(TBig, Borrow)], TUnit)
-finCoerceRecipe loc cause _         expTy (FCBigToFin bnd)  = (RFinNarrowBig loc cause (Just bnd) expTy, [(TBig, Borrow)], expTy)
-finCoerceRecipe loc _     _         expTy FCImpossibleCrash = (RFinCrash loc expTy, [], expTy)
-
 export
-coerceFinDirect : (loc : Loc) -> (mDstBound : Maybe Integer) -> (u : UOpId) ->
-                  (actTy, expTy : Ty) -> (plan : DirectFin) -> (b0 : FnBuilder) ->
-                  (0 srcOk : tyOfNode b0 u = Just actTy) ->
-                  (0 planned : planFinCoerce mDstBound actTy expTy = Just (InlineFin plan)) ->
-                  Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u actTy expTy (Builtin.fst res) (Builtin.snd res))
-coerceFinDirect _   _ u _     _     FCKeep             b0 _ _ = Right ((u, b0) ** MkCoercedVal)
-coerceFinDirect _   _ _ _     _     (FCUnitZeroLit cv) b0 _ _ = Right (emitConst cv b0 ** MkCoercedVal)
-coerceFinDirect loc _ u actTy expTy (FCFinBounded bnd) b0 _ _ = do
+coerceFinDirect : (loc : Loc) -> (u : UOpId) -> (actTy, expTy : Ty) ->
+                  (plan : DirectFin) -> (b0 : FnBuilder) ->
+                  Either FrontErr (UOpId, FnBuilder)
+coerceFinDirect _   u _     _     FCKeep             b0 = Right (u, b0)
+coerceFinDirect _   _ _     _     (FCUnitZeroLit cv) b0 = Right (emitConst cv b0)
+coerceFinDirect loc u actTy expTy (FCFinBounded bnd) b0 = do
   fv <- emitFinUnwrap loc u actTy b0
   (b2 ** prf) <- emitBelow loc fv.fvRaw fv.fvBound fv.fvBuilder fv.fvProof bnd
-  res <- if expTy == TBig
-         then emitCast loc CastNumWiden TBig fv.fvRaw b2
-         else emitFinWrap loc fv.fvRaw (min fv.fvBound bnd) b2 prf expTy
-  Right (res ** MkCoercedVal)
-
-export
-coerceFinRecipe : {0 w : CheckedWorld} -> {0 recipe : SynthRecipe} ->
-                  {0 reqParams : List (Ty, OwnershipMode)} -> {0 reqRet : Ty} ->
-                  (loc : Loc) -> (cause : CrashCause) -> (mDstBound : Maybe Integer) ->
-                  (u : UOpId) -> (actTy, expTy : Ty) -> (plan : RecipeFin) ->
-                  (info : FnInfo) -> (b0 : FnBuilder) ->
-                  (0 srcOk : tyOfNode b0 u = Just actTy) ->
-                  (0 planned : planFinCoerce mDstBound actTy expTy = Just (InvokeFin plan)) ->
-                  (0 recOk : finCoerceRecipe loc cause mDstBound expTy plan = (recipe, reqParams, reqRet)) ->
-                  (0 sf : SynthFn w recipe info) ->
-                  (0 paramsOk : info.paramTys = reqParams) ->
-                  (0 retOk : info.retTy = reqRet) ->
-                  Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 u actTy expTy (Builtin.fst res) (Builtin.snd res))
-coerceFinRecipe loc _ _ u _ _ FCBigGuard        info b0 _ _ _     _ _ _ = map (\(_, b1) => ((u, b1) ** MkCoercedVal)) (emitCall loc info [u] b0)
-coerceFinRecipe loc _ _ u _ _ (FCBigToFin _)    info b0 _ _ _     _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [u] b0)
-coerceFinRecipe loc _ _ _ _ _ FCImpossibleCrash info b0 _ _ _     _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [] b0)
-
-export
-coerceFinLive : {0 w : CheckedWorld} ->
-                (loc : Loc) -> (n, x : UOpId) -> (dstTy : Ty) -> (info : FnInfo) -> (b0 : FnBuilder) ->
-                (0 limOk : tyOfNode b0 n = Just TBig) ->
-                (0 valOk : tyOfNode b0 x = Just TBig) ->
-                (0 dstOk : finStorage dstTy = True) ->
-                (0 sf : SynthFn w (RFinLive loc dstTy) info) ->
-                (0 paramsOk : info.paramTys = [(TBig, Borrow), (TBig, Owned)]) ->
-                (0 retOk : info.retTy = dstTy) ->
-                Either FrontErr (res : (UOpId, FnBuilder) ** CoercedVal b0 x TBig dstTy (Builtin.fst res) (Builtin.snd res))
-coerceFinLive loc n x _ info b0 _ _ _ _ _ _ = map (\r => (r ** MkCoercedVal)) (emitCall loc info [n, x] b0)
+  if expTy == TBig
+    then emitCast loc CastNumWiden TBig fv.fvRaw b2
+    else emitFinWrapChecked loc fv.fvRaw (min fv.fvBound bnd) b2 prf expTy
 
 public export
 isPendingAt : SumRegistry w -> Nat -> Name -> List ClosedTerm -> Bool
@@ -4386,36 +3823,11 @@ isPendingAt reg sid tyName keyArgs = case IntMap.lookup (cast sid) reg.srEntries
   _ => False
 
 export
-nominalMatches : SumRegistry w -> Nat -> Name -> List ClosedTerm -> Bool
-nominalMatches reg sid tn args = case IntMap.lookup (cast sid) reg.srEntries of
-  Just (MkSumRegEntry _ nm _ (NominalPending ks)) => nm == tn && matches args ks
-  Just (MkSumRegEntry _ nm _ (NominalSealed ks _)) => nm == tn && matches args ks
-  _ => False
-  where
-    matches : List ClosedTerm -> List ClosedTerm -> Bool
-    matches [] [] = True
-    matches (a :: as) (k :: ks) = not (nominalConflict a k) && matches as ks
-    matches _ _ = False
-
-export
 isPolySumIn : SumRegistry w -> Nat -> Bool
 isPolySumIn reg sid = case IntMap.lookup (cast sid) reg.srEntries of
   Just (MkSumRegEntry _ _ _ (PolyOpen _))   => True
   Just (MkSumRegEntry _ _ _ (PolySealed _)) => True
   _ => False
-
-export
-unionMatches : SumRegistry w -> Nat -> Name -> List Ty -> Bool
-unionMatches reg sid fName unionTys = case IntMap.lookup (cast sid) reg.srEntries of
-  Just (MkSumRegEntry _ nm ctors (UnionSealed _)) =>
-    exactNameEq nm fName && map (\ci => case ci.fieldTys of [t] => t; _ => TUnit) ctors == unionTys
-  _ => False
-
-public export
-isCallableTy : SumRegistry w -> Ty -> Bool
-isCallableTy _   (TClosure _) = True
-isCallableTy reg (TSum sid)   = isPolySumIn reg sid
-isCallableTy _   _            = False
 
 -- An open argument must expose *every* case of the function, never a
 -- default case chosen from an application containing an unknown variable.
@@ -4430,173 +3842,6 @@ closedPatArg tm = if NatSet.isEmpty (freeIndicesSet 0 tm) then close tm else Era
     close (App fc f a) = App fc (close f) (close a)
     close (As _ _ _ p) = close p
     close _ = Erased EmptyFC Placeholder
-
--- Keep the position of each result argument fixed relative to the
--- specialization. Non-function heads cannot justify an alias split.
-public export
-ctorAliasPairs : Term vs -> List ClosedTerm -> List (ClosedTerm, ClosedTerm)
-ctorAliasPairs (Bind _ _ (Pi {}) sc) keys = ctorAliasPairs sc keys
-ctorAliasPairs tm keys = zip (map project (snd (unwindApp (stripWrap tm)))) keys
-  where
-    project : Term xs -> ClosedTerm
-    project pat = case unwindApp (stripWrap pat) of
-      (Ref fc Func n, args) => apply fc (Ref fc Func n) (map closedPatArg args)
-      _ => Erased EmptyFC Placeholder
-
-||| Uninhabited for live constructors: genuine rigid conflict from `bindCtorIndices`,
-||| instantiated `Equal` witness conflict, or rigid conflict on every syntactic leaf
-||| of a declared pattern-matching function in `w`.
-public export
-data CtorConflict : (0 w : CheckedWorld) -> (0 cTy : ClosedTerm) -> (0 tyArgs : List ClosedTerm) -> Type where
-  ConflictIndices   : {0 w : CheckedWorld} -> {0 cTy : ClosedTerm} -> {0 tyArgs : List ClosedTerm} ->
-                      (0 clash : bindCtorIndices cTy tyArgs = Nothing) ->
-                      CtorConflict w cTy tyArgs
-  ConflictEqWitness : {0 w : CheckedWorld} -> {0 cTy : ClosedTerm} -> {0 tyArgs : List ClosedTerm} ->
-                      {0 bMap : IntMap ClosedTerm} -> {0 lhs, rhs : ClosedTerm} ->
-                      (0 boundOk : bindCtorIndices cTy tyArgs = Just bMap) ->
-                      (0 hasEq : Elem (lhs, rhs) (instCtorEqWitnesses bMap cTy)) ->
-                      (0 clash : rigidConflict lhs rhs = True) ->
-                      CtorConflict w cTy tyArgs
-  ConflictBranches : {0 lhs, rhs, first : ClosedTerm} -> {0 rest : List ClosedTerm} ->
-                     (0 aligned : Elem (lhs, rhs) (ctorAliasPairs cTy tyArgs)) ->
-                     (0 split : AliasUnion w lhs (first :: rest)) ->
-                     (0 clash : all (\leaf => rigidConflict leaf rhs) (first :: rest) = True) ->
-                     CtorConflict w cTy tyArgs
-
-||| Proof-carrying nested sequence-to-`List` canonicalization. Every sequence
-||| step demands a real `CertifiedSequence w (declarationHandle tdecl)`.
-public export
-data SeqCanon : (0 w : CheckedWorld) -> (0 raw : ClosedTerm) -> (0 canon : ClosedTerm) -> Type where
-  SeqCanonId   : SeqCanon w t t
-  SeqCanonSeq  : {0 fc : FC} -> {0 a, n, inner : ClosedTerm} -> {0 listTy : Name} ->
-                 {0 tgd : GlobalDef} -> {0 tdecl : Declaration w tgd} ->
-                 (0 hd : HeadDecl w raw [a, n] tdecl) ->
-                 (0 seqRep : CertifiedSequence w (declarationHandle tdecl)) ->
-                 (0 listOk : isExactListName listTy = True) ->
-                 (0 nested : SeqCanon w a inner) ->
-                 SeqCanon w raw (App fc (Ref fc (TyCon 1) listTy) inner)
-  SeqCanonList : {0 fc : FC} -> {0 a, inner : ClosedTerm} ->
-                 {0 lgd : GlobalDef} -> {0 ldecl : Declaration w lgd} ->
-                 (0 hd : HeadDecl w raw [a] ldecl) ->
-                 (0 isList : isListDecl ldecl = True) ->
-                 (0 nested : SeqCanon w a inner) ->
-                 SeqCanon w raw (App fc (Ref fc (TyCon 1) (declarationName ldecl)) inner)
-
-||| Exact per-field type evidence binding a lowered UOp `Ty` directly to the
-||| instantiated `Pi` binder domain of the checked constructor declaration.
-||| Prevents swapped same-arity fields (`[TStr, TBig]` vs `[TBig, TStr]`).
-public export
-data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
-                     (0 bMap : IntMap ClosedTerm) -> (0 pos : Nat) ->
-                     (0 fDom : ClosedTerm) -> (0 fTy : Ty) -> Type where
-  FieldPrim      : (0 ok : domainPrimTy fDom = Just fTy) ->
-                   FieldEvidence w reg bMap pos fDom fTy
-  FieldFin       : {0 mBound : Maybe Integer} ->
-                   (0 isFin : isFinDomain fDom = Just mBound) ->
-                   (0 ok : maybe (isFinLikeTy fTy) (\b => fTy == finTyForBound b) mBound = True) ->
-                   FieldEvidence w reg bMap pos fDom fTy
-  FieldSum       : {0 tn : Name} -> {0 args : List ClosedTerm} -> {0 sid : Nat} -> {0 canon : ClosedTerm} ->
-                   (0 projected : SeqCanon w fDom canon) ->
-                   (0 headOk : tyConHead canon = Just (tn, args)) ->
-                   (0 regOk : nominalMatches reg sid tn args = True) ->
-                   FieldEvidence w reg bMap pos fDom (TSum sid)
-  FieldDelayed   : {0 dfc : FC} -> {0 r : LazyReason} -> {0 inner : ClosedTerm} -> {0 innerTy : Ty} ->
-                   (0 isDel : stripWrap fDom = TDelayed dfc r inner) ->
-                   (0 nested : FieldEvidence w reg bMap pos inner innerTy) ->
-                   FieldEvidence w reg bMap pos fDom (TMemo innerTy)
-  FieldContainer : {0 isRef : Bool} -> {0 inner : ClosedTerm} -> {0 innerTy : Ty} ->
-                   (0 isCont : containerHead fDom = Just (isRef, inner)) ->
-                   (0 nested : FieldEvidence w reg bMap pos inner innerTy) ->
-                   FieldEvidence w reg bMap pos fDom (if isRef then TIORef innerTy else TIOArray innerTy)
-  FieldIO        : {0 inner : ClosedTerm} -> {0 cid : Nat} -> {0 h : ClosHandle} -> {0 tbl : ClosTable} ->
-                   (0 isIO : ioHead fDom = Just inner) ->
-                   (0 clos : lookupClosHandle cid tbl = Just h) ->
-                   (0 binderOk : h.closBinder = RuntimeBinder TUnit Owned) ->
-                   (0 nested : FieldEvidence w reg bMap pos inner h.retTy) ->
-                   FieldEvidence w reg bMap pos fDom (TClosure cid)
-  FieldPi        : (0 isPi : isPiTerm (stripWrap fDom) = True) ->
-                   (0 isCall : isCallableTy reg fTy = True) ->
-                   FieldEvidence w reg bMap pos fDom fTy
-  FieldType      : (0 isT : isTTypeTerm (stripWrap fDom) = True) ->
-                   (0 bound : isNonErasedBound bMap pos = True) ->
-                   FieldEvidence w reg bMap pos fDom TUnit
-  FieldFuncAlias  : {0 reduced : ClosedTerm} ->
-                    (0 step : AliasStep w fDom reduced) ->
-                    (0 nested : FieldEvidence w reg bMap pos reduced fTy) ->
-                    FieldEvidence w reg bMap pos fDom fTy
-  FieldFuncCommon : {0 leaves : List ClosedTerm} ->
-                    (0 uStep : AliasUnion w fDom leaves) ->
-                    (0 nonEmpty : NonEmpty leaves) ->
-                    (0 checks : All (\leaf => FieldEvidence w reg bMap pos leaf fTy) leaves) ->
-                    FieldEvidence w reg bMap pos fDom fTy
-  FieldFuncUnion  : {0 sid : Nat} -> {0 fName : Name} ->
-                    {0 leaves : List ClosedTerm} -> {0 unionTys : List Ty} ->
-                    (0 uStep : AliasUnion w fDom leaves) ->
-                    (0 regOk : unionMatches reg sid fName unionTys = True) ->
-                    (0 checks : All (\leaf => (t : Ty ** (Elem t unionTys, FieldEvidence w reg bMap pos leaf t))) leaves) ->
-                    FieldEvidence w reg bMap pos fDom (TSum sid)
-  FieldWrapper   : {0 dcon : Name} -> {0 args : List ClosedTerm} ->
-                   {0 tgd, dgd : GlobalDef} -> {0 slot : Nat} -> {0 unwrapped : ClosedTerm} ->
-                   (0 tdecl : Declaration w tgd) ->
-                   (0 hd : HeadDecl w fDom args tdecl) ->
-                   (0 single : isSingleCtorTCon tgd.definition = Just dcon) ->
-                   (0 ddecl : Declaration w dgd) ->
-                   (0 dcOk : NamedDecl w dcon ddecl) ->
-                   (0 slotOk : nthLiveFieldDomain dgd.type args slot = Just unwrapped) ->
-                   (0 nested : FieldEvidence w reg bMap pos unwrapped fTy) ->
-                   FieldEvidence w reg bMap pos fDom fTy
-
-||| Positional telescope walk matching every non-erased `Pi` binder of a
-||| constructor's type to its exact `FieldEvidence` and lowered `Ty`.
-public export
-data TelescopeFields : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
-                       (0 bMap : IntMap ClosedTerm) -> (0 pos : Nat) ->
-                       {0 vs : Scope} -> (0 sub : SubstEnv vs []) ->
-                       (0 tm : Term vs) -> (0 fTys : List Ty) -> Type where
-  TFieldsDone  : (0 noMorePi : isPiTerm tm = False) ->
-                 TelescopeFields w reg bMap pos sub tm []
-  TFieldsSkip  : {0 x : Name} -> {0 bfc, pfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
-                 {0 dom : Term vs} -> {0 sc : Term (x :: vs)} -> {0 rest : List Ty} ->
-                 (0 erased : isErased rig = True) ->
-                 (0 later : TelescopeFields w reg bMap (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest) ->
-                 TelescopeFields w reg bMap pos sub (Bind bfc x (Pi pfc rig info dom) sc) rest
-  TFieldsLive  : {0 x : Name} -> {0 bfc, pfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
-                 {0 dom : Term vs} -> {0 sc : Term (x :: vs)} -> {0 fTy : Ty} -> {0 rest : List Ty} ->
-                 (0 live : isErased rig = False) ->
-                 (0 here : FieldEvidence w reg bMap pos (instantiateAll sub dom) fTy) ->
-                 (0 later : TelescopeFields w reg bMap (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest) ->
-                 TelescopeFields w reg bMap pos sub (Bind bfc x (Pi pfc rig info dom) sc) (fTy :: rest)
-
-||| Checked evidence for one constructor of a nominal sum specialization.
-||| Constructor erasure mask is derived from the declaration's checked spine; field types
-||| are proved positionally by `TelescopeFields`; impossibility requires `CtorConflict`.
-public export
-data CtorEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
-                    (0 keyArgs : List ClosedTerm) -> Name -> Type where
-  CtorEvLive : {0 w : CheckedWorld} -> {0 reg : SumRegistry w} -> {0 keyArgs : List ClosedTerm} ->
-               {0 dconName : Name} -> {0 cgd : GlobalDef} ->
-               {0 ctag : Int} -> (car : Nat) -> {0 flag : Maybe (Bool, Nat)} ->
-               {0 bMap : IntMap ClosedTerm} ->
-               (0 cdecl : Declaration w cgd) ->
-               (0 dcOk : NamedDecl w dconName cdecl) ->
-               (0 isDCon : cgd.definition = DCon ctag car flag) ->
-               {0 ty : ClosedTerm} -> (0 spine : declarationSpine w cdecl = ty) ->
-               (erasedPos : List Bool) ->
-               (0 maskEq : erasedPos = ctorErasedMask ty) ->
-               (0 arityOk : length erasedPos = car) ->
-               (0 boundOk : bindCtorIndices ty keyArgs = Just bMap) ->
-               (fieldTys : List Ty) ->
-               (0 fieldsOk : TelescopeFields w reg bMap 0 [] ty fieldTys) ->
-               CtorEvidence w reg keyArgs dconName
-  CtorEvImpossible : {0 w : CheckedWorld} -> {0 reg : SumRegistry w} -> {0 keyArgs : List ClosedTerm} ->
-                     {0 dconName : Name} -> {0 cgd : GlobalDef} ->
-                     {0 ctag : Int} -> (car : Nat) -> {0 flag : Maybe (Bool, Nat)} ->
-                     (0 cdecl : Declaration w cgd) ->
-                     (0 dcOk : NamedDecl w dconName cdecl) ->
-                     (0 isDCon : cgd.definition = DCon ctag car flag) ->
-                     {0 ty : ClosedTerm} -> (0 spine : declarationSpine w cdecl = ty) ->
-                     (0 conflict : CtorConflict w ty keyArgs) ->
-                     CtorEvidence w reg keyArgs dconName
 
 ||| Pending nominal sum reservation token. Private constructor guarantees
 ||| `finalizeNominalSum` can ONLY seal a sum reserved by `reserveNominalSum`
@@ -4633,19 +3878,17 @@ reserveNominalSum reg decl _ _ _ keyArgs _ =
                                reg.srUnion reg.srPoly (IntMap.insert (cast sid) entry reg.srEntries)
       in Right (sid ** (reg', MkPendingNominal sid keyArgs))
 
-buildEvCtors : (sid : Nat) -> (nextTag : Nat) -> {0 w : CheckedWorld} -> {0 reg : SumRegistry w} ->
-               {0 keyArgs : List ClosedTerm} ->
-               (dcons : List Name) -> All (CtorEvidence w reg keyArgs) dcons -> List CtorInfo
-buildEvCtors _ _ [] [] = []
-buildEvCtors sid nextTag (dc :: dcs) (CtorEvLive car _ _ _ _ erasedPos _ _ _ fts _ :: rest) =
-  MkCtorInfo sid dc nextTag car erasedPos fts False :: buildEvCtors sid (S nextTag) dcs rest
-buildEvCtors sid nextTag (dc :: dcs) (CtorEvImpossible car _ _ _ _ _ :: rest) =
-  MkCtorInfo sid dc nextTag car [] [] True :: buildEvCtors sid (S nextTag) dcs rest
+buildNominalCtors : (sid : Nat) -> (nextTag : Nat) -> (dcons : List Name) ->
+                    All (\_ => (Nat, Maybe (List Bool, List Ty))) dcons -> List CtorInfo
+buildNominalCtors _ _ [] [] = []
+buildNominalCtors sid nextTag (dc :: dcs) ((car, Just (erasedPos, fts)) :: rest) =
+  MkCtorInfo sid dc nextTag car erasedPos fts False :: buildNominalCtors sid (S nextTag) dcs rest
+buildNominalCtors sid nextTag (dc :: dcs) ((car, Nothing) :: rest) =
+  MkCtorInfo sid dc nextTag car [] [] True :: buildNominalCtors sid (S nextTag) dcs rest
 
-||| Finalize a reserved nominal sum by verifying every constructor against
-||| `CtorEvidence`, deriving sequential tags `0, 1, ...` and `erasedPos`
-||| inside `Builder`, and sealing the ONE `SumLayout` into `SumRegistry w`.
-||| Requires `isPendingAt reg sid (declarationName decl) keyArgs = True`.
+||| Finalize a reserved nominal sum by deriving sequential tags `0, 1, ...`
+||| inside `Builder` and sealing the layout into `SumRegistry w`.
+||| Requires `isPendingAt reg sid (declarationName decl') keyArgs = True`.
 export
 finalizeNominalSum : {0 w : CheckedWorld} -> {0 sid : Nat} -> {0 gd : GlobalDef} ->
                      {0 decl : Declaration w gd} -> {0 keyArgs : List ClosedTerm} ->
@@ -4655,15 +3898,15 @@ finalizeNominalSum : {0 w : CheckedWorld} -> {0 sid : Nat} -> {0 gd : GlobalDef}
                      (decl' : Declaration w gd) ->
                      (0 stillPending : isPendingAt reg sid (declarationName decl') keyArgs = True) ->
                      (dconList : List Name) -> (0 sameDcons : dconList = dcons) ->
-                     (specs : All (CtorEvidence w reg keyArgs) dcons) ->
-                     (SumRegistry w, (ctors : List CtorInfo ** SumLayout w sid (declarationName decl') keyArgs ctors))
+                     (specs : All (\_ => (Nat, Maybe (List Bool, List Ty))) dcons) ->
+                     (SumRegistry w, List CtorInfo)
 finalizeNominalSum reg (MkPendingNominal pid pArgs) decl' _ dconList sameDcons specs =
   let tyName = declarationName decl'
-      cInfos = buildEvCtors pid 0 dconList (rewrite sameDcons in specs)
-      entry = MkSumRegEntry pid tyName cInfos (NominalSealed pArgs MkSumLayout)
+      cInfos = buildNominalCtors pid 0 dconList (rewrite sameDcons in specs)
+      entry = MkSumRegEntry pid tyName cInfos (NominalSealed pArgs)
       reg' = MkSumRegistry reg.srNext reg.srNominal reg.srUnion reg.srPoly
                            (IntMap.insert (cast pid) entry reg.srEntries)
-  in (reg', (cInfos ** MkSumLayout))
+  in (reg', cInfos)
 
 ||| Allocate (or reuse) a closed union sum in `SumRegistry w`, constructing all
 ||| union arm `CtorInfo`s strictly inside `Front.Builder`.
@@ -4860,16 +4103,6 @@ export
                      (0 armsOk : ArmSpine (SumTransportArm w originTy targetForm loc srcSid dstSid dstCtors srcP) srcCtors b1 bDef0 arms) ->
                      (0 defOk : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm bDef0) = Right (defR, bEnd)) ->
                      (0 sealed : finishRoot (BranchOn tagU arms defR, bEnd) = Right body) ->
-                     (SumTransportFn w srcSid dstSid (bodyInfo body), SupportBody w body)
+                     SupportBody w body
 sealSumTransport srcSid dstSid paramOk retOk init tagged armsOk defOk sealed =
-  (MkSumTransportFn, DerivedSumTransport srcSid dstSid paramOk retOk init tagged armsOk defOk sealed)
-
-||| Only a sealed `DerivedSynth` derivation whose `buildSynthRecipe` and
-||| `finishRoot` match `body` can issue a `SynthFn`.
-export
-0 sealSynthRecipeFn : {0 w : CheckedWorld} -> {0 end : RegionEnd} ->
-                      (recipe : SynthRecipe) -> (body : BuiltBody) ->
-                      (0 built : buildSynthRecipe recipe (bodyInfo body) = Right end) ->
-                      (0 sealed : finishRoot end = Right body) ->
-                      (SynthFn w recipe (bodyInfo body), SupportBody w body)
-sealSynthRecipeFn recipe _ built sealed = (MkSynthFn, DerivedSynth recipe built sealed)
+  DerivedSumTransport srcSid dstSid paramOk retOk init tagged armsOk defOk sealed
