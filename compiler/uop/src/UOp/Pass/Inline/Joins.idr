@@ -6,7 +6,6 @@ import Control.WellFounded
 import Data.List
 import Data.Maybe
 import Data.Nat
-import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.Op
@@ -60,46 +59,6 @@ flattenJoin (MkLiveRgn n _ r _) =
       go (JCons base l (JCons (base + a) r stk))
          (rec (nl + (nr + m)) (rewrite plusAssociative nl nr m in reflexive)) ss ds
 
--- Tail-recursive path-compressing representative lookup. Clears only touched
--- bits on both success and failure (zero dense fillSlots clears per lookup).
-resolveHomeST : Bound Regions -> STMap RegionId s RegionId -> STSet RegionId s ->
-                RegionId -> ST s (Either RegionId RegionId)
-resolveHomeST rCap homeMap vis start = go rCap.size [] start
-  where
-    finish : List RegionId -> RegionId -> ST s (Either RegionId RegionId)
-    finish path root = do
-      forEachST path (\x => insertST homeMap x root >> clearBitST vis x)
-      pure (Right root)
-
-    go : Nat -> List RegionId -> RegionId -> ST s (Either RegionId RegionId)
-    go Z path cur = forEachST path (clearBitST vis) >> pure (Left cur)
-    go (S fuel) path cur = do
-      False <- testBitST vis cur | True => forEachST path (clearBitST vis) >> pure (Left cur)
-      case !(lookupST homeMap cur) of
-        Nothing => finish path cur
-        Just next =>
-          if next == cur then finish path cur else do
-            setBitST vis cur
-            go fuel (cur :: path) next
-
--- Follow live parents, separating a legal backedge from a broken region tree.
-isLiveDescST : Bound Regions -> STMap RegionId s RegionId -> STSet RegionId s ->
-               STSet RegionId s -> STMap RegionId s RegionNode ->
-               RegionId -> RegionId -> ST s (Either RewriteError Bool)
-isLiveDescST rCap homeMap homeVis ancVis rm start target = go (S rCap.size) [] start
-  where
-    finish : List RegionId -> Either RewriteError Bool -> ST s (Either RewriteError Bool)
-    finish trail result = forEachST trail (clearBitST ancVis) $> result
-    go : Nat -> List RegionId -> RegionId -> ST s (Either RewriteError Bool)
-    go Z trail cur = finish trail (Left (ErrRegionCycle cur))
-    go (S fuel) trail cur = do
-      Right r <- resolveHomeST rCap homeMap homeVis cur | Left cyc => finish trail (Left (ErrRegionCycle cyc))
-      False <- pure (r == target) | True => finish trail (Right True)
-      Just rn <- lookupST rm r | Nothing => finish trail (Left (ErrMissingRegion r))
-      False <- testBitST ancVis r | True => finish trail (Left (ErrRegionCycle r))
-      Just p <- pure rn.parent | Nothing => finish trail (Right False)
-      setBitST ancVis r >> go fuel (r :: trail) p
-
 data MergeOutcome = NoMerge | Merged Bool
 
 export
@@ -108,13 +67,17 @@ simplifyJoinsST rows original =
   if not (anyList (\nd => nd.op == OpJump) original.nodes)
     then pure (Right (original, 0))
     else do
-      (fg0, opened) <- openJoinInputsST rows original
-      let rCap = regionCapacity fg0
-          nCap = definitionCapacity fg0
-      nm <- loadNodeTblST fg0.nodes
-      ps <- argumentTableST nCap fg0.regions
-      rm <- loadRgnTblST fg0.regions
-      rq <- collectReachableRegionsST childRegionsOfNode rCap nm rm fg0.root
+      let rCap = regionCapacity original
+          nCap0 = definitionCapacity original
+      nm <- loadNodeTblST original.nodes
+      ps <- argumentTableST nCap0 original.regions
+      rm <- loadRgnTblST original.regions
+      subst <- newSTTable nCap0
+      split <- newSTBitSet rCap
+      nCapRef <- newSTRef nCap0
+      opened <- openJoinsInPlaceST rows nm ps rm subst split nCapRef original
+      nCap <- readSTRef nCapRef
+      rq <- collectReachableRegionsST childRegionsOfNode rCap nm rm original.root
       liveBufs <- newSTTable rCap
       anchors <- newSTBitSet nCap
       -- One predecessor, or permanently ambiguous. Count unreachable edges too.
@@ -123,19 +86,22 @@ simplifyJoinsST rows original =
       homeVis <- newSTBitSet rCap
       ancVis <- newSTBitSet rCap
       deadTerms <- newSTBitSet nCap
-      subst <- newSTTable nCap
       substVis <- newSTBitSet nCap
       queued <- newSTBitSet rCap
-      candQueue <- newSTVec (max 4 (length fg0.regions))
+      candQueue <- newSTVec (max 4 (length original.regions))
       liveJoinsRef <- newSTRef (the Nat 0)
-      forEachST fg0.regions (\rn => do
+      forEachST original.regions (\r0 => unlessST !(testBitST split r0.rgnId) $ do
+        rn <- lookupNatMapOr rm r0.rgnId r0
         Just tn <- lookupST nm rn.term | Nothing => pure ()
         InstJump j <- pure tn.instr | _ => pure ()
         modifyST predOne j (\prev => Just (if isJust prev then Nothing else Just rn.rgnId)))
-      let enqueue : RegionId -> ST s Bool
+      let hOf : RegionId -> ST s (Either RewriteError RegionId)
+          hOf h = map (mapFst ErrRegionCycle) (resolveChainST rCap homeMap homeVis (const (pure True)) h)
+          enqueue : RegionId -> ST s Bool
           enqueue jr = do
+            False <- testBitST split jr | True => pure False
             Just r <- lookupST rm jr | Nothing => pure False
-            True <- pure (r.kind == RgnJoin && jr /= fg0.root) | False => pure False
+            True <- pure (r.kind == RgnJoin && jr /= original.root) | False => pure False
             False <- containsST homeMap jr | True => pure False
             False <- testBitST queued jr | True => pure False
             setBitST queued jr
@@ -143,7 +109,7 @@ simplifyJoinsST rows original =
             pure True
       seedCount <- foldListST (\count, r => do
         Just rn <- lookupST rm r | Nothing => pure count
-        whenST (rn.kind == RgnJoin && r /= fg0.root) (modifySTRef liveJoinsRef S)
+        whenST (rn.kind == RgnJoin && r /= original.root) (modifySTRef liveJoinsRef S)
         insertST liveBufs r (initLiveRgn rn)
         forEachST rn.stmts (setBitST anchors)
         foldListST (\n, (_, jr) => map (\pushed => if pushed then S n else n) (enqueue jr)) count rn.decls) Z rq
@@ -153,9 +119,10 @@ simplifyJoinsST rows original =
             False <- containsST homeMap jr | True => pure (Right NoMerge)
             Just target <- lookupST rm jr | Nothing => pure (Right NoMerge)
             Just (Just rawPred) <- lookupST predOne jr | _ => pure (Right NoMerge)
-            Right predId <- resolveHomeST rCap homeMap homeVis rawPred | Left cyc => pure (Left (ErrRegionCycle cyc))
+            Right predId <- hOf rawPred | Left err => pure (Left err)
             False <- pure (predId == jr) | True => pure (Right NoMerge)
-            Right isDesc <- isLiveDescST rCap homeMap homeVis ancVis rm predId jr | Left err => pure (Left err)
+            Right isDesc <- walkParentST (S rCap.size) ancVis rm hOf ErrMissingRegion ErrRegionCycle predId jr
+              | Left err => pure (Left err)
             False <- pure isDesc | True => pure (Right NoMerge)
             Just predBuf <- lookupST liveBufs predId | Nothing => pure (Right NoMerge)
             Just bodyBuf <- lookupST liveBufs jr | Nothing => pure (Right NoMerge)
@@ -177,7 +144,7 @@ simplifyJoinsST rows original =
           drainQueue liveLeft Z _ = pure (Right liveLeft)
           drainQueue liveLeft (S pend) qIdx = do
             Just jr <- readSTVec candQueue qIdx
-              | Nothing => pure (Left (ErrMalformedSpine fg0.root))
+              | Nothing => pure (Left (ErrMalformedSpine original.root))
             clearBitST queued jr
             Right outcome <- tryMerge jr | Left err => pure (Left err)
             case outcome of
@@ -188,34 +155,38 @@ simplifyJoinsST rows original =
       liveInit <- readSTRef liveJoinsRef
       qLen <- lenSTVec candQueue
       if qLen /= seedCount
-        then pure (Left (ErrMalformedSpine fg0.root))
+        then pure (Left (ErrMalformedSpine original.root))
         else do
           Right left <- drainQueue liveInit seedCount 0 | Left err => pure (Left err)
           let merges = minus liveInit left
-          if merges == 0
-            then pure (Right (fg0, opened))
+          if opened + merges == 0
+            then pure (Right (original, 0))
             else do
-              let hOf : RegionId -> ST s (Either RewriteError RegionId)
-                  hOf h = map (mapFst ErrRegionCycle) (resolveHomeST rCap homeMap homeVis h)
-                  alive = map not . containsST subst
-                  relabel : UOpNode -> ST s (Either RewriteError UOpNode)
-                  relabel nd = do
+              let alive = map not . containsST subst
+                  relabel : UOpNode -> ST s (Either RewriteError (Maybe UOpNode))
+                  relabel nd0 = do
+                    False <- testBitST split nd0.home | True => pure (Right Nothing)
+                    False <- containsST subst nd0.nodeId | True => pure (Right Nothing)
+                    nd <- lookupNatMapOr nm nd0.nodeId nd0
                     Right h <- hOf nd.home | Left err => pure (Left err)
-                    False <- testBitST deadTerms nd.nodeId | True => pure (Right (mkUnitTombstoneNode nd.nodeId h))
+                    False <- testBitST deadTerms nd.nodeId | True => pure (Right (Just (mkUnitTombstoneNode nd.nodeId h)))
                     Right src <- resolveRemapCapST nCap subst substVis alive nd.src | Left u => pure (Left (ErrPureDepCycle u))
-                    pure (Right (relabelNode nd.nodeId h nd src))
+                    pure (Right (Just (relabelNode nd.nodeId h nd src)))
                   rebuildRgns : List RegionNode -> List RegionNode -> ST s (Either RewriteError (List RegionNode))
                   rebuildRgns [] acc = pure (Right (reverse acc))
-                  rebuildRgns (r :: rest) acc = do
-                    if !(containsST homeMap r.rgnId) then rebuildRgns rest acc else do
-                      mp <- case r.parent of
-                        Nothing => pure (Right Nothing)
-                        Just p => map (map Just) (hOf p)
-                      Right p' <- pure mp | Left err => pure (Left err)
-                      buf <- lookupNatMapOr liveBufs r.rgnId (initLiveRgn r)
-                      let (flatS, flatD) = flattenJoin buf
-                      ds <- filterListST (\(_, k) => map not (containsST homeMap k)) flatD
-                      rebuildRgns rest (MkRegionNode r.rgnId p' r.kind r.args ds flatS buf.term :: acc)
-              Right nds' <- mapCheckedST relabel fg0.nodes | Left err => pure (Left err)
-              Right rgs' <- rebuildRgns fg0.regions [] | Left err => pure (Left err)
-              pure (Right ({ nodes := nds', regions := rgs' } fg0, opened + merges))
+                  rebuildRgns (r0 :: rest) acc = do
+                    if !(testBitST split r0.rgnId) || !(containsST homeMap r0.rgnId)
+                      then rebuildRgns rest acc
+                      else do
+                        r <- lookupNatMapOr rm r0.rgnId r0
+                        mp <- case r.parent of
+                          Nothing => pure (Right Nothing)
+                          Just p => map (map Just) (hOf p)
+                        Right p' <- pure mp | Left err => pure (Left err)
+                        buf <- lookupNatMapOr liveBufs r.rgnId (initLiveRgn r)
+                        let (flatS, flatD) = flattenJoin buf
+                        ds <- filterListST (\(_, k) => map not (containsST homeMap k)) flatD
+                        rebuildRgns rest (MkRegionNode r.rgnId p' r.kind r.args ds flatS buf.term :: acc)
+              Right ndsOpt <- mapCheckedST relabel original.nodes | Left err => pure (Left err)
+              Right rgs' <- rebuildRgns original.regions [] | Left err => pure (Left err)
+              pure (Right ({ nodes := catMaybes ndsOpt, regions := rgs' } original, opened + merges))

@@ -120,29 +120,25 @@ export
 orMissing : (k -> e) -> (k -> ST s (Maybe a)) -> k -> ST s (Either e a)
 orMissing missing find key = map (maybe (Left (missing key)) Right) (find key)
 
--- Cycle-detecting region ancestry walk (clears visited bits on exit, fails closed on cycle).
-walkAncestorST : Nat -> STSet RegionId s ->
-                 STMap RegionId s RegionNode -> List RegionId -> RegionId -> RegionId -> ST s Bool
-walkAncestorST Z vis _ path _ _ = do
-  forEachST path (clearBitST vis)
-  pure False
-walkAncestorST (S k) vis rm path cur anc =
-  if cur == anc then do
-    forEachST path (clearBitST vis)
-    pure True
-  else do
-    False <- testBitST vis cur | True => do
-      forEachST path (clearBitST vis)
-      pure False
-    setBitST vis cur
-    Just rn <- lookupST rm cur | Nothing => do
-      forEachST (cur :: path) (clearBitST vis)
-      pure False
-    case rn.parent of
-      Nothing => do
-        forEachST (cur :: path) (clearBitST vis)
-        pure False
-      Just p => walkAncestorST k vis rm (cur :: path) p anc
+-- Cycle-detecting parent walk (clears only touched visited bits on exit).
+export
+walkParentST : Nat -> STSet RegionId s -> STMap RegionId s RegionNode ->
+               (RegionId -> ST s (Either e RegionId)) ->
+               (RegionId -> e) -> (RegionId -> e) ->
+               RegionId -> RegionId -> ST s (Either e Bool)
+walkParentST fuel vis rm resolve errMissing errCycle start target = go fuel [] start
+  where
+    finish : List RegionId -> Either e Bool -> ST s (Either e Bool)
+    finish trail res = forEachST trail (clearBitST vis) $> res
+    go : Nat -> List RegionId -> RegionId -> ST s (Either e Bool)
+    go Z trail cur = finish trail (Left (errCycle cur))
+    go (S k) trail cur = do
+      Right r <- resolve cur | Left err => finish trail (Left err)
+      False <- pure (r == target) | True => finish trail (Right True)
+      Just rn <- lookupST rm r | Nothing => finish trail (Left (errMissing r))
+      False <- testBitST vis r | True => finish trail (Left (errCycle r))
+      Just p <- pure rn.parent | Nothing => finish trail (Right False)
+      setBitST vis r >> go k (r :: trail) p
 
 public export
 collectSubtreeRegionsST : Bound Regions -> STMap RegionId s (List RegionId) -> RegionId -> ST s (List RegionId)
@@ -209,7 +205,8 @@ findKnownConST : Bound Regions -> STSet RegionId s -> STMap UOpId s UOpNode ->
                  STMap RegionId s RegionNode -> RegionId -> UOpId -> ST s (Maybe (Nat, Nat, List UOpId))
 findKnownConST rCap vis nm rm curR val = do
   Just nd <- lookupST nm val | Nothing => pure Nothing
-  True <- walkAncestorST rCap.size vis rm [] curR nd.home | False => pure Nothing
+  Right True <- walkParentST rCap.size vis rm (pure . Right) (const ()) (const ()) curR nd.home
+    | _ => pure Nothing
   let Just (sid, cid) = matchConOrAtom nd | Nothing => pure Nothing
   pure (Just (sid, cid, if nd.op == OpCon then nd.src else []))
 

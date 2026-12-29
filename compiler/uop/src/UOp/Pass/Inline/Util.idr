@@ -39,40 +39,38 @@ classifyCapture (ty, mode) =
   else if isManagedTy ty then ManagedCap
   else PureCap
 
--- Single finite-domain alias resolution: cycle-detecting, path-compressing
--- (including self-roots `a -> b -> c -> c`), and fail-closed on cycles,
--- bound exhaustion, or removed/non-surviving roots.
+-- Single finite-domain path-compressing representative/substitution resolver
+-- (including self-roots `a -> b -> c -> c`). Clears only touched `vis` bits on
+-- both success and failure (cycles, bound exhaustion, or non-surviving roots).
 export
-resolveSubstCapST : Bound Definitions -> STMap UOpId s UOpId -> STSet UOpId s ->
-                    (UOpId -> ST s Bool) -> UOpId -> ST s (Maybe UOpId)
-resolveSubstCapST cap subst vis survives start = go cap.size [] start
+resolveChainST : Bound space -> STMap (Id space) s (Id space) -> STSet (Id space) s ->
+                 (Id space -> ST s Bool) -> Id space -> ST s (Either (Id space) (Id space))
+resolveChainST cap substσ vis survives start = go cap.size [] start
   where
-    finishRoot : List UOpId -> UOpId -> ST s (Maybe UOpId)
+    finishRoot : List (Id space) -> Id space -> ST s (Either (Id space) (Id space))
     finishRoot path root = do
       alive <- survives root
       ifST alive
-        (do forEachST path (\x => insertNatMap subst x root)
+        (do forEachST path (\x => insertNatMap substσ x root)
             forEachST (root :: path) (clearBitST vis)
-            pure (Just root))
+            pure (Right root))
         (do forEachST (root :: path) (clearBitST vis)
-            pure Nothing)
+            pure (Left root))
 
-    go : Nat -> List UOpId -> UOpId -> ST s (Maybe UOpId)
-    go Z path _ = do
-      forEachST path (clearBitST vis)
-      pure Nothing
+    go : Nat -> List (Id space) -> Id space -> ST s (Either (Id space) (Id space))
+    go Z path cur = forEachST path (clearBitST vis) >> pure (Left cur)
     go (S k) path u = do
-      False <- testBitST vis u | True => do
-        forEachST path (clearBitST vis)
-        pure Nothing
+      False <- testBitST vis u | True => forEachST path (clearBitST vis) >> pure (Left u)
       setBitST vis u
-      mv <- lookupNatMap subst u
-      case mv of
+      case !(lookupNatMap substσ u) of
         Nothing => finishRoot path u
-        Just v  =>
-          ifST (v == u)
-            (finishRoot path u)
-            (go k (u :: path) v)
+        Just v  => ifST (v == u) (finishRoot path u) (go k (u :: path) v)
+
+export
+resolveSubstCapST : Bound Definitions -> STMap UOpId s UOpId -> STSet UOpId s ->
+                    (UOpId -> ST s Bool) -> UOpId -> ST s (Maybe UOpId)
+resolveSubstCapST cap substσ vis survives start =
+  map (either (const Nothing) Just) (resolveChainST cap substσ vis survives start)
 
 export
 resolveRemapCapST : Bound Definitions -> STMap UOpId s UOpId -> STSet UOpId s ->
