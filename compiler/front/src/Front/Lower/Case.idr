@@ -422,17 +422,17 @@ mutual
         fullC <- toFullNames cn
         case !(lookupWrapperCon fullC) of
           Nothing => dispatchByTy
-          Just wv =>
-            if wv.wvIsUserAction && (case scrutTy of TClosure _ => False; _ => True)
+          Just ws =>
+            if isNothing ws.wsTokIdx && not ws.wsIsBuiltin && (case scrutTy of TClosure _ => False; _ => True)
               then dispatchByTy
               else do
                 (Ref _ (TyCon _) n, args) <- unwindApp <$> normaliseHead (substStaticEnv lenv scrutTyTerm)
                   | _ => dispatchByTy
-                True <- pure (wv.wvMatches n && length args == length wv.wvParams) | False => dispatchByTy
-                True <- condHoldsForTyArgs wv.wvTokenCond args | False => dispatchByTy
-                let field = \i => if i == wv.wvValIdx then VRuntime scrutUid scrutTy
-                                  else maybe VErased VStatic (lookup i wv.wvParams >>= flip getAt args)
-                bindL (bindCaseVars fc fullC cargs (map field [0 .. minus wv.wvDConArity 1]) lenv) $ \env' =>
+                True <- pure (wrapperMatches ws n && length args == length ws.wsParams) | False => dispatchByTy
+                True <- condHoldsForTyArgs ws.wsTokenCond args | False => dispatchByTy
+                let field = \i => if i == ws.wsValIdx then VRuntime scrutUid scrutTy
+                                  else maybe VErased VStatic (lookup i ws.wsParams >>= flip getAt args)
+                bindL (bindCaseVars fc fullC cargs (map field [0 .. minus ws.wsDConArity 1]) lenv) $ \env' =>
                   lowerTreeWith cb onLeaf fc leaf env' sc tgt b0
       _ => dispatchByTy
     where

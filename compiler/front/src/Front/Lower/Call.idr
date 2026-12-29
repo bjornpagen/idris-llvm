@@ -508,13 +508,13 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
     Just DCS       => case args of [nTm] => succOf nTm; _ => partialCtor
     Just DCFS      => case args of [kTm, nTm] => lowerFS kTm nTm; _ => partialCtor
     _ => case !(lookupWrapperCon fullN) of
-      Just wv => case wv.wvTokIdx of
+      Just ws => case ws.wsTokIdx of
         Just tokIdx =>
-          if length args == wv.wvDConArity
-            then if !(condHoldsForDConArgs wv.wvTokenCond (AtCall lenv) args)
-                   then case (getAt wv.wvValIdx args, getAt tokIdx args) of
+          if length args == ws.wsDConArity
+            then if !(condHoldsForDConArgs ws.wsTokenCond (AtCall lenv) args)
+                   then case (getAt ws.wsValIdx args, getAt tokIdx args) of
                           (Just valTm, Just tokTm) =>
-                            if wv.wvValIdx < tokIdx
+                            if ws.wsValIdx < tokIdx
                               then lowerWithIOVect cb fc lenv [(valTm, expTy)] [tokTm] expTy
                                      (\xs, done => Right (head xs, done)) b0
                               else bindL (lowerExprU cb fc lenv tokTm TUnit b0) $ \(_, b1) =>
@@ -522,12 +522,12 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
                           _ => partialCtor
                    else lowerSumCtor Nothing
             else partialCtor
-        Nothing => case (length args == wv.wvDConArity, getAt wv.wvValIdx args) of
+        Nothing => case (length args == ws.wsDConArity, getAt ws.wsValIdx args) of
           (True, Just fnTm) =>
-            if !(condHoldsForDConArgs wv.wvTokenCond (AtCall lenv) args)
+            if !(condHoldsForDConArgs ws.wsTokenCond (AtCall lenv) args)
               then lowerExprU cb fc lenv fnTm expTy b0
               else partialCtor
-          _ => if wv.wvIsBuiltin then partialCtor else lowerSumCtor Nothing
+          _ => if ws.wsIsBuiltin then partialCtor else lowerSumCtor Nothing
       Nothing => case !(lookupSequenceCtor fullN) of
         Left rej => failE (refuseSequenceRep fc rej)
         Right projection => lowerSumCtor projection

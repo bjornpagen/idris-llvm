@@ -206,15 +206,15 @@ extractInlineBody leaf (STerm _ r) = do
   pure (Just (IBTerm (replace {p = Term} (appendNilRightNeutral vs) tm)))
 extractInlineBody {vs} leaf (Case idx p ty [ConCase cn 0 cargs sc]) = do
   False <- pure (isNil cargs) | True => pure Nothing
-  Just wv <- lookupWrapperCon cn | Nothing => pure Nothing
-  Nothing <- pure wv.wvTokIdx | _ => pure Nothing
-  True <- pure (wv.wvValIdx == wv.wvNumParams && length cargs <= wv.wvDConArity) | False => pure Nothing
-  Just unit <- (case wv.wvTokenCond of
+  Just ws <- lookupWrapperCon cn | Nothing => pure Nothing
+  Nothing <- pure ws.wsTokIdx | _ => pure Nothing
+  True <- pure (ws.wsValIdx == ws.wsNumParams && length cargs <= ws.wsDConArity) | False => pure Nothing
+  Just unit <- (case ws.wsTokenCond of
     TokAlwaysUnit => pure (Just Nothing)
     TokParamUnit i _ => do
       raw <- leafTerm leaf ty
       let (Ref _ (TyCon _) n, args) = unwindApp (replace {p = Term} (appendNilRightNeutral vs) raw) | _ => pure Nothing
-      True <- pure (wv.wvMatches !(toFullNames n) && length args == wv.wvNumParams) | False => pure Nothing
+      True <- pure (wrapperMatches ws !(toFullNames n) && length args == ws.wsNumParams) | False => pure Nothing
       pure (Just <$> getAt i args)) | Nothing => pure Nothing
   map (IBUnwrapIO (MkVar p) unit cargs) <$> extractInlineBody leaf sc
 extractInlineBody _ _ = pure Nothing
@@ -449,11 +449,11 @@ matchPureReceiptReturn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerSt
                          TokenScope vars -> Term vars -> Core (Maybe (Term vars))
 matchPureReceiptReturn scope tm = case unwindApp tm of
   (Ref _ (DataCon _ _) dn, args) => do
-    Just wv <- lookupWrapperCon dn | Nothing => pure Nothing
-    Just tokIdx <- pure wv.wvTokIdx | Nothing => pure Nothing
-    True <- pure (length args == wv.wvDConArity) | False => pure Nothing
+    Just ws <- lookupWrapperCon dn | Nothing => pure Nothing
+    Just tokIdx <- pure ws.wsTokIdx | Nothing => pure Nothing
+    True <- pure (length args == ws.wsDConArity) | False => pure Nothing
     Just (Local _ _ 0 _) <- pure (getAt tokIdx args) | _ => pure Nothing
-    if !(condHoldsForDConArgs wv.wvTokenCond scope args) then pure (getAt wv.wvValIdx args) else pure Nothing
+    if !(condHoldsForDConArgs ws.wsTokenCond scope args) then pure (getAt ws.wsValIdx args) else pure Nothing
   _ => pure Nothing
 
 -- A call that forms a pure action: its arity, the parameter the action returns,

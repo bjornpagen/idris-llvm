@@ -56,31 +56,29 @@ data UnitTokenCond
   = TokAlwaysUnit
   | TokParamUnit Nat Nat
 
-||| Non-indexed single-constructor receipt pairing an unrestricted payload with
-||| a linear state token (such as `PrimIO.IORes` or `Linear.ST.STRes`).
+||| Non-indexed single-constructor receipt (`wsTokIdx = Just tokIdx`, such as
+||| `PrimIO.IORes` or `Linear.ST.STRes`) or unit-state action wrapper
+||| (`wsTokIdx = Nothing`, such as `Core.Core.Core`, `Control.Monad.ST.ST`, or
+||| `Linear.ST.ST`).
 public export
-record ReceiptSpec where
-  constructor MkReceiptSpec
-  tyConName  : Name
-  dconName   : Name
-  numParams  : Nat
-  dconArity  : Nat
-  valIdx     : Nat
-  tokIdx     : Nat
-  paramBinds : List (Nat, Nat)
-  tokenCond  : UnitTokenCond
+record WrapperSpec where
+  constructor MkWrapperSpec
+  wsTyCon     : Name
+  wsDCon      : Name
+  wsNumParams : Nat
+  wsDConArity : Nat
+  wsValIdx    : Nat
+  wsTokIdx    : Maybe Nat
+  wsParams    : List (Nat, Nat)
+  wsTokenCond : UnitTokenCond
+  wsIsBuiltin : Bool
 
-||| Non-indexed single-constructor wrapper over a unit-state action
-||| (such as `Core.Core.Core`, `Control.Monad.ST.ST`, or `Linear.ST.ST`).
 public export
-record IONewtypeSpec where
-  constructor MkIONewtypeSpec
-  tyConName  : Name
-  dconName   : Name
-  numParams  : Nat
-  fieldIdx   : Nat
-  paramBinds : List (Nat, Nat)
-  tokenCond  : UnitTokenCond
+wrapperMatches : WrapperSpec -> Name -> Bool
+wrapperMatches ws n =
+  if ws.wsIsBuiltin
+    then classifyTyConName n == Just (if isJust ws.wsTokIdx then STIORes else STIO)
+    else ws.wsTyCon == n
 
 ||| Pure unwrap (`runCore act`) or state-execution (`execST act st`) function
 ||| on a unit-state action newtype.
@@ -463,8 +461,7 @@ record LowerState (0 world : CheckedWorld) where
   pendingPolySet   : SortedSet ApplyKey
   rustImports      : RustRegistry
   providers        : Providers KnownFn world rustImports
-  receiptTyMap     : NameMap (Maybe ReceiptSpec)
-  ioNewtypeTyMap   : NameMap (Maybe IONewtypeSpec)
+  wrapperTyMap     : NameMap (Maybe WrapperSpec)
   ioUnwrapFnMap    : NameMap (Maybe IOUnwrapKind)
   ioBindFnMap      : NameMap (Maybe IOBindSpec)
   inlineAcyclicMap : NameMap Bool
@@ -483,7 +480,7 @@ initialLowerState world buf mods tracing imports providers installSupport =
     empty empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger tracing
     empty empty empty [] SSet.empty
-    imports providers NameMap.empty NameMap.empty NameMap.empty NameMap.empty
+    imports providers NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty SortedMap.empty (0, empty)
 
 ||| Pure O(1) incremental worklist helpers for polymorphic dispatch sites.

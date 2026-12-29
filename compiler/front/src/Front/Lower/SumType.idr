@@ -375,15 +375,15 @@ data WrapperField : Type where
   FieldAt : {vs : Scope} -> Nat -> Env Term vs -> Term vs -> WrapperField
 
 singleCtorTCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 Name -> Nat -> Core (Maybe (Name, Nat, List (Nat, Nat), WrapperField, Maybe WrapperField))
-singleCtorTCon fullN extraFields = do
+                 Name -> Core (Maybe (Name, Nat, Nat, List (Nat, Nat), WrapperField, Maybe WrapperField))
+singleCtorTCon fullN = do
   Just (tgd ** _) <- resolveDeclW fullN | Nothing => pure Nothing
   TCon arity paramPos _ fl _ (Just [dcon]) _ <- pure tgd.definition | _ => pure Nothing
   False <- pure (fl.external || NatSet.size paramPos /= arity) | True => pure Nothing
   Just (DeclaredCtor fullD _ dArity _ cTy _) <- constructorDecl dcon | _ => pure Nothing
-  True <- pure (dArity == arity + extraFields) | False => pure Nothing
+  True <- pure (dArity == arity + 1 || dArity == arity + 2) | False => pure Nothing
   let walk : {vs : Scope} -> Env Term vs -> Nat -> SortedMap Nat () -> Maybe WrapperField -> Maybe WrapperField ->
-             Term vs -> Maybe (Name, Nat, List (Nat, Nat), WrapperField, Maybe WrapperField)
+             Term vs -> Maybe (Name, Nat, Nat, List (Nat, Nat), WrapperField, Maybe WrapperField)
       walk env p es val tok (Bind _ _ b@(Pi _ rig _ dom) sc) =
         if isErased rig then walk (b :: env) (S p) (SortedMap.insert p () es) val tok sc
         else if isLinear rig
@@ -391,20 +391,12 @@ singleCtorTCon fullN extraFields = do
           else if isJust val then Nothing else walk (b :: env) (S p) es (Just (FieldAt p env dom)) tok sc
       walk _ p es (Just val) tok ret = do
         (Ref _ (TyCon _) n, args) <- pure (unwindApp ret) | _ => Nothing
-        guard (p == dArity && n == fullN && length args == arity)
+        let expected = arity + (if isJust tok then 2 else 1)
+        guard (p == dArity && dArity == expected && n == fullN && length args == arity)
         ps <- matchParamRetArgs dArity es args
-        Just (fullD, arity, ps, val, tok)
+        Just (fullD, arity, dArity, ps, val, tok)
       walk _ _ _ _ _ _ = Nothing
   pure (walk Env.empty 0 SortedMap.empty Nothing Nothing cTy)
-
-lookupDConSpec : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                 (Name -> Core (Maybe a)) -> (a -> Name) -> (a -> Nat) -> Name -> Core (Maybe a)
-lookupDConSpec lookupTy getDCon getAr rawD = do
-  fullD <- toFullNames rawD
-  False <- pure (isJust (classifyDataCon fullD)) | True => pure Nothing
-  Just (DeclaredCtor _ _ ar _ _ (Just tn)) <- constructorDecl fullD | _ => pure Nothing
-  Just spec <- lookupTy tn | Nothing => pure Nothing
-  pure (toMaybe (getDCon spec == fullD && ar == getAr spec) spec)
 
 classifyUnitDom : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Nat -> Env Term vs -> Term vs -> Core (Maybe (Maybe Nat))
 classifyUnitDom pos _   (Local _ _ dbIdx _) = pure (map Just (binderPos pos dbIdx))
@@ -416,44 +408,6 @@ unitCondition d params env dom = case !(classifyUnitDom d env dom) of
   Just Nothing => pure (Just TokAlwaysUnit)
   Just (Just bp) => pure (map (\tyP => TokParamUnit tyP bp) (lookup bp params))
   Nothing => pure Nothing
-
-||| Classify a non-indexed single-constructor receipt pairing an unrestricted
-||| payload with a linear state token (such as `Linear.ST.STRes`).
-public export
-lookupReceiptTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                  Name -> Core (Maybe ReceiptSpec)
-lookupReceiptTy rawN = do
-  fullN <- toFullNames rawN
-  False <- pure (isJust (classifyTyConName fullN)) | True => pure Nothing
-  cachedNameMap (.receiptTyMap) (\f, s => { receiptTyMap $= f } s) fullN $ do
-    Just (dn, ar, ps, FieldAt v _ val, Just (FieldAt t env tok)) <- singleCtorTCon fullN 2 | _ => pure Nothing
-    False <- pure (t < v && NatSet.elem (minus (minus v 1) t) (freeIndicesSet 0 val)) | True => pure Nothing
-    map (MkReceiptSpec fullN dn ar (ar + 2) v t ps) <$> unitCondition t ps env tok
-
-public export
-lookupReceiptCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   Name -> Core (Maybe ReceiptSpec)
-lookupReceiptCon = lookupDConSpec lookupReceiptTy (.dconName) (.dconArity)
-
-public export
-instantiateUnitReceipt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                         Name -> List ClosedTerm -> Core (Maybe ClosedTerm)
-instantiateUnitReceipt fullN args = case classifyTyConName fullN of
-  Just STIORes => pure (case args of [a] => Just a; _ => Nothing)
-  Just _       => pure Nothing
-  Nothing      => do
-    Just spec <- lookupReceiptTy fullN | Nothing => pure Nothing
-    if length args == spec.numParams && !(condHoldsForTyArgs spec.tokenCond args)
-      then instantiateDConField spec.dconName spec.paramBinds spec.valIdx args else pure Nothing
-
-public export
-extractUnitReceiptVal : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                        ClosedTerm -> Core (Maybe ClosedTerm)
-extractUnitReceiptVal rawTy = do
-  ty <- normaliseHead rawTy
-  case unwindApp ty of
-    (Ref _ (TyCon _) tn, args) => toFullNames tn >>= \fullN => instantiateUnitReceipt fullN args
-    _ => pure Nothing
 
 mutual
   analyzeActionDom : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -484,9 +438,9 @@ mutual
         (Ref _ (TyCon _) tn, args) <- pure (unwindApp dom) | _ => pure Nothing
         fullT <- toFullNames tn
         if classifyTyConName fullT == Just STIO then pure (toMaybe (length args == 1) TokAlwaysUnit) else do
-          Just innerSpec <- lookupIONewtypeTyVisited visited fullT | Nothing => pure Nothing
-          True <- pure (length args == innerSpec.numParams) | False => pure Nothing
-          case innerSpec.tokenCond of
+          Just innerSpec <- lookupWrapperTyVisited visited fullT | Nothing => pure Nothing
+          True <- pure (isNothing innerSpec.wsTokIdx && length args == innerSpec.wsNumParams) | False => pure Nothing
+          case innerSpec.wsTokenCond of
             TokAlwaysUnit => pure (Just TokAlwaysUnit)
             TokParamUnit innerTyP _ => do
               Just sArg <- pure (getAt innerTyP args) | Nothing => pure Nothing
@@ -497,75 +451,84 @@ mutual
         Just STIORes => pure (toMaybe (ar == 1) TokAlwaysUnit)
         Just _ => pure Nothing
         Nothing => do
-          Just spec <- lookupReceiptTy n | Nothing => pure Nothing
-          pure (toMaybe (ar == spec.numParams) spec.tokenCond)
+          Just spec <- lookupWrapperTyVisited visited n | Nothing => pure Nothing
+          pure (toMaybe (isJust spec.wsTokIdx && ar == spec.wsNumParams) spec.wsTokenCond)
 
-  lookupIONewtypeTyVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                             List Name -> Name -> Core (Maybe IONewtypeSpec)
-  lookupIONewtypeTyVisited visited rawN = do
+  lookupWrapperTyVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                           List Name -> Name -> Core (Maybe WrapperSpec)
+  lookupWrapperTyVisited visited rawN = do
     fullN <- toFullNames rawN
     False <- pure (isJust (classifyTyConName fullN) || elem fullN visited) | True => pure Nothing
-    cachedNameMap (.ioNewtypeTyMap) (\f, s => { ioNewtypeTyMap $= f } s) fullN $ do
-      Just (dn, ar, ps, FieldAt p env dom, Nothing) <- singleCtorTCon fullN 1 | _ => pure Nothing
-      map (MkIONewtypeSpec fullN dn ar p ps) <$> analyzeActionDom (fullN :: visited) p ps env dom
+    cachedNameMap (.wrapperTyMap) (\f, s => { wrapperTyMap $= f } s) fullN $ do
+      Just (dn, ar, dAr, ps, FieldAt v env val, mTok) <- singleCtorTCon fullN | _ => pure Nothing
+      case mTok of
+        Just (FieldAt t tEnv tok) => do
+          False <- pure (t < v && NatSet.elem (minus (minus v 1) t) (freeIndicesSet 0 val)) | True => pure Nothing
+          map (\cond => MkWrapperSpec fullN dn ar dAr v (Just t) ps cond False) <$> unitCondition t ps tEnv tok
+        Nothing =>
+          map (\cond => MkWrapperSpec fullN dn ar dAr v Nothing ps cond False) <$>
+            analyzeActionDom (fullN :: visited) v ps env val
 
-||| Classify a non-indexed single-constructor wrapper over a unit-state action
-||| (such as `Core.Core.Core`, `Control.Monad.ST.ST`, or `Linear.ST.ST`).
+||| Classify a non-indexed single-constructor receipt (`IORes`, `STRes`) or
+||| unit-state action wrapper (`Core`, `Control.Monad.ST.ST`, `Linear.ST.ST`).
 public export
-lookupIONewtypeTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                    Name -> Core (Maybe IONewtypeSpec)
-lookupIONewtypeTy = lookupIONewtypeTyVisited []
+lookupWrapperTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                  Name -> Core (Maybe WrapperSpec)
+lookupWrapperTy = lookupWrapperTyVisited []
+
+public export
+instantiateUnitReceipt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                         Name -> List ClosedTerm -> Core (Maybe ClosedTerm)
+instantiateUnitReceipt fullN args = case classifyTyConName fullN of
+  Just STIORes => pure (case args of [a] => Just a; _ => Nothing)
+  Just _       => pure Nothing
+  Nothing      => do
+    Just spec <- lookupWrapperTy fullN | Nothing => pure Nothing
+    True <- pure (isJust spec.wsTokIdx && length args == spec.wsNumParams) | False => pure Nothing
+    if !(condHoldsForTyArgs spec.wsTokenCond args)
+      then instantiateDConField spec.wsDCon spec.wsParams spec.wsValIdx args else pure Nothing
+
+public export
+extractUnitReceiptVal : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                        ClosedTerm -> Core (Maybe ClosedTerm)
+extractUnitReceiptVal rawTy = do
+  ty <- normaliseHead rawTy
+  case unwindApp ty of
+    (Ref _ (TyCon _) tn, args) => toFullNames tn >>= \fullN => instantiateUnitReceipt fullN args
+    _ => pure Nothing
 
 unitActionField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
                   Name -> List ClosedTerm -> Core (Maybe ClosedTerm)
 unitActionField n args = do
-  Just spec <- lookupIONewtypeTy n | Nothing => pure Nothing
-  True <- pure (length args == spec.numParams) | False => pure Nothing
-  True <- condHoldsForTyArgs spec.tokenCond args | False => pure Nothing
-  instantiateDConField spec.dconName spec.paramBinds spec.fieldIdx args
+  Just spec <- lookupWrapperTy n | Nothing => pure Nothing
+  True <- pure (isNothing spec.wsTokIdx && length args == spec.wsNumParams) | False => pure Nothing
+  True <- condHoldsForTyArgs spec.wsTokenCond args | False => pure Nothing
+  instantiateDConField spec.wsDCon spec.wsParams spec.wsValIdx args
 
-public export
-lookupIONewtypeCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                     Name -> Core (Maybe IONewtypeSpec)
-lookupIONewtypeCon = lookupDConSpec lookupIONewtypeTy (.dconName) (S . (.numParams))
-
-||| Unified view of a receipt (`MkIORes`, `ReceiptSpec`) or action wrapper
-||| (`MkIO`, `IONewtypeSpec`) constructor.
-public export
-record WrapperView where
-  constructor MkWrapperView
-  wvMatches      : Name -> Bool
-  wvDConArity    : Nat
-  wvNumParams    : Nat
-  wvValIdx       : Nat
-  wvTokIdx       : Maybe Nat
-  wvParams       : List (Nat, Nat)
-  wvTokenCond    : UnitTokenCond
-  wvIsUserAction : Bool
-  wvIsBuiltin    : Bool
-
+||| Unified lookup of a receipt (`MkIORes`, `STRes`) or action wrapper
+||| (`MkIO`, `Core`, `ST`) constructor.
 public export
 lookupWrapperCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                   Name -> Core (Maybe WrapperView)
+                   Name -> Core (Maybe WrapperSpec)
 lookupWrapperCon rawD = do
   fullD <- toFullNames rawD
   case classifyDataCon fullD of
-    Just DCMkIORes => pure (Just (MkWrapperView (\n => classifyTyConName n == Just STIORes) 3 1 1 (Just 2) [(0, 0)] TokAlwaysUnit False True))
-    Just DCMkIO    => pure (Just (MkWrapperView (\n => classifyTyConName n == Just STIO) 2 1 1 Nothing [(0, 0)] TokAlwaysUnit False True))
-    _ => case !(lookupReceiptCon fullD) of
-      Just r  => pure (Just (MkWrapperView (== r.tyConName) r.dconArity r.numParams r.valIdx (Just r.tokIdx) r.paramBinds r.tokenCond False False))
-      Nothing => map (\a => MkWrapperView (== a.tyConName) (S a.numParams) a.numParams a.fieldIdx Nothing a.paramBinds a.tokenCond True False)
-                     <$> lookupIONewtypeCon fullD
+    Just DCMkIORes => pure (Just (MkWrapperSpec fullD fullD 1 3 1 (Just 2) [(0, 0)] TokAlwaysUnit True))
+    Just DCMkIO    => pure (Just (MkWrapperSpec fullD fullD 1 2 1 Nothing [(0, 0)] TokAlwaysUnit True))
+    _ => do
+      Just (DeclaredCtor _ _ ar _ _ (Just tn)) <- constructorDecl fullD | _ => pure Nothing
+      Just spec <- lookupWrapperTy tn | Nothing => pure Nothing
+      pure (toMaybe (spec.wsDCon == fullD && ar == spec.wsDConArity) spec)
 
-||| Unwrap a `MkIO` or certified `IONewtypeSpec` constructor application, returning
+||| Unwrap a `MkIO` or certified action-wrapper constructor application, returning
 ||| its inner action term and optional parameter-index condition.
 public export
 unwrapIOCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               {0 vs : Scope} -> Name -> List (Term vs) -> Core (Maybe (Term vs, UnitTokenCond))
 unwrapIOCon dn dArgs = do
-  Just wv <- lookupWrapperCon dn | Nothing => pure Nothing
-  Nothing <- pure wv.wvTokIdx | _ => pure Nothing
-  pure (if length dArgs == wv.wvDConArity then map (, wv.wvTokenCond) (getAt wv.wvValIdx dArgs) else Nothing)
+  Just ws <- lookupWrapperCon dn | Nothing => pure Nothing
+  Nothing <- pure ws.wsTokIdx | _ => pure Nothing
+  pure (if length dArgs == ws.wsDConArity then map (, ws.wsTokenCond) (getAt ws.wsValIdx dArgs) else Nothing)
 
 ||| If `rawTy` is a unit-state action (`PrimIO a`, `IO a`, `(1 st : ()) -> UnitReceipt a`,
 ||| or an instantiated `IONewtypeSpec` whose state parameter normalizes to unit),
@@ -632,15 +595,15 @@ lookupIOUnwrapFnVisited visited rawF = do
   False <- pure (elem fullF visited) | True => pure Nothing
   cachedNameMap (.ioUnwrapFnMap) (\f, s => { ioUnwrapFnMap $= f } s) fullF (compute fullF)
   where
-    extractDomUnitParam : {vs : Scope} -> Nat -> Env Term vs -> IONewtypeSpec -> Term vs -> Core (Maybe (Maybe Nat))
-    extractDomUnitParam pos env spec rawDom = case spec.tokenCond of
+    extractDomUnitParam : {vs : Scope} -> Nat -> Env Term vs -> WrapperSpec -> Term vs -> Core (Maybe (Maybe Nat))
+    extractDomUnitParam pos env spec rawDom = case spec.wsTokenCond of
       TokAlwaysUnit => pure (Just Nothing)
       TokParamUnit tyP _ => do
         (Ref _ (TyCon _) tn, dArgs) <- unwindApp <$> normHeadIn env rawDom | _ => pure Nothing
-        True <- (== spec.tyConName) <$> toFullNames tn | False => pure Nothing
+        True <- (== spec.wsTyCon) <$> toFullNames tn | False => pure Nothing
         maybe (pure Nothing) (classifyUnitDom pos env) (getAt tyP dArgs)
 
-    checkUnwrapType : {vs : Scope} -> Nat -> Nat -> Nat -> Maybe Nat -> Maybe IONewtypeSpec ->
+    checkUnwrapType : {vs : Scope} -> Nat -> Nat -> Nat -> Maybe Nat -> Maybe WrapperSpec ->
                       Env Term vs -> Term vs -> Maybe (Maybe Nat) -> Maybe (Maybe Nat) -> Core (Maybe (Maybe Nat))
     checkUnwrapType _ Z _ Nothing (Just _) _ _ mActU _  = pure mActU
     checkUnwrapType _ Z _ Nothing Nothing  _ _ _ _      = pure (Just Nothing)
@@ -667,14 +630,15 @@ lookupIOUnwrapFnVisited visited rawF = do
       let ar = length pmArgs
       mHit <- walkTree body $ \leaf, tree => case tree of
         Case idx _ _ [ConCase cn _ cargs (STerm _ rhs)] => do
-          Just spec <- lookupIONewtypeCon cn | Nothing => pure Nothing
+          Just spec <- lookupWrapperCon cn | Nothing => pure Nothing
+          True <- pure (isNothing spec.wsTokIdx && not spec.wsIsBuiltin) | False => pure Nothing
           let nArgs = length cargs
-          True <- pure (nArgs == S spec.numParams && idx < ar) | False => pure Nothing
+          True <- pure (nArgs == spec.wsDConArity && idx < ar) | False => pure Nothing
           case !(leafTerm leaf rhs) of
-            Local _ _ rIdx _ => pure (if rIdx == spec.fieldIdx then Just (Left (idx, Nothing, spec)) else Nothing)
+            Local _ _ rIdx _ => pure (if rIdx == spec.wsValIdx then Just (Left (idx, Nothing, spec)) else Nothing)
             App _ (Local _ _ fIdx _) (Local _ _ stVarIdx _) =>
               let stParam = minus stVarIdx nArgs in
-              pure (if fIdx == spec.fieldIdx && stVarIdx >= nArgs && stParam < ar && stParam /= idx
+              pure (if fIdx == spec.wsValIdx && stVarIdx >= nArgs && stParam < ar && stParam /= idx
                       then Just (Left (idx, Just stParam, spec)) else Nothing)
             _ => pure Nothing
         STerm _ rhs => map Right . extractAliasArgs 0 <$> leafTerm leaf rhs
@@ -757,18 +721,16 @@ lookupIOBindFnVisited visited rawF = do
       True <- pure (length hPmArgs == hAr) | False => pure Nothing
       Just (scrutIdx, hKIdx) <- walkTree hBody (\leaf, tree => case tree of
         Case scrutIdx _ _ [ConCase rCn _ cargs (STerm _ hRhs)] => do
-          fullR <- toFullNames rCn
-          Just (dAr, valIdx, tokIdx) <- (the (Core (Maybe (Nat, Nat, Nat))) $ case classifyDataCon fullR of
-            Just DCMkIORes => pure (Just (3, 1, 2))
-            _ => map (\s => (s.dconArity, s.valIdx, s.tokIdx)) <$> lookupReceiptCon fullR) | Nothing => pure Nothing
+          Just ws <- lookupWrapperCon rCn | Nothing => pure Nothing
+          Just tokIdx <- pure ws.wsTokIdx | Nothing => pure Nothing
           let nArgs = length cargs
-          True <- pure (nArgs == dAr && scrutIdx < hAr) | False => pure Nothing
+          True <- pure (nArgs == ws.wsDConArity && scrutIdx < hAr) | False => pure Nothing
           (Ref _ Func exec2, e2Args) <- unwindApp <$> leafTerm leaf hRhs | _ => pure Nothing
           Just (e2Ar, e2Act, e2St, _) <- lookupExecArity exec2 | Nothing => pure Nothing
           True <- pure (length e2Args == e2Ar) | False => pure Nothing
           (Just (App _ (Local _ _ kInH _) (Local _ _ vIdx _)), Just (Local _ _ tIdx _)) <- pure (getAt e2Act e2Args, getAt e2St e2Args) | _ => pure Nothing
           let hKIdx = minus kInH nArgs
-          pure (if vIdx == valIdx && tIdx == tokIdx && kInH >= nArgs && hKIdx < hAr && hKIdx /= scrutIdx
+          pure (if vIdx == ws.wsValIdx && tIdx == tokIdx && kInH >= nArgs && hKIdx < hAr && hKIdx /= scrutIdx
                   then Just (scrutIdx, hKIdx) else Nothing)
         _ => pure Nothing) | Nothing => pure Nothing
       (\okH => if okH then Just (scrutIdx, hKIdx) else Nothing) <$> checkRigs True hAr scrutIdx hKIdx hdef.type
