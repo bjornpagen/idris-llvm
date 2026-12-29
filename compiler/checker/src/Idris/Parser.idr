@@ -29,13 +29,13 @@ runNT (Access rec) env nt st =
   let r : Rec bound
       r = MkRec (Access rec) (\env', lt, nt', s' => fromPrim (\w => toPrim (runNT (rec _ lt) env' nt' s') w))
   in case nt of
-       NTType q ind        => parseTypeExpr q ind env r reflexive st
-       NTExpr q ind        => parseExpr q ind env r reflexive st
-       NTOp q ind          => parseOpExpr q ind env r reflexive st
-       NTOpBase q ind      => parseOpExprBase q ind env r reflexive st
-       NTSimple ind        => parseSimpleExpr ind env r reflexive st
-       NTDecl ind          => parseTopDecl ind env r reflexive st
-       NTClause w mlhs ind => parseClause w mlhs ind env r reflexive st
+       NTType q ind        => parseTypeExpr q ind env r StepSame st
+       NTExpr q ind        => parseExpr q ind env r StepSame st
+       NTOp q ind          => parseOpExpr q ind env r StepSame st
+       NTOpBase q ind      => parseOpExprBase q ind env r StepSame st
+       NTSimple ind        => parseSimpleExpr ind env r StepSame st
+       NTDecl ind          => parseTopDecl ind env r StepSame st
+       NTClause w mlhs ind => parseClause w mlhs ind env r StepSame st
 
 mkRec : {0 bound : Nat} -> (0 acc : Accessible LT bound) -> Rec bound
 mkRec (Access rec) = MkRec (Access rec) (\env', lt, nt', s' => fromPrim (\w => toPrim (runNT (rec _ lt) env' nt' s') w))
@@ -54,9 +54,9 @@ progImpl env acc st =
   andThen StepSame (parseModuleHead env acc reflexive st) $ \le, st, mod =>
   let r = mkRec acc in
   andThen le (parseBlock env acc (stepLte le) st
-                (\ind, leStep, s => fromPrim (\w => toPrim (parseTopDecl ind env r (transitive leStep (stepLte le)) s) w))) $ \le, st, ds =>
+                (\ind, leStep, s => fromPrim (\w => toPrim (parseTopDecl ind env r (stepRelLte leStep le) s) w))) $ \le, st, ds =>
   andCheck (checkEOI env st) $ \st =>
-  pure (DOk le st ({ decls := collectDefs ds } mod))
+  Prelude.pure (DOk le st ({ decls := collectDefs ds } mod))
 
 ||| Parse a complete Idris 2 module (`moduleHead`, `block topDecl`, `eoi`).
 export

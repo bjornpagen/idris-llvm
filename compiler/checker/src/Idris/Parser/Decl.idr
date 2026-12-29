@@ -73,12 +73,13 @@ parseRHS withArgs start indents lhs = P.do
       gCheck (checkContinue indents)
       rhs <- gLe (parseTypeExpr pdef indents)
       ws <- gOpt [] (gLe (parseWhereBlock col))
-      gCheck (\env, st =>
-        case !(checkAtEnd indents env st) of
-          DCErr st' _ _ => do
+      gCheck (\env, st => Prelude.do
+        result <- checkAtEnd indents env st
+        case result of
+          DCErr st' _ _ => Prelude.do
             loc <- tapeBoundsIO env.tape (dsPos st')
-            pure (DCErr st' Fatal (MkPError (ExpMsg "Not the end of a block entry, check indentation") loc ::: []))
-          DCOk st' => pure (DCOk st'))
+            Prelude.pure (DCErr st' Fatal (MkPError (ExpMsg "Not the end of a block entry, check indentation") loc ::: []))
+          DCOk st' => Prelude.pure (DCOk st'))
       fc <- gSpanFC start
       P.pure (MkPatClause fc (applyWithArgs lhs) rhs ws)
     else if t == TOK_KW_WITH then P.do
@@ -164,7 +165,7 @@ parseDataDeclBody indents = P.do
           gMustWork (gKw KwWhere)
           opts <- gAcc parseDataOpts
           mincol <- gStartCol start
-          cs <- gBlockAfter mincol (\ind => parseTyDecls (gMustWork (gLift parseDataConName)) "" ind)
+          cs <- gBlockAfter mincol (\ind => gLe (parseTyDecls (gMustWork (gLift parseDataConName)) "" ind))
           fc <- gSpanFC start
           P.pure (MkPData fc tyname mty opts cs))
 
@@ -266,7 +267,7 @@ parseImplBinds indents namedImpl = gMap concat (gMany parseBinds)
       piInfo <- gWithBounds0 (gOpt Implicit (parseDefImplicitField indents))
       if not namedImpl && isDefImp piInfo.val then
         gFatalLoc piInfo.bounds "Default implicits are allowed only for named implementations"
-      else P.do
+       else P.do
         (rig, nms, ty) <- parsePiBindListName indents
         gCommitSym SymBraceClose
         gCommitSym SymArrow
@@ -276,7 +277,7 @@ parseFieldDecl : IndentInfo -> LeRule True PField
 parseFieldDecl indents = P.do
   doc <- gAcc parseOptDocumentation
   t <- gPeekTag
-  fs <- if t == TOK_SYM_BRACE then bracedWithInfo True indents (parseFieldBody doc)
+  fs <- if t == TOK_SYM_BRACE then bracedWithInfo True indents (\pi => gLe (parseFieldBody doc pi))
           else parseFieldBody doc Explicit
   gCheck (checkAtEnd indents)
   P.pure fs
@@ -333,7 +334,7 @@ parseIfaceDeclBody doc vis indents = P.do
   where
     parseIfaceParam : LtRule True BasicMultiBinder
     parseIfaceParam =
-      gAlt (gParens (parseBasicMultiBinder indents))
+      gAlt (gParens (gLe (parseBasicMultiBinder indents)))
            (gMap (\nm => MkBasicMultiBinder erased (singleton nm) (PInfer nm.fc)) (gWithFC (gLift parseName)))
 
 parseImplDeclBody : Visibility -> List PFnOpt -> IndentInfo -> LeRule True PDeclNoFC
@@ -468,16 +469,16 @@ hasClauseMarkerBeforeWhere indents env pos = go (cast (env.tape.count - (pos + 1
     isGroupClose t = (t >= TOK_SYM_PAREN_CLOSE && t <= TOK_SYM_BRACKET_CLOSE) || t == TOK_INTERP_END
 
     go : (left : Nat) -> (pos, depth : Int) -> IO Bool
-    go Z _ _ = pure False
-    go (S left) i depth = do
+    go Z _ _ = Prelude.pure False
+    go (S left) i depth = Prelude.do
       t <- tapeTagIO env.tape i
-      if t == TOK_END_INPUT then pure False
+      if t == TOK_END_INPUT then Prelude.pure False
         else if depth == 0 then
-          if t == TOK_KW_WHERE then pure False
-            else do
+          if t == TOK_KW_WHERE then Prelude.pure False
+            else Prelude.do
               atEnd <- isAtEnd indents env i
-              if atEnd then pure False
-                else if t == TOK_SYM_EQUALS || t == TOK_KW_WITH || t == TOK_KW_IMPOSSIBLE then pure True
+              if atEnd then Prelude.pure False
+                else if t == TOK_SYM_EQUALS || t == TOK_KW_WITH || t == TOK_KW_IMPOSSIBLE then Prelude.pure True
                 else if isGroupOpen t then go left (i + 1) 1
                 else go left (i + 1) 0
         else if isGroupOpen t then go left (i + 1) (depth + 1)
@@ -566,7 +567,7 @@ parseTopDecl indents = P.do
   sPos <- gPos
   t <- gPeekTag
   if t == TOK_IDENT then P.do
-      ident <- gPeek (\env, p => do ax <- tapeAuxIO env.tape p; pure (tapeIdent env ax))
+      ident <- gPeek (\env, p => Prelude.do ax <- tapeAuxIO env.tape p; Prelude.pure (tapeIdent env ax))
       if isReservedName ident then P.do
           loc <- gPeekBounds
           gFatalLoc loc "Cannot begin a declaration with a reserved identifier"
@@ -581,7 +582,7 @@ parseTopDecl indents = P.do
       loc <- gPeekBounds
       gFatalLoc loc "Imports must go before any declarations or directives"
     else if t == TOK_PRAGMA then P.do
-      pt <- gPeek (\env, p => do ax <- tapeAuxIO env.tape p; pure (cast {to = Int} ax))
+      pt <- gPeek (\env, p => Prelude.do ax <- tapeAuxIO env.tape p; Prelude.pure (cast {to = Int} ax))
       if pt == pragmaTag KwBuiltin then gLocated MkFCVal (gLift parseBuiltinDecl)
         else if pt == pragmaTag KwTransform then gLocated MkFCVal (parseTransformDecl indents)
         else if isFnDirectOptPragma pt then parseDeclAfterPrefix True indents

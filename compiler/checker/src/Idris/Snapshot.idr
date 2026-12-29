@@ -3,6 +3,8 @@
 ||| Source resolution, checking and the declaration world of a checked root.
 module Idris.Snapshot
 
+import Core.Options
+import Idris.Syntax
 import Core.BuildKey
 import Core.Case.CaseTree
 import Core.Context.Log
@@ -173,19 +175,16 @@ SlotEntry images = (Producer images, GlobalDef)
 -- Slots are dense and indexed once at freeze time. Replacing an incomplete
 -- declaration reuses its slot, so `next` is the exact size of the frozen world.
 -- Keeps `DeclHandle` monomorphic (`Int`) for two-host compilation while making
--- module, local, own-function, leaf, and family+constructor lookups O(1)/O(log N).
+-- module, local, and leaf lookups O(1)/O(log N).
 record SlotTable (0 images : Images) where
   constructor Slots
-  entries        : IntMap (SlotEntry images)
-  names          : NameMap Int
-  byModule       : SortedMap ModuleIdent (List Int)
-  localSlots     : List Int
-  ownFnsByModule : SortedMap ModuleIdent (List Int)
-  byModLeaf      : SortedMap (ModuleIdent, String) (List Int)
-  families       : IntMap (ModuleIdent, List Int, List Int)
-  ctorOwner      : IntMap Int
-  next           : Nat
-  spines         : IntMap ClosedTerm
+  entries    : IntMap (SlotEntry images)
+  names      : NameMap Int
+  byModule   : SortedMap ModuleIdent (List Int)
+  localSlots : List Int
+  byModLeaf  : SortedMap (ModuleIdent, String) (List Int)
+  next       : Nat
+  spines     : IntMap ClosedTerm
 
 export
 data CheckedWorld : Type where
@@ -226,10 +225,6 @@ DecEq (DeclHandle w) where
     No contra => No (\eq => contra (handleInj eq))
 
 export total
-sameHandle : (h1, h2 : DeclHandle w) -> Dec (h1 = h2)
-sameHandle = decEq
-
-export total
 worldRoot : CheckedWorld -> ModuleIdent
 worldRoot (FromRoot name _ _ _ _ _ _ _ _) = name
 
@@ -238,25 +233,8 @@ worldProducers : CheckedWorld -> List (ModuleIdent, Digest, Found)
 worldProducers (FromRoot _ _ _ closure _ _ _ _ _) = closure
 
 export total
-worldClosure : CheckedWorld -> List (ModuleIdent, Digest)
-worldClosure w = map (\(m, k, _) => (m, k)) (worldProducers w)
-
-export total
 worldInputs : CheckedWorld -> List (String, Digest)
 worldInputs w = map (\(m, k, _) => (show m, k)) (worldProducers w)
-
-export total
-worldLocalModules : CheckedWorld -> List ModuleIdent
-worldLocalModules w =
-  mapMaybe (\(m, _, f) => case f of InBuild => Just m; _ => Nothing) (worldProducers w)
-
-export total
-worldLocalSources : CheckedWorld -> List (ModuleIdent, List PragmaUse, SourceSpelling)
-worldLocalSources (FromRoot _ _ _ _ _ _ locals _ _) = locals
-
-export total
-worldExternalHoles : CheckedWorld -> List (Ident, FC)
-worldExternalHoles (FromRoot _ _ _ _ _ _ _ holes _) = holes
 
 export
 data Declaration : (0 world : CheckedWorld) -> (0 def : GlobalDef) -> Type where
@@ -282,10 +260,6 @@ data SameSlot : Declaration w g1 -> Declaration w g2 -> Type where
   IsSameSlot : {0 g : GlobalDef} -> {0 d1, d2 : Declaration w g} ->
                (0 eq : declarationHandle d1 = declarationHandle d2) -> SameSlot d1 d2
 
-0 sameSlotEq : {0 d1 : Declaration w g1} -> {0 d2 : Declaration w g2} ->
-               SameSlot d1 d2 -> declarationHandle d1 = declarationHandle d2
-sameSlotEq (IsSameSlot eq) = eq
-
 0 sameFromEq : {0 a : Type} -> {0 x, y : Int} -> (0 _ : x = y) ->
                {0 e1, e2 : a} -> {0 sl : IntMap a} ->
                (0 _ : IntMap.lookup x sl = Prelude.Just e1) ->
@@ -295,13 +269,6 @@ sameFromEq Refl at1 at2 = justInj (trans (sym at1) at2)
   where
     0 justInj : {0 u, v : a} -> Prelude.Just u = Prelude.Just v -> u = v
     justInj Refl = Refl
-
-export total
-matchDeclaration : (d1 : Declaration w g1) -> (d2 : Declaration w g2) -> Dec (SameSlot d1 d2)
-matchDeclaration (OwnedBy s1 e1 at1) (OwnedBy s2 e2 at2) =
-  case decEq s1 s2 of
-    No contra => No (\same => contra (cong getSlot (sameSlotEq same)))
-    Yes prf => Yes (rewrite prf in rewrite sameFromEq prf at1 at2 in IsSameSlot Refl)
 
 export total
 declarationDef : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> Declaration w gd -> GlobalDef
@@ -447,14 +414,6 @@ declOccurrence : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
 declOccurrence = AtDeclOcc
 
 export total
-occDecl : DeclOccurrence w gd inner sub -> Declaration w gd
-occDecl (AtDeclOcc d _ _ _ _) = d
-
-export total
-occDeclHandle : DeclOccurrence w gd inner sub -> DeclHandle w
-occDeclHandle (AtDeclOcc d _ _ _ _) = declarationHandle d
-
-export total
 occHandle : DeclOccurrence w gd inner sub -> OccHandle w
 occHandle (AtDeclOcc d _ _ to tmO) = MkOccHandle (declarationHandle d) (treeOccPath to) (termOccPath tmO)
 
@@ -497,15 +456,6 @@ occHandleDetermines (AtDeclOcc d1 pm1 ok1 to1 tm1) (AtDeclOcc d2 pm2 ok2 to2 tm2
                           IsSameTreeOcc =>
                             case termOccDeterminesSub tm1 tm2 spEq of
                               IsSameTermOcc => IsSameOcc eq
-
-materializeSameOcc : (0 _ : SameOcc o1 o2) -> SameOcc o1 o2
-materializeSameOcc (IsSameOcc eq) = IsSameOcc eq
-
-export total
-matchOccurrence : (o1 : DeclOccurrence w g1 s1 t1) -> (o2 : DeclOccurrence w g2 s2 t2) -> Dec (SameOcc o1 o2)
-matchOccurrence o1 o2 = case sameOccHandle (occHandle o1) (occHandle o2) of
-  Yes prf => Yes (materializeSameOcc (occHandleDetermines o1 o2 prf))
-  No contra => No (\(IsSameOcc eq) => contra (rewrite eq in Refl))
 
 0 worldImages : CheckedWorld -> Images
 worldImages (FromRoot _ _ images _ _ _ _ _ _) = images
@@ -561,15 +511,6 @@ resolveDeclaration w name = do
   Just (Right decl) <- resolveBinding w name | _ => pure Nothing
   pure (Just decl)
 
-||| Pre-indexed data-family membership derived once when freezing a `CheckedWorld`.
-public export
-record FamilyEntry (0 w : CheckedWorld) where
-  constructor MkFamilyEntry
-  tyConHandle : DeclHandle w
-  ownerModule : ModuleIdent
-  ctors       : List (DeclHandle w)
-  mutwith     : List (DeclHandle w)
-
 resolveSlots : (w : CheckedWorld) -> List Int -> List (d : GlobalDef ** Declaration w d)
 resolveSlots _ [] = []
 resolveSlots w (slot :: rest) =
@@ -586,12 +527,6 @@ export total
 localDeclarations : (w : CheckedWorld) -> Core (List (d : GlobalDef ** Declaration w d))
 localDeclarations w = pure (resolveSlots w (worldSlots w).localSlots)
 
-||| User-written top-level `PMDef` declarations owned by `target` (indexed once at freeze).
-export total
-moduleOwnFunctions : (w : CheckedWorld) -> ModuleIdent -> Core (List (d : GlobalDef ** Declaration w d))
-moduleOwnFunctions w target =
-  pure (resolveSlots w (fromMaybe [] (SortedMap.lookup target (worldSlots w).ownFnsByModule)))
-
 ||| O(1) lookup of a unique user declaration by `(module, leaf)` spelling in `w`.
 export total
 worldModuleDeclaration : (w : CheckedWorld) -> ModuleIdent -> String ->
@@ -600,18 +535,6 @@ worldModuleDeclaration w target leaf =
   pure $ case fromMaybe [] (SortedMap.lookup (target, leaf) (worldSlots w).byModLeaf) of
     [slot] => map (\(d ** decl ** _) => (d ** decl)) (lookupSlot w slot)
     _ => Nothing
-
-||| O(1) lookup of a `TCon` family's owner module, constructors, and mutual siblings.
-export total
-worldFamily : (w : CheckedWorld) -> DeclHandle w -> Maybe (FamilyEntry w)
-worldFamily w h = do
-  (owner, ctors, muts) <- IntMap.lookup (getSlot h) (worldSlots w).families
-  pure (MkFamilyEntry h owner (map MkDeclHandle ctors) (map MkDeclHandle muts))
-
-||| O(1) lookup from a `DCon` handle to its owning `TCon` family handle.
-export total
-worldCtorFamily : (w : CheckedWorld) -> DeclHandle w -> Maybe (DeclHandle w)
-worldCtorFamily w h = MkDeclHandle <$> IntMap.lookup (getSlot h) (worldSlots w).ctorOwner
 
 public export total
 Reload : Maybe ModuleIdent -> Type
@@ -665,10 +588,16 @@ resolveSnapshotSource snap declaredPath ident =
                      Just p  => pure (the (Maybe String) (Just p))
                      Nothing => projectSource ident
           case mPath of
-            Nothing => pure AbsentLocally
+            Nothing => do
+              sawInput (!(get Ctxt)).files (AbsentLocal ident)
+              pure AbsentLocally
             Just p => do
               Right sb <- coreLift (sourceFromFile p)
                 | Left err => throw (FileErr p err)
+              files <- (.files) <$> get Ctxt
+              when (isJust (!(get Files @{files})).snapshotReads) $ do
+                dig <- hashSourceBuf p sb
+                sawInput files (SawLocal ident p dig)
               pure (FromLocalDisk p sb)
 
 ||| Walk the full local dependency graph starting from `roots` using one
@@ -739,8 +668,11 @@ snapshotShadowCheck snap ident =
 -- closure. Pending sources cannot be satisfied by an installed namesake.
 resolveDep : {auto c : Ref Ctxt Defs} -> SourceSnapshot -> Import -> Core (Import, Found, Digest)
 resolveDep snap imp = do
-  key <- installedKey (snapshotShadowCheck snap) imp.loc imp.path
-  file <- settledFile (!(get Ctxt)).files imp.loc imp.path
+  let files = (!(get Ctxt)).files
+  key <- case settledKey !(get Files @{files}) imp.path of
+           Just ready => pure ready
+           Nothing => installedKey (snapshotShadowCheck snap) imp.loc imp.path
+  file <- settledFile files imp.loc imp.path
   pure (imp, file.foundIn, key)
 
 resolveNativeKey : Maybe String -> Maybe String -> Core (Maybe String)
@@ -891,7 +823,7 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
         TracerOff => const []
         _ => \m => [("module", show m)]
   let emptySlots : SlotTable images
-      emptySlots = Slots IntMap.empty NameMap.empty SortedMap.empty [] SortedMap.empty SortedMap.empty IntMap.empty IntMap.empty 0 IntMap.empty
+      emptySlots = Slots IntMap.empty NameMap.empty SortedMap.empty [] SortedMap.empty 0 IntMap.empty
   (rawSlots, localSourcesRev) <- traceCore "checker.load_producers" "checker" [] $
     foldC (loadProducer label files ids defs.gamma images) (emptySlots, []) rawClosure
   settledSlots <- settleSlotTotality rawSlots
@@ -915,47 +847,20 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
     leafOf (NS _ (UN (Basic ident))) = Just ident.text
     leafOf _ = Nothing
 
-    -- Build `families` and `ctorOwner` indices ONCE at freeze time from `TCon` slots.
     finalizeSlotIndices : {0 imgs : Images} -> SlotTable imgs -> SlotTable imgs
-    finalizeSlotIndices table =
-      let (fams, cOwn) = foldl addFam (IntMap.empty, IntMap.empty) (IntMap.toList table.entries)
-      in { byModule $= map reverse
-         , localSlots $= reverse
-         , ownFnsByModule $= map reverse
-         , byModLeaf $= map reverse
-         , families := fams
-         , ctorOwner := cOwn } table
-      where
-        addFam : (IntMap (ModuleIdent, List Int, List Int), IntMap Int) ->
-                 (Int, SlotEntry imgs) ->
-                 (IntMap (ModuleIdent, List Int, List Int), IntMap Int)
-        addFam acc@(fams, cOwn) (slot, (p, gd)) = case gd.definition of
-          TCon _ _ _ _ ms (Just cs) _ =>
-            let ctorSlots = mapMaybe (\cn => NameMap.lookup cn table.names) cs
-                mutSlots = mapMaybe (\mn => NameMap.lookup mn table.names) ms
-                fams' = IntMap.insert slot (p.producer, ctorSlots, mutSlots) fams
-                cOwn' = foldl (\m, csSlot => IntMap.insert csSlot slot m) cOwn ctorSlots
-            in (fams', cOwn')
-          _ => acc
+    finalizeSlotIndices = { byModule $= map reverse
+                          , localSlots $= reverse
+                          , byModLeaf $= map reverse }
 
-    indexSlotMeta : {0 imgs : Images} -> Producer imgs -> Int -> GlobalDef -> Bool -> SlotTable imgs -> SlotTable imgs
-    indexSlotMeta owner i gd isNew table =
-      let byMod' = if isNew then pushListMap owner.producer i table.byModule else table.byModule
-          locals' = if not isNew then table.localSlots
-                    else case owner.origin of
-                           InBuild => i :: table.localSlots
-                           _ => table.localSlots
-          ownFns' = case (gd.definition, gd.belongsTo, gd.fullname) of
-                      (PMDef {}, OwnDefinition, NS _ (UN (Basic _))) =>
-                        if isNew || not (elem i (fromMaybe [] (SortedMap.lookup owner.producer table.ownFnsByModule)))
-                          then pushListMap owner.producer i table.ownFnsByModule
-                          else table.ownFnsByModule
-                      _ => table.ownFnsByModule
-          byLeaf' = if not isNew then table.byModLeaf
-                    else case leafOf gd.fullname of
-                           Just leaf => pushListMap (owner.producer, leaf) i table.byModLeaf
-                           Nothing => table.byModLeaf
-      in { byModule := byMod', localSlots := locals', ownFnsByModule := ownFns', byModLeaf := byLeaf' } table
+    indexNewSlot : {0 imgs : Images} -> Producer imgs -> Int -> GlobalDef -> SlotTable imgs -> SlotTable imgs
+    indexNewSlot owner i gd table =
+      let locals = case owner.origin of
+                     InBuild => i :: table.localSlots
+                     _ => table.localSlots
+          byLeaf = case leafOf gd.fullname of
+                     Just leaf => pushListMap (owner.producer, leaf) i table.byModLeaf
+                     Nothing => table.byModLeaf
+      in { byModule $= pushListMap owner.producer i, localSlots := locals, byModLeaf := byLeaf } table
 
     -- Constructor layouts and external ABIs must see the arrows behind
     -- aliases. Only open a hidden head, keeping the original declaration.
@@ -987,27 +892,25 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
           pure ({ spines $= IntMap.insert slot ty } table)
 
     insertDef : {0 imgs : Images} -> Context -> Producer imgs -> SlotTable imgs -> (Name, ContextEntry) -> Core (SlotTable imgs)
-    insertDef gam owner table@(Slots slots byName byMod locals ownFns byLeaf fams cOwn nextSlot spines) (nm, entry) = do
+    insertDef gam owner table (nm, entry) = do
       -- Pure, context-free decode: full names only (zero `Resolved i`), `FrozenBody` (zero `IORef`s).
       gd <- Core.TTC.decodeFrozenEntry gam.sessionTrace entry
-      case NameMap.lookup nm byName of
+      case NameMap.lookup nm table.names of
         Just existingSlot =>
-          case IntMap.lookup existingSlot slots of
+          case IntMap.lookup existingSlot table.entries of
             Just (prev, existingGd) =>
               if not (hasBodyOrHole existingGd.definition) && hasBodyOrHole gd.definition
                 then do
-                  let updated = indexSlotMeta owner existingSlot gd False ({ entries := IntMap.insert existingSlot (owner, gd) slots } table)
-                  saveSpine existingSlot gd updated
+                  saveSpine existingSlot gd ({ entries $= IntMap.insert existingSlot (owner, gd) } table)
                 else if hasBodyOrHole existingGd.definition && hasBodyOrHole gd.definition &&
                         (prev.producer /= owner.producer || prev.digest /= owner.digest)
                   then throw (GenericMsg EmptyFC ("duplicate definition " ++ show nm ++ " across " ++ show prev.producer ++ " and " ++ show owner.producer))
                   else pure table
             Nothing => pure table
         Nothing =>
-          let i : Int = cast nextSlot
-              inserted = indexSlotMeta owner i gd True
-                           (Slots (IntMap.insert i (owner, gd) slots) (NameMap.insert nm i byName)
-                                  byMod locals ownFns byLeaf fams cOwn (S nextSlot) spines)
+          let i : Int = cast table.next
+              inserted = indexNewSlot owner i gd
+                           ({ entries $= IntMap.insert i (owner, gd), names $= NameMap.insert nm i, next $= S } table)
           in saveSpine i gd inserted
 
     loadProducer : (ModuleIdent -> List (String, String)) ->

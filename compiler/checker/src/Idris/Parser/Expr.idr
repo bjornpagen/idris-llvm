@@ -114,16 +114,16 @@ parseSimplerNonTilde indents = P.do
 
 export
 parseSimplerExpr : IndentInfo -> LeRule True PTerm
-parseSimplerExpr indents env rec le st = go (stepAccLe rec.acc le) le st
+parseSimplerExpr indents env rec le st = go (stepAccLe rec.acc (stepLte le)) le st
   where
-    go : {0 cur : Nat} -> (0 _ : Accessible LT cur) -> (0 leC : LTE cur bound) -> PState cur -> IO (PRes True cur PTerm)
-    go (Access recG) leC s = do
+    go : {0 cur : Nat} -> (0 _ : Accessible LT cur) -> (0 leC : Step False cur bound) -> PState cur -> IO (PRes True cur PTerm)
+    go (Access recG) leC s = Prelude.do
       t <- tapeTagIO env.tape (dsPos s)
       if t == TOK_SYM_TILDE then
         located env s PUnquote $
           andThen StepSame (stepToken env s) $ \lt, s, _ =>
-          andThen lt (go (recG _ (stepLt lt)) (transitive (stepLte lt) leC) s) $ \lt, s, e =>
-          pure (DOk lt s e)
+          andThen lt (go (recG _ (stepLt lt)) (stepWeaken (stepRel lt leC)) s) $ \lt, s, e =>
+          Prelude.pure (DOk lt s e)
         else parseSimplerNonTilde indents env rec leC s
 
 export
@@ -179,7 +179,7 @@ parseBraceArgs indents = P.do
     parseNamedItem = P.do
       x <- gWithFC (gMap (\i => UN (Basic i)) (gLift parseSimpleNamedArg))
       t2 <- gPeekTag
-      if t2 == TOK_SYM_EQUALS then P.do
+      if t2 == TOK_SYM_EQUALS then gWeaken $ P.do
           gStep
           tm <- gType pdef indents
           P.pure (NamedArg x.val tm)
@@ -259,9 +259,9 @@ parseSimpleApp q indents = P.do
       ok1 <- gPeek (\env, p => canContinue indents env p)
       if not ok1 then P.pure f
         else P.do
-          argss <- gManyWhile (\env, p => do
+          argss <- gManyWhile (\env, p => Prelude.do
                                 t <- tapeTagIO env.tape p
-                                if canStartArg (withOK q) t then canContinue indents env p else pure False)
+                                if canStartArg (withOK q) t then canContinue indents env p else Prelude.pure False)
                               (gLe (parseArgExpr q indents))
           case argss of
             [] => P.pure f
@@ -293,7 +293,7 @@ parseAppExpr q indents = P.do
       if isFnDirectOptPragma (cast ax) then gAlt (parseCase indents) (parseSimpleApp q indents)
         else fallback
     else if t == TOK_IDENT then P.do
-      ident <- gPeek (\env, p => do ax <- tapeAuxIO env.tape p; pure (tapeIdent env ax))
+      ident <- gPeek (\env, p => Prelude.do ax <- tapeAuxIO env.tape p; Prelude.pure (tapeIdent env ax))
       case knownOf ident of
         Just KLazy  => parseLazy "Lazy only takes one argument" (\fc, x => PDelayed fc LLazy x) indents
         Just KInf   => parseLazy "Inf only takes one argument" (\fc, x => PDelayed fc LInf x) indents
@@ -301,7 +301,7 @@ parseAppExpr q indents = P.do
         Just KForce => parseLazy "Force only takes one argument" PForce indents
         _           => parseSimpleApp q indents
     else if t == TOK_DOT_SEP then P.do
-      leaf <- gPeek (\env, p => do ax <- tapeAuxIO env.tape p; pure (snd (tapeDotSep env ax)))
+      leaf <- gPeek (\env, p => Prelude.do ax <- tapeAuxIO env.tape p; Prelude.pure (snd (tapeDotSep env ax)))
       if leaf == known Kdo then parseDoBlock indents else fallback
     else fallback
   where
@@ -351,34 +351,34 @@ isParenOpen t = t == TOK_SYM_PAREN || t == TOK_SYM_DOT_PAREN || t == TOK_SYM_QUO
 -- Shared zero-alloc flat-array paren scanner: returns the index immediately
 -- after the matching `)` when `trackSep` is False or a depth-1 `:`/`<-` was seen.
 scanParenTail : TokenTape -> (trackSep : Bool) -> (i, depth : Int) -> (sawSep : Bool) -> (fuel : Nat) -> IO (Maybe Int)
-scanParenTail _ _ _ _ _ Z = pure Nothing
-scanParenTail tape trackSep i depth sawSep (S fuel) = do
+scanParenTail _ _ _ _ _ Z = Prelude.pure Nothing
+scanParenTail tape trackSep i depth sawSep (S fuel) = Prelude.do
   t <- tapeTagIO tape i
   if isParenOpen t then scanParenTail tape trackSep (i + 1) (depth + 1) sawSep fuel
     else if t == TOK_SYM_PAREN_CLOSE then
-      if depth == 1 then pure (if not trackSep || sawSep then Just (i + 1) else Nothing)
+      if depth == 1 then Prelude.pure (if not trackSep || sawSep then Just (i + 1) else Nothing)
         else if depth > 1 then scanParenTail tape trackSep (i + 1) (depth - 1) sawSep fuel
-        else pure Nothing
-    else if t == TOK_END_INPUT then pure Nothing
+        else Prelude.pure Nothing
+    else if t == TOK_END_INPUT then Prelude.pure Nothing
     else scanParenTail tape trackSep (i + 1) depth
            (sawSep || (trackSep && depth == 1 && (t == TOK_SYM_COLON || t == TOK_SYM_LEFT_ARROW))) fuel
 
 hasAutobindShape : PRead -> Int -> IO Bool
-hasAutobindShape env pos = do
+hasAutobindShape env pos = Prelude.do
   let start = pos + 1
       cnt   = env.tape.count
       fuel  = if start < cnt then cast (cnt - start) else Z
-  Just after <- scanParenTail env.tape True start 1 False fuel | Nothing => pure False
+  Just after <- scanParenTail env.tape True start 1 False fuel | Nothing => Prelude.pure False
   tNext <- tapeTagIO env.tape after
-  pure (tNext == TOK_SYMBOL || tNext == TOK_SYM_BACKQUOTE)
+  Prelude.pure (tNext == TOK_SYMBOL || tNext == TOK_SYM_BACKQUOTE)
 
 hasExplicitPiShape : PRead -> Int -> IO Bool
-hasExplicitPiShape env pos = do
+hasExplicitPiShape env pos = Prelude.do
   let p1 = pos + 1
   t1 <- tapeTagIO env.tape p1
   let p2 = if t1 == TOK_INT then p1 + 1 else p1
   t2 <- tapeTagIO env.tape p2
-  if t2 /= TOK_IDENT && t2 /= TOK_SYM_UNDERSCORE then pure False
+  if t2 /= TOK_IDENT && t2 /= TOK_SYM_UNDERSCORE then Prelude.pure False
     else
       let p3   = p2 + 1
           cnt  = env.tape.count
@@ -386,21 +386,21 @@ hasExplicitPiShape env pos = do
       in skipNames p3 fuel
   where
     skipNames : Int -> Nat -> IO Bool
-    skipNames _ Z = pure False
-    skipNames i (S fuel) = do
+    skipNames _ Z = Prelude.pure False
+    skipNames i (S fuel) = Prelude.do
       t <- tapeTagIO env.tape i
-      if t == TOK_SYM_COLON then do
-          Just after <- scanParenTail env.tape False (i + 1) 1 False fuel | Nothing => pure False
+      if t == TOK_SYM_COLON then Prelude.do
+          Just after <- scanParenTail env.tape False (i + 1) 1 False fuel | Nothing => Prelude.pure False
           tNext <- tapeTagIO env.tape after
-          pure (tNext == TOK_SYM_ARROW || tNext == TOK_SYM_FAT_ARROW)
-        else if t == TOK_SYM_COMMA then do
+          Prelude.pure (tNext == TOK_SYM_ARROW || tNext == TOK_SYM_FAT_ARROW)
+        else if t == TOK_SYM_COMMA then Prelude.do
           tN <- tapeTagIO env.tape (i + 1)
           if tN == TOK_IDENT || tN == TOK_SYM_UNDERSCORE then
             case fuel of
               S fuel' => skipNames (i + 2) fuel'
-              Z       => pure False
-            else pure False
-        else pure False
+              Z       => Prelude.pure False
+            else Prelude.pure False
+        else Prelude.pure False
 
 export
 parseOpExpr : ParseOpts -> IndentInfo -> LeRule True PTerm
@@ -428,7 +428,7 @@ parseTypeExprPlain q indents = P.do
   t2 <- gPeekTagAt p2
   if t2 == TOK_SYM_ARROW || t2 == TOK_SYM_FAT_ARROW then P.do
       ok <- gPeek (\env, p => canContinue indents env p)
-      if ok then P.do
+      if ok then gWeaken $ P.do
           bd <- gLift parseBindSymbol
           scVal <- gMustWork (gType q indents)
           fc <- gSpanFC sPos

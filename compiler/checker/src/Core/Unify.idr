@@ -521,12 +521,16 @@ patternSpine {vars} asVar = go Z NatSet.empty IdEmpty
 -- Distinctness and argument order are checked here. The solution must
 -- subsequently pass the occurs check and stay inside this projection's domain.
 patternEnv : {auto c : Ref Ctxt Defs} -> {vars : Scope} ->
-             List (Closure vars) -> Core (Maybe (SpineProj vars))
-patternEnv args
-    = do defs <- get Ctxt
-         args' <- traverse (evalClosureCleared defs) args
-         pure (patternSpine asLocal args')
+             Defs -> Env Term vars -> List (Closure vars) -> Core (Maybe (SpineProj vars))
+patternEnv defs env args = patternSpine asLocal <$> traverse readArg args
   where
+    readArg : Closure vars -> Core (NF vars)
+    readArg cl = do
+      v <- evalClosureCleared defs cl
+      case !(holeView defs env cl v) of
+        HoleSolution head => pure head
+        _ => pure v
+
     asLocal : NF vs -> Maybe (Var vs)
     asLocal (NErased _ (Dotted t)) = asLocal t
     asLocal (NAs _ _ _ p) = asLocal p
@@ -1247,7 +1251,7 @@ mutual
                        qtm <- quoteCleared defs env tmnf
                        pure $ "Unifying: " ++ show mname ++ " " ++ show qargs ++
                               " with " ++ show qtm)
-           case !(patternEnv args) of
+           case !(patternEnv defs env args) of
                 Nothing =>
                      if invertible hdef
                         then unifyHoleApp sides mode loc env mname mref margs margs' tmnf

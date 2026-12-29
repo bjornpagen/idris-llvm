@@ -21,6 +21,7 @@ import Data.String
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
+import Libraries.Text.PrettyPrint.Prettyprinter
 
 %default covering
 

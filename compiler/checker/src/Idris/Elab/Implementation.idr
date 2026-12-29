@@ -210,7 +210,7 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                log "elab.implementation" 10 $ "Open hints: " ++ (show (impName :: nusing))
                traverse_ (\n => do
                  defs <- get Ctxt
-                 [(_, i, _)] <- lookupDefName n (gamma defs)
+                 [(_, i, _)] <- lookupCtxtName n (gamma defs)
                    | ns => ambiguousName vfc n (map fst ns)
                  update Ctxt { openHints $= insert (Resolved i) () }) nusing
 

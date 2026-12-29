@@ -213,6 +213,16 @@ inSystemNamed path = case splitParent path of
   Just (dir, file) => (</> file) <$> systemNamed dir
   Nothing => pure path
 
+||| Compare a declared root and the project winner in the same directory.
+||| Keep the filename and extension so a new shadow is still observable.
+export
+sameProjectSource : String -> String -> Core Bool
+sameProjectSource a b =
+  if a == b then pure True else do
+    wd <- getWorkingDir
+    let here = \s => cleanPath (wd </> s)
+    pure (here a == here b)
+
 -- Given a filename in the working directory + source directory, return the correct
 -- namespace for it. Its parts are a file's path, so they become identifiers
 -- here, where the path enters the compiler. An absolute filename is

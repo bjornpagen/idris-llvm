@@ -124,14 +124,14 @@ dpairTypeWith parseRest start indents env rec lt st =
     andThen StepSame (parseUserName env s) $ \lt1, s, x =>
     andThen lt1 (expectSym SymColon env s) $ \lt1, s, _ =>
     andThen lt1 (rec.call env (ltLe (stepLte lt1) lt) (NTType pdef indents) s) $ \lt1, s, ty =>
-    pure (DOk lt1 s (x, ty)))) $ \lt1, st, loc =>
+    Prelude.pure (DOk lt1 s (x, ty)))) $ \lt1, st, loc =>
   andThen lt1 (withBounds env st (expectSym SymStarStar env)) $ \lt1, st, op =>
   andThen lt1 (withBounds env st (\s =>
     altIO s (parseRest (ignore loc) (stepLt lt1) (ltLe (stepLte lt1) lt))
           (rec.call env (ltLe (stepLte lt1) lt) (NTType pdef indents)))) $ \lt1, st, rest =>
   let (x, ty) = loc.val
       fc = boundToFC env.origin (mergeBounds start rest)
-  in pure (DOk lt1 st (PDPair fc (boundToFC env.origin op) (PRef (boundToFC env.origin loc) x) ty rest.val))
+  in Prelude.pure (DOk lt1 st (PDPair fc (boundToFC env.origin op) (PRef (boundToFC env.origin loc) x) ty rest.val))
 
 ||| What follows a `**`: `x : ty ** rest`, `e ** rest`, or the last component alone.
 parseNestedDpair : WithBounds t -> IndentInfo -> PRead ->
@@ -145,16 +145,16 @@ parseNestedDpair start indents env rec lt st = go (stepAcc rec.acc lt) (ignore s
       altIO s
         (dpairTypeWith (\locB, ltStep, ltR, s' => go (recG _ ltStep) locB ltR s') stB indents env rec ltC)
         (\s0 =>
-          andThen StepSame (rec.call env ltC (NTExpr pdef indents) s0) $ \lt1, s1, l => do
+          andThen StepSame (rec.call env ltC (NTExpr pdef indents) s0) $ \lt1, s1, l => Prelude.do
           t <- tapeTagIO env.tape (dsPos s1)
           -- Before an arrow stands the domain of a type, which `dpairTypeWith` reads as one.
           if t == TOK_SYM_ARROW || t == TOK_SYM_FAT_ARROW then failExp (ExpSym SymParenClose) env s1
-            else if t /= TOK_SYM_STAR_STAR then pure (DOk lt1 s1 l)
+            else if t /= TOK_SYM_STAR_STAR then Prelude.pure (DOk lt1 s1 l)
             else
               andThen lt1 (stepTokenWithBounds env s1) $ \lt2, s2, loc =>
               andThen lt2 (withBounds env s2 (go (recG _ (stepLt lt2)) (ignore loc) (ltLe (stepLte lt2) ltC))) $ \lt3, s3, rest =>
               let fc = boundToFC env.origin (mergeBounds stB rest) in
-              pure (DOk lt3 s3 (PDPair fc (boundToFC env.origin loc) l (PImplicit fc) rest.val)))
+              Prelude.pure (DOk lt3 s3 (PDPair fc (boundToFC env.origin loc) l (PImplicit fc) rest.val)))
 
 parseNonEmptyTuple : WithBounds t -> IndentInfo -> PTerm -> LtRule True PTerm
 parseNonEmptyTuple s indents e = P.do
@@ -234,9 +234,9 @@ parseBracketedExpr s indents = P.do
       if t1 == TOK_SYM_COLON then
         gAlt
           (\env, rec, lt, st =>
-            andThen StepSame (dpairTypeWith (\locB, _, ltR, s' => parseNestedDpair locB indents env rec ltR s') s indents env rec lt st) $ \lt1, s3, dp =>
+            andThen StepSame (dpairTypeWith (\locB, _, ltR, s' => parseNestedDpair locB indents env rec ltR s') s indents env rec (stepLt lt) st) $ \lt1, s3, dp =>
             andThen lt1 (expectSym SymParenClose env s3) $ \lt2, s4, _ =>
-            pure (DOk lt2 s4 dp))
+            Prelude.pure (DOk lt2 s4 dp))
           (parseBracketedGeneral s indents)
         else parseBracketedGeneral s indents
     else parseBracketedGeneral s indents
@@ -249,7 +249,7 @@ parseBracketedExpr s indents = P.do
       if t2 == TOK_SYM_STAR_STAR then P.do
           loc <- gStepBounds
           rest <- gWithBounds $ P.do
-            r <- (\env, rec, lt, st => parseNestedDpair loc ind env rec lt st)
+            r <- (\env, rec, lt, st => parseNestedDpair loc ind env rec (stepLt lt) st)
             gSym SymParenClose
             P.pure r
           let fc = boundToFC orig (mergeBounds sB rest)
@@ -274,7 +274,7 @@ parseBindList indents = gMap forget (gSepBy1 SymComma parseOne)
       rig <- gLift parseMultiplicity
       pat <- gWithBounds (gSimple indents)
       t3 <- gPeekTag
-      if t3 == TOK_SYM_COLON then P.do
+      if t3 == TOK_SYM_COLON then gWeaken $ P.do
           gStep
           ty <- gOp pdef indents
           P.pure (rig, pat, ty, icit)
@@ -446,7 +446,7 @@ parseLetBlock indents = gWithBounds (gAltEither parseLetBinder parseLetDecl)
       mty <- parseOptType indents
       gAlt (gSym SymEquals) (gSym SymAssign)
       val <- gType pnowith indents
-      alts <- gBlock parsePatAlt
+      alts <- gBlock (\i => parsePatAlt i)
       orig <- gOrigin
       let ty = fromMaybe (PImplicit (virtualiseFC $ boundToFC orig sb)) mty
       P.pure (MkLetBinder rig pat ty val alts)
@@ -458,7 +458,7 @@ export
 parseLet : IndentInfo -> LeRule True PTerm
 parseLet indents = P.do
   gKw KwLet
-  res <- gNonEmptyBlock parseLetBlock
+  res <- gNonEmptyBlock (\i => parseLetBlock i)
   gCommitKw indents KwIn
   scope <- gType pdef indents
   orig <- gOrigin
@@ -472,7 +472,7 @@ parseCase indents = P.do
   gKw KwCase
   scr <- gExpr pdef indents
   gMustWork (gCommitKw indents KwOf)
-  alts <- gBlock parseCaseAlt
+  alts <- gBlock (\i => parseCaseAlt i)
   fc <- gSpanFC sPos
   P.pure (PCase (virtualiseFC fc) opts scr alts)
 
@@ -498,7 +498,7 @@ parseRecordUpdate indents = P.do
     gWarn OldRecordUpdate $
       gLocated (\fc, us => PUpdate fc (forget us)) $ P.do
         gStep
-        parseUpdBody True
+        gLe (parseUpdBody True)
     else gLocated (\fc, us => PUpdate fc (forget us)) (parseUpdBody False)
   where
     fieldName : Name -> Maybe Ident
@@ -549,7 +549,7 @@ parseDoAct indents = P.do
   t <- gPeekTag
   if t == TOK_KW_LET then P.do
       gStep
-      res <- gNonEmptyBlock parseLetBlock
+      res <- gNonEmptyBlock (\i => parseLetBlock i)
       p3 <- gPos
       t3 <- gPeekTagAt p3
       if t3 == TOK_KW_IN then P.do
@@ -585,7 +585,7 @@ parseDoAct indents = P.do
         t' <- gPeekTag
         if t' == TOK_SYM_UNDERSCORE then gMap (const (UN Underscore)) gStep else gLift parseName
       if not (isValidPatternVar nm.val) then gFail "Not a pattern variable"
-        else P.do
+        else gWeaken $ P.do
           mty <- parseOptType indents
           gSym SymLeftArrow
           val <- gExpr pdef indents
@@ -601,11 +601,11 @@ parseDoAct indents = P.do
       if atEnd then P.do
           fc <- gSpanFC sPos
           P.pure [DoExp (virtualiseFC fc) e]
-        else P.do
+        else gWeaken $ P.do
           mty <- parseOptType ind
           gSym SymLeftArrow
           v <- gExpr pnowith ind
-          alts <- gBlock parsePatAlt
+          alts <- gBlock (\i => parsePatAlt i)
           gCheck (checkAtEnd ind)
           fc <- gSpanFC sPos
           P.pure [DoBindPat (virtualiseFC fc) e mty v alts]
@@ -615,7 +615,7 @@ parseDoBlock : IndentInfo -> LeRule True PTerm
 parseDoBlock indents =
   gLocated (\fc, (mns, acts) => PDoBlock (virtualiseFC fc) mns (concat acts)) $ P.do
     mns <- parseDoHead
-    acts <- gBlock parseDoAct
+    acts <- gBlock (\i => parseDoAct i)
     P.pure (mns, acts)
   where
     parseDoHead : AnyRule True (Maybe Namespace)
@@ -633,7 +633,7 @@ parseLam indents = P.do
   t2 <- gPeekTag
   if t2 == TOK_KW_CASE then P.do
       endCase <- gWithFC gStep
-      b <- gWithFC (gMap forget (gNonEmptyBlock parseCaseAlt))
+      b <- gWithFC (gMap forget (gNonEmptyBlock (\i => parseCaseAlt i)))
       P.pure (mkLamCase (virtualiseFC endCase.fc) b.fc b.val)
     else
       gAlt
@@ -772,7 +772,7 @@ parseOpBinderTypes indents boundName = P.do
       gStep
       ty <- gType pdef indents
       t3 <- gPeekTag
-      if t3 == TOK_SYM_LEFT_ARROW then P.do
+      if t3 == TOK_SYM_LEFT_ARROW then gWeaken $ P.do
           gStep
           e <- gExpr pdef indents
           P.pure (BindExplicitType boundName.val ty e)

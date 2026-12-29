@@ -19,6 +19,7 @@ import System.File
 import Libraries.Data.StringMap
 import Libraries.Data.WithDefault
 import Libraries.Text.Bounded
+import Libraries.Text.PrettyPrint.Prettyprinter
 import Libraries.Utils.Path
 
 import Idris.CommandLine
@@ -89,7 +90,7 @@ lexPkgTokens src lenI (S fuel) p line col acc =
     let step : Int -> Int -> Int -> SnocList PkgTok -> IO (Either StopReason (List PkgTok))
         step nxt l' c' acc' =
           if nxt <= p then pure (Left (NoRuleApply line col))
-          else lexPkgTokens src lenI fuel nxt l' c' acc'
+           else lexPkgTokens src lenI fuel nxt l' c' acc'
         emit : PkgTokKind -> Int -> Int -> Int -> IO (Either StopReason (List PkgTok))
         emit k nxt l' c' = step nxt l' c' (acc :< MkPkgTok k (line, col) (l', c'))
     b <- byteAtIO src p
@@ -97,64 +98,64 @@ lexPkgTokens src lenI (S fuel) p line col acc =
     if isAsciiSpace b || isNbsp then do
       MkScanPos nxt l' c' <- swarSkipSpacesIO src p line col 0 True
       step nxt l' c' acc
-    else if b == 45 && p + 1 < lenI then do
+     else if b == 45 && p + 1 < lenI then do
       b1 <- byteAtIO src (p + 1)
       if b1 == 45 then do
         extra <- swarCountByteIO src (p + 2) 45
         let dashEnd = p + 2 + extra
         isClose <- if dashEnd < lenI then (== 125) <$> byteAtIO src dashEnd else pure False
         if isClose then pure (Left (NoRuleApply line col))
-        else do
+         else do
           (eolP, eolC) <- swarScanToEolIO src dashEnd (col + (dashEnd - p))
           step eolP line eolC acc
-      else if isAsciiDigit b1 then do
+       else if isAsciiDigit b1 then do
         endP <- swarScanDigitsIO src (p + 1)
         n <- parseRadixIntIO src (p + 1) endP 10
         emit (PKInt (negate n)) endP line (col + (endP - p))
-      else pure (Left (NoRuleApply line col))
-    else if b == 123 && p + 1 < lenI then do
+       else pure (Left (NoRuleApply line col))
+     else if b == 123 && p + 1 < lenI then do
       isOpen <- (== 45) <$> byteAtIO src (p + 1)
       if isOpen then case !(scanBlockCommentIO src p line col) of
         Just (MkScanPos endP endL endC) => step endP endL endC acc
         Nothing => pure (Left (NoRuleApply line col))
-      else pure (Left (NoRuleApply line col))
-    else if !(isIdentStartBufIO src p) then do
+       else pure (Left (NoRuleApply line col))
+     else if !(isIdentStartBufIO src p) then do
       (endD, colD) <- scanIdentDashFromIO src p col
       hasDot <- if endD < lenI then (== 46) <$> byteAtIO src endD else pure False
       if not hasDot then do
         txt <- sliceUtf8IO src p endD
         mp <- propertyOfBuf src p (endD - p)
         emit (maybe (PKIdent txt) (\pr => PKProp pr txt) mp) endD line colD
-      else if !(isCapStartBufIO src p) then do
+       else if !(isCapStartBufIO src p) then do
         (endN, colN, hasD) <- scanNamespacedIdentIO src p col
         txt <- sliceUtf8IO src p endN
         emit (if hasD then PKDotIdent (splitDotParts txt) else PKIdent txt) endN line colN
-      else pure (Left (NoRuleApply line col))
-    else if b == 44 then emit PKSep (p + 1) line (col + 1)
-    else if b == 46 then emit PKDot (p + 1) line (col + 1)
-    else if b == 60 || b == 61 || b == 62 then do
+       else pure (Left (NoRuleApply line col))
+     else if b == 44 then emit PKSep (p + 1) line (col + 1)
+     else if b == 46 then emit PKDot (p + 1) line (col + 1)
+     else if b == 60 || b == 61 || b == 62 then do
       isEq <- if p + 1 < lenI then (== 61) <$> byteAtIO src (p + 1) else pure False
       let n : Int = if isEq then 2 else 1
           k = if b == 60 then (if isEq then PKLte else PKLt)
-              else if b == 61 then (if isEq then PKEqOp else PKEq)
-              else (if isEq then PKGte else PKGt)
+               else if b == 61 then (if isEq then PKEqOp else PKEq)
+               else (if isEq then PKGte else PKGt)
       emit k (p + n) line (col + n)
-    else if b == 38 && p + 1 < lenI then do
+     else if b == 38 && p + 1 < lenI then do
       isAnd <- (== 38) <$> byteAtIO src (p + 1)
       if isAnd then emit PKAndOp (p + 2) line (col + 2)
-      else pure (Left (NoRuleApply line col))
-    else if b == 34 then case !(swarScanPlainStringIO src p line col 0) of
+       else pure (Left (NoRuleApply line col))
+     else if b == 34 then case !(swarScanPlainStringIO src p line col 0) of
       Just (MkScanPos endP endL endC) =>
         if endP >= p + 2 then do
           txt <- sliceUtf8IO src (p + 1) (endP - 1)
           emit (PKString txt) endP endL endC
-        else pure (Left (NoRuleApply line col))
+         else pure (Left (NoRuleApply line col))
       Nothing => pure (Left (NoRuleApply line col))
-    else if isAsciiDigit b then do
+     else if isAsciiDigit b then do
       endP <- swarScanDigitsIO src p
       n <- parseRadixIntIO src p endP 10
       emit (PKInt n) endP line (col + (endP - p))
-    else pure (Left (NoRuleApply line col))
+     else pure (Left (NoRuleApply line col))
 
 pkgErr : String -> List PkgTok -> Either ParsingError a
 pkgErr msg (t :: _) = Left (Parser.Source.Error msg (Just (MkBounds (fst t.start) (snd t.start) (fst t.end) (snd t.end))))

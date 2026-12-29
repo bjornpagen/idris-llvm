@@ -288,7 +288,7 @@ scanBC (S k) src len memo st depth ambig cur l c =
         failRes = if isNothing memo && ambig then FastRetry else FastFail
     let slotOff = prim__shl_Int (cur * 4 + bcStateIdx st) 2
     prevFail <- case memo of
-      Nothing  => pure 2147483647
+      Nothing  => pure (the Int32 2147483647)
       Just buf => getInt32 buf slotOff
     if isJust memo && cast depth >= prevFail then pure FastFail
       else do
@@ -334,11 +334,9 @@ scanBC (S k) src len memo st depth ambig cur l c =
                     else if nxt >= len then pure (FastHit (MkScanPos nxt (l + 1) 0))
                     else scanBC k src len memo BCBody depth True nxt (l + 1) 0
             closeHit <- if afterD < len then (== 125) <$> byteAtIO src afterD else pure False
-            if closeHit then
-              if depth <= 0 then pure (FastHit (MkScanPos (afterD + 1) l (cD + 1)))
-                else tryAlt memo (scanBC k src len memo BCBody (depth - 1) True (afterD + 1) l (cD + 1))
-                                 tryLine
-            else tryLine
+            if not closeHit then tryLine
+              else if depth <= 0 then pure (FastHit (MkScanPos (afterD + 1) l (cD + 1)))
+              else tryAlt memo (scanBC k src len memo BCBody (depth - 1) True (afterD + 1) l (cD + 1)) tryLine
         case (memo, ans) of
           (Just buf, FastFail)  => setInt32 buf slotOff (cast depth) *> pure FastFail
           (Just buf, FastRetry) => setInt32 buf slotOff (cast depth) *> pure FastFail
@@ -665,17 +663,14 @@ openStringLex ctx tw stk p line col sLC k = do
       let eLC = packLC endL endC
       tw' <- pushTapeTokIO tw TOK_STR_BEGIN_MULTI (cast k) p (endP - p) sLC eLC
       advLex tw' (MkGroupFrame (CloseMultiStr k) sLC eLC :: stk) p endP endL endC
-    Nothing =>
-      if afterH < ctx.lcLen then do
-        bq <- byteAtIO ctx.lcSrc afterH
-        if bq == 34 then do
-          let endP = afterH + 1
-              endC = colH + 1
-              eLC  = packLC line endC
-          tw' <- pushTapeTokIO tw TOK_STR_BEGIN_SINGLE (cast k) p (endP - p) sLC eLC
-          advLex tw' (MkGroupFrame (CloseSingleStr k) sLC eLC :: stk) p endP line endC
-        else emitOpLex ctx tw stk p line col sLC
-      else emitOpLex ctx tw stk p line col sLC
+    Nothing => do
+      True <- pure (afterH < ctx.lcLen) | False => emitOpLex ctx tw stk p line col sLC
+      34 <- byteAtIO ctx.lcSrc afterH | _ => emitOpLex ctx tw stk p line col sLC
+      let endP = afterH + 1
+          endC = colH + 1
+          eLC  = packLC line endC
+      tw' <- pushTapeTokIO tw TOK_STR_BEGIN_SINGLE (cast k) p (endP - p) sLC eLC
+      advLex tw' (MkGroupFrame (CloseSingleStr k) sLC eLC :: stk) p endP line endC
 
 %inline
 emitPrefixedIdentLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
@@ -686,7 +681,7 @@ emitPrefixedIdentLex ctx tw stk p line col sLC tag = do
     (endP, endC) <- scanIdentFromIO ctx.lcSrc (p + 1) (col + 1)
     tw' <- pushTapeTokIO tw tag 0 (p + 1) (endP - (p + 1)) sLC (packLC line endC)
     advLex tw' stk p endP line endC
-  else emitOpLex ctx tw stk p line col sLC
+   else emitOpLex ctx tw stk p line col sLC
 
 %inline
 emitNamespacedLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->

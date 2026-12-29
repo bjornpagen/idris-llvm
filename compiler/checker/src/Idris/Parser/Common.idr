@@ -98,30 +98,23 @@ record Rec (0 bound : Nat) where
 ------------------------------------------------------------------------------
 
 public export
-BoundRel : Bool -> Nat -> Nat -> Type
-BoundRel False rem bound = LTE rem bound
-BoundRel True  rem bound = LT rem bound
+0 stepFromLTE : {0 lo, hi : Nat} -> LTE lo hi -> Step False lo hi
+stepFromLTE {hi=Z} LTEZero = StepSame
+stepFromLTE {hi=S _} LTEZero = StepLt (LTESucc LTEZero)
+stepFromLTE (LTESucc p) with (stepFromLTE p)
+  _ | StepSame = StepSame
+  _ | StepLt lt = StepLt (LTESucc lt)
 
 public export
 0 stepRel : {0 s, c : Bool} -> {0 r, rem, bound : Nat} ->
-            (0 _ : Step c r rem) -> (0 _ : BoundRel s rem bound) -> BoundRel (c || s) r bound
-stepRel {c = False} {s = False} StepSame    le = le
-stepRel {c = False} {s = True}  StepSame    lt = lt
-stepRel {c = False} {s = False} (StepLt lt) le = transitive (lteSuccLeft lt) le
-stepRel {c = False} {s = True}  (StepLt lt) h  = ltLe (lteSuccLeft lt) h
-stepRel {c = True}  {s = False} (StepLt lt) le = transitive lt le
-stepRel {c = True}  {s = True}  (StepLt lt) h  = transitive lt (lteSuccLeft h)
-
-public export
-0 relToLte : {0 s : Bool} -> {0 rem, bound : Nat} -> (0 _ : BoundRel s rem bound) -> LTE rem bound
-relToLte {s = False} le = le
-relToLte {s = True}  lt = lteSuccLeft lt
+            Step c r rem -> Step s rem bound -> Step (c || s) r bound
+stepRel StepSame h = h
+stepRel (StepLt lt) h = StepLt (transitive lt (stepLte h))
 
 public export
 0 stepRelLte : {0 s : Bool} -> {0 r, rem, bound : Nat} ->
-               (0 _ : LTE r rem) -> (0 _ : BoundRel s rem bound) -> BoundRel s r bound
-stepRelLte {s = False} le1 le2 = transitive le1 le2
-stepRelLte {s = True}  le1 lt2 = ltLe le1 lt2
+               LTE r rem -> Step s rem bound -> Step s r bound
+stepRelLte le h = stepRel (stepFromLTE le) h
 
 public export
 Rule : (0 c : Bool) -> Type -> Type
@@ -134,7 +127,7 @@ AccRule c a = {0 bound, rem : Nat} -> PRead -> (0 _ : Accessible LT bound) -> (0
 
 public export
 GRule : (0 bound : Nat) -> (0 s, c : Bool) -> Type -> Type
-GRule bound s c a = {0 rem : Nat} -> PRead -> Rec bound -> (0 _ : BoundRel s rem bound) ->
+GRule bound s c a = {0 rem : Nat} -> PRead -> Rec bound -> (0 _ : Step s rem bound) ->
                     PState rem -> IO (PRes c rem a)
 
 public export
@@ -149,30 +142,9 @@ public export
 LtRule : (0 c : Bool) -> Type -> Type
 LtRule c a = {0 bound : Nat} -> GRule bound True c a
 
--- First-argument reduction of Prelude.(||) lets `c1 || s` reduce definitionally
--- to `True` as soon as `c1 = True`, and to `s` when `c1 = False`.
-namespace P
-  export %inline
-  pure : {0 bound : Nat} -> {0 s : Bool} -> a -> GRule bound s False a
-  pure v _ _ _ st = Prelude.pure (DOk StepSame st v)
-
-  export %inline
-  (>>=) : {0 bound : Nat} -> {0 s, c1, c2 : Bool} ->
-          GRule bound s c1 a -> (a -> GRule bound (c1 || s) c2 b) -> GRule bound s (c1 || c2) b
-  (>>=) f k env rec h st =
-    andThen StepSame (f env rec h st) $ \step, st', v =>
-      k v env rec (stepRel step h) st'
-
-  export %inline
-  (>>) : {0 bound : Nat} -> {0 s, c1, c2 : Bool} ->
-         GRule bound s c1 () -> GRule bound (c1 || s) c2 b -> GRule bound s (c1 || c2) b
-  (>>) f g env rec h st =
-    andThen StepSame (f env rec h st) $ \step, st', () =>
-      g env rec (stepRel step h) st'
-
 export %inline
 gRec : {0 bound : Nat} -> NT a -> GRule bound True True a
-gRec nt env rec lt st = rec.call env lt nt st
+gRec nt env rec lt st = rec.call env (stepLt lt) nt st
 
 export %inline gType   : {0 bound : Nat} -> ParseOpts -> IndentInfo -> GRule bound True True PTerm
 gType q ind = gRec (NTType q ind)
@@ -192,7 +164,7 @@ gClause w mlhs ind = gRec (NTClause w mlhs ind)
 
 export %inline
 gLe : {0 bound : Nat} -> {0 s, c : Bool} -> GRule bound False c a -> GRule bound s c a
-gLe f env rec h st = f env rec (relToLte h) st
+gLe f env rec h st = f env rec (stepWeaken h) st
 
 export %inline
 gLift : {0 bound : Nat} -> {0 s, c : Bool} -> Rule c a -> GRule bound s c a
@@ -200,7 +172,7 @@ gLift f env _ _ st = f env st
 
 export %inline
 gAcc : {0 bound : Nat} -> {0 s, c : Bool} -> AccRule c a -> GRule bound s c a
-gAcc f env rec h st = f env rec.acc (relToLte h) st
+gAcc f env rec h st = f env rec.acc (stepLte h) st
 
 export %inline
 gCheck : {0 bound : Nat} -> {0 s : Bool} ->
@@ -342,49 +314,49 @@ gOptMaybe f env rec h st = optMaybeIO st (\s => f env rec h s)
 
 export %inline
 gMany : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s True a -> GRule bound s False (List a)
-gMany f env rec h st = manyIO rec.acc (relToLte h) st (\leStep, s => f env rec (stepRelLte leStep h) s)
+gMany f env rec h st = manyIO rec.acc (stepLte h) st (\leStep, s => f env rec (stepRelLte leStep h) s)
 
 export %inline
 gManyWhile : {0 bound : Nat} -> {0 s : Bool} -> (PRead -> Int -> IO Bool) ->
              GRule bound s True a -> GRule bound s False (List a)
-gManyWhile pred f env rec h st = manyWhileIO rec.acc (relToLte h) st (pred env) (\leStep, s => f env rec (stepRelLte leStep h) s)
+gManyWhile pred f env rec h st = manyWhileIO rec.acc (stepLte h) st (pred env) (\leStep, s => f env rec (stepRelLte leStep h) s)
 
 export %inline
 gSome : {0 bound : Nat} -> {0 s : Bool} -> GRule bound s True a -> GRule bound s True (List1 a)
-gSome f env rec h st = someIO rec.acc (relToLte h) st (\leStep, s => f env rec (stepRelLte leStep h) s)
+gSome f env rec h st = someIO rec.acc (stepLte h) st (\leStep, s => f env rec (stepRelLte leStep h) s)
 
 export %inline
 gSepBy1 : {0 bound : Nat} -> {0 s : Bool} -> Reserved -> GRule bound s True a -> GRule bound s True (List1 a)
 gSepBy1 sep f env rec h st =
-  sepBy1IO rec.acc (relToLte h) st (expectSym sep env) (\leStep, s => f env rec (stepRelLte leStep h) s)
+  sepBy1IO rec.acc (stepLte h) st (expectSym sep env) (\leStep, s => f env rec (stepRelLte leStep h) s)
 
 export %inline
 gSepBy : {0 bound : Nat} -> {0 s : Bool} -> Reserved -> GRule bound s True a -> GRule bound s False (List a)
 gSepBy sep f env rec h st =
-  sepByIO rec.acc (relToLte h) st (expectSym sep env) (\leStep, s => f env rec (stepRelLte leStep h) s)
+  sepByIO rec.acc (stepLte h) st (expectSym sep env) (\leStep, s => f env rec (stepRelLte leStep h) s)
 
 export %inline
 gBlock : {0 bound : Nat} -> {0 s : Bool} -> (IndentInfo -> GRule bound s True a) -> GRule bound s False (List a)
-gBlock f env rec h st = parseBlock env rec.acc (relToLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
+gBlock f env rec h st = parseBlock env rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
 export %inline
 gNonEmptyBlock : {0 bound : Nat} -> {0 s : Bool} -> (IndentInfo -> GRule bound s True a) -> GRule bound s True (List1 a)
-gNonEmptyBlock f env rec h st = parseNonEmptyBlock env rec.acc (relToLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
+gNonEmptyBlock f env rec h st = parseNonEmptyBlock env rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
 export %inline
 gBlockAfter : {0 bound : Nat} -> {0 s : Bool} -> Int -> (IndentInfo -> GRule bound s True a) -> GRule bound s False (List a)
-gBlockAfter col f env rec h st = parseBlockAfter col env rec.acc (relToLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
+gBlockAfter col f env rec h st = parseBlockAfter col env rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
 export %inline
 gNonEmptyBlockAfter : {0 bound : Nat} -> {0 s : Bool} -> Int -> (IndentInfo -> GRule bound s True a) -> GRule bound s True (List1 a)
-gNonEmptyBlockAfter col f env rec h st = parseNonEmptyBlockAfter col env rec.acc (relToLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
+gNonEmptyBlockAfter col f env rec h st = parseNonEmptyBlockAfter col env rec.acc (stepLte h) st (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
 export %inline
 gBlockOptHeaderAfter : {0 bound : Nat} -> {0 s : Bool} -> Int ->
                        (IndentInfo -> GRule bound s True hd) -> (IndentInfo -> GRule bound s True a) ->
                        GRule bound s False (Maybe hd, List a)
 gBlockOptHeaderAfter col hd f env rec h st =
-  parseBlockWithOptHeaderAfter col env rec.acc (relToLte h) st
+  parseBlockWithOptHeaderAfter col env rec.acc (stepLte h) st
     (\ind, leStep, s => hd ind env rec (stepRelLte leStep h) s)
     (\ind, leStep, s => f ind env rec (stepRelLte leStep h) s)
 
@@ -433,13 +405,6 @@ parens : {0 consumes : Bool} -> PRead -> PState rem ->
          IO (PRes True rem a)
 parens = enclosed SymParen SymParenClose
 
--- Wrap `p` in `{` ... `}`
-export
-curly : {0 consumes : Bool} -> PRead -> PState rem ->
-        ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes consumes r a)) ->
-        IO (PRes True rem a)
-curly = enclosed SymBrace SymBraceClose
-
 -- Wrap `p` in `[` ... `]`
 export
 brackets : {0 consumes : Bool} -> PRead -> PState rem ->
@@ -450,7 +415,7 @@ brackets = enclosed SymBracket SymBracketClose
 export %inline
 gEnclosed : {0 bound : Nat} -> {0 s, c : Bool} -> Reserved -> Reserved ->
             GRule bound True c a -> GRule bound s True a
-gEnclosed o cl f env rec h st = enclosed o cl env st (\lt, s => f env rec (transitive lt (relToLte h)) s)
+gEnclosed o cl f env rec h st = enclosed o cl env st (\lt, s => f env rec (StepLt (transitive lt (stepLte h))) s)
 
 export %inline gParens   : {0 bound : Nat} -> {0 s, c : Bool} -> GRule bound True c a -> GRule bound s True a
 gParens = gEnclosed SymParen SymParenClose
@@ -469,13 +434,6 @@ export %inline gKw         : {0 bound : Nat} -> {0 s : Bool} -> Keyword -> GRule
 gKw k = gLift (expectKw k)
 export %inline gPragma     : {0 bound : Nat} -> {0 s : Bool} -> KwPragma -> GRule bound s True ()
 gPragma kw = gLift (parsePragma kw)
-export %inline gCommitSym  : {0 bound : Nat} -> {0 s : Bool} -> Reserved -> GRule bound s True ()
-gCommitSym r = gLift (commitSymbol r)
-export %inline gCommitKw   : {0 bound : Nat} -> {0 s : Bool} -> IndentInfo -> Keyword -> GRule bound s True ()
-gCommitKw ind k = gLift (commitKeyword ind k)
-export %inline gContinueWith : {0 bound : Nat} -> {0 s : Bool} -> IndentInfo -> Reserved -> GRule bound s True ()
-gContinueWith ind r = gLift (continueWith ind r)
-
 export
 parseSimpleNamedArg : PRead -> PState rem -> IO (PRes True rem Ident)
 parseSimpleNamedArg env st = do
@@ -500,6 +458,13 @@ export
 continueWith : IndentInfo -> Reserved -> PRead -> PState rem -> IO (PRes True rem ())
 continueWith indents req env st =
   andCheck (mustContinue indents (Just (reservedText req)) env st) (expectSym req env)
+
+export %inline gCommitSym  : {0 bound : Nat} -> {0 s : Bool} -> Reserved -> GRule bound s True ()
+gCommitSym r = gLift (commitSymbol r)
+export %inline gCommitKw   : {0 bound : Nat} -> {0 s : Bool} -> IndentInfo -> Keyword -> GRule bound s True ()
+gCommitKw ind k = gLift (commitKeyword ind k)
+export %inline gContinueWith : {0 bound : Nat} -> {0 s : Bool} -> IndentInfo -> Reserved -> GRule bound s True ()
+gContinueWith ind r = gLift (continueWith ind r)
 
 export
 parseIOperator : PRead -> PState rem -> IO (PRes True rem OpStr)
@@ -613,7 +578,7 @@ parseVisOption env st = do
     else failExp (ExpKw KwPublic) env st
 
 export
-parseWithFlags : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes False rem (List WithFlag))
+parseWithFlags : AccRule False (List WithFlag)
 parseWithFlags env acc le st =
   manyIO acc le st (\_, s => mapRes (const Syntactic) (parsePragma KwSyntactic env s))
 
@@ -652,7 +617,7 @@ parseDataOpt env acc le st =
     _ => failExp (ExpKnown KnoHints) env st
 
 export
-parseDataOpts : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes False rem (List DataOpt))
+parseDataOpts : AccRule False (List DataOpt)
 parseDataOpts env acc le st = do
   t <- tapeTagIO env.tape (dsPos st)
   if t /= TOK_SYM_BRACKET then pure (DOk StepSame st [])
@@ -713,7 +678,7 @@ parseOpBindingKw env st = do
     else pure (DOk StepSame st NotBinding)
 
 export
-parseRecordConstructor : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes True rem (WithDocFC Name))
+parseRecordConstructor : AccRule True (WithDocFC Name)
 parseRecordConstructor env acc le st =
   andThen StepSame (parseOptDocumentation env acc le st) $ \lt, st, doc =>
   andThen lt (parseExactIdent Kconstructor env st) $ \lt, st, _ =>
@@ -722,8 +687,7 @@ parseRecordConstructor env acc le st =
 
 export
 parseFixDeclBody : WithDefault Visibility Export -> BindingModifier ->
-                   PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-                   PState rem -> IO (PRes True rem PDecl)
+                   AccRule True PDecl
 parseFixDeclBody vis binding env acc le st =
   located env st (\fc, fixity => MkFCVal fc (PFixity fixity)) $
     andThen StepSame (parseFix env st) $ \lt, st, fx =>
@@ -877,6 +841,26 @@ getInitRange : List (WithBounds PTerm) -> Either String (PTerm, Maybe PTerm)
 getInitRange [x]    = Right (x.val, Nothing)
 getInitRange [x, y] = Right (x.val, Just y.val)
 getInitRange _      = Left "Invalid list range syntax"
+
+-- First-argument reduction of Prelude.(||) lets `c1 || s` reduce definitionally
+-- to `True` as soon as `c1 = True`, and to `s` when `c1 = False`.
+namespace P
+  export %inline
+  pure : {0 bound : Nat} -> {0 s : Bool} -> a -> GRule bound s False a
+  pure v _ _ _ st = Prelude.pure (DOk StepSame st v)
+
+  export %inline
+  (>>=) : {0 bound : Nat} -> {0 s, c1, c2 : Bool} ->
+          GRule bound s c1 a -> (a -> GRule bound (c1 || s) c2 b) -> GRule bound s (c1 || c2) b
+  (>>=) f k env rec h st =
+    andThen StepSame (f env rec h st) $ \step, st', v =>
+      andThen step (k v env rec (stepRel step h) st') $ \both, end, x =>
+        Prelude.pure (DOk both end x)
+
+  export %inline
+  (>>) : {0 bound : Nat} -> {0 s, c1, c2 : Bool} ->
+         GRule bound s c1 a -> GRule bound (c1 || s) c2 b -> GRule bound s (c1 || c2) b
+  (>>) f g = P.(>>=) {s} {c1} {c2} f (\_ => g)
 
 export
 parseFnDirectOpt : AnyRule True PFnOpt

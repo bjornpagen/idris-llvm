@@ -1083,6 +1083,13 @@ record ModuleFile where
 export
 data Files : Type where
 
+public export
+data SnapshotRead
+  = SawLocal ModuleIdent String Digest
+  | AbsentLocal ModuleIdent
+  | SawPackage ModuleIdent Found Digest
+  | AbsentPackage ModuleIdent
+
 ||| What the session found of the modules' TTC files, each found once and
 ||| kept by every context the session makes (a module's, a reload's, a
 ||| branch's): each module's number, given where the session first finds
@@ -1110,6 +1117,11 @@ record ModuleFiles where
   nextWorld : Bits64
   -- Session-wide mutable cell shared by all worlds in this `ModuleFiles` session.
   sessionCell : IORef Bool
+  snapshotReads : Maybe (List SnapshotRead)
+
+export
+sawInput : Ref Files ModuleFiles -> SnapshotRead -> Core ()
+sawInput files read = update Files @{files} { snapshotReads $= map (read ::) }
 
 %prefix_record_projections on
 
@@ -1200,15 +1212,17 @@ initDefsWith ids files work
            , frontiers = empty
            }
 
-||| The first context of a process, with the process's table of identifiers
-||| and of what it finds of the modules' files.
+||| Each check owns its file state. Reused images keep the names of their owner.
+export
+initDefsIn : {default TracerOff tracer : TimeTracer} -> Ref Interned Idents -> Core Defs
+initDefsIn {tracer} ids = do
+  scell <- coreLift (newIORef False)
+  files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty 0 scell Nothing)
+  initDefsWith ids files tracer
+
 export
 initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
-initDefs {tracer}
-    = do ids <- newRef Interned !(coreLift seededSession)
-         scell <- coreLift (newIORef False)
-         files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty 0 scell)
-         initDefsWith ids files tracer
+initDefs {tracer} = initDefsIn {tracer} !(newRef Interned !(coreLift seededSession))
 
 ||| A module's number in the session: the one it was given when the session
 ||| first found it, or the next, given now, where it is first found.
@@ -1861,10 +1875,6 @@ data TargetWitness : Type where
 export
 witnessTargetId : TargetWitness -> Int
 witnessTargetId (MkTargetWitness _ tid _) = tid
-
-export
-witnessWorld : TargetWitness -> ContextWorld
-witnessWorld (MkTargetWitness w _ _) = w
 
 ||| Capture a world- and revision-bound witness for `tid` alongside its current `GlobalDef`.
 export

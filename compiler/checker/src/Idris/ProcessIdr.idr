@@ -115,8 +115,14 @@ installedKey shadowCheck loc ident = do
     Just (Just d) => pure d
     Just Nothing => throw (GenericMsg loc ("unresolved or cyclic interface " ++ show ident))
     Nothing => do
-      checked <- installedFile loc ident m
+      checked <- catch (installedFile loc ident m)
+        (\err => do
+           case err of
+             ModuleNotFound _ _ => sawInput defs.files (AbsentPackage ident)
+             _ => pure ()
+           throw err)
       file <- openTTC defs.gamma.idents checked.file
+      sawInput defs.files (SawPackage ident checked.foundIn (ttcHead file).headKey)
       update Files @{defs.files} { found $= insert m.number checked, images $= insert m.number file }
       settle Nothing
       for_ (ttcHead file).headDepDigests $ \(child, expected) => do
