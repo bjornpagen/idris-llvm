@@ -859,6 +859,43 @@ exercise = do
   require "21e ?A still open after commit" (not !(isCurrentHole aDepId))
   require "21e ?h still open after commit" (not !(isCurrentHole hDepId))
 
+  -- 22. Universe constraints thread across a non-universe binder (matchSpine):
+  --     tri : (A : Type uA) -> (n : Int) -> (B : Type uB) -> Int
+  triNm <- intern "witnessTri"
+  triOkNm <- intern "witnessTriOk"
+  triBadNm <- intern "witnessTriBad"
+  triBadFirstNm <- intern "witnessTriBadFirst"
+  let uA = MN stem 80
+      uB = MN stem 81
+      triA = MN stem 82
+      triN = MN stem 83
+      triB = MN stem 84
+      triRef : ClosedTerm = Ref EmptyFC Func (UN (Basic triNm))
+      triTy : ClosedTerm =
+        Bind EmptyFC triA (Pi EmptyFC top Explicit (TType EmptyFC uA))
+          (Bind EmptyFC triN (Pi EmptyFC top Explicit intTy)
+            (Bind EmptyFC triB (Pi EmptyFC top Explicit (TType EmptyFC uB)) intTy))
+      triBody : Body [triB, triN, triA] = LiveBody (STerm 0 (PrimVal EmptyFC (I 0))) []
+      triCall : ClosedTerm -> ClosedTerm -> ClosedTerm
+      triCall x y = App EmptyFC (App EmptyFC (App EmptyFC triRef x) (PrimVal EmptyFC (I 3))) y
+      constDef : Name -> ClosedTerm -> GlobalDef
+      constDef n rhs = newDef EmptyFC n top [] intTy (specified Public)
+                         (PMDef defaultPI [] (LiveBody (STerm 0 rhs) []))
+  ignore $ addDef (UN (Basic triNm))
+    (newDef EmptyFC (UN (Basic triNm)) top [] triTy (specified Public) (PMDef defaultPI [triB, triN, triA] triBody))
+  triOkId <- addDef (UN (Basic triOkNm)) (constDef (UN (Basic triOkNm)) (triCall intTy intTy))
+  require "22 tri with no universe arguments rejected"
+    (!(checkProofStratified [Resolved triOkId]) == Stratified)
+  triBadId <- addDef (UN (Basic triBadNm)) (constDef (UN (Basic triBadNm)) (triCall intTy (TType EmptyFC uB)))
+  case !(checkProofStratified [Resolved triBadId]) of
+       Unstratified _ => pure ()
+       Stratified => throw (InternalError "22 universe argument after non-universe binder escaped matchSpine")
+  triBadFirstId <- addDef (UN (Basic triBadFirstNm))
+                     (constDef (UN (Basic triBadFirstNm)) (triCall (TType EmptyFC uA) intTy))
+  case !(checkProofStratified [Resolved triBadFirstId]) of
+       Unstratified _ => pure ()
+       Stratified => throw (InternalError "22 universe argument before non-universe binder escaped matchSpine")
+
 covering
 main : IO ()
 main = coreRun exercise failed (\_ => putStrLn "closure support passed")

@@ -2222,7 +2222,10 @@ retryGuess mode smode (hid, (loc, hname))
     -- Peel exactly `envb` enclosing binders from `tm` (and `def.type` when
     -- inserting `TDelay`) in one pass, applying the top-level lazy coercion at
     -- depth `Z`. An inconsistent remaining depth `(S k)` on a non-`Bind` term
-    -- fails explicitly instead of silently falling back to `Z`.
+    -- fails explicitly instead of silently falling back to `Z`. The only Guess
+    -- producer, `newConstant`, stores `mkConstant env tm` (exactly `length env`
+    -- `Lam`s) with `envb = length env`; `closeDots` (`undotted`), the TTC
+    -- round trip and the rewrites below all keep that binder prefix.
     peelLazy : {vars : _} -> Defs -> AddLazy -> Nat -> Env Term vars ->
                Term vars -> Term vars -> Core (Term vars)
     peelLazy _ NoLazy _ _ tm _ = pure tm

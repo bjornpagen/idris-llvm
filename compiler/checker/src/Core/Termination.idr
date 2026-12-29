@@ -184,7 +184,7 @@ walkTermUniv g tm@(App _ _ _) = do
     matchSpine : {0 ws : Scope} -> Term ws -> List (Term vars) -> UnivGraph -> Either String UnivGraph
     matchSpine (Bind _ _ (Pi _ _ _ (TType _ v)) sc) (a :: as) acc
         = recordUnivsIn v a acc >>= matchSpine sc as
-    matchSpine (Bind _ _ (Pi {}) sc) (_ :: as) acc = matchSpine sc as
+    matchSpine (Bind _ _ (Pi {}) sc) (_ :: as) acc = matchSpine sc as acc
     matchSpine _ _ acc = Right acc
 walkTermUniv g (Bind _ _ b sc) = do
   Right g1 <- foldlEitherC walkTermUniv g b | Left err => pure (Left err)
