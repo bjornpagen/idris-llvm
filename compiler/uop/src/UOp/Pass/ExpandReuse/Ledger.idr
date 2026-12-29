@@ -296,29 +296,17 @@ checkReads fuel source visiting verified (u :: us) =
         done <- checkReads shorter source (SS.insert u visiting) verified (v :: vs)
         checkReads fuel source visiting (SS.insert u done) us
 
--- A single sparse-ID table owns each definition and its read obligation.
--- Both projections are built from the same binder, including frame loans.
-indexWith : Bound Definitions -> (Definition -> a) -> FnGraph -> DenseIndex UOpId a
-indexWith cap make g = runST (\s => do
-  slots <- newSTArray {s} cap.size (the (Maybe a) Nothing)
-  forEachST g.nodes (\n => writeSTArrayNat slots n.nodeId.ordinal (Just (make (Result n))))
-  forEachST g.regions (\r => forEachST r.args (\arg =>
-    writeSTArrayNat slots arg.argId.ordinal (Just (make (Argument r.rgnId arg)))))
-  pure (MkDenseIndex !(freezeSTArray slots)))
-
-export
-indexDefinitions : FnGraph -> DenseIndex UOpId Definition
-indexDefinitions g = indexWith (definitionCapacity g) id g
-
 record Values where
   constructor IndexedValues
   depth : Nat
-  slots : DenseIndex UOpId (Definition, Backing)
+  slots : ById UOpId (Definition, Backing)
 
 valuesAt : FrameRights -> LayoutTable -> FnGraph -> Values
 valuesAt rights layouts fg =
-  let cap = definitionCapacity fg in
-  IndexedValues cap.size (indexWith cap (\d => (d, support d)) fg)
+  let cap = definitionCapacity fg
+      nodeRows = map (\n => let d = Result n in (n.nodeId, (d, support d))) fg.nodes
+      argRows = concatMap (\r => map (\a => let d = Argument r.rgnId a in (a.argId, (d, support d))) r.args) fg.regions
+  in IndexedValues cap.size (byIdFromPairs (nodeRows ++ argRows))
   where
     support : Definition -> Backing
     -- A restored field with no credit left is still read through its cell.
@@ -330,7 +318,7 @@ valuesAt rights layouts fg =
       else case loanParents n of [] => Spent; v :: vs => Through v vs
 
 backingAt : Values -> (UOpId -> Bool) -> UOpId -> Backing
-backingAt values credit u = case denseLookup u values.slots of
+backingAt values credit u = case atId u values.slots of
   Nothing => Spent
   Just (_, Pinned) => Pinned
   Just (_, support) => if credit u then Pinned else support
@@ -357,7 +345,7 @@ readableAtSplit (SourceReads values _) u = isRight (readValues values (const Fal
 record Ledger where
   constructor Accounts
   values : Values
-  blocks : DenseIndex RegionId RegionNode
+  blocks : ById RegionId RegionNode
   creditLayouts : LayoutTable
   payload : UOpNode -> UOpId -> Bool
   aborts : UOpId -> List UOpId
@@ -369,7 +357,7 @@ Own : Type -> Type
 Own = Either OwnershipError
 
 definedAt : Ledger -> UOpId -> Maybe Definition
-definedAt l u = map fst (denseLookup u l.values.slots)
+definedAt l u = map fst (atId u l.values.slots)
 
 receive : Ledger -> UOpId -> Balance -> Balance
 receive l u b = case SM.lookup u l.frames.received of
@@ -628,7 +616,7 @@ capture b = {pinned := map fst (SM.toList b.owned) ++ b.pinned} emptyBalance
 walk : {0 history : Type} -> Observe history -> Ledger -> Nat -> Headers -> RegionId ->
        Balance -> Seen history -> Own (Seen history)
 walk observe l depth headers rid entry seen = do
-  Just r <- pure (denseLookup rid l.blocks) | Nothing => Left (ErrBranchOwnershipMismatch rid (leaks entry) [])
+  Just r <- pure (atId rid l.blocks) | Nothing => Left (ErrBranchOwnershipMismatch rid (leaks entry) [])
   let base = if isLabelKind r.kind then {fact := NoCellFact, freshLoad := Nothing} entry else entry
   case Data.List.lookup rid headers of
     Just invariant => if r.kind == RgnLoop && base == invariant then Right seen
@@ -653,7 +641,7 @@ walk observe l depth headers rid entry seen = do
               foldlM (\acc, (dest, fact) => walk observe l less more dest (arm end sc fact) acc)
                      next (switchEntries arms def)
             (InstJump dest, _) => do
-              Just target <- pure (denseLookup dest l.blocks)
+              Just target <- pure (atId dest l.blocks)
                 | Nothing => Left (ErrBranchOwnershipMismatch dest t.src [])
               after <- transfer l end (ByArguments target.args) t
               walk observe l less more dest after next
@@ -683,7 +671,7 @@ walk observe l depth headers rid entry seen = do
       n <- binding u
       after <- charge l b n
       next <- foldlM (\acc, child => do
-        Just body <- pure (denseLookup child l.blocks)
+        Just body <- pure (atId child l.blocks)
           | Nothing => Left (ErrBranchOwnershipMismatch child (leaks b) [])
         let initial = if isIsolatedKind body.kind then emptyBalance else capture b
         walk observe l less [] child initial acc) visited (childRegionsOfNode n)
@@ -715,7 +703,7 @@ verifyTransfers l = traverse_ incoming
 
     incoming : UOpNode -> Own ()
     incoming n = case n.instr of
-      InstJump bid => case denseLookup bid l.blocks of
+      InstJump bid => case atId bid l.blocks of
         Nothing => Left (ErrBranchOwnershipMismatch bid n.src [])
         Just target => transfer n (ByArguments target.args)
       InstTailCall callee => case lookupCallee callee l.signatures of
@@ -728,7 +716,7 @@ checkBalance : {0 roots : List1 FnId} -> {0 lifted : Maybe Handoff} ->
                SM.SortedMap UOpId KnownTag -> (sigs : Callees) ->
                (fg : FnGraph) -> Destinations layouts roots sigs lifted fg -> Own history
 checkBalance observe initial rights layouts known sigs fg ok = do
-  let ledger = Accounts (valuesAt rights layouts fg) (denseFromKeyed (.rgnId) fg.regions)
+  let ledger = Accounts (valuesAt rights layouts fg) (byIdFromKeyed (.rgnId) fg.regions)
                         layouts (anchored ok) (abortCredits ok) known sigs rights
   seen <- walk observe ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty initial)
   _ <- verifyTransfers ledger fg.nodes

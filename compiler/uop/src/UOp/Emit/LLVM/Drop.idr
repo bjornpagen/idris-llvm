@@ -7,21 +7,18 @@ module UOp.Emit.LLVM.Drop
 import Concurrent.Parallel
 import Control.WellFounded
 import Array
-import UOp.Emit.LLVM.PieceLayout
 import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.Inline.Graph
 import UOp.Emit.LLVM.Release
 import UOp.Pass.STTables
-import UOp.Pass.Tail.Loop
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -532,8 +529,8 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
         addPhiIncoming dP cond curBB; addPhiIncoming cP cellVal curBB; addPhiIncoming pP pushedVal curBB
         emitBr ctx bb
   let emitSamePairBody : Bool -> CellFreeMode -> Nat -> LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
-      emitSamePairBody multiArm fm s2 d1 fv1 d2 fv2 = do
-        c1 <- emitSelect ctx d1 fv1 nullPtr
+      emitSamePairBody multiArm fm s2 d1 x₁ d2 x₂ = do
+        c1 <- emitSelect ctx d1 x₁ nullPtr
         d2BB <- mkBB ctx "scc.d2"; spBB <- mkBB ctx "scc.sp"; doneBB <- mkBB ctx "scc.done"
         curBB <- getInsertBlock ctx; emitCondBr ctx d2 d2BB doneBB; setInsertPoint ctx d2BB
         has1 <- emitICmp ctx "ne" c1 nullPtr; emitCondBr ctx has1 spBB doneBB; setInsertPoint ctx spBB
@@ -541,8 +538,8 @@ emitSumSccStep mod myGrp shape si ctx argCell argPushed = do
         spEndBB <- getInsertBlock ctx; emitBr ctx doneBB; setInsertPoint ctx doneBB
         (nextPhi, nextCell) <- createPhi ctx lPtr "scc.nx"; (pushPhi, nextPushed) <- createPhi ctx lI64 "scc.np"
         addPhiIncoming nextPhi c1 curBB; addPhiIncoming pushPhi initPushed curBB
-        addPhiIncoming nextPhi fv2 d2BB; addPhiIncoming pushPhi initPushed d2BB
-        addPhiIncoming nextPhi fv2 spEndBB; addPhiIncoming pushPhi more spEndBB
+        addPhiIncoming nextPhi x₂ d2BB; addPhiIncoming pushPhi initPushed d2BB
+        addPhiIncoming nextPhi x₂ spEndBB; addPhiIncoming pushPhi more spEndBB
         hasNext <- emitICmp ctx "ne" nextCell nullPtr
         ifST multiArm (branchSingleTail fm s2 hasNext nextCell nextPushed)
           (emitCellFree ctx curCell fm >> tailOrPop hasNext (Fixed s2) nextCell nextPushed)

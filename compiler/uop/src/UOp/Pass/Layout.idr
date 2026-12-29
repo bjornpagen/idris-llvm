@@ -212,22 +212,13 @@ public export
 canAccumulateOnTarget : HwTarget -> LayoutTable -> Ty -> Bool
 canAccumulateOnTarget tgt lays ty =
   if hwBackend tgt /= BackendCpu then False else case ty of
-    TStr => False
-    TBuffer => False
-    TIOArray _ => False
-    TIORef _ => False
-    TArray _ _ => False
-    TLArray _ _ => False
-    TReuseTok => False
-    TBuilder => False
+    TStr => False; TBuffer => False; TIOArray _ => False; TIORef _ => False
+    TArray _ _ => False; TLArray _ _ => False; TReuseTok => False; TBuilder => False
     TProd (_ :: _) => False
     TSum sid => case map (.repr) (findSum sid lays) of
-      Just SLZeroWord => True
-      Just (SLPureEnum _) => True
-      Just (SLScalarNiche _ _ _ _ _ _) => True
-      Just (SLScalarEither _ _ _ _ _ _ _) => True
-      Just (SLBitPacked _ _ _) => True
-      Just (SLNullPtrOption _ _ _ TBig) => True
+      Just SLZeroWord => True; Just (SLPureEnum _) => True
+      Just (SLScalarNiche _ _ _ _ _ _) => True; Just (SLScalarEither _ _ _ _ _ _ _) => True
+      Just (SLBitPacked _ _ _) => True; Just (SLNullPtrOption _ _ _ TBig) => True
       _ => False
     _ => True
 
@@ -237,7 +228,7 @@ flatProductElemStride (Just lt) (TSum sid) =
   maybe (tySize (TSum sid)) (\sl => max 1 (sumReprSizeAlign sl.repr).byteSize) (findSum sid lt)
 flatProductElemStride _ ty = tySize ty
 
--- Shared aligned 4-bucket sorter (reused by FrameCycles.Transform)
+-- Shared aligned 4-bucket sorter (reused by FrameCycles)
 
 export
 partitionByAlign : (a -> Align) -> List a -> List a
@@ -492,10 +483,8 @@ collectPinnedInlineSums mod = runST (\s => do
 
 public export
 data WasmRootClosureError
-  = WasmMissingRootFn FnId
-  | WasmMissingRootSum FnId Nat
-  | WasmMissingNestedSum Nat Nat
-  | WasmVisitOutOfBounds Nat
+  = WasmMissingRootFn FnId | WasmMissingRootSum FnId Nat
+  | WasmMissingNestedSum Nat Nat | WasmVisitOutOfBounds Nat
 
 public export
 Eq WasmRootClosureError where
@@ -558,13 +547,9 @@ resolveWasmRootClosureST mod slots arr adj missing = do
         collectSeeds fnMap acc' rest
 
 isNonNullPtrTy : (Nat -> Maybe SumRepr) -> Ty -> Bool
-isNonNullPtrTy _ TStr = True
-isNonNullPtrTy _ TBig = True
-isNonNullPtrTy _ TBuffer = True
-isNonNullPtrTy _ (TArray _ _) = True
-isNonNullPtrTy _ (TLArray _ _) = True
-isNonNullPtrTy _ (TIOArray _) = True
-isNonNullPtrTy _ (TIORef _) = True
+isNonNullPtrTy _ TStr = True; isNonNullPtrTy _ TBig = True; isNonNullPtrTy _ TBuffer = True
+isNonNullPtrTy _ (TArray _ _) = True; isNonNullPtrTy _ (TLArray _ _) = True
+isNonNullPtrTy _ (TIOArray _) = True; isNonNullPtrTy _ (TIORef _) = True
 isNonNullPtrTy rm (TSum sid) = maybe False isNonNullPtrRepr (rm sid)
 isNonNullPtrTy _ _ = False
 
@@ -572,34 +557,19 @@ isNonNullPtrTy _ _ = False
 -- Managed TBig (11) NEVER shares a key with unmanaged TInt W64 (2).
 -- Unknown TSum returns Nothing (fail closed).
 widthLlvmKey : Width -> Nat
-widthLlvmKey W64 = 2
-widthLlvmKey W32 = 3
-widthLlvmKey W16 = 4
-widthLlvmKey W8 = 5
+widthLlvmKey W64 = 2; widthLlvmKey W32 = 3; widthLlvmKey W16 = 4; widthLlvmKey W8 = 5
 
 scalarLlvmKey : (Nat -> Maybe SumRepr) -> Ty -> Maybe Nat
-scalarLlvmKey _ TStr             = Just 1
-scalarLlvmKey _ TBuffer          = Just 1
-scalarLlvmKey _ (TArray _ _)     = Just 1
-scalarLlvmKey _ (TLArray _ _)    = Just 1
-scalarLlvmKey _ (TIOArray _)     = Just 1
-scalarLlvmKey _ (TIORef _)       = Just 1
-scalarLlvmKey _ (TInt W64 _)     = Just 2
-scalarLlvmKey _ (TInt W32 _)     = Just 3
-scalarLlvmKey _ TChar            = Just 3
-scalarLlvmKey _ (TInt W16 _)     = Just 4
-scalarLlvmKey _ (TInt W8 _)      = Just 5
-scalarLlvmKey _ (TFin b)         = Just (widthLlvmKey (finBoundWidth b))
-scalarLlvmKey _ TF8E4M3          = Just 5
-scalarLlvmKey _ TF8E5M2          = Just 5
-scalarLlvmKey _ (TPacked4 _)     = Just 5
-scalarLlvmKey _ TBool            = Just 6
-scalarLlvmKey _ TF64             = Just 7
-scalarLlvmKey _ TF32             = Just 8
-scalarLlvmKey _ TF16             = Just 9
-scalarLlvmKey _ TBF16            = Just 10
-scalarLlvmKey _ TBig             = Just 11
-scalarLlvmKey rm (TSum sid)      = rm sid >>= \sr => case sr of
+scalarLlvmKey _ TStr = Just 1; scalarLlvmKey _ TBuffer = Just 1
+scalarLlvmKey _ (TArray _ _) = Just 1; scalarLlvmKey _ (TLArray _ _) = Just 1
+scalarLlvmKey _ (TIOArray _) = Just 1; scalarLlvmKey _ (TIORef _) = Just 1
+scalarLlvmKey _ (TInt W64 _) = Just 2; scalarLlvmKey _ (TInt W32 _) = Just 3; scalarLlvmKey _ TChar = Just 3
+scalarLlvmKey _ (TInt W16 _) = Just 4; scalarLlvmKey _ (TInt W8 _) = Just 5
+scalarLlvmKey _ (TFin b) = Just (widthLlvmKey (finBoundWidth b))
+scalarLlvmKey _ TF8E4M3 = Just 5; scalarLlvmKey _ TF8E5M2 = Just 5; scalarLlvmKey _ (TPacked4 _) = Just 5
+scalarLlvmKey _ TBool = Just 6; scalarLlvmKey _ TF64 = Just 7; scalarLlvmKey _ TF32 = Just 8
+scalarLlvmKey _ TF16 = Just 9; scalarLlvmKey _ TBF16 = Just 10; scalarLlvmKey _ TBig = Just 11
+scalarLlvmKey rm (TSum sid) = rm sid >>= \sr => case sr of
   SLPureEnum n => Just (if enumBits n == 8 then 5 else 4)
   SLNullPtrOption _ _ _ pty => Just (if pty == TBig then 11 else 1)
   SLScalarNiche _ _ _ _ w _ => Just (widthLlvmKey w)
@@ -839,7 +809,7 @@ buildSumLayouts mod reprMap rcMap =
          MkMaxAligned maxB maxP =>
            MkSumLayoutInfo sid sr maxB rc
              (sumHasHeapCell sr && anyList (anyList (managedSlotWith (flip SM.lookup rcMap)) . ctorFields) cls)
-             cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP) mod.sums
+             cls (keyIndex (.ctorId) cls) (uniformBytes cls) maxP) mod.sums
 
 emitLayoutNotes : OptNotesConfig -> LayoutTable -> List OptNote
 emitLayoutNotes noteCfg tbl = runST (\s => do
@@ -868,18 +838,10 @@ alwaysPlainSums mod = runST (\s => do
   (_, arr, _, _, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
   plain <- newSTRef {s} (the (SM.SortedMap Nat ()) SM.empty)
   let plainTy : SM.SortedMap Nat () -> Ty -> Bool
-      plainTy _ TUnit = True
-      plainTy _ TBool = True
-      plainTy _ TChar = True
-      plainTy _ (TInt _ _) = True
-      plainTy _ (TFin _) = True
-      plainTy _ TF64 = True
-      plainTy _ TF32 = True
-      plainTy _ TF16 = True
-      plainTy _ TBF16 = True
-      plainTy _ TF8E4M3 = True
-      plainTy _ TF8E5M2 = True
-      plainTy _ (TPacked4 _) = True
+      plainTy _ TUnit = True; plainTy _ TBool = True; plainTy _ TChar = True
+      plainTy _ (TInt _ _) = True; plainTy _ (TFin _) = True; plainTy _ TF64 = True
+      plainTy _ TF32 = True; plainTy _ TF16 = True; plainTy _ TBF16 = True
+      plainTy _ TF8E4M3 = True; plainTy _ TF8E5M2 = True; plainTy _ (TPacked4 _) = True
       plainTy m (TSum sid) = isJust (SM.lookup sid m)
       plainTy _ _ = False
   forEachST comps (\comp => case comp of

@@ -777,11 +777,11 @@ uniqConsumeTracked env us st =
 
 uniqCheckCall : UniqEnv -> UOpId -> List (Ty, OwnershipMode) -> List UOpId -> UniqState ->
                 Either UniquenessRefusal UniqState
-uniqCheckCall env callId modes args st =
+uniqCheckCall env callId modes args envΓ =
   let tracked = filter (uniqTrackedVal env.nodeMap) args in
-  if any (\(_, m) => m == Unique) modes && uniqSelfAlias env.fuel st.parentOf tracked
+  if any (\(_, m) => m == Unique) modes && uniqSelfAlias env.fuel envΓ.parentOf tracked
     then Left (uniqRefuse env.fnName callId "aliased operands passed to Unique parameter")
-    else go modes args st
+    else go modes args envΓ
   where
     go : List (Ty, OwnershipMode) -> List UOpId -> UniqState -> Either UniquenessRefusal UniqState
     go ((_, Unique) :: ms) (u :: us) s =
@@ -794,59 +794,59 @@ uniqCheckCall env callId modes args st =
     go _ [] s = Right s
 
 uniqStep : UniqEnv -> UOpNode -> UniqState -> Either UniquenessRefusal UniqState
-uniqStep env nd st =
+uniqStep env nd envΓ =
   let mkFresh : Nat -> Bool -> List UOpId -> UniqState
       mkFresh cid tokOk fields =
         let tracked = filter (uniqTrackedVal env.nodeMap) fields
-            allExcl = tokOk && all (`SS.contains` st.excl) tracked && not (uniqSelfAlias env.fuel st.parentOf tracked)
-            s1 = foldl (\acc, u => uniqRevoke env.fuel u acc) st tracked
+            allExcl = tokOk && all (`SS.contains` envΓ.excl) tracked && not (uniqSelfAlias env.fuel envΓ.parentOf tracked)
+            s1 = foldl (\acc, u => uniqRevoke env.fuel u acc) envΓ tracked
         in { knownTag $= SM.insert nd.nodeId cid, excl $= if allExcl then SS.insert nd.nodeId else id } s1
   in case nd.instr of
-    InstAlloc AllocCaf => Right st
+    InstAlloc AllocCaf => Right envΓ
     InstCon _ cid FreshCell => Right (mkFresh cid True nd.src)
-    InstCon _ _ StaticCell => Right st
+    InstCon _ _ StaticCell => Right envΓ
     InstCon _ cid (OpenFields _ _) => Right (mkFresh cid True nd.src)
     InstReuse _ cid _ => case nd.src of
-      tok :: fields => Right (mkFresh cid (SS.contains tok st.excl) fields)
-      [] => Right st
+      tok :: fields => Right (mkFresh cid (SS.contains tok envΓ.excl) fields)
+      [] => Right envΓ
     InstField sid cid fIdx => case nd.src of
       [p] =>
-        let tagOk = SM.lookup sid env.ctorCount == Just 1 || SM.lookup p st.knownTag == Just cid
-            fresh = not (SS.contains (p, fIdx) st.projected)
-        in if uniqTrackedTy nd.ty && SS.contains p st.excl && tagOk && fresh
+        let tagOk = SM.lookup sid env.ctorCount == Just 1 || SM.lookup p envΓ.knownTag == Just cid
+            fresh = not (SS.contains (p, fIdx) envΓ.projected)
+        in if uniqTrackedTy nd.ty && SS.contains p envΓ.excl && tagOk && fresh
              then Right $ { excl $= SS.insert nd.nodeId
                           , parentOf $= SM.insert nd.nodeId p
-                          , childrenOf $= SM.insert p (nd.nodeId :: fromMaybe [] (SM.lookup p st.childrenOf))
+                          , childrenOf $= SM.insert p (nd.nodeId :: fromMaybe [] (SM.lookup p envΓ.childrenOf))
                           , projected $= SS.insert (p, fIdx)
-                          , fromUnique $= if SS.contains p st.fromUnique then SS.insert nd.nodeId else id
-                          } st
-             else Right st
-      _ => Right st
-    InstDup => case nd.src of [v] => Right (uniqConsumeTracked env [v] st); _ => Right st
+                          , fromUnique $= if SS.contains p envΓ.fromUnique then SS.insert nd.nodeId else id
+                          } envΓ
+             else Right envΓ
+      _ => Right envΓ
+    InstDup => case nd.src of [v] => Right (uniqConsumeTracked env [v] envΓ); _ => Right envΓ
     InstReset _ => case nd.src of
-      [x] => if SS.contains x st.fromUnique && not (SS.contains x st.excl)
+      [x] => if SS.contains x envΓ.fromUnique && not (SS.contains x envΓ.excl)
                then Left (uniqRefuse env.fnName x "Unique value was shared before reset")
-               else Right (uniqRevoke env.fuel x st)
-      _ => Right st
-    InstCall callee => uniqCheckCall env nd.nodeId (fromMaybe [] (SM.lookup callee env.sigs)) nd.src st
-    InstLambda _ _ => Right (uniqConsumeTracked env nd.src st)
-    InstMemoDelay _ _ => Right (uniqConsumeTracked env nd.src st)
-    _ => Right (if nd.op == OpWhere then uniqConsumeTracked env (drop 1 nd.src) st else st)
+               else Right (uniqRevoke env.fuel x envΓ)
+      _ => Right envΓ
+    InstCall callee => uniqCheckCall env nd.nodeId (fromMaybe [] (SM.lookup callee env.sigs)) nd.src envΓ
+    InstLambda _ _ => Right (uniqConsumeTracked env nd.src envΓ)
+    InstMemoDelay _ _ => Right (uniqConsumeTracked env nd.src envΓ)
+    _ => Right (if nd.op == OpWhere then uniqConsumeTracked env (drop 1 nd.src) envΓ else envΓ)
 
 uniqCheckRgn : Nat -> UniqEnv -> RegionId -> UniqState -> Either UniquenessRefusal ()
 uniqCheckRgn Z _ _ _ = Right ()
-uniqCheckRgn (S k) env rid st0 = case SM.lookup rid env.rgnMap of
+uniqCheckRgn (S k) env rid envΓ0 = case SM.lookup rid env.rgnMap of
   Nothing => Right ()
   Just r => do
     let stStart = if isIsolatedKind r.kind then emptyUniqState
                   else foldl (\acc, a => if a.argMode == Unique && uniqTrackedTy a.argTy
                                            then { excl $= SS.insert a.argId, fromUnique $= SS.insert a.argId } acc
-                                           else acc) st0 r.args
-    st1 <- foldlM (\s, u => maybe (Right s) (\n => uniqStep env n s) (SM.lookup u env.nodeMap)) stStart r.stmts
+                                           else acc) envΓ0 r.args
+    envΓ1 <- foldlM (\s, u => maybe (Right s) (\n => uniqStep env n s) (SM.lookup u env.nodeMap)) stStart r.stmts
     case SM.lookup r.term env.nodeMap of
       Nothing => Right ()
       Just term => case term.instr of
-        InstTailCall callee => () <$ uniqCheckCall env term.nodeId (fromMaybe [] (SM.lookup callee env.sigs)) term.src st1
+        InstTailCall callee => () <$ uniqCheckCall env term.nodeId (fromMaybe [] (SM.lookup callee env.sigs)) term.src envΓ1
         InstSwitch arms defR =>
           let scrTag = case term.src of
                          [sc] => case SM.lookup sc env.nodeMap of
@@ -855,22 +855,31 @@ uniqCheckRgn (S k) env rid st0 = case SM.lookup rid env.rgnMap of
                                                 _ => Nothing
                                    Nothing => Nothing
                          _ => Nothing
-          in do traverse_ (\(key, armR) => uniqCheckRgn k env armR (maybe st1 (\t => { knownTag $= SM.insert t (cast key) } st1) scrTag)) arms
-                uniqCheckRgn k env defR st1
+          in do traverse_ (\(key, armR) => uniqCheckRgn k env armR (maybe envΓ1 (\t => { knownTag $= SM.insert t (cast key) } envΓ1) scrTag)) arms
+                uniqCheckRgn k env defR envΓ1
         InstJump target => case SM.lookup target env.rgnMap of
           Nothing => Right ()
           Just jr => do
+            let tracked = filter (uniqTrackedVal env.nodeMap) term.src
+            when (any (\a => a.argMode == Unique) jr.args && uniqSelfAlias env.fuel envΓ1.parentOf tracked) $
+              Left (uniqRefuse env.fnName term.nodeId "aliased operands jumped to Unique join parameter")
             let bindArg : UniqState -> (BlockArg, UOpId) -> Either UniquenessRefusal UniqState
                 bindArg s (a, u) =
-                  if a.argMode == Unique && uniqTrackedTy a.argTy
-                    then if SS.contains u st1.excl
-                           then Right ({ excl $= SS.insert a.argId, fromUnique $= SS.insert a.argId } s)
-                           else Left (uniqRefuse env.fnName u "non-exclusive argument jumped to Unique join parameter")
-                    else Right (if uniqTrackedTy a.argTy && SS.contains u st1.excl then { excl $= SS.insert a.argId } s else s)
-            jSt <- foldlM bindArg st1 (zip jr.args term.src)
-            let kept = foldl (\acc, u => if SS.contains u st1.excl then SS.insert u acc else acc) SS.empty (SS.toList jSt.excl)
-                tags = foldl (\acc, (u, t) => if SM.lookup u st1.knownTag == Just t then SM.insert u t acc else acc) SM.empty (SM.toList jSt.knownTag)
-            uniqCheckRgn k env target (MkUniqState kept (SS.union jSt.fromUnique st1.fromUnique) tags jSt.parentOf jSt.childrenOf jSt.projected)
+                  let isTracked = uniqTrackedTy a.argTy
+                      wasExcl = SS.contains u s.excl in
+                  case a.argMode of
+                    Unique =>
+                      if isTracked
+                        then if wasExcl
+                               then Right ({ excl $= SS.insert a.argId, fromUnique $= SS.insert a.argId } (uniqRevoke env.fuel u s))
+                               else Left (uniqRefuse env.fnName u "non-exclusive argument jumped to Unique join parameter")
+                        else Right s
+                    Owned =>
+                      let s' = uniqConsumeTracked env [u] s in
+                      Right (if isTracked && wasExcl then { excl $= SS.insert a.argId } s' else s')
+                    Borrow => Right s
+            jSt <- foldlM bindArg envΓ1 (zip jr.args term.src)
+            uniqCheckRgn k env target jSt
         _ => Right ()
 
 uniqCheckFn : SM.SortedMap FnId (List (Ty, OwnershipMode)) -> SM.SortedMap Nat Nat -> FnGraph -> Either UniquenessRefusal ()

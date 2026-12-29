@@ -33,18 +33,13 @@ import public UOp.Pass.Tail.Loop
 public export
 record FrameStats where
   constructor MkFrameStats
-  frameCyclesFound : Nat
-  frameOpsMarked   : Nat
+  frameCyclesFound, frameOpsMarked : Nat
 
-public export
-Eq FrameStats where
-  a == b = a.frameCyclesFound == b.frameCyclesFound
-        && a.frameOpsMarked   == b.frameOpsMarked
+public export Eq FrameStats where
+  a == b = a.frameCyclesFound == b.frameCyclesFound && a.frameOpsMarked == b.frameOpsMarked
 
-public export
-Show FrameStats where
-  show s = "FrameStats{cycles=" ++ show s.frameCyclesFound
-        ++ ", frameOps=" ++ show s.frameOpsMarked ++ "}"
+public export Show FrameStats where
+  show s = "FrameStats{cycles=" ++ show s.frameCyclesFound ++ ", frameOps=" ++ show s.frameOpsMarked ++ "}"
 
 public export
 data FrameRole = Direct | Overflow | Shadowed | Shared
@@ -55,11 +50,8 @@ data SpillRole = Plain | Held Nat | Pinned | Via UOpId (List UOpId)
 public export
 data Continuation = Sentinel FnId | Inlined | Continue FnId
 
-public export
-slotMode : SpillRole -> OwnershipMode
-slotMode Pinned    = Borrow
-slotMode (Via _ _) = Borrow
-slotMode _         = Owned
+public export slotMode : SpillRole -> OwnershipMode
+slotMode Pinned = Borrow; slotMode (Via _ _) = Borrow; slotMode _ = Owned
 
 frameSizeAlign : LayoutTable -> Ty -> SizeAlign
 frameSizeAlign layouts = sizeAlignUsing (\sid => case findSum sid layouts of
@@ -123,22 +115,15 @@ record Activation (0 table : LayoutTable) where
   dispatch     : FnId
   arm          : RegionId
   continuation : Continuation
-  stores       : List UOpId
-  loads        : List UOpId
-  actuals      : List UOpId
+  stores, loads, actuals : List UOpId
   destinations : List (UOpId, UOpId)
 
 namespace Activation
-  export
-  (.fields) : {0 table : LayoutTable} -> Activation table -> List (Spill table)
+  export (.fields) : {0 table : LayoutTable} -> Activation table -> List (Spill table)
   (.fields) a = a.packet.saved
-
-  export
-  (.bytes) : {0 table : LayoutTable} -> Activation table -> Nat
+  export (.bytes) : {0 table : LayoutTable} -> Activation table -> Nat
   (.bytes) a = frameBytes a.packet
-
-  export
-  (.tagOffset) : {0 table : LayoutTable} -> Activation table -> Nat
+  export (.tagOffset) : {0 table : LayoutTable} -> Activation table -> Nat
   (.tagOffset) a = a.packet.tagOff
 
 public export
@@ -152,11 +137,8 @@ plain : {0 table : LayoutTable} -> FnGraph -> Fragment table
 plain f = Built f [] []
 
 public export
-data FrameError
-  = BrokenFrame String VerifyError
-  | UnpaidFrame String OwnershipError
-  | FrameTooWide String
-  | MissingMember FnId
+data FrameError = BrokenFrame String VerifyError | UnpaidFrame String OwnershipError
+                | FrameTooWide String | MissingMember FnId
 
 export
 Show FrameError where
@@ -172,37 +154,27 @@ data FrameLoans : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 originalGr
               (0 exact : map Fragment.graph rows = m.fns) ->
               (0 roots : m.roots = originalGraph.roots) -> FrameLoans table sigs originalGraph credits m
 
-export
-activations : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
+export activations : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
   {0 credits : Counted table sigs originalGraph} -> FrameLoans table sigs originalGraph credits m -> List (Activation table)
 activations (Delivered xs _ _ _ _) = xs
-
-export
-frameRoles : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
+export frameRoles : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
   {0 credits : Counted table sigs originalGraph} -> FrameLoans table sigs originalGraph credits m -> FnFacts FrameRole
 frameRoles (Delivered _ roles _ _ _) = roles
-
-export
-fragments : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
+export fragments : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
   {0 credits : Counted table sigs originalGraph} -> FrameLoans table sigs originalGraph credits m -> List (Fragment table)
 fragments (Delivered _ _ rows _ _) = rows
-
-export
-0 frameRoots : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
+export 0 frameRoots : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 originalGraph : UIRModule} ->
   {0 credits : Counted table sigs originalGraph} -> FrameLoans table sigs originalGraph credits m -> m.roots = originalGraph.roots
 frameRoots (Delivered _ _ _ _ roots) = roots
 
-public export
-nativeFastBudget : Nat
+public export nativeFastBudget : Nat
 nativeFastBudget = 192
 
 -- Private frame-lowering state, packer, and IR helpers
 
 visitST : (a -> ST s (Either e ())) -> List a -> ST s (Either e ())
 visitST _ [] = pure (Right ())
-visitST step (x :: xs) = do
-  Right () <- step x | Left err => pure (Left err)
-  visitST step xs
+visitST step (x :: xs) = step x >>= \case Left err => pure (Left err); Right () => visitST step xs
 
 findNode : UOpId -> List UOpNode -> Maybe UOpNode
 findNode u = find (\n => n.nodeId == u)
@@ -226,8 +198,7 @@ emitEmptyST : LayoutTable -> STFnArena s -> Ty -> ST s (Maybe UOpId)
 emitEmptyST _ arena TUnit = Just <$> appendFreshPureST arena TUnit rootId [] (InstConst CUnit)
 emitEmptyST table arena (TSum sid) = case findSum sid table of
   Just si => case (si.repr, si.ctors) of
-    (SLZeroWord, [MkCtorLayout cid (CRAtomZero [])]) =>
-      Just <$> appendFreshPureST arena (TSum sid) rootId [] (InstConst (CAtom sid cid))
+    (SLZeroWord, [MkCtorLayout cid (CRAtomZero [])]) => Just <$> appendFreshPureST arena (TSum sid) rootId [] (InstConst (CAtom sid cid))
     _ => pure Nothing
   Nothing => pure Nothing
 emitEmptyST _ _ _ = pure Nothing
@@ -239,15 +210,12 @@ withLoopInitST arena r (Just iCv) args = do
   pure (ic :: args)
 
 isCheapRematOp : UOpNode -> Bool
-isCheapRematOp nd =
-  if nd.ty == TBig then False
-  else case nd.instr of
-    InstWhere => True
-    InstCast cop => elem cop [CastZExt, CastSExt, CastTrunc, CastBitcast]
-    InstAlu aop  => elem aop [AluNeg, AluBitNot, AluNot, AluAdd, AluSub, AluAnd, AluOr, AluXor,
-                              AluShlU, AluShrU, AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe,
-                              AluMin, AluMax]
-    _ => False
+isCheapRematOp nd = nd.ty /= TBig && case nd.instr of
+  InstWhere => True
+  InstCast cop => elem cop [CastZExt, CastSExt, CastTrunc, CastBitcast]
+  InstAlu aop  => elem aop [AluNeg, AluBitNot, AluNot, AluAdd, AluSub, AluAnd, AluOr, AluXor,
+                            AluShlU, AluShrU, AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe, AluMin, AluMax]
+  _ => False
 
 record CapMeta (0 table : LayoutTable) where
   constructor MkCapMeta
@@ -285,17 +253,14 @@ savedDestination (Just (root, current)) row =
 
 record SccMember (0 table : LayoutTable) where
   constructor MkSccMember
-  self       : FnId
-  name       : String
-  framed     : FnId
-  overflow   : FnId
-  fast       : Maybe (FnId, Nat)
-  origParams : List (Ty, OwnershipMode)
-  retTy      : Ty
-  retLayout  : FrameLayout table 0
-  0 retFits  : Encoded retLayout 0
-  dispatcher : FnId
-  loopInit   : Maybe ConstVal
+  self, framed, overflow, dispatcher : FnId
+  name                               : String
+  fast                               : Maybe (FnId, Nat)
+  origParams                         : List (Ty, OwnershipMode)
+  retTy                              : Ty
+  retLayout                          : FrameLayout table 0
+  0 retFits                          : Encoded retLayout 0
+  loopInit                           : Maybe ConstVal
 
 record ContRec (0 table : LayoutTable) where
   constructor MkContRec
@@ -331,13 +296,10 @@ copySaveST names (MkSaveSite term actuals cont stores) = do
 
 record ReturnGroup (0 table : LayoutTable) (0 s : Type) where
   constructor Returns
-  dispatcher : FnId
-  name       : String
-  retTy      : Ty
-  retLayout  : FrameLayout table 0
-  0 retFits  : Encoded retLayout 0
-  callers    : STRef s (List (SccMember table))
-  resumes    : STRef s (List (ContRec table, FnGraph))
+  dispatcher : FnId; name : String; retTy : Ty
+  retLayout : FrameLayout table 0; 0 retFits : Encoded retLayout 0
+  callers : STRef s (List (SccMember table))
+  resumes : STRef s (List (ContRec table, FnGraph))
 
 data FrameSlot : (0 table : LayoutTable) -> (0 sigs : Callees) -> Type where
   Original  : (g : FnGraph ** CallCredits table sigs g) -> FrameSlot table sigs
@@ -363,19 +325,15 @@ ensureResultST sccId next layouts vec ty = do
   case find (\r => r.retTy == ty) rows of
     Just r => pure (Just r)
     Nothing => do
-      let res = if requiresCredit layouts ty then Held 1 else Plain
-          layout = fst (packCapMetas [MkCapMeta (fst (allot emptyBound)) ty res (frameSizeAlign layouts ty) Refl] 0)
+      let layout = fst (packCapMetas [MkCapMeta (fst (allot emptyBound)) ty (if requiresCredit layouts ty then Held 1 else Plain) (frameSizeAlign layouts ty) Refl] 0)
       Just ok <- pure (encodeFrame layout 0) | Nothing => pure Nothing
-      let row = Returns !(allotST next) ("__idr_ret_s" ++ show sccId ++ "_r" ++ show (length rows))
-                        ty layout ok !(newSTRef []) !(newSTRef [])
-      ignore (pushSTVec vec row)
-      pure (Just row)
+      let row = Returns !(allotST next) ("__idr_ret_s" ++ show sccId ++ "_r" ++ show (length rows)) ty layout ok !(newSTRef []) !(newSTRef [])
+      ignore (pushSTVec vec row); pure (Just row)
 
 -- 1. Entry wrapper, bounded native trampoline, and bounded native worker
 
 canRunNativeFast : FnGraph -> Bool
-canRunNativeFast fg =
-  isJust (fastRootRegion fg)
+canRunNativeFast fg = isJust (fastRootRegion fg)
   && not (anyList (\nd => nd.instr == InstHole HoleRoot || nd.op == OpFrameOp) fg.nodes)
   && not (anyList (isValueSubRgnKind . (.kind)) fg.regions)
 
@@ -391,9 +349,7 @@ buildEntryWrapperST table m = do
   call <- appendFreshStmtST arena TUnit rootId args (InstCall m.framed)
   mRes <- case m.retLayout.saved of
     [] => map (map (\v => (v, []))) (emitEmptyST table arena m.retTy)
-    slot :: _ => do
-      v <- emitFrameOpST arena rootId slot.ty FrameFieldLoad slot.offset [base] {result = Refl}
-      pure (Just (v, [v]))
+    slot :: _ => emitFrameOpST arena rootId slot.ty FrameFieldLoad slot.offset [base] {result = Refl} >>= \v => pure (Just (v, [v]))
   case mRes of
     Nothing => pure (Left (FrameTooWide m.name))
     Just (result, loads) => do
@@ -406,8 +362,7 @@ buildFastTrampolineST : SccMember table -> FnId -> ST s FnGraph
 buildFastTrampolineST m fast = do
   arena <- newEmptyFnArenaST m.self m.name m.retTy
   params <- mapListST (uncurry (freshArgST arena)) m.origParams
-  cId <- appendFreshPureST arena (TInt W32 Unsigned) rootId []
-           (InstConst (CBits W32 Unsigned (maskBits W32 (cast nativeFastBudget))))
+  cId <- appendFreshPureST arena (TInt W32 Unsigned) rootId [] (InstConst (CBits W32 Unsigned (maskBits W32 (cast nativeFastBudget))))
   tcId <- appendFreshTermST arena rootId (map argId params ++ [cId]) (InstTailCall fast)
   putRegionST arena (MkRegionNode rootId Nothing RgnFnBody params [] [] tcId)
   freezeFnArenaST arena
@@ -473,12 +428,12 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
   let Just exit = findNode root.term body | Nothing => pure (Left (ErrMissingNode root.term))
   let True = exit.op == OpTailCall && allList (\n => n.nodeId == root.term || floatingRecipe n) body
     | False => kept
-  names <- fromListNatMap (definitionCapacity cfg) (zip root.params contArgs)
-  forEachST body (numberValueST dfgArena.nextNode names . (.nodeId))
+  subσ <- fromListNatMap (definitionCapacity cfg) (zip root.params contArgs)
+  forEachST body (numberValueST dfgArena.nextNode subσ . (.nodeId))
   scopes <- fromListNatMap (regionCapacity cfg) [(root.rgnId, rArm)]
-  Right code <- mapCheckedST (relocateNodeST names scopes) body | Left err => pure (Left err)
+  Right code <- mapCheckedST (relocateNodeST subσ scopes) body | Left err => pure (Left err)
   forEachST code (putNodeST dfgArena)
-  map (map Just) (orMissing ErrMissingNode (lookupST names) root.term)
+  map (map Just) (orMissing ErrMissingNode (lookupST subσ) root.term)
 
 buildRetDispatcherST : {0 sigs : Callees} -> (table : LayoutTable) -> ReturnGroup table s ->
                        STMap FnId s (FrameSlot table sigs) -> STNatMap s (FnId, RegionId, Continuation, List UOpId) ->
@@ -617,11 +572,11 @@ roleST arena cap reads ledger site u = do
 
 rebindLoansST : STMap UOpId s UOpId -> FrameLayout table 0 ->
                 ST s (Either VerifyError (List (UOpId, (UOpId, List UOpId))))
-rebindLoansST names row = mapCheckedST bind (mapMaybe (\f => case f.role of Via x xs => Just (f.source, x, xs); _ => Nothing) row.saved)
+rebindLoansST subσ row = mapCheckedST bind (mapMaybe (\f => case f.role of Via x xs => Just (f.source, x, xs); _ => Nothing) row.saved)
   where
     bind : (UOpId, UOpId, List UOpId) -> ST s (Either VerifyError (UOpId, (UOpId, List UOpId)))
     bind (v, x, xs) = do
-      let known = orMissing ErrMissingNode (lookupST names)
+      let known = orMissing ErrMissingNode (lookupST subσ)
       Right v' <- known v | Left e => pure (Left e)
       Right x' <- known x | Left e => pure (Left e)
       map (map (\xs' => (v', (x', xs')))) (mapCheckedST known xs)
@@ -956,7 +911,7 @@ lowerCyclicSccST sccId layouts cycle next fns roles evidence = do
       | Nothing => pure (Left (FrameTooWide fg.fnName))
     let fast = SM.lookup fg.fnId native
     overflow <- maybe (pure fg.fnId) (const (allotST next)) fast
-    let mem = MkSccMember fg.fnId fg.fnName framed overflow fast fg.params group.retTy group.retLayout group.retFits group.dispatcher mInit
+    let mem = MkSccMember fg.fnId framed overflow group.dispatcher fg.fnName fast fg.params group.retTy group.retLayout group.retFits mInit
     modifySTRef group.callers (mem ::)
     whenJustST fast (\_ => modifySTRef roles ((framed, Shadowed) ::) >> modifySTRef roles ((overflow, Overflow) ::))
     pure (Right (mem, frPeeled, paid))) cycle | Left err => pure (Left err)

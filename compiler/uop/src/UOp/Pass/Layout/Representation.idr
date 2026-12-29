@@ -22,29 +22,6 @@ import UOp.Types
 
 %default total
 
--- Frozen O(1) dense lookup tables
-
-public export
-data DenseIndex : (0 key : Type) -> (0 a : Type) -> Type where
-  MkDenseIndex : {0 key, a : Type} -> {0 cap : Nat} -> (slots : Vector cap (Maybe a)) -> DenseIndex key a
-
-public export
-denseLookup : {0 key, a : Type} -> Key key => key -> DenseIndex key a -> Maybe a
-denseLookup k (MkDenseIndex slots) = case shape slots of
-  [<cap] => checkIndex cap (slot k) >>= \fi => slots !! [<fi]
-
-public export
-denseFromKeyed : {0 key, a : Type} -> Key key => (a -> key) -> List a -> DenseIndex key a
-denseFromKeyed _ [] = MkDenseIndex (fill [<0] Nothing)
-denseFromKeyed keyOf xs =
-  let cap = foldl (\m, x => max m (S (slot (keyOf x)))) 0 xs
-      arr : Vector cap (Maybe a)
-      arr = runST (\s => do
-        a <- newSTArray {s} cap (the (Maybe a) Nothing)
-        _ <- forEachST xs (\x => writeSTArrayNat a (slot (keyOf x)) (Just x))
-        freezeSTArray a)
-  in MkDenseIndex arr
-
 export
 data KeyIndex : Type -> Type where
   Keys : {0 n : Nat} -> Vector n (Maybe a) -> SM.SortedMap Nat a -> KeyIndex a
@@ -555,7 +532,7 @@ record SumLayoutInfo where
   needsRC          : Bool
   releasesFields   : Bool
   ctors            : List CtorLayout
-  ctorIdx          : DenseIndex Nat CtorLayout
+  ctorIdx          : KeyIndex CtorLayout
   uniformCellBytes : Maybe Nat
   0 maxAligned8    : Aligned8 maxCellBytes
 
@@ -581,7 +558,7 @@ public export sumKind : SumLayoutInfo -> SumLayoutKind
 sumKind info = sumLayoutKind info.repr
 
 public export findCtor : Nat -> SumLayoutInfo -> Maybe CtorLayout
-findCtor cid info = denseLookup cid info.ctorIdx
+findCtor cid info = lookupKey cid info.ctorIdx
 
 public export
 record LayoutTable where

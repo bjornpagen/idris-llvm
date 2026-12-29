@@ -581,18 +581,18 @@ applyBorrowToFn candBorrow meta = do
 
 ||| The slot index and its rewritten callers leave inference together.
 export
-data CalleeModes = Resolved (List FnGraph) (DenseIndex FnId (List BlockArg, List (UOpId, Nat)))
+data CalleeModes = Resolved (List FnGraph) (ById FnId (List BlockArg, List (UOpId, Nat)))
 
 export calleeBodies : CalleeModes -> List FnGraph
 calleeBodies (Resolved fs _) = fs
 
 export
 calleeArgs : FnId -> CalleeModes -> Maybe (List BlockArg)
-calleeArgs fn (Resolved _ rows) = map fst (denseLookup fn rows)
+calleeArgs fn (Resolved _ rows) = map fst (atId fn rows)
 
 export
 calleeParamCtors : FnId -> CalleeModes -> List (UOpId, Nat)
-calleeParamCtors fn (Resolved _ rows) = maybe [] snd (denseLookup fn rows)
+calleeParamCtors fn (Resolved _ rows) = maybe [] snd (atId fn rows)
 
 -- An acyclic tail call passing an owned local value to a read-only callee's
 -- borrowed parameter is demoted to Call + Return so Perceus frees the value
@@ -735,7 +735,7 @@ preparedCallsWithNotes imports noteCfg protected layouts boundaries = runST (\s 
     unionInPlaceST finalBorrow env.origBorrow
     unionInPlaceST finalBorrow env.candBorrow
     outFns <- newSTVec nFns; totCnt <- newSTRef (the Nat 0)
-    rows <- newSTArray {s} mod.nextFn.size (the (Maybe (List BlockArg, List (UOpId, Nat))) Nothing)
+    rowsVec <- newSTVec nFns
     let collectTags : Nat -> List BlockArg -> ST s (List (UOpId, Nat))
         collectTags _ [] = pure []
         collectTags gs (a :: as) = do
@@ -757,10 +757,10 @@ preparedCallsWithNotes imports noteCfg protected layouts boundaries = runST (\s 
         fg2 <- demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg1
         whenJustST fg2.rootArgs $ \args => do
           tags <- collectTags meta.pOff args
-          writeSTArrayNat rows fg2.fnId.ordinal (Just (args, tags))
+          ignore (pushSTVec rowsVec (fg2.fnId, (args, tags)))
         ignore (pushSTVec outFns fg2)
         modifySTRef totCnt (+ c)))
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
-    calls <- freezeSTArray rows
+    calls <- byIdFromPairs <$> toListSTVec rowsVec
     notes <- readOptNotesST env.optNotes
-    pure (Right (Resolved fns' (MkDenseIndex calls), cnt, notes)))
+    pure (Right (Resolved fns' calls, cnt, notes)))
