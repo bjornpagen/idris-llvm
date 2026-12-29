@@ -8,6 +8,7 @@ import Array.Core
 import public Array.Device.DagPlan
 import Array.Device.GpuPlan
 import Array.Device.Graph
+import Control.Monad.Either
 import Data.Bits
 import Data.DPair
 import Data.Maybe
@@ -19,6 +20,7 @@ import Idris.Snapshot
 import System.Directory
 import UOp.Emit.Delivery
 import UOp.Emit.Error
+import UOp.Emit.GpuBatch
 import UOp.Emit.GpuCommon
 import UOp.ExtSym
 import UOp.Request
@@ -923,3 +925,166 @@ compileArray origins dir target order mode call = do
       Right () <- fPutStr stdout product
         | Left err => pure (refuse CompileError (show err) "Supply a writable IR stream.")
       pure (Right ())
+
+-- ---------------------------------------------------------------------------
+-- Explicit GPUCC Add-Zero Column-Batch Production Entry Points (HQ 05:39 UTC)
+-- Pure production boundary: ZERO CPU oracle imports.
+-- ---------------------------------------------------------------------------
+
+readBufferBytes : Buffer -> IO (List Bits8)
+readBufferBytes buf = do
+  sz <- rawSize buf
+  if sz <= 0 then pure [] else go (cast sz) 0 []
+  where
+    go : Nat -> Int -> List Bits8 -> IO (List Bits8)
+    go Z _ acc = pure (reverse acc)
+    go (S k) idx acc = do
+      b <- getBits8 buf idx
+      go k (idx + 1) (b :: acc)
+
+readInt32List : Buffer -> Nat -> IO (List Int32)
+readInt32List buf count = go count 0 []
+  where
+    go : Nat -> Int -> List Int32 -> IO (List Int32)
+    go Z _ acc = pure (reverse acc)
+    go (S k) idx acc = do
+      v <- getInt32 buf (idx * 4)
+      go k (idx + 1) (v :: acc)
+
+writeBytesFile : String -> List Bits8 -> IO (Either String ())
+writeBytesFile path bs = do
+  let bytes : Int = cast (length bs)
+  Just buf <- newBuffer (max 1 bytes)
+    | Nothing => pure (Left "module buffer allocation failed")
+  fillBuf buf 0 bs
+  Right () <- writeBufferToFile path buf bytes
+    | Left (err, _) => pure (Left (show err))
+  pure (Right ())
+
+writeInt32VectorFile : {0 n : Nat} -> String -> Vector n Int32 -> Nat -> IO (Either String ())
+writeInt32VectorFile path xs count = do
+  let bytes : Int = cast (count * 4)
+  Just buf <- newBuffer (max 1 bytes)
+    | Nothing => pure (Left "column buffer allocation failed")
+  packValues xs (setInt32 buf) 4 0 count
+  Right () <- writeBufferToFile path buf bytes
+    | Left (err, _) => pure (Left (show err))
+  pure (Right ())
+
+writeSentinelFile : String -> Nat -> IO (Either String ())
+writeSentinelFile path count = do
+  let bytes : Int = cast (count * 4)
+  Just buf <- newBuffer (max 1 bytes)
+    | Nothing => pure (Left "sentinel buffer allocation failed")
+  fill count 0 buf
+  Right () <- writeBufferToFile path buf bytes
+    | Left (err, _) => pure (Left (show err))
+  pure (Right ())
+  where
+    fill : Nat -> Int -> Buffer -> IO ()
+    fill Z _ _ = pure ()
+    fill (S k) idx buf = do
+      setInt32 buf (idx * 4) noWriteSentinel
+      fill k (idx + 1) buf
+
+ensureOutDir : String -> IO (Either String ())
+ensureOutDir dir = do
+  res <- createDir dir
+  case res of
+    Right () => pure (Right ())
+    Left FileExists => pure (Right ())
+    Left err => pure (Left ("cannot create output directory " ++ dir ++ ": " ++ show err))
+
+readVerifiedPostArrays :
+  String -> IO (Either String (m : UIRModule ** LinkedProof PhPostArrays UOp.ExtSym.noImports m))
+readVerifiedPostArrays path = do
+  Right buf <- runEitherT (readArtifact path Nothing)
+    | Left err => pure (Left (show err))
+  bs <- readBufferBytes buf
+  pure $ do
+    m <- mapFst show (decodeModule bs)
+    lp <- mapFst show (checkLinked PhPostArrays UOp.ExtSym.noImports m)
+    Right (m ** lp)
+
+writeTextFile : String -> String -> IO (Either String ())
+writeTextFile path content = do
+  Right () <- writeFile path content | Left err => pure (Left (show err))
+  pure (Right ())
+
+||| Prepare aligned dense `I32` input columns, a no-write `-1` sentinel output
+||| buffer, and the checked `addZeroBatchGraph` UIRM kernel for an explicit GPU
+||| profile. Does NOT claim or run physical dispatch (`PREPARED_UNRUN`).
+export
+prepareGpuAddZeroBatch :
+  (profile : GpuProfileId) -> (rev : Bits64) -> (inUirm, outDir : String) ->
+  IO (Either String String)
+prepareGpuAddZeroBatch profile rev inUirm outDir = do
+  Right (_ ** lp) <- readVerifiedPostArrays inUirm | Left err => pure (Left err)
+  Right batch <- pure (mapFst show (extractLinkedColumnBatch rev lp)) | Left err => pure (Left err)
+  let kern = addZeroBatchGraph batch.defCount
+      kmod = kernelModule kern []
+  Right _ <- pure (mapFst show (checkLinked PhPostArrays UOp.ExtSym.noImports kmod)) | Left err => pure (Left err)
+  Right () <- ensureOutDir outDir | Left err => pure (Left err)
+  let colCount = S batch.defCount
+      h2dBytes = expectedAddZeroH2dBytes batch.defCount
+      d2hBytes = expectedAddZeroD2hBytes batch.defCount
+      digHex   = hex16 (columnBatchDigest batch)
+  Right () <- writeInt32VectorFile (outDir ++ "/opTag.bin")     batch.opTag     colCount | Left err => pure (Left err)
+  Right () <- writeInt32VectorFile (outDir ++ "/intWidth.bin")  batch.intWidth  colCount | Left err => pure (Left err)
+  Right () <- writeInt32VectorFile (outDir ++ "/lhsRow.bin")    batch.lhsRow    colCount | Left err => pure (Left err)
+  Right () <- writeInt32VectorFile (outDir ++ "/rhsRow.bin")    batch.rhsRow    colCount | Left err => pure (Left err)
+  Right () <- writeInt32VectorFile (outDir ++ "/isZeroInt.bin") batch.isZeroInt colCount | Left err => pure (Left err)
+  Right () <- writeSentinelFile    (outDir ++ "/out.sentinel.bin") batch.defCount        | Left err => pure (Left err)
+  Right () <- writeBytesFile       (outDir ++ "/add_zero_batch.uirm") (encodeModule kmod) | Left err => pure (Left err)
+  let meta = unlines
+        [ "revision_id\t" ++ show rev
+        , "device_target\t" ++ show profile
+        , "row_count\t" ++ show batch.defCount
+        , "h2d_bytes\t" ++ show h2dBytes
+        , "d2h_bytes\t" ++ show d2hBytes
+        , "batch_digest\t" ++ digHex
+        , "schedule\tReqElement"
+        , "fp_contract\tstrict"
+        , "dispatch_status\tPREPARED_UNRUN" ]
+  Right () <- writeTextFile (outDir ++ "/batch-meta.tsv") meta | Left err => pure (Left err)
+  pure (Right ("PREPARED_UNRUN profile=" ++ show profile
+    ++ " rev=" ++ show rev
+    ++ " rows=" ++ show batch.defCount
+    ++ " h2d=" ++ show h2dBytes
+    ++ " d2h=" ++ show d2hBytes
+    ++ " batch_digest=" ++ digHex
+    ++ " dir=" ++ outDir
+    ++ " physical_dispatch=UNRUN"))
+
+||| Commit decoded physical GPU add-zero proposals strictly through the sealed
+||| `ValidatedAddZeroBatch` boundary and HB 05's shared checked editor
+||| (`resolveChainST` + `editCheckedBodies` + `checkRevision`). Zero CPU oracle.
+export
+commitGpuAddZeroBatch :
+  (inUirm, jobPath, receiptPath, outBinPath, outUirm : String) ->
+  IO (Either String String)
+commitGpuAddZeroBatch inUirm jobPath receiptPath outBinPath outUirm = do
+  Right (m ** lp) <- readVerifiedPostArrays inUirm | Left err => pure (Left err)
+  Right jobTxt <- readFile jobPath | Left err => pure (Left (show err))
+  Right job <- pure (mapFst show (parseExpectedJobTsv jobTxt)) | Left err => pure (Left err)
+  Right rcptTxt <- readFile receiptPath | Left err => pure (Left (show err))
+  Right receipt <- pure (mapFst show (parseRunnerReceipt job.revisionId job.rowCount job.batchDigest rcptTxt))
+    | Left err => pure (Left err)
+  let expectedOutBytes = cast {to = Int} (expectedAddZeroD2hBytes job.rowCount)
+  Right outBuf <- runEitherT (readArtifact outBinPath (Just expectedOutBytes))
+    | Left err => pure (Left (show err))
+  rawOut <- readInt32List outBuf job.rowCount
+  pureErr <- pure $ do
+    batch <- mapFst show (extractLinkedColumnBatch job.revisionId lp)
+    decoded <- mapFst show (decodeProposals batch rawOut)
+    validated <- mapFst show (validateProposalsForEditor lp job receipt batch decoded)
+    (outMod ** _) <- mapFst show (applyValidatedAddZero m lp validated)
+    Right (validatedCount validated, encodeModule outMod)
+  case pureErr of
+    Left err => pure (Left err)
+    Right (accepted, outBytes) => do
+      Right () <- writeBytesFile outUirm outBytes | Left err => pure (Left err)
+      pure (Right ("COMMITTED profile=" ++ show job.deviceTarget
+        ++ " rev=" ++ show job.revisionId
+        ++ " accepted=" ++ show accepted
+        ++ " out=" ++ outUirm))

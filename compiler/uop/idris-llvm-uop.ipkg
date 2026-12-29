@@ -27,4 +27,5 @@ modules
   , UOp.Pass.Test.Sweep.Clients.Contracts, UOp.Pass.Test.Sweep.Clients.Occurrences
   , UOp.Pass.Test.Sweep.Clients, UOp.Pass.Test
   , UOp.Emit.PTX.BlackwellTest
+  , UOp.Emit.GpuBatch.Oracle
   , UOp.Examples, UOp.BoundsCheck, UOp.Main
