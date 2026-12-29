@@ -568,7 +568,7 @@ public export
 data QueryRead : Type where
   ReadDefHit      : Name -> (owner : Maybe ModuleIdent) -> (digest : Maybe Digest) -> Visibility -> QueryRead
   ReadDefMiss     : Name -> QueryRead
-  ReadUserNameSet : UserName -> List Name -> QueryRead
+  ReadNameSet     : Name -> List Name -> QueryRead
   ReadVisibleNS   : Namespace -> Bool -> QueryRead
   ReadTypeHints   : Name -> List Name -> QueryRead
   ReadAutoHints   : List Name -> QueryRead

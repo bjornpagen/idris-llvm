@@ -10,11 +10,13 @@ import Idris.Syntax
 import Idris.Pretty
 
 import Data.Either
+import Data.List
 import Data.Nat
 import Data.String
 
 import Libraries.Data.List.Extra
 import Libraries.Data.NameMap
+import Libraries.Data.WithDefault
 import Libraries.Text.Distance.Levenshtein
 
 import Parser.Lexer.Pragma

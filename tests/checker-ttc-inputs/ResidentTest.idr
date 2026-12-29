@@ -15,6 +15,7 @@ import Core.Name.Namespace
 import Core.Options
 import Data.Buffer
 import Data.List
+import Data.List1
 import Data.SortedMap
 import Data.SortedSet
 import Data.String
@@ -23,6 +24,7 @@ import Idris.Resident
 import Idris.Snapshot
 import Idris.Syntax
 import Libraries.Data.NameMap as Names
+import Libraries.Data.WithDefault
 import System
 import System.Directory
 import System.File
@@ -525,15 +527,15 @@ main = do
         nmAmb2 = NS (nsOf [!(intern "OtherNS")]) nmAmb
         nmHintTgt = NS modNS (UN (Basic !(intern "HintTarget")))
         nmHintVal = NS modNS (UN (Basic !(intern "hintVal")))
-        un = Basic !(intern "dupSym")
     (_, readsMiss) <- withReadLog (lookupCtxtExact nmMiss (gamma !(get Ctxt)))
     (_, readsAmb)  <- withReadLog (lookupCtxtName nmAmb (gamma !(get Ctxt)))
+    (_, readsQual) <- withReadLog (lookupCtxtName nmAmb1 (gamma !(get Ctxt)))
     (_, readsVis)  <- withReadLog (queryVisibleNS (gamma !(get Ctxt)) modNS)
     (_, readsHint) <- withReadLog (do
       defsH <- get Ctxt
       ignore (queryTypeHints defsH nmHintTgt)
       queryAutoHints defsH)
-    let allReads = readsMiss ++ readsAmb ++ readsVis ++ readsHint
+    let allReads = readsMiss ++ readsAmb ++ readsQual ++ readsVis ++ readsHint
         dOk1 = MkSolutionDelta ia [] [] [] False
     -- Unchanged context + acyclic delta MUST pass
     Right () <- validateDeclGroup (MkDeclGroupProposal ep allReads (Just (MkGroupDelta ep [dOk1])))
@@ -544,11 +546,16 @@ main = do
     ignore (addDef nmMiss (mkDummyDef nmMiss))
     Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsMiss Nothing)
       | Right () => coreLift (die "FAIL(resident): invalidated ReadDefMiss was admitted!")
-    -- Overload set read invalidated after sibling adds `dupSym`
-    ignore (addDef nmAmb1 (mkDummyDef nmAmb1))
+    -- Adding `OtherNS.dupSym` invalidates unqualified `dupSym` but NOT qualified `ReadTest.dupSym`
     ignore (addDef nmAmb2 (mkDummyDef nmAmb2))
+    Right () <- validateDeclGroup (MkDeclGroupProposal ep readsQual Nothing)
+      | Left msg => coreLift (die ("FAIL(resident): qualified ReadNameSet falsely invalidated by OtherNS.dupSym: " ++ msg))
     Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsAmb Nothing)
-      | Right () => coreLift (die "FAIL(resident): invalidated ReadUserNameSet was admitted!")
+      | Right () => coreLift (die "FAIL(resident): invalidated unqualified ReadNameSet was admitted!")
+    -- Adding `ReadTest.dupSym` DOES invalidate qualified `ReadTest.dupSym`
+    ignore (addDef nmAmb1 (mkDummyDef nmAmb1))
+    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsQual Nothing)
+      | Right () => coreLift (die "FAIL(resident): invalidated qualified ReadNameSet was admitted!")
     -- Visibility read invalidated after `visibleNS` changes
     update Ctxt { gamma->visibleNS $= SortedMap.insert modNS () }
     Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsVis Nothing)

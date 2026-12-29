@@ -26,7 +26,9 @@ import Data.Either
 import Data.Fin
 import Data.IOArray
 import Data.List
-import Data.List.HasLength
+import Data.List1
+import Data.List
+import Data.List1.HasLength
 import Data.SortedMap
 import Data.String
 import Data.Nat
@@ -305,24 +307,6 @@ recordQuery ctxt q = case ctxt.readLog of
   Nothing  => pure ()
   Just ref => coreLift (modifyIORef ref { reads $= (:< q) })
 
-||| Run an action with a fresh read ledger, restoring any previous ledger on
-||| both success and failure, and replaying captured reads into any enclosing
-||| ledger so nested/memoized hits contribute every read they skipped.
-export
-withReadLog : {auto c : Ref Ctxt Defs} -> Core a -> Core (a, List QueryRead)
-withReadLog act = do
-  prev <- (.gamma.readLog) <$> get Ctxt
-  ref <- coreLift (newIORef (MkReadLedger [<]))
-  update Ctxt { gamma->readLog := Just ref }
-  res <- catch (Right <$> act) (\e => pure (Left e))
-  update Ctxt { gamma->readLog := prev }
-  captured <- (<>> []) . (.reads) <$> coreLift (readIORef ref)
-  whenJust prev $ \outer =>
-    coreLift (modifyIORef outer { reads $= (<>< captured) })
-  case res of
-    Left err => throw err
-    Right x  => pure (x, captured)
-
 export
 lookupBinding : Name -> (ctx : Context) -> Core (Maybe (Either GlobalDef (FileBinding ctx)))
 lookupBinding n ctx = do
@@ -358,7 +342,8 @@ lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactWith scope n ctxt
     = case getNameID n ctxt of
            Just idx => do
-             Just entry <- entryById idx ctxt | Nothing => recordQuery ctxt (ReadDefMiss n) $> Nothing
+             Just entry <- entryById idx ctxt | Nothing => do recordQuery ctxt (ReadDefMiss n)
+                                                                pure Nothing
              b <- readBinding ctxt (KeepsDecodedAt idx) entry
              let gd = either id snd b
                  (owner, dig) = case b of
@@ -367,7 +352,8 @@ lookupCtxtExactWith scope n ctxt
              recordQuery ctxt (ReadDefHit gd.fullname owner dig (collapseDefault gd.visibility))
              pure (returnDef scope gd)
            Nothing => do
-             Just entry <- lookupUnimported n ctxt | Nothing => recordQuery ctxt (ReadDefMiss n) $> Nothing
+             Just entry <- lookupUnimported n ctxt | Nothing => do recordQuery ctxt (ReadDefMiss n)
+                                                                   pure Nothing
              b <- readBinding ctxt KeepsPrivate entry
              let gd = either id snd b
                  (owner, dig) = case b of
@@ -399,7 +385,7 @@ lookupCtxtName' which n ctxt
            Just r =>
               do let ps = fromMaybe [] (lookup r (possibles ctxt))
                  res <- lookupPossibles IntMap.empty [] ps
-                 recordQuery ctxt (ReadUserNameSet r (map fst res))
+                 recordQuery ctxt (ReadNameSet n (map fst res))
                  pure res
   where
 
@@ -725,8 +711,8 @@ export
 data TreeOf : Body args -> CaseTree args -> Type where
   PendingTreeOf : TreeOf (PendingCase tree clauses) tree
   LiveTreeOf : TreeOf (LiveBody tree clauses) tree
-  StoredTreeOf : TreeOf (StoredBody roots clauses) (decodedTree roots)
-  FrozenTreeOf : TreeOf (FrozenBody roots clauses) (decodedRoots roots)
+  StoredTreeOf : TreeOf (StoredBody ts clauses) (decodedTree ts)
+  FrozenTreeOf : TreeOf (FrozenBody ts clauses) (decodedRoots ts)
 
 export total
 0 treeOfUnique : {0 body : Body args} -> {0 t1, t2 : CaseTree args} ->
@@ -1723,6 +1709,25 @@ addLocalHint hintn_in
     = do hintn <- toResolvedNames hintn_in
          update Ctxt { localHints $= insert hintn () }
 
+||| Run an action with a fresh read ledger, restoring any previous ledger on
+||| both success and failure, and replaying captured reads into any enclosing
+||| ledger so nested/memoized hits contribute every read they skipped.
+export
+withReadLog : {auto c : Ref Ctxt Defs} -> Core a -> Core (a, List QueryRead)
+withReadLog act = do
+  defs0 <- get Ctxt
+  let prev = defs0.gamma.readLog
+  ref <- coreLift (newIORef (MkReadLedger [<]))
+  update Ctxt { gamma->readLog := Just ref }
+  res <- catch (Right <$> act) (\e => pure (Left e))
+  update Ctxt { gamma->readLog := prev }
+  captured <- (<>> []) . (.reads) <$> coreLift (readIORef ref)
+  whenJust prev $ \outer =>
+    coreLift (modifyIORef outer { reads $= (<>< captured) })
+  case res of
+    Left err => throw err
+    Right x  => pure (x, captured)
+
 ||| Query namespace visibility while recording the positive or negative read.
 export
 queryVisibleNS : Context -> Namespace -> Core Bool
@@ -1754,13 +1759,17 @@ validateGroupReads : Defs -> List QueryRead -> Core (Either String ())
 validateGroupReads defs qs = checkAll ({ gamma->readLog := Nothing } defs) qs
   where
     sameNameSet : List Name -> List Name -> Bool
-    sameNameSet a b = sort a == sort b
+    sameNameSet a b = nub (sort a) == nub (sort b)
 
-    visibleCandidates : Context -> UserName -> List Name
-    visibleCandidates ctxt r =
-      let ps = fromMaybe [] (lookup r (possibles ctxt))
-      in mapMaybe (\(MkPossibleName _ fulln _) =>
-           if isNothing (lookup fulln (hidden ctxt)) then Just fulln else Nothing) ps
+    visibleCandidates : Context -> Name -> List Name
+    visibleCandidates ctxt qn =
+      case userNameRoot qn of
+        Nothing => []
+        Just r =>
+          let ps = fromMaybe [] (lookup r (possibles ctxt))
+          in mapMaybe (\(MkPossibleName spelled fulln _) =>
+               if matches qn spelled && isNothing (lookup fulln (hidden ctxt))
+                 then Just fulln else Nothing) ps
 
     checkOne : Defs -> QueryRead -> Core (Either String ())
     checkOne d (ReadDefMiss n) = do
@@ -1777,11 +1786,11 @@ validateGroupReads defs qs = checkAll ({ gamma->readLog := Nothing } defs) qs
       if curOwner == owner && curDig == dig && curVis == vis
         then pure (Right ())
         else pure (Left ("positive read invalidated: " ++ show n ++ " changed origin/digest/visibility"))
-    checkOne d (ReadUserNameSet un expected) =
-      let cur = visibleCandidates d.gamma un
+    checkOne d (ReadNameSet qn expected) =
+      let cur = visibleCandidates d.gamma qn
       in if sameNameSet cur expected
            then pure (Right ())
-           else pure (Left ("overload set read invalidated for " ++ show un))
+           else pure (Left ("overload set read invalidated for " ++ show qn))
     checkOne d (ReadVisibleNS ns expected) =
       if isJust (SortedMap.lookup ns d.gamma.visibleNS) == expected
         then pure (Right ())

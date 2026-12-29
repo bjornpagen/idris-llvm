@@ -17,6 +17,8 @@ import Core.Directory
 import Core.Identity
 import Data.Buffer
 import Data.Either
+import Data.List
+import Data.List1
 import Data.SortedMap
 import Data.SortedSet
 import Data.String

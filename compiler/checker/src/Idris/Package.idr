@@ -5,6 +5,8 @@ module Idris.Package
 import Core.Directory
 import Core.Unify
 
+import Data.List
+import Data.List1
 import Data.String
 
 import Parser.Lexer.Property
@@ -283,7 +285,7 @@ parseField fname (MkPkgTok (PKProp p _) start end :: ts) =
 parseField _ (MkPkgTok (PKIdent nm) s e :: ts) =
   pkgErr "Unrecognised property \{show nm}" (MkPkgTok (PKIdent nm) s e :: ts)
 parseField _ (MkPkgTok (PKDotIdent ps) s e :: ts) =
-  pkgErr "Unrecognised property \{show (last ps)}" (MkPkgTok (PKDotIdent ps) s e :: ts)
+  pkgErr "Unrecognised property \{show (List1.last ps)}" (MkPkgTok (PKDotIdent ps) s e :: ts)
 parseField _ ts = pkgErr "Expected end of file" ts
 
 parseFields : String -> SnocList DescField -> List PkgTok -> Either ParsingError (List DescField)

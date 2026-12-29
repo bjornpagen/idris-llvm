@@ -93,7 +93,7 @@ mutual
 
   export
   PrettyName nameT => Pretty (PTerm' nameT) where
-    prettyPrec d (PRef _ nm) = prettyOp (prettyNameRaw nm)
+    prettyPrec d (PRef _ nm) = Core.Name.prettyOp False (prettyNameRaw nm)
     prettyPrec d (NewPi (MkFCVal _ (MkPBinderScope binder scope))) =
       prettyPrec d binder <++> "->" <++> prettyPrec d scope
     prettyPrec d (Forall (MkFCVal _ (names, scope))) =

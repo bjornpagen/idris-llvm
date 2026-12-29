@@ -7,6 +7,8 @@ import Core.Env
 import Core.Termination
 import Core.UnifyState
 
+import Data.List1
+
 import Idris.Error
 import Idris.REPL.Opts
 import Idris.Syntax
