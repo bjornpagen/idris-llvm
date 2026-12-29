@@ -17,7 +17,6 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Carrier
 import UOp.Pass.Fold.Plan
-import UOp.Pass.FrameCycles.Transform
 import UOp.Pass.Inline.Graph
 import UOp.Pass.Tail.Loop
 import UOp.Typed

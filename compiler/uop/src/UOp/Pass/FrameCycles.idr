@@ -1,16 +1,14 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Interprocedural call-graph Tarjan SCC detection for non-tail recursive call
-||| cycles, thin sentinel-frame entry wrappers, return dispatchers
-||| (`__idr_ret_s<N>_r<M>`) with pure-continuation inlining, and cyclic SCC
-||| orchestration in flat O(1) `Linear.ST` (`STTables`).
+||| cycles, contiguous LIFO frame layout, capture binding, return dispatchers
+||| with pure-continuation inlining, and cyclic SCC lowering in `Linear.ST`.
 module UOp.Pass.FrameCycles
 
 import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.Nat
-import Data.Vect
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
@@ -20,17 +18,17 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.Inline.Graph
+import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
+import UOp.Pass.Inline.Graph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import public UOp.Pass.Tail.Loop
-import public UOp.Pass.FrameCycles.Transform
 
 %hide Prelude.(>>)
 %default total
 
--- Frame-cycle planning statistics
+-- Frame-cycle planning statistics, roles, and public spill/activation types
 
 public export
 record FrameStats where
@@ -48,16 +46,124 @@ Show FrameStats where
   show s = "FrameStats{cycles=" ++ show s.frameCyclesFound
         ++ ", frameOps=" ++ show s.frameOpsMarked ++ "}"
 
--- Keep restoration rights attached to the generated dispatcher, even
--- while removing inlined continuations and renumbering functions.
-plain : {0 table : LayoutTable} -> FnGraph -> Fragment table
-plain f = Built f [] []
-
-||| What a function is for in a component that uses the frame stack.
 public export
 data FrameRole = Direct | Overflow | Shadowed | Shared
 
--- BoundedCycleReceipt & verifyBoundedCycleST live in `UOp.Pass.Tail.Loop` (publicly re-exported).
+public export
+data SpillRole = Plain | Held Nat | Pinned | Via UOpId (List UOpId)
+
+public export
+data Continuation = Sentinel FnId | Inlined | Continue FnId
+
+public export
+slotMode : SpillRole -> OwnershipMode
+slotMode Pinned    = Borrow
+slotMode (Via _ _) = Borrow
+slotMode _         = Owned
+
+frameSizeAlign : LayoutTable -> Ty -> SizeAlign
+frameSizeAlign layouts = sizeAlignUsing (\sid => case findSum sid layouts of
+  Just si => case (si.repr, si.ctors) of
+    (SLZeroWord, [MkCtorLayout _ (CRAtomZero [])]) => MkSizeAlign 0 A1
+    (SLZeroWord, _) => MkSizeAlign 1 A1
+    _ => sumReprSizeAlign si.repr
+  Nothing => MkSizeAlign wordBytes A8)
+
+frameSize : LayoutTable -> Ty -> Nat
+frameSize layouts t = (frameSizeAlign layouts t).byteSize
+
+public export
+record Spill (0 table : LayoutTable) where
+  constructor Save
+  source : UOpId
+  offset : Nat
+  ty     : Ty
+  role   : SpillRole
+  0 aligned : MultipleOf (alignBytes (frameSizeAlign table ty).align) offset
+
+0 physical : {0 table : LayoutTable} -> Spill table -> FieldSlot
+physical (Save u off t _ aligned) =
+  MkFieldSlot u.ordinal off (frameSize table t) (frameSizeAlign table t).align
+              (isHeapDmpPtrWithReprs (\sid => map (.repr) (findSum sid table)) t) t aligned
+
+export
+record FrameLayout (0 table : LayoutTable) (0 cursor : Nat) where
+  constructor PackedFrame
+  tagOff : Nat
+  saved  : List (Spill table)
+  0 tagAligned : Aligned8 tagOff
+  0 valid : SlotsValid cursor tagOff (map (UOp.Pass.FrameCycles.physical {table}) saved)
+
+frameBytes : FrameLayout table 0 -> Nat
+frameBytes f = f.tagOff + wordBytes
+
+representable : FrameLayout table 0 -> Nat -> Bool
+representable f k =
+  let limit = widthSignBit W64 in cast (frameBytes f) < limit && cast k < limit
+
+export
+data Encoded : (0 f : FrameLayout table 0) -> (0 k : Nat) -> Type where
+  Fits : (0 ok : representable f k = True) -> Encoded f k
+
+encodeFrame : (f : FrameLayout table 0) -> (k : Nat) -> Maybe (Encoded f k)
+encodeFrame f k with (representable f k) proof ok
+  _ | False = Nothing
+  _ | True  = Just (Fits ok)
+
+public export
+record Activation (0 table : LayoutTable) where
+  constructor Activated
+  caller       : FnId
+  site         : UOpId
+  original     : FnId
+  callId       : UOpId
+  tag          : Nat
+  packet       : FrameLayout table 0
+  0 fits       : Encoded packet tag
+  dispatch     : FnId
+  arm          : RegionId
+  continuation : Continuation
+  stores       : List UOpId
+  loads        : List UOpId
+  actuals      : List UOpId
+  destinations : List (UOpId, UOpId)
+
+namespace Activation
+  export
+  (.fields) : {0 table : LayoutTable} -> Activation table -> List (Spill table)
+  (.fields) a = a.packet.saved
+
+  export
+  (.bytes) : {0 table : LayoutTable} -> Activation table -> Nat
+  (.bytes) a = frameBytes a.packet
+
+  export
+  (.tagOffset) : {0 table : LayoutTable} -> Activation table -> Nat
+  (.tagOffset) a = a.packet.tagOff
+
+public export
+record Fragment (0 table : LayoutTable) where
+  constructor Built
+  graph : FnGraph
+  pins  : List (UOpId, List UOpId)
+  via   : List (UOpId, (UOpId, List UOpId))
+
+plain : {0 table : LayoutTable} -> FnGraph -> Fragment table
+plain f = Built f [] []
+
+public export
+data FrameError
+  = BrokenFrame String VerifyError
+  | UnpaidFrame String OwnershipError
+  | FrameTooWide String
+  | MissingMember FnId
+
+export
+Show FrameError where
+  show (BrokenFrame fn err) = "@" ++ fn ++ ": " ++ show err
+  show (UnpaidFrame fn err) = "@" ++ fn ++ ": " ++ show err
+  show (FrameTooWide fn)    = fn ++ ": frame size or tag exceeds signed i64"
+  show (MissingMember i)    = "missing SCC member #" ++ show i
 
 export
 data FrameLoans : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 originalGraph : UIRModule) ->
@@ -86,7 +192,11 @@ export
   {0 credits : Counted table sigs originalGraph} -> FrameLoans table sigs originalGraph credits m -> m.roots = originalGraph.roots
 frameRoots (Delivered _ _ _ _ roots) = roots
 
--- Helpers
+public export
+nativeFastBudget : Nat
+nativeFastBudget = 192
+
+-- Private frame-lowering state, packer, and IR helpers
 
 visitST : (a -> ST s (Either e ())) -> List a -> ST s (Either e ())
 visitST _ [] = pure (Right ())
@@ -94,61 +204,174 @@ visitST step (x :: xs) = do
   Right () <- step x | Left err => pure (Left err)
   visitST step xs
 
+findNode : UOpId -> List UOpNode -> Maybe UOpNode
+findNode u = find (\n => n.nodeId == u)
+
+emitConstI64ST : STFnArena s -> RegionId -> Integer -> ST s UOpId
+emitConstI64ST arena r val =
+  appendFreshPureST arena (TInt W64 Signed) r [] (InstConst (CBits W64 Signed (maskBits W64 val)))
+
+emitFrameOpST : STFnArena s -> RegionId -> (ty : Ty) -> (fk : FrameKind) -> (field : Nat) ->
+                (xs : List UOpId) -> {auto 0 arity : frameArity fk = length xs} ->
+                {auto 0 result : Concludes (InstFrameOp fk field) ty} -> ST s UOpId
+emitFrameOpST arena r ty fk bytesOrOff srcs {arity} =
+  appendFreshStmtST arena ty r srcs (InstFrameOp fk bytesOrOff) {arity}
+
+emitSubI64ST : STFnArena s -> RegionId -> UOpId -> Nat -> ST s UOpId
+emitSubI64ST arena r lhs imm = do
+  cId <- emitConstI64ST arena r (cast imm)
+  appendFreshPureST arena (TInt W64 Signed) r [lhs, cId] (InstAlu AluSub)
+
+emitEmptyST : LayoutTable -> STFnArena s -> Ty -> ST s (Maybe UOpId)
+emitEmptyST _ arena TUnit = Just <$> appendFreshPureST arena TUnit rootId [] (InstConst CUnit)
+emitEmptyST table arena (TSum sid) = case findSum sid table of
+  Just si => case (si.repr, si.ctors) of
+    (SLZeroWord, [MkCtorLayout cid (CRAtomZero [])]) =>
+      Just <$> appendFreshPureST arena (TSum sid) rootId [] (InstConst (CAtom sid cid))
+    _ => pure Nothing
+  Nothing => pure Nothing
+emitEmptyST _ _ _ = pure Nothing
+
+withLoopInitST : STFnArena s -> RegionId -> Maybe ConstVal -> List UOpId -> ST s (List UOpId)
+withLoopInitST _ _ Nothing args = pure args
+withLoopInitST arena r (Just iCv) args = do
+  ic <- appendFreshPureST arena (constTy iCv) r [] (InstConst iCv)
+  pure (ic :: args)
+
+isCheapRematOp : UOpNode -> Bool
+isCheapRematOp nd =
+  if nd.ty == TBig then False
+  else case nd.instr of
+    InstWhere => True
+    InstCast cop => elem cop [CastZExt, CastSExt, CastTrunc, CastBitcast]
+    InstAlu aop  => elem aop [AluNeg, AluBitNot, AluNot, AluAdd, AluSub, AluAnd, AluOr, AluXor,
+                              AluShlU, AluShrU, AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe,
+                              AluMin, AluMax]
+    _ => False
+
+record CapMeta (0 table : LayoutTable) where
+  constructor MkCapMeta
+  capUid  : UOpId
+  capTy   : Ty
+  capMode : SpillRole
+  capSA   : SizeAlign
+  0 exact : capSA = frameSizeAlign table capTy
+
+prependCap : {0 table : LayoutTable} -> (0 cur : Nat) -> (m : CapMeta table) ->
+             (off : Nat) -> (0 after : LTE cur off) ->
+             (0 aligned : MultipleOf (alignBytes m.capSA.align) off) ->
+             FrameLayout table (off + m.capSA.byteSize) -> FrameLayout table cur
+prependCap cur (MkCapMeta u t mode _ Refl) off after aligned (PackedFrame end fields tagAligned valid) =
+  PackedFrame end (Save u off t mode aligned :: fields) tagAligned (SVCons after valid)
+
+packCapMetas : List (CapMeta table) -> (cur : Nat) -> (FrameLayout table cur, List (UOpId, Ty))
+packCapMetas [] cur =
+  (PackedFrame (alignUp cur A8) [] (alignUpAligned cur A8) (SVNil (alignUpGe cur A8)), [])
+packCapMetas (c :: cs) cur =
+  if c.capSA.byteSize == 0
+    then let (frame, empty) = packCapMetas cs cur in (frame, (c.capUid, c.capTy) :: empty)
+    else let off = alignUp cur c.capSA.align
+             (frame, empty) = packCapMetas cs (off + c.capSA.byteSize)
+         in (prependCap cur c off (alignUpGe cur c.capSA.align) (alignUpAligned cur c.capSA.align) frame, empty)
+
+savedDestination : Maybe (UOpId, UOpId) -> FrameLayout table 0 -> Maybe (List (UOpId, UOpId))
+savedDestination Nothing _ = Just []
+savedDestination (Just (root, current)) row =
+  let slots = map (\f => (f.source, f.role)) row.saved
+  in case (lookup root slots, lookup current slots) of
+    (Nothing, Nothing) => Just []
+    (Just (Held 1), Just (Held 1)) => Just [(root, current)]
+    _ => Nothing
+
+record SccMember (0 table : LayoutTable) where
+  constructor MkSccMember
+  self       : FnId
+  name       : String
+  framed     : FnId
+  overflow   : FnId
+  fast       : Maybe (FnId, Nat)
+  origParams : List (Ty, OwnershipMode)
+  retTy      : Ty
+  retLayout  : FrameLayout table 0
+  0 retFits  : Encoded retLayout 0
+  dispatcher : FnId
+  loopInit   : Maybe ConstVal
+
+record ContRec (0 table : LayoutTable) where
+  constructor MkContRec
+  tag          : Nat
+  retTy        : Ty
+  frame        : FrameLayout table 0
+  0 fits       : Encoded frame tag
+  contName     : String
+  resume       : FnId
+  original     : FnId
+  callId       : UOpId
+  destinations : List (UOpId, UOpId)
+
+canInline : ContRec table -> Bool
+canInline c = allList (\slot => case slot.role of Plain => True; _ => False) c.frame.saved
+
+record SaveSite (0 table : LayoutTable) where
+  constructor MkSaveSite
+  terminal : UOpId
+  actuals  : List UOpId
+  cont     : ContRec table
+  stores   : List UOpId
+
+savePin : SaveSite table -> (UOpId, List UOpId)
+savePin sv = (sv.terminal, sv.actuals)
+
+copySaveST : {0 table : LayoutTable} -> STMap UOpId s UOpId -> SaveSite table -> ST s (Either OwnershipError (SaveSite table))
+copySaveST names (MkSaveSite term actuals cont stores) = do
+  let copied = orMissing (`ErrUnverifiedCredit` CFMissingSuspensionSource) (lookupST names)
+  Right term' <- copied term | Left err => pure (Left err)
+  Right actuals' <- mapCheckedST copied actuals | Left err => pure (Left err)
+  map (map (MkSaveSite term' actuals' cont)) (mapCheckedST copied stores)
+
+record ReturnGroup (0 table : LayoutTable) (0 s : Type) where
+  constructor Returns
+  dispatcher : FnId
+  name       : String
+  retTy      : Ty
+  retLayout  : FrameLayout table 0
+  0 retFits  : Encoded retLayout 0
+  callers    : STRef s (List (SccMember table))
+  resumes    : STRef s (List (ContRec table, FnGraph))
+
 data FrameSlot : (0 table : LayoutTable) -> (0 sigs : Callees) -> Type where
-  Original : (g : FnGraph ** CallCredits table sigs g) -> FrameSlot table sigs
+  Original  : (g : FnGraph ** CallCredits table sigs g) -> FrameSlot table sigs
   Generated : Fragment table -> FrameSlot table sigs
 
 install : {0 table : LayoutTable} -> {0 sigs : Callees} -> STMap FnId s (FrameSlot table sigs) -> Fragment table -> ST s ()
 install fns row = insertST fns row.graph.fnId (Generated row)
 
-Entry : {0 table : LayoutTable} -> FnId -> ResultFrame table -> Type
-Entry dispatcher reply = Subset (SccMember table) (\m => (m.dispatcher = dispatcher, m.result = reply))
+inCycle : SM.SortedMap FnId (SccMember table) -> UOpNode -> Bool
+inCycle members n = case directCall n of
+  Just ct => isJust (SM.lookup ct.callee members)
+  Nothing => False
 
-record ReturnGroup (0 table : LayoutTable) (0 s : Type) where
-  constructor Returns
-  dispatcher : FnId
-  name : String
-  reply : ResultFrame table
-  callers : STRef s (List (Entry dispatcher reply))
-  resumes : STRef s (List (Subset (ContRec table) (\c => c.retTy = resultType reply), FnGraph))
+checkNoCycleCalls : SM.SortedMap FnId (SccMember table) -> FnGraph -> Either FrameError ()
+checkNoCycleCalls members fg = case find (inCycle members) fg.nodes of
+  Just n  => Left (BrokenFrame fg.fnName (ErrPhaseViolation PhPostFrames n.op n.nodeId))
+  Nothing => Right ()
 
-Results : LayoutTable -> Type -> Type
-Results table s = SM.SortedMap (Nat, Nat) (List (ReturnGroup table s))
-
-resultKey : Ty -> (Nat, Nat)
-resultKey ty = (tyTag ty, case ty of TSum sid => sid; _ => 0)
-
-matching : {0 table : LayoutTable} -> (ty : Ty) -> List (ReturnGroup table s) ->
-           Maybe (Subset (ReturnGroup table s) (\r => ty = resultType r.reply))
-matching ty [] = Nothing
-matching ty (r :: rs) = case decEqTy ty (resultType r.reply) of
-  Yes same => Just (Element r same)
-  No _ => matching ty rs
-
-ensureResultST : Nat -> STRef s (Bound Functions) -> (layouts : LayoutTable) -> STVec s (ReturnGroup layouts s) -> STRef s (Results layouts s) ->
-                 Ty -> ST s (Maybe (ReturnGroup layouts s))
-ensureResultST sccId next layouts vec index ty = do
-  known <- readSTRef index
-  let key = resultKey ty
-      rows = fromMaybe [] (SM.lookup key known)
-  case matching ty rows of
-    Just (Element r _) => pure (Just r)
+ensureResultST : Nat -> STRef s (Bound Functions) -> (layouts : LayoutTable) ->
+                 STVec s (ReturnGroup layouts s) -> Ty -> ST s (Maybe (ReturnGroup layouts s))
+ensureResultST sccId next layouts vec ty = do
+  rows <- toListSTVec vec
+  case find (\r => r.retTy == ty) rows of
+    Just r => pure (Just r)
     Nothing => do
-      let Just result = sentinel layouts ty | Nothing => pure Nothing
-      n <- lenSTVec vec
-      let row = Returns !(allotST next) ("__idr_ret_s" ++ show sccId ++ "_r" ++ show n) result !(newSTRef []) !(newSTRef [])
+      let res = if requiresCredit layouts ty then Held 1 else Plain
+          layout = fst (packCapMetas [MkCapMeta (fst (allot emptyBound)) ty res (frameSizeAlign layouts ty) Refl] 0)
+      Just ok <- pure (encodeFrame layout 0) | Nothing => pure Nothing
+      let row = Returns !(allotST next) ("__idr_ret_s" ++ show sccId ++ "_r" ++ show (length rows))
+                        ty layout ok !(newSTRef []) !(newSTRef [])
       ignore (pushSTVec vec row)
-      writeSTRef index (SM.insert key (row :: rows) known)
       pure (Just row)
 
--- 1. Entry wrapper: pushes sentinel frame (tag=0), calls `__fr`, loads return slot, pops sentinel
-
-||| Bounded native-stack fast-path budget for non-tail cycles.
-||| Covers balanced trees and typical compiler traversals on the hardware stack
-||| while keeping per-SCC native stack demand statically verified in `Driver`.
-public export
-nativeFastBudget : Nat
-nativeFastBudget = 192
+-- 1. Entry wrapper, bounded native trampoline, and bounded native worker
 
 canRunNativeFast : FnGraph -> Bool
 canRunNativeFast fg =
@@ -158,30 +381,40 @@ canRunNativeFast fg =
 
 buildEntryWrapperST : (table : LayoutTable) -> SccMember table -> ST s (Either FrameError (FnGraph, UOpId, List UOpId))
 buildEntryWrapperST table m = do
-  arena <- newEmptyFnArenaST m.overflow (maybe m.name (const (m.name ++ "__slow")) m.fast) (resultType m.result)
-  initArg <- case m.loopInit of
-    Nothing => pure (the (List UOpId) [])
-    Just iCv => do
-      ic <- appendFreshPureST arena (constTy iCv) rootId [] (InstConst iCv)
-      pure [ic]
-  Just (call, loads) <- callWorkerST table arena m initArg
-    | Nothing => pure (Left (FrameTooWide m.name))
-  pure (Right (!(freezeFnArenaST arena), call, loads))
+  arena <- newEmptyFnArenaST m.overflow (maybe m.name (const (m.name ++ "__slow")) m.fast) m.retTy
+  params <- mapListST (uncurry (freshArgST arena)) m.origParams
+  args <- withLoopInitST arena rootId m.loopInit (map argId params)
+  let bytes = frameBytes m.retLayout
+  base <- emitFrameOpST arena rootId (TInt W64 Signed) FramePush bytes []
+  zero <- emitConstI64ST arena rootId 0
+  mark <- emitFrameOpST arena rootId TUnit FrameFieldStore m.retLayout.tagOff [base, zero]
+  call <- appendFreshStmtST arena TUnit rootId args (InstCall m.framed)
+  mRes <- case m.retLayout.saved of
+    [] => map (map (\v => (v, []))) (emitEmptyST table arena m.retTy)
+    slot :: _ => do
+      v <- emitFrameOpST arena rootId slot.ty FrameFieldLoad slot.offset [base] {result = Refl}
+      pure (Just (v, [v]))
+  case mRes of
+    Nothing => pure (Left (FrameTooWide m.name))
+    Just (result, loads) => do
+      pop <- emitFrameOpST arena rootId TUnit FramePop bytes []
+      exit <- appendFreshTermST arena rootId [result] InstReturn
+      putRegionST arena (MkRegionNode rootId Nothing RgnFnBody params [] (base :: mark :: call :: loads ++ [pop]) exit)
+      pure (Right (!(freezeFnArenaST arena), call, loads))
 
--- The bounded native entry of a member. Its framed entry then takes the
--- calls that exceed the bound.
-buildFastTrampolineST : {0 table : LayoutTable} -> SccMember table -> FnId -> ST s FnGraph
+buildFastTrampolineST : SccMember table -> FnId -> ST s FnGraph
 buildFastTrampolineST m fast = do
-  arena <- newEmptyFnArenaST m.self m.name (resultType m.result)
-  params <- frameArgsST arena m.origParams
+  arena <- newEmptyFnArenaST m.self m.name m.retTy
+  params <- mapListST (uncurry (freshArgST arena)) m.origParams
   cId <- appendFreshPureST arena (TInt W32 Unsigned) rootId []
            (InstConst (CBits W32 Unsigned (maskBits W32 (cast nativeFastBudget))))
   tcId <- appendFreshTermST arena rootId (map argId params ++ [cId]) (InstTailCall fast)
   putRegionST arena (MkRegionNode rootId Nothing RgnFnBody params [] [] tcId)
   freezeFnArenaST arena
 
-buildFastWorker : (layouts : LayoutTable) -> FnGraph -> SccMember layouts -> NativeEntry -> SM.SortedMap FnId (SccMember layouts) -> Maybe FnGraph
-buildFastWorker layouts source m own members = do
+buildFastWorker : (layouts : LayoutTable) -> FnGraph -> SccMember layouts -> (FnId, Nat) ->
+                  SM.SortedMap FnId (SccMember layouts) -> Maybe FnGraph
+buildFastWorker layouts source m (ownWorker, ownGroup) members = do
   oldRoot <- fastRootRegion source
   let ([bId, swId, slowCallId, slowRetId, oneId, decId], capN) = allotAll 6 (definitionCapacity source)
       ([rEntry, rSlow], _) = allotAll 2 (regionCapacity source)
@@ -192,49 +425,43 @@ buildFastWorker layouts source m own members = do
       budgetArg = MkBlockArg bId (TInt W32 Unsigned) Owned
       entryRgn = MkRegionNode rEntry Nothing RgnFnBody (origArgs ++ [budgetArg]) [] [] swId
       swNode = (mkTermNode swId rEntry [bId] (InstSwitch [(0, rSlow)] rBody)).node
-      (slowRgn, slowNodes) =
+      emitTransfer : RegionId -> UOpId -> UOpId -> FnId -> List UOpId -> (List UOpNode, Maybe UOpId)
+      emitTransfer r callId retId tgt args =
         if avoidMustTail
-          then (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [slowCallId] slowRetId,
-                the (List UOpNode) [(mkStmtNode slowCallId source.retTy rSlow (map argId origArgs) (InstCall m.overflow) {result = Refl}).node,
-                 (mkTermNode slowRetId rSlow [slowCallId] InstReturn).node])
-          else (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [] slowCallId,
-                the (List UOpNode) [(mkTermNode slowCallId rSlow (map argId origArgs) (InstTailCall m.overflow)).node])
+          then ([(mkStmtNode callId source.retTy r args (InstCall tgt) {result = Refl}).node,
+                 (mkTermNode retId r [callId] InstReturn).node], Just callId)
+          else ([(mkTermNode callId r args (InstTailCall tgt)).node], Nothing)
+      (slowNodes, slowStmt) = emitTransfer rSlow slowCallId slowRetId m.overflow (map argId origArgs)
+      slowRgn = MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] (maybe [] pure slowStmt) (if avoidMustTail then slowRetId else slowCallId)
       oneNode = (mkPureNode oneId (TInt W32 Unsigned) rBody [] (InstConst (CBits W32 Unsigned 1))).node
       decNode = (mkPureNode decId (TInt W32 Unsigned) rBody [bId, oneId] (InstAlu AluSub)).node
       callee : UOpId -> FnId -> List UOpId -> (FnId, List UOpId)
       callee budget fn args = case SM.lookup fn members >>= (.fast) of
-        Just peer => if peer.group == own.group then (peer.worker, args ++ [budget]) else (fn, args)
+        Just (peerWorker, peerGroup) => if peerGroup == ownGroup then (peerWorker, args ++ [budget]) else (fn, args)
         Nothing => (fn, args)
-      (_, revBody, termCalls) := foldl (\(nxt, acc, terms), nd => case nd.instr of
+      (_, revBody, termCalls) = foldl (\(nxt, acc, terms), nd => case nd.instr of
         InstCall fn => (nxt, uncurry (retargetCall nd) (callee decId fn nd.src) :: acc, terms)
         InstTailCall fn =>
+          let (target, args) = callee (if avoidMustTail then decId else bId) fn nd.src in
           if avoidMustTail then
-            let (call, next) = allot nxt; (target, args) = callee decId fn nd.src
-            in (next, (mkTermNode nd.nodeId nd.home [call] InstReturn).node
-                      :: (mkStmtNode call source.retTy nd.home args (InstCall target) {result = Refl}).node :: acc,
-                SM.insert nd.nodeId call terms)
-          else (nxt, uncurry (retargetCall nd) (callee bId fn nd.src) :: acc, terms)
+            let (call, next) = allot nxt
+                (ns, _) = emitTransfer nd.home call nd.nodeId target args
+            in (next, reverseOnto ns acc, SM.insert nd.nodeId call terms)
+          else (nxt, uncurry (retargetCall nd) (target, args) :: acc, terms)
         _ => (nxt, nd :: acc, terms)) (capN, the (List UOpNode) [], SM.empty) source.nodes
       bodyNodes = reverse revBody
       usesDec = anyList (elem decId . (.src)) bodyNodes
       rewriteRgn : RegionNode -> RegionNode
       rewriteRgn rn =
-        let rn1 = case SM.lookup rn.term termCalls of
-              Nothing => rn
-              Just cid => { stmts $= (++ [cid]) } rn
+        let rn1 = maybe rn (\cid => { stmts $= (++ [cid]) } rn) (SM.lookup rn.term termCalls)
         in if rn1.rgnId == rBody
              then { parent := Just rEntry, kind := RgnSwitchArm, args := [] } rn1
              else rn1
-      extra = if usesDec
-                then (swNode :: slowNodes) ++ [oneNode, decNode]
-                else swNode :: slowNodes
-  Just (MkFnGraph own.worker (m.name ++ "__fast") source.retTy rEntry (extra ++ bodyNodes)
+      extra = if usesDec then (swNode :: slowNodes) ++ [oneNode, decNode] else swNode :: slowNodes
+  Just (MkFnGraph ownWorker (m.name ++ "__fast") source.retTy rEntry (extra ++ bodyNodes)
                   (entryRgn :: slowRgn :: map rewriteRgn source.regions))
 
--- 2. Pure single-region continuation inlining directly into return dispatcher switch arm
-
-findNode : UOpId -> List UOpNode -> Maybe UOpNode
-findNode u = find (\n => n.nodeId == u)
+-- 2. Pure single-region continuation inlining & return dispatcher
 
 tryInlinePureContST : RegionId -> List UOpId -> FnGraph -> STFnArena s ->
                        ST s (Either VerifyError (Maybe UOpId))
@@ -246,9 +473,6 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
   let Just exit = findNode root.term body | Nothing => pure (Left (ErrMissingNode root.term))
   let True = exit.op == OpTailCall && allList (\n => n.nodeId == root.term || floatingRecipe n) body
     | False => kept
-
-  -- Assign the whole body before resolving uses. Until every source is
-  -- mapped, no node enters the dispatcher.
   names <- fromListNatMap (definitionCapacity cfg) (zip root.params contArgs)
   forEachST body (numberValueST dfgArena.nextNode names . (.nodeId))
   scopes <- fromListNatMap (regionCapacity cfg) [(root.rgnId, rArm)]
@@ -256,65 +480,76 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
   forEachST code (putNodeST dfgArena)
   map (map Just) (orMissing ErrMissingNode (lookupST names) root.term)
 
--- 3. Return dispatcher `__idr_ret_s<sccId>_r<rtIdx>(vVal : Owned retTy) -> Unit`
-
-buildRetDispatcherST : {0 sigs : Callees} -> (table : LayoutTable) -> ReturnGroup table s -> STMap FnId s (FrameSlot table sigs) ->
-                       STNatMap s ReturnPoint -> STVec s (Activation table) -> ST s (Either FrameError (Fragment table))
+buildRetDispatcherST : {0 sigs : Callees} -> (table : LayoutTable) -> ReturnGroup table s ->
+                       STMap FnId s (FrameSlot table sigs) -> STNatMap s (FnId, RegionId, Continuation, List UOpId) ->
+                       STVec s (Activation table) -> ST s (Either FrameError (Fragment table))
 buildRetDispatcherST tbl group fns arms evidence = do
-  let result = group.reply
-      retTy = resultType result
+  let retTy = group.retTy
   conts <- map reverse (readSTRef group.resumes)
   dfgArena <- newEmptyFnArenaST group.dispatcher group.name TUnit
   arg <- freshArgST dfgArena retTy Owned
   let vVal = arg.argId
-  top <- beginDispatchST dfgArena
+  top <- emitFrameOpST dfgArena rootId (TInt W64 Signed) FrameTop 0 []
+  ptr <- emitSubI64ST dfgArena rootId top wordBytes
+  selTag <- emitFrameOpST dfgArena rootId (TInt W64 Signed) FrameFieldLoad 0 [ptr]
 
   -- Arm 0: external caller sentinel frame
   rSent <- allotST dfgArena.nextRgn
-  stores <- storeResultST dfgArena rSent top result vVal
+  stores <- case group.retLayout.saved of
+    [] => pure []
+    slot :: _ => do
+      base <- emitSubI64ST dfgArena rSent top (frameBytes group.retLayout)
+      store <- emitFrameOpST dfgArena rSent TUnit FrameFieldStore slot.offset [base, vVal]
+      pure [store]
   entries <- map reverse (readSTRef group.callers)
-  Right _ <- visitST (\(Element m _) => do
+  Right _ <- visitST (\m => do
     Right (wrapper, call, loads) <- buildEntryWrapperST tbl m | Left err => pure (Left err)
-    whenJustST m.fast (\native => install fns (plain !(buildFastTrampolineST m native.worker)))
+    whenJustST m.fast (\(fw, _) => install fns (plain !(buildFastTrampolineST m fw)))
     install fns (plain wrapper)
-    ignore (pushSTVec evidence (initialActivation m rSent vVal stores call loads))
+    ignore (pushSTVec evidence (Activated m.overflow call m.self call 0 m.retLayout m.retFits
+                                          m.dispatcher rSent (Sentinel m.framed) stores loads
+                                          (map (const vVal) stores) []))
     pure (Right ())) entries | Left err => pure (Left err)
-  uConst  <- emitConstUnitST dfgArena rSent
+  uConst <- appendFreshPureST dfgArena TUnit rSent [] (InstConst CUnit)
   sentRet <- appendFreshTermST dfgArena rSent [uConst] InstReturn
   putRegionST dfgArena (MkRegionNode rSent (Just rootId) RgnSwitchArm [] [] stores sentRet)
 
   -- Continuation arms
-  restored <- newSTRef []
-  Right contArms <- mapCheckedST (\(Element cr _, body) => do
+  restored <- newSTRef (the (List (UOpId, List UOpId)) [])
+  Right contArms <- mapCheckedST (\(cr, body) => do
     rArm <- allotST dfgArena.nextRgn
-    (loaded, pop, pins) <- restoreCapturesST dfgArena rArm top cr
+    let bytes = frameBytes cr.frame
+    base <- emitSubI64ST dfgArena rArm top bytes
+    pins <- newSTRef (the (List UOpId) [])
+    loaded <- mapListST (\slot => do
+      v <- emitFrameOpST dfgArena rArm slot.ty FrameFieldLoad slot.offset [base] {result = Refl}
+      whenST (slotMode slot.role == Borrow) (modifySTRef pins (v ::))
+      pure v) cr.frame.saved
+    pop <- emitFrameOpST dfgArena rArm TUnit FramePop bytes []
     let contArgs = loaded ++ [vVal]
     Right target <- ifST (canInline cr) (tryInlinePureContST rArm contArgs body dfgArena) (pure (Right Nothing))
       | Left err => pure (Left (BrokenFrame cr.contName err))
     (exit, action) <- case target of
-      Just t => do
-        deleteST fns cr.resume
-        pure (t, Inlined)
-      Nothing => do
-        t <- emitFrameTailCallST dfgArena rArm contArgs cr.resume
-        pure (t, Continue cr.resume)
+      Just t => deleteST fns cr.resume >> pure (t, Inlined)
+      Nothing => map (\t => (t, Continue cr.resume)) (appendFreshTermST dfgArena rArm contArgs (InstTailCall cr.resume))
     putRegionST dfgArena (MkRegionNode rArm (Just rootId) RgnSwitchArm [] [] (loaded ++ [pop]) exit)
-    modifySTRef restored (resumeAt exit pins)
-    insertST arms cr.tag (Arm group.dispatcher rArm action loaded)
+    pinList <- readSTRef pins
+    unlessST (null pinList) (modifySTRef restored ((exit, pinList) ::))
+    insertST arms cr.tag (group.dispatcher, rArm, action, loaded)
     pure (Right (cast cr.tag, rArm))) conts | Left err => pure (Left err)
 
   rDef <- allotST dfgArena.nextRgn
-  -- This edge is born after Perceus. It owns the result but cannot forward it.
   drops <- ifST (requiresCredit tbl retTy)
     (map (\u => [u]) (appendFreshStmtST dfgArena TUnit rDef [vVal] (InstDrop (dropKindForTy retTy))))
     (pure [])
   failure <- appendFreshTermST dfgArena rDef []
                (InstCrash CrashNoClauseMatched (MkLoc dfgArena.fnName 0 0))
   putRegionST dfgArena (MkRegionNode rDef (Just rootId) RgnSwitchArm [] [] drops failure)
-  finishDispatchST dfgArena top arg ((0, rSent) :: contArms) rDef
+  sw <- appendFreshTermST dfgArena rootId [selTag] (InstSwitch ((0, rSent) :: contArms) rDef)
+  putRegionST dfgArena (MkRegionNode rootId Nothing RgnFnBody [arg] [] [top, selTag] sw)
   pure (Right (Built !(freezeFnArenaST dfgArena) !(readSTRef restored) []))
 
--- 4. A closed accumulator loop can become the worker's entry.
+-- 3. Closed accumulator-loop peeling (keeps original UOpIds for CallCredits)
 
 peelAccumLoopInPlaceST : FnGraph -> ST s (FnGraph, Maybe ConstVal)
 peelAccumLoopInPlaceST fg = do
@@ -331,8 +566,6 @@ peelAccumLoopInPlaceST fg = do
   let InstConst literal = value.instr | _ => keep
   let True = value.ty == acc.argTy && isImmortalVal value && not (anyList (\n => n.op == OpHole) fg.nodes)
     | False => keep
-  -- Only a matched header needs the descendant sets. Keep original IDs:
-  -- call credits are indexed before peeling.
   regions <- loadRgnTblST fg.regions
   inside <- computeDescRgnsST regions fg.regions (regionCapacity fg) body
   defined <- newSTBitSet (definitionCapacity fg)
@@ -352,14 +585,52 @@ peelAccumLoopInPlaceST fg = do
       promote r = if r.rgnId == body then {parent := Nothing, kind := RgnFnBody} r else r
   pure ({ root := body, nodes := map retarget nodes, regions := map promote kept } fg, Just literal)
 
--- 5. Rewrite one cyclic SCC onto the contiguous LIFO frame stack
+-- 4. Capture classification, packing, and continuation splitting
 
--- Return rewriting changes instructions and spines only. Splitting uses
--- this same arena and the unchanged enclosing return scopes.
-rewriteFrReturnsST : {0 table : LayoutTable} -> SccMember table -> SM.SortedMap FnId (SccMember table) -> FnGraph -> ST s (Either FrameError (STFnArena s, STSet RegionId s))
+roleST : {0 sigs : Callees} -> STFnArena s -> Bound Definitions -> SplitReads table g -> CallCredits table sigs g ->
+         UOpId -> UOpId -> ST s (Either OwnershipError SpillRole)
+roleST arena cap reads ledger site u = do
+  let Right k = remainingCredit ledger site u | Left e => pure (Left e)
+  ifST (k > 0) (pure (Right (Held k))) $
+    ifST (readableAtSplit reads u) (pure (Right Pinned)) $ do
+      roots <- newSTRef []
+      err <- newSTRef (the (Maybe OwnershipError) Nothing)
+      let unbacked : UOpId -> OwnershipError
+          unbacked v = ErrUnverifiedCredit v CFMissingSuspensionSource
+          parents : UOpId -> ST s (Either OwnershipError (List UOpId))
+          parents v = map (maybe (Left (unbacked v)) (\ps => if null ps then Left (unbacked v) else Right ps))
+                          (map (map loanParents) (lookupNodeST arena v))
+      Right ps0 <- parents u | Left e => pure (Left e)
+      res <- visitOnceCheckedST cap ps0 (\v => do
+        Nothing <- readSTRef err | Just _ => pure []
+        let Right amount = remainingCredit ledger site v | Left e => writeSTRef err (Just e) >> pure []
+        ifST (amount > 0) (modifySTRef roots (v ::) >> pure []) $
+          ifST (readableAtSplit reads v) (pure []) $ do
+            Right ps <- parents v | Left e => writeSTRef err (Just e) >> pure []
+            pure ps)
+      case res of
+        Left bad => pure (Left (unbacked bad))
+        Right _ => do
+          Nothing <- readSTRef err | Just e => pure (Left e)
+          x :: xs <- readSTRef roots | [] => pure (Left (unbacked u))
+          pure (Right (Via x xs))
+
+rebindLoansST : STMap UOpId s UOpId -> FrameLayout table 0 ->
+                ST s (Either VerifyError (List (UOpId, (UOpId, List UOpId))))
+rebindLoansST names row = mapCheckedST bind (mapMaybe (\f => case f.role of Via x xs => Just (f.source, x, xs); _ => Nothing) row.saved)
+  where
+    bind : (UOpId, UOpId, List UOpId) -> ST s (Either VerifyError (UOpId, (UOpId, List UOpId)))
+    bind (v, x, xs) = do
+      let known = orMissing ErrMissingNode (lookupST names)
+      Right v' <- known v | Left e => pure (Left e)
+      Right x' <- known x | Left e => pure (Left e)
+      map (map (\xs' => (v', (x', xs')))) (mapCheckedST known xs)
+
+rewriteFrReturnsST : {0 table : LayoutTable} -> SccMember table -> SM.SortedMap FnId (SccMember table) -> FnGraph ->
+                     ST s (Either FrameError (STFnArena s, STSet RegionId s))
 rewriteFrReturnsST selfMem memMap frFg0 = do
-  arena   <- loadFnArenaST frFg0
-  rCap    <- readSTRef arena.nextRgn
+  arena <- loadFnArenaST frFg0
+  rCap <- readSTRef arena.nextRgn
   fnRetBS <- computeFnRetRgnsST arena.rgnMap frFg0.regions rCap
   Right _ <- visitST (\rn => do
     let rid = rn.rgnId
@@ -367,108 +638,84 @@ rewriteFrReturnsST selfMem memMap frFg0 = do
     Just tn <- lookupNodeST arena rn.term | Nothing => pure (Right ())
     case tn.instr of
       InstReturn => case tn.src of
-        v :: _ => do
-          putNodeST arena (mkTermNode rn.term rid [v] (InstTailCall selfMem.dispatcher)).node
-          pure (Right ())
-        [] => ifST (resultType selfMem.result == TUnit)
-          (do retArg <- emitConstUnitST arena rid
+        v :: _ => putNodeST arena (mkTermNode rn.term rid [v] (InstTailCall selfMem.dispatcher)).node >> pure (Right ())
+        [] => ifST (selfMem.retTy == TUnit)
+          (do retArg <- appendFreshPureST arena TUnit rid [] (InstConst CUnit)
               putNodeST arena (mkTermNode rn.term rid [retArg] (InstTailCall selfMem.dispatcher)).node
               pure (Right ()))
           (pure (Left (BrokenFrame frFg0.fnName (ErrMissingNode rn.term))))
       InstTailCall fn => case SM.lookup fn memMap of
         Just callee => do
-          newSrc <- case callee.loopInit of
-            Nothing => pure tn.src
-            Just iCv => do
-              ic <- appendFreshPureST arena (constTy iCv) rid [] (InstConst iCv)
-              pure (ic :: tn.src)
+          newSrc <- withLoopInitST arena rid callee.loopInit tn.src
           putNodeST arena (mkTermNode tn.nodeId rid newSrc (InstTailCall callee.framed)).node
           pure (Right ())
         Nothing => ifST (fn == selfMem.framed) (pure (Right ())) $ do
-          putNodeST arena (mkStmtNode tn.nodeId (resultType selfMem.result) rid tn.src (InstCall fn)).node
-          tcId <- emitFrameTailCallST arena rid [rn.term] selfMem.dispatcher
+          putNodeST arena (mkStmtNode tn.nodeId selfMem.retTy rid tn.src (InstCall fn)).node
+          tcId <- appendFreshTermST arena rid [rn.term] (InstTailCall selfMem.dispatcher)
           putRegionST arena ({ stmts := rn.stmts ++ [rn.term], term := tcId } rn)
           pure (Right ())
       _ => pure (Right ())) frFg0.regions | Left err => pure (Left err)
   pure (Right (arena, fnRetBS))
 
-inCycle : {0 table : LayoutTable} -> SM.SortedMap FnId (SccMember table) -> UOpNode -> Bool
-inCycle members n = case directCall n of
-  Just ct => isJust (SM.lookup ct.callee members)
-  Nothing => False
-
-splitOrderST : {0 table : LayoutTable} -> SM.SortedMap FnId (SccMember table) -> STFnArena s -> STSet RegionId s -> List RegionNode ->
-               ST s (Either VerifyError (List UOpId))
+splitOrderST : {0 table : LayoutTable} -> SM.SortedMap FnId (SccMember table) -> STFnArena s ->
+               STSet RegionId s -> List RegionNode -> ST s (Either VerifyError (List UOpId))
 splitOrderST members arena fnRet regions = do
   cap <- readSTRef arena.nextRgn
   loops <- computeInLoopRgnsST arena.rgnMap regions cap
   let regionAt = orMissing ErrMissingRegion (lookupRegionST arena)
-  pending <- newSTIdTable cap (the Nat 0)
-  users <- newSTNatMap cap
+  adj <- newSTIdTable cap (the (List RegionId) [])
   calls <- newSTNatMap cap
-  readySeeds <- newSTRef (the (List RegionId) [])
+  live <- newSTBitSet cap
+  selfErr <- newSTRef (the (Maybe RegionId) Nothing)
   Right _ <- visitST (\r => do
+    setBitST live r.rgnId
     Right nodes <- mapCheckedST (orMissing ErrMissingNode (lookupNodeST arena)) (r.term :: r.stmts)
       | Left err => pure (Left err)
     Right entered <- mapCheckedST regionAt (concatMap (\n => case n.instr of InstJump to => [to]; _ => []) nodes)
       | Left err => pure (Left err)
     Right owned <- mapCheckedST regionAt (map snd r.decls ++ concatMap childRegionsOfNode nodes)
       | Left err => pure (Left err)
-    -- The loop's declaration supplies the ownership edge. A backedge
-    -- to an active loop does not introduce another region to split.
-    let needs = filter ((/= RgnLoop) . (.kind)) entered ++ owned
-    forEachST needs (\child => consNatMap users child.rgnId r.rgnId)
-    writeIdTable pending r.rgnId (length needs)
+    let needs = map (.rgnId) (filter ((/= RgnLoop) . (.kind)) entered ++ owned)
+    whenST (elem r.rgnId needs) (writeSTRef selfErr (Just r.rgnId))
+    writeIdTable adj r.rgnId needs
     stage <- testBitST fnRet r.rgnId
     loop <- testBitST loops r.rgnId
     let cyclicCalls = if stage then filter (inCycle members) (drop 1 nodes) else []
     case (loop, cyclicCalls) of
       (True, n :: _) => pure (Left (ErrPhaseViolation PhPostFrames n.op n.nodeId))
       _ => do
-        -- A cut detaches the suffix, so split its later calls first.
         insertST calls r.rgnId (foldl (\us, n => n.nodeId :: us) [] cyclicCalls)
-        whenST (null needs) (modifySTRef readySeeds (r.rgnId ::))
         pure (Right ())) regions | Left err => pure (Left err)
-  order <- newSTRef []
-  seeds <- readSTRef readySeeds
-  Right readyView <- visitOnceCheckedST cap seeds (\rid => do
-    modifySTRef order (rid ::)
-    parents <- lookupNatMapOr users rid []
-    nexts <- newSTVec 4
-    forEachST parents (\p => do
-      modifyIdTable pending p pred
-      Just Z <- readIdTable pending p | _ => pure ()
-      ignore (pushSTVec nexts p))
-    toListSTVec nexts) | Left bad => pure (Left (ErrMissingRegion bad))
-  Right _ <- visitST (\r => map (\seen => if seen then Right () else Left (ErrCyclicRegionTree r.rgnId))
-                                (memberVisited readyView r.rgnId)) regions | Left err => pure (Left err)
-  map (map concat) (mapCheckedST (orMissing ErrMissingRegion (lookupST calls)) (reverse !(readSTRef order)))
+  Nothing <- readSTRef selfErr | Just bad => pure (Left (ErrCyclicRegionTree bad))
+  sccs <- idComponentsST adj
+  collect sccs []
+  where
+    collect : List (List RegionId) -> List UOpId -> ST s (Either VerifyError (List UOpId))
+    collect [] acc = pure (Right (reverse acc))
+    collect ([] :: rest) acc = collect rest acc
+    collect ([r] :: rest) acc = do
+      ifST !(testBitST live r)
+        (lookupNatMapOr calls r [] >>= \cs => collect rest (reverseOnto cs acc))
+        (collect rest acc)
+    collect ((r :: _ :: _) :: _) _ = pure (Left (ErrCyclicRegionTree r))
 
--- A tail in a value body still returns to this activation. Function
--- tails already target internal workers, so neither form of direct call
--- may re-enter this component through an original entry wrapper.
-record Finished (0 table : LayoutTable) (0 members : SM.SortedMap FnId (SccMember table)) where
-  constructor Closed
-  body : Fragment table
-  0 clear : find (inCycle members) body.graph.nodes = Nothing
-
-finish : {0 table : LayoutTable} -> (members : SM.SortedMap FnId (SccMember table)) -> Fragment table -> Either FrameError (Finished table members)
-finish members row with (find (inCycle members) row.graph.nodes) proof present
-  _ | Just n = Left (BrokenFrame row.graph.fnName (ErrPhaseViolation PhPostFrames n.op n.nodeId))
-  _ | Nothing = Right (Closed row present)
-
-data Pieces : (0 table : LayoutTable) -> (0 members : SM.SortedMap FnId (SccMember table)) -> (0 sites : List UOpId) -> Type where
-  Worker : Finished table members -> Pieces table members []
-  Resume : ContRec table -> Finished table members -> Pieces table members more -> Pieces table members (u :: more)
-
-splitAllST : {0 sigs : Callees} -> Nat -> Nat -> STRef s (Bound Functions) -> (layouts : LayoutTable) ->
+splitAllST : {0 sigs : Callees} -> Nat -> STRef s Nat -> STRef s (Bound Functions) -> (layouts : LayoutTable) ->
              (members : SM.SortedMap FnId (SccMember layouts)) ->
-             (source : FnGraph) -> CallCredits layouts sigs source -> SplitReads layouts source -> STFnArena s -> Fragment layouts ->
-             (sites : List UOpId) -> ST s (Either FrameError (Pieces layouts members sites))
-splitAllST _ _ _ _ members _ _ _ _ row [] = pure (map Worker (finish members row))
-splitAllST scc tag next layouts members source credit reads arena (Built fg grants via) (u :: us) = do
-  let broken : VerifyError -> ST s (Either FrameError (Pieces layouts members (u :: us)))
-      broken = pure . Left . BrokenFrame fg.fnName
+             (source : FnGraph) -> CallCredits layouts sigs source -> SplitReads layouts source ->
+             STFnArena s -> STVec s (ReturnGroup layouts s) -> STMap FnId s (FrameSlot layouts sigs) ->
+             STRef s (List (FnId, FrameRole)) -> FrameRole -> FnId -> STVec s (FnId, SaveSite layouts) ->
+             List (UOpId, (UOpId, List UOpId)) -> List (SaveSite layouts) ->
+             (sites : List UOpId) -> ST s (Either FrameError (Fragment layouts))
+splitAllST _ _ _ _ members _ _ _ _ arena _ _ _ _ framedId made via saves [] = do
+  workerFg <- freezeFnArenaST arena
+  case checkNoCycleCalls members workerFg of
+    Left e   => pure (Left e)
+    Right () => do
+      forEachST saves (\sv => ignore (pushSTVec made (framedId, sv)))
+      pure (Right (Built workerFg (map savePin saves) via))
+splitAllST scc counter next layouts members source credit reads arena groups fns roles common framedId made via saves (u :: us) = do
+  let broken : VerifyError -> ST s (Either FrameError (Fragment layouts))
+      broken = pure . Left . BrokenFrame arena.fnName
       stale = broken (ErrMissingNode u)
   Just call <- lookupNodeST arena u | Nothing => stale
   let InstCall fn = call.instr | _ => stale
@@ -478,9 +725,9 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
   let (before, after) = splitAtStatement i rn
   cap <- readSTRef arena.nextRgn
   size <- readSTRef arena.nextNode
+  liveNodes <- foldIdMap (\acc, _, n => n :: acc) [] arena.nodeMap
 
-  -- Number the reachable suffix by discovery, including outer joins
-  -- reached by jumps. Hold the actual immutable regions in that order.
+  -- Number reachable suffix including outer joins reached by jumps.
   putRegionST arena after
   foundIds <- filter (/= rn.rgnId) <$> collectReachableRegionsST nodeRefRegions cap arena.nodeMap arena.rgnMap rn.rgnId
   putRegionST arena rn
@@ -488,7 +735,6 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
   inside <- newSTBitSet cap
   forEachST foundIds (setBitST inside)
 
-  -- The enclosing lexical scopes become the continuation root.
   prior <- newSTBitSet size
   scopes <- newSTNatMap cap
   parents <- newSTRef (the (List RegionNode) [])
@@ -502,7 +748,7 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
   outer <- newSTRef rn.parent
   outerSeen <- newSTBitSet cap
   setBitST outerSeen rn.rgnId
-  whileFuelST (S (length fg.regions)) $ do
+  whileFuelST (S cap.size) $ do
     Just p <- readSTRef outer | Nothing => pure False
     ifST (p.ordinal >= cap.size) (pure False) $ do
       dup <- testBitST outerSeen p
@@ -515,25 +761,106 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
   Nothing <- readSTRef outer | Just lost => broken (ErrMissingRegion lost)
   spines <- readSTRef parents
 
-  -- Close the suffix under pure uses. The reverse edges and the initial
-  -- frontier are independent until the worklist starts draining.
   users <- newSTNatMap size
   defSeeds <- newSTVec 32
   forEachST (u :: after.term :: after.stmts) (\v => ignore (pushSTVec defSeeds v))
   forEachST regions (\r => forEachST r.params (\v => ignore (pushSTVec defSeeds v)))
-  forEachST fg.nodes (\n => do
+  forEachST liveNodes (\n => do
     whenST !(testBitST inside n.home) (ignore (pushSTVec defSeeds n.nodeId))
     whenST (floatingRecipe n && n.op /= OpConst) $
       unlessST !(testBitST prior n.nodeId) (indexReaders users n))
   dSeeds <- toListSTVec defSeeds
   Right localDefs <- visitOnceCheckedST size dSeeds (\v => lookupNatMapOr users v [])
     | Left bad => broken (ErrMissingNode bad)
-  Right inputs <- bindCapturesST scc tag next layouts source credit reads arena call prior localDefs spines fg.nodes
-    | Left err => pure (Left err)
-  let BoundCaptures recordAt dest names params aliases prelude body = inputs
 
-  -- Reserve the entire destination namespace before resolving forward
-  -- edges. No partially relocated node or region enters the new graph.
+  -- Capture classification & packing
+  let original = source.fnName
+      site = call.nodeId
+  capBS <- newSTBitSet size
+  captures <- newSTRef (the (List UOpId) [])
+  constBS <- newSTBitSet size
+  needsViews <- newSTRef False
+  let capture : UOpId -> ST s ()
+      capture v = do
+        False <- memberVisited localDefs v | True => pure ()
+        False <- testBitST capBS v | True => pure ()
+        sn <- lookupNodeST arena v
+        ifST (maybe False isImmortalVal sn) (setBitST constBS v) $ do
+          setBitST capBS v
+          ifST (maybe False (\n => n.op == OpArrayView) sn)
+            (writeSTRef needsViews True)
+            (modifySTRef captures (v ::))
+  forEachST liveNodes (\nd => do
+    inTd <- memberVisited localDefs nd.nodeId
+    whenST (inTd && nd.nodeId /= site) (forEachST nd.src capture))
+  let spine = concatMap (.stmts) spines
+  views <- ifST !(readSTRef needsViews) (do
+    needed <- newSTRef (the (List UOpNode) [])
+    forEachST (reverse spine) (\v => do
+      True <- testBitST capBS v | False => pure ()
+      Just n <- lookupNodeST arena v | Nothing => pure ()
+      let InstArrayView _ = n.instr | _ => pure ()
+      forEachST n.src capture
+      modifySTRef needed (n ::))
+    readSTRef needed) (pure [])
+  statics <- staticDependencies (lookupNodeST arena) constBS spine
+  let prelude = statics ++ views
+
+  rematBS <- newSTBitSet size
+  let constant : UOpId -> ST s Bool
+      constant v = map (maybe False (\sn => sn.op == OpConst && isImmortalVal sn)) (lookupNodeST arena v)
+      available : UOpId -> ST s Bool
+      available v = do
+        False <- memberVisited localDefs v | True => pure True
+        False <- testBitST capBS v | True => pure True
+        constant v
+  kept <- foldListST (\ks, v => do
+    False <- testBitST prior v | True => pure (v :: ks)
+    Just n <- lookupNodeST arena v | Nothing => pure (v :: ks)
+    let True = isCheapRematOp n && not (requiresCredit layouts n.ty) && frameSize layouts n.ty > 0
+      | False => pure (v :: ks)
+    True <- allListST available n.src | False => pure (v :: ks)
+    setBitST rematBS v
+    forEachST n.src (\w => whenST !(constant w) (setBitST constBS w))
+    pure ks) [] !(readSTRef captures)
+  Right rawMetas <- mapCheckedST (\v => do
+    Just t <- lookupValueTyST arena.nodeMap arena.argMap v
+      | Nothing => pure (Left (BrokenFrame original (ErrMissingNode v)))
+    Right role <- ifST (requiresCredit layouts t)
+                    (roleST arena size reads credit site v) (pure (Right Plain))
+      | Left err => pure (Left (UnpaidFrame original err))
+    pure (Right (MkCapMeta v t role (frameSizeAlign layouts t) Refl))) kept
+    | Left err => pure (Left err)
+  let (frame, unitCaps) = packCapMetas (partitionByAlign (\m => m.capSA.align) rawMetas) 0
+  tag <- readSTRef counter
+  let nextTag = S tag
+  let Just fits = encodeFrame frame nextTag
+    | Nothing => pure (Left (FrameTooWide arena.fnName))
+  let contName = "__idr_cont_s" ++ show scc ++ "_k" ++ show nextTag
+  resume <- allotST next
+  dest <- newEmptyFnArenaST resume contName TUnit
+  names <- newSTNatMap size
+  let param : UOpId -> Ty -> OwnershipMode -> ST s BlockArg
+      param v t mode = do
+        arg <- freshArgST dest t mode
+        insertST names v arg.argId
+        pure arg
+  captured <- mapListST (\slot => param slot.source slot.ty (slotMode slot.role)) frame.saved
+  result <- param site call.ty Owned
+  Right aliases <- rebindLoansST names frame | Left err => broken err
+  let Just destPairs = savedDestination (workerPair source) frame
+    | Nothing => pure (Left (UnpaidFrame original (ErrUnverifiedCredit site CFBrokenFrameDestination)))
+  Right _ <- mapCheckedST (\(v, t) => do
+    Just cNew <- emitEmptyST layouts dest t | Nothing => pure (Left (FrameTooWide original))
+    insertST names v cNew
+    pure (Right ())) unitCaps | Left err => pure (Left err)
+  tailNodes <- filterListST (\nd => do
+    False <- memberVisited localDefs nd.nodeId | True => pure (nd.nodeId /= site)
+    ifST (nd.op == OpConst) (testBitST constBS nd.nodeId) (testBitST rematBS nd.nodeId)) liveNodes
+  let body = prelude ++ tailNodes
+      recordAt = MkContRec nextTag call.ty frame fits contName resume source.fnId site destPairs
+
+  -- Relocate suffix and clone outer multi-pred RgnJoins + their save sites.
   forEachST regions (numberValueST dest.nextRgn scopes . (.rgnId))
   forEachST regions (\r => forEachST r.args (numberValueST dest.nextNode names . argId))
   imports <- filterListST (testBitST inside . snd) (concatMap (.decls) spines)
@@ -546,58 +873,59 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
     | Left err => broken err
   Right suffix <- relocateRegionST names scopes ({ args := [], parent := Nothing } after)
     | Left err => broken err
-  moved <- filterListST (containsST names . fst . terminalGrant) grants
-  Right copied <- mapCheckedST (copyGrantST names) moved | Left err => pure (Left (UnpaidFrame source.fnName err))
+  moved <- filterListST (containsST names . (.terminal)) saves
+  Right copied <- mapCheckedST (copySaveST names) moved | Left err => pure (Left (UnpaidFrame source.fnName err))
   forEachST code (putNodeST dest)
-  let offset = length stmts
-      start = MkRegionNode rootId Nothing RgnFnBody params (map (offset,) imported) stmts suffix.term
+  let start = MkRegionNode rootId Nothing RgnFnBody (captured ++ [result]) (map (length stmts,) imported) stmts suffix.term
   putRegionST dest (appendRegion start suffix)
   forEachST children (putRegionST dest)
   resumed <- freezeFnArenaST dest
+  case checkNoCycleCalls members resumed of
+    Left e => pure (Left e)
+    Right () => do
+      let contFrag = Built resumed (map savePin copied) aliases
+      allGroups <- toListSTVec groups
+      let Just target = find (\g => g.retTy == recordAt.retTy) allGroups
+        | Nothing => pure (Left (UnpaidFrame recordAt.contName (ErrUnverifiedCredit recordAt.callId CFInvalidFrameRoute)))
+      modifySTRef target.resumes ((recordAt, resumed) ::)
+      install fns contFrag
+      forEachST copied (\sv => ignore (pushSTVec made (resume, sv)))
+      unlessST (resume == framedId) (modifySTRef roles ((resume, common) ::))
+      writeSTRef counter nextTag
 
-  -- Remove only owned regions. An outer join reached by a jump remains
-  -- in the caller, even though it also appears in the continuation.
-  remSeeds <- newSTVec 16
-  let pushOwned : STVec s RegionId -> List (Nat, RegionId) -> List UOpId -> ST s ()
-      pushOwned dst ds us = do
-        forEachST ds (\(_, cr) => ignore (pushSTVec dst cr))
-        forEachST us (\v =>
-          whenJustST !(lookupNodeST arena v) (\nd =>
-            forEachST (childRegionsOfNode nd) (\cr => ignore (pushSTVec dst cr))))
-  pushOwned remSeeds rn.decls (after.term :: after.stmts)
-  rSeeds <- toListSTVec remSeeds
-  Right removedView <- visitOnceCheckedST cap rSeeds (\rid => do
-    nexts <- newSTVec 8
-    whenJustST !(lookupRegionST arena rid) (\r => pushOwned nexts r.decls (r.term :: r.stmts))
-    deleteRegionST arena rid
-    toListSTVec nexts) | Left bad => broken (ErrMissingRegion bad)
-  (stores, saved) <- saveCapturesST arena rn.rgnId recordAt callee call.src
-  putRegionST arena ({ decls := [], stmts := before.stmts ++ stores, term := fst (terminalGrant saved) } rn)
-  forEachST fg.nodes (\n => do
-    False <- memberVisited removedView n.home | True => deleteNodeST arena n.nodeId
-    True <- memberVisited localDefs n.nodeId | False => pure ()
-    unlessST !(testBitST inside n.home) (deleteNodeST arena n.nodeId))
-  updated <- freezeFnArenaST arena
-  kept <- filterListST (containsST arena.nodeMap . fst . terminalGrant) grants
-  let Right cont = finish members (Built resumed copied aliases) | Left e => pure (Left e)
-  Right tail <- splitAllST scc (S tag) next layouts members source credit reads arena (Built updated (saved :: kept) via) us
-    | Left e => pure (Left e)
-  pure (Right (Resume recordAt cont tail))
-
-installST : {0 table : LayoutTable} -> {0 members : SM.SortedMap FnId (SccMember table)} ->
-            {0 todo : List UOpId} -> (Fragment table -> ST s ()) -> Results table s -> Nat -> Pieces table members todo -> ST s (Either FrameError Nat)
-installST add _ next (Worker worker) = do
-  add worker.body
-  pure (Right next)
-installST add index next (Resume row cont rest) = do
-  let Just (Element target same) = matching row.retTy (fromMaybe [] (SM.lookup (resultKey row.retTy) index))
-    | Nothing => pure (Left (UnpaidFrame row.contName (ErrUnverifiedCredit row.callId CFInvalidFrameRoute)))
-  modifySTRef target.resumes ((Element row same, cont.body.graph) ::)
-  add cont.body
-  installST add index (S next) rest
+      -- Remove only owned regions; outer joins reached by jumps stay in the caller.
+      remSeeds <- newSTVec 16
+      let pushOwned : STVec s RegionId -> List (Nat, RegionId) -> List UOpId -> ST s ()
+          pushOwned dst ds qs = do
+            forEachST ds (\(_, cr) => ignore (pushSTVec dst cr))
+            forEachST qs (\v =>
+              whenJustST !(lookupNodeST arena v) (\nd =>
+                forEachST (childRegionsOfNode nd) (\cr => ignore (pushSTVec dst cr))))
+      pushOwned remSeeds rn.decls (after.term :: after.stmts)
+      rSeeds <- toListSTVec remSeeds
+      Right removedView <- visitOnceCheckedST cap rSeeds (\rid => do
+        nexts <- newSTVec 8
+        whenJustST !(lookupRegionST arena rid) (\r => pushOwned nexts r.decls (r.term :: r.stmts))
+        deleteRegionST arena rid
+        toListSTVec nexts) | Left bad => broken (ErrMissingRegion bad)
+      fpId <- emitFrameOpST arena rn.rgnId (TInt W64 Signed) FramePush (frameBytes frame) []
+      storeIds <- mapListST (\slot =>
+        emitFrameOpST arena rn.rgnId TUnit FrameFieldStore slot.offset [fpId, slot.source]) frame.saved
+      tagC <- emitConstI64ST arena rn.rgnId (cast nextTag)
+      tagSt <- emitFrameOpST arena rn.rgnId TUnit FrameFieldStore frame.tagOff [fpId, tagC]
+      tailArgs <- withLoopInitST arena rn.rgnId callee.loopInit call.src
+      tcId <- appendFreshTermST arena rn.rgnId tailArgs (InstTailCall callee.framed)
+      let saved = MkSaveSite tcId (map (.source) frame.saved) recordAt storeIds
+      putRegionST arena ({ decls := [], stmts := before.stmts ++ (fpId :: storeIds ++ [tagSt]), term := tcId } rn)
+      forEachST liveNodes (\n => do
+        False <- memberVisited removedView n.home | True => deleteNodeST arena n.nodeId
+        True <- memberVisited localDefs n.nodeId | False => pure ()
+        unlessST !(testBitST inside n.home) (deleteNodeST arena n.nodeId))
+      keptSaves <- filterListST (containsST arena.nodeMap . (.terminal)) saves
+      splitAllST scc counter next layouts members source credit reads arena groups fns roles common framedId made via (saved :: keptSaves) us
 
 nativeEntriesST : {0 sigs : Callees} -> STRef s (Bound Functions) -> List (g : FnGraph ** CallCredits table sigs g) ->
-                  ST s (SM.SortedMap FnId NativeEntry)
+                  ST s (SM.SortedMap FnId (FnId, Nat))
 nativeEntriesST next cycle = do
   let eligible = indexFrom 0 (mapMaybe (\(g ** _) => if canRunNativeFast g then Just g else Nothing) cycle)
       count = length eligible
@@ -607,39 +935,33 @@ nativeEntriesST next cycle = do
   forEachST eligible (\(i, g) =>
     writeIdTable adj i (mapMaybe (\n => directCall n >>= \ct => SM.lookup ct.callee place) g.nodes))
   forEachST (indexFrom 0 !(strongComponentsST adj)) (\(k, comp) => case comp of
-    [i] => do
-      peers <- readIdTableOr adj i []
-      whenST (elem i peers) (writeIdTable groups i (Just k))
-    _ => forEachST comp (\i => writeIdTable groups i (Just k)))
+    [i] => whenST (elem i !(readIdTableOr adj i [])) (writeIdTable groups i (Just k))
+    _   => forEachST comp (\i => writeIdTable groups i (Just k)))
   foldListST (\entries, (i, g) => do
     Just (Just k) <- readIdTable groups i | _ => pure entries
-    worker <- allotST next
-    pure (SM.insert g.fnId (InGroup worker k) entries)) SM.empty eligible
+    pure (SM.insert g.fnId (!(allotST next), k) entries)) SM.empty eligible
 
-lowerCyclicSccST : {0 sigs : Callees} -> Nat -> (layouts : LayoutTable) -> List (g : FnGraph ** CallCredits layouts sigs g) ->
-                   STRef s (Bound Functions) -> STMap FnId s (FrameSlot layouts sigs) -> STRef s (List (FnId, FrameRole)) -> STVec s (Activation layouts) ->
+lowerCyclicSccST : {0 sigs : Callees} -> Nat -> (layouts : LayoutTable) ->
+                   List (g : FnGraph ** CallCredits layouts sigs g) ->
+                   STRef s (Bound Functions) -> STMap FnId s (FrameSlot layouts sigs) ->
+                   STRef s (List (FnId, FrameRole)) -> STVec s (Activation layouts) ->
                    ST s (Either FrameError Nat)
 lowerCyclicSccST sccId layouts cycle next fns roles evidence = do
-  results   <- newSTVec 4
-  registry  <- newSTRef SM.empty
+  results <- newSTVec 4
   native <- nativeEntriesST next cycle
   Right members <- mapCheckedST (\paid@(fg ** _) => do
     framed <- allotST next
     (frPeeled, mInit) <- peelAccumLoopInPlaceST ({ fnId := framed, fnName $= (++ "__fr"), retTy := TUnit } fg)
-    Just group <- ensureResultST sccId next layouts results registry fg.retTy
+    Just group <- ensureResultST sccId next layouts results fg.retTy
       | Nothing => pure (Left (FrameTooWide fg.fnName))
     let fast = SM.lookup fg.fnId native
     overflow <- maybe (pure fg.fnId) (const (allotST next)) fast
-    let entry : Entry group.dispatcher group.reply
-        entry = Element (MkSccMember fg.fnId fg.fnName framed overflow fast fg.params group.reply group.dispatcher mInit)
-                        (Refl, Refl)
-    let Element mem _ = entry
-    modifySTRef group.callers (entry ::)
+    let mem = MkSccMember fg.fnId fg.fnName framed overflow fast fg.params group.retTy group.retLayout group.retFits group.dispatcher mInit
+    modifySTRef group.callers (mem ::)
     whenJustST fast (\_ => modifySTRef roles ((framed, Shadowed) ::) >> modifySTRef roles ((overflow, Overflow) ::))
     pure (Right (mem, frPeeled, paid))) cycle | Left err => pure (Left err)
   let memMap = SM.fromList (map (\(mem, _, _) => (mem.self, mem)) members)
       common = if allList (\(mem, _, _) => isJust mem.fast) members then Shadowed else Shared
-  index <- readSTRef registry
   made <- newSTVec 4
   counter <- newSTRef 0
   Right _ <- visitST (\(mem, fr, (source ** credit)) => do
@@ -647,19 +969,13 @@ lowerCyclicSccST sccId layouts cycle next fns roles evidence = do
     worker <- freezeFnArenaST arena
     Right order <- splitOrderST memMap arena returns worker.regions
       | Left err => pure (Left (BrokenFrame worker.fnName err))
-    tag <- readSTRef counter
-    let start : (sites : List UOpId) -> ST s (Either FrameError (Pieces layouts memMap sites))
-        start [] = pure (map Worker (finish memMap (plain worker)))
-        start sites = splitAllST sccId tag next layouts memMap source credit (prepareSplit layouts source) arena (plain worker) sites
-    Right code <- start order | Left err => pure (Left err)
-    let add : Fragment layouts -> ST s ()
-        add row = do
-          install fns row
-          unlessST (null row.loans) (ignore (pushSTVec made row))
-          unlessST (row.graph.fnId == mem.framed) (modifySTRef roles ((row.graph.fnId, common) ::))
-    Right issued <- installST add index tag code | Left err => pure (Left err)
-    map Right (writeSTRef counter issued)) members
-    | Left err => pure (Left err)
+    Right wFrag <- case order of
+      [] => pure (map (const (plain worker)) (checkNoCycleCalls memMap worker))
+      sites => splitAllST sccId counter next layouts memMap source credit (prepareSplit layouts source)
+                          arena results fns roles common mem.framed made [] [] sites
+      | Left err => pure (Left err)
+    install fns wFrag
+    pure (Right ())) members | Left err => pure (Left err)
   count <- readSTRef counter
   arms <- newSTNatMap (S count)
   rows <- toListSTVec results
@@ -672,11 +988,13 @@ lowerCyclicSccST sccId layouts cycle next fns roles evidence = do
     let Just fw = buildFastWorker layouts source mem own memMap
       | Nothing => pure (Left (BrokenFrame mem.name (ErrMissingRegion source.root)))
     map Right (install fns (plain fw))) members | Left err => pure (Left err)
-  Right _ <- visitST (\row =>
-    visitST (\grant => do
-      Right act <- activationST arms row.graph.fnId grant
-        | Left err => pure (Left (UnpaidFrame row.graph.fnName err))
-      map Right (ignore (pushSTVec evidence act))) row.loans) !(toListSTVec made) | Left err => pure (Left err)
+  Right _ <- visitST (\(ownerFn, sv) => do
+    Just (disp, armRgn, action, reads) <- lookupST arms sv.cont.tag
+      | Nothing => pure (Left (UnpaidFrame (show ownerFn) (ErrUnverifiedCredit sv.terminal CFInvalidFrameRoute)))
+    ignore (pushSTVec evidence (Activated ownerFn sv.terminal sv.cont.original sv.cont.callId sv.cont.tag
+                                          sv.cont.frame sv.cont.fits disp armRgn action sv.stores reads
+                                          sv.actuals sv.cont.destinations))
+    pure (Right ())) !(toListSTVec made) | Left err => pure (Left err)
   pure (Right count)
 
 public export

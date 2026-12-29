@@ -39,7 +39,7 @@ modules
   , UOp.Pass.Perceus
   , UOp.Pass.ExpandReuse.Ledger, UOp.Pass.ExpandReuse, UOp.Pass.Tail.Loop
   , UOp.Pass.Destination, UOp.Pass.Tail.Trmc, UOp.Pass.Tail.Progress, UOp.Pass.Tail, UOp.Pass.Fold.State
-  , UOp.Pass.Fold.Worker, UOp.Pass.Fold.Plan, UOp.Pass.Counted, UOp.Pass.FrameCycles.Transform
+  , UOp.Pass.Fold.Worker, UOp.Pass.Fold.Plan, UOp.Pass.Counted
   , UOp.Pass.FrameCycles, UOp.Pass.FrameCredits
   , UOp.Pass.DirectResult.Transfer, UOp.Pass.DirectResult.Certificate, UOp.Pass.DirectResult
   , UOp.Pass.Pipeline

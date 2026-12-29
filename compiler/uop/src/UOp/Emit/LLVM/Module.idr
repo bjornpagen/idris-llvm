@@ -26,7 +26,6 @@ import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Shard
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Emit.Stack
 import UOp.Typed

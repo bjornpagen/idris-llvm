@@ -631,6 +631,7 @@ data BodyTx : (0 s : Type) -> (0 ph : Phase) -> (0 ds : Declarations) -> Type wh
     (base       : CheckedBody ph ds) ->
     (nodePatch  : STMap UOpId s (Maybe UOpNode)) ->
     (rgnPatch   : STMap RegionId s (Maybe RegionNode)) ->
+    (argPatch   : STMap UOpId s (Maybe (RegionId, BlockArg))) ->
     (nodeSupply : STRef s (Bound Definitions)) ->
     (rgnSupply  : STRef s (Bound Regions)) ->
     (dirty      : STRef s Bool) ->
@@ -644,80 +645,123 @@ thawBodyST cb = do
   let fg = checkedGraph cb
   np <- newSTTable emptyBound
   rp <- newSTTable emptyBound
+  ap <- newSTTable emptyBound
   ns <- newSTRef (definitionCapacity fg)
   rs <- newSTRef (regionCapacity fg)
   df <- newSTRef False
-  pure (MkBodyTx cb np rp ns rs df)
+  pure (MkBodyTx cb np rp ap ns rs df)
+
+export
+txBase : BodyTx s ph ds -> CheckedBody ph ds
+txBase (MkBodyTx base _ _ _ _ _ _) = base
+
+export
+txNodeBoundST : BodyTx s ph ds -> ST s (Bound Definitions)
+txNodeBoundST (MkBodyTx _ _ _ _ ns _ _) = readSTRef ns
+
+export
+txRgnBoundST : BodyTx s ph ds -> ST s (Bound Regions)
+txRgnBoundST (MkBodyTx _ _ _ _ _ rs _) = readSTRef rs
 
 export
 txDirtyST : BodyTx s ph ds -> ST s Bool
-txDirtyST (MkBodyTx _ _ _ _ _ df) = readSTRef df
+txDirtyST (MkBodyTx _ _ _ _ _ _ df) = readSTRef df
 
 export
 txNodeST : BodyTx s ph ds -> UOpId -> ST s (Maybe UOpNode)
-txNodeST (MkBodyTx base np _ _ _ _) u = do
+txNodeST (MkBodyTx base np _ _ _ _ _) u = do
   case !(lookupST np u) of
     Just entry => pure entry
     Nothing    => pure (bodyNode base u)
 
 export
 txRegionST : BodyTx s ph ds -> RegionId -> ST s (Maybe RegionNode)
-txRegionST (MkBodyTx base _ rp _ _ _) r = do
+txRegionST (MkBodyTx base _ rp _ _ _ _) r = do
   case !(lookupST rp r) of
     Just entry => pure entry
     Nothing    => pure (bodyRegion base r)
 
 export
 txDefST : BodyTx s ph ds -> UOpId -> ST s (Maybe Definition)
-txDefST tx@(MkBodyTx base _ _ _ _ _) u = do
+txDefST tx@(MkBodyTx base _ _ ap _ _ _) u = do
   case !(txNodeST tx u) of
     Just n  => pure (Just (Result n))
-    Nothing => case bodyDef base u of
-                 Just arg@(Argument r _) => do
-                   case !(txRegionST tx r) of
-                     Just _  => pure (Just arg)
-                     Nothing => pure Nothing
-                 _ => pure Nothing
+    Nothing => case !(lookupST ap u) of
+      Just (Just (r, a)) => pure (Just (Argument r a))
+      Just Nothing       => pure Nothing
+      Nothing => case bodyDef base u of
+        Just arg@(Argument r _) => do
+          case !(txRegionST tx r) of
+            Just _  => pure (Just arg)
+            Nothing => pure Nothing
+        _ => pure Nothing
 
 export
 txPutNodeST : BodyTx s ph ds -> UOpNode -> ST s ()
-txPutNodeST (MkBodyTx _ np _ _ _ df) nd = do
+txPutNodeST (MkBodyTx _ np _ _ ns _ df) nd = do
   insertST np nd.nodeId (Just nd)
+  modifySTRef ns (`widen` nd.nodeId)
   writeSTRef df True
 
 export
 txPutRegionST : BodyTx s ph ds -> RegionNode -> ST s ()
-txPutRegionST (MkBodyTx _ _ rp _ _ df) rn = do
+txPutRegionST tx@(MkBodyTx _ _ rp ap ns rs df) rn = do
+  whenJustST !(txRegionST tx rn.rgnId) (\old =>
+    forEachST old.args (\a => insertST ap a.argId Nothing))
   insertST rp rn.rgnId (Just rn)
+  modifySTRef rs (`widen` rn.rgnId)
+  forEachST rn.args (\a => do
+    insertST ap a.argId (Just (rn.rgnId, a))
+    modifySTRef ns (`widen` a.argId))
   writeSTRef df True
 
 export
 txDeleteNodeST : BodyTx s ph ds -> UOpId -> ST s ()
-txDeleteNodeST (MkBodyTx _ np _ _ _ df) u = do
+txDeleteNodeST (MkBodyTx _ np _ _ _ _ df) u = do
   insertST np u Nothing
   writeSTRef df True
 
 export
 txDeleteRegionST : BodyTx s ph ds -> RegionId -> ST s ()
-txDeleteRegionST (MkBodyTx _ _ rp _ _ df) r = do
+txDeleteRegionST tx@(MkBodyTx _ _ rp ap _ _ df) r = do
+  whenJustST !(txRegionST tx r) (\old =>
+    forEachST old.args (\a => insertST ap a.argId Nothing))
   insertST rp r Nothing
   writeSTRef df True
 
 export
 txFreshNodeST : BodyTx s ph ds -> ST s UOpId
-txFreshNodeST (MkBodyTx _ _ _ ns _ df) = do
+txFreshNodeST (MkBodyTx _ _ _ _ ns _ df) = do
   writeSTRef df True
   allotST ns
 
 export
 txFreshRegionST : BodyTx s ph ds -> ST s RegionId
-txFreshRegionST (MkBodyTx _ _ _ _ rs df) = do
+txFreshRegionST (MkBodyTx _ _ _ _ _ rs df) = do
   writeSTRef df True
   allotST rs
 
 export
 txSubtreeST : BodyTx s ph ds -> RegionId -> ST s (Maybe SubtreeSpan)
-txSubtreeST (MkBodyTx base _ _ _ _ _) r = pure (bodySubtreeSpan base r)
+txSubtreeST (MkBodyTx base _ _ _ _ _ _) r = pure (bodySubtreeSpan base r)
+
+export
+txFoldNodesST : BodyTx s ph ds -> a -> (a -> UOpNode -> a) -> ST s a
+txFoldNodesST (MkBodyTx base np _ _ _ _ _) init step = do
+  accRef <- newSTRef init
+  forEachST (checkedGraph base).nodes (\row => do
+    case !(lookupST np row.nodeId) of
+      Just (Just n) => modifySTRef accRef (\st => step st n)
+      Just Nothing  => pure ()
+      Nothing       => modifySTRef accRef (\st => step st row))
+  acc <- readSTRef accRef
+  foldIdMap (\st, k, mv => case mv of
+    Just n  => if isNothing (bodyNode base k) then step st n else st
+    Nothing => st) acc np
+
+export
+txLiveNodesST : BodyTx s ph ds -> ST s (List UOpNode)
+txLiveNodesST tx = reverse <$> txFoldNodesST tx [] (\acc, n => n :: acc)
 
 partitionPatch : STMap (Id space) s (Maybe a) -> ST s (List (Id space, a), List (Id space))
 partitionPatch m = do
@@ -742,7 +786,7 @@ mergeRows key isBase base patch upserts = do
 ||| Clean transactions return the original immutable graph with zero rebuild.
 export
 commitTxST : BodyTx s ph ds -> ST s CommittedTx
-commitTxST (MkBodyTx base np rp _ _ df) = do
+commitTxST (MkBodyTx base np rp _ _ _ df) = do
   let fg = checkedGraph base
   isDirty <- readSTRef df
   ifST (not isDirty)
@@ -757,7 +801,7 @@ commitTxST (MkBodyTx base np rp _ _ df) = do
 
 export
 txReverseUsesST : BodyTx s ph ds -> ST s ReverseUses
-txReverseUsesST tx@(MkBodyTx base _ _ _ _ df) = do
+txReverseUsesST tx@(MkBodyTx base _ _ _ _ _ df) = do
   isDirty <- readSTRef df
   ifST isDirty
     (do com <- commitTxST tx

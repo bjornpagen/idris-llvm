@@ -141,13 +141,13 @@ data StageEvidence : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src :
     (0 prior : LinkedProof PhPostTRMC imports m) ->
     (0 credits : Counted table (linkedSignatures prior) m) ->
     (0 loans : FrameLoans table (linkedSignatures prior) m credits out) ->
-    (0 checked : LinkedProof PhPostFrames imports out) -> (0 paid : FrameReceipt checked loans) ->
+    (0 checked : LinkedProof PhPostFrames imports out) -> (0 paid : FrameReceipt prior checked loans) ->
     StageEvidence src (Just table) (Just table) PhPostTRMC PhPostFrames m out
   ReusedCells : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     {0 table : LayoutTable} -> {0 r : BodyRevision NoShallow m.fns} ->
     (0 input : LinkedProof PhPostMemory imports m) ->
     (0 paid : Charged table m.roots (linkedSignatures input) m.fns) ->
-    (0 exact : runDropSpecAndExpandReuse table m paid = Right r) ->
+    (0 exact : runDropSpecAndExpandReuse table m input paid = Right r) ->
     (0 checked : LinkedProof PhPostMemory imports (revisedModule m r)) ->
     (0 balanced : (checkSpecializations table m input paid r checked).fst = Right ()) ->
     StageEvidence src (Just table) (Just table) PhPostMemory PhPostMemory m (revisedModule m r)

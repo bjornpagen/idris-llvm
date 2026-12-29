@@ -65,7 +65,7 @@ specialize : LayoutTable -> UIRModule -> Tested (UIRModule, List String)
 specialize layouts m = do
   linked <- assertOk "memory linkage" (checkLinked PhPostMemory noImports m)
   paid <- assertOk "initial ownership" (verifyModulePerceus layouts m linked)
-  revision <- assertOk "specialization" (runDropSpecAndExpandReuse layouts m paid)
+  revision <- assertOk "specialization" (runDropSpecAndExpandReuse layouts m linked paid)
   verified <- assertOk "revised linkage" (checkRevision PhPostMemory noImports m linked revision)
   let Element answer _ = checkSpecializations layouts m linked paid revision verified
   _ <- assertOk "specialized ownership" answer

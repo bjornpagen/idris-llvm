@@ -417,3 +417,18 @@ carriersST asks m edges = case filter asks m.fns of
         -- Fail closed: conservatively mark every in-bound function when traversal aborts.
         fallback <- visitOnceCheckedST m.nextFn (filter (within m.nextFn) (map (.fnId) m.fns)) (\_ => pure [])
         either (const (emptyVisitedView m.nextFn)) pure fallback
+
+||| A static cell is a closed constant expression. Traverse a cut's lexical
+||| prefix backwards to close the needed set over its fields. The returned
+||| cells run in definition order, with their literals marked in needed.
+export
+staticDependencies : (UOpId -> ST s (Maybe UOpNode)) -> STSet UOpId s -> List UOpId -> ST s (List UOpNode)
+staticDependencies nodeAt needed spine = do
+  cells <- newSTRef []
+  forEachST (reverse spine) (\u => do
+    True <- testBitST needed u | False => pure ()
+    Just n <- nodeAt u | Nothing => pure ()
+    whenST (n.op == OpCon && isImmortalVal n) $ do
+      forEachST n.src (setBitST needed)
+      modifySTRef cells (n ::))
+  readSTRef cells

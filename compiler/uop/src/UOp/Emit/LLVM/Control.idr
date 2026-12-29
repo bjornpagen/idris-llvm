@@ -23,7 +23,6 @@ import UOp.Emit.LLVM.MemoStr
 import UOp.Emit.LLVM.Loops
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.TargetProofs

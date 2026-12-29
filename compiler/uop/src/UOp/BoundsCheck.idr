@@ -85,7 +85,7 @@ source name = "compiler/uop/src/UOp/" ++ name ++ ".idr"
 -- Match the imported module itself, before any local alias.
 entries : List String
 entries = map ("UOp.Pass." ++) ["Pipeline", "Layout", "STTables", "Inline.Util", "Inline.Graph",
-                               "Tail.Loop", "DropSpec", "FrameCycles", "Rewrite.Pure"]
+                               "Tail.Loop", "FrameCycles", "Rewrite.Pure"]
 
 privatePass : String -> Bool
 privatePass m = m == "UOp.Pass" || (isPrefixOf "UOp.Pass." m && not (elem m entries))

@@ -268,7 +268,7 @@ record DirectReceipt (0 src : Subject hw imports) (0 table : LayoutTable)
   0 selectedGraph : demandProgram selected = input
   0 memory : MemoryPath src table input counted valid credits
   0 loans : FrameLoans table (linkedSignatures valid) counted credits result.mod
-  0 paid : FrameReceipt result.linked loans
+  0 paid : FrameReceipt valid result.linked loans
   0 audited : auditReturns returns result.mod loans = Right ()
 
 export
@@ -392,7 +392,7 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
               Right (BuiltMemory fsOwned ms borrowNotes checked (recordStep (Allocated lk allocated checked unique charged)) unique charged)
           let atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
           Right $ \() => do
-            Element edited changed <- recorded atReuse (runDropSpecAndExpandReuse layouts (ownedGraph selected fsOwned) charged)
+            Element edited changed <- recorded atReuse (runDropSpecAndExpandReuse layouts (ownedGraph selected fsOwned) checked charged)
             verified <- mapFst atReuse (checkRevision PhPostMemory imports (ownedGraph selected fsOwned) checked edited)
             Element () balanced <- recorded (uncurry ErrSpecialized) (checkSpecializations layouts (ownedGraph selected fsOwned) checked charged edited verified).fst
             let 0 reuse = recordStep (ReusedCells checked charged changed verified balanced)
@@ -420,7 +420,7 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
               Right $ \() => do
                 (frames ** (fs, loans)) <- mapFst ErrFrames (runFrameCyclePlanningWithStats finalMod layouts credits)
                 final <- mapFst (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
-                paid <- mapFst (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits layouts credits frames final loans)
+                paid <- mapFst (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits layouts credits valid frames final loans)
                 Element () audited <- recorded ErrDirectResult (auditReturns returns frames loans)
                 let 0 split = recordStep (Framed valid credits loans final paid)
                     0 full = compose preMem (compose (compose mem (compose reuse loops)) split)

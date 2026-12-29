@@ -323,7 +323,7 @@ framed cycles m = do
   paid <- assertOk "destination and credit" (verifySpecializations layouts m linked)
   (output ** (stats,loans)) <- assertOk "frame planning" (runFrameCyclePlanningWithStats m layouts paid)
   after <- assertOk "post frames" (checkLinked PhPostFrames noImports output)
-  _ <- assertOk "frame ownership" (verifyFrameCredits layouts paid output after loans)
+  _ <- assertOk "frame ownership" (verifyFrameCredits layouts paid linked output after loans)
   let suspending = runST (\s => do
         cg <- computeCallGraphST {s} output; found <- newSTRef (the (List FnId) [])
         forSuspendingST cg (\scc => modifySTRef found (scc ++)); readSTRef found)

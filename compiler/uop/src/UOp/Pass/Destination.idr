@@ -4,7 +4,6 @@
 ||| Its owner can move up a constructor chain before the next iteration.
 module UOp.Pass.Destination
 
-import Concurrent.Parallel
 import Data.Bits
 import Data.Fin
 import Data.List
@@ -15,13 +14,9 @@ import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
-import UOp.ExtSym
-import UOp.Module
 import UOp.Op
 import UOp.Types
-import UOp.Pass.Inline.Util
 import UOp.Pass.Layout
-import UOp.Pass.STTables
 import UOp.Pass.Tail.Loop
 
 %default total
@@ -51,7 +46,12 @@ enclosingField layouts cell child = do
   _ <- storedField layouts sid cid i child.ty
   pure (i, fields)
 
--- Field transfer records and shared constructor-tag inference.
+export
+destinationMask : LayoutTable -> Nat -> Nat -> Nat -> Ty -> Maybe Bits64
+destinationMask layouts sid cid i ty = do
+  k <- natToFin i 64
+  _ <- storedField layouts sid cid i ty
+  pure (shiftL 1 k)
 
 public export
 record FieldTransfer where
@@ -69,26 +69,36 @@ transferred : Nat -> List FieldTransfer -> Maybe UOpId
 transferred i xs = map projectionId (find (\x => x.fieldIdx == i) xs)
 
 ||| Infer proven non-atom heap constructor tag for `xId` inside `rgnId` via
-||| direct producers, single-ctor sums, explicit switch arms, and sole default arms.
+||| callback lookups over either `STFnArena`, `BodyTx`, or `CheckedBody`.
 public export
-inferKnownTagST : LayoutTable -> STMap UOpId s UOpNode -> STMap UOpId s BlockArg -> STMap RegionId s RegionNode ->
-                  Nat -> RegionId -> UOpId -> ST s (Maybe KnownTag)
-inferKnownTagST layouts nMap args rMap maxSteps rgnId xId = do
-  Just (TSum sid) <- lookupValueTyST nMap args xId | _ => pure Nothing
-  producer <- lookupST nMap xId
+inferKnownTagWithST : LayoutTable ->
+                      (UOpId -> ST s (Maybe UOpNode)) ->
+                      (UOpId -> ST s (Maybe Ty)) ->
+                      (RegionId -> ST s (Maybe RegionNode)) ->
+                      Nat -> RegionId -> UOpId -> ST s (Maybe KnownTag)
+inferKnownTagWithST layouts nodeAt tyAt rgnAt maxSteps rgnId xId = do
+  Just (TSum sid) <- tyAt xId | _ => pure Nothing
+  producer <- nodeAt xId
   False <- pure (maybe False isImmortalVal producer) | True => pure Nothing
   let Just si = findSum sid layouts | Nothing => pure Nothing
-  cid <- knownCtorIdST si (lookupST nMap) (lookupST rMap) maxSteps rgnId xId
+  cid <- knownCtorIdST si nodeAt rgnAt maxSteps rgnId xId
   pure (cid >>= mkKnownTag layouts sid)
 
-export
-destinationMask : LayoutTable -> Nat -> Nat -> Nat -> Ty -> Maybe Bits64
-destinationMask layouts sid cid i ty = do
-  k <- natToFin i 64
-  _ <- storedField layouts sid cid i ty
-  pure (shiftL 1 k)
-
 data Scope = Entry | Local RegionId UOpId UOpId | Worker UOpId UOpId
+
+scopeVars : Scope -> List UOpId
+scopeVars Entry = []
+scopeVars (Local _ root h) = [root, h]
+scopeVars (Worker root h) = [root, h]
+
+current : Scope -> Maybe UOpId
+current Entry = Nothing
+current (Local _ _ h) = Just h
+current (Worker _ h) = Just h
+
+ordinary : Scope -> List UOpId -> Bool
+ordinary Entry _ = True
+ordinary s xs = not (any (\v => elem v (scopeVars s)) xs)
 
 public export
 record Handoff where
@@ -106,16 +116,6 @@ public export
 localOnly : Handoff
 localOnly = Handover Nothing SM.empty Nothing [] Nothing Nothing
 
-current : Scope -> Maybe UOpId
-current Entry = Nothing
-current (Local _ _ h) = Just h
-current (Worker _ h) = Just h
-
-ordinary : Scope -> List UOpId -> Bool
-ordinary Entry _ = True
-ordinary (Local _ root h) xs = not (elem root xs || elem h xs)
-ordinary (Worker root h) xs = not (elem root xs || elem h xs)
-
 data Progress = Clear | Fresh UOpNode | Open UOpNode UOpId (List UOpId)
               | Advanced UOpId (List UOpId) | Filled | Taken UOpId
 
@@ -128,14 +128,19 @@ record Body where
   roots   : List1 FnId
   graph   : FnGraph
   scope   : Scope
-  nodes   : DenseIndex UOpId (UOpNode, Nat)
-  regions : DenseIndex RegionId RegionNode
+  nodes   : ById UOpId (UOpNode, Nat)
+  regions : ById RegionId RegionNode
   callees : Callees
   handoff : Maybe Handoff
 
 instruction : Body -> UOpId -> Check (UOpNode, Nat)
-instruction b u = maybe (Left (ErrUnverifiedCredit u CFMissingDestinationInstr)) Right
-                        (denseLookup u b.nodes)
+instruction b u = maybe (Left (ErrUnverifiedCredit u CFMissingDestinationInstr)) Right (atId u b.nodes)
+
+openSpec : Instruction -> Maybe (Nat, Nat, Bits64)
+openSpec (InstCon s k (OpenFields m _)) = Just (s, k, m)
+openSpec (InstReuse s k (OpenReuse _ keep m)) =
+  if prim__and_Bits64 keep m == 0 then Just (s, k, m) else Nothing
+openSpec _ = Nothing
 
 step : Body -> Bool -> Progress -> UOpId -> Check Progress
 step b active state u = do
@@ -143,52 +148,53 @@ step b active state u = do
   let safe = ordinary b.scope n.src
       invalid : Check Progress
       invalid = Left (ErrUnverifiedCredit u CFInvalidDestinationUse)
+      workerEnv : Check (Handoff, UOpId, UOpId)
+      workerEnv = case (b.handoff, b.scope) of
+        (Just row, Worker root cursor) => Right (row, root, cursor)
+        _ => Left (ErrUnverifiedCredit u CFInvalidDestinationUse)
   case (state, n.instr, n.src) of
-    (Clear, InstCon _ _ (OpenFields _ _), _) =>
-      if safe && active && uses == 2 then Right (Fresh n) else invalid
-    (Clear, InstReuse _ _ (OpenReuse _ _ _), _) =>
-      if safe && active && uses == 2 then Right (Fresh n) else invalid
+    (Clear, _, _) => case openSpec n.instr of
+      Just _ => if safe && active && uses == 2 then Right (Fresh n) else invalid
+      Nothing => case (n.instr, n.src) of
+        (InstHole HoleFill, [h, _]) =>
+          if active && current b.scope == Just h && safe then Right Filled else invalid
+        (InstHole HoleTake, [h]) => Left (ErrPrematureHoleTake h)
+        (InstHole _, _) => invalid
+        (InstFrameOp FrameFieldStore _, [base, val]) =>
+          if safe then Right Clear else do
+            (row, root, cursor) <- workerEnv
+            Just region <- pure (atId n.home b.regions) | Nothing => invalid
+            if ordinary b.scope [base] && (val == root || val == cursor) &&
+               SM.lookup region.term row.saved == Just (root, cursor)
+              then Right Clear else invalid
+        (InstCall callee, r :: h :: rest) =>
+          if safe then Right Clear else do
+            (row, root, cursor) <- workerEnv
+            if map fst row.wrapper == Just u && map fst row.exits == Just callee &&
+               root == r && cursor == h && ordinary b.scope rest then Right Clear else invalid
+        _ => if safe then Right Clear else invalid
     (Fresh cell, InstHole (HoleField i), [c]) => do
-      let badOpen = Left (ErrUnverifiedCredit u CFInvalidDestinationUse)
-      (sid, cid, mask) <- case cell.instr of
-        InstCon s k (OpenFields m _) => Right (s, k, m)
-        InstReuse s k (OpenReuse _ keep m) =>
-          if prim__and_Bits64 keep m == 0 then Right (s, k, m) else badOpen
-        _ => badOpen
+      Just (sid, cid, mask) <- pure (openSpec cell.instr) | Nothing => invalid
       THolePtr payload <- pure n.ty | _ => invalid
-      if c == cell.nodeId && uses == 1 && payload == fromMaybe b.graph.retTy (b.handoff >>= (.expectedRet)) &&
+      if c == cell.nodeId && uses == 1 &&
+         payload == fromMaybe b.graph.retTy (b.handoff >>= (.expectedRet)) &&
          cell.ty == TSum sid && destinationMask b.layouts sid cid i payload == Just mask
         then Right (Open cell u cell.src) else invalid
-    (_, InstHole HoleFill, [h, v]) => do
-      True <- pure (active && current b.scope == Just h && ordinary b.scope [v]) | False => invalid
-      case state of
-        Clear => Right Filled
-        Open cell next payload => if cell.nodeId == v then Right (Advanced next payload) else invalid
-        _ => Left (ErrDoubleHoleFillStatic h)
+    (Open cell next payload, InstHole HoleFill, [h, v]) =>
+      if not (active && current b.scope == Just h && ordinary b.scope [v]) then invalid
+      else if cell.nodeId == v then Right (Advanced next payload)
+      else Left (ErrDoubleHoleFillStatic h)
+    (_, InstHole HoleFill, [h, _]) => Left (ErrDoubleHoleFillStatic h)
     (Filled, InstHole HoleTake, [h]) => case b.scope of
       Local _ root _ => if h == root && uses == 1 then Right (Taken u) else invalid
       _ => invalid
     (_, InstHole HoleTake, [h]) => Left (ErrPrematureHoleTake h)
     (_, InstHole _, _) => invalid
-    (Clear, InstFrameOp FrameFieldStore _, [base, val]) =>
-      if safe then Right Clear else do
-        (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
-        Just region <- pure (denseLookup n.home b.regions) | Nothing => invalid
-        if ordinary b.scope [base] && (val == root || val == cursor) &&
-           SM.lookup region.term row.saved == Just (root, cursor)
-          then Right Clear else invalid
-    (Clear, InstCall callee, r :: h :: rest) =>
-      if safe then Right Clear else do
-        (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
-        if map fst row.wrapper == Just u && map fst row.exits == Just callee &&
-           root == r && cursor == h && ordinary b.scope rest then Right Clear else invalid
-    _ => case state of
-      Clear => if safe then Right Clear else invalid
-      Open cell next payload => do
-        True <- pure (safe && uses == 1) | False => invalid
-        Just (i, fields) <- pure (enclosingField b.layouts n cell) | Nothing => invalid
-        Right (Open n next (removeAt i fields ++ payload))
-      _ => invalid
+    (Open cell next payload, _, _) => do
+      True <- pure (safe && uses == 1) | False => invalid
+      Just (i, fields) <- pure (enclosingField b.layouts n cell) | Nothing => invalid
+      Right (Open n next (removeAt i fields ++ payload))
+    _ => invalid
 
 workerHead : (Ty, OwnershipMode) -> (Ty, OwnershipMode) -> Bool
 workerHead (r, Owned) h = h == (THolePtr r, Owned)
@@ -211,14 +217,12 @@ finish b active state t =
       dest == label && forwards h next && clean rest
     (True, Worker root h, InstTailCall callee, _, xs) =>
       case (b.handoff, state, xs) of
-        (Just row, Clear, _) => case SM.lookup t.nodeId row.saved of
-          Just p => p == (root, h) && clean xs
-          Nothing => direct root h callee xs
+        (Just row, Clear, _) => maybe (direct root h callee xs) (\p => p == (root, h) && clean xs) (SM.lookup t.nodeId row.saved)
         (Just row, Filled, [r]) => r == root && map snd row.exits == Just callee
         _ => direct root h callee xs
     (True, Worker _ _, InstReturn, Clear, [v]) =>
       map snd (b.handoff >>= (.wrapper)) == Just v && clean [v]
-    (True, Entry, InstTailCall callee, Open cell field _, r :: next :: rest) =>
+    (True, Entry, InstTailCall callee, Open cell field _, r :: next :: _) =>
       workerTarget b callee == Just cell.ty && r == cell.nodeId && next == field
     (_, _, InstSwitch _ _, Clear, _) => clean t.src
     (_, _, InstCrash _ _, Clear, _) => clean t.src
@@ -258,27 +262,27 @@ workerPair fg = do
   guard (ty == fg.retTy)
   pure pair
 
-scopeOf : List1 FnId -> Maybe Handoff -> FnGraph -> DenseIndex UOpId (UOpNode, Nat) ->
-           DenseIndex RegionId RegionNode -> Check Scope
+scopeOf : List1 FnId -> Maybe Handoff -> FnGraph -> ById UOpId (UOpNode, Nat) ->
+          ById RegionId RegionNode -> Check Scope
 scopeOf roots lifted fg nodes regIdx = do
-  Just root <- pure (denseLookup fg.root regIdx)
+  Just root <- pure (atId fg.root regIdx)
     | Nothing => Left (ErrUnverifiedEntry fg.root CFMissingDestinationEntry)
   let invalid = Left (ErrUnverifiedCredit root.term CFInvalidDestinationEntry)
       worker = \(r, h) => if exposedRoot roots fg then invalid else Right (Worker r h)
   Nothing <- pure (lifted >>= \row => row.resume <|> map snd (workerInput fg))
     | Just pair => worker pair
   let isEntryDup : UOpId -> UOpId -> Bool
-      isEntryDup holeId d = case denseLookup d nodes of
+      isEntryDup holeId d = case atId d nodes of
         Just (dn, _) => dn.instr == InstDup && allList (\v => v /= holeId && anyList (\a => a.argId == v) root.args) dn.src
         Nothing => False
   case (root.stmts, root.decls, root.args) of
     (u :: dups, [(dOff, k)], _) => do
       True <- pure (dOff == S (length dups) && allList (isEntryDup u) dups) | False => invalid
-      Just (n, _) <- pure (denseLookup u nodes) | Nothing => invalid
+      Just (n, _) <- pure (atId u nodes) | Nothing => invalid
       (InstHole HoleRoot, [], True) <- pure (n.instr, n.src, n.ty == THolePtr fg.retTy) | _ => invalid
-      Just (t, _) <- pure (denseLookup root.term nodes) | Nothing => invalid
+      Just (t, _) <- pure (atId root.term nodes) | Nothing => invalid
       (InstJump dest, x :: xs) <- pure (t.instr, t.src) | _ => invalid
-      Just loop <- pure (denseLookup k regIdx) | Nothing => invalid
+      Just loop <- pure (atId k regIdx) | Nothing => invalid
       h :: _ <- pure loop.args | _ => invalid
       let scope = Local k u h.argId
       if loop.kind == RgnLoop && k == dest && x == u && ordinary scope xs &&
@@ -296,14 +300,13 @@ Payloads = SM.SortedMap UOpId Passage
 
 inspect : LayoutTable -> List1 FnId -> Callees -> Maybe Handoff -> FnGraph -> Check Payloads
 inspect layouts roots sigs lifted fg = do
-  let (ns, regions) = runST (\s => do
+  let (ns, regIdx, regions) = runST (\s => do
         uses <- countNodeUsesTableST {s} (definitionCapacity fg) fg.nodes
         rs <- fromListNatMap (regionCapacity fg) (map (\r => (r.rgnId, r)) fg.regions)
         returns <- computeFnRetRgnsST rs fg.regions (regionCapacity fg)
         nodes <- mapListST (\n => map (n,) (map (fromMaybe 0) (readIdTable uses n.nodeId))) fg.nodes
         blocks <- mapListST (\r => map (r,) (testBitST returns r.rgnId)) fg.regions
-        pure (denseFromKeyed (nodeId . fst) nodes, blocks))
-  let regIdx = denseFromKeyed (.rgnId) fg.regions
+        pure (byIdFromKeyed (nodeId . fst) nodes, byIdFromKeyed (.rgnId) fg.regions, blocks))
   scope <- scopeOf roots lifted fg ns regIdx
   let b = InBody layouts roots fg scope ns regIdx sigs lifted
   foldlM (\_, n => case n.instr of
@@ -315,8 +318,8 @@ inspect layouts roots sigs lifted fg = do
            else Right ()) () fg.nodes
   foldlM (block b) SM.empty regions
   where
-    onlyJoins : DenseIndex RegionId RegionNode -> RegionNode -> Bool
-    onlyJoins regIdx rn = allList (\(_, rid) => maybe False (\r => r.kind == RgnJoin) (denseLookup rid regIdx)) rn.decls
+    onlyJoins : ById RegionId RegionNode -> RegionNode -> Bool
+    onlyJoins regIdx rn = allList (\(_, rid) => maybe False (\r => r.kind == RgnJoin) (atId rid regIdx)) rn.decls
 
     block : Body -> Payloads -> (RegionNode, Bool) -> Check Payloads
     block b held (rn, active) = do
@@ -342,32 +345,27 @@ inspect layouts roots sigs lifted fg = do
           (Clear, True, InstCrash _ _, Worker root h) => recordExit (AbortWorker root h)
           _ => held
 
-public export
-data Event = Release | Dispose | Shallow | Pending | Skip
+data NodeClass = Pending | Shallow | Plain
 
-public export
-event : Ty -> Instruction -> Event
-event (THolePtr _) _ = Pending
-event _ (InstCon _ _ (OpenFields _ _)) = Pending
-event _ (InstReuse _ _ (OpenReuse _ _ _)) = Pending
-event _ (InstHole _) = Pending
-event _ (InstReset ReleaseFields) = Release
-event _ (InstReset (TakeFields _ _)) = Shallow
-event _ (InstDrop DropFull) = Dispose
-event _ _ = Skip
+classify : Ty -> Instruction -> NodeClass
+classify (THolePtr _) _ = Pending
+classify _ (InstCon _ _ (OpenFields _ _)) = Pending
+classify _ (InstReuse _ _ (OpenReuse _ _ _)) = Pending
+classify _ (InstHole _) = Pending
+classify _ (InstReset (TakeFields _ _)) = Shallow
+classify _ _ = Plain
 
-public export
-opens : Event -> Bool
+opens : NodeClass -> Bool
 opens Pending = True
 opens _ = False
 
 public export
 0 Ordinary : UOpNode -> Type
-Ordinary n = opens (event n.ty n.instr) = False
+Ordinary n = opens (classify n.ty n.instr) = False
 
 public export
 takesFields : UOpNode -> Bool
-takesFields n = case event n.ty n.instr of
+takesFields n = case classify n.ty n.instr of
   Shallow => True
   _ => False
 
@@ -394,17 +392,13 @@ pendingChecks g = go g.nodes [] id id Refl
          (0 kept : filter Destination.takesFields g.nodes =
                    reverseOnto (filter Destination.takesFields xs) acc) -> PendingChecks g
     go [] acc build _ kept = Surveyed (EYes (build [])) (reverseOnto [] acc) kept
-    go (n :: rest) acc build skip kept with (event n.ty n.instr) proof tag
+    go (n :: rest) acc build skip kept with (classify n.ty n.instr) proof tag
       _ | Pending =
         Surveyed (ENo (\all => case skip all of yes :: _ => absurd (trans (sym (cong opens tag)) yes)))
                  (reverseOnto (filter Destination.takesFields rest) acc) kept
       _ | Shallow = go rest (n :: acc) (\tail => build (cong opens tag :: tail))
                           (\all => case skip all of _ :: tail => tail) kept
-      _ | Release = go rest acc (\tail => build (cong opens tag :: tail))
-                          (\all => case skip all of _ :: tail => tail) kept
-      _ | Dispose = go rest acc (\tail => build (cong opens tag :: tail))
-                          (\all => case skip all of _ :: tail => tail) kept
-      _ | Skip = go rest acc (\tail => build (cong opens tag :: tail))
+      _ | Plain = go rest acc (\tail => build (cong opens tag :: tail))
                        (\all => case skip all of _ :: tail => tail) kept
 
 checkedRows : (g : FnGraph) -> ErasedDec (All (\n => Ordinary n) g.nodes) -> ErasedDec (NoDestination g)

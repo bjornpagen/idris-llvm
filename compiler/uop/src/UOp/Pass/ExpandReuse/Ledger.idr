@@ -254,7 +254,7 @@ resetTags origins layouts fg facts = case facts.shallowResets of
       tags <- newSTRef SM.empty
       forEachST resets $ \n => case n.src of
         x :: _ => do
-          kt <- inferKnownTagST layouts nodes args blocks height.size n.home x
+          kt <- inferKnownTagWithST layouts (lookupST nodes) (lookupValueTyST nodes args) (lookupST blocks) height.size n.home x
           whenJustST (kt <|> SM.lookup x origins.tags) (\k => modifySTRef tags (SM.insert n.nodeId k))
         _ => pure ()
       readSTRef tags
