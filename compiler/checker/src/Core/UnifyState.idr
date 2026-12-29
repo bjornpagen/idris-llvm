@@ -9,6 +9,7 @@ import Core.Env
 import Core.Normalise
 import Core.Value
 
+import Data.IORef
 import Data.List.Quantifiers
 
 import Libraries.Data.IntMap
@@ -287,6 +288,10 @@ record UState where
   epoch : Int
   -- Number of ambient environment binders wrapped around each open entry.
   ambientVars : IntMap Nat
+  -- Unforgeable solver-instance identity allocated lazily on first ticket
+  -- admission. Distinct across fresh `initUState` worlds and rolled back on
+  -- aborted `speculate` branches.
+  solverWorld : Maybe (IORef Bool)
 
 export
 initUState : UState
@@ -307,6 +312,7 @@ initUState = MkUState
   , solvedCount = 0
   , epoch = 0
   , ambientVars = IntMap.empty
+  , solverWorld = Nothing
   }
 
 export
@@ -321,6 +327,41 @@ currentEpoch = epoch <$> get UST
 export
 bumpEpoch : {auto u : Ref UST UState} -> Core ()
 bumpEpoch = update UST { epoch $= (+ 1) }
+
+||| Opaque runtime identity of one live `UST` solver world, complementing
+||| `Core.Context.ContextWorld`.
+export
+data SolverWorld : Type where
+  MkSolverWorld : IORef Bool -> SolverWorld
+
+sameSolverRef : IORef Bool -> IORef Bool -> Core Bool
+sameSolverRef r₁ r₂ = coreLift $ do
+  prev <- readIORef r₁
+  let probe = not prev
+  writeIORef r₁ probe
+  seen <- readIORef r₂
+  writeIORef r₁ prev
+  pure (seen == probe)
+
+||| Capture the unforgeable identity of the live `UST` solver world.
+export
+currentSolverWorld : {auto u : Ref UST UState} -> Core SolverWorld
+currentSolverWorld = do
+  ust <- get UST
+  case ust.solverWorld of
+       Just r => pure (MkSolverWorld r)
+       Nothing => do
+         r <- coreLift (newIORef False)
+         update UST { solverWorld := Just r }
+         pure (MkSolverWorld r)
+
+||| Verify that a `SolverWorld` belongs to the live `UState`.
+export
+matchesSolverWorld : UState -> SolverWorld -> Core Bool
+matchesSolverWorld ust (MkSolverWorld r₁) =
+  case ust.solverWorld of
+       Nothing => pure False
+       Just r₂ => sameSolverRef r₁ r₂
 
 -- Elaborators which we need to try again later, because we didn't have
 -- enough type information to elaborate successfully yet, live in a cell of
@@ -519,7 +560,7 @@ clearGuesses : {auto u : Ref UST UState} -> Core ()
 clearGuesses = update UST $ \ust =>
     { holes := ust.holes, delayedHoles := ust.delayedHoles, nextName := ust.nextName, blockOrdinals := ust.blockOrdinals,
       nextConstraint := ust.nextConstraint, solvedCount := ust.solvedCount, epoch := ust.epoch + 1,
-      ambientVars := ust.ambientVars } initUState
+      ambientVars := ust.ambientVars, solverWorld := ust.solverWorld } initUState
 
 -- Delete an unknown from all hole tables in `UState`.
 dropHoleTables : Int -> UState -> UState

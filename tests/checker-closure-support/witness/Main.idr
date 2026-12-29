@@ -104,6 +104,16 @@ assertRefusedUnchanged label ids act = do
   require (label ++ ": solver state mutated on refusal") (before == after)
 
 covering
+assertLeftUnchanged : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                      String -> List Int -> Core (Either String ()) -> Core ()
+assertLeftUnchanged label ids act = do
+  before <- snapshotSolver ids
+  Left _ <- act
+    | Right () => throw (InternalError (label ++ ": unexpectedly accepted"))
+  after <- snapshotSolver ids
+  require (label ++ ": solver state mutated on refusal") (before == after)
+
+covering
 assertThrowsUnchanged : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                         String -> List Int -> Core a -> Core ()
 assertThrowsUnchanged label ids act = do
@@ -112,6 +122,20 @@ assertThrowsUnchanged label ids act = do
   after <- snapshotSolver ids
   require (label ++ ": unexpectedly succeeded") threw
   require (label ++ ": solver state mutated on throw") (before == after)
+
+covering
+inFreshWorld : ({auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core a) -> Core a
+inFreshWorld act = do
+  defs0 <- initDefs
+  c <- newRef Ctxt defs0
+  u <- newRef UST initUState
+  act {c = c} {u = u}
+
+covering
+inFreshUST : {auto c : Ref Ctxt Defs} -> ({auto u : Ref UST UState} -> Core a) -> Core a
+inFreshUST act = do
+  u <- newRef UST initUState
+  act {u = u}
 
 namespace QttOracle
   -- Standalone reference QTT oracle outside trusted Core/TTImp/Idris namespaces.
@@ -381,6 +405,9 @@ exercise = do
   case unionRes of
        Left _ => pure ()
        Right () => throw (InternalError "union cycle (p := q, q := p) was accepted")
+  case !(validateTicketGroup Nothing [tP, tQ]) of
+       Left _ => pure ()
+       Right () => throw (InternalError "union cycle (p := q, q := p) passed validateTicketGroup")
   discardTicket tP
   discardTicket tQ
   -- Stale ticket rejected after epoch change.
@@ -399,7 +426,10 @@ exercise = do
   case !(validateGroupDelta (MkGroupDelta epDup [ticketDelta tDup1, ticketDelta tDup2])) of
        Left _ => pure ()
        Right () => throw (InternalError "duplicate targetId passed validateGroupDelta")
-  case !(commitTicketGroup [] [tDup1, tDup2]) of
+  case !(validateTicketGroup Nothing [tDup1, tDup2]) of
+       Left _ => pure ()
+       Right () => throw (InternalError "duplicate targetId passed validateTicketGroup")
+  case !(commitTicketGroup Nothing [tDup1, tDup2]) of
        Left _ => pure ()
        Right () => throw (InternalError "duplicate targetId passed commitTicketGroup")
   require "duplicate targetId refusal mutated solver state" (snapDup == !(snapshotSolver [pId, qId]))
@@ -413,7 +443,10 @@ exercise = do
   case acycRes of
        Right () => pure ()
        Left err => throw (InternalError ("acyclic group rejected: " ++ err))
-  case !(commitTicketGroup [] [tP2, tQ2]) of
+  case !(validateTicketGroup Nothing [tP2, tQ2]) of
+       Right () => pure ()
+       Left err => throw (InternalError ("acyclic validateTicketGroup rejected: " ++ err))
+  case !(commitTicketGroup Nothing [tP2, tQ2]) of
        Right () => pure ()
        Left err => throw (InternalError ("acyclic commitTicketGroup failed: " ++ err))
   require "pId still open after atomic group commit" (not !(isCurrentHole pId))
@@ -664,7 +697,7 @@ exercise = do
   Admitted tAStr <- admitSolution Env.empty aTyTm (PrimVal EmptyFC (PrT StringType))
     | Rejected msg => throw (InternalError ("admit A := String failed: " ++ msg))
   snapConflict <- snapshotSolver [aTyId, hPolyId]
-  case !(commitTicketGroup [] [tPoly2, tAStr]) of
+  case !(commitTicketGroup Nothing [tPoly2, tAStr]) of
        Left _ => pure ()
        Right () => throw (InternalError "conflicting group (h := 3, A := String) was accepted")
   require "conflicting group rollback mutated solver state" (snapConflict == !(snapshotSolver [aTyId, hPolyId]))
@@ -710,6 +743,132 @@ exercise = do
   assertThrowsUnchanged "mention inside Rig0 let binding" [hLiveId]
     (checkSolutionQTT EmptyFC linear 0 appErasedLetHole linBoolToInt)
   ignore $ checkSolutionQTT EmptyFC linear 0 appLiveHole linBoolToInt
+
+  -- 20. Two-world cross-world ticket replay (same numeric ID, same epoch, same Hole 0 Inference).
+  let strTy : ClosedTerm = PrimVal EmptyFC (PrT StringType)
+  (idW1, epW1, tW1) <- inFreshWorld $ do
+    nm1 <- intern "worldHole"
+    (hid1, htm1) <- newMeta EmptyFC top Env.empty (MN nm1 0) intTy (Hole 0 Inference) True
+    ep1 <- currentEpoch
+    Admitted t1 <- admitSolution Env.empty htm1 (PrimVal EmptyFC (I 3))
+      | Rejected msg => throw (InternalError ("world1 admit failed: " ++ msg))
+    pure (hid1, ep1, t1)
+  -- 20a. World 2: String vs Int at identical numeric ID and epoch.
+  inFreshWorld $ do
+    nm2 <- intern "worldHole"
+    (hid2, _) <- newMeta EmptyFC top Env.empty (MN nm2 0) strTy (Hole 0 Inference) True
+    ep2 <- currentEpoch
+    require "world2 numeric ID/epoch did not match world1" (hid2 == idW1 && ep2 == epW1)
+    assertLeftUnchanged "cross-world Int->String validateTicketGroup" [hid2] (validateTicketGroup Nothing [tW1])
+    assertLeftUnchanged "cross-world Int->String commitTicketGroup" [hid2] (commitTicketGroup Nothing [tW1])
+    assertRefusedUnchanged "cross-world Int->String commitTicket" [hid2] (commitTicket tW1)
+  -- 20b. World 2b: equal type Int vs Int (with its own initialized solverWorld).
+  inFreshWorld $ do
+    nm2b <- intern "worldHole"
+    (hid2b, htm2b) <- newMeta EmptyFC top Env.empty (MN nm2b 0) intTy (Hole 0 Inference) True
+    ep2b <- currentEpoch
+    require "world2b numeric ID/epoch did not match world1" (hid2b == idW1 && ep2b == epW1)
+    Admitted tLocal <- admitSolution Env.empty htm2b (PrimVal EmptyFC (I 7))
+      | Rejected msg => throw (InternalError ("world2b local admit failed: " ++ msg))
+    discardTicket tLocal
+    assertLeftUnchanged "cross-world Int->Int commitTicketGroup" [hid2b] (commitTicketGroup Nothing [tW1])
+  -- 20c. Same Ctxt, fresh UST (SolverWorld isolation).
+  (sameCtxtId, sameCtxtTicket) <- do
+    nmU <- intern "ustIsoHole"
+    (hUId, hUTm) <- newMeta EmptyFC top Env.empty (MN nmU 0) intTy (Hole 0 Inference) True
+    Admitted tU <- admitSolution Env.empty hUTm (PrimVal EmptyFC (I 8))
+      | Rejected msg => throw (InternalError ("same-ctxt admit failed: " ++ msg))
+    pure (hUId, tU)
+  inFreshUST $
+    assertRefusedUnchanged "same-Ctxt different-UST commitTicket" [sameCtxtId] (commitTicket sameCtxtTicket)
+  -- 20d. Cross-world ticket carrying deferred obligation (?A : Type, ?h : ?A, admit ?h := 3).
+  (aW1, hW1, epPolyW1, tPolyW1) <- inFreshWorld $ do
+    nmA <- intern "worldPolyA"
+    nmH <- intern "worldPolyH"
+    (aid, atm) <- newMeta EmptyFC top Env.empty (MN nmA 0) (TType EmptyFC (MN nmA 1)) (Hole 0 Inference) True
+    (hid, htm) <- newMeta EmptyFC top Env.empty (MN nmH 0) atm (Hole 0 Inference) True
+    ep <- currentEpoch
+    Admitted t <- admitSolution Env.empty htm (PrimVal EmptyFC (I 3))
+      | Rejected msg => throw (InternalError ("world1p poly admit failed: " ++ msg))
+    pure (aid, hid, ep, t)
+  inFreshWorld $ do
+    nmA <- intern "worldPolyA"
+    nmH <- intern "worldPolyH"
+    (aid3, atm3) <- newMeta EmptyFC top Env.empty (MN nmA 0) (TType EmptyFC (MN nmA 1)) (Hole 0 Inference) True
+    (hid3, _) <- newMeta EmptyFC top Env.empty (MN nmH 0) atm3 (Hole 0 Inference) True
+    ep3 <- currentEpoch
+    require "world3 poly IDs/epoch did not match world1p" (aid3 == aW1 && hid3 == hW1 && ep3 == epPolyW1)
+    assertLeftUnchanged "cross-world deferred-obligation commitTicketGroup" [aid3, hid3]
+      (commitTicketGroup Nothing [tPolyW1])
+    require "world3 ?A closed on cross-world refusal" !(isCurrentHole aid3)
+    require "world3 ?h closed on cross-world refusal" !(isCurrentHole hid3)
+
+  -- 21. Same-world ad hoc Context.addDef without bumping UST.epoch (caller passing Nothing).
+  -- 21a. Mutate target type and multiplicity in place without bumping epoch.
+  (tgtId, tgtTm) <- newMeta EmptyFC top Env.empty (MN stem 70) intTy (Hole 0 Inference) True
+  Admitted tTgt <- admitSolution Env.empty tgtTm (PrimVal EmptyFC (I 13))
+    | Rejected msg => throw (InternalError ("21a admit failed: " ++ msg))
+  Just tgtOrig <- lookupCtxtExact (Resolved tgtId) (gamma !(get Ctxt))
+    | Nothing => throw (InternalError "21a missing target def")
+  ep21a <- currentEpoch
+  ignore $ addDef (Resolved tgtId) ({ type := strTy } tgtOrig)
+  require "21a addDef unexpectedly bumped epoch" (ep21a == !(currentEpoch))
+  assertLeftUnchanged "21a mutated target type" [tgtId] (commitTicketGroup Nothing [tTgt])
+  ignore $ addDef (Resolved tgtId) ({ multiplicity := erased } tgtOrig)
+  require "21a rig addDef unexpectedly bumped epoch" (ep21a == !(currentEpoch))
+  assertLeftUnchanged "21a mutated target multiplicity" [tgtId] (commitTicketGroup Nothing [tTgt])
+  -- 21b. Equal target h : Int, dependency dep : Int -> String without epoch bump.
+  depNm <- intern "witnessMutDep"
+  let depRef : Name = UN (Basic depNm)
+      depIntDef : GlobalDef = newDef EmptyFC depRef top [] intTy (specified Public) None
+      depStrDef : GlobalDef = newDef EmptyFC depRef top [] strTy (specified Public) None
+  depIdx <- addDef depRef depIntDef
+  (hdId, hdTm) <- newMeta EmptyFC top Env.empty (MN stem 71) intTy (Hole 0 Inference) True
+  Admitted tDep <- admitSolution Env.empty hdTm (Ref EmptyFC Func depRef)
+    | Rejected msg => throw (InternalError ("21b admit h := dep failed: " ++ msg))
+  ep21b <- currentEpoch
+  ignore $ addDef depRef depStrDef
+  require "21b addDef unexpectedly bumped epoch" (ep21b == !(currentEpoch))
+  assertLeftUnchanged "21b mutated dep Int->String" [hdId, depIdx] (commitTicketGroup Nothing [tDep])
+  -- 21c. Type alias aliasTy = Int -> String without epoch bump (equal target h : aliasTy).
+  aliasNm <- intern "witnessMutAlias"
+  let aliasRef : Name = UN (Basic aliasNm)
+      mkAliasDef : ClosedTerm -> GlobalDef
+      mkAliasDef rhsTy = newDef EmptyFC aliasRef top [] (TType EmptyFC (MN stem 72)) (specified Public)
+                           (PMDef (MkPMDefInfo NotHole True) [] (LiveBody (STerm 0 rhsTy) []))
+  aliasIdx <- addDef aliasRef (mkAliasDef intTy)
+  (haId, haTm) <- newMeta EmptyFC top Env.empty (MN stem 73) (Ref EmptyFC Func aliasRef) (Hole 0 Inference) True
+  Admitted tAlias <- admitSolution Env.empty haTm (PrimVal EmptyFC (I 4))
+    | Rejected msg => throw (InternalError ("21c admit h := 4 on aliasTy failed: " ++ msg))
+  ep21c <- currentEpoch
+  ignore $ addDef aliasRef (mkAliasDef strTy)
+  require "21c addDef unexpectedly bumped epoch" (ep21c == !(currentEpoch))
+  assertLeftUnchanged "21c mutated aliasTy Int->String" [haId, aliasIdx] (commitTicketGroup Nothing [tAlias])
+  -- 21d. Deferred obligation (?A : Type, ?h : ?A, admit ?h := dep) with dep mutated Int->String.
+  ignore $ addDef depRef depIntDef
+  (aDepId, aDepTm) <- newMeta EmptyFC top Env.empty (MN stem 74) (TType EmptyFC (MN stem 75)) (Hole 0 Inference) True
+  (hDepId, hDepTm) <- newMeta EmptyFC top Env.empty (MN stem 76) aDepTm (Hole 0 Inference) True
+  Admitted tOblDep <- admitSolution Env.empty hDepTm (Ref EmptyFC Func depRef)
+    | Rejected msg => throw (InternalError ("21d admit h := dep with obligation failed: " ++ msg))
+  ep21d <- currentEpoch
+  ignore $ addDef depRef depStrDef
+  require "21d addDef unexpectedly bumped epoch" (ep21d == !(currentEpoch))
+  assertLeftUnchanged "21d mutated dep under deferred obligation" [aDepId, hDepId, depIdx]
+    (commitTicketGroup Nothing [tOblDep])
+  require "21d ?A closed on refusal" !(isCurrentHole aDepId)
+  require "21d ?h closed on refusal" !(isCurrentHole hDepId)
+  -- 21e. Positive control: restore dep : Int, admit with ReadCertificate, commit atomically.
+  ignore $ addDef depRef depIntDef
+  (tOk, certOk) <- withReadCert $ do
+    ignore $ lookupCtxtExact depRef (gamma !(get Ctxt))
+    admitSolution Env.empty hDepTm (Ref EmptyFC Func depRef)
+  Admitted tOblOk <- pure tOk
+    | Rejected msg => throw (InternalError ("21e re-admit failed: " ++ msg))
+  case !(commitTicketGroup (Just certOk) [tOblOk]) of
+       Right () => pure ()
+       Left err => throw (InternalError ("21e positive ReadCertificate+obligation commit failed: " ++ err))
+  require "21e ?A still open after commit" (not !(isCurrentHole aDepId))
+  require "21e ?h still open after commit" (not !(isCurrentHole hDepId))
 
 covering
 main : IO ()

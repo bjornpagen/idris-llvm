@@ -1290,10 +1290,4 @@ export
 publishDeclGroup : {auto c : Ref Ctxt Defs} ->
                    {auto u : Ref UST UState} ->
                    ReadCertificate -> List SolutionTicket -> Core (Either String ())
-publishDeclGroup cert tickets = do
-  defs <- get Ctxt
-  Right () <- validateReadCert defs cert
-    | Left err => pure (Left err)
-  case tickets of
-    [] => pure (Right ())
-    _  => commitTicketGroup [] tickets
+publishDeclGroup cert tickets = commitTicketGroup (Just cert) tickets
