@@ -27,8 +27,7 @@ import Data.Fin
 import Data.IOArray
 import Data.List
 import Data.List1
-import Data.List
-import Data.List1.HasLength
+import Data.List.HasLength
 import Data.SortedMap
 import Data.String
 import Data.Nat
