@@ -39,14 +39,16 @@ record Dispatch where
   order : List (RegionId, Nat)
   labels : SM.SortedMap Integer Nat
 
-dispatchOf : List1 FnId -> Nat -> FnGraph -> Maybe Dispatch
-dispatchOf entry base g = do
+dispatchOf : {0 imports : RustRegistry} -> {0 m : UIRModule} ->
+             LinkedProof PhPostDefunc imports m -> List1 FnId -> Nat -> FnGraph -> Maybe Dispatch
+dispatchOf linked entry base g = do
   _ <- guard (not (exposedRoot entry g))
+  cb <- linkedBody linked g.fnId
   r <- fastRootRegion g
-  sw <- lookupNode r.term g.nodes
+  sw <- bodyNode cb r.term
   InstSwitch cs def <- pure sw.instr | _ => Nothing
   [t] <- pure sw.src | _ => Nothing
-  tag <- lookupNode t g.nodes
+  tag <- bodyNode cb t
   _ <- guard (tag.instr == InstTag && not (null cs) && all (\(k, _) => k >= 0 && k <= 4294967295) cs)
   [v] <- pure tag.src | _ => Nothing
   (i, p) <- parameterAt r v
@@ -66,8 +68,9 @@ dispatchOf entry base g = do
 Workers : Type
 Workers = FnFacts (Maybe Dispatch)
 
-indexWorker : List1 FnId -> (Nat, List (FnId, Dispatch)) -> FnGraph -> (Nat, List (FnId, Dispatch))
-indexWorker entry acc@(base, ws) g = case dispatchOf entry base g of
+indexWorker : {0 imports : RustRegistry} -> {0 m : UIRModule} ->
+              LinkedProof PhPostDefunc imports m -> List1 FnId -> (Nat, List (FnId, Dispatch)) -> FnGraph -> (Nat, List (FnId, Dispatch))
+indexWorker linked entry acc@(base, ws) g = case dispatchOf linked entry base g of
   Nothing => acc
   Just d => (base + S (length d.order), (g.fnId, d) :: ws)
 
@@ -154,9 +157,10 @@ rebind f g = case sameSignatureDec g f of
   No _   => Left (ErrInFunction f.fnName (ErrBadRootRegion g.root))
 
 export
-pruneDispatch : (m : UIRModule) -> Either VerifyError (BodyRevision (\_ => ()) m.fns)
-pruneDispatch m =
-  let (cap, rows) = foldl (indexWorker m.roots) (1, []) m.fns in
+pruneDispatch : (m : UIRModule) -> (linked : LinkedProof PhPostDefunc imports m) ->
+                Either VerifyError (BodyRevision (\_ => ()) m.fns)
+pruneDispatch m linked =
+  let (cap, rows) = foldl (indexWorker linked m.roots) (1, []) m.fns in
   if null rows then Right (Arena.Revised m.fns [] (retained m.fns)) else runST (\s => do
     let ws = factsFrom Nothing m.nextFn (map (\(f, d) => (f, Just d)) rows)
     Right seen <- reachable {s} cap ws rows m.fns | Left err => pure (Left err)

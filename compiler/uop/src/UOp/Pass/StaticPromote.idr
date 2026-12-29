@@ -115,41 +115,55 @@ Show StaticPromoteError where
 private
 data PromoRun : (0 input : UIRModule) -> Type where
   MkPromoRun : (0 allowed : NatMap ()) ->
-               (afterFns : List FnGraph) ->
+               (revision : BodyRevision (\_ => ()) input.fns) ->
                (tally : Nat) ->
                (0 sumsOk : ClosedPromoSums input allowed) ->
-               (0 fnsOk : All2 (FnPromoProof allowed) input.fns afterFns) ->
+               (0 fnsOk : All2 (FnPromoProof allowed) input.fns revision.bodies) ->
                PromoRun input
 
 ||| The input phase excludes resets. Reuse pairing only sees the resulting
 ||| allocation forms, so a promoted cell cannot be its fresh destination.
 export
-runStaticPromotion : (imports : RustRegistry) -> (0 src : Subject hw imports) -> {0 m : UIRModule} ->
-                     (1 job : Pipeline.Start src PromoteAt imports m m) -> LinkedProof PhPostArrays imports m ->
+runStaticPromotion : (0 src : Subject hw imports) -> {0 m : UIRModule} ->
+                     (1 job : Pipeline.Start src PromoteAt imports m) ->
                      Either StaticPromoteError (Change {a=Promotion imports m} src Nothing Nothing PhPostArrays PhPostArrays m (.promoted))
-runStaticPromotion imports src job linked = takeInput job (\(Given input) =>
-    let env = moduleTypeEnvOf input
-        res : Either StaticPromoteError (PromoRun input)
-        res = runST (\s => do
-          eligible <- closedSumsST {s} promotionDependencies env input.fns
-          allowed <- collectAllowedST eligible input.sums
-          Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
-            | Nothing => pure (Left ErrPromoSumsNotClosed)
-          Right (PromotedInOrder afterFns tally fnsOk) <-
-            promoteFnsST allowed input.fns (\fg =>
-              if hasFreshCon fg then promoteFnST eligible fg else pure Nothing)
-            | Left (fnNm, reason) => pure (Left (ErrPromoFnRejected fnNm (show reason)))
-          pure (Right (MkPromoRun allowed afterFns tally sumsOk fnsOk)))
-    in case res of
-      Left err => Left err
-      Right (MkPromoRun allowed afterFns tally sumsOk fnsOk) =>
-        if tally == 0
-          then Right (Revised (StaticCells input linked 0) (unchanged linked))
-          else
-            let out : UIRModule
-                out = MkUIRModule input.roots input.nextFn input.sums input.closures afterFns
-            in case checkLinked PhPostArrays imports out of
-                 Left err => Left (ErrPromoLink err)
-                 Right ok =>
-                   let 0 rev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
-                   in Right (Revised (StaticCells out ok tally) rev))
+runStaticPromotion src job = takeInput job $ \t =>
+  let AtPromote imports = stageSpec t
+      Element input Refl = stageSubject t
+      linked = stageLinked t
+      env = moduleTypeEnvOf input
+      res : Either StaticPromoteError (PromoRun input)
+      res = runST (\s => do
+        eligible <- closedSumsST {s} promotionDependencies env input.fns
+        allowed <- collectAllowedST eligible input.sums
+        Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
+          | Nothing => pure (Left ErrPromoSumsNotClosed)
+        case allowed of
+          NLeaf => pure (Right (MkPromoRun NLeaf (Arena.Revised input.fns [] (allUnedited input.fns)) 0 sumsOk (allRefl input.fns)))
+          _ => do
+            Right (PromotedInOrder rev tally fnsOk) <-
+              promoteFnsST allowed input.fns (\fg =>
+                if hasFreshCon fg then promoteFnST eligible fg else pure Nothing)
+              | Left (fnNm, reason) => pure (Left (ErrPromoFnRejected fnNm (show reason)))
+            pure (Right (MkPromoRun allowed rev tally sumsOk fnsOk)))
+  in case res of
+       Left err => Left err
+       Right (MkPromoRun allowed rev tally sumsOk fnsOk) =>
+         if tally == 0
+           then Right (Revised (StaticCells input linked 0) (unchanged linked))
+           else
+             case checkRevision PhPostArrays imports input linked rev of
+               Left err => Left (ErrPromoLink err)
+               Right ok =>
+                 case input of
+                   MkUIRModule _ _ _ _ _ =>
+                     let 0 pRev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
+                     in Right (Revised (StaticCells (revisedModule input rev) ok tally) pRev)
+  where
+    0 allUnedited : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
+    allUnedited [] = Unedited
+    allUnedited (_ :: fs) = RetainedBody () (allUnedited fs)
+
+    0 allRefl : {0 allowed : NatMap ()} -> (fs : List FnGraph) -> All2 (FnPromoProof allowed) fs fs
+    allRefl [] = Nil2
+    allRefl (f :: fs) = Cons2 (fnPromoRefl f) (allRefl fs)

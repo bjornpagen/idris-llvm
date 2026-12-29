@@ -411,4 +411,9 @@ carriersST asks m edges = case filter asks m.fns of
     forEachST m.fns (\f => forEachST !(calleesST edges f.fnId) (\fn => modifyIdTable callers fn (f.fnId ::)))
     res <- visitOnceCheckedST m.nextFn (filter (within m.nextFn) (map (.fnId) fns))
              (\fn => map (filter (within m.nextFn) . fromMaybe []) (readIdTable callers fn))
-    either (const (emptyVisitedView m.nextFn)) pure res
+    case res of
+      Right view => pure view
+      Left _ => do
+        -- Fail closed: conservatively mark every in-bound function when traversal aborts.
+        fallback <- visitOnceCheckedST m.nextFn (filter (within m.nextFn) (map (.fnId) m.fns)) (\_ => pure [])
+        either (const (emptyVisitedView m.nextFn)) pure fallback

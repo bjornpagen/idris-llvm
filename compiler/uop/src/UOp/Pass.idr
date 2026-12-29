@@ -34,11 +34,23 @@ namespace Pipeline
   StageCtx : Boundary -> Type
   StageCtx StartInline   = OptNotesConfig
   StageCtx TransitionsAt = ()
-  StageCtx ColumnsAt     = ()
+  StageCtx ColumnsAt     = HwTarget
   StageCtx SimplifyAt    = (HwTarget, OptNotesConfig)
   StageCtx PromoteAt     = RustRegistry
   StageCtx MemoryAt      = (OptNotesConfig, FnId -> Bool, LayoutTable)
   StageCtx TailAt        = (OptNotesConfig, LayoutTable)
+
+  public export
+  StageSubject : Boundary -> RustRegistry -> Type
+  StageSubject StartInline imports = Program PhPostDefunc imports
+  StageSubject (MemoryAt)  _       = Demands
+  StageSubject _           _       = UIRModule
+
+  public export
+  stageGraph : (at : Boundary) -> StageSubject at imports -> UIRModule
+  stageGraph StartInline p = programModule p
+  stageGraph MemoryAt    d = demandProgram d
+  stageGraph _           m = m
 
   public export
   stageLayout : (at : Boundary) -> StageCtx at -> Maybe LayoutTable
@@ -69,7 +81,7 @@ namespace Pipeline
                    (at : Boundary) -> (0 ctx : StageCtx at) -> Type where
     AtStartInline : (cfg : OptNotesConfig) -> StageSpec hw imports StartInline cfg
     AtTransitions : StageSpec hw imports TransitionsAt ()
-    AtColumns     : StageSpec hw imports ColumnsAt ()
+    AtColumns     : (hw : HwTarget) -> StageSpec hw imports ColumnsAt hw
     AtSimplify    : (hw : HwTarget) -> (cfg : OptNotesConfig) ->
                     StageSpec hw imports SimplifyAt (hw, cfg)
     AtPromote     : (imports : RustRegistry) -> StageSpec hw imports PromoteAt imports
@@ -86,33 +98,53 @@ namespace Pipeline
   data Start : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
                (0 src : Subject hw imports) ->
                (0 at : Boundary) -> (0 context : StageCtx at) ->
-               (0 subject : a) -> (0 before : UIRModule) -> Type where
+               (0 subject : StageSubject at imports) -> Type where
     Begin : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
             {0 src : Subject hw imports} ->
             {0 at : Boundary} -> {0 context : StageCtx at} ->
-            {0 before : UIRModule} ->
-            (x : a) ->
-            (0 prev : Revision src Nothing (stageLayout at context) PhPreDefunc (stagePhase at) src.input.mod before) ->
-            (0 linked : LinkedProof (stagePhase at) imports before) ->
-            Start src at context x before
+            {0 subject : StageSubject at imports} ->
+            (spec : StageSpec hw imports at context) ->
+            (x : StageSubject at imports) ->
+            (0 same : x = subject) ->
+            (0 prev : Revision src Nothing (stageLayout at context) PhPreDefunc (stagePhase at) src.input.mod (stageGraph at subject)) ->
+            (linked : LinkedProof (stagePhase at) imports (stageGraph at subject)) ->
+            Start src at context subject
 
   ||| Sole sealed stage-entry issuer (keeps `Begin` strictly private).
   export
   enterStage : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
                {0 src : Subject hw imports} ->
                {0 at : Boundary} -> {0 ctx : StageCtx at} ->
-               {0 before : UIRModule} ->
-               (0 spec : StageSpec hw imports at ctx) ->
-               (x : a) ->
-               (0 prev : Revision src Nothing (stageLayout at ctx) PhPreDefunc (stagePhase at) src.input.mod before) ->
-               (0 linked : LinkedProof (stagePhase at) imports before) ->
-               Start src at ctx x before
-  enterStage _ x prev linked = Begin x prev linked
-
-  public export
-  data Taken : (0 _ : a) -> Type where
-    Given : (x : a) -> Taken x
+               (spec : StageSpec hw imports at ctx) ->
+               (x : StageSubject at imports) ->
+               (0 prev : Revision src Nothing (stageLayout at ctx) PhPreDefunc (stagePhase at) src.input.mod (stageGraph at x)) ->
+               (linked : LinkedProof (stagePhase at) imports (stageGraph at x)) ->
+               Start src at ctx x
+  enterStage spec x prev linked = Begin spec x Refl prev linked
 
   export
-  takeInput : (1 job : Start src at context subject before) -> (Taken subject -> r) -> r
-  takeInput (Begin x _ _) use = use (Given x)
+  data Taken : (0 hw : HwTarget) -> (0 imports : RustRegistry) ->
+               (0 at : Boundary) -> (0 context : StageCtx at) ->
+               (0 subject : StageSubject at imports) -> Type where
+    Given : (spec : StageSpec hw imports at context) ->
+            (x : StageSubject at imports) ->
+            (0 same : x = subject) ->
+            (linked : LinkedProof (stagePhase at) imports (stageGraph at subject)) ->
+            Taken hw imports at context subject
+
+  export
+  stageSpec : Taken hw imports at context subject -> StageSpec hw imports at context
+  stageSpec (Given spec _ _ _) = spec
+
+  export
+  stageSubject : Taken hw imports at context subject -> Subset (StageSubject at imports) (\x => x = subject)
+  stageSubject (Given _ x same _) = Element x same
+
+  export
+  stageLinked : Taken hw imports at context subject -> LinkedProof (stagePhase at) imports (stageGraph at subject)
+  stageLinked (Given _ _ _ linked) = linked
+
+  export
+  takeInput : (1 job : Start {hw} {imports} src at context subject) ->
+              (Taken hw imports at context subject -> r) -> r
+  takeInput (Begin spec x same _ linked) use = use (Given spec x same linked)

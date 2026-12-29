@@ -179,8 +179,9 @@ refined m = do
   Pass.Revised (closed, _) rev <- assertOk "close" (defunctionalizeModuleChecked noImports src)
   linked <- assertOk "link" (linkProgram closed)
   Pass.Revised plan _ <- assertOk "demands" $
-    takeInput (enterStage (AtStartInline OptNotesOff) closed rev linked)
-      (\(Given p) => discoverDemands src noImports p linked)
+    takeInput (enterStage (AtStartInline OptNotesOff) closed rev linked) $ \t =>
+      let Element p Refl = stageSubject t
+      in discoverDemands src noImports p (stageLinked t)
   prior <- entryGraph (programModule (plannedProgram plan))
   done <- assertOk "inline" (runInlining OptNotesOff (plannedProgram plan) (plannedDemands plan) (plannedGraph plan) (plannedLink plan))
   first <- entryGraph done.inlinedModule
@@ -221,8 +222,7 @@ shared m = do
   src <- fixture (LibraryImage []) m.entryName m
   body <- probeSimplify targetAppleM6 m
   valid <- assertOk "simplified" (checkLinked PhPostArrays noImports body.simplified)
-  let Pass.Revised done _ = memoizePureCafs src body valid
-  _ <- assertOk "memoized" (checkLinked PhPostArrays noImports done.memoized)
+  Pass.Revised done _ <- assertOk "memoized" (memoizePureCafs src body valid)
   first <- entryGraph done.memoized
   Right (done.memoized, first, done.cafCount)
 

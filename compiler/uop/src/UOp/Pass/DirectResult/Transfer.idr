@@ -104,7 +104,7 @@ record Transfer where
 
 continuation : Nat -> UOpId -> Exit -> List UOpNode -> List UOpId -> UOpId -> Maybe ExitBody
 continuation sid call e ns ss t = do
-  end <- lookupNode t ns
+  end <- find (\n => n.nodeId == t) ns
   guard (elem end.op [OpReturn, OpTailCall, OpCrash] && all (null . childRegionsOfNode) ns)
   let (fields, code) = partition (\n => elem call n.src) ns
   -- Bind every occurrence to its original value. Absent fields have
@@ -124,9 +124,9 @@ continuation sid call e ns ss t = do
 -- branch bodies would require cloning code or inventing missing fields.
 caseArms : FnGraph -> RegionNode -> Producer -> UOpId -> UOpId -> Maybe (List ExitBody)
 caseArms g root p call tag = do
-  tagNd <- lookupNode tag g.nodes
+  tagNd <- find (\n => n.nodeId == tag) g.nodes
   guard (tagNd.instr == InstTag && tagNd.src == [call])
-  sw <- lookupNode root.term g.nodes
+  sw <- find (\n => n.nodeId == root.term) g.nodes
   InstSwitch as def <- pure sw.instr | _ => Nothing
   guard (sw.src == [tag] && all (\n => n.nodeId == root.term || not (elem tag n.src)) g.nodes)
   let labels = SM.fromList (reverse as)

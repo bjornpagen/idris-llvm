@@ -49,7 +49,7 @@ relay : Sources -> FnGraph -> List UOpId -> Maybe (FnGraph, List UOpId)
 relay sources f args = do
   [root] <- pure f.regions | _ => Nothing
   guard (null root.stmts && all (isUnboxedScalar . fst) f.params)
-  t <- lookupNode root.term f.nodes
+  t <- find (\n => n.nodeId == root.term) f.nodes
   InstTailCall target <- pure t.instr | _ => Nothing
   g <- SM.lookup target sources.defs
   let inputs = SM.fromList (zip root.params args)

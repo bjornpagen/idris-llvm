@@ -25,6 +25,6 @@ modules
   , UOp.Pass.Test.Interactions
   , UOp.Pass.Pipeline.Steps
   , UOp.Pass.Test.Sweep.Clients.Contracts, UOp.Pass.Test.Sweep.Clients.Occurrences
-  , UOp.Pass.Test.Sweep.Clients.Transfer, UOp.Pass.Test.Sweep.Clients, UOp.Pass.Test
+  , UOp.Pass.Test.Sweep.Clients, UOp.Pass.Test
   , UOp.Emit.PTX.BlackwellTest
   , UOp.Examples, UOp.BoundsCheck, UOp.Main

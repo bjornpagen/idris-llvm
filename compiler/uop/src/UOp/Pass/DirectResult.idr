@@ -95,7 +95,7 @@ routeResults imports src calls with (routes calls) proof exact
   _ | Right (Just plan) = do
     ok <- mapFst BrokenTransfer (checkLinked PhPostArrays imports (demandProgram plan.selected))
     Element () batch <- certifyDirectTransfers (maybe (demandProgram (originalCalls calls)) (.afterMod) plan.foldSynth)
-                                              (demandProgram plan.selected) plan.transfers
+                                              (demandProgram plan.selected) plan.transfers plan.stepInOut
     Right (plan.selected ** Routed plan plan.obligations Refl exact ok batch)
 
 export
@@ -128,7 +128,7 @@ auditReturns returns m loans =
     entry : SM.SortedMap FnId FnGraph -> Activation table -> Maybe (FnId, FnId)
     entry seen a = do
       wrapper <- SM.lookup a.caller seen
-      InstCall target <- map (.instr) (lookupNode a.site wrapper.nodes) | _ => Nothing
+      InstCall target <- map (.instr) (find (\n => n.nodeId == a.site) wrapper.nodes) | _ => Nothing
       pure (target, a.original)
 
     visit : SM.SortedMap FnId FnId -> FnGraph -> FnId -> Bool -> SS.SortedSet FnId -> Either DirectError (SS.SortedSet FnId)

@@ -9,6 +9,7 @@ import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Nat
 import Decidable.Equality
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Check
@@ -22,7 +23,6 @@ import UOp.Typed
 import UOp.Types
 import UOp.Pass.Test.Sweep.Clients.Contracts
 import UOp.Pass.Test.Sweep.Clients.Occurrences
-import UOp.Pass.Test.Sweep.Clients.Transfer
 
 %hide UOp.Arena.before
 %default total
@@ -155,6 +155,32 @@ promotion fn expected order = do
   let 0 step : Revision src Nothing Nothing PhPostArrays PhPostArrays (promoModule fn) (promoModule out)
       step = promoteStaticRevision entered finished Refl Refl Refl Refl closed (Cons2 witness Nil2)
   assertEq (fn.fnName ++ " exact promotion") True (out == expected)
+
+pull2x2Result : Either PullLookupError (Bool, Nat, Nat)
+pull2x2Result =
+  let i64Ty = TInt W64 Signed
+      uX = idAt 0; uE0 = idAt 1; uE1 = idAt 2; uC0 = idAt 3; uC1 = idAt 4
+      uPI = idAt 5; uPJ = idAt 6; uB = idAt 7; uBT = idAt 8; uA = idAt 9
+      uS = idAt 10; uRes = idAt 11; uRet = idAt 12
+      rRoot = idAt 0; rBody = idAt 1
+      lit : UOpId -> Integer -> UOpNode
+      lit u v = allocatedNode u i64Ty rRoot [] (InstConst (CBits W64 Signed v))
+      bNd  = allocatedNode uB (TArray 2 i64Ty) rRoot [uE0, uE1] (InstArrayBuild 2 rBody)
+      btNd = allocatedNode uBT i64Ty rBody [uPJ] InstReturn
+      aNd  = allocatedNode uA i64Ty rRoot [uB, uC0, uC1] InstArrayIndex
+      sNd  = allocatedNode uS i64Ty rRoot [uX, uC0] (InstAlu AluAdd)
+      rNd  = allocatedNode uRes (TSum 0) rRoot [uX, uA, uS] (InstCon 0 0 FreshCell)
+      tNd  = allocatedNode uRet (TSum 0) rRoot [uRes] InstReturn
+      rootR = MkRegionNode rRoot Nothing RgnFnBody [MkBlockArg uX i64Ty Borrow] [] [uE0, uE1, uC0, uC1, uB, uA, uS, uRes] uRet
+      bodyR = MkRegionNode rBody (Just rRoot) RgnArrayBody [MkBlockArg uPI i64Ty Borrow, MkBlockArg uPJ i64Ty Borrow] [] [] uBT
+      f = MkFnGraph (idAt 0) "pull2x2" (TSum 0) rRoot
+            [lit uE0 2, lit uE1 2, lit uC0 0, lit uC1 1, bNd, btNd, aNd, sNd, rNd, tNd] [rootR, bodyR]
+      kept = take 4 f.nodes ++ [sNd, allocatedNode uRes (TSum 0) rRoot [uX, uC1, uS] (InstCon 0 0 FreshCell)]
+      expected = {nodes := kept ++ [tNd], regions := [{stmts := map (.nodeId) kept} rootR]} f
+  in case runST (\scope => fusePullRoundST {s=scope} {plain=[]} f (countBuilds f) Refl) of
+       NoPullCandidates _ => Right (False, 0, countBuilds f)
+       FuseStepFailed err => Left err
+       FusedPullStep out _ _ n left _ _ => Right (out == expected, n, left)
 
 pullRound : Tested String
 pullRound = case pull2x2Result of

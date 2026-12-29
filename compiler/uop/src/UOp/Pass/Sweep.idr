@@ -40,7 +40,6 @@ import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import public UOp.Pass.Sweep.Edits
-import public UOp.Pass.Sweep.Transfer
 import public UOp.Pass.Sweep.Promotion
 
 %hide Prelude.(>>)
@@ -78,15 +77,6 @@ arraysIdle m = allList (\f => scan False False f.nodes) m.fns
       OpArrayIndex => not build && scan build True ns
       op => not (arrayMutationOp op) && scan build access ns
 
-public export
-0 PhaseStep : Maybe LayoutTable -> Phase -> Phase -> UIRModule -> UIRModule -> Type
-PhaseStep Nothing  PhPreDefunc  PhPostDefunc _ after = defuncIdle after = True
-PhaseStep Nothing  PhPostDefunc PhPostArrays _ after = arraysIdle after = True
-PhaseStep (Just _) PhPostArrays PhPostMemory b after = (after.sums = b.sums, after.closures = [])
-PhaseStep (Just _) PhPostMemory PhPostTRMC   b after = (after.sums = b.sums, after.closures = [])
-PhaseStep (Just _) PhPostTRMC   PhPostFrames b after = (after.sums = b.sums, after.closures = [])
-PhaseStep _        p            q            _ _     = p = q
-
 -- A checked phase transition fixes both module endpoints and every fact needed to connect them.
 public export
 data StageEvidence : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subject hw imports) ->
@@ -94,7 +84,7 @@ data StageEvidence : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src :
   Pruned : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
     {0 r : BodyRevision (\_ => ()) m.fns} ->
     (0 input : LinkedProof PhPostDefunc imports m) ->
-    (0 exact : pruneDispatch m = Right r) ->
+    (0 exact : pruneDispatch m input = Right r) ->
     (0 checked : LinkedProof PhPostDefunc imports (revisedModule m r)) ->
     StageEvidence src Nothing Nothing PhPostDefunc PhPostDefunc m (revisedModule m r)
   SplitColumns : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
@@ -109,13 +99,15 @@ data StageEvidence : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src :
     StageEvidence src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
   ClosedDelays : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
-    (0 exact : closeSuspensions hw m prior = Right out) ->
+    (0 exact : closeSuspensions hw m prior = Right (ClosedDelaysTo out)) ->
     (0 checked : LinkedProof PhPostArrays imports (installClosed m out)) ->
     StageEvidence src Nothing Nothing PhPostArrays PhPostArrays m (installClosed m out)
-  WriterWorkers : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
+  WriterWorkers : {0 src : Subject hw imports} -> {0 m, out : UIRModule} ->
+    {0 stats : StrWriterStats} -> {0 same : out.roots = m.roots} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
-    (0 checked : LinkedProof PhPostArrays imports (lowerStringWriters m).written) ->
-    StageEvidence src Nothing Nothing PhPostArrays PhPostArrays m (lowerStringWriters m).written
+    (0 exact : lowerStringWriters m = WritersChanged out stats same) ->
+    (0 checked : LinkedProof PhPostArrays imports out) ->
+    StageEvidence src Nothing Nothing PhPostArrays PhPostArrays m out
   InlineImage : {0 src : Subject hw imports} -> {0 cfg : OptNotesConfig} ->
     {0 p : Program PhPostDefunc imports} -> {0 d : Demands} -> {0 done : Inlined imports p.roots} ->
     {0 valid : LinkedProof PhPostDefunc imports (programModule p)} ->
@@ -140,14 +132,15 @@ data StageEvidence : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src :
     (0 paid : Charged table (demandProgram d).roots (linkedSignatures checked) fs) ->
     StageEvidence src (Just table) (Just table) PhPostArrays PhPostMemory (demandProgram d) (ownedGraph d fs)
   LoopWorkers : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
-    {0 cfg : OptNotesConfig} -> {0 entries, result : List FnGraph} -> {0 end : Bound Functions} ->
+    {0 cfg : OptNotesConfig} -> {0 entries : List FnGraph} -> {0 end : Bound Functions} ->
+    {0 counted : BodyRevision (\_ => ()) (loopGraph m end entries).fns} ->
     {0 stats : TailStats} -> {0 notes : List OptNote} ->
     (0 input : LinkedProof PhPostMemory imports m) ->
     (0 exact : runTailPassWithNotes cfg table m = Right (entries, end, stats, notes)) ->
     (0 checked : LinkedProof PhPostTRMC imports (loopGraph m end entries)) ->
-    (0 lowered : lowerCountedLoops table (loopGraph m end entries) = Right result) ->
-    (0 valid : LinkedProof PhPostTRMC imports (loopGraph m end result)) ->
-    StageEvidence src (Just table) (Just table) PhPostMemory PhPostTRMC m (loopGraph m end result)
+    (0 lowered : lowerCountedLoops table (loopGraph m end entries) checked = Right counted) ->
+    (0 valid : LinkedProof PhPostTRMC imports (revisedModule (loopGraph m end entries) counted)) ->
+    StageEvidence src (Just table) (Just table) PhPostMemory PhPostTRMC m (revisedModule (loopGraph m end entries) counted)
   Framed : {0 src : Subject hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
     (0 prior : LinkedProof PhPostTRMC imports m) ->
     (0 credits : Counted table (linkedSignatures prior) m) ->
@@ -176,21 +169,6 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subj
   Bodies : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 rev : List FnGraph} ->
            (0 linked : LinkedProof p imports m) -> (0 trace : Sweep pl p (plainAt pl hw m) a b m.fns [] rev) ->
            Revision src pl pl p p m (MkUIRModule m.roots m.nextFn m.sums m.closures (reverse rev))
-  ModuleStep : {0 src : Subject hw imports} -> {0 before, after : UIRModule} ->
-               {0 bFns, aFns : List FnGraph} ->
-               (0 phaseOk : PhaseStep pl p q before after) ->
-               (0 linkedBefore : LinkedProof p imports before) ->
-               (0 linkedAfter : LinkedProof q imports after) ->
-               (0 plans : CalleePlans) ->
-               (0 noRootPlan : (fn : FnId) -> isJust (plans fn) = True -> Not (Elem fn (forget before.roots))) ->
-               (0 sameRoots : after.roots = before.roots) ->
-               (0 rootsInBefore : All (\rid => Exists (\f => (Elem f before.fns, f.fnId = rid))) (forget before.roots)) ->
-               (0 uniqBefore : DistinctFnIds before.fns) ->
-               (0 uniqAfter : DistinctFnIds after.fns) ->
-               (0 beforePart : Perm bFns before.fns) ->
-               (0 afterPart : Perm aFns after.fns) ->
-               (0 plan : ModulePlan imports p q (plainAt pl hw before) plans before after linkedBefore linkedAfter bFns aFns) ->
-               Revision src pl pl p q before after
   NoClosures : (0 src : Subject hw imports) -> (0 idle : defuncIdle src.input.mod = True) ->
                Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod src.input.mod
   NoPulls : {0 m : UIRModule} -> (0 linked : LinkedProof PhPostDefunc imports m) ->
@@ -224,7 +202,7 @@ revisionRoots (Observed (Pruned {m=MkUIRModule _ _ _ _ _} _ _ _)) = Refl
 revisionRoots (Observed (SplitColumns {m=MkUIRModule _ _ _ _ _} _ _ _)) = Refl
 revisionRoots (Observed (LiftedFunctions {p} _ opened)) = cong (.roots) opened
 revisionRoots (Observed (ClosedDelays _ _ _)) = Refl
-revisionRoots (Observed (WriterWorkers {m} _ _)) = writerRoots (lowerStringWriters m)
+revisionRoots (Observed (WriterWorkers {same} _ _ _)) = same
 revisionRoots (Observed (InlineImage {p} {done} _ _)) = trans (inlineRoots done) (sym (programRoots p))
 revisionRoots (Observed (Simplification {done} _ _ _)) = simplifiedRoots done
 revisionRoots (Observed (ReturnWorkers receipt)) = directRoots receipt
@@ -235,7 +213,6 @@ revisionRoots (Observed (ReusedCells {m=MkUIRModule _ _ _ _ _} _ _ _ _ _)) = Ref
 revisionRoots (Observed (CarrierImage _ _ step)) = carrierRoots step
 revisionRoots (Chain l r) = trans (revisionRoots r) (revisionRoots l)
 revisionRoots (Bodies _ _) = Refl
-revisionRoots (ModuleStep _ _ _ _ _ same _ _ _ _ _ _) = same
 revisionRoots (NoClosures _ _) = Refl
 revisionRoots (NoPulls _ _) = Refl
 revisionRoots (CompleteArrays prev _) = revisionRoots prev
@@ -280,28 +257,6 @@ export
 completeArrays = CompleteArrays
 
 export
-0 commitModuleStep : {0 src : Subject hw imports} -> {0 before, after : UIRModule} ->
-                     {0 bFns, aFns : List FnGraph} ->
-                     (0 phaseOk : PhaseStep pl p q before after) ->
-                     (0 linkedBefore : LinkedProof p imports before) ->
-                     (0 linkedAfter : LinkedProof q imports after) ->
-                     (0 plans : CalleePlans) ->
-                     (0 noRootPlan : (fn : FnId) -> isJust (plans fn) = True -> Not (Elem fn (forget before.roots))) ->
-                     (0 sameRoots : after.roots = before.roots) ->
-                     (0 rootsInBefore : All (\rid => Exists (\f => (Elem f before.fns, f.fnId = rid))) (forget before.roots)) ->
-                     (0 uniqBefore : DistinctFnIds before.fns) ->
-                     (0 uniqAfter : DistinctFnIds after.fns) ->
-                     (0 beforePart : Perm bFns before.fns) ->
-                     (0 afterPart : Perm aFns after.fns) ->
-                     (0 plan : ModulePlan imports p q (plainAt pl hw before) plans before after linkedBefore linkedAfter bFns aFns) ->
-                     Revision src pl pl p q before after
-commitModuleStep = ModuleStep
-
-export
-0 unchanged : (0 linked : LinkedProof p imports m) -> Revision src pl pl p p m m
-unchanged = Still
-
-export
 0 compose : (0 _ : Revision src pl0 pl1 p q x y) -> (0 _ : Revision src pl1 pl2 q r y z) -> Revision src pl0 pl2 p r x z
 compose = Chain
 
@@ -313,36 +268,43 @@ export
                 Revision src Nothing (Just layouts) PhPostArrays PhPostArrays m m
 crossLayout cfg _ notes = CrossLayout cfg notes
 
-export
-data Completed : (0 src : Subject hw imports) -> (0 place : Maybe LayoutTable) -> (0 p : Phase) -> (0 input : UIRModule) -> Type where
-  Closed : (out : UIRModule) -> (0 evidence : Revision src place place p p input out) -> Completed src place p input
-
-export
-output : Completed src place p input -> UIRModule
-output (Closed out _) = out
-
-export
-0 evidence : (c : Completed src place p input) -> Revision src place place p p input (output c)
-evidence (Closed _ rev) = rev
+public export
+data Swept : (0 src : Subject hw imports) -> (0 place : Maybe LayoutTable) ->
+             (0 p : Phase) -> (0 input : UIRModule) -> Type where
+  SweptUnchanged : (0 evidence : Revision src place place p p input input) -> Swept src place p input
+  SweptChanged   : (rev : BodyRevision (\_ => ()) input.fns) ->
+                   (0 evidence : Revision src place place p p input (revisedModule input rev)) ->
+                   Swept src place p input
 
 export
 sweep : {0 stable, task : FnGraph -> Type} -> (0 src : Subject hw imports) -> (0 place : Maybe LayoutTable) ->
         (0 p : Phase) -> (input : UIRModule) -> (0 linked : LinkedProof p imports input) ->
         (decide : (f : FnGraph) -> ST s (Verdict (stable f) (task f))) ->
         (worker : (f : FnGraph) -> task f -> ST s (Edit place p (plainAt place hw input) f)) ->
-        (changed : FnId -> ST s ()) -> ST s (Completed src place p input)
-sweep {hw} {stable} {task} src place p input linked decide worker changed = walk False input.fns [] Begin
+        (changed : FnId -> ST s ()) -> ST s (Swept src place p input)
+sweep {hw} {stable} {task} src place p input linked decide worker changed =
+  walk False input.fns [] [] Begin (\_, _, rest => rest)
   where
-    walk : (dirty : Bool) -> (fs, acc : List FnGraph) ->
+    walk : (dirty : Bool) -> (fs, acc, todo : List FnGraph) ->
            (0 trace : Sweep place p (plainAt place hw input) stable task input.fns fs acc) ->
-           ST s (Completed src place p input)
-    walk False [] _ _ = pure (Closed input (Still linked))
-    walk True [] acc trace = pure (Closed (MkUIRModule input.roots input.nextFn input.sums input.closures (reverse acc)) (Bodies linked trace))
-    walk dirty (f :: fs) acc trace = decide f >>= \case
-      Reuse why => walk dirty fs (f :: acc) (Kept trace (Reuse why))
+           (0 resume : (xs, ys : List FnGraph) -> BodyEdits (\_ => ()) fs xs ys ->
+             BodyEdits (\_ => ()) input.fns (reverseOnto xs acc) (reverseOnto ys todo)) ->
+           ST s (Swept src place p input)
+    walk False [] _ _ _ _ = pure (SweptUnchanged (Still linked))
+    walk True [] acc todo trace resume =
+      let rev : BodyRevision (\_ => ()) input.fns
+          rev = Revised (reverse acc) (reverse todo) (resume [] [] Unedited)
+      in pure $ case input of
+           MkUIRModule _ _ _ _ _ => SweptChanged rev (Bodies linked trace)
+    walk dirty (f :: fs) acc todo trace resume = decide f >>= \case
+      Reuse why => walk dirty fs (f :: acc) todo (Kept trace (Reuse why))
+                     (\xs, ys, tl => resume (f :: xs) ys (RetainedBody () tl))
       Run job => worker f job >>= \edit =>
-        useEdit edit (walk dirty fs (f :: acc) (Kept trace (Run job))) $ \g, rule =>
-          changed f.fnId >> walk True fs (g :: acc) (Changed trace job rule)
+        useEdit edit
+          (walk dirty fs (f :: acc) todo (Kept trace (Run job))
+             (\xs, ys, tl => resume (f :: xs) ys (RetainedBody () tl))) $ \g, rule =>
+            changed f.fnId >> walk True fs (g :: acc) (g :: todo) (Changed trace job rule)
+              (\xs, ys, tl => resume (g :: xs) (g :: ys) (ReplacedBody (ruleSignature rule) tl))
 
 public export
 data ArrayFnDone : (0 plain : List Nat) -> (0 f : FnGraph) -> Type where

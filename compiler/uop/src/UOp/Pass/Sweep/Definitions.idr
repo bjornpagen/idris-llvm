@@ -81,16 +81,3 @@ public export
 siteEndpoint (Erased r) = Lost r
 siteEndpoint (Survives (MkDefSite u (InNode _ _ _))) = KeptNode u
 siteEndpoint (Survives (MkDefSite u (InFormal r _ _ _ _))) = KeptFormal r.rgnId u
-
-public export
-0 headFate : {0 x, u, v, t : UOpId} -> {0 r : RegionId} -> {0 args : List BlockArg} ->
-             {0 con, field, ret : UOpNode} ->
-             (w : UOpId) ->
-             DefIn (MkFnGraph fn fnm TBool r [con, field, ret] [MkRegionNode r Nothing RgnFnBody args [] [u, v] t]) w ->
-             FateOut (MkFnGraph fn fnm TBool r [(mkTermNode t r [x] InstReturn).node] [MkRegionNode r Nothing RgnFnBody args [] [] t])
-headFate w (InFormal _ Here a aIn eq) =
-  singleton (Survives (MkDefSite w (InFormal _ Here a aIn eq)))
-headFate _ (InNode _ Here _) = singleton (Erased EraseProjectedCon)
-headFate _ (InNode _ (There Here) _) = singleton (Erased EraseFoldedProj)
-headFate _ (InNode _ (There (There Here)) _) =
-  singleton (Survives (MkDefSite t (InNode (mkTermNode t r [x] InstReturn).node Here Refl)))

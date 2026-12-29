@@ -166,11 +166,15 @@ pushScopeLayer : RegionId -> Bool -> ScopeStack -> ScopeStack
 pushScopeLayer rid iso sc = MkScopeLayer rid iso EmptyMap EmptyMap EmptyMap :: sc
 
 public export
+isBarrierSensitiveCseOp : Op -> Bool
+isBarrierSensitiveCseOp op = isHeapReadOp op || op == OpCall
+
+public export
 insertCseLayer : UOpNode -> ScopeLayer -> ScopeLayer
 insertCseLayer e l =
   let k = cseKeyOf e.instr e.src
       put = \m => insertOptMap k (e :: fromMaybe [] (lookupOptMap k m)) m
-  in if isHeapReadOp e.op
+  in if isBarrierSensitiveCseOp e.op
        then { heapCse := put l.heapCse } l
        else { pureCse := put l.pureCse } l
 
@@ -194,7 +198,7 @@ findCse heap nd = inScope (\l =>
 
 public export
 lookupCse : ScopeStack -> UOpNode -> Maybe UOpId
-lookupCse sc nd = findCse (isHeapReadOp nd.op) nd sc
+lookupCse sc nd = findCse (isBarrierSensitiveCseOp nd.op) nd sc
 
 public export
 lookupCon : ScopeStack -> UOpId -> Maybe ConInfo

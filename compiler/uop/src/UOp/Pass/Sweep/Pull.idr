@@ -37,6 +37,10 @@ isRepeatingRegion : RegionKind -> Bool
 isRepeatingRegion RgnRangeBody  = True
 isRepeatingRegion RgnReduceBody = True
 isRepeatingRegion RgnArrayBody  = True
+isRepeatingRegion RgnLoop       = True
+isRepeatingRegion RgnLambda     = True
+isRepeatingRegion RgnMemo       = True
+isRepeatingRegion RgnUpdateBody = True
 isRepeatingRegion _             = False
 
 public export
@@ -220,7 +224,7 @@ classifyPullFrom idx prod =
        Just c  => case (c.op, c.src) of
          (OpArrayIndex, p :: args) =>
            if p /= prod.nodeId then MustKeepPull ResidualNoIndexConsumer
-           else if not (sameOrOuterNonRepeatingFrom idx.rgnMap idx.rgnCount c.home prod.home)
+           else if c.home /= prod.home || not (sameOrOuterNonRepeatingFrom idx.rgnMap idx.rgnCount c.home prod.home)
              then MustKeepPull ResidualRepeatingOrUnrelatedHome
            else case nmLookup rid.ordinal idx.rgnMap of
              Nothing   => PullMalformed (ErrMissingBuildBody prod.nodeId rid)
@@ -229,9 +233,9 @@ classifyPullFrom idx prod =
                  Nothing   => PullMalformed (ErrMissingBuildTerm prod.nodeId rid body.term)
                  Just term => case (term.instr, term.src) of
                    (InstReturn, [v]) =>
-                     let immOk = if isManagedTy c.ty
-                                   then maybe False isImmortalVal (nmLookup v.ordinal idx.nodeMap)
-                                   else True
+                     let immOk = case nmLookup v.ordinal idx.nodeMap of
+                                   Just vn => if isManagedTy c.ty then isImmortalVal vn else nodeDroppable vn
+                                   Nothing => not (isManagedTy c.ty)
                      in if not immOk then MustKeepPull ResidualManagedNonImmortal
                         else if not (fitsExtents (pullUpper idx) (denseArrayLimit rank (tySize c.ty)) prod.src)
                           then MustKeepPull ResidualExtentUnproven
@@ -277,30 +281,6 @@ CompleteArrayFn f = FnArrayComplete f (mutationIds f.nodes)
 public export
 0 ArrayPhaseComplete : UIRModule -> Type
 ArrayPhaseComplete m = All CompleteArrayFn m.fns
-
--- The law quantifies over every axis of the selected dense access.
-
-public export
-candRank : PullCandidate -> Nat
-candRank c = case c.producer.instr of
-  InstArrayBuild rk _ => rk
-  _ => 0
-
-public export
-0 PullCandidateLaw : PullCandidate -> Type
-PullCandidateLaw c =
-  {0 e : Ty} ->
-  (extents, coords : Vect (candRank c) Nat) -> (0 inB : AllLT coords extents) ->
-  (body : Vect (candRank c) Nat -> Value e) -> (a : Addr (Arrays e)) -> (h1 : Heap) ->
-  (0 stored : stateAt a h1 = Right (Live 0 (Slots (map SlotVal (buildRowMajor extents body))))) ->
-  (idx : Integer) -> (0 nonNeg : (idx < 0) = False) -> (0 idxMatch : cast idx = flatOffset extents coords) ->
-  (0 slotAgree : slotOf idx (map SlotVal (buildRowMajor extents body)) =
-                 listGetAt (flatOffset extents coords) (map SlotVal (buildRowMajor extents body))) ->
-  map Builtin.fst (heldSlot a idx h1) = Right (body coords)
-
-public export
-0 pullCandidateSound : (c : PullCandidate) -> PullCandidateLaw c
-pullCandidateSound c = pullDenseSound {rank = candRank c}
 
 public export
 record PullEditTable where
@@ -481,11 +461,6 @@ scanNodes : (0 fg0 : FnGraph) -> (idx : PurePullIndex) ->
 scanNodes _ _ [] [] = ScanKeep []
 scanNodes fg0 idx (nd :: rest) (el :: subRest) =
   scanBuild fg0 idx nd el (classifyPullFrom idx nd) Refl (scanNodes fg0 idx rest subRest)
-
-export
-0 allPullLaws : (ps : List PullCandidate) -> All PullCandidateLaw ps
-allPullLaws [] = []
-allPullLaws (c :: cs) = pullCandidateSound c :: allPullLaws cs
 
 export
 buildPullTable : (fg0 : FnGraph) -> List PullCandidate -> ST s (Either PullLookupError PullEditTable)

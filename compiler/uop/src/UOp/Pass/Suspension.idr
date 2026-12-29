@@ -54,7 +54,13 @@ blocksSharing whenRun fg = anyList blocks fg.nodes
       InstMemoForce _ => case whenRun of EvaluateNow => True; OnFirstForce => False
       InstIsUnique => True
       InstLoad => True
-      InstExtCall (BuiltinCall bs) => not (canEliminate (builtinExtSym bs).effects)
+      InstExtCall (BuiltinCall bs) =>
+        not (canEliminate (builtinExtSym bs).effects) || elem bs
+          [ SymHandleFileTimeAtimeSec, SymHandleFileTimeAtimeNsec
+          , SymHandleFileTimeMtimeSec, SymHandleFileTimeMtimeNsec
+          , SymHandleFileTimeCtimeSec, SymHandleFileTimeCtimeNsec
+          , SymHandleHoldsString, SymStrFreeze
+          , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB ]
       _ => nodeMustKeep nd
 
 record Registry (0 s : Type) where
@@ -210,8 +216,14 @@ entryPoint f =
                , MkRegionNode runArm (Just entry) RgnSwitchArm [] [] [enter,value,filled,leave] miss ]
   in MkFnGraph f.force (forceName f.sid) answer entry nodes blocks
 
+public export
+data SuspensionResult : (0 m : UIRModule) -> Type where
+  NoSuspensions  : (0 closed : m.closures = []) -> SuspensionResult m
+  ClosedDelaysTo : ClosedImage -> SuspensionResult m
+
 export
-closeSuspensions : HwTarget -> (m : UIRModule) -> LinkedProof PhPostArrays imports m -> Either VerifyError ClosedImage
+closeSuspensions : HwTarget -> (m : UIRModule) -> LinkedProof PhPostArrays imports m ->
+                   Either VerifyError (SuspensionResult m)
 closeSuspensions hw m checked = runST (\s => do
   let top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
@@ -226,9 +238,9 @@ closeSuspensions hw m checked = runST (\s => do
   families <- readSTRef groups
   -- Every conversion of a memo registers a family, including types in sums.
   False <- pure (isNil families)
-    | True => case m.closures of
-        [] => pure (Right (ClosedRows m.nextFn m.sums m.fns))
-        _ => pure (Left ErrResidualClosures)
+    | True => pure $ case m.closures of
+        [] => Right (NoSuspensions Refl)
+        _ => Left ErrResidualClosures
   -- Evaluation is a zero-argument closure call. Its lift and dispatcher
   -- consume the same family, including the reserved Running/Cached tags.
   entries <- mapReverseST (\f => do
@@ -240,4 +252,4 @@ closeSuspensions hw m checked = runST (\s => do
     body <- dispatchDelay fam
     let shapes = map (map fst . capParams) fam.sites
     pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f, body])) entries
-  pure (Right (ClosedRows !(readSTRef supply) (sums ++ map fst helpers) (fs ++ concatMap snd helpers ++ impl))))
+  pure (Right (ClosedDelaysTo (ClosedRows !(readSTRef supply) (sums ++ map fst helpers) (fs ++ concatMap snd helpers ++ impl)))))

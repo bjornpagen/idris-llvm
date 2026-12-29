@@ -393,29 +393,42 @@ promoteFnFromOrder allowed fg order with (promotedMapOf order) proof made
 revAll2 Nil2 acc = acc
 revAll2 (Cons2 h t) acc = revAll2 t (Cons2 h acc)
 
+0 revBodyEdits : {0 keep : FnGraph -> Type} ->
+                 {0 xs, ys, ps, us, vs, qs : List FnGraph} ->
+                 BodyEdits keep xs ys ps -> BodyEdits keep us vs qs ->
+                 BodyEdits keep (reverseOnto us xs) (reverseOnto vs ys) (reverseOnto qs ps)
+revBodyEdits Unedited acc = acc
+revBodyEdits (RetainedBody ok rest) acc = revBodyEdits rest (RetainedBody ok acc)
+revBodyEdits (ReplacedBody sig rest) acc = revBodyEdits rest (ReplacedBody sig acc)
+
 public export
 record PromotedFunctions (0 allowed : NatMap ()) (0 before : List FnGraph) where
   constructor PromotedInOrder
-  after : List FnGraph
-  count : Nat
-  0 laws : All2 (FnPromoProof allowed) before after
+  revision : BodyRevision (\_ => ()) before
+  count    : Nat
+  0 laws   : All2 (FnPromoProof allowed) before revision.bodies
 
 export
 promoteFnsST : (allowed : NatMap ()) -> (fns : List FnGraph) ->
                (discover : FnGraph -> ST s (Maybe (List UOpId))) ->
                ST s (Either (String, PromotionError) (PromotedFunctions allowed fns))
-promoteFnsST allowed fns discover = go fns [] [] Nil2 0
+promoteFnsST allowed fns discover = go fns [] [] [] Nil2 Unedited 0
   where
-    go : (rem : List FnGraph) -> (0 accIn : List FnGraph) -> (accOut : List FnGraph) ->
-         (0 accPrf : All2 (FnPromoProof allowed) accIn accOut) -> (cnt : Nat) ->
+    go : (rem : List FnGraph) -> (0 accIn : List FnGraph) -> (accOut, accTodo : List FnGraph) ->
+         (0 accPrf : All2 (FnPromoProof allowed) accIn accOut) ->
+         (0 accEdits : BodyEdits (\_ => ()) accIn accOut accTodo) ->
+         (cnt : Nat) ->
          ST s (Either (String, PromotionError) (PromotedFunctions allowed (reverseOnto rem accIn)))
-    go [] accIn accOut accPrf cnt =
-      pure (Right (PromotedInOrder (reverseOnto [] accOut) cnt (revAll2 accPrf Nil2)))
-    go (fg :: rest) accIn accOut accPrf cnt = do
+    go [] accIn accOut accTodo accPrf accEdits cnt =
+      pure (Right (PromotedInOrder (Revised (reverseOnto [] accOut) (reverseOnto [] accTodo) (revBodyEdits accEdits Unedited))
+                                   cnt (revAll2 accPrf Nil2)))
+    go (fg :: rest) accIn accOut accTodo accPrf accEdits cnt = do
       mOrd <- discover fg
       case mOrd of
-        Nothing => go rest (fg :: accIn) (fg :: accOut) (Cons2 (fnPromoRefl fg) accPrf) cnt
+        Nothing => go rest (fg :: accIn) (fg :: accOut) accTodo
+                      (Cons2 (fnPromoRefl fg) accPrf) (RetainedBody () accEdits) cnt
         Just ord => case promoteFnFromOrder allowed fg ord of
           Left err => pure (Left (fg.fnName, err))
           Right (PromotedFunctionBy after prf _) =>
-            go rest (fg :: accIn) (after :: accOut) (Cons2 prf accPrf) (cnt + length ord)
+            go rest (fg :: accIn) (after :: accOut) (after :: accTodo)
+               (Cons2 prf accPrf) (ReplacedBody (fnPromoSameSig prf) accEdits) (cnt + length ord)

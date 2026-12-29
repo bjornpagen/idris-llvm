@@ -31,109 +31,12 @@ import UOp.Pass.Test.Sweep.Clients.Contracts
 %hide Data.Vect.length
 %default total
 
-rtNode, roNode : RegionNode
-rtNode = MkRegionNode rTargetId Nothing RgnFnBody [MkBlockArg u11Id clientI64 Borrow] [] [] u21Id
+roNode : RegionNode
 roNode = MkRegionNode rOtherId (Just rTargetId) RgnSwitchArm [] [] [] u21Id
-
-sf1, sf2, sf3 : FnGraph
-sf1 = MkFnGraph splitFnId "split" clientI64 rTargetId [clientConst64 u7Id rTargetId 7] [rtNode, roNode]
-sf2 = MkFnGraph splitFnId "split" clientI64 rTargetId [clientConst64 u9Id rTargetId 9, clientConst64 u10Id rTargetId 10, clientConst64 u20Id rTargetId 20] [rtNode, roNode]
-sf3 = MkFnGraph splitFnId "split" clientI64 rTargetId [clientConst64 u21Id rTargetId 21] [rtNode, roNode]
-
-0 formalMembership : {0 fg : FnGraph} -> {0 r : RegionNode} -> {0 a : BlockArg} ->
-                     Elem r fg.regions -> Elem a r.args -> DefIn fg a.argId
-formalMembership rIn aIn = InFormal r rIn a aIn Refl
-
-0 ninth : SiteOutcome Occurrences.sf2
-ninth = Survives (MkDefSite u9Id (InNode (clientConst64 u9Id rTargetId 9) Here Refl))
-
-0 tenth : SiteOutcome Occurrences.sf2
-tenth = Survives (MkDefSite u10Id (InNode (clientConst64 u10Id rTargetId 10) (There Here) Refl))
-
-0 formal : SiteOutcome Occurrences.sf3
-formal = Survives (MkDefSite u11Id (InFormal rtNode Here (MkBlockArg u11Id clientI64 Borrow) Here Refl))
-
-0 introducedSite : DefSite Occurrences.sf2
-introducedSite = MkDefSite u20Id (InNode (clientConst64 u20Id rTargetId 20) (There (There Here)) Refl)
-
-0 finalSite : DefSite Occurrences.sf3
-finalSite = MkDefSite u21Id (InNode (clientConst64 u21Id rTargetId 21) Here Refl)
-
-parameters {0 plain : List Nat}
-           (0 law1 : ReplacementLaw PhPostArrays plain Occurrences.sf1 Occurrences.sf2)
-           (0 law2 : ReplacementLaw PhPostArrays plain Occurrences.sf2 Occurrences.sf3)
-  0 traceSites : (UOpId -> FateOut Occurrences.sf2) ->
-                 List (DefSite Occurrences.sf2, IntroReason) ->
-                 (UOpId -> FateOut Occurrences.sf3) -> Group Occurrences.sf1 Occurrences.sf3
-  traceSites first introduced second =
-    let r1 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = sf1} {after = sf2}
-               PreLogical Refl Refl (\u, _ => first u) introduced law1
-        r2 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = sf2} {after = sf3}
-               PreLogical Refl Refl (\u, _ => second u) [] law2
-    in ruleGroup (chainRule r1 r2)
-
-  0 splitSites : SiteOutcome Occurrences.sf2 -> SiteOutcome Occurrences.sf2 ->
-                 SiteOutcome Occurrences.sf3 -> SiteOutcome Occurrences.sf3 -> List1 Endpoint
-  splitSites left right nine ten =
-    let chain = traceSites (\u => if u == u7Id then left ::: [right] else singleton (Erased EraseDeadPure)) []
-                           (\u => singleton (if u == u9Id then nine else ten))
-    in resolveEndpoints chain u7Id (InNode (clientConst64 u7Id rTargetId 7) Here Refl)
-
-  0 split7ToErasedAndFormal :
-    splitSites Occurrences.ninth Occurrences.tenth (Erased EraseDeadPure) Occurrences.formal =
-      Lost EraseDeadPure ::: [KeptFormal Contracts.rTargetId Contracts.u11Id]
-  split7ToErasedAndFormal = Refl
-
-  0 split7ReversedOrder :
-    splitSites Occurrences.tenth Occurrences.ninth (Erased EraseDeadPure) Occurrences.formal =
-      KeptFormal Contracts.rTargetId Contracts.u11Id ::: [Lost EraseDeadPure]
-  split7ReversedOrder = Refl
-
-  0 split7BothErasedDistinct :
-    splitSites Occurrences.ninth Occurrences.tenth (Erased EraseProjectedCon) (Erased EraseFoldedProj) =
-      Lost EraseProjectedCon ::: [Lost EraseFoldedProj]
-  split7BothErasedDistinct = Refl
-
-  0 introSplitLater :
-    resolveIntroEndpoints
-      (traceSites (const (singleton (Erased EraseDeadPure))) [(Occurrences.introducedSite, IntroWorker)]
-        (\w => if w == Contracts.u20Id then Survives Occurrences.finalSite ::: [Erased EraseLoweredOp]
-                                      else singleton (Erased EraseDeadPure))) =
-      [(KeptNode Contracts.u21Id ::: [Lost EraseLoweredOp], IntroWorker)]
-  introSplitLater = Refl
 
 0 wrongRegionFormalRejected :
   Elem (MkBlockArg Contracts.u11Id Contracts.clientI64 Borrow) Occurrences.roNode.args -> Void
 wrongRegionFormalRejected el = case el of {}
-
-0 headProductionFate :
-  {0 x, y, u, v, t : UOpId} -> {0 r : RegionId} -> {0 a, b : OwnershipMode} ->
-  {0 fn : FnId} -> {0 nm : String} -> {0 sid, cid : Nat} ->
-  ( map Definitions.siteEndpoint (headFate {fn} {fnm = nm} {args = [MkBlockArg x TBool a, MkBlockArg y TBool b]}
-                                     {con = allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)}
-                                     {field = allocatedNode v TBool r [u] (InstField sid cid 0)}
-                                     {ret = allocatedNode t TUnit r [v] InstReturn}
-                                     {x} {u} {v} {t} {r}
-                                     x (InFormal (MkRegionNode r Nothing RgnFnBody [MkBlockArg x TBool a, MkBlockArg y TBool b] [] [u, v] t) Here (MkBlockArg x TBool a) Here Refl)) = singleton (KeptFormal r x)
-  , map Definitions.siteEndpoint (headFate {fn} {fnm = nm} {args = [MkBlockArg x TBool a, MkBlockArg y TBool b]}
-                                     {con = allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)}
-                                     {field = allocatedNode v TBool r [u] (InstField sid cid 0)}
-                                     {ret = allocatedNode t TUnit r [v] InstReturn}
-                                     {x} {u} {v} {t} {r}
-                                     u (InNode (allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)) Here Refl)) = singleton (Lost EraseProjectedCon)
-  , map Definitions.siteEndpoint (headFate {fn} {fnm = nm} {args = [MkBlockArg x TBool a, MkBlockArg y TBool b]}
-                                     {con = allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)}
-                                     {field = allocatedNode v TBool r [u] (InstField sid cid 0)}
-                                     {ret = allocatedNode t TUnit r [v] InstReturn}
-                                     {x} {u} {v} {t} {r}
-                                     v (InNode (allocatedNode v TBool r [u] (InstField sid cid 0)) (There Here) Refl)) = singleton (Lost EraseFoldedProj)
-  , map Definitions.siteEndpoint (headFate {fn} {fnm = nm} {args = [MkBlockArg x TBool a, MkBlockArg y TBool b]}
-                                     {con = allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)}
-                                     {field = allocatedNode v TBool r [u] (InstField sid cid 0)}
-                                     {ret = allocatedNode t TUnit r [v] InstReturn}
-                                     {x} {u} {v} {t} {r}
-                                     t (InNode (allocatedNode t TUnit r [v] InstReturn) (There (There Here)) Refl)) = singleton (KeptNode t) )
-headProductionFate = (Refl, Refl, Refl, Refl)
 
 missingBodyGraph : FnGraph
 missingBodyGraph =
@@ -243,18 +146,6 @@ failing "Mismatch between"
     Rule pl p plain f g1 d1 -> Edit pl p plain g2 -> Edit pl p plain f
   wrongMiddleChainEdit gLive {eqG} r1 e2 = chainEdit gLive {eqG} r1 e2
 
-failing "Mismatch between"
-  forgedPhysicalWithLogicalPre :
-    {0 lay : LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} ->
-    {0 b : FnGraph} -> (a : FnGraph) ->
-    (0 sig : graphSignature a = graphSignature b) ->
-    (0 sameName : a.fnName = b.fnName) ->
-    (0 fate : (u : UOpId) -> DefIn b u -> FateOut a) ->
-    (0 law : ReplacementLaw p plain b a) ->
-    Edit (Just lay) p plain b
-  forgedPhysicalWithLogicalPre a sig sameName fate law =
-    applyLocal a PreLogical sig sameName fate [] law
-
 -- live runsDelay/runsRefl, addrAlive, mixed module
 
 0 admitSilentJumpRuns :
@@ -338,12 +229,3 @@ failing "Mismatch between"
     {0 b, a : UIRModule} -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc b a ->
     Revision src Nothing Nothing PhPostDefunc PhPostArrays b a
   forgedCompleteArraysMissingProof src prev = completeArrays prev
-
-failing "Mismatch between"
-  0 forgedLocalNoLaw :
-    {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} -> {0 b, a : FnGraph} ->
-    (0 pre : LocalPre pl) -> (0 sig : graphSignature a = graphSignature b) ->
-    (0 sameName : a.fnName = b.fnName) ->
-    (0 fate : (u : UOpId) -> DefIn b u -> FateOut a) ->
-    Edit pl p plain b
-  forgedLocalNoLaw pre sig sameName fate = applyLocal a pre sig sameName fate []

@@ -194,13 +194,15 @@ record TransferStepCert (0 before, after : UIRModule)
   0 callerBId      : callerBefore.fnId = st.callerId
   0 callerAIn      : Elem callerAfter after.fns
   0 callerAId      : callerAfter.fnId = st.callerId
+  0 callerOrigEq   : st.callerOrig = callerBefore
+  0 callerPackedEq : st.callerPacked = callerAfter
   0 obsNodeIn      : Elem obsNode callerBefore.nodes
   0 obsSiteEq      : obsNode.nodeId = st.beforeSite
   0 obsCallEq      : directCall obsNode = Just (MkCallTarget DirectCall st.workerId)
   0 tailNodeIn     : Elem tailNode callerAfter.nodes
   0 tailSiteEq     : tailNode.nodeId = st.afterSite
   0 tailCallEq     : directCall tailNode = Just (MkCallTarget TailCall st.workerId)
-  0 packedSite     : DensePackedSite st.callerPrePack st.callerPacked st.beforeSite st.afterSite
+  0 packedSite     : DensePackedSite st.callerPrePack callerAfter st.beforeSite st.afterSite
   0 callerSpecsEq  : RootParamSpecs callerAfter = RootParamSpecs callerBefore
   0 rootRetFixed   : callerAfter.retTy = callerBefore.retTy
   0 workerOldSum   : workerBefore.retTy = TSum st.sid
@@ -451,15 +453,44 @@ checkIdEq got want err = case decEq got want of
   Yes eq => Right (Element () eq)
   No _   => Left err
 
+notInFns : (fn : FnId) -> (fs : List FnGraph) ->
+           Either DirectError (Subset () (\_ => All (\g => Not (g.fnId = fn)) fs))
+notInFns _ [] = Right (Element () [])
+notInFns fn (g :: gs) = case decEq g.fnId fn of
+  Yes _ => Left (LostWorker g.fnName)
+  No neq => do
+    Element () rest <- notInFns fn gs
+    Right (Element () (neq :: rest))
+
+checkDistinctFnIds : (fs : List FnGraph) -> Either DirectError (Subset () (\_ => DistinctFnIds fs))
+checkDistinctFnIds [] = Right (Element () DFNil)
+checkDistinctFnIds (f :: fs) = do
+  Element () fresh <- notInFns f.fnId fs
+  Element () rest <- checkDistinctFnIds fs
+  Right (Element () (DFCons fresh rest))
+
+checkAllBounds : {0 p : a -> Type} -> {0 q : a -> Type} ->
+                 ((x : a) -> (0 px : p x) -> Either DirectError (Subset () (\_ => q x))) ->
+                 (xs : List a) -> (0 ps : All p xs) ->
+                 Either DirectError (Subset () (\_ => All q xs))
+checkAllBounds _ [] [] = Right (Element () [])
+checkAllBounds f (x :: xs) (px :: rest) = do
+  Element () qx <- f x px
+  Element () qs <- checkAllBounds f xs rest
+  Right (Element () (qx :: qs))
+
 checkStepCert : {0 before, after : UIRModule} ->
+                (0 uniqB : DistinctFnIds before.fns) ->
+                (0 uniqA : DistinctFnIds after.fns) ->
                 (wm : SM.SortedMap FnId WorkerExpect) ->
                 (bFns : SM.SortedMap FnId (LocatedFn before.fns)) ->
                 (aFns : SM.SortedMap FnId (LocatedFn after.fns)) ->
                 (obs : SM.SortedMap FnId (LocatedSite before.fns DirectCall)) ->
                 (tails : SM.SortedMap FnId (LocatedSite after.fns TailCall)) ->
                 (st : DirectTransferStep) ->
+                (0 inBounds : StepInBounds before after st) ->
                 Either DirectError (Subset () (\_ => TransferStepCert before after wm st))
-checkStepCert wm bFns aFns obs tails st = do
+checkStepCert uniqB uniqA wm bFns aFns obs tails st (origIn, packIn) = do
   (gotExp ** expLk) <- lookupMapChecked st.workerId wm (LostWorker st.workerName)
   Yes expEq <- pure (decEqWorkerExpect gotExp (expectOf st))
     | No _ => Left (LostIncoming st.workerName)
@@ -489,18 +520,27 @@ checkStepCert wm bFns aFns obs tails st = do
         _ | False = Right (Element () Refl)
         _ | True  = Left (RebuiltSum st.workerName st.sid)
   Element () wNotSum <- wNotSumOk
+  let 0 origEq : st.callerOrig = obsLoc.owner
+      origEq = fnEqByUniqueId uniqB origIn st.callerOrigId obsLoc.ownerIn cbId
+      0 packEq : st.callerPacked = tailLoc.owner
+      packEq = fnEqByUniqueId uniqA packIn st.callerPackedId tailLoc.ownerIn caId
+      0 boundPack : DensePackedSite st.callerPrePack tailLoc.owner st.beforeSite st.afterSite
+      boundPack = replace {p = \g => DensePackedSite st.callerPrePack g st.beforeSite st.afterSite} packEq st.packedSite
   Right (Element () (MkTransferStepCert
     (rewrite expLk in cong Just expEq) distinct
     wbLoc.fn waLoc.fn obsLoc.owner tailLoc.owner obsLoc.node tailLoc.node
-    wbLoc.inFns wbId waLoc.inFns waId obsLoc.ownerIn cbId tailLoc.ownerIn caId
+    wbLoc.inFns wbId waLoc.inFns waId obsLoc.ownerIn cbId tailLoc.ownerIn caId origEq packEq
     obsLoc.nodeIn obsSiteEq (trans obsLoc.callEq (cong (Just . MkCallTarget DirectCall) obsCalleeEq))
     tailLoc.nodeIn tailSiteEq (trans tailLoc.callEq (cong (Just . MkCallTarget TailCall) tailCalleeEq))
-    st.packedSite specsEq rootRetEq wOldSum wNewRet wNotSum))
+    boundPack specsEq rootRetEq wOldSum wNewRet wNotSum))
 
 export
 certifyDirectTransfers : (before, after : UIRModule) -> (steps : List DirectTransferStep) ->
+                         (0 bounds : All (StepInBounds before after) steps) ->
                          Either DirectError (Subset () (\_ => DirectTransferBatch before after steps))
-certifyDirectTransfers before after steps = do
+certifyDirectTransfers before after steps bounds = do
+  Element () uniqB <- checkDistinctFnIds before.fns
+  Element () uniqA <- checkDistinctFnIds after.fns
   wm <- buildWorkerMap steps
   Element () bRootsOk <- checkNotInWorkerMap wm (forget before.roots)
   Element () aRootsOk <- checkNotInWorkerMap wm (forget after.roots)
@@ -508,7 +548,7 @@ certifyDirectTransfers before after steps = do
     (\fg, _ => BatchBeforeNodeOk wm fg) (checkBeforeNode wm)
   (aFns, tails, Element () scanned) <- scanTransfers {k=TailCall} wm after.fns
     (\fg, worker, nd => (BatchAfterNodeOk wm fg nd, AllocOkNode worker nd)) (checkAfterNode wm)
-  Element () certs <- checkAllE (checkStepCert wm bFns aFns obs tails) steps
+  Element () certs <- checkAllBounds (checkStepCert uniqB uniqA wm bFns aFns obs tails) steps bounds
   Right (Element () (MkDirectTransferBatch wm bRootsOk aRootsOk bAll
     (All.mapProperty (\ps => All.mapProperty fst ps) scanned)
     (All.mapProperty (\ps => All.mapProperty snd ps) scanned) certs))

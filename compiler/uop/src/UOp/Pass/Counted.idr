@@ -144,24 +144,26 @@ progression ns lane = do
   if delta == 1 then Just (Rising, u)
     else if delta == widthMod w - 1 then Just (Falling, u) else Nothing
 
-orderedFold : LayoutTable -> FnGraph -> Maybe OrderedFold
-orderedFold layouts fg = do
+orderedFold : {0 ph : Phase} -> {0 ds : Declarations} ->
+              LayoutTable -> CheckedBody ph ds -> Maybe OrderedFold
+orderedFold layouts cb = do
+  let fg = checkedGraph cb
   root <- fastRootRegion fg
   ([], [(0, headId)]) <- pure (root.stmts, root.decls) | _ => Nothing
-  start <- lookupNode root.term fg.nodes
+  start <- bodyNode cb root.term
   _ <- guard (start.instr == InstJump headId)
   header <- lookupRegion headId fg.regions
   _ <- guard (header.kind == RgnLoop && header.parent == Just fg.root && null header.stmts && null header.decls)
-  branch <- lookupNode header.term fg.nodes
+  branch <- bodyNode cb header.term
   [cond] <- pure branch.src | _ => Nothing
-  cmp <- lookupNode cond fg.nodes
+  cmp <- bodyNode cb cond
   _ <- guard (cmp.home == headId)
   (InstSwitch cases other, InstAlu op, [left,right]) <- pure (branch.instr, cmp.instr, cmp.src) | _ => Nothing
   let yes = UOp.Switch.dispatch 1 cases other
       no = UOp.Switch.dispatch 0 cases other
   _ <- guard (cmp.ty == TBool && yes /= no && elem other [yes,no] && all (\(_, r) => elem r [yes,no]) cases)
   trueArm <- lookupRegion yes fg.regions
-  trueEnd <- lookupNode trueArm.term fg.nodes
+  trueEnd <- bodyNode cb trueArm.term
   let truth = trueEnd.instr == InstJump headId
       (bodyId, exitId) = if truth then (yes,no) else (no,yes)
   step <- lookupRegion bodyId fg.regions
@@ -169,7 +171,7 @@ orderedFold layouts fg = do
   _ <- guard (step.kind == RgnSwitchArm && done.kind == RgnSwitchArm &&
          step.parent == Just headId && done.parent == Just headId && bodyId /= exitId
          && null step.args && null done.args)
-  back <- lookupNode step.term fg.nodes
+  back <- bodyNode cb step.term
   _ <- guard (back.instr == InstJump headId)
   -- No second backedge or alternate entry may bypass the state vector.
   let scoped : RegionNode -> Bool
@@ -501,8 +503,9 @@ serial f = runST (\s => do
 
 -- A half-open traversal with no carried state and a single raw store has
 -- the narrower Range ABI, provided every caller actually supplies zero.
-storeRange : OrderedFold -> Maybe FnGraph
-storeRange f = do
+storeRange : {0 ph : Phase} -> {0 ds : Declarations} ->
+              (UOpId -> Maybe UOpNode) -> OrderedFold -> Maybe FnGraph
+storeRange fetch f = do
   Exclusive Signed <- pure f.endPoint | _ => Nothing
   Rising <- pure f.direction | _ => Nothing
   Input upper <- pure f.bound | _ => Nothing
@@ -518,7 +521,7 @@ storeRange f = do
       next = defId f.state.index.update
       subst = \u => fromMaybe u (SM.lookup u f.state.captures)
   [write] <- pure step.stmts | _ => Nothing
-  store <- lookupNode write fg.nodes
+  store <- fetch write
   (InstStore, [dest, at, _]) <- pure (store.instr, store.src) | _ => Nothing
   _ <- guard (at == iv)
   (_, output) <- SM.lookup dest f.state.captures >>= parameterAt root
@@ -558,8 +561,9 @@ storeRange f = do
 Origins : Type
 Origins = SM.SortedMap FnId (Nat, Bool)
 
-recordStart : FnGraph -> Origins -> UOpNode -> Origins
-recordStart caller plans call = case call.instr of
+recordStart : {0 ph : Phase} -> {0 ds : Declarations} ->
+              CheckedBody ph ds -> Origins -> UOpNode -> Origins
+recordStart callerCb plans call = case call.instr of
   InstCall fn => enter fn
   InstTailCall fn => enter fn
   _ => plans
@@ -568,44 +572,58 @@ recordStart caller plans call = case call.instr of
     enter fn = case SM.lookup fn plans of
       Nothing => plans
       Just (i, reached) =>
-        let start = snd (selectInput i call.src) >>= (\u => lookupNode u caller.nodes)
+        let start = snd (selectInput i call.src) >>= bodyNode callerCb
         in case map (.instr) start of
              Just (InstConst (CBits W64 Signed 0)) =>
-               if reached || fn == caller.fnId then plans else SM.insert fn (i, True) plans
+               if reached || fn == (checkedGraph callerCb).fnId then plans else SM.insert fn (i, True) plans
              _ => SM.delete fn plans
 
 -- The ordered realization works for arbitrary starts on every target.
 -- Only inspect other functions if we can actually use a zero-based range.
-ranges : UIRModule -> List OrderedFold -> Origins
-ranges m folds = scan (SM.fromList (mapMaybe store folds)) m.fns
+ranges : {0 ph : Phase} -> {0 imports : RustRegistry} -> {0 m : UIRModule} ->
+         LinkedProof ph imports m -> List OrderedFold -> Origins
+ranges linked folds = scan (SM.fromList (mapMaybe store folds)) (linkedBodies linked)
   where
     store : OrderedFold -> Maybe (FnId, Nat, Bool)
     store f = do
       [write] <- pure f.step.stmts | _ => Nothing
       _ <- guard (not (exposedRoot m.roots f.source) && null f.state.carried)
-      Just InstStore <- pure (map (.instr) (lookupNode write f.source.nodes)) | _ => Nothing
+      cb <- linkedBody linked f.source.fnId
+      Just InstStore <- pure (map (.instr) (bodyNode cb write)) | _ => Nothing
       (i, _) <- parameterAt f.root (defId f.state.index.seed)
       pure (f.source.fnId, i, False)
 
-    scan : Origins -> List FnGraph -> Origins
+    scan : Origins -> List (CheckedBody ph (linkedDeclarations linked)) -> Origins
     scan acc [] = acc
-    scan acc (g :: gs) = if null acc then acc else scan (foldl (recordStart g) acc g.nodes) gs
+    scan acc (cb :: cbs) = if null acc then acc else scan (foldl (recordStart cb) acc (checkedGraph cb).nodes) cbs
 
-realizeFold : Origins -> OrderedFold -> FnGraph
-realizeFold starts plan =
-  case SM.lookup plan.source.fnId starts >>= (\(_, enabled) => if enabled then storeRange plan else Nothing) of
+realizeFold : {0 ph : Phase} -> {0 ds : Declarations} ->
+              CheckedBody ph ds -> Origins -> OrderedFold -> FnGraph
+realizeFold cb starts plan =
+  case SM.lookup plan.source.fnId starts >>= (\(_, enabled) => if enabled then storeRange (bodyNode cb) plan else Nothing) of
     Just r => r
     Nothing => fromMaybe (serial plan) (closed plan)
 
+0 allUnedited : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
+allUnedited [] = Unedited
+allUnedited (_ :: fs) = RetainedBody () (allUnedited fs)
+
 export
-lowerCountedLoops : (layouts : LayoutTable) -> (m : UIRModule) -> Either VerifyError (List FnGraph)
-lowerCountedLoops layouts m = case mapMaybe (orderedFold layouts) m.fns of
-  [] => Right m.fns
+lowerCountedLoops : (layouts : LayoutTable) -> (m : UIRModule) ->
+                    (linked : LinkedProof PhPostTRMC imports m) ->
+                    Either VerifyError (BodyRevision (\_ => ()) m.fns)
+lowerCountedLoops layouts m linked = case mapMaybe (orderedFold layouts) (linkedBodies linked) of
+  [] => Right (Arena.Revised m.fns [] (allUnedited m.fns))
   folds => runST (\s => do
     let b = hwBackend layouts.target
-        starts = if b == BackendCpu || b == BackendWasm64 then ranges m folds else SM.empty
+        starts = if b == BackendCpu || b == BackendWasm64 then ranges linked folds else SM.empty
         jobs = SM.fromList (map (\f => (f.source.fnId, f)) folds)
-    Right done <- selectBodies {s} {stable = \f => SM.lookup f.fnId jobs = Nothing} {task = \_ => OrderedFold}
-                  m (\f => pure (planned (SM.lookup f.fnId jobs))) (\_, plan => pure (Just (realizeFold starts plan)))
-      | Left err => pure (Left err)
-    pure (Right done.bodies))
+    editCheckedBodies {s} {stable = \_ => ()} linked $ \cb => do
+      let fg = checkedGraph cb
+      case SM.lookup fg.fnId jobs of
+        Nothing => pure (Right (Preserve ()))
+        Just plan =>
+          let g = realizeFold cb starts plan
+          in pure $ case sameSignatureDec g fg of
+               Yes ok => Right (Recheck g ok)
+               No _ => Left (ErrInFunction fg.fnName (ErrBadRootRegion g.root)))

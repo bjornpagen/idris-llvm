@@ -140,9 +140,9 @@ recognizeFold sums g = do
   [MkBlockArg x (TSum sid) Owned] <- pure root.args | _ => Nothing
   [tag] <- pure root.stmts | _ => Nothing
   guard (plain g.retTy && null root.decls)
-  t <- lookupNode tag g.nodes
+  t <- find (\n => n.nodeId == tag) g.nodes
   guard (t.instr == InstTag && t.src == [x])
-  sw <- lookupNode root.term g.nodes
+  sw <- find (\n => n.nodeId == root.term) g.nodes
   InstSwitch arms fallback <- pure sw.instr | _ => Nothing
   guard (sw.src == [tag])
   meta <- SM.lookup sid sums

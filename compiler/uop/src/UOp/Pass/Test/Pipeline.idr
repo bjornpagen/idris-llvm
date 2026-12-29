@@ -406,7 +406,7 @@ promotion = do
   arrays <- assertOk "array program" (prepareArrays OptNotesOff targetAppleM6 noImports src)
   linked <- assertOk "admit three bodies" (checkLinked PhPostArrays noImports (arrayBody arrays).mod)
   Pass.Revised cells _ <- assertOk "promote closed cells" $
-    runStaticPromotion noImports src (enterStage (AtPromote noImports) (arrayBody arrays).mod (arrayPath arrays) linked) linked
+    runStaticPromotion src (enterStage (AtPromote noImports) (arrayBody arrays).mod (arrayPath arrays) linked)
   let base = (arrayBody arrays).mod
   fib <- findFn "fib" base
   edits <- traverse (\ns => assertOk "select fib" $ runST (\s =>
@@ -442,7 +442,7 @@ divisionWitness = do
         [ MkRegionNode 0 Nothing RgnFnBody [] [] [] 1 ]
       m = moduleOf 1 [(1,[[],[]])] [] [fee,order]
   entered <- assertOk "admit guarded fee" (checkLinked PhPostDefunc noImports m)
-  change <- assertOk "plan transitions" (pruneDispatch m)
+  change <- assertOk "plan transitions" (pruneDispatch m entered)
   _ <- assertOk "preserve divisor evidence" (checkRevision PhPostDefunc noImports m entered change)
   (price, _) <- evalFn (revisedModule m change) "order" [] emptyHeap
   assertEq "a private constructor dispatch still protects its divisor" (mkVBits W32 Unsigned 10) price

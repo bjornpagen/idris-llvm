@@ -395,18 +395,22 @@ tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
       forEachST rn.args (deleteST args . argId)
       pure ok
 
-export
+public export
 data Written : (0 input : UIRModule) -> Type where
-  Writers : (m : UIRModule) -> StrWriterStats -> (0 same : m.roots = input.roots) -> Written input
+  WritersUnchanged : (m : UIRModule) -> (0 same : m = input) -> Written input
+  WritersChanged   : (m : UIRModule) -> StrWriterStats -> (0 same : m.roots = input.roots) -> Written input
 
 export (.written) : Written input -> UIRModule
-(.written) (Writers m _ _) = m
+(.written) (WritersUnchanged m _) = m
+(.written) (WritersChanged m _ _) = m
 export
 0 writerRoots : (w : Written input) -> w.written.roots = input.roots
-writerRoots (Writers _ _ same) = same
+writerRoots (WritersUnchanged _ Refl) = Refl
+writerRoots (WritersChanged _ _ same) = same
 
 export (.writerStats) : Written input -> StrWriterStats
-(.writerStats) (Writers _ stats _) = stats
+(.writerStats) (WritersUnchanged _ _) = MkStrWriterStats 0 0
+(.writerStats) (WritersChanged _ stats _) = stats
 
 export
 lowerStringWriters : (m : UIRModule) -> Written m
@@ -458,5 +462,5 @@ lowerStringWriters m = runST (\s => do
     pure wrapper) m.fns
   (end, added, stats) <- readSTRef state
   pure $ case added of
-    [] => Writers m stats Refl
-    _  => Writers (MkUIRModule m.roots end m.sums m.closures (bodies ++ reverse added)) stats Refl)
+    [] => WritersUnchanged m Refl
+    _  => WritersChanged (MkUIRModule m.roots end m.sums m.closures (bodies ++ reverse added)) stats Refl)

@@ -286,7 +286,7 @@ sweepCaller env i = do
           Left _ => case (info.switchInput, key) of
             (TagOf _ p, Just arg) => do
               Just (sid, cid, fs) <- indexedConstructor scope n.home arg | Nothing => pure Nothing
-              Just sw <- pure (lookupNode root.term cal.nodes) | Nothing => pure Nothing
+              Just sw <- pure (find (\nd => nd.nodeId == root.term) cal.nodes) | Nothing => pure Nothing
               InstSwitch arms fall <- pure sw.instr | _ => pure Nothing
               let r = dispatch (cast cid) arms fall
               cand <- canPeelArmST cal r p sid cid (Just fs) (n.op == OpCall) False
