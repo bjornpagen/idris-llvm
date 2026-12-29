@@ -11,7 +11,7 @@ module UOp.Types
 import Data.List
 import Data.Maybe
 import Decidable.Equality
-import UOp.Bits
+import public UOp.Bits
 
 %default total
 
@@ -60,23 +60,7 @@ finBoundWidth n =
   else if n <= 4294967296 then W32
   else W64
 
--- Single-source wire-code table decoding and universal converse canonicality
-
-public export
-decodeCodeTable : (a -> Bits8) -> List a -> Bits8 -> Maybe a
-decodeCodeTable _    []        _ = Nothing
-decodeCodeTable code (x :: xs) b =
-  case decEq (code x) b of
-    Yes _ => Just x
-    No  _ => decodeCodeTable code xs b
-
-public export
-0 decodeCodeTableCanon : (code : a -> Bits8) -> (xs : List a) -> (b : Bits8) -> (x : a) ->
-                         decodeCodeTable code xs b = Just x -> code x = b
-decodeCodeTableCanon _    []        _ _ prf = absurd prf
-decodeCodeTableCanon code (y :: ys) b x prf with (decEq (code y) b)
-  _ | Yes eq = case prf of Refl => eq
-  _ | No  _  = decodeCodeTableCanon code ys b x prf
+-- Single-source wire-code table decoding and canonicality are re-exported from `UOp.Bits`.
 
 ||| Packed 4-bit nibble pairs (1 byte = 2 packed 4-bit elements, unmanaged scalar).
 public export

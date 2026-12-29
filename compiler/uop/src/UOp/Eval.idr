@@ -331,7 +331,7 @@ evalRelease bound dk v h with (owns v)
   evalRelease _ VDUnshare _ _ | Destination a = Left (FaultUnshareOnUnique a)
   evalRelease bound _ _ h | Destination a = stateAt a h >>= \case
     Live _ (Hole Nothing)  => Left (FaultPrematureHoleRead a)
-    Live _ (Hole (Just v)) => evalFree bound a (Hole (Just v)) h
+    Live _ (Hole (Just w)) => evalFree bound a (Hole (Just w)) h
     Static _               => Left (FaultDropStatic a)
     Dead                   => Left (FaultDoubleFree a)
   evalRelease bound dk _ h | Credit a = stateAt a h >>= \case
@@ -346,13 +346,12 @@ public export
 isPlainVal : Val -> Bool
 isPlainVal v = case owns v of Plain => True; Writer => True; _ => False
 
+freeChildren : List Val -> Heap -> Either MachineFault Heap
+freeChildren cs h = if all isPlainVal cs then Right h else evalReleaseAll h.liveAllocCount cs h
+
 public export
 freeNode : {k : Kind} -> Addr k -> Contents k -> Heap -> Either MachineFault Heap
-freeNode a c h =
-  let h1 = put a Dead h
-      cs = children c
-  in if all isPlainVal cs then Right h1
-     else evalReleaseAll h1.liveAllocCount cs h1
+freeNode a c h = freeChildren (children c) (put a Dead h)
 
 public export
 dropVals : List Val -> Heap -> Either MachineFault Heap
@@ -412,10 +411,7 @@ evalReset mode v h = do
     else Right (fs, detached)
   case mode of
     TakeFields _ _ => Right (VToken (Just a), stored)
-    ReleaseFields =>
-      let cs = children (Cell tag payload)
-      in if all isPlainVal cs then Right (VToken (Just a), stored)
-         else map (VToken (Just a),) (evalReleaseAll stored.liveAllocCount cs stored)
+    ReleaseFields => map (VToken (Just a),) (freeChildren (children (Cell tag payload)) stored)
   where
     settle : List Field -> Heap -> Either MachineFault (List Val, Heap)
     settle [] hp = Right ([], hp)
@@ -1313,10 +1309,7 @@ mutual
   public export
   allAddrsAt : (allowDead : Bool) -> Heap -> Val -> Bool
   allAddrsAt ad h (_ ** VCell a)           = addrOk ad a h
-  allAddrsAt ad h (_ ** VArray OfArray a)  = addrOk ad a h
-  allAddrsAt ad h (_ ** VArray OfShared a) = addrOk ad a h
-  allAddrsAt ad h (_ ** VArray OfRef a)    = addrOk ad a h
-  allAddrsAt ad h (_ ** VArray OfBuffer a) = addrOk ad a h
+  allAddrsAt ad h (_ ** VArray _ a)        = addrOk ad a h
   allAddrsAt ad h (_ ** VView a _ _)       = addrOk ad a h
   allAddrsAt ad h (_ ** VHole a)           = addrOk ad a h
   allAddrsAt ad h (_ ** VMemo a)           = addrOk ad a h

@@ -20,6 +20,7 @@ import UOp.Effects
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
+import UOp.Proofs.Alu
 import UOp.Typed
 import UOp.Types
 import UOp.Value
@@ -222,10 +223,7 @@ mutual
         (lt, (ft, wt)) = validValsLive {fo = True} {hp} vs vtOk
     in (mkAnd lh lt, (rewrite fh in ft, mkAnd (mkAnd wh wt) restOk))
   validValLive {fo} (_ ** VCell _)          ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
-  validValLive {fo} (_ ** VArray OfArray _) ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
-  validValLive {fo} (_ ** VArray OfShared _) ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
-  validValLive {fo} (_ ** VArray OfRef _)   ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
-  validValLive {fo} (_ ** VArray OfBuffer _) ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
+  validValLive {fo} (_ ** VArray _ _)        ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VView _ _ _)      ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VHole _)          ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo = False} (_ ** VMemo _) ok = (addrMatchesAlive ok, ())
@@ -667,10 +665,7 @@ mutual
   obsValRefl _ (_ ** VBuilder _)       _  = ObsScalar Refl Refl
   obsValRefl ad (_ ** VPlain _ _ vs)   ok = ObsPlain (obsValsRefl ad vs ok)
   obsValRefl ad (_ ** VCell _)         ok = ObsCell (Refl, addrOkPresent ad ok)
-  obsValRefl ad (_ ** VArray OfArray _)  ok = ObsArray (Refl, addrOkPresent ad ok)
-  obsValRefl ad (_ ** VArray OfShared _) ok = ObsArray (Refl, addrOkPresent ad ok)
-  obsValRefl ad (_ ** VArray OfRef _)    ok = ObsArray (Refl, addrOkPresent ad ok)
-  obsValRefl ad (_ ** VArray OfBuffer _) ok = ObsArray (Refl, addrOkPresent ad ok)
+  obsValRefl ad (_ ** VArray _ _)      ok = ObsArray (Refl, addrOkPresent ad ok)
   obsValRefl ad (_ ** VView _ _ _)     ok = ObsView (Refl, addrOkPresent ad ok)
   obsValRefl ad (_ ** VHole _)         ok = ObsHole (Refl, addrOkPresent ad ok)
   obsValRefl ad (_ ** VMemo _)         ok = ObsMemo (Refl, addrOkPresent ad ok)
@@ -1300,11 +1295,6 @@ eqNatSelf (S k) = eqNatSelf k
 equalNatSelf' Z = Refl
 equalNatSelf' (S k) = equalNatSelf' k
 
-0 decEqTyRefl : (t : Ty) -> decEqTy t t = Yes Refl
-decEqTyRefl t with (decEqTy t t)
-  _ | No no = void (no Refl)
-  _ | Yes Refl = Refl
-
 0 setAssocNatRestore : {0 v : Type} -> (n : Nat) -> (old, new : v) -> (rows : List (Nat, v)) ->
                        lookup n rows = Just old ->
                        setAssoc n old (setAssoc n new rows) = rows
@@ -1360,8 +1350,8 @@ rowAtLookupWitness rows eq with (lookup a.number rows)
 
 0 sameKindRefl : (k : Kind) -> sameKind k k = Just Refl
 sameKindRefl Cells      = Refl
-sameKindRefl (Arrays t) = rewrite decEqTyRefl t in Refl
-sameKindRefl (Memos t)  = rewrite decEqTyRefl t in Refl
+sameKindRefl (Arrays t) = rewrite decEqRefl decEqTy t in Refl
+sameKindRefl (Memos t)  = rewrite decEqRefl decEqTy t in Refl
 sameKindRefl Holes      = Refl
 
 0 rowAtPutHit : {0 k : Kind} -> (a : Addr k) -> (old, new : State k) ->
@@ -1453,13 +1443,13 @@ directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs (MkHeap nx objs cafs fr
       rewrite plEq in
       rewrite equalNatSelf' nx in
       rewrite headDropMapWhole idx vs (fieldTy ** fv) hit in
-      rewrite decEqTyRefl fieldTy in
+      rewrite decEqRefl decEqTy fieldTy in
       Refl
     Right (ps ** plEq) =>
       rewrite plEq in
       rewrite plainMapWhole (MkCtorTag sid cid) vs ps (MkHeap nx objs cafs frs tr am rc unc) plEq in
       rewrite hit in
-      rewrite decEqTyRefl fieldTy in
+      rewrite decEqRefl decEqTy fieldTy in
       Refl
 
 export

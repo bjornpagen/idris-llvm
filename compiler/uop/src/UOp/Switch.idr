@@ -86,113 +86,40 @@ compareGreater Z (S _) Refl impossible
 compareGreater (S _) Z _ = LTESucc LTEZero
 compareGreater (S x) (S y) prf = LTESucc (compareGreater x y prf)
 
--- The erased gaps witness strict destination order. Equal child heights
--- bound the path rebuilt for any occurrence, even with sparse labels.
-Room : Nat -> Maybe Nat -> Type
-Room lo Nothing = ()
-Room lo (Just hi) = LTE lo hi
+-- Insert one `(r, Just k)` edge into an ascending `List Row`, merging
+-- duplicate destinations to `Nothing`. Preserves strict `RegionId.ordinal`
+-- order and carries the exact `Edit` witness for downstream proofs.
+insertRow : (r : RegionId) -> (k : Integer) -> (rows : List Row) ->
+            Subset (List Row) (Edit r k rows)
+insertRow r k [] = Element [(r, Just k)] Added
+insertRow r k ((i, label) :: rest) with (compareNat r.ordinal i.ordinal) proof c
+  _ | EQ = Element ((i, Nothing) :: rest) (Shared (same r i c))
+  _ | LT = Element ((r, Just k) :: (i, label) :: rest) Added
+  _ | GT = case insertRow r k rest of
+    Element next ed => Element ((i, label) :: next) (Past ed)
 
-data Tree : Nat -> Nat -> Maybe Nat -> Type where
-  Leaf : (0 room : Room lo hi) -> Tree 0 lo hi
-  Two : (i : RegionId) -> Maybe Integer ->
-        Tree n lo (Just i.ordinal) -> Tree n (S i.ordinal) hi -> Tree (S n) lo hi
-  Three : (i : RegionId) -> Maybe Integer -> (j : RegionId) -> Maybe Integer ->
-          Tree n lo (Just i.ordinal) -> Tree n (S i.ordinal) (Just j.ordinal) ->
-          Tree n (S j.ordinal) hi -> Tree (S n) lo hi
+0 insertRowOrder : (r : RegionId) -> (k : Integer) -> (rows : List Row) ->
+                   (0 lo : Nat) -> LTE lo r.ordinal -> Rising lo rows ->
+                   Rising lo (fst (insertRow r k rows))
+insertRowOrder r k [] _ low _ = Step low End
+insertRowOrder r k ((i, label) :: rest) _ low (Step hd tl) with (compareNat r.ordinal i.ordinal) proof c
+  _ | EQ = Step hd tl
+  _ | LT = Step low (Step (compareLess r.ordinal i.ordinal c) tl)
+  _ | GT = Step hd (insertRowOrder r k rest (S i.ordinal) (compareGreater r.ordinal i.ordinal c) tl)
 
-collect : (RegionId -> Maybe Integer -> a) -> Tree n lo hi -> List a -> List a
-collect f (Leaf _) tail = tail
-collect f (Two i a l r) tail = collect f l (f i a :: collect f r tail)
-collect f (Three i a j b l m r) tail =
-  collect f l (f i a :: collect f m (f j b :: collect f r tail))
+recordEdge : (r : RegionId) -> (k : Integer) -> (rows : List Row) ->
+             (rows' : List Row ** Edit r k rows rows')
+recordEdge r k rows = let Element next ed = insertRow r k rows in (next ** ed)
 
-0 through : (t : Tree n lo hi) -> Edit r k xs ys ->
-            Edit r k (collect MkPair t xs) (collect MkPair t ys)
-through (Leaf _) p = p
-through (Two _ _ l r) p = through l (Past (through r p))
-through (Three _ _ _ _ l m r) p = through l (Past (through m (Past (through r p))))
+indexArms : List (Integer, RegionId) -> RegionId -> List Row
+indexArms [] d = [(d, Nothing)]
+indexArms ((k, r) :: rest) d = fst (insertRow r k (indexArms rest d))
 
-data Growth : Nat -> Nat -> Maybe Nat -> Type where
-  Fit : Tree n lo hi -> Growth n lo hi
-  Split : (i : RegionId) -> Maybe Integer ->
-          Tree n lo (Just i.ordinal) -> Tree n (S i.ordinal) hi -> Growth n lo hi
-
-0 grown : Growth n lo hi -> List Row -> List Row
-grown (Fit t) xs = collect MkPair t xs
-grown (Split i a l r) xs = collect MkPair l ((i,a) :: collect MkPair r xs)
-
-insertDestination : (r : RegionId) -> (k : Integer) -> (t : Tree n lo hi) ->
-                    (0 low : LTE lo r.ordinal) -> (0 high : Room (S r.ordinal) hi) ->
-                    Subset (Growth n lo hi) (\u => (xs : List Row) ->
-                      Edit r k (collect MkPair t xs) (grown u xs))
-insertDestination r k (Leaf _) low high =
-  Element (Split r (Just k) (Leaf low) (Leaf high)) (\_ => Added)
-insertDestination r k (Two i a l h) low high with (compareNat r.ordinal i.ordinal) proof c
-  _ | EQ = Element (Fit (Two i Nothing l h)) (\_ => through l (Shared (same r i c)))
-  _ | LT = case insertDestination r k l low (compareLess r.ordinal i.ordinal c) of
-    Element (Fit u) p => Element (Fit (Two i a u h)) (\xs => p ((i,a) :: collect MkPair h xs))
-    Element (Split j b u v) p =>
-      Element (Fit (Three j b i a u v h)) (\xs => p ((i,a) :: collect MkPair h xs))
-  _ | GT = case insertDestination r k h (compareGreater r.ordinal i.ordinal c) high of
-    Element (Fit u) p => Element (Fit (Two i a l u)) (\xs => through l (Past (p xs)))
-    Element (Split j b u v) p =>
-      Element (Fit (Three i a j b l u v)) (\xs => through l (Past (p xs)))
-insertDestination r k (Three i a j b l m h) low high with (compareNat r.ordinal i.ordinal) proof c
-  _ | EQ = Element (Fit (Three i Nothing j b l m h)) (\_ => through l (Shared (same r i c)))
-  _ | LT = case insertDestination r k l low (compareLess r.ordinal i.ordinal c) of
-    Element (Fit u) p => Element (Fit (Three i a j b u m h))
-        (\xs => p ((i,a) :: collect MkPair m ((j,b) :: collect MkPair h xs)))
-    Element (Split s z u v) p => Element (Split i a (Two s z u v) (Two j b m h))
-        (\xs => p ((i,a) :: collect MkPair m ((j,b) :: collect MkPair h xs)))
-  _ | GT with (compareNat r.ordinal j.ordinal) proof e
-    _ | EQ = Element (Fit (Three i a j Nothing l m h))
-        (\_ => through l (Past (through m (Shared (same r j e)))))
-    _ | LT = case insertDestination r k m (compareGreater r.ordinal i.ordinal c) (compareLess r.ordinal j.ordinal e) of
-      Element (Fit u) p => Element (Fit (Three i a j b l u h))
-          (\xs => through l (Past (p ((j,b) :: collect MkPair h xs))))
-      Element (Split s z u v) p => Element (Split s z (Two i a l u) (Two j b v h))
-          (\xs => through l (Past (p ((j,b) :: collect MkPair h xs))))
-    _ | GT = case insertDestination r k h (compareGreater r.ordinal j.ordinal e) high of
-      Element (Fit u) p => Element (Fit (Three i a j b l m u))
-          (\xs => through l (Past (through m (Past (p xs)))))
-      Element (Split s z u v) p => Element (Split j b (Two i a l m) (Two s z u v))
-          (\xs => through l (Past (through m (Past (p xs)))))
-
-data Table : Type where
-  Root : Tree n 0 Nothing -> Table
-
-entries : (RegionId -> Maybe Integer -> a) -> Table -> List a
-entries f (Root t) = collect f t []
-
-0 tableRows : Table -> List Row
-tableRows = entries MkPair
-
-record Insertion (0 r : RegionId) (0 k : Integer) (0 old : Table) where
-  constructor Change
-  updated : Table
-  0 edit : Edit r k (tableRows old) (tableRows updated)
-
-recordEdge : (r : RegionId) -> (k : Integer) -> (t : Table) -> Insertion r k t
-recordEdge r k (Root t) = case insertDestination r k t LTEZero () of
-  Element (Fit u) p => Change (Root u) (p [])
-  Element (Split i a l h) p => Change (Root (Two i a l h)) (p [])
-
-indexArms : List (Integer,RegionId) -> RegionId -> Table
-indexArms [] d = Root (Two d Nothing (Leaf LTEZero) (Leaf ()))
-indexArms ((k,r) :: rest) d = (recordEdge r k (indexArms rest d)).updated
-
-data Boundary : Maybe Nat -> List Row -> Type where
-  Upper : Boundary Nothing []
-  Below : Rising (S i.ordinal) xs -> Boundary (Just i.ordinal) ((i,k) :: xs)
-
-0 ordered : (t : Tree n lo hi) -> Boundary hi xs -> Rising lo (collect MkPair t xs)
-ordered (Leaf _) Upper = End
-ordered (Leaf le) (Below rest) = Step le rest
-ordered (Two _ _ l r) p = ordered l (Below (ordered r p))
-ordered (Three _ _ _ _ l m r) p = ordered l (Below (ordered m (Below (ordered r p))))
-
-0 treeOrder : (t : Table) -> Rising 0 (tableRows t)
-treeOrder (Root t) = ordered t Upper
+0 treeOrder : (arms : List (Integer, RegionId)) -> (d : RegionId) ->
+              Rising 0 (indexArms arms d)
+treeOrder [] d = Step LTEZero End
+treeOrder ((k, r) :: rest) d =
+  insertRowOrder r k (indexArms rest d) 0 LTEZero (treeOrder rest d)
 
 -- The predicate uses exactly the comparison in Data.List.lookup.
 -- Integer equality is a primitive on either execution host.
@@ -215,59 +142,42 @@ data Reached : Integer -> RegionId -> List Row -> Type where
   Arrival : Match x k -> Via r k xs -> Reached x r xs
 
 0 route : (x : Integer) -> (arms : List (Integer,RegionId)) -> (d : RegionId) ->
-          Reached x (dispatch x arms d) (tableRows (indexArms arms d))
+          Reached x (dispatch x arms d) (indexArms arms d)
 route x [] d = Arrival DefaultEdge Common
 route x ((k,r) :: rest) d with (x == k) proof eq
-  _ | True = Arrival (Hit eq) (brings (recordEdge r k (indexArms rest d)).edit)
+  _ | True = Arrival (Hit eq) (brings (snd (recordEdge r k (indexArms rest d))))
   _ | False = case route x rest d of
-    Arrival m occurs => Arrival m (retains (recordEdge r k (indexArms rest d)).edit occurs)
+    Arrival m occurs => Arrival m (retains (snd (recordEdge r k (indexArms rest d))) occurs)
 
 emitFact : RegionId -> RegionId -> RegionId -> Maybe Integer -> (RegionId, SwitchFact)
 emitFact z o r label = (r, case label of
   Just k => SoleKey k
   Nothing => if r /= z then ExcludesZero else if r /= o then ExcludesOne else AnyKey)
 
-0 summary : RegionId -> RegionId -> Row -> (RegionId, SwitchFact)
+summary : RegionId -> RegionId -> Row -> (RegionId, SwitchFact)
 summary z o (r, key) = emitFact z o r key
 
 -- Clients that only visit destinations need neither discriminator facts
 -- nor the two exceptional dispatches used for Boolean refinements.
 export
 switchTargets : List (Integer,RegionId) -> RegionId -> List RegionId
-switchTargets arms d = entries (\r,_ => r) (indexArms arms d)
+switchTargets arms d = map Builtin.fst (indexArms arms d)
 
 export
 switchEntries : List (Integer,RegionId) -> RegionId -> List (RegionId,SwitchFact)
-switchEntries arms d = entries (emitFact (dispatch 0 arms d) (dispatch 1 arms d)) (indexArms arms d)
-
-0 projection : (f : a -> b) -> (g : RegionId -> Maybe Integer -> a) ->
-               (t : Tree n lo hi) -> (xs : List a) ->
-               collect (\i,k => f (g i k)) t (map f xs) = map f (collect g t xs)
-projection f g (Leaf _) xs = Refl
-projection f g (Two i a l h) xs =
-  trans (cong (\ys => collect (\u,v => f (g u v)) l (f (g i a) :: ys)) (projection f g h xs))
-        (projection f g l (g i a :: collect g h xs))
-projection f g (Three i a j b l m h) xs =
-  trans (cong (\ys => collect (\u,v => f (g u v)) l
-                       (f (g i a) :: collect (\u,v => f (g u v)) m (f (g j b) :: ys)))
-              (projection f g h xs))
-    (trans (cong (\ys => collect (\u,v => f (g u v)) l (f (g i a) :: ys))
-                 (projection f g m (g j b :: collect g h xs)))
-           (projection f g l (g i a :: collect g m (g j b :: collect g h xs))))
-
-0 projected : (f : a -> b) -> (g : RegionId -> Maybe Integer -> a) -> (t : Table) ->
-              entries (\i,k => f (g i k)) t = map f (entries g t)
-projected f g (Root t) = projection f g t []
-
-0 entriesAsRows : (arms : List (Integer,RegionId)) -> (d : RegionId) ->
-                  switchEntries arms d = map (summary (dispatch 0 arms d) (dispatch 1 arms d))
-                                               (tableRows (indexArms arms d))
-entriesAsRows arms d = projected (summary (dispatch 0 arms d) (dispatch 1 arms d)) MkPair (indexArms arms d)
+switchEntries arms d =
+  map (summary (dispatch 0 arms d) (dispatch 1 arms d)) (indexArms arms d)
 
 export
 0 sameTargets : (arms : List (Integer,RegionId)) -> (d : RegionId) ->
                 switchTargets arms d = map Builtin.fst (switchEntries arms d)
-sameTargets arms d = projected Builtin.fst (emitFact (dispatch 0 arms d) (dispatch 1 arms d)) (indexArms arms d)
+sameTargets arms d = sym (go (indexArms arms d))
+  where
+    0 go : (rows : List Row) ->
+           map Builtin.fst (map (summary (dispatch 0 arms d) (dispatch 1 arms d)) rows) =
+           map Builtin.fst rows
+    go [] = Refl
+    go ((_, _) :: rs) = cong (_ ::) (go rs)
 
 public export
 data EvidenceAt : Integer -> RegionId -> List (RegionId,SwitchFact) -> Type where
@@ -306,7 +216,7 @@ support x arms def (_ :: xs) m (More later) = Next (support x arms def xs m late
 export
 0 sound : (x : Integer) -> (arms : List (Integer,RegionId)) -> (def : RegionId) ->
           EvidenceAt x (fromMaybe def (Data.List.lookup x arms)) (switchEntries arms def)
-sound x arms def = rewrite entriesAsRows arms def in case route x arms def of
+sound x arms def = case route x arms def of
   Arrival m p => support x arms def _ m p
 
 public export
@@ -322,7 +232,7 @@ sortedMap z o ((_,Nothing)::rows) (Step le more) = Higher le (sortedMap z o rows
 
 export
 0 once : (arms : List (Integer,RegionId)) -> (d : RegionId) -> Ascending 0 (switchEntries arms d)
-once arms d = rewrite entriesAsRows arms d in sortedMap _ _ _ (treeOrder (indexArms arms d))
+once arms d = sortedMap _ _ _ (treeOrder arms d)
 
 public export
 data AtEntry : RegionId -> SwitchFact -> List (RegionId,SwitchFact) -> Type where
@@ -361,9 +271,9 @@ data Target : RegionId -> List (Integer,RegionId) -> RegionId -> Type where
   Further : Target r rest d -> Target r (arm :: rest) d
 
 0 traceOrigin : (arms : List (Integer,RegionId)) -> (d : RegionId) ->
-                Member r (tableRows (indexArms arms d)) -> Target r arms d
+                Member r (indexArms arms d) -> Target r arms d
 traceOrigin [] d Front = ByDefault
-traceOrigin ((k,a)::rest) d p = case origin (recordEdge a k (indexArms rest d)).edit p of
+traceOrigin ((k,a)::rest) d p = case origin (snd (recordEdge a k (indexArms rest d))) p of
   Left Refl => ByCase
   Right v => Further (traceOrigin rest d v)
 
@@ -377,19 +287,18 @@ export
 0 noExtra : (arms : List (Integer,RegionId)) -> (d : RegionId) ->
             AtEntry r f (switchEntries arms d) -> Target r arms d
 noExtra arms d p =
-  traceOrigin arms d (original (dispatch 0 arms d) (dispatch 1 arms d) (tableRows (indexArms arms d))
-    (rewrite sym (entriesAsRows arms d) in p))
+  traceOrigin arms d (original (dispatch 0 arms d) (dispatch 1 arms d) (indexArms arms d) p)
 
 data Point : RegionId -> List Row -> Type where
   Present : Via r k xs -> Point r xs
 
 0 point : (arms : List (Integer,RegionId)) -> (d : RegionId) -> Target r arms d ->
-          Point r (tableRows (indexArms arms d))
+          Point r (indexArms arms d)
 point [] d ByDefault = Present Exact
 point ((k,r) :: rest) d ByCase =
-  Present (brings (recordEdge r k (indexArms rest d)).edit)
+  Present (brings (snd (recordEdge r k (indexArms rest d))))
 point ((k,r) :: rest) d (Further t) = case point rest d t of
-  Present p => Present (retains (recordEdge r k (indexArms rest d)).edit p)
+  Present p => Present (retains (snd (recordEdge r k (indexArms rest d))) p)
 
 public export
 data Included : RegionId -> List (RegionId, SwitchFact) -> Type where
@@ -406,7 +315,7 @@ emitted z o (_::xs) (More p) = case emitted z o xs p of
 export
 0 complete : (arms : List (Integer,RegionId)) -> (d : RegionId) ->
              Target r arms d -> Included r (switchEntries arms d)
-complete arms d t = rewrite entriesAsRows arms d in case point arms d t of
+complete arms d t = case point arms d t of
   Present p => emitted _ _ _ p
 
 -- The default of an open integer switch proves no equality. For a

@@ -330,88 +330,98 @@ ordered : (Double -> Double -> Bool) -> Bits64 -> Bits64 -> Result TBool
 ordered f a b = Modelled (VBool (not (isNaNF64Bits a || isNaNF64Bits b) && f (f64BitsToDouble a) (f64BitsToDouble b)))
 
 alu1 : {a : Ty} -> AluUnaryTyping op a t -> Value a -> Result t
-alu1 AUTNeg v = onWord bitNeg v
-alu1 AUTBitNot v = onWord bitNot v
-alu1 AUTPopcnt v = onWord bitPopcnt v
-alu1 AUTClz v = onWord bitClz v
-alu1 AUTCtz v = onWord bitCtz v
-alu1 AUTBswap v = onWord bitBswap v
+alu1 (AUTInt op) v = case op of
+  AluNeg    => onWord bitNeg v
+  AluBitNot => onWord bitNot v
+  AluPopcnt => onWord bitPopcnt v
+  AluClz    => onWord bitClz v
+  AluCtz    => onWord bitCtz v
+  AluBswap  => onWord bitBswap v
+  _         => Stuck Unmodelled
 alu1 AUTNot (VBool b) = Exact (VBool (not b))
-alu1 AUTFNeg v = case decEqTy a TF64 of
-  Yes Refl => let VF64 x = v in Exact (VF64 (xor x doubleSignBit))
-  No _     => Stuck Unmodelled
-alu1 AUTSqrt v = float1 sqrt v
-alu1 AUTSin v = float1 sin v
-alu1 AUTCos v = float1 cos v
-alu1 AUTTan v = float1 tan v
-alu1 AUTASin v = float1 asin v
-alu1 AUTACos v = float1 acos v
-alu1 AUTATan v = float1 atan v
-alu1 AUTExp v = float1 exp v
-alu1 AUTLog v = float1 log v
-alu1 AUTFloor v = float1 floor v
-alu1 AUTCeil v = float1 ceiling v
-alu1 AUTRecip v = float1 (1.0 /) v
-alu1 AUTExp2 v = float1 (pow 2.0) v
-alu1 AUTLog2 v = float1 (\x => log x / log 2.0) v
-alu1 AUTRsqrt v = float1 (\x => 1.0 / sqrt x) v
+alu1 (AUTFloat op) v = case op of
+  AluFNeg => case decEqTy a TF64 of
+    Yes Refl => let VF64 x = v in Exact (VF64 (xor x doubleSignBit))
+    No _     => Stuck Unmodelled
+  AluSqrt  => float1 sqrt v
+  AluSin   => float1 sin v
+  AluCos   => float1 cos v
+  AluTan   => float1 tan v
+  AluASin  => float1 asin v
+  AluACos  => float1 acos v
+  AluATan  => float1 atan v
+  AluExp   => float1 exp v
+  AluLog   => float1 log v
+  AluFloor => float1 floor v
+  AluCeil  => float1 ceiling v
+  AluRecip => float1 (1.0 /) v
+  AluExp2  => float1 (pow 2.0) v
+  AluLog2  => float1 (\x => log x / log 2.0) v
+  AluRsqrt => float1 (\x => 1.0 / sqrt x) v
+  _        => Stuck Unmodelled
 alu1 AUTSplat _ = Stuck Unmodelled
 
 public export
 alu2 : {a, t : Ty} -> AluBinTyping op a b t -> Value a -> Value b -> Result t
-alu2 ABTAdd a b = onWords (\w, _ => bitAdd w) a b
-alu2 ABTSub a b = onWords (\w, _ => bitSub w) a b
-alu2 ABTMul a b = onWords (\w, _ => bitMul w) a b
-alu2 ABTAnd a b = onWords (\w, _ => bitAnd w) a b
-alu2 ABTOr a b = onWords (\w, _ => bitOr w) a b
-alu2 ABTXor a b = onWords (\w, _ => bitXor w) a b
-alu2 ABTMin a b = onWords bitMin a b
-alu2 ABTMax a b = onWords bitMax a b
-alu2 ABTRotl a b = onWords (\w, _ => bitRotl w) a b
-alu2 ABTMulHi a b = onWords bitMulHi a b
-alu2 ABTEqInt a b = testWords bitEq a b
-alu2 ABTNeInt a b = testWords (\w, x, y => not (bitEq w x y)) a b
-alu2 ABTShlS a b = onWords bitShl a b
-alu2 ABTShrS a b = onWords bitShr a b
-alu2 ABTSLt a b = testWords bitSLt a b
-alu2 ABTSLe a b = testWords bitSLe a b
-alu2 ABTShlU a b = onWords bitShl a b
-alu2 ABTShrU a b = onWords bitShr a b
-alu2 ABTULt a b = testWords bitULt a b
-alu2 ABTULe a b = testWords bitULe a b
-alu2 ABTMinFloat a b = float2 (f64Extremum False) a b
-alu2 ABTMaxFloat a b = float2 (f64Extremum True) a b
-alu2 ABTFAdd a b = float2 (f64Bin (+)) a b
-alu2 ABTFSub a b = float2 (f64Bin (-)) a b
-alu2 ABTFMul a b = float2 (f64Bin (*)) a b
-alu2 ABTFDiv a b = float2 (f64Bin (/)) a b
-alu2 ABTFPow a b = float2 (f64Bin pow) a b
-alu2 ABTEqBool (VBool a) (VBool b) = Exact (VBool (a == b))
-alu2 ABTEqChar (VChar a) (VChar b) = Exact (VBool (a == b))
-alu2 ABTEqFin (VFin _ a) (VFin _ b) = Exact (VBool (a == b))
-alu2 ABTNeBool (VBool a) (VBool b) = Exact (VBool (a /= b))
-alu2 ABTNeChar (VChar a) (VChar b) = Exact (VBool (a /= b))
-alu2 ABTNeFin (VFin _ a) (VFin _ b) = Exact (VBool (a /= b))
-alu2 ABTFEq a b = testDoubles (\x, y => Exact (VBool (numericF64Eq x y))) a b
-alu2 ABTFNe a b = testDoubles (\x, y => Exact (VBool (not (numericF64Eq x y)))) a b
-alu2 ABTFLt a b = testDoubles (ordered (<)) a b
-alu2 ABTFLe a b = testDoubles (ordered (<=)) a b
+alu2 (ABTInt op) a b = case op of
+  AluAdd   => onWords (\w, _ => bitAdd w) a b
+  AluSub   => onWords (\w, _ => bitSub w) a b
+  AluMul   => onWords (\w, _ => bitMul w) a b
+  AluAnd   => onWords (\w, _ => bitAnd w) a b
+  AluOr    => onWords (\w, _ => bitOr w) a b
+  AluXor   => onWords (\w, _ => bitXor w) a b
+  AluRotl  => onWords (\w, _ => bitRotl w) a b
+  AluMulHi => onWords bitMulHi a b
+  _        => Stuck Unmodelled
+alu2 (ABTIntOrFloatInt AluMin) a b = onWords bitMin a b
+alu2 (ABTIntOrFloatInt AluMax) a b = onWords bitMax a b
+alu2 (ABTIntOrFloatFlt AluMin) a b = float2 (f64Extremum False) a b
+alu2 (ABTIntOrFloatFlt AluMax) a b = float2 (f64Extremum True) a b
+alu2 (ABTShift AluShlS Signed)   a b = onWords bitShl a b
+alu2 (ABTShift AluShlU Unsigned) a b = onWords bitShl a b
+alu2 (ABTShift AluShrS Signed)   a b = onWords bitShr a b
+alu2 (ABTShift AluShrU Unsigned) a b = onWords bitShr a b
+alu2 (ABTFloat op) a b = case op of
+  AluFAdd => float2 (f64Bin (+)) a b
+  AluFSub => float2 (f64Bin (-)) a b
+  AluFMul => float2 (f64Bin (*)) a b
+  AluFDiv => float2 (f64Bin (/)) a b
+  AluFPow => float2 (f64Bin pow) a b
+  _       => Stuck Unmodelled
+alu2 (ABTEqNeInt AluEq) a b = testWords bitEq a b
+alu2 (ABTEqNeInt AluNe) a b = testWords (\w, x, y => not (bitEq w x y)) a b
+alu2 (ABTEqNeBool AluEq) (VBool a) (VBool b) = Exact (VBool (a == b))
+alu2 (ABTEqNeBool AluNe) (VBool a) (VBool b) = Exact (VBool (a /= b))
+alu2 (ABTEqNeChar AluEq) (VChar a) (VChar b) = Exact (VBool (a == b))
+alu2 (ABTEqNeChar AluNe) (VChar a) (VChar b) = Exact (VBool (a /= b))
+alu2 (ABTEqNeFin AluEq) (VFin _ a) (VFin _ b) = Exact (VBool (a == b))
+alu2 (ABTEqNeFin AluNe) (VFin _ a) (VFin _ b) = Exact (VBool (a /= b))
+alu2 (ABTSignedCmp AluSLt Signed)   a b = testWords bitSLt a b
+alu2 (ABTSignedCmp AluSLe Signed)   a b = testWords bitSLe a b
+alu2 (ABTSignedCmp AluULt Unsigned) a b = testWords bitULt a b
+alu2 (ABTSignedCmp AluULe Unsigned) a b = testWords bitULe a b
+alu2 (ABTFloatCmp AluFEq) a b = testDoubles (\x, y => Exact (VBool (numericF64Eq x y))) a b
+alu2 (ABTFloatCmp AluFNe) a b = testDoubles (\x, y => Exact (VBool (not (numericF64Eq x y)))) a b
+alu2 (ABTFloatCmp AluFLt) a b = testDoubles (ordered (<)) a b
+alu2 (ABTFloatCmp AluFLe) a b = testDoubles (ordered (<=)) a b
 alu2 (ABTLut4 {wTbl} {wDst}) (VBits _ _ i) (VBits _ _ table) {t = TInt _ s} =
   Modelled (word wDst s (bitShr wTbl Unsigned (rawBits table) (rawBits i `mod` 16 * 4)))
 alu2 _ _ _ = Stuck Unmodelled
 
 public export
-divide : (Width -> BitsWord w -> NonZeroWord w -> BitsWord w) -> Value (TInt w s) -> Value (TInt w s) -> Result (TInt w s)
-divide f (VBits w s a) (VBits _ _ b) = case nonZeroWord b of
+divide : AluOp -> Value (TInt w s) -> Value (TInt w s) -> Result (TInt w s)
+divide op (VBits w s a) (VBits _ _ b) = case nonZeroWord b of
   Nothing => Stuck DivisionByZero
-  Just nz => Exact (VBits w s (f w a nz))
+  Just nz => case op of
+    AluUDiv      => Exact (VBits w s (bitUDivChecked w a nz))
+    AluURem      => Exact (VBits w s (bitURemChecked w a nz))
+    AluEuclidDiv => Exact (VBits w s (fst (bitEuclidDivModChecked w a nz)))
+    AluEuclidMod => Exact (VBits w s (snd (bitEuclidDivModChecked w a nz)))
+    _            => Stuck Unmodelled
 
 public export
 aluDiv : AluDivTyping op t -> Value t -> Value t -> Result t
-aluDiv ADTUDiv a b = divide bitUDivChecked a b
-aluDiv ADTURem a b = divide bitURemChecked a b
-aluDiv ADTEuclidDiv a b = divide (\w, x, nz => fst (bitEuclidDivModChecked w x nz)) a b
-aluDiv ADTEuclidMod a b = divide (\w, x, nz => snd (bitEuclidDivModChecked w x nz)) a b
+aluDiv (ADTDiv op _) a b = divide op a b
 
 fused : Cast Integer b => Cast b Integer => Format -> (b -> Value t) -> b -> b -> b -> Result t
 fused f wrap a b c = Modelled (wrap (cast (fusedBits f (cast a) (cast b) (cast c))))
@@ -496,13 +506,13 @@ combine AcAnd (VBool a) (VBool b) = Exact (VBool (a && b))
 combine AcOr  (VBool a) (VBool b) = Exact (VBool (a || b))
 combine AcXor (VBool a) (VBool b) = Exact (VBool (a /= b))
 combine op a@(VBits _ _ _) b = case op of
-  AcAdd => alu2 ABTAdd a b
-  AcMul => alu2 ABTMul a b
-  AcMin => alu2 ABTMin a b
-  AcMax => alu2 ABTMax a b
-  AcAnd => alu2 ABTAnd a b
-  AcOr  => alu2 ABTOr a b
-  AcXor => alu2 ABTXor a b
+  AcAdd => alu2 (ABTInt AluAdd) a b
+  AcMul => alu2 (ABTInt AluMul) a b
+  AcMin => alu2 (ABTIntOrFloatInt AluMin) a b
+  AcMax => alu2 (ABTIntOrFloatInt AluMax) a b
+  AcAnd => alu2 (ABTInt AluAnd) a b
+  AcOr  => alu2 (ABTInt AluOr) a b
+  AcXor => alu2 (ABTInt AluXor) a b
 combine AcAdd a b = float2 (f64Bin (+)) a b
 combine AcMul a b = float2 (f64Bin (*)) a b
 combine AcMin a b = float2 (f64Extremum False) a b

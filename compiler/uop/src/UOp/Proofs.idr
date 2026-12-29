@@ -156,42 +156,15 @@ opCodeInjective o1 o2 eq =
     justInj : {0 x, y : a} -> Just x = Just y -> x = y
     justInj Refl = Refl
 
-0 elemOpCode : Op -> List Op -> Bool
-elemOpCode _ []        = False
-elemOpCode x (y :: ys) = (opCode x == opCode y) || elemOpCode x ys
-
-0 distinctOpsList : List Op -> Bool
-distinctOpsList []        = True
-distinctOpsList (x :: xs) = not (elemOpCode x xs) && distinctOpsList xs
-
-public export
-0 allOpCodesDistinct : Bool
-allOpCodesDistinct = distinctOpsList UOp.Op.allOps
-
-public export
-0 allOpCodesDistinctHolds : UOp.Proofs.allOpCodesDistinct = True
-allOpCodesDistinctHolds = Refl
-
-0 notElemByCode : (x : Op) -> (xs : List Op) -> elemOpCode x xs = False -> Not (Elem x xs)
-notElemByCode x (x :: ys) h Here =
-  absurd (replace {p = \b => (b || elemOpCode x ys) = False} (opLaws x).reflexive h)
-notElemByCode x (y :: ys) h (There e) =
-  notElemByCode x ys (orFalseR (opCode x == opCode y) (elemOpCode x ys) h) e
-  where
-    orFalseR : (a, b : Bool) -> (a || b) = False -> b = False
-    orFalseR False _ p = p
-    orFalseR True  _ p = absurd p
-
-0 distinctOpsSound : (xs : List Op) -> distinctOpsList xs = True -> NoDup xs
-distinctOpsSound []        _   = NDNil
-distinctOpsSound (x :: xs) prf =
-  let (hNot, hRest) = splitAnd prf
-      hFalse        = notTrueIsFalse hNot
-  in NDCons (notElemByCode x xs hFalse) (distinctOpsSound xs hRest)
+0 distinctCodesNoDup : (code : a -> Bits8) -> (xs : List a) -> distinctCodes code xs = True -> NoDup xs
+distinctCodesNoDup _    []        _   = NDNil
+distinctCodesNoDup code (x :: xs) prf =
+  let (hni, hRest) = splitAnd prf
+  in NDCons (\el => codeNotInElim code (code x) xs hni el Refl) (distinctCodesNoDup code xs hRest)
 
 public export
 0 allOpsNoDup : NoDup UOp.Op.allOps
-allOpsNoDup = distinctOpsSound UOp.Op.allOps allOpCodesDistinctHolds
+allOpsNoDup = distinctCodesNoDup opCode UOp.Op.allOps Refl
 
 -- 2. Unforgeability of Linear Capabilities & Arithmetic/Cast Soundness/Completeness
 
@@ -805,37 +778,6 @@ public export
 nicheAtom u n tag valid distinct = rewrite atomOrdinal u n tag valid distinct in Refl
 
 -- 6. Binary `.uir` Wire Codec Bijection Proofs
-
-public export
-0 wireByteRoundtrip : (b : Bits8) -> (rest : List Bits8) ->
-                      decodeByte (encodeByte b ++ rest) = Right (b, rest)
-wireByteRoundtrip _ _ = Refl
-
-public export
-0 wireBoolRoundtrip : (b : Bool) -> (rest : List Bits8) ->
-                      decodeBool (encodeBool b ++ rest) = Right (b, rest)
-wireBoolRoundtrip False _ = Refl
-wireBoolRoundtrip True  _ = Refl
-
-public export
-0 wireWidthRoundtrip : (w : Width) -> widthFromCode (widthCode w) = Just w
-wireWidthRoundtrip = widthCodeRoundtrip
-
-public export
-0 wireSignedRoundtrip : (s : Signedness) -> signedFromCode (signedCode s) = Just s
-wireSignedRoundtrip = signedCodeRoundtrip
-
-public export
-0 wireOwnershipRoundtrip : (m : OwnershipMode) -> ownershipFromCode (ownershipCode m) = Just m
-wireOwnershipRoundtrip Borrow = Refl
-wireOwnershipRoundtrip Owned  = Refl
-wireOwnershipRoundtrip Unique = Refl
-
-public export
-0 wirePacked4Roundtrip : (k : Packed4Kind) -> packed4FromCode (packed4Code k) = Just k
-wirePacked4Roundtrip P4E2M1 = Refl
-wirePacked4Roundtrip P4S4   = Refl
-wirePacked4Roundtrip P4U4   = Refl
 
 public export
 0 wireAluRoundtrip : (a : AluOp) -> (rest : List Bits8) -> decodeAluOp (encodeAluOp a ++ rest) = Right (a, rest)

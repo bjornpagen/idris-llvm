@@ -536,10 +536,7 @@ public export
   (dt : AluDivTyping op (TInt w s)) -> (a : Value (TInt w s)) ->
   (d : BitsWord w) -> rawBits d = 0 ->
   scalarAlu (ATDiv dt) [a, VBits w s d] = Stuck DivisionByZero
-divByZeroAlwaysStuck ADTUDiv      _ _ eq = rewrite eq in Refl
-divByZeroAlwaysStuck ADTURem      _ _ eq = rewrite eq in Refl
-divByZeroAlwaysStuck ADTEuclidDiv _ _ eq = rewrite eq in Refl
-divByZeroAlwaysStuck ADTEuclidMod _ _ eq = rewrite eq in Refl
+divByZeroAlwaysStuck (ADTDiv _ _) _ _ eq = rewrite eq in Refl
 
 public export
 0 fpNonFiniteCastAlwaysStuck :
@@ -1406,10 +1403,10 @@ strictlyLinearNotImmutable env t h =
   rewrite snd (snd (snd (strictlyLinearLaws t h))) (visitSum ImmutableResult env env.sums) Prelude.Nil in Refl
 
 -- Single indexed source-table parity, soundness, completeness, and uniqueness
--- reusing `UOp.Arena.{sumsTypeEnv, lookupRow, sortByKey, fromSorted, checkStrictAsc}`.
+-- reusing `UOp.Arena.{lookupRow, sortByKey, fromSorted, checkStrictAsc}`.
 public export
-0 rowsTypeEnv : List (Nat, List (List Ty)) -> TypeEnv
-rowsTypeEnv = sumsTypeEnv
+0 sumsTypeEnv : List (Nat, List (List Ty)) -> TypeEnv
+sumsTypeEnv = MkTypeEnv . map (\(sid, cs) => MkSumMeta sid cs False)
 
 0 mapJustInv : {0 f : a -> b} -> (m : Maybe a) -> {0 y : b} ->
                map f m = Just y -> (x : a ** (m = Just x, f x = y))
@@ -1469,10 +1466,6 @@ indexSourceSums ss asc =
     rUniq sid c1 c2 e1 e2 =
       justEqInj (trans (sym (rSnd sid c1 (elemSortByKey ss (sid, c1) e1)))
                        (rSnd sid c2 (elemSortByKey ss (sid, c2) e2)))
-
-0 srcEnvIsJust : {0 ss : List (Nat, List (List Ty))} -> SourceSumTable ss -> (q : Nat) ->
-                 isJust (lookupSum q (sumsTypeEnv ss).sums) = isJust (stLookup q (fromSorted (sortByKey ss)))
-srcEnvIsJust src q = rewrite src.envParity q in isJustMap (\cs => MkSumMeta q cs False) (stLookup q (fromSorted (sortByKey ss)))
 
 0 srcBaseJustEnv : {0 ss : List (Nat, List (List Ty))} -> SourceSumTable ss -> (q : Nat) -> (cs : List (List Ty)) ->
                    stLookup q (fromSorted (sortByKey ss)) = Just cs ->

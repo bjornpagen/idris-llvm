@@ -280,10 +280,6 @@ public export
 nodeId : UOpNode -> UOpId
 nodeId = (.nodeId)
 
-public export
-src : UOpNode -> List UOpId
-src = (.src)
-
 0 chosen : (a : Maybe Ty) -> (t : Ty) ->
            pick (pick t a) a = pick t a
 chosen Nothing _ = Refl
@@ -398,11 +394,6 @@ traverseNodeRegions f (BindNode u t h xs (InstReduce ac fp r) ty ar) =
 traverseNodeRegions _ n = pure n
 
 public export
-armRegions : List (Integer, RegionId) -> List RegionId -> List RegionId
-armRegions [] tail = tail
-armRegions ((_, r) :: rs) tail = r :: armRegions rs tail
-
-public export
 mapNodeRegions : (RegionId -> RegionId) -> UOpNode -> UOpNode
 mapNodeRegions f n = runIdentity (traverseNodeRegions (Id . f) n)
 
@@ -412,7 +403,7 @@ viewNode n = (n.ty, n.src, n.instr)
 
 public export
 instrRegions : Instruction -> List RegionId
-instrRegions (InstSwitch arms d)  = armRegions arms [d]
+instrRegions (InstSwitch arms d)  = map Builtin.snd arms ++ [d]
 instrRegions (InstLambda _ r)     = [r]
 instrRegions (InstMemoDelay _ r)  = [r]
 instrRegions (InstArrayBuild _ r) = [r]
@@ -597,33 +588,26 @@ public export
 argSpec : BlockArg -> (Ty, OwnershipMode)
 argSpec a = (a.argTy, a.argMode)
 
--- A compacted body can have different argument numbers. Index the
--- agreement by precisely the ordered rows used to build the call table.
-0 sameHead : {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> x = y
-sameHead Refl = Refl
-
-0 sameTail : {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> xs = ys
-sameTail Refl = Refl
-
+-- Retained for A5's `DirectResult.Certificate` until migrated to `decEq` on `map argSpec`.
 export
-argumentAgreement : (xs,ys : List BlockArg) ->
+argumentAgreement : (xs, ys : List BlockArg) ->
                     ErasedDec (map UOp.Arena.argSpec xs = map UOp.Arena.argSpec ys)
 argumentAgreement [] [] = EYes Refl
 argumentAgreement [] (_ :: _) = ENo (\Refl impossible)
 argumentAgreement (_ :: _) [] = ENo (\Refl impossible)
 argumentAgreement (a :: xs) (b :: ys) =
   case decEqTy a.argTy b.argTy of
-    No bad => ENo (\eq => bad (cong fst (sameHead eq)))
+    No bad => ENo (\case Refl => bad Refl)
     Yes ty => case decEq a.argMode b.argMode of
-      No bad => ENo (\eq => bad (cong snd (sameHead eq)))
+      No bad => ENo (\case Refl => bad Refl)
       Yes mode => case argumentAgreement xs ys of
-        ENo bad => ENo (\eq => bad (sameTail eq))
+        ENo bad => ENo (\case Refl => bad Refl)
         EYes tail => EYes (cong2 (::) (cong2 MkPair ty mode) tail)
 
 ||| Binder identities are local to their block, the transfer contract is not.
 export
 sameArgumentSpecs : List BlockArg -> List BlockArg -> Bool
-sameArgumentSpecs xs ys = bit (argumentAgreement xs ys)
+sameArgumentSpecs xs ys = map argSpec xs == map argSpec ys
 
 public export
 Eq BlockArg where
@@ -2318,10 +2302,6 @@ computeImmutableSumTree : SumRows -> Either VerifyError (SumTree Bool)
 computeImmutableSumTree ss = computeImmutableSorted ss (sortByKey ss)
 
 public export
-sumsTypeEnv : SumRows -> TypeEnv
-sumsTypeEnv ss = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) ss)
-
-public export
 sumTreeOk : SumTree Bool -> Nat -> Bool
 sumTreeOk tbl sid = fromMaybe False (stLookup sid tbl)
 
@@ -2504,9 +2484,6 @@ checkDeclaredDecls ds sums closures = do
     declaredTy ds sig.resTy
     traverse_ (declaredTy ds . fst) sig.argParams) closures
 
-fillById : (Key k, Ord k) => (n : Nat) -> List (k, a) -> ById k a
-fillById _ = byIdFromPairs
-
 finishDeclare : (ds : Declarations) -> SumRows -> ClosEnv -> Either VerifyError Declarations
 finishDeclare ds sums closures with (checkDeclaredDecls ds sums closures)
   _ | Left err = Left err
@@ -2528,7 +2505,7 @@ declare ph imports sums closures with (allowedInPhase ph OpLambda || isNil closu
     _ | Left err = Left err
     _ | Right imm =
       finishDeclare
-        (MkDeclarations (fillById (length sums) (sumRows sums)) sums imm (ranked closures) imports)
+        (MkDeclarations (byIdFromPairs (sumRows sums)) sums imm (ranked closures) imports)
         sums closures
 
 export
@@ -2542,7 +2519,7 @@ declaredSumsEq ph imports sums closures ds eq
     _ | Left _ = case eq of {}
     _ | Right imm =
       cong declaredSums (finishDeclareSame
-        (MkDeclarations (fillById (length sums) (sumRows sums)) sums imm (ranked closures) imports)
+        (MkDeclarations (byIdFromPairs (sumRows sums)) sums imm (ranked closures) imports)
         sums closures ds eq)
 
 export
@@ -3745,12 +3722,21 @@ mergeBodies (RetainedBody _ _) [] oldEq _ _ = case oldEq of Refl impossible
 mergeBodies (ReplacedBody _ _) [] oldEq _ _ = case oldEq of Refl impossible
 mergeBodies (ReplacedBody _ _) (_ :: _) _ [] freshEq = case freshEq of Refl impossible
 
+0 emptyPendingSame : BodyEdits keep xs ys [] -> ys = xs
+emptyPendingSame Unedited = Refl
+emptyPendingSame (RetainedBody _ rest) = cong (_ ::) (emptyPendingSame rest)
+
 ||| Transport one revision without rebuilding unchanged declarations,
-||| signatures, or unchanged `CheckedBody`s. Runs `checkBody` once per pending body.
+||| signatures, or unchanged `CheckedBody`s. Short-circuits in O(1) when
+||| `pending = []` (no duplicate-label scan, no merge, no `ById` rebuild).
 export
 checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
                 LinkedProof ph imports m -> (r : BodyRevision keep m.fns) ->
                 Either VerifyError (LinkedProof ph imports (revisedModule m r))
+checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees oldIndexed oldOrdered oldEq declared named checks) (Revised bodies [] edits) =
+  let same = emptyPendingSame edits
+  in Right (MkLinkedProof ds callees oldIndexed oldOrdered (trans oldEq (sym same)) declared
+       (trans (sameCallees entry next edits) named) (rewrite same in checks))
 checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees _ oldOrdered oldEq declared named checks) (Revised bodies pending edits)
   with (collectChecked (checkChecked ph ds callees) pending) proof answer
   _ | Left err = Left err

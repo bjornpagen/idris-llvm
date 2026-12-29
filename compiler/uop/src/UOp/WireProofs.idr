@@ -366,37 +366,6 @@ wireReusePlanRoundtrip (OpenReuse same k h) = do
     True  => rewrite ahead kept (encodeBits64LE h) rest in rewrite back holes rest in Refl
     False => rewrite ahead kept (encodeBits64LE h) rest in rewrite back holes rest in Refl))
 
-0 codeNotIn : (a -> Bits8) -> Bits8 -> List a -> Bool
-codeNotIn _    _ []        = True
-codeNotIn code b (y :: ys) = case decEq (code y) b of
-  Yes _ => False
-  No  _ => codeNotIn code b ys
-
-0 distinctCodes : (a -> Bits8) -> List a -> Bool
-distinctCodes _    []        = True
-distinctCodes code (y :: ys) = codeNotIn code (code y) ys && distinctCodes code ys
-
-0 codeNotInElim : (code : a -> Bits8) -> (b : Bits8) -> (xs : List a) ->
-                  codeNotIn code b xs = True -> Elem x xs -> code x = b -> Void
-codeNotInElim code b (y :: ys) prf el eq with (decEq (code y) b)
-  _ | Yes _  = absurd prf
-  _ | No neq = case el of
-    Here       => neq eq
-    There rest => codeNotInElim code b ys prf rest eq
-
-0 codeTableRoundtrip : (code : a -> Bits8) -> (xs : List a) ->
-                       distinctCodes code xs = True -> (x : a) -> Elem x xs ->
-                       decodeCodeTable code xs (code x) = Just x
-codeTableRoundtrip code (y :: ys) prf x el with (codeNotIn code (code y) ys) proof hni
-  _ | False = absurd prf
-  _ | True with (decEq (code y) (code x))
-    _ | Yes eq = case el of
-      Here       => Refl
-      There rest => void (codeNotInElim code (code y) ys hni rest (sym eq))
-    _ | No neq = case el of
-      Here       => void (neq Refl)
-      There rest => codeTableRoundtrip code ys prf x rest
-
 0 elemBool : (b : Bool) -> Elem b [False, True]
 elemBool False = Here
 elemBool True  = There Here

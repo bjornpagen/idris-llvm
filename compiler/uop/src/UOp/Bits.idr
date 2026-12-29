@@ -7,10 +7,67 @@ module UOp.Bits
 
 import Data.Bits
 import Data.DPair
+import Data.List
+import Data.List.Elem
 import Data.Maybe
 import Decidable.Equality
 
 %default total
+
+-- Single-source wire-code table decoding, converse canonicality, and
+-- distinct-code roundtrip proof shared across `UOp.Bits`, `UOp.Types`,
+-- `UOp.Op`, `UOp.ExtSym`, `UOp.Wire`, and `UOp.Proofs`.
+
+public export
+decodeCodeTable : (a -> Bits8) -> List a -> Bits8 -> Maybe a
+decodeCodeTable _    []        _ = Nothing
+decodeCodeTable code (x :: xs) b =
+  case decEq (code x) b of
+    Yes _ => Just x
+    No  _ => decodeCodeTable code xs b
+
+public export
+0 decodeCodeTableCanon : (code : a -> Bits8) -> (xs : List a) -> (b : Bits8) -> (x : a) ->
+                         decodeCodeTable code xs b = Just x -> code x = b
+decodeCodeTableCanon _    []        _ _ prf = absurd prf
+decodeCodeTableCanon code (y :: ys) b x prf with (decEq (code y) b)
+  _ | Yes eq = case prf of Refl => eq
+  _ | No  _  = decodeCodeTableCanon code ys b x prf
+
+public export
+0 codeNotIn : (a -> Bits8) -> Bits8 -> List a -> Bool
+codeNotIn _    _ []        = True
+codeNotIn code b (y :: ys) = case decEq (code y) b of
+  Yes _ => False
+  No  _ => codeNotIn code b ys
+
+public export
+0 distinctCodes : (a -> Bits8) -> List a -> Bool
+distinctCodes _    []        = True
+distinctCodes code (y :: ys) = codeNotIn code (code y) ys && distinctCodes code ys
+
+public export
+0 codeNotInElim : (code : a -> Bits8) -> (b : Bits8) -> (xs : List a) ->
+                  codeNotIn code b xs = True -> Elem x xs -> code x = b -> Void
+codeNotInElim code b (y :: ys) prf el eq with (decEq (code y) b)
+  _ | Yes _  = absurd prf
+  _ | No neq = case el of
+    Here       => neq eq
+    There rest => codeNotInElim code b ys prf rest eq
+
+public export
+0 codeTableRoundtrip : (code : a -> Bits8) -> (xs : List a) ->
+                       distinctCodes code xs = True -> (x : a) -> Elem x xs ->
+                       decodeCodeTable code xs (code x) = Just x
+codeTableRoundtrip code (y :: ys) prf x el with (codeNotIn code (code y) ys) proof hni
+  _ | False = absurd prf
+  _ | True with (decEq (code y) (code x))
+    _ | Yes eq = case el of
+      Here       => Refl
+      There rest => void (codeNotInElim code (code y) ys hni rest (sym eq))
+    _ | No neq = case el of
+      Here       => void (neq Refl)
+      There rest => codeTableRoundtrip code ys prf x rest
 
 ||| Storage widths for machine integers and closed-height numeral families.
 ||| Irregular widths such as i7 or i15 are unrepresentable.
@@ -61,46 +118,30 @@ widthBits W32 = 32
 widthBits W64 = 64
 
 public export
-widthFromCode : Bits8 -> Maybe Width
-widthFromCode b =
-  case decEq b 0 of
-    Yes _ => Just W8
-    No  _ => case decEq b 1 of
-      Yes _ => Just W16
-      No  _ => case decEq b 2 of
-        Yes _ => Just W32
-        No  _ => case decEq b 3 of
-          Yes _ => Just W64
-          No  _ => Nothing
-
-||| Each width has one canonical wire byte recognized by `widthFromCode`.
-public export
-widthTag : (w : Width) -> Subset Bits8 (\b => widthFromCode b = Just w)
-widthTag W8  = Element 0 Refl
-widthTag W16 = Element 1 Refl
-widthTag W32 = Element 2 Refl
-widthTag W64 = Element 3 Refl
-
-public export
 widthCode : Width -> Bits8
-widthCode w = let Element b _ = widthTag w in b
+widthCode W8  = 0
+widthCode W16 = 1
+widthCode W32 = 2
+widthCode W64 = 3
+
+public export
+allWidths : List Width
+allWidths = [W8, W16, W32, W64]
+
+public export
+widthFromCode : Bits8 -> Maybe Width
+widthFromCode = decodeCodeTable widthCode allWidths
 
 public export
 0 widthCodeRoundtrip : (w : Width) -> widthFromCode (widthCode w) = Just w
-widthCodeRoundtrip w with (widthTag w)
-  _ | Element _ ok = ok
+widthCodeRoundtrip W8  = Refl
+widthCodeRoundtrip W16 = Refl
+widthCodeRoundtrip W32 = Refl
+widthCodeRoundtrip W64 = Refl
 
 public export
 0 widthFromCodeCanon : (b : Bits8) -> (w : Width) -> widthFromCode b = Just w -> widthCode w = b
-widthFromCodeCanon b w eq with (decEq b 0)
-  _ | Yes p = case eq of Refl => sym p
-  _ | No _ with (decEq b 1)
-    _ | Yes p = case eq of Refl => sym p
-    _ | No _ with (decEq b 2)
-      _ | Yes p = case eq of Refl => sym p
-      _ | No _ with (decEq b 3)
-        _ | Yes p = case eq of Refl => sym p
-        _ | No _ = absurd eq
+widthFromCodeCanon = decodeCodeTableCanon widthCode allWidths
 
 public export
 widthMod : Width -> Integer
@@ -142,36 +183,26 @@ Show Signedness where
   show Unsigned = "u"
 
 public export
-signedFromCode : Bits8 -> Maybe Signedness
-signedFromCode b =
-  case decEq b 0 of
-    Yes _ => Just Signed
-    No  _ => case decEq b 1 of
-      Yes _ => Just Unsigned
-      No  _ => Nothing
-
-||| Each signedness has one canonical wire byte recognized by `signedFromCode`.
-public export
-signedTag : (s : Signedness) -> Subset Bits8 (\b => signedFromCode b = Just s)
-signedTag Signed   = Element 0 Refl
-signedTag Unsigned = Element 1 Refl
-
-public export
 signedCode : Signedness -> Bits8
-signedCode s = let Element b _ = signedTag s in b
+signedCode Signed   = 0
+signedCode Unsigned = 1
+
+public export
+allSignedness : List Signedness
+allSignedness = [Signed, Unsigned]
+
+public export
+signedFromCode : Bits8 -> Maybe Signedness
+signedFromCode = decodeCodeTable signedCode allSignedness
 
 public export
 0 signedCodeRoundtrip : (s : Signedness) -> signedFromCode (signedCode s) = Just s
-signedCodeRoundtrip s with (signedTag s)
-  _ | Element _ ok = ok
+signedCodeRoundtrip Signed   = Refl
+signedCodeRoundtrip Unsigned = Refl
 
 public export
 0 signedFromCodeCanon : (b : Bits8) -> (s : Signedness) -> signedFromCode b = Just s -> signedCode s = b
-signedFromCodeCanon b s eq with (decEq b 0)
-  _ | Yes p = case eq of Refl => sym p
-  _ | No _ with (decEq b 1)
-    _ | Yes p = case eq of Refl => sym p
-    _ | No _ = absurd eq
+signedFromCodeCanon = decodeCodeTableCanon signedCode allSignedness
 
 ||| Normalize an integer into the exact unsigned range `[0, 2^w)`.
 public export
@@ -537,43 +568,55 @@ bitShr w Signed   a amt =
        then movedLeft w a (bitNeg w amt)
        else movedRight w Signed a amt
 
--- Comparisons and min/max
+-- Comparisons, extrema, and integer casts
 
 public export
 bitEq : Width -> Integer -> Integer -> Bool
 bitEq w a b = maskBits w a == maskBits w b
 
 public export
+bitLt : Width -> Signedness -> Integer -> Integer -> Bool
+bitLt w s a b = interpBits w s a < interpBits w s b
+
+public export
+bitLe : Width -> Signedness -> Integer -> Integer -> Bool
+bitLe w s a b = interpBits w s a <= interpBits w s b
+
+public export
 bitSLt : Width -> Integer -> Integer -> Bool
-bitSLt w a b = toSigned w a < toSigned w b
+bitSLt w = bitLt w Signed
 
 public export
 bitSLe : Width -> Integer -> Integer -> Bool
-bitSLe w a b = toSigned w a <= toSigned w b
+bitSLe w = bitLe w Signed
 
 public export
 bitULt : Width -> Integer -> Integer -> Bool
-bitULt w a b = maskBits w a < maskBits w b
+bitULt w = bitLt w Unsigned
 
 public export
 bitULe : Width -> Integer -> Integer -> Bool
-bitULe w a b = maskBits w a <= maskBits w b
+bitULe w = bitLe w Unsigned
+
+bitExtremum : Bool -> Width -> Signedness -> Integer -> Integer -> Integer
+bitExtremum pickMax w s a b =
+  if (if pickMax then not (bitLe w s a b) else bitLe w s a b) then maskBits w a else maskBits w b
 
 public export
 bitMin : Width -> Signedness -> Integer -> Integer -> Integer
-bitMin w Signed   a b = if bitSLe w a b then maskBits w a else maskBits w b
-bitMin w Unsigned a b = if bitULe w a b then maskBits w a else maskBits w b
+bitMin = bitExtremum False
 
 public export
 bitMax : Width -> Signedness -> Integer -> Integer -> Integer
-bitMax w Signed   a b = if bitSLe w a b then maskBits w b else maskBits w a
-bitMax w Unsigned a b = if bitULe w a b then maskBits w b else maskBits w a
+bitMax = bitExtremum True
 
--- Integer casts
+public export
+castUnsignedBits : Width -> Width -> Integer -> Integer
+castUnsignedBits fromW toW a = maskBits toW (maskBits fromW a)
 
 public export
 castZExtBits : Width -> Width -> Integer -> Integer
-castZExtBits fromW toW a = maskBits toW (maskBits fromW a)
+castZExtBits = castUnsignedBits
 
 public export
 castSExtBits : Width -> Width -> Integer -> Integer
@@ -581,7 +624,7 @@ castSExtBits fromW toW a = maskBits toW (toSigned fromW a)
 
 public export
 castTruncBits : Width -> Width -> Integer -> Integer
-castTruncBits fromW toW a = maskBits toW (maskBits fromW a)
+castTruncBits = castUnsignedBits
 
 -- Code points in the surrogate interval have no character value.
 public export
