@@ -35,7 +35,6 @@ import Front.Lower.Audit
 import Front.Lower.Env
 import Front.Lower.FnSig
 import Front.Lower.Hooks
-import Front.Lower.Hooks.Buffer
 import Front.Lower.Hooks.Strings
 import Front.Lower.Hooks.Util
 import Front.Lower.Refine

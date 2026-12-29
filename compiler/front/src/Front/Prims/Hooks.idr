@@ -19,40 +19,20 @@ import UOp.Types
 %default total
 
 public export
-data BufHook
-  = BufSize | BufNew | BufGet BufScalarKind | BufSet BufScalarKind
-  | BufCopy | BufSetString | BufGetString | BufFileIO PlainSym
-
-public export
-bufHookArity : BufHook -> Nat
-bufHookArity BufSize       = 1; bufHookArity BufNew       = 1
-bufHookArity (BufGet _)    = 2; bufHookArity (BufSet _)   = 3
-bufHookArity BufCopy       = 5; bufHookArity BufSetString = 3
-bufHookArity BufGetString  = 3; bufHookArity (BufFileIO _)= 4
-
-public export
-data StrNatHook
-  = StrByteLen | StrFastConcat | StrFastPack | StrFastUnpack | StrIsPrefixOf | StrCharAt
-  | NatFromBig | NatToBig | NatPlus | NatMinus | NatMult | NatEq | NatCmp | NatLte | NatDivMod PlainSym
+data StrNatHook = StrFastConcat | StrFastPack | StrFastUnpack | StrIsPrefixOf | StrCharAt | NatCmp
 
 public export
 strNatArity : StrNatHook -> Nat
-strNatArity StrIsPrefixOf = 2; strNatArity StrCharAt = 2
-strNatArity NatPlus       = 2; strNatArity NatMinus = 2; strNatArity NatMult = 2
-strNatArity NatEq         = 2; strNatArity NatCmp   = 2; strNatArity NatLte  = 2
-strNatArity (NatDivMod _) = 2; strNatArity _        = 1
+strNatArity StrIsPrefixOf = 2; strNatArity StrCharAt = 2; strNatArity NatCmp = 2; strNatArity _ = 1
 
 public export
 data FinHook = FinToBig | FinWeaken Nat | FinLast | FinShift | FinFromNat | FinNatToFin | FinStrengthen
 
-||| Closed selector for OSClock decomposition into seconds vs nanoseconds.
+||| Element-type-parameterized mutable array/ref hooks (lowered via `Builder.HookOp`).
 public export
-data ClockPart = ClockSecond | ClockNanosecond
-
-public export
-clockPartAluOp : ClockPart -> AluOp
-clockPartAluOp ClockSecond     = AluEuclidDiv
-clockPartAluOp ClockNanosecond = AluEuclidMod
+data ElemHook
+  = ElemNewArray | ElemArrayRead | ElemArrayMut ArrayMutKind | ElemArraySwap
+  | ElemNewIORef | ElemReadIORef | ElemWriteIORef
 
 ||| Control-flow and zero-closure IO combinators dispatched directly in tail/IO mode.
 public export
@@ -65,14 +45,13 @@ public export
 data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrIdx1D
 
 ||| Recognized runtime external primitives vs trust-gated and refused names.
+||| Simple fixed-arity hooks carry their `Front.Builder.HookOp` directly.
 public export
 data ExternalHook
-  = HookDirectRt PlainSym | HookPureRt PlainSym | HookConstStr String
-  | HookGetChar | HookExit | HookConstI64 Integer | HookConstIOI64 Integer | HookNoOpIO | HookDirEntryError
-  | HookOsClockValid | HookOsClockPart ClockPart
-  | HookNewArray | HookArrayGet | HookArraySet | HookArrayExchange | HookArraySwap
-  | HookNewIORef | HookReadIORef | HookWriteIORef
-  | HookBuf BufHook | HookStrNat StrNatHook | HookFin FinHook
+  = HookDirectRt PlainSym | HookPureRt PlainSym
+  | HookSimple HookOp (List Ty) (isIO : Bool) (useCrashLoc : Bool)
+  | HookElemIO ElemHook
+  | HookExit | HookStrNat StrNatHook | HookFin FinHook
   | HookHandleNull | HookHandleNullTyped | HookHandleIdentityTyped | HookHandleGetString | HookHandleFree
   | HookRefuse RefusalKind String String String | HookDeprecated String
 
@@ -99,6 +78,13 @@ rt bs {nonService} = hk (HookDirectRt (MkPlainSym bs nonService))
 pureRt : (bs : BuiltinSym) -> {auto 0 nonService : isServiceSym bs = False} -> Maybe KnownFn
 pureRt bs {nonService} = hk (HookPureRt (MkPlainSym bs nonService))
 
+simple : HookOp -> List Ty -> Bool -> Bool -> Maybe KnownFn
+simple op tys isIO useCrash = hk (HookSimple op tys isIO useCrash)
+bufIO : HookOp -> List Ty -> Maybe KnownFn
+bufIO op tys = simple op tys True True
+pureOp : HookOp -> List Ty -> Maybe KnownFn
+pureOp op tys = simple op tys False False
+
 bufScalarOf : String -> Maybe BufScalarKind
 bufScalarOf "Byte"   = Just BSByte;       bufScalarOf "Bits8"  = Just (BSBits W8)
 bufScalarOf "Bits16" = Just (BSBits W16); bufScalarOf "Bits32" = Just (BSBits W32)
@@ -108,13 +94,19 @@ bufScalarOf "Int64"  = Just (BSInt W64);  bufScalarOf "Int"    = Just BSIntNativ
 bufScalarOf "Double" = Just BSDouble;     bufScalarOf _        = Nothing
 
 classifyBufLeaf : String -> Maybe KnownFn
-classifyBufLeaf "stringByteLength" = hk (HookStrNat StrByteLen); classifyBufLeaf "prim__bufferSize" = hk (HookBuf BufSize)
-classifyBufLeaf "prim__newBuffer"  = hk (HookBuf BufNew);        classifyBufLeaf "prim__copyData"   = hk (HookBuf BufCopy)
-classifyBufLeaf "prim__setString"  = hk (HookBuf BufSetString);  classifyBufLeaf "prim__getString"  = hk (HookBuf BufGetString)
-classifyBufLeaf "getByte"          = hk (HookDeprecated "getBits8"); classifyBufLeaf "setByte" = hk (HookDeprecated "setBits8")
+classifyBufLeaf "stringByteLength" = pureOp (OpBuiltin (plainSym SymStrBytesLength)) [TStr]
+classifyBufLeaf "prim__bufferSize" = simple OpExtent [TBuffer] False True
+classifyBufLeaf "prim__newBuffer"  = bufIO OpBufNew [ti64]
+classifyBufLeaf "prim__copyData"   = bufIO OpBufCopy [TBuffer, ti64, ti64, TBuffer, ti64]
+classifyBufLeaf "prim__setString"  = bufIO OpBufSetString [TBuffer, ti64, TStr]
+classifyBufLeaf "prim__getString"  = bufIO OpBufGetString [TBuffer, ti64, ti64]
+classifyBufLeaf "getByte"          = hk (HookDeprecated "getBits8")
+classifyBufLeaf "setByte"          = hk (HookDeprecated "setBits8")
 classifyBufLeaf s =
-  if isPrefixOf "prim__get" s then FnHook . HookBuf . BufGet <$> bufScalarOf (substr 9 (length s) s)
-  else if isPrefixOf "prim__set" s then FnHook . HookBuf . BufSet <$> bufScalarOf (substr 9 (length s) s)
+  if isPrefixOf "prim__get" s then
+    bufScalarOf (substr 9 (length s) s) >>= \k => bufIO (OpBufGet k) [TBuffer, ti64]
+  else if isPrefixOf "prim__set" s then
+    bufScalarOf (substr 9 (length s) s) >>= \k => bufIO (OpBufSet k) [TBuffer, ti64, bufScalarTy k]
   else Nothing
 
 classifySysFile : String -> String -> Maybe KnownFn
@@ -127,9 +119,15 @@ classifySysFile "Process"     s = case s of
   "prim__pclose" => rt SymIoPipeClose
   "prim__popen2" => hk refuseProc
   _ => Nothing
-classifySysFile "Virtual"     s = case s of "prim__stdin" => hk (HookConstI64 0); "prim__stdout" => hk (HookConstI64 1); "prim__stderr" => hk (HookConstI64 2); _ => Nothing
+classifySysFile "Virtual"     s = case s of
+  "prim__stdin"  => pureOp (OpConst (CBits W64 Signed 0)) []
+  "prim__stdout" => pureOp (OpConst (CBits W64 Signed 1)) []
+  "prim__stderr" => pureOp (OpConst (CBits W64 Signed 2)) []
+  _ => Nothing
 classifySysFile "Buffer"      s = case s of
-  "prim__readBufferData" => hk (HookBuf (BufFileIO (plainSym SymIoReadBytes))); "prim__writeBufferData" => hk (HookBuf (BufFileIO (plainSym SymIoWriteBytes))); _ => Nothing
+  "prim__readBufferData"  => bufIO (OpBufFileIO (plainSym SymIoReadBytes)) [ti64, TBuffer, ti64, ti64]
+  "prim__writeBufferData" => bufIO (OpBufFileIO (plainSym SymIoWriteBytes)) [ti64, TBuffer, ti64, ti64]
+  _ => Nothing
 classifySysFile "ReadWrite"   s = case s of
   "prim__readLine"   => rt SymIoFileReadLine;  "prim__readChars" => rt SymIoFileReadChars
   "prim__readChar"   => rt SymIoFileReadChar;  "prim__writeLine" => rt SymIoFileWriteLine
@@ -154,7 +152,7 @@ classifyExact [a] leaf =
     "fromPrim" => ctrl CtrlFromPrim; "toPrim" => ctrl CtrlToPrim
     "io_pure" => ctrl CtrlIOPure; "prim__io_pure" => ctrl CtrlIOPure
     "io_bind" => ctrl CtrlIOBind; "prim__io_bind" => ctrl CtrlIOBind
-    "prim__getNullAnyPtr" => hk (HookConstI64 (-1)); "prim__nullAnyPtr" => hk HookHandleNull
+    "prim__getNullAnyPtr" => pureOp (OpConst (CBits W64 Signed (-1))) []; "prim__nullAnyPtr" => hk HookHandleNull
     "prim__nullPtr" => hk HookHandleNullTyped; "prim__forgetPtr" => hk HookHandleIdentityTyped
     "prim__castPtr" => hk HookHandleIdentityTyped; "unsafePerformIO" => Just FnUnsafePerformIO
     "unsafeCreateWorld"  => hk (HookRefuse RefLibrary "PrimIO.unsafeCreateWorld is forbidden in the strict subset" "" "do not forge %World tokens")
@@ -177,7 +175,7 @@ classifyExact [b, a] leaf = case a.text of
     "IO" => case leaf.text of
       "pure" => ctrl CtrlIOPure; ">>=" => ctrl CtrlIOBind; "map" => ctrl CtrlIOMap
       "prim__putStr" => rt SymIoPutStr; "prim__putChar" => rt SymIoPutChar
-      "prim__getStr" => rt SymIoGetLine; "prim__getChar" => hk HookGetChar
+      "prim__getStr" => rt SymIoGetLine; "prim__getChar" => simple OpGetChar [] True False
       "prim__onCollectAny" => hk refuseFin; "prim__onCollect" => hk refuseFin
       "onCollectAny" => hk refuseFin; "onCollect" => hk refuseFin
       "prim__getString" => hk HookHandleGetString; "prim__fork" => hk refuseThr; "fork" => hk refuseThr
@@ -186,22 +184,31 @@ classifyExact [b, a] leaf = case a.text of
       "either" => ctrl CtrlEither; "maybe" => ctrl CtrlMaybe
       "fastConcat" => hk (HookStrNat StrFastConcat); "fastPack" => hk (HookStrNat StrFastPack); "pack" => hk (HookStrNat StrFastPack)
       "fastUnpack" => hk (HookStrNat StrFastUnpack); "unpack" => hk (HookStrNat StrFastUnpack)
-      "integerToNat" => hk (HookStrNat NatFromBig); "prim__integerToNat" => hk (HookStrNat NatFromBig)
-      "natToInteger" => hk (HookStrNat NatToBig); "plus" => hk (HookStrNat NatPlus); "minus" => hk (HookStrNat NatMinus)
-      "mult" => hk (HookStrNat NatMult); "equalNat" => hk (HookStrNat NatEq); "compareNat" => hk (HookStrNat NatCmp); _ => Nothing
+      "integerToNat" => pureOp (OpBuiltin (plainSym SymNatFromBig)) [TBig]
+      "prim__integerToNat" => pureOp (OpBuiltin (plainSym SymNatFromBig)) [TBig]
+      "natToInteger" => pureOp OpIdentity [TBig]
+      "plus" => pureOp (OpBuiltin (plainSym SymBigAdd)) [TBig, TBig]
+      "minus" => pureOp OpNatMinus [TBig, TBig]
+      "mult" => pureOp (OpBuiltin (plainSym SymBigMul)) [TBig, TBig]
+      "equalNat" => pureOp (OpNatCmpZero AluEq) [TBig, TBig]
+      "compareNat" => hk (HookStrNat NatCmp); _ => Nothing
     _ => Nothing
   "Array" => if b.text == "Core" then case leaf.text of
-               "exchangeRaw" => hk HookArrayExchange; "swapSlots" => hk HookArraySwap
+               "exchangeRaw" => hk (HookElemIO (ElemArrayMut MutExchange))
+               "swapSlots" => hk (HookElemIO ElemArraySwap)
                "!!" => Just (FnDecEq FastArrIdx1D); _ => Nothing
              else Nothing
   "Data" => case b.text of
     "String" => if leaf.text == "isPrefixOf" then hk (HookStrNat StrIsPrefixOf) else Nothing
     "Nat" => case leaf.text of
-      "lte" => hk (HookStrNat NatLte); "divNatNZ" => hk (HookStrNat (NatDivMod (plainSym SymBigDiv)))
-      "modNatNZ" => hk (HookStrNat (NatDivMod (plainSym SymBigMod))); _ => Nothing
+      "lte" => pureOp (OpNatCmpZero AluSLe) [TBig, TBig]
+      "divNatNZ" => simple (OpNatDivMod (plainSym SymBigDiv)) [TBig, TBig] False True
+      "modNatNZ" => simple (OpNatDivMod (plainSym SymBigMod)) [TBig, TBig] False True; _ => Nothing
     "Buffer" => classifyBufLeaf leaf.text
     "IORef"  => case leaf.text of
-      "prim__newIORef" => hk HookNewIORef; "prim__readIORef" => hk HookReadIORef; "prim__writeIORef" => hk HookWriteIORef; _ => Nothing
+      "prim__newIORef" => hk (HookElemIO ElemNewIORef)
+      "prim__readIORef" => hk (HookElemIO ElemReadIORef)
+      "prim__writeIORef" => hk (HookElemIO ElemWriteIORef); _ => Nothing
     "Fin" => case leaf.text of
       "finToNat" => hk (HookFin FinToBig); "finToInteger" => hk (HookFin FinToBig)
       "weaken" => hk (HookFin (FinWeaken 1)); "weakenN" => hk (HookFin (FinWeaken 2))
@@ -216,21 +223,24 @@ classifyExact [b, a] leaf = case a.text of
       "prim__currentDir" => rt SymIoDirCurrent; "prim__changeDir" => rt SymIoDirChange
       "prim__createDir"  => rt SymIoDirCreate;  "prim__removeDir" => rt SymIoDirRemove
       "prim__openDir"    => rt SymIoDirOpen;    "prim__closeDir"  => rt SymIoDirClose
-      "prim__dirEntry"   => rt SymIoDirEntry;   "prim__dirEntryError" => hk HookDirEntryError; _ => Nothing
+      "prim__dirEntry"   => rt SymIoDirEntry;   "prim__dirEntryError" => simple OpDirEntryError [ti64] True False; _ => Nothing
     "Term"  => case leaf.text of
       "prim__getTermCols" => rt SymIoTermCols; "prim__getTermLines" => rt SymIoTermLines
-      "prim__setupTerm" => hk HookNoOpIO; _ => Nothing
+      "prim__setupTerm" => simple (OpConst CUnit) [] True False; _ => Nothing
     "Errno" => case leaf.text of
       "prim__getErrno" => rt SymIoErrno; "prim__strerror" => rt SymIoStrerror; _ => Nothing
     "Clock" => case leaf.text of
       "prim__clockTimeMonotonic" => rt SymIoClockMonotonic; "prim__clockTimeUtc"    => rt SymIoClockUtc
       "prim__clockTimeProcess"   => rt SymIoClockProcess;   "prim__clockTimeThread" => rt SymIoClockThread
-      "prim__clockTimeGcCpu" => hk (HookConstIOI64 (-1)); "prim__clockTimeGcReal" => hk (HookConstIOI64 (-1))
-      "prim__osClockValid" => hk HookOsClockValid; "prim__osClockSecond" => hk (HookOsClockPart ClockSecond)
-      "prim__osClockNanosecond" => hk (HookOsClockPart ClockNanosecond); _ => Nothing
+      "prim__clockTimeGcCpu" => simple (OpConst (CBits W64 Signed (-1))) [] True False
+      "prim__clockTimeGcReal" => simple (OpConst (CBits W64 Signed (-1))) [] True False
+      "prim__osClockValid" => simple OpOsClockValid [ti64] True False
+      "prim__osClockSecond" => simple (OpOsClockPart AluEuclidDiv) [ti64] True False
+      "prim__osClockNanosecond" => simple (OpOsClockPart AluEuclidMod) [ti64] True False; _ => Nothing
     "Info" => case leaf.text of
       "prim__getNProcessors" => rt SymIoNProcessors
-      "prim__os" => hk (HookConstStr "darwin"); "prim__codegen" => hk (HookConstStr "idris-llvm"); _ => Nothing
+      "prim__os" => pureOp (OpConst (CStr "darwin")) []
+      "prim__codegen" => pureOp (OpConst (CStr "idris-llvm")) []; _ => Nothing
     "FFI" => case leaf.text of
       "prim__free" => hk HookHandleFree; "malloc" => hk refuseRaw; "prim__malloc" => hk refuseRaw
       "prim__getField" => hk refuseRaw; "prim__setField" => hk refuseRaw; _ => Nothing
@@ -239,7 +249,9 @@ classifyExact [b, a] leaf = case a.text of
 classifyExact [c, b, a] leaf = case a.text of
   "System"    => if b.text == "File" then classifySysFile c.text leaf.text else Nothing
   "Data"      => if b.text == "IOArray" && c.text == "Prims" then case leaf.text of
-                   "prim__newArray" => hk HookNewArray; "prim__arrayGet" => hk HookArrayGet; "prim__arraySet" => hk HookArraySet; _ => Nothing
+                   "prim__newArray" => hk (HookElemIO ElemNewArray)
+                   "prim__arrayGet" => hk (HookElemIO ElemArrayRead)
+                   "prim__arraySet" => hk (HookElemIO (ElemArrayMut MutWrite)); _ => Nothing
                  else Nothing
   "Linear"    => if b.text == "String" && c.text == "Iterator" then case leaf.text of
                    "cursorAt"        => pureRt SymStrScalarAt
@@ -258,27 +270,11 @@ refuseSysNs ns =
   if hasNsPrefix2 "System" "Concurrency" ns then hk refuseThr
   else if hasNsPrefix2 "System" "Signal" ns then hk refuseSig else Nothing
 
-bufKey : BufHook -> (Nat, Maybe BufScalarKind, Maybe PlainSym)
-bufKey BufSize = (0, Nothing, Nothing); bufKey BufNew = (1, Nothing, Nothing)
-bufKey BufCopy = (2, Nothing, Nothing); bufKey BufSetString = (3, Nothing, Nothing)
-bufKey BufGetString = (4, Nothing, Nothing); bufKey (BufGet a) = (5, Just a, Nothing)
-bufKey (BufSet a) = (6, Just a, Nothing); bufKey (BufFileIO a) = (7, Nothing, Just a)
-
-public export
-Eq BufHook where
-  a == b = let (ta, ka, sa) = bufKey a; (tb, kb, sb) = bufKey b in
-    ta == tb && sa == sb && case (ka, kb) of
-      (Nothing, Nothing) => True
-      (Just BSByte, Just BSByte) => True; (Just BSIntNative, Just BSIntNative) => True; (Just BSDouble, Just BSDouble) => True
-      (Just (BSBits x), Just (BSBits y)) => x == y; (Just (BSInt x), Just (BSInt y)) => x == y; _ => False
-
 public export
 Eq StrNatHook where
-  StrByteLen == StrByteLen = True; StrFastConcat == StrFastConcat = True; StrFastPack == StrFastPack = True
-  StrFastUnpack == StrFastUnpack = True; StrIsPrefixOf == StrIsPrefixOf = True; StrCharAt == StrCharAt = True
-  NatFromBig == NatFromBig = True; NatToBig == NatToBig = True; NatPlus == NatPlus = True
-  NatMinus == NatMinus = True; NatMult == NatMult = True; NatEq == NatEq = True
-  NatCmp == NatCmp = True; NatLte == NatLte = True; NatDivMod a == NatDivMod b = a == b; _ == _ = False
+  StrFastConcat == StrFastConcat = True; StrFastPack == StrFastPack = True
+  StrFastUnpack == StrFastUnpack = True; StrIsPrefixOf == StrIsPrefixOf = True
+  StrCharAt == StrCharAt = True; NatCmp == NatCmp = True; _ == _ = False
 
 public export
 Eq FinHook where
@@ -287,8 +283,11 @@ Eq FinHook where
   FinStrengthen == FinStrengthen = True; _ == _ = False
 
 public export
-Eq ClockPart where
-  ClockSecond == ClockSecond = True; ClockNanosecond == ClockNanosecond = True; _ == _ = False
+Eq ElemHook where
+  ElemNewArray == ElemNewArray = True; ElemArrayRead == ElemArrayRead = True
+  ElemArrayMut a == ElemArrayMut b = a == b; ElemArraySwap == ElemArraySwap = True
+  ElemNewIORef == ElemNewIORef = True; ElemReadIORef == ElemReadIORef = True
+  ElemWriteIORef == ElemWriteIORef = True; _ == _ = False
 
 public export
 Eq KnownControl where
@@ -305,14 +304,9 @@ Eq DecEqKind where
 public export
 Eq ExternalHook where
   HookDirectRt a == HookDirectRt b = a == b; HookPureRt a == HookPureRt b = a == b
-  HookConstStr a == HookConstStr b = a == b; HookGetChar == HookGetChar = True; HookExit == HookExit = True
-  HookConstI64 a == HookConstI64 b = a == b; HookConstIOI64 a == HookConstIOI64 b = a == b
-  HookNoOpIO == HookNoOpIO = True; HookDirEntryError == HookDirEntryError = True
-  HookOsClockValid == HookOsClockValid = True; HookOsClockPart a == HookOsClockPart b = a == b
-  HookNewArray == HookNewArray = True; HookArrayGet == HookArrayGet = True; HookArraySet == HookArraySet = True
-  HookArrayExchange == HookArrayExchange = True; HookArraySwap == HookArraySwap = True
-  HookNewIORef == HookNewIORef = True; HookReadIORef == HookReadIORef = True; HookWriteIORef == HookWriteIORef = True
-  HookBuf a == HookBuf b = a == b; HookStrNat a == HookStrNat b = a == b; HookFin a == HookFin b = a == b
+  HookSimple o1 t1 i1 c1 == HookSimple o2 t2 i2 c2 = o1 == o2 && t1 == t2 && i1 == i2 && c1 == c2
+  HookElemIO a == HookElemIO b = a == b; HookExit == HookExit = True
+  HookStrNat a == HookStrNat b = a == b; HookFin a == HookFin b = a == b
   HookHandleNull == HookHandleNull = True; HookHandleNullTyped == HookHandleNullTyped = True
   HookHandleIdentityTyped == HookHandleIdentityTyped = True; HookHandleGetString == HookHandleGetString = True
   HookHandleFree == HookHandleFree = True; HookDeprecated a == HookDeprecated b = a == b

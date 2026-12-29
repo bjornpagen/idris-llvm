@@ -14,7 +14,7 @@ modules
   , Front.Prims.Arith, Front.Prims.Hooks
   , Front.Lower.State, Front.Lower.RelParam, Front.Lower.Types, Front.Lower.SumType
   , Front.Lower.FnSig
-  , Front.Lower.Hooks.Util, Front.Lower.Hooks.Buffer, Front.Lower.Hooks.Strings
+  , Front.Lower.Hooks.Util, Front.Lower.Hooks.Strings
   , Front.Lower.Hooks, Front.Lower.Refine, Front.Lower.Case, Front.Lower.Audit
   , Front.Lower.CheckedRewrite
   , Front.Proofs.Lower.CheckedRewrite

@@ -3331,6 +3331,16 @@ lowerPrimValue fc pfn args st = case (classifyPrimFn pfn, args) of
   _ => Left (refuse RefPrimitive fc ("primitive " ++ show pfn ++ " received unexpected arity " ++ show (length args))
                "ensure primitive calls are fully applied")
 
+||| Selector for mutable array updates (replaces function field in `HookOp`).
+public export
+data ArrayMutKind = MutWrite | MutExchange
+
+public export
+Eq ArrayMutKind where
+  MutWrite == MutWrite = True
+  MutExchange == MutExchange = True
+  _ == _ = False
+
 ||| Closed pure emitter algebra for non-service runtime hooks.
 public export
 data HookOp
@@ -3343,7 +3353,7 @@ data HookOp
   | OpOsClockPart AluOp
   | OpNewArray Ty
   | OpArrayRead
-  | OpArrayMut (UOpId -> ArrayAccess)
+  | OpArrayMut ArrayMutKind
   | OpArraySwap
   | OpNewIORef Ty
   | OpReadIORef
@@ -3362,6 +3372,49 @@ data HookOp
   | OpNatMinus
   | OpNatCmp CtorInfo CtorInfo CtorInfo
   | OpNatDivMod PlainSym
+
+eqBufScalar : BufScalarKind -> BufScalarKind -> Bool
+eqBufScalar BSByte BSByte = True
+eqBufScalar BSIntNative BSIntNative = True
+eqBufScalar BSDouble BSDouble = True
+eqBufScalar (BSBits x) (BSBits y) = x == y
+eqBufScalar (BSInt x) (BSInt y) = x == y
+eqBufScalar _ _ = False
+
+eqCtorKey : CtorInfo -> CtorInfo -> Bool
+eqCtorKey a b = a.ctorSum == b.ctorSum && a.ctorId == b.ctorId && a.ctorName == b.ctorName
+
+public export
+Eq HookOp where
+  OpBuiltin a == OpBuiltin b = a == b
+  OpConst a == OpConst b = a == b
+  OpDirEntryError == OpDirEntryError = True
+  OpGetChar == OpGetChar = True
+  OpExit == OpExit = True
+  OpOsClockValid == OpOsClockValid = True
+  OpOsClockPart a == OpOsClockPart b = a == b
+  OpNewArray a == OpNewArray b = a == b
+  OpArrayRead == OpArrayRead = True
+  OpArrayMut a == OpArrayMut b = a == b
+  OpArraySwap == OpArraySwap = True
+  OpNewIORef a == OpNewIORef b = a == b
+  OpReadIORef == OpReadIORef = True
+  OpWriteIORef == OpWriteIORef = True
+  OpIsNullHandle == OpIsNullHandle = True
+  OpIdentity == OpIdentity = True
+  OpExtent == OpExtent = True
+  OpBufNew == OpBufNew = True
+  OpBufGet a == OpBufGet b = eqBufScalar a b
+  OpBufSet a == OpBufSet b = eqBufScalar a b
+  OpBufCopy == OpBufCopy = True
+  OpBufSetString == OpBufSetString = True
+  OpBufGetString == OpBufGetString = True
+  OpBufFileIO a == OpBufFileIO b = a == b
+  OpNatCmpZero a == OpNatCmpZero b = a == b
+  OpNatMinus == OpNatMinus = True
+  OpNatCmp a1 a2 a3 == OpNatCmp b1 b2 b3 = eqCtorKey a1 b1 && eqCtorKey a2 b2 && eqCtorKey a3 b3
+  OpNatDivMod a == OpNatDivMod b = a == b
+  _ == _ = False
 
 bufCheckRangeB : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 bufCheckRangeB loc bu off len b0 = do
@@ -3400,7 +3453,8 @@ emitHookOp loc op args b = case (op, args) of
     emitIntConvert loc W64 Unsigned v bb
   (OpNewArray elTy, [len, def]) => emitArrayRepeat loc elTy len def b
   (OpArrayRead, [arr, idx]) => emitArrayAccess loc arr idx ReadSlot b
-  (OpArrayMut mk, [arr, idx, val]) => emitArrayAccess loc arr idx (mk val) b
+  (OpArrayMut MutWrite, [arr, idx, val]) => emitArrayAccess loc arr idx (WriteSlot val) b
+  (OpArrayMut MutExchange, [arr, idx, val]) => emitArrayAccess loc arr idx (ExchangeSlot val) b
   (OpArraySwap, [arr, i, j]) => emitArrayAccess loc arr i (SwapSlots j) b
   (OpNewIORef elTy, [val]) => emitAllocStmt loc val (TIORef elTy) b
   (OpReadIORef, [ref]) => emitLoadRef loc ref b

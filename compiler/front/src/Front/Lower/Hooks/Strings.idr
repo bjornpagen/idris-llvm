@@ -118,8 +118,6 @@ lowerListToStr cb fc pt elemTy xsTm lenv b0 =
 public export
 lowerStrNatHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> StrNatHook -> List (Term vars) ->
                   LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
-lowerStrNatHook cb fc StrByteLen (sTm :: _) lenv _ b0 =
-  bindL (lowerExprU cb fc lenv sTm TStr b0) $ \(sU, b1) => pure (emitBuiltin (fcToLoc fc) SymStrBytesLength [sU] b1)
 lowerStrNatHook cb fc StrFastConcat (xsTm :: _) lenv _ b0 = lowerListToStr cb fc StringType TStr xsTm lenv b0
 lowerStrNatHook cb fc StrFastPack   (xsTm :: _) lenv _ b0 = lowerListToStr cb fc CharType TChar xsTm lenv b0
 lowerStrNatHook cb fc StrFastUnpack (sTm :: _) lenv _ b0 =
@@ -133,22 +131,11 @@ lowerStrNatHook cb fc StrIsPrefixOf args lenv _ b0 = bindL (ensureStrIsPrefixFn 
   lowerTwo cb fc TStr TStr lenv args b0 (\p, s => emitCall (fcToLoc fc) info [p, s])
 lowerStrNatHook cb fc StrCharAt args lenv _ b0 = bindL (ensureStrCharAtFn (fcToLoc fc)) $ \info =>
   lowerTwo cb fc TStr ti64 lenv args b0 (\s, i => emitCall (fcToLoc fc) info [s, i])
-lowerStrNatHook cb fc NatFromBig (xTm :: _) lenv _ b0 =
-  bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(xU, b1) => pure (emitBuiltin (fcToLoc fc) SymNatFromBig [xU] b1)
-lowerStrNatHook cb fc NatToBig (xTm :: _) lenv _ b0 = lowerExprU cb fc lenv xTm TBig b0
-lowerStrNatHook cb fc NatPlus  args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b, s => emitBuiltin (fcToLoc fc) SymBigAdd [a, b] s)
-lowerStrNatHook cb fc NatMinus args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp (fcToLoc fc) OpNatMinus [a, b])
-lowerStrNatHook cb fc NatMult  args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitBuiltin (fcToLoc fc) SymBigMul [a, b])
-lowerStrNatHook cb fc NatEq    args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp (fcToLoc fc) (OpNatCmpZero AluEq) [a, b])
-lowerStrNatHook cb fc NatLte   args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp (fcToLoc fc) (OpNatCmpZero AluSLe) [a, b])
 lowerStrNatHook cb fc NatCmp   args lenv (TSum ordSid) b0 = do
   st <- get LSt; let loc = fcToLoc fc
   case (requireCtorReg loc st.sumReg ordSid 0, requireCtorReg loc st.sumReg ordSid 1, requireCtorReg loc st.sumReg ordSid 2) of
     (Right cLT, Right cEQ, Right cGT) => lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp loc (OpNatCmp cLT cEQ cGT) [a, b])
     (Left e, _, _) => failE e; (_, Left e, _) => failE e; (_, _, Left e) => failE e
-lowerStrNatHook cb fc (NatDivMod sym) args lenv _ b0 = do
-  st <- get LSt
-  lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp (crashLoc st fc) (OpNatDivMod sym) [a, b])
 lowerStrNatHook _ fc _ _ _ _ _ =
   failE (refuse RefPrimitive fc "string/Nat primitive received unexpected arity or type" "check primitive arguments")
 

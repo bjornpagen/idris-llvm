@@ -17,7 +17,6 @@ import Front.Lower.Env
 import Front.Lower.Audit
 import Front.Lower.FnSig
 import public Front.Lower.Hooks.Util
-import Front.Lower.Hooks.Buffer
 import Front.Lower.Hooks.Strings
 import Front.Lower.State
 import Front.Lower.SumType
@@ -43,21 +42,44 @@ withElemIOVect cb fc tyTm rest lenv expTy mkArgs mkOp b0 = do
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \elTy =>
     lowerWithIOVect cb fc lenv (mkArgs elTy) rest expTy (\us => emitHookOp loc (mkOp elTy) (toList us)) b0
 
-lowerArrayMut : {0 world : CheckedWorld} -> (UOpId -> ArrayAccess) -> LowerCallbacks world -> FC ->
-                Term vars -> Term vars -> Term vars -> Term vars -> List (Term vars) ->
-                LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
-lowerArrayMut op cb fc tyTm arrTm idxTm valTm rest lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64), (valTm, elTy)])
-    (\_ => OpArrayMut op) b0
-
 public export
 isDirectPrimIOHook : ExternalHook -> Bool
 isDirectPrimIOHook h = case h of
-  HookDirectRt _ => True; HookGetChar => True; HookExit => True; HookConstIOI64 _ => True; HookNoOpIO => True; HookDirEntryError => True
-  HookOsClockValid => True; HookOsClockPart _ => True; HookNewArray => True; HookArrayGet => True
-  HookArraySet => True; HookArrayExchange => True; HookArraySwap => True; HookNewIORef => True
-  HookReadIORef => True; HookWriteIORef => True; HookHandleFree => True; HookBuf BufSize => False
-  HookBuf _ => True; _ => False
+  HookDirectRt _ => True; HookSimple _ _ isIO _ => isIO; HookElemIO _ => True
+  HookExit => True; HookHandleFree => True; _ => False
+
+lowerHookSimple : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Name ->
+                  HookOp -> List Ty -> Bool -> Bool -> List (Term vars) ->
+                  LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
+lowerHookSimple cb fc fullN op argTys isIO useCrash args lenv expTy b0 = do
+  st <- get LSt
+  let loc = if useCrash then crashLoc st fc else fcToLoc fc
+  case supplied argTys args of
+    PartialArgs _ => lowerPartialApp cb fc Func fullN (length argTys) args lenv expTy b0
+    Saturated xs rest _ _ =>
+      if isIO
+        then lowerWithIOVect cb fc lenv xs rest expTy (\us => emitHookOp loc op (toList us)) b0
+        else bindL (lowerExprListH cb fc lenv (toList xs) b0) $ \(us, b1) =>
+               pure (emitHookOp loc op us b1)
+
+lowerElemHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> ElemHook -> List (Term vars) ->
+                LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
+lowerElemHook cb fc ElemNewArray (tyTm :: lenTm :: defTm :: rest) lenv expTy b0 =
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(lenTm, ti64), (defTm, elTy)]) OpNewArray b0
+lowerElemHook cb fc ElemArrayRead (tyTm :: arrTm :: idxTm :: rest) lenv expTy b0 =
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64)]) (\_ => OpArrayRead) b0
+lowerElemHook cb fc (ElemArrayMut k) (tyTm :: arrTm :: idxTm :: valTm :: rest) lenv expTy b0 =
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64), (valTm, elTy)]) (\_ => OpArrayMut k) b0
+lowerElemHook cb fc ElemArraySwap (tyTm :: arrTm :: iTm :: jTm :: rest) lenv expTy b0 =
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (iTm, ti64), (jTm, ti64)]) (\_ => OpArraySwap) b0
+lowerElemHook cb fc ElemNewIORef (tyTm :: valTm :: rest) lenv expTy b0 =
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(valTm, elTy)]) OpNewIORef b0
+lowerElemHook cb fc ElemReadIORef (tyTm :: refTm :: rest) lenv expTy b0 =
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(refTm, TIORef elTy)]) (\_ => OpReadIORef) b0
+lowerElemHook cb fc ElemWriteIORef (tyTm :: refTm :: valTm :: rest) lenv expTy b0 =
+  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(refTm, TIORef elTy), (valTm, elTy)]) (\_ => OpWriteIORef) b0
+lowerElemHook _ fc _ _ _ _ _ =
+  failE (refuse RefPrimitive fc "array/IORef primitive received unexpected arity" "check primitive arguments")
 
 lowerRtCall : {0 world : CheckedWorld} -> Bool -> LowerCallbacks world -> FC -> Name -> PlainSym -> List (Term vars) ->
               LocalEnv vars -> Ty -> FnBuilder -> LowerM {world} (UOpId, FnBuilder)
@@ -113,17 +135,10 @@ lowerExternalHook _ fc (HookDeprecated repl) fullN _ _ _ _ =
            ("replace " ++ show fullN ++ " with " ++ repl))
 lowerExternalHook cb fc (HookDirectRt bs) fullN args lenv expTy b0 = lowerRtCall True cb fc fullN bs args lenv expTy b0
 lowerExternalHook cb fc (HookPureRt bs)   fullN args lenv expTy b0 = lowerRtCall False cb fc fullN bs args lenv expTy b0
-lowerExternalHook _ _ (HookConstStr s)   _ _ _ _ b0 = ok (emitConst (CStr s) b0)
-lowerExternalHook _ _ (HookConstI64 n)   _ _ _ _ b0 = ok (emitConst (CBits W64 Signed n) b0)
-lowerExternalHook cb fc (HookConstIOI64 n) _ args lenv expTy b0 =
-  lowerWithIOVect cb fc lenv [] args expTy (\_, b => emitHookOp (fcToLoc fc) (OpConst (CBits W64 Signed n)) [] b) b0
-lowerExternalHook cb fc HookNoOpIO         _ args lenv expTy b0 =
-  lowerWithIOVect cb fc lenv [] args expTy (\_, b => emitHookOp (fcToLoc fc) (OpConst CUnit) [] b) b0
-lowerExternalHook cb fc HookDirEntryError fullN args lenv expTy b0 = case args of
-  (dir :: rest) => lowerWithIOVect cb fc lenv [(dir, ti64)] rest expTy (\us => emitHookOp (fcToLoc fc) OpDirEntryError (toList us)) b0
-  []          => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
-lowerExternalHook cb fc HookGetChar _ args lenv expTy b0 =
-  lowerWithIOVect cb fc lenv [] args expTy (\_, b => emitHookOp (fcToLoc fc) OpGetChar [] b) b0
+lowerExternalHook cb fc (HookSimple op argTys isIO useCrash) fullN args lenv expTy b0 =
+  lowerHookSimple cb fc fullN op argTys isIO useCrash args lenv expTy b0
+lowerExternalHook cb fc (HookElemIO eh) _ args lenv expTy b0 =
+  lowerElemHook cb fc eh args lenv expTy b0
 -- exitWith belongs to its HasIO implementation. Only the final primitive
 -- takes an exit status, and execution still requires its World argument.
 lowerExternalHook cb fc HookExit fullN [] lenv expTy b0 =
@@ -134,27 +149,6 @@ lowerExternalHook cb fc HookExit _ (codeTm :: rest) lenv expTy b0 = do
   st <- get LSt
   lowerWithIOVect cb fc lenv [(codeTm, ti64)] rest expTy
     (\[codeU] => exitCall (crashLoc st fc) codeU) b0
-lowerExternalHook cb fc HookOsClockValid _ (clkTm :: rest) lenv expTy b0 =
-  lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy (\us => emitHookOp (fcToLoc fc) OpOsClockValid (toList us)) b0
-lowerExternalHook cb fc (HookOsClockPart cp) _ (clkTm :: rest) lenv expTy b0 =
-  lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy
-    (\us => emitHookOp (fcToLoc fc) (OpOsClockPart (clockPartAluOp cp)) (toList us)) b0
-lowerExternalHook cb fc HookNewArray _ (tyTm :: lenTm :: defTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(lenTm, ti64), (defTm, elTy)]) OpNewArray b0
-lowerExternalHook cb fc HookArrayGet _ (tyTm :: arrTm :: idxTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64)]) (\_ => OpArrayRead) b0
-lowerExternalHook cb fc HookArraySet _ (tyTm :: arrTm :: idxTm :: valTm :: rest) lenv expTy b0 =
-  lowerArrayMut WriteSlot cb fc tyTm arrTm idxTm valTm rest lenv expTy b0
-lowerExternalHook cb fc HookArrayExchange _ (tyTm :: arrTm :: idxTm :: valTm :: rest) lenv expTy b0 =
-  lowerArrayMut ExchangeSlot cb fc tyTm arrTm idxTm valTm rest lenv expTy b0
-lowerExternalHook cb fc HookArraySwap _ (tyTm :: arrTm :: iTm :: jTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(arrTm, TIOArray elTy), (iTm, ti64), (jTm, ti64)]) (\_ => OpArraySwap) b0
-lowerExternalHook cb fc HookNewIORef _ (tyTm :: valTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(valTm, elTy)]) OpNewIORef b0
-lowerExternalHook cb fc HookReadIORef _ (tyTm :: refTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(refTm, TIORef elTy)]) (\_ => OpReadIORef) b0
-lowerExternalHook cb fc HookWriteIORef _ (tyTm :: refTm :: valTm :: rest) lenv expTy b0 =
-  withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(refTm, TIORef elTy), (valTm, elTy)]) (\_ => OpWriteIORef) b0
 lowerExternalHook cb fc HookHandleNull fullN args lenv expTy b0 = case args of
   (h :: _) => bindL (lowerExprU cb fc lenv h ti64 b0) $ \(u, b1) => pure (emitIsNullHandle fc u b1)
   [] => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
@@ -169,10 +163,6 @@ lowerExternalHook cb fc HookHandleGetString fullN args lenv expTy b0 = case args
 lowerExternalHook cb fc HookHandleFree fullN args lenv expTy b0 = case args of
   (h :: rest) => lowerWithIOVect cb fc lenv [(h, ti64)] rest expTy (\[hu], b => emitBuiltin (fcToLoc fc) SymIoHandleFree [hu] b) b0
   [] => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
-lowerExternalHook cb fc (HookBuf bh) fullN args lenv expTy b0 =
-  let ar = bufHookArity bh in
-  if length args < ar then lowerPartialApp cb fc Func fullN ar args lenv expTy b0
-  else lowerBufHook cb fc bh args lenv expTy b0
 lowerExternalHook cb fc (HookStrNat sh) fullN args lenv expTy b0 =
   let ar = strNatArity sh in
   if length args < ar then lowerPartialApp cb fc Func fullN ar args lenv expTy b0
