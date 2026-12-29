@@ -2152,11 +2152,6 @@ retry mode c
                                         throw (WhenUnifying loc (gamma defs) env !(quoteCleared defs env x) !(quoteCleared defs env y) err)
                      pure cs
 
-forceMeta : LazyReason -> Nat -> Term vars -> Term vars
-forceMeta r (S k) (Bind fc n b sc)
-    = Bind fc n b (forceMeta r k sc)
-forceMeta r envb tm = TForce (getLoc tm) r tm
-
 -- Retry the given constraint, return True if progress was made
 retryGuess : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
@@ -2224,40 +2219,57 @@ retryGuess mode smode (hid, (loc, hname))
              rs <- retryConstrs umode cs
              union r rs
 
-    -- Peel `envb` enclosing binders from both `tm` and `def.type` together so
-    -- the inserted `TDelay` carries the inner delayed type, never the outer Pi.
-    delayWithType : {vars : _} -> Defs -> LazyReason -> Nat -> Env Term vars ->
-                    Term vars -> Term vars -> Core (Term vars)
-    delayWithType defs r (S k) env (Bind fc n b sc) (Bind _ _ pb@(Pi {}) tysc)
-        = Bind fc n b <$> delayWithType defs r k (extend n pb env) sc (compatTerm (Ext Pre) tysc)
-    delayWithType defs r (S k) env (Bind fc n b sc) (Bind _ _ pb@(Let {}) tysc)
-        = Bind fc n b <$> delayWithType defs r k (extend n pb env) sc (compatTerm (Ext Pre) tysc)
-    delayWithType defs r (S k) env (Bind fc n b sc) ty
-        = case !(nf defs env ty) of
-               NBind tfc x pb@(Pi {}) psc =>
-                 do xn <- genVarName (known Kx)
-                    pdomTm <- quoteType defs env (binderType pb)
-                    pinfoTm <- traverse (quoteType defs env) (piInfo pb)
-                    let pbTm = Pi tfc (multiplicity pb) pinfoTm pdomTm
-                    scNF <- applyScope defs psc (toClosure defaultOpts env (Ref tfc Bound xn))
-                    scTm <- refsToLocals (Add n xn None) <$> quoteType defs env scNF
-                    Bind fc n b <$> delayWithType defs r k (extend n pbTm env) sc scTm
-               other =>
-                 do t <- quoteType defs env other
-                    Bind fc n b <$> delayWithType defs r k (extend n b env) sc (weaken t)
-    delayWithType defs r Z env tm ty
-        = do inner <- case !(nf defs env ty) of
-                           NDelayed _ _ t => quoteType defs env t
-                           other => quoteType defs env other
-             pure (TDelay (getLoc tm) (MkDelaying r ByElaborator) inner tm)
+    -- Peel exactly `envb` enclosing binders from `tm` (and `def.type` when
+    -- inserting `TDelay`) in one pass, applying the top-level lazy coercion at
+    -- depth `Z`. An inconsistent remaining depth `(S k)` on a non-`Bind` term
+    -- fails explicitly instead of silently falling back to `Z`.
+    peelLazy : {vars : _} -> Defs -> AddLazy -> Nat -> Env Term vars ->
+               Term vars -> Term vars -> Core (Term vars)
+    peelLazy _ NoLazy _ _ tm _ = pure tm
+    peelLazy defs act (S k) env (Bind fc n b sc) (Bind _ _ pb@(Pi {}) tysc)
+        = Bind fc n b <$> peelLazy defs act k (extend n pb env) sc (compatTerm (Ext Pre) tysc)
+    peelLazy defs act (S k) env (Bind fc n b sc) (Bind _ _ pb@(Let {}) tysc)
+        = Bind fc n b <$> peelLazy defs act k (extend n pb env) sc (compatTerm (Ext Pre) tysc)
+    peelLazy defs act (S k) env (Bind fc n b sc) ty
+        = case act of
+               AddForce _ =>
+                 Bind fc n b <$> peelLazy defs act k (extend n b env) sc (weaken ty)
+               _ => case !(nf defs env ty) of
+                         NBind tfc x pb@(Pi {}) psc =>
+                           do xn <- genVarName (known Kx)
+                              pdomTm <- quoteType defs env (binderType pb)
+                              pinfoTm <- traverse (quoteType defs env) (piInfo pb)
+                              let pbTm = Pi tfc (multiplicity pb) pinfoTm pdomTm
+                              scNF <- applyScope defs psc (toClosure defaultOpts env (Ref tfc Bound xn))
+                              scTm <- refsToLocals (Add n xn None) <$> quoteType defs env scNF
+                              Bind fc n b <$> peelLazy defs act k (extend n pbTm env) sc scTm
+                         other =>
+                           do t <- quoteType defs env other
+                              Bind fc n b <$> peelLazy defs act k (extend n b env) sc (weaken t)
+    peelLazy _ _ (S k) _ tm _
+        = throw (InternalError ("Guess " ++ show hname ++ " has inconsistent binder depth: "
+                                ++ show (S k) ++ " remaining at " ++ show tm))
+    peelLazy defs act Z env tm ty = case act of
+      NoLazy => pure tm
+      AddForce r => pure (TForce (getLoc tm) r tm)
+      AddDelay r => wrapDelay r tm
+      Redelay r r' => wrapDelay r' (TForce (getLoc tm) r tm)
+      where
+        wrapDelay : LazyReason -> Term vars -> Core (Term vars)
+        wrapDelay r' body = do
+          inner <- case !(nf defs env ty) of
+                        NDelayed _ _ t => quoteType defs env t
+                        other => quoteType defs env other
+          pure (TDelay (getLoc body) (MkDelaying r' ByElaborator) inner body)
 
     applyLazy : Defs -> GlobalDef -> Nat -> AddLazy -> ClosedTerm -> Core ClosedTerm
     applyLazy _ _ _ NoLazy tm = pure tm
-    applyLazy _ _ envb (AddForce r) tm = pure (forceMeta r envb tm)
-    applyLazy defs def envb (AddDelay r) tm
-        = do logTerm "unify.retry" 5 "Retry Delay" tm
-             delayWithType defs r envb Env.empty tm def.type
-    applyLazy defs def envb (Redelay r r') tm = applyLazy defs def envb (AddDelay r') (forceMeta r envb tm)
+    applyLazy defs def envb act tm = do
+      case act of
+           AddDelay _ => logTerm "unify.retry" 5 "Retry Delay" tm
+           Redelay _ _ => logTerm "unify.retry" 5 "Retry Delay" tm
+           _ => pure ()
+      peelLazy defs act envb Env.empty tm def.type
 
     -- A blocked Guess waits on the unsolved unknowns its remaining constraints
     -- reach, so later rounds of the same solver call skip it until one of
