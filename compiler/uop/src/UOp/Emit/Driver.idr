@@ -705,12 +705,12 @@ stageRuntime env dir = do
     let manifest = rt "runtime-manifest.sha256"
     bytes <- readArtifact manifest Nothing
     text <- getString bytes 0 !(rawSize bytes)
-    let digestFor : String -> List String -> Maybe String
-        digestFor name [d, file] = if file == name then Just d else Nothing
-        digestFor _ _ = Nothing
+    let digestFor : String -> List String -> List String
+        digestFor name [d, file] = if file == name then [d] else []
+        digestFor _ _ = []
         stage : String -> Build (String, String)
         stage name = do
-          [sha] <- pure (mapMaybe (digestFor name . words) (lines text))
+          [sha] <- pure (concatMap (digestFor name . words) (lines text))
             | _ => throwE (BadArchive manifest ("missing or duplicate digest for " ++ name))
           let dst = dir ++ "/" ++ name
           stageVerified (rt name) dst sha

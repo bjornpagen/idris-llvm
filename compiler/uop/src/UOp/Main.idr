@@ -40,6 +40,7 @@ import UOp.Pass.Test
 import UOp.Proofs
 import UOp.Props
 import UOp.Request
+import UOp.Target
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -417,7 +418,9 @@ checkRewrites : Tested (List String)
 checkRewrites = do
   let g = lowerToArena fnConstFoldTarget
       closure = encodeNat 0 ++ encodeString "test" ++ encodeString "main" ++ encodeRoots (g.fnId ::: [])
-      header = encodeClaimSections (MkClaimSections Nothing closure [] [] [] [] [] [])
+      layout = concreteTargetCode (TgtMac MacM6) :: (encodeNat 1 ++ encodeBool False ++ encodeBool False ++ [0])
+      header = encodeClaimSections (MkClaimSections Nothing closure (encodeNat 0 ++ [0])
+        (encodeBool True ++ encodeNat 0) layout (encodeBool False ++ [0]) (encodeNat 0) [0])
       replay = \name => decodeRequestEnvelope
         (header ++ encodeModule ({ sums := sums } (kernelModule ({ fnName := name } g) [])))
   batch <- assertLeftEq "a retired batch symbol cannot dispatch or fall back"

@@ -147,7 +147,9 @@ checkTree path =
   if isSuffixOf ".idr" path then do
     Right code <- readCode path | Left err => pure [err]
     let rows = zip [1 .. length code] code
-    pure ([Holds path n phrase | (n, line) <- rows, phrase <- banned, isInfixOf phrase line] ++ checkPass path rows)
+    pure ([Holds path n phrase | (n, line) <- rows, phrase <- banned,
+          if elem phrase ["believe_me", "assert_total", "assert_smaller"]
+             then elem phrase (tokensOf line) else isInfixOf phrase line] ++ checkPass path rows)
   else do
     Right names <- listDir path | Left err => pure [Unreadable path err]
     concat <$> traverse (\name => checkTree (path ++ "/" ++ name)) names

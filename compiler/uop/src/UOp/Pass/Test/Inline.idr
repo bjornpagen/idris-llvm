@@ -4,6 +4,7 @@
 ||| Each optimized entry must validate and give the specified result.
 module UOp.Pass.Test.Inline
 
+
 import Data.DPair
 import Data.List
 import Data.Maybe
@@ -179,9 +180,9 @@ refined m = do
   Pass.Revised (closed, _) rev <- assertOk "close" (defunctionalizeModuleChecked noImports src)
   linked <- assertOk "link" (linkProgram closed)
   Pass.Revised plan _ <- assertOk "demands" $
-    takeInput (enterStage (AtStartInline OptNotesOff) closed rev linked) $ \t =>
-      let Element p Refl = stageSubject t
-      in discoverDemands src noImports p (stageLinked t)
+    takeInput (\p => Either VerifyError (Change {a=DemandPlan noImports} src Nothing Nothing PhPostDefunc PhPostDefunc
+      (programModule p) (\r => programModule (plannedProgram r)))) (enterStage (AtStartInline OptNotesOff) closed rev linked) $
+      \_, p, _, lk => discoverDemands src noImports p lk
   prior <- entryGraph (programModule (plannedProgram plan))
   done <- assertOk "inline" (runInlining OptNotesOff (plannedProgram plan) (plannedDemands plan) (plannedGraph plan) (plannedLink plan))
   first <- entryGraph done.inlinedModule

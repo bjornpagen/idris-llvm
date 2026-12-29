@@ -89,7 +89,7 @@ probeTail layouts m = do
   (ext, stats, _) <- assertOk "tail workers" (runTailPassWithNotes OptNotesOff layouts m)
   let out = extendedModule m ext
   linked <- assertOk "tail linkage" (checkExtension UpgradeTRMC noImports m input ext)
-  _ <- assertOk "tail credits" (verifySpecializations layouts out linked)
+  _ <- assertOk "tail credits" (verifySpecializations layouts (extendedModule m ext) linked)
   Right (out, stats)
 
 export

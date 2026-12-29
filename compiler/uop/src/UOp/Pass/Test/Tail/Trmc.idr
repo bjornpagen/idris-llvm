@@ -177,7 +177,7 @@ inc : RegionId -> UOpId -> UOpId -> UOpId -> Integer -> List UOpNode
 inc r x c y n = [recipeNode c r (PKConst (CBits W64 Signed n)), recipeNode y r (PKAlu AluAdd i64 [x,c])]
 
 call : UOpId -> RegionId -> UOpId -> UOpNode
-call u r v = bindNode u tree r [v] (InstCall 0)
+call u r v = bindNode u tree r [v] (InstCall 0) {result=Refl}
 
 -- A single shared input graph varies only the statements at the recursive cut.
 data Walk = MapNodes | InRange | PrintNodes | WrapNodes | Mixed | Recycle Bits64 | RecycleOuter
@@ -263,10 +263,10 @@ insertTree = moduleOf 0 trees [] [MkFnGraph 0 "insert" tree 0
    recipeNode 4 1 (PKConst (CAtom 1 0)), node 5 1 4 0 4, ret 6 1 5,
    field 7 tree 2 1 1 0, field 8 i64 2 1 1 1, field 9 tree 2 1 1 2,
    recipeNode 10 2 (PKAlu AluSLt TBool [0,8]), switch 11 2 10 [(1,3)] 4,
-   bindNode 12 tree 3 [0,7] (InstCall 0), bindNode 13 TUnit 3 [9] InstDup,
+   bindNode 12 tree 3 [0,7] (InstCall 0) {result=Refl}, bindNode 13 TUnit 3 [9] InstDup,
    node 14 3 12 8 9, ret 15 3 14,
    recipeNode 16 4 (PKAlu AluSLt TBool [8,0]), switch 17 4 16 [(1,5)] 6,
-   bindNode 18 tree 5 [0,9] (InstCall 0), bindNode 19 TUnit 5 [7] InstDup,
+   bindNode 18 tree 5 [0,9] (InstCall 0) {result=Refl}, bindNode 19 TUnit 5 [7] InstDup,
    node 20 5 7 8 18, ret 21 5 20,
    bindNode 22 TUnit 6 [7] InstDup, bindNode 23 TUnit 6 [9] InstDup,
    node 24 6 7 8 9, ret 25 6 24]
@@ -441,7 +441,7 @@ rounds there back fine = [choose [tag 30 0] 0 "worker" TBool [lend tree] no (vis
                           half 1 2 there, half 2 1 back]
   where
     half : FnId -> FnId -> Bool -> FnGraph
-    half me other part = choose [tag 30 0] me "half" TBool [lend tree] [flag 3 True, ret 4 0 3]
+    half me other part = choose [tag 30 0] me ("half" ++ show me) TBool [lend tree] [flag 3 True, ret 4 0 3]
       [field 5 tree 0 0 1 1, bindNode 6 TBool 0 [if fine && part then 5 else 0] (InstCall other), ret 7 0 6] []
 
 -- The cell made by function 1 dies after the recursive call, which reads from it or from the parameter.
@@ -449,7 +449,7 @@ owner : (dies : UOpNode) -> Bool -> List FnGraph
 owner dies fine =
   let atom = \u => recipeNode u 0 (PKConst (CAtom 1 0)) in
   [choose [tag 30 0] 0 "worker" TBool [lend tree] no
-    [field 5 TBool 0 0 1 0, field 6 tree 0 0 1 1, bindNode 8 tree 0 [5] (InstCall 1), tag 9 8, switch 10 0 9 [(1,4)] 3]
+    [field 5 TBool 0 0 1 0, field 6 tree 0 0 1 1, bindNode 8 tree 0 [5] (InstCall 1) {result=Refl}, tag 9 8, switch 10 0 9 [(1,4)] 3]
     [(2, RgnSwitchArm, [free 11 8, flag 12 False, ret 13 0 12]),
      (2, RgnSwitchArm, [field 14 tree 0 8 1 1, bindNode 15 TBool 0 [if fine then 6 else 14] (InstCall 0), dies, flag 17 True,
                         bindNode 18 TBool 0 [5,17,15] InstWhere, ret 19 0 18])],

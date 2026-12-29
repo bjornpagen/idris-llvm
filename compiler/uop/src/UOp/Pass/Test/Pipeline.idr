@@ -12,6 +12,7 @@ import UOp.Arena
 import UOp.Id.Numbered
 import UOp.Pass
 import UOp.Pass.Transition
+import UOp.Pass.DirectResult
 import UOp.Pass.Defunc.Types
 import UOp.Pass.Layout
 import UOp.Pass.Perceus
@@ -447,11 +448,78 @@ divisionWitness = do
   (price, _) <- evalFn (revisedModule m change) "order" [] emptyHeap
   assertEq "a private constructor dispatch still protects its divisor" (mkVBits W32 Unsigned 10) price
 
+directTransferWitness : Tested (List String)
+directTransferWitness = do
+  let sum0 = [(0, [[i64Ty]])]
+      arg0 = [MkBlockArg 0 i64Ty Owned]
+      root0 : List UOpId -> UOpId -> RegionNode
+      root0 ss t = MkRegionNode 0 Nothing RgnFnBody arg0 [] ss t
+      callerBefore = MkFnGraph 0 "caller" i64Ty 0
+        [ bindNode 1 (TSum 0) 0 [0] (InstCall 1)
+        , bindNode 2 i64Ty 0 [1] (InstField 0 0 0)
+        , (mkTermNode 3 0 [2] InstReturn).node ]
+        [ root0 [1, 2] 3 ]
+      workerBefore = MkFnGraph 1 "worker" (TSum 0) 0
+        [ bindNode 1 (TSum 0) 0 [0] (InstCon 0 0 FreshCell)
+        , (mkTermNode 2 0 [1] InstReturn).node ]
+        [ root0 [1] 2 ]
+      callerAfter = MkFnGraph 0 "caller" i64Ty 0
+        [ (mkTermNode 1 0 [0] (InstTailCall 1)).node ]
+        [ root0 [] 1 ]
+      workerAfter = MkFnGraph 1 "worker" i64Ty 0
+        [ (mkTermNode 1 0 [0] InstReturn).node ]
+        [ root0 [] 1 ]
+      extra = MkFnGraph 2 "extra" (TSum 0) 0
+        [ bindNode 1 (TSum 0) 0 [0] (InstCall 1)
+        , (mkTermNode 2 0 [1] InstReturn).node ]
+        [ root0 [1] 2 ]
+      callerBadCall = MkFnGraph 0 "caller" i64Ty 0
+        [ bindNode 1 i64Ty 0 [0] (InstCall 1)
+        , (mkTermNode 2 0 [1] InstReturn).node ]
+        [ root0 [1] 2 ]
+      workerRebuilt = MkFnGraph 1 "worker" i64Ty 0
+        [ bindNode 1 (TSum 0) 0 [0] (InstCon 0 0 FreshCell)
+        , bindNode 2 i64Ty 0 [1] (InstField 0 0 0)
+        , (mkTermNode 3 0 [2] InstReturn).node ]
+        [ root0 [1, 2] 3 ]
+      step = MkDirectTransferStep 0 1 "caller" "worker" 0 1 1
+      modBefore = moduleOf 0 sum0 [] [callerBefore, workerBefore]
+      modAfter = moduleOf 0 sum0 [] [callerAfter, workerAfter]
+      modBadCall = moduleOf 0 sum0 [] [callerBadCall, workerAfter]
+      modRebuilt = moduleOf 0 sum0 [] [callerAfter, workerRebuilt]
+      modDup = MkUIRModule (0 ::: []) modBefore.nextFn sum0 [] [callerBefore, workerBefore, workerBefore]
+      modExtra = moduleOf 0 sum0 [] [callerBefore, workerBefore, extra]
+      withWorker : UIRModule -> UIRModule
+      withWorker m = { roots := 0 ::: [1] } m
+      modRootWorker = withWorker modBefore
+  lpBefore <- assertOk "direct before" (checkLinked PhPostArrays noImports modBefore)
+  lpAfter <- assertOk "direct after" (checkLinked PhPostArrays noImports modAfter)
+  lpBadCall <- assertOk "direct bad call" (checkLinked PhPostArrays noImports modBadCall)
+  lpRebuilt <- assertOk "direct rebuilt" (checkLinked PhPostArrays noImports modRebuilt)
+  let run : (b : UIRModule) -> BeforeSubject noImports b -> (a : UIRModule) -> LinkedProof PhPostArrays noImports a -> List DirectTransferStep -> Either DirectError ()
+      run b sub a ok ss = checkDirectTransfers b sub a ok ss
+  traverse id
+    [ assertEq "direct transfer accepts valid linked handoff" (Right ())
+        (mapFst show $ run modBefore (BeforeLinked lpBefore) modAfter lpAfter [step])
+    , assertEq "direct transfer rejects duplicate worker" (Left (show (LostIncoming "worker")))
+        (mapFst show $ run modBefore (BeforeLinked lpBefore) modAfter lpAfter [step, step])
+    , assertEq "direct transfer rejects worker root" (Left (show (LostWorker "root#1")))
+        (mapFst show $ run modRootWorker BeforeUntrusted modAfter lpAfter [step])
+    , assertEq "direct transfer rejects duplicate fnId in untrusted before" (Left (show (LostWorker "worker")))
+        (mapFst show $ run modDup BeforeUntrusted modAfter lpAfter [step])
+    , assertEq "direct transfer rejects escaping incoming call" (Left (show (LostIncoming "extra")))
+        (mapFst show $ run modExtra BeforeUntrusted modAfter lpAfter [step])
+    , assertEq "direct transfer rejects non-tail call in after" (Left (show (LostTail "caller" "1")))
+        (mapFst show $ run modBefore (BeforeLinked lpBefore) modBadCall lpBadCall [step])
+    , assertEq "direct transfer rejects rebuilt sum in after" (Left (show (RebuiltSum "worker" 0)))
+        (mapFst show $ run modBefore (BeforeLinked lpBefore) modRebuilt lpRebuilt [step]) ]
+
 public export
 runTailAndPipelineSuite : Tested (List String)
 runTailAndPipelineSuite = do
+  direct <- directTransferWitness
   guarded <- divisionWitness
   cells <- promotion
   edges <- mutualCalls mkMutualTailMod
   result <- pipeline mkFullPipelineDemoMod
-  Right (guarded :: cells ++ edges ++ result)
+  Right (direct ++ guarded :: cells ++ edges ++ result)

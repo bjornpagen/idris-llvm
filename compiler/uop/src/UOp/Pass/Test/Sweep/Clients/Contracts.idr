@@ -6,6 +6,7 @@ import Control.WellFounded
 import Data.DPair
 import Data.List
 import Data.List1
+import Data.Nat
 import Data.Maybe
 import Data.Vect
 import UOp.Arena
@@ -15,6 +16,8 @@ import UOp.ExtSym
 import UOp.Id.Numbered
 import UOp.Op
 import UOp.Pass
+import UOp.Pass.Carrier
+import UOp.Pass.DirectResult
 import UOp.Pass.Inline.Graph
 import UOp.Pass.OptNotes
 import UOp.Proofs.Eval
@@ -114,69 +117,69 @@ failing "Mismatch between"
               Edit pl p plain g -> Edit pl p plain f
   movedEdit edit = edit
 
-parameters {0 hw : HwTarget} {0 imports : RustRegistry} (0 src : Subject hw imports)
-           (cfg : OptNotesConfig) (m : VerifiedModule PhPostArrays imports)
-  sameWorldStartOk : (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
-                     Taken hw imports SimplifyAt (hw, cfg) m.mod
-  sameWorldStartOk prev = takeInput (enterStage (AtSimplify hw cfg) m.mod prev m.linked) id
+parameters {hw : HwTarget} {0 imports : RustRegistry} (0 src : Subject hw imports)
+           (cfg : OptNotesConfig) (m : UIRModule) (linked : LinkedProof PhPostArrays imports m)
+  sameWorldStartOk : (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
+                     UIRModule
+  sameWorldStartOk prev = takeInput (const UIRModule) (enterStage {licence = ()} (AtSimplify hw cfg) m prev linked) (\_, x, _, _ => x)
 
   failing "Pipeline.Begin is private"
-    forgedBegin : (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
-                  Start src SimplifyAt (hw, cfg) m.mod
-    forgedBegin prev = Pipeline.Begin (AtSimplify hw cfg) m.mod Refl prev m.linked
+    forgedBegin : (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
+                  Start src SimplifyAt (hw, cfg) m
+    forgedBegin prev = Pipeline.Begin (AtSimplify hw cfg) m prev linked
   failing "Mismatch between"
-    startWrongSourceRejected : (0 other : Subject hw imports) -> Start src SimplifyAt (hw, cfg) m.mod ->
-                               Start other SimplifyAt (hw, cfg) m.mod
+    startWrongSourceRejected : (0 other : Subject hw imports) -> Start src SimplifyAt (hw, cfg) m ->
+                               Start other SimplifyAt (hw, cfg) m
     startWrongSourceRejected _ job = job
   failing "Mismatch between"
     startWrongBeforeRejected : (other : UIRModule) ->
-                               (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
+                               (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
                                Start src SimplifyAt (hw, cfg) other
-    startWrongBeforeRejected other prev = enterStage (AtSimplify hw cfg) other prev m.linked
+    startWrongBeforeRejected other prev = enterStage {licence = ()} (AtSimplify hw cfg) other prev linked
   failing "Mismatch between"
-    startWrongChipRejected : {0 chip : HwTarget} ->
-                             (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
-                             Start src SimplifyAt (chip, cfg) m.mod
-    startWrongChipRejected prev = enterStage (AtSimplify chip cfg) m.mod prev m.linked
+    startWrongChipRejected : {chip : HwTarget} ->
+                             (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
+                             Start src SimplifyAt (chip, cfg) m
+    startWrongChipRejected prev = enterStage {licence = ()} (AtSimplify chip cfg) m prev linked
   failing "Mismatch between"
-    startWrongPhaseRejected : (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod m.mod) ->
-                              Start src SimplifyAt (hw, cfg) m.mod
-    startWrongPhaseRejected prev = enterStage (AtSimplify hw cfg) m.mod prev m.linked
+    startWrongPhaseRejected : (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod m) ->
+                              Start src SimplifyAt (hw, cfg) m
+    startWrongPhaseRejected prev = enterStage {licence = ()} (AtSimplify hw cfg) m prev linked
   failing "Mismatch between"
     startWrongSubjectRejected : (other : UIRModule) ->
-                                (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
-                                Start src SimplifyAt (hw, cfg) m.mod
-    startWrongSubjectRejected other prev = enterStage (AtSimplify hw cfg) other prev m.linked
+                                (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
+                                Start src SimplifyAt (hw, cfg) m
+    startWrongSubjectRejected other prev = enterStage {licence = ()} (AtSimplify hw cfg) other prev linked
   failing "linear name job"
-    startDoubleConsumeRejected : (1 job : Start src SimplifyAt (hw, cfg) m.mod) ->
-                                 (Taken hw imports SimplifyAt (hw, cfg) m.mod, Taken hw imports SimplifyAt (hw, cfg) m.mod)
-    startDoubleConsumeRejected job = (takeInput job id, takeInput job id)
+    startDoubleConsumeRejected : (1 job : Start src SimplifyAt (hw, cfg) m) ->
+                                 (UIRModule, UIRModule)
+    startDoubleConsumeRejected job = (takeInput (const UIRModule) job (\_, x, _, _ => x), takeInput (const UIRModule) job (\_, x, _, _ => x))
 
 parameters {0 hw : HwTarget} {0 imports : RustRegistry} (0 src : Subject hw imports)
-           (cfg : OptNotesConfig) (protect : FnId -> Bool) (lay : LayoutTable) (plan : LayoutPlan lay)
-           (0 exact : buildLayoutPlan lay = Right plan) (d : Demands)
+           (cfg : OptNotesConfig) (lay : LayoutTable) (plan : LayoutPlan lay)
+           (0 exact : buildLayoutPlan lay = Right plan) (d : Demands) {0 calls : PromotedCalls imports} (returns : DirectReturns src calls d)
            (0 linked : LinkedProof PhPostArrays imports (demandProgram d))
   memoryPlanStartOk : (0 prev : Revision src Nothing (Just lay) PhPreDefunc PhPostArrays src.input.mod (demandProgram d)) ->
-                      Start src MemoryAt (cfg, protect, lay) d
-  memoryPlanStartOk prev = enterStage (AtMemory cfg protect lay plan exact) d prev linked
+                      Start src MemoryAt (cfg, isDirectTransfer returns, lay) d
+  memoryPlanStartOk prev = enterStage {licence = RoutedBy returns} (AtMemory cfg (isDirectTransfer returns) lay plan exact) d prev (KeepLink linked)
 
   failing "Mismatch between"
     startStaleLayoutRejected : (prior : LayoutTable) ->
                                (0 prev : Revision src Nothing (Just prior) PhPreDefunc PhPostArrays src.input.mod (demandProgram d)) ->
-                               Start src MemoryAt (cfg, protect, lay) d
-    startStaleLayoutRejected _ prev = enterStage (AtMemory cfg protect lay plan exact) d prev linked
+                               Start src MemoryAt (cfg, isDirectTransfer returns, lay) d
+    startStaleLayoutRejected _ prev = enterStage {licence = RoutedBy returns} (AtMemory cfg (isDirectTransfer returns) lay plan exact) d prev (KeepLink linked)
 
 failing "Mismatch between"
-  startWrongRegistryRejected : {0 hw : HwTarget} -> {0 reg1, reg2 : RustRegistry} ->
+  startWrongRegistryRejected : {0 hw : HwTarget} -> {0 reg1 : RustRegistry} -> {reg2 : RustRegistry} ->
                                (0 src : Subject hw reg1) ->
                                (m : UIRModule) ->
                                (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
-                               (0 linked : LinkedProof PhPostArrays reg1 m) ->
+                               (linked : LinkedProof PhPostArrays reg1 m) ->
                                Start src PromoteAt reg2 m
   startWrongRegistryRejected _ m prev linked =
-    enterStage (AtPromote reg2) m prev linked
+    enterStage {licence = ()} (AtPromote reg2) m prev linked
 
-failing "Pipeline.Given is private"
+failing "Undefined name Given"
   forgedGiven : let _ = Given in ()
 failing "PullStep is private"
   forgedPullStep : let _ = PullStep in ()
@@ -317,37 +320,42 @@ wcEvalAfterFalse oracle j with (sizeAccessible (S (S j)))
   _ | Access rec with (rec (S j) (LTESucc reflexive))
     _ | Access _ = Refl
 
+-- A returned value cannot match either initial exhaustion or a different observable value.
+0 differentReturns : {0 left, right : Nat -> EvalOutcome} ->
+    {0 a,b : Val} -> {0 ha,hb : Heap} ->
+    left 2 = OutReturned a ha ->
+    right 0 = OutFault FaultOutOfFuel UOp.Eval.emptyHeap ->
+    right 1 = OutFault FaultOutOfFuel UOp.Eval.emptyHeap ->
+    ((k : Nat) -> right (S (S k)) = OutReturned b hb) ->
+    ({0 rel : AddrRel} -> ObsVal rel a b -> Void) ->
+    RunsEquiv left right -> Void
+differentReturns first zero one late apart (_, fwd, _, _, _) =
+  consume (replace {p=Forward} first (fwd 2) FinRet)
+  where
+    0 Forward : EvalOutcome -> Type
+    Forward o = (fin : Finished o) -> (k : Nat ** done : Finished (right k) **
+                MatchObs o (right k) fin done)
+    0 reject : (o : EvalOutcome) -> o = OutReturned b hb ->
+               (done : Finished o) -> MatchObs (OutReturned a ha) o FinRet done -> Void
+    reject _ Refl FinRet (_ ** (_, v, _, _)) = apart v
+    0 consume : (k : Nat ** done : Finished (right k) **
+                MatchObs (OutReturned a ha) (right k) FinRet done) -> Void
+    consume (Z ** done ** _) = wcNoFinFuel zero done
+    consume (S Z ** done ** _) = wcNoFinFuel one done
+    consume (S (S j) ** done ** obs) = reject _ (late j) done obs
+
 0 wcWrongConstNoRunsEquiv :
   (oracle : HostOracle) ->
   RunsEquiv (\k => runFnWith oracle k Contracts.wcBeforeMod.fns Contracts.wcCallerB [] UOp.Eval.emptyHeap)
             (\k => runFnWith oracle k Contracts.wcAfterMod.fns Contracts.wcCallerA [] UOp.Eval.emptyHeap) ->
   Void
-wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
-  let 0 eqB = wcEvalBeforeTrue oracle
-  in go eqB (fwd 2 (rewrite eqB in FinRet))
+wcWrongConstNoRunsEquiv oracle =
+  differentReturns (wcEvalBeforeTrue oracle) Refl one (wcEvalAfterFalse oracle) boolDisjoint
   where
-    0 matchRet : {0 o1, o2 : EvalOutcome} ->
-                 (0 e1 : o1 = OutReturned (TBool ** VBool True) Contracts.wcCellHeap) ->
-                 (0 e2 : o2 = OutReturned (TBool ** VBool False) UOp.Eval.emptyHeap) ->
-                 (0 f1 : Finished o1) -> (0 f2 : Finished o2) ->
-                 MatchObs o1 o2 f1 f2 -> Void
-    matchRet Refl Refl FinRet FinRet (_ ** (_, ObsScalar _ eq, _, _)) = absurd eq
-
-    0 go : (0 eqB : runFnWith oracle 2 Contracts.wcBeforeMod.fns Contracts.wcCallerB [] UOp.Eval.emptyHeap
-                      = OutReturned (TBool ** VBool True) Contracts.wcCellHeap) ->
-           (k2 : Nat ** fin2 : Finished (runFnWith oracle k2 Contracts.wcAfterMod.fns Contracts.wcCallerA [] UOp.Eval.emptyHeap) **
-            MatchObs (runFnWith oracle 2 Contracts.wcBeforeMod.fns Contracts.wcCallerB [] UOp.Eval.emptyHeap)
-                     (runFnWith oracle k2 Contracts.wcAfterMod.fns Contracts.wcCallerA [] UOp.Eval.emptyHeap)
-                     (rewrite eqB in FinRet) fin2) -> Void
-    go _ (Z ** fin2 ** _) = wcNoFinFuel Refl fin2
-    go _ (S Z ** fin2 ** _) =
-      let 0 eq1 : runFnWith oracle 1 Contracts.wcAfterMod.fns Contracts.wcCallerA [] UOp.Eval.emptyHeap
-                    = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
-          eq1 with (sizeAccessible (the Nat 1))
-            _ | Access _ = Refl
-      in wcNoFinFuel eq1 fin2
-    go eqB (S (S j) ** fin2 ** m) =
-      matchRet eqB (wcEvalAfterFalse oracle j) (rewrite eqB in FinRet) fin2 m
+    0 one : runFnWith oracle 1 Contracts.wcAfterMod.fns Contracts.wcCallerA [] UOp.Eval.emptyHeap
+              = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+    one with (sizeAccessible (the Nat 1))
+      _ | Access _ = Refl
 
 -- Positive progress-sensitive speedup witness: slow takes 2 extra silent fuel steps.
 0 fastSideTwoStepsEarlier :
@@ -357,7 +365,7 @@ wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
       slow : Nat -> EvalOutcome
       slow Z = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
       slow (S Z) = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
-      slow (S k) = fast k
+      slow (S (S k)) = fast k
   in RunsEquiv slow fast
 fastSideTwoStepsEarlier =
   runsSpeedup 2
@@ -365,7 +373,7 @@ fastSideTwoStepsEarlier =
     (\j, lt => case j of
       Z => (UOp.Eval.emptyHeap ** (Refl, obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl))
       S Z => (UOp.Eval.emptyHeap ** (Refl, obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl))
-      S (S _) => absurd (notSuccLTEZero (fromLteSucc (fromLteSucc lt))))
+      S (S _) => absurd (succNotLTEzero (fromLteSucc (fromLteSucc lt))))
     (\k => case k of Z => Refl; S _ => Refl)
 
 -- Negative changed-callee control: same caller shape, worker returns 1 vs 2.
@@ -397,7 +405,7 @@ ccWorker2 = MkFnGraph ccWorkerId "cc_worker" clientI64 ccRgnW
                            [ MkRegionNode Contracts.ccRgnW Nothing RgnFnBody [] [] [idAt 1] (idAt 2) ]) ->
              (j : Nat) ->
              runFnWith oracle (S (S j)) [w, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap
-               = OutReturned (Contracts.clientI64 ** mkVBits W64 Signed n) UOp.Eval.emptyHeap
+               = OutReturned (mkVBits W64 Signed n) UOp.Eval.emptyHeap
 ccEvalAt oracle _ n Refl j with (sizeAccessible (S (S j)))
   _ | Access rec with (rec (S j) (LTESucc reflexive))
     _ | Access _ = Refl
@@ -407,29 +415,13 @@ ccEvalAt oracle _ n Refl j with (sizeAccessible (S (S j)))
   RunsEquiv (\k => runFnWith oracle k [Contracts.ccWorker1, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap)
             (\k => runFnWith oracle k [Contracts.ccWorker2, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap) ->
   Void
-changedCalleeNoRunsEquiv oracle (_, fwd, _, _, _) =
-  let 0 eq1 = ccEvalAt oracle ccWorker1 1 Refl 0
-  in go eq1 (fwd 2 (rewrite eq1 in FinRet))
+changedCalleeNoRunsEquiv oracle =
+  differentReturns (ccEvalAt oracle ccWorker1 1 Refl 0) Refl one
+                   (ccEvalAt oracle ccWorker2 2 Refl) apart
   where
-    0 matchRet : {0 o1, o2 : EvalOutcome} ->
-                 (0 e1 : o1 = OutReturned (Contracts.clientI64 ** mkVBits W64 Signed 1) UOp.Eval.emptyHeap) ->
-                 (0 e2 : o2 = OutReturned (Contracts.clientI64 ** mkVBits W64 Signed 2) UOp.Eval.emptyHeap) ->
-                 (0 f1 : Finished o1) -> (0 f2 : Finished o2) ->
-                 MatchObs o1 o2 f1 f2 -> Void
-    matchRet Refl Refl FinRet FinRet (_ ** (_, ObsScalar _ eq, _, _)) = absurd eq
-
-    0 go : (0 eq1 : runFnWith oracle 2 [Contracts.ccWorker1, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap
-                      = OutReturned (Contracts.clientI64 ** mkVBits W64 Signed 1) UOp.Eval.emptyHeap) ->
-           (k2 : Nat ** fin2 : Finished (runFnWith oracle k2 [Contracts.ccWorker2, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap) **
-            MatchObs (runFnWith oracle 2 [Contracts.ccWorker1, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap)
-                     (runFnWith oracle k2 [Contracts.ccWorker2, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap)
-                     (rewrite eq1 in FinRet) fin2) -> Void
-    go _ (Z ** fin2 ** _) = wcNoFinFuel Refl fin2
-    go _ (S Z ** fin2 ** _) =
-      let 0 eqF : runFnWith oracle 1 [Contracts.ccWorker2, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap
-                    = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
-          eqF with (sizeAccessible (the Nat 1))
-            _ | Access _ = Refl
-      in wcNoFinFuel eqF fin2
-    go eq1 (S (S j) ** fin2 ** m) =
-      matchRet eq1 (ccEvalAt oracle ccWorker2 2 Refl j) (rewrite eq1 in FinRet) fin2 m
+    0 one : runFnWith oracle 1 [Contracts.ccWorker2, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap
+              = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+    one with (sizeAccessible (the Nat 1))
+      _ | Access _ = Refl
+    0 apart : {0 rel : AddrRel} -> ObsVal rel (mkVBits W64 Signed 1) (mkVBits W64 Signed 2) -> Void
+    apart (ObsScalar _ Refl) impossible

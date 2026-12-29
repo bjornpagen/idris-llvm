@@ -176,7 +176,8 @@ pull2x2Result =
       f = MkFnGraph (idAt 0) "pull2x2" (TSum 0) rRoot
             [lit uE0 2, lit uE1 2, lit uC0 0, lit uC1 1, bNd, btNd, aNd, sNd, rNd, tNd] [rootR, bodyR]
       kept = take 4 f.nodes ++ [sNd, allocatedNode uRes (TSum 0) rRoot [uX, uC1, uS] (InstCon 0 0 FreshCell)]
-      expected = {nodes := kept ++ [tNd], regions := [{stmts := map (.nodeId) kept} rootR]} f
+      expected = MkFnGraph f.fnId f.fnName f.retTy f.root (kept ++ [tNd])
+                   [MkRegionNode rRoot Nothing RgnFnBody rootR.args [] (map (.nodeId) kept) uRet]
   in case runST (\scope => fusePullRoundST {s=scope} {plain=[]} f (countBuilds f) Refl) of
        NoPullCandidates _ => Right (False, 0, countBuilds f)
        FuseStepFailed err => Left err

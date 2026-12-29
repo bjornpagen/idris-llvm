@@ -94,7 +94,12 @@ emitBitonicTop8Router ks st0 =
   , Not (Tcgen05DenseM 16)
   , Not (UOp.TargetProofs.tcgen05DenseK = UOp.TargetProofs.tcgen05SparseK) )
 blackwellProofBundle =
-  (Refl, Refl, Refl, Refl, Refl, Refl, Refl, \_ => Refl, \_ => Refl, tcgen05DenseRejects16x16x16, tcgen05DenseKNotSparseK)
+  (Refl, Refl, Refl, Refl, Refl, Refl, Refl,
+   (\case Sm100a => Refl
+          Sm103a => Refl),
+   (\case Sm100a => Refl
+          Sm103a => Refl),
+   tcgen05DenseRejects16x16x16, tcgen05DenseKNotSparseK)
 
 countInfix : String -> String -> Nat
 countInfix needle hay = length (filter (isInfixOf needle) (lines hay))

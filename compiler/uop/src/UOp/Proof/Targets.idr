@@ -3,6 +3,7 @@
 ||| Erased checks on the target tables used to admit programs.
 module UOp.Proof.Targets
 
+import Data.Maybe
 import UOp.TargetProofs
 
 %default total
@@ -34,7 +35,6 @@ public export
 allMetalFloorGeometry MetalM2               = (Refl, Refl, Refl)
 allMetalFloorGeometry (MetalFamily Apple10) = (Refl, Refl, Refl)
 allMetalFloorGeometry (MetalFamily Apple11) = (Refl, Refl, Refl)
-
 
 ||| Apple Silicon macOS & iOS floor across ALL Mac and iOS tiers:
 ||| 16 KiB pages, DMP raw ptrs, PAC/BTI, TBI-clean.

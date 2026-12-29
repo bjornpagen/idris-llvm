@@ -11,6 +11,7 @@ import Data.List
 import Data.Maybe
 import UOp.Emit.GpuBatch
 import UOp.Types
+import UOp.Id
 
 %default total
 
@@ -61,54 +62,31 @@ checkCanon (Just prev) cur =
   else if cur < prev then Left (BatchNonCanonicalRow prev cur)
   else Right ()
 
-drainG : Maybe Nat -> List AddZeroProposal -> List AddZeroProposal -> List AddZeroProposal ->
-         Either BatchError ProposalDiff
-drainG _ [] fpRev omRev = Right (MkProposalDiff (reverse fpRev) (reverse omRev))
-drainG prev (g :: gs) fpRev omRev = do
-  checkCanon prev g.row
-  drainG (Just g.row) gs (g :: fpRev) omRev
-
-drainO : Maybe Nat -> List AddZeroProposal -> List AddZeroProposal -> List AddZeroProposal ->
-         Either BatchError ProposalDiff
-drainO _ [] fpRev omRev = Right (MkProposalDiff (reverse fpRev) (reverse omRev))
-drainO prev (o :: os) fpRev omRev = do
-  checkCanon prev o.row
-  drainO (Just o.row) os fpRev (o :: omRev)
-
-mergeValidated : (g : AddZeroProposal) -> (gs : List AddZeroProposal) ->
-                 (o : AddZeroProposal) -> (os : List AddZeroProposal) ->
-                 List AddZeroProposal -> List AddZeroProposal ->
-                 Either BatchError ProposalDiff
-mergeValidated g gs o os fpRev omRev = case compare g.row o.row of
-  LT => case gs of
-    [] => drainO (Just o.row) os (g :: fpRev) (o :: omRev)
-    g' :: gs' => do
-      checkCanon (Just g.row) g'.row
-      mergeValidated g' gs' o os (g :: fpRev) omRev
-  GT => case os of
-    [] => drainG (Just g.row) gs (g :: fpRev) (o :: omRev)
-    o' :: os' => do
-      checkCanon (Just o.row) o'.row
-      mergeValidated g gs o' os' fpRev (o :: omRev)
-  EQ =>
-    let (fp', om') = if g == o then (fpRev, omRev) else (g :: fpRev, o :: omRev)
-    in case (gs, os) of
-         ([], []) => Right (MkProposalDiff (reverse fp') (reverse om'))
-         ([], o' :: os') => drainO (Just o.row) (o' :: os') fp' om'
-         (g' :: gs', []) => drainG (Just g.row) (g' :: gs') fp' om'
-         (g' :: gs', o' :: os') => do
-           checkCanon (Just g.row) g'.row
-           checkCanon (Just o.row) o'.row
-           mergeValidated g' gs' o' os' fp' om'
+mergeValidated : (gpu, oracle : List AddZeroProposal) ->
+                 (lastG, lastO : Maybe Nat) ->
+                 List AddZeroProposal -> List AddZeroProposal -> Either BatchError ProposalDiff
+mergeValidated [] [] _ _ fp om = Right (MkProposalDiff (reverse fp) (reverse om))
+mergeValidated (g :: gs) [] pg po fp om = do
+  checkCanon pg g.row
+  mergeValidated gs [] (Just g.row) po (g :: fp) om
+mergeValidated [] (o :: os) pg po fp om = do
+  checkCanon po o.row
+  mergeValidated [] os pg (Just o.row) fp (o :: om)
+mergeValidated gpu@(g :: gs) oracle@(o :: os) pg po fp om = do
+  checkCanon pg g.row
+  checkCanon po o.row
+  case compare g.row o.row of
+    LT => mergeValidated gs oracle (Just g.row) po (g :: fp) om
+    GT => mergeValidated gpu os pg (Just o.row) fp (o :: om)
+    EQ => if g == o then mergeValidated gs os (Just g.row) (Just o.row) fp om
+                    else mergeValidated gs os (Just g.row) (Just o.row) (g :: fp) (o :: om)
 
 ||| Single-pass O(|gpu| + |oracle|) canonical merge comparator.
 ||| Rejects duplicate rows (`BatchDuplicateRow`) and non-increasing rows
 ||| (`BatchNonCanonicalRow`) on either stream.
 export
 compareProposals : (gpu, oracle : List AddZeroProposal) -> Either BatchError ProposalDiff
-compareProposals [] os = drainO Nothing os [] []
-compareProposals gs [] = drainG Nothing gs [] []
-compareProposals (g :: gs) (o :: os) = mergeValidated g gs o os [] []
+compareProposals gpu oracle = mergeValidated gpu oracle Nothing Nothing [] []
 
 ||| Verify GPU proposals match the independent CPU reference oracle exactly
 ||| in a single O(|gpu| + |oracle|) canonical merge.
