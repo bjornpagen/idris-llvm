@@ -80,7 +80,6 @@ record PError where
   expected : Expected
   errLoc   : Maybe Bounds
 
-export
 renderExpected : Expected -> String
 renderExpected (ExpMsg s)                 = s
 renderExpected ExpEndOfInput              = "End of input"
@@ -113,7 +112,6 @@ renderExpected (ExpNeedCap i)             = "Expected a capitalised identifier, 
 renderExpected (ExpMustContinue Nothing)  = "Unexpected end of expression"
 renderExpected (ExpMustContinue (Just s)) = "Expected '" ++ s ++ "'"
 
-export
 renderPError : PError -> ParsingError
 renderPError (MkPError e l) = Error (renderExpected e) l
 
@@ -147,7 +145,6 @@ record IdrisLog where
   prags     : SnocList PragmaUse
   failSpans : SnocList FailSpan
 
-public export
 emptyIdrisLog : IdrisLog
 emptyIdrisLog = MkIdrisLog [<] [<] [<]
 
@@ -180,7 +177,7 @@ record PRead where
   dotSepCount : Nat
   dotSepPool  : Vector dotSepCount (Namespace, Ident)
 
-public export %inline
+%inline
 lcBounds : Bits64 -> Bits64 -> Bounds
 lcBounds s e = MkBounds (unpackLine s) (unpackCol s) (unpackLine e) (unpackCol e)
 
@@ -227,7 +224,7 @@ tapeBoundsIO t pos =
       pure (Just b)
     else pure Nothing
 
-export %inline
+%inline
 spanBoundsIO : PRead -> (startPos, endPos : Int) -> IO (Maybe Bounds)
 spanBoundsIO env sPos ePos =
   if sPos < ePos then do
@@ -236,7 +233,7 @@ spanBoundsIO env sPos ePos =
     pure (Just (lcBounds s e))
   else pure Nothing
 
-export %inline
+%inline
 spanWithBoundsIO : PRead -> (startPos, endPos : Int) -> a -> IO (WithBounds a)
 spanWithBoundsIO env sPos ePos v =
   if sPos < ePos then do
@@ -273,7 +270,7 @@ export %inline
 pushPragma : PragmaUse -> PState rem -> PState rem
 pushPragma u = dsUpdateLog (\l => { prags $= (:< u) } l)
 
-export %inline
+%inline
 pushWarn : Maybe Bounds -> ParseWarning -> PState rem -> PState rem
 pushWarn mb w = dsUpdateLog (\l => { warns $= (:< (mb, w)) } l)
 
@@ -293,13 +290,13 @@ export %inline
 failAt : {0 r, rem : Nat} -> Maybe Bounds -> Expected -> PState r -> IO (PRes c rem a)
 failAt loc e st = pure (DErr st Recoverable (MkPError e loc ::: []))
 
-export %inline
+%inline
 fatalExp : {0 r, rem : Nat} -> Expected -> PRead -> PState r -> IO (PRes c rem a)
 fatalExp e env st = do
   loc <- tapeBoundsIO env.tape (dsPos st)
   pure (DErr st Fatal (MkPError e loc ::: []))
 
-export %inline
+%inline
 fatalAt : {0 r, rem : Nat} -> Maybe Bounds -> Expected -> PRead -> PState r -> IO (PRes c rem a)
 fatalAt (Just b) e _   st = pure (DErr st Fatal (MkPError e (Just b) ::: []))
 fatalAt Nothing  e env st = fatalExp e env st
@@ -523,7 +520,7 @@ parseSepBy acc le st sep item = sepByIO acc le st sep item
 -- Idris 2 Layout Configuration over `Typecomb.Layout`
 ------------------------------------------------------------------------------
 
-public export %inline
+%inline
 isTerminatorTag : TokTag -> Bool
 isTerminatorTag t =
      t == TOK_END_INPUT

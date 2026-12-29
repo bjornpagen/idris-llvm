@@ -130,7 +130,6 @@ isCapStartBufIO src p =
     if b < 0x80 then pure (isAsciiCapStart b)
       else isUtf8Above160IO src p b
 
-export
 scanIdentFromIO : SourceBuf -> Int -> Int -> IO (Int, Int)
 scanIdentFromIO src p col = do
   b <- byteAtIO src p

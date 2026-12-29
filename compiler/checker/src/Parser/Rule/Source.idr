@@ -240,7 +240,7 @@ export %inline
 parseOperator : PRead -> PState rem -> IO (PRes True rem Name)
 parseOperator env st = mapRes (\i => UN (Basic i)) (parseUnqualOpName env st)
 
-export %inline
+%inline
 parseIdentPart : PRead -> PState rem -> IO (PRes True rem Ident)
 parseIdentPart env st = parseTagIdent TOK_IDENT ExpIdent env st
 
@@ -354,7 +354,7 @@ export %inline
 parseName : PRead -> PState rem -> IO (PRes True rem Name)
 parseName env st = parseNameWithCapital False env st
 
-export %inline
+%inline
 parseCapName : PRead -> PState rem -> IO (PRes True rem Name)
 parseCapName env st = parseNameWithCapital True env st
 
