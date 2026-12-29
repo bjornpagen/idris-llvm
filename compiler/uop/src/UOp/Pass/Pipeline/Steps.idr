@@ -95,9 +95,9 @@ probeTail layouts m = do
 export
 probeSimplify : (hw : HwTarget) -> (m : UIRModule) -> Tested (Simplified hw OptNotesOff m)
 probeSimplify hw m = do
-  _ <- assertOk "rewrite input" (checkLinked PhPostArrays noImports m)
+  lk <- assertOk "rewrite input" (checkLinked PhPostArrays noImports m)
   done <- assertOk "simplify" (simplifyAfterArrays hw OptNotesOff m)
-  _ <- assertOk "rewritten bodies" (checkLinked PhPostArrays noImports done.simplified)
+  _ <- assertOk "rewritten bodies" (checkSimplified m lk done)
   Right done
 
 export

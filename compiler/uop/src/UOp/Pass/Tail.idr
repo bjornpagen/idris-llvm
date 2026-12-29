@@ -280,17 +280,22 @@ finishAccumST CountedResult arena op state rid val fromCall = do
     putRegionST arena ({ stmts := rn.stmts ++ (finalId :: dropAcc :: drops) } rn)
   pure finalId
 
-lowerAccumInFnST : Basis -> FnGraph -> ST s (Maybe (AccumOp, FnGraph))
-lowerAccumInFnST basis fg = do
-  let True = case fg.retTy of TInt _ _ => True; TBig => True; _ => False
-      | False => pure Nothing
-  let False = hasLoopBlockingOps fg | True => pure Nothing
+openAccumArenaST : FnGraph -> ST s (Maybe (STFnArena s, RegionNode, Bound Definitions, Bound Regions, STIdTable UOpId s Nat, STSet RegionId s))
+openAccumArenaST fg = do
   arena <- loadFnArenaST fg
   Just body <- lookupRegionST arena fg.root | Nothing => pure Nothing
   nCap <- readSTRef arena.nextNode
   rCap <- readSTRef arena.nextRgn
   uses <- countNodeUsesTableST nCap fg.nodes
   returns <- computeFnRetRgnsST arena.rgnMap fg.regions rCap
+  pure (Just (arena, body, nCap, rCap, uses, returns))
+
+lowerAccumInFnST : Basis -> FnGraph -> ST s (Maybe (AccumOp, FnGraph))
+lowerAccumInFnST basis fg = do
+  let True = case fg.retTy of TInt _ _ => True; TBig => True; _ => False
+      | False => pure Nothing
+  let False = hasLoopBlockingOps fg | True => pure Nothing
+  Just (arena, body, nCap, rCap, uses, returns) <- openAccumArenaST fg | Nothing => pure Nothing
   Just (op, arms) <- selectArmsST arena basis uses returns fg.nodes (length body.args) fg.regions
     | Nothing => pure Nothing
   let initial = case basis of CountedResult => accumIdentityConst op; ObservedBase seed => seed
@@ -532,13 +537,8 @@ lowerBoolAccumInFnST layouts motion fg = do
       | False => pure Nothing
   let selfCalls = filter (\n => n.instr == InstCall fg.fnId) fg.nodes
   let True = not (null selfCalls) | False => pure Nothing
-  arena <- loadFnArenaST fg
-  Just body <- lookupRegionST arena fg.root | Nothing => pure Nothing
+  Just (arena, body, nCap, rCap, uses, returns) <- openAccumArenaST fg | Nothing => pure Nothing
   let arity = length body.args
-  nCap <- readSTRef arena.nextNode
-  rCap <- readSTRef arena.nextRgn
-  uses <- countNodeUsesTableST nCap fg.nodes
-  returns <- computeFnRetRgnsST arena.rgnMap fg.regions rCap
   Just (safe, canMove) <- moveAcrossCallST motion fg body | Nothing => pure Nothing
   let checkCall : UOpNode -> ST s (Maybe BoolArm)
       checkCall c = do
