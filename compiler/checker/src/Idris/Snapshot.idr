@@ -11,6 +11,7 @@ import Core.Env
 import Core.Normalise
 import Core.Normalise.Run
 import Core.Trace
+import Core.TTC
 import Core.TT.Binder
 import Core.TT.Term
 import Core.Value
@@ -20,6 +21,7 @@ import Idris.Error
 import Idris.Parser
 import Idris.ProcessIdr
 import Idris.REPL.Common
+import Idris.REPL.Opts
 import Idris.Syntax.TTC
 import Idris.Pretty
 
@@ -78,13 +80,17 @@ singleOverlaySnapshot : ModuleIdent -> String -> SourceBuf -> Maybe String -> So
 singleOverlaySnapshot ident path sb nk =
   MkSourceSnapshot (SortedMap.singleton ident (path, sb)) SortedSet.empty nk
 
-||| An immutable checked TTC image cached in memory for resident reuse.
+||| An immutable, already-verified checked TTC image cached in memory for
+||| resident reuse. Stores `CheckedTTC` directly so hits never re-hash bytes,
+||| and retains `warnings` so warning-bearing modules stay reusable.
 public export
 record CachedImage where
   constructor MkCachedImage
-  sourcePath   : String
-  image        : Binary
-  byteSize     : Nat
+  sourcePath : String
+  rawBytes   : Binary
+  verified   : CheckedTTC TTCHead ModuleFile
+  byteSize   : Nat
+  warnings   : List (FC, String)
 
 ||| Explicit lookup/insert hooks for a resident session's bounded image cache.
 public export
@@ -97,16 +103,40 @@ public export
 noMemoryCache : MemoryCacheHooks
 noMemoryCache = MkMemoryCacheHooks (\_, _ => pure Nothing) (\_, _, _ => pure ())
 
-||| How many modules a snapshot check elaborated, and took from the cache.
+||| How many modules a snapshot check elaborated, reused, denied reuse for,
+||| and the maximum ready DAG wave width observed.
 public export
 record CheckStats where
   constructor MkCheckStats
   modulesElaborated : Nat
   modulesReusedMem  : Nat
+  modulesReusedDisk : Nat
+  deniedReuse       : List (ModuleIdent, ReuseDenial)
+  maxReadyWidth     : Nat
 
 public export
 emptyCheckStats : CheckStats
-emptyCheckStats = MkCheckStats 0 0
+emptyCheckStats = MkCheckStats 0 0 0 [] 0
+
+||| Exact external filesystem and installed-package closure observed during
+||| one snapshot check, with full transitive `Found` origins and digests.
+public export
+record ObservedClosure where
+  constructor MkObservedClosure
+  localSources : List (ModuleIdent, String, Digest)
+  installed    : List (ModuleIdent, Found, Digest)
+
+public export
+emptyObservedClosure : ObservedClosure
+emptyObservedClosure = MkObservedClosure [] []
+
+||| Distinct local resolution states: tombstones never fall back to packages.
+public export
+data ResolvedSource
+  = FromOverlay String SourceBuf
+  | Tombstoned
+  | FromLocalDisk String SourceBuf
+  | AbsentLocally
 
 ||| Planned module in topological dependency order, holding the exact bytes
 ||| that were parsed for its header so elaboration never re-opens disk.
@@ -136,14 +166,22 @@ record Producer (0 images : Images) where
 SlotEntry : (0 images : Images) -> Type
 SlotEntry images = (Producer images, GlobalDef)
 
--- Slots are dense. Replacing a declaration reuses its slot, so the next
--- fresh ordinal is also the exact size of the frozen declaration world.
+-- Slots are dense and indexed once at freeze time. Replacing an incomplete
+-- declaration reuses its slot, so `next` is the exact size of the frozen world.
+-- Keeps `DeclHandle` monomorphic (`Int`) for two-host compilation while making
+-- module, local, own-function, leaf, and family+constructor lookups O(1)/O(log N).
 record SlotTable (0 images : Images) where
   constructor Slots
-  entries : IntMap (SlotEntry images)
-  names : NameMap Int
-  next : Nat
-  spines : IntMap ClosedTerm
+  entries        : IntMap (SlotEntry images)
+  names          : NameMap Int
+  byModule       : SortedMap ModuleIdent (List Int)
+  localSlots     : List Int
+  ownFnsByModule : SortedMap ModuleIdent (List Int)
+  byModLeaf      : SortedMap (ModuleIdent, String) (List Int)
+  families       : IntMap (ModuleIdent, List Int, List Int)
+  ctorOwner      : IntMap Int
+  next           : Nat
+  spines         : IntMap ClosedTerm
 
 export
 data CheckedWorld : Type where
@@ -519,28 +557,57 @@ resolveDeclaration w name = do
   Just (Right decl) <- resolveBinding w name | _ => pure Nothing
   pure (Just decl)
 
-collectMatching : (w : CheckedWorld) ->
-                  (ModuleIdent -> Found -> Bool) ->
-                  List (d : GlobalDef ** Declaration w d)
-collectMatching w keep = go (IntMap.toList (worldSlots w).entries) []
-  where
-    go : List (Int, SlotEntry (worldImages w)) ->
-         List (d : GlobalDef ** Declaration w d) ->
-         List (d : GlobalDef ** Declaration w d)
-    go [] acc = reverse acc
-    go ((slot, (p, _)) :: rest) acc =
-      if not (keep p.producer p.origin) then go rest acc
-      else case lookupSlot w slot of
-        Nothing => go rest acc
-        Just (d ** decl ** _) => go rest ((d ** decl) :: acc)
+||| Pre-indexed data-family membership derived once when freezing a `CheckedWorld`.
+public export
+record FamilyEntry (0 w : CheckedWorld) where
+  constructor MkFamilyEntry
+  tyConHandle : DeclHandle w
+  ownerModule : ModuleIdent
+  ctors       : List (DeclHandle w)
+  mutwith     : List (DeclHandle w)
+
+resolveSlots : (w : CheckedWorld) -> List Int -> List (d : GlobalDef ** Declaration w d)
+resolveSlots _ [] = []
+resolveSlots w (slot :: rest) =
+  case lookupSlot w slot of
+    Nothing => resolveSlots w rest
+    Just (d ** decl ** _) => (d ** decl) :: resolveSlots w rest
 
 export total
 moduleDeclarations : (w : CheckedWorld) -> ModuleIdent -> Core (List (d : GlobalDef ** Declaration w d))
-moduleDeclarations w target = pure (collectMatching w (\m, _ => m == target))
+moduleDeclarations w target =
+  pure (resolveSlots w (fromMaybe [] (SortedMap.lookup target (worldSlots w).byModule)))
 
 export total
 localDeclarations : (w : CheckedWorld) -> Core (List (d : GlobalDef ** Declaration w d))
-localDeclarations w = pure (collectMatching w (\_, f => case f of InBuild => True; _ => False))
+localDeclarations w = pure (resolveSlots w (worldSlots w).localSlots)
+
+||| User-written top-level `PMDef` declarations owned by `target` (indexed once at freeze).
+export total
+moduleOwnFunctions : (w : CheckedWorld) -> ModuleIdent -> Core (List (d : GlobalDef ** Declaration w d))
+moduleOwnFunctions w target =
+  pure (resolveSlots w (fromMaybe [] (SortedMap.lookup target (worldSlots w).ownFnsByModule)))
+
+||| O(1) lookup of a unique user declaration by `(module, leaf)` spelling in `w`.
+export total
+worldModuleDeclaration : (w : CheckedWorld) -> ModuleIdent -> String ->
+                         Core (Maybe (d : GlobalDef ** Declaration w d))
+worldModuleDeclaration w target leaf =
+  pure $ case fromMaybe [] (SortedMap.lookup (target, leaf) (worldSlots w).byModLeaf) of
+    [slot] => map (\(d ** decl ** _) => (d ** decl)) (lookupSlot w slot)
+    _ => Nothing
+
+||| O(1) lookup of a `TCon` family's owner module, constructors, and mutual siblings.
+export total
+worldFamily : (w : CheckedWorld) -> DeclHandle w -> Maybe (FamilyEntry w)
+worldFamily w h = do
+  (owner, ctors, muts) <- IntMap.lookup (getSlot h) (worldSlots w).families
+  pure (MkFamilyEntry h owner (map MkDeclHandle ctors) (map MkDeclHandle muts))
+
+||| O(1) lookup from a `DCon` handle to its owning `TCon` family handle.
+export total
+worldCtorFamily : (w : CheckedWorld) -> DeclHandle w -> Maybe (DeclHandle w)
+worldCtorFamily w h = MkDeclHandle <$> IntMap.lookup (getSlot h) (worldSlots w).ctorOwner
 
 public export total
 Reload : Maybe ModuleIdent -> Type
@@ -556,6 +623,7 @@ record CheckedSnapshot (result : Type) where
   -- Told while its own module's names and source were at hand.
   warnings     : List (FC, String)
   stats        : CheckStats
+  observed     : ObservedClosure
   reload       : Core result
 
 declarationNames : PDecl -> List (Name, FC)
@@ -580,28 +648,28 @@ resolveSnapshotSource : {auto c : Ref Ctxt Defs} ->
                         SourceSnapshot ->
                         Maybe FileName ->
                         ModuleIdent ->
-                        Core (Maybe (String, SourceBuf, Bool))
+                        Core ResolvedSource
 resolveSnapshotSource snap declaredPath ident =
   case SortedMap.lookup ident snap.overlays of
-    Just (p, sb) => pure (Just (p, sb, True))
+    Just (p, sb) => pure (FromOverlay p sb)
     Nothing =>
       if SortedSet.contains ident snap.deleted
-        then pure Nothing
+        then pure Tombstoned
         else do
           mPath <- case declaredPath of
                      Just p  => pure (the (Maybe String) (Just p))
                      Nothing => projectSource ident
           case mPath of
-            Nothing => pure Nothing
+            Nothing => pure AbsentLocally
             Just p => do
               Right sb <- coreLift (sourceFromFile p)
                 | Left err => throw (FileErr p err)
-              pure (Just (p, sb, False))
+              pure (FromLocalDisk p sb)
 
 ||| Walk the full local dependency graph starting from `roots` using one
 ||| snapshot resolver (overlays before disk), catching cycles and preserving
-||| exact header import order (including implicit `Prelude`). An import without
-||| a source is a package's; a root without one is missing.
+||| exact header import order (including implicit `Prelude`). A tombstoned
+||| import fails explicitly and never falls back to an installed package.
 export
 walkSnapshot : {auto c : Ref Ctxt Defs} ->
                {auto o : Ref ROpts REPLOpts} ->
@@ -627,13 +695,19 @@ walkSnapshot snap roots =
           let chain = takeWhile (/= ident) (mapMaybe active rest)
           in throw (GenericMsg loc ("Module imports form a cycle: " ++ joinBy " -> " (map show (ident :: reverse chain ++ [ident]))))
         Just (Declared file) => do
-          Just source <- resolveSnapshotSource snap file ident
-            | Nothing => throw (ModuleNotFound loc ident)
-          expand source
+          source <- resolveSnapshotSource snap file ident
+          case source of
+            FromOverlay path sb => expand (path, sb, True)
+            FromLocalDisk path sb => expand (path, sb, False)
+            Tombstoned => throw (ModuleNotFound loc ident)
+            AbsentLocally => throw (ModuleNotFound loc ident)
         Nothing => do
-          Just source <- resolveSnapshotSource snap Nothing ident
-            | Nothing => go rest (SortedMap.insert ident Settled seen) done
-          expand source
+          source <- resolveSnapshotSource snap Nothing ident
+          case source of
+            FromOverlay path sb => expand (path, sb, True)
+            FromLocalDisk path sb => expand (path, sb, False)
+            Tombstoned => throw (ModuleNotFound loc ident)
+            AbsentLocally => go rest (SortedMap.insert ident Settled seen) done
       where
         expand : (String, SourceBuf, Bool) -> Core (List PlannedMod)
         expand (path, sb, isOv) = do
@@ -642,58 +716,94 @@ walkSnapshot snap roots =
           go (map (\i => Discover i.loc i.path) header.imports ++ close :: rest)
              (SortedMap.insert ident Visiting seen) done
 
+-- Check whether a module referenced behind an installed package is shadowed
+-- by a local overlay, tombstone, or local source file in the snapshot.
+snapshotShadowCheck : {auto c : Ref Ctxt Defs} ->
+                      SourceSnapshot -> ModuleIdent -> Core (Maybe String)
+snapshotShadowCheck snap ident =
+  case SortedMap.lookup ident snap.overlays of
+    Just _ => pure (Just ("shadowed by in-memory overlay " ++ show ident))
+    Nothing =>
+      if SortedSet.contains ident snap.deleted
+        then pure (Just ("module " ++ show ident ++ " was deleted/tombstoned"))
+        else do
+          Just p <- projectSource ident | Nothing => pure Nothing
+          pure (Just ("shadowed by local source " ++ p))
+
 -- The same settlement table contains finished sources and the installed
 -- closure. Pending sources cannot be satisfied by an installed namesake.
-resolveDep : {auto c : Ref Ctxt Defs} -> Import -> Core (Import, Found, Digest)
-resolveDep imp = do
-  key <- installedKey imp.loc imp.path
+resolveDep : {auto c : Ref Ctxt Defs} -> SourceSnapshot -> Import -> Core (Import, Found, Digest)
+resolveDep snap imp = do
+  key <- installedKey (snapshotShadowCheck snap) imp.loc imp.path
   file <- settledFile (!(get Ctxt)).files imp.loc imp.path
   pure (imp, file.foundIn, key)
 
-combineNativeKeys : Maybe String -> Maybe String -> Maybe String
-combineNativeKeys Nothing b = b
-combineNativeKeys a Nothing = a
-combineNativeKeys (Just a) (Just b) =
-  Just (show (stringByteLength a) ++ ":" ++ a ++ "\0" ++ show (stringByteLength b) ++ ":" ++ b)
+resolveNativeKey : Maybe String -> Maybe String -> Core (Maybe String)
+resolveNativeKey Nothing b = pure b
+resolveNativeKey a Nothing = pure a
+resolveNativeKey (Just a) (Just b) =
+  if a == b then pure (Just a)
+  else throw (InternalError ("conflicting nativeSourceKey between snapshot and session: " ++ a ++ " vs " ++ b))
+
+computeReadyWaves : List PlannedMod -> List (List ModuleIdent)
+computeReadyWaves mods =
+  let localSet = SortedSet.fromList (map (.modIdent) mods)
+  in peel (length mods) localSet SortedSet.empty mods []
+  where
+    peel : Nat -> SortedSet ModuleIdent -> SortedSet ModuleIdent ->
+           List PlannedMod -> List (List ModuleIdent) -> List (List ModuleIdent)
+    peel Z _ _ _ acc = reverse acc
+    peel _ _ _ [] acc = reverse acc
+    peel (S k) localSet done rem acc =
+      let isReady = \m => all (\i => not (SortedSet.contains i.path localSet) || SortedSet.contains i.path done) m.modImports
+          (ready, rest) = partition isReady rem
+      in case ready of
+           [] => reverse (map (.modIdent) rem :: acc)
+           _ =>
+             let done' = foldl (\s, m => SortedSet.insert m.modIdent s) done ready
+             in peel k localSet done' rest (map (.modIdent) ready :: acc)
 
 Hit : Type
-Hit = (TTCSource, CheckedTTC TTCHead ModuleFile, CheckStats)
+Hit = (TTCSource, CheckedTTC TTCHead ModuleFile, List (FC, String), CheckStats)
 
-reuse : {auto c : Ref Ctxt Defs} -> SourceSnapshot -> PublishPolicy -> ObservableNeeds -> MemoryCacheHooks -> Bool ->
-        PlannedMod -> BuildKey -> List (ModuleIdent, Digest) -> String -> CheckStats -> Core (Maybe Hit)
-reuse snap policy obs cache root m key deps path st = do
-  False <- pure (root && (isJust obs.needGoals || obs.needDecls)) | True => pure Nothing
-  let hasOverlays = not (null (SortedMap.toList snap.overlays)) || not (null (Prelude.toList snap.deleted))
-  case !(cache.lookupImage m.modIdent key) of
-    Just img => do
-      let src = InSession img.sourcePath ({ loc := 0 } img.image)
-      -- Memory cache is strictly disposable: corrupt/stale bytes re-elaborate.
-      Just file <- verifyTTCSource (!(get Ctxt)).gamma.idents src | Nothing => pure Nothing
+-- Strict policy separation:
+-- - `PublishSessionOnly` consults only the in-memory `Verified` cache (zero
+--   silent disk leakage, zero KT128 re-hashing, replays stored warnings).
+-- - `PublishDisk` consults only the disk TTC artifact.
+reuse : {auto c : Ref Ctxt Defs} -> PublishPolicy -> ObservableNeeds -> MemoryCacheHooks -> Bool ->
+        PlannedMod -> BuildKey -> List (ModuleIdent, Digest) -> String -> CheckStats -> Core (ReuseOutcome Hit)
+reuse policy obs cache root m key deps path st = do
+  False <- pure (root && isJust obs.needGoals) | True => pure (MustElaborate DeniedRootGoals)
+  False <- pure (root && obs.needDecls) | True => pure (MustElaborate DeniedRootDecls)
+  case policy of
+    PublishSessionOnly =>
+      case !(cache.lookupImage m.modIdent key) of
+        Nothing => pure (MustElaborate DeniedNoArtifact)
+        Just img => do
+          let file = img.verified
+              hd = ttcHead file
+              src = InSession img.sourcePath ({ loc := 0 } img.rawBytes)
+          if hd.headKey /= buildKeyDigest key
+            then pure (MustElaborate (DeniedKeyMismatch HitMemory))
+            else do
+              when (hd.headDepDigests /= deps) $
+                throw (GenericMsg EmptyFC ("contradictory interface " ++ show m.modIdent ++
+                                           ": matching build key with mismatched dependency digests"))
+              let ws = if obs.needWarnings then img.warnings else []
+              pure (Reused HitMemory (src, file, ws, { modulesReusedMem $= S } st))
+    PublishDisk => do
+      Just file <- verifyTTCSource (!(get Ctxt)).gamma.idents (OnDisk path)
+        | Nothing => pure (MustElaborate DeniedNoArtifact)
       let hd = ttcHead file
-      if obs.needWarnings && hd.headHadWarnings then pure Nothing
-        else if hd.headKey /= buildKeyDigest key then pure Nothing
-        else accept src file ({ modulesReusedMem $= S } st)
-    Nothing => disk hasOverlays
-  where
-    accept : TTCSource -> CheckedTTC TTCHead ModuleFile -> CheckStats -> Core (Maybe Hit)
-    accept src file next = do
-      let hd = ttcHead file
-      when (hd.headKey == buildKeyDigest key && hd.headDepDigests /= deps) $
-        throw (GenericMsg EmptyFC ("contradictory interface " ++ show m.modIdent ++
-                                   ": matching build key with mismatched dependency digests"))
-      if hd.headKey /= buildKeyDigest key then pure Nothing
-        else pure (Just (src, file, next))
-
-    disk : Bool -> Core (Maybe Hit)
-    disk hasOverlays = do
-      let skipDisk = case policy of
-                       PublishDisk => False
-                       PublishSessionOnly => hasOverlays
-      False <- pure skipDisk | True => pure Nothing
-      Just file <- verifyTTCSource (!(get Ctxt)).gamma.idents (OnDisk path) | Nothing => pure Nothing
-      let hd = ttcHead file
-      if obs.needWarnings && hd.headHadWarnings then pure Nothing
-        else accept (OnDisk path) file st
+      if obs.needWarnings && hd.headHadWarnings
+        then pure (MustElaborate (DeniedWarningsNeeded HitDisk))
+        else if hd.headKey /= buildKeyDigest key
+          then pure (MustElaborate (DeniedKeyMismatch HitDisk))
+          else do
+            when (hd.headDepDigests /= deps) $
+              throw (GenericMsg EmptyFC ("contradictory interface " ++ show m.modIdent ++
+                                         ": matching build key with mismatched dependency digests"))
+            pure (Reused HitDisk (OnDisk path, file, [], { modulesReusedDisk $= S } st))
 
 -- Collect the complete transitive producer closure from `ready`, checking
 -- every `headDepDigests` edge against `settled` and `images`.
@@ -774,14 +884,71 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
       label = case defs.gamma.sessionTrace of
         TracerOff => const []
         _ => \m => [("module", show m)]
-  (slots, localSourcesRev) <- traceCore "checker.load_producers" "checker" [] $
-    foldC (loadProducer label files ids defs.gamma images) (Slots IntMap.empty NameMap.empty 0 IntMap.empty, []) rawClosure
-  let localSources = reverse localSourcesRev
+  let emptySlots : SlotTable images
+      emptySlots = Slots IntMap.empty NameMap.empty SortedMap.empty [] SortedMap.empty SortedMap.empty IntMap.empty IntMap.empty 0 IntMap.empty
+  (rawSlots, localSourcesRev) <- traceCore "checker.load_producers" "checker" [] $
+    foldC (loadProducer label files ids defs.gamma images) (emptySlots, []) rawClosure
+  let slots = finalizeSlotIndices rawSlots
+      localSources = reverse localSourcesRev
   issue rootKey images closure slots prims localSources defs.externalHoleSites
   where
     foldC : (a -> b -> Core a) -> a -> List b -> Core a
     foldC _ acc [] = pure acc
     foldC f acc (x :: xs) = do acc' <- f acc x; foldC f acc' xs
+
+    hasBodyOrHole : Def -> Bool
+    hasBodyOrHole None = False
+    hasBodyOrHole (TCon _ _ _ _ _ Nothing _) = False
+    hasBodyOrHole _ = True
+
+    pushListMap : Ord k => k -> v -> SortedMap k (List v) -> SortedMap k (List v)
+    pushListMap k v m = SortedMap.insert k (v :: fromMaybe [] (SortedMap.lookup k m)) m
+
+    leafOf : Name -> Maybe String
+    leafOf (NS _ (UN (Basic ident))) = Just ident.text
+    leafOf _ = Nothing
+
+    -- Build `families` and `ctorOwner` indices ONCE at freeze time from `TCon` slots.
+    finalizeSlotIndices : {0 imgs : Images} -> SlotTable imgs -> SlotTable imgs
+    finalizeSlotIndices table =
+      let (fams, cOwn) = foldl addFam (IntMap.empty, IntMap.empty) (IntMap.toList table.entries)
+      in { byModule $= map reverse
+         , localSlots $= reverse
+         , ownFnsByModule $= map reverse
+         , byModLeaf $= map reverse
+         , families := fams
+         , ctorOwner := cOwn } table
+      where
+        addFam : (IntMap (ModuleIdent, List Int, List Int), IntMap Int) ->
+                 (Int, SlotEntry imgs) ->
+                 (IntMap (ModuleIdent, List Int, List Int), IntMap Int)
+        addFam acc@(fams, cOwn) (slot, (p, gd)) = case gd.definition of
+          TCon _ _ _ _ ms (Just cs) _ =>
+            let ctorSlots = mapMaybe (\cn => NameMap.lookup cn table.names) cs
+                mutSlots = mapMaybe (\mn => NameMap.lookup mn table.names) ms
+                fams' = IntMap.insert slot (p.producer, ctorSlots, mutSlots) fams
+                cOwn' = foldl (\m, csSlot => IntMap.insert csSlot slot m) cOwn ctorSlots
+            in (fams', cOwn')
+          _ => acc
+
+    indexSlotMeta : {0 imgs : Images} -> Producer imgs -> Int -> GlobalDef -> Bool -> SlotTable imgs -> SlotTable imgs
+    indexSlotMeta owner i gd isNew table =
+      let byMod' = if isNew then pushListMap owner.producer i table.byModule else table.byModule
+          locals' = if not isNew then table.localSlots
+                    else case owner.origin of
+                           InBuild => i :: table.localSlots
+                           _ => table.localSlots
+          ownFns' = case (gd.definition, gd.belongsTo, gd.fullname) of
+                      (PMDef {}, OwnDefinition, NS _ (UN (Basic _))) =>
+                        if isNew || not (elem i (fromMaybe [] (SortedMap.lookup owner.producer table.ownFnsByModule)))
+                          then pushListMap owner.producer i table.ownFnsByModule
+                          else table.ownFnsByModule
+                      _ => table.ownFnsByModule
+          byLeaf' = if not isNew then table.byModLeaf
+                    else case leafOf gd.fullname of
+                           Just leaf => pushListMap (owner.producer, leaf) i table.byModLeaf
+                           Nothing => table.byModLeaf
+      in { byModule := byMod', localSlots := locals', ownFnsByModule := ownFns', byModLeaf := byLeaf' } table
 
     -- Constructor layouts and external ABIs must see the arrows behind
     -- aliases. Only open a hidden head, keeping the original declaration.
@@ -813,28 +980,28 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
           pure ({ spines $= IntMap.insert slot ty } table)
 
     insertDef : {0 imgs : Images} -> Context -> Producer imgs -> SlotTable imgs -> (Name, ContextEntry) -> Core (SlotTable imgs)
-    insertDef gam owner table@(Slots slots byName nextSlot spines) (nm, entry) = do
-      raw <- Core.Context.decode gam KeepsCoded entry
-      -- A layout is certified against this very constructor telescope after
-      -- the context is gone. Its references must name declarations, not slots.
-      gd0 <- case raw.definition of
-        DCon {} => do ty <- full gam raw.type
-                      pure ({ type := ty } raw)
-        _ => pure raw
-      let gd = maybe gd0 (\tot => { totality->isTerminating := tot } gd0) (NameMap.lookup nm gam.reachedVerdicts)
+    insertDef gam owner table@(Slots slots byName byMod locals ownFns byLeaf fams cOwn nextSlot spines) (nm, entry) = do
+      -- Pure, context-free decode: full names only (zero `Resolved i`), `FrozenBody` (zero `IORef`s).
+      gd <- Core.TTC.decodeFrozenEntry gam.sessionTrace entry
       case NameMap.lookup nm byName of
         Just existingSlot =>
           case IntMap.lookup existingSlot slots of
             Just (prev, existingGd) =>
-              if not (isDefined existingGd.definition) && isDefined gd.definition
-                then saveSpine existingSlot gd ({ entries := IntMap.insert existingSlot (owner, gd) slots } table)
-                else if isDefined existingGd.definition && isDefined gd.definition &&
+              if not (hasBodyOrHole existingGd.definition) && hasBodyOrHole gd.definition
+                then do
+                  let updated = indexSlotMeta owner existingSlot gd False ({ entries := IntMap.insert existingSlot (owner, gd) slots } table)
+                  saveSpine existingSlot gd updated
+                else if hasBodyOrHole existingGd.definition && hasBodyOrHole gd.definition &&
                         (prev.producer /= owner.producer || prev.digest /= owner.digest)
                   then throw (GenericMsg EmptyFC ("duplicate definition " ++ show nm ++ " across " ++ show prev.producer ++ " and " ++ show owner.producer))
                   else pure table
             Nothing => pure table
-        Nothing => let i : Int = cast nextSlot in
-          saveSpine i gd (Slots (IntMap.insert i (owner, gd) slots) (NameMap.insert nm i byName) (S nextSlot) spines)
+        Nothing =>
+          let i : Int = cast nextSlot
+              inserted = indexSlotMeta owner i gd True
+                           (Slots (IntMap.insert i (owner, gd) slots) (NameMap.insert nm i byName)
+                                  byMod locals ownFns byLeaf fams cOwn (S nextSlot) spines)
+          in saveSpine i gd inserted
 
     loadProducer : (ModuleIdent -> List (String, String)) ->
                    Ref Files ModuleFiles -> Ref Interned Idents -> Context -> (images : Images) ->
@@ -886,10 +1053,21 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
   pending <- traverse (\m => (\n => (n.number, the (Maybe Digest) Nothing)) <$> moduleNumber files m.modIdent) mods
   update Files @{files} { settled := fromList pending, found := empty, images := empty,
                          importsOf := empty, holders := empty, clashes := [] }
-  (decls, ws, stats) <- stepMods rootSet 1 totalMods mods [] [] emptyCheckStats
+  let waves = computeReadyWaves mods
+      maxW = foldl (\acc, w => max acc (length w)) 0 waves
+  chargeWork defs.gamma.sessionTrace { maxReadyWidth $= max maxW }
+  (decls, ws, stats) <- stepMods rootSet 1 totalMods mods [] [] ({ maxReadyWidth := maxW } emptyCheckStats)
   let deps = mapMaybe (\m => if Just m.modIdent == primaryRoot then Nothing else Just m.modFile) mods
   frozen <- get Files @{files}
-  pure (MkCheckedSnapshot deps decls mods ws stats (loadRoot primaryRoot defs.options defs.gamma.idents frozen))
+  localObs <- for (filter (not . fromOverlay) mods) $ \m => do
+    dig <- hashSourceBuf m.modFile m.modSource
+    pure (m.modIdent, m.modFile, dig)
+  let installedObs = mapMaybe (\(num, cf) => case cf.foundIn of
+                                InBuild => Nothing
+                                f => (\d => (cf.numbered.moduleName, f, d)) <$> join (IntMap.lookup num frozen.settled))
+                              (IntMap.toList frozen.found)
+      observed = MkObservedClosure localObs installedObs
+  pure (MkCheckedSnapshot deps decls mods ws stats observed (loadRoot primaryRoot defs.options defs.gamma.idents frozen))
   where
     stepMods : SortedSet ModuleIdent ->
                Nat -> Nat -> List PlannedMod ->
@@ -905,9 +1083,9 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
       let details = case defs0.gamma.sessionTrace of
                       TracerOff => []
                       _ => [("file", m.modFile)]
-      depEntries <- traceCore "checker.dependencies" "checker" details (traverse resolveDep m.modImports)
-      let effNativeKey = combineNativeKeys snap.nativeSourceKey defs0.options.session.nativeSourceKey
-          litCls  = classifyLitSource m.modFile
+      depEntries <- traceCore "checker.dependencies" "checker" details (traverse (resolveDep snap) m.modImports)
+      effNativeKey <- resolveNativeKey snap.nativeSourceKey defs0.options.session.nativeSourceKey
+      let litCls = classifyLitSource m.modFile
       bkey <- traceCore "checker.build_key" "checker" details $
                 computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries
       ttcFile <- moduleFileName m.modIdent "ttc"
@@ -920,13 +1098,18 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
             { found $= IntMap.insert slot.number (MkCheckedFile src InBuild slot)
             , images $= IntMap.insert slot.number image
             , settled $= IntMap.insert slot.number (Just (buildKeyDigest bkey)) }
-      hit <- traceCore "checker.reuse" "checker" details $
-               reuse snap policy obs memCache isRoot m bkey depDigs ttcFile st
-      case hit of
-        Just (src, file, next) => do
+      outcome <- traceCore "checker.reuse" "checker" details $
+                   reuse policy obs memCache isRoot m bkey depDigs ttcFile st
+      case outcome of
+        Reused hitSrc (src, file, replayedWs, next) => do
+          case hitSrc of
+            HitMemory => chargeWork defs0.gamma.sessionTrace { modulesReusedMem $= S }
+            HitDisk   => chargeWork defs0.gamma.sessionTrace { modulesReusedDisk $= S }
           settle src file
-          stepMods rootSet (S num) totalLen ms decls ws next
-        Nothing => do
+          stepMods rootSet (S num) totalLen ms decls (ws ++ replayedWs) next
+        MustElaborate why => do
+          chargeWork defs0.gamma.sessionTrace { deniedReuse $= S }
+          let stDenied = { deniedReuse $= ((m.modIdent, why) ::) } st
           resetContext (\_, _, _, _ => ()) ()
           u <- newRef UST initUState
           dl <- newRef DLY (the DelayedElabs [])
@@ -966,6 +1149,48 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
                   img <- buildSessionTTC syn bkey depDigs hadWarns
                   let src = InSession m.modFile img
                   verified <- traceCore "checker.ttc.verify" "checker" [] (openTTC defs0.gamma.idents src)
-                  memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img (cast img.used))
+                  memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img verified (cast img.used) told)
                   settle src verified
-              stepMods rootSet (S num) totalLen ms decls' (ws ++ told) ({ modulesElaborated $= S } st)
+              chargeWork defs0.gamma.sessionTrace { modulesElaborated $= S }
+              stepMods rootSet (S num) totalLen ms decls' (ws ++ told) ({ modulesElaborated $= S } stDenied)
+
+------------------------------------------------------------------------------
+-- Entry points (absorbed from deleted Idris.ModTree forwarding facade)
+------------------------------------------------------------------------------
+
+||| Check an editor buffer without publishing a TTC to disk or reloading the root.
+export
+checkSource : {auto c : Ref Ctxt Defs} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              {auto o : Ref ROpts REPLOpts} ->
+              Maybe GoalReporter -> ModuleIdent -> String -> SourceBuf -> Core (CheckedSnapshot CheckedWorld)
+checkSource reporter name file bytes = do
+  let snap = singleOverlaySnapshot name file bytes Nothing
+      obs  = MkObservableNeeds reporter True True
+  checkSnapshot snap PublishSessionOnly obs noMemoryCache (Just name) [(name, Just file)]
+
+||| Check every declared root in one snapshot walk, publishing verified TTCs
+||| atomically to disk under KT128 content build keys.
+export
+buildAll : {auto c : Ref Ctxt Defs} ->
+           {auto s : Ref Syn SyntaxInfo} ->
+           {auto o : Ref ROpts REPLOpts} ->
+           List (ModuleIdent, String) -> Core ()
+buildAll roots = do
+  let snap = emptySnapshot Nothing
+      obs  = MkObservableNeeds Nothing False True
+  ignore (checkSnapshot snap PublishDisk obs noMemoryCache Nothing (map (\(m, f) => (m, Just f)) roots))
+
+||| Check every declared module and reload only the entry point for lowering,
+||| even when the last module checked was unrelated to the program.
+export
+buildMain : {auto c : Ref Ctxt Defs} ->
+            {auto s : Ref Syn SyntaxInfo} ->
+            {auto o : Ref ROpts REPLOpts} ->
+            ModuleIdent -> String -> List (ModuleIdent, String) -> Core CheckedWorld
+buildMain entry file others = do
+  let snap = emptySnapshot Nothing
+      obs  = MkObservableNeeds Nothing False True
+      allRoots = map (\(m, f) => (m, Just f)) ((entry, file) :: others)
+  res <- checkSnapshot snap PublishDisk obs noMemoryCache (Just entry) allRoots
+  res.reload

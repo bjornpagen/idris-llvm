@@ -658,11 +658,14 @@ HasNames Pat where
 
 -- A stored case tree decoded, each term in the scope of the variables its
 -- alternatives bind.
-decodedTree : {0 args : Scope} -> StoredTree args -> CaseTree args
-decodedTree tree = runIdentity (traverseTerms Id decodeRoot tree.roots)
+decodedRoots : {0 args : Scope} -> CaseTree' Root args -> CaseTree args
+decodedRoots roots = runIdentity (traverseTerms Id decodeRoot roots)
   where
     decodeRoot : {0 vs : Scope} -> Root vs -> Identity (Term vs)
     decodeRoot {vs} r = Id (Stored.decode (mkSizeOf vs) r)
+
+decodedTree : {0 args : Scope} -> StoredTree args -> CaseTree args
+decodedTree tree = decodedRoots tree.roots
 
 ||| A pattern-matching definition's case tree, as `readTreeOf` reads it
 ||| from the definition's body: the live tree it holds, or the tree its
@@ -672,6 +675,7 @@ data TreeOf : Body args -> CaseTree args -> Type where
   PendingTreeOf : TreeOf (PendingCase tree clauses) tree
   LiveTreeOf : TreeOf (LiveBody tree clauses) tree
   StoredTreeOf : TreeOf (StoredBody roots clauses) (decodedTree roots)
+  FrozenTreeOf : TreeOf (FrozenBody roots clauses) (decodedRoots roots)
 
 export total
 0 treeOfUnique : {0 body : Body args} -> {0 t1, t2 : CaseTree args} ->
@@ -679,6 +683,7 @@ export total
 treeOfUnique PendingTreeOf PendingTreeOf = Refl
 treeOfUnique LiveTreeOf LiveTreeOf = Refl
 treeOfUnique StoredTreeOf StoredTreeOf = Refl
+treeOfUnique FrozenTreeOf FrozenTreeOf = Refl
 
 ||| A pattern-matching definition's case tree, with what it was read from:
 ||| every reader of a definition's case tree reads it here. Total, so that
@@ -688,6 +693,7 @@ readTreeOf : {args : Scope} -> (body : Body args) -> Core (Subset (CaseTree args
 readTreeOf (PendingCase tree _) = pure (Element tree PendingTreeOf)
 readTreeOf (LiveBody tree _) = pure (Element tree LiveTreeOf)
 readTreeOf (StoredBody roots _) = pure (Element (decodedTree roots) StoredTreeOf)
+readTreeOf (FrozenBody roots _) = pure (Element (decodedRoots roots) FrozenTreeOf)
 
 ||| A pattern-matching definition's case tree.
 export
@@ -712,20 +718,21 @@ export
 clauseSides : Clause -> (vs : Scope ** (Env Term vs, Term vs, Term vs))
 clauseSides (MkClause env lhs rhs _) = (_ ** (env, lhs, rhs))
 
+decodeStoredClause : (vs : Scope ** (Env Root vs, Root vs, Root vs)) ->
+                     (vs : Scope ** (Env Term vs, Term vs, Term vs))
+decodeStoredClause (vs ** (env, lhs, rhs))
+    = let s = mkSizeOf vs in
+          (vs ** (runIdentity (traverseEnv (\s', r => Id (Stored.decode s' r)) s env),
+                  Stored.decode s lhs, Stored.decode s rhs))
+
 ||| The clauses as checked, where the definition holds them: `Nothing` is a
 ||| stored definition whose file has none, never one without clauses.
 export
 clausesOf : Body args -> Maybe (List (vs : Scope ** (Env Term vs, Term vs, Term vs)))
 clausesOf (PendingCase _ cs) = Just (map clauseSides cs)
 clausesOf (LiveBody _ cs) = Just (map clauseSides cs)
-clausesOf (StoredBody _ cs) = map decodeClause <$> cs
-  where
-    decodeClause : (vs : Scope ** (Env Root vs, Root vs, Root vs)) ->
-                   (vs : Scope ** (Env Term vs, Term vs, Term vs))
-    decodeClause (vs ** (env, lhs, rhs))
-        = let s = mkSizeOf vs in
-              (vs ** (runIdentity (traverseEnv (\s', r => Id (Stored.decode s' r)) s env),
-                      Stored.decode s lhs, Stored.decode s rhs))
+clausesOf (StoredBody _ cs) = map decodeStoredClause <$> cs
+clausesOf (FrozenBody _ cs) = map decodeStoredClause <$> cs
 
 ||| What a walk of a definition's case tree makes of a leaf it reaches: its
 ||| right-hand side as a term in its own scope, the variables the walk
@@ -759,15 +766,22 @@ storedLeaf l
 storedLeafHead : {0 vs : Scope} -> StoredLeaf vs -> Core ResultHead
 storedLeafHead l = pure (storedHead l.root)
 
+frozenLeaf : {0 vs : Scope} -> Root vs -> Core (Term (vs ++ Scope.empty))
+frozenLeaf {vs} r = pure (ownScope (Stored.decode (mkSizeOf vs) r))
+
+frozenLeafHead : {0 vs : Scope} -> Root vs -> Core ResultHead
+frozenLeafHead r = pure (storedHead r)
+
 ||| A pattern-matching definition's case tree, given to a walk that reads
 ||| it: a live tree's leaf is its term as it is held; a stored tree's leaf
 ||| is decoded where a walk first reaches it, and kept, so only the leaves
 ||| a walk reaches are decoded, each once. A stored tree's slots are made
-||| the first time it is walked.
+||| the first time it is walked. A frozen tree decodes purely with no `IORef`.
 export
 walkTree : Body args -> ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> Core r) -> Core r
 walkTree (PendingCase ct _) k = k (MkLeaves liveLeaf liveHead) ct
 walkTree (LiveBody ct _) k = k (MkLeaves liveLeaf liveHead) ct
+walkTree (FrozenBody ct _) k = k (MkLeaves frozenLeaf frozenLeafHead) ct
 walkTree (StoredBody ct _) k
     = do leaves <- slotted ct
          k (MkLeaves storedLeaf storedLeafHead) leaves

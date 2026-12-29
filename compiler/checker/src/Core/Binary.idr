@@ -321,10 +321,11 @@ getSaveDefs scratch defs atotal = collect NameMap.empty (keys defs.toSave) []
 
 -- Stream finalized binary segments to a private sibling temp file and publish
 -- atomically via POSIX rename so aborted writes never leave a partial TTC on disk.
-writeSegmentsAtomic : (fname : String) -> List Binary -> IO (Either FileError ())
-writeSegmentsAtomic fname segs = do
+-- Includes a per-write nonce so concurrent workers sharing one PID never collide.
+writeSegmentsAtomic : (fname : String) -> (nonce : String) -> List Binary -> IO (Either FileError ())
+writeSegmentsAtomic fname nonce segs = do
   pid <- getPID
-  let tmp = fname ++ ".tmp." ++ show pid
+  let tmp = fname ++ ".tmp." ++ show pid ++ "." ++ nonce
   Right f <- openFile tmp WriteTruncate
     | Left err => pure (Left err)
   res <- writeAll f segs
@@ -431,7 +432,7 @@ writeToTTCWithKey extradata ttcFileName bkey depDigs hadWarnings
     = do log "ttc.write" 5 $ "Writing " ++ ttcFileName
          parts <- encodeTTCWithKey extradata bkey depDigs hadWarnings
          traceCore "checker.ttc.write" "checker" [] $ do
-           Right () <- coreLift $ writeSegmentsAtomic ttcFileName parts
+           Right () <- coreLift $ writeSegmentsAtomic ttcFileName (toHex (buildKeyDigest bkey)) parts
                  | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
            pure (OnDisk ttcFileName)
 

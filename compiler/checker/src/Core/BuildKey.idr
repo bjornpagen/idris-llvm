@@ -87,6 +87,7 @@ boolByte : Bool -> Bits8
 boolByte False = 0
 boolByte True  = 1
 
+export
 feedString : Hasher s -> String -> IO (Either String ())
 feedString h str = do
   let len = stringByteLength str
@@ -112,6 +113,7 @@ feedModuleIdent h m = do
       Right () <- feedString h p.text | Left err => pure (Left err)
       go ps
 
+export
 feedDigest : Hasher s -> Digest -> IO ()
 feedDigest h d =
   let (w0, w1, w2, w3) = toWordsLE d in do
@@ -120,6 +122,7 @@ feedDigest h d =
     updateU64LE h w2
     updateU64LE h w3
 
+export
 feedSourceBuf : Hasher s -> SourceBuf -> IO (Either String ())
 feedSourceBuf h sb = do
   let len = sourceLen sb
@@ -131,6 +134,20 @@ feedSourceBuf h sb = do
       update h sl
       pure (Right ())
 
+||| Content-addressed KT128 digest of a logical source buffer paired with its path.
+||| Fails explicitly on buffer/slice failure (never hashes empty fallback on OOM).
+export
+hashSourceBuf : String -> SourceBuf -> Core Digest
+hashSourceBuf path sb = do
+  (res, dig) <- coreLift $ withTtcInput $ \_, h => do
+    updateU8 h 0x51
+    Right () <- feedString h path | Left err => pure (Left err)
+    feedSourceBuf h sb
+  case res of
+    Left err => throw (InternalError err)
+    Right () => pure dig
+
+export
 feedOrigin : Hasher s -> Found -> IO (Either String ())
 feedOrigin h InBuild = updateU8 h 0x10 $> Right ()
 feedOrigin h (InPackage pkg) = do
@@ -191,6 +208,7 @@ computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = d
     updateU8 h 0x05
     updateU8 h (totalReqByte opts.totalReq)
     updateU8 h (boolByte opts.noprelude)
+    updateU8 h (boolByte opts.ignoreMissingPkg)
     updateU8 h (boolByte opts.warningsAsErrors)
     updateU8 h (boolByte opts.showShadowingWarning)
     -- 0x06: Verified Rust package binding key

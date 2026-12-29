@@ -79,7 +79,6 @@ modules =
     Idris.Elab.Implementation,
     Idris.Elab.Interface,
     Idris.Error,
-    Idris.ModTree,
     Idris.Package,
     Idris.Package.Types,
     Idris.Parser,

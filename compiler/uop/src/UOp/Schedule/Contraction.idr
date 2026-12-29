@@ -21,7 +21,6 @@ import Core.Options
 import Front
 import Front.Diag
 import Idris.Error
-import Idris.ModTree
 import Idris.Package.Types
 import Idris.REPL.Opts
 import Idris.Snapshot

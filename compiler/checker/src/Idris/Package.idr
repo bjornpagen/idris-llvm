@@ -25,7 +25,7 @@ import Libraries.Utils.Path
 
 import Idris.CommandLine
 import Idris.Error
-import Idris.ModTree
+import Idris.Snapshot
 import Idris.Pretty
 import Idris.ProcessIdr
 import Idris.REPL.Common
@@ -883,9 +883,10 @@ install pkg src ttcDir = do
       traverse_ (copyInterface new . fst) (packageModules pkg)
       writeFile (new ++ ".ipkg") (installedDesc pkg)
       sh """
-        N=\{escapeArg new}; O=$T.$(cat "$T" 2>/dev/null); /bin/mv -f "$N.ipkg" "${T%/*}/"\{escapeArg pkg.name}.ipkg || exit 1
-        if diff -r "$O" "$N" >/dev/null 2>&1; then /bin/rm -r "$N"; exit; fi
+        N=\{escapeArg new}; O=$T.$(cat "$T" 2>/dev/null); P="${T%/*}/"\{escapeArg pkg.name}.ipkg
+        if diff -r "$O" "$N" >/dev/null 2>&1 && diff "$P" "$N.ipkg" >/dev/null 2>&1; then /bin/rm -rf "$N" "$N.ipkg"; exit; fi
         printf %s "${N##*.}" > "$N.now" && /bin/mv -f "$N.now" "$T" || exit 1
+        /bin/mv -f "$N.ipkg" "$P" || exit 1
         /bin/mv "$O" "$O.old" 2>/dev/null && /bin/rm -rf "$O.old"; :
         """
     | Right _ => pure ()

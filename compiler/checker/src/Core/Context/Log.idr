@@ -149,13 +149,22 @@ measure tracer name category finish act = do
                  Right _ => False
   whenJust !(finish (end - start) failed) $ \details => do
     after <- coreLift (readIORef tracer.counters)
+    let optCounter : String -> Nat -> List (String, String)
+        optCounter k n = if n > 0 then [(k, show n)] else []
+        extra = optCounter "worldFreezeDecodes" (minus after.worldFreezeDecodes before.worldFreezeDecodes)
+             ++ optCounter "modulesElaborated" (minus after.modulesElaborated before.modulesElaborated)
+             ++ optCounter "modulesReusedMem" (minus after.modulesReusedMem before.modulesReusedMem)
+             ++ optCounter "modulesReusedDisk" (minus after.modulesReusedDisk before.modulesReusedDisk)
+             ++ optCounter "deniedReuse" (minus after.deniedReuse before.deniedReuse)
+             ++ optCounter "fencedStale" (minus after.fencedStale before.fencedStale)
+             ++ optCounter "maxReadyWidth" (if after.maxReadyWidth > before.maxReadyWidth then after.maxReadyWidth else 0)
     coreLift $ recordSpanUs tracer name category start end $
       [ ("searches", show (minus after.searches before.searches))
       , ("coverageTrees", show (minus after.coverageTrees before.coverageTrees))
       , ("typeDecodes", show (minus after.typeDecodes before.typeDecodes))
       , ("definitionRuns", show (minus after.definitionRuns before.definitionRuns))
       , ("constraintJoinWork", show (minus after.constraintJoinWork before.constraintJoinWork))
-      ] ++ (if failed then [("outcome", "throw")] else []) ++ details
+      ] ++ extra ++ (if failed then [("outcome", "throw")] else []) ++ details
   either throw pure result
 
 -- An action that outlives the checker needs only the session's trace.

@@ -13,15 +13,74 @@ record TraceSpan where
   constructor MkTraceSpan
   name    : String
   cat     : String
+  tid     : Nat
   startUs : Integer
   durUs   : Integer
   detail  : List (String, String)
+
+||| Where a snapshot cache hit came from.
+public export
+data ReuseHitSource = HitMemory | HitDisk
+
+export
+Show ReuseHitSource where
+  show HitMemory = "memory"
+  show HitDisk   = "disk"
+
+||| Typed reason why snapshot cache reuse was refused.
+public export
+data ReuseDenial
+  = DeniedRootGoals
+  | DeniedRootDecls
+  | DeniedWarningsNeeded ReuseHitSource
+  | DeniedOverlaySkipsDisk
+  | DeniedNoArtifact
+  | DeniedCorruptOrVersion ReuseHitSource
+  | DeniedKeyMismatch ReuseHitSource
+  | DeniedContradictoryDeps ReuseHitSource
+  | DeniedInputsChanged
+  | DeniedPolicyMismatch
+
+export
+Show ReuseDenial where
+  show DeniedRootGoals               = "root_goals"
+  show DeniedRootDecls               = "root_decls"
+  show (DeniedWarningsNeeded src)    = "warnings_needed_" ++ show src
+  show DeniedOverlaySkipsDisk        = "overlay_skips_disk"
+  show DeniedNoArtifact              = "no_artifact"
+  show (DeniedCorruptOrVersion src)  = "corrupt_or_version_" ++ show src
+  show (DeniedKeyMismatch src)       = "key_mismatch_" ++ show src
+  show (DeniedContradictoryDeps src) = "contradictory_deps_" ++ show src
+  show DeniedInputsChanged           = "inputs_changed"
+  show DeniedPolicyMismatch          = "policy_mismatch"
+
+||| Explicit cache reuse outcome carrying either the hit source or denial reason.
+public export
+data ReuseOutcome : Type -> Type where
+  Reused        : ReuseHitSource -> a -> ReuseOutcome a
+  MustElaborate : ReuseDenial -> ReuseOutcome a
+
+||| One topological ready wave over planned local modules.
+public export
+record ReadyWave where
+  constructor MkReadyWave
+  waveIndex        : Nat
+  readyWidth       : Nat
+  elaboratedInWave : Nat
+  reusedMemInWave  : Nat
+  reusedDiskInWave : Nat
 
 ||| Monotonic counts from the checker, shared across module resets.
 public export
 record WorkDone where
   constructor MkWorkDone
   searches, coverageTrees, typeDecodes, definitionRuns, constraintJoinWork : Nat
+  worldFreezeDecodes, modulesElaborated, modulesReusedMem, modulesReusedDisk : Nat
+  deniedReuse, fencedStale, cacheEvictions, sharedInFlightHits, maxReadyWidth : Nat
+
+public export
+zeroWorkDone : WorkDone
+zeroWorkDone = MkWorkDone 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 
 public export
 record ActiveTrace where
@@ -45,8 +104,12 @@ nowMicros = do
   pure (seconds t * 1000000 + div (nanoseconds t) 1000)
 
 export
-recordSpanUs : HasIO io => ActiveTrace -> String -> String -> Integer -> Integer -> List (String, String) -> io ()
-recordSpanUs (Recording _ originUs ref _) name cat t0 t1 detail =
+recordSpanTidUs : HasIO io => ActiveTrace -> Nat -> String -> String -> Integer -> Integer -> List (String, String) -> io ()
+recordSpanTidUs (Recording _ originUs ref _) tid name cat t0 t1 detail =
   let s = if t0 >= originUs then t0 - originUs else 0
       d = if t1 >= t0 then t1 - t0 else 0
-  in modifyIORef ref (MkTraceSpan name cat s d detail ::)
+  in modifyIORef ref (MkTraceSpan name cat tid s d detail ::)
+
+export
+recordSpanUs : HasIO io => ActiveTrace -> String -> String -> Integer -> Integer -> List (String, String) -> io ()
+recordSpanUs tr = recordSpanTidUs tr 1

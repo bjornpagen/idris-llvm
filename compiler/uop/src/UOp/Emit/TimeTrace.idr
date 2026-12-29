@@ -20,7 +20,7 @@ startTracer Nothing = pure TracerOff
 startTracer (Just path) = do
   t0 <- nowMicros
   ref <- newIORef (the (List TraceSpan) [])
-  counters <- newIORef (MkWorkDone 0 0 0 0 0)
+  counters <- newIORef zeroWorkDone
   pure (TracerOn (Recording path.text t0 ref counters))
 
 export
@@ -77,7 +77,7 @@ renderSpan sp =
   ++ "\",\"cat\":\"" ++ escapeJson sp.cat
   ++ "\",\"ph\":\"X\",\"ts\":" ++ show sp.startUs
   ++ ",\"dur\":" ++ show sp.durUs
-  ++ ",\"pid\":1,\"tid\":1"
+  ++ ",\"pid\":1,\"tid\":" ++ show sp.tid
   ++ renderArgs sp.detail ++ "}"
 
 public export
@@ -94,13 +94,30 @@ formatMs us =
 export
 finishTraceWith : HasIO io => TimeTracer -> Bool -> io ()
 finishTraceWith TracerOff _ = pure ()
-finishTraceWith (TracerOn (Recording path originUs ref _)) success = do
+finishTraceWith (TracerOn (Recording path originUs ref counters)) success = do
   tEnd <- nowMicros
   spans <- readIORef ref
+  w <- readIORef counters
   writeIORef ref []
   let totalUs = max 0 (tEnd - originUs)
       status = if success then "ok" else "error"
-      root = MkTraceSpan "total" "compiler" 0 totalUs [("status", status)]
+      root = MkTraceSpan "total" "compiler" 1 0 totalUs
+        [ ("status", status)
+        , ("searches", show w.searches)
+        , ("coverageTrees", show w.coverageTrees)
+        , ("typeDecodes", show w.typeDecodes)
+        , ("definitionRuns", show w.definitionRuns)
+        , ("constraintJoinWork", show w.constraintJoinWork)
+        , ("worldFreezeDecodes", show w.worldFreezeDecodes)
+        , ("modulesElaborated", show w.modulesElaborated)
+        , ("modulesReusedMem", show w.modulesReusedMem)
+        , ("modulesReusedDisk", show w.modulesReusedDisk)
+        , ("deniedReuse", show w.deniedReuse)
+        , ("fencedStale", show w.fencedStale)
+        , ("cacheEvictions", show w.cacheEvictions)
+        , ("sharedInFlightHits", show w.sharedInFlightHits)
+        , ("maxReadyWidth", show w.maxReadyWidth)
+        ]
       ordered = sortBy (\a,b => compare (a.startUs, b.durUs) (b.startUs, a.durUs)) spans
   res <- writeFile path (renderChromeTrace (root :: ordered))
   case res of

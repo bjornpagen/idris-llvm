@@ -151,6 +151,9 @@ data Body : Scoped where
     LiveBody : CaseTree args -> List Clause -> Body args
     StoredBody : StoredTree args -> Maybe (List (vs : Scope ** (Env Root vs, Root vs, Root vs))) ->
                  Body args
+    -- Pure, IORef-free frozen case tree for CheckedWorld (zero session slots, zero lazy caches).
+    FrozenBody : CaseTree' Root args -> Maybe (List (vs : Scope ** (Env Root vs, Root vs, Root vs))) ->
+                 Body args
 
 public export
 data Def : Type where
@@ -234,6 +237,7 @@ Show Def where
       showBody (PendingCase ct _) = show ct
       showBody (LiveBody ct _) = show ct
       showBody (StoredBody ct _) = showTree showRoot ct.roots
+      showBody (FrozenBody ct _) = showTree showRoot ct
   show (DCon t a nt)
       = "DataCon " ++ show t ++ " " ++ show a
            ++ maybe "" (\n => " (newtype by " ++ show n ++ ")") nt

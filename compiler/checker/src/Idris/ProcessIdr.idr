@@ -95,11 +95,16 @@ finishHoles
              ignore $ addDef (Resolved i) ({ type := ty } def)
          setNS ns
 
--- Pending local modules and active ancestors cannot be satisfied by a
--- same-named installed module. Only a fully checked closure gets a digest.
+-- Pending local modules, active ancestors, and modules shadowed or tombstoned
+-- by a source snapshot cannot be satisfied by a same-named installed module.
+-- Only a fully checked closure gets a digest.
 export
-installedKey : {auto c : Ref Ctxt Defs} -> FC -> ModuleIdent -> Core Digest
-installedKey loc ident = do
+installedKey : {auto c : Ref Ctxt Defs} ->
+               (shadowCheck : ModuleIdent -> Core (Maybe String)) ->
+               FC -> ModuleIdent -> Core Digest
+installedKey shadowCheck loc ident = do
+  Nothing <- shadowCheck ident
+    | Just why => throw (GenericMsg loc ("stale interface " ++ show ident ++ ": " ++ why))
   defs <- get Ctxt
   m <- moduleNumber defs.files ident
   let settle = \key => update Files @{defs.files} { settled $= insert m.number key }
@@ -113,7 +118,7 @@ installedKey loc ident = do
       update Files @{defs.files} { found $= insert m.number checked, images $= insert m.number file }
       settle Nothing
       for_ (ttcHead file).headDepDigests $ \(child, expected) => do
-        actual <- installedKey loc child
+        actual <- installedKey shadowCheck loc child
         unless (actual == expected) $
           throw (GenericMsg loc ("stale interface " ++ show ident ++ ": dependency " ++
                                  show child ++ " changed; rebuild dependent package"))

@@ -629,9 +629,17 @@ record ReadIn where
   inContext : Context
   resolving : IOArray Name
 
-||| A name a writer wrote by `writeFull`, as the context resolves it.
-refName : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Name
-refName r = resolvedName r.inContext r.resolving ids !nameNumber
+||| Whether a definition is decoded into a mutable session context (with
+||| session-local `Resolved` slots and lazy `StoredTree` `IORef`s) or into a
+||| pure, immutable `CheckedWorld` (full names only, `FrozenBody`).
+data ReadMode
+  = ReadInContext ReadIn
+  | ReadFrozen TimeTracer
+
+||| A name a writer wrote by `writeFull`, as the reader resolves it.
+refName : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core Name
+refName (ReadInContext r) = resolvedName r.inContext r.resolving ids !nameNumber
+refName (ReadFrozen _) = tableName ids <$> nameNumber
 
 ||| A held metavariable must still denote the same declaration. A name
 ||| alone cannot repair a lost or reused position in a substitution.
@@ -646,8 +654,11 @@ metaName gam x (Just i) = do
 ||| A metavariable's name and entry as a reader reads them: the name the
 ||| file holds, and the entry the context resolves it to, or none, where a
 ||| decode refers to it by that name (`Core.TT.Stored`).
-readMeta : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core (Name, Maybe Int)
-readMeta r
+readMeta : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core (Name, Maybe Int)
+readMeta (ReadFrozen _) = do
+  k <- nameNumber
+  pure (tableName ids k, Nothing)
+readMeta (ReadInContext r)
     = do k <- nameNumber
          let x = tableName ids k
          case !(resolvedName r.inContext r.resolving ids k) of
@@ -730,7 +741,7 @@ writeNode gam own (SErased Impossible) = tag 11
 writeNode gam own (SErased (Dotted t)) = do tag 12; writeChild own t
 writeNode gam own (SType u) = do tag 13; writeFull gam u
 
-readNode : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Linked -> Core (NodeOf Linked)
+readNode : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core Linked -> Core (NodeOf Linked)
 readNode r child
     = case !getTag of
            0 => do l <- readIsLet; idx <- getNatural; pure (SLocal l idx)
@@ -802,7 +813,7 @@ record Arena where
   places : Places
 
 -- The nodes from id `own` up, each linked to its children as it is read.
-readNodes : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> IOArray Linked ->
+readNodes : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> IOArray Linked ->
             (locCount, left : Nat) -> (own : Int) -> Core ()
 readNodes r made locCount Z own = pure ()
 readNodes r made locCount (S left) own
@@ -814,7 +825,7 @@ readNodes r made locCount (S left) own
 ||| A definition's arena, as `writeArena` writes it: its references
 ||| resolved in the reader's context and each node linked to its children as
 ||| its nodes are read, and each distinct location made once.
-readArena : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Arena
+readArena : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core Arena
 readArena r
     = do n <- getNatural
          fits "Arena" n
@@ -909,7 +920,7 @@ mutual
 
 mutual
   total
-  readTreeRoot : {vars : _} -> {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
+  readTreeRoot : {vars : _} -> {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Arena ->
                  SizeOf vars -> (n : Nat) -> Core (CaseTree' Root vars)
   readTreeRoot r a s n
       = do t <- getTag
@@ -929,7 +940,7 @@ mutual
                      _ => corrupt "CaseTree"
 
   total
-  readAltsRoot : {vars : _} -> {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
+  readAltsRoot : {vars : _} -> {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Arena ->
                  SizeOf vars -> (count : Nat) -> List (CaseAlt' Root vars) ->
                  (n : Nat) -> Core (List (CaseAlt' Root vars))
   readAltsRoot r a s Z acc _ = pure (reverse acc)
@@ -938,7 +949,7 @@ mutual
            readAltsRoot r a s k (alt :: acc) n
 
   total
-  readAltRoot : {vars : _} -> {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
+  readAltRoot : {vars : _} -> {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Arena ->
                 SizeOf vars -> (n : Nat) -> Core (CaseAlt' Root vars)
   readAltRoot r a s n
       = do t <- getTag
@@ -990,7 +1001,7 @@ writePartial gam (BadPath xs n)
 writePartial gam (RecPath xs)
     = do tag 3; putNatural (length xs); traverse_ (\(fc, x) => do toBuf fc; writeFull gam x) xs
 
-readPartial : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core PartialReason
+readPartial : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core PartialReason
 readPartial r
     = case !getTag of
            0 => pure NotStrictlyPositive
@@ -1011,7 +1022,7 @@ writeTerminating gam Unchecked = tag 0
 writeTerminating gam IsTerminating = tag 1
 writeTerminating gam (NotTerminating p) = do tag 2; writePartial gam p
 
-readTerminating : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Terminating
+readTerminating : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core Terminating
 readTerminating r
     = case !getTag of
            0 => pure Unchecked
@@ -1032,7 +1043,7 @@ writeCovering gam IsCoveringAt = tag 0
 writeCovering gam (MissingCasesAt ts) = do tag 1; putNatural (length ts); traverse_ writePos ts
 writeCovering gam (NonCoveringCallAt ns) = do tag 2; putNatural (length ns); traverse_ (writeFull gam) ns
 
-readCovering : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core Covering
+readCovering : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Arena -> Core Covering
 readCovering r a
     = case !getTag of
            0 => pure IsCovering
@@ -1058,7 +1069,7 @@ writeFlag gam (NaturalPrimitive (x ** c))
     = do tag 12; toBuf x
          ignore (traverseConstructors Core.pure Core.(<*>) (\n => Core.map (const n) (writeFull gam n)) c)
 
-readFlag : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core DefFlag
+readFlag : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core DefFlag
 readFlag r
     = case !getTag of
            2 => pure Inline
@@ -1085,7 +1096,7 @@ readFlag r
 writeCall : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> SCCall -> Core ()
 writeCall gam c = do writeFull gam (fnCall c); toBuf (fnArgs c); toBuf (fnLoc c)
 
-readCall : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core SCCall
+readCall : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core SCCall
 readCall r = [| MkSCCall (refName r) fromBuf fromBuf |]
 
 ------------------------------------------------------------------------------
@@ -1150,7 +1161,7 @@ frozenDefinition gam _ ImpBind = pure (pure (tag 9))
 frozenDefinition gam _ Context.Delayed = pure (pure (tag 10))
 frozenDefinition gam _ (UniverseLevel i) = pure (pure (do tag 11; toBuf i))
 
-readDefinition : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core Def
+readDefinition : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Arena -> Core Def
 readDefinition r a
     = case !getTag of
            0 => pure None
@@ -1162,8 +1173,12 @@ readDefinition r a
                               0 => pure Nothing
                               1 => Just <$> readCounted (readClauseRoot a)
                               _ => corrupt "Clauses"
-                   slots <- coreLift (newIORef Nothing)
-                   pure (PMDef pi args (StoredBody (MkStoredTree ct slots) cs))
+                   case r of
+                     ReadInContext _ => do
+                       slots <- coreLift (newIORef Nothing)
+                       pure (PMDef pi args (StoredBody (MkStoredTree ct slots) cs))
+                     ReadFrozen _ =>
+                       pure (PMDef pi args (FrozenBody ct cs))
            2 => ExternDef <$> fromBuf
            3 => [| ForeignDef fromBuf fromBuf |]
            4 => [| DCon fromBuf fromBuf fromBuf |]
@@ -1202,7 +1217,7 @@ writeBelonging : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Belo
 writeBelonging gam OwnDefinition = tag 0
 writeBelonging gam (BlockOf owner) = do tag 1; writeFull gam owner
 
-readBelonging : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Belonging
+readBelonging : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core Belonging
 readBelonging r
     = case !getTag of
            0 => pure OwnDefinition
@@ -1248,14 +1263,16 @@ writeGlobal gam gdef
 ||| they are read, its type decoded here, once, since nearly every lookup
 ||| reads it, and every other term a root of the arena, decoded where it is
 ||| read.
-readGlobal : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core GlobalDef
+readGlobal : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core GlobalDef
 readGlobal r
     = do loc <- fromBuf
          mul <- fromBuf
          name <- fromBuf
          a <- readArena r
          ty <- Stored.decode zero <$> readRoot a zero
-         chargeWork r.inContext.sessionTrace { typeDecodes $= S }
+         case r of
+           ReadInContext ctx => chargeWork ctx.inContext.sessionTrace { typeDecodes $= S }
+           ReadFrozen tr => chargeWork tr { typeDecodes $= S, worldFreezeDecodes $= S }
          refs <- case !getTag of
                       0 => pure Nothing
                       1 => Just <$> readCounted [| MkPair (refName r) (fromBuf {a = RefUse}) |]
@@ -1283,7 +1300,7 @@ readGlobal r
 -- while inside a speculative branch.
 Core.Context.readBinding gam kept (Coded (MkFileOrigin m key tables _) name bin)
     = do names <- namesOfFile gam m tables
-         def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (MkReadIn gam names))
+         def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (ReadInContext (MkReadIn gam names)))
          unless (name == def.fullname) (corrupt "TTC definition identity")
          let binding = the (Either GlobalDef LoadedDef) (Right ((m.moduleName, key), def))
          case kept of
@@ -1294,3 +1311,14 @@ Core.Context.readBinding gam kept (Coded (MkFileOrigin m key tables _) name bin)
               KeepsCoded => pure ()
          pure binding
 Core.Context.readBinding _ _ (Decoded binding) = pure binding
+
+||| Decode a TTC entry purely into a `GlobalDef` for an immutable `CheckedWorld`:
+||| all cross-declaration references keep their full names (zero `Resolved i`
+||| slots), and `PMDef`s use `FrozenBody` (zero `StoredTree` `IORef`s).
+export
+decodeFrozenEntry : TimeTracer -> ContextEntry -> Core GlobalDef
+decodeFrozenEntry tracer (Coded (MkFileOrigin _ _ tables _) name bin)
+    = do def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (ReadFrozen tracer))
+         unless (name == def.fullname) (corrupt "TTC definition identity")
+         pure def
+decodeFrozenEntry _ (Decoded binding) = pure (either id snd binding)

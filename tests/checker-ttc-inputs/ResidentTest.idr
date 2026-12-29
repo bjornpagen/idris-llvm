@@ -7,6 +7,8 @@ import Core.Binary
 import Core.BuildKey
 import Core.Context
 import Core.Core
+import Core.Unify
+import Core.UnifyState
 import Idris.Package.Types
 import Core.Name.Namespace
 import Core.Options
@@ -172,7 +174,8 @@ main = do
       openProj = \s, sc => ok (projectOpen s workDir Nothing (Just pkgRoot) [] sc [("Main", Just (srcPath "Main"))])
       chk = \s, v, mw => ok (runCore (snapshotCheck s v mw))
       await = \s, v, r => ok (runCore (awaitRevision s v r))
-      deliv = \s, v, ep, r, sn => deliverCheckedDiagnostics {io = IO} s v ep r sn CovComplete SortedMap.empty SortedSet.empty
+      prep = \s, v, mw => ok (runCore (prepareCheck s v mw))
+      comm = \s, ep, p => ok (runCore (commitCheck s ep p))
       isNotOwner, isUnknownView, isInvalidWaiter : ResidentError -> Bool
       isNotOwner (ErrNotViewOwner _ _) = True
       isNotOwner _                     = False
@@ -249,21 +252,22 @@ main = do
   require (affComp.coverage == CovPartialAffected && elem "ModB" affComp.payload && elem "Main" affComp.payload && not (elem "Shared" affComp.payload))
           "complete graph affected-modules mismatch"
 
-  -- 4. Reverse completion order, stale apply r2 before r1, wrong-snapshot & stale epoch fencing
+  -- 4. Reverse completion order, stale apply r2 before r1, wrong-epoch & stale-generation fencing
   logEntries <- exportReplayLog svc
-  rA3 <- editA [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")]
-  Left (ErrStaleEpoch _ _) <- deliv svc vidA (vAEnv.epoch + 999) rA2.revision "bad-ep"
+  pStaleA <- prep svc vidA Nothing
+  Left (ErrStaleEpoch _ _) <- runCore (commitCheck svc (pendingEpoch pStaleA + 999) pStaleA)
     | _ => die "FAIL: expected ErrStaleEpoch"
-  fenced <- ok (deliv svc vidA vAEnv.epoch 1 "stale-snap")
-  fBadSnap <- ok (deliv svc vidA vAEnv.epoch rA3.revision "wrong-snap")
-  require (fenced.coverage == CovStaleFenced && fenced.revision == rA2.revision && fenced.snapshot == rA2.snapshot
-           && fenced.snapshot /= rA3.snapshot && fBadSnap.coverage == CovStaleFenced && isNil !(pollSubscription svc vidA subA))
-          "reverse completion order or wrong snapshot was not fenced!"
+  rA3 <- editA [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")]
+  fenced <- comm svc (pendingEpoch pStaleA) pStaleA
+  require (fenced.coverage == CovStaleFenced && fenced.revision == rA3.revision
+           && fenced.snapshot == rA3.snapshot && isNil !(pollSubscription svc vidA subA))
+          "reverse completion order was not fenced!"
   vUnch <- ok (viewOpen svc pid 1004)
   subU <- (.payload) <$> ok (subscribe svc vUnch.payload)
-  rU1 <- ok (applyBatch svc vUnch.payload 1004 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")])
+  _ <- ok (applyBatch svc vUnch.payload 1004 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")])
+  pU1 <- prep svc vUnch.payload Nothing
   rU2 <- ok (applyBatch svc vUnch.payload 1004 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 2")])
-  fR1 <- ok (deliv svc vUnch.payload vUnch.epoch rU1.revision rU1.snapshot)
+  fR1 <- comm svc (pendingEpoch pU1) pU1
   require (fR1.coverage == CovStaleFenced && fR1.revision == rU2.revision && isNil !(pollSubscription svc vUnch.payload subU)) "apply r2 before r1 fenced"
   chkU2 <- await svc vUnch.payload rU2.revision
   require (chkU2.coverage == CovComplete && chkU2.revision == rU2.revision && chkU2.snapshot == rU2.snapshot) "await r2 after fenced r1"
@@ -353,15 +357,13 @@ main = do
   chkReplay <- chk svcTight vtEnv.payload Nothing
   tightRet <- retainedStats svcTight
   require (chkReplay.snapshot == chkA2.snapshot && isNil (fst chkReplay.payload).active && tightRet.evictions >= 3 && not (tightRet.cachedModules >= 2)) "replay/evict"
-  ack <- ok (deliv svcTight vtEnv.payload vtEnv.epoch 2 chkReplay.snapshot)
-  require (ack.coverage == CovComplete && (!(retainedStats svcTight)).subscriberEvents == 1) "replay must only acknowledge"
   _ <- chk svcTight vtEnv.payload Nothing
-  rT3 <- ok (applyBatch svcTight vtEnv.payload 3001 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")])
-  _ <- chk svcTight vtEnv.payload Nothing
+  _ <- ok (applyBatch svcTight vtEnv.payload 3001 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")])
+  pT3 <- prep svcTight vtEnv.payload Nothing
+  rT3 <- comm svcTight (pendingEpoch pT3) pT3
   rT4 <- ok (applyBatch svcTight vtEnv.payload 3001 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 2 + 0")])
-  fT3 <- ok (deliv svcTight vtEnv.payload vtEnv.epoch rT3.revision rT3.snapshot)
-  fT4Bad <- ok (deliv svcTight vtEnv.payload vtEnv.epoch rT4.revision "wrong-snap")
-  require (fT3.coverage == CovStaleFenced && fT4Bad.coverage == CovStaleFenced) "stale or wrong-snap not fenced on tight view"
+  fT3 <- comm svcTight (pendingEpoch pT3) pT3
+  require (fT3.coverage == CovStaleFenced) "stale prepareCheck not fenced on tight view"
   _ <- chk svcTight vtEnv.payload Nothing
   [ovEv, nextEv] <- pollSubscription svcTight vtEnv.payload subT.payload | evs => die ("FAIL(resident): overflow len=" ++ show (length evs))
   require (ovEv.coverage == CovRefusedCapacity && ovEv.revision == 3 && ovEv.snapshot == rT3.snapshot
@@ -392,15 +394,16 @@ main = do
   keyP <- ok (snapshotCacheKey svcP vP)
   (wPre, _) <- ok (registerWaiter svcP vP keyP)
   require ((!(retainedStats svcP)).activeWaiters == 1) "waiter registered before replacement"
+  pPreAwait <- prep svcP vP Nothing
   installVer v2Ttc deepTtc
   expectErr "unknown waiter" isInvalidWaiter (runCore (snapshotCheck svcP vP (Just 999999)))
   require ((!(retainedStats svcP)).activeWaiters == 1) "invalid caller detached the owner's waiter"
-  fPreAwait <- ok (deliv svcP vP vPEnv.epoch 0 aw1.snapshot)
+  fPreAwait <- comm svcP (pendingEpoch pPreAwait) pPreAwait
   require (fPreAwait.coverage == CovStaleFenced && isNil !(pollSubscription svcP vP subP) && (!(retainedStats svcP)).activeWaiters == 0) "pre-await stale fenced"
   expectErr "detached pre-await waiter rejected" isInvalidWaiter (runCore (snapshotCheck svcP vP (Just wPre)))
   _ <- ok (registerWaiter svcP vP keyP)
   aw2 <- await svcP vP 0
-  fPostAwait <- ok (deliv svcP vP vPEnv.epoch 0 aw1.snapshot)
+  fPostAwait <- comm svcP (pendingEpoch pPreAwait) pPreAwait
   require (aw2.coverage == CovComplete && aw2.snapshot /= aw1.snapshot && (snd aw2.payload).modulesElaborated >= 1
            && (snd aw2.payload).modulesReusedMem == 0 && (!(retainedStats svcP)).activeWaiters == 0 && fPostAwait.coverage == CovStaleFenced) "depth>16 replaced TTC"
   copyFile (v1Ttc ++ "/Obs.ttc") (deepTtc ++ "/Obs.ttc")
@@ -426,16 +429,94 @@ main = do
   require (awBack.coverage == CovComplete && awBack.snapshot /= aw1.snapshot && awBack.snapshot /= awDisk.snapshot) "two sources on disk under one snapshot"
   _ <- ok (applyBatch svcP vP 5001 [EditPut "Client" (cDir ++ "/Client.idr")
              (unlines ["module Client", "import Obs", "useObs : V", "useObs = B"])])
-  bad <- await svcP vP 1
+  -- Two real producers into one owner: P1 prepares failure on stale v1 package,
+  -- package upgrades to v2 and P2 commits CovComplete; late commit of P1 MUST
+  -- be fenced as CovStaleFenced and preserve P2's diagnostics and live waiters.
+  pBad <- prep svcP vP Nothing
+  bad <- comm svcP (pendingEpoch pBad) pBad
   installVer v2Ttc deepTtc
   good <- await svcP vP 1
   _ <- pollSubscription svcP vP subP
-  late <- ok (deliverCheckedDiagnostics svcP vP bad.epoch bad.revision bad.snapshot bad.coverage SortedMap.empty
-                (SortedSet.fromList (fst bad.payload).active))
+  late <- comm svcP (pendingEpoch pBad) pBad
   require (bad.coverage == CovExpandedIncompleteGraph && good.coverage == CovComplete && bad.snapshot /= good.snapshot
            && not (isNil (fst good.payload).cleared) && late.coverage == CovStaleFenced
            && isNil !(pollSubscription svcP vP subP)) "old package error republished after coherent repair"
+  -- 8b. Adversarial GOAL-A2 checks: .lidr shadowing, EditDelete tombstone over
+  --     installed namesake, local overlay behind installed dep, restored-bytes
+  --     failure determinism, line-shifted same-message failure, new private %hint,
+  --     body change under stable signature, and two-worker union cycle via A1.
+  let advDir = workDir ++ "/adv_a2"
+  ignore (createDir advDir)
+  writeStr (advDir ++ "/Obs.idr") (unlines ["module Obs", "public export", "x : Nat", "x = 1"])
+  writeStr (advDir ++ "/Client.idr") (unlines ["module Client", "import Obs", "public export", "checkX : x = 1", "checkX = Refl"])
+  svcAdv <- newResidentService (MkResidentLimits 4 8 16 16777216 16 16 65536)
+  pAdv <- ok (projectOpen svcAdv advDir Nothing Nothing [] scopeNoPrel [("Client", Just (advDir ++ "/Client.idr"))])
+  vAdv <- (.payload) <$> ok (viewOpen svcAdv pAdv.payload 6001)
+  advOk <- await svcAdv vAdv 0
+  require (advOk.coverage == CovComplete) "adv base check"
+  -- (i) .lidr literate shadowing .idr must invalidate cache hit
+  writeStr (advDir ++ "/Obs.lidr") (unlines ["> module Obs", "> public export", "> x : Nat", "> x = 2"])
+  advShadow <- await svcAdv vAdv 0
+  require (advShadow.coverage == CovExpandedIncompleteGraph && advShadow.snapshot /= advOk.snapshot) ".lidr shadow missed"
+  ignore (removeFile (advDir ++ "/Obs.lidr"))
+  -- (ii) EditDelete tombstone over installed Obs must fail (never fall back to package)
+  _ <- ok (applyBatch svcP vP 5001 [EditDelete "Obs"])
+  tombRes <- chk svcP vP Nothing
+  require (tombRes.coverage == CovExpandedIncompleteGraph && not (isNil (fst tombRes.payload).added)) "EditDelete fell back to installed Obs"
+  -- (iii) Local overlay behind installed transitive dep (Client -> Obs (installed) -> Seq (EditPut))
+  _ <- ok (applyBatch svcP vP 5001 [EditPut "Seq" (cDir ++ "/Seq.idr") "module Seq\npublic export\ndata V = A | B | C\n"])
+  ovTrans <- chk svcP vP Nothing
+  require (ovTrans.coverage == CovExpandedIncompleteGraph) "local overlay behind installed transitive dep not caught"
   _ <- ok (release svcP vP 5001)
+  -- (iv) Restored bytes across failures: Fail E1 -> Fail E2 -> Restore E1 => identical snapshotId
+  let errSrc = \pad, rhs => unlines (["module Client", "import Obs"] ++ replicate pad "" ++ ["bad : x = " ++ rhs, "bad = Refl"])
+  writeStr (advDir ++ "/Client.idr") (errSrc 0 "2")
+  fE1 <- await svcAdv vAdv 0
+  writeStr (advDir ++ "/Client.idr") (errSrc 5 "2")
+  fE1Shift <- await svcAdv vAdv 0
+  require (fE1.coverage == CovExpandedIncompleteGraph && fE1Shift.coverage == CovExpandedIncompleteGraph
+           && fE1.snapshot /= fE1Shift.snapshot) "line-shifted same-message error collided on snapshotId"
+  writeStr (advDir ++ "/Client.idr") (errSrc 0 "2")
+  fE1Back <- await svcAdv vAdv 0
+  require (fE1Back.snapshot == fE1.snapshot) "restored failure bytes produced different snapshotId"
+  -- (v) New private %hint after cached indirect-hint search invalidates answer
+  writeStr (advDir ++ "/HintBase.idr") (unlines ["module HintBase", "public export", "interface Base a where", "  baseVal : Nat",
+                                                  "public export", "interface Base a => Sub a where", "  subVal : Nat",
+                                                  "public export", "Sub Nat where", "  subVal = 1"])
+  writeStr (advDir ++ "/Client.idr") (unlines ["module Client", "import HintBase", "public export",
+                                               "useBase : Nat", "useBase = baseVal {a = Nat}",
+                                               "public export", "okHint : useBase = 1", "okHint = Refl"])
+  h1 <- await svcAdv vAdv 0
+  require (h1.coverage == CovComplete) "indirect hint base check"
+  writeStr (advDir ++ "/Client.idr") (unlines ["module Client", "import HintBase", "private %hint", "localBase : Base Nat", "localBase = MkBase 2",
+                                               "public export", "useBase : Nat", "useBase = baseVal {a = Nat}",
+                                               "public export", "okHint : useBase = 1", "okHint = Refl"])
+  h2 <- await svcAdv vAdv 0
+  require (h2.coverage == CovExpandedIncompleteGraph && h2.snapshot /= h1.snapshot) "new private %hint after miss did not invalidate"
+  -- (vi) Changed body under stable signature: type-only vs proof-reduction
+  writeStr (advDir ++ "/Obs.idr") (unlines ["module Obs", "public export", "val : Nat", "val = 4"])
+  writeStr (advDir ++ "/Client.idr") (unlines ["module Client", "import Obs", "public export", "eq4 : val = 4", "eq4 = Refl"])
+  b1 <- await svcAdv vAdv 0
+  require (b1.coverage == CovComplete) "body=4 proof check"
+  writeStr (advDir ++ "/Obs.idr") (unlines ["module Obs", "public export", "val : Nat", "val = 5"])
+  b2 <- await svcAdv vAdv 0
+  require (b2.coverage == CovExpandedIncompleteGraph) "body=5 under stable signature did not invalidate proof"
+  _ <- ok (release svcAdv vAdv 6001)
+  -- (vii) Two-worker disjoint-write union cycle refused by A1's Core.Unify.validateGroupDelta
+  runCore $ do
+    c <- newRef Ctxt !initDefs
+    u <- newRef UST initUState
+    na <- intern "cycA"
+    nb <- intern "cycB"
+    let tyNat = PrimVal EmptyFC (PrT IntegerType)
+    (ia, _) <- newMeta EmptyFC top Env.empty (MN na 0) tyNat (Hole 0 Inference) True
+    (ib, _) <- newMeta EmptyFC top Env.empty (MN nb 0) tyNat (Hole 0 Inference) True
+    ep <- currentEpoch
+    let d1 = MkSolutionDelta ia [ib] [ib] [] False
+        d2 = MkSolutionDelta ib [ia] [ia] [] False
+    Left _ <- validateGroupDelta (MkGroupDelta ep [d1, d2])
+      | Right () => coreLift (die "FAIL(resident): two-worker union cycle was admitted!")
+    pure ()
 
   -- 9. Release views WITH live sole and shared in-flight waiters -> must reclaim waiters immediately!
   soleKey <- ok (snapshotCacheKey svc vidAB)

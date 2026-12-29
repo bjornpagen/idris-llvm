@@ -27,7 +27,7 @@ import Front.Lower.Call
 import Front.Lower.State
 import Front.Prims.Hooks
 import Idris.Error
-import Idris.ModTree
+import Idris.Snapshot
 import Idris.Package
 import Idris.Package.Types
 import Idris.REPL.Common
@@ -229,7 +229,7 @@ compileFile tracer inputs product inputPath buildDir = freshChecker tracer Error
         Right bytes <- coreLift (sourceFromFile inputPath) | Left err => throw (FileErr inputPath err)
         (w ** (api, _)) <- loadContract mainMod inputPath bytes
         pure (w ** Library api)
-      MainProgram => map (\w => (w ** Program)) (Idris.ModTree.buildMain mainMod inputPath [])
+      MainProgram => map (\w => (w ** Program)) (Idris.Snapshot.buildMain mainMod inputPath [])
     lowerSource inputs inputPath entry)
     (\err => Left <$> errorToRefusal inputs.options err)
 

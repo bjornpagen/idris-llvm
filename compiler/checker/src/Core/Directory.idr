@@ -5,6 +5,7 @@ module Core.Directory
 import Core.Binary
 import Core.Context.Log
 import Core.Options
+import Data.String
 
 import Idris.Package.Types
 
@@ -54,8 +55,17 @@ export
 addPackageDir : {auto c : Ref Ctxt Defs} -> PackageDir -> Core ()
 addPackageDir pkg =
   do let at = pkg.dir </> show ttcVersion
-     ttc <- either (const at) (concat . (at ::) . map ("." ++) . filter (/= "") . snd) <$> coreLift (readFilePage 0 (limit 1) at)
+     ttc <- either (const at) (concat . (at ::) . map ("." ++) . filter (/= "") . map trim . snd) <$> coreLift (readFilePage 0 (limit 1) at)
      update Ctxt { options->dirs->package_dirs $= ((pkg, ttc) ::) . filter (\p => (fst p).dir /= pkg.dir) }
+
+||| Whether two `Found` origins denote the same build dir, package install, or extra dir.
+export
+sameFound : Found -> Found -> Bool
+sameFound InBuild InBuild = True
+sameFound (InPackage p) (InPackage q) =
+  p.name == q.name && p.version == q.version && p.dir == q.dir
+sameFound (InExtraDir a) (InExtraDir b) = a == b
+sameFound _ _ = False
 
 -- The directories an installed module's TTC is searched for in, each with
 -- what finding one there says of it.
@@ -136,15 +146,19 @@ installedFile loc ns m = do
     checkSame : CheckedFile -> Digest -> List CheckedFile -> Core ()
     checkSame _ _ [] = pure ()
     checkSame first d0 (cand :: more) =
-      if sourcePath first.file == sourcePath cand.file
+      if sourcePath first.file == sourcePath cand.file && sameFound first.foundIn cand.foundIn
         then checkSame first d0 more
-        else do
-          dc <- fileDigest cand.file
-          if dc == d0
-            then checkSame first d0 more
-            else throw (GenericMsg loc ("ambiguous installed module " ++ show ns ++
-                                        ": found in both " ++ sourcePath first.file ++
-                                        " and " ++ sourcePath cand.file))
+        else if not (sameFound first.foundIn cand.foundIn)
+          then throw (GenericMsg loc ("ambiguous installed module " ++ show ns ++
+                                      ": found in distinct origins " ++ sourcePath first.file ++
+                                      " and " ++ sourcePath cand.file))
+          else do
+            dc <- fileDigest cand.file
+            if dc == d0
+              then checkSame first d0 more
+              else throw (GenericMsg loc ("ambiguous installed module " ++ show ns ++
+                                          ": found in both " ++ sourcePath first.file ++
+                                          " and " ++ sourcePath cand.file))
 
     collectFound : String -> List (String, Found) -> List CheckedFile -> Core (List CheckedFile)
     collectFound _ [] acc = pure (reverse acc)
