@@ -59,6 +59,8 @@ struct CallMetrics {
   uint64_t kernels_skipped_empty = 0;
   uint64_t cpu_waits = 0;
   double compile_ms = 0.0;
+  double h2d_ms = 0.0;
+  double d2h_ms = 0.0;
   double gpu_completed_ms = 0.0;
   double gpu_start_s = 0.0;
   double gpu_end_s = 0.0;

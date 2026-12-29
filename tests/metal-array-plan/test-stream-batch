@@ -49,7 +49,7 @@ def view(n,access,columns=4,offset=0):
 
 def kernel(name,code,modes,scratch=0,fp=0):
     args = [dict(kind=1,dtype=1,access=x,align=4) for x in modes]
-    return dict(entry=name,code=code,fp=fp,features=0,schedule='strict',width=32,
+    return dict(entry=name,code=b'#pragma clang fp contract(off)\n'+code,fp=fp,features=0,schedule='strict',width=32,
                 static=0,dynamic=scratch,regs=0,params=args)
 
 def dispatch(i,k,args,dynamic=False):
@@ -83,13 +83,14 @@ def run(cmd,code=0,reason=''):
     r = subprocess.run([runner,*cmd],capture_output=True,text=True,timeout=30)
     assert r.returncode==code and reason in r.stderr,(cmd,r.returncode,r.stderr)
     if code:
+        assert '[receipt] phase=execute' not in r.stdout
         assert '[call ' not in r.stdout and Path('keep').read_bytes()==b'sentinel'
     return r.stdout
 
 def warm(log,n,allocations,compiles,weight,dispatches):
     assert '[batch] count=%d total_gpu_ms='%n in log and 'total_wall_ms=' in log
     lines=[s for s in log.splitlines() if s.startswith('[call ')]
-    assert len(lines)==n
+    assert len(lines)==log.count('[receipt] phase=execute ')==n
     for i,line in enumerate(lines):
         assert line.startswith('[call %d] allocs=%d '%(i+1,0 if i else allocations)),line
         assert 'compiles=%d '%(0 if i else compiles) in line
@@ -164,6 +165,7 @@ for j,f in enumerate(['a','b']):
 log=run(p1+common+stream+['--stream-out','y=quiet','--prepare','--quiet'])
 assert Path('quiet').read_bytes()==Path('a').read_bytes()
 assert '[prepare] allocs=7 ' in log and '[batch] count=8 ' in log and '[call ' not in log
+assert '[receipt]' not in log
 assert 'total_allocs=0 total_compiles=0 total_weight_xfer=16 ' in log
 
 with open('batch','w') as f:
@@ -253,8 +255,7 @@ run(two_args+['--output','a=keep','--output','b=same-identity'],1,'duplicate --o
 os.link('no-dispatch.gpup','same-plan')
 run(two_args+['--output','a=same-plan'],1,'duplicate --output')
 run(seal('exports.gpup',plan([],[],[],[],[])),1,'missing output export')
-subprocess.run(['./decode',gpup.hash(b'#pragma clang fp contract(off)\n'+code).hex()],
-               check=True,timeout=20)
+subprocess.run(['./decode',gpup.hash(ks[0]['code']).hex()],check=True,timeout=20)
 data=[i*2.0+j*0.5-3 for i in range(4) for j in range(4)]
 Path('dagin').write_bytes(floats(data))
 args3=['--stream-in','x=dagin','--stream-out','y=dagout','--count','4']
@@ -382,7 +383,10 @@ for table,index,change,reason in [
     ('dispatches',1,dict(args=[4,3,6,5,0,1<<36]),'unused high scalar bits'),
     ('kernels',0,dict(fp=4),'invalid numerical policy'),
     ('kernels',0,dict(width=64),'SIMD width'),
-    ('kernels',1,dict(code=b'invalid metal'),'why=shader_compile_failed'),
+    ('kernels',1,dict(code=b'#pragma clang fp contract(off)\ninvalid metal'),'why=shader_compile_failed'),
+    ('kernels',0,dict(code=code),'invalid Metal source directive'),
+    ('kernels',0,dict(code=b'// #pragma clang fp contract(off)\n'+code),'invalid Metal source directive'),
+    ('kernels',0,dict(code=code+b'\n#pragma clang fp contract(off)\n'),'invalid Metal source directive'),
     ('kernels',0,dict(code=b'#pragma clang fp contract(on)\n'+code),'invalid Metal source directive'),
     ('kernels',0,dict(dynamic=32768*2),'why=threadgroup_exceeded'),
     ('exports',1,dict(view=5),'duplicate'),
@@ -422,7 +426,10 @@ for change in [dict(family=19,profile=2),dict(profile=0),dict(family=21),dict(pr
     q.update(change)
     reject(q,'wrong GPU profile')
 run(p1[:2],2,'--expect-plan')
-run(p1[:-1]+['0'*64],1,'untrusted')
+for opt in ('--expect-plan','--expect-requests','--expect-build'):
+    for invalid in ('0'*64,'A'*64):
+        run((p1[:2] if opt=='--expect-plan' else p1)+[opt,invalid],2,opt)
+run(p1[:-1]+[('2' if p1[-1][0]=='1' else '1')+p1[-1][1:]],1,'untrusted')
 run(p1+['--expect-plan',p1[-1]],2,'incomplete option')
 run(['--array','two.gpup'],2,'incomplete option')
 raw=Path('two.gpup').read_bytes()

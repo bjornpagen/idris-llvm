@@ -15,7 +15,9 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -67,7 +69,10 @@ void printCallMetrics(std::string_view label, const CallMetrics& m) {
             << " skipped_empty=" << m.kernels_skipped_empty << " cpu_waits=" << m.cpu_waits
             << " dispatch_ordinal=" << m.dispatch_ordinal
             << " compile_ms=" << std::fixed << std::setprecision(3) << m.compile_ms
-            << " gpu_ms=" << m.gpu_completed_ms << " wall_ms=" << m.host_wall_ms
+            << " h2d_ms=" << m.h2d_ms
+            << " gpu_ms=" << m.gpu_completed_ms
+            << " d2h_ms=" << m.d2h_ms
+            << " wall_ms=" << m.host_wall_ms
             << " gpu_start_s=" << std::setprecision(6) << m.gpu_start_s
             << " gpu_end_s=" << m.gpu_end_s
             << " phys_footprint=" << std::setprecision(2) << toMiB(m.phys_footprint_bytes)
@@ -87,9 +92,13 @@ void printBatchSummary(const BatchSummary& s) {
 
 bool isHex64(std::string_view sv) {
   if (sv.size() != 64u) return false;
-  return std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-  });
+  bool nonzero = false;
+  for (char c : sv) {
+    const auto uc = static_cast<unsigned char>(c);
+    if (!((uc >= '0' && uc <= '9') || (uc >= 'a' && uc <= 'f'))) return false;
+    if (uc != '0') nonzero = true;
+  }
+  return nonzero;
 }
 
 constexpr uint64_t kFnvOffset64 = 0xcbf29ce484222325ULL;
@@ -114,37 +123,49 @@ uint64_t hashNamedBuffers(std::vector<NamedBytes> items) {
   uint64_t h = kFnvOffset64;
   for (const auto& item : items) {
     h = fnvU64LE(h, static_cast<uint64_t>(item.id.size()));
-    for (unsigned char c : item.id) h = fnvByte(h, static_cast<uint8_t>(c));
+    for (char c : item.id) h = fnvByte(h, static_cast<uint8_t>(static_cast<unsigned char>(c)));
     h = fnvU64LE(h, static_cast<uint64_t>(item.data.size()));
     for (uint8_t b : item.data) h = fnvByte(h, b);
   }
   return h;
 }
 
-void printReceipt(std::string_view phase, const DeviceInfo& d, const ValidatedPlan& plan,
-                  std::string_view expect_plan, const CallMetrics& m, size_t outputs_dl,
-                  size_t outputs_total, uint64_t inputs_hash, uint64_t outputs_hash) {
-  std::cout << "[receipt] phase=" << phase
-            << " target=" << (d.target ? d.target : "unsupported")
-            << " registry_id=0x" << std::hex << d.registry_id << std::dec
-            << " plan=" << expect_plan
-            << " requests=" << plan.requestsDigest()
-            << " build=" << plan.buildDigest()
-            << " dispatch_ordinal=" << m.dispatch_ordinal
-            << " dispatches=" << m.kernel_dispatches
-            << " skipped_empty=" << m.kernels_skipped_empty
-            << " gpu_start_s=" << std::fixed << std::setprecision(6) << m.gpu_start_s
-            << " gpu_end_s=" << m.gpu_end_s
-            << " gpu_ms=" << std::setprecision(3) << m.gpu_completed_ms
-            << " wall_ms=" << m.host_wall_ms
-            << " h2d=" << m.host_to_device_bytes
-            << " d2h=" << m.device_to_host_bytes
-            << " allocs=" << m.allocations_made
-            << " compiles=" << m.compilations_made
-            << " outputs=" << outputs_dl << "/" << outputs_total
-            << " inputs_hash=0x" << std::hex << std::setw(16) << std::setfill('0') << inputs_hash
-            << " outputs_hash=0x" << std::setw(16) << std::setfill('0') << outputs_hash
-            << std::setfill(' ') << std::dec << "\n";
+uint8_t planGrantCode(const ValidatedPlan& plan) {
+  uint8_t code = 0;
+  for (const auto& k : plan.kernels()) code |= plan.program(k).numeric;
+  return code;
+}
+
+std::string formatReceipt(std::string_view phase, const DeviceInfo& d, const ValidatedPlan& plan,
+                          std::string_view expect_plan, const CallMetrics& m, size_t outputs_dl,
+                          size_t outputs_total, uint64_t inputs_hash, uint64_t outputs_hash) {
+  std::ostringstream os;
+  os << "[receipt] phase=" << phase
+     << " target=" << (d.target ? d.target : "unsupported")
+     << " registry_id=0x" << std::hex << d.registry_id << std::dec
+     << " plan=" << expect_plan
+     << " requests=" << plan.requestsDigest()
+     << " build=" << plan.buildDigest()
+     << " grant=" << static_cast<unsigned>(planGrantCode(plan))
+     << " dispatch_ordinal=" << m.dispatch_ordinal
+     << " dispatches=" << m.kernel_dispatches
+     << " skipped_empty=" << m.kernels_skipped_empty
+     << " gpu_start_s=" << std::fixed << std::setprecision(6) << m.gpu_start_s
+     << " gpu_end_s=" << m.gpu_end_s
+     << " compile_ms=" << std::setprecision(3) << m.compile_ms
+     << " h2d_ms=" << m.h2d_ms
+     << " gpu_ms=" << m.gpu_completed_ms
+     << " d2h_ms=" << m.d2h_ms
+     << " wall_ms=" << m.host_wall_ms
+     << " h2d=" << m.host_to_device_bytes
+     << " d2h=" << m.device_to_host_bytes
+     << " allocs=" << m.allocations_made
+     << " compiles=" << m.compilations_made
+     << " outputs=" << outputs_dl << "/" << outputs_total
+     << " inputs_hash=0x" << std::hex << std::setw(16) << std::setfill('0') << inputs_hash
+     << " outputs_hash=0x" << std::setw(16) << std::setfill('0') << outputs_hash
+     << std::setfill(' ') << std::dec << "\n";
+  return os.str();
 }
 
 std::optional<std::pair<std::string_view, std::string_view>> splitEq(std::string_view sv) {
@@ -259,9 +280,23 @@ class Results {
   }
   int publish() {
     for (auto& [_, s] : slots) if (!s.finish()) return 1;
+    // An exchange keeps the previous file in the slot until the batch commits.
+    std::vector<Slot*> published;
     for (auto& [_, s] : slots) if (!s.tmp.empty()) {
-      if (renamex_np(s.tmp.c_str(), s.path.c_str(), s.fresh ? RENAME_EXCL : 0)) return 1;
-      s.tmp.clear();
+      if (renamex_np(s.tmp.c_str(), s.path.c_str(), s.fresh ? RENAME_EXCL : RENAME_SWAP)) {
+        for (auto it = published.rbegin(); it != published.rend(); ++it) {
+          auto& prev = **it;
+          if (prev.fresh) {
+            if (unlink(prev.path.c_str())) failMsg("cannot undo output " + prev.path.string());
+          } else if (renamex_np(prev.tmp.c_str(), prev.path.c_str(), RENAME_SWAP)) {
+            failMsg("cannot restore " + prev.path.string() + ", original retained at " + prev.tmp);
+            prev.tmp.clear();
+          }
+        }
+        return 1;
+      }
+      if (s.fresh) s.tmp.clear();
+      published.push_back(&s);
     }
     return 0;
   }
@@ -342,9 +377,9 @@ int run(int argc, char** argv) {
   if (stream_mode && !stream_count) return usageErr("--stream-in/--stream-out requires --count N");
   if (stream_mode && cli_sin.empty() && cli_sout.empty()) return usageErr("--count requires at least one --stream-in or --stream-out");
   if (!plan_path || !expected) { printUsage(argv[0]); return usageErr("require --plan and trusted --expect-plan"); }
-  if (!isHex64(*expected)) return usageErr("--expect-plan must be exactly 64 hex characters");
-  if (expected_req && !isHex64(*expected_req)) return usageErr("--expect-requests must be non-empty 64 hex characters");
-  if (expected_build && !isHex64(*expected_build)) return usageErr("--expect-build must be non-empty 64 hex characters");
+  if (!isHex64(*expected)) return usageErr("--expect-plan must be 64 lowercase non-zero hex characters");
+  if (expected_req && !isHex64(*expected_req)) return usageErr("--expect-requests must be 64 lowercase non-zero hex characters");
+  if (expected_build && !isHex64(*expected_build)) return usageErr("--expect-build must be 64 lowercase non-zero hex characters");
 
   auto vp = readPlan(*plan_path, *expected, expected_req.value_or(""), expected_build.value_or(""));
   if (!vp) return fatal(vp.error());
@@ -442,7 +477,7 @@ int run(int argc, char** argv) {
     if (!m) failMsg("fatal: " + formatError(m.error()));
     else {
       printCallMetrics("prepare", *m);
-      printReceipt("prepare", sess.deviceInfo(), sess.plan(), *expected, *m, 0, total_caller_outputs, 0ULL, 0ULL);
+      if (!quiet) std::cout << formatReceipt("prepare", sess.deviceInfo(), sess.plan(), *expected, *m, 0, total_caller_outputs, 0ULL, 0ULL);
     }
     return m.has_value();
   };
@@ -460,6 +495,20 @@ int run(int argc, char** argv) {
     dst.push_back({idx, buf});
   };
   BatchSummary summary;
+  // Keep streaming memory bounded. No execution receipt precedes its output.
+  std::unique_ptr<FILE, decltype(&fclose)> receipts(quiet ? nullptr : tmpfile(), fclose);
+  if (!quiet && !receipts) return failMsg("cannot stage execution receipts");
+  auto commit = [&](const std::vector<bool>* mask = nullptr) {
+    if (receipts && fseek(receipts.get(), 0, SEEK_SET)) return failMsg("cannot rewind receipts");
+    if (finishOutputs(mask)) return 1;
+    if (receipts) {
+      char buf[8192];
+      while (size_t n = fread(buf, 1, sizeof buf, receipts.get()))
+        std::cout.write(buf, static_cast<std::streamsize>(n));
+      if (ferror(receipts.get()) || !std::cout) return failMsg("cannot deliver receipts");
+    }
+    return 0;
+  };
   auto execOne = [&](const CallInputs& ci, const std::string& label) {
     const auto m = sess.execute(ci);
     if (!m) { failMsg("fatal: " + label + ": " + formatError(m.error())); return false; }
@@ -483,8 +532,9 @@ int run(int argc, char** argv) {
       const uint64_t outputs_hash = hashNamedBuffers(std::move(out_bufs));
 
       printCallMetrics(label, *m);
-      printReceipt("execute", sess.deviceInfo(), sess.plan(), *expected, *m,
-                   ci.caller_outputs.size(), total_caller_outputs, inputs_hash, outputs_hash);
+      if (fputs(formatReceipt("execute", sess.deviceInfo(), sess.plan(), *expected, *m,
+                              ci.caller_outputs.size(), total_caller_outputs, inputs_hash, outputs_hash).c_str(),
+                receipts.get()) < 0) return false;
     }
     return true;
   };
@@ -540,7 +590,7 @@ int run(int argc, char** argv) {
       for (const auto& s : souts) if (!results.write(s.path, s.buf, true)) return 1;
     }
     summary.total_wall_ms = elapsedMs(t0);
-    if (finishOutputs()) return 1;
+    if (commit()) return 1;
     if (stream_mode) printBatchSummary(summary);
     return 0;
   }
@@ -622,7 +672,7 @@ int run(int argc, char** argv) {
     if (!execOne(ci, "call " + std::to_string(i + 1u))) return 1;
     for (const auto& [idx, path] : mi.outputs) if (!results.write(path, item_out[idx])) return 1;
   }
-  if (finishOutputs(&used_def)) return 1;
+  if (commit(&used_def)) return 1;
   summary.total_wall_ms = elapsedMs(t0);
   printBatchSummary(summary);
   return 0;

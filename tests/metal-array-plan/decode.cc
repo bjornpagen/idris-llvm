@@ -80,15 +80,12 @@ int main(int argc,char** argv) {
     assert(!ValidatedPlan::decode(bomb,authorize(bomb),"."));
     if (plan->kernels().empty()) continue;
     const auto& program = plan->program(plan->kernels().front());
-    constexpr std::string_view prefix = "#pragma clang fp contract(off)\n";
-    assert(program.source.starts_with(prefix));
     if (std::string_view(name)=="two.gpup") assert(program.digest==argv[1]);
-    const auto emitted = std::string_view(program.source).substr(prefix.size());
-    const auto at = bytes.find(emitted);
+    const auto at = bytes.find(program.source);
     assert(at != std::string::npos);
     bytes[at] ^= 1;
     assert(!ValidatedPlan::decode(bytes,authorize(bytes),"."));
-    assert(bytes[at] != emitted.front());
+    assert(bytes[at] != program.source.front());
   }
 
   constexpr int family[] = {16,-1,21,22,-1,26,27,28}; // -1: a retired profile

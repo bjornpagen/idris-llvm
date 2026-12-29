@@ -87,11 +87,6 @@ int main(int argc, char** argv) {
   if (productFor(checked->profile())->language != 1)
     return offline(*checked) ? 0 : fail("PTX diagnostics, assembly or ELF check failed");
 #ifdef __APPLE__
-  for (const auto& k : checked->kernels()) {
-    const auto& code = checked->program(k).source;
-    if (checked->profile() == Profile::M2Max && (code.contains("metal_tensor") || code.contains("mpp::")))
-      return fail("M2 cannot authorize cooperative tensors");
-  }
   auto session = MetalSession::create(std::move(*checked));
   if (!session) return fail(formatError(session.error()));
   auto ready = session->prepare();

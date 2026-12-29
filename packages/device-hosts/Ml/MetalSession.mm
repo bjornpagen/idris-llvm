@@ -200,7 +200,9 @@ struct MetalSession::Impl {
         weight_xfer += st->bytes;
         new_weight_init[pb.member_allocs.front()] = true;
       } else {
-        std::memset(ptr, 0, alloc_len);
+        const AllocSpec& head = plan.allocations()[pb.member_allocs.front()];
+        const int fill = head.role == BufferRole::CallerOutput ? 0xFF : 0;
+        std::memset(ptr, fill, alloc_len);
       }
       new_bufs.push_back(buf);
     }
@@ -600,14 +602,20 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
       metrics.host_to_device_bytes += u.data.size();
     }
   };
+  const auto h2d0 = Clock::now();
   upload(inputs.initial_weights, true);
   upload(inputs.caller_inputs, false);
-  // Close cross-call/cross-tenant partial-write ScratchWorkspace leak:
-  // zero every resident ScratchWorkspace root before encoding.
+  metrics.h2d_ms = elapsed(h2d0);
+  // Close cross-call/cross-tenant partial-write leaks: zero every resident
+  // ScratchWorkspace root and poison every CallerOutput root with 0xFF
+  // (int32 -1 no-write sentinel / float NaN) before encoding.
   for (AllocIdx i = 0; i < impl_->plan.allocations().size(); ++i) {
     const AllocSpec& a = impl_->plan.allocations()[i];
-    if (a.role == BufferRole::ScratchWorkspace && a.byte_size > 0u && impl_->rootIdx(i) == i)
+    if (a.byte_size == 0u || impl_->rootIdx(i) != i) continue;
+    if (a.role == BufferRole::ScratchWorkspace)
       std::memset(resident(i), 0, a.byte_size);
+    else if (a.role == BufferRole::CallerOutput)
+      std::memset(resident(i), 0xFF, a.byte_size);
   }
 
   // 6. Submit ALL active DAG kernels in ONE batched MTLCommandBuffer with
@@ -668,12 +676,14 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   }
 
   // 7. Copy requested caller outputs only after completion and timestamp checks succeed.
+  const auto d2h0 = Clock::now();
   for (const BufferDownload& out_dl : inputs.caller_outputs) {
     if (!out_dl.dst.empty()) {
       std::memcpy(out_dl.dst.data(), resident(out_dl.alloc_idx), out_dl.dst.size());
     }
     metrics.device_to_host_bytes += out_dl.dst.size();
   }
+  metrics.d2h_ms = elapsed(d2h0);
 
   return completed(metrics, wall0);
 }

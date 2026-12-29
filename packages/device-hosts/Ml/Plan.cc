@@ -480,17 +480,22 @@ std::expected<void, PlanError> decodeViews(
 bool fixedMath(Bytes src) {
   if (src.contains("_Pragma") || src.contains("__pragma") || src.contains('\\') ||
       src.contains("##") || src.contains('\0') || src.contains("fast::")) return false;
+  bool fixed = false;
   while (!src.empty()) {
     auto line = src.substr(0, src.find_first_of("\n\r"));
     src.remove_prefix(line.size() + (line.size() < src.size() ? 1u : 0u));
     auto first = line.find_first_not_of(" \t");
     if (first == Bytes::npos) continue;
     line.remove_prefix(first);
-    if (line.starts_with("//") || !line.contains("pragma")) continue;
-    if (line != "#pragma clang fp contract(off)" && line != "#pragma unroll" &&
-        line != "#pragma clang loop unroll(full)") return false;
+    if (line.starts_with("//")) continue;
+    if (!fixed) {
+      if (line.starts_with("#include <") && line.ends_with('>')) continue;
+      if (line != "#pragma clang fp contract(off)") return false;
+      fixed = true;
+    } else if (line.contains("pragma") && line != "#pragma unroll" &&
+               line != "#pragma clang loop unroll(full)") return false;
   }
-  return true;
+  return fixed;
 }
 
 std::expected<void, PlanError> decodePrograms(
@@ -515,10 +520,9 @@ std::expected<void, PlanError> decodePrograms(
         return bad("M2 cannot authorize cooperative tensors", prog.entry, ErrorRule::DeviceUnsupported);
       if (!fixedMath(data))
         return bad("invalid Metal source directive", prog.entry, ErrorRule::ShaderCompileFailed);
-      prog.source = "#pragma clang fp contract(off)\n";
     }
-    prog.source += data;
-    prog.digest = hex(metal ? digest(prog.source) : key);
+    prog.source = std::string(data);
+    prog.digest = hex(key);
     prog.numeric = c.byte();
     prog.features = c.q();
     required |= prog.features;
@@ -719,12 +723,12 @@ struct PlanDecoder {
       if (metal && (uint64_t{k.tg_x} * k.tg_y > 1024u / k.tg_z ||
           plan.programs[k.program].dynamic_scratch > 32768u))
         return bad("Metal threadgroup or shared memory limit exceeded", k.id, ErrorRule::ThreadgroupExceeded);
+      if (metal && (maxGroups(k.grid_x) > UINT32_MAX / k.tg_x || maxGroups(k.grid_y) > UINT32_MAX / k.tg_y ||
+          maxGroups(k.grid_z) > UINT32_MAX / k.tg_z))
+        return bad("Metal 32-bit grid overflow", k.id, ErrorRule::OverflowExtent);
       if (!metal && (k.tg_z > 64 || uint64_t{k.tg_x} * k.tg_y > 1024u / k.tg_z ||
-          maxGroups(k.grid_y) > 65535u || maxGroups(k.grid_z) > 65535u))
+          maxGroups(k.grid_x) > 2147483647u || maxGroups(k.grid_y) > 65535u || maxGroups(k.grid_z) > 65535u))
         return bad("PTX block or grid limit exceeded", k.id, ErrorRule::ThreadgroupExceeded);
-      if (maxGroups(k.grid_x) > UINT32_MAX / k.tg_x || maxGroups(k.grid_y) > UINT32_MAX / k.tg_y ||
-          maxGroups(k.grid_z) > UINT32_MAX / k.tg_z)
-        return bad("grid overflow", k.id, ErrorRule::OverflowExtent);
       for (auto p : params[k.program]) {
         KernelBinding arg;
         arg.slot = static_cast<uint32_t>(k.bindings.size());
@@ -764,7 +768,7 @@ struct PlanDecoder {
           if (const auto* arg = std::get_if<BufferArg>(&b.payload)) {
             const auto& x = plan.views[arg->view_idx];
             const auto& allocation = allocs[x.alloc_idx];
-            if (arg->access == BindingAccess::ReadOnly && !rows && !x.transposed &&
+            if (arg->access == BindingAccess::ReadOnly && !rows &&
                 (allocation.role == BufferRole::CallerInput || allocation.role == BufferRole::ReadOnlyWeight))
               continue;
             if (arg->access != BindingAccess::WriteOnly || allocation.role != BufferRole::CallerOutput ||
