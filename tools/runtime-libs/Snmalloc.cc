@@ -44,7 +44,9 @@ struct LimitRange {
     static constexpr bool Aligned = ParentRange::Aligned;
     static constexpr bool ConcurrencySafe = ParentRange::ConcurrencySafe;
     using ChunkBounds = typename ParentRange::ChunkBounds;
+    SNMALLOC_REQUIRE_CONSTINIT inline static snmalloc::stl::Atomic<size_t> initial_limit{};
     SNMALLOC_REQUIRE_CONSTINIT inline static snmalloc::stl::Atomic<size_t> available{};
+    SNMALLOC_REQUIRE_CONSTINIT inline static snmalloc::stl::Atomic<size_t> peak_committed{};
 
     snmalloc::CapPtr<void, ChunkBounds> alloc_range(size_t size) {
       size_t left = available.load();
@@ -53,8 +55,16 @@ struct LimitRange {
           return nullptr;
       } while (!available.compare_exchange_weak(left, left - size));
       auto block = parent.alloc_range(size);
-      if (block == nullptr)
+      if (block == nullptr) {
         available.fetch_add(size);
+      } else {
+        size_t init = initial_limit.load(snmalloc::stl::memory_order_relaxed);
+        size_t used = init >= (left - size) ? init - (left - size) : 0;
+        size_t prev = peak_committed.load(snmalloc::stl::memory_order_relaxed);
+        while (used > prev && !peak_committed.compare_exchange_weak(
+                                  prev, used, snmalloc::stl::memory_order_relaxed)) {
+        }
+      }
       return block;
     }
 
@@ -145,7 +155,20 @@ extern "C" void idris_sn_init(char *base, size_t bytes, size_t limit) {
   using Config = rt::alloc::HeapConfig;
   auto [heap, length] = Config::Pagemap::concretePagemap.init(base, bytes);
   Config::Authmap::arena = snmalloc::capptr::Arena<void>::unsafe_from(heap);
+  Config::LocalState::Stats::initial_limit.store(limit);
   Config::LocalState::Stats::available.store(limit);
+  Config::LocalState::Stats::peak_committed.store(0);
+}
+
+// Cold-side chunk commit telemetry (below Local.bins, never mutates fast path).
+extern "C" void idris_sn_commit_stats(size_t *committed, size_t *peak) {
+  using S = rt::alloc::HeapConfig::LocalState::Stats;
+  size_t init = S::initial_limit.load(snmalloc::stl::memory_order_relaxed);
+  size_t left = S::available.load(snmalloc::stl::memory_order_relaxed);
+  if (committed != nullptr)
+    *committed = init >= left ? init - left : 0;
+  if (peak != nullptr)
+    *peak = S::peak_committed.load(snmalloc::stl::memory_order_relaxed);
 }
 
 extern "C" rt::alloc::Allocator *idris_sn_acquire() { return rt::alloc::Pool::acquire(); }

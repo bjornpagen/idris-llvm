@@ -8,6 +8,41 @@ import System.Clock
 
 %default total
 
+||| Lock-free lane-partitioned span identifier `(laneId, seq)`.
+public export
+data SpanId = MkSpanId Bits32 Bits32
+
+public export
+Eq SpanId where
+  MkSpanId l1 s1 == MkSpanId l2 s2 = l1 == l2 && s1 == s2
+
+public export
+Show SpanId where
+  show (MkSpanId l s) = show l ++ ":" ++ show s
+
+||| Causal flow relationship linking two spans across processes or lanes.
+public export
+data CausalEdge = EdgeSpawn SpanId SpanId | EdgeDataFlow SpanId SpanId | EdgeWait SpanId SpanId
+
+||| Honest allocation snapshot separating chunk commits (below `Local.bins`)
+||| from cached free-list bytes and checked-runtime live cell counts.
+public export
+record AllocSnapshot where
+  constructor MkAllocSnapshot
+  committedChunkBytes     : Nat
+  peakCommittedChunkBytes : Nat
+  cachedBinBytes          : Nat
+  checkedCellsHeld        : Nat
+  rssPeakKiB              : Nat
+
+||| Wall vs CPU time breakdown from `wait4` `rusage`.
+public export
+record TimeSplit where
+  constructor MkTimeSplit
+  wallUs : Integer
+  userUs : Integer
+  sysUs  : Integer
+
 public export
 record TraceSpan where
   constructor MkTraceSpan
@@ -17,6 +52,15 @@ record TraceSpan where
   startUs : Integer
   durUs   : Integer
   detail  : List (String, String)
+
+||| Per-lane lock-free recorder storing spans and causal edges locally.
+public export
+record LaneRecorder where
+  constructor MkLaneRecorder
+  laneId   : Bits32
+  nextSeq  : IORef Bits32
+  spans    : IORef (List TraceSpan)
+  edges    : IORef (List CausalEdge)
 
 ||| Where a snapshot cache hit came from.
 public export
@@ -114,3 +158,25 @@ recordSpanTidUs (Recording _ originUs ref _) tid name cat t0 t1 detail =
 export
 recordSpanUs : HasIO io => ActiveTrace -> String -> String -> Integer -> Integer -> List (String, String) -> io ()
 recordSpanUs tr = recordSpanTidUs tr 1
+
+export
+%inline
+traceLazyIO : HasIO io => TimeTracer -> String -> String -> Lazy (List (String, String)) -> io a -> io a
+traceLazyIO TracerOff _ _ _ act = act
+traceLazyIO (TracerOn tr) name cat detail act = do
+  t0 <- nowMicros
+  res <- act
+  t1 <- nowMicros
+  recordSpanUs tr name cat t0 t1 detail
+  pure res
+
+export
+%inline
+traceLazyPure : HasIO io => TimeTracer -> String -> String -> Lazy (List (String, String)) -> (() -> a) -> io a
+traceLazyPure TracerOff _ _ _ f = pure (f ())
+traceLazyPure (TracerOn tr) name cat detail f = do
+  t0 <- nowMicros
+  let res = f ()
+  t1 <- nowMicros
+  recordSpanUs tr name cat t0 t1 detail
+  pure res

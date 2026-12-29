@@ -101,7 +101,7 @@ pub(super) mod cache {
     #[derive(Clone, Copy)]
     pub(in crate::memory) struct Bin {
         head: *mut u8,
-        count: u32,
+        pub(super) count: u32,
     }
 
     pub(in crate::memory) type Bins = [Bin; BINS];
@@ -386,5 +386,49 @@ pub(super) unsafe fn free_sized(cell: *mut u8, size: usize) {
     #[cfg(not(idris_rt_checked))]
     unsafe {
         cache::push(cell, size)
+    }
+}
+
+/// Cold-side snapshot of chunk commits (below `Local.bins`) and cached bin
+/// bytes. Never mutates allocation or free fast paths.
+#[repr(C)]
+pub struct AllocStats {
+    pub committed_chunk_bytes: u64,
+    pub peak_committed_chunk_bytes: u64,
+    pub cached_bin_bytes: u64,
+    pub checked_cells_held: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn idris_rt_alloc_stats(out: *mut AllocStats) {
+    if out.is_null() {
+        return;
+    }
+    let mut committed: usize = 0;
+    let mut peak: usize = 0;
+    unsafe {
+        heap::idris_sn_commit_stats(&raw mut committed, &raw mut peak);
+    }
+    #[cfg(not(idris_rt_checked))]
+    let (cached_bin_bytes, checked_cells_held) = {
+        let mut sum: u64 = 0;
+        let local = unsafe { current() };
+        if !local.is_null() {
+            let bins = unsafe { &(*local).bins };
+            for (i, b) in bins.iter().enumerate() {
+                sum = sum.saturating_add((b.count as u64).saturating_mul(((i + 1) * size_of::<usize>()) as u64));
+            }
+        }
+        (sum, 0)
+    };
+    #[cfg(idris_rt_checked)]
+    let (cached_bin_bytes, checked_cells_held) = (0, CELLS_HELD.load(Ordering::Relaxed));
+    unsafe {
+        out.write(AllocStats {
+            committed_chunk_bytes: committed as u64,
+            peak_committed_chunk_bytes: peak as u64,
+            cached_bin_bytes,
+            checked_cells_held,
+        });
     }
 }

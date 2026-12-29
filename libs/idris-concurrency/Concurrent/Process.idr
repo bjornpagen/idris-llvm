@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Concurrent.Process
 
+import Data.Maybe
 import Data.String
 
 %default total
@@ -122,16 +123,59 @@ dispatch req = do
   let body = substr 1 (length result) result
   pure $ if isPrefixOf "+" result then Right body else Left (Reported (trim body))
 
+public export
+data TraceMode = Untraced | Traced
+
+||| Compact numeric subprocess receipt returned by the traced `D`/`T` job
+||| protocols (zero `argv` or label echo).
+public export
+record StepReceipt where
+  constructor MkStepReceipt
+  jobIdx    : Nat
+  stepIdx   : Nat
+  pid       : Nat
+  startUs   : Integer
+  endUs     : Integer
+  userUs    : Integer
+  sysUs     : Integer
+  maxRssKib : Nat
+  exitCode  : Int
+
+parseNatField : String -> Maybe Nat
+parseNatField s = parsePositive s <|> (if s == "0" then Just 0 else Nothing)
+
+parseReceiptLine : Bool -> String -> Maybe StepReceipt
+parseReceiptLine hasJobIdx line = case (hasJobIdx, words line) of
+  (True, [ji, si, p, s0, s1, u, sy, rss, ec]) =>
+    MkStepReceipt <$> parseNatField ji <*> parseNatField si <*> parseNatField p
+                  <*> parseInteger s0 <*> parseInteger s1
+                  <*> parseInteger u <*> parseInteger sy
+                  <*> parseNatField rss <*> parseInteger ec
+  (False, [p, s0, s1, u, sy, rss, ec]) =>
+    MkStepReceipt 0 0 <$> parseNatField p
+                  <*> parseInteger s0 <*> parseInteger s1
+                  <*> parseInteger u <*> parseInteger sy
+                  <*> parseNatField rss <*> parseInteger ec
+  _ => Nothing
+
 export
 runCommand : String -> (stdin : String) -> List String -> IO (Either ToolFailure String)
 runCommand label input args =
   dispatch ("C" ++ field label ++ field input ++ batch field args)
 
 export
-runJobs : ProcessBudget -> List ParallelJob -> IO (Either ToolFailure ())
-runJobs _ [] = pure (Right ())
-runJobs budget jobs =
-  map (map (const ())) (dispatch ("J" ++ show (budgetProcesses budget) ++ ":" ++ field "" ++ batch encodeJob jobs))
+runCommandTraced : String -> (stdin : String) -> List String -> IO (Either ToolFailure (String, Maybe StepReceipt))
+runCommandTraced label input args = do
+  res <- dispatch ("D" ++ field label ++ field input ++ batch field args)
+  pure $ case res of
+    Left err => Left err
+    Right body => case break (== '\n') (unpack body) of
+      (hdr, '\n' :: rest) => Right (pack rest, parseReceiptLine False (pack hdr))
+      _ => Right (body, Nothing)
+
+encodeJobs : ProcessBudget -> List ParallelJob -> String
+encodeJobs budget jobs =
+  show (budgetProcesses budget) ++ ":" ++ field "" ++ batch encodeJob jobs
   where
     step : Invocation -> String
     step (Invoke args dest) =
@@ -142,3 +186,18 @@ runJobs budget jobs =
       in field out ++ field err ++ batch field args
     encodeJob : ParallelJob -> String
     encodeJob j = field j.jobLabel ++ field j.errLog ++ batch step (j.first :: j.rest)
+
+export
+runJobs : ProcessBudget -> List ParallelJob -> IO (Either ToolFailure ())
+runJobs _ [] = pure (Right ())
+runJobs budget jobs =
+  map (map (const ())) (dispatch ("J" ++ encodeJobs budget jobs))
+
+export
+runJobsTraced : ProcessBudget -> List ParallelJob -> IO (Either ToolFailure (List StepReceipt))
+runJobsTraced _ [] = pure (Right [])
+runJobsTraced budget jobs = do
+  res <- dispatch ("T" ++ encodeJobs budget jobs)
+  pure $ case res of
+    Left err => Left err
+    Right body => Right (mapMaybe (parseReceiptLine True) (drop 1 (lines body)))

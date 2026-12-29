@@ -22,6 +22,7 @@ unsafe extern "C" {
     pub(super) fn idris_sn_same_origin(anchor: *const u8, block: *const u8) -> bool;
     pub(super) fn idris_sn_size(block: *mut u8) -> usize;
     pub(super) fn idris_sn_round(size: usize) -> usize;
+    pub(super) fn idris_sn_commit_stats(committed: *mut usize, peak: *mut usize);
 
     fn __gmp_set_memory_functions(
         allocate: unsafe extern "C" fn(usize) -> *mut u8,

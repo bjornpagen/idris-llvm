@@ -147,8 +147,20 @@ fn launch(argv: &[*mut c_char], files: [i32; 3], grouped: bool) -> Result<i32, i
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReapStats {
+    pub(crate) pid: i32,
+    pub(crate) start_us: u64,
+    pub(crate) end_us: u64,
+    pub(crate) user_us: u64,
+    pub(crate) sys_us: u64,
+    pub(crate) max_rss_kib: u64,
+    pub(crate) exit_code: i32,
+}
+
 pub(crate) struct Child {
     pid: i32,
+    start_us: u64,
     grouped: bool,
     #[cfg(target_os = "linux")]
     witness: Option<File>,
@@ -157,10 +169,12 @@ pub(crate) struct Child {
 }
 
 impl Child {
-    fn reap(&mut self) -> Result<i32, i32> {
+    fn reap(&mut self) -> Result<ReapStats, i32> {
+        let reaped_pid = self.pid;
         loop {
             let mut code = 0;
-            let pid = unsafe { libc::waitpid(self.pid, &mut code, 0) };
+            let mut usage: libc::rusage = unsafe { mem::zeroed() };
+            let pid = unsafe { libc::wait4(self.pid, &mut code, 0, &mut usage) };
             if pid < 0 {
                 let e = errno();
                 if e == libc::EINTR {
@@ -173,10 +187,30 @@ impl Child {
             }
             if libc::WIFEXITED(code) || libc::WIFSIGNALED(code) {
                 self.pid = 0;
-                return Ok(if libc::WIFEXITED(code) {
+                let end_us = Queue::now().unwrap_or(0) / 1000;
+                let exit_code = if libc::WIFEXITED(code) {
                     libc::WEXITSTATUS(code)
                 } else {
                     128 + libc::WTERMSIG(code)
+                };
+                let user_us = (usage.ru_utime.tv_sec as u64)
+                    .saturating_mul(1_000_000)
+                    .saturating_add(usage.ru_utime.tv_usec as u64);
+                let sys_us = (usage.ru_stime.tv_sec as u64)
+                    .saturating_mul(1_000_000)
+                    .saturating_add(usage.ru_stime.tv_usec as u64);
+                #[cfg(target_vendor = "apple")]
+                let max_rss_kib = (usage.ru_maxrss as u64) / 1024;
+                #[cfg(not(target_vendor = "apple"))]
+                let max_rss_kib = usage.ru_maxrss as u64;
+                return Ok(ReapStats {
+                    pid: reaped_pid,
+                    start_us: self.start_us,
+                    end_us: end_us.max(self.start_us),
+                    user_us,
+                    sys_us,
+                    max_rss_kib,
+                    exit_code,
                 });
             }
         }
@@ -269,6 +303,7 @@ impl Queue {
             .collect::<Vec<_>>();
         argv.push(ptr::null_mut());
         let grouped = self.deadline.is_some();
+        let start_us = Self::now()? / 1000;
         let run = || launch(&argv, files, grouped);
         #[cfg(target_os = "linux")]
         let pid = unsafe { super::local::with_child_cpus(run) }?;
@@ -276,6 +311,7 @@ impl Queue {
         let pid = run()?;
         let mut child = Child {
             pid,
+            start_us,
             grouped,
             #[cfg(target_vendor = "apple")]
             done: false,
@@ -312,7 +348,7 @@ impl Queue {
         Ok(child)
     }
 
-    pub(crate) fn wait<T>(&mut self, active: &mut Vec<(Child, T)>) -> Result<(T, i32), i32> {
+    pub(crate) fn wait<T>(&mut self, active: &mut Vec<(Child, T)>) -> Result<(T, ReapStats), i32> {
         let i = loop {
             let remaining = self.remaining()?;
             let timeout = remaining.as_ref().map_or(ptr::null(), ptr::from_ref);

@@ -1070,8 +1070,11 @@ compileShards work opts action actual granted = do
           bounds r = builtStackPlan tp r.maxStackBytes r.maxFrameBytes
           counts = traceCgus opts.tracer units
           compile : List ParallelJob -> Build ()
-          compile tasks = traceBuild opts.tracer "driver.compile_cgus" "driver" counts
-                            (MkEitherT . map (mapFst ToolFailed) . runJobs grant $ tasks)
+          compile tasks = traceBuild opts.tracer "driver.compile_cgus" "driver" counts $ case opts.tracer of
+            TracerOff => MkEitherT . map (mapFst ToolFailed) . runJobs grant $ tasks
+            TracerOn tr => do
+              receipts <- MkEitherT . map (mapFst ToolFailed) . runJobsTraced grant $ tasks
+              liftIO (ingestProcessReceipts tr 2 "cgu" receipts)
           unlinkIr : Build ()
           unlinkIr = traverse_ (\sh => ignore (removeFile (unitPath opts.dir sh ".ll"))) units
           publishReceipts : List (String, String) -> Build ()
@@ -1092,11 +1095,25 @@ compileShards work opts action actual granted = do
       let rtPaths = linkSetPaths linkSet
           command : LinkMode use -> List String
           command mode = linkCommand work opts grant issued (rewrite selected in mode) rustArchives rtPaths
+          runTracedLink : String -> String -> List String -> Build String
+          runTracedLink phase label cmd = case opts.tracer of
+            TracerOff => runStep label cmd
+            TracerOn tr => traceBuild opts.tracer phase "driver" counts $ do
+              let lldTrace = opts.dir ++ "/lld." ++ phase ++ ".json"
+                  fullCmd = cmd ++ ["-Wl,--time-trace=" ++ lldTrace, "-Wl,--time-trace-granularity=500"]
+              t0 <- liftIO nowMicros
+              (out, mRec) <- MkEitherT (map (mapFst ToolFailed) (runCommandTraced label "" fullCmd))
+              t1 <- liftIO nowMicros
+              let (w0, w1) = maybe (t0, t1) (\r => (r.startUs, r.endUs)) mRec
+              whenJust mRec (\r => liftIO (ingestProcessReceipts tr 2 phase [r]))
+              liftIO (ingestLldTimeTrace tr lldTrace w0 w1)
+              ignore (removeFile lldTrace)
+              pure out
           relink : String -> Charge opts -> List String -> Build String
-          relink phase c cmd = traceBuild opts.tracer phase "driver" counts $ do
+          relink phase c cmd = do
             metadata c.report
             ignore (runStep "clang(built.o)" object)
-            runStep "clang(lld)" cmd
+            runTracedLink phase "clang(lld)" cmd
           run : (flag : Bool) -> (LinkMode flag -> List String) -> Build (Charge opts)
           run False cmd = do
             compile jobs
@@ -1119,8 +1136,7 @@ compileShards work opts action actual granted = do
                 objects = opts.dir ++ "/lto_objs"
             onFile (WriteScratch objects) (createDir objects)
             let measure = linkedFrames opts.env (stackPlan work) receiptDir
-            log <- traceBuild opts.tracer "driver.thinlto_link" "driver" counts
-                     (runStep "clang(thinlto+lld)" (cmd (mkMode objects)))
+            log <- runTracedLink "driver.thinlto_link" "clang(thinlto+lld)" (cmd (mkMode objects))
             charge <- account "initial" (measure objects log)
             if bounds charge.report == bounds initial then pure charge else do
               -- A relink creates a new image. Old frame rows cannot discharge it.

@@ -137,7 +137,7 @@ fn launch(
         })
 }
 
-fn command(mut fields: Fields<'_>) -> Result<String, String> {
+fn command_with_stats(mut fields: Fields<'_>, with_stats: bool) -> Result<String, String> {
     let label = fields.text()?;
     let input = fields.text()?;
     let args = fields.args()?;
@@ -149,21 +149,29 @@ fn command(mut fields: Fields<'_>) -> Result<String, String> {
     let capture = File::capture().map_err(|e| format!("cannot capture {label}: OS error {e}"))?;
     let child = launch(&queue, &args, input, &capture, &capture)
         .map_err(|(code, cause)| format!("{label} failed (exit {code}): {cause}"))?;
-    let (_, code) = queue
+    let (_, stats) = queue
         .wait(&mut vec![(child, ())])
         .map_err(|e| format!("compiler wait: OS error {e}"))?;
     let out = capture
         .read_all()
         .map_err(|e| format!("cannot read {label}: OS error {e}"))?;
-    if code == 0 {
-        Ok(out)
+    if stats.exit_code == 0 {
+        if with_stats {
+            Ok(format!(
+                "{} {} {} {} {} {} {}\n{}",
+                stats.pid, stats.start_us, stats.end_us, stats.user_us, stats.sys_us, stats.max_rss_kib, stats.exit_code, out
+            ))
+        } else {
+            Ok(out)
+        }
     } else {
-        Err(format!("{label} failed (exit {code}): {}", out.trim()))
+        Err(format!("{label} failed (exit {}): {}", stats.exit_code, out.trim()))
     }
 }
 
 struct Chain<'a> {
     index: usize,
+    next_step: usize,
     job: &'a Job<'a>,
     steps: slice::Iter<'a, Step<'a>>,
     logs: Vec<&'a str>,
@@ -174,16 +182,19 @@ impl<'a> Chain<'a> {
     fn new(index: usize, job: &'a Job<'a>) -> Self {
         Self {
             index,
+            next_step: 0,
             job,
             steps: job.steps.iter(),
             logs: Vec::new(),
             log: None,
         }
     }
-    fn advance(&mut self, queue: &Queue) -> Result<Option<Child>, Failure> {
+    fn advance(&mut self, queue: &Queue) -> Result<Option<(usize, Child)>, Failure> {
         let Some(step) = self.steps.next() else {
             return Ok(None);
         };
+        let step_idx = self.next_step;
+        self.next_step += 1;
         let log = match &self.log {
             Some(log) => log,
             None => {
@@ -205,7 +216,7 @@ impl<'a> Chain<'a> {
             output.as_ref().unwrap_or(log),
             errors.as_ref().unwrap_or(log),
         )
-        .map(Some)
+        .map(|child| Some((step_idx, child)))
     }
     fn failure(self, (code, cause): Failure) -> String {
         let mut message = format!("{} failed (exit {code}): ", self.job.label);
@@ -232,11 +243,12 @@ fn wait_error(e: i32) -> String {
     }
 }
 
-fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>) -> Result<(), String> {
+fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>, with_stats: bool) -> Result<String, String> {
     let mut queue =
         Queue::new(timeout).map_err(|e| format!("compiler completion queue: OS error {e}"))?;
     let mut active = Vec::new();
     let mut outcomes = vec![None; jobs.len()];
+    let mut receipts = Vec::new();
     let mut waiting = jobs.iter().enumerate().map(|(i, job)| Chain::new(i, job));
     let mut resumed = None;
     loop {
@@ -247,7 +259,7 @@ fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>) -> Result<(),
             queue.remaining().map_err(wait_error)?;
             let i = chain.index;
             match chain.advance(&queue) {
-                Ok(Some(child)) => active.push((child, chain)),
+                Ok(Some((step_idx, child))) => active.push((child, (step_idx, chain))),
                 Ok(None) => outcomes[i] = Some(Ok(())),
                 Err(error) => outcomes[i] = Some(Err(chain.failure(error))),
             }
@@ -255,12 +267,15 @@ fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>) -> Result<(),
         if active.is_empty() {
             break;
         }
-        let (chain, code) = queue.wait(&mut active).map_err(wait_error)?;
-        if code == 0 {
+        let ((step_idx, chain), stats) = queue.wait(&mut active).map_err(wait_error)?;
+        if with_stats {
+            receipts.push((chain.index, step_idx, stats));
+        }
+        if stats.exit_code == 0 {
             resumed = Some(chain)
         } else {
             let i = chain.index;
-            outcomes[i] = Some(Err(chain.failure((code, String::new()))));
+            outcomes[i] = Some(Err(chain.failure((stats.exit_code, String::new()))));
         }
     }
     let mut failures = String::new();
@@ -272,7 +287,19 @@ fn supervise(jobs: &[Job<'_>], width: usize, timeout: Option<u64>) -> Result<(),
     if !failures.is_empty() {
         return Err(failures);
     }
-    Ok(())
+    if with_stats {
+        // Compact numeric receipts only (zero argv or label echo).
+        let mut out = format!("{}\n", receipts.len());
+        for (job_idx, step_idx, s) in receipts {
+            out.push_str(&format!(
+                "{job_idx} {step_idx} {} {} {} {} {} {} {}\n",
+                s.pid, s.start_us, s.end_us, s.user_us, s.sys_us, s.max_rss_kib, s.exit_code
+            ));
+        }
+        Ok(out)
+    } else {
+        Ok(String::new())
+    }
 }
 
 unsafe extern "C" {
@@ -284,9 +311,17 @@ fn run(request: &str) -> Result<String, String> {
         return Err("NUL in command".into());
     }
     if let Some(rest) = request.strip_prefix('C') {
-        return command(Fields(rest));
+        return command_with_stats(Fields(rest), false);
     }
-    let mut fields = Fields(request.strip_prefix('J').ok_or("unknown process request")?);
+    if let Some(rest) = request.strip_prefix('D') {
+        return command_with_stats(Fields(rest), true);
+    }
+    let (with_stats, body) = if let Some(rest) = request.strip_prefix('T') {
+        (true, rest)
+    } else {
+        (false, request.strip_prefix('J').ok_or("unknown process request")?)
+    };
+    let mut fields = Fields(body);
     let workers = u32::try_from(fields.count()?).map_err(|_| "invalid worker count")?;
     if workers == 0 {
         return Err("empty CPU grant".into());
@@ -306,8 +341,7 @@ fn run(request: &str) -> Result<String, String> {
             grant.reason(), grant.requested, grant.available, grant.physical, grant.bound, grant.error
         ));
     }
-    supervise(&jobs, grant.admitted as usize, timeout)?;
-    Ok(String::new())
+    supervise(&jobs, grant.admitted as usize, timeout, with_stats)
 }
 
 // A native compiler may already own a bound primary shard. Observe and lend
