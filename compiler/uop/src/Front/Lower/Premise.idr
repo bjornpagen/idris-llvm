@@ -31,8 +31,10 @@ Sites : Type
 Sites = List (FnId, UOpId, Origin)
 
 -- Nothing represents the result of a function, not any particular return.
+-- Field slot `Just i` tracks field `i` of a constructed cell separately so
+-- sibling fields never smear origins across each other.
 Vertex : Type
-Vertex = (FnId, Maybe UOpId)
+Vertex = (FnId, Maybe UOpId, Maybe Nat)
 
 -- Stored content does not justify an array's extent. An element recovers
 -- its own evidence only when it is loaded.
@@ -54,8 +56,8 @@ calls initial (fn, fg) = foldl visit initial fg.nodes
   where
     visit : Callers -> UOpNode -> Callers
     visit acc nd = case nd.instr of
-      InstCall target => insertWith (++) target [(fn, Just nd.nodeId)] acc
-      InstTailCall target => if fn == target then acc else insertWith (++) target [(fn, Nothing)] acc
+      InstCall target => insertWith (++) target [(fn, Just nd.nodeId, Nothing)] acc
+      InstTailCall target => if fn == target then acc else insertWith (++) target [(fn, Nothing, Nothing)] acc
       _ => acc
 
 -- A backedge via a chain of single-caller functions, including generated
@@ -73,12 +75,12 @@ entry totalFns callers (target, fg) = do
     back (S k) seen fn =
       if fn == target then True else if Seen.contains fn seen then False else
         case lookup fn callers of
-          Just [(parent, _)] => back k (Seen.insert fn seen) parent
+          Just [(parent, _, _)] => back k (Seen.insert fn seen) parent
           _ => False
 
     scan : Bool -> List Vertex -> Bool
     scan _ [] = False
-    scan have ((fn, _) :: rest) =
+    scan have ((fn, _, _) :: rest) =
       if back totalFns Seen.empty fn then scan have rest else have || scan True rest
 
 -- Follow operands and terminal decisions. A nested switch can witness a
@@ -88,18 +90,21 @@ routes callers roots fn fg start =
   let regions = fromList (map (\r => (r.rgnId, r)) fg.regions)
       extents = foldDefinitions (\s, u, t => if hasStoredExtent t then Seen.insert u s else s) Seen.empty fg
       exits = fromMaybe [] (lookup fn callers)
-      edges = foldl (\acc, v => link (fn, Nothing) v acc) start exits
+      edges = foldl (\acc, v => link (fn, Nothing, Nothing) v acc) start exits
    in foldl (add regions extents) edges fg.nodes
   where
     here : UOpId -> Vertex
-    here i = (fn, Just i)
+    here i = (fn, Just i, Nothing)
+
+    fieldSlot : UOpId -> Nat -> Vertex
+    fieldSlot i slot = (fn, Just i, Just slot)
 
     send : List UOpId -> Route -> Edges -> Edges
     send ids route table = foldl (\acc, u => insertWith (++) (here u) [route] acc) table ids
 
     forward : List UOpId -> FnId -> List UOpId -> Edges -> Edges
     forward (x :: xs) target (p :: ps) acc =
-      forward xs target ps (link (here x) (target, Just p) acc)
+      forward xs target ps (link (here x) (target, Just p, Nothing) acc)
     forward _ _ _ acc = acc
 
     arm : SortedMap RegionId RegionNode -> Vertex -> Edges -> RegionId -> Edges
@@ -107,17 +112,22 @@ routes callers roots fn fg start =
       Just r => link src (here r.term) acc
       Nothing => acc
 
+    linkConFields : UOpId -> Nat -> List UOpId -> Edges -> Edges
+    linkConFields _ _ [] acc = acc
+    linkConFields cellId idx (u :: us) acc =
+      linkConFields cellId (S idx) us (link (here u) (fieldSlot cellId idx) acc)
+
     add : SortedMap RegionId RegionNode -> SortedSet UOpId -> Edges -> UOpNode -> Edges
     add regions extents acc nd =
       let out = here nd.nodeId
-          result : Vertex = (fn, Nothing)
+          result : Vertex = (fn, Nothing, Nothing)
        in case nd.instr of
          InstCall target => case lookup target roots of
            Just r => forward nd.src target r.params acc
            Nothing => acc
          InstTailCall target => case lookup target roots of
            Just r =>
-             let enter = link out (target, Just r.term) acc
+             let enter = link out (target, Just r.term, Nothing) acc
                  leave = link out result enter
               in forward nd.src target r.params leave
            Nothing => acc
@@ -127,6 +137,16 @@ routes callers roots fn fg start =
          InstJump rid => case lookup rid regions of
            Nothing => acc
            Just r => forward nd.src fn r.params (link out (here r.term) acc)
+         InstCon _ _ _ => linkConFields nd.nodeId 0 nd.src acc
+         InstField _ _ i => case nd.src of
+           [cell] => link (fieldSlot cell i) out acc
+           _ => acc
+         InstLambda _ rid => case lookup rid regions of
+           Just r => forward nd.src fn (drop (minus (length r.params) (length nd.src)) r.params) acc
+           Nothing => acc
+         InstMemoDelay _ rid => case lookup rid regions of
+           Just r => forward nd.src fn (drop (minus (length r.params) (length nd.src)) r.params) acc
+           Nothing => acc
          InstTag => send nd.src (MetadataOf out) acc
          InstAlloc AllocIORef => send nd.src (StoreAt out) acc
          InstStore => case nd.src of
@@ -158,16 +178,16 @@ step Nothing (LoadFrom v) = Just (v, Nothing)
 step _ (LoadFrom _) = Nothing
 
 -- Each vertex in the finite module graph moves monotonically through the
--- 3-point lattice: Nothing -> Just (Just origin) -> Just Nothing (at most 2
--- transitions per vertex). Each function leaves `pending` at most once.
+-- 4-point lattice: Nothing -> Coordinate l _ -> Transport l -> Ambiguous (Nothing)
+-- (at most 3 transitions per vertex; field slots have distinct vertices).
 fnVertBudget : FnGraph -> Nat
-fnVertBudget fg = 2 * (S (length fg.nodes + sum (map (length . (.params)) fg.regions)))
+fnVertBudget fg = 3 * (S (length fg.nodes + sum (map (length . (.src)) fg.nodes) + sum (map (length . (.params)) fg.regions)))
 
 follow : Nat -> Nat ->
          Callers -> SortedMap FnId RegionNode -> SortedMap FnId FnGraph ->
          Edges -> Marks -> List (Vertex, Maybe Origin) -> (Marks, SortedMap FnId FnGraph)
 follow _ _ _ _ pending _ visited [] = (visited, pending)
-follow pendLeft latLeft callers roots pending edges visited item@((u@(fn, _), incoming) :: todo) =
+follow pendLeft latLeft callers roots pending edges visited item@((u@(fn, _, _), incoming) :: todo) =
   case lookup fn pending of
     Just fg => case pendLeft of
       S pk => follow pk latLeft callers roots (delete fn pending)
@@ -185,17 +205,20 @@ follow pendLeft latLeft callers roots pending edges visited item@((u@(fn, _), in
        in case lookup u visited of
          Nothing => spread incoming
          Just Nothing => dropHead
-         Just old => if old == incoming then dropHead else spread Nothing
+         Just old => if old == incoming then dropHead else case (old, incoming) of
+           (Just (Transport a), Just (Coordinate b _)) => if a == b then dropHead else spread Nothing
+           (Just (Coordinate a _), Just (Transport b)) => if a == b then spread (Just (Transport b)) else spread Nothing
+           _ => spread Nothing
 
 -- A hash-consed numeral may also be used outside the conversion that
 -- supplied the proof. In that case no origin describes the value itself.
 source : SortedMap FnId FnGraph -> (FnId, UOpId, Origin) -> Maybe (Vertex, Maybe Origin)
 source table (i, u, loc) =
-  let site = Just ((i, Just u), Just loc)
+  let site = Just ((i, Just u, Nothing), Just loc)
    in case loc of
      Transport _ => site
      -- The returned value can be an alias used earlier at its original type.
-     ReturnedTransport at => Just ((i, Nothing), Just (Transport at))
+     ReturnedTransport at => Just ((i, Nothing, Nothing), Just (Transport at))
      Stored _ => Nothing
      Coordinate _ _ => do
        fg <- lookup i table
@@ -211,7 +234,7 @@ annotate : Marks -> FnId -> FnGraph -> FnGraph
 annotate marks fn = { nodes $= map adjust }
   where
     mark : UOpId -> Maybe Origin
-    mark u = fromMaybe Nothing (lookup (fn, Just u) marks)
+    mark u = fromMaybe Nothing (lookup (fn, Just u, Nothing) marks)
 
     adjust : UOpNode -> UOpNode
     adjust nd = case (nd.instr, nd.src) of

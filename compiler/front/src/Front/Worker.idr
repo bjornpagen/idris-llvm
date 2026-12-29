@@ -454,10 +454,8 @@ mutual
     (\fc, env, tm, ty, b => lowerExecIO (cbs world bds rw) fc env tm ty b)
     (\fc, env, u, shape, ty, a, b, start => buildBranch bds (cbs world bds rw) fc env u shape ty a b start)
     (\fc, env, fn, args, cid, b => lowerInlineIOValue (cbs world bds rw) fc env fn args cid b)
-    (\fc, fn, callArgs, sArgs, lenv, rtUids, expTy, b =>
-       runSessionRewrite ExprPos rw (rwHooks world bds rw) fc fn callArgs sArgs lenv rtUids expTy b)
-    (\fc, fn, callArgs, sArgs, lenv, rtUids, expTy, b =>
-       runSessionRewrite TailPos rw (rwHooks world bds rw) fc fn callArgs sArgs lenv rtUids expTy b)
+    (\m, fc, fn, callArgs, sArgs, lenv, rtUids, expTy, b =>
+       runSessionRewrite m rw (rwHooks world bds rw) fc fn callArgs sArgs lenv rtUids expTy b)
     (\u, fn, callArgs, sArgs, lenv, rtUids, retTy, b =>
        recordSessionCall rw u fn callArgs sArgs lenv rtUids retTy b)
     (\u, cn, args, lenv, rtUids, retTy, b =>
@@ -629,14 +627,16 @@ mutual
                  (0 paramOk : info.paramTys = polyParamTys polySid paArg) ->
                  (init : (List UOpId, FnBuilder)) -> (0 initEq : initFnBuilder info = init) ->
                  Core (Either FrontErr ())
-      initPoly info polySid paArg paFc paramOk (polyUid :: rtUids, b0) initEq =
-        case checkE (emitTag (fcToLoc paFc) polyUid b0) of
+      initPoly info polySid paArg paFc paramOk (polyUid :: rtUids, b0) initEq = do
+        stLoc <- get LSt
+        let paLoc = crashLoc stLoc paFc
+        case checkE (emitTag paLoc polyUid b0) of
           Left err => failE err
           Right (Element (tagUid, b1) tagged) => do
             st0 <- get LSt
-            put LSt ({ polySites $= insert key ({ paDischarged := length mems, paBuilt := True } site) } st0)
+            put LSt ({ polySites $= insert key ({ paState := SiteBuiltAt (length mems) info } site) } st0)
             bindL (buildArms info polySid paArg polyUid rtUids mems b1) $ \((arms, b2) ** armsOk) =>
-              case checkE (finishSubRegion (CrashAt CrashPremiseFalse (fcToLoc paFc), enterArm b2)) of
+              case checkE (finishSubRegion (CrashAt CrashPremiseFalse paLoc, enterArm b2)) of
                 Left err => failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
                 Right (Element (defArm, b3) defOk) =>
                   bindL (finishRootProofM (BranchOn tagUid arms defArm, b3)) $ \(Element fg sealed) =>
@@ -651,23 +651,34 @@ mutual
                         ok ()
       initPoly info _ _ _ _ _ _ = failE (ErrInternal info.mangledName Misfit)
 
+  sealAllPolySums : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Core ()
+  sealAllPolySums = do
+    st <- get LSt
+    let sealedReg = foldl (\r, sid => fromMaybe r (sealPolySum r (cast sid))) st.sumReg (IntMap.keys st.polySitesBySid)
+        sealedSites = map (\s => { paState := SiteSealed s.function } s) st.polySites
+    put LSt ({ sumReg := sealedReg, polySites := sealedSites } st)
+
   export
   lowerPendingPolySites : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) ->
                           Ref RW RewriteSession -> LowerM {world} ()
   lowerPendingPolySites world bds rw = do
     st <- get LSt
     case popPolyKey (st.pendingPolyQueue, st.pendingPolySet) of
-      Nothing => ok ()
+      Nothing => sealAllPolySums >> ok ()
       Just (key, (q', s')) => do
-        put LSt ({ pendingPolyQueue := q', pendingPolySet := s', polyVisits $= Prelude.S } st)
+        put LSt ({ pendingPolyQueue := q', pendingPolySet := s' } st)
         recorded <- get Bds
         case SortedMap.lookup key st.polySites of
           Nothing => lowerPendingPolySites world bds rw
           Just site =>
             let (cnt, mems) = polyMemberList site.paPolySid st.polyMems
-            in if site.paDischarged == cnt && site.paBuilt && isJust (lookup site.function.fnId recorded)
+                alreadyBuilt = case (site.paState, lookup site.function.fnId recorded) of
+                  (SiteBuiltAt d _, Just _) => d == cnt
+                  (SiteSealed _, Just _)    => True
+                  _                         => False
+            in if alreadyBuilt
                  then lowerPendingPolySites world bds rw
                  else do
-                   update LSt { polySites $= insert key ({ paDischarged := cnt, paBuilt := True } site) }
+                   update LSt { polySites $= insert key ({ paState := SiteBuiltAt cnt site.function } site) }
                    bindL (lowerPolySite world bds rw key site mems) $ \() =>
                      lowerPendingPolySites world bds rw

@@ -13,7 +13,6 @@ import Core.Name
 import Core.Name.Ident
 import Core.Name.Namespace
 import Core.Name.Scoped
-import Core.Termination
 import Core.TT
 import Core.TT.Primitive
 import Data.DPair
@@ -26,6 +25,7 @@ import Front.Diag
 import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
+import Front.Lower.SumType
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Idris.Snapshot
@@ -144,48 +144,17 @@ auditSource mainMod mainDef = do
         [] => audit defs ns
         e :: _ => pure (Left e)
 
-||| Shared covering driver for the single world-indexed, resumable
-||| `Front.Builder` proof-closure auditor. Settles ONLY the exact `Unchecked`
-||| dependency requested by `ClosureNeedsCheck` and resumes the same ledger.
-export
+public export
 driveProofClosure : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                     {auto ls : Ref LSt (LowerState world)} ->
                     (roots : List (DeclHandle world)) ->
                     Core (Maybe (TrustedClosure world roots))
-driveProofClosure roots = do
-  st <- get LSt
-  let startFn : ProofClosureLedger world -> (rs : List (DeclHandle world)) -> Core (ClosureStep world rs)
-      startFn = replace {p = \w => ProofClosureLedger w -> (rs : List (DeclHandle w)) -> Core (ClosureStep w rs)}
-                        st.worldEq (startProofClosure st.checkedWorld)
-  rawStep <- startFn st.closureLedger roots
-  loop rawStep
-  where
-    loop : {0 rs : List (DeclHandle world)} -> ClosureStep world rs -> Core (Maybe (TrustedClosure world rs))
-    loop (ClosureTrusted ledger' cert) = do
-      update LSt { closureLedger := ledger' }
-      pure (Just cert)
-    loop (ClosureRejected ledger' _) = do
-      update LSt { closureLedger := ledger' }
-      pure Nothing
-    loop (ClosureNeedsCheck fc nm pend) = do
-      ignore (checkTotal fc nm)
-      st <- get LSt
-      let resumeFn : {0 rs' : List (DeclHandle world)} -> PendingClosure world rs' -> Core (ClosureStep world rs')
-          resumeFn = replace {p = \w => {0 rs' : List (DeclHandle w)} -> PendingClosure w rs' -> Core (ClosureStep w rs')}
-                             st.worldEq (resumeProofClosure st.checkedWorld)
-      rawNext <- resumeFn pend
-      loop rawNext
+driveProofClosure = SumType.driveProofClosure
 
-||| Trust a complete proof only when its entire reference closure is
-||| total, covering, strictly positive, and escape-hatch-free in `world`.
-export
+public export
 isProofTermTrusted : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                      {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core Bool
-isProofTermTrusted tm = do
-  st <- get LSt
-  Just rawRoots <- resolveProofTermRoots st.checkedWorld tm | Nothing => pure False
-  let roots = withWorldEq st {p = \w => List (DeclHandle w)} rawRoots
-  isJust <$> driveProofClosure roots
+isProofTermTrusted = SumType.isProofTermTrusted
 
 -- A builtin must present the same evidence as a local definition. Its
 -- name can force a refusal, never select an operand or the cast direction.
@@ -245,41 +214,16 @@ projection leaf path offset atArg (Case i _ ty [ConCase cn tag args sc]) = do
   pure (Just p)
 projection _ _ _ _ _ = pure Nothing
 
--- A signature can suggest a carrier crossing. Its structural law still
--- needs the actual operand at each call.
-carrierShape : {0 ws : Scope} -> Nat -> Nat -> Maybe Nat -> Maybe Nat -> Term ws -> Maybe (Name, BoundaryDirection)
-carrierShape ar d a n (Bind _ _ (Pi _ rig _ dom) sc) =
-  if isErased rig && isSeqTypeTerm dom && isNothing a then carrierShape ar (S d) (Just d) n sc
-  else if isErased rig && isSeqNatTy dom && isNothing n then carrierShape ar (S d) a (Just d) sc
-  else do
-    guard (not (isErased rig || isLinear rig) && S d == ar)
-    i <- a
-    case n of
-      Just j => do
-        (Ref _ (TyCon _) f, _) <- pure (unwindApp (stripWrap dom)) | _ => Nothing
-        toMaybe (isSeqFamilyApp f d i j dom && isSeqUnaryTyApp seqListN ar i sc) (f, ToCarrier)
-      Nothing => do
-        (Ref _ (TyCon _) f, [t, _]) <- pure (unwindApp (stripWrap sc)) | _ => Nothing
-        toMaybe (isSeqUnaryTyApp seqListN d i dom && isSeqLocalPos ar i t) (f, FromCarrier)
-carrierShape _ _ _ _ _ = Nothing
-
-export
-callShape : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-            Name -> GlobalDef -> Core (Maybe (Name, BoundaryDirection), Maybe Passage)
-callShape name gd = cachedNameMap (.callShapes) (\f, s => { callShapes $= f } s) name $ do
-  PMDef _ args body <- pure gd.definition | _ => pure (Nothing, Nothing)
-  ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-  let ar = length args
-      dir = if ar == 2 || ar == 3 then carrierShape ar 0 Nothing Nothing ty else Nothing
-      ordinary = (dir, toMaybe (requiresPassage name) UnverifiedTransfer)
-  Just (i, path) <- pure (candidate args ty) | Nothing => pure ordinary
-  Just p <- walkTree body (\leaf => projection leaf path 0 i) | Nothing => pure ordinary
-  pure (dir, Just p)
-
 export
 passage : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
           Name -> GlobalDef -> Core (Maybe Passage)
-passage name gd = snd <$> callShape name gd
+passage name gd = cachedNameMap (.passages) (\f, s => { passages $= f } s) name $ do
+  PMDef _ args body <- pure gd.definition | _ => pure Nothing
+  ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+  let ordinary = toMaybe (requiresPassage name) UnverifiedTransfer
+  Just (i, path) <- pure (candidate args ty) | Nothing => pure ordinary
+  Just p <- walkTree body (\leaf => projection leaf path 0 i) | Nothing => pure ordinary
+  pure (Just p)
 
 export
 checksPayload : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> Name -> GlobalDef -> Core Bool
@@ -299,22 +243,6 @@ export
 integerToNat : ClosedTerm -> ClosedTerm -> Bool
 integerToNat (PrimVal _ (PrT IntegerType)) (Ref _ (TyCon _) n) = classifyTyConName n == Just STNat
 integerToNat _ _ = False
-
--- natToFin checks both ends of the range and returns Nothing on failure.
--- Fuse that check only with an immediate, proven single-operand projection.
-export
-finiteInput : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-              LocalEnv vs -> Term vs -> Core (Term vs)
-finiteInput env arg = do
-  (Ref _ Func n, args) <- pure (unwindApp arg) | _ => pure arg
-  full <- toFullNames n
-  Just call <- fileCall full | Nothing => pure arg
-  Nothing <- pure call.selection | Just _ => pure arg
-  Just path <- passage full call.callee | Nothing => pure arg
-  Just (src, value, dst) <- pure (crossing path args) | Nothing => pure arg
-  s <- normaliseHead (substStaticEnv env src)
-  d <- normaliseHead (substStaticEnv env dst)
-  pure (if integerToNat s d then value else arg)
 
 -- Recognize witnesses whose only constructor identifies two indices,
 -- including user-defined equalities. A normal erased parameter transports

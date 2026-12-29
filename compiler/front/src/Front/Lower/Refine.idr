@@ -25,8 +25,8 @@ import Front.Diag
 import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
+import Front.Lower.SumType
 import Front.Prims.Types
-import Front.Representation.Sequence
 import Libraries.Data.IntMap
 import Libraries.Data.NatSet
 import UOp.Arena
@@ -82,39 +82,6 @@ fitsType cTy ty = do
 export
 mayBuild : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Name -> Core Bool
 mayBuild ty cn = maybe (pure True) (\cTy => fitsType cTy ty) !(constructorType cn)
-
-||| True when substituting the current branch's refined parameter values into
-||| the enclosing function's telescope renders an erased indexed data parameter
-||| uninhabited (zero constructors compatible by `mayBuild`).
-public export
-hasEmptyErasedWitness : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
-                        LocalEnv vars -> Core Bool
-hasEmptyErasedWitness lenv = do
-  st <- get LSt
-  let ss = localSubsts lenv
-  (empty, opened) <- openAt st.activeFn.curFnType (drop (minus (length ss) st.activeFn.curFnArity) ss)
-  update LSt { activeFn.curFnType := opened }
-  pure empty
-  where
-    isUninhabited : ClosedTerm -> Core Bool
-    isUninhabited rawDom = do
-      normDom <- normaliseHead rawDom
-      (Ref _ (TyCon _) tn, dArgs@(_ :: _)) <- pure (unwindApp normDom) | _ => pure False
-      if all (\case Erased _ _ => True; _ => False) dArgs then pure False else do
-        defs <- get Ctxt
-        Just (TCon _ _ _ _ _ (Just dcons@(_ :: _)) _) <- lookupDefExact !(toFullNames tn) defs.gamma | _ => pure False
-        not <$> anyM (mayBuild normDom) dcons
-
-    openAt : Opened -> List ClosedTerm -> Core (Bool, Opened)
-    openAt opened [] = pure (False, opened)
-    openAt (Settled empty) _ = pure (empty, Settled empty)
-    openAt (Raw env ty) (v :: vs) = do
-      Arrow env rig dom sc <- piHead env ty | NonPi => pure (False, Settled False)
-      if isErased rig && !(isUninhabited (instantiateAll env dom)) then pure (True, Settled True)
-        else map (Open env sc v) <$> openAt (Raw (v :: env) sc) vs
-    openAt (Open env sc at rest) (v :: vs) =
-      let keep = sameIndex Reopening at v || not (NatSet.elem 0 (freeIndicesSet 0 sc))
-      in map (Open env sc v) <$> openAt (if keep then rest else Raw (v :: env) sc) vs
 
 agreed : (a -> a -> Bool) -> List a -> Maybe a
 agreed _ [] = Nothing

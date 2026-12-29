@@ -30,52 +30,13 @@ boundaryOfPropsInvalidates p inv with (p.ownership)
     _ | False = Refl
     _ | True  = rewrite inv in Refl
 
-||| Every instruction whose intrinsic `UOp.Props.instrProps` row reports
-||| `invalidatesHeapReads = True` crosses a rewrite boundary.
+||| Every node whose authoritative `UOp.Props.nodeProps` row reports
+||| `invalidatesHeapReads = True` crosses a rewrite boundary (including
+||| `CastBitcast : TFin _` domain guards via `nodeProps`).
 export
-0 invalidatesCrossesBoundary : (ins : Instruction) ->
-                               (instrProps ins).invalidatesHeapReads = True ->
-                               isJust (boundaryOfInstr ins) = True
-invalidatesCrossesBoundary (InstGuard {}) _ = Refl
-invalidatesCrossesBoundary (InstConst _) inv impossible
-invalidatesCrossesBoundary (InstAlu op) inv with (aluRequiresNonZero op)
-  _ | False impossible
-  _ | True impossible
-invalidatesCrossesBoundary (InstCast op) inv with (castNeedsFinite op)
-  _ | False impossible
-  _ | True impossible
-invalidatesCrossesBoundary InstWhere inv impossible
-invalidatesCrossesBoundary (InstSwitch _ _) inv impossible
-invalidatesCrossesBoundary (InstCon _ _ _) inv impossible
-invalidatesCrossesBoundary (InstField _ _ _) inv impossible
-invalidatesCrossesBoundary InstTag inv impossible
-invalidatesCrossesBoundary (InstLambda _ _) inv impossible
-invalidatesCrossesBoundary InstApply _ = Refl
-invalidatesCrossesBoundary (InstMemoDelay _ _) inv impossible
-invalidatesCrossesBoundary (InstMemoForce _) _ = Refl
-invalidatesCrossesBoundary (InstArrayBuild _ _) _ = Refl
-invalidatesCrossesBoundary InstArrayIndex inv impossible
-invalidatesCrossesBoundary (InstArrayView _) inv impossible
-invalidatesCrossesBoundary (InstRange _ _) _ = Refl
-invalidatesCrossesBoundary (InstReduce _ _ _) _ = Refl
-invalidatesCrossesBoundary (InstSync _) _ = Refl
-invalidatesCrossesBoundary (InstAlloc kind) inv = boundaryOfPropsInvalidates (allocProps kind) inv
-invalidatesCrossesBoundary InstLoad inv impossible
-invalidatesCrossesBoundary InstStore _ = Refl
-invalidatesCrossesBoundary (InstExchange _ _) _ = Refl
-invalidatesCrossesBoundary (InstArrayUpdate _) _ = Refl
-invalidatesCrossesBoundary (InstShuffle _) inv impossible
-invalidatesCrossesBoundary InstDup inv impossible
-invalidatesCrossesBoundary (InstDrop _) _ = Refl
-invalidatesCrossesBoundary InstIsUnique inv impossible
-invalidatesCrossesBoundary (InstReset _) _ = Refl
-invalidatesCrossesBoundary (InstReuse _ _ _) _ = Refl
-invalidatesCrossesBoundary (InstHole hk) inv = boundaryOfPropsInvalidates (holeProps hk) inv
-invalidatesCrossesBoundary (InstFrameOp _ _) _ = Refl
-invalidatesCrossesBoundary (InstCall _) _ = Refl
-invalidatesCrossesBoundary (InstTailCall _) _ = Refl
-invalidatesCrossesBoundary (InstExtCall (BuiltinCall bs)) inv = boundaryOfPropsInvalidates (extBuiltinProps (builtinExtSym bs)) inv
-invalidatesCrossesBoundary (InstExtCall (RustCall _)) _ = Refl
-invalidatesCrossesBoundary InstReturn inv impossible
-invalidatesCrossesBoundary (InstJump _) inv impossible
-invalidatesCrossesBoundary (InstCrash _ _) inv impossible
+0 invalidatesCrossesBoundary : (nd : UOpNode) ->
+                               (nodeProps nd).invalidatesHeapReads = True ->
+                               isJust (boundaryOfNode nd) = True
+invalidatesCrossesBoundary nd inv with (case nd.instr of InstGuard {} => True; _ => False)
+  _ | True  = Refl
+  _ | False = boundaryOfPropsInvalidates (nodeProps nd) inv

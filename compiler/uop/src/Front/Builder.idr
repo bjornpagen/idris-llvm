@@ -295,8 +295,22 @@ record OpenRegion where
   result    : Ty
   args      : List BlockArg
   stepsRev  : List UOpId
+  stepCount : Nat
   bindings  : SortedMap UOpId LocalDef
   recipes   : SortedMap PureKey UOpId
+
+public export
+record ScopeFrontier where
+  constructor MkScopeFrontier
+  sfFnName    : String
+  sfRegionId  : RegionId
+  sfStepCount : Nat
+  sfTopStep   : Maybe UOpId
+
+public export
+Eq ScopeFrontier where
+  a == b = a.sfFnName == b.sfFnName && a.sfRegionId == b.sfRegionId
+        && a.sfStepCount == b.sfStepCount && a.sfTopStep == b.sfTopStep
 
 -- Inserting the erased length never exchanges the two live fields.
 public export
@@ -442,9 +456,56 @@ Show RepReject where
   show (RejMissingCarrier n) = "verified List carrier unavailable for " ++ show n
   show (RejPartialFamily n got) = "sequence family " ++ show n ++ " requires exact saturation (2 args), got " ++ show got
 
+export total
+refuseSequenceRep : FC -> RepReject -> FrontErr
+refuseSequenceRep fc rej =
+  refuse RefType fc ("invalid custom sequence representation: " ++ show rej)
+    "satisfy the indexed-sequence representation contract or remove the malformed eliminator"
+
+||| Resolve a data constructor to its certified `CertifiedSequence` and role when
+||| its owning family lowers to `List`. Refuses malformed contracted families.
+export
+data CtorProjection : (0 source : Name) -> Type where
+  Project : {0 w : CheckedWorld} -> {0 fam : DeclHandle w} -> {0 source : Name} ->
+            (0 rep : CertifiedSequence w fam) -> Name -> Nat -> List Bool -> CtorProjection source
+
+||| A certified source must fit exactly the tag and payload of the selected sum.
+export total
+placeCtor : SumInfo -> (src : Name) -> Maybe (CtorProjection src) -> Maybe (CtorInfo, Name, List Bool)
+placeCtor info src Nothing = do
+  ci <- find (\c => c.ctorName == src) info.ctors
+  Just (ci, src, ci.erasedPos)
+placeCtor info src (Just (Project _ name tag mask)) = do
+  guard (isExactListName info.tyName)
+  ci <- getAt tag info.ctors
+  let layout = if tag == 0 then [True] else [True, False, False]
+  guard (ci.ctorName == name && ci.ctorId == tag && ci.ctorSum == info.sumId &&
+         ci.arity == length layout && ci.erasedPos == layout && S (length ci.fieldTys) == ci.arity)
+  Just (ci, src, mask)
+
 export
 seqListN : Name
 seqListN = NS basicsNS (knownUN KList)
+
+export
+carrierShapeOf : {0 ws : Scope} -> Nat -> Term ws -> Maybe (Name, BoundaryDirection, Nat)
+carrierShapeOf ar = go 0 Nothing Nothing
+  where
+    go : {0 us : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Term us -> Maybe (Name, BoundaryDirection, Nat)
+    go d a n (Bind _ _ (Pi _ rig _ dom) sc) =
+      if isErased rig && isSeqTypeTerm dom && isNothing a then go (S d) (Just d) n sc
+      else if isErased rig && isSeqNatTy dom && isNothing n then go (S d) a (Just d) sc
+      else do
+        guard (not (isErased rig || isLinear rig) && S d == ar)
+        i <- a
+        case n of
+          Just j => do
+            (Ref _ (TyCon _) f, _) <- pure (unwindApp (stripWrap dom)) | _ => Nothing
+            toMaybe (isSeqFamilyApp f d i j dom && isSeqUnaryTyApp seqListN ar i sc) (f, ToCarrier, i)
+          Nothing => do
+            (Ref _ (TyCon _) f, [t, _]) <- pure (unwindApp (stripWrap sc)) | _ => Nothing
+            toMaybe (isSeqUnaryTyApp seqListN d i dom && isSeqLocalPos ar i t) (f, FromCarrier, i)
+    go _ _ _ _ = Nothing
 
 export
 isSeqTypeTerm : Term vs -> Bool
@@ -561,12 +622,16 @@ seqClassifyConsMethod fam consCon depth aPos pPos = go depth Nothing Nothing Not
          Term ws -> Maybe (Nat, ElimStepKind)
     go d k h t ih (Bind _ _ (Pi _ r _ dom) sc) =
       if isErased r then if isNothing k && isSeqNatTy dom then go (S d) (Just d) h t ih sc else Nothing
+      else if isLinear r then Nothing
       else if isNothing h && isSeqLocalPos d aPos dom then go (S d) k (Just d) t ih sc
       else do
         i <- k
         if isNothing t && isSeqFamilyApp fam d aPos i dom then go (S d) k h (Just d) ih sc else do
           j <- t
-          let (kind, ty) = case stripWrap dom of TDelayed _ _ x => (InductiveDelayed, x); _ => (InductiveStrict, dom)
+          (kind, ty) <- case stripWrap dom of
+                          TDelayed _ LLazy x => Just (InductiveDelayed, x)
+                          TDelayed {}        => Nothing
+                          _                  => Just (InductiveStrict, dom)
           guard (isNothing ih && isSeqMotiveApp d pPos (isSeqLocalPos d i) (isSeqLocalPos d j) ty)
           go (S d) k h t (Just kind) sc
     go d (Just k) (Just h) (Just t) ih ret =
@@ -590,7 +655,7 @@ seqClassifyElimTelescope fam nilCon consCon fnName ty =
       else do
         a <- mA
         if isNothing mP && isSeqMotiveType True fam d a dom then go (S d) mA mN (Just (d, isErased rig)) mZ mS mX sc else do
-          guard (not (isErased rig))
+          guard (not (isErased rig || isLinear rig))
           if isNothing mX && maybe False (\n => isSeqFamilyApp fam d a n dom) mN then go (S d) mA mN mP mZ mS (Just d) sc else do
             (p, _) <- mP
             if isNothing mZ && isSeqMotiveApp d p isSeqZeroTerm (isNilApp d a) dom then go (S d) mA mN mP (Just d) mS mX sc else do
@@ -630,7 +695,8 @@ seqVerifyElimBody z s sig gd = do
       True <- pure (isLocalIdx (n + sig.sPos) f && isLocalIdx h x && isLocalIdx t xs) | False => Left bad
       case (kind, map stripWrap rest) of
         (OneLayerCase, []) => Right ()
-        (InductiveDelayed, [TDelay _ _ _ ih]) => recur n t ih
+        (InductiveDelayed, [TDelay _ (MkDelaying LLazy _) _ ih]) => recur n t ih
+        (InductiveDelayed, [TDelay {}]) => Left (RejStrictnessMismatch sig.elimName)
         (InductiveStrict, [TDelay {}]) => Left (RejStrictnessMismatch sig.elimName)
         (InductiveStrict, [ih]) => recur n t ih
         (InductiveDelayed, [_]) => Left (RejStrictnessMismatch sig.elimName)
@@ -1006,7 +1072,10 @@ rejectOnly (MkClosureLedger settled) h = MkClosureLedger (SortedMap.insert h Slo
 isForbiddenHatchName : Name -> Bool
 isForbiddenHatchName n =
   exactNameEq n (NS builtinNS (knownUN Kassert_total)) ||
-  exactNameEq n (NS builtinNS (knownUN Kassert_smaller))
+  exactNameEq n (NS builtinNS (knownUN Kassert_smaller)) ||
+  (case n of
+     NS ns (UN (Basic ident)) => ns == builtinNS && ident.text == "assert_linear"
+     _ => False)
 
 ||| Resolve every dependency name strictly through `CheckedWorld`'s `resolveBinding`,
 ||| handling BOTH its explicit primitive side and its checked declaration side.
@@ -1036,7 +1105,12 @@ closureDeps : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> Name -> GlobalDe
               Core (Either Name (List (DeclHandle w)))
 closureDeps w name gd = case signatureRefs gd of
   Nothing => pure (Left name)
-  Just types => resolveDepsInWorld w (map fst (refersTo gd) ++ types)
+  Just types =>
+    let tconExtras = case gd.definition of
+          TCon _ _ _ _ mut (Just dcs) _ => mut ++ dcs
+          TCon _ _ _ _ mut Nothing _    => mut
+          _ => []
+    in resolveDepsInWorld w (map fst (refersTo gd) ++ tconExtras ++ types)
 
 -- The trial map starts at the settled map and gains one entry per newly
 -- visited slot. A back edge skips that entry. Only an empty worklist can
@@ -1567,28 +1641,43 @@ checkCrossing : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 fam : Dec
 checkCrossing gd decl actuals family cert dir = do
   let spec = certifiedLayout cert
   PMDef _ xs body <- pure gd.definition | _ => pure Nothing
+  let ar = length xs
+  True <- pure (ar == S (operandIndex dir) && length actuals == ar) | False => pure Nothing
+  fnTy <- toFullNames gd.type
+  Just (famFromTy, dirFromTy, aPos) <- pure (carrierShapeOf ar fnTy) | Nothing => pure Nothing
+  True <- pure (exactNameEq famFromTy family && dirFromTy == dir) | False => pure Nothing
   fn <- toFullNames (declarationName decl)
-  let run : {0 src,dst : Nat} -> Name -> ConsShape src -> Name -> ConsShape dst -> Core (Either () ())
+  let nonScrutOk : {0 ws : Scope} -> Nat -> (Nat, Term ws) -> Bool
+      nonScrutOk nCargs (k, r) =
+        if k == operandIndex dir then False
+        else NatSet.elem k gd.eraseArgs || isSeqLocalPos (nCargs + ar) k r
+      run : {0 src,dst : Nat} -> Name -> ConsShape src -> Name -> ConsShape dst -> Core (Either () ())
       run srcNil srcCons dstNil dstCons = matchTwoCtorCase body (operandIndex dir) srcNil srcCons ()
-        (\_, rhs => case unwindApp (stripWrap rhs) of
-          (Ref _ (DataCon 0 1) cn, [_]) => if cn == dstNil then Right () else Left ()
+        (\nCargs, rhs => case unwindApp (stripWrap rhs) of
+          (Ref _ (DataCon 0 1) cn, [argA]) =>
+            if exactNameEq cn dstNil && (isLocalIdx 0 argA || isSeqLocalPos (nCargs + ar) aPos argA)
+              then Right () else Left ()
           _ => Left ())
-        (\_, h, t, rhs => do
+        (\nCargs, h, t, rhs => do
           (Ref _ (DataCon 1 size) cn, args) <- pure (unwindApp (stripWrap rhs)) | _ => Left ()
           Just (x,rest) <- pure (fields dstCons.order args) | Nothing => Left ()
           (Ref _ Func callee, rec) <- pure (unwindApp (stripWrap rest)) | _ => Left ()
-          if cn == dstCons.ctorName && size == length args && isLocalIdx h x && callee == fn && length rec == length xs
-             && maybe False (isLocalIdx t) (getAt (operandIndex dir) rec) then Right () else Left ())
+          let recOk = all (\(k, r) => if k == operandIndex dir then isLocalIdx t r
+                                      else nonScrutOk nCargs (k, r))
+                          (zip [0 .. length rec] rec)
+          if exactNameEq cn dstCons.ctorName && size == length args && isLocalIdx h x
+             && exactNameEq callee fn && length rec == ar && recOk
+            then Right () else Left ())
   Right () <- (case dir of
     ToCarrier => run spec.sourceNil spec.sourceCons spec.carrier.carrierNil spec.carrier.carrierCons
     FromCarrier => run spec.carrier.carrierNil spec.carrier.carrierCons spec.sourceNil spec.sourceCons)
     | Left () => pure Nothing
-  if length actuals == S (operandIndex dir) then select spec fn else throw (InternalError "unsaturated carrier operand")
+  select spec fn
   where
     select : SequenceLayout -> Name -> Core (Maybe (Crossing w gd actuals))
     select spec n with (getAt (operandIndex dir) actuals) proof chosen
       _ | Just x = pure (Just (Structural decl n family spec dir x chosen))
-      _ | Nothing = throw (InternalError "missing carrier operand")
+      _ | Nothing = pure Nothing
 
 -- Use the checker’s own binder, locale and full-name tables. One arena
 -- shares the actuals (including erased ones), refinements and captures.
@@ -1798,7 +1887,7 @@ openRegion : RegionId -> Ty -> List (Ty, OwnershipMode) -> Bound Definitions ->
              SortedMap UOpId LocalDef -> SortedMap PureKey UOpId -> (OpenRegion, Bound Definitions)
 openRegion rid result params start outer recipes =
   let (args, next, env) = bindArgs params start outer
-  in (MkOpenRegion rid result args [] env recipes, next)
+  in (MkOpenRegion rid result args [] 0 env recipes, next)
   where
     bindArgs : List (Ty, OwnershipMode) -> Bound Definitions -> SortedMap UOpId LocalDef ->
                (List BlockArg, Bound Definitions, SortedMap UOpId LocalDef)
@@ -1835,6 +1924,18 @@ builderFnName b = b.self.mangledName
 export
 builderRegionId : FnBuilder -> RegionId
 builderRegionId b = b.current.rgnId
+
+export
+builderFrontier : FnBuilder -> ScopeFrontier
+builderFrontier b =
+  MkScopeFrontier b.self.mangledName b.current.rgnId b.current.stepCount (head' b.current.stepsRev)
+
+export
+builderPrevFrontier : FnBuilder -> Maybe ScopeFrontier
+builderPrevFrontier b = case b.current.stepsRev of
+  [] => Nothing
+  [_] => Just (MkScopeFrontier b.self.mangledName b.current.rgnId 0 Nothing)
+  (_ :: prev :: _) => Just (MkScopeFrontier b.self.mangledName b.current.rgnId (pred b.current.stepCount) (Just prev))
 
 export
 builderStepsRev : FnBuilder -> List UOpId
@@ -1947,10 +2048,10 @@ discharge m args permit@(Structural decl _ _ rep dir _ _) fc env ty b key result
   in case m of
     DestExpr => let (u,out) = result in do
       atSite loc (checkOperands out [u] [ty] "carrier")
-      let occ = case binding out u of
-                  Just (Input defRgn _) => OccFormal defRgn u
-                  Just (Defined nd)     => OccNode nd.home u
-                  Nothing               => OccNode (builderRegionId out) u
+      occ <- case binding out u of
+               Just (Input defRgn _) => Right (OccFormal defRgn u)
+               Just (Defined nd)     => Right (OccNode nd.home u)
+               Nothing               => Left (badOperand loc "carrier operand is not bound in its region")
       (u,) <$> keep occ out
     DestTail => let (exit,out) = result in (exit,) <$> keep (OccTailExit (builderRegionId out) (nextId out)) out
 
@@ -2094,7 +2195,7 @@ Binding r = (ins : Instruction) -> (t : Ty) -> (xs : List UOpId) ->
 emitStmt : Binding (UOpId, FnBuilder)
 emitStmt ins ty srcs b =
   let nd = bindNode (nextId b) ty b.current.rgnId srcs ins
-  in define nd ({ stepsRev $= (nd.nodeId ::) } b.current) b
+  in define nd ({ stepsRev $= (nd.nodeId ::), stepCount $= S } b.current) b
 
 export
 finishBody : Loc -> RegionEnd -> Either FrontErr (UOpId, FnBuilder)
@@ -2497,7 +2598,7 @@ emitCon loc ci fields b = do
       emitField loc ci 0 u mid = Right (v, out),
       builderStepsRev out = v :: u :: builderStepsRev b,
       fieldAccess (packedField (holeMask FreshCell) 0) [x,y] = FirstInput {xs = [y]} x)
-freshPairOrder loc ci x y (MkFnBuilder _ _ _ _ _ (MkOpenRegion _ _ _ _ _ _) _ _ _) t other live fields supplied cell =
+freshPairOrder loc ci x y (MkFnBuilder _ _ _ _ _ (MkOpenRegion _ _ _ _ _ _ _) _ _ _) t other live fields supplied cell =
   (rewrite live in rewrite fields in rewrite supplied in Refl,
    rewrite cell in rewrite fields in Refl, Refl, Refl)
 
@@ -3571,6 +3672,50 @@ ReservedWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
 ReservedWorker {w} decl io ps ret =
   Subset FnInfo (\i => (SpecializedRef w decl io ps i, i.retTy = ret, i.paramTys = runtimeParams ps))
 
+hexDigit : Nat -> Char
+hexDigit 0  = '0'
+hexDigit 1  = '1'
+hexDigit 2  = '2'
+hexDigit 3  = '3'
+hexDigit 4  = '4'
+hexDigit 5  = '5'
+hexDigit 6  = '6'
+hexDigit 7  = '7'
+hexDigit 8  = '8'
+hexDigit 9  = '9'
+hexDigit 10 = 'a'
+hexDigit 11 = 'b'
+hexDigit 12 = 'c'
+hexDigit 13 = 'd'
+hexDigit 14 = 'e'
+hexDigit _  = 'f'
+
+hexByte : Nat -> String
+hexByte b = pack [hexDigit (divNatNZ b 16 SIsNonZero), hexDigit (modNatNZ b 16 SIsNonZero)]
+
+hexCodePoint : Nat -> String
+hexCodePoint n =
+  if n < 0x80 then hexByte n
+  else if n < 0x800 then
+    hexByte (0xC0 + divNatNZ n 64 SIsNonZero) ++ hexByte (0x80 + modNatNZ n 64 SIsNonZero)
+  else if n < 0x10000 then
+    hexByte (0xE0 + divNatNZ n 4096 SIsNonZero)
+      ++ hexByte (0x80 + modNatNZ (divNatNZ n 64 SIsNonZero) 64 SIsNonZero)
+      ++ hexByte (0x80 + modNatNZ n 64 SIsNonZero)
+  else
+    hexByte (0xF0 + divNatNZ n 262144 SIsNonZero)
+      ++ hexByte (0x80 + modNatNZ (divNatNZ n 4096 SIsNonZero) 64 SIsNonZero)
+      ++ hexByte (0x80 + modNatNZ (divNatNZ n 64 SIsNonZero) 64 SIsNonZero)
+      ++ hexByte (0x80 + modNatNZ n 64 SIsNonZero)
+
+mangleIdentChar : Char -> String
+mangleIdentChar '_' = "__"
+mangleIdentChar c =
+  let code = cast {to = Nat} (ord c) in
+  if (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    then singleton c
+    else "_x" ++ hexCodePoint code ++ "_"
+
 export
 reserveWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
                 (decl : Declaration w gd) -> (execIO : Bool) ->
@@ -3578,7 +3723,7 @@ reserveWorker : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
                 (ReservedWorker decl execIO ps retTy, Bound Functions)
 reserveWorker decl execIO ps retTy start =
   let (fid, next) = allot start
-      mangle = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (unpack (show (declarationName decl))))
+      mangle = concatMap mangleIdentChar (unpack (show (declarationName decl)))
       name = "idr_" ++ mangle ++ (if execIO then "__io" else "") ++ "__f" ++ show fid
   in (Element (MkFnInfo fid name (runtimeParams ps) retTy) (MkSpecRef, Refl, Refl), next)
 
@@ -3652,22 +3797,31 @@ lowerCrossing m args law owner fc env tgtTy b lower = do
     symbols (Structural _ fn fam rep _ _ _) =
       [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName]
 
--- Closed natural-number evaluator local to `Builder` (structurally recursive,
--- zero fuel, zero downstream deps).
+-- Unified closed natural-number evaluator shared by `Builder` and `Lower`
+-- (structurally recursive, zero fuel, zero downstream deps).
+public export
+evalClosedNat : Term vs -> Maybe Integer
+evalClosedNat (Ref _ (DataCon _ _) dn) = case classifyDataCon dn of
+  Just DCZ  => Just 0
+  Just DCFZ => Just 0
+  _         => Nothing
+evalClosedNat (App _ (Ref _ (DataCon _ _) dn) x) = case classifyDataCon dn of
+  Just DCS  => (+ 1) <$> evalClosedNat x
+  Just DCFZ => Just 0
+  _         => Nothing
+evalClosedNat (App _ (App _ (Ref _ (DataCon _ _) dn) _) x) =
+  if classifyDataCon dn == Just DCFS then (+ 1) <$> evalClosedNat x else Nothing
+evalClosedNat (App _ (Ref _ Func fn) x) =
+  case naturalOperationNamed fn of
+    Just OfInteger => evalClosedNat x
+    _              => Nothing
+evalClosedNat (PrimVal _ (BI n)) = if n >= 0 then Just n else Nothing
+evalClosedNat (As _ _ _ p)       = evalClosedNat p
+evalClosedNat _                  = Nothing
+
 public export
 closedNatVal : ClosedTerm -> Maybe Nat
-closedNatVal (PrimVal _ (BI n)) = if n >= 0 then Just (cast n) else Nothing
-closedNatVal (Ref _ (DataCon _ _) cn) =
-  if classifyDataCon cn == Just DCZ then Just 0 else Nothing
-closedNatVal (App _ (Ref _ (DataCon _ _) cn) k) =
-  case classifyDataCon cn of
-    Just DCS  => S <$> closedNatVal k
-    Just DCFZ => Just 0
-    _         => Nothing
-closedNatVal (App _ (App _ (Ref _ (DataCon _ _) cn) _) k) =
-  if classifyDataCon cn == Just DCFS then S <$> closedNatVal k else Nothing
-closedNatVal (As _ _ _ p) = closedNatVal p
-closedNatVal _ = Nothing
+closedNatVal tm = cast <$> evalClosedNat tm
 
 -- Pure, total constructor-specialization helpers local to `Builder`
 -- (zero fuel, zero `Core.Normalise`, zero caller-chosen layout evidence).
@@ -3946,10 +4100,10 @@ instCtorEqWitnesses bMap = go 0 []
     witness _ _ = Nothing
 
     go : Nat -> SubstEnv vs [] -> Term vs -> List (ClosedTerm, ClosedTerm)
-    go pos sub (Bind _ _ (Pi _ _ _ dom) sc) =
+    go pos sub (Bind _ _ (Pi _ rig _ dom) sc) =
       let v = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap)
           rest = go (S pos) (v :: sub) sc
-      in maybe rest (:: rest) (witness sub dom)
+      in if isErased rig then rest else maybe rest (:: rest) (witness sub dom)
     go _ _ _ = []
 
 ||| Single authenticated closed sum layout for a checked world, sum ID, type name,
@@ -3973,6 +4127,13 @@ data SumRegKind : (0 w : CheckedWorld) -> (0 sid : Nat) -> (0 tyName : Name) ->
                    SumRegKind w sid tyName ctors
   UnionSealed    : (arms : List CtorInfo) -> SumRegKind w sid tyName ctors
   PolyOpen       : (sigKey : ClosedTerm) -> SumRegKind w sid tyName ctors
+  PolySealed     : (sigKey : ClosedTerm) -> SumRegKind w sid tyName ctors
+
+public export
+data PolySiteState
+  = SiteUnbuilt FnInfo
+  | SiteBuiltAt Nat FnInfo
+  | SiteSealed FnInfo
 
 record SumRegEntry (0 w : CheckedWorld) where
   constructor MkSumRegEntry
@@ -4064,6 +4225,7 @@ entryToSumInfo (MkSumRegEntry sid nm []    (NominalPending tyArgs))  = MkSumInfo
 entryToSumInfo (MkSumRegEntry sid nm ctors (NominalSealed tyArgs _)) = MkSumInfo sid nm ctors (Nominal tyArgs)
 entryToSumInfo (MkSumRegEntry sid nm ctors (UnionSealed arms))       = MkSumInfo sid nm ctors (Union arms)
 entryToSumInfo (MkSumRegEntry sid nm ctors (PolyOpen sigKey))        = MkSumInfo sid nm ctors (Functions sigKey)
+entryToSumInfo (MkSumRegEntry sid nm ctors (PolySealed sigKey))      = MkSumInfo sid nm ctors (Functions sigKey)
 
 export
 lookupSumInfoReg : Nat -> SumRegistry w -> Maybe SumInfo
@@ -4238,7 +4400,8 @@ nominalMatches reg sid tn args = case IntMap.lookup (cast sid) reg.srEntries of
 export
 isPolySumIn : SumRegistry w -> Nat -> Bool
 isPolySumIn reg sid = case IntMap.lookup (cast sid) reg.srEntries of
-  Just (MkSumRegEntry _ _ _ (PolyOpen _)) => True
+  Just (MkSumRegEntry _ _ _ (PolyOpen _))   => True
+  Just (MkSumRegEntry _ _ _ (PolySealed _)) => True
   _ => False
 
 export
@@ -4558,6 +4721,16 @@ addPolyMemberCtor reg sid ctorName capTys = case IntMap.lookup (cast sid) reg.sr
         entry' = MkSumRegEntry esid nm ctors' (PolyOpen masked)
         reg' = { srEntries $= IntMap.insert (cast esid) entry' } reg
     in Just (newCtor, ctors', reg')
+  _ => Nothing
+
+||| Seal a registered `PolyOpen` sum once all polymorphic dispatch sites are built.
+export
+sealPolySum : SumRegistry w -> (sid : Nat) -> Maybe (SumRegistry w)
+sealPolySum reg sid = case IntMap.lookup (cast sid) reg.srEntries of
+  Just (MkSumRegEntry esid nm ctors (PolyOpen masked)) =>
+    let entry' = MkSumRegEntry esid nm ctors (PolySealed masked)
+    in Just ({ srEntries $= IntMap.insert (cast esid) entry' } reg)
+  Just (MkSumRegEntry _ _ _ (PolySealed _)) => Just reg
   _ => Nothing
 
 public export

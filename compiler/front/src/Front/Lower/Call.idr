@@ -47,7 +47,6 @@ import Front.Lower.Unify
 import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
-import Front.Representation.Sequence
 import Idris.Snapshot
 import Libraries.Data.IntMap
 import Libraries.Data.NatSet
@@ -364,6 +363,8 @@ mutual
           _ => (srcTy == TBig && dstTy == TBig && integerToNat src.payload dst.payload) ||
                (isJust (isFinDomain src.payload) && isJust (isFinDomain dst.payload))
     if not inspectable then failOrCrash
+      else if isFinDomain src.payload == Just (Just 0)
+        then do st <- get LSt; bindL (ensureFinCrashFn fc dstTy) $ \info => pure (emitCall (crashLoc st fc) info [] b0)
       else if missing
         then failE (refuse RefType fc "cannot establish the destination Fin bound for this transport"
                       "keep the bound live and transport the element before storing it")
@@ -537,7 +538,7 @@ applyClosureArgs cb fc lenv curUid curTy@(TSum sid) (a :: rest) b0 = do
           Just s  => pure s
           Nothing => do
             info <- newFn ("__idris_poly_apply_" ++ show sid) ((TSum sid, Owned) :: either (const []) singleton arg) retTy
-            let s = MkPolyApplySite info sid fc arg 0 False
+            let s = MkPolyApplySite info sid fc arg (SiteUnbuilt info)
             update LSt (registerPolySite sid key s)
             pure s
         let apply : List UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
@@ -718,7 +719,7 @@ castResult : (m : CallDest) -> FC -> Ty -> (UOpId, Ty, FnBuilder) -> LowerM (Cal
 castResult DestTail fc t@(TSum sid) value@(_, _, paid) =
   bindL (lookupSumInfo sid) $ \case
     Just si => case (si.ctors, si.origin) of
-      ([], Nominal _) => ok (CrashAt CrashPremiseFalse (fcToLoc fc), paid)
+      ([], Nominal _) => do st <- get LSt; ok (CrashAt CrashPremiseFalse (crashLoc st fc), paid)
       _ => map (liftCallOut DestTail) <$> asResult fc t value
     _ => map (liftCallOut DestTail) <$> asResult fc t value
 castResult m fc t value = map (liftCallOut m) <$> asResult fc t value
@@ -1020,6 +1021,7 @@ unfoldStaticBind : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState wo
                    FC -> GlobalDef -> List RtArg -> List (Term vars) -> List (Term vars) -> LocalEnv vars ->
                    Core (Maybe (Term vars))
 unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv = do
+  False <- isCertifiedCrossingHead gdef.fullname | True => pure Nothing
   Just unfolded <- tryUnfoldStaticApp gdef rtTerms callArgs lenv | Nothing => pure Nothing
   let ordTm = foldl (App fc) (weakenClosed lenv unfolded) extraArgs
   case (extraArgs, directBindHead unfolded) of
@@ -1045,14 +1047,14 @@ lowerMonoCall m cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
         Right (resUid, b2) <- pure (emitCall (fcToLoc fc) fnInfo aUids raw) | Left err => failE err
         ignore (cb.cbRecordPureCall resUid fullN callArgs sArgs lenv aUids fnInfo.retTy b2)
         applyAndCoerce m cb fc lenv resUid fnInfo.retTy extraArgs expTy b2
-  in flip bindL (noteTransport m gdef.location gdef callArgs lenv) $ case extraArgs of
+  in flip bindL (noteTransport m fc gdef callArgs lenv) $ case extraArgs of
     [] => case tailCompat m raw fnInfo.retTy expTy of
       DirectTail Refl =>
-        bindL (cb.cbTryRewriteTail fc fullN callArgs sArgs lenv aUids fnInfo.retTy raw) $ \case
+        bindL (cb.cbTryRewrite DestTail fc fullN callArgs sArgs lenv aUids fnInfo.retTy raw) $ \case
           Just end => ok end
           Nothing  => ok (TailTo fnInfo aUids, raw)
       CoerceValue =>
-        bindL (cb.cbTryRewriteExpr fc fullN callArgs sArgs lenv aUids fnInfo.retTy raw) $ \case
+        bindL (cb.cbTryRewrite DestExpr fc fullN callArgs sArgs lenv aUids fnInfo.retTy raw) $ \case
           Just (rwUid, b2) => map (liftCallOut m) <$> coerceUnionVal fc rwUid fnInfo.retTy expTy b2
           Nothing          => emitFallback
     _ => emitFallback
@@ -1204,7 +1206,10 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
               lowerOp x start = lowerAtDest dm cb fc lenv x targetTy start
               lowerSat : List (Term vars) -> List (Term vars) -> Core (Either FrontErr (CallOut dm))
               lowerSat actuals extra = do
-                (carrier, transfer) <- callShape fullN call.callee
+                carrier <- if ar == 2 || ar == 3
+                             then map (\(f, d, _) => (f, d)) . carrierShapeOf ar <$> (unfoldPiSpine Env.empty call.callee.type >>= toFullNames)
+                             else pure Nothing
+                transfer <- passage fullN call.callee
                 Right Nothing <- tryCarrierIdentityCall carrier call.callee call.origin actuals
                   | Left rej => failE (refuseSequenceRep fc rej)
                   | Right (Just law) => case extra of

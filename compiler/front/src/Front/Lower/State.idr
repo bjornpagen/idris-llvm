@@ -319,12 +319,11 @@ stepKey (Depend _ _ _ value)     = Just (either SAStatic SARuntime value)
 public export
 record PolyApplySite where
   constructor MkPolyApplySite
-  function     : FnInfo
-  paPolySid    : Nat
-  paFc         : FC
-  paArgument   : Either ClosedTerm (Ty, OwnershipMode)
-  paDischarged : Nat
-  paBuilt      : Bool
+  function   : FnInfo
+  paPolySid  : Nat
+  paFc       : FC
+  paArgument : Either ClosedTerm (Ty, OwnershipMode)
+  paState    : PolySiteState
 
 -- Only a static term or a captured function can extend a chain. A
 -- runtime singleton still has a key but never contributes a parent.
@@ -340,17 +339,6 @@ public export
 SpecStack : Type
 SpecStack = NameMap (List (List ArgGrowth))
 
--- The enclosing function's type, opened as far as a case arm has needed it.
--- `Open` keeps the rest of the type and the parameter value it was opened at,
--- so the next arm opens again only what its refinement changed. The values
--- wait in an environment, so opening a binder copies nothing after it. `Settled`
--- is the answer: whether an erased parameter's type has no constructor.
-public export
-data Opened : Type where
-  Raw     : SubstEnv vs [] -> Term vs -> Opened
-  Open    : SubstEnv vs [] -> Term (x :: vs) -> (at : ClosedTerm) -> Opened -> Opened
-  Settled : Bool -> Opened
-
 -- Pattern matching and primitive admission consult the same lexical
 -- function, whether it is named or exposed inside a selector.
 public export
@@ -363,7 +351,6 @@ record FnScope where
   diagCallFc  : Maybe FC
   partialName : Maybe Name -- crashes at a missing clause under this name
   curFnNames  : List Name
-  curFnType   : Opened
   curFnArity  : Nat
 
 ||| Call-site origin split into runtime crash attribution (only carried when the
@@ -482,7 +469,6 @@ record LowerState (0 world : CheckedWorld) where
   polySitesBySid   : IntMap (List ApplyKey)
   pendingPolyQueue : List ApplyKey
   pendingPolySet   : SortedSet ApplyKey
-  polyVisits       : Nat
   rustImports      : RustRegistry
   providers        : Providers KnownFn world rustImports
   receiptTyMap     : NameMap (Maybe ReceiptSpec)
@@ -492,7 +478,7 @@ record LowerState (0 world : CheckedWorld) where
   inlineAcyclicMap : NameMap Bool
   inlineActions : NameMap ActionFacts
   constructors : NameMap (Maybe ConstructorDecl)
-  callShapes : NameMap (Maybe (Name, BoundaryDirection), Maybe Passage)
+  passages : NameMap (Maybe Passage)
   seqCache : SortedMap (DeclHandle world) (SeqCacheEntry world)
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
@@ -502,9 +488,9 @@ initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool
                     ((b : BuiltBody) -> (0 acc : SupportBody world b) -> Core ()) -> LowerState world
 initialLowerState world buf mods tracing imports providers installSupport =
   MkLowerState world Refl buf emptySumRegistry (NameMap.empty, NameMap.empty) emptyClosTable emptyBound StringMap.empty StringMap.empty NameMap.empty
-    empty empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
+    empty empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty emptyClosureLedger tracing
-    empty empty empty [] SSet.empty 0
+    empty empty empty [] SSet.empty
     imports providers NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty SortedMap.empty (0, empty)
 
@@ -668,10 +654,8 @@ record LowerCallbacks (0 cbWorld : CheckedWorld) where
                   Term vars -> Term vars -> FnBuilder -> LowerM {world = cbWorld} (UOpId, FnBuilder)
   cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> SourceCall cbWorld -> List (Term vars) ->
                     Nat -> FnBuilder -> LowerM {world = cbWorld} (Maybe (UOpId, FnBuilder))
-  cbTryRewriteExpr : {0 vars : Scope} -> FC -> Name -> List (Term vars) -> List StaticArg ->
-                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM {world = cbWorld} (Maybe (UOpId, FnBuilder))
-  cbTryRewriteTail : {0 vars : Scope} -> FC -> Name -> List (Term vars) -> List StaticArg ->
-                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM {world = cbWorld} (Maybe RegionEnd)
+  cbTryRewrite     : {0 vars : Scope} -> (m : CallDest) -> FC -> Name -> List (Term vars) -> List StaticArg ->
+                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM {world = cbWorld} (Maybe (CallOut m))
   cbRecordPureCall : {0 vars : Scope} -> UOpId -> Name -> List (Term vars) -> List StaticArg ->
                      LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM {world = cbWorld} ()
   cbRecordPureCon  : {0 vars : Scope} -> UOpId -> Name -> List (Term vars) ->
@@ -790,15 +774,6 @@ public export
 normaliseHead : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
 normaliseHead = readTypeBy ReturnsEvery
 
-public export
-evalClosedNat : Term vs -> Maybe Integer
-evalClosedNat (Ref _ (DataCon _ _) dn)           = toMaybe (classifyDataCon dn == Just DCZ) 0
-evalClosedNat (App _ (Ref _ (DataCon _ _) dn) x) = if classifyDataCon dn == Just DCS then (+ 1) <$> evalClosedNat x else Nothing
-evalClosedNat (App _ (Ref _ Func fn) x)          = case naturalOperationNamed fn of Just OfInteger => evalClosedNat x; _ => Nothing
-evalClosedNat (PrimVal _ (BI n))                 = if n >= 0 then Just n else Nothing
-evalClosedNat (As _ _ _ p)                       = evalClosedNat p
-evalClosedNat _                                  = Nothing
-
 export
 natBoundIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Maybe Integer)
 natBoundIn _ (Erased {}) = pure Nothing
@@ -888,7 +863,7 @@ export
 functionScope : Name -> GlobalDef -> CallOrigin -> ClosedTerm -> Nat -> FnScope
 functionScope n def origin ty arity =
   let partialFn = case def.totality.isCovering of IsCovering => Nothing; _ => Just n
-  in MkFnScope (Just n) origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc partialFn (names ty) (Raw [] ty) arity
+  in MkFnScope (Just n) origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc partialFn (names ty) arity
   where
     names : Term vars -> List Name
     names (Bind _ x (Pi {}) sc) = x :: names sc

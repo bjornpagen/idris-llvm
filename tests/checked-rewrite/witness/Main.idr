@@ -94,12 +94,12 @@ isRejectKind k = hasReject (== k)
 nestSPat : Name -> Nat -> FOPat -> FOPat
 nestSPat n k p = index k (iterate (\x => pCon n [] [x]) p)
 expectedPureCount, expectedAdmCount, expectedW5Count, expectedTotalCount : Nat
-expectedPureCount = 11; expectedAdmCount = 46; expectedW5Count = 16; expectedTotalCount = 73
+expectedPureCount = 12; expectedAdmCount = 46; expectedW5Count = 16; expectedTotalCount = 74
 
 w5Labels : List String
 w5Labels =
-  [ "W5a FnBuilder ExprPos callback rewrites rev(rev(xs))->xs"
-  , "W5b FnBuilder TailPos callback yields xs & passes finishRoot"
+  [ "W5a FnBuilder DestExpr callback rewrites rev(rev(xs))->xs"
+  , "W5b FnBuilder DestTail callback yields xs & passes finishRoot"
   , "W5c all explicit semantic boundaries block nested matching"
   , "W5d altered erased type arg {Int}/={Bool} refused"
   , "W5e representation mismatch TSum/TBig refused"
@@ -111,7 +111,7 @@ w5Labels =
   , "W5g strict CBV order preserved (keepFirst retains [crash, exit] in order)"
   , "W5l first-observable-event producer preserved before second event under keepSecond drop"
   , "W5n borrow-mode RHS callee rejected without evidence"
-  , "W5o real RHS substitution peel->mirror in ExprPos & TailPos with exact RewriteStats"
+  , "W5o real RHS substitution peel->mirror in DestExpr & DestTail with exact step counts"
   , "W5k three-rule critical pair normalizes f(f Z)->Z identically across order & rule-name priority"
   , "W5j 0-field constructor atom preserves active session and rewrites f Z -> Z"
   ]
@@ -167,18 +167,22 @@ runPureWitnesses reg = do
       foBad = not (any (isFirstOrderUOpTy sums) [TClosure 0, TMemo TBig, TIORef TBig, TIOArray TBig,
                 TBuffer, TBuilder, THolePtr TBig, TReuseTok, TSum 1, TSum 2, TSum 999])
       loc1 = MkLoc "b" 1 1
-      bInstrOk = boundaryOfInstr (InstExtCall (BuiltinCall SymIoPutStr)) == Just (BEffect effIO)
-              && boundaryOfInstr (InstExtCall (BuiltinCall SymIoFileClose)) == Just (BEffect (joinEff effIO effWait))
-              && boundaryOfInstr (InstExtCall (BuiltinCall SymExit)) == Just (BEffect effExit)
-              && boundaryOfInstr InstDup == Just BBorrow
-              && boundaryOfInstr (InstDrop DropFull) == Just BBorrow
-              && boundaryOfInstr InstIsUnique == Just BBorrow
-              && boundaryOfInstr (InstReset ReleaseFields) == Just BReset
-              && boundaryOfInstr (InstReuse 0 0 RetagCell) == Just BReset
-              && boundaryOfInstr (InstGuard GuardNonZero CrashDivisionByZero loc1) == Just BGuard
-              && boundaryOfInstr (InstMemoDelay True rootId) == Just BSuspension
-              && boundaryOfInstr (InstMemoForce loc1) == Just BSuspension
-              && isNothing (boundaryOfInstr (InstConst (CBits W64 Signed 0)))
+      ndOf : Ty -> Instruction -> UOpNode
+      ndOf ty ins = bindNode 0 ty 0 [] ins
+      bNodeOk = boundaryOfNode (ndOf TUnit (InstExtCall (BuiltinCall SymIoPutStr))) == Just (BEffect effIO)
+             && boundaryOfNode (ndOf TUnit (InstExtCall (BuiltinCall SymIoFileClose))) == Just (BEffect (joinEff effIO effWait))
+             && boundaryOfNode (ndOf TUnit (InstExtCall (BuiltinCall SymExit))) == Just (BEffect effExit)
+             && boundaryOfNode (ndOf TUnit InstDup) == Just BBorrow
+             && boundaryOfNode (ndOf TUnit (InstDrop DropFull)) == Just BBorrow
+             && boundaryOfNode (ndOf TUnit InstIsUnique) == Just BBorrow
+             && boundaryOfNode (ndOf TUnit (InstReset ReleaseFields)) == Just BReset
+             && boundaryOfNode (ndOf TUnit (InstReuse 0 0 RetagCell)) == Just BReset
+             && boundaryOfNode (ndOf TUnit (InstGuard GuardNonZero CrashDivisionByZero loc1)) == Just BGuard
+             && boundaryOfNode (ndOf TUnit (InstMemoDelay True rootId)) == Just BSuspension
+             && boundaryOfNode (ndOf TUnit (InstMemoForce loc1)) == Just BSuspension
+             && isNothing (boundaryOfNode (ndOf (TInt W64 Signed) (InstConst (CBits W64 Signed 0))))
+      bFinCastOk = boundaryOfNode (ndOf (TFin 4) (InstCast CastBitcast)) == Just (BEffect effCrash)
+                && isNothing (boundaryOfNode (ndOf (TInt W64 Unsigned) (InstCast CastBitcast)))
   pF <- mkN "p_f"; pS <- mkN "p_S"; pZ <- mkN "p_Z"; pA <- mkN "p_a"; pB <- mkN "p_b"
   pR1 <- mkN "p_r_deep1"; pR2 <- mkN "p_r_deep2"; pD1 <- mkN "p_r_disj1"; pD2 <- mkN "p_r_disj2"
   let deepFx = pFun pF [] [nestSPat pS 63 (PVar 0)]
@@ -191,27 +195,24 @@ runPureWitnesses reg = do
       pending = [prOv1, prOv2, MkPatternRule pA prOv1.prRhs prOv2.prRhs 1]
       prDj1 = MkPatternRule pD1 deepFZ (pFun pA [] [pCon pZ [] []]) 0
       prDj2 = MkPatternRule pD2 (pFun pF [] [nestSPat pS 63 (pCon pS [] [PVar 0])]) (pFun pB [] [PVar 0]) 1
-      isUnif : FOUnifyResult -> Bool
-      isUnif (FOUnifyUnified _) = True; isUnif _ = False
-      isUnk = hasReject (\case RjOverlapUnknown _ => True; _ => False)
+      isUnif : Maybe FOUnifyResult -> Bool
+      isUnif (Just (FOUnifyUnified _)) = True; isUnif _ = False
       isUnj = hasReject (\case RjUnjoinableOverlap _ => True; _ => False)
   pure
-    [ ("W1a dense K12 DAG (66 edges) reaches the rule head in 13 pops, one a vertex", either (const False) (isJust . NameMap.lookup ruleH) (reachComplete step 13 [rNm]))
-    , ("W1b insufficient reachability budget fails closed (never partial)", isLeft (reachComplete step 12 [rNm]))
-    , ("W1c unifyFO f(S^63 x) vs f(S^63 y): budget 64 is Unknown, 65 is Unified", unifyFO 64 [(deepFx, deepFy)] == FOUnifyUnknown && isUnif (unifyFO 65 [(deepFx, deepFy)]))
-    , ("W1d unifyFO f(S^63 Z) vs f(S^63 (S y)): budget 64 is Unknown, 65 is Disjoint", unifyFO 64 [(deepFZ, deepFSy)] == FOUnifyUnknown && unifyFO 65 [(deepFZ, deepFSy)] == FOUnifyDisjoint)
-    , ("W1e checkPatternOverlaps rejects unify & norm Unknown fail-closed",
-       isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prOv1, prOv2]) &&
-       isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prDj1, prDj2]) &&
-       isUnj (checkPatternOverlaps unifyBudgetFor (\_, _ => 0) [prOv1, prOv2]) &&
-       isUnk (checkPatternOverlaps unifyBudgetFor (\_, _ => 0) pending) &&
-       isRight (checkPatternOverlaps unifyBudgetFor (\_, _ => 1) pending))
-    , ("W1f size-derived unifyBudgetFor catches deep overlap & proves deep disjointness", isUnj (checkPatternOverlaps unifyBudgetFor normBudgetFor [prOv1, prOv2]) && isRight (checkPatternOverlaps unifyBudgetFor normBudgetFor [prDj1, prDj2]))
+    [ ("W1a dense K12 DAG (66 edges) reaches the rule head within its finite node universe", either (const False) (isJust . NameMap.lookup ruleH) (reachGraph step (ruleH :: vs) [rNm]))
+    , ("W1b reachGraph fails closed when an edge leaves the finite universe", isLeft (reachGraph step vs [rNm]))
+    , ("W1c unifyFOTotal f(S^63 x) vs f(S^63 y) unifies cleanly via shared TermDAG", isUnif (unifyFOTotal [(deepFx, deepFy)]))
+    , ("W1d unifyFOTotal f(S^63 Z) vs f(S^63 (S y)) is Disjoint", unifyFOTotal [(deepFZ, deepFSy)] == Just FOUnifyDisjoint)
+    , ("W1e checkAdmittedOverlapsWithStats rejects unjoinable and accepts joinable critical pairs",
+       isUnj (snd (checkAdmittedOverlapsWithStats emptyPrecOrder [prOv1, prOv2])) &&
+       isRight (snd (checkAdmittedOverlapsWithStats emptyPrecOrder pending)))
+    , ("W1f checkAdmittedOverlapsWithStats proves deep disjointness", isRight (snd (checkAdmittedOverlapsWithStats emptyPrecOrder [prDj1, prDj2])))
     , ("W3a exhaustive PrimFn impure/crashing rejection", primBad)
     , ("W3b exhaustive PrimFn pure-total acceptance", primGood)
     , ("W4a post-spec first-order UOp scalar & recursive ADT accepted", foOk)
     , ("W4b post-spec closure/memo/IORef/nested-sum/unknown-sum rejected", foBad)
-    , ("W4c boundaryOfInstr classifies IO/wait/exit/borrow/reset/guard/suspension from UOp.Effects", bInstrOk)
+    , ("W4c boundaryOfNode classifies IO/wait/exit/borrow/reset/guard/suspension from UOp.Props.nodeProps", bNodeOk)
+    , ("W4d boundaryOfNode catches CastBitcast into TFin 4 via nodeProps", bFinCastOk)
     ]
 
 -- Build the proof ledger from the same checked images as the live terms.
@@ -423,9 +424,9 @@ runW5Rev revFn boolTy resRev = do
   Right (uInner, bMid) <- pure (emitCall (MkLoc "test" 1 1) revInfo [xsUid] bInit) | Left _ => pure (Left "emit_rev")
   let act0 = recordPureCall bMid uInner revFn [eaInt] [xsUid] (TSum 0) emptyActive
       siteOk = MkRewriteSite fc0 revFn [eaInt] [uInner] (TSum 0)
-  Right rE <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 siteOk bMid | Left _ => pure (Left "try_expr")
-  Right rT <- tryCheckedRewrite TailPos rsRev dummyHooks act0 siteOk bMid | Left _ => pure (Left "try_tail")
-  bChecks <- traverse (\bk => tryCheckedRewrite ExprPos rsRev dummyHooks (crossBoundary bk act0) siteOk bMid)
+  Right rE <- tryCheckedRewrite DestExpr rsRev dummyHooks act0 siteOk bMid | Left _ => pure (Left "try_expr")
+  Right rT <- tryCheckedRewrite DestTail rsRev dummyHooks act0 siteOk bMid | Left _ => pure (Left "try_tail")
+  bChecks <- traverse (\bk => tryCheckedRewrite DestExpr rsRev dummyHooks (crossBoundary bk act0) siteOk bMid)
                [BRegion, BGuard, BReset, BSuspension, BBorrow, BMemOrder, BEffect effIO, BEffect effWait, BEffect effExit, BEffect effCrash]
   let (uStr, bIO0) = emitConst (CStr "hi") bMid; (uI64, bWait0) = emitConst (CBits W64 Signed 1) bMid
       (uU8, bExit0) = emitConst (CBits W8 Unsigned 7) bMid; (uNz, bGrd0) = emitConst (CBits W64 Signed 0) bMid
@@ -434,25 +435,25 @@ runW5Rev revFn boolTy resRev = do
   Right (_, bExit1) <- pure (emitBuiltin (MkLoc "t" 2 3) SymExit [uU8] bExit0) | Left _ => pure (Left "emit_exit")
   Right (_, bGrd1)  <- pure (emitGuardVal GuardNonZero CrashDivisionByZero (MkLoc "t" 2 4) uNz [] bGrd0) | Left _ => pure (Left "emit_guard")
   let bRgn1 = enterArm bMid; grdEmitted = builderStepsRev bGrd1 /= builderStepsRev bMid
-  liveB <- traverse (\bx => applyRewriteKernel ExprPos rsRev dummyHooks act0 siteOk bx emptyRewriteStats) [bIO1, bWait1, bExit1, bGrd1, bRgn1]
-  stepB <- traverse (\ins => tryCheckedRewrite ExprPos rsRev dummyHooks (applyStepBoundary ins act0) siteOk bMid)
+  liveB <- traverse (\bx => applyRewriteKernel DestExpr rsRev dummyHooks act0 siteOk bx) [bIO1, bWait1, bExit1, bGrd1, bRgn1]
+  stepB <- traverse (\ins => tryCheckedRewrite DestExpr rsRev dummyHooks (applyNodeBoundary (bindNode 0 TUnit 0 [] ins) act0) siteOk bMid)
              [InstDup, InstDrop DropFull, InstReset ReleaseFields, InstReuse 0 0 RetagCell, InstMemoDelay True rootId, InstMemoForce (MkLoc "t" 2 5)]
-  Right rAlt <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaBool] [uInner] (TSum 0)) bMid | Left _ => pure (Left "try_alt")
-  rRep <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaInt] [uInner] TBig) bMid
-  Right rFake <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 fakeRev [eaInt] [uInner] (TSum 0)) bMid | Left _ => pure (Left "try_fake")
+  Right rAlt <- tryCheckedRewrite DestExpr rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaBool] [uInner] (TSum 0)) bMid | Left _ => pure (Left "try_alt")
+  rRep <- tryCheckedRewrite DestExpr rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaInt] [uInner] TBig) bMid
+  Right rFake <- tryCheckedRewrite DestExpr rsRev dummyHooks act0 (MkRewriteSite fc0 fakeRev [eaInt] [uInner] (TSum 0)) bMid | Left _ => pure (Left "try_fake")
   rw <- newRef RW (initRewriteSession rsRev)
   let ts = [tInt, Erased fc0 Placeholder]; sas = [SAStatic tInt]
   Right () <- recordSessionCall rw uInner revFn ts sas LNil [xsUid] (TSum 0) bMid | Left _ => pure (Left "sess_rec")
-  Right expr <- runSessionRewrite ExprPos rw dummyHooks fc0 revFn ts sas LNil [uInner] (TSum 0) bMid | Left _ => pure (Left "sess_expr")
-  Right extra <- runSessionRewrite TailPos rw dummyHooks fc0 revFn ts (sas ++ [SARuntime Nothing]) LNil [uInner] (TSum 0) bMid | Left _ => pure (Left "sess_extra")
-  Right tail <- runSessionRewrite TailPos rw dummyHooks fc0 revFn ts sas LNil [uInner] (TSum 0) bMid | Left _ => pure (Left "sess_tail")
+  Right expr <- runSessionRewrite DestExpr rw dummyHooks fc0 revFn ts sas LNil [uInner] (TSum 0) bMid | Left _ => pure (Left "sess_expr")
+  Right extra <- runSessionRewrite DestTail rw dummyHooks fc0 revFn ts (sas ++ [SARuntime Nothing]) LNil [uInner] (TSum 0) bMid | Left _ => pure (Left "sess_extra")
+  Right tail <- runSessionRewrite DestTail rw dummyHooks fc0 revFn ts sas LNil [uInner] (TSum 0) bMid | Left _ => pure (Left "sess_tail")
   pure $ Right
     [ case rE of Just ((u, _), _) => u == xsUid; _ => False
     , case rT of Just ((YieldValue u, bEnd), _) => u == xsUid && isRight (finishRoot (YieldValue u, bEnd)); _ => False
     , all (\case Right Nothing => True; _ => False) bChecks, isNothing rAlt, invalidRhs "rewrite variable binding type mismatch" rRep
     , case (expr, tail) of (Just (x, _), Just (YieldValue y, _)) => x == xsUid && y == xsUid; _ => False
     , isNothing extra && argumentPlan
-    , grdEmitted && all (\case Right (st, Nothing) => st.rwBoundaryResets == 1; _ => False) liveB && all (\case Right Nothing => True; _ => False) stepB
+    , grdEmitted && all (\case Right (True, _, Nothing) => True; _ => False) liveB && all (\case Right Nothing => True; _ => False) stepB
     , isNothing rFake ]
 
 runW5OrdPeel : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -470,24 +471,24 @@ runW5OrdPeel idFn keepFn keep2Fn peelFn mirFn resRen resKeep resKeep2 resPeel = 
       mHooks = MkRewriteHooks (\_, fn, _ => ok (if fn == mirFn then Just mirInfo else Nothing)) (\_, _, _ => ok Nothing)
       borHooks = MkRewriteHooks (\_, fn, _ => ok (if fn == mirFn then Just borMirInfo else Nothing)) (\_, _, _ => ok Nothing)
   ([clUid], bClos) <- pure (initFnBuilder (fn 0 "test_clos" [(TSum 1, Owned)] (TSum 1))) | _ => pure (Left "init_clos")
-  okHO <- either (const False) isNothing <$> tryCheckedRewrite ExprPos rsRen dummyHooks emptyActive (MkRewriteSite fc0 idFn [eaInt] [clUid] (TSum 1)) bClos
+  okHO <- either (const False) isNothing <$> tryCheckedRewrite DestExpr rsRen dummyHooks emptyActive (MkRewriteSite fc0 idFn [eaInt] [clUid] (TSum 1)) bClos
   let (_, bOrd0) = initFnBuilder (fn 0 "test_order" [] (TSum 0))
   Right (uCrash, bOrd1) <- pure (emitCall (MkLoc "test" 2 1) crashInfo [] bOrd0) | Left _ => pure (Left "emit_crash")
   Right (uExit, bOrd2)  <- pure (emitCall (MkLoc "test" 3 1) exitInfo [] bOrd1)  | Left _ => pure (Left "emit_exit_ord")
-  Right rOrd1 <- tryCheckedRewrite TailPos rsKeep dummyHooks emptyActive (MkRewriteSite fc0 keepFn [eaInt, eaInt] [uCrash, uExit] (TSum 0)) bOrd2 | Left _ => pure (Left "try_keep1")
-  Right rOrd2 <- tryCheckedRewrite TailPos rsKeep2 dummyHooks emptyActive (MkRewriteSite fc0 keep2Fn [eaInt, eaInt] [uCrash, uExit] (TSum 0)) bOrd2 | Left _ => pure (Left "try_keep2")
+  Right rOrd1 <- tryCheckedRewrite DestTail rsKeep dummyHooks emptyActive (MkRewriteSite fc0 keepFn [eaInt, eaInt] [uCrash, uExit] (TSum 0)) bOrd2 | Left _ => pure (Left "try_keep1")
+  Right rOrd2 <- tryCheckedRewrite DestTail rsKeep2 dummyHooks emptyActive (MkRewriteSite fc0 keep2Fn [eaInt, eaInt] [uCrash, uExit] (TSum 0)) bOrd2 | Left _ => pure (Left "try_keep2")
   let chkOrder : UOpId -> Maybe (RegionEnd, ActiveValues) -> Bool
       chkOrder wantU (Just ((YieldValue u, bFin), _)) = case finishRoot (YieldValue u, bFin) of
         Right fg => case (bodyGraph fg).regions of [rgn] => u == wantU && rgn.stmts == [uCrash, uExit]; _ => False
         Left _ => False
       chkOrder _ _ = False
   ([xsUid], bInit) <- pure (initFnBuilder (fn 0 "test_peel" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_peel")
-  Right (stPE, rPeelE) <- applyRewriteKernel ExprPos rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit emptyRewriteStats | Left _ => pure (Left "kernel_peelE")
-  Right (stPT, rPeelT) <- applyRewriteKernel TailPos rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit stPE | Left _ => pure (Left "kernel_peelT")
-  rPeelBor <- tryCheckedRewrite TailPos rsPeel borHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit
+  Right (_, sPE, rPeelE) <- applyRewriteKernel DestExpr rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit | Left _ => pure (Left "kernel_peelE")
+  Right (_, sPT, rPeelT) <- applyRewriteKernel DestTail rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit | Left _ => pure (Left "kernel_peelT")
+  rPeelBor <- tryCheckedRewrite DestTail rsPeel borHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit
   let rhsSubstOk = (case rPeelE of Just ((uM, bM), _) => either (const False) (\fg => any (\nd => nd.instr == InstCall mirInfo.fnId && nd.src == [xsUid]) (bodyGraph fg).nodes) (finishRoot (YieldValue uM, bM)); Nothing => False)
         && (case rPeelT of Just ((TailTo fi us, bM), _) => fi.fnId == mirInfo.fnId && fi.mangledName == mirInfo.mangledName && us == [xsUid] && isRight (finishRoot (TailTo fi us, bM)); _ => False)
-        && stPT.rwAttempts == 2 && stPT.rwMatches == 2 && stPT.rwExprRewrites == 1 && stPT.rwTailRewrites == 1
+        && sPE == 1 && sPT == 1
   pure $ Right [okHO, chkOrder uCrash rOrd1, chkOrder uExit rOrd2, invalidRhs ("rewrite callee " ++ show mirFn ++ " ABI mismatch") rPeelBor, rhsSubstOk]
 
 runW5TriZ : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt (LowerState world)} ->
@@ -507,13 +508,13 @@ runW5TriZ zCtor zCon fFn resJ12 resTriA resTriB = do
   Right (uFZ, bTri2) <- pure (emitCall (MkLoc "t" 4 2) fInfo [uZ0] bTri1) | Left _ => pure (Left "emit_triF")
   let actTri2 = recordPureCall bTri2 uFZ fFn [] [uZ0] (TSum 0) actTri1
       siteTri = MkRewriteSite fc0 fFn [] [uFZ] (TSum 0)
-  Right (stTA, rTriAE) <- applyRewriteKernel ExprPos rsTriA zHooks actTri2 siteTri bTri2 emptyRewriteStats | Left _ => pure (Left "kernel_triAE")
-  Right (_,    rTriBE) <- applyRewriteKernel ExprPos rsTriB zHooks actTri2 siteTri bTri2 emptyRewriteStats | Left _ => pure (Left "kernel_triBE")
-  Right (_,    rTriAT) <- applyRewriteKernel TailPos rsTriA zHooks actTri2 siteTri bTri2 emptyRewriteStats | Left _ => pure (Left "kernel_triAT")
-  Right (_,    rTriBT) <- applyRewriteKernel TailPos rsTriB zHooks actTri2 siteTri bTri2 emptyRewriteStats | Left _ => pure (Left "kernel_triBT")
+  Right (_, sTA, rTriAE) <- applyRewriteKernel DestExpr rsTriA zHooks actTri2 siteTri bTri2 | Left _ => pure (Left "kernel_triAE")
+  Right (_, _,   rTriBE) <- applyRewriteKernel DestExpr rsTriB zHooks actTri2 siteTri bTri2 | Left _ => pure (Left "kernel_triBE")
+  Right (_, _,   rTriAT) <- applyRewriteKernel DestTail rsTriA zHooks actTri2 siteTri bTri2 | Left _ => pure (Left "kernel_triAT")
+  Right (_, _,   rTriBT) <- applyRewriteKernel DestTail rsTriB zHooks actTri2 siteTri bTri2 | Left _ => pure (Left "kernel_triBT")
   let triSame = case (rTriAE, rTriBE, rTriAT, rTriBT) of
         (Just ((u1, _), _), Just ((u2, _), _), Just ((YieldValue u3, b3), _), Just ((YieldValue u4, b4), _)) =>
-          u1 == uZ0 && u2 == uZ0 && u3 == uZ0 && u4 == uZ0 && stTA.rwStepsNormalized == 2 && isRight (finishRoot (YieldValue u3, b3)) && isRight (finishRoot (YieldValue u4, b4))
+          u1 == uZ0 && u2 == uZ0 && u3 == uZ0 && u4 == uZ0 && sTA == 2 && isRight (finishRoot (YieldValue u3, b3)) && isRight (finishRoot (YieldValue u4, b4))
         _ => False
   rwZ <- newRef RW (initRewriteSession rsJoin)
   ([nUid], bZ0) <- pure (initFnBuilder (fn 0 "test_zcon" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_zcon")
@@ -521,8 +522,8 @@ runW5TriZ zCtor zCon fFn resJ12 resTriA resTriB = do
   Right () <- recordSessionCall rwZ uCall fFn [Erased fc0 Placeholder] [] LNil [nUid] (TSum 0) bZ1 | Left _ => pure (Left "sess_zcall")
   Right (uZ, bZ2) <- pure (emitCon (MkLoc "test" 5 1) zCtor [] bZ1) | Left _ => pure (Left "emit_zcon")
   Right () <- recordSessionCon rwZ uZ zCon [] LNil [] (TSum 0) bZ2 | Left _ => pure (Left "sess_zcon")
-  Right rZ <- runSessionRewrite ExprPos rwZ zHooks fc0 fFn [zTm] [] LNil [uZ] (TSum 0) bZ2 | Left _ => pure (Left "sess_rZ")
-  Right rPrev <- runSessionRewrite ExprPos rwZ zHooks fc0 fFn [Erased fc0 Placeholder] [] LNil [uCall] (TSum 0) bZ2 | Left _ => pure (Left "sess_rPrev")
+  Right rZ <- runSessionRewrite DestExpr rwZ zHooks fc0 fFn [zTm] [] LNil [uZ] (TSum 0) bZ2 | Left _ => pure (Left "sess_rZ")
+  Right rPrev <- runSessionRewrite DestExpr rwZ zHooks fc0 fFn [Erased fc0 Placeholder] [] LNil [uCall] (TSum 0) bZ2 | Left _ => pure (Left "sess_rPrev")
   pure $ Right [triSame, isJust rZ && isJust rPrev]
 
 runCompilerNativeWitnesses : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->

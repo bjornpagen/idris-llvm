@@ -403,6 +403,7 @@ formedConstructor seen tm = case unwindApp tm of
     False <- pure (opaqueProducer seen full) | True => pure Nothing
     Just def <- lookupCtxtExact full defs.gamma | _ => pure Nothing
     let PMDef _ ps body = def.definition | _ => pure Nothing
+    False <- pure (isJust (carrierShapeOf (length ps) !(toFullNames def.type))) | True => pure Nothing
     let (before, extra) = splitAt (length ps) xs
     Just env <- pure (bindFields ps before []) | _ => pure Nothing
     let applyExtra : Term vs -> Term vs
@@ -462,6 +463,7 @@ mutual
         rest = minus n (length params)
     if n < length params then pure PartialFn
       else if opaqueProducer seen name then pure Executes
+        else if isJust (carrierShapeOf (length params) !(toFullNames def.type)) then pure Executes
         else walkTree source (\leaf, tree => case tree of
           STerm _ rhs => do
             rhsTm <- leafTerm leaf rhs
@@ -659,6 +661,7 @@ tryUnfoldStaticApp : {auto c : Ref Ctxt Defs} -> GlobalDef -> List RtArg ->
 tryUnfoldStaticApp _ (_ :: _) _ _ = pure Nothing
 tryUnfoldStaticApp def [] args env = do
   let PMDef _ ps body = def.definition | _ => pure Nothing
+  False <- pure (isJust (carrierShapeOf (length ps) !(toFullNames def.type))) | True => pure Nothing
   let values = map (substStaticEnv env) args
   True <- isValue <$> formation [] def values 0 | False => pure Nothing
   Just bindings <- pure (prependLocalsExact ps (map VStatic values) LNil) | Nothing => pure Nothing

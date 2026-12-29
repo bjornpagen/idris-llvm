@@ -194,9 +194,9 @@ isStuckDataCall fullN tm = do
   Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
   returnsConcreteData gd.type
 
--- Only inhabited finite bounds can specialize stored elements. An empty
--- container at bound zero must also fit the open layout of a growing family.
+-- Distinguish inhabited finite bounds and empty Fin 0 (distinct from Erased).
 finLayoutIndex : Maybe Integer -> Term vs
+finLayoutIndex (Just 0) = PrimVal EmptyFC (BI 0)
 finLayoutIndex (Just n) = if n > 0 && n <= 18446744073709551616 then PrimVal EmptyFC (BI n) else Erased EmptyFC Placeholder
 finLayoutIndex Nothing = Erased EmptyFC Placeholder
 

@@ -21,6 +21,7 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Core.TT.Var
+import Core.Termination
 import Data.DPair
 import Data.List
 import Data.List.Elem
@@ -36,7 +37,6 @@ import Front.Lower.Types
 import Front.Lower.Unify
 import Front.Prims.Hooks
 import Front.Prims.Types
-import Front.Representation.Sequence
 import Libraries.Data.IntMap
 import Data.SortedMap
 import Libraries.Data.NameMap
@@ -49,6 +49,197 @@ import UOp.Types
 import UOp.Wire
 
 %default covering
+
+||| Shared covering driver for the single world-indexed, resumable
+||| `Front.Builder` proof-closure auditor. Settles ONLY the exact `Unchecked`
+||| dependency requested by `ClosureNeedsCheck` and resumes the same ledger.
+export
+driveProofClosure : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                    {auto ls : Ref LSt (LowerState world)} ->
+                    (roots : List (DeclHandle world)) ->
+                    Core (Maybe (TrustedClosure world roots))
+driveProofClosure roots = do
+  st <- get LSt
+  let startFn : ProofClosureLedger world -> (rs : List (DeclHandle world)) -> Core (ClosureStep world rs)
+      startFn = replace {p = \w => ProofClosureLedger w -> (rs : List (DeclHandle w)) -> Core (ClosureStep w rs)}
+                        st.worldEq (startProofClosure st.checkedWorld)
+  rawStep <- startFn st.closureLedger roots
+  loop rawStep
+  where
+    loop : {0 rs : List (DeclHandle world)} -> ClosureStep world rs -> Core (Maybe (TrustedClosure world rs))
+    loop (ClosureTrusted ledger' cert) = do
+      update LSt { closureLedger := ledger' }
+      pure (Just cert)
+    loop (ClosureRejected ledger' _) = do
+      update LSt { closureLedger := ledger' }
+      pure Nothing
+    loop (ClosureNeedsCheck fc nm pend) = do
+      ignore (checkTotal fc nm)
+      st <- get LSt
+      let resumeFn : {0 rs' : List (DeclHandle world)} -> PendingClosure world rs' -> Core (ClosureStep world rs')
+          resumeFn = replace {p = \w => {0 rs' : List (DeclHandle w)} -> PendingClosure w rs' -> Core (ClosureStep w rs')}
+                             st.worldEq (resumeProofClosure st.checkedWorld)
+      rawNext <- resumeFn pend
+      loop rawNext
+
+||| Trust a complete proof only when its entire reference closure is
+||| total, covering, strictly positive, and escape-hatch-free in `world`.
+export
+isProofTermTrusted : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                     {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core Bool
+isProofTermTrusted tm = do
+  st <- get LSt
+  Just rawRoots <- resolveProofTermRoots st.checkedWorld tm | Nothing => pure False
+  let roots = withWorldEq st {p = \w => List (DeclHandle w)} rawRoots
+  isJust <$> driveProofClosure roots
+
+||| Discover and cache a `CertifiedSequence world (declarationHandle tdecl)`
+||| directly by resolved declaration handle (zero `Eq Name` aliasing, zero
+||| pre-scan of unrelated owner-module definitions).
+export
+discoverSequenceCertByDecl : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                             {auto ls : Ref LSt (LowerState world)} ->
+                             (tgd : GlobalDef) -> (tdecl : Declaration world tgd) ->
+                             Core (Either RepReject (Maybe (CertifiedSequence world (declarationHandle tdecl))))
+discoverSequenceCertByDecl tgd tdecl = do
+  let h = declarationHandle tdecl
+  st0 <- get LSt
+  case SortedMap.lookup h st0.seqCache of
+    Just NoSeqRep => pure (Right Nothing)
+    Just (HasSeqRep (h' ** cert)) => case decEq h' (declarationHandle tdecl) of
+      Yes Refl => pure (Right (Just cert))
+      No _     => pure (Left (RejNotOwnerScoped (declarationName tdecl)))
+    Nothing => do
+      f <- toFullNames (declarationName tdecl)
+      fam <- family f
+      case fam.kind of
+        Just _ => do
+          update LSt { seqCache $= SortedMap.insert h NoSeqRep }
+          pure (Right Nothing)
+        Nothing => do
+          let startFn : ProofClosureLedger world -> (gd : GlobalDef) -> (d : Declaration world gd) -> Core (SeqSealStep world (declarationHandle d))
+              startFn = replace {p = \w => ProofClosureLedger w -> (gd : GlobalDef) -> (d : Declaration w gd) -> Core (SeqSealStep w (declarationHandle d))}
+                                st0.worldEq (startSealSequenceRep st0.checkedWorld)
+          step <- startFn st0.closureLedger tgd tdecl
+          loop (declarationHandle tdecl) step
+  where
+    loop : (h : DeclHandle world) -> SeqSealStep world h ->
+           Core (Either RepReject (Maybe (CertifiedSequence world h)))
+    loop h (SeqNotApplicable ledger') = do
+      update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h NoSeqRep }
+      pure (Right Nothing)
+    loop h (SeqSealed ledger' cert) = do
+      update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h (HasSeqRep (h ** cert)) }
+      pure (Right (Just cert))
+    loop _ (SeqRejected ledger' err) = do
+      update LSt { closureLedger := ledger' }
+      pure (Left err)
+    loop h (SeqNeedsCheck fc nm pend) = do
+      ignore (checkTotal fc nm)
+      st <- get LSt
+      let resumeFn : {0 fam : DeclHandle world} -> PendingSeqSeal world fam -> Core (SeqSealStep world fam)
+          resumeFn = replace {p = \w => {0 fam : DeclHandle w} -> PendingSeqSeal w fam -> Core (SeqSealStep w fam)}
+                             st.worldEq (resumeSealSequenceRep st.checkedWorld)
+      next <- resumeFn pend
+      loop h next
+
+||| Discover and cache a `CertifiedSequence` by name via `resolveDeclW`.
+export
+discoverSequenceCert : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                       {auto ls : Ref LSt (LowerState world)} ->
+                       Name -> Core (Either RepReject (Maybe (h : DeclHandle world ** CertifiedSequence world h)))
+discoverSequenceCert raw = do
+  f <- toFullNames raw
+  Just (tgd ** tdecl) <- resolveDeclW f | Nothing => pure (Right Nothing)
+  map (map (MkDPair (declarationHandle tdecl))) <$> discoverSequenceCertByDecl tgd tdecl
+
+-- The outer sum and every nested element use the same saturation decision.
+export
+carrierArg : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+             {auto ls : Ref LSt (LowerState world)} ->
+             Name -> List ClosedTerm -> Core (Either RepReject (Maybe (Name, ClosedTerm)))
+carrierArg fullN args =
+  if isExactListName fullN then pure (Right (case args of [a] => Just (seqListN, a); _ => Nothing))
+  else case !(discoverSequenceCert fullN) of
+    Left err => pure (Left err)
+    Right Nothing => pure (Right Nothing)
+    Right (Just _) => pure $ case args of
+      [a, _] => Right (Just (seqListN, a))
+      _ => Left (RejPartialFamily fullN (length args))
+
+||| Canonicalize any certified sequence family `F a n` (or nested `List (F a n)`)
+||| inside a carrier element type term so `Packet (Packet Bool n) m`,
+||| `List (Packet Bool n)`, and `List (List Bool)` share one physical `List` sum.
+export
+canonicalizeSeqType : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                      {auto ls : Ref LSt (LowerState world)} ->
+                      (ClosedTerm -> Core ClosedTerm) -> ClosedTerm -> Core (Either RepReject ClosedTerm)
+canonicalizeSeqType normHead raw = do
+  ty <- normHead raw
+  case unwindApp ty of
+    (Ref fc (TyCon _) tn, args) => do
+      fullN <- toFullNames tn
+      case !(carrierArg fullN args) of
+        Left rej => pure (Left rej)
+        Right (Just (target, a)) => map (App fc (Ref fc (TyCon 1) target)) <$> canonicalizeSeqType normHead a
+        Right Nothing => pure (Right ty)
+    _ => pure (Right raw)
+
+export
+lookupSequenceCtor : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                     {auto ls : Ref LSt (LowerState world)} ->
+                     (src : Name) -> Core (Either RepReject (Maybe (CtorProjection src)))
+lookupSequenceCtor src = do
+  Just (DeclaredCtor fullD _ _ _ _ (Just f)) <- constructorDecl src | _ => pure (Right Nothing)
+  Nothing <- pure (classifyDataCon fullD) | _ => pure (Right Nothing)
+  Right (Just (_ ** rep)) <- discoverSequenceCert f
+    | Left err => pure (Left err)
+    | Right Nothing => pure (Right Nothing)
+  let spec = certifiedLayout rep
+      (h, t) = slots spec.sourceCons.order
+  pure $ if fullD == spec.sourceNil then Right (Just (Project rep spec.carrier.carrierNil 0 [True]))
+         else if fullD == spec.sourceCons.ctorName then
+           Right (Just (Project rep spec.carrier.carrierCons.ctorName 1 (map (\i => i /= h && i /= t) [0..t])))
+         else Left (RejBadCtorTelescope fullD)
+
+-- A non-structural traversal is real work, even with identical storage.
+-- Declining elision when the callee itself is untrusted keeps it as an ordinary function.
+export
+tryCarrierIdentityCall : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                         {auto ls : Ref LSt (LowerState world)} ->
+                         Maybe (Name, BoundaryDirection) -> (gd : GlobalDef) ->
+                         Declaration world gd -> (args : List (Term vs)) ->
+                         Core (Either RepReject (Maybe (Crossing world gd args)))
+tryCarrierIdentityCall Nothing _ _ _ = pure (Right Nothing)
+tryCarrierIdentityCall (Just (famName, dir)) gd decl args = do
+  Right (Just (_ ** cert)) <- discoverSequenceCert famName
+    | Left rejection => pure (Left rejection)
+    | Right Nothing => pure (Right Nothing)
+  Just law <- checkCrossing gd decl args famName cert dir | Nothing => pure (Right Nothing)
+  False <- pure (NatSet.elem (operandIndex dir) gd.eraseArgs) | True => pure (Left (RejOwnershipMismatch (declarationName decl)))
+  True <- isProofTermTrusted (Ref EmptyFC Func (declarationName decl))
+    | False => pure (Right Nothing)
+  pure (Right (Just law))
+
+||| True iff `rawN` has the signature shape of a carrier crossing over a
+||| certified sequence family in `world`. Rewriting/unfolding must never bypass
+||| `tryCarrierIdentityCall` and its `CarrierOutcome`.
+export
+isCertifiedCrossingHead : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                          {auto ls : Ref LSt (LowerState world)} ->
+                          Name -> Core Bool
+isCertifiedCrossingHead rawN = do
+  fullN <- toFullNames rawN
+  Just call <- fileCall fullN | Nothing => pure False
+  PMDef _ args _ <- pure call.callee.definition | _ => pure False
+  let ar = length args
+  if ar /= 2 && ar /= 3 then pure False else do
+    ty <- unfoldPiSpine Env.empty call.callee.type >>= toFullNames
+    case carrierShapeOf ar ty of
+      Nothing => pure False
+      Just (famName, _, _) => do
+        Right (Just _) <- discoverSequenceCert famName | _ => pure False
+        pure True
 
 ||| Union arms are unique by lowered type. Different instantiations of Pair,
 ||| for example, share both a constructor name and a tag.

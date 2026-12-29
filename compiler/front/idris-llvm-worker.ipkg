@@ -18,6 +18,5 @@ modules
   , Front.Lower.Hooks, Front.Lower.Refine, Front.Lower.Case, Front.Lower.Audit
   , Front.Lower.CheckedRewrite
   , Front.Proofs.Lower.CheckedRewrite
-  , Front.Representation.Sequence
   , Front.Lower.Call, Front.Lower.Expr, Front.Lower.Tail
   , Front.Contract, Front.Worker
