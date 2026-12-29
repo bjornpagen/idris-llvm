@@ -52,32 +52,16 @@ verifyRecipe info recipe with (buildSynthRecipe recipe info) proof built
 export
 ensureRecipeFn : {0 world : CheckedWorld} -> {0 n : Nat} -> String -> String -> Vect n (Ty, OwnershipMode) -> Ty ->
                  SynthRecipe -> LowerM {world} FnInfo
-ensureRecipeFn key stem params retTy recipe = do
-  st <- get LSt
-  case StringMap.lookup key st.fnMap of
-    Just (SpecResolved info) => ok info
-    Just (SpecPending info)  => ok info
-    Just (SpecRejected err)  => failE err
-    Nothing => do
-      info <- newFn ("idr___" ++ stem) (toList params) retTy
-      update LSt { fnMap $= StringMap.insert key (SpecPending info) }
-      buildAndInstall key info recipe
-  where
-    rejectRecipe : String -> FrontErr -> Core (Either FrontErr FnInfo)
-    rejectRecipe k err = do
-      update LSt { fnMap $= StringMap.insert k (SpecRejected err) }
-      failE err
-
-    buildAndInstall : String -> FnInfo -> SynthRecipe -> Core (Either FrontErr FnInfo)
-    buildAndInstall k info recipe = case verifyRecipe info recipe of
-      Left err => rejectRecipe k err
+ensureRecipeFn key stem params retTy recipe =
+  withMemoFn key ("idr___" ++ stem) (toList params) retTy $ \info =>
+    case verifyRecipe info recipe of
+      Left err => failE err
       Right (Element body prf) => do
         st' <- get LSt
         let 0 acc : SupportBody world body
             acc = case prf of (_ ** (built, sealed)) => DerivedSynth recipe built sealed
         st'.installSupport body acc
-        update LSt { fnMap $= StringMap.insert k (SpecResolved info) }
-        ok info
+        ok ()
 
 needCtor : Loc -> Nat -> Nat -> LowerM CtorInfo
 needCtor loc sid cid = get LSt >>= \st => pure (requireCtorReg loc st.sumReg sid cid)

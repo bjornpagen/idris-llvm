@@ -24,6 +24,7 @@ import Core.TT.Primitive
 import Core.TT.Stored
 import Core.TT.Term
 import Core.TT.Term.Subst
+import Core.TT.Var
 import Core.TTC
 import Data.Buffer
 import Data.DPair
@@ -2352,32 +2353,46 @@ ownNamespace decl = case declarationName decl of
   NS ns _ => ns == miAsNamespace (producerModule decl)
   _       => False
 
--- Pure structural IO ABI check over elaborated primitive declaration types
--- (no normalization required: TTC-stored primitive signatures are concrete).
-ioTyOk : PrimType -> Ty -> Term vs -> Bool
-ioTyOk word expected tm = case stripWrap tm of
-  PrimVal _ (PrT pt) =>
-    if expected == ti64 then pt == word
-    else expected /= TUnit && primTypeToTy pt == expected
-  t => case unwindApp t of
-    (Ref _ (TyCon _) n, []) =>
-      let cls = classifyTyConName n in
-      (expected == TBuffer && cls == Just STBuffer) || (expected == TUnit && cls == Just STUnit)
-    _ => False
+-- Shared IO ABI checker parameterized over head opening (`Just . stripWrap`
+-- for concrete TTC-stored signatures in `Builder`, `normaliseHead` in `Call`).
+public export
+ioTyOkWith : Monad m => (ClosedTerm -> m ClosedTerm) -> PrimType -> Ty -> ClosedTerm -> m Bool
+ioTyOkWith openTm word expected raw = do
+  tm <- openTm raw
+  pure $ case tm of
+    PrimVal _ (PrT pt) =>
+      if expected == ti64 then pt == word
+      else expected /= TUnit && primTypeToTy pt == expected
+    t => case unwindApp t of
+      (Ref _ (TyCon _) n, []) =>
+        let cls = classifyTyConName n in
+        (expected == TBuffer && cls == Just STBuffer) || (expected == TUnit && cls == Just STUnit)
+      _ => False
+
+public export
+ioResultWith : Monad m => (ClosedTerm -> m ClosedTerm) -> PrimType -> List Ty -> ClosedTerm -> m (Maybe ClosedTerm)
+ioResultWith openTm word (t :: ts) raw = do
+  Bind _ _ (Pi _ rig Explicit dom) cod <- openTm raw | _ => pure Nothing
+  let Just rest = shrink cod (Drop Refl) | _ => pure Nothing
+  okT <- ioTyOkWith openTm word t dom
+  if rig == top && okT then ioResultWith openTm word ts rest else pure Nothing
+ioResultWith openTm word [] raw = do
+  Bind _ _ (Pi _ rig Explicit dom) cod <- openTm raw | _ => pure Nothing
+  let Just rest = shrink cod (Drop Refl) | _ => pure Nothing
+  if not (isLinear rig) then pure Nothing else do
+    PrimVal _ (PrT WorldType) <- openTm dom | _ => pure Nothing
+    restTm <- openTm rest
+    let (Ref _ (TyCon _) io, [inner]) = unwindApp restTm | _ => pure Nothing
+    pure (if classifyTyConName io == Just STIORes then Just inner else Nothing)
+
+public export
+ioAbiOkWith : Monad m => (ClosedTerm -> m ClosedTerm) -> PrimType -> List Ty -> Ty -> ClosedTerm -> m Bool
+ioAbiOkWith openTm word tys ret raw = do
+  Just inner <- ioResultWith openTm word tys raw | Nothing => pure False
+  ioTyOkWith openTm word ret inner
 
 ioAbiOk : PrimType -> List Ty -> Ty -> ClosedTerm -> Bool
-ioAbiOk word = go
-  where
-    go : {0 vs : Scope} -> List Ty -> Ty -> Term vs -> Bool
-    go (t :: ts) ret (Bind _ _ (Pi _ rig Explicit dom) sc) =
-      rig == top && ioTyOk word t dom && go ts ret sc
-    go [] ret (Bind _ _ (Pi _ rig Explicit dom) sc) =
-      case stripWrap dom of
-        PrimVal _ (PrT WorldType) => isLinear rig && case unwindApp (stripWrap sc) of
-          (Ref _ (TyCon _) io, [inner]) => classifyTyConName io == Just STIORes && ioTyOk word ret inner
-          _ => False
-        _ => False
-    go _ _ _ = False
+ioAbiOk word tys ret raw = ioAbiOkWith (Just . stripWrap) word tys ret raw == Just True
 
 public export
 serviceDeclOk : (w : CheckedWorld) -> BuiltinSym -> Declaration w gd -> Bool

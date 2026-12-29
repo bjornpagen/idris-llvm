@@ -609,6 +609,29 @@ newFn stem params retTy = do
   put LSt ({ nextFn := end } st)
   pure (MkFnInfo self (stem ++ "__f" ++ show self) params retTy)
 
+||| Memoized synthetic helper registration sharing the `fnMap` lifecycle
+||| (`SpecPending` -> `SpecResolved` / `SpecRejected`).
+export
+withMemoFn : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} ->
+             String -> String -> List (Ty, OwnershipMode) -> Ty ->
+             (FnInfo -> Core (Either FrontErr ())) -> Core (Either FrontErr FnInfo)
+withMemoFn key stem params retTy build = do
+  st <- get LSt
+  case StringMap.lookup key st.fnMap of
+    Just (SpecResolved info) => pure (Right info)
+    Just (SpecPending info)  => pure (Right info)
+    Just (SpecRejected err)  => pure (Left err)
+    Nothing => do
+      info <- newFn stem params retTy
+      update LSt { fnMap $= StringMap.insert key (SpecPending info) }
+      case !(build info) of
+        Left err => do
+          update LSt { fnMap $= StringMap.insert key (SpecRejected err) }
+          pure (Left err)
+        Right () => do
+          update LSt { fnMap $= StringMap.insert key (SpecResolved info) }
+          pure (Right info)
+
 ||| Reserve a checked-declaration worker `FnInfo` tied to its exact declaration,
 ||| mode, and parameter bindings via `Front.Builder.reserveWorker`.
 export

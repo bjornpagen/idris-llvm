@@ -273,24 +273,18 @@ mutual
     False <- pure (isJust (StringMap.lookup building st.fnMap) && isNothing (StringMap.lookup key st.fnMap))
       | True => failE (refuse RefType fc "recursive transport changes its index obligations"
                          "transport the elements before building the recursive value")
-    case StringMap.lookup key st.fnMap of
-      Just (SpecResolved info) => ok info
-      Just (SpecPending info)  => ok info
-      Just (SpecRejected err)  => failE err
-      Nothing => do
-        info <- newFn "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId)
-        initTransport info building key (initFnBuilder info) Refl
+    withMemoFn key "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId) $ \fnI =>
+      initTransport fnI building (initFnBuilder fnI) Refl
     where
-      initTransport : (fnI : FnInfo) -> String -> String -> (init : (List UOpId, FnBuilder)) ->
-                      (0 initEq : initFnBuilder fnI = init) -> Core (Either FrontErr FnInfo)
-      initTransport fnI building key ([srcP], b0) initEq = do
+      initTransport : (fnI : FnInfo) -> String -> (init : (List UOpId, FnBuilder)) ->
+                      (0 initEq : initFnBuilder fnI = init) -> Core (Either FrontErr ())
+      initTransport fnI building ([srcP], b0) initEq = do
         let loc = fcToLoc fc
-        update LSt { fnMap $= StringMap.insert building (SpecPending fnI)
-                            . StringMap.insert key (SpecPending fnI) }
-        let reject : FrontErr -> Core (Either FrontErr FnInfo)
-            reject err = do
-              update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) }
-              failE err
+        update LSt { fnMap $= StringMap.insert building (SpecPending fnI) }
+        let dropGuard : Core ()
+            dropGuard = update LSt { fnMap $= StringMap.delete building }
+            reject : FrontErr -> Core (Either FrontErr ())
+            reject err = dropGuard >> failE err
         Right (Element (tagU, b1) tagged) <- pure (checkE (emitTag loc srcP b0)) | Left err => reject err
         Right ((arms, b2) ** armsOk) <- buildSumArms loc fc basis srcInfo.sumId dstInfo.sumId srcP srcTyTm srcInfo.ctors dstTyTm dstInfo b1
           | Left err => reject err
@@ -304,10 +298,10 @@ mutual
             let 0 acc = sealSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk (rewrite infoEq in initEq) tagged armsOk defOk sealed
             st' <- get LSt
             st'.installSupport body acc
-            update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved fnI) }
-            ok fnI
+            dropGuard
+            ok ()
           _ => reject (ErrInternal fnI.mangledName Misfit)
-      initTransport fnI _ _ _ _ = failE (ErrInternal fnI.mangledName Misfit)
+      initTransport fnI _ _ _ = failE (ErrInternal fnI.mangledName Misfit)
 
   ||| The one walk that brings a value to the layout of another type (`Fin 6 -> Fin 1`,
   ||| `(Nat -> Fin 6) -> (Nat -> Fin 1)`, `Maybe (Fin 6) -> Maybe (Fin 1)`). Every number
@@ -834,28 +828,8 @@ rustBuildDir build digest = build </> "rust" </> digest
 
 -- Int and Int64 share a machine representation. Process services declare
 -- Int and generated Rust transports declare Int64, including each extent.
-ioType : {auto c : Ref Ctxt Defs} -> PrimType -> Ty -> ClosedTerm -> Core Bool
-ioType word expected raw = do
-  case !(normaliseHead raw) of
-    PrimVal _ (PrT pt) => pure (if expected == ti64 then pt == word
-                                else expected /= TUnit && primTypeToTy pt == expected)
-    Ref _ (TyCon _) n => do
-      let cls = classifyTyConName !(toFullNames n)
-      pure ((expected == TBuffer && cls == Just STBuffer) || (expected == TUnit && cls == Just STUnit))
-    _ => pure False
-
 ioResult : {auto c : Ref Ctxt Defs} -> PrimType -> List Ty -> ClosedTerm -> Core (Maybe ClosedTerm)
-ioResult word tys raw = do
-  Bind _ _ (Pi _ rig Explicit dom) cod <- normaliseHead raw | _ => pure Nothing
-  let Just rest = shrink cod (Drop Refl) | _ => pure Nothing
-  case tys of
-    t :: ts => if rig == top && !(ioType word t dom)
-                 then ioResult word ts rest else pure Nothing
-    [] => do
-      True <- pure (isLinear rig) | False => pure Nothing
-      PrimVal _ (PrT WorldType) <- normaliseHead dom | _ => pure Nothing
-      let (Ref _ (TyCon _) io, [inner]) = unwindApp !(normaliseHead rest) | _ => pure Nothing
-      pure (if classifyTyConName !(toFullNames io) == Just STIORes then Just inner else Nothing)
+ioResult = ioResultWith @{Core.Core.Monad.CORE} normaliseHead
 
 -- Instantiate the actual prefix: an erased element type can still occur
 -- in the result. Only a fresh action with exactly its linear World left qualifies.
@@ -871,9 +845,7 @@ primitiveAction st n supplied env = do
   pure (Just call)
 
 ioSignature : {auto c : Ref Ctxt Defs} -> PrimType -> List Ty -> Ty -> ClosedTerm -> Core Bool
-ioSignature word tys ret raw = do
-  Just inner <- ioResult word tys raw | Nothing => pure False
-  ioType word ret inner
+ioSignature = ioAbiOkWith @{Core.Core.Monad.CORE} normaliseHead
 
 -- Never adapt an arbitrary action by its type. Only a direct primitive
 -- application under the checked coercion wrapper can end in EXIT.
