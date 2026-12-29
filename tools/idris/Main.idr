@@ -32,7 +32,7 @@ usage = putStrLn $ unlines
   , "./dev contracts --help | check-archive | verify-prefix | configure | archive-check wrapper ARCHIVE"
   , "./dev archive-test ARCHIVE | package-test, checker-test or wasm-check COMPILER PREFIX"
   , "./dev checker-inputs COMPILER PREFIX DIR | runtime-test TEST COMPILER PREFIX RUNTIME DIR"
-  , "./dev self-plan FILE | parity-check RUN_DIR | parity-check --self-test"
+  , "./dev self-plan FILE | parity-check [--platform KIND] RUN_DIR | parity-check --classify-native PATH | parity-check --self-test"
   , "./dev bench-build DIR NAME ID SECONDS"
   , "./dev package-check FILE.ipkg | devices"
   , "./dev gpu-check --plan FILE --expect-plan HEX | gpu-check --self-test"

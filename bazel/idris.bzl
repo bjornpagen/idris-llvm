@@ -543,6 +543,9 @@ def _idris_self_host_stage_impl(ctx):
         rt.runtime_files,
         seed.prelude_srcs,
         seed.base_srcs,
+        ctx.attr._payload_oracle[DefaultInfo].files,
+        ctx.attr._payload_oracle[DefaultInfo].default_runfiles.files,
+        depset([seed.chez_scheme]),
     ]
     direct_inputs = [ctx.file.main] + ctx.files.srcs
 
@@ -550,7 +553,6 @@ def _idris_self_host_stage_impl(ctx):
         prev_exe = ctx.executable.seed_compiler
         input_depsets.append(ctx.attr.seed_compiler[DefaultInfo].files)
         input_depsets.append(ctx.attr.seed_compiler[DefaultInfo].default_runfiles.files)
-        input_depsets.append(depset([seed.chez_scheme]))
         scheme_arg = seed.chez_scheme.path
     else:
         prev_info = ctx.attr.prev_stage[IdrisStageInfo]
@@ -600,6 +602,7 @@ MAIN="$(abs_path "$5")"; SRC_BASE="$6"; PREV="$(abs_path "$7")"
 CLANG="$(abs_path "$8")"; GMP_ABS="$(abs_path "$9")"; RT_ABS="$(abs_path "${10}")"
 SCHEME=""; [ -z "${11}" ] || SCHEME="$(abs_path "${11}")"
 SO="$(abs_path "${12}")"
+ORACLE="$(abs_path "${13}")"; ORACLE_SCHEME="$(abs_path "${14}")"; PLATFORM_KIND="${15}"
 if [ -n "$SCHEME" ]; then export IDRIS_BAZEL_SCHEME="$SCHEME"; fi
 LLVM_BIN=$(cd "$(dirname "$CLANG")" && pwd -P)
 IDRIS_ROOT=$(dirname "$(dirname "$(dirname "$SO")")")
@@ -622,8 +625,10 @@ MAIN_REL="${MAIN#${EXECROOT}/${SRC_BASE}/}"
 cp -L "$WORK/out/idris-llvm" "$OUT_BIN_ABS"
 cp -L "$WORK/out/idris-llvm.uirm" "$OUT_UIRM_ABS"
 cp -RL "$WORK/out/idris-llvm.idris-build/." "$OUT_BUILD_ABS/"
-# Never accept a shell launcher, symlink, hardlink, or empty artifact as a stage payload.
-[ "$(head -c 2 "$OUT_BIN_ABS")" != '#!' ] || { echo "stage """ + stage_name + """ produced a shell launcher, not a native binary" >&2; exit 1; }
+# One payload decision, shared with parity-check: an ordinary executable whose
+# bounded header is a native executable of this platform.
+IDRIS_BAZEL_SCHEME="$ORACLE_SCHEME" "$ORACLE" --platform "$PLATFORM_KIND" --classify-native "$OUT_BIN_ABS" ||
+  { echo "stage """ + stage_name + """ payload is not a native executable for $PLATFORM_KIND" >&2; exit 1; }
 [ -n "$(find "$OUT_BUILD_ABS" -type f -name '*.ttc' -size +0c | head -n 1)" ] || { echo "stage """ + stage_name + """ produced empty idris-build TTC tree" >&2; exit 1; }
 [ -n "$(find "$OUT_PFX_ABS" -type f -name '*.ttc' -size +0c | head -n 1)" ] || { echo "stage """ + stage_name + """ produced empty prefix TTC tree" >&2; exit 1; }
 """ + _assert_clean_outputs('"$OUT_BIN_ABS" "$OUT_UIRM_ABS" "$OUT_BUILD_ABS" "$OUT_PFX_ABS"', "stage " + stage_name + " outputs")
@@ -649,6 +654,9 @@ cp -RL "$WORK/out/idris-llvm.idris-build/." "$OUT_BUILD_ABS/"
             rt.runtime_dir,
             scheme_arg,
             seed.idris2_so.path,
+            ctx.executable._payload_oracle.path,
+            seed.chez_scheme.path,
+            llvm.platform_kind,
         ],
     )
     rf_files = depset([out_bin, out_uirm, out_build, out_pfx])
@@ -679,6 +687,7 @@ idris_self_host_stage = rule(
         "prev_stage": attr.label(providers = [IdrisStageInfo]),
         "cgu_count": attr.int(default = 8),
         "_tool_processes": attr.label(default = "//bazel/settings:tool_processes"),
+        "_payload_oracle": attr.label(default = "//tools/idris:parity_oracle", executable = True, cfg = "exec"),
     },
     toolchains = [
         "//bazel/toolchains:llvm_toolchain_type",
@@ -701,6 +710,7 @@ def _self_host_parity_test_impl(ctx):
     s2 = ctx.attr.stage2[IdrisStageInfo]
     s3 = ctx.attr.stage3[IdrisStageInfo]
     seed = ctx.toolchains["//bazel/toolchains:idris_seed_toolchain_type"].seed
+    llvm = ctx.toolchains["//bazel/toolchains:llvm_toolchain_type"].llvm
     runner = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.write(
         output = runner,
@@ -717,8 +727,9 @@ S3_BUILD="{s3_build}"
 S2_PFX="{s2_pfx}"
 S3_PFX="{s3_pfx}"
 "$ORACLE" --self-test
-"$ORACLE" --compare-artifacts "$S2_BIN" "$S3_BIN" "$S2_UIRM" "$S3_UIRM" "$S2_BUILD" "$S3_BUILD" "$S2_PFX" "$S3_PFX"
+"$ORACLE" --platform "{platform}" --compare-artifacts "$S2_BIN" "$S3_BIN" "$S2_UIRM" "$S3_UIRM" "$S2_BUILD" "$S3_BUILD" "$S2_PFX" "$S3_PFX"
 """.format(
+            platform = llvm.platform_kind,
             scheme = seed.chez_scheme.short_path,
             oracle = ctx.executable.parity_oracle.short_path,
             s2_bin = s2.payload.short_path,
@@ -754,5 +765,5 @@ self_host_parity_test = rule(
         "stage3": attr.label(mandatory = True, providers = [IdrisStageInfo]),
         "parity_oracle": attr.label(mandatory = True, executable = True, cfg = "exec"),
     },
-    toolchains = ["//bazel/toolchains:idris_seed_toolchain_type"],
+    toolchains = _SEED_TOOLCHAINS,
 )
