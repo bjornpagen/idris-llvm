@@ -22,7 +22,7 @@ public export
 mapSubst : {0 tm : Scoped} -> {0 ds, vars1, vars2 : Scope} ->
            (tm vars1 -> tm vars2) -> Subst tm ds vars1 -> Subst tm ds vars2
 mapSubst _ [] = []
-mapSubst f (t :: ts) = f t :: mapSubst f ts
+mapSubst f (t :: σ@_) = f t :: mapSubst f σ
 
 namespace Var
 
@@ -30,7 +30,7 @@ namespace Var
   index : Subst tm ds vars -> Var ds -> tm vars
   index [] (MkVar p) impossible
   index (t :: _) (MkVar First) = t
-  index (_ :: ts) (MkVar (Later p)) = index ts (MkVar p)
+  index (_ :: σ@_) (MkVar (Later p)) = index σ (MkVar p)
 
 export
 0 mapSubstIndex : {0 tm : Scoped} -> {0 ds, vars1, vars2 : Scope} ->
@@ -39,7 +39,7 @@ export
                   Var.index (mapSubst f s) v = f (Var.index s v)
 mapSubstIndex _ [] (MkVar _) impossible
 mapSubstIndex f (t :: _) (MkVar First) = Refl
-mapSubstIndex f (_ :: ts) (MkVar (Later p)) = mapSubstIndex f ts (MkVar p)
+mapSubstIndex f (_ :: σ@_) (MkVar (Later p)) = mapSubstIndex f σ (MkVar p)
 
 -- What a variable becomes once values are put in for the variables of
 -- `dropped`, each step a function of the side `locateVar` finds it on, and
@@ -50,8 +50,8 @@ mapSubstIndex f (_ :: ts) (MkVar (Later p)) = mapSubstIndex f ts (MkVar p)
 public export
 droppedAt : (Var vars -> tm vars) -> Subst tm dropped vars ->
             Either (Var dropped) (Var vars) -> tm vars
-droppedAt k sub (Left var) = index sub var
-droppedAt k sub (Right var) = k var
+droppedAt _ σ@_ (Left var) = index σ var
+droppedAt k _ (Right var) = k var
 
 public export
 findDrop :
@@ -60,7 +60,7 @@ findDrop :
   Var (dropped ++ vars) ->
   Subst tm dropped vars ->
   tm vars
-findDrop k s var sub = droppedAt k sub (locateVar s var)
+findDrop k s var σ@_ = droppedAt k σ (locateVar s var)
 
 ||| A variable bound under `outer`: itself; one past them: what it becomes
 ||| past `dropped`, weakened under `outer`.
@@ -70,8 +70,8 @@ foundAt : Weaken tm =>
           SizeOf outer -> SizeOf dropped -> Subst tm dropped vars ->
           Either (Var outer) (Var (dropped ++ vars)) ->
           tm (outer ++ vars)
-foundAt k outer dropped sub (Left var) = k (embed var)
-foundAt k outer dropped sub (Right var) = weakenNs outer (findDrop k dropped var sub)
+foundAt k _ _ _ (Left var) = k (embed var)
+foundAt k outer dropped σ@_ (Right var) = weakenNs outer (findDrop k dropped var σ)
 
 public export
 find : Weaken tm =>
@@ -80,4 +80,4 @@ find : Weaken tm =>
        Var (outer ++ (dropped ++ vars)) ->
        Subst tm dropped vars ->
        tm (outer ++ vars)
-find k outer dropped var sub = foundAt k outer dropped sub (locateVar outer var)
+find k outer dropped var σ@_ = foundAt k outer dropped σ (locateVar outer var)

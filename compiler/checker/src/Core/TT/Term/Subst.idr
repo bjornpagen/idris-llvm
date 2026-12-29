@@ -16,17 +16,17 @@ SubstEnv = Subst Term
 ||| The environment accounts for every free variable in the source.
 public export
 instantiateAll : SubstEnv ds vars -> Term ds -> Term vars
-instantiateAll env = scopeTerm (FillScope WeakenTerm zero env)
+instantiateAll σ@_ = scopeTerm (FillScope WeakenTerm zero σ)
 
 ||| Replace the middle of a scope, keeping the binders above it.
 public export
 substTerm : SizeOf outer -> SizeOf dropped -> SubstEnv dropped vars ->
             Term (outer ++ (dropped ++ vars)) -> Term (outer ++ vars)
-substTerm outer dropped env = scopeTerm (ReplaceVars WeakenTerm outer dropped env)
+substTerm outer dropped σ@_ = scopeTerm (ReplaceVars WeakenTerm outer dropped σ)
 
 public export
 substs : SizeOf dropped -> SubstEnv dropped vars -> Term (dropped ++ vars) -> Term vars
-substs dropped env tm = substTerm zero dropped env tm
+substs dropped σ@_ tm = substTerm zero dropped σ tm
 
 public export
 subst : Term vars -> Term (Scope.bind vars x) -> Term vars
@@ -34,4 +34,4 @@ subst val tm = substs (suc zero) [val] tm
 
 public export
 composeSubst : SubstEnv mid vars -> SubstEnv src mid -> SubstEnv src vars
-composeSubst s2 = mapSubst (instantiateAll s2)
+composeSubst σ@_ = mapSubst (instantiateAll σ)

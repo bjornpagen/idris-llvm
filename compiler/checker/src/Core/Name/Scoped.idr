@@ -36,11 +36,11 @@ namespace Scope
 
   public export
   addInner : Scopeable a -> Scopeable a -> Scopeable a
-  addInner vars inner = inner ++ vars
+  addInner Γ@_ Δ@_ = Δ ++ Γ
 
   public export
   bind : Scopeable a -> a -> Scopeable a
-  bind vars n = n :: vars
+  bind Γ@_ n = n :: Γ
 
   public export
   single : a -> Scopeable a
