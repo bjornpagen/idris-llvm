@@ -216,7 +216,7 @@ mutual
       group $ parens (prettyPrec d nm <++> "<-" <++> pretty left) <++> prettyOp op.val.toName <++> pretty right
     prettyPrec d (POp _ (MkFCVal _ $ BindExplicitType nm ty left) op right) =
       group $ parens (prettyPrec d nm <++> ":" <++> pretty ty <++> "<-" <++> pretty left) <++> prettyOp op.val.toName <++> pretty right
-    prettyPrec _ (POp _ (MkFCVal _ $ NoBinder x) op y) =
+    prettyPrec d (POp _ (MkFCVal _ $ NoBinder x) op y) =
       parenthesise (d >= App) $ group $ pretty x <++> prettyOp op.val.toName <++> pretty y
     prettyPrec d (PPrefixOp _ op x) = parenthesise (d > Open) $ prettyOp op.val.toName <+> pretty x
     prettyPrec _ (PSectionL _ op x) = parens (prettyOp op.val.toName <++> pretty x)
