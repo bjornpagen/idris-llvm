@@ -128,8 +128,10 @@ diffTrees a b = do
 -- can never masquerade as independent parity builds.
 checkDisjointInodes : String -> String -> IO (List String)
 checkDisjointInodes a b = do
-  let script = "find \"$1\" \"$2\" -type f -exec stat -f '%i' {} + 2>/dev/null " ++
-               "|| find \"$1\" \"$2\" -type f -printf '%i\\n'"
+  -- Probe before walking. GNU stat -f prints filesystem information even
+  -- when the BSD format argument makes it fail. Inodes are device-local.
+  let script = "if stat -c '%d:%i' . >/dev/null 2>&1; then fmt=-c; else fmt=-f; fi; " ++
+               "find \"$1\" \"$2\" -type f -exec stat \"$fmt\" '%d:%i' {} +"
   (out, rc) <- System.run (escapeCmd ["sh", "-c", script, "_", a, b])
   pure $ if rc /= 0
            then ["inode check failed"]

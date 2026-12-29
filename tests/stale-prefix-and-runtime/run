@@ -1,8 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Negative controls for empty/stale runtime directory, relative toolchain flags,
-# and missing TTC prefix refusals.
+# Runtime and toolchain bindings must still hold on a warm link.
 set -eu
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
@@ -26,3 +25,44 @@ if bounded "$idris_llvm" --prefix "$work/empty-pfx" --check "$work/Main.idr" >/d
   say "FAIL: accepted empty prefix"; exit 1
 fi
 say "empty-prefix-refused"
+
+rt=$work/runtime
+mkdir "$rt"
+for f in rust-target runtime-manifest.sha256 idris_rt.thin.o libidris_rt.a libidris_rt_checked.a; do
+  cp "$IDRIS_LLVM_RUNTIME_DIR/$f" "$rt/"
+done
+link_program() {
+  bounded "$idris_llvm" --prefix "$checkout_prefix" --runtime-dir="$rt" --tool-processes=1 \
+    --lto-cache="$work/cache" "$@" -o "$work/out" "$work/Main.idr"
+}
+refuse_link() {
+  status=0
+  link_program > "$work/log" 2>&1 || status=$?
+  [ "$status" = 1 ] && grep -Fq "$1" "$work/log" && cmp "$work/cold" "$work/out" ||
+    { show "$work/log"; exit 1; }
+}
+link_program
+cp "$work/out" "$work/cold"
+case $triple in
+  *-apple-*)
+    # Mach-O stores frame measurements separately. The object alone is insufficient.
+    mkdir "$work/held"
+    mv "$work"/cache/pei-*/pei-* "$work/held/"
+    refuse_link "pei-"
+    mv "$work"/held/* "$work"/cache/pei-*/
+    ;;
+esac
+link_program
+cmp "$work/cold" "$work/out"
+bounded "$work/out"
+
+# A stale manifest must stop release before linking. Checked uses the archive alone.
+for f in libidris_rt.a idris_rt.thin.o; do
+  chmod u+w "$rt/$f"
+  printf x >> "$rt/$f"
+  refuse_link "$f"
+  cp "$IDRIS_LLVM_RUNTIME_DIR/$f" "$rt/$f"
+done
+rm "$rt/libidris_rt.a" "$rt/idris_rt.thin.o"
+link_program --checked
+bounded "$work/out"

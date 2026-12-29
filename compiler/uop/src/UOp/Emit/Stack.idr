@@ -15,6 +15,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Contract
 import UOp.Emit.Error
+import UOp.Emit.Delivery
 import UOp.Emit.LLVM.Shard
 import Front
 import UOp.ExtSym
@@ -314,27 +315,21 @@ machineRows text = do
         scan (_ :: more) = scan more
         scan [] = Right rows
 
--- Thin runtime helper symbols shipped inside `idris_rt.thin.o` that are
--- legitimately defined in ThinLTO backend objects without an Idris `FnGraph` owner.
--- Never exclude compiler-emitted `__idris_*` functions (`__idris_body`,
--- `__idris_release_*`, `__idris_invoke_*`).
-isThinRuntimeSymbol : String -> Bool
-isThinRuntimeSymbol sym =
-  isPrefixOf "idris_rt_" sym || isPrefixOf "idris_wasm_" sym
+-- A runtime definition can acquire a new name during promotion. Its
+-- defining backend task stays attached to the selected bitcode digest.
+public export
+data ObjectOwner = ProgramTask | RuntimeTask String
 
 public export
 data SymbolCensus
   = AllOwned (List String)
   | UnownedSymbols (List String)
 
--- Object text is the authority for survival after ThinLTO. Parse
--- `llvm-nm --defined-only -P --no-sort <obj>` and filter to defined text symbols
--- (`T`/`t`), excluding closed `idris_rt_*` thin-runtime helpers and assembler
--- temp labels. Any unowned code symbol (e.g. an outlined `f.cold` clone) fails
--- closed instead of being silently dropped.
+-- Reject both an unplanned program definition and a runtime definition
+-- colliding with the plan. Mach-O's local section labels have no frame.
 export
-classifyObjectSymbols : List RustPackage -> StackPlan -> String -> SymbolCensus
-classifyObjectSymbols imports plan@(Components tp _ _ _ _ _) report =
+classifyObjectSymbols : ObjectOwner -> List RustPackage -> StackPlan -> String -> SymbolCensus
+classifyObjectSymbols owner imports plan@(Components tp _ _ _ _ _) report =
   let (owned, bad) = foldl step ([], []) (lines report)
   in case bad of
        [] => AllOwned (reverse owned)
@@ -343,18 +338,24 @@ classifyObjectSymbols imports plan@(Components tp _ _ _ _ _) report =
     stripSym : String -> String
     stripSym sym = if tp.isDarwin && isPrefixOf "_" sym then substr 1 (length sym) sym else sym
 
-    isTempLabel : String -> Bool
-    isTempLabel raw = isPrefixOf "ltmp" raw || isPrefixOf "l_" raw || isPrefixOf ".L" raw
+    sectionLabel : String -> Bool
+    sectionLabel raw = case unpack raw of
+      'l' :: 't' :: 'm' :: 'p' :: d :: ds => tp.isDarwin && all isDigit (d :: ds)
+      _ => False
+
+    belongs : String -> Bool
+    belongs sym = case owner of
+      ProgramTask => ownsFrame imports plan sym
+      RuntimeTask _ => not (ownsFrame imports plan sym)
 
     step : (List String, List String) -> String -> (List String, List String)
     step acc@(os, bs) row = case words row of
-      (raw :: kind :: _) =>
-        if (kind /= "T" && kind /= "t") || isTempLabel raw then acc
+      [raw, kind, _, _] =>
+        if (kind /= "T" && kind /= "t" && kind /= "W") || (kind == "t" && sectionLabel raw) then acc
         else let sym = stripSym raw
-             in if isThinRuntimeSymbol sym then acc
-                else if ownsFrame imports plan sym then (sym :: os, bs)
-                else (os, sym :: bs)
-      _ => acc
+             in if belongs sym then (sym :: os, bs) else (os, sym :: bs)
+      [] => acc
+      _ => (os, row :: bs)
 
 export
 sizesFor : MachineRows -> List String -> Either CompileError String
@@ -365,8 +366,16 @@ sizesFor (Observed rows) ns = unlines <$> traverse entry ns
       Just size => Right (show size ++ " stack bytes in function '" ++ n ++ "'")
       Nothing => Left (MissingFrameReceipt n)
 
+-- ELF carries the measurements in the object itself. Require every
+-- surviving text symbol to have a row, including zero-frame leaves.
+export
+elfMeasurements : String -> String -> List String -> Either CompileError String
+elfMeasurements path txt names = do
+  rows <- objectFrames path txt
+  sizesFor (Observed rows) names
+
 public export
-data FrameCapture = Codegen String | ElfReadObj String String | LinkedObject (List String) String | LinkWarnings String
+data FrameCapture = Codegen String | ElfReadObj String String | LinkedObject ObjectOwner (List String) String
 
 export
 data Measured : StackPlan -> Type where
@@ -375,15 +384,18 @@ data Measured : StackPlan -> Type where
 
 captureRows : FrameCapture -> Either CompileError (StrMap Nat)
 captureRows (ElfReadObj path txt) = objectFrames path txt
-captureRows (LinkWarnings txt) = parseWarnStackSizes txt
 captureRows (Codegen txt) = do
   Observed rows <- machineRows txt
   pure rows
-captureRows (LinkedObject ns txt) = do
+captureRows (LinkedObject owner ns txt) = do
   measured@(Observed rows) <- machineRows txt
   exact <- sizesFor measured ns
   unless (exact == txt) (Left (UnreadReport "object frame inventory"))
-  pure rows
+  -- The runtime has a separate stack reserve. Its census must still
+  -- match the machine object before we charge just the program rows.
+  pure $ case owner of
+    ProgramTask => rows
+    RuntimeTask _ => smEmpty
 
 -- The raw plan is an upper bound on calls. Inlined and removed bodies
 -- retain their edges but need no separate local frame. Complete the map
@@ -407,17 +419,11 @@ export
 claimBackendFrames : List RustPackage -> (plan : StackPlan) -> List FrameCapture ->
                      Either CompileError (Measured plan)
 claimBackendFrames imports plan captures = do
-  let (warnings, actual) = partition advisory captures
-  observed <- foldlM merge smEmpty actual
+  observed <- foldlM merge smEmpty captures
   for_ (entrySymbols plan) $ \entry =>
     unless (isJust (smLookup entry observed)) (Left (MissingFrameReceipt entry))
-  rows <- foldlM merge observed warnings
-  claimFrames imports plan (completeFrames plan rows)
+  claimFrames imports plan (completeFrames plan observed)
   where
-    advisory : FrameCapture -> Bool
-    advisory (LinkWarnings _) = True
-    advisory _ = False
-
     merge : StrMap Nat -> FrameCapture -> Either CompileError (StrMap Nat)
     merge acc c = do
       fresh <- captureRows c
@@ -692,11 +698,14 @@ sealWasmBoundaryST lays roles = do
   ord <- readSTRef orderedRef
   pure (Right (MkWasmBoundary (sealSumVec lays frozen) (reverse ord)))
 
+0 outputKind : {0 src : SourceGraph hw imports} -> (0 img : Image src kind opts) -> kind = src.product
+outputKind (Rendering _ _ _ _ _) = Refl
+
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (order : SumOrder (emissionLayouts image.result)) ->
             ShardPlan count (emissionModule image.result) (emissionLayouts image.result) ->
             Either CompileError (StackPlan, EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
-planStack src opts image@(Rendering _ _ _ _ _) order plan = runST (\s => do
+planStack src opts image order plan = rewrite outputKind image in runST (\s => do
   let tp = opts.target
       checked = opts.checkedRuntime
       m = emissionModule image.result
@@ -714,7 +723,7 @@ planStack src opts image@(Rendering _ _ _ _ _) order plan = runST (\s => do
     insertST rows f.fnId [Calls f.fnName incoming []])
   let groups = concatMap (.releases) (codeUnits plan)
       buildEntry : (img : ImageKind) -> ImageLibrary img -> List CguShard -> (rs : List1 FnId) ->
-                   ST s (Either CompileError (Maybe (FnId, Ty), EntryPlan img lays rs))
+                   ST s (Either CompileError (Maybe (FnId, Ty), EntryPlan img (emissionLayouts image.result) rs))
       buildEntry ProgramImage _ (_ :: _) (entry ::: []) = do
         Just f <- lookupST fns entry | Nothing => pure (Left (lost (ErrMissingFunction entry)))
         body <- addRow rows next [Calls bodyName 0 [(entry, RetainFrame)]]
@@ -730,7 +739,7 @@ planStack src opts image@(Rendering _ _ _ _ _) order plan = runST (\s => do
         Right rootFns <- lookupRootsST fns ids | Left e => pure (Left e)
         Right (bound, wireIdx, reachable) <- pure (verifyPostPassWireRoots m.sums defs ops rootFns)
           | Left e => pure (Left (WasmContract e))
-        Right boundary <- sealWasmBoundaryST lays reachable
+        Right boundary <- sealWasmBoundaryST (emissionLayouts image.result) reachable
           | Left e => pure (Left e)
         case lays.image of
           ProgramImage   => pure (Left WrongImage)
@@ -741,7 +750,7 @@ planStack src opts image@(Rendering _ _ _ _ _) order plan = runST (\s => do
             _ <- addRow rows next [Calls "run" 0 edges]
             pure (Right (Nothing, WireRoots contract bound defs wireIdx boundary))
       buildEntry _ _ _ _ = pure (Left WrongUnits)
-  Right (root, boundary) <- buildEntry src.product (sourceLibrary src) (codeUnits plan) m.roots
+  Right (root, boundary) <- buildEntry src.product (sourceLibrary src) (codeUnits plan) (emissionModule image.result).roots
     | Left e => pure (Left e)
   finalizer <- ifST checked
     (Just <$> addRow rows next [Calls "__idris_release_cells" 0 []]) (pure Nothing)
@@ -790,7 +799,7 @@ sumOrderOf : Distribution opts image -> SumOrder (emissionLayouts image.result)
 sumOrderOf = (.order)
 
 export
-partitionPlan : Distribution opts image ->
+partitionPlan : {0 src : SourceGraph hw imports} -> {0 image : Image src kind opts} -> Distribution opts image ->
                 ShardPlan src.intent.units (emissionModule image.result) (emissionLayouts image.result)
 partitionPlan = (.jobs)
 
@@ -799,7 +808,7 @@ stackPlan : Distribution opts image -> StackPlan
 stackPlan d = fst d.checked
 
 export
-entryPlan : Distribution opts image -> EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots
+entryPlan : {0 image : Image src kind opts} -> Distribution opts image -> EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots
 entryPlan d = fst (snd d.checked)
 
 export
