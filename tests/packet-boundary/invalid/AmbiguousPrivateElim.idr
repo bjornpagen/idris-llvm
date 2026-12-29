@@ -23,3 +23,9 @@ elimTwo : (0 p : {0 k : Nat} -> Boxed a k -> Type) ->
           (xs : Boxed a n) -> p xs
 elimTwo _ z _ BNil = z
 elimTwo _ _ s (BCons x xs) = s x xs
+
+first : Boxed Bool (S n) -> Bool
+first (BCons x _) = x
+
+main : IO ()
+main = printLn (first (BCons True BNil))

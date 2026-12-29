@@ -14,4 +14,4 @@ realCopy : Packet a n -> List a
 realCopy xs = realCopyAcc xs []
 
 main : IO ()
-main = printLn (realCopy (remember [True, False, True]))
+main = printLn (realCopy (remember [True, False, False]))

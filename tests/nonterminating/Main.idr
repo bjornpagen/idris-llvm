@@ -1,7 +1,7 @@
 module Main
 import Prelude
 
--- Covering but not terminating: accepted, compiled, never run.
+-- The verifier gives this covering loop one second of CPU time.
 covering
 spin : Int -> Int
 spin x = spin x

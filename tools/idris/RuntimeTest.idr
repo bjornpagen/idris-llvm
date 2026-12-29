@@ -4,6 +4,7 @@
 ||| and idris2ts contract checks (replaces tools/prop/prop.sh and 16 run scripts).
 module RuntimeTest
 
+import Contracts.Check
 import Contracts.Process
 import Data.List
 import Data.List1
@@ -323,7 +324,8 @@ runPacketBoundary budget env tmp = do
     ["cp", "-R", env.dir ++ "/A", env.dir ++ "/B", env.dir ++ "/C", env.dir ++ "/invalid", tmp]
     | False => pure False
   let prog = tmp ++ "/prog"
-      common = ["-p", "packet-family", "-p", "packet-consumer", "--checked", "--tool-processes=1"]
+      common = ["-p", "packet-family", "-p", "packet-consumer", "--checked"]
+      link = common ++ ["--tool-processes=1", "-o"]
       compile : List String -> IO (Either String Step)
       compile args = runStep budget "idris-llvm" tmp tmp
         ([env.compiler, "--prefix", tmp ++ "/pre", "--package-path", stdlib] ++ args)
@@ -333,53 +335,56 @@ runPacketBoundary budget env tmp = do
         if r.status == 0 then pure True else fail (lbl ++ ": exit " ++ show r.status ++ "\n" ++ !(diagnostic r))
   True <- mustCompile "A/packet-family" ["--install-pkg", tmp ++ "/A/packet-family.ipkg"] | False => pure False
   True <- mustCompile "B/packet-consumer" ["--install-pkg", tmp ++ "/B/packet-consumer.ipkg"] | False => pure False
-  let mains = ["Main", "Mutations", "Restore", "ListBaseline", "RealCopy",
-               "SameShapeWrongBody", "ErasedFalsePremise", "LinearDrop", "UnicodeDistinct"]
+  let result = "[True, False, True]\n"
+      controls = [("ListBaseline", result), ("PacketRoundTrip", result), ("RealCopy", "[False, False, True]\n"),
+                  ("SameShapeWrongBody", "[]\n[False, True]\n"), ("ErasedFalsePremise", "42\n"),
+                  ("LinearDrop", "2\n"), ("UnicodeDistinct", "11\n21\n"),
+                  ("SharedOperandTwoUses", unlines (replicate 4 "[True, False]"))]
+      mains = ["Main", "Mutations", "Restore"] ++ map fst controls
   oks <- for mains $ \m => do
-    True <- mustCompile m (common ++ ["-o", prog, tmp ++ "/C/src/" ++ m ++ ".idr"]) | False => pure False
-    Right r <- invoke budget m tmp "/dev/null" (tmp ++ "/" ++ m ++ ".out") (tmp ++ "/" ++ m ++ ".err") [prog]
+    let bin = tmp ++ "/" ++ m
+    True <- mustCompile m (link ++ [bin, tmp ++ "/C/src/" ++ m ++ ".idr"]) | False => pure False
+    Right r <- invoke budget m tmp "/dev/null" (bin ++ ".out") (bin ++ ".err") [bin]
       | Left e => fail (snd (report e))
-    if r.status == 0 then pure True else fail (m ++ " runtime exit " ++ show r.status)
+    True <- pure (r.status == 0 && !(text r.errors) == "") | False => fail (m ++ ": " ++ !(diagnostic r))
+    Just want <- pure (lookup m controls) | Nothing => pure True
+    if !(text r.output) == want then pure True else fail (m ++ ": unexpected output " ++ !(text r.output))
   True <- pure (all id oks) | False => pure False
   Right spec <- runStep budget "spec.py" tmp tmp ["python3", "-I", env.dir ++ "/spec.py", tmp ++ "/Main.out", tmp ++ "/Mutations.out"]
     | Left e => fail e
   if spec.status == 0 then putStr !(text spec.output) else die !(diagnostic spec)
   putStr !(text (tmp ++ "/Restore.out"))
-  -- CrashingDiscardedArg must crash at runtime (or fail to compile).
-  crashed <- do
-    Right cr <- compile (common ++ ["-o", prog, tmp ++ "/C/src/CrashingDiscardedArg.idr"]) | Left _ => pure True
-    if cr.status /= 0 then pure True else do
-      Right rr <- invoke budget "CrashingDiscardedArg" tmp "/dev/null" (tmp ++ "/cd.out") (tmp ++ "/cd.err") [prog]
-        | Left _ => pure True
-      pure (rr.status /= 0)
-  True <- pure crashed | False => fail "CrashingDiscardedArg should have crashed at runtime"
-  efp <- text (tmp ++ "/ErasedFalsePremise.out")
-  True <- pure (elem "42" (lines efp)) | False => fail "ErasedFalsePremise did not print 42"
-  ud <- text (tmp ++ "/UnicodeDistinct.out")
-  True <- pure (ud == "11\n21\n") | False => fail ("UnicodeDistinct collapsed fα/fβ: " ++ ud)
-  let emits = [("ListBaseline", "uir", "ListBaseline.uir"), ("ListBaseline", "llvm", "ListBaseline.ll"),
-               ("Main", "uir", "Main.uir"), ("Main", "llvm", "Main.ll"),
-               ("RealCopy", "uir", "RealCopy.uir"), ("RealCopy", "llvm", "RealCopy.ll"),
-               ("UnicodeDistinct", "llvm", "UnicodeDistinct.ll")]
+  True <- mustCompile "CrashingDiscardedArg" (link ++ [prog, tmp ++ "/C/src/CrashingDiscardedArg.idr"])
+    | False => pure False
+  Right crash <- runStep budget "CrashingDiscardedArg" tmp tmp [prog] | Left e => fail e
+  Nothing <- checkCase (tmp ++ "/C/crash") crash | Just msg => fail ("CrashingDiscardedArg: " ++ msg)
+  let emits = ("UnicodeDistinct", "llvm", "UnicodeDistinct.ll") ::
+              concatMap (\m => [(m, "uir", m ++ ".uir"), (m, "llvm", m ++ ".ll")])
+                ["ListBaseline", "PacketRoundTrip", "Main", "RealCopy"]
   emitOks <- for emits $ \(src, kind, out) =>
     mustCompile out (common ++ ["--emit=" ++ kind, "-o", tmp ++ "/" ++ out, tmp ++ "/C/src/" ++ src ++ ".idr"])
   True <- pure (all id emitOks) | False => pure False
+  -- The full observation trace does more work than a single list round trip.
   let oracles =
-        [ ["compare", tmp ++ "/ListBaseline.uir", tmp ++ "/ListBaseline.ll", tmp ++ "/Main.uir", tmp ++ "/Main.ll"]
+        [ ["compare", tmp ++ "/ListBaseline.uir", tmp ++ "/ListBaseline.ll", tmp ++ "/PacketRoundTrip.uir", tmp ++ "/PacketRoundTrip.ll"]
         , ["require-kept", "RealCopy", tmp ++ "/RealCopy.uir", tmp ++ "/RealCopy.ll", "realCopy"]
         , ["require-elided", "Main", tmp ++ "/Main.uir", tmp ++ "/Main.ll", "forget"]
+        , ["require-elided", "PacketRoundTrip", tmp ++ "/PacketRoundTrip.uir", tmp ++ "/PacketRoundTrip.ll", "forget"]
         , ["check-distinct-symbols", tmp ++ "/UnicodeDistinct.ll", "xceb1", "xceb2"] ]
   oOks <- for oracles $ \args =>
     runChecked budget ("oracle.py " ++ concat (take 1 args)) tmp tmp (["python3", "-I", env.dir ++ "/oracle.py"] ++ args)
   True <- pure (all id oOks) | False => pure False
-  Right bs <- compile (common ++ ["-o", prog, tmp ++ "/invalid/BadSnapshot.idr"]) | Left e => fail e
-  True <- pure (bs.status /= 0) | False => fail "invalid/BadSnapshot was accepted"
-  bsMsg <- diagnostic bs
-  True <- pure (isInfixOf "Can't solve constraint between" bsMsg) | False => fail ("BadSnapshot unexpected: " ++ bsMsg)
-  putStrLn "Can't solve constraint between"
-  badOks <- for ["AmbiguousPrivateElim", "WrongTarget"] $ \bad => do
-    Right br <- compile (common ++ ["-o", prog, tmp ++ "/invalid/" ++ bad ++ ".idr"]) | Left e => fail e
-    if br.status /= 0 then pure True else fail ("invalid/" ++ bad ++ " was accepted")
+  let constraint = "Can't solve constraint between"
+  badOks <- for [("BadSnapshot", RefElaboration, constraint),
+                 ("AmbiguousPrivateElim", RefType, "ambiguous sequence realizations"),
+                 ("WrongTarget", RefType, "has tag 1, required 0")] $ \(bad, kind, reason) => do
+    let dst = tmp ++ "/" ++ bad
+    Right br <- compile (link ++ [dst, tmp ++ "/invalid/" ++ bad ++ ".idr"]) | Left e => fail e
+    False <- exists dst | True => fail (bad ++ " emitted an executable")
+    Passed _ <- pure (refusal kind reason br.status !(diagnostic br))
+      | other => fail (bad ++ ": " ++ snd (report other))
+    pure True
+  when (all id badOks) (putStrLn constraint)
   pure (all id badOks)
 
 runPageSizeMismatch : Budget -> Env -> String -> IO Bool

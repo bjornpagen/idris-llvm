@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A sleeping worker hits the wall deadline. Only the kernel CPU limit
+# terminating a silent process is evidence for this bounded observation.
+exec python3 -I - <<'PY'
+import resource, signal, subprocess
+
+def limit():
+    resource.setrlimit(resource.RLIMIT_CPU, (1, 2))
+
+def spins(*cmd):
+    result = subprocess.run(cmd, preexec_fn=limit, capture_output=True, timeout=10)
+    return result.returncode == -signal.SIGXCPU and not result.stdout and not result.stderr
+
+for case in ("exit 0", "echo 'prog: fatal: fault' >&2; exit 1", "exit 124", "exit 152"):
+    if spins("sh", "-c", case):
+        raise SystemExit("accepted early termination: " + case)
+if not spins("./prog"):
+    raise SystemExit("expected a silent CPU-bound loop")
+PY

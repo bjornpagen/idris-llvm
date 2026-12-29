@@ -20,3 +20,9 @@ sharedTwoUses p =
 export
 tailShared : Packet Bool n -> List Bool
 tailShared p = forget p
+
+main : IO ()
+main = do
+  let p = remember [True, False]
+      (direct, projected, reused) = sharedTwoUses p
+  traverse_ printLn [direct, projected, reused, tailShared p]

@@ -44,13 +44,22 @@ host_path() {
   return 1
 }
 
-# dev_sources FROM TO: the dev tool's sources and the modules it shares.
-dev_sources() {
-  cp -R "$1/tools/idris" "$2"
-  mkdir "$2/Core" "$2/Array"
-  cp "$1/compiler/checker/src/Core/ParallelCheck.idr" "$2/Core/"
-  cp "$1/libs/idris-array/Array/Gpu.idr" "$2/Array/"
+# Snapshot and select the native tool from the same set of inputs.
+dev_source_paths() {
+  find tools/idris -name 'build*' -prune -o -type f \
+    \( -name '*.idr' -o -name '*.ipkg' -o -path tools/idris/MetalProbe.m \) -print0
 }
+
+dev_sources() (
+  cd "$1"
+  mkdir -p "$2/Core" "$2/Array"
+  dev_source_paths > "$2/inputs"
+  tar -cf "$2/tool.tar" --null -T "$2/inputs"
+  tar -xf "$2/tool.tar" -C "$2" --strip-components=2
+  rm "$2/inputs" "$2/tool.tar"
+  cp compiler/checker/src/Core/ParallelCheck.idr "$2/Core/"
+  cp libs/idris-array/Array/Gpu.idr "$2/Array/"
+)
 
 # The macOS host's developer directory: Xcode's command line tools
 # (xcode-select --install), whose compilers and SDK the toolchain is built

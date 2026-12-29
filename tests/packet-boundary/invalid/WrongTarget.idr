@@ -15,3 +15,9 @@ elimBad : (0 p : {0 k : Nat} -> BadTag a k -> Type) ->
           (xs : BadTag a n) -> p xs
 elimBad _ z _ BNil = z
 elimBad _ _ s (BCons x xs) = s x xs
+
+first : BadTag Bool (S n) -> Bool
+first (BCons x _) = x
+
+main : IO ()
+main = printLn (first (BCons True BNil))

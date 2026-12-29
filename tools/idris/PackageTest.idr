@@ -19,20 +19,21 @@ record Trial where
 projects : List (String, List Trial)
 projects =
   let main = "main = App.Start"
+      link = ["--tool-processes=1"]
       exe = "executable = greet"
       strict = "opts = \"--total\""
       weak = ["main = Extra", exe] in
-  [ ("default", [Build [] [main, exe] (Runs "build/exec/greet")])
-  , ("custom", [Build ["--checked"]
+  [ ("default", [Build link [main, exe] (Runs "build/exec/greet")])
+  , ("custom", [Build ("--checked" :: link)
       [main, "executable = \"greet all\"", "builddir = \"cache\"", "outputdir = \"dist/bin files\"",
        strict] (Runs "dist/bin files/greet all")])
-  , ("missing entry", [Build [] [exe] (Rejects 3 "main")])
-  , ("script", [Build [] [main, exe, "prebuild = \"true\""] (Rejects 3 "prebuild")])
-  , ("conflicting output", [Build ["--emit=request"] [main, exe] (Rejects 2 "package")])
-  , ("unused module", [Build [] [main, exe, strict, "modules = Extra"] (Rejects 3 "repeatForever")])
+  , ("missing entry", [Build link [exe] (Rejects 3 "main")])
+  , ("script", [Build link [main, exe, "prebuild = \"true\""] (Rejects 3 "prebuild")])
+  , ("conflicting output", [Build ["--emit=request"] [main, exe] (Rejects 2 "a package action takes only a package file")])
+  , ("unused module", [Build link [main, exe, strict, "modules = Extra"] (Rejects 3 "repeatForever")])
   -- Change only the totality requirement, leaving the main module's TTC in place.
-  , ("stricter rebuild", [Build [] weak (Runs "build/exec/greet"),
-                          Build [] (weak ++ [strict]) (Rejects 3 "repeatForever")]) ]
+  , ("stricter rebuild", [Build link weak (Runs "build/exec/greet"),
+                          Build link (weak ++ [strict]) (Rejects 3 "repeatForever")]) ]
 
 write : String -> List String -> IO ()
 write path contents = do
@@ -86,7 +87,7 @@ run compiler packages = do
     ok <- for projects $ \(label, trials) => do
       let dir = tmp ++ "/" ++ label
       project dir
-      all id <$> traverse (check (Limit timer 60) [compiler,"--tool-processes=1","--prefix",packages] dir) trials
+      all id <$> traverse (check (Limit timer 60) [compiler,"--prefix",packages] dir) trials
     when (all id ok) $ putStrLn (show (length ok) ++ " projects behave as stated")
     pure (if all id ok then 0 else 1)
   pure (result == 0)

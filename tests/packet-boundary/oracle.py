@@ -1,14 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-"""Independent per-occurrence cost oracle for A3 (`packet-boundary`).
-
-Inspects emitted `--emit=uir` and `--emit=llvm` artifacts per function/occurrence
-(NOT whole-module averages and NOT Chez outputs) across 4 checkpoints:
-  1. `uir_calls`: direct/tail calls to crossing helpers (`forget`, `remember`, etc.)
-  2. `uir_allocs`: constructor allocations (`InstCon` / `con `) inside the occurrence
-  3. `uir_guards`: guards/switches (`guard `, `switch `) inside the occurrence
-  4. `llvm_cost`: post-opt LLVM `call `, `phi `, `alloca ` counts per function
+"""Compare cost for equivalent list and packet programs and inspect helper calls.
 
 Usage:
   oracle.py compare <baseline.uir> <baseline.llvm> <packet.uir> <packet.llvm>
@@ -24,27 +17,35 @@ from typing import Dict
 
 
 def parse_uir_functions(text: str) -> Dict[str, dict]:
-    """Extract per-function instruction counts from `--emit=uir` text."""
+    """Resolve direct calls, including forward references, in the emitted module."""
     funcs: Dict[str, dict] = {}
+    names = {}
     cur = None
     for line in text.splitlines():
-        m = re.match(r"^\s*(?:fn|function|def)\s+([^\s(:]+)", line)
+        m = re.match(r"^fn (f\d+) @(\S+) -> ", line)
         if m:
-            cur = m.group(1)
-            funcs[cur] = {"calls": [], "allocs": 0, "guards": 0, "switches": 0, "lines": []}
+            cur, name = m.groups()
+            if cur in names:
+                raise ValueError("duplicate UIR definition " + cur)
+            names[cur] = name
+            funcs[cur] = {"calls": [], "allocs": 0, "guards": 0, "switches": 0}
             continue
-        if cur is None:
+        if line == "}":
+            cur = None
+        m = re.match(r"^    v\d+ = (\w+)\b(.*)", line)
+        if not m:
             continue
-        funcs[cur]["lines"].append(line)
-        cm = re.search(r"\b(?:call|tailcall|InstCall|InstTailCall)\s+([^\s(\[]+)", line)
-        if cm:
-            funcs[cur]["calls"].append(cm.group(1))
-        if re.search(r"\b(?:con|InstCon)\b", line):
-            funcs[cur]["allocs"] += 1
-        if re.search(r"\b(?:guard|InstGuard)\b", line):
-            funcs[cur]["guards"] += 1
-        if re.search(r"\b(?:switch|InstSwitch)\b", line):
-            funcs[cur]["switches"] += 1
+        op, operands = m.groups()
+        info = funcs[cur]
+        if op in ("call", "tail_call"):
+            info["calls"].append(operands.split()[0])
+        info["allocs"] += op == "con"
+        info["guards"] += op == "guard"
+        info["switches"] += op == "switch"
+    if not funcs or cur is not None:
+        raise ValueError("missing or incomplete UIR definitions")
+    for info in funcs.values():
+        info["calls"] = [names[target] for target in info["calls"]]
     return funcs
 
 
@@ -56,6 +57,8 @@ def parse_llvm_functions(text: str) -> Dict[str, dict]:
         m = re.match(r"^define\s+.*?@([^\s(]+)\(", line)
         if m:
             cur = m.group(1)
+            if cur in funcs:
+                raise ValueError("duplicate LLVM definition " + cur)
             funcs[cur] = {"calls": [], "phis": 0, "allocas": 0}
             continue
         if line.startswith("}"):
@@ -70,6 +73,8 @@ def parse_llvm_functions(text: str) -> Dict[str, dict]:
             funcs[cur]["phis"] += 1
         if re.search(r"\balloca\b", line):
             funcs[cur]["allocas"] += 1
+    if not funcs or cur is not None:
+        raise ValueError("missing or incomplete LLVM definitions")
     return funcs
 
 
@@ -148,7 +153,7 @@ def main(argv: list) -> int:
         sa, sb = argv[3], argv[4]
         ha = sorted(f for f in llvm_funcs if sa in f)
         hb = sorted(f for f in llvm_funcs if sb in f)
-        if not ha or not hb or set(ha) == set(hb):
+        if not ha or not hb or set(ha).intersection(hb):
             print(f"FAIL: symbols for '{sa}' ({ha}) and '{sb}' ({hb}) are missing or collapsed", file=sys.stderr)
             return 1
         print(f"PASS: distinct symbols {ha} vs {hb}")

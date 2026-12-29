@@ -10,7 +10,8 @@ data LinSeq : Type -> Nat -> Type where
 -- Non-erased linear eliminator over `LinSeq`: must NOT be certified as unrestricted List carrier.
 forgetLin : (1 xs : LinSeq Bool n) -> Nat
 forgetLin LNil = 0
-forgetLin (LCons _ xs) = S (forgetLin xs)
+forgetLin (LCons False xs) = S (forgetLin xs)
+forgetLin (LCons True xs) = S (forgetLin xs)
 
 main : IO ()
 main = printLn (forgetLin (LCons True (LCons False LNil)))

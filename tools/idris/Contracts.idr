@@ -17,29 +17,19 @@ import System.File
 
 %default covering
 
-public export
-data HostCapability = CapAddressSpaceLimit | CapMetalDevice | CapCudaDevice
-
-parseCapability : String -> Maybe HostCapability
-parseCapability "address-space-limit" = Just CapAddressSpaceLimit
-parseCapability "metal"               = Just CapMetalDevice
-parseCapability "cuda"                = Just CapCudaDevice
-parseCapability _                     = Nothing
-
 record Options where
   constructor Opt
   suite : String
   worker, glob : Maybe String
   timeout, jobs : Maybe Nat
   flags : List String
-  withoutCaps : List HostCapability
   verbose : Bool
 
 defaults : Options
-defaults = Opt "tests" Nothing Nothing Nothing Nothing [] [] False
+defaults = Opt "tests" Nothing Nothing Nothing Nothing [] False
 
 usage : String
-usage = "IDRIS_LLVM_HOSTED=BUILD contracts [--suite DIR] [--checked] [--filter GLOB] [--timeout SECONDS] [--without-capability CAP] [-j N] [-v]"
+usage = "IDRIS_LLVM_HOSTED=BUILD contracts [--suite DIR] [--checked] [--filter GLOB] [--timeout SECONDS] [-j N] [-v]"
 
 data Entry = Direct | Test
 
@@ -51,9 +41,6 @@ option _ o "--filter" value = Right ({ glob := Just value } o)
 option _ o "--timeout" value = do
   Just (S n) <- pure (parsePositive {a=Nat} value) | _ => Left "expected positive seconds"
   Right ({ timeout := Just (S n) } o)
-option _ o "--without-capability" value = do
-  Just cap <- pure (parseCapability value) | Nothing => Left ("unknown capability " ++ value)
-  Right ({ withoutCaps $= (cap ::) } o)
 option _ o "--jobs" value = do
   Just (S n) <- pure (parsePositive {a=Nat} value) | _ => Left "expected positive job count"
   Right ({ jobs := Just (S n) } o)
@@ -93,26 +80,23 @@ record Progress where
   bad : Bool
   tags : List String
 
-advance : Bool -> Options -> Progress -> IO Progress
-advance verbose o p@(Pending [] _ _ _) = pure p
-advance verbose o p@(Pending (name :: xs) results bad tags) = do
+advance : Bool -> Progress -> IO Progress
+advance verbose p@(Pending [] _ _ _) = pure p
+advance verbose p@(Pending (name :: xs) results bad tags) = do
   let Just line = lookup name results | Nothing => pure p
   let tag :: _ = words line | [] => die ("empty worker result for " ++ name)
   when (verbose || tag /= "[PASSED]") $ do
     putStr line
     fflush stdout
-  -- Only [PASSED] passes. [COMPILED] and [UNSUPPORTED] fail closed unless
-  -- the caller explicitly opted out of a host capability via --without-capability.
-  let fine = tag == "[PASSED]" || (tag == "[UNSUPPORTED]" && not (null o.withoutCaps) && (isSuffixOf "/run" name || isSuffixOf "/builtin" name))
-  advance verbose o (Pending xs (delete name results) (bad || not fine) (tag :: tags))
+  advance verbose (Pending xs (delete name results) (bad || tag /= "[PASSED]") (tag :: tags))
 
-receive : Bool -> Options -> IORef Progress -> String -> IO ()
-receive verbose o progress line = do
+receive : Bool -> IORef Progress -> String -> IO ()
+receive verbose progress line = do
   let (name, recordLine) = break (== '\t') line
   unless (null name) $ do
     p <- readIORef progress
     when (isJust (lookup name p.ready)) (die ("duplicate worker result for " ++ name))
-    writeIORef progress !(advance verbose o ({ ready $= insert name (pack (drop 1 (unpack recordLine))) } p))
+    writeIORef progress !(advance verbose ({ ready $= insert name (pack (drop 1 (unpack recordLine))) } p))
 
 error : String -> IO Int
 error msg = do
@@ -236,7 +220,7 @@ suite start o build path args = do
                   map (\(name, part) => "IDRIS_LLVM_" ++ name ++ "=" ++ build ++ part) parts ++
                   ["xargs", "-0", "-n", "1", "-P", show jobs, tool, "contracts"] ++
                   args ++ ["--worker"]
-    System.runProcessingOutput (receive o.verbose o progress)
+    System.runProcessingOutput (receive o.verbose progress)
         ("printf '%s\\0' " ++ escapeCmd entries ++ " | " ++ escapeCmd workers)
   Pending missing ready bad tags <- readIORef progress
   elapsed <- now

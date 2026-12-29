@@ -33,9 +33,10 @@ unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_DATA IDRIS2_LIBS DEST
 # Compare the staged bytes too. Two reads of the live checkout alone
 # cannot detect an intervening edit that was copied and then undone.
 source_paths() {
-  printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh tools/host.sh tools/idris/MetalProbe.m \
+  printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh tools/host.sh \
     packages/device-hosts/Ml/MetalAdmission.h
-  find compiler libs third_party/typecomb/idris tools/idris .toolchain/idris2/src/libs/prelude .toolchain/idris2/src/libs/base \
+  dev_source_paths
+  find compiler libs third_party/typecomb/idris .toolchain/idris2/src/libs/prelude .toolchain/idris2/src/libs/base \
     -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' \) -print0
 }
 
