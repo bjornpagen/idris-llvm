@@ -48,6 +48,8 @@ enclosingField layouts cell child = do
   i <- findStmtIdx child.nodeId fields
   k <- natToFin i 64
   guard (not (testBit skip k))
+  _ <- storedField layouts sid cid i child.ty
+  pure (i, fields)
 
 -- Field transfer records and shared constructor-tag inference.
 
@@ -78,8 +80,6 @@ inferKnownTagST layouts nMap args rMap maxSteps rgnId xId = do
   let Just si = findSum sid layouts | Nothing => pure Nothing
   cid <- knownCtorIdST si (lookupST nMap) (lookupST rMap) maxSteps rgnId xId
   pure (cid >>= mkKnownTag layouts sid)
-  _ <- storedField layouts sid cid i child.ty
-  pure (i, fields)
 
 export
 destinationMask : LayoutTable -> Nat -> Nat -> Nat -> Ty -> Maybe Bits64
