@@ -2,197 +2,163 @@
 <!-- Copyright (c) 2026 Bjorn Pagen -->
 # idris-llvm
 
-A self-hosting, whole-program compiler for a strict subset of Idris 2.
+A whole-program compiler for a strict subset of Idris 2. Express a constraint
+in a type, check it at compile time and erase the proof before code generation.
 
-The type checker, optimizer and code generators are written in Idris 2. The
-native compiler builds itself through LLVM 24. Two successive builds must
-produce byte-identical executables, compiler IR and package trees.
+The checker, optimizer and code generators are written in Idris 2. The compiler
+emits LLVM IR for native programs and freestanding WebAssembly libraries, and
+Metal and PTX for explicitly scheduled kernels. Native programs use a Rust
+runtime with reference counting and storage reuse. They need neither Chez
+Scheme nor a tracing garbage collector.
 
-Native programs use reference counting, in-place reuse and a statically
-bounded native stack. They run without a tracing garbage collector or a Scheme
-runtime.
+**Development status** · The checker, optimizer and build system are changing
+together on `main`. A checkout can fail to build. The commands below describe
+the build and its checks. A successful hosted build alone does not establish
+that the compiler can rebuild itself.
 
-[Quick start](#quick-start) · [Architecture](ARCHITECTURE.md) · [Targets](#targets) · [Libraries](#libraries--packages) · [Rust imports](#native-rust-imports) · [Wasm64](#wasm64-libraries)
+## One length, two vectors
 
-## Quick start
-
-Host prerequisites:
-
-- **macOS:** Xcode Command Line Tools and GNU `coreutils` (`gtimeout`,
-  `gsha256sum`, `gdate`, `gsort`, `gmv`; `lockf` ships with macOS).
-- **Linux:** C and C++ compilers, glibc development files, kernel headers,
-  `flock` (`util-linux`) and GNU `/usr/bin/time`.
-- **Both:** Git, `m4`, `tar`, `unzip`, `curl`, `ccache`, `rustup`, Make,
-  Python 3 and Node.js 26 (`node`, whose V8 loads Memory64 tables, required by `./dev test` and `./dev wasm-test`).
-
-```sh
-git submodule update --init
-./dev doctor
-./dev bootstrap
-./dev self
-```
-
-`./dev bootstrap` builds the [pinned toolchain](toolchain.lock.json) in
-`.toolchain/`, its own CMake and Ninja included. `./dev self` builds, verifies
-and publishes the native compiler.
-
-Save this as `Main.idr` in the checkout root (after `./dev self`):
+Save this as `Main.idr` in the checkout root.
 
 ```idris
 module Main
 
+import Data.Vect
+
+%default total
+
+dot : Vect n Int -> Vect n Int -> Int
+dot [] [] = 0
+dot (x :: xs) (y :: ys) = x * y + dot xs ys
+
 main : IO ()
-main = printLn (foldl (+) 0 [the Int 20, 22])
+main = printLn (dot [2, 3] [6, 10])
 ```
+
+The program prints `42`. Both vectors have the same length `n`, so the two
+clauses cover every possible pair of inputs. Change `[6, 10]` to `[6]` and
+the call fails during type checking. There is no length comparison to write
+and no mismatched-length branch to handle.
+
+## Build and run
+
+Start from the repository root on Apple Silicon macOS or a supported 64-bit
+Linux host. Initialize the pinned sources and inspect the host first.
 
 ```sh
-tools/compile.sh --tool-processes=1 Main.idr app
-./build/exec/app    # 42
+git submodule update --init
+./dev doctor
 ```
 
-[tools/compile.sh](tools/compile.sh) uses the compiler, packages and runtime
-that `./dev self` published. `--tool-processes=N` is required. It is the number
-of tool processes and linker threads the build may use. `-p PKG` adds a package
-and `--checked` enables runtime checks for memory and ownership errors.
-
-## Pipeline & architecture
-
-| Stage | Implementation |
-| --- | --- |
-| [Type checker](compiler/checker/) | Idris 2 elaboration, linearity and totality checking. |
-| [Frontend](compiler/front/src/Front/Lower/) | Erases proofs, specializes polymorphic functions and lowers typed terms to UOp. |
-| [Optimizer](compiler/uop/src/UOp/Pass/Pipeline.idr) | Converts closures to tagged data and direct calls, fuses array operations, infers borrows and plans Perceus RC, reuse and stack frames. |
-| [Code generation](compiler/uop/src/UOp/Emit/) | Pure Idris 2 emitters produce LLVM IR for native CPU and Wasm64 via `idris-llvm` and Apple Metal and NVIDIA PTX via `idris-llvm-device`. |
-| [Runtime](runtime/rust/) | `#![no_std]` Rust: counted cells, frame stacks, strings, arbitrary-precision arithmetic, I/O, worker threads and the I/O reactor. |
-
-The [execution contract](ARCHITECTURE.md) explains the instruction set, what
-each stage checks, memory reuse, the bounded stack and foreign calls.
-
-## Language & compiler guarantees
-
-Idris evaluation is eager. Discarding a result still preserves any crash,
-divergence or observable effect in the computation that produced it. The
-compiler keeps the Idris meanings of `partial`, `covering` and `total`.
-
-The frontend requires a closed set of runtime types and function alternatives.
-Programs needing open-ended polymorphism, cyclic ownership or unproven
-in-place updates are refused with a structured `unsupported` diagnostic giving
-the construct, location, rule and guidance.
-
-The middle end uses `%default total`. Its
-[machine-checked proofs](compiler/uop/src/UOp/Proof/) cover layouts,
-device targets, tensor maps and quantization. The
-[execution contract](ARCHITECTURE.md) documents the assumptions behind those
-proofs and the remaining trust boundary in LLVM and the runtime.
-
-## Self-hosting
-
-Stock Idris 2 on Chez builds the seed. The seed builds stage 1, then each
-native compiler builds the next stage from the same sources and an empty
-package directory.
-
-[The bootstrap driver](tools/self.sh) compares stages 2 and 3 byte for byte
-across executables, serialized requests, installed packages and TTC trees.
-Stage 3 then builds and runs a client using `idris-json`, builds the native
-`dev` tool and checks the runtime archive before atomically switching
-`build/self/native.run`. The selector names the physical run directory. A failed build leaves the previous compiler in place.
+Read the report even if the command exits successfully. For bootstrap, install
+Git, Make, a C/C++ toolchain, Python 3, `m4`, `curl`, `tar`, `unzip`, `ccache`
+and `rustup`. macOS needs Xcode Command Line Tools and GNU coreutils. Linux
+needs glibc development files, kernel headers, `flock` and GNU `time`. The
+Wasm64 tests also need Node.js with Memory64 support.
 
 ```sh
-./dev build          # Build the Chez-hosted compiler, packages and runtimes
-./dev uop-check      # Run the UOp contract and proof checks
-./dev devices        # Build the device backend packages (idris-llvm-device, idris-array-device)
-./dev check-archive  # Verify the runtime archive is TLS-free and init-section-free
-./dev test           # Run compiler, runtime, archive, package and Wasm64 suites
-./dev wasm-test      # Run the freestanding Wasm64 library contract suite in Node
-./dev self           # Rebuild, verify stage 2 == stage 3, and publish the native compiler
+./dev bootstrap
+./dev build
 ```
+
+[Bootstrap](tools/bootstrap.sh) builds the [pinned toolchain](toolchain.lock.json)
+under `.toolchain/`, including LLVM 24, Chez and stock Idris 2. The second
+command builds the Chez-hosted compiler, runtime and packages. To try the
+example immediately, use all three from the same build.
+
+```sh
+root=$(pwd -P)
+host="$root/build/hosted/$(cat "$root/build/hosted/current.run")"
+PATH="$root/.toolchain/chez/bin:$PATH" \
+  IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="$host/runtime" \
+  "$host/exec/idris-llvm" --prefix "$host/prefix" --tool-processes=1 Main.idr -o dot
+./dot
+```
+
+### Build the compiler with itself
+
+```sh
+./dev self
+tools/compile.sh --tool-processes=1 Main.idr dot
+./build/exec/dot
+```
+
+The [self-host driver](tools/self.sh) starts from the hosted compiler. Each
+stage uses the previous compiler to rebuild packages in a fresh directory and
+compile the next executable. Stages 2 and 3 must agree byte for byte on the
+compiler, serialized request, compiler build tree and installed packages.
+Stage 3 must then build and run a client before the driver publishes it.
+
+[The compile wrapper](tools/compile.sh) uses that published native compiler.
+`--tool-processes=N` sets the external tool budget. Add `-p PACKAGE` for an
+installed package or `--checked` for runtime memory and ownership checks.
+
+## What happens to a program
+
+1. The [checker](compiler/checker/src/Core/) elaborates the source, checks
+   how often values may be used and checks totality where required.
+2. The [frontend](compiler/front/src/Front/Lower/) erases irrelevant arguments,
+   specializes calls and lowers terms into **UOp**, a small intermediate
+   language of typed regions, ordered statements and explicit exits.
+3. The [verifier](compiler/uop/src/UOp/Arena.idr) checks the graph. The
+   [optimizer](compiler/uop/src/UOp/Pass/Pipeline.idr) transforms it and plans
+   borrows, releases, storage reuse and stack frames.
+4. The [emitters](compiler/uop/src/UOp/Emit/) produce code for the selected
+   target. The [native runtime](runtime/rust/) supplies counted storage, strings,
+   big integers, I/O and an [explicit reactor](runtime/rust/reactor/).
+
+Evaluation is eager. Consider a function that computes a discount by dividing
+by the order size. Even if the caller discards the discount, a division by
+zero must still fail. The [execution contract](ARCHITECTURE.md) follows this
+distinction through optimization and explains what the compiler can prove.
+
+The frontend needs a finite set of runtime types and function alternatives.
+Open-ended polymorphism, cyclic ownership and in-place updates without
+sufficient ownership evidence can produce an `unsupported` diagnostic.
+[Quantity-zero arguments](compiler/checker/src/Core/LinearCheck.idr) can
+disappear at runtime. A discarded runtime result alone never licenses erasure.
 
 ## Targets
 
-| Target | Entry point | Output & status |
-| --- | --- | --- |
-| Apple Silicon | `idris-llvm` (LLVM) | ARM64 macOS PIE executable, 16 KiB pages, `libSystem` — executed in-tree. |
-| ARM64 Linux | `idris-llvm` (LLVM) | Linux PIE executable, 4 KiB or 16 KiB pages, glibc — native on Linux; cross-compiled and verified objects on macOS. |
-| x86-64 Linux | `idris-llvm` (LLVM) | Linux PIE executable, 4 KiB pages, AVX2/FMA/BMI2 (`zen3` default; `zen4`/`zen5`), startup baseline CPU probe exiting `126` on unsupported hosts, glibc — native on Linux; cross-compiled and verified objects on macOS. |
-| [WebAssembly](#wasm64-libraries) | `idris-llvm` (LLVM) | Freestanding `wasm64-unknown-unknown` library with Memory64, `+simd128,+bulk-memory,+tail-call` and zero imports — executed in Node (`./dev wasm-test`). |
-| Apple Metal | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | `metal-apple10`, `metal-apple11` and temporary `metal-m2-max`. Cooperative tensors require Apple10 or Apple11. Each profile needs its own physical execution evidence. |
-| NVIDIA PTX | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | `nvidia-ampere-86` (`sm_86`), `nvidia-blackwell-100` (`sm_100a`) and `nvidia-blackwell-103` (`sm_103a`). `./dev gpu-check` requires `ptxas`. Device execution remains a separate gate. |
+| Output | Scope |
+| --- | --- |
+| Native executable | ARM64 macOS, ARM64 Linux and x86-64 Linux. LLVM generates code for the selected [CPU and page profile](compiler/uop/src/UOp/Target.idr). |
+| Wasm64 library | Freestanding Memory64 with SIMD, bulk memory, tail calls and zero imports. See the [host interface](packages/idris2ts/README.md). |
+| Apple Metal | Distinct M2 Max, Apple10 and Apple11 profiles. Cooperative tensors require the newer families. |
+| NVIDIA PTX | Ampere `sm_86` and Blackwell `sm_100a` and `sm_103a`. |
 
-The [resident projection workload](workloads/resident_projection/README.md)
-runs typed array operations on CPU or Metal and emits PTX. The
-[async PostgreSQL workload](workloads/async-postgres/README.md) drives Rust
-futures over a live Unix socket.
+Device work is explicit. Kernel generation, assembly and execution on a
+physical device are separate checks. See the [device library](libs/idris-array-device/),
+[Metal host](packages/device-hosts/Ml/) and [resident projection workload](workloads/resident_projection/).
 
-## Libraries & packages
+## Check a change
 
-**Libraries (`libs/`):**
+| Command | What it exercises |
+| --- | --- |
+| `./dev --help` | Commands accepted by the [development driver](tools/idris/Main.idr) |
+| `./dev uop-check` | UOp contracts and proof checks |
+| `./dev test --filter hello` | One [small program](tests/hello/) with the checked runtime |
+| `./dev test` | Full contract suite with checked and release runtimes |
+| `./dev wasm-test` | Wasm64 library contracts in Node.js |
+| `./dev devices` | Device packages and their dependencies |
+| `./dev self` | Native bootstrap, stage parity and client checks |
 
-- [idris-linear](libs/idris-linear/) — linear lists, naturals, notation and string iterators.
-- [idris-array](libs/idris-array/) — shape-indexed arrays, `Array.ML` views/sessions, linear arrays/vectors/bytes/parsers and rank-2 `Linear.ST`.
-- [idris-array-device](libs/idris-array-device/) — typed array views lowered to verified CPU, Metal and PTX kernels.
-- [idris-concurrency](libs/idris-concurrency/) — scoped tasks, linear permits, ordered `firstResult`, logical shards and capability-checked physical homes.
-- [idris-hash](libs/idris-hash/) — KT128 hashing and linear Robin Hood hash tables.
-- [idris-json](libs/idris-json/) — total JSON values, bounded lexer, parser and renderer (BSD-3-Clause, derived from Idris 2).
-- [idris-test](libs/idris-test/) — dependently-typed search, swarm, stateful and interleaving property testing.
+The [Bazel targets](BUILD.bazel) are under development. Use the driver above
+for the documented workflow.
 
-**Packages (`packages/`):**
+## Explore the tree
 
-- [rust2idris](packages/rust2idris/) — typed Rust-to-Idris binding generator and verified LLVM bitcode packager.
-- [idris2ts](packages/idris2ts/) — TypeScript 7.1 content mapper and scoped Effect 4 host for Wasm64 libraries.
-- [device-hosts](packages/device-hosts/) — native Metal runner (`Ml/`).
-
-### Native Rust imports
-
-[Rust2Idris](packages/rust2idris/README.md) generates Idris bindings and
-LLVM bitcode from locked Cargo projects. The compiler verifies that the
-bindings and linked archive agree on calling convention, frame bounds and
-ownership. Its README builds the generator and runs the
-[timer client](packages/rust2idris/examples/wake/Main.idr).
-
-### Wasm64 libraries
-
-After `./dev self`, save this module as `Casting.idr` at the checkout root:
-
-```idris
-module Casting
-
-public export
-decimal : String -> Double
-decimal text = cast text
-```
-
-```sh
-sh -eu <<'SH'
-root=$(pwd -P)
-. "$root/tools/toolchain.sh"
-use_native_compiler
-mkdir -p build
-"$idris_llvm" --prefix "$checkout_prefix" --target wasm64-unknown-unknown \
-  --source-dir "$PWD" --total --library Casting.idr -o build/Casting.idr.wasm
-SH
-```
-
-Each instance handles one synchronous call at a time. The host copies the
-result before `end` reclaims the call's memory.
-[idris2ts](packages/idris2ts/README.md) provides a TypeScript 7.1 content
-mapper and scoped Effect 4 host.
-
-## Running benchmarks
-
-The [benchmark suite](bench/README.md) compares Idris programs with C and Rust
-ones. Run `./dev self` before benchmarking `idris-llvm` or `c`.
-
-```sh
-./dev bench --compilers idris-llvm,c --runs 3 fib tak qsort
-```
+- [Linear types](libs/idris-linear/), [arrays](libs/idris-array/) and
+  [concurrency](libs/idris-concurrency/) supply the compiler's own data structures.
+- [U-Net](libs/idris-ml/), its [CPU reference](libs/idris-ml-cpu/) and
+  [Metal implementation](libs/idris-ml-metal/) show how a model uses those libraries.
+- [Rust2Idris](packages/rust2idris/README.md) generates typed Rust bindings.
+  The [PostgreSQL example](workloads/async-postgres/) uses asynchronous I/O.
+- [Benchmarks](bench/README.md) compare programs written in Idris, C and Rust.
 
 ## License
 
-`idris-llvm` is released under [0BSD](LICENSE).
-
-Code derived from Idris 2 is distributed under its BSD-3-Clause license:
-`compiler/checker/` ([`compiler/checker/LICENSE`](compiler/checker/LICENSE)),
-`libs/idris-json/` ([`libs/idris-json/LICENSE`](libs/idris-json/LICENSE)) and
-[`compiler/front/src/Front/Holes.idr`](compiler/front/src/Front/Holes.idr).
-Full license texts and third-party component attribution are in
-[`NOTICE`](NOTICE) and [`LICENSES/`](LICENSES/).
+[0BSD](LICENSE). The [checker](compiler/checker/LICENSE),
+[JSON library](libs/idris-json/LICENSE) and [hole reporting](compiler/front/src/Front/Holes.idr)
+include code derived from Idris 2 under BSD-3-Clause. See [NOTICE](NOTICE)
+and [third-party licenses](LICENSES/).
