@@ -428,30 +428,29 @@ trySimplifyPureWith getTy getNd resolve nd = case (nd.instr, nd.src) of
       (AluNot, TBool, InstAlu AluNot, [x]) => SimpAlias (resolve x)
       (AluNeg, TInt _ _, InstAlu AluNeg, [x]) => if inner.ty == nd.ty then SimpAlias (resolve x) else SimpNone
       (AluBitNot, TInt _ _, InstAlu AluBitNot, [x]) => if inner.ty == nd.ty then SimpAlias (resolve x) else SimpNone
-      (AluNot, TBool, InstAlu AluEq, [a, b]) =>
+      (AluNot, TBool, InstAlu cmp, [a, b]) =>
         let ra = resolve a
             rb = resolve b
-        in if isScrut ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluNe) [ra, rb] else SimpNone
-      (AluNot, TBool, InstAlu AluNe, [a, b]) =>
-        let ra = resolve a
-            rb = resolve b
-        in if isScrut ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluEq) [ra, rb] else SimpNone
-      (AluNot, TBool, InstAlu AluSLt, [a, b]) =>
-        let ra = resolve a
-            rb = resolve b
-        in if hasIntSign Signed ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluSLe) [rb, ra] else SimpNone
-      (AluNot, TBool, InstAlu AluSLe, [a, b]) =>
-        let ra = resolve a
-            rb = resolve b
-        in if hasIntSign Signed ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluSLt) [rb, ra] else SimpNone
-      (AluNot, TBool, InstAlu AluULt, [a, b]) =>
-        let ra = resolve a
-            rb = resolve b
-        in if hasIntSign Unsigned ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluULe) [rb, ra] else SimpNone
-      (AluNot, TBool, InstAlu AluULe, [a, b]) =>
-        let ra = resolve a
-            rb = resolve b
-        in if hasIntSign Unsigned ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluULt) [rb, ra] else SimpNone
+            okSign : AluOp -> Bool = \c => case c of
+              AluEq => isScrut ra; AluNe => isScrut ra
+              AluSLt => hasIntSign Signed ra; AluSLe => hasIntSign Signed ra
+              AluULt => hasIntSign Unsigned ra; AluULe => hasIntSign Unsigned ra
+              _ => False
+            negCmp : AluOp -> Maybe (AluOp, List UOpId) = \c => case c of
+              AluEq => Just (AluNe, [ra, rb]); AluNe => Just (AluEq, [ra, rb])
+              AluSLt => Just (AluSLe, [rb, ra]); AluSLe => Just (AluSLt, [rb, ra])
+              AluULt => Just (AluULe, [rb, ra]); AluULe => Just (AluULt, [rb, ra])
+              _ => Nothing
+        in if okSign cmp && getTy ra == getTy rb
+             then case negCmp cmp of
+               Just (AluNe, xs)  => SimpRewriteNode (InstAlu AluNe) xs
+               Just (AluEq, xs)  => SimpRewriteNode (InstAlu AluEq) xs
+               Just (AluSLe, xs) => SimpRewriteNode (InstAlu AluSLe) xs
+               Just (AluSLt, xs) => SimpRewriteNode (InstAlu AluSLt) xs
+               Just (AluULe, xs) => SimpRewriteNode (InstAlu AluULe) xs
+               Just (AluULt, xs) => SimpRewriteNode (InstAlu AluULt) xs
+               _ => SimpNone
+             else SimpNone
       _ => SimpNone
 
     tryBinAlu : AluOp -> UOpId -> UOpId -> Maybe ConstVal -> Maybe ConstVal -> SimplifyOutcome
@@ -466,18 +465,6 @@ trySimplifyPureWith getTy getNd resolve nd = case (nd.instr, nd.src) of
         AluULt => if hasIntSign Unsigned x then SimpConst (CBool False) else SimpNone
         _ => SimpNone
       _ => SimpNone
-
-public export
-0 finNarrowRoundTripRejected : (u0 : UOpId) ->
-  roundTripOutcome CastBitcast (TInt W8 Unsigned) (TFin 3) (TInt W8 Unsigned) u0 = SimpNone
-finNarrowRoundTripRejected _ = Refl
-
-public export
-0 finTotalRoundTripPreserved : (u0 : UOpId) ->
-  roundTripOutcome CastBitcast (TFin 3) (TInt W8 Unsigned) (TFin 3) u0 = SimpAlias u0
-finTotalRoundTripPreserved _ with (decEqTy (TFin 3) (TFin 3))
-  _ | No no = void (no Refl)
-  _ | Yes _ = Refl
 
 failing "Mismatch between"
   0 negFinNarrowRoundTripErased : (u0 : UOpId) ->

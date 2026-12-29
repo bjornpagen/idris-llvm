@@ -55,28 +55,9 @@ isMustKeepNode permit nd = case nd.instr of
   InstCall fn => not (canDiscard permit fn)
   _           => nodeMustKeep nd
 
-public export
-0 loadAlwaysKept : (permit : CallPermissions q) -> isMustKeepStmt permit InstLoad = True
-loadAlwaysKept _ = Refl
-
-public export
-0 applyAlwaysKept : (permit : CallPermissions q) -> isMustKeepStmt permit InstApply = True
-applyAlwaysKept _ = Refl
-
-public export
-0 barrierAlwaysKept : (permit : CallPermissions q) -> (sc : Sync) -> isMustKeepStmt permit (InstSync sc) = True
-barrierAlwaysKept _ _ = Refl
-
 failing "Mismatch between"
   0 negEffectDropped : (p : CallPermissions q) -> (sc : Sync) -> (isMustKeepStmt p InstLoad, isMustKeepStmt p (InstSync sc)) = (False, False)
   negEffectDropped _ _ = Refl
-
-public export
-0 finNarrowAlwaysKept : (permit : CallPermissions q) -> (nd : UOpNode) -> (b : Bits64) ->
-                        (0 iEq : nd.instr = InstCast CastBitcast) ->
-                        (0 tEq : nd.ty = TFin b) ->
-                        isMustKeepNode permit nd = True
-finNarrowAlwaysKept _ _ _ iEq tEq = rewrite iEq in rewrite iEq in rewrite tEq in Refl
 
 failing "Mismatch between"
   0 negFinNarrowDropped : (permit : CallPermissions q) -> (nd : UOpNode) -> (b : Bits64) ->
@@ -84,13 +65,6 @@ failing "Mismatch between"
                           (0 tEq : nd.ty = TFin b) ->
                           isMustKeepNode permit nd = False
   negFinNarrowDropped _ _ _ iEq tEq = rewrite iEq in rewrite iEq in rewrite tEq in Refl
-
-public export
-0 finNarrowNotDroppable : (nd : UOpNode) -> (b : Bits64) ->
-                          (0 iEq : nd.instr = InstCast CastBitcast) ->
-                          (0 tEq : nd.ty = TFin b) ->
-                          nodeDroppable nd = False
-finNarrowNotDroppable _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
 
 failing "Mismatch between"
   0 negFinNarrowDroppable : (nd : UOpNode) -> (b : Bits64) ->

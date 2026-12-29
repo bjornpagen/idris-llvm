@@ -8,27 +8,17 @@ import Data.List.Quantifiers
 import Data.DPair
 import Data.Maybe
 import Decidable.Equality
+import Linear.ST
 import UOp.Arena
 import UOp.Op
+import UOp.Pass.Inline.Graph
+import UOp.Pass.Inline.Util
+import UOp.Pass.Sweep.Definitions
+import public UOp.Pass.Sweep.Index
 import UOp.Typed
 import UOp.Types
-import UOp.Eval
-import UOp.Proofs.Eval
-import UOp.Proofs.Pass.Sweep
-import UOp.Bits
-import UOp.ExtSym
-import Data.Vect
-import UOp.Pass.Layout
-import Linear.ST
-import UOp.Pass.Inline.Graph
-import UOp.Pass.Sweep.Definitions
-import UOp.Pass.Inline.Util
-import public UOp.Pass.Sweep.Index
 
 %hide UOp.Arena.before
-%hide UOp.Eval.place
-%hide UOp.Eval.plain
-%hide Data.Vect.length
 %hide Prelude.(>>)
 %default total
 

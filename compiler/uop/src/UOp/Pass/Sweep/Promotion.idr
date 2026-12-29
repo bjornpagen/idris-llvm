@@ -9,21 +9,14 @@ import Data.DPair
 import Data.Maybe
 import Data.Nat
 import Decidable.Equality
+import Linear.ST
 import UOp.Arena
 import UOp.Op
+import UOp.Pass.STTables
+import UOp.Pass.Sweep.Index
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import Concurrent.Parallel
-import Control.WellFounded
-import Linear.ST
-import UOp.Bits
-import UOp.ExtSym
-import UOp.Proofs.Eval
-import UOp.Pass.Sweep.Index
-import UOp.Pass.STTables
-import UOp.Pass.Layout
-import UOp.Pass.Inline.Graph
-import UOp.TargetProofs
 
 %hide Prelude.(>>)
 %hide UOp.Arena.before
@@ -52,14 +45,6 @@ record ClosedPromoSums (0 mod : UIRModule) (0 allowed : NatMap ()) where
   constructor MkClosedPromoSums
   0 sumsClosed : MapAll (\sid, _ => SumEntryPromoClosed allowed mod sid) allowed
   0 noUnique   : All (NoUniqueArg allowed) mod.fns
-
-export
-0 lookupClosedPromoSum : {0 mod : UIRModule} -> {0 allowed : NatMap ()} ->
-                         ClosedPromoSums mod allowed -> (sid : Nat) ->
-                         isAllowedSum allowed sid = True -> SumEntryPromoClosed allowed mod sid
-lookupClosedPromoSum closed sid ok with (nmLookup sid allowed) proof lk
-  _ | Nothing = absurd ok
-  _ | Just () = nmAt sid () allowed closed.sumsClosed lk
 
 -- Retain the entry's exact place in the producer's schedule. The same index
 -- selects rewrites and decides which operands are already available.
