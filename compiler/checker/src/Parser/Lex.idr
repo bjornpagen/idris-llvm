@@ -13,6 +13,7 @@ import Array
 import Data.Bits
 import Data.Buffer
 import Data.List
+import Data.Maybe
 import Data.Nat
 import Data.String
 import Parser.Lexer.Pragma

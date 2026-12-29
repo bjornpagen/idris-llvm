@@ -743,11 +743,12 @@ tailSize (MkSizeOf (S n) (S p)) = MkSizeOf n p
 
 -- An environment with `g` applied to each term of each binder, given the
 -- size of the scope the binder is in.
-traverseEnv : Applicative f => (forall vs . SizeOf vs -> t vs -> f (u vs)) ->
-              SizeOf vars -> Env t vars -> f (Env u vars)
+traverseEnv : {0 Γ : Scope} -> Applicative f =>
+              ({0 Δ : Scope} -> SizeOf Δ -> t Δ -> f (u Δ)) ->
+              SizeOf Γ -> Env t Γ -> f (Env u Γ)
 traverseEnv g s [] = pure []
-traverseEnv g s (b :: env)
-    = let s' = tailSize s in (::) <$> traverse (g s') b <*> traverseEnv g s' env
+traverseEnv g s (b :: envΓ)
+    = let s' = tailSize s in (::) <$> traverse (g s') b <*> traverseEnv g s' envΓ
 
 ||| A clause's left- and right-hand side, with the environment that names
 ||| their variables.
@@ -1728,6 +1729,14 @@ withReadLog act = do
     Left err => throw err
     Right x  => pure (x, captured)
 
+||| Replay previously captured reads (e.g. from a memoized module hit) into a
+||| target read ledger, if active.
+export
+replayReadsTo : Maybe (IORef ReadLedger) -> List QueryRead -> Core ()
+replayReadsTo Nothing _ = pure ()
+replayReadsTo _ [] = pure ()
+replayReadsTo (Just ref) qs = coreLift (modifyIORef ref { reads $= (<>< qs) })
+
 ||| Query namespace visibility while recording the positive or negative read.
 export
 queryVisibleNS : Context -> Namespace -> Core Bool
@@ -1759,7 +1768,7 @@ validateGroupReads : Defs -> List QueryRead -> Core (Either String ())
 validateGroupReads defs qs = checkAll ({ gamma->readLog := Nothing } defs) qs
   where
     sameNameSet : List Name -> List Name -> Bool
-    sameNameSet a b = nub (sort a) == nub (sort b)
+    sameNameSet s₁ s₂ = nub (sort s₁) == nub (sort s₂)
 
     visibleCandidates : Context -> Name -> List Name
     visibleCandidates ctxt qn =

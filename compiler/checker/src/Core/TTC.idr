@@ -867,24 +867,24 @@ readRoot a s
 
 ||| A binder of a clause's environment: its kind, its location, its
 ||| quantity, and the places of its terms.
-writeBinderPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Binder (Pos vars) -> Core ()
+writeBinderPos : {0 Γ : Scope} -> {auto b : BinCursor} -> {auto sp : Spelling} -> Binder (Pos Γ) -> Core ()
 writeBinderPos bnd = let (fc, sb) = splitBinder bnd in writeSBinderOf writePos (Just fc) sb
 
-readBinderRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> Arena -> SizeOf vars -> Core (Binder (Root vars))
+readBinderRoot : {0 Γ : Scope} -> {auto b : BinCursor} -> {auto ids : FileTables} -> Arena -> SizeOf Γ -> Core (Binder (Root Γ))
 readBinderRoot a s = uncurry joinBinder <$> readSBinderWith True (readRoot a s)
 
 ||| A clause's environment, each binder's terms in the scope of the binders
 ||| after it.
-writeEnvPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Env Pos vars -> Core ()
+writeEnvPos : {0 Γ : Scope} -> {auto b : BinCursor} -> {auto sp : Spelling} -> Env Pos Γ -> Core ()
 writeEnvPos [] = pure ()
-writeEnvPos (bnd :: env) = do writeBinderPos bnd; writeEnvPos env
+writeEnvPos (bnd :: envΓ) = do writeBinderPos bnd; writeEnvPos envΓ
 
-readEnvRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> Arena -> (vars : Scope) -> Core (Env Root vars)
+readEnvRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> Arena -> (Γ : Scope) -> Core (Env Root Γ)
 readEnvRoot a [] = pure Env.empty
-readEnvRoot a (x :: xs)
-    = do bnd <- readBinderRoot a (mkSizeOf xs)
-         env <- readEnvRoot a xs
-         pure (bnd :: env)
+readEnvRoot a (x :: Γ@_)
+    = do bnd <- readBinderRoot a (mkSizeOf Γ)
+         envΓ <- readEnvRoot a Γ
+         pure (bnd :: envΓ)
 
 ------------------------------------------------------------------------------
 -- A case tree's and a clause's shape
@@ -895,7 +895,7 @@ readEnvRoot a (x :: xs)
 mutual
   writeTreePos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> CaseTree' Pos vars -> Core ()
   writeTreePos gam (Case idx _ scTy alts)
-      = do tag 0; putNatural idx; writePos scTy; writeCounted (writeAltPos gam) alts
+      = do tag 0; putNatural idx; writePos scTy; putNatural (length alts); writeAltsPos gam alts
   writeTreePos gam (STerm i x) = do tag 1; toBuf i; writePos x
   writeTreePos gam Unmatched = tag 2
   writeTreePos gam Impossible = tag 3
@@ -963,18 +963,20 @@ mutual
 ||| A clause as checked: the names of its environment's variables, the
 ||| environment, and the places of its two sides.
 writeClausePos : {auto b : BinCursor} -> {auto sp : Spelling} ->
-                 (vs : Scope ** (Env Pos vs, Pos vs, Pos vs)) -> Core ()
-writeClausePos (vs ** (env, lhs, rhs)) = do toBuf vs; writeEnvPos env; writePos lhs; writePos rhs
+                 (Γ : Scope ** (Env Pos Γ, Pos Γ, Pos Γ)) -> Core ()
+writeClausePos (Γ@_ ** (envΓ, lhs, rhs)) = do toBuf Γ; writeEnvPos envΓ; writePos lhs; writePos rhs
 
 readClauseRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> Arena ->
-                 Core (vs : Scope ** (Env Root vs, Root vs, Root vs))
-readClauseRoot a
-    = do vs <- fromBuf
-         env <- readEnvRoot a vs
-         let s = mkSizeOf vs
-         lhs <- readRoot a s
-         rhs <- readRoot a s
-         pure (vs ** (env, lhs, rhs))
+                 Core (Γ : Scope ** (Env Root Γ, Root Γ, Root Γ))
+readClauseRoot a = fromBuf >>= readWith
+  where
+    readWith : (Γ : Scope) -> Core (Γ' : Scope ** (Env Root Γ', Root Γ', Root Γ'))
+    readWith Γ@_
+        = do envΓ <- readEnvRoot a Γ
+             let s = mkSizeOf Γ
+             lhs <- readRoot a s
+             rhs <- readRoot a s
+             pure (Γ ** (envΓ, lhs, rhs))
 
 ------------------------------------------------------------------------------
 -- A definition's other parts
@@ -984,10 +986,11 @@ readClauseRoot a
 -- reader resolves it, each term a missing case is its place.
 
 writePartial : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> PartialReason -> Core ()
-writePartial gam NotStrictlyPositive = tag 0
-writePartial gam (BadCall xs) = do tag 1; writeCounted (writeFull gam) xs
-writePartial gam (BadPath xs n) = do tag 2; writeCounted step xs; writeFull gam n
-writePartial gam (RecPath xs) = do tag 3; writeCounted step xs
+writePartial gam reason = case reason of
+  NotStrictlyPositive => tag 0
+  BadCall xs          => do tag 1; writeCounted (writeFull gam) xs
+  BadPath xs n        => do tag 2; writeCounted step xs; writeFull gam n
+  RecPath xs          => do tag 3; writeCounted step xs
   where
     step : (FC, Name) -> Core ()
     step (fc, x) = do toBuf fc; writeFull gam x

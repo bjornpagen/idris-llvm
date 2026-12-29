@@ -976,7 +976,7 @@ prepareCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
         -- Pass `Nothing` for `snap.nativeSourceKey` so `withProjectCtxt`'s session
         -- key is the sole source (preventing `combineNativeKeys` doubling).
         let snap = MkSourceSnapshot (SortedMap.fromList ovList) (SortedSet.fromList delList) Nothing
-        res <- catch (Right <$> checkSnapshot snap PublishSessionOnly (MkObservableNeeds Nothing False True) memHooks Nothing rootMods)
+        res <- catch (Right <$> checkSnapshot snap PublishSessionOnly (MkObservableNeeds Nothing False True True) memHooks Nothing rootMods)
                      (\err => do
                         let errs = flattenErrors err
                         diags <- for errs (\e => mkDiag proj.workDir DiagError (fromMaybe EmptyFC (getErrorLoc e)) <$> Idris.Error.errorText e)

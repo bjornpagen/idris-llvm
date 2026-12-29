@@ -10,6 +10,7 @@ import Core.Directory
 import Core.Env
 import Core.Normalise
 import Core.Normalise.Run
+import Core.Termination
 import Core.Trace
 import Core.TTC
 import Core.TT.Binder
@@ -25,6 +26,7 @@ import Idris.REPL.Opts
 import Idris.Syntax.TTC
 import Idris.Pretty
 
+import Data.Maybe
 import Data.SortedMap
 import Data.SortedSet
 import Data.String
@@ -56,10 +58,11 @@ record ObservableNeeds where
   needGoals    : Maybe GoalReporter
   needDecls    : Bool
   needWarnings : Bool
+  needReads    : Bool
 
 public export
 noExtraObservables : ObservableNeeds
-noExtraObservables = MkObservableNeeds Nothing False False
+noExtraObservables = MkObservableNeeds Nothing False False False
 
 ||| Immutable in-memory overlay view over a project's source files.
 ||| Overlays take precedence over disk for every direct and transitive import;
@@ -91,6 +94,7 @@ record CachedImage where
   verified   : CheckedTTC TTCHead ModuleFile
   byteSize   : Nat
   warnings   : List (FC, String)
+  reads      : List QueryRead
 
 ||| Explicit lookup/insert hooks for a resident session's bounded image cache.
 public export
@@ -624,6 +628,7 @@ record CheckedSnapshot (result : Type) where
   warnings     : List (FC, String)
   stats        : CheckStats
   observed     : ObservedClosure
+  reads        : List (ModuleIdent, List QueryRead)
   reload       : Core result
 
 declarationNames : PDecl -> List (Name, FC)
@@ -764,7 +769,7 @@ computeReadyWaves mods =
              in peel k localSet done' rest (map (.modIdent) ready :: acc)
 
 Hit : Type
-Hit = (TTCSource, CheckedTTC TTCHead ModuleFile, List (FC, String), CheckStats)
+Hit = (TTCSource, CheckedTTC TTCHead ModuleFile, List (FC, String), List QueryRead, CheckStats)
 
 -- Strict policy separation:
 -- - `PublishSessionOnly` consults only the in-memory `Verified` cache (zero
@@ -790,7 +795,8 @@ reuse policy obs cache root m key deps path st = do
                 throw (GenericMsg EmptyFC ("contradictory interface " ++ show m.modIdent ++
                                            ": matching build key with mismatched dependency digests"))
               let ws = if obs.needWarnings then img.warnings else []
-              pure (Reused HitMemory (src, file, ws, { modulesReusedMem $= S } st))
+                  rs = if obs.needReads then img.reads else []
+              pure (Reused HitMemory (src, file, ws, rs, { modulesReusedMem $= S } st))
     PublishDisk => do
       Just file <- verifyTTCSource (!(get Ctxt)).gamma.idents (OnDisk path)
         | Nothing => pure (MustElaborate DeniedNoArtifact)
@@ -803,7 +809,7 @@ reuse policy obs cache root m key deps path st = do
             when (hd.headDepDigests /= deps) $
               throw (GenericMsg EmptyFC ("contradictory interface " ++ show m.modIdent ++
                                          ": matching build key with mismatched dependency digests"))
-            pure (Reused HitDisk (OnDisk path, file, [], { modulesReusedDisk $= S } st))
+            pure (Reused HitDisk (OnDisk path, file, [], [], { modulesReusedDisk $= S } st))
 
 -- Collect the complete transitive producer closure from `ready`, checking
 -- every `headDepDigests` edge against `settled` and `images`.
@@ -888,7 +894,8 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
       emptySlots = Slots IntMap.empty NameMap.empty SortedMap.empty [] SortedMap.empty SortedMap.empty IntMap.empty IntMap.empty 0 IntMap.empty
   (rawSlots, localSourcesRev) <- traceCore "checker.load_producers" "checker" [] $
     foldC (loadProducer label files ids defs.gamma images) (emptySlots, []) rawClosure
-  let slots = finalizeSlotIndices rawSlots
+  settledSlots <- settleSlotTotality rawSlots
+  let slots = finalizeSlotIndices settledSlots
       localSources = reverse localSourcesRev
   issue rootKey images closure slots prims localSources defs.externalHoleSites
   where
@@ -964,15 +971,15 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
         exposed (S k) (Bind _ _ (Pi {}) sc) = exposed k sc
         exposed _ _ = False
 
-        openSpine : {vs : Scope} -> Nat -> Env Term vs -> Term vs -> Core (Term vs)
+        openSpine : {Γ : Scope} -> Nat -> Env Term Γ -> Term Γ -> Core (Term Γ)
         openSpine Z _ t = pure t
-        openSpine (S k) env t = do
+        openSpine (S k) envΓ t = do
           head <- case t of
             Bind _ _ (Pi {}) _ => pure t
             _ => do defs <- get Ctxt
-                    nfOpts (MkEvaluation TotalDefinitions RunsAllPrimitives RemovesAs) defs env t >>= quoteCleared defs env
+                    nfOpts (MkEvaluation TotalDefinitions RunsAllPrimitives RemovesAs) defs envΓ t >>= quoteCleared defs envΓ
           let Bind fc x b@(Pi {}) sc = head | _ => pure head
-          Bind fc x b <$> openSpine k (b :: env) sc
+          Bind fc x b <$> openSpine k (b :: envΓ) sc
 
         store : Nat -> Core (SlotTable imgs)
         store ar = do
@@ -1021,6 +1028,70 @@ loadRoot (Just root) opts ids settled = traceCore "checker.freeze" "checker" [] 
           foldC (insertDef gam (InClosure m k f file checked)) table (producerOrder mf.definitions)
         pure (nextTable, locals')
 
+    fullTerminating : Terminating -> Core Terminating
+    fullTerminating Unchecked = pure Unchecked
+    fullTerminating IsTerminating = pure IsTerminating
+    fullTerminating (NotTerminating NotStrictlyPositive) = pure (NotTerminating NotStrictlyPositive)
+    fullTerminating (NotTerminating (BadCall ns)) =
+      NotTerminating . BadCall <$> traverse toFullNames ns
+    fullTerminating (NotTerminating (BadPath ps n)) =
+      NotTerminating <$> (BadPath <$> traverse (\(fc, x) => (fc,) <$> toFullNames x) ps <*> toFullNames n)
+    fullTerminating (NotTerminating (RecPath ps)) =
+      NotTerminating . RecPath <$> traverse (\(fc, x) => (fc,) <$> toFullNames x) ps
+
+    setSlotTerm : {0 imgs : Images} -> Int -> Terminating -> SlotTable imgs -> SlotTable imgs
+    setSlotTerm slot tot table = case IntMap.lookup slot table.entries of
+      Nothing => table
+      Just (owner, gd) =>
+        { entries $= IntMap.insert slot (owner, { totality->isTerminating := tot } gd) } table
+
+    propagateCtors : {0 imgs : Images} -> Terminating -> List Name -> SlotTable imgs -> SlotTable imgs
+    propagateCtors Unchecked _ table = table
+    propagateCtors tot cs table = foldl step table cs
+      where
+        step : SlotTable imgs -> Name -> SlotTable imgs
+        step acc cn = case NameMap.lookup cn acc.names of
+          Nothing => acc
+          Just cSlot => case IntMap.lookup cSlot acc.entries of
+            Just (_, cGd) => case cGd.totality.isTerminating of
+              Unchecked => setSlotTerm cSlot tot acc
+              _         => acc
+            Nothing => acc
+
+    settleSlotTotality : {0 imgs : Images} -> SlotTable imgs -> Core (SlotTable imgs)
+    settleSlotTotality table = do
+      afterTypes <- foldC settleType table (IntMap.toList table.entries)
+      foldC settleFn afterTypes (IntMap.toList afterTypes.entries)
+      where
+        settleType : SlotTable imgs -> (Int, SlotEntry imgs) -> Core (SlotTable imgs)
+        settleType acc (slot, (_, gd)) = case gd.definition of
+          TCon _ _ _ _ _ mCons _ => do
+            tot <- case gd.totality.isTerminating of
+              Unchecked => do
+                Just def <- lookupCtxtExact gd.fullname (!(get Ctxt)).gamma | Nothing => pure Unchecked
+                case def.definition of
+                  TCon {} => checkPositive gd.location gd.fullname >>= fullTerminating
+                  _       => pure Unchecked
+              settled => pure settled
+            let acc1 = case tot of
+                  Unchecked => acc
+                  _         => setSlotTerm slot tot acc
+            pure (propagateCtors tot (fromMaybe [] mCons) acc1)
+          _ => pure acc
+
+        settleFn : SlotTable imgs -> (Int, SlotEntry imgs) -> Core (SlotTable imgs)
+        settleFn acc (slot, (_, gd)) = case (gd.definition, gd.totality.isTerminating) of
+          (PMDef {}, Unchecked) => do
+            Just def <- lookupCtxtExact gd.fullname (!(get Ctxt)).gamma | Nothing => pure acc
+            case def.definition of
+              PMDef {} => do
+                tot <- checkTerminating gd.location gd.fullname >>= fullTerminating
+                pure (case tot of
+                  Unchecked => acc
+                  _         => setSlotTerm slot tot acc)
+              _ => pure acc
+          _ => pure acc
+
     issue : Digest -> (images : Images) -> List (ModuleIdent, Digest, Found) ->
             SlotTable images -> NameMap (arity : Nat ** PrimFn arity) ->
             List (ModuleIdent, List PragmaUse, SourceSpelling) -> List (Ident, FC) ->
@@ -1055,8 +1126,10 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
                          importsOf := empty, holders := empty, clashes := [] }
   let waves = computeReadyWaves mods
       maxW = foldl (\acc, w => max acc (length w)) 0 waves
+      outerLog = defs.gamma.readLog
   chargeWork defs.gamma.sessionTrace { maxReadyWidth $= max maxW }
-  (decls, ws, stats) <- stepMods rootSet 1 totalMods mods [] [] ({ maxReadyWidth := maxW } emptyCheckStats)
+  (decls, ws, stats, modReads) <- stepMods outerLog rootSet 1 totalMods mods [] [] ({ maxReadyWidth := maxW } emptyCheckStats) []
+  update Ctxt { gamma->readLog := outerLog }
   let deps = mapMaybe (\m => if Just m.modIdent == primaryRoot then Nothing else Just m.modFile) mods
   frozen <- get Files @{files}
   localObs <- for (filter (not . fromOverlay) mods) $ \m => do
@@ -1067,16 +1140,18 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
                                 f => (\d => (cf.numbered.moduleName, f, d)) <$> join (IntMap.lookup num frozen.settled))
                               (IntMap.toList frozen.found)
       observed = MkObservedClosure localObs installedObs
-  pure (MkCheckedSnapshot deps decls mods ws stats observed (loadRoot primaryRoot defs.options defs.gamma.idents frozen))
+  pure (MkCheckedSnapshot deps decls mods ws stats observed (reverse modReads) (loadRoot primaryRoot defs.options defs.gamma.idents frozen))
   where
-    stepMods : SortedSet ModuleIdent ->
+    stepMods : Maybe (IORef ReadLedger) ->
+               SortedSet ModuleIdent ->
                Nat -> Nat -> List PlannedMod ->
                List (Name, FC) ->
                List (FC, String) ->
                CheckStats ->
-               Core (List (Name, FC), List (FC, String), CheckStats)
-    stepMods _ _ _ [] decls ws st = pure (decls, ws, st)
-    stepMods rootSet num totalLen (m :: ms) decls ws st = do
+               List (ModuleIdent, List QueryRead) ->
+               Core (List (Name, FC), List (FC, String), CheckStats, List (ModuleIdent, List QueryRead))
+    stepMods _ _ _ _ [] decls ws st accReads = pure (decls, ws, st, accReads)
+    stepMods outerLog rootSet num totalLen (m :: ms) decls ws st accReads = do
       setCurrentElabSource m.modSource
       let isRoot = maybe (SortedSet.contains m.modIdent rootSet) (== m.modIdent) primaryRoot
       defs0 <- get Ctxt
@@ -1101,12 +1176,14 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
       outcome <- traceCore "checker.reuse" "checker" details $
                    reuse policy obs memCache isRoot m bkey depDigs ttcFile st
       case outcome of
-        Reused hitSrc (src, file, replayedWs, next) => do
+        Reused hitSrc (src, file, replayedWs, replayedReads, next) => do
           case hitSrc of
             HitMemory => chargeWork defs0.gamma.sessionTrace { modulesReusedMem $= S }
             HitDisk   => chargeWork defs0.gamma.sessionTrace { modulesReusedDisk $= S }
+          replayReadsTo outerLog replayedReads
           settle src file
-          stepMods rootSet (S num) totalLen ms decls (ws ++ replayedWs) next
+          let accReads' = if obs.needReads then (m.modIdent, replayedReads) :: accReads else accReads
+          stepMods outerLog rootSet (S num) totalLen ms decls (ws ++ replayedWs) next accReads'
         MustElaborate why => do
           chargeWork defs0.gamma.sessionTrace { deniedReuse $= S }
           let stDenied = { deniedReuse $= ((m.modIdent, why) ::) } st
@@ -1122,8 +1199,11 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
                 = case policy of
                     PublishDisk => msgPrefix <++> "Building" <++> buildMsg
                     PublishSessionOnly => pretty m.modIdent
-          (errs, pdecls) <- traceModule details $
-                               processMod m.modFile banner m.modSource m.modIdent
+          ((errs, pdecls), modReads) <-
+            if obs.needReads || isJust outerLog
+              then traceModule details (withReadLog (processMod m.modFile banner m.modSource m.modIdent))
+              else (, []) <$> traceModule details (processMod m.modFile banner m.modSource m.modIdent)
+          replayReadsTo outerLog modReads
           when (null errs && isRoot) $
             whenJust obs.needGoals reportGoals
           curDefs <- get Ctxt
@@ -1149,10 +1229,11 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
                   img <- buildSessionTTC syn bkey depDigs hadWarns
                   let src = InSession m.modFile img
                   verified <- traceCore "checker.ttc.verify" "checker" [] (openTTC defs0.gamma.idents src)
-                  memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img verified (cast img.used) told)
+                  memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img verified (cast img.used) told modReads)
                   settle src verified
               chargeWork defs0.gamma.sessionTrace { modulesElaborated $= S }
-              stepMods rootSet (S num) totalLen ms decls' (ws ++ told) ({ modulesElaborated $= S } stDenied)
+              let accReads' = if obs.needReads then (m.modIdent, modReads) :: accReads else accReads
+              stepMods outerLog rootSet (S num) totalLen ms decls' (ws ++ told) ({ modulesElaborated $= S } stDenied) accReads'
 
 ------------------------------------------------------------------------------
 -- Entry points (absorbed from deleted Idris.ModTree forwarding facade)
@@ -1166,7 +1247,7 @@ checkSource : {auto c : Ref Ctxt Defs} ->
               Maybe GoalReporter -> ModuleIdent -> String -> SourceBuf -> Core (CheckedSnapshot CheckedWorld)
 checkSource reporter name file bytes = do
   let snap = singleOverlaySnapshot name file bytes Nothing
-      obs  = MkObservableNeeds reporter True True
+      obs  = MkObservableNeeds reporter True True True
   checkSnapshot snap PublishSessionOnly obs noMemoryCache (Just name) [(name, Just file)]
 
 ||| Check every declared root in one snapshot walk, publishing verified TTCs
@@ -1178,7 +1259,7 @@ buildAll : {auto c : Ref Ctxt Defs} ->
            List (ModuleIdent, String) -> Core ()
 buildAll roots = do
   let snap = emptySnapshot Nothing
-      obs  = MkObservableNeeds Nothing False True
+      obs  = MkObservableNeeds Nothing False True False
   ignore (checkSnapshot snap PublishDisk obs noMemoryCache Nothing (map (\(m, f) => (m, Just f)) roots))
 
 ||| Check every declared module and reload only the entry point for lowering,
@@ -1190,7 +1271,7 @@ buildMain : {auto c : Ref Ctxt Defs} ->
             ModuleIdent -> String -> List (ModuleIdent, String) -> Core CheckedWorld
 buildMain entry file others = do
   let snap = emptySnapshot Nothing
-      obs  = MkObservableNeeds Nothing False True
+      obs  = MkObservableNeeds Nothing False True False
       allRoots = map (\(m, f) => (m, Just f)) ((entry, file) :: others)
   res <- checkSnapshot snap PublishDisk obs noMemoryCache (Just entry) allRoots
   res.reload
