@@ -26,6 +26,7 @@ import UOp.Effects
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
+import UOp.Props
 import public UOp.Proofs.Alu
 import UOp.Pass.Inline.Util
 import UOp.TargetProofs
@@ -425,10 +426,10 @@ barrierInvalidatesHeapReads = Refl
 
 public export
 0 holeInvalidationExact : (i : Nat) ->
-  (instInvalidatesHeapReads (InstHole HoleRoot)      = False,
-   instInvalidatesHeapReads (InstHole (HoleField i)) = False,
-   instInvalidatesHeapReads (InstHole HoleTake)      = False,
-   instInvalidatesHeapReads (InstHole HoleFill)      = True)
+  (instrInvalidatesHeapReads (InstHole HoleRoot)      = False,
+   instrInvalidatesHeapReads (InstHole (HoleField i)) = False,
+   instrInvalidatesHeapReads (InstHole HoleTake)      = False,
+   instrInvalidatesHeapReads (InstHole HoleFill)      = True)
 holeInvalidationExact _ = (Refl, Refl, Refl, Refl)
 
 ||| Structured region-executing statements invalidate cached heap reads universally
@@ -436,14 +437,14 @@ holeInvalidationExact _ = (Refl, Refl, Refl, Refl)
 public export
 0 structuredRegionsInvalidateHeapReads : (rank : Nat) -> (ax : AxisKind) -> (r : RegionId) ->
                                          (step : ScalarStep) -> (fp : FpContract) ->
-  (instInvalidatesHeapReads (InstArrayBuild rank r) = True,
-   instInvalidatesHeapReads (InstRange ax r)        = True,
-   instInvalidatesHeapReads (InstReduce step fp r)  = True)
+  (instrInvalidatesHeapReads (InstArrayBuild rank r) = True,
+   instrInvalidatesHeapReads (InstRange ax r)        = True,
+   instrInvalidatesHeapReads (InstReduce step fp r)  = True)
 structuredRegionsInvalidateHeapReads _ _ _ _ _ = (Refl, Refl, Refl)
 
 ||| Imported calls have no builtin opcode and never retain a read fact.
 public export
-0 importInvalidates : (key : String) -> instInvalidatesHeapReads (InstExtCall (RustCall key)) = True
+0 importInvalidates : (key : String) -> instrInvalidatesHeapReads (InstExtCall (RustCall key)) = True
 importInvalidates _ = Refl
 
 ||| Entering an isolated region clears all outer hash-cons scopes, preventing
@@ -818,15 +819,11 @@ wireBoolRoundtrip True  _ = Refl
 
 public export
 0 wireWidthRoundtrip : (w : Width) -> widthFromCode (widthCode w) = Just w
-wireWidthRoundtrip W8  = Refl
-wireWidthRoundtrip W16 = Refl
-wireWidthRoundtrip W32 = Refl
-wireWidthRoundtrip W64 = Refl
+wireWidthRoundtrip = widthCodeRoundtrip
 
 public export
 0 wireSignedRoundtrip : (s : Signedness) -> signedFromCode (signedCode s) = Just s
-wireSignedRoundtrip Signed   = Refl
-wireSignedRoundtrip Unsigned = Refl
+wireSignedRoundtrip = signedCodeRoundtrip
 
 public export
 0 wireOwnershipRoundtrip : (m : OwnershipMode) -> ownershipFromCode (ownershipCode m) = Just m

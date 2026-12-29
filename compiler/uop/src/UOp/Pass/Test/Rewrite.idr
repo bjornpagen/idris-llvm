@@ -16,6 +16,7 @@ import UOp.Op
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Pass.Test.Pipeline
+import UOp.Props
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -161,7 +162,7 @@ choices = do
 -- A store invalidates every projected value. A mutable load is itself
 -- scheduled, even if two successive reads have the same address.
 0 writesEvict : (sc : ScopeStack) -> (n : UOpNode) -> isHeapReadOp n.op = True ->
-                (instInvalidatesHeapReads InstStore = True,
+                (instrInvalidatesHeapReads InstStore = True,
                  lookupCse (barrierHeapReads sc) n = Nothing)
 writesEvict sc n read = (Refl, barrierEvictsHeapCse sc n read)
 

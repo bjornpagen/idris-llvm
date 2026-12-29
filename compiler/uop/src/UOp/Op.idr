@@ -1923,6 +1923,7 @@ public export
 data MemEffectClass
   = MemPure
   | MemEffectOnly
+  | MemRcOnly
   | MemAlloc
   | MemAllocBarrier
   | MemBarrier
@@ -1966,6 +1967,15 @@ memInvalidatesHeapReads MemFull         = True
 memInvalidatesHeapReads _               = False
 
 public export
+memMutatesRc : MemEffectClass -> Bool
+memMutatesRc MemRcOnly     = True
+memMutatesRc MemWrite      = True
+memMutatesRc MemReadWrite  = True
+memMutatesRc MemAllocWrite = True
+memMutatesRc MemFull       = True
+memMutatesRc _             = False
+
+public export
 memMayHaveEffect : MemEffectClass -> Bool
 memMayHaveEffect MemPure = False
 memMayHaveEffect _       = True
@@ -1974,6 +1984,7 @@ public export
 0 memWritesImpliesInvalidates : (m : MemEffectClass) -> memWritesMemory m = True -> memInvalidatesHeapReads m = True
 memWritesImpliesInvalidates MemPure         p = absurd p
 memWritesImpliesInvalidates MemEffectOnly   p = absurd p
+memWritesImpliesInvalidates MemRcOnly       p = absurd p
 memWritesImpliesInvalidates MemAlloc        p = absurd p
 memWritesImpliesInvalidates MemAllocBarrier p = absurd p
 memWritesImpliesInvalidates MemBarrier      p = absurd p
@@ -2057,7 +2068,7 @@ opSpec OpExchange    = stmtOpSpec 32 MemReadWrite    winAll        pureEff    "e
 opSpec OpArrayUpdate = stmtOpSpec 34 MemReadWrite    winAll        pureEff    "array_update"
 opSpec OpShuffle     = stmtOpSpec 35 MemEffectOnly   winAll        pureEff    "shuffle"
 -- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
-opSpec OpDup         = stmtOpSpec 37 MemWrite        winPostMemory pureEff    "dup"
+opSpec OpDup         = stmtOpSpec 37 MemRcOnly       winPostMemory pureEff    "dup"
 opSpec OpDrop        = stmtOpSpec 38 MemWrite        winPostMemory allEffects "drop"
 opSpec OpIsUnique    = stmtOpSpec 39 MemReadMut      winPostMemory pureEff    "is_unique"
 opSpec OpReset       = stmtOpSpec 40 MemReadWrite    winPostMemory pureEff    "reset"
@@ -2128,6 +2139,10 @@ opReadsMutable o = memReadsMutable (opSpec o).mem
 public export
 opWritesMemory : Op -> Bool
 opWritesMemory o = memWritesMemory (opSpec o).mem
+
+public export
+opMutatesRc : Op -> Bool
+opMutatesRc o = memMutatesRc (opSpec o).mem
 
 public export
 opInvalidatesHeapReads : Op -> Bool

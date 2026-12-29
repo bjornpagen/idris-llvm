@@ -500,15 +500,6 @@ viewBufferAccess InstStore = decodeSlotAccess (WriteCell ())
 viewBufferAccess (InstExchange sc ch) = decodeSlotAccess (ExchangeCell sc ch ())
 viewBufferAccess _ = \_, _ => Nothing
 
--- These borrows retain a managed copy in a mutable slot. Exchange instead
--- transfers the replacement and returns the previous owner.
-public export
-retainsInSlot : Instruction -> Bool
-retainsInSlot (InstAlloc AllocIORef) = True
-retainsInSlot (InstAlloc AllocCaf) = True
-retainsInSlot InstStore = True
-retainsInSlot _ = False
-
 public export
 (.op) : UOpNode -> Op
 (.op) n = instructionOp n.instr
@@ -1385,17 +1376,6 @@ lowerBinding r env (EArrayView a arr outRank off exts strs) st =
   scheduledResult (allocNode (TArray outRank a) r (lookupVar env arr :: lookupVar env off ::
     (lookupVectVars env exts ++ lookupVectVars env strs)) (InstArrayView outRank)
     {arity = cong S (cong S (viewCount env exts strs))} st)
-
-public export
-instInvalidatesHeapReads : Instruction -> Bool
-instInvalidatesHeapReads (InstHole HoleRoot)      = False
-instInvalidatesHeapReads (InstHole (HoleField _)) = False
-instInvalidatesHeapReads (InstHole HoleTake)      = False
-instInvalidatesHeapReads (InstHole HoleFill)      = True
-instInvalidatesHeapReads InstDup                  = False
-instInvalidatesHeapReads (InstExtCall (BuiltinCall s)) = extSymInvalidatesHeapReads (builtinExtSym s)
-instInvalidatesHeapReads (InstExtCall (RustCall _)) = True
-instInvalidatesHeapReads ins = retainsInSlot ins || opInvalidatesHeapReads (instructionOp ins)
 
 public export
 allocParamsEnv : (ps : List (Ty, OwnershipMode)) -> BuildState ->

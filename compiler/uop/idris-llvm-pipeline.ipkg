@@ -16,7 +16,7 @@ modules
   , UOp.Eval.Store, UOp.Eval, UOp.Proofs
   , UOp.Proofs.Wire
   , UOp.WireProofs
-  , UOp.Proofs.Eval, UOp.Proofs.Value, UOp.Proofs.Props
+  , UOp.Proofs.Eval, UOp.Proofs.Value
   , UOp.Proofs.Pass.STTables, UOp.Proofs.Pass.Layout, UOp.Proofs.Pass.Sweep
   , UOp.Proofs.Pass.Inline.Util, UOp.Proofs.Pass.SoAUnbox.Types
   , Front

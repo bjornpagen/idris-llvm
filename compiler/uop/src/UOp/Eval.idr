@@ -590,7 +590,7 @@ scalarStorage _ = Nothing
 zeroElement : (t : Ty) -> Either MachineFault (Value t)
 zeroElement TUnit = Right VUnit
 zeroElement TChar = Right (VChar (chr 0))
-zeroElement (TFin b) = Right (VFin b 0)
+zeroElement (TFin b) = if isValidFinBound b then Right (VFin b 0) else Left (FaultScalar OutOfFinRange)
 zeroElement t = maybe (Left (FaultScalar Unmodelled)) (\(_, _, decode) => Right (decode 0)) (scalarStorage t)
 
 -- The byte span is validated as a whole before replacing any of it.
@@ -1259,7 +1259,7 @@ inScopeAt = inScopeAtWith []
 
 public export
 plainScalarOk : Val -> Bool
-plainScalarOk (_ ** VFin b val) = b >= 2 && val < b
+plainScalarOk (_ ** VFin b val) = isValidFinBound b && val < b
 plainScalarOk v = isPlainVal v
 
 -- Live/static/token storage checks (rejects `Dead` and absent addresses).

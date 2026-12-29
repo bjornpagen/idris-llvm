@@ -499,7 +499,7 @@ mutual
         keep = the (Either RewriteError (Maybe UOpId, ScopeStack)) (Right (Just sid, sc1))
         gone = the (Either RewriteError (Maybe UOpId, ScopeStack)) (Right (Nothing, sc1))
         full = case st.rules of Optimizing _ _ => True; _ => False
-        afterWrite = \n, ls => if instInvalidatesHeapReads n.instr then barrierHeapReads ls else ls
+        afterWrite = \n, ls => if instrInvalidatesHeapReads n.instr then barrierHeapReads ls else ls
         share : UOpNode -> ScopeStack -> ST s (Either RewriteError (Maybe UOpId, ScopeStack))
         share = \n, s0 => do (k, _, s1) <- cseOrKeepST n.home n (isHeapReadOp n.op) s0 dbm st; pure (Right (if k then Just n.nodeId else Nothing, s1))
     insertNatMap st.nodes sid nd1

@@ -54,7 +54,7 @@ Show OpaqueOp where
 public export
 opaqueEffects : OpaqueOp -> Effects
 opaqueEffects (OpqExt (BuiltinCall s)) = (builtinExtSym s).effects
-opaqueEffects (OpqExt (RustCall _))    = MkEffects True True True False True
+opaqueEffects (OpqExt (RustCall _))    = allEffects
 opaqueEffects (OpqSync _)              = (opSpec OpSync).intrinsicEff
 opaqueEffects (OpqShuffle _)           = (opSpec OpShuffle).intrinsicEff
 

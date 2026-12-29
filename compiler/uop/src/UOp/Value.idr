@@ -401,15 +401,17 @@ alu2 (ABTLut4 {wTbl} {wDst}) (VBits _ _ i) (VBits _ _ table) {t = TInt _ s} =
 alu2 _ _ _ = Stuck Unmodelled
 
 public export
-divide : (Width -> Integer -> Integer -> Integer) -> Value (TInt w s) -> Value (TInt w s) -> Result (TInt w s)
-divide f a b@(VBits _ _ d) = if rawBits d == 0 then Stuck DivisionByZero else onWords (\w, _ => f w) a b
+divide : (Width -> BitsWord w -> NonZeroWord w -> BitsWord w) -> Value (TInt w s) -> Value (TInt w s) -> Result (TInt w s)
+divide f (VBits w s a) (VBits _ _ b) = case nonZeroWord b of
+  Nothing => Stuck DivisionByZero
+  Just nz => Exact (VBits w s (f w a nz))
 
 public export
 aluDiv : AluDivTyping op t -> Value t -> Value t -> Result t
-aluDiv ADTUDiv a b = divide bitUDiv a b
-aluDiv ADTURem a b = divide bitURem a b
-aluDiv ADTEuclidDiv a b = divide bitEuclidDiv a b
-aluDiv ADTEuclidMod a b = divide bitEuclidMod a b
+aluDiv ADTUDiv a b = divide bitUDivChecked a b
+aluDiv ADTURem a b = divide bitURemChecked a b
+aluDiv ADTEuclidDiv a b = divide (\w, x, nz => fst (bitEuclidDivModChecked w x nz)) a b
+aluDiv ADTEuclidMod a b = divide (\w, x, nz => snd (bitEuclidDivModChecked w x nz)) a b
 
 fused : Cast Integer b => Cast b Integer => Format -> (b -> Value t) -> b -> b -> b -> Result t
 fused f wrap a b c = Modelled (wrap (cast (fusedBits f (cast a) (cast b) (cast c))))
@@ -525,7 +527,7 @@ literal : Value t -> Maybe ConstVal
 literal (VBits w s n) = Just (canonicalBits w s (rawBits n))
 literal (VBool b) = Just (CBool b)
 literal (VChar c) = Just (CChar c)
-literal (VFin b v) = Just (CFin b v)
+literal (VFin b v) = if isValidFinBound b && v < b then Just (CFin b v) else Nothing
 literal (VBig n) = Just (CBig n)
 literal (VF64 b) = Just (CF64 b)
 literal _ = Nothing

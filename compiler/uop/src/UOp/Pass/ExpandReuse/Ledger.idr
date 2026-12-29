@@ -25,6 +25,7 @@ import UOp.Pass.Destination
 import UOp.Pass.Inline.Graph
 import UOp.Pass.Tail.Loop
 import UOp.Pass.DropSpec
+import UOp.Props
 
 %hide Prelude.(>>)
 %default total
@@ -484,7 +485,7 @@ charge l before n = do
       stable = case (st.fact, n.instr) of
         (Unshare _, InstDup) => st
         (_, InstDup) => {fact := NoCellFact} st
-        _ => if instInvalidatesHeapReads n.instr then {fact := NoCellFact} st else st
+        _ => if instrInvalidatesHeapReads n.instr then {fact := NoCellFact} st else st
       produce : Balance -> Balance
       produce = if requiresCredit l.creditLayouts n.ty && not (isImmortalVal n) then grant u else id
   case (n.instr, n.src) of
