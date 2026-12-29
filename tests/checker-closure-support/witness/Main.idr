@@ -10,6 +10,7 @@ import Core.LinearCheck
 import Core.Normalise
 import Core.Normalise.Convert
 import Core.Normalise.Eval
+import Core.Termination
 import Core.TTC
 import Core.Unify
 import Core.Value
@@ -90,7 +91,7 @@ snapshotSolver ids = do
     snapEntry : Defs -> Int -> Core (Int, Maybe (String, String, List Nat))
     snapEntry defs i = do
       mg <- lookupCtxtExact (Resolved i) (gamma defs)
-      pure (i, map (\g => (showTerm g.type, show g.definition, NatSet.toList g.eraseArgs)) mg)
+      pure (i, map (\g => (show g.type, show g.definition, NatSet.toList g.eraseArgs)) mg)
 
 covering
 assertRefusedUnchanged : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
@@ -111,6 +112,152 @@ assertThrowsUnchanged label ids act = do
   after <- snapshotSolver ids
   require (label ++ ": unexpectedly succeeded") threw
   require (label ++ ": solver state mutated on throw") (before == after)
+
+namespace QttOracle
+  -- Standalone reference QTT oracle outside trusted Core/TTImp/Idris namespaces.
+  -- Checks Pi arity (<= piCount), domains (even at Rig0), lazy reasons,
+  -- TDelayed rig propagation, exact-1 linearity, affine ambient prefix,
+  -- and strict Rig0 usage without calling Core.LinearCheck or Core.Unify.
+  data OTy = OTPrim PrimType | OTMetaRef Name | OTType | OTDelay LazyReason OTy | OTPi RigCount OTy OTy
+
+  eqTy : OTy -> OTy -> Bool
+  eqTy (OTPrim a) (OTPrim b) = a == b
+  eqTy (OTMetaRef a) (OTMetaRef b) = a == b
+  eqTy OTType OTType = True
+  eqTy (OTDelay r a) (OTDelay r' b) = compatible r r' && eqTy a b
+  eqTy (OTPi q a b) (OTPi q' a' b') = q == q' && eqTy a a' && eqTy b b'
+  eqTy _ _ = False
+
+  toOTy : {0 vs : Scope} -> Term vs -> Maybe OTy
+  toOTy (PrimVal _ (PrT p)) = Just (OTPrim p)
+  toOTy (Ref _ _ n) = Just (OTMetaRef n)
+  toOTy (TType {}) = Just OTType
+  toOTy (TDelayed _ r t) = OTDelay r <$> toOTy t
+  toOTy (Bind _ _ (Pi _ q _ dom) sc) = [| OTPi (pure q) (toOTy dom) (toOTy sc) |]
+  toOTy _ = Nothing
+
+  constTy : Constant -> Maybe OTy
+  constTy c = OTPrim <$> primType c
+
+  addUse : RigCount -> RigCount -> RigCount
+  addUse = (|+|)
+
+  zipUses : List RigCount -> List RigCount -> List RigCount
+  zipUses [] ys = ys
+  zipUses xs [] = xs
+  zipUses (x :: xs) (y :: ys) = addUse x y :: zipUses xs ys
+
+  zeroUses : Nat -> List RigCount
+  zeroUses Z = []
+  zeroUses (S k) = erased :: zeroUses k
+
+  useAt : Nat -> RigCount -> Nat -> List RigCount
+  useAt Z r (S k) = r :: zeroUses k
+  useAt (S i) r (S k) = erased :: useAt i r k
+  useAt _ _ Z = []
+
+  lookupIdx : Nat -> List (RigCount, OTy) -> Maybe (RigCount, OTy)
+  lookupIdx Z (x :: _) = Just x
+  lookupIdx (S i) (_ :: xs) = lookupIdx i xs
+  lookupIdx _ [] = Nothing
+
+  isTop : RigCount -> Bool
+  isTop RigW = True
+  isTop _ = False
+
+  mutual
+    checkSpine : {0 vs : Scope} -> List (Name, OTy) -> RigCount -> List (RigCount, OTy) ->
+                 OTy -> List (Term vs) -> Maybe (OTy, List RigCount)
+    checkSpine _ _ env fty [] = Just (fty, zeroUses (length env))
+    checkSpine ctx rig env (OTPi q dom cod) (a :: as) = do
+      au <- check ctx (rig |*| q) env a dom
+      (res, su) <- checkSpine ctx rig env cod as
+      Just (res, zipUses au su)
+    checkSpine _ _ _ _ _ = Nothing
+
+    unwind : {0 vs : Scope} -> List (Term vs) -> Term vs -> (Term vs, List (Term vs))
+    unwind acc (App _ f a) = unwind (a :: acc) f
+    unwind acc hd = (hd, acc)
+
+    synth : {0 vs : Scope} -> List (Name, OTy) -> RigCount -> List (RigCount, OTy) ->
+            Term vs -> Maybe (OTy, List RigCount)
+    synth _ rig env (Local _ _ idx _) = do
+      (avail, ty) <- lookupIdx idx env
+      if avail < rig then Nothing else Just (ty, useAt idx rig (length env))
+    synth ctx _ env (Ref _ _ n) = do
+      ty <- lookup n ctx
+      Just (ty, zeroUses (length env))
+    synth _ _ env (PrimVal _ c) = do
+      ty <- constTy c
+      Just (ty, zeroUses (length env))
+    synth _ _ env (TType {}) = Just (OTType, zeroUses (length env))
+    synth ctx rig env (TDelayed _ _ ty) = do
+      u <- check ctx rig env ty OTType
+      Just (OTType, u)
+    synth ctx rig env (TDelay _ d ty val) = do
+      oty <- toOTy ty
+      u <- check ctx rig env val oty
+      Just (OTDelay d.reason oty, u)
+    synth ctx rig env (TForce _ r val) = do
+      (vty, u) <- synth ctx rig env val
+      case vty of
+           OTDelay r' inner => if compatible r r' then Just (inner, u) else Nothing
+           _ => Nothing
+    synth ctx rig env tm@(App _ _ _) = do
+      let (hd, args) = unwind [] tm
+      (hty, hu) <- synth ctx rig env hd
+      (res, su) <- checkSpine ctx rig env hty args
+      Just (res, zipUses hu su)
+    synth _ _ _ _ = Nothing
+
+    check : {0 vs : Scope} -> List (Name, OTy) -> RigCount -> List (RigCount, OTy) ->
+            Term vs -> OTy -> Maybe (List RigCount)
+    check ctx rig env (Bind _ _ (Lam _ q _ _) sc) (OTPi pq pdom pcod) =
+      if q /= pq then Nothing else do
+        let bodyRig = if isErased rig then erased else linear
+        let env0 = if rig == top
+                      then map (\(r, t) => (if isLinear r then erased else r, t)) env
+                      else env
+        su <- check ctx bodyRig ((q, pdom) :: env0) sc pcod
+        case su of
+             used :: rest =>
+               if isErased bodyRig || not (isLinear pq) || isLinear used
+                  then Just rest
+                  else Nothing
+             [] => Nothing
+    check ctx rig env (TDelay _ d ty val) (OTDelay r inner) = do
+      oty <- toOTy ty
+      if compatible d.reason r && eqTy oty inner
+         then check ctx rig env val inner
+         else Nothing
+    check ctx rig env tm exp = do
+      (got, u) <- synth ctx rig env tm
+      if eqTy got exp then Just u else Nothing
+
+  checkAmbient : {0 vs : Scope} -> List (Name, OTy) -> RigCount -> Nat ->
+                 List (RigCount, OTy) -> Term vs -> OTy -> Maybe (List RigCount)
+  checkAmbient ctx rig (S k) env (Bind _ _ (Lam _ q _ _) sc) (OTPi pq pdom pcod) =
+    if q /= pq then Nothing else do
+      let bodyRig = if isErased rig then erased else linear
+      let env0 = if rig == top
+                    then map (\(r, t) => (if isLinear r then erased else r, t)) env
+                    else env
+      su <- checkAmbient ctx bodyRig k ((q, pdom) :: env0) sc pcod
+      case su of
+           used :: rest =>
+             if isErased bodyRig || not (isLinear pq) || not (isTop used)
+                then Just rest
+                else Nothing
+           [] => Nothing
+  checkAmbient ctx rig Z env tm exp = check ctx rig env tm exp
+  checkAmbient _ _ _ _ _ _ = Nothing
+
+  export
+  checkClosed : List (Name, ClosedTerm) -> RigCount -> Nat -> ClosedTerm -> ClosedTerm -> Bool
+  checkClosed ctx rig amb rhs ty = isJust $ do
+    octx <- traverse (\(n, t) => (n,) <$> toOTy t) ctx
+    oty <- toOTy ty
+    checkAmbient octx rig amb [] rhs oty
 
 covering
 exercise : Core ()
@@ -273,11 +420,11 @@ exercise = do
   ignore $ addDef (UN (Basic crashNm)) (newDef EmptyFC (UN (Basic crashNm)) top [] intTy (specified Public) None)
   let delayedInt : ClosedTerm = TDelayed EmptyFC LLazy intTy
       delayedCrash : ClosedTerm = TDelay EmptyFC (MkDelaying LLazy InSource) intTy (Ref EmptyFC Func (UN (Basic crashNm)))
-  ignore $ checkSolutionQTT EmptyFC linear delayedCrash delayedInt
+  ignore $ checkSolutionQTT EmptyFC linear 0 delayedCrash delayedInt
   assertThrowsUnchanged "TForce LInf on LLazy" []
-    (checkSolutionQTT EmptyFC linear (TForce EmptyFC LInf delayedCrash) intTy)
+    (checkSolutionQTT EmptyFC linear 0 (TForce EmptyFC LInf delayedCrash) intTy)
   assertThrowsUnchanged "TForce LLazy on Int" []
-    (checkSolutionQTT EmptyFC linear (TForce EmptyFC LLazy (PrimVal EmptyFC (I 1))) intTy)
+    (checkSolutionQTT EmptyFC linear 0 (TForce EmptyFC LLazy (PrimVal EmptyFC (I 1))) intTy)
 
   -- 8. Width 4 vs 5 on a 4-Pi metavariable.
   let mkPi4 : Nat -> ClosedTerm -> ClosedTerm
@@ -288,9 +435,9 @@ exercise = do
   let argI : Int -> ClosedTerm = \k => PrimVal EmptyFC (I k)
       app4 : ClosedTerm = Meta EmptyFC (MN stem 25) w4Id [argI 1, argI 2, argI 3, argI 4]
       app5 : ClosedTerm = Meta EmptyFC (MN stem 25) w4Id [argI 1, argI 2, argI 3, argI 4, argI 5]
-  ignore $ checkSolutionQTT EmptyFC linear app4 intTy
+  ignore $ checkSolutionQTT EmptyFC linear 0 app4 intTy
   assertThrowsUnchanged "width 5 on 4-Pi meta" [w4Id]
-    (checkSolutionQTT EmptyFC linear app5 intTy)
+    (checkSolutionQTT EmptyFC linear 0 app5 intTy)
 
   -- 9. Genuine Boolean swap: linear swap accepted; linear duplication refused.
   boolNm <- intern "WitnessBool"
@@ -329,6 +476,156 @@ exercise = do
                                  (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) (Local EmptyFC Nothing 1 (Later First)))
                                  (Local EmptyFC Nothing 0 First)
   require "permuted SubSpine Boolean swap rejected" !(solveIfUndefined permEnv swpApp swpRhs)
+
+  -- 10. ABA ticket refusal across aborted `speculate` branch (A2 counterexample #1).
+  (abaId, abaTm) <- newMeta EmptyFC top Env.empty (MN stem 38) intTy (Hole 0 Inference) True
+  trial <- speculate [] $ do
+    Admitted tBranch1 <- admitSolution Env.empty abaTm (PrimVal EmptyFC (I 11))
+      | Rejected msg => throw (InternalError ("branch1 ticket rejected: " ++ msg))
+    addNoSolve abaId
+    removeNoSolve abaId
+    pure tBranch1
+  Gave tAborted _ <- pure trial
+    | Threw err => throw err
+  -- Repeat identical epoch-bumping ops in the live branch; epoch MUST stay strictly past tAborted.
+  addNoSolve abaId
+  removeNoSolve abaId
+  assertRefusedUnchanged "ABA ticket from aborted speculate branch" [abaId] (commitTicket tAborted)
+  require "legal fill failed after ABA ticket refusal" !(solveIfUndefined Env.empty abaTm (PrimVal EmptyFC (I 12)))
+
+  -- 11. Sibling-hole TakesUse downgrade (A2 counterexample #3).
+  let sibEnv : Env Term [bx] = Pi EmptyFC linear Explicit boolTy :: Env.empty
+      boolToBool : ClosedTerm = Bind EmptyFC (MN stem 39) (Pi EmptyFC linear Explicit boolTy) boolTy
+  (h1Id, h1Tm) <- newMeta EmptyFC linear sibEnv (MN stem 40) boolTy (Hole 1 Inference) True
+  (h2Id, h2Tm) <- newMeta EmptyFC linear sibEnv (MN stem 41) boolTy (Hole 1 Inference) True
+  let pairSib : Term [bx] = App EmptyFC
+                              (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) h1Tm)
+                              h2Tm
+  ignore $ linearCheck EmptyFC linear sibEnv pairSib
+  Just gH1 <- lookupCtxtExact (Resolved h1Id) (gamma !(get Ctxt))
+    | Nothing => throw (InternalError "missing h1")
+  Just gH2 <- lookupCtxtExact (Resolved h2Id) (gamma !(get Ctxt))
+    | Nothing => throw (InternalError "missing h2")
+  case (gH1.type, gH2.type) of
+       (Bind _ _ (Pi _ q1 _ _) _, Bind _ _ (Pi _ q2 _ _) _) =>
+         require "sibling holes both claimed TakesUse on one linear var"
+           (isLinear q1 && isErased q2)
+       _ => throw (InternalError "unexpected sibling hole types")
+
+  -- 12. Ambient linear env binder (`Hole 1 Inference`): affine OK, double-use & erased-use refused.
+  let linBoolToInt : ClosedTerm = Bind EmptyFC bx (Pi EmptyFC linear Explicit boolTy) intTy
+      erIntToInt : ClosedTerm = Bind EmptyFC xName (Pi EmptyFC erased Explicit intTy) intTy
+      linBoolToPair : ClosedTerm = Bind EmptyFC bx (Pi EmptyFC linear Explicit boolTy) pairTy
+      ambUnused : ClosedTerm = Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy) (PrimVal EmptyFC (I 42))
+      ambDup : ClosedTerm = Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+                              (App EmptyFC
+                                (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) (Local EmptyFC Nothing 0 First))
+                                (Local EmptyFC Nothing 0 First))
+      ambErUse : ClosedTerm = Bind EmptyFC xName (Lam EmptyFC erased Explicit intTy) (Local EmptyFC Nothing 0 First)
+  ignore $ checkSolutionQTT EmptyFC linear 1 ambUnused linBoolToInt
+  assertThrowsUnchanged "ambient linear double-use rejected" []
+    (checkSolutionQTT EmptyFC linear 1 ambDup linBoolToPair)
+  assertThrowsUnchanged "ambient erased variable used at runtime rejected" []
+    (checkSolutionQTT EmptyFC linear 1 ambErUse erIntToInt)
+
+  -- 13. Linear swapDrop rejected at ambient = 0.
+  let trueNm <- intern "WitnessTrue"
+  ignore $ addDef (UN (Basic trueNm)) (newDef EmptyFC (UN (Basic trueNm)) top [] boolTy (specified Public) (DCon 0 0 Nothing))
+  let swapDrop : ClosedTerm =
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+          (Bind EmptyFC by (Lam EmptyFC linear Explicit boolTy)
+            (App EmptyFC
+              (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) (Local EmptyFC Nothing 1 (Later First)))
+              (Ref EmptyFC (DataCon 0 0) (UN (Basic trueNm)))))
+  assertThrowsUnchanged "linear swapDrop rejected at ambient = 0" []
+    (checkSolutionQTT EmptyFC linear 0 swapDrop swapTy)
+
+  -- 14. Independent QTT usage oracle cross-check on 2-variable Boolean grid.
+  let oracleCtx : List (Name, ClosedTerm) =
+        [ (UN (Basic fName), intToInt)
+        , (UN (Basic gName), erasedIntToInt)
+        , (UN (Basic mkPairNm), mkPairTy)
+        , (UN (Basic trueNm), boolTy)
+        , (UN (Basic crashNm), intTy)
+        ]
+      gridCases : List (String, RigCount, Nat, ClosedTerm, ClosedTerm, Bool) =
+        [ ("grid swapGood", linear, 0, swapGood, swapTy, True)
+        , ("grid swapDup", linear, 0, swapDup, swapTy, False)
+        , ("grid swapDrop", linear, 0, swapDrop, swapTy, False)
+        , ("grid ambUnused", linear, 1, ambUnused, linBoolToInt, True)
+        , ("grid ambDup", linear, 1, ambDup, linBoolToPair, False)
+        , ("grid ambErUse", linear, 1, ambErUse, erIntToInt, False)
+        , ("grid badDom", linear, 0, badDomBody, erasedIntToInt, False)
+        , ("grid app34", linear, 0, app34, intTy, False)
+        , ("grid goodEr", linear, 0, goodErBody, erasedIntToInt, True)
+        , ("grid delayedOk", linear, 0, delayedCrash, delayedInt, True)
+        , ("grid forceBad", linear, 0, TForce EmptyFC LInf delayedCrash, intTy, False)
+        ]
+  let checkGrid : (String, RigCount, Nat, ClosedTerm, ClosedTerm, Bool) -> Core ()
+      checkGrid (lbl, rig, amb, rhs, ty, expected) = do
+        let oracleOk = QttOracle.checkClosed oracleCtx rig amb rhs ty
+        require (lbl ++ ": oracle mismatch") (oracleOk == expected)
+        actual <- catch (ignore (checkSolutionQTT EmptyFC rig amb rhs ty) *> pure True) (\_ => pure False)
+        require (lbl ++ ": checker disagreed with oracle") (actual == oracleOk)
+  traverse_ checkGrid gridCases
+
+  -- 15. Frozen CheckedTelescope with erased reasons for A3.
+  let telTy : ClosedTerm =
+        Bind EmptyFC (MN stem 42) (Pi EmptyFC erased Explicit intTy)
+          (Bind EmptyFC (MN stem 43) (Pi EmptyFC linear Explicit boolTy)
+            (Bind EmptyFC (MN stem 44) (Pi EmptyFC top Explicit (TType EmptyFC (MN stem 45)))
+              (Bind EmptyFC (MN stem 46) (Pi EmptyFC top Explicit intTy) intTy)))
+      telDef : GlobalDef = { eraseArgs := NatSet.insert 1 NatSet.empty }
+                             (newDef EmptyFC (MN stem 47) top [] telTy (specified Public) None)
+  tel <- checkedTelescope !(get Ctxt) telDef
+  case tel of
+       CheckedBind _ _ _ _ _ _ r0
+         (CheckedBind _ _ _ _ _ _ r1
+           (CheckedBind _ _ _ _ _ _ r2
+             (CheckedBind _ _ _ _ _ _ r3
+               (CheckedReturn _)))) =>
+         require "checkedTelescope erase reasons wrong"
+           (r0 == DeclaredZero && r1 == UnusedLinear && r2 == ErasedByType && r3 == KeptRuntime)
+       _ => throw (InternalError "checkedTelescope shape mismatch")
+
+  -- 16. Fail-closed universe stratification check for proof authority.
+  stratOkNm <- intern "witnessStratOk"
+  let natIdTy : ClosedTerm = Bind EmptyFC (MN stem 48) (Pi EmptyFC top Explicit intTy) intTy
+      natIdBody : Body [MN stem 48] = LiveBody (STerm 0 (Local EmptyFC Nothing 0 First)) []
+  stratOkId <- addDef (UN (Basic stratOkNm))
+    (newDef EmptyFC (UN (Basic stratOkNm)) top [] natIdTy (specified Public) (PMDef defaultPI [MN stem 48] natIdBody))
+  require "stratified Nat -> Nat proof rejected"
+    (!(checkProofStratified [Resolved stratOkId]) == Stratified)
+
+  badUNm <- intern "WitnessBadU"
+  mkBadUNm <- intern "MkWitnessBadU"
+  let u0 = MN stem 49
+      badUTy : ClosedTerm = TType EmptyFC u0
+      mkBadUTy : ClosedTerm = Bind EmptyFC (MN stem 50) (Pi EmptyFC top Explicit (TType EmptyFC u0))
+                                (Ref EmptyFC (TyCon 0) (UN (Basic badUNm)))
+  badUId <- addDef (UN (Basic badUNm))
+    (newDef EmptyFC (UN (Basic badUNm)) top [] badUTy (specified Public)
+      (TCon 0 NatSet.empty NatSet.empty defaultFlags [] (Just [UN (Basic mkBadUNm)]) Nothing))
+  ignore $ addDef (UN (Basic mkBadUNm))
+    (newDef EmptyFC (UN (Basic mkBadUNm)) top [] mkBadUTy (specified Public) (DCon 0 1 Nothing))
+  case !(checkProofStratified [Resolved badUId]) of
+       Unstratified _ => pure ()
+       Stratified => throw (InternalError "impredicative BadU : Type_u passed stratification")
+
+  idUNm <- intern "witnessIdU"
+  badCallNm <- intern "witnessSelfType"
+  let idUTy : ClosedTerm = Bind EmptyFC (MN stem 51) (Pi EmptyFC top Explicit (TType EmptyFC u0))
+                             (TType EmptyFC u0)
+      idUBody : Body [MN stem 51] = LiveBody (STerm 0 (Local EmptyFC Nothing 0 First)) []
+      selfCall : ClosedTerm = App EmptyFC (Ref EmptyFC Func (UN (Basic idUNm))) (TType EmptyFC u0)
+  ignore $ addDef (UN (Basic idUNm))
+    (newDef EmptyFC (UN (Basic idUNm)) top [] idUTy (specified Public) (PMDef defaultPI [MN stem 51] idUBody))
+  badCallId <- addDef (UN (Basic badCallNm))
+    (newDef EmptyFC (UN (Basic badCallNm)) top [] (TType EmptyFC u0) (specified Public)
+      (PMDef defaultPI [] (LiveBody (STerm 0 selfCall) [])))
+  case !(checkProofStratified [Resolved badCallId]) of
+       Unstratified _ => pure ()
+       Stratified => throw (InternalError "self-applied Type_u : Type_u passed stratification")
 
 covering
 main : IO ()

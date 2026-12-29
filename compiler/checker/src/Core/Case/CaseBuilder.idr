@@ -104,50 +104,60 @@ NamedPats always have the same 'Elem' proof, though this isn't expressed in
 a type anywhere.
 -}
 
-data NamedPats : List Name -> -- the pattern variables still to process, in order
-                 Scoped where
-     Nil : NamedPats [] vars
-     (::) : PatInfo pvar vars ->
-            -- ^ a pattern, where its variable appears in the vars list,
-            -- and its type. The type has no variable names; any names it
-            -- refers to are explicit
-            NamedPats ns vars -> NamedPats (pvar :: ns) vars
+-- One scope-indexed column list shared by per-clause `NamedPats` and the
+-- tree's own `ColumnTypes`.
+data Columns : (Name -> Type) -> List Name -> Type where
+     Nil : Columns f []
+     (::) : f n -> Columns f ns -> Columns f (n :: ns)
+
+(++) : Columns f ms -> Columns f ns -> Columns f (ms ++ ns)
+(++) [] ys = ys
+(++) (x :: xs) ys = x :: xs ++ ys
+
+tailCol : Columns f (p :: ps) -> Columns f ps
+tailCol (_ :: xs) = xs
+
+mapCols : (forall n. f n -> g n) -> Columns f ns -> Columns g ns
+mapCols _ [] = []
+mapCols h (x :: xs) = h x :: mapCols h xs
+
+zipCols : (forall n. f n -> g n -> h n) -> Columns f ns -> Columns g ns -> Columns h ns
+zipCols _ [] [] = []
+zipCols h (x :: xs) (y :: ys) = h x y :: zipCols h xs ys
+
+colAt : {idx : Nat} -> (0 el : IsVar nm idx ps) -> Columns f ps -> f nm
+colAt {idx = Z} First (x :: _) = x
+colAt {idx = S _} (Later p) (_ :: xs) = colAt p xs
+
+dropCol : {idx : Nat} -> (0 el : IsVar nm idx ps) -> Columns f ps -> Columns f (dropIsVar ps el)
+dropCol {idx = Z} First (_ :: xs) = xs
+dropCol {idx = S _} (Later p) (x :: xs) = x :: dropCol p xs
+
+moveCol : {idx : Nat} -> (0 el : IsVar nm idx ps) -> Columns f ps -> Columns f (nm :: dropIsVar ps el)
+moveCol el cs = colAt el cs :: dropCol el cs
+
+onNamesCols : (forall n. f n -> Core (f n)) -> Columns f ns -> Core (Columns f ns)
+onNamesCols _ [] = pure []
+onNamesCols h (x :: xs) = [| (::) (h x) (onNamesCols h xs) |]
+
+NamedPats : List Name -> -- the pattern variables still to process, in order
+            Scoped
+NamedPats todo vars = Columns (\pvar => PatInfo pvar vars) todo
+
+ColumnTypes : List Name -> Scoped
+ColumnTypes todo vars = Columns (\_ => ArgType vars) todo
 
 getPatInfo : NamedPats todo vars -> List Pat
 getPatInfo [] = []
 getPatInfo (x :: xs) = pat x :: getPatInfo xs
 
--- The type of each column the tree has still to split, as the tree knows
--- it where it stands: the function's or the constructor's type the column
--- comes from, refined by the splits above, each by the value it gives the
--- column it splits (`refineColumns`) and by what the constructor's return
--- type fixes (`fixParts`), so it names the tree's own variables and
--- nothing else. A clause's copy of a column's type (`PatInfo.argType`) is
--- refined by that clause's own patterns too, which name the clause's
--- pattern variables, so that the tree can choose its splits by them; the
--- scrutinee type a case records is the column's.
-namespace ColumnTypes
-  public export
-  data ColumnTypes : List Name -> Scoped where
-       Nil : ColumnTypes [] vars
-       (::) : ArgType vars -> ColumnTypes ns vars -> ColumnTypes (n :: ns) vars
-
-  export
-  (++) : ColumnTypes ms vars -> ColumnTypes ns vars -> ColumnTypes (ms ++ ns) vars
-  (++) [] ys = ys
-  (++) (x :: xs) ys = x :: xs ++ ys
-
--- The types of a clause's columns where no pattern has refined them yet:
--- where a column is made, every clause's copy of its type is the type it
--- comes from, so the columns' types are any clause's.
+-- The types of a clause's columns where no pattern has refined them yet.
 typesOf : NamedPats todo vars -> ColumnTypes todo vars
-typesOf [] = []
-typesOf (p :: ps) = argType p :: typesOf ps
+typesOf = mapCols argType
 
 -- A clause's patterns with these types.
 withTypes : NamedPats todo vars -> ColumnTypes todo vars -> NamedPats todo vars
-withTypes [] [] = []
-withTypes (p :: ps) (t :: ts) = { argType := t } p :: withTypes ps ts
+withTypes = zipCols (\p, t => { argType := t } p)
 
 -- The columns after one whose type the function type `nf` has just given:
 -- each that was waiting for it (`Unknown`) takes its type from `nf`'s
@@ -202,21 +212,6 @@ substInPats : {vars, todo : _} ->
               Core (NamedPats todo vars)
 substInPats fc n tm ps = withTypes ps <$> refineColumns fc (NameMap.singleton n tm) (typesOf ps)
 
-getPat : {idx : Nat} ->
-         (0 el : IsVar nm idx ps) -> NamedPats ps ns -> PatInfo nm ns
-getPat {idx = Z} First (x :: xs) = x
-getPat {idx = S k} (Later p) (x :: xs) = getPat p xs
-
-dropPat : {idx : Nat} ->
-          (0 el : IsVar nm idx ps) ->
-          NamedPats ps ns -> NamedPats (dropIsVar ps el) ns
-dropPat {idx = Z} First (x :: xs) = xs
-dropPat {idx = S k} (Later p) (x :: xs) = x :: dropPat p xs
-
-HasNames (NamedPats todo vars) where
-  onNames _ _ [] = pure []
-  onNames to gam (x :: xs) = [| (::) (onNames to gam x) (onNames to gam xs) |]
-
 Weaken ArgType where
   weakenNs s (Known c ty) = Known c (weakenNs s ty)
   weakenNs s (Stuck fty) = Stuck (weakenNs s fty)
@@ -224,36 +219,6 @@ Weaken ArgType where
 
 Weaken (PatInfo p) where
   weakenNs s (MkInfo p el fty un) = MkInfo p (weakenIsVar s el) (weakenNs s fty) un
-
-Weaken (NamedPats todo) where
-  weakenNs ns [] = []
-  weakenNs ns (p :: ps) = weakenNs ns p :: weakenNs ns ps
-
-(++) : NamedPats ms vars -> NamedPats ns vars -> NamedPats (ms ++ ns) vars
-(++) [] ys = ys
-(++) (x :: xs) ys = x :: xs ++ ys
-
-tail : NamedPats (p :: ps) vars -> NamedPats ps vars
-tail (x :: xs) = xs
-
-Weaken (ColumnTypes todo) where
-  weakenNs s [] = []
-  weakenNs s (t :: ts) = weakenNs s t :: weakenNs s ts
-
--- The columns with the one at `el` moved first, as `moveFirst` moves a
--- clause's patterns.
-moveColumn : {idx : Nat} -> (0 el : IsVar nm idx ps) -> ColumnTypes ps vars ->
-             ColumnTypes (nm :: dropIsVar ps el) vars
-moveColumn el cols = typeAt el cols :: dropType el cols
-  where
-    typeAt : {idx' : Nat} -> (0 el' : IsVar nm idx' ps') -> ColumnTypes ps' vars -> ArgType vars
-    typeAt {idx' = Z} First (x :: xs) = x
-    typeAt {idx' = S k} (Later p) (x :: xs) = typeAt p xs
-
-    dropType : {idx' : Nat} -> (0 el' : IsVar nm idx' ps') -> ColumnTypes ps' vars ->
-               ColumnTypes (dropIsVar ps' el') vars
-    dropType {idx' = Z} First (x :: xs) = xs
-    dropType {idx' = S k} (Later p) (x :: xs) = x :: dropType p xs
 
 data PatClause : (todo : List Name) -> Scoped where
      MkPatClause : List Name -> -- names matched so far (from original lhs)
@@ -266,7 +231,7 @@ getNPs (MkPatClause _ lhs pid rhs) = lhs
 
 HasNames (PatClause todo vars) where
   onNames to gam (MkPatClause ns nps i rhs)
-     = [| MkPatClause (traverse (onNames to gam) ns) (onNames to gam nps) (pure i) (onNames to gam rhs) |]
+     = [| MkPatClause (traverse (onNames to gam) ns) (onNamesCols (onNames to gam) nps) (pure i) (onNames to gam rhs) |]
 
 -- Whether a pattern is one a tree can split on: a constructor only where it
 -- has all its arguments.
@@ -328,23 +293,18 @@ data ClauseType : PatClause (a :: todo) vars -> Type where
      ConClause : (0 isCon : IsConClause p) => ClauseType p
      VarClause : ClauseType p
 
-namesIn : List Name -> Pat -> Bool
-namesIn pvars (PAs _ n p) = (n `elem` pvars) && namesIn pvars p
-namesIn pvars (PCon _ _ _ _ ps) = all (namesIn pvars) ps
-namesIn pvars (PTyCon _ _ _ ps) = all (namesIn pvars) ps
-namesIn pvars (PArrow _ _ s t) = namesIn pvars s && namesIn pvars t
-namesIn pvars (PDelay _ _ t p) = namesIn pvars t && namesIn pvars p
-namesIn pvars (PLoc _ n) = n `elem` pvars
-namesIn pvars _ = True
+patVars : (splitOnly : Bool) -> Pat -> List Name
+patVars _ (PAs _ n p) = n :: patVars False p
+patVars False (PCon _ _ _ _ ps) = concatMap (patVars False) ps
+patVars True (PCon _ _ _ ar ps) = if ar == length ps then concatMap (patVars True) ps else []
+patVars False (PTyCon _ _ _ ps) = concatMap (patVars False) ps
+patVars False (PArrow _ _ s t) = patVars False s ++ patVars False t
+patVars False (PDelay _ _ t p) = patVars False t ++ patVars False p
+patVars _ (PLoc _ n) = [n]
+patVars _ _ = []
 
-namesFrom : Pat -> List Name
-namesFrom (PAs _ n p) = n :: namesFrom p
-namesFrom (PCon _ _ _ _ ps) = concatMap namesFrom ps
-namesFrom (PTyCon _ _ _ ps) = concatMap namesFrom ps
-namesFrom (PArrow _ _ s t) = namesFrom s ++ namesFrom t
-namesFrom (PDelay _ _ t p) = namesFrom t ++ namesFrom p
-namesFrom (PLoc _ n) = [n]
-namesFrom _ = []
+namesIn : List Name -> Pat -> Bool
+namesIn pvars = all (`elem` pvars) . patVars False
 
 -- Whether the tree looks at a pattern of an argument at this quantity. At
 -- quantity 0 a pattern a clause writes on an erased argument is a match, a
@@ -381,7 +341,7 @@ clauseType phase (MkPatClause pvars (MkInfo arg _ ty un :: rest) pid rhs)
     getClauseType : Phase -> (p : Pat) -> ArgType vars -> Maybe (IsConPat p)
     getClauseType phase (PCon fc n t a xs) (Known r _)
         = if not (looksAt phase un r) &&
-             all (namesIn (pvars ++ concatMap namesFrom (getPatInfo rest))) xs
+             all (namesIn (pvars ++ concatMap (patVars False) (getPatInfo rest))) xs
              then Nothing
              else splits un (PCon fc n t a xs)
     getClauseType phase (PAs _ _ p) t = getClauseType phase p t
@@ -420,38 +380,39 @@ record Split (parts : List Name) (vars : Scope) where
   fixed : List (Name, Term (parts ++ vars))
   partTypes : ColumnTypes parts (parts ++ vars)
 
+data SplitKind : Scope -> Type where
+     KCon : Name -> (tag : Int) -> SplitKind newargs
+     KDelay : {tyarg, valarg : Name} -> SplitKind [tyarg, valarg]
+
 data Group : List Name -> -- pattern variables still to process
              Scoped where
      ConGroup : {newargs : _} ->
-                Name -> (tag : Int) -> Split newargs vars ->
+                SplitKind newargs -> Split newargs vars ->
                 List01 True (PatClause (newargs ++ todo) (newargs ++ vars)) ->
                 Group todo vars
-     DelayGroup : {tyarg, valarg : _} ->
-                  Split [tyarg, valarg] vars ->
-                  List01 True (PatClause (tyarg :: valarg :: todo)
-                                         (tyarg :: valarg :: vars)) ->
-                  Group todo vars
      ConstGroup : Constant -> List01 True (PatClause todo vars) ->
                   Group todo vars
 
 -- The constructor a split takes a column apart by, as a clause's pattern
--- names it: a data constructor, a type constructor, or the arrow of a
--- function type, which has two parts, its domain and its codomain.
+-- names it: a data constructor, a type constructor, the arrow of a
+-- function type, or a delay (type and value).
 data SplitBy : List Pat -> Type where
      ByData : Name -> (tag : Int) -> (arity : Nat) -> SplitBy ps
      ByType : Name -> (arity : Nat) -> SplitBy ps
      ByArrow : (x : Name) -> SplitBy [s, t]
+     ByDelay : Delaying -> SplitBy [ty, val]
 
--- The name and the tag a split's alternative has; a type constructor's
--- tag is 0, as the arrow's is.
-splitName : SplitBy ps -> Name
-splitName (ByData n _ _) = n
-splitName (ByType n _) = n
-splitName (ByArrow _) = arrowConName
+splitKind : SplitBy ps -> (parts : List Name) -> LengthMatch ps parts -> SplitKind parts
+splitKind (ByData n tag _) _ _ = KCon n tag
+splitKind (ByType n _) _ _ = KCon n 0
+splitKind (ByArrow _) _ _ = KCon arrowConName 0
+splitKind (ByDelay _) [ty, val] (ConsMatch (ConsMatch NilMatch)) = KDelay
 
-splitTag : SplitBy ps -> Int
-splitTag (ByData _ tag _) = tag
-splitTag _ = 0
+conTypeOf : SplitBy ps -> ConType
+conTypeOf (ByData n tag _) = CName n tag
+conTypeOf (ByType n _) = CName n 0
+conTypeOf (ByArrow _) = CName arrowConName 0
+conTypeOf (ByDelay _) = CDelay
 
 -- The value a split gives the column it splits: its constructor applied to
 -- the columns made for its parts, each by its name, which the tree binds.
@@ -462,6 +423,8 @@ splitValue fc (ByType n arity) parts _
     = apply fc (Ref fc (TyCon arity) n) (map (Ref fc Bound) parts)
 splitValue fc (ByArrow x) [dom, cod] (ConsMatch (ConsMatch NilMatch))
     = Bind fc x (Pi fc top Explicit (Ref fc Bound dom)) (Ref fc Bound cod)
+splitValue fc (ByDelay r) [ty, val] (ConsMatch (ConsMatch NilMatch))
+    = TDelay fc r (Ref fc Bound ty) (Ref fc Bound val)
 
 -- `refineColumns` at a list, whose first value for a name counts.
 refineAll : {vars, todo : _} ->
@@ -560,22 +523,20 @@ fixParts fc l ty (Just ret) given pts
 -- group it is found in keeps its own.
 data GroupMatch : ConType -> List Pat -> Group todo vars -> Type where
      ConMatch : LengthMatch ps newargs ->
-                GroupMatch (CName n tag) ps
-                  (ConGroup {newargs} n' tag' sp (MkPatClause pvs pats pid rhs :: rest))
-     DelayMatch : GroupMatch CDelay []
-                    (DelayGroup {tyarg} {valarg} sp (MkPatClause pvs pats pid rhs :: rest))
+                GroupMatch ct ps
+                  (ConGroup {newargs} kind sp (MkPatClause pvs pats pid rhs :: rest))
      ConstMatch : GroupMatch (CConst c) []
                     (ConstGroup c' (MkPatClause pvs pats pid rhs :: rest))
      NoMatch : GroupMatch ct ps g
 
 checkGroupMatch : (c : ConType) -> (ps : List Pat) -> (g : Group todo vars) ->
                   GroupMatch c ps g
-checkGroupMatch (CName x tag) ps (ConGroup {newargs} x' tag' sp (MkPatClause pvs pats pid rhs :: rest))
+checkGroupMatch (CName x tag) ps (ConGroup {newargs} (KCon x' tag') sp (MkPatClause pvs pats pid rhs :: rest))
     = case checkLengthMatch ps newargs of
            Nothing => NoMatch
            Just prf => if x == x' && tag == tag' then ConMatch prf else NoMatch
-checkGroupMatch CDelay [] (DelayGroup sp (MkPatClause pvs pats pid rhs :: rest))
-    = DelayMatch
+checkGroupMatch CDelay ps (ConGroup {newargs} KDelay sp (MkPatClause pvs pats pid rhs :: rest))
+    = maybe NoMatch ConMatch (checkLengthMatch ps newargs)
 checkGroupMatch (CConst c) [] (ConstGroup c' (MkPatClause pvs pats pid rhs :: rest))
     = if c == c' then ConstMatch else NoMatch
 checkGroupMatch _ _ _ = NoMatch
@@ -628,7 +589,7 @@ nextNames fc root un k (p :: pats) fty
                            Unknown => Unknown
                            Known rig t => Known rig (weakenNs (suc l) t)
                            Stuck t => Stuck (weakenNs (suc l) t)
-          pure (n :: args ** (suc l, ConsMatch m, MkInfo p First argTy (unifiedPart k un) :: weaken ps, ret))
+          pure (n :: args ** (suc l, ConsMatch m, MkInfo p First argTy (unifiedPart k un) :: mapCols weaken ps, ret))
 
 -- replace the prefix of patterns with 'pargs', the parts, from `place` on,
 -- of a pattern of which `un` is unified
@@ -672,9 +633,20 @@ groupCons fc pvars scrut (x :: xs) {isCons = p :: ps}
                 (Bind fc (MN (known K_) 0) (Pi fc top Explicit (TType fc (MN (known Ktop) 0)))
                    (Bind fc (MN (known K_) 1) (Pi fc top Explicit (TType fc (MN (known Ktop) 0)))
                       (TType fc (MN (known Ktop) 0))))
-    conType by
+    conType (ByDelay _)
         = do defs <- get Ctxt
-             Just t <- lookupTyExact (splitName by) (gamma defs)
+             nf defs (mkEnv fc vars')
+                (Bind fc (MN (known Ka) 0) (Pi fc erased Explicit (TType fc (MN (known Ktop) 0)))
+                   (Bind fc (MN (known Kx) 0) (Pi fc top Explicit (Local fc Nothing 0 First))
+                      (TDelayed fc LUnknown (Local fc Nothing 1 (Later First)))))
+    conType (ByData n _ _)
+        = do defs <- get Ctxt
+             Just t <- lookupTyExact n (gamma defs)
+                  | Nothing => pure (NErased fc Placeholder)
+             nfClosed defs (mkEnv fc vars') t
+    conType (ByType n _)
+        = do defs <- get Ctxt
+             Just t <- lookupTyExact n (gamma defs)
                   | Nothing => pure (NErased fc Placeholder)
              nfClosed defs (mkEnv fc vars') t
 
@@ -684,71 +656,24 @@ groupCons fc pvars scrut (x :: xs) {isCons = p :: ps}
               Int -> (rhs : Term vars') ->
               (acc : List01 ne (Group todo' vars')) ->
               Core (List01 True (Group todo' vars'))
-    -- Group all the clauses that begin with the same constructor, and
-    -- add new pattern arguments for each of that constructor's arguments.
-    -- The type of 'ConGroup' ensures that we refer to the arguments by
-    -- the same name in each of the clauses
     addConG sty un pargs by pats pid rhs []
         = do (patnames ** (l, m, newargs, ret)) <- nextNames fc (known Ke) un 0 pargs (Just !(conType by))
-             -- Update non-linear names in remaining patterns (to keep
-             -- explicit dependencies in types accurate)
              let pats' = updatePatNames (updateNames (zip patnames pargs))
-                                        (weakenNs l pats)
+                                        (mapCols (weakenNs l) pats)
              let clause = MkPatClause pvars (newargs ++ pats') pid (weakenNs l rhs)
              sp <- fixParts fc l sty ret (splitValue fc by patnames m) (typesOf newargs)
-             pure [ConGroup (splitName by) (splitTag by) sp [clause]]
-    addConG sty un pargs by pats pid rhs (g :: gs) with (checkGroupMatch (CName (splitName by) (splitTag by)) pargs g)
+             pure [ConGroup (splitKind by patnames m) sp [clause]]
+    addConG sty un pargs by pats pid rhs (g :: gs) with (checkGroupMatch (conTypeOf by) pargs g)
       addConG sty un pargs by pats pid rhs
-              (ConGroup n' tag' sp (MkPatClause pvars ps tid tm :: rest) :: gs) | ConMatch {newargs} lprf
+              (ConGroup kind sp (MkPatClause pvars ps tid tm :: rest) :: gs) | ConMatch {newargs} lprf
         = do let newps = newPats un 0 pargs lprf ps
              let l = mkSizeOf newargs
              let pats' = updatePatNames (updateNames (zip newargs pargs))
-                                        (weakenNs l pats)
+                                        (mapCols (weakenNs l) pats)
              let newclause = MkPatClause pvars (newps ++ pats') pid (weakenNs l rhs)
-             -- put the new clause at the end of the group, since we
-             -- match the clauses top to bottom.
-             pure $ ConGroup n' tag' sp (MkPatClause pvars ps tid tm :: rest ++ [newclause]) :: gs
+             pure $ ConGroup kind sp (MkPatClause pvars ps tid tm :: rest ++ [newclause]) :: gs
       addConG sty un pargs by pats pid rhs (g :: gs) | NoMatch
         = (g ::) <$> addConG sty un pargs by pats pid rhs gs
-
-    -- This rather ugly special case is to deal with laziness, where Delay
-    -- is like a constructor, but with a special meaning that it forces
-    -- evaluation when case analysis reaches it (dealt with in the evaluator
-    -- and compiler)
-    addDelayG : {vars', todo' : _} ->
-                NF vars' -> Unified -> Delaying -> Pat -> Pat -> NamedPats todo' vars' ->
-                Int -> (rhs : Term vars') ->
-                (acc : List01 ne (Group todo' vars')) ->
-                Core (List01 True (Group todo' vars'))
-    addDelayG sty un r pty parg pats pid rhs []
-        = do defs <- get Ctxt
-             -- The delay's type, `(a : Type) -> a -> Delayed a`, as the
-             -- evaluator gives its value.
-             dty <- nf defs (mkEnv fc vars')
-                      (Bind fc (MN (known Ka) 0) (Pi fc erased Explicit (TType fc (MN (known Ktop) 0)))
-                         (Bind fc (MN (known Kx) 0) (Pi fc top Explicit (Local fc Nothing 0 First))
-                            (TDelayed fc LUnknown (Local fc Nothing 1 (Later First)))))
-             ([tyname, argname] ** (l, ConsMatch (ConsMatch NilMatch), newargs, ret))
-                 <- nextNames fc (known Ke) un 0 [pty, parg] (Just dty)
-             let pats' = updatePatNames (updateNames [(tyname, pty),
-                                                      (argname, parg)])
-                                        (weakenNs l pats)
-             let clause = MkPatClause pvars (newargs ++ pats') pid (weakenNs l rhs)
-             let given = TDelay fc r (Ref fc Bound tyname) (Ref fc Bound argname)
-             sp <- fixParts fc l sty ret given (typesOf newargs)
-             pure [DelayGroup sp [clause]]
-    addDelayG sty un r pty parg pats pid rhs (g :: gs) with (checkGroupMatch CDelay [] g)
-      addDelayG sty un r pty parg pats pid rhs
-          (DelayGroup sp (MkPatClause pvars ps tid tm :: rest) :: gs) | DelayMatch {tyarg} {valarg}
-        = do let l = mkSizeOf [tyarg, valarg]
-             let newps = newPats un 0 [pty, parg] (ConsMatch (ConsMatch NilMatch)) ps
-             let pats' = updatePatNames (updateNames [(tyarg, pty),
-                                                      (valarg, parg)])
-                                        (weakenNs l pats)
-             let newclause = MkPatClause pvars (newps ++ pats') pid (weakenNs l rhs)
-             pure $ DelayGroup sp (MkPatClause pvars ps tid tm :: rest ++ [newclause]) :: gs
-      addDelayG sty un r pty parg pats pid rhs (g :: gs) | NoMatch
-        = (g ::) <$> addDelayG sty un r pty parg pats pid rhs gs
 
     addConstG : {vars', todo' : _} ->
                 Constant -> NamedPats todo' vars' ->
@@ -784,7 +709,7 @@ groupCons fc pvars scrut (x :: xs) {isCons = p :: ps}
     -- Go inside the delay; we'll flag the case as needing to force its
     -- scrutinee (need to check in 'caseGroups below)
     addGroup sty un (PDelay _ r pty parg) pprf pats pid rhs acc
-         = addDelayG sty un r pty parg pats pid rhs acc
+         = addConG sty un [pty, parg] (ByDelay r) pats pid rhs acc
     addGroup sty un (PConst _ c) pprf pats pid rhs acc
          = addConstG c pats pid rhs acc
     -- A count pattern is its maker's successor over its predecessor, the
@@ -811,7 +736,7 @@ sameType : {ns : _} ->
            {auto c : Ref Ctxt Defs} ->
            FC -> List01 True (NamedPats (p :: ps) ns) -> Core Bool
 sameType fc (pi :: xs)
-    = case argType (getPat First pi) of
+    = case argType (colAt First pi) of
            Known _ t => not <$> anyM (differs !(nf !(get Ctxt) (mkEnv fc ns) t)) (forget xs)
            _ => pure False
   where
@@ -826,7 +751,7 @@ sameType fc (pi :: xs)
 
     differs : NF ns -> NamedPats (p :: ps) ns -> Core Bool
     differs ty pi
-        = case argType (getPat First pi) of
+        = case argType (colAt First pi) of
                Known _ t => not . headEq ty <$> nf !(get Ctxt) (mkEnv fc ns) t
                _ => pure True
 
@@ -916,18 +841,14 @@ pickNextViable {p} {ps = q :: qs} fc phase fn (ty :: ts) npss
             else pure (_ ** MkNVar First)
   where
     later : Core (n ** NVar n (p :: q :: qs))
-    later = do (_ ** MkNVar var) <- pickNextViable fc phase fn ts (map tail npss)
+    later = do (_ ** MkNVar var) <- pickNextViable fc phase fn ts (map tailCol npss)
                pure (_ ** MkNVar (Later var))
-
-moveFirst : {idx : Nat} -> (0 el : IsVar nm idx ps) -> NamedPats ps ns ->
-            NamedPats (nm :: dropIsVar ps el) ns
-moveFirst el nps = getPat el nps :: dropPat el nps
 
 shuffleVars : {idx : Nat} -> (0 el : IsVar nm idx todo) -> PatClause todo vars ->
               PatClause (nm :: dropIsVar todo el) vars
 shuffleVars {idx = Z} First orig = orig
 shuffleVars {idx = S k} el (MkPatClause pvars lhs pid rhs)
-    = MkPatClause pvars (moveFirst el lhs) pid rhs
+    = MkPatClause pvars (moveCol el lhs) pid rhs
 
 -- The columns `todo` taken apart, each part in order, into those the tree
 -- splits where they stand (`now`) and those it splits after all of them
@@ -965,32 +886,23 @@ arrangement {todo = _ :: _} phase rows
                Fixed => (_ ** _ ** Postponed placed)
                _ => (_ ** _ ** InPlace placed)
 
-arrangePats : Arrangement now after todo -> NamedPats todo vars ->
-              (NamedPats now vars, NamedPats after vars)
-arrangePats NoColumns [] = ([], [])
-arrangePats (InPlace placed) (p :: ps)
-    = let (soon, late) = arrangePats placed ps in (p :: soon, late)
-arrangePats (Postponed placed) (p :: ps)
-    = let (soon, late) = arrangePats placed ps in (soon, p :: late)
+arrangeCols : Arrangement now after todo -> Columns f todo ->
+               (Columns f now, Columns f after)
+arrangeCols NoColumns [] = ([], [])
+arrangeCols (InPlace placed) (p :: ps)
+    = let (soon, late) = arrangeCols placed ps in (p :: soon, late)
+arrangeCols (Postponed placed) (p :: ps)
+    = let (soon, late) = arrangeCols placed ps in (soon, p :: late)
 
 arranged : Arrangement now after todo -> PatClause todo vars ->
            PatClause (now ++ after) vars
 arranged placed (MkPatClause pvars ps pid rhs)
-    = let (soon, late) = arrangePats placed ps in
+    = let (soon, late) = arrangeCols placed ps in
           MkPatClause pvars (soon ++ late) pid rhs
 
--- The columns' types in the order `arranged` puts the clauses' columns.
 arrangeColumns : Arrangement now after todo -> ColumnTypes todo vars ->
                  ColumnTypes (now ++ after) vars
-arrangeColumns placed ts = let (soon, late) = apart placed ts in soon ++ late
-  where
-    apart : Arrangement now' after' todo' -> ColumnTypes todo' vars ->
-            (ColumnTypes now' vars, ColumnTypes after' vars)
-    apart NoColumns [] = ([], [])
-    apart (InPlace placed') (t :: ts')
-        = let (soon, late) = apart placed' ts' in (t :: soon, late)
-    apart (Postponed placed') (t :: ts')
-        = let (soon, late) = apart placed' ts' in (soon, t :: late)
+arrangeColumns placed ts = let (soon, late) = arrangeCols placed ts in soon ++ late
 
 -- Whether every column's type is known. Where one is not, it is found as the
 -- columns before it are split, so the columns keep their order.
@@ -1034,7 +946,7 @@ inOrder : {todo : _} -> SplitOrder -> Lazy (n ** NVar n todo) ->
           (todo' ** (ColumnTypes todo' vars, List01 True (PatClause todo' vars)))
 inOrder FromLeft _ ts cs = (_ ** (ts, cs))
 inOrder KeptFirst next ts cs
-    = let (nm ** MkNVar el) = Force next in (_ ** (moveColumn el ts, shuffleVars el <$> cs))
+    = let (nm ** MkNVar el) = Force next in (_ ** (moveCol el ts, shuffleVars el <$> cs))
 
 -- The clauses' own tests come before what unification fixed from them. A
 -- column the clauses only bind, and some bind to what unification found
@@ -1060,7 +972,7 @@ arrange {todo = _ :: _} phase ts cs@(c :: _)
       if typed (getNPs c)
          then let (_ ** _ ** placed) = arrangement phase cs in
                   inOrder order
-                          (let (soon, late) = arrangePats placed (getNPs c) in
+                          (let (soon, late) = arrangeCols placed (getNPs c) in
                                keptFirstIn placed soon late)
                           (arrangeColumns placed ts)
                           (arranged placed <$> cs)
@@ -1177,7 +1089,7 @@ mutual
            log "compile.casetree.pick" 25 $ "Picked " ++ show n ++ " as the next split"
            let clauses' = shuffleVars next <$> clauses
            let ps = partition phase clauses'
-           Just mix <- mixture fc fn phase (moveColumn next ts) ps err
+           Just mix <- mixture fc fn phase (moveCol next ts) ps err
            pure mix
   step {todo = []} fc fn phase ts (MkPatClause pvars [] pid (Erased _ Impossible) :: _) err
        = pure Impossible
@@ -1212,18 +1124,18 @@ mutual
 
       altGroups : forall ne. List01 ne (Group todo vars) -> Core (List (CaseAlt vars))
       altGroups [] = pure []
-      altGroups (ConGroup {newargs} cn tag sp rest :: cs)
+      altGroups (ConGroup {newargs} kind sp rest :: cs)
           = do let l = mkSizeOf newargs
-               ts' <- refineAll fc ((pvar, sp.given) :: sp.fixed) (weakenNs l ts)
-               crest <- match fc fn phase (sp.partTypes ++ ts') rest (fallthrough l (Right cn))
+               let key = case kind of
+                              KCon cn _ => cn
+                              KDelay => knownUN KDelay
+               ts' <- refineAll fc ((pvar, sp.given) :: sp.fixed) (mapCols (weakenNs l) ts)
+               crest <- match fc fn phase (sp.partTypes ++ ts') rest (fallthrough l (Right key))
                cs' <- altGroups cs
-               pure (ConCase cn tag newargs crest :: cs')
-      altGroups (DelayGroup {tyarg} {valarg} sp rest :: cs)
-          = do let l = mkSizeOf [tyarg, valarg]
-               ts' <- refineAll fc ((pvar, sp.given) :: sp.fixed) (weakenNs l ts)
-               crest <- match fc fn phase (sp.partTypes ++ ts') rest (fallthrough l (Right (knownUN KDelay)))
-               cs' <- altGroups cs
-               pure (DelayCase tyarg valarg crest :: cs')
+               let alt = case kind of
+                              KCon cn tag => ConCase cn tag newargs crest
+                              KDelay {tyarg} {valarg} => DelayCase tyarg valarg crest
+               pure (alt :: cs')
       altGroups (ConstGroup c rest :: cs)
           = do ts' <- refineColumns fc (NameMap.singleton pvar (PrimVal fc c)) ts
                crest <- match fc fn phase ts' rest (pruneCase (MkVar el) (Is (Left c)) <$> errorCase)
@@ -1271,16 +1183,10 @@ mutual
       = do alts' <- traverseList01 updateVar cs
            match fc fn phase ts alts' err
     where
-      namesInSplit : Pat -> List Name
-      namesInSplit (PAs _ n p) = n :: namesInSplit p
-      namesInSplit (PCon _ _ _ ar ps) = if ar == length ps then concatMap namesInSplit ps else []
-      namesInSplit (PLoc _ n) = [n]
-      namesInSplit _ = []
-
       hasLaterRuntimeBind : {td, vs : _} -> Name -> NamedPats td vs -> Bool
       hasLaterRuntimeBind _ [] = False
       hasLaterRuntimeBind n (MkInfo p _ (Known r _) _ :: ps) =
-        (not (isErased r) && elem n (namesInSplit p)) || hasLaterRuntimeBind n ps
+        (not (isErased r) && elem n (patVars True p)) || hasLaterRuntimeBind n ps
       hasLaterRuntimeBind n (_ :: ps) = hasLaterRuntimeBind n ps
 
       deferErasedBind : {td, vs : _} -> ArgType vs -> Name -> NamedPats td vs -> Bool

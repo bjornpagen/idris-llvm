@@ -28,18 +28,15 @@ addBindableVar True env nm@(UN (Basic n)) acc
     = if not (nm `elem` env) && identClass n == Lower then acc :< nm else acc
 addBindableVar _ _ _ acc = acc
 
-data ScanMode = ScanBind Bool (List Name) | ScanIBind
+data ScanMode = ScanBind Bool (List Name) | ScanIBind | ScanQuot (List Name)
 
 argMode : Bool -> ScanMode -> ScanMode
 argMode a (ScanBind _ env) = ScanBind a env
-argMode _ ScanIBind        = ScanIBind
+argMode _ m                = m
 
 bindMode : Maybe Name -> ScanMode -> ScanMode
 bindMode mn (ScanBind _ env) = ScanBind True (maybe env (:: env) mn)
-bindMode _  ScanIBind        = ScanIBind
-
--- Helper to traverse the inside of a quoted expression, looking for unquotes
-findBindableNamesQuot : List Name -> RawImp -> SnocList Name -> SnocList Name
+bindMode _  m                = m
 
 collectScan : ScanMode -> RawImp -> SnocList Name -> SnocList Name
 collectIn : ScanMode -> List RawImp -> SnocList Name -> SnocList Name
@@ -80,28 +77,28 @@ quotedClauses _ [] acc = acc
 quotedClauses env (cl :: cls) acc = quotedClauses env cls (quotedClause env cl acc)
 
 quotedClause env (PatClause _ lhs rhs) acc
-    = findBindableNamesQuot env rhs (findBindableNamesQuot env lhs acc)
+    = collectScan (ScanQuot env) rhs (collectScan (ScanQuot env) lhs acc)
 quotedClause _ (WithClause _ _ _ _ _ _ []) acc = acc
 quotedClause env (WithClause _ lhs _ wval _ _ cls) acc
-    = quotedClauses env cls (findBindableNamesQuot env lhs (findBindableNamesQuot env wval acc))
-quotedClause env (ImpossibleClause _ lhs) acc = findBindableNamesQuot env lhs acc
+    = quotedClauses env cls (collectScan (ScanQuot env) lhs (collectScan (ScanQuot env) wval acc))
+quotedClause env (ImpossibleClause _ lhs) acc = collectScan (ScanQuot env) lhs acc
 
 quotedDecls _ [] acc = acc
 quotedDecls env (d :: ds) acc = quotedDecls env ds (quotedDecl env d acc)
 
 quotedMaybe : List Name -> Maybe RawImp -> SnocList Name -> SnocList Name
 quotedMaybe _ Nothing acc = acc
-quotedMaybe env (Just t) acc = findBindableNamesQuot env t acc
+quotedMaybe env (Just t) acc = collectScan (ScanQuot env) t acc
 
 quotedTys : List Name -> List ImpTy -> SnocList Name -> SnocList Name
 quotedTys _ [] acc = acc
 quotedTys env (MkWithFCTyName _ _ t :: tys) acc
-    = quotedTys env tys (findBindableNamesQuot env t acc)
+    = quotedTys env tys (collectScan (ScanQuot env) t acc)
 
 -- A parameter block searches its parameters' types alone.
 quotedParamTy : List Name -> ImpParameter -> SnocList Name -> SnocList Name
 quotedParamTy env (MkWithRigName _ _ (MkPiBindData _ ty)) acc
-    = findBindableNamesQuot env ty acc
+    = collectScan (ScanQuot env) ty acc
 
 quotedParamTys : List Name -> List ImpParameter -> SnocList Name -> SnocList Name
 quotedParamTys _ [] acc = acc
@@ -110,8 +107,8 @@ quotedParamTys env (p :: ps) acc = quotedParamTys env ps (quotedParamTy env p ac
 -- A record searches a binder's default value, then its type.
 quotedBind : List Name -> PiBindData RawImp -> SnocList Name -> SnocList Name
 quotedBind env (MkPiBindData (DefImplicit t) ty) acc
-    = findBindableNamesQuot env ty (findBindableNamesQuot env t acc)
-quotedBind env (MkPiBindData _ ty) acc = findBindableNamesQuot env ty acc
+    = collectScan (ScanQuot env) ty (collectScan (ScanQuot env) t acc)
+quotedBind env (MkPiBindData _ ty) acc = collectScan (ScanQuot env) ty acc
 
 quotedFields : List Name -> List IField -> SnocList Name -> SnocList Name
 quotedFields _ [] acc = acc
@@ -124,10 +121,10 @@ quotedParams env (MkWithRigName _ _ bind :: params) acc
     = quotedParams env params (quotedBind env bind acc)
 
 quotedDecl env (IClaim (MkFCVal _ (MkIClaimData _ _ _ (MkWithFCTyName _ _ ty)))) acc
-    = findBindableNamesQuot env ty acc
+    = collectScan (ScanQuot env) ty acc
 quotedDecl env (IData _ _ _ (MkImpData _ _ tycon _ datacons)) acc
     = quotedTys env datacons (quotedMaybe env tycon acc)
-quotedDecl env (IData _ _ _ (MkImpLater _ _ tycon)) acc = findBindableNamesQuot env tycon acc
+quotedDecl env (IData _ _ _ (MkImpLater _ _ tycon)) acc = collectScan (ScanQuot env) tycon acc
 quotedDecl env (IDef _ _ cls) acc = quotedClauses env cls acc
 quotedDecl _ (IParameters _ _ []) acc = acc
 quotedDecl env (IParameters _ (p ::: ps) (d :: ds)) acc
@@ -139,24 +136,17 @@ quotedDecl _ (IRecord {}) acc = acc
 quotedDecl env (IFail _ _ ds) acc = quotedDecls env ds acc
 quotedDecl env (INamespace _ _ ds) acc = quotedDecls env ds acc
 quotedDecl env (ITransform _ _ lhs rhs) acc
-    = findBindableNamesQuot env rhs (findBindableNamesQuot env lhs acc)
+    = collectScan (ScanQuot env) rhs (collectScan (ScanQuot env) lhs acc)
 quotedDecl _ (IPragma _ _ _) acc = acc
 quotedDecl _ (ILog _) acc = acc
 quotedDecl _ (IBuiltin {}) acc = acc
 
-quotedUpdates : List Name -> List IFieldUpdate -> SnocList Name -> SnocList Name
-quotedUpdates _ [] acc = acc
-quotedUpdates env (ISetField _ t :: upds) acc
-    = quotedUpdates env upds (findBindableNamesQuot env t acc)
-quotedUpdates env (ISetFieldApp _ t :: upds) acc
-    = quotedUpdates env upds (findBindableNamesQuot env t acc)
-
 collectScan m (IVar _ nm) acc = case m of
     ScanBind arg env => addBindableVar arg env nm acc
-    ScanIBind        => acc
+    _                => acc
 collectScan m (IBindVar _ v) acc = case m of
-    ScanBind _ _ => acc
-    ScanIBind    => acc :< v
+    ScanIBind => acc :< v
+    _         => acc
 collectScan m (IPi _ _ _ mn aty retty) acc
     = collectScan (bindMode mn m) retty (collectScan (argMode True m) aty acc)
 collectScan m (ILam _ _ _ mn aty sc) acc
@@ -173,66 +163,49 @@ collectScan m (IAs _ _ _ nm pat) acc =
     let acc' = case m of
                     ScanBind _ _ => case nm of { UN (Basic _) => acc :< nm; _ => acc }
                     ScanIBind    => acc :< nm
+                    ScanQuot _   => acc
     in collectScan m pat acc'
 collectScan m (IMustUnify _ _ pat) acc = case m of
-    ScanBind _ _ => collectScan m pat acc
-    ScanIBind    => acc
+    ScanIBind => acc
+    _         => collectScan m pat acc
 collectScan m (IDelayed _ _ t) acc = collectScan m t acc
 collectScan m (IDelay _ t) acc = collectScan m t acc
 collectScan m (IForce _ t) acc = collectScan m t acc
+collectScan m (IUpdate _ updates tm) acc
+    = collectUpdated m updates (collectScan (argMode True m) tm acc)
 collectScan m (IQuote _ t) acc = case m of
-    ScanBind _ env => findBindableNamesQuot env t acc
-    ScanIBind      => acc
+    ScanBind _ env => collectScan (ScanQuot env) t acc
+    _              => acc
 collectScan m (IQuoteDecl _ ds) acc = case m of
     ScanBind _ env => quotedDecls env ds acc
-    ScanIBind      => acc
-collectScan m (IAlternative _ _ alts) acc = collectIn m alts acc
+    _              => acc
+collectScan m (IAlternative _ _ alts) acc = case m of
+    ScanQuot _ => acc
+    _          => collectIn m alts acc
 -- A name either reading would bind, each written part searched once (see PairOf/DPairOf).
-collectScan m (ITypeOrValue _ (PairOf l r)) acc
-    = collectScan (argMode True m) r (collectScan (argMode True m) l acc)
+collectScan m (ITypeOrValue _ (PairOf l r)) acc = case m of
+    ScanQuot _ => acc
+    _          => collectScan (argMode True m) r (collectScan (argMode True m) l acc)
 collectScan m (ITypeOrValue _ (DPairOf _ _ n r)) acc = case m of
     ScanBind _ env => addBindableVar True env n (collectScan (ScanBind True (n :: env)) r acc)
     ScanIBind      => collectScan ScanIBind r acc
-collectScan m (IUpdate _ updates tm) acc
-    = collectUpdated m updates (collectScan (argMode True m) tm acc)
--- We've skipped case, let and local - rather than guess where the
+    ScanQuot _     => acc
+collectScan m@(ScanQuot env) (ILet _ _ _ _ nTy nVal scope) acc
+    = collectScan m scope (collectScan m nVal (collectScan m nTy acc))
+collectScan m@(ScanQuot env) (ICase _ _ x ty cls@(_ :: _)) acc
+    = quotedClauses env cls (collectScan m ty (collectScan m x acc))
+collectScan m@(ScanQuot env) (ILocal _ ds@(_ :: _) x) acc
+    = quotedDecls env ds (collectScan m x acc)
+collectScan m@(ScanQuot _) (ICaseLocal _ _ _ _ x) acc = collectScan m x acc
+collectScan m@(ScanQuot _) (IRewrite _ x y) acc = collectScan m y (collectScan m x acc)
+collectScan m@(ScanQuot _) (ICoerced _ x) acc = collectScan m x acc
+collectScan m@(ScanQuot _) (IBindHere _ _ y) acc = collectScan m y acc
+collectScan (ScanQuot env) (IUnquote _ x) acc = collectScan (ScanBind True env) x acc
+collectScan m@(ScanQuot _) (IWithUnambigNames _ _ x) acc = collectScan m x acc
+collectScan m@(ScanQuot _) (IUnifyLog _ _ x) acc = collectScan m x acc
+-- We've skipped case, let and local outside quotes - rather than guess where the
 -- name should be bound, leave it to the programmer
 collectScan _ _ acc = acc
-
-findBindableNamesQuot env (IPi _ _ _ _ argTy retTy) acc
-    = findBindableNamesQuot env retTy (findBindableNamesQuot env argTy acc)
-findBindableNamesQuot env (ILam _ _ _ _ argTy lamTy) acc
-    = findBindableNamesQuot env lamTy (findBindableNamesQuot env argTy acc)
-findBindableNamesQuot env (ILet _ _ _ _ nTy nVal scope) acc
-    = findBindableNamesQuot env scope (findBindableNamesQuot env nVal (findBindableNamesQuot env nTy acc))
-findBindableNamesQuot env (ICase _ _ x ty cls@(_ :: _)) acc
-    = quotedClauses env cls (findBindableNamesQuot env ty (findBindableNamesQuot env x acc))
-findBindableNamesQuot env (ILocal _ ds@(_ :: _) x) acc
-    = quotedDecls env ds (findBindableNamesQuot env x acc)
-findBindableNamesQuot env (ICaseLocal _ _ _ _ x) acc = findBindableNamesQuot env x acc
-findBindableNamesQuot env (IApp _ x y) acc
-    = findBindableNamesQuot env y (findBindableNamesQuot env x acc)
-findBindableNamesQuot env (INamedApp _ x _ z) acc
-    = findBindableNamesQuot env z (findBindableNamesQuot env x acc)
-findBindableNamesQuot env (IAutoApp _ x y) acc
-    = findBindableNamesQuot env y (findBindableNamesQuot env x acc)
-findBindableNamesQuot env (IWithApp _ x y) acc
-    = findBindableNamesQuot env y (findBindableNamesQuot env x acc)
-findBindableNamesQuot env (IRewrite _ x y) acc
-    = findBindableNamesQuot env y (findBindableNamesQuot env x acc)
-findBindableNamesQuot env (ICoerced _ x) acc = findBindableNamesQuot env x acc
-findBindableNamesQuot env (IBindHere _ _ y) acc = findBindableNamesQuot env y acc
-findBindableNamesQuot env (IUpdate _ upds x) acc
-    = quotedUpdates env upds (findBindableNamesQuot env x acc)
-findBindableNamesQuot env (IAs _ _ _ _ z) acc = findBindableNamesQuot env z acc
-findBindableNamesQuot env (IDelayed _ _ y) acc = findBindableNamesQuot env y acc
-findBindableNamesQuot env (IDelay _ x) acc = findBindableNamesQuot env x acc
-findBindableNamesQuot env (IForce _ x) acc = findBindableNamesQuot env x acc
-findBindableNamesQuot env (IUnquote _ x) acc = collectScan (ScanBind True env) x acc
-findBindableNamesQuot env (IWithUnambigNames _ _ x) acc = findBindableNamesQuot env x acc
-findBindableNamesQuot env (IMustUnify _ _ y) acc = findBindableNamesQuot env y acc
-findBindableNamesQuot env (IUnifyLog _ _ x) acc = findBindableNamesQuot env x acc
-findBindableNamesQuot _ _ acc = acc
 
 data RawRewrite
     = RwNames (List Name) (List (Name, RawImp))
@@ -485,119 +458,91 @@ data RawWalkMode = WalkAll | WalkRHS
 -- `hit` runs top-down on each node; `Just tm'` replaces it without recursing.
 parameters (mode : RawWalkMode) (hit : RawImp -> Core (Maybe RawImp))
   mutual
-    walkTerms : List RawImp -> Core (List RawImp)
-    walkTerms [] = pure []
-    walkTerms (t :: ts) = pure (!(walkTerm t) :: !(walkTerms ts))
-
-    walkMaybe : Maybe RawImp -> Core (Maybe RawImp)
-    walkMaybe Nothing = pure Nothing
-    walkMaybe (Just t) = Just <$> walkTerm t
-
-    walkInfo : PiInfo RawImp -> Core (PiInfo RawImp)
-    walkInfo (DefImplicit t) = DefImplicit <$> walkTerm t
-    walkInfo p = pure p
-
-    walkBind : PiBindData RawImp -> Core (PiBindData RawImp)
-    walkBind (MkPiBindData info ty) = MkPiBindData <$> walkInfo info <*> walkTerm ty
-
     walkAlt : AltType -> Core AltType
     walkAlt (UniqueDefault t) = UniqueDefault <$> walkTerm t
     walkAlt alt = pure alt
 
-    walkClause : RawWalkMode -> ImpClause -> Core ImpClause
-    walkClause WalkAll (PatClause fc l r) = pure $ PatClause fc !(walkTerm l) !(walkTerm r)
-    walkClause WalkRHS (PatClause fc l r) = PatClause fc l <$> walkTerm r
-    walkClause WalkAll (WithClause fc l rig w prf flags cs)
-        = pure $ WithClause fc !(walkTerm l) rig !(walkTerm w) prf flags !(walkClauses cs)
-    walkClause WalkAll (ImpossibleClause fc l) = ImpossibleClause fc <$> walkTerm l
-    walkClause _ cl = pure cl
+    walkClause : ImpClause -> Core ImpClause
+    walkClause (PatClause fc l r) = case mode of
+      WalkAll => pure $ PatClause fc !(walkTerm l) !(walkTerm r)
+      WalkRHS => PatClause fc l <$> walkTerm r
+    walkClause (WithClause fc l rig w prf flags cs) = case mode of
+      WalkAll => pure $ WithClause fc !(walkTerm l) rig !(walkTerm w) prf flags !(traverse walkClause cs)
+      WalkRHS => pure $ WithClause fc l rig w prf flags cs
+    walkClause (ImpossibleClause fc l) = case mode of
+      WalkAll => ImpossibleClause fc <$> walkTerm l
+      WalkRHS => pure $ ImpossibleClause fc l
 
-    walkClauses : List ImpClause -> Core (List ImpClause)
-    walkClauses [] = pure []
-    walkClauses (cl :: cls) = pure (!(walkClause mode cl) :: !(walkClauses cls))
-
-    walkUpdates : List IFieldUpdate -> Core (List IFieldUpdate)
-    walkUpdates [] = pure []
-    walkUpdates (ISetField p t :: upds) = pure (ISetField p !(walkTerm t) :: !(walkUpdates upds))
-    walkUpdates (ISetFieldApp p t :: upds) = pure (ISetFieldApp p !(walkTerm t) :: !(walkUpdates upds))
-
-    walkTys : List ImpTy -> Core (List ImpTy)
-    walkTys [] = pure []
-    walkTys (MkWithFCTyName fc n t :: tys) = pure (MkWithFCTyName fc n !(walkTerm t) :: !(walkTys tys))
-
-    walkParam : ImpParameter -> Core ImpParameter
-    walkParam (MkWithRigName rig n bind) = MkWithRigName rig n <$> walkBind bind
-
-    walkParams : List ImpParameter -> Core (List ImpParameter)
-    walkParams [] = pure []
-    walkParams (p :: ps) = pure (!(walkParam p) :: !(walkParams ps))
-
-    walkFields : List IField -> Core (List IField)
-    walkFields [] = pure []
-    walkFields (MkWithFCRigName fc rig n bind :: fs)
-        = pure (MkWithFCRigName fc rig n !(walkBind bind) :: !(walkFields fs))
-
-    walkRecord : ImpRecordData Name -> Core (ImpRecordData Name)
-    walkRecord (MkImpRecord (MkWithName tyn params) (MkWithNameOpts con opts fields))
-        = pure $ MkImpRecord (MkWithName tyn !(walkParams params))
-                             (MkWithNameOpts con opts !(walkFields fields))
+    walkUpdate : IFieldUpdate -> Core IFieldUpdate
+    walkUpdate (ISetField p t) = ISetField p <$> walkTerm t
+    walkUpdate (ISetFieldApp p t) = ISetFieldApp p <$> walkTerm t
 
     walkData : ImpData -> Core ImpData
-    walkData (MkImpData fc n tc opts cs) = pure $ MkImpData fc n !(walkMaybe tc) opts !(walkTys cs)
+    walkData (MkImpData fc n tc opts cs)
+        = pure $ MkImpData fc n !(traverseOpt walkTerm tc) opts !(traverse (WithFCTyName.traverse walkTerm) cs)
     walkData (MkImpLater fc n tc) = MkImpLater fc n <$> walkTerm tc
 
-    walkDecl : RawWalkMode -> ImpDecl -> Core ImpDecl
-    walkDecl _ (IDef fc n cs) = IDef fc n <$> walkClauses cs
-    walkDecl WalkRHS d = pure d
-    walkDecl WalkAll (IClaim (MkFCVal fc (MkIClaimData rig v opts (MkWithFCTyName tfc tn ty))))
-        = pure $ IClaim (MkFCVal fc (MkIClaimData rig v opts (MkWithFCTyName tfc tn !(walkTerm ty))))
-    walkDecl WalkAll (IData fc v mbt d) = IData fc v mbt <$> walkData d
-    walkDecl WalkAll (IParameters fc (p ::: ps) ds)
-        = pure $ IParameters fc (!(walkParam p) ::: !(walkParams ps)) !(walkDecls ds)
-    walkDecl WalkAll (IRecord fc ns v mbt (MkFCVal rfc d))
-        = pure $ IRecord fc ns v mbt (MkFCVal rfc !(walkRecord d))
-    walkDecl WalkAll (INamespace fc ns ds) = INamespace fc ns <$> walkDecls ds
-    walkDecl WalkAll (ITransform fc n l r) = pure $ ITransform fc n !(walkTerm l) !(walkTerm r)
-    walkDecl _ d = pure d
+    walkDecl : ImpDecl -> Core ImpDecl
+    walkDecl (IDef fc n cs) = IDef fc n <$> traverse walkClause cs
+    walkDecl d = case mode of
+      WalkRHS => pure d
+      WalkAll => case d of
+        IClaim (MkFCVal fc (MkIClaimData rig v opts (MkWithFCTyName tfc tn ty)))
+            => pure $ IClaim (MkFCVal fc (MkIClaimData rig v opts (MkWithFCTyName tfc tn !(walkTerm ty))))
+        IData fc v mbt d' => IData fc v mbt <$> walkData d'
+        IParameters fc (p ::: ps) ds
+            => let wp = WithRigName.traverse (PiBindData.traverse walkTerm) in
+               pure $ IParameters fc (!(wp p) ::: !(traverse wp ps)) !(walkDecls ds)
+        IRecord fc ns v mbt (MkFCVal rfc (MkImpRecord (MkWithName tyn params) (MkWithNameOpts con opts fields)))
+            => let pb = PiBindData.traverse walkTerm in
+               pure $ IRecord fc ns v mbt (MkFCVal rfc
+                 (MkImpRecord (MkWithName tyn !(traverse (WithRigName.traverse pb) params))
+                              (MkWithNameOpts con opts !(traverse (WithFCRigName.traverse pb) fields))))
+        INamespace fc ns ds => INamespace fc ns <$> walkDecls ds
+        ITransform fc n l r => pure $ ITransform fc n !(walkTerm l) !(walkTerm r)
+        other => pure other
 
     export
     walkDecls : List ImpDecl -> Core (List ImpDecl)
-    walkDecls [] = pure []
-    walkDecls (d :: ds) = pure (!(walkDecl mode d) :: !(walkDecls ds))
+    walkDecls = traverse walkDecl
 
-    walkStep : RawWalkMode -> RawImp -> Core RawImp
-    walkStep WalkAll (IPi fc rig p n arg ret) = pure $ IPi fc rig !(walkInfo p) n !(walkTerm arg) !(walkTerm ret)
-    walkStep WalkRHS (IPi fc rig p n arg ret) = pure $ IPi fc rig p n !(walkTerm arg) !(walkTerm ret)
-    walkStep WalkAll (ILam fc rig p n arg sc) = pure $ ILam fc rig !(walkInfo p) n !(walkTerm arg) !(walkTerm sc)
-    walkStep WalkRHS (ILam fc rig p n arg sc) = pure $ ILam fc rig p n !(walkTerm arg) !(walkTerm sc)
-    walkStep _ (ILet fc lhsFC rig n ty val sc) = pure $ ILet fc lhsFC rig n !(walkTerm ty) !(walkTerm val) !(walkTerm sc)
-    walkStep _ (ICase fc opts sc ty cs) = pure $ ICase fc opts !(walkTerm sc) !(walkTerm ty) !(walkClauses cs)
-    walkStep _ (ILocal fc ds sc) = pure $ ILocal fc !(walkDecls ds) !(walkTerm sc)
-    walkStep _ (IUpdate fc ds sc) = pure $ IUpdate fc !(walkUpdates ds) !(walkTerm sc)
-    walkStep _ (IApp fc f a) = pure $ IApp fc !(walkTerm f) !(walkTerm a)
-    walkStep _ (IAutoApp fc f a) = pure $ IAutoApp fc !(walkTerm f) !(walkTerm a)
-    walkStep _ (INamedApp fc f n a) = pure $ INamedApp fc !(walkTerm f) n !(walkTerm a)
-    walkStep _ (IRewrite fc f a) = pure $ IRewrite fc !(walkTerm f) !(walkTerm a)
-    walkStep _ (IDelayed fc r t) = IDelayed fc r <$> walkTerm t
-    walkStep _ (IDelay fc t) = IDelay fc <$> walkTerm t
-    walkStep _ (IForce fc t) = IForce fc <$> walkTerm t
-    walkStep WalkRHS tm = pure tm
-    walkStep WalkAll (IWithApp fc f a) = pure $ IWithApp fc !(walkTerm f) !(walkTerm a)
-    walkStep WalkAll (IAlternative fc at as) = pure $ IAlternative fc !(walkAlt at) !(walkTerms as)
-    walkStep WalkAll (ITypeOrValue fc (PairOf l r)) = pure $ ITypeOrValue fc (PairOf !(walkTerm l) !(walkTerm r))
-    walkStep WalkAll (ITypeOrValue fc (DPairOf opFC nameFC n r)) = pure $ ITypeOrValue fc (DPairOf opFC nameFC n !(walkTerm r))
-    walkStep WalkAll (ICoerced fc t) = ICoerced fc <$> walkTerm t
-    walkStep WalkAll (IBindHere fc m t) = IBindHere fc m <$> walkTerm t
-    walkStep WalkAll (IAs fc nameFC side nm t) = IAs fc nameFC side nm <$> walkTerm t
-    walkStep WalkAll (IMustUnify fc r t) = IMustUnify fc r <$> walkTerm t
-    walkStep WalkAll (IQuote fc t) = IQuote fc <$> walkTerm t
-    walkStep WalkAll (IQuoteDecl fc ds) = IQuoteDecl fc <$> walkDecls ds
-    walkStep WalkAll (IUnifyLog fc lvl t) = IUnifyLog fc lvl <$> walkTerm t
-    walkStep WalkAll (IWithUnambigNames fc ns t) = IWithUnambigNames fc ns <$> walkTerm t
-    walkStep _ tm = pure tm
+    walkStep : RawImp -> Core RawImp
+    walkStep (IPi fc rig p n arg ret) = case mode of
+      WalkAll => pure $ IPi fc rig !(PiInfo.traverse walkTerm p) n !(walkTerm arg) !(walkTerm ret)
+      WalkRHS => pure $ IPi fc rig p n !(walkTerm arg) !(walkTerm ret)
+    walkStep (ILam fc rig p n arg sc) = case mode of
+      WalkAll => pure $ ILam fc rig !(PiInfo.traverse walkTerm p) n !(walkTerm arg) !(walkTerm sc)
+      WalkRHS => pure $ ILam fc rig p n !(walkTerm arg) !(walkTerm sc)
+    walkStep (ILet fc lhsFC rig n ty val sc) = pure $ ILet fc lhsFC rig n !(walkTerm ty) !(walkTerm val) !(walkTerm sc)
+    walkStep (ICase fc opts sc ty cs) = pure $ ICase fc opts !(walkTerm sc) !(walkTerm ty) !(traverse walkClause cs)
+    walkStep (ILocal fc ds sc) = pure $ ILocal fc !(walkDecls ds) !(walkTerm sc)
+    walkStep (IUpdate fc ds sc) = pure $ IUpdate fc !(traverse walkUpdate ds) !(walkTerm sc)
+    walkStep (IApp fc f a) = pure $ IApp fc !(walkTerm f) !(walkTerm a)
+    walkStep (IAutoApp fc f a) = pure $ IAutoApp fc !(walkTerm f) !(walkTerm a)
+    walkStep (INamedApp fc f n a) = pure $ INamedApp fc !(walkTerm f) n !(walkTerm a)
+    walkStep (IRewrite fc f a) = pure $ IRewrite fc !(walkTerm f) !(walkTerm a)
+    walkStep (IDelayed fc r t) = IDelayed fc r <$> walkTerm t
+    walkStep (IDelay fc t) = IDelay fc <$> walkTerm t
+    walkStep (IForce fc t) = IForce fc <$> walkTerm t
+    walkStep tm = case mode of
+      WalkRHS => pure tm
+      WalkAll => case tm of
+        IWithApp fc f a => pure $ IWithApp fc !(walkTerm f) !(walkTerm a)
+        IAlternative fc at as => pure $ IAlternative fc !(walkAlt at) !(traverse walkTerm as)
+        ITypeOrValue fc (PairOf l r) => pure $ ITypeOrValue fc (PairOf !(walkTerm l) !(walkTerm r))
+        ITypeOrValue fc (DPairOf opFC nameFC n r) => pure $ ITypeOrValue fc (DPairOf opFC nameFC n !(walkTerm r))
+        ICoerced fc t => ICoerced fc <$> walkTerm t
+        IBindHere fc m t => IBindHere fc m <$> walkTerm t
+        IAs fc nameFC side nm t => IAs fc nameFC side nm <$> walkTerm t
+        IMustUnify fc r t => IMustUnify fc r <$> walkTerm t
+        IQuote fc t => IQuote fc <$> walkTerm t
+        IQuoteDecl fc ds => IQuoteDecl fc <$> walkDecls ds
+        IUnifyLog fc lvl t => IUnifyLog fc lvl <$> walkTerm t
+        IWithUnambigNames fc ns t => IWithUnambigNames fc ns <$> walkTerm t
+        other => pure other
 
     export
     walkTerm : RawImp -> Core RawImp
     walkTerm tm = case !(hit tm) of
       Just tm' => pure tm'
-      Nothing => walkStep mode tm
+      Nothing => walkStep tm

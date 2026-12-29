@@ -12,6 +12,7 @@ import Core.UnifyState
 import Core.Value
 
 import Libraries.Data.IntMap
+import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf
@@ -101,6 +102,11 @@ data HoleUse = TakesUse | TakesNone
 holeUseOf : RigCount -> HoleUse
 holeUseOf used = if isErased used then TakesUse else TakesNone
 
+||| Once one hole or subterm takes a linear variable's use, siblings may not.
+remainingUse : HoleUse -> Bool -> HoleUse
+remainingUse _ True = TakesNone
+remainingUse u False = u
+
 mutual
   updateHoleUsageArgs : {0 vars : _} ->
                         {auto c : Ref Ctxt Defs} ->
@@ -111,7 +117,7 @@ mutual
   updateHoleUsageArgs useInHole var zs [] = pure False
   updateHoleUsageArgs useInHole var zs (a :: as)
       = do h <- updateHoleUsage useInHole var zs a
-           h' <- updateHoleUsageArgs useInHole var zs as
+           h' <- updateHoleUsageArgs (remainingUse useInHole h) var zs as
            pure (h || h')
 
   -- The assumption here is that hole types are abstracted over the entire
@@ -133,13 +139,16 @@ mutual
                    let c' = case useInHole of
                                  TakesUse => if isErased c then erased else linear
                                  TakesNone => erased
-                   pure (True, Bind bfc nm (Pi fc' c' e ty) scty)
+                   let taken = case useInHole of
+                                    TakesUse => not (isErased c)
+                                    TakesNone => True
+                   pure (taken, Bind bfc nm (Pi fc' c' e ty) scty)
            else do (matched, scty) <- updateHoleType useInHole var zs sc as
                    let c' = if elem v (map varIdx zs) then erased else c
                    pure (matched, Bind bfc nm (Pi fc' c' e ty) scty)
   updateHoleType useInHole var zs (Bind bfc nm (Pi fc' c e ty) sc) (a :: as)
       = do h <- updateHoleUsage TakesNone var zs a
-           (matched, scty) <- updateHoleType useInHole var zs sc as
+           (matched, scty) <- updateHoleType (remainingUse useInHole h) var zs sc as
            pure (h || matched, Bind bfc nm (Pi fc' c e ty) scty)
   updateHoleType useInHole var zs ty as
       = do h <- updateHoleUsageArgs TakesNone var zs as
@@ -153,7 +162,7 @@ mutual
                     Term vars -> Core Bool
   updateHoleUsage useInHole (MkVar var) zs (Bind _ _ (Let _ _ val _) sc)
       = do h <- updateHoleUsage useInHole (MkVar var) zs val
-           h' <- updateHoleUsage useInHole (MkVar (Later var)) (map weaken zs) sc
+           h' <- updateHoleUsage (remainingUse useInHole h) (MkVar (Later var)) (map weaken zs) sc
            pure (h || h')
   updateHoleUsage useInHole (MkVar var) zs (Bind _ n b sc)
       = updateHoleUsage useInHole (MkVar (Later var)) (map weaken zs) sc
@@ -178,7 +187,7 @@ mutual
                 _ => updateHoleUsageArgs useInHole var zs args
   updateHoleUsage useInHole var zs (As _ _ a p)
       = do h <- updateHoleUsage useInHole var zs a
-           h' <- updateHoleUsage useInHole var zs p
+           h' <- updateHoleUsage (remainingUse useInHole h) var zs p
            pure (h || h')
   updateHoleUsage useInHole var zs (TDelayed _ _ t)
       = updateHoleUsage useInHole var zs t
@@ -493,10 +502,9 @@ mutual
                                     else pure (PMDef info args (LiveBody tree cs))
              _ => rebuilt revised info checked
            atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
-           freshTree <- case body of
-                             PMDef _ _ b => treeOf b
-                             _ => pure tree
-           let freshRefs = NameMap.toList (CaseTree.addRefs atotal empty freshTree)
+           freshRefs <- case body of
+                             PMDef _ _ b => NameMap.toList . CaseTree.addRefs atotal NameMap.empty <$> treeOf b
+                             _ => pure (NameMap.toList (CaseTree.addRefs atotal NameMap.empty tree))
            ignore $ addDef (Resolved idx) ({ definition := body, refersToM := Just freshRefs } revised)
            bumpEpoch
            logTerm "quantity" 5 ("New type of " ++ show def.fullname) ty
@@ -655,12 +663,12 @@ expectConv fc env got exp
                                             !(quoteCleared defs env exp))
 
 checkBinderUse : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
-                 FC -> Name -> (binderRig, rig, used : RigCount) ->
-                 Usage (nm :: vars) -> Term (nm :: vars) -> Core ()
-checkBinderUse fc x binderRig rig used scUses sc
+                 FC -> Name -> (binderRig, rig : RigCount) -> (affine : Bool) ->
+                 (used : RigCount) -> Usage (nm :: vars) -> Term (nm :: vars) -> Core ()
+checkBinderUse fc x binderRig rig affine used scUses sc
     = when (not (isErased rig) && isLinear binderRig && not (isLinear used)) $ do
-        found <- if isErased used then holeMentions first sc else pure False
-        unless found $ throw (LinearUsed fc (usesNamed used first scUses) x)
+        let okZero = isErased used && (affine || !(holeMentions first sc))
+        unless okZero $ throw (LinearUsed fc (usesNamed used first scUses) x)
 
 weakenGlued : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
               Env Term (x :: vars) -> Glued vars -> Core (Glued (x :: vars))
@@ -681,7 +689,7 @@ mutual
            case undotQTT fty of
                 NBind _ _ (Pi _ q _ dom) sc => do
                   -- Always check argument against its Pi domain, even at Rig0.
-                  (argUses, argObs) <- checkQTT visiting (rig |*| q) env arg (GlueClosure env dom)
+                  (argUses, argObs) <- checkQTT visiting Z (rig |*| q) env arg (GlueClosure env dom)
                   cod <- applyScope defs sc (toClosure defaultOpts env arg)
                   (res, restUses, restObs) <- elimSpineQTT visiting rig env afc cod rest
                   pure (res, interleave argUses restUses, argObs ++ restObs)
@@ -689,16 +697,19 @@ mutual
                   throw (NotFunctionType afc env !(quoteCleared defs env other))
 
   checkQTT : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-             IntMap () -> RigCount -> Env Term vars -> Term vars -> Glued vars ->
+             IntMap () -> (ambient : Nat) -> RigCount -> Env Term vars -> Term vars -> Glued vars ->
              Core (Usage vars, List TypeObligation)
-  checkQTT _ _ _ (Erased _ Placeholder) _ = pure ([], [])
-  checkQTT _ _ _ (Erased _ Impossible) _ = pure ([], [])
-  checkQTT visiting _ env (Erased _ (Dotted t)) exp
-      = checkQTT visiting erased env t exp
-  checkQTT visiting rig env (Bind fc x (Lam lfc q info dom) sc) exp
+  checkQTT _ _ _ _ (Erased _ Placeholder) _ = pure ([], [])
+  checkQTT _ _ _ _ (Erased _ Impossible) _ = pure ([], [])
+  checkQTT visiting ambient _ env (Erased _ (Dotted t)) exp
+      = checkQTT visiting ambient erased env t exp
+  checkQTT visiting ambient rig env (Bind fc x (Lam lfc q info dom) sc) exp
       = do defs <- get Ctxt
            let bodyRig = if isErased rig then erased else linear
            let env0 = if rig == top then eraseLinear env else env
+           let (affine, innerAmb) = case ambient of
+                                         S k => (True, k)
+                                         Z => (False, Z)
            (pq, pdomTm, domObs, bodyEnv, bodyExp) <-
              case exp of
                GlueTerm _ (Bind _ _ (Pi _ pq _ pdom) psc) =>
@@ -724,9 +735,9 @@ mutual
                            throw (CantConvert lfc (gamma defs) env
                                               (Bind fc x (Lam lfc q info dom) sc)
                                               !(quoteCleared defs env other))
-           (scUses, scObs) <- checkQTT visiting bodyRig bodyEnv sc bodyExp
+           (scUses, scObs) <- checkQTT visiting innerAmb bodyRig bodyEnv sc bodyExp
            let (usedIn, usedOut) = closeScope scUses
-           checkBinderUse fc x pq bodyRig usedIn scUses sc
+           checkBinderUse fc x pq bodyRig affine usedIn scUses sc
            pure (usedOut, domObs ++ scObs)
     where
       checkDom : Defs -> Term vars -> Glued vars -> Core (List TypeObligation)
@@ -735,31 +746,34 @@ mutual
         (_, _, dObs1) <- synthQTT visiting erased env d
         dObs2 <- expectConv lfc env !(nf defs env d) !(getNF pdom)
         pure (dObs1 ++ dObs2)
-  checkQTT visiting rig env (Bind fc x (Let lfc q val ty) sc) exp
-      = do (_, tyObs) <- checkQTT visiting erased env ty (gType lfc (MN (known Ktop) 0))
-           (valUses, valObs) <- checkQTT visiting (rig |*| evaluatedOnce q) env val (gnf env ty)
+  checkQTT visiting ambient rig env (Bind fc x (Let lfc q val ty) sc) exp
+      = do (_, tyObs) <- checkQTT visiting Z erased env ty (gType lfc (MN (known Ktop) 0))
+           (valUses, valObs) <- checkQTT visiting Z (rig |*| evaluatedOnce q) env val (gnf env ty)
            let letQ = letQuantity env q valUses
            let bEnv = Let lfc letQ val ty :: env
+           let (affine, innerAmb) = case ambient of
+                                         S k => (True, k)
+                                         Z => (False, Z)
            bodyExp <- weakenGlued bEnv exp
-           (scUses, scObs) <- checkQTT visiting rig bEnv sc bodyExp
+           (scUses, scObs) <- checkQTT visiting innerAmb rig bEnv sc bodyExp
            let (usedIn, usedOut) = closeScope scUses
-           checkBinderUse fc x letQ rig usedIn scUses sc
+           checkBinderUse fc x letQ rig affine usedIn scUses sc
            pure (interleave valUses usedOut, tyObs ++ valObs ++ scObs)
-  checkQTT visiting rig env tm@(TDelay fc d ty val) exp
+  checkQTT visiting _ rig env tm@(TDelay fc d ty val) exp
       = do expNF <- getNF exp
            case undotQTT expNF of
                 NDelayed _ r inner =>
                   if compatible d.reason r
-                     then do (_, tyObs1) <- checkQTT visiting erased env ty (gType fc (MN (known Ktop) 0))
+                     then do (_, tyObs1) <- checkQTT visiting Z erased env ty (gType fc (MN (known Ktop) 0))
                              tyObs2 <- expectConv fc env !(nf !(get Ctxt) env ty) inner
-                             (valUses, valObs) <- checkQTT visiting rig env val (glueBack env inner)
+                             (valUses, valObs) <- checkQTT visiting Z rig env val (glueBack env inner)
                              pure (valUses, tyObs1 ++ tyObs2 ++ valObs)
                      else do defs <- get Ctxt
                              throw (CantConvert fc (gamma defs) env tm !(quoteCleared defs env expNF))
                 _ => do (got, uses, obs1) <- synthQTT visiting rig env tm
                         obs2 <- expectConv fc env !(getNF got) expNF
                         pure (uses, obs1 ++ obs2)
-  checkQTT visiting rig env tm exp
+  checkQTT visiting _ rig env tm exp
       = do (got, uses, obs1) <- synthQTT visiting rig env tm
            obs2 <- expectConv (getLoc tm) env !(getNF got) !(getNF exp)
            pure (uses, obs1 ++ obs2)
@@ -784,11 +798,11 @@ mutual
   synthQTT _ _ _ (TType fc _)
       = pure (gType fc (MN (known Ktop) 0), [], [])
   synthQTT visiting rig env (TDelayed fc _ ty)
-      = do (_, obs) <- checkQTT visiting rig env ty (gType fc (MN (known Ktop) 0))
-           pure (gType fc (MN (known Ktop) 0), [], obs)
+      = do (u, obs) <- checkQTT visiting Z rig env ty (gType fc (MN (known Ktop) 0))
+           pure (gType fc (MN (known Ktop) 0), u, obs)
   synthQTT visiting rig env (TDelay fc d ty val)
-      = do (_, tyObs) <- checkQTT visiting erased env ty (gType fc (MN (known Ktop) 0))
-           (valUses, valObs) <- checkQTT visiting rig env val (gnf env ty)
+      = do (_, tyObs) <- checkQTT visiting Z erased env ty (gType fc (MN (known Ktop) 0))
+           (valUses, valObs) <- checkQTT visiting Z rig env val (gnf env ty)
            pure (gnf env (TDelayed fc d.reason ty), valUses, tyObs ++ valObs)
   synthQTT visiting rig env (TForce fc r val)
       = do (gty, uses, obs) <- synthQTT visiting rig env val
@@ -827,49 +841,49 @@ mutual
                                             (map (fc,) args)
            pure (glueBack env res, uses, obs)
   synthQTT visiting rig env (Bind fc x (Pi pfc q info dom) sc)
-      = do (_, dObs) <- checkQTT visiting (rig |*| q) env dom (gType pfc (MN (known Ktop) 0))
+      = do (_, dObs) <- checkQTT visiting Z (rig |*| q) env dom (gType pfc (MN (known Ktop) 0))
            let scRig = if isErased rig then erased else top
            let bEnv = Pi pfc q info dom :: env
-           (_, scObs) <- checkQTT visiting scRig bEnv sc (gType fc (MN (known Ktop) 0))
+           (_, scObs) <- checkQTT visiting Z scRig bEnv sc (gType fc (MN (known Ktop) 0))
            pure (gType fc (MN (known Ktop) 0), [], dObs ++ scObs)
   synthQTT visiting rig env (Bind fc x (PVTy pfc q dom) sc)
-      = do (_, dObs) <- checkQTT visiting erased env dom (gType pfc (MN (known Ktop) 0))
-           (_, scObs) <- checkQTT visiting erased (PVTy pfc q dom :: env) sc (gType fc (MN (known Ktop) 0))
+      = do (_, dObs) <- checkQTT visiting Z erased env dom (gType pfc (MN (known Ktop) 0))
+           (_, scObs) <- checkQTT visiting Z erased (PVTy pfc q dom :: env) sc (gType fc (MN (known Ktop) 0))
            pure (gType fc (MN (known Ktop) 0), [], dObs ++ scObs)
   synthQTT visiting rig env (Bind fc x (PVar pfc q info dom) sc)
-      = do (_, dObs) <- checkQTT visiting erased env dom (gType pfc (MN (known Ktop) 0))
+      = do (_, dObs) <- checkQTT visiting Z erased env dom (gType pfc (MN (known Ktop) 0))
            (scTy, scUses, scObs) <- synthQTT visiting rig (PVar pfc q info dom :: env) sc
            let (_, usedOut) = closeScope scUses
            scTyTm <- getTerm scTy
            pure (gnf env (Bind fc x (PVTy pfc q dom) scTyTm), usedOut, dObs ++ scObs)
   synthQTT visiting rig env (Bind fc x (Lam lfc q info dom) sc)
-      = do (_, dObs) <- checkQTT visiting erased env dom (gType lfc (MN (known Ktop) 0))
+      = do (_, dObs) <- checkQTT visiting Z erased env dom (gType lfc (MN (known Ktop) 0))
            let bodyRig = if isErased rig then erased else linear
            let env0 = if rig == top then eraseLinear env else env
            let bEnv = Lam lfc q info dom :: env0
            (scTy, scUses, scObs) <- synthQTT visiting bodyRig bEnv sc
            let (usedIn, usedOut) = closeScope scUses
-           checkBinderUse fc x q bodyRig usedIn scUses sc
+           checkBinderUse fc x q bodyRig False usedIn scUses sc
            scTyTm <- getTerm scTy
            pure (gnf env (Bind fc x (Pi lfc q info dom) scTyTm), usedOut, dObs ++ scObs)
   synthQTT visiting rig env (Bind fc x (Let lfc q val ty) sc)
-      = do (_, tyObs) <- checkQTT visiting erased env ty (gType lfc (MN (known Ktop) 0))
-           (valUses, valObs) <- checkQTT visiting (rig |*| evaluatedOnce q) env val (gnf env ty)
+      = do (_, tyObs) <- checkQTT visiting Z erased env ty (gType lfc (MN (known Ktop) 0))
+           (valUses, valObs) <- checkQTT visiting Z (rig |*| evaluatedOnce q) env val (gnf env ty)
            let letQ = letQuantity env q valUses
            let bEnv = Let lfc letQ val ty :: env
            (scTy, scUses, scObs) <- synthQTT visiting rig bEnv sc
            let (usedIn, usedOut) = closeScope scUses
-           checkBinderUse fc x letQ rig usedIn scUses sc
+           checkBinderUse fc x letQ rig False usedIn scUses sc
            scTyTm <- getTerm scTy
            pure (gnf env (Bind fc x (Let lfc letQ val ty) scTyTm), interleave valUses usedOut, tyObs ++ valObs ++ scObs)
   synthQTT visiting rig env (Bind fc x (PLet lfc q val ty) sc)
-      = do (_, tyObs) <- checkQTT visiting erased env ty (gType lfc (MN (known Ktop) 0))
-           (valUses, valObs) <- checkQTT visiting (rig |*| evaluatedOnce q) env val (gnf env ty)
+      = do (_, tyObs) <- checkQTT visiting Z erased env ty (gType lfc (MN (known Ktop) 0))
+           (valUses, valObs) <- checkQTT visiting Z (rig |*| evaluatedOnce q) env val (gnf env ty)
            let letQ = letQuantity env q valUses
            let bEnv = PLet lfc letQ val ty :: env
            (scTy, scUses, scObs) <- synthQTT visiting rig bEnv sc
            let (usedIn, usedOut) = closeScope scUses
-           checkBinderUse fc x letQ rig usedIn scUses sc
+           checkBinderUse fc x letQ rig False usedIn scUses sc
            scTyTm <- getTerm scTy
            pure (gnf env (Bind fc x (PLet lfc letQ val ty) scTyTm), interleave valUses usedOut, tyObs ++ valObs ++ scObs)
   synthQTT visiting rig env (As _ _ as pat)
@@ -886,8 +900,8 @@ mutual
 export
 checkSolutionQTT : {auto c : Ref Ctxt Defs} ->
                    {auto u : Ref UST UState} ->
-                   FC -> RigCount ->
+                   FC -> RigCount -> (ambient : Nat) ->
                    (rhs : ClosedTerm) -> (expectedTy : ClosedTerm) ->
                    Core (List TypeObligation)
-checkSolutionQTT fc rig rhs expectedTy
-    = snd <$> checkQTT IntMap.empty rig Env.empty rhs (gnf Env.empty expectedTy)
+checkSolutionQTT fc rig ambient rhs expectedTy
+    = snd <$> checkQTT IntMap.empty ambient rig Env.empty rhs (gnf Env.empty expectedTy)

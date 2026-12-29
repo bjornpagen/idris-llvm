@@ -285,6 +285,8 @@ record UState where
   -- Monotonic ticket-validity epoch bumped on every UST or tracked hole mutation
   -- (including addNoSolve, clearGuesses, closeDots, constraint and entry edits).
   epoch : Int
+  -- Number of ambient environment binders wrapped around each open entry.
+  ambientVars : IntMap Nat
 
 export
 initUState : UState
@@ -304,6 +306,7 @@ initUState = MkUState
   , waits = UnionFind.empty
   , solvedCount = 0
   , epoch = 0
+  , ambientVars = IntMap.empty
   }
 
 ||| Current monotonic solver epoch used to bind solution tickets.
@@ -515,14 +518,16 @@ export
 clearGuesses : {auto u : Ref UST UState} -> Core ()
 clearGuesses = update UST $ \ust =>
     { holes := ust.holes, delayedHoles := ust.delayedHoles, nextName := ust.nextName, blockOrdinals := ust.blockOrdinals,
-      nextConstraint := ust.nextConstraint, solvedCount := ust.solvedCount, epoch := ust.epoch + 1 } initUState
+      nextConstraint := ust.nextConstraint, solvedCount := ust.solvedCount, epoch := ust.epoch + 1,
+      ambientVars := ust.ambientVars } initUState
 
 -- Delete an unknown from all hole tables in `UState`.
 dropHoleTables : Int -> UState -> UState
 dropHoleTables n
     = { holes $= delete n,
         currentHoles $= delete n,
-        openDots $= map (n ::) }
+        openDots $= map (n ::),
+        ambientVars $= delete n }
 
 ||| A hole solved: every search its class holds back is retried.
 export
@@ -698,11 +703,13 @@ registerEntry kind bind nocyc fc rig env n ty def
          let gdef = { noCycles := nocyc }
                       (newDef fc n rig Scope.empty hty (specified Public) def)
          idx <- addDef n gdef
+         let ambCount = length env
          case kind of
               HoleEntry => update UST { holes $= insert idx (fc, n), openDots $= map (idx ::),
-                                        currentHoles $= insert idx (fc, n), epoch $= (+ 1) }
+                                        currentHoles $= insert idx (fc, n),
+                                        ambientVars $= insert idx ambCount, epoch $= (+ 1) }
               GuessEntry => update UST { guesses $= insertReady idx (fc, n), openDots $= map (idx ::),
-                                         epoch $= (+ 1) }
+                                         ambientVars $= insert idx ambCount, epoch $= (+ 1) }
          pure (idx, hty, Meta fc n idx (scopeArgs bind fc env))
 
 -- Create a new metavariable with the given name and return type,
@@ -829,7 +836,9 @@ putBack : {auto c : Ref Ctxt Defs} ->
           {auto u : Ref UST UState} ->
           Ledger ts -> Moment ts -> Core ()
 putBack ledger at
-    = do put UST at.atUnify
+    = do curEpoch <- epoch <$> get UST
+         let nextEpoch = max curEpoch at.atUnify.epoch + 1
+         put UST ({ epoch := nextEpoch } at.atUnify)
          put Ctxt at.atCtxt
          writeBack ledger at.atRefs
   where

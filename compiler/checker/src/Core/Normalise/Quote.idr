@@ -10,6 +10,7 @@ import Core.Normalise.Run
 import Core.Value
 
 import Libraries.Data.List.SizeOf
+import Libraries.Data.NatSet
 
 %default covering
 
@@ -193,3 +194,67 @@ export
 abstractedBy : {auto c : Ref Ctxt Defs} ->
            Defs -> Nat -> ClosedTerm -> Core (Abstracted Scope.empty)
 abstractedBy defs n tm = abstractedIn n defs Env.empty tm
+
+||| Why a binder in a frozen checked telescope is absent at runtime.
+public export
+data EraseReason
+  = KeptRuntime
+  | DeclaredZero
+  | UnusedLinear
+  | ErasedByType
+
+public export
+Eq EraseReason where
+  KeptRuntime == KeptRuntime = True
+  DeclaredZero == DeclaredZero = True
+  UnusedLinear == UnusedLinear = True
+  ErasedByType == ErasedByType = True
+  _ == _ = False
+
+||| One frozen checked Pi telescope carrying declared domains, quantities,
+||| erased reasons, and final codomain for downstream lowering.
+public export
+data CheckedTelescope : Scoped where
+  CheckedReturn : (cod : Term vars) -> CheckedTelescope vars
+  CheckedBind   : (fc : FC) -> (x : Name) -> (pfc : FC) ->
+                  (rig : RigCount) -> (info : PiInfo (Term vars)) ->
+                  (dom : Term vars) -> (reason : EraseReason) ->
+                  CheckedTelescope (x :: vars) -> CheckedTelescope vars
+
+reasonOf : RigCount -> Nat -> NatSet -> Term vars -> EraseReason
+reasonOf q idx erased dom
+    = if isErased q then DeclaredZero
+      else if NatSet.elem idx erased then UnusedLinear
+      else case dom of
+                TType {} => ErasedByType
+                _ => KeptRuntime
+
+checkedFromNF : {auto c : Ref Ctxt Defs} ->
+                {0 bound, vars : Scope} ->
+                Nat -> NatSet -> Defs -> SizeOf bound -> Env Term vars -> NF vars ->
+                Core (CheckedTelescope (bound ++ vars))
+checkedFromNF idx erased defs sz env (NBind fc x (Pi pfc c p dom) sc)
+    = do scNF <- applyScope defs sc (toClosure defaultOpts env (Ref fc Bound (levelName (cast (size sz)))))
+         sc' <- checkedFromNF (S idx) erased defs (suc sz) env scNF
+         p' <- quotePi defs env ReturnsReducing sz p
+         dom' <- quoteArg defs env ReturnsReducing sz (toSharedLets dom)
+         pure (CheckedBind fc x pfc c p' dom' (reasonOf c idx erased dom') sc')
+checkedFromNF _ _ defs sz env ty
+    = CheckedReturn <$> quoteNF defs env ReturnsReducing sz (partsShareLets ty)
+
+checkedIn : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
+            Nat -> NatSet -> Defs -> Env Term vars -> Term vars ->
+            Core (CheckedTelescope vars)
+checkedIn idx erased defs env (Bind fc x b@(Pi pfc c p dom) sc)
+    = do sc' <- checkedIn (S idx) erased defs (b :: env) sc
+         p' <- traverse (\t => quoteCleared defs env (toClosure defaultOpts env t)) p
+         pure (CheckedBind fc x pfc c p' dom (reasonOf c idx erased dom) sc')
+checkedIn idx erased defs env tm
+    = checkedFromNF idx erased defs zero env !(nf defs env tm)
+
+||| Freeze a checked definition's Pi telescope with declared domains,
+||| quantities, and erased reasons derived from `def.type` and `def.eraseArgs`.
+export
+checkedTelescope : {auto c : Ref Ctxt Defs} ->
+                   Defs -> GlobalDef -> Core (CheckedTelescope Scope.empty)
+checkedTelescope defs def = checkedIn Z def.eraseArgs defs Env.empty def.type

@@ -2,13 +2,17 @@
 -- Copyright (c) 2020 Edwin Brady
 module Core.Termination
 
+import Core.Case.CaseTree
 import Core.Context.Log
+import Core.Env
 
 import Core.Termination.CallGraph
 import Core.Termination.Positivity
 import Core.Termination.References
 import Core.Termination.SizeChange
 
+import Data.List
+import Data.Maybe
 import Libraries.Data.NameMap
 
 %default covering
@@ -98,3 +102,190 @@ checkTotal loc n_in
          case definition def of
               TCon {} => checkPositive loc (Resolved idx)
               _ => checkTerminating loc (Resolved idx)
+
+||| Result of checking whether a closed proof dependency closure is
+||| predicatively universe-stratified (no `Type : Type` or universe cycles).
+public export
+data UniverseStratification
+  = Stratified
+  | Unstratified String
+
+public export
+Eq UniverseStratification where
+  Stratified == Stratified = True
+  Unstratified a == Unstratified b = a == b
+  _ == _ = False
+
+-- Collect strict universe constraints `u < v` across a closed proof closure
+-- without changing source conversion rules.
+record UnivGraph where
+  constructor MkUnivGraph
+  edges : NameMap (List Name)
+  visited : NameMap ()
+
+topUniv : Name
+topUniv = MN (known Ktop) 0
+
+addUnivEdge : Name -> Name -> UnivGraph -> Either String UnivGraph
+addUnivEdge u v g =
+  if u == topUniv || v == topUniv
+     then Left ("Impredicative top universe constraint: " ++ show u ++ " < " ++ show v)
+     else if u == v
+             then Left ("Self-referential universe constraint: " ++ show u ++ " < " ++ show v)
+             else let prev = fromMaybe [] (lookup u g.edges)
+                      edges' = if v `elem` prev then g.edges else insert u (v :: prev) g.edges
+                  in Right ({ edges := edges' } g)
+
+foldlEither : Foldable t => (a -> b -> Either e a) -> a -> t b -> Either e a
+foldlEither f acc xs = foldl (\m, x => m >>= \a => f a x) (Right acc) xs
+
+foldlEitherC : Foldable t => (a -> b -> Core (Either e a)) -> a -> t b -> Core (Either e a)
+foldlEitherC f acc xs = foldlC (\m, x => case m of { Left e => pure (Left e); Right a => f a x }) (Right acc) xs
+
+recordUnivsIn : (target : Name) -> Term vars -> UnivGraph -> Either String UnivGraph
+recordUnivsIn target (TType _ u) g = addUnivEdge u target g
+recordUnivsIn target (Meta _ _ _ args) g = foldlEither (\acc, a => recordUnivsIn target a acc) g args
+recordUnivsIn target (Bind _ _ b sc) g
+    = do g1 <- foldlEither (\acc, t => recordUnivsIn target t acc) g b
+         recordUnivsIn target sc g1
+recordUnivsIn target (App _ f a) g = recordUnivsIn target f g >>= recordUnivsIn target a
+recordUnivsIn target (As _ _ a p) g = recordUnivsIn target a g >>= recordUnivsIn target p
+recordUnivsIn target (TDelayed _ _ t) g = recordUnivsIn target t g
+recordUnivsIn target (TDelay _ _ ty t) g = recordUnivsIn target ty g >>= recordUnivsIn target t
+recordUnivsIn target (TForce _ _ t) g = recordUnivsIn target t g
+recordUnivsIn target (Erased _ (Dotted t)) g = recordUnivsIn target t g
+recordUnivsIn _ _ g = Right g
+
+peelCodomain : Term vars -> Maybe Name
+peelCodomain (Bind _ _ (Pi {}) sc) = peelCodomain sc
+peelCodomain (TType _ u) = Just u
+peelCodomain _ = Nothing
+
+checkDomains : Name -> Term vars -> UnivGraph -> Either String UnivGraph
+checkDomains target (Bind _ _ (Pi _ _ _ dom) sc) g
+    = recordUnivsIn target dom g >>= checkDomains target sc
+checkDomains _ _ g = Right g
+
+collectSpine : List (Term vars) -> Term vars -> (Term vars, List (Term vars))
+collectSpine acc (App _ f a) = collectSpine (a :: acc) f
+collectSpine acc hd = (hd, acc)
+
+walkTermUniv : {auto c : Ref Ctxt Defs} -> UnivGraph -> Term vars -> Core (Either String UnivGraph)
+walkTermUniv g tm@(App _ _ _) = do
+  let (hd, args) = collectSpine [] tm
+  Right g1 <- case hd of
+                   Ref _ _ fn => do
+                     Just fnDef <- lookupReached fn | Nothing => pure (Right g)
+                     pure (matchSpine fnDef.type args g)
+                   _ => walkTermUniv g hd
+    | Left err => pure (Left err)
+  foldlEitherC walkTermUniv g1 args
+  where
+    matchSpine : {0 ws : Scope} -> Term ws -> List (Term vars) -> UnivGraph -> Either String UnivGraph
+    matchSpine (Bind _ _ (Pi _ _ _ (TType _ v)) sc) (a :: as) acc
+        = recordUnivsIn v a acc >>= matchSpine sc as
+    matchSpine (Bind _ _ (Pi {}) sc) (_ :: as) acc = matchSpine sc as
+    matchSpine _ _ acc = Right acc
+walkTermUniv g (Bind _ _ b sc) = do
+  Right g1 <- foldlEitherC walkTermUniv g b | Left err => pure (Left err)
+  walkTermUniv g1 sc
+walkTermUniv g (Meta _ _ _ args) = foldlEitherC walkTermUniv g args
+walkTermUniv g (As _ _ a p) = do
+  Right g1 <- walkTermUniv g a | Left err => pure (Left err)
+  walkTermUniv g1 p
+walkTermUniv g (TDelayed _ _ t) = walkTermUniv g t
+walkTermUniv g (TDelay _ _ ty t) = do
+  Right g1 <- walkTermUniv g ty | Left err => pure (Left err)
+  walkTermUniv g1 t
+walkTermUniv g (TForce _ _ t) = walkTermUniv g t
+walkTermUniv g (Erased _ (Dotted t)) = walkTermUniv g t
+walkTermUniv g _ = pure (Right g)
+
+hasUnivCycle : NameMap (List Name) -> Either String ()
+hasUnivCycle edgeMap = map (const ()) (dfsList empty empty (keys edgeMap))
+  where
+    mutual
+      dfsList : NameMap () -> NameMap () -> List Name -> Either String (NameMap ())
+      dfsList _ done [] = Right done
+      dfsList visiting done (x :: xs) = do
+        done' <- dfsNode visiting done x
+        dfsList visiting done' xs
+
+      dfsNode : NameMap () -> NameMap () -> Name -> Either String (NameMap ())
+      dfsNode visiting done u =
+        if isJust (lookup u visiting)
+           then Left ("Cyclic universe constraint at " ++ show u)
+           else if isJust (lookup u done)
+                   then Right done
+                   else do
+                     let nexts = fromMaybe [] (lookup u edgeMap)
+                     done' <- dfsList (insert u () visiting) done nexts
+                     Right (insert u () done')
+
+||| Fail-closed universe stratification check over the transitive dependency
+||| closure of `roots`. Does not alter `Convert` or claim the unstratified
+||| surface theory is consistent.
+export
+checkProofStratified : {auto c : Ref Ctxt Defs} ->
+                       List Name -> Core UniverseStratification
+checkProofStratified roots = do
+  atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
+  res <- walkDefs atotal (MkUnivGraph empty empty) roots
+  pure $ case res of
+              Left err => Unstratified err
+              Right g => case hasUnivCycle g.edges of
+                              Left err => Unstratified err
+                              Right () => Stratified
+  where
+    walkDefs : Name -> UnivGraph -> List Name -> Core (Either String UnivGraph)
+    walkDefs _ g [] = pure (Right g)
+    walkDefs atotal g (n :: ns) = do
+      Just def <- lookupReached n | Nothing => walkDefs atotal g ns
+      let key = fullname def
+      if isJust (lookup key g.visited)
+         then walkDefs atotal g ns
+         else if isEscapeHatch def
+                 then pure (Left ("Escape hatch in proof closure: " ++ show key))
+                 else do
+                   let g0 = { visited $= insert key () } g
+                   Right g1 <- walkTermUniv g0 def.type | Left err => pure (Left err)
+                   let tyRefs = keys (getRefs atotal def.type)
+                   case definition def of
+                        None => pure (Left ("Open definition in proof closure: " ++ show key))
+                        Hole {} => pure (Left ("Open hole in proof closure: " ++ show key))
+                        Guess {} => pure (Left ("Open guess in proof closure: " ++ show key))
+                        BySearch {} => pure (Left ("Open search in proof closure: " ++ show key))
+                        Delayed => pure (Left ("Delayed elaboration in proof closure: " ++ show key))
+                        TCon _ _ _ _ _ mcons _ => do
+                          let cons = fromMaybe [] mcons
+                          case peelCodomain def.type of
+                               Nothing => walkDefs atotal g1 (cons ++ tyRefs ++ ns)
+                               Just tUniv => do
+                                 Right g2 <- foldlEitherC (checkCtor tUniv) g1 cons
+                                   | Left err => pure (Left err)
+                                 walkDefs atotal g2 (cons ++ tyRefs ++ ns)
+                        PMDef _ _ body => do
+                          tree <- treeOf body
+                          Right g2 <- walkTreeUniv g1 tree | Left err => pure (Left err)
+                          let bodyRefs = keys (CaseTree.addRefs atotal empty tree)
+                          let storedRefs = map fst (refersTo def)
+                          walkDefs atotal g2 (bodyRefs ++ storedRefs ++ tyRefs ++ ns)
+                        _ => walkDefs atotal g1 (map fst (refersTo def) ++ tyRefs ++ ns)
+      where
+        checkCtor : Name -> UnivGraph -> Name -> Core (Either String UnivGraph)
+        checkCtor tUniv acc cn = do
+          Just cdef <- lookupReached cn | Nothing => pure (Right acc)
+          pure (checkDomains tUniv cdef.type acc)
+
+        walkTreeUniv : {0 args : Scope} -> UnivGraph -> CaseTree args -> Core (Either String UnivGraph)
+        walkTreeUniv acc (STerm _ tm) = walkTermUniv acc tm
+        walkTreeUniv acc (Case _ _ scTy alts) = do
+          Right acc1 <- walkTermUniv acc scTy | Left err => pure (Left err)
+          foldlEitherC walkAlt acc1 alts
+          where
+            walkAlt : UnivGraph -> CaseAlt args -> Core (Either String UnivGraph)
+            walkAlt a (ConCase _ _ _ sc) = walkTreeUniv a sc
+            walkAlt a (DelayCase _ _ sc) = walkTreeUniv a sc
+            walkAlt a (ConstCase _ sc) = walkTreeUniv a sc
+            walkAlt a (DefaultCase sc) = walkTreeUniv a sc
+        walkTreeUniv acc _ = pure (Right acc)
