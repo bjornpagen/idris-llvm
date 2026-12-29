@@ -455,9 +455,15 @@ decideSameInt2 : (args : List Ty) -> (res : Ty) ->
                  ({w : Width} -> {s : Signedness} -> AluTyping op [TInt w s, TInt w s] (TInt w s)) ->
                  Maybe (AluTyping op args res)
 decideSameInt2 [TInt w1 s1, TInt w2 s2] (TInt w3 s3) ctor =
-  case (decEqWidth w1 w2, decEqWidth w1 w3, decEqSignedness s1 s2, decEqSignedness s1 s3) of
-    (Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Just ctor
-    _ => Nothing
+  case decEqWidth w1 w2 of
+    No _ => Nothing
+    Yes Refl => case decEqWidth w1 w3 of
+      No _ => Nothing
+      Yes Refl => case decEqSignedness s1 s2 of
+        No _ => Nothing
+        Yes Refl => case decEqSignedness s1 s3 of
+          No _ => Nothing
+          Yes Refl => Just ctor
 decideSameInt2 _ _ _ = Nothing
 
 public export
@@ -465,9 +471,17 @@ decideSigned2 : (sgn : Signedness) -> (args : List Ty) -> (res : Ty) ->
                 ({w : Width} -> AluTyping op [TInt w sgn, TInt w sgn] (TInt w sgn)) ->
                 Maybe (AluTyping op args res)
 decideSigned2 sgn [TInt w1 s1, TInt w2 s2] (TInt w3 s3) ctor =
-  case (decEqWidth w1 w2, decEqWidth w1 w3, decEqSignedness s1 sgn, decEqSignedness s2 sgn, decEqSignedness s3 sgn) of
-    (Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Just ctor
-    _ => Nothing
+  case decEqWidth w1 w2 of
+    No _ => Nothing
+    Yes Refl => case decEqWidth w1 w3 of
+      No _ => Nothing
+      Yes Refl => case decEqSignedness s1 sgn of
+        No _ => Nothing
+        Yes Refl => case decEqSignedness s2 sgn of
+          No _ => Nothing
+          Yes Refl => case decEqSignedness s3 sgn of
+            No _ => Nothing
+            Yes Refl => Just ctor
 decideSigned2 _ _ _ _ = Nothing
 
 public export
@@ -536,26 +550,59 @@ decideAluByRule RExtract AluExtract _ [TVec n el, TInt _ _] res =
     (Just pos, Just sc, Yes Refl) => Just (ATBin (ABTExtract {pos} {sc}))
     _                             => Nothing
 decideAluByRule RZip op eq [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
-  case (decBoolTrue (n1 > 0), decEq n1 n2, decEq n1 n3, decidePrimScalar e1, decEqTy e1 e2, decEqTy e1 e3) of
-    (Just pos, Yes Refl, Yes Refl, Just sc, Yes Refl, Yes Refl) => Just (ATBin (ABTZip op {ok = eq} {pos} {sc}))
-    _ => Nothing
+  case decBoolTrue (n1 > 0) of
+    Nothing => Nothing
+    Just pos => case decEq n1 n2 of
+      No _ => Nothing
+      Yes Refl => case decEq n1 n3 of
+        No _ => Nothing
+        Yes Refl => case decidePrimScalar e1 of
+          Nothing => Nothing
+          Just sc => case decEqTy e1 e2 of
+            No _ => Nothing
+            Yes Refl => case decEqTy e1 e3 of
+              No _ => Nothing
+              Yes Refl => Just (ATBin (ABTZip op {ok = eq} {pos} {sc}))
 decideAluByRule RFma AluFma _ [t1, t2, t3] res =
-  case (decideArithFloat t1, decEqTy t1 t2, decEqTy t1 t3, decEqTy t1 res) of
-    (Just flt, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTFma {flt}))
-    _ => Nothing
+  case decideArithFloat t1 of
+    Nothing => Nothing
+    Just flt => case decEqTy t1 t2 of
+      No _ => Nothing
+      Yes Refl => case decEqTy t1 t3 of
+        No _ => Nothing
+        Yes Refl => case decEqTy t1 res of
+          No _ => Nothing
+          Yes Refl => Just (ATTernary (ATTFma {flt}))
 decideAluByRule RLop3 (AluLop3 imm) _ [TInt w1 s1, TInt w2 s2, TInt w3 s3] (TInt w4 s4) =
-  case (decEqWidth w1 w2, decEqWidth w1 w3, decEqWidth w1 w4,
-        decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
-    (Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTLop3 {imm}))
-    _ => Nothing
+  case decEqWidth w1 w2 of
+    No _ => Nothing
+    Yes Refl => case decEqWidth w1 w3 of
+      No _ => Nothing
+      Yes Refl => case decEqWidth w1 w4 of
+        No _ => Nothing
+        Yes Refl => case decEqSignedness s1 s2 of
+          No _ => Nothing
+          Yes Refl => case decEqSignedness s1 s3 of
+            No _ => Nothing
+            Yes Refl => case decEqSignedness s1 s4 of
+              No _ => Nothing
+              Yes Refl => Just (ATTernary (ATTLop3 {imm}))
 decideAluByRule RPrmt AluPrmt _ [TInt W32 s1, TInt W32 s2, TInt W32 s3] (TInt W32 s4) =
   case (decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
     (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTPrmt)
     _ => Nothing
 decideAluByRule RInsert AluInsert _ [TVec n el, el', TInt _ _] (TVec n' el'') =
-  case (decBoolTrue (n > 0), decidePrimScalar el, decEq n n', decEqTy el el', decEqTy el el'') of
-    (Just pos, Just sc, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTInsert {pos} {sc}))
-    _ => Nothing
+  case decBoolTrue (n > 0) of
+    Nothing => Nothing
+    Just pos => case decidePrimScalar el of
+      Nothing => Nothing
+      Just sc => case decEq n n' of
+        No _ => Nothing
+        Yes Refl => case decEqTy el el' of
+          No _ => Nothing
+          Yes Refl => case decEqTy el el'' of
+            No _ => Nothing
+            Yes Refl => Just (ATTernary (ATTInsert {pos} {sc}))
 decideAluByRule _ _ _ _ _ = Nothing
 
 public export

@@ -528,13 +528,7 @@ stLookupBuildUnique ((k, v) :: rest) t eq q with (stBuildUnique rest) proof hr
           Refl =>
             trans (stLookupMakeBlack q t') $
             trans (stInsertGoLookup k v tr t' (stBuildUniqueBST rest tr hr) hg q) $
-            ifThenElseEq (k == q) (Just v) (stLookup q tr) (lookupRow q rest)
-              (stLookupBuildUnique rest tr hr q)
-  where
-    0 ifThenElseEq : (b : Bool) -> (x, y, z : Maybe a) -> y = z ->
-                     (if b then x else y) = (if b then x else z)
-    ifThenElseEq True  _ _ _ _   = Refl
-    ifThenElseEq False _ _ _ eqY = eqY
+            cong (\m => if k == q then Just v else m) (stLookupBuildUnique rest tr hr q)
 
 0 lookupRowIn : (xs : List (Nat, a)) -> (k : Nat) -> (v : a) ->
                 lookupRow k xs = Just v -> Elem (k, v) xs
