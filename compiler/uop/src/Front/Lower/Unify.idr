@@ -318,12 +318,12 @@ public export
 ctorEqWitnessesWith : (skipErased : Bool) -> CloseMode -> ClosedTerm -> List (ClosedTerm, ClosedTerm)
 ctorEqWitnessesWith skipErased mode = go 0 []
   where
-    closePair : Nat -> SubstEnv vs [] -> Term vs -> Term vs -> Maybe (ClosedTerm, ClosedTerm)
+    closePair : {0 vs : Scope} -> Nat -> SubstEnv vs [] -> Term vs -> Term vs -> Maybe (ClosedTerm, ClosedTerm)
     closePair d σ@_ lhs rhs = case mode of
       CloseNeutral => [| MkPair (closeNeutral d lhs) (closeNeutral d rhs) |]
       CloseSubst _ => Just (instantiateAll σ lhs, instantiateAll σ rhs)
 
-    witness : Nat -> SubstEnv vs [] -> Term vs -> Maybe (ClosedTerm, ClosedTerm)
+    witness : {0 vs : Scope} -> Nat -> SubstEnv vs [] -> Term vs -> Maybe (ClosedTerm, ClosedTerm)
     witness d σ@_ (App _ (App _ h lhs) rhs) = do
       (Ref _ nt (NS ns n), args) <- pure (unwindApp h) | _ => Nothing
       guard (ns == builtinNS && elem n [knownUN KEqual, knownUN KHomoEq, knownUN KHeteroEq])
@@ -332,7 +332,7 @@ ctorEqWitnessesWith skipErased mode = go 0 []
       closePair d σ lhs rhs
     witness _ _ _ = Nothing
 
-    go : Nat -> SubstEnv vs [] -> Term vs -> List (ClosedTerm, ClosedTerm)
+    go : {0 vs : Scope} -> Nat -> SubstEnv vs [] -> Term vs -> List (ClosedTerm, ClosedTerm)
     go pos σ@_ (Bind _ _ (Pi _ rig _ dom) sc) =
       let v = case mode of
                 CloseNeutral => Erased EmptyFC Placeholder
@@ -422,7 +422,7 @@ natLitConflict n (App _ (Ref _ (DataCon _ _) vn) vArg) =
   else case classifyDataCon vn of
     Just DCS => if n == 0 then True else natLitConflict (n - 1) vArg
     _        => False
-natLitConflict _ _ = False
+natLitConflict _ t = case spineHeadDesc t of Just (Left _) => True; _ => False
 
 -- A rigid contradiction under `ExcludeConstructor` licenses dropping a GADT
 -- branch; `Compat` additionally peels `OfInteger`, compares `Local` indices,
@@ -447,14 +447,16 @@ conflict _ (Erased _ _) _ = False
 conflict _ _ (Erased _ _) = False
 conflict ExcludeConstructor (TDelayed _ r a) (TDelayed _ s b) = r == s && conflict ExcludeConstructor a b
 conflict Compat             (TDelayed _ _ a) (TDelayed _ _ b) = conflict Compat a b
-conflict Compat             (TDelayed {})    (Ref _ (TyCon _) _) = True
-conflict Compat             (Ref _ (TyCon _) _) (TDelayed {})    = True
+conflict Compat             (TDelayed {})    t = case spineHeadDesc t of Just (Left _) => True; _ => False
+conflict Compat             t (TDelayed {})    = case spineHeadDesc t of Just (Left _) => True; _ => False
 conflict d (Bind _ _ (Pi _ _ _ a) b) (Bind _ _ (Pi _ _ _ c) e) = conflict d a c || conflict d b e
 conflict _ (Bind _ _ (Pi {}) _) (Ref _ (DataCon _ _) _) = True
 conflict _ (Ref _ (DataCon _ _) _) (Bind _ _ (Pi {}) _) = True
 conflict _ (Bind _ _ (Pi {}) _) (PrimVal {}) = True
 conflict _ (PrimVal {}) (Bind _ _ (Pi {}) _) = True
 conflict ExcludeConstructor (Bind _ _ (Pi {}) _) (TType {}) = True
+conflict Compat             (Bind _ _ (Pi {}) _) t = isJust (spineHeadDesc t)
+conflict Compat             t (Bind _ _ (Pi {}) _) = isJust (spineHeadDesc t)
 conflict Compat             (Bind _ _ (Lam {}) a) (Bind _ _ (Lam {}) b) = conflict Compat a b
 conflict ExcludeConstructor (Bind _ _ (Lam {}) sc) (Ref _ (TyCon _) n) = maybe False (/= n) (appliedFamily sc)
 conflict ExcludeConstructor (Ref _ (TyCon _) n) (Bind _ _ (Lam {}) sc) = maybe False (/= n) (appliedFamily sc)
@@ -479,8 +481,8 @@ conflict ExcludeConstructor (TType {}) (PrimVal _ (PrT _)) = True
 conflict ExcludeConstructor (PrimVal _ (PrT _)) (TType {}) = True
 conflict _ (PrimVal _ (PrT c)) t = primitiveClash c t
 conflict _ t (PrimVal _ (PrT c)) = primitiveClash c t
-conflict _ (Ref _ (TyCon _) _) (PrimVal {}) = True
-conflict _ (PrimVal {}) (Ref _ (TyCon _) _) = True
+conflict _ (PrimVal {}) t = isJust (spineHeadDesc t)
+conflict _ t (PrimVal {}) = isJust (spineHeadDesc t)
 conflict ExcludeConstructor (TType {}) (Ref _ (DataCon _ _) _) = True
 conflict ExcludeConstructor (Ref _ (DataCon _ _) _) (TType {}) = True
 conflict _ p v = case headsOf p v of DistinctHeads => True; _ => False
