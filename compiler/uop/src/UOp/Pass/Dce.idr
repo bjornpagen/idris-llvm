@@ -42,6 +42,12 @@ canShare (Snapshot t) fn = case factAt t fn of
   Known c _ => c
   Missing => False
 
+export
+samePermission : CallPermissions ShareAndDiscard -> CallPermissions ShareAndDiscard -> FnId -> Bool
+samePermission (Snapshot a) (Snapshot b) fn = case (factAt a fn, factAt b fn) of
+  (Known s1 d1, Known s2 d2) => s1 == s2 && d1 == d2
+  _ => False
+
 -- Delegates single instruction retention policy to `UOp.Props.instrMustKeep`
 -- (keeps `InstLoad`, `InstApply`, `InstSync`, etc.).
 public export

@@ -43,15 +43,15 @@ data BodyAction : (0 stable : FnGraph -> Type) -> (0 input : FnGraph) -> Type wh
   Recheck : (g : FnGraph) -> (0 sig : graphSignature g = graphSignature f) -> BodyAction stable f
 
 export
-editBodies : (source : List FnGraph) ->
-             ((f : FnGraph) -> ST s (Either VerifyError (BodyAction stable f))) ->
-             ST s (Either VerifyError (BodyRevision stable source))
+editBodies : {0 err : Type} -> (source : List FnGraph) ->
+             ((f : FnGraph) -> ST s (Either err (BodyAction stable f))) ->
+             ST s (Either err (BodyRevision stable source))
 editBodies source visit = walk source [] [] (\_, _, rest => rest)
   where
     walk : (fs, out, todo : List FnGraph) ->
            (0 resume : (xs, ys : List FnGraph) -> BodyEdits stable fs xs ys ->
              BodyEdits stable source (reverseOnto xs out) (reverseOnto ys todo)) ->
-           ST s (Either VerifyError (BodyRevision stable source))
+           ST s (Either err (BodyRevision stable source))
     walk [] out todo resume =
       pure (Right (Revised (reverse out) (reverse todo) (resume [] [] Unedited)))
     walk (f :: fs) out todo resume = do

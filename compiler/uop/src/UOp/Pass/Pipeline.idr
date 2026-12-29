@@ -8,7 +8,6 @@
 ||| with one unified layout- and phase-indexed Revision through emission.
 module UOp.Pass.Pipeline
 
-import Concurrent.Parallel
 import Data.DPair
 import Data.List1
 import UOp.Arena

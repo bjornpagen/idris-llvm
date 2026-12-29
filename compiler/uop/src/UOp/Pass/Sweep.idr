@@ -2,15 +2,12 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Pass.Sweep
 
-import Concurrent.Parallel
 import Data.DPair
 import Data.List
-import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
@@ -34,7 +31,6 @@ import UOp.Pass.Defunc.Types
 import UOp.Pass.Inline.Graph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
-import UOp.Proofs.Eval
 import UOp.Proofs.Pass.Sweep
 import UOp.TargetProofs
 import UOp.Typed

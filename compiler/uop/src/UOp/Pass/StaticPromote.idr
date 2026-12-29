@@ -18,7 +18,6 @@ import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Pass
-import UOp.Pass.Layout
 import UOp.Pass.Carrier
 import UOp.Pass.STTables
 import UOp.Pass.Sweep

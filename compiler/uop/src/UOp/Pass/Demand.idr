@@ -6,19 +6,12 @@ module UOp.Pass.Demand
 import Data.DPair
 import Data.List
 import Data.Maybe
-import Data.SortedMap as SM
-import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
 import public UOp.Pass.Carrier
-import UOp.Pass.Defunc.Graph
-import UOp.Pass.Layout
 import UOp.Pass.StaticPromote
-import UOp.Pass.STTables
-import UOp.Pass.Tail.Loop
 import UOp.Typed
 import UOp.Types
 

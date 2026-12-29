@@ -22,7 +22,6 @@ import UOp.Pass.Fold.Plan
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Pass.Tail
-import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 

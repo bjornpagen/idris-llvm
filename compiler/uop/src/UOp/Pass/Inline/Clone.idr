@@ -15,7 +15,6 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Inline.Graph
-import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
