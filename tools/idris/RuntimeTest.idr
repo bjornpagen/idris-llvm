@@ -116,6 +116,18 @@ runProp budget env tmp srcName binName cases = do
   putStrLn (binName ++ " --mutants: exit " ++ show r2.status)
   pure True
 
+runBinModes : Budget -> String -> String -> String -> String -> List String -> (String -> String) -> IO Bool
+runBinModes budget tmp label bin pfx modes errPfx = do
+  for_ modes $ \m => do
+    let args = if m == "" then [bin] else [bin, m]
+        tag = if m == "" then label else label ++ " " ++ m
+    Right r <- invoke budget tag tmp "/dev/null" (tmp ++ "/bm.out") (tmp ++ "/bm.err") args
+      | Left e => die (snd (report e))
+    putStrLn (tag ++ ": exit " ++ show r.status)
+    putStr (prefixLines pfx !(text r.output))
+    putStr (prefixLines (errPfx m) !(text r.errors))
+  pure True
+
 runRuntimeApi : Budget -> Env -> String -> IO Bool
 runRuntimeApi budget env tmp = do
   let held = [env.root ++ "/tools/prop/held.cc"]
@@ -123,14 +135,7 @@ runRuntimeApi budget env tmp = do
       hBin = tmp ++ "/handles"
   True <- buildProgram budget env tmp (env.dir ++ "/rc.c") rcBin held | False => pure False
   True <- buildProgram budget env tmp (env.dir ++ "/handles.c") hBin held | False => pure False
-  for_ [Nothing, Just "leak", Just "crash"] $ \mMode => do
-    let args = rcBin :: maybe [] (\m => [m]) mMode
-        tag = "rc" ++ maybe "" (" " ++) mMode
-    Right r <- invoke budget tag tmp "/dev/null" (tmp ++ "/rc.out") (tmp ++ "/rc.err") args
-      | Left e => die (snd (report e))
-    putStrLn (tag ++ ": exit " ++ show r.status)
-    putStr !(text r.output)
-    putStr (prefixLines "  stderr | " !(text r.errors))
+  _ <- runBinModes budget tmp "rc" rcBin "" ["", "leak", "crash"] (const "  stderr | ")
   Right (hRc, hOut) <- invokeMerged budget "handles" tmp (tmp ++ "/handles.out") [hBin]
     | Left e => fail (snd (report e))
   putStrLn ("handles: exit " ++ show hRc)
@@ -141,13 +146,9 @@ runRuntimeChecked : Budget -> Env -> String -> IO Bool
 runRuntimeChecked budget env tmp = do
   let bin = tmp ++ "/checked"
   True <- buildProgram budget env tmp (env.dir ++ "/checked.c") bin [] | False => pure False
-  for_ ["held", "twice", "holder", "leak", "claimed", "claimed-token", "claimed-maybe", "single", "static", "static-token"] $ \mode => do
-    Right r <- invoke budget ("checked " ++ mode) tmp "/dev/null" (tmp ++ "/m.out") (tmp ++ "/m.err") [bin, mode]
-      | Left e => die (snd (report e))
-    putStrLn ("checked " ++ mode ++ ": exit " ++ show r.status)
-    putStr (prefixLines "  stdout | " !(text r.output))
-    putStr (prefixLines "  stderr | " !(text r.errors))
-  pure True
+  runBinModes budget tmp "checked" bin "  stdout | "
+    ["held", "twice", "holder", "leak", "claimed", "claimed-token", "claimed-maybe", "single", "static", "static-token"]
+    (const "  stderr | ")
 
 runBigCell : Budget -> Env -> String -> IO Bool
 runBigCell budget env tmp = do
@@ -381,6 +382,125 @@ runPacketBoundary budget env tmp = do
     if br.status /= 0 then pure True else fail ("invalid/" ++ bad ++ " was accepted")
   pure (all id badOks)
 
+runPageSizeMismatch : Budget -> Env -> String -> IO Bool
+runPageSizeMismatch budget env tmp = do
+  pageTxt <- trim <$> text (env.runtimeDir ++ "/page-size")
+  Just page <- pure (parsePositive {a = Int} pageTxt) | Nothing => fail ("invalid runtime page-size: " ++ pageTxt)
+  let bin = tmp ++ "/start"
+  True <- buildProgram budget env tmp (env.dir ++ "/start.c") bin [] | False => pure False
+  let cases : List (Int, Int, String)
+      cases = [(1, 1, "the page it was built for"), (1, 2, "half the page"),
+               (1, 4, "a quarter of the page"), (2, 1, "twice the page"), (4, 1, "four times the page")]
+  for_ cases $ \(sc, ov, desc) => do
+    Right r <- invoke budget desc tmp "/dev/null" (tmp ++ "/pm.out") (tmp ++ "/pm.err") [bin, show sc, show ov]
+      | Left e => die (snd (report e))
+    out <- text r.output
+    err <- text r.errors
+    let ran = if elem "ran" (lines out) then "the program ran" else "the program did not run"
+        wantErr = "start: fatal: the runtime is built for a " ++ show page
+                  ++ "-byte page, and this system has a " ++ show (div (page * sc) ov) ++ "-byte page\n"
+        said = if err == "" then "nothing on stderr"
+               else if err == wantErr then "stderr is the ending that names the page it was built for and the system's"
+               else "stderr is not the ending that names both pages"
+    putStrLn ("on " ++ desc ++ ": exit " ++ show r.status ++ ", " ++ ran ++ ", " ++ said)
+    when (said == "stderr is not the ending that names both pages") (putStr (prefixLines "  | " err))
+  pure True
+
+runCommitLimit : Budget -> Env -> String -> IO Bool
+runCommitLimit budget env tmp = do
+  let bin = tmp ++ "/commit-limit"
+      v2 = "30 23 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw,nsdelegate"
+      hosts = ["above", "past", "unlimited", "container", "v1", "none"]
+      files : List (String, String, String)
+      files =
+        [ ("above", "proc/self/cgroup", "0::/user.slice/app.scope")
+        , ("above", "proc/self/mountinfo", v2)
+        , ("above", "sys/fs/cgroup/user.slice/memory.max", "268435456")
+        , ("above", "sys/fs/cgroup/user.slice/app.scope/memory.max", "max")
+        , ("above", "sys/fs/cgroup/user.slice/app.scope/memory.current", "16777216")
+        , ("past", "proc/self/cgroup", "0::/app.scope")
+        , ("past", "proc/self/mountinfo", v2)
+        , ("past", "sys/fs/cgroup/app.scope/memory.max", "1048576")
+        , ("past", "sys/fs/cgroup/app.scope/memory.current", "2097152")
+        , ("unlimited", "proc/self/cgroup", "0::/user.slice/app.scope")
+        , ("unlimited", "proc/self/mountinfo", v2)
+        , ("unlimited", "sys/fs/cgroup/user.slice/memory.max", "max")
+        , ("unlimited", "sys/fs/cgroup/user.slice/app.scope/memory.max", "max")
+        , ("unlimited", "sys/fs/cgroup/user.slice/app.scope/memory.current", "16777216")
+        , ("container", "proc/self/cgroup", "0::/docker/abc")
+        , ("container", "proc/self/mountinfo", "41 30 0:26 /docker/abc /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw")
+        , ("container", "sys/fs/cgroup/memory.max", "134217728")
+        , ("container", "sys/fs/cgroup/memory.current", "33554432")
+        , ("v1", "proc/self/cgroup", "12:memory:/app")
+        , ("v1", "proc/self/mountinfo", "40 30 0:35 / /sys/fs/cgroup/memory rw,nosuid,nodev,noexec,relatime shared:20 - cgroup cgroup rw,memory")
+        , ("v1", "sys/fs/cgroup/memory/app/memory.stat", "cache 0\nhierarchical_memory_limit 134217728\nhierarchical_memsw_limit 9223372036854771712")
+        , ("v1", "sys/fs/cgroup/memory/app/memory.usage_in_bytes", "33554432")
+        , ("none", "proc/self/cgroup", "1:name=systemd:/") ]
+  True <- buildProgram budget env tmp (env.dir ++ "/commit-limit.c") bin [] | False => pure False
+  for_ files $ \(h, rel, body) => do
+    let dst = tmp ++ "/hosts/" ++ h ++ "/" ++ rel
+        parent = pack (reverse (dropWhile (/= '/') (reverse (unpack dst))))
+    (_, 0) <- System.Escaped.run ["mkdir", "-p", parent] | _ => die ("mkdir -p failed: " ++ parent)
+    writeStr dst (body ++ "\n")
+  Right r <- invoke budget "commit-limit" tmp "/dev/null" (tmp ++ "/cl.out") (tmp ++ "/cl.err")
+                (bin :: map ((tmp ++ "/hosts/") ++) hosts) | Left e => fail (snd (report e))
+  putStr !(text r.output)
+  putStr (prefixLines "  stderr | " !(text r.errors))
+  putStrLn ("commit-limit: exit " ++ show r.status)
+  pure True
+
+runRuntimeReactors : Budget -> Env -> String -> IO Bool
+runRuntimeReactors budget env tmp = do
+  Right rustc <- projectRustc env | Left err => fail err
+  True <- runChecked (Limit env.timer (min 40 budget.seconds)) "reactor rlib" tmp tmp
+    [rustc, "--edition", "2024", "-Dwarnings", "-O", "--crate-name", "reactor", "--crate-type", "rlib",
+     env.root ++ "/runtime/rust/reactor/lib.rs", "-o", tmp ++ "/libreactor.rlib"] | False => pure False
+  oks <- for ["idris_rt", "idris_rt_checked"] $ \archive => do
+    let probe = tmp ++ "/probe"
+    True <- runChecked (Limit env.timer (min 60 budget.seconds)) ("link " ++ archive) tmp tmp
+      [rustc, "--edition", "2024", "-Dwarnings", "-O", "-C", "linker=" ++ env.llvmBin ++ "/clang",
+       "-C", "link-arg=-fuse-ld=lld", "--extern", "reactor=" ++ tmp ++ "/libreactor.rlib",
+       "-C", "link-arg=" ++ env.runtimeDir ++ "/lib" ++ archive ++ ".a",
+       "-C", "link-arg=" ++ env.sysroot ++ "/usr/lib/libgmp.a",
+       env.dir ++ "/main.rs", "-o", probe] | False => pure False
+    Right r <- invoke (Limit env.timer (min 45 budget.seconds)) ("run " ++ archive) tmp "/dev/null"
+                  (tmp ++ "/rr.out") (tmp ++ "/rr.err") [probe] | Left e => fail (snd (report e))
+    case r.status of
+      0 => putStr !(text r.output) $> True
+      _ => fail ("reactors " ++ archive ++ " exit " ++ show r.status ++ ": " ++ !(diagnostic r))
+  pure (all id oks)
+
+runNoEnvironment : Budget -> Env -> String -> IO Bool
+runNoEnvironment budget env tmp = do
+  writeStr (tmp ++ "/Main.idr") "module Main\n\nimport Prelude\n\nmain : IO ()\nmain = putStrLn \"hello\"\n"
+  let prog = tmp ++ "/prog"
+  Right cr <- invoke budget "no-env compile" tmp "/dev/null" (tmp ++ "/ne.out") (tmp ++ "/ne.err")
+                ["env", "IDRIS2_PREFIX=/nonexistent", "IDRIS2_PACKAGE_PATH=/nonexistent", "IDRIS2_PATH=/nonexistent",
+                 env.compiler, "--prefix", env.packages, "--tool-processes=1", "-o", prog, tmp ++ "/Main.idr"]
+    | Left e => fail (snd (report e))
+  putStrLn ("compile: exit " ++ show cr.status)
+  case cr.status of
+    0 => do
+      Right rr <- invoke budget "no-env run" tmp "/dev/null" (tmp ++ "/ner.out") (tmp ++ "/ner.err") [prog]
+        | Left e => fail (snd (report e))
+      putStrLn ("run: exit " ++ show rr.status ++ ", printed " ++ trim !(text rr.output))
+      pure True
+    _ => do
+      putStr (prefixLines "  | " !(text cr.output))
+      putStr (prefixLines "  | " !(text cr.errors))
+      pure True
+
+runBuilderFramed : Budget -> Env -> String -> IO Bool
+runBuilderFramed budget env tmp = do
+  for_ ["zen3", "zen4", "zen5"] $ \cpu => do
+    Right (rc, out) <- invokeMerged budget ("builder " ++ cpu) tmp (tmp ++ "/bf.out")
+                         [env.compiler, "--prefix", env.packages, "--target=" ++ cpu, "--emit=asm",
+                          "-o", tmp ++ "/" ++ cpu ++ ".s", env.dir ++ "/Main.idr"]
+      | Left e => die (snd (report e))
+    putStr !(text out)
+    when (rc /= 0) (putStrLn (cpu ++ ": not compiled"))
+  pure True
+
 dispatch : String -> Budget -> Env -> String -> IO Bool
 dispatch "runtime-bigs" budget env tmp = runProp budget env tmp "bigs.cc" "bigs" 20000
 dispatch "runtime-doubles" budget env tmp = runProp budget env tmp "doubles.cc" "doubles" 1000
@@ -398,6 +518,11 @@ dispatch "ordered-admission" budget env tmp = runOrderedAdmission budget env tmp
 dispatch "idris2ts" budget env tmp = runIdris2ts budget env tmp False
 dispatch "idris2ts-browser" budget env tmp = runIdris2ts budget env tmp True
 dispatch "packet-boundary" budget env tmp = runPacketBoundary budget env tmp
+dispatch "page-size-mismatch" budget env tmp = runPageSizeMismatch budget env tmp
+dispatch "runtime-commit-limit" budget env tmp = runCommitLimit budget env tmp
+dispatch "runtime-reactors" budget env tmp = runRuntimeReactors budget env tmp
+dispatch "no-environment" budget env tmp = runNoEnvironment budget env tmp
+dispatch "builder-across-framed-calls" budget env tmp = runBuilderFramed budget env tmp
 dispatch name _ _ _ = fail ("unknown runtime test: " ++ name)
 
 export

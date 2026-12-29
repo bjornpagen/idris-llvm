@@ -35,28 +35,28 @@ touchFixed budget dir stamp files = do
     | Left _ => pure False
   pure (res.status == 0)
 
-writeT02 : String -> String -> String -> IO ()
-writeT02 dir leafVal expectVal = do
-  writeStr (dir ++ "/Leaf.idr")
-    (unlines ["module Leaf", "public export", "value : Nat", "value = " ++ leafVal])
-  writeStr (dir ++ "/Via.idr")
-    (unlines ["module Via", "import public Leaf"])
-  writeStr (dir ++ "/Sibling.idr")
-    (unlines ["module Sibling", "public export", "sib : Nat", "sib = 99"])
-  writeStr (dir ++ "/Main.idr")
-    (unlines ["module Main", "import Via", "import Sibling",
-              "%unbound_implicits off",
-              "ok : value = " ++ expectVal, "ok = Refl",
-              "sibOk : sib = 99", "sibOk = Refl",
-              "main : IO ()", "main = putStrLn \"ok\""])
-
-compileReq : Budget -> List String -> String -> List String -> IO (Either String (Int, String))
-compileReq budget cli dir extraFlags = do
-  Right res <- command budget "idris-llvm" dir
-                 (cli ++ extraFlags ++ ["--emit=request", "-o", dir ++ "/out.uir", dir ++ "/Main.idr"])
+runCompiler : Budget -> String -> List String -> IO (Either String (Int, String))
+runCompiler budget cwd args = do
+  Right res <- command budget "idris-llvm" cwd args
     | Left err => pure (Left (snd (report err)))
   msg <- diagnostic res
   pure (Right (res.status, msg))
+
+writeChain : String -> String -> List String -> String -> List String -> String -> String -> IO ()
+writeChain dir leafVal viaLines mainHead subject expectVal action = do
+  writeStr (dir ++ "/Leaf.idr")
+    (unlines ["module Leaf", "public export", "value : Nat", "value = " ++ leafVal])
+  writeStr (dir ++ "/Via.idr") (unlines viaLines)
+  writeStr (dir ++ "/Main.idr")
+    (unlines (mainHead ++ ["ok : " ++ subject ++ " = " ++ expectVal, "ok = Refl", "main : IO ()", "main = " ++ action]))
+
+writeT02 : String -> String -> String -> IO ()
+writeT02 dir leafVal expectVal = do
+  writeStr (dir ++ "/Sibling.idr")
+    (unlines ["module Sibling", "public export", "sib : Nat", "sib = 99"])
+  writeChain dir leafVal ["module Via", "import public Leaf"]
+    ["module Main", "import Via", "import Sibling", "%unbound_implicits off", "sibOk : sib = 99", "sibOk = Refl"]
+    "value" expectVal "putStrLn \"ok\""
 
 inDir : String -> String -> (String -> IO Bool) -> IO Bool
 inDir tmp label k = do
@@ -67,8 +67,11 @@ inDir tmp label k = do
 expectReq : Budget -> List String -> String -> String -> List String ->
             (Int -> String -> Bool) -> String -> IO Bool
 expectReq budget cli label dir extraFlags pred desc = do
-  Right (rc, msg) <- compileReq budget cli dir extraFlags | Left err => issue label err
-  if pred rc msg then pure True else issue label (desc ++ ": rc=" ++ show rc ++ "\n" ++ msg)
+  Right (rc, msg) <- runCompiler budget dir (cli ++ extraFlags ++ ["--emit=request", "-o", dir ++ "/out.uir", dir ++ "/Main.idr"])
+    | Left err => issue label err
+  case pred rc msg of
+    True => pure True
+    False => issue label (desc ++ ": rc=" ++ show rc ++ "\n" ++ msg)
 
 -- 1. Backward and future timestamps, and equal-length edits. checker-ttc-inputs holds them fixed.
 testT02FixedAndSkewedTimestamps : Budget -> List String -> String -> IO Bool
@@ -120,7 +123,8 @@ testCorruptAndTruncatedTtc budget cli tmp = inDir tmp "corrupt" $ \dir => do
     Right buf <- createBufferFromFile viaTtc | Left err => die (show err)
     setBits8 buf i (!(getBits8 buf i) + 1)
     Right () <- writeBufferToFile viaTtc buf sz | Left (err, _) => die (show err)
-    Right (0, _) <- compileReq budget cli dir ["--total"] | _ => issue "corrupt" "corrupt Via.ttc rebuild failed"
+    Right (0, _) <- runCompiler budget dir (cli ++ ["--total", "--emit=request", "-o", dir ++ "/out.uir", dir ++ "/Main.idr"])
+      | _ => issue "corrupt" "corrupt Via.ttc rebuild failed"
     if !(bytes viaTtc) == good then pure True else issue "corrupt" ("Via.ttc not restored at " ++ show i)
   pure (all id repaired)
 
@@ -333,15 +337,18 @@ findNamedFile dir target = do
 
 inputsCompile : Budget -> String -> String -> List String -> IO (Int, String)
 inputsCompile budget compiler cwd args = do
-  Right r <- command budget "idris-llvm" cwd (compiler :: args) | Left e => die (snd (report e))
-  msg <- diagnostic r
-  pure (r.status, msg)
+  Right r <- runCompiler budget cwd (compiler :: args) | Left e => die e
+  pure r
 
 mustOk : Budget -> String -> String -> List String -> IO String
 mustOk budget compiler cwd args = do
   (rc, msg) <- inputsCompile budget compiler cwd args
   unless (rc == 0) (die ("unexpected exit " ++ show rc ++ " for " ++ unwords args ++ "\n" ++ msg))
   pure msg
+
+installPkgWith : Budget -> String -> String -> String -> String -> List String -> IO ()
+installPkgWith budget compiler cwd stdlib pfx args =
+  ignore (mustOk budget compiler cwd (["--prefix", pfx, "--package-path", stdlib] ++ args))
 
 refuseMatch : Budget -> String -> String -> List Int -> String -> List String -> IO Bool
 refuseMatch budget compiler cwd okCodes needle args = do
@@ -372,14 +379,12 @@ testFixedPairs budget compiler prefixDir tmp = do
       step variant mode v1 v2 = do
         let dir = tmp ++ "/" ++ variant ++ "/" ++ mode
         mkDirs dir
-        writeStr (dir ++ "/Leaf.idr") (unlines ["module Leaf", "public export", "value : Nat", "value = " ++ v1])
         let (viaLines, mainHead, subject, action) : (List String, List String, String, String) = case variant of
               "direct" => (["module Via", "import public Leaf"], ["module Main", "import Via", "%unbound_implicits off"],
                            "value", "putStrLn \"ok\"")
               _ => (["module Via", "import public Leaf", "public export", "same : Nat", "same = value"],
                     ["module Main", "import Via"], "Via.same", "printLn same")
-        writeStr (dir ++ "/Via.idr") (unlines viaLines)
-        writeStr (dir ++ "/Main.idr") (unlines (mainHead ++ ["ok : " ++ subject ++ " = " ++ v2, "ok = Refl", "main : IO ()", "main = " ++ action]))
+        writeChain dir v1 viaLines mainHead subject v2 action
         True <- touchFixed budget dir "200101010000" [dir ++ "/Leaf.idr", dir ++ "/Via.idr", dir ++ "/Main.idr"]
           | False => issue "fixed" "touch failed"
         out <- if mode == "cold" then do
@@ -400,8 +405,7 @@ testFixedPairs budget compiler prefixDir tmp = do
 
 testPackageCoherence : Budget -> String -> String -> String -> String -> String -> IO Bool
 testPackageCoherence budget compiler prefixDir stdlib version tmp = do
-  let installPkg : String -> List String -> IO ()
-      installPkg pfx args = ignore (mustOk budget compiler tmp (["--prefix", pfx, "--package-path", stdlib] ++ args))
+  let installPkg = installPkgWith budget compiler tmp stdlib
       client : String -> List String -> IO (Int, String)
       client prod args = inputsCompile budget compiler tmp
         (["--prefix", tmp ++ "/" ++ prod, "--package-path", stdlib, "--package-path", tmp ++ "/b/" ++ version] ++ args)
@@ -500,8 +504,7 @@ testPackageCoherence budget compiler prefixDir stdlib version tmp = do
 
 testLayoutReplay : Budget -> String -> String -> String -> String -> String -> IO Bool
 testLayoutReplay budget compiler prefixDir stdlib version tmp = do
-  let installPkg : String -> List String -> IO ()
-      installPkg pfx args = ignore (mustOk budget compiler tmp (["--prefix", pfx, "--package-path", stdlib] ++ args))
+  let installPkg = installPkgWith budget compiler tmp stdlib
   for_ ["old", "new"] $ \rev => do
     let a = tmp ++ "/" ++ rev
         b = tmp ++ "/" ++ rev ++ "-b"

@@ -124,7 +124,8 @@ runtimeShims =
   [ "runtime-api", "runtime-bigs", "runtime-checked", "runtime-doubles", "runtime-frame-stack"
   , "runtime-strings", "runtime-text", "runtime-utf8", "runtime-shard"
   , "big-cell", "big-past-gmp", "heap-region"
-  , "packet-boundary", "ordered-admission", "idris2ts", "idris2ts-browser" ]
+  , "packet-boundary", "ordered-admission", "idris2ts", "idris2ts-browser"
+  , "page-size-mismatch", "runtime-commit-limit", "runtime-reactors", "no-environment", "builder-across-framed-calls" ]
 
 builtinShims : List String
 builtinShims = ["checker-cache", "checker-ttc-inputs", "package-builds", "wasm-library", "runtime-archive"] ++ runtimeShims
