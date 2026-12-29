@@ -37,33 +37,27 @@ columnTy : {rank : Nat} -> Columns rank -> Ty -> Ty
 columnTy IndexedColumns ty = TArray rank ty
 columnTy LinearColumns ty = TLArray 1 ty
 
+public export
 data ProjScope = BodyScope RegionId | StoreScope
 
-data ProjError : Type where
-  ErrProjCycle       : UOpId -> List Nat -> ProjError
-  ErrProjInvalidPath : List Nat -> ProjError
-  ErrProjUnclonable  : UOpId -> ProjError
-  ErrProjNonSumField : UOpId -> ProjError
+public export
+data PeelHit = PeelMiss | PeelHit UOpId | PeelOob
 
 public export
-data ProjNode : Type where
-  PCloneDep     : UOpId -> ProjNode
-  PWhere        : (condIdx : Nat) -> (thenIdx : Nat) -> (elseIdx : Nat) -> Ty -> ProjNode
-  PFieldChain   : (baseIdx : Nat) -> List (Nat, Nat, Ty) -> ProjNode
-  PPeelStoreCon : (conId : UOpId) -> (childIdx : Nat) -> ProjNode
-
-public export
-record ProjDag where
-  constructor MkProjDag
-  nodes      : Slots ProjNode
-  colRoots   : List Nat
-  cloneDeps  : List UOpId
-  peeledCons : List UOpId
+peelFreshFieldST : STMap UOpId s UOpNode -> UOpId -> Nat -> Nat -> ST s PeelHit
+peelFreshFieldST nodeMap baseId sid fidx = do
+  Just bnd <- lookupNatMap nodeMap baseId | Nothing => pure PeelMiss
+  case bnd.instr of
+    InstCon tag 0 FreshCell =>
+      if sid == tag
+        then pure (maybe PeelOob PeelHit (listNth fidx bnd.src))
+        else pure PeelMiss
+    _ => pure PeelMiss
 
 public export
 data ArrayKind : Type where
   AKBuild : (rank : Nat) -> Columns rank -> RegionNode -> (exts : List UOpId) ->
-            (0 exact : rank = length exts) -> ProjDag -> ArrayKind
+            (0 exact : rank = length exts) -> (resultId : UOpId) -> (cloneDeps : List UOpId) -> ArrayKind
 
 columnShape : (rank : Nat) -> Ty -> Maybe (Columns rank, Ty)
 columnShape 1 (TLArray 1 t) = Just (LinearColumns, t)
@@ -100,10 +94,12 @@ record ElemReadInfo where
 public export
 record StoreInfo where
   constructor MkStoreInfo
-  storeId  : UOpId
-  home     : RegionId
-  idxId    : UOpId
-  storeDag : ProjDag
+  storeId    : UOpId
+  home       : RegionId
+  idxId      : UOpId
+  valId      : UOpId
+  cloneDeps  : List UOpId
+  peeledCons : List UOpId
 
 public export
 record DropInfo where
@@ -159,184 +155,195 @@ buildGraphIndexST fg = do
     _ => Just [nd.nodeId])))
   pure (MkSTGraphIndex nCap rCap nm rm um cm rnm args)
 
-pathUsesOnlySums : List Nat -> FlatTree -> Bool
-pathUsesOnlySums [] _ = True
-pathUsesOnlySums (f :: fs) (FTSum _ ts) = maybe False (pathUsesOnlySums fs . snd) (stepFieldList 0 f ts)
-pathUsesOnlySums _ _ = False
+sumPathSteps : List Nat -> FlatTree -> Maybe (List (Nat, Nat, Ty))
+sumPathSteps path tree = checkFieldPath tree path >>= fieldPathSumSteps . DPair.snd
 
 argumentPathST : STGraphIndex s -> UOpId -> List Nat -> FlatTree -> ST s Bool
 argumentPathST gi u path tree = do
   Just a <- lookupNatMap gi.argMap u | Nothing => pure False
-  pure (a.argTy == flatTreeTy tree && pathUsesOnlySums path tree)
+  pure (a.argTy == flatTreeTy tree && isJust (sumPathSteps path tree))
 
-canCloneWithoutConST : STGraphIndex s -> RegionId -> UOpId -> ST s Bool
-canCloneWithoutConST gi bodyR startId = do
-  okRef <- newSTRef True
-  res <- visitOnceCheckedST gi.nodeCap [startId] (\u => do
-    True <- readSTRef okRef | False => pure []
-    Just nd <- lookupNatMap gi.nodeMap u | Nothing => containsNatMap gi.argMap u >>= writeSTRef okRef >> pure []
-    if nd.home /= bodyR then pure [] else case (nd.instr, nd.src) of
-      (InstField sid 0 fidx, [base]) => do
-        Just con <- lookupNatMap gi.nodeMap base | Nothing => pure [base]
-        let InstCon tag 0 FreshCell = con.instr | _ => pure [base]
-        if sid == tag
-          then case listNth fidx con.src of
-            Just x => pure [x]
-            Nothing => writeSTRef okRef False >> pure []
-          else pure [base]
-      (InstTag, [base]) => do
-        Just con <- lookupNatMap gi.nodeMap base | Nothing => pure [base]
-        case con.instr of
-          InstCon _ _ FreshCell => pure []
-          _ => pure [base]
-      _ => if floatingRecipe nd then pure nd.src else writeSTRef okRef False >> pure [])
-  case res of
-    Left _ => pure False
-    Right _ => readSTRef okRef
+public export
+record DepOps (0 s : Type) (r : Type) where
+  constructor MkDepOps
+  onArg  : UOpId -> ST s (Maybe r)
+  onTag  : UOpId -> Nat -> ST s (Maybe r)
+  onNode : UOpNode -> List r -> ST s (Maybe r)
+
+export
+walkBodyDepST : STGraphIndex s -> RegionId -> Nat -> STSet UOpId s ->
+                STMap UOpId s r -> DepOps s r -> UOpId -> ST s (Maybe r)
+walkBodyDepST _ _ Z _ _ _ _ = pure Nothing
+walkBodyDepST gi bodyR (S fuel) vis memo ops u = do
+  Nothing <- lookupNatMap memo u | Just hit => pure (Just hit)
+  False <- testBitST vis u | True => pure Nothing
+  Just nd <- lookupNatMap gi.nodeMap u | Nothing => ops.onArg u
+  ifST (nd.home /= bodyR) (ops.onArg u) $ do
+    setBitST vis u
+    res <- case (nd.instr, nd.src) of
+      (InstField sid 0 fidx, [base]) => case !(peelFreshFieldST gi.nodeMap base sid fidx) of
+        PeelHit fArg => walkBodyDepST gi bodyR fuel vis memo ops fArg
+        PeelOob => pure Nothing
+        PeelMiss => walkNormal nd
+      (InstTag, [base]) => case !(lookupNatMap gi.nodeMap base) of
+        Just con => case con.instr of
+          InstCon _ cid FreshCell => ops.onTag u cid
+          _ => walkNormal nd
+        Nothing => walkNormal nd
+      _ => walkNormal nd
+    clearBitST vis u
+    whenJustST res (insertNatMap memo u)
+    pure res
+  where
+    walkNormal : UOpNode -> ST s (Maybe r)
+    walkNormal nd = do
+      Just mapped <- mapStrictST (walkBodyDepST gi bodyR fuel vis memo ops) nd.src
+        | Nothing => pure Nothing
+      ops.onNode nd mapped
+
+public export
+record ProjOps (0 s : Type) (r : Type) where
+  constructor MkProjOps
+  onClone : UOpId -> ST s (Maybe r)
+  onWhere : Ty -> r -> r -> r -> ST s (Maybe r)
+  onChain : r -> List (Nat, Nat, Ty) -> ST s (Maybe r)
+  onPeel  : UOpId -> r -> ST s (Maybe r)
 
 -- Share projections on correlated `InstWhere` diamonds. The memo key pairs
 -- a source node with a suffix of a field path, even when the path is empty.
-record DagBuildST (0 s : Type) where
-  constructor MkDagBuildST
-  gi         : STGraphIndex s
-  scope      : ProjScope
-  suffixes   : List (List Nat)
-  nSuffix    : Nat
-  memo       : STMap Nat s Nat
-  visiting   : STBitSet s
-  outNodes   : STVec s ProjNode
-  cloneDeps  : STVec s UOpId
-  peeledCons : STVec s UOpId
+record ProjCtx (0 s : Type) (r : Type) where
+  constructor MkProjCtx
+  gi       : STGraphIndex s
+  scope    : ProjScope
+  suffixes : List (List Nat)
+  nSuffix  : Nat
+  memo     : STMap Nat s r
+  visiting : STBitSet s
+  depMemo  : STMap UOpId s r
+  depVis   : STSet UOpId s
+  depOps   : DepOps s r
+  ops      : ProjOps s r
+  fuel     : Nat
 
-dagKeyOf : DagBuildST s -> UOpId -> List Nat -> Maybe Nat
-dagKeyOf st u path = map (\si => u.ordinal * st.nSuffix + si) (findSuffixIdx st.suffixes path)
+projKeyOf : ProjCtx s r -> UOpId -> List Nat -> Maybe Nat
+projKeyOf ctx u path = map (\sufIdx => u.ordinal * ctx.nSuffix + sufIdx) (findSuffixIdx ctx.suffixes path)
 
-pushCloneNode : DagBuildST s -> UOpId -> ST s Nat
-pushCloneNode st u = do
-  ignore (pushSTVec st.cloneDeps u)
-  pushSTVec st.outNodes (PCloneDep u)
+chainFromBase : ProjCtx s r -> UOpId -> List Nat -> FlatTree -> ST s (Maybe r)
+chainFromBase ctx u path tree = do
+  let Just steps = sumPathSteps path tree | Nothing => pure Nothing
+  Just base <- ctx.ops.onClone u | Nothing => pure Nothing
+  if isNil steps then pure (Just base) else ctx.ops.onChain base steps
 
-emitChainFromBase : DagBuildST s -> UOpId -> List Nat -> FlatTree -> ST s (Either ProjError Nat)
-emitChainFromBase st u path tree = case checkFieldPath tree path of
-  Nothing => pure (Left (ErrProjInvalidPath path))
-  Just (_ ** fp) => case fieldPathSumSteps fp of
-    Nothing => pure (Left (ErrProjNonSumField u))
-    Just steps => do
-      baseIdx <- pushCloneNode st u
-      if isNil steps
-        then pure (Right baseIdx)
-        else map Right (pushSTVec st.outNodes (PFieldChain baseIdx steps))
-
-buildNodeProjST : DagBuildST s -> Nat -> UOpId -> List Nat -> FlatTree -> ST s (Either ProjError Nat)
-buildNodeProjST _ Z u path _ = pure (Left (ErrProjCycle u path))
-buildNodeProjST st (S fuel) u path tree = do
-  let Just key = dagKeyOf st u path | Nothing => pure (Left (ErrProjInvalidPath path))
-  Nothing <- lookupNatMap st.memo key | Just hit => pure (Right hit)
-  False <- testBitST st.visiting key | True => pure (Left (ErrProjCycle u path))
-  setBitST st.visiting key
+projectNodeST : ProjCtx s r -> Nat -> UOpId -> List Nat -> FlatTree -> ST s (Maybe r)
+projectNodeST _ Z _ _ _ = pure Nothing
+projectNodeST ctx (S fuel) u path tree = do
+  let Just key = projKeyOf ctx u path | Nothing => pure Nothing
+  Nothing <- lookupNatMap ctx.memo key | Just hit => pure (Just hit)
+  False <- testBitST ctx.visiting key | True => pure Nothing
+  setBitST ctx.visiting key
   res <- expand u path tree
-  clearBitST st.visiting key
-  case res of
-    Left err => pure (Left err)
-    Right dagIdx => do
-      insertNatMap st.memo key dagIdx
-      pure (Right dagIdx)
+  clearBitST ctx.visiting key
+  whenJustST res (insertNatMap ctx.memo key)
+  pure res
   where
     leafTyOf : FlatTree -> List Nat -> Maybe Ty
     leafTyOf ft p = map DPair.fst (checkFieldPath ft p)
 
-    expand : UOpId -> List Nat -> FlatTree -> ST s (Either ProjError Nat)
-    expand u [] tree = case st.scope of
+    cloneChecked : RegionId -> UOpId -> ST s (Maybe r)
+    cloneChecked bodyR v = do
+      Just _ <- walkBodyDepST ctx.gi bodyR (S ctx.gi.nodeCap.size) ctx.depVis ctx.depMemo ctx.depOps v
+        | Nothing => pure Nothing
+      ctx.ops.onClone v
+
+    expand : UOpId -> List Nat -> FlatTree -> ST s (Maybe r)
+    expand u [] tree = case ctx.scope of
       StoreScope => do
-        Just ty <- lookupValueTyST st.gi.nodeMap st.gi.argMap u | Nothing => pure (Left (ErrProjUnclonable u))
-        if ty == flatTreeTy tree
-          then map Right (pushCloneNode st u)
-          else pure (Left (ErrProjInvalidPath []))
-      BodyScope r => do
-        True <- canCloneWithoutConST st.gi r u | False => pure (Left (ErrProjUnclonable u))
-        map Right (pushCloneNode st u)
+        Just ty <- lookupValueTyST ctx.gi.nodeMap ctx.gi.argMap u | Nothing => pure Nothing
+        if ty == flatTreeTy tree then ctx.ops.onClone u else pure Nothing
+      BodyScope r => cloneChecked r u
     expand u p@(f :: rest) tree = do
-      mnd <- lookupNatMap st.gi.nodeMap u
+      mnd <- lookupNatMap ctx.gi.nodeMap u
       case mnd of
-        Nothing => case st.scope of
-          StoreScope => emitChainFromBase st u p tree
-          BodyScope r => do
-            True <- argumentPathST st.gi u p tree | False => pure (Left (ErrProjInvalidPath p))
-            emitChainFromBase st u p tree
-        Just nd => case (nd.instr, nd.src, st.scope) of
+        Nothing => case ctx.scope of
+          StoreScope => chainFromBase ctx u p tree
+          BodyScope _ => do
+            True <- argumentPathST ctx.gi u p tree | False => pure Nothing
+            chainFromBase ctx u p tree
+        Just nd => case (nd.instr, nd.src, ctx.scope) of
           (InstCon sid 0 FreshCell, args, sc) => case tree of
             FTSum tag ts =>
-              if sid /= tag
-                then pure (Left (ErrProjInvalidPath p))
-                else case (listNth f args, stepFieldList 0 f ts) of
-                  (Just childId, Just (_, sub)) => do
-                    Right childDag <- buildNodeProjST st fuel childId rest sub | Left err => pure (Left err)
-                    case sc of
-                      StoreScope => do
-                        ignore (pushSTVec st.peeledCons nd.nodeId)
-                        map Right (pushSTVec st.outNodes (PPeelStoreCon nd.nodeId childDag))
-                      BodyScope _ => pure (Right childDag)
-                  _ => pure (Left (ErrProjInvalidPath p))
-            _ => pure (Left (ErrProjInvalidPath p))
-          (_, _, StoreScope) =>
-            if pathUsesOnlySums p tree
-              then emitChainFromBase st u p tree
-              else pure (Left (ErrProjNonSumField u))
+              if sid /= tag then pure Nothing
+              else case (listNth f args, stepFieldList 0 f ts) of
+                (Just childId, Just (_, sub)) => do
+                  Just childR <- projectNodeST ctx fuel childId rest sub | Nothing => pure Nothing
+                  case sc of
+                    StoreScope => ctx.ops.onPeel nd.nodeId childR
+                    BodyScope _ => pure (Just childR)
+                _ => pure Nothing
+            _ => pure Nothing
+          (_, _, StoreScope) => chainFromBase ctx u p tree
           (InstWhere, [condId, tId, eId], BodyScope r) =>
-            if nd.home /= r
-              then fallbackBody r
-              else do
-                True <- canCloneWithoutConST st.gi r condId | False => pure (Left (ErrProjUnclonable condId))
-                let Just lTy = leafTyOf tree p | Nothing => pure (Left (ErrProjInvalidPath p))
-                condDag <- pushCloneNode st condId
-                Right tDag <- buildNodeProjST st fuel tId p tree | Left err => pure (Left err)
-                Right eDag <- buildNodeProjST st fuel eId p tree | Left err => pure (Left err)
-                map Right (pushSTVec st.outNodes (PWhere condDag tDag eDag lTy))
-          (InstField sid 0 idx, [baseId], BodyScope r) => do
-            mbase <- lookupNatMap st.gi.nodeMap baseId
-            case mbase of
-              Just bnd => case bnd.instr of
-                InstCon tag 0 FreshCell =>
-                  if sid == tag
-                    then case listNth idx bnd.src of
-                      Just childId => buildNodeProjST st fuel childId p tree
-                      Nothing => pure (Left (ErrProjInvalidPath p))
-                    else fallbackBody r
-                _ => fallbackBody r
-              Nothing => fallbackBody r
+            if nd.home /= r then fallbackBody r
+            else do
+              Just condR <- cloneChecked r condId | Nothing => pure Nothing
+              let Just lTy = leafTyOf tree p | Nothing => pure Nothing
+              Just tR <- projectNodeST ctx fuel tId p tree | Nothing => pure Nothing
+              Just eR <- projectNodeST ctx fuel eId p tree | Nothing => pure Nothing
+              ctx.ops.onWhere lTy condR tR eR
+          (InstField sid 0 idx, [baseId], BodyScope r) =>
+            case !(peelFreshFieldST ctx.gi.nodeMap baseId sid idx) of
+              PeelHit childId => projectNodeST ctx fuel childId p tree
+              PeelOob => pure Nothing
+              PeelMiss => fallbackBody r
           (_, _, BodyScope r) => fallbackBody r
       where
-        fallbackBody : RegionId -> ST s (Either ProjError Nat)
+        fallbackBody : RegionId -> ST s (Maybe r)
         fallbackBody r =
-          if pathUsesOnlySums p tree
-            then do
-              True <- canCloneWithoutConST st.gi r u | False => pure (Left (ErrProjUnclonable u))
-              emitChainFromBase st u p tree
-            else pure (Left (ErrProjNonSumField u))
+          case sumPathSteps p tree of
+            Nothing => pure Nothing
+            Just _ => do
+              Just _ <- walkBodyDepST ctx.gi r (S ctx.gi.nodeCap.size) ctx.depVis ctx.depMemo ctx.depOps u
+                | Nothing => pure Nothing
+              chainFromBase ctx u p tree
 
-buildProjDagST : STGraphIndex s -> ProjScope -> UOpId -> FlatProduct -> ST s (Either ProjError ProjDag)
-buildProjDagST gi scope rootId fp = do
+newProjCtxST : STGraphIndex s -> ProjScope -> FlatProduct ->
+               STMap UOpId s r -> STSet UOpId s -> DepOps s r -> ProjOps s r -> ST s (ProjCtx s r)
+newProjCtxST gi scope fp depMemo depVis depOps ops = do
   let suffixes = treePathSuffixes fp.tree
       nSuf = max 1 (length suffixes)
       stateCap = (S gi.nodeCap.size) * nSuf
   memo <- newSTNatMap stateCap
   vis <- newSTBitSet stateCap
-  out <- newSTVec 32
+  pure (MkProjCtx gi scope suffixes nSuf memo vis depMemo depVis depOps ops (S stateCap))
+
+export
+emitProjColsST : STGraphIndex s -> ProjScope -> UOpId -> FlatProduct -> List SoAColumn ->
+                 STMap UOpId s r -> STSet UOpId s -> DepOps s r -> ProjOps s r -> ST s (Maybe (List r))
+emitProjColsST gi scope rootId fp cols depMemo depVis depOps ops = do
+  ctx <- newProjCtxST gi scope fp depMemo depVis depOps ops
+  mapStrictST (\c => projectNodeST ctx ctx.fuel rootId c.fieldPath fp.tree) cols
+
+checkProjColsST : STGraphIndex s -> ProjScope -> UOpId -> FlatProduct ->
+                  ST s (Maybe (List UOpId, List UOpId))
+checkProjColsST gi scope rootId fp = do
+  depMemo <- newSTNatMap gi.nodeCap
+  depVis <- newSTBitSet gi.nodeCap
   cDeps <- newSTVec 8
   pCons <- newSTVec 8
-  let st = MkDagBuildST gi scope suffixes nSuf memo vis out cDeps pCons
-      fuel = S stateCap
-  goCols st fuel fp.columns []
-  where
-    goCols : DagBuildST s -> Nat -> List SoAColumn -> List Nat -> ST s (Either ProjError ProjDag)
-    goCols st _ [] acc = do
-      ns <- toListSTVec st.outNodes
-      cd <- toListSTVec st.cloneDeps
-      pc <- toListSTVec st.peeledCons
-      pure (Right (MkProjDag (slotsOf ns) (reverse acc) cd pc))
-    goCols st fuel (c :: cs) acc = do
-      Right rIdx <- buildNodeProjST st fuel rootId c.fieldPath fp.tree | Left err => pure (Left err)
-      goCols st fuel cs (rIdx :: acc)
+  let depOps : DepOps s ()
+      depOps = MkDepOps
+        (\u => map (\ok => if ok then Just () else Nothing) (containsNatMap gi.argMap u))
+        (\_, _ => pure (Just ()))
+        (\nd, _ => pure (if floatingRecipe nd || nd.op == OpTag || nd.op == OpField then Just () else Nothing))
+      projOps : ProjOps s ()
+      projOps = MkProjOps
+        (\u => ignore (pushSTVec cDeps u) >> pure (Just ()))
+        (\_, _, _, _ => pure (Just ()))
+        (\_, _ => pure (Just ()))
+        (\conId, _ => ignore (pushSTVec pCons conId) >> pure (Just ()))
+  Just _ <- emitProjColsST gi scope rootId fp fp.columns depMemo depVis depOps projOps
+    | Nothing => pure Nothing
+  pure (Just (!(toListSTVec cDeps), !(toListSTVec pCons)))
 
 -- Restrict `InstField _ 0 _` inside `ArrayBuild` bodies to local `InstCon _ 0 FreshCell` in same region.
 bodyNodeCleanST : STGraphIndex s -> RegionId -> UOpId -> UOpId -> UOpNode -> ST s Bool
@@ -523,32 +530,32 @@ tryPlan place gi sc (Build nd rank columns bodyR exts exact fp _) = do
   Just term <- lookupNatMap gi.nodeMap body.term | Nothing => pure Nothing
   let (InstReturn, [result]) = (term.instr, term.src) | _ => pure Nothing
   True <- allListST (bodyNodeCleanST gi bodyR nd.nodeId body.term) !(lookupNatMapOr gi.rgnNodesMap bodyR []) | False => pure Nothing
-  -- Escape check MUST precede buildProjDagST so escaping arrays never allocate projection DAGs.
+  -- Escape check MUST precede projection checks so escaping arrays never allocate projection tables.
   let isLin = case columns of LinearColumns => True; IndexedColumns => False
   Just (views, reads, rawStores, drops, dups) <- checkCandidateUsesST gi sc nd isLin fp | Nothing => pure Nothing
-  Right bDag <- buildProjDagST gi (BodyScope bodyR) result fp | Left _ => pure Nothing
+  Just (bDeps, _) <- checkProjColsST gi (BodyScope bodyR) result fp | Nothing => pure Nothing
   Just stores <- mapStrictST (\(sid, home, idxId, valId) => do
-    Right sDag <- buildProjDagST gi StoreScope valId fp | Left _ => pure Nothing
-    pure (Just (MkStoreInfo sid home idxId sDag))) rawStores | Nothing => pure Nothing
-  pure (Just (MkSoAPlan nd.nodeId nd.home (AKBuild rank columns body exts exact bDag) fp views reads stores drops dups))
+    Just (sDeps, sPeels) <- checkProjColsST gi StoreScope valId fp | Nothing => pure Nothing
+    pure (Just (MkStoreInfo sid home idxId valId sDeps sPeels))) rawStores | Nothing => pure Nothing
+  pure (Just (MkSoAPlan nd.nodeId nd.home (AKBuild rank columns body exts exact result bDeps) fp views reads stores drops dups))
 
 planFootprintST : STGraphIndex s -> SoAPlan -> ST s (RegionId, List UOpId, List UOpId)
 planFootprintST gi plan = do
-  let AKBuild _ _ body exts _ bDag = plan.arrKind
+  let AKBuild _ _ body exts _ _ bDeps = plan.arrKind
   bodyNodes <- lookupNatMapOr gi.rgnNodesMap body.rgnId []
   let writes = plan.rootId
             :: map (.nodeId) bodyNodes
             ++ map (.viewId) plan.views
             ++ concatMap (\r => r.readId :: map (.projNodeId) r.leaves ++ r.deadFields) plan.reads
-            ++ concatMap (\st => st.storeId :: st.storeDag.peeledCons) plan.stores
+            ++ concatMap (\st => st.storeId :: st.peeledCons) plan.stores
             ++ map (.dropId) plan.drops
             ++ map (.dupId) plan.dups
       reads = exts
            ++ concatMap (.src) bodyNodes
-           ++ bDag.cloneDeps
+           ++ bDeps
            ++ concatMap (.tailSrcs) plan.views
            ++ concatMap (.idxSrcs) plan.reads
-           ++ concatMap (\st => st.idxId :: st.storeDag.cloneDeps) plan.stores
+           ++ concatMap (\st => st.idxId :: st.cloneDeps) plan.stores
   pure (body.rgnId, writes, reads)
 
 export

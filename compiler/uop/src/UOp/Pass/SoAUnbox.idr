@@ -5,7 +5,6 @@
 ||| returns an out-of-scope source id.
 module UOp.Pass.SoAUnbox
 
-import Control.Monad.Maybe
 import Control.WellFounded
 import Data.Nat
 import Data.Bits
@@ -56,54 +55,6 @@ rwTerm : RwST s -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
          {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> {auto 0 arity : Fits ins xs} -> ST s UOpId
 rwTerm rw home srcs ins {ok} = allotST rw.nextNode >>= \nid => pushRw rw (mkTermNode nid home srcs ins {ok})
 
--- Shared constructor-field peel helper used by both body slicing and store lowering.
-peelFreshFieldST : STMap UOpId s UOpNode -> UOpId -> Nat -> Nat -> ST s (Maybe (UOpId, UOpId))
-peelFreshFieldST nodeMap baseId sid fidx = do
-  Just bnd <- lookupNatMap nodeMap baseId | Nothing => pure Nothing
-  case bnd.instr of
-    InstCon sid' 0 FreshCell => if sid == sid' then pure (map (baseId,) (listNth fidx bnd.src)) else pure Nothing
-    _ => pure Nothing
-
--- HQ 07:23 UTC: Cycle-checked dep cloner (replaces decrementing Nat fuel)
--- and single topological ProjDag emitter (deletes resolveLeafInBodyST,
--- resolveLeafInStoreST, and emitFieldChainST).
-mutual
-  cloneBodyDepST : STMap UOpId s UOpNode -> RegionId -> RegionId -> Nat ->
-                   STSet UOpId s -> UOpId -> STMap UOpId s UOpId -> RwST s -> ST s (Maybe UOpId)
-  cloneBodyDepST _ _ _ Z _ _ _ _ = pure Nothing
-  cloneBodyDepST nodeMap oldR newR (S fuel) visiting u cmap rw = do
-    Nothing <- lookupNatMap cmap u | Just mapped => pure (Just mapped)
-    False <- testBitST visiting u | True => pure Nothing
-    Just nd <- lookupNatMap nodeMap u | Nothing => pure (Just u)
-    ifST (nd.home /= oldR) (pure (Just u)) (do
-      setBitST visiting u
-      res <- case (nd.instr, nd.src) of
-        (InstField sid 0 fidx, [baseId]) => case !(peelFreshFieldST nodeMap baseId sid fidx) of
-          Just (_, fArg) => do
-            Just mapped <- cloneBodyDepST nodeMap oldR newR fuel visiting fArg cmap rw | Nothing => pure Nothing
-            insertNatMap cmap u mapped; pure (Just mapped)
-          Nothing => cloneNormalST nodeMap oldR newR fuel visiting nd cmap rw
-        (InstTag, [baseId]) => case !(lookupNatMap nodeMap baseId) of
-          Just bnd => case bnd.instr of
-            InstCon _ cid FreshCell => do
-              cId <- rwPure rw (TInt W32 Unsigned) newR [] (InstConst (CBits W32 Unsigned (cast cid)))
-              insertNatMap cmap u cId; pure (Just cId)
-            _ => cloneNormalST nodeMap oldR newR fuel visiting nd cmap rw
-          Nothing => cloneNormalST nodeMap oldR newR fuel visiting nd cmap rw
-        _ => cloneNormalST nodeMap oldR newR fuel visiting nd cmap rw
-      clearBitST visiting u
-      pure res)
-
-  cloneNormalST : STMap UOpId s UOpNode -> RegionId -> RegionId -> Nat ->
-                  STSet UOpId s -> UOpNode -> STMap UOpId s UOpId -> RwST s -> ST s (Maybe UOpId)
-  cloneNormalST nodeMap oldR newR fuel visiting nd cmap rw = do
-    Just newSrcs <- runMaybeT (remapSrcM {m=MaybeT (ST s)}
-                       (\u => MkMaybeT (cloneBodyDepST nodeMap oldR newR fuel visiting u cmap rw)) nd.src)
-      | Nothing => pure Nothing
-    newId <- allotST rw.nextNode
-    ignore (pushSTVec rw.newNodes (relabelNode newId newR nd newSrcs))
-    insertNatMap cmap nd.nodeId newId; pure (Just newId)
-
 emitStepChainST : RegionId -> UOpId -> List (Nat, Nat, Ty) -> STVec s UOpId -> RwST s -> ST s UOpId
 emitStepChainST _ curId [] _ _ = pure curId
 emitStepChainST home curId ((sid, fidx, resTy) :: rest) extraFields rw = do
@@ -111,67 +62,44 @@ emitStepChainST home curId ((sid, fidx, resTy) :: rest) extraFields rw = do
   ignore (pushSTVec extraFields fId)
   emitStepChainST home fId rest extraFields rw
 
--- Emit the subgraph of `dag` reachable from `rootIdx` into `targetR`, emitting
--- each reachable `ProjNode` at most once per target scope (`targetR`).
-emitProjRootST : Maybe (STMap UOpId s UOpNode, RegionId, Nat, STSet UOpId s, STMap UOpId s UOpId) ->
-                 RegionId -> ProjDag -> Nat -> STVec s UOpId -> RwST s -> ST s (Maybe UOpId)
-emitProjRootST bodyCtx targetR dag rootIdx extraFields rw = do
-  let nNodes = slotCount dag.nodes
-  emitted <- newSTNatMap (S nNodes)
-  visiting <- newSTBitSet (S nNodes)
-  emitAt (S nNodes) visiting emitted rootIdx
-  where
-    emitAt : Nat -> STBitSet s -> STMap Nat s UOpId -> Nat -> ST s (Maybe UOpId)
-    emitAt Z _ _ _ = pure Nothing
-    emitAt (S fuel) visiting em idx = do
-      Nothing <- lookupNatMap em idx | Just hit => pure (Just hit)
-      False <- testBitST visiting idx | True => pure Nothing
-      let Just pn = slotAt idx dag.nodes | Nothing => pure Nothing
-      setBitST visiting idx
-      res <- case pn of
-        PCloneDep u => case bodyCtx of
-          Nothing => pure (Just u)
-          Just (nodeMap, oldR, cFuel, cVis, cmap) => cloneBodyDepST nodeMap oldR targetR cFuel cVis u cmap rw
-        PWhere cIdx tIdx eIdx lTy => do
-          Just c' <- emitAt fuel visiting em cIdx | Nothing => pure Nothing
-          Just t' <- emitAt fuel visiting em tIdx | Nothing => pure Nothing
-          Just e' <- emitAt fuel visiting em eIdx | Nothing => pure Nothing
-          map Just (rwPure rw lTy targetR [c', t', e'] InstWhere)
-        PFieldChain bIdx steps => do
-          Just b' <- emitAt fuel visiting em bIdx | Nothing => pure Nothing
-          map Just (emitStepChainST targetR b' steps extraFields rw)
-        PPeelStoreCon conId chIdx => do
-          ignore (pushSTVec rw.peeledCons conId)
-          emitAt fuel visiting em chIdx
-      clearBitST visiting idx
-      case res of
-        Nothing => pure Nothing
-        Just u  => insertNatMap em idx u >> pure (Just u)
+emitDepOps : RwST s -> STMap UOpId s UOpId -> RegionId -> DepOps s UOpId
+emitDepOps rw cmap newR = MkDepOps
+  (\u => map Just (lookupNatMapOr cmap u u))
+  (\_, cid => map Just (rwPure rw (TInt W32 Unsigned) newR [] (InstConst (CBits W32 Unsigned (cast cid)))))
+  (\nd, newSrcs => do
+    newId <- allotST rw.nextNode
+    ignore (pushSTVec rw.newNodes (relabelNode newId newR nd newSrcs))
+    pure (Just newId))
 
 bindColumnsST : STMap UOpId s (Slots UOpId) -> RwST s -> UOpId -> List UOpId -> ST s ()
 bindColumnsST rows rw u ids = insertNatMap rows u (slotsOf ids) >> insertNatMap rw.stmtRepls u ids >> setBitST rw.deadNodes u
 
 emitColumnsST : STGraphIndex s -> SoAPlan -> STMap UOpId s (Slots UOpId) -> RwST s -> ST s (Maybe (List UOpId))
 emitColumnsST gi plan rows rw = case plan.arrKind of
-  AKBuild rank layout body exts exact bodyDag => do
+  AKBuild rank layout body exts exact resultId _ => do
     let cols = plan.product.columns
-    Just roots <- pure (zipExact cols bodyDag.colRoots) | Nothing => pure Nothing
-    colIds <- mapStrictST (\(c, rIdx) => do
+    colIds <- mapStrictST (\c => do
       colR <- allotST rw.nextRgn
       cmap <- newSTNatMap gi.nodeCap
       cVis <- newSTBitSet gi.nodeCap
       args <- mapListST (traverseBlockArg (\u => allotST rw.nextNode >>= \fr => insertNatMap cmap u fr >> pure fr)) body.args
       bodyStart <- readSTRef rw.nextNode
       extraFields <- newSTVec 8
-      Just leafId <- emitProjRootST (Just (gi.nodeMap, body.rgnId, S gi.nodeCap.size, cVis, cmap)) colR bodyDag rIdx extraFields rw
-        | Nothing => pure Nothing
+      let projOps : ProjOps s UOpId
+          projOps = MkProjOps
+            (\v => map Just (lookupNatMapOr cmap v v))
+            (\lTy, c', t', e' => map Just (rwPure rw lTy colR [c', t', e'] InstWhere))
+            (\b', steps => map Just (emitStepChainST colR b' steps extraFields rw))
+            (\_, r => pure (Just r))
+      Just [leafId] <- emitProjColsST gi (BodyScope body.rgnId) resultId plan.product [c] cmap cVis (emitDepOps rw cmap colR) projOps
+        | _ => pure Nothing
       seen <- newSTBitSet !(readSTRef rw.nextNode)
       bStmts <- newSTVec (length body.stmts)
       forEachST body.stmts (\s => whenJustST !(lookupNatMap cmap s) (\m =>
         whenST (not (within bodyStart m)) (unlessST !(testBitST seen m) (setBitST seen m >> ignore (pushSTVec bStmts m)))))
       termId <- rwTerm rw colR [leafId] InstReturn
       ignore (pushSTVec rw.newRgns (MkRegionNode colR (Just plan.homeRgn) RgnArrayBody args [] (!(toListSTVec bStmts) ++ !(toListSTVec extraFields)) termId))
-      map Just (rwStmt rw (columnTy layout c.scalarTy) plan.homeRgn exts (InstArrayBuild rank colR) {arity = exact})) roots
+      map Just (rwStmt rw (columnTy layout c.scalarTy) plan.homeRgn exts (InstArrayBuild rank colR) {arity = exact})) cols
     case colIds of
       Nothing => pure Nothing
       Just cids => do
@@ -211,22 +139,29 @@ rewriteAllReadsST cols rows rs rw = do
     setBitST rw.deadNodes ri.readId; pure (count + length ri.leaves)) 0 rs
   ifST !(readSTRef okRef) (pure (Just cnt)) (pure Nothing)
 
-rewriteAllStoresST : List UOpId -> List StoreInfo -> RwST s -> ST s Bool
-rewriteAllStoresST rootCols ss rw = allListST (\si => do
+rewriteAllStoresST : STGraphIndex s -> FlatProduct -> List UOpId -> List StoreInfo -> RwST s -> ST s Bool
+rewriteAllStoresST gi fp rootCols ss rw = allListST (\si => do
   exF <- newSTVec 8
-  case zipExact si.storeDag.colRoots rootCols of
+  depMemo <- newSTNatMap gi.nodeCap
+  depVis <- newSTBitSet gi.nodeCap
+  let depOps : DepOps s UOpId
+      depOps = MkDepOps (pure . Just) (\_, _ => pure Nothing) (\_, _ => pure Nothing)
+      projOps : ProjOps s UOpId
+      projOps = MkProjOps
+        (pure . Just)
+        (\_, _, _, _ => pure Nothing)
+        (\b', steps => map Just (emitStepChainST si.home b' steps exF rw))
+        (\conId, ch => ignore (pushSTVec rw.peeledCons conId) >> pure (Just ch))
+  Just leafIds <- emitProjColsST gi StoreScope si.valId fp fp.columns depMemo depVis depOps projOps
+    | Nothing => pure False
+  case zipExact leafIds rootCols of
     Nothing => pure False
     Just zipped => do
-      mSiL <- mapStrictST (\(rIdx, cArr) => do
-        Just leafId <- emitProjRootST Nothing si.home si.storeDag rIdx exF rw | Nothing => pure Nothing
-        map Just (rwStmt rw TUnit si.home [cArr, si.idxId, leafId] InstStore)) zipped
-      case mSiL of
-        Nothing => pure False
-        Just siL => do
-          case siL of [] => pure (); u :: _ => insertNatMap rw.substMap si.storeId u
-          insertNatMap rw.stmtRepls si.storeId (!(toListSTVec exF) ++ siL)
-          setBitST rw.deadNodes si.storeId
-          pure True) ss
+      siL <- mapListST (\(leafId, cArr) => rwStmt rw TUnit si.home [cArr, si.idxId, leafId] InstStore) zipped
+      case siL of [] => pure (); u :: _ => insertNatMap rw.substMap si.storeId u
+      insertNatMap rw.stmtRepls si.storeId (!(toListSTVec exF) ++ siL)
+      setBitST rw.deadNodes si.storeId
+      pure True) ss
 
 rewritePerColOpST : List UOpId -> List a -> (a -> UOpId) -> (a -> UOpId -> ST s UOpId) -> RwST s -> ST s ()
 rewritePerColOpST rootCols xs getId emitOne rw = forEachST xs (\x => do
@@ -262,7 +197,7 @@ applySoABatchST fg gi plans = do
     Right (pCnt, cCnt, rCnt, dCnt) => do
       Just rootCols <- emitColumnsST gi plan arrCols rw | Nothing => pure (Left ())
       Just readsRw <- rewriteAllReadsST plan.product.columns arrCols plan.reads rw | Nothing => pure (Left ())
-      True <- rewriteAllStoresST rootCols plan.stores rw | False => pure (Left ())
+      True <- rewriteAllStoresST gi plan.product rootCols plan.stores rw | False => pure (Left ())
       rewritePerColOpST rootCols plan.drops (.dropId) (\dr, c => rwStmt rw TUnit dr.home [c] (InstDrop dr.dropKind)) rw
       rewritePerColOpST rootCols plan.dups (.dupId) (\dp, c => rwStmt rw TUnit dp.home [c] InstDup) rw
       pure (Right (S pCnt, cCnt + length rootCols, rCnt + readsRw, dCnt + length plan.drops)))
