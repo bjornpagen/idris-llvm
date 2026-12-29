@@ -254,14 +254,20 @@ pruneDeadPeeledConsST nCap peeled fg0 = do
   rs <- mapListST (\rn => map (retainBindings rn) (filterListST (map not . memberVisited dead) rn.stmts)) fg0.regions
   pure ({ nodes := ns, regions := rs } fg0)
 
-applySoAPlanST : FnGraph -> STGraphIndex s -> SoAPlan -> ST s (Maybe (FnGraph, SoAStats))
-applySoAPlanST fg gi plan = do
+applySoABatchST : FnGraph -> STGraphIndex s -> List SoAPlan -> ST s (Maybe (FnGraph, SoAStats))
+applySoABatchST fg gi plans = do
   rw <- initRwST gi; arrCols <- newSTNatMap gi.nodeCap
-  Just rootCols <- emitColumnsST gi plan arrCols rw | Nothing => pure Nothing
-  Just readsRw <- rewriteAllReadsST plan.product.columns arrCols plan.reads rw | Nothing => pure Nothing
-  True <- rewriteAllStoresST rootCols plan.stores rw | False => pure Nothing
-  rewritePerColOpST rootCols plan.drops (.dropId) (\dr, c => rwStmt rw TUnit dr.home [c] (InstDrop dr.dropKind)) rw
-  rewritePerColOpST rootCols plan.dups (.dupId) (\dp, c => rwStmt rw TUnit dp.home [c] InstDup) rw
+  Right stats <- foldListST (\acc, plan => case acc of
+    Left _ => pure (Left ())
+    Right (pCnt, cCnt, rCnt, dCnt) => do
+      Just rootCols <- emitColumnsST gi plan arrCols rw | Nothing => pure (Left ())
+      Just readsRw <- rewriteAllReadsST plan.product.columns arrCols plan.reads rw | Nothing => pure (Left ())
+      True <- rewriteAllStoresST rootCols plan.stores rw | False => pure (Left ())
+      rewritePerColOpST rootCols plan.drops (.dropId) (\dr, c => rwStmt rw TUnit dr.home [c] (InstDrop dr.dropKind)) rw
+      rewritePerColOpST rootCols plan.dups (.dupId) (\dp, c => rwStmt rw TUnit dp.home [c] InstDup) rw
+      pure (Right (S pCnt, cCnt + length rootCols, rCnt + readsRw, dCnt + length plan.drops)))
+    (Right (the Nat 0, the Nat 0, the Nat 0, the Nat 0)) plans
+    | Left _ => pure Nothing
   newN <- toListSTVec rw.newNodes; newR <- toListSTVec rw.newRgns; peeled <- toListSTVec rw.peeledCons
   cap <- readSTRef rw.nextNode
   vis <- newSTBitSet cap
@@ -280,8 +286,8 @@ applySoAPlanST fg gi plan = do
   forEachST fg.regions (\rn => unlessST !(testBitST rw.deadRgns rn.rgnId) (expandStmtsST (\u => lookupNatMapOr rw.stmtRepls u [u]) rn >>= ignore . pushSTVec allRVec))
   forEachST newR (ignore . pushSTVec allRVec)
   fgClean <- pruneDeadPeeledConsST !(readSTRef rw.nextNode) peeled ({ nodes := !(toListSTVec allNVec), regions := !(toListSTVec allRVec) } fg)
-  let ncols = length rootCols
-  pure (Just (fgClean, MkSoAStats 1 ncols readsRw (length plan.drops) 0))
+  let (pCnt, cCnt, rCnt, dCnt) = stats
+  pure (Just (fgClean, MkSoAStats pCnt cCnt rCnt dCnt 0))
 
 -- Splitting may grow the node list. Only aggregate builds can be split,
 -- and every new column has a scalar element, so this measure must fall.
@@ -310,11 +316,11 @@ unbox place sums stats f = case firstCandidate sums f.nodes of
          ST s (Either VerifyError (BodyAction (\_ => ()) f))
     go fg same done c (Access rec) = do
       gi <- buildGraphIndexST fg
-      (Just plan, _) <- findFirstSoAPlanST (Just place) sums gi c
-        | (Nothing, n) => do
+      (plans@(_ :: _), _) <- findDisjointSoAPlansST (Just place) sums gi c
+        | ([], n) => do
             modifySTRef stats (\st => { candidatesDeclined $= (+ n) } st)
             pure (Right done)
-      Just (g, delta) <- applySoAPlanST fg gi plan
+      Just (g, delta) <- applySoABatchST fg gi plans
         | Nothing => do
             modifySTRef stats (\st => { candidatesDeclined $= S } st)
             pure (Right done)

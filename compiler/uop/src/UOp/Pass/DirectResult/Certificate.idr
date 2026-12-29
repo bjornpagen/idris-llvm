@@ -3,7 +3,6 @@
 ||| Certify all promised transfer edges in one scan per side of the edit.
 module UOp.Pass.DirectResult.Certificate
 
-import Concurrent.Parallel
 import Data.DPair
 import Data.List
 import Data.List.Elem
@@ -20,9 +19,6 @@ import UOp.Typed
 import UOp.Types
 
 %default total
-
-0 eqIdTrue : (a, b : Id space) -> (a == b) = True -> a = b
-eqIdTrue a b eq = ordinalInjective (UOp.SumIndex.natEqSound a.ordinal b.ordinal eq)
 
 public export
 record WorkerExpect where
@@ -79,82 +75,6 @@ AllocOkNode (Just exp) = NotAllocatesSum exp.sid
 public export
 0 BatchNoAllocOk : SM.SortedMap FnId WorkerExpect -> FnGraph -> Type
 BatchNoAllocOk wm fg = All (AllocOkNode (SM.lookup fg.fnId wm)) fg.nodes
-
-export
-0 batchToNoOtherCallNode : {0 wm : SM.SortedMap FnId WorkerExpect} ->
-                           {0 st : DirectTransferStep} ->
-                           {0 fg : FnGraph} -> {0 nd : UOpNode} ->
-                           SM.lookup st.workerId wm = Just (expectOf st) ->
-                           BatchBeforeNodeOk wm fg nd ->
-                           NoOtherCallToNode st.workerId st.callerId st.beforeSite fg nd
-batchToNoOtherCallNode {wm} {st} {nd} lk h with (directCall nd)
-  _ | Nothing = ()
-  _ | Just ct with (ct.callee == st.workerId) proof eqB
-    _ | False = ()
-    _ | True  =
-      let 0 eqM : (SM.lookup ct.callee wm = Just (expectOf st))
-          eqM = trans (cong (\c => SM.lookup c wm) (eqIdTrue ct.callee st.workerId eqB)) lk
-      in replace {p = BeforeCall fg nd ct} eqM h
-
-export
-0 batchToNoOtherCall : {0 wm : SM.SortedMap FnId WorkerExpect} ->
-                       {0 st : DirectTransferStep} ->
-                       {0 fns : List FnGraph} ->
-                       SM.lookup st.workerId wm = Just (expectOf st) ->
-                       All (\fg => All (BatchBeforeNodeOk wm fg) fg.nodes) fns ->
-                       All (\fg => All (NoOtherCallToNode st.workerId st.callerId st.beforeSite fg) fg.nodes) fns
-batchToNoOtherCall _ [] = []
-batchToNoOtherCall lk (x :: xs) = All.mapProperty (batchToNoOtherCallNode lk) x :: batchToNoOtherCall lk xs
-
-export
-0 batchToAfterTailNode : {0 wm : SM.SortedMap FnId WorkerExpect} ->
-                       {0 st : DirectTransferStep} ->
-                       {0 fg : FnGraph} -> {0 nd : UOpNode} ->
-                       SM.lookup st.workerId wm = Just (expectOf st) ->
-                       BatchAfterNodeOk wm fg nd ->
-                       OnlyTailCallToNode st.workerId fg nd
-batchToAfterTailNode {wm} {st} {nd} lk h with (directCall nd)
-  _ | Nothing = ()
-  _ | Just ct with (ct.callee == st.workerId) proof eqB
-    _ | False = ()
-    _ | True  =
-      let 0 eqM : (SM.lookup ct.callee wm = Just (expectOf st))
-          eqM = trans (cong (\c => SM.lookup c wm) (eqIdTrue ct.callee st.workerId eqB)) lk
-      in replace {p = AfterCall ct} eqM h
-
-export
-0 batchToAfterTail : {0 wm : SM.SortedMap FnId WorkerExpect} ->
-                   {0 st : DirectTransferStep} ->
-                   {0 fns : List FnGraph} ->
-                   SM.lookup st.workerId wm = Just (expectOf st) ->
-                   All (\fg => All (BatchAfterNodeOk wm fg) fg.nodes) fns ->
-                   All (\fg => All (OnlyTailCallToNode st.workerId fg) fg.nodes) fns
-batchToAfterTail _ [] = []
-batchToAfterTail lk (x :: xs) = All.mapProperty (batchToAfterTailNode lk) x :: batchToAfterTail lk xs
-
-export
-0 batchToNoFreshAlloc : {0 wm : SM.SortedMap FnId WorkerExpect} ->
-                      {0 st : DirectTransferStep} ->
-                      {0 wa : FnGraph} -> {0 fns : List FnGraph} ->
-                      wa.fnId = st.workerId ->
-                      SM.lookup st.workerId wm = Just (expectOf st) ->
-                      All (\fg => BatchNoAllocOk wm fg) fns ->
-                      Elem wa fns ->
-                      NoFreshSumAlloc st.sid wa
-batchToNoFreshAlloc {wm} {st} {wa} eqId lk (h :: _) Here =
-  let 0 eqM : (SM.lookup wa.fnId wm = Just (expectOf st))
-      eqM = trans (cong (\f => SM.lookup f wm) eqId) lk
-  in replace {p = \m => All (AllocOkNode m) wa.nodes} eqM h
-batchToNoFreshAlloc eqId lk (_ :: hs) (There el) = batchToNoFreshAlloc eqId lk hs el
-
-export
-0 notElemFromMap : {0 xs : List FnId} -> {0 x : FnId} -> {0 v : Type} ->
-                 {0 m : SM.SortedMap FnId v} -> {0 val : v} ->
-                 All (\r => SM.lookup r m = Nothing) xs ->
-                 SM.lookup x m = Just val ->
-                 Not (Elem x xs)
-notElemFromMap (h :: _)  lk Here      = absurd (trans (sym h) lk)
-notElemFromMap (_ :: hs) lk (There el) = notElemFromMap hs lk el
 
 -- Collect membership evidence during the single module scan.
 public export
@@ -265,54 +185,31 @@ fnEqByUniqueId uniq el1 id1 el2 id2 =
   justInj' (trans (sym (findUniqueFn _ uniq f1 el1 fid id1))
                   (findUniqueFn _ uniq f2 el2 fid id2))
 
-export
-0 batchToSoleObserver : {0 before, after : UIRModule} -> {0 steps : List DirectTransferStep} ->
-                        {0 st : DirectTransferStep} ->
-                        (0 uniqBefore : DistinctFnIds before.fns) ->
-                        (0 inSteps : Elem st steps) ->
-                        DirectTransferBatch before after steps ->
-                        SoleObserver before st.callerId st.workerId st.beforeSite
-batchToSoleObserver uniqBefore inSteps (MkDirectTransferBatch _ bRoots _ bAll _ _ certs) =
-  let 0 cert = indexAll inSteps certs
-      0 notRoot = notElemFromMap bRoots cert.workerKeyEq
-      0 cHit = findUniqueFn before.fns uniqBefore cert.callerBefore cert.callerBIn st.callerId cert.callerBId
-      0 wHit = findUniqueFn before.fns uniqBefore cert.workerBefore cert.workerBIn st.workerId cert.workerBId
-      0 uniq = batchToNoOtherCall cert.workerKeyEq bAll
-  in MkSoleObserver cert.distinctFns notRoot
-       (cert.callerBefore ** cert.obsNode ** (cHit, cert.obsNodeIn, cert.obsSiteEq, cert.obsCallEq))
-       (cert.workerBefore ** wHit)
-       uniq
-
-export
-0 batchToTailTransferEdge : {0 before, after : UIRModule} -> {0 steps : List DirectTransferStep} ->
-                            {0 st : DirectTransferStep} ->
-                            (0 uniqAfter : DistinctFnIds after.fns) ->
-                            (0 inSteps : Elem st steps) ->
-                            DirectTransferBatch before after steps ->
-                            TailTransferEdge after st.callerId st.workerId st.afterSite
-batchToTailTransferEdge uniqAfter inSteps (MkDirectTransferBatch _ _ aRoots _ aAll _ certs) =
-  let 0 cert = indexAll inSteps certs
-      0 notRoot = notElemFromMap aRoots cert.workerKeyEq
-      0 cHit = findUniqueFn after.fns uniqAfter cert.callerAfter cert.callerAIn st.callerId cert.callerAId
-      0 wHit = findUniqueFn after.fns uniqAfter cert.workerAfter cert.workerAIn st.workerId cert.workerAId
-      0 allTail = batchToAfterTail cert.workerKeyEq aAll
-  in MkTailTransferEdge notRoot
-       (cert.callerAfter ** cert.tailNode ** (cHit, cert.tailNodeIn, cert.tailSiteEq, cert.tailCallEq))
-       (cert.workerAfter ** wHit)
-       allTail
-
 decEqCallKind : (a, b : CallKind) -> Dec (a = b)
 decEqCallKind DirectCall DirectCall = Yes Refl
 decEqCallKind TailCall   TailCall   = Yes Refl
 decEqCallKind DirectCall TailCall   = No (\case Refl impossible)
 decEqCallKind TailCall   DirectCall = No (\case Refl impossible)
 
+decEqParamSpecs : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
+decEqParamSpecs [] [] = Yes Refl
+decEqParamSpecs [] (_ :: _) = No (\case Refl impossible)
+decEqParamSpecs (_ :: _) [] = No (\case Refl impossible)
+decEqParamSpecs ((t1, m1) :: xs) ((t2, m2) :: ys) =
+  case decEqTy t1 t2 of
+    No neq => No (\case Refl => neq Refl)
+    Yes Refl => case decEq m1 m2 of
+      No neq => No (\case Refl => neq Refl)
+      Yes Refl => case decEqParamSpecs xs ys of
+        No neq => No (\case Refl => neq Refl)
+        Yes Refl => Yes Refl
+
 checkRootParamSpecs : (ca, cb : FnGraph) ->
                       Either DirectError (Subset () (\_ => RootParamSpecs ca = RootParamSpecs cb))
 checkRootParamSpecs ca cb with (ca.rootArgs) | (cb.rootArgs)
-  _ | Just xs | Just ys = case argumentAgreement xs ys of
-    EYes eq => Right (Element () (cong Just eq))
-    ENo _   => Left (LostResult ca.fnName cb.retTy ca.retTy)
+  _ | Just xs | Just ys = case decEqParamSpecs (map argSpec xs) (map argSpec ys) of
+    Yes eq => Right (Element () (cong Just eq))
+    No _   => Left (LostResult ca.fnName cb.retTy ca.retTy)
   _ | Nothing | _ = Left (BrokenTransfer (ErrInFunction ca.fnName (ErrMissingRegion ca.root)))
   _ | _ | Nothing = Left (BrokenTransfer (ErrInFunction cb.fnName (ErrMissingRegion cb.root)))
 

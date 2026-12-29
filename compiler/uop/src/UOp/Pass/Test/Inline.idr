@@ -469,6 +469,19 @@ mkIfConvMinMod t cmp {two} =
         [ fnRoot [MkBlockArg 0 t Borrow, MkBlockArg 1 t Borrow] [] 3, swArm 1 0 [] 4, swArm 2 0 [] 5 ]
   in moduleOf fg.fnId [] [] [fg]
 
+mkTwoCallRetireMod : UIRModule
+mkTwoCallRetireMod =
+  let helper = MkFnGraph 0 "inc1" i64Ty 0
+        [ cI64 1 0 1, bindNode 2 i64Ty 0 [0, 1] (InstAlu AluAdd), retN 3 0 2 ]
+        [ fnRoot [MkBlockArg 0 i64Ty Borrow] [] 3 ]
+      caller = MkFnGraph 1 "two_calls" i64Ty 0
+        [ bindNode 2 i64Ty 0 [0] (InstCall 0)
+        , bindNode 3 i64Ty 0 [1] (InstCall 0)
+        , bindNode 4 i64Ty 0 [2, 3] (InstAlu AluAdd)
+        , retN 5 0 4 ]
+        [ fnRoot twoInts [2, 3] 5 ]
+  in moduleOf caller.fnId [] [] [helper, caller]
+
 -- From here on a literal is a count.
 %hide UOp.Id.Numbered.fromInteger
 
@@ -629,11 +642,19 @@ refusePiece input args expected = do
   assertEq ("Preserve nonlinear or reordered append " ++ expected)
     (MkStrWriterStats 0 0, (_ ** VStr (unpack expected))) (stats, actual)
 
+twoCallRetire : Tested String
+twoCallRetire = do
+  (m, root, _) <- inlined mkTwoCallRetireMod
+  val <- eval m root [signed 10, signed 30] emptyHeap
+  assertEq "Two calls to private clean helper both inline and retire helper"
+    (0, 1, signed 42) (countOp OpCall root, length m.fns, val)
+
 export
 inlineAndWriterChecks : List (Lazy (Tested String))
 inlineAndWriterChecks =
   [ Delay guardedDivision, Delay sharedCycle, Delay etaPair, Delay productJoin
   , Delay conditionalTag, Delay threadJoin, Delay specializedClosure, Delay localMemo, Delay repeatedCaf
+  , Delay twoCallRetire
   , Delay (writer mkTailAccStrMod tailAccLowered 1 [signed 4, (_ ** VStr ['a', 'b']), (_ ** VStr ['!'])] "!abababab")
   , Delay (writer (joinedText OrderedPieces) tailAccLowered 1 [signed 3, (_ ** VBool True), (_ ** VStr ['!'])] "!xxx")
   , Delay (refusePiece (joinedText ReversedPieces) [signed 3, (_ ** VBool False), (_ ** VStr ['!'])] "yyy!")

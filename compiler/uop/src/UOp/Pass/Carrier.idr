@@ -100,10 +100,15 @@ export soleConsumer : Demands -> FnId -> Bool; soleConsumer d fn = let u = usesO
 callUses m = runST (\s => do
   uses <- newSTIdTable {s} m.nextFn (Seen 0 False False)
   forEachST (forget m.roots) (\fn => modifyIdTable uses fn { fixed := True, observesReturn := True })
-  forEachST m.fns (\f => forEachST f.nodes (\n => case n.instr of
-    InstCall fn => modifyIdTable uses fn (if fn == f.fnId then { observesReturn := True } else { outside $= S })
-    InstTailCall fn => unlessST (fn == f.fnId) (modifyIdTable uses fn { outside $= S, observesReturn := True })
-    _ => pure ()))
+  forEachST m.fns (\f => do
+    leaves <- leavesFnST f
+    forEachST f.nodes (\n => case n.instr of
+      InstCall fn => modifyIdTable uses fn (if fn == f.fnId then { observesReturn := True } else { outside $= S })
+      InstTailCall fn =>
+        if fn == f.fnId
+          then unlessST !(leaves n.home) (modifyIdTable uses fn { observesReturn := True })
+          else modifyIdTable uses fn { outside $= S, observesReturn := True }
+      _ => pure ()))
   rows <- mapListST (\f => map (f.fnId,) (readIdTable uses f.fnId)) m.fns
   pure (factsFrom (Seen 0 True True) m.nextFn (mapMaybe (\(fn, row) => map (fn,) row) rows)))
 

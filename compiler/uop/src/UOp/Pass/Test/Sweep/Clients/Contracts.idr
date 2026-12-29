@@ -348,3 +348,88 @@ wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
       in wcNoFinFuel eq1 fin2
     go eqB (S (S j) ** fin2 ** m) =
       matchRet eqB (wcEvalAfterFalse oracle j) (rewrite eqB in FinRet) fin2 m
+
+-- Positive progress-sensitive speedup witness: slow takes 2 extra silent fuel steps.
+0 fastSideTwoStepsEarlier :
+  let fast : Nat -> EvalOutcome
+      fast Z = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+      fast (S _) = OutReturned (TBool ** VBool True) UOp.Eval.emptyHeap
+      slow : Nat -> EvalOutcome
+      slow Z = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+      slow (S Z) = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+      slow (S k) = fast k
+  in RunsEquiv slow fast
+fastSideTwoStepsEarlier =
+  runsSpeedup 2
+    (\k => case k of Z => ((), (Refl, Refl)); S _ => ((), (Refl, Refl, Refl)))
+    (\j, lt => case j of
+      Z => (UOp.Eval.emptyHeap ** (Refl, obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl))
+      S Z => (UOp.Eval.emptyHeap ** (Refl, obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl))
+      S (S _) => absurd (notSuccLTEZero (fromLteSucc (fromLteSucc lt))))
+    (\k => case k of Z => Refl; S _ => Refl)
+
+-- Negative changed-callee control: same caller shape, worker returns 1 vs 2.
+ccCallerId, ccWorkerId : FnId
+ccCallerId = Builtin.fst (allot emptyBound)
+ccWorkerId = Builtin.fst (allot (widen emptyBound ccCallerId))
+
+ccRgnC, ccRgnW : RegionId
+ccRgnC = Builtin.fst (allot emptyBound)
+ccRgnW = Builtin.fst (allot (widen emptyBound ccRgnC))
+
+ccCaller, ccWorker1, ccWorker2 : FnGraph
+ccCaller = MkFnGraph ccCallerId "cc_caller" clientI64 ccRgnC
+             [ (mkTermNode (idAt 0) ccRgnC [] (InstTailCall ccWorkerId)).node ]
+             [ MkRegionNode ccRgnC Nothing RgnFnBody [] [] [] (idAt 0) ]
+ccWorker1 = MkFnGraph ccWorkerId "cc_worker" clientI64 ccRgnW
+              [ clientConst64 (idAt 1) ccRgnW 1
+              , (mkTermNode (idAt 2) ccRgnW [idAt 1] InstReturn).node ]
+              [ MkRegionNode ccRgnW Nothing RgnFnBody [] [] [idAt 1] (idAt 2) ]
+ccWorker2 = MkFnGraph ccWorkerId "cc_worker" clientI64 ccRgnW
+              [ clientConst64 (idAt 1) ccRgnW 2
+              , (mkTermNode (idAt 2) ccRgnW [idAt 1] InstReturn).node ]
+              [ MkRegionNode ccRgnW Nothing RgnFnBody [] [] [idAt 1] (idAt 2) ]
+
+0 ccEvalAt : (oracle : HostOracle) -> (w : FnGraph) -> (n : Integer) ->
+             (0 eqW : w = MkFnGraph Contracts.ccWorkerId "cc_worker" Contracts.clientI64 Contracts.ccRgnW
+                           [ clientConst64 (idAt 1) Contracts.ccRgnW n
+                           , (mkTermNode (idAt 2) Contracts.ccRgnW [idAt 1] InstReturn).node ]
+                           [ MkRegionNode Contracts.ccRgnW Nothing RgnFnBody [] [] [idAt 1] (idAt 2) ]) ->
+             (j : Nat) ->
+             runFnWith oracle (S (S j)) [w, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap
+               = OutReturned (Contracts.clientI64 ** mkVBits W64 Signed n) UOp.Eval.emptyHeap
+ccEvalAt oracle _ n Refl j with (sizeAccessible (S (S j)))
+  _ | Access rec with (rec (S j) (LTESucc reflexive))
+    _ | Access _ = Refl
+
+0 changedCalleeNoRunsEquiv :
+  (oracle : HostOracle) ->
+  RunsEquiv (\k => runFnWith oracle k [Contracts.ccWorker1, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap)
+            (\k => runFnWith oracle k [Contracts.ccWorker2, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap) ->
+  Void
+changedCalleeNoRunsEquiv oracle (_, fwd, _, _, _) =
+  let 0 eq1 = ccEvalAt oracle ccWorker1 1 Refl 0
+  in go eq1 (fwd 2 (rewrite eq1 in FinRet))
+  where
+    0 matchRet : {0 o1, o2 : EvalOutcome} ->
+                 (0 e1 : o1 = OutReturned (Contracts.clientI64 ** mkVBits W64 Signed 1) UOp.Eval.emptyHeap) ->
+                 (0 e2 : o2 = OutReturned (Contracts.clientI64 ** mkVBits W64 Signed 2) UOp.Eval.emptyHeap) ->
+                 (0 f1 : Finished o1) -> (0 f2 : Finished o2) ->
+                 MatchObs o1 o2 f1 f2 -> Void
+    matchRet Refl Refl FinRet FinRet (_ ** (_, ObsScalar _ eq, _, _)) = absurd eq
+
+    0 go : (0 eq1 : runFnWith oracle 2 [Contracts.ccWorker1, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap
+                      = OutReturned (Contracts.clientI64 ** mkVBits W64 Signed 1) UOp.Eval.emptyHeap) ->
+           (k2 : Nat ** fin2 : Finished (runFnWith oracle k2 [Contracts.ccWorker2, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap) **
+            MatchObs (runFnWith oracle 2 [Contracts.ccWorker1, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap)
+                     (runFnWith oracle k2 [Contracts.ccWorker2, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap)
+                     (rewrite eq1 in FinRet) fin2) -> Void
+    go _ (Z ** fin2 ** _) = wcNoFinFuel Refl fin2
+    go _ (S Z ** fin2 ** _) =
+      let 0 eqF : runFnWith oracle 1 [Contracts.ccWorker2, Contracts.ccCaller] Contracts.ccCaller [] UOp.Eval.emptyHeap
+                    = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+          eqF with (sizeAccessible (the Nat 1))
+            _ | Access _ = Refl
+      in wcNoFinFuel eqF fin2
+    go eq1 (S (S j) ** fin2 ** m) =
+      matchRet eq1 (ccEvalAt oracle ccWorker2 2 Refl j) (rewrite eq1 in FinRet) fin2 m

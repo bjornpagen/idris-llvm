@@ -295,18 +295,19 @@ sweepCaller env i = do
         Just choice <- pure choiceAt | Nothing => note (OptDeclined (either id (const DeclInlineSpliceFailed) whole))
         let armKey = case choice of Body _ => Nothing; Arm c _ _ => Just c
             label = (callerKey, specKeyOf env cal, armKey)
+            retiring = case (choice, retained) of (Body True, False) => True; _ => False
             usedNodes = case choice of Body _ => cal.nodes; Arm _ _ pl => pl.armNodes
         prior <- readSTRef env.spentInlines
-        Nothing <- pure (SM.lookup label prior) | Just _ => note (OptDeclined DeclInlineHistorySeen)
+        False <- pure (not retiring && isJust (SM.lookup label prior)) | True => note (OptDeclined DeclInlineHistorySeen)
         safeDrops <- keepsDrops scope usedNodes root n
         ifST safeDrops (do
           mEdit <- case choice of
             Body _ => spliceAt scope cal n cal.root Nothing
             Arm _ entry pl => spliceAt scope cal n entry (Just pl)
           Just edit <- pure mEdit | Nothing => note (OptDeclined DeclInlineSpliceFailed)
-          case (choice, retained) of
-            (Body True, False) => deleteST env.fnsTbl ci >> deleteST env.callCountTbl ci >> deleteST env.infoTbl ci
-            _ => do
+          if retiring
+            then deleteST env.fnsTbl ci >> deleteST env.callCountTbl ci >> deleteST env.infoTbl ci
+            else do
               modifyST env.callCountTbl ci (Just . flip minus 1 . fromMaybe 0)
               targetsST (additions edit) (\j => modifyST env.callCountTbl j (Just . S . fromMaybe 0))
           note (OptApplied (case choice of Arm _ _ _ => AppInlinePeel; Body _ => if tail then AppInlineTail else AppInlineCall))
@@ -319,7 +320,7 @@ sweepCaller env i = do
               callerCons1 = foldl (\acc, (oldId, newId) =>
                 maybe acc (\orig => SM.insert newId orig acc) (SM.lookup oldId calCons)) callerCons0 (spliceOriginMap edit)
           writeSTRef env.conOriginsRef (SM.insert i callerCons1 allCons)
-          modifySTRef env.spentInlines (SM.insert label ())
+          unlessST retiring (modifySTRef env.spentInlines (SM.insert label ()))
           modifySTRef env.novelSpent S
           writeSTRef changed True
           publish scope edit) (note (OptDeclined DeclInlineRetained))
@@ -471,7 +472,7 @@ refine cfg (S left) pinned plan = do
   (q, more) <- planWorkersWith Planned cfg plan.origins round.cons plan.spentSpecs round.program
                   (observeCalls (programModule round.program)) (callsGraph (programModule round.program)) ok round.entries
   let notes = round.notes ++ more
-  if q.newSpecs == 0 && round.novel == 0
+  if q.newSpecs == 0 && round.novel == 0 && q.stats.specsCreated == 0
     then Right (Settled q.program q.linked q.entries (combineInlineStats round.counts q.stats) notes round.residual zeroRes)
     else do
       out <- refine cfg left (round.promised, round.spent) q
@@ -496,6 +497,8 @@ runInlining : OptNotesConfig -> (p : Program PhPostDefunc imports) -> (d : Deman
 runInlining cfg p d observed ok = do
   (plan, prior) <- planWorkersWith Planned cfg SM.empty (seedModuleCons (programModule p)) SM.empty p d observed ok Refl
   let m = programModule plan.program
-      bound = S (foldl (\acc, cm => acc + length (SM.toList cm)) (length m.fns) (map snd (SM.toList plan.conOrigins)))
+      fnCount = length m.fns
+      conCount = foldl (\acc, cm => acc + length (SM.toList cm)) 0 (map snd (SM.toList plan.conOrigins))
+      bound = S (fnCount + fnCount * S conCount)
   done <- refine cfg bound ([], SM.empty) plan
   Right ({ notes $= (prior ++) } done)

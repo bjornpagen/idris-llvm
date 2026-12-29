@@ -41,9 +41,9 @@ addRewriteStats : RewriteStats -> RewriteStats -> RewriteStats
 addRewriteStats a b = MkRewriteStats (a.folded + b.folded) (a.csed + b.csed)
   (a.guardsEliminated + b.guardsEliminated) (a.switchesFolded + b.switchesFolded) (a.dced + b.dced)
 
-rewriteBodies : List Nat -> ConstructorRows -> STRef s RewriteStats ->
+rewriteBodies : Maybe (STSet FnId s) -> List Nat -> ConstructorRows -> STRef s RewriteStats ->
                 (m : UIRModule) -> ST s (Either RewriteError (BodyRevision (\_ => ()) m.fns))
-rewriteBodies plain rows stats m =
+rewriteBodies dirtyOnly plain rows stats m =
   let facts = rewritePermissions m
   in map (either Left Right) $
        editBodies' m.fns (visit facts)
@@ -51,15 +51,19 @@ rewriteBodies plain rows stats m =
     visit : CallPermissions ShareAndDiscard -> (f : FnGraph) ->
             ST s (Either RewriteError (BodyAction (\_ => ()) f))
     visit facts f = do
-      Right (edit, raw) <- optimizeOpsST plain facts rows f
-        | Left err => pure (Left err)
-      let (g, dced) = dceAndCompact facts (installOps f edit)
-      modifySTRef stats (addRewriteStats ({ dced := dced } raw))
-      if raw == zeroRewriteStats && dced == 0
-        then pure (Right (Preserve ()))
-        else case sameSignatureDec g f of
-               Yes ok => pure (Right (Recheck g ok))
-               No _ => pure (Left (ErrInvalidSplitPlan f.fnId))
+      skip <- case dirtyOnly of
+        Nothing => pure False
+        Just dirty => map not (testBitST dirty f.fnId)
+      if skip then pure (Right (Preserve ())) else do
+        Right (edit, raw) <- optimizeOpsST plain facts rows f
+          | Left err => pure (Left err)
+        let (g, dced) = dceAndCompact facts (installOps f edit)
+        modifySTRef stats (addRewriteStats ({ dced := dced } raw))
+        if raw == zeroRewriteStats && dced == 0
+          then pure (Right (Preserve ()))
+          else case sameSignatureDec g f of
+                 Yes ok => pure (Right (Recheck g ok))
+                 No _ => pure (Left (ErrInvalidSplitPlan f.fnId))
 
     editBodies' : (source : List FnGraph) ->
                   ((f : FnGraph) -> ST s (Either RewriteError (BodyAction (\_ => ()) f))) ->
@@ -80,11 +84,12 @@ rewriteBodies plain rows stats m =
             Recheck g sig => walk fs (g :: out) (g :: todo)
               (\xs, ys, rest => resume (g :: xs) (g :: ys) (ReplacedBody sig rest))
 
-applySplits : (m : UIRModule) -> SplitPlan m -> ST s (List FnGraph, ScalarSplitStats)
+applySplits : (m : UIRModule) -> SplitPlan m -> ST s (List FnGraph, ScalarSplitStats, STSet FnId s)
 applySplits m plan = do
   calls <- newSTRef (the Nat 0)
-  rows <- mapListST (rewriteSplitFn calls) m.fns
-  pure (rows, splitStatsFor plan !(readSTRef calls))
+  dirty <- newSTBitSet m.nextFn
+  rows <- mapListST (rewriteSplitFn calls dirty) m.fns
+  pure (rows, splitStatsFor plan !(readSTRef calls), dirty)
   where
     expandArgs : STRef s (Bound Definitions) -> STMap UOpId s (List UOpId) -> List BlockArg -> List ParamSplit -> ST s (List BlockArg)
     expandArgs nRef pMap (a :: as) (SplitParam _ fTys :: ps) = do
@@ -93,11 +98,12 @@ applySplits m plan = do
       map (newAs ++) (expandArgs nRef pMap as ps)
     expandArgs nRef pMap (a :: as) (KeepParam :: ps) = map (a ::) (expandArgs nRef pMap as ps)
     expandArgs _ _ as _ = pure as
-    rewriteSplitFn : STRef s Nat -> FnGraph -> ST s FnGraph
-    rewriteSplitFn callsRef fg = do
+    rewriteSplitFn : STRef s Nat -> STSet FnId s -> FnGraph -> ST s FnGraph
+    rewriteSplitFn callsRef dirty fg = do
       let myPlan = splitAtFn plan fg.fnId
           hasCall = any (\n => maybe False (isJust . splitAtFn plan . (.callee)) (directCall n)) fg.nodes
       if isNothing myPlan && not hasCall then pure fg else do
+        setBitST dirty fg.fnId
         let cap0 = definitionCapacity fg
             rCap = regionCapacity fg
         nextRef <- newSTRef cap0
@@ -202,12 +208,12 @@ rewriteRows hw cfg src plain = runST $ \s => do
   let build : List FnGraph -> UIRModule
       build fs = MkUIRModule src.roots src.nextFn src.sums src.closures fs
       visit = rewriteBodies plain rows stats
-  Right rev1 <- visit src | Left err => pure (Left err)
+  Right rev1 <- visit Nothing src | Left err => pure (Left err)
   notes <- newOptNoteLog cfg
   let prepared = revisedModule src rev1
   case !(planSplits prepared notes) of
     Nothing => pure (Right (Done (SameSigs prepared rev1 Refl) !(readSTRef stats) (MkScalarSplitStats 0 0) !(readOptNotesST notes)))
     Just plan => do
-      (fs, counts) <- applySplits prepared plan
-      Right rev2 <- visit (build fs) | Left err => pure (Left err)
+      (fs, counts, dirty) <- applySplits prepared plan
+      Right rev2 <- visit (Just dirty) (build fs) | Left err => pure (Left err)
       pure (Right (Done (SplitSigs (revisedModule (build fs) rev2) Refl) !(readSTRef stats) counts !(readOptNotesST notes)))

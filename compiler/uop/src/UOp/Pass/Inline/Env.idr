@@ -47,8 +47,8 @@ Show InlineStats where
         ++ ",cafs=" ++ show s.cafsMemoized ++ ",joins=" ++ show s.joinsSimplified ++ ")"
 
 export
-reachablePartitionST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a, List FnId)
-reachablePartitionST graph cap seeds order table = do
+reachableST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a)
+reachableST graph cap seeds order table = do
   res <- visitOnceCheckedST cap (filter (within cap) seeds) (\fn => case !(lookupST table fn) of
     Nothing => pure []
     Just f => do
@@ -56,16 +56,12 @@ reachablePartitionST graph cap seeds order table = do
       targetsST (graph f).nodes (\callee => whenST (within cap callee) (ignore (pushSTVec ns callee)))
       toListSTVec ns)
   case res of
-    Left _ => pure ([], order)
+    Left _ => pure []
     Right live => do
-      (kept, retired) <- foldListST (\(k, r), fn => do
-        True <- memberVisited live fn | False => pure (k, fn :: r)
-        pure (maybe k (\f => f :: k) !(lookupST table fn), r)) ([], []) order
-      pure (reverse kept, reverse retired)
-
-export
-reachableST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a)
-reachableST graph cap seeds order table = map Builtin.fst (reachablePartitionST graph cap seeds order table)
+      kept <- foldListST (\k, fn => do
+        True <- memberVisited live fn | False => pure k
+        pure (maybe k (\f => f :: k) !(lookupST table fn))) [] order
+      pure (reverse kept)
 
 public export
 data FnPartition : (0 input, kept : List FnGraph) -> (0 retired : List FnId) -> Type where
@@ -123,11 +119,5 @@ retireDetachedPartition owners candidate m = runST (\s => do
         | False => go live fs (f :: doneRev) keptRev (f.fnId :: retRev) (FPRetire f pRev) eqRev
       go live fs (f :: doneRev) (f :: keptRev) retRev (FPKeep f pRev) eqRev
 
-export
-retireDetachedFns : (Demands, FnId -> Bool, UIRModule) -> (List FnGraph, List FnId)
-retireDetachedFns (owners, candidate, m) =
-  let res = retireDetachedPartition owners candidate m
-  in (res.kept, res.retired)
-
 export retireDetached : (Demands, FnId -> Bool, UIRModule) -> UIRModule
-retireDetached args@(_, _, m) = { fns := Builtin.fst (retireDetachedFns args) } m
+retireDetached (owners, candidate, m) = { fns := (retireDetachedPartition owners candidate m).kept } m

@@ -88,24 +88,46 @@ planSplits m notes = do
     (pCount, planRows) <- foldListST (\acc@(tot, rows), fg => do
       Just (Just sites) <- readIdTable hits fg.fnId | _ => pure acc
       Just root <- pure (fastRootRegion fg) | Nothing => pure acc
-      let choose : Nat -> BlockArg -> ST s (ParamSplit, Nat)
-          choose idx a = case a.argTy of
-            TSum sid => case SM.lookup sid singleMap of
-              Just fs => if a.argMode == Unique || isJust (SM.lookup sid blocked) || isNothing (SM.lookup idx sites)
-                           || not (onlyProjected fg idx a sid (length fs))
-                         then pure (KeepParam, 0)
-                         else emitOptNoteST notes PassScalarSplit fg.fnName (SubjParam idx) (OptApplied (AppScalarSplitLoop (length fs))) >>
-                              pure (SplitParam sid fs, 1)
-              Nothing => pure (KeepParam, 0)
-            _ => pure (KeepParam, 0)
+      let projOk = projectedArgs fg root singleMap blocked sites
+          choose : Nat -> BlockArg -> ST s (ParamSplit, Nat)
+          choose idx a = case SM.lookup a.argId projOk of
+            Nothing => pure (KeepParam, 0)
+            Just (sid, fs) =>
+              emitOptNoteST notes PassScalarSplit fg.fnName (SubjParam idx) (OptApplied (AppScalarSplitLoop (length fs))) >>
+              pure (SplitParam sid fs, 1)
       (sp, cnt) <- foldListST (\(ps, c), (i, a) => map (\(p, d) => (p :: ps, c + d)) (choose i a)) ([], the Nat 0) (indexFrom 0 root.args)
       pure (if cnt == 0 then acc else (tot + cnt, (fg.fnId, Just (length root.args, reverse sp)) :: rows))) (the Nat 0, []) m.fns
     pure (if pCount == 0 then Nothing else Just (Chosen pCount (factsFrom Nothing m.nextFn planRows)))
   where
-    onlyProjected : FnGraph -> Nat -> BlockArg -> Nat -> Nat -> Bool
-    onlyProjected fg slotIdx arg sid nF = all (\nd =>
-      if not (elem arg.argId nd.src) then True
-      else case (nd.instr, nd.src) of
-        (InstField fsid 0 fi, [x]) => x == arg.argId && fsid == sid && fi < nF
-        (InstTag, [x]) => x == arg.argId
-        _ => maybe False (\ct => ct.callee == fg.fnId && maybe False ((== length nd.src) . length . (.args)) (fastRootRegion fg) && all (\(i, u) => u /= arg.argId || i == slotIdx) (indexFrom 0 nd.src)) (directCall nd)) fg.nodes
+    -- Single O(V + E) pass per function validating all candidate params simultaneously.
+    projectedArgs : FnGraph -> RegionNode -> SM.SortedMap Nat (List Ty) -> SM.SortedMap Nat () ->
+                    SM.SortedMap Nat () -> SM.SortedMap UOpId (Nat, List Ty)
+    projectedArgs fg root singleMap blocked sites =
+      let seed : SM.SortedMap UOpId (Nat, Nat, List Ty)
+          seed = foldl (\m, (idx, a) => case a.argTy of
+            TSum sid => case SM.lookup sid singleMap of
+              Just fs => if a.argMode == Unique || isJust (SM.lookup sid blocked) || isNothing (SM.lookup idx sites)
+                           then m
+                           else SM.insert a.argId (idx, sid, fs) m
+              Nothing => m
+            _ => m) SM.empty (indexFrom 0 root.args)
+      in if null seed then SM.empty
+         else map (\(_, sid, fs) => (sid, fs)) (foldl step seed fg.nodes)
+      where
+        killAll : SM.SortedMap UOpId (Nat, Nat, List Ty) -> List UOpId -> SM.SortedMap UOpId (Nat, Nat, List Ty)
+        killAll m = foldl (flip SM.delete) m
+
+        step : SM.SortedMap UOpId (Nat, Nat, List Ty) -> UOpNode -> SM.SortedMap UOpId (Nat, Nat, List Ty)
+        step m nd = if null m then m else case (nd.instr, nd.src) of
+          (InstField fsid 0 fi, [x]) => case SM.lookup x m of
+            Just (_, sid, fs) => if fsid == sid && fi < length fs then m else SM.delete x m
+            Nothing => m
+          (InstTag, [_]) => m
+          _ => case directCall nd of
+            Just ct =>
+              if ct.callee == fg.fnId && length nd.src == length root.args
+                then foldl (\acc, (i, u) => case SM.lookup u acc of
+                       Just (slotIdx, _, _) => if i == slotIdx then acc else SM.delete u acc
+                       Nothing => acc) m (indexFrom 0 nd.src)
+                else killAll m nd.src
+            Nothing => killAll m nd.src

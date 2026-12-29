@@ -54,7 +54,6 @@ data OptSubject
   | SubjParam Nat
   | SubjSum Nat
   | SubjNode UOpId
-  | SubjRegion RegionId
 
 public export
 Eq OptSubject where
@@ -63,7 +62,6 @@ Eq OptSubject where
   SubjParam a  == SubjParam b  = a == b
   SubjSum a    == SubjSum b    = a == b
   SubjNode a   == SubjNode b   = a == b
-  SubjRegion a == SubjRegion b = a == b
   _            == _            = False
 
 public export
@@ -73,7 +71,6 @@ Show OptSubject where
   show (SubjParam i)   = "param#" ++ show i
   show (SubjSum sid)   = "sum#" ++ show sid
   show (SubjNode u)    = "v" ++ show u
-  show (SubjRegion r)  = "r" ++ show r
 
 public export
 data UnboxedKind
@@ -108,10 +105,8 @@ data OptAppliedKind
   = AppInlineTail
   | AppInlineCall
   | AppInlinePeel
-  | AppInlineHotBoost
   | AppLayoutUnboxed UnboxedKind
   | AppScalarSplitLoop Nat
-  | AppScalarSplitJoin Nat
   | AppClosureSpecialized
   | AppBorrowInferred
   | AppPerceusReuseSame Nat
@@ -124,10 +119,8 @@ Eq OptAppliedKind where
   AppInlineTail          == AppInlineTail          = True
   AppInlineCall          == AppInlineCall          = True
   AppInlinePeel          == AppInlinePeel          = True
-  AppInlineHotBoost      == AppInlineHotBoost      = True
   AppLayoutUnboxed a     == AppLayoutUnboxed b     = a == b
   AppScalarSplitLoop a   == AppScalarSplitLoop b   = a == b
-  AppScalarSplitJoin a   == AppScalarSplitJoin b   = a == b
   AppClosureSpecialized  == AppClosureSpecialized  = True
   AppBorrowInferred      == AppBorrowInferred      = True
   AppPerceusReuseSame a  == AppPerceusReuseSame b  = a == b
@@ -141,10 +134,8 @@ Show OptAppliedKind where
   show AppInlineTail            = "inline-tail"
   show AppInlineCall            = "inline-call"
   show AppInlinePeel            = "inline-peel"
-  show AppInlineHotBoost        = "inline-hot-profile"
   show (AppLayoutUnboxed k)     = "unbox(" ++ show k ++ ")"
   show (AppScalarSplitLoop n)   = "scalar-split-loop(fields=" ++ show n ++ ")"
-  show (AppScalarSplitJoin n)   = "scalar-split-join(fields=" ++ show n ++ ")"
   show AppClosureSpecialized    = "closure-specialized"
   show AppBorrowInferred        = "borrow-inferred"
   show (AppPerceusReuseSame b)  = "reuse-same(bytes=" ++ show b ++ ")"
@@ -160,24 +151,9 @@ data OptDeclineReason
   | DeclInlineSingleUseBlock
   | DeclInlineHasBlockOp
   | DeclInlineHasJoin
-  | DeclInlineMultiUseTooLarge Nat Nat Nat
   | DeclInlineNoExitVal
   | DeclInlineSpliceFailed
   | DeclInlineHistorySeen
-  | DeclLayoutCyclic
-  | DeclLayoutPinned
-  | DeclLayoutTooManyCtors Nat
-  | DeclLayoutTooManyFields Nat
-  | DeclLayoutTooManyLeaves Nat
-  | DeclLayoutTooLargeBytes Nat
-  | DeclLayoutFieldNotInlineable
-  | DeclLayoutEitherMismatch
-  | DeclScalarSplitEscapesWhole
-  | DeclScalarSplitArityBudget Nat
-  | DeclScalarSplitNotSingleCtor
-  | DeclScalarSplitNoConInit
-  | DeclClosNotPrivate
-  | DeclClosMultiHopForward
   | DeclClosFieldNotAllowed
   | DeclClosMultiUseVal
   | DeclBorrowNonPrivate
@@ -195,96 +171,59 @@ data OptDeclineReason
 
 public export
 Eq OptDeclineReason where
-  DeclInlineSelfRec                 == DeclInlineSelfRec                 = True
-  DeclInlineFixed                   == DeclInlineFixed                   = True
-  DeclInlineRetained                == DeclInlineRetained                = True
-  DeclInlineSingleUseBlock          == DeclInlineSingleUseBlock          = True
-  DeclInlineHasBlockOp              == DeclInlineHasBlockOp              = True
-  DeclInlineHasJoin                 == DeclInlineHasJoin                 = True
-  DeclInlineMultiUseTooLarge a b c  == DeclInlineMultiUseTooLarge d e f  = a == d && b == e && c == f
-  DeclInlineNoExitVal               == DeclInlineNoExitVal               = True
-  DeclInlineSpliceFailed            == DeclInlineSpliceFailed            = True
-  DeclInlineHistorySeen             == DeclInlineHistorySeen             = True
-  DeclLayoutCyclic                  == DeclLayoutCyclic                  = True
-  DeclLayoutPinned                  == DeclLayoutPinned                  = True
-  DeclLayoutTooManyCtors a          == DeclLayoutTooManyCtors b          = a == b
-  DeclLayoutTooManyFields a         == DeclLayoutTooManyFields b         = a == b
-  DeclLayoutTooManyLeaves a         == DeclLayoutTooManyLeaves b         = a == b
-  DeclLayoutTooLargeBytes a         == DeclLayoutTooLargeBytes b         = a == b
-  DeclLayoutFieldNotInlineable      == DeclLayoutFieldNotInlineable      = True
-  DeclLayoutEitherMismatch          == DeclLayoutEitherMismatch          = True
-  DeclScalarSplitEscapesWhole       == DeclScalarSplitEscapesWhole       = True
-  DeclScalarSplitArityBudget a      == DeclScalarSplitArityBudget b      = a == b
-  DeclScalarSplitNotSingleCtor      == DeclScalarSplitNotSingleCtor      = True
-  DeclScalarSplitNoConInit          == DeclScalarSplitNoConInit          = True
-  DeclClosNotPrivate                == DeclClosNotPrivate                = True
-  DeclClosMultiHopForward           == DeclClosMultiHopForward           = True
-  DeclClosFieldNotAllowed           == DeclClosFieldNotAllowed           = True
-  DeclClosMultiUseVal               == DeclClosMultiUseVal               = True
-  DeclBorrowNonPrivate              == DeclBorrowNonPrivate              = True
-  DeclBorrowFbipReserved a          == DeclBorrowFbipReserved b          = a == b
-  DeclBorrowConsumed                == DeclBorrowConsumed                = True
-  DeclBorrowTailCycle               == DeclBorrowTailCycle               = True
-  DeclReuseNoMatchingCon a          == DeclReuseNoMatchingCon b          = a == b
-  DeclReuseCtorMismatch             == DeclReuseCtorMismatch             = True
-  DeclReuseUnknownTag               == DeclReuseUnknownTag               = True
-  DeclTrmcNonSumReturn              == DeclTrmcNonSumReturn              = True
-  DeclTrmcBlockingOps               == DeclTrmcBlockingOps               = True
-  DeclTrmcNoConsWrap                == DeclTrmcNoConsWrap                = True
-  DeclTrmcInterveningStmt a         == DeclTrmcInterveningStmt b         = a == b
-  DeclTrmcNonHoleField              == DeclTrmcNonHoleField              = True
-  _                                 == _                                 = False
+  DeclInlineSelfRec         == DeclInlineSelfRec         = True
+  DeclInlineFixed           == DeclInlineFixed           = True
+  DeclInlineRetained        == DeclInlineRetained        = True
+  DeclInlineSingleUseBlock  == DeclInlineSingleUseBlock  = True
+  DeclInlineHasBlockOp      == DeclInlineHasBlockOp      = True
+  DeclInlineHasJoin         == DeclInlineHasJoin         = True
+  DeclInlineNoExitVal       == DeclInlineNoExitVal       = True
+  DeclInlineSpliceFailed    == DeclInlineSpliceFailed    = True
+  DeclInlineHistorySeen     == DeclInlineHistorySeen     = True
+  DeclClosFieldNotAllowed   == DeclClosFieldNotAllowed   = True
+  DeclClosMultiUseVal       == DeclClosMultiUseVal       = True
+  DeclBorrowNonPrivate      == DeclBorrowNonPrivate      = True
+  DeclBorrowFbipReserved a  == DeclBorrowFbipReserved b  = a == b
+  DeclBorrowConsumed        == DeclBorrowConsumed        = True
+  DeclBorrowTailCycle       == DeclBorrowTailCycle       = True
+  DeclReuseNoMatchingCon a  == DeclReuseNoMatchingCon b  = a == b
+  DeclReuseCtorMismatch     == DeclReuseCtorMismatch     = True
+  DeclReuseUnknownTag       == DeclReuseUnknownTag       = True
+  DeclTrmcNonSumReturn      == DeclTrmcNonSumReturn      = True
+  DeclTrmcBlockingOps       == DeclTrmcBlockingOps       = True
+  DeclTrmcNoConsWrap        == DeclTrmcNoConsWrap        = True
+  DeclTrmcInterveningStmt a == DeclTrmcInterveningStmt b = a == b
+  DeclTrmcNonHoleField      == DeclTrmcNonHoleField      = True
+  _                         == _                         = False
 
 public export
 declineTag : OptDeclineReason -> String
-declineTag DeclInlineSelfRec                = "inline.self-rec"
-declineTag DeclInlineFixed                  = "inline.fixed-abi"
-declineTag DeclInlineRetained               = "inline.retained-unique-boundary"
-declineTag DeclInlineSingleUseBlock         = "inline.single-use-block"
-declineTag DeclInlineHasBlockOp             = "inline.has-block-op"
-declineTag DeclInlineHasJoin                = "inline.has-join"
-declineTag (DeclInlineMultiUseTooLarge _ _ _) = "inline.multi-use-too-large"
-declineTag DeclInlineNoExitVal              = "inline.no-exit-val"
-declineTag DeclInlineSpliceFailed           = "inline.splice-failed"
-declineTag DeclInlineHistorySeen            = "inline.history-seen"
-declineTag DeclLayoutCyclic                 = "layout.cyclic-sum"
-declineTag DeclLayoutPinned                 = "layout.pinned-sum"
-declineTag (DeclLayoutTooManyCtors _)       = "layout.too-many-ctors"
-declineTag (DeclLayoutTooManyFields _)      = "layout.too-many-fields"
-declineTag (DeclLayoutTooManyLeaves _)      = "layout.too-many-leaves"
-declineTag (DeclLayoutTooLargeBytes _)      = "layout.too-large-bytes"
-declineTag DeclLayoutFieldNotInlineable     = "layout.field-not-inlineable"
-declineTag DeclLayoutEitherMismatch         = "layout.either-mismatch"
-declineTag DeclScalarSplitEscapesWhole      = "scalar-split.escapes-whole"
-declineTag (DeclScalarSplitArityBudget _)   = "scalar-split.arity-budget"
-declineTag DeclScalarSplitNotSingleCtor     = "scalar-split.not-single-ctor"
-declineTag DeclScalarSplitNoConInit         = "scalar-split.no-con-init"
-declineTag DeclClosNotPrivate               = "closure-spec.not-private"
-declineTag DeclClosMultiHopForward          = "closure-spec.multi-hop-forward"
-declineTag DeclClosFieldNotAllowed          = "closure-spec.field-not-allowed"
-declineTag DeclClosMultiUseVal              = "closure-spec.multi-use-val"
-declineTag DeclBorrowNonPrivate             = "borrow.non-private"
-declineTag (DeclBorrowFbipReserved _)       = "borrow.fbip-reserved"
-declineTag DeclBorrowConsumed               = "borrow.consumed"
-declineTag DeclBorrowTailCycle              = "borrow.tail-cycle"
-declineTag (DeclReuseNoMatchingCon _)       = "perceus-reuse.no-matching-con"
-declineTag DeclReuseCtorMismatch            = "perceus-reuse.ctor-mismatch"
-declineTag DeclReuseUnknownTag              = "perceus-reuse.unknown-tag"
-declineTag DeclTrmcNonSumReturn             = "trmc.non-sum-return"
-declineTag DeclTrmcBlockingOps              = "trmc.blocking-ops"
-declineTag DeclTrmcNoConsWrap               = "trmc.no-cons-wrap"
-declineTag (DeclTrmcInterveningStmt _)      = "trmc.intervening-stmt"
-declineTag DeclTrmcNonHoleField             = "trmc.non-hole-field"
+declineTag DeclInlineSelfRec            = "inline.self-rec"
+declineTag DeclInlineFixed              = "inline.fixed-abi"
+declineTag DeclInlineRetained           = "inline.retained-unique-boundary"
+declineTag DeclInlineSingleUseBlock     = "inline.single-use-block"
+declineTag DeclInlineHasBlockOp         = "inline.has-block-op"
+declineTag DeclInlineHasJoin            = "inline.has-join"
+declineTag DeclInlineNoExitVal          = "inline.no-exit-val"
+declineTag DeclInlineSpliceFailed       = "inline.splice-failed"
+declineTag DeclInlineHistorySeen        = "inline.history-seen"
+declineTag DeclClosFieldNotAllowed      = "closure-spec.field-not-allowed"
+declineTag DeclClosMultiUseVal          = "closure-spec.multi-use-val"
+declineTag DeclBorrowNonPrivate         = "borrow.non-private"
+declineTag (DeclBorrowFbipReserved _)   = "borrow.fbip-reserved"
+declineTag DeclBorrowConsumed           = "borrow.consumed"
+declineTag DeclBorrowTailCycle          = "borrow.tail-cycle"
+declineTag (DeclReuseNoMatchingCon _)   = "perceus-reuse.no-matching-con"
+declineTag DeclReuseCtorMismatch        = "perceus-reuse.ctor-mismatch"
+declineTag DeclReuseUnknownTag          = "perceus-reuse.unknown-tag"
+declineTag DeclTrmcNonSumReturn         = "trmc.non-sum-return"
+declineTag DeclTrmcBlockingOps          = "trmc.blocking-ops"
+declineTag DeclTrmcNoConsWrap           = "trmc.no-cons-wrap"
+declineTag (DeclTrmcInterveningStmt _)  = "trmc.intervening-stmt"
+declineTag DeclTrmcNonHoleField         = "trmc.non-hole-field"
 
 public export
 Show OptDeclineReason where
-  show (DeclInlineMultiUseTooLarge c r n) =
-    "multi-use-too-large(calls=" ++ show c ++ ",rgns=" ++ show r ++ ",nodes=" ++ show n ++ ")"
-  show (DeclLayoutTooManyCtors k) = "too-many-ctors(" ++ show k ++ ")"
-  show (DeclLayoutTooManyFields k) = "too-many-fields(" ++ show k ++ ")"
-  show (DeclLayoutTooManyLeaves k) = "too-many-leaves(" ++ show k ++ ")"
-  show (DeclLayoutTooLargeBytes b) = "too-large-bytes(" ++ show b ++ "B)"
-  show (DeclScalarSplitArityBudget k) = "arity-budget(" ++ show k ++ ")"
   show (DeclBorrowFbipReserved sid) = "fbip-reserved(sum#" ++ show sid ++ ")"
   show (DeclReuseNoMatchingCon b) = "no-matching-con(" ++ show b ++ "B)"
   show (DeclTrmcInterveningStmt op) = "intervening-stmt(" ++ opName op ++ ")"

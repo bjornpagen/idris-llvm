@@ -15,14 +15,9 @@ import UOp.Id.Numbered
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import Concurrent.Parallel
-import Control.WellFounded
-import Data.Vect
 import Linear.ST
 import UOp.Bits
 import UOp.ExtSym
-import UOp.Eval
-import UOp.Proofs.Eval
 import UOp.Proofs.Pass.Sweep
 import public UOp.Pass.Sweep.Pull
 import public UOp.Pass.Sweep.Definitions
@@ -37,9 +32,6 @@ import UOp.Pass.Inline.Util
 
 %hide Prelude.(>>)
 %hide UOp.Arena.before
-%hide UOp.Eval.place
-%hide UOp.Eval.plain
-%hide Data.Vect.length
 %default total
 
 -- Compact typed occurrence chain with private constructors: no raw list forgery,
@@ -75,31 +67,6 @@ mutual
   public export
   0 stepFate : Group mid after -> FateOut mid -> FateOut after
   stepFate g2 outs = outs >>= stepOneFate g2
-
-public export
-0 resolveIntros : Group before after -> List (FateOut after, IntroReason)
-resolveIntros (GStep _ _ _ is) = map (\(s, why) => (singleton (Survives s), why)) is
-resolveIntros (GChain g1 g2) = map (mapFst (stepFate g2)) (resolveIntros g1) ++ resolveIntros g2
-
-public export
-0 resolveEndpoints : Group before after -> (u : UOpId) -> DefIn before u -> List1 Endpoint
-resolveEndpoints g u el = map siteEndpoint (resolveFate g u el)
-
-public export
-0 resolveIntroEndpoints : Group before after -> List (List1 Endpoint, IntroReason)
-resolveIntroEndpoints g = map (mapFst (map siteEndpoint)) (resolveIntros g)
-
--- Erased sanity theorem: a 2-step chain 7 -> 9 -> 11 resolves directly to 11 with no dangling 9.
-0 chainNoDangling : {0 f1, f2, f3 : FnGraph} -> {0 u7, u9, u11 : UOpId} ->
-  (0 i12 : f2.fnId = f1.fnId) -> (0 n12 : f2.fnName = f1.fnName) ->
-  (0 i23 : f3.fnId = f2.fnId) -> (0 n23 : f3.fnName = f2.fnName) ->
-  (0 e7 : DefIn f1 u7) -> (0 e9 : DefIn f2 u9) -> (0 e11 : DefIn f3 u11) ->
-  resolveEndpoints
-    (GChain (GStep i12 n12 (\_, _ => singleton (Survives (MkDefSite u9 e9))) [])
-            (GStep i23 n23 (\_, _ => singleton (Survives (MkDefSite u11 e11))) []))
-    u7 e7 =
-    singleton (siteEndpoint (Survives (MkDefSite u11 e11)))
-chainNoDangling _ _ _ _ _ _ _ = Refl
 
 pullRemapNode : PullEditTable -> UOpNode -> UOpNode
 pullRemapNode tbl nd = relabelNode nd.nodeId (pullMove tbl nd.home) nd (remapSrc (pullResolve tbl) nd.src)

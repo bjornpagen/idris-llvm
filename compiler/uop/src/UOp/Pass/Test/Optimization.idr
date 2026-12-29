@@ -71,6 +71,34 @@ mkAlgebraMod =
       fg = MkFnGraph 0 "algebra_test" i64Ty 0 nodes [r0]
   in moduleOf 0 listSums [] [fg]
 
+-- Pure-looking helper reading a heap field called before and after an InstStore barrier.
+mkCseCallAcrossStoreMod : UIRModule
+mkCseCallAcrossStoreMod =
+  let reader = MkFnGraph 0 "read_hd" i64Ty 0
+        [ bindNode 1 i64Ty 0 [0] (InstField 1 1 0), (mkTermNode 2 0 [1] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow] [] [1] 2 ]
+      caller = MkFnGraph 1 "call_across_store" i64Ty 0
+        [ bindNode 2 i64Ty 0 [0] (InstCall 0)
+        , bindNode 3 TUnit 0 [1, 2] InstStore
+        , bindNode 4 i64Ty 0 [0] (InstCall 0)
+        , bindNode 5 i64Ty 0 [2, 4] (InstAlu AluAdd)
+        , (mkTermNode 6 0 [5] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow, MkBlockArg 1 (TIORef i64Ty) Borrow] [] [2, 3, 4] 6 ]
+  in moduleOf 1 listSums [] [reader, caller]
+
+-- Repeated operand in FreshCell constructor and sibling strict guard preserve evaluation order.
+mkRepeatedOperandConMod : UIRModule
+mkRepeatedOperandConMod =
+  let fg = MkFnGraph 0 "rep_con" i64Ty 0
+        [ bindNode 1 i64Ty 0 [0] (InstGuard GuardNonZero CrashDivisionByZero loc0)
+        , bindNode 2 (TSum 0) 0 [1, 1] (InstCon 0 0 FreshCell)
+        , bindNode 3 i64Ty 0 [2] (InstField 0 0 0)
+        , bindNode 4 i64Ty 0 [2] (InstField 0 0 1)
+        , bindNode 5 i64Ty 0 [3, 4] (InstAlu AluAdd)
+        , (mkTermNode 6 0 [5] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow] [] [1, 2, 3, 4] 6 ]
+  in moduleOf 0 [(0, [[i64Ty, i64Ty]])] [] [fg]
+
 -- A store separates the third projection from two earlier reads.
 mkCseBarrierMod : UIRModule
 mkCseBarrierMod =
@@ -501,5 +529,15 @@ runOptAndMemorySuite = do
 
   traverse_ (\n => traverse_ (checkViews n) [ReturnView,PackViews,TailView]) ([1..16] ++ [32])
   let views = "PASS: shared views preserve every owner and repeated transfer"
+  (csOut, csFn, _, _) <- rewriteEntry mkCseCallAcrossStoreMod
+  _ <- assertOk "verify cse call across store" (checkLinked PhPostArrays noImports csOut)
+  oCseCall <- assertEq "InstCall reading heap is not CSE'd across InstStore barrier"
+                2 (countOp OpCall csFn)
+  (rcOut, rcFn, _, _) <- rewriteEntry mkRepeatedOperandConMod
+  (rcVal, _) <- evalFn rcOut rcFn.fnName [mkVBits W64 Signed 7] emptyHeap
+  let OutCrashed CrashDivisionByZero _ _ = runFn 512 rcOut.fns rcFn [mkVBits W64 Signed 0] emptyHeap
+        | _ => Left (Broken "repeated-operand strict guard must still crash on zero")
+  oRep <- assertEq "Repeated operand constructor preserves value and strict guard crash"
+            (mkVBits W64 Signed 14) rcVal
   oEval <- checkEvalContracts
-  Right [o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, views, oEval]
+  Right [o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, views, oCseCall, oRep, oEval]

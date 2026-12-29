@@ -480,31 +480,31 @@ routeDirect demands = do
                   (\worker => (n.nodeId, n, worker)) <$> SM.lookup j workers
                 calls = SM.fromList (mapMaybe select g.nodes)
             in if null calls then Right (pushRaw g done) else do
-              let visit : (Changes beforeFns, (Subset (List PendingTransfer) (All (\p => (p.callerOrig = g, p.callerId = g.fnId))))) ->
-                          UOpId ->
-                          Either DirectError (Changes beforeFns, (Subset (List PendingTransfer) (All (\p => (p.callerOrig = g, p.callerId = g.fnId)))))
-                  visit = \(acc, Element localSteps localOk), u => case SM.lookup u calls >>= siteAt acc g of
-                    Nothing => Right (acc, Element localSteps localOk)
+              let findFirst : List UOpId ->
+                              Either DirectError (Maybe (Changes beforeFns, Subset PendingTransfer (\p => (p.callerOrig = g, p.callerId = g.fnId))))
+                  findFirst [] = Right Nothing
+                  findFirst (u :: us) = case SM.lookup u calls >>= siteAt done g of
+                    Nothing => findFirst us
                     Just t => do
-                      (callerAfter, workerAfter, Element step bound) <- lower g t
-                      let fs = SM.insert g.fnId callerAfter (SM.insert step.workerId workerAfter acc.bodies)
-                          acc' = Changed fs (SM.insert step.workerId (step.workerName, TransferFields step.sid) acc.obligations)
-                                            acc.steps acc.slotsRev acc.stepWits
-                      Right (acc', Element (step :: localSteps) (bound :: localOk))
-              (out, Element localSteps localOk) <- foldlM visit (done, (Element [] [])) (reverse root.stmts)
-              case localSteps of
-                [] => Right (pushRaw g out)
-                _  => case SM.lookup g.fnId out.bodies of
-                  Nothing => Right (pushRaw g out)
-                  Just preNorm => case decEq preNorm.fnId g.fnId of
-                    No _ => Left (LostTail g.fnName "lowered caller changed fnId")
-                    Yes preIdEq => do
-                      let 0 okPre = All.mapProperty (\(eqO, eqC) => (eqO, trans eqC (sym preIdEq))) localOk
-                      (packedCaller ** Element synced pkOk) <- packCallerWithLocalSteps preNorm localSteps okPre
-                      pure (Changed (SM.insert g.fnId packedCaller out.bodies) out.obligations
-                              (reverseOnto out.steps synced) (PackedCaller packedCaller :: out.slotsRev)
-                              (revOntoAll (All.mapProperty (\(o, p) => (o, There p)) out.stepWits)
-                                          (All.mapProperty (\(eqO, eqP) => (rewrite eqO in gIn, rewrite eqP in Here)) pkOk)))
+                      (callerAfter, workerAfter, bounded) <- lower g t
+                      let Element step _ = bounded
+                          fs = SM.insert g.fnId callerAfter (SM.insert step.workerId workerAfter done.bodies)
+                          acc' = Changed fs (SM.insert step.workerId (step.workerName, TransferFields step.sid) done.obligations)
+                                            done.steps done.slotsRev done.stepWits
+                      Right (Just (acc', bounded))
+              Just (out, Element step bound) <- findFirst (reverse root.stmts)
+                | Nothing => Right (pushRaw g done)
+              case SM.lookup g.fnId out.bodies of
+                Nothing => Right (pushRaw g out)
+                Just preNorm => case decEq preNorm.fnId g.fnId of
+                  No _ => Left (LostTail g.fnName "lowered caller changed fnId")
+                  Yes preIdEq => do
+                    let 0 okPre = All.mapProperty (\(eqO, eqC) => (eqO, trans eqC (sym preIdEq))) [bound]
+                    (packedCaller ** Element synced pkOk) <- packCallerWithLocalSteps preNorm [step] okPre
+                    pure (Changed (SM.insert g.fnId packedCaller out.bodies) out.obligations
+                            (reverseOnto out.steps synced) (PackedCaller packedCaller :: out.slotsRev)
+                            (revOntoAll (All.mapProperty (\(o, p) => (o, There p)) out.stepWits)
+                                        (All.mapProperty (\(eqO, eqP) => (rewrite eqO in gIn, rewrite eqP in Here)) pkOk)))
 
     processAll : SM.SortedMap FnId Producer -> (FnGraph -> Bool) ->
                  Changes beforeFns -> (fns : List FnGraph) ->

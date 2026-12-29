@@ -4,13 +4,10 @@ module UOp.Pass.Sweep.Definitions
 
 import Data.List
 import Data.List.Elem
-import Data.Maybe
 import UOp.Arena
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Bits
-import UOp.ExtSym
 
 %hide UOp.Arena.before
 %default total
@@ -62,22 +59,3 @@ data SiteOutcome : (0 after : FnGraph) -> Type where
 public export
 0 FateOut : FnGraph -> Type
 FateOut after = List1 (SiteOutcome after)
-
-public export
-data Endpoint
-  = KeptNode UOpId
-  | KeptFormal RegionId UOpId
-  | Lost EraseReason
-
-public export
-Eq Endpoint where
-  KeptNode a == KeptNode b = a == b
-  KeptFormal r1 a == KeptFormal r2 b = r1 == r2 && a == b
-  Lost e1 == Lost e2 = e1 == e2
-  _ == _ = False
-
-public export
-0 siteEndpoint : SiteOutcome after -> Endpoint
-siteEndpoint (Erased r) = Lost r
-siteEndpoint (Survives (MkDefSite u (InNode _ _ _))) = KeptNode u
-siteEndpoint (Survives (MkDefSite u (InFormal r _ _ _ _))) = KeptFormal r.rgnId u
