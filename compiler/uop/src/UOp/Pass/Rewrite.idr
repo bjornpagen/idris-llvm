@@ -67,12 +67,12 @@ rewriteBodies prior facts plain rows stats m =
                  Yes ok => pure (Right (Recheck g ok))
                  No _ => pure (Left (ErrInvalidSplitPlan f.fnId))
 
-applySplits : (m : UIRModule) -> SplitPlan m -> ST s (List FnGraph, ScalarSplitStats, STSet FnId s)
+applySplits : (m : UIRModule) -> SplitPlan m -> ST s ((rows : List FnGraph ** BodyDiff m.fns rows), ScalarSplitStats, STSet FnId s)
 applySplits m plan = do
   calls <- newSTRef (the Nat 0)
   dirty <- newSTBitSet m.nextFn
-  rows <- mapListST (rewriteSplitFn calls dirty) m.fns
-  pure (rows, splitStatsFor plan !(readSTRef calls), dirty)
+  pair <- buildSplit calls dirty m.fns
+  pure (pair, splitStatsFor plan !(readSTRef calls), dirty)
   where
     expandArgs : STRef s (Bound Definitions) -> STMap UOpId s (List UOpId) -> List BlockArg -> List ParamSplit -> ST s (List BlockArg)
     expandArgs nRef pMap (a :: as) (SplitParam _ fTys :: ps) = do
@@ -81,11 +81,11 @@ applySplits m plan = do
       map (newAs ++) (expandArgs nRef pMap as ps)
     expandArgs nRef pMap (a :: as) (KeepParam :: ps) = map (a ::) (expandArgs nRef pMap as ps)
     expandArgs _ _ as _ = pure as
-    rewriteSplitFn : STRef s Nat -> STSet FnId s -> FnGraph -> ST s FnGraph
+    rewriteSplitFn : STRef s Nat -> STSet FnId s -> FnGraph -> ST s (Maybe FnGraph)
     rewriteSplitFn callsRef dirty fg = do
       let myPlan = splitAtFn plan fg.fnId
           hasCall = any (\n => maybe False (isJust . splitAtFn plan . (.callee)) (directCall n)) fg.nodes
-      if isNothing myPlan && not hasCall then pure fg else do
+      if isNothing myPlan && not hasCall then pure Nothing else do
         setBitST dirty fg.fnId
         let cap0 = definitionCapacity fg
             rCap = regionCapacity fg
@@ -140,13 +140,24 @@ applySplits m plan = do
           let termPre = fromMaybe (the (List UOpId) []) (!(lookupST repls rn.term) >>= Builtin.snd)
               rn2 = if null termPre then rn1 else { stmts $= (++ termPre) } rn1
           pure (if rn2.rgnId == fg.root then { args := rootArgs' } rn2 else rn2)) fg.regions
-        pure (compactInline ({ nodes := baseN ++ extraN, regions := rgns' } fg))
+        pure (Just (compactInline ({ nodes := baseN ++ extraN, regions := rgns' } fg)))
+    buildSplit : STRef s Nat -> STSet FnId s -> (fs : List FnGraph) ->
+                 ST s (rows : List FnGraph ** BodyDiff fs rows)
+    buildSplit _ _ [] = pure ([] ** DiffNil)
+    buildSplit callsRef dirty (fg :: rest) = do
+      mEdited <- rewriteSplitFn callsRef dirty fg
+      (rows ** diff) <- buildSplit callsRef dirty rest
+      case mEdited of
+        Nothing => pure (fg :: rows ** DiffKeep diff)
+        Just g  => pure (g :: rows ** DiffReplace diff)
 
 public export
 data SimplifiedBody : (0 input : UIRModule) -> Type where
   SameSigs  : (out : UIRModule) -> (rev : BodyRevision (\_ => ()) input.fns) ->
               (0 eq : out = revisedModule input rev) -> SimplifiedBody input
-  SplitSigs : (out : UIRModule) -> (0 pinned : out.roots = input.roots) -> SimplifiedBody input
+  SplitSigs : (base : UIRModule) -> (0 eq : base = input) ->
+              (outFns : List FnGraph) -> (diff : BodyDiff base.fns outFns) ->
+              SimplifiedBody input
 
 export
 data Simplified : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where
@@ -154,7 +165,7 @@ data Simplified : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UI
 
 export (.simplified) : Simplified hw cfg input -> UIRModule
 (.simplified) (Done (SameSigs out _ _) _ _ _) = out
-(.simplified) (Done (SplitSigs out _) _ _ _) = out
+(.simplified) (Done (SplitSigs base _ outFns _) _ _ _) = { fns := outFns } base
 export (.rewriteStats) : Simplified hw cfg input -> RewriteStats
 (.rewriteStats) (Done _ r _ _) = r
 export (.splitStats) : Simplified hw cfg input -> ScalarSplitStats
@@ -165,7 +176,7 @@ export (.splitNotes) : Simplified hw cfg input -> List OptNote
 export
 0 simplifiedRoots : {0 input : UIRModule} -> (r : Simplified hw cfg input) -> r.simplified.roots = input.roots
 simplifiedRoots {input = MkUIRModule _ _ _ _ _} (Done (SameSigs _ _ eq) _ _ _) = cong (.roots) eq
-simplifiedRoots (Done (SplitSigs _ pinned) _ _ _) = pinned
+simplifiedRoots (Done (SplitSigs (MkUIRModule _ _ _ _ _) Refl _ _) _ _ _) = Refl
 
 export
 checkSimplified : {0 imports : RustRegistry} -> (m : UIRModule) ->
@@ -175,13 +186,13 @@ checkSimplified : {0 imports : RustRegistry} -> (m : UIRModule) ->
 checkSimplified m lk (Done (SameSigs _ rev eq) _ _ _) =
   map (replace {p = \x => LinkedProof PhPostArrays imports x} (sym eq))
       (checkRevision PhPostArrays imports m lk rev)
-checkSimplified _ _ (Done (SplitSigs out _) _ _ _) =
-  checkLinked PhPostArrays imports out
+checkSimplified m lk (Done (SplitSigs (MkUIRModule _ _ _ _ _) Refl outFns diff) _ _ _) =
+  checkBodyDiff (UpgradeRefl PhPostArrays) imports m lk m.nextFn outFns diff
 
 export
 rewriteRows : (hw : HwTarget) -> (cfg : OptNotesConfig) -> (src : UIRModule) ->
               List Nat -> Either RewriteError (Simplified hw cfg src)
-rewriteRows hw cfg src plain = runST $ \s => do
+rewriteRows hw cfg src@(MkUIRModule _ _ _ _ _) plain = runST $ \s => do
   let rows = constructorRows src.sums
   stats <- newSTRef {s} zeroRewriteStats
   let build : List FnGraph -> UIRModule
@@ -193,9 +204,10 @@ rewriteRows hw cfg src plain = runST $ \s => do
   case !(planSplits prepared notes) of
     Nothing => pure (Right (Done (SameSigs prepared rev1 Refl) !(readSTRef stats) (MkScalarSplitStats 0 0) !(readOptNotesST notes)))
     Just plan => do
-      (fs, counts, dirty) <- applySplits prepared plan
+      ((fs ** splitDiff), counts, dirty) <- applySplits prepared plan
       forEachST rev1.pending (\g => whenST (within src.nextFn g.fnId) (setBitST dirty g.fnId))
       let postSplit = build fs
           facts2 = rewritePermissions postSplit
       Right rev2 <- rewriteBodies (Just (postSplit.nextFn, dirty, facts1)) facts2 plain rows stats postSplit | Left err => pure (Left err)
-      pure (Right (Done (SplitSigs (revisedModule postSplit rev2) Refl) !(readSTRef stats) counts !(readOptNotesST notes)))
+      let diff = composeDiff (sameLenDiff rev1.edits) (composeDiff splitDiff (sameLenDiff rev2.edits))
+      pure (Right (Done (SplitSigs src Refl rev2.bodies diff) !(readSTRef stats) counts !(readOptNotesST notes)))

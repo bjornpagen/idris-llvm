@@ -2464,11 +2464,11 @@ calleesFor roots next sigs = do
 -- A revision preserves every signature in place. Replacing a body
 -- necessarily puts that exact new body in the residual input, in order.
 public export
-data BodyEdits : (0 keep : FnGraph -> Type) -> List FnGraph -> List FnGraph -> List FnGraph -> Type where
+data BodyEdits : (0 keep : FnGraph -> Type) -> (0 before, after, pending : List FnGraph) -> Type where
   Unedited : BodyEdits keep [] [] []
-  RetainedBody : (0 stable : keep f) -> BodyEdits keep xs ys pending ->
+  RetainedBody : {0 f : FnGraph} -> (0 stable : keep f) -> BodyEdits keep xs ys pending ->
                  BodyEdits keep (f :: xs) (f :: ys) pending
-  ReplacedBody : (0 same : graphSignature g = graphSignature f) ->
+  ReplacedBody : {0 f, g : FnGraph} -> (0 same : graphSignature g = graphSignature f) ->
                  BodyEdits keep xs ys pending -> BodyEdits keep (f :: xs) (g :: ys) (g :: pending)
 
 public export
@@ -2476,11 +2476,68 @@ record BodyRevision (0 keep : FnGraph -> Type) (0 before : List FnGraph) where
   constructor Revised
   bodies : List FnGraph
   pending : List FnGraph
-  0 edits : BodyEdits keep before bodies pending
+  edits : BodyEdits keep before bodies pending
+
+public export
+unchangedEdits : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
+unchangedEdits [] = Unedited
+unchangedEdits (_ :: fs) = RetainedBody () (unchangedEdits fs)
+
+public export
+unchangedRevision : (fs : List FnGraph) -> BodyRevision (\_ => ()) fs
+unchangedRevision fs = Revised fs [] (unchangedEdits fs)
 
 public export
 revisedModule : (m : UIRModule) -> BodyRevision keep m.fns -> UIRModule
 revisedModule m r = { fns := r.bodies } m
+
+public export
+data BodyExtension : (0 keep : FnGraph -> Type) -> (0 input : UIRModule) -> Type where
+  SameSpace     : (edits : BodyRevision keep input.fns) -> BodyExtension keep input
+  ExtendedSpace : (nextFn : Bound Functions) -> (edits : BodyRevision keep input.fns) ->
+                  (added : List FnGraph) -> BodyExtension keep input
+
+public export
+extendedModule : (m : UIRModule) -> BodyExtension keep m -> UIRModule
+extendedModule m (SameSpace edits) = revisedModule m edits
+extendedModule m (ExtendedSpace nextFn edits added) =
+  MkUIRModule m.roots nextFn m.sums m.closures (edits.bodies ++ added)
+
+public export
+data BodyDiff : (0 before, after : List FnGraph) -> Type where
+  DiffNil     : BodyDiff [] []
+  DiffKeep    : {0 f : FnGraph} -> BodyDiff xs ys -> BodyDiff (f :: xs) (f :: ys)
+  DiffReplace : {0 f, g : FnGraph} -> BodyDiff xs ys -> BodyDiff (f :: xs) (g :: ys)
+  DiffAppend  : {0 added : List FnGraph} -> BodyDiff [] added
+
+public export
+sameLenDiff : BodyEdits keep xs ys todo -> BodyDiff xs ys
+sameLenDiff Unedited = DiffNil
+sameLenDiff (RetainedBody _ rest) = DiffKeep (sameLenDiff rest)
+sameLenDiff (ReplacedBody _ rest) = DiffReplace (sameLenDiff rest)
+
+public export
+editsToDiff : BodyEdits keep xs ys todo -> BodyDiff xs (ys ++ added)
+editsToDiff Unedited = DiffAppend
+editsToDiff (RetainedBody _ rest) = DiffKeep (editsToDiff rest)
+editsToDiff (ReplacedBody _ rest) = DiffReplace (editsToDiff rest)
+
+public export
+composeDiff : BodyDiff xs ys -> BodyDiff ys zs -> BodyDiff xs zs
+composeDiff DiffNil DiffNil = DiffNil
+composeDiff DiffNil DiffAppend = DiffAppend
+composeDiff (DiffKeep a) (DiffKeep b) = DiffKeep (composeDiff a b)
+composeDiff (DiffKeep a) (DiffReplace b) = DiffReplace (composeDiff a b)
+composeDiff (DiffReplace a) (DiffKeep b) = DiffReplace (composeDiff a b)
+composeDiff (DiffReplace a) (DiffReplace b) = DiffReplace (composeDiff a b)
+composeDiff DiffAppend _ = DiffAppend
+
+public export
+appendDiff : BodyDiff xs ys -> BodyDiff xs (ys ++ extra)
+appendDiff DiffNil = DiffAppend
+appendDiff (DiffKeep rest) = DiffKeep (appendDiff rest)
+appendDiff (DiffReplace rest) = DiffReplace (appendDiff rest)
+appendDiff DiffAppend = DiffAppend
 
 0 signaturesPreserved : BodyEdits keep xs ys todo ->
                         map UOp.Arena.graphSignature ys = map UOp.Arena.graphSignature xs
@@ -2789,10 +2846,10 @@ checkRecipeGraph nodes slots inventory = ignore (foldlM root SS.empty inventory)
 -- Each entry has independent dynamic demands. A scheduled scalar is an
 -- established value, never a recipe to re-execute at its consumer.
 -- Returns the direct child regions paired with their exact entry guard facts.
-checkDemands : Phase -> Declarations -> NodeMap -> Positions -> Bodies -> RegionScope ->
+checkDemands : Bool -> Declarations -> NodeMap -> Positions -> Bodies -> RegionScope ->
                List UOpNode -> RegionNode -> GuardFacts -> List RegionNode ->
                Either VerifyError (List (RegionNode, GuardFacts))
-checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
+checkDemands isPre ix nodes slots bodies scope inventory rn factsIn kids = do
   let (isoRev, byPos, exitRev) = foldl addChild ([], SM.empty, []) kids
   (_, seen, endFacts, remPending, readyRev) <- foldlM stepStmt (0, SS.empty, factsIn, byPos, []) rn.stmts
   _ <- execute AtExit True seen endFacts rn.term
@@ -2892,11 +2949,11 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
     require facts use n = case (n.instr, n.src) of
       -- Source images must justify the exact constructor before any
       -- transformation can erase its discriminator or move the load.
-      (InstField t c _, [v]) => when (ph == PhPreDefunc) $ case atId t ix.sumFields of
+      (InstField t c _, [v]) => when isPre $ case atId t ix.sumFields of
         Just ctors => unless (rankCount ctors == 1 || hasVariant facts (cast c) v)
           (Left (ErrTypeMismatch n.nodeId (TCRUnprovedVariant (TSum t) (cast c) v)))
         Nothing => Left (ErrOpenType (TSum t))
-      (InstHole (HoleField fidx), [v]) => when (ph == PhPreDefunc) $ case (atId v nodes, n.ty) of
+      (InstHole (HoleField fidx), [v]) => when isPre $ case (atId v nodes, n.ty) of
         (Just subj, THolePtr holeTy) => case defTy subj of
           TSum t => case atId t ix.sumFields of
             Just ctors =>
@@ -3017,38 +3074,154 @@ export
                          immutableResultTy ds t = immutableResultTyIn (immutableTree (sumImmutableTable ds)) t
 immutableResultTyDef _ _ = Refl
 
+public export
+data PhaseUpgrade : (0 from, to : Phase) -> Type where
+  UpgradeRefl   : (ph : Phase) -> PhaseUpgrade ph ph
+  UpgradeArrays : PhaseUpgrade PhPostDefunc PhPostArrays
+  UpgradeTRMC   : PhaseUpgrade PhPostMemory PhPostTRMC
+
+0 isPreUpgrade : PhaseUpgrade ph0 ph1 -> (ph0 == PhPreDefunc) = (ph1 == PhPreDefunc)
+isPreUpgrade (UpgradeRefl _) = Refl
+isPreUpgrade UpgradeArrays   = Refl
+isPreUpgrade UpgradeTRMC     = Refl
+
+0 declareUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 ->
+                   declare ph0 imports sums closures = Right ds ->
+                   declare ph1 imports sums closures = Right ds
+declareUpgrade (UpgradeRefl _) eq = eq
+declareUpgrade UpgradeArrays   eq = eq
+declareUpgrade UpgradeTRMC     eq = eq
+
+0 opPhaseMono : (o : Op) ->
+                (allowedInPhase PhPostDefunc o = True -> allowedInPhase PhPostArrays o = True,
+                 allowedInPhase PhPostMemory o = True -> allowedInPhase PhPostTRMC o = True)
+opPhaseMono OpConst       = (id, id)
+opPhaseMono OpAlu         = (id, id)
+opPhaseMono OpCast        = (id, id)
+opPhaseMono OpWhere       = (id, id)
+opPhaseMono OpJump        = (id, id)
+opPhaseMono OpSwitch      = (id, id)
+opPhaseMono OpReturn      = (id, id)
+opPhaseMono OpCall        = (id, id)
+opPhaseMono OpTailCall    = (id, id)
+opPhaseMono OpGuard       = (id, id)
+opPhaseMono OpCrash       = (id, id)
+opPhaseMono OpCon         = (id, id)
+opPhaseMono OpField       = (id, id)
+opPhaseMono OpTag         = (id, id)
+opPhaseMono OpLambda      = (\case Refl impossible, \case Refl impossible)
+opPhaseMono OpApply       = (\case Refl impossible, \case Refl impossible)
+opPhaseMono OpMemoDelay   = (id, \case Refl impossible)
+opPhaseMono OpMemoForce   = (id, \case Refl impossible)
+opPhaseMono OpArrayBuild  = (id, id)
+opPhaseMono OpArrayIndex  = (id, id)
+opPhaseMono OpArrayView   = (id, id)
+opPhaseMono OpRange       = (id, id)
+opPhaseMono OpReduce      = (id, id)
+opPhaseMono OpSync        = (id, id)
+opPhaseMono OpAlloc       = (id, id)
+opPhaseMono OpLoad        = (id, id)
+opPhaseMono OpStore       = (id, id)
+opPhaseMono OpExchange    = (id, id)
+opPhaseMono OpArrayUpdate = (id, id)
+opPhaseMono OpShuffle     = (id, id)
+opPhaseMono OpDup         = (\case Refl impossible, id)
+opPhaseMono OpDrop        = (\case Refl impossible, id)
+opPhaseMono OpIsUnique    = (\case Refl impossible, id)
+opPhaseMono OpReset       = (\case Refl impossible, id)
+opPhaseMono OpReuse       = (\case Refl impossible, id)
+opPhaseMono OpHole        = (\case Refl impossible, \case Refl impossible)
+opPhaseMono OpFrameOp     = (\case Refl impossible, \case Refl impossible)
+opPhaseMono OpExtCall     = (id, id)
+
+data PhaseGate : Type where
+  GateHole  : Bits64 -> PhaseGate
+  GateMemo  : Bool -> PhaseGate
+  GateAlloc : AllocKind -> PhaseGate
+  GateNone  : PhaseGate
+
+phaseGate : Instruction -> PhaseGate
+phaseGate (InstCon _ _ kind)    = GateHole (holeMask kind)
+phaseGate (InstReuse _ _ plan)  = GateHole (reuseHoleMask plan)
+phaseGate (InstMemoDelay caf _) = GateMemo caf
+phaseGate (InstAlloc kind)      = GateAlloc kind
+phaseGate _                     = GateNone
+
+checkPhaseGate : Phase -> UOpNode -> PhaseGate -> Either VerifyError ()
+checkPhaseGate ph nd (GateHole mask) =
+  if mask /= 0 && not (allowedInPhase ph OpHole)
+    then Left (ErrPhaseViolation ph OpHole nd.nodeId)
+    else Right ()
+checkPhaseGate ph nd (GateMemo caf) =
+  if memoDelayPhaseOk caf ph then Right () else Left (ErrPhaseViolation ph nd.op nd.nodeId)
+checkPhaseGate ph nd (GateAlloc kind) =
+  if isJust (decidePhaseLe (allocMinPhase kind) ph) then Right () else Left (ErrPhaseViolation ph nd.op nd.nodeId)
+checkPhaseGate _ _ GateNone = Right ()
+
 ||| Phase legality of an instruction node, including sub-opcode phase gates:
 ||| constructor TRMC holes (`OpHole`), `AllocCaf`, and shared CAF delays
 ||| (`InstMemoDelay True _`) all require their minimum pipeline phase
 ||| (`allocMinPhase AllocCaf = PhPostArrays`).
 export
 checkNodePhase : Phase -> UOpNode -> Either VerifyError ()
-checkNodePhase ph nd = do
-  unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
-  case nd.instr of
-    InstCon _ _ kind =>
-      when (holeMask kind /= 0 && not (allowedInPhase ph OpHole)) $
-        Left (ErrPhaseViolation ph OpHole nd.nodeId)
-    InstReuse _ _ plan =>
-      when (reuseHoleMask plan /= 0 && not (allowedInPhase ph OpHole)) $
-        Left (ErrPhaseViolation ph OpHole nd.nodeId)
-    InstMemoDelay caf _ =>
-      unless (memoDelayPhaseOk caf ph) $
-        Left (ErrPhaseViolation ph nd.op nd.nodeId)
-    InstAlloc kind =>
-      unless (isJust (decidePhaseLe (allocMinPhase kind) ph)) $
-        Left (ErrPhaseViolation ph nd.op nd.nodeId)
-    _ => Right ()
+checkNodePhase ph nd =
+  if allowedInPhase ph nd.op
+    then checkPhaseGate ph nd (phaseGate nd.instr)
+    else Left (ErrPhaseViolation ph nd.op nd.nodeId)
+
+0 checkPhaseGateUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 -> (nd : UOpNode) -> (g : PhaseGate) ->
+                          checkPhaseGate ph0 nd g = Right () -> checkPhaseGate ph1 nd g = Right ()
+checkPhaseGateUpgrade (UpgradeRefl _) _ _ eq = eq
+checkPhaseGateUpgrade UpgradeArrays _ (GateHole mask) eq with (mask /= 0)
+  _ | False = Refl
+  _ | True  = case eq of {}
+checkPhaseGateUpgrade UpgradeTRMC _ (GateHole mask) eq with (mask /= 0)
+  _ | False = Refl
+  _ | True  = case eq of {}
+checkPhaseGateUpgrade UpgradeArrays _ (GateMemo False) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateMemo True) eq = case eq of {}
+checkPhaseGateUpgrade UpgradeTRMC _ (GateMemo False) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateMemo True) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocCaf) eq = case eq of {}
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocHeapUncounted) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocHeapObject) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocBuffer) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocIORef) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocArena) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocLocal) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocShared) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocPeer) _ = Refl
+checkPhaseGateUpgrade UpgradeArrays _ (GateAlloc AllocBuilder) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocCaf) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocHeapUncounted) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocHeapObject) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocBuffer) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocIORef) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocArena) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocLocal) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocShared) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocPeer) _ = Refl
+checkPhaseGateUpgrade UpgradeTRMC _ (GateAlloc AllocBuilder) _ = Refl
+checkPhaseGateUpgrade _ _ GateNone _ = Refl
+
+0 checkNodePhaseUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 -> (nd : UOpNode) ->
+                          checkNodePhase ph0 nd = Right () -> checkNodePhase ph1 nd = Right ()
+checkNodePhaseUpgrade (UpgradeRefl _) _ eq = eq
+checkNodePhaseUpgrade UpgradeArrays nd eq with (allowedInPhase PhPostDefunc nd.op) proof h0
+  _ | False = case eq of {}
+  _ | True = rewrite fst (opPhaseMono nd.op) h0 in checkPhaseGateUpgrade UpgradeArrays nd (phaseGate nd.instr) eq
+checkNodePhaseUpgrade UpgradeTRMC nd eq with (allowedInPhase PhPostMemory nd.op) proof h0
+  _ | False = case eq of {}
+  _ | True = rewrite snd (opPhaseMono nd.op) h0 in checkPhaseGateUpgrade UpgradeTRMC nd (phaseGate nd.instr) eq
 
 -- A node already fixes the intrinsic result. Lexical resolution supplies
 -- exactly one type per operand before this contextual decision.
-checkInstruction : Phase -> InstructionEnv -> Ty -> UOpNode -> List Ty -> Either VerifyError ()
-checkInstruction ph env returns nd tys = do
+checkInstructionBody : InstructionEnv -> Ty -> UOpNode -> List Ty -> Either VerifyError ()
+checkInstructionBody env returns nd tys = do
   let err : {0 a : Type} -> TypeCheckReason -> Either VerifyError a
       err r = Left (ErrTypeMismatch nd.nodeId r)
       bad : Either VerifyError ()
       bad = err (TCRInvalidOp nd.op tys nd.ty)
-  checkNodePhase ph nd
   case nd.instr of
     InstConst (CAtom sid cid) => case ctorFieldsAt env.index sid cid of
       Just (RankedBy Z _) => Right ()
@@ -3319,148 +3492,313 @@ export
 bodyReverseUses : CheckedBody ph ds -> ReverseUses
 bodyReverseUses cb = buildReverseUses (bodyNodes cb)
 
+rephaseBody : CheckedBody ph0 ds -> CheckedBody ph1 ds
+rephaseBody (MkCheckedBody g nr rr nm rm sl sc bs sub op os ch cs cd ao) =
+  MkCheckedBody g nr rr nm rm sl sc bs sub op os ch cs cd ao
+
+0 rephaseGraph : (cb : CheckedBody ph0 ds) -> checkedGraph (rephaseBody {ph1} cb) = checkedGraph cb
+rephaseGraph (MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = Refl
+
+0 rephaseSubset : {0 ph0, ph1 : Phase} -> {0 ix : Declarations} -> {0 fg : FnGraph} ->
+                  Subset (CheckedBody ph0 ix) (\cb => checkedGraph cb = fg) ->
+                  Subset (CheckedBody ph1 ix) (\cb => checkedGraph cb = fg)
+rephaseSubset (Element cb eq) = Element (rephaseBody cb) (trans (rephaseGraph cb) eq)
+
+-- A view describes how to address its backing. Only a subsequent
+-- index or view consumes that description without storing a pointer.
+checkNodeInputs : RegionScope -> Point -> Bool -> NodeMap -> UOpId -> RegionId -> List UOpId -> Either VerifyError (List Ty)
+checkNodeInputs _ _ _ _ _ _ [] = Right []
+checkNodeInputs scope site base nodeMap ndId ndHome (s :: rest) =
+  case atId s nodeMap of
+    Nothing => Left (ErrMissingNode s)
+    Just sn =>
+      let viewOk : Either VerifyError ()
+          viewOk = case sn of
+            Result src => if src.op == OpArrayView && not base
+                            then Left (ErrTypeMismatch ndId TCRArrayViewEscapes)
+                            else Right ()
+            Argument _ _ => Right ()
+      in case viewOk of
+        Left err => Left err
+        Right () => case visibleAt scope site (defHome sn) of
+          Nothing => Left (ErrOperandNotDominating s (defHome sn) ndHome)
+          Just _ => map (defTy sn ::) (checkNodeInputs scope site False nodeMap ndId ndHome rest)
+
+checkNodeHeader : Declarations -> NodeMap -> RgnMap -> Scopes -> Positions -> UOpNode ->
+                  Either VerifyError (Ty, List Ty)
+checkNodeHeader ix nodeMap rgnMap scopes slots nd =
+  case declaredTy ix nd.ty of
+    Left err => Left err
+    Right () =>
+      if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && isNothing (atId nd.nodeId slots)
+        then Left (ErrFloatingStmt nd.op nd.nodeId)
+        else case SM.lookup nd.home scopes of
+          Nothing => Left (ErrMissingRegion nd.home)
+          Just scope =>
+            let site = case atId nd.home rgnMap of
+                         Just rn => if nd.nodeId == rn.term then AtExit
+                                    else maybe AtExit AtBinding (atId nd.nodeId slots)
+                         Nothing => AtExit
+            in case checkNodeInputs scope site (nd.op == OpArrayIndex || nd.op == OpArrayView) nodeMap nd.nodeId nd.home nd.src of
+              Left err => Left err
+              Right tys => Right (scope.returns, tys)
+
+checkNodeAt : Phase -> Declarations -> NodeMap -> RgnMap -> InstructionEnv ->
+              Scopes -> Positions -> UOpNode -> Either VerifyError (Maybe CallDemand)
+checkNodeAt ph ix nodeMap rgnMap env scopes slots nd =
+  case checkNodeHeader ix nodeMap rgnMap scopes slots nd of
+    Left err => Left err
+    Right (rets, tys) => case checkNodePhase ph nd of
+      Left err => Left err
+      Right () => case checkInstructionBody env rets nd tys of
+        Left err => Left err
+        Right () => Right (map (\ct => Demanded nd.nodeId ct tys (case ct.kind of DirectCall => nd.ty; TailCall => rets)) (directCall nd))
+
+0 checkNodeAtUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 ->
+                     (ix : Declarations) -> (nm : NodeMap) -> (rm : RgnMap) -> (env : InstructionEnv) ->
+                     (scopes : Scopes) -> (slots : Positions) -> (nd : UOpNode) ->
+                     {0 mcd : Maybe CallDemand} ->
+                     checkNodeAt ph0 ix nm rm env scopes slots nd = Right mcd ->
+                     checkNodeAt ph1 ix nm rm env scopes slots nd = Right mcd
+checkNodeAtUpgrade up ix nm rm env scopes slots nd eq with (checkNodeHeader ix nm rm scopes slots nd)
+  _ | Left _ = case eq of {}
+  _ | Right (rets, tys) with (checkNodePhase ph0 nd) proof p0
+    _ | Left _ = case eq of {}
+    _ | Right () = rewrite checkNodePhaseUpgrade up nd p0 in eq
+
+checkBodyNodes : Phase -> Declarations -> NodeMap -> RgnMap -> InstructionEnv ->
+                 Scopes -> Positions -> List CallDemand -> List UOpNode -> Either VerifyError (List CallDemand)
+checkBodyNodes _ _ _ _ _ _ _ acc [] = Right acc
+checkBodyNodes ph ix nm rm env scopes slots acc (n :: ns) =
+  case checkNodeAt ph ix nm rm env scopes slots n of
+    Left err => Left err
+    Right mcd => checkBodyNodes ph ix nm rm env scopes slots (maybe acc (:: acc) mcd) ns
+
+0 checkBodyNodesUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 ->
+                          (ix : Declarations) -> (nm : NodeMap) -> (rm : RgnMap) -> (env : InstructionEnv) ->
+                          (scopes : Scopes) -> (slots : Positions) -> (acc : List CallDemand) -> (ns : List UOpNode) ->
+                          {0 cs : List CallDemand} ->
+                          checkBodyNodes ph0 ix nm rm env scopes slots acc ns = Right cs ->
+                          checkBodyNodes ph1 ix nm rm env scopes slots acc ns = Right cs
+checkBodyNodesUpgrade _ _ _ _ _ _ _ _ [] eq = eq
+checkBodyNodesUpgrade up ix nm rm env scopes slots acc (n :: ns) eq
+  with (checkNodeAt ph0 ix nm rm env scopes slots n) proof h0
+  _ | Left _ = case eq of {}
+  _ | Right mcd =
+    rewrite checkNodeAtUpgrade up ix nm rm env scopes slots n h0 in
+    checkBodyNodesUpgrade up ix nm rm env scopes slots (maybe acc (:: acc) mcd) ns eq
+
+numberArgs : Nat -> List BlockArg -> List (UOpId, Nat)
+numberArgs _ [] = []
+numberArgs i (a :: as) = (a.argId, i) :: numberArgs (S i) as
+
+addParentEdge : SM.SortedMap RegionId (List RegionNode) -> RegionNode ->
+                SM.SortedMap RegionId (List RegionNode)
+addParentEdge acc rn = case rn.parent of
+  Nothing => acc
+  Just p  => SM.insert p (rn :: fromMaybe [] (SM.lookup p acc)) acc
+
+finishCheckedBody : {0 ph : Phase} -> {0 ix : Declarations} -> (fg : FnGraph) -> NodeMap -> RgnMap -> Positions -> Scopes -> Bodies ->
+                    SM.SortedMap RegionId (List RegionNode) -> List CallDemand ->
+                    List (RegionId, SubtreeSpan) -> Subset (CheckedBody ph ix) (\cb => checkedGraph cb = fg)
+finishCheckedBody fg nodeMap rgnMap slots scopes yields childrenMap calls subRev =
+  let ops = packCSR (map (\n => (n.nodeId, n.src)) fg.nodes)
+      chs = packCSR (map (\(rid, rns) => (rid, map (.rgnId) (reverse rns))) (SM.toList childrenMap))
+      argOrdPairs = concatMap (\r => numberArgs 0 r.args) fg.regions
+      argOrds = byIdFromPairsWithSize (length fg.nodes + length argOrdPairs) argOrdPairs
+  in Element (MkCheckedBody fg
+          (ranked fg.nodes) (ranked fg.regions)
+          nodeMap rgnMap slots scopes yields (byIdFromPairs subRev)
+          (ranked (fst ops)) (byIdFromPairs (snd ops))
+          (ranked (fst chs)) (byIdFromPairs (snd chs))
+          (reverse calls) argOrds) Refl
+
+checkBodyJump : RgnMap -> Scopes -> Bodies -> RegionScope -> RegionId -> Either VerifyError ()
+checkBodyJump regions scopes bodies scope target = do
+  Just dest <- pure (SM.lookup target scopes) | Nothing => Left (ErrMissingRegion target)
+  Just rn <- pure (atId target regions) | Nothing => Left (ErrMissingRegion target)
+  unless (dest.destination == scope.destination) bad
+  case transferClass scope.here (scope.here :: map fst scope.inherited) rn of
+    Just EnterJoin => do
+      Just (TransferTarget parent _ slot) <- pure (SM.lookup target bodies) | _ => bad
+      case visibleAt scope AtExit parent of
+        Just AtExit => Right ()
+        Just (AtDeclaration _ ordinal) => unless (slot < ordinal) bad
+        _ => bad
+    Just EnterLoop => Right ()
+    Just RepeatLoop => Right ()
+    Nothing => bad
+  where
+    bad : Either VerifyError ()
+    bad = Left (ErrBadJumpTarget scope.here target)
+
+checkBodyRegion : Bool -> Declarations -> RegionId -> List UOpNode -> NodeMap -> RgnMap ->
+                  Scopes -> Bodies -> Positions -> RegionNode -> GuardFacts -> List RegionNode ->
+                  Either VerifyError (List (RegionNode, GuardFacts))
+checkBodyRegion isPre ix rootId allNodes nodeMap rgnMap scopes bodies slots rn factsIn kids = do
+  Just scope <- pure (SM.lookup rn.rgnId scopes) | Nothing => Left (ErrMissingRegion rn.rgnId)
+  traverse_ (declaredTy ix . argTy) rn.args
+  traverse_ (checkDeclaration rgnMap) rn.decls
+  case SM.lookup rn.rgnId bodies of
+    Just (TransferTarget owner _ _) =>
+      unless (rn.parent == Just owner && isLabelKind rn.kind) missingOwner
+    Just (SwitchArmTarget _) => do
+      unless (rn.kind == RgnSwitchArm) missingOwner
+      require []
+    Just (CapturedBody u ps _) => do
+      Just alloc <- pure (nodeAt u nodeMap) | Nothing => Left (ErrMissingNode u)
+      captures <- operandTypes nodeMap alloc.src
+      require (ps ++ map (\t => (t, Owned)) captures)
+    Just (IndexBody n _ _) => require (replicate n (TInt W64 Signed, Borrow))
+    Just (UpdateBody _) => require [(scope.returns, Owned)]
+    Nothing => case rn.kind of
+      RgnFnBody => unless (rn.rgnId == rootId) (Left (ErrBadRootRegion rn.rgnId))
+      _ => missingOwner
+  childWork <- checkDemands isPre ix nodeMap slots bodies scope allNodes rn factsIn kids
+  Just tn <- pure (nodeAt rn.term nodeMap) | Nothing => Left (ErrMissingNode rn.term)
+  case tn.instr of
+    InstJump toR => checkBodyJump rgnMap scopes bodies scope toR
+    _ => Right ()
+  Right childWork
+  where
+    missingOwner : Either VerifyError ()
+    missingOwner = Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
+
+    require : List (Ty, OwnershipMode) -> Either VerifyError ()
+    require specs = unless (map argSpec rn.args == specs)
+      (Left (ErrTypeMismatch rn.term (TCRRegionArgMismatch rn.rgnId)))
+
+    checkDeclaration : RgnMap -> (Nat, RegionId) -> Either VerifyError ()
+    checkDeclaration regions (_, dest) = case atId dest regions of
+      Nothing => Left (ErrMissingRegion dest)
+      Just child => unless (child.parent == Just rn.rgnId && isLabelKind child.kind)
+                      (Left (ErrBadChildRegion rn.rgnId dest))
+
+walkBodyTree : Bool -> Declarations -> RegionId -> List UOpNode -> Nat -> NodeMap -> RgnMap ->
+               Scopes -> Bodies -> Positions -> SM.SortedMap RegionId (List RegionNode) ->
+               RegionNode -> GuardFacts -> Nat -> List (RegionId, SubtreeSpan) ->
+               Either VerifyError (Nat, List (RegionId, SubtreeSpan))
+walkBodyTree _ _ _ _ Z _ _ _ _ _ _ rn _ _ _ = Left (ErrCyclicRegionTree rn.rgnId)
+walkBodyTree isPre ix rootId allNodes (S k) nodeMap rgnMap scopes bodies slots childrenMap rn factsIn enter acc = do
+  let kids = reverse (fromMaybe [] (SM.lookup rn.rgnId childrenMap))
+  childWork <- checkBodyRegion isPre ix rootId allNodes nodeMap rgnMap scopes bodies slots rn factsIn kids
+  (exit, acc1) <- foldlM (\(clk, sub), (c, f) => walkBodyTree isPre ix rootId allNodes k nodeMap rgnMap scopes bodies slots childrenMap c f clk sub)
+                         (S enter, acc) childWork
+  Right (exit, (rn.rgnId, MkSubtreeSpan enter exit) :: acc1)
+
 ||| Complete independent structural + type verifier for flat arena graphs.
 ||| Produces the sealed dense immutable `CheckedBody` paired with the erased
 ||| witness that its stored graph is the input `fg`.
 checkBody : (ph : Phase) -> (ix : Declarations) -> (fg : FnGraph) ->
             Either VerifyError (Subset (CheckedBody ph ix) (\cb => checkedGraph cb = fg))
-checkBody ph ix fg = do
-  declaredTy ix fg.retTy
-  (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule ix.families fg
-  checkRecipeGraph nodeMap slots fg.nodes
-  -- Check every node (phase, scheduling, types, lexical visibility, isolation, children)
-  let env = MkInstructionEnv ix (\u => nodeAt u nodeMap) (\r => atId r rgnMap)
-  calls <- foldlM (\acc, n => maybe acc (:: acc) <$> checkNode nodeMap rgnMap env scopes slots n) [] fg.nodes
-  -- Walk the verified region tree top-down, propagating lexical GuardFacts and recording DFS SubtreeSpans
-  let childrenMap = foldl addParentEdge SM.empty fg.regions
-  Just rootRn <- pure (atId fg.root rgnMap) | Nothing => Left (ErrMissingRegion fg.root)
-  (_, subRev) <- walkTree (S (length fg.regions)) nodeMap rgnMap scopes yields slots childrenMap rootRn emptyGuardFacts 0 []
-  let (opFlat, opSpansList) = packCSR (map (\n => (n.nodeId, n.src)) fg.nodes)
-      (chFlat, chSpansList) = packCSR (map (\(rid, rns) => (rid, map (.rgnId) (reverse rns))) (SM.toList childrenMap))
-      argOrdPairs = concatMap (\r => numberArgs 0 r.args) fg.regions
-      argOrds = byIdFromPairsWithSize (length fg.nodes + length argOrdPairs) argOrdPairs
-  Right (Element (MkCheckedBody fg
-          (ranked fg.nodes) (ranked fg.regions)
-          nodeMap rgnMap slots scopes yields (byIdFromPairs subRev)
-          (ranked opFlat) (byIdFromPairs opSpansList)
-          (ranked chFlat) (byIdFromPairs chSpansList)
-          (reverse calls) argOrds) Refl)
+checkBody ph ix fg =
+  case declaredTy ix fg.retTy of
+    Left err => Left err
+    Right () => case indexSchedule ix.families fg of
+      Left err => Left err
+      Right (Scheduled nodeMap rgnMap slots scopes yields) =>
+        case checkRecipeGraph nodeMap slots fg.nodes of
+          Left err => Left err
+          Right () =>
+            let env = MkInstructionEnv ix (\u => nodeAt u nodeMap) (\r => atId r rgnMap)
+            in case checkBodyNodes ph ix nodeMap rgnMap env scopes slots [] fg.nodes of
+              Left err => Left err
+              Right calls =>
+                let childrenMap = foldl addParentEdge SM.empty fg.regions
+                in case atId fg.root rgnMap of
+                  Nothing => Left (ErrMissingRegion fg.root)
+                  Just rootRn => case walkBodyTree (ph == PhPreDefunc) ix fg.root fg.nodes (S (length fg.regions)) nodeMap rgnMap scopes yields slots childrenMap rootRn emptyGuardFacts 0 [] of
+                    Left err => Left err
+                    Right (_, subRev) =>
+                      Right (finishCheckedBody fg nodeMap rgnMap slots scopes yields childrenMap calls subRev)
 
-  where
-    numberArgs : Nat -> List BlockArg -> List (UOpId, Nat)
-    numberArgs _ [] = []
-    numberArgs i (a :: as) = (a.argId, i) :: numberArgs (S i) as
-    addParentEdge : SM.SortedMap RegionId (List RegionNode) -> RegionNode ->
-                    SM.SortedMap RegionId (List RegionNode)
-    addParentEdge acc rn = case rn.parent of
-      Nothing => acc
-      Just p  => SM.insert p (rn :: fromMaybe [] (SM.lookup p acc)) acc
+0 finishBodyUpgradePre : {0 ph0, ph1 : Phase} -> (isPre : Bool) ->
+                         (ix : Declarations) -> (fg : FnGraph) ->
+                         (nodeMap : NodeMap) -> (rgnMap : RgnMap) -> (slots : Positions) ->
+                         (scopes : Scopes) -> (yields : Bodies) -> (calls : List CallDemand) ->
+                         {0 sub : Subset (CheckedBody ph0 ix) (\cb => checkedGraph cb = fg)} ->
+                         (case atId fg.root rgnMap of
+                            Nothing => Left (ErrMissingRegion fg.root)
+                            Just rootRn => case walkBodyTree isPre ix fg.root fg.nodes (S (length fg.regions)) nodeMap rgnMap scopes yields slots (foldl addParentEdge SM.empty fg.regions) rootRn emptyGuardFacts 0 [] of
+                              Left err => Left err
+                              Right (_, subRev) => Right (finishCheckedBody {ph = ph0} fg nodeMap rgnMap slots scopes yields (foldl addParentEdge SM.empty fg.regions) calls subRev)) = Right sub ->
+                         (case atId fg.root rgnMap of
+                            Nothing => Left (ErrMissingRegion fg.root)
+                            Just rootRn => case walkBodyTree isPre ix fg.root fg.nodes (S (length fg.regions)) nodeMap rgnMap scopes yields slots (foldl addParentEdge SM.empty fg.regions) rootRn emptyGuardFacts 0 [] of
+                              Left err => Left err
+                              Right (_, subRev) => Right (finishCheckedBody {ph = ph1} fg nodeMap rgnMap slots scopes yields (foldl addParentEdge SM.empty fg.regions) calls subRev)) = Right (rephaseSubset {ph1} sub)
+finishBodyUpgradePre isPre ix fg nm rm sl sc ys calls eq with (atId fg.root rm)
+  _ | Nothing = case eq of {}
+  _ | Just rootRn with (walkBodyTree isPre ix fg.root fg.nodes (S (length fg.regions)) nm rm sc ys sl (foldl addParentEdge SM.empty fg.regions) rootRn emptyGuardFacts 0 [])
+    _ | Left _ = case eq of {}
+    _ | Right (_, subRev) = case eq of Refl => Refl
 
-    checkNode : NodeMap -> RgnMap -> InstructionEnv ->
-                Scopes -> Positions -> UOpNode -> Either VerifyError (Maybe CallDemand)
-    checkNode nodeMap rgnMap env scopes slots nd = do
-      declaredTy ix nd.ty
-      if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && isNothing (atId nd.nodeId slots)
-        then Left (ErrFloatingStmt nd.op nd.nodeId)
-        else Right ()
-      Just scope <- pure (SM.lookup nd.home scopes) | Nothing => Left (ErrMissingRegion nd.home)
-      let site = case atId nd.home rgnMap of
-                   Just rn => if nd.nodeId == rn.term then AtExit
-                              else maybe AtExit AtBinding (atId nd.nodeId slots)
-                   Nothing => AtExit
-      tys <- operands scope site (nd.op == OpArrayIndex || nd.op == OpArrayView) nd.src
-      checkInstruction ph env scope.returns nd tys
-      Right (map (\ct => Demanded nd.nodeId ct tys (case ct.kind of DirectCall => nd.ty; TailCall => scope.returns)) (directCall nd))
-      where
-        -- A view describes how to address its backing. Only a subsequent
-        -- index or view consumes that description without storing a pointer.
-        operands : RegionScope -> Point -> Bool -> List UOpId -> Either VerifyError (List Ty)
-        operands _ _ _ [] = Right []
-        operands scope site base (s :: rest) = do
-          Just sn <- pure (atId s nodeMap) | Nothing => Left (ErrMissingNode s)
-          case sn of
-            Result src => when (src.op == OpArrayView && not base)
-                            (Left (ErrTypeMismatch nd.nodeId TCRArrayViewEscapes))
-            Argument _ _ => Right ()
-          case visibleAt scope site (defHome sn) of
-            Nothing => Left (ErrOperandNotDominating s (defHome sn) nd.home)
-            Just _ => map (defTy sn ::) (operands scope site False rest)
+0 finishBodyUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 ->
+                      (ix : Declarations) -> (fg : FnGraph) ->
+                      (nodeMap : NodeMap) -> (rgnMap : RgnMap) -> (slots : Positions) ->
+                      (scopes : Scopes) -> (yields : Bodies) -> (calls : List CallDemand) ->
+                      {0 sub : Subset (CheckedBody ph0 ix) (\cb => checkedGraph cb = fg)} ->
+                      (case atId fg.root rgnMap of
+                         Nothing => Left (ErrMissingRegion fg.root)
+                         Just rootRn => case walkBodyTree (ph0 == PhPreDefunc) ix fg.root fg.nodes (S (length fg.regions)) nodeMap rgnMap scopes yields slots (foldl addParentEdge SM.empty fg.regions) rootRn emptyGuardFacts 0 [] of
+                           Left err => Left err
+                           Right (_, subRev) => Right (finishCheckedBody {ph = ph0} fg nodeMap rgnMap slots scopes yields (foldl addParentEdge SM.empty fg.regions) calls subRev)) = Right sub ->
+                      (case atId fg.root rgnMap of
+                         Nothing => Left (ErrMissingRegion fg.root)
+                         Just rootRn => case walkBodyTree (ph1 == PhPreDefunc) ix fg.root fg.nodes (S (length fg.regions)) nodeMap rgnMap scopes yields slots (foldl addParentEdge SM.empty fg.regions) rootRn emptyGuardFacts 0 [] of
+                           Left err => Left err
+                           Right (_, subRev) => Right (finishCheckedBody {ph = ph1} fg nodeMap rgnMap slots scopes yields (foldl addParentEdge SM.empty fg.regions) calls subRev)) = Right (rephaseSubset {ph1} sub)
+finishBodyUpgrade up ix fg nm rm sl sc ys calls eq =
+  rewrite sym (isPreUpgrade up) in
+  finishBodyUpgradePre (ph0 == PhPreDefunc) ix fg nm rm sl sc ys calls eq
 
-    checkJump : RgnMap -> Scopes -> Bodies ->
-                RegionScope -> RegionId -> Either VerifyError ()
-    checkJump regions scopes bodies scope target = do
-      Just dest <- pure (SM.lookup target scopes) | Nothing => Left (ErrMissingRegion target)
-      Just rn <- pure (atId target regions) | Nothing => Left (ErrMissingRegion target)
-      unless (dest.destination == scope.destination) bad
-      case transferClass scope.here (scope.here :: map fst scope.inherited) rn of
-        Just EnterJoin => do
-          Just (TransferTarget parent _ slot) <- pure (SM.lookup target bodies) | _ => bad
-          case visibleAt scope AtExit parent of
-            Just AtExit => Right ()
-            Just (AtDeclaration _ ordinal) => unless (slot < ordinal) bad
-            _ => bad
-        Just EnterLoop => Right ()
-        Just RepeatLoop => Right ()
-        Nothing => bad
-      where
-        bad : Either VerifyError ()
-        bad = Left (ErrBadJumpTarget scope.here target)
+0 checkBodyUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 ->
+                     (ix : Declarations) -> (fg : FnGraph) ->
+                     {0 sub : Subset (CheckedBody ph0 ix) (\cb => checkedGraph cb = fg)} ->
+                     checkBody ph0 ix fg = Right sub ->
+                     checkBody ph1 ix fg = Right (rephaseSubset {ph1} sub)
+checkBodyUpgrade up ix fg eq with (declaredTy ix fg.retTy)
+  _ | Left _ = case eq of {}
+  _ | Right () with (indexSchedule ix.families fg)
+    _ | Left _ = case eq of {}
+    _ | Right (Scheduled nodeMap rgnMap slots scopes yields) with (checkRecipeGraph nodeMap slots fg.nodes)
+      _ | Left _ = case eq of {}
+      _ | Right () with (checkBodyNodes ph0 ix nodeMap rgnMap (MkInstructionEnv ix (\u => nodeAt u nodeMap) (\r => atId r rgnMap)) scopes slots [] fg.nodes) proof hNodes
+        _ | Left _ = case eq of {}
+        _ | Right calls =
+          rewrite checkBodyNodesUpgrade up ix nodeMap rgnMap (MkInstructionEnv ix (\u => nodeAt u nodeMap) (\r => atId r rgnMap)) scopes slots [] fg.nodes hNodes in
+          finishBodyUpgrade up ix fg nodeMap rgnMap slots scopes yields calls eq
 
-    checkRegion : NodeMap -> RgnMap ->
-                  Scopes -> Bodies -> Positions ->
-                  RegionNode -> GuardFacts -> List RegionNode ->
-                  Either VerifyError (List (RegionNode, GuardFacts))
-    checkRegion nodeMap rgnMap scopes bodies slots rn factsIn kids = do
-      Just scope <- pure (SM.lookup rn.rgnId scopes) | Nothing => Left (ErrMissingRegion rn.rgnId)
-      traverse_ (declaredTy ix . argTy) rn.args
-      traverse_ (checkDeclaration rgnMap) rn.decls
-      case SM.lookup rn.rgnId bodies of
-        Just (TransferTarget owner _ _) =>
-          unless (rn.parent == Just owner && isLabelKind rn.kind) missingOwner
-        Just (SwitchArmTarget _) => do
-          unless (rn.kind == RgnSwitchArm) missingOwner
-          require []
-        Just (CapturedBody u ps _) => do
-          Just alloc <- pure (nodeAt u nodeMap) | Nothing => Left (ErrMissingNode u)
-          captures <- operandTypes nodeMap alloc.src
-          require (ps ++ map (\t => (t, Owned)) captures)
-        Just (IndexBody n _ _) => require (replicate n (TInt W64 Signed, Borrow))
-        Just (UpdateBody _) => require [(scope.returns, Owned)]
-        Nothing => case rn.kind of
-          RgnFnBody => unless (rn.rgnId == fg.root) (Left (ErrBadRootRegion rn.rgnId))
-          _ => missingOwner
-      childWork <- checkDemands ph ix nodeMap slots bodies scope fg.nodes rn factsIn kids
-      Just tn <- pure (nodeAt rn.term nodeMap) | Nothing => Left (ErrMissingNode rn.term)
-      case tn.instr of
-        InstJump toR => checkJump rgnMap scopes bodies scope toR
-        _ => Right ()
-      Right childWork
-      where
-        missingOwner : Either VerifyError ()
-        missingOwner = Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
+0 rephaseCalls : (cb : CheckedBody ph0 ds) -> checkedCalls (rephaseBody {ph1} cb) = checkedCalls cb
+rephaseCalls (MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = Refl
 
-        require : List (Ty, OwnershipMode) -> Either VerifyError ()
-        require specs = unless (map argSpec rn.args == specs)
-          (Left (ErrTypeMismatch rn.term (TCRRegionArgMismatch rn.rgnId)))
+0 checkBodyOk : (ph : Phase) -> (ds : Declarations) -> CheckedBody ph ds -> Type
+checkBodyOk ph ds cb = checkBody ph ds (checkedGraph cb) = Right (Element cb Refl)
 
-        checkDeclaration : RgnMap -> (Nat, RegionId) -> Either VerifyError ()
-        checkDeclaration regions (_, dest) = case atId dest regions of
-          Nothing => Left (ErrMissingRegion dest)
-          Just child => unless (child.parent == Just rn.rgnId && isLabelKind child.kind)
-                          (Left (ErrBadChildRegion rn.rgnId dest))
+0 checkBodyUpgradeOk : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 ->
+                       {0 ds : Declarations} -> (cb : CheckedBody ph0 ds) ->
+                       checkBodyOk ph0 ds cb ->
+                       checkBodyOk ph1 ds (rephaseBody {ph1} cb)
+checkBodyUpgradeOk up cb@(MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) ok =
+  checkBodyUpgrade up ds (checkedGraph cb) ok
 
-    walkTree : Nat -> NodeMap -> RgnMap ->
-               Scopes -> Bodies -> Positions ->
-               SM.SortedMap RegionId (List RegionNode) ->
-               RegionNode -> GuardFacts -> Nat -> List (RegionId, SubtreeSpan) ->
-               Either VerifyError (Nat, List (RegionId, SubtreeSpan))
-    walkTree Z _ _ _ _ _ _ rn _ _ _ = Left (ErrCyclicRegionTree rn.rgnId)
-    walkTree (S k) nodeMap rgnMap scopes bodies slots childrenMap rn factsIn enter acc = do
-      let kids = reverse (fromMaybe [] (SM.lookup rn.rgnId childrenMap))
-      childWork <- checkRegion nodeMap rgnMap scopes bodies slots rn factsIn kids
-      (exit, acc1) <- foldlM (\(clk, sub), (c, f) => walkTree k nodeMap rgnMap scopes bodies slots childrenMap c f clk sub)
-                             (S enter, acc) childWork
-      Right (exit, (rn.rgnId, MkSubtreeSpan enter exit) :: acc1)
+rephaseList : {0 ph0, ph1 : Phase} -> {0 ds : Declarations} ->
+              List (CheckedBody ph0 ds) -> List (CheckedBody ph1 ds)
+rephaseList [] = []
+rephaseList (cb :: cbs) = rephaseBody cb :: rephaseList cbs
+
+0 rephaseListGraphs : {0 ph0, ph1 : Phase} -> {0 ds : Declarations} ->
+                      (cbs : List (CheckedBody ph0 ds)) ->
+                      map UOp.Arena.checkedGraph (rephaseList {ph1} cbs) = map UOp.Arena.checkedGraph cbs
+rephaseListGraphs [] = Refl
+rephaseListGraphs (cb :: cbs) = cong2 (::) (rephaseGraph cb) (rephaseListGraphs cbs)
+
+0 rephaseAllOk : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 ->
+                 {0 ds : Declarations} -> (cbs : List (CheckedBody ph0 ds)) ->
+                 All (checkBodyOk ph0 ds) cbs ->
+                 All (checkBodyOk ph1 ds) (rephaseList {ph1} cbs)
+rephaseAllOk _ [] [] = []
+rephaseAllOk up (cb :: cbs) (ok :: rest) = checkBodyUpgradeOk up cb ok :: rephaseAllOk up cbs rest
 
 dropVal : Either e a -> Either e ()
 dropVal (Left err) = Left err
@@ -3541,6 +3879,7 @@ data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRMod
                   (indexed : ById FnId (CheckedBody ph ds)) ->
                   (ordered : List (CheckedBody ph ds)) ->
                   (0 orderedEq : map UOp.Arena.checkedGraph ordered = m.fns) ->
+                  (0 orderedOk : All (checkBodyOk ph ds) ordered) ->
                   (0 declared : declare ph imports m.sums m.closures = Right ds) ->
                   (0 named : calleesFor m.roots m.nextFn (map UOp.Arena.graphSignature m.fns) = Right callees) ->
                   (0 checks : firstResult (checkDefinition ph ds callees) m.fns = Right ()) ->
@@ -3549,39 +3888,39 @@ data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRMod
 ||| The table used by ownership is the one used for linked admission.
 export
 linkedSignatures : LinkedProof ph imports m -> Callees
-linkedSignatures (MkLinkedProof _ callees _ _ _ _ _ _) = callees
+linkedSignatures (MkLinkedProof _ callees _ _ _ _ _ _ _) = callees
 
 ||| The declaration index built once at linked admission (carries precomputed
 ||| per-sum `ImmutableResult` facts for downstream consumers such as `Inline.Caf`).
 export
 linkedDeclarations : LinkedProof ph imports m -> Declarations
-linkedDeclarations (MkLinkedProof ds _ _ _ _ _ _ _) = ds
+linkedDeclarations (MkLinkedProof ds _ _ _ _ _ _ _ _) = ds
 
 ||| Look up the sealed dense `CheckedBody` for one function in the verified module.
 export
 linkedBody : (lp : LinkedProof ph imports m) -> FnId -> Maybe (CheckedBody ph (linkedDeclarations lp))
-linkedBody (MkLinkedProof _ _ indexed _ _ _ _ _) fn = atId fn indexed
+linkedBody (MkLinkedProof _ _ indexed _ _ _ _ _ _) fn = atId fn indexed
 
 ||| All sealed dense `CheckedBody`s retained in the verified module, in exact `m.fns` order.
 export
 linkedBodies : (lp : LinkedProof ph imports m) -> List (CheckedBody ph (linkedDeclarations lp))
-linkedBodies (MkLinkedProof _ _ _ ordered _ _ _ _) = ordered
+linkedBodies (MkLinkedProof _ _ _ ordered _ _ _ _ _) = ordered
 
 export
 0 linkedBodiesGraphs : (lp : LinkedProof ph imports m) ->
                        map UOp.Arena.checkedGraph (linkedBodies lp) = m.fns
-linkedBodiesGraphs (MkLinkedProof _ _ _ _ orderedEq _ _ _) = orderedEq
+linkedBodiesGraphs (MkLinkedProof _ _ _ _ orderedEq _ _ _ _) = orderedEq
 
 export
 0 linkedDeclaredSums : (lp : LinkedProof ph imports m) -> declaredSums (linkedDeclarations lp) = m.sums
-linkedDeclaredSums (MkLinkedProof ds _ _ _ _ declared _ _) = declaredSumsEq _ _ _ _ ds declared
+linkedDeclaredSums (MkLinkedProof ds _ _ _ _ _ declared _ _) = declaredSumsEq _ _ _ _ ds declared
 
 export
 0 revisedSignatures : (m : UIRModule) -> (r : BodyRevision keep m.fns) ->
                       (old : LinkedProof ph imports m) ->
                       (new : LinkedProof ph imports (revisedModule m r)) ->
                       linkedSignatures new = linkedSignatures old
-revisedSignatures (MkUIRModule entry next _ _ _) (Revised _ _ edits) (MkLinkedProof _ a _ _ _ _ old _) (MkLinkedProof _ b _ _ _ _ new _) =
+revisedSignatures (MkUIRModule entry next _ _ _) (Revised _ _ edits) (MkLinkedProof _ a _ _ _ _ _ old _) (MkLinkedProof _ b _ _ _ _ _ new _) =
   same (trans (sym new) (trans (sameCallees entry next edits) old))
   where
     same : {0 u, v : Callees} -> the (Either VerifyError Callees) (Right u) = Right v -> u = v
@@ -3592,7 +3931,7 @@ export
                         (old : LinkedProof ph imports m) ->
                         (new : LinkedProof ph imports (revisedModule m r)) ->
                         linkedDeclarations new = linkedDeclarations old
-revisedDeclarations (MkUIRModule _ _ _ _ _) (Revised _ _ _) (MkLinkedProof a _ _ _ _ old _ _) (MkLinkedProof b _ _ _ _ new _ _) =
+revisedDeclarations (MkUIRModule _ _ _ _ _) (Revised _ _ _) (MkLinkedProof a _ _ _ _ _ old _ _) (MkLinkedProof b _ _ _ _ _ new _ _) =
   same (trans (sym new) old)
   where
     same : {0 u, v : Declarations} -> the (Either VerifyError Declarations) (Right u) = Right v -> u = v
@@ -3629,31 +3968,111 @@ collectOk f (x :: xs) eq with (f x) proof fx
     _ | Left _ = case eq of Refl impossible
     _ | Right _ = collectOk f xs rest
 
+0 checkCheckedBodyOk : {0 ph : Phase} -> {0 ds : Declarations} -> {0 callees : Callees} ->
+                       {0 fg : FnGraph} -> {0 sub : Subset (CheckedBody ph ds) (\cb => checkedGraph cb = fg)} ->
+                       checkChecked ph ds callees fg = Right sub ->
+                       checkBodyOk ph ds sub.fst
+checkCheckedBodyOk {sub = Element cb Refl} eq with (checkBody ph ds (checkedGraph cb))
+  _ | Left _ = case eq of {}
+  _ | Right (Element cb' eq') with (traverse_ (checkCall callees) (checkedCalls cb'))
+    _ | Left _ = case eq of {}
+    _ | Right () = case eq of Refl => Refl
+
+0 collectCheckedBodyOk : {0 ph : Phase} -> {0 ds : Declarations} -> {0 callees : Callees} ->
+                         (xs : List FnGraph) ->
+                         {0 ys : Subset (List (CheckedBody ph ds)) (\zs => map UOp.Arena.checkedGraph zs = map (\x => x) xs)} ->
+                         collectChecked (checkChecked ph ds callees) xs = Right ys ->
+                         All (checkBodyOk ph ds) ys.fst
+collectCheckedBodyOk [] eq = case eq of Refl => []
+collectCheckedBodyOk (x :: xs) eq with (checkChecked ph ds callees x) proof hx
+  _ | Left _ = case eq of {}
+  _ | Right (Element y yEq) with (collectChecked (checkChecked ph ds callees) xs) proof hxs
+    _ | Left _ = case eq of {}
+    _ | Right (Element ys ysEq) =
+      case eq of
+        Refl => checkCheckedBodyOk hx :: collectCheckedBodyOk xs hxs
+
+0 linkCallsBodyOk : {0 ph : Phase} -> {0 ds : Declarations} -> {0 callees : Callees} ->
+                    (f : Function ph ds) ->
+                    {0 sub : Subset (CheckedBody ph ds) (\cb => checkedGraph cb = f.body)} ->
+                    linkCalls callees f.body f.checked = Right sub ->
+                    checkBodyOk ph ds sub.fst
+linkCallsBodyOk (Holding fg chk own) eq =
+  checkCheckedBodyOk (replace {p = \r => linkCalls callees fg r = Right sub} own eq)
+
+0 collectLinkBodyOk : {0 ph : Phase} -> {0 ds : Declarations} -> {0 callees : Callees} ->
+                      (fs : List (Function ph ds)) ->
+                      {0 ys : Subset (List (CheckedBody ph ds)) (\zs => map UOp.Arena.checkedGraph zs = map (.graph) fs)} ->
+                      collectChecked (\f => linkCalls callees f.body f.checked) fs = Right ys ->
+                      All (checkBodyOk ph ds) ys.fst
+collectLinkBodyOk [] eq = case eq of Refl => []
+collectLinkBodyOk (f :: fs) eq with (linkCalls callees f.body f.checked) proof hf
+  _ | Left _ = case eq of {}
+  _ | Right (Element y yEq) with (collectChecked (\x => linkCalls callees x.body x.checked) fs) proof hfs
+    _ | Left _ = case eq of {}
+    _ | Right (Element ys ysEq) =
+      case eq of
+        Refl => linkCallsBodyOk f hf :: collectLinkBodyOk fs hfs
+
+0 checkDefinitionUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 ->
+                           {0 ds : Declarations} -> {0 callees : Callees} ->
+                           (fg : FnGraph) ->
+                           checkDefinition ph0 ds callees fg = Right () ->
+                           checkDefinition ph1 ds callees fg = Right ()
+checkDefinitionUpgrade up fg eq with (checkBody ph0 ds fg) proof b0
+  _ | Left _ = case eq of {}
+  _ | Right (Element cb eqG) with (traverse_ (checkCall callees) (checkedCalls cb)) proof c0
+    _ | Left _ = case eq of {}
+    _ | Right () =
+      rewrite checkBodyUpgrade up ds fg b0 in
+      rewrite rephaseCalls cb in
+      rewrite c0 in Refl
+
+0 firstResultUpgrade : {0 ph0, ph1 : Phase} -> PhaseUpgrade ph0 ph1 ->
+                       {0 ds : Declarations} -> {0 callees : Callees} ->
+                       {0 fs : List FnGraph} ->
+                       firstResult (checkDefinition ph0 ds callees) fs = Right () ->
+                       firstResult (checkDefinition ph1 ds callees) fs = Right ()
+firstResultUpgrade _ {fs = []} _ = Refl
+firstResultUpgrade up {fs = f :: fs} eq with (checkDefinition ph0 ds callees f) proof h0
+  _ | Left _ = case eq of {}
+  _ | Right () = rewrite checkDefinitionUpgrade up f h0 in firstResultUpgrade up eq
+
+0 checkCallOnlyOk : {0 ph : Phase} -> {0 ds : Declarations} -> {0 callees : Callees} ->
+                    (cb : CheckedBody ph ds) ->
+                    checkBodyOk ph ds cb ->
+                    traverse_ (checkCall callees) (checkedCalls cb) = Right () ->
+                    checkDefinition ph ds callees (checkedGraph cb) = Right ()
+checkCallOnlyOk cb bodyOk callsOk =
+  rewrite bodyOk in rewrite callsOk in Refl
+
 mergeBodies : {0 ph : Phase} -> {0 ds : Declarations} ->
               {0 keep : FnGraph -> Type} -> {0 xs, ys, todo : List FnGraph} ->
               BodyEdits keep xs ys todo ->
               (old : List (CheckedBody ph ds)) -> (0 _ : map UOp.Arena.checkedGraph old = xs) ->
+              (0 _ : All (checkBodyOk ph ds) old) ->
               (fresh : List (CheckedBody ph ds)) -> (0 _ : map UOp.Arena.checkedGraph fresh = todo) ->
-              Subset (List (CheckedBody ph ds)) (\out => map UOp.Arena.checkedGraph out = ys)
-mergeBodies Unedited _ _ _ _ = Element [] Refl
-mergeBodies (RetainedBody _ rest) (cb :: old) oldEq fresh freshEq =
+              (0 _ : All (checkBodyOk ph ds) fresh) ->
+              Subset (List (CheckedBody ph ds)) (\out => (map UOp.Arena.checkedGraph out = ys, All (checkBodyOk ph ds) out))
+mergeBodies Unedited _ _ _ _ _ _ = Element [] (Refl, [])
+mergeBodies (RetainedBody _ rest) (cb :: old) oldEq (ok :: oldOk) fresh freshEq freshOk =
   let (hd, tl) = consInj oldEq
-      Element out outEq = mergeBodies rest old tl fresh freshEq
-  in Element (cb :: out) (cong2 (::) hd outEq)
+      Element out (outEq, outOk) = mergeBodies rest old tl oldOk fresh freshEq freshOk
+  in Element (cb :: out) (cong2 (::) hd outEq, ok :: outOk)
   where
     0 consInj : {0 u, v : FnGraph} -> {0 us, vs : List FnGraph} -> (u :: us) = (v :: vs) -> (u = v, us = vs)
     consInj Refl = (Refl, Refl)
-mergeBodies (ReplacedBody _ rest) (_ :: old) oldEq (cb :: fresh) freshEq =
+mergeBodies (ReplacedBody _ rest) (_ :: old) oldEq (_ :: oldOk) (cb :: fresh) freshEq (ok :: freshOk) =
   let (_, oldTl) = consInj oldEq
       (frHd, frTl) = consInj freshEq
-      Element out outEq = mergeBodies rest old oldTl fresh frTl
-  in Element (cb :: out) (cong2 (::) frHd outEq)
+      Element out (outEq, outOk) = mergeBodies rest old oldTl oldOk fresh frTl freshOk
+  in Element (cb :: out) (cong2 (::) frHd outEq, ok :: outOk)
   where
     0 consInj : {0 u, v : FnGraph} -> {0 us, vs : List FnGraph} -> (u :: us) = (v :: vs) -> (u = v, us = vs)
     consInj Refl = (Refl, Refl)
-mergeBodies (RetainedBody _ _) [] oldEq _ _ = case oldEq of Refl impossible
-mergeBodies (ReplacedBody _ _) [] oldEq _ _ = case oldEq of Refl impossible
-mergeBodies (ReplacedBody _ _) (_ :: _) _ [] freshEq = case freshEq of Refl impossible
+mergeBodies (RetainedBody _ _) [] oldEq _ _ _ _ = case oldEq of Refl impossible
+mergeBodies (ReplacedBody _ _) [] oldEq _ _ _ _ = case oldEq of Refl impossible
+mergeBodies (ReplacedBody _ _) (_ :: _) _ _ [] freshEq _ = case freshEq of Refl impossible
 
 0 emptyPendingSame : BodyEdits keep xs ys [] -> ys = xs
 emptyPendingSame Unedited = Refl
@@ -3667,37 +4086,154 @@ sealLinked : {0 ph : Phase} -> {0 imports : RustRegistry} ->
              (m : UIRModule) -> (ds : Declarations) -> (callees : Callees) ->
              (cbs : List (CheckedBody ph ds)) ->
              (0 cbsEq : map UOp.Arena.checkedGraph cbs = m.fns) ->
+             (0 cbsOk : All (checkBodyOk ph ds) cbs) ->
              (0 declared : declare ph imports m.sums m.closures = Right ds) ->
              (0 named : calleesFor m.roots m.nextFn (map UOp.Arena.graphSignature m.fns) = Right callees) ->
              (0 checks : firstResult (checkDefinition ph ds callees) m.fns = Right ()) ->
              Either VerifyError (LinkedProof ph imports m)
-sealLinked m ds callees cbs cbsEq declared named checks =
+sealLinked m ds callees cbs cbsEq cbsOk declared named checks =
   case firstDuplicateLabel m.fns of
     Just dup => Left (ErrInFunction dup.fnName ErrDuplicateFnLabel)
     Nothing =>
       let indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) cbs
-      in Right (MkLinkedProof ds callees indexed cbs cbsEq declared named checks)
+      in Right (MkLinkedProof ds callees indexed cbs cbsEq cbsOk declared named checks)
 
-||| Transport one revision without rebuilding unchanged declarations,
-||| signatures, or unchanged `CheckedBody`s. Short-circuits in O(1) when
-||| `pending = []` (no duplicate-label scan, no merge, no `ById` rebuild).
+||| Transport one revision across a lawful phase upgrade without rebuilding
+||| declarations, signatures, or unchanged `CheckedBody`s (and zero `checkCall`
+||| on untouched bodies since signatures are preserved). Short-circuits in
+||| O(1) for `UpgradeRefl` with `pending = []`.
+export
+checkPhaseRevision : {0 ph0 : Phase} -> {ph1 : Phase} -> (up : PhaseUpgrade ph0 ph1) ->
+                     (0 imports : RustRegistry) -> (m : UIRModule) ->
+                     LinkedProof ph0 imports m -> (r : BodyRevision keep m.fns) ->
+                     Either VerifyError (LinkedProof ph1 imports (revisedModule m r))
+checkPhaseRevision (UpgradeRefl _) imports (MkUIRModule entry next _ _ _)
+  (MkLinkedProof ds callees oldIndexed oldOrdered oldEq oldOk declared named checks)
+  (Revised bodies [] edits) =
+    let same = emptyPendingSame edits
+    in Right (MkLinkedProof ds callees oldIndexed oldOrdered (trans oldEq (sym same)) oldOk declared
+         (trans (sameCallees entry next edits) named) (rewrite same in checks))
+checkPhaseRevision up imports (MkUIRModule entry next _ _ _)
+  (MkLinkedProof ds callees _ oldOrdered oldEq oldOk declared named checks)
+  (Revised bodies [] edits) =
+    let same = emptyPendingSame edits
+        rephased = rephaseList oldOrdered
+        rephEq = trans (rephaseListGraphs oldOrdered) (trans oldEq (sym same))
+        rephOk = rephaseAllOk up oldOrdered oldOk
+        indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) rephased
+    in Right (MkLinkedProof ds callees indexed rephased rephEq rephOk (declareUpgrade up declared)
+         (trans (sameCallees entry next edits) named) (rewrite same in firstResultUpgrade up checks))
+checkPhaseRevision up imports (MkUIRModule entry next sums closures _)
+  (MkLinkedProof ds callees _ oldOrdered oldEq oldOk declared named checks)
+  (Revised bodies pending edits)
+  with (collectChecked (checkChecked ph1 ds callees) pending) proof answer
+  _ | Left err = Left err
+  _ | Right (Element rechecked reEq) =
+        let rephased = rephaseList oldOrdered
+            rephEq = trans (rephaseListGraphs oldOrdered) oldEq
+            rephOk = rephaseAllOk up oldOrdered oldOk
+            freshOk = collectCheckedBodyOk pending answer
+            Element merged (mergedEq, mergedOk) = mergeBodies edits rephased rephEq rephOk rechecked (trans reEq (mapId pending)) freshOk
+        in sealLinked (MkUIRModule entry next sums closures bodies) ds callees merged mergedEq mergedOk
+             (declareUpgrade up declared)
+             (trans (sameCallees entry next edits) named)
+             (trans (sym (residual (checkDefinition ph0 ds callees) (checkDefinition ph1 ds callees)
+                                   (\f, _, ok => checkDefinitionUpgrade up f ok) edits checks))
+                    (collectOk (checkChecked ph1 ds callees) pending answer))
+
+||| Transport one same-phase revision without rebuilding unchanged declarations,
+||| signatures, or unchanged `CheckedBody`s.
 export
 checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
                 LinkedProof ph imports m -> (r : BodyRevision keep m.fns) ->
                 Either VerifyError (LinkedProof ph imports (revisedModule m r))
-checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees oldIndexed oldOrdered oldEq declared named checks) (Revised bodies [] edits) =
-  let same = emptyPendingSame edits
-  in Right (MkLinkedProof ds callees oldIndexed oldOrdered (trans oldEq (sym same)) declared
-       (trans (sameCallees entry next edits) named) (rewrite same in checks))
-checkRevision ph imports (MkUIRModule entry next sums closures _) (MkLinkedProof ds callees _ oldOrdered oldEq declared named checks) (Revised bodies pending edits)
-  with (collectChecked (checkChecked ph ds callees) pending) proof answer
+checkRevision ph = checkPhaseRevision (UpgradeRefl ph)
+
+verifyDiff : {0 ph0 : Phase} -> {ph1 : Phase} -> (up : PhaseUpgrade ph0 ph1) ->
+             (ds : Declarations) -> (callees : Callees) ->
+             {0 xs : List FnGraph} -> (ys : List FnGraph) ->
+             BodyDiff xs ys ->
+             (old : List (CheckedBody ph0 ds)) ->
+             (0 oldEq : map UOp.Arena.checkedGraph old = xs) ->
+             (0 oldOk : All (checkBodyOk ph0 ds) old) ->
+             Either VerifyError (Subset (List (CheckedBody ph1 ds))
+               (\out => (map UOp.Arena.checkedGraph out = ys,
+                         All (checkBodyOk ph1 ds) out,
+                         firstResult (checkDefinition ph1 ds callees) ys = Right ())))
+verifyDiff _ _ _ [] DiffNil _ _ _ = Right (Element [] (Refl, [], Refl))
+verifyDiff up ds callees (f :: ys) (DiffKeep rest) (cb :: old) oldEq (ok :: oldOk)
+  with (traverse_ (checkCall callees) (checkedCalls (rephaseBody {ph1} cb))) proof callsOk
+  _ | Left err = Left (ErrInFunction (checkedGraph (rephaseBody {ph1} cb)).fnName err)
+  _ | Right () =
+        let (hd, tl) = consInj oldEq
+            cb' = rephaseBody {ph1} cb
+            0 cb'Ok : checkBodyOk ph1 ds cb'
+            cb'Ok = checkBodyUpgradeOk up cb ok
+        in case verifyDiff up ds callees ys rest old tl oldOk of
+             Left err => Left err
+             Right (Element out (outEq, outOk, outChk)) =>
+               let 0 headEq : checkedGraph cb' = f
+                   headEq = trans (rephaseGraph cb) hd
+                   0 headDef : checkDefinition ph1 ds callees f = Right ()
+                   headDef = rewrite sym headEq in checkCallOnlyOk cb' cb'Ok callsOk
+               in Right (Element (cb' :: out) (cong2 (::) headEq outEq, cb'Ok :: outOk, rewrite headDef in outChk))
+  where
+    0 consInj : {0 u, v : FnGraph} -> {0 us, vs : List FnGraph} -> (u :: us) = (v :: vs) -> (u = v, us = vs)
+    consInj Refl = (Refl, Refl)
+verifyDiff up ds callees (g :: ys) (DiffReplace rest) (_ :: old) oldEq (_ :: oldOk)
+  with (checkChecked ph1 ds callees g) proof hChk
   _ | Left err = Left err
-  _ | Right (Element rechecked reEq) =
-        let Element merged mergedEq = mergeBodies edits oldOrdered oldEq rechecked (trans reEq (mapId pending))
-        in sealLinked (MkUIRModule entry next sums closures bodies) ds callees merged mergedEq declared
-             (trans (sameCallees entry next edits) named)
-             (trans (sym (residual (checkDefinition ph ds callees) (checkDefinition ph ds callees) (\_, _, ok => ok) edits checks))
-                    (collectOk (checkChecked ph ds callees) pending answer))
+  _ | Right (Element cb gEq) =
+        let (_, tl) = consInj oldEq
+        in case verifyDiff up ds callees ys rest old tl oldOk of
+             Left err => Left err
+             Right (Element out (outEq, outOk, outChk)) =>
+               let 0 headOk : checkBodyOk ph1 ds cb
+                   headOk = checkCheckedBodyOk hChk
+                   0 headDef : checkDefinition ph1 ds callees g = Right ()
+                   headDef = cong dropVal hChk
+               in Right (Element (cb :: out) (cong2 (::) gEq outEq, headOk :: outOk, rewrite headDef in outChk))
+  where
+    0 consInj : {0 u, v : FnGraph} -> {0 us, vs : List FnGraph} -> (u :: us) = (v :: vs) -> (u = v, us = vs)
+    consInj Refl = (Refl, Refl)
+verifyDiff _ ds callees added DiffAppend _ _ _
+  with (collectChecked (checkChecked ph1 ds callees) added) proof hAll
+  _ | Left err = Left err
+  _ | Right (Element cbs cbsEq) =
+        Right (Element cbs (trans cbsEq (mapId added), collectCheckedBodyOk added hAll, collectOk (checkChecked ph1 ds callees) added hAll))
+verifyDiff _ _ _ _ (DiffKeep _) [] oldEq _ = case oldEq of Refl impossible
+verifyDiff _ _ _ _ (DiffReplace _) [] oldEq _ = case oldEq of Refl impossible
+
+||| Verify a body diff (kept, replaced, appended functions) against updated
+||| signatures while skipping `checkBody` entirely on `DiffKeep` rows.
+export
+checkBodyDiff : {0 ph0 : Phase} -> {ph1 : Phase} -> (up : PhaseUpgrade ph0 ph1) ->
+                (0 imports : RustRegistry) -> (m : UIRModule) ->
+                LinkedProof ph0 imports m -> (nextFn : Bound Functions) ->
+                (afterFns : List FnGraph) -> (diff : BodyDiff m.fns afterFns) ->
+                Either VerifyError (LinkedProof ph1 imports (MkUIRModule m.roots nextFn m.sums m.closures afterFns))
+checkBodyDiff up imports (MkUIRModule roots _ sums closures _)
+  (MkLinkedProof ds _ _ oldOrdered oldEq oldOk declared _ _) nextFn afterFns diff
+  with (calleesFor roots nextFn (map graphSignature afterFns)) proof named
+  _ | Left err = Left err
+  _ | Right callees =
+        case verifyDiff up ds callees afterFns diff oldOrdered oldEq oldOk of
+          Left err => Left err
+          Right (Element cbs (cbsEq, cbsOk, checks)) =>
+            sealLinked (MkUIRModule roots nextFn sums closures afterFns) ds callees cbs cbsEq cbsOk
+              (declareUpgrade up declared) named checks
+
+||| Verify a `BodyExtension`: delegates `SameSpace` directly to
+||| `checkPhaseRevision` (zero `checkCall` on untouched bodies) and
+||| `ExtendedSpace` to `checkBodyDiff` (zero `checkBody` on untouched bodies).
+export
+checkExtension : {0 ph0 : Phase} -> {ph1 : Phase} -> (up : PhaseUpgrade ph0 ph1) ->
+                 (0 imports : RustRegistry) -> (m : UIRModule) ->
+                 LinkedProof ph0 imports m -> (ext : BodyExtension keep m) ->
+                 Either VerifyError (LinkedProof ph1 imports (extendedModule m ext))
+checkExtension up imports m old (SameSpace edits) = checkPhaseRevision up imports m old edits
+checkExtension up imports m old (ExtendedSpace nextFn edits added) =
+  checkBodyDiff up imports m old nextFn (edits.bodies ++ added) (editsToDiff edits.edits)
 
 ||| A module whose functions keep their checks from one round to the next.
 public export
@@ -3745,7 +4281,7 @@ linkBodies m ds declared fs same with (calleesFor m.roots m.nextFn (map graphSig
   _ | Right callees with (collectChecked (\f => linkCalls callees f.body f.checked) fs) proof answer
     _ | Left err = Left err
     _ | Right (Element cbs cbsEq) =
-        sealLinked m ds callees cbs (trans cbsEq same) declared named
+        sealLinked m ds callees cbs (trans cbsEq same) (collectLinkBodyOk fs answer) declared named
           (rewrite sym same in trans (sym (sameResults (.graph) (\(Holding fg _ own) => cong (\r => dropVal (linkCalls callees fg r)) own) fs))
             (collectOk (\f => linkCalls callees f.body f.checked) fs answer))
 
@@ -3765,7 +4301,7 @@ checkLinked ph imports m with (declare ph imports m.sums m.closures) proof decla
     _ | Right callees with (collectChecked (checkChecked ph ds callees) m.fns) proof answer
       _ | Left err = Left err
       _ | Right (Element cbs cbsEq) =
-          sealLinked m ds callees cbs (trans cbsEq (mapId m.fns)) declared named
+          sealLinked m ds callees cbs (trans cbsEq (mapId m.fns)) (collectCheckedBodyOk m.fns answer) declared named
             (collectOk (checkChecked ph ds callees) m.fns answer)
 
 ||| One function against declarations and signatures given by hand.

@@ -49,7 +49,7 @@ editBodies : {0 err : Type} -> (source : List FnGraph) ->
 editBodies source visit = walk source [] [] (\_, _, rest => rest)
   where
     walk : (fs, out, todo : List FnGraph) ->
-           (0 resume : (xs, ys : List FnGraph) -> BodyEdits stable fs xs ys ->
+           (resume : (xs, ys : List FnGraph) -> BodyEdits stable fs xs ys ->
              BodyEdits stable source (reverseOnto xs out) (reverseOnto ys todo)) ->
            ST s (Either err (BodyRevision stable source))
     walk [] out todo resume =
@@ -119,7 +119,7 @@ editCheckedBodies lp visit =
       (walk (linkedBodies lp) [] [] (\_, _, rest => rest))
   where
     walk : (cbs : List (CheckedBody ph (linkedDeclarations lp))) -> (out, todo : List FnGraph) ->
-           (0 resume : (xs, ys : List FnGraph) -> BodyEdits stable (map checkedGraph cbs) xs ys ->
+           (resume : (xs, ys : List FnGraph) -> BodyEdits stable (map checkedGraph cbs) xs ys ->
              BodyEdits stable (map checkedGraph (linkedBodies lp)) (reverseOnto xs out) (reverseOnto ys todo)) ->
            ST s (Either VerifyError (BodyRevision stable (map checkedGraph (linkedBodies lp))))
     walk [] out todo resume =

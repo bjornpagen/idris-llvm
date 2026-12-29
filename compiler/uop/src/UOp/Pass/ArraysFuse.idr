@@ -66,11 +66,13 @@ export
 runArraysPassWithStats : (0 src : Subject hw imports) -> (before : UIRModule) ->
   (0 linked : LinkedProof PhPostDefunc imports before) ->
   Either PullLookupError
-    (Change {a=(UIRModule, ArraysStats)} src Nothing Nothing PhPostDefunc PhPostArrays before Builtin.fst)
+    (Change {a=(BodyRevision (\_ => ()) before.fns, ArraysStats)} src Nothing Nothing PhPostDefunc PhPostArrays before (\r => revisedModule before (fst r)))
 runArraysPassWithStats src before linked = runST (\s => do
   IsFalse _ <- pure (decideBool (arraysIdle before))
-    | IsTrue idle => pure (Right (Revised (before, MkArraysStats 0 0) (noArrayWork before linked idle)))
+    | IsTrue idle => pure $ case before of
+        MkUIRModule _ _ _ _ _ =>
+          Right (Revised (unchangedRevision before.fns, MkArraysStats 0 0) (noArrayWork before linked idle))
   stats <- newSTRef {s} (MkArraysStats 0 0)
   Right done <- sweepArraysST src before linked (lower stats) | Left err => pure (Left err)
   st <- readSTRef stats
-  pure (Right (withCompletedArrays done (\out, rev => Revised {graph = Builtin.fst} (out, st) rev))))
+  pure (Right (withCompletedArrays done (\rev, ev => Revised (rev, st) ev))))

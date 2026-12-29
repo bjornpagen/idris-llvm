@@ -225,8 +225,9 @@ prepareFunctions cfg hw imports src = do
         else
           Right (Advanced (programModule closed) linked a (emptyInlineStats, []))
     Right $ \() => do
-      Revised (arrays, counts) e <- mapFst ErrArrays (runArraysPassWithStats src preMod preLinked)
-      ok <- mapFst (ErrVerifyStage "arrays(PostArrays)") (checkLinked PhPostArrays imports arrays)
+      Revised (rev, counts) e <- mapFst ErrArrays (runArraysPassWithStats src preMod preLinked)
+      let arrays = revisedModule preMod rev
+      ok <- mapFst (ErrVerifyStage "arrays(PostArrays)") (checkPhaseRevision UpgradeArrays imports preMod preLinked rev)
       Right (Scheduled arrays ok (compose revPre e) cfg ds iStats counts iNotes)
 
 export
@@ -296,9 +297,9 @@ writersFor : (imports : RustRegistry) -> (0 src : Subject hw imports) ->
 writersFor imports src m ok prior with (lowerStringWriters m) proof made
   _ | WritersUnchanged _ _ =
     Right (Advanced m ok prior (MkStrWriterStats 0 0))
-  _ | WritersChanged out stats same = do
-    valid <- mapFst (ErrVerifyStage "writers(PostArrays)") (checkLinked PhPostArrays imports out)
-    Right (Advanced out valid (compose prior (recordStep (WriterWorkers ok made valid))) stats)
+  _ | WritersChanged _ Refl ext stats = do
+    valid <- mapFst (ErrVerifyStage "writers(PostArrays)") (checkExtension (UpgradeRefl PhPostArrays) imports m ok ext)
+    Right (Advanced (extendedModule m ext) valid (compose prior (recordStep (WriterWorkers ok made valid))) stats)
 
 closeFor : (hw : HwTarget) -> (imports : RustRegistry) -> (0 src : Subject hw imports) ->
            (m : UIRModule) -> (ok : LinkedProof PhPostArrays imports m) ->
@@ -307,10 +308,11 @@ closeFor : (hw : HwTarget) -> (imports : RustRegistry) -> (0 src : Subject hw im
 closeFor hw imports src m ok prior with (closeSuspensions hw m ok) proof exact
   _ | Left err = Left (ErrSuspension err)
   _ | Right (NoSuspensions _) = Right (Advanced m ok prior ())
-  _ | Right (ClosedDelaysTo image) = do
+  _ | Right (ClosedDelaysTo closed) = do
+    -- Fail-closed checkLinked until A4 exposes SumTree-backed checkDeclarationsExtension for sumsChanged == False.
     linked <- mapFst (ErrVerifyStage "rewrite+writers+closures(PostArrays)")
-                     (checkLinked PhPostArrays imports (installClosed m image))
-    Right (Advanced (installClosed m image) linked
+                     (checkLinked PhPostArrays imports (installClosed m closed.image))
+    Right (Advanced (installClosed m closed.image) linked
                     (compose prior (recordStep (ClosedDelays ok exact linked))) ())
 
 data MemoryBuilt : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subject hw imports) ->
@@ -406,10 +408,10 @@ finishProgram {hw} {imports} src (Scheduled raw evidence path cfg ds counts as0 
                   let AtTail tCfg tLay _ _ = stageSpec t
                       Element preTailMod Refl = stageSubject t
                       lk = stageLinked t
-                  Element (entries, end, ts, tNotes) lowered <-
+                  Element (ext, ts, tNotes) lowered <-
                     recorded (ErrVerifyStage "tail workers") (runTailPassWithNotes tCfg tLay preTailMod)
-                  let tailMod = loopGraph preTailMod end entries
-                  tailLinked <- mapFst (ErrVerifyStage "tail(PostTRMC)") (checkLinked PhPostTRMC imports tailMod)
+                  let tailMod = extendedModule preTailMod ext
+                  tailLinked <- mapFst (ErrVerifyStage "tail(PostTRMC)") (checkExtension UpgradeTRMC imports preTailMod lk ext)
                   Element counted folded <- recorded (ErrVerifyStage "counted loops") (lowerCountedLoops tLay tailMod tailLinked)
                   valid <- mapFst (ErrVerifyStage "tail+counted(PostTRMC)") (checkRevision PhPostTRMC imports tailMod tailLinked counted)
                   let finalMod = revisedModule tailMod counted

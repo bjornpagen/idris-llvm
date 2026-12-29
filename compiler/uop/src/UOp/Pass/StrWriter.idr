@@ -11,6 +11,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.Body
 import UOp.Pass.Dce
 import UOp.Pass.Inline.Graph
 import UOp.Pass.Rewrite
@@ -370,19 +371,21 @@ tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
 public export
 data Written : (0 input : UIRModule) -> Type where
   WritersUnchanged : (m : UIRModule) -> (0 same : m = input) -> Written input
-  WritersChanged   : (m : UIRModule) -> StrWriterStats -> (0 same : m.roots = input.roots) -> Written input
+  WritersChanged   : (base : UIRModule) -> (0 same : base = input) ->
+                     (ext : BodyExtension (\_ => ()) base) -> StrWriterStats -> Written input
 
 export (.written) : Written input -> UIRModule
 (.written) (WritersUnchanged m _) = m
-(.written) (WritersChanged m _ _) = m
+(.written) (WritersChanged base _ ext _) = extendedModule base ext
 export
 0 writerRoots : (w : Written input) -> w.written.roots = input.roots
 writerRoots (WritersUnchanged _ Refl) = Refl
-writerRoots (WritersChanged _ _ same) = same
+writerRoots (WritersChanged _ Refl (SameSpace _) _) = Refl
+writerRoots (WritersChanged _ Refl (ExtendedSpace _ _ _) _) = Refl
 
 export (.writerStats) : Written input -> StrWriterStats
 (.writerStats) (WritersUnchanged _ _) = MkStrWriterStats 0 0
-(.writerStats) (WritersChanged _ stats _) = stats
+(.writerStats) (WritersChanged _ _ _ stats) = stats
 
 export
 lowerStringWriters : (m : UIRModule) -> Written m
@@ -413,8 +416,8 @@ lowerStringWriters m = runST (\s => do
         Just a <- lookupST groups caller | Nothing => pure False
         Just b <- lookupST groups callee | Nothing => pure False
         pure (a /= b)
-  bodies <- mapListST (\fg => do
-    Just job <- pure (writerFor fg) | Nothing => pure fg
+  Right rev <- editBodies {err = ()} m.fns (\fg => do
+    Just job <- pure (writerFor fg) | Nothing => pure (Right (Preserve ()))
     (end, added, stats) <- readSTRef state
     used <- cached names (moduleLabels m)
     let (writer, next) = allot end
@@ -423,7 +426,8 @@ lowerStringWriters m = runST (\s => do
     Just (wrapper, sw) <- case job of
       Accumulator r => pure (tryLowerTailAcc text writer label r fg)
       Recursive r ar => tryLowerSelfRec (separate fg.fnId) text writer label r ar fg
-      | Nothing => pure fg
+      | Nothing => pure (Right (Preserve ()))
+    Yes sig <- pure (sameSignatureDec wrapper fg) | No _ => pure (Right (Preserve ()))
     (worker, counts) <- case job of
       Accumulator _ => pure (sw, { tailAccLowered $= S } stats)
       Recursive _ _ => do
@@ -431,8 +435,9 @@ lowerStringWriters m = runST (\s => do
         pure (fst (dceAndCompact permit sw), { selfRecLowered $= S } stats)
     writeSTRef names (Just (insert label used))
     writeSTRef state (next, worker :: added, counts)
-    pure wrapper) m.fns
+    pure (Right (Recheck wrapper sig)))
+    | Left _ => pure (WritersUnchanged m Refl)
   (end, added, stats) <- readSTRef state
   pure $ case added of
     [] => WritersUnchanged m Refl
-    _  => WritersChanged (MkUIRModule m.roots end m.sums m.closures (bodies ++ reverse added)) stats Refl)
+    _  => WritersChanged m Refl (ExtendedSpace end rev (reverse added)) stats)

@@ -161,15 +161,11 @@ pruneDispatch : (m : UIRModule) -> (linked : LinkedProof PhPostDefunc imports m)
                 Either VerifyError (BodyRevision (\_ => ()) m.fns)
 pruneDispatch m linked =
   let (cap, rows) = foldl (indexWorker linked m.roots) (1, []) m.fns in
-  if null rows then Right (Arena.Revised m.fns [] (retained m.fns)) else runST (\s => do
+  if null rows then Right (unchangedRevision m.fns) else runST (\s => do
     let ws = factsFrom Nothing m.nextFn (map (\(f, d) => (f, Just d)) rows)
     Right seen <- reachable {s} cap ws rows m.fns | Left err => pure (Left err)
     editBodies m.fns (dispatch seen ws))
   where
-    0 retained : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
-    retained [] = Unedited
-    retained (_ :: fs) = RetainedBody () (retained fs)
-
     edit : VisitedView Nat s -> Workers -> FnGraph -> ST s (Either VerifyError (Maybe FnGraph))
     edit seen ws g = do
       Just d <- pure (factAt ws g.fnId) | Nothing => pure (Right Nothing)

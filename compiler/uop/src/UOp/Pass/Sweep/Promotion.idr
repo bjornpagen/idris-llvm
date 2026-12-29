@@ -378,10 +378,10 @@ promoteFnFromOrder allowed fg order with (promotedMapOf order) proof made
 revAll2 Nil2 acc = acc
 revAll2 (Cons2 h t) acc = revAll2 t (Cons2 h acc)
 
-0 revBodyEdits : {0 keep : FnGraph -> Type} ->
-                 {0 xs, ys, ps, us, vs, qs : List FnGraph} ->
-                 BodyEdits keep xs ys ps -> BodyEdits keep us vs qs ->
-                 BodyEdits keep (reverseOnto us xs) (reverseOnto vs ys) (reverseOnto qs ps)
+revBodyEdits : {0 keep : FnGraph -> Type} ->
+               {0 xs, ys, ps, us, vs, qs : List FnGraph} ->
+               BodyEdits keep xs ys ps -> BodyEdits keep us vs qs ->
+               BodyEdits keep (reverseOnto us xs) (reverseOnto vs ys) (reverseOnto qs ps)
 revBodyEdits Unedited acc = acc
 revBodyEdits (RetainedBody ok rest) acc = revBodyEdits rest (RetainedBody ok acc)
 revBodyEdits (ReplacedBody sig rest) acc = revBodyEdits rest (ReplacedBody sig acc)
@@ -401,7 +401,7 @@ promoteFnsST allowed fns discover = go fns [] [] [] Nil2 Unedited 0
   where
     go : (rem : List FnGraph) -> (0 accIn : List FnGraph) -> (accOut, accTodo : List FnGraph) ->
          (0 accPrf : All2 (FnPromoProof allowed) accIn accOut) ->
-         (0 accEdits : BodyEdits (\_ => ()) accIn accOut accTodo) ->
+         (accEdits : BodyEdits (\_ => ()) accIn accOut accTodo) ->
          (cnt : Nat) ->
          ST s (Either (String, PromotionError) (PromotedFunctions allowed (reverseOnto rem accIn)))
     go [] accIn accOut accTodo accPrf accEdits cnt =

@@ -93,17 +93,17 @@ data StageEvidence : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src :
     {0 p : Program PhPostDefunc imports} -> (0 exact : liftFunctions src.input = Right (out, stats)) ->
     (0 opened : programModule p = installClosed src.input.mod out) ->
     StageEvidence src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod (programModule p)
-  ClosedDelays : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 out : ClosedImage} ->
+  ClosedDelays : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 closed : ClosedSuspensions m} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
-    (0 exact : closeSuspensions hw m prior = Right (ClosedDelaysTo out)) ->
-    (0 checked : LinkedProof PhPostArrays imports (installClosed m out)) ->
-    StageEvidence src Nothing Nothing PhPostArrays PhPostArrays m (installClosed m out)
-  WriterWorkers : {0 src : Subject hw imports} -> {0 m, out : UIRModule} ->
-    {0 stats : StrWriterStats} -> {0 same : out.roots = m.roots} ->
+    (0 exact : closeSuspensions hw m prior = Right (ClosedDelaysTo closed)) ->
+    (0 checked : LinkedProof PhPostArrays imports (installClosed m closed.image)) ->
+    StageEvidence src Nothing Nothing PhPostArrays PhPostArrays m (installClosed m closed.image)
+  WriterWorkers : {0 src : Subject hw imports} -> {0 m : UIRModule} ->
+    {0 ext : BodyExtension (\_ => ()) m} -> {0 stats : StrWriterStats} ->
     (0 prior : LinkedProof PhPostArrays imports m) ->
-    (0 exact : lowerStringWriters m = WritersChanged out stats same) ->
-    (0 checked : LinkedProof PhPostArrays imports out) ->
-    StageEvidence src Nothing Nothing PhPostArrays PhPostArrays m out
+    (0 exact : lowerStringWriters m = WritersChanged m Refl ext stats) ->
+    (0 checked : LinkedProof PhPostArrays imports (extendedModule m ext)) ->
+    StageEvidence src Nothing Nothing PhPostArrays PhPostArrays m (extendedModule m ext)
   InlineImage : {0 src : Subject hw imports} -> {0 cfg : OptNotesConfig} ->
     {0 p : Program PhPostDefunc imports} -> {0 d : Demands} -> {0 done : Inlined imports p.roots} ->
     {0 valid : LinkedProof PhPostDefunc imports (programModule p)} ->
@@ -128,15 +128,15 @@ data StageEvidence : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src :
     (0 paid : Charged table (demandProgram d).roots (linkedSignatures checked) fs) ->
     StageEvidence src (Just table) (Just table) PhPostArrays PhPostMemory (demandProgram d) (ownedGraph d fs)
   LoopWorkers : {0 src : Subject hw imports} -> {0 m : UIRModule} -> {0 table : LayoutTable} ->
-    {0 cfg : OptNotesConfig} -> {0 entries : List FnGraph} -> {0 end : Bound Functions} ->
-    {0 counted : BodyRevision (\_ => ()) (loopGraph m end entries).fns} ->
+    {0 cfg : OptNotesConfig} -> {0 ext : BodyExtension (\f => Verdict (recurs f = False) (Recurrent f)) m} ->
+    {0 counted : BodyRevision (\_ => ()) (extendedModule m ext).fns} ->
     {0 stats : TailStats} -> {0 notes : List OptNote} ->
     (0 input : LinkedProof PhPostMemory imports m) ->
-    (0 exact : runTailPassWithNotes cfg table m = Right (entries, end, stats, notes)) ->
-    (0 checked : LinkedProof PhPostTRMC imports (loopGraph m end entries)) ->
-    (0 lowered : lowerCountedLoops table (loopGraph m end entries) checked = Right counted) ->
-    (0 valid : LinkedProof PhPostTRMC imports (revisedModule (loopGraph m end entries) counted)) ->
-    StageEvidence src (Just table) (Just table) PhPostMemory PhPostTRMC m (revisedModule (loopGraph m end entries) counted)
+    (0 exact : runTailPassWithNotes cfg table m = Right (ext, stats, notes)) ->
+    (0 checked : LinkedProof PhPostTRMC imports (extendedModule m ext)) ->
+    (0 lowered : lowerCountedLoops table (extendedModule m ext) checked = Right counted) ->
+    (0 valid : LinkedProof PhPostTRMC imports (revisedModule (extendedModule m ext) counted)) ->
+    StageEvidence src (Just table) (Just table) PhPostMemory PhPostTRMC m (revisedModule (extendedModule m ext) counted)
   Framed : {0 src : Subject hw imports} -> {0 table : LayoutTable} -> {0 m, out : UIRModule} ->
     (0 prior : LinkedProof PhPostTRMC imports m) ->
     (0 credits : Counted table (linkedSignatures prior) m) ->
@@ -191,6 +191,13 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subj
                   (0 stepLaw : StaticPromoteStepLaw) ->
                   Revision src Nothing Nothing PhPostArrays PhPostArrays before after
 
+0 extendedRoots : (m : UIRModule) -> (ext : BodyExtension keep m) -> (extendedModule m ext).roots = m.roots
+extendedRoots (MkUIRModule _ _ _ _ _) (SameSpace _) = Refl
+extendedRoots (MkUIRModule _ _ _ _ _) (ExtendedSpace _ _ _) = Refl
+
+0 revisedRoots : (m : UIRModule) -> (r : BodyRevision keep m.fns) -> (revisedModule m r).roots = m.roots
+revisedRoots (MkUIRModule _ _ _ _ _) _ = Refl
+
 export
 0 revisionRoots : {0 x, y : UIRModule} -> Revision src pl0 pl1 p q x y -> y.roots = x.roots
 revisionRoots (Still _) = Refl
@@ -198,12 +205,12 @@ revisionRoots (Observed (Pruned {m=MkUIRModule _ _ _ _ _} _ _ _)) = Refl
 revisionRoots (Observed (SplitColumns {m=MkUIRModule _ _ _ _ _} _ _ _)) = Refl
 revisionRoots (Observed (LiftedFunctions {p} _ opened)) = cong (.roots) opened
 revisionRoots (Observed (ClosedDelays _ _ _)) = Refl
-revisionRoots (Observed (WriterWorkers {same} _ _ _)) = same
+revisionRoots (Observed (WriterWorkers {m} {ext} _ _ _)) = extendedRoots m ext
 revisionRoots (Observed (InlineImage {p} {done} _ _)) = trans (inlineRoots done) (sym (programRoots p))
 revisionRoots (Observed (Simplification {done} _ _ _)) = simplifiedRoots done
 revisionRoots (Observed (ReturnWorkers receipt)) = directRoots receipt
 revisionRoots (Observed (Allocated _ _ _ _ _)) = Refl
-revisionRoots (Observed (LoopWorkers _ _ _ _ _)) = Refl
+revisionRoots (Observed (LoopWorkers {m} {ext} {counted} _ _ _ _ _)) = trans (revisedRoots (extendedModule m ext) counted) (extendedRoots m ext)
 revisionRoots (Observed (Framed _ _ loans _ _)) = frameRoots loans
 revisionRoots (Observed (ReusedCells {m=MkUIRModule _ _ _ _ _} _ _ _ _ _)) = Refl
 revisionRoots (Observed (CarrierImage _ _ step)) = carrierRoots step
@@ -283,7 +290,7 @@ sweep {hw} {stable} {task} src place p input linked decide worker changed =
   where
     walk : (dirty : Bool) -> (fs, acc, todo : List FnGraph) ->
            (0 trace : Sweep place p (plainAt place hw input) stable task input.fns fs acc) ->
-           (0 resume : (xs, ys : List FnGraph) -> BodyEdits (\_ => ()) fs xs ys ->
+           (resume : (xs, ys : List FnGraph) -> BodyEdits (\_ => ()) fs xs ys ->
              BodyEdits (\_ => ()) input.fns (reverseOnto xs acc) (reverseOnto ys todo)) ->
            ST s (Swept src place p input)
     walk False [] _ _ _ _ = pure (SweptUnchanged (Still linked))
@@ -319,35 +326,43 @@ chainFnDone _ first (FnDoneEdit h second done) = FnDoneEdit h (chainRule first s
 
 export
 data CompletedArrays : (0 src : Subject hw imports) -> (0 input : UIRModule) -> Type where
-  ClosedArrays : (out : UIRModule) ->
-                 (0 rev : Revision src Nothing Nothing PhPostDefunc PhPostArrays input out) ->
+  ClosedArrays : (rev : BodyRevision (\_ => ()) input.fns) ->
+                 (0 ev : Revision src Nothing Nothing PhPostDefunc PhPostArrays input (revisedModule input rev)) ->
                  CompletedArrays src input
 
 export
 withCompletedArrays : CompletedArrays src input ->
-                      ((out : UIRModule) -> (0 rev : Revision src Nothing Nothing PhPostDefunc PhPostArrays input out) -> r) -> r
-withCompletedArrays (ClosedArrays out rev) k = k out rev
+                      ((rev : BodyRevision (\_ => ()) input.fns) ->
+                       (0 ev : Revision src Nothing Nothing PhPostDefunc PhPostArrays input (revisedModule input rev)) -> r) -> r
+withCompletedArrays (ClosedArrays rev ev) k = k rev ev
 
 export
 sweepArraysST : (0 src : Subject hw imports) -> (input : UIRModule) ->
                 (0 linked : LinkedProof PhPostDefunc imports input) ->
                 (worker : (f : FnGraph) -> ST s (Either PullLookupError (ArrayFnDone (plainAt Nothing hw input) f))) ->
                 ST s (Either PullLookupError (CompletedArrays src input))
-sweepArraysST {hw} src input linked worker = walk input.fns [] Begin []
+sweepArraysST {hw} src input linked worker = walk input.fns [] [] Begin [] (\_, _, rest => rest)
   where
     0 revAll : All p xs -> All p ys -> All p (reverseOnto ys xs)
     revAll [] ys = ys
     revAll (px :: pxs) ys = revAll pxs (px :: ys)
 
-    walk : (fs, acc : List FnGraph) ->
+    walk : (fs, acc, todo : List FnGraph) ->
            (0 trace : Sweep Nothing PhPostDefunc (plainAt Nothing hw input) (\_ => ()) (\_ => ()) input.fns fs acc) ->
            (0 doneAcc : All CompleteArrayFn acc) ->
+           (resume : (xs, ys : List FnGraph) -> BodyEdits (\_ => ()) fs xs ys ->
+             BodyEdits (\_ => ()) input.fns (reverseOnto xs acc) (reverseOnto ys todo)) ->
            ST s (Either PullLookupError (CompletedArrays src input))
-    walk [] acc trace doneAcc =
-      pure (Right (ClosedArrays (MkUIRModule input.roots input.nextFn input.sums input.closures (reverse acc))
-                                (CompleteArrays (Bodies linked trace) (revAll doneAcc []))))
-    walk (f :: fs) acc trace doneAcc = do
+    walk [] acc todo trace doneAcc resume =
+      let rev : BodyRevision (\_ => ()) input.fns
+          rev = Revised (reverse acc) (reverse todo) (resume [] [] Unedited)
+      in pure $ case input of
+           MkUIRModule _ _ _ _ _ =>
+             Right (ClosedArrays rev (CompleteArrays (Bodies linked trace) (revAll doneAcc [])))
+    walk (f :: fs) acc todo trace doneAcc resume = do
       Right res <- worker f | Left err => pure (Left err)
       case res of
-        FnDoneSame ok => walk fs (f :: acc) (Kept trace (Run ())) (ok :: doneAcc)
-        FnDoneEdit g rule ok => walk fs (g :: acc) (Changed trace () rule) (ok :: doneAcc)
+        FnDoneSame ok => walk fs (f :: acc) todo (Kept trace (Run ())) (ok :: doneAcc)
+                              (\xs, ys, tl => resume (f :: xs) ys (RetainedBody () tl))
+        FnDoneEdit g rule ok => walk fs (g :: acc) (g :: todo) (Changed trace () rule) (ok :: doneAcc)
+                                     (\xs, ys, tl => resume (g :: xs) (g :: ys) (ReplacedBody (ruleSignature rule) tl))

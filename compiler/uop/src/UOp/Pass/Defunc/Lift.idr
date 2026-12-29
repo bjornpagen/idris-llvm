@@ -100,9 +100,9 @@ extractBodyST st site ty rMap nMap = do
 
 -- Nested sites share removal marks. Finish all extractions in depth order
 -- before compacting any owner. Delays already installed their payloads.
-liftGroup : CloseStage -> (UIRModule, List (ResolvedFamily, LambdaSite)) ->
-            ST s (Either VerifyError (List FnGraph, List FnGraph))
-liftGroup _ (m, []) = pure (Right (m.fns, []))
+liftGroup : CloseStage -> (p : (UIRModule, List (ResolvedFamily, LambdaSite))) ->
+            ST s (Either VerifyError (fs : List FnGraph ** (BodyDiff (fst p).fns fs, List FnGraph)))
+liftGroup _ (m, []) = pure (Right (m.fns ** (sameLenDiff (unchangedEdits m.fns), [])))
 liftGroup stage (m, sites) = do
   owners <- newSTBitSet m.nextFn
   forEachST sites (\(_, site) => setBitST owners site.source)
@@ -126,24 +126,31 @@ liftGroup stage (m, sites) = do
             insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId empty lam)
             whenST empty (setBitST st.zeroCap site.lamNodeId)
             pure (Right body)
+      compactAll : (fns : List FnGraph) -> ST s (Either VerifyError (fs : List FnGraph ** BodyDiff fns fs))
+      compactAll [] = pure (Right ([] ** DiffNil))
+      compactAll (fg :: rest) = case !(lookupST sources fg.fnId) of
+        Nothing => do
+          Right (fs ** diff) <- compactAll rest | Left err => pure (Left err)
+          pure (Right (fg :: fs ** DiffKeep diff))
+        Just st => do
+          Right kept <- mapCheckedST (orMissing ErrMissingNode (lookupST st.nodeTbl) . (.nodeId)) fg.nodes
+            | Left err => pure (Left (ErrInFunction fg.fnName err))
+          g <- compactFnGraphCheckedST (withGraphNodes kept fg) st.rmNodes st.rmRgns (testBitST st.zeroCap)
+          Right (fs ** diff) <- compactAll rest | Left err => pure (Left err)
+          pure (Right (g :: fs ** DiffReplace diff))
   Right lifted <- mapCheckedST extract (sortBy (\a, b => compareSites (snd a) (snd b)) sites)
     | Left err => pure (Left err)
-  Right fs <- mapCheckedST (\fg => do
-    Just st <- lookupST sources fg.fnId | _ => pure (Right fg)
-    Right kept <- mapCheckedST (orMissing ErrMissingNode (lookupST st.nodeTbl) . (.nodeId)) fg.nodes
-      | Left err => pure (Left (ErrInFunction fg.fnName err))
-    compactFnGraphCheckedST (withGraphNodes kept fg) st.rmNodes st.rmRgns (testBitST st.zeroCap)) m.fns
-    | Left err => pure (Left err)
-  pure (Right (fs, lifted))
+  Right (fs ** diff) <- compactAll m.fns | Left err => pure (Left err)
+  pure (Right (fs ** (diff, lifted)))
 
 export
 liftClosures : (UIRModule, List (ResolvedFamily, LambdaSite)) ->
                ST s (Either VerifyError (List FnGraph, List FnGraph))
-liftClosures = liftGroup Functions
+liftClosures x = map (map (\(fs ** (_, lifted)) => (fs, lifted))) (liftGroup Functions x)
 
 export
-liftDelays : (UIRModule, List (ResolvedFamily, LambdaSite)) ->
-             ST s (Either VerifyError (List FnGraph, List FnGraph))
+liftDelays : (p : (UIRModule, List (ResolvedFamily, LambdaSite))) ->
+             ST s (Either VerifyError (fs : List FnGraph ** (BodyDiff (fst p).fns fs, List FnGraph)))
 liftDelays = liftGroup Suspensions
 
 dispatcherST : DispatchKind stage -> ResolvedFamily -> ST s FnGraph

@@ -602,16 +602,12 @@ realizeFold cb starts plan =
     Just r => r
     Nothing => fromMaybe (serial plan) (closed plan)
 
-0 allUnedited : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
-allUnedited [] = Unedited
-allUnedited (_ :: fs) = RetainedBody () (allUnedited fs)
-
 export
 lowerCountedLoops : (layouts : LayoutTable) -> (m : UIRModule) ->
                     (linked : LinkedProof PhPostTRMC imports m) ->
                     Either VerifyError (BodyRevision (\_ => ()) m.fns)
 lowerCountedLoops layouts m linked = case mapMaybe (orderedFold layouts) (linkedBodies linked) of
-  [] => Right (Arena.Revised m.fns [] (allUnedited m.fns))
+  [] => Right (unchangedRevision m.fns)
   folds => runST (\s => do
     let b = hwBackend layouts.target
         starts = if b == BackendCpu || b == BackendWasm64 then ranges linked folds else SM.empty

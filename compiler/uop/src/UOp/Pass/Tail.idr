@@ -770,13 +770,9 @@ lowerSelfST f _ = do
   forEachST edges (\n => putNodeST arena (mkTermNode n.nodeId n.home n.src (InstJump body.rgnId)).node)
   Just <$> freezeFnArenaST arena
 
-public export
-loopGraph : UIRModule -> Bound Functions -> List FnGraph -> UIRModule
-loopGraph m end fs = MkUIRModule m.roots end m.sums m.closures fs
-
 export
 runTailPassWithNotes : OptNotesConfig -> LayoutTable -> (mod1 : UIRModule) ->
-                       Either VerifyError (List FnGraph, Bound Functions, TailStats, List OptNote)
+                       Either VerifyError (BodyExtension (\f => Verdict (recurs f = False) (Recurrent f)) mod1, TailStats, List OptNote)
 runTailPassWithNotes cfg layouts mod1 = runST (\s => do
     cg <- computeCallGraphST {s} mod1
     multi <- newSTBitSet mod1.nextFn
@@ -786,7 +782,7 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
     motion <- computeMotionST mod1 cg
     labels <- newSTRef (moduleLabels mod1)
     next <- newSTRef mod1.nextFn
-    workers <- newSTRef (the (List (FnId, List FnGraph)) [])
+    workers <- newSTRef (the (List FnGraph) [])
     stats <- newSTRef (MkTailStats cg.tailTransfers 0 0 0)
     noteLog <- newOptNoteLog cfg
     let lower : (f : FnGraph) -> Recurrent f -> ST s (Maybe FnGraph)
@@ -805,7 +801,7 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
                 TrmcSplitWorker => do
                   (entry, worker) <- lowerSplitST labels next f an
                   emitOptNoteST noteLog PassTrmc f.fnName SubjFn (OptApplied AppTrmcWorker)
-                  modifySTRef workers ((f.fnId, [worker]) ::)
+                  modifySTRef workers (worker ::)
                   pure entry
               emit ({ trmcLoopsLowered $= S }) g
             Nothing => do
@@ -818,8 +814,7 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
     -- New workers follow their entries and never enter this input sweep.
     extra <- readSTRef workers
     end <- readSTRef next
-    let out = case extra of
-          [] => done.bodies
-          _ => let ws = factsFrom [] mod1.nextFn extra in
-               concatMap (\f => f :: factAt ws f.fnId) done.bodies
-    pure (Right (out, end, !(readSTRef stats), !(readOptNotesST noteLog))))
+    let ext = case extra of
+                [] => SameSpace done
+                _  => ExtendedSpace end done (reverse extra)
+    pure (Right (ext, !(readSTRef stats), !(readOptNotesST noteLog))))

@@ -138,7 +138,7 @@ runStaticPromotion src job = takeInput job $ \t =>
         Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
           | Nothing => pure (Left ErrPromoSumsNotClosed)
         case allowed of
-          STLeaf => pure (Right (MkPromoRun STLeaf (Arena.Revised input.fns [] (allUnedited input.fns)) 0 sumsOk (allRefl input.fns)))
+          STLeaf => pure (Right (MkPromoRun STLeaf (unchangedRevision input.fns) 0 sumsOk (allRefl input.fns)))
           _ => do
             Right (PromotedInOrder rev tally fnsOk) <-
               promoteFnsST allowed input.fns (\fg =>
@@ -159,10 +159,6 @@ runStaticPromotion src job = takeInput job $ \t =>
                      let 0 pRev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
                      in Right (Revised (StaticCells (revisedModule input rev) ok tally) pRev)
   where
-    0 allUnedited : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
-    allUnedited [] = Unedited
-    allUnedited (_ :: fs) = RetainedBody () (allUnedited fs)
-
     0 allRefl : {0 allowed : SumTree ()} -> (fs : List FnGraph) -> All2 (FnPromoProof allowed) fs fs
     allRefl [] = Nil2
     allRefl (f :: fs) = Cons2 (fnPromoRefl f) (allRefl fs)

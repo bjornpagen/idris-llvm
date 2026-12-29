@@ -86,9 +86,9 @@ probeTail : LayoutTable -> UIRModule -> Tested (UIRModule, TailStats)
 probeTail layouts m = do
   input <- assertOk "tail input" (checkLinked PhPostMemory noImports m)
   _ <- assertOk "tail input credits" (verifyModulePerceus layouts m input)
-  (rows, end, stats, _) <- assertOk "tail workers" (runTailPassWithNotes OptNotesOff layouts m)
-  let out = loopGraph m end rows
-  linked <- assertOk "tail linkage" (checkLinked PhPostTRMC noImports out)
+  (ext, stats, _) <- assertOk "tail workers" (runTailPassWithNotes OptNotesOff layouts m)
+  let out = extendedModule m ext
+  linked <- assertOk "tail linkage" (checkExtension UpgradeTRMC noImports m input ext)
   _ <- assertOk "tail credits" (verifySpecializations layouts out linked)
   Right (out, stats)
 
