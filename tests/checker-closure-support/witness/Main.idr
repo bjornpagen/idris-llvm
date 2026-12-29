@@ -400,14 +400,11 @@ exercise = do
     | Rejected msg => throw (InternalError ("p := q should admit individually: " ++ msg))
   Admitted tQ <- admitSolution Env.empty qTm pTm
     | Rejected msg => throw (InternalError ("q := p should admit individually: " ++ msg))
-  epNow <- currentEpoch
-  unionRes <- validateGroupDelta (MkGroupDelta epNow [ticketDelta tP, ticketDelta tQ])
-  case unionRes of
-       Left _ => pure ()
-       Right () => throw (InternalError "union cycle (p := q, q := p) was accepted")
   case !(validateTicketGroup Nothing [tP, tQ]) of
        Left _ => pure ()
        Right () => throw (InternalError "union cycle (p := q, q := p) passed validateTicketGroup")
+  assertLeftUnchanged "union cycle (p := q, q := p) commitTicketGroup" [pId, qId]
+    (commitTicketGroup Nothing [tP, tQ])
   discardTicket tP
   discardTicket tQ
   -- Stale ticket rejected after epoch change.
@@ -416,16 +413,12 @@ exercise = do
   addNoSolve pId
   removeNoSolve pId
   assertRefusedUnchanged "stale ticket commit" [pId] (commitTicket tStale)
-  -- Duplicate targetId in group delta & ticket group MUST be refused unchanged.
+  -- Duplicate targetId in ticket group MUST be refused unchanged.
   Admitted tDup1 <- admitSolution Env.empty pTm (PrimVal EmptyFC (I 21))
     | Rejected msg => throw (InternalError ("legal dup1 admit failed: " ++ msg))
   Admitted tDup2 <- admitSolution Env.empty pTm (PrimVal EmptyFC (I 22))
     | Rejected msg => throw (InternalError ("legal dup2 admit failed: " ++ msg))
-  epDup <- currentEpoch
   snapDup <- snapshotSolver [pId, qId]
-  case !(validateGroupDelta (MkGroupDelta epDup [ticketDelta tDup1, ticketDelta tDup2])) of
-       Left _ => pure ()
-       Right () => throw (InternalError "duplicate targetId passed validateGroupDelta")
   case !(validateTicketGroup Nothing [tDup1, tDup2]) of
        Left _ => pure ()
        Right () => throw (InternalError "duplicate targetId passed validateTicketGroup")
@@ -438,11 +431,6 @@ exercise = do
     | Rejected msg => throw (InternalError ("p := q should admit: " ++ msg))
   Admitted tQ2 <- admitSolution Env.empty qTm (PrimVal EmptyFC (I 3))
     | Rejected msg => throw (InternalError ("q := 3 should admit: " ++ msg))
-  epOk <- currentEpoch
-  acycRes <- validateGroupDelta (MkGroupDelta epOk [ticketDelta tP2, ticketDelta tQ2])
-  case acycRes of
-       Right () => pure ()
-       Left err => throw (InternalError ("acyclic group rejected: " ++ err))
   case !(validateTicketGroup Nothing [tP2, tQ2]) of
        Right () => pure ()
        Left err => throw (InternalError ("acyclic validateTicketGroup rejected: " ++ err))
@@ -860,7 +848,8 @@ exercise = do
   -- 21e. Positive control: restore dep : Int, admit with ReadCertificate, commit atomically.
   ignore $ addDef depRef depIntDef
   (tOk, certOk) <- withReadCert $ do
-    ignore $ lookupCtxtExact depRef (gamma !(get Ctxt))
+    defsE <- get Ctxt
+    ignore $ lookupCtxtExact depRef (gamma defsE)
     admitSolution Env.empty hDepTm (Ref EmptyFC Func depRef)
   Admitted tOblOk <- pure tOk
     | Rejected msg => throw (InternalError ("21e re-admit failed: " ++ msg))
