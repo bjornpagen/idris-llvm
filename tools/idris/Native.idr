@@ -35,11 +35,19 @@ runCmd argv = do
   code <- System.runProcessingOutput putStr (escapeCmd argv)
   unless (code == 0) $ die ("command failed (" ++ show code ++ ") " ++ escapeCmd argv)
 
+parentOf : String -> String
+parentOf p = case break (== '/') (reverse (unpack p)) of
+  (_, '/' :: rev) => let d = pack (reverse rev) in if d == "" then "/" else d
+  _ => "."
+
 layout : String -> String -> String -> Command -> IO Layout
 layout root dest timer command = do
   machine <- target (root ++ "/.toolchain")
   devPrefix <- fromMaybe (root ++ "/build/dev") <$> getEnv "IDRIS_LLVM_PREFIX"
-  let rustBin = root ++ "/.toolchain/rustup/bin"
+  (path, 0) <- System.Escaped.run [timer, "30", "sh", "-c",
+                 "root=$1; . \"$root/tools/toolchain.sh\" && project_rustc", "runtime", root]
+    | _ => die "pinned Rust compiler missing or stale; run ./dev bootstrap rust"
+  let rustCompiler = trim path
   pure (At machine root (root ++ "/.toolchain/llvm/bin") dest
            (root ++ "/.toolchain/sysroot/usr/lib/libgmp.a")
            (root ++ "/.toolchain/runtime-libs/lib/libidris_deps.a")
@@ -47,7 +55,7 @@ layout root dest timer command = do
            (root ++ "/runtime/rust/Cargo.toml")
            (root ++ "/runtime/rust/reactor/stack.sh")
            (root ++ "/runtime/link_check.c")
-           (rustBin ++ "/rustc") (rustBin ++ "/cargo")
+           rustCompiler (parentOf rustCompiler ++ "/cargo")
            (root ++ "/.toolchain/cargo")
            (devPrefix ++ "/runtime/rust/cargo")
            (Just timer) True Nothing command)
@@ -63,11 +71,6 @@ write : String -> String -> IO ()
 write path value = do
   Right () <- writeFile path value | Left e => die (path ++ ": " ++ show e)
   pure ()
-
-parentOf : String -> String
-parentOf p = case break (== '/') (reverse (unpack p)) of
-  (_, '/' :: rev) => let d = pack (reverse rev) in if d == "" then "/" else d
-  _ => "."
 
 -- The driver checks the executable's ISA after entering the baseline runtime.
 program : Platform -> List String
@@ -243,7 +246,10 @@ buildRustMembers c info = do
       macVer = case p of
                  Apple v => v
                  _ => ""
-  c.command ["sh", "-c", script, "_",
+  c.command ["env", "IDRIS_RT_PAGE_SIZE=" ++ c.machine.page,
+             "IDRIS_RT_PROGRAM_CPU_FEATURES=" ++ info.features,
+             "IDRIS_RT_OUTSIDE_STACK_BYTES=" ++ info.outside,
+             "sh", "-c", script, "_",
              c.rustc, c.cargo, c.cargoHome, c.cargoTargetDir, cargoDir,
              dir, ar, wasmOut, c.machine.page, info.name, unwords rflags,
              nativeRustFlags, wasmRustFlags, macVer]
