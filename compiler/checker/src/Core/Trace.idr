@@ -75,12 +75,13 @@ public export
 record WorkDone where
   constructor MkWorkDone
   searches, coverageTrees, typeDecodes, definitionRuns, constraintJoinWork : Nat
+  spineTraversals, allocations : Nat
   worldFreezeDecodes, modulesElaborated, modulesReusedMem, modulesReusedDisk : Nat
   deniedReuse, fencedStale, cacheEvictions, sharedInFlightHits, maxReadyWidth : Nat
 
 public export
 zeroWorkDone : WorkDone
-zeroWorkDone = MkWorkDone 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+zeroWorkDone = MkWorkDone 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 
 public export
 record ActiveTrace where

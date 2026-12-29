@@ -1127,9 +1127,14 @@ frozenClauses n body
 ||| holds, live or stored; a guess's term), and what
 ||| writes it once the arena is written, each term its place there.
 frozenDefinition : {auto b : BinCursor} -> {auto sp : Spelling} ->
-                   Context -> Name -> Def -> Core (Freeze (Core ()))
-frozenDefinition gam n (PMDef pi args body)
-    = do ct <- treeOf body
+                   Context -> RigCount -> Name -> Def -> Core (Freeze (Core ()))
+frozenDefinition gam mult n (PMDef pi args body)
+    = do case body of
+              PendingCase _ _ =>
+                unless (isErased mult) $
+                  throw (InternalError ("Cannot serialize unchecked PendingCase for " ++ show n))
+              _ => pure ()
+         ct <- treeOf body
          pure $ do ct' <- traverseTerms pure freeze ct
                    cs <- frozenClauses n body
                    pure $ do tag 1; toBuf pi; toBuf args
@@ -1137,29 +1142,29 @@ frozenDefinition gam n (PMDef pi args body)
                              case cs of
                                   Nothing => tag 0
                                   Just cs' => do tag 1; putNatural (length cs'); traverse_ writeClausePos cs'
-frozenDefinition gam _ (Guess tm envb cs)
+frozenDefinition gam _ _ (Guess tm envb cs)
     = pure ((\t => do tag 8; writePos t; toBuf envb; toBuf cs) <$> freeze tm)
-frozenDefinition gam _ None = pure (pure (tag 0))
-frozenDefinition gam _ (ExternDef a) = pure (pure (do tag 2; toBuf a))
-frozenDefinition gam _ (ForeignDef a cs) = pure (pure (do tag 3; toBuf a; toBuf cs))
+frozenDefinition gam _ _ None = pure (pure (tag 0))
+frozenDefinition gam _ _ (ExternDef a) = pure (pure (do tag 2; toBuf a))
+frozenDefinition gam _ _ (ForeignDef a cs) = pure (pure (do tag 3; toBuf a; toBuf cs))
 -- The checker defines every primitive itself (`addPrimitives`), so no file holds one.
-frozenDefinition gam n (Builtin _) = throw (InternalError ("Can't write primitive " ++ show n))
-frozenDefinition gam _ (DCon t arity nt) = pure (pure (do tag 4; toBuf t; toBuf arity; toBuf nt))
+frozenDefinition gam _ n (Builtin _) = throw (InternalError ("Can't write primitive " ++ show n))
+frozenDefinition gam _ _ (DCon t arity nt) = pure (pure (do tag 4; toBuf t; toBuf arity; toBuf nt))
 -- A type's constructors are kept by their full names, which is how a
 -- reader holds them: only the types it is mutual with are resolved.
-frozenDefinition gam _ (TCon arity parampos detpos u ms datacons dets)
+frozenDefinition gam _ _ (TCon arity parampos detpos u ms datacons dets)
     = do datacons' <- traverseOpt (Core.traverse (full gam)) datacons
          pure $ pure $ do tag 5; toBuf arity; toBuf parampos; toBuf detpos; toBuf u
                           putNatural (length ms); traverse_ (writeFull gam) ms
                           toBuf datacons'
                           toBuf dets
-frozenDefinition gam _ (Hole locs Inference) = pure (pure (do tag 6; toBuf locs))
-frozenDefinition gam _ (Hole locs ImplicitBinder) = pure (pure (do tag 12; toBuf locs))
-frozenDefinition gam _ (Hole locs WrittenGoal) = pure (pure (do tag 13; toBuf locs))
-frozenDefinition gam _ (BySearch c n) = pure (pure (do tag 7; toBuf c; writeFull gam n))
-frozenDefinition gam _ ImpBind = pure (pure (tag 9))
-frozenDefinition gam _ Context.Delayed = pure (pure (tag 10))
-frozenDefinition gam _ (UniverseLevel i) = pure (pure (do tag 11; toBuf i))
+frozenDefinition gam _ _ (Hole locs Inference) = pure (pure (do tag 6; toBuf locs))
+frozenDefinition gam _ _ (Hole locs ImplicitBinder) = pure (pure (do tag 12; toBuf locs))
+frozenDefinition gam _ _ (Hole locs WrittenGoal) = pure (pure (do tag 13; toBuf locs))
+frozenDefinition gam _ _ (BySearch c n) = pure (pure (do tag 7; toBuf c; writeFull gam n))
+frozenDefinition gam _ _ ImpBind = pure (pure (tag 9))
+frozenDefinition gam _ _ Context.Delayed = pure (pure (tag 10))
+frozenDefinition gam _ _ (UniverseLevel i) = pure (pure (do tag 11; toBuf i))
 
 readDefinition : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Arena -> Core Def
 readDefinition r a
@@ -1203,7 +1208,7 @@ frozenGlobal gam gdef
                       PMDef info _ _ => isSolution info.holeInfo || isUserName gdef.fullname
                       _ => isUserName gdef.fullname
          let ty = if keep then gdef.type else Erased (location gdef) Placeholder
-         defAt <- frozenDefinition gam (fullname gdef) (definition gdef)
+         defAt <- frozenDefinition gam (multiplicity gdef) (fullname gdef) (definition gdef)
          let cov = if keep then (totality gdef).isCovering else IsCovering
          pure (frozenArena (do tyAt <- freeze ty
                                d <- defAt

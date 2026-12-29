@@ -544,7 +544,8 @@ applyPiArgs : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
               Core (NF vars)
 applyPiArgs _ _ _ ty [] = pure ty
 applyPiArgs fc defs env (NBind _ _ (Pi {}) sc) (a :: as)
-    = applyPiArgs fc defs env !(applyScope defs sc (toClosure defaultOpts env a)) as
+    = do chargeWork defs.gamma.sessionTrace { spineTraversals $= S }
+         applyPiArgs fc defs env !(applyScope defs sc (toClosure defaultOpts env a)) as
 applyPiArgs fc defs env ty (_ :: _)
     = throw (NotFunctionType fc env !(quoteCleared defs env ty))
 

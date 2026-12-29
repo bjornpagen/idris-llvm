@@ -164,6 +164,8 @@ measure tracer name category finish act = do
       , ("typeDecodes", show (minus after.typeDecodes before.typeDecodes))
       , ("definitionRuns", show (minus after.definitionRuns before.definitionRuns))
       , ("constraintJoinWork", show (minus after.constraintJoinWork before.constraintJoinWork))
+      , ("spineTraversals", show (minus after.spineTraversals before.spineTraversals))
+      , ("allocations", show (minus after.allocations before.allocations))
       ] ++ extra ++ (if failed then [("outcome", "throw")] else []) ++ details
   either throw pure result
 

@@ -1658,17 +1658,14 @@ mutual
                         Right () => do
                           defs' <- get Ctxt
                           ust' <- get UST
+                          let holeInfoOf : Nat -> PMDefInfo = \num =>
+                                let transparent = case solutionReduction rhs of
+                                                       ReduceInline => not (isUserName mdef.fullname)
+                                                       KeepShared => False
+                                in MkPMDefInfo (SolvedHole num) transparent
                           let pminfo = case kind of
-                                            FromHole num =>
-                                              let transparent = case solutionReduction rhs of
-                                                                     ReduceInline => not (isUserName mdef.fullname)
-                                                                     KeepShared => False
-                                              in MkPMDefInfo (SolvedHole num) transparent
-                                            FromRevision num =>
-                                              let transparent = case solutionReduction rhs of
-                                                                     ReduceInline => not (isUserName mdef.fullname)
-                                                                     KeepShared => False
-                                              in MkPMDefInfo (SolvedHole num) transparent
+                                            FromHole num => holeInfoOf num
+                                            FromRevision num => holeInfoOf num
                                             FromSearch => MkPMDefInfo SolvedSearch False
                                             FromGuess => MkPMDefInfo NotHole True
                                             FromDelayed => MkPMDefInfo NotHole True

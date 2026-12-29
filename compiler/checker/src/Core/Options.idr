@@ -90,7 +90,6 @@ record ElabDirectives where
   lazyActive : Bool
   unboundImplicits : Bool
   totality : TotalReq
-  nfThreshold : Nat
   --
   -- produce traditional (prefix) record projections,
   -- in addition to postfix (dot) projections
@@ -160,7 +159,7 @@ defaultSession = MkSessionOpts False CoveringOnly False False
                                defaultLogLevel Nothing Nothing False True Nothing
 
 defaultElab : ElabDirectives
-defaultElab = MkElabDirectives True True CoveringOnly 25 True
+defaultElab = MkElabDirectives True True CoveringOnly True
 
 ||| The options a module is checked from: what the session chose, and
 ||| nothing a source file sets.

@@ -2038,11 +2038,6 @@ setDefaultTotalityOption : {auto c : Ref Ctxt Defs} ->
 setDefaultTotalityOption tot = update Ctxt { options->elabDirectives->totality := tot }
 
 export
-setNFThreshold : {auto c : Ref Ctxt Defs} ->
-                 Nat -> Core ()
-setNFThreshold max = update Ctxt { options->elabDirectives->nfThreshold := max }
-
-export
 isLazyActive : {auto c : Ref Ctxt Defs} ->
                Core Bool
 isLazyActive = lazyActive . elabDirectives . options <$> get Ctxt

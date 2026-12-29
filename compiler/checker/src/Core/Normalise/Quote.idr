@@ -117,7 +117,9 @@ Quote Closure where
 
 quoteAt : Quote tm => {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
           LookupScope -> Defs -> Env Term vars -> tm vars -> Core (Term vars)
-quoteAt scope defs env tm = quoteNF defs env scope zero !(valueIn scope defs tm)
+quoteAt scope defs env tm
+    = do chargeWork defs.gamma.sessionTrace { allocations $= S }
+         quoteNF defs env scope zero !(valueIn scope defs tm)
 
 export
 quote : Quote tm => {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
@@ -193,7 +195,9 @@ abstractedIn n defs env tm = abstractedFrom n defs zero env !(nf defs env tm)
 export
 abstractedBy : {auto c : Ref Ctxt Defs} ->
            Defs -> Nat -> ClosedTerm -> Core (Abstracted Scope.empty)
-abstractedBy defs n tm = abstractedIn n defs Env.empty tm
+abstractedBy defs n tm
+    = do chargeWork defs.gamma.sessionTrace { allocations $= S }
+         abstractedIn n defs Env.empty tm
 
 ||| Why a binder in a frozen checked telescope is absent at runtime.
 public export
@@ -257,4 +261,6 @@ checkedIn idx erased defs env tm
 export
 checkedTelescope : {auto c : Ref Ctxt Defs} ->
                    Defs -> GlobalDef -> Core (CheckedTelescope Scope.empty)
-checkedTelescope defs def = checkedIn Z def.eraseArgs defs Env.empty def.type
+checkedTelescope defs def
+    = do chargeWork defs.gamma.sessionTrace { allocations $= S }
+         checkedIn Z def.eraseArgs defs Env.empty def.type

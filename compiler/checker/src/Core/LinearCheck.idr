@@ -517,7 +517,8 @@ mutual
       -- built into the tree again, which the definition then keeps.
       rebuilt : GlobalDef -> PMDefInfo -> List Clause -> Core Def
       rebuilt def info cs
-          = do (args ** (tree, _)) <- definitionTree def.location (multiplicity def) def.fullname def.type cs
+          = do countWork { allocations $= S }
+               (args ** (tree, _)) <- definitionTree def.location (multiplicity def) def.fullname def.type cs
                pure (PMDef info args (LiveBody tree cs))
 
 
@@ -526,6 +527,7 @@ mutual
               Reading result -> RigCount -> Env Term vars -> FC -> Term vars -> Term vars -> Core (Term vars, result vars, Usage vars)
   lcheckApp need rig env fc f a
       = do logC "quantity" 15 $ do pure "lcheck App \{show !(toFullNames f)} \{show !(toFullNames a)}"
+           countWork { spineTraversals $= S }
            (f', gfty, fused) <- case f of
                 App gc g b => lcheckApp InferType rig env gc g b
                 _ => lcheck InferType rig env f
@@ -686,6 +688,7 @@ mutual
   elimSpineQTT _ _ _ _ fty [] = pure (fty, [], [])
   elimSpineQTT visiting rig env fc fty ((afc, arg) :: rest)
       = do defs <- get Ctxt
+           chargeWork defs.gamma.sessionTrace { spineTraversals $= S }
            case undotQTT fty of
                 NBind _ _ (Pi _ q _ dom) sc => do
                   -- Always check argument against its Pi domain, even at Rig0.

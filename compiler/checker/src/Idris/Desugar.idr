@@ -1392,7 +1392,7 @@ interpretPragma fc _ _ (UnhidePragma n) = unhide fc n
 interpretPragma _ _ _ (LazyPragma a) = lazyActive a
 interpretPragma _ _ _ (UnboundImplicitsPragma a) = setUnboundImplicits a
 interpretPragma _ _ _ (PrefixRecordProjectionsPragma b) = setPrefixRecordProjections b
-interpretPragma _ _ _ (NFMetavarThresholdPragma n) = setNFThreshold n
+interpretPragma _ _ _ (NFMetavarThresholdPragma _) = pure ()
 interpretPragma fc _ _ (PairNamesPragma ty fstn sndn) = setPair fc ty fstn sndn
 interpretPragma fc _ _ (RewriteNamePragma eq rw) = setRewrite fc eq rw
 interpretPragma _ _ _ (PrimIntegerPragma n) = setPrimNames { fromIntegerName := Just n }
