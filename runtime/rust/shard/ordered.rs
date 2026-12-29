@@ -3,6 +3,8 @@
 
 //! An explicit batch fixes the piece extent. The owner reserves output
 //! links before publication and retains the input until all claims drain.
+//! Every contract or admission refusal returns a fallible `OrderedOutcome`
+//! instead of terminating the process.
 
 use super::{
     Hooks, Launch, Request, Shard, Start, admission, idris_rt_shard_attach,
@@ -14,6 +16,7 @@ use core::{
     ffi::c_void,
     mem::MaybeUninit,
     ptr::{self, NonNull, null_mut},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
 };
 
 unsafe extern "C" {
@@ -22,15 +25,156 @@ unsafe extern "C" {
     fn idris_rt_release(base: *mut u8);
     fn idris_rt_out_of_memory() -> !;
     pub(super) fn idris_rt_reactor_attach() -> i32;
-    fn idris_rt_shard_detach();
+    pub(super) fn idris_rt_shard_detach();
     fn idris_rt_domain_stack() -> u64;
-    fn idris_rt_domain_refused(reason: *const u8, length: usize, error: i32) -> !;
     #[cfg(target_os = "linux")]
     fn idris_rt_domain_affinity(
         rt: *mut c_void,
         enter: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
         leave: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     );
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedStatus {
+    Ok = 0,
+    WidthRefused = 1,
+    DuplicateRoot = 2,
+    BusyDomain = 3,
+    AttachFailed = 4,
+    Cancelled = 5,
+    InvalidContract = 6,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OrderedOutcome {
+    pub status: u32,
+    pub errno: i32,
+    pub value: u64,
+    pub runner: *mut Runner,
+    pub executed_home: u32,
+    pub worker_tid: u64,
+    pub reason: *const u8,
+    pub reason_len: usize,
+}
+
+impl OrderedOutcome {
+    const fn ok(runner: *mut Runner) -> Self {
+        Self {
+            status: OrderedStatus::Ok as u32,
+            errno: 0,
+            value: 0,
+            runner,
+            executed_home: 0,
+            worker_tid: 0,
+            reason: ptr::null(),
+            reason_len: 0,
+        }
+    }
+
+    const fn value(value: u64, executed_home: u32, worker_tid: u64) -> Self {
+        Self {
+            status: OrderedStatus::Ok as u32,
+            errno: 0,
+            value,
+            runner: null_mut(),
+            executed_home,
+            worker_tid,
+            reason: ptr::null(),
+            reason_len: 0,
+        }
+    }
+
+    fn refused(status: OrderedStatus, reason: &str, errno: i32) -> Self {
+        Self {
+            status: status as u32,
+            errno,
+            value: 0,
+            runner: null_mut(),
+            executed_home: 0,
+            worker_tid: 0,
+            reason: reason.as_ptr(),
+            reason_len: reason.len(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct OrderedCounters {
+    pub homes_executed: u64,
+    pub distinct_threads: u64,
+    pub paid_allocs: u64,
+    pub cleanups: u64,
+    pub accepted_calls: u64,
+    pub denied_calls: u64,
+}
+
+static ACTIVE_ROOT: AtomicBool = AtomicBool::new(false);
+static CHECKED_STACK: AtomicU64 = AtomicU64::new(0);
+static HOMES_EXECUTED: AtomicU64 = AtomicU64::new(0);
+static DISTINCT_THREADS: AtomicU64 = AtomicU64::new(0);
+static PAID_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static CLEANUPS: AtomicU64 = AtomicU64::new(0);
+static ACCEPTED_CALLS: AtomicU64 = AtomicU64::new(0);
+static DENIED_CALLS: AtomicU64 = AtomicU64::new(0);
+
+const MAX_TRACKED_TIDS: usize = 64;
+static SEEN_TIDS: [AtomicU64; MAX_TRACKED_TIDS] = [const { AtomicU64::new(0) }; MAX_TRACKED_TIDS];
+
+fn current_tid() -> u64 {
+    let raw = unsafe { libc::pthread_self() } as usize as u64;
+    if raw == 0 { 1 } else { raw }
+}
+
+fn record_tid(tid: u64) {
+    for slot in &SEEN_TIDS {
+        let cur = slot.load(SeqCst);
+        if cur == tid {
+            return;
+        }
+        if cur == 0 {
+            match slot.compare_exchange(0, tid, SeqCst, SeqCst) {
+                Ok(_) => {
+                    DISTINCT_THREADS.fetch_add(1, SeqCst);
+                    return;
+                }
+                Err(existing) if existing == tid => return,
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn idris_rt_ordered_reset_counters() {
+    HOMES_EXECUTED.store(0, SeqCst);
+    DISTINCT_THREADS.store(0, SeqCst);
+    PAID_ALLOCS.store(0, SeqCst);
+    CLEANUPS.store(0, SeqCst);
+    ACCEPTED_CALLS.store(0, SeqCst);
+    DENIED_CALLS.store(0, SeqCst);
+    for slot in &SEEN_TIDS {
+        slot.store(0, SeqCst);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idris_rt_ordered_counters(out: *mut OrderedCounters) {
+    if !out.is_null() {
+        unsafe {
+            out.write(OrderedCounters {
+                homes_executed: HOMES_EXECUTED.load(SeqCst),
+                distinct_threads: DISTINCT_THREADS.load(SeqCst),
+                paid_allocs: PAID_ALLOCS.load(SeqCst),
+                cleanups: CLEANUPS.load(SeqCst),
+                accepted_calls: ACCEPTED_CALLS.load(SeqCst),
+                denied_calls: DENIED_CALLS.load(SeqCst),
+            });
+        }
+    }
 }
 
 // A subprocess inherits the launching thread's affinity. Lend the original
@@ -41,7 +185,7 @@ unsafe extern "C" fn place<const INHERITED: bool>(raw: *mut c_void) -> i32 {
 }
 
 // An interval of a list, or an addressed request: its value travels in
-// `first` and its result in `head`. The dispatcher reads `family` first.
+// `first` and its result in `head`. The first 5 fields match the leaf ABI.
 #[repr(C)]
 pub struct Piece {
     capture: *const u8,
@@ -49,6 +193,9 @@ pub struct Piece {
     stop: *const u8,
     head: *mut u8,
     family: u32,
+    completed: u32,
+    executed_home: u32,
+    worker_tid: u64,
 }
 
 // Only the owner grows the index. Publication freezes it until the
@@ -111,13 +258,14 @@ enum Destination {
 pub struct Runner {
     dispatch: Dispatch,
     token: u64,
+    last_piece: *mut Piece,
     destination: Destination,
 }
 
 unsafe fn runner(dispatch: Dispatch, destination: Destination) -> *mut Runner {
     unsafe {
         let r = idris_rt_allocate(size_of::<Runner>()).cast::<Runner>();
-        r.write(Runner { dispatch, token: 0, destination });
+        r.write(Runner { dispatch, token: 0, last_piece: null_mut(), destination });
         r
     }
 }
@@ -142,6 +290,7 @@ pub unsafe extern "C" fn idris_rt_ordered_attach(arg: *mut c_void) -> *mut Runne
         r.write(Runner {
             dispatch: Dispatch::Worker(shard),
             token: 0,
+            last_piece: null_mut(),
             destination: Destination::Worker,
         });
         let attached = idris_rt_reactor_attach() == 0;
@@ -173,18 +322,21 @@ pub struct Domain {
     greatest_home: u32,
 }
 
-#[cold]
-fn refuse(reason: &'static str, error: i32) -> ! {
-    unsafe { idris_rt_domain_refused(reason.as_ptr(), reason.len(), error) }
-}
-
-// Zero would delegate sizing to pthreads. The executable must instead
-// supply the stack bound derived for its dispatcher and workers.
 unsafe extern "C" fn worker_stack() -> u64 {
-    match unsafe { idris_rt_domain_stack() } {
-        0 => refuse("missing ordered worker stack bound", 0),
+    match CHECKED_STACK.load(SeqCst) {
+        0 => unsafe { idris_rt_domain_stack() },
         bytes => bytes,
     }
+}
+
+fn deny(status: OrderedStatus, reason: &str, errno: i32) -> OrderedOutcome {
+    DENIED_CALLS.fetch_add(1, SeqCst);
+    OrderedOutcome::refused(status, reason, errno)
+}
+
+fn deny_open(status: OrderedStatus, reason: &str, errno: i32) -> OrderedOutcome {
+    ACTIVE_ROOT.store(false, SeqCst);
+    deny(status, reason, errno)
 }
 
 // The executable supplies both sides of the checked contract before user
@@ -192,27 +344,58 @@ unsafe extern "C" fn worker_stack() -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_ordered_open(
     slot: *mut *mut Domain, entry: Option<Start>, grant: u32, width: u32, greatest_home: u32,
-) {
+) -> OrderedOutcome {
     unsafe {
-        // A second open must not replace a live domain or its affinity lease.
-        let Some(slot) = slot.as_mut() else { refuse("missing ordered domain slot", 0) };
-        if !slot.is_null() { refuse("ordered domain already open", 0) }
-        let Some(entry) = entry else { refuse("missing ordered worker entry", 0) };
-        if width == 0 { refuse("zero ordered width", 0) }
-        if grant == 0 { refuse("missing ordered domain grant", 0) }
-        if width != grant { refuse("ordered width differs from grant", 0) }
-        if greatest_home >= width { refuse("ordered home outside requested width", 0) }
+        let Some(slot) = slot.as_mut() else {
+            return deny(OrderedStatus::InvalidContract, "missing ordered domain slot", 0);
+        };
+        if !slot.is_null() {
+            return deny(OrderedStatus::DuplicateRoot, "ordered domain already open", 0);
+        }
+        if ACTIVE_ROOT.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
+            return deny(OrderedStatus::DuplicateRoot, "ordered domain already open", 0);
+        }
+        let Some(entry) = entry else {
+            return deny_open(OrderedStatus::InvalidContract, "missing ordered worker entry", 0);
+        };
+        if width == 0 {
+            return deny_open(OrderedStatus::WidthRefused, "zero ordered width", 0);
+        }
+        if grant == 0 {
+            return deny_open(OrderedStatus::WidthRefused, "missing ordered domain grant", 0);
+        }
+        if width != grant {
+            return deny_open(OrderedStatus::WidthRefused, "ordered width differs from grant", 0);
+        }
+        if greatest_home >= width {
+            return deny_open(OrderedStatus::WidthRefused, "ordered home outside requested width", 0);
+        }
+        let stack_bytes = idris_rt_domain_stack();
+        if stack_bytes == 0 {
+            return deny_open(OrderedStatus::InvalidContract, "missing ordered worker stack bound", 0);
+        }
+        CHECKED_STACK.store(stack_bytes, SeqCst);
 
         let request = Request { workers: width, minimum: width, ..Request::default() };
         let hooks = Hooks {
             start_thread: None, stack_bytes: Some(worker_stack),
             scratch_bytes: super::DEFAULT_SCRATCH, create_thread: None,
         };
-        let (rt, _) = admission::start(request, hooks, Launch::Native(entry)).unwrap_or_else(|a| {
-            // Keep the process OOM contract distinct from resource refusal.
-            if a.refusal == 6 || a.error == libc::ENOMEM { idris_rt_out_of_memory() }
-            refuse(a.reason(), a.error)
-        });
+        let (rt, _) = match admission::start(request, hooks, Launch::Native(entry)) {
+            Ok(pair) => pair,
+            Err(a) => {
+                // Keep the process OOM contract distinct from resource refusal.
+                if a.refusal == 6 || a.error == libc::ENOMEM {
+                    ACTIVE_ROOT.store(false, SeqCst);
+                    idris_rt_out_of_memory();
+                }
+                let st = match a.refusal {
+                    2 | 3 | 4 | 5 => OrderedStatus::WidthRefused,
+                    _ => OrderedStatus::AttachFailed,
+                };
+                return deny_open(st, a.reason(), a.error);
+            }
+        };
         let owner = NonNull::new(idris_rt_shard_primary(rt)).unwrap_or_else(|| libc::abort());
         require(owner.as_ref().count == width);
         #[cfg(target_os = "linux")]
@@ -220,39 +403,53 @@ pub unsafe extern "C" fn idris_rt_ordered_open(
         let domain = &raw mut (*exchange(owner.as_ptr())).domain;
         domain.write(Domain { owner, greatest_home });
         *slot = domain;
+        OrderedOutcome::ok(null_mut())
     }
 }
 
-unsafe fn domain(slot: *const *mut Domain) -> Domain {
+unsafe fn domain(slot: *const *mut Domain) -> Result<Domain, OrderedOutcome> {
     // Calls before open and after close have no admission to borrow.
     let Some(d) = (unsafe { slot.as_ref().and_then(|p| p.as_ref()) }) else {
-        refuse("ordered domain is not open", 0)
+        return Err(deny(OrderedStatus::InvalidContract, "ordered domain is not open", 0));
     };
     let rt = unsafe { d.owner.as_ref().rt };
     require(unsafe { idris_rt_shard_primary(rt) } == d.owner.as_ptr());
     // The owner alone opens and retires a scope. Idle here is idle until
     // it submits, so a refusal has reserved no output and closed nothing.
-    if !unsafe { &*rt }.pool.0.lock().scope.closed() { refuse("ordered domain is busy", 0) }
-    *d
+    if !unsafe { &*rt }.pool.0.lock().scope.closed() {
+        return Err(deny(OrderedStatus::BusyDomain, "ordered domain is busy", 0));
+    }
+    Ok(*d)
 }
 
-unsafe fn primary(slot: *const *mut Domain, width: u32, home: u32) -> *mut Shard {
-    let d = unsafe { domain(slot) };
+unsafe fn primary(slot: *const *mut Domain, width: u32, home: u32) -> Result<*mut Shard, OrderedOutcome> {
+    let d = unsafe { domain(slot)? };
     // A call can carry a dynamic home. Check its actual value before
     // reserving output or exposing a descriptor to another thread.
-    if width != unsafe { d.owner.as_ref().count } { refuse("ordered call width differs from grant", 0) }
-    if home > d.greatest_home { refuse("ordered home outside admitted range", 0) }
-    d.owner.as_ptr()
+    if width != unsafe { d.owner.as_ref().count } {
+        return Err(deny(OrderedStatus::WidthRefused, "ordered call width differs from grant", 0));
+    }
+    if home > d.greatest_home {
+        return Err(deny(OrderedStatus::WidthRefused, "ordered home outside admitted range", 0));
+    }
+    Ok(d.owner.as_ptr())
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_ordered_close(slot: *mut *mut Domain) {
+pub unsafe extern "C" fn idris_rt_ordered_close(slot: *mut *mut Domain) -> OrderedOutcome {
     unsafe {
-        let rt = domain(slot).owner.as_ref().rt;
+        let rt = match domain(slot) {
+            Ok(d) => d.owner.as_ref().rt,
+            Err(err) => return err,
+        };
         slot.write(null_mut());
+        CHECKED_STACK.store(0, SeqCst);
         #[cfg(target_os = "linux")]
         idris_rt_domain_affinity(null_mut(), None, None);
         idris_rt_shard_shutdown(rt, None, null_mut());
+        ACTIVE_ROOT.store(false, SeqCst);
+        CLEANUPS.fetch_add(1, SeqCst);
+        OrderedOutcome::ok(null_mut())
     }
 }
 
@@ -274,9 +471,12 @@ pub unsafe extern "C" fn idris_rt_ordered_map(
     item: usize,
     record: usize,
     additional: u32,
-) -> *mut Runner {
+) -> OrderedOutcome {
     unsafe {
-        let shard = primary(slot, width, 0);
+        let shard = match primary(slot, width, 0) {
+            Ok(s) => s,
+            Err(err) => return err,
+        };
         let slot_fits = |offset: usize| {
             offset >= 8 && offset.is_multiple_of(8) && offset <= size.saturating_sub(8)
         };
@@ -285,13 +485,16 @@ pub unsafe extern "C" fn idris_rt_ordered_map(
         let mut root = end;
         let mut next = &raw mut root;
         let mut pieces = Pieces::new();
+        let mut allocs = 0u64;
         while xs != nil {
             let first = xs;
             let start = next;
             for _ in 0..=additional {
                 let cell = idris_rt_cell(size as i64);
+                allocs += 1;
                 if record != 0 {
                     cell.add(item).cast::<*mut u8>().write(idris_rt_cell(record as i64));
+                    allocs += 1;
                 }
                 next.write(cell);
                 next = cell.add(link).cast();
@@ -302,6 +505,7 @@ pub unsafe extern "C" fn idris_rt_ordered_map(
             }
             pieces.push(Piece {
                 capture, first, stop: xs, head: start.read(), family,
+                completed: 0, executed_home: 0, worker_tid: 0,
             });
         }
         next.write(end);
@@ -309,6 +513,8 @@ pub unsafe extern "C" fn idris_rt_ordered_map(
         let count = pieces.len as u64;
         let base = pieces.base;
         let r = runner(Dispatch::Drained, Destination::List { pieces, root });
+        PAID_ALLOCS.fetch_add(allocs + 1, SeqCst);
+        ACCEPTED_CALLS.fetch_add(1, SeqCst);
         // Empty inputs have no leaf to claim. Every other batch goes
         // through the admitted domain, including a single piece.
         if count != 0 {
@@ -317,7 +523,7 @@ pub unsafe extern "C" fn idris_rt_ordered_map(
             );
             (*r).dispatch = Dispatch::Submitted(shard, epoch);
         }
-        r
+        OrderedOutcome::ok(r)
     }
 }
 
@@ -332,6 +538,15 @@ pub unsafe extern "C" fn idris_rt_ordered_next(r: *mut Runner) -> *mut Piece {
             Dispatch::Drained => return null_mut(),
         };
         if r.token != 0 {
+            let tid = current_tid();
+            if !r.last_piece.is_null() {
+                (*r.last_piece).completed = 1;
+                (*r.last_piece).executed_home = (*shard).id;
+                (*r.last_piece).worker_tid = tid;
+                r.last_piece = null_mut();
+            }
+            HOMES_EXECUTED.fetch_add(1, SeqCst);
+            record_tid(tid);
             require(idris_rt_shard_publish(shard, r.token, 0, 0));
             r.token = 0;
         }
@@ -345,7 +560,9 @@ pub unsafe extern "C" fn idris_rt_ordered_next(r: *mut Runner) -> *mut Piece {
         }
         let job = job.assume_init();
         r.token = job.token;
-        ptr::with_exposed_provenance_mut(job.input as usize)
+        let piece: *mut Piece = ptr::with_exposed_provenance_mut(job.input as usize);
+        r.last_piece = piece;
+        piece
     }
 }
 
@@ -355,6 +572,7 @@ pub unsafe extern "C" fn idris_rt_ordered_adopt(r: *mut Runner) -> *mut u8 {
         let Destination::List { pieces, root } = take(r) else { libc::abort() };
         drop(pieces);
         idris_rt_release(r.cast());
+        CLEANUPS.fetch_add(1, SeqCst);
         root
     }
 }
@@ -379,13 +597,16 @@ pub unsafe extern "C" fn idris_rt_ordered_address(
     capture: *const u8,
     home: u32,
     value: u64,
-) -> *mut Runner {
+) -> OrderedOutcome {
     unsafe {
-        let shard = primary(slot, width, home);
+        let shard = match primary(slot, width, home) {
+            Ok(s) => s,
+            Err(err) => return err,
+        };
         let mut pieces = Pieces::new();
         pieces.push(Piece {
             capture, first: ptr::without_provenance(value as usize), stop: ptr::null(),
-            head: null_mut(), family,
+            head: null_mut(), family, completed: 0, executed_home: 0, worker_tid: 0,
         });
         let descriptor = super::Descriptor {
             token: 0, parent: 0, input: pieces.base.expose_provenance() as u64, output: 0,
@@ -393,16 +614,28 @@ pub unsafe extern "C" fn idris_rt_ordered_address(
         };
         let epoch = super::idris_rt_shard_reserve(shard, 1, 0, 0);
         let r = runner(Dispatch::Submitted(shard, epoch), Destination::Register(pieces));
+        PAID_ALLOCS.fetch_add(1, SeqCst);
+        ACCEPTED_CALLS.fetch_add(1, SeqCst);
         require(super::idris_rt_shard_submit(shard, epoch, &descriptor) != 0);
-        r
+        OrderedOutcome::ok(r)
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_addressed_finish(r: *mut Runner) -> u64 {
+pub unsafe extern "C" fn idris_rt_addressed_finish(r: *mut Runner) -> OrderedOutcome {
     unsafe {
         let Destination::Register(pieces) = take(r) else { libc::abort() };
+        let piece = &*pieces.base;
+        let completed = piece.completed != 0;
+        let val = piece.head.addr() as u64;
+        let executed_home = piece.executed_home;
+        let worker_tid = piece.worker_tid;
+        drop(pieces);
         idris_rt_release(r.cast());
-        (*pieces.base).head.addr() as u64
+        CLEANUPS.fetch_add(1, SeqCst);
+        if !completed {
+            return deny(OrderedStatus::Cancelled, "addressed job did not complete", 0);
+        }
+        OrderedOutcome::value(val, executed_home, worker_tid)
     }
 }

@@ -94,19 +94,6 @@ pub(crate) extern "C" fn oom() -> ! {
     status(111)
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_domain_refused(reason: *const u8, len: usize, error: i32) -> ! {
-    flush();
-    fatal();
-    write(unsafe { slice::from_raw_parts(reason, len) });
-    if error != 0 {
-        write(b" (errno ");
-        number(Decimal::signed(i64::from(error)));
-        write(b")");
-    }
-    status(1)
-}
-
 pub(crate) fn piped() -> ! {
     flush();
     platform::raise_signal(libc::SIGPIPE)

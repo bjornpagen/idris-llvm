@@ -459,26 +459,65 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
       Just _ <- lookupST conRgnsTbl i | Nothing => pure ()
       whenST !(freshResultsST layouts fg pLen nodeTbl rgnTbl) (deleteST conRgnsTbl i))
     slots <- newSTTable nCap
+    -- Single O(R) Euler-tour interval table for non-strict region containment
+    -- (`cr == dr` is True so single-region FBIP updates stay protected).
+    tour <- buildEulerTourST rCap fg.root fg.regions
     -- Every declaration contributes its existing loans. Only private
     -- binders can become new loans, since all their callers are visible.
-    whenJustST mRoot (\r => initFnSlots noteLog fg.fnName rCap rgnTbl origBorrow candBorrow alwaysAliased
+    whenJustST mRoot (\r => initFnSlots noteLog fg.fnName tour origBorrow candBorrow alwaysAliased
                                       destrRgnsTbl conRgnsTbl slots
                                       (canInferBorrow boundaries fg.fnId) 0 pOff r.args)
     ignore (pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl slots rgnTbl mRoot destr)))
   pure (MkBorrowEnv layouts fnSlots fnMetas origBorrow candBorrow clearDeps clearWork noteLog declineWhy, totP)
   where
-    hasDominatedConST : Bound Regions -> STMap RegionId s RegionNode -> List RegionId -> List RegionId -> ST s Bool
-    hasDominatedConST _ _ [] _ = pure False
-    hasDominatedConST _ _ _ [] = pure False
-    hasDominatedConST rCap rm drs crs =
-      anyListST (\cr => anyListST (\dr => isRegionAncestorStrictST rCap (lookupST rm) cr dr) drs) crs
+    buildEulerTourST : Bound Regions -> RegionId -> List RegionNode -> ST s (STIdTable RegionId s Nat, STIdTable RegionId s Nat)
+    buildEulerTourST rCap root rgns = do
+      children <- newSTTable rCap
+      forEachST rgns (\r => whenJustST r.parent (\p => modifyST children p (\cur => Just (r.rgnId :: fromMaybe [] cur))))
+      tin  <- newSTIdTable rCap (the Nat 0)
+      tout <- newSTIdTable rCap (the Nat 0)
+      stk  <- newSTVec (S rCap.size)
+      clock <- newSTRef (the Nat 1)
+      ignore (pushSTVec stk (root, False))
+      whileFuelST (S (2 * rCap.size)) $ do
+        mTop <- popSTVec stk
+        case mTop of
+          Nothing => pure False
+          Just (rid, True) => do
+            t <- readSTRef clock
+            writeIdTable tout rid t
+            pure True
+          Just (rid, False) => do
+            seen <- map (fromMaybe 0) (readIdTable tin rid)
+            whenST (seen == 0) $ do
+              t <- readSTRef clock
+              writeIdTable tin rid t
+              writeSTRef clock (S t)
+              ignore (pushSTVec stk (rid, True))
+              cs <- lookupNatMapOr children rid []
+              forEachST cs (\c => ignore (pushSTVec stk (c, False)))
+            pure True
+      pure (tin, tout)
 
-    initFnSlots : OptNoteLog s -> String -> Bound Regions -> STMap RegionId s RegionNode ->
+    hasDominatedConST : (STIdTable RegionId s Nat, STIdTable RegionId s Nat) -> List RegionId -> List RegionId -> ST s Bool
+    hasDominatedConST _ [] _ = pure False
+    hasDominatedConST _ _ [] = pure False
+    hasDominatedConST (tin, tout) drs crs =
+      anyListST (\cr => do
+        ci <- map (fromMaybe 0) (readIdTable tin cr)
+        co <- map (fromMaybe 0) (readIdTable tout cr)
+        if ci == 0 then pure False else
+          anyListST (\dr => do
+            di <- map (fromMaybe 0) (readIdTable tin dr)
+            do_ <- map (fromMaybe 0) (readIdTable tout dr)
+            pure (di > 0 && di <= ci && co <= do_)) drs) crs
+
+    initFnSlots : OptNoteLog s -> String -> (STIdTable RegionId s Nat, STIdTable RegionId s Nat) ->
                   STBitSet s -> STBitSet s -> STBitSet s ->
                   STMap UOpId s (List RegionId) -> STTable s (List RegionId) ->
                   STMap UOpId s Nat -> Bool -> Nat -> Nat -> List BlockArg -> ST s ()
     initFnSlots _ _ _ _ _ _ _ _ _ _ _ _ _ [] = pure ()
-    initFnSlots nlog fnNm rCap rgnTbl origB candB aliased dRgns cRgns slots infer idx gs (a :: rest) = do
+    initFnSlots nlog fnNm tour origB candB aliased dRgns cRgns slots infer idx gs (a :: rest) = do
       insertST slots a.argId gs
       whenST (a.argMode == Borrow) (setBitST origB gs)
       whenST (a.argMode == Owned && not (isStrictlyLinearTy a.argTy) && isTrackedLayoutTy a.argTy layouts) $ do
@@ -491,12 +530,12 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
                   ifST isAliased (pure True) $ do
                     Just crs <- lookupST cRgns i | Nothing => pure True
                     drs <- lookupNatMapOr dRgns a.argId []
-                    dom <- hasDominatedConST rCap rgnTbl drs crs
+                    dom <- hasDominatedConST tour drs crs
                     whenST dom (emitOptNoteST nlog PassBorrow fnNm (SubjParam idx) (OptDeclined (DeclBorrowFbipReserved sid)))
                     pure (not dom)
                 _ => pure True
               whenST okFbip (setBitST candB gs))
-      initFnSlots nlog fnNm rCap rgnTbl origB candB aliased dRgns cRgns slots infer (S idx) (S gs) rest
+      initFnSlots nlog fnNm tour origB candB aliased dRgns cRgns slots infer (S idx) (S gs) rest
 
 -- The final edit can only turn Owned into Borrow. It preserves the
 -- argument identities, types, original loans and uniqueness promises.

@@ -233,6 +233,9 @@ buildFastWorker layouts source m own members = do
 
 -- 2. Pure single-region continuation inlining directly into return dispatcher switch arm
 
+findNode : UOpId -> List UOpNode -> Maybe UOpNode
+findNode u = find (\n => n.nodeId == u)
+
 tryInlinePureContST : RegionId -> List UOpId -> FnGraph -> STFnArena s ->
                        ST s (Either VerifyError (Maybe UOpId))
 tryInlinePureContST rArm contArgs cfg dfgArena = do
@@ -240,7 +243,7 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
   let [root] = cfg.regions | _ => kept
   let True = null root.stmts && null root.decls && length root.args == length contArgs | False => kept
   let body = cfg.nodes
-  let Just exit = lookupNode root.term body | Nothing => pure (Left (ErrMissingNode root.term))
+  let Just exit = findNode root.term body | Nothing => pure (Left (ErrMissingNode root.term))
   let True = exit.op == OpTailCall && allList (\n => n.nodeId == root.term || floatingRecipe n) body
     | False => kept
 
@@ -321,10 +324,10 @@ peelAccumLoopInPlaceST fg = do
   let Just loop = lookupRegion body fg.regions | Nothing => keep
   let Just EnterLoop = transferClass fg.root [] loop | _ => keep
   let acc :: args = loop.args | _ => keep
-  let Just jump = lookupNode root.term fg.nodes | Nothing => keep
+  let Just jump = findNode root.term fg.nodes | Nothing => keep
   let (InstJump target, ini :: rest) = (jump.instr, jump.src) | _ => keep
   let True = target == body && rest == root.params && sameArgumentSpecs args root.args | False => keep
-  let Just value = lookupNode ini fg.nodes | Nothing => keep
+  let Just value = findNode ini fg.nodes | Nothing => keep
   let InstConst literal = value.instr | _ => keep
   let True = value.ty == acc.argTy && isImmortalVal value && not (anyList (\n => n.op == OpHole) fg.nodes)
     | False => keep

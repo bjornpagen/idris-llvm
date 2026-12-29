@@ -29,6 +29,7 @@ spec = {
     "no-entry": "missing ordered worker entry",
     "no-slot": "missing ordered domain slot",
     "duplicate": "ordered domain already open",
+    "duplicate-slot": "ordered domain already open",
     **dict.fromkeys(("missing-address", "missing-empty", "missing-single", "missing-multi",
                     "after-close", "double-close"), "ordered domain is not open"),
     **dict.fromkeys(("late-width", "late-zero", "late-map", "late-empty"), "ordered call width differs from grant"),
@@ -69,7 +70,7 @@ for row in rows + [f"{name} busy 1 1 0 {name[5]} {name[7]}" for name in busy]:
         expected += ["opened", "map rows=1 additional=0"]
         expected += [f"address home={home} result={37 + home}" for home in (0, 1, 0)]
     elif name in spec:
-        if name.startswith(("late-", "busy-")) or name == "duplicate":
+        if name.startswith(("late-", "busy-", "duplicate")):
             expected.append("opened")
         if name in ("after-close", "double-close"):
             expected += ["opened", "closed"]

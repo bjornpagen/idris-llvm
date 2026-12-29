@@ -69,7 +69,7 @@ callRelease ctx sid kind val = do
     fresh <- claimSymbol ctx.mod ctx.mod.sumReleaseKnown sid
     whenST fresh $ do
       let (cc, args) = releaseABI kind
-      ignore (declareHiddenExtern ctx.mod (MkExternDecl (sumReleaseName sid) (plainAbi lVoid) args "nounwind" True cc))
+      ignore (declareHiddenExtern ctx.mod (MkExternDecl (sumReleaseName sid) (plainAbi lVoid) args "cold nounwind optsize noinline" True cc))
   emitReleaseCall ctx (FullRelease sid kind) val
 
 callSumRelease : EmitCtx s -> Nat -> LlvmVal -> ST s ()
@@ -700,7 +700,7 @@ emitSumReleases mod = do
   let defs = case mod.shardRole of ShardSingle => mod; _ => hiddenHelpers mod
   case mod.shardRole of
     ShardMultiLeaf => whenST (any needsSharedPop groups) $
-      ignore (declareHiddenExtern mod (MkExternDecl sccPopName (plainAbi lVoid) popParams "nounwind" True CCTail))
+      ignore (declareHiddenExtern mod (MkExternDecl sccPopName (plainAbi lVoid) popParams "cold nounwind optsize noinline" True CCTail))
     _ => whenST mod.sharedPop (emitSccPop defs)
   forEachST groups (\g => forEachST g.members (\si => do
     let (cc, params) = releaseABI g.releaseKind

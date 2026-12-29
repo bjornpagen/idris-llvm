@@ -59,10 +59,13 @@ pub unsafe extern "C" fn idris_rt_shard_host_attach(raw: *mut Runtime, id: u32) 
     #[cfg(target_vendor = "apple")]
     let ok = true;
     let handle = slot.handle.get();
-    let ok = ok && unsafe { super::ordered::idris_rt_reactor_attach() } == 0;
-    if unsafe { idris_rt_shard_ready(handle, ok) } {
+    let attached = ok && unsafe { super::ordered::idris_rt_reactor_attach() } == 0;
+    if unsafe { idris_rt_shard_ready(handle, attached) } {
         handle
     } else {
+        if attached {
+            unsafe { super::ordered::idris_rt_shard_detach() };
+        }
         null_mut()
     }
 }

@@ -123,12 +123,11 @@ dependsOnAnyST arena targets start = do
     isTgt <- testBitST targets u
     ifST isTgt (writeSTRef hit True >> pure []) $ do
       Just nd <- lookupNodeST arena u | Nothing => pure []
-      pure $ case nd.instr of
-        InstField _ _ _ => nd.src
-        InstDup         => nd.src
-        InstWhere       => drop 1 nd.src
-        InstGuard _ _ _ => take 1 nd.src
-        _               => [])
+      pure $ case loanParents nd of
+        ps@(_ :: _) => ps
+        [] => case nd.instr of
+          InstDup => nd.src
+          _       => [])
   case res of
     Left _  => pure True
     Right _ => readSTRef hit
@@ -162,6 +161,7 @@ validatePostDropsST layouts arena uses body arms = do
     viewsSafe : Bound Definitions -> List Nat -> TrmcArm -> ST s Bool
     viewsSafe nCap slots a = do
       promoted <- newSTBitSet nCap
+      forEachST slots (\slot => whenJustST (listNth slot body.args) (\arg => setBitST promoted arg.argId))
       forEachST a.postDrops (\(_, v) => setBitST promoted v)
       checkArgs promoted 0 a.call.src
       where

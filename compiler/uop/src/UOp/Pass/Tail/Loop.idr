@@ -261,7 +261,7 @@ countNodeUsesTableST nCap nodes = do
 public export
 hasLoopBlockingOps : FnGraph -> Bool
 hasLoopBlockingOps fg =
-  anyList (not . null . decls) fg.regions || anyList (\nd => nd.op == OpHole) fg.nodes
+  anyList (\r => r.kind == RgnLoop) fg.regions || anyList (\nd => nd.op == OpHole) fg.nodes
 
 -- State-loop wrapping shared by TRMC & AccumLoop
 

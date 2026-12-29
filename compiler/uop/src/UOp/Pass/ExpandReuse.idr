@@ -87,8 +87,9 @@ noEscapeST st cap ids ps post allowed = do
   True <- allListST safe ids | False => pure False
   allListST (safe . (.nodeId)) ps
 
-findCellST : SplitStage -> LayoutTable -> EditST s -> Bound Definitions -> Bound Regions -> RegionNode -> ST s (Maybe CellPlan)
-findCellST stage layouts st nCap rCap rn = go [] rn.stmts
+findCellST : SplitStage -> LayoutTable -> EditST s -> STRef s (SS.SortedSet RegionId) -> STRef s Nat ->
+             Bound Definitions -> Bound Regions -> RegionNode -> ST s (Maybe CellPlan)
+findCellST stage layouts st crossCloned crossBudget nCap rCap rn = go [] rn.stmts
   where
     scanReuse : UOpId -> List UOpId -> List UOpId -> ST s (Maybe (List UOpId, UOpNode, List UOpId))
     scanReuse _ _ [] = pure Nothing
@@ -114,6 +115,9 @@ findCellST stage layouts st nCap rCap rn = go [] rn.stmts
       pure (Just (PlanSameRegion resetId nd.nodeId xId kt pre slice tail absGrps sid cid mask fields))
     tryCrossSubtree : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldTransfer -> ST s (Maybe CellPlan)
     tryCrossSubtree resetId xId kt pre midIds absGrps = do
+      -- Refuse nested cross-subtree cloning so nested resets cannot blow up 2^D.
+      clonedSet <- readSTRef crossCloned
+      False <- pure (SS.contains rn.rgnId clonedSet) | True => pure Nothing
       Just term <- nodeAtST st rn.term | Nothing => pure Nothing
       let start = length pre
       let False = term.op /= OpSwitch || any (\(i, _) => i > start) rn.decls | True => pure Nothing
@@ -122,9 +126,12 @@ findCellST stage layouts st nCap rCap rn = go [] rn.stmts
       let True = length regions <= 28 && all (isSafeFlatStmt xId) nodes | False => pure Nothing
       children <- regionNodesST st regions
       Just ps <- collectMidPuresST st rn.rgnId (resetId :: midIds) | Nothing => pure Nothing
-      let True = all (\r => r.kind == RgnSwitchArm || r.kind == RgnJoin) regions
+      let sliceCost = S (length nodes + length ps + length children)
+      remBudget <- readSTRef crossBudget
+      let True = sliceCost <= remBudget
+              && all (\r => r.kind == RgnSwitchArm || r.kind == RgnJoin) regions
               && any (\n => n.op == OpReuse && head' n.src == Just resetId) children
-              && length nodes + length ps + length children + 1 <= 160 | False => pure Nothing
+              && sliceCost <= 160 | False => pure Nothing
       let valid : UOpId -> ST s Bool
           valid u = do
             Just n <- nodeAtST st u | Nothing => pure False
@@ -282,27 +289,41 @@ applyCellST layouts st rn (PlanDrop dropId x kt pre tail absorbed) = do
 
 -- Reconsider the edited region and refresh both bounds after a split.
 -- IDs grow monotonically and each stage starts at the first region.
+-- Regions produced by cross-subtree cloning are marked in `crossCloned`
+-- and charged against `crossBudget` so nested resets stay linearly bounded.
 splitCellsST : LayoutTable -> EditST s -> SplitStage -> Nat -> ST s Bool
 splitCellsST _ _ _ Z = pure False
-splitCellsST layouts st stage n = visit emptyBound (S n) False
+splitCellsST layouts st stage n = do
+  crossCloned <- newSTRef (the (SS.SortedSet RegionId) SS.empty)
+  crossBudget <- newSTRef (the Nat 256)
+  visit crossCloned crossBudget emptyBound (S n) False
   where
-    search : Bound Definitions -> Bound Regions -> Bound Regions -> Nat ->
+    markCrossST : STRef s (SS.SortedSet RegionId) -> STRef s Nat -> Bound Regions -> Bound Regions -> CellPlan -> ST s ()
+    markCrossST cloned budget prevCap newCap (PlanCrossSubtree _ _ _ _ (Cloned _ ns _) _ _) = do
+      modifySTRef cloned (\s0 => foldl (\acc, rid => SS.insert (idAt rid) acc) s0
+        (if newCap.size > prevCap.size then [prevCap.size .. minus newCap.size 1] else []))
+      modifySTRef budget (\b => minus b (S (length ns)))
+    markCrossST _ _ _ _ _ = pure ()
+
+    search : STRef s (SS.SortedSet RegionId) -> STRef s Nat -> Bound Definitions -> Bound Regions -> Bound Regions -> Nat ->
              ST s (Maybe (Bound Regions, RegionNode, CellPlan))
-    search _ _ _ Z = pure Nothing
-    search nodes regions at (S rest) = do
+    search _ _ _ _ _ Z = pure Nothing
+    search cloned budget nodes regions at (S rest) = do
       let (i, next) = allot at
-      Just rn <- regionAtST st i | Nothing => search nodes regions next rest
-      Just p <- findCellST stage layouts st nodes regions rn | Nothing => search nodes regions next rest
+      Just rn <- regionAtST st i | Nothing => search cloned budget nodes regions next rest
+      Just p <- findCellST stage layouts st cloned budget nodes regions rn | Nothing => search cloned budget nodes regions next rest
       pure (Just (at, rn, p))
 
-    visit : Bound Regions -> Nat -> Bool -> ST s Bool
-    visit _ Z changed = pure changed
-    visit first (S k) changed = do
+    visit : STRef s (SS.SortedSet RegionId) -> STRef s Nat -> Bound Regions -> Nat -> Bool -> ST s Bool
+    visit _ _ _ Z changed = pure changed
+    visit cloned budget first (S k) changed = do
       cap <- regionBoundST st
-      Just (at, rn, p) <- search !(nodeBoundST st) cap first (minus cap.size first.size)
+      Just (at, rn, p) <- search cloned budget !(nodeBoundST st) cap first (minus cap.size first.size)
         | Nothing => pure changed
       applyCellST layouts st rn p
-      visit at k True
+      newCap <- regionBoundST st
+      markCrossST cloned budget cap newCap p
+      visit cloned budget at k True
 
 -- Count ReleaseFields resets and DropFull drops in one pass over `f.nodes`.
 countCellOps : List UOpNode -> (Nat, Nat)

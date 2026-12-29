@@ -68,7 +68,62 @@ physicalOrdinal : PhysicalHome root w home -> Fin w
 physicalOrdinal (AtHome i) = i
 
 public export
-data PhysicalRefusal = MissingCompilerLink | WidthRefused | DuplicateRoot | BusyDomain | AttachFailed | Cancelled
+data PhysicalRefusal = MissingCompilerLink | WidthRefused | DuplicateRoot | BusyDomain | AttachFailed | Cancelled | InvalidContract
+
+public export
+Eq PhysicalRefusal where
+  MissingCompilerLink == MissingCompilerLink = True
+  WidthRefused        == WidthRefused        = True
+  DuplicateRoot       == DuplicateRoot       = True
+  BusyDomain          == BusyDomain          = True
+  AttachFailed        == AttachFailed        = True
+  Cancelled           == Cancelled           = True
+  InvalidContract     == InvalidContract     = True
+  _                   == _                   = False
+
+public export
+Show PhysicalRefusal where
+  show MissingCompilerLink = "MissingCompilerLink"
+  show WidthRefused        = "WidthRefused"
+  show DuplicateRoot       = "DuplicateRoot"
+  show BusyDomain          = "BusyDomain"
+  show AttachFailed        = "AttachFailed"
+  show Cancelled           = "Cancelled"
+  show InvalidContract     = "InvalidContract"
+
+||| Map `runtime/rust/shard/ordered.rs::OrderedStatus` codes 1-to-1.
+public export
+statusToRefusal : Bits32 -> Maybe PhysicalRefusal
+statusToRefusal 0 = Nothing
+statusToRefusal 1 = Just WidthRefused
+statusToRefusal 2 = Just DuplicateRoot
+statusToRefusal 3 = Just BusyDomain
+statusToRefusal 4 = Just AttachFailed
+statusToRefusal 5 = Just Cancelled
+statusToRefusal _ = Just InvalidContract
+
+||| Closed proof that a capture carries only untracked pure scalar values
+||| (excluding RC-managed heap cells from cross-thread worker closures).
+public export
+data Sendable : (0 a : Type) -> Type where
+  SendUnit   : Sendable ()
+  SendBits32 : Sendable Bits32
+  SendBits64 : Sendable Bits64
+  SendDouble : Sendable Double
+  SendPair   : Sendable a -> Sendable b -> Sendable (a, b)
+
+||| Execution evidence returned from a completed physical worker call.
+public export
+record PhysicalReceipt where
+  constructor MkPhysicalReceipt
+  executedHome    : Nat
+  workerTid       : Bits64
+  homesExecuted   : Bits64
+  distinctThreads : Bits64
+  paidAllocs      : Bits64
+  cleanups        : Bits64
+  acceptedCalls   : Bits64
+  deniedCalls     : Bits64
 
 ||| Only scalar input and reply lanes can cross a physical worker boundary.
 public export
@@ -98,3 +153,11 @@ atPhysicalHome : PhysicalDomain root w -> PhysicalHome root w home ->
                  (1 gate : Gate root Closed next []) ->
                  Transfer a b -> (a -> b) -> a -> Addressed root w b
 atPhysicalHome _ (AtHome i) gate channel kernel input = Dispatch gate i channel kernel input
+
+||| Same-domain physical home dispatch carrying an explicitly pure `Sendable` capture.
+export
+atPhysicalHomeWith : Sendable cap -> cap ->
+                     PhysicalDomain root w -> PhysicalHome root w home ->
+                     (1 gate : Gate root Closed next []) ->
+                     Transfer a b -> (cap -> a -> b) -> a -> Addressed root w b
+atPhysicalHomeWith _ cap _ (AtHome i) gate channel kernel input = Dispatch gate i channel (kernel cap) input

@@ -180,7 +180,7 @@ emitHole fc nd kind srcs = let ctx = fc.emit in case kind of
       gep8 ctx s0 slot.byteOffset
     _ => bad
   HoleFill => case srcs of
-    [hp, val] => do storeAt ctx val hp 0 0; pure unitVal
+    [hp, val] => do storeInv ctx val hp 0 0; pure unitVal
     _ => bad
   HoleTake => case srcs of
     [hp] => withLlvmTyVal ctx nd.ty (\lt => loadAt ctx lt hp 0 0)

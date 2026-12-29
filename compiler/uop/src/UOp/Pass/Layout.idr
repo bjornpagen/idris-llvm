@@ -15,6 +15,7 @@ import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
+import UOp.Contract
 import UOp.ExtSym
 import public UOp.HashName
 import UOp.Op
@@ -643,22 +644,37 @@ tyLeafCount sumLeaves isZero t =
     TSum sid => sumLeaves sid
     _ => 1
 
--- Pure classification separated from diagnostic note emission so
--- `layoutsIgnoreNotes : fst (computeLayoutsWithNotes cfg m tgt) = computeLayouts m tgt`
--- holds definitionally.
+-- Pure classification separated from diagnostic note emission.
 -- On `LibraryImage _` targeting `BackendWasm64`, resolves the transitive root
 -- closure once and returns `Left err` directly on any missing root/nested sum
 -- or out-of-bounds visit. `ProgramImage` never pins Wasm wire roots.
+wasmWireLegalRepr : SumRepr -> Bool
+wasmWireLegalRepr SLZeroWord = True
+wasmWireLegalRepr (SLPureEnum _) = True
+wasmWireLegalRepr SLSingle = True
+wasmWireLegalRepr SLTagged = True
+wasmWireLegalRepr (SLPtrNiche sole atom) = sole == atom
+wasmWireLegalRepr _ = False
+
+forceFallibleIds : List (Nat, SumRole) -> SM.SortedMap Nat ()
+forceFallibleIds = foldl (\m, (sid, role) => case role of
+  RoleFallible _ _ => SM.insert sid () m
+  RoleNominal _    => m) SM.empty
+
 classifyOrderedST : UIRModule -> HwTarget ->
                     STVec s (Nat, List (List Ty)) -> STIdTable Nat s (List Nat) ->
-                    List (List Nat) -> SM.SortedMap Nat () ->
+                    List (List Nat) -> SM.SortedMap Nat () -> SM.SortedMap Nat () -> SM.SortedMap Nat () ->
                     ST s (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
-classifyOrderedST mod tgt arr adj comps pinned = do
+classifyOrderedST mod tgt arr adj comps pinned wasmPinned forceTagged = do
   let zero : SM.SortedMap Nat SumRepr -> Nat -> Bool
       zero rs sid = SM.lookup sid rs == Just SLZeroWord
   coarse <- foldListST (\rs => foldListST (\seen, i => do
     Just (sid, cs) <- readSTVec arr i | Nothing => pure seen
-    pure (SM.insert sid (classifySumWith (zero seen) cs) seen)) rs) SM.empty comps
+    let raw = if isJust (SM.lookup sid forceTagged) then SLTagged
+              else classifySumWith (zero seen) cs
+        sr = if isJust (SM.lookup sid wasmPinned) && not (wasmWireLegalRepr raw)
+               then SLTagged else raw
+    pure (SM.insert sid sr seen)) rs) SM.empty comps
   ifST (null comps) (pure (coarse, map sumHasHeapCell coarse)) $ do
     let isZero = zero coarse
     chosen <- newSTRef {s} (the (SM.SortedMap Nat (SumRepr, Nat, Bool)) SM.empty)
@@ -669,7 +685,7 @@ classifyOrderedST mod tgt arr adj comps pinned = do
         deps <- readIdTableOr adj i []
         Just (sid, cs) <- readSTVec arr i | Nothing => pure ()
         let fallback = fromMaybe SLTagged (SM.lookup sid coarse)
-        ifST (elem i deps || isJust (SM.lookup sid pinned))
+        ifST (elem i deps || isJust (SM.lookup sid pinned) || isJust (SM.lookup sid wasmPinned) || isJust (SM.lookup sid forceTagged))
           (choose sid (fallback, if fallback == SLZeroWord then 0 else 1, sumHasHeapCell fallback))
           (do sums <- readSTRef chosen
               let lookupR = \k => map fst (SM.lookup k sums) <|> SM.lookup k coarse
@@ -679,8 +695,9 @@ classifyOrderedST mod tgt arr adj comps pinned = do
       _ => forEachST comp (\i => do
         Just (sid, cs) <- readSTVec arr i | Nothing => pure ()
         let fallback = fromMaybe SLTagged (SM.lookup sid coarse)
-            sr = if isJust (SM.lookup sid pinned) then fallback
-                 else pickCyclicNullPtr isZero (\k => SM.lookup k coarse) sid fallback cs
+            sr = if isJust (SM.lookup sid pinned) || isJust (SM.lookup sid wasmPinned) || isJust (SM.lookup sid forceTagged)
+                   then fallback
+                   else pickCyclicNullPtr isZero (\k => SM.lookup k coarse) sid fallback cs
         choose sid (sr, if sr == SLZeroWord then 0 else 1,
                     sumHasHeapCell sr || case sr of
                       SLNullPtrOption _ _ _ _ => True
@@ -774,23 +791,23 @@ classifyOrderedST mod tgt arr adj comps pinned = do
 classifyProgramSums : UIRModule -> HwTarget -> (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
 classifyProgramSums mod tgt = runST (\s => do
   (_, arr, adj, _, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
-  classifyOrderedST mod tgt arr adj comps (collectPinnedInlineSums mod))
+  classifyOrderedST mod tgt arr adj comps (collectPinnedInlineSums mod) SM.empty SM.empty)
 
-classifyAllSumsForImage : ImageKind -> UIRModule -> HwTarget ->
+classifyAllSumsForImage : ImageKind -> List (Nat, SumRole) -> UIRModule -> HwTarget ->
                           Either WasmRootClosureError (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
-classifyAllSumsForImage ProgramImage mod tgt = Right (classifyProgramSums mod tgt)
-classifyAllSumsForImage (LibraryImage _) mod tgt = runST (\s => do
+classifyAllSumsForImage ProgramImage _ mod tgt = Right (classifyProgramSums mod tgt)
+classifyAllSumsForImage (LibraryImage _) roles mod tgt = runST (\s => do
   (slots, arr, adj, missing, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
   let basePinned = collectPinnedInlineSums mod
+      forced = forceFallibleIds roles
   case hwBackend tgt of
     BackendWasm64 => do
       res <- resolveWasmRootClosureST mod slots arr adj missing
       case res of
         Left err => pure (Left err)
         Right rootPinned =>
-          let pinned = foldl (\m, k => SM.insert k () m) basePinned (SM.keys rootPinned)
-          in Right <$> classifyOrderedST mod tgt arr adj comps pinned
-    _ => Right <$> classifyOrderedST mod tgt arr adj comps basePinned)
+          Right <$> classifyOrderedST mod tgt arr adj comps basePinned rootPinned forced
+    _ => Right <$> classifyOrderedST mod tgt arr adj comps basePinned SM.empty forced)
 
 uniformBytes : List CtorLayout -> Maybe Nat
 uniformBytes [] = Nothing
@@ -835,6 +852,35 @@ emitLayoutNotes noteCfg tbl = runST (\s => do
     in whenJustST out (emitOptNoteST log PassLayout nm (SubjSum si.sumId)))
   readOptNotesST log)
 
+||| Target- and image-independent query returning sums whose constructors
+||| contain only zero-word or pure scalar fields (never needs RC on any target).
+public export
+alwaysPlainSums : UIRModule -> List Nat
+alwaysPlainSums mod = runST (\s => do
+  (_, arr, _, _, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
+  plain <- newSTRef {s} (the (SM.SortedMap Nat ()) SM.empty)
+  let plainTy : SM.SortedMap Nat () -> Ty -> Bool
+      plainTy _ TUnit = True
+      plainTy _ TBool = True
+      plainTy _ TChar = True
+      plainTy _ (TInt _ _) = True
+      plainTy _ (TFin _) = True
+      plainTy _ TF64 = True
+      plainTy _ TF32 = True
+      plainTy _ TF16 = True
+      plainTy _ TBF16 = True
+      plainTy _ TF8E4M3 = True
+      plainTy _ TF8E5M2 = True
+      plainTy _ (TPacked4 _) = True
+      plainTy m (TSum sid) = isJust (SM.lookup sid m)
+      plainTy _ _ = False
+  forEachST comps (\comp => case comp of
+    [i] => whenJustST !(readSTVec arr i) (\(sid, cs) => do
+      m <- readSTRef plain
+      whenST (allList (allList (plainTy m)) cs) (modifySTRef plain (SM.insert sid ())))
+    _ => pure ())
+  SM.keys <$> readSTRef plain)
+
 ||| Image-indexed layout selection: returns `Left err` directly when a Wasm64
 ||| `LibraryImage` fails root-closure resolution, excluding closure errors by
 ||| construction from every returned `LayoutTable`.
@@ -845,11 +891,16 @@ computeLayouts mod tgt =
   in mkLayoutTableForImage ProgramImage tgt (buildSumLayouts mod reprMap rcMap)
 
 public export
-computeLayoutsForImage : ImageKind -> UIRModule -> HwTarget -> Either WasmRootClosureError LayoutTable
-computeLayoutsForImage ProgramImage mod tgt = Right (computeLayouts mod tgt)
-computeLayoutsForImage img@(LibraryImage _) mod tgt = do
-  (reprMap, rcMap) <- classifyAllSumsForImage img mod tgt
+computeLayoutsForImageWithRoles : ImageKind -> List (Nat, SumRole) -> UIRModule -> HwTarget ->
+                                  Either WasmRootClosureError LayoutTable
+computeLayoutsForImageWithRoles ProgramImage _ mod tgt = Right (computeLayouts mod tgt)
+computeLayoutsForImageWithRoles img@(LibraryImage _) roles mod tgt = do
+  (reprMap, rcMap) <- classifyAllSumsForImage img roles mod tgt
   Right (mkLayoutTableForImage img tgt (buildSumLayouts mod reprMap rcMap))
+
+public export
+computeLayoutsForImage : ImageKind -> UIRModule -> HwTarget -> Either WasmRootClosureError LayoutTable
+computeLayoutsForImage img mod tgt = computeLayoutsForImageWithRoles img [] mod tgt
 
 public export
 computeLayoutsWithNotesForImage : ImageKind -> OptNotesConfig -> UIRModule -> HwTarget ->
@@ -857,10 +908,3 @@ computeLayoutsWithNotesForImage : ImageKind -> OptNotesConfig -> UIRModule -> Hw
 computeLayoutsWithNotesForImage img noteCfg mod tgt = do
   tbl <- computeLayoutsForImage img mod tgt
   Right (if not (optNotesEnabled noteCfg) then (tbl, []) else (tbl, emitLayoutNotes noteCfg tbl))
-
-public export
-computeLayoutsWithNotes : OptNotesConfig -> UIRModule -> HwTarget -> (LayoutTable, List OptNote)
-computeLayoutsWithNotes noteCfg mod tgt =
-  let tbl = computeLayouts mod tgt in
-  if not (optNotesEnabled noteCfg) then (tbl, [])
-  else (tbl, emitLayoutNotes noteCfg tbl)

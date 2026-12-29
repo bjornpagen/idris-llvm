@@ -41,7 +41,24 @@ budgetPolicyOk =
   let bad = all (isLeft . parseProcessRequest) (the (List String) ["", "0", "auto", "-1", "2x", "4294967296"])
       oneOk = either (const False) (\r => isLeft (checkBudget 0 r) && eitherToMaybe (checkBudget 1 r) == Just 1 && eitherToMaybe (checkBudget 8 r) == Just 1) (parseProcessRequest "1")
       twoOk = either (const False) (\r => isLeft (checkBudget 1 r) && eitherToMaybe (checkBudget 2 r) == Just 2 && eitherToMaybe (checkBudget 8 r) == Just 2) (parseProcessRequest "2")
-  in bad && oneOk && twoOk
+      statusOk = statusToRefusal 0 == Nothing
+              && statusToRefusal 1 == Just WidthRefused
+              && statusToRefusal 2 == Just DuplicateRoot
+              && statusToRefusal 3 == Just BusyDomain
+              && statusToRefusal 4 == Just AttachFailed
+              && statusToRefusal 5 == Just Cancelled
+              && statusToRefusal 6 == Just InvalidContract
+  in bad && oneOk && twoOk && statusOk
+
+capturePairWitness : Sendable (Bits64, Double)
+capturePairWitness = SendPair SendBits64 SendDouble
+
+probeRootWith : Fin 2 -> Bits64 -> Bits64 -> IO Bool
+probeRootWith home bias x = do
+  Right answer <- withPhysicalDomain 1 (\_, d, gate =>
+    atPhysicalHomeWith SendBits64 bias d (physicalHome d home) (close gate) OnWord (+) x)
+    | Left _ => pure False
+  pure (answer == bias + x)
 
 orderedPieces : Bool
 orderedPieces =

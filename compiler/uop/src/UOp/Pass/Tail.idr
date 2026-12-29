@@ -649,8 +649,8 @@ runTailPassWithNotes cfg layouts mod1 = runST (\s => do
                   pure entry
               emit ({ trmcLoopsLowered $= S }) g
             Nothing => do
-              Nothing <- lowerAccumInFnST CountedResult f | Just (_, g) => emit ({ accumLoopsLowered $= S }) g
               False <- pure inMulti | True => pure Nothing
+              Nothing <- lowerAccumInFnST CountedResult f | Just (_, g) => emit ({ accumLoopsLowered $= S }) g
               Nothing <- lowerBoolAccumInFnST layouts motion f | Just g => emit ({ accumLoopsLowered $= S }) g
               maybe (pure Nothing) (emit ({ selfLoopsLowered $= S })) !(lowerSelfST f edge)
     Right done <- selectBodies {stable = \f => recurs f = False} {task = \f => Recurrent f} mod1 tailGate lower

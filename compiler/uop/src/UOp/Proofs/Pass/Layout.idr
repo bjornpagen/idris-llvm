@@ -58,13 +58,6 @@ packFieldsWithLength rm p cur ma ((_, t) :: rest) with (tySizeAlignWithReprs rm 
   _ | MkSizeAlign bsz al = cong S (packFieldsWithLength rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
 
 public export
-0 layoutsIgnoreNotes : (cfg : OptNotesConfig) -> (m : UIRModule) -> (tgt : HwTarget) ->
-                       fst (computeLayoutsWithNotes cfg m tgt) = computeLayouts m tgt
-layoutsIgnoreNotes cfg m tgt with (optNotesEnabled cfg)
-  _ | False = Refl
-  _ | True  = Refl
-
-public export
 0 layoutsForImageIgnoreNotes : (img : ImageKind) -> (cfg : OptNotesConfig) -> (m : UIRModule) -> (tgt : HwTarget) ->
                                map Builtin.fst (computeLayoutsWithNotesForImage img cfg m tgt) = computeLayoutsForImage img m tgt
 layoutsForImageIgnoreNotes img cfg m tgt with (computeLayoutsForImage img m tgt)

@@ -13,18 +13,43 @@ use std::{
 type Handle = *mut c_void;
 type Start = extern "C" fn(Handle) -> Handle;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OrderedOutcome {
+    status: u32,
+    errno: i32,
+    value: u64,
+    runner: Handle,
+    executed_home: u32,
+    worker_tid: u64,
+    reason: *const u8,
+    reason_len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct OrderedCounters {
+    homes_executed: u64,
+    distinct_threads: u64,
+    paid_allocs: u64,
+    cleanups: u64,
+    accepted_calls: u64,
+    denied_calls: u64,
+}
+
 unsafe extern "C" {
-    fn idris_rt_ordered_open(slot: *mut Handle, entry: Option<Start>, grant: u32, width: u32, greatest: u32);
-    fn idris_rt_ordered_address(slot: *const Handle, width: u32, family: u32, capture: *const u64, home: u32, value: u64) -> Handle;
+    fn idris_rt_ordered_open(slot: *mut Handle, entry: Option<Start>, grant: u32, width: u32, greatest: u32) -> OrderedOutcome;
+    fn idris_rt_ordered_address(slot: *const Handle, width: u32, family: u32, capture: *const u64, home: u32, value: u64) -> OrderedOutcome;
     fn idris_rt_ordered_map(slot: *const Handle, width: u32, family: u32, capture: *const u64,
         input: *const Node, nil: *const Node, tail: usize, end: *mut Node, size: usize,
-        link: usize, item: usize, record: usize, additional: u32) -> Handle;
+        link: usize, item: usize, record: usize, additional: u32) -> OrderedOutcome;
     fn idris_rt_ordered_attach(arg: Handle) -> Handle;
     fn idris_rt_ordered_next(r: Handle) -> Handle;
     fn idris_rt_ordered_leave(r: Handle);
-    fn idris_rt_addressed_finish(r: Handle) -> u64;
+    fn idris_rt_addressed_finish(r: Handle) -> OrderedOutcome;
     fn idris_rt_ordered_adopt(r: Handle) -> *mut Node;
-    fn idris_rt_ordered_close(slot: *mut Handle);
+    fn idris_rt_ordered_close(slot: *mut Handle) -> OrderedOutcome;
+    fn idris_rt_ordered_counters(out: *mut OrderedCounters);
 }
 
 #[repr(C)]
@@ -57,6 +82,16 @@ fn counts() {
         LEAVES.load(SeqCst), CALLS.load(SeqCst), CELLS.load(SeqCst), LIVE.load(SeqCst));
 }
 
+fn unwrap_outcome(o: OrderedOutcome) -> OrderedOutcome {
+    if o.status == 0 {
+        return o;
+    }
+    let text = unsafe { std::slice::from_raw_parts(o.reason, o.reason_len) };
+    println!("refused {} errno={}", std::str::from_utf8(text).unwrap(), o.errno);
+    counts();
+    std::process::exit(1);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn idris_rt_reactor_activity() -> *mut activity::Activity {
     PROBES.fetch_add(1, SeqCst);
@@ -78,13 +113,6 @@ extern "C" fn idris_rt_enter_multi() {
 #[unsafe(no_mangle)]
 extern "C" fn idris_rt_domain_stack() -> u64 {
     STACK.load(SeqCst) as u64
-}
-#[unsafe(no_mangle)]
-extern "C" fn idris_rt_domain_refused(reason: *const u8, len: usize, errno: i32) -> ! {
-    let text = unsafe { std::slice::from_raw_parts(reason, len) };
-    println!("refused {} errno={errno}", std::str::from_utf8(text).unwrap());
-    counts();
-    std::process::exit(1)
 }
 #[unsafe(no_mangle)]
 extern "C" fn idris_rt_out_of_memory() -> ! {
@@ -153,9 +181,21 @@ extern "C" fn worker(arg: Handle) -> Handle {
 }
 
 fn ask(slot: &Handle, width: u32, home: u32) -> impl FnOnce() + use<> {
-    let r = unsafe { idris_rt_ordered_address(slot, width, 7, &BIAS, home, 30 + u64::from(home)) };
+    let o = unwrap_outcome(unsafe { idris_rt_ordered_address(slot, width, 7, &BIAS, home, 30 + u64::from(home)) });
+    let r = o.runner;
     drain(r, false);
-    move || println!("address home={home} result={}", unsafe { idris_rt_addressed_finish(r) })
+    move || {
+        let done = unwrap_outcome(unsafe { idris_rt_addressed_finish(r) });
+        assert_eq!(done.executed_home, home);
+        assert_ne!(done.worker_tid, 0);
+        let primary_tid = unsafe { libc::pthread_self() } as usize as u64;
+        if home == 0 {
+            assert_eq!(done.worker_tid, primary_tid);
+        } else {
+            assert_ne!(done.worker_tid, primary_tid);
+        }
+        println!("address home={home} result={}", done.value);
+    }
 }
 
 fn address(slot: &Handle, width: u32, home: u32) { ask(slot, width, home)() }
@@ -170,7 +210,8 @@ fn map(slot: &Handle, width: u32, len: usize, additional: u32) {
     }
     let before = PROBES.load(SeqCst);
     unsafe {
-        let r = idris_rt_ordered_map(slot, width, 8, &BIAS, first, null(), 16, null_mut(), 24, 16, 8, 0, additional);
+        let o = unwrap_outcome(idris_rt_ordered_map(slot, width, 8, &BIAS, first, null(), 16, null_mut(), 24, 16, 8, 0, additional));
+        let r = o.runner;
         drain(r, false);
         // A drained map no longer holds the domain, adopted or not.
         if len == 5 { address(slot, width, 0); }
@@ -202,6 +243,7 @@ fn main() {
         _ => 1024 * 1024,
     }, SeqCst);
     let mut slot = null_mut();
+    let mut slot2 = null_mut();
     match mode.as_str() {
         "missing-address" => address(&slot, width, 0),
         "missing-map" => map(&slot, width, greatest as usize, 0),
@@ -210,10 +252,15 @@ fn main() {
     let entry = if mode == "no-entry" { None } else { Some(worker as Start) };
     unsafe {
         let dst = if mode == "no-slot" { null_mut() } else { &raw mut slot };
-        idris_rt_ordered_open(dst, entry, grant, width, greatest);
+        unwrap_outcome(idris_rt_ordered_open(dst, entry, grant, width, greatest));
         assert!(!slot.is_null());
         println!("opened");
-        if mode == "duplicate" { idris_rt_ordered_open(dst, entry, grant, width, greatest); }
+        if mode == "duplicate" {
+            unwrap_outcome(idris_rt_ordered_open(dst, entry, grant, width, greatest));
+        }
+        if mode == "duplicate-slot" {
+            unwrap_outcome(idris_rt_ordered_open(&raw mut slot2, entry, grant, width, greatest));
+        }
         match mode.as_str() {
             "bad-call" => address(&slot, number(), number()),
             "bad-map" => map(&slot, number(), number() as usize, 0),
@@ -221,7 +268,7 @@ fn main() {
             "busy" => {
                 let enter = move |n| match n {
                     0 => address(&*dst, width, 0),
-                    1 => idris_rt_ordered_close(dst),
+                    1 => { unwrap_outcome(idris_rt_ordered_close(dst)); }
                     n => map(&*dst, width, n as usize - 2, 0),
                 };
                 let (outer, inner) = (number(), number());
@@ -232,8 +279,11 @@ fn main() {
             "overlap" => {
                 let answers = [0, 1, 0].map(|home| ask(&slot, width, home));
                 map(&slot, width, 1, 0);
-                idris_rt_ordered_close(dst);
+                unwrap_outcome(idris_rt_ordered_close(dst));
                 for answer in answers { answer() }
+                let mut c = OrderedCounters::default();
+                idris_rt_ordered_counters(&raw mut c);
+                assert!(c.homes_executed > 0 && c.accepted_calls > 0 && c.cleanups >= 1 && c.distinct_threads >= 2);
                 counts();
                 return
             }
@@ -248,11 +298,17 @@ fn main() {
                 address(&slot, width, 0);
             }
         }
-        idris_rt_ordered_close(dst);
+        unwrap_outcome(idris_rt_ordered_close(dst));
         assert!(slot.is_null());
         println!("closed");
+        let mut c = OrderedCounters::default();
+        idris_rt_ordered_counters(&raw mut c);
+        if mode == "one" || mode == "two" {
+            assert!(c.homes_executed > 0 && c.accepted_calls > 0 && c.cleanups >= 1);
+            if width == 2 { assert!(c.distinct_threads >= 2); }
+        }
         if mode == "after-close" { address(&slot, width, 0); }
-        if mode == "double-close" { idris_rt_ordered_close(dst); }
+        if mode == "double-close" { unwrap_outcome(idris_rt_ordered_close(dst)); }
     }
     counts();
 }

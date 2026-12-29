@@ -98,6 +98,8 @@ impl Plan {
         let placement = capacity.placement.filter(|_| request.placement == 0);
         report.refusal = match request.placement {
             0 if count > report.physical => 2,
+            #[cfg(target_vendor = "apple")]
+            0 if count > report.available => 3,
             0 if report.period_us != 0 && count > report.available => 3,
             0 | 1 if count < request.minimum => 4,
             #[cfg(target_os = "linux")]
@@ -123,6 +125,31 @@ impl Plan {
         })
     }
 
+    fn discover_tool(workers: u32) -> Result<Self, Admission> {
+        let Some(width) = NonZeroU32::new(workers) else {
+            return Err(Admission { refusal: 4, ..Admission::default() });
+        };
+        let capacity = Capacity::measure();
+        let mut report = Admission { requested: workers, ..capacity.report };
+        report.refusal = if workers > report.physical {
+            2
+        } else if (cfg!(target_vendor = "apple") || report.period_us != 0) && workers > report.available {
+            3
+        } else {
+            0
+        };
+        if report.refusal != 0 {
+            return Err(report);
+        }
+        report.placement = 2;
+        Ok(Self {
+            count: width,
+            report,
+            #[cfg(target_os = "linux")]
+            placement: None,
+        })
+    }
+
     pub(super) fn fail(&mut self, refusal: u32, error: i32) {
         self.report.refusal = refusal;
         self.report.error = error;
@@ -139,7 +166,7 @@ pub extern "C" fn idris_rt_tool_budget(workers: u32) -> Admission {
     if workers == 0 {
         return Capacity::measure().report;
     }
-    match Plan::discover(Request { workers, ..Request::default() }) {
+    match Plan::discover_tool(workers) {
         Ok(plan) => Admission { admitted: plan.count.get(), ..plan.report },
         Err(report) => report,
     }
