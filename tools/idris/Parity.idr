@@ -135,7 +135,8 @@ selfTest = do
   (raw, 0) <- System.run (escapeCmd ["mktemp", "-d", base ++ "/parity-selftest.XXXXXX"])
     | _ => ignore (fPutStrLn stderr "parity-check --self-test: mktemp failed") $> False
   let dir = trim raw
-  let ok = \name, cond => do
+  let ok : String -> Bool -> IO Bool
+      ok = \name, cond => do
         when (not cond) $ ignore (fPutStrLn stderr ("parity-check --self-test FAIL: " ++ name))
         pure cond
   _ <- System.run (escapeCmd ["mkdir", "-p", dir ++ "/stage2/prefix", dir ++ "/stage3/prefix"])

@@ -124,7 +124,7 @@ discover dir main = do
                        "stdin", "libm-lines", "verify", "prepare", "about"] ++ stated
         stray <- concat <$> for entries (\f =>
           if elem f allowed || isSuffixOf ".idr" f
-            then pure []
+            then pure (the (List String) [])
             else map (\isDir => if isDir then [] else [f]) (directory (dir ++ "/" ++ f)))
         case stray of
           [] => pickFlat dir hasRun

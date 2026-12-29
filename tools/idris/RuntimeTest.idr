@@ -6,6 +6,7 @@ module RuntimeTest
 
 import Contracts.Process
 import Data.List
+import Data.List1
 import Data.Maybe
 import Data.String
 import Platform
@@ -42,7 +43,7 @@ prefixLines _ "" = ""
 prefixLines pfx txt = unlines (map (pfx ++) (lines txt))
 
 baseName : String -> String
-baseName p = last (split (== '/') p)
+baseName p = Data.List1.last (split (== '/') p)
 
 runStep : Budget -> String -> String -> String -> List String -> IO (Either String Step)
 runStep budget label cwd tmp args = do
@@ -267,7 +268,7 @@ runRuntimeShard budget env tmp = do
 runOrderedAdmission : Budget -> Env -> String -> IO Bool
 runOrderedAdmission budget env tmp = do
   Right r <- runStep budget "ordered-admission" tmp tmp ["python3", "-I", env.dir ++ "/check.py"]
-    | Left e => fail (snd (report e))
+    | Left e => fail e
   if r.status == 0
     then putStrLn "each case answers as the contract says" $> True
     else fail (!(text r.output) ++ !(text r.errors))

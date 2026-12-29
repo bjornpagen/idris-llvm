@@ -373,7 +373,7 @@ testFixedPairs budget compiler prefixDir tmp = do
         let dir = tmp ++ "/" ++ variant ++ "/" ++ mode
         mkDirs dir
         writeStr (dir ++ "/Leaf.idr") (unlines ["module Leaf", "public export", "value : Nat", "value = " ++ v1])
-        let (viaLines, mainHead, subject, action) = case variant of
+        let (viaLines, mainHead, subject, action) : (List String, List String, String, String) = case variant of
               "direct" => (["module Via", "import public Leaf"], ["module Main", "import Via", "%unbound_implicits off"],
                            "value", "putStrLn \"ok\"")
               _ => (["module Via", "import public Leaf", "public export", "same : Nat", "same = value"],
