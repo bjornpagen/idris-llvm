@@ -349,9 +349,9 @@ sameSrc xs = Remapped xs Refl
 
 public export
 remapSrc : (UOpId -> UOpId) -> (xs : List UOpId) -> Remap xs
-remapSrc f xs = Remapped (map f xs) (count xs)
+remapSrc σ@_ xs = Remapped (map σ xs) (count xs)
   where
-    0 count : (us : List UOpId) -> length (map f us) = length us
+    0 count : (us : List UOpId) -> length (map σ us) = length us
     count [] = Refl
     count (_ :: us) = cong S (count us)
 
@@ -1928,8 +1928,8 @@ byIdElems : ById k a -> List a
 byIdElems (Indexed n slots high) = catMaybes (rankedToList (RankedBy n slots)) ++ SM.values high
 
 export
-byIdFromPairs : (Key k, Ord k) => List (k, a) -> ById k a
-byIdFromPairs rows = unrestricted (LArray.withArray [<length rows] Nothing (fill (length rows) rows SM.empty))
+byIdFromPairsWithSize : (Key k, Ord k) => Nat -> List (k, a) -> ById k a
+byIdFromPairsWithSize cap rows = unrestricted (LArray.withArray [<cap] Nothing (fill cap rows SM.empty))
   where
     fill : (n : Nat) -> List (k, a) -> SM.SortedMap k a -> (1 arr : LArray [<n] (Maybe a)) -> !* (ById k a)
     fill n [] high arr = case LArray.freeze arr of
@@ -1938,6 +1938,10 @@ byIdFromPairs rows = unrestricted (LArray.withArray [<length rows] Nothing (fill
       Just i => case LArray.exchange arr [<i] (Just v) of
         _ # next => fill n rest high next
       Nothing => fill n rest (SM.insert k v high) arr
+
+export
+byIdFromPairs : (Key k, Ord k) => List (k, a) -> ById k a
+byIdFromPairs rows = byIdFromPairsWithSize (length rows) rows
 
 export
 byIdFromKeyed : (Key k, Ord k) => (a -> k) -> List a -> ById k a
@@ -2371,29 +2375,12 @@ public export
 graphSignature : FnGraph -> FnSig
 graphSignature fg = MkFnSig fg.fnId fg.params fg.retTy
 
-mutual
-  validFin : Ty -> Bool
-  validFin (TFin b)      = isValidFinBound b
-  validFin (TProd ts)    = validFinList ts
-  validFin (TArray _ e)  = validFin e
-  validFin (TLArray _ e) = validFin e
-  validFin (TIORef e)    = validFin e
-  validFin (TIOArray e)  = validFin e
-  validFin (TMemo e)     = validFin e
-  validFin (THolePtr e)  = validFin e
-  validFin (TVec _ e)    = validFin e
-  validFin _             = True
-
-  validFinList : List Ty -> Bool
-  validFinList []        = True
-  validFinList (t :: ts) = validFin t && validFinList ts
-
 -- Close every declaration against the complete tables. An edge needs
 -- only one lookup even in mutually recursive storage and call families.
+-- `inspectTy (Undeclared _)` enforces both `TVec lanes > 0` and `isValidFinBound`.
 declaredTy : Declarations -> Ty -> Either VerifyError ()
 declaredTy ix t =
-  if not (validFin t) then Left (ErrOpenType t)
-  else case inspectTy (Undeclared (< rankCount ix.families)) declared t () of
+  case inspectTy (Undeclared (< rankCount ix.families)) declared t () of
     Just () => Right ()
     Nothing => Left (ErrOpenType t)
   where
@@ -3232,49 +3219,50 @@ checkInstruction ph env returns nd tys = do
 export
 data CheckedBody : (0 ph : Phase) -> (0 ds : Declarations) -> Type where
   MkCheckedBody :
-    (graph     : FnGraph) ->
-    (nodeRows  : Ranked UOpNode) ->
-    (rgnRows   : Ranked RegionNode) ->
-    (nodeMap   : NodeMap) ->
-    (rgnMap    : RgnMap) ->
-    (slots     : Positions) ->
-    (scopes    : Scopes) ->
-    (bodies    : Bodies) ->
-    (subtrees  : ById RegionId SubtreeSpan) ->
-    (opPool    : Ranked UOpId) ->
-    (opSpans   : ById UOpId Span) ->
-    (chPool    : Ranked RegionId) ->
-    (chSpans   : ById RegionId Span) ->
-    (calls     : List CallDemand) ->
+    (graph       : FnGraph) ->
+    (nodeRows    : Ranked UOpNode) ->
+    (rgnRows     : Ranked RegionNode) ->
+    (nodeMap     : NodeMap) ->
+    (rgnMap      : RgnMap) ->
+    (slots       : Positions) ->
+    (scopes      : Scopes) ->
+    (bodies      : Bodies) ->
+    (subtrees    : ById RegionId SubtreeSpan) ->
+    (opPool      : Ranked UOpId) ->
+    (opSpans     : ById UOpId Span) ->
+    (chPool      : Ranked RegionId) ->
+    (chSpans     : ById RegionId Span) ->
+    (calls       : List CallDemand) ->
+    (argOrdinals : ById UOpId Nat) ->
     CheckedBody ph ds
 
 export
 checkedGraph : CheckedBody ph ds -> FnGraph
-checkedGraph (MkCheckedBody g _ _ _ _ _ _ _ _ _ _ _ _ _) = g
+checkedGraph (MkCheckedBody g _ _ _ _ _ _ _ _ _ _ _ _ _ _) = g
 
 export
 checkedCalls : CheckedBody ph ds -> List CallDemand
-checkedCalls (MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ _ _ cs) = cs
+checkedCalls (MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ _ _ cs _) = cs
 
 export
 bodyDef : CheckedBody ph ds -> UOpId -> Maybe Definition
-bodyDef (MkCheckedBody _ _ _ nm _ _ _ _ _ _ _ _ _ _) u = atId u nm
+bodyDef (MkCheckedBody _ _ _ nm _ _ _ _ _ _ _ _ _ _ _) u = atId u nm
 
 export
 bodyNode : CheckedBody ph ds -> UOpId -> Maybe UOpNode
-bodyNode (MkCheckedBody _ _ _ nm _ _ _ _ _ _ _ _ _ _) u = nodeAt u nm
+bodyNode (MkCheckedBody _ _ _ nm _ _ _ _ _ _ _ _ _ _ _) u = nodeAt u nm
 
 export
 bodyRegion : CheckedBody ph ds -> RegionId -> Maybe RegionNode
-bodyRegion (MkCheckedBody _ _ _ _ rm _ _ _ _ _ _ _ _ _) r = atId r rm
+bodyRegion (MkCheckedBody _ _ _ _ rm _ _ _ _ _ _ _ _ _ _) r = atId r rm
 
 export
 bodyNodeCount : CheckedBody ph ds -> Nat
-bodyNodeCount (MkCheckedBody _ rows _ _ _ _ _ _ _ _ _ _ _ _) = rankCount rows
+bodyNodeCount (MkCheckedBody _ rows _ _ _ _ _ _ _ _ _ _ _ _ _) = rankCount rows
 
 export
 bodyRegionCount : CheckedBody ph ds -> Nat
-bodyRegionCount (MkCheckedBody _ _ rows _ _ _ _ _ _ _ _ _ _ _) = rankCount rows
+bodyRegionCount (MkCheckedBody _ _ rows _ _ _ _ _ _ _ _ _ _ _ _) = rankCount rows
 
 export
 bodyNodes : CheckedBody ph ds -> List UOpNode
@@ -3286,25 +3274,25 @@ bodyRegions cb = (checkedGraph cb).regions
 
 export
 bodyNodeAtRow : CheckedBody ph ds -> Nat -> Maybe UOpNode
-bodyNodeAtRow (MkCheckedBody _ rows _ _ _ _ _ _ _ _ _ _ _ _) i = atRank i rows
+bodyNodeAtRow (MkCheckedBody _ rows _ _ _ _ _ _ _ _ _ _ _ _ _) i = atRank i rows
 
 export
 bodyRegionAtRow : CheckedBody ph ds -> Nat -> Maybe RegionNode
-bodyRegionAtRow (MkCheckedBody _ _ rows _ _ _ _ _ _ _ _ _ _ _) i = atRank i rows
+bodyRegionAtRow (MkCheckedBody _ _ rows _ _ _ _ _ _ _ _ _ _ _ _) i = atRank i rows
 
 export
 bodyOperands : CheckedBody ph ds -> UOpId -> List UOpId
-bodyOperands (MkCheckedBody _ _ _ _ _ _ _ _ _ pool spans _ _ _) u =
+bodyOperands (MkCheckedBody _ _ _ _ _ _ _ _ _ pool spans _ _ _ _) u =
   maybe [] (sliceRanked pool) (atId u spans)
 
 export
 bodyChildRegions : CheckedBody ph ds -> RegionId -> List RegionId
-bodyChildRegions (MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ pool spans _) r =
+bodyChildRegions (MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ pool spans _ _) r =
   maybe [] (sliceRanked pool) (atId r spans)
 
 export
 bodySubtreeSpan : CheckedBody ph ds -> RegionId -> Maybe SubtreeSpan
-bodySubtreeSpan (MkCheckedBody _ _ _ _ _ _ _ _ subs _ _ _ _ _) r = atId r subs
+bodySubtreeSpan (MkCheckedBody _ _ _ _ _ _ _ _ subs _ _ _ _ _ _) r = atId r subs
 
 export
 bodyIsSubtree : CheckedBody ph ds -> (anc, child : RegionId) -> Bool
@@ -3314,14 +3302,18 @@ bodyIsSubtree cb anc child = case (bodySubtreeSpan cb anc, bodySubtreeSpan cb ch
 
 export
 bodyScopeVisible : CheckedBody ph ds -> (siteR, ownerR : RegionId) -> Maybe Point
-bodyScopeVisible (MkCheckedBody _ _ _ _ _ _ scopes _ _ _ _ _ _ _) siteR ownerR = do
+bodyScopeVisible (MkCheckedBody _ _ _ _ _ _ scopes _ _ _ _ _ _ _ _) siteR ownerR = do
   scope <- SM.lookup siteR scopes
   visibleAt scope AtExit ownerR
 
 export
 bodyHasPosition : CheckedBody ph ds -> UOpId -> Bool
-bodyHasPosition (MkCheckedBody _ _ _ _ _ slots _ _ _ _ _ _ _ _) u =
+bodyHasPosition (MkCheckedBody _ _ _ _ _ slots _ _ _ _ _ _ _ _ _) u =
   isJust (atId u slots)
+
+export
+bodyArgOrdinal : CheckedBody ph ds -> UOpId -> Maybe Nat
+bodyArgOrdinal (MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ _ _ _ ords) u = atId u ords
 
 export
 bodyReverseUses : CheckedBody ph ds -> ReverseUses
@@ -3345,14 +3337,19 @@ checkBody ph ix fg = do
   (_, subRev) <- walkTree (S (length fg.regions)) nodeMap rgnMap scopes yields slots childrenMap rootRn emptyGuardFacts 0 []
   let (opFlat, opSpansList) = packCSR (map (\n => (n.nodeId, n.src)) fg.nodes)
       (chFlat, chSpansList) = packCSR (map (\(rid, rns) => (rid, map (.rgnId) (reverse rns))) (SM.toList childrenMap))
+      argOrdPairs = concatMap (\r => numberArgs 0 r.args) fg.regions
+      argOrds = byIdFromPairsWithSize (length fg.nodes + length argOrdPairs) argOrdPairs
   Right (Element (MkCheckedBody fg
           (ranked fg.nodes) (ranked fg.regions)
           nodeMap rgnMap slots scopes yields (byIdFromPairs subRev)
           (ranked opFlat) (byIdFromPairs opSpansList)
           (ranked chFlat) (byIdFromPairs chSpansList)
-          (reverse calls)) Refl)
+          (reverse calls) argOrds) Refl)
 
   where
+    numberArgs : Nat -> List BlockArg -> List (UOpId, Nat)
+    numberArgs _ [] = []
+    numberArgs i (a :: as) = (a.argId, i) :: numberArgs (S i) as
     addParentEdge : SM.SortedMap RegionId (List RegionNode) -> RegionNode ->
                     SM.SortedMap RegionId (List RegionNode)
     addParentEdge acc rn = case rn.parent of
