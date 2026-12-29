@@ -53,7 +53,7 @@ record OrderedFold where
   root, header, step, observer : RegionNode
   branch : UOpNode
   state : State
-  definitions : SM.SortedMap UOpId Definition
+  definitions : UOpId -> Maybe Definition
   direction : Direction
   endPoint : EndPoint
   bound : Invariant
@@ -78,12 +78,12 @@ domain dir first truth op = case op of
         Falling => first /= truth)
       pure (if truth == inclusive then Inclusive sign else Exclusive sign)
 
-bindLanes : SM.SortedMap UOpId Definition -> List UOpId -> List BlockArg ->
+bindLanes : (UOpId -> Maybe Definition) -> List UOpId -> List BlockArg ->
             List UOpId -> Maybe (List Lane)
 bindLanes _ [] [] [] = Just []
 bindLanes ns (u :: ss) (binder :: bs) (v :: vs) = do
-  seed <- SM.lookup u ns
-  update <- SM.lookup v ns
+  seed <- ns u
+  update <- ns v
   _ <- guard (case seed of
     Argument _ a => a.argMode == binder.argMode
     Result n => case n.instr of
@@ -105,11 +105,11 @@ classify layouts iv lanes = do
   _ <- guard (all (\l => l.binder.argMode /= Borrow || not (isTrackedLayoutTy l.binder.argTy layouts)) moving)
   pure (VectorOf index moving (SM.fromList (map (\l => (l.binder.argId, defId l.seed)) stable)))
 
-invariant : SM.SortedMap UOpId Definition -> State -> UOpId -> Maybe Invariant
+invariant : (UOpId -> Maybe Definition) -> State -> UOpId -> Maybe Invariant
 invariant ns state u = case SM.lookup u state.captures of
   Just v => Just (Input v)
   Nothing => do
-    Result n <- SM.lookup u ns | _ => Nothing
+    Result n <- ns u | _ => Nothing
     InstConst (CBits w _ bits) <- pure n.instr | _ => Nothing
     pure (Literal (maskBits w bits))
 
@@ -132,11 +132,11 @@ difference lane = do
     InstAlu AluSub => if a == u then Just (By Falling b) else Nothing
     _ => Nothing
 
-progression : SM.SortedMap UOpId Definition -> Lane -> Maybe (Direction, UOpId)
+progression : (UOpId -> Maybe Definition) -> Lane -> Maybe (Direction, UOpId)
 progression ns lane = do
   TInt w _ <- pure lane.binder.argTy | _ => Nothing
   By sign u <- difference lane
-  Result unit <- SM.lookup u ns | _ => Nothing
+  Result unit <- ns u | _ => Nothing
   InstConst (CBits _ _ bits) <- pure unit.instr | _ => Nothing
   let delta = case sign of
         Rising => maskBits w bits
@@ -148,11 +148,11 @@ orderedFold : {0 ph : Phase} -> {0 ds : Declarations} ->
               LayoutTable -> CheckedBody ph ds -> Maybe OrderedFold
 orderedFold layouts cb = do
   let fg = checkedGraph cb
-  root <- fastRootRegion fg
+  root <- bodyRegion cb fg.root
   ([], [(0, headId)]) <- pure (root.stmts, root.decls) | _ => Nothing
   start <- bodyNode cb root.term
   _ <- guard (start.instr == InstJump headId)
-  header <- lookupRegion headId fg.regions
+  header <- bodyRegion cb headId
   _ <- guard (header.kind == RgnLoop && header.parent == Just fg.root && null header.stmts && null header.decls)
   branch <- bodyNode cb header.term
   [cond] <- pure branch.src | _ => Nothing
@@ -162,12 +162,12 @@ orderedFold layouts cb = do
   let yes = UOp.Switch.dispatch 1 cases other
       no = UOp.Switch.dispatch 0 cases other
   _ <- guard (cmp.ty == TBool && yes /= no && elem other [yes,no] && all (\(_, r) => elem r [yes,no]) cases)
-  trueArm <- lookupRegion yes fg.regions
+  trueArm <- bodyRegion cb yes
   trueEnd <- bodyNode cb trueArm.term
   let truth = trueEnd.instr == InstJump headId
       (bodyId, exitId) = if truth then (yes,no) else (no,yes)
-  step <- lookupRegion bodyId fg.regions
-  done <- lookupRegion exitId fg.regions
+  step <- bodyRegion cb bodyId
+  done <- bodyRegion cb exitId
   _ <- guard (step.kind == RgnSwitchArm && done.kind == RgnSwitchArm &&
          step.parent == Just headId && done.parent == Just headId && bodyId /= exitId
          && null step.args && null done.args)
@@ -179,8 +179,7 @@ orderedFold layouts cb = do
       edge : UOpNode -> Bool
       edge n = n.instr /= InstJump headId || elem n.nodeId [root.term, step.term]
   _ <- guard (all scoped fg.regions && all edge fg.nodes)
-  let ns = SM.fromList (map (\n => (n.nodeId, Result n)) fg.nodes ++
-             concatMap (\r => map (\a => (a.argId, Argument r.rgnId a)) r.args) fg.regions)
+  let ns = bodyDef cb
   lanes <- bindLanes ns start.src header.args back.src
   let select : Bool -> UOpId -> UOpId -> Maybe OrderedFold
       select first iv limit = do
@@ -224,7 +223,7 @@ action f slopes lane =
       update = defId lane.update
       factor : UOpId -> Maybe Invariant
       factor v = do
-        Result n <- SM.lookup v f.definitions | _ => Nothing
+        Result n <- f.definitions v | _ => Nothing
         (InstAlu AluMul, [a,b]) <- pure (n.instr, n.src) | _ => Nothing
         if a == x then stable b else if b == x then stable a else Nothing
       series : UOpId -> Maybe Series

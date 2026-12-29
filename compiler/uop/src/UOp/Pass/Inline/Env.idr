@@ -46,22 +46,24 @@ Show InlineStats where
         ++ ",specs=" ++ show s.specsCreated ++ ",memos=" ++ show s.memosInlined
         ++ ",cafs=" ++ show s.cafsMemoized ++ ",joins=" ++ show s.joinsSimplified ++ ")"
 
-export
-reachableST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a)
-reachableST graph cap seeds order table = do
-  res <- visitOnceCheckedST cap (filter (within cap) seeds) (\fn => case !(lookupST table fn) of
+liveFnsST : (a -> FnGraph) -> Bound Functions -> List FnId -> STMap FnId s a ->
+            ST s (Either FnId (VisitedView FnId s))
+liveFnsST graph cap seeds table =
+  visitOnceCheckedST cap (filter (within cap) seeds) (\fn => case !(lookupST table fn) of
     Nothing => pure []
     Just f => do
       ns <- newSTVec 4
       targetsST (graph f).nodes (\callee => whenST (within cap callee) (ignore (pushSTVec ns callee)))
       toListSTVec ns)
-  case res of
-    Left _ => pure []
-    Right live => do
-      kept <- foldListST (\k, fn => do
-        True <- memberVisited live fn | False => pure k
-        pure (maybe k (\f => f :: k) !(lookupST table fn))) [] order
-      pure (reverse kept)
+
+export
+reachableST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a)
+reachableST graph cap seeds order table = do
+  Right live <- liveFnsST graph cap seeds table | Left _ => pure []
+  kept <- foldListST (\k, fn => do
+    True <- memberVisited live fn | False => pure k
+    pure (maybe k (\f => f :: k) !(lookupST table fn))) [] order
+  pure (reverse kept)
 
 public export
 data FnPartition : (0 input, kept : List FnGraph) -> (0 retired : List FnId) -> Type where
@@ -93,15 +95,9 @@ retireDetachedPartition : (owners : Demands) -> (candidate : FnId -> Bool) -> (m
 retireDetachedPartition owners candidate m = runST (\s => do
   let seeds = map (.fnId) (filter (\f => not (candidate f.fnId && privateBoundary owners f.fnId)) m.fns)
   table <- indexFnsST {s} m
-  res <- visitOnceCheckedST m.nextFn (filter (within m.nextFn) seeds) (\fn => case !(lookupST table fn) of
-    Nothing => pure []
-    Just f => do
-      ns <- newSTVec 4
-      targetsST f.nodes (\callee => whenST (within m.nextFn callee) (ignore (pushSTVec ns callee)))
-      toListSTVec ns)
-  case res of
-    Left _ => pure (MkDetachedPartition m.fns [] (fnPartAllKeep m.fns))
-    Right live => go live m.fns [] [] [] FPNil Refl)
+  Right live <- liveFnsST id m.nextFn seeds table
+    | Left _ => pure (MkDetachedPartition m.fns [] (fnPartAllKeep m.fns))
+  go live m.fns [] [] [] FPNil Refl)
   where
     go : VisitedView FnId s -> (rem : List FnGraph) -> (0 doneRev : List FnGraph) ->
          (keptRev : List FnGraph) -> (retRev : List FnId) ->

@@ -200,8 +200,7 @@ inlineNonEscapingMemosST g0 = go (filter localDelay g0.nodes) g0 0
       nm <- loadNodeTblST f.nodes
       rm <- loadRgnTblST f.regions
       uses <- newSTTable (definitionCapacity f)
-      forEachST f.nodes (\n => forEachST n.src (\u =>
-        modifyST uses u (\prior => Just (n.nodeId :: fromMaybe [] prior))))
+      forEachST f.nodes (indexReaders uses)
       let ix = Indexed f nm rm uses (delay (acyclicTransfers f))
       Just changed <- first ix (filter localDelay f.nodes) | Nothing => pure (f,k)
       go rest changed (S k)
