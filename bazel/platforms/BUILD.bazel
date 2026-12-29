@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+package(default_visibility = ["//visibility:public"])
+
+constraint_setting(name = "page_size")
+constraint_value(name = "page_4k", constraint_setting = ":page_size")
+constraint_value(name = "page_16k", constraint_setting = ":page_size")
+
+constraint_setting(name = "target_tier")
+constraint_value(name = "apple_host", constraint_setting = ":target_tier")
+constraint_value(name = "linux_x86_64_zen3", constraint_setting = ":target_tier")
+constraint_value(name = "linux_arm64_4k", constraint_setting = ":target_tier")
+constraint_value(name = "linux_arm64_16k", constraint_setting = ":target_tier")
+constraint_value(name = "wasm64", constraint_setting = ":target_tier")
+
+platform(
+    name = "macos_arm64_16k",
+    constraint_values = ["@platforms//os:macos", "@platforms//cpu:arm64", ":page_16k", ":apple_host"],
+)
+
+platform(
+    name = "linux_x64_4k",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64", ":page_4k", ":linux_x86_64_zen3"],
+)
+
+platform(
+    name = "linux_arm64_4k_platform",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:arm64", ":page_4k", ":linux_arm64_4k"],
+)
+
+platform(
+    name = "linux_arm64_16k_platform",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:arm64", ":page_16k", ":linux_arm64_16k"],
+)
+
+platform(
+    name = "wasm64_unknown",
+    constraint_values = ["@platforms//os:none", "@platforms//cpu:wasm64", ":wasm64"],
+)

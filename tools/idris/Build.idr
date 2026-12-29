@@ -91,6 +91,10 @@ verify path name = do
   actual <- field "name" (path ++ "/" ++ name ++ ".ipkg")
   unless (actual == name) $
     die ("invalid package " ++ path)
+  (ttcs, 0) <- System.run (escapeCmd ["find", path, "-type", "f", "-name", "*.ttc", "-size", "+0c"])
+    | _ => die ("cannot inspect TTCs in " ++ path)
+  when (null (lines ttcs)) $
+    die ("missing non-empty TTCs in " ++ path)
 
 -- Only declared modules can be local. An emitter import therefore names
 -- the installed pipeline, even though their source directories coincide.
@@ -136,7 +140,7 @@ buildSeed cfg action = do
 install : Environment -> String -> IO ()
 install cfg name = do
   source <- projectFile cfg !(readSources name !(packageInfo (manifest name)))
-  exec cfg [compiler cfg,"--prefix",nativeStore cfg,"--install-pkg",source]
+  exec cfg [compiler cfg,"--no-lto-cache","--prefix",nativeStore cfg,"--install-pkg",source]
   exec cfg ["rm","-rf",cfg.scratch ++ "/install"]
 
 execute : Environment -> Product -> IO ()

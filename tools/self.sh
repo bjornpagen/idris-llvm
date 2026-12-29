@@ -28,7 +28,7 @@ runtime=$IDRIS_LLVM_HOSTED/runtime
 export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="$run/build/dev/runtime"
 mkdir -p "$IDRIS_LLVM_RUNTIME_DIR/wasm64-unknown-unknown"
 export PATH="$chez_prefix/bin:$llvm_bin:$PATH" TMPDIR="$run"
-unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH DESTDIR
+unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_DATA IDRIS2_LIBS DESTDIR
 
 # Compare the staged bytes too. Two reads of the live checkout alone
 # cannot detect an intervening edit that was copied and then undone.
@@ -115,7 +115,7 @@ phase() {
     "$run/host.sh" "$log-kib" "$program" "$@" > "$log-stdout" 2> "$log-stderr" &
   child=$!
   status=0
-  trap 'kill -TERM "$child" 2>/dev/null || :; wait "$child" || status=$?; record_phase interrupted || :; exit 1' HUP INT TERM
+  trap 'kill -TERM "$child" 2>/dev/null || :; sleep 1; kill -KILL "$child" 2>/dev/null || :; wait "$child" || status=$?; record_phase interrupted || :; exit 1' HUP INT TERM
   wait "$child" || status=$?
   trap - HUP INT TERM
   record_phase exited || echo "failed to record $log" >&2
@@ -145,8 +145,8 @@ stage() {
   prev=$run/stage$(($1 - 1))
   out=$run/stage$1
   # No stage inherits even a prelude TTC from the preceding compiler.
-  export IDRIS2_PREFIX="$out/prefix"
-  mkdir -p "$IDRIS2_PREFIX"
+  export IDRIS2_PREFIX="$out/prefix" TMPDIR="$out/tmp"
+  mkdir -p "$IDRIS2_PREFIX" "$TMPDIR"
   cp -R "$run/packages" "$out/packages"
   cd "$out/packages"
   while read -r pkg; do
@@ -166,11 +166,8 @@ stage() {
 # Apple's diff exits 0 after reporting a file that faces a folder. It also
 # follows links, which would compare a stage with itself.
 compare() {
-  for output in "$compiler" "$compiler.uirm" "$compiler.idris-build" prefix; do
-    a=$run/stage2/$output b=$run/stage3/$output
-    faults=$(diff -rq "$a" "$b" 2>&1 && find "$a" "$b" ! -type d ! \( -type f -links 1 -size +0c \)) &&
-      [ -z "$faults" ] || { echo "different, linked or empty: $faults" >&2; exit 1; }
-  done
+  IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" \
+    "${IDRIS_LLVM_TOOL:-$root/dev}" parity-check "$run"
 }
 
 client() (

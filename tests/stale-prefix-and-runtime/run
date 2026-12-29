@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Negative controls for empty/stale runtime directory, relative toolchain flags,
+# and missing TTC prefix refusals.
+set -eu
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+
+printf '%s\n' 'module Main' 'main : IO ()' 'main = putStrLn "hi"' > "$work/Main.idr"
+mkdir "$work/empty-rt" "$work/empty-pfx"
+
+# 1. Empty --runtime-dir fails closed (missing rust-target / archives).
+if bounded "$idris_llvm" --prefix "$checkout_prefix" --runtime-dir="$work/empty-rt" --tool-processes=1 -o "$work/out" "$work/Main.idr" >/dev/null 2>&1; then
+  say "FAIL: accepted empty --runtime-dir"; exit 1
+fi
+say "empty-runtime-refused"
+
+# 2. Relative --llvm-bin fails closed (requires absolute path).
+if bounded "$idris_llvm" --prefix "$checkout_prefix" --llvm-bin="relative/bin" --tool-processes=1 -o "$work/out" "$work/Main.idr" >/dev/null 2>&1; then
+  say "FAIL: accepted relative --llvm-bin"; exit 1
+fi
+say "relative-llvm-bin-refused"
+
+# 3. Empty prefix (no prelude/base TTCs) fails closed.
+if bounded "$idris_llvm" --prefix "$work/empty-pfx" --check "$work/Main.idr" >/dev/null 2>&1; then
+  say "FAIL: accepted empty prefix"; exit 1
+fi
+say "empty-prefix-refused"

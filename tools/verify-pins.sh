@@ -32,6 +32,7 @@
 # A check that fails prints `error: <why and what to run>` and exits 1.
 # IDRIS_LLVM_TOOLCHAIN and IDRIS_LLVM_IDRIS_SOURCE stand for .toolchain and
 # third_party/Idris2.
+set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/toolchain.sh"
@@ -74,13 +75,12 @@ stamp_value() {
   sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$1" 2> /dev/null | head -n 1
 }
 
-# lock_field TOOL KEY: a string of toolchain.lock.json. Schemas 3 and 4 both
-# have one object per tool, one field per line.
+# lock_field TOOL KEY: a string of toolchain.lock.json (schema 4 only).
 lock_field() {
   schema=$(sed -n 's/^[[:space:]]*"schema_version"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$lock")
   case $schema in
-    3 | 4) ;;
-    *) fail "Unsupported toolchain lock schema" ;;
+    4) ;;
+    *) fail "Unsupported toolchain lock schema (expected 4)" ;;
   esac
   awk -v tool="$1" -v key="$2" '
     /^[ \t]*"[^"]*"[ \t]*:[ \t]*\{/ { split($0, parts, "\""); object = parts[2]; next }
@@ -185,6 +185,13 @@ check() {
       { [ -n "$want" ] && [ "$(stamp_field "$toolchain/$1" revision)" = "$want" ]; } ||
         fail "Pinned $1 missing or stale; run: tools/bootstrap.sh $1"
       if [ "$1" = chez ]; then patched chez "$toolchain/chez/provenance.json"; fi
+      ;;
+    rust)
+      stamp=$toolchain/rustup/provenance.json
+      [ -f "$stamp" ] || fail "Pinned rust toolchain missing; run: tools/bootstrap.sh rust"
+      want_commit=$(tr -d '\r\n' < "$root/packages/rust2idris/rustc-commit")
+      [ "$(stamp_value "$stamp" rustc_commit)" = "$want_commit" ] ||
+        fail "Pinned rust toolchain is stale; run: tools/bootstrap.sh rust"
       ;;
     *) fail "unknown check: $1 (see tools/verify-pins.sh)" ;;
   esac

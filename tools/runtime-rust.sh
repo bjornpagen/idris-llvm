@@ -40,7 +40,7 @@ member() {
   mv "$out/$1.bc.tmp" "$out/$1.bc"
 }
 unset CARGO_ENCODED_RUSTFLAGS
-export RUSTFLAGS="-Dwarnings -Cpanic=abort -Ccodegen-units=1 -Cembed-bitcode=yes $*"
+export RUSTFLAGS="-Dwarnings -Cpanic=abort -Ccodegen-units=1 -Cembed-bitcode=yes --remap-path-prefix=$root=. $*"
 native() {
   module=$1
   shift

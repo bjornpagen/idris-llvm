@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:idris.bzl", "idris_library")
+
+package(default_visibility = ["//visibility:public"])
+
+genrule(
+    name = "active_ttc_version",
+    srcs = ["src/Core/Identity.idr"],
+    outs = ["active_ttc_version.txt"],
+    cmd = "grep -oE '0x[0-9a-fA-F]+' $< | head -n 1 > $@ && test -s $@",
+)
+
+idris_library(
+    name = "idris_llvm_checker",
+    package_name = "idris-llvm-checker",
+    version = "0.8.0",
+    source_dir = "src",
+    ipkg = "idris-llvm-checker.ipkg",
+    srcs = glob(["src/**/*.idr"]),
+    deps = ["//bazel/stdlib:base"],
+    compiler_mode = "seed",
+)

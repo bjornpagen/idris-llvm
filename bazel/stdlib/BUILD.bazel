@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:idris.bzl", "idris_seed_stdlib")
+
+package(default_visibility = ["//visibility:public"])
+
+idris_seed_stdlib(
+    name = "prelude",
+    package_name = "prelude",
+    version = "0.8.0",
+)
+
+idris_seed_stdlib(
+    name = "base",
+    package_name = "base",
+    version = "0.8.0",
+    deps = [":prelude"],
+)

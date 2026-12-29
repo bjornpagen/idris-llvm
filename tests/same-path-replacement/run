@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Negative controls for Delivery/Driver symlink, directory, and colliding dSYM
+# replacement refusals: target sentinel must remain untouched on every failure.
+set -eu
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+
+printf '%s\n' 'module Main' 'main : IO ()' 'main = putStrLn "sentinel"' > "$work/Main.idr"
+mkdir "$work/dir-target"
+printf 'KEEP\n' > "$work/sentinel"
+ln -s "$work/sentinel" "$work/sym-target"
+
+# 1. --emit=request refuses existing directory before creating scratch/output.
+if bounded "$idris_llvm" --prefix "$checkout_prefix" --emit=request -o "$work/dir-target" "$work/Main.idr" >/dev/null 2>&1; then
+  say "FAIL: --emit=request accepted directory target"; exit 1
+fi
+say "dir-refused"
+
+# 2. --emit=request refuses symlink target and leaves target bytes intact.
+if bounded "$idris_llvm" --prefix "$checkout_prefix" --emit=request -o "$work/sym-target" "$work/Main.idr" >/dev/null 2>&1; then
+  say "FAIL: --emit=request accepted symlink target"; exit 1
+fi
+[ "$(cat "$work/sentinel")" = "KEEP" ] || { say "FAIL: sentinel modified"; exit 1; }
+say "symlink-save-refused"
+
+# 3. --replay-request refuses symlink target.
+if bounded "$idris_llvm" --prefix "$checkout_prefix" --replay-request="$work/sym-target" -o "$work/out" "$work/Main.idr" >/dev/null 2>&1; then
+  say "FAIL: --replay-request accepted symlink target"; exit 1
+fi
+say "symlink-replay-refused"
+
+# 4. --replay-request failure attributes NotWritable to request path, not -o path.
+log=$work/bad-req.log
+bounded "$idris_llvm" --prefix "$checkout_prefix" --replay-request="$work/dir-target" -o "$work/app-name" "$work/Main.idr" >"$log" 2>&1 && {
+  say "FAIL: --replay-request accepted directory target"; exit 1
+}
+! grep -q "cannot write $work/app-name" "$log" || { say "FAIL: misattributed to -o"; exit 1; }
+say "replay-path-attributed"

@@ -8,31 +8,100 @@ import Data.Maybe
 import Data.String
 import System
 import System.Directory
+import System.File
 
 %default total
 
 public export
-data Expectation = Refuse String String | Manual | CompileOnly | Run (List (String, String))
+data RefusalKind
+  = RefForeign | RefRawPointer | RefFinalizer | RefEscapeHatch | RefPolymorphism
+  | RefPrimitive | RefElaboration | RefDependentField | RefLibrary | RefThreads
+  | RefProcess | RefSignal | RefCycle | RefPragma | RefProgram | RefDeprecated
+  | RefType | RefHook | RefUnsupported | RefUniqueness | RefWasm
 
--- Only leading comments describe the contract. A line annotation is
--- advisory. Kind and optional message are the observable refusal.
-expectation : List String -> Maybe (String, String)
-expectation comments =
-  let specs = map (trim . pack . drop 2 . unpack) comments
-      fields = map (break (== ':')) specs
-      lastField = \key => foldl (\acc, (k, v) =>
-                      if trim k == key && not (null v) then trim (pack (drop 1 (unpack v))) else acc) "" fields
-      kind = trim (fst (break (== ',') (lastField "expect"))) in
-  if null kind then Nothing else Just (kind, lastField "message")
+public export
+Show RefusalKind where
+  show RefForeign        = "foreign"
+  show RefRawPointer     = "raw pointer"
+  show RefFinalizer      = "finalizer"
+  show RefEscapeHatch    = "escape hatch"
+  show RefPolymorphism   = "polymorphism"
+  show RefPrimitive      = "primitive"
+  show RefElaboration    = "elaboration"
+  show RefDependentField = "dependent field"
+  show RefLibrary        = "library"
+  show RefThreads        = "threads"
+  show RefProcess        = "process"
+  show RefSignal         = "signal"
+  show RefCycle          = "cycle"
+  show RefPragma         = "pragma"
+  show RefProgram        = "program"
+  show RefDeprecated     = "deprecated"
+  show RefType           = "type"
+  show RefHook           = "hook"
+  show RefUnsupported    = "unsupported"
+  show RefUniqueness     = "uniqueness"
+  show RefWasm           = "wasm"
+
+parseRefusalKind : String -> Maybe RefusalKind
+parseRefusalKind s = lookup (toLower (trim (fst (break (== ':') s))))
+  [ ("foreign", RefForeign), ("raw pointer", RefRawPointer), ("finalizer", RefFinalizer)
+  , ("escape hatch", RefEscapeHatch), ("polymorphism", RefPolymorphism)
+  , ("primitive", RefPrimitive), ("elaboration", RefElaboration)
+  , ("dependent field", RefDependentField), ("library", RefLibrary), ("threads", RefThreads)
+  , ("process", RefProcess), ("signal", RefSignal), ("cycle", RefCycle), ("pragma", RefPragma)
+  , ("program", RefProgram), ("deprecated", RefDeprecated), ("type", RefType)
+  , ("hook", RefHook), ("unsupported", RefUnsupported), ("uniqueness", RefUniqueness)
+  , ("wasm", RefWasm) ]
+
+public export
+data Expectation = Refuse RefusalKind String | Manual | CompileOnly | Run (List (String, String))
+
+-- Only leading comments describe the contract. Reject unknown directive typos
+-- (e.g. `-- mesage:`) and unknown refusal kinds instead of silently ignoring them.
+expectation : List String -> Either String (Maybe (RefusalKind, String))
+expectation comments = go comments Nothing ""
+  where
+    knownKeys : List String
+    knownKeys = ["expect", "message"]
+
+    looksLikeDirective : String -> Bool
+    looksLikeDirective k =
+      not (null k) && all (\c => isAlpha c || c == '-' || c == '_') (unpack k)
+        && any (\m => isPrefixOf (pack (take 3 (unpack m))) k) knownKeys
+
+    go : List String -> Maybe RefusalKind -> String -> Either String (Maybe (RefusalKind, String))
+    go [] Nothing _ = Right Nothing
+    go [] (Just k) msg = Right (Just (k, msg))
+    go (line :: rest) mk msg =
+      if not (isPrefixOf "--" line) then go rest mk msg
+      else let body = trim (pack (drop 2 (unpack line)))
+               (rawK, rawV) = break (== ':') body
+               key = trim rawK
+           in if null rawV then go rest mk msg
+              else let val = trim (pack (drop 1 (unpack rawV)))
+                   in case key of
+                        "expect" =>
+                          let kindStr = trim (fst (break (== ',') val))
+                          in case parseRefusalKind kindStr of
+                               Nothing => Left ("unknown refusal kind: " ++ show kindStr)
+                               Just k  => go rest (Just k) msg
+                        "message" => go rest mk val
+                        other =>
+                          if looksLikeDirective other
+                            then Left ("unknown contract header key: " ++ show other)
+                            else go rest mk msg
 
 export
 covering
 discover : String -> String -> IO (Either String Expectation)
 discover dir main = do
-  Right (_, header) <- readFilePage 0 (limit 16) main
+  Right full <- readFile main
     | Left err => pure (Left (main ++ ": " ++ show err))
-  let comments = takeWhile (\s => null s || isPrefixOf "--" s) (map trim header)
-  Nothing <- pure (expectation comments)
+  let comments = takeWhile (\s => null s || isPrefixOf "--" s) (map trim (lines full))
+  Right parsed <- pure (expectation comments)
+    | Left err => pure (Left (main ++ ": " ++ err))
+  Nothing <- pure parsed
     | Just (kind, msg) => pure (Right (Refuse kind msg))
   let cases = dir ++ "/cases"
   if !(directory cases)
@@ -45,26 +114,47 @@ discover dir main = do
     False <- pure (null names) | True => pure (Left "empty cases directory")
     pure (Right (Run (map (\n => (n, cases ++ "/" ++ n)) (sort names))))
    else do
-    explicit <- firstExists (map ((dir ++ "/") ++) stated)
-    let run = Run [("default", dir)]
-    if isJust explicit then pure (Right run)
-     else if !(exists (dir ++ "/run")) then pure (Right Manual)
-     else if !(exists (dir ++ "/compile-only")) then pure (Right CompileOnly)
-     else pure (Right run)
+    hasRun <- exists (dir ++ "/run")
+    when (not hasRun) $ pure ()
+    if not hasRun
+      then do
+        Right entries <- listDir dir | Left e => pure (Left (show e))
+        let allowed = ["Main.idr", "Main.idr.in", "variants", "limits", "packages", "no-prelude",
+                       "compile-only", "expected", "library", "near", "exclusive",
+                       "stdin", "libm-lines", "verify", "prepare", "about"] ++ stated
+        stray <- filterM (\f => do
+          if elem f allowed || isSuffixOf ".idr" f
+            then pure False
+            else not <$> directory (dir ++ "/" ++ f)) entries
+        case stray of
+          [] => pickFlat dir hasRun
+          bad => pure (Left ("invalid fixture entries: " ++ show bad))
+      else pickFlat dir hasRun
   where
     stated : List String
     stated = ["expected-stdout", "expected-stderr", "expected-ending"]
 
+    pickFlat : String -> Bool -> IO (Either String Expectation)
+    pickFlat d hasRun = do
+      explicit <- firstExists (map ((d ++ "/") ++) stated)
+      let run = Run [("default", d)]
+      if isJust explicit then pure (Right run)
+       else if hasRun then pure (Right Manual)
+       else if !(exists (d ++ "/compile-only")) then pure (Right CompileOnly)
+       else pure (Right run)
+
 export
-refusal : String -> String -> Int -> String -> Outcome
+refusal : RefusalKind -> String -> Int -> String -> Outcome
 refusal kind msg code diag =
   let bad = \s => Failed (s ++ ": " ++ substr 0 200 diag)
-      low = toLower diag in
-  if code /= 3 then bad ("expected exit 3, got " ++ show code)
-  else if not (isInfixOf "unsupported" low) then bad "missing 'unsupported' in diagnostic"
-  else if not (isInfixOf (toLower kind) low) then bad ("expected refusal kind " ++ show kind)
-  else if not (null msg) && not (isInfixOf msg diag) then bad ("missing message " ++ show msg)
-  else Passed ""
+      firstLine = case dropWhile (null . trim) (lines diag) of
+                    (l :: _) => toLower (trim l)
+                    [] => ""
+      wantPrefix = "unsupported (" ++ show kind ++ "):"
+  in if code /= 3 then bad ("expected exit 3, got " ++ show code)
+     else if not (isPrefixOf wantPrefix firstLine) then bad ("expected prefix " ++ show wantPrefix)
+     else if not (null msg) && not (isInfixOf msg diag) then bad ("missing message " ++ show msg)
+     else Passed ""
 
 data Ending = Status Int | Crash String
 

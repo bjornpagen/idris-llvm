@@ -3,6 +3,7 @@
 module Main
 
 import Build
+import Data.Maybe
 import Data.String
 import Contracts
 import CheckerTest
@@ -14,9 +15,11 @@ import SelfPlan
 import Bench
 import Bench.Compile
 import ArchiveTest
+import Parity
 import Wasm
 import Archive
 import System
+import System.Escape
 
 %default covering
 
@@ -26,7 +29,8 @@ usage = putStrLn $ unlines
   , "./dev test [--filter GLOB] [-j N] [-v] | uop-check | wasm-test | self"
   , "./dev contracts --help | check-archive | verify-prefix | configure | archive-check wrapper ARCHIVE"
   , "./dev archive-test ARCHIVE | package-test, checker-test or wasm-check COMPILER PREFIX"
-  , "./dev self-plan FILE | bench-build DIR NAME ID SECONDS"
+  , "./dev self-plan FILE | parity-check RUN_DIR | parity-check --self-test"
+  , "./dev bench-build DIR NAME ID SECONDS"
   , "./dev package-check FILE.ipkg | devices"
   , "./dev gpu-check --plan FILE --expect-plan HEX | gpu-check --self-test"
   , "./dev contractions [--warmups N] [--runs N] | bench --help" ]
@@ -40,6 +44,7 @@ dispatch : List String -> IO ()
 dispatch [] = usage >> exitFailure
 dispatch ["--help"] = usage
 dispatch ["self-plan", path] = SelfPlan.freeze path
+dispatch ("parity-check" :: args) = require (Parity.run args)
 dispatch ("archive-test" :: args) = require (ArchiveTest.run args)
 dispatch ("wasm-check" :: args) = require (Wasm.run args)
 dispatch ("contracts" :: args) = require ((== 0) <$> runContracts args)
@@ -61,9 +66,11 @@ dispatch ("test" :: args) = do
   let Right full = unfiltered args | Left msg => die msg
   runBuild "test"
   -- What judges the driver cannot be a case of it.
+  timer <- fromMaybe "timeout" <$> getEnv "IDRIS_LLVM_TIMEOUT"
   outside <- if not full then pure [] else
     for [("gpu-check --self-test", GpuGate.run ["--self-test"]),
-         ("harness-cases/run", (== 0) <$> System.runProcessingOutput putStr "sh tests/harness-cases/run")] $
+         ("parity-check --self-test", Parity.run ["--self-test"]),
+         ("harness-cases/run", (== 0) <$> System.runProcessingOutput putStr (escapeCmd [timer, "-k", "2", "180", "sh", "tests/harness-cases/run"]))] $
       \(name, run) => (name,) <$> run
   putStrLn "\nChecked runtime"
   checked <- runContracts ("--checked" :: args)

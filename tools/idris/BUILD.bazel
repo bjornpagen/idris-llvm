@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:idris.bzl", "idris_binary", "self_host_parity_test")
+
+package(default_visibility = ["//visibility:public"])
+
+idris_binary(
+    name = "archive_oracle",
+    main = "Archive.idr",
+    srcs = ["Archive.idr", "Platform.idr"],
+    deps = ["//bazel/stdlib:base"],
+    compiler_mode = "seed",
+)
+
+idris_binary(
+    name = "parity_oracle",
+    main = "Parity.idr",
+    srcs = ["Parity.idr"],
+    deps = ["//bazel/stdlib:base"],
+    compiler_mode = "seed",
+)
+
+idris_binary(
+    name = "revision",
+    main = "Self.idr",
+    srcs = ["Self.idr"],
+    deps = ["//libs/idris-json:idris_json"],
+    runtime = "//runtime:idris_rt",
+    compiler_mode = "seed",
+    runtime_mode = "release",
+    total = True,
+)
+
+idris_binary(
+    name = "revision_checked",
+    main = "Self.idr",
+    srcs = ["Self.idr"],
+    deps = ["//libs/idris-json:idris_json"],
+    runtime = "//runtime:idris_rt",
+    compiler_mode = "seed",
+    runtime_mode = "checked",
+    total = True,
+)
+
+self_host_parity_test(
+    name = "self_host_parity_test",
+    compiler_target = "//compiler/front:idris_llvm_native",
+    parity_oracle = ":parity_oracle",
+)

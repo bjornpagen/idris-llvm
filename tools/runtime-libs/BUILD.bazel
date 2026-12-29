@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:runtime.bzl", "idris_runtime_deps")
+
+package(default_visibility = ["//visibility:public"])
+
+idris_runtime_deps(
+    name = "idris_deps",
+    snmalloc_cc = "Snmalloc.cc",
+    simd_cc = "Simd.cc",
+    simd_h = "Simd.h",
+)

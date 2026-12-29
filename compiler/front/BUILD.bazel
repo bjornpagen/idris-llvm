@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:idris.bzl", "idris_binary", "idris_library")
+
+package(default_visibility = ["//visibility:public"])
+
+idris_library(
+    name = "idris_llvm_worker",
+    package_name = "idris-llvm-worker",
+    version = "0.1.0",
+    source_dir = "src",
+    ipkg = "idris-llvm-worker.ipkg",
+    srcs = glob(["src/**/*.idr"]),
+    deps = [
+        "//compiler/checker:idris_llvm_checker",
+        "//compiler/uop:idris_llvm_foundation",
+    ],
+    compiler_mode = "seed",
+)
+
+idris_binary(
+    name = "idris_llvm_native",
+    main = "src/Front/Main.idr",
+    source_dir = "src",
+    srcs = ["src/Front/Lower.idr", "src/Front/Main.idr"],
+    deps = [
+        ":idris_llvm_worker",
+        "//compiler/checker:idris_llvm_checker",
+        "//compiler/uop:idris_llvm_foundation",
+        "//compiler/uop:idris_llvm_pipeline",
+        "//compiler/uop:idris_llvm_emit",
+    ],
+    runtime = "//runtime:idris_rt",
+    compiler_mode = "seed",
+    cgu_count = 8,
+)

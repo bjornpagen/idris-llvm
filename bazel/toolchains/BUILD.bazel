@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:toolchain.bzl", "idris_compiler_toolchain")
+
+package(default_visibility = ["//visibility:public"])
+
+toolchain_type(name = "llvm_toolchain_type")
+toolchain_type(name = "rust_rt_toolchain_type")
+toolchain_type(name = "idris_seed_toolchain_type")
+toolchain_type(name = "idris_compiler_toolchain_type")
+
+idris_compiler_toolchain(
+    name = "idris_native_toolchain_impl",
+    compiler = "//compiler/front:idris_llvm_native",
+    ttc_version_file = "//compiler/checker:active_ttc_version",
+    runtime = "//runtime:idris_rt",
+)
+
+toolchain(
+    name = "idris_native_toolchain",
+    toolchain = ":idris_native_toolchain_impl",
+    toolchain_type = ":idris_compiler_toolchain_type",
+)

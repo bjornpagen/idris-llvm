@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:runtime.bzl", "idris_native_runtime")
+
+package(default_visibility = ["//visibility:public"])
+
+idris_native_runtime(
+    name = "idris_rt",
+    cargo_toml = "rust/Cargo.toml",
+    rust_srcs = glob(
+        ["rust/**/*.rs", "rust/**/Cargo.toml", "rust/Cargo.lock"],
+        exclude = ["rust/target/**"],
+    ),
+    runtime_hdrs = glob(["*.h", "Tables/*.h"], allow_empty = True),
+    cpu_c = "rust/platform/cpu.c",
+    link_check_c = "link_check.c",
+    stack_sh = "rust/reactor/stack.sh",
+    deps_archive = "//tools/runtime-libs:idris_deps",
+    archive_oracle = "//tools/idris:archive_oracle",
+)

@@ -62,7 +62,8 @@ printf '%s\n' 'module Main' 'namespace Inner' '  Size : Type' '  early : Size' '
   'omitted : (w : At ?leftOut) -> (f : Nat -> Any) -> f 3 = w -> Nat' \
   '0 wrong : Z = S Z' 'wrong = void Main.onRight' 'main : IO ()' 'main = pure () where' \
   '  inner : (w : At ?within) -> (f : Nat -> At _) -> f 3 = w -> Nat' > "$tmp/Main.idr"
-compile --prefix "$prefix" --check "$tmp/Main.idr" | grep '^?'
+compile --prefix "$prefix" --check "$tmp/Main.idr" > "$tmp/holes.log" 2>&1 || { cat "$tmp/holes.log" >&2; exit 1; }
+grep '^?' "$tmp/holes.log"
 
 for variant in direct via-same; do
   for mode in warm cold; do

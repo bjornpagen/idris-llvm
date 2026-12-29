@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "toolchain.lock.json",
+])
+
+filegroup(
+    name = "upstream_patches",
+    srcs = glob(["upstream/*/*.patch"], allow_empty = True),
+)
+
+alias(
+    name = "idris_deps",
+    actual = "//tools/runtime-libs:idris_deps",
+)
+
+alias(
+    name = "idris_rt",
+    actual = "//runtime:idris_rt",
+)
+
+alias(
+    name = "idris_json",
+    actual = "//libs/idris-json:idris_json",
+)
+
+alias(
+    name = "revision",
+    actual = "//tools/idris:revision",
+)
+
+alias(
+    name = "revision_checked",
+    actual = "//tools/idris:revision_checked",
+)
+
+alias(
+    name = "self_host_parity_test",
+    actual = "//tools/idris:self_host_parity_test",
+)

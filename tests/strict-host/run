@@ -9,7 +9,7 @@
 # allows and the transcript is the same, so one expectation serves every
 # host: the case set is the host's, found by asking it, never by its name.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-if (ulimit -v 524288) 2> /dev/null; then limit='ulimit -v 524288'; else limit=:; fi
+if (ulimit -v 524288) 2> /dev/null; then limit='ulimit -v 524288'; else cannot_run "host refuses ulimit -v 524288"; fi
 
 # strict NAME MAIN: the program MAIN (its Main.idr's text) built and run
 # under the limit where the host takes one; its name, status and stdout.

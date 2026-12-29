@@ -13,8 +13,18 @@ import Data.String
 import System
 import System.Directory
 import System.Escape
+import System.File
 
 %default covering
+
+public export
+data HostCapability = CapAddressSpaceLimit | CapMetalDevice | CapCudaDevice
+
+parseCapability : String -> Maybe HostCapability
+parseCapability "address-space-limit" = Just CapAddressSpaceLimit
+parseCapability "metal"               = Just CapMetalDevice
+parseCapability "cuda"                = Just CapCudaDevice
+parseCapability _                     = Nothing
 
 record Options where
   constructor Opt
@@ -22,13 +32,14 @@ record Options where
   worker, glob : Maybe String
   timeout, jobs : Maybe Nat
   flags : List String
+  withoutCaps : List HostCapability
   verbose : Bool
 
 defaults : Options
-defaults = Opt "tests" Nothing Nothing Nothing Nothing [] False
+defaults = Opt "tests" Nothing Nothing Nothing Nothing [] [] False
 
 usage : String
-usage = "IDRIS_LLVM_HOSTED=BUILD contracts [--suite DIR] [--checked] [--filter GLOB] [--timeout SECONDS] [-j N] [-v]"
+usage = "IDRIS_LLVM_HOSTED=BUILD contracts [--suite DIR] [--checked] [--filter GLOB] [--timeout SECONDS] [--without-capability CAP] [-j N] [-v]"
 
 data Entry = Direct | Test
 
@@ -40,6 +51,9 @@ option _ o "--filter" value = Right ({ glob := Just value } o)
 option _ o "--timeout" value = do
   Just (S n) <- pure (parsePositive {a=Nat} value) | _ => Left "expected positive seconds"
   Right ({ timeout := Just (S n) } o)
+option _ o "--without-capability" value = do
+  Just cap <- pure (parseCapability value) | Nothing => Left ("unknown capability " ++ value)
+  Right ({ withoutCaps $= (cap ::) } o)
 option _ o "--jobs" value = do
   Just (S n) <- pure (parsePositive {a=Nat} value) | _ => Left "expected positive job count"
   Right ({ jobs := Just (S n) } o)
@@ -79,34 +93,70 @@ record Progress where
   bad : Bool
   tags : List String
 
-advance : Bool -> Progress -> IO Progress
-advance verbose p@(Pending [] _ _ _) = pure p
-advance verbose p@(Pending (name :: xs) results bad tags) = do
+advance : Bool -> Options -> Progress -> IO Progress
+advance verbose o p@(Pending [] _ _ _) = pure p
+advance verbose o p@(Pending (name :: xs) results bad tags) = do
   let Just line = lookup name results | Nothing => pure p
   let tag :: _ = words line | [] => die ("empty worker result for " ++ name)
   when (verbose || tag /= "[PASSED]") $ do
     putStr line
     fflush stdout
-  -- A machine may be unable to run a script. A program has no such excuse.
-  let fine = elem tag ["[PASSED]", "[COMPILED]"] || tag == "[UNSUPPORTED]" && isSuffixOf "/run" name
-  advance verbose (Pending xs (delete name results) (bad || not fine) (tag :: tags))
+  -- Only [PASSED] passes. [COMPILED] and [UNSUPPORTED] fail closed unless
+  -- the caller explicitly opted out of a host capability via --without-capability.
+  let fine = tag == "[PASSED]" || (tag == "[UNSUPPORTED]" && not (null o.withoutCaps) && isSuffixOf "/run" name)
+  advance verbose o (Pending xs (delete name results) (bad || not fine) (tag :: tags))
 
-receive : Bool -> IORef Progress -> String -> IO ()
-receive verbose progress line = do
+receive : Bool -> Options -> IORef Progress -> String -> IO ()
+receive verbose o progress line = do
   let (name, recordLine) = break (== '\t') line
   unless (null name) $ do
     p <- readIORef progress
     when (isJust (lookup name p.ready)) (die ("duplicate worker result for " ++ name))
-    writeIORef progress !(advance verbose ({ ready $= insert name (pack (drop 1 (unpack recordLine))) } p))
+    writeIORef progress !(advance verbose o ({ ready $= insert name (pack (drop 1 (unpack recordLine))) } p))
 
 error : String -> IO Int
 error msg = do
   ignore (fPutStrLn stderr ("error: " ++ msg))
   pure 2
 
+builtinShims : List String
+builtinShims = ["checker-cache", "package-builds", "wasm-library", "runtime-archive"]
+
+builtinCommand : String -> String -> String -> String -> String -> Maybe (List String)
+builtinCommand tool "checker-cache" compiler packages _ = Just [tool, "checker-test", compiler, packages]
+builtinCommand tool "package-builds" compiler packages _ = Just [tool, "package-test", compiler, packages]
+builtinCommand tool "wasm-library" compiler packages _ = Just [tool, "wasm-check", compiler, packages]
+builtinCommand tool "runtime-archive" _ _ runtimeDir = Just [tool, "archive-test", runtimeDir ++ "/libidris_rt.a"]
+builtinCommand _ _ _ _ _ = Nothing
+
+stripPrefixLines : String -> String -> String
+stripPrefixLines pfx txt =
+  unlines (map (\l => if isPrefixOf pfx l then substr (length pfx) (length l) l else l) (lines txt))
+
+runBuiltinSubprocess : Tools -> String -> String -> String -> String -> IO Outcome
+runBuiltinSubprocess tools test dir runtimeDir tmp = do
+  self :: _ <- getArgs | [] => pure (Failed "missing tool path")
+  tool <- fromMaybe self <$> getEnv "IDRIS_LLVM_TOOL"
+  let Just argv = builtinCommand tool test tools.compiler tools.packageRoot runtimeDir
+        | Nothing => pure (Failed ("unknown builtin contract: " ++ test))
+      budget = Limit tools.timer (fromMaybe 180 tools.timeout)
+  Right res <- command budget ("builtin " ++ test) tmp argv | Left e => pure e
+  if res.status /= 0
+    then pure (Failed ("builtin " ++ test ++ " exit " ++ show res.status ++ ": " ++ substr 0 200 !(diagnostic res)))
+    else do
+      rawOut <- text res.output
+      let cleaned = if test == "runtime-archive"
+                      then stripPrefixLines (runtimeDir ++ ": ") rawOut
+                      else rawOut
+          answer = tmp ++ "/answer"
+      Right () <- writeFile answer cleaned | Left err => pure (Failed (show err))
+      Right same <- command budget "diff" tmp ["diff", dir ++ "/expected", answer] | Left e => pure e
+      if same.status == 0 then pure (Passed "") else Failed <$> diagnostic same
+
 worker : Integer -> Options -> String -> String -> String -> String -> IO Int
 worker start o build timer dir name = do
   let packages = build ++ "/prefix"
+      runtimeDir = build ++ "/runtime"
       tools = Programs (build ++ "/exec/idris-llvm") packages (["--prefix", packages] ++ o.flags) timer o.timeout
   scratch $ \tmp => do
     outcome <- case split (== '/') name of
@@ -114,6 +164,7 @@ worker start o build timer dir name = do
         Just p <- pure (probe test) | Nothing => pure (Failed ("unknown upstream contract " ++ test))
         Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => pure (Failed "missing repository root")
         verify root (Limit timer (fromMaybe 30 o.timeout)) (dir ++ "/" ++ test) tmp p
+      test ::: ["builtin"] => runBuiltinSubprocess tools test (dir ++ "/" ++ test) runtimeDir tmp
       test ::: ["run"] => script tools (dir ++ "/" ++ test) tmp
       _ => fixture tools (dir ++ "/" ++ name) tmp
     elapsed <- now
@@ -145,6 +196,7 @@ suite start o build path args = do
     -- The runtime scripts choose their own archive, so they run once.
     script <- if not (elem "--checked" o.flags) then pure Nothing
               else if isJust (probe name) then pure (Just (name ++ "/upstream"))
+              else if elem name builtinShims then pure (Just (name ++ "/builtin"))
               else if not !(exists (entry ++ "/run")) then pure Nothing
               else if elem name elsewhere then putStrLn ("[SEPARATE] " ++ name ++ "/run (not started by the suite)") $> Nothing
               else pure (Just (name ++ "/run"))
@@ -171,7 +223,7 @@ suite start o build path args = do
                   map (\(name, part) => "IDRIS_LLVM_" ++ name ++ "=" ++ build ++ part) parts ++
                   ["xargs", "-0", "-n", "1", "-P", show jobs, tool, "contracts"] ++
                   args ++ ["--worker"]
-    System.runProcessingOutput (receive o.verbose progress)
+    System.runProcessingOutput (receive o.verbose o progress)
         ("printf '%s\\0' " ++ escapeCmd entries ++ " | " ++ escapeCmd workers)
   Pending missing ready bad tags <- readIORef progress
   elapsed <- now

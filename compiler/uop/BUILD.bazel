@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:idris.bzl", "idris_library")
+
+package(default_visibility = ["//visibility:public"])
+
+idris_library(
+    name = "idris_llvm_foundation",
+    package_name = "idris-llvm-foundation",
+    version = "0.2.0",
+    source_dir = "src",
+    ipkg = "idris-llvm-foundation.ipkg",
+    srcs = glob(["src/**/*.idr"]),
+    deps = ["//compiler/checker:idris_llvm_checker"],
+    compiler_mode = "seed",
+)
+
+idris_library(
+    name = "idris_llvm_pipeline",
+    package_name = "idris-llvm-pipeline",
+    version = "0.2.0",
+    source_dir = "src",
+    ipkg = "idris-llvm-pipeline.ipkg",
+    srcs = glob(["src/**/*.idr"]),
+    deps = [
+        ":idris_llvm_foundation",
+        "//compiler/checker:idris_llvm_checker",
+        "//compiler/front:idris_llvm_worker",
+    ],
+    compiler_mode = "seed",
+)
+
+idris_library(
+    name = "idris_llvm_emit",
+    package_name = "idris-llvm-emit",
+    version = "0.2.0",
+    source_dir = "src",
+    ipkg = "idris-llvm-emit.ipkg",
+    srcs = glob(["src/**/*.idr"]),
+    deps = [
+        ":idris_llvm_foundation",
+        ":idris_llvm_pipeline",
+        "//compiler/checker:idris_llvm_checker",
+    ],
+    compiler_mode = "seed",
+)

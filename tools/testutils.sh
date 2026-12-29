@@ -32,7 +32,7 @@ cannot_run() { say "$*"; exit 77; }
 bounded() {
   ended=0
   ( sh -c 'ulimit -S -t "$1"; shift; ( exec "$@" 2>&3 ); exit $?' _ "${step_limit:-30}" \
-      "$timeout_cmd" "$((${step_limit:-30} * 5))" "$@" 2> /dev/null ) 3>&2 || ended=$?
+      "$timeout_cmd" -k 2 "$((${step_limit:-30} * 5))" "$@" 2> /dev/null ) 3>&2 || ended=$?
   case $ended in 124 | 152) echo "$1: stopped at ${step_limit:-30} s of processor time or five times that on the clock" >&2 ;; esac
   return "$ended"
 }

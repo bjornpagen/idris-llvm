@@ -533,7 +533,8 @@ declRtSym mod sym =
   in case sym of
     RtStart isChk      => declRt mod (if isChk then "idris_rt_start_checked" else "idris_rt_start") lVoid [lPtr, lI32, lPtr] MemWrite True False False
     RtFreeToken        => freeFn "idris_rt_free_token" True []; RtFreeMaybeToken => freeFn "idris_rt_free_maybe_token" False []
-    RtFreeStr          => freeFn "idris_rt_free_str" True []; RtFreeSized => freeFn "idris_rt_free_sized" True [(lI64, "")]
+    RtFreeStr          => declRtFull mod "idris_rt_free_str" lVoid "" [(lPtr, "nonnull align 8")] MemWrite False False ""
+    RtFreeSized        => freeFn "idris_rt_free_sized" True [(lI64, "")]
     RtFramePush        => rt "idris_rt_frame_push" lPtr [lI64]; RtFrameTop => rt "idris_rt_frame_top" lPtr []
     RtFramePop         => rt "idris_rt_frame_pop" lVoid [lI64]; RtFreeSpine => rt "idris_rt_free_spine" lVoid [lPtr, lI64, lI64]
     RtIncCell          => rt "idris_rt_inc_cell" lVoid [lPtr]; RtUnshare => rt "idris_rt_unshare" lVoid [lPtr]

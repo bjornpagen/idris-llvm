@@ -895,14 +895,14 @@ objectMeasurements (Just receiptDir) path fresh names = do
       checksum : String -> Build String
       checksum text = do
         let n = stringByteLength text
+            kLen = stringByteLength key
         Just buf <- newBuffer n | Nothing => throwE (NoSpace n)
+        Just kb <- newBuffer kLen | Nothing => throwE (NoSpace kLen)
         setString buf 0 text
+        setString kb 0 key
         rows <- wholeBuffer buf
+        ks <- wholeBuffer kb
         (_, d) <- withTtcInput $ \_, h => do
-          let kLen = stringByteLength key
-          Just kb <- newBuffer kLen | Nothing => pure ()
-          setString kb 0 key
-          ks <- wholeBuffer kb
           update h ks
           update h rows
         pure (toHex d)

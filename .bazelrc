@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+
+# Bzlmod only (WORKSPACE permanently disabled)
+common --enable_bzlmod
+common --noenable_workspace
+common --enable_platform_specific_config
+common --lockfile_mode=error
+
+# Zero convenience symlinks, zero runfiles symlink forests, zero unresolved symlinks
+build --experimental_convenience_symlinks=ignore
+build --noenable_runfiles
+build --nobuild_runfile_links
+build --noallow_unresolved_symlinks
+build --noexperimental_inprocess_symlink_creation
+
+# Strict action env, network isolation, sibling external repository layout
+build --incompatible_strict_action_env
+build --sandbox_default_allow_network=false
+build --sandbox_fake_hostname=true
+build --sandbox_fake_username=true
+build --experimental_sibling_repository_layout
+
+# Sandbox strategies (never --spawn_strategy=local: prevents shared src/ shadowing)
+build:linux --spawn_strategy=linux-sandbox
+build:linux --experimental_use_hermetic_linux_sandbox
+build:linux --incompatible_sandbox_hermetic_tmp
+build:macos --spawn_strategy=darwin-sandbox
+
+# Explicit deterministic worker budget (never auto-detected from host ncpu)
+build --//bazel/settings:tool_processes=1

@@ -82,8 +82,10 @@ runCases tools budget tmp ((name, dir) :: cases) = do
 
 -- Exit 3 without a declared refusal stays visible in the summary.
 complete : Tools -> Budget -> String -> Expectation -> Step -> IO Outcome
-complete tools budget tmp (Refuse kind msg) res =
-  pure (refusal kind msg res.status !(diagnostic res))
+complete tools budget tmp (Refuse kind msg) res = do
+  if !(exists (tmp ++ "/prog"))
+    then pure (Failed "refusal emitted unexpected executable prog")
+    else pure (refusal kind msg res.status !(diagnostic res))
 complete tools budget tmp expected res = do
   0 <- pure res.status
     | 3 => do line :: _ <- lines <$> diagnostic res | [] => pure (Unsupported "unsupported")

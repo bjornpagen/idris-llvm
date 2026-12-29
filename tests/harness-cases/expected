@@ -19,6 +19,7 @@
 [FAILED] script-exit/run -- exit 9: yes
 [PASSED] script-holds/run
 [FAILED] script-wrong/run -- 1c1 < no --- > yes
+[FAILED] typo-header -- typo-header/Main.idr: unknown contract header key: "mesage"
 [FAILED] unread -- invalid case entries: ["a-file"]
 [FAILED] unsaid-crash -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "")
 [FAILED] unsaid-output -- case input: stdout mismatch (got "20\n", want "")
@@ -27,4 +28,4 @@
 [FAILED] wrong-output -- case input: stdout mismatch (got "25\n", want "20\n")
 [FAILED] wrong-site -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "prog: fatal: Main.idr:16:3: division by zero\n")
 [FAILED] wrong-stream -- case input: stdout mismatch (got "", want "prog: fatal: Main.idr:15:12: division by zero\n")
-suite summary: passed=5 failed=19 unsupported=1 timed_out=2 unrun=1 compiled=1
+suite summary: passed=5 failed=20 unsupported=1 timed_out=2 unrun=1 compiled=1

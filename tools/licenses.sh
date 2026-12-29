@@ -61,7 +61,7 @@ kinds() {
 *.md *.html -- <!-- -->
 *.idr *.ipkg -- --
 *.c *.cc *.mm *.h -- //
-*.sh */run *.py *.txt *.yaml *.toml .gitignore .editorconfig -- #
+*.sh */run *.py *.txt *.yaml *.toml .gitignore .editorconfig BUILD.bazel MODULE.bazel *.bzl .bazelrc -- #
 EOF
 }
 
