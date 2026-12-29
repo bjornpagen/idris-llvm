@@ -415,9 +415,6 @@ newSTWorklist {e} {k} bound = do
   bs <- newSTBitSet cap
   pure (MkSTWorklist (denseSpace {end = e} {k}) cap stk bs)
 
-export worklistPending : STWorklist k s -> ST s Nat
-worklistPending (MkSTWorklist _ _ stk _) = lenSTVec stk
-
 export pushWorklist : STWorklist k s -> k -> ST s EnqueueResult
 pushWorklist (MkSTWorklist sp cap stk bs) x =
   let ord = slotOrd sp x

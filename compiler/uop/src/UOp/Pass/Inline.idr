@@ -44,7 +44,6 @@ record ConstructorPlan (0 imports : RustRegistry) (0 roots : List1 FnId) where
   origins : SM.SortedMap FnId SpecOrigin
   conOrigins : SM.SortedMap FnId (SM.SortedMap UOpId OrigConId)
   spentSpecs : SpecCache
-  newSpecs : Nat
 
 0 LegalOp : OpClass -> Type
 LegalOp HardBlocked = Void
@@ -472,7 +471,7 @@ refine cfg (S left) pinned plan = do
   (q, more) <- planWorkersWith Planned cfg plan.origins round.cons plan.spentSpecs round.program
                   (observeCalls (programModule round.program)) (callsGraph (programModule round.program)) ok round.entries
   let notes = round.notes ++ more
-  if q.newSpecs == 0 && round.novel == 0 && q.stats.specsCreated == 0
+  if round.novel == 0 && q.stats.specsCreated == 0
     then Right (Settled q.program q.linked q.entries (combineInlineStats round.counts q.stats) notes round.residual zeroRes)
     else do
       out <- refine cfg left (round.promised, round.spent) q

@@ -203,7 +203,7 @@ simplifyST st original n =
             res = \u => fromMaybe u (lookup u pairs)
         case trySimplifyPureWith ty get res n of
           SimpNone => case st.rules of
-            Optimizing _ _ => pure (Right (if floatingRecipe n then maybe SimpNone SimpRecipe (tryPeepNodeWith get res get original n) else SimpNone))
+            Optimizing _ _ => pure (Right (if floatingRecipe n then maybe SimpNone SimpRecipe (tryPeepNodeWith res get original n) else SimpNone))
             _ => pure (Right SimpNone)
           simple => pure (Right simple)
 

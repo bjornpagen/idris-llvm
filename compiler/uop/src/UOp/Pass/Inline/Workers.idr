@@ -177,7 +177,7 @@ record Planner (0 s : Type) (rows : ConstructorRows) (env : TypeEnv) where
   promised  : VisitedView FnId s
   consumers : STMap FnId s (Maybe (List (ConsumerSlot rows)))
   emit      : STRef s (SpecCache, List FnGraph, Bound Functions, InlineStats,
-                       SM.SortedMap FnId SpecOrigin, SM.SortedMap FnId (SM.SortedMap UOpId OrigConId), Nat)
+                       SM.SortedMap FnId SpecOrigin, SM.SortedMap FnId (SM.SortedMap UOpId OrigConId))
   optNotes  : OptNoteLog s
   error     : STRef s (Maybe InlineFailure)
 
@@ -250,13 +250,13 @@ requestSpec : Planner s rows env -> FnGraph -> List (ParamArg rows env) -> ST s 
 requestSpec st body args = do
   let slotOps = map argOpening args
   True <- pure (any isJust slotOps) | False => pure Nothing
-  (sel, ws, end, sts, origs, conMap, nov) <- readSTRef st.emit
+  (sel, ws, end, sts, origs, conMap) <- readSTRef st.emit
   let calOrigin = fromMaybe (baseOrigin body) (SM.lookup body.fnId origs)
       newPat = mergeSpecPatPositional calOrigin.pat calOrigin.slotPaths slotOps
       key = (calOrigin.origFn, newPat)
   case SM.lookup key sel of
     Just (LiveSpec w) => pure (Just w)
-    prior => do
+    _ => do
       let (fn, next) = allot end
           calCons = fromMaybe SM.empty (SM.lookup body.fnId conMap)
       Right (made, madeCons) <- specializeST fn (st.nameFor fn) body args calCons
@@ -266,7 +266,7 @@ requestSpec st body args = do
       if not !(keepsPromises st body f) then pure Nothing
         else do
           writeSTRef st.emit (SM.insert key (LiveSpec fn) sel, f :: ws, next, { specsCreated $= S } sts,
-                              SM.insert fn newOrigin origs, SM.insert fn carriedCons conMap, maybe (S nov) (const nov) prior)
+                              SM.insert fn newOrigin origs, SM.insert fn carriedCons conMap)
           pure (Just fn)
 
 planBody : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> CallEdges s m -> STRef s Bool ->
@@ -276,7 +276,7 @@ planBody st edges editedRef held = do
   False <- pure (null !(calleesST edges f.fnId) || isGpuKernelFn f) | True => pure held
   -- New workers have fresh identities. Original constructor sites stay
   -- fixed during this sweep, and a call can never be one of those sites.
-  (_, _, _, _, known, sites, _) <- readSTRef st.emit
+  (_, _, _, _, known, sites) <- readSTRef st.emit
   Just callerCons <- pure (SM.lookup f.fnId sites) | Nothing => pure held
   False <- pure (null callerCons) | True => pure held
   scope <- indexScope f
@@ -296,9 +296,9 @@ planBody st edges editedRef held = do
   True <- readSTRef changed | False => pure held
   writeSTRef editedRef True
   ns <- mapListST (\n => lookupNatMapOr scope.nodes n.nodeId n) f.nodes
-  (sel, ws, end, sts, origs, conMap, nov) <- readSTRef st.emit
+  (sel, ws, end, sts, origs, conMap) <- readSTRef st.emit
   let MkCompactedMap c carried = compactInlineMap callerCons ({ nodes := ns } f)
-  writeSTRef st.emit (sel, ws, end, sts, origs, SM.insert f.fnId carried conMap, nov)
+  writeSTRef st.emit (sel, ws, end, sts, origs, SM.insert f.fnId carried conMap)
   pure (fresh c)
 
 -- Supply the private plan constructor at the call site. The only changed
@@ -307,7 +307,7 @@ export
 planWorkersWith : ((q : Program PhPostDefunc imports) -> LinkedProof PhPostDefunc imports (programModule q) ->
                    (0 pinned : q.roots = roots) -> ConstructorRows -> InlineStats -> Bound Functions ->
                    List FnId -> SM.SortedMap FnId SpecOrigin -> SM.SortedMap FnId (SM.SortedMap UOpId OrigConId) ->
-                   SpecCache -> Nat -> plan) ->
+                   SpecCache -> plan) ->
                   OptNotesConfig -> SM.SortedMap FnId SpecOrigin ->
                   SM.SortedMap FnId (SM.SortedMap UOpId OrigConId) -> SpecCache ->
                   (p : Program PhPostDefunc imports) -> (demands : Demands) ->
@@ -328,15 +328,15 @@ planWorkersWith make cfg priorOrigins priorCons priorSpecs p demands observed va
     err <- newSTRef (the (Maybe InlineFailure) Nothing)
     let current = factsFrom Nothing m.nextFn targets
     st <- pure (Search {rows} {env = moduleTypeEnvOf m} label current promised !(newSTTable m.nextFn)
-      !(newSTRef (map (carrySpec current) priorSpecs, [], m.nextFn, emptyInlineStats, priorOrigins, priorCons, 0)) !(newOptNoteLog cfg) err)
+      !(newSTRef (map (carrySpec current) priorSpecs, [], m.nextFn, emptyInlineStats, priorOrigins, priorCons)) !(newOptNoteLog cfg) err)
     editedRef <- newSTRef False
     bodies <- mapListST (planBody st edges editedRef) p.bodies
     Nothing <- readSTRef err | Just e => pure (Left e)
-    (specs, ws, end, stats, origins, conMap, nov) <- readSTRef st.emit
+    (specs, ws, end, stats, origins, conMap) <- readSTRef st.emit
     anyEdited <- readSTRef editedRef
-    if nov == 0 && not anyEdited
-      then pure (Right (make p valid pinned rows stats m.nextFn fixed origins conMap specs 0, !(readOptNotesST st.optNotes)))
+    if not anyEdited
+      then pure (Right (make p valid pinned rows stats m.nextFn fixed origins conMap specs, !(readOptNotesST st.optNotes)))
       else do
         let updated = bodies ++ map fresh (reverse ws)
         Right ok' <- pure (linkProgram (withBodies p end updated)) | Left e => pure (Left (PlanFailure e))
-        pure (Right (make (withBodies p end updated) ok' pinned rows stats m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))))
+        pure (Right (make (withBodies p end updated) ok' pinned rows stats m.nextFn fixed origins conMap specs, !(readOptNotesST st.optNotes))))

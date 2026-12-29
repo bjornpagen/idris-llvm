@@ -51,7 +51,7 @@ meaning x (PBin op t e f) = do
   foldAlu op t [a,b]
 
 replacementOf : UOpNode -> List UOpNode -> Maybe PeepExpr
-replacementOf n known = tryPeepNodeWith node id node n n
+replacementOf n known = tryPeepNodeWith id node n n
   where
     node : UOpId -> Maybe UOpNode
     node u = find (\n => n.nodeId == u) known

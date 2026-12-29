@@ -299,8 +299,8 @@ widenBit g w s x y t f = do
          (op == AluShrU && one == Just (b, Unsigned, cast (minus (widthBits b) 1))))
   pure (PCast CastZExt (TInt w s) (PVar v))
 
-public export tryPeepNodeWith : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> (UOpId -> Maybe UOpNode) -> UOpNode -> UOpNode -> Maybe PeepExpr
-tryPeepNodeWith gO res g ndOrig nd = case (nd.instr, nd.ty, nd.src) of
+public export tryPeepNodeWith : (UOpId -> UOpId) -> (UOpId -> Maybe UOpNode) -> UOpNode -> UOpNode -> Maybe PeepExpr
+tryPeepNodeWith res g ndOrig nd = case (nd.instr, nd.ty, nd.src) of
   (InstAlu op, TInt w s, [x, y]) => integerRecipe g w s op x y <|>
     if op == AluOr then tryBitMaskSelect g nd.ty x y else do
       guard (aluRequiresNonZero op)
@@ -329,7 +329,7 @@ tryPeepNodeWith gO res g ndOrig nd = case (nd.instr, nd.ty, nd.src) of
     guard ((cmp == AluEq || cmp == AluNe) && ndOrig.instr == nd.instr && ndOrig.ty == TBool)
     [oa,ob] <- pure ndOrig.src | _ => Nothing
     let eqZ = cmp == AluEq
-    e <- tryDivisible gO res eqZ oa ob <|> tryDivisible gO res eqZ ob oa
+    e <- tryDivisible g res eqZ oa ob <|> tryDivisible g res eqZ ob oa
     let x = res oa; y = res ob
     guard ((x == a && y == b) || (x == b && y == a))
     pure e

@@ -431,26 +431,14 @@ trySimplifyPureWith getTy getNd resolve nd = case (nd.instr, nd.src) of
       (AluNot, TBool, InstAlu cmp, [a, b]) =>
         let ra = resolve a
             rb = resolve b
-            okSign : AluOp -> Bool = \c => case c of
-              AluEq => isScrut ra; AluNe => isScrut ra
-              AluSLt => hasIntSign Signed ra; AluSLe => hasIntSign Signed ra
-              AluULt => hasIntSign Unsigned ra; AluULe => hasIntSign Unsigned ra
-              _ => False
-            negCmp : AluOp -> Maybe (AluOp, List UOpId) = \c => case c of
-              AluEq => Just (AluNe, [ra, rb]); AluNe => Just (AluEq, [ra, rb])
-              AluSLt => Just (AluSLe, [rb, ra]); AluSLe => Just (AluSLt, [rb, ra])
-              AluULt => Just (AluULe, [rb, ra]); AluULe => Just (AluULt, [rb, ra])
-              _ => Nothing
-        in if okSign cmp && getTy ra == getTy rb
-             then case negCmp cmp of
-               Just (AluNe, xs)  => SimpRewriteNode (InstAlu AluNe) xs
-               Just (AluEq, xs)  => SimpRewriteNode (InstAlu AluEq) xs
-               Just (AluSLe, xs) => SimpRewriteNode (InstAlu AluSLe) xs
-               Just (AluSLt, xs) => SimpRewriteNode (InstAlu AluSLt) xs
-               Just (AluULe, xs) => SimpRewriteNode (InstAlu AluULe) xs
-               Just (AluULt, xs) => SimpRewriteNode (InstAlu AluULt) xs
-               _ => SimpNone
-             else SimpNone
+        in if getTy ra /= getTy rb then SimpNone else case cmp of
+             AluEq  => if isScrut ra             then SimpRewriteNode (InstAlu AluNe)  [ra, rb] else SimpNone
+             AluNe  => if isScrut ra             then SimpRewriteNode (InstAlu AluEq)  [ra, rb] else SimpNone
+             AluSLt => if hasIntSign Signed ra   then SimpRewriteNode (InstAlu AluSLe) [rb, ra] else SimpNone
+             AluSLe => if hasIntSign Signed ra   then SimpRewriteNode (InstAlu AluSLt) [rb, ra] else SimpNone
+             AluULt => if hasIntSign Unsigned ra then SimpRewriteNode (InstAlu AluULe) [rb, ra] else SimpNone
+             AluULe => if hasIntSign Unsigned ra then SimpRewriteNode (InstAlu AluULt) [rb, ra] else SimpNone
+             _ => SimpNone
       _ => SimpNone
 
     tryBinAlu : AluOp -> UOpId -> UOpId -> Maybe ConstVal -> Maybe ConstVal -> SimplifyOutcome
