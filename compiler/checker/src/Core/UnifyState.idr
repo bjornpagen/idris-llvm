@@ -309,6 +309,9 @@ initUState = MkUState
   , ambientVars = IntMap.empty
   }
 
+export
+data UST : Type where
+
 ||| Current monotonic solver epoch used to bind solution tickets.
 export
 currentEpoch : {auto u : Ref UST UState} -> Core Int
@@ -318,9 +321,6 @@ currentEpoch = epoch <$> get UST
 export
 bumpEpoch : {auto u : Ref UST UState} -> Core ()
 bumpEpoch = update UST { epoch $= (+ 1) }
-
-export
-data UST : Type where
 
 -- Elaborators which we need to try again later, because we didn't have
 -- enough type information to elaborate successfully yet, live in a cell of
