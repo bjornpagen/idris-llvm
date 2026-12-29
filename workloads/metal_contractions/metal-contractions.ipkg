@@ -9,7 +9,7 @@ brief = "Checked UOp contraction workload emitter for Apple Metal"
 
 builddir = "build/ttc"
 outputdir = "build/exec"
-depends = base, idris-llvm-foundation, idris-llvm-pipeline, idris-llvm-emit, idris-llvm-device, idris-array-device
+depends = base, idris-array, idris-llvm-foundation, idris-llvm-pipeline, idris-llvm-emit, idris-llvm-device, idris-array-device
 main = EmitContractions
 executable = EmitContractions
 opts = "--total"

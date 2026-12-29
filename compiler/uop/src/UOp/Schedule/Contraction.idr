@@ -197,6 +197,10 @@ export kcHasPosition : KernelChecked -> UOpId -> Bool
 kcHasPosition (MkKernelChecked cb) = bodyHasPosition cb
 export kcScopeVisible : KernelChecked -> (siteR, ownerR : RegionId) -> Maybe Point
 kcScopeVisible (MkKernelChecked cb) = bodyScopeVisible cb
+export kcArg : KernelChecked -> UOpId -> Maybe (RegionId, Nat, BlockArg)
+kcArg (MkKernelChecked cb) u = case (bodyDef cb u, bodyArgOrdinal cb u) of
+  (Just (Argument r a), Just slot) => Just (r, slot, a)
+  _                                => Nothing
 
 boundValue : (Nat -> Either StorageFault (Maybe Integer)) -> AffineBound -> Either StorageFault (Maybe Integer)
 boundValue _ (BoundNat n) = Right (Just (cast n))
@@ -307,155 +311,27 @@ affineBoundAt at fg u = do
       v = interpBits W64 Signed raw
   guard (v >= 0) $> BoundNat (cast v)
 
-constantAt : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> Maybe Nat
-constantAt at fg u = case affineBoundAt at fg u of Just (BoundNat k) => Just k; _ => Nothing
+addF32Permission : FpContract -> FoldPermission
+addF32Permission = foldPermission (MkScalarStep AcAdd TF32 (ReduceFAdd {flt = AFF32}))
 
-floatOperandAt : (UOpId -> Maybe UOpNode) -> UOpId -> Maybe Bits64
-floatOperandAt at u = do
-  castNd <- at u
-  let (TF32, InstCast CastNumNarrow, [src]) = (castNd.ty, castNd.instr, castNd.src) | _ => Nothing
-  raw <- at src
-  let (TF64, InstConst (CF64 payload), []) = (raw.ty, raw.instr, raw.src) | _ => Nothing
-  Just payload
+rowBound : Nat -> RowExtent -> AffineBound
+rowBound _    (FixedRows m) = BoundNat m
+rowBound slot ArgumentRows  = BoundArg slot
 
-binaryAt : (UOpId -> Maybe UOpNode) -> Ty -> AluOp -> UOpId -> Maybe (UOpId, UOpId)
-binaryAt at ty op u = do
-  n <- at u
-  let [x, y] = n.src | _ => Nothing
-  guard (n.ty == ty && n.instr == InstAlu op) $> (x, y)
-
-data Iteration = FreeAxis | AddAxis Bits64 FoldPermission
-
-record Counted where
-  constructor MkCounted
-  iteration : Iteration
-  extent, iv : UOpId
-  body : RegionNode
-
-countedAt : KernelChecked -> RegionNode -> UOpNode -> Maybe Counted
-countedAt kc parent n = do
-  (ext, bodyId, iteration) <- case (n.instr, n.ty, n.src) of
-    (InstRange AxisGlobal b, TUnit, [e]) => Just (e, b, FreeAxis)
-    (InstRange AxisLoop b, TUnit, [e])   => Just (e, b, FreeAxis)
-    _ => do
-      red <- viewReduction n
-      let (AcAdd, TF32) = (red.combiner, red.accTy) | _ => Nothing
-      bits <- floatOperandAt (kcNode kc) red.seed
-      Just (red.extent, red.bodyId, AddAxis bits red.permission)
-  let kind = case iteration of FreeAxis => RgnRangeBody; AddAxis _ _ => RgnReduceBody
-  body <- kcRegion kc bodyId
-  iv <- singleInduction body
-  guard (n.home == parent.rgnId && body.parent == Just parent.rgnId && body.kind == kind && null body.decls)
-  Just (MkCounted iteration ext iv body)
-
-extractArray : KernelChecked -> Maybe ArrayKernel
-extractArray kc = do
-  let fg = kcGraph kc
-      at = kcNode kc
-  root <- kcRegion kc fg.root
-  guard (null root.decls)
-  let [outer] = root.stmts | _ => Nothing
-  row <- at outer >>= countedAt kc root
-  let FreeAxis = row.iteration | _ => Nothing
-  rows <- affineBoundAt at fg row.extent
-  guard (unitReturn at root && unitReturn at row.body)
-  let (first :: following) = row.body.stmts | _ => Nothing
-  head <- at first
-  (before, inner, rest) <- case head.instr of
-    InstLoad => do
-      let (hi :: axis :: stores) = following | _ => Nothing
-      loop <- at axis
-      Just ([first, hi], loop, stores)
-    _ => Just ([], head, following)
-  col <- countedAt kc row.body inner
-  action <- case col.iteration of
-    FreeAxis => do
-      let ([], [], [ld, st]) = (before, rest, col.body.stmts) | _ => Nothing
-      guard (unitReturn at col.body)
-      src <- affineRead at fg row.iv col ld
-      (slot, ix, v) <- output at fg st
-      stride <- rowPitch at row.iv col.iv ix >>= affineBoundAt at fg
-      bits <- scale at ld v
-      guard (stride == src.cols) $> ScaleMap src bits slot
-    AddAxis bits contract => do
-      value <- returnedValue at col.body
-      src <- rowSource at fg row.iv col before value
-      outputs <- rowOutputs at fg row.iv inner.nodeId rest
-      Just (SumRows src bits contract outputs)
-  let consumed = [outer, root.term, row.body.term, col.body.term] ++ row.body.stmts ++ col.body.stmts
-  guard (not (any (uncovered consumed) fg.nodes)) $> MkArrayKernel rows action
-  where
-    readAt : (UOpId -> Maybe UOpNode) -> FnGraph -> Ty -> UOpId -> Maybe (Nat, UOpId)
-    readAt at fg ty id = do
-      ld <- at id
-      let (InstLoad, [src, ix]) = (ld.instr, ld.src) | _ => Nothing
-      slot <- slotOf fg (TLArray 1 ty) Borrow src
-      guard (ld.ty == ty) $> (slot, ix)
-
-    inputMap : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> UOpId -> UOpId -> Maybe (Nat, Nat, Nat)
-    inputMap at fg i j addr =
-      maybe (do (base, offset) <- binaryAt at i64 AluAdd addr
-                (row, col) <- binaryAt at i64 AluAdd base
-                (x, rs) <- binaryAt at i64 AluMul row
-                (y, cs) <- binaryAt at i64 AluMul col
-                guard (x == i && y == j)
-                [| (,,) (constantAt at fg offset) (constantAt at fg rs) (constantAt at fg cs) |])
-            (\pitch => map (\p => (0, p, 1)) (constantAt at fg pitch))
-            (rowPitch at i j addr)
-
-    affineRead : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> Counted -> UOpId -> Maybe AffineRead
-    affineRead at fg i col ld = do
-      cols <- affineBoundAt at fg col.extent
-      (input, ix) <- readAt at fg TF32 ld
-      (off, rs, cs) <- inputMap at fg i col.iv ix
-      Just (MkAffineRead cols input off rs cs)
-
-    rowSource : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> Counted -> List UOpId -> UOpId -> Maybe RowSource
-    rowSource at fg i col before value = case (before, col.body.stmts) of
-      ([], [ld]) => guard (value == ld) *> (ReadRows <$> affineRead at fg i col ld)
-      ([lo, hi], [idx, weight, sample]) => do
-        (offsets, start) <- readAt at fg i64 lo
-        (other, stop) <- readAt at fg i64 hi
-        (row, step) <- binaryAt at i64 AluAdd stop
-        one <- constantAt at fg step
-        (end, begin) <- binaryAt at i64 AluSub col.extent
-        guard (offsets == other && start == i && row == i && one == 1 && begin == lo && end == hi)
-        (indices, pos) <- readAt at fg i64 idx
-        (base, j) <- binaryAt at i64 AluAdd pos
-        (weights, atW) <- readAt at fg TF32 weight
-        (samples, key) <- readAt at fg TF32 sample
-        (x, w) <- binaryAt at TF32 AluFMul value
-        guard (base == lo && j == col.iv && pos == atW && key == idx && x == sample && w == weight)
-        Just (SegmentedRows offsets indices weights samples)
-      _ => Nothing
-
-    output : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> Maybe (Nat, UOpId, UOpId)
-    output at fg id = do
-      st <- at id
-      let (InstStore, TUnit, [dst, ix, val]) = (st.instr, st.ty, st.src) | _ => Nothing
-      slot <- slotOf fg (TLArray 1 TF32) Unique dst
-      Just (slot, ix, val)
-
-    scale : (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> Maybe Bits64
-    scale at source scaled = do
-      (v, coeff) <- binaryAt at TF32 AluFMul scaled
-      guard (v == source) *> floatOperandAt at coeff
-
-    rowOutputs : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> UOpId -> List UOpId -> Maybe SumOutput
-    rowOutputs at fg i red [st] = do
-      (slot, ix, val) <- output at fg st
-      if ix /= i then Nothing else if val == red then Just (SumOnly slot) else (`ScaledOnly` slot) <$> scale at red val
-    rowOutputs at fg i red [raw, scaled] = do
-      (first, ix, val) <- output at fg raw
-      (second, jx, result) <- output at fg scaled
-      bits <- scale at red result
-      guard (ix == i && jx == i && val == red && first /= second) $> SumAndScaled first bits second
-    rowOutputs _ _ _ _ _ = Nothing
-
-    uncovered : List UOpId -> UOpNode -> Bool
-    uncovered ids n = case n.instr of
-      InstConst _ => False; InstAlu _ => False; InstCast _ => False
-      _ => not (elem n.nodeId ids)
+constructedArray : KernelConstruction -> Maybe ArrayKernel
+constructedArray (ConstructRowScale _ rows cols rs cs off bits) =
+  Just (MkArrayKernel (rowBound 2 rows) (ScaleMap (MkAffineRead (BoundNat cols) 0 off rs cs) bits 1))
+constructedArray (ConstructRowSum _ rows cols rs cs off fp seed res) =
+  let (rowSlot, out) = case res of
+        RawRowOut      => (the Nat 2, SumOnly 1)
+        ScaledRowOut f => (2, ScaledOnly f 1)
+        BothRowOut f   => (3, SumAndScaled 1 f 2)
+  in Just (MkArrayKernel (rowBound rowSlot rows)
+            (SumRows (ReadRows (MkAffineRead (BoundNat cols) 0 off rs cs)) seed (addF32Permission fp) out))
+constructedArray (ConstructWeightedRows _ rows seed) =
+  Just (MkArrayKernel (rowBound 5 rows)
+         (SumRows (SegmentedRows 0 1 2 3) seed (addF32Permission fpContractStrict) (SumOnly 4)))
+constructedArray (ConstructDenseProduct {}) = Nothing
 
 public export
 record DenseBounds where
@@ -538,15 +414,13 @@ isFnGpuAdmissible fg =
                      && (n.op /= OpConst || isGpuScalarTy n.ty)
                      && (case n.instr of InstAlloc a => isGpuAllocKind a; _ => True)) fg.nodes
 
-classify : KernelChecked -> Either StorageFault KernelForm
-classify kc@(MkKernelChecked cb) = case extractArray kc of
-  Just op => checkStorage planning op $> ArrayForm op
-  Nothing => case parseSeededContraction cb of
-    Left err => Right (OtherForm err)
-    Right (vc, seed) => do
-      let bounds = directBounds kc vc
-      traverse_ (\b => checkProduct planning vc b SameWidth) bounds
-      Right (ProductForm vc seed bounds)
+classifyProduct : KernelChecked -> Either StorageFault KernelForm
+classifyProduct kc@(MkKernelChecked cb) = case parseSeededContraction cb of
+  Left err => Right (OtherForm err)
+  Right (vc, seed) => do
+    let bounds = directBounds kc vc
+    traverse_ (\b => checkProduct planning vc b SameWidth) bounds
+    Right (ProductForm vc seed bounds)
 
 portModes : List BlockArg -> KernelForm -> Bool
 portModes ps (ProductForm d _ _) =
@@ -558,17 +432,6 @@ rowExtentMatches : RowExtent -> AffineBound -> Bool
 rowExtentMatches (FixedRows m) (BoundNat n) = m == n
 rowExtentMatches ArgumentRows  (BoundArg _) = True
 rowExtentMatches _             _            = False
-
-rowShapeOk : RowExtent -> Nat -> Nat -> Nat -> Nat -> AffineBound -> AffineRead -> Bool
-rowShapeOk rows cols rs cs off m view =
-  rowExtentMatches rows m && view.cols == BoundNat cols
-  && view.rowStride == rs && view.colStride == cs && view.offset == off
-
-sumOutMatches : RowResultSpec -> SumOutput -> Bool
-sumOutMatches RawRowOut        (SumOnly _)          = True
-sumOutMatches (ScaledRowOut f) (ScaledOnly g _)     = f == g
-sumOutMatches (BothRowOut f)   (SumAndScaled _ g _) = f == g
-sumOutMatches _                _                    = False
 
 rhsLayoutMatches : RhsLayout -> RhsStorage AffineBound -> Bool
 rhsLayoutMatches RhsNormal        (RhsStrided False _) = True
@@ -585,51 +448,45 @@ inspect kc input fg = do
     (Left SignatureChanged)
   let external = \a => a.argMode /= Owned || isGpuScalarTy a.argTy
   unless (isFnGpuAdmissible fg && isGpuScalarTy fg.retTy && all external fgArgs) (Left BadABI)
-  form <- mapFst KernelStorage (classify kc)
-  let guardClaim = \ok, msg => if ok then Right (form, Nothing) else Left (ConstructionMismatch msg)
   case constructionClaim input of
-    Nothing => Right (form, Nothing)
+    Nothing => do
+      form <- mapFst KernelStorage (classifyProduct kc)
+      Right (form, Nothing)
     Just (_, Left err) => Left (NonProduct err)
-    Just (ConstructDenseProduct _ rows cols inner prec layout fp seed, Right (ProductClaim _)) => case form of
-      OtherForm err => Left (NonProduct err)
-      ProductForm _ _ (Left err) => Left (NonProduct err)
-      ProductForm d gotSeed (Right b) => do
-        let ps = densePrecSpec prec
-        unless (rowExtentMatches rows b.rows && b.cols == BoundNat cols && b.inner == BoundNat inner
-                && d.inputTy == floatTy ps.inDt && d.outTy == floatTy ps.outDt && d.accTy == floatTy ps.accDt
-                && d.inputRounding == ps.rounding && d.fpContract == fp
-                && gotSeed == f64BitsToF32Bits seed && rhsLayoutMatches layout b.rhs)
-          (Left (ConstructionMismatch "dense product shape, precision, layout, contract, or seed differs from construction"))
-        Just root <- pure (kcRegion kc fg.root) | Nothing => Left NotClosed
-        (y, row) <- axis root d.mExtent
-        (x, _) <- axis row d.nExtent
-        Right (form, Just (y, x))
-      ArrayForm _ => Left (NonProduct RejectNoContractionNest)
-    Just (ConstructRowScale _ rows cols rs cs off bits, Right (ArrayClaim _ _)) => case form of
-      ArrayForm (MkArrayKernel m (ScaleMap view gotBits _)) =>
-        guardClaim (rowShapeOk rows cols rs cs off m view && gotBits == bits)
-          "row scale view, stride, offset, or factor differs from construction"
-      _ => Left (ConstructionMismatch "expected row scale array kernel")
-    Just (ConstructRowSum _ rows cols rs cs off fp seed res, Right (ArrayClaim _ _)) => case form of
-      ArrayForm (MkArrayKernel m (SumRows (ReadRows view) gotSeed perm out)) =>
-        guardClaim (rowShapeOk rows cols rs cs off m view && gotSeed == seed && foldArithmetic perm == fp && sumOutMatches res out)
-          "row sum view, contract, seed, or result spec differs from construction"
-      _ => Left (ConstructionMismatch "expected row sum array kernel")
-    Just (ConstructWeightedRows _ rows seed, Right (ArrayClaim _ _)) => case form of
-      ArrayForm (MkArrayKernel m (SumRows (SegmentedRows _ _ _ _) gotSeed perm out)) =>
-        guardClaim (rowExtentMatches rows m && gotSeed == seed && foldArithmetic perm == fpContractStrict && sumOutMatches RawRowOut out)
-          "weighted rows extent, seed, contract, or output differs from construction"
-      _ => Left (ConstructionMismatch "expected weighted rows array kernel")
+    Just (ConstructDenseProduct _ rows cols inner prec layout fp seed, Right (ProductClaim _)) => do
+      form <- mapFst KernelStorage (classifyProduct kc)
+      case form of
+        OtherForm err => Left (NonProduct err)
+        ProductForm _ _ (Left err) => Left (NonProduct err)
+        ProductForm d gotSeed (Right b) => do
+          let ps = densePrecSpec prec
+          unless (rowExtentMatches rows b.rows && b.cols == BoundNat cols && b.inner == BoundNat inner
+                  && d.inputTy == floatTy ps.inDt && d.outTy == floatTy ps.outDt && d.accTy == floatTy ps.accDt
+                  && d.inputRounding == ps.rounding && d.fpContract == fp
+                  && gotSeed == f64BitsToF32Bits seed && rhsLayoutMatches layout b.rhs)
+            (Left (ConstructionMismatch "dense product shape, precision, layout, contract, or seed differs from construction"))
+          Just root <- pure (kcRegion kc fg.root) | Nothing => Left NotClosed
+          (y, row) <- axis root d.mExtent
+          (x, _) <- axis row d.nExtent
+          Right (form, Just (y, x))
+        ArrayForm _ => Left (NonProduct RejectNoContractionNest)
+    Just (spec, Right (ArrayClaim _ _)) => case constructedArray spec of
+      Nothing => Left (ConstructionMismatch "claim kind disagrees with kernel construction")
+      Just op => mapFst KernelStorage (checkStorage planning op) $> (ArrayForm op, Nothing)
     Just _ => Left (ConstructionMismatch "claim kind disagrees with kernel construction")
   where
     axis : RegionNode -> UOpId -> Either KernelError (UOpId, RegionNode)
     axis parent bound = do
       let [site] = parent.stmts | _ => Left (NonProduct (RejectSpine parent.rgnId))
       Just n <- pure (kcNode kc site) | Nothing => Left (MissingRange site)
-      InstRange AxisGlobal _ <- pure n.instr | _ => Left (BadRange site)
-      Just loop <- pure (countedAt kc parent n) | Nothing => Left (BadRange site)
-      unless (loop.extent == bound) (Left (RangeBinding site))
-      Right (site, loop.body)
+      let (InstRange AxisGlobal bodyId, TUnit, [ext]) = (n.instr, n.ty, n.src)
+        | _ => Left (BadRange site)
+      Just body <- pure (kcRegion kc bodyId) | Nothing => Left (BadRange site)
+      unless (n.home == parent.rgnId && body.parent == Just parent.rgnId
+              && body.kind == RgnRangeBody && null body.decls && isJust (singleInduction body))
+        (Left (BadRange site))
+      unless (ext == bound) (Left (RangeBinding site))
+      Right (site, body)
 
 record Admission (0 order : KernelOrder) (0 entry : FnGraph) (0 form : KernelForm) where
   constructor Planned

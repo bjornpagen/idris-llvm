@@ -85,15 +85,6 @@ Show LegalErr where
   show ErrGridSpinForbidden              = "cross-block grid spin wait forbidden (unscheduled blocks cannot progress)"
   show ErrUnboundGrid                    = "launch requires a bound nonempty grid"
 
-||| Exact 2D warp participation rule: a 2D block `(bx, by)` has uniform 32-lane
-||| warps iff `bx` is a multiple of 32 OR `bx` divides 32 with `bx * by` a multiple of 32.
-public export
-warpDivisible2D : (warp, bx, by : Nat) -> Bool
-warpDivisible2D warp bx by =
-  warp > 0 && bx > 0 && by > 0
-  && natMod (bx * by) warp == 0
-  && (natMod bx warp == 0 || natMod warp bx == 0)
-
 ||| Multi-stage (`stages >= 2`) aligned shared-memory ring buffer layout.
 public export
 record RingLayout where

@@ -3,6 +3,7 @@
 ||| Check each selected contraction and request its exact GPUP image.
 module EmitContractions
 
+import Array as Arr
 import Array.Device
 import Array.Device.Graph
 import Data.Bits
@@ -18,6 +19,7 @@ import System.File
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Delivery
+import UOp.Emit.GpuBatch
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal
 import UOp.ExtSym
@@ -1294,3 +1296,55 @@ main inputs dir = do
     when r.isF16MmaOut (putStrLn ("  [wave0-mma-acc] " ++ (artifactSpec r.plan.image).name ++ ": " ++ r.note))
     for_ r.diagNote (\msg => putStrLn ("  [non-MMA] " ++ msg))
   pure (map (.plan) (live ++ unrun))
+
+-- Production GPUCC column-batch attachment (HQ 05:11 UTC): builds the six
+-- aligned arguments (including `IndexArg W32` snapshots for indirect `Gather`
+-- loads from `isZeroInt`/`intWidth`), emits the checked M2 Max Metal kernel,
+-- and commits decoded physical results strictly through A5's checked editor.
+export
+batchLaunchArgs : ColumnBatch -> List LaunchArg
+batchLaunchArgs batch =
+  let inBytes  = (batch.defCount + 1) * 4
+      outBytes = batch.defCount * 4
+      arrI     = TLArray 1 i32T
+      toNatVec = Arr.mapArray (\x => cast {to = Nat} (max 0 x))
+  in [ BufferArg 0 ParamReadOnly arrI inBytes
+     , BufferArg 1 ParamReadOnly arrI inBytes
+     , IndexArg W32 2 (toNatVec batch.lhsRow)
+     , IndexArg W32 3 (toNatVec batch.rhsRow)
+     , BufferArg 4 ParamReadOnly arrI inBytes
+     , BufferArg 5 ParamWriteOnly arrI outBytes ]
+
+export
+prepareAddZeroBatch :
+  Inputs -> Bits64 -> (m : UIRModule) -> LinkedProof PhPostArrays noImports m ->
+  IO (Either String (ColumnBatch, RequiredPlan))
+prepareAddZeroBatch inputs rev m lp = case extractLinkedColumnBatch rev lp of
+  Left err => pure (Left (show err))
+  Right batch => do
+    let order = Grid (ProfMetal MetalM2) ReqElement fpContractStrict
+        ksrc  = generalKernel (addZeroBatchGraph batch.defCount)
+    Right (Element src rights) <- translateKernelSource inputs.constructed inputs.incoming order ksrc
+      | Left err => pure (Left err)
+    pure $ do
+      Element kernel issued <- mapFst show (verifySource order ksrc src (fst rights) (snd rights))
+      Element spec selected <- mapFst show (planGpuKernel (ProfMetal MetalM2) ReqElement kernel fpContractStrict (snd issued))
+      ready <- mapFst show (bindLaunch spec (batchLaunchArgs batch))
+      Element image exact <- mapFst show (authorizeLaunch ready)
+      code <- mapFst show (emitMetal {p = ProfMetal MetalM2} [image])
+      let plan = Require MetalM2 src (canonicalOf (snd rights)) kernel (snd (snd (fst issued))) spec (fst selected) ready image exact code
+      Right (batch, plan)
+
+export
+commitPhysicalAddZeroBatch :
+  (m : UIRModule) -> LinkedProof PhPostArrays noImports m ->
+  ExpectedDispatchJob -> PhysicalDispatchReceipt -> ColumnBatch -> List Int32 ->
+  Either String (out : UIRModule ** LinkedProof PhPostArrays noImports out)
+commitPhysicalAddZeroBatch m lp job receipt batch rawOut = do
+  decoded <- mapFst show (decodeProposals batch rawOut)
+  let oracle = referenceAddZeroBatch batch
+      diff   = compareProposals decoded oracle
+  unless (isNil diff.falsePositives && isNil diff.omissions)
+    (Left ("GPU add-zero batch disagreed with independent CPU oracle: fp="
+           ++ show (length diff.falsePositives) ++ ", om=" ++ show (length diff.omissions)))
+  mapFst show (applyValidatedAddZero m lp job receipt batch decoded)

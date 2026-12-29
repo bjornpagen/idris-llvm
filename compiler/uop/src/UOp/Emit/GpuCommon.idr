@@ -497,7 +497,6 @@ public export
 record IndexedGraph where
   constructor MkIndexedGraph
   checked        : KernelChecked
-  argMap         : SM.SortedMap UOpId (RegionId, Nat, BlockArg)
   views          : SM.SortedMap UOpId StridedView
   hasImplicitOut : Bool
 
@@ -817,9 +816,7 @@ findNodeM ig u = kcNode ig.checked u
 public export findRgnM     : IndexedGraph -> RegionId -> Maybe RegionNode
 findRgnM ig r = kcRegion ig.checked r
 public export findValueTyM : IndexedGraph -> UOpId -> Maybe Ty
-findValueTyM ig u = case findNodeM ig u of
-  Just n  => Just n.ty
-  Nothing => map (\(_, _, a) => a.argTy) (SM.lookup u ig.argMap)
+findValueTyM ig u = map defTy (kcDef ig.checked u)
 
 export valueTyM : IndexedGraph -> UOpId -> Either DeviceFault Ty
 valueTyM ig u = maybe (Left (MissingValue u)) Right (findValueTyM ig u)
@@ -945,7 +942,7 @@ resolveGridExtent [] _ _ _ = Nothing
 resolveGridExtent (_ :: rest) ig rootR u = do
   Just nd <- pure (findNodeM ig u)
     | Nothing => do
-        (owner, slot, arg) <- SM.lookup u ig.argMap
+        (owner, slot, arg) <- kcArg ig.checked u
         guard (owner == rootR)
         TInt _ _ <- pure arg.argTy | _ => Nothing
         pure (BoundArg slot)
@@ -969,7 +966,7 @@ resolveGridExtent (_ :: rest) ig rootR u = do
 
 rootSlotM : IndexedGraph -> RegionNode -> OwnershipMode -> UOpId -> Maybe Nat
 rootSlotM ig root mode u = do
-  (home, slot, arg) <- SM.lookup u ig.argMap
+  (home, slot, arg) <- kcArg ig.checked u
   guard (home == root.rgnId && arg.argMode == mode)
   pure slot
 
@@ -1029,7 +1026,7 @@ footprints p fg ig root scratch written launch partitioned = do
     value : UOpId -> Maybe IndexValue
     value u = case constI64At (findNodeM ig) u of
       Just n  => Just (FixedIndex n)
-      Nothing => do (rid, slot, _) <- SM.lookup u ig.argMap; guard (rid == fg.root); pure (ScalarAt slot)
+      Nothing => do (rid, slot, _) <- kcArg ig.checked u; guard (rid == fg.root); pure (ScalarAt slot)
 
     trips : Spans -> List RegionNode -> RegionId -> List IndexValue
     trips _ [] _ = []
@@ -1047,9 +1044,10 @@ footprints p fg ig root scratch written launch partitioned = do
     coordAt cm u = SM.lookup u cm <|> (Point <$> value u)
 
     buildCoords : Spans -> List UOpNode -> SM.SortedMap UOpId Coordinate
-    buildCoords counts = foldl step $ foldl (\m, (u, (r, _, _)) =>
-      if r == fg.root then m else maybe m (\v => SM.insert u (Sweep v) m)
-        (SM.lookup r counts >>= (value . extent))) SM.empty (SM.toList ig.argMap)
+    buildCoords counts = foldl step $ foldl (\m, rn =>
+      if rn.rgnId == fg.root then m
+      else maybe m (\v => foldl (\acc, a => SM.insert a.argId (Sweep v) acc) m rn.args)
+                 (SM.lookup rn.rgnId counts >>= (value . extent))) SM.empty fg.regions
       where
         step : SM.SortedMap UOpId Coordinate -> UOpNode -> SM.SortedMap UOpId Coordinate
         step m n =
@@ -1538,8 +1536,7 @@ realize p req kernel = do
   let fg  = kernel.graph
       kc  = kernelChecked kernel
       lim = gpuLimits p
-      args = foldl (\m, r => foldl (\acc, (i, a) => SM.insert a.argId (r.rgnId, i, a) acc) m (zip [0..length r.args] r.args)) SM.empty fg.regions
-      base = MkIndexedGraph kc args SM.empty (fg.retTy /= TUnit)
+      base = MkIndexedGraph kc SM.empty (fg.retTy /= TUnit)
   let Just views = indexViews base fg.nodes | Nothing => refuse CyclicView
   let ig = { views := views } base
   let Just root = findRgnM ig fg.root | Nothing => refuse NoRoot

@@ -105,36 +105,26 @@ kernelBindings fg scratch = do
               SM.SortedMap Nat OutputWrites -> SM.SortedMap Nat () -> List UOpNode ->
               Maybe (SM.SortedMap Nat OutputWrites, SM.SortedMap Nat ())
     collect _ _ _ acc rds [] = Just (acc, rds)
-    collect rootSlots rootOf markRead acc rds (n :: ns) = case n.instr of
-      InstStore => do
-        [buf, ix, _] <- pure n.src | _ => Nothing
-        let base = rootOf fg.nodes buf
-        if scratch base then collect rootSlots rootOf markRead acc rds ns else do
-          (slot, arg) <- SM.lookup base rootSlots
-          guard (arg.argMode == Unique)
-          let next = case SM.lookup slot acc of
-                Nothing => SM.insert slot (Writes slot (arrayElemTy arg.argTy) (Just ix)) acc
-                Just w => if maybe False (/= ix) w.common
-                            then SM.insert slot ({ common := Nothing } w) acc else acc
-          collect rootSlots rootOf markRead next rds ns
-      InstExchange _ _ => do
-        buf :: ix :: _ <- pure n.src | _ => Nothing
-        let base = rootOf fg.nodes buf
-        if scratch base then collect rootSlots rootOf markRead acc rds ns else do
-          (slot, arg) <- SM.lookup base rootSlots
-          guard (arg.argMode == Unique)
-          let next = case SM.lookup slot acc of
-                Nothing => SM.insert slot (Writes slot (arrayElemTy arg.argTy) (Just ix)) acc
-                Just w => if maybe False (/= ix) w.common
-                            then SM.insert slot ({ common := Nothing } w) acc else acc
-          collect rootSlots rootOf markRead next (markRead rds base) ns
-      InstLoad => case n.src of
-        buf :: _ => collect rootSlots rootOf markRead acc (markRead rds buf) ns
-        _        => collect rootSlots rootOf markRead acc rds ns
-      InstArrayIndex => case n.src of
-        buf :: _ => collect rootSlots rootOf markRead acc (markRead rds buf) ns
-        _        => collect rootSlots rootOf markRead acc rds ns
-      _ => collect rootSlots rootOf markRead acc rds ns
+    collect rootSlots rootOf markRead acc rds (n :: ns) =
+      let onWrite : Bool -> UOpId -> UOpId -> Maybe (SM.SortedMap Nat OutputWrites, SM.SortedMap Nat ())
+          onWrite isExch buf ix =
+            let base = rootOf fg.nodes buf
+            in if scratch base then collect rootSlots rootOf markRead acc rds ns else do
+                 (slot, arg) <- SM.lookup base rootSlots
+                 guard (arg.argMode == Unique)
+                 let next = case SM.lookup slot acc of
+                       Nothing => SM.insert slot (Writes slot (arrayElemTy arg.argTy) (Just ix)) acc
+                       Just w => if maybe False (/= ix) w.common
+                                   then SM.insert slot ({ common := Nothing } w) acc else acc
+                 collect rootSlots rootOf markRead next (if isExch then markRead rds base else rds) ns
+          onRead : Maybe (SM.SortedMap Nat OutputWrites, SM.SortedMap Nat ())
+          onRead = collect rootSlots rootOf markRead acc (maybe rds (markRead rds) (head' n.src)) ns
+      in case n.instr of
+           InstStore        => case n.src of [buf, ix, _] => onWrite False buf ix; _ => Nothing
+           InstExchange _ _ => case n.src of buf :: ix :: _ => onWrite True buf ix; _ => Nothing
+           InstLoad         => onRead
+           InstArrayIndex   => onRead
+           _                => collect rootSlots rootOf markRead acc rds ns
 
     params : Nat -> SM.SortedMap Nat OutputWrites -> SM.SortedMap Nat () -> List BlockArg -> List KernelParam
     params _ _ _ [] = []
