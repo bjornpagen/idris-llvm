@@ -198,4 +198,8 @@ runtime root dest timer command = do
            [root ++ "/.toolchain/sysroot/usr/lib/libgmp.a","-o",check])
   command [check]
   True <- Archive.check ["wrapper",lib] | False => die "invalid runtime archive"
+  c.command ["sh","-c",
+    "d=\"$1\"; h=$(command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo 'shasum -a 256'); " ++
+    "(cd \"$d\" && $h libidris_rt.a libidris_rt_checked.a idris_rt.thin.o reactor-stack rust-target > runtime-manifest.sha256.tmp && mv -f runtime-manifest.sha256.tmp runtime-manifest.sha256)",
+    "_",dest]
   pure ()

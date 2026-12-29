@@ -125,11 +125,10 @@ public export
 data QueryKind = QueryHelp | QueryCpuFlags | QueryTargetTriple | QueryLinkFlags (Maybe ProcessRequest)
 
 ||| ThinLTO incremental disk cache policy parsed once at the CLI boundary.
-||| Eliminates sentinel empty strings and contradictory flag combinations.
+||| Defaults to disabled so builds never touch shared `$TMPDIR` caches.
 data LtoCachePolicy
-  = LtoCacheDefault
+  = LtoCacheDisabled
   | LtoCacheDir FileName
-  | LtoCacheDisabled
 
 record Parsed where
   constructor Arguments
@@ -149,6 +148,9 @@ record Parsed where
   debugInfo      : Bool
   timeTrace      : Maybe FileName
   rustPackages   : List String
+  llvmBinDir     : Maybe FileName
+  gmpPath        : Maybe FileName
+  runtimeDir     : Maybe FileName
   delivery       : Delivery
 
 -- Expose only the paths the checker needs. Code generation consumes the
@@ -203,7 +205,7 @@ emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] [] False False False False)
   (Arguments "" "" SpecHost EmitExe 1 Nothing False False False
-                OptNotesNone True True LtoCacheDefault False Nothing [] (GenerateCode Nothing))
+                OptNotesNone True True LtoCacheDisabled False Nothing [] Nothing Nothing Nothing (GenerateCode Nothing))
 
 public export
 usageText : String
@@ -231,8 +233,11 @@ usageText =
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
   ++ "  --rust-package <dir>          Verify and link a Rust2Idris native package\n"
   ++ "  --no-lto                      Disable ThinLTO (still links with lld)\n"
-  ++ "  --lto-cache=<dir>             ThinLTO incremental cache directory (default: $TMPDIR/idris-llvm-lto-cache)\n"
+  ++ "  --lto-cache=<dir>             Enable ThinLTO incremental cache in <dir> (default: disabled)\n"
   ++ "  --no-lto-cache                Disable incremental ThinLTO cache\n"
+  ++ "  --llvm-bin=<dir>              Explicit absolute path to LLVM bin directory\n"
+  ++ "  --gmp=<path>                  Explicit absolute path to libgmp.a\n"
+  ++ "  --runtime-dir=<dir>           Explicit absolute path to runtime archive directory\n"
   ++ "  -g, --debug                   Emit DWARF v4 line/inline debug info (and .dSYM on macOS)\n"
   ++ "  --time-trace=<path.json>      Write Chrome/Perfetto/Tracy JSON phase trace\n"
   ++ "  --stats                       Print target, CGU, layout, and stack-size stats\n"
@@ -347,6 +352,9 @@ parseCli args = go args emptyRawCli
         "--emit" => Just $ \v, _, r => setOutput v r
         "--cgu" => Just $ \v, _, r => bimap (const (BadUnits v)) (\c => { config->cguCount := requestedProcesses c } r) (parseProcessRequest v)
         "--lto-cache" => Just $ withPath (\d => { config->ltoCache := LtoCacheDir d })
+        "--llvm-bin" => Just $ withPath (\d => { config->llvmBinDir := Just d })
+        "--gmp" => Just $ withPath (\d => { config->gmpPath := Just d })
+        "--runtime-dir" => Just $ withPath (\d => { config->runtimeDir := Just d })
         "--save-request" => Just $ req Save; "--replay-request" => Just $ req Revalidate
         "--time-trace" => Just $ withPath (\d => { config->timeTrace := Just d })
         "--opt-notes" => Just $ withPath (\d, r => { config->optNotes := OptNotesFile d.text (optFilter r.config.optNotes) } r)
@@ -440,8 +448,9 @@ record ToolchainPaths where
 public export
 record NativeBindings where
   constructor MkNativeBindings
-  sourceKey : String
-  providers : List RustPackage
+  sourceKey      : String
+  providers      : List RustPackage
+  archiveDigests : List (String, String)
 
 record Environment where
   constructor Located
@@ -684,25 +693,31 @@ thinLtoCacheArgs tp dir =
     else ["-Wl,--thinlto-cache-dir=" ++ dir.text, "-Wl,--thinlto-cache-policy=" ++ thinLtoCachePolicy]
 
 data LinkMode : Bool -> Type where
-  Thin : FileName -> String -> LinkMode True
-  Direct : LinkMode False
+  ThinUncached : (objsDir : String) -> LinkMode True
+  ThinCached   : (cacheDir : FileName) -> (objsDir : String) -> LinkMode True
+  Direct       : LinkMode False
 
 -- Compile links using a `RuntimeMode`-verified `RuntimeLinkSet`.
 linkCommand : (work : Distribution cg image) -> (opts : Stage work EmitExe) ->
               (budget : ProcessBudget) -> (0 issued : opts.env.budget = Just budget) ->
-              LinkMode opts.env.cli.enableLto -> List String -> List String
-linkCommand work opts budget _ mode rtLinks =
+              LinkMode opts.env.cli.enableLto -> List String -> List String -> List String
+linkCommand work opts budget _ mode rustArchives rtLinks =
   let tc     = opts.env.tools
       tp     = opts.env.profile
       dir    = opts.dir
       ltoLvl = if opts.env.cli.optimize then "3" else "0"
+      objFlags : String -> List String
+      objFlags objs =
+        ["-Wl,-mllvm,-pass-remarks-analysis=prolog-epilog",
+         if tp.isDarwin then "-Wl,-object_path_lto," ++ objs
+         else "-Wl,-mllvm,-stack-size-section"]
+         ++ (if tp.isDarwin then [] else ["-Wl,--lto-obj-path=" ++ objs ++ "/unit"])
       linkFlags : LinkMode flag -> List String
       linkFlags Direct = []
-      linkFlags (Thin cache objs) =
-          ("-O" ++ ltoLvl) :: thinLtoFlags ltoLvl
-          ++ thinLtoCacheArgs tp cache
-          ++ ["-Wl,-mllvm,-pass-remarks-analysis=prolog-epilog",
-              if tp.isDarwin then "-Wl,-object_path_lto," ++ objs else "-Wl,--lto-obj-path=" ++ objs ++ "/unit"]
+      linkFlags (ThinUncached objs) =
+        ("-O" ++ ltoLvl) :: thinLtoFlags ltoLvl ++ objFlags objs
+      linkFlags (ThinCached cache objs) =
+        ("-O" ++ ltoLvl) :: thinLtoFlags ltoLvl ++ thinLtoCacheArgs tp cache ++ objFlags objs
   in [ tc.llvmDir ++ "/clang"
      , "--target=" ++ targetTriple tp.targetId
      , "-Wno-override-module"
@@ -710,12 +725,12 @@ linkCommand work opts budget _ mode rtLinks =
      , "-Wl,--threads=" ++ show (budgetProcesses budget)
      ]
      ++ linkFlags mode
-     ++ (if opts.env.cli.debugInfo && tp.isDarwin then ["-Wl,-oso_prefix," ++ dir ++ "/"] else [])
+     ++ (if tp.isDarwin then ["-Wl,-oso_prefix," ++ dir ++ "/"] else [])
      ++ tp.mitigationFlags
      ++ [cpuFlagsForTarget tp]
      ++ map (\sh => unitPath dir sh ".o") (codeUnits (partitionPlan work))
      ++ [dir ++ "/module.built.o"]
-     ++ map (.archive) opts.env.imports
+     ++ rustArchives
      ++ rtLinks
      ++ executableLayoutArgs tp
      ++ ["-o", productPath opts]
@@ -796,40 +811,105 @@ collectCguStackFrames expectDirect = foldlM capture [] . concatMap (\j => j.firs
         txt <- onFile (ReadFrames path) (readFile path)
         pure (ElfReadObj path txt :: acc)
 
--- Keep unmeasured entries from previous compiler versions out of this cache.
+streamHashFile : FileUse -> String -> Build (Int, String)
+streamHashFile use path = do
+  Just buf <- newBuffer 65536 | Nothing => throwE (NoSpace 65536)
+  onFile use $ withFile path Read pure $ \h => do
+    Right sz <- fileSize h | Left err => pure (Left err)
+    if sz < 0 then pure (Left FileReadError) else do
+      (eOk, digest) <- withTtcInput $ \_, hasher => loop h buf hasher 0
+      case eOk of
+        Left err => pure (Left err)
+        Right totalRead =>
+          if totalRead == sz
+            then pure (Right (sz, toHex digest))
+            else pure (Left FileReadError)
+  where
+    loop : {0 s : Type} -> File -> Buffer -> Hasher s -> Int -> IO (Either FileError Int)
+    loop h buf hasher acc = do
+      Right got <- readBufferData h buf 0 65536 | Left err => pure (Left err)
+      if got == 0 then pure (Right acc)
+      else if got < 0 || got > 65536 then pure (Left FileReadError)
+      else do
+        Just sl <- slice buf 0 got | Nothing => pure (Left FileReadError)
+        update hasher sl
+        loop h buf hasher (acc + got)
+
+sha256File : String -> Build String
+sha256File path = do
+  out <- runStep "sha256" ["sh", "-c", "if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\"; else shasum -a 256 \"$1\"; fi", "_", path]
+  let (digest :: _) = words out | [] => throwE (BadArchive path "empty sha256 output")
+  pure digest
+
+-- Stage Rust archives into private scratch and verify exact SHA-256 against
+-- `rust2idris verify --native-bindings`, closing the T0->T2 swap TOCTOU.
+stageRustArchives : Environment -> String -> Build (List String)
+stageRustArchives env dir = case env.bindings of
+  Nothing => pure []
+  Just nb => go 0 (zip env.imports nb.archiveDigests)
+  where
+    go : Nat -> List (RustPackage, (String, String)) -> Build (List String)
+    go _ [] = pure []
+    go i ((pkg, (archPath, expectedSha)) :: rest) = do
+      unless (pkg.archive == archPath) (throwE (BadArchive pkg.archive "archive binding mismatch"))
+      let dst = dir ++ "/rust-lib-" ++ show i ++ ".a"
+      ignore (runStep "stage Rust archive" ["/bin/cp", "--", pkg.archive, dst])
+      actualSha <- sha256File dst
+      unless (actualSha == expectedSha) (throwE (BadArchive pkg.archive "digest mismatch after verify"))
+      (dst ::) <$> go (S i) rest
+
+record CacheDirs where
+  constructor MkCacheDirs
+  lldDir     : FileName
+  receiptDir : FileName
+
+-- Keep lld's pruning directory strictly separate from PEI measurement receipts
+-- so llvm::pruneCache can never evict receipts independently.
 covering
-backendCache : Stage work EmitExe -> Build FileName
-backendCache stage = do
-  let path = maybe (stage.dir ++ "/lto_relink") (\d => d.text ++ "/backend-pei2") stage.env.cache
-  ensureDirExists path
-  Right h <- openDir path | Left err => throwE (FileFailed (WriteScratch path) err)
-  closeDir h
-  maybe (throwE BadCache) pure (fileName path)
+openThinCacheDirs : FileName -> Build CacheDirs
+openThinCacheDirs root = do
+  let lldPath = root.text ++ "/lld-cache"
+      peiPath = root.text ++ "/pei-receipts-v3"
+  ensureDirExists lldPath
+  ensureDirExists peiPath
+  Right h1 <- openDir lldPath | Left err => throwE (FileFailed (WriteScratch lldPath) err)
+  closeDir h1
+  Right h2 <- openDir peiPath | Left err => throwE (FileFailed (WriteScratch peiPath) err)
+  closeDir h2
+  case (fileName lldPath, fileName peiPath) of
+    (Just l, Just r) => pure (MkCacheDirs l r)
+    _ => throwE BadCache
 
 -- lld writes the exact backend objects, including cache hits. Its remarks
--- only describe cache misses. A stored report names one object's contents,
--- and must still cover its current symbols exactly before we can charge it.
-objectMeasurements : FileName -> String -> MachineRows -> List String -> Build FrameCapture
-objectMeasurements cache path fresh names = do
-  bytes <- readArtifact path Nothing
-  input <- wholeBuffer bytes
-  key <- toHex <$> hashTtcSlices [input]
-  let recordPath = cache.text ++ "/llvmcache-idris-pei-" ++ key
+-- only describe cache misses. Receipts are returned pending and persisted
+-- ONLY AFTER `chargeFrames` succeeds (prevents self-poisoning on Run 1 failure).
+objectMeasurements : Maybe FileName -> String -> MachineRows -> List String ->
+                     Build (FrameCapture, Maybe (String, String))
+objectMeasurements Nothing _ fresh names =
+  case sizesFor fresh names of
+    Right text => pure (LinkedObject names text, Nothing)
+    Left err   => throwE err
+objectMeasurements (Just receiptDir) path fresh names = do
+  (_, key) <- streamHashFile (ReadFrames path) path
+  let recordPath = receiptDir.text ++ "/pei-" ++ key
       checksum : String -> Build String
       checksum text = do
         let n = stringByteLength text
         Just buf <- newBuffer n | Nothing => throwE (NoSpace n)
         setString buf 0 text
         rows <- wholeBuffer buf
-        toHex <$> hashTtcSlices [input, rows]
+        (_, d) <- withTtcInput $ \_, h => do
+          let kLen = stringByteLength key
+          Just kb <- newBuffer kLen | Nothing => pure ()
+          setString kb 0 key
+          ks <- wholeBuffer kb
+          update h ks
+          update h rows
+        pure (toHex d)
   case sizesFor fresh names of
     Right text => do
       stamp <- checksum text
-      pid <- liftIO getPID
-      let tmp = recordPath ++ ".tmp." ++ show pid
-      onFile (WriteScratch tmp) (writeFile tmp (stamp ++ "\n" ++ text))
-      ignore (runStep "publish object measurements" ["/bin/mv", "-f", "--", tmp, recordPath])
-      pure (LinkedObject names text)
+      pure (LinkedObject names text, Just (recordPath, stamp ++ "\n" ++ text))
     Left _ => do
       receipt <- readArtifact recordPath Nothing
       stored <- getString receipt 0 !(rawSize receipt)
@@ -837,15 +917,16 @@ objectMeasurements cache path fresh names = do
       (_ :: body) <- pure rest | _ => throwE (CutFrames recordPath)
       let text = pack body
       unless (pack stamp == !(checksum text)) (throwE (UnreadFrames recordPath "object mismatch"))
-      pure (LinkedObject names text)
+      pure (LinkedObject names text, Nothing)
 
 covering
-linkedFrames : Environment -> StackPlan -> FileName -> String -> String -> Build (List FrameCapture)
-linkedFrames env plan cache dir log = do
+linkedFrames : Environment -> StackPlan -> Maybe FileName -> String -> String ->
+               Build (List FrameCapture, List (String, String))
+linkedFrames env plan receiptDir dir log = do
   fresh <- liftEither (machineRows log)
   files <- onFile (ReadFrames dir) (listDir dir)
   when (null files) (throwE (MissingFrameReceipt dir))
-  captures <- for files $ \file => do
+  results <- for files $ \file => do
     let obj = dir ++ "/" ++ file
     -- ELF lld also saves a zero-byte slot for an unneeded backend.
     nonempty <- if env.profile.isDarwin then pure True else
@@ -853,10 +934,20 @@ linkedFrames env plan cache dir log = do
         Right sz <- fileSize h | Left e => pure (Left e)
         pure (Right (sz > 0))
     if not nonempty then pure Nothing else do
-      report <- runStep "llvm-nm" [env.tools.llvmDir ++ "/llvm-nm", "--defined-only", "--just-symbol-name", "--no-sort", obj]
-      let names = objectSymbols env.imports plan report
-      if null names then pure Nothing else Just <$> objectMeasurements cache obj fresh names
-  pure (LinkWarnings log :: catMaybes captures)
+      report <- runStep "llvm-nm" [env.tools.llvmDir ++ "/llvm-nm", "--defined-only", "-P", "--no-sort", obj]
+      names <- case classifyObjectSymbols env.imports plan report of
+        AllOwned ns        => pure ns
+        UnownedSymbols bad => throwE (UnownedObjectSymbols obj bad)
+      if not env.profile.isDarwin
+        then do
+          txt <- runStep "llvm-readobj" (readStackSizesArgs env.tools obj)
+          pure (Just (ElfReadObj obj txt, Nothing))
+        else do
+          -- Never skip objects even when `names` is empty: unowned clones already failed above.
+          if null names then pure Nothing
+            else Just <$> objectMeasurements receiptDir obj fresh names
+  let present = catMaybes results
+  pure (LinkWarnings log :: map Builtin.fst present, catMaybes (map Builtin.snd present))
 
 -- Object and assembly output have the same import obligations as a linked
 -- executable. A wait can poll a child in another package. Closed, acyclic
@@ -927,18 +1018,23 @@ compileShards work opts action actual granted = do
       priced = \extra, log => liftEither (chargeFrames work opts (Codegen log :: extra))
       assembly : CguShard -> List String -> String -> Build (Charge opts)
       assembly = \sh, flags, obj => do
-        ignore (runStep "opt" (optArgs opts.env IRBitcode (raw sh) bc))
-        sizes <- runStep "llc" (llcArgs opts.env flags bc obj)
+        ignore (traceBuild opts.tracer "driver.opt" "driver" [] (runStep "opt" (optArgs opts.env IRBitcode (raw sh) bc)))
+        sizes <- traceBuild opts.tracer "driver.llc" "driver" [] (runStep "llc" (llcArgs opts.env flags bc obj))
         ignore (removeFile (raw sh))
+        ignore (removeFile bc)
         priced [] sizes
   case (action, works) of
     -- Fix live `--emit=llvm` bug: pass `raw sh` as input file path, not stdin.
-    (LlvmText, [sh]) => Printed <$ runStep "opt" (optArgs opts.env IRText (raw sh) outPath)
+    (LlvmText, [sh]) => do
+      ignore (traceBuild opts.tracer "driver.opt" "driver" [] (runStep "opt" (optArgs opts.env IRText (raw sh) outPath)))
+      ignore (removeFile (raw sh))
+      pure Printed
     (NativeAsm, [sh]) => Sized <$> assembly sh ["-filetype=asm", "-relocation-model=pic"] outPath
     (NativeObj, [sh]) => do
-      log <- runStep "clang(obj)" (emitObjArgs tc tp opts.env.cli.optimize (raw sh) outPath)
+      log <- traceBuild opts.tracer "driver.clang_obj" "driver" [] (runStep "clang(obj)" (emitObjArgs tc tp opts.env.cli.optimize (raw sh) outPath))
+      ignore (removeFile (raw sh))
       section <- if tp.isDarwin then pure [] else
-                   (\txt => [ElfReadObj outPath txt]) <$> runStep "llvm-readobj" (readStackSizesArgs tc outPath)
+                   (\txt => [ElfReadObj outPath txt]) <$> traceBuild opts.tracer "driver.readobj" "driver" [] (runStep "llvm-readobj" (readStackSizesArgs tc outPath))
       Sized <$> priced section log
     (WebObj, [sh]) => Sized <$> assembly sh ["-filetype=obj"] outPath
     (WebAsm, [sh]) => Sized <$> assembly sh ["-filetype=asm"] outPath
@@ -948,9 +1044,12 @@ compileShards work opts action actual granted = do
       linkSet <- resolveLinkSet opts.env
       let exports = map ("--export=" ++) ["begin", "input", "run", "output", "length", "end"]
           (stackBytes, _) = builtStackPlan tp account.report.maxStackBytes account.report.maxFrameBytes
-      Sized account <$ runStep "wasm-ld" ([tc.llvmDir ++ "/wasm-ld", "-mwasm64", "--threads=1", "--no-entry", "--export-memory", "--stack-first",
+      traceBuild opts.tracer "driver.wasm_ld" "driver" [] $
+        runStep "wasm-ld" ([tc.llvmDir ++ "/wasm-ld", "-mwasm64", "--threads=1", "--no-entry", "--export-memory", "--stack-first",
                     "-z", "stack-size=" ++ show stackBytes, "--fatal-warnings", "--gc-sections", "--strip-debug"] ++
                     exports ++ [obj] ++ linkSetPaths linkSet ++ ["-o", outPath])
+      ignore (removeFile obj)
+      pure (Sized account)
     (LinkNative budget issued, _ :: _) => Sized <$> link opts budget (trans granted issued) opts.env.cli.enableLto Refl
     _ => throwE WrongUnits
   where
@@ -975,14 +1074,24 @@ compileShards work opts action actual granted = do
                             (MkEitherT . map (mapFst ToolFailed) . runJobs grant $ tasks)
           unlinkIr : Build ()
           unlinkIr = traverse_ (\sh => ignore (removeFile (unitPath opts.dir sh ".ll"))) units
-          account : String -> Build (List FrameCapture) -> Build (Charge opts)
+          publishReceipts : List (String, String) -> Build ()
+          publishReceipts = traverse_ $ \(recPath, body) => do
+            let dir = maybe "." (.text) (parentDir recPath)
+            tmp <- trim <$> runStep "temp frame receipt" ["mktemp", dir ++ "/.idris-pei.XXXXXX"]
+            case !(liftIO (writeFile tmp body)) of
+              Left _ => ignore (removeFile tmp)
+              Right () => ignore (runCommand "publish object measurements" "" ["/bin/mv", "-f", "--", tmp, recPath])
+          account : String -> Build (List FrameCapture, List (String, String)) -> Build (Charge opts)
           account phase collect = traceBuild opts.tracer "driver.stack_account" "driver" [("image", phase)] $ do
-            captures <- collect
-            liftEither (chargeFrames work opts captures)
+            (captures, pending) <- collect
+            charge <- liftEither (chargeFrames work opts captures)
+            publishReceipts pending
+            pure charge
       linkSet <- resolveLinkSet opts.env
+      rustArchives <- stageRustArchives opts.env opts.dir
       let rtPaths = linkSetPaths linkSet
           command : LinkMode use -> List String
-          command mode = linkCommand work opts grant issued (rewrite selected in mode) rtPaths
+          command mode = linkCommand work opts grant issued (rewrite selected in mode) rustArchives rtPaths
           relink : String -> Charge opts -> List String -> Build String
           relink phase c cmd = traceBuild opts.tracer phase "driver" counts $ do
             metadata c.report
@@ -993,25 +1102,31 @@ compileShards work opts action actual granted = do
             compile jobs
             charge <- account "direct" $ do
               captures <- collectCguStackFrames True jobs
-              captures <$ unlinkIr
+              unlinkIr
+              pure (captures, [])
             charge <$ relink "driver.direct_link" charge (cmd Direct)
           run True cmd = do
             let initial = MkStackReport 0 0
             metadata initial
             compile (jobs ++ [MkParallelJob "built.o" (base ++ ".err.log") (Invoke object Together) []])
             unlinkIr
-            cache <- backendCache opts
-            let objects = opts.dir ++ "/lto_objs"
+            mCache <- traverse openThinCacheDirs opts.env.cache
+            let receiptDir = map (.receiptDir) mCache
+                mkMode : String -> LinkMode True
+                mkMode objs = case mCache of
+                  Nothing => ThinUncached objs
+                  Just cs => ThinCached cs.lldDir objs
+                objects = opts.dir ++ "/lto_objs"
             onFile (WriteScratch objects) (createDir objects)
-            let measure = linkedFrames opts.env (stackPlan work) cache
+            let measure = linkedFrames opts.env (stackPlan work) receiptDir
             log <- traceBuild opts.tracer "driver.thinlto_link" "driver" counts
-                     (runStep "clang(thinlto+lld)" (cmd (Thin cache objects)))
+                     (runStep "clang(thinlto+lld)" (cmd (mkMode objects)))
             charge <- account "initial" (measure objects log)
             if bounds charge.report == bounds initial then pure charge else do
               -- A relink creates a new image. Old frame rows cannot discharge it.
               let finalObjects = opts.dir ++ "/lto_final"
               onFile (WriteScratch finalObjects) (createDir finalObjects)
-              finalLog <- relink "driver.thinlto_relink" charge (cmd (Thin cache finalObjects))
+              finalLog <- relink "driver.thinlto_relink" charge (cmd (mkMode finalObjects))
               actual <- account "final" (measure finalObjects finalLog)
               if bounds actual.report == bounds charge.report then pure actual else throwE StackMoved
       run use command
@@ -1044,9 +1159,9 @@ withScratch output build = do
   result <- tryError (build dir)
   traverse_ removeFlatDir
     [ dir ++ "/lto_objs", dir ++ "/lto_final", dir ++ "/lto_relink"
-    , dir ++ "/module.dSYM/Contents/Resources/DWARF"
-    , dir ++ "/module.dSYM/Contents/Resources"
-    , dir ++ "/module.dSYM/Contents", dir ++ "/module.dSYM", dir ]
+    , dir ++ "/module.image.dSYM/Contents/Resources/DWARF"
+    , dir ++ "/module.image.dSYM/Contents/Resources"
+    , dir ++ "/module.image.dSYM/Contents", dir ++ "/module.image.dSYM", dir ]
   liftEither result
   where
     removeFlatDir : String -> Build ()
@@ -1074,18 +1189,28 @@ targetProduct tp = case hwBackend tp.hw of
   _             => MainProgram
 
 -- A compiler invocation names one installed toolchain and runtime.
--- Changing the working directory or creating a build cannot retarget it.
-requireToolchain : Build ToolchainPaths
-requireToolchain = do
-  root <- requirePath "IDRIS_LLVM_ROOT"
-  rt <- requirePath "IDRIS_LLVM_RUNTIME_DIR"
-  let tools = root ++ "/.toolchain"
-  pure (MkToolchainPaths (tools ++ "/llvm/bin") rt (tools ++ "/sysroot/usr/lib/libgmp.a"))
+-- Explicit CLI flags (--llvm-bin, --gmp, --runtime-dir) take precedence so
+-- hermetic build actions avoid recreating `.toolchain/` directory layouts.
+requireToolchain : Maybe FileName -> Maybe FileName -> Maybe FileName -> Build ToolchainPaths
+requireToolchain mLlvm mGmp mRt = do
+  llvmDir <- case mLlvm of
+    Just d => checkAbs "llvm-bin" d.text
+    Nothing => (\r => r ++ "/.toolchain/llvm/bin") <$> requirePath "IDRIS_LLVM_ROOT"
+  gmpPath <- case mGmp of
+    Just p => checkAbs "gmp" p.text
+    Nothing => (\r => r ++ "/.toolchain/sysroot/usr/lib/libgmp.a") <$> requirePath "IDRIS_LLVM_ROOT"
+  rtDir <- case mRt of
+    Just d => checkAbs "runtime-dir" d.text
+    Nothing => requirePath "IDRIS_LLVM_RUNTIME_DIR"
+  pure (MkToolchainPaths llvmDir rtDir gmpPath)
   where
+    checkAbs : String -> String -> Build String
+    checkAbs key dir = if isPrefixOf "/" dir then pure dir else throwE (MissingBinding key)
+
     requirePath : String -> Build String
     requirePath key = do
       Just dir <- getEnv key | Nothing => throwE (MissingBinding key)
-      if isPrefixOf "/" dir then pure dir else throwE (MissingBinding key)
+      checkAbs key dir
 
 readHostTarget : ToolchainPaths -> Build ConcreteTarget
 readHostTarget tc = do
@@ -1114,7 +1239,7 @@ export
 runQuery : QueryKind -> TargetSpec -> Build ()
 runQuery QueryHelp _ = putStr usageText
 runQuery query spec = do
-  tc <- requireToolchain
+  tc <- requireToolchain Nothing Nothing Nothing
   let use = case query of QueryLinkFlags _ => InstalledRuntime; _ => ProfileOnly
   tp <- resolveTarget tc use spec
   case query of
@@ -1128,13 +1253,14 @@ runQuery query spec = do
 stripSlash : String -> String
 stripSlash s = case reverse (dropWhile (== '/') (reverse (unpack (trim s)))) of [] => "/"; cs => pack cs
 
-resolveLtoCacheDir : LtoCachePolicy -> Build (Maybe FileName)
-resolveLtoCacheDir LtoCacheDisabled = pure Nothing
-resolveLtoCacheDir (LtoCacheDir dir) = pure (fileName (stripSlash dir.text))
-resolveLtoCacheDir LtoCacheDefault = do
-  base <- maybe "/tmp" (.text) . (>>= fileName) <$> getEnv "TMPDIR"
-  pure (fileName (stripSlash base ++ "/idris-llvm-lto-cache"))
+resolveLtoCacheDir : LtoCachePolicy -> Maybe FileName
+resolveLtoCacheDir LtoCacheDisabled  = Nothing
+resolveLtoCacheDir (LtoCacheDir dir) = fileName (stripSlash dir.text)
 
+parseDigestPairs : List String -> Maybe (List (String, String))
+parseDigestPairs [] = Just []
+parseDigestPairs (d :: a :: rest) = ((d, a) ::) <$> parseDigestPairs rest
+parseDigestPairs [_] = Nothing
 
 loadRust : HwTarget -> ToolchainPaths -> List String -> Build NativeBindings
 loadRust hw tc paths = do
@@ -1143,24 +1269,26 @@ loadRust hw tc paths = do
   ids <- runStep "Rust package verification"
     (["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify",
       "--native-bindings", show (hwPageBytes hw)] ++ dirs)
-  let (key :: digests) = words ids | [] => throwE BadRustReceipt
-  unless (length key == 64 && all isHexDigit (unpack key) && length dirs == length digests) $
+  let (key :: rest) = words ids | [] => throwE BadRustReceipt
+  Just pairs <- pure (parseDigestPairs rest) | Nothing => throwE BadRustReceipt
+  unless (length key == 64 && all isHexDigit (unpack key) && length dirs == length pairs) $
     throwE BadRustReceipt
-  providers <- traverse load (zip dirs digests)
-  pure (MkNativeBindings key providers)
+  loaded <- traverse load (zip dirs pairs)
+  pure (MkNativeBindings key (map Builtin.fst loaded) (map Builtin.snd loaded))
   where
-    load : (String, String) -> Build RustPackage
-    load (dir, digest) = do
+    load : (String, (String, String)) -> Build (RustPackage, (String, String))
+    load (dir, (digest, archiveSha)) = do
       bs <- bufferData' !(readArtifact (dir ++ "/native/imports.r2i") Nothing)
       pkg <- liftEither (mapFst BadRustPackage (decodeRustPackage hw dir bs))
       unless (pkg.digest == digest) (throwE (RustChanged dir))
-      pure pkg
+      unless (length archiveSha == 64 && all isHexDigit (unpack archiveSha)) (throwE BadRustReceipt)
+      pure (pkg, (pkg.archive, archiveSha))
 
 export
 loadInputs : CompileCli -> SourceOptions -> Build BuildInputs
 loadInputs (Command cli) cfg = do
   budget <- traverse (MkEitherT . map (mapFst BadBudget) . admitProcessBudget) cli.toolProcesses
-  tc <- requireToolchain
+  tc <- requireToolchain cli.llvmBinDir cli.gmpPath cli.runtimeDir
   -- Every native link carries a process grant. Only the Wasm library
   -- consumes an archive without one. Saving or replaying never changes that.
   let use = case (budget, cli.rustPackages) of
@@ -1169,7 +1297,7 @@ loadInputs (Command cli) cfg = do
           _ => ProfileOnly
         _ => InstalledRuntime
   tp <- resolveTarget tc use cli.targetSpec
-  cache <- resolveLtoCacheDir cli.ltoCache
+  let cache = resolveLtoCacheDir cli.ltoCache
   native <- if isNil cli.rustPackages then pure Nothing else Just <$> loadRust tp.hw tc cli.rustPackages
   bind (Located cli cfg tp tc cache native budget)
   where
@@ -1226,9 +1354,8 @@ distinctFiles cli output sources = do
   for_ files $ \p => do
     different cli.inputPath p
     ignore (runStep "output path must not be a symlink" ["/bin/test","!","-L",p])
+    when !(exists p) (traverse_ (apart p) sources)
   disjoint files
-  for_ cli.timeTrace $ \path => do
-    when !(exists path.text) (traverse_ (apart path.text) sources)
   where
     apart : String -> String -> Build ()
     apart x y = ignore (runStep "overlapping compiler paths" ["/bin/test","!",x,"-ef",y])
@@ -1277,9 +1404,11 @@ prepareArtifact work job = Evidence (Ready job) build
       onNativeLink job.action $ when (isTaggedMacTarget tp.targetId) $ do
           let plist = job.dir ++ "/module.plist"
           onFile (WriteScratch plist) (writeFile plist taggedEntitlements)
-          ignore (runStep "sign tagged executable" ["/usr/bin/codesign", "--force", "--sign", "-",
-                    "--timestamp=none", "--options", "runtime", "--entitlements", plist, path])
-          ignore (runStep "verify tagged executable" ["/usr/bin/codesign", "--verify", "--strict", path])
+          ignore $ traceBuild job.tracer "driver.codesign" "driver" []
+            (runStep "sign tagged executable" ["/usr/bin/codesign", "--force", "--sign", "-",
+                      "--timestamp=none", "--options", "runtime", "--entitlements", plist, path])
+          ignore $ traceBuild job.tracer "driver.codesign_verify" "driver" []
+            (runStep "verify tagged executable" ["/usr/bin/codesign", "--verify", "--strict", path])
       when cli.showStats $ do
         let detail = case approved of Printed => ""; Sized charge => " " ++ show charge.report
             extOpt = case externalOptBoundary job.env of
@@ -1290,12 +1419,33 @@ prepareArtifact work job = Evidence (Ready job) build
           ++ " cgu=" ++ show cli.cguCount ++ detail ++ " ext-opt=" ++ extOpt ++ "\n")
       pure (Because (Finished approved))
 
-verifyArtifactFile : String -> Build ()
+verifyArtifactFile : String -> Build (Int, String)
 verifyArtifactFile path = do
-  ok <- onFile ReadCopy $ withFile path Read pure $ \h => do
-    Right sz <- fileSize h | Left err => pure (Left err)
-    pure (Right (sz > 0))
-  unless ok (throwE (ArtifactWriteFailed path))
+  (sz, digest) <- streamHashFile ReadCopy path
+  unless (sz > 0) (throwE (ArtifactWriteFailed path))
+  pure (sz, digest)
+
+atomicWriteText : FileUse -> String -> String -> Build ()
+atomicWriteText use path content = do
+  Right _ <- liftIO (runCommand "output path must not be a symlink" "" ["/bin/test", "!", "-L", path])
+    | Left err => throwE (ToolFailed err)
+  Left _ <- liftIO (openDir path)
+    | Right found => liftIO (closeDir found) >> throwE (OutputIsDirectory path)
+  let dir = maybe "." (.text) (parentDir path)
+  tmp <- trim <$> runStep "allocate temp output" ["mktemp", dir ++ "/.idris-out.XXXXXX"]
+  when (tmp == "") (throwE (ArtifactWriteFailed path))
+  let abort : CompileError -> Build a
+      abort err = liftIO (ignore (removeFile tmp)) >> throwE err
+  case !(liftIO (writeFile tmp content)) of
+    Left err => abort (FileFailed use err)
+    Right () => do
+      Left _ <- liftIO (openDir path)
+        | Right found => liftIO (closeDir found) >> abort (OutputIsDirectory path)
+      Right _ <- liftIO (runCommand "publish output" "" ["/bin/mv", "-f", "--", tmp, path])
+        | Left err => abort (ToolFailed err)
+      Left _ <- liftIO (openDir path)
+        | Right found => liftIO (closeDir found) >> throwE (OutputIsDirectory path)
+      pure ()
 
 deliver : (work : Distribution cg image) -> (job : Stage work emit) -> Build ()
 deliver work job = do
@@ -1305,21 +1455,27 @@ deliver work job = do
     publish : (0 ready : (prepareArtifact work job).fst) -> Build ()
     publish _ = do
       let path = productPath job
-      verifyArtifactFile path
+      expected <- verifyArtifactFile path
       case outputFile job.env of
         Nothing => do
           text <- onFile ReadCopy (readFile path)
           onFile WriteStdout (fPutStr stdout text)
         Just destName => do
           let dest = destName.text
+              hasDsym = case job.action of
+                LinkNative _ _ => job.env.cli.debugInfo && job.env.profile.isDarwin
+                _ => False
           Left _ <- openDir dest | Right found => do closeDir found; throwE (OutputIsDirectory dest)
-          -- Move the executable first and verify before publishing `.dSYM` so a
-          -- failed final write cannot leave a published `.dSYM` or claim success.
+          -- Check colliding `.dSYM` BEFORE moving the executable so a failure
+          -- never overwrites `dest`.
+          when hasDsym $
+            ignore (runStep "existing dSYM" ["/bin/test", "!", "-e", dest ++ ".dSYM"])
           ignore (runStep "publish" ["/bin/mv", "-f", "--", path, dest])
-          verifyArtifactFile dest
-          onNativeLink job.action $ when (job.env.cli.debugInfo && job.env.profile.isDarwin) $ do
-              ignore (runStep "existing dSYM" ["/bin/test", "!", "-e", dest ++ ".dSYM"])
-              ignore (runStep "publish dSYM" ["/bin/mv", "-f", "--", path ++ ".dSYM", dest ++ ".dSYM"])
+          Left _ <- openDir dest | Right found => do closeDir found; throwE (OutputIsDirectory dest)
+          actual <- verifyArtifactFile dest
+          unless (actual == expected) (throwE (ArtifactWriteFailed dest))
+          when hasDsym $
+            ignore (runStep "publish dSYM" ["/bin/mv", "-f", "--", path ++ ".dSYM", dest ++ ".dSYM"])
 
 public export 0
 Translation : (0 i : BuildInputs) -> CheckedWorld -> Type
@@ -1356,12 +1512,12 @@ runModuleTraced tracer (Admitted env imports providers) _ (Evidence world (Eleme
   case cli.optNotes of
     OptNotesNone        => pure ()
     OptNotesStderr _    => ignore (fPutStr stderr (renderOptNotesReport (pipelineOptNotes planned)))
-    OptNotesFile path _ => onFile (WriteOptNotes path) (writeFile path (renderOptNotesReport (pipelineOptNotes planned)))
+    OptNotesFile path _ => atomicWriteText (WriteOptNotes path) path (renderOptNotesReport (pipelineOptNotes planned))
   case dest of
     InspectGraph _ _ =>
       let txt = printModuleAscii mod in
       if cli.outputPath == "" || cli.outputPath == "-"
-        then onFile WriteStdout (fPutStr stdout txt) else onFile (WriteOutput cli.outputPath) (writeFile cli.outputPath txt)
+        then onFile WriteStdout (fPutStr stdout txt) else atomicWriteText (WriteOutput cli.outputPath) cli.outputPath txt
     Submit permit physical action => do
       checkUnits action cli.cguCount
       let image = Rendering {src} {tp=env.profile} planned Refl permit permission (rewrite exact in physical)

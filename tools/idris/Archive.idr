@@ -7,6 +7,7 @@ import Data.SortedSet as Set
 import Data.String
 import Platform
 import System
+import System.File
 
 %default total
 
@@ -120,7 +121,16 @@ faults p dir = do
   (_, checked) <- library Checked []
   let core = names visible (filter (isInfixOf ":idris_rt.o: " . (.row)) own)
       stale = Set.toList (difference core (names visible inline))
-  pure (release ++ checked ++ map ("idris_rt.thin.o: " ++) (early ++ map ("no " ++) stale))
+      wasm = dir ++ "/wasm64-unknown-unknown/libidris_rt.a"
+  wasmFaults <- if !(exists wasm)
+                  then do
+                    wListed <- lines <$> tool "llvm-ar" ["t", wasm]
+                    wHeaders <- lines <$> tool "llvm-objdump" ["--section-headers", wasm]
+                    let badHdr = filter (\r => isInfixOf "file format " r && not (isInfixOf "wasm" (toLower r))) wHeaders
+                    pure (map ((wasm ++ ": ") ++)
+                      ((if null wListed then ["empty archive"] else []) ++ badHdr))
+                  else pure []
+  pure (release ++ checked ++ wasmFaults ++ map ("idris_rt.thin.o: " ++) (early ++ map ("no " ++) stale))
   where
     covering
     library : Build -> List Symbol -> IO (List Symbol, List String)

@@ -16,6 +16,7 @@ import Data.Maybe
 import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
+import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.Emit.LLVM.Release
@@ -139,10 +140,17 @@ sumMatches lays si = maybe False (\orig =>
 isPinnedFn : SortedSet FnId -> FnGraph -> Bool
 isPinnedFn rootSet g = SS.contains g.fnId rootSet || any (\nd => nd.instr == InstAlloc AllocCaf) g.nodes
 
+sameFnMeta : FnGraph -> FnGraph -> Bool
+sameFnMeta a b =
+  a.fnId == b.fnId && a.fnName == b.fnName && a.retTy == b.retTy
+    && length a.params == length b.params
+    && length a.nodes == length b.nodes
+    && length a.regions == length b.regions
+
 ||| Structural integrity check for an ordered CGU shard partition:
 ||| non-empty, indices strictly `0..n-1`, valid non-empty leaf roles, every entry
-||| matching `m.fns` without duplicates, `externCallees` exactly the distinct cross-shard
-||| direct callees of `fnEntries` in `m.fns`, distinct shape-valid non-empty
+||| matching `m.fns` metadata without duplicates, `externCallees` exactly the distinct
+||| cross-shard direct callees of `fnEntries` in `m.fns`, distinct shape-valid non-empty
 ||| `releases` matching `lays` and covering every releasing sum, and all `m.fns` covered.
 public export
 shardPlanValid : UIRModule -> LayoutTable -> List CguShard -> Bool
@@ -175,7 +183,7 @@ shardPlanValid m lays units =
       all (\fg => SS.contains fg.fnId seen) m.fns
         && all (\si => not si.releasesFields || SS.contains si.sumId relSeen) lays.sums
     go rootSet modMap totalCount idx seen relSeen (sh :: rest) =
-      case (claimUniqueBy (.fnId) (\fg => SM.lookup fg.fnId modMap == Just fg) seen SS.empty sh.fnEntries,
+      case (claimUniqueBy (.fnId) (\fg => maybe False (`sameFnMeta` fg) (SM.lookup fg.fnId modMap)) seen SS.empty sh.fnEntries,
             claimRel relSeen sh.releases) of
         (Just (seen', locals), Just relSeen') =>
           let needSet  = SS.fromList (filter (\c => not (SS.contains c locals)) (concatMap fnDirectCallees sh.fnEntries))
@@ -190,14 +198,15 @@ shardPlanValid m lays units =
         _ => False
 
 export
-data ShardPlan : (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
+data ShardPlan : (0 count : Nat) -> (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
   Partition : (units : List CguShard) ->
+              (0 exactCount : length units = count) ->
               (0 valid : shardPlanValid m lays units = True) ->
-              ShardPlan m lays
+              ShardPlan count m lays
 
 export
-codeUnits : ShardPlan m lays -> List CguShard
-codeUnits (Partition units _) = units
+codeUnits : ShardPlan count m lays -> List CguShard
+codeUnits (Partition units _ _) = units
 
 -- What the partition reads of one function: its price, whether it stays with the
 -- entry, and the functions it calls.
@@ -309,23 +318,25 @@ releaseGroups tbl order = map catMaybes (traverse mkGroup order.helperSccs)
                              else Right RelAcyclic
            Right (Just (MkReleaseGroup kind members weight))
 
-sealPartition : (uir : UIRModule) -> (lays : LayoutTable) -> List CguShard -> Either ShardError (ShardPlan uir lays)
-sealPartition uir lays units with (shardPlanValid uir lays units) proof valid
-  _ | False = Left ShardWrongUnits
-  _ | True  = Right (Partition units valid)
+sealPartition : (count : Nat) -> (uir : UIRModule) -> (lays : LayoutTable) -> List CguShard -> Either ShardError (ShardPlan count uir lays)
+sealPartition count uir lays units with (decEq (length units) count)
+  _ | No _ = Left (ShardEmptyUnits count (length units))
+  _ | Yes exactCount with (shardPlanValid uir lays units) proof valid
+    _ | False = Left ShardWrongUnits
+    _ | True  = Right (Partition units exactCount valid)
 
 ||| Empty leaf shards are eliminated by construction so every shard in the plan
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
 ||| The count is exact, so a program with fewer units is refused.
 public export
-partitionModule : (uir : UIRModule) -> (lays : LayoutTable) -> SumOrder lays -> Nat -> Either ShardError (ShardPlan uir lays)
+partitionModule : (uir : UIRModule) -> (lays : LayoutTable) -> SumOrder lays -> (count : Nat) -> Either ShardError (ShardPlan count uir lays)
 partitionModule _ _ _ Z = Left ShardWrongUnits
 partitionModule uir lays order count = case (lays.image, count) of
   (LibraryImage _, S (S _)) => Left ShardWrongUnits
   _ => do
     helpers <- releaseGroups lays order
-    if count <= 1
-      then sealPartition uir lays [MkCguShard 0 ShardSingle uir.fns helpers []]
+    if count == 1
+      then sealPartition count uir lays [MkCguShard 0 ShardSingle uir.fns helpers []]
       else runST (\s => do
         let reqK = min count (length uir.fns + length helpers)
             rootSet = SS.fromList (forget uir.roots)
@@ -356,4 +367,4 @@ partitionModule uir lays order count = case (lays.image, count) of
             sid <- lenSTVec units
             ignore (pushSTVec units (MkCguShard sid (if b == 0 then ShardMultiRoot else ShardMultiLeaf) es (reverse defs) extCalls)))
         found <- lenSTVec units
-        if found == count then sealPartition uir lays <$> toListSTVec units else pure (Left (ShardEmptyUnits count found)))
+        if found == count then sealPartition count uir lays <$> toListSTVec units else pure (Left (ShardEmptyUnits count found)))

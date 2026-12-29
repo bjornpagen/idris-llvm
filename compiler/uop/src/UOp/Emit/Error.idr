@@ -81,7 +81,7 @@ export
 public export
 data FileUse
   = OpenRequest String | WriteRequest String | WriteOutput String | WriteStdout | ReadCopy
-  | WriteScratch String | ReadFrames String | ReadReactorStack
+  | WriteScratch String | ReadFrames String | ReadArchive String | ReadReactorStack
   | ReadHostTarget String | WriteOptNotes String
 
 Show FileUse where
@@ -92,6 +92,7 @@ Show FileUse where
   show ReadCopy              = "cannot read temp output: "
   show (WriteScratch path)   = "cannot write " ++ path ++ ": "
   show (ReadFrames path)     = "cannot read " ++ path ++ ": "
+  show (ReadArchive path)    = "cannot read archive '" ++ path ++ "': "
   show ReadReactorStack      = "missing reactor stack report: "
   show (ReadHostTarget path) = "cannot read host target descriptor " ++ path ++ ": "
   show (WriteOptNotes path)  = "cannot write opt-notes file '" ++ path ++ "': "
@@ -113,6 +114,7 @@ data CompileError
   | ToolFailed ToolFailure | BadBudget BudgetError | NoBudget | BadCache
   | NoLinkBudget | NoLinkFlags
   | UnreadReport String | UnreadFrames String String | CutFrames String | UnownedFrame String
+  | UnownedObjectSymbols String (List String) | BadArchive String String
   | MissingFrameReceipt String
   | BadReactorStack | StackCycle String | StackMoved
   | EmptyUnits Nat Nat | WrongUnits | WrongImage | MetalElsewhere | PtxElsewhere
@@ -142,6 +144,8 @@ Show CompileError where
   show (UnreadFrames path l)  = "cannot read the stack-size report for " ++ path ++ " at " ++ l
   show (CutFrames path)       = "cannot read the stack-size report for " ++ path ++ " at its end"
   show (UnownedFrame fn)      = "internal error: no function in the stack plan owns the frame of " ++ fn
+  show (UnownedObjectSymbols path syms) = "unowned code symbols in " ++ path ++ ": " ++ unwords syms
+  show (BadArchive path msg)  = "invalid archive " ++ path ++ ": " ++ msg
   show (MissingFrameReceipt p) = "missing frame receipt for " ++ p
   show BadReactorStack        = "invalid reactor stack report"
   show (StackCycle fn)        = "unbounded native stack cycle through " ++ fn

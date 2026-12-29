@@ -174,6 +174,20 @@ decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 5 :: bytes) = do
   Right (MkRustPackage (dir ++ "/native/src") root digest (dir ++ "/native/" ++ lib) ops reactor helpers)
 decodeRustPackage _ _ _ = Left ErrRustBadMagic
 
+checkUniqueHelpers : List String -> List RustPackage -> Either ExtSymError ()
+checkUniqueHelpers _ [] = Right ()
+checkUniqueHelpers seen (pkg :: rest) = go seen pkg.helpers >>= \seen' => checkUniqueHelpers seen' rest
+  where
+    go : List String -> List (String, Nat) -> Either ExtSymError (List String)
+    go acc [] = Right acc
+    go acc ((nm, _) :: hs) =
+      if elem nm acc
+        then Left (ErrRustName AmbiguousRustSymbol nm)
+        else go (nm :: acc) hs
+
 export
 rustLeaves : List RustPackage -> Either ExtSymError RustRegistry
-rustLeaves = indexImports . concatMap (.leaves)
+rustLeaves pkgs = do
+  let leaves = concatMap (.leaves) pkgs
+  checkUniqueHelpers (map (.symbol) leaves) pkgs
+  indexImports leaves

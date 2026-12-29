@@ -314,15 +314,46 @@ machineRows text = do
         scan (_ :: more) = scan more
         scan [] = Right rows
 
--- Object text is the authority for survival after ThinLTO. Cache hits
--- have no remarks. Bind their measurements to the actual object bytes.
+-- Thin runtime helper symbols shipped inside `idris_rt.thin.o` that are
+-- legitimately defined in ThinLTO backend objects without an Idris `FnGraph` owner.
+isThinRuntimeSymbol : String -> Bool
+isThinRuntimeSymbol sym =
+  isPrefixOf "idris_rt_" sym || isPrefixOf "__idris_" sym
+    || isPrefixOf "idris_wasm_" sym
+
+public export
+data SymbolCensus
+  = AllOwned (List String)
+  | UnownedSymbols (List String)
+
+-- Object text is the authority for survival after ThinLTO. Parse
+-- `llvm-nm --defined-only -P --no-sort <obj>` and filter to defined text symbols
+-- (`T`/`t`), excluding closed `idris_rt_*` thin-runtime helpers and assembler
+-- temp labels. Any unowned code symbol (e.g. an outlined `f.cold` clone) fails
+-- closed instead of being silently dropped.
 export
-objectSymbols : List RustPackage -> StackPlan -> String -> List String
-objectSymbols imports plan@(Components tp _ _ _ _ _) report =
-  filter (ownsFrame imports plan) (map symbol (lines report))
+classifyObjectSymbols : List RustPackage -> StackPlan -> String -> SymbolCensus
+classifyObjectSymbols imports plan@(Components tp _ _ _ _ _) report =
+  let (owned, bad) = foldl step ([], []) (lines report)
+  in case bad of
+       [] => AllOwned (reverse owned)
+       _  => UnownedSymbols (reverse bad)
   where
-    symbol : String -> String
-    symbol sym = if tp.isDarwin then substr 1 (length sym) sym else sym
+    stripSym : String -> String
+    stripSym sym = if tp.isDarwin && isPrefixOf "_" sym then substr 1 (length sym) sym else sym
+
+    isTempLabel : String -> Bool
+    isTempLabel raw = isPrefixOf "ltmp" raw || isPrefixOf "l_" raw || isPrefixOf ".L" raw
+
+    step : (List String, List String) -> String -> (List String, List String)
+    step acc@(os, bs) row = case words row of
+      (raw :: kind :: _) =>
+        if (kind /= "T" && kind /= "t") || isTempLabel raw then acc
+        else let sym = stripSym raw
+             in if isThinRuntimeSymbol sym then acc
+                else if ownsFrame imports plan sym then (sym :: os, bs)
+                else (os, sym :: bs)
+      _ => acc
 
 export
 sizesFor : MachineRows -> List String -> Either CompileError String
@@ -663,7 +694,7 @@ sealWasmBoundaryST lays roles = do
 
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (order : SumOrder (emissionLayouts image.result)) ->
-            ShardPlan (emissionModule image.result) (emissionLayouts image.result) ->
+            ShardPlan count (emissionModule image.result) (emissionLayouts image.result) ->
             Either CompileError (StackPlan, EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
 planStack src opts image@(Rendering _ _ _ _ _) order plan = runST (\s => do
   let tp = opts.target
@@ -730,7 +761,7 @@ record Distribution (0 opts : LlvmEmitOptions) (0 image : Image src kind opts) w
   constructor Split
   order : SumOrder (emissionLayouts image.result)
   0 samePlan : order.plan = emissionLayoutPlan image.result
-  jobs : ShardPlan (emissionModule image.result) (emissionLayouts image.result)
+  jobs : ShardPlan src.intent.units (emissionModule image.result) (emissionLayouts image.result)
   checked : (StackPlan, EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
   0 exact : partitionModule (emissionModule image.result) (emissionLayouts image.result) order
               src.intent.units = Right jobs
@@ -760,7 +791,7 @@ sumOrderOf = (.order)
 
 export
 partitionPlan : Distribution opts image ->
-                ShardPlan (emissionModule image.result) (emissionLayouts image.result)
+                ShardPlan src.intent.units (emissionModule image.result) (emissionLayouts image.result)
 partitionPlan = (.jobs)
 
 export

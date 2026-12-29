@@ -425,7 +425,24 @@ fn cmd_verify(args: &[String]) -> Result<(), Refusal> {
             for dir in dirs {
                 let mut receipt = verified(Path::new(dir))?;
                 let actual = receipt.target.runtime.as_ref().map(|r| r.page_size_bytes);
-                receipt.artifacts.retain(|name, _| name.starts_with("native/src/"));
+                receipt.artifacts.retain(|name, _| {
+                    name.starts_with("native/src/")
+                        || name == "native/imports.r2i"
+                        || (name.starts_with("native/lib") && name.ends_with(".a"))
+                });
+                let archive_sha = receipt
+                    .artifacts
+                    .iter()
+                    .find(|(name, _)| name.starts_with("native/lib") && name.ends_with(".a"))
+                    .map(|(_, sha)| sha.clone());
+                let Some(archive_sha) = archive_sha else {
+                    return Err(Refusal::new(
+                        "missing native/lib*.a digest in receipt",
+                        dir,
+                        RefusalReason::AbiMismatch,
+                        "regenerate the native package",
+                    ));
+                };
                 if !receipt.hosts_built.contains(&HostKind::NativeIdrisLlvm)
                     || receipt.artifacts.is_empty() || actual != Some(page)
                 {
@@ -436,13 +453,13 @@ fn cmd_verify(args: &[String]) -> Result<(), Refusal> {
                         "select a native package and runtime matching the requested page size",
                     ));
                 }
-                bindings.push((receipt.contract_sha256, receipt.artifacts));
+                bindings.push((receipt.contract_sha256, archive_sha, receipt.artifacts));
             }
             // Source order controls resolution. Generated Idris bodies can
             // change without changing the provider's interface or archive.
             println!("{}", sha256_bytes(encode(&bindings)?.as_bytes()));
-            for (digest, _) in bindings {
-                println!("{digest}");
+            for (digest, archive_sha, _) in bindings {
+                println!("{digest} {archive_sha}");
             }
         }
         _ => return Err(usage()),
