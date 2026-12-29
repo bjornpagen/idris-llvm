@@ -290,17 +290,17 @@ mutual
   buildDefaultArm cb onLeaf fc leaf lenv mDef tgt b0 =
     bindL (lowerTreeWith cb onLeaf fc leaf lenv (fromMaybe Unmatched mDef) tgt (enterArm b0)) (\end => finishSubRegionM end)
 
-  emitZeroSuccSwitch : FC -> UOpId -> Bool -> Bool ->
+  emitZeroSuccSwitch : {0 world : CheckedWorld} -> FC -> UOpId -> Bool -> Bool ->
                        (Bool -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->
-                       FnBuilder -> LowerM RegionEnd
+                       FnBuilder -> LowerM {world} RegionEnd
   emitZeroSuccSwitch fc isZ zDead sDead runArm b0 = do
     st <- get LSt
     let deadArm = \bx => ok (CrashAt CrashPremiseFalse (crashLoc st fc), bx)
     bindL (if zDead then deadArm (enterArm b0) else runArm True (enterArm b0)) $ \zeroEnd =>
-    bindL (finishSubRegionM zeroEnd) $ \(zRgn, b1) =>
-    bindL (if sDead then deadArm (enterArm b1) else runArm False (enterArm b1)) $ \succEnd =>
-    bindL (finishSubRegionM succEnd) $ \(sRgn, b2) =>
-      ok (BranchOn isZ [(1, zRgn)] sRgn, b2)
+      bindL (finishSubRegionM zeroEnd) $ \(zRgn, b1) =>
+      bindL (if sDead then deadArm (enterArm b1) else runArm False (enterArm b1)) $ \succEnd =>
+      bindL (finishSubRegionM succEnd) $ \(sRgn, b2) =>
+        ok (BranchOn isZ [(1, zRgn)] sRgn, b2)
 
   lowerZeroSuccCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> LeafLower world -> FC -> Leaves t -> LocalEnv vars ->
                       Maybe Nat -> UOpId -> Ty -> Maybe ClosedTerm -> Term vars ->
@@ -480,9 +480,9 @@ mutual
         let errLoc = crashLoc stLoc fc
         if ci.isImpossible
           then emitUnmatchedCrash fc ba
-        else if maybe False (/= ci.ctorId) mShId
+          else if maybe False (/= ci.ctorId) mShId
           then ok (CrashAt CrashPremiseFalse errLoc, ba)
-        else bindL (pure (bindConFieldsWith fc ci srcErased scrutUid ba)) $ \(fVals, bb) =>
+          else bindL (pure (bindConFieldsWith fc ci srcErased scrutUid ba)) $ \(fVals, bb) =>
             bindL (refineEnvForCtor fc lenv scrutTyTerm srcName fVals bb) $ \case
               Nothing => ok (CrashAt CrashPremiseFalse errLoc, bb)
               Just (refEnv, fVals', links, mCTy, bb') => do

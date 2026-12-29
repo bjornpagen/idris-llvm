@@ -14,6 +14,7 @@ import Front.Prims.Types
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Typed
 import UOp.Types
 
 %default total
@@ -49,7 +50,7 @@ data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrIdx1D
 public export
 data ExternalHook
   = HookDirectRt PlainSym | HookPureRt PlainSym
-  | HookSimple HookOp (List Ty) (isIO : Bool) (useCrashLoc : Bool)
+  | HookSimple HookOp (List Ty) Bool Bool
   | HookElemIO ElemHook
   | HookExit | HookStrNat StrNatHook | HookFin FinHook
   | HookHandleNull | HookHandleNullTyped | HookHandleIdentityTyped | HookHandleGetString | HookHandleFree

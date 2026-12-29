@@ -233,7 +233,7 @@ buildWorker owner exact cb fc tgt mode (MkProjectedBody args th tree proj _ ps r
 ||| Emit a function for a non-tail `ifThenElse`, `either` or `maybe` action,
 ||| so it lowers by `OpSwitch` with no closure and one continuation.
 emitExecBranchHelper : {0 world : CheckedWorld} -> Ref Bds (SortedMap FnId (Subset BuiltBody (Accounted world))) -> FC -> LocalEnv vars -> NatSet -> UOpId -> Ty -> Ty ->
-                       (UOpId -> FnBuilder -> LocalEnv vars -> LowerM {world} RegionEnd) ->
+                       (UOpId -> FnBuilder -> LocalEnv vars -> Core (Either FrontErr RegionEnd)) ->
                        FnBuilder -> LowerM {world} (UOpId, FnBuilder)
 emitExecBranchHelper bds fc lenv freeSet scrutUid scrutTy innerTy buildBranch b0 = do
   let (captured, install) = prepareCaptures freeSet lenv
@@ -418,10 +418,10 @@ mutual
           st0 <- get LSt
           put LSt ({ polySites $= insert key ({ paState := SiteBuiltAt (length mems) info } site) } st0)
           bindL (buildArms info polySid paArg polyUid rtUids mems b1) $ \(arms, b2) =>
-          bindL (finishSubRegionM (CrashAt CrashPremiseFalse paLoc, enterArm b2)) $ \(defArm, b3) =>
-          bindL (finishRootProofM (BranchOn tagUid arms defArm, b3)) $ \(Element fg sealed) => do
-            update Bds (SortedMap.insert (bodyGraph fg).fnId (Element fg (DerivedHelper sealed)))
-            ok ()
+            bindL (finishSubRegionM (CrashAt CrashPremiseFalse paLoc, enterArm b2)) $ \(defArm, b3) =>
+            bindL (finishRootProofM (BranchOn tagUid arms defArm, b3)) $ \(Element fg sealed) => do
+              update Bds (SortedMap.insert (bodyGraph fg).fnId (Element fg (DerivedHelper sealed)))
+              ok ()
       _ => failE (ErrInternal info.mangledName Misfit)
     where
       invokeArg : {0 ws : Scope} -> (m : PolyMember) -> (info : FnInfo) -> (ba1 : FnBuilder) ->

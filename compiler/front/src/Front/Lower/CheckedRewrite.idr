@@ -273,7 +273,7 @@ buildPrecOrder reach =
   let ranks = computeHeadRanks reach
       rk : Name -> Nat
       rk n = fromMaybe 0 (NameMap.lookup n ranks)
-      ok = all (\(f, succs) => all (\g => f /= g && rk g < rk f) (NameMap.keys succs))
+      ok = Prelude.all (\(f, succs) => Prelude.all (\g => f /= g && rk g < rk f) (NameMap.keys succs))
                (NameMap.toList reach)
   in toMaybe ok (MkPrecOrder reach ranks)
 
@@ -823,8 +823,8 @@ mutual
     _ | Just (NKApp k' nm' es rIds) = case p of
       PApp k nm _ rs => case (decEqAppKind k' k, decEq (headRk (ordRank ord) k' nm') (headRk (ordRank ord) k nm), checkBounded i rIds) of
         (Yes Refl, Yes rkEq, Just bk) => case checkDenoteList ord tbl rIds rs of
-          YesLpo kidsEq => YesLpo (trans (dagPatAtApp ord tbl i k' nm' es rIds hit bk)
-                                         (cong2 (NPApp k') rkEq kidsEq))
+          YesLpo kidsEq => YesLpo (trans (dagPatAtApp ord tbl i k nm' es rIds hit bk)
+                                         (cong2 (NPApp k) rkEq kidsEq))
           NoLpo => NoLpo
         _ => NoLpo
       _ => NoLpo
@@ -874,48 +874,7 @@ saveGt i j NotLpo       memo = (NotLpo, SortedMap.insert (i, j) (GtNo i j) memo)
 cmpGtAcc : {o : PrecOrder} -> {t : DAGTable} ->
            (i, j : Nat) -> (0 acc : Accessible LT (i + j)) ->
            GtMemo o t -> (DecLpo (dagPat o t j) (dagPat o t i), GtMemo o t)
-cmpGtAcc i j (Access rec) st0 with (lookupGtMemo i j st0)
-  _ | Just hit = (hit, st0)
-  _ | Nothing with (IntMap.lookup (cast i) t) proof hitI
-    _ | Just (NKApp k f e ss) with (checkBounded i ss)
-      _ | Just bkS with (findSub rec bkS st0)
-        _ | (YesLpo prf, st1) =
-          let 0 eqI = dagPatAtApp o t i k f e ss hitI bkS
-          in saveGt i j (IsLpo (rewrite eqI in subToLpo prf)) st1
-        _ | (NoLpo, st1) with (IntMap.lookup (cast j) t) proof hitJ
-          _ | Just (NKVar _) = saveGt i j NotLpo st1
-          _ | Just (NKConst c) =
-            let 0 eqI = dagPatAtApp o t i k f e ss hitI bkS
-                0 eqJ = dagPatAtConst o t j c hitJ
-            in saveGt i j (IsLpo (rewrite eqI in rewrite eqJ in LpoConst)) st1
-          _ | Just (NKApp kt g eg ts) =
-            let 0 eqI = dagPatAtApp o t i k f e ss hitI bkS in
-            case checkBounded j ts of
-              Nothing => saveGt i j NotLpo st1
-              Just bkT =>
-                let 0 eqJ = dagPatAtApp o t j kt g eg ts hitJ bkT in
-                case (decEqAppKind k kt, decEq (headRk (ordRank o) k f) (headRk (ordRank o) kt g)) of
-                  (Yes kEq, Yes rkEq) =>
-                    if f == g && e == eg then
-                      case decEq (length ss) (length ts) of
-                        No _ => saveGt i j NotLpo st1
-                        Yes lenEq =>
-                          let (lexRes, st2) = checkLex rec bkS bkT st1
-                          in case lexRes of
-                               NoLpo => saveGt i j NotLpo st2
-                               YesLpo lex =>
-                                 let (allRes, st3) = checkAll rec bkT st2
-                                 in case allRes of
-                                      NoLpo => saveGt i j NotLpo st3
-                                      YesLpo allP =>
-                                        let 0 pLen = trans (lengthMap _ ss) (trans lenEq (sym (lengthMap _ ts)))
-                                        in saveGt i j
-                                             (IsLpo (rewrite eqI in rewrite eqJ in mkSameLpo kEq rkEq pLen lex (rewrite sym eqI in allP))) st3
-                    else tryRank k f eqI kt g bkT eqJ st1
-                  _ => tryRank k f eqI kt g bkT eqJ st1
-          _ | Nothing = saveGt i j NotLpo st1
-      _ | Nothing = saveGt i j NotLpo st0
-    _ | _ = saveGt i j NotLpo st0
+cmpGtAcc i j (Access rec) state = decide state
   where
     findSub : (0 _ : (y : Nat) -> LT y (i + j) -> Accessible LT y) ->
               {0 xs : List Nat} -> BoundedKids i xs -> GtMemo o t ->
@@ -987,6 +946,49 @@ cmpGtAcc i j (Access rec) st0 with (lookupGtMemo i j st0)
               saveGt i j (IsLpo (rewrite eqI in rewrite eqJ in LpoRank lt (rewrite sym eqI in allP))) st1
             NoLpo =>
               saveGt i j NotLpo st1
+    decide : GtMemo o t -> (DecLpo (dagPat o t j) (dagPat o t i), GtMemo o t)
+    decide st0 with (lookupGtMemo i j st0)
+      _ | Just hit = (hit, st0)
+      _ | Nothing with (IntMap.lookup (cast i) t) proof hitI
+        _ | Just (NKApp k f e ss) with (checkBounded i ss)
+          _ | Just bkS with (findSub rec bkS st0)
+            _ | (YesLpo prf, st1) =
+              let 0 eqI = dagPatAtApp o t i k f e ss hitI bkS
+              in saveGt i j (IsLpo (rewrite eqI in subToLpo prf)) st1
+            _ | (NoLpo, st1) with (IntMap.lookup (cast j) t) proof hitJ
+              _ | Just (NKVar _) = saveGt i j NotLpo st1
+              _ | Just (NKConst c) =
+                let 0 eqI = dagPatAtApp o t i k f e ss hitI bkS
+                    0 eqJ = dagPatAtConst o t j c hitJ
+                in saveGt i j (IsLpo (rewrite eqI in rewrite eqJ in LpoConst)) st1
+              _ | Just (NKApp kt g eg ts) =
+                let 0 eqI = dagPatAtApp o t i k f e ss hitI bkS in
+                case checkBounded j ts of
+                  Nothing => saveGt i j NotLpo st1
+                  Just bkT =>
+                    let 0 eqJ = dagPatAtApp o t j kt g eg ts hitJ bkT in
+                    case (decEqAppKind k kt, decEq (headRk (ordRank o) k f) (headRk (ordRank o) kt g)) of
+                      (Yes kEq, Yes rkEq) =>
+                        if f == g && e == eg then
+                          case decEq (length ss) (length ts) of
+                            No _ => saveGt i j NotLpo st1
+                            Yes lenEq =>
+                              let (lexRes, st2) = checkLex rec bkS bkT st1
+                              in case lexRes of
+                                   NoLpo => saveGt i j NotLpo st2
+                                   YesLpo lex =>
+                                     let (allRes, st3) = checkAll rec bkT st2
+                                     in case allRes of
+                                          NoLpo => saveGt i j NotLpo st3
+                                          YesLpo allP =>
+                                            let 0 pLen = trans (lengthMap _ ss) (trans lenEq (sym (lengthMap _ ts)))
+                                            in saveGt i j
+                                                 (IsLpo (rewrite eqI in rewrite eqJ in mkSameLpo kEq rkEq pLen lex (rewrite sym eqI in allP))) st3
+                        else tryRank k f eqI kt g bkT eqJ st1
+                      _ => tryRank k f eqI kt g bkT eqJ st1
+              _ | Nothing = saveGt i j NotLpo st1
+          _ | Nothing = saveGt i j NotLpo st0
+        _ | _ = saveGt i j NotLpo st0
 
 transportDecLpo : {0 a, b, s', t' : NatPat} -> (0 _ : a = s') -> (0 _ : b = t') -> DecLpo b a -> DecLpo t' s'
 transportDecLpo Refl Refl r = r

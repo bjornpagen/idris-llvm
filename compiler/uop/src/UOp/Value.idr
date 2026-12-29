@@ -477,7 +477,8 @@ public export
 scalarCast : {a, b : Ty} -> CastTyping op a b -> Value a -> Result b
 scalarCast (CTBitcast ok) v = bitcast ok v
 scalarCast CTUIntFin (VBits _ _ x) {b = TFin bound} =
-  if rawBits x < cast bound then Exact (VFin bound (cast (rawBits x))) else Stuck OutOfFinRange
+  let v : Bits64 = cast (rawBits x) in
+  if v < bound then Exact (VFin bound v) else Stuck OutOfFinRange
 scalarCast CTZExt (VBits w1 _ x) {b = TInt w2 s} = Exact (word w2 s (castZExtBits w1 w2 (rawBits x)))
 scalarCast CTSExt (VBits w1 _ x) {b = TInt w2 s} = Exact (word w2 s (castSExtBits w1 w2 (rawBits x)))
 scalarCast CTTrunc (VBits w1 _ x) {b = TInt w2 s} = Exact (word w2 s (castTruncBits w1 w2 (rawBits x)))

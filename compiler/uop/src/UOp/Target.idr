@@ -36,7 +36,7 @@ pageSizeBytes : PageSize -> Nat
 pageSizeBytes Page4K  = 4096
 pageSizeBytes Page16K = 16384
 
-decEqByTag : (tag : a -> Nat) -> (inj : {0 x, y : a} -> tag x = tag y -> x = y) ->
+decEqByTag : (tag : a -> Nat) -> (inj : {x, y : a} -> tag x = tag y -> x = y) ->
              (x, y : a) -> Dec (x = y)
 decEqByTag tag inj x y = case decNat (tag x) (tag y) of
   Yes eq => Yes (inj eq)
@@ -49,11 +49,11 @@ backendTag : BackendKind -> Nat
 backendTag BackendCpu = 0; backendTag BackendWasm64 = 1
 backendTag BackendMetal = 2; backendTag BackendPTX = 3
 
-backendTagInj : {0 x, y : BackendKind} -> backendTag x = backendTag y -> x = y
-backendTagInj {x = BackendCpu}   {y = BackendCpu}   _ = Refl
-backendTagInj {x = BackendWasm64}{y = BackendWasm64}_ = Refl
-backendTagInj {x = BackendMetal} {y = BackendMetal} _ = Refl
-backendTagInj {x = BackendPTX}   {y = BackendPTX}   _ = Refl
+backendTagInj : {x, y : BackendKind} -> backendTag x = backendTag y -> x = y
+backendTagInj {x = BackendCpu}   {y = BackendCpu}   Refl = Refl
+backendTagInj {x = BackendWasm64}{y = BackendWasm64}Refl = Refl
+backendTagInj {x = BackendMetal} {y = BackendMetal} Refl = Refl
+backendTagInj {x = BackendPTX}   {y = BackendPTX}   Refl = Refl
 
 public export
 Eq BackendKind where a == b = backendTag a == backendTag b
@@ -68,11 +68,11 @@ macTag : MacTier -> Nat
 macTag MacHost = 0; macTag MacM1 = 1; macTag MacM2 = 2; macTag MacM3 = 3
 macTag MacM4 = 4; macTag MacM5 = 5; macTag MacM6 = 6
 
-macTagInj : {0 x, y : MacTier} -> macTag x = macTag y -> x = y
-macTagInj {x = MacHost}{y = MacHost} _ = Refl; macTagInj {x = MacM1}{y = MacM1} _ = Refl
-macTagInj {x = MacM2}  {y = MacM2}   _ = Refl; macTagInj {x = MacM3}{y = MacM3} _ = Refl
-macTagInj {x = MacM4}  {y = MacM4}   _ = Refl; macTagInj {x = MacM5}{y = MacM5} _ = Refl
-macTagInj {x = MacM6}  {y = MacM6}   _ = Refl
+macTagInj : {x, y : MacTier} -> macTag x = macTag y -> x = y
+macTagInj {x = MacHost}{y = MacHost} Refl = Refl; macTagInj {x = MacM1}{y = MacM1} Refl = Refl
+macTagInj {x = MacM2}  {y = MacM2}   Refl = Refl; macTagInj {x = MacM3}{y = MacM3} Refl = Refl
+macTagInj {x = MacM4}  {y = MacM4}   Refl = Refl; macTagInj {x = MacM5}{y = MacM5} Refl = Refl
+macTagInj {x = MacM6}  {y = MacM6}   Refl = Refl
 
 public export
 Eq MacTier where a == b = macTag a == macTag b
@@ -114,10 +114,10 @@ data X86Tier = Zen3 | Zen4 | Zen5
 x86Tag : X86Tier -> Nat
 x86Tag Zen3 = 0; x86Tag Zen4 = 1; x86Tag Zen5 = 2
 
-x86TagInj : {0 x, y : X86Tier} -> x86Tag x = x86Tag y -> x = y
-x86TagInj {x = Zen3}{y = Zen3} _ = Refl
-x86TagInj {x = Zen4}{y = Zen4} _ = Refl
-x86TagInj {x = Zen5}{y = Zen5} _ = Refl
+x86TagInj : {x, y : X86Tier} -> x86Tag x = x86Tag y -> x = y
+x86TagInj {x = Zen3}{y = Zen3} Refl = Refl
+x86TagInj {x = Zen4}{y = Zen4} Refl = Refl
+x86TagInj {x = Zen5}{y = Zen5} Refl = Refl
 
 public export
 Eq X86Tier where a == b = x86Tag a == x86Tag b
@@ -180,7 +180,7 @@ public export
 Eq ConcreteTarget where
   a == b = concreteTargetCode a == concreteTargetCode b
 
-decEqInj : DecEq a => (f : a -> b) -> (inj : {0 x, y : a} -> f x = f y -> x = y) ->
+decEqInj : DecEq a => (f : a -> b) -> (inj : {x, y : a} -> f x = f y -> x = y) ->
            (x, y : a) -> Dec (f x = f y)
 decEqInj f inj x y = case decEq x y of
   Yes Refl => Yes Refl

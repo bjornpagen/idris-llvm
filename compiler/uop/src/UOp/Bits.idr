@@ -290,6 +290,12 @@ nonZeroWord word with (rawBits word == 0) proof eq
   _ | True  = Nothing
   _ | False = Just (MkNonZeroWord word eq)
 
+export
+0 rejectZero : {0 w : Width} -> (x : BitsWord w) -> rawBits x = 0 -> nonZeroWord x = Nothing
+rejectZero x eq with (rawBits x == 0) proof zero
+  _ | True  = Refl
+  _ | False = absurd (trans (sym zero) (cong (== 0) eq))
+
 toBits64 : Width -> Integer -> Bits64
 toBits64 w x = cast (maskBits w x)
 

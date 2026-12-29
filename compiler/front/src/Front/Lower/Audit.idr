@@ -148,11 +148,6 @@ driveProofClosure : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                     Core (Maybe (TrustedClosure world roots))
 driveProofClosure = SumType.driveProofClosure
 
-public export
-isProofTermTrusted : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-                     {auto ls : Ref LSt (LowerState world)} -> ClosedTerm -> Core Bool
-isProofTermTrusted = SumType.isProofTermTrusted
-
 -- A builtin must present the same evidence as a local definition. Its
 -- name can force a refusal, never select an operand or the cast direction.
 export total

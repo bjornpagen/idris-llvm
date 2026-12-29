@@ -116,6 +116,8 @@ record GpuLimits where
   sm     : Maybe SmLimits
   tmem   : Maybe TmemLimits
   mma    : GpuMmaSpec
+  0 wide : LTE 2 group.subgroupWidth
+  0 space : LTE 1 (maxBlockSharedOf shared)
 
 public export
 record CpuCaps where
@@ -177,14 +179,16 @@ ptxAmpereMma : MmaGeom
 ptxAmpereMma = MkMmaGeom 16 8 16 (LTESucc LTEZero) (LTESucc LTEZero) (LTESucc LTEZero)
 
 -- Explicit per-profile constructors (no wildcard collapse across the 6 GPU profiles).
+public export
 metalLimits : GpuLimits
 metalLimits = MkGpuLimits
   (MkGridLimits 4294967295 4294967295 4294967295 (Just 4294967295))
   (MkGroupLimits 1024 1024 1024 1024 32 16384 31 0 1 False)
   (MetalTgLim 32768 16)
   Nothing Nothing
-  (MmaWarpAtom metalMma)
+  (MmaWarpAtom metalMma) (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
 
+public export
 blackwellLimits : GpuLimits
 blackwellLimits = MkGpuLimits
   (MkGridLimits 2147483647 65535 65535 Nothing)
@@ -192,7 +196,7 @@ blackwellLimits = MkGpuLimits
   (PtxSharedLim 233472 232448 49152 16 128)
   (Just (MkSmLimits 2048 64 65536 255 8 4))
   (Just (MkTmemLimits 262144 512 32))
-  (MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl)
+  (MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl) (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
 
 public export
 gpuLimits : GpuProfileId -> GpuLimits
@@ -205,7 +209,7 @@ gpuLimits (ProfPtx PtxSm86) = MkGpuLimits
   (PtxSharedLim 102400 101376 49152 16 0)
   (Just (MkSmLimits 1536 48 65536 255 8 4))
   Nothing
-  (MmaWarpAtom ptxAmpereMma)
+  (MmaWarpAtom ptxAmpereMma) (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
 gpuLimits (ProfPtx (PtxBlackwell Sm100a))   = blackwellLimits
 gpuLimits (ProfPtx (PtxBlackwell Sm103a))   = blackwellLimits
 
@@ -252,8 +256,7 @@ gpuCapsOfProfile p =
         BackendMetal => (Page16K, True, False)
         _            => (Page4K, False, True)
   in MkGpuCaps pg 128 1024 lim.group.subgroupWidth (maxBlockSharedOf lim.shared)
-               (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
-               lim.mma unified asyncC
+               lim.wide lim.space lim.mma unified asyncC
 
 public export
 targetCaps : ConcreteTarget -> TargetCaps
@@ -300,7 +303,7 @@ targetGeomValid t = case t of
   TgtIos IosIPad              => cpu8x8
   TgtIos IosIPhone18Pro       => cpu8x8
   TgtArm64Linux Arm64Linux4K  => cpu16x2
-  TgtArm64Linux Arm64Linux16K => cpu16x2
+  TgtArm64Linux Arm64Linux16K => ((16 ** (LTESucc LTEZero, Refl)), (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
   TgtX86 Zen3                 => cpu16x4
   TgtX86 Zen4                 => cpu16x8
   TgtX86 Zen5                 => cpu16x8
@@ -312,12 +315,19 @@ targetGeomValid t = case t of
   TgtGpu (ProfPtx (PtxBlackwell Sm100a))   => blackwellOk
   TgtGpu (ProfPtx (PtxBlackwell Sm103a))   => blackwellOk
   where
+    cpu8x2 : TargetGeomValid (targetCaps (TgtMac MacHost))
     cpu8x2 = ((8 ** (LTESucc LTEZero, Refl)), (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    cpu8x8 : TargetGeomValid (targetCaps (TgtMac MacM4))
     cpu8x8 = ((8 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    cpu16x2 : TargetGeomValid (targetCaps (TgtArm64Linux Arm64Linux4K))
     cpu16x2 = ((16 ** (LTESucc LTEZero, Refl)), (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    cpu16x4 : TargetGeomValid (targetCaps (TgtX86 Zen3))
     cpu16x4 = ((16 ** (LTESucc LTEZero, Refl)), (4 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    cpu16x8 : TargetGeomValid (targetCaps (TgtX86 Zen4))
     cpu16x8 = ((16 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    metalOk : TargetGeomValid (targetCaps (TgtGpu (ProfMetal MetalM2)))
     metalOk = (Refl, Refl, LTESucc LTEZero, (2 ** (LTESucc LTEZero, Refl)))
+    blackwellOk : TargetGeomValid (targetCaps (TgtGpu (ProfPtx (PtxBlackwell Sm100a))))
     blackwellOk = (Refl, Refl, LTESucc LTEZero, (Refl, (256 ** (LTESucc LTEZero, Refl))))
 
 ||| Sealed hardware descriptor. Constructible ONLY via `targetHardware`,

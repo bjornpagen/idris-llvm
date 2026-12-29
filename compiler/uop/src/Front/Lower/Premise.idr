@@ -214,7 +214,7 @@ follow pendLeft latLeft callers roots pending edges visited item@((u@(fn, _, _),
 -- supplied the proof. In that case no origin describes the value itself.
 source : SortedMap FnId FnGraph -> (FnId, UOpId, Origin) -> Maybe (Vertex, Maybe Origin)
 source table (i, u, loc) =
-  let site = Just ((i, Just u, Nothing), Just loc)
+  let site : Maybe (Vertex, Maybe Origin) = Just ((i, Just u, Nothing), Just loc)
    in case loc of
      Transport _ => site
      -- The returned value can be an alias used earlier at its original type.
@@ -225,7 +225,7 @@ source table (i, u, loc) =
        case find ((== u) . nodeId) fg.nodes of
          Nothing => if any (elem u . (.params)) fg.regions then site else Nothing
          Just n => case n.instr of
-           InstConst _ => case filter (elem u . src) fg.nodes of
+           InstConst _ => case filter (elem u . (.src)) fg.nodes of
              _ :: _ :: _ => Nothing
              _ => site
            _ => site

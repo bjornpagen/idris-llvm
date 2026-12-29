@@ -484,50 +484,9 @@ refuseSequenceRep fc rej =
   refuse RefType fc ("invalid custom sequence representation: " ++ show rej)
     "satisfy the indexed-sequence representation contract or remove the malformed eliminator"
 
-||| Resolve a data constructor to its certified `CertifiedSequence` and role when
-||| its owning family lowers to `List`. Refuses malformed contracted families.
-public export
-data CtorProjection : (0 source : Name) -> Type where
-  Project : {0 w : CheckedWorld} -> {0 fam : DeclHandle w} -> {0 source : Name} ->
-            (0 rep : CertifiedSequence w fam) -> Name -> Nat -> List Bool -> CtorProjection source
-
-||| A certified source must fit exactly the tag and payload of the selected sum.
-export total
-placeCtor : SumInfo -> (src : Name) -> Maybe (CtorProjection src) -> Maybe (CtorInfo, Name, List Bool)
-placeCtor info src Nothing = do
-  ci <- find (\c => c.ctorName == src) info.ctors
-  Just (ci, src, ci.erasedPos)
-placeCtor info src (Just (Project _ name tag mask)) = do
-  guard (isExactListName info.tyName)
-  ci <- getAt tag info.ctors
-  let layout = if tag == 0 then [True] else [True, False, False]
-  guard (ci.ctorName == name && ci.ctorId == tag && ci.ctorSum == info.sumId &&
-         ci.arity == length layout && ci.erasedPos == layout && S (length ci.fieldTys) == ci.arity)
-  Just (ci, src, mask)
-
 export
 seqListN : Name
 seqListN = NS basicsNS (knownUN KList)
-
-export
-carrierShapeOf : {0 ws : Scope} -> Nat -> Term ws -> Maybe (Name, BoundaryDirection, Nat)
-carrierShapeOf ar = go 0 Nothing Nothing
-  where
-    go : {0 us : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Term us -> Maybe (Name, BoundaryDirection, Nat)
-    go d a n (Bind _ _ (Pi _ rig _ dom) sc) =
-      if isErased rig && isSeqTypeTerm dom && isNothing a then go (S d) (Just d) n sc
-      else if isErased rig && isSeqNatTy dom && isNothing n then go (S d) a (Just d) sc
-      else do
-        guard (not (isErased rig || isLinear rig) && S d == ar)
-        i <- a
-        case n of
-          Just j => do
-            (Ref _ (TyCon _) f, _) <- pure (unwindApp (stripWrap dom)) | _ => Nothing
-            toMaybe (isSeqFamilyApp f d i j dom && isSeqUnaryTyApp seqListN ar i sc) (f, ToCarrier, i)
-          Nothing => do
-            (Ref _ (TyCon _) f, [t, _]) <- pure (unwindApp (stripWrap sc)) | _ => Nothing
-            toMaybe (isSeqUnaryTyApp seqListN d i dom && isSeqLocalPos ar i t) (f, FromCarrier, i)
-    go _ _ _ _ = Nothing
 
 export
 isSeqTypeTerm : Term vs -> Bool
@@ -578,6 +537,26 @@ isSeqUnaryTyApp : Name -> Nat -> Nat -> Term vs -> Bool
 isSeqUnaryTyApp tyCon depth aPos tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) tn, [argA]) => tn == tyCon && isSeqLocalPos depth aPos argA
   _ => False
+
+export
+carrierShapeOf : {0 ws : Scope} -> Nat -> Term ws -> Maybe (Name, BoundaryDirection, Nat)
+carrierShapeOf ar = go 0 Nothing Nothing
+  where
+    go : {0 us : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Term us -> Maybe (Name, BoundaryDirection, Nat)
+    go d a n (Bind _ _ (Pi _ rig _ dom) sc) =
+      if isErased rig && isSeqTypeTerm dom && isNothing a then go (S d) (Just d) n sc
+      else if isErased rig && isSeqNatTy dom && isNothing n then go (S d) a (Just d) sc
+      else do
+        guard (not (isErased rig || isLinear rig) && S d == ar)
+        i <- a
+        case n of
+          Just j => do
+            (Ref _ (TyCon _) f, _) <- pure (unwindApp (stripWrap dom)) | _ => Nothing
+            toMaybe (isSeqFamilyApp f d i j dom && isSeqUnaryTyApp seqListN ar i sc) (f, ToCarrier, i)
+          Nothing => do
+            (Ref _ (TyCon _) f, [t, _]) <- pure (unwindApp (stripWrap sc)) | _ => Nothing
+            toMaybe (isSeqUnaryTyApp seqListN d i dom && isSeqLocalPos ar i t) (f, FromCarrier, i)
+    go _ _ _ _ = Nothing
 
 export
 isSeqMotiveApp : Nat -> Nat -> (Term vs -> Bool) -> (Term vs -> Bool) -> Term vs -> Bool
@@ -1604,6 +1583,9 @@ transportBodyOutcomes before after usesBefore fates =
     False => Left (ErrWrongFn before.fnId after.fnId)
     True => transportEntriesGo carrierOrigin rebindOutcomeKind before after [] [] usesBefore fates
 
+rebindSite : OccurrenceKind -> OccurrenceOrigin -> OccurrenceOrigin
+rebindSite k o = { occKind := k } o
+
 ||| Check and transport raw `OccurrenceOrigin`s across one changed function body
 ||| in strict source order (first failure reported first).
 public export
@@ -1612,7 +1594,7 @@ transportBodyUses : (before, after : FnGraph) -> List OccurrenceOrigin ->
 transportBodyUses before after usesBefore fates =
   case before.fnId == after.fnId of
     False => Left (ErrWrongFn before.fnId after.fnId)
-    True => transportEntriesGo id (\k, o => { occKind := k } o) before after [] [] usesBefore fates
+    True => transportEntriesGo id rebindSite before after [] [] usesBefore fates
 
 relocateOutcomesGo : (FnId -> Either WireError FnId) -> (before, after : FnGraph) ->
                      List OriginSiteKey -> List CarrierOutcome -> Either TransportError (List CarrierOutcome)
@@ -1675,6 +1657,10 @@ applyClonesEValid getOrig rebind after x localSeen seenOut (k :: ks) out seenOut
             Refl => rewrite hv in applyClonesEValid getOrig rebind after x (k :: localSeen)
                                     (originSiteKey (getOrig (rebind k x)) :: seenOut) ks rest s' hr
 
+0 validConjunct : (x, y : Bool) -> (x && y) = True -> y = True
+validConjunct False _ Refl impossible
+validConjunct True _ eq = eq
+
 0 applyFateEValid : (getOrig : a -> OccurrenceOrigin) -> (rebind : OccurrenceKind -> a -> a) ->
                     (before, after : FnGraph) -> (x : a) -> (fate : UseFate) ->
                     (seenOut : List OriginSiteKey) -> (out : List a) -> (seenOut' : List OriginSiteKey) ->
@@ -1683,12 +1669,10 @@ applyClonesEValid getOrig rebind after x localSeen seenOut (k :: ks) out seenOut
 applyFateEValid getOrig _ before after x UseSurvived seenOut out seenOut' eq
     with (sitePreserved before after (getOrig x).occKind && validOccurrence after (getOrig x)) proof hok
   _ | False = absurd eq
-  _ | True with (validOccurrence after (getOrig x)) proof hv
-    _ | False = absurd hok
-    _ | True with (elem (originSiteKey (getOrig x)) seenOut)
-      _ | True = absurd eq
-      _ | False = case eq of
-          Refl => rewrite hv in Refl
+  _ | True with (elem (originSiteKey (getOrig x)) seenOut)
+    _ | True = absurd eq
+    _ | False = case eq of
+        Refl => rewrite validConjunct (sitePreserved before after (getOrig x).occKind) (validOccurrence after (getOrig x)) hok in Refl
 applyFateEValid getOrig rebind before after x (UseReplaced k') seenOut out seenOut' eq
     with (k' == (getOrig x).occKind && sitePreserved before after (getOrig x).occKind)
   _ | True = absurd eq
@@ -1752,7 +1736,7 @@ export
                          all (validOccurrence after) usesAfter = True
 transportBodyUsesValid before after usesBefore fates usesAfter eq with (before.fnId == after.fnId)
   _ | False = absurd eq
-  _ | True  = transportEntriesValid id (\k, o => { occKind := k } o) before after [] [] usesBefore fates usesAfter eq
+  _ | True  = transportEntriesValid id rebindSite before after [] [] usesBefore fates usesAfter eq
 
 0 relocateOutcomesGoValid : (place : FnId -> Either WireError FnId) -> (before, after : FnGraph) ->
                             (seen : List OriginSiteKey) -> (xs : List CarrierOutcome) ->
@@ -4035,6 +4019,27 @@ export
 numbers : SumInfo -> List CtorInfo
 numbers (MkSumInfo _ _ _ (Union arms)) = arms
 numbers _ = []
+
+||| Resolve a data constructor to its certified `CertifiedSequence` and role when
+||| its owning family lowers to `List`. Refuses malformed contracted families.
+public export
+data CtorProjection : (0 source : Name) -> Type where
+  Project : {0 w : CheckedWorld} -> {0 fam : DeclHandle w} -> {0 source : Name} ->
+            (0 rep : CertifiedSequence w fam) -> Name -> Nat -> List Bool -> CtorProjection source
+
+||| A certified source must fit exactly the tag and payload of the selected sum.
+export total
+placeCtor : SumInfo -> (src : Name) -> Maybe (CtorProjection src) -> Maybe (CtorInfo, Name, List Bool)
+placeCtor info src Nothing = do
+  ci <- find (\c => c.ctorName == src) info.ctors
+  Just (ci, src, ci.erasedPos)
+placeCtor info src (Just (Project _ name tag mask)) = do
+  guard (isExactListName info.tyName)
+  ci <- getAt tag info.ctors
+  let layout = if tag == 0 then [True] else [True, False, False]
+  guard (ci.ctorName == name && ci.ctorId == tag && ci.ctorSum == info.sumId &&
+         ci.arity == length layout && ci.erasedPos == layout && S (length ci.fieldTys) == ci.arity)
+  Just (ci, src, mask)
 
 ||| Single authoritative sum-layout registry indexed by `CheckedWorld`.
 ||| Constructor `MkSumRegistry` is private: every nominal, union, and poly sum

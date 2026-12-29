@@ -115,7 +115,7 @@ discoverSequenceCertByDecl tgd tdecl = do
               update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h NoSeqRep }
               pure (Right Nothing)
             SeqSealed ledger' cert => do
-              update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h (HasSeqRep (h ** cert)) }
+              update LSt { closureLedger := ledger', seqCache $= SortedMap.insert h (HasSeqRep (declarationHandle tdecl ** cert)) }
               pure (Right (Just cert))
             SeqRejected ledger' err => do
               update LSt { closureLedger := ledger' }
@@ -963,7 +963,7 @@ mutual
           if length keyArgs /= ar then
             failE (refuse RefPolymorphism fc ("wrong type argument count for " ++ show declName)
                      "supply all declared type arguments")
-          else
+           else
             case reserveNominalSum st0.sumReg tdecl keyArgs of
               Nothing => failE (refuse RefType fc ("invalid nominal sum declaration " ++ show declName)
                                   "report internal sum layout mismatch")

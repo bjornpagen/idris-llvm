@@ -79,14 +79,14 @@ fin3SubsetFin5 = (Refl, Refl, Refl)
 public export
 0 finOutOfRangeFaults :
   (b : Bits64) -> {auto 0 valid : ValidFinBound b} ->
-  (x : BitsWord (finBoundWidth b)) -> (rawBits x < cast b) = False ->
+  (x : BitsWord (finBoundWidth b)) -> (cast (rawBits x) < b) = False ->
   UOp.Value.scalarCast (CTUIntFin {b} {valid}) (VBits (finBoundWidth b) Unsigned x) = Stuck OutOfFinRange
 finOutOfRangeFaults _ _ oob = rewrite oob in Refl
 
 public export
 0 finNarrowInRangeExact :
   (b : Bits64) -> {auto 0 valid : ValidFinBound b} ->
-  (x : BitsWord (finBoundWidth b)) -> (rawBits x < cast b) = True ->
+  (x : BitsWord (finBoundWidth b)) -> (cast (rawBits x) < b) = True ->
   UOp.Value.scalarCast (CTUIntFin {b} {valid}) (VBits (finBoundWidth b) Unsigned x) =
   Exact (VFin b (cast (rawBits x)))
 finNarrowInRangeExact _ _ ok = rewrite ok in Refl
@@ -198,7 +198,7 @@ localOnlyRejectsLinear = (Refl, Refl, Refl, Refl, Refl)
 public export
 0 foldCastUIntFinOutOfRange :
   (b : Bits64) -> {auto 0 valid : ValidFinBound b} ->
-  (n : Integer) -> (rawBits (bitsWord (finBoundWidth b) n) < cast b) = False ->
+  (n : Integer) -> (cast (rawBits (bitsWord (finBoundWidth b) n)) < b) = False ->
   foldCast CastBitcast (TFin b) (CBits (finBoundWidth b) Unsigned n) = Nothing
 foldCastUIntFinOutOfRange b {valid} n oob =
   rewrite decEqRefl decEqWidth (finBoundWidth b) in
@@ -208,11 +208,13 @@ foldCastUIntFinOutOfRange b {valid} n oob =
 public export
 0 foldCastUIntFinInRange :
   (b : Bits64) -> {auto 0 valid : ValidFinBound b} ->
-  (n : Integer) -> (rawBits (bitsWord (finBoundWidth b) n) < cast b) = True ->
+  (n : Integer) -> (cast (rawBits (bitsWord (finBoundWidth b) n)) < b) = True ->
   foldCast CastBitcast (TFin b) (CBits (finBoundWidth b) Unsigned n) =
   Just (CFin b (cast (rawBits (bitsWord (finBoundWidth b) n))))
 foldCastUIntFinInRange b {valid} n ok =
   rewrite decEqRefl decEqWidth (finBoundWidth b) in
+  rewrite boolTrueRestore (isValidFinBound b) valid in
+  rewrite ok in
   rewrite boolTrueRestore (isValidFinBound b) valid in
   rewrite ok in Refl
 
@@ -536,7 +538,7 @@ public export
   (dt : AluDivTyping op (TInt w s)) -> (a : Value (TInt w s)) ->
   (d : BitsWord w) -> rawBits d = 0 ->
   scalarAlu (ATDiv dt) [a, VBits w s d] = Stuck DivisionByZero
-divByZeroAlwaysStuck (ADTDiv _ _) _ _ eq = rewrite eq in Refl
+divByZeroAlwaysStuck (ADTDiv _ _) (VBits _ _ _) d eq = rewrite rejectZero d eq in Refl
 
 public export
 0 fpNonFiniteCastAlwaysStuck :
@@ -1697,7 +1699,7 @@ propagateBadDrain _ _ _ _ _ gd [] _ inv =
   MkDrainOut inv.domEq (\_, h => h) inv.badSound (\u, p, hb, he => inv.offQueueClosed u p hb Refl he)
 propagateBadDrain _ _ _ _ Z gd (_ :: rest) ok _ =
   void (uninhabited (replace {p = \n => LTE n Z} (sym (plusSuccRightSucc (countTrue gd) (length rest))) ok))
-propagateBadDrain ss {base} src rv rSnd (S k) gd (u :: rest) ok inv =
+propagateBadDrain ss {base} src rv rSnd (S k) gd (u :: rest) budgetOk inv =
   stepEnq (enqueueBadSpec ss {base} gd rest (fromMaybe [] (stLookup u rv)) inv.domEq inv.badSound
             (\x, el => inv.queueBad x (elemConsTail x u rest el)) psDecl psSnd)
   where
@@ -1717,7 +1719,7 @@ propagateBadDrain ss {base} src rv rSnd (S k) gd (u :: rest) ok inv =
                                   (snd (enqueueBad gd rest (fromMaybe [] (stLookup u rv)))) rv
                                   (fromLteSucc (replace {p = \n => LTE n (S k)}
                                     (trans (sym (plusSuccRightSucc (countTrue gd) (length rest)))
-                                           (cong S (sym (enqueueBadMeasure gd rest (fromMaybe [] (stLookup u rv)))))) ok)))
+                                           (cong S (sym (enqueueBadMeasure gd rest (fromMaybe [] (stLookup u rv)))))) budgetOk)))
     stepEnq enq =
       let inv1 = MkDrainInv enq.domEq' enq.badSound' enq.queueBad' $
             \x, p, hxBad, notQ1, hEdge => case decEq x u of
@@ -1730,7 +1732,7 @@ propagateBadDrain ss {base} src rv rSnd (S k) gd (u :: rest) ok inv =
                   (snd (enqueueBad gd rest (fromMaybe [] (stLookup u rv))))
                   (fromLteSucc (replace {p = \n => LTE n (S k)}
                     (trans (sym (plusSuccRightSucc (countTrue gd) (length rest)))
-                           (cong S (sym (enqueueBadMeasure gd rest (fromMaybe [] (stLookup u rv)))))) ok))
+                           (cong S (sym (enqueueBadMeasure gd rest (fromMaybe [] (stLookup u rv)))))) budgetOk))
                   inv1
       in MkDrainOut out.domEqF (\x, hx => enq.trueBack x (out.trueBackF x hx)) out.badSoundF out.badRevClosedF
 
@@ -1895,31 +1897,27 @@ initImmutableSpec ss base src ((sid, cs) :: rest) st inv allLk =
              Here => rowCheckedMono {row = (sid, cs)} ih.trueBack ih.revMono sr.rowOk
              There q => ih.rowsOk r q)
 
-0 finishPropagateExact :
+0 drainedTableExact :
   (ss : List (Nat, List (List Ty))) -> (base : SumTree (List (List Ty))) -> (0 src : SourceSumTable ss base) ->
   (0 initRes : InitRowsRes ss base ss
                  (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base))
                  (initImmState base ss)) ->
+  (res : SumTree Bool) ->
+  (0 drain : DrainOut ss base (initImmState base ss).rev (initImmState base ss).good res) ->
   (t : Ty) ->
-  immutableResultTyIn (finishImmutableBase base ss) t = isImmutableResultTy (sumsTypeEnv ss) t
-finishPropagateExact ss base src initRes t =
-  let res = finishImmutableBase base ss
-      drain = propagateBadDrain ss src (initImmState base ss).rev initRes.inv'.revSound
-                (stSize base) (initImmState base ss).good (initImmState base ss).queue
-                (initImmutableBudget base ss)
-                (MkDrainInv initRes.inv'.goodDom initRes.inv'.badSound initRes.inv'.queueBad
-                   (\u, _, hu, notQ, _ => absurd (trans (sym (initRes.inv'.badInQueue u hu)) notQ)))
-      clTbl : ClosedSumTable ImmutableResult (sumsTypeEnv ss) (sumTreeOk res)
+  immutableResultTyIn res t = isImmutableResultTy (sumsTypeEnv ss) t
+drainedTableExact ss base src initRes res drain t =
+  let clTbl : ClosedSumTable ImmutableResult (sumsTypeEnv ss) (sumTreeOk res)
       clTbl sid okSid with (stLookup sid res) proof hLk
         _ | Nothing    = absurd okSid
         _ | Just False = absurd okSid
         _ | Just True  =
-          let (cs ** hBase) = isJustTrueSome (stLookup sid base) (rewrite sym (drain.domEqF sid) in rewrite hLk in Refl)
+          let (cs ** hBase) = isJustTrueSome (stLookup sid base) (trans (sym (drain.domEqF sid)) (cong isJust hLk))
               (deps ** (hInsp, hDeps)) = initRes.rowsOk (sid, cs) (src.rowComplete sid cs hBase) (drain.trueBackF sid hLk)
               allOk : (d : Nat) -> elem d deps = True -> sumTreeOk res d = True
               allOk d elD =
                 let (declD, inRev) = hDeps d elD
-                    (b ** hb) = isJustTrueSome (stLookup d res) (rewrite drain.domEqF d in declD)
+                    (b ** hb) = isJustTrueSome (stLookup d res) (trans (drain.domEqF d) declD)
                 in case b of
                      True  => rewrite hb in Refl
                      False => case trans (sym hLk) (drain.badRevClosedF d sid hb inRev) of Refl impossible
@@ -1928,7 +1926,7 @@ finishPropagateExact ss base src initRes t =
       mxTbl cand clC sid okC =
         let (_ ** (lkC, _)) = clC sid okC
             (cs ** (hBase, _)) = mapJustInv (stLookup sid base) (trans (sym (src.envParity sid)) lkC)
-            (b ** hb) = isJustTrueSome (stLookup sid res) (rewrite drain.domEqF sid in rewrite hBase in Refl)
+            (b ** hb) = isJustTrueSome (stLookup sid res) (trans (drain.domEqF sid) (cong isJust hBase))
         in case b of
              True  => rewrite hb in Refl
              False => absurd (trans (sym okC) (forcedBadNotInClosed ss src cand clC sid (drain.badSoundF sid hb)))
@@ -1949,12 +1947,17 @@ public export
   immutableResultTyIn (finishImmutableBase base ss) t = isImmutableResultTy (sumsTypeEnv ss) t
 concretePropagateExact ss base built t =
   let src = indexSourceSums ss base built
-  in finishPropagateExact ss base src
-       (initImmutableSpec ss base src ss
+      initRes = initImmutableSpec ss base src ss
           (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base))
           (initBaseInv ss base)
-          (\(sid, cs), el => trans (sym (src.baseEq sid)) (src.rowSound sid cs el)))
-       t
+          (\(sid, cs), el => trans (sym (src.baseEq sid)) (src.rowSound sid cs el))
+      inv = initRes.inv'
+      drain = propagateBadDrain ss src (initImmState base ss).rev inv.revSound
+                (stSize base) (initImmState base ss).good (initImmState base ss).queue
+                (initImmutableBudget base ss)
+                (MkDrainInv inv.goodDom inv.badSound inv.queueBad
+                   (\u, _, hu, notQ, _ => absurd (trans (sym (inv.badInQueue u hu)) notQ)))
+  in drainedTableExact ss base src initRes (finishImmutableBase base ss) drain t
 
 public export
 0 immutableSumTableExact :

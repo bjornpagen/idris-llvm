@@ -12,6 +12,7 @@ import Data.Maybe
 import Data.Nat
 import Linear.ST
 import UOp.Arena
+import UOp.Op
 import UOp.ExtSym
 import UOp.Id.Numbered
 import UOp.Types
@@ -744,17 +745,16 @@ mergeRows key isBase base patch upserts = do
   let added = map snd (filter (\(k, _) => not (isBase k)) upserts)
   pure (catMaybes (reverse kept) ++ added)
 
-||| Materialize the transaction's `FnGraph`.
-||| Clean transactions return the original immutable graph with zero rebuild.
+||| The editor owns the function identity. A transaction supplies only its rows.
 export
-commitTxST : BodyTx s ph ds -> ST s FnGraph
+commitTxST : BodyTx s ph ds -> ST s (List UOpNode, List RegionNode)
 commitTxST (MkBodyTx base np rp _ _ _ df) = do
   let fg = checkedGraph base
   isDirty <- readSTRef df
   ifST (not isDirty)
-    (pure fg)
+    (pure (fg.nodes, fg.regions))
     (do upNodes <- upsertRows np
         upRgns  <- upsertRows rp
         nodes <- mergeRows (.nodeId) (isJust . bodyNode base) fg.nodes np upNodes
         rgns  <- mergeRows (.rgnId) (isJust . bodyRegion base) fg.regions rp upRgns
-        pure ({ nodes := nodes, regions := rgns } fg))
+        pure (nodes, rgns))
