@@ -451,9 +451,9 @@ decideSameInt1 [TInt w1 s1] (TInt w2 s2) ctor =
 decideSameInt1 _ _ _ = Nothing
 
 public export
-matchSameInt2 : {0 w1, w2, w3 : Width} -> {0 s1, s2, s3 : Signedness} ->
+matchSameInt2 : {0 op : AluOp} -> {0 w1, w2, w3 : Width} -> {0 s1, s2, s3 : Signedness} ->
                 Dec (w1 = w2) -> Dec (w1 = w3) -> Dec (s1 = s2) -> Dec (s1 = s3) ->
-                ({w : Width} -> {s : Signedness} -> AluTyping op [TInt w s, TInt w s] (TInt w s)) ->
+                AluTyping op [TInt w1 s1, TInt w1 s1] (TInt w1 s1) ->
                 Maybe (AluTyping op [TInt w1 s1, TInt w2 s2] (TInt w3 s3))
 matchSameInt2 (Yes Refl) (Yes Refl) (Yes Refl) (Yes Refl) ctor = Just ctor
 matchSameInt2 _ _ _ _ _ = Nothing
@@ -463,14 +463,14 @@ decideSameInt2 : (args : List Ty) -> (res : Ty) ->
                  ({w : Width} -> {s : Signedness} -> AluTyping op [TInt w s, TInt w s] (TInt w s)) ->
                  Maybe (AluTyping op args res)
 decideSameInt2 [TInt w1 s1, TInt w2 s2] (TInt w3 s3) ctor =
-  matchSameInt2 (decEqWidth w1 w2) (decEqWidth w1 w3) (decEqSignedness s1 s2) (decEqSignedness s1 s3) ctor
+  matchSameInt2 (decEqWidth w1 w2) (decEqWidth w1 w3) (decEqSignedness s1 s2) (decEqSignedness s1 s3) (ctor {w = w1} {s = s1})
 decideSameInt2 _ _ _ = Nothing
 
 public export
-matchSigned2 : {0 w1, w2, w3 : Width} -> {0 s1, s2, s3, sgn : Signedness} ->
+matchSigned2 : {0 op : AluOp} -> {0 w1, w2, w3 : Width} -> {0 s1, s2, s3, sgn : Signedness} ->
                Dec (w1 = w2) -> Dec (w1 = w3) ->
                Dec (s1 = sgn) -> Dec (s2 = sgn) -> Dec (s3 = sgn) ->
-               ({w : Width} -> AluTyping op [TInt w sgn, TInt w sgn] (TInt w sgn)) ->
+               AluTyping op [TInt w1 sgn, TInt w1 sgn] (TInt w1 sgn) ->
                Maybe (AluTyping op [TInt w1 s1, TInt w2 s2] (TInt w3 s3))
 matchSigned2 (Yes Refl) (Yes Refl) (Yes Refl) (Yes Refl) (Yes Refl) ctor = Just ctor
 matchSigned2 _ _ _ _ _ _ = Nothing
@@ -481,7 +481,8 @@ decideSigned2 : (sgn : Signedness) -> (args : List Ty) -> (res : Ty) ->
                 Maybe (AluTyping op args res)
 decideSigned2 sgn [TInt w1 s1, TInt w2 s2] (TInt w3 s3) ctor =
   matchSigned2 (decEqWidth w1 w2) (decEqWidth w1 w3)
-               (decEqSignedness s1 sgn) (decEqSignedness s2 sgn) (decEqSignedness s3 sgn) ctor
+               (decEqSignedness s1 sgn) (decEqSignedness s2 sgn) (decEqSignedness s3 sgn)
+               (ctor {w = w1})
 decideSigned2 _ _ _ _ = Nothing
 
 public export
