@@ -99,7 +99,7 @@ pullApplyGraph tbl fg =
 0 retiredFate : {0 fg : FnGraph} -> (0 tbl : PullEditTable) ->
                 MapAll (\_, u => DefIn fg u) tbl.substMap ->
                 UOpId -> EraseReason -> FateOut fg
-retiredFate tbl sites u why with (nmLookup u.ordinal tbl.substMap) proof eq
+retiredFate tbl sites u why with (stLookup u.ordinal tbl.substMap) proof eq
   _ | Nothing = singleton (Erased why)
   _ | Just v = singleton (Survives (MkDefSite v (nmAt u.ordinal v tbl.substMap sites eq)))
 
@@ -181,38 +181,38 @@ record TailCallEdit where
   callId : UOpId
   args   : List UOpId
 
-tailToCallNode : NatMap TailCallEdit -> UOpNode -> UOpNode
-tailToCallNode byTerm nd = case nmLookup nd.nodeId.ordinal byTerm of
+tailToCallNode : SumTree TailCallEdit -> UOpNode -> UOpNode
+tailToCallNode byTerm nd = case stLookup nd.nodeId.ordinal byTerm of
   Just e  => (mkTermNode nd.nodeId e.rgnId [e.callId] InstReturn).node
   Nothing => nd
 
-0 tailToCallNodeId : (byTerm : NatMap TailCallEdit) -> (nd : UOpNode) ->
+0 tailToCallNodeId : (byTerm : SumTree TailCallEdit) -> (nd : UOpNode) ->
                      (tailToCallNode byTerm nd).nodeId = nd.nodeId
-tailToCallNodeId byTerm nd with (nmLookup nd.nodeId.ordinal byTerm)
+tailToCallNodeId byTerm nd with (stLookup nd.nodeId.ordinal byTerm)
   _ | Just _  = Refl
   _ | Nothing = Refl
 
-tailToCallRgn : NatMap TailCallEdit -> RegionNode -> RegionNode
-tailToCallRgn byRgn rn = case nmLookup rn.rgnId.ordinal byRgn of
+tailToCallRgn : SumTree TailCallEdit -> RegionNode -> RegionNode
+tailToCallRgn byRgn rn = case stLookup rn.rgnId.ordinal byRgn of
   Just e  => { stmts := rn.stmts ++ [e.callId] } rn
   Nothing => rn
 
-0 tailToCallRgnArgs : (byRgn : NatMap TailCallEdit) -> (rn : RegionNode) ->
+0 tailToCallRgnArgs : (byRgn : SumTree TailCallEdit) -> (rn : RegionNode) ->
                       (tailToCallRgn byRgn rn).args = rn.args
-tailToCallRgnArgs byRgn (MkRegionNode rid par knd args ds ss trm) with (nmLookup rid.ordinal byRgn)
+tailToCallRgnArgs byRgn (MkRegionNode rid par knd args ds ss trm) with (stLookup rid.ordinal byRgn)
   _ | Just _  = Refl
   _ | Nothing = Refl
 
 tailToCallAddedNode : Ty -> TailCallEdit -> UOpNode
 tailToCallAddedNode retTy e = (mkStmtNode e.callId retTy e.rgnId e.args (InstCall e.callee) {result = Refl}).node
 
-tailToCallGraph : NatMap TailCallEdit -> NatMap TailCallEdit -> List TailCallEdit -> FnGraph -> FnGraph
+tailToCallGraph : SumTree TailCallEdit -> SumTree TailCallEdit -> List TailCallEdit -> FnGraph -> FnGraph
 tailToCallGraph byTerm byRgn edits fg =
   MkFnGraph fg.fnId fg.fnName fg.retTy fg.root
     (map (tailToCallNode byTerm) fg.nodes ++ map (tailToCallAddedNode fg.retTy) edits)
     (map (tailToCallRgn byRgn) fg.regions)
 
-0 tailToCallFate : (0 byTerm, byRgn : NatMap TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
+0 tailToCallFate : (0 byTerm, byRgn : SumTree TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
                    (u : UOpId) -> DefIn fg u -> FateOut (tailToCallGraph byTerm byRgn edits fg)
 tailToCallFate byTerm byRgn edits fg u (InNode nd nIn eq) =
   let 0 el' = elemAppendLeft (elemMap (tailToCallNode byTerm) nIn)
@@ -223,7 +223,7 @@ tailToCallFate byTerm byRgn edits fg u (InFormal r rIn a aIn eq) =
       0 aIn' = replace {p = Elem a} (sym (tailToCallRgnArgs byRgn r)) aIn
   in singleton (Survives (MkDefSite u (InFormal (tailToCallRgn byRgn r) rIn' a aIn' eq)))
 
-0 tailToCallIntros : (0 byTerm, byRgn : NatMap TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
+0 tailToCallIntros : (0 byTerm, byRgn : SumTree TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
                      List (DefSite (tailToCallGraph byTerm byRgn edits fg), IntroReason)
 tailToCallIntros byTerm byRgn edits fg =
   introduced (map (tailToCallAddedNode fg.retTy) edits)
@@ -235,14 +235,14 @@ TailOrigin before e = Exists (\tn => (Elem tn before.nodes, tn.nodeId = e.termId
                                       tn.instr = InstTailCall e.callee, tn.src = e.args))
 
 public export
-0 TailEditValid : NatMap TailCallEdit -> NatMap TailCallEdit -> FnGraph -> TailCallEdit -> Type
+0 TailEditValid : SumTree TailCallEdit -> SumTree TailCallEdit -> FnGraph -> TailCallEdit -> Type
 TailEditValid byTerm byRgn before e =
-  ( nmLookup e.termId.ordinal byTerm = Just e
-  , nmLookup e.rgnId.ordinal byRgn = Just e
+  ( stLookup e.termId.ordinal byTerm = Just e
+  , stLookup e.rgnId.ordinal byRgn = Just e
   , TailOrigin before e )
 
 public export
-0 ValidTailCallEdits : NatMap TailCallEdit -> NatMap TailCallEdit -> List TailCallEdit -> FnGraph -> Type
+0 ValidTailCallEdits : SumTree TailCallEdit -> SumTree TailCallEdit -> List TailCallEdit -> FnGraph -> Type
 ValidTailCallEdits byTerm byRgn edits before = All (TailEditValid byTerm byRgn before) edits
 
 0 allTailLaws : (retTy : Ty) -> (edits : List TailCallEdit) ->
@@ -281,7 +281,7 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
                          CafWrapSteps before.retTy before.root (cafWrapNewRoot before) m f r) ->
                 Rule Nothing PhPostArrays plain before (cafWrapGraph before)
                   (GStep (cong (.fnId) sig) Refl (cafWrapFate before) (cafWrapIntros before))
-  TailToCallStep : {0 before : FnGraph} -> {0 byTerm, byRgn : NatMap TailCallEdit} ->
+  TailToCallStep : {0 before : FnGraph} -> {0 byTerm, byRgn : SumTree TailCallEdit} ->
                    {0 edits : List TailCallEdit} ->
                    (0 sig : graphSignature (tailToCallGraph byTerm byRgn edits before) = graphSignature before) ->
                    (0 nonEmpty : NonEmpty edits) ->
@@ -372,9 +372,9 @@ fusePullRoundST fg0 live exact = do
       Right tbl <- buildPullTable fg0 fusable | Left err => pure (FuseStepFailed err)
       pure (finishPullRound fg0 live exact fusable cands ne tbl)
 
-checkTailLookup : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
-                  Maybe (Subset () (\_ => nmLookup k tbl = Just e))
-checkTailLookup tbl k (MkTailCallEdit r t c u xs) with (nmLookup k tbl)
+checkTailLookup : (tbl : SumTree TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
+                  Maybe (Subset () (\_ => stLookup k tbl = Just e))
+checkTailLookup tbl k (MkTailCallEdit r t c u xs) with (stLookup k tbl)
   _ | Nothing = Nothing
   _ | Just (MkTailCallEdit r' t' c' u' ys) = do
     Yes Refl <- pure (decEq r r') | No _ => Nothing
@@ -399,7 +399,7 @@ selectTail supply edits r (Element tn el) with (tn.instr) proof tailEq
       pure True
   _ | _ = pure True
 
-checkValidTailEdits : (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) ->
+checkValidTailEdits : (byTerm, byRgn : SumTree TailCallEdit) -> (edits : List TailCallEdit) ->
                       (0 before : FnGraph) -> (0 sources : All (TailOrigin before) edits) ->
                       Maybe (Subset () (\_ => ValidTailCallEdits byTerm byRgn edits before))
 checkValidTailEdits _ _ [] _ [] = Just (Element () [])
@@ -429,7 +429,7 @@ wrapNoTails fg noTails with (fg.rootArgs) proof rEq
   _ | _ = keep
 
 wrapTailResult : {0 plain : List Nat} -> (fg : FnGraph) ->
-                 (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) ->
+                 (byTerm, byRgn : SumTree TailCallEdit) -> (edits : List TailCallEdit) ->
                  (0 ne : NonEmpty edits) -> (0 sources : All (TailOrigin fg) edits) ->
                  Edit Nothing PhPostArrays plain fg
 wrapTailResult fg byTerm byRgn edits ne sources =
@@ -466,8 +466,8 @@ wrapPureCaf {plain} fg = case decideBool (anyList ((== OpTailCall) . (.op)) fg.n
     in case edits of
       Element [] _ => keep
       Element (e :: es) sources =>
-        let byTerm = foldl (\m, ed => nmInsert ed.termId.ordinal ed m) NLeaf (e :: es)
-            byRgn = foldl (\m, ed => nmInsert ed.rgnId.ordinal ed m) NLeaf (e :: es)
+        let byTerm = foldl (\m, ed => stInsert ed.termId.ordinal ed m) STLeaf (e :: es)
+            byRgn = foldl (\m, ed => stInsert ed.rgnId.ordinal ed m) STLeaf (e :: es)
         in wrapTailResult fg byTerm byRgn (e :: es) IsNonEmpty sources
 
 -- General projection and dead-code elimination run uniformly in Rewrite.Body.

@@ -155,6 +155,22 @@ stInsertUnique k v t = case stInsertGo k v t of
   Left d   => Left d
   Right t' => Right (makeBlack t')
 
+public export
+stInsertWithGo : (a -> a -> a) -> Nat -> a -> SumTree a -> SumTree a
+stInsertWithGo _ k v STLeaf = STNode Red k v STLeaf STLeaf
+stInsertWithGo merge k v (STNode c k' v' l r) = case compareNat k k' of
+  LT => balanceL c k' v' (stInsertWithGo merge k v l) r
+  EQ => STNode c k (merge v v') l r
+  GT => balanceR c k' v' l (stInsertWithGo merge k v r)
+
+public export
+stInsertWith : (a -> a -> a) -> Nat -> a -> SumTree a -> SumTree a
+stInsertWith merge k v t = makeBlack (stInsertWithGo merge k v t)
+
+public export
+stInsert : Nat -> a -> SumTree a -> SumTree a
+stInsert = stInsertWith const
+
 ||| Build a balanced Red-Black `SumTree` directly from `List (Nat, a)`.
 ||| Returns `Left dupKey` if any key repeats. Right-to-left insertion preserves
 ||| `lookupRow` order cleanly via `stLookupBuildUnique`.

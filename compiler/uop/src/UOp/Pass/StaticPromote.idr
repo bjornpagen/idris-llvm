@@ -31,10 +31,10 @@ hasFreshCon : FnGraph -> Bool
 hasFreshCon fg = any (\n => case n.instr of InstCon _ _ FreshCell => True; _ => False) fg.nodes
 
 private
-collectAllowedST : (Nat -> ST s Bool) -> List (Nat, List (List Ty)) -> ST s (NatMap ())
+collectAllowedST : (Nat -> ST s Bool) -> List (Nat, List (List Ty)) -> ST s (SumTree ())
 collectAllowedST eligible = foldListST (\tbl, (sid, _) => do
   ok <- eligible sid
-  pure (if ok then nmInsert sid () tbl else tbl)) NLeaf
+  pure (if ok then stInsert sid () tbl else tbl)) STLeaf
 
 -- Only a fresh constructor can become static. A reference to a static
 -- literal by itself does not require a worklist.
@@ -113,7 +113,7 @@ Show StaticPromoteError where
 
 private
 data PromoRun : (0 input : UIRModule) -> Type where
-  MkPromoRun : (0 allowed : NatMap ()) ->
+  MkPromoRun : (0 allowed : SumTree ()) ->
                (revision : BodyRevision (\_ => ()) input.fns) ->
                (tally : Nat) ->
                (0 sumsOk : ClosedPromoSums input allowed) ->
@@ -138,7 +138,7 @@ runStaticPromotion src job = takeInput job $ \t =>
         Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
           | Nothing => pure (Left ErrPromoSumsNotClosed)
         case allowed of
-          NLeaf => pure (Right (MkPromoRun NLeaf (Arena.Revised input.fns [] (allUnedited input.fns)) 0 sumsOk (allRefl input.fns)))
+          STLeaf => pure (Right (MkPromoRun STLeaf (Arena.Revised input.fns [] (allUnedited input.fns)) 0 sumsOk (allRefl input.fns)))
           _ => do
             Right (PromotedInOrder rev tally fnsOk) <-
               promoteFnsST allowed input.fns (\fg =>
@@ -163,6 +163,6 @@ runStaticPromotion src job = takeInput job $ \t =>
     allUnedited [] = Unedited
     allUnedited (_ :: fs) = RetainedBody () (allUnedited fs)
 
-    0 allRefl : {0 allowed : NatMap ()} -> (fs : List FnGraph) -> All2 (FnPromoProof allowed) fs fs
+    0 allRefl : {0 allowed : SumTree ()} -> (fs : List FnGraph) -> All2 (FnPromoProof allowed) fs fs
     allRefl [] = Nil2
     allRefl (f :: fs) = Cons2 (fnPromoRefl f) (allRefl fs)

@@ -27,8 +27,8 @@ import UOp.Pass.Test.Sweep.Clients.Occurrences
 %hide UOp.Arena.before
 %default total
 
-promoAllowed : NatMap ()
-promoAllowed = nmInsert 0 () NLeaf
+promoAllowed : SumTree ()
+promoAllowed = stInsert 0 () STLeaf
 
 promoSums : List (Nat, List (List Ty))
 promoSums = [(0, [[clientI64], [clientI64, TSum 0]])]

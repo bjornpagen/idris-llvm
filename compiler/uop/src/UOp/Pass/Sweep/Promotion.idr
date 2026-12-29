@@ -23,11 +23,11 @@ import UOp.Types
 %default total
 
 public export
-isAllowedSum : NatMap () -> Nat -> Bool
-isAllowedSum tbl sid = isJust (nmLookup sid tbl)
+isAllowedSum : SumTree () -> Nat -> Bool
+isAllowedSum tbl sid = isJust (stLookup sid tbl)
 
 public export
-0 SumEntryPromoClosed : (0 allowed : NatMap ()) -> (0 mod : UIRModule) -> (0 sid : Nat) -> Type
+0 SumEntryPromoClosed : (0 allowed : SumTree ()) -> (0 mod : UIRModule) -> (0 sid : Nat) -> Type
 SumEntryPromoClosed allowed mod sid =
   (ctors : List (List Ty) ** deps : List Nat **
     ( Elem (sid, ctors) mod.sums
@@ -35,13 +35,13 @@ SumEntryPromoClosed allowed mod sid =
     , All (\dep => isAllowedSum allowed dep = True) deps ))
 
 public export
-0 NoUniqueArg : (0 allowed : NatMap ()) -> FnGraph -> Type
+0 NoUniqueArg : (0 allowed : SumTree ()) -> FnGraph -> Type
 NoUniqueArg allowed fg =
   isUniqueIdentityFn fg = False ->
   All (\r => All (\a => a.argMode = Unique -> (sid : Nat) -> a.argTy = TSum sid -> isAllowedSum allowed sid = False) r.args) fg.regions
 
 public export
-record ClosedPromoSums (0 mod : UIRModule) (0 allowed : NatMap ()) where
+record ClosedPromoSums (0 mod : UIRModule) (0 allowed : SumTree ()) where
   constructor MkClosedPromoSums
   0 sumsClosed : MapAll (\sid, _ => SumEntryPromoClosed allowed mod sid) allowed
   0 noUnique   : All (NoUniqueArg allowed) mod.fns
@@ -57,19 +57,19 @@ record PromoSlot (0 order : List UOpId) where
   0 here : SuffixAt order position (item :: rest)
 
 public export
-promotedMapOf : (order : List UOpId) -> NatMap (PromoSlot order)
+promotedMapOf : (order : List UOpId) -> SumTree (PromoSlot order)
 promotedMapOf order = number 0 order Start
   where
-    number : (n : Nat) -> (us : List UOpId) -> (0 at : SuffixAt order n us) -> NatMap (PromoSlot order)
-    number _ [] _ = NLeaf
-    number n (u :: us) at = nmInsert u.ordinal (ScheduledAt u n us at) (number (S n) us (Next at))
+    number : (n : Nat) -> (us : List UOpId) -> (0 at : SuffixAt order n us) -> SumTree (PromoSlot order)
+    number _ [] _ = STLeaf
+    number n (u :: us) at = stInsert u.ordinal (ScheduledAt u n us at) (number (S n) us (Next at))
 
 public export
-promoItem : NatMap (PromoSlot order) -> UOpId -> Maybe UOpId
-promoItem tbl u = map (.item) (nmLookup u.ordinal tbl)
+promoItem : SumTree (PromoSlot order) -> UOpId -> Maybe UOpId
+promoItem tbl u = map (.item) (stLookup u.ordinal tbl)
 
 public export
-data NodePromoRel : {0 order : List UOpId} -> (0 allowed : NatMap ()) -> (0 promoted : NatMap (PromoSlot order)) ->
+data NodePromoRel : {0 order : List UOpId} -> (0 allowed : SumTree ()) -> (0 promoted : SumTree (PromoSlot order)) ->
                     UOpNode -> UOpNode -> Type where
   PromoUnchanged : (0 notPromoted : promoItem promoted nd.nodeId = Nothing) ->
                    NodePromoRel allowed promoted nd nd
@@ -82,7 +82,7 @@ data NodePromoRel : {0 order : List UOpId} -> (0 allowed : NatMap ()) -> (0 prom
 
 -- Replacing a fresh allocation can only change its storage class.
 export
-0 promoNodeInterface : {0 promoted : NatMap (PromoSlot order)} -> NodePromoRel allowed promoted nd nd' ->
+0 promoNodeInterface : {0 promoted : SumTree (PromoSlot order)} -> NodePromoRel allowed promoted nd nd' ->
                        (nd'.nodeId, nd'.home, nd'.src, nd'.ty) = (nd.nodeId, nd.home, nd.src, nd.ty)
 promoNodeInterface (PromoUnchanged _) = Refl
 promoNodeInterface {nd} (PromoFreshToStatic sid cid isFresh _ _ exact) =
@@ -98,7 +98,7 @@ data PromoDepOk : (0 before : FnGraph) -> (0 earlier : List UOpId) -> UOpId -> T
   DepEarlier  : (0 inEarlier : Elem u earlier) -> PromoDepOk before earlier u
 
 public export
-data ClosedPromoOrder : (0 allowed : NatMap ()) -> (0 before : FnGraph) ->
+data ClosedPromoOrder : (0 allowed : SumTree ()) -> (0 before : FnGraph) ->
                         (0 earlier : List UOpId) -> (0 order : List UOpId) -> Type where
   PromoOrderNil  : ClosedPromoOrder allowed before earlier []
   PromoOrderCons : {0 u : UOpId} -> {0 rest : List UOpId} ->
@@ -111,7 +111,7 @@ data ClosedPromoOrder : (0 allowed : NatMap ()) -> (0 before : FnGraph) ->
                    ClosedPromoOrder allowed before earlier (u :: rest)
 
 export
-record FnPromoProof (0 allowed : NatMap ()) (before, after : FnGraph) where
+record FnPromoProof (0 allowed : SumTree ()) (before, after : FnGraph) where
   constructor MkFnPromoProof
   0 order    : List UOpId
   0 sameId   : after.fnId = before.fnId
@@ -122,18 +122,18 @@ record FnPromoProof (0 allowed : NatMap ()) (before, after : FnGraph) where
   0 nodesRel : All2 (NodePromoRel allowed (promotedMapOf order)) before.nodes after.nodes
   0 orderOk  : ClosedPromoOrder allowed before [] order
 
-0 allNodesUnchanged : {0 allowed : NatMap ()} -> (ns : List UOpNode) ->
-                      All2 (NodePromoRel {order = []} allowed NLeaf) ns ns
+0 allNodesUnchanged : {0 allowed : SumTree ()} -> (ns : List UOpNode) ->
+                      All2 (NodePromoRel {order = []} allowed STLeaf) ns ns
 allNodesUnchanged [] = Nil2
 allNodesUnchanged (nd :: rest) = Cons2 (PromoUnchanged Refl) (allNodesUnchanged rest)
 
 export
-0 fnPromoRefl : {0 allowed : NatMap ()} -> (0 fg : FnGraph) -> FnPromoProof allowed fg fg
+0 fnPromoRefl : {0 allowed : SumTree ()} -> (0 fg : FnGraph) -> FnPromoProof allowed fg fg
 fnPromoRefl fg =
   MkFnPromoProof [] Refl Refl Refl Refl Refl (allNodesUnchanged fg.nodes) PromoOrderNil
 
 export
-0 fnPromoSameSig : {0 allowed : NatMap ()} -> {0 before, after : FnGraph} ->
+0 fnPromoSameSig : {0 allowed : SumTree ()} -> {0 before, after : FnGraph} ->
                    (0 prf : FnPromoProof allowed before after) ->
                    graphSignature after = graphSignature before
 fnPromoSameSig {before = MkFnGraph _ _ _ _ _ _} {after = MkFnGraph _ _ _ _ _ _} prf =
@@ -147,14 +147,14 @@ fnPromoSameSig {before = MkFnGraph _ _ _ _ _ _} {after = MkFnGraph _ _ _ _ _ _} 
 sameSuffix Start Start = Refl
 sameSuffix (Next p) (Next q) = snd (consInjective (sameSuffix p q))
 
-slotOfId : NatMap (PromoSlot order) -> UOpId -> Maybe Nat
-slotOfId slots u = map (.position) (nmLookup u.ordinal slots)
+slotOfId : SumTree (PromoSlot order) -> UOpId -> Maybe Nat
+slotOfId slots u = map (.position) (stLookup u.ordinal slots)
 
 -- The prefix is erased. Crossing its boundary both introduces the new
 -- operand and records that its position can never be admitted again.
 record PromoCursor (0 order, earlier : List UOpId) where
   constructor AtPromotion
-  slots : NatMap (PromoSlot order)
+  slots : SumTree (PromoSlot order)
   next : Nat
   0 available : (s : PromoSlot order) -> LT s.position next -> Elem s.item earlier
   0 past : (u : UOpId) -> (j : Nat) -> Elem u earlier -> slotOfId slots u = Just j -> LT j next
@@ -179,7 +179,7 @@ advance cur at here = AtPromotion cur.slots (S cur.next) available' past'
       replace {p = \i => LT i (S cur.next)} (injective (trans (sym here) eq)) reflexive
     past' v j (There el) eq = lteSuccRight (cur.past v j el eq)
 
-checkSumDepsGo : (allowed : NatMap ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
+checkSumDepsGo : (allowed : SumTree ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
                  (res : Maybe (List Nat)) ->
                  (0 pEq : promotionDependencies (MkSumMeta sid cs False) = res) ->
                  Maybe (Subset () (\_ => (deps : List Nat ** (promotionDependencies (MkSumMeta sid cs False) = Just deps, All (\dep => isAllowedSum allowed dep = True) deps))))
@@ -190,7 +190,7 @@ checkSumDepsGo allowed sid cs (Just deps) pEq = do
     IsFalse _ => Nothing) deps
   pure (Element () (deps ** (pEq, depsOk)))
 
-checkSumDeps : (allowed : NatMap ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
+checkSumDeps : (allowed : SumTree ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
                Maybe (Subset () (\_ => (deps : List Nat ** (promotionDependencies (MkSumMeta sid cs False) = Just deps, All (\dep => isAllowedSum allowed dep = True) deps))))
 checkSumDeps allowed sid cs = checkSumDepsGo allowed sid cs (promotionDependencies (MkSumMeta sid cs False)) Refl
 
@@ -202,7 +202,7 @@ sumIdOf _ = Nothing
 0 sumIdOfEq : {0 t : Ty} -> {0 s : Nat} -> t = TSum s -> sumIdOf t = Just s
 sumIdOfEq Refl = Refl
 
-checkNoUniqueArgTy : (allowed : NatMap ()) -> (a : BlockArg) -> (res : Maybe Nat) -> (0 eq : sumIdOf a.argTy = res) ->
+checkNoUniqueArgTy : (allowed : SumTree ()) -> (a : BlockArg) -> (res : Maybe Nat) -> (0 eq : sumIdOf a.argTy = res) ->
                      Maybe (Subset () (\_ => a.argMode = Unique -> (s : Nat) -> a.argTy = TSum s -> isAllowedSum allowed s = False))
 checkNoUniqueArgTy allowed a (Just sid) eq = case decideBool (isAllowedSum allowed sid) of
   IsFalse dis => Just (Element () (\_, s, tyEq =>
@@ -211,7 +211,7 @@ checkNoUniqueArgTy allowed a (Just sid) eq = case decideBool (isAllowedSum allow
 checkNoUniqueArgTy _ a Nothing eq = Just (Element () (\_, _, tyEq =>
   case trans (sym eq) (sumIdOfEq tyEq) of {}))
 
-checkNoUniqueArg : (allowed : NatMap ()) -> (fg : FnGraph) ->
+checkNoUniqueArg : (allowed : SumTree ()) -> (fg : FnGraph) ->
                    Maybe (Subset () (\_ => NoUniqueArg allowed fg))
 checkNoUniqueArg allowed fg = case decideBool (isUniqueIdentityFn fg) of
   IsTrue isId => Just (Element () (\notId => absurd (trans (sym notId) isId)))
@@ -222,19 +222,19 @@ checkNoUniqueArg allowed fg = case decideBool (isUniqueIdentityFn fg) of
         Yes _ => checkNoUniqueArgTy allowed a (sumIdOf a.argTy) Refl) r.args) fg.regions
     pure (Element () (\_ => rOk))
 
-0 mkSumEntryClosed : {0 allowed : NatMap ()} -> {0 mod : UIRModule} -> {0 sid : Nat} ->
+0 mkSumEntryClosed : {0 allowed : SumTree ()} -> {0 mod : UIRModule} -> {0 sid : Nat} ->
                      (0 cs : List (List Ty)) -> (0 el : Elem (sid, cs) mod.sums) ->
                      (0 prf : (deps : List Nat ** (promotionDependencies (MkSumMeta sid cs False) = Just deps, All (\dep => isAllowedSum allowed dep = True) deps))) ->
                      SumEntryPromoClosed allowed mod sid
 mkSumEntryClosed cs el (deps ** (pdEq, dsOk)) = (cs ** deps ** (el, pdEq, dsOk))
 
 export
-checkClosedPromoSums : (mod : UIRModule) -> (allowed : NatMap ()) ->
+checkClosedPromoSums : (mod : UIRModule) -> (allowed : SumTree ()) ->
                        Maybe (Subset () (\_ => ClosedPromoSums mod allowed))
 checkClosedPromoSums mod allowed = do
   let sumMap = indexElemMap mod.sums Builtin.fst
   Element () sumsOk <- checkMap0 {p = \sid, _ => SumEntryPromoClosed allowed mod sid}
-                                 (\sid, () => case nmLookup sid sumMap of
+                                 (\sid, () => case stLookup sid sumMap of
     Nothing => Nothing
     Just (Element (s, cs) el) => case decNat s sid of
       No _ => Nothing
@@ -247,7 +247,7 @@ checkClosedPromoSums mod allowed = do
 ImmEntry : FnGraph -> Type
 ImmEntry fg = Subset UOpNode (\nd => (Elem nd fg.nodes, isImmortalVal nd = True))
 
-PromoEntry : NatMap () -> FnGraph -> Type
+PromoEntry : SumTree () -> FnGraph -> Type
 PromoEntry allowed fg =
   Subset UOpNode (\nd => (Elem nd fg.nodes, (sid : Nat ** cid : Nat ** (nd.instr = InstCon sid cid FreshCell, isAllowedSum allowed sid = True))))
 
@@ -268,10 +268,10 @@ Show PromotionError where
   show (PromotionMismatch u) = "promoted map id mismatch at " ++ show u
 
 rewriteOnePromoNode :
-  (allowed : NatMap ()) -> (promoted : NatMap (PromoSlot order)) -> (0 fg : FnGraph) ->
+  (allowed : SumTree ()) -> (promoted : SumTree (PromoSlot order)) -> (0 fg : FnGraph) ->
   (nd : UOpNode) -> (0 el : Elem nd fg.nodes) ->
-  (prMap : NatMap (PromoEntry allowed fg)) ->
-  Either PromotionError (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
+  (prMap : SumTree (PromoEntry allowed fg)) ->
+  Either PromotionError (nd' : UOpNode ** (SumTree (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
 rewriteOnePromoNode allowed promoted fg nd el prMap with (promoItem promoted nd.nodeId) proof lk
   _ | Nothing = Right (nd ** (prMap, Element () (PromoUnchanged lk)))
   _ | Just u' = case decEq u' nd.nodeId of
@@ -280,35 +280,35 @@ rewriteOnePromoNode allowed promoted fg nd el prMap with (promoItem promoted nd.
   where
     checkFresh : (0 lkSelf : promoItem promoted nd.nodeId = Just nd.nodeId) ->
                  (ins : Instruction) -> (0 insEq : nd.instr = ins) ->
-                 Either PromotionError (nd' : UOpNode ** (NatMap (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
+                 Either PromotionError (nd' : UOpNode ** (SumTree (PromoEntry allowed fg), Subset () (\_ => NodePromoRel allowed promoted nd nd')))
     checkFresh lkSelf (InstCon sid cid FreshCell) insEq = case decideBool (isAllowedSum allowed sid) of
       IsFalse _ => Left (IneligibleSum sid)
       IsTrue sumOk =>
-        let prMap' = nmInsert nd.nodeId.ordinal (Element nd (el, (sid ** cid ** (insEq, sumOk)))) prMap
+        let prMap' = stInsert nd.nodeId.ordinal (Element nd (el, (sid ** cid ** (insEq, sumOk)))) prMap
         in Right ((mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid cid StaticCell)).node **
                   (prMap', Element () (PromoFreshToStatic sid cid insEq sumOk lkSelf Refl)))
     checkFresh _ _ _ = Left (NotFresh nd.nodeId)
 
 rewriteAndIndexPromo :
-  (allowed : NatMap ()) -> (promoted : NatMap (PromoSlot order)) -> (0 fg : FnGraph) ->
+  (allowed : SumTree ()) -> (promoted : SumTree (PromoSlot order)) -> (0 fg : FnGraph) ->
   (xs : List UOpNode) -> (0 sub : All (\nd => Elem nd fg.nodes) xs) ->
-  NatMap (ImmEntry fg) -> NatMap (PromoEntry allowed fg) ->
-  Either PromotionError (ns : List UOpNode ** (NatMap (ImmEntry fg), NatMap (PromoEntry allowed fg), Subset () (\_ => All2 (NodePromoRel allowed promoted) xs ns)))
+  SumTree (ImmEntry fg) -> SumTree (PromoEntry allowed fg) ->
+  Either PromotionError (ns : List UOpNode ** (SumTree (ImmEntry fg), SumTree (PromoEntry allowed fg), Subset () (\_ => All2 (NodePromoRel allowed promoted) xs ns)))
 rewriteAndIndexPromo _ _ _ [] [] immMap prMap = Right ([] ** (immMap, prMap, Element () Nil2))
 rewriteAndIndexPromo allowed promoted fg (nd :: rest) (el :: subRest) immMap prMap = do
   let immMap' = case decideBool (isImmortalVal nd) of
-                  IsTrue imm => nmInsert nd.nodeId.ordinal (Element nd (el, imm)) immMap
+                  IsTrue imm => stInsert nd.nodeId.ordinal (Element nd (el, imm)) immMap
                   IsFalse _  => immMap
   (nd' ** (prMap', Element () relH)) <- rewriteOnePromoNode allowed promoted fg nd el prMap
   (ns ** (iM, pM, Element () relT)) <- rewriteAndIndexPromo allowed promoted fg rest subRest immMap' prMap'
   Right (nd' :: ns ** (iM, pM, Element () (Cons2 relH relT)))
 
 checkPromoDeps : (0 fg : FnGraph) -> (cur : PromoCursor order earlier) ->
-                 (immMap : NatMap (ImmEntry fg)) -> (deps : List UOpId) ->
+                 (immMap : SumTree (ImmEntry fg)) -> (deps : List UOpId) ->
                  Either PromotionError (Subset () (\_ => All (PromoDepOk fg earlier) deps))
 checkPromoDeps _ _ _ [] = Right (Element () [])
 checkPromoDeps fg cur immMap (d :: ds) = do
-  Element () hd <- case nmLookup d.ordinal cur.slots of
+  Element () hd <- case stLookup d.ordinal cur.slots of
     Nothing => immortal
     Just s => case decLTE (S s.position) cur.next of
       ENo _ => immortal
@@ -319,13 +319,13 @@ checkPromoDeps fg cur immMap (d :: ds) = do
   Right (Element () (hd :: tl))
   where
     immortal : Either PromotionError (Subset () (\_ => PromoDepOk fg earlier d))
-    immortal = case nmLookup d.ordinal immMap of
+    immortal = case stLookup d.ordinal immMap of
       Just (Element nd evidence) => case decEq nd.nodeId d of
         Yes eq => Right (Element () (DepImmortal nd (fst evidence) eq (snd evidence)))
         No _ => Left (ImmortalCollision d)
       Nothing => Left (UnavailableOperand d)
 
-0 mkPromoCons : {0 allowed : NatMap ()} -> {0 fg : FnGraph} -> {0 earlier, rest : List UOpId} ->
+0 mkPromoCons : {0 allowed : SumTree ()} -> {0 fg : FnGraph} -> {0 earlier, rest : List UOpId} ->
                 {0 u : UOpId} -> (0 notSeen : Not (Elem u earlier)) ->
                 (0 nd : UOpNode) ->
                 (0 prf : (Elem nd fg.nodes, (sid : Nat ** cid : Nat ** (nd.instr = InstCon sid cid FreshCell, isAllowedSum allowed sid = True)))) ->
@@ -336,8 +336,8 @@ checkPromoDeps fg cur immMap (d :: ds) = do
 mkPromoCons notSeen nd (el, (sid ** cid ** (isFresh, sumOk))) idEq dOk restOk =
   PromoOrderCons notSeen nd el idEq sid cid isFresh sumOk dOk restOk
 
-verifyPromoOrder : (allowed : NatMap ()) -> (0 fg : FnGraph) ->
-                   (immMap : NatMap (ImmEntry fg)) -> (prMap : NatMap (PromoEntry allowed fg)) ->
+verifyPromoOrder : (allowed : SumTree ()) -> (0 fg : FnGraph) ->
+                   (immMap : SumTree (ImmEntry fg)) -> (prMap : SumTree (PromoEntry allowed fg)) ->
                    (cur : PromoCursor order earlier) ->
                    (todo : List UOpId) -> (0 at : SuffixAt order cur.next todo) ->
                    Either PromotionError (Subset () (\_ => ClosedPromoOrder allowed fg earlier todo))
@@ -346,7 +346,7 @@ verifyPromoOrder allowed fg immMap prMap cur (u :: rest) at with (slotOfId cur.s
   _ | Nothing = Left (MissingPromotion u)
   _ | Just j = do
     Yes eq <- pure (decNat j cur.next) | No _ => Left (DuplicatePromotion u)
-    Just (Element nd prf) <- pure (nmLookup u.ordinal prMap) | Nothing => Left (MissingPromotion u)
+    Just (Element nd prf) <- pure (stLookup u.ordinal prMap) | Nothing => Left (MissingPromotion u)
     Yes idEq <- pure (decEq nd.nodeId u) | No _ => Left (PromotionMismatch u)
     Element () dOk <- checkPromoDeps fg cur immMap nd.src
     let 0 here = trans lk (cong Just eq)
@@ -354,19 +354,19 @@ verifyPromoOrder allowed fg immMap prMap cur (u :: rest) at with (slotOfId cur.s
     Right (Element () (mkPromoCons (\el => succNotLTEpred (cur.past u cur.next el here)) nd prf idEq dOk restOk))
 
 public export
-record PromotedFunction (0 allowed : NatMap ()) (0 before : FnGraph) (0 order : List UOpId) where
+record PromotedFunction (0 allowed : SumTree ()) (0 before : FnGraph) (0 order : List UOpId) where
   constructor PromotedFunctionBy
   after : FnGraph
   0 law : FnPromoProof allowed before after
   0 scheduled : law.order = order
 
 export
-promoteFnFromOrder : (allowed : NatMap ()) -> (fg : FnGraph) -> (order : List UOpId) ->
+promoteFnFromOrder : (allowed : SumTree ()) -> (fg : FnGraph) -> (order : List UOpId) ->
                      Either PromotionError (PromotedFunction allowed fg order)
 promoteFnFromOrder _ fg [] = Right (PromotedFunctionBy fg (fnPromoRefl fg) Refl)
 promoteFnFromOrder allowed fg order with (promotedMapOf order) proof made
   _ | slots = do
-    (ns ** (immMap, prMap, Element () rel)) <- rewriteAndIndexPromo allowed slots fg fg.nodes (allElemSelf fg.nodes) NLeaf NLeaf
+    (ns ** (immMap, prMap, Element () rel)) <- rewriteAndIndexPromo allowed slots fg fg.nodes (allElemSelf fg.nodes) STLeaf STLeaf
     Element () orderOk <- verifyPromoOrder {earlier = []} allowed fg immMap prMap
       (AtPromotion slots 0 (\_, lt => absurd lt) (\_, _, el, _ => absurd el)) order Start
     let 0 exact = replace {p = \m => All2 (NodePromoRel {order} allowed m) fg.nodes ns} (sym made) rel
@@ -387,14 +387,14 @@ revBodyEdits (RetainedBody ok rest) acc = revBodyEdits rest (RetainedBody ok acc
 revBodyEdits (ReplacedBody sig rest) acc = revBodyEdits rest (ReplacedBody sig acc)
 
 public export
-record PromotedFunctions (0 allowed : NatMap ()) (0 before : List FnGraph) where
+record PromotedFunctions (0 allowed : SumTree ()) (0 before : List FnGraph) where
   constructor PromotedInOrder
   revision : BodyRevision (\_ => ()) before
   count    : Nat
   0 laws   : All2 (FnPromoProof allowed) before revision.bodies
 
 export
-promoteFnsST : (allowed : NatMap ()) -> (fns : List FnGraph) ->
+promoteFnsST : (allowed : SumTree ()) -> (fns : List FnGraph) ->
                (discover : FnGraph -> ST s (Maybe (List UOpId))) ->
                ST s (Either (String, PromotionError) (PromotedFunctions allowed fns))
 promoteFnsST allowed fns discover = go fns [] [] [] Nil2 Unedited 0

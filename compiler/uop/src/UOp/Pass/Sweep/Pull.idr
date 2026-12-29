@@ -113,40 +113,40 @@ data PullDecision : (0 prod : UOpNode) -> Type where
 public export
 record PurePullIndex where
   constructor MkPurePullIndex
-  nodeMap  : NatMap UOpNode
-  rgnMap   : NatMap RegionNode
-  useMap   : NatMap Nat
-  idxMap   : NatMap UOpNode
-  boundMap : NatMap UOpId
+  nodeMap  : SumTree UOpNode
+  rgnMap   : SumTree RegionNode
+  useMap   : SumTree Nat
+  idxMap   : SumTree UOpNode
+  boundMap : SumTree UOpId
   rgnCount : Nat
 
 public export
-bindParamsPure : NatMap RegionNode -> RegionId -> List UOpId -> NatMap UOpId -> NatMap UOpId
-bindParamsPure rgnMap rid exts bm = case nmLookup rid.ordinal rgnMap of
+bindParamsPure : SumTree RegionNode -> RegionId -> List UOpId -> SumTree UOpId -> SumTree UOpId
+bindParamsPure rgnMap rid exts bm = case stLookup rid.ordinal rgnMap of
   Nothing   => bm
-  Just body => foldl (\acc, (iv, ext) => nmInsert iv.ordinal ext acc) bm (zip body.params exts)
+  Just body => foldl (\acc, (iv, ext) => stInsert iv.ordinal ext acc) bm (zip body.params exts)
 
 public export
-recordDomainPure : NatMap RegionNode -> NatMap UOpId -> UOpNode -> NatMap UOpId
+recordDomainPure : SumTree RegionNode -> SumTree UOpId -> UOpNode -> SumTree UOpId
 recordDomainPure rgnMap bm nd = case (nd.instr, nd.src) of
   (InstRange _ body, [ext])       => bindParamsPure rgnMap body [ext] bm
   (InstReduce _ _ body, [ext, _]) => bindParamsPure rgnMap body [ext] bm
   (InstArrayBuild _ body, exts)   => bindParamsPure rgnMap body exts bm
   (InstGuard g _ _, xs) => case guardCondition g xs of
-    Just (Guarded _ (SignedIndexBelow ext) _) => nmInsert nd.nodeId.ordinal ext bm
+    Just (Guarded _ (SignedIndexBelow ext) _) => stInsert nd.nodeId.ordinal ext bm
     _ => bm
   _ => bm
 
 public export
-addPullIndexNode : NatMap RegionNode ->
-                   (NatMap UOpNode, NatMap Nat, NatMap UOpNode, NatMap UOpId) ->
+addPullIndexNode : SumTree RegionNode ->
+                   (SumTree UOpNode, SumTree Nat, SumTree UOpNode, SumTree UOpId) ->
                    UOpNode ->
-                   (NatMap UOpNode, NatMap Nat, NatMap UOpNode, NatMap UOpId)
+                   (SumTree UOpNode, SumTree Nat, SumTree UOpNode, SumTree UOpId)
 addPullIndexNode rm (nm, um, im, bm) nd =
-  let nm' = nmInsert nd.nodeId.ordinal nd nm
-      um' = foldl (\tbl, u => nmInsertWith plus u.ordinal 1 tbl) um nd.src
+  let nm' = stInsert nd.nodeId.ordinal nd nm
+      um' = foldl (\tbl, u => stInsertWith plus u.ordinal 1 tbl) um nd.src
       im' = case (nd.op, nd.src) of
-              (OpArrayIndex, prodId :: _) => nmInsert prodId.ordinal nd im
+              (OpArrayIndex, prodId :: _) => stInsert prodId.ordinal nd im
               _ => im
       bm' = recordDomainPure rm bm nd
   in (nm', um', im', bm')
@@ -154,16 +154,16 @@ addPullIndexNode rm (nm, um, im, bm) nd =
 public export
 buildPullIndex : FnGraph -> PurePullIndex
 buildPullIndex fg =
-  let rm = foldl (\tbl, r => nmInsert r.rgnId.ordinal r tbl) NLeaf fg.regions
-      (nm, um, im, bm) = foldl (addPullIndexNode rm) (NLeaf, NLeaf, NLeaf, NLeaf) fg.nodes
+  let rm = foldl (\tbl, r => stInsert r.rgnId.ordinal r tbl) STLeaf fg.regions
+      (nm, um, im, bm) = foldl (addPullIndexNode rm) (STLeaf, STLeaf, STLeaf, STLeaf) fg.nodes
   in MkPurePullIndex nm rm um im bm (length fg.regions)
 
 public export
-sameOrOuterNonRepeatingFrom : NatMap RegionNode -> Nat -> RegionId -> RegionId -> Bool
+sameOrOuterNonRepeatingFrom : SumTree RegionNode -> Nat -> RegionId -> RegionId -> Bool
 sameOrOuterNonRepeatingFrom _ Z _ _ = False
 sameOrOuterNonRepeatingFrom rm (S k) cur anc =
   if cur == anc then True
-  else case nmLookup cur.ordinal rm of
+  else case stLookup cur.ordinal rm of
          Nothing => False
          Just rn =>
            if isRepeatingRegion rn.kind then False
@@ -172,12 +172,12 @@ sameOrOuterNonRepeatingFrom rm (S k) cur anc =
                   Just p  => sameOrOuterNonRepeatingFrom rm k p anc
 
 pullLiteral : PurePullIndex -> UOpId -> Maybe Integer
-pullLiteral idx u = nmLookup u.ordinal idx.nodeMap >>= extentLiteralVal
+pullLiteral idx u = stLookup u.ordinal idx.nodeMap >>= extentLiteralVal
 
 pullUpper : PurePullIndex -> UOpId -> Maybe Integer
-pullUpper idx u = case nmLookup u.ordinal idx.boundMap of
+pullUpper idx u = case stLookup u.ordinal idx.boundMap of
   Just len => map (subtract 1) (pullLiteral idx len)
-  Nothing  => case nmLookup u.ordinal idx.nodeMap of
+  Nothing  => case stLookup u.ordinal idx.nodeMap of
     Nothing => Nothing
     Just nd => case nd.instr of
       InstGuard g _ _ => case guardCondition g nd.src of
@@ -187,7 +187,7 @@ pullUpper idx u = case nmLookup u.ordinal idx.boundMap of
 
 pullBinding : PurePullIndex -> UOpId -> UOpId -> UOpId -> Maybe (UOpId, UOpId)
 pullBinding idx p i e =
-  let bound = nmLookup i.ordinal idx.boundMap
+  let bound = stLookup i.ordinal idx.boundMap
   in if bound == Just e then Just (p, i)
      else do
        k <- pullLiteral idx e
@@ -207,23 +207,23 @@ public export
 classifyPullFrom : PurePullIndex -> (prod : UOpNode) -> PullDecision prod
 classifyPullFrom idx prod =
   let InstArrayBuild rank rid = prod.instr | _ => MustKeepPull ResidualNoIndexConsumer
-      uCnt = fromMaybe 0 (nmLookup prod.nodeId.ordinal idx.useMap)
+      uCnt = fromMaybe 0 (stLookup prod.nodeId.ordinal idx.useMap)
   in if uCnt /= 1 then MustKeepPull (ResidualMultiUse uCnt)
-     else case nmLookup prod.nodeId.ordinal idx.idxMap of
+     else case stLookup prod.nodeId.ordinal idx.idxMap of
        Nothing => MustKeepPull ResidualNoIndexConsumer
        Just c  => case (c.op, c.src) of
          (OpArrayIndex, p :: args) =>
            if p /= prod.nodeId then MustKeepPull ResidualNoIndexConsumer
            else if c.home /= prod.home || not (sameOrOuterNonRepeatingFrom idx.rgnMap idx.rgnCount c.home prod.home)
              then MustKeepPull ResidualRepeatingOrUnrelatedHome
-           else case nmLookup rid.ordinal idx.rgnMap of
+           else case stLookup rid.ordinal idx.rgnMap of
              Nothing   => PullMalformed (ErrMissingBuildBody prod.nodeId rid)
              Just body => case (body.stmts, body.decls) of
-               ([], []) => case nmLookup body.term.ordinal idx.nodeMap of
+               ([], []) => case stLookup body.term.ordinal idx.nodeMap of
                  Nothing   => PullMalformed (ErrMissingBuildTerm prod.nodeId rid body.term)
                  Just term => case (term.instr, term.src) of
                    (InstReturn, [v]) =>
-                     let immOk = case nmLookup v.ordinal idx.nodeMap of
+                     let immOk = case stLookup v.ordinal idx.nodeMap of
                                    Just vn => if isManagedTy c.ty then isImmortalVal vn else nodeDroppable vn
                                    Nothing => not (isManagedTy c.ty)
                      in if not immOk then MustKeepPull ResidualManagedNonImmortal
@@ -275,26 +275,26 @@ ArrayPhaseComplete m = All CompleteArrayFn m.fns
 public export
 record PullEditTable where
   constructor MkPullEditTable
-  substMap : NatMap UOpId
+  substMap : SumTree UOpId
   -- Only a retired body has a new home. Its entry records both facts.
-  moveMap  : NatMap RegionId
-  remNodes : NatMap ()
+  moveMap  : SumTree RegionId
+  remNodes : SumTree ()
 
 public export
 pullResolve : PullEditTable -> UOpId -> UOpId
-pullResolve tbl u = fromMaybe u (nmLookup u.ordinal tbl.substMap)
+pullResolve tbl u = fromMaybe u (stLookup u.ordinal tbl.substMap)
 
 public export
 pullMove : PullEditTable -> RegionId -> RegionId
-pullMove tbl r = fromMaybe r (nmLookup r.ordinal tbl.moveMap)
+pullMove tbl r = fromMaybe r (stLookup r.ordinal tbl.moveMap)
 
 public export
 isRemNode : PullEditTable -> UOpId -> Bool
-isRemNode tbl u = isJust (nmLookup u.ordinal tbl.remNodes)
+isRemNode tbl u = isJust (stLookup u.ordinal tbl.remNodes)
 
 public export
 isRemRgn : PullEditTable -> RegionId -> Bool
-isRemRgn tbl r = isJust (nmLookup r.ordinal tbl.moveMap)
+isRemRgn tbl r = isJust (stLookup r.ordinal tbl.moveMap)
 
 public export
 candRetiredNodes : List PullCandidate -> List UOpId
@@ -326,14 +326,14 @@ record ValidPullTable (0 before, after : FnGraph) (0 cands : List PullCandidate)
   constructor MkValidPullTable
   0 noExtraNodeRem   : All (\nd => isRemNode tbl nd.nodeId = True -> Elem nd.nodeId (candRetiredNodes cands)) before.nodes
   0 noExtraRgnRem    : All (\rn => isRemRgn tbl rn.rgnId = True -> Elem rn.rgnId (candRetiredRgns cands)) before.regions
-  0 keepSurvNodeId   : All (\nd => isRemNode tbl nd.nodeId = False -> nmLookup nd.nodeId.ordinal tbl.substMap = Nothing) before.nodes
+  0 keepSurvNodeId   : All (\nd => isRemNode tbl nd.nodeId = False -> stLookup nd.nodeId.ordinal tbl.substMap = Nothing) before.nodes
   0 keepSurvFormalId : All (\rn => isRemRgn tbl rn.rgnId = False ->
-                         All (\a => (isRemNode tbl a.argId = False, nmLookup a.argId.ordinal tbl.substMap = Nothing)) rn.args) before.regions
+                         All (\a => (isRemNode tbl a.argId = False, stLookup a.argId.ordinal tbl.substMap = Nothing)) rn.args) before.regions
   0 candsExact       : All (CandExact tbl) cands
   0 substTargetsDef  : MapAll (\_, u => DefIn after u) tbl.substMap
 
-lookupElemInMap : DecEq a => (0 xs : List a) -> (a -> Nat) -> NatMap (Subset a (\y => Elem y xs)) -> (x : a) -> Maybe (Subset () (\_ => Elem x xs))
-lookupElemInMap _ keyOf tbl x = case nmLookup (keyOf x) tbl of
+lookupElemInMap : DecEq a => (0 xs : List a) -> (a -> Nat) -> SumTree (Subset a (\y => Elem y xs)) -> (x : a) -> Maybe (Subset () (\_ => Elem x xs))
+lookupElemInMap _ keyOf tbl x = case stLookup (keyOf x) tbl of
   Nothing => Nothing
   Just (Element y el) => case decEq y x of
     Yes Refl => Just (Element () el)
@@ -346,11 +346,11 @@ foldMembers xs step initial = go xs (allElemSelf xs) initial
     go [] [] acc = acc
     go (x :: ys) (el :: rest) acc = go ys rest (step x el acc)
 
-indexAfterDefs : (after : FnGraph) -> NatMap (DefSite after)
+indexAfterDefs : (after : FnGraph) -> SumTree (DefSite after)
 indexAfterDefs after =
   foldMembers after.regions (\r, pr, acc =>
-    foldMembers r.args (\a, pa, m => nmInsert a.argId.ordinal (MkDefSite a.argId (InFormal r pr a pa Refl)) m) acc)
-    (foldMembers after.nodes (\n, pn, m => nmInsert n.nodeId.ordinal (MkDefSite n.nodeId (InNode n pn Refl)) m) NLeaf)
+    foldMembers r.args (\a, pa, m => stInsert a.argId.ordinal (MkDefSite a.argId (InFormal r pr a pa Refl)) m) acc)
+    (foldMembers after.nodes (\n, pn, m => stInsert n.nodeId.ordinal (MkDefSite n.nodeId (InNode n pn Refl)) m) STLeaf)
 
 checkNone : (m : Maybe a) -> Maybe (Subset () (\_ => m = Nothing))
 checkNone Nothing = Just (Element () Refl)
@@ -388,18 +388,18 @@ checkValidPullTableAt before cands tbl after = do
   Element () keepN <- maybe (Left (ErrPullTableInvalid "surviving node remapped")) Right $
              checkAll0 (\nd => case decEq (isRemNode tbl nd.nodeId) False of
                No bad => Just (Element () (\eq => absurd (bad eq)))
-               Yes _  => map (\(Element () prf) => Element () (\_ => prf)) (checkNone (nmLookup nd.nodeId.ordinal tbl.substMap))) before.nodes
+               Yes _  => map (\(Element () prf) => Element () (\_ => prf)) (checkNone (stLookup nd.nodeId.ordinal tbl.substMap))) before.nodes
   Element () keepF <- maybe (Left (ErrPullTableInvalid "surviving formal remapped or removed")) Right $
              checkAll0 (\rn => case decEq (isRemRgn tbl rn.rgnId) False of
                No bad => Just (Element () (\eq => absurd (bad eq)))
                Yes _  => map (\(Element () ps) => Element () (\_ => ps)) (checkAll0 (\a =>
-                 case (decEq (isRemNode tbl a.argId) False, checkNone (nmLookup a.argId.ordinal tbl.substMap)) of
+                 case (decEq (isRemNode tbl a.argId) False, checkNone (stLookup a.argId.ordinal tbl.substMap)) of
                    (Yes nr, Just (Element () ns)) => Just (Element () (nr, ns))
                    _ => Nothing) rn.args)) before.regions
   Element () cEx <- maybe (Left (ErrPullTableInvalid "candidate table mismatch")) Right $
            checkAll0 (checkCandExact tbl) cands
   Element () sDef <- maybe (Left (ErrPullTableInvalid "subst target missing in after")) Right $
-            checkMap0 {p = \_, v => DefIn after v} (\_, v => case nmLookup v.ordinal afterDefMap of
+            checkMap0 {p = \_, v => DefIn after v} (\_, v => case stLookup v.ordinal afterDefMap of
               Nothing => Nothing
               Just (MkDefSite u d) => case decEq u v of
                 No _ => Nothing
@@ -456,28 +456,28 @@ export
 buildPullTable : (fg0 : FnGraph) -> List PullCandidate -> ST s (Either PullLookupError PullEditTable)
 buildPullTable fg0 ps = do
   let nCap = definitionCapacity fg0
-      mMap = foldl (\tbl, p => nmInsert p.body.rgnId.ordinal p.producer.home tbl) NLeaf ps
+      mMap = foldl (\tbl, p => stInsert p.body.rgnId.ordinal p.producer.home tbl) STLeaf ps
   subst <- newSTNatMap nCap
   vis <- newSTBitSet nCap
   removed <- newSTBitSet nCap
-  rnRef <- newSTRef (the (NatMap ()) NLeaf)
+  rnRef <- newSTRef (the (SumTree ()) STLeaf)
   forEachST ps (\p => do
     forEachST p.bindings (\(u, v) => do
       insertNatMap subst u v
       setBitST removed u
-      modifySTRef rnRef (nmInsert u.ordinal ()))
+      modifySTRef rnRef (stInsert u.ordinal ()))
     v <- lookupNatMapOr subst p.retVal p.retVal
     insertNatMap subst p.access.nodeId v
     forEachST [p.access.nodeId, p.producer.nodeId, p.body.term] (\x => do
       setBitST removed x
-      modifySTRef rnRef (nmInsert x.ordinal ())))
+      modifySTRef rnRef (stInsert x.ordinal ())))
   -- All edges are installed. Record each surviving root at the point of
   -- validation, checking every access before the first binding.
-  roots <- newSTRef (the (NatMap UOpId) NLeaf)
+  roots <- newSTRef (the (SumTree UOpId) STLeaf)
   let alive = \u => map not (testBitST removed u)
       resolve = \u => do
         Just t <- resolveSubstCapST nCap subst vis alive u | Nothing => pure False
-        modifySTRef roots (nmInsert u.ordinal t)
+        modifySTRef roots (stInsert u.ordinal t)
         pure True
   Nothing <- findFirstBadST (\p => map not (resolve p.access.nodeId)) ps
     | Just p => pure (Left (ErrPullSubstUnresolved p.access.nodeId))

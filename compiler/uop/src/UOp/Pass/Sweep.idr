@@ -179,7 +179,7 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Subj
                 (0 exact : computeLayoutsWithNotesForImage src.product cfg m hw = Right (layouts, notes)) ->
                 Revision src Nothing (Just layouts) PhPostArrays PhPostArrays m m
   PromoteStatic : {0 src : Subject hw imports} -> {0 before, after : UIRModule} ->
-                  (0 allowed : NatMap ()) ->
+                  (0 allowed : SumTree ()) ->
                   (0 linkedBefore : LinkedProof PhPostArrays imports before) ->
                   (0 linkedAfter : LinkedProof PhPostArrays imports after) ->
                   (0 sameRoots : after.roots = before.roots) ->
@@ -222,7 +222,7 @@ recordStep = Observed
 export
 0 promoteStaticRevision :
   {0 hw : HwTarget} -> {0 imports : RustRegistry} -> {0 src : Subject hw imports} ->
-  {0 before, after : UIRModule} -> {0 allowed : NatMap ()} ->
+  {0 before, after : UIRModule} -> {0 allowed : SumTree ()} ->
   (0 linkedBefore : LinkedProof PhPostArrays imports before) ->
   (0 linkedAfter : LinkedProof PhPostArrays imports after) ->
   (0 sameRoots : after.roots = before.roots) ->
