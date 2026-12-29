@@ -40,6 +40,20 @@ import public UOp.Value
 
 %default total
 
+lookupNode : UOpId -> List UOpNode -> Maybe UOpNode
+lookupNode _ [] = Nothing
+lookupNode u (n :: ns) = if n.nodeId == u then Just n else lookupNode u ns
+
+dominates : List RegionNode -> RegionId -> RegionId -> Bool
+dominates rs anc desc = go (S (length rs)) desc
+  where
+    go : Nat -> RegionId -> Bool
+    go Z _ = False
+    go (S k) cur = if cur == anc then True
+      else case lookupRegion cur rs of
+        Just rn => maybe False (go k) rn.parent
+        Nothing => False
+
 public export
 emptyHeap : Heap
 emptyHeap = MkHeap 1 [] [] [] [] 0 0 []

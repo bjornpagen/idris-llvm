@@ -576,6 +576,8 @@ inspectTy (Undeclared known) visit (TIORef t) acc = inspectTy (Undeclared known)
 inspectTy (Undeclared known) visit (TIOArray t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) visit (THolePtr t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) _ (TClosure cid) acc = if known cid then Just acc else Nothing
+inspectTy (Undeclared known) visit (TVec lanes t) acc =
+  if lanes > 0 then inspectTy (Undeclared known) visit t acc else Nothing
 inspectTy (Undeclared _) _ _ acc = Just acc
 inspectTy _ _ (TClosure _) _ = Nothing
 inspectTy _ _ TBuilder _ = Nothing

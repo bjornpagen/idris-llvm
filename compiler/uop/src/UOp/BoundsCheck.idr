@@ -23,22 +23,35 @@ Show Breach where
   show (Above path word actual cap) = path ++ ": " ++ show actual ++ " " ++ word ++ " tokens, ceiling " ++ show cap
   show (Holds path line phrase) = path ++ ":" ++ show line ++ ": holds " ++ phrase
 
-stripCodeChars : Bool -> Bool -> List Char -> List Char
-stripCodeChars _ _ [] = []
-stripCodeChars True True (_ :: cs) = stripCodeChars True False cs
-stripCodeChars True False ('\\' :: cs) = stripCodeChars True True cs
-stripCodeChars True False ('"' :: cs) = ' ' :: stripCodeChars False False cs
-stripCodeChars True False (_ :: cs) = stripCodeChars True False cs
-stripCodeChars False _ ('"' :: cs) = ' ' :: stripCodeChars True False cs
-stripCodeChars False _ ('-' :: '-' :: _) = []
-stripCodeChars False _ ('|' :: '|' :: '|' :: _) = []
-stripCodeChars False _ (c :: cs) = c :: stripCodeChars False False cs
+-- Track string literals, escaped char literals, line comments, and nested block comments.
+stripCodeChars : Nat -> Bool -> Bool -> List Char -> List Char
+stripCodeChars _ _ _ [] = []
+stripCodeChars (S d) _ _ ('{' :: '-' :: cs) = stripCodeChars (S (S d)) False False cs
+stripCodeChars (S d) _ _ ('-' :: '}' :: cs) = stripCodeChars d False False cs
+stripCodeChars (S d) _ _ (_ :: cs) = stripCodeChars (S d) False False cs
+stripCodeChars Z True True (_ :: cs) = stripCodeChars Z True False cs
+stripCodeChars Z True False ('\\' :: cs) = stripCodeChars Z True True cs
+stripCodeChars Z True False ('"' :: cs) = ' ' :: stripCodeChars Z False False cs
+stripCodeChars Z True False (_ :: cs) = stripCodeChars Z True False cs
+stripCodeChars Z False _ ('"' :: cs) = ' ' :: stripCodeChars Z True False cs
+stripCodeChars Z False _ ('{' :: '-' :: cs) = stripCodeChars 1 False False cs
+stripCodeChars Z False _ ('\'' :: '\\' :: _ :: '\'' :: cs) = ' ' :: stripCodeChars Z False False cs
+stripCodeChars Z False _ ('\'' :: _ :: '\'' :: cs) = ' ' :: stripCodeChars Z False False cs
+stripCodeChars Z False _ ('-' :: '-' :: _) = []
+stripCodeChars Z False _ ('|' :: '|' :: '|' :: _) = []
+stripCodeChars Z False _ (c :: cs) = c :: stripCodeChars Z False False cs
 
 cleanLine : String -> String
-cleanLine s = pack (stripCodeChars False False (unpack s))
+cleanLine s = pack (stripCodeChars Z False False (unpack s))
+
+-- Match A2's lexer word rule (Parser.Lex / Core.Name.Known): non-ASCII scalars
+-- stay attached to their identifier so `fα`, `fβ`, `envΓ`, and `Stringα` are
+-- single tokens rather than splitting on `α`/`β`/`Γ`.
+isIdentChar : Char -> Bool
+isIdentChar c = isAlphaNum c || c == '_' || c == '\'' || (ord c >= 0xA0 && not (isSpace c))
 
 tokensOf : String -> List String
-tokensOf = words . pack . map (\c => if isAlphaNum c || c == '_' || c == '\'' then c else ' ') . unpack
+tokensOf = words . pack . map (\c => if isIdentChar c then c else ' ') . unpack
 
 -- Each core module with its ceilings for `String` and `Nat`.
 core : List (String, Nat, Nat)
@@ -64,7 +77,7 @@ core =
 
 banned : List String
 banned = ["Either String", "Maybe String", "SortedMap String", "UOpId = Nat", "RegionId = Nat", "Addr = Nat",
-          "believe_me", " assert_total", " assert_smaller"]
+          "believe_me", "assert_total", "assert_smaller"]
 
 source : String -> String
 source name = "compiler/uop/src/UOp/" ++ name ++ ".idr"

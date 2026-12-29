@@ -19,7 +19,3 @@ boundAt = MkBound
 export
 0 boundAtSize : (end : Bound space) -> boundAt end.size = end
 boundAtSize (MkBound _) = Refl
-
-public export
-fromInteger : Integer -> Id space
-fromInteger n = idAt (cast n)

@@ -104,3 +104,29 @@ selectBodies m decide worker = editBodies m.fns $ \f => do
       pure $ case sameSignatureDec g f of
         Yes ok => Right (Recheck g ok)
         No _ => Left (ErrInFunction f.fnName (ErrBadRootRegion g.root))
+
+||| Edit every verified body inside a `LinkedProof` directly, preserving
+||| unchanged rows without re-checking them. Result aligns directly with `m.fns`.
+export
+editCheckedBodies : {0 ph : Phase} -> {0 imports : RustRegistry} -> {0 m : UIRModule} ->
+                    (lp : LinkedProof ph imports m) ->
+                    ((cb : CheckedBody ph (linkedDeclarations lp)) ->
+                       ST s (Either VerifyError (BodyAction stable (checkedGraph cb)))) ->
+                    ST s (Either VerifyError (BodyRevision stable m.fns))
+editCheckedBodies lp visit =
+  map (map (replace {p = BodyRevision stable} (linkedBodiesGraphs lp)))
+      (walk (linkedBodies lp) [] [] (\_, _, rest => rest))
+  where
+    walk : (cbs : List (CheckedBody ph (linkedDeclarations lp))) -> (out, todo : List FnGraph) ->
+           (0 resume : (xs, ys : List FnGraph) -> BodyEdits stable (map checkedGraph cbs) xs ys ->
+             BodyEdits stable (map checkedGraph (linkedBodies lp)) (reverseOnto xs out) (reverseOnto ys todo)) ->
+           ST s (Either VerifyError (BodyRevision stable (map checkedGraph (linkedBodies lp))))
+    walk [] out todo resume =
+      pure (Right (Revised (reverse out) (reverse todo) (resume [] [] Unedited)))
+    walk (cb :: cbs) out todo resume = do
+      Right action <- visit cb | Left err => pure (Left err)
+      case action of
+        Preserve ok => walk cbs (checkedGraph cb :: out) todo
+          (\xs, ys, rest => resume (checkedGraph cb :: xs) ys (RetainedBody ok rest))
+        Recheck g sig => walk cbs (g :: out) (g :: todo)
+          (\xs, ys, rest => resume (g :: xs) (g :: ys) (ReplacedBody sig rest))

@@ -667,15 +667,6 @@ parameterAt r u = go 0 r.args
     go _ [] = Nothing
     go i (a :: rest) = if u == a.argId then Just (i, a) else go (S i) rest
 
-export
-indexArgs : List RegionNode -> SM.SortedMap UOpId (RegionId, Nat, BlockArg)
-indexArgs = foldl (\m, r => go r.rgnId m 0 r.args) SM.empty
-  where
-    go : RegionId -> SM.SortedMap UOpId (RegionId, Nat, BlockArg) -> Nat ->
-         List BlockArg -> SM.SortedMap UOpId (RegionId, Nat, BlockArg)
-    go _ acc _ [] = acc
-    go r acc i (a :: rest) = go r (SM.insert a.argId (r, i, a) acc) (S i) rest
-
 public export
 traverseBlockArg : Applicative f => (UOpId -> f UOpId) -> BlockArg -> f BlockArg
 traverseBlockArg f a = (\i => {argId := i} a) <$> f a.argId
@@ -1689,27 +1680,6 @@ lowerToArena fn =
       st3 = finishRegionState rNode st2
   in MkFnGraph fn.fnId fn.fnName fn.retTy rootId (reverse st3.nodesRev) (reverse st3.rgnsRev)
 
--- Lookup helpers
-
-public export
-lookupNode : UOpId -> List UOpNode -> Maybe UOpNode
-lookupNode _ [] = Nothing
-lookupNode u (n :: ns) = if n.nodeId == u then Just n else lookupNode u ns
-
-||| Dominance check on verified acyclic region trees.
-public export
-climb : (table, bound : List RegionNode) -> (anc, r : RegionId) -> Bool
-climb _ [] anc r = r == anc
-climb table (_ :: rest) anc r = r == anc || climbOn (lookupRegion r table >>= (.parent))
-  where
-    climbOn : Maybe RegionId -> Bool
-    climbOn Nothing = False
-    climbOn (Just p) = climb table rest anc p
-
-public export
-dominates : List RegionNode -> RegionId -> RegionId -> Bool
-dominates rgns = climb rgns rgns
-
 -- Independent Complete Structural + Type Arena Verifier
 
 public export
@@ -1841,6 +1811,7 @@ public export
 data VerifyError
   = ErrInFunction String VerifyError
   | ErrDuplicateFunction FnId
+  | ErrDuplicateFnLabel
   | ErrUnissuedFunction FnId
   | ErrMissingEntryFn FnId
   | ErrDuplicateSum Nat
@@ -1873,6 +1844,7 @@ public export
 Eq VerifyError where
   ErrInFunction f a == ErrInFunction g b = f == g && a == b
   ErrDuplicateFunction f == ErrDuplicateFunction g = f == g
+  ErrDuplicateFnLabel == ErrDuplicateFnLabel = True
   ErrUnissuedFunction f == ErrUnissuedFunction g = f == g
   ErrMissingEntryFn f == ErrMissingEntryFn g = f == g
   ErrResidualClosures == ErrResidualClosures = True
@@ -1906,6 +1878,7 @@ public export
 Show VerifyError where
   show (ErrInFunction fn err) = "@" ++ fn ++ ": " ++ show err
   show (ErrDuplicateFunction fn) = "duplicate function f" ++ show fn ++ " in UIRModule"
+  show ErrDuplicateFnLabel = "duplicate function label in UIRModule"
   show (ErrUnissuedFunction fn) = "function f" ++ show fn ++ " is not below the next id"
   show (ErrMissingEntryFn fn) = "missing entry function f" ++ show fn
   show ErrResidualClosures = "closure declarations after defunctionalization"
@@ -1961,19 +1934,172 @@ defId (Result n) = n.nodeId
 
 -- Both indices use the number of definitions as the extent. A sparse
 -- identifier can add a binding but can never increase that extent.
-record ById k a where
-  constructor Indexed
-  count : Nat
-  slots : Vector count (Maybe a)
-  high  : SM.SortedMap k a
+-- Constructor is private so callers cannot forge out-of-range keys in `high`.
+export
+data ById : Type -> Type -> Type where
+  Indexed : (count : Nat) -> Vector count (Maybe a) -> SM.SortedMap k a -> ById k a
 
+export
 atId : Key k => k -> ById k a -> Maybe a
 atId k (Indexed n slots high) = case checkIndex n (slot k) of
   Just i => index1 slots i
   Nothing => SM.lookup k high
 
+export
+byIdCount : ById k a -> Nat
+byIdCount (Indexed n _ high) = n + length (SM.toList high)
+
+export
+byIdDense : ById k a -> Bool
+byIdDense (Indexed _ _ high) = null (SM.toList high)
+
+-- Dense ordinals come from the declaration spine itself. Store each row once.
+data Ranked : Type -> Type where
+  RankedBy : (len : Nat) -> Vector len a -> Ranked a
+
+ranked : List a -> Ranked a
+ranked xs = RankedBy (length xs) (Array.fromList xs)
+
+rankCount : Ranked a -> Nat
+rankCount (RankedBy len _) = len
+
+atRank : Nat -> Ranked a -> Maybe a
+atRank i (RankedBy len xs) = map (index1 xs) (checkIndex len i)
+
+rankedToList : Ranked a -> List a
+rankedToList (RankedBy len xs) = go len []
+  where
+    go : Nat -> List a -> List a
+    go Z acc = acc
+    go (S i) acc = case checkIndex len i of
+      Just fi => go i (index1 xs fi :: acc)
+      Nothing => go i acc
+
+export
+byIdElems : ById k a -> List a
+byIdElems (Indexed n slots high) = catMaybes (rankedToList (RankedBy n slots)) ++ SM.values high
+
+export
+byIdFromPairs : (Key k, Ord k) => List (k, a) -> ById k a
+byIdFromPairs rows = unrestricted (LArray.withArray [<length rows] Nothing (fill (length rows) rows SM.empty))
+  where
+    fill : (n : Nat) -> List (k, a) -> SM.SortedMap k a -> (1 arr : LArray [<n] (Maybe a)) -> !* (ById k a)
+    fill n [] high arr = case LArray.freeze arr of
+      MkBang slots => MkBang (Indexed n slots high)
+    fill n ((k, v) :: rest) high arr = case checkIndex n (slot k) of
+      Just i => case LArray.exchange arr [<i] (Just v) of
+        _ # next => fill n rest high next
+      Nothing => fill n rest (SM.insert k v high) arr
+
+export
+byIdFromKeyed : (Key k, Ord k) => (a -> k) -> List a -> ById k a
+byIdFromKeyed key xs = byIdFromPairs (map (\x => (key x, x)) xs)
+
+-- Half-open dense range inside a packed row vector.
+public export
+record Span where
+  constructor MkSpan
+  spanStart : Nat
+  spanLen   : Nat
+
+-- DFS preorder interval for structural region-tree ancestry ONLY.
+-- Never conflate with lexical visibility across isolated bodies or CFG dominance.
+public export
+record SubtreeSpan where
+  constructor MkSubtreeSpan
+  dfsEnter : Nat
+  dfsExit  : Nat
+
+public export
+isSubtreeOf : (anc, child : SubtreeSpan) -> Bool
+isSubtreeOf anc child = anc.dfsEnter <= child.dfsEnter && child.dfsExit <= anc.dfsExit
+
+-- Single operand occurrence: same child twice counts 2 for credits and 1 distinct reader.
+public export
+record UseOccurrence where
+  constructor MkUseOccurrence
+  consumer   : UOpId
+  operandPos : Nat
+
+-- Sealed flat CSR reverse-use index: one packed `Ranked` vector of occurrences
+-- plus `ById` half-open `Span`s. Built on demand, never stored redundantly inside
+-- `CheckedBody` or reconstructed with quadratic `SortedMap` scans.
+export
+data ReverseUses : Type where
+  MkReverseUses : Ranked UseOccurrence -> ById UOpId Span -> ReverseUses
+
+-- Shared flat CSR packer: flattens keyed value lists into one dense pool
+-- plus half-open `(start, len)` `Span`s.
+packCSR : List (k, List v) -> (List v, List (k, Span))
+packCSR = go 0 [] []
+  where
+    go : Nat -> List v -> List (k, Span) -> List (k, List v) -> (List v, List (k, Span))
+    go _ acc spans [] = (reverse acc, spans)
+    go off acc spans ((k, vals) :: rest) =
+      let len = length vals
+      in go (off + len) (reverseOnto acc vals) ((k, MkSpan off len) :: spans) rest
+
+flattenUses : List UOpNode -> List (UOpId, UseOccurrence)
+flattenUses = foldr (\n, rest => fst (foldl (\(acc, pos), u => ((u, MkUseOccurrence n.nodeId pos) :: acc, S pos)) (rest, Z) n.src)) []
+
+export
+buildReverseUses : List UOpNode -> ReverseUses
+buildReverseUses nodes =
+  let flat = flattenUses nodes
+      grouped = foldl (\m, (defId, occ) => SM.insert defId (occ :: fromMaybe [] (SM.lookup defId m)) m)
+                      (the (SM.SortedMap UOpId (List UseOccurrence)) SM.empty) flat
+      (packed, rangesRev) = packCSR (map (\(k, occsRev) => (k, reverse occsRev)) (SM.toList grouped))
+  in MkReverseUses (ranked packed) (byIdFromPairs rangesRev)
+
+sliceRanked : Ranked a -> Span -> List a
+sliceRanked (RankedBy totalLen vec) (MkSpan start len) = go len []
+  where
+    go : Nat -> List a -> List a
+    go Z acc = acc
+    go (S i) acc = case checkIndex totalLen (start + i) of
+      Just fi => go i (index1 vec fi :: acc)
+      Nothing => go i acc
+
+export
+reverseUsesSlots : ReverseUses -> Nat
+reverseUsesSlots (MkReverseUses pool _) = rankCount pool
+
+export
+occurrencesOf : ReverseUses -> UOpId -> List UseOccurrence
+occurrencesOf (MkReverseUses pool ranges) u =
+  maybe [] (sliceRanked pool) (atId u ranges)
+
+export
+occurrenceCount : ReverseUses -> UOpId -> Nat
+occurrenceCount (MkReverseUses _ ranges) u =
+  maybe Z spanLen (atId u ranges)
+
+dedupReaders : SS.SortedSet UOpId -> List UseOccurrence -> List UOpId
+dedupReaders _ [] = []
+dedupReaders seen (occ :: rest) =
+  if SS.contains occ.consumer seen
+    then dedupReaders seen rest
+    else occ.consumer :: dedupReaders (SS.insert occ.consumer seen) rest
+
+export
+distinctReadersOf : ReverseUses -> UOpId -> List UOpId
+distinctReadersOf ru u = dedupReaders SS.empty (occurrencesOf ru u)
+
+export
+distinctReaderCount : ReverseUses -> UOpId -> Nat
+distinctReaderCount ru u = length (distinctReadersOf ru u)
+
+export
+soleReader : ReverseUses -> UOpId -> Maybe UOpId
+soleReader ru u = case distinctReadersOf ru u of
+  [r] => Just r
+  _   => Nothing
+
 NodeMap : Type
 NodeMap = ById UOpId Definition
+
+RgnMap : Type
+RgnMap = ById RegionId RegionNode
 
 nodeAt : UOpId -> NodeMap -> Maybe UOpNode
 nodeAt k nodes = case atId k nodes of
@@ -1982,29 +2108,6 @@ nodeAt k nodes = case atId k nodes of
 
 operandTypes : NodeMap -> List UOpId -> Either VerifyError (List Ty)
 operandTypes nodes = traverse (\u => maybe (Left (ErrMissingNode u)) (Right . defTy) (atId u nodes))
-
--- Dense ordinals come from the declaration spine itself. Keep the
--- original row for complete signature checks, and index it once.
-record Ranked a where
-  constructor RankedBy
-  rankedSpine : List a
-  rankedSlots : Vector (length rankedSpine) a
-  0 rankedExact : rankedSlots = Array.fromList rankedSpine
-
-ranked : List a -> Ranked a
-ranked xs = RankedBy xs (Array.fromList xs) Refl
-
-rankCount : Ranked a -> Nat
-rankCount row = width (shape row.rankedSlots)
-  where
-    width : Extents [<n] -> Nat
-    width [<n] = n
-
-atRank : Nat -> Ranked a -> Maybe a
-atRank i row = get row.rankedSlots (shape row.rankedSlots)
-  where
-    get : {0 n : Nat} -> Vector n a -> Extents [<n] -> Maybe a
-    get xs [<n] = map (index1 xs) (checkIndex n i)
 
 ClosureTable : Type
 ClosureTable = Ranked ClosSig
@@ -2095,12 +2198,8 @@ buildNodeMap fg =
       rows = resRows ++ argRows
   in buildById (length rows) ErrDuplicateNodeId rows
 
-buildRgnMap : List RegionNode -> SM.SortedMap RegionId RegionNode -> Either VerifyError (SM.SortedMap RegionId RegionNode)
-buildRgnMap [] acc = Right acc
-buildRgnMap (rn :: rs) acc =
-  case SM.lookup rn.rgnId acc of
-    Just _  => Left (ErrDuplicateRegionId rn.rgnId)
-    Nothing => buildRgnMap rs (SM.insert rn.rgnId rn acc)
+buildRgnMap : List RegionNode -> Either VerifyError RgnMap
+buildRgnMap rs = buildById (length rs) ErrDuplicateRegionId (map (\rn => (rn.rgnId, rn)) rs)
 
 -- Each row carries its outstanding predecessors and scheduled successors.
 -- Keep parallel edges on both sides so a shared suffix is visited just once.
@@ -2160,7 +2259,7 @@ Positions = ById UOpId Nat
 
 positions : List RegionNode -> Either VerifyError Positions
 positions rs =
-  let rows = concatMap (\r => zip r.stmts [0 .. length r.stmts]) rs
+  let rows = foldr (\r, acc => fst (foldl (\(xs, i), u => ((u, i) :: xs, S i)) (acc, Z) r.stmts)) [] rs
   in buildById (length rows) ErrDuplicateEffectfulStmt rows
 
 -- Dispatch compares mathematical values. Each key must have that same
@@ -2198,31 +2297,19 @@ isIsolatedKind _             = False
 
 -- Reordering or filtering declarations cannot change the target of a call.
 -- Sealed: only verified module indexing may mint a `Callees` table.
-||| One fact for each function of a module. In a verified module `absent` is
-||| never read for a callee: `checkCall` found a row for it, below `nextFn`.
+||| One fact for each function of a module, sized by population (never max FnId).
+||| In a verified module `absent` is never read for a callee: `checkCall` found a row.
 export
-record FnFacts a where
-  constructor MkFnFacts
-  absent : a
-  end    : Bound Functions
-  slots  : Vector end.size a
+data FnFacts : Type -> Type where
+  MkFnFacts : (absent : a) -> (entries : ById FnId a) -> FnFacts a
 
 export
 factsFrom : (absent : a) -> (end : Bound Functions) -> List (FnId, a) -> FnFacts a
-factsFrom absent end rows =
-  unrestricted (LArray.withArray [<end.size] absent (fill end rows))
-  where
-    fill : (end : Bound Functions) -> List (FnId, a) -> (1 arr : LArray [<end.size] a) -> !* (FnFacts a)
-    fill end [] arr = case LArray.freeze arr of
-      MkBang slots => MkBang (MkFnFacts absent end slots)
-    fill end ((fn, x) :: rest) arr = case checkIndex end.size fn.ordinal of
-      Just i => case LArray.exchange arr [<i] x of
-        _ # next => fill end rest next
-      Nothing => fill end rest arr
+factsFrom absent _ rows = MkFnFacts absent (byIdFromPairs rows)
 
 export
 factAt : FnFacts a -> FnId -> a
-factAt (MkFnFacts absent end slots) fn = maybe absent (index1 slots) (checkIndex end.size fn.ordinal)
+factAt (MkFnFacts absent entries) fn = fromMaybe absent (atId fn entries)
 
 export
 data Callees : Type where
@@ -2423,25 +2510,12 @@ declaredTy ix t =
 -- the dense prefix by population and preserve all higher identifiers.
 -- (Constructed via `fillById` after `admitImmutableSums` validates uniqueness once.)
 
--- Each signature takes a slot of its own below the next id.
+-- Each signature takes a unique slot below the next id, sized by population.
 buildSigs : Bound Functions -> List FnSig -> Either VerifyError Callees
-buildSigs end sigs =
-  unrestricted (LArray.withArray [<end.size] Nothing (fill end sigs))
-  where
-    fill : (lim : Bound Functions) -> List FnSig -> (1 arr : LArray [<lim.size] (Maybe FnSig)) ->
-           !* (Either VerifyError Callees)
-    fill lim [] arr = case LArray.freeze arr of
-      MkBang slots => MkBang (Right (MkCallees (MkFnFacts Nothing lim slots)))
-    fill lim (sig :: rest) arr = case checkIndex lim.size sig.fnId.ordinal of
-      Nothing => reject (ErrUnissuedFunction sig.fnId) arr
-      Just i => case LArray.exchange arr [<i] (Just sig) of
-        Nothing # next => fill lim rest next
-        Just _ # next => reject (ErrDuplicateFunction sig.fnId) next
-      where
-        reject : VerifyError -> (1 xs : LArray [<lim.size] (Maybe FnSig)) ->
-                 !* (Either VerifyError Callees)
-        reject err xs = case LArray.freeze xs of
-          MkBang _ => MkBang (Left err)
+buildSigs end sigs = do
+  traverse_ (\sig => unless (within end sig.fnId) (Left (ErrUnissuedFunction sig.fnId))) sigs
+  entries <- buildById (length sigs) ErrDuplicateFunction (map (\sig => (sig.fnId, Just sig)) sigs)
+  Right (MkCallees (MkFnFacts Nothing entries))
 
 checkDeclaredDecls : Declarations -> SumRows -> ClosEnv -> Either VerifyError ()
 checkDeclaredDecls ds sums closures = do
@@ -2451,16 +2525,7 @@ checkDeclaredDecls ds sums closures = do
     traverse_ (declaredTy ds . fst) sig.argParams) closures
 
 fillById : (Key k, Ord k) => (n : Nat) -> List (k, a) -> ById k a
-fillById n rows = unrestricted (LArray.withArray [<n] Nothing (fill n rows SM.empty))
-  where
-    fill : (n : Nat) -> List (k, a) -> SM.SortedMap k a -> (1 arr : LArray [<n] (Maybe a)) ->
-           !* (ById k a)
-    fill n [] high arr = case LArray.freeze arr of
-      MkBang slots => MkBang (Indexed n slots high)
-    fill n ((k, v) :: rest) high arr = case checkIndex n (slot k) of
-      Just i => case LArray.exchange arr [<i] (Just v) of
-        _ # next => fill n rest high next
-      Nothing => fill n rest (SM.insert k v high) arr
+fillById _ = byIdFromPairs
 
 finishDeclare : (ds : Declarations) -> SumRows -> ClosEnv -> Either VerifyError Declarations
 finishDeclare ds sums closures with (checkDeclaredDecls ds sums closures)
@@ -2612,7 +2677,7 @@ entryPoint slots (Just (IndexBody _ _ u)) = case atId u slots of
   Nothing => Left (ErrTypeMismatch u TCRUnscheduledBodyOwner)
 entryPoint _ _ = Right AtExit
 
-checkAllReachesRoot : SM.SortedMap RegionId RegionNode -> Nat -> RegionId -> Ty ->
+checkAllReachesRoot : RgnMap -> Nat -> RegionId -> Ty ->
                       NodeMap -> Bodies -> Positions -> List RegionNode -> Either VerifyError Scopes
 checkAllReachesRoot rgnMap rgnCount root retTy nodes yields slots =
   goAll (SM.insert root (InRegion root [] root retTy) SM.empty)
@@ -2637,7 +2702,7 @@ checkAllReachesRoot rgnMap rgnCount root retTy nodes yields slots =
       case SM.lookup c verified of
         Just parent => extend verified parent trail
         Nothing => if SS.contains c seen then Left (ErrCyclicRegionTree c)
-          else case SM.lookup c rgnMap of
+          else case atId c rgnMap of
             Nothing => Left (ErrMissingRegion c)
             Just rn => case rn.parent of
               Nothing => Left (ErrOrphanRegion c)
@@ -2653,13 +2718,13 @@ checkAllReachesRoot rgnMap rgnCount root retTy nodes yields slots =
 -- visibility only. Instruction types and ownership are checked separately.
 export
 data Schedule : (0 g : FnGraph) -> Type where
-  Scheduled : NodeMap -> SM.SortedMap RegionId RegionNode -> Positions -> Scopes -> Bodies -> Schedule g
+  Scheduled : NodeMap -> RgnMap -> Positions -> Scopes -> Bodies -> Schedule g
 
 indexSchedule : ClosureTable -> (g : FnGraph) -> Either VerifyError (Schedule g)
 indexSchedule families fg = do
-  rgnMap  <- buildRgnMap fg.regions SM.empty
+  rgnMap  <- buildRgnMap fg.regions
   -- Root region must exist with parent = Nothing and kind = RgnFnBody
-  case SM.lookup fg.root rgnMap of
+  case atId fg.root rgnMap of
     Nothing => Left (ErrMissingRegion fg.root)
     Just rootRn =>
       if rootRn.parent == Nothing && rootRn.kind == RgnFnBody
@@ -2686,7 +2751,7 @@ indexFunctionSchedule closures fg = indexSchedule (ranked closures) fg
 export
 inScheduleScope : UOp.Arena.Schedule g -> RegionId -> UOpId -> Maybe (List (UOpId, Ty))
 inScheduleScope (Scheduled nodeMap rgnMap slots scopes _) rid uid = do
-  rn <- SM.lookup rid rgnMap
+  rn <- atId rid rgnMap
   nd <- nodeAt uid nodeMap
   guard (nd.home == rid)
   scope <- SM.lookup rid scopes
@@ -2715,7 +2780,7 @@ inScheduleScope (Scheduled nodeMap rgnMap slots scopes _) rid uid = do
     regionBinds rn pt = map (\a => (a.argId, a.argTy)) rn.args ++ stmtBinds rn.stmts pt
 
     ancestorBinds : (RegionId, Point) -> List (UOpId, Ty)
-    ancestorBinds (ar, pt) = maybe [] (`regionBinds` pt) (SM.lookup ar rgnMap)
+    ancestorBinds (ar, pt) = maybe [] (`regionBinds` pt) (atId ar rgnMap)
 
 -- A guard establishes its own result. A literal establishes precisely
 -- those unary checks justified by its represented value.
@@ -2951,6 +3016,21 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
         Just ctors => unless (rankCount ctors == 1 || hasVariant facts (cast c) v)
           (Left (ErrTypeMismatch n.nodeId (TCRUnprovedVariant (TSum t) (cast c) v)))
         Nothing => Left (ErrOpenType (TSum t))
+      (InstHole (HoleField fidx), [v]) => when (ph == PhPreDefunc) $ case (atId v nodes, n.ty) of
+        (Just subj, THolePtr holeTy) => case defTy subj of
+          TSum t => case atId t ix.sumFields of
+            Just ctors =>
+              let checkKnown : Nat -> Bool -> Bool -> Bool
+                  checkKnown Z     seenAny matched = not seenAny || matched
+                  checkKnown (S c) seenAny matched =
+                    if hasVariant facts (cast c) v
+                      then checkKnown c True (matched || (atRank c ctors >>= atRank fidx) == Just holeTy)
+                      else checkKnown c seenAny matched
+              in unless (checkKnown (rankCount ctors) False False)
+                   (Left (ErrTypeMismatch n.nodeId (TCRInvalidOp n.op [TSum t] n.ty)))
+            Nothing => Left (ErrOpenType (TSum t))
+          _ => Right ()
+        _ => Right ()
       (InstAlu op, [_, d]) =>
         when (aluRequiresNonZero op && not (hasUnary GuardNonZero facts d))
           (Left (ErrTypeMismatch n.nodeId (TCRUnprovedNonZero d use)))
@@ -3069,6 +3149,9 @@ checkNodePhase ph nd = do
     InstCon _ _ kind =>
       when (holeMask kind /= 0 && not (allowedInPhase ph OpHole)) $
         Left (ErrPhaseViolation ph OpHole nd.nodeId)
+    InstReuse _ _ plan =>
+      when (reuseHoleMask plan /= 0 && not (allowedInPhase ph OpHole)) $
+        Left (ErrPhaseViolation ph OpHole nd.nodeId)
     InstMemoDelay caf _ =>
       unless (memoDelayPhaseOk caf ph) $
         Left (ErrPhaseViolation ph nd.op nd.nodeId)
@@ -3088,13 +3171,15 @@ checkInstruction ph env returns nd tys = do
   checkNodePhase ph nd
   case nd.instr of
     InstConst (CAtom sid cid) => case ctorFieldsAt env.index sid cid of
-      Just (RankedBy [] _ _) => Right ()
+      Just (RankedBy Z _) => Right ()
       _ => err (TCRNonNullaryAtom (TSum sid) (cast cid))
     InstConst (CFin b v) => unless (isValidFinBound b && v < b) bad
     InstConst _ => Right ()
     InstAlu aop => unless (aluTypesOk aop tys nd.ty) bad
     InstCast cop => case tys of [tIn] => unless (castTypesOk cop tIn nd.ty) bad; _ => bad
-    InstWhere => case tys of [TBool, t1, t2] => unless (t1 == t2 && nd.ty == t1) bad; _ => bad
+    InstWhere => case tys of
+      [TBool, t1, t2] => unless (t1 == t2 && nd.ty == t1 && not (isStrictlyLinearTy t1)) bad
+      _ => bad
     InstGuard gk cause _ => unless (guardTypesOk gk cause tys nd.ty) bad
     InstSwitch arms defR => do
       case tys of
@@ -3109,8 +3194,9 @@ checkInstruction ph env returns nd tys = do
           Just src => if isImmortalVal src then Right ()
             else err (TCRStaticConDynamicInput u)
           Nothing => Left (ErrMissingNode u)) nd.src
-      Just (RankedBy allF _ _) <- pure (ctorFieldsAt env.index sid cid)
+      Just allRs <- pure (ctorFieldsAt env.index sid cid)
         | Nothing => err (TCRUnknownCtor (TSum sid) (cast cid))
+      let allF = rankedToList allRs
       Just expectedSrc <- pure (initializedTys hmask allF)
         | Nothing => err (TCRHoleMaskOverflow (TSum sid) (cast cid))
       unless (tys == expectedSrc) $ err (TCRConFieldMismatch (TSum sid) (cast cid) expectedSrc tys)
@@ -3119,7 +3205,9 @@ checkInstruction ph env returns nd tys = do
         ([TSum s'], Just fty) => unless (s' == sid && nd.ty == fty) bad
         _ => bad
     InstTag => case tys of [TSum _] => Right (); _ => err (TCRInvalidTag tys)
-    InstLambda _ lamR => checkChild env nd.home RgnLambda lamR
+    InstLambda _ lamR => do
+      checkChild env nd.home RgnLambda lamR
+      unless (slotElementOkList RetainSlot tys) bad
     InstApply =>
       case tys of
         (TClosure cid :: args) => case atRank cid env.index.families of
@@ -3130,8 +3218,11 @@ checkInstruction ph env returns nd tys = do
     InstMemoDelay caf memoR => do
       checkChild env nd.home RgnMemo memoR
       unless (memoCapturesOk caf tys) (err TCRSharedMemoHasCaptures)
-      when caf $ case nd.ty of
-        TMemo resTy => unless (immutableResultTy env.index resTy) bad
+      unless (caf || slotElementOkList RetainSlot tys) bad
+      case nd.ty of
+        TMemo resTy =>
+          if caf then unless (immutableResultTy env.index resTy) bad
+          else unless (slotElementOk RetainSlot resTy) bad
         _ => bad
     InstMemoForce _ => case tys of [TMemo a] => unless (nd.ty == a) bad; _ => bad
     InstArrayBuild rk bR => do
@@ -3160,7 +3251,7 @@ checkInstruction ph env returns nd tys = do
       unless (allocTypesOk kind tys nd.ty) bad
       when (kind == AllocCaf) $ do
         Just (sid, cid) <- pure (cafIdentity env.resultFor nd) | Nothing => err TCRInvalidCafInit
-        unless (map rankedSpine (ctorFieldsAt env.index sid cid) == Just []) (err TCRInvalidCafInit)
+        unless (map rankCount (ctorFieldsAt env.index sid cid) == Just Z) (err TCRInvalidCafInit)
     InstLoad => checkAccess nd tys
     InstStore => checkAccess nd tys
     InstExchange _ _ => checkAccess nd tys
@@ -3169,7 +3260,9 @@ checkInstruction ph env returns nd tys = do
       case tys of
         [TLArray 1 t, TInt W64 Signed] => unless (slotElementOk MoveSlot t) (err TCRInvalidArrayUpdate)
         _ => err TCRInvalidArrayUpdate
-    InstShuffle _ => case tys of [valT, TInt _ _] => unless (nd.ty == valT) bad; _ => bad
+    InstShuffle _ => case tys of
+      [valT, TInt W32 _] => unless (nd.ty == valT && isPrimScalarTy valT) bad
+      _ => bad
     InstDup => case tys of [t] => when (isStrictlyLinearTy t) (err (TCRDupStrictlyLinear t)); _ => bad
     InstDrop dk => unless (isJust (decideDropTyping dk tys)) bad
     InstIsUnique =>
@@ -3177,18 +3270,29 @@ checkInstruction ph env returns nd tys = do
         [t] => unless (isManagedTy t && not (isStrictlyLinearTy t)) bad
         _ => bad
     InstReset mode =>
-      case (mode, tys) of
-        (ReleaseFields, [TSum _]) => Right ()
-        (TakeFields sid cid, TSum s :: fieldTys) =>
+      case (mode, tys, nd.src) of
+        (ReleaseFields, [TSum _], [_]) => Right ()
+        (TakeFields sid cid, TSum s :: _, cell :: fields) =>
           case ctorFieldsAt env.index sid cid of
-            Just (RankedBy expF _ _) =>
-              unless (sid == s && length fieldTys <= length expF && all (\t => elem t expF) fieldTys) bad
+            Just rs =>
+              let ok = fst (foldl (\(good, prev), u =>
+                    if not good then (False, prev)
+                    else case env.resultFor u of
+                      Just fn => case fn.instr of
+                        InstField s' c' fidx =>
+                          (s' == sid && c' == cid && fn.src == [cell]
+                            && maybe True (< fidx) prev
+                            && atRank fidx rs == Just fn.ty, Just fidx)
+                        _ => (False, prev)
+                      Nothing => (False, prev)) (True, Nothing) fields)
+              in unless (sid == s && ok) bad
             Nothing => bad
         _ => bad
     InstReuse sid cid plan =>
       case (tys, ctorFieldsAt env.index sid cid) of
-        (TReuseTok :: fTys, Just (RankedBy expF _ _)) =>
-          let keep = reuseMask plan
+        (TReuseTok :: fTys, Just rs) =>
+          let expF = rankedToList rs
+              keep = reuseMask plan
               holes = reuseHoleMask plan
           in if prim__and_Bits64 keep holes /= 0 || not (isJust (initializedTys keep expF))
                then err (TCRReuseMaskOverflow (TSum sid) (cast cid))
@@ -3205,7 +3309,7 @@ checkInstruction ph env returns nd tys = do
         ([TSum sid], THolePtr holeTy) =>
           if fidx < 64 && slotElementOk MoveSlot holeTy
             then case atId sid env.index.sumFields of
-              Just ctors => unless (any (\fields => atRank fidx fields == Just holeTy) ctors.rankedSpine) bad
+              Just ctors => unless (any (\fields => atRank fidx fields == Just holeTy) (rankedToList ctors)) bad
               Nothing => Left (ErrOpenType (TSum sid))
             else bad
         _ => bad
@@ -3228,21 +3332,132 @@ checkInstruction ph env returns nd tys = do
       unless (tys == map argTy target.args) (Left (ErrJumpArgMismatch nd.home toR))
     InstCrash cause _ => unless (crashTypesOk cause tys) bad
 
+||| Sealed dense immutable checked body produced exclusively by `checkBody`.
+||| Holds flat `Ranked` rows, `ById` index maps, operand/child CSR `Span`s,
+||| DFS `SubtreeSpan`s (structural region ancestry only), retained `Schedule`,
+||| and verified call demands.
+export
+data CheckedBody : (0 ph : Phase) -> (0 ds : Declarations) -> Type where
+  MkCheckedBody :
+    (graph     : FnGraph) ->
+    (nodeRows  : Ranked UOpNode) ->
+    (rgnRows   : Ranked RegionNode) ->
+    (nodeMap   : NodeMap) ->
+    (rgnMap    : RgnMap) ->
+    (slots     : Positions) ->
+    (scopes    : Scopes) ->
+    (bodies    : Bodies) ->
+    (subtrees  : ById RegionId SubtreeSpan) ->
+    (opPool    : Ranked UOpId) ->
+    (opSpans   : ById UOpId Span) ->
+    (chPool    : Ranked RegionId) ->
+    (chSpans   : ById RegionId Span) ->
+    (calls     : List CallDemand) ->
+    CheckedBody ph ds
+
+export
+checkedGraph : CheckedBody ph ds -> FnGraph
+checkedGraph (MkCheckedBody g _ _ _ _ _ _ _ _ _ _ _ _ _) = g
+
+export
+checkedCalls : CheckedBody ph ds -> List CallDemand
+checkedCalls (MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ _ _ cs) = cs
+
+export
+bodyDef : CheckedBody ph ds -> UOpId -> Maybe Definition
+bodyDef (MkCheckedBody _ _ _ nm _ _ _ _ _ _ _ _ _ _) u = atId u nm
+
+export
+bodyNode : CheckedBody ph ds -> UOpId -> Maybe UOpNode
+bodyNode (MkCheckedBody _ _ _ nm _ _ _ _ _ _ _ _ _ _) u = nodeAt u nm
+
+export
+bodyRegion : CheckedBody ph ds -> RegionId -> Maybe RegionNode
+bodyRegion (MkCheckedBody _ _ _ _ rm _ _ _ _ _ _ _ _ _) r = atId r rm
+
+export
+bodyNodeCount : CheckedBody ph ds -> Nat
+bodyNodeCount (MkCheckedBody _ rows _ _ _ _ _ _ _ _ _ _ _ _) = rankCount rows
+
+export
+bodyRegionCount : CheckedBody ph ds -> Nat
+bodyRegionCount (MkCheckedBody _ _ rows _ _ _ _ _ _ _ _ _ _ _) = rankCount rows
+
+export
+bodyNodes : CheckedBody ph ds -> List UOpNode
+bodyNodes cb = (checkedGraph cb).nodes
+
+export
+bodyRegions : CheckedBody ph ds -> List RegionNode
+bodyRegions cb = (checkedGraph cb).regions
+
+export
+bodyNodeAtRow : CheckedBody ph ds -> Nat -> Maybe UOpNode
+bodyNodeAtRow (MkCheckedBody _ rows _ _ _ _ _ _ _ _ _ _ _ _) i = atRank i rows
+
+export
+bodyRegionAtRow : CheckedBody ph ds -> Nat -> Maybe RegionNode
+bodyRegionAtRow (MkCheckedBody _ _ rows _ _ _ _ _ _ _ _ _ _ _) i = atRank i rows
+
+export
+bodyOperands : CheckedBody ph ds -> UOpId -> List UOpId
+bodyOperands (MkCheckedBody _ _ _ _ _ _ _ _ _ pool spans _ _ _) u =
+  maybe [] (sliceRanked pool) (atId u spans)
+
+export
+bodyChildRegions : CheckedBody ph ds -> RegionId -> List RegionId
+bodyChildRegions (MkCheckedBody _ _ _ _ _ _ _ _ _ _ _ pool spans _) r =
+  maybe [] (sliceRanked pool) (atId r spans)
+
+export
+bodySubtreeSpan : CheckedBody ph ds -> RegionId -> Maybe SubtreeSpan
+bodySubtreeSpan (MkCheckedBody _ _ _ _ _ _ _ _ subs _ _ _ _ _) r = atId r subs
+
+export
+bodyIsSubtree : CheckedBody ph ds -> (anc, child : RegionId) -> Bool
+bodyIsSubtree cb anc child = case (bodySubtreeSpan cb anc, bodySubtreeSpan cb child) of
+  (Just a, Just c) => isSubtreeOf a c
+  _                => False
+
+export
+bodyScopeVisible : CheckedBody ph ds -> (siteR, ownerR : RegionId) -> Maybe Point
+bodyScopeVisible (MkCheckedBody _ _ _ _ _ _ scopes _ _ _ _ _ _ _) siteR ownerR = do
+  scope <- SM.lookup siteR scopes
+  visibleAt scope AtExit ownerR
+
+export
+bodyHasPosition : CheckedBody ph ds -> UOpId -> Bool
+bodyHasPosition (MkCheckedBody _ _ _ _ _ slots _ _ _ _ _ _ _ _) u =
+  isJust (atId u slots)
+
+export
+bodyReverseUses : CheckedBody ph ds -> ReverseUses
+bodyReverseUses cb = buildReverseUses (bodyNodes cb)
+
 ||| Complete independent structural + type verifier for flat arena graphs.
-||| Its answer is what the calls of the body still ask of other functions.
-checkBody : Phase -> Declarations -> FnGraph -> Either VerifyError (List CallDemand)
+||| Produces the sealed dense immutable `CheckedBody` paired with the erased
+||| witness that its stored graph is the input `fg`.
+checkBody : (ph : Phase) -> (ix : Declarations) -> (fg : FnGraph) ->
+            Either VerifyError (Subset (CheckedBody ph ix) (\cb => checkedGraph cb = fg))
 checkBody ph ix fg = do
   declaredTy ix fg.retTy
   (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule ix.families fg
   checkRecipeGraph nodeMap slots fg.nodes
-  -- Check every node (phase, scheduling, types, dominance, isolation, children)
-  let env = MkInstructionEnv ix (\u => nodeAt u nodeMap) (\r => SM.lookup r rgnMap)
-  calls <- foldlM (\acc, n => maybe acc (:: acc) <$> checkNode nodeMap env scopes slots n) [] fg.nodes
-  -- Walk the verified region tree top-down, propagating lexical GuardFacts
+  -- Check every node (phase, scheduling, types, lexical visibility, isolation, children)
+  let env = MkInstructionEnv ix (\u => nodeAt u nodeMap) (\r => atId r rgnMap)
+  calls <- foldlM (\acc, n => maybe acc (:: acc) <$> checkNode nodeMap rgnMap env scopes slots n) [] fg.nodes
+  -- Walk the verified region tree top-down, propagating lexical GuardFacts and recording DFS SubtreeSpans
   let childrenMap = foldl addParentEdge SM.empty fg.regions
-  Just rootRn <- pure (SM.lookup fg.root rgnMap) | Nothing => Left (ErrMissingRegion fg.root)
-  walkTree (S (length fg.regions)) nodeMap rgnMap scopes yields slots childrenMap rootRn emptyGuardFacts
-  Right (reverse calls)
+  Just rootRn <- pure (atId fg.root rgnMap) | Nothing => Left (ErrMissingRegion fg.root)
+  (_, subRev) <- walkTree (S (length fg.regions)) nodeMap rgnMap scopes yields slots childrenMap rootRn emptyGuardFacts 0 []
+  let (opFlat, opSpansList) = packCSR (map (\n => (n.nodeId, n.src)) fg.nodes)
+      (chFlat, chSpansList) = packCSR (map (\(rid, rns) => (rid, map (.rgnId) (reverse rns))) (SM.toList childrenMap))
+  Right (Element (MkCheckedBody fg
+          (ranked fg.nodes) (ranked fg.regions)
+          nodeMap rgnMap slots scopes yields (byIdFromPairs subRev)
+          (ranked opFlat) (byIdFromPairs opSpansList)
+          (ranked chFlat) (byIdFromPairs chSpansList)
+          (reverse calls)) Refl)
 
   where
     addParentEdge : SM.SortedMap RegionId (List RegionNode) -> RegionNode ->
@@ -3251,37 +3466,41 @@ checkBody ph ix fg = do
       Nothing => acc
       Just p  => SM.insert p (rn :: fromMaybe [] (SM.lookup p acc)) acc
 
-    checkNode : NodeMap -> InstructionEnv ->
+    checkNode : NodeMap -> RgnMap -> InstructionEnv ->
                 Scopes -> Positions -> UOpNode -> Either VerifyError (Maybe CallDemand)
-    checkNode nodeMap env scopes slots nd = do
+    checkNode nodeMap rgnMap env scopes slots nd = do
       declaredTy ix nd.ty
       if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && isNothing (atId nd.nodeId slots)
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
       Just scope <- pure (SM.lookup nd.home scopes) | Nothing => Left (ErrMissingRegion nd.home)
-      tys <- operands scope (nd.op == OpArrayIndex || nd.op == OpArrayView) nd.src
+      let site = case atId nd.home rgnMap of
+                   Just rn => if nd.nodeId == rn.term then AtExit
+                              else maybe AtExit AtBinding (atId nd.nodeId slots)
+                   Nothing => AtExit
+      tys <- operands scope site (nd.op == OpArrayIndex || nd.op == OpArrayView) nd.src
       checkInstruction ph env scope.returns nd tys
       Right (map (\ct => Demanded nd.nodeId ct tys (case ct.kind of DirectCall => nd.ty; TailCall => scope.returns)) (directCall nd))
       where
         -- A view describes how to address its backing. Only a subsequent
         -- index or view consumes that description without storing a pointer.
-        operands : RegionScope -> Bool -> List UOpId -> Either VerifyError (List Ty)
-        operands _ _ [] = Right []
-        operands scope base (s :: rest) = do
+        operands : RegionScope -> Point -> Bool -> List UOpId -> Either VerifyError (List Ty)
+        operands _ _ _ [] = Right []
+        operands scope site base (s :: rest) = do
           Just sn <- pure (atId s nodeMap) | Nothing => Left (ErrMissingNode s)
           case sn of
             Result src => when (src.op == OpArrayView && not base)
                             (Left (ErrTypeMismatch nd.nodeId TCRArrayViewEscapes))
             Argument _ _ => Right ()
-          case visibleAt scope AtExit (defHome sn) of
+          case visibleAt scope site (defHome sn) of
             Nothing => Left (ErrOperandNotDominating s (defHome sn) nd.home)
-            Just _ => map (defTy sn ::) (operands scope False rest)
+            Just _ => map (defTy sn ::) (operands scope site False rest)
 
-    checkJump : SM.SortedMap RegionId RegionNode -> Scopes -> Bodies ->
+    checkJump : RgnMap -> Scopes -> Bodies ->
                 RegionScope -> RegionId -> Either VerifyError ()
     checkJump regions scopes bodies scope target = do
       Just dest <- pure (SM.lookup target scopes) | Nothing => Left (ErrMissingRegion target)
-      Just rn <- pure (SM.lookup target regions) | Nothing => Left (ErrMissingRegion target)
+      Just rn <- pure (atId target regions) | Nothing => Left (ErrMissingRegion target)
       unless (dest.destination == scope.destination) bad
       case transferClass scope.here (scope.here :: map fst scope.inherited) rn of
         Just EnterJoin => do
@@ -3297,7 +3516,7 @@ checkBody ph ix fg = do
         bad : Either VerifyError ()
         bad = Left (ErrBadJumpTarget scope.here target)
 
-    checkRegion : NodeMap -> SM.SortedMap RegionId RegionNode ->
+    checkRegion : NodeMap -> RgnMap ->
                   Scopes -> Bodies -> Positions ->
                   RegionNode -> GuardFacts -> List RegionNode ->
                   Either VerifyError (List (RegionNode, GuardFacts))
@@ -3334,30 +3553,45 @@ checkBody ph ix fg = do
         require specs = unless (map argSpec rn.args == specs)
           (Left (ErrTypeMismatch rn.term (TCRRegionArgMismatch rn.rgnId)))
 
-        checkDeclaration : SM.SortedMap RegionId RegionNode -> (Nat, RegionId) -> Either VerifyError ()
-        checkDeclaration regions (_, dest) = case SM.lookup dest regions of
+        checkDeclaration : RgnMap -> (Nat, RegionId) -> Either VerifyError ()
+        checkDeclaration regions (_, dest) = case atId dest regions of
           Nothing => Left (ErrMissingRegion dest)
           Just child => unless (child.parent == Just rn.rgnId && isLabelKind child.kind)
                           (Left (ErrBadChildRegion rn.rgnId dest))
 
-    walkTree : Nat -> NodeMap -> SM.SortedMap RegionId RegionNode ->
+    walkTree : Nat -> NodeMap -> RgnMap ->
                Scopes -> Bodies -> Positions ->
                SM.SortedMap RegionId (List RegionNode) ->
-               RegionNode -> GuardFacts -> Either VerifyError ()
-    walkTree Z _ _ _ _ _ _ rn _ = Left (ErrCyclicRegionTree rn.rgnId)
-    walkTree (S k) nodeMap rgnMap scopes bodies slots childrenMap rn factsIn = do
+               RegionNode -> GuardFacts -> Nat -> List (RegionId, SubtreeSpan) ->
+               Either VerifyError (Nat, List (RegionId, SubtreeSpan))
+    walkTree Z _ _ _ _ _ _ rn _ _ _ = Left (ErrCyclicRegionTree rn.rgnId)
+    walkTree (S k) nodeMap rgnMap scopes bodies slots childrenMap rn factsIn enter acc = do
       let kids = reverse (fromMaybe [] (SM.lookup rn.rgnId childrenMap))
       childWork <- checkRegion nodeMap rgnMap scopes bodies slots rn factsIn kids
-      traverse_ (\(c, f) => walkTree k nodeMap rgnMap scopes bodies slots childrenMap c f) childWork
+      (exit, acc1) <- foldlM (\(clk, sub), (c, f) => walkTree k nodeMap rgnMap scopes bodies slots childrenMap c f clk sub)
+                             (S enter, acc) childWork
+      Right (exit, (rn.rgnId, MkSubtreeSpan enter exit) :: acc1)
+
+dropVal : Either e a -> Either e ()
+dropVal (Left err) = Left err
+dropVal (Right _)  = Right ()
 
 -- Only here does a body meet the functions the module has now.
-linkCalls : Callees -> FnGraph -> Either VerifyError (List CallDemand) -> Either VerifyError ()
-linkCalls callees fg calls = case calls >>= traverse_ (checkCall callees) of
+linkCalls : Callees -> (fg : FnGraph) ->
+            Either VerifyError (Subset (CheckedBody ph ds) (\cb => checkedGraph cb = fg)) ->
+            Either VerifyError (Subset (CheckedBody ph ds) (\cb => checkedGraph cb = fg))
+linkCalls callees fg checked = case checked of
   Left err => Left (ErrInFunction fg.fnName err)
-  Right () => Right ()
+  Right (Element cb eq) => case traverse_ (checkCall callees) (checkedCalls cb) of
+    Left err => Left (ErrInFunction fg.fnName err)
+    Right () => Right (Element cb eq)
+
+checkChecked : (ph : Phase) -> (ds : Declarations) -> Callees -> (fg : FnGraph) ->
+               Either VerifyError (Subset (CheckedBody ph ds) (\cb => checkedGraph cb = fg))
+checkChecked ph ds callees fg = linkCalls callees fg (checkBody ph ds fg)
 
 checkDefinition : Phase -> Declarations -> Callees -> FnGraph -> Either VerifyError ()
-checkDefinition ph ds callees fg = linkCalls callees fg (checkBody ph ds fg)
+checkDefinition ph ds callees fg = dropVal (checkChecked ph ds callees fg)
 
 ||| A graph with the answer of its own check, worked out at most once. A
 ||| pass hands back the same function or makes one from a new graph, and a
@@ -3366,8 +3600,8 @@ export
 record Function (0 ph : Phase) (0 ds : Declarations) where
   constructor Holding
   body : FnGraph
-  calls : Lazy (Either VerifyError (List CallDemand))
-  0 own : Force calls = checkBody ph ds body
+  checked : Lazy (Either VerifyError (Subset (CheckedBody ph ds) (\cb => checkedGraph cb = body)))
+  0 own : Force checked = checkBody ph ds body
 
 export
 (.graph) : Function ph ds -> FnGraph
@@ -3414,6 +3648,9 @@ residual before after preserve (ReplacedBody {f} {g} same rest) ok with (before 
 export
 data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRModule) -> Type where
   MkLinkedProof : (ds : Declarations) -> (callees : Callees) ->
+                  (indexed : ById FnId (CheckedBody ph ds)) ->
+                  (ordered : List (CheckedBody ph ds)) ->
+                  (0 orderedEq : map UOp.Arena.checkedGraph ordered = m.fns) ->
                   (0 declared : declare ph imports m.sums m.closures = Right ds) ->
                   (0 named : calleesFor m.roots m.nextFn (map UOp.Arena.graphSignature m.fns) = Right callees) ->
                   (0 checks : firstResult (checkDefinition ph ds callees) m.fns = Right ()) ->
@@ -3422,24 +3659,39 @@ data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRMod
 ||| The table used by ownership is the one used for linked admission.
 export
 linkedSignatures : LinkedProof ph imports m -> Callees
-linkedSignatures (MkLinkedProof _ callees _ _ _) = callees
+linkedSignatures (MkLinkedProof _ callees _ _ _ _ _ _) = callees
 
 ||| The declaration index built once at linked admission (carries precomputed
 ||| per-sum `ImmutableResult` facts for downstream consumers such as `Inline.Caf`).
 export
 linkedDeclarations : LinkedProof ph imports m -> Declarations
-linkedDeclarations (MkLinkedProof ds _ _ _ _) = ds
+linkedDeclarations (MkLinkedProof ds _ _ _ _ _ _ _) = ds
+
+||| Look up the sealed dense `CheckedBody` for one function in the verified module.
+export
+linkedBody : (lp : LinkedProof ph imports m) -> FnId -> Maybe (CheckedBody ph (linkedDeclarations lp))
+linkedBody (MkLinkedProof _ _ indexed _ _ _ _ _) fn = atId fn indexed
+
+||| All sealed dense `CheckedBody`s retained in the verified module, in exact `m.fns` order.
+export
+linkedBodies : (lp : LinkedProof ph imports m) -> List (CheckedBody ph (linkedDeclarations lp))
+linkedBodies (MkLinkedProof _ _ _ ordered _ _ _ _) = ordered
+
+export
+0 linkedBodiesGraphs : (lp : LinkedProof ph imports m) ->
+                       map UOp.Arena.checkedGraph (linkedBodies lp) = m.fns
+linkedBodiesGraphs (MkLinkedProof _ _ _ _ orderedEq _ _ _) = orderedEq
 
 export
 0 linkedDeclaredSums : (lp : LinkedProof ph imports m) -> declaredSums (linkedDeclarations lp) = m.sums
-linkedDeclaredSums (MkLinkedProof ds _ declared _ _) = declaredSumsEq _ _ _ _ ds declared
+linkedDeclaredSums (MkLinkedProof ds _ _ _ _ declared _ _) = declaredSumsEq _ _ _ _ ds declared
 
 export
 0 revisedSignatures : (m : UIRModule) -> (r : BodyRevision keep m.fns) ->
                       (old : LinkedProof ph imports m) ->
                       (new : LinkedProof ph imports (revisedModule m r)) ->
                       linkedSignatures new = linkedSignatures old
-revisedSignatures (MkUIRModule entry next _ _ _) (Revised _ _ edits) (MkLinkedProof _ a _ old _) (MkLinkedProof _ b _ new _) =
+revisedSignatures (MkUIRModule entry next _ _ _) (Revised _ _ edits) (MkLinkedProof _ a _ _ _ _ old _) (MkLinkedProof _ b _ _ _ _ new _) =
   same (trans (sym new) (trans (sameCallees entry next edits) old))
   where
     same : {0 u, v : Callees} -> the (Either VerifyError Callees) (Right u) = Right v -> u = v
@@ -3450,7 +3702,7 @@ export
                         (old : LinkedProof ph imports m) ->
                         (new : LinkedProof ph imports (revisedModule m r)) ->
                         linkedDeclarations new = linkedDeclarations old
-revisedDeclarations (MkUIRModule _ _ _ _ _) (Revised _ _ _) (MkLinkedProof a _ old _ _) (MkLinkedProof b _ new _ _) =
+revisedDeclarations (MkUIRModule _ _ _ _ _) (Revised _ _ _) (MkLinkedProof a _ _ _ _ old _ _) (MkLinkedProof b _ _ _ _ new _ _) =
   same (trans (sym new) old)
   where
     same : {0 u, v : Declarations} -> the (Either VerifyError Declarations) (Right u) = Right v -> u = v
@@ -3463,19 +3715,77 @@ firstDuplicateLabel = go SS.empty
     go _ [] = Nothing
     go seen (f :: fs) = if SS.contains f.fnName seen then Just f else go (SS.insert f.fnName seen) fs
 
-||| Transport one revision without rebuilding the unchanged declarations
-||| and signatures. The rows still owed have the answer of a complete scan.
+collectChecked : {0 a, b, c : Type} -> {0 p : b -> c} -> {0 proj : a -> c} ->
+                 ((x : a) -> Either VerifyError (Subset b (\y => p y = proj x))) ->
+                 (xs : List a) ->
+                 Either VerifyError (Subset (List b) (\ys => map p ys = map proj xs))
+collectChecked _ [] = Right (Element [] Refl)
+collectChecked check (x :: xs) = case check x of
+  Left err => Left err
+  Right (Element y eq) => case collectChecked check xs of
+    Left err => Left err
+    Right (Element ys eqs) => Right (Element (y :: ys) (cong2 (::) eq eqs))
+
+0 collectOk : {0 a, b, c : Type} -> {0 p : b -> c} -> {0 proj : a -> c} ->
+              (f : (x : a) -> Either VerifyError (Subset b (\y => p y = proj x))) ->
+              (xs : List a) ->
+              {0 ys : Subset (List b) (\zs => map p zs = map proj xs)} ->
+              collectChecked f xs = Right ys ->
+              firstResult (\x => dropVal (f x)) xs = Right ()
+collectOk _ [] _ = Refl
+collectOk f (x :: xs) eq with (f x) proof fx
+  _ | Left _ = case eq of Refl impossible
+  _ | Right (Element _ _) with (collectChecked f xs) proof rest
+    _ | Left _ = case eq of Refl impossible
+    _ | Right _ = collectOk f xs rest
+
+mergeBodies : {0 ph : Phase} -> {0 ds : Declarations} ->
+              {0 keep : FnGraph -> Type} -> {0 xs, ys, todo : List FnGraph} ->
+              BodyEdits keep xs ys todo ->
+              (old : List (CheckedBody ph ds)) -> (0 _ : map UOp.Arena.checkedGraph old = xs) ->
+              (fresh : List (CheckedBody ph ds)) -> (0 _ : map UOp.Arena.checkedGraph fresh = todo) ->
+              Subset (List (CheckedBody ph ds)) (\out => map UOp.Arena.checkedGraph out = ys)
+mergeBodies Unedited _ _ _ _ = Element [] Refl
+mergeBodies (RetainedBody _ rest) (cb :: old) oldEq fresh freshEq =
+  let (hd, tl) = consInj oldEq
+      Element out outEq = mergeBodies rest old tl fresh freshEq
+  in Element (cb :: out) (cong2 (::) hd outEq)
+  where
+    0 consInj : {0 u, v : FnGraph} -> {0 us, vs : List FnGraph} -> (u :: us) = (v :: vs) -> (u = v, us = vs)
+    consInj Refl = (Refl, Refl)
+mergeBodies (ReplacedBody _ rest) (_ :: old) oldEq (cb :: fresh) freshEq =
+  let (_, oldTl) = consInj oldEq
+      (frHd, frTl) = consInj freshEq
+      Element out outEq = mergeBodies rest old oldTl fresh frTl
+  in Element (cb :: out) (cong2 (::) frHd outEq)
+  where
+    0 consInj : {0 u, v : FnGraph} -> {0 us, vs : List FnGraph} -> (u :: us) = (v :: vs) -> (u = v, us = vs)
+    consInj Refl = (Refl, Refl)
+mergeBodies (RetainedBody _ _) [] oldEq _ _ = case oldEq of Refl impossible
+mergeBodies (ReplacedBody _ _) [] oldEq _ _ = case oldEq of Refl impossible
+mergeBodies (ReplacedBody _ _) (_ :: _) _ [] freshEq = case freshEq of Refl impossible
+
+||| Transport one revision without rebuilding unchanged declarations,
+||| signatures, or unchanged `CheckedBody`s. Runs `checkBody` once per pending body.
 export
 checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
                 LinkedProof ph imports m -> (r : BodyRevision keep m.fns) ->
                 Either VerifyError (LinkedProof ph imports (revisedModule m r))
-checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees declared named checks) (Revised bodies pending edits)
-  with (firstResult (checkDefinition ph ds callees) pending) proof answer
+checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees _ oldOrdered oldEq declared named checks) (Revised bodies pending edits)
+  with (collectChecked (checkChecked ph ds callees) pending) proof answer
   _ | Left err = Left err
-  _ | Right () = case firstDuplicateLabel bodies of
-      Just dup => Left (ErrInFunction dup.fnName (ErrDuplicateFunction dup.fnId))
-      Nothing  => Right (MkLinkedProof ds callees declared (trans (sameCallees entry next edits) named)
-        (trans (sym (residual (checkDefinition ph ds callees) (checkDefinition ph ds callees) (\_, _, ok => ok) edits checks)) answer))
+  _ | Right (Element rechecked reEq) = case firstDuplicateLabel bodies of
+      Just dup => Left (ErrInFunction dup.fnName ErrDuplicateFnLabel)
+      Nothing =>
+        let Element merged mergedEq = mergeBodies edits oldOrdered oldEq rechecked (trans reEq (mapId pending))
+            indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) merged
+        in Right (MkLinkedProof ds callees indexed merged mergedEq declared (trans (sameCallees entry next edits) named)
+          (trans (sym (residual (checkDefinition ph ds callees) (checkDefinition ph ds callees) (\_, _, ok => ok) edits checks))
+                 (collectOk (checkChecked ph ds callees) pending answer)))
+  where
+    0 mapId : (zs : List FnGraph) -> map (\x => x) zs = zs
+    mapId [] = Refl
+    mapId (z :: zs) = cong (z ::) (mapId zs)
 
 ||| A module whose functions keep their checks from one round to the next.
 public export
@@ -3520,10 +3830,15 @@ linkBodies : (m : UIRModule) -> (ds : Declarations) -> (0 declared : declare ph 
              (fs : List (Function ph ds)) -> (0 same : map (.graph) fs = m.fns) -> Either VerifyError (LinkedProof ph imports m)
 linkBodies m ds declared fs same with (calleesFor m.roots m.nextFn (map graphSignature m.fns)) proof named
   _ | Left err = Left err
-  _ | Right callees with (firstResult (\f => linkCalls callees f.body f.calls) fs) proof answer
+  _ | Right callees with (collectChecked (\f => linkCalls callees f.body f.checked) fs) proof answer
     _ | Left err = Left err
-    _ | Right () = Right (MkLinkedProof ds callees declared named
-          (rewrite sym same in trans (sym (sameResults (.graph) (\(Holding fg _ own) => cong (linkCalls callees fg) own) fs)) answer))
+    _ | Right (Element cbs cbsEq) = case firstDuplicateLabel m.fns of
+        Just dup => Left (ErrInFunction dup.fnName ErrDuplicateFnLabel)
+        Nothing =>
+          let indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) cbs
+          in Right (MkLinkedProof ds callees indexed cbs (trans cbsEq same) declared named
+            (rewrite sym same in trans (sym (sameResults (.graph) (\(Holding fg _ own) => cong (\r => dropVal (linkCalls callees fg r)) own) fs))
+              (collectOk (\f => linkCalls callees f.body f.checked) fs answer)))
 
 ||| Every call is compared with the functions of this module. A body is
 ||| checked only if no earlier module has asked it.
@@ -3538,9 +3853,18 @@ checkLinked ph imports m with (declare ph imports m.sums m.closures) proof decla
   _ | Left err = Left err
   _ | Right ds with (calleesFor m.roots m.nextFn (map graphSignature m.fns)) proof named
     _ | Left err = Left err
-    _ | Right callees with (firstResult (checkDefinition ph ds callees) m.fns) proof answer
+    _ | Right callees with (collectChecked (checkChecked ph ds callees) m.fns) proof answer
       _ | Left err = Left err
-      _ | Right () = Right (MkLinkedProof ds callees declared named answer)
+      _ | Right (Element cbs cbsEq) = case firstDuplicateLabel m.fns of
+          Just dup => Left (ErrInFunction dup.fnName ErrDuplicateFnLabel)
+          Nothing =>
+            let indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) cbs
+            in Right (MkLinkedProof ds callees indexed cbs (trans cbsEq (mapId m.fns)) declared named
+              (collectOk (checkChecked ph ds callees) m.fns answer))
+  where
+    0 mapId : (zs : List FnGraph) -> map (\x => x) zs = zs
+    mapId [] = Refl
+    mapId (z :: zs) = cong (z ::) (mapId zs)
 
 ||| One function against declarations and signatures given by hand.
 export

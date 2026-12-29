@@ -598,3 +598,218 @@ idComponentsST edges = do
   forRangeST 0 (idTableCap edges) (\i =>
     whenJustST !(readIdTable edges (idAt i)) (writeIdTable numbers i . map (.ordinal)))
   map (map (map idAt)) (strongComponentsST numbers)
+
+-- 5. Single rank-2 ST edit transaction over one dense immutable `CheckedBody`.
+--    Base rows are borrowed read-only; only mutated/added/deleted keys live in
+--    sparse overlays. Unedited commits preserve the exact base `FnGraph`.
+
+public export
+record SparseDelta where
+  constructor MkSparseDelta
+  upsertedNodes   : List UOpNode
+  deletedNodes    : List UOpId
+  upsertedRegions : List RegionNode
+  deletedRegions  : List RegionId
+  txDirty         : Bool
+
+public export
+record Relocation where
+  constructor MkRelocation
+  nodeReloc   : List (UOpId, UOpId)
+  regionReloc : List (RegionId, RegionId)
+
+public export
+record CommittedTx where
+  constructor MkCommittedTx
+  txGraph      : FnGraph
+  txDelta      : SparseDelta
+  txRelocation : Maybe Relocation
+
+export
+data BodyTx : (0 s : Type) -> (0 ph : Phase) -> (0 ds : Declarations) -> Type where
+  MkBodyTx :
+    (base       : CheckedBody ph ds) ->
+    (nodePatch  : STMap UOpId s (Maybe UOpNode)) ->
+    (rgnPatch   : STMap RegionId s (Maybe RegionNode)) ->
+    (nodeSupply : STRef s (Bound Definitions)) ->
+    (rgnSupply  : STRef s (Bound Regions)) ->
+    (dirty      : STRef s Bool) ->
+    BodyTx s ph ds
+
+||| Open a sparse rank-2 ST edit transaction over a verified `CheckedBody`.
+||| Does not copy unchanged nodes or regions.
+export
+thawBodyST : CheckedBody ph ds -> ST s (BodyTx s ph ds)
+thawBodyST cb = do
+  let fg = checkedGraph cb
+  np <- newSTTable emptyBound
+  rp <- newSTTable emptyBound
+  ns <- newSTRef (definitionCapacity fg)
+  rs <- newSTRef (regionCapacity fg)
+  df <- newSTRef False
+  pure (MkBodyTx cb np rp ns rs df)
+
+export
+txDirtyST : BodyTx s ph ds -> ST s Bool
+txDirtyST (MkBodyTx _ _ _ _ _ df) = readSTRef df
+
+export
+txNodeST : BodyTx s ph ds -> UOpId -> ST s (Maybe UOpNode)
+txNodeST (MkBodyTx base np _ _ _ _) u = do
+  case !(lookupST np u) of
+    Just entry => pure entry
+    Nothing    => pure (bodyNode base u)
+
+export
+txRegionST : BodyTx s ph ds -> RegionId -> ST s (Maybe RegionNode)
+txRegionST (MkBodyTx base _ rp _ _ _) r = do
+  case !(lookupST rp r) of
+    Just entry => pure entry
+    Nothing    => pure (bodyRegion base r)
+
+export
+txDefST : BodyTx s ph ds -> UOpId -> ST s (Maybe Definition)
+txDefST tx@(MkBodyTx base _ _ _ _ _) u = do
+  case !(txNodeST tx u) of
+    Just n  => pure (Just (Result n))
+    Nothing => case bodyDef base u of
+                 Just arg@(Argument r _) => do
+                   case !(txRegionST tx r) of
+                     Just _  => pure (Just arg)
+                     Nothing => pure Nothing
+                 _ => pure Nothing
+
+export
+txPutNodeST : BodyTx s ph ds -> UOpNode -> ST s ()
+txPutNodeST (MkBodyTx _ np _ _ _ df) nd = do
+  insertST np nd.nodeId (Just nd)
+  writeSTRef df True
+
+export
+txPutRegionST : BodyTx s ph ds -> RegionNode -> ST s ()
+txPutRegionST (MkBodyTx _ _ rp _ _ df) rn = do
+  insertST rp rn.rgnId (Just rn)
+  writeSTRef df True
+
+export
+txDeleteNodeST : BodyTx s ph ds -> UOpId -> ST s ()
+txDeleteNodeST (MkBodyTx _ np _ _ _ df) u = do
+  insertST np u Nothing
+  writeSTRef df True
+
+export
+txDeleteRegionST : BodyTx s ph ds -> RegionId -> ST s ()
+txDeleteRegionST (MkBodyTx _ _ rp _ _ df) r = do
+  insertST rp r Nothing
+  writeSTRef df True
+
+export
+txFreshNodeST : BodyTx s ph ds -> ST s UOpId
+txFreshNodeST (MkBodyTx _ _ _ ns _ df) = do
+  writeSTRef df True
+  allotST ns
+
+export
+txFreshRegionST : BodyTx s ph ds -> ST s RegionId
+txFreshRegionST (MkBodyTx _ _ _ _ rs df) = do
+  writeSTRef df True
+  allotST rs
+
+export
+txSubtreeST : BodyTx s ph ds -> RegionId -> ST s (Maybe SubtreeSpan)
+txSubtreeST (MkBodyTx base _ _ _ _ _) r = pure (bodySubtreeSpan base r)
+
+partitionPatch : STMap (Id space) s (Maybe a) -> ST s (List (Id space, a), List (Id space))
+partitionPatch m = do
+  (ups, dels) <- foldIdMap (\acc, k, mv => case mv of
+    Just v  => ((k, v) :: fst acc, snd acc)
+    Nothing => (fst acc, k :: snd acc)) ([], []) m
+  pure (reverse ups, reverse dels)
+
+mergeRows : Key k => (a -> k) -> (k -> Bool) -> List a -> STMap k s (Maybe a) ->
+            List (k, a) -> ST s (List a)
+mergeRows key isBase base patch upserts = do
+  kept <- mapReverseST (\row => do
+    let k = key row
+    case !(lookupST patch k) of
+      Just (Just newRow) => pure (Just newRow)
+      Just Nothing       => pure Nothing
+      Nothing            => pure (Just row)) base
+  let added = map snd (filter (\(k, _) => not (isBase k)) upserts)
+  pure (catMaybes (reverse kept) ++ added)
+
+||| Materialize the transaction's `FnGraph` and `SparseDelta`.
+||| Clean transactions return the original immutable graph with zero rebuild.
+export
+commitTxST : BodyTx s ph ds -> ST s CommittedTx
+commitTxST (MkBodyTx base np rp _ _ df) = do
+  let fg = checkedGraph base
+  isDirty <- readSTRef df
+  ifST (not isDirty)
+    (pure (MkCommittedTx fg (MkSparseDelta [] [] [] [] False) Nothing))
+    (do (upNodes, delNodes) <- partitionPatch np
+        (upRgns, delRgns)   <- partitionPatch rp
+        nodes <- mergeRows (.nodeId) (isJust . bodyNode base) fg.nodes np upNodes
+        rgns  <- mergeRows (.rgnId) (isJust . bodyRegion base) fg.regions rp upRgns
+        let fg' = { nodes := nodes, regions := rgns } fg
+            delta = MkSparseDelta (map snd upNodes) delNodes (map snd upRgns) delRgns True
+        pure (MkCommittedTx fg' delta Nothing))
+
+export
+txReverseUsesST : BodyTx s ph ds -> ST s ReverseUses
+txReverseUsesST tx@(MkBodyTx base _ _ _ _ df) = do
+  isDirty <- readSTRef df
+  ifST isDirty
+    (do com <- commitTxST tx
+        pure (buildReverseUses com.txGraph.nodes))
+    (pure (bodyReverseUses base))
+
+remapInstrRegionsST : (RegionId -> ST s RegionId) -> Instruction -> ST s Instruction
+remapInstrRegionsST ren (InstSwitch arms defR) = do
+  arms' <- mapListST (\(k, r) => do r' <- ren r; pure (k, r')) arms
+  def' <- ren defR
+  pure (InstSwitch arms' def')
+remapInstrRegionsST ren (InstLambda cid r)    = map (InstLambda cid) (ren r)
+remapInstrRegionsST ren (InstMemoDelay caf r) = map (InstMemoDelay caf) (ren r)
+remapInstrRegionsST ren (InstArrayBuild rk r) = map (InstArrayBuild rk) (ren r)
+remapInstrRegionsST ren (InstRange ax r)      = map (InstRange ax) (ren r)
+remapInstrRegionsST ren (InstReduce st fc r)  = map (InstReduce st fc) (ren r)
+remapInstrRegionsST ren (InstArrayUpdate r)   = map InstArrayUpdate (ren r)
+remapInstrRegionsST ren (InstJump r)          = map InstJump (ren r)
+remapInstrRegionsST _   other                 = pure other
+
+||| Commit and compact surviving node and region IDs densely from `0`,
+||| recording the explicit `Relocation` mapping old IDs to compacted IDs.
+export
+compactTxST : BodyTx s ph ds -> ST s CommittedTx
+compactTxST tx = do
+  com <- commitTxST tx
+  let fg = com.txGraph
+      allDefIds = concatMap (\r => map (.argId) r.args) fg.regions ++ map (.nodeId) fg.nodes
+      defPairs  = map (\(i, u) => (u, idAt i)) (indexFrom 0 allDefIds)
+      rgnPairs  = map (\(i, r) => (r.rgnId, idAt i)) (indexFrom 0 fg.regions)
+  nMap <- fromListNatMap (definitionCapacity fg) defPairs
+  rMap <- fromListNatMap (regionCapacity fg) rgnPairs
+  let renNode : UOpId -> ST s UOpId
+      renNode u = map (fromMaybe u) (lookupST nMap u)
+      renRgn : RegionId -> ST s RegionId
+      renRgn r = map (fromMaybe r) (lookupST rMap r)
+  nodes' <- mapListST (\n => do
+    nid <- renNode n.nodeId
+    hid <- renRgn n.home
+    src <- mapListST renNode n.src
+    instr' <- remapInstrRegionsST renRgn n.instr
+    pure ({ nodeId := nid, home := hid, src := src, instr := instr' } n)) fg.nodes
+  rgns' <- mapListST (\r => do
+    rid <- renRgn r.rgnId
+    par <- case r.parent of
+             Nothing => pure Nothing
+             Just p  => map Just (renRgn p)
+    args' <- mapListST (\a => do aid <- renNode a.argId; pure ({ argId := aid } a)) r.args
+    decls' <- mapListST (\(off, d) => do d' <- renRgn d; pure (off, d')) r.decls
+    stmts' <- mapListST renNode r.stmts
+    term' <- renNode r.term
+    pure ({ rgnId := rid, parent := par, args := args', decls := decls', stmts := stmts', term := term' } r)) fg.regions
+  root' <- renRgn fg.root
+  let fg' = { root := root', nodes := nodes', regions := rgns' } fg
+  pure (MkCommittedTx fg' com.txDelta (Just (MkRelocation defPairs rgnPairs)))
