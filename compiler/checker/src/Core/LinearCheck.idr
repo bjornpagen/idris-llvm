@@ -356,11 +356,11 @@ outAs (FinalAdmit _) _ _ _ _ = ()
 
 outDelayed : (m : CheckMode out obs) -> FC -> LazyReason -> out vars -> out vars
 outDelayed OpenElab fc r ty = TDelayed fc r ty
-outDelayed (FinalAdmit _) _ _ _ _ = ()
+outDelayed (FinalAdmit _) _ _ _ = ()
 
 outForce : (m : CheckMode out obs) -> FC -> LazyReason -> out vars -> out vars
 outForce OpenElab fc r v = TForce fc r v
-outForce (FinalAdmit _) _ _ _ _ = ()
+outForce (FinalAdmit _) _ _ _ = ()
 
 bindUses : (m : CheckMode out obs) -> Maybe (Binder (Term vars)) -> Usage vars -> Usage vars -> Usage vars
 bindUses OpenElab _ usedb usedOut = interleave usedb usedOut
@@ -426,7 +426,7 @@ bindResult InferType fc envΓ x (Just tb) sct = gnf envΓ . Bind fc x tb <$> get
 
 delayResult : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
               (need : Reading result) -> FC -> LazyReason -> Env Term vars ->
-              Glued vars -> Core (result vars)
+              result vars -> Core (result vars)
 delayResult CountUses _ _ _ _ = pure ()
 delayResult InferType fc r envΓ gty = gnf envΓ . TDelayed fc r <$> getTerm gty
 
