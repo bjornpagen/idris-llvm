@@ -1201,7 +1201,7 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
                     PublishSessionOnly => pretty m.modIdent
           ((errs, pdecls), modReads) <-
             if obs.needReads || isJust outerLog
-              then traceModule details (withReadLog (processMod m.modFile banner m.modSource m.modIdent))
+              then traceModule details (withReadLog (\_ => processMod m.modFile banner m.modSource m.modIdent))
               else (, []) <$> traceModule details (processMod m.modFile banner m.modSource m.modIdent)
           replayReadsTo outerLog modReads
           when (null errs && isRoot) $

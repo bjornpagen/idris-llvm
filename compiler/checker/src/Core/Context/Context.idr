@@ -33,8 +33,6 @@ import Array.World
 import Libraries.Data.VarSet
 import Libraries.Utils.Binary
 
-import System.Clock
-
 %default total
 
 public export
@@ -564,39 +562,39 @@ export
 unimportedEntry : Name -> Unimported -> Maybe ContextEntry
 unimportedEntry n u = lookup n u.definitions
 
-||| Opaque runtime identity of one initialized `Context` world (`initCtxtS`).
-||| Preserved across `branch`/`commit`/rollback inside one world; strictly
-||| distinct across any two independently initialized worlds. Immutable
-||| `(birthNs, worldSeq)` distinguishes worlds with zero shared mutation; the
-||| `IORef Int` tie-breaker (`0 -> 1 -> 0`) is only entered if both immutable
-||| coordinates match and fails closed (`False`) if already held by an
-||| overlapping compare.
+||| Opaque single-owner runtime identity of one initialized `Context` world
+||| (`initCtxtS`), preserved across `branch`/`commit`/rollback inside one
+||| world and strictly distinct across any two worlds.
+|||
+||| Single-owner invariant: `Core` threads the linear `%World` token
+||| sequentially with zero concurrency (`Front.Prims` compile-time refuses
+||| `System.Concurrency`, `fork`, `threadWait`, and `unsafePerformIO`), and
+||| `Context` already relies on single-owner access to `nextEntry`,
+||| `nextWriteRev`, `content`, and `unimported`. Worlds within one session
+||| share one `sessionCell` and carry distinct monotonic `worldSeq : Bits64`
+||| values (`ModuleFiles.nextWorld`), so intra-session cross-world checks
+||| reject purely without touching any mutable cell; equal-`worldSeq` checks
+||| inspect `sessionCell` in one non-yielding `%World`-threaded `PrimIO` step
+||| (zero clock or scheduling assumption).
 export
 data ContextWorld : Type where
-  MkContextWorld : (birthNs : Integer) -> (worldSeq : Bits64) -> (cell : IORef Int) -> ContextWorld
+  MkContextWorld : (worldSeq : Bits64) -> (sessionCell : IORef Bool) -> ContextWorld
 
 export
-newContextWorld : Bits64 -> IO ContextWorld
-newContextWorld worldSeq = do
-  t <- clockTime Monotonic
-  let birthNs = seconds t * 1000000000 + nanoseconds t
-  cell <- newIORef 0
-  pure (MkContextWorld birthNs worldSeq cell)
+newContextWorld : Bits64 -> IORef Bool -> ContextWorld
+newContextWorld = MkContextWorld
 
 export
-sameContextWorldIO : ContextWorld -> ContextWorld -> IO Bool
-sameContextWorldIO (MkContextWorld ns₁ seq₁ r₁) (MkContextWorld ns₂ seq₂ r₂) =
-  if ns₁ /= ns₂ || seq₁ /= seq₂
-     then pure False
-     else do
-       st <- readIORef r₁
-       if st /= 0
-          then pure False
-          else do
-            writeIORef r₁ 1
-            seen <- readIORef r₂
-            writeIORef r₁ 0
-            pure (seen == 1)
+sameContextWorldPrim : ContextWorld -> ContextWorld -> PrimIO Bool
+sameContextWorldPrim (MkContextWorld seq₁ r₁) (MkContextWorld seq₂ r₂) w =
+  if seq₁ /= seq₂
+     then MkIORes False w
+     else
+       let MkIORes prev w1 = toPrim (readIORef r₁) w
+           MkIORes ()   w2 = toPrim (writeIORef r₁ (not prev)) w1
+           MkIORes seen w3 = toPrim (readIORef r₂) w2
+           MkIORes ()   w4 = toPrim (writeIORef r₁ prev) w3
+       in MkIORes (seen == not prev) w4
 
 ||| Exact positive or negative query observation recorded during checking of a
 ||| declaration group against one immutable base context.

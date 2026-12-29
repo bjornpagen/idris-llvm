@@ -551,25 +551,62 @@ main = do
         nmDep  = NS modNS (UN (Basic !(intern "depVal")))
         mkDummyDef : Name -> GlobalDef
         mkDummyDef n = newDef EmptyFC n top [] tyNat defaulted None
-    (_, certMiss) <- withReadCert (lookupCtxtExact nmMiss (gamma !(get Ctxt)))
-    (_, certAmb)  <- withReadCert (lookupCtxtName nmAmb (gamma !(get Ctxt)))
-    (_, certQual) <- withReadCert (lookupCtxtName nmAmb1 (gamma !(get Ctxt)))
-    (_, certVis)  <- withReadCert (queryVisibleNS (gamma !(get Ctxt)) modNS)
-    (_, certHint) <- withReadCert (do
-      defsH <- get Ctxt
+    (Nothing, certMiss) <- withReadCert (\d => lookupCtxtExact nmMiss d.gamma)
+      | _ => coreLift (die "FAIL(resident): expected Nothing for ghost lookup")
+    case certReads certMiss of
+         [ReadDefMiss n] =>
+           unless (n == nmMiss) $
+             coreLift (die "FAIL(resident): ReadDefMiss recorded wrong name")
+         qs => coreLift (die ("FAIL(resident): expected [ReadDefMiss], got " ++ show (length qs) ++ " reads"))
+    ([], certAmb) <- withReadCert (\d => lookupCtxtName nmAmb d.gamma)
+      | _ => coreLift (die "FAIL(resident): expected [] for unqualified dupSym lookup")
+    case certReads certAmb of
+         [ReadNameSet n []] =>
+           unless (n == nmAmb) $
+             coreLift (die "FAIL(resident): unqualified ReadNameSet recorded wrong name")
+         qs => coreLift (die ("FAIL(resident): expected [ReadNameSet nmAmb []], got " ++ show (length qs) ++ " reads"))
+    ([], certQual) <- withReadCert (\d => lookupCtxtName nmAmb1 d.gamma)
+      | _ => coreLift (die "FAIL(resident): expected [] for qualified ReadTest.dupSym lookup")
+    case certReads certQual of
+         [ReadNameSet n []] =>
+           unless (n == nmAmb1) $
+             coreLift (die "FAIL(resident): qualified ReadNameSet recorded wrong name")
+         qs => coreLift (die ("FAIL(resident): expected [ReadNameSet nmAmb1 []], got " ++ show (length qs) ++ " reads"))
+    (False, certVis) <- withReadCert (\d => queryVisibleNS d.gamma modNS)
+      | _ => coreLift (die "FAIL(resident): expected False for modNS visibility")
+    case certReads certVis of
+         [ReadVisibleNS ns False] =>
+           unless (ns == modNS) $
+             coreLift (die "FAIL(resident): ReadVisibleNS recorded wrong namespace")
+         qs => coreLift (die ("FAIL(resident): expected [ReadVisibleNS modNS False], got " ++ show (length qs) ++ " reads"))
+    (_, certHint) <- withReadCert (\defsH => do
       ignore (queryTypeHints defsH nmHintTgt)
       queryAutoHints defsH)
+    case certReads certHint of
+         [ReadTypeHints tgt [], ReadAutoHints _] =>
+           unless (tgt == nmHintTgt) $
+             coreLift (die "FAIL(resident): ReadTypeHints recorded wrong target")
+         qs => coreLift (die ("FAIL(resident): expected [ReadTypeHints, ReadAutoHints], got " ++ show (length qs) ++ " reads"))
     Right certAll <- mergeReadCerts [certMiss, certAmb, certQual, certVis, certHint]
       | Left msg => coreLift (die ("FAIL(resident): same-world mergeReadCerts failed: " ++ msg))
+    unless (length (certReads certAll) == 6) $
+      coreLift (die ("FAIL(resident): expected 6 reads in certAll, got " ++ show (length (certReads certAll))))
     -- Unchanged world + valid ReadCertificate MUST pass
     Right () <- publishDeclGroup certAll []
       | Left msg => coreLift (die ("FAIL(resident): unchanged ReadCertificate refused: " ++ msg))
     -- Two-world cross-replay (same numeric ID, same UST.epoch, Hole 0 Inference, Integer vs String)
-    Just (twInt, _) <- captureTarget ia (gamma !(get Ctxt))
+    defsInt <- get Ctxt
+    Just (twInt, _) <- captureTarget ia defsInt.gamma
       | Nothing => coreLift (die "FAIL(resident): captureTarget ia returned Nothing")
-    Right _ <- verifyTarget twInt (gamma !(get Ctxt))
+    Right _ <- verifyTarget twInt defsInt.gamma
       | Left msg => coreLift (die ("FAIL(resident): fresh twInt rejected in own world: " ++ msg))
-    (_, certInt) <- withReadCert (lookupCtxtExact (Resolved ia) (gamma !(get Ctxt)))
+    (Just _, certInt) <- withReadCert (\d => lookupCtxtExact (Resolved ia) d.gamma)
+      | _ => coreLift (die "FAIL(resident): missing read for certInt")
+    case certReads certInt of
+         [ReadDefHit _ Nothing Nothing _ rev] =>
+           unless (rev == slotRevision ia defsInt.gamma) $
+             coreLift (die "FAIL(resident): certInt recorded wrong slot revision")
+         qs => coreLift (die ("FAIL(resident): expected [ReadDefHit] for certInt, got " ++ show (length qs) ++ " reads"))
     let tyStr = PrimVal EmptyFC (PrT StringType)
     initDefs2 <- initDefs
     certStr <- coreLift $ runCore $ do
@@ -580,8 +617,15 @@ main = do
       ep2 <- currentEpoch
       unless (ia == ia2 && ep == ep2) $
         coreLift (die "FAIL(resident): expected matching numeric ID and epoch across fresh worlds")
-      (_, cs) <- withReadCert (lookupCtxtExact (Resolved ia2) (gamma !(get Ctxt)))
-      Left _ <- verifyTarget twInt (gamma !(get Ctxt))
+      defs2 <- get Ctxt
+      (Just _, cs) <- withReadCert (\d => lookupCtxtExact (Resolved ia2) d.gamma)
+        | _ => coreLift (die "FAIL(resident): missing read for certStr")
+      case certReads cs of
+           [ReadDefHit _ Nothing Nothing _ rev] =>
+             unless (rev == slotRevision ia2 defs2.gamma) $
+               coreLift (die "FAIL(resident): certStr recorded wrong slot revision")
+           qs => coreLift (die ("FAIL(resident): expected [ReadDefHit] for certStr, got " ++ show (length qs) ++ " reads"))
+      Left _ <- verifyTarget twInt defs2.gamma
         | Right _ => coreLift (die "FAIL(resident): cross-world TargetWitness was admitted!")
       Left _ <- publishDeclGroup certInt []
         | Right () => coreLift (die "FAIL(resident): cross-world ReadCertificate was admitted!")
@@ -589,8 +633,15 @@ main = do
     Left _ <- mergeReadCerts [certInt, certStr]
       | Right _ => coreLift (die "FAIL(resident): cross-world mergeReadCerts succeeded!")
     -- Same world, equal type, changed local dependency via ad hoc addDef (unchanged UST.epoch)
-    ignore (addDef nmDep (mkDummyDef nmDep))
-    (_, certDep) <- withReadCert (lookupCtxtExact nmDep (gamma !(get Ctxt)))
+    idDep <- addDef nmDep (mkDummyDef nmDep)
+    defsDep <- get Ctxt
+    (Just _, certDep) <- withReadCert (\d => lookupCtxtExact nmDep d.gamma)
+      | _ => coreLift (die "FAIL(resident): missing read for certDep")
+    case certReads certDep of
+         [ReadDefHit nm Nothing Nothing _ rev] =>
+           unless (nm == nmDep && rev == slotRevision idDep defsDep.gamma) $
+             coreLift (die "FAIL(resident): certDep recorded wrong name or slot revision")
+         qs => coreLift (die ("FAIL(resident): expected [ReadDefHit] for certDep, got " ++ show (length qs) ++ " reads"))
     Right () <- publishDeclGroup certDep []
       | Left msg => coreLift (die ("FAIL(resident): unchanged certDep refused: " ++ msg))
     epBefore <- currentEpoch
@@ -637,9 +688,16 @@ main = do
         mkRollDef pt n = newDef EmptyFC n top [] (PrimVal EmptyFC (PrT pt)) defaulted (Hole 0 Inference)
     idKeep <- addDef nmKeep (mkRollDef IntegerType nmKeep)
     _ <- addDef nmRoll (mkRollDef IntegerType nmRoll)
-    Just (twKeep, _) <- captureTarget idKeep (gamma !(get Ctxt))
+    defsKeep <- get Ctxt
+    Just (twKeep, _) <- captureTarget idKeep defsKeep.gamma
       | Nothing => coreLift (die "FAIL(resident): captureTarget idKeep returned Nothing")
-    (_, certKeep) <- withReadCert (lookupCtxtExact nmKeep (gamma !(get Ctxt)))
+    (Just _, certKeep) <- withReadCert (\d => lookupCtxtExact nmKeep d.gamma)
+      | _ => coreLift (die "FAIL(resident): missing read for certKeep")
+    case certReads certKeep of
+         [ReadDefHit nm Nothing Nothing _ rev] =>
+           unless (nm == nmKeep && rev == slotRevision idKeep defsKeep.gamma) $
+             coreLift (die "FAIL(resident): certKeep recorded wrong name or slot revision")
+         qs => coreLift (die ("FAIL(resident): expected [ReadDefHit] for certKeep, got " ++ show (length qs) ++ " reads"))
     baseRoll <- branch
     epRollA <- currentEpoch
     idRollA <- addDef nmRoll (mkRollDef IntegerType nmRoll)
@@ -647,8 +705,13 @@ main = do
     let revRollA = slotRevision idRollA defsRollA.gamma
     Just (twRollA, _) <- captureTarget idRollA defsRollA.gamma
       | Nothing => coreLift (die "FAIL(resident): captureTarget idRollA returned Nothing")
-    (Just _, certRollA) <- withReadCert (lookupCtxtExact nmRoll (gamma !(get Ctxt)))
+    (Just _, certRollA) <- withReadCert (\d => lookupCtxtExact nmRoll d.gamma)
       | _ => coreLift (die "FAIL(resident): missing read for Trial A rollTrial")
+    case certReads certRollA of
+         [ReadDefHit nm Nothing Nothing _ rev] =>
+           unless (nm == nmRoll && rev == revRollA) $
+             coreLift (die "FAIL(resident): certRollA recorded wrong name or slot revision")
+         qs => coreLift (die ("FAIL(resident): expected [ReadDefHit] for certRollA, got " ++ show (length qs) ++ " reads"))
     Right _ <- verifyTarget twRollA defsRollA.gamma
       | Left msg => coreLift (die ("FAIL(resident): fresh Trial A target refused: " ++ msg))
     Right () <- validateReadCert defsRollA certRollA
@@ -679,6 +742,13 @@ main = do
       | Left msg => coreLift (die ("FAIL(resident): untouched sibling target invalidated across rollback: " ++ msg))
     Right () <- validateReadCert defsRollB certKeep
       | Left msg => coreLift (die ("FAIL(resident): untouched sibling cert invalidated across rollback: " ++ msg))
+    -- Intra-session clearCtxt cross-world control (pure worldSeq mismatch, zero cell mutation)
+    clearCtxt
+    defsCleared <- get Ctxt
+    Left _ <- verifyTarget twKeep defsCleared.gamma
+      | Right _ => coreLift (die "FAIL(resident): clearCtxt accepted prior-world TargetWitness!")
+    Left _ <- validateReadCert defsCleared certKeep
+      | Right _ => coreLift (die "FAIL(resident): clearCtxt accepted prior-world ReadCertificate!")
     pure ()
 
   -- 9. Release views WITH live sole and shared in-flight waiters -> must reclaim waiters immediately!

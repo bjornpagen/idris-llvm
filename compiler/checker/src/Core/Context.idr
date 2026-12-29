@@ -61,14 +61,13 @@ decode gam kept entry = either id snd <$> readBinding gam kept entry
 initSize : Int
 initSize = 10000
 
-initCtxtS : Ref Interned Idents -> TimeTracer -> Int -> Bits64 -> Core Context
-initCtxtS ids work s worldSeq
+initCtxtS : Ref Interned Idents -> TimeTracer -> Int -> ContextWorld -> Core Context
+initCtxtS ids work s w
     = do aref <- coreLift (Array.World.new s)
          resolving <- coreLift (Array.World.new 64)
          unimporting <- coreLift (newIORef noneUnimported)
          next <- coreLift (newIORef 0)
          nextRev <- coreLift (newIORef 0)
-         w <- coreLift (newContextWorld worldSeq)
          pure $ MkContext
             { firstEntry = 0
             , nextEntry = next
@@ -93,8 +92,8 @@ initCtxtS ids work s worldSeq
             , slotRevs = empty
             }
 
-initCtxt : Ref Interned Idents -> TimeTracer -> Bits64 -> Core Context
-initCtxt ids work worldSeq = initCtxtS ids work initSize worldSeq
+initCtxt : Ref Interned Idents -> TimeTracer -> ContextWorld -> Core Context
+initCtxt ids work w = initCtxtS ids work initSize w
 
 addPossible : PossibleName ->
               UserNameMap (List PossibleName) -> UserNameMap (List PossibleName)
@@ -1109,6 +1108,8 @@ record ModuleFiles where
   settled : IntMap (Maybe Digest)
   -- Monotonic per-session world counter passed to `newContextWorld`.
   nextWorld : Bits64
+  -- Session-wide mutable cell shared by all worlds in this `ModuleFiles` session.
+  sessionCell : IORef Bool
 
 %prefix_record_projections on
 
@@ -1173,7 +1174,7 @@ initDefsWith ids files work
     = do mf <- get Files @{files}
          let wseq = mf.nextWorld + 1
          put Files @{files} ({ nextWorld := wseq } mf)
-         gam <- initCtxt ids work wseq
+         gam <- initCtxt ids work (newContextWorld wseq mf.sessionCell)
          opts <- defaults
          pure $ MkDefs
            { gamma = gam
@@ -1205,7 +1206,8 @@ export
 initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
 initDefs {tracer}
     = do ids <- newRef Interned !(coreLift seededSession)
-         files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty 0)
+         scell <- coreLift (newIORef False)
+         files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty 0 scell)
          initDefsWith ids files tracer
 
 ||| A module's number in the session: the one it was given when the session
@@ -1736,13 +1738,14 @@ addLocalHint hintn_in
 ||| both success and failure, and replaying captured reads into any enclosing
 ||| ledger so nested/memoized hits contribute every read they skipped.
 export
-withReadLog : {auto c : Ref Ctxt Defs} -> Core a -> Core (a, List QueryRead)
+withReadLog : {auto c : Ref Ctxt Defs} -> (Defs -> Core a) -> Core (a, List QueryRead)
 withReadLog act = do
   defs0 <- get Ctxt
   let prev = defs0.gamma.readLog
   ref <- coreLift (newIORef (MkReadLedger [<]))
-  update Ctxt { gamma->readLog := Just ref }
-  res <- catch (Right <$> act) (\e => pure (Left e))
+  let defsActive = { gamma->readLog := Just ref } defs0
+  put Ctxt defsActive
+  res <- catch (Right <$> act defsActive) (\e => pure (Left e))
   update Ctxt { gamma->readLog := prev }
   captured <- (<>> []) . (.reads) <$> coreLift (readIORef ref)
   whenJust prev $ \outer =>
@@ -1847,7 +1850,7 @@ validateGroupReads defs qs = checkAll ({ gamma->readLog := Nothing } defs) qs
 ||| Test whether two `ContextWorld` handles denote the exact same initialized context.
 export
 sameContextWorld : ContextWorld -> ContextWorld -> Core Bool
-sameContextWorld w₁ w₂ = coreLift (sameContextWorldIO w₁ w₂)
+sameContextWorld w₁ w₂ = coreLift (fromPrim (sameContextWorldPrim w₁ w₂))
 
 ||| Sealed witness binding a target metavariable ID to its owning `ContextWorld`
 ||| and the exact slot revision observed at capture time.
@@ -1901,7 +1904,7 @@ certReads (MkReadCert _ qs) = qs
 ||| Execute `act` under a fresh read ledger and seal the observed reads against
 ||| the active `ContextWorld`.
 export
-withReadCert : {auto c : Ref Ctxt Defs} -> Core a -> Core (a, ReadCertificate)
+withReadCert : {auto c : Ref Ctxt Defs} -> (Defs -> Core a) -> Core (a, ReadCertificate)
 withReadCert act = do
   w <- (.gamma.world) <$> get Ctxt
   (res, qs) <- withReadLog act
