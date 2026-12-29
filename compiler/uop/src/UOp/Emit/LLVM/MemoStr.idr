@@ -132,7 +132,7 @@ builtinMemory s with (canEliminate s.effects) proof ok
   _ | True  = Element s.mem (Right (canEliminateOnlyPure s.effects ok, Refl))
 
 -- Check every physical argument before projecting any slice payload.
-rustArgList : EmitCtx s -> List Ty -> List LlvmVal -> ST s (Maybe (List LlvmVal))
+rustArgList : EmitCtx s -> List Ty -> List LlvmVal -> ST s (Maybe (List (LlvmTy, LlvmVal)))
 rustArgList _ [] [] = pure (Just [])
 rustArgList ctx (t :: ts) (v :: vs) = do
   Right expectTy <- pure (llvmTyChecked ctx.mod t)
@@ -140,7 +140,7 @@ rustArgList ctx (t :: ts) (v :: vs) = do
   let True = expectTy == v.ty | False => pure Nothing
   Just args <- rustArgList ctx ts vs | Nothing => pure Nothing
   arg <- ifST (t == TBuffer) (gep8 ctx v (arrayHeaderBytes TBuffer)) (pure v)
-  pure (Just (arg :: args))
+  pure (Just ((expectTy, arg) :: args))
 rustArgList _ _ _ = pure Nothing
 
 export

@@ -132,6 +132,7 @@ record ActiveTrace where
   constructor Recording
   destination : String
   originUs : Integer
+  startedUs : Integer
   intervals : IORef (List TraceSpan)
   counters : IORef WorkDone
 
@@ -150,7 +151,7 @@ nowMicros = do
 
 export
 recordSpanTidUs : HasIO io => ActiveTrace -> Nat -> String -> String -> Integer -> Integer -> List (String, String) -> io ()
-recordSpanTidUs (Recording _ originUs ref _) tid name cat t0 t1 detail =
+recordSpanTidUs (Recording _ originUs _ ref _) tid name cat t0 t1 detail =
   let s = if t0 >= originUs then t0 - originUs else 0
       d = if t1 >= t0 then t1 - t0 else 0
   in modifyIORef ref (MkTraceSpan name cat tid s d detail ::)

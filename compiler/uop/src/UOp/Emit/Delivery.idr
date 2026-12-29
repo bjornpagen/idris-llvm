@@ -26,7 +26,7 @@ streamCap = 65536
 
 export
 parentDirOf : String -> String
-parentDirOf path = case break (== '/') (reverse (unpack path)) of
+parentDirOf path = case break (== '/') (dropWhile (== '/') (reverse (unpack path))) of
   (_, '/' :: revDir) => let d = pack (reverse revDir) in if d == "" then "/" else d
   _ => "."
 
@@ -126,10 +126,19 @@ notDir path fail = do
   Left _ <- liftIO (openDir path) | Right d => liftIO (closeDir d) >> fail (OutputIsDirectory path)
   pure ()
 
+export
 preflightPath : String -> String -> Build ()
 preflightPath label path = do
   Right _ <- liftIO (runCommand label "" ["/bin/test", "!", "-L", path]) | Left err => throwE (ToolFailed err)
   notDir path throwE
+
+writeVerifiedFile : String -> String -> IO (Either FileError ())
+writeVerifiedFile path content = do
+  let expected = stringByteLength content
+  Right () <- writeFile path content | Left err => pure (Left err)
+  withFile path Read pure $ \h => do
+    Right actual <- fileSize h | Left err => pure (Left err)
+    pure (if actual == expected then Right () else Left FileWriteError)
 
 atomicPublish : String -> String -> String -> (String -> Build (Either CompileError ())) ->
                 (String -> Build (Either CompileError ())) -> Build ()
@@ -155,7 +164,7 @@ export
 atomicWriteFile : FileUse -> String -> String -> Build ()
 atomicWriteFile use path content =
   atomicPublish "output path" ".idris-out" path
-    (\tmp => map (mapFst (FileFailed use)) (liftIO (writeFile tmp content)))
+    (\tmp => map (mapFst (FileFailed use)) (liftIO (writeVerifiedFile tmp content)))
     (\_ => pure (Right ()))
 
 export
@@ -166,7 +175,7 @@ atomicWriteRaw prefix path content = do
   Right rawTmp <- runCommand "allocate temp output" "" ["mktemp", parentDirOf path ++ "/" ++ prefix ++ ".XXXXXX"]
     | Left _ => pure (Left FileWriteError)
   let tmp = trim rawTmp
-  if tmp == "" then pure (Left FileWriteError) else case !(writeFile tmp content) of
+  if tmp == "" then pure (Left FileWriteError) else case !(writeVerifiedFile tmp content) of
     Left err => ignore (removeFile tmp) >> pure (Left err)
     Right () => do
       Left _ <- openDir path | Right d => closeDir d >> ignore (removeFile tmp) >> pure (Left FileWriteError)

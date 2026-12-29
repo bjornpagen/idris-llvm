@@ -311,7 +311,9 @@ releaseABI _              = (CCC, [MkAbiSlot lPtr ExtNone (cellArgAttrs 8)])
 export
 emitReleaseCall : EmitCtx s -> ReleaseTarget -> LlvmVal -> ST s ()
 emitReleaseCall ctx target val = case target of
-  ChildRelease sid => release (sumReleaseChildName sid) CCC [MkAbiSlot lPtr ExtNone (cellArgAttrs 8)] [val]
+  ChildRelease sid =>
+    let (_, ps) = releaseABI RelAcyclic
+    in release (sumReleaseChildName sid) CCC ps [val]
   FullRelease sid kind =>
     let (cc, ps) = releaseABI kind
     in release (sumReleaseName sid) cc ps (if isSteppedKind kind then [val, ci64 0] else [val])
@@ -326,11 +328,11 @@ data ResumeTarget = ResumeRelease Nat | ResumePop
 
 resumeVoid : EmitCtx s -> String -> List LlvmVal -> ST s ()
 resumeVoid ctx ref values = do
-  let steppedParams = [MkAbiSlot lPtr ExtNone (cellArgAttrs 8), plainAbi lI64]
+  let (cc, steppedParams) = releaseABI (RelStepped 0)
   case checkCallArgs steppedParams values of
     Nothing   => recordHelperError ctx.mod ref
     Just args => do
-      _ <- invoke ctx ReplaceFrame CCTail (plainAbi lVoid) ref args ""
+      _ <- invoke ctx ReplaceFrame cc (plainAbi lVoid) ref args ""
       emitRetVoid ctx
 
 export
@@ -453,28 +455,26 @@ public export emitIfElseValue : EmitCtx s -> LlvmVal -> String -> ST s LlvmVal -
 emitIfElseValue ctx c tag tFn eFn = emitBranchVal ctx c tag tFn (Right eFn)
 
 -- A provider carries the signedness checked before physical erasure.
+-- Parameter LLVM types are already validated by `MemoStr.rustArgList`.
 export
 emitProvider : (ctx : EmitCtx s) -> (0 key : String) -> (0 ts : List Ty) -> (0 out : Ty) ->
                (leaf : RustLeaf) -> (0 selected : parseRustCall ctx.mod.opts.rustImports key ts out = Right leaf) ->
-               List LlvmVal -> ST s LlvmVal
-emitProvider ctx _ _ _ leaf _ args = do
+               List (LlvmTy, LlvmVal) -> ST s LlvmVal
+emitProvider ctx _ _ _ leaf _ typedArgs = do
   let (result, ext) = rustReturn leaf
-      checkTy : Ty -> ST s (Maybe LlvmTy)
-      checkTy t = case llvmTyChecked ctx.mod t of
-        Right lt => pure (Just lt)
-        Left err => recordError ctx.mod err >> pure Nothing
-  rt <- if result == TUnit then pure (Just lVoid) else checkTy result
+  rt <- if result == TUnit then pure (Just lVoid) else case llvmTyChecked ctx.mod result of
+    Right lt => pure (Just lt)
+    Left err => recordError ctx.mod err >> pure Nothing
   Just rTy <- pure rt | Nothing => pure unitVal
-  let buildParams : List (Ty, RustExtension) -> ST s (Maybe (List ParamAbi))
-      buildParams [] = pure (Just [])
-      buildParams ((t, e) :: rest) = do
-        Just lt <- checkTy t | Nothing => pure Nothing
-        Just ps <- buildParams rest | Nothing => pure Nothing
-        pure (Just (MkAbiSlot lt (rustExtToAbi e) "" :: ps))
-  Just ps <- buildParams (rustParams leaf) | Nothing => pure unitVal
+  let buildParams : List (Ty, RustExtension) -> List (LlvmTy, LlvmVal) -> Maybe (List ParamAbi)
+      buildParams [] [] = Just []
+      buildParams ((_, e) :: rest) ((lt, _) :: vs) = (MkAbiSlot lt (rustExtToAbi e) "" ::) <$> buildParams rest vs
+      buildParams _ _ = Nothing
+  Just ps <- pure (buildParams (rustParams leaf) typedArgs)
+    | Nothing => do recordHelperError ctx.mod leaf.symbol; pure unitVal
   let fn = MkExternDecl leaf.symbol (MkAbiSlot rTy (rustExtToAbi ext) "") ps "nounwind" True CCC
   declareExtern ctx.mod fn
-  emitRuntime ctx (Registered fn) args
+  emitRuntime ctx (Registered fn) (map Builtin.snd typedArgs)
 
 -- Only runtime declarations acquire the platform's extension attributes.
 -- Small integers (`i1`, `i8`, `i16`) retain `zeroext` on declarations AND calls;

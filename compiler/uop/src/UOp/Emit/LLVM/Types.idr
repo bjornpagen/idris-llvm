@@ -153,30 +153,42 @@ data PhysSumTable : {0 tbl : LayoutTable} -> (0 order : SumOrder tbl) -> Type wh
   MkPhysSumTable : {0 tbl : LayoutTable} -> {0 order : SumOrder tbl} ->
                    SealedSumVec tbl (LlvmTy, PtrFacts) -> PhysSumTable order
 
+export
+formatModuleHeader : ConcreteTarget -> String -> String
+formatModuleHeader tid srcName = fastUnlines
+  [ "source_filename = \"" ++ escapeLlvmString srcName ++ "\""
+  , "target datalayout = \"" ++ targetDataLayout tid ++ "\""
+  , "target triple = \"" ++ targetTriple tid ++ "\"" ]
+
+export
+picPieFlags : Nat -> (String, List (Nat, String))
+picPieFlags base =
+  ( "!llvm.module.flags = !{!" ++ show base ++ ", !" ++ show (S base) ++ "}"
+  , [(base, "!{i32 8, !\"PIC Level\", i32 2}"), (S base, "!{i32 7, !\"PIE Level\", i32 2}")] )
+
+-- Single recursive Ty -> LlvmTy translator shared by `resolvePhysTy` and `buildPhysSumTable`.
+translateLlvmTyM : Monad m => (Nat -> m (Either VerifyError LlvmTy)) -> Ty -> m (Either VerifyError LlvmTy)
+translateLlvmTyM onSum = go
+  where
+    mutual
+      go : Ty -> m (Either VerifyError LlvmTy)
+      go (TSum sid) = onSum sid
+      go (TVec n el) = map (map (LVec n)) (go el)
+      go (TProd els@(_ :: _)) = map (map (LStruct False)) (goList els)
+      go ty = pure (Right (scalarLlvmTy ty))
+      goList : List Ty -> m (Either VerifyError (List LlvmTy))
+      goList [] = pure (Right [])
+      goList (t :: ts) = do
+        Right lt <- go t | Left e => pure (Left e)
+        map (map (lt ::)) (goList ts)
+
 ||| Single-lookup physical type and pointer-fact resolver bound to `phys`.
 export
 resolvePhysTy : PhysSumTable order -> Ty -> Either VerifyError (LlvmTy, PtrFacts)
-resolvePhysTy (MkPhysSumTable sv) = resolve
-  where
-    facts : Ty -> PtrFacts
-    facts = fromMaybe emptyPtrFacts . ptrFactsForTy (sealedSumTable sv)
-
-    mutual
-      resolve : Ty -> Either VerifyError (LlvmTy, PtrFacts)
-      resolve (TSum sid) = maybe (Left (ErrOpenType (TSum sid))) Right (lookupSealedSum sv sid)
-      resolve ty@(TVec n el) = do
-        (elt, _) <- resolve el
-        Right (LVec n elt, facts ty)
-      resolve ty@(TProd els@(_ :: _)) = do
-        elts <- fields els
-        Right (LStruct False elts, facts ty)
-      resolve ty = Right (scalarLlvmTy ty, facts ty)
-
-      fields : List Ty -> Either VerifyError (List LlvmTy)
-      fields [] = Right []
-      fields (t :: ts) = do
-        (lt, _) <- resolve t
-        map (lt ::) (fields ts)
+resolvePhysTy (MkPhysSumTable sv) ty = do
+  let tbl = sealedSumTable sv
+  lt <- translateLlvmTyM (\sid => maybe (Left (ErrOpenType (TSum sid))) (Right . Builtin.fst) (lookupSealedSum sv sid)) ty
+  Right (lt, fromMaybe emptyPtrFacts (ptrFactsForTy tbl ty))
 
 ||| Single-lookup physical type, pointer facts, and LLVM attributes (avoids
 ||| re-resolving the same `TSum` slot for attributes).
@@ -201,13 +213,10 @@ buildPhysSumTable tbl order = runST (\s => do
   res <- foldSumOrderST order (lPtr, emptyPtrFacts) (\readSlot, fi => do
     let si = index1 tbl.bySlot fi
         readLT : Ty -> ST s (Either VerifyError LlvmTy)
-        readLTList : List Ty -> ST s (Either VerifyError (List LlvmTy))
-        readLT (TSum sid) = case slotOfSum tbl sid of
+        readLT = translateLlvmTyM (\sid => case slotOfSum tbl sid of
           Just sl => Right . Builtin.fst <$> readSlot sl
-          Nothing => pure (Left (ErrOpenType (TSum sid)))
-        readLT (TVec k el) = map (map (LVec k)) (readLT el)
-        readLT (TProd es@(_ :: _)) = map (map (LStruct False)) (readLTList es)
-        readLT t = pure (Right (scalarLlvmTy t))
+          Nothing => pure (Left (ErrOpenType (TSum sid))))
+        readLTList : List Ty -> ST s (Either VerifyError (List LlvmTy))
         readLTList [] = pure (Right [])
         readLTList (t :: ts) = do
           Right lt <- readLT t | Left e => pure (Left e)
@@ -888,18 +897,17 @@ drainMetadata : ModCtx s -> ST s (List String)
 drainMetadata mod = do
   let buf = buffers mod
   baseMdLen <- lenSTVec buf.mdList
-  let pie = S baseMdLen
-      picPie = [(baseMdLen, "!{i32 8, !\"PIC Level\", i32 2}"), (pie, "!{i32 7, !\"PIE Level\", i32 2}")]
+  let (flagsLine, picPie) = picPieFlags baseMdLen
+      pie = S baseMdLen
       (flagNamed, flagExtra) : (List String, List (Nat, String)) =
         if hwBackend mod.opts.target.hw == BackendWasm64
           then ([], [])
           else case mod.debugCtx of
-            Nothing => (["!llvm.module.flags = !{!" ++ show baseMdLen ++ ", !" ++ show pie ++ "}"], picPie)
+            Nothing => ([flagsLine], picPie)
             Just d =>
-              (
-                [ "!llvm.dbg.cu = !{!" ++ show d.cuId ++ "}"
+              ( [ "!llvm.dbg.cu = !{!" ++ show d.cuId ++ "}"
                 , "!llvm.module.flags = !{!" ++ show baseMdLen ++ ", !" ++ show pie ++ ", !" ++ show (S pie) ++ ", !" ++ show (S (S pie)) ++ "}" ]
-              , picPie ++ [(S pie, "!{i32 7, !\"Dwarf Version\", i32 4}"), (S (S pie), "!{i32 2, !\"Debug Info Version\", i32 3}")])
+              , picPie ++ [(S pie, "!{i32 7, !\"Dwarf Version\", i32 4}"), (S (S pie), "!{i32 2, !\"Debug Info Version\", i32 3}")] )
       fmtMd = \mid, rhs => "!" ++ show mid ++ " = " ++ rhs ++ "\n"
   numbered <- ifST (baseMdLen == 0 && isNil flagExtra) (pure [])
                 (map ("\n" ::) (drainBackST buf.mdList (\mid, rhs, acc => pure (fmtMd mid rhs :: acc)) (map (uncurry fmtMd) flagExtra)))
@@ -1027,6 +1035,10 @@ buildPlanIndex opts image work = do
                  [(si.sumId, g.releaseKind) | g <- groups, si <- g.members]
                  (any needsSharedPop groups))
 
+fmtDiFile : String -> String -> String
+fmtDiFile dir file =
+  "!DIFile(filename: \"" ++ escapeLlvmString file ++ "\", directory: \"" ++ escapeLlvmString dir ++ "\")"
+
 splitDebugPath : String -> (String, String)
 splitDebugPath path =
   case break (== '/') (reverse (unpack path)) of
@@ -1068,8 +1080,7 @@ ctxFromPlanIndex kind opts image work ix@(IndexedPlan _ _ _ us st _) shard assig
             (do let defPath = if opts.programName == "" then "idris_module.idr" else opts.programName
                     (defDir, defFile) = splitDebugPath defPath
                     optStr = if opts.optimize then "true" else "false"
-                fId <- pushSTVec mdList ("!DIFile(filename: \"" ++ escapeLlvmString defFile
-                                         ++ "\", directory: \"" ++ escapeLlvmString defDir ++ "\")")
+                fId <- pushSTVec mdList (fmtDiFile defDir defFile)
                 cuId <- pushSTVec mdList ("distinct !DICompileUnit(language: DW_LANG_C99, file: !" ++ show fId
                                           ++ ", producer: \"idris-llvm\", isOptimized: " ++ optStr
                                           ++ ", runtimeVersion: 0, emissionKind: LineTablesOnly)")
@@ -1209,9 +1220,7 @@ internDebugFile : ModCtx s -> DebugCtx s -> String -> ST s Nat
 internDebugFile mod dctx path =
   if path == "" then pure dctx.defaultFile
   else let (dir, file) = splitDebugPath path
-       in internInPool dctx.filePoolRef (buffers mod).mdList path
-            ("!DIFile(filename: \"" ++ escapeLlvmString file
-             ++ "\", directory: \"" ++ escapeLlvmString dir ++ "\")")
+       in internInPool dctx.filePoolRef (buffers mod).mdList path (fmtDiFile dir file)
 
 ||| Allocate a DWARF v4 `!DISubprogram` and entry `!DILocation` for a defined
 ||| function when `--debug` is enabled; no-op otherwise.

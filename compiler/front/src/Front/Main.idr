@@ -245,11 +245,8 @@ compilePackage tracer cmd inputs = freshChecker tracer InfoLvl $ do
     install <- case cmd of
       BuildPackage => pure (pure ())
       InstallPackage => prepareInstall pkg
-    sources <- case tracer of
-      TracerOff => pure []
-      TracerOn {} => do
-        dir <- getWorkingDir
-        pure (map (\(_, src) => dir </> src) (maybe pkg.modules (:: pkg.modules) pkg.mainmod))
+    dir <- getWorkingDir
+    sources <- pure (map (\(_, src) => dir </> src) (maybe pkg.modules (:: pkg.modules) pkg.mainmod))
     let publish = traceSession tracer "front.publish_pkg" "front" [] install
     case program of
       Nothing => pure (Right (Nothing, sources, publish))
@@ -309,7 +306,7 @@ completeTrace cli prepare = do
     | Left err => do
         case tracer of
           TracerOff => pure ()
-          TracerOn (Recording _ started ref _) => do
+          TracerOn (Recording _ _ started ref _) => do
             finished <- nowMicros
             spans <- readIORef ref
             writeIORef ref []

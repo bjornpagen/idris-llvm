@@ -316,10 +316,11 @@ machineRows text = do
 
 -- Thin runtime helper symbols shipped inside `idris_rt.thin.o` that are
 -- legitimately defined in ThinLTO backend objects without an Idris `FnGraph` owner.
+-- Never exclude compiler-emitted `__idris_*` functions (`__idris_body`,
+-- `__idris_release_*`, `__idris_invoke_*`).
 isThinRuntimeSymbol : String -> Bool
 isThinRuntimeSymbol sym =
-  isPrefixOf "idris_rt_" sym || isPrefixOf "__idris_" sym
-    || isPrefixOf "idris_wasm_" sym
+  isPrefixOf "idris_rt_" sym || isPrefixOf "idris_wasm_" sym
 
 public export
 data SymbolCensus

@@ -26,14 +26,14 @@ startTracer (Just path) = do
   mOrigin <- liftIO (getEnv "IDRIS_LLVM_TRACE_ORIGIN_US")
   ref <- newIORef (the (List TraceSpan) [])
   counters <- newIORef zeroWorkDone
-  pure (TracerOn (Recording path.text (fromMaybe now (mOrigin >>= parseInteger)) ref counters))
+  pure (TracerOn (Recording path.text (fromMaybe now (mOrigin >>= parseInteger)) now ref counters))
 
 ||| Environment bindings propagated to child compiler invocations so their
 ||| spans align on the parent's monotonic origin and carry causal parent ID.
 export
 traceChildEnv : HasIO io => TimeTracer -> io (List (String, String))
 traceChildEnv TracerOff = pure []
-traceChildEnv (TracerOn (Recording _ originUs _ _)) = do
+traceChildEnv (TracerOn (Recording _ originUs _ _ _)) = do
   pid <- liftIO getPID
   pure [("IDRIS_LLVM_TRACE_ORIGIN_US", show originUs), ("IDRIS_LLVM_TRACE_PARENT", show pid ++ ":1")]
 
@@ -160,16 +160,17 @@ formatMs us = show (div us 1000) ++ "." ++ show (div (mod us 1000) 100) ++ " ms"
 export
 finishTraceStrict : HasIO io => TimeTracer -> Bool -> io (Either FileError ())
 finishTraceStrict TracerOff _ = pure (Right ())
-finishTraceStrict (TracerOn (Recording path originUs ref counters)) success = do
+finishTraceStrict (TracerOn (Recording path originUs startedUs ref counters)) success = do
   tEnd <- nowMicros
   spans <- readIORef ref
   w <- readIORef counters
   writeIORef ref []
   pid <- liftIO getPID
   mParent <- liftIO (getEnv "IDRIS_LLVM_TRACE_PARENT")
-  let totalUs = max 0 (tEnd - originUs)
+  let startOff = max 0 (startedUs - originUs)
+      totalUs = max 0 (tEnd - startedUs)
       status = if success then "ok" else "error"
-      root = MkTraceSpan "total" "compiler" 1 0 totalUs
+      root = MkTraceSpan "total" "compiler" 1 startOff totalUs
         [ ("status", status), ("searches", show w.searches), ("coverageTrees", show w.coverageTrees)
         , ("typeDecodes", show w.typeDecodes), ("definitionRuns", show w.definitionRuns)
         , ("constraintJoinWork", show w.constraintJoinWork), ("spineTraversals", show w.spineTraversals)
@@ -190,6 +191,6 @@ finishTraceStrict (TracerOn (Recording path originUs ref counters)) success = do
 export
 finishTraceWith : HasIO io => TimeTracer -> Bool -> io ()
 finishTraceWith TracerOff _ = pure ()
-finishTraceWith tr@(TracerOn (Recording path _ _ _)) success = case !(finishTraceStrict tr success) of
+finishTraceWith tr@(TracerOn (Recording path _ _ _ _)) success = case !(finishTraceStrict tr success) of
   Left err => ignore (fPutStrLn stderr ("idris-llvm: warning: cannot write time-trace '" ++ path ++ "': " ++ show err))
   Right () => pure ()

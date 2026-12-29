@@ -447,14 +447,14 @@ emitProgramBuiltIR : TargetProfile -> String -> Nat -> Nat -> String
 emitProgramBuiltIR tp progName maxStackBytes maxFrameBytes =
   let nameLen = length (unpack progName)
       (stackBytes, frameBytes) = builtStackPlan tp maxStackBytes maxFrameBytes
-  in unlines
-       [ "source_filename = \"idris_rt_program_built\""
-       , "target datalayout = \"" ++ targetDataLayout tp.targetId ++ "\""
-       , "target triple = \"" ++ targetTriple tp.targetId ++ "\"", ""
+      (flagsLine, flagDefs) = picPieFlags 0
+  in unlines $
+       [ formatModuleHeader tp.targetId "idris_rt_program_built"
        , "@__idris_prog_name = private unnamed_addr constant [" ++ show nameLen ++ " x i8] c\"" ++ escapeLlvmString progName ++ "\", align 1"
        , "@idris_rt_program_built = dso_local constant { i64, i64, i64, ptr, i64 } { i64 "
-         ++ show stackBytes ++ ", i64 " ++ show frameBytes ++ ", i64 65536, ptr @__idris_prog_name, i64 " ++ show nameLen ++ " }, align 8", ""
-       , "!llvm.module.flags = !{!0, !1}", "!0 = !{i32 8, !\"PIC Level\", i32 2}", "!1 = !{i32 7, !\"PIE Level\", i32 2}" ]
+         ++ show stackBytes ++ ", i64 " ++ show frameBytes ++ ", i64 65536, ptr @__idris_prog_name, i64 " ++ show nameLen ++ " }, align 8"
+       , ""
+       , flagsLine ] ++ map (\(i, body) => "!" ++ show i ++ " = " ++ body) flagDefs
 
 record RustStack where
   constructor MkRustStack
@@ -667,14 +667,19 @@ collectCguStackFrames expectDirect = foldlM capture [] . concatMap (\j => j.firs
       SaveStderr path => (\txt => Codegen txt :: acc) <$> onFile (ReadFrames path) (readFile path)
       SaveStdout path => (\txt => ElfReadObj path txt :: acc) <$> onFile (ReadFrames path) (readFile path)
 
+kt128Digest : (({0 s : Type} -> Hasher s -> IO a)) -> IO (a, String)
+kt128Digest feed = do
+  (res, d) <- withTtcInput $ \_, h => feed h
+  pure (res, toHex d)
+
 streamHashFile : FileUse -> String -> Build (Int, String)
 streamHashFile use path = do
   Just buf <- newBuffer 65536 | Nothing => throwE (NoSpace 65536)
   onFile use $ withFile path Read pure $ \h => do
     Right sz <- fileSize h | Left err => pure (Left err)
     if sz < 0 then pure (Left FileReadError) else do
-      (eOk, digest) <- withTtcInput $ \_, hasher => loop h buf hasher 0
-      pure (eOk >>= \n => if n == sz then Right (sz, toHex digest) else Left FileReadError)
+      (eOk, digest) <- kt128Digest (\hasher => loop h buf hasher 0)
+      pure (eOk >>= \n => if n == sz then Right (sz, digest) else Left FileReadError)
   where
     loop : {0 s : Type} -> File -> Buffer -> Hasher s -> Int -> IO (Either FileError Int)
     loop h buf hasher acc = do
@@ -739,8 +744,8 @@ objectMeasurements (Just receiptDir) path fresh names = do
         setString buf 0 text >> setString kb 0 key
         rows <- wholeBuffer buf
         ks <- wholeBuffer kb
-        (_, d) <- withTtcInput $ \_, h => update h ks >> update h rows
-        pure (toHex d)
+        (_, d) <- kt128Digest (\h => update h ks >> update h rows)
+        pure d
   case sizesFor fresh names of
     Right text => do
       stamp <- checksum text
@@ -875,7 +880,10 @@ compileShards work opts action actual granted = do
           account phase collect = traceBuild opts.tracer "driver.stack_account" "driver" [("image", phase)] $ do
             (captures, pending) <- collect
             charge <- liftEither (chargeFrames work opts captures)
-            traverse_ (\(recPath, body) => ignore (liftIO (atomicWriteRaw ".idris-pei" recPath body))) pending
+            traverse_ (\(recPath, body) =>
+              case !(liftIO (atomicWriteRaw ".idris-pei" recPath body)) of
+                Right () => pure ()
+                Left err => ignore (fPutStrLn stderr ("idris-llvm: warning: cannot write PEI receipt '" ++ recPath ++ "': " ++ show err))) pending
             pure charge
       rtPaths <- resolveLinkSet opts.env
       rustArchives <- stageRustArchives opts.env opts.dir
@@ -1113,7 +1121,7 @@ distinctFiles cli output sources = do
       files = catMaybes [map (.text) output, req, notes, map (.text) cli.timeTrace]
   for_ files $ \p => do
     different cli.inputPath p
-    ignore (runStep "output path must not be a symlink" ["/bin/test", "!", "-L", p])
+    preflightPath "output path must not be a symlink" p
     when !(exists p) (traverse_ (apart p) sources)
   disjoint files
   where
