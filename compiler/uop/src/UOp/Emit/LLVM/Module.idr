@@ -79,13 +79,10 @@ drainModule mod bodies entry = do
   let tailSections = case entry of NoEntry => metadata; WithEntry e => e ++ metadata
   functions <- drainFunctions bodies tailSections
   sections <- drainDeclarations mod functions
-  let tid = mod.opts.target.targetId
-      srcName = case mod.shardRole of
+  let srcName = case mod.shardRole of
         ShardSingle => mod.opts.programName
         _ => mod.opts.programName ++ ".cgu" ++ show mod.shard.shardIdx
-  pure (fastUnlines [ "source_filename = \"" ++ escapeLlvmString srcName ++ "\""
-                    , "target datalayout = \"" ++ targetDataLayout tid ++ "\""
-                    , "target triple = \"" ++ targetTriple tid ++ "\"" ] :: sections)
+  pure (formatModuleHeader mod.opts.target.targetId srcName :: sections)
 
 render : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
          (work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->

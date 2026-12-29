@@ -267,21 +267,24 @@ checkCallArgs (p :: ps) (v :: vs) = case formatCallArg p v of
   Right arg => (arg ::) <$> checkCallArgs ps vs
 checkCallArgs _ _ = Nothing
 
+invokeChecked : EmitCtx s -> Transfer -> CallConv -> RetAbi -> String -> String ->
+                List ParamAbi -> List LlvmVal -> String -> ST s LlvmVal
+invokeChecked ctx transfer cc ret errName ref params values site = do
+  Just args <- pure (checkCallArgs params values)
+    | Nothing => do recordHelperError ctx.mod errName; pure unitVal
+  invoke ctx transfer cc ret ref args site
+
 runtimeCall : (ctx : EmitCtx s) -> RuntimeFn ctx.mod -> List LlvmVal -> String -> ST s LlvmVal
-runtimeCall ctx (Registered d) values site = do
-  Just args <- pure (checkCallArgs d.params values)
-    | Nothing => do recordHelperError ctx.mod d.name; pure unitVal
-  invoke ctx RetainFrame d.cc d.ret (llvmGlobalRef d.name) args site
+runtimeCall ctx (Registered d) =
+  invokeChecked ctx RetainFrame d.cc d.ret d.name (llvmGlobalRef d.name) d.params
 
 export
 emitRuntime : (ctx : EmitCtx s) -> RuntimeFn ctx.mod -> List LlvmVal -> ST s LlvmVal
 emitRuntime ctx fn values = runtimeCall ctx fn values ""
 
 callWorker : EmitCtx s -> Transfer -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
-callWorker ctx transfer fn values = do
-  Just args <- pure (checkCallArgs (map (.abi) fn.params) values)
-    | Nothing => do recordHelperError ctx.mod fn.graph.fnName; pure unitVal
-  invoke ctx transfer fn.cc fn.ret fn.globalRef args ""
+callWorker ctx transfer fn values =
+  invokeChecked ctx transfer fn.cc fn.ret fn.graph.fnName fn.globalRef (map (.abi) fn.params) values ""
 
 export
 emitWorker : EmitCtx s -> FnEmitSig -> List LlvmVal -> ST s LlvmVal
@@ -313,15 +316,13 @@ emitReleaseCall : EmitCtx s -> ReleaseTarget -> LlvmVal -> ST s ()
 emitReleaseCall ctx target val = case target of
   ChildRelease sid =>
     let (_, ps) = releaseABI RelAcyclic
-    in release (sumReleaseChildName sid) CCC ps [val]
+        ref = sumReleaseChildName sid
+    in ignore (invokeChecked ctx RetainFrame CCC (plainAbi lVoid) ref (llvmGlobalRef ref) ps [val] "")
   FullRelease sid kind =>
     let (cc, ps) = releaseABI kind
-    in release (sumReleaseName sid) cc ps (if isSteppedKind kind then [val, ci64 0] else [val])
-  where
-    release : String -> CallConv -> List ParamAbi -> List LlvmVal -> ST s ()
-    release ref cc params values = case checkCallArgs params values of
-      Nothing   => recordHelperError ctx.mod ref
-      Just args => ignore (invoke ctx RetainFrame cc (plainAbi lVoid) (llvmGlobalRef ref) args "")
+        ref = sumReleaseName sid
+        vals = if isSteppedKind kind then [val, ci64 0] else [val]
+    in ignore (invokeChecked ctx RetainFrame cc (plainAbi lVoid) ref (llvmGlobalRef ref) ps vals "")
 
 public export
 data ResumeTarget = ResumeRelease Nat | ResumePop
@@ -329,11 +330,8 @@ data ResumeTarget = ResumeRelease Nat | ResumePop
 resumeVoid : EmitCtx s -> String -> List LlvmVal -> ST s ()
 resumeVoid ctx ref values = do
   let (cc, steppedParams) = releaseABI (RelStepped 0)
-  case checkCallArgs steppedParams values of
-    Nothing   => recordHelperError ctx.mod ref
-    Just args => do
-      _ <- invoke ctx ReplaceFrame cc (plainAbi lVoid) ref args ""
-      emitRetVoid ctx
+  ignore (invokeChecked ctx ReplaceFrame cc (plainAbi lVoid) ref ref steppedParams values "")
+  emitRetVoid ctx
 
 export
 emitMustTailVoid : EmitCtx s -> ResumeTarget -> List LlvmVal -> ST s ()
@@ -407,18 +405,11 @@ emitHelperFn : (mod : ModCtx s) -> String -> LlvmTy -> String -> List ParamAbi -
 emitHelperFn mod name retTy retAttrs params cc tier noInline body = do
   define <- defineFn mod tier noInline []
   (dbgHdr, dbgLoc) <- attachFnDebug mod name name Nothing
-  let (ps, argVals) = mkP 0 params
+  let (ps, argVals) = numberAbiParams params
       retAbi = MkAbiSlot retTy ExtNone retAttrs
       mkHdr  = \link => define (formatFnHeader mod.opts.target.hw link cc retAbi (llvmGlobalRef name) ps) dbgHdr
   withHelperFnBuf mod mkHdr dbgLoc (\subCtx => body subCtx argVals)
   pure (Registered (MkExternDecl name retAbi params "" True cc))
-  where
-    mkP : Nat -> List ParamAbi -> (List (ParamAbi, String), List LlvmVal)
-    mkP _ [] = ([], [])
-    mkP i (p :: rest) =
-      let nm = "%arg" ++ show i
-          (rs, vs) = mkP (S i) rest
-      in ((p, nm) :: rs, mkReg p.ty nm :: vs)
 
 emitBranchPair : EmitCtx s -> LlvmVal -> String -> ST s () -> Maybe (ST s ()) -> ST s ()
 emitBranchPair ctx c tag tFn eFn = do

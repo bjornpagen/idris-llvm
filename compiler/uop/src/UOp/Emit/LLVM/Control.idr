@@ -119,11 +119,10 @@ emitGuard fc nd kind cc loc srcs = do
     buildGuardCond ctx v0 NonZeroInt = case llvmIntBits v0.ty of
       Just w => (if nd.ty == TBig then emitBigIntConst ctx.mod 0 else pure (mkConstInt w 0)) >>= emitICmp ctx "ne" v0
       Nothing => failEmitVal ctx (malformed nd)
-    buildGuardCond ctx i (SignedIndexBelow len) = do
-      lo <- emitICmp ctx "sge" i (ci64 0); hi <- emitICmp ctx "slt" i len; emitBinOp ctx "and" lo hi
+    buildGuardCond ctx i (SignedIndexBelow len) = insideAxis ctx i len
     buildGuardCond ctx v0 (SignedSliceWithin v1 v2) = do
       c0 <- emitICmp ctx "sge" v0 (ci64 0); c1 <- emitICmp ctx "sge" v1 (ci64 0); a0 <- emitBinOp ctx "and" c0 c1
-      c2 <- emitICmp ctx "sle" v0 v2; rem <- emitBinOp ctx "sub" v2 v0; c3 <- emitICmp ctx "sle" v1 rem
+      c2 <- emitICmp ctx "sle" v0 v2; remΔ <- emitBinOp ctx "sub" v2 v0; c3 <- emitICmp ctx "sle" v1 remΔ
       a1 <- emitBinOp ctx "and" c2 c3; emitBinOp ctx "and" a0 a1
     buildGuardCond ctx v0 NonEmptyString = emitRuntime ctx !(declRtSym ctx.mod RtStrBytesLen) [v0] >>= \l => emitICmp ctx "ne" l (ci64 0)
     buildGuardCond ctx v0 FiniteFloat =
@@ -441,13 +440,6 @@ emitFunctionBody fc0 = do
       whenJustST r.parent (\p => consNatMap sc.bfsChildMap p r.rgnId))
   lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn
 
-formatParamList : List FnParamSpec -> List (ParamAbi, String)
-formatParamList = go 0
-  where
-    go : Nat -> List FnParamSpec -> List (ParamAbi, String)
-    go _ [] = []
-    go k (p :: rest) = (p.abi, "%arg" ++ show k) :: go (S k) rest
-
 firstRealLoc : List UOpNode -> Maybe Loc
 firstRealLoc [] = Nothing
 firstRealLoc (nd :: rest) = case nd.instr of
@@ -477,7 +469,7 @@ definition fc = do
       mDbgLoc  = if isJust mod.debugCtx then firstRealLoc fg.nodes <|> moduleFileFromDispName dispName else Nothing
   (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
   let hdr = "\n" ++ define (formatFnHeader mod.opts.target.hw sig.linkage sig.cc sig.ret
-                                           sig.globalRef (formatParamList sig.params)) dbgHdr
+                                           sig.globalRef (fst (numberAbiParams (map (.abi) sig.params)))) dbgHdr
   emitFunctionBody fc
   pure (hdr :: !(finishBlocks fc.emit dbgLoc))
 

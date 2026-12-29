@@ -263,8 +263,8 @@ emitCast fc nd castOp srcVal = withLlvmTyVal fc.emit nd.ty $ \dst => do
         -- the unsigned limit, as does any nonzero discarded high word.
         x <- emitCastInst ctx (if sign == Signed then "sext" else "zext") srcVal lI64
         inRange <- emitICmp ctx "ult" x (mkConstInt 64 unicodeLimit)
-        delta <- emitBinOp ctx "sub" x (mkConstInt 64 surrogateStart)
-        scalar <- emitICmp ctx "uge" delta (mkConstInt 64 (surrogateEnd - surrogateStart))
+        offsetΔ <- emitBinOp ctx "sub" x (mkConstInt 64 surrogateStart)
+        scalar <- emitICmp ctx "uge" offsetΔ (mkConstInt 64 (surrogateEnd - surrogateStart))
         ok <- emitBinOp ctx "and" inRange scalar
         raw <- emitCastInst ctx "trunc" x dst
         emitSelect ctx ok raw (ci32 0)
@@ -388,6 +388,7 @@ emitArrayView fc nd = do
   parent <- lookupST views view.base
   insertST views nd.nodeId (attachParent view parent)
 
+export
 insideAxis : EmitCtx s -> LlvmVal -> LlvmVal -> ST s LlvmVal
 insideAxis ctx ix extent = do
   lo <- emitICmp ctx "sge" ix (ci64 0)

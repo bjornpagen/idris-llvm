@@ -121,6 +121,7 @@ streamVerifyRequest h buf hw src = do
     checkChunk (Right (Just (pos, avail))) bs = checkBytes pos avail bs
     checkChunk st _ = pure st
 
+export
 notDir : String -> (CompileError -> Build ()) -> Build ()
 notDir path fail = do
   Left _ <- liftIO (openDir path) | Right d => liftIO (closeDir d) >> fail (OutputIsDirectory path)

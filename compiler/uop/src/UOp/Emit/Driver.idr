@@ -607,9 +607,7 @@ linkCommand work opts budget _ mode rustArchives rtLinks =
      ++ [dir ++ "/module.built.o"] ++ rustArchives ++ rtLinks ++ executableLayoutArgs tp ++ ["-o", productPath opts]
 
 parentDir : String -> Maybe FileName
-parentDir p = case break (== '/') (dropWhile (== '/') (reverse (unpack p))) of
-  (_, []) => Nothing
-  (_, _ :: rest) => fileName (if isNil rest then "/" else pack (reverse rest))
+parentDir p = if isInfixOf "/" p then fileName (parentDirOf p) else Nothing
 
 covering
 ensureDirExists : HasIO io => String -> io ()
@@ -1195,10 +1193,10 @@ deliver work job = (prepareArtifact work job).snd >>= \(Because ready) => publis
               hasDsym = case job.action of
                           LinkNative _ _ => job.env.cli.debugInfo && job.env.profile.isDarwin
                           _ => False
-          Left _ <- openDir dest | Right found => closeDir found >> throwE (OutputIsDirectory dest)
+          notDir dest throwE
           when hasDsym $ ignore (runStep "existing dSYM" ["/bin/test", "!", "-e", dest ++ ".dSYM"])
           ignore (runStep "publish" ["/bin/mv", "-f", "--", path, dest])
-          Left _ <- openDir dest | Right found => closeDir found >> throwE (OutputIsDirectory dest)
+          notDir dest throwE
           actual <- verifyArtifactFile dest
           unless (actual == expected) (throwE (ArtifactWriteFailed dest))
           when hasDsym $ ignore (runStep "publish dSYM" ["/bin/mv", "-f", "--", path ++ ".dSYM", dest ++ ".dSYM"])

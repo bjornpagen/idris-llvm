@@ -182,6 +182,12 @@ translateLlvmTyM onSum = go
         Right lt <- go t | Left e => pure (Left e)
         map (map (lt ::)) (goList ts)
 
+translateLlvmTyListM : Monad m => (Nat -> m (Either VerifyError LlvmTy)) -> List Ty -> m (Either VerifyError (List LlvmTy))
+translateLlvmTyListM _ [] = pure (Right [])
+translateLlvmTyListM onSum (t :: ts) = do
+  Right lt <- translateLlvmTyM onSum t | Left e => pure (Left e)
+  map (map (lt ::)) (translateLlvmTyListM onSum ts)
+
 ||| Single-lookup physical type and pointer-fact resolver bound to `phys`.
 export
 resolvePhysTy : PhysSumTable order -> Ty -> Either VerifyError (LlvmTy, PtrFacts)
@@ -212,15 +218,12 @@ buildPhysSumTable : (tbl : LayoutTable) -> (order : SumOrder tbl) -> Either Veri
 buildPhysSumTable tbl order = runST (\s => do
   res <- foldSumOrderST order (lPtr, emptyPtrFacts) (\readSlot, fi => do
     let si = index1 tbl.bySlot fi
-        readLT : Ty -> ST s (Either VerifyError LlvmTy)
-        readLT = translateLlvmTyM (\sid => case slotOfSum tbl sid of
+        onSum : Nat -> ST s (Either VerifyError LlvmTy)
+        onSum sid = case slotOfSum tbl sid of
           Just sl => Right . Builtin.fst <$> readSlot sl
-          Nothing => pure (Left (ErrOpenType (TSum sid))))
-        readLTList : List Ty -> ST s (Either VerifyError (List LlvmTy))
-        readLTList [] = pure (Right [])
-        readLTList (t :: ts) = do
-          Right lt <- readLT t | Left e => pure (Left e)
-          map (map (lt ::)) (readLTList ts)
+          Nothing => pure (Left (ErrOpenType (TSum sid)))
+        readLT = translateLlvmTyM onSum
+        readLTList = translateLlvmTyListM onSum
     eLt <- case si.repr of
       SLZeroWord                   => pure (Right lI8)
       SLPureEnum nc                => pure (Right (LInt (enumBits nc)))
@@ -419,9 +422,7 @@ public export plainAbi : LlvmTy -> AbiSlot
 plainAbi t = MkAbiSlot t ExtNone ""
 
 fmtExtAttr : AbiExt -> String -> String
-fmtExtAttr ext decl =
-  let e = showAbiExt ext
-  in if e == "" then decl else if decl == "" then e else e ++ " " ++ decl
+fmtExtAttr ext decl = fmtAttrs [(ext /= ExtNone, showAbiExt ext), (decl /= "", decl)]
 
 public export
 formatDeclRet : RetAbi -> String
@@ -480,6 +481,18 @@ formatFnHeader : HwTarget -> FnLinkage -> CallConv -> RetAbi -> String -> List (
 formatFnHeader hw link cc ret globalRef ps =
   showLinkage link True ++ showCC hw cc ++ formatDeclRet ret ++ " " ++ globalRef
   ++ "(" ++ fastJoinBy ", " (map (uncurry formatDeclParam) ps) ++ ")"
+
+||| Number ABI parameters as `%arg0`, `%arg1`, ... for definitions and helpers alike.
+export
+numberAbiParams : List ParamAbi -> (List (ParamAbi, String), List LlvmVal)
+numberAbiParams = go 0
+  where
+    go : Nat -> List ParamAbi -> (List (ParamAbi, String), List LlvmVal)
+    go _ [] = ([], [])
+    go i (p :: rest) =
+      let nm = "%arg" ++ show i
+          (rs, vs) = go (S i) rest
+      in ((p, nm) :: rs, mkReg p.ty nm :: vs)
 
 formatExternDecl : HwTarget -> Bool -> Maybe Nat -> ExternDecl -> String
 formatExternDecl hw hidden mGrp d =
