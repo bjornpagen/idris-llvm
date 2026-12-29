@@ -495,85 +495,68 @@ public export
 decideAluByRule : (rl : AluRule) -> (op : AluOp) -> (0 eq : (aluSpec op).rule = rl) ->
                   (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideAluByRule RUnInt op eq args r = decideSameInt1 args r (ATUnary (AUTInt op {ok = eq}))
-decideAluByRule RUnBool op _ args r = case (op, args, r) of
-  (AluNot, [TBool], TBool) => Just (ATUnary AUTNot)
-  _                        => Nothing
+decideAluByRule RUnBool AluNot _ [TBool] TBool = Just (ATUnary AUTNot)
 decideAluByRule RUnFloat op eq args r = decideSameFloat1 args r (ATUnary (AUTFloat op {ok = eq}))
-decideAluByRule RSplat op _ args r = case (op, args, r) of
-  (AluSplat, [el], TVec n el') => case (decBoolTrue (n > 0), decidePrimScalar el, decEqTy el el') of
+decideAluByRule RSplat AluSplat _ [el] (TVec n el') =
+  case (decBoolTrue (n > 0), decidePrimScalar el, decEqTy el el') of
     (Just pos, Just sc, Yes Refl) => Just (ATUnary (AUTSplat {pos} {sc}))
     _                             => Nothing
-  _ => Nothing
 decideAluByRule RBinInt op eq args r = decideSameInt2 args r (ATBin (ABTInt op {ok = eq}))
-decideAluByRule RBinIntOrFloat op eq args r = case (args, r) of
-  ([TInt w1 s1, TInt w2 s2], TInt w3 s3) => decideSameInt2 [TInt w1 s1, TInt w2 s2] (TInt w3 s3) (ATBin (ABTIntOrFloatInt op {ok = eq}))
-  _ => decideSameFloat2 args r (ATBin (ABTIntOrFloatFlt op {ok = eq}))
+decideAluByRule RBinIntOrFloat op eq [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
+  decideSameInt2 [TInt w1 s1, TInt w2 s2] (TInt w3 s3) (ATBin (ABTIntOrFloatInt op {ok = eq}))
+decideAluByRule RBinIntOrFloat op eq args r =
+  decideSameFloat2 args r (ATBin (ABTIntOrFloatFlt op {ok = eq}))
 decideAluByRule (RBinShift sgn) op eq args r = decideSigned2 sgn args r (ATBin (ABTShift op sgn {ok = eq}))
 decideAluByRule (RBinDiv sgn) op eq args r = decideSigned2 sgn args r (ATDiv (ADTDiv op sgn {ok = eq}))
 decideAluByRule RBinFloat op eq args r = decideSameFloat2 args r (ATBin (ABTFloat op {ok = eq}))
-decideAluByRule REqNe op eq args r = case (args, r) of
-  ([TInt w1 s1, TInt w2 s2], TBool) => case (decEqWidth w1 w2, decEqSignedness s1 s2) of
+decideAluByRule REqNe op eq [TInt w1 s1, TInt w2 s2] TBool =
+  case (decEqWidth w1 w2, decEqSignedness s1 s2) of
     (Yes Refl, Yes Refl) => Just (ATBin (ABTEqNeInt op {ok = eq}))
     _                    => Nothing
-  ([TBool, TBool], TBool) => Just (ATBin (ABTEqNeBool op {ok = eq}))
-  ([TChar, TChar], TBool) => Just (ATBin (ABTEqNeChar op {ok = eq}))
-  ([TFin b1, TFin b2], TBool) => case (decEq b1 b2, decBoolTrue (isValidFinBound b1)) of
+decideAluByRule REqNe op eq [TBool, TBool] TBool = Just (ATBin (ABTEqNeBool op {ok = eq}))
+decideAluByRule REqNe op eq [TChar, TChar] TBool = Just (ATBin (ABTEqNeChar op {ok = eq}))
+decideAluByRule REqNe op eq [TFin b1, TFin b2] TBool =
+  case (decEq b1 b2, decBoolTrue (isValidFinBound b1)) of
     (Yes Refl, Just valid) => Just (ATBin (ABTEqNeFin op {ok = eq} {valid}))
     _                      => Nothing
-  _ => Nothing
-decideAluByRule (RSignedCmp sgn) op eq args r = case (args, r) of
-  ([TInt w1 s1, TInt w2 s2], TBool) =>
-    case (decEqWidth w1 w2, decEqSignedness s1 sgn, decEqSignedness s2 sgn) of
-      (Yes Refl, Yes Refl, Yes Refl) => Just (ATBin (ABTSignedCmp op sgn {ok = eq}))
-      _ => Nothing
-  _ => Nothing
-decideAluByRule RFloatCmp op eq args r = case (args, r) of
-  ([t1, t2], TBool) => case (decideArithFloat t1, decEqTy t1 t2) of
+decideAluByRule (RSignedCmp sgn) op eq [TInt w1 s1, TInt w2 s2] TBool =
+  case (decEqWidth w1 w2, decEqSignedness s1 sgn, decEqSignedness s2 sgn) of
+    (Yes Refl, Yes Refl, Yes Refl) => Just (ATBin (ABTSignedCmp op sgn {ok = eq}))
+    _ => Nothing
+decideAluByRule RFloatCmp op eq [t1, t2] TBool =
+  case (decideArithFloat t1, decEqTy t1 t2) of
     (Just flt, Yes Refl) => Just (ATBin (ABTFloatCmp op {ok = eq} {flt}))
     _ => Nothing
-  _ => Nothing
-decideAluByRule RLut4 op _ args r = case (op, args, r) of
-  (AluLut4, [TInt wIdx _, TInt wTbl _], TInt wDst _) =>
-    case (decBoolTrue (widthBits wIdx <= widthBits wTbl), decBoolTrue (widthBits wDst <= widthBits wTbl)) of
-      (Just okIdx, Just okDst) => Just (ATBin (ABTLut4 {okIdx} {okDst}))
-      _ => Nothing
-  _ => Nothing
-decideAluByRule RExtract op _ args r = case (op, args, r) of
-  (AluExtract, [TVec n el, TInt _ _], res) =>
-    case (decBoolTrue (n > 0), decidePrimScalar el, decEqTy el res) of
-      (Just pos, Just sc, Yes Refl) => Just (ATBin (ABTExtract {pos} {sc}))
-      _                             => Nothing
-  _ => Nothing
-decideAluByRule RZip op eq args r = case (args, r) of
-  ([TVec n1 e1, TVec n2 e2], TVec n3 e3) =>
-    case (decBoolTrue (n1 > 0), decEq n1 n2, decEq n1 n3, decidePrimScalar e1, decEqTy e1 e2, decEqTy e1 e3) of
-      (Just pos, Yes Refl, Yes Refl, Just sc, Yes Refl, Yes Refl) => Just (ATBin (ABTZip op {ok = eq} {pos} {sc}))
-      _ => Nothing
-  _ => Nothing
-decideAluByRule RFma op _ args r = case (op, args, r) of
-  (AluFma, [t1, t2, t3], res) => case (decideArithFloat t1, decEqTy t1 t2, decEqTy t1 t3, decEqTy t1 res) of
+decideAluByRule RLut4 AluLut4 _ [TInt wIdx _, TInt wTbl _] (TInt wDst _) =
+  case (decBoolTrue (widthBits wIdx <= widthBits wTbl), decBoolTrue (widthBits wDst <= widthBits wTbl)) of
+    (Just okIdx, Just okDst) => Just (ATBin (ABTLut4 {okIdx} {okDst}))
+    _ => Nothing
+decideAluByRule RExtract AluExtract _ [TVec n el, TInt _ _] res =
+  case (decBoolTrue (n > 0), decidePrimScalar el, decEqTy el res) of
+    (Just pos, Just sc, Yes Refl) => Just (ATBin (ABTExtract {pos} {sc}))
+    _                             => Nothing
+decideAluByRule RZip op eq [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
+  case (decBoolTrue (n1 > 0), decEq n1 n2, decEq n1 n3, decidePrimScalar e1, decEqTy e1 e2, decEqTy e1 e3) of
+    (Just pos, Yes Refl, Yes Refl, Just sc, Yes Refl, Yes Refl) => Just (ATBin (ABTZip op {ok = eq} {pos} {sc}))
+    _ => Nothing
+decideAluByRule RFma AluFma _ [t1, t2, t3] res =
+  case (decideArithFloat t1, decEqTy t1 t2, decEqTy t1 t3, decEqTy t1 res) of
     (Just flt, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTFma {flt}))
     _ => Nothing
-  _ => Nothing
-decideAluByRule RLop3 op _ args r = case (op, args, r) of
-  (AluLop3 imm, [TInt w1 s1, TInt w2 s2, TInt w3 s3], TInt w4 s4) =>
-    case (decEqWidth w1 w2, decEqWidth w1 w3, decEqWidth w1 w4,
-          decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
-      (Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTLop3 {imm}))
-      _ => Nothing
-  _ => Nothing
-decideAluByRule RPrmt op _ args r = case (op, args, r) of
-  (AluPrmt, [TInt W32 s1, TInt W32 s2, TInt W32 s3], TInt W32 s4) =>
-    case (decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
-      (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTPrmt)
-      _ => Nothing
-  _ => Nothing
-decideAluByRule RInsert op _ args r = case (op, args, r) of
-  (AluInsert, [TVec n el, el', TInt _ _], TVec n' el'') =>
-    case (decBoolTrue (n > 0), decidePrimScalar el, decEq n n', decEqTy el el', decEqTy el el'') of
-      (Just pos, Just sc, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTInsert {pos} {sc}))
-      _ => Nothing
-  _ => Nothing
+decideAluByRule RLop3 (AluLop3 imm) _ [TInt w1 s1, TInt w2 s2, TInt w3 s3] (TInt w4 s4) =
+  case (decEqWidth w1 w2, decEqWidth w1 w3, decEqWidth w1 w4,
+        decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
+    (Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTLop3 {imm}))
+    _ => Nothing
+decideAluByRule RPrmt AluPrmt _ [TInt W32 s1, TInt W32 s2, TInt W32 s3] (TInt W32 s4) =
+  case (decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
+    (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTPrmt)
+    _ => Nothing
+decideAluByRule RInsert AluInsert _ [TVec n el, el', TInt _ _] (TVec n' el'') =
+  case (decBoolTrue (n > 0), decidePrimScalar el, decEq n n', decEqTy el el', decEqTy el el'') of
+    (Just pos, Just sc, Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTInsert {pos} {sc}))
+    _ => Nothing
+decideAluByRule _ _ _ _ _ = Nothing
 
 public export
 decideAluTyping : (op : AluOp) -> (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
@@ -1723,19 +1706,39 @@ data PhaseLe : Phase -> Phase -> Type where
   PhStep : PhaseStep a b -> PhaseLe b c -> PhaseLe a c
 
 public export
+fromFrames : (b : Phase) -> Maybe (PhaseLe PhPostFrames b)
+fromFrames PhPostFrames = Just PhRefl
+fromFrames _            = Nothing
+
+public export
+fromTRMC : (b : Phase) -> Maybe (PhaseLe PhPostTRMC b)
+fromTRMC PhPostTRMC = Just PhRefl
+fromTRMC b          = map (PhStep StepFrames) (fromFrames b)
+
+public export
+fromMemory : (b : Phase) -> Maybe (PhaseLe PhPostMemory b)
+fromMemory PhPostMemory = Just PhRefl
+fromMemory b            = map (PhStep StepTRMC) (fromTRMC b)
+
+public export
+fromArrays : (b : Phase) -> Maybe (PhaseLe PhPostArrays b)
+fromArrays PhPostArrays = Just PhRefl
+fromArrays b            = map (PhStep StepMemory) (fromMemory b)
+
+public export
+fromDefunc : (b : Phase) -> Maybe (PhaseLe PhPostDefunc b)
+fromDefunc PhPostDefunc = Just PhRefl
+fromDefunc b            = map (PhStep StepArrays) (fromArrays b)
+
+public export
 decidePhaseLe : (a, b : Phase) -> Maybe (PhaseLe a b)
-decidePhaseLe PhPreDefunc  PhPreDefunc  = Just PhRefl
-decidePhaseLe PhPreDefunc  b            = map (PhStep StepDefunc) (decidePhaseLe PhPostDefunc b)
-decidePhaseLe PhPostDefunc PhPostDefunc = Just PhRefl
-decidePhaseLe PhPostDefunc b            = map (PhStep StepArrays) (decidePhaseLe PhPostArrays b)
-decidePhaseLe PhPostArrays PhPostArrays = Just PhRefl
-decidePhaseLe PhPostArrays b            = map (PhStep StepMemory) (decidePhaseLe PhPostMemory b)
-decidePhaseLe PhPostMemory PhPostMemory = Just PhRefl
-decidePhaseLe PhPostMemory b            = map (PhStep StepTRMC)   (decidePhaseLe PhPostTRMC b)
-decidePhaseLe PhPostTRMC   PhPostTRMC   = Just PhRefl
-decidePhaseLe PhPostTRMC   b            = map (PhStep StepFrames) (decidePhaseLe PhPostFrames b)
-decidePhaseLe PhPostFrames PhPostFrames = Just PhRefl
-decidePhaseLe _            _            = Nothing
+decidePhaseLe PhPreDefunc  PhPreDefunc = Just PhRefl
+decidePhaseLe PhPreDefunc  b           = map (PhStep StepDefunc) (fromDefunc b)
+decidePhaseLe PhPostDefunc b           = fromDefunc b
+decidePhaseLe PhPostArrays b           = fromArrays b
+decidePhaseLe PhPostMemory b           = fromMemory b
+decidePhaseLe PhPostTRMC   b           = fromTRMC b
+decidePhaseLe PhPostFrames b           = fromFrames b
 
 ||| Non-empty phase window `[minPh, maxPh]` with ordering proved by construction.
 public export

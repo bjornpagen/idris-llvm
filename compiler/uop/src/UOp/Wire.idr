@@ -805,8 +805,8 @@ mutual
           else Left (ErrNonCanonicalFin b 0)
 
   decodeTyListAcc Z bs _ = Right ([], Element bs reflexive)
-  decodeTyListAcc (S n) bs (Access rec) =
-    bindE (decodeTyAcc bs (Access rec)) $ \(t, Element r1 p1) =>
+  decodeTyListAcc (S n) bs acc@(Access rec) =
+    bindE (decodeTyAcc bs acc) $ \(t, Element r1 p1) =>
     bindE (decodeTyListAcc n r1 (rec r1 p1)) $ \(ts, Element r2 q2) =>
     Right (t :: ts, Element r2 (transitive q2 (lteSuccLeft p1)))
 

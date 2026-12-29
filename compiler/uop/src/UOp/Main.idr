@@ -492,6 +492,10 @@ checkStructure = do
           , bindNode 3 (TInt W8 Unsigned) 0 [1, 2] (InstAlu AluAdd)
           , bindNode 4 (TFin 6) 0 [3] (InstCast CastBitcast), result 5 0 4 ]
           [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TFin 5) Borrow] [] [] 5 ]
+      emptyArgGraph : Ty -> FnGraph
+      emptyArgGraph badTy = MkFnGraph 0 "bad_ty" TUnit 0
+        [ bindNode 1 TUnit 0 [] (InstConst CUnit), result 2 0 1 ]
+        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 badTy Borrow] [] [] 2 ]
   fin <- sequence
     [ assertEq "Fin 5 plus one fits Fin 6" (Right ()) (shifted 1)
     , reject "Fin 5 plus two can reach six" (ErrTypeMismatch 4 (TCRUnprovedFinBound 3 6 5)) (shifted 2)
@@ -501,7 +505,14 @@ checkStructure = do
     , reject "Fin bound absent on the false edge" missing (narrow 0 64 2 [0])
     , reject "Fin bound absent on a shared arm" missing (narrow 0 64 2 [1,0])
     , reject "below 65 cannot license Fin 64" missing (narrow 0 65 2 [1]) ]
-  Right ([r55, r56, r57, r57b, r58, r59, r60, r61, r62, r63, r64, r65, r66, r67] ++ fin)
+  malformedTypes <- sequence
+    [ reject "reject direct TVec 0 parameter" (ErrOpenType (TVec 0 (TInt W32 Signed))) (verifyFn PhPreDefunc vEnv [] [] (emptyArgGraph (TVec 0 (TInt W32 Signed))))
+    , reject "reject nested TProd [TVec 0] parameter" (ErrOpenType (TProd [TVec 0 TF32])) (verifyFn PhPreDefunc vEnv [] [] (emptyArgGraph (TProd [TVec 0 TF32])))
+    , reject "reject nested TIORef (TVec 0) parameter" (ErrOpenType (TIORef (TVec 0 TBool))) (verifyFn PhPreDefunc vEnv [] [] (emptyArgGraph (TIORef (TVec 0 TBool))))
+    , reject "reject TVec 4 wrapping undeclared TSum" (ErrOpenType (TVec 4 (TSum 999))) (verifyFn PhPreDefunc vEnv [] [] (emptyArgGraph (TVec 4 (TSum 999))))
+    , reject "reject nested TProd [TFin 1] parameter" (ErrOpenType (TProd [TFin 1])) (verifyFn PhPreDefunc vEnv [] [] (emptyArgGraph (TProd [TFin 1])))
+    , assertEq "admit valid positive-lane TVec 4" (Right ()) (verifyFn PhPreDefunc vEnv [] [] (emptyArgGraph (TVec 4 (TInt W32 Signed)))) ]
+  Right ([r55, r56, r57, r57b, r58, r59, r60, r61, r62, r63, r64, r65, r66, r67] ++ fin ++ malformedTypes)
 
 ||| Enumerate up to three single-call functions and every possible bound.
 ||| Input identities can be sparse. The wire carries dense ordinals, with

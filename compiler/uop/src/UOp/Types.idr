@@ -548,6 +548,8 @@ inspectTy PromisedCell _ (TLArray _ _) _ = Nothing
 inspectTy k visit (TLArray _ t) acc = inspectTy k visit t acc
 inspectTy PromisedCell    visit (TVec lanes t) acc = if lanes > 0 then inspectTy PromisedCell visit t acc else Nothing
 inspectTy ImmutableResult visit (TVec lanes t) acc = if lanes > 0 then inspectTy ImmutableResult visit t acc else Nothing
+inspectTy (Undeclared known) visit (TVec lanes t) acc =
+  if lanes > 0 then inspectTy (Undeclared known) visit t acc else Nothing
 inspectTy k visit (TVec _ t) acc = inspectTy k visit t acc
 inspectTy (FirstOrder _) _ TBig acc = Just acc
 inspectTy (FirstOrder _) _ TStr acc = Just acc
@@ -556,12 +558,11 @@ inspectTy PromisedCell _ (TMemo _) _ = Nothing
 inspectTy k visit (TMemo t) acc = inspectTy k visit t acc
 inspectTy PromisedCell    _ (TFin b) acc = if isValidFinBound b then Just acc else Nothing
 inspectTy ImmutableResult _ (TFin b) acc = if isValidFinBound b then Just acc else Nothing
+inspectTy (Undeclared _)  _ (TFin b) acc = if isValidFinBound b then Just acc else Nothing
 inspectTy (Undeclared known) visit (TIORef t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) visit (TIOArray t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) visit (THolePtr t) acc = inspectTy (Undeclared known) visit t acc
 inspectTy (Undeclared known) _ (TClosure cid) acc = if known cid then Just acc else Nothing
-inspectTy (Undeclared known) visit (TVec lanes t) acc =
-  if lanes > 0 then inspectTy (Undeclared known) visit t acc else Nothing
 inspectTy (Undeclared _) _ _ acc = Just acc
 inspectTy _ _ (TClosure _) _ = Nothing
 inspectTy _ _ TBuilder _ = Nothing

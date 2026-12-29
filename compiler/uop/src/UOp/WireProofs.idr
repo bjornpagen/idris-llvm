@@ -167,7 +167,7 @@ mutual
                           Either WireError (Proven (TyReads (mk n a)))
   wireNatArgTyRoundtrip mk tTag n a decOk encOk = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, acc => rewrite encOk rest in case acc of
+    Right (Because (\rest => rewrite encOk rest in \acc => case acc of
       Access rec =>
         let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
             (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
@@ -181,7 +181,7 @@ mutual
                          Either WireError (Proven (TyReads (mk a)))
   wireUnaryTyRoundtrip mk tTag a decOk encOk = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, acc => rewrite encOk rest in case acc of
+    Right (Because (\rest => rewrite encOk rest in \acc => case acc of
       Access rec =>
         let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
         in (lteSuccRight p1 ** rewrite decOk rest (Access rec) in rewrite eqA in Refl)))
