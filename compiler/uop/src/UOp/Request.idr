@@ -170,9 +170,10 @@ encodeConstructionClaim (Just (spec, Right (ArrayClaim r c))) =
   3 :: encodeConstruction spec ++ encodeId r ++ encodeId c
 
 public export
-discharge : (FnId, CarrierOutcome) -> List Bits8
-discharge (home, use) =
-  let bs = carrierBytesAt home use
+discharge : CarrierOutcome -> List Bits8
+discharge use =
+  let home = (carrierOrigin use).occFn
+      bs = carrierBytes use
   in encodeId home ++ encodeNat (length bs) ++ bs
 
 encodeKernelSite : KernelSite -> List Bits8
@@ -559,16 +560,16 @@ readDischarges bs = case mapFst ErrRequestWire (decodeNat bs) of
   Right (n, r0) => readDischargesGo n r0
 
 public export
-dischargePayload : (FnId, CarrierOutcome) -> (FnId, List Bits8)
-dischargePayload (h, u) = (h, carrierBytesAt h u)
+dischargePayload : CarrierOutcome -> (FnId, List Bits8)
+dischargePayload u = ((carrierOrigin u).occFn, carrierBytes u)
 
-0 readDischargesElemsRoundtrip : (xs : List (FnId, CarrierOutcome)) -> (rest : List Bits8) ->
+0 readDischargesElemsRoundtrip : (xs : List CarrierOutcome) -> (rest : List Bits8) ->
                                  readDischargesGo (length xs) (encodeListElems Request.discharge xs ++ rest) =
                                  Right (map Request.dischargePayload xs, rest)
 readDischargesElemsRoundtrip [] _ = Refl
-readDischargesElemsRoundtrip ((h, u) :: xs) rest =
-  rewrite frameAppend (Request.discharge (h, u)) (encodeListElems Request.discharge xs) rest in
-  rewrite one h (carrierBytesAt h u) (encodeListElems Request.discharge xs ++ rest) in
+readDischargesElemsRoundtrip (u :: xs) rest =
+  rewrite frameAppend (Request.discharge u) (encodeListElems Request.discharge xs) rest in
+  rewrite one (carrierOrigin u).occFn (carrierBytes u) (encodeListElems Request.discharge xs ++ rest) in
   rewrite readDischargesElemsRoundtrip xs rest in Refl
   where
     0 one : (fn : FnId) -> (bs, more : List Bits8) ->
@@ -577,7 +578,7 @@ readDischargesElemsRoundtrip ((h, u) :: xs) rest =
       rewrite frameAppend (encodeId fn) (encodeNat (length bs) ++ bs) more in
       rewrite frameAppend (encodeNat (length bs)) bs more in readDischargeRoundtrip fn bs more
 
-0 readDischargesRoundtrip : (xs : List (FnId, CarrierOutcome)) -> (rest : List Bits8) ->
+0 readDischargesRoundtrip : (xs : List CarrierOutcome) -> (rest : List Bits8) ->
                             readDischarges (encodeList Request.discharge xs ++ rest) =
                             Right (map Request.dischargePayload xs, rest)
 readDischargesRoundtrip xs rest =
@@ -666,7 +667,7 @@ changedOccurrencesCannotBorrowReceipt {hw1} {hw2} {src1} {src2} c1 c2 neq eq =
     (encodeMaybe encodeKernelSite src2.interpretation.kernelOrigin)
     (cong (.carrier) (fst (requestBytesInjective c1 c2 eq))))
   where
-    0 sameUses : (xs, ys : List (FnId, CarrierOutcome)) -> (r1, r2 : List Bits8) ->
+    0 sameUses : (xs, ys : List CarrierOutcome) -> (r1, r2 : List Bits8) ->
                  encodeList Request.discharge xs ++ r1 = encodeList Request.discharge ys ++ r2 ->
                  map Request.dischargePayload xs = map Request.dischargePayload ys
     sameUses xs ys r1 r2 prf =

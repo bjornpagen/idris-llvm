@@ -323,6 +323,14 @@ data ConsOrder : Nat -> Type where
   BeforeTail : ConsOrder 4
 
 public export
+Eq (ConsOrder ar) where
+  ListOrder  == ListOrder  = True
+  BeforeType == BeforeType = True
+  BeforeHead == BeforeHead = True
+  BeforeTail == BeforeTail = True
+  _ == _ = False
+
+public export
 record ConsShape (arity : Nat) where
   constructor MkConsShape
   ctorName : Name
@@ -377,6 +385,12 @@ operandIndex FromCarrier = 1
 
 public export
 data CallDest = DestExpr | DestTail
+
+public export
+Eq CallDest where
+  DestExpr == DestExpr = True
+  DestTail == DestTail = True
+  _ == _ = False
 
 export
 slots : ConsOrder ar -> (Nat, Nat)
@@ -1447,77 +1461,165 @@ application owner fc names env args = do
   coreLift (hashRawSlices [bytes])
 
 ||| Distinguishes formal inputs (`Input` in `rgn.args`, not in `fg.nodes`),
-||| produced instructions (`nd` in `fg.nodes`), and tail-position exits (`rgn.term`).
+||| produced instructions (`nd` in `fg.nodes`, carrying optional `InstField`
+||| slot so sibling fields never conflate), and tail-position exits (`rgn.term`).
 public export
 data OccurrenceKind
   = OccFormal RegionId UOpId
-  | OccNode RegionId UOpId
+  | OccNode RegionId UOpId (Maybe Nat)
   | OccTailExit RegionId UOpId
 
 public export
 Eq OccurrenceKind where
-  OccFormal r1 u1 == OccFormal r2 u2 = r1 == r2 && u1 == u2
-  OccNode r1 u1 == OccNode r2 u2 = r1 == r2 && u1 == u2
-  OccTailExit r1 u1 == OccTailExit r2 u2 = r1 == r2 && u1 == u2
+  OccFormal r1 u1    == OccFormal r2 u2    = r1 == r2 && u1 == u2
+  OccNode r1 u1 f1   == OccNode r2 u2 f2   = r1 == r2 && u1 == u2 && f1 == f2
+  OccTailExit r1 u1  == OccTailExit r2 u2  = r1 == r2 && u1 == u2
   _ == _ = False
 
 public export
-validOccurrence : FnGraph -> OccurrenceKind -> Bool
-validOccurrence fg (OccFormal r u) =
-  any (\rgn => rgn.rgnId == r && any (\a => a.argId == u) rgn.args) fg.regions
-validOccurrence fg (OccNode r u) =
-  any (\nd => nd.nodeId == u && nd.home == r) fg.nodes
-validOccurrence fg (OccTailExit r u) =
-  any (\rgn => rgn.rgnId == r && rgn.term == u) fg.regions && any (\nd => nd.nodeId == u) fg.nodes
+nodeFieldSlot : Instruction -> Maybe Nat
+nodeFieldSlot (InstField _ _ fidx) = Just fidx
+nodeFieldSlot _                    = Nothing
 
-data CarrierUse : Type where
-  Elided : RegionId -> (depth : Nat) -> Loc -> (producer,family,substitution : Digest) ->
-           ConsOrder 4 -> BoundaryDirection -> Ty -> CallDest -> OccurrenceKind -> {0 actuals : List (Term vs)} ->
-           {0 bindings : LocalEnv vs} -> (0 license : Crossing w gd actuals) -> CarrierUse
+||| Relocate an occurrence kind under a region renaming and operand substitution `σ`.
+public export
+remapKind : (RegionId -> RegionId) -> (UOpId -> UOpId) -> OccurrenceKind -> OccurrenceKind
+remapKind renR σ@_ (OccFormal r u)    = OccFormal (renR r) (σ u)
+remapKind renR σ@_ (OccNode r u f)    = OccNode (renR r) (σ u) f
+remapKind renR σ@_ (OccTailExit r u)  = OccTailExit (renR r) (σ u)
+
+||| Licensed crossing subject bound to every lowered occurrence.
+public export
+record CarrierSubject where
+  constructor MkCarrierSubject
+  subjProducer     : Digest
+  subjFamily       : Digest
+  subjSubstitution : Digest
+  subjOrder        : ConsOrder 4
+  subjDirection    : BoundaryDirection
+  subjTy           : Ty
+
+public export
+Eq CarrierSubject where
+  a == b = a.subjProducer == b.subjProducer
+        && a.subjFamily == b.subjFamily
+        && a.subjSubstitution == b.subjSubstitution
+        && a.subjOrder == b.subjOrder
+        && a.subjDirection == b.subjDirection
+        && a.subjTy == b.subjTy
+
+||| Exact lowered occurrence origin carried from `Front.Builder` through
+||| admission, serialization, and changed-body transport.
+public export
+record OccurrenceOrigin where
+  constructor MkOccurrenceOrigin
+  occFn      : FnId
+  occRegion  : RegionId
+  occOrdinal : Nat
+  occDepth   : Nat
+  occLoc     : Loc
+  occSubject : CarrierSubject
+  occDest    : CallDest
+  occKind    : OccurrenceKind
+
+public export
+Eq OccurrenceOrigin where
+  a == b = a.occFn == b.occFn
+        && a.occRegion == b.occRegion
+        && a.occOrdinal == b.occOrdinal
+        && a.occDepth == b.occDepth
+        && a.occLoc == b.occLoc
+        && a.occSubject == b.occSubject
+        && a.occDest == b.occDest
+        && a.occKind == b.occKind
+
+public export
+occOperand : OccurrenceOrigin -> UOpId
+occOperand orig = case orig.occKind of
+  OccFormal _ u    => u
+  OccNode _ u _    => u
+  OccTailExit _ u  => u
+
+public export
+occDefRegion : OccurrenceOrigin -> RegionId
+occDefRegion orig = case orig.occKind of
+  OccFormal r _    => r
+  OccNode r _ _    => r
+  OccTailExit r _  => r
+
+public export
+occField : OccurrenceOrigin -> Maybe Nat
+occField orig = case orig.occKind of
+  OccNode _ _ f => f
+  _             => Nothing
+
+||| Validate that an `OccurrenceOrigin` matches its owning `FnGraph`: exact
+||| `fnId`, destination (`DestExpr` vs `DestTail`), defining region, lowered
+||| type, and optional `InstField` slot.
+public export
+validOccurrence : FnGraph -> OccurrenceOrigin -> Bool
+validOccurrence fg orig =
+  fg.fnId == orig.occFn && case orig.occKind of
+    OccFormal r u =>
+      orig.occDest == DestExpr &&
+      any (\rgn => rgn.rgnId == r && any (\a => a.argId == u && a.argTy == orig.occSubject.subjTy) rgn.args) fg.regions
+    OccNode r u mField =>
+      orig.occDest == DestExpr &&
+      any (\nd => nd.nodeId == u && nd.home == r && nd.ty == orig.occSubject.subjTy && nodeFieldSlot nd.instr == mField) fg.nodes
+    OccTailExit r u =>
+      orig.occDest == DestTail &&
+      any (\rgn => rgn.rgnId == r && rgn.term == u) fg.regions &&
+      any (\nd => nd.nodeId == u && nd.home == r) fg.nodes
+
+export
+data CarrierOutcome : Type where
+  Kept : (origin : OccurrenceOrigin) ->
+         {0 actuals : List (Term vs)} -> {0 bindings : LocalEnv vs} ->
+         (0 license : Crossing w gd actuals) -> CarrierOutcome
 
 -- The prefix ends at the reserved ordinal. Its operand starts immediately
 -- after it, even when both select the same value or tail terminator.
 data UseSpan : (0 lo, hi : Nat) -> Type where
   NoUses : UseSpan i i
-  NestedUse : (i : Nat) -> UseSpan lo i -> CarrierUse -> UseSpan start hi ->
+  NestedUse : (i : Nat) -> UseSpan lo i -> CarrierOutcome -> UseSpan start hi ->
               (0 adjacent : start = S i) -> UseSpan lo hi
 
 data Reservations : Type where
   Span : (lo, hi : Nat) -> UseSpan lo hi -> Reservations
 
-export
-data CarrierOutcome = Kept FnId Nat CarrierUse
+orderedUses : UseSpan lo hi -> List CarrierOutcome -> List CarrierOutcome
+orderedUses NoUses rest = rest
+orderedUses (NestedUse _ prior site nested _) rest =
+  orderedUses prior (site :: orderedUses nested rest)
 
-orderedUses : FnId -> UseSpan lo hi -> List CarrierOutcome -> List CarrierOutcome
-orderedUses _ NoUses rest = rest
-orderedUses f (NestedUse i prior use nested _) rest =
-  orderedUses f prior (Kept f i use :: orderedUses f nested rest)
+export
+carrierOrigin : CarrierOutcome -> OccurrenceOrigin
+carrierOrigin (Kept orig _) = orig
 
 export
 carrierKind : CarrierOutcome -> OccurrenceKind
-carrierKind (Kept _ _ (Elided _ _ _ _ _ _ _ _ _ _ occ _)) = occ
-
-export
-carrierSite : CarrierOutcome -> (FnId, RegionId, Nat, UOpId)
-carrierSite (Kept f i (Elided r _ _ _ _ _ _ _ _ _ occ _)) =
-  let u = case occ of OccFormal _ x => x; OccNode _ x => x; OccTailExit _ x => x
-  in (f,r,i,u)
+carrierKind = occKind . carrierOrigin
 
 export
 relocateCarrier : FnId -> CarrierOutcome -> CarrierOutcome
-relocateCarrier f (Kept _ i u) = Kept f i u
+relocateCarrier f (Kept orig {actuals} {bindings} lic) =
+  Kept ({ occFn := f } orig) {actuals} {bindings} lic
 
 export
 carrierBytes : CarrierOutcome -> List Bits8
-carrierBytes (Kept f i (Elided r depth loc key family substitution slots dir ty dest occ _)) =
-  encodeId f ++ encodeId r ++ encodeNat i ++ encodeNat depth ++ encodeLoc loc ++
-  digest key ++ digest family ++ digest substitution ++
-  [order slots, cast (operandIndex dir), case dest of DestExpr => 0; DestTail => 1] ++
-  encodeTy ty ++ encOcc occ
+carrierBytes (Kept orig _) =
+  let subj = orig.occSubject
+  in encodeId orig.occFn ++ encodeId orig.occRegion ++
+     encodeNat orig.occOrdinal ++ encodeNat orig.occDepth ++ encodeLoc orig.occLoc ++
+     digest subj.subjProducer ++ digest subj.subjFamily ++ digest subj.subjSubstitution ++
+     [order subj.subjOrder, cast (operandIndex subj.subjDirection),
+      case orig.occDest of DestExpr => 0; DestTail => 1] ++
+     encodeTy subj.subjTy ++ encOcc orig.occKind
   where
     encOcc : OccurrenceKind -> List Bits8
     encOcc (OccFormal dr u) = 0 :: encodeId dr ++ encodeId u
-    encOcc (OccNode dr u) = 1 :: encodeId dr ++ encodeId u
+    encOcc (OccNode dr u Nothing) = 1 :: encodeId dr ++ encodeId u ++ [0]
+    encOcc (OccNode dr u (Just fidx)) = 1 :: encodeId dr ++ encodeId u ++ (1 :: encodeNat fidx)
     encOcc (OccTailExit dr u) = 2 :: encodeId dr ++ encodeId u
     order : ConsOrder 4 -> Bits8
     order BeforeType = 0
@@ -1526,9 +1628,222 @@ carrierBytes (Kept f i (Elided r depth loc key family substitution slots dir ty 
     digest : Digest -> List Bits8
     digest d = let (a,b,c,e) = toWordsLE d in concatMap encodeBits64LE [a,b,c,e]
 
+||| Per-occurrence fate across a changed-body graph edit.
+public export
+data UseFate
+  = UseSurvived OccurrenceKind
+  | UseReplaced OccurrenceKind
+  | UseEliminated
+  | UseCloned (List1 OccurrenceKind)
+
+public export
+Eq UseFate where
+  UseSurvived a == UseSurvived b = a == b
+  UseReplaced a == UseReplaced b = a == b
+  UseEliminated == UseEliminated = True
+  UseCloned a   == UseCloned b   = forget a == forget b
+  _ == _ = False
+
+public export
+data TransportError
+  = ErrWrongFn FnId FnId
+  | ErrInvalidBefore OccurrenceOrigin
+  | ErrMissingOrigin FnId RegionId Nat
+  | ErrUnexpectedOrigin FnId RegionId Nat
+  | ErrOriginMismatch OccurrenceOrigin OccurrenceOrigin
+  | ErrInvalidAfter OccurrenceOrigin
+  | ErrLiveEliminated OccurrenceOrigin
+  | ErrDuplicateClone OccurrenceOrigin OccurrenceKind
+
+public export
+Eq TransportError where
+  ErrWrongFn a1 b1          == ErrWrongFn a2 b2          = a1 == a2 && b1 == b2
+  ErrInvalidBefore a        == ErrInvalidBefore b        = a == b
+  ErrMissingOrigin f1 r1 i1 == ErrMissingOrigin f2 r2 i2 = f1 == f2 && r1 == r2 && i1 == i2
+  ErrUnexpectedOrigin f1 r1 i1 == ErrUnexpectedOrigin f2 r2 i2 = f1 == f2 && r1 == r2 && i1 == i2
+  ErrOriginMismatch a1 b1   == ErrOriginMismatch a2 b2   = a1 == a2 && b1 == b2
+  ErrInvalidAfter a         == ErrInvalidAfter b         = a == b
+  ErrLiveEliminated a       == ErrLiveEliminated b       = a == b
+  ErrDuplicateClone a1 k1   == ErrDuplicateClone a2 k2   = a1 == a2 && k1 == k2
+  _ == _ = False
+
+public export
+Show TransportError where
+  show (ErrWrongFn b a) = "occurrence transport fn mismatch: before=" ++ show b ++ ", after=" ++ show a
+  show (ErrInvalidBefore o) = "invalid source occurrence at ord " ++ show o.occOrdinal
+  show (ErrMissingOrigin f r i) = "missing fate for occurrence " ++ show (f, r, i)
+  show (ErrUnexpectedOrigin f r i) = "unexpected fate for occurrence " ++ show (f, r, i)
+  show (ErrOriginMismatch exp got) = "occurrence mismatch at ord " ++ show exp.occOrdinal ++ " (got " ++ show got.occOrdinal ++ ")"
+  show (ErrInvalidAfter o) = "invalid transported occurrence at ord " ++ show o.occOrdinal
+  show (ErrLiveEliminated o) = "eliminated occurrence still live at ord " ++ show o.occOrdinal
+  show (ErrDuplicateClone o _) = "duplicate clone site at ord " ++ show o.occOrdinal
+
+applyClones : FnGraph -> OccurrenceOrigin -> List OccurrenceKind -> List OccurrenceKind ->
+              Either TransportError (List OccurrenceOrigin)
+applyClones _ _ _ [] = Right []
+applyClones after u seen (k :: ks) =
+  case elem k seen of
+    True => Left (ErrDuplicateClone u k)
+    False =>
+      let o' = { occKind := k } u in
+      case validOccurrence after o' of
+        False => Left (ErrInvalidAfter o')
+        True => case applyClones after u (k :: seen) ks of
+          Left err => Left err
+          Right rest => Right (o' :: rest)
+
+applyFate : FnGraph -> OccurrenceOrigin -> UseFate -> Either TransportError (List OccurrenceOrigin)
+applyFate after u (UseSurvived k') =
+  let o' = { occKind := k' } u in
+  case validOccurrence after o' of
+    True => Right [o']
+    False => Left (ErrInvalidAfter o')
+applyFate after u (UseReplaced k') =
+  let o' = { occKind := k' } u in
+  case validOccurrence after o' of
+    True => Right [o']
+    False => Left (ErrInvalidAfter o')
+applyFate after u UseEliminated =
+  case validOccurrence after u of
+    False => Right []
+    True => Left (ErrLiveEliminated u)
+applyFate after u (UseCloned ks) = applyClones after u [] (forget ks)
+
+transportGo : (before, after : FnGraph) -> List OccurrenceOrigin -> List (OccurrenceOrigin, UseFate) ->
+              Either TransportError (List OccurrenceOrigin)
+transportGo _ _ [] [] = Right []
+transportGo _ _ (u :: _) [] = Left (ErrMissingOrigin u.occFn u.occRegion u.occOrdinal)
+transportGo _ _ [] ((c, _) :: _) = Left (ErrUnexpectedOrigin c.occFn c.occRegion c.occOrdinal)
+transportGo before after (u :: us) ((c, fate) :: fs) =
+  case validOccurrence before u of
+    False => Left (ErrInvalidBefore u)
+    True => case c == u of
+      False => Left (ErrOriginMismatch u c)
+      True => case applyFate after u fate of
+        Left err => Left err
+        Right mapped => case transportGo before after us fs of
+          Left err => Left err
+          Right rest => Right (mapped ++ rest)
+
+||| Check and transport every licensed `OccurrenceOrigin` across one changed
+||| function body in strict source order (first failure reported first).
+public export
+transportBodyUses : (before, after : FnGraph) -> List OccurrenceOrigin ->
+                    List (OccurrenceOrigin, UseFate) -> Either TransportError (List OccurrenceOrigin)
+transportBodyUses before after usesBefore fates =
+  case before.fnId == after.fnId of
+    False => Left (ErrWrongFn before.fnId after.fnId)
+    True => transportGo before after usesBefore fates
+
+||| Evidence carrying licensed occurrence origins across body identity,
+||| single-step changed-body transport, and sequential composition.
+public export
+data CarriedUses : (0 before, after : FnGraph) ->
+                   (0 usesBefore, usesAfter : List OccurrenceOrigin) -> Type where
+  UsesUnchanged   : (0 same : after = before) -> CarriedUses before after uses uses
+  UsesTransported : (0 fates : List (OccurrenceOrigin, UseFate)) ->
+                    (0 exact : transportBodyUses before after usesBefore fates = Right usesAfter) ->
+                    CarriedUses before after usesBefore usesAfter
+  UsesChained     : CarriedUses f g u0 u1 -> CarriedUses g h u1 u2 -> CarriedUses f h u0 u2
+
+0 allAppend : {0 p : a -> Bool} -> (xs, ys : List a) ->
+              all p xs = True -> all p ys = True -> all p (xs ++ ys) = True
+allAppend [] _ _ py = py
+allAppend (x :: xs) ys px py with (p x) proof hx
+  _ | True  = allAppend xs ys px py
+  _ | False = absurd px
+
+0 applyClonesValid : (after : FnGraph) -> (u : OccurrenceOrigin) ->
+                     (seen, ks : List OccurrenceKind) -> (out : List OccurrenceOrigin) ->
+                     applyClones after u seen ks = Right out ->
+                     all (validOccurrence after) out = True
+applyClonesValid _ _ _ [] _ Refl = Refl
+applyClonesValid after u seen (k :: ks) out eq with (elem k seen)
+  _ | True = absurd eq
+  _ | False with (validOccurrence after ({ occKind := k } u)) proof hv
+    _ | False = absurd eq
+    _ | True with (applyClones after u (k :: seen) ks) proof hr
+      _ | Left _ = absurd eq
+      _ | Right rest = case eq of
+          Refl => rewrite hv in applyClonesValid after u (k :: seen) ks rest hr
+
+0 applyFateValid : (after : FnGraph) -> (u : OccurrenceOrigin) -> (fate : UseFate) ->
+                   (out : List OccurrenceOrigin) ->
+                   applyFate after u fate = Right out ->
+                   all (validOccurrence after) out = True
+applyFateValid after u (UseSurvived k') out eq with (validOccurrence after ({ occKind := k' } u)) proof hv
+  _ | False = absurd eq
+  _ | True = case eq of
+      Refl => rewrite hv in Refl
+applyFateValid after u (UseReplaced k') out eq with (validOccurrence after ({ occKind := k' } u)) proof hv
+  _ | False = absurd eq
+  _ | True = case eq of
+      Refl => rewrite hv in Refl
+applyFateValid after u UseEliminated out eq with (validOccurrence after u)
+  _ | True = absurd eq
+  _ | False = case eq of
+      Refl => Refl
+applyFateValid after u (UseCloned ks) out eq = applyClonesValid after u [] (forget ks) out eq
+
+0 transportGoValid : (before, after : FnGraph) ->
+                     (us : List OccurrenceOrigin) -> (fs : List (OccurrenceOrigin, UseFate)) ->
+                     (out : List OccurrenceOrigin) ->
+                     transportGo before after us fs = Right out ->
+                     all (validOccurrence after) out = True
+transportGoValid _ _ [] [] _ Refl = Refl
+transportGoValid _ _ (_ :: _) [] _ eq = absurd eq
+transportGoValid _ _ [] ((_, _) :: _) _ eq = absurd eq
+transportGoValid before after (u :: us) ((c, fate) :: fs) out eq with (validOccurrence before u)
+  _ | False = absurd eq
+  _ | True with (c == u)
+    _ | False = absurd eq
+    _ | True with (applyFate after u fate) proof hm
+      _ | Left _ = absurd eq
+      _ | Right mapped with (transportGo before after us fs) proof hr
+        _ | Left _ = absurd eq
+        _ | Right rest = case eq of
+            Refl => allAppend mapped rest
+                      (applyFateValid after u fate mapped hm)
+                      (transportGoValid before after us fs rest hr)
+
 export
-carrierBytesAt : FnId -> CarrierOutcome -> List Bits8
-carrierBytesAt f = carrierBytes . relocateCarrier f
+0 transportBodyUsesValid : (before, after : FnGraph) ->
+                         (usesBefore : List OccurrenceOrigin) ->
+                         (fates : List (OccurrenceOrigin, UseFate)) ->
+                         (usesAfter : List OccurrenceOrigin) ->
+                         transportBodyUses before after usesBefore fates = Right usesAfter ->
+                         all (validOccurrence after) usesAfter = True
+transportBodyUsesValid before after usesBefore fates usesAfter eq with (before.fnId == after.fnId)
+  _ | False = absurd eq
+  _ | True  = transportGoValid before after usesBefore fates usesAfter eq
+
+||| Precise structural eliminator over `CarriedUses` for `UOp.Pass.Sweep.Revision`.
+export
+0 elimCarriedUses :
+  {0 p : (before, after : FnGraph) -> (u0, u1 : List OccurrenceOrigin) -> Type} ->
+  ({0 f, g : FnGraph} -> {0 u : List OccurrenceOrigin} -> (0 same : g = f) -> p f g u u) ->
+  ({0 f, g : FnGraph} -> {0 u0, u1 : List OccurrenceOrigin} ->
+   (0 fates : List (OccurrenceOrigin, UseFate)) ->
+   (0 exact : transportBodyUses f g u0 fates = Right u1) -> p f g u0 u1) ->
+  ({0 f, g, h : FnGraph} -> {0 u0, u1, u2 : List OccurrenceOrigin} ->
+   p f g u0 u1 -> p g h u1 u2 -> p f h u0 u2) ->
+  {0 before, after : FnGraph} -> {0 u0, u1 : List OccurrenceOrigin} ->
+  CarriedUses before after u0 u1 -> p before after u0 u1
+elimCarriedUses onSame _ _ (UsesUnchanged same) = onSame same
+elimCarriedUses _ onStep _ (UsesTransported fates exact) = onStep fates exact
+elimCarriedUses onSame onStep onChain (UsesChained l r) =
+  onChain (elimCarriedUses onSame onStep onChain l) (elimCarriedUses onSame onStep onChain r)
+
+export
+0 carriedUsesValid : {0 before, after : FnGraph} -> {0 u0, u1 : List OccurrenceOrigin} ->
+                     CarriedUses before after u0 u1 ->
+                     all (validOccurrence before) u0 = True ->
+                     all (validOccurrence after) u1 = True
+carriedUsesValid (UsesUnchanged Refl) ok0 = ok0
+carriedUsesValid (UsesTransported fates exact) _ =
+  transportBodyUsesValid before after u0 fates u1 exact
+carriedUsesValid (UsesChained l r) ok0 =
+  carriedUsesValid r (carriedUsesValid l ok0)
 
 -- Shared pure `Constant` -> `ConstVal` conversion (reused by `Hooks.Util` and
 -- `Lowered.EmitLit`). Only `Db` requires buffer bit conversion.
@@ -1764,17 +2079,22 @@ discharge m args permit@(Structural decl _ _ rep dir _ _) fc env ty b key result
         let Span start hi nested = out.uses
         Yes adjacent <- pure (decNat start (S i))
           | No _ => Left (badOperand loc "carrier returned a different reservation")
-        let site = Elided (builderRegionId b) (envSize env).size loc
-                          (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty m occ
-                          {actuals=args} {bindings=env} permit
+        let orig = MkOccurrenceOrigin (builderFn b) (builderRegionId b) i (envSize env).size loc
+                                      (MkCarrierSubject (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty)
+                                      m occ
+            site = Kept orig {actuals=args} {bindings=env} permit
         Right ({ uses := Span lo hi (NestedUse i prior site nested adjacent) } out)
   in case m of
     DestExpr => let (u,out) = result in do
       atSite loc (checkOperands out [u] [ty] "carrier")
       occ <- case binding out u of
-               Just (Input defRgn _) => Right (OccFormal defRgn u)
-               Just (Defined nd)     => Right (OccNode nd.home u)
-               Nothing               => Left (badOperand loc "carrier operand is not bound in its region")
+               Just (Input defRgn arg) =>
+                 if arg.argTy == ty then Right (OccFormal defRgn u)
+                 else Left (badOperand loc "carrier formal type mismatch")
+               Just (Defined nd) =>
+                 if nd.ty == ty then Right (OccNode nd.home u (nodeFieldSlot nd.instr))
+                 else Left (badOperand loc "carrier node type mismatch")
+               Nothing => Left (badOperand loc "carrier operand is not bound in its region")
       (u,) <$> keep occ out
     DestTail => let (exit,out) = result in (exit,) <$> keep (OccTailExit (builderRegionId out) (nextId out)) out
 
@@ -1854,12 +2174,12 @@ completeBody (exit, b) = do
       graph = MkFnGraph b.self.fnId b.self.mangledName root.result root.rgnId
                 (reverse (nd :: b.nodesRev)) (sealed :: reverse b.finishedRgnsRev)
       sites = foldl (\acc, (u, site) => (graph.fnId, u, site) :: acc) [] b.origins
-      outcomes = orderedUses graph.fnId uses []
+      outcomes = orderedUses uses []
   Right (graph, sites, outcomes)
 
 export
 allValidUses : FnGraph -> List CarrierOutcome -> Bool
-allValidUses graph = all (validOccurrence graph . carrierKind)
+allValidUses graph = all (validOccurrence graph . carrierOrigin)
 
 export
 data BuiltBody : Type where

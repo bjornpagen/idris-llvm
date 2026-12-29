@@ -20,6 +20,7 @@ import Core.TT.Term
 import Data.Buffer
 import Data.Either
 import Data.List
+import Data.List1
 import Data.Maybe
 import Data.SortedMap
 import Data.Stream
@@ -34,6 +35,7 @@ import Front.Lower.State
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Front.Worker
+import Hash.KT128
 import Idris.Error
 import Idris.Package.Types
 import Idris.REPL.Opts
@@ -46,6 +48,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.Op
 import UOp.Typed
 import UOp.Types
@@ -94,7 +97,7 @@ isRejectKind k = hasReject (== k)
 nestSPat : Name -> Nat -> FOPat -> FOPat
 nestSPat n k p = index k (iterate (\x => pCon n [] [x]) p)
 expectedPureCount, expectedAdmCount, expectedW5Count, expectedTotalCount : Nat
-expectedPureCount = 12; expectedAdmCount = 46; expectedW5Count = 16; expectedTotalCount = 74
+expectedPureCount = 22; expectedAdmCount = 46; expectedW5Count = 16; expectedTotalCount = 84
 
 w5Labels : List String
 w5Labels =
@@ -196,6 +199,76 @@ runPureWitnesses reg = do
       isUnif : Maybe FOUnifyResult -> Bool
       isUnif (Just (FOUnifyUnified _)) = True; isUnif _ = False
       isUnj = hasReject (\case RjUnjoinableOverlap _ => True; _ => False)
+      -- W6: OccurrenceOrigin validation and changed-body CarriedUses transport
+      fid0 : FnId = idAt 0
+      rid0 : RegionId = idAt 0
+      u0 : UOpId = idAt 0; u1 : UOpId = idAt 1; u2 : UOpId = idAt 2
+      u3 : UOpId = idAt 3; u4 : UOpId = idAt 4; u5 : UOpId = idAt 5
+      nF0 = (mkStmtNode u1 TBig rid0 [u0] (InstField 0 0 0)).node
+      nF1 = (mkStmtNode u2 TBig rid0 [u0] (InstField 0 0 1)).node
+      nRetB = (mkTermNode u3 rid0 [u1] InstReturn).node
+      rBefore = MkRegionNode rid0 Nothing RgnFnBody [MkBlockArg u0 TBig Owned] [] [u1, u2] u3
+      fgBefore = MkFnGraph fid0 "w6_fn" TBig rid0 [nF0, nF1, nRetB] [rBefore]
+      nF0' = (mkStmtNode u1 TBig rid0 [u0] (InstField 0 0 0)).node
+      nF1' = (mkStmtNode u2 TBig rid0 [u0] (InstField 0 0 1)).node
+      nF0c = (mkStmtNode u4 TBig rid0 [u0] (InstField 0 0 0)).node
+      nRetA = (mkTermNode u5 rid0 [u4] InstReturn).node
+      rAfter = MkRegionNode rid0 Nothing RgnFnBody [MkBlockArg u0 TBig Owned] [] [u1, u2, u4] u5
+      fgAfter = MkFnGraph fid0 "w6_fn" TBig rid0 [nF0', nF1', nF0c, nRetA] [rAfter]
+      dA = fromWordsLE 1 0 0 0; dB = fromWordsLE 2 0 0 0; dC = fromWordsLE 3 0 0 0; dAlt = fromWordsLE 9 0 0 0
+      subj = MkCarrierSubject dA dB dC BeforeHead ToCarrier TBig
+      subjAlt = MkCarrierSubject dA dAlt dC BeforeHead ToCarrier TBig
+      oFormal = MkOccurrenceOrigin fid0 rid0 0 0 loc1 subj DestExpr (OccFormal rid0 u0)
+      oField0 = MkOccurrenceOrigin fid0 rid0 1 0 loc1 subj DestExpr (OccNode rid0 u1 (Just 0))
+      oField1 = MkOccurrenceOrigin fid0 rid0 1 0 loc1 subj DestExpr (OccNode rid0 u2 (Just 1))
+      oTail   = MkOccurrenceOrigin fid0 rid0 2 0 loc1 subj DestTail (OccTailExit rid0 u3)
+      oBadSub = MkOccurrenceOrigin fid0 rid0 0 0 loc1 subjAlt DestExpr (OccFormal rid0 u0)
+      fatesSurvive = [(oFormal, UseSurvived (OccFormal rid0 u0)), (oField0, UseSurvived (OccNode rid0 u1 (Just 0)))]
+      resSurvive = transportBodyUses fgBefore fgAfter [oFormal, oField0] fatesSurvive
+      resReplace = transportBodyUses fgBefore fgAfter [oField0] [(oField0, UseReplaced (OccNode rid0 u4 (Just 0)))]
+      resClone = transportBodyUses fgBefore fgAfter [oField0] [(oField0, UseCloned (OccNode rid0 u1 (Just 0) ::: [OccNode rid0 u4 (Just 0)]))]
+      resElim = transportBodyUses fgBefore fgAfter [oTail] [(oTail, UseEliminated)]
+      resSwapField = transportBodyUses fgBefore fgAfter [oField0] [(oField0, UseSurvived (OccNode rid0 u2 (Just 0)))]
+      resBadDest = transportBodyUses fgBefore fgAfter [oField0] [(oField0, UseSurvived (OccTailExit rid0 u5))]
+      resBadSubj2 = transportBodyUses fgBefore fgAfter [oFormal] [(oBadSub, UseSurvived (OccFormal rid0 u0))]
+      resLiveElim = transportBodyUses fgBefore fgAfter [oField0] [(oField0, UseEliminated)]
+      resDupClone = transportBodyUses fgBefore fgAfter [oField0] [(oField0, UseCloned (OccNode rid0 u1 (Just 0) ::: [OccNode rid0 u1 (Just 0)]))]
+      resMiss = transportBodyUses fgBefore fgAfter [oFormal, oField0] [(oFormal, UseSurvived (OccFormal rid0 u0))]
+      resExtra = transportBodyUses fgBefore fgAfter [oFormal] [(oFormal, UseSurvived (OccFormal rid0 u0)), (oField0, UseSurvived (OccNode rid0 u1 (Just 0)))]
+      resFirstFail = transportBodyUses fgBefore fgAfter [oFormal, oField0]
+                       [(oFormal, UseEliminated), (oField0, UseSurvived (OccNode rid0 u2 (Just 0)))]
+      0 checkCarried : (out : List OccurrenceOrigin) ->
+                       (0 ok0 : all (validOccurrence fgBefore) [oFormal, oField0] = True) ->
+                       (0 eq : transportBodyUses fgBefore fgAfter [oFormal, oField0] fatesSurvive = Right out) ->
+                       all (validOccurrence fgAfter) out = True
+      checkCarried out ok0 eq =
+        let 0 step : CarriedUses fgBefore fgAfter [oFormal, oField0] out
+            step = UsesChained (UsesUnchanged Refl) (UsesTransported fatesSurvive eq)
+        in carriedUsesValid step ok0
+      carriedOk : Bool
+      carriedOk = case resSurvive of
+        Right out => all (validOccurrence fgAfter) out
+        Left _ => False
+      w6aOk = case resSurvive of
+                Right [a, b] => a == oFormal && b == oField0 && all (validOccurrence fgAfter) [a, b]
+                _ => False
+      w6bOk = case resReplace of
+                Right [a] => a.occKind == OccNode rid0 u4 (Just 0) && a.occSubject == subj && a.occOrdinal == 1 && validOccurrence fgAfter a
+                _ => False
+      w6cOk = case resClone of
+                Right [a, b] => a.occKind == OccNode rid0 u1 (Just 0) && b.occKind == OccNode rid0 u4 (Just 0) && all (validOccurrence fgAfter) [a, b]
+                _ => False
+      w6dOk = resElim == Right []
+      w6eOk = resSwapField == Left (ErrInvalidAfter ({ occKind := OccNode rid0 u2 (Just 0) } oField0))
+      w6fOk = resBadDest == Left (ErrInvalidAfter ({ occKind := OccTailExit rid0 u5 } oField0))
+      w6gOk = resBadSubj2 == Left (ErrOriginMismatch oFormal oBadSub)
+      w6hOk = resLiveElim == Left (ErrLiveEliminated oField0)
+      w6iOk = resDupClone == Left (ErrDuplicateClone oField0 (OccNode rid0 u1 (Just 0)))
+           && resMiss == Left (ErrMissingOrigin fid0 rid0 1)
+           && resExtra == Left (ErrUnexpectedOrigin fid0 rid0 1)
+      w6jOk = resFirstFail == Left (ErrLiveEliminated oFormal)
+           && oField0 /= oField1 && occField oField0 == Just 0 && occField oField1 == Just 1
+           && carriedOk
   pure
     [ ("W1a dense K12 DAG (66 edges) reaches the rule head within its finite node universe", either (const False) (isJust . NameMap.lookup ruleH) (reachGraph step (ruleH :: vs) [rNm]))
     , ("W1b reachGraph fails closed when an edge leaves the finite universe", isLeft (reachGraph step vs [rNm]))
@@ -211,6 +284,16 @@ runPureWitnesses reg = do
     , ("W4b post-spec closure/memo/IORef/nested-sum/unknown-sum rejected", foBad)
     , ("W4c boundaryOfNode classifies IO/wait/exit/borrow/reset/guard/suspension from UOp.Props.nodeProps", bNodeOk)
     , ("W4d boundaryOfNode catches CastBitcast into TFin 4 via nodeProps", bFinCastOk)
+    , ("W6a shared operand carried through formal + field-0 survives with exact origins", w6aOk)
+    , ("W6b UseReplaced updates operand preserving licensed subject/field/ordinal", w6bOk)
+    , ("W6c UseCloned emits two distinct valid surviving sites", w6cOk)
+    , ("W6d UseEliminated accepts dead tail occurrence", w6dOk)
+    , ("W6e swapped InstField slot (Just 0 vs Just 1) rejected", w6eOk)
+    , ("W6f wrong destination (DestExpr vs DestTail) rejected", w6fOk)
+    , ("W6g wrong licensed subject family rejected", w6gOk)
+    , ("W6h UseEliminated on live occurrence rejected", w6hOk)
+    , ("W6i duplicate clone, missing fate, and unexpected fate rejected", w6iOk)
+    , ("W6j first-failure order, distinct field origins, and CarriedUses proof preserved", w6jOk)
     ]
 
 -- Build the proof ledger from the same checked images as the live terms.

@@ -8,6 +8,7 @@ import Data.List
 import Data.List1
 import Data.List.Quantifiers
 import Data.Maybe
+import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Core.Case.CaseTree
 import Core.Context
@@ -46,21 +47,30 @@ assembled : List BuiltBody -> List FnGraph
 assembled bodies = attribute (concatMap bodySites bodies) (map bodyGraph bodies)
 
 export
-placements : (FnId -> Either WireError FnId) -> List BuiltBody -> Either WireError (List (FnId, CarrierOutcome))
-placements place bodies = go SS.empty [] (concatMap bodyUses bodies)
+placements : List FnGraph -> (FnId -> Either WireError FnId) -> List BuiltBody -> Either WireError (List CarrierOutcome)
+placements numberedFns place bodies =
+  let fnMap = SM.fromList (map (\fg => (fg.fnId, fg)) numberedFns)
+  in go fnMap SS.empty [] (concatMap bodyUses bodies)
   where
-    go : SS.SortedSet (Nat, Nat, Nat) -> List (FnId, CarrierOutcome) -> List CarrierOutcome ->
-         Either WireError (List (FnId, CarrierOutcome))
-    go _ acc [] = Right (reverse acc)
-    go seen acc (u :: rest) =
-      let (fn, rgn, ord, _) = carrierSite u
-      in case place fn of
+    go : SM.SortedMap FnId FnGraph -> SS.SortedSet (Nat, Nat, Nat) ->
+         List CarrierOutcome -> List CarrierOutcome -> Either WireError (List CarrierOutcome)
+    go _ _ acc [] = Right (reverse acc)
+    go fnMap seen acc (u :: rest) =
+      let orig = carrierOrigin u
+      in case place orig.occFn of
            Left err => Left err
            Right f  =>
-             let key = (f.ordinal, rgn.ordinal, ord)
+             let u' = relocateCarrier f u
+                 orig' = carrierOrigin u'
+                 key = (f.ordinal, orig'.occRegion.ordinal, orig'.occOrdinal)
              in if SS.contains key seen
                   then Left (ErrUnwritableFunction f)
-                  else go (SS.insert key seen) ((f, u) :: acc) rest
+                  else case SM.lookup f fnMap of
+                    Just fg =>
+                      if validOccurrence fg orig'
+                        then go fnMap (SS.insert key seen) (u' :: acc) rest
+                        else Left (ErrUnwritableFunction f)
+                    Nothing => Left (ErrUnwritableFunction f)
 
 ||| Authentic source occurrence that requested a constructed kernel.
 public export
@@ -78,7 +88,7 @@ public export
 record Interpretation where
   constructor Interpreted
   producers : List (String, Bits64, Bits64, Bits64, Bits64)
-  uses : List (FnId, CarrierOutcome)
+  uses : List CarrierOutcome
   kernelOrigin : Maybe KernelSite
 
 export
@@ -921,7 +931,7 @@ namespace Lower
              (0 entries : imageEntries img chk.mod.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) chk.mod.fns) = Right entryFns) ->
              (0 lib : ImageLibrary img) ->
              (0 contractOk : admitImageContract img (linkedDeclarations chk.linked) entryFns = Right lib) ->
-             (0 sites : placements place bodies = Right facts.uses) -> Admission world img chk facts
+             (0 sites : placements chk.mod.fns place bodies = Right facts.uses) -> Admission world img chk facts
     KernelIssued : {0 chk : VerifiedModule PhPreDefunc imports} ->
                    {0 gd : GlobalDef} ->
                    (0 owner : Declaration world gd) ->
@@ -964,6 +974,17 @@ namespace Lower
   (.input) (Translated _ _ _ graph _ _ _ _ _) = graph
   export (.interpretation) : SourceGraph hw imports -> Interpretation
   (.interpretation) (Translated _ _ _ _ facts _ _ _ _) = facts
+
+  ||| Extract all licensed `OccurrenceOrigin`s from a checked `SourceGraph`
+  ||| for downstream changed-body transport (`UOp.Pass.Sweep.Revision`).
+  export
+  sourceOrigins : SourceGraph hw imports -> List OccurrenceOrigin
+  sourceOrigins src = map carrierOrigin src.interpretation.uses
+
+  ||| Filter licensed `OccurrenceOrigin`s belonging to one function body.
+  export
+  bodyOriginsFor : FnId -> List OccurrenceOrigin -> List OccurrenceOrigin
+  bodyOriginsFor fn = filter (\o => o.occFn == fn)
 
   ||| Single checked `Declarations` (incl. `declaredSumTree` and `sumImmutable`)
   ||| built once at admission and carried through downstream verification.
@@ -1036,7 +1057,7 @@ namespace Lower
     Element () labels <- checkOk (distinctLabels m.fns) (ErrInternal path . Unadmitted)
     Element entryFns entries <- checkOk (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns)) (ErrInternal path . Unadmitted)
     Element lib contractOk <- checkOk (admitImageContract image (linkedDeclarations linked) entryFns) (ErrInternal path . Unadmitted)
-    Element uses sites <- checkOk (placements place bodies) (ErrInternal path . Misbuilt . show)
+    Element uses sites <- checkOk (placements m.fns place bodies) (ErrInternal path . Misbuilt . show)
     Right (Element (Translated {world} intent image path (MkVerifiedModule m linked)
       (Interpreted (producerKeys world) uses Nothing) (linkedDeclarations linked) Builtin.Refl lib
       (Issued owner localRoot Builtin.Refl Builtin.Refl worker source others workers plan targets start workersInBound
