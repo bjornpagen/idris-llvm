@@ -63,9 +63,7 @@ public export instrInvalidatesHeapReads : Instruction -> Bool
 instrInvalidatesHeapReads ins = (instrProps ins).invalidatesHeapReads
 
 public export instrRetainsInSlot : Instruction -> Bool
-instrRetainsInSlot ins = case (instrProps ins).ownership of
-  IOwnRetainSlot => True
-  _              => False
+instrRetainsInSlot ins = ownershipRetainsSlot (instrProps ins).ownership
 
 public export instrMustKeep : Instruction -> Bool
 instrMustKeep ins = (instrProps ins).mustKeep
@@ -80,14 +78,22 @@ public export instrMustProgress : Instruction -> Bool
 instrMustProgress ins = (instrProps ins).llvm.mustProgress
 
 public export
+payloadCastOp : InstrPayload -> Maybe CastOp
+payloadCastOp (PCast op) = Just op
+payloadCastOp _          = Nothing
+
+public export
 castInstrOp : Instruction -> Maybe CastOp
-castInstrOp ins = case instrPayload ins of
-  PCast op => Just op
-  _        => Nothing
+castInstrOp ins = payloadCastOp (instrPayload ins)
+
+public export
+payloadIsFinNarrow : InstrPayload -> Ty -> Bool
+payloadIsFinNarrow (PCast op) t = castNeedsFinGuard op t
+payloadIsFinNarrow _          _ = False
 
 public export
 instrIsFinNarrow : Instruction -> Ty -> Bool
-instrIsFinNarrow ins t = maybe False (\op => castNeedsFinGuard op t) (castInstrOp ins)
+instrIsFinNarrow ins t = payloadIsFinNarrow (instrPayload ins) t
 
 ||| True iff `nd` is a checked `CTUIntFin` narrowing cast into `TFin`.
 public export
@@ -120,73 +126,57 @@ record PropsLaws (ins : Instruction) where
   0 retKept        : instrRetainsInSlot ins = True -> instrMustKeep ins = True
   0 finNarrowNoInv : (t : Ty) -> instrIsFinNarrow ins t = True -> instrInvalidatesHeapReads ins = False
 
-0 noCastFinNarrow : {0 ins : Instruction} -> castInstrOp ins = Nothing ->
-                    (t : Ty) -> instrIsFinNarrow ins t = True -> instrInvalidatesHeapReads ins = False
-noCastFinNarrow eq t h = absurd (trans (sym (cong (maybe False (\op => castNeedsFinGuard op t)) eq)) h)
+0 orTrueL : (a, b : Bool) -> a = False -> (not a || b) = True
+orTrueL False _ _ = Refl
+orTrueL True  _ h = absurd h
 
-0 okKeep : {0 ins : Instruction} ->
-           {auto 0 np : instrMustKeep ins = True} ->
-           {auto 0 nc : castInstrOp ins = Nothing} ->
-           PropsLaws ins
-okKeep = CheckedProps (\_ => np) (\_ => np) (\_ => np) (noCastFinNarrow nc)
+0 orTrueR : (a, b : Bool) -> b = True -> (a || b) = True
+orTrueR True  _     _ = Refl
+orTrueR False True  _ = Refl
+orTrueR False False h = absurd h
 
-0 orTrueR : (a : Bool) -> (a || True) = True
-orTrueR True  = Refl
-orTrueR False = Refl
+0 extPropsOk : (s : ExtSym) -> DefaultPropsOk (extBuiltinProps s)
+extPropsOk s = MkDefaultPropsOk
+  (\h => orTrueL (canEliminate s.effects) (extSymInvalidatesHeapReads s) h)
+  (\h => orTrueR (not (canEliminate s.effects)) (extSymInvalidatesHeapReads s) h)
+  absurd
 
-0 extPropsLaws : {0 ins : Instruction} -> (s : ExtSym) ->
-                 (0 eq : instrProps ins = extBuiltinProps s) ->
-                 (0 nc : castInstrOp ins = Nothing) ->
-                 PropsLaws ins
-extPropsLaws s eq nc = CheckedProps keepExt invExt
-  (\h => absurd (trans (sym (cong (\p => case p.ownership of IOwnRetainSlot => True; _ => False) eq)) h))
-  (noCastFinNarrow nc)
-  where
-    0 keepExt : canEliminate (localEffects ins) = False -> instrMustKeep ins = True
-    keepExt h =
-      let h' : canEliminate s.effects = False
-          h' = trans (sym (cong (canEliminate . (.effects)) eq)) h
-      in trans (cong (.mustKeep) eq) (rewrite h' in Refl)
+0 aluPropsLaws : (b : Bool) -> (DefaultPropsOk (aluProps b), (aluProps b).invalidatesHeapReads = False)
+aluPropsLaws True  = (MkDefaultPropsOk (\_ => Refl) (\_ => Refl) (\_ => Refl), Refl)
+aluPropsLaws False = (MkDefaultPropsOk absurd absurd absurd, Refl)
 
-    0 invExt : instrInvalidatesHeapReads ins = True -> instrMustKeep ins = True
-    invExt h =
-      let h' : extSymInvalidatesHeapReads s = True
-          h' = trans (sym (cong (.invalidatesHeapReads) eq)) h
-      in trans (cong (.mustKeep) eq) (rewrite h' in orTrueR (not (canEliminate s.effects)))
+0 PayloadLaws : InstrPayload -> Type
+PayloadLaws pl =
+  ( canEliminate (payloadProps pl).effects = False -> (payloadProps pl).mustKeep = True
+  , (payloadProps pl).invalidatesHeapReads = True -> (payloadProps pl).mustKeep = True
+  , ownershipRetainsSlot (payloadProps pl).ownership = True -> (payloadProps pl).mustKeep = True
+  , (t : Ty) -> payloadIsFinNarrow pl t = True -> (payloadProps pl).invalidatesHeapReads = False )
 
-0 aluPropsNoInv : (b : Bool) -> (aluProps b).invalidatesHeapReads = False
-aluPropsNoInv True  = Refl
-aluPropsNoInv False = Refl
-
-0 aluRowProps : {0 ins : Instruction} -> (b : Bool) ->
-                (0 eq : instrProps ins = aluProps b) ->
-                PropsLaws ins
-aluRowProps True  eq = CheckedProps
-  (\_ => cong (.mustKeep) eq)
-  (\_ => cong (.mustKeep) eq)
-  (\_ => cong (.mustKeep) eq)
-  (\_, _ => trans (cong (.invalidatesHeapReads) eq) (aluPropsNoInv True))
-aluRowProps False eq = CheckedProps
-  (\h => absurd (trans (sym (cong (canEliminate . (.effects)) eq)) h))
-  (\h => absurd (trans (sym (cong (.invalidatesHeapReads) eq)) h))
-  (\h => absurd (trans (sym (cong (\p => case p.ownership of IOwnRetainSlot => True; _ => False) eq)) h))
-  (\_, _ => trans (cong (.invalidatesHeapReads) eq) (aluPropsNoInv False))
+0 payloadLaws : (pl : InstrPayload) -> PayloadLaws pl
+payloadLaws (PAlu op) =
+  let (MkDefaultPropsOk eOk iOk rOk, noInv) = aluPropsLaws (aluRequiresNonZero op)
+  in (eOk, iOk, rOk, \_, _ => noInv)
+payloadLaws (PCast op) =
+  let (MkDefaultPropsOk eOk iOk rOk, noInv) = aluPropsLaws (castNeedsFinite op)
+  in (eOk, iOk, rOk, \_, _ => noInv)
+payloadLaws (PAlloc _)              = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
+payloadLaws (PHole HoleFill)        = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
+payloadLaws (PHole HoleRoot)        = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
+payloadLaws (PHole (HoleField _))   = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
+payloadLaws (PHole HoleTake)        = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
+payloadLaws (PExt (BuiltinCall bs)) =
+  let MkDefaultPropsOk eOk iOk rOk = extPropsOk (builtinExtSym bs)
+  in (eOk, iOk, rOk, \_, h => absurd h)
+payloadLaws (PExt (RustCall _))     = (\_ => Refl, \_ => Refl, \_ => Refl, \_, h => absurd h)
+payloadLaws (PByOp o)               =
+  let MkDefaultPropsOk eOk iOk rOk = (opSpec o).defaultValid
+  in (eOk, iOk, rOk, \_, h => absurd h)
 
 public export
 0 instrPropsLaws : (ins : Instruction) -> PropsLaws ins
-instrPropsLaws ins with (instrPayload ins)
-  _ | PAlu op               = aluRowProps (aluRequiresNonZero op) Refl
-  _ | PCast op              = aluRowProps (castNeedsFinite op) Refl
-  _ | PAlloc _              = okKeep
-  _ | PHole HoleFill        = okKeep
-  _ | PHole HoleRoot        = okKeep
-  _ | PHole (HoleField _)   = okKeep
-  _ | PHole HoleTake        = okKeep
-  _ | PExt (BuiltinCall bs) = extPropsLaws (builtinExtSym bs) Refl Refl
-  _ | PExt (RustCall _)     = okKeep
-  _ | PByOp o               =
-    let (eOk, iOk, rOk) = (opSpec o).defaultValid
-    in CheckedProps eOk iOk rOk (noCastFinNarrow Refl)
+instrPropsLaws ins =
+  let (a, b, c, d) = payloadLaws (instrPayload ins)
+  in CheckedProps a b c d
 
 public export
 0 droppableIsNotMustKeep : (ins : Instruction) -> instrDroppable ins = not (instrMustKeep ins)

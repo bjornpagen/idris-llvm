@@ -504,6 +504,48 @@ decideSameFloat2 [t1, t2] r ctor =
     _ => Nothing
 decideSameFloat2 _ _ _ = Nothing
 
+public export
+matchZip : {0 n1, n2, n3 : Nat} -> {0 e1, e2, e3 : Ty} -> (op : AluOp) ->
+           (0 eq : (aluSpec op).rule = RZip) ->
+           Maybe (n1 > 0 = True) -> Dec (n1 = n2) -> Dec (n1 = n3) ->
+           Maybe (IsPrimScalar e1) -> Dec (e1 = e2) -> Dec (e1 = e3) ->
+           Maybe (AluTyping op [TVec n1 e1, TVec n2 e2] (TVec n3 e3))
+matchZip op eq (Just pos) (Yes Refl) (Yes Refl) (Just sc) (Yes Refl) (Yes Refl) =
+  Just (ATBin (ABTZip op {ok = eq} {pos} {sc}))
+matchZip _ _ _ _ _ _ _ _ = Nothing
+
+public export
+matchFma : {0 t1, t2, t3, res : Ty} ->
+           Maybe (IsArithFloat t1) -> Dec (t1 = t2) -> Dec (t1 = t3) -> Dec (t1 = res) ->
+           Maybe (AluTyping AluFma [t1, t2, t3] res)
+matchFma (Just flt) (Yes Refl) (Yes Refl) (Yes Refl) = Just (ATTernary (ATTFma {flt}))
+matchFma _ _ _ _ = Nothing
+
+public export
+matchLop3 : {0 w1, w2, w3, w4 : Width} -> {0 s1, s2, s3, s4 : Signedness} -> {0 imm : Bits8} ->
+            Dec (w1 = w2) -> Dec (w1 = w3) -> Dec (w1 = w4) ->
+            Dec (s1 = s2) -> Dec (s1 = s3) -> Dec (s1 = s4) ->
+            Maybe (AluTyping (AluLop3 imm) [TInt w1 s1, TInt w2 s2, TInt w3 s3] (TInt w4 s4))
+matchLop3 (Yes Refl) (Yes Refl) (Yes Refl) (Yes Refl) (Yes Refl) (Yes Refl) =
+  Just (ATTernary (ATTLop3 {imm}))
+matchLop3 _ _ _ _ _ _ = Nothing
+
+public export
+matchPrmt : {0 s1, s2, s3, s4 : Signedness} ->
+            Dec (s1 = s2) -> Dec (s1 = s3) -> Dec (s1 = s4) ->
+            Maybe (AluTyping AluPrmt [TInt W32 s1, TInt W32 s2, TInt W32 s3] (TInt W32 s4))
+matchPrmt (Yes Refl) (Yes Refl) (Yes Refl) = Just (ATTernary ATTPrmt)
+matchPrmt _ _ _ = Nothing
+
+public export
+matchInsert : {0 n, n' : Nat} -> {0 el, el', el'' : Ty} -> {0 w : Width} -> {0 s : Signedness} ->
+              Maybe (n > 0 = True) -> Maybe (IsPrimScalar el) ->
+              Dec (n = n') -> Dec (el = el') -> Dec (el = el'') ->
+              Maybe (AluTyping AluInsert [TVec n el, el', TInt w s] (TVec n' el''))
+matchInsert (Just pos) (Just sc) (Yes Refl) (Yes Refl) (Yes Refl) =
+  Just (ATTernary (ATTInsert {pos} {sc}))
+matchInsert _ _ _ _ _ = Nothing
+
 ||| Single-source rule-dispatched decision procedure for `AluTyping`.
 public export
 decideAluByRule : (rl : AluRule) -> (op : AluOp) -> (0 eq : (aluSpec op).rule = rl) ->
@@ -550,59 +592,15 @@ decideAluByRule RExtract AluExtract _ [TVec n el, TInt _ _] res =
     (Just pos, Just sc, Yes Refl) => Just (ATBin (ABTExtract {pos} {sc}))
     _                             => Nothing
 decideAluByRule RZip op eq [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
-  case decBoolTrue (n1 > 0) of
-    Nothing => Nothing
-    Just pos => case decEq n1 n2 of
-      No _ => Nothing
-      Yes Refl => case decEq n1 n3 of
-        No _ => Nothing
-        Yes Refl => case decidePrimScalar e1 of
-          Nothing => Nothing
-          Just sc => case decEqTy e1 e2 of
-            No _ => Nothing
-            Yes Refl => case decEqTy e1 e3 of
-              No _ => Nothing
-              Yes Refl => Just (ATBin (ABTZip op {ok = eq} {pos} {sc}))
+  matchZip op eq (decBoolTrue (n1 > 0)) (decEq n1 n2) (decEq n1 n3) (decidePrimScalar e1) (decEqTy e1 e2) (decEqTy e1 e3)
 decideAluByRule RFma AluFma _ [t1, t2, t3] res =
-  case decideArithFloat t1 of
-    Nothing => Nothing
-    Just flt => case decEqTy t1 t2 of
-      No _ => Nothing
-      Yes Refl => case decEqTy t1 t3 of
-        No _ => Nothing
-        Yes Refl => case decEqTy t1 res of
-          No _ => Nothing
-          Yes Refl => Just (ATTernary (ATTFma {flt}))
+  matchFma (decideArithFloat t1) (decEqTy t1 t2) (decEqTy t1 t3) (decEqTy t1 res)
 decideAluByRule RLop3 (AluLop3 imm) _ [TInt w1 s1, TInt w2 s2, TInt w3 s3] (TInt w4 s4) =
-  case decEqWidth w1 w2 of
-    No _ => Nothing
-    Yes Refl => case decEqWidth w1 w3 of
-      No _ => Nothing
-      Yes Refl => case decEqWidth w1 w4 of
-        No _ => Nothing
-        Yes Refl => case decEqSignedness s1 s2 of
-          No _ => Nothing
-          Yes Refl => case decEqSignedness s1 s3 of
-            No _ => Nothing
-            Yes Refl => case decEqSignedness s1 s4 of
-              No _ => Nothing
-              Yes Refl => Just (ATTernary (ATTLop3 {imm}))
+  matchLop3 {imm} (decEqWidth w1 w2) (decEqWidth w1 w3) (decEqWidth w1 w4) (decEqSignedness s1 s2) (decEqSignedness s1 s3) (decEqSignedness s1 s4)
 decideAluByRule RPrmt AluPrmt _ [TInt W32 s1, TInt W32 s2, TInt W32 s3] (TInt W32 s4) =
-  case (decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
-    (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTPrmt)
-    _ => Nothing
-decideAluByRule RInsert AluInsert _ [TVec n el, el', TInt _ _] (TVec n' el'') =
-  case decBoolTrue (n > 0) of
-    Nothing => Nothing
-    Just pos => case decidePrimScalar el of
-      Nothing => Nothing
-      Just sc => case decEq n n' of
-        No _ => Nothing
-        Yes Refl => case decEqTy el el' of
-          No _ => Nothing
-          Yes Refl => case decEqTy el el'' of
-            No _ => Nothing
-            Yes Refl => Just (ATTernary (ATTInsert {pos} {sc}))
+  matchPrmt (decEqSignedness s1 s2) (decEqSignedness s1 s3) (decEqSignedness s1 s4)
+decideAluByRule RInsert AluInsert _ [TVec n el, el', TInt w s] (TVec n' el'') =
+  matchInsert (decBoolTrue (n > 0)) (decidePrimScalar el) (decEq n n') (decEqTy el el') (decEqTy el el'')
 decideAluByRule _ _ _ _ _ = Nothing
 
 public export
@@ -2003,26 +2001,37 @@ holeProps HoleFill = MkInstrProps pureEff IMemWrite IOwnHole True  True llvmPure
 holeProps _        = MkInstrProps pureEff IMemRead  IOwnHole False True llvmPure
 
 public export
-0 DefaultPropsOk : InstrProps -> Type
-DefaultPropsOk p =
-  ( canEliminate p.effects = False -> p.mustKeep = True
-  , p.invalidatesHeapReads = True -> p.mustKeep = True
-  , (case p.ownership of IOwnRetainSlot => True; _ => False) = True -> p.mustKeep = True )
+ownershipRetainsSlot : InstrOwnership -> Bool
+ownershipRetainsSlot IOwnRetainSlot = True
+ownershipRetainsSlot _              = False
 
 public export
-0 okKeepP : {0 p : InstrProps} -> {auto 0 mk : p.mustKeep = True} -> DefaultPropsOk p
-okKeepP = (\_ => mk, \_ => mk, \_ => mk)
+record DefaultPropsOk (p : InstrProps) where
+  constructor MkDefaultPropsOk
+  0 nonPureKept : canEliminate p.effects = False -> p.mustKeep = True
+  0 invKept     : p.invalidatesHeapReads = True -> p.mustKeep = True
+  0 retKept     : ownershipRetainsSlot p.ownership = True -> p.mustKeep = True
 
 public export
-0 okPureP : {0 p : InstrProps} ->
-            {auto 0 pu : canEliminate p.effects = True} ->
-            {auto 0 ni : p.invalidatesHeapReads = False} ->
-            {auto 0 nr : (case p.ownership of IOwnRetainSlot => True; _ => False) = False} ->
-            DefaultPropsOk p
-okPureP =
-  ( \h => absurd (trans (sym pu) h)
-  , \h => absurd (trans (sym ni) h)
-  , \h => absurd (trans (sym nr) h) )
+record CertifiedProps where
+  constructor CertProps
+  props   : InstrProps
+  0 valid : DefaultPropsOk props
+
+public export
+certKeep : (p : InstrProps) -> {auto 0 mk : p.mustKeep = True} -> CertifiedProps
+certKeep p = CertProps p (MkDefaultPropsOk (\_ => mk) (\_ => mk) (\_ => mk))
+
+public export
+certPure : (p : InstrProps) ->
+           {auto 0 pu : canEliminate p.effects = True} ->
+           {auto 0 ni : p.invalidatesHeapReads = False} ->
+           {auto 0 nr : ownershipRetainsSlot p.ownership = False} ->
+           CertifiedProps
+certPure p = CertProps p (MkDefaultPropsOk
+  (\h => absurd (trans (sym pu) h))
+  (\h => absurd (trans (sym ni) h))
+  (\h => absurd (trans (sym nr) h)))
 
 ||| Single authoritative specification record per opcode.
 ||| `roleConsistent` makes a side-effectful or memory-touching `RolePure` op unrepresentable.
@@ -2051,20 +2060,21 @@ effImpOk e mc p h with (canEliminate e)
 
 public export
 pureOpSpec : Bits8 -> PhaseWindow -> String -> OpSpec
-pureOpSpec c w nm = MkOpSpec c RolePure MemPure w pureEff nm pureRow (\_ => (Refl, Refl)) (\case Refl impossible) okPureP
+pureOpSpec c w nm =
+  MkOpSpec c RolePure MemPure w pureEff nm pureRow (\_ => (Refl, Refl)) (\case Refl impossible) (certPure pureRow).valid
 
 public export
 stmtOpSpec : Bits8 -> (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) -> String ->
-             (props : InstrProps) -> (0 valid : DefaultPropsOk props) ->
+             CertifiedProps ->
              {auto 0 ok : boolImplies (not (canEliminate eff)) (memMayHaveEffect m) = True} -> OpSpec
-stmtOpSpec c m w eff nm props valid =
+stmtOpSpec c m w eff nm (CertProps props valid) =
   MkOpSpec c RoleStmt m w eff nm props (\case Refl impossible) (effImpOk eff m ok) valid
 
 public export
 termOpSpec : Bits8 -> (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) -> String ->
-             (props : InstrProps) -> (0 valid : DefaultPropsOk props) ->
+             CertifiedProps ->
              {auto 0 ok : boolImplies (not (canEliminate eff)) (memMayHaveEffect m) = True} -> OpSpec
-termOpSpec c m w eff nm props valid =
+termOpSpec c m w eff nm (CertProps props valid) =
   MkOpSpec c RoleTerm m w eff nm props (\case Refl impossible) (effImpOk eff m ok) valid
 
 ||| Exhaustive 38-row opcode specification table (zero wildcards).
@@ -2077,45 +2087,45 @@ opSpec OpAlu         = pureOpSpec 2  winAll "alu"
 opSpec OpCast        = pureOpSpec 3  winAll "cast"
 opSpec OpWhere       = pureOpSpec 4  winAll "where"
 -- Group 2: Structured Regions, Control & Guards (7)
-opSpec OpJump        = termOpSpec 7  MemEffectOnly   winAll        pureEff    "jump"        pureRow    okPureP
-opSpec OpSwitch      = termOpSpec 8  MemEffectOnly   winAll        pureEff    "switch"      pureRow    okPureP
-opSpec OpReturn      = termOpSpec 9  MemEffectOnly   winAll        pureEff    "return"      pureRow    okPureP
-opSpec OpCall        = stmtOpSpec 10 MemFull         winAll        allEffects "call"        callRow    okKeepP
-opSpec OpTailCall    = termOpSpec 11 MemFull         winAll        allEffects "tail_call"   callRow    okKeepP
-opSpec OpGuard       = stmtOpSpec 12 MemEffectOnly   winAll        effCrash   "guard"       crashRow   okKeepP
-opSpec OpCrash       = termOpSpec 13 MemEffectOnly   winAll        effCrash   "crash"       crashRow   okKeepP
+opSpec OpJump        = termOpSpec 7  MemEffectOnly   winAll        pureEff    "jump"        (certPure pureRow)
+opSpec OpSwitch      = termOpSpec 8  MemEffectOnly   winAll        pureEff    "switch"      (certPure pureRow)
+opSpec OpReturn      = termOpSpec 9  MemEffectOnly   winAll        pureEff    "return"      (certPure pureRow)
+opSpec OpCall        = stmtOpSpec 10 MemFull         winAll        allEffects "call"        (certKeep callRow)
+opSpec OpTailCall    = termOpSpec 11 MemFull         winAll        allEffects "tail_call"   (certKeep callRow)
+opSpec OpGuard       = stmtOpSpec 12 MemEffectOnly   winAll        effCrash   "guard"       (certKeep crashRow)
+opSpec OpCrash       = termOpSpec 13 MemEffectOnly   winAll        effCrash   "crash"       (certKeep crashRow)
 -- Group 3: ADTs, Closures & Suspensions (7)
-opSpec OpCon         = stmtOpSpec 16 MemAlloc        winAll        pureEff    "con"         (MkInstrProps pureEff IMemAlloc IOwnNone False False llvmWrite) okPureP
-opSpec OpField       = stmtOpSpec 17 MemPure         winAll        pureEff    "field"       pureRow    okPureP
-opSpec OpTag         = stmtOpSpec 18 MemPure         winAll        pureEff    "tag"         pureRow    okPureP
-opSpec OpLambda      = stmtOpSpec 19 MemAlloc        winPreDefunc  pureEff    "lambda"      (MkInstrProps pureEff IMemAlloc IOwnNone False False llvmPure) okPureP
-opSpec OpApply       = stmtOpSpec 20 MemFull         winPreDefunc  allEffects "apply"       callRow    okKeepP
-opSpec OpMemoDelay   = stmtOpSpec 21 MemAlloc        winPreMemory  pureEff    "memo_delay"  (MkInstrProps pureEff IMemAlloc IOwnSuspension False False llvmWrite) okPureP
-opSpec OpMemoForce   = stmtOpSpec 22 MemFull         winPreMemory  allEffects "memo_force"  (MkInstrProps allEffects IMemFull IOwnSuspension True True llvmUnknown) okKeepP
+opSpec OpCon         = stmtOpSpec 16 MemAlloc        winAll        pureEff    "con"         (certPure (MkInstrProps pureEff IMemAlloc IOwnNone False False llvmWrite))
+opSpec OpField       = stmtOpSpec 17 MemPure         winAll        pureEff    "field"       (certPure pureRow)
+opSpec OpTag         = stmtOpSpec 18 MemPure         winAll        pureEff    "tag"         (certPure pureRow)
+opSpec OpLambda      = stmtOpSpec 19 MemAlloc        winPreDefunc  pureEff    "lambda"      (certPure (MkInstrProps pureEff IMemAlloc IOwnNone False False llvmPure))
+opSpec OpApply       = stmtOpSpec 20 MemFull         winPreDefunc  allEffects "apply"       (certKeep callRow)
+opSpec OpMemoDelay   = stmtOpSpec 21 MemAlloc        winPreMemory  pureEff    "memo_delay"  (certPure (MkInstrProps pureEff IMemAlloc IOwnSuspension False False llvmWrite))
+opSpec OpMemoForce   = stmtOpSpec 22 MemFull         winPreMemory  allEffects "memo_force"  (certKeep (MkInstrProps allEffects IMemFull IOwnSuspension True True llvmUnknown))
 -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (12)
-opSpec OpArrayBuild  = stmtOpSpec 23 MemAllocBarrier winAll        effCrash   "array_build"  (MkInstrProps effCrash IMemBarrier IOwnNone True True llvmWrite) okKeepP
-opSpec OpArrayIndex  = stmtOpSpec 24 MemEffectOnly   winAll        effCrash   "array_index"  (MkInstrProps effCrash IMemPure IOwnNone False True llvmPure) okKeepP
-opSpec OpArrayView   = stmtOpSpec 25 MemPure         winAll        pureEff    "array_view"   pureRow okPureP
-opSpec OpRange       = stmtOpSpec 26 MemBarrier      winAll        pureEff    "range"        (barrierRow True llvmPure) okKeepP
-opSpec OpReduce      = stmtOpSpec 27 MemBarrier      winAll        pureEff    "reduce"       (barrierRow True llvmPure) okKeepP
-opSpec OpSync        = stmtOpSpec 45 MemBarrier      winAll        pureEff    "sync"         (barrierRow True llvmSync) okKeepP
-opSpec OpAlloc       = stmtOpSpec 29 MemAlloc        winAll        effCrash   "alloc"        (allocProps AllocBuilder) okKeepP
-opSpec OpLoad        = stmtOpSpec 30 MemReadMut      winAll        pureEff    "load"         (MkInstrProps pureEff IMemRead IOwnNone False True llvmPure) okKeepP
-opSpec OpStore       = stmtOpSpec 31 MemWrite        winAll        pureEff    "store"        (writeRow IOwnRetainSlot True) okKeepP
-opSpec OpExchange    = stmtOpSpec 32 MemReadWrite    winAll        pureEff    "exchange"     (MkInstrProps pureEff IMemWrite IOwnNone True True llvmSync) okKeepP
-opSpec OpArrayUpdate = stmtOpSpec 34 MemReadWrite    winAll        pureEff    "array_update" (writeRow IOwnNone True) okKeepP
-opSpec OpShuffle     = stmtOpSpec 35 MemEffectOnly   winAll        pureEff    "shuffle"      (barrierRow False llvmPure) okKeepP
+opSpec OpArrayBuild  = stmtOpSpec 23 MemAllocBarrier winAll        effCrash   "array_build"  (certKeep (MkInstrProps effCrash IMemBarrier IOwnNone True True llvmWrite))
+opSpec OpArrayIndex  = stmtOpSpec 24 MemEffectOnly   winAll        effCrash   "array_index"  (certKeep (MkInstrProps effCrash IMemPure IOwnNone False True llvmPure))
+opSpec OpArrayView   = stmtOpSpec 25 MemPure         winAll        pureEff    "array_view"   (certPure pureRow)
+opSpec OpRange       = stmtOpSpec 26 MemBarrier      winAll        pureEff    "range"        (certKeep (barrierRow True llvmPure))
+opSpec OpReduce      = stmtOpSpec 27 MemBarrier      winAll        pureEff    "reduce"       (certKeep (barrierRow True llvmPure))
+opSpec OpSync        = stmtOpSpec 45 MemBarrier      winAll        pureEff    "sync"         (certKeep (barrierRow True llvmSync))
+opSpec OpAlloc       = stmtOpSpec 29 MemAlloc        winAll        effCrash   "alloc"        (certKeep (allocProps AllocBuilder))
+opSpec OpLoad        = stmtOpSpec 30 MemReadMut      winAll        pureEff    "load"         (certKeep (MkInstrProps pureEff IMemRead IOwnNone False True llvmPure))
+opSpec OpStore       = stmtOpSpec 31 MemWrite        winAll        pureEff    "store"        (certKeep (writeRow IOwnRetainSlot True))
+opSpec OpExchange    = stmtOpSpec 32 MemReadWrite    winAll        pureEff    "exchange"     (certKeep (MkInstrProps pureEff IMemWrite IOwnNone True True llvmSync))
+opSpec OpArrayUpdate = stmtOpSpec 34 MemReadWrite    winAll        pureEff    "array_update" (certKeep (writeRow IOwnNone True))
+opSpec OpShuffle     = stmtOpSpec 35 MemEffectOnly   winAll        pureEff    "shuffle"      (certKeep (barrierRow False llvmPure))
 -- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
-opSpec OpDup         = stmtOpSpec 37 MemRcOnly       winPostMemory pureEff    "dup"          (writeRow IOwnBorrowRC False) okKeepP
+opSpec OpDup         = stmtOpSpec 37 MemRcOnly       winPostMemory pureEff    "dup"          (certKeep (writeRow IOwnBorrowRC False))
 -- Release changes ownership even when no value is returned.
-opSpec OpDrop        = stmtOpSpec 38 MemWrite        winPostMemory allEffects "drop"         (MkInstrProps allEffects IMemWrite IOwnBorrowRC True True llvmWrite) okKeepP
-opSpec OpIsUnique    = stmtOpSpec 39 MemReadMut      winPostMemory pureEff    "is_unique"    (MkInstrProps pureEff IMemRead IOwnBorrowRC False False llvmPure) okPureP
-opSpec OpReset       = stmtOpSpec 40 MemReadWrite    winPostMemory pureEff    "reset"        (writeRow IOwnReuse True) okKeepP
-opSpec OpReuse       = stmtOpSpec 41 MemAllocWrite   winPostMemory pureEff    "reuse"        (writeRow IOwnReuse True) okKeepP
-opSpec OpHole        = stmtOpSpec 42 MemFull         winPostTRMC   pureEff    "hole"         (holeProps HoleRoot) okKeepP
-opSpec OpFrameOp     = stmtOpSpec 43 MemReadWrite    winPostFrames pureEff    "frame_op"     (writeRow IOwnFrame True) okKeepP
+opSpec OpDrop        = stmtOpSpec 38 MemWrite        winPostMemory allEffects "drop"         (certKeep (MkInstrProps allEffects IMemWrite IOwnBorrowRC True True llvmWrite))
+opSpec OpIsUnique    = stmtOpSpec 39 MemReadMut      winPostMemory pureEff    "is_unique"    (certPure (MkInstrProps pureEff IMemRead IOwnBorrowRC False False llvmPure))
+opSpec OpReset       = stmtOpSpec 40 MemReadWrite    winPostMemory pureEff    "reset"        (certKeep (writeRow IOwnReuse True))
+opSpec OpReuse       = stmtOpSpec 41 MemAllocWrite   winPostMemory pureEff    "reuse"        (certKeep (writeRow IOwnReuse True))
+opSpec OpHole        = stmtOpSpec 42 MemFull         winPostTRMC   pureEff    "hole"         (certKeep (holeProps HoleRoot))
+opSpec OpFrameOp     = stmtOpSpec 43 MemReadWrite    winPostFrames pureEff    "frame_op"     (certKeep (writeRow IOwnFrame True))
 -- Group 6: Builtin or Rust call (1)
-opSpec OpExtCall     = stmtOpSpec 44 MemFull         winAll        allEffects "ext_call"     callRow okKeepP
+opSpec OpExtCall     = stmtOpSpec 44 MemFull         winAll        allEffects "ext_call"     (certKeep callRow)
 
 public export
 opCode : Op -> Bits8
