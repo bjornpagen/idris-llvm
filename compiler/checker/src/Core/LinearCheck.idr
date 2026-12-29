@@ -346,6 +346,27 @@ rebuildApp OpenElab hd [] = hd
 rebuildApp OpenElab hd ((afc, a) :: rest) = rebuildApp OpenElab (App afc hd a) rest
 rebuildApp (FinalAdmit _) _ _ = ()
 
+outBind : (m : CheckMode out obs) -> FC -> (x : Name) -> Binder (Term vars) -> out (x :: vars) -> out vars
+outBind OpenElab fc x b sc = Bind fc x b sc
+outBind (FinalAdmit _) _ _ _ _ = ()
+
+outAs : (m : CheckMode out obs) -> FC -> UseSide -> out vars -> out vars -> out vars
+outAs OpenElab fc s a p = As fc s a p
+outAs (FinalAdmit _) _ _ _ _ = ()
+
+outDelayed : (m : CheckMode out obs) -> FC -> LazyReason -> out vars -> out vars
+outDelayed OpenElab fc r ty = TDelayed fc r ty
+outDelayed (FinalAdmit _) _ _ _ _ = ()
+
+outForce : (m : CheckMode out obs) -> FC -> LazyReason -> out vars -> out vars
+outForce OpenElab fc r v = TForce fc r v
+outForce (FinalAdmit _) _ _ _ _ = ()
+
+bindUses : (m : CheckMode out obs) -> Maybe (Binder (Term vars)) -> Usage vars -> Usage vars -> Usage vars
+bindUses OpenElab _ usedb usedOut = interleave usedb usedOut
+bindUses (FinalAdmit _) Nothing _ _ = []
+bindUses (FinalAdmit _) (Just _) usedb usedOut = interleave usedb usedOut
+
 checkUseMode : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                CheckMode out obs -> FC -> Name ->
                (binderRig, rig, used : RigCount) -> Var vars ->
@@ -396,7 +417,41 @@ codomain : {auto c : Ref Ctxt Defs} -> Reading result -> Defs ->
 codomain CountUses _ _ _ _ = pure ()
 codomain InferType defs envΓ sc arg = glueBack envΓ <$> applyScope defs sc (toClosure defaultOpts envΓ arg)
 
+bindResult : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
+             (need : Reading result) -> FC -> Env Term vars -> (x : Name) ->
+             Maybe (Binder (Term vars)) -> result (x :: vars) -> Core (result vars)
+bindResult CountUses _ _ _ _ _ = pure ()
+bindResult InferType fc _ _ Nothing _ = pure (gType fc (MN (known Ktop) 0))
+bindResult InferType fc envΓ x (Just tb) sct = gnf envΓ . Bind fc x tb <$> getTerm sct
+
+delayResult : {vars : Scope} -> {auto c : Ref Ctxt Defs} ->
+              (need : Reading result) -> FC -> LazyReason -> Env Term vars ->
+              Glued vars -> Core (result vars)
+delayResult CountUses _ _ _ _ = pure ()
+delayResult InferType fc r envΓ gty = gnf envΓ . TDelayed fc r <$> getTerm gty
+
+forceMetaResult : {vars : Scope} ->
+                  (m : CheckMode out obs) -> (need : Reading result) ->
+                  FC -> LazyReason -> RigCount -> out vars -> Usage vars ->
+                  Core (out vars, result vars, Usage vars, obs)
+forceMetaResult OpenElab need fc r rig valOut u =
+  if isErased rig
+     then pure (TForce fc r valOut, observed need (gErased fc), u, ())
+     else throw (GenericMsg fc "Not a delayed type")
+forceMetaResult (FinalAdmit _) _ fc _ _ _ _ = throw (GenericMsg fc "Not a delayed type")
+
 mutual
+  checkSpineArg : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                  (m : CheckMode out obs) -> RigCount -> RigCount -> Env Term vars ->
+                  Closure vars -> Term vars -> Core (out vars, Term vars, Usage vars, obs)
+  checkSpineArg OpenElab rig q envΓ _ arg =
+    if isErased rig
+       then do a' <- erasedArg envΓ arg; pure (a', a', [], ())
+       else do (a', au) <- usedArg (q |*| rig) envΓ arg; pure (a', a', au, ())
+  checkSpineArg m@(FinalAdmit _) rig q envΓ dom arg = do
+    (au, ao) <- checkCore m Z (rig |*| q) envΓ arg (GlueClosure envΓ dom)
+    pure ((), arg, au, ao)
+
   elimSpine : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
               (m : CheckMode out obs) -> (need : Reading result) ->
               RigCount -> Env Term vars -> FC -> Glued vars -> List (FC, Term vars) ->
@@ -408,14 +463,7 @@ mutual
     chargeWork defs.gamma.sessionTrace { spineTraversals $= S }
     case undotQTT !(getNF gty) of
       NBind _ _ (Pi _ q _ dom) sc => do
-        (aOut, aOrig, aUses, aObs) <- case m of
-          OpenElab =>
-            if isErased rig
-               then do a' <- erasedArg envΓ arg; pure (a', a', [], ())
-               else do (a', au) <- usedArg (q |*| rig) envΓ arg; pure (a', a', au, ())
-          FinalAdmit _ => do
-            (au, ao) <- checkCore m Z (rig |*| q) envΓ arg (GlueClosure envΓ dom)
-            pure ((), arg, au, ao)
+        (aOut, aOrig, aUses, aObs) <- checkSpineArg m rig q envΓ dom arg
         defs' <- get Ctxt
         case rest of
           [] => do res <- codomain need defs' envΓ sc aOrig
@@ -480,6 +528,31 @@ mutual
         let b' = mk lfc (letQuantity envΓ q valUses) (fromOut m v' val) tTm
         pure (b', scRig, envΓ, Just b', valUses, joinObs m oT oV)
 
+  checkBindScope : {vars : Scope} -> {x : Name} ->
+                   {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                   (m : CheckMode out obs) -> (need : Reading result) ->
+                   FC -> RigCount -> Env Term (x :: vars) ->
+                   Maybe (Binder (Term vars)) -> Term (x :: vars) ->
+                   Core (out (x :: vars), result (x :: vars), Usage (x :: vars), obs)
+  checkBindScope OpenElab need fc scRig bodyEnv Nothing sc = do
+    (sc', _, u, ()) <- synthCore OpenElab CountUses scRig bodyEnv sc
+    pure (sc', observed need (gType fc (MN (known Ktop) 0)), u, ())
+  checkBindScope OpenElab need _ scRig bodyEnv (Just _) sc =
+    synthCore OpenElab need scRig bodyEnv sc
+  checkBindScope m@(FinalAdmit _) need fc scRig bodyEnv Nothing sc = do
+    (u, o) <- checkCore m Z scRig bodyEnv sc (gType fc (MN (known Ktop) 0))
+    pure ((), observed need (gType fc (MN (known Ktop) 0)), u, o)
+  checkBindScope m@(FinalAdmit _) need _ scRig bodyEnv (Just _) sc =
+    synthCore m need scRig bodyEnv sc
+
+  checkAsSide : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                (m : CheckMode out obs) -> RigCount -> Env Term vars -> Term vars ->
+                Core (out vars, obs)
+  checkAsSide OpenElab rig envΓ as = do (a', _) <- usedArg rig envΓ as; pure (a', ())
+  checkAsSide m@(FinalAdmit _) _ envΓ as = do
+    ((), _, _, o) <- synthCore m CountUses erased envΓ as
+    pure ((), o)
+
   synthCore : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
               (m : CheckMode out obs) -> (need : Reading result) ->
               RigCount -> Env Term vars -> Term vars ->
@@ -488,63 +561,51 @@ mutual
     let MkBinderTail same shift b _ = getBinderTail prf envΓ
     uses <- localUses prf fc (multiplicity b) rig
     pure (outTerm m tm, observed need (GlueTail same shift envΓ (binderType b)), uses, noObs m)
-  synthCore m need rig envΓ tm@(Ref fc nt fn) = do
+  synthCore OpenElab need rig envΓ tm@(Ref fc nt fn) = do
+    Nothing <- unlisted nt fn | Just sol => synthCore OpenElab need rig envΓ (embed sol)
+    logC "quantity" 15 $ pure "synth Ref \{show nt} \{show !(toFullNames fn)}"
+    ty <- lcheckDef fc rig fn
+    pure (tm, observed need (GlueClosed envΓ [] ty), [], ())
+  synthCore m@(FinalAdmit _) need rig envΓ (Ref fc nt fn) = do
     Nothing <- unlisted nt fn | Just sol => synthCore m need rig envΓ (embed sol)
-    case m of
-      OpenElab => do
-        logC "quantity" 15 $ pure "synth Ref \{show nt} \{show !(toFullNames fn)}"
-        ty <- lcheckDef fc rig fn
-        pure (tm, observed need (GlueClosed envΓ [] ty), [], ())
-      FinalAdmit _ => do
-        Just gdef <- lookupCtxtExact fn (gamma !(get Ctxt)) | Nothing => throw (UndefinedName fc fn)
-        when (gdef.multiplicity < rig) $ throw (LinearMisuse fc !(getFullName fn) gdef.multiplicity rig)
-        pure ((), observed need (GlueClosed envΓ [] gdef.type), [], [])
-  synthCore m need rig envΓ (Meta fc n idx args) = case m of
-    OpenElab => do
-      defs <- get Ctxt
-      Just gdef <- lookupCtxtExact (Resolved idx) (gamma defs) | _ => throw (UndefinedName fc n)
-      solution <- metaSolution (definition gdef)
-      let elsewhere = case gdef.type of { Erased {} => solution; _ => Nothing }
-      logC "quantity" 10 $ do
-        def <- case definition gdef of
-          PMDef _ _ body => walkTree body (\leaf, tree => case tree of
-            STerm _ x => show <$> (toFullNames =<< leafTerm leaf x)
-            _ => pure "")
-          _ => pure ""
-        pure (show rig ++ ": " ++ show n ++ " " ++ show fc ++ "\n" ++ show def)
-      case branchZero elsewhere solution rig of
-        Just fn => synthCore OpenElab need rig envΓ (expandMeta fc fn args)
-        Nothing =>
-          if (case definition gdef of { Hole {} => True; _ => isErased rig })
-             then do args' <- traverse (erasedArg envΓ) args
-                     case gdef.type of
-                          Erased {} => pure ()
-                          mty => ignore $ applyPiArgs fc defs envΓ !(nfClosed defs envΓ mty) args'
-                     pure (Meta fc n idx args', observed need (GlueClosed envΓ args' gdef.type), [], ())
-             else do (outs, res, uses, ()) <- elimSpine OpenElab need rig envΓ fc (GlueClosed envΓ [] gdef.type) (map (fc,) args)
-                     pure (Meta fc n idx (map snd outs), res, uses, ())
-    FinalAdmit visiting => do
-      when (isJust (IntMap.lookup idx visiting)) $
-        throw (GenericMsg fc ("Cyclic metavariable reference: " ++ show n))
-      Just gdef <- lookupCtxtExact (Resolved idx) (gamma !(get Ctxt)) | Nothing => throw (UndefinedName fc n)
-      let argRig = case definition gdef of { Hole {} => erased; _ => rig }
-      (_, res, uses, obs) <- elimSpine (FinalAdmit (IntMap.insert idx () visiting)) need argRig envΓ fc
-                                       (GlueClosed envΓ [] gdef.type) (map (fc,) args)
-      pure ((), res, uses, obs)
+    Just gdef <- lookupCtxtExact fn (gamma !(get Ctxt)) | Nothing => throw (UndefinedName fc fn)
+    when (gdef.multiplicity < rig) $ throw (LinearMisuse fc !(getFullName fn) gdef.multiplicity rig)
+    pure ((), observed need (GlueClosed envΓ [] gdef.type), [], [])
+  synthCore OpenElab need rig envΓ (Meta fc n idx args) = do
+    defs <- get Ctxt
+    Just gdef <- lookupCtxtExact (Resolved idx) (gamma defs) | _ => throw (UndefinedName fc n)
+    solution <- metaSolution (definition gdef)
+    let elsewhere = case gdef.type of { Erased {} => solution; _ => Nothing }
+    logC "quantity" 10 $ do
+      def <- case definition gdef of
+        PMDef _ _ body => walkTree body (\leaf, tree => case tree of
+          STerm _ x => show <$> (toFullNames =<< leafTerm leaf x)
+          _ => pure "")
+        _ => pure ""
+      pure (show rig ++ ": " ++ show n ++ " " ++ show fc ++ "\n" ++ show def)
+    case branchZero elsewhere solution rig of
+      Just fn => synthCore OpenElab need rig envΓ (expandMeta fc fn args)
+      Nothing =>
+        if (case definition gdef of { Hole {} => True; _ => isErased rig })
+           then do args' <- traverse (erasedArg envΓ) args
+                   case gdef.type of
+                        Erased {} => pure ()
+                        mty => ignore $ applyPiArgs fc defs envΓ !(nfClosed defs envΓ mty) args'
+                   pure (Meta fc n idx args', observed need (GlueClosed envΓ args' gdef.type), [], ())
+           else do (outs, res, uses, ()) <- elimSpine OpenElab need rig envΓ fc (GlueClosed envΓ [] gdef.type) (map (fc,) args)
+                   pure (Meta fc n idx (map snd outs), res, uses, ())
+  synthCore (FinalAdmit visiting) need rig envΓ (Meta fc n idx args) = do
+    when (isJust (IntMap.lookup idx visiting)) $
+      throw (GenericMsg fc ("Cyclic metavariable reference: " ++ show n))
+    Just gdef <- lookupCtxtExact (Resolved idx) (gamma !(get Ctxt)) | Nothing => throw (UndefinedName fc n)
+    let argRig = case definition gdef of { Hole {} => erased; _ => rig }
+    (_, res, uses, obs) <- elimSpine (FinalAdmit (IntMap.insert idx () visiting)) need argRig envΓ fc
+                                     (GlueClosed envΓ [] gdef.type) (map (fc,) args)
+    pure ((), res, uses, obs)
   synthCore m need rig envΓ (Bind fc x b sc) = do
     (b', scRig, env0, wrapTy, usedb, obsB) <- checkBinder m rig envΓ b
-    let bodyEnv = b' :: env0
-    (scOut, sct, usedsc, obsSc) <- case m of
-      OpenElab => case wrapTy of
-        Nothing => do
-          (sc', _, u, ()) <- synthCore OpenElab CountUses scRig bodyEnv sc
-          pure (sc', observed need (gType fc (MN (known Ktop) 0)), u, ())
-        Just _ => synthCore OpenElab need scRig bodyEnv sc
-      FinalAdmit _ => case wrapTy of
-        Nothing => do
-          (u, o) <- checkCore m Z scRig bodyEnv sc (gType fc (MN (known Ktop) 0))
-          pure ((), observed need (gType fc (MN (known Ktop) 0)), u, o)
-        Just _ => synthCore m need scRig bodyEnv sc
+    let bodyEnv = extend x b' env0
+    (scOut, sct, usedsc, obsSc) <- checkBindScope m need fc scRig bodyEnv wrapTy sc
     let (usedIn, usedOut) = closeScope usedsc
     let doCheck = case (m, b') of
                        (FinalAdmit _, PVar {}) => False
@@ -554,16 +615,9 @@ mutual
     when doCheck $
       ignore $ checkUseMode m fc x (multiplicity b') scRig usedIn first bodyEnv usedsc
                             (map weaken (getErased env0)) (fromOut m scOut sc) False
-    res <- case need of
-      CountUses => pure ()
-      InferType => case wrapTy of
-        Nothing => pure (gType fc (MN (known Ktop) 0))
-        Just tb => gnf envΓ . Bind fc x tb <$> getTerm sct
-    let uses = case m of
-      OpenElab => interleave usedb usedOut
-      FinalAdmit _ => case wrapTy of { Nothing => []; Just _ => interleave usedb usedOut }
-    pure (case m of { OpenElab => Bind fc x b' scOut; FinalAdmit _ => () },
-          res, uses, joinObs m obsB obsSc)
+    res <- bindResult need fc envΓ x wrapTy sct
+    let uses = bindUses m wrapTy usedb usedOut
+    pure (outBind m fc x b' scOut, res, uses, joinObs m obsB obsSc)
   synthCore m need rig envΓ tm@(App fc _ _) = do
     let (hd, args) = unwindApp [] tm
     case hd of
@@ -578,39 +632,31 @@ mutual
         (outs, res, spUses, spObs) <- elimSpine m need rig envΓ fc ghd args
         pure (rebuildApp m hdOut outs, res, interleave hdUses spUses, joinObs m hdObs spObs)
   synthCore m need rig envΓ (As fc s as pat) = do
-    (asOut, asObs) <- case m of
-      OpenElab => do (a', _) <- usedArg rig envΓ as; pure (a', ())
-      FinalAdmit _ => do ((), _, _, o) <- synthCore m CountUses erased envΓ as; pure ((), o)
+    (asOut, asObs) <- checkAsSide m rig envΓ as
     (patOut, pty, u, pObs) <- synthCore m need rig envΓ pat
-    let tm' = case m of { OpenElab => As fc s asOut patOut; FinalAdmit _ => () }
-    pure (tm', pty, u, joinObs m asObs pObs)
+    pure (outAs m fc s asOut patOut, pty, u, joinObs m asObs pObs)
   synthCore m need rig envΓ (TDelayed fc r ty) = do
     (tyOut, u, obs) <- checkSub m rig envΓ ty (gType fc (MN (known Ktop) 0))
-    pure (case m of { OpenElab => TDelayed fc r tyOut; FinalAdmit _ => () },
+    pure (outDelayed m fc r tyOut,
           observed need (gType fc (MN (known Ktop) 0)), u, obs)
-  synthCore m need rig envΓ (TDelay fc d ty val) = case m of
-    OpenElab => do
-      ty' <- erasedArg envΓ ty
-      (val', gty, u, ()) <- synthCore OpenElab need rig envΓ val
-      res <- case need of { CountUses => pure (); InferType => gnf envΓ . TDelayed fc d.reason <$> getTerm gty }
-      pure (TDelay fc d ty' val', res, u, ())
-    FinalAdmit _ => do
-      (_, tyObs) <- checkCore m Z erased envΓ ty (gType fc (MN (known Ktop) 0))
-      (u, valObs) <- checkCore m Z rig envΓ val (gnf envΓ ty)
-      pure ((), observed need (gnf envΓ (TDelayed fc d.reason ty)), u, tyObs ++ valObs)
+  synthCore OpenElab need rig envΓ (TDelay fc d ty val) = do
+    ty' <- erasedArg envΓ ty
+    (val', gty, u, ()) <- synthCore OpenElab need rig envΓ val
+    res <- delayResult need fc d.reason envΓ gty
+    pure (TDelay fc d ty' val', res, u, ())
+  synthCore m@(FinalAdmit _) need rig envΓ (TDelay fc d ty val) = do
+    (_, tyObs) <- checkCore m Z erased envΓ ty (gType fc (MN (known Ktop) 0))
+    (u, valObs) <- checkCore m Z rig envΓ val (gnf envΓ ty)
+    pure ((), observed need (gnf envΓ (TDelayed fc d.reason ty)), u, tyObs ++ valObs)
   synthCore m need rig envΓ (TForce fc r val) = do
     (valOut, gty, u, obs) <- synthCore m InferType rig envΓ val
     case undotQTT !(getNF gty) of
       NDelayed _ r' narg =>
         if compatible r r'
-           then pure (case m of { OpenElab => TForce fc r valOut; FinalAdmit _ => () },
+           then pure (outForce m fc r valOut,
                       observed need (glueBack envΓ narg), u, obs)
            else throw (GenericMsg fc "Incompatible lazy reason in force")
-      NApp _ (NMeta {}) _ => case m of
-        OpenElab => if isErased rig
-                       then pure (TForce fc r valOut, observed need (gErased fc), u, ())
-                       else throw (GenericMsg fc "Not a delayed type")
-        FinalAdmit _ => throw (GenericMsg fc "Not a delayed type")
+      NApp _ (NMeta {}) _ => forceMetaResult m need fc r rig valOut u
       _ => throw (GenericMsg fc "Not a delayed type")
   synthCore m need _ envΓ tm@(PrimVal fc c) = pure (outTerm m tm, observed need (gnf envΓ (primValType fc c)), [], noObs m)
   synthCore m need _ _ tm@(TType fc _) = pure (outTerm m tm, observed need (gType fc (MN (known Ktop) 0)), [], noObs m)
@@ -628,7 +674,7 @@ mutual
     (_, tyObs) <- checkCore m Z erased envΓ ty (gType lfc (MN (known Ktop) 0))
     (valUses, valObs) <- checkCore m Z (rig |*| evaluatedOnce q) envΓ val (gnf envΓ ty)
     let letQ = letQuantity envΓ q valUses
-    let bEnv = mk lfc letQ val ty :: envΓ
+    let bEnv = extend x (mk lfc letQ val ty) envΓ
     let (affine, innerAmb) = case ambient of { S k => (True, k); Z => (False, Z) }
     bodyExp <- weakenGlued bEnv exp
     (scUses, scObs) <- checkCore m innerAmb rig bEnv sc bodyExp
@@ -655,14 +701,14 @@ mutual
       GlueTerm _ (Bind _ _ (Pi _ pq _ pdom) psc) => do
         when (q /= pq) $ throw (LinearMisuse lfc x pq q)
         dObs <- checkDom defs dom (gnf envΓ pdom)
-        let bEnv = Lam lfc q info (case dom of { Erased _ Placeholder => pdom; _ => dom }) :: env0
+        let bEnv = extend x (Lam lfc q info (case dom of { Erased _ Placeholder => pdom; _ => dom })) env0
         pure (pq, dObs, bEnv, GlueTerm bEnv (compatTerm (Ext Pre) psc))
       _ => case undotQTT !(getNF exp) of
         NBind _ _ (Pi _ pq _ pdom) psc => do
           when (q /= pq) $ throw (LinearMisuse lfc x pq q)
           dObs <- checkDom defs dom (GlueClosure envΓ pdom)
           pdomTm <- quoteType defs envΓ pdom
-          let bEnv = Lam lfc q info (case dom of { Erased _ Placeholder => pdomTm; _ => dom }) :: env0
+          let bEnv = extend x (Lam lfc q info (case dom of { Erased _ Placeholder => pdomTm; _ => dom })) env0
           xn <- genVarName (known Kx)
           scTm <- quoteType defs envΓ !(applyScope defs psc (toClosure defaultOpts envΓ (Ref lfc Bound xn)))
           pure (pq, dObs, bEnv, GlueTerm bEnv (refsToLocals (Add x xn None) scTm))
