@@ -201,17 +201,22 @@ writeTTCFile b (MkScratch scratch) file_in
            toBuf {b} (rewritenames file)
            toBuf {b} (primnames file)
 
+||| Read the dependency names in the same context that will open the body.
+export
+decodeImage : Ref Interned Idents -> VerifiedBytes ttcVersion -> Core (CheckedTTC TTCHead ModuleFile)
+decodeImage idents image = decodeTTC image $ \b =>
+           do treq <- fromBuf {a = TotalReq} {ids = noFileTables}
+              key <- getDigest
+              warned <- fromBuf {ids = noFileTables}
+              MkTTCHead key treq warned <$> readDepDigests {ids = idents}
+
 ||| A file read whole and checked. Its body is read where it is first needed
 ||| (`moduleFile`), so a file only its key is asked of costs its head.
 export
 openTTC : Ref Interned Idents -> TTCSource -> Core (CheckedTTC TTCHead ModuleFile)
 openTTC idents src
     = do raw <- bytesOf src
-         checkTTC ttcVersion (sourcePath src) raw $ \b =>
-           do treq <- fromBuf {a = TotalReq} {ids = noFileTables}
-              key <- getDigest
-              warned <- fromBuf {ids = noFileTables}
-              MkTTCHead key treq warned <$> readDepDigests {ids = idents}
+         decodeImage idents !(checkTTC ttcVersion (sourcePath src) raw)
   where
     bytesOf : TTCSource -> Core Binary
     bytesOf (InSession _ image) = pure image

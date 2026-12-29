@@ -76,6 +76,7 @@ public export
 data ReuseDenial
   = DeniedRootGoals
   | DeniedRootDecls
+  | DeniedReadsNeeded
   | DeniedWarningsNeeded ReuseHitSource
   | DeniedOverlaySkipsDisk
   | DeniedNoArtifact
@@ -89,6 +90,7 @@ export
 Show ReuseDenial where
   show DeniedRootGoals               = "root_goals"
   show DeniedRootDecls               = "root_decls"
+  show DeniedReadsNeeded             = "reads_needed"
   show (DeniedWarningsNeeded src)    = "warnings_needed_" ++ show src
   show DeniedOverlaySkipsDisk        = "overlay_skips_disk"
   show DeniedNoArtifact              = "no_artifact"

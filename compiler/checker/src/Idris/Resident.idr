@@ -12,7 +12,6 @@
 ||| - A module whose imports are not known counts as affected by every change.
 module Idris.Resident
 
-import Core.Name.Ident
 import Core.Context
 import Core.Context.Context
 import Core.Binary
@@ -234,6 +233,7 @@ data ResidentError
   = ErrUnknownProject Bits64
   | ErrUnknownView Bits64
   | ErrNotViewOwner Bits64 Bits64
+  | ErrForeignCheck Bits64
   | ErrCapacityExceeded String
   | ErrInvalidEdit String
   | ErrStaleEpoch Bits64 Bits64
@@ -247,6 +247,7 @@ Show ResidentError where
   show (ErrUnknownProject p)      = "unknown project " ++ show p
   show (ErrUnknownView v)         = "unknown view " ++ show v
   show (ErrNotViewOwner v tok)    = "view " ++ show v ++ " owned by another session (token " ++ show tok ++ ")"
+  show (ErrForeignCheck v)        = "check for view " ++ show v ++ " belongs to another service"
   show (ErrCapacityExceeded msg)  = "resident capacity exceeded: " ++ msg
   show (ErrInvalidEdit msg)       = "invalid edit batch: " ++ msg
   show (ErrStaleEpoch got want)   = "stale epoch " ++ show got ++ " (live=" ++ show want ++ ")"
@@ -328,7 +329,6 @@ record RetainedStats where
 
 record ProjectState where
   constructor MkProjectState
-  names       : Ref Interned Idents
   projectId   : Bits64
   workDir     : String
   sourceDir   : Maybe String
@@ -388,7 +388,6 @@ record ViewState where
 record ResidentState where
   constructor MkResidentState
   identity : ContextWorld
-  names       : Ref Interned Idents
   limits      : ResidentLimits
   nextId      : Bits64
   tick        : Bits64
@@ -551,9 +550,8 @@ snapshotWithObs base obs = toHex <$> hashOrThrow "Resident.snapshotWithObs" (\h 
 export
 newResidentService : HasIO io => ResidentLimits -> io ResidentService
 newResidentService lim = liftIO $ do
-  names <- newIORef !seededSession
   cell <- newIORef False
-  MkResidentService <$> newIORef (MkResidentState (newContextWorld 0 cell) (MkRef names) lim 1 1 SortedMap.empty SortedMap.empty [] SortedMap.empty 0 0 0 0)
+  MkResidentService <$> newIORef (MkResidentState (newContextWorld 0 cell) lim 1 1 SortedMap.empty SortedMap.empty [] SortedMap.empty 0 0 0 0)
 
 evictOneOldest : ResidentState -> ResidentState
 evictOneOldest st = case SortedMap.toList st.cache of
@@ -650,7 +648,7 @@ withProjectCtxt : ProjectState ->
 withProjectCtxt proj k = do
   let scope = proj.trustScope
   home <- getWorkingDir
-  c <- newRef Ctxt !(initDefsIn proj.names)
+  c <- newRef Ctxt !initDefs
   s <- newRef Syn initSyntax
   o <- newRef ROpts (Idris.REPL.Opts.defaultOpts NoneLvl)
   let inside = do
@@ -708,7 +706,8 @@ verifyFresh proj overlays deleted inputs = catch (withProjectCtxt proj $ do
           pure (curDig == oldDig)
 
     checkInstalled : {auto c : Ref Ctxt Defs} -> (ModuleIdent, Found, Digest) -> Core Bool
-    checkInstalled (modId, oldFound, oldDig) = do
+    checkInstalled (prior, oldFound, oldDig) = do
+      modId <- localModuleName prior
       Nothing <- localShadowReason overlays deleted modId | Just _ => pure False
       defs <- get Ctxt
       num <- moduleNumber defs.files modId
@@ -720,15 +719,24 @@ verifyFresh proj overlays deleted inputs = catch (withProjectCtxt proj $ do
     recheck : {auto c : Ref Ctxt Defs} -> SnapshotRead -> Core Bool
     recheck (SawLocal ident path dig) = checkLocal (ident, path, dig)
     recheck (AbsentLocal ident) = (not . isJust) <$> projectSource ident
-    recheck (AbsentPackage ident) = do
+    recheck (UnreadableLocal path expected) = do
+      Left err <- coreLift (sourceFromFile path) | Right _ => pure False
+      pure (expected == err)
+    recheck (ShadowedLocal ident old) = (== Just old) <$> projectSource ident
+    recheck (RejectedPackage prior expected) = do
+      ident <- localModuleName prior
       Nothing <- localShadowReason overlays deleted ident | Just _ => pure False
       defs <- get Ctxt
       n <- moduleNumber defs.files ident
-      catch (do _ <- installedFile EmptyFC ident n; pure False)
-            (\err => case err of
-               ModuleNotFound _ _ => pure True
-               _ => pure False)
-    recheck (SawPackage ident origin digest) = do
+      catch (do cf <- installedFile EmptyFC ident n
+                _ <- openTTC defs.gamma.idents cf.file
+                pure False)
+            (\err => pure $ case (expected, err) of
+               (ModuleNotFound _ _, ModuleNotFound _ _) => True
+               (GenericMsg _ a, GenericMsg _ b) => a == b
+               _ => expected == err)
+    recheck (SawPackage prior origin digest) = do
+      ident <- localModuleName prior
       Nothing <- localShadowReason overlays deleted ident | Just _ => pure False
       defs <- get Ctxt
       n <- moduleNumber defs.files ident
@@ -760,7 +768,7 @@ projectOpen (MkResidentService ref) workDir sourceDir prefixDir pkgDirs scope ro
                                      ", compiler expects " ++ show ttcVersion)))
     else do
       st <- readIORef ref
-      let new = MkProjectState st.names st.nextId workDir sourceDir prefixDir pkgDirs scope roots
+      let new = MkProjectState st.nextId workDir sourceDir prefixDir pkgDirs scope roots
           pid = maybe st.nextId projectId (find ((== projectKey new) . projectKey) (SortedMap.values st.projects))
           projects' = SortedMap.insert pid ({ projectId := pid } new) st.projects
       if length (SortedMap.toList projects') > st.limits.maxProjects
@@ -981,7 +989,7 @@ prepareCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
         let snap = MkSourceSnapshot (SortedMap.fromList ovList) (SortedSet.fromList delList) Nothing
         files <- (.files) <$> get Ctxt
         update Files @{files} { snapshotReads := Just [] }
-        res <- catch (Right <$> checkSnapshot snap PublishSessionOnly (MkObservableNeeds Nothing False True True) memHooks Nothing rootMods)
+        res <- catch (Right <$> checkSnapshot snap PublishSessionOnly (MkObservableNeeds Nothing False True False) memHooks Nothing rootMods)
                      (\err => do
                         let errs = flattenErrors err
                         diags <- for errs (\e => mkDiag proj.workDir DiagError (fromMaybe EmptyFC (getErrorLoc e)) <$> Idris.Error.errorText e)
@@ -1017,8 +1025,8 @@ commitCheck svc expEpoch (MkPendingCheck owner vid issued pGen pRev pExpected wo
     let (mWid, reportStats) = case work of
           CancelledBefore wid => (Just wid, emptyCheckStats)
           Computed wid _ stats => (wid, stats)
-    own <- sameContextWorld st.identity owner
-    if not own || vw.epoch /= expEpoch || issued /= expEpoch then do
+    True <- sameContextWorld st.identity owner | False => pure (Left (ErrForeignCheck vid))
+    if vw.epoch /= expEpoch || issued /= expEpoch then do
       coreLift (writeIORef ref ({ fencedStale $= S } st))
       pure (Left (ErrStaleEpoch expEpoch vw.epoch))
     -- 2. Strict generation/revision/snapshot fence (before any disk probe or waiter clearing!)

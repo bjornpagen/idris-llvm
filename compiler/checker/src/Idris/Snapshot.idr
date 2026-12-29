@@ -85,18 +85,17 @@ singleOverlaySnapshot : ModuleIdent -> String -> SourceBuf -> Maybe String -> So
 singleOverlaySnapshot ident path sb nk =
   MkSourceSnapshot (SortedMap.singleton ident (path, sb)) SortedSet.empty nk
 
-||| An immutable, already-verified checked TTC image cached in memory for
-||| resident reuse. Stores `CheckedTTC` directly so hits never re-hash bytes,
-||| and retains `warnings` so warning-bearing modules stay reusable.
+||| Only the checked bytes cross sessions. A name in a warning location is
+||| re-interned on delivery. Definition reads refer to one context's slots.
 public export
 record CachedImage where
   constructor MkCachedImage
-  sourcePath : String
-  rawBytes   : Binary
-  verified   : CheckedTTC TTCHead ModuleFile
-  byteSize   : Nat
+  image      : VerifiedBytes ttcVersion
   warnings   : List (FC, String)
-  reads      : List QueryRead
+
+export
+(.byteSize) : CachedImage -> Nat
+(.byteSize) img = cast (wholeImage img.image).used
 
 ||| Explicit lookup/insert hooks for a resident session's bounded image cache.
 public export
@@ -592,9 +591,9 @@ resolveSnapshotSource snap declaredPath ident =
               sawInput (!(get Ctxt)).files (AbsentLocal ident)
               pure AbsentLocally
             Just p => do
-              Right sb <- coreLift (sourceFromFile p)
-                | Left err => throw (FileErr p err)
               files <- (.files) <$> get Ctxt
+              Right sb <- coreLift (sourceFromFile p)
+                | Left err => sawInput files (UnreadableLocal p err) *> throw (FileErr p err)
               when (isJust (!(get Files @{files})).snapshotReads) $ do
                 dig <- hashSourceBuf p sb
                 sawInput files (SawLocal ident p dig)
@@ -662,6 +661,7 @@ snapshotShadowCheck snap ident =
         then pure (Just ("module " ++ show ident ++ " was deleted/tombstoned"))
         else do
           Just p <- projectSource ident | Nothing => pure Nothing
+          sawInput (!(get Ctxt)).files (ShadowedLocal ident p)
           pure (Just ("shadowed by local source " ++ p))
 
 -- The same settlement table contains finished sources and the installed
@@ -701,7 +701,14 @@ computeReadyWaves mods =
              in peel k localSet done' rest (map (.modIdent) ready :: acc)
 
 Hit : Type
-Hit = (TTCSource, CheckedTTC TTCHead ModuleFile, List (FC, String), List QueryRead, CheckStats)
+Hit = (TTCSource, CheckedTTC TTCHead ModuleFile, List (FC, String), CheckStats)
+
+localWarning : {auto c : Ref Ctxt Defs} -> (FC, String) -> Core (FC, String)
+localWarning (MkFC (PhysicalIdrSrc m) a b, msg) =
+  pure (MkFC (PhysicalIdrSrc !(localModuleName m)) a b, msg)
+localWarning (MkVirtualFC (PhysicalIdrSrc m) a b, msg) =
+  pure (MkVirtualFC (PhysicalIdrSrc !(localModuleName m)) a b, msg)
+localWarning other = pure other
 
 -- Strict policy separation:
 -- - `PublishSessionOnly` consults only the in-memory `Verified` cache (zero
@@ -712,23 +719,26 @@ reuse : {auto c : Ref Ctxt Defs} -> PublishPolicy -> ObservableNeeds -> MemoryCa
 reuse policy obs cache root m key deps path st = do
   False <- pure (root && isJust obs.needGoals) | True => pure (MustElaborate DeniedRootGoals)
   False <- pure (root && obs.needDecls) | True => pure (MustElaborate DeniedRootDecls)
+  -- Query observations include slot revisions and must be made in this world.
+  False <- pure obs.needReads | True => pure (MustElaborate DeniedReadsNeeded)
   case policy of
     PublishSessionOnly =>
       case !(cache.lookupImage m.modIdent key) of
         Nothing => pure (MustElaborate DeniedNoArtifact)
         Just img => do
-          let file = img.verified
-              hd = ttcHead file
-              src = InSession img.sourcePath ({ loc := 0 } img.rawBytes)
+          file <- decodeImage (!(get Ctxt)).gamma.idents img.image
+          let hd = ttcHead file
+              src = InSession m.modFile (wholeImage img.image)
+          False <- pure (obs.needWarnings && hd.headHadWarnings && null img.warnings)
+            | True => pure (MustElaborate (DeniedWarningsNeeded HitMemory))
           if hd.headKey /= buildKeyDigest key
             then pure (MustElaborate (DeniedKeyMismatch HitMemory))
             else do
               when (hd.headDepDigests /= deps) $
                 throw (GenericMsg EmptyFC ("contradictory interface " ++ show m.modIdent ++
                                            ": matching build key with mismatched dependency digests"))
-              let ws = if obs.needWarnings then img.warnings else []
-                  rs = if obs.needReads then img.reads else []
-              pure (Reused HitMemory (src, file, ws, rs, { modulesReusedMem $= S } st))
+              ws <- if obs.needWarnings then traverse localWarning img.warnings else pure []
+              pure (Reused HitMemory (src, file, ws, { modulesReusedMem $= S } st))
     PublishDisk => do
       Just file <- verifyTTCSource (!(get Ctxt)).gamma.idents (OnDisk path)
         | Nothing => pure (MustElaborate DeniedNoArtifact)
@@ -741,7 +751,7 @@ reuse policy obs cache root m key deps path st = do
             when (hd.headDepDigests /= deps) $
               throw (GenericMsg EmptyFC ("contradictory interface " ++ show m.modIdent ++
                                          ": matching build key with mismatched dependency digests"))
-            pure (Reused HitDisk (OnDisk path, file, [], [], { modulesReusedDisk $= S } st))
+            pure (Reused HitDisk (OnDisk path, file, [], { modulesReusedDisk $= S } st))
 
 -- Collect the complete transitive producer closure from `ready`, checking
 -- every `headDepDigests` edge against `settled` and `images`.
@@ -1077,16 +1087,14 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
             , images $= IntMap.insert slot.number image
             , settled $= IntMap.insert slot.number (Just (buildKeyDigest bkey)) }
       outcome <- traceCore "checker.reuse" "checker" details $
-                   reuse policy obs memCache isRoot m bkey depDigs ttcFile st
+                   reuse policy ({ needReads := obs.needReads || isJust outerLog } obs) memCache isRoot m bkey depDigs ttcFile st
       case outcome of
-        Reused hitSrc (src, file, replayedWs, replayedReads, next) => do
+        Reused hitSrc (src, file, replayedWs, next) => do
           case hitSrc of
             HitMemory => chargeWork defs0.gamma.sessionTrace { modulesReusedMem $= S }
             HitDisk   => chargeWork defs0.gamma.sessionTrace { modulesReusedDisk $= S }
-          replayReadsTo outerLog replayedReads
           settle src file
-          let accReads' = if obs.needReads then (m.modIdent, replayedReads) :: accReads else accReads
-          stepMods outerLog rootSet (S num) totalLen ms decls (ws ++ replayedWs) next accReads'
+          stepMods outerLog rootSet (S num) totalLen ms decls (ws ++ replayedWs) next accReads
         MustElaborate why => do
           chargeWork defs0.gamma.sessionTrace { deniedReuse $= S }
           let stDenied = { deniedReuse $= ((m.modIdent, why) ::) } st
@@ -1131,8 +1139,9 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
                 PublishSessionOnly => do
                   img <- buildSessionTTC syn bkey depDigs hadWarns
                   let src = InSession m.modFile img
-                  verified <- traceCore "checker.ttc.verify" "checker" [] (openTTC defs0.gamma.idents src)
-                  memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img verified (cast img.used) told modReads)
+                  sealed <- traceCore "checker.ttc.verify" "checker" [] (checkTTC ttcVersion m.modFile img)
+                  verified <- decodeImage defs0.gamma.idents sealed
+                  memCache.storeImage m.modIdent bkey (MkCachedImage sealed told)
                   settle src verified
               chargeWork defs0.gamma.sessionTrace { modulesElaborated $= S }
               let accReads' = if obs.needReads then (m.modIdent, modReads) :: accReads else accReads

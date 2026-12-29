@@ -124,6 +124,17 @@ assertThrowsUnchanged label ids act = do
   require (label ++ ": solver state mutated on throw") (before == after)
 
 covering
+assertRollback : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                        String -> List Int -> Core a -> Core ()
+assertRollback label ids act = do
+  before <- snapshotSolver ids
+  threw <- catch (ignore act *> pure False) (\_ => pure True)
+  after <- snapshotSolver ids
+  require (label ++ ": unexpectedly succeeded") threw
+  require (label ++ ": rollback must restore values and advance epoch once")
+    (({ epochNum := before.epochNum + 1 } before) == after)
+
+covering
 inFreshWorld : ({auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core a) -> Core a
 inFreshWorld act = do
   defs0 <- initDefs
@@ -190,19 +201,6 @@ namespace QttOracle
   isTop _ = False
 
   mutual
-    checkSpine : {0 vs : Scope} -> List (Name, OTy) -> RigCount -> List (RigCount, OTy) ->
-                 OTy -> List (Term vs) -> Maybe (OTy, List RigCount)
-    checkSpine _ _ env fty [] = Just (fty, zeroUses (length env))
-    checkSpine ctx rig env (OTPi q dom cod) (a :: as) = do
-      au <- check ctx (rig |*| q) env a dom
-      (res, su) <- checkSpine ctx rig env cod as
-      Just (res, zipUses au su)
-    checkSpine _ _ _ _ _ = Nothing
-
-    unwind : {0 vs : Scope} -> List (Term vs) -> Term vs -> (Term vs, List (Term vs))
-    unwind acc (App _ f a) = unwind (a :: acc) f
-    unwind acc hd = (hd, acc)
-
     synth : {0 vs : Scope} -> List (Name, OTy) -> RigCount -> List (RigCount, OTy) ->
             Term vs -> Maybe (OTy, List RigCount)
     synth _ rig env (Local _ _ idx _) = do
@@ -227,11 +225,10 @@ namespace QttOracle
       case vty of
            OTDelay r' inner => if compatible r r' then Just (inner, u) else Nothing
            _ => Nothing
-    synth ctx rig env tm@(App _ _ _) = do
-      let (hd, args) = unwind [] tm
-      (hty, hu) <- synth ctx rig env hd
-      (res, su) <- checkSpine ctx rig env hty args
-      Just (res, zipUses hu su)
+    synth ctx rig env (App _ fn a) = do
+      (OTPi q dom res, hu) <- synth ctx rig env fn | _ => Nothing
+      au <- check ctx (rig |*| q) env a dom
+      Just (res, zipUses hu au)
     synth _ _ _ _ = Nothing
 
     check : {0 vs : Scope} -> List (Name, OTy) -> RigCount -> List (RigCount, OTy) ->
@@ -284,6 +281,77 @@ namespace QttOracle
     octx <- traverse (\(n, t) => (n,) <$> toOTy t) ctx
     oty <- toOTy ty
     checkAmbient octx rig amb [] rhs oty
+
+covering
+witnessTy : Name -> Term vs
+witnessTy = Ref EmptyFC (TyCon 0)
+
+covering
+worlds : Core ()
+worlds = do
+  -- 20. Two-world cross-world ticket replay (same numeric ID, same epoch, same Hole 0 Inference).
+  let strTy : ClosedTerm = PrimVal EmptyFC (PrT StringType)
+  (idW1, epW1, tW1) <- inFreshWorld $ do
+    nm1 <- intern "worldHole"
+    (hid1, htm1) <- newMeta EmptyFC top Env.empty (MN nm1 0) intTy (Hole 0 Inference) True
+    ep1 <- currentEpoch
+    Admitted t1 <- admitSolution Env.empty htm1 (PrimVal EmptyFC (I 3))
+      | Rejected msg => throw (InternalError ("world1 admit failed: " ++ msg))
+    pure (hid1, ep1, t1)
+  -- 20a. World 2: String vs Int at identical numeric ID and epoch.
+  inFreshWorld $ do
+    nm2 <- intern "worldHole"
+    (hid2, _) <- newMeta EmptyFC top Env.empty (MN nm2 0) strTy (Hole 0 Inference) True
+    ep2 <- currentEpoch
+    require "world2 numeric ID/epoch did not match world1" (hid2 == idW1 && ep2 == epW1)
+    assertLeftUnchanged "cross-world Int->String validateTicketGroup" [hid2] (validateTicketGroup Nothing [tW1])
+    assertLeftUnchanged "cross-world Int->String commitTicketGroup" [hid2] (commitTicketGroup Nothing [tW1])
+    assertRefusedUnchanged "cross-world Int->String commitTicket" [hid2] (commitTicket tW1)
+  -- 20b. World 2b: equal type Int vs Int (with its own initialized solverWorld).
+  inFreshWorld $ do
+    nm2b <- intern "worldHole"
+    (hid2b, htm2b) <- newMeta EmptyFC top Env.empty (MN nm2b 0) intTy (Hole 0 Inference) True
+    ep2b <- currentEpoch
+    require "world2b numeric ID/epoch did not match world1" (hid2b == idW1 && ep2b == epW1)
+    Admitted tLocal <- admitSolution Env.empty htm2b (PrimVal EmptyFC (I 7))
+      | Rejected msg => throw (InternalError ("world2b local admit failed: " ++ msg))
+    discardTicket tLocal
+    assertLeftUnchanged "cross-world Int->Int commitTicketGroup" [hid2b] (commitTicketGroup Nothing [tW1])
+  -- 20d. Cross-world ticket carrying deferred obligation (?A : Type, ?h : ?A, admit ?h := 3).
+  (aW1, hW1, epPolyW1, tPolyW1) <- inFreshWorld $ do
+    nmA <- intern "worldPolyA"
+    nmH <- intern "worldPolyH"
+    (aid, atm) <- newMeta EmptyFC top Env.empty (MN nmA 0) (TType EmptyFC (MN nmA 1)) (Hole 0 Inference) True
+    (hid, htm) <- newMeta EmptyFC top Env.empty (MN nmH 0) atm (Hole 0 Inference) True
+    ep <- currentEpoch
+    Admitted t <- admitSolution Env.empty htm (PrimVal EmptyFC (I 3))
+      | Rejected msg => throw (InternalError ("world1p poly admit failed: " ++ msg))
+    pure (aid, hid, ep, t)
+  inFreshWorld $ do
+    nmA <- intern "worldPolyA"
+    nmH <- intern "worldPolyH"
+    (aid3, atm3) <- newMeta EmptyFC top Env.empty (MN nmA 0) (TType EmptyFC (MN nmA 1)) (Hole 0 Inference) True
+    (hid3, _) <- newMeta EmptyFC top Env.empty (MN nmH 0) atm3 (Hole 0 Inference) True
+    ep3 <- currentEpoch
+    require "world3 poly IDs/epoch did not match world1p" (aid3 == aW1 && hid3 == hW1 && ep3 == epPolyW1)
+    assertLeftUnchanged "cross-world deferred-obligation commitTicketGroup" [aid3, hid3]
+      (commitTicketGroup Nothing [tPolyW1])
+    require "world3 ?A closed on cross-world refusal" !(isCurrentHole aid3)
+    require "world3 ?h closed on cross-world refusal" !(isCurrentHole hid3)
+
+covering
+otherSolver : {auto c : Ref Ctxt Defs} -> Int -> SolutionTicket -> Core ()
+otherSolver sameCtxtId sameCtxtTicket =
+  inFreshUST $
+    assertRefusedUnchanged "same-Ctxt different-UST commitTicket" [sameCtxtId] (commitTicket sameCtxtTicket)
+
+covering
+checkGrid : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> List (Name, ClosedTerm) -> (String, RigCount, Nat, ClosedTerm, ClosedTerm, Bool) -> Core ()
+checkGrid oracleCtx (lbl, rig, amb, rhs, ty, expected) = do
+        let oracleOk = QttOracle.checkClosed oracleCtx rig amb rhs ty
+        require (lbl ++ ": oracle mismatch") (oracleOk == expected)
+        actual <- catch (ignore (checkSolutionQTT EmptyFC rig amb rhs ty) *> pure True) (\_ => pure False)
+        require (lbl ++ ": checker disagreed with oracle") (actual == oracleOk)
 
 covering
 exercise : Core ()
@@ -358,7 +426,6 @@ exercise = do
 
   -- 2. Erased wrong domain & erased variable used linearly.
   let xName = MN stem 3
-      strTy : Term vs = PrimVal EmptyFC (PrT StringType)
       intToInt : ClosedTerm = Bind EmptyFC xName (Pi EmptyFC top Explicit intTy) intTy
       erasedIntToInt : ClosedTerm = Bind EmptyFC xName (Pi EmptyFC erased Explicit intTy) intTy
   fName <- intern "witnessIntFn"
@@ -450,9 +517,9 @@ exercise = do
                               (PrimVal EmptyFC (I 0)) noneUnified
       pBody : Body [xName] = PendingCase (STerm 0 (Local EmptyFC Nothing 0 First)) [cl1, cl2]
   cIdx <- addDef cName (newDef EmptyFC cName top [] cTy (specified Public) (PMDef defaultPI [xName] pBody))
-  assertThrowsUnchanged "PendingCase incompatible branch usage at RigW" [cIdx]
+  assertRollback "PendingCase incompatible branch usage at RigW" [cIdx]
     (linearCheck EmptyFC top Env.empty (Ref EmptyFC Func (Resolved cIdx)))
-  assertThrowsUnchanged "PendingCase incompatible branch usage at Rig1" [cIdx]
+  assertRollback "PendingCase incompatible branch usage at Rig1" [cIdx]
     (linearCheck EmptyFC linear Env.empty (Ref EmptyFC Func (Resolved cIdx)))
 
   -- 7. Delayed crash checked without executing crash; incompatible force rejected.
@@ -469,8 +536,8 @@ exercise = do
   -- 8. Width 4 vs 5 on a 4-Pi metavariable.
   let mkPi4 : Nat -> ClosedTerm -> ClosedTerm
       mkPi4 Z acc = acc
-      mkPi4 (S k) acc = mkPi4 k (Bind EmptyFC (MN stem (cast (20 + k))) (Pi EmptyFC top Explicit intTy) acc)
-      ty4 : ClosedTerm = mkPi4 4 intTy
+      mkPi4 (S k) acc = mkPi4 k (Bind EmptyFC (MN stem (cast (20 + k))) (Pi EmptyFC top Explicit intTy) (weaken acc))
+  let ty4 : ClosedTerm = mkPi4 4 intTy
   (w4Id, _) <- newMeta EmptyFC top Env.empty (MN stem 25) ty4 (Hole 0 Inference) True
   let argI : Int -> ClosedTerm = \k => PrimVal EmptyFC (I k)
       app4 : ClosedTerm = Meta EmptyFC (MN stem 25) w4Id [argI 1, argI 2, argI 3, argI 4]
@@ -483,22 +550,20 @@ exercise = do
   boolNm <- intern "WitnessBool"
   pairNm <- intern "WitnessPair"
   mkPairNm <- intern "MkWitnessPair"
-  let boolTy : Term vs = Ref EmptyFC (TyCon 0) (UN (Basic boolNm))
-      pairTy : Term vs = Ref EmptyFC (TyCon 0) (UN (Basic pairNm))
-      mkPairTy : ClosedTerm = Bind EmptyFC (MN stem 30) (Pi EmptyFC linear Explicit boolTy)
-                                (Bind EmptyFC (MN stem 31) (Pi EmptyFC linear Explicit boolTy) pairTy)
+  let mkPairTy : ClosedTerm = Bind EmptyFC (MN stem 30) (Pi EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
+                                (Bind EmptyFC (MN stem 31) (Pi EmptyFC linear Explicit (witnessTy (UN (Basic boolNm)))) (witnessTy (UN (Basic pairNm))))
       swapTy : ClosedTerm = mkPairTy
       bx = MN stem 32
       by = MN stem 33
       swapGood : ClosedTerm =
-        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
-          (Bind EmptyFC by (Lam EmptyFC linear Explicit boolTy)
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
+          (Bind EmptyFC by (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
             (App EmptyFC
               (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) (Local EmptyFC Nothing 0 First))
               (Local EmptyFC Nothing 1 (Later First))))
       swapDup : ClosedTerm =
-        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
-          (Bind EmptyFC by (Lam EmptyFC linear Explicit boolTy)
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
+          (Bind EmptyFC by (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
             (App EmptyFC
               (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) (Local EmptyFC Nothing 1 (Later First)))
               (Local EmptyFC Nothing 1 (Later First))))
@@ -510,7 +575,7 @@ exercise = do
   require "genuine linear Boolean swap rejected" !(solveIfUndefined Env.empty swTm swapGood)
   -- Permuted SubSpine swap: ?swp y x = MkPair x y
   (swpId, _) <- newMeta EmptyFC linear Env.empty (MN stem 37) swapTy (Hole 0 Inference) True
-  let permEnv : Env Term [by, bx] = Lam EmptyFC linear Explicit boolTy :: Lam EmptyFC linear Explicit boolTy :: Env.empty
+  let permEnv : Env Term [by, bx] = Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))) :: Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))) :: Env.empty
       swpApp : Term [by, bx] = Meta EmptyFC (MN stem 37) swpId [Local EmptyFC Nothing 0 First, Local EmptyFC Nothing 1 (Later First)]
       swpRhs : Term [by, bx] = App EmptyFC
                                  (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) (Local EmptyFC Nothing 1 (Later First)))
@@ -534,10 +599,10 @@ exercise = do
   require "legal fill failed after ABA ticket refusal" !(solveIfUndefined Env.empty abaTm (PrimVal EmptyFC (I 12)))
 
   -- 11. Sibling-hole TakesUse downgrade (A2 counterexample #3).
-  let sibEnv : Env Term [bx] = Pi EmptyFC linear Explicit boolTy :: Env.empty
-      boolToBool : ClosedTerm = Bind EmptyFC (MN stem 39) (Pi EmptyFC linear Explicit boolTy) boolTy
-  (h1Id, h1Tm) <- newMeta EmptyFC linear sibEnv (MN stem 40) boolTy (Hole 1 Inference) True
-  (h2Id, h2Tm) <- newMeta EmptyFC linear sibEnv (MN stem 41) boolTy (Hole 1 Inference) True
+  let sibEnv : Env Term [bx] = Pi EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))) :: Env.empty
+      boolToBool : ClosedTerm = Bind EmptyFC (MN stem 39) (Pi EmptyFC linear Explicit (witnessTy (UN (Basic boolNm)))) (witnessTy (UN (Basic boolNm)))
+  (h1Id, h1Tm) <- newMeta EmptyFC linear sibEnv (MN stem 40) (witnessTy (UN (Basic boolNm))) (Hole 1 Inference) True
+  (h2Id, h2Tm) <- newMeta EmptyFC linear sibEnv (MN stem 41) (witnessTy (UN (Basic boolNm))) (Hole 1 Inference) True
   let pairSib : Term [bx] = App EmptyFC
                               (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) h1Tm)
                               h2Tm
@@ -553,11 +618,11 @@ exercise = do
        _ => throw (InternalError "unexpected sibling hole types")
 
   -- 12. Ambient linear env binder (`Hole 1 Inference`): affine OK, double-use & erased-use refused.
-  let linBoolToInt : ClosedTerm = Bind EmptyFC bx (Pi EmptyFC linear Explicit boolTy) intTy
+  let linBoolToInt : ClosedTerm = Bind EmptyFC bx (Pi EmptyFC linear Explicit (witnessTy (UN (Basic boolNm)))) intTy
       erIntToInt : ClosedTerm = Bind EmptyFC xName (Pi EmptyFC erased Explicit intTy) intTy
-      linBoolToPair : ClosedTerm = Bind EmptyFC bx (Pi EmptyFC linear Explicit boolTy) pairTy
-      ambUnused : ClosedTerm = Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy) (PrimVal EmptyFC (I 42))
-      ambDup : ClosedTerm = Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+      linBoolToPair : ClosedTerm = Bind EmptyFC bx (Pi EmptyFC linear Explicit (witnessTy (UN (Basic boolNm)))) (witnessTy (UN (Basic pairNm)))
+      ambUnused : ClosedTerm = Bind EmptyFC bx (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm)))) (PrimVal EmptyFC (I 42))
+      ambDup : ClosedTerm = Bind EmptyFC bx (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
                               (App EmptyFC
                                 (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) (Local EmptyFC Nothing 0 First))
                                 (Local EmptyFC Nothing 0 First))
@@ -569,11 +634,11 @@ exercise = do
     (checkSolutionQTT EmptyFC linear 1 ambErUse erIntToInt)
 
   -- 13. Linear swapDrop rejected at ambient = 0.
-  let trueNm <- intern "WitnessTrue"
-  ignore $ addDef (UN (Basic trueNm)) (newDef EmptyFC (UN (Basic trueNm)) top [] boolTy (specified Public) (DCon 0 0 Nothing))
+  trueNm <- intern "WitnessTrue"
+  ignore $ addDef (UN (Basic trueNm)) (newDef EmptyFC (UN (Basic trueNm)) top [] (witnessTy (UN (Basic boolNm))) (specified Public) (DCon 0 0 Nothing))
   let swapDrop : ClosedTerm =
-        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
-          (Bind EmptyFC by (Lam EmptyFC linear Explicit boolTy)
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
+          (Bind EmptyFC by (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
             (App EmptyFC
               (App EmptyFC (Ref EmptyFC (DataCon 0 2) (UN (Basic mkPairNm))) (Local EmptyFC Nothing 1 (Later First)))
               (Ref EmptyFC (DataCon 0 0) (UN (Basic trueNm)))))
@@ -585,7 +650,7 @@ exercise = do
         [ (UN (Basic fName), intToInt)
         , (UN (Basic gName), erasedIntToInt)
         , (UN (Basic mkPairNm), mkPairTy)
-        , (UN (Basic trueNm), boolTy)
+        , (UN (Basic trueNm), (witnessTy (UN (Basic boolNm))))
         , (UN (Basic crashNm), intTy)
         ]
       gridCases : List (String, RigCount, Nat, ClosedTerm, ClosedTerm, Bool) =
@@ -603,18 +668,12 @@ exercise = do
         , ("grid placeholderLive", linear, 0, Erased EmptyFC Placeholder, intTy, False)
         , ("grid placeholderErased", erased, 0, Erased EmptyFC Placeholder, intTy, True)
         ]
-  let checkGrid : (String, RigCount, Nat, ClosedTerm, ClosedTerm, Bool) -> Core ()
-      checkGrid (lbl, rig, amb, rhs, ty, expected) = do
-        let oracleOk = QttOracle.checkClosed oracleCtx rig amb rhs ty
-        require (lbl ++ ": oracle mismatch") (oracleOk == expected)
-        actual <- catch (ignore (checkSolutionQTT EmptyFC rig amb rhs ty) *> pure True) (\_ => pure False)
-        require (lbl ++ ": checker disagreed with oracle") (actual == oracleOk)
-  traverse_ checkGrid gridCases
+  traverse_ (checkGrid oracleCtx) gridCases
 
   -- 15. Frozen CheckedTelescope with erased reasons for A3.
   let telTy : ClosedTerm =
         Bind EmptyFC (MN stem 42) (Pi EmptyFC erased Explicit intTy)
-          (Bind EmptyFC (MN stem 43) (Pi EmptyFC linear Explicit boolTy)
+          (Bind EmptyFC (MN stem 43) (Pi EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
             (Bind EmptyFC (MN stem 44) (Pi EmptyFC top Explicit (TType EmptyFC (MN stem 45)))
               (Bind EmptyFC (MN stem 46) (Pi EmptyFC top Explicit intTy) intTy)))
       telDef : GlobalDef = { eraseArgs := NatSet.insert 1 NatSet.empty }
@@ -703,22 +762,22 @@ exercise = do
   ignore $ checkSolutionQTT EmptyFC erased 0 (Erased EmptyFC Placeholder) intTy
 
   -- 19. Mentions through quantity-zero formals never excuse dropped linear vars.
-  let erBoolToInt : ClosedTerm = Bind EmptyFC (MN stem 63) (Pi EmptyFC erased Explicit boolTy) intTy
-      linBoolToInt2 : ClosedTerm = Bind EmptyFC (MN stem 64) (Pi EmptyFC linear Explicit boolTy) intTy
+  let erBoolToInt : ClosedTerm = Bind EmptyFC (MN stem 63) (Pi EmptyFC erased Explicit (witnessTy (UN (Basic boolNm)))) intTy
+      linBoolToInt2 : ClosedTerm = Bind EmptyFC (MN stem 64) (Pi EmptyFC linear Explicit (witnessTy (UN (Basic boolNm)))) intTy
   (hZeroId, _) <- newMeta EmptyFC linear Env.empty (MN stem 65) erBoolToInt (Hole 1 Inference) True
   (hLiveId, _) <- newMeta EmptyFC linear Env.empty (MN stem 66) linBoolToInt2 (Hole 1 Inference) True
   let appZeroHole : ClosedTerm =
-        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
           (Meta EmptyFC (MN stem 65) hZeroId [Local EmptyFC Nothing 0 First])
       appLiveHole : ClosedTerm =
-        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
           (Meta EmptyFC (MN stem 66) hLiveId [Local EmptyFC Nothing 0 First])
       appErasedCallHole : ClosedTerm =
-        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
           (App EmptyFC (Ref EmptyFC Func (UN (Basic gName)))
             (Meta EmptyFC (MN stem 66) hLiveId [Local EmptyFC Nothing 0 First]))
       appErasedLetHole : ClosedTerm =
-        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit (witnessTy (UN (Basic boolNm))))
           (Bind EmptyFC (MN stem 67)
             (Let EmptyFC erased (Meta EmptyFC (MN stem 66) hLiveId [Local EmptyFC Nothing 0 First]) intTy)
             (PrimVal EmptyFC (I 0)))
@@ -732,34 +791,8 @@ exercise = do
     (checkSolutionQTT EmptyFC linear 0 appErasedLetHole linBoolToInt)
   ignore $ checkSolutionQTT EmptyFC linear 0 appLiveHole linBoolToInt
 
-  -- 20. Two-world cross-world ticket replay (same numeric ID, same epoch, same Hole 0 Inference).
+  worlds
   let strTy : ClosedTerm = PrimVal EmptyFC (PrT StringType)
-  (idW1, epW1, tW1) <- inFreshWorld $ do
-    nm1 <- intern "worldHole"
-    (hid1, htm1) <- newMeta EmptyFC top Env.empty (MN nm1 0) intTy (Hole 0 Inference) True
-    ep1 <- currentEpoch
-    Admitted t1 <- admitSolution Env.empty htm1 (PrimVal EmptyFC (I 3))
-      | Rejected msg => throw (InternalError ("world1 admit failed: " ++ msg))
-    pure (hid1, ep1, t1)
-  -- 20a. World 2: String vs Int at identical numeric ID and epoch.
-  inFreshWorld $ do
-    nm2 <- intern "worldHole"
-    (hid2, _) <- newMeta EmptyFC top Env.empty (MN nm2 0) strTy (Hole 0 Inference) True
-    ep2 <- currentEpoch
-    require "world2 numeric ID/epoch did not match world1" (hid2 == idW1 && ep2 == epW1)
-    assertLeftUnchanged "cross-world Int->String validateTicketGroup" [hid2] (validateTicketGroup Nothing [tW1])
-    assertLeftUnchanged "cross-world Int->String commitTicketGroup" [hid2] (commitTicketGroup Nothing [tW1])
-    assertRefusedUnchanged "cross-world Int->String commitTicket" [hid2] (commitTicket tW1)
-  -- 20b. World 2b: equal type Int vs Int (with its own initialized solverWorld).
-  inFreshWorld $ do
-    nm2b <- intern "worldHole"
-    (hid2b, htm2b) <- newMeta EmptyFC top Env.empty (MN nm2b 0) intTy (Hole 0 Inference) True
-    ep2b <- currentEpoch
-    require "world2b numeric ID/epoch did not match world1" (hid2b == idW1 && ep2b == epW1)
-    Admitted tLocal <- admitSolution Env.empty htm2b (PrimVal EmptyFC (I 7))
-      | Rejected msg => throw (InternalError ("world2b local admit failed: " ++ msg))
-    discardTicket tLocal
-    assertLeftUnchanged "cross-world Int->Int commitTicketGroup" [hid2b] (commitTicketGroup Nothing [tW1])
   -- 20c. Same Ctxt, fresh UST (SolverWorld isolation).
   (sameCtxtId, sameCtxtTicket) <- do
     nmU <- intern "ustIsoHole"
@@ -767,30 +800,7 @@ exercise = do
     Admitted tU <- admitSolution Env.empty hUTm (PrimVal EmptyFC (I 8))
       | Rejected msg => throw (InternalError ("same-ctxt admit failed: " ++ msg))
     pure (hUId, tU)
-  inFreshUST $
-    assertRefusedUnchanged "same-Ctxt different-UST commitTicket" [sameCtxtId] (commitTicket sameCtxtTicket)
-  -- 20d. Cross-world ticket carrying deferred obligation (?A : Type, ?h : ?A, admit ?h := 3).
-  (aW1, hW1, epPolyW1, tPolyW1) <- inFreshWorld $ do
-    nmA <- intern "worldPolyA"
-    nmH <- intern "worldPolyH"
-    (aid, atm) <- newMeta EmptyFC top Env.empty (MN nmA 0) (TType EmptyFC (MN nmA 1)) (Hole 0 Inference) True
-    (hid, htm) <- newMeta EmptyFC top Env.empty (MN nmH 0) atm (Hole 0 Inference) True
-    ep <- currentEpoch
-    Admitted t <- admitSolution Env.empty htm (PrimVal EmptyFC (I 3))
-      | Rejected msg => throw (InternalError ("world1p poly admit failed: " ++ msg))
-    pure (aid, hid, ep, t)
-  inFreshWorld $ do
-    nmA <- intern "worldPolyA"
-    nmH <- intern "worldPolyH"
-    (aid3, atm3) <- newMeta EmptyFC top Env.empty (MN nmA 0) (TType EmptyFC (MN nmA 1)) (Hole 0 Inference) True
-    (hid3, _) <- newMeta EmptyFC top Env.empty (MN nmH 0) atm3 (Hole 0 Inference) True
-    ep3 <- currentEpoch
-    require "world3 poly IDs/epoch did not match world1p" (aid3 == aW1 && hid3 == hW1 && ep3 == epPolyW1)
-    assertLeftUnchanged "cross-world deferred-obligation commitTicketGroup" [aid3, hid3]
-      (commitTicketGroup Nothing [tPolyW1])
-    require "world3 ?A closed on cross-world refusal" !(isCurrentHole aid3)
-    require "world3 ?h closed on cross-world refusal" !(isCurrentHole hid3)
-
+  otherSolver sameCtxtId sameCtxtTicket
   -- 21. Same-world ad hoc Context.addDef without bumping UST.epoch (caller passing Nothing).
   -- 21a. Mutate target type and multiplicity in place without bumping epoch.
   (tgtId, tgtTm) <- newMeta EmptyFC top Env.empty (MN stem 70) intTy (Hole 0 Inference) True

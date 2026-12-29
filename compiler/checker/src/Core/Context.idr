@@ -1086,9 +1086,11 @@ data Files : Type where
 public export
 data SnapshotRead
   = SawLocal ModuleIdent String Digest
+  | UnreadableLocal String FileError
+  | ShadowedLocal ModuleIdent String
   | AbsentLocal ModuleIdent
   | SawPackage ModuleIdent Found Digest
-  | AbsentPackage ModuleIdent
+  | RejectedPackage ModuleIdent Error
 
 ||| What the session found of the modules' TTC files, each found once and
 ||| kept by every context the session makes (a module's, a reload's, a
@@ -1212,17 +1214,14 @@ initDefsWith ids files work
            , frontiers = empty
            }
 
-||| Each check owns its file state. Reused images keep the names of their owner.
+||| Every session owns its identifiers, files and world sequence.
 export
-initDefsIn : {default TracerOff tracer : TimeTracer} -> Ref Interned Idents -> Core Defs
-initDefsIn {tracer} ids = do
+initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
+initDefs {tracer} = do
+  ids <- newRef Interned !(coreLift seededSession)
   scell <- coreLift (newIORef False)
   files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty 0 scell Nothing)
   initDefsWith ids files tracer
-
-export
-initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
-initDefs {tracer} = initDefsIn {tracer} !(newRef Interned !(coreLift seededSession))
 
 ||| A module's number in the session: the one it was given when the session
 ||| first found it, or the next, given now, where it is first found.
@@ -1259,6 +1258,12 @@ internWith ids s
 export
 intern : {auto c : Ref Ctxt Defs} -> String -> Core Ident
 intern s = internWith (!(get Ctxt)).gamma.idents s
+
+||| Import the spelling of each component. Identifier ordinals and namespace
+||| hashes belong to the context that first encountered the name.
+export
+localModuleName : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core ModuleIdent
+localModuleName m = unsafeFoldModuleIdent <$> traverse (intern . (.text)) (unsafeUnfoldModuleIdent m)
 
 ||| A user name spelled as text: `_` is no name, `.x` the field `x`.
 export
