@@ -374,7 +374,10 @@ resolveSlot vs (BindBuf s r) = (\(_,p) => Tensor p r) <$> resolve vs s
 argument : ABI -> Slot -> Either String LaunchArg
 argument _ (Count i) = Right (IntArg W64 Signed i)
 argument abi (Tensor (Resolved _ v a owner) r) =
-  let mode = if access r == 1 then ParamReadOnly else ParamReadWrite
+  let mode = case access r of
+        1 => ParamReadOnly
+        2 => ParamWriteOnly
+        _ => ParamReadWrite
       slice = \off,len => SliceArg a off len owner.bytes owner.align mode (TLArray 1 (snd (encoding v.dtype)))
   in case abi of
     Dense => if not v.transposed && v.rowStride == v.cols && v.colStride == 1
@@ -732,7 +735,7 @@ arguments p sources args = do
                 Just (Backing k (Index64 xs)) => Right (IndexArg W64 k xs)
                 _ => refuse InvalidBounds (show b.backingId) "Bind the checked index vector."
       let (key, access) = case b.role of
-            RoleOutput => (fresh, ParamReadWrite)
+            RoleOutput => (fresh, ParamWriteOnly)
             _ => (b.backingId, ParamReadOnly)
       Right (BufferArg key access (TLArray 1 (snd (encoding b.dtype))) b.backingBytes)
 
@@ -776,8 +779,25 @@ writeInput scratch dir (Backing bid src) = do
     | Left (err, _) => pure (refuse CompileError (show err) "Supply a writable output directory.")
   pure (Right ())
 
+utf8Char : Char -> List Bits8
+utf8Char c =
+  let cp : Bits32 = cast (ord c)
+  in if cp < 0x80 then [cast cp]
+     else if cp < 0x800 then
+       [ cast (0xC0 .|. (cp `shiftR` 6))
+       , cast (0x80 .|. (cp .&. 0x3F)) ]
+     else if cp < 0x10000 then
+       [ cast (0xE0 .|. (cp `shiftR` 12))
+       , cast (0x80 .|. ((cp `shiftR` 6) .&. 0x3F))
+       , cast (0x80 .|. (cp .&. 0x3F)) ]
+     else
+       [ cast (0xF0 .|. (cp `shiftR` 18))
+       , cast (0x80 .|. ((cp `shiftR` 12) .&. 0x3F))
+       , cast (0x80 .|. ((cp `shiftR` 6) .&. 0x3F))
+       , cast (0x80 .|. (cp .&. 0x3F)) ]
+
 utf8Bytes : String -> List Bits8
-utf8Bytes = map (cast . ord) . unpack
+utf8Bytes = concatMap utf8Char . unpack
 
 escapeBytes : List Bits8 -> String
 escapeBytes = fastConcat . map (\b =>

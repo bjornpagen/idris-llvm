@@ -60,6 +60,9 @@ struct CallMetrics {
   uint64_t cpu_waits = 0;
   double compile_ms = 0.0;
   double gpu_completed_ms = 0.0;
+  double gpu_start_s = 0.0;
+  double gpu_end_s = 0.0;
+  uint64_t dispatch_ordinal = 0;
   double host_wall_ms = 0.0;
   uint64_t phys_footprint_bytes = 0;
   uint64_t phys_footprint_peak_bytes = 0;

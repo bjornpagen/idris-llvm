@@ -65,8 +65,11 @@ void printCallMetrics(std::string_view label, const CallMetrics& m) {
             << " h2d=" << m.host_to_device_bytes << " d2h=" << m.device_to_host_bytes
             << " cmdbufs=" << m.command_buffers_submitted << " dispatches=" << m.kernel_dispatches
             << " skipped_empty=" << m.kernels_skipped_empty << " cpu_waits=" << m.cpu_waits
+            << " dispatch_ordinal=" << m.dispatch_ordinal
             << " compile_ms=" << std::fixed << std::setprecision(3) << m.compile_ms
             << " gpu_ms=" << m.gpu_completed_ms << " wall_ms=" << m.host_wall_ms
+            << " gpu_start_s=" << std::setprecision(6) << m.gpu_start_s
+            << " gpu_end_s=" << m.gpu_end_s
             << " phys_footprint=" << std::setprecision(2) << toMiB(m.phys_footprint_bytes)
             << " MiB (peak=" << toMiB(m.phys_footprint_peak_bytes) << " MiB)\n";
 }

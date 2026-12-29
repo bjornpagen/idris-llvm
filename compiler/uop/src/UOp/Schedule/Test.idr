@@ -30,6 +30,7 @@ import UOp.Schedule.Apply
 import UOp.Schedule.Search
 import UOp.Schedule.Contraction
 import UOp.Emit.GpuCommon
+import UOp.Emit.GpuBatch
 
 %default total
 
@@ -457,8 +458,70 @@ checkKernelProvenanceContract = do
     , assertEq "rowScale relaxed rejected" False (kernelOrderMatchesSpec rowScale (Grid (ProfMetal MetalM2) ReqElement (MkFpContract True True False False False)))
     , assertEq "relaxed dense rejected on strict grant" False (kernelOrderMatchesSpec relaxed (Grid (ProfPtx PtxSm86) ReqElement fpContractStrict)) ]
 
+checkGpuBatchAndControls : Tested (List String)
+checkGpuBatchAndControls = do
+  -- Hand-built aligned column batch exercising:
+  --   row 0: BlockArg i32 (sentinel operands)
+  --   row 1: zero const (W32)
+  --   row 2: zero const (W32, e.g. CBits W8 256 already masked to 1)
+  --   row 3: AluAdd (row 0, row 1)  -> rhs zero wins (code 1, survive row 0)
+  --   row 4: AluAdd (row 1, row 0)  -> lhs zero (code 2, survive row 0)
+  --   row 5: AluAdd (row 1, row 2)  -> 0+0 tie-break: rhs zero wins (code 1, survive row 1)
+  --   row 6: non-integer / AluFAdd  -> opTag = 0 (excluded!)
+  --   row 7: sentinel (defCount = 7)
+  let ids   = [idAt 0, idAt 1, idAt 2, idAt 3, idAt 4, idAt 5, idAt 6]
+      batch = MkColumnBatch 42 [MkFnSpan (idAt 0) 1 7 7] 7 ids
+                [0, 0, 0, 1, 1, 1, 0, 0]
+                [32, 32, 32, 32, 32, 32, 0, 0]
+                [7, 7, 7, 0, 1, 1, 0, 7]
+                [7, 7, 7, 1, 0, 2, 1, 7]
+                [0, 1, 1, 0, 0, 0, 0, 0]
+      oracle = referenceAddZeroBatch batch
+      rawOk  = [0, 0, 0, 1, 2, 1, 0]
+      rawSent = [0, 0, 0, noWriteSentinel, 2, 1, 0]
+      rawBad  = [0, 0, 0, 9, 2, 1, 0]
+      okRcpt  = MkPhysicalDispatchReceipt 42 (ProfMetal MetalM2) 1 "plan" "req" "bld" 1 10.0 10.5 160 28 7 True
+      zeroOrd = { dispatchOrdinal := 0 } okRcpt
+      badTime = { gpuEndSec := 9.0 } okRcpt
+      badRev  = { revisionId := 41 } okRcpt
+      badDev  = { deviceTarget := ProfPtx PtxSm86 } okRcpt
+      noSent  = { sentinelCleared := False } okRcpt
+      sample  = MkCrossoverSample 37 True 100.0 10.0 25000.0 150.0 20.0 10.0 50.0 30.0
+  decoded <- assertOk "decode valid add-zero proposals" (decodeProposals batch rawOk)
+  let diffEq = compareProposals decoded oracle
+      diffFP = compareProposals (MkAddZeroProposal 42 6 (idAt 6) (idAt 0) 1 :: decoded) oracle
+      diffOm = compareProposals (drop 1 decoded) oracle
+  traverse id
+    [ assertEq "oracle matches decoded add-zero batch (incl. 0+0 rhs-first tie-break)" oracle decoded
+    , assertEq "zero false positives" [] diffEq.falsePositives
+    , assertEq "zero omissions" [] diffEq.omissions
+    , assertEq "false positive surfaced" 1 (length diffFP.falsePositives)
+    , assertEq "omission surfaced" 1 (length diffOm.omissions)
+    , assertErr "no-write sentinel rejected" (\case BatchSentinelUncleared 3 => True; _ => False) (decodeProposals batch rawSent)
+    , assertErr "invalid proposal code rejected" (\case BatchInvalidCode 3 9 => True; _ => False) (decodeProposals batch rawBad)
+    , assertOk "valid physical dispatch receipt" (verifyDispatchReceipt 42 (ProfMetal MetalM2) okRcpt)
+    , assertErr "prepared-only zero dispatch rejected" (\case BatchMissingDispatch => True; _ => False) (verifyDispatchReceipt 42 (ProfMetal MetalM2) zeroOrd)
+    , assertErr "invalid GPU timestamp rejected" (\case BatchInvalidTimestamps _ _ => True; _ => False) (verifyDispatchReceipt 42 (ProfMetal MetalM2) badTime)
+    , assertErr "stale revision rejected" (\case BatchStaleRevision 42 41 => True; _ => False) (verifyDispatchReceipt 42 (ProfMetal MetalM2) badRev)
+    , assertErr "wrong device rejected" (\case BatchWrongDevice _ _ => True; _ => False) (verifyDispatchReceipt 42 (ProfMetal MetalM2) badDev)
+    , assertErr "uncleared sentinel receipt rejected" (\case BatchSentinelUncleared _ => True; _ => False) (verifyDispatchReceipt 42 (ProfMetal MetalM2) noSent)
+    , assertEq "Unicode fα != fβ" False (sanitizeKernelName "fα" == sanitizeKernelName "fβ")
+    , assertEq "0 != k_0" False (sanitizeKernelName "0" == sanitizeKernelName "k_0")
+    , assertEq "empty != idris_kernel" False (sanitizeKernelName "" == sanitizeKernelName "idris_kernel")
+    , assertEq "reserved keyword escaped" False (sanitizeKernelName "kernel" == "kernel")
+    , assertEq "helper prefix escaped" False (sanitizeKernelName "idris_add" == "idris_add")
+    , assertEq "smem prefix escaped" False (sanitizeKernelName "smem_a" == "smem_a")
+    , assertEq "WriteOnly refused for ReadWrite kernel" False (accessPermits ParamReadWrite ParamWriteOnly)
+    , assertEq "ReadWrite permitted for WriteOnly kernel" True (accessPermits ParamWriteOnly ParamReadWrite)
+    , assertEq "Metal refuses W8 SIMD combine" False (tySupportsWarpSimdCombine BackendMetal (TInt W8 Signed))
+    , assertEq "Metal permits W16/W32 SIMD combine" True (tySupportsWarpSimdCombine BackendMetal (TInt W16 Signed) && tySupportsWarpSimdCombine BackendMetal (TInt W32 Signed))
+    , assertEq "cold single-pass add-zero does not beat CPU" False (gpuBeatsCpu sample)
+    , assertEq "add-zero batch graph has odd-extent safe dense rows" 31 (length (addZeroBatchGraph 37).nodes)
+    , assertEq "use-count growth graph has dense rows" 17 (length (useCountBatchGraph 37).nodes) ]
+
 export
 scheduleSuites : List (Lazy (Tested (List String)))
 scheduleSuites =
   [ Delay runLegalityTests, Delay checkBinding, Delay (map (\s => [s]) runPropertySearch)
-  , Delay checkApplication, Delay checkArithmetic, Delay checkKernelProvenanceContract ]
+  , Delay checkApplication, Delay checkArithmetic, Delay checkKernelProvenanceContract
+  , Delay checkGpuBatchAndControls ]

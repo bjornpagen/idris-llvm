@@ -143,6 +143,7 @@ struct MetalSession::Impl {
   }
 
   bool resident_buffers_allocated = false;
+  uint64_t next_dispatch_ordinal = 1;
   std::vector<id<MTLBuffer>> phys_buffers;
   std::vector<bool> weight_initialized;
 
@@ -601,6 +602,13 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   };
   upload(inputs.initial_weights, true);
   upload(inputs.caller_inputs, false);
+  // Close cross-call/cross-tenant partial-write ScratchWorkspace leak:
+  // zero every resident ScratchWorkspace root before encoding.
+  for (AllocIdx i = 0; i < impl_->plan.allocations().size(); ++i) {
+    const AllocSpec& a = impl_->plan.allocations()[i];
+    if (a.role == BufferRole::ScratchWorkspace && a.byte_size > 0u && impl_->rootIdx(i) == i)
+      std::memset(resident(i), 0, a.byte_size);
+  }
 
   // 6. Submit ALL active DAG kernels in ONE batched MTLCommandBuffer with
   //    in-encoder MTLBarrierScopeBuffers between dependent kernels and ONE CPU wait.
@@ -646,11 +654,16 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
 
       const double gpu_start = cb.GPUStartTime;
       const double gpu_end = cb.GPUEndTime;
-      if (gpu_start > 0.0 && gpu_end > gpu_start)
+      if (gpu_start > 0.0 && gpu_end > gpu_start) {
+        metrics.gpu_start_s = gpu_start;
+        metrics.gpu_end_s = gpu_end;
         metrics.gpu_completed_ms = (gpu_end - gpu_start) * 1000.0;
+      }
       if (metrics.kernel_dispatches && (!(metrics.gpu_completed_ms > 0) || !std::isfinite(metrics.gpu_completed_ms)))
         return impl_->setFault("completed dispatch has no valid GPU timestamps", "MetalSession::execute",
                                "refused before copying outputs; discard this session");
+      if (metrics.kernel_dispatches)
+        metrics.dispatch_ordinal = impl_->next_dispatch_ordinal++;
     }
   }
 

@@ -716,6 +716,9 @@ struct PlanDecoder {
       }
       k.tg_x = d.n(); k.tg_y = d.n(); k.tg_z = d.n();
       if (!k.tg_x || !k.tg_y || !k.tg_z) return bad("zero team", k.id, ErrorRule::ZeroBlockDim);
+      if (metal && (uint64_t{k.tg_x} * k.tg_y > 1024u / k.tg_z ||
+          plan.programs[k.program].dynamic_scratch > 32768u))
+        return bad("Metal threadgroup or shared memory limit exceeded", k.id, ErrorRule::ThreadgroupExceeded);
       if (!metal && (k.tg_z > 64 || uint64_t{k.tg_x} * k.tg_y > 1024u / k.tg_z ||
           maxGroups(k.grid_y) > 65535u || maxGroups(k.grid_z) > 65535u))
         return bad("PTX block or grid limit exceeded", k.id, ErrorRule::ThreadgroupExceeded);
