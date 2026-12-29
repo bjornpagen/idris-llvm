@@ -22,7 +22,7 @@ import UOp.Pass.Layout
 import UOp.Pass.Perceus
 import UOp.Pass.Pipeline
 import UOp.Pass.Pipeline.Steps
-import UOp.Pass.Rangeify
+import UOp.Pass.ArraysFuse
 import UOp.Pass.Rewrite
 import UOp.Pass.SoAUnbox
 import UOp.Pass.Tail
