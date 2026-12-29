@@ -165,6 +165,8 @@ bindExpressionM ig indent nd st =
          InstAlu AluEuclidMod => euclid indent nd True st
          InstAlu op => bindDecl <$> emitAluExpr st nd op
          InstCast cop => do
+           -- Match PTX: unguarded runtime FP->Int conversion is UB on NaN/Inf/OOB.
+           when (castNeedsFinite cop) (Left (MetalDevice (UnsupportedOp nd.nodeId nd.op)))
            let [s0] = nd.src | _ => Left (metalArity nd)
            srcTy <- mapFst MetalDevice (valueTyM ig s0)
            x <- lookupVarM st s0

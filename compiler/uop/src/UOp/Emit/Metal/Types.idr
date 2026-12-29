@@ -158,6 +158,7 @@ metalPrecision spec =
     Nothing => traverse_ (traverse_ checkArg . (.args)) spec.body.regions
   where
     representable : Ty -> Bool
+    representable TUnit          = True
     representable TBool          = True
     representable (TInt _ _)     = True
     representable TF16           = True
@@ -183,8 +184,16 @@ metalPrecision spec =
           Just source => case source.instr of
             InstConst (CF64 bits) =>
               let exp = (bits `shiftR` 52) .&. 0x7FF
+                  -- Exact binary32 representation: zero, inf/nan, normals (exp 897..1150)
+                  -- with low 29 mantissa bits zero, and subnormals (exp 874..896) with
+                  -- low `29 + (897 - exp)` mantissa bits zero (covers all exact TBF16
+                  -- subnormals exp 890..896).
+                  subMask = if exp >= 874 && exp <= 896
+                              then (the Bits64 1 `shiftL` cast (29 + (897 - exp))) - 1
+                              else 0x1FFFFFFF
                   exact = (bits .&. 0x7FFFFFFFFFFFFFFF) == 0 || exp == 2047 ||
-                          (exp >= 897 && exp <= 1150 && (bits .&. 0x1FFFFFFF) == 0)
+                          (exp >= 897 && exp <= 1150 && (bits .&. 0x1FFFFFFF) == 0) ||
+                          (exp >= 874 && exp <= 896 && (bits .&. subMask) == 0)
               in user.instr /= InstCast CastNumNarrow ||
                  not (user.ty == TF32 || ((user.ty == TF16 || user.ty == TBF16) && exact))
             _ => False
@@ -267,7 +276,7 @@ beginMetal artifact = do
     param : Nat -> KernelParam -> String
     param idx p =
       let isBuf = isArrayTy p.ty
-          qual  = if isBuf then (if p.access == ParamReadWrite then "device " else "device const ") else "constant "
+          qual  = if isBuf then (if isOutputParam p then "device " else "device const ") else "constant "
           ptrS  = if isBuf then "* " else "& "
       in qual ++ mslType p.ty ++ ptrS ++ p.name ++ " [[buffer(" ++ show idx ++ ")]]"
 

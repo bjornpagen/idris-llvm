@@ -36,6 +36,12 @@ pageSizeBytes : PageSize -> Nat
 pageSizeBytes Page4K  = 4096
 pageSizeBytes Page16K = 16384
 
+decEqByTag : (tag : a -> Nat) -> (inj : {0 x, y : a} -> tag x = tag y -> x = y) ->
+             (x, y : a) -> Dec (x = y)
+decEqByTag tag inj x y = case decNat (tag x) (tag y) of
+  Yes eq => Yes (inj eq)
+  No neq => No (\eq => neq (cong tag eq))
+
 public export
 data BackendKind = BackendCpu | BackendWasm64 | BackendMetal | BackendPTX
 
@@ -43,17 +49,17 @@ backendTag : BackendKind -> Nat
 backendTag BackendCpu = 0; backendTag BackendWasm64 = 1
 backendTag BackendMetal = 2; backendTag BackendPTX = 3
 
+backendTagInj : {0 x, y : BackendKind} -> backendTag x = backendTag y -> x = y
+backendTagInj {x = BackendCpu}   {y = BackendCpu}   _ = Refl
+backendTagInj {x = BackendWasm64}{y = BackendWasm64}_ = Refl
+backendTagInj {x = BackendMetal} {y = BackendMetal} _ = Refl
+backendTagInj {x = BackendPTX}   {y = BackendPTX}   _ = Refl
+
 public export
 Eq BackendKind where a == b = backendTag a == backendTag b
 
 public export
-DecEq BackendKind where
-  decEq a b with (decNat (backendTag a) (backendTag b))
-    decEq a b | No neq = No (\eq => neq (cong backendTag eq))
-    decEq BackendCpu BackendCpu | Yes _ = Yes Refl
-    decEq BackendWasm64 BackendWasm64 | Yes _ = Yes Refl
-    decEq BackendMetal BackendMetal | Yes _ = Yes Refl
-    decEq BackendPTX BackendPTX | Yes _ = Yes Refl
+DecEq BackendKind where decEq = decEqByTag backendTag backendTagInj
 
 public export
 data MacTier = MacHost | MacM1 | MacM2 | MacM3 | MacM4 | MacM5 | MacM6
@@ -62,20 +68,17 @@ macTag : MacTier -> Nat
 macTag MacHost = 0; macTag MacM1 = 1; macTag MacM2 = 2; macTag MacM3 = 3
 macTag MacM4 = 4; macTag MacM5 = 5; macTag MacM6 = 6
 
+macTagInj : {0 x, y : MacTier} -> macTag x = macTag y -> x = y
+macTagInj {x = MacHost}{y = MacHost} _ = Refl; macTagInj {x = MacM1}{y = MacM1} _ = Refl
+macTagInj {x = MacM2}  {y = MacM2}   _ = Refl; macTagInj {x = MacM3}{y = MacM3} _ = Refl
+macTagInj {x = MacM4}  {y = MacM4}   _ = Refl; macTagInj {x = MacM5}{y = MacM5} _ = Refl
+macTagInj {x = MacM6}  {y = MacM6}   _ = Refl
+
 public export
 Eq MacTier where a == b = macTag a == macTag b
 
 public export
-DecEq MacTier where
-  decEq a b with (decNat (macTag a) (macTag b))
-    decEq a b | No neq = No (\eq => neq (cong macTag eq))
-    decEq MacHost MacHost | Yes _ = Yes Refl
-    decEq MacM1 MacM1 | Yes _ = Yes Refl
-    decEq MacM2 MacM2 | Yes _ = Yes Refl
-    decEq MacM3 MacM3 | Yes _ = Yes Refl
-    decEq MacM4 MacM4 | Yes _ = Yes Refl
-    decEq MacM5 MacM5 | Yes _ = Yes Refl
-    decEq MacM6 MacM6 | Yes _ = Yes Refl
+DecEq MacTier where decEq = decEqByTag macTag macTagInj
 
 public export
 data IosTier = IosIPad | IosIPhone18Pro
@@ -111,16 +114,16 @@ data X86Tier = Zen3 | Zen4 | Zen5
 x86Tag : X86Tier -> Nat
 x86Tag Zen3 = 0; x86Tag Zen4 = 1; x86Tag Zen5 = 2
 
+x86TagInj : {0 x, y : X86Tier} -> x86Tag x = x86Tag y -> x = y
+x86TagInj {x = Zen3}{y = Zen3} _ = Refl
+x86TagInj {x = Zen4}{y = Zen4} _ = Refl
+x86TagInj {x = Zen5}{y = Zen5} _ = Refl
+
 public export
 Eq X86Tier where a == b = x86Tag a == x86Tag b
 
 public export
-DecEq X86Tier where
-  decEq a b with (decNat (x86Tag a) (x86Tag b))
-    decEq a b | No neq = No (\eq => neq (cong x86Tag eq))
-    decEq Zen3 Zen3 | Yes _ = Yes Refl
-    decEq Zen4 Zen4 | Yes _ = Yes Refl
-    decEq Zen5 Zen5 | Yes _ = Yes Refl
+DecEq X86Tier where decEq = decEqByTag x86Tag x86TagInj
 
 ||| GPU callers supply the exact same profile as the array planner.
 ||| Unresolved host requests live in `TargetSpec` and can never reach passes or profiles.
@@ -162,28 +165,16 @@ concreteTargetCode (TgtGpu p)                  = gpuTargetCode p
 
 public export
 concreteTargetFromCode : Bits8 -> Maybe ConcreteTarget
-concreteTargetFromCode 0  = Just (TgtMac MacHost)
-concreteTargetFromCode 1  = Just (TgtMac MacM1)
-concreteTargetFromCode 2  = Just (TgtMac MacM2)
-concreteTargetFromCode 3  = Just (TgtMac MacM3)
-concreteTargetFromCode 4  = Just (TgtMac MacM4)
-concreteTargetFromCode 5  = Just (TgtMac MacM5)
-concreteTargetFromCode 6  = Just (TgtMac MacM6)
-concreteTargetFromCode 7  = Just (TgtIos IosIPad)
-concreteTargetFromCode 8  = Just (TgtIos IosIPhone18Pro)
-concreteTargetFromCode 9  = Just (TgtArm64Linux Arm64Linux4K)
-concreteTargetFromCode 10 = Just (TgtArm64Linux Arm64Linux16K)
-concreteTargetFromCode 11 = Just (TgtX86 Zen3)
-concreteTargetFromCode 12 = Just (TgtX86 Zen4)
-concreteTargetFromCode 13 = Just (TgtX86 Zen5)
-concreteTargetFromCode 14 = Just TgtWasm64
-concreteTargetFromCode 16 = Just (TgtGpu (ProfMetal MetalM2))
-concreteTargetFromCode 21 = Just (TgtGpu (ProfPtx PtxSm86))
-concreteTargetFromCode 22 = Just (TgtGpu (ProfPtx (PtxBlackwell Sm100a)))
-concreteTargetFromCode 26 = Just (TgtGpu (ProfMetal (MetalFamily Apple10)))
-concreteTargetFromCode 27 = Just (TgtGpu (ProfMetal (MetalFamily Apple11)))
-concreteTargetFromCode 28 = Just (TgtGpu (ProfPtx (PtxBlackwell Sm103a)))
-concreteTargetFromCode _  = Nothing
+concreteTargetFromCode b = case b of
+  0  => Just (TgtMac MacHost);             1  => Just (TgtMac MacM1)
+  2  => Just (TgtMac MacM2);               3  => Just (TgtMac MacM3)
+  4  => Just (TgtMac MacM4);               5  => Just (TgtMac MacM5)
+  6  => Just (TgtMac MacM6);               7  => Just (TgtIos IosIPad)
+  8  => Just (TgtIos IosIPhone18Pro);      9  => Just (TgtArm64Linux Arm64Linux4K)
+  10 => Just (TgtArm64Linux Arm64Linux16K); 11 => Just (TgtX86 Zen3)
+  12 => Just (TgtX86 Zen4);                13 => Just (TgtX86 Zen5)
+  14 => Just TgtWasm64
+  c  => map TgtGpu (find (\p => gpuTargetCode p == c) allGpuProfiles)
 
 public export
 Eq ConcreteTarget where
@@ -338,8 +329,6 @@ isTaggedMacTarget (TgtMac MacM6) = True
 isTaggedMacTarget _              = False
 
 -- Closed architectural enums & sentinel-free capability records
-
-public export data Mxf4Mode     = Mxf4SwUnpack | Mxf4Tcgen05
 
 public export
 record GridLimits where

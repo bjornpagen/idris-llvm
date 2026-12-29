@@ -176,14 +176,29 @@ public export
 ptxAmpereMma : MmaGeom
 ptxAmpereMma = MkMmaGeom 16 8 16 (LTESucc LTEZero) (LTESucc LTEZero) (LTESucc LTEZero)
 
-public export
-gpuLimits : GpuProfileId -> GpuLimits
-gpuLimits (ProfMetal _) = MkGpuLimits
+-- Explicit per-profile constructors (no wildcard collapse across the 6 GPU profiles).
+metalLimits : GpuLimits
+metalLimits = MkGpuLimits
   (MkGridLimits 4294967295 4294967295 4294967295 (Just 4294967295))
   (MkGroupLimits 1024 1024 1024 1024 32 16384 31 0 1 False)
   (MetalTgLim 32768 16)
   Nothing Nothing
   (MmaWarpAtom metalMma)
+
+blackwellLimits : GpuLimits
+blackwellLimits = MkGpuLimits
+  (MkGridLimits 2147483647 65535 65535 Nothing)
+  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 16 False)
+  (PtxSharedLim 233472 232448 49152 16 128)
+  (Just (MkSmLimits 2048 64 65536 255 8 4))
+  (Just (MkTmemLimits 262144 512 32))
+  (MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl)
+
+public export
+gpuLimits : GpuProfileId -> GpuLimits
+gpuLimits (ProfMetal MetalM2)               = metalLimits
+gpuLimits (ProfMetal (MetalFamily Apple10)) = metalLimits
+gpuLimits (ProfMetal (MetalFamily Apple11)) = metalLimits
 gpuLimits (ProfPtx PtxSm86) = MkGpuLimits
   (MkGridLimits 2147483647 65535 65535 Nothing)
   (MkGroupLimits 1024 1024 64 1024 32 0 128 16 1 False)
@@ -191,13 +206,8 @@ gpuLimits (ProfPtx PtxSm86) = MkGpuLimits
   (Just (MkSmLimits 1536 48 65536 255 8 4))
   Nothing
   (MmaWarpAtom ptxAmpereMma)
-gpuLimits (ProfPtx (PtxBlackwell _)) = MkGpuLimits
-  (MkGridLimits 2147483647 65535 65535 Nothing)
-  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 16 False)
-  (PtxSharedLim 233472 232448 49152 16 128)
-  (Just (MkSmLimits 2048 64 65536 255 8 4))
-  (Just (MkTmemLimits 262144 512 32))
-  (MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl)
+gpuLimits (ProfPtx (PtxBlackwell Sm100a))   = blackwellLimits
+gpuLimits (ProfPtx (PtxBlackwell Sm103a))   = blackwellLimits
 
 public export
 appleCpuCaps : Nat -> Maybe MmaGeom -> Bool -> CpuCaps
@@ -233,55 +243,27 @@ x86Caps Zen3 = x86CpuCaps 256 False
 x86Caps Zen4 = x86CpuCaps 512 True
 x86Caps Zen5 = x86CpuCaps 512 True
 
+-- Single source of truth: derive GPU caps directly from `gpuLimits`.
 public export
-metalCaps : MetalTier -> GpuCaps
-metalCaps _ = MkGpuCaps Page16K 128 1024 32 32768
-                        (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
-                        (MmaWarpAtom metalMma) True False
-
-public export
-ptxCaps : PtxTier -> GpuCaps
-ptxCaps PtxSm86 = MkGpuCaps Page4K 128 1024 32 101376
-                            (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
-                            (MmaWarpAtom ptxAmpereMma) False True
-ptxCaps (PtxBlackwell _) = MkGpuCaps Page4K 128 1024 32 232448
-                                     (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
-                                     (MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl) False True
+gpuCapsOfProfile : GpuProfileId -> GpuCaps
+gpuCapsOfProfile p =
+  let lim = gpuLimits p
+      (pg, unified, asyncC) = case gpuBackend p of
+        BackendMetal => (Page16K, True, False)
+        _            => (Page4K, False, True)
+  in MkGpuCaps pg 128 1024 lim.group.subgroupWidth (maxBlockSharedOf lim.shared)
+               (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
+               lim.mma unified asyncC
 
 public export
 targetCaps : ConcreteTarget -> TargetCaps
-targetCaps (TgtMac t)        = CapsCpu (macCaps t)
-targetCaps (TgtIos t)        = CapsCpu (iosCaps t)
-targetCaps (TgtArm64Linux t) = CapsCpu (arm64LinuxCaps t)
-targetCaps (TgtX86 t)        = CapsCpu (x86Caps t)
-targetCaps TgtWasm64         = CapsWasm64
-targetCaps (TgtGpu (ProfMetal t)) = CapsMetal (metalCaps t)
-targetCaps (TgtGpu (ProfPtx t)) = CapsPtx (ptxCaps t)
-
--- Backend-specific tier capabilities (never polluted across families)
-
-public export
-metalHasIcb : MetalTier -> Bool
-metalHasIcb _ = True
-
-public export
-metalAllowsCrossTgSpin : MetalTier -> Bool
-metalAllowsCrossTgSpin _ = False
-
-public export
-ptxHasTma : PtxTier -> Bool
-ptxHasTma PtxSm86   = False
-ptxHasTma (PtxBlackwell _) = True
-
-public export
-ptxHasTmem : PtxTier -> Bool
-ptxHasTmem (PtxBlackwell _) = True
-ptxHasTmem PtxSm86 = False
-
-public export
-ptxMxf4Mode : PtxTier -> Mxf4Mode
-ptxMxf4Mode PtxSm86   = Mxf4SwUnpack
-ptxMxf4Mode (PtxBlackwell _) = Mxf4Tcgen05
+targetCaps (TgtMac t)               = CapsCpu (macCaps t)
+targetCaps (TgtIos t)               = CapsCpu (iosCaps t)
+targetCaps (TgtArm64Linux t)        = CapsCpu (arm64LinuxCaps t)
+targetCaps (TgtX86 t)               = CapsCpu (x86Caps t)
+targetCaps TgtWasm64                = CapsWasm64
+targetCaps (TgtGpu p@(ProfMetal _)) = CapsMetal (gpuCapsOfProfile p)
+targetCaps (TgtGpu p@(ProfPtx _))   = CapsPtx (gpuCapsOfProfile p)
 
 -- Geometry is a property of every concrete target.
 
@@ -307,24 +289,36 @@ TargetGeomValid (CapsMetal g) = GpuGeomValid g
 TargetGeomValid (CapsPtx g)   = GpuGeomValid g
 public export
 0 targetGeomValid : (t : ConcreteTarget) -> TargetGeomValid (targetCaps t)
-targetGeomValid (TgtMac MacHost)              = ((8 ** (LTESucc LTEZero, Refl)),  (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtMac MacM1)                = ((8 ** (LTESucc LTEZero, Refl)),  (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtMac MacM2)                = ((8 ** (LTESucc LTEZero, Refl)),  (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtMac MacM3)                = ((8 ** (LTESucc LTEZero, Refl)),  (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtMac MacM4)                = ((8 ** (LTESucc LTEZero, Refl)),  (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtMac MacM5)                = ((8 ** (LTESucc LTEZero, Refl)),  (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtMac MacM6)                = ((8 ** (LTESucc LTEZero, Refl)),  (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtIos IosIPad)              = ((8 ** (LTESucc LTEZero, Refl)),  (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtIos IosIPhone18Pro)       = ((8 ** (LTESucc LTEZero, Refl)),  (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtArm64Linux Arm64Linux4K)  = ((16 ** (LTESucc LTEZero, Refl)), (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtArm64Linux Arm64Linux16K) = ((16 ** (LTESucc LTEZero, Refl)), (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtX86 Zen3)                 = ((16 ** (LTESucc LTEZero, Refl)), (4 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtX86 Zen4)                 = ((16 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid (TgtX86 Zen5)                 = ((16 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
-targetGeomValid TgtWasm64                     = ()
-targetGeomValid (TgtGpu (ProfMetal _)) = (Refl, Refl, LTESucc LTEZero, (2 ** (LTESucc LTEZero, Refl)))
-targetGeomValid (TgtGpu (ProfPtx PtxSm86)) = (Refl, Refl, LTESucc LTEZero, (4 ** (LTESucc LTEZero, Refl)))
-targetGeomValid (TgtGpu (ProfPtx (PtxBlackwell _))) = (Refl, Refl, LTESucc LTEZero, (Refl, (256 ** (LTESucc LTEZero, Refl))))
+targetGeomValid t = case t of
+  TgtMac MacHost              => cpu8x2
+  TgtMac MacM1                => cpu8x2
+  TgtMac MacM2                => cpu8x2
+  TgtMac MacM3                => cpu8x2
+  TgtMac MacM4                => cpu8x8
+  TgtMac MacM5                => cpu8x8
+  TgtMac MacM6                => cpu8x8
+  TgtIos IosIPad              => cpu8x8
+  TgtIos IosIPhone18Pro       => cpu8x8
+  TgtArm64Linux Arm64Linux4K  => cpu16x2
+  TgtArm64Linux Arm64Linux16K => cpu16x2
+  TgtX86 Zen3                 => cpu16x4
+  TgtX86 Zen4                 => cpu16x8
+  TgtX86 Zen5                 => cpu16x8
+  TgtWasm64                   => ()
+  TgtGpu (ProfMetal MetalM2)               => metalOk
+  TgtGpu (ProfMetal (MetalFamily Apple10)) => metalOk
+  TgtGpu (ProfMetal (MetalFamily Apple11)) => metalOk
+  TgtGpu (ProfPtx PtxSm86)                 => (Refl, Refl, LTESucc LTEZero, (4 ** (LTESucc LTEZero, Refl)))
+  TgtGpu (ProfPtx (PtxBlackwell Sm100a))   => blackwellOk
+  TgtGpu (ProfPtx (PtxBlackwell Sm103a))   => blackwellOk
+  where
+    cpu8x2 = ((8 ** (LTESucc LTEZero, Refl)), (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    cpu8x8 = ((8 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    cpu16x2 = ((16 ** (LTESucc LTEZero, Refl)), (2 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    cpu16x4 = ((16 ** (LTESucc LTEZero, Refl)), (4 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    cpu16x8 = ((16 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
+    metalOk = (Refl, Refl, LTESucc LTEZero, (2 ** (LTESucc LTEZero, Refl)))
+    blackwellOk = (Refl, Refl, LTESucc LTEZero, (Refl, (256 ** (LTESucc LTEZero, Refl))))
 
 ||| Sealed hardware descriptor. Constructible ONLY via `targetHardware`,
 ||| carrying zero text fields, zero sentinel numbers, and a machine-checked
@@ -482,7 +476,9 @@ targetCpuFlag (TgtX86 Zen3)                 = "znver3"
 targetCpuFlag (TgtX86 Zen4)                 = "znver4"
 targetCpuFlag (TgtX86 Zen5)                 = "znver5"
 targetCpuFlag TgtWasm64                     = "generic"
-targetCpuFlag (TgtGpu (ProfMetal _)) = "metal4.0"
+targetCpuFlag (TgtGpu (ProfMetal MetalM2))               = "metal3.2"
+targetCpuFlag (TgtGpu (ProfMetal (MetalFamily Apple10))) = "metal4.0"
+targetCpuFlag (TgtGpu (ProfMetal (MetalFamily Apple11))) = "metal4.0"
 targetCpuFlag (TgtGpu (ProfPtx tier)) = ptxArch tier
 
 public export

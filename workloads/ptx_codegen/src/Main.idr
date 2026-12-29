@@ -50,8 +50,6 @@ checkCase constructed incoming tier wc = do
         Right ()
       _ => Right ()
     Element image _ <- mapFst show (authorizeLaunch ready)
-    Left (PlanLegalityError (ErrUnknownPostCompile _)) <- pure (clearBoundLaunch image unknownPostCompile)
-      | _ => Left "missing compile facts did not block execution"
     r <- mapFst show (emitPTX tier [image])
     let binding = singleBinding r
     unless (binding.tier == tier && binding.entryName == spec.name && binding.blockDim == launchBlockDims spec.launch

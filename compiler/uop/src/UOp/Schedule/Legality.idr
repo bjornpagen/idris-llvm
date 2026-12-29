@@ -26,9 +26,6 @@ lteBoolSound (S _) Z     h = absurd h
 lteBoolSound (S a) (S b) h = LTESucc (lteBoolSound a b h)
 
 public export
-data RequiredFact = CompiledProfile | RegisterLimits | DynamicOptIn
-
-public export
 data LegalErr
   = ErrBadTileFactor Nat
   | ErrThreadsOverflow Nat Nat
@@ -37,7 +34,6 @@ data LegalErr
   | ErrWarpMisaligned Nat Nat
   | ErrSharedOverflow Nat Nat
   | ErrSharedMismatch Nat Nat
-  | ErrDynamicSharedNotOptedIn Nat Nat
   | ErrLocalMemOverflow Nat Nat
   | ErrRegsOverflow Nat Nat
   | ErrBufferSlotsOverflow Nat Nat
@@ -57,10 +53,7 @@ data LegalErr
   | ErrContractionGeometry ContractionTileKind Nat Nat
   | ErrUnsupportedFence
   | ErrGridSpinForbidden
-  | ErrUnknownPostCompile RequiredFact
-  | ErrCompiledProfileMismatch GpuProfileId GpuProfileId
   | ErrUnboundGrid
-  | ErrSubgroupMismatch Nat Nat
 
 public export
 Show LegalErr where
@@ -71,7 +64,6 @@ Show LegalErr where
   show (ErrWarpMisaligned got w)         = "threads/group " ++ show got ++ " not multiple of subgroup " ++ show w
   show (ErrSharedOverflow got lim)       = "shared memory " ++ show got ++ "B > max " ++ show lim ++ "B"
   show (ErrSharedMismatch got expB)      = "forged sharedBytes " ++ show got ++ "B /= exact " ++ show expB ++ "B"
-  show (ErrDynamicSharedNotOptedIn g l)  = "dynamic shared " ++ show g ++ "B exceeds opt-in " ++ show l ++ "B"
   show (ErrLocalMemOverflow got lim)     = "local memory/thread " ++ show got ++ "B > max " ++ show lim ++ "B"
   show (ErrRegsOverflow got lim)         = "registers/thread " ++ show got ++ " > max " ++ show lim
   show (ErrBufferSlotsOverflow got lim)  = "buffer slots " ++ show got ++ " > max " ++ show lim
@@ -91,13 +83,7 @@ Show LegalErr where
   show (ErrContractionGeometry k x y)    = "invalid " ++ show k ++ " launch geometry for " ++ show x ++ "x" ++ show y
   show ErrUnsupportedFence              = "device or system fence unsupported on this profile"
   show ErrGridSpinForbidden              = "cross-block grid spin wait forbidden (unscheduled blocks cannot progress)"
-  show (ErrUnknownPostCompile what)      = "launch clearance requires post-compile fact: " ++ case what of
-    CompiledProfile => "loaded GPU profile"
-    RegisterLimits => "SM register limits"
-    DynamicOptIn => "CUDA dynamic shared opt-in attribute"
-  show (ErrCompiledProfileMismatch p got) = "expected " ++ show p ++ ", loaded " ++ show got
   show ErrUnboundGrid                    = "launch requires a bound nonempty grid"
-  show (ErrSubgroupMismatch got expW)    = "compiled subgroup width " ++ show got ++ " /= expected " ++ show expW
 
 ||| Exact 2D warp participation rule: a 2D block `(bx, by)` has uniform 32-lane
 ||| warps iff `bx` is a multiple of 32 OR `bx` divides 32 with `bx * by` a multiple of 32.
@@ -140,16 +126,6 @@ record StaticBill where
   bufferSlots         : Nat
   grid                : Maybe (Nat, Nat, Nat)
 
-||| The host identifies the loaded artifact. No pure public constructor
-||| exists to forge post-compile clearance facts outside a verified host.
-export
-data PostCompileFacts = NoCompilation
-                      | MetalPipeline MetalTier Nat Nat Nat
-                      | PtxFunction PtxTier Nat Nat Nat Nat (CompileFact Nat)
-
-export unknownPostCompile : PostCompileFacts
-unknownPostCompile = NoCompilation
-
 ||| Allocate whole register granules in the busiest 32-lane warp partition.
 public export
 ptxMaxRegsForWarps : SmLimits -> Nat -> Nat
@@ -166,12 +142,6 @@ data StaticAdmitted : (0 p : GpuProfileId) -> StaticBill -> Type where
   MkStaticAdmitted : (0 p : GpuProfileId) -> (bill : StaticBill) -> StaticAdmitted p bill
 
 export
-data LaunchCleared : (0 p : GpuProfileId) -> StaticBill -> PostCompileFacts -> Type where
-  MkLaunchCleared : (0 p : GpuProfileId) -> (0 bill : StaticBill) ->
-                    (0 facts : PostCompileFacts) -> (0 bound : isJust bill.grid = True) ->
-                    LaunchCleared p bill facts
-
-export
 admitStaticBill : (p : GpuProfileId) -> (bill : StaticBill) -> Either LegalErr (StaticAdmitted p bill)
 admitStaticBill p b = do
   let lim = gpuLimits p
@@ -182,7 +152,7 @@ admitStaticBill p b = do
   when (b.blockX == 0 || b.blockY == 0 || b.blockZ == 0) (Left (ErrThreadsOverflow 0 g.maxThreadsPerGroup))
   traverse_ (checkMax ErrBlockDimOverflow) [(b.blockX, g.maxBlockX), (b.blockY, g.maxBlockY), (b.blockZ, g.maxBlockZ)]
   checkMax ErrThreadsOverflow (th, g.maxThreadsPerGroup)
-  when (b.needsWarpAlign && not (warpDivisible2D g.subgroupWidth b.blockX (b.blockY * b.blockZ)))
+  when (b.needsWarpAlign && not (warpUniform2D p g.subgroupWidth b.blockX b.blockY b.blockZ))
        (Left (ErrWarpMisaligned th g.subgroupWidth))
   checkMax ErrLocalMemOverflow (b.localBytesPerThread, g.maxLocalBytesPerThread)
   checkMax ErrBufferSlotsOverflow (b.bufferSlots, g.maxBufferSlots)
@@ -209,39 +179,6 @@ admitStaticBill p b = do
         Nothing => Right ()
         Just cap => traverse_ (checkMax ErrGridLimitOverflow) [(gx * b.blockX, cap), (gy * b.blockY, cap), (gz * b.blockZ, cap)]
   Right (MkStaticAdmitted p b)
-
-||| A static bill without a nonempty bound grid is never a submission.
-export
-clearForLaunch : (p : GpuProfileId) -> {0 bill : StaticBill} -> StaticAdmitted p bill ->
-                 (facts : PostCompileFacts) -> Either LegalErr (LaunchCleared p bill facts)
-clearForLaunch p (MkStaticAdmitted _ b) f = do
-  -- Static admission already checked every dimension if a grid was given.
-  let IsTrue bound = decideBool (isJust b.grid) | IsFalse _ => Left ErrUnboundGrid
-  case f of
-    NoCompilation => Left (ErrUnknownPostCompile CompiledProfile)
-    MetalPipeline tier w fixed cap => common (ProfMetal tier) w fixed cap
-    PtxFunction tier w fixed cap regs opt => do
-      common (ProfPtx tier) w fixed cap
-      let Just sm = lim.sm | Nothing => Left (ErrUnknownPostCompile RegisterLimits)
-          limit = ptxMaxRegsForWarps sm (natCeilDiv threads w)
-      when (regs > limit) (Left (ErrRegsOverflow regs limit))
-      -- The combined footprint triggers opt-in. The attribute covers dynamic bytes alone.
-      when (fixed + b.dynamicSharedBytes > maxStaticSharedOf lim.shared) $ do
-        Known allowed <- pure opt | UnknownPostCompile => Left (ErrUnknownPostCompile DynamicOptIn)
-        when (b.dynamicSharedBytes > allowed) (Left (ErrDynamicSharedNotOptedIn b.dynamicSharedBytes allowed))
-  Right (MkLaunchCleared p b f bound)
-  where
-    lim : GpuLimits
-    lim = gpuLimits p
-    threads : Nat
-    threads = b.blockX * b.blockY * b.blockZ
-    common : GpuProfileId -> Nat -> Nat -> Nat -> Either LegalErr ()
-    common actual w fixed cap = do
-      when (actual /= p) (Left (ErrCompiledProfileMismatch p actual))
-      when (w /= lim.group.subgroupWidth) (Left (ErrSubgroupMismatch w lim.group.subgroupWidth))
-      when (threads > cap) (Left (ErrThreadsOverflow threads cap))
-      -- The admitted bill already bounds both static and combined storage.
-      when (fixed > b.staticSharedBytes) (Left (ErrSharedOverflow fixed b.staticSharedBytes))
 
 -- 3. Closed Numeric Legality & Unified Contraction Schedule Checking
 

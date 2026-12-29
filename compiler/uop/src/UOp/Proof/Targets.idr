@@ -19,18 +19,21 @@ zen3FloorContract = (Refl, Refl, Refl, Refl, Refl)
 
 ||| All Metal profiles forbid cross-TG spinlocks.
 public export
-0 metalForbidsCrossTgSpin : (t : MetalTier) -> metalAllowsCrossTgSpin t = False
-metalForbidsCrossTgSpin _ = Refl
+0 metalForbidsCrossTgSpin : (t : MetalTier) -> (gpuLimits (ProfMetal t)).group.allowsCrossBlockSpin = False
+metalForbidsCrossTgSpin MetalM2               = Refl
+metalForbidsCrossTgSpin (MetalFamily Apple10) = Refl
+metalForbidsCrossTgSpin (MetalFamily Apple11) = Refl
 
-||| ALL Metal tiers guarantee 32-wide SIMDgroups, 32 KiB TG SRAM, ICB, and unified memory.
+||| ALL Metal tiers guarantee 32-wide SIMDgroups, 32 KiB TG SRAM, and unified memory.
 public export
 0 allMetalFloorGeometry :
   (t : MetalTier) ->
-  ( (metalCaps t).warpWidth = 32
-  , (metalCaps t).sharedMemBytes = 32768
-  , (metalCaps t).hasUnifiedMemory = True
-  , metalHasIcb t = True )
-allMetalFloorGeometry _ = (Refl, Refl, Refl, Refl)
+  ( (gpuCapsOfProfile (ProfMetal t)).warpWidth = 32
+  , (gpuCapsOfProfile (ProfMetal t)).sharedMemBytes = 32768
+  , (gpuCapsOfProfile (ProfMetal t)).hasUnifiedMemory = True )
+allMetalFloorGeometry MetalM2               = (Refl, Refl, Refl)
+allMetalFloorGeometry (MetalFamily Apple10) = (Refl, Refl, Refl)
+allMetalFloorGeometry (MetalFamily Apple11) = (Refl, Refl, Refl)
 
 
 ||| Apple Silicon macOS & iOS floor across ALL Mac and iOS tiers:
@@ -53,7 +56,8 @@ appleSiliconFloorContract =
 
 public export
 0 blackwellNativeMxf4Proof : (a : BlackwellArch) ->
-  ( ptxHasTma (PtxBlackwell a) = True, ptxHasTmem (PtxBlackwell a) = True
-  , ptxMxf4Mode (PtxBlackwell a) = Mxf4Tcgen05
-  , (ptxCaps (PtxBlackwell a)).sharedMemBytes = 232448 )
-blackwellNativeMxf4Proof _ = (Refl, Refl, Refl, Refl)
+  ( isJust (gpuLimits (ProfPtx (PtxBlackwell a))).tmem = True
+  , maxBlockSharedOf (gpuLimits (ProfPtx (PtxBlackwell a))).shared = 232448
+  , (gpuCapsOfProfile (ProfPtx (PtxBlackwell a))).sharedMemBytes = 232448 )
+blackwellNativeMxf4Proof Sm100a = (Refl, Refl, Refl)
+blackwellNativeMxf4Proof Sm103a = (Refl, Refl, Refl)

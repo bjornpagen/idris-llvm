@@ -84,7 +84,7 @@ public export
 tySupportsWarpSimdCombine : BackendKind -> Ty -> Bool
 tySupportsWarpSimdCombine BackendMetal TF32         = True
 tySupportsWarpSimdCombine BackendMetal TF16         = True
-tySupportsWarpSimdCombine BackendMetal (TInt w _)   = w /= W64
+tySupportsWarpSimdCombine BackendMetal (TInt w _)   = w == W16 || w == W32
 tySupportsWarpSimdCombine BackendPTX   (TInt w _)   = w == W32 || w == W64
 tySupportsWarpSimdCombine BackendPTX   t            = isArithFloatTy t
 tySupportsWarpSimdCombine _            _            = False
@@ -508,10 +508,9 @@ data DispatchGrid = DispatchEmpty | DispatchRun Nat Nat Nat Nat Nat Nat
 public export
 record IndexedGraph where
   constructor MkIndexedGraph
+  checked        : KernelChecked
   nodeMap        : SM.SortedMap UOpId UOpNode
   argMap         : SM.SortedMap UOpId (RegionId, Nat, BlockArg)
-  rgnMap         : SM.SortedMap RegionId RegionNode
-  anchored       : SS.SortedSet UOpId
   views          : SM.SortedMap UOpId StridedView
   hasImplicitOut : Bool
 
@@ -788,13 +787,43 @@ Show DeviceFault where
 export scratchAt : GpuKernelSpec p -> UOpId -> Either DeviceFault SharedBuffer
 scratchAt spec u = maybe (Left (MissingScratch u)) Right (SM.lookup u (realization spec).scratch)
 
+hexLower : Integer -> String
+hexLower n =
+  let d : Integer -> Char
+      d k = if k < 10 then chr (ord '0' + cast k) else chr (ord 'a' + cast (k - 10))
+      go : List Char -> Integer -> List Char
+      go acc x = if x < 16 then d x :: acc else go (d (x `mod` 16) :: acc) (x `div` 16)
+  in pack (go [] (if n < 0 then 0 else n))
+
+reservedKernelWords : List String
+reservedKernelWords =
+  [ "kernel", "device", "constant", "thread", "threadgroup", "void"
+  , "float", "half", "bfloat", "int", "uint", "long", "ulong", "short", "ushort", "char", "uchar", "bool"
+  , "main", "entry", "return", "select", "fma", "exp", "log", "sin", "cos", "tan", "pow", "sqrt"
+  , "gid", "lid", "tgid", "tg_size", "simd_lane", "simd_id" ]
+
+||| Injective, ASCII-safe, keyword-safe kernel identifier encoder.
+||| Preserves ordinary ASCII names while preventing Unicode (`fα` vs `fβ`),
+||| leading-digit, empty-string, and MSL/PTX helper collisions (`idris_*`, `smem_*`, keywords).
 public export
 sanitizeKernelName : String -> String
+sanitizeKernelName "" = "_xe_"
 sanitizeKernelName raw =
-  let cs = map (\c => if isAlphaNum c || c == '_' then c else '_') (unpack raw)
-  in case cs of
-       []       => "idris_kernel"
-       (c :: _) => if isDigit c then "k_" ++ pack cs else pack cs
+  let escChars : List Char -> List Char
+      escChars [] = []
+      escChars ('_' :: 'x' :: rest) = '_' :: 'x' :: 'x' :: escChars rest
+      escChars (c :: rest) =
+        let code = ord c
+        in if (code >= 48 && code <= 57) || (code >= 65 && code <= 90)
+              || (code >= 97 && code <= 122) || c == '_'
+             then c :: escChars rest
+             else unpack ("_x" ++ hexLower (cast code) ++ "_") ++ escChars rest
+      body = pack (escChars (unpack raw))
+      needsPrefix = case unpack raw of
+        (c :: _) => isDigit c || isPrefixOf "idris_" raw || isPrefixOf "smem_" raw
+                    || elem raw reservedKernelWords
+        []       => False
+  in if needsPrefix then "_xr_" ++ body else body
 
 export (.name) : GpuKernelSpec p -> String
 (.name) spec = sanitizeKernelName spec.body.fnName
@@ -811,9 +840,9 @@ export (.blockY) : GpuKernelSpec p -> Nat
 -- 7. Pure Indexed Graph, Control Transfer & Range Utilities
 
 public export findNodeM    : IndexedGraph -> UOpId -> Maybe UOpNode
-findNodeM ig u = SM.lookup u ig.nodeMap
+findNodeM ig u = kcNode ig.checked u
 public export findRgnM     : IndexedGraph -> RegionId -> Maybe RegionNode
-findRgnM ig r = SM.lookup r ig.rgnMap
+findRgnM ig r = kcRegion ig.checked r
 public export findValueTyM : IndexedGraph -> UOpId -> Maybe Ty
 findValueTyM ig u = case findNodeM ig u of
   Just n  => Just n.ty
@@ -1003,16 +1032,19 @@ footprints p fg ig root scratch written launch partitioned = do
       (InstJump dest, _)           => (ok && isJust (findRgnM ig dest >>= transferClass n.home []), spans)
       _ => acc
 
+    -- Check ALL descendant regions under `RgnLoop` (via A4 `SubtreeSpan`),
+    -- catching nested switch-arm / range-body cross-block spin deadlocks.
     checkSpin : RegionNode -> Either PlanFailure ()
     checkSpin rn = when (rn.kind == RgnLoop) $ do
-      let hasSpinOp = any (\sid => case findNodeM ig sid of
-            Just nd => case nd.instr of
-              InstExchange _ _      => True
-              InstLoad              => case nd.src of
-                [buf, _] => isJust (rootSlotM ig root Unique buf)
+      let hasSpinOp = any (\cand => kcIsSubtree ig.checked rn.rgnId cand.rgnId &&
+            any (\sid => case findNodeM ig sid of
+              Just nd => case nd.instr of
+                InstExchange _ _      => True
+                InstLoad              => case nd.src of
+                  [buf, _] => isJust (rootSlotM ig root Unique buf)
+                  _ => False
                 _ => False
-              _ => False
-            Nothing => False) rn.stmts
+              Nothing => False) cand.stmts) fg.regions
       when hasSpinOp (Left (PlanLegalityError ErrGridSpinForbidden))
 
     unsupportedFence : UOpNode -> Bool
@@ -1133,8 +1165,8 @@ footprints p fg ig root scratch written launch partitioned = do
         parents <- participation counts warp rest step.site.home
         if not (isLaunchAxis step.site) then pure parents else do
           (dim, axis) <- elementAxis launch step.site.nodeId
-          let (bx, by, _) = launchBlockDims launch
-          when warp (guard (warpDivisible2D 32 bx by))
+          let (bx, by, bz) = launchBlockDims launch
+          when warp (guard (warpUniform2D p 32 bx by bz))
           let size = if not warp then axis.width else case dim of
                 ElementX => min bx 32
                 ElementY => max 1 (natDiv 32 bx)
@@ -1269,8 +1301,9 @@ matchMetalGroup p {isMetal} fg ig bx = maybe (refuse GroupForm) Right $ do
       let outer = if isJust row then [root.rgnId, work.rgnId] else [root.rgnId]
           last  = case write of LeaderStores _ => []; ColumnLoop r _ _ => [r.rgnId]
           ids = outer ++ map (\f => f.red.bodyId) folds ++ last
-      guard (length fg.regions == length ids && sort ids == SM.keys ig.rgnMap)
-      let covered = foldl (\s, r => SS.insert r.term s) ig.anchored fg.regions
+      guard (length fg.regions == length ids && sort ids == sort (map (.rgnId) fg.regions))
+      let covered = foldl (\s, r => SS.insert r.term s)
+                      (foldl (\s, r => foldl (flip SS.insert) s r.stmts) SS.empty fg.regions) fg.regions
       guard (all (\n => opRole n.op == RolePure || SS.contains n.nodeId covered) fg.nodes)
       pure (MkRowFoldPlan folds write)
 
@@ -1398,7 +1431,7 @@ skippableAxis fg ig axis = case axis.instr of
   InstRange _ body =>
     not ig.hasImplicitOut && all (\n => case n.instr of
       InstRange {} => True; InstReturn => True
-      _ => opRole n.op == RolePure || isRegionDescOf fg.regions ig.rgnMap n.home body) fg.nodes
+      _ => opRole n.op == RolePure || kcIsSubtree ig.checked body n.home) fg.nodes
   _ => False
 
 checkRows : FnGraph -> IndexedGraph -> List OutputWrites -> UOpNode -> UOpNode -> Maybe (List (Nat, Ty, StorageDomain))
@@ -1422,7 +1455,7 @@ checkRows fg ig writes a b = do
       if ix == i && not (isLaunchAxis b) then Just (onePerRow rows write)
         else if ix == j && not (isLaunchAxis a) then Just (onePerRow cols write)
         else do
-          layout <- outputIndex ig.nodeMap ig.rgnMap fg.regions fg.root inner i j n ix
+          layout <- outputIndex ig.nodeMap (kcRegion ig.checked) (kcIsSubtree ig.checked) fg.regions fg.root inner i j n ix
           pure (write.slot, write.element, !(outputDomain fg ig rows cols layout))
 
 elementLaunch : {p : GpuProfileId} -> FnGraph -> IndexedGraph -> List OutputWrites -> Nat ->
@@ -1521,19 +1554,26 @@ cooperativeDomains fg writes lm = case lm of
     columns : AffineBound -> UOpId -> Maybe (List (Nat, Ty, StorageDomain))
     columns m w = map (\n => map (\wr => (wr.slot, wr.element, rectangle m n n)) writes) (affineBound fg w)
 
+launchNeedsWarpAlign : LaunchMapping p -> Bool
+launchNeedsWarpAlign (MapWarpPerRow {})  = True
+launchNeedsWarpAlign (MapGroupPerRow {}) = True
+launchNeedsWarpAlign (MapSingleGroup {}) = True
+launchNeedsWarpAlign (MapTiledMma {})    = True
+launchNeedsWarpAlign _                   = False
+
 realize p req kernel = do
   let fg  = kernel.graph
+      kc  = kernelChecked kernel
       lim = gpuLimits p
-      base = MkIndexedGraph
+      args = foldl (\m, r => foldl (\acc, (i, a) => SM.insert a.argId (r.rgnId, i, a) acc) m (zip [0..length r.args] r.args)) SM.empty fg.regions
+      base = MkIndexedGraph kc
                (foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes)
-               (indexArgs fg.regions)
-               (foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions)
-               (foldl (\s, r => foldl (flip SS.insert) s r.stmts) SS.empty fg.regions)
+               args
                SM.empty (fg.retTy /= TUnit)
   let Just views = indexViews base fg.nodes | Nothing => refuse CyclicView
   let ig = { views := views } base
   let Just root = findRgnM ig fg.root | Nothing => refuse NoRoot
-  let Just (ps, written) = kernelBindings fg ig.argMap (\u => case map (.instr) (findNodeM ig u) of Just (InstAlloc _) => True; _ => False)
+  let Just (ps, written) = kernelBindings fg (\u => case map (.instr) (findNodeM ig u) of Just (InstAlloc _) => True; _ => False)
         | Nothing => refuse OutputBinding
   when (ig.hasImplicitOut && any isOutputParam ps) (refuse MixedOutputs)
   let width = min lim.group.maxThreadsPerGroup (8 * lim.group.subgroupWidth)
@@ -1574,7 +1614,7 @@ realize p req kernel = do
       Right (DirectDomains domains fps)
   let baseBill = case lm of
         MapTiledMma c => c.valid.bill
-        _ => MkStaticBill 0 bx by bz hasWarpOp (launchSharedBytes p lm) 0 0 0 1 0 Nothing
+        _ => MkStaticBill 0 bx by bz (hasWarpOp || launchNeedsWarpAlign lm) (launchSharedBytes p lm) 0 0 0 1 0 Nothing
       scratchSh = sum (map (\b => alignUpNat (physicalSlots b * deviceStride b.ty) 16) scratch)
       localB = sum (map (\b => case b.space of LanePrivate => b.count * deviceStride b.ty; _ => 0) scratch)
       bill = { localBytesPerThread $= (+ localB),
@@ -1709,19 +1749,6 @@ emitKernelBatch fault emit = go SS.empty []
       res <- emit k
       vs <- go (SS.insert name seen) (res :: acc) ks
       Right (rewrite sym (plusSuccRightSucc n (length ks)) in vs)
-
-||| Submission also requires the post-compile facts for this bound bill.
-export
-data ClearedLaunch : (p : GpuProfileId) -> GpuArtifact p -> Type where
-  MkClearedLaunch : (a : GpuArtifact p) -> (facts : PostCompileFacts) ->
-                    (cleared : LaunchCleared p (boundBill (artifactLaunch a)) facts) -> ClearedLaunch p a
-
-export
-clearBoundLaunch : {p : GpuProfileId} -> (a : GpuArtifact p) -> (facts : PostCompileFacts) ->
-                   Either PlanFailure (ClearedLaunch p a)
-clearBoundLaunch {p} (Authorized (MkBoundLaunch s args grid bill proj adm) ok) facts =
-  MkClearedLaunch (Authorized (MkBoundLaunch s args grid bill proj adm) ok) facts
-    <$> checkLegal (clearForLaunch p adm facts)
 
 -- 9. Pure IEEE-754 Literal Codecs & On-Demand Pure Recipe Materialization
 
@@ -1876,4 +1903,4 @@ demandGpu fault a ready = foldRecipes (artifactSpec a).body.nodes recipe ready (
   where
     recipe : UOpId -> Maybe UOpNode
     recipe u = let ig = indexKernel (artifactSpec a) in
-               if SS.contains u ig.anchored then Nothing else findNodeM ig u
+               if kcHasPosition ig.checked u then Nothing else findNodeM ig u

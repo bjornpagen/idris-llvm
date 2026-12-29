@@ -193,25 +193,27 @@ blackwellChecks d ampere arch =
      , assertErr (show p ++ " has no warp MMA") (\case ErrContractionGeometry TileAmpereMma x y => x == 128 && y == 1; _ => False)
          (check (withExactSharedBytes p d ampere)) ]
 
--- No pure constructor can forge post-compile clearance facts: every profile
--- must refuse launch when post-compile facts are unknown or the grid is absent.
+-- Verify static bill grid admission and profile-aware 2D subgroup uniformity
+-- (Apple Metal forbids 2D row-major warp collectives; PTX permits them).
 compiledFactChecks : StaticBill -> Tested (List String)
 compiledFactChecks staged = traverse id $
-    [ assertErr (show p ++ " not compiled") (\case ErrUnknownPostCompile CompiledProfile => True; _ => False)
-        (clear p bill unknownPostCompile) | p <- allGpuProfiles ]
-    ++ [ assertErr (show p ++ " grid " ++ show g) (\case ErrUnboundGrid => True; _ => False)
-           (clear p ({ grid := g } bill) unknownPostCompile)
-       | p <- allGpuProfiles, g <- [Nothing, Just (0,1,1), Just (1,0,1), Just (1,1,0)] ]
+    [ assertErr (show p ++ " empty grid " ++ show g) (\case ErrUnboundGrid => True; _ => False)
+        (admitStaticBill p ({ grid := g } bill))
+    | p <- allGpuProfiles, g <- [Just (0,1,1), Just (1,0,1), Just (1,1,0)] ]
     ++ [ ("PASS: " ++ show p ++ " spare threads") <$ assertOk "static bill admitted with threads to spare" (admitStaticBill p ({ blockX := 128, blockY := 1 } bill))
+       | p <- allGpuProfiles ]
+    ++ [ assertErr (show p ++ " rejects 2D warp-uniform block") (\case ErrWarpMisaligned _ 32 => True; _ => False)
+           (admitStaticBill p ({ blockX := 16, blockY := 16, needsWarpAlign := True } bill))
+       | p <- [ProfMetal MetalM2, ProfMetal (MetalFamily Apple10), ProfMetal (MetalFamily Apple11)] ]
+    ++ [ ("PASS: " ++ show p ++ " accepts 2D warp-uniform block") <$ assertOk "PTX 2D warp-uniform"
+           (admitStaticBill p ({ blockX := 16, blockY := 16, needsWarpAlign := True } bill))
+       | p <- [ProfPtx PtxSm86, ProfPtx (PtxBlackwell Sm100a), ProfPtx (PtxBlackwell Sm103a)] ]
+    ++ [ ("PASS: " ++ show p ++ " accepts unbound grid static bill") <$ assertOk "unbound grid"
+           (admitStaticBill p ({ grid := Nothing } bill))
        | p <- allGpuProfiles ]
   where
     bill : StaticBill
     bill = { staticSharedBytes := 6176, grid := Just (64,1,1) } staged
-
-    clear : GpuProfileId -> StaticBill -> PostCompileFacts -> Either LegalErr ()
-    clear p b facts = do
-      admitted <- admitStaticBill p b
-      () <$ clearForLaunch p admitted facts
 
 -- The Ampere emitter XOR-swizzles unpadded tiles. Cost padded layouts
 -- independently: a valid shared-memory bill alone cannot admit a layout.
@@ -290,8 +292,6 @@ checkBinding = do
   _ <- assertOk "zero-K admission" $ checkProduct planning d k0 SameWidth
   let cDense = ConstructDenseProduct "dense" (FixedRows 128) 128 64 PrecF16F32 RhsNormal relaxed 0
       cOver  = ConstructDenseProduct "over"  (FixedRows 0x8000000000000000) 4 4 PrecF32 RhsNormal fpContractStrict 0
-      smallC = scheduleCostFor 128 64 (blackwellTile (ProfPtx (PtxBlackwell Sm100a)) d)
-      bigC   = scheduleCostFor 128 64 (ampereTile (ProfPtx PtxSm86) d)
   _ <- assertOk "constructed dense claim" (constructClaimed cDense)
   traverse id
     [ assertErr "zero-K still binds inputs" (\case MissingBuffer 0 => True; _ => False) (checkProduct absent d k0 SameWidth)
@@ -305,9 +305,7 @@ checkBinding = do
     , assertErr "snapshot substitution" (\case DuplicateSnapshot 1 => True; _ => False) (bindArguments [slot,slot] [index,large])
     , assertErr "intermediate multiply overflow" (\case CoordOverflow => True; _ => False)
         (i64RangeMul (4,4) (4611686018427387904,4611686018427387904))
-    , assertErr "extent overflow rejected at construction" (\case RejectExtent _ => True; _ => False) (constructClaimed cOver)
-    , assertEq "objective prefers lower waste and shared bytes" LT (compareScheduleCost MinTileWaste smallC bigC)
-    , assertEq "objective prefers smaller shared bytes" LT (compareScheduleCost MinSharedBytes smallC bigC) ]
+    , assertErr "extent overflow rejected at construction" (\case RejectExtent _ => True; _ => False) (constructClaimed cOver) ]
 
 runPropertySearch : Tested String
 runPropertySearch = do

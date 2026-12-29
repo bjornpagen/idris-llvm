@@ -95,10 +95,20 @@ cpuMaxRegs _             = 32
 
 -- Authoritative GPU limits live solely in `UOp.TargetProofs` (re-exported above).
 
-||| A post-compile or driver-queried hardware fact. Modeled estimates cannot
-||| inhabit `Known` and cannot satisfy a launch clearance obligation.
+||| Profile-aware 2D subgroup uniformity check:
+||| - On Apple Metal, 2D threadgroups are packed into 2D quad tiles rather than
+|||   row-major warps, so uniform subgroup collectives require `by = 1, bz = 1`
+|||   and `bx` a positive multiple of `warp`.
+||| - On NVIDIA PTX, warps linearize row-major across `(bx, by * bz)`.
 public export
-data CompileFact a = Known a | UnknownPostCompile
+warpUniform2D : GpuProfileId -> (warp, bx, by, bz : Nat) -> Bool
+warpUniform2D (ProfMetal _) warp bx by bz =
+  warp > 0 && bx > 0 && by == 1 && bz == 1 && natMod bx warp == 0
+warpUniform2D (ProfPtx _) warp bx by bz =
+  let rows = by * bz
+  in warp > 0 && bx > 0 && rows > 0
+     && natMod (bx * rows) warp == 0
+     && (natMod bx warp == 0 || natMod warp bx == 0)
 
 -- Reduction padding and closed 9-dimension numeric contract.
 
@@ -344,24 +354,6 @@ numericContractOf d _ kind =
       nar = if d.outTy == accumulatorType law then NarrowNone else NarrowRneTo d.outTy
   in MkNumericContract law nar
 
-||| Transparent improvement objective separating ranking from legality.
-||| Never creates legality and never hardwires a winner.
-public export
-data ScheduleObjective = MinTileWaste | MinSharedBytes | MaxThreadsPerBlock
-
-public export
-record ScheduleCost where
-  constructor MkScheduleCost
-  tileWasteElems : Nat
-  sharedBytes    : Nat
-  threads        : Nat
-
-public export
-compareScheduleCost : ScheduleObjective -> ScheduleCost -> ScheduleCost -> Ordering
-compareScheduleCost MinTileWaste a b       = compare (a.tileWasteElems, a.sharedBytes) (b.tileWasteElems, b.sharedBytes)
-compareScheduleCost MinSharedBytes a b     = compare (a.sharedBytes, a.tileWasteElems) (b.sharedBytes, b.tileWasteElems)
-compareScheduleCost MaxThreadsPerBlock a b = compare (b.threads, a.tileWasteElems) (a.threads, b.tileWasteElems)
-
 ||| Exact physical tile and launch geometry (zero modeled register estimates).
 public export
 record ContractionSchedule where
@@ -380,14 +372,6 @@ record ContractionSchedule where
   splitK                : Nat
   tileKind              : ContractionTileKind
   sharedBytes           : Nat
-
-public export
-scheduleCostFor : (m, n : Nat) -> ContractionSchedule -> ScheduleCost
-scheduleCostFor m n s =
-  let covM = natCeilDiv m (max 1 s.tileM) * s.tileM
-      covN = natCeilDiv n (max 1 s.tileN) * s.tileN
-      waste = minus (covM * covN) (m * n)
-  in MkScheduleCost waste s.sharedBytes (s.threadsX * s.threadsY)
 
 public export
 data CpuRequest = CPUArray | CPUMatrix Nat Nat

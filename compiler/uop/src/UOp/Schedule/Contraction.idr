@@ -258,11 +258,18 @@ checkMatrix : DomainEnv -> StoragePort -> Ty -> Nat -> Nat ->
 checkMatrix env port ty rows cols pitch dr dc extra = do
   Just stride <- boundValue env.scalar pitch | Nothing => Right ()
   when (stride < cast cols) (Left (PitchTooSmall port))
-  -- A valid origin is nonnegative. At planning time the unshifted
-  -- rectangle is a lower bound until both signed shifts are known.
-  let offset : Integer = case (dr, dc) of
-        (Just r, Just c) => r * stride + c
-        _ => 0
+  -- A valid origin is nonnegative. Check intermediate signed i64 overflow
+  -- BEFORE cancellation (e.g. `2^61 * 4 + (-2^63) = 0`).
+  let i64Lo : Integer = -9223372036854775808
+      i64Hi : Integer = 9223372036854775807
+  offset <- case (dr, dc) of
+    (Just r, Just c) => do
+      let term = r * stride
+      when (term < i64Lo || term > i64Hi) (Left CoordOverflow)
+      let sum = term + c
+      when (sum < i64Lo || sum > i64Hi) (Left CoordOverflow)
+      Right sum
+    _ => Right 0
   when (offset < 0) (Left (NegativeOrigin port))
   -- A zero-area view may start one past its buffer, but cannot fabricate
   -- an out-of-bounds origin or dispense with its backing identity.
@@ -312,7 +319,7 @@ checkStorage env (MkArrayKernel rows action) = do
     affine m n v = checkSpan env (AtSlot v.inputSlot) TF32 (storageSpan m n v.rowStride v.colStride v.offset)
 
 node : FnGraph -> UOpId -> Maybe UOpNode
-node fg u = lookupNode u fg.nodes
+node fg u = find (\n => n.nodeId == u) fg.nodes
 
 entryArgs : FnGraph -> Maybe (List BlockArg)
 entryArgs fg = fg.rootArgs
@@ -562,7 +569,9 @@ checkProduct : DomainEnv -> ContractionDesc -> DenseBounds ->
                ProductColumns -> Either StorageFault ()
 checkProduct env d b shape = do
   let arg = env.scalar
-  Just (S i) <- boundExtent arg b.rows | _ => Right ()
+  -- Do NOT short-circuit `rows == 0`: dynamic cols, inner, pitches, shifts,
+  -- and chunk padding must still be checked (`checkMatrix` handles `rows == 0`).
+  Just m <- boundExtent arg b.rows | Nothing => Right ()
   columns <- boundExtent arg b.cols
   (output, extra) <- the (Either StorageFault (Maybe Nat, Nat)) $ case shape of
     Partials count width read mask => do
@@ -580,23 +589,23 @@ checkProduct env d b shape = do
         _ => Right (nc, 0)
     _ => Right (columns, 0)
   shift <- maybe (Right (Just 0)) arg d.rowOffSlot
-  traverse_ (\outs => checkMatrix env ResultBuffers d.outTy (S i) outs b.outPitch shift (Just 0) 0) output
-  let Just (S j) = columns | _ => Right ()
+  traverse_ (\outs => checkMatrix env ResultBuffers d.outTy m outs b.outPitch shift (Just 0) 0) output
+  let Just jCols = columns | Nothing => Right ()
   Just k <- boundExtent arg b.inner | Nothing => Right ()
   checkMatrix env (AtSlot d.lhsSlot) d.inputTy
-              (S i) k b.lhsPitch shift (Just 0) 0
+              m k b.lhsPitch shift (Just 0) 0
   cols <- case shape of
     SecondSlice offset => do
-      Just off <- boundExtent arg offset | Nothing => Right (S j)
-      Right (off + S j)
-    _ => Right (S j)
+      Just off <- boundExtent arg offset | Nothing => Right jCols
+      Right (off + jCols)
+    _ => Right jCols
   let port = AtSlot d.rhsSlot
       reached : Nat
       reached = cols + extra
   case b.rhs of
     RhsStrided True pitch => checkMatrix env port d.inputTy reached k pitch (Just 0) (Just 0) 0
     RhsStrided False pitch => checkMatrix env port d.inputTy k cols pitch (Just 0) (Just 0) extra
-    RhsBlockedN width => checkSpan env port d.inputTy (interleavedSpan reached k width)
+    RhsBlockedN width => when (m > 0 && jCols > 0) $ checkSpan env port d.inputTy (interleavedSpan reached k width)
 
 -- The region trees are disjoint. A rejected match retains its diagnostic
 -- for specialized consumers while the graph remains available to others.
@@ -723,14 +732,49 @@ record Admission (0 order : KernelOrder) (0 entry : FnGraph) (0 form : KernelFor
   axes : Maybe (UOpId, UOpId)
   0 matched : inspect input entry = Right (form, axes)
 
+||| Monomorphic wrapper around A4's sealed `CheckedBody` carried from `ArrayProgram.checked`.
+export
+data KernelChecked : Type where
+  MkKernelChecked : {0 ds : Declarations} -> CheckedBody PhPostArrays ds -> KernelChecked
+
+export
+kcGraph : KernelChecked -> FnGraph
+kcGraph (MkKernelChecked cb) = checkedGraph cb
+
+export
+kcNode : KernelChecked -> UOpId -> Maybe UOpNode
+kcNode (MkKernelChecked cb) u = bodyNode cb u
+
+export
+kcRegion : KernelChecked -> RegionId -> Maybe RegionNode
+kcRegion (MkKernelChecked cb) r = bodyRegion cb r
+
+export
+kcDef : KernelChecked -> UOpId -> Maybe Definition
+kcDef (MkKernelChecked cb) u = bodyDef cb u
+
+export
+kcIsSubtree : KernelChecked -> (anc, child : RegionId) -> Bool
+kcIsSubtree (MkKernelChecked cb) anc child = bodyIsSubtree cb anc child
+
+export
+kcHasPosition : KernelChecked -> UOpId -> Bool
+kcHasPosition (MkKernelChecked cb) u = bodyHasPosition cb u
+
+export
+kcScopeVisible : KernelChecked -> (siteR, ownerR : RegionId) -> Maybe Point
+kcScopeVisible (MkKernelChecked cb) siteR ownerR = bodyScopeVisible cb siteR ownerR
+
 export
 data VerifiedKernel : Type where
-  Checked : (0 order : KernelOrder) -> (fg : FnGraph) -> (form : KernelForm) -> Admission order fg form ->
+  Checked : (0 order : KernelOrder) -> (fg : FnGraph) -> (form : KernelForm) ->
+            (cb : KernelChecked) -> (0 cbEq : kcGraph cb = fg) ->
+            Admission order fg form ->
             (0 owned : portModes (fromMaybe [] (entryArgs fg)) form = True) -> VerifiedKernel
 
 export
 0 kernelOrder : VerifiedKernel -> KernelOrder
-kernelOrder (Checked order _ _ _ _) = order
+kernelOrder (Checked order _ _ _ _ _ _) = order
 
 export
 0 kernelTarget : VerifiedKernel -> HwTarget
@@ -738,22 +782,30 @@ kernelTarget k = kernelHardware (kernelOrder k)
 
 export
 (.graph) : VerifiedKernel -> FnGraph
-(.graph) (Checked _ fg _ _ _) = fg
+(.graph) (Checked _ fg _ _ _ _ _) = fg
+
+export
+kernelChecked : VerifiedKernel -> KernelChecked
+kernelChecked (Checked _ _ _ cb _ _ _) = cb
+
+export
+0 kernelCheckedEq : (k : VerifiedKernel) -> kcGraph (kernelChecked k) = k.graph
+kernelCheckedEq (Checked _ _ _ _ cbEq _ _) = cbEq
 
 export
 0 kernelSource : (k : VerifiedKernel) -> SourceGraph (kernelTarget k) UOp.ExtSym.noImports
-kernelSource (Checked _ _ _ a _) = a.src
+kernelSource (Checked _ _ _ _ _ a _) = a.src
 
 export
 0 kernelInput : VerifiedKernel -> KernelSource
-kernelInput (Checked _ _ _ a _) = a.input
+kernelInput (Checked _ _ _ _ _ a _) = a.input
 
 export
 kernelForm : VerifiedKernel -> KernelForm
-kernelForm (Checked _ _ form _ _) = form
+kernelForm (Checked _ _ form _ _ _ _) = form
 
 export productGrid : VerifiedKernel -> Maybe (UOpId, UOpId, DenseBounds)
-productGrid (Checked _ _ (ProductForm _ _ (Right b)) admission _) = map (\(y,x) => (y,x,b)) admission.axes
+productGrid (Checked _ _ (ProductForm _ _ (Right b)) _ _ admission _) = map (\(y,x) => (y,x,b)) admission.axes
 productGrid _ = Nothing
 
 export
@@ -765,13 +817,19 @@ verifySource : (order : KernelOrder) -> (input : KernelSource) -> (src : SourceG
 verifySource order input src bound permit with (prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports (subjectOf src)) proof scheduled
   _ | Left err = Left (GraphPlan err)
   _ | Right plan with ((arrayModule plan).fns) proof exact
-    _ | [entry] with (inspect input entry) proof matched
-      _ | Left err = Left err
-      _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] (entryArgs entry)) form) of
-        IsFalse _ => Left BadPorts
-        IsTrue owned =>
-          Right (Element (Checked order entry form (Planned src input bound permit plan scheduled exact axes matched) owned)
-                         ((Refl, Refl, Refl), Refl))
+    _ | [entry] with (linkedBodies plan.checked) proof cbs
+      _ | [cb] with (inspect input entry) proof matched
+        _ | Left err = Left err
+        _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] (entryArgs entry)) form) of
+          IsFalse _ => Left BadPorts
+          IsTrue owned =>
+            let 0 cbEq : checkedGraph cb = entry
+                cbEq = case trans (cong (map checkedGraph) (sym cbs)) (trans (linkedBodiesGraphs plan.checked) exact) of
+                         Refl => Refl
+            in Right (Element (Checked order entry form (MkKernelChecked cb) cbEq
+                                        (Planned src input bound permit plan scheduled exact axes matched) owned)
+                              ((Refl, Refl, Refl), Refl))
+      _ | _ = Left NotClosed
     _ | _ = Left NotClosed
 
 ||| Authorized kernel source carrying an output `Permission` from `UOp.Emit.Delivery`.

@@ -25,15 +25,30 @@ import UOp.Types
 %default total
 
 public export
-data ParamAccess = ParamReadOnly | ParamReadWrite
+data ParamAccess = ParamReadOnly | ParamWriteOnly | ParamReadWrite
 
 public export
 Eq ParamAccess where
-  ParamReadOnly == ParamReadOnly = True; ParamReadWrite == ParamReadWrite = True; _ == _ = False
+  ParamReadOnly  == ParamReadOnly  = True
+  ParamWriteOnly == ParamWriteOnly = True
+  ParamReadWrite == ParamReadWrite = True
+  _              == _              = False
 
 public export
 Show ParamAccess where
-  show ParamReadOnly = "read_only"; show ParamReadWrite = "read_write"
+  show ParamReadOnly  = "read_only"
+  show ParamWriteOnly = "write_only"
+  show ParamReadWrite = "read_write"
+
+||| Capability subtyping: a write-only kernel accepts either write-only or
+||| read-write storage, whereas an RMW kernel rejects write-only storage.
+public export
+accessPermits : (required, supplied : ParamAccess) -> Bool
+accessPermits ParamReadOnly  ParamReadOnly  = True
+accessPermits ParamWriteOnly ParamWriteOnly = True
+accessPermits ParamWriteOnly ParamReadWrite = True
+accessPermits ParamReadWrite ParamReadWrite = True
+accessPermits _              _              = False
 
 public export
 record KernelParam where
@@ -45,7 +60,7 @@ record KernelParam where
 
 public export
 isOutputParam : KernelParam -> Bool
-isOutputParam p = p.access == ParamReadWrite
+isOutputParam p = p.access /= ParamReadOnly
 
 public export
 arrayElemTy : Ty -> Ty
@@ -62,34 +77,73 @@ record OutputWrites where
   element : Ty
   common  : Maybe UOpId
 
+-- Resolve root-level `BlockArg` slots directly without rebuilding a full
+-- `indexArgs` map over all regions. Derive 3-state `ParamAccess` from real
+-- `InstLoad`/`InstStore`/`InstExchange`/`InstArrayIndex` uses (following views).
 export
-kernelBindings : FnGraph -> SM.SortedMap UOpId (RegionId, Nat, BlockArg) -> (UOpId -> Bool) ->
+kernelBindings : FnGraph -> (UOpId -> Bool) ->
                  Maybe (List KernelParam, SM.SortedMap Nat OutputWrites)
-kernelBindings fg args scratch = do
+kernelBindings fg scratch = do
   rootArgs <- fg.rootArgs
-  written <- collect SM.empty fg.nodes
-  pure (params 0 written rootArgs, written)
+  let rootSlots = foldl (\m, (i, a) => SM.insert a.argId (i, a) m) SM.empty (zip [0..length rootArgs] rootArgs)
+      viewBase  = foldl (\m, n => case (n.instr, n.src) of
+                          (InstArrayView _, b :: _) => SM.insert n.nodeId b m
+                          _                         => m) SM.empty fg.nodes
+      rootOf : List UOpNode -> UOpId -> UOpId
+      rootOf []        u = u
+      rootOf (_ :: rs) u = maybe u (rootOf rs) (SM.lookup u viewBase)
+      markRead : SM.SortedMap Nat () -> UOpId -> SM.SortedMap Nat ()
+      markRead rds buf =
+        let base = rootOf fg.nodes buf
+        in if scratch base then rds
+           else maybe rds (\(slot, _) => SM.insert slot () rds) (SM.lookup base rootSlots)
+  (written, readSet) <- collect rootSlots rootOf markRead SM.empty SM.empty fg.nodes
+  pure (params 0 written readSet rootArgs, written)
   where
-    collect : SM.SortedMap Nat OutputWrites -> List UOpNode -> Maybe (SM.SortedMap Nat OutputWrites)
-    collect acc [] = Just acc
-    collect acc (n :: ns) = case n.instr of
+    collect : SM.SortedMap UOpId (Nat, BlockArg) -> (List UOpNode -> UOpId -> UOpId) ->
+              (SM.SortedMap Nat () -> UOpId -> SM.SortedMap Nat ()) ->
+              SM.SortedMap Nat OutputWrites -> SM.SortedMap Nat () -> List UOpNode ->
+              Maybe (SM.SortedMap Nat OutputWrites, SM.SortedMap Nat ())
+    collect _ _ _ acc rds [] = Just (acc, rds)
+    collect rootSlots rootOf markRead acc rds (n :: ns) = case n.instr of
       InstStore => do
         [buf, ix, _] <- pure n.src | _ => Nothing
-        if scratch buf then collect acc ns else do
-          (home, slot, arg) <- SM.lookup buf args
-          guard (home == fg.root && arg.argMode == Unique)
+        let base = rootOf fg.nodes buf
+        if scratch base then collect rootSlots rootOf markRead acc rds ns else do
+          (slot, arg) <- SM.lookup base rootSlots
+          guard (arg.argMode == Unique)
           let next = case SM.lookup slot acc of
                 Nothing => SM.insert slot (Writes slot (arrayElemTy arg.argTy) (Just ix)) acc
                 Just w => if maybe False (/= ix) w.common
                             then SM.insert slot ({ common := Nothing } w) acc else acc
-          collect next ns
-      _ => collect acc ns
+          collect rootSlots rootOf markRead next rds ns
+      InstExchange _ _ => do
+        buf :: ix :: _ <- pure n.src | _ => Nothing
+        let base = rootOf fg.nodes buf
+        if scratch base then collect rootSlots rootOf markRead acc rds ns else do
+          (slot, arg) <- SM.lookup base rootSlots
+          guard (arg.argMode == Unique)
+          let next = case SM.lookup slot acc of
+                Nothing => SM.insert slot (Writes slot (arrayElemTy arg.argTy) (Just ix)) acc
+                Just w => if maybe False (/= ix) w.common
+                            then SM.insert slot ({ common := Nothing } w) acc else acc
+          collect rootSlots rootOf markRead next (markRead rds base) ns
+      InstLoad => case n.src of
+        buf :: _ => collect rootSlots rootOf markRead acc (markRead rds buf) ns
+        _        => collect rootSlots rootOf markRead acc rds ns
+      InstArrayIndex => case n.src of
+        buf :: _ => collect rootSlots rootOf markRead acc (markRead rds buf) ns
+        _        => collect rootSlots rootOf markRead acc rds ns
+      _ => collect rootSlots rootOf markRead acc rds ns
 
-    params : Nat -> SM.SortedMap Nat OutputWrites -> List BlockArg -> List KernelParam
-    params _ _ [] = []
-    params i written (a :: rest) =
-      let access = if isJust (SM.lookup i written) then ParamReadWrite else ParamReadOnly
-      in MkKernelParam ("p" ++ show i) a.argTy access a.argMode :: params (S i) written rest
+    params : Nat -> SM.SortedMap Nat OutputWrites -> SM.SortedMap Nat () -> List BlockArg -> List KernelParam
+    params _ _ _ [] = []
+    params i written readSet (a :: rest) =
+      let access = case (isJust (SM.lookup i written), isJust (SM.lookup i readSet)) of
+            (True,  True)  => ParamReadWrite
+            (True,  False) => ParamWriteOnly
+            (False, _)     => ParamReadOnly
+      in MkKernelParam ("p" ++ show i) a.argTy access a.argMode :: params (S i) written readSet rest
 
 -- Step-by-step checked signed 64-bit interval arithmetic (catches intermediate
 -- overflow BEFORE cancellation such as 4*2^62 + 4*(-2^62) = 0).
@@ -225,7 +279,7 @@ bindAligned ps args = do
         buffer key lo len bytes alignment access ty window = do
           let el = arrayElemTy ty
               compatible = p.ty == ty || (isJust window && p.ty == TArray 1 el)
-          unless (isArrayTy p.ty && compatible && p.access == access) (Left (WrongArgument i))
+          unless (isArrayTy p.ty && compatible && accessPermits p.access access) (Left (WrongArgument i))
           let hi = lo + len
           unless (isPow2Nat alignment && isPow2Nat required && alignment >= required &&
                   required >= naturalAlignment p && natMod lo required == 0) (Left (Misaligned i))
@@ -340,7 +394,7 @@ planCpuKernel : (cpu : CpuProfileId) -> (kernel : VerifiedKernel) -> List Launch
                 Either KernelError (CpuKernel cpu)
 planCpuKernel cpu kernel args choice selected = do
   let fg = kernel.graph
-      Just (slots, _) = kernelBindings fg (indexArgs fg.regions) (const False) | Nothing => Left CpuRows
+      Just (slots, _) = kernelBindings fg (const False) | Nothing => Left CpuRows
   env <- mapFst KernelStorage (bindArguments slots args)
   case (kernelForm kernel, choice) of
     (ArrayForm op, CPUArray) => do

@@ -423,7 +423,7 @@ formatPtxArithmetic : PtxRemainderMode -> String
 formatPtxArithmetic (RemMmaCpAsyncZeroFill _ _) =
   "arith=(mma_inputs_exact,f32_accum,rounding_unspecified,subnormals_unspecified,explicit_fma_contract,explicit_reduce_reassoc,no_sfu_approx)"
 formatPtxArithmetic (RemTcGen05Tile _ _) =
-  "arith=(tcgen05_cta1_inputs_exact,tmem_f32_accum,explicit_fma_contract,explicit_reduce_reassoc,no_sfu_approx)"
+  "arith=(tcgen05_cta1_inputs_exact,tmem_f32_accum,rounding_unspecified,subnormals_unspecified,explicit_fma_contract,explicit_reduce_reassoc,no_sfu_approx)"
 formatPtxArithmetic mode =
   let order = case mode of
                 RemWarpLockstepMask => "warp_tree"

@@ -96,21 +96,37 @@ public export
   , (t : MetalTier) ->
     ( maxStaticSharedOf (gpuLimits (ProfMetal t)).shared = 32768
     , (gpuLimits (ProfMetal t)).group.allowsCrossBlockSpin = False ) )
-allGpuLimitsConsistent = (Refl, Refl, Refl, \_ => (Refl, Refl, Refl), \_ => (Refl, Refl))
+allGpuLimitsConsistent =
+  ( Refl, Refl, Refl
+  , \case Sm100a => (Refl, Refl, Refl); Sm103a => (Refl, Refl, Refl)
+  , \case MetalM2 => (Refl, Refl); MetalFamily Apple10 => (Refl, Refl); MetalFamily Apple11 => (Refl, Refl) )
 
 public export
-0 capsMatchGpuLimits :
-  ( (t : MetalTier) -> (metalCaps t).warpWidth = (gpuLimits (ProfMetal t)).group.subgroupWidth
-  , (t : MetalTier) -> (metalCaps t).sharedMemBytes = maxBlockSharedOf (gpuLimits (ProfMetal t)).shared
-  , (t : MetalTier) -> (metalCaps t).mma = (gpuLimits (ProfMetal t)).mma
-  , (t : PtxTier)   -> (ptxCaps t).warpWidth = (gpuLimits (ProfPtx t)).group.subgroupWidth
-  , (t : PtxTier)   -> (ptxCaps t).sharedMemBytes = maxBlockSharedOf (gpuLimits (ProfPtx t)).shared
-  , (t : PtxTier)   -> (ptxCaps t).mma = (gpuLimits (ProfPtx t)).mma )
-capsMatchGpuLimits =
-  (\_ => Refl, \_ => Refl, \_ => Refl,
-   \case PtxSm86 => Refl; PtxBlackwell _ => Refl,
-   \case PtxSm86 => Refl; PtxBlackwell _ => Refl,
-   \case PtxSm86 => Refl; PtxBlackwell _ => Refl)
+0 targetCapsMatchGpuLimits :
+  ( (t : MetalTier) -> (gpuCapsOfProfile (ProfMetal t)).warpWidth = (gpuLimits (ProfMetal t)).group.subgroupWidth
+  , (t : MetalTier) -> (gpuCapsOfProfile (ProfMetal t)).sharedMemBytes = maxBlockSharedOf (gpuLimits (ProfMetal t)).shared
+  , (t : MetalTier) -> (gpuCapsOfProfile (ProfMetal t)).mma = (gpuLimits (ProfMetal t)).mma
+  , (t : PtxTier)   -> (gpuCapsOfProfile (ProfPtx t)).warpWidth = (gpuLimits (ProfPtx t)).group.subgroupWidth
+  , (t : PtxTier)   -> (gpuCapsOfProfile (ProfPtx t)).sharedMemBytes = maxBlockSharedOf (gpuLimits (ProfPtx t)).shared
+  , (t : PtxTier)   -> (gpuCapsOfProfile (ProfPtx t)).mma = (gpuLimits (ProfPtx t)).mma )
+targetCapsMatchGpuLimits =
+  ( \case MetalM2 => Refl; MetalFamily Apple10 => Refl; MetalFamily Apple11 => Refl
+  , \case MetalM2 => Refl; MetalFamily Apple10 => Refl; MetalFamily Apple11 => Refl
+  , \case MetalM2 => Refl; MetalFamily Apple10 => Refl; MetalFamily Apple11 => Refl
+  , \case PtxSm86 => Refl; PtxBlackwell Sm100a => Refl; PtxBlackwell Sm103a => Refl
+  , \case PtxSm86 => Refl; PtxBlackwell Sm100a => Refl; PtxBlackwell Sm103a => Refl
+  , \case PtxSm86 => Refl; PtxBlackwell Sm100a => Refl; PtxBlackwell Sm103a => Refl )
+
+||| Distinct language/architecture flags across GPU profiles (MetalM2 stays on Metal 3.2).
+public export
+0 gpuProfileCpuFlagsDistinct :
+  ( targetCpuFlag (TgtGpu (ProfMetal MetalM2)) = "metal3.2"
+  , targetCpuFlag (TgtGpu (ProfMetal (MetalFamily Apple10))) = "metal4.0"
+  , targetCpuFlag (TgtGpu (ProfMetal (MetalFamily Apple11))) = "metal4.0"
+  , targetCpuFlag (TgtGpu (ProfPtx PtxSm86)) = "sm_86"
+  , targetCpuFlag (TgtGpu (ProfPtx (PtxBlackwell Sm100a))) = "sm_100a"
+  , targetCpuFlag (TgtGpu (ProfPtx (PtxBlackwell Sm103a))) = "sm_103a" )
+gpuProfileCpuFlagsDistinct = (Refl, Refl, Refl, Refl, Refl, Refl)
 
 -- Non-multiple tail-guarded grid coverage & injectivity
 

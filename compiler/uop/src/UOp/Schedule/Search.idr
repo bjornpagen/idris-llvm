@@ -60,55 +60,33 @@ unitReturn nm rn = fromMaybe False $ do
   val <- returnedValue nm rn >>= (\u => SM.lookup u nm)
   pure (val.ty == TUnit && val.instr == InstConst CUnit && isNil val.src)
 
--- Structural finite-domain region ancestry (zero Nat fuel).
--- Returns Nothing if a cycle is encountered in the region parent links.
-climbAncestors : List RegionNode -> SM.SortedMap RegionId RegionNode ->
-                 SS.SortedSet RegionId -> RegionId -> Maybe (SS.SortedSet RegionId)
-climbAncestors [] _ _ _ = Nothing
-climbAncestors (_ :: rest) rm acc cur =
-  if SS.contains cur acc then Nothing else
-  let acc' = SS.insert cur acc
-  in case SM.lookup cur rm of
-       Nothing => Nothing
-       Just rn => case rn.parent of
-         Nothing => Just acc'
-         Just p  => climbAncestors rest rm acc' p
-
-export
-regionAncestors : List RegionNode -> SM.SortedMap RegionId RegionNode ->
-                  Maybe (SM.SortedMap RegionId (SS.SortedSet RegionId))
-regionAncestors rgns rm = foldlM add SM.empty rgns
+-- O(R) DFS preorder interval table for structural region-tree ancestry ONLY.
+-- Preserves single-visit `SS.SortedSet RegionId` uniqueness on cycles/duplicates.
+buildSubtreeSpans : RegionId -> SM.SortedMap RegionId RegionNode -> List RegionNode ->
+                    Maybe (SM.SortedMap RegionId SubtreeSpan)
+buildSubtreeSpans rootId rm rgns = do
+  let children = foldl addChild SM.empty rgns
+  (_, _, spans) <- dfs rgns children SS.empty 0 SM.empty rootId
+  pure spans
   where
-    -- Memoize solved ancestor sets so DAG/chain regions run in O(R * depth_miss) rather than O(R^2).
-    resolve : List RegionNode -> SS.SortedSet RegionId ->
-              SM.SortedMap RegionId (SS.SortedSet RegionId) -> RegionId ->
-              Maybe (SS.SortedSet RegionId, SM.SortedMap RegionId (SS.SortedSet RegionId))
-    resolve [] _ _ _ = Nothing
-    resolve (_ :: rest) path memo cur =
-      case SM.lookup cur memo of
-        Just cached => Just (cached, memo)
-        Nothing =>
-          if SS.contains cur path then Nothing else
-          case SM.lookup cur rm of
-            Nothing => Nothing
-            Just rn => case rn.parent of
-              Nothing => let s = SS.singleton cur in Just (s, SM.insert cur s memo)
-              Just p  => do
-                (pAnc, memo1) <- resolve rest (SS.insert cur path) memo p
-                let s = SS.insert cur pAnc
-                Just (s, SM.insert cur s memo1)
+    addChild : SM.SortedMap RegionId (List RegionId) -> RegionNode ->
+               SM.SortedMap RegionId (List RegionId)
+    addChild acc rn = case rn.parent of
+      Nothing => acc
+      Just p  => SM.insert p (rn.rgnId :: fromMaybe [] (SM.lookup p acc)) acc
 
-    add : SM.SortedMap RegionId (SS.SortedSet RegionId) -> RegionNode ->
-          Maybe (SM.SortedMap RegionId (SS.SortedSet RegionId))
-    add memo rn = snd <$> resolve rgns SS.empty memo rn.rgnId
-
-export
-isRegionDescOf : List RegionNode -> SM.SortedMap RegionId RegionNode ->
-                 RegionId -> RegionId -> Bool
-isRegionDescOf rgns rm child anc =
-  case climbAncestors rgns rm SS.empty child of
-    Just ancs => SS.contains anc ancs
-    Nothing   => False
+    dfs : List RegionNode -> SM.SortedMap RegionId (List RegionId) ->
+          SS.SortedSet RegionId -> Nat -> SM.SortedMap RegionId SubtreeSpan -> RegionId ->
+          Maybe (SS.SortedSet RegionId, Nat, SM.SortedMap RegionId SubtreeSpan)
+    dfs [] _ _ _ _ _ = Nothing
+    dfs (_ :: rest) children seen enter spans cur = do
+      guard (not (SS.contains cur seen) && isJust (SM.lookup cur rm))
+      let seen1 = SS.insert cur seen
+          kids = fromMaybe [] (SM.lookup cur children)
+      (seen2, exit, spans1) <- foldlM
+        (\(s, t, sp), kid => dfs rest children s t sp kid)
+        (seen1, S enter, spans) kids
+      pure (seen2, S exit, SM.insert cur (MkSubtreeSpan enter exit) spans1)
 
 -- Erased well-founded accessibility over remaining finite regions (zero runtime cost, zero Nat fuel).
 public export
@@ -169,14 +147,13 @@ subTrans ab bc = transitive ab bc
 record SearchCtx where
   constructor MkSearchCtx
   nm      : SM.SortedMap UOpId UOpNode
-  rm      : SM.SortedMap RegionId RegionNode
-  anc     : SM.SortedMap RegionId (SS.SortedSet RegionId)
+  findRgn : RegionId -> Maybe RegionNode
+  isAnc   : RegionId -> RegionId -> Bool
   regions : List RegionNode
   rootId  : RegionId
 
 isDescOf : SearchCtx -> RegionId -> RegionId -> Bool
-isDescOf ctx child anc =
-  maybe False (SS.contains anc) (SM.lookup child ctx.anc)
+isDescOf ctx child anc = ctx.isAnc anc child
 
 domNode : SearchCtx -> RegionId -> Ty -> UOpId -> Maybe UOpNode
 domNode ctx useRgn reqTy u = do
@@ -222,7 +199,7 @@ eqRhsStorage _ _ _ = False
 dominatingBound : (Integer -> Bool) -> SearchCtx -> RegionId -> UOpId -> Bool
 dominatingBound accepts ctx useRgn uid = case SM.lookup uid ctx.nm of
   Nothing => fromMaybe False $ do
-    root <- SM.lookup ctx.rootId ctx.rm
+    root <- ctx.findRgn ctx.rootId
     (_, a) <- parameterAt root uid
     pure (a.argTy == TInt W64 Signed && isDescOf ctx useRgn ctx.rootId)
   Just nd =>
@@ -266,7 +243,7 @@ flattenAdd4 ctx useRgn stopPred depth u = do
     argument : List RegionNode -> RegionId -> Maybe BlockArg
     argument [] _ = Nothing
     argument (_ :: rest) r = do
-      region <- SM.lookup r ctx.rm
+      region <- ctx.findRgn r
       case parameterAt region u of
         Just (_, a) => Just a
         Nothing => region.parent >>= argument rest
@@ -450,15 +427,15 @@ public export
 data OutputIndex = PitchedIndex (Maybe UOpId) UOpId (Maybe UOpId) | InterleavedIndex Nat
 
 export
-outputIndex : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+outputIndex : SM.SortedMap UOpId UOpNode -> (RegionId -> Maybe RegionNode) ->
+              (RegionId -> RegionId -> Bool) ->
               List RegionNode -> RegionId -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe OutputIndex
-outputIndex nm rm rgns root body i j cols ix = do
-  anc <- regionAncestors rgns rm
-  let ctx = MkSearchCtx nm rm anc rgns root
-  (do aff <- parseAffine2D ctx body i j ix
-      pure (PitchedIndex aff.rowShift aff.strideId aff.colShift))
-    <|> (do (b, Nothing) <- parseBlockedRhsIndex ctx body j (== i) Nothing cols ix | _ => Nothing
-            pure (InterleavedIndex b))
+outputIndex nm findRgn isSubtree rgns root body i j cols ix =
+  let ctx = MkSearchCtx nm findRgn isSubtree rgns root
+  in (do aff <- parseAffine2D ctx body i j ix
+         pure (PitchedIndex aff.rowShift aff.strideId aff.colShift))
+     <|> (do (b, Nothing) <- parseBlockedRhsIndex ctx body j (== i) Nothing cols ix | _ => Nothing
+             pure (InterleavedIndex b))
 
 f32ZeroBits, f32HalfBits, f32OneBits, f32TwoBits, f32NegTwoBits, f32NegInfBits, f32GeluCoeffBits, f32Sqrt2OverPiBits : Bits32
 f32ZeroBits        = 0x00000000
@@ -673,9 +650,13 @@ parseSeededContraction fg =
   let nm = foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes
       rm = foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions
   in if fg.retTy /= TUnit || any (not . null . decls) fg.regions then Left RejectNoContractionNest
-     else case regionAncestors fg.regions rm of
-       Nothing  => Left RejectRegions
-       Just anc => parseBody (MkSearchCtx nm rm anc fg.regions fg.root)
+     else case buildSubtreeSpans fg.root rm fg.regions of
+       Nothing    => Left RejectRegions
+       Just spans =>
+         let isSub = \anc, child => case (SM.lookup anc spans, SM.lookup child spans) of
+               (Just a, Just c) => isSubtreeOf a c
+               _                => False
+         in parseBody (MkSearchCtx nm (flip SM.lookup rm) isSub fg.regions fg.root)
   where
     req : ContractionReject -> Maybe a -> Either ContractionReject a
     req e = maybe (Left e) Right
@@ -756,7 +737,7 @@ parseSeededContraction fg =
         if red.ty == TF32 then constF32Bits ctx rn.rgnId initId
         else if seed.ty == red.ty && zeroInit ctx rn.rgnId seed then Just 0
         else Nothing
-      rk <- req RejectNoContractionNest (SM.lookup kr ctx.rm)
+      rk <- req RejectNoContractionNest (ctx.findRgn kr)
       kp <- req RejectNoContractionNest (singleInduction rk)
       when (rk.parent /= Just rn.rgnId || rk.kind /= RgnReduceBody) (Left RejectNoContractionNest)
       ret <- req RejectNoContractionNest (SM.lookup rk.term ctx.nm)
@@ -833,7 +814,7 @@ parseSeededContraction fg =
       let [ext] = rNd.src | _ => Left RejectNoContractionNest
       when (rNd.home /= parent.rgnId || (ax /= AxisLoop && ax /= AxisGlobal)
             || not (isDominatingExtent ctx parent.rgnId ext)) (Left RejectNoContractionNest)
-      child <- req RejectNoContractionNest (SM.lookup bodyId ctx.rm)
+      child <- req RejectNoContractionNest (ctx.findRgn bodyId)
       iv <- req RejectNoContractionNest (singleInduction child)
       when (child.parent /= Just parent.rgnId || child.kind /= RgnRangeBody || not (unitReturn ctx.nm child))
            (Left RejectNoContractionNest)
@@ -1076,7 +1057,7 @@ parseSeededContraction fg =
       unless (mayReassociate step.permission && chunkFpc.allowApproxMath) (Left (RejectChunkLaw redNd.nodeId))
       unless (isDominatingPosInt ctx rChunk.rgnId chunkExt) (Left RejectNoContractionNest)
       unless (seedOk initId) (Left (RejectSeed initId))
-      bodyRgn <- req RejectNoContractionNest (SM.lookup bodyId ctx.rm)
+      bodyRgn <- req RejectNoContractionNest (ctx.findRgn bodyId)
       colP <- req RejectNoContractionNest (singleInduction bodyRgn)
       when (bodyRgn.parent /= Just rChunk.rgnId || bodyRgn.kind /= RgnReduceBody) (Left RejectNoContractionNest)
       retValId <- req RejectNoContractionNest (returnedValue ctx.nm bodyRgn)
@@ -1272,7 +1253,7 @@ parseSeededContraction fg =
 
     parseBody : SearchCtx -> Either ContractionReject (ContractionDesc, Bits32)
     parseBody ctx = do
-      root <- req RejectNoContractionNest (SM.lookup fg.root ctx.rm)
+      root <- req RejectNoContractionNest (ctx.findRgn fg.root)
       when (root.kind /= RgnFnBody || isJust root.parent || not (unitReturn ctx.nm root)) (Left RejectNoContractionNest)
       (mExt, rM, mp) <- parseRangeChild ctx root
       (nExt, rN, np) <- parseRangeChild ctx rM
