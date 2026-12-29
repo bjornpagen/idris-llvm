@@ -3,20 +3,18 @@
 module UOp.Emit.Stack
 
 import Array.Core
-import Data.DPair
+import Data.Fin
 import Data.List
 import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.String
-import Decidable.Equality
 import Linear.ST
 import Linear.String.Iterator as StrIter
 import UOp.Arena
 import UOp.Bits
 import UOp.Contract
 import UOp.Emit.Error
-import UOp.Emit.Delivery
 import UOp.Emit.LLVM.Shard
 import Front
 import UOp.ExtSym
@@ -574,52 +572,100 @@ export
 invokeName : Nat -> String
 invokeName i = "__idris_invoke_" ++ show i
 
+||| Verified nominal Wasm wire shapes sealed to the exact `LayoutTable` and
+||| paired with their deterministic ordered slot list. Fallible outer `Either`
+||| wrappers are intentionally excluded so `Wasm.replyOf` always validates them
+||| directly against `findSum sid lays`.
+export
+record WasmBoundary (0 lays : LayoutTable) where
+  constructor MkWasmBoundary
+  bySlot  : SealedSumVec lays (Maybe WireShape)
+  ordered : List (Fin lays.sumCount, WireShape)
+
+export
+boundaryShape : WasmBoundary lays -> Nat -> Maybe WireShape
+boundaryShape wb sid = case lookupSealedSum wb.bySlot sid of
+  Just (Just sh) => Just sh
+  _              => Nothing
+
+export
+boundaryOrdered : WasmBoundary lays -> List (Fin lays.sumCount, WireShape)
+boundaryOrdered = (.ordered)
+
 -- The decoder proves the operation ids are consecutive from zero. Their
 -- positions select the same function ids for stack edges and wire adapters.
 public export
-data EntryPlan = ProgramRoot FnId | WireRoots (List Bits8) (List (WireOp, FnId)) (List WireDef)
+data EntryPlan : (0 kind : ImageKind) -> (0 lays : LayoutTable) -> (0 roots : List1 FnId) -> Type where
+  ProgramRoot : (entry : FnId) -> (0 single : roots = (entry ::: [])) ->
+                EntryPlan ProgramImage lays roots
+  WireRoots   : (contract : List Bits8) ->
+                (bound : List (WireOp, FnId)) ->
+                (defs : List WireDef) ->
+                (wireIndex : WireIndex) ->
+                (boundary : WasmBoundary lays) ->
+                EntryPlan (LibraryImage contract) lays roots
 
-lookupRootsST : STMap FnId s FnGraph -> (ids : List FnId) ->
-                ST s (Either CompileError (Subset (List FnGraph) (\fs => map (.fnId) fs = ids)))
-lookupRootsST _ [] = pure (Right (Element [] Refl))
+lookupRootsST : STMap FnId s FnGraph -> List FnId -> ST s (Either CompileError (List FnGraph))
+lookupRootsST _ [] = pure (Right [])
 lookupRootsST fns (fid :: rest) = case !(lookupST fns fid) of
   Nothing => pure (Left (lost (ErrMissingFunction fid)))
-  Just fg => case decEq fg.fnId fid of
-    No _ => pure (Left (lost (ErrMissingFunction fid)))
-    Yes eqId => do
-      Right (Element fs eqRest) <- lookupRootsST fns rest | Left e => pure (Left e)
-      pure (Right (Element (fg :: fs) (cong2 (::) eqId eqRest)))
+  Just fg => if fg.fnId /= fid
+               then pure (Left (lost (ErrMissingFunction fid)))
+               else map (map (fg ::)) (lookupRootsST fns rest)
 
-pairExactRoots : (ops : List WireOp) -> (fns : List FnGraph) ->
-                 Either ContractError (Subset (List (WireOp, FnId)) (\ps => (map Builtin.fst ps = ops, map Builtin.snd ps = map (.fnId) fns)))
-pairExactRoots [] [] = Right (Element [] (Refl, Refl))
-pairExactRoots (op :: ops) (fn :: fns) = do
-  Element rest pair <- pairExactRoots ops fns
-  Right (Element ((op, fn.fnId) :: rest) (cong (op ::) (fst pair), cong (fn.fnId ::) (snd pair)))
+pairExactRoots : List WireOp -> List FnGraph -> Either ContractError (List (WireOp, FnId))
+pairExactRoots [] [] = Right []
+pairExactRoots (op :: ops) (fn :: fns) = ((op, fn.fnId) ::) <$> pairExactRoots ops fns
 pairExactRoots _ _ = Left ErrInvalidOperationTable
 
 ||| Discharges the post-pass root signature obligation against the module's
 ||| declared `sums`, decoded `WireDef`s, and exact post-pass `FnGraph` sequence
-||| via `UOp.Contract.verifyExportShapes` (A3 `5d9c051b`, HQ 16:58 UTC),
-||| returning lockstep `(op, fnId)` bindings tied to both input lists.
+||| via `UOp.Contract.verifyExportShapesTreeWith`, returning lockstep `(op, fnId)`
+||| bindings plus the indexed wire definitions and reachable sum roles.
 export
 verifyPostPassWireRoots : (rawSums : List (Nat, List (List Ty))) -> (defs : List WireDef) ->
                           (ops : List WireOp) -> (rootFns : List FnGraph) ->
-                          Either ContractError
-                            (Subset (List (WireOp, FnId))
-                              (\ps => (map Builtin.fst ps = ops, map Builtin.snd ps = map (.fnId) rootFns,
-                                       verifyExportShapes rawSums defs ops rootFns = Right ())))
-verifyPostPassWireRoots rawSums defs ops rootFns with (verifyExportShapes rawSums defs ops rootFns)
-  _ | Left err = Left err
-  _ | Right () = do
-    Element ps pair <- pairExactRoots ops rootFns
-    Right (Element ps (fst pair, snd pair, Refl))
+                          Either ContractError (List (WireOp, FnId), WireIndex, List (Nat, SumRole))
+verifyPostPassWireRoots rawSums defs ops rootFns =
+  let sorted = sortByKey rawSums
+  in case checkStrictAsc sorted of
+       Left _ => Left ErrInvalidOperationTable
+       Right () => do
+         (wireIdx, reachable) <- verifyExportShapesTreeWith (fromSorted sorted) defs ops rootFns
+         ps <- pairExactRoots ops rootFns
+         Right (ps, wireIdx, reachable)
+
+sealWasmBoundaryST : (lays : LayoutTable) -> List (Nat, SumRole) ->
+                     ST s (Either CompileError (WasmBoundary lays))
+sealWasmBoundaryST lays roles = do
+  arr <- newSTArray {s} lays.sumCount (the (Maybe WireShape) Nothing)
+  orderedRef <- newSTRef (the (List (Fin lays.sumCount, WireShape)) [])
+  errRef <- newSTRef (the (Maybe CompileError) Nothing)
+  forEachST roles $ \(sid, role) => case role of
+    -- Outer fallible Either wrappers stay outside WasmBoundary so Wasm.replyOf
+    -- validates them directly against `findSum sid lays`.
+    RoleFallible _ _ => pure ()
+    RoleNominal sh => case sumSlotFin sid lays of
+      Nothing => modifySTRef errRef (<|> Just (WasmRefused ("@__idris_shape_" ++ show sid) RefMissingLayout))
+      Just fi => do
+        prev <- readSTArrayFin arr fi
+        case prev of
+          Nothing => do
+            writeSTArrayFin arr fi (Just sh)
+            modifySTRef orderedRef ((fi, sh) ::)
+          Just old =>
+            unlessST (eqWireShape old sh) $
+              modifySTRef errRef (<|> Just (WasmRefused ("@__idris_shape_" ++ show sid) RefInconsistentShape))
+  Nothing <- readSTRef errRef | Just err => pure (Left err)
+  frozen <- freezeSTArray arr
+  ord <- readSTRef orderedRef
+  pure (Right (MkWasmBoundary (sealSumVec lays frozen) (reverse ord)))
 
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (order : SumOrder (emissionLayouts image.result)) ->
             ShardPlan (emissionModule image.result) (emissionLayouts image.result) ->
-            Either CompileError (StackPlan, EntryPlan, FnFacts CallConv)
-planStack src opts image order plan = runST (\s => do
+            Either CompileError (StackPlan, EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
+planStack src opts image@(Rendering _ _ _ _ _) order plan = runST (\s => do
   let tp = opts.target
       checked = opts.checkedRuntime
       m = emissionModule image.result
@@ -636,26 +682,25 @@ planStack src opts image order plan = runST (\s => do
     let incoming = incomingArea (Just lays) tp (if tail then CCTail else CCC) f.retTy f.params
     insertST rows f.fnId [Calls f.fnName incoming []])
   let groups = concatMap (.releases) (codeUnits plan)
-      ids = List1.forget m.roots
-      buildEntry : (img : ImageKind) -> ImageLibrary img -> List CguShard ->
-                   ST s (Either CompileError (Maybe (FnId, Ty), EntryPlan))
-      buildEntry ProgramImage _ (_ :: _) = do
-        [entry] <- pure ids | _ => pure (Left WrongImage)
+      buildEntry : (img : ImageKind) -> ImageLibrary img -> List CguShard -> (rs : List1 FnId) ->
+                   ST s (Either CompileError (Maybe (FnId, Ty), EntryPlan img lays rs))
+      buildEntry ProgramImage _ (_ :: _) (entry ::: []) = do
         Just f <- lookupST fns entry | Nothing => pure (Left (lost (ErrMissingFunction entry)))
         body <- addRow rows next [Calls bodyName 0 [(entry, RetainFrame)]]
         whenST (hwBackend tp.hw == BackendCpu) $
           ignore (addRow rows next [Calls "main" 0 [(body, RetainFrame)]])
-        pure (Right (Just (body, f.retTy), ProgramRoot entry))
-      buildEntry (LibraryImage contract) lib [_] = do
+        pure (Right (Just (body, f.retTy), ProgramRoot entry Refl))
+      buildEntry ProgramImage _ (_ :: _) _ = pure (Left WrongImage)
+      buildEntry (LibraryImage contract) lib [_] rs = do
         False <- pure checked | True => pure (Left CheckedWasm)
         let ops = libraryOps lib
             defs = libraryDefs lib
-        Right (Element rootFns rootIdsEq) <- lookupRootsST fns ids | Left e => pure (Left e)
-        Right (Element bound admitted) <- pure (verifyPostPassWireRoots m.sums defs ops rootFns)
+            ids = List1.forget rs
+        Right rootFns <- lookupRootsST fns ids | Left e => pure (Left e)
+        Right (bound, wireIdx, reachable) <- pure (verifyPostPassWireRoots m.sums defs ops rootFns)
           | Left e => pure (Left (WasmContract e))
-        let 0 exactRoots : (map Builtin.snd bound = ids)
-            exactRoots = trans (fst (snd admitted)) rootIdsEq
-        -- Reuse the Wasm root closure discharged by `computeLayoutsWithNotesForImage src.product` (HQ 16:42 / 16:54 UTC).
+        Right boundary <- sealWasmBoundaryST lays reachable
+          | Left e => pure (Left e)
         case lays.image of
           ProgramImage   => pure (Left WrongImage)
           LibraryImage _ => do
@@ -663,9 +708,9 @@ planStack src opts image order plan = runST (\s => do
               adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
               pure (adapter, RetainFrame)) bound
             _ <- addRow rows next [Calls "run" 0 edges]
-            pure (Right (Nothing, WireRoots contract bound defs))
-      buildEntry _ _ _ = pure (Left WrongUnits)
-  Right (root, boundary) <- buildEntry src.product (sourceLibrary src) (codeUnits plan)
+            pure (Right (Nothing, WireRoots contract bound defs wireIdx boundary))
+      buildEntry _ _ _ _ = pure (Left WrongUnits)
+  Right (root, boundary) <- buildEntry src.product (sourceLibrary src) (codeUnits plan) m.roots
     | Left e => pure (Left e)
   finalizer <- ifST checked
     (Just <$> addRow rows next [Calls "__idris_release_cells" 0 []]) (pure Nothing)
@@ -686,7 +731,7 @@ record Distribution (0 opts : LlvmEmitOptions) (0 image : Image src kind opts) w
   order : SumOrder (emissionLayouts image.result)
   0 samePlan : order.plan = emissionLayoutPlan image.result
   jobs : ShardPlan (emissionModule image.result) (emissionLayouts image.result)
-  checked : (StackPlan, EntryPlan, FnFacts CallConv)
+  checked : (StackPlan, EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots, FnFacts CallConv)
   0 exact : partitionModule (emissionModule image.result) (emissionLayouts image.result) order
               src.intent.units = Right jobs
   0 kept : (emissionModule image.result).roots = src.input.mod.roots
@@ -723,7 +768,7 @@ stackPlan : Distribution opts image -> StackPlan
 stackPlan d = fst d.checked
 
 export
-entryPlan : Distribution opts image -> EntryPlan
+entryPlan : Distribution opts image -> EntryPlan kind (emissionLayouts image.result) (emissionModule image.result).roots
 entryPlan d = fst (snd d.checked)
 
 export

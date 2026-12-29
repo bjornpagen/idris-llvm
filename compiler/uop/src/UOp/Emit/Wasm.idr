@@ -7,11 +7,8 @@ module UOp.Emit.Wasm
 import Array
 import Front
 import UOp.Emit.LLVM.PieceLayout
-import Control.WellFounded
-import Data.DPair
 import Data.List
 import Data.List.Elem
-import Data.Nat
 import Data.SortedSet as SS
 import Data.String
 import Linear.ST
@@ -27,9 +24,6 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.Pipeline
-import UOp.Proofs.Emit.Delivery
-import UOp.Proofs.Emit.LLVM.Shard
-import UOp.Proofs.Emit.Wasm
 import UOp.TargetProofs
 import UOp.Types
 
@@ -61,24 +55,24 @@ primField TStr       = Just Text
 primField TBuffer    = Just Bytes
 primField _          = Nothing
 
-checkField : ModCtx s -> String -> WireShape -> Ty -> Either CompileError Field
+-- Only representations understood by `runtime/rust/wasm/codec.rs` (`%idris_shape`) may cross the wire.
+sumVariantAbi : SumRepr -> Maybe VariantAbi
+sumVariantAbi SLZeroWord           = Just VarZero
+sumVariantAbi (SLPureEnum n)       = Just (VarTrunc (enumBits n))
+sumVariantAbi SLSingle             = Just VarPtr
+sumVariantAbi (SLPtrNiche sole atom) = if sole == atom then Just VarPtr else Nothing
+sumVariantAbi SLTagged             = Just VarPtr
+sumVariantAbi _                    = Nothing
+
+checkField : LayoutTable -> String -> WireShape -> Ty -> Either CompileError Field
 checkField _ fn (Primitive tag) ty = do
   Just expected <- pure (wirePrimTy tag) | Nothing => refuse fn RefCompositeWireTy
   True <- pure (ty == expected) | False => refuse fn (RefTypeMismatch expected ty)
   maybe (refuse fn (RefUnsupportedWireTy ty)) Right (primField ty)
-checkField ctx fn shape (TSum sid) = do
-  Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse fn RefMissingLayout
-  -- Only representations understood by `runtime/rust/wasm/codec.rs` (`%idris_shape`) may cross the wire.
-  case si.repr of
-    SLZeroWord        => Right (Composite sid shape VarZero)
-    SLPureEnum n      => Right (Composite sid shape (VarTrunc (enumBits n)))
-    SLSingle          => Right (Composite sid shape VarPtr)
-    SLPtrNiche sole atom =>
-      if sole == atom
-        then Right (Composite sid shape VarPtr)
-        else refuse fn (RefUnsupportedWireTy (TSum sid))
-    SLTagged          => Right (Composite sid shape VarPtr)
-    _                 => refuse fn (RefUnsupportedWireTy (TSum sid))
+checkField lays fn shape (TSum sid) = do
+  Just si <- pure (findSum sid lays) | Nothing => refuse fn RefMissingLayout
+  Just abi <- pure (sumVariantAbi si.repr) | Nothing => refuse fn (RefUnsupportedWireTy (TSum sid))
+  Right (Composite sid shape abi)
 checkField _ fn _ ty = refuse fn (RefExpectedSum ty)
 
 shapeRef : Nat -> String
@@ -99,20 +93,20 @@ slotBoundsOk : CtorLayout -> FieldSlot -> Nat -> Bool
 slotBoundsOk cl slot w =
   slot.byteSize == w && (w == 0 || (slot.byteOffset >= cellHeaderBytes && slot.byteOffset + w <= ctorTotalBytes cl))
 
-checkArm : ModCtx s -> String -> CtorLayout -> FieldSlot -> WireShape -> Either CompileError Arm
-checkArm ctx fn cl slot sh = do
-  f <- checkField ctx fn sh slot.ty
+checkArm : LayoutTable -> String -> CtorLayout -> FieldSlot -> WireShape -> Either CompileError Arm
+checkArm lays fn cl slot sh = do
+  f <- checkField lays fn sh slot.ty
   case fieldAbi f of
     (w, _, _, _) => if slotBoundsOk cl slot w then Right (MkArm slot f) else refuse fn RefInconsistentShape
 
-replyOf : ModCtx s -> FnGraph -> WireShape -> Maybe WireShape -> Either CompileError Reply
-replyOf ctx entry ok Nothing = Direct <$> checkField ctx entry.fnName ok entry.retTy
-replyOf ctx entry ok (Just err) = do
+replyOf : LayoutTable -> FnGraph -> WireShape -> Maybe WireShape -> Either CompileError Reply
+replyOf lays entry ok Nothing = Direct <$> checkField lays entry.fnName ok entry.retTy
+replyOf lays entry ok (Just err) = do
   TSum sid <- pure entry.retTy | _ => bad
-  Just si <- pure (findSum sid ctx.layouts) | Nothing => bad
+  Just si <- pure (findSum sid lays) | Nothing => bad
   (SLTagged, [l, r]) <- pure (si.repr, si.ctors) | _ => bad
   (True, [failure], [success]) <- pure (l.ctorId == 0 && r.ctorId == 1 && ctorTotalBytes l >= cellHeaderBytes && ctorTotalBytes r >= cellHeaderBytes, ctorFields l, ctorFields r) | _ => bad
-  Fallible <$> checkArm ctx entry.fnName l failure err <*> checkArm ctx entry.fnName r success ok
+  Fallible <$> checkArm lays entry.fnName l failure err <*> checkArm lays entry.fnName r success ok
   where
     bad : Either CompileError Reply
     bad = refuse entry.fnName RefExpectedTaggedEither
@@ -124,22 +118,17 @@ record Exported where
   arguments : List Field
   reply : Reply
 
-wireFields : Exported -> List Field
-wireFields e = e.arguments ++ case e.reply of
-  Direct f => [f]
-  Fallible l r => [l.payload, r.payload]
+checkArgs : LayoutTable -> String -> List WireShape -> List (Ty, a) -> Either CompileError (List Field)
+checkArgs _    _  []        []             = Right []
+checkArgs lays fn (s :: ss) ((t, _) :: ts) = (::) <$> checkField lays fn s t <*> checkArgs lays fn ss ts
+checkArgs _    fn _         _              = refuse fn RefContractArityMismatch
 
-checkArgs : ModCtx s -> String -> List WireShape -> List (Ty, a) -> Either CompileError (List Field)
-checkArgs _   _  []        []             = Right []
-checkArgs ctx fn (s :: ss) ((t, _) :: ts) = (::) <$> checkField ctx fn s t <*> checkArgs ctx fn ss ts
-checkArgs _   fn _         _              = refuse fn RefContractArityMismatch
-
-signature : ModCtx s -> (WireOp, FnId) -> Either CompileError Exported
-signature ctx (op, root) = do
+signature : ModCtx s -> LayoutTable -> (WireOp, FnId) -> Either CompileError Exported
+signature ctx lays (op, root) = do
   Just sig <- pure (factAt ctx.fnSigs root) | Nothing => refuse (invokeName op.id) RefMissingLibraryRoot
   let f = sig.graph
-  args <- checkArgs ctx f.fnName op.args f.params
-  MkExported op.id sig args <$> replyOf ctx f op.result op.failure
+  args <- checkArgs lays f.fnName op.args f.params
+  MkExported op.id sig args <$> replyOf lays f op.result op.failure
 
 -- Freestanding wasm64 builtins (default-deny for any new BuiltinSym).
 -- TODO(@HQ): promote to `esWasmFreestanding : Bool` on `ExtSym` in `UOp.ExtSym`.
@@ -216,31 +205,31 @@ array : String -> String -> List String -> String
 array name ty items = name ++ " = private constant [" ++ show (length items) ++ " x "
                    ++ ty ++ "] [" ++ fastJoinBy ", " items ++ "]"
 
-slotSpec : ModCtx s -> String -> CtorLayout -> Nat -> WireShape -> Either CompileError (String, Field)
-slotSpec ctx fn cl i shape = do
+slotSpec : LayoutTable -> String -> CtorLayout -> Nat -> WireShape -> Either CompileError String
+slotSpec lays fn cl i shape = do
   Just slot <- pure (findLogicalField i cl) | _ => refuse fn RefMissingCtorField
-  f <- checkField ctx fn shape slot.ty
+  f <- checkField lays fn shape slot.ty
   case fieldAbi f of
     (wireBytes, _, kind, ref) => do
       True <- pure (slotBoundsOk cl slot wireBytes) | False => refuse fn RefInconsistentShape
-      pure (descriptor "%idris_slot" slot.byteOffset slot.byteSize kind ref, f)
+      pure (descriptor "%idris_slot" slot.byteOffset slot.byteSize kind ref)
 
-ctorSpec : ModCtx s -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
-           Either CompileError (String, String, List Field)
-ctorSpec ctx si (cl, shapes) = do
+ctorSpec : LayoutTable -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
+           Either CompileError (String, String)
+ctorSpec lays si (cl, shapes) = do
   let fn = shapeRef si.sumId ++ "_" ++ show cl.ctorId
   True <- pure (length shapes == length (ctorFields cl)) | False => refuse fn RefCtorArityMismatch
   slots <- traverseSlots fn 0 shapes
   -- An atom constructor has no bytes on the wire and no base address.
-  let stored = if ctorIsAtom cl then [] else map fst slots
+  let stored = if ctorIsAtom cl then [] else slots
       fields = array fn "%idris_slot" stored
       ctor = "%idris_ctor { i64 " ++ show (ctorTotalBytes cl) ++ ", i64 " ++
              show (length stored) ++ ", ptr " ++ fn ++ " }"
-  pure (fields, ctor, map snd slots)
+  pure (fields, ctor)
   where
-    traverseSlots : String -> Nat -> List WireShape -> Either CompileError (List (String, Field))
+    traverseSlots : String -> Nat -> List WireShape -> Either CompileError (List String)
     traverseSlots _ _ [] = Right []
-    traverseSlots fn i (sh :: rest) = (::) <$> slotSpec ctx fn cl i sh <*> traverseSlots fn (S i) rest
+    traverseSlots fn i (sh :: rest) = (::) <$> slotSpec lays fn cl i sh <*> traverseSlots fn (S i) rest
 
 ctorsValid : Nat -> Nat -> List CtorLayout -> Bool
 ctorsValid _ _ [] = True
@@ -251,189 +240,24 @@ ctorsValid i imm (cl :: rest) =
        && (b == 0 || b >= cellHeaderBytes)
        && ctorsValid (S i) imm rest
 
-sumSpec : ModCtx s -> WireIndex -> SumLayoutInfo -> WireShape -> Either CompileError (String, List Field)
-sumSpec ctx defIdx si shape = do
+sumSpec : LayoutTable -> WireIndex -> SumLayoutInfo -> WireShape -> Either CompileError String
+sumSpec lays defIdx si shape = do
   let fn = shapeRef si.sumId
+  Just _ <- pure (sumVariantAbi si.repr) | Nothing => refuse fn (RefUnsupportedWireTy (TSum si.sumId))
   (kind, ctors) <- variants defIdx shape
   True <- pure (length ctors == length si.ctors) | False => refuse fn RefCtorCountMismatch
   True <- pure ((kind /= 2 || si.repr == SLPtrNiche 1 1) && ctorsValid 0 (immediateLimit si.repr) si.ctors)
     | False => refuse fn RefInconsistentShape
-  specs <- traverse (ctorSpec ctx si) (zip si.ctors ctors)
-  let ds = array (fn ++ "_ctors") "%idris_ctor" (map (fst . snd) specs)
+  specs <- traverse (ctorSpec lays si) (zip si.ctors ctors)
+  let ds = array (fn ++ "_ctors") "%idris_ctor" (map snd specs)
       header = fn ++ " = private constant " ++ descriptor "%idris_shape" kind
                    (immediateLimit si.repr) (length ctors) (fn ++ "_ctors")
-  pure (fastUnlines (header :: ds :: map fst specs), concatMap (snd . snd) specs)
+  pure (fastUnlines (header :: ds :: map fst specs))
 
-data CmpLt : (m, n : Nat) -> Type where
-  IsLt  : (0 pf : LT m n) -> CmpLt m n
-  NotLt : (0 pf : LTE n m) -> CmpLt m n
-
-cmpLt : (m, n : Nat) -> CmpLt m n
-cmpLt m n with (lte (S m) n) proof p
-  _ | True  = IsLt (Delivery.lteBoolSound (S m) n p)
-  _ | False = NotLt (fromLteSucc (lteFalseGe (S m) n p))
-
-data MidSplit : (0 sp : Nat) -> Type where
-  MkMidSplit : (mid : Nat) -> (0 ge1 : LTE 1 mid) -> (0 lt : LT mid sp) -> MidSplit sp
-
-splitMid : (sp : Nat) -> (0 ge2 : LTE 2 sp) -> MidSplit sp
-splitMid sp ge2 =
-  let m = divNatNZ sp 2 ItIsSucc
-  in case (cmpLt 0 m, cmpLt m sp) of
-       (IsLt gt0, IsLt ltSp) => MkMidSplit m gt0 ltSp
-       _                     => MkMidSplit 1 (LTESucc LTEZero) ge2
-
--- Balanced interval trie over the bounded slot domain `[0, sp)` tracking
--- the exact count of still-unseen slots in the type index.
-data SlotMap : (0 sp : Nat) -> (0 unseen : Nat) -> Type where
-  AllUnseen : SlotMap sp sp
-  OneSeen   : (slot : Nat) -> (0 inSpan : LT slot sp) ->
-              (sid : Nat) -> (shape : WireShape) ->
-              SlotMap sp (minus sp 1)
-  Split     : (leftSpan : Nat) ->
-              (0 leftGe1 : LTE 1 leftSpan) ->
-              (0 leftLt : LT leftSpan sp) ->
-              SlotMap leftSpan lu ->
-              SlotMap (minus sp leftSpan) ru ->
-              SlotMap sp (lu + ru)
-
-data SplitRes : (0 sp : Nat) -> Type where
-  MkSplitRes : (next : SlotMap sp u') -> (0 step : S u' = minus sp 1) -> SplitRes sp
-
-data ClaimRes : (0 sp : Nat) -> (0 unseen : Nat) -> Type where
-  Claimed : (next : SlotMap sp u') -> (0 step : S u' = unseen) -> ClaimRes sp unseen
-  Matched : ClaimRes sp unseen
-  Refused : WasmRefusal -> ClaimRes sp unseen
-
-splitPair : (sp : Nat) -> (0 acc : SizeAccessible sp) ->
-            (s : Nat) -> (0 sIn : LT s sp) -> (prevSid : Nat) -> (prevShape : WireShape) ->
-            (idx : Nat) -> (0 idxIn : LT idx sp) -> (sid : Nat) -> (shape : WireShape) ->
-            (0 neq : Either (LT idx s) (LT s idx)) ->
-            SplitRes sp
-splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
-  let 0 ge2 : LTE 2 sp
-      ge2 = case neq of
-        Left lt  => ge2OfLtLt idx s sp lt sIn
-        Right lt => ge2OfLtLt s idx sp lt idxIn
-  in case splitMid sp ge2 of
-       MkMidSplit mid mGe1 mLt =>
-         case (cmpLt s mid, cmpLt idx mid) of
-              (IsLt sL, IsLt idxL) =>
-                case splitPair mid (rec mid mLt) s sL prevSid prevShape idx idxL sid shape neq of
-                  MkSplitRes lNext stepL =>
-                    MkSplitRes (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
-              (IsLt sL, NotLt idxR) =>
-                MkSplitRes (Split mid mGe1 mLt (OneSeen s sL prevSid prevShape) (OneSeen (minus idx mid) (subLtSub idx sp mid idxR idxIn) sid shape))
-                           (splitClaimStep mid sp mGe1 mLt)
-              (NotLt sR, IsLt idxL) =>
-                MkSplitRes (Split mid mGe1 mLt (OneSeen idx idxL sid shape) (OneSeen (minus s mid) (subLtSub s sp mid sR sIn) prevSid prevShape))
-                           (splitClaimStep mid sp mGe1 mLt)
-              (NotLt sR, NotLt idxR) =>
-                let 0 rNeq : Either (LT (minus idx mid) (minus s mid)) (LT (minus s mid) (minus idx mid))
-                    rNeq = case neq of
-                      Left lt  => Left (subLtSub idx s mid idxR lt)
-                      Right lt => Right (subLtSub s idx mid sR lt)
-                in case splitPair (minus sp mid) (rec (minus sp mid) (minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1)) (minus s mid) (subLtSub s sp mid sR sIn) prevSid prevShape (minus idx mid) (subLtSub idx sp mid idxR idxIn) sid shape rNeq of
-                     MkSplitRes rNext stepR =>
-                       MkSplitRes (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
-
-claimSlot : (sp : Nat) -> SlotMap sp unseen ->
-            (idx : Nat) -> (0 idxIn : LT idx sp) ->
-            (sid : Nat) -> (shape : WireShape) ->
-            ClaimRes sp unseen
-claimSlot sp AllUnseen idx idxIn sid shape =
-  Claimed (OneSeen idx idxIn sid shape) (minusOneSucc sp (transitive (LTESucc LTEZero) idxIn))
-claimSlot sp (OneSeen s sIn prevSid prevShape) idx idxIn sid shape =
-  let doSplit : (0 neq : Either (LT idx s) (LT s idx)) -> ClaimRes sp (minus sp 1)
-      doSplit neq = case splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape neq of
-        MkSplitRes next step => Claimed next step
-  in case cmpLt idx s of
-    IsLt idxLtS => doSplit (Left idxLtS)
-    NotLt _ => case cmpLt s idx of
-      IsLt sLtIdx => doSplit (Right sLtIdx)
-      NotLt _ =>
-        if prevSid == sid && eqWireShape prevShape shape
-          then Matched
-          else Refused RefInconsistentShape
-claimSlot sp (Split {lu} {ru} leftSpan lGe1 lLt l r) idx idxIn sid shape =
-  case cmpLt idx leftSpan of
-    IsLt idxL => case claimSlot leftSpan l idx idxL sid shape of
-      Claimed lNext stepL => Claimed (Split leftSpan lGe1 lLt lNext r) (cong (+ ru) stepL)
-      Matched             => Matched
-      Refused why         => Refused why
-    NotLt idxR =>
-      case claimSlot (minus sp leftSpan) r (minus idx leftSpan) (subLtSub idx sp leftSpan idxR idxIn) sid shape of
-        Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (trans (plusSuccRightSucc lu _) (cong (lu +) stepR))
-        Matched             => Matched
-        Refused why         => Refused why
-
--- Descriptor walk over the bounded `LayoutTable` slot domain using a single
--- `SortedMap` definition index, O(1) `sumPosition`/`bySlot`, a two-list FIFO
--- queue, and erased `SizeAccessible (twice unseen + length front + length back)`.
-descriptors : ModCtx s -> List WireDef -> List Field -> Either CompileError (List String)
-descriptors ctx defs fs = do
-  defIdx <- case indexWireDefs defs of
-    Right m                   => Right m
-    Left (ErrDuplicateName n) => refuse n RefInconsistentShape
-    Left _                    => refuse "" RefInconsistentShape
-  MkDiscoverRes slots back _ <- discover AllUnseen [] fs
-  go defIdx slots [] back (sizeAccessible _)
-  where
-    data PendingSlot : Type where
-      MkPendingSlot : SumLayoutInfo -> WireShape -> PendingSlot
-
-    data DiscoverRes : (0 prevUnseen : Nat) -> (0 prevBackLen : Nat) -> Type where
-      MkDiscoverRes : SlotMap ctx.layouts.sumCount u' ->
-                      (nextBack : List PendingSlot) ->
-                      (0 dec : LTE (twice u' + length nextBack) (twice prevUnseen + prevBackLen)) ->
-                      DiscoverRes prevUnseen prevBackLen
-
-    discover : SlotMap ctx.layouts.sumCount unseen ->
-               (back : List PendingSlot) ->
-               List Field ->
-               Either CompileError (DiscoverRes unseen (length back))
-    discover slots back [] = Right (MkDiscoverRes slots back reflexive)
-    discover slots back (Composite sid s _ :: rest) = do
-      Just (Element idx idxLt) <- pure (sumPosition sid ctx.layouts)
-        | Nothing => refuse (shapeRef sid) RefMissingLayout
-      case claimSlot ctx.layouts.sumCount slots idx idxLt sid s of
-        Refused why => refuse (shapeRef sid) why
-        Matched     => discover slots back rest
-        Claimed slots' step => do
-          Just fi <- pure (checkIndex ctx.layouts.sumCount idx)
-            | Nothing => refuse (shapeRef sid) RefMissingLayout
-          let si = index1 ctx.layouts.bySlot fi
-          True <- pure (si.sumId == sid) | False => refuse (shapeRef sid) RefInconsistentShape
-          MkDiscoverRes slots'' back'' decRest <- discover slots' (MkPendingSlot si s :: back) rest
-          Right (MkDiscoverRes slots'' back'' (transitive decRest (workClaimLte _ _ (length back) step)))
-    discover slots back (_ :: rest) = discover slots back rest
-
-    data PopRes : (0 qLen : Nat) -> Type where
-      PopEmpty : PopRes qLen
-      Popped   : SumLayoutInfo -> WireShape -> (rest, qBack : List PendingSlot) ->
-                 (0 eq : S (length rest + length qBack) = qLen) -> PopRes qLen
-
-    popQueue : (front, back : List PendingSlot) -> PopRes (length front + length back)
-    popQueue (MkPendingSlot si sh :: rest) back = Popped si sh rest back Refl
-    popQueue [] back with (reverse back) proof revEq
-      _ | [] = PopEmpty
-      _ | (MkPendingSlot si sh :: rest) =
-        Popped si sh rest []
-          (trans (cong S (plusZeroRightNeutral (length rest)))
-                 (trans (sym (cong length revEq)) (lengthRev back)))
-
-    go : WireIndex ->
-         SlotMap ctx.layouts.sumCount unseen ->
-         (front, back : List PendingSlot) ->
-         (0 acc : SizeAccessible (twice unseen + (length front + length back))) ->
-         Either CompileError (List String)
-    go defIdx slots front back (Access rec) = case popQueue front back of
-      PopEmpty => Right []
-      Popped si shape rest qBack lenEq => do
-        (txt, moreFields) <- sumSpec ctx defIdx si shape
-        MkDiscoverRes sl' qb' dec <- discover slots qBack moreFields
-        (txt ::) <$> go defIdx sl' rest qb'
-          (rec _ (rewrite sym lenEq in workStepLt _ _ (length rest) (length qb') (length qBack) dec))
+-- Emit descriptors directly from the nominal boundary sealed by `Stack.verifyPostPassWireRoots`.
+descriptors : (lays : LayoutTable) -> WireIndex -> WasmBoundary lays -> Either CompileError (List String)
+descriptors lays wireIdx boundary =
+  traverse (\(fi, sh) => sumSpec lays wireIdx (index1 lays.bySlot fi) sh) (boundaryOrdered boundary)
 
 callWasm : EmitCtx s -> RtSym -> List LlvmVal -> ST s LlvmVal
 callWasm ctx sym args = declRtSym ctx.mod sym >>= \fn => emitRuntime ctx fn args
@@ -523,18 +347,6 @@ emitBoundary mod ops ds = do
     emitRuntime ctx decl [] >>= emitRet ctx)
   addGlobal mod (fastConcat (hdr :: !(finishBlocks ctx Nothing)))
 
-eqImageKind : ImageKind -> ImageKind -> Bool
-eqImageKind ProgramImage     ProgramImage     = True
-eqImageKind (LibraryImage a) (LibraryImage b) = a == b
-eqImageKind _                _                = False
-
-bindExports : ModCtx s -> Nat -> List (WireOp, FnId) -> List FnId -> Either CompileError (List Exported)
-bindExports _   _ []                 []          = Right []
-bindExports ctx i ((op, root) :: rs) (fid :: fs) = do
-  True <- pure (op.id == i && root == fid) | False => refuse (invokeName i) RefInconsistentShape
-  (::) <$> signature ctx (op, root) <*> bindExports ctx (S i) rs fs
-bindExports _   i _                  _           = refuse (invokeName i) RefInconsistentShape
-
 export
 openShard : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
@@ -542,20 +354,21 @@ openShard : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src
             ST s (Either CompileError (ModCtx s, Either FnEmitSig (ST s ())))
 openShard kind opts image work idx shard assigned = do
   ctx <- ctxFromPlanIndex kind opts image work idx shard assigned
+  let lays = emissionLayouts image.result
   pure $
-    if not (eqImageKind kind ctx.layouts.image && ctx.layouts.target == opts.target.hw)
+    if lays.target /= opts.target.hw
       then Left WrongImage
-      else case (kind, entryPlan work) of
-        (ProgramImage, ProgramRoot root) =>
-          if hwBackend opts.target.hw /= BackendCpu || ctx.uir.roots /= (root ::: [])
+      else case (entryPlan work, lays.image) of
+        (ProgramRoot root _, ProgramImage) =>
+          if hwBackend opts.target.hw /= BackendCpu
             then Left WrongImage
             else case shard.role of
               ShardMultiLeaf => Right (ctx, Right (pure ()))
               _ => do
                 entry <- mapFst BrokenGraph (imageEntry ProgramImage root (.graph) (factAt ctx.fnSigs root))
                 Right (ctx, Left entry)
-        (LibraryImage expected, WireRoots contract ops defs) =>
-          if hwBackend opts.target.hw /= BackendWasm64 || expected /= contract
+        (WireRoots contract ops _ wireIdx boundary, LibraryImage imgC) =>
+          if hwBackend opts.target.hw /= BackendWasm64 || imgC /= contract
             then Left WrongImage
             else if opts.checkedRuntime then Left CheckedWasm
             else case shard.role of
@@ -563,8 +376,8 @@ openShard kind opts image work idx shard assigned = do
                 () <- traverse_ (\f => checkNodeTy f.fnName f.retTy
                               *> traverse_ (\r => traverse_ (checkNodeTy f.fnName . (.argTy)) r.args) f.regions
                               *> traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
-                entries <- bindExports ctx 0 ops (forget ctx.uir.roots)
-                ds <- descriptors ctx defs (concatMap wireFields entries)
+                entries <- traverse (signature ctx lays) ops
+                ds <- descriptors lays wireIdx boundary
                 Right (ctx, Right $ do
                   let quoted = formatLlvmBytes contract
                   ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")

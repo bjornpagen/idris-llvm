@@ -21,7 +21,6 @@ modules
   , UOp.Proofs.Emit.LLVM.PieceLayout
   , UOp.Emit.LLVM.Release
   , UOp.Emit.Error
-  , UOp.Proofs.Emit.Delivery
   , UOp.Emit.Delivery
   , UOp.Proofs.Emit.LLVM.Shard
   , UOp.Emit.LLVM.Shard
@@ -39,5 +38,4 @@ modules
   , UOp.Emit.LLVM.Loops
   , UOp.Emit.LLVM.Control
   , UOp.Emit.LLVM.Module
-  , UOp.Proofs.Emit.Wasm
   , UOp.Emit.Wasm

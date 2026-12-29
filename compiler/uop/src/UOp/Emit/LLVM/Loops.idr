@@ -11,7 +11,6 @@ import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
-import UOp.Emit.Analysis
 import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
@@ -38,7 +37,7 @@ loopBodyTerminatesST fc bodyRgn = do
   go desc False fc.fg.nodes
   where
     go : STSet RegionId s -> Bool -> List UOpNode -> ST s Bool
-    go _ jumps [] = pure (not jumps || acyclicTransfers fc.fg)
+    go _ jumps [] = pure (not jumps || fc.fnSig.localAttrs.acyclic)
     go desc jumps (n :: rest) =
       ifST (n.op /= OpJump && instrMustProgress n.instr) (go desc jumps rest) $ do
         inside <- testBitST desc n.home

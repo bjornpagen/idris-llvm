@@ -488,33 +488,73 @@ record FnParamSpec where
   ownership : OwnershipMode
   abi       : ParamAbi
 
+||| Cached per-function LLVM local attributes and acyclicity computed once in `describeAllFns`.
+public export
+record LocalFnAttrs where
+  constructor MkLocalFnAttrs
+  noFree       : Bool
+  noSync       : Bool
+  mustProgress : Bool
+  acyclic      : Bool
+
+public export
+tierFnAttrs : FnOptTier -> Bool -> List (Bool, String)
+tierFnAttrs tier noInline =
+  let isCold  = case tier of OptCold => True; OptColdSize => True; _ => False
+      isOptSz = case tier of OptSize => True; OptColdSize => True; _ => False
+  in [(isCold, "cold"), (isOptSz, "optsize"), (noInline, "noinline")]
+
+public export
+targetBaseFnAttrs : LlvmEmitOptions -> String
+targetBaseFnAttrs opts =
+  let cpu    = targetCpuFlag opts.target.targetId
+      ft     = opts.target.features
+      isCpu  = hwBackend opts.target.hw == BackendCpu
+      -- Drive BTI/PAC from hardware capabilities so AArch64 Linux matches
+      -- `mitigationFlags` and `idris_rt.thin.o` under ThinLTO.
+      hasPac = case hwCaps opts.target.hw of
+                 CapsCpu c => c.hasPacBti
+                 _         => False
+      keepFp = isCpu && (opts.target.isDarwin || opts.debugInfo)
+  in fmtAttrs
+       [ (True, "nounwind")
+       , (hasPac, "\"branch-target-enforcement\"")
+       , (keepFp, "\"frame-pointer\"=\"non-leaf\"")
+       , (hasPac, "\"sign-return-address\"=\"non-leaf\" \"sign-return-address-key\"=\"a_key\"")
+       , (cpu /= "", "\"target-cpu\"=\"" ++ cpu ++ "\"")
+       , (ft /= "", "\"target-features\"=\"" ++ ft ++ "\"")
+       , (True, "\"warn-stack-size\"=\"0\"")
+       , (opts.target.prefer256BitVec, "\"prefer-vector-width\"=\"256\"") ]
+
 ||| Unified per-function signature computed once in `PlanIndex`.
 ||| Drives body parameters, return attributes, calling convention, linkage,
 ||| cross-CGU declarations, worker call checks, and Wasm wrappers.
 export
 data FnEmitSig : Type where
   Resolved : FnGraph -> String -> CallConv -> RetAbi -> List FnParamSpec ->
-             FnOptTier -> Bool -> String -> FnLinkage -> FnEmitSig
+             FnOptTier -> Bool -> LocalFnAttrs -> String -> FnLinkage -> FnEmitSig
 
 namespace FnEmitSig
   export (.graph) : FnEmitSig -> FnGraph
-  (.graph) (Resolved v _ _ _ _ _ _ _ _) = v
+  (.graph) (Resolved v _ _ _ _ _ _ _ _ _) = v
   export (.globalRef) : FnEmitSig -> String
-  (.globalRef) (Resolved _ v _ _ _ _ _ _ _) = v
+  (.globalRef) (Resolved _ v _ _ _ _ _ _ _ _) = v
   export (.cc) : FnEmitSig -> CallConv
-  (.cc) (Resolved _ _ v _ _ _ _ _ _) = v
+  (.cc) (Resolved _ _ v _ _ _ _ _ _ _) = v
   export (.ret) : FnEmitSig -> RetAbi
-  (.ret) (Resolved _ _ _ v _ _ _ _ _) = v
+  (.ret) (Resolved _ _ _ v _ _ _ _ _ _) = v
   export (.params) : FnEmitSig -> List FnParamSpec
-  (.params) (Resolved _ _ _ _ v _ _ _ _) = v
+  (.params) (Resolved _ _ _ _ v _ _ _ _ _) = v
   export (.optTier) : FnEmitSig -> FnOptTier
-  (.optTier) (Resolved _ _ _ _ _ v _ _ _) = v
+  (.optTier) (Resolved _ _ _ _ _ v _ _ _ _) = v
   export (.noInline) : FnEmitSig -> Bool
-  (.noInline) (Resolved _ _ _ _ _ _ v _ _) = v
+  (.noInline) (Resolved _ _ _ _ _ _ v _ _ _) = v
+  export (.localAttrs) : FnEmitSig -> LocalFnAttrs
+  (.localAttrs) (Resolved _ _ _ _ _ _ _ v _ _) = v
   export (.fnAttrs) : FnEmitSig -> String
-  (.fnAttrs) (Resolved _ _ _ _ _ _ _ v _) = v
+  (.fnAttrs) (Resolved _ _ _ _ _ _ _ _ v _) = v
   export (.linkage) : FnEmitSig -> FnLinkage
-  (.linkage) (Resolved _ _ _ _ _ _ _ _ v) = v
+  (.linkage) (Resolved _ _ _ _ _ _ _ _ _ v) = v
 
 export (.retTy) : FnEmitSig -> LlvmTy
 (.retTy) sig = sig.ret.ty
@@ -747,9 +787,11 @@ data PlanIndex : {0 opts : LlvmEmitOptions} -> {0 image : Image src kind opts} -
 
 record Buffers (0 s : Type) where
   constructor MkBuffers
+  targetBaseAttrs     : String
   unsizedCells        : SumTable s (UnsizedCells s)
   externSeenRef       : STRef s (StrMap (Bool, ExternDecl))
-  externDecls, globals, helperFns : STVec s String
+  externDecls, globals : STVec s String
+  helperFns           : STVec s (List String)
   strPoolRef, textPoolRef : STRef s (StrMap String)
   atomPool            : SumTable s (STNatMap s String)
   sumReleaseKnown, sumReleaseChildDone : STBitSet s
@@ -804,6 +846,8 @@ namespace ModCtx
   ptrFactsChecked m ty = snd <$> resolvePhysTy m.physSums ty
   export (.shardRole) : ModCtx s -> ShardRole
   (.shardRole) m = m.shard.role
+  export (.targetBaseAttrs) : ModCtx s -> String
+  (.targetBaseAttrs) m = (buffers m).targetBaseAttrs
   export (.unsizedCells) : ModCtx s -> SumTable s (UnsizedCells s)
   (.unsizedCells) m = (buffers m).unsizedCells
   export (.strPoolRef) : ModCtx s -> STRef s (StrMap String)
@@ -837,7 +881,7 @@ drainDeclarations : ModCtx s -> List String -> ST s (List String)
 drainDeclarations mod rest = do
   let buf = buffers mod
       line = \_, txt, acc => txt :: "\n" :: acc
-  helpers <- drainBackST buf.helperFns (\_, body, acc => pure ("\n" :: body :: acc)) rest
+  helpers <- drainBackST buf.helperFns (\_, chunks, acc => pure (chunks ++ ("\n" :: acc))) rest
   drainPrefixed buf.externDecls line helpers >>= drainPrefixed buf.globals line
 
 export
@@ -923,14 +967,19 @@ sumCtor lays sid cid = do
 
 -- Delegate intrinsic instruction attributes directly to A4's canonical `UOp.Props`.
 export
-localFnAttrs : FnGraph -> List (Bool, String)
-localFnAttrs fg =
+computeLocalFnAttrs : FnGraph -> LocalFnAttrs
+computeLocalFnAttrs fg =
   let (nf, ns, mp, jumps) = Prelude.foldl step (True, True, True, False) fg.nodes
-  in [(nf, "nofree"), (nf && ns, "nosync"), (mp && (not jumps || acyclicTransfers fg), "mustprogress")]
+      acyc = if jumps then acyclicTransfers fg else True
+  in MkLocalFnAttrs nf (nf && ns) (mp && acyc) acyc
   where
     step : (Bool, Bool, Bool, Bool) -> UOpNode -> (Bool, Bool, Bool, Bool)
     step (nf, ns, mp, j) n =
       let a = instrLlvmAttrs n.instr in (nf && a.noFree, ns && a.noSync, mp && a.mustProgress, j || n.op == OpJump)
+
+export
+localFnAttrList : LocalFnAttrs -> List (Bool, String)
+localFnAttrList a = [(a.noFree, "nofree"), (a.noSync, "nosync"), (a.mustProgress, "mustprogress")]
 
 abiSlotOf : TargetProfile -> PhysSumTable order -> Ty -> Either VerifyError AbiSlot
 abiSlotOf tp phys ty = do
@@ -951,10 +1000,11 @@ describeAllFns phys@(MkPhysSumTable sv) opts callConvs linkage (fg :: rest) = do
   () <- checkFnClosedTysIn sv fg
   retAbi <- abiSlotOf opts.target phys fg.retTy
   paramSpecs <- describeParams opts.target phys fg.params
-  let fnAttrs = fmtAttrs ((True, "nounwind") :: localFnAttrs fg)
+  let local = computeLocalFnAttrs fg
       (tier, noInl) = roleTier (factAt opts.frameRoles fg.fnId)
+      fnAttrs = fmtAttrs ((True, "nounwind") :: tierFnAttrs tier noInl ++ localFnAttrList local)
       sig = (fg.fnId, Just (Resolved fg (llvmGlobalRef fg.fnName) (factAt callConvs fg.fnId)
-                                     retAbi paramSpecs tier noInl fnAttrs linkage))
+                                     retAbi paramSpecs tier noInl local fnAttrs linkage))
   (sig ::) <$> describeAllFns phys opts callConvs linkage rest
 
 export
@@ -1032,7 +1082,7 @@ ctxFromPlanIndex kind opts image work ix@(IndexedPlan _ _ _ us st _) shard assig
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
   pure (MkModCtx kind opts image ix shard assigned VisInternal
-    (MkBuffers unsized externSeenRef externDecls globals helperFns
+    (MkBuffers (targetBaseFnAttrs opts) unsized externSeenRef externDecls globals helperFns
       strPoolRef textPoolRef atomPool sumReleaseKnown sumReleaseChildDone releases
       cafGlobals mdPoolRef mdList mDbg attrGroupMapRef attrGroupList uniqueCounterRef errRef scratch))
 
@@ -1201,7 +1251,7 @@ withHelperFnBuf mod@(MkModCtx _ _ _ _ _ _ vis _) mkHeader loc body = do
         VisHidden   => LinkHidden
   ctx <- beginBlocks mod
   body ctx
-  ignore (pushSTVec (buffers mod).helperFns (fastConcat (mkHeader link :: !(finishBlocks ctx loc))))
+  ignore (pushSTVec (buffers mod).helperFns ("\n" :: mkHeader link :: !(finishBlocks ctx loc)))
 
 -- The shard supplies the graph. Only the ABI comes from the global index.
 export

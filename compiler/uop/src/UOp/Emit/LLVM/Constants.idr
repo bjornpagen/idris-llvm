@@ -37,38 +37,12 @@ public export
 cellArgAttrs : Nat -> String
 cellArgAttrs d = fmtAttrs [(True, "nonnull align 8"), (d > 0, "dereferenceable(" ++ show d ++ ")")]
 
-targetFnAttrs : LlvmEmitOptions -> FnOptTier -> Bool -> String
-targetFnAttrs opts tier noInline =
-  let cpu      = targetCpuFlag opts.target.targetId
-      ft       = opts.target.features
-      isCpu    = hwBackend opts.target.hw == BackendCpu
-      -- Drive BTI/PAC from hardware capabilities so AArch64 Linux matches
-      -- `mitigationFlags` and `idris_rt.thin.o` under ThinLTO.
-      hasPac   = case hwCaps opts.target.hw of
-                   CapsCpu c => c.hasPacBti
-                   _         => False
-      keepFp   = isCpu && (opts.target.isDarwin || opts.debugInfo)
-      isCold   = case tier of OptCold => True; OptColdSize => True; _ => False
-      isOptSz  = case tier of OptSize => True; OptColdSize => True; _ => False
-  in fmtAttrs
-       [ (True, "nounwind")
-       , (isCold, "cold")
-       , (isOptSz, "optsize")
-       , (noInline, "noinline")
-       , (hasPac, "\"branch-target-enforcement\"")
-       , (keepFp, "\"frame-pointer\"=\"non-leaf\"")
-       , (hasPac, "\"sign-return-address\"=\"non-leaf\" \"sign-return-address-key\"=\"a_key\"")
-       , (cpu /= "", "\"target-cpu\"=\"" ++ cpu ++ "\"")
-       , (ft /= "", "\"target-features\"=\"" ++ ft ++ "\"")
-       , (True, "\"warn-stack-size\"=\"0\"")
-       , (opts.target.prefer256BitVec, "\"prefer-vector-width\"=\"256\"") ]
-
 ||| Opens the definition of a function, given its signature and metadata.
 ||| Only this writes a program's definitions, so LLVM reports every frame.
 export
 defineFn : ModCtx s -> FnOptTier -> Bool -> List (Bool, String) -> ST s (String -> String -> String)
 defineFn mod tier noInline extra = do
-  group <- internAttrGroup mod (fmtAttrs ((True, targetFnAttrs mod.opts tier noInline) :: extra))
+  group <- internAttrGroup mod (fmtAttrs ((True, mod.targetBaseAttrs) :: tierFnAttrs tier noInline ++ extra))
   pure (\signature, metadata =>
     "define " ++ signature ++ maybe "" (\g => " #" ++ show g) group ++ metadata ++ " {")
 
@@ -413,11 +387,11 @@ emitMemSetZero : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> ST s ()
 emitMemSetZero ctx dst len al = do
   let d = intrinsicDecl IntrMemsetZero
   declareExtern ctx.mod d
-  let ptrArg = MkAbiSlot lPtr ExtNone (if al > 1 then "align " ++ show al else "")
-  case (formatCallArg ptrArg dst, formatCallArg (plainAbi lI64) len) of
-    (Right dstStr, Right lenStr) =>
-      emitLine ctx ("call void @llvm.memset.p0.i64(" ++ dstStr ++ ", i8 0, " ++ lenStr ++ ", i1 false)")
-    _ => recordHelperError ctx.mod d.name
+  if dst.ty /= lPtr || len.ty /= lI64
+    then recordHelperError ctx.mod d.name
+    else let alAttr = if al > 1 then " align " ++ show al else ""
+         in emitLine ctx ("call void @llvm.memset.p0.i64(ptr" ++ alAttr ++ " " ++ dst.repr
+                          ++ ", i8 0, i64 " ++ len.repr ++ ", i1 false)")
 
 -- 3. Helper Function Emitter & Structured Control-Flow Combinators
 

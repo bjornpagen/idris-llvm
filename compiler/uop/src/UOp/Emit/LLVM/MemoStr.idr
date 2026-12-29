@@ -10,7 +10,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
-import UOp.Emit.Analysis
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -181,7 +180,8 @@ emitExtCall ctx nd bs srcs =
     (SymStrPutB, [b, v])  => emitStrPut ctx TBig b v
     _ => do
       let returnsUnit = sym.ret == TUnit
-          roPtr       = sym.mem == MemRead || sym.mem == MemArgMemRead
+          Element mem _ = builtinMemory sym
+          roPtr       = mem == MemRead || mem == MemArgMemRead
       Right (cRetTy, retAttrs, pSpecs) <- pure $ do
         (rt, ra) <- if returnsUnit then Right (lVoid, "")
                     else do (t, _, a) <- resolvePhysSlot ctx.mod.physSums sym.ret
@@ -189,6 +189,5 @@ emitExtCall ctx nd bs srcs =
         ps <- traverse (paramSpec ctx.mod roPtr) (extCallParamSpecs bs (length srcs))
         Right (rt, ra, ps)
         | Left err => failEmitVal ctx err
-      let Element mem _ = builtinMemory sym
       fnSym <- declRtFull ctx.mod sym.name cRetTy retAttrs pSpecs mem (bs == SymExit) False ""
       emitRuntime ctx fnSym srcs

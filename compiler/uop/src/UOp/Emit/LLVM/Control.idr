@@ -572,27 +572,27 @@ moduleFileFromDispName disp = case takeUpperMod (forget (split (== '.') disp)) o
       []        => []
     takeUpperMod _ = []
 
-definition : FnCtx s -> ST s String
+definition : FnCtx s -> ST s (List String)
 definition fc = do
   let mod = fc.emit.mod
       sig = fc.fnSig
       fg = fc.fg
-  define <- defineFn mod sig.optTier sig.noInline (localFnAttrs fg)
+  define <- defineFn mod sig.optTier sig.noInline (localFnAttrList sig.localAttrs)
   let dispName = displayFnName fg.fnName
       mDbgLoc  = if isJust mod.debugCtx then firstRealLoc fg.nodes <|> moduleFileFromDispName dispName else Nothing
   (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
   let hdr = "\n" ++ define (formatFnHeader mod.opts.target.hw sig.linkage sig.cc sig.ret
                                            sig.globalRef (formatParamList sig.params)) dbgHdr
   emitFunctionBody fc
-  pure (fastConcat (hdr :: !(finishBlocks fc.emit dbgLoc)))
+  pure (hdr :: !(finishBlocks fc.emit dbgLoc))
 
 export
 data FunctionSection : (0 mod : ModCtx s) -> Type where
-  Compiled : {0 mod : ModCtx s} -> STVec s String -> FunctionSection mod
+  Compiled : {0 mod : ModCtx s} -> STVec s (List String) -> FunctionSection mod
 
 export
 drainFunctions : {0 mod : ModCtx s} -> FunctionSection mod -> List String -> ST s (List String)
-drainFunctions (Compiled bodies) = drainBackST bodies (\_, body, acc => pure (body :: acc))
+drainFunctions (Compiled bodies) = drainBackST bodies (\_, chunks, acc => pure (chunks ++ acc))
 
 export
 emitAssignedFunctions : (mod : ModCtx s) -> ST s (FunctionSection mod)

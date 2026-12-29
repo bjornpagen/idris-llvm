@@ -7,12 +7,10 @@ module UOp.Emit.LLVM.Module
 
 import Front
 import UOp.Emit.LLVM.PieceLayout
-import Data.Buffer
 import Data.DPair
 import Data.List.Elem
 import Data.Maybe
 import Data.String
-import Decidable.Equality
 import Linear.ST
 import System.File
 import UOp.Arena
@@ -38,7 +36,7 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
-emitRuntimeEntry : ModCtx s -> FnEmitSig -> ST s String
+emitRuntimeEntry : ModCtx s -> FnEmitSig -> ST s (List String)
 emitRuntimeEntry mod entry = do
   bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC OptHot False (\ctx, _ => do
     cr <- emitWorker ctx entry []
@@ -64,7 +62,7 @@ emitRuntimeEntry mod entry = do
   _ <- emitRuntime ctx startSym
          [mkConst lPtr "@__idris_program", mkReg lI32 "%argc", mkReg lPtr "%argv"]
   emitUnreachable ctx
-  pure (fastConcat (hdr :: !(finishBlocks ctx dbgLoc)))
+  pure (hdr :: !(finishBlocks ctx dbgLoc))
 
 -- Single-signature cross-CGU declaration: reuses the exact `FnEmitSig`
 -- (including `cold`/`optsize`/`noinline`, `abiExt`, `declAttrs`, and `cc`).
@@ -74,12 +72,12 @@ emitCrossCguFnDecl mod fn = do
     | Nothing => recordError mod (ErrMissingFunction fn)
   declareHiddenExtern mod (sigToExternDecl sig)
 
-data EntrySection = NoEntry | WithEntry String
+data EntrySection = NoEntry | WithEntry (List String)
 
 drainModule : (mod : ModCtx s) -> FunctionSection mod -> EntrySection -> ST s (List String)
 drainModule mod bodies entry = do
   metadata <- drainMetadata mod
-  let tailSections = case entry of NoEntry => metadata; WithEntry e => e :: metadata
+  let tailSections = case entry of NoEntry => metadata; WithEntry e => e ++ metadata
   functions <- drainFunctions bodies tailSections
   sections <- drainDeclarations mod functions
   let tid = mod.opts.target.targetId
@@ -109,40 +107,25 @@ export
 unitPath : String -> CguShard -> String -> String
 unitPath dir sh suffix = dir ++ "/module.cgu" ++ show sh.shardIdx ++ suffix
 
--- Close before readback. Reuse one readback buffer instead of allocating
--- a fresh Buffer per 1-byte newline chunk.
+-- Stream IR chunks directly to disk and verify final byte count via fstat
+-- (zero max-chunk buffer allocation and zero 1-byte newline readback loop).
 putIr : (path : String) -> (ir : List String) -> Exists (\done : Type => Build (Proven done))
-putIr path ir = Evidence (Readback path ir 0) $ onFile (WriteScratch path) $ do
-  Right () <- withFile path WriteTruncate pure (\file => write file ir) | Left err => pure (Left err)
-  let maxChunk = foldl (\mx, c => max mx (stringByteLength c)) 64 ir
-  Just buf <- newBuffer maxChunk | Nothing => pure (Left FileReadError)
-  withFile path Read pure (\file => inspect file buf ir 0 id)
+putIr path ir = Evidence (WrittenIr path ir) $ onFile (WriteScratch path) $ do
+  Right written <- withFile path WriteTruncate pure (\file => write file 0 ir) | Left err => pure (Left err)
+  withFile path Read pure $ \file => do
+    Right size <- fileSize file | Left err => pure (Left err)
+    if size == written
+      then pure (Right (Because (MkWrittenIr size)))
+      else pure (Left FileWriteError)
   where
-    data Readback : String -> List String -> Int -> Type where [noHints]
-      End : (0 size : Int) -> (0 exact : size = used) -> Readback path [] used
-      Chunk : (0 count : Int) -> (0 full : count = stringByteLength chunk) ->
-              (0 got : String) -> (0 same : got = chunk) ->
-              Readback path rest (used + count) -> Readback path (chunk :: rest) used
+    data WrittenIr : String -> List String -> Type where [noHints]
+      MkWrittenIr : (0 size : Int) -> WrittenIr path ir
 
-    write : File -> List String -> IO (Either FileError ())
-    write _ [] = pure (Right ())
-    write file (chunk :: rest) = do
+    write : File -> Int -> List String -> IO (Either FileError Int)
+    write _ acc [] = pure (Right acc)
+    write file acc (chunk :: rest) = do
       Right () <- fPutStr file chunk | Left err => pure (Left err)
-      write file rest
-
-    inspect : File -> Buffer -> (xs : List String) -> (used : Int) ->
-              (0 close : Readback path xs used -> Readback path ir 0) ->
-              IO (Either FileError (Proven (Readback path ir 0)))
-    inspect file _ [] used close = do
-      Right size <- fileSize file | Left err => pure (Left err)
-      Yes exact <- pure (decEq size used) | No _ => pure (Left FileWriteError)
-      pure (Right (Because (close (End size exact))))
-    inspect file buf (chunk :: rest) used close = do
-      Right count <- readBufferData file buf 0 (stringByteLength chunk) | Left err => pure (Left err)
-      Yes full <- pure (decEq count (stringByteLength chunk)) | No _ => pure (Left FileReadError)
-      got <- getString buf 0 count
-      Yes same <- pure (decEq got chunk) | No _ => pure (Left FileWriteError)
-      inspect file buf rest (used + count) (\more => close (Chunk count full got same more))
+      write file (acc + stringByteLength chunk) rest
 
 -- Each occurrence carries its exact rendering and matching write receipt.
 export
