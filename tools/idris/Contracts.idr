@@ -103,7 +103,7 @@ advance verbose o p@(Pending (name :: xs) results bad tags) = do
     fflush stdout
   -- Only [PASSED] passes. [COMPILED] and [UNSUPPORTED] fail closed unless
   -- the caller explicitly opted out of a host capability via --without-capability.
-  let fine = tag == "[PASSED]" || (tag == "[UNSUPPORTED]" && not (null o.withoutCaps) && isSuffixOf "/run" name)
+  let fine = tag == "[PASSED]" || (tag == "[UNSUPPORTED]" && not (null o.withoutCaps) && (isSuffixOf "/run" name || isSuffixOf "/builtin" name))
   advance verbose o (Pending xs (delete name results) (bad || not fine) (tag :: tags))
 
 receive : Bool -> Options -> IORef Progress -> String -> IO ()
@@ -119,15 +119,26 @@ error msg = do
   ignore (fPutStrLn stderr ("error: " ++ msg))
   pure 2
 
-builtinShims : List String
-builtinShims = ["checker-cache", "package-builds", "wasm-library", "runtime-archive"]
+runtimeShims : List String
+runtimeShims =
+  [ "runtime-api", "runtime-bigs", "runtime-checked", "runtime-doubles", "runtime-frame-stack"
+  , "runtime-strings", "runtime-text", "runtime-utf8", "runtime-shard"
+  , "big-cell", "big-past-gmp", "heap-region"
+  , "packet-boundary", "ordered-admission", "idris2ts", "idris2ts-browser" ]
 
-builtinCommand : String -> String -> String -> String -> String -> Maybe (List String)
-builtinCommand tool "checker-cache" compiler packages _ = Just [tool, "checker-test", compiler, packages]
-builtinCommand tool "package-builds" compiler packages _ = Just [tool, "package-test", compiler, packages]
-builtinCommand tool "wasm-library" compiler packages _ = Just [tool, "wasm-check", compiler, packages]
-builtinCommand tool "runtime-archive" _ _ runtimeDir = Just [tool, "archive-test", runtimeDir ++ "/libidris_rt.a"]
-builtinCommand _ _ _ _ _ = Nothing
+builtinShims : List String
+builtinShims = ["checker-cache", "checker-ttc-inputs", "package-builds", "wasm-library", "runtime-archive"] ++ runtimeShims
+
+builtinCommand : String -> String -> String -> String -> String -> String -> Maybe (List String)
+builtinCommand tool "checker-cache" compiler packages _ _ = Just [tool, "checker-test", compiler, packages]
+builtinCommand tool "checker-ttc-inputs" compiler packages _ dir = Just [tool, "checker-inputs", compiler, packages, dir]
+builtinCommand tool "package-builds" compiler packages _ _ = Just [tool, "package-test", compiler, packages]
+builtinCommand tool "wasm-library" compiler packages _ _ = Just [tool, "wasm-check", compiler, packages]
+builtinCommand tool "runtime-archive" _ _ runtimeDir _ = Just [tool, "archive-test", runtimeDir ++ "/libidris_rt.a"]
+builtinCommand tool test compiler packages runtimeDir dir =
+  if elem test runtimeShims
+    then Just [tool, "runtime-test", test, compiler, packages, runtimeDir, dir]
+    else Nothing
 
 stripPrefixLines : String -> String -> String
 stripPrefixLines pfx txt =
@@ -137,13 +148,13 @@ runBuiltinSubprocess : Tools -> String -> String -> String -> String -> IO Outco
 runBuiltinSubprocess tools test dir runtimeDir tmp = do
   self :: _ <- getArgs | [] => pure (Failed "missing tool path")
   tool <- fromMaybe self <$> getEnv "IDRIS_LLVM_TOOL"
-  let Just argv = builtinCommand tool test tools.compiler tools.packageRoot runtimeDir
+  let Just argv = builtinCommand tool test tools.compiler tools.packageRoot runtimeDir dir
         | Nothing => pure (Failed ("unknown builtin contract: " ++ test))
-      budget = Limit tools.timer (fromMaybe 180 tools.timeout)
+      budget = Limit tools.timer (fromMaybe (if isPrefixOf "idris2ts" test then 300 else 180) tools.timeout)
   Right res <- command budget ("builtin " ++ test) tmp argv | Left e => pure e
-  if res.status /= 0
-    then pure (Failed ("builtin " ++ test ++ " exit " ++ show res.status ++ ": " ++ substr 0 200 !(diagnostic res)))
-    else do
+  case res.status of
+    77 => pure (Unsupported !(text res.output))
+    0 => do
       rawOut <- text res.output
       let cleaned = if test == "runtime-archive"
                       then stripPrefixLines (runtimeDir ++ ": ") rawOut
@@ -152,6 +163,7 @@ runBuiltinSubprocess tools test dir runtimeDir tmp = do
       Right () <- writeFile answer cleaned | Left err => pure (Failed (show err))
       Right same <- command budget "diff" tmp ["diff", dir ++ "/expected", answer] | Left e => pure e
       if same.status == 0 then pure (Passed "") else Failed <$> diagnostic same
+    code => pure (Failed ("builtin " ++ test ++ " exit " ++ show code ++ ": " ++ substr 0 200 !(diagnostic res)))
 
 worker : Integer -> Options -> String -> String -> String -> String -> IO Int
 worker start o build timer dir name = do

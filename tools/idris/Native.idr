@@ -323,6 +323,76 @@ export
 runtime : String -> String -> String -> Command -> IO ()
 runtime root dest timer command = layout root dest timer command >>= runtimeWith
 
+preludeVersion : String -> IO String
+preludeVersion path = do
+  Right raw <- readFile path | Left err => die (path ++ ": " ++ show err)
+  let pick : String -> Maybe String
+      pick line = case words line of
+        ("version" :: "=" :: ver :: _) => Just ver
+        _ => Nothing
+  case mapMaybe pick (lines raw) of
+    (v :: _) => pure v
+    [] => die ("missing version in " ++ path)
+
+||| Compose one Chez support image from the stock archive, optional provider
+||| archives, and exactly one native runtime + GMP archive.
+export
+chezSupport : String -> String -> String -> List String -> Command -> IO ()
+chezSupport root runtimeDir outDir providers command = do
+  machine <- target (root ++ "/.toolchain")
+  version <- preludeVersion (root ++ "/.toolchain/idris2/src/libs/prelude/prelude.ipkg")
+  let stock = root ++ "/.toolchain/idris2/idris2-" ++ version ++ "/lib/libidris2_support.a"
+      llvmBin = root ++ "/.toolchain/llvm/bin"
+      gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
+      inputs = stock :: providers
+      isMac = darwin machine.platform
+      image = if isMac then "libidris2_support.dylib" else "libidris2_support.so"
+      syms = [ "idris_rt_reactor_start", "idris_rt_shard_admit", "idris_rt_chez_jobs"
+             , "idris_rt_chez_kt128_init", "idris_rt_chez_kt128_update"
+             , "idris_rt_chez_kt128_finalize", "idris_rt_chez_kt128_oneshot" ]
+      linkArgs =
+        if isMac
+          then ["-dynamiclib", "-Wl,-install_name,@rpath/" ++ image]
+               ++ map (\s => "-Wl,-u,_" ++ s) syms
+               ++ concatMap (\a => ["-Xlinker", "-force_load", "-Xlinker", a]) inputs
+          else ["-shared", "-Wl,-soname," ++ image, "-Wl,-z,defs,-z,relro,-z,now", "-pthread"]
+               ++ map (\s => "-Wl,-u," ++ s) syms
+               ++ ["-Wl,--whole-archive"] ++ inputs ++ ["-Wl,--no-whole-archive"]
+  command ["mkdir", "-p", outDir]
+  (rawStage, 0) <- System.Escaped.run ["mktemp", "-d", outDir ++ "/.link.XXXXXXXX"]
+    | _ => die ("cannot create staging directory in " ++ outDir)
+  let stage = trim rawStage
+      cleanup : IO ()
+      cleanup = ignore (System.Escaped.run ["rm", "-rf", stage])
+      cmd = [llvmBin ++ "/clang", "--target=" ++ machine.triple, "-fuse-ld=lld"]
+            ++ linkArgs ++ [runtimeDir ++ "/libidris_rt.a", gmp, "-o", stage ++ "/" ++ image]
+  code <- System.runProcessingOutput putStr (escapeCmd cmd)
+  unless (code == 0) $ do
+    cleanup
+    die ("command failed (" ++ show code ++ ") " ++ escapeCmd cmd)
+  (mvOut, mvCode) <- System.Escaped.run ["mv", stage ++ "/" ++ image, outDir ++ "/" ++ image]
+  cleanup
+  unless (mvCode == 0) $ die ("cannot publish " ++ outDir ++ "/" ++ image ++ ": " ++ mvOut)
+
+export
+runChezSupport : List String -> IO Bool
+runChezSupport (outDir :: providers) = do
+  root <- case !(getEnv "IDRIS_LLVM_ROOT") of
+    Just r => pure r
+    Nothing => case !currentDir of
+      Just cwd => pure cwd
+      Nothing => die "cannot locate working directory"
+  runtimeDir <- case !(getEnv "IDRIS_LLVM_RUNTIME_DIR") of
+    Just rt => pure rt
+    Nothing => case !(getEnv "IDRIS_LLVM_HOSTED") of
+      Just h => pure (h ++ "/runtime")
+      Nothing => die "run ./dev build"
+  chezSupport root runtimeDir outDir providers runCmd
+  pure True
+runChezSupport [] = do
+  ignore (fPutStrLn stderr "usage: ./dev chez-support OUTPUT-DIRECTORY [PROVIDER.a ...]")
+  exitWith (ExitFailure 2)
+
 covering
 main : IO ()
 main = do

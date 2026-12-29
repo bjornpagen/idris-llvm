@@ -114,6 +114,22 @@ invoke budget label dir input output errors args = do
 
 export
 covering
+invokeMerged : Budget -> String -> String -> String -> List String -> IO (Either Outcome (Int, String))
+invokeMerged budget label dir output args = do
+  let script = "ulimit -S -t " ++ show budget.seconds ++ "\n\"$@\" >" ++ escapeArg output ++
+               " 2>&1\nprintf '%s' \"$?\""
+      cmd = [budget.timer, "-k", "2", show (5 * budget.seconds), "sh", "-c", script, "contract"] ++ args
+      expired = Left (TimedOut (label ++ " timed out"))
+  (result, status) <- System.run ("cd " ++ escapeArg dir ++ " && " ++ escapeCmd cmd)
+  pure $ case (status, parseInteger {a=Int} result) of
+    (0, Just 152) => expired
+    (0, Just rc) => Right (rc, output)
+    (124, _) => expired
+    (137, _) => expired
+    _ => Left (Failed (label ++ " launch failed (exit " ++ show status ++ ")"))
+
+export
+covering
 command : Budget -> String -> String -> List String -> IO (Either Outcome Step)
 command budget label tmp = invoke budget label "." "/dev/null" (tmp ++ "/out") (tmp ++ "/err")
 

@@ -13,6 +13,7 @@ import Manifest
 import SelfPlan
 import System
 import System.Directory
+import System.Escape
 import System.File
 import System.File.Buffer
 
@@ -262,5 +263,379 @@ run compiler packages = do
              , testOptionSensitivity, testReopenedPositivity, testDraftIsolationAndParity
              , testDeletedImport, testIdentity, testTimeTrace ]
     when (all id oks) $ putStrLn (show (length oks) ++ " checks hold")
+    pure (if all id oks then 0 else 1)
+  pure (rc == 0)
+
+-- Absorbed from tests/checker-ttc-inputs/run: hole ordering, warm/cold fixed
+-- timestamps, package graph coherence, foreign TTC rejection, same-path reinstall,
+-- indexed layout replay/tamper (including 66 KiB big.uir), erased middle index,
+-- and handle -1 wire spelling.
+mkDirs : String -> IO ()
+mkDirs p = do
+  (_, 0) <- System.Escaped.run ["mkdir", "-p", p] | (out, _) => die ("mkdir -p " ++ p ++ ": " ++ out)
+  pure ()
+
+mvPath : String -> String -> IO ()
+mvPath src dst = do
+  (_, 0) <- System.Escaped.run ["mv", src, dst] | (out, _) => die ("mv " ++ src ++ " " ++ dst ++ ": " ++ out)
+  pure ()
+
+startsWithDigit : String -> Bool
+startsWithDigit s = case unpack s of
+  (c :: _) => isDigit c
+  [] => False
+
+replaceOnce : String -> String -> String -> Maybe String
+replaceOnce needle repl hay = go (unpack needle) (unpack hay) ""
+  where
+    starts : List Char -> List Char -> Maybe (List Char)
+    starts [] ys = Just ys
+    starts (_ :: _) [] = Nothing
+    starts (x :: xs) (y :: ys) = if x == y then starts xs ys else Nothing
+    go : List Char -> List Char -> String -> Maybe String
+    go _ [] _ = Nothing
+    go ns cs@(c :: rest) acc = case starts ns cs of
+      Just after => Just (acc ++ repl ++ pack after)
+      Nothing => go ns rest (acc ++ singleton c)
+
+mutateSet : String -> String -> Int -> IO ()
+mutateSet src pfx flipIdx = do
+  Right buf <- createBufferFromFile src | Left err => die (src ++ ": " ++ show err)
+  sz <- rawSize buf
+  when (sz <= flipIdx) (die ("mutateSet index out of range for " ++ src))
+  Right () <- writeBufferToFile (pfx ++ ".trunc.uir") buf (sz - 1) | Left (e, _) => die (show e)
+  Just ext <- newBuffer (sz + 1) | Nothing => die "cannot allocate suffix buffer"
+  copyData buf 0 sz ext 0
+  setBits8 ext sz 0
+  Right () <- writeBufferToFile (pfx ++ ".suffix.uir") ext (sz + 1) | Left (e, _) => die (show e)
+  b <- getBits8 buf flipIdx
+  setBits8 buf flipIdx (b + 1)
+  Right () <- writeBufferToFile (pfx ++ ".flip.uir") buf sz | Left (e, _) => die (show e)
+  pure ()
+
+findNamedFile : String -> String -> IO (Maybe String)
+findNamedFile dir target = do
+  Right entries <- listDir dir | Left _ => pure Nothing
+  go entries
+  where
+    go : List String -> IO (Maybe String)
+    go [] = pure Nothing
+    go (e :: es) = do
+      let p = dir ++ "/" ++ e
+      if e == target then pure (Just p)
+      else do
+        Right d <- openDir p | Left _ => go es
+        closeDir d
+        case !(findNamedFile p target) of
+          Just found => pure (Just found)
+          Nothing => go es
+
+inputsCompile : Budget -> String -> String -> List String -> IO (Int, String)
+inputsCompile budget compiler cwd args = do
+  Right r <- command budget "idris-llvm" cwd (compiler :: args) | Left e => die (snd (report e))
+  msg <- diagnostic r
+  pure (r.status, msg)
+
+mustOk : Budget -> String -> String -> List String -> IO String
+mustOk budget compiler cwd args = do
+  (rc, msg) <- inputsCompile budget compiler cwd args
+  unless (rc == 0) (die ("unexpected exit " ++ show rc ++ " for " ++ unwords args ++ "\n" ++ msg))
+  pure msg
+
+refuseMatch : Budget -> String -> String -> List Int -> String -> List String -> IO Bool
+refuseMatch budget compiler cwd okCodes needle args = do
+  (rc, msg) <- inputsCompile budget compiler cwd args
+  if elem rc okCodes && isInfixOf needle msg
+    then pure True
+    else issue "checker-inputs" ("expected " ++ show okCodes ++ " matching " ++ show needle ++ ", got " ++ show rc ++ "\n" ++ msg)
+
+testHoleOrder : Budget -> String -> String -> String -> IO Bool
+testHoleOrder budget compiler prefixDir tmp = do
+  let mainPath = tmp ++ "/Main.idr"
+  writeStr mainPath $ unlines
+    [ "module Main", "namespace Inner", "  Size : Type", "  early : Size", "  early = ?whole"
+    , "  Size = Nat", "  middle : Nat", "  middle = 1", "%default total"
+    , "data At : (0 _ : Void) -> Type", "Any : {0 n : Void} -> Type", "Any {n} = At n"
+    , "right : (w : At ?onRight) -> (f : Nat -> At _) -> f 3 = w -> Nat"
+    , "left : (w : At ?onLeft) -> (f : Nat -> At _) -> w = f 3 -> Nat"
+    , "omitted : (w : At ?leftOut) -> (f : Nat -> Any) -> f 3 = w -> Nat"
+    , "0 wrong : Z = S Z", "wrong = void Main.onRight", "main : IO ()", "main = pure () where"
+    , "  inner : (w : At ?within) -> (f : Nat -> At _) -> f 3 = w -> Nat" ]
+  msg <- mustOk budget compiler tmp ["--prefix", prefixDir, "--check", mainPath]
+  putStr (unlines (filter (isPrefixOf "?") (lines msg)))
+  pure True
+
+testFixedPairs : Budget -> String -> String -> String -> IO Bool
+testFixedPairs budget compiler prefixDir tmp = do
+  let step : String -> String -> String -> String -> IO Bool
+      step variant mode v1 v2 = do
+        let dir = tmp ++ "/" ++ variant ++ "/" ++ mode
+        mkDirs dir
+        writeStr (dir ++ "/Leaf.idr") (unlines ["module Leaf", "public export", "value : Nat", "value = " ++ v1])
+        let (viaLines, mainHead, subject, action) = case variant of
+              "direct" => (["module Via", "import public Leaf"], ["module Main", "import Via", "%unbound_implicits off"],
+                           "value", "putStrLn \"ok\"")
+              _ => (["module Via", "import public Leaf", "public export", "same : Nat", "same = value"],
+                    ["module Main", "import Via"], "Via.same", "printLn same")
+        writeStr (dir ++ "/Via.idr") (unlines viaLines)
+        writeStr (dir ++ "/Main.idr") (unlines (mainHead ++ ["ok : " ++ subject ++ " = " ++ v2, "ok = Refl", "main : IO ()", "main = " ++ action]))
+        True <- touchFixed budget dir "200101010000" [dir ++ "/Leaf.idr", dir ++ "/Via.idr", dir ++ "/Main.idr"]
+          | False => issue "fixed" "touch failed"
+        out <- if mode == "cold" then do
+                 (p, 0) <- System.Escaped.run ["mktemp", "-d", tmp ++ "/cold.XXXXXX"] | _ => die "mktemp failed"
+                 pure (trim p)
+               else pure dir
+        (rc, msg) <- inputsCompile budget compiler tmp ["--prefix", prefixDir, "--total", "--emit=request", "-o", out ++ "/out.uir", dir ++ "/Main.idr"]
+        if rc == 0 && v1 == v2 then putStrLn (variant ++ " " ++ mode ++ " " ++ v1 ++ " " ++ v2 ++ " accepted") $> True
+        else if rc == 3 && v1 /= v2 && isInfixOf "While processing right hand side of ok" msg
+          then putStrLn (variant ++ " " ++ mode ++ " " ++ v1 ++ " " ++ v2 ++ " refused(ok)") $> True
+          else issue "fixed" ("unexpected " ++ variant ++ " " ++ mode ++ " " ++ v1 ++ " " ++ v2 ++ " exit " ++ show rc ++ "\n" ++ msg)
+  oks <- for ["direct", "via-same"] $ \variant =>
+    for ["warm", "cold"] $ \mode =>
+      for [("1", "1"), ("2", "1"), ("2", "2"), ("1", "2"), ("1", "1")] $ \(a, b) =>
+        step variant mode a b
+  pure (all id (concat (concat oks)))
+
+testPackageCoherence : Budget -> String -> String -> String -> String -> String -> IO Bool
+testPackageCoherence budget compiler prefixDir stdlib version tmp = do
+  let installPkg : String -> List String -> IO ()
+      installPkg pfx args = ignore (mustOk budget compiler tmp (["--prefix", pfx, "--package-path", stdlib] ++ args))
+      client : String -> List String -> IO (Int, String)
+      client prod args = inputsCompile budget compiler tmp
+        (["--prefix", tmp ++ "/" ++ prod, "--package-path", stdlib, "--package-path", tmp ++ "/b/" ++ version] ++ args)
+      rejectStale : String -> List String -> IO Bool
+      rejectStale prod args = do
+        (rc, msg) <- client prod args
+        if elem rc [1, 3] && isInfixOf "stale interface Laws" msg && isInfixOf "Actions" msg
+          then pure True
+          else issue "stale" ("expected stale interface Laws/Actions, got " ++ show rc ++ "\n" ++ msg)
+  for_ ["x", "y"] $ \arg => do
+    mkDirs (tmp ++ "/" ++ arg)
+    writeStr (tmp ++ "/" ++ arg ++ "/Actions.idr")
+      (unlines ["module Actions", "%default total", "public export", "pick : Int -> Int -> Int", "pick x y = " ++ arg])
+    writeStr (tmp ++ "/" ++ arg ++ "/a.ipkg")
+      (unlines ["package actions", "version = 0.1.0", "depends = base", "modules = Actions"])
+    installPkg (tmp ++ "/" ++ arg) ["--install-pkg", tmp ++ "/" ++ arg ++ "/a.ipkg"]
+  mkDirs (tmp ++ "/laws")
+  writeStr (tmp ++ "/laws/Laws.idr")
+    (unlines ["module Laws", "import public Actions", "%default total", "export", "0 rule : (x,y : Int) -> pick x y = x", "rule x y = Refl"])
+  writeStr (tmp ++ "/laws/Facade.idr") "module Facade\nimport public Laws\n"
+  writeStr (tmp ++ "/laws/b.ipkg")
+    (unlines ["package laws", "version = 0.1.0", "depends = base, actions", "modules = Laws, Facade"])
+  installPkg (tmp ++ "/b") ["--package-path", tmp ++ "/x/" ++ version, "--install-pkg", tmp ++ "/laws/b.ipkg"]
+  for_ ["warm", "cold"] $ \mode => do
+    mkDirs (tmp ++ "/" ++ mode)
+    writeStr (tmp ++ "/" ++ mode ++ "/Proof.idr")
+      (unlines ["module Proof", "import Laws", "%default total", "export", "0 valid : pick 9 0 = the Int 9", "valid = Refl"])
+    writeStr (tmp ++ "/" ++ mode ++ "/c.ipkg")
+      (unlines ["package receipt", "version = 0.1.0", "depends = base, actions, laws", "modules = Proof"])
+    writeStr (tmp ++ "/" ++ mode ++ "/Deep.idr")
+      (unlines ["module Deep", "import Facade", "0 ok : pick 9 0 = the Int 9", "ok = Refl"])
+    writeStr (tmp ++ "/" ++ mode ++ "/deep.ipkg")
+      (unlines ["package deep", "version = 0.1.0", "depends = base, actions, laws", "modules = Deep"])
+  writeStr (tmp ++ "/cold/Claim.idr")
+    (unlines ["module Claim", "import Laws", "%default total", "0 claim : the Int 0 = the Int 9", "claim = rule 9 0"])
+  -- Open goals in installed package interface.
+  mkDirs (tmp ++ "/producer")
+  mkDirs (tmp ++ "/readers")
+  writeStr (tmp ++ "/producer/openvalue.ipkg")
+    (unlines ["package openvalue", "version = 0.1.0", "depends = base", "modules = Producer"])
+  goalOks <- for ["?missing", "S Z"] $ \answer => do
+    writeStr (tmp ++ "/producer/Producer.idr")
+      (unlines ["module Producer", "%default total", "public export", "value : Nat", "value = " ++ answer])
+    installPkg (tmp ++ "/lib") ["--install-pkg", tmp ++ "/producer/openvalue.ipkg"]
+    for ["Producer.value", "Z", "S Z"] $ \rhs => do
+      writeStr (tmp ++ "/readers/Reader.idr")
+        (unlines ["module Reader", "import Producer", "%default total", "0 proofOfValue : Producer.value = " ++ rhs, "proofOfValue = Refl"])
+      let args = ["--prefix", tmp ++ "/lib", "--package-path", stdlib, "-p", "openvalue", "--check", tmp ++ "/readers/Reader.idr"]
+      if rhs == "Producer.value" || rhs == answer
+        then ignore (mustOk budget compiler tmp args) $> True
+        else refuseMatch budget compiler tmp [3] "While processing right hand side of proofOfValue" args
+  writeStr (tmp ++ "/readers/Same.idr")
+    (unlines ["module Same", "%default total", "value : Nat", "value = ?missing", "0 proofOfValue : Same.value = Z", "proofOfValue = Refl"])
+  localOk <- refuseMatch budget compiler tmp [3] "While processing right hand side of proofOfValue"
+    ["--prefix", prefixDir, "--check", tmp ++ "/readers/Same.idr"]
+  ignore (client "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"])
+  ignore (client "x" ["--build-pkg", tmp ++ "/warm/deep.ipkg"])
+  s1 <- rejectStale "y" ["--build-pkg", tmp ++ "/warm/deep.ipkg"]
+  s2 <- rejectStale "y" ["--build-pkg", tmp ++ "/cold/deep.ipkg"]
+  (0, _) <- client "x" ["--build-pkg", tmp ++ "/warm/deep.ipkg"] | _ => issue "pkg" "warm deep rebuild failed"
+  (0, _) <- client "x" ["-p", "actions", "-p", "laws", "--check", tmp ++ "/warm/Proof.idr"] | _ => issue "pkg" "Proof check failed"
+  s3 <- rejectStale "y" ["--build-pkg", tmp ++ "/warm/c.ipkg"]
+  s4 <- rejectStale "y" ["--build-pkg", tmp ++ "/cold/c.ipkg"]
+  s5 <- rejectStale "y" ["-p", "actions", "-p", "laws", "--check", tmp ++ "/cold/Claim.idr"]
+  (0, _) <- client "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"] | _ => issue "pkg" "warm c rebuild failed"
+  (0, secondLog) <- client "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"] | _ => issue "pkg" "second warm c failed"
+  noRebuild <- if isInfixOf "Building" secondLog then issue "pkg" "checked an unchanged package again" else pure True
+  -- Foreign TTC directory rename and byte-11 corruption.
+  let actionsDir = tmp ++ "/x/" ++ version ++ "/actions-0.1.0"
+      foreignCheck : String -> IO Bool
+      foreignCheck needle = do
+        (rc1, m1) <- client "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"]
+        (rc2, m2) <- client "x" ["-p", "actions", "-p", "laws", "--check", tmp ++ "/warm/Proof.idr"]
+        pure (rc1 == 3 && isInfixOf needle m1 && rc2 == 3 && isInfixOf needle m2)
+  Right actEntries <- listDir actionsDir | Left err => issue "foreign" (show err)
+  let hashDirs = filter startsWithDigit actEntries
+  for_ hashDirs $ \h => mvPath (actionsDir ++ "/" ++ h) (actionsDir ++ "/9" ++ h)
+  fDirOk <- foreignCheck "Reinstall actions"
+  for_ hashDirs $ \h => mvPath (actionsDir ++ "/9" ++ h) (actionsDir ++ "/" ++ h)
+  Just actionsTtc <- findNamedFile actionsDir "Actions.ttc" | Nothing => issue "foreign" "missing Actions.ttc"
+  Right goodBuf <- createBufferFromFile actionsTtc | Left err => issue "foreign" (show err)
+  sz <- rawSize goodBuf
+  Right () <- writeBufferToFile (tmp ++ "/Actions.ttc") goodBuf sz | Left (e, _) => issue "foreign" (show e)
+  setBits8 goodBuf 11 255
+  Right () <- writeBufferToFile actionsTtc goodBuf sz | Left (e, _) => issue "foreign" (show e)
+  (rcH1, mH1) <- client "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"]
+  (rcH2, mH2) <- client "x" ["-p", "actions", "-p", "laws", "--check", tmp ++ "/warm/Proof.idr"]
+  let fHeadOk = rcH1 == 3 && isInfixOf "actions-0.1.0" mH1 && isInfixOf "another build" mH1
+                && rcH2 == 3 && isInfixOf "actions-0.1.0" mH2 && isInfixOf "another build" mH2
+  Right origBuf <- createBufferFromFile (tmp ++ "/Actions.ttc") | Left err => issue "foreign" (show err)
+  Right () <- writeBufferToFile actionsTtc origBuf sz | Left (e, _) => issue "foreign" (show e)
+  (0, _) <- client "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"] | _ => issue "foreign" "restore rebuild failed"
+  installPkg (tmp ++ "/x") ["--install-pkg", tmp ++ "/y/a.ipkg"]
+  refreshedOk <- rejectStale "x" ["--build-pkg", tmp ++ "/warm/c.ipkg"]
+  pure (all id (concat goalOks ++ [localOk, s1, s2, s3, s4, s5, noRebuild, fDirOk, fHeadOk, refreshedOk]))
+
+testLayoutReplay : Budget -> String -> String -> String -> String -> String -> IO Bool
+testLayoutReplay budget compiler prefixDir stdlib version tmp = do
+  let installPkg : String -> List String -> IO ()
+      installPkg pfx args = ignore (mustOk budget compiler tmp (["--prefix", pfx, "--package-path", stdlib] ++ args))
+  for_ ["old", "new"] $ \rev => do
+    let a = tmp ++ "/" ++ rev
+        b = tmp ++ "/" ++ rev ++ "-b"
+        (field, val, pat) = if rev == "new" then ("Bool -> ", "False ", "_ ") else ("", "", "")
+    mkDirs a
+    mkDirs b
+    writeStr (a ++ "/Sequence.idr") $ unlines
+      [ "module Sequence", "%default total", "public export", "data Packet : Type -> Nat -> Type where"
+      , "  Empty : Packet a Z", "  Cons : {0 k : Nat} -> a -> " ++ field ++ "Packet a k -> Packet a (S k)"
+      , "export", "sample : Bool -> Packet Bool 1", "sample x = Cons x " ++ val ++ "Empty" ]
+    writeStr (a ++ "/a.ipkg") "package family\nversion = 0.1.0\ndepends = base\nmodules = Sequence\n"
+    installPkg a ["--install-pkg", a ++ "/a.ipkg"]
+    writeStr (b ++ "/Observe.idr") $ unlines
+      [ "module Observe", "import public Sequence", "%default total", "export"
+      , "first : Packet a (S n) -> a", "first (Cons x " ++ pat ++ "_) = x" ]
+    writeStr (b ++ "/b.ipkg") "package consumer\nversion = 0.1.0\ndepends = base, family\nmodules = Observe\n"
+    installPkg b ["--package-path", a ++ "/" ++ version, "--install-pkg", b ++ "/b.ipkg"]
+  let layoutArgs : String -> String -> String -> List String
+      layoutArgs p1 p2 tgt =
+        ["--prefix", tmp ++ "/" ++ p1, "--package-path", stdlib, "--package-path", tmp ++ "/" ++ p2 ++ "-b/" ++ version,
+         "-p", "family", "-p", "consumer", "--checked", "--tool-processes=1", "--save-request=" ++ tgt ++ "." ++ p1 ++ ".uir",
+         "-o", tgt, tmp ++ "/Main.idr"]
+      replayArgs : String -> String -> String -> String -> String -> List String -> List String
+      replayArgs pref cons req src tgt extra =
+        ["--prefix", tmp ++ "/" ++ pref, "--package-path", stdlib, "--package-path", tmp ++ "/" ++ cons ++ "-b/" ++ version]
+        ++ extra ++ ["--checked", "--tool-processes=1", "--replay-request=" ++ req, "-o", tgt, src]
+      runTrue : String -> IO Bool
+      runTrue exe = do
+        Right r <- invoke (Limit budget.timer 10) "run_checked" tmp "/dev/null" (tmp ++ "/actual") (tmp ++ "/errors") [exe]
+          | Left e => issue "replay" (snd (report e))
+        pure (r.status == 0 && !(text r.errors) == "" && !(text r.output) == "True\n")
+      assertSame : String -> String -> String -> IO Bool
+      assertSame mode before path =
+        if mode == "warm" then pure (!(bytes before) == !(bytes path))
+        else not <$> exists path
+      seedOut : String -> String -> String -> IO ()
+      seedOut mode before path =
+        if mode == "warm"
+          then do
+            Right () <- copyFile before path | Left err => die (show err)
+            pure ()
+          else ignore (removeFile path)
+  writeStr (tmp ++ "/Main.idr") "module Main\nimport Observe\nmain : IO ()\nmain = printLn (first (sample True))\n"
+  writeStr (tmp ++ "/Other.idr") "module Main\nimport Observe\nmain : IO ()\nmain = printLn (first (sample False))\n"
+  let warmTgt = tmp ++ "/warm/program"
+      before = tmp ++ "/before"
+      saved = warmTgt ++ ".old.uir"
+      staleMsg = "request differs from the current checked translation"
+  ignore (mustOk budget compiler tmp (layoutArgs "old" "old" warmTgt))
+  True <- runTrue warmTgt | False => issue "replay" "initial run_checked failed"
+  Right () <- copyFile warmTgt before | Left err => issue "replay" (show err)
+  standaloneOk <- refuseMatch budget compiler tmp [2] "supply the Idris source and --replay-request"
+    ["--checked", "--tool-processes=1", "-o", tmp ++ "/cold/standalone", saved]
+  noStandalone <- not <$> exists (tmp ++ "/cold/standalone")
+  mutateSet saved (tmp ++ "/saved") 8
+  let bigSrc = tmp ++ "/Big.idr"
+      bigOut = tmp ++ "/big.out"
+      bigUir = tmp ++ "/big.uir"
+      bigStr = fastConcat (replicate 660 (pack (replicate 100 'a')))
+  writeStr bigSrc ("module Main\nmain : IO ()\nmain = putStrLn \"" ++ bigStr ++ "\"\n")
+  ignore (mustOk budget compiler tmp ["--prefix", prefixDir, "--checked", "--tool-processes=1", "--save-request=" ++ bigUir, "-o", bigOut, bigSrc])
+  mutateSet bigUir (tmp ++ "/big") 65536
+  modeOks <- for ["warm", "cold"] $ \mode => do
+    let tgt = tmp ++ "/" ++ mode ++ "/program"
+        bigTgt = tmp ++ "/" ++ mode ++ "/big.out"
+    seedOut mode before tgt
+    ignore (mustOk budget compiler tmp (replayArgs "old" "old" saved (tmp ++ "/Main.idr") tgt ["-p", "family", "-p", "consumer"]))
+    r1 <- runTrue tgt
+    when (mode == "cold") (ignore (removeFile tgt))
+    let rej : List Int -> String -> String -> String -> String -> String -> List String -> IO Bool
+        rej codes reason p1 p2 req src extra = do
+          ok <- refuseMatch budget compiler tmp codes reason (replayArgs p1 p2 req src tgt extra)
+          unch <- assertSame mode before tgt
+          pure (ok && unch)
+    c1 <- rej [3] "stale interface Observe" "new" "old" saved (tmp ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
+    c2 <- rej [1] staleMsg "new" "new" saved (tmp ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
+    c3 <- rej [3] "" "old" "old" saved (tmp ++ "/Main.idr") ["-p", "family"]
+    c4 <- rej [1, 3] "" "old" "old" saved (tmp ++ "/Main.idr") ["-p", "family", "-p", "consumer", "--rewrite-rule", "Observe.first"]
+    c5 <- rej [1] staleMsg "old" "old" saved (tmp ++ "/Other.idr") ["-p", "family", "-p", "consumer"]
+    muts <- for ["trunc", "suffix", "flip"] $ \bad =>
+      rej [1] staleMsg "old" "old" (tmp ++ "/saved." ++ bad ++ ".uir") (tmp ++ "/Main.idr") ["-p", "family", "-p", "consumer"]
+    seedOut mode bigOut bigTgt
+    ignore (mustOk budget compiler tmp ["--prefix", prefixDir, "--checked", "--tool-processes=1", "--replay-request=" ++ bigUir, "-o", bigTgt, bigSrc])
+    when (mode == "cold") (ignore (removeFile bigTgt))
+    bigMuts <- for ["flip", "trunc", "suffix"] $ \bad => do
+      ok <- refuseMatch budget compiler tmp [1] staleMsg
+        ["--prefix", prefixDir, "--checked", "--tool-processes=1", "--replay-request=" ++ tmp ++ "/big." ++ bad ++ ".uir", "-o", bigTgt, bigSrc]
+      unch <- assertSame mode bigOut bigTgt
+      pure (ok && unch)
+    layBad <- refuseMatch budget compiler tmp [3] "stale interface Observe" (layoutArgs "new" "old" tgt)
+    noNewUir <- not <$> exists (tgt ++ ".new.uir")
+    layUnch <- assertSame mode before tgt
+    ignore (mustOk budget compiler tmp (layoutArgs "new" "new" tgt))
+    r2 <- runTrue tgt
+    pure (all id (r1 :: c1 :: c2 :: c3 :: c4 :: c5 :: layBad :: noNewUir :: layUnch :: r2 :: (muts ++ bigMuts)))
+  pure (standaloneOk && noStandalone && all id modeOks)
+
+testErasedIndexAndNullHandle : Budget -> String -> String -> String -> String -> IO Bool
+testErasedIndexAndNullHandle budget compiler prefixDir dir tmp = do
+  seqTxt <- text (dir ++ "/../packet-boundary/A/src/Sequence.idr")
+  let Just s1 = replaceOnce "module Sequence" "module Main" seqTxt | Nothing => issue "erased" "missing module Sequence"
+      Just s2 = replaceOnce "{0 k : Nat} -> a -> Packet a k" "a -> {0 k : Nat} -> Packet a k" s1
+        | Nothing => issue "erased" "missing Packet field order"
+  writeStr (tmp ++ "/Main.idr") (s2 ++ "\nmain : IO ()\nmain = putStrLn (pack (forget (remember (unpack !getLine))))\n")
+  graph <- mustOk budget compiler tmp ["--prefix", prefixDir, "--no-opt", "--dump-uir", "--emit=request", "-o", tmp ++ "/index.uir", tmp ++ "/Main.idr"]
+  let ls = lines graph
+      isSum : String -> Bool
+      isSum l = case words l of
+        ("sum" :: _) => True
+        _ => False
+      isCon : String -> Bool
+      isCon l = case words l of
+        (_ :: _ :: "con" :: _) => True
+        _ => False
+      sumCount = length (filter isSum ls)
+      conCount = length (filter isCon ls)
+  True <- pure (sumCount == 1 && conCount == 1)
+    | False => issue "erased" ("expected sum=1 con=1, got " ++ show sumCount ++ "/" ++ show conCount)
+  writeStr (tmp ++ "/Main.idr") "module Main\nimport System.File\nmain : IO ()\nmain = ignore (readFile \"none\")\n"
+  ignore (mustOk budget compiler tmp ["--prefix", prefixDir, "--emit=request", "-o", tmp ++ "/null.uir", tmp ++ "/Main.idr"])
+  pure True
+
+export
+runInputs : String -> String -> String -> IO Bool
+runInputs compiler packages dir = do
+  Just timer <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "set IDRIS_LLVM_TIMEOUT"
+  Right entries <- listDir packages | Left err => die (show err)
+  let [version] = filter (isPrefixOf "idris2-") entries | _ => die ("expected one idris2-* in " ++ packages)
+      stdlib = packages ++ "/" ++ version
+      budget = Limit timer 90
+  rc <- scratch $ \tmp => do
+    oks <- traverse id
+      [ testHoleOrder budget compiler packages tmp
+      , testFixedPairs budget compiler packages tmp
+      , testPackageCoherence budget compiler packages stdlib version tmp
+      , testLayoutReplay budget compiler packages stdlib version tmp
+      , testErasedIndexAndNullHandle budget compiler packages dir tmp ]
     pure (if all id oks then 0 else 1)
   pure (rc == 0)

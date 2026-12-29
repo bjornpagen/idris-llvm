@@ -1,0 +1,412 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Typed driver for runtime, property, shard, packet-boundary, ordered-admission,
+||| and idris2ts contract checks (replaces tools/prop/prop.sh and 16 run scripts).
+module RuntimeTest
+
+import Contracts.Process
+import Data.List
+import Data.Maybe
+import Data.String
+import Platform
+import System
+import System.Directory
+import System.Escape
+import System.File
+
+%default covering
+
+record Env where
+  constructor MkEnv
+  root, tc, triple, llvmBin, sysroot : String
+  platform : Platform
+  compiler, packages, runtimeDir, dir, timer : String
+
+fail : String -> IO Bool
+fail msg = do
+  ignore (fPutStrLn stderr ("runtime-test: " ++ msg))
+  pure False
+
+unsupported : String -> IO Bool
+unsupported msg = do
+  putStrLn msg
+  exitWith (ExitFailure 77)
+
+writeStr : String -> String -> IO ()
+writeStr path txt = do
+  Right () <- writeFile path txt | Left err => die (path ++ ": " ++ show err)
+  pure ()
+
+prefixLines : String -> String -> String
+prefixLines _ "" = ""
+prefixLines pfx txt = unlines (map (pfx ++) (lines txt))
+
+baseName : String -> String
+baseName p = last (split (== '/') p)
+
+runStep : Budget -> String -> String -> String -> List String -> IO (Either String Step)
+runStep budget label cwd tmp args = do
+  Right r <- invoke budget label cwd "/dev/null" (tmp ++ "/step.out") (tmp ++ "/step.err") args
+    | Left e => pure (Left (snd (report e)))
+  pure (Right r)
+
+runChecked : Budget -> String -> String -> String -> List String -> IO Bool
+runChecked budget label cwd tmp args = do
+  Right r <- runStep budget label cwd tmp args | Left e => fail e
+  if r.status == 0 then pure True
+  else fail (label ++ " exit " ++ show r.status ++ ": " ++ !(diagnostic r))
+
+findSingle : String -> (String -> Bool) -> IO (Maybe String)
+findSingle dir pred = do
+  Right entries <- listDir dir | Left _ => pure Nothing
+  case filter pred entries of
+    [one] => pure (Just (dir ++ "/" ++ one))
+    _ => pure Nothing
+
+-- Exact mirror of build_program / runtime_compile in tools/testutils.sh.
+buildProgram : Budget -> Env -> String -> String -> String -> List String -> IO Bool
+buildProgram budget env tmp srcFile outFile extras = do
+  srcText <- text srcFile
+  let checked = not (any (isPrefixOf "#include \"shipped.h\"") (lines srcText))
+      suffix = if checked then "_checked" else ""
+  archive <- fromMaybe (env.runtimeDir ++ "/libidris_rt" ++ suffix ++ ".a") <$> getEnv "IDRIS_RT_TEST_ARCHIVE"
+  True <- exists archive | False => fail ("no runtime archive (" ++ archive ++ ")")
+  let common =
+        ["--target=" ++ env.triple, "-O2", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
+         "-D_DEFAULT_SOURCE", "-D_DARWIN_C_SOURCE"]
+        ++ (if checked then ["-DIDRIS_RT_CHECKED=1"] else [])
+        ++ ["-DIDRIS_RT_THREADS=One", "-I" ++ env.root ++ "/tools/prop",
+            "-I" ++ env.root ++ "/runtime", "-I" ++ env.root ++ "/runtime/Tables",
+            "-isystem", env.sysroot ++ "/usr/include"]
+      compileExtra : String -> IO (Maybe String)
+      compileExtra inp =
+        if isSuffixOf ".cc" inp then do
+          let obj = tmp ++ "/" ++ baseName inp ++ ".o"
+          ok <- runChecked budget ("compile " ++ inp) tmp tmp
+                  ([env.llvmBin ++ "/clang++"] ++ common ++ ["-std=c++26", "-Wold-style-cast", "-c", inp, "-o", obj])
+          pure (if ok then Just obj else Nothing)
+        else pure (Just inp)
+  mInputs <- traverse compileExtra extras
+  let Just inputs = sequence mInputs | Nothing => pure False
+      compilerCmd =
+        if isSuffixOf ".c" srcFile
+          then [env.llvmBin ++ "/clang", "-std=c11"]
+          else [env.llvmBin ++ "/clang++", "-std=c++26", "-Wold-style-cast",
+                "-isystem", env.tc ++ "/llvm-project/compiler-rt/include"]
+  runChecked budget ("compile " ++ srcFile) tmp tmp
+    (compilerCmd ++ common ++ ["-o", outFile, srcFile] ++ inputs ++ [archive, env.sysroot ++ "/usr/lib/libgmp.a"])
+
+runProp : Budget -> Env -> String -> String -> String -> Nat -> IO Bool
+runProp budget env tmp srcName binName cases = do
+  let bin = tmp ++ "/" ++ binName
+      src = env.dir ++ "/" ++ srcName
+  True <- buildProgram budget env tmp src bin [env.root ++ "/tools/prop/held.cc"] | False => pure False
+  Right r1 <- invoke budget binName tmp "/dev/null" (tmp ++ "/p1.out") (tmp ++ "/p1.err")
+                [bin, "--cases", show cases, "--report", tmp ++ "/" ++ binName ++ ".report"]
+    | Left e => fail (snd (report e))
+  putStr !(text r1.output)
+  putStrLn (binName ++ ": exit " ++ show r1.status)
+  Right r2 <- invoke budget (binName ++ " --mutants") tmp "/dev/null" (tmp ++ "/p2.out") (tmp ++ "/p2.err")
+                [bin, "--cases", show cases, "--mutants"]
+    | Left e => fail (snd (report e))
+  putStr !(text r2.output)
+  putStrLn (binName ++ " --mutants: exit " ++ show r2.status)
+  pure True
+
+runRuntimeApi : Budget -> Env -> String -> IO Bool
+runRuntimeApi budget env tmp = do
+  let held = [env.root ++ "/tools/prop/held.cc"]
+      rcBin = tmp ++ "/rc"
+      hBin = tmp ++ "/handles"
+  True <- buildProgram budget env tmp (env.dir ++ "/rc.c") rcBin held | False => pure False
+  True <- buildProgram budget env tmp (env.dir ++ "/handles.c") hBin held | False => pure False
+  for_ [Nothing, Just "leak", Just "crash"] $ \mMode => do
+    let args = rcBin :: maybe [] (\m => [m]) mMode
+        tag = "rc" ++ maybe "" (" " ++) mMode
+    Right r <- invoke budget tag tmp "/dev/null" (tmp ++ "/rc.out") (tmp ++ "/rc.err") args
+      | Left e => die (snd (report e))
+    putStrLn (tag ++ ": exit " ++ show r.status)
+    putStr !(text r.output)
+    putStr (prefixLines "  stderr | " !(text r.errors))
+  Right (hRc, hOut) <- invokeMerged budget "handles" tmp (tmp ++ "/handles.out") [hBin]
+    | Left e => fail (snd (report e))
+  putStrLn ("handles: exit " ++ show hRc)
+  putStr !(text hOut)
+  pure True
+
+runRuntimeChecked : Budget -> Env -> String -> IO Bool
+runRuntimeChecked budget env tmp = do
+  let bin = tmp ++ "/checked"
+  True <- buildProgram budget env tmp (env.dir ++ "/checked.c") bin [] | False => pure False
+  for_ ["held", "twice", "holder", "leak", "claimed", "claimed-token", "claimed-maybe", "single", "static", "static-token"] $ \mode => do
+    Right r <- invoke budget ("checked " ++ mode) tmp "/dev/null" (tmp ++ "/m.out") (tmp ++ "/m.err") [bin, mode]
+      | Left e => die (snd (report e))
+    putStrLn ("checked " ++ mode ++ ": exit " ++ show r.status)
+    putStr (prefixLines "  stdout | " !(text r.output))
+    putStr (prefixLines "  stderr | " !(text r.errors))
+  pure True
+
+runBigCell : Budget -> Env -> String -> IO Bool
+runBigCell budget env tmp = do
+  let bin = tmp ++ "/cell"
+  True <- buildProgram budget env tmp (env.dir ++ "/cell.c") bin [env.root ++ "/tools/prop/held.cc"] | False => pure False
+  Right r <- invoke budget "cell" tmp "/dev/null" (tmp ++ "/cell.out") (tmp ++ "/cell.err") [bin]
+    | Left e => fail (snd (report e))
+  putStr !(text r.output)
+  putStrLn ("cell: exit " ++ show r.status)
+  pure True
+
+runBigPastGmp : Budget -> Env -> String -> IO Bool
+runBigPastGmp budget env tmp = do
+  let bin = tmp ++ "/big"
+  True <- buildProgram budget env tmp (env.dir ++ "/big.c") bin [] | False => pure False
+  for_ ["compare", "add", "sub", "mul", "div", "mod", "xor", "shr"] $ \op => do
+    Right r <- invoke budget ("big " ++ op) tmp "/dev/null" (tmp ++ "/b.out") (tmp ++ "/b.err") [bin, op]
+      | Left e => die (snd (report e))
+    putStrLn (op ++ ": exit " ++ show r.status)
+    putStr !(text r.output)
+    putStr (prefixLines "  stderr | " !(text r.errors))
+  pure True
+
+runHeapRegion : Budget -> Env -> String -> IO Bool
+runHeapRegion budget env tmp = do
+  let bin = tmp ++ "/region"
+  True <- buildProgram budget env tmp (env.dir ++ "/region.c") bin [] | False => pure False
+  Right r <- invoke budget "region" tmp "/dev/null" (tmp ++ "/reg.out") (tmp ++ "/reg.err") [bin]
+    | Left e => fail (snd (report e))
+  putStr !(text r.output)
+  putStr (prefixLines "  stderr | " !(text r.errors))
+  putStrLn ("region: exit " ++ show r.status)
+  pure True
+
+projectRustc : Env -> IO (Either String String)
+projectRustc env = do
+  let rustProject = env.root ++ "/packages/rust2idris"
+  toml <- text (rustProject ++ "/rust-toolchain.toml")
+  let pickChan : String -> Maybe String
+      pickChan l =
+        let s = trim l
+        in if isPrefixOf "channel = \"" s && isSuffixOf "\"" s
+             then Just (substr 11 (minus (length s) 12) s)
+             else Nothing
+  let (channel :: _) = mapMaybe pickChan (lines toml)
+        | [] => pure (Left "missing channel in rust-toolchain.toml")
+  (rawRustc, 0) <- System.Escaped.run
+    ["env", "RUSTUP_HOME=" ++ env.tc ++ "/rustup", "RUSTUP_AUTO_INSTALL=0",
+     "rustup", "which", "--toolchain", channel, "rustc"]
+    | (out, _) => pure (Left ("rustup which failed: " ++ out))
+  let rustc = trim rawRustc
+  (vv, 0) <- System.Escaped.run [rustc, "-vV"]
+    | (out, _) => pure (Left ("rustc -vV failed: " ++ out))
+  let rev = mapMaybe (\l => if isPrefixOf "commit-hash: " l then Just (substr 13 (minus (length l) 13) l) else Nothing) (lines vv)
+  want <- trim <$> text (rustProject ++ "/rustc-commit")
+  case rev of
+    [r] => if r == want && r /= "" then pure (Right rustc) else pure (Left "rustc commit mismatch")
+    _ => pure (Left "missing commit-hash in rustc -vV")
+
+runRuntimeShard : Budget -> Env -> String -> IO Bool
+runRuntimeShard budget env tmp = do
+  let idris2 = env.tc ++ "/idris2/bin/idris2"
+      cxx = env.tc ++ "/runtimes"
+      cxxSite = cxx ++ "/include/" ++ env.triple ++ "/c++/v1"
+      abiSrc = tmp ++ "/abi.c"
+      b60 = Limit env.timer (min 60 budget.seconds)
+      b40 = Limit env.timer (min 40 budget.seconds)
+      b20 = Limit env.timer (min 20 budget.seconds)
+  cxxLib <- if !(directory (cxx ++ "/lib/" ++ env.triple))
+              then pure (cxx ++ "/lib/" ++ env.triple)
+              else pure (cxx ++ "/lib")
+  True <- runChecked b60 "PartitionProof.idr" tmp tmp
+    [idris2, "--source-dir", env.dir, "--build-dir", tmp ++ "/ttc", "--total", "--check", env.dir ++ "/PartitionProof.idr"]
+    | False => pure False
+  putStrLn "shard-partition-proof: ok"
+  writeStr abiSrc "#include \"rust/shard/Pull.h\"\n_Static_assert(sizeof(IdrisRtShardMsg) == 32, \"message ABI\");\n"
+  True <- runChecked b20 "shard c11 header" tmp tmp
+    [env.llvmBin ++ "/clang", "--target=" ++ env.triple, "-std=c11", "-Wall", "-Wextra", "-Wpedantic",
+     "-Werror", "-I" ++ env.root ++ "/runtime", "-fsyntax-only", abiSrc]
+    | False => pure False
+  putStrLn "shard-c11-header: ok"
+  Right rustc <- projectRustc env | Left err => fail err
+  True <- runChecked b40 "reactor rlib" tmp tmp
+    [rustc, "--edition", "2024", "-Dwarnings", "-O", "-Cpanic=abort", "--crate-name", "reactor",
+     "--crate-type", "rlib", env.root ++ "/runtime/rust/reactor/lib.rs", "-o", tmp ++ "/libreactor.rlib"]
+    | False => pure False
+  True <- runChecked b40 "turn.o" tmp tmp
+    [rustc, "--edition", "2024", "-Dwarnings", "-O", "-Cpanic=abort", "--crate-type", "lib",
+     "--emit=obj", "--extern", "reactor=" ++ tmp ++ "/libreactor.rlib", env.dir ++ "/turn.rs", "-o", tmp ++ "/turn.o"]
+    | False => pure False
+  (rawLibDir, 0) <- System.Escaped.run [rustc, "--print", "target-libdir"]
+    | _ => fail "rustc --print target-libdir failed"
+  Right libEntries <- listDir (trim rawLibDir) | Left err => fail (show err)
+  let coreLibs = map ((trim rawLibDir ++ "/") ++) (filter (\n => isPrefixOf "libcore-" n && isSuffixOf ".rlib" n) libEntries)
+  False <- pure (null coreLibs) | True => fail "missing libcore-*.rlib"
+  let platFlags = case env.platform of
+        Apple _ => ["-Wl,-dead_strip"]
+        _ => ["-Wl,--gc-sections", "-lpthread", cxxLib ++ "/libunwind.a"]
+  oks <- for ["idris_rt", "idris_rt_checked"] $ \lib => do
+    let exe = tmp ++ "/shard"
+    True <- runChecked b60 ("link shard " ++ lib) tmp tmp
+      ([env.llvmBin ++ "/clang++", "--target=" ++ env.triple, "-std=c++23", "-O2", "-UNDEBUG",
+        "-Wall", "-Wextra", "-Werror", "-fuse-ld=lld", "-nostdinc++", "-nostdlib++",
+        "-isystem", cxxSite, "-isystem", cxx ++ "/include/c++/v1",
+        "-I" ++ env.root ++ "/runtime", "-I" ++ env.root ++ "/runtime/Tables",
+        "-I" ++ env.sysroot ++ "/usr/include",
+        env.dir ++ "/shard.cc", tmp ++ "/turn.o", tmp ++ "/libreactor.rlib"]
+       ++ coreLibs ++ [env.runtimeDir ++ "/lib" ++ lib ++ ".a",
+        env.sysroot ++ "/usr/lib/libgmp.a", cxxLib ++ "/libc++.a", cxxLib ++ "/libc++abi.a"]
+       ++ platFlags ++ ["-o", exe]) | False => pure False
+    Right r <- invoke b60 ("run shard " ++ lib) tmp "/dev/null" (tmp ++ "/shard.out") (tmp ++ "/shard.err") [exe]
+      | Left e => fail (snd (report e))
+    if r.status == 0 then putStr !(text r.output) $> True
+    else fail ("shard " ++ lib ++ " exit " ++ show r.status ++ ": " ++ !(diagnostic r))
+  pure (all id oks)
+
+runOrderedAdmission : Budget -> Env -> String -> IO Bool
+runOrderedAdmission budget env tmp = do
+  Right r <- runStep budget "ordered-admission" tmp tmp ["python3", "-I", env.dir ++ "/check.py"]
+    | Left e => fail (snd (report e))
+  if r.status == 0
+    then putStrLn "each case answers as the contract says" $> True
+    else fail (!(text r.output) ++ !(text r.errors))
+
+hostedPrefixOf : String -> String
+hostedPrefixOf path = go (unpack path) []
+  where
+    go : List Char -> List Char -> String
+    go [] acc = pack (reverse acc)
+    go ('/' :: 'e' :: 'x' :: 'e' :: 'c' :: '/' :: _) acc = pack (reverse acc)
+    go (c :: rest) acc = go rest (c :: acc)
+
+runIdris2ts : Budget -> Env -> String -> Bool -> IO Bool
+runIdris2ts budget env tmp browser = do
+  when browser $ do
+    cr <- fromMaybe "" <$> getEnv "CHROMIUM"
+    when (cr == "") $ ignore (unsupported "CHROMIUM names no headless browser")
+  let from = env.root ++ "/packages/idris2ts"
+      pkg = tmp ++ "/packages/idris2ts"
+      hosted = hostedPrefixOf env.compiler
+      nodeBudget = Limit env.timer (min 240 budget.seconds)
+  True <- directory (from ++ "/node_modules")
+    | False => unsupported "packages/idris2ts is not installed (pnpm install)"
+  True <- runChecked budget "mkdir pkg" tmp tmp ["mkdir", "-p", pkg ++ "/node_modules"] | False => pure False
+  True <- runChecked budget "copy pkg" tmp tmp
+    ["cp", "-R", from ++ "/src", from ++ "/test", from ++ "/package.json", from ++ "/tsconfig.json", from ++ "/README.md", pkg]
+    | False => pure False
+  for_ [".bin", "@types", "typescript", "effect"] $ \dep => do
+    True <- runChecked budget ("copy " ++ dep) tmp tmp
+      ["cp", "-RL", from ++ "/node_modules/" ++ dep, pkg ++ "/node_modules/"]
+      | False => die ("failed copying " ++ dep)
+    pure ()
+  True <- runChecked budget "copy pnpm" tmp tmp
+    ["cp", "-RL", from ++ "/node_modules/.pnpm/node_modules/.", pkg ++ "/node_modules/"]
+    | False => pure False
+  let nodeEnv = ["env", "IDRIS_LLVM_ROOT=" ++ env.root, "IDRIS_LLVM_HOSTED=" ++ hosted, "node"]
+  True <- runChecked nodeBudget "tsc" pkg tmp (nodeEnv ++ ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"])
+    | False => pure False
+  let suites = if browser then ["browser"] else ["wire.test", "mapper", "wasm"]
+  oks <- for suites $ \name => do
+    True <- runChecked nodeBudget ("node " ++ name) pkg tmp (nodeEnv ++ ["--test", "test/" ++ name ++ ".mjs"])
+      | False => pure False
+    putStrLn (name ++ " holds") $> True
+  pure (all id oks)
+
+runPacketBoundary : Budget -> Env -> String -> IO Bool
+runPacketBoundary budget env tmp = do
+  Just stdlib <- findSingle env.packages (isPrefixOf "idris2-")
+    | Nothing => fail ("expected one idris2-* dir in " ++ env.packages)
+  True <- runChecked budget "copy fixtures" tmp tmp
+    ["cp", "-R", env.dir ++ "/A", env.dir ++ "/B", env.dir ++ "/C", env.dir ++ "/invalid", tmp]
+    | False => pure False
+  let prog = tmp ++ "/prog"
+      common = ["-p", "packet-family", "-p", "packet-consumer", "--checked", "--tool-processes=1"]
+      compile : List String -> IO (Either String Step)
+      compile args = runStep budget "idris-llvm" tmp tmp
+        ([env.compiler, "--prefix", tmp ++ "/pre", "--package-path", stdlib] ++ args)
+      mustCompile : String -> List String -> IO Bool
+      mustCompile lbl args = do
+        Right r <- compile args | Left e => fail (lbl ++ ": " ++ e)
+        if r.status == 0 then pure True else fail (lbl ++ ": exit " ++ show r.status ++ "\n" ++ !(diagnostic r))
+  True <- mustCompile "A/packet-family" ["--install-pkg", tmp ++ "/A/packet-family.ipkg"] | False => pure False
+  True <- mustCompile "B/packet-consumer" ["--install-pkg", tmp ++ "/B/packet-consumer.ipkg"] | False => pure False
+  let mains = ["Main", "Mutations", "Restore", "ListBaseline", "RealCopy",
+               "SameShapeWrongBody", "ErasedFalsePremise", "LinearDrop", "UnicodeDistinct"]
+  oks <- for mains $ \m => do
+    True <- mustCompile m (common ++ ["-o", prog, tmp ++ "/C/src/" ++ m ++ ".idr"]) | False => pure False
+    Right r <- invoke budget m tmp "/dev/null" (tmp ++ "/" ++ m ++ ".out") (tmp ++ "/" ++ m ++ ".err") [prog]
+      | Left e => fail (snd (report e))
+    if r.status == 0 then pure True else fail (m ++ " runtime exit " ++ show r.status)
+  True <- pure (all id oks) | False => pure False
+  Right spec <- runStep budget "spec.py" tmp tmp ["python3", "-I", env.dir ++ "/spec.py", tmp ++ "/Main.out", tmp ++ "/Mutations.out"]
+    | Left e => fail e
+  if spec.status == 0 then putStr !(text spec.output) else die !(diagnostic spec)
+  putStr !(text (tmp ++ "/Restore.out"))
+  -- CrashingDiscardedArg must crash at runtime (or fail to compile).
+  crashed <- do
+    Right cr <- compile (common ++ ["-o", prog, tmp ++ "/C/src/CrashingDiscardedArg.idr"]) | Left _ => pure True
+    if cr.status /= 0 then pure True else do
+      Right rr <- invoke budget "CrashingDiscardedArg" tmp "/dev/null" (tmp ++ "/cd.out") (tmp ++ "/cd.err") [prog]
+        | Left _ => pure True
+      pure (rr.status /= 0)
+  True <- pure crashed | False => fail "CrashingDiscardedArg should have crashed at runtime"
+  efp <- text (tmp ++ "/ErasedFalsePremise.out")
+  True <- pure (elem "42" (lines efp)) | False => fail "ErasedFalsePremise did not print 42"
+  ud <- text (tmp ++ "/UnicodeDistinct.out")
+  True <- pure (ud == "11\n21\n") | False => fail ("UnicodeDistinct collapsed fα/fβ: " ++ ud)
+  let emits = [("ListBaseline", "uir", "ListBaseline.uir"), ("ListBaseline", "llvm", "ListBaseline.ll"),
+               ("Main", "uir", "Main.uir"), ("Main", "llvm", "Main.ll"),
+               ("RealCopy", "uir", "RealCopy.uir"), ("RealCopy", "llvm", "RealCopy.ll"),
+               ("UnicodeDistinct", "llvm", "UnicodeDistinct.ll")]
+  emitOks <- for emits $ \(src, kind, out) =>
+    mustCompile out (common ++ ["--emit=" ++ kind, "-o", tmp ++ "/" ++ out, tmp ++ "/C/src/" ++ src ++ ".idr"])
+  True <- pure (all id emitOks) | False => pure False
+  let oracles =
+        [ ["compare", tmp ++ "/ListBaseline.uir", tmp ++ "/ListBaseline.ll", tmp ++ "/Main.uir", tmp ++ "/Main.ll"]
+        , ["require-kept", "RealCopy", tmp ++ "/RealCopy.uir", tmp ++ "/RealCopy.ll", "realCopy"]
+        , ["require-elided", "Main", tmp ++ "/Main.uir", tmp ++ "/Main.ll", "forget"]
+        , ["check-distinct-symbols", tmp ++ "/UnicodeDistinct.ll", "xceb1", "xceb2"] ]
+  oOks <- for oracles $ \args =>
+    runChecked budget ("oracle.py " ++ concat (take 1 args)) tmp tmp (["python3", "-I", env.dir ++ "/oracle.py"] ++ args)
+  True <- pure (all id oOks) | False => pure False
+  Right bs <- compile (common ++ ["-o", prog, tmp ++ "/invalid/BadSnapshot.idr"]) | Left e => fail e
+  True <- pure (bs.status /= 0) | False => fail "invalid/BadSnapshot was accepted"
+  bsMsg <- diagnostic bs
+  True <- pure (isInfixOf "Can't solve constraint between" bsMsg) | False => fail ("BadSnapshot unexpected: " ++ bsMsg)
+  putStrLn "Can't solve constraint between"
+  badOks <- for ["AmbiguousPrivateElim", "WrongTarget"] $ \bad => do
+    Right br <- compile (common ++ ["-o", prog, tmp ++ "/invalid/" ++ bad ++ ".idr"]) | Left e => fail e
+    if br.status /= 0 then pure True else fail ("invalid/" ++ bad ++ " was accepted")
+  pure (all id badOks)
+
+dispatch : String -> Budget -> Env -> String -> IO Bool
+dispatch "runtime-bigs" budget env tmp = runProp budget env tmp "bigs.cc" "bigs" 20000
+dispatch "runtime-doubles" budget env tmp = runProp budget env tmp "doubles.cc" "doubles" 1000
+dispatch "runtime-frame-stack" budget env tmp = runProp budget env tmp "frame-stack.cc" "frame-stack" 2000
+dispatch "runtime-strings" budget env tmp = runProp budget env tmp "strings.cc" "strings" 1000
+dispatch "runtime-text" budget env tmp = runProp budget env tmp "text.cc" "text" 20000
+dispatch "runtime-utf8" budget env tmp = runProp budget env tmp "utf8.cc" "utf8" 1000
+dispatch "runtime-api" budget env tmp = runRuntimeApi budget env tmp
+dispatch "runtime-checked" budget env tmp = runRuntimeChecked budget env tmp
+dispatch "big-cell" budget env tmp = runBigCell budget env tmp
+dispatch "big-past-gmp" budget env tmp = runBigPastGmp budget env tmp
+dispatch "heap-region" budget env tmp = runHeapRegion budget env tmp
+dispatch "runtime-shard" budget env tmp = runRuntimeShard budget env tmp
+dispatch "ordered-admission" budget env tmp = runOrderedAdmission budget env tmp
+dispatch "idris2ts" budget env tmp = runIdris2ts budget env tmp False
+dispatch "idris2ts-browser" budget env tmp = runIdris2ts budget env tmp True
+dispatch "packet-boundary" budget env tmp = runPacketBoundary budget env tmp
+dispatch name _ _ _ = fail ("unknown runtime test: " ++ name)
+
+export
+run : List String -> IO Bool
+run [test, compiler, packages, runtimeDir, dir] = do
+  Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => fail "set IDRIS_LLVM_ROOT"
+  Just timer <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => fail "set IDRIS_LLVM_TIMEOUT"
+  tc <- fromMaybe (root ++ "/.toolchain") <$> getEnv "IDRIS_LLVM_TOOLCHAIN"
+  t <- target tc
+  let env = MkEnv root tc t.triple (tc ++ "/llvm/bin") (tc ++ "/sysroot") t.platform compiler packages runtimeDir dir timer
+      budget = Limit timer (if isPrefixOf "idris2ts" test then 240 else 30)
+  rc <- scratch $ \tmp => do
+    ok <- dispatch test budget env tmp
+    pure (if ok then 0 else 1)
+  pure (rc == 0)
+run _ = fail "usage: runtime-test TEST COMPILER PREFIX RUNTIME DIR"

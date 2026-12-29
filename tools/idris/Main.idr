@@ -18,6 +18,8 @@ import ArchiveTest
 import Parity
 import Wasm
 import Archive
+import Native
+import RuntimeTest
 import System
 import System.Escape
 
@@ -25,10 +27,11 @@ import System.Escape
 
 usage : IO ()
 usage = putStrLn $ unlines
-  [ "./dev bootstrap | doctor | runtime | build | compiler | metal-run"
+  [ "./dev bootstrap | doctor | runtime | build | compiler | metal-run | chez-support OUT [PROV.a ...]"
   , "./dev test [--filter GLOB] [-j N] [-v] | uop-check | wasm-test | self"
   , "./dev contracts --help | check-archive | verify-prefix | configure | archive-check wrapper ARCHIVE"
   , "./dev archive-test ARCHIVE | package-test, checker-test or wasm-check COMPILER PREFIX"
+  , "./dev checker-inputs COMPILER PREFIX DIR | runtime-test TEST COMPILER PREFIX RUNTIME DIR"
   , "./dev self-plan FILE | parity-check RUN_DIR | parity-check --self-test"
   , "./dev bench-build DIR NAME ID SECONDS"
   , "./dev package-check FILE.ipkg | devices"
@@ -50,6 +53,9 @@ dispatch ("wasm-check" :: args) = require (Wasm.run args)
 dispatch ("contracts" :: args) = require ((== 0) <$> runContracts args)
 dispatch ("archive-check" :: args) = require (Archive.check args)
 dispatch ["checker-test", compiler, packages] = require (CheckerTest.run compiler packages)
+dispatch ["checker-inputs", compiler, packages, dir] = require (CheckerTest.runInputs compiler packages dir)
+dispatch ("runtime-test" :: args) = require (RuntimeTest.run args)
+dispatch ("chez-support" :: args) = require (Native.runChezSupport args)
 dispatch ["package-test", compiler, packages] = require (PackageTest.run compiler packages)
 dispatch ("package-check" :: args) = require (checkPackage args)
 dispatch ("bench" :: args) = require (Bench.run args)

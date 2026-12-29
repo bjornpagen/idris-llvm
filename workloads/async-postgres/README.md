@@ -31,7 +31,7 @@ export CARGO_HOME="$private"
 
 Cargo checks the archives against the lockfile on extraction. Regenerate the package and rebuild its clients together when the lockfile changes. The importer includes its digest in the contract and names the exported symbols using that contract.
 
-The selected runtime must supply the symbols required by `tools/chez-support.sh`. If the published native runtime predates that script, you can use the [hosted runtime](../../packages/rust2idris/README.md#poll-wait-and-cancel-on-both-hosts) for generation. With a matching hosted build, run the following after `use_native_compiler` and before `generate`. The final native compile selects its own release.
+The selected runtime must supply the symbols required by `./dev chez-support`. If the published native runtime predates that command, you can use the [hosted runtime](../../packages/rust2idris/README.md#poll-wait-and-cancel-on-both-hosts) for generation. With a matching hosted build, run the following after `use_native_compiler` and before `generate`. The final native compile selects its own release.
 
 ```sh
 hosted=$(selected_run "$root/build/hosted" current)

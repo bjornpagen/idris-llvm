@@ -131,7 +131,7 @@ buildSeed cfg action = do
     Executable program => do
       exec cfg (command ++ ["--build",source])
       case program of
-        Compiler => exec cfg ["sh","tools/chez-support.sh",objects ++ "/idris-llvm_app"]
+        Compiler => Native.chezSupport cfg.root cfg.runtimeDir (objects ++ "/idris-llvm_app") [] (exec cfg)
         Proofs => exec cfg [objects ++ "/uop-check"]
   exec cfg ["rm","-rf",stage]
 

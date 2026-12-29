@@ -110,9 +110,9 @@ pub fn build_hosted_owner(
             "select the runtime used by the owner provider",
         )
     })?;
-    let link = Command::new("sh")
+    let link = Command::new(root.join("dev"))
         .env("IDRIS_LLVM_RUNTIME_DIR", &rt.dir)
-        .arg(root.join("tools/chez-support.sh"))
+        .arg("chez-support")
         .arg(&lib_dir)
         .arg(archive)
         .output()

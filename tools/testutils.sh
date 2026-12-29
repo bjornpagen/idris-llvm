@@ -64,7 +64,7 @@ snapshot_witness() (
   if [ "$IDRIS_LLVM_RUNTIME_DIR" = "$IDRIS_LLVM_HOSTED/runtime" ] && [ -f "$image" ] && [ ! -L "$image" ]; then
     bounded cp "$image" "$app/" || exit $?
   else
-    bounded sh "$root/tools/chez-support.sh" "$app" || exit $?
+    bounded "${IDRIS_LLVM_TOOL:-$root/dev}" chez-support "$app" || exit $?
   fi
   cd "$app" || exit $?
   echo '(load-program "witness.ss" interpret)' > run.ss || exit $?

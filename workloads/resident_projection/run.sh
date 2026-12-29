@@ -23,7 +23,7 @@ export IDRIS_LLVM_RUNTIME_DIR=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
 runtime=$IDRIS_LLVM_RUNTIME_DIR
 "$timeout" 180 "$tc/idris2/bin/idris2" --quiet --build-dir "$work/ttc" --output-dir "$work/bin" \
   --build "$here/resident_projection.ipkg"
-"$timeout" 90 sh "$root/tools/chez-support.sh" "$work/bin/resident_projection_app"
+"$timeout" 90 "$root/dev" chez-support "$work/bin/resident_projection_app"
 cd "$work"
 backend=$("$timeout" 30 bin/resident_projection --route "$1")
 if [[ $backend == cpu ]]; then

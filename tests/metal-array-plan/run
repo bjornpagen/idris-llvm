@@ -27,7 +27,7 @@ export IDRIS2_PACKAGE_PATH="${IDRIS_LLVM_DEVICE_PREFIX:?run ./dev devices}/$api:
 
 app="$work/bin/resident_projection_app"
 [ -d "$app" ] && [ ! -L "$app" ] || exit 1
-"$timeout_cmd" 40 sh "$root/tools/chez-support.sh" "$app"
+"$timeout_cmd" 40 "${IDRIS_LLVM_TOOL:-$root/dev}" chez-support "$app"
 # This test seals only its own producer and never resolves trust from a plan.
 export IDRIS_LLVM_GPU_BUILD_RECEIPT="$work/test-issuer"
 "$timeout_cmd" 10 shasum -a 256 "$app"/resident_projection.so "$app"/libidris2_support.dylib >"$IDRIS_LLVM_GPU_BUILD_RECEIPT"

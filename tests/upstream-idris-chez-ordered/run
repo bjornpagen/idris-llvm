@@ -26,7 +26,7 @@ main = do
 IDR
 bounded "$idris2" --cg chez --directive idris-shard-domain -o shadow Concurrent/Parallel.idr
 bounded ./build/exec/shadow
-bounded sh "$root/tools/chez-support.sh" "$work/image"
+bounded "${IDRIS_LLVM_TOOL:-$root/dev}" chez-support "$work/image"
 cat >explicit.ss <<SCM
 (load-shared-object "$(echo "$work"/image/libidris2_support.*)")
 (load "$root/libs/idris-concurrency/chez/domain.ss")
