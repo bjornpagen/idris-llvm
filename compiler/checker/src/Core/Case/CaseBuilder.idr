@@ -365,10 +365,9 @@ partition phase (x :: xs) with (partition phase xs)
                ConClause => ConClauses [x] NoClauses
                VarClause => VarClauses [x] NoClauses
 
-data ConType : Type where
-     CName : Name -> (tag : Int) -> ConType
-     CDelay : ConType
-     CConst : Constant -> ConType
+data SplitKey : Type where
+     KByName : Name -> (tag : Int) -> SplitKey
+     KByDelay : SplitKey
 
 -- What a split of a column into parts tells the tree: the column's value,
 -- made of the columns the split makes for its parts; the value of each
@@ -400,7 +399,7 @@ data SplitBy : List Pat -> Type where
      ByData : Name -> (tag : Int) -> (arity : Nat) -> SplitBy ps
      ByType : Name -> (arity : Nat) -> SplitBy ps
      ByArrow : (x : Name) -> SplitBy [s, t]
-     ByDelay : Delaying -> SplitBy [ty, val]
+     ByDelay : {0 ty, v : Pat} -> Delaying -> SplitBy [ty, v]
 
 splitKind : SplitBy ps -> (parts : List Name) -> LengthMatch ps parts -> SplitKind parts
 splitKind (ByData n tag _) _ _ = KCon n tag
@@ -408,11 +407,11 @@ splitKind (ByType n _) _ _ = KCon n 0
 splitKind (ByArrow _) _ _ = KCon arrowConName 0
 splitKind (ByDelay _) [ty, val] (ConsMatch (ConsMatch NilMatch)) = KDelay
 
-conTypeOf : SplitBy ps -> ConType
-conTypeOf (ByData n tag _) = CName n tag
-conTypeOf (ByType n _) = CName n 0
-conTypeOf (ByArrow _) = CName arrowConName 0
-conTypeOf (ByDelay _) = CDelay
+splitKeyOf : SplitBy ps -> SplitKey
+splitKeyOf (ByData n tag _) = KByName n tag
+splitKeyOf (ByType n _) = KByName n 0
+splitKeyOf (ByArrow _) = KByName arrowConName 0
+splitKeyOf (ByDelay _) = KByDelay
 
 -- The value a split gives the column it splits: its constructor applied to
 -- the columns made for its parts, each by its name, which the tree binds.
@@ -519,27 +518,24 @@ fixParts fc l ty (Just ret) given pts
          pts' <- refineColumns fc allMap pts
          pure (MkSplit (substNames pfs' given) cfs' pts')
 
--- A match is found by comparing names, tags and constants as values; the
--- group it is found in keeps its own.
-data GroupMatch : ConType -> List Pat -> Group todo vars -> Type where
+-- A match is found by comparing constructor names/tags or delay kinds as
+-- values; indexed separately from literal groups so no literal result can
+-- inhabit a constructor/delay split.
+data ConGroupMatch : List Pat -> Group todo vars -> Type where
      ConMatch : LengthMatch ps newargs ->
-                GroupMatch ct ps
+                ConGroupMatch ps
                   (ConGroup {newargs} kind sp (MkPatClause pvs pats pid rhs :: rest))
-     ConstMatch : GroupMatch (CConst c) []
-                    (ConstGroup c' (MkPatClause pvs pats pid rhs :: rest))
-     NoMatch : GroupMatch ct ps g
+     NoConMatch : ConGroupMatch ps g
 
-checkGroupMatch : (c : ConType) -> (ps : List Pat) -> (g : Group todo vars) ->
-                  GroupMatch c ps g
-checkGroupMatch (CName x tag) ps (ConGroup {newargs} (KCon x' tag') sp (MkPatClause pvs pats pid rhs :: rest))
+checkConMatch : SplitKey -> (ps : List Pat) -> (g : Group todo vars) ->
+                ConGroupMatch ps g
+checkConMatch (KByName x tag) ps (ConGroup {newargs} (KCon x' tag') sp (MkPatClause pvs pats pid rhs :: rest))
     = case checkLengthMatch ps newargs of
-           Nothing => NoMatch
-           Just prf => if x == x' && tag == tag' then ConMatch prf else NoMatch
-checkGroupMatch CDelay ps (ConGroup {newargs} KDelay sp (MkPatClause pvs pats pid rhs :: rest))
-    = maybe NoMatch ConMatch (checkLengthMatch ps newargs)
-checkGroupMatch (CConst c) [] (ConstGroup c' (MkPatClause pvs pats pid rhs :: rest))
-    = if c == c' then ConstMatch else NoMatch
-checkGroupMatch _ _ _ = NoMatch
+           Nothing => NoConMatch
+           Just prf => if x == x' && tag == tag' then ConMatch prf else NoConMatch
+checkConMatch KByDelay ps (ConGroup (KDelay {tyarg} {valarg}) sp (MkPatClause pvs pats pid rhs :: rest))
+    = maybe NoConMatch ConMatch (checkLengthMatch ps [tyarg, valarg])
+checkConMatch _ _ _ = NoConMatch
 
 data PName : Type where
 
@@ -663,7 +659,7 @@ groupCons fc pvars scrut (x :: xs) {isCons = p :: ps}
              let clause = MkPatClause pvars (newargs ++ pats') pid (weakenNs l rhs)
              sp <- fixParts fc l sty ret (splitValue fc by patnames m) (typesOf newargs)
              pure [ConGroup (splitKind by patnames m) sp [clause]]
-    addConG sty un pargs by pats pid rhs (g :: gs) with (checkGroupMatch (conTypeOf by) pargs g)
+    addConG sty un pargs by pats pid rhs (g :: gs) with (checkConMatch (splitKeyOf by) pargs g)
       addConG sty un pargs by pats pid rhs
               (ConGroup kind sp (MkPatClause pvars ps tid tm :: rest) :: gs) | ConMatch {newargs} lprf
         = do let newps = newPats un 0 pargs lprf ps
@@ -672,7 +668,7 @@ groupCons fc pvars scrut (x :: xs) {isCons = p :: ps}
                                         (mapCols (weakenNs l) pats)
              let newclause = MkPatClause pvars (newps ++ pats') pid (weakenNs l rhs)
              pure $ ConGroup kind sp (MkPatClause pvars ps tid tm :: rest ++ [newclause]) :: gs
-      addConG sty un pargs by pats pid rhs (g :: gs) | NoMatch
+      addConG sty un pargs by pats pid rhs (g :: gs) | NoConMatch
         = (g ::) <$> addConG sty un pargs by pats pid rhs gs
 
     addConstG : {vars', todo' : _} ->
@@ -682,13 +678,12 @@ groupCons fc pvars scrut (x :: xs) {isCons = p :: ps}
                 Core (List01 True (Group todo' vars'))
     addConstG c pats pid rhs []
           = pure [ConstGroup c [MkPatClause pvars pats pid rhs]]
-    addConstG c pats pid rhs (g :: gs) with (checkGroupMatch (CConst c) [] g)
-      addConstG c pats pid rhs
-              (ConstGroup c' (MkPatClause pvars ps tid tm :: rest) :: gs) | ConstMatch
-        = do let newclause = MkPatClause pvars pats pid rhs
-             pure $ ConstGroup c' (MkPatClause pvars ps tid tm :: rest ++ [newclause]) :: gs
-      addConstG c pats pid rhs (g :: gs) | NoMatch
-        = (g ::) <$> addConstG c pats pid rhs gs
+    addConstG c pats pid rhs (g@(ConstGroup c' (MkPatClause pvars ps tid tm :: rest)) :: gs)
+          = if c == c'
+               then pure $ ConstGroup c' (MkPatClause pvars ps tid tm :: rest ++ [MkPatClause pvars pats pid rhs]) :: gs
+               else (g ::) <$> addConstG c pats pid rhs gs
+    addConstG c pats pid rhs (g :: gs)
+          = (g ::) <$> addConstG c pats pid rhs gs
 
     addGroup : {vars, todo, idx : _} ->
                NF vars -> Unified -> (pat : Pat) -> (0 _ : IsConPat pat) =>
