@@ -138,33 +138,12 @@ select sources key plan = maybe (Left ({failed $= SS.insert key} plan)) Right $ 
   next <- family sources sources.pairs pending
   pure (next, fn)
 
-record CallEdits (0 s : Type) where
-  constructor Revisions
-  changes : STMap UOpId s UOpNode
-  removed : STSet UOpId s
-  changed : STRef s Bool
-
-callEdits : FnGraph -> ST s (CallEdits s)
-callEdits f = let cap = definitionCapacity f in pure (Revisions !(newSTTable cap) !(newSTBitSet cap) !(newSTRef False))
-
-replaceCall : CallEdits s -> UOpNode -> ST s ()
-replaceCall edits n = do
-  _ <- insertST edits.changes n.nodeId n
-  writeSTRef edits.changed True
-
-editedCalls : CallEdits s -> FnGraph -> ST s (Maybe FnGraph)
-editedCalls edits f = do
-  True <- readSTRef edits.changed | False => pure Nothing
-  let keep = \u => map not (testBitST edits.removed u)
-  ns <- foldListST (\acc, n => ifST !(keep n.nodeId) (pure (!(lookupNatMapOr edits.changes n.nodeId n) :: acc)) (pure acc)) [] f.nodes
-  rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
-  pure (Just ({ nodes := reverse ns, regions := rs } f))
-
-apply : Sources -> CallEdits s -> Plan -> Request -> ST s Plan
-apply sources edits plan req = do
+apply : Sources -> STFnArena s -> STSet UOpId s -> STRef s Bool -> Plan -> Request -> ST s Plan
+apply sources arena removed dirty plan req = do
   let Right (next, w) = select sources req.key plan | Left next => pure next
-  _ <- setBitST edits.removed req.create
-  _ <- replaceCall edits (retargetCall req.observe w req.args)
+  setBitST removed req.create
+  putNodeST arena (retargetCall req.observe w req.args)
+  writeSTRef dirty True
   pure ({ projected $= SM.insert req.original Nothing } next)
 
 public export
@@ -218,19 +197,19 @@ rewriteCaller : Sources -> Lazy Plan -> RewriteFoldAcc processed -> (g : FnGraph
 rewriteCaller sources initial acc g = case requests sources g of
   [] => MkRewriteFoldAcc acc.plan (g :: acc.bodies) acc.rewrittenIds acc.callerRel (FRKeep g acc.rel)
   sites => runST (\s => do
-    edits <- callEdits {s} g
-    p <- foldListST (apply sources edits) (fromMaybe initial acc.plan) sites
-    changed <- editedCalls edits g
-    case changed of
-      Nothing => pure (MkRewriteFoldAcc (Just p) (g :: acc.bodies) acc.rewrittenIds acc.callerRel (FRKeep g acc.rel))
-      Just raw =>
-        let after = normalizeDenseIds raw
-        in case decEq after.fnId g.fnId of
-             Yes sameId =>
-               pure (MkRewriteFoldAcc (Just p) (after :: acc.bodies) (g.fnId :: acc.rewrittenIds)
-                                      ((g, after) :: acc.callerRel) (FRRewrite g after sameId acc.rel))
-             No _ =>
-               pure (MkRewriteFoldAcc (Just p) (g :: acc.bodies) acc.rewrittenIds acc.callerRel (FRKeep g acc.rel)))
+    arena <- loadFnArenaST {s} g
+    removed <- newSTBitSet (definitionCapacity g)
+    dirty <- newSTRef False
+    p <- foldListST (apply sources arena removed dirty) (fromMaybe initial acc.plan) sites
+    ifST !(readSTRef dirty)
+      (do after <- compactFnArenaST arena removed
+          case decEq after.fnId g.fnId of
+            Yes sameId =>
+              pure (MkRewriteFoldAcc (Just p) (after :: acc.bodies) (g.fnId :: acc.rewrittenIds)
+                                     ((g, after) :: acc.callerRel) (FRRewrite g after sameId acc.rel))
+            No _ =>
+              pure (MkRewriteFoldAcc (Just p) (g :: acc.bodies) acc.rewrittenIds acc.callerRel (FRKeep g acc.rel)))
+      (pure (MkRewriteFoldAcc (Just p) (g :: acc.bodies) acc.rewrittenIds acc.callerRel (FRKeep g acc.rel))))
 
 walkFoldCallers : {0 allFns : List FnGraph} ->
                   Sources -> Lazy Plan -> (rem : List FnGraph) -> (0 done : List FnGraph) ->
