@@ -436,22 +436,20 @@ buildPullTable fg0 ps = do
       mMap = foldl (\tbl, p => stInsert p.body.rgnId.ordinal p.producer.home tbl) STLeaf ps
   subst <- newSTNatMap nCap
   vis <- newSTBitSet nCap
-  removed <- newSTBitSet nCap
   rnRef <- newSTRef (the (SumTree ()) STLeaf)
   forEachST ps (\p => do
     forEachST p.bindings (\(u, v) => do
       insertNatMap subst u v
-      setBitST removed u
       modifySTRef rnRef (stInsert u.ordinal ()))
     v <- lookupNatMapOr subst p.retVal p.retVal
     insertNatMap subst p.access.nodeId v
-    forEachST [p.access.nodeId, p.producer.nodeId, p.body.term] (\x => do
-      setBitST removed x
+    forEachST [p.access.nodeId, p.producer.nodeId, p.body.term] (\x =>
       modifySTRef rnRef (stInsert x.ordinal ())))
   -- All edges are installed. Record each surviving root at the point of
   -- validation, checking every access before the first binding.
+  remNodes <- readSTRef rnRef
   roots <- newSTRef (the (SumTree UOpId) STLeaf)
-  let alive = \u => map not (testBitST removed u)
+  let alive = \u => pure (isNothing (stLookup u.ordinal remNodes))
       resolve = \u => do
         Just t <- resolveSubstCapST nCap subst vis alive u | Nothing => pure False
         modifySTRef roots (stInsert u.ordinal t)
@@ -460,7 +458,7 @@ buildPullTable fg0 ps = do
     | Just p => pure (Left (ErrPullSubstUnresolved p.access.nodeId))
   Nothing <- findFirstBadST (\p => map not (allListST (resolve . Builtin.fst) p.bindings)) ps
     | Just p => pure (Left (ErrPullSubstUnresolved p.producer.nodeId))
-  pure (Right (MkPullEditTable !(readSTRef roots) mMap !(readSTRef rnRef)))
+  pure (Right (MkPullEditTable !(readSTRef roots) mMap remNodes))
   where
     findFirstBadST : (a -> ST s Bool) -> List a -> ST s (Maybe a)
     findFirstBadST _ [] = pure Nothing

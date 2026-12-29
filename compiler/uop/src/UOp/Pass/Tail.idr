@@ -619,9 +619,11 @@ lowerBoolAccumInFnST layouts motion fg = do
 
 -- Every lowering and the TRMC decline note require a direct self edge.
 -- Include tail transfers even when the SCC projection omits them.
+public export
 recurs : FnGraph -> Bool
 recurs f = any (\n => map (.callee) (directCall n) == Just f.fnId) f.nodes
 
+public export
 data Recurrent : (0 f : FnGraph) -> Type where
   SelfEdge : (0 present : recurs f = True) -> Recurrent f
 

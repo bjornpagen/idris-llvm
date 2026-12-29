@@ -285,7 +285,7 @@ sweep : {0 stable, task : FnGraph -> Type} -> (0 src : Subject hw imports) -> (0
         (decide : (f : FnGraph) -> ST s (Verdict (stable f) (task f))) ->
         (worker : (f : FnGraph) -> task f -> ST s (Edit place p (plainAt place hw input) f)) ->
         (changed : FnId -> ST s ()) -> ST s (Swept src place p input)
-sweep {hw} {stable} {task} src place p input linked decide worker changed =
+sweep {hw} {stable} {task} src place p input@(MkUIRModule _ _ _ _ _) linked decide worker changed =
   walk False input.fns [] [] Begin (\_, _, rest => rest)
   where
     walk : (dirty : Bool) -> (fs, acc, todo : List FnGraph) ->
@@ -297,8 +297,7 @@ sweep {hw} {stable} {task} src place p input linked decide worker changed =
     walk True [] acc todo trace resume =
       let rev : BodyRevision (\_ => ()) input.fns
           rev = Revised (reverse acc) (reverse todo) (resume [] [] Unedited)
-      in pure $ case input of
-           MkUIRModule _ _ _ _ _ => SweptChanged rev (Bodies linked trace)
+      in pure (SweptChanged rev (Bodies linked trace))
     walk dirty (f :: fs) acc todo trace resume = decide f >>= \case
       Reuse why => walk dirty fs (f :: acc) todo (Kept trace (Reuse why))
                      (\xs, ys, tl => resume (f :: xs) ys (RetainedBody () tl))
@@ -341,7 +340,7 @@ sweepArraysST : (0 src : Subject hw imports) -> (input : UIRModule) ->
                 (0 linked : LinkedProof PhPostDefunc imports input) ->
                 (worker : (f : FnGraph) -> ST s (Either PullLookupError (ArrayFnDone (plainAt Nothing hw input) f))) ->
                 ST s (Either PullLookupError (CompletedArrays src input))
-sweepArraysST {hw} src input linked worker = walk input.fns [] [] Begin [] (\_, _, rest => rest)
+sweepArraysST {hw} src input@(MkUIRModule _ _ _ _ _) linked worker = walk input.fns [] [] Begin [] (\_, _, rest => rest)
   where
     0 revAll : All p xs -> All p ys -> All p (reverseOnto ys xs)
     revAll [] ys = ys
@@ -356,9 +355,7 @@ sweepArraysST {hw} src input linked worker = walk input.fns [] [] Begin [] (\_, 
     walk [] acc todo trace doneAcc resume =
       let rev : BodyRevision (\_ => ()) input.fns
           rev = Revised (reverse acc) (reverse todo) (resume [] [] Unedited)
-      in pure $ case input of
-           MkUIRModule _ _ _ _ _ =>
-             Right (ClosedArrays rev (CompleteArrays (Bodies linked trace) (revAll doneAcc [])))
+      in pure (Right (ClosedArrays rev (CompleteArrays (Bodies linked trace) (revAll doneAcc []))))
     walk (f :: fs) acc todo trace doneAcc resume = do
       Right res <- worker f | Left err => pure (Left err)
       case res of

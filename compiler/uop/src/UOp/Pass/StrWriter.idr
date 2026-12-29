@@ -380,8 +380,8 @@ export (.written) : Written input -> UIRModule
 export
 0 writerRoots : (w : Written input) -> w.written.roots = input.roots
 writerRoots (WritersUnchanged _ Refl) = Refl
-writerRoots (WritersChanged _ Refl (SameSpace _) _) = Refl
-writerRoots (WritersChanged _ Refl (ExtendedSpace _ _ _) _) = Refl
+writerRoots (WritersChanged (MkUIRModule _ _ _ _ _) Refl (SameSpace _) _) = Refl
+writerRoots (WritersChanged (MkUIRModule _ _ _ _ _) Refl (ExtendedSpace _ _ _) _) = Refl
 
 export (.writerStats) : Written input -> StrWriterStats
 (.writerStats) (WritersUnchanged _ _) = MkStrWriterStats 0 0

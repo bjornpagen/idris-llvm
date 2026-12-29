@@ -167,16 +167,16 @@ replace reg fg edit n = do
 
 -- Number even the closed slots: lifted labels use the source ordinal,
 -- whereas the owning binder can have a gap. A failure stops the suffix.
-prepare : Registry s -> Nat -> (extra : List FnGraph) -> (fns : List FnGraph) ->
-          ST s (Either VerifyError (outFns : List FnGraph ** (BodyDiff fns (outFns ++ extra), List FnId)))
-prepare _ _ _ [] = pure (Right ([] ** (DiffAppend, [])))
-prepare reg i extra (f :: fs) =
+prepare : Registry s -> Nat -> (fns : List FnGraph) ->
+          ST s (Either VerifyError (outFns : List FnGraph ** (BodyDiff fns outFns, List FnId)))
+prepare _ _ [] = pure (Right ([] ** (DiffNil, [])))
+prepare reg i (f :: fs) =
   if allClosed Suspensions f then do
-    Right (rest ** (diff, chg)) <- prepare reg (S i) extra fs | Left err => pure (Left err)
+    Right (rest ** (diff, chg)) <- prepare reg (S i) fs | Left err => pure (Left err)
     pure (Right (f :: rest ** (DiffKeep diff, chg)))
   else do
     Right g <- closeBody | Left err => pure (Left (ErrInFunction f.fnName err))
-    Right (rest ** (diff, chg)) <- prepare reg (S i) extra fs | Left err => pure (Left err)
+    Right (rest ** (diff, chg)) <- prepare reg (S i) fs | Left err => pure (Left err)
     let chg' = if graphSignature g == graphSignature f then chg else f.fnId :: chg
     pure (Right (g :: rest ** (DiffReplace diff, chg')))
   where
@@ -234,12 +234,6 @@ data SuspensionResult : (0 m : UIRModule) -> Type where
   NoSuspensions  : (0 closed : m.closures = []) -> SuspensionResult m
   ClosedDelaysTo : ClosedSuspensions m -> SuspensionResult m
 
-prepareWith : Registry s -> (fns : List FnGraph) ->
-              ST s (Either VerifyError (outFns : List FnGraph ** (BodyDiff fns outFns, List FnId)))
-prepareWith reg fns = do
-  Right (outFns ** (diff, chg)) <- prepare reg 0 [] fns | Left err => pure (Left err)
-  pure (Right (outFns ** (rewrite sym (appendNilRightNeutral outFns) in diff, chg)))
-
 export
 closeSuspensions : HwTarget -> (m : UIRModule) -> LinkedProof PhPostArrays imports m ->
                    Either VerifyError (SuspensionResult m)
@@ -253,7 +247,7 @@ closeSuspensions hw m@(MkUIRModule _ _ _ _ _) checked = runST (\s => do
         pure (Just (linkedDeclarations checked, blocked))) (pure Nothing)
   let reg = RegistryOf top groups supply sites
   Right sums <- mapCheckedST (closeSum (closing reg)) m.sums | Left err => pure (Left err)
-  Right (closedFns ** (prepDiff, chg)) <- prepareWith reg m.fns | Left err => pure (Left err)
+  Right (closedFns ** (prepDiff, chg)) <- prepare reg 0 m.fns | Left err => pure (Left err)
   families <- readSTRef groups
   -- Every conversion of a memo registers a family, including types in sums.
   False <- pure (isNil families)
@@ -271,9 +265,9 @@ closeSuspensions hw m@(MkUIRModule _ _ _ _ _) checked = runST (\s => do
     body <- dispatchDelay fam
     let shapes = map (map fst . capParams) fam.sites
     pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f, body])) entries
+  sup <- readSTRef supply
   let addedSums = map fst helpers
       extra = concatMap snd helpers ++ impl
-      allFns = fs ++ extra
-      img = ClosedRows !(readSTRef supply) (sums ++ addedSums) allFns
+      img = ClosedRows sup (sums ++ addedSums) (fs ++ extra)
       diff = appendDiff (composeDiff prepDiff liftDiff)
   pure (Right (ClosedDelaysTo (MkClosedSuspensions img (sums /= m.sums) addedSums diff chg))))

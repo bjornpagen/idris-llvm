@@ -135,7 +135,8 @@ liftGroup stage (m, sites) = do
         Just st => do
           Right kept <- mapCheckedST (orMissing ErrMissingNode (lookupST st.nodeTbl) . (.nodeId)) fg.nodes
             | Left err => pure (Left (ErrInFunction fg.fnName err))
-          g <- compactFnGraphCheckedST (withGraphNodes kept fg) st.rmNodes st.rmRgns (testBitST st.zeroCap)
+          Right g <- compactFnGraphCheckedST (withGraphNodes kept fg) st.rmNodes st.rmRgns (testBitST st.zeroCap)
+            | Left err => pure (Left err)
           Right (fs ** diff) <- compactAll rest | Left err => pure (Left err)
           pure (Right (g :: fs ** DiffReplace diff))
   Right lifted <- mapCheckedST extract (sortBy (\a, b => compareSites (snd a) (snd b)) sites)
