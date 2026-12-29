@@ -23,17 +23,6 @@ import UOp.Types
 %default total
 
 public export
-isRepeatingRegion : RegionKind -> Bool
-isRepeatingRegion RgnRangeBody  = True
-isRepeatingRegion RgnReduceBody = True
-isRepeatingRegion RgnArrayBody  = True
-isRepeatingRegion RgnLoop       = True
-isRepeatingRegion RgnLambda     = True
-isRepeatingRegion RgnMemo       = True
-isRepeatingRegion RgnUpdateBody = True
-isRepeatingRegion _             = False
-
-public export
 arrayMutationOp : Op -> Bool
 arrayMutationOp OpExchange = True
 arrayMutationOp OpArrayUpdate = True
@@ -159,18 +148,6 @@ buildPullIndex fg =
   in MkPurePullIndex nm rm um im bm (length fg.regions)
 
 public export
-sameOrOuterNonRepeatingFrom : SumTree RegionNode -> Nat -> RegionId -> RegionId -> Bool
-sameOrOuterNonRepeatingFrom _ Z _ _ = False
-sameOrOuterNonRepeatingFrom rm (S k) cur anc =
-  if cur == anc then True
-  else case stLookup cur.ordinal rm of
-         Nothing => False
-         Just rn =>
-           if isRepeatingRegion rn.kind then False
-           else case rn.parent of
-                  Nothing => False
-                  Just p  => sameOrOuterNonRepeatingFrom rm k p anc
-
 pullLiteral : PurePullIndex -> UOpId -> Maybe Integer
 pullLiteral idx u = stLookup u.ordinal idx.nodeMap >>= extentLiteralVal
 
@@ -214,7 +191,7 @@ classifyPullFrom idx prod =
        Just c  => case (c.op, c.src) of
          (OpArrayIndex, p :: args) =>
            if p /= prod.nodeId then MustKeepPull ResidualNoIndexConsumer
-           else if c.home /= prod.home || not (sameOrOuterNonRepeatingFrom idx.rgnMap idx.rgnCount c.home prod.home)
+           else if c.home /= prod.home || idx.rgnCount == 0
              then MustKeepPull ResidualRepeatingOrUnrelatedHome
            else case stLookup rid.ordinal idx.rgnMap of
              Nothing   => PullMalformed (ErrMissingBuildBody prod.nodeId rid)

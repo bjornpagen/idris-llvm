@@ -62,6 +62,7 @@ editBodies source visit = walk source [] [] (\_, _, rest => rest)
         Recheck g sig => walk fs (g :: out) (g :: todo)
           (\xs, ys, rest => resume (g :: xs) (g :: ys) (ReplacedBody sig rest))
 
+export
 decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
 decEqParams [] [] = Yes Refl
 decEqParams [] (_ :: _) = No (\case Refl impossible)

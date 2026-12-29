@@ -8,7 +8,6 @@ import Data.List.Quantifiers
 import Data.DPair
 import Data.Maybe
 import Data.Nat
-import Decidable.Decidable
 import Decidable.Equality
 import UOp.Arena
 import UOp.Id.Numbered
@@ -16,8 +15,6 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 import Linear.ST
-import UOp.Bits
-import UOp.ExtSym
 import UOp.Proofs.Pass.Sweep
 import public UOp.Pass.Sweep.Pull
 import public UOp.Pass.Sweep.Definitions
@@ -25,10 +22,8 @@ import UOp.Pass.Body
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
-import UOp.Pass.Transition
 import UOp.TargetProofs
 import UOp.Pass.Inline.Graph
-import UOp.Pass.Inline.Util
 
 %hide Prelude.(>>)
 %hide UOp.Arena.before

@@ -13,9 +13,8 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Dce
 import UOp.Pass.Inline.Graph
-import UOp.Pass.Inline.Util
 import UOp.Pass.Rewrite
-import UOp.Pass.STTables
+import UOp.Pass.Tail.Loop
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -255,8 +254,7 @@ tryLowerSelfRec : {0 s : Type} -> (FnId -> ST s Bool) -> FnFacts TextLeaf ->
                   FnId -> String -> RegionNode -> Nat -> FnGraph -> ST s (Maybe (FnGraph, FnGraph))
 tryLowerSelfRec {s} separate leaves writer label rootR arity fg0 = do
   g <- loadSwST {s} fg0 rootR; nCap <- readSTRef g.nextId
-  uses <- newSTIdTable nCap (the Nat 0)
-  forEachST fg0.nodes (\nd => forEachST nd.src (\u => modifyIdTable uses u S))
+  uses <- countNodeUsesTableST nCap fg0.nodes
   bParam <- allotST g.nextId; args <- newSTTable nCap
   visited <- newSTBitSet g.rgnCap; ready <- newSTNatMap nCap; anyRecRef <- newSTRef False
   True <- walk (S g.rgnCap.size) args uses visited ready anyRecRef g bParam nCap Nothing Nothing fg0.root | False => pure Nothing

@@ -11,7 +11,7 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Decidable.Equality
 import UOp.Arena
-import UOp.ExtSym
+import UOp.Pass.Body
 import UOp.Pass.DirectResult.Transfer
 import UOp.Pass.Inline.Graph
 import UOp.Proofs.Eval
@@ -191,23 +191,10 @@ decEqCallKind TailCall   TailCall   = Yes Refl
 decEqCallKind DirectCall TailCall   = No (\case Refl impossible)
 decEqCallKind TailCall   DirectCall = No (\case Refl impossible)
 
-decEqParamSpecs : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
-decEqParamSpecs [] [] = Yes Refl
-decEqParamSpecs [] (_ :: _) = No (\case Refl impossible)
-decEqParamSpecs (_ :: _) [] = No (\case Refl impossible)
-decEqParamSpecs ((t1, m1) :: xs) ((t2, m2) :: ys) =
-  case decEqTy t1 t2 of
-    No neq => No (\case Refl => neq Refl)
-    Yes Refl => case decEq m1 m2 of
-      No neq => No (\case Refl => neq Refl)
-      Yes Refl => case decEqParamSpecs xs ys of
-        No neq => No (\case Refl => neq Refl)
-        Yes Refl => Yes Refl
-
 checkRootParamSpecs : (ca, cb : FnGraph) ->
                       Either DirectError (Subset () (\_ => RootParamSpecs ca = RootParamSpecs cb))
 checkRootParamSpecs ca cb with (ca.rootArgs) | (cb.rootArgs)
-  _ | Just xs | Just ys = case decEqParamSpecs (map argSpec xs) (map argSpec ys) of
+  _ | Just xs | Just ys = case decEqParams (map argSpec xs) (map argSpec ys) of
     Yes eq => Right (Element () (cong Just eq))
     No _   => Left (LostResult ca.fnName cb.retTy ca.retTy)
   _ | Nothing | _ = Left (BrokenTransfer (ErrInFunction ca.fnName (ErrMissingRegion ca.root)))
