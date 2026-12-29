@@ -205,16 +205,16 @@ sumTaps cin cout kernel co ltCo (Tap input src base srcFits baseFits rest) acc =
 
 convReluChannels :
   (cin, cout : Nat) -> Vector k Double -> Vector cout Double ->
-  Taps k cin cout -> (outBase : Nat) -> (0 _ : LTE (outBase + cout) len) ->
+  Taps k cin cout -> (outBase : Nat) -> (0 _ : LTE (outBase + cout) outputSize) ->
   (co, left : Nat) -> (0 _ : co + left = cout) ->
-  (1 _ : LArray [<len] Double) -> LArray [<len] Double
+  (1 _ : LArray [<outputSize] Double) -> LArray [<outputSize] Double
 convReluChannels _ _ _ _ _ _ _ _ Z _ out = out
-convReluChannels {len} cin cout kernel bias taps outBase outFits co (S left) fits out =
+convReluChannels {outputSize} cin cout kernel bias taps outBase outFits co (S left) fits out =
   let 0 next = trans (plusSuccRightSucc co left) fits
       0 ltCo : LT co cout = replace {p = LTE (S co)} next (lteAddRight (S co))
       acc = sumTaps cin cout kernel co ltCo taps 0.0
       b = vget bias co ltCo
-      0 ltOut : LT (outBase + co) len
+      0 ltOut : LT (outBase + co) outputSize
       ltOut = transitive (rewrite plusSuccRightSucc outBase co in plusLteMonotoneLeft outBase (S co) cout ltCo) outFits
   in convReluChannels cin cout kernel bias taps outBase outFits (S co) left next
        (wput out (outBase + co) ltOut (relu (acc + b)))
@@ -527,51 +527,56 @@ crop2dClamp01 h w crop input =
 -- Loaded U-Net weights and safetensors validation
 ------------------------------------------------------------------------------
 
+-- Keep both extents in the type until a layer reads the flat kernel.
+public export
+0 KernelMatrix : Nat -> Nat -> Type
+KernelMatrix rows cols = Vector (rows * cols) Double
+
 ||| All 56 decoded weight vectors for the ETH Zurich 51-layer Swiss U-Net,
 ||| statically typed to their exact `.safetensors` shapes.
 public export
 record UnetWeights where
   constructor MkUnetWeights
   -- Enc1
-  c1k  : Vector (9 * 1 * 16) Double;    c1b  : Vector 16 Double
-  c2k  : Vector (9 * 16 * 16) Double;   c2b  : Vector 16 Double
+  c1k  : KernelMatrix (9 * 1) 16;    c1b  : Vector 16 Double
+  c2k  : KernelMatrix (9 * 16) 16;   c2b  : Vector 16 Double
   -- Enc2
-  c3k  : Vector (9 * 16 * 32) Double;   c3b  : Vector 32 Double
-  c4k  : Vector (9 * 32 * 32) Double;   c4b  : Vector 32 Double
+  c3k  : KernelMatrix (9 * 16) 32;   c3b  : Vector 32 Double
+  c4k  : KernelMatrix (9 * 32) 32;   c4b  : Vector 32 Double
   -- Enc3
-  c5k  : Vector (9 * 32 * 64) Double;   c5b  : Vector 64 Double
-  c6k  : Vector (9 * 64 * 64) Double;   c6b  : Vector 64 Double
+  c5k  : KernelMatrix (9 * 32) 64;   c5b  : Vector 64 Double
+  c6k  : KernelMatrix (9 * 64) 64;   c6b  : Vector 64 Double
   -- Enc4
-  c7k  : Vector (9 * 64 * 128) Double;  c7b  : Vector 128 Double
-  c8k  : Vector (9 * 128 * 128) Double; c8b  : Vector 128 Double
+  c7k  : KernelMatrix (9 * 64) 128;  c7b  : Vector 128 Double
+  c8k  : KernelMatrix (9 * 128) 128; c8b  : Vector 128 Double
   -- Enc5
-  c9k  : Vector (9 * 128 * 128) Double; c9b  : Vector 128 Double
-  c10k : Vector (9 * 128 * 128) Double; c10b : Vector 128 Double
+  c9k  : KernelMatrix (9 * 128) 128; c9b  : Vector 128 Double
+  c10k : KernelMatrix (9 * 128) 128; c10b : Vector 128 Double
   -- Bottleneck
-  c11k : Vector (9 * 128 * 256) Double; c11b : Vector 256 Double
-  c12k : Vector (9 * 256 * 256) Double; c12b : Vector 256 Double
+  c11k : KernelMatrix (9 * 128) 256; c11b : Vector 256 Double
+  c12k : KernelMatrix (9 * 256) 256; c12b : Vector 256 Double
   -- Dec5
-  t1k  : Vector (256 * (4 * 128)) Double; t1b : Vector 128 Double
-  c13k : Vector (9 * 256 * 128) Double; c13b : Vector 128 Double
-  c14k : Vector (9 * 128 * 128) Double; c14b : Vector 128 Double
+  t1k  : KernelMatrix 256 (4 * 128); t1b : Vector 128 Double
+  c13k : KernelMatrix (9 * 256) 128; c13b : Vector 128 Double
+  c14k : KernelMatrix (9 * 128) 128; c14b : Vector 128 Double
   -- Dec4
-  t2k  : Vector (128 * (4 * 128)) Double; t2b : Vector 128 Double
-  c15k : Vector (9 * 256 * 64) Double;  c15b : Vector 64 Double
-  c16k : Vector (9 * 64 * 64) Double;   c16b : Vector 64 Double
+  t2k  : KernelMatrix 128 (4 * 128); t2b : Vector 128 Double
+  c15k : KernelMatrix (9 * 256) 64;  c15b : Vector 64 Double
+  c16k : KernelMatrix (9 * 64) 64;   c16b : Vector 64 Double
   -- Dec3
-  t3k  : Vector (64 * (4 * 64)) Double; t3b  : Vector 64 Double
-  c17k : Vector (9 * 128 * 32) Double;  c17b : Vector 32 Double
-  c18k : Vector (9 * 32 * 32) Double;   c18b : Vector 32 Double
+  t3k  : KernelMatrix 64 (4 * 64); t3b  : Vector 64 Double
+  c17k : KernelMatrix (9 * 128) 32;  c17b : Vector 32 Double
+  c18k : KernelMatrix (9 * 32) 32;   c18b : Vector 32 Double
   -- Dec2
-  t4k  : Vector (32 * (4 * 32)) Double; t4b  : Vector 32 Double
-  c19k : Vector (9 * 64 * 16) Double;   c19b : Vector 16 Double
-  c20k : Vector (9 * 16 * 16) Double;   c20b : Vector 16 Double
+  t4k  : KernelMatrix 32 (4 * 32); t4b  : Vector 32 Double
+  c19k : KernelMatrix (9 * 64) 16;   c19b : Vector 16 Double
+  c20k : KernelMatrix (9 * 16) 16;   c20b : Vector 16 Double
   -- Dec1
-  t5k  : Vector (16 * (4 * 16)) Double; t5b  : Vector 16 Double
-  c21k : Vector (9 * 32 * 16) Double;   c21b : Vector 16 Double
-  c22k : Vector (9 * 16 * 16) Double;   c22b : Vector 16 Double
+  t5k  : KernelMatrix 16 (4 * 16); t5b  : Vector 16 Double
+  c21k : KernelMatrix (9 * 32) 16;   c21b : Vector 16 Double
+  c22k : KernelMatrix (9 * 16) 16;   c22b : Vector 16 Double
   -- Head
-  c23k : Vector (16 * 1) Double;        c23b : Vector 1 Double
+  c23k : KernelMatrix 16 1;        c23b : Vector 1 Double
 
 ||| Validate that a `.safetensors` file contains all 56 required Swiss U-Net
 ||| tensors with dtype `"F32"` and exact expected shapes.
@@ -605,58 +610,60 @@ loadExact1D st name n = do
     then Right vec
     else Left (name ++ ": expected shape " ++ show [n] ++ ", got " ++ show shp)
 
--- Keep the product symbolic at the bind. Matching each pair at the call
--- site specializes the remaining case tree to every large kernel extent.
+record LayerWeights (0 rows, cols, biases : Nat) where
+  constructor Layer
+  kernel : KernelMatrix rows cols
+  bias : Vector biases Double
+
 loadLayer : SafetensorsFile -> String -> (rows, cols, biases : Nat) ->
-            (Vector (rows * cols) Double -> Vector biases Double -> Either String UnetWeights) ->
-            Either String UnetWeights
-loadLayer st layer rows cols biases next = do
-  k <- loadExact2D st (kernelTensorName layer) rows cols
-  b <- loadExact1D st (biasTensorName layer) biases
-  next k b
+            Either String (LayerWeights rows cols biases)
+loadLayer st layer rows cols biases = do
+  kernel <- loadExact2D st (kernelTensorName layer) rows cols
+  bias <- loadExact1D st (biasTensorName layer) biases
+  pure (Layer kernel bias)
 
 ||| Load and decode all 2,383,857 FP32 weights of the Swiss U-Net once into a
 ||| reusable `UnetWeights` structure.
 export
 loadUnetWeights : SafetensorsFile -> Either String UnetWeights
-loadUnetWeights st =
-  loadLayer st "conv2d_1"  (9 * 1)    16  16  $ \c1k, c1b =>
-  loadLayer st "conv2d_2"  (9 * 16)   16  16  $ \c2k, c2b =>
-  loadLayer st "conv2d_3"  (9 * 16)   32  32  $ \c3k, c3b =>
-  loadLayer st "conv2d_4"  (9 * 32)   32  32  $ \c4k, c4b =>
-  loadLayer st "conv2d_5"  (9 * 32)   64  64  $ \c5k, c5b =>
-  loadLayer st "conv2d_6"  (9 * 64)   64  64  $ \c6k, c6b =>
-  loadLayer st "conv2d_7"  (9 * 64)   128 128 $ \c7k, c7b =>
-  loadLayer st "conv2d_8"  (9 * 128)  128 128 $ \c8k, c8b =>
-  loadLayer st "conv2d_9"  (9 * 128)  128 128 $ \c9k, c9b =>
-  loadLayer st "conv2d_10" (9 * 128)  128 128 $ \c10k, c10b =>
-  loadLayer st "conv2d_11" (9 * 128)  256 256 $ \c11k, c11b =>
-  loadLayer st "conv2d_12" (9 * 256)  256 256 $ \c12k, c12b =>
-  loadLayer st "conv2d_transpose_1" 256 (4 * 128) 128 $ \t1k, t1b =>
-  loadLayer st "conv2d_13" (9 * 256)  128 128 $ \c13k, c13b =>
-  loadLayer st "conv2d_14" (9 * 128)  128 128 $ \c14k, c14b =>
-  loadLayer st "conv2d_transpose_2" 128 (4 * 128) 128 $ \t2k, t2b =>
-  loadLayer st "conv2d_15" (9 * 256)  64  64  $ \c15k, c15b =>
-  loadLayer st "conv2d_16" (9 * 64)   64  64  $ \c16k, c16b =>
-  loadLayer st "conv2d_transpose_3" 64 (4 * 64) 64 $ \t3k, t3b =>
-  loadLayer st "conv2d_17" (9 * 128)  32  32  $ \c17k, c17b =>
-  loadLayer st "conv2d_18" (9 * 32)   32  32  $ \c18k, c18b =>
-  loadLayer st "conv2d_transpose_4" 32 (4 * 32) 32 $ \t4k, t4b =>
-  loadLayer st "conv2d_19" (9 * 64)   16  16  $ \c19k, c19b =>
-  loadLayer st "conv2d_20" (9 * 16)   16  16  $ \c20k, c20b =>
-  loadLayer st "conv2d_transpose_5" 16 (4 * 16) 16 $ \t5k, t5b =>
-  loadLayer st "conv2d_21" (9 * 32)   16  16  $ \c21k, c21b =>
-  loadLayer st "conv2d_22" (9 * 16)   16  16  $ \c22k, c22b =>
-  loadLayer st "conv2d_23" 16 1 1 $ \c23k, c23b =>
-  Right (MkUnetWeights
-    c1k c1b c2k c2b c3k c3b c4k c4b c5k c5b c6k c6b
-    c7k c7b c8k c8b c9k c9b c10k c10b c11k c11b c12k c12b
-    t1k t1b c13k c13b c14k c14b
-    t2k t2b c15k c15b c16k c16b
-    t3k t3b c17k c17b c18k c18b
-    t4k t4b c19k c19b c20k c20b
-    t5k t5b c21k c21b c22k c22b
-    c23k c23b)
+loadUnetWeights st = do
+  c1 <- loadLayer st "conv2d_1"  (9 * 1)    16  16
+  c2 <- loadLayer st "conv2d_2"  (9 * 16)   16  16
+  c3 <- loadLayer st "conv2d_3"  (9 * 16)   32  32
+  c4 <- loadLayer st "conv2d_4"  (9 * 32)   32  32
+  c5 <- loadLayer st "conv2d_5"  (9 * 32)   64  64
+  c6 <- loadLayer st "conv2d_6"  (9 * 64)   64  64
+  c7 <- loadLayer st "conv2d_7"  (9 * 64)   128 128
+  c8 <- loadLayer st "conv2d_8"  (9 * 128)  128 128
+  c9 <- loadLayer st "conv2d_9"  (9 * 128)  128 128
+  c10 <- loadLayer st "conv2d_10" (9 * 128)  128 128
+  c11 <- loadLayer st "conv2d_11" (9 * 128)  256 256
+  c12 <- loadLayer st "conv2d_12" (9 * 256)  256 256
+  t1 <- loadLayer st "conv2d_transpose_1" 256 (4 * 128) 128
+  c13 <- loadLayer st "conv2d_13" (9 * 256)  128 128
+  c14 <- loadLayer st "conv2d_14" (9 * 128)  128 128
+  t2 <- loadLayer st "conv2d_transpose_2" 128 (4 * 128) 128
+  c15 <- loadLayer st "conv2d_15" (9 * 256)  64  64
+  c16 <- loadLayer st "conv2d_16" (9 * 64)   64  64
+  t3 <- loadLayer st "conv2d_transpose_3" 64 (4 * 64) 64
+  c17 <- loadLayer st "conv2d_17" (9 * 128)  32  32
+  c18 <- loadLayer st "conv2d_18" (9 * 32)   32  32
+  t4 <- loadLayer st "conv2d_transpose_4" 32 (4 * 32) 32
+  c19 <- loadLayer st "conv2d_19" (9 * 64)   16  16
+  c20 <- loadLayer st "conv2d_20" (9 * 16)   16  16
+  t5 <- loadLayer st "conv2d_transpose_5" 16 (4 * 16) 16
+  c21 <- loadLayer st "conv2d_21" (9 * 32)   16  16
+  c22 <- loadLayer st "conv2d_22" (9 * 16)   16  16
+  c23 <- loadLayer st "conv2d_23" 16 1 1
+  pure (MkUnetWeights
+    c1.kernel c1.bias c2.kernel c2.bias c3.kernel c3.bias c4.kernel c4.bias c5.kernel c5.bias c6.kernel c6.bias
+    c7.kernel c7.bias c8.kernel c8.bias c9.kernel c9.bias c10.kernel c10.bias c11.kernel c11.bias c12.kernel c12.bias
+    t1.kernel t1.bias c13.kernel c13.bias c14.kernel c14.bias
+    t2.kernel t2.bias c15.kernel c15.bias c16.kernel c16.bias
+    t3.kernel t3.bias c17.kernel c17.bias c18.kernel c18.bias
+    t4.kernel t4.bias c19.kernel c19.bias c20.kernel c20.bias
+    t5.kernel t5.bias c21.kernel c21.bias c22.kernel c22.bias
+    c23.kernel c23.bias)
 
 ------------------------------------------------------------------------------
 -- Intermediate activation statistics & debugging tap
