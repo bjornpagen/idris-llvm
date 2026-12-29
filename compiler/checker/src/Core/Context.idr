@@ -61,13 +61,14 @@ decode gam kept entry = either id snd <$> readBinding gam kept entry
 initSize : Int
 initSize = 10000
 
-initCtxtS : Ref Interned Idents -> TimeTracer -> Int -> Core Context
-initCtxtS ids work s
+initCtxtS : Ref Interned Idents -> TimeTracer -> Int -> Bits64 -> Core Context
+initCtxtS ids work s worldSeq
     = do aref <- coreLift (Array.World.new s)
          resolving <- coreLift (Array.World.new 64)
          unimporting <- coreLift (newIORef noneUnimported)
          next <- coreLift (newIORef 0)
-         w <- coreLift newContextWorld
+         nextRev <- coreLift (newIORef 0)
+         w <- coreLift (newContextWorld worldSeq)
          pure $ MkContext
             { firstEntry = 0
             , nextEntry = next
@@ -88,12 +89,12 @@ initCtxtS ids work s
             , holders = empty
             , readLog = Nothing
             , world = w
-            , contextRev = 0
+            , nextWriteRev = nextRev
             , slotRevs = empty
             }
 
-initCtxt : Ref Interned Idents -> TimeTracer -> Core Context
-initCtxt ids work = initCtxtS ids work initSize
+initCtxt : Ref Interned Idents -> TimeTracer -> Bits64 -> Core Context
+initCtxt ids work worldSeq = initCtxtS ids work initSize worldSeq
 
 addPossible : PossibleName ->
               UserNameMap (List PossibleName) -> UserNameMap (List PossibleName)
@@ -161,15 +162,22 @@ export
 slotRevision : Int -> Context -> Int
 slotRevision idx ctxt = fromMaybe 0 (IntMap.lookup idx ctxt.slotRevs)
 
+freshWriteRev : Context -> Core Int
+freshWriteRev ctxt = do
+  rev <- coreLift (readIORef ctxt.nextWriteRev)
+  let rev' = rev + 1
+  coreLift (writeIORef ctxt.nextWriteRev rev')
+  pure rev'
+
 addEntry : Name -> ContextEntry -> Context -> Core (Int, Context)
 addEntry n entry ctxt_in
     = do (idx, ctxt) <- getPosition n ctxt_in
-         let rev = ctxt.contextRev + 1
-             revs' = IntMap.insert idx rev ctxt.slotRevs
+         rev <- freshWriteRev ctxt
+         let revs' = IntMap.insert idx rev ctxt.slotRevs
          if branchDepth ctxt == 0
             then do setEntry ctxt idx entry
-                    pure (idx, { contextRev := rev, slotRevs := revs' } ctxt)
-            else pure (idx, { staging $= insert idx entry, contextRev := rev, slotRevs := revs' } ctxt)
+                    pure (idx, { slotRevs := revs' } ctxt)
+            else pure (idx, { staging $= insert idx entry, slotRevs := revs' } ctxt)
 
 returnDef : LookupScope -> GlobalDef -> Maybe GlobalDef
 returnDef ReturnsEvery def = Just def
@@ -437,10 +445,10 @@ lookupHiddenCtxtName : Name -> Context -> Core (List (Name, Int, GlobalDef))
 lookupHiddenCtxtName = lookupCtxtName' FindsHidden
 
 hideName : Name -> Context -> Context
-hideName n ctxt = { hidden $= insert n (), contextRev $= (+ 1) } ctxt
+hideName n ctxt = { hidden $= insert n () } ctxt
 
 unhideName : Name -> Context -> Context
-unhideName n ctxt = { hidden $= delete n, contextRev $= (+ 1) } ctxt
+unhideName n ctxt = { hidden $= delete n } ctxt
 
 branchCtxt : Context -> Core Context
 branchCtxt ctxt = pure ({ branchDepth $= (+ 1) } ctxt)
@@ -1099,6 +1107,8 @@ record ModuleFiles where
   -- The key of each module this snapshot verified or made, or `Nothing`
   -- until it has. All it imports have the keys its file records.
   settled : IntMap (Maybe Digest)
+  -- Monotonic per-session world counter passed to `newContextWorld`.
+  nextWorld : Bits64
 
 %prefix_record_projections on
 
@@ -1160,7 +1170,10 @@ data Ctxt : Type where
 ||| what the session found of the modules' files, and of the work it did.
 initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> TimeTracer -> Core Defs
 initDefsWith ids files work
-    = do gam <- initCtxt ids work
+    = do mf <- get Files @{files}
+         let wseq = mf.nextWorld + 1
+         put Files @{files} ({ nextWorld := wseq } mf)
+         gam <- initCtxt ids work wseq
          opts <- defaults
          pure $ MkDefs
            { gamma = gam
@@ -1192,7 +1205,7 @@ export
 initDefs : {default TracerOff tracer : TimeTracer} -> Core Defs
 initDefs {tracer}
     = do ids <- newRef Interned !(coreLift seededSession)
-         files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty)
+         files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty 0)
          initDefsWith ids files tracer
 
 ||| A module's number in the session: the one it was given when the session
@@ -1338,7 +1351,7 @@ addContextAlias alias full
                                             Nothing => False
                                             Just ps => any (\p => p.spelled == alias && p.named == full && p.position == idx) ps
          unless already $
-           put Ctxt ({ gamma := { possibles $= addPossible (MkPossibleName alias full idx), contextRev $= (+ 1) } gam } defs)
+           put Ctxt ({ gamma := { possibles $= addPossible (MkPossibleName alias full idx) } gam } defs)
 
 export
 addBuiltin : {arity : _} ->
@@ -1392,7 +1405,6 @@ writeUpdatedBinding n binding True = ignore $ writeEntry n (Decoded binding)
 writeUpdatedBinding n binding False
     = do defs <- get Ctxt
          coreLift (modifyIORef defs.gamma.unimported { definitions $= NameMap.insert n (Decoded binding) })
-         update Ctxt { gamma->contextRev $= (+ 1) }
 
 export
 updateDef : {auto c : Ref Ctxt Defs} ->
@@ -1700,14 +1712,10 @@ addHintFor fc tyn_in hintn_in direct loading
                        Nothing => []
          if loading
             then put Ctxt
-                     ({ typeHints $= insert tyn ((hintn, direct) :: hs)
-                      , gamma->contextRev $= (+ 1)
-                      } defs)
+                     ({ typeHints $= insert tyn ((hintn, direct) :: hs) } defs)
             else put Ctxt
                      ({ typeHints $= insert tyn ((hintn, direct) :: hs),
-                        saveTypeHints $= ((tyn, hintn, direct) :: )
-                      , gamma->contextRev $= (+ 1)
-                      } defs)
+                        saveTypeHints $= ((tyn, hintn, direct) :: ) } defs)
 
 export
 addGlobalHint : {auto c : Ref Ctxt Defs} ->
@@ -1715,16 +1723,14 @@ addGlobalHint : {auto c : Ref Ctxt Defs} ->
 addGlobalHint hintn_in isdef
     = do hintn <- toResolvedNames hintn_in
          update Ctxt { autoHints $= insert hintn isdef,
-                       saveAutoHints $= ((hintn, isdef) ::),
-                       gamma->contextRev $= (+ 1) }
+                       saveAutoHints $= ((hintn, isdef) ::) }
 
 export
 addLocalHint : {auto c : Ref Ctxt Defs} ->
                Name -> Core ()
 addLocalHint hintn_in
     = do hintn <- toResolvedNames hintn_in
-         update Ctxt { localHints $= insert hintn (),
-                       gamma->contextRev $= (+ 1) }
+         update Ctxt { localHints $= insert hintn () }
 
 ||| Run an action with a fresh read ledger, restoring any previous ledger on
 ||| both success and failure, and replaying captured reads into any enclosing

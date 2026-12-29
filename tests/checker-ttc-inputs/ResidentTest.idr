@@ -505,20 +505,41 @@ main = do
   b2 <- await svcAdv vAdv 0
   require (b2.coverage == CovExpandedIncompleteGraph) "body=5 under stable signature did not invalidate proof"
   _ <- ok (release svcAdv vAdv 6001)
-  -- (vii) Two-worker disjoint-write union cycle refused by A1's Core.Unify.validateGroupDelta
+  -- (vii) Two-worker disjoint-write union cycle refused via admitSolution + validateTicketGroup/commitTicketGroup
   runCore $ do
     c <- newRef Ctxt !initDefs
     u <- newRef UST initUState
     na <- intern "cycA"
     nb <- intern "cycB"
     let tyNat = PrimVal EmptyFC (PrT IntegerType)
-    (ia, _) <- newMeta EmptyFC top Env.empty (MN na 0) tyNat (Hole 0 Inference) True
-    (ib, _) <- newMeta EmptyFC top Env.empty (MN nb 0) tyNat (Hole 0 Inference) True
+    (ia, tmA) <- newMeta EmptyFC top Env.empty (MN na 0) tyNat (Hole 0 Inference) True
+    (ib, tmB) <- newMeta EmptyFC top Env.empty (MN nb 0) tyNat (Hole 0 Inference) True
     ep <- currentEpoch
-    let d1 = MkSolutionDelta ia [ib] [ib] [] False
-        d2 = MkSolutionDelta ib [ia] [ia] [] False
-    Left _ <- validateGroupDelta (MkGroupDelta ep [d1, d2])
-      | Right () => coreLift (die "FAIL(resident): two-worker union cycle was admitted!")
+    let revA0 = slotRevision ia (gamma !(get Ctxt))
+        revB0 = slotRevision ib (gamma !(get Ctxt))
+    Admitted tA <- admitSolution Env.empty tmA tmB
+      | Rejected msg => coreLift (die ("FAIL(resident): cycA := cycB should admit individually: " ++ msg))
+    Admitted tB <- admitSolution Env.empty tmB tmA
+      | Rejected msg => coreLift (die ("FAIL(resident): cycB := cycA should admit individually: " ++ msg))
+    Left _ <- validateTicketGroup Nothing [tA, tB]
+      | Right () => coreLift (die "FAIL(resident): two-worker union cycle passed validateTicketGroup!")
+    Left _ <- commitTicketGroup Nothing [tA, tB]
+      | Right () => coreLift (die "FAIL(resident): two-worker union cycle committed!")
+    let gAfterCyc = gamma !(get Ctxt)
+    epAfterCyc <- currentEpoch
+    unless (epAfterCyc == ep
+            && slotRevision ia gAfterCyc == revA0
+            && slotRevision ib gAfterCyc == revB0) $
+      coreLift (die "FAIL(resident): refused union cycle mutated epoch or slot revisions!")
+    Just gdA <- lookupCtxtExactById ia gAfterCyc
+      | Nothing => coreLift (die "FAIL(resident): cycA missing after refused union cycle!")
+    Just gdB <- lookupCtxtExactById ib gAfterCyc
+      | Nothing => coreLift (die "FAIL(resident): cycB missing after refused union cycle!")
+    case (gdA.definition, gdB.definition) of
+         (Hole 0 Inference, Hole 0 Inference) => pure ()
+         _ => coreLift (die "FAIL(resident): refused union cycle altered hole definitions!")
+    discardTicket tA
+    discardTicket tB
     -- (viii) World-bound ReadCertificate, TargetWitness, and publishDeclGroup validation
     let modNS = nsOf [!(intern "ReadTest")]
         nmMiss = NS modNS (UN (Basic !(intern "ghost")))
@@ -605,6 +626,59 @@ main = do
     addHintFor EmptyFC nmHintTgt nmHintVal True False
     Left _ <- publishDeclGroup certHint []
       | Right () => coreLift (die "FAIL(resident): invalidated hint read was admitted!")
+    -- Sibling-branch rollback collision regression (HQ 05:50 trial-62eef931.PpbD5X3n):
+    -- Restoring base and writing String to the same slot in Trial B must mint a
+    -- new non-recycled slot revision (with unchanged UST.epoch) so Trial A's
+    -- Integer TargetWitness and ReadCertificate are both refused, while an
+    -- untouched sibling slot defined before `base` remains valid.
+    let nmRoll = NS modNS (UN (Basic !(intern "rollTrial")))
+        nmKeep = NS modNS (UN (Basic !(intern "keepStable")))
+        mkRollDef : PrimType -> Name -> GlobalDef
+        mkRollDef pt n = newDef EmptyFC n top [] (PrimVal EmptyFC (PrT pt)) defaulted (Hole 0 Inference)
+    idKeep <- addDef nmKeep (mkRollDef IntegerType nmKeep)
+    _ <- addDef nmRoll (mkRollDef IntegerType nmRoll)
+    Just (twKeep, _) <- captureTarget idKeep (gamma !(get Ctxt))
+      | Nothing => coreLift (die "FAIL(resident): captureTarget idKeep returned Nothing")
+    (_, certKeep) <- withReadCert (lookupCtxtExact nmKeep (gamma !(get Ctxt)))
+    baseRoll <- branch
+    epRollA <- currentEpoch
+    idRollA <- addDef nmRoll (mkRollDef IntegerType nmRoll)
+    defsRollA <- get Ctxt
+    let revRollA = slotRevision idRollA defsRollA.gamma
+    Just (twRollA, _) <- captureTarget idRollA defsRollA.gamma
+      | Nothing => coreLift (die "FAIL(resident): captureTarget idRollA returned Nothing")
+    (Just _, certRollA) <- withReadCert (lookupCtxtExact nmRoll (gamma !(get Ctxt)))
+      | _ => coreLift (die "FAIL(resident): missing read for Trial A rollTrial")
+    Right _ <- verifyTarget twRollA defsRollA.gamma
+      | Left msg => coreLift (die ("FAIL(resident): fresh Trial A target refused: " ++ msg))
+    Right () <- validateReadCert defsRollA certRollA
+      | Left msg => coreLift (die ("FAIL(resident): fresh Trial A cert refused: " ++ msg))
+    _ <- addDef nmRoll (mkRollDef StringType nmRoll)
+    defsRollLater <- get Ctxt
+    Left _ <- verifyTarget twRollA defsRollLater.gamma
+      | Right _ => coreLift (die "FAIL(resident): later write accepted Trial A target!")
+    Left _ <- validateReadCert defsRollLater certRollA
+      | Right () => coreLift (die "FAIL(resident): later write accepted Trial A cert!")
+    put Ctxt baseRoll
+    _ <- branch
+    idRollB <- addDef nmRoll (mkRollDef StringType nmRoll)
+    epRollB <- currentEpoch
+    defsRollB <- get Ctxt
+    let revRollB = slotRevision idRollB defsRollB.gamma
+    unless (idRollA == idRollB && epRollA == epRollB) $
+      coreLift (die "FAIL(resident): expected same slot ID and unchanged UST.epoch across rollback trial")
+    unless (revRollA /= revRollB) $
+      coreLift (die "FAIL(resident): rollback recycled slot write revision!")
+    Left _ <- verifyTarget twRollA defsRollB.gamma
+      | Right _ => coreLift (die "FAIL(resident): rollback collision accepted Trial A target!")
+    Left _ <- validateReadCert defsRollB certRollA
+      | Right () => coreLift (die "FAIL(resident): rollback collision accepted Trial A cert!")
+    Left _ <- publishDeclGroup certRollA []
+      | Right () => coreLift (die "FAIL(resident): rollback collision published Trial A cert!")
+    Right _ <- verifyTarget twKeep defsRollB.gamma
+      | Left msg => coreLift (die ("FAIL(resident): untouched sibling target invalidated across rollback: " ++ msg))
+    Right () <- validateReadCert defsRollB certKeep
+      | Left msg => coreLift (die ("FAIL(resident): untouched sibling cert invalidated across rollback: " ++ msg))
     pure ()
 
   -- 9. Release views WITH live sole and shared in-flight waiters -> must reclaim waiters immediately!

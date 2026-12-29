@@ -33,6 +33,8 @@ import Array.World
 import Libraries.Data.VarSet
 import Libraries.Utils.Binary
 
+import System.Clock
+
 %default total
 
 public export
@@ -564,24 +566,37 @@ unimportedEntry n u = lookup n u.definitions
 
 ||| Opaque runtime identity of one initialized `Context` world (`initCtxtS`).
 ||| Preserved across `branch`/`commit`/rollback inside one world; strictly
-||| distinct across any two independently initialized worlds.
+||| distinct across any two independently initialized worlds. Immutable
+||| `(birthNs, worldSeq)` distinguishes worlds with zero shared mutation; the
+||| `IORef Int` tie-breaker (`0 -> 1 -> 0`) is only entered if both immutable
+||| coordinates match and fails closed (`False`) if already held by an
+||| overlapping compare.
 export
 data ContextWorld : Type where
-  MkContextWorld : IORef Bool -> ContextWorld
+  MkContextWorld : (birthNs : Integer) -> (worldSeq : Bits64) -> (cell : IORef Int) -> ContextWorld
 
 export
-newContextWorld : IO ContextWorld
-newContextWorld = MkContextWorld <$> newIORef False
+newContextWorld : Bits64 -> IO ContextWorld
+newContextWorld worldSeq = do
+  t <- clockTime Monotonic
+  let birthNs = seconds t * 1000000000 + nanoseconds t
+  cell <- newIORef 0
+  pure (MkContextWorld birthNs worldSeq cell)
 
 export
 sameContextWorldIO : ContextWorld -> ContextWorld -> IO Bool
-sameContextWorldIO (MkContextWorld r₁) (MkContextWorld r₂) = do
-  prev <- readIORef r₁
-  let probe = not prev
-  writeIORef r₁ probe
-  seen <- readIORef r₂
-  writeIORef r₁ prev
-  pure (seen == probe)
+sameContextWorldIO (MkContextWorld ns₁ seq₁ r₁) (MkContextWorld ns₂ seq₂ r₂) =
+  if ns₁ /= ns₂ || seq₁ /= seq₂
+     then pure False
+     else do
+       st <- readIORef r₁
+       if st /= 0
+          then pure False
+          else do
+            writeIORef r₁ 1
+            seen <- readIORef r₂
+            writeIORef r₁ 0
+            pure (seen == 1)
 
 ||| Exact positive or negative query observation recorded during checking of a
 ||| declaration group against one immutable base context.
@@ -666,9 +681,12 @@ record Context where
     readLog : Maybe (IORef ReadLedger)
     -- Opaque heap identity of this context world (preserved across branches of one world).
     world : ContextWorld
-    -- Pure monotonic revision bumped on every semantic context write (rolls back with `Context`).
-    contextRev : Int
-    -- Per-slot pure revision of the last semantic write to each entry (rolls back with `Context`).
+    -- Monotonic non-recycled write revision generator shared across branches and
+    -- rollbacks (like `nextEntry`), so sibling trials writing the same slot
+    -- never reuse a revision.
+    nextWriteRev : IORef Int
+    -- Per-slot revision of the last semantic write to each entry (rolls back
+    -- with `Context`, so untouched slots remain reusable across branches).
     slotRevs : IntMap Int
 
 %name Context gam
