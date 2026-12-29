@@ -847,9 +847,8 @@ exercise = do
   require "21d ?h closed on refusal" !(isCurrentHole hDepId)
   -- 21e. Positive control: restore dep : Int, admit with ReadCertificate, commit atomically.
   ignore $ addDef depRef depIntDef
-  (tOk, certOk) <- withReadCert $ do
-    defsE <- get Ctxt
-    ignore $ lookupCtxtExact depRef (gamma defsE)
+  (tOk, certOk) <- withReadCert $ \defsE => do
+    ignore $ lookupCtxtExact depRef defsE.gamma
     admitSolution Env.empty hDepTm (Ref EmptyFC Func depRef)
   Admitted tOblOk <- pure tOk
     | Rejected msg => throw (InternalError ("21e re-admit failed: " ++ msg))

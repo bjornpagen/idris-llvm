@@ -1842,7 +1842,7 @@ mutual
                                        PMDef (MkPMDefInfo (SolvedHole num) _) _ _ => num
                                        Guess _ envb _ => envb
                                        _ => fromMaybe 0 (IntMap.lookup mref ust.ambientVars)
-              (checkRes, rawCert) <- withReadCert $ do
+              (checkRes, rawCert) <- withReadCert $ \_ => do
                 deps <- unknownsOf SolutionGraph rhs
                 if isJust (IntMap.lookup mref deps)
                    then pure (Left "Cyclic metavariable solution")
