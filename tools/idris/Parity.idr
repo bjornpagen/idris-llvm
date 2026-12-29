@@ -129,3 +129,10 @@ run [runDir] = checkRun runDir
 run _ = do
   ignore (fPutStrLn stderr "usage: parity-check RUN_DIR | --self-test")
   pure False
+
+covering
+main : IO ()
+main = do
+  _ :: args <- getArgs | [] => exitFailure
+  True <- run args | False => exitFailure
+  pure ()

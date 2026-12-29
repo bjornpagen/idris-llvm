@@ -33,6 +33,7 @@ RustRtToolchainInfo = provider(
     fields = {
         "rustc": "File",
         "cargo": "File",
+        "cargo_home_marker": "File: cargo/.bazel-cargo-home (dirname gives CARGO_HOME)",
         "host_triple": "str",
         "rustc_commit": "str",
         "cargo_lock_sha256": "str",
@@ -139,8 +140,9 @@ def _local_toolchain_repo_impl(rctx):
     commit_path = rctx.path(rctx.attr.rustc_commit)
     rctx.watch(commit_path)
     want_rustc = rctx.read(commit_path).strip()
-    if st_rust.get("rustc_commit") != want_rustc:
-        fail("stale rust pin (%r != %r); run `tools/bootstrap.sh rust`" % (st_rust.get("rustc_commit"), want_rustc))
+    got_rustc = st_rust.get("rustc_revision") or st_rust.get("rustc_commit")
+    if got_rustc != want_rustc:
+        fail("stale rust pin (%r != %r); run `tools/bootstrap.sh rust`" % (got_rustc, want_rustc))
     cargo_lock_path = rctx.path(rctx.attr.rust_cargo_lock)
     rctx.watch(cargo_lock_path)
 
@@ -192,6 +194,7 @@ def _local_toolchain_repo_impl(rctx):
     # Materialize CoW physical copies with zero symlinks.
     for sub in ["llvm", "sysroot", "snmalloc", "simdutf", "chez", "idris2", "rustup", "cargo"]:
         _physical_copy(rctx, tc.get_child(sub), rctx.path(sub), is_darwin)
+    rctx.file("cargo/.bazel-cargo-home", "ok\n")
 
     rctx.file(
         "BUILD.bazel",
@@ -245,6 +248,7 @@ rust_rt_toolchain_def(
     name = "rust_rt_toolchain_impl",
     rustc = "rustup/bin/rustc",
     cargo = "rustup/bin/cargo",
+    cargo_home_marker = "cargo/.bazel-cargo-home",
     host_triple = "{rust_host}",
     rustc_commit = "{rustc_commit}",
     cargo_lock_sha256 = "{cargo_lock_sha}",
@@ -387,6 +391,7 @@ def _rust_rt_toolchain_def_impl(ctx):
         rust = RustRtToolchainInfo(
             rustc = ctx.file.rustc,
             cargo = ctx.file.cargo,
+            cargo_home_marker = ctx.file.cargo_home_marker,
             host_triple = ctx.attr.host_triple,
             rustc_commit = ctx.attr.rustc_commit,
             cargo_lock_sha256 = ctx.attr.cargo_lock_sha256,
@@ -399,6 +404,7 @@ rust_rt_toolchain_def = rule(
     attrs = {
         "rustc": attr.label(mandatory = True, allow_single_file = True),
         "cargo": attr.label(mandatory = True, allow_single_file = True),
+        "cargo_home_marker": attr.label(mandatory = True, allow_single_file = True),
         "host_triple": attr.string(mandatory = True),
         "rustc_commit": attr.string(mandatory = True),
         "cargo_lock_sha256": attr.string(mandatory = True),

@@ -47,21 +47,38 @@ invoke args = do
   0 <- pclose child | code => die ("command failed (" ++ show code ++ "): " ++ cmd)
   pure ()
 
+buildDeps : Target -> List String -> String -> String -> String -> String -> String -> String -> String -> IO ()
+buildDeps t prefixCmd clangxx ar srcDir snSrc utfSrc objDir outArchive = do
+  let snObj = objDir ++ "/Snmalloc.cc.o"
+      siObj = objDir ++ "/Simd.cc.o"
+      utObj = objDir ++ "/simdutf.cpp.o"
+      remap = ["-ffile-prefix-map=" ++ snSrc ++ "=snmalloc",
+               "-ffile-prefix-map=" ++ utfSrc ++ "=simdutf",
+               "-ffile-prefix-map=" ++ srcDir ++ "=runtime-libs"]
+      cxx = prefixCmd ++ [clangxx, "--target=" ++ t.triple, "-std=c++26",
+             "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-c"] ++ remap ++ nativeFlags t.platform
+      simd = cxx ++ ["-isystem", utfSrc ++ "/include", "-isystem", utfSrc ++ "/src"] ++ simdutf t.platform
+  invoke (cxx ++ warnings ++ snmalloc t ++ ["-isystem", snSrc ++ "/src",
+          srcDir ++ "/Snmalloc.cc", "-o", snObj])
+  invoke (simd ++ warnings ++ [srcDir ++ "/Simd.cc", "-o", siObj])
+  invoke (simd ++ [utfSrc ++ "/src/simdutf.cpp", "-o", utObj])
+  invoke [ar, "rcsD", outArchive, snObj, siObj, utObj]
+
 covering
 main : IO ()
 main = do
-  [_,src,tc,ccache] <- getArgs | _ => die "usage: dependencies SOURCES TOOLCHAIN CCACHE"
-  t <- target tc
-  let llvm = tc ++ "/llvm/bin/"
-      utf = tc ++ "/simdutf/src"
-      remap = ["-ffile-prefix-map=" ++ tc ++ "/snmalloc/src=snmalloc",
-               "-ffile-prefix-map=" ++ utf ++ "=simdutf",
-               "-ffile-prefix-map=" ++ src ++ "=runtime-libs"]
-      cxx = [ccache, llvm ++ "clang++", "--target=" ++ t.triple, "-std=c++26",
-             "-fno-exceptions","-fno-rtti","-fno-threadsafe-statics","-c"] ++ remap ++ nativeFlags t.platform
-      simd = cxx ++ ["-isystem", utf ++ "/include", "-isystem", utf ++ "/src"] ++ simdutf t.platform
-  invoke (cxx ++ warnings ++ snmalloc t ++ ["-isystem",tc ++ "/snmalloc/src/src",
-          src ++ "/Snmalloc.cc","-o","Snmalloc.cc.o"])
-  invoke (simd ++ warnings ++ [src ++ "/Simd.cc","-o","Simd.cc.o"])
-  invoke (simd ++ [utf ++ "/src/simdutf.cpp","-o","simdutf.cpp.o"])
-  invoke [llvm ++ "llvm-ar","rcs","libidris_deps.a","Snmalloc.cc.o","Simd.cc.o","simdutf.cpp.o"]
+  args <- getArgs
+  case args of
+    [_, src, tc, ccache] => do
+      t <- target tc
+      let llvm = tc ++ "/llvm/bin/"
+      buildDeps t [ccache] (llvm ++ "clang++") (llvm ++ "llvm-ar") src
+        (tc ++ "/snmalloc/src") (tc ++ "/simdutf/src") "." "libidris_deps.a"
+    [_, "--explicit", triple, page, clangxx, ar, srcDir, snSrc, utfSrc, outArchive] => do
+      t <- mkTarget triple page
+      let work = outArchive ++ ".work"
+      invoke ["rm", "-rf", work]
+      invoke ["mkdir", "-p", work]
+      buildDeps t [] clangxx ar srcDir snSrc utfSrc work outArchive
+      invoke ["rm", "-rf", work]
+    _ => die "usage: dependencies SOURCES TOOLCHAIN CCACHE | --explicit TRIPLE PAGE CLANGXX AR SRC SNMALLOC SIMDUTF OUT"

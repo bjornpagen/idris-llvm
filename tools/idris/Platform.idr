@@ -37,6 +37,7 @@ nativeFlags p =
     embedded (Apple _) = ["-fembed-bitcode=all"]
     embedded _ = ["-fPIC","-flto=full","-ffat-lto-objects","-ffunction-sections","-fdata-sections"]
 
+public export
 select : String -> String -> Maybe Platform
 select arch page = case (forget (split (== '-') arch),page) of
   (["arm64","apple",os],"16384") =>
@@ -49,6 +50,13 @@ select arch page = case (forget (split (== '-') arch),page) of
 
 export
 covering
+mkTarget : String -> String -> IO Target
+mkTarget arch page = do
+  Just p <- pure (select arch page) | _ => die ("unsupported target " ++ arch ++ "/" ++ page)
+  pure (MkTarget p arch page)
+
+export
+covering
 target : String -> IO Target
 target toolchain = do
   let path = toolchain ++ "/llvm/provenance.json"
@@ -56,5 +64,4 @@ target toolchain = do
   Just (JObject fields) <- pure (Language.JSON.parse raw) | _ => die ("invalid " ++ path)
   Just (JString arch) <- pure (lookup "triple" fields) | _ => die ("no triple in " ++ path)
   Just (JString page) <- pure (lookup "page_size" fields) | _ => die ("no page_size in " ++ path)
-  Just p <- pure (select arch page) | _ => die ("unsupported target " ++ arch ++ "/" ++ page)
-  pure (MkTarget p arch page)
+  mkTarget arch page

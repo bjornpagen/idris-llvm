@@ -6,9 +6,9 @@ package(default_visibility = ["//visibility:public"])
 
 genrule(
     name = "active_ttc_version",
-    srcs = ["src/Core/Identity.idr"],
+    srcs = ["idris-llvm-checker.ipkg"] + glob(["src/**/*.idr"]),
     outs = ["active_ttc_version.txt"],
-    cmd = "grep -oE '0x[0-9a-fA-F]+' $< | head -n 1 > $@ && test -s $@",
+    cmd = "h=$$(command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo 'shasum -a 256'); d=$$(LC_ALL=C $$h $(SRCS) | LC_ALL=C sort | $$h | awk '{print substr($$1,1,15)}'); printf '0x%s\\n' \"$$d\" > $@",
 )
 
 idris_library(
@@ -20,4 +20,5 @@ idris_library(
     srcs = glob(["src/**/*.idr"]),
     deps = ["//bazel/stdlib:base"],
     compiler_mode = "seed",
+    ttc_version_file = ":active_ttc_version",
 )

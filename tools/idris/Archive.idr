@@ -99,33 +99,41 @@ globals row = case words row of
 
 export
 covering
+toolWith : Maybe String -> String -> String -> List String -> IO String
+toolWith mTimeout llvmBin name args = do
+  let prefixArgs = maybe [] (\t => [t, "60"]) mTimeout
+  (out, 0) <- System.Escaped.run (prefixArgs ++ ["env", "LC_ALL=C", llvmBin ++ "/" ++ name] ++ args)
+    | (text, status) => die (name ++ " exited " ++ show status ++ ": " ++ unwords args ++ "\n" ++ text)
+  pure out
+
+export
+covering
 tool : String -> List String -> IO String
 tool name args = do
   Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
   Just timeout <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "missing IDRIS_LLVM_TIMEOUT"
-  (out, 0) <- System.Escaped.run ([timeout, "60", "env", "LC_ALL=C", root ++ "/.toolchain/llvm/bin/" ++ name] ++ args)
-    | (text, status) => die (name ++ " exited " ++ show status ++ ": " ++ unwords args ++ "\n" ++ text)
-  pure out
+  toolWith (Just timeout) (root ++ "/.toolchain/llvm/bin") name args
 
 -- What is wrong with the files in one runtime directory. Programs link the
 -- machine code of a library's members, and release programs also link the
 -- module idris_rt.thin.o in place of the member compiled from it.
 export
 covering
-faults : Platform -> String -> IO (List String)
-faults p dir = do
-  let thin = dir ++ "/idris_rt.thin.o"
-  inline <- symbols p <$> tool "llvm-nm" ["--print-file-name", thin]
-  early <- mapMaybe globals . lines <$> tool "opt" ["-S", thin, "-o", "-"]
-  (own, release) <- library Release inline
-  (_, checked) <- library Checked []
+faultsWith : Maybe String -> String -> Platform -> String -> IO (List String)
+faultsWith mTimeout llvmBin p dir = do
+  let runTool = toolWith mTimeout llvmBin
+      thin = dir ++ "/idris_rt.thin.o"
+  inline <- symbols p <$> runTool "llvm-nm" ["--print-file-name", thin]
+  early <- mapMaybe globals . lines <$> runTool "opt" ["-S", thin, "-o", "-"]
+  (own, release) <- library runTool Release inline
+  (_, checked) <- library runTool Checked []
   let core = names visible (filter (isInfixOf ":idris_rt.o: " . (.row)) own)
       stale = Set.toList (difference core (names visible inline))
       wasm = dir ++ "/wasm64-unknown-unknown/libidris_rt.a"
   wasmFaults <- if !(exists wasm)
                   then do
-                    wListed <- lines <$> tool "llvm-ar" ["t", wasm]
-                    wHeaders <- lines <$> tool "llvm-objdump" ["--section-headers", wasm]
+                    wListed <- lines <$> runTool "llvm-ar" ["t", wasm]
+                    wHeaders <- lines <$> runTool "llvm-objdump" ["--section-headers", wasm]
                     let badHdr = filter (\r => isInfixOf "file format " r && not (isInfixOf "wasm" (toLower r))) wHeaders
                     pure (map ((wasm ++ ": ") ++)
                       ((if null wListed then ["empty archive"] else []) ++ badHdr))
@@ -133,12 +141,12 @@ faults p dir = do
   pure (release ++ checked ++ wasmFaults ++ map ("idris_rt.thin.o: " ++) (early ++ map ("no " ++) stale))
   where
     covering
-    library : Build -> List Symbol -> IO (List Symbol, List String)
-    library build inline = do
+    library : (String -> List String -> IO String) -> Build -> List Symbol -> IO (List Symbol, List String)
+    library runTool build inline = do
       let path = dir ++ "/libidris_rt" ++ suffix build ++ ".a"
-      listed <- lines <$> tool "llvm-ar" ["t", path]
-      own <- symbols p <$> tool "llvm-nm" ["--no-llvm-bc", "--print-file-name", path]
-      headers <- lines <$> tool "llvm-objdump" ["--section-headers", path]
+      listed <- lines <$> runTool "llvm-ar" ["t", path]
+      own <- symbols p <$> runTool "llvm-nm" ["--no-llvm-bc", "--print-file-name", path]
+      headers <- lines <$> runTool "llvm-objdump" ["--section-headers", path]
       let linked = own ++ inline
           asked = union (Set.fromList (requested build)) (names undefined linked)
           missing = filter ours (Set.toList (difference asked (names visible own)))
@@ -149,12 +157,41 @@ faults p dir = do
 
 export
 covering
-check : List String -> IO Bool
-check ["wrapper", path] = do
+faults : Platform -> String -> IO (List String)
+faults p dir = do
   Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
-  let dir = pack (reverse (drop 1 (dropWhile (/= '/') (reverse (unpack path)))))
-  found <- faults !((.platform) <$> target (root ++ "/.toolchain")) dir
+  Just timeout <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "missing IDRIS_LLVM_TIMEOUT"
+  faultsWith (Just timeout) (root ++ "/.toolchain/llvm/bin") p dir
+
+reportFaults : String -> List String -> IO Bool
+reportFaults dir found = do
   when (null found) (putStrLn (dir ++ ": runtime libraries checked"))
   traverse_ (putStrLn . ("invalid runtime: " ++)) found
   pure (null found)
-check _ = do putStrLn "archive-check wrapper RUNTIME_DIR/libidris_rt.a"; pure False
+
+dirOfArchive : String -> String
+dirOfArchive path = pack (reverse (drop 1 (dropWhile (/= '/') (reverse (unpack path)))))
+
+export
+covering
+check : List String -> IO Bool
+check ["wrapper", path] = do
+  Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
+  let dir = dirOfArchive path
+  found <- faults !((.platform) <$> target (root ++ "/.toolchain")) dir
+  reportFaults dir found
+check ["--explicit", llvmBin, triple, page, path] = do
+  t <- mkTarget triple page
+  let dir = dirOfArchive path
+  found <- faultsWith Nothing llvmBin t.platform dir
+  reportFaults dir found
+check _ = do
+  putStrLn "archive-check wrapper RUNTIME_DIR/libidris_rt.a | --explicit LLVM_BIN TRIPLE PAGE ARCHIVE"
+  pure False
+
+covering
+main : IO ()
+main = do
+  _ :: args <- getArgs | [] => exitFailure
+  True <- check args | False => exitFailure
+  pure ()

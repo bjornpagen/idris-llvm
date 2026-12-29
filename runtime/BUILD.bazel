@@ -16,5 +16,5 @@ idris_native_runtime(
     link_check_c = "link_check.c",
     stack_sh = "rust/reactor/stack.sh",
     deps_archive = "//tools/runtime-libs:idris_deps",
-    archive_oracle = "//tools/idris:archive_oracle",
+    runtime_builder = "//tools/idris:runtime_builder",
 )

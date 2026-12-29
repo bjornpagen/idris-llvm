@@ -106,19 +106,22 @@ def _idris_library_impl(ctx):
     copy_fn = _copy_preserving_rel_script("SRC_BASE", "WORK/pkg")
     if mode == "seed":
         run_cmd = (
+            'if [ -n "$TTC_VER_FILE" ] && [ -f "$WORK/pkg/src/Core/Identity.idr" ]; then\n' +
+            '  printf "ttcVersion = %s\\n" "$(cat "$TTC_VER_FILE")" >> "$WORK/pkg/src/Core/Identity.idr"\n' +
+            'fi\n' +
             'export CHEZ="$SCHEME" IDRIS2_PREFIX="$OUT" IDRIS2_PACKAGE_PATH="$PKG_PATH"\n' +
             'export IDRIS2_DATA="$IDRIS_ROOT/idris2-$IDRIS_VER/support"\n' +
             'export IDRIS2_LIBS="$IDRIS_ROOT/idris2-$IDRIS_VER/lib"\n' +
             '(cd "$WORK/pkg" && "$SCHEME" --program "$SO" --quiet --build-dir "$WORK/build" --install "$(basename "$IPKG")")\n'
         )
         inputs = depset(
-            direct = [ctx.file.ipkg] + ctx.files.srcs,
+            direct = [ctx.file.ipkg] + ctx.files.srcs + ([ctx.file.ttc_version_file] if ctx.file.ttc_version_file else []),
             transitive = [seed.seed_tree_files, dep_dirs],
         )
         extra_args = [seed.chez_scheme.path, seed.idris2_so.path]
     elif mode == "native":
         rt = ctx.attr.runtime[NativeArchiveInfo] if ctx.attr.runtime else None
-        rt_dir_path = rt.runtime_dir.path if rt else ""
+        rt_dir_path = rt.runtime_dir if rt else ""
         run_cmd = (
             'LLVM_BIN=$(cd "$(dirname "$CLANG")" && pwd -P)\n' +
             'GMP_ABS=$(cd "$(dirname "$GMP")" && pwd -P)/$(basename "$GMP")\n' +
@@ -168,6 +171,7 @@ BAD=$(find "$OUT" ! -type d ! \\( -type f -links 1 -size +0c \\))
         env = {
             "SRCS": " ".join([f.path for f in ctx.files.srcs]),
             "DEP_DIRS": " ".join(dep_paths),
+            "TTC_VER_FILE": ctx.file.ttc_version_file.path if ctx.file.ttc_version_file else "",
         },
         command = script,
         arguments = [
@@ -203,6 +207,7 @@ _idris_library_seed = rule(
         "deps": attr.label_list(providers = [IdrisPackageInfo]),
         "compiler_mode": attr.string(default = "seed", values = ["seed"]),
         "runtime": attr.label(providers = [NativeArchiveInfo]),
+        "ttc_version_file": attr.label(allow_single_file = True),
     },
     toolchains = [
         "//bazel/toolchains:llvm_toolchain_type",
@@ -222,6 +227,7 @@ _idris_library_native = rule(
         "deps": attr.label_list(providers = [IdrisPackageInfo]),
         "compiler_mode": attr.string(default = "native", values = ["native"]),
         "runtime": attr.label(providers = [NativeArchiveInfo]),
+        "ttc_version_file": attr.label(allow_single_file = True),
     },
     toolchains = [
         "//bazel/toolchains:llvm_toolchain_type",
@@ -247,6 +253,7 @@ def _idris_binary_impl(ctx):
     native_tc = ctx.toolchains["//bazel/toolchains:idris_compiler_toolchain_type"].compiler if mode == "native" else None
     rt = ctx.attr.runtime[NativeArchiveInfo] if ctx.attr.runtime else None
     out = ctx.actions.declare_file(ctx.label.name)
+    out_so = ctx.actions.declare_file(ctx.label.name + ".so") if mode == "seed" else None
     out_uirm = ctx.actions.declare_file(ctx.label.name + ".uirm") if ctx.attr.save_request else None
     idris_ver = seed.idris_version
     dep_dirs = depset(transitive = [d[IdrisPackageInfo].transitive_prefixes for d in ctx.attr.deps])
@@ -282,7 +289,18 @@ def _idris_binary_impl(ctx):
             (' '.join(["-p " + p for p in pkg_names])) +
             (' --total' if ctx.attr.total else '') +
             ' -o prog "$MAIN_REL")\n' +
-            'cp -L "$WORK/out/prog" "$OUT"\n'
+            'SO_SRC=$(ls "$WORK"/out/prog_app/*.so | head -n 1)\n' +
+            'cp -L "$SO_SRC" "$OUT_SO"\n' +
+            'cat > "$OUT" <<\'EOF\'\n' +
+            '#!/bin/sh\n' +
+            'set -eu\n' +
+            'DIR=$(cd "$(dirname "$0")" && pwd)\n' +
+            'SO="$DIR/$(basename "$0").so"\n' +
+            'SCHEME="${IDRIS_BAZEL_SCHEME:-}"\n' +
+            '[ -n "$SCHEME" ] || SCHEME="${CHEZ:-scheme}"\n' +
+            'exec "$SCHEME" --program "$SO" "$@"\n' +
+            'EOF\n' +
+            'chmod 755 "$OUT"\n'
         )
         inputs = depset(
             direct = [ctx.file.main] + ctx.files.srcs,
@@ -311,7 +329,7 @@ def _idris_binary_impl(ctx):
         extra_args = [
             llvm.clang.path,
             llvm.gmp_archive.path,
-            rt.runtime_dir.path if rt else "",
+            rt.runtime_dir if rt else "",
             native_tc.compiler.path,
         ]
     else:
@@ -339,7 +357,7 @@ BAD=$(find "$OUT" ! -type d ! \\( -type f -links 1 -size +0c \\))
 [ -z "$BAD" ] || { echo "invalid binary output: $BAD" >&2; exit 1; }
 """
     dep_paths = [d.path for d in dep_dirs.to_list()]
-    outputs = [out] + ([out_uirm] if out_uirm else [])
+    outputs = [out] + ([out_so] if out_so else []) + ([out_uirm] if out_uirm else [])
     ctx.actions.run_shell(
         mnemonic = "IdrisLinkBinary",
         inputs = inputs,
@@ -347,6 +365,7 @@ BAD=$(find "$OUT" ! -type d ! \\( -type f -links 1 -size +0c \\))
         env = {
             "SRCS": " ".join([f.path for f in ctx.files.srcs]),
             "DEP_DIRS": " ".join(dep_paths),
+            "OUT_SO": out_so.path if out_so else "",
         },
         command = script,
         arguments = [
@@ -357,7 +376,8 @@ BAD=$(find "$OUT" ! -type d ! \\( -type f -links 1 -size +0c \\))
             idris_ver,
         ] + extra_args,
     )
-    return [DefaultInfo(executable = out, files = depset(outputs))]
+    rf = ctx.runfiles(files = ([out_so, seed.chez_scheme] if out_so else []))
+    return [DefaultInfo(executable = out, files = depset(outputs), runfiles = rf)]
 
 _idris_binary_seed = rule(
     implementation = _idris_binary_impl,
@@ -444,18 +464,27 @@ runtime_variant = rule(
 
 def _self_host_parity_test_impl(ctx):
     runner = ctx.actions.declare_file(ctx.label.name + ".sh")
+    s2 = ctx.files.stage2
+    s3 = ctx.files.stage3
+    oracle_sp = ctx.executable.parity_oracle.short_path
+    s2_sp = s2[0].short_path if s2 else ""
+    s3_sp = s3[0].short_path if s3 else ""
     ctx.actions.write(
         output = runner,
         content = """#!/bin/sh
 set -eu
-ORACLE="$1"
-exec "$ORACLE" --self-test
-""",
+ORACLE="${{1:-{oracle}}}"
+STAGE2="${{2:-{s2}}}"
+STAGE3="${{3:-{s3}}}"
+"$ORACLE" --self-test
+test -s "$STAGE2" && test -s "$STAGE3"
+cmp "$STAGE2" "$STAGE3"
+""".format(oracle = oracle_sp, s2 = s2_sp, s3 = s3_sp),
         is_executable = True,
     )
     return [DefaultInfo(
         executable = runner,
-        runfiles = ctx.runfiles(files = [ctx.executable.parity_oracle] + ctx.files.stage2 + ctx.files.stage3),
+        runfiles = ctx.runfiles(files = [ctx.executable.parity_oracle] + s2 + s3),
     )]
 
 _self_host_parity_test_rule = rule(

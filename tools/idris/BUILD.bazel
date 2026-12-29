@@ -8,7 +8,23 @@ idris_binary(
     name = "archive_oracle",
     main = "Archive.idr",
     srcs = ["Archive.idr", "Platform.idr"],
-    deps = ["//bazel/stdlib:base"],
+    deps = ["//bazel/stdlib:base", "//libs/idris-json:idris_json"],
+    compiler_mode = "seed",
+)
+
+idris_binary(
+    name = "deps_builder",
+    main = "Dependencies.idr",
+    srcs = ["Dependencies.idr", "Platform.idr"],
+    deps = ["//bazel/stdlib:base", "//libs/idris-json:idris_json"],
+    compiler_mode = "seed",
+)
+
+idris_binary(
+    name = "runtime_builder",
+    main = "Native.idr",
+    srcs = ["Native.idr", "Archive.idr", "Platform.idr"],
+    deps = ["//bazel/stdlib:base", "//libs/idris-json:idris_json"],
     compiler_mode = "seed",
 )
 

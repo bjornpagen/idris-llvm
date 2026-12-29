@@ -9,4 +9,5 @@ idris_runtime_deps(
     snmalloc_cc = "Snmalloc.cc",
     simd_cc = "Simd.cc",
     simd_h = "Simd.h",
+    deps_builder = "//tools/idris:deps_builder",
 )

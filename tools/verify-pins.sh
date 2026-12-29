@@ -190,7 +190,9 @@ check() {
       stamp=$toolchain/rustup/provenance.json
       [ -f "$stamp" ] || fail "Pinned rust toolchain missing; run: tools/bootstrap.sh rust"
       want_commit=$(tr -d '\r\n' < "$root/packages/rust2idris/rustc-commit")
-      [ "$(stamp_value "$stamp" rustc_commit)" = "$want_commit" ] ||
+      got_commit=$(stamp_value "$stamp" rustc_revision)
+      [ -n "$got_commit" ] || got_commit=$(stamp_value "$stamp" rustc_commit)
+      [ "$got_commit" = "$want_commit" ] ||
         fail "Pinned rust toolchain is stale; run: tools/bootstrap.sh rust"
       ;;
     *) fail "unknown check: $1 (see tools/verify-pins.sh)" ;;
