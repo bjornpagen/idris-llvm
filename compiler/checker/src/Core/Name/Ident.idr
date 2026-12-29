@@ -110,7 +110,7 @@ Show Ident where
   show = spelled
 
 export
-Pretty Void Ident where
+Pretty Ident where
   pretty = pretty . spelled
 
 ||| The known identifier: its ordinal is its id in every session's table.

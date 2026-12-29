@@ -4,6 +4,7 @@ module Idris.Resugar
 
 import Core.Env
 
+import Idris.Pretty
 import Idris.Syntax
 
 import TTImp.TTImp

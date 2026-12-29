@@ -17,7 +17,6 @@ import        Core.TT.Stored
 import Hash.KT128
 import Libraries.Utils.Binary
 import Libraries.Utils.Path
-import Libraries.Text.PrettyPrint.Prettyprinter
 
 import Idris.Syntax.Pragmas
 
@@ -38,7 +37,6 @@ import Array.World
 import Libraries.Data.UserNameMap
 import Libraries.Data.VarSet
 import Libraries.Data.WithDefault
-import Libraries.Text.Distance.Levenshtein
 
 import System.Directory
 import System.File.Error
@@ -1229,74 +1227,6 @@ clearCtxt
          put Ctxt ({ options := sessionOptions opts.dirs opts.printing opts.session }
                    !(initDefsWith defs.gamma.idents defs.files defs.gamma.sessionTrace))
 
--- Find similar looking names in the context
-export
-getSimilarNames : {auto c : Ref Ctxt Defs} ->
-                  -- Predicate run to customise the behavior of looking for similar names
-                  -- Sometime we might want to hide names that we know make no sense.
-                  {default Nothing keepPredicate : Maybe ((Name, GlobalDef) -> Core Bool)} ->
-                  Name -> Core (List (Name, Visibility, Nat))
-getSimilarNames nm = case show <$> userNameRoot nm of
-  Nothing => pure []
-  Just str => if length str <= 1 then pure [] else
-    do defs <- get Ctxt
-       let threshold : Nat := max 1 (divNatNZ (length str) 3 ItIsSucc)
-       let test : Name -> Core (Maybe (Visibility, Nat)) := \ nm => do
-               let (Just str') = show <$> userNameRoot nm
-                   | _ => pure Nothing
-               dist <- coreLift $ Levenshtein.compute str str'
-               let True = dist <= threshold
-                   | False => pure Nothing
-               Just def <- lookupCtxtExact nm (gamma defs)
-                   | Nothing => pure Nothing -- should be impossible
-               let predicate = fromMaybe (\_ => pure True) keepPredicate
-               True <- predicate (nm, def)
-                   | False => pure Nothing
-               pure (Just (collapseDefault $ visibility def, dist))
-       kept <- NameMap.mapMaybeM @{CORE} test (resolvedAs (gamma defs))
-       pure (toList kept)
-
-export
-showSimilarNames : Namespace -> Name -> List (Name, Visibility, Nat) -> List String
-showSimilarNames ns nm kept
-  = let (loc, priv) := partitionEithers $ kept <&> \ (nm', vis, n) =>
-                         let False = fst (splitNS nm') `isParentOf` ns
-                               | _ => Left (nm', n)
-                             Private = vis
-                               | _ => Left (nm', n)
-                         in Right (nm', n)
-        -- Closest first, and of one distance in the order of the names'
-        -- content, so the message is the same in every session.
-        sorted      := sortBy (\(m, d), (m', d') => compare d d' <+> contentOrder m m')
-        roots1      := mapMaybe (showNames nm False . fst) (sorted loc)
-        roots2      := mapMaybe (showNames nm True  . fst) (sorted priv)
-    in nub roots1 ++ nub roots2
-
-  where
-
-  -- The candidate's root is the identifier the name written has at its
-  -- root, whatever their namespaces, a field's or a word's.
-  sameRoot : Name -> Name -> Bool
-  sameRoot target nm = case (userNameRoot target, userNameRoot nm) of
-    (Just (Basic t), Just (Basic c)) => t == c
-    (Just (Basic t), Just (Field c)) => t == c
-    _ => False
-
-  -- A candidate of another root is suggested by its root; one of the same
-  -- root by its full name, unless it is the name written, qualified as
-  -- written or unqualified, and exported.
-  showNames : Name -> Bool -> Name -> Maybe String
-  showNames target priv nm = do
-    let adj  = if priv then " (not exported)" else ""
-    let root = nameRoot nm
-    let True = sameRoot target nm
-      | _ => pure (root ++ adj)
-    let full = show (pretty nm)
-    let True = (nm == target || Just nm == map UN (userNameRoot target)) && not priv
-      | _ => pure (full ++ adj)
-    Nothing
-
-
 getVisibility : {auto c : Ref Ctxt Defs} ->
                 FC -> Name -> Core (WithDefault Visibility Private)
 getVisibility fc n
@@ -1304,17 +1234,6 @@ getVisibility fc n
          Just def <- lookupCtxtExact n (gamma defs)
               | Nothing => throw (UndefinedName fc n)
          pure $ visibility def
-
--- The names in scope that `nm` may have been meant as, closest first: what
--- an error naming a name with no definition suggests where it is shown.
--- It is computed for the message alone, so no elaboration that catches
--- the error depends on what other names happen to be spelled like it.
-export
-misspellings : {auto c : Ref Ctxt Defs} ->
-               Name -> Core (List String)
-misspellings nm = do
-  ns <- currentNS <$> get Ctxt
-  pure (showSimilarNames ns nm !(getSimilarNames nm))
 
 export
 ambiguousName : {auto c : Ref Ctxt Defs} -> FC
@@ -1594,23 +1513,6 @@ toResolvedNames : {auto c : Ref Ctxt Defs} ->
 toResolvedNames t
     = do defs <- get Ctxt
          resolved (gamma defs) t
-
--- Make the name look nicer for user display. A nested name's parent is
--- named by its definition's full name, which the context gives, so the walk
--- is as deep as the context nests definitions: covering.
-export covering
-prettyName : {auto c : Ref Ctxt Defs} ->
-             Name -> Core String
-prettyName (Nested (i, _) n)
-    = do i' <- toFullNames (Resolved i)
-         pure (!(prettyName i') ++ "," ++
-               !(prettyName n))
-prettyName (CaseBlock outer idx)
-    = pure ("case block in " ++ !(prettyName outer))
-prettyName (WithBlock outer idx)
-    = pure ("with block in " ++ !(prettyName outer))
-prettyName (NS ns n) = prettyName n
-prettyName n = pure (show n)
 
 export
 setIsEscapeHatch : {auto c : Ref Ctxt Defs} ->

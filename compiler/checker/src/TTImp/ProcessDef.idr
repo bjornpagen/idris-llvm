@@ -15,7 +15,6 @@ import Core.UnifyState
 import Idris.Error
 import Idris.REPL.Opts
 import Idris.Syntax
-import Idris.Pretty.Annotations
 
 import TTImp.BindImplicits
 import TTImp.Elab
@@ -34,7 +33,6 @@ import Data.String
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
-import Libraries.Text.PrettyPrint.Prettyprinter
 
 %default covering
 

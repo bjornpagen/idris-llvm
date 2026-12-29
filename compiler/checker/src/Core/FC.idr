@@ -146,11 +146,11 @@ Show FC where
              showPos startPos ++ "--" ++
              showPos endPos
 
-prettyPos : FilePos -> Doc Void
+prettyPos : FilePos -> Doc
 prettyPos = pretty . showPos
 
 export
-Pretty Void FC where
+Pretty FC where
   pretty EmptyFC = pretty "EmptyFC"
   pretty (MkFC ident startPos endPos) = byShow ident <+> colon
                  <+> prettyPos startPos <+> pretty "--"

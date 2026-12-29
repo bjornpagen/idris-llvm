@@ -26,7 +26,6 @@ import Libraries.Utils.Path
 import Idris.CommandLine
 import Idris.Error
 import Idris.Snapshot
-import Idris.Pretty
 import Idris.ProcessIdr
 import Idris.REPL.Common
 import Idris.SetOptions

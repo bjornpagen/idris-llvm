@@ -311,7 +311,7 @@ processMod : {auto c : Ref Ctxt Defs} ->
              {auto s : Ref Syn SyntaxInfo} ->
              {auto o : Ref ROpts REPLOpts} ->
              (sourceFileName : String) ->
-             (msg : Doc IdrisAnn) ->
+             (msg : Doc) ->
              (sourcebytes : SourceBuf) ->
              (origin : ModuleIdent) ->
              Core (List Error, List PDecl)

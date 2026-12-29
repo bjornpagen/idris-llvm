@@ -7,6 +7,7 @@ import Core.Binary
 import Core.BuildKey
 import Core.Context
 import Core.Core
+import Core.Env
 import Core.Unify
 import Core.UnifyState
 import Idris.Package.Types

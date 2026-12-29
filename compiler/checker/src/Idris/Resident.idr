@@ -14,6 +14,7 @@ module Idris.Resident
 
 import Core.BuildKey
 import Core.Directory
+import Core.Identity
 import Data.Buffer
 import Data.Either
 import Data.SortedMap
@@ -21,7 +22,6 @@ import Data.SortedSet
 import Data.String
 import Idris.Error
 import Idris.Package.Types
-import Idris.Pretty
 import Idris.ProcessIdr
 import Idris.REPL.Common
 import Idris.REPL.Opts

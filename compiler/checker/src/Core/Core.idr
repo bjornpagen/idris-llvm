@@ -18,7 +18,6 @@ import public Parser.Warning
 import Libraries.Data.List01
 import Libraries.Data.IMaybe
 import Libraries.Text.PrettyPrint.Prettyprinter
-import Libraries.Text.PrettyPrint.Prettyprinter.Util
 
 import public Data.IORef
 import System.File
@@ -54,7 +53,7 @@ Show DotReason where
   show UnderAppliedCon = "Under-applied constructor"
 
 export
-Pretty ann DotReason where
+Pretty DotReason where
   pretty = reflow . show
 
 ||| A pragma the checker refuses where it reads it, by what it would have
@@ -228,9 +227,9 @@ data Error : Type where
      -- The use site's expressions are kept as the documents an error
      -- prints, rendered where the error is raised.
      OperatorBindingMismatch :
-         FC -> (expectedFixity : FixityDeclarationInfo) -> (use_site : OperatorLHSInfo (Doc ())) ->
+         FC -> (expectedFixity : FixityDeclarationInfo) -> (use_site : OperatorLHSInfo Doc) ->
          -- left: backticked, right: op symbolds
-         (opName : Either Name Name) -> (rhs : Doc ()) -> (candidates : List String) -> Error
+         (opName : Either Name Name) -> (rhs : Doc) -> (candidates : List String) -> Error
      TTCError : TTCErrorMsg -> Error
      FileErr : String -> FileError -> Error
      CantFindPackage : String -> Error

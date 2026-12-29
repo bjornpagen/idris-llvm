@@ -1114,14 +1114,14 @@ checkSnapshot snap policy obs memCache primaryRoot roots = traceCore "checker.sn
           u <- newRef UST initUState
           dl <- newRef DLY (the DelayedElabs [])
           let pad = minus (length (show totalLen)) (length (show num))
-              msgPrefix : Doc IdrisAnn
-                = pretty0 (replicate pad ' ') <+> byShow num <+> slash <+> byShow totalLen <+> colon
-              buildMsg : Doc IdrisAnn
-                = pretty0 m.modIdent <++> parens (pretty0 m.modFile)
-              banner : Doc IdrisAnn
+              msgPrefix : Doc
+                = pretty (replicate pad ' ') <+> byShow num <+> slash <+> byShow totalLen <+> colon
+              buildMsg : Doc
+                = pretty m.modIdent <++> parens (pretty m.modFile)
+              banner : Doc
                 = case policy of
                     PublishDisk => msgPrefix <++> "Building" <++> buildMsg
-                    PublishSessionOnly => pretty0 m.modIdent
+                    PublishSessionOnly => pretty m.modIdent
           (errs, pdecls) <- traceModule details $
                                processMod m.modFile banner m.modSource m.modIdent
           when (null errs && isRoot) $

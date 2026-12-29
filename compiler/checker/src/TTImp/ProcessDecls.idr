@@ -8,7 +8,6 @@ import Core.Termination
 import Core.UnifyState
 
 import Idris.Error
-import Idris.Pretty
 import Idris.REPL.Opts
 import Idris.Syntax
 
@@ -24,8 +23,6 @@ import TTImp.ProcessType
 import TTImp.TTImp
 
 import TTImp.ProcessDecls.Totality
-
-import Libraries.Text.PrettyPrint.Prettyprinter.Doc
 
 %default covering
 

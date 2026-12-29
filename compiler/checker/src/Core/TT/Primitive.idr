@@ -7,8 +7,6 @@ import public Core.Primitives.Names
 
 import Data.String
 
-import Idris.Pretty.Annotations
-
 import Libraries.Text.PrettyPrint.Prettyprinter
 
 %default total
@@ -96,13 +94,13 @@ Show Constant where
   show (PrT x) = show x
   show WorldVal = "%MkWorld"
 
-Pretty IdrisSyntax PrimType where
-  pretty c = annotate (TCon Nothing) $ pretty0 $ show c
+Pretty PrimType where
+  pretty = byShow
 
 export
-Pretty IdrisSyntax Constant where
+Pretty Constant where
   pretty (PrT x) = pretty x
-  pretty v = annotate (DCon Nothing) $ pretty0 $ show v
+  pretty v = byShow v
 
 
 -- Whether two constants are one constant: the one comparison a match,

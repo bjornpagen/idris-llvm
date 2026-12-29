@@ -200,7 +200,7 @@ checkConflictingBinding opName foundFixity use_site rhs
     = if isCompatible foundFixity use_site
          then pure ()
          else throw $ OperatorBindingMismatch
-             opName.fc foundFixity (map (reAnnotate (const ()) . pretty {ann = IdrisSyntax}) use_site) (opNameToEither opName.val) (reAnnotate (const ()) (pretty {ann = IdrisSyntax} rhs)) !candidates
+             opName.fc foundFixity (map pretty use_site) (opNameToEither opName.val) (pretty rhs) !candidates
     where
 
       isCompatible : FixityDeclarationInfo -> OperatorLHSInfo PTerm -> Bool

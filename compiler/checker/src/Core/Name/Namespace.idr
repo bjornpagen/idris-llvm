@@ -279,11 +279,11 @@ Show ModuleIdent where
   show (MkMI ns) = show ns
 
 export
-Pretty Void Namespace where
+Pretty Namespace where
   pretty (MkNS _ _ ns) = concatWith (surround dot) (map pretty (revTexts [] ns))
 
 export
-Pretty Void ModuleIdent where
+Pretty ModuleIdent where
   pretty (MkMI ns) = pretty ns
 
 -------------------------------------------------------------------------------------

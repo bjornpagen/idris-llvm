@@ -11,7 +11,6 @@ import Data.Nat
 
 import Libraries.Data.NameMap
 import Libraries.Text.PrettyPrint.Prettyprinter
-import Libraries.Text.PrettyPrint.Prettyprinter.Util
 
 import Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf
@@ -55,7 +54,7 @@ Show Visibility where
   show Public = "public export"
 
 export
-Pretty Void Visibility where
+Pretty Visibility where
   pretty = pretty . show
 
 export
@@ -278,7 +277,7 @@ Show PartialReason where
       = "possibly not terminating due to recursive path " ++ showSep " -> " (map (show . snd) loop)
 
 export
-Pretty Void PartialReason where
+Pretty PartialReason where
   pretty NotStrictlyPositive = reflow "not strictly positive"
   pretty (BadCall [n])
     = reflow "possibly not terminating due to call to" <++> pretty n
@@ -306,7 +305,7 @@ Show Terminating where
   show (NotTerminating p) = show p
 
 export
-Pretty Void Terminating where
+Pretty Terminating where
   pretty (NotTerminating p) = pretty p
   pretty t = reflow (show t)
 
@@ -326,7 +325,7 @@ Show Covering where
      = "not covering due to calls to functions " ++ showSep ", " (map show cs)
 
 export
-Pretty Void Covering where
+Pretty Covering where
   pretty IsCovering = pretty "covering"
   pretty (MissingCases c) = reflow "not covering all cases"
   pretty (NonCoveringCall [f])
@@ -350,7 +349,7 @@ Show Totality where
   show (MkTotality t c) = show c ++ "; " ++ show t
 
 export
-Pretty Void Totality where
+Pretty Totality where
   pretty (MkTotality IsTerminating IsCovering) = pretty "total"
   pretty (MkTotality IsTerminating c) = pretty c
   pretty (MkTotality t IsCovering) = pretty t

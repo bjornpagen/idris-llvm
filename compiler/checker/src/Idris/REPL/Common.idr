@@ -28,7 +28,7 @@ doPrint MsgStatusInfo  NoneLvl  = False
 ||| shows that status, and not made where it does not: a compilation shows
 ||| no warning, and a message nobody reads is never built.
 printWithStatus : {auto o : Ref ROpts REPLOpts} ->
-                  MsgStatus -> Core (Doc ann) -> Core ()
+                  MsgStatus -> Core Doc -> Core ()
 printWithStatus status msg
   = do opts <- get ROpts
        when (doPrint status (verbosity opts)) $
@@ -40,11 +40,10 @@ printWithStatus status msg
 ||| messages, an unhandled error is an example of what should
 ||| *not* end up here.
 export
-iputStrLn : {auto o : Ref ROpts REPLOpts} -> Doc IdrisAnn -> Core ()
+iputStrLn : {auto o : Ref ROpts REPLOpts} -> Doc -> Core ()
 iputStrLn msg = printWithStatus MsgStatusInfo (pure msg)
 
 -- Display an error message from checking a source file
-export
 emitError : {auto c : Ref Ctxt Defs} ->
             {auto o : Ref ROpts REPLOpts} ->
             {auto s : Ref Syn SyntaxInfo} ->

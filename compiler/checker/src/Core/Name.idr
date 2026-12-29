@@ -4,7 +4,6 @@ module Core.Name
 
 import Data.String
 import Libraries.Text.PrettyPrint.Prettyprinter
-import Libraries.Text.PrettyPrint.Prettyprinter.Util
 
 import Libraries.Text.Distance.Levenshtein as Distance
 
@@ -228,7 +227,7 @@ export
   showPrec d (Resolved i) = showCon d "Resolved" $ showArg i
 
 export
-Pretty Void UserName where
+Pretty UserName where
   pretty (Basic n) = pretty n
   pretty (Field n) = "." <+> pretty n
   pretty Underscore = "_"
@@ -241,7 +240,7 @@ isPrettyOp _ (UN nm@(Basic _)) = isOpUserName nm
 isPrettyOp _ (DN str _) = isOpUserName (Basic str)
 isPrettyOp _ _ = False
 
-prettyName : NameQual -> Name -> Doc Void
+prettyName : NameQual -> Name -> Doc
 prettyName Unqualified (NS _ n) = prettyName Unqualified n
 prettyName Qualified (NS ns n) =
   pretty ns <+> dot <+> parenthesise (isPrettyOp True n) (prettyName Qualified n)
@@ -256,11 +255,11 @@ prettyName _ (WithBlock outer _) = reflow "with block in" <++> prettyName Unqual
 prettyName _ (Resolved x) = pretty "$resolved" <+> pretty (show x)
 
 export
-Pretty Void Name where
+Pretty Name where
   pretty = prettyName Qualified
 
 export
-prettyOp : Bool -> Name -> Doc Void
+prettyOp : Bool -> Name -> Doc
 prettyOp b nm = parenthesise (isPrettyOp b nm) (prettyName Qualified nm)
 
 -- Public, so that a proof reads off what comparing two names compares.
