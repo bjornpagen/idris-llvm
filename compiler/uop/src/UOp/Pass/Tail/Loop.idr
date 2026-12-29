@@ -177,46 +177,6 @@ demoteTailCallST arena rid termId callee args = do
 
 -- Region predicates
 
-public export
-data ParentCheck = AncestorFound | NotAncestor | CyclicRegion RegionId
-
-public export
-Eq ParentCheck where
-  AncestorFound == AncestorFound = True
-  NotAncestor == NotAncestor = True
-  CyclicRegion a == CyclicRegion b = a == b
-  _ == _ = False
-
-||| Cycle-safe region ancestor check over finite region IDs (zero arbitrary fuel).
-||| Returns `CyclicRegion r` on any cycle instead of truncating silently.
-export
-checkRegionAncestorST : Bound Regions -> (RegionId -> ST s (Maybe RegionNode)) ->
-                        RegionId -> RegionId -> ST s ParentCheck
-checkRegionAncestorST cap regionAt start target = do
-  seen <- newSTBitSet cap
-  curRef <- newSTRef start
-  resRef <- newSTRef (the (Maybe ParentCheck) Nothing)
-  whileFuelST (S cap.size) $ do
-    cur <- readSTRef curRef
-    ifST (cur == target) (writeSTRef resRef (Just AncestorFound) >> pure False) $
-      ifST (cur.ordinal >= cap.size) (writeSTRef resRef (Just (CyclicRegion cur)) >> pure False) $ do
-        hit <- testBitST seen cur
-        ifST hit (writeSTRef resRef (Just (CyclicRegion cur)) >> pure False) $ do
-          setBitST seen cur
-          mRn <- regionAt cur
-          case mRn >>= (.parent) of
-            Nothing => writeSTRef resRef (Just NotAncestor) >> pure False
-            Just parent => writeSTRef curRef parent >> pure True
-  case !(readSTRef resRef) of
-    Just r => pure r
-    Nothing => CyclicRegion <$> readSTRef curRef
-
-export
-isRegionAncestorStrictST : Bound Regions -> (RegionId -> ST s (Maybe RegionNode)) ->
-                           RegionId -> RegionId -> ST s Bool
-isRegionAncestorStrictST cap regionAt start target =
-  (\r => r == AncestorFound) <$> checkRegionAncestorST cap regionAt start target
-
 ||| The regions whose return leaves the function.
 ||| Orphaned non-value regions without a parent return False (fail closed).
 public export

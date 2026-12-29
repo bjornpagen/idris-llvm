@@ -121,7 +121,7 @@ simplifyJoinsST rows original =
             Just (Just rawPred) <- lookupST predOne jr | _ => pure (Right NoMerge)
             Right predId <- hOf rawPred | Left err => pure (Left err)
             False <- pure (predId == jr) | True => pure (Right NoMerge)
-            Right isDesc <- walkParentST (S rCap.size) ancVis rm hOf ErrMissingRegion ErrRegionCycle predId jr
+            Right isDesc <- walkParentST (S rCap.size) ancVis (lookupST rm) hOf ErrMissingRegion ErrRegionCycle predId jr
               | Left err => pure (Left err)
             False <- pure isDesc | True => pure (Right NoMerge)
             Just predBuf <- lookupST liveBufs predId | Nothing => pure (Right NoMerge)

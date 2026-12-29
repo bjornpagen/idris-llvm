@@ -229,9 +229,10 @@ planTailST st rn keep post param = do
   where
     below : List RegionId -> Bound Regions -> RegionId -> ST s Bool
     below kids cap atR =
-      ifST (atR == rn.rgnId) (pure False) $
+      ifST (atR == rn.rgnId) (pure False) $ do
+        vis <- newSTBitSet cap
         anyListST (\k => ifST (k == rn.rgnId) (pure False)
-          (map (== AncestorFound) (checkRegionAncestorST cap (txRegionST st.tx) atR k))) kids
+          (map (== Right True) (walkParentST (S cap.size) vis (txRegionST st.tx) (pure . Right) (const ()) (const ()) atR k))) kids
 
     checkUses : VisitedView UOpId s -> List RegionId -> Bound Regions -> List UOpId -> ST s Bool
     checkUses _ _ _ [] = pure True
@@ -577,7 +578,7 @@ editCells layouts cb =
     n <- if expanded then fullDropsST st else pure drops
     specialized <- splitCellsST layouts st SpecializeDrops n
     ifST (expanded || specialized)
-      (do com <- commitTxST st.tx; pure (Just (com.txGraph.nodes, com.txGraph.regions)))
+      (do fg <- commitTxST st.tx; pure (Just (fg.nodes, fg.regions)))
       (pure Nothing))
 
 rootBinders : (root : RegionId) -> (args : List BlockArg) -> List RegionNode ->

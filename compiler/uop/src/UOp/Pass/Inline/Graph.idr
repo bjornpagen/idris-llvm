@@ -122,11 +122,11 @@ orMissing missing find key = map (maybe (Left (missing key)) Right) (find key)
 
 -- Cycle-detecting parent walk (clears only touched visited bits on exit).
 export
-walkParentST : Nat -> STSet RegionId s -> STMap RegionId s RegionNode ->
+walkParentST : Nat -> STSet RegionId s -> (RegionId -> ST s (Maybe RegionNode)) ->
                (RegionId -> ST s (Either e RegionId)) ->
                (RegionId -> e) -> (RegionId -> e) ->
                RegionId -> RegionId -> ST s (Either e Bool)
-walkParentST fuel vis rm resolve errMissing errCycle start target = go fuel [] start
+walkParentST fuel vis lookupRgn resolve errMissing errCycle start target = go fuel [] start
   where
     finish : List RegionId -> Either e Bool -> ST s (Either e Bool)
     finish trail res = forEachST trail (clearBitST vis) $> res
@@ -135,7 +135,7 @@ walkParentST fuel vis rm resolve errMissing errCycle start target = go fuel [] s
     go (S k) trail cur = do
       Right r <- resolve cur | Left err => finish trail (Left err)
       False <- pure (r == target) | True => finish trail (Right True)
-      Just rn <- lookupST rm r | Nothing => finish trail (Left (errMissing r))
+      Just rn <- lookupRgn r | Nothing => finish trail (Left (errMissing r))
       False <- testBitST vis r | True => finish trail (Left (errCycle r))
       Just p <- pure rn.parent | Nothing => finish trail (Right False)
       setBitST vis r >> go k (r :: trail) p
@@ -205,7 +205,7 @@ findKnownConST : Bound Regions -> STSet RegionId s -> STMap UOpId s UOpNode ->
                  STMap RegionId s RegionNode -> RegionId -> UOpId -> ST s (Maybe (Nat, Nat, List UOpId))
 findKnownConST rCap vis nm rm curR val = do
   Just nd <- lookupST nm val | Nothing => pure Nothing
-  Right True <- walkParentST rCap.size vis rm (pure . Right) (const ()) (const ()) curR nd.home
+  Right True <- walkParentST rCap.size vis (lookupST rm) (pure . Right) (const ()) (const ()) curR nd.home
     | _ => pure Nothing
   let Just (sid, cid) = matchConOrAtom nd | Nothing => pure Nothing
   pure (Just (sid, cid, if nd.op == OpCon then nd.src else []))
