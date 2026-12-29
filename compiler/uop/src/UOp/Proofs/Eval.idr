@@ -1370,6 +1370,19 @@ export
 heapEquivIgnoreCounters {h2 = MkHeap _ _ _ _ _ _ _ _} (MkHeapEquiv fn inj tr lv fr ob lc rc) =
   MkHeapEquiv fn inj tr lv fr ob lc rc
 
+0 bumpRestoreCell :
+  (a : Addr Cells) -> (extra : Nat) -> (c : Contents Cells) -> (objs : HeapRows) ->
+  (0 st : rowAt a objs = Right (Live extra c)) ->
+  ( Equal (rowAt a (setAssoc a.number (Cells ** Live (S extra) c) objs))
+          (Right {a = MachineFault} (Live (S extra) c))
+  , Equal (setAssoc a.number (Cells ** Live extra c)
+             (setAssoc a.number (Cells ** Live (S extra) c) objs))
+          objs )
+bumpRestoreCell a extra c objs st =
+  let 0 lk = rowAtLookupWitness objs st
+  in ( rowAtPutHit a (Live extra c) (Live (S extra) c) objs lk
+     , setAssocNatRestore a.number (Cells ** Live extra c) (Cells ** Live (S extra) c) objs lk )
+
 export
 0 dupDropCellCancel : {0 sid : Nat} -> (a : Addr Cells) -> (h : Heap) ->
                       {0 extra : Nat} -> {0 c : Contents Cells} ->
@@ -1380,12 +1393,7 @@ export
                           = Right ({ rcOpsCount $= (S . S) } h)
                       , HeapEquiv (presentAddrRel h) h ({ rcOpsCount $= (S . S) } h) )
 dupDropCellCancel {sid} a h@(MkHeap nx objs cafs frs tr am rc unc) {extra} {c} st cl clT =
-  let 0 lk : Equal (lookup a.number objs) (Just (the (j : Kind ** State j) (Cells ** Live extra c)))
-      lk = rowAtLookupWitness objs st
-      0 putHit : Equal (rowAt a (setAssoc a.number (Cells ** Live (S extra) c) objs)) (Right {a = MachineFault} (Live (S extra) c))
-      putHit = rowAtPutHit a (Live extra c) (Live (S extra) c) objs lk
-      0 restore : Equal (setAssoc a.number (Cells ** Live extra c) (setAssoc a.number (Cells ** Live (S extra) c) objs)) objs
-      restore = setAssocNatRestore a.number (Cells ** Live extra c) (Cells ** Live (S extra) c) objs lk
+  let (putHit, restore) = bumpRestoreCell a extra c objs st
       0 stepEq : Equal (dupVal (TSum sid ** VCell a) h >>= dropVal VDFull (TSum sid ** VCell a))
                        (Right {a = MachineFault} (MkHeap nx objs cafs frs tr am (S (S rc)) unc))
       stepEq =
@@ -1513,12 +1521,7 @@ directFreshCellOwnedChildDropEquiv sid cid csid scalarVal child h@(MkHeap nx obj
   let 0 below = fst (splitAnd keys)
       0 childNeq : Equal (child.number == nx) False
       childNeq = ltNotEq child.number nx (elemKeyLt below (rowAtToElem objs stChild))
-      0 lkChild : Equal (lookup child.number objs) (Just (the (j : Kind ** State j) (Cells ** Live extra childC)))
-      lkChild = rowAtLookupWitness objs stChild
-      0 putChildHit : Equal (rowAt child (setAssoc child.number (Cells ** Live (S extra) childC) objs)) (Right {a = MachineFault} (Live (S extra) childC))
-      putChildHit = rowAtPutHit child (Live extra childC) (Live (S extra) childC) objs lkChild
-      0 restoreChild : Equal (setAssoc child.number (Cells ** Live extra childC) (setAssoc child.number (Cells ** Live (S extra) childC) objs)) objs
-      restoreChild = setAssocNatRestore child.number (Cells ** Live extra childC) (Cells ** Live (S extra) childC) objs lkChild
+      (putChildHit, restoreChild) = bumpRestoreCell child extra childC objs stChild
       0 hCell : Heap
       hCell = MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) [Whole scalarVal, Whole (TSum csid ** VCell child)]))) :: objs) cafs frs tr (S am) rc unc
       0 hDup : Heap

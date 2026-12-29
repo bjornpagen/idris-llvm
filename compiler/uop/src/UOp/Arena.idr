@@ -3659,6 +3659,25 @@ mergeBodies (ReplacedBody _ _) (_ :: _) _ [] freshEq = case freshEq of Refl impo
 emptyPendingSame Unedited = Refl
 emptyPendingSame (RetainedBody _ rest) = cong (_ ::) (emptyPendingSame rest)
 
+0 mapId : (zs : List FnGraph) -> map (\x => x) zs = zs
+mapId [] = Refl
+mapId (z :: zs) = cong (z ::) (mapId zs)
+
+sealLinked : {0 ph : Phase} -> {0 imports : RustRegistry} ->
+             (m : UIRModule) -> (ds : Declarations) -> (callees : Callees) ->
+             (cbs : List (CheckedBody ph ds)) ->
+             (0 cbsEq : map UOp.Arena.checkedGraph cbs = m.fns) ->
+             (0 declared : declare ph imports m.sums m.closures = Right ds) ->
+             (0 named : calleesFor m.roots m.nextFn (map UOp.Arena.graphSignature m.fns) = Right callees) ->
+             (0 checks : firstResult (checkDefinition ph ds callees) m.fns = Right ()) ->
+             Either VerifyError (LinkedProof ph imports m)
+sealLinked m ds callees cbs cbsEq declared named checks =
+  case firstDuplicateLabel m.fns of
+    Just dup => Left (ErrInFunction dup.fnName ErrDuplicateFnLabel)
+    Nothing =>
+      let indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) cbs
+      in Right (MkLinkedProof ds callees indexed cbs cbsEq declared named checks)
+
 ||| Transport one revision without rebuilding unchanged declarations,
 ||| signatures, or unchanged `CheckedBody`s. Short-circuits in O(1) when
 ||| `pending = []` (no duplicate-label scan, no merge, no `ById` rebuild).
@@ -3670,21 +3689,15 @@ checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callee
   let same = emptyPendingSame edits
   in Right (MkLinkedProof ds callees oldIndexed oldOrdered (trans oldEq (sym same)) declared
        (trans (sameCallees entry next edits) named) (rewrite same in checks))
-checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees _ oldOrdered oldEq declared named checks) (Revised bodies pending edits)
+checkRevision ph imports (MkUIRModule entry next sums closures _) (MkLinkedProof ds callees _ oldOrdered oldEq declared named checks) (Revised bodies pending edits)
   with (collectChecked (checkChecked ph ds callees) pending) proof answer
   _ | Left err = Left err
-  _ | Right (Element rechecked reEq) = case firstDuplicateLabel bodies of
-      Just dup => Left (ErrInFunction dup.fnName ErrDuplicateFnLabel)
-      Nothing =>
+  _ | Right (Element rechecked reEq) =
         let Element merged mergedEq = mergeBodies edits oldOrdered oldEq rechecked (trans reEq (mapId pending))
-            indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) merged
-        in Right (MkLinkedProof ds callees indexed merged mergedEq declared (trans (sameCallees entry next edits) named)
-          (trans (sym (residual (checkDefinition ph ds callees) (checkDefinition ph ds callees) (\_, _, ok => ok) edits checks))
-                 (collectOk (checkChecked ph ds callees) pending answer)))
-  where
-    0 mapId : (zs : List FnGraph) -> map (\x => x) zs = zs
-    mapId [] = Refl
-    mapId (z :: zs) = cong (z ::) (mapId zs)
+        in sealLinked (MkUIRModule entry next sums closures bodies) ds callees merged mergedEq declared
+             (trans (sameCallees entry next edits) named)
+             (trans (sym (residual (checkDefinition ph ds callees) (checkDefinition ph ds callees) (\_, _, ok => ok) edits checks))
+                    (collectOk (checkChecked ph ds callees) pending answer))
 
 ||| A module whose functions keep their checks from one round to the next.
 public export
@@ -3731,13 +3744,10 @@ linkBodies m ds declared fs same with (calleesFor m.roots m.nextFn (map graphSig
   _ | Left err = Left err
   _ | Right callees with (collectChecked (\f => linkCalls callees f.body f.checked) fs) proof answer
     _ | Left err = Left err
-    _ | Right (Element cbs cbsEq) = case firstDuplicateLabel m.fns of
-        Just dup => Left (ErrInFunction dup.fnName ErrDuplicateFnLabel)
-        Nothing =>
-          let indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) cbs
-          in Right (MkLinkedProof ds callees indexed cbs (trans cbsEq same) declared named
-            (rewrite sym same in trans (sym (sameResults (.graph) (\(Holding fg _ own) => cong (\r => dropVal (linkCalls callees fg r)) own) fs))
-              (collectOk (\f => linkCalls callees f.body f.checked) fs answer)))
+    _ | Right (Element cbs cbsEq) =
+        sealLinked m ds callees cbs (trans cbsEq same) declared named
+          (rewrite sym same in trans (sym (sameResults (.graph) (\(Holding fg _ own) => cong (\r => dropVal (linkCalls callees fg r)) own) fs))
+            (collectOk (\f => linkCalls callees f.body f.checked) fs answer))
 
 ||| Every call is compared with the functions of this module. A body is
 ||| checked only if no earlier module has asked it.
@@ -3754,16 +3764,9 @@ checkLinked ph imports m with (declare ph imports m.sums m.closures) proof decla
     _ | Left err = Left err
     _ | Right callees with (collectChecked (checkChecked ph ds callees) m.fns) proof answer
       _ | Left err = Left err
-      _ | Right (Element cbs cbsEq) = case firstDuplicateLabel m.fns of
-          Just dup => Left (ErrInFunction dup.fnName ErrDuplicateFnLabel)
-          Nothing =>
-            let indexed = byIdFromKeyed (\cb => (checkedGraph cb).fnId) cbs
-            in Right (MkLinkedProof ds callees indexed cbs (trans cbsEq (mapId m.fns)) declared named
-              (collectOk (checkChecked ph ds callees) m.fns answer))
-  where
-    0 mapId : (zs : List FnGraph) -> map (\x => x) zs = zs
-    mapId [] = Refl
-    mapId (z :: zs) = cong (z ::) (mapId zs)
+      _ | Right (Element cbs cbsEq) =
+          sealLinked m ds callees cbs (trans cbsEq (mapId m.fns)) declared named
+            (collectOk (checkChecked ph ds callees) m.fns answer)
 
 ||| One function against declarations and signatures given by hand.
 export
