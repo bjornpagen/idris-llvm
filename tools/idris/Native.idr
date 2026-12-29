@@ -334,17 +334,10 @@ preludeVersion path = do
     (v :: _) => pure v
     [] => die ("missing version in " ++ path)
 
-||| Compose one Chez support image from the stock archive, optional provider
-||| archives, and exactly one native runtime + GMP archive.
-export
-chezSupport : String -> String -> String -> List String -> Command -> IO ()
-chezSupport root runtimeDir outDir providers command = do
-  machine <- target (root ++ "/.toolchain")
-  version <- preludeVersion (root ++ "/.toolchain/idris2/src/libs/prelude/prelude.ipkg")
-  let stock = root ++ "/.toolchain/idris2/idris2-" ++ version ++ "/lib/libidris2_support.a"
-      llvmBin = root ++ "/.toolchain/llvm/bin"
-      gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
-      inputs = stock :: providers
+||| Compose one Chez support image from explicit tool/archive paths.
+chezSupportWith : Target -> String -> String -> String -> String -> String -> List String -> Command -> IO ()
+chezSupportWith machine llvmBin gmp runtimeDir stockSupport outDir providers command = do
+  let inputs = stockSupport :: providers
       isMac = darwin machine.platform
       image = if isMac then "libidris2_support.dylib" else "libidris2_support.so"
       syms = [ "idris_rt_reactor_start", "idris_rt_shard_admit", "idris_rt_chez_jobs"
@@ -374,6 +367,18 @@ chezSupport root runtimeDir outDir providers command = do
   cleanup
   unless (mvCode == 0) $ die ("cannot publish " ++ outDir ++ "/" ++ image ++ ": " ++ mvOut)
 
+||| Compose one Chez support image from the stock archive, optional provider
+||| archives, and exactly one native runtime + GMP archive.
+export
+chezSupport : String -> String -> String -> List String -> Command -> IO ()
+chezSupport root runtimeDir outDir providers command = do
+  machine <- target (root ++ "/.toolchain")
+  version <- preludeVersion (root ++ "/.toolchain/idris2/src/libs/prelude/prelude.ipkg")
+  let stock = root ++ "/.toolchain/idris2/idris2-" ++ version ++ "/lib/libidris2_support.a"
+      llvmBin = root ++ "/.toolchain/llvm/bin"
+      gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
+  chezSupportWith machine llvmBin gmp runtimeDir stock outDir providers command
+
 export
 runChezSupport : List String -> IO Bool
 runChezSupport (outDir :: providers) = do
@@ -398,6 +403,9 @@ main : IO ()
 main = do
   args <- getArgs
   case args of
+    [_, "--chez-support", triple, page, outDir, llvmBin, gmp, runtimeDir, stockSupport] => do
+      machine <- mkTarget triple page
+      chezSupportWith machine llvmBin gmp runtimeDir stockSupport outDir [] runCmd
     [_, "--explicit", triple, page, outside, root, outDir, llvmBin,
      rustc, cargo, cargoHome, cargoTargetDir, gmp, depsArchive,
      runtimeDir, cargoToml, stackSh, linkCheckC] => do
@@ -405,4 +413,4 @@ main = do
       runtimeWith (At machine root llvmBin outDir gmp depsArchive runtimeDir
                       cargoToml stackSh linkCheckC rustc cargo cargoHome
                       cargoTargetDir Nothing False (Just outside) runCmd)
-    _ => die "usage: runtime-builder --explicit TRIPLE PAGE OUTSIDE ROOT OUT LLVM_BIN RUSTC CARGO CARGO_HOME CARGO_TARGET_DIR GMP DEPS_A RUNTIME_DIR CARGO_TOML STACK_SH LINK_CHECK_C"
+    _ => die "usage: runtime-builder --explicit ... | --chez-support TRIPLE PAGE OUT LLVM_BIN GMP RUNTIME_DIR STOCK_SUPPORT"

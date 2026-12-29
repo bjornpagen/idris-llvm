@@ -4,6 +4,16 @@ load("//bazel:idris.bzl", "idris_library")
 
 package(default_visibility = ["//visibility:public"])
 
+_BASE_DEPS = [
+    "//bazel/stdlib:base",
+    "//third_party:typecomb",
+    "//libs/idris-linear:idris_linear",
+    "//libs/idris-array:idris_array",
+    "//libs/idris-concurrency:idris_concurrency",
+    "//libs/idris-hash:idris_hash",
+    "//compiler/checker:idris_llvm_checker",
+]
+
 idris_library(
     name = "idris_llvm_foundation",
     package_name = "idris-llvm-foundation",
@@ -11,7 +21,7 @@ idris_library(
     source_dir = "src",
     ipkg = "idris-llvm-foundation.ipkg",
     srcs = glob(["src/**/*.idr"]),
-    deps = ["//compiler/checker:idris_llvm_checker"],
+    deps = _BASE_DEPS,
     compiler_mode = "seed",
 )
 
@@ -22,9 +32,8 @@ idris_library(
     source_dir = "src",
     ipkg = "idris-llvm-pipeline.ipkg",
     srcs = glob(["src/**/*.idr"]),
-    deps = [
+    deps = _BASE_DEPS + [
         ":idris_llvm_foundation",
-        "//compiler/checker:idris_llvm_checker",
         "//compiler/front:idris_llvm_worker",
     ],
     compiler_mode = "seed",
@@ -37,10 +46,9 @@ idris_library(
     source_dir = "src",
     ipkg = "idris-llvm-emit.ipkg",
     srcs = glob(["src/**/*.idr"]),
-    deps = [
+    deps = _BASE_DEPS + [
         ":idris_llvm_foundation",
         ":idris_llvm_pipeline",
-        "//compiler/checker:idris_llvm_checker",
     ],
     compiler_mode = "seed",
 )

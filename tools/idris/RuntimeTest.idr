@@ -53,8 +53,9 @@ runStep budget label cwd tmp args = do
 runChecked : Budget -> String -> String -> String -> List String -> IO Bool
 runChecked budget label cwd tmp args = do
   Right r <- runStep budget label cwd tmp args | Left e => fail e
-  if r.status == 0 then pure True
-  else fail (label ++ " exit " ++ show r.status ++ ": " ++ !(diagnostic r))
+  if r.status == 0
+    then pure True
+    else fail (label ++ " exit " ++ show r.status ++ ": " ++ !(diagnostic r))
 
 findSingle : String -> (String -> Bool) -> IO (Maybe String)
 findSingle dir pred = do
@@ -80,12 +81,13 @@ buildProgram budget env tmp srcFile outFile extras = do
             "-isystem", env.sysroot ++ "/usr/include"]
       compileExtra : String -> IO (Maybe String)
       compileExtra inp =
-        if isSuffixOf ".cc" inp then do
-          let obj = tmp ++ "/" ++ baseName inp ++ ".o"
-          ok <- runChecked budget ("compile " ++ inp) tmp tmp
-                  ([env.llvmBin ++ "/clang++"] ++ common ++ ["-std=c++26", "-Wold-style-cast", "-c", inp, "-o", obj])
-          pure (if ok then Just obj else Nothing)
-        else pure (Just inp)
+        if isSuffixOf ".cc" inp
+          then do
+            let obj = tmp ++ "/" ++ baseName inp ++ ".o"
+            ok <- runChecked budget ("compile " ++ inp) tmp tmp
+                    ([env.llvmBin ++ "/clang++"] ++ common ++ ["-std=c++26", "-Wold-style-cast", "-c", inp, "-o", obj])
+            pure (if ok then Just obj else Nothing)
+          else pure (Just inp)
   mInputs <- traverse compileExtra extras
   let Just inputs = sequence mInputs | Nothing => pure False
       compilerCmd =
@@ -257,8 +259,9 @@ runRuntimeShard budget env tmp = do
        ++ platFlags ++ ["-o", exe]) | False => pure False
     Right r <- invoke b60 ("run shard " ++ lib) tmp "/dev/null" (tmp ++ "/shard.out") (tmp ++ "/shard.err") [exe]
       | Left e => fail (snd (report e))
-    if r.status == 0 then putStr !(text r.output) $> True
-    else fail ("shard " ++ lib ++ " exit " ++ show r.status ++ ": " ++ !(diagnostic r))
+    if r.status == 0
+      then putStr !(text r.output) $> True
+      else fail ("shard " ++ lib ++ " exit " ++ show r.status ++ ": " ++ !(diagnostic r))
   pure (all id oks)
 
 runOrderedAdmission : Budget -> Env -> String -> IO Bool

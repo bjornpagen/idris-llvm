@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:idris.bzl", "idris_library")
+
+package(default_visibility = ["//visibility:public"])
+
+idris_library(
+    name = "idris_array",
+    package_name = "idris-array",
+    version = "0.1.0",
+    ipkg = "idris-array.ipkg",
+    srcs = glob(["Array.idr", "Array/**/*.idr", "Linear/**/*.idr"]),
+    deps = [
+        "//bazel/stdlib:base",
+        "//libs/idris-linear:idris_linear",
+    ],
+    compiler_mode = "seed",
+)

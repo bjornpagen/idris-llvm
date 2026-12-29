@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+load("//bazel:idris.bzl", "idris_library")
+
+package(default_visibility = ["//visibility:public"])
+
+idris_library(
+    name = "typecomb",
+    package_name = "typecomb",
+    version = "2.0.0",
+    source_dir = "src",
+    ipkg = "typecomb/idris/typecomb.ipkg",
+    srcs = glob(["typecomb/idris/src/**/*.idr"]),
+    deps = ["//bazel/stdlib:base"],
+    compiler_mode = "seed",
+)

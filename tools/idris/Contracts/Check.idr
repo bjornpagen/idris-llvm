@@ -122,10 +122,10 @@ discover dir main = do
         let allowed = ["Main.idr", "Main.idr.in", "variants", "limits", "packages", "no-prelude",
                        "compile-only", "expected", "library", "near", "exclusive",
                        "stdin", "libm-lines", "verify", "prepare", "about"] ++ stated
-        stray <- filterM (\f => do
+        stray <- concat <$> for entries (\f =>
           if elem f allowed || isSuffixOf ".idr" f
-            then pure False
-            else not <$> directory (dir ++ "/" ++ f)) entries
+            then pure []
+            else map (\isDir => if isDir then [] else [f]) (directory (dir ++ "/" ++ f)))
         case stray of
           [] => pickFlat dir hasRun
           bad => pure (Left ("invalid fixture entries: " ++ show bad))

@@ -60,6 +60,7 @@ idris_binary(
 
 self_host_parity_test(
     name = "self_host_parity_test",
-    compiler_target = "//compiler/front:idris_llvm_native",
+    stage2 = "//compiler/front:idris_llvm_stage2",
+    stage3 = "//compiler/front:idris_llvm_stage3",
     parity_oracle = ":parity_oracle",
 )

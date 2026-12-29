@@ -7,11 +7,6 @@ package(default_visibility = ["//visibility:public"])
 positive_int_flag(name = "tool_processes", build_setting_default = 1)
 positive_int_flag(name = "outside_stack_bytes", build_setting_default = 1048576)
 enum_flag(
-    name = "compiler_stage",
-    build_setting_default = "seed",
-    values = ["seed", "stage1", "stage2", "stage3"],
-)
-enum_flag(
     name = "runtime_mode",
     build_setting_default = "release",
     values = ["release", "checked"],

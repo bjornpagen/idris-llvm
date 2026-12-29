@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-load("//bazel:idris.bzl", "idris_binary", "idris_library")
+load("//bazel:idris.bzl", "idris_binary", "idris_library", "idris_self_host_stage")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -10,27 +10,85 @@ idris_library(
     version = "0.1.0",
     source_dir = "src",
     ipkg = "idris-llvm-worker.ipkg",
-    srcs = glob(["src/**/*.idr"]),
+    srcs = glob(["src/**/*.idr"], exclude = ["src/Front/Lower.idr", "src/Front/Main.idr"]),
     deps = [
+        "//bazel/stdlib:base",
+        "//third_party:typecomb",
+        "//libs/idris-linear:idris_linear",
+        "//libs/idris-array:idris_array",
+        "//libs/idris-concurrency:idris_concurrency",
+        "//libs/idris-hash:idris_hash",
         "//compiler/checker:idris_llvm_checker",
         "//compiler/uop:idris_llvm_foundation",
     ],
     compiler_mode = "seed",
 )
 
+_COMPILER_PACKAGES = [
+    "//third_party:typecomb",
+    "//libs/idris-linear:idris_linear",
+    "//libs/idris-array:idris_array",
+    "//libs/idris-concurrency:idris_concurrency",
+    "//libs/idris-hash:idris_hash",
+    "//compiler/checker:idris_llvm_checker",
+    "//compiler/uop:idris_llvm_foundation",
+    ":idris_llvm_worker",
+    "//compiler/uop:idris_llvm_pipeline",
+    "//compiler/uop:idris_llvm_emit",
+]
+
+# Stage 0: pinned Chez seed compiler (never compared for native parity).
 idris_binary(
-    name = "idris_llvm_native",
+    name = "idris_llvm_stage0",
     main = "src/Front/Main.idr",
     source_dir = "src",
     srcs = ["src/Front/Lower.idr", "src/Front/Main.idr"],
-    deps = [
-        ":idris_llvm_worker",
-        "//compiler/checker:idris_llvm_checker",
-        "//compiler/uop:idris_llvm_foundation",
-        "//compiler/uop:idris_llvm_pipeline",
-        "//compiler/uop:idris_llvm_emit",
-    ],
+    deps = _COMPILER_PACKAGES,
     runtime = "//runtime:idris_rt",
+    chez_support_builder = "//tools/idris:runtime_builder",
     compiler_mode = "seed",
     cgu_count = 8,
+)
+
+# True chained self-host: stage0 -> stage1 -> stage2 -> stage3.
+# Each stage builds its own fresh stage-local TTC prefix from raw sources.
+idris_self_host_stage(
+    name = "idris_llvm_stage1",
+    stage_name = "stage1",
+    main = "src/Front/Main.idr",
+    source_dir = "src",
+    srcs = ["src/Front/Lower.idr", "src/Front/Main.idr"],
+    packages = _COMPILER_PACKAGES,
+    runtime = "//runtime:idris_rt",
+    seed_compiler = ":idris_llvm_stage0",
+    cgu_count = 8,
+)
+
+idris_self_host_stage(
+    name = "idris_llvm_stage2",
+    stage_name = "stage2",
+    main = "src/Front/Main.idr",
+    source_dir = "src",
+    srcs = ["src/Front/Lower.idr", "src/Front/Main.idr"],
+    packages = _COMPILER_PACKAGES,
+    runtime = "//runtime:idris_rt",
+    prev_stage = ":idris_llvm_stage1",
+    cgu_count = 8,
+)
+
+idris_self_host_stage(
+    name = "idris_llvm_stage3",
+    stage_name = "stage3",
+    main = "src/Front/Main.idr",
+    source_dir = "src",
+    srcs = ["src/Front/Lower.idr", "src/Front/Main.idr"],
+    packages = _COMPILER_PACKAGES,
+    runtime = "//runtime:idris_rt",
+    prev_stage = ":idris_llvm_stage2",
+    cgu_count = 8,
+)
+
+alias(
+    name = "idris_llvm_native",
+    actual = ":idris_llvm_stage3",
 )

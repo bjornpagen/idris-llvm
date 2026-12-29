@@ -322,13 +322,14 @@ findNamedFile dir target = do
     go [] = pure Nothing
     go (e :: es) = do
       let p = dir ++ "/" ++ e
-      if e == target then pure (Just p)
-      else do
-        Right d <- openDir p | Left _ => go es
-        closeDir d
-        case !(findNamedFile p target) of
-          Just found => pure (Just found)
-          Nothing => go es
+      if e == target
+        then pure (Just p)
+        else do
+          Right d <- openDir p | Left _ => go es
+          closeDir d
+          case !(findNamedFile p target) of
+            Just found => pure (Just found)
+            Nothing => go es
 
 inputsCompile : Budget -> String -> String -> List String -> IO (Int, String)
 inputsCompile budget compiler cwd args = do
@@ -386,10 +387,11 @@ testFixedPairs budget compiler prefixDir tmp = do
                  pure (trim p)
                else pure dir
         (rc, msg) <- inputsCompile budget compiler tmp ["--prefix", prefixDir, "--total", "--emit=request", "-o", out ++ "/out.uir", dir ++ "/Main.idr"]
-        if rc == 0 && v1 == v2 then putStrLn (variant ++ " " ++ mode ++ " " ++ v1 ++ " " ++ v2 ++ " accepted") $> True
-        else if rc == 3 && v1 /= v2 && isInfixOf "While processing right hand side of ok" msg
-          then putStrLn (variant ++ " " ++ mode ++ " " ++ v1 ++ " " ++ v2 ++ " refused(ok)") $> True
-          else issue "fixed" ("unexpected " ++ variant ++ " " ++ mode ++ " " ++ v1 ++ " " ++ v2 ++ " exit " ++ show rc ++ "\n" ++ msg)
+        if rc == 0 && v1 == v2
+          then putStrLn (variant ++ " " ++ mode ++ " " ++ v1 ++ " " ++ v2 ++ " accepted") $> True
+          else if rc == 3 && v1 /= v2 && isInfixOf "While processing right hand side of ok" msg
+            then putStrLn (variant ++ " " ++ mode ++ " " ++ v1 ++ " " ++ v2 ++ " refused(ok)") $> True
+            else issue "fixed" ("unexpected " ++ variant ++ " " ++ mode ++ " " ++ v1 ++ " " ++ v2 ++ " exit " ++ show rc ++ "\n" ++ msg)
   oks <- for ["direct", "via-same"] $ \variant =>
     for ["warm", "cold"] $ \mode =>
       for [("1", "1"), ("2", "1"), ("2", "2"), ("1", "2"), ("1", "1")] $ \(a, b) =>
@@ -533,8 +535,9 @@ testLayoutReplay budget compiler prefixDir stdlib version tmp = do
         pure (r.status == 0 && !(text r.errors) == "" && !(text r.output) == "True\n")
       assertSame : String -> String -> String -> IO Bool
       assertSame mode before path =
-        if mode == "warm" then pure (!(bytes before) == !(bytes path))
-        else not <$> exists path
+        if mode == "warm"
+          then pure (!(bytes before) == !(bytes path))
+          else not <$> exists path
       seedOut : String -> String -> String -> IO ()
       seedOut mode before path =
         if mode == "warm"

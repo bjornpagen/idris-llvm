@@ -18,7 +18,13 @@ idris_library(
     source_dir = "src",
     ipkg = "idris-llvm-checker.ipkg",
     srcs = glob(["src/**/*.idr"]),
-    deps = ["//bazel/stdlib:base"],
+    deps = [
+        "//bazel/stdlib:base",
+        "//third_party:typecomb",
+        "//libs/idris-linear:idris_linear",
+        "//libs/idris-array:idris_array",
+        "//libs/idris-hash:idris_hash",
+    ],
     compiler_mode = "seed",
     ttc_version_file = ":active_ttc_version",
 )

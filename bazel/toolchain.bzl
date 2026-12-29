@@ -55,11 +55,24 @@ IdrisSeedToolchainInfo = provider(
     },
 )
 
+IdrisStageInfo = provider(
+    doc = "Complete, isolated artifacts produced by one native self-host stage.",
+    fields = {
+        "stage_name": "str: 'stage1', 'stage2', or 'stage3'.",
+        "executable": "File: standalone native compiler binary for this stage.",
+        "payload": "File: exact native compiler payload compared for parity (never a launcher).",
+        "request_uirm": "File: canonical .uirm request saved during this stage's compiler build.",
+        "prefix_dir": "File (tree artifact): isolated stage-local installed TTC prefix.",
+        "runfiles_depset": "depset[File]: artifacts required to invoke this stage.",
+    },
+)
+
 IdrisCompilerToolchainInfo = provider(
     doc = "Verified idris-llvm compiler paired with its checker ttcVersion and NativeArchiveInfo.",
     fields = {
-        "compiler": "File",
+        "compiler": "File: native stage-3 executable payload.",
         "compiler_files": "depset[File]",
+        "prefix_dir": "File (tree artifact): stage-3 installed TTC prefix.",
         "ttc_version_file": "File",
         "runtime_info": "NativeArchiveInfo",
     },
@@ -441,10 +454,12 @@ idris_seed_toolchain_def = rule(
 )
 
 def _idris_compiler_toolchain_impl(ctx):
+    stage = ctx.attr.compiler[IdrisStageInfo]
     return [platform_common.ToolchainInfo(
         compiler = IdrisCompilerToolchainInfo(
-            compiler = ctx.file.compiler,
-            compiler_files = depset(ctx.files.compiler),
+            compiler = stage.payload,
+            compiler_files = stage.runfiles_depset,
+            prefix_dir = stage.prefix_dir,
             ttc_version_file = ctx.file.ttc_version_file,
             runtime_info = ctx.attr.runtime,
         ),
@@ -453,7 +468,7 @@ def _idris_compiler_toolchain_impl(ctx):
 idris_compiler_toolchain = rule(
     implementation = _idris_compiler_toolchain_impl,
     attrs = {
-        "compiler": attr.label(mandatory = True, allow_single_file = True, executable = True, cfg = "exec"),
+        "compiler": attr.label(mandatory = True, providers = [IdrisStageInfo], cfg = "exec"),
         "ttc_version_file": attr.label(mandatory = True, allow_single_file = True),
         "runtime": attr.label(mandatory = True),
     },
