@@ -658,13 +658,12 @@ verifyPostPassWireRoots : (rawSums : List (Nat, List (List Ty))) -> (defs : List
                           (ops : List WireOp) -> (rootFns : List FnGraph) ->
                           Either ContractError (List (WireOp, FnId), WireIndex, List (Nat, SumRole))
 verifyPostPassWireRoots rawSums defs ops rootFns =
-  let sorted = sortByKey rawSums
-  in case checkStrictAsc sorted of
-       Left _ => Left ErrInvalidOperationTable
-       Right () => do
-         (wireIdx, reachable) <- verifyExportShapesTreeWith (fromSorted sorted) defs ops rootFns
-         ps <- pairExactRoots ops rootFns
-         Right (ps, wireIdx, reachable)
+  case stBuildUnique rawSums of
+    Left _ => Left ErrInvalidOperationTable
+    Right tree => do
+      (wireIdx, reachable) <- verifyExportShapesTreeWith tree defs ops rootFns
+      ps <- pairExactRoots ops rootFns
+      Right (ps, wireIdx, reachable)
 
 sealWasmBoundaryST : (lays : LayoutTable) -> List (Nat, SumRole) ->
                      ST s (Either CompileError (WasmBoundary lays))

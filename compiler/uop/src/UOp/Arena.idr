@@ -2286,20 +2286,13 @@ lookupCallee fn (MkCallees rows) = factAt rows fn
 SumFields : Type
 SumFields = ById Nat (Ranked (Ranked Ty))
 
-public export
-computeImmutableAfterAsc : SumRows -> SumRows -> Either Nat () -> Either VerifyError (SumTree Bool)
-computeImmutableAfterAsc ss _      (Left d)   = Left (ErrDuplicateSum (firstDupKey d ss))
-computeImmutableAfterAsc _  sorted (Right ()) = Right (finishImmutableBase (fromSorted sorted) sorted)
-
-public export
-computeImmutableSorted : SumRows -> SumRows -> Either VerifyError (SumTree Bool)
-computeImmutableSorted ss sorted = computeImmutableAfterAsc ss sorted (checkStrictAsc sorted)
-
 ||| Compute the exact greatest fixed point of `inspectCtors ImmutableResult`
-||| via reverse-edge BFS over unique sorted sum IDs (dense or sparse).
+||| via reverse-edge BFS over unique sum IDs (dense or sparse).
 public export
 computeImmutableSumTree : SumRows -> Either VerifyError (SumTree Bool)
-computeImmutableSumTree ss = computeImmutableSorted ss (sortByKey ss)
+computeImmutableSumTree ss = case stBuildUnique ss of
+  Left d     => Left (ErrDuplicateSum (firstDupKey d ss))
+  Right base => Right (finishImmutableBase base ss)
 
 public export
 sumTreeOk : SumTree Bool -> Nat -> Bool
@@ -2316,81 +2309,45 @@ immutableResultTyIn tbl t = isJust (inspectTy ImmutableResult (sumTreeVisit tbl)
 ||| Sealed per-sum `ImmutableResult` table admitted strictly by
 ||| `computeImmutableSumTree`. Constructor stays private so no caller can mint
 ||| an unproved table; retains the single checked `base` `SumTree` so downstream
-||| admission (`UOp.Contract`) reuses it without re-sorting or rebuilding.
+||| admission (`UOp.Contract`) reuses it without rebuilding.
 export
 data ImmutableSumTable : (0 ss : SumRows) -> Type where
   MkImmutableSumTable : {0 ss : SumRows} ->
-                        (base  : SumTree (List (List Ty))) ->
-                        (table : SumTree Bool) ->
-                        (0 baseEq : base = fromSorted (sortByKey ss)) ->
-                        (0 admitted : computeImmutableSumTree ss = Right table) ->
+                        (base      : SumTree (List (List Ty))) ->
+                        (table     : SumTree Bool) ->
+                        (0 baseBuilt : stBuildUnique ss = Right base) ->
+                        (0 tableEq   : table = finishImmutableBase base ss) ->
                         ImmutableSumTable ss
-
-admitImmutableAfterAsc : (ss, sorted : SumRows) -> (0 eqS : sortByKey ss = sorted) ->
-                         (r : Either Nat ()) -> (0 eqR : checkStrictAsc sorted = r) ->
-                         Either VerifyError (ImmutableSumTable ss)
-admitImmutableAfterAsc ss _ _ (Left d) _ = Left (ErrDuplicateSum (firstDupKey d ss))
-admitImmutableAfterAsc ss s eqS (Right ()) eqR = build ss s eqS eqR (fromSorted s) Refl
-  where
-    build : (ss', s' : SumRows) -> (0 eS : sortByKey ss' = s') ->
-            (0 eR : checkStrictAsc s' = Right ()) ->
-            (b : SumTree (List (List Ty))) -> (0 eB : fromSorted s' = b) ->
-            Either VerifyError (ImmutableSumTable ss')
-    build ss' s' eS eR b eB =
-      Right (MkImmutableSumTable b (finishImmutableBase b s')
-               (trans (sym eB) (cong fromSorted (sym eS)))
-               (rewrite eS in rewrite eR in rewrite eB in Refl))
 
 export
 admitImmutableSums : (ss : SumRows) -> Either VerifyError (ImmutableSumTable ss)
-admitImmutableSums ss = go (sortByKey ss) Refl
-  where
-    go : (sorted : SumRows) -> (0 eqS : sortByKey ss = sorted) ->
-         Either VerifyError (ImmutableSumTable ss)
-    go sorted eqS = admitImmutableAfterAsc ss sorted eqS (checkStrictAsc sorted) Refl
+admitImmutableSums ss with (stBuildUnique ss) proof h
+  _ | Left d     = Left (ErrDuplicateSum (firstDupKey d ss))
+  _ | Right base = Right (MkImmutableSumTable base (finishImmutableBase base ss) h Refl)
 
 export
 sumBaseTree : {0 ss : SumRows} -> ImmutableSumTable ss -> SumTree (List (List Ty))
 sumBaseTree (MkImmutableSumTable base _ _ _) = base
 
 export
-0 sumBaseTreeEq : {0 ss : SumRows} -> (t : ImmutableSumTable ss) ->
-                  sumBaseTree t = fromSorted (sortByKey ss)
-sumBaseTreeEq (MkImmutableSumTable _ _ baseEq _) = baseEq
+0 sumBaseTreeBuilt : {0 ss : SumRows} -> (t : ImmutableSumTable ss) ->
+                     stBuildUnique ss = Right (sumBaseTree t)
+sumBaseTreeBuilt (MkImmutableSumTable _ _ built _) = built
 
 export
 immutableTree : {0 ss : SumRows} -> ImmutableSumTable ss -> SumTree Bool
 immutableTree (MkImmutableSumTable _ tbl _ _) = tbl
 
 export
+0 immutableTableEq : {0 ss : SumRows} -> (t : ImmutableSumTable ss) ->
+                     immutableTree t = finishImmutableBase (sumBaseTree t) ss
+immutableTableEq (MkImmutableSumTable _ _ _ eq) = eq
+
+export
 0 immutableTableAdmitted : {0 ss : SumRows} -> (t : ImmutableSumTable ss) ->
                            computeImmutableSumTree ss = Right (immutableTree t)
-immutableTableAdmitted (MkImmutableSumTable _ _ _ eq) = eq
-
-||| Erased construction equation relating the sealed `ImmutableSumTable` output
-||| directly to `propagateBad` over the initial reverse-edge work state without
-||| exposing the private `MkImmutableSumTable` constructor.
-export
-0 admittedImmutableParts : {0 ss : SumRows} -> (t : ImmutableSumTable ss) ->
-                           (asc : checkStrictAsc (sortByKey ss) = Right () **
-                            immutableTree t = finishImmutable (stSize (fromSorted (sortByKey ss)))
-                                                (initImmState (fromSorted (sortByKey ss)) (sortByKey ss))
-                                                (initImmutableBudget (fromSorted (sortByKey ss)) (sortByKey ss)))
-admittedImmutableParts {ss} (MkImmutableSumTable _ tbl _ eq) = aux (checkStrictAsc (sortByKey ss)) Refl eq
-  where
-    aux : (r : Either Nat ()) -> checkStrictAsc (sortByKey ss) = r ->
-          computeImmutableAfterAsc ss (sortByKey ss) r = Right tbl ->
-          (asc : checkStrictAsc (sortByKey ss) = Right () **
-           tbl = finishImmutable (stSize (fromSorted (sortByKey ss)))
-                   (initImmState (fromSorted (sortByKey ss)) (sortByKey ss))
-                   (initImmutableBudget (fromSorted (sortByKey ss)) (sortByKey ss)))
-    aux (Left _)   _   h = case h of {}
-    aux (Right ()) asc h = (asc ** case h of Refl => Refl)
-
-export
-0 sumBaseTreeAsc : {0 ss : SumRows} -> (t : ImmutableSumTable ss) ->
-                   checkStrictAsc (sortByKey ss) = Right ()
-sumBaseTreeAsc t = fst (admittedImmutableParts t)
+immutableTableAdmitted (MkImmutableSumTable base tbl built eq) =
+  rewrite built in rewrite eq in Refl
 
 ||| What a module declares around its functions. A body is checked against
 ||| this alone, so no change to another function can undo the answer.
@@ -2416,20 +2373,15 @@ declaredSumTree : Declarations -> SumTree (List (List Ty))
 declaredSumTree ds = sumBaseTree (sumImmutableTable ds)
 
 export
-0 declaredSumTreeEq : (ds : Declarations) ->
-                      declaredSumTree ds = fromSorted (sortByKey (declaredSums ds))
-declaredSumTreeEq ds = sumBaseTreeEq ds.sumImmutable
-
-export
-0 declaredSumTreeAsc : (ds : Declarations) ->
-                       checkStrictAsc (sortByKey (declaredSums ds)) = Right ()
-declaredSumTreeAsc ds = sumBaseTreeAsc ds.sumImmutable
+0 declaredSumTreeBuilt : (ds : Declarations) ->
+                         stBuildUnique (declaredSums ds) = Right (declaredSumTree ds)
+declaredSumTreeBuilt ds = sumBaseTreeBuilt ds.sumImmutable
 
 export
 0 declaredSumTreeLookup : (ds : Declarations) -> (q : Nat) ->
                           stLookup q (declaredSumTree ds) = lookupRow q (declaredSums ds)
 declaredSumTreeLookup ds q =
-  rewrite declaredSumTreeEq ds in stLookupBaseEq (declaredSums ds) (declaredSumTreeAsc ds) q
+  stLookupBuildUnique (declaredSums ds) (declaredSumTree ds) (declaredSumTreeBuilt ds) q
 
 public export
 graphSignature : FnGraph -> FnSig

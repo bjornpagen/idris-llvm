@@ -431,18 +431,6 @@ verifyExportShapesTree : SumTree (List (List Ty)) -> List WireDef -> List WireOp
 verifyExportShapesTree sumTree defs ops fns =
   map (const ()) (verifyExportShapesTreeWith sumTree defs ops fns)
 
-public export
-verifyExportShapesAfterAsc : List (Nat, List (List Ty)) -> List WireDef -> List WireOp -> List FnGraph ->
-                             Either Nat () -> Either ContractError ()
-verifyExportShapesAfterAsc _      _    _   _   (Left _)   = Left ErrInvalidOperationTable
-verifyExportShapesAfterAsc sorted defs ops fns (Right ()) = verifyExportShapesTree (fromSorted sorted) defs ops fns
-
-public export
-verifyExportShapesSorted : List (Nat, List (List Ty)) -> List WireDef -> List WireOp -> List FnGraph ->
-                           Either ContractError ()
-verifyExportShapesSorted sorted defs ops fns =
-  verifyExportShapesAfterAsc sorted defs ops fns (checkStrictAsc sorted)
-
 ||| Structurally verify ordered IDRC export operations against actual module
 ||| `sums`, decoded `WireDef`s, and ordered root `FnGraph` signatures.
 ||| Reuses `UOp.Arena.SumTree` and checks back-edges before fuel exhaustion so
@@ -451,16 +439,16 @@ verifyExportShapesSorted sorted defs ops fns =
 public export
 verifyExportShapes : List (Nat, List (List Ty)) -> List WireDef -> List WireOp -> List FnGraph ->
                      Either ContractError ()
-verifyExportShapes ss defs ops fns = verifyExportShapesSorted (sortByKey ss) defs ops fns
+verifyExportShapes ss defs ops fns = case stBuildUnique ss of
+  Left _     => Left ErrInvalidOperationTable
+  Right tree => verifyExportShapesTree tree defs ops fns
 
 export
 0 verifyExportShapesFromDecls : (ds : Declarations) -> (defs : List WireDef) ->
                                 (ops : List WireOp) -> (fns : List FnGraph) ->
                                 verifyExportShapesTree (declaredSumTree ds) defs ops fns = Right () ->
                                 verifyExportShapes (declaredSums ds) defs ops fns = Right ()
-verifyExportShapesFromDecls ds defs ops fns ok =
-  trans (cong (verifyExportShapesAfterAsc (sortByKey (declaredSums ds)) defs ops fns) (declaredSumTreeAsc ds))
-        (trans (cong (\t => verifyExportShapesTree t defs ops fns) (sym (declaredSumTreeEq ds))) ok)
+verifyExportShapesFromDecls ds defs ops fns ok = rewrite declaredSumTreeBuilt ds in ok
 
 ||| Sealed IDRC release contract verified once against the module's declared
 ||| sums and ordered exported root functions. Retains the interface name,
@@ -523,13 +511,12 @@ admitLibraryContract : (contract : List Bits8) -> (rawSums : List (Nat, List (Li
                        Either ContractError (AdmittedContract contract rawSums rootFns)
 admitLibraryContract contract rawSums rootFns with (decodeReleaseNamed contract) proof rel
   _ | Left err = Left err
-  _ | Right (nm, ops, defs) with (checkStrictAsc (sortByKey rawSums)) proof asc
+  _ | Right (nm, ops, defs) with (stBuildUnique rawSums) proof built
     _ | Left _ = Left ErrInvalidOperationTable
-    _ | Right () with (verifyExportShapesTreeWith (fromSorted (sortByKey rawSums)) defs ops rootFns) proof chk
+    _ | Right tree with (verifyExportShapesTreeWith tree defs ops rootFns) proof chk
       _ | Left err = Left err
       _ | Right (ix, rs) = Right (CheckedContract nm ops defs ix rs (releaseNamedEq contract rel)
-          (trans (cong (verifyExportShapesAfterAsc (sortByKey rawSums) defs ops rootFns) asc)
-                 (shapesWithEq (fromSorted (sortByKey rawSums)) defs ops rootFns chk)))
+          (rewrite built in shapesWithEq tree defs ops rootFns chk))
 
 ||| Admit a library contract by reusing the already-checked `SumTree` carried
 ||| on `UOp.Arena.Declarations` (zero re-sorting or rebuilding).

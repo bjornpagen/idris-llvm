@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| The sum dependency index. Admission, immutable-result queries and the
-||| evaluator use the same ordered constructor rows, including sparse IDs.
+||| evaluator share one Red-Black balanced `SumTree` built directly by
+||| `stBuildUnique`, including sparse IDs.
 module UOp.SumIndex
 
 import Data.List
@@ -19,17 +20,20 @@ public export
 SumRows : Type
 SumRows = List (Nat, List (List Ty))
 
-||| Balanced binary search tree indexed by `Nat` sum IDs, with pure algebraic
-||| structure so erased proofs can induct directly over lookup and updates.
+public export
+data RBColor = Red | Black
+
+||| Red-Black balanced binary search tree indexed by `Nat` sum IDs, with pure
+||| algebraic structure so erased proofs induct directly over lookup/updates.
 public export
 data SumTree : Type -> Type where
   STLeaf : SumTree a
-  STNode : (key : Nat) -> (val : a) -> (left : SumTree a) -> (right : SumTree a) -> SumTree a
+  STNode : (color : RBColor) -> (key : Nat) -> (val : a) -> (left : SumTree a) -> (right : SumTree a) -> SumTree a
 
 public export
 stLookup : Nat -> SumTree a -> Maybe a
 stLookup _ STLeaf = Nothing
-stLookup q (STNode k v l r) = case compareNat q k of
+stLookup q (STNode _ k v l r) = case compareNat q k of
   LT => stLookup q l
   EQ => Just v
   GT => stLookup q r
@@ -37,190 +41,33 @@ stLookup q (STNode k v l r) = case compareNat q k of
 public export
 stSize : SumTree a -> Nat
 stSize STLeaf = Z
-stSize (STNode _ _ l r) = S (stSize l + stSize r)
+stSize (STNode _ _ _ l r) = S (stSize l + stSize r)
 
 public export
 stMap : (a -> b) -> SumTree a -> SumTree b
 stMap _ STLeaf = STLeaf
-stMap f (STNode k v l r) = STNode k (f v) (stMap f l) (stMap f r)
+stMap f (STNode c k v l r) = STNode c k (f v) (stMap f l) (stMap f r)
 
 public export
 stModify : Nat -> (a -> a) -> SumTree a -> SumTree a
 stModify _ _ STLeaf = STLeaf
-stModify q f (STNode k v l r) = case compareNat q k of
-  LT => STNode k v (stModify q f l) r
-  EQ => STNode k (f v) l r
-  GT => STNode k v l (stModify q f r)
+stModify q f (STNode c k v l r) = case compareNat q k of
+  LT => STNode c k v (stModify q f l) r
+  EQ => STNode c k (f v) l r
+  GT => STNode c k v l (stModify q f r)
 
 public export
 stMarkFalse : Nat -> SumTree Bool -> (Bool, SumTree Bool)
 stMarkFalse _ STLeaf = (False, STLeaf)
-stMarkFalse q (STNode k v l r) = case compareNat q k of
+stMarkFalse q (STNode c k v l r) = case compareNat q k of
   LT => case stMarkFalse q l of
-    (ch, l') => (ch, STNode k v l' r)
-  EQ => if v then (True, STNode k False l r) else (False, STNode k False l r)
+    (ch, l') => (ch, STNode c k v l' r)
+  EQ => if v then (True, STNode c k False l r) else (False, STNode c k False l r)
   GT => case stMarkFalse q r of
-    (ch, r') => (ch, STNode k v l r')
+    (ch, r') => (ch, STNode c k v l r')
 
-public export
-0 stToList : SumTree a -> List (Nat, a)
-stToList STLeaf = []
-stToList (STNode k v l r) = stToList l ++ ((k, v) :: stToList r)
-
-public export
-prependLeft : a -> (List a, List a) -> (List a, List a)
-prependLeft x pair = (x :: fst pair, snd pair)
-
-public export
-splitMid : List a -> List a -> (List a, List a)
-splitMid (_ :: _ :: fast) (x :: slow) =
-  prependLeft x (splitMid fast slow)
-splitMid _ slow = ([], slow)
-
-public export
-0 splitMidAppend : (fast, slow : List a) -> fst (splitMid fast slow) ++ snd (splitMid fast slow) = slow
-splitMidAppend (_ :: _ :: fast) (x :: slow) = cong (x ::) (splitMidAppend fast slow)
-splitMidAppend [] _ = Refl
-splitMidAppend [_] _ = Refl
-splitMidAppend (_ :: _ :: _) [] = Refl
-
-public export
-0 splitMidStrict : (fast, slow : List a) ->
-                   (0 le : LTE (length fast) (length slow)) ->
-                   (0 ge2 : LTE 2 (length fast)) ->
-                   (LT (length (fst (splitMid fast slow))) (length slow),
-                    LT (length (snd (splitMid fast slow))) (length slow))
-splitMidStrict (_ :: _ :: []) (x :: y :: ss) _ _ =
-  (LTESucc (LTESucc LTEZero), LTESucc reflexive)
-splitMidStrict (_ :: _ :: [_]) (x :: y :: ss) _ _ =
-  (LTESucc (LTESucc LTEZero), LTESucc reflexive)
-splitMidStrict (_ :: _ :: fs@(_ :: _ :: _)) (x :: y :: ss) (LTESucc (LTESucc le)) _ =
-  let (hL, hR) = splitMidStrict fs (y :: ss) (lteSuccRight le) (LTESucc (LTESucc LTEZero))
-  in (LTESucc hL, lteSuccRight hR)
-splitMidStrict [] _ _ ge2 = absurd ge2
-splitMidStrict [_] _ _ ge2 = absurd (fromLteSucc ge2)
-splitMidStrict (_ :: _ :: _) [] le _ = absurd le
-splitMidStrict (_ :: _ :: _) [_] le _ = absurd (fromLteSucc le)
-
-public export
-0 splitMidSndNonEmpty : (xs : List a) -> (0 ge2 : LTE 2 (length xs)) -> snd (splitMid xs xs) = [] -> Void
-splitMidSndNonEmpty xs ge2 eqEmpty =
-  let hL = fst (splitMidStrict xs xs reflexive ge2)
-      app = splitMidAppend xs xs
-      eqFst = trans (sym (appendNilRightNeutral (fst (splitMid xs xs))))
-                    (replace {p = \ys => fst (splitMid xs xs) ++ ys = xs} eqEmpty app)
-  in succNotLTEpred (replace {p = \ys => LT (length ys) (length xs)} eqFst hL)
-
-public export
-mergeByKey : List (Nat, a) -> List (Nat, a) -> List (Nat, a)
-mergeByKey [] ys = ys
-mergeByKey xs [] = xs
-mergeByKey (x :: xs) (y :: ys) = case compareNat (fst x) (fst y) of
-  GT => y :: mergeByKey (x :: xs) ys
-  _  => x :: mergeByKey xs (y :: ys)
-
-public export
-0 sortLeftOk : {0 a : Type} -> (k : Nat) -> (x, y : (Nat, a)) -> (rest : List (Nat, a)) ->
-               (0 ok : LTE (length (x :: y :: rest)) (S k)) ->
-               LTE (length (fst (splitMid (x :: y :: rest) (x :: y :: rest)))) k
-sortLeftOk _ x y rest ok =
-  fromLteSucc (transitive (fst (splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero)))) ok)
-
-public export
-0 sortRightOk : {0 a : Type} -> (k : Nat) -> (x, y : (Nat, a)) -> (rest : List (Nat, a)) ->
-                (0 ok : LTE (length (x :: y :: rest)) (S k)) ->
-                LTE (length (snd (splitMid (x :: y :: rest) (x :: y :: rest)))) k
-sortRightOk _ x y rest ok =
-  fromLteSucc (transitive (snd (splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero)))) ok)
-
-public export
-0 splitTreeLeftOk : {0 a : Type} -> (k : Nat) -> (x, y : (Nat, a)) -> (rest : List (Nat, a)) ->
-                    (0 ok : LTE (length (x :: y :: rest)) (S k)) ->
-                    {0 l, r : List (Nat, a)} -> {0 mk : Nat} -> {0 mv : a} ->
-                    (0 spEq : splitMid (x :: y :: rest) (x :: y :: rest) = (l, (mk, mv) :: r)) ->
-                    LTE (length l) k
-splitTreeLeftOk _ x y rest ok spEq =
-  fromLteSucc (transitive (replace {p = \ys => LT (length ys) (length (x :: y :: rest))} (cong fst spEq)
-    (fst (splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero))))) ok)
-
-public export
-0 splitTreeRightOk : {0 a : Type} -> (k : Nat) -> (x, y : (Nat, a)) -> (rest : List (Nat, a)) ->
-                     (0 ok : LTE (length (x :: y :: rest)) (S k)) ->
-                     {0 l, r : List (Nat, a)} -> {0 mk : Nat} -> {0 mv : a} ->
-                     (0 spEq : splitMid (x :: y :: rest) (x :: y :: rest) = (l, (mk, mv) :: r)) ->
-                     LTE (length r) k
-splitTreeRightOk _ x y rest ok spEq =
-  fromLteSucc (transitive (lteSuccLeft (replace {p = \ys => LT (length ys) (length (x :: y :: rest))} (cong snd spEq)
-    (snd (splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero)))))) ok)
-
-mutual
-  ||| Merge sort bounded by an erased length proof (no zero-budget fallback arm).
-  public export
-  total
-  sortByKeyGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) -> List (Nat, a)
-  sortByKeyGo _ [] _ = []
-  sortByKeyGo _ [x] _ = [x]
-  sortByKeyGo Z (_ :: _ :: _) ok = void (uninhabited ok)
-  sortByKeyGo (S k) (x :: y :: rest) ok =
-    sortHalves k (splitMid (x :: y :: rest) (x :: y :: rest))
-      (sortLeftOk k x y rest ok) (sortRightOk k x y rest ok)
-
-  public export
-  total
-  sortHalves : (k : Nat) -> (halves : (List (Nat, a), List (Nat, a))) ->
-               (0 lOk : LTE (length (fst halves)) k) ->
-               (0 rOk : LTE (length (snd halves)) k) ->
-               List (Nat, a)
-  sortHalves k halves lOk rOk =
-    mergeByKey (sortByKeyGo k (fst halves) lOk) (sortByKeyGo k (snd halves) rOk)
-
-public export
-sortByKey : List (Nat, a) -> List (Nat, a)
-sortByKey xs = sortByKeyGo (length xs) xs reflexive
-
-public export
-checkStrictAsc : List (Nat, a) -> Either Nat ()
-checkStrictAsc [] = Right ()
-checkStrictAsc [_] = Right ()
-checkStrictAsc ((k1, _) :: rest@((k2, _) :: _)) = case compareNat k1 k2 of
-  LT => checkStrictAsc rest
-  _  => Left k1
-
-mutual
-  ||| Build a balanced BST from strictly ascending rows (no zero-budget or empty-right fallback).
-  public export
-  total
-  fromSortedGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) -> SumTree a
-  fromSortedGo _ [] _ = STLeaf
-  fromSortedGo _ [x] _ = STNode (fst x) (snd x) STLeaf STLeaf
-  fromSortedGo Z (_ :: _ :: _) ok = void (uninhabited ok)
-  fromSortedGo (S k) (x :: y :: rest) ok =
-    fromSortedSplit k x y rest ok (splitMid (x :: y :: rest) (x :: y :: rest)) Refl
-
-  public export
-  total
-  fromSortedSplit : (k : Nat) -> (x, y : (Nat, a)) -> (rest : List (Nat, a)) ->
-                    (0 ok : LTE (length (x :: y :: rest)) (S k)) ->
-                    (sp : (List (Nat, a), List (Nat, a))) ->
-                    (0 spEq : splitMid (x :: y :: rest) (x :: y :: rest) = sp) -> SumTree a
-  fromSortedSplit k x y rest ok (_, []) spEq =
-    void (splitMidSndNonEmpty (x :: y :: rest) (LTESucc (LTESucc LTEZero)) (cong snd spEq))
-  fromSortedSplit k x y rest ok (l, (mKey, mVal) :: r) spEq =
-    STNode mKey mVal
-      (fromSortedGo k l (splitTreeLeftOk k x y rest ok spEq))
-      (fromSortedGo k r (splitTreeRightOk k x y rest ok spEq))
-
-public export
-fromSorted : List (Nat, a) -> SumTree a
-fromSorted xs = fromSortedGo (length xs) xs reflexive
-
-||| Linear row lookup matching `UOp.Types.lookupSum` on `rowsToSums`.
-public export
-lookupRow : Nat -> List (Nat, a) -> Maybe a
-lookupRow _ [] = Nothing
-lookupRow q ((k, v) :: rest) = if k == q then Just v else lookupRow q rest
-
--- Reuses `UOp.Switch.{compareSame, compareLess, compareGreater}` and `Data.Nat.succNotLTEpred`.
+-- Shared `Nat` equality & comparison helpers (reused by `UOp.Proofs.Value`,
+-- `UOp.Pass.DirectResult.Certificate`, and the BST proofs below).
 public export
 0 natEqSelf : (n : Nat) -> (n == n) = True
 natEqSelf Z = Refl
@@ -244,194 +91,502 @@ public export
 ltCompareNat Z (S _) _ = Refl
 ltCompareNat (S a) (S b) (LTESucc h) = ltCompareNat a b h
 
-0 elemAppendLeft' : Elem x xs -> Elem x (xs ++ ys)
-elemAppendLeft' Here = Here
-elemAppendLeft' (There p) = There (elemAppendLeft' p)
-
-0 elemAppendRight' : (xs : List a) -> Elem x ys -> Elem x (xs ++ ys)
-elemAppendRight' [] p = p
-elemAppendRight' (_ :: xs) p = There (elemAppendRight' xs p)
-
-0 elemAppendSplit : (xs, ys : List a) -> Elem x (xs ++ ys) -> Either (Elem x xs) (Elem x ys)
-elemAppendSplit [] _ p = Right p
-elemAppendSplit (_ :: _) _ Here = Left Here
-elemAppendSplit (_ :: xs) ys (There p) = case elemAppendSplit xs ys p of
-  Left l  => Left (There l)
-  Right r => Right r
+public export
+0 gtCompareNat : (a, b : Nat) -> LT b a -> compareNat a b = GT
+gtCompareNat (S _) Z _ = Refl
+gtCompareNat (S a) (S b) (LTESucc h) = gtCompareNat a b h
 
 public export
-0 mergeByKeyElem : (xs, ys : List (Nat, a)) -> (kv : (Nat, a)) ->
-                   Elem kv (mergeByKey xs ys) -> Either (Elem kv xs) (Elem kv ys)
-mergeByKeyElem [] _ _ p = Right p
-mergeByKeyElem (_ :: _) [] _ p = Left p
-mergeByKeyElem (x :: xs) (y :: ys) kv p with (compareNat (fst x) (fst y))
-  _ | LT = case p of
-             Here => Left Here
-             There q => case mergeByKeyElem xs (y :: ys) kv q of
-               Left l  => Left (There l)
-               Right r => Right r
-  _ | EQ = case p of
-             Here => Left Here
-             There q => case mergeByKeyElem xs (y :: ys) kv q of
-               Left l  => Left (There l)
-               Right r => Right r
-  _ | GT = case p of
-             Here => Right Here
-             There q => case mergeByKeyElem (x :: xs) ys kv q of
-               Left l  => Left l
-               Right r => Right (There r)
+0 eqCompareNat : (a : Nat) -> compareNat a a = EQ
+eqCompareNat Z = Refl
+eqCompareNat (S k) = eqCompareNat k
+
+-- Okasaki Red-Black unique-key BST insertion (guaranteed O(N log N) even on
+-- strictly ascending sum IDs). Non-overlapping clauses make every rotation
+-- lemma reduce definitionally without wildcards.
+public export
+makeBlack : SumTree a -> SumTree a
+makeBlack STLeaf = STLeaf
+makeBlack (STNode _ k v l r) = STNode Black k v l r
 
 public export
-0 elemMergeByKeyLeft : (xs, ys : List (Nat, a)) -> (kv : (Nat, a)) ->
-                       Elem kv xs -> Elem kv (mergeByKey xs ys)
-elemMergeByKeyLeft [] _ _ p = absurd p
-elemMergeByKeyLeft (_ :: _) [] _ p = p
-elemMergeByKeyLeft (x :: xs) (y :: ys) kv p with (compareNat (fst x) (fst y))
-  _ | LT = case p of
-             Here => Here
-             There q => There (elemMergeByKeyLeft xs (y :: ys) kv q)
-  _ | EQ = case p of
-             Here => Here
-             There q => There (elemMergeByKeyLeft xs (y :: ys) kv q)
-  _ | GT = There (elemMergeByKeyLeft (x :: xs) ys kv p)
+balanceL : RBColor -> Nat -> a -> SumTree a -> SumTree a -> SumTree a
+balanceL Red   k v l r = STNode Red k v l r
+balanceL Black k v STLeaf r = STNode Black k v STLeaf r
+balanceL Black k v l@(STNode Black _ _ _ _) r = STNode Black k v l r
+balanceL Black z vz (STNode Red y vy (STNode Red x vx a b) c) d =
+  STNode Red y vy (STNode Black x vx a b) (STNode Black z vz c d)
+balanceL Black z vz (STNode Red x vx a (STNode Red y vy b c)) d =
+  STNode Red y vy (STNode Black x vx a b) (STNode Black z vz c d)
+balanceL Black k v l@(STNode Red _ _ STLeaf STLeaf) r = STNode Black k v l r
+balanceL Black k v l@(STNode Red _ _ STLeaf (STNode Black _ _ _ _)) r = STNode Black k v l r
+balanceL Black k v l@(STNode Red _ _ (STNode Black _ _ _ _) STLeaf) r = STNode Black k v l r
+balanceL Black k v l@(STNode Red _ _ (STNode Black _ _ _ _) (STNode Black _ _ _ _)) r = STNode Black k v l r
 
 public export
-0 elemMergeByKeyRight : (xs, ys : List (Nat, a)) -> (kv : (Nat, a)) ->
-                        Elem kv ys -> Elem kv (mergeByKey xs ys)
-elemMergeByKeyRight [] _ _ p = p
-elemMergeByKeyRight (_ :: _) [] _ p = absurd p
-elemMergeByKeyRight (x :: xs) (y :: ys) kv p with (compareNat (fst x) (fst y))
-  _ | LT = There (elemMergeByKeyRight xs (y :: ys) kv p)
-  _ | EQ = There (elemMergeByKeyRight xs (y :: ys) kv p)
-  _ | GT = case p of
-             Here => Here
-             There q => There (elemMergeByKeyRight (x :: xs) ys kv q)
+balanceR : RBColor -> Nat -> a -> SumTree a -> SumTree a -> SumTree a
+balanceR Red   k v l r = STNode Red k v l r
+balanceR Black k v l STLeaf = STNode Black k v l STLeaf
+balanceR Black k v l r@(STNode Black _ _ _ _) = STNode Black k v l r
+balanceR Black x vx a (STNode Red z vz (STNode Red y vy b c) d) =
+  STNode Red y vy (STNode Black x vx a b) (STNode Black z vz c d)
+balanceR Black x vx a (STNode Red y vy b (STNode Red z vz c d)) =
+  STNode Red y vy (STNode Black x vx a b) (STNode Black z vz c d)
+balanceR Black k v l r@(STNode Red _ _ STLeaf STLeaf) = STNode Black k v l r
+balanceR Black k v l r@(STNode Red _ _ STLeaf (STNode Black _ _ _ _)) = STNode Black k v l r
+balanceR Black k v l r@(STNode Red _ _ (STNode Black _ _ _ _) STLeaf) = STNode Black k v l r
+balanceR Black k v l r@(STNode Red _ _ (STNode Black _ _ _ _) (STNode Black _ _ _ _)) = STNode Black k v l r
 
 public export
-0 sortByKeyGoElem : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) ->
-                    (kv : (Nat, a)) -> Elem kv (sortByKeyGo budget xs ok) -> Elem kv xs
-sortByKeyGoElem Z [] _ _ p = p
-sortByKeyGoElem (S _) [] _ _ p = p
-sortByKeyGoElem Z [_] _ _ p = p
-sortByKeyGoElem (S _) [_] _ _ p = p
-sortByKeyGoElem Z (_ :: _ :: _) ok _ _ = void (uninhabited ok)
-sortByKeyGoElem (S k) (x :: y :: rest) ok kv p =
-  let elSplit = case mergeByKeyElem (sortByKeyGo k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) (sortLeftOk k x y rest ok))
-                                    (sortByKeyGo k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) (sortRightOk k x y rest ok)) kv p of
-        Left l  => elemAppendLeft' (sortByKeyGoElem k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) (sortLeftOk k x y rest ok) kv l)
-        Right r => elemAppendRight' (fst (splitMid (x :: y :: rest) (x :: y :: rest)))
-                                    (sortByKeyGoElem k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) (sortRightOk k x y rest ok) kv r)
-  in replace {p = Elem kv} (splitMidAppend (x :: y :: rest) (x :: y :: rest)) elSplit
+stInsertGo : Nat -> a -> SumTree a -> Either Nat (SumTree a)
+stInsertGo k v STLeaf = Right (STNode Red k v STLeaf STLeaf)
+stInsertGo k v (STNode c k' v' l r) = case compareNat k k' of
+  LT => case stInsertGo k v l of
+    Left d   => Left d
+    Right l' => Right (balanceL c k' v' l' r)
+  EQ => Left k
+  GT => case stInsertGo k v r of
+    Left d   => Left d
+    Right r' => Right (balanceR c k' v' l r')
 
 public export
-0 elemSortByKeyGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) ->
-                    (kv : (Nat, a)) -> Elem kv xs -> Elem kv (sortByKeyGo budget xs ok)
-elemSortByKeyGo Z [] _ _ p = p
-elemSortByKeyGo (S _) [] _ _ p = p
-elemSortByKeyGo Z [_] _ _ p = p
-elemSortByKeyGo (S _) [_] _ _ p = p
-elemSortByKeyGo Z (_ :: _ :: _) ok _ _ = void (uninhabited ok)
-elemSortByKeyGo (S k) (x :: y :: rest) ok kv p =
-  let elApp = replace {p = Elem kv} (sym (splitMidAppend (x :: y :: rest) (x :: y :: rest))) p
-  in case elemAppendSplit (fst (splitMid (x :: y :: rest) (x :: y :: rest))) (snd (splitMid (x :: y :: rest) (x :: y :: rest))) elApp of
-       Left l  => elemMergeByKeyLeft (sortByKeyGo k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) (sortLeftOk k x y rest ok))
-                                     (sortByKeyGo k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) (sortRightOk k x y rest ok)) kv
-                                     (elemSortByKeyGo k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) (sortLeftOk k x y rest ok) kv l)
-       Right r => elemMergeByKeyRight (sortByKeyGo k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) (sortLeftOk k x y rest ok))
-                                      (sortByKeyGo k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) (sortRightOk k x y rest ok)) kv
-                                      (elemSortByKeyGo k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) (sortRightOk k x y rest ok) kv r)
+stInsertUnique : Nat -> a -> SumTree a -> Either Nat (SumTree a)
+stInsertUnique k v t = case stInsertGo k v t of
+  Left d   => Left d
+  Right t' => Right (makeBlack t')
+
+||| Build a balanced Red-Black `SumTree` directly from `List (Nat, a)`.
+||| Returns `Left dupKey` if any key repeats. Right-to-left insertion preserves
+||| `lookupRow` order cleanly via `stLookupBuildUnique`.
+public export
+stBuildUnique : List (Nat, a) -> Either Nat (SumTree a)
+stBuildUnique [] = Right STLeaf
+stBuildUnique ((k, v) :: rest) = case stBuildUnique rest of
+  Left d  => Left d
+  Right t => stInsertUnique k v t
+
+||| Linear row lookup matching `UOp.Types.lookupSum` on `rowsToSums`.
+public export
+lookupRow : Nat -> List (Nat, a) -> Maybe a
+lookupRow _ [] = Nothing
+lookupRow q ((k, v) :: rest) = if k == q then Just v else lookupRow q rest
+
+-- BST invariant & exact lookup/membership laws for `stBuildUnique`
 
 public export
-0 sortByKeyElem : (ss : List (Nat, a)) -> (kv : (Nat, a)) -> Elem kv (sortByKey ss) -> Elem kv ss
-sortByKeyElem ss = sortByKeyGoElem (length ss) ss reflexive
+0 AllKeys : (Nat -> Type) -> SumTree a -> Type
+AllKeys _ STLeaf = ()
+AllKeys p (STNode _ k _ l r) = (p k, AllKeys p l, AllKeys p r)
+
+0 allKeysWeaken : {0 p, q : Nat -> Type} -> ((x : Nat) -> p x -> q x) ->
+                  (t : SumTree a) -> AllKeys p t -> AllKeys q t
+allKeysWeaken _ STLeaf _ = ()
+allKeysWeaken f (STNode _ k _ l r) (pk, pl, pr) =
+  (f k pk, allKeysWeaken f l pl, allKeysWeaken f r pr)
 
 public export
-0 elemSortByKey : (ss : List (Nat, a)) -> (kv : (Nat, a)) -> Elem kv ss -> Elem kv (sortByKey ss)
-elemSortByKey ss = elemSortByKeyGo (length ss) ss reflexive
+0 BST : SumTree a -> Type
+BST STLeaf = ()
+BST (STNode _ k _ l r) = (AllKeys (\x => LT x k) l, AllKeys (\x => LT k x) r, BST l, BST r)
 
-0 checkStrictAscTail : (x : (Nat, a)) -> (xs : List (Nat, a)) ->
-                       checkStrictAsc (x :: xs) = Right () ->
-                       (checkStrictAsc xs = Right (), (y : (Nat, a)) -> Elem y xs -> LT (fst x) (fst y))
-checkStrictAscTail _ [] _ = (Refl, \_, p => absurd p)
-checkStrictAscTail (k1, v1) ((k2, v2) :: rest) h with (compareNat k1 k2) proof cmp1
+0 elimBalanceL : {0 a : Type} -> {0 P : SumTree a -> SumTree a -> Type} ->
+                 (0 onLL : (z : Nat) -> (vz : a) -> (y : Nat) -> (vy : a) -> (x : Nat) -> (vx : a) -> (a1, b, c, d : SumTree a) ->
+                           P (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+                             (STNode Black z vz (STNode Red y vy (STNode Red x vx a1 b) c) d)) ->
+                 (0 onLR : (z : Nat) -> (vz : a) -> (x : Nat) -> (vx : a) -> (y : Nat) -> (vy : a) -> (a1, b, c, d : SumTree a) ->
+                           P (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+                             (STNode Black z vz (STNode Red x vx a1 (STNode Red y vy b c)) d)) ->
+                 (0 onSame : (col : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                             P (STNode col k v l r) (STNode col k v l r)) ->
+                 (col : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                 P (balanceL col k v l r) (STNode col k v l r)
+elimBalanceL _ _ s Red k v l r = s Red k v l r
+elimBalanceL _ _ s Black k v STLeaf r = s Black k v STLeaf r
+elimBalanceL _ _ s Black k v l@(STNode Black _ _ _ _) r = s Black k v l r
+elimBalanceL ll _ _ Black z vz (STNode Red y vy (STNode Red x vx a1 b) c) d = ll z vz y vy x vx a1 b c d
+elimBalanceL _ lr _ Black z vz (STNode Red x vx a1 (STNode Red y vy b c)) d = lr z vz x vx y vy a1 b c d
+elimBalanceL _ _ s Black k v l@(STNode Red _ _ STLeaf STLeaf) r = s Black k v l r
+elimBalanceL _ _ s Black k v l@(STNode Red _ _ STLeaf (STNode Black _ _ _ _)) r = s Black k v l r
+elimBalanceL _ _ s Black k v l@(STNode Red _ _ (STNode Black _ _ _ _) STLeaf) r = s Black k v l r
+elimBalanceL _ _ s Black k v l@(STNode Red _ _ (STNode Black _ _ _ _) (STNode Black _ _ _ _)) r = s Black k v l r
+
+0 elimBalanceR : {0 a : Type} -> {0 P : SumTree a -> SumTree a -> Type} ->
+                 (0 onRL : (x : Nat) -> (vx : a) -> (z : Nat) -> (vz : a) -> (y : Nat) -> (vy : a) -> (a1, b, c, d : SumTree a) ->
+                           P (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+                             (STNode Black x vx a1 (STNode Red z vz (STNode Red y vy b c) d))) ->
+                 (0 onRR : (x : Nat) -> (vx : a) -> (y : Nat) -> (vy : a) -> (z : Nat) -> (vz : a) -> (a1, b, c, d : SumTree a) ->
+                           P (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+                             (STNode Black x vx a1 (STNode Red y vy b (STNode Red z vz c d)))) ->
+                 (0 onSame : (col : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                             P (STNode col k v l r) (STNode col k v l r)) ->
+                 (col : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                 P (balanceR col k v l r) (STNode col k v l r)
+elimBalanceR _ _ s Red k v l r = s Red k v l r
+elimBalanceR _ _ s Black k v l STLeaf = s Black k v l STLeaf
+elimBalanceR _ _ s Black k v l r@(STNode Black _ _ _ _) = s Black k v l r
+elimBalanceR rl _ _ Black x vx a1 (STNode Red z vz (STNode Red y vy b c) d) = rl x vx z vz y vy a1 b c d
+elimBalanceR _ rr _ Black x vx a1 (STNode Red y vy b (STNode Red z vz c d)) = rr x vx y vy z vz a1 b c d
+elimBalanceR _ _ s Black k v l r@(STNode Red _ _ STLeaf STLeaf) = s Black k v l r
+elimBalanceR _ _ s Black k v l r@(STNode Red _ _ STLeaf (STNode Black _ _ _ _)) = s Black k v l r
+elimBalanceR _ _ s Black k v l r@(STNode Red _ _ (STNode Black _ _ _ _) STLeaf) = s Black k v l r
+elimBalanceR _ _ s Black k v l r@(STNode Red _ _ (STNode Black _ _ _ _) (STNode Black _ _ _ _)) = s Black k v l r
+
+0 ltTrans : LT a b -> LT b c -> LT a c
+ltTrans ab bc = transitive ab (lteSuccLeft bc)
+
+0 rotAllKeysL : {0 p : Nat -> Type} ->
+                AllKeys p (STNode Black z vz (STNode Red y vy (STNode Red x vx a1 b) c) d) ->
+                AllKeys p (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+rotAllKeysL (pz, (py, (px, pa, pb), pc), pd) = (py, (px, pa, pb), (pz, pc, pd))
+
+0 rotAllKeysLR : {0 p : Nat -> Type} ->
+                 AllKeys p (STNode Black z vz (STNode Red x vx a1 (STNode Red y vy b c)) d) ->
+                 AllKeys p (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+rotAllKeysLR (pz, (px, pa, (py, pb, pc)), pd) = (py, (px, pa, pb), (pz, pc, pd))
+
+0 rotAllKeysRL : {0 p : Nat -> Type} ->
+                 AllKeys p (STNode Black x vx a1 (STNode Red z vz (STNode Red y vy b c) d)) ->
+                 AllKeys p (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+rotAllKeysRL (px, pa, (pz, (py, pb, pc), pd)) = (py, (px, pa, pb), (pz, pc, pd))
+
+0 rotAllKeysRR : {0 p : Nat -> Type} ->
+                 AllKeys p (STNode Black x vx a1 (STNode Red y vy b (STNode Red z vz c d))) ->
+                 AllKeys p (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+rotAllKeysRR (px, pa, (py, pb, (pz, pc, pd))) = (py, (px, pa, pb), (pz, pc, pd))
+
+0 rotBSTLL : BST (STNode Black z vz (STNode Red y vy (STNode Red x vx a1 b) c) d) ->
+             BST (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+rotBSTLL ((lyz, _, _), rz, (lxy, lcy, (lx, lb, ba, bb), bc), bd) =
+  ( lxy
+  , (lyz, lcy, allKeysWeaken (\_, lw => ltTrans lyz lw) d rz)
+  , (lx, lb, ba, bb)
+  , (lcy, rz, bc, bd) )
+
+0 rotBSTLR : BST (STNode Black z vz (STNode Red x vx a1 (STNode Red y vy b c)) d) ->
+             BST (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+rotBSTLR ((_, (_, _, (lyz, _, _)), _), rz, (la, (lxy, _, _), ba, (lby, lcy, bb, bc)), bd) =
+  ( (lxy, allKeysWeaken (\_, lw => ltTrans lw lxy) a1 la, lby)
+  , (lyz, lcy, allKeysWeaken (\_, lw => ltTrans lyz lw) d rz)
+  , (la, lby, ba, bb)
+  , (lcy, rz, bc, bd) )
+
+0 rotBSTRL : BST (STNode Black x vx a1 (STNode Red z vz (STNode Red y vy b c) d)) ->
+             BST (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+rotBSTRL (lx, (_, (lxy, _, _), _), ba, ((lyz, lby, lcy), rz, (lby', lcy', bb, bc), bd)) =
+  ( (lxy, allKeysWeaken (\_, lw => ltTrans lw lxy) a1 lx, lby')
+  , (lyz, lcy, allKeysWeaken (\_, lw => ltTrans lyz lw) d rz)
+  , (lx, lby', ba, bb)
+  , (lcy', rz, bc, bd) )
+
+0 rotBSTRR : BST (STNode Black x vx a1 (STNode Red y vy b (STNode Red z vz c d))) ->
+             BST (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d))
+rotBSTRR (lx, (lxy, lxb, _), ba, (lby, (lyz, lcz, ldz), bb, (lcz', rdz, bc, bd))) =
+  ( (lxy, allKeysWeaken (\_, lw => ltTrans lw lxy) a1 lx, lby)
+  , (lyz, lcz, ldz)
+  , (lx, lby, ba, bb)
+  , (lcz', rdz, bc, bd) )
+
+0 balanceLAllKeys : {0 p : Nat -> Type} -> (c : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                    AllKeys p (STNode c k v l r) -> AllKeys p (balanceL c k v l r)
+balanceLAllKeys = elimBalanceL {P = \out, inp => AllKeys p inp -> AllKeys p out}
+  (\_, _, _, _, _, _, _, _, _, _ => rotAllKeysL)
+  (\_, _, _, _, _, _, _, _, _, _ => rotAllKeysLR)
+  (\_, _, _, _, _ => id)
+
+0 balanceRAllKeys : {0 p : Nat -> Type} -> (c : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                    AllKeys p (STNode c k v l r) -> AllKeys p (balanceR c k v l r)
+balanceRAllKeys = elimBalanceR {P = \out, inp => AllKeys p inp -> AllKeys p out}
+  (\_, _, _, _, _, _, _, _, _, _ => rotAllKeysRL)
+  (\_, _, _, _, _, _, _, _, _, _ => rotAllKeysRR)
+  (\_, _, _, _, _ => id)
+
+0 balanceLBST : (c : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                BST (STNode c k v l r) -> BST (balanceL c k v l r)
+balanceLBST = elimBalanceL {P = \out, inp => BST inp -> BST out}
+  (\_, _, _, _, _, _, _, _, _, _ => rotBSTLL)
+  (\_, _, _, _, _, _, _, _, _, _ => rotBSTLR)
+  (\_, _, _, _, _ => id)
+
+0 balanceRBST : (c : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                BST (STNode c k v l r) -> BST (balanceR c k v l r)
+balanceRBST = elimBalanceR {P = \out, inp => BST inp -> BST out}
+  (\_, _, _, _, _, _, _, _, _, _ => rotBSTRL)
+  (\_, _, _, _, _, _, _, _, _, _ => rotBSTRR)
+  (\_, _, _, _, _ => id)
+
+0 lookupRotLL : (q, z, y, x : Nat) -> (vz, vy, vx : a) -> (a1, b, c, d : SumTree a) ->
+                (0 lyz : LT y z) ->
+                stLookup q (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d)) =
+                stLookup q (STNode Black z vz (STNode Red y vy (STNode Red x vx a1 b) c) d)
+lookupRotLL q z y _ _ _ _ _ _ _ _ lyz with (compareNat q y) proof cy
+  _ | LT = rewrite ltCompareNat q z (ltTrans (compareLess q y cy) lyz) in rewrite cy in Refl
+  _ | EQ = rewrite ltCompareNat q z (replace {p = \w => LT w z} (sym (compareSame q y cy)) lyz) in rewrite cy in Refl
+  _ | GT with (compareNat q z)
+    _ | LT = rewrite cy in Refl
+    _ | EQ = Refl
+    _ | GT = Refl
+
+0 lookupRotLR : (q, z, x, y : Nat) -> (vz, vx, vy : a) -> (a1, b, c, d : SumTree a) ->
+                (0 lxy : LT x y) -> (0 lyz : LT y z) ->
+                stLookup q (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d)) =
+                stLookup q (STNode Black z vz (STNode Red x vx a1 (STNode Red y vy b c)) d)
+lookupRotLR q z x y _ _ _ _ _ _ _ lxy lyz with (compareNat q y) proof cy
+  _ | LT = rewrite ltCompareNat q z (ltTrans (compareLess q y cy) lyz) in
+           case compareNat q x of
+             LT => Refl
+             EQ => Refl
+             GT => rewrite cy in Refl
+  _ | EQ =
+    let eqQY = compareSame q y cy
+        ltQZ = replace {p = \w => LT w z} (sym eqQY) lyz
+        gtQX = replace {p = \w => LT x w} (sym eqQY) lxy
+    in rewrite ltCompareNat q z ltQZ in rewrite gtCompareNat q x gtQX in rewrite cy in Refl
+  _ | GT = rewrite gtCompareNat q x (ltTrans lxy (compareGreater q y cy)) in
+           case compareNat q z of
+             LT => rewrite cy in Refl
+             EQ => Refl
+             GT => Refl
+
+0 lookupRotRL : (q, x, z, y : Nat) -> (vx, vz, vy : a) -> (a1, b, c, d : SumTree a) ->
+                (0 lxy : LT x y) -> (0 lyz : LT y z) ->
+                stLookup q (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d)) =
+                stLookup q (STNode Black x vx a1 (STNode Red z vz (STNode Red y vy b c) d))
+lookupRotRL q x z y _ _ _ _ _ _ _ lxy lyz with (compareNat q y) proof cy
+  _ | LT = rewrite ltCompareNat q z (ltTrans (compareLess q y cy) lyz) in
+           case compareNat q x of
+             LT => Refl
+             EQ => Refl
+             GT => rewrite cy in Refl
+  _ | EQ =
+    let eqQY = compareSame q y cy
+        gtQX = replace {p = \w => LT x w} (sym eqQY) lxy
+        ltQZ = replace {p = \w => LT w z} (sym eqQY) lyz
+    in rewrite gtCompareNat q x gtQX in rewrite ltCompareNat q z ltQZ in rewrite cy in Refl
+  _ | GT = rewrite gtCompareNat q x (ltTrans lxy (compareGreater q y cy)) in
+           case compareNat q z of
+             LT => rewrite cy in Refl
+             EQ => Refl
+             GT => Refl
+
+0 lookupRotRR : (q, x, y, z : Nat) -> (vx, vy, vz : a) -> (a1, b, c, d : SumTree a) ->
+                (0 lxy : LT x y) ->
+                stLookup q (STNode Red y vy (STNode Black x vx a1 b) (STNode Black z vz c d)) =
+                stLookup q (STNode Black x vx a1 (STNode Red y vy b (STNode Red z vz c d)))
+lookupRotRR q x y _ _ _ _ _ _ _ _ lxy with (compareNat q y) proof cy
+  _ | LT with (compareNat q x)
+    _ | LT = Refl
+    _ | EQ = Refl
+    _ | GT = rewrite cy in Refl
+  _ | EQ = rewrite gtCompareNat q x (replace {p = \w => LT x w} (sym (compareSame q y cy)) lxy) in rewrite cy in Refl
+  _ | GT = rewrite gtCompareNat q x (ltTrans lxy (compareGreater q y cy)) in rewrite cy in Refl
+
+0 stLookupBalanceL : (c : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                     (0 bst : BST (STNode c k v l r)) ->
+                     (q : Nat) -> stLookup q (balanceL c k v l r) = stLookup q (STNode c k v l r)
+stLookupBalanceL = elimBalanceL {P = \out, inp => (0 _ : BST inp) -> (q : Nat) -> stLookup q out = stLookup q inp}
+  (\z, vz, y, vy, x, vx, a1, b, c, d, ((lyz, _, _), _, _, _), q => lookupRotLL q z y x vz vy vx a1 b c d lyz)
+  (\z, vz, x, vx, y, vy, a1, b, c, d, ((_, (_, _, (lyz, _, _)), _), _, (_, (lxy, _, _), _), _), q => lookupRotLR q z x y vz vx vy a1 b c d lxy lyz)
+  (\_, _, _, _, _, _, _ => Refl)
+
+0 stLookupBalanceR : (c : RBColor) -> (k : Nat) -> (v : a) -> (l, r : SumTree a) ->
+                     (0 bst : BST (STNode c k v l r)) ->
+                     (q : Nat) -> stLookup q (balanceR c k v l r) = stLookup q (STNode c k v l r)
+stLookupBalanceR = elimBalanceR {P = \out, inp => (0 _ : BST inp) -> (q : Nat) -> stLookup q out = stLookup q inp}
+  (\x, vx, z, vz, y, vy, a1, b, c, d, (_, (_, (lxy, _, _), _), _, ((lyz, _, _), _, _, _)), q => lookupRotRL q x z y vx vz vy a1 b c d lxy lyz)
+  (\x, vx, y, vy, z, vz, a1, b, c, d, (_, (lxy, _, _), _, _), q => lookupRotRR q x y z vx vy vz a1 b c d lxy)
+  (\_, _, _, _, _, _, _ => Refl)
+
+0 stInsertGoAllKeys : {0 p : Nat -> Type} -> (k : Nat) -> (v : a) -> (t, t' : SumTree a) ->
+                      (0 pk : p k) -> (0 pt : AllKeys p t) ->
+                      stInsertGo k v t = Right t' -> AllKeys p t'
+stInsertGoAllKeys _ _ STLeaf _ pk _ eq = case eq of Refl => (pk, (), ())
+stInsertGoAllKeys k v (STNode c k' v' l r) t' pk (pk', pl, pr) eq with (compareNat k k')
+  _ | LT with (stInsertGo k v l) proof hl
+    _ | Left _   = absurd eq
+    _ | Right l' = case eq of
+          Refl => balanceLAllKeys c k' v' l' r (pk', stInsertGoAllKeys k v l l' pk pl hl, pr)
+  _ | EQ = absurd eq
+  _ | GT with (stInsertGo k v r) proof hr
+    _ | Left _   = absurd eq
+    _ | Right r' = case eq of
+          Refl => balanceRAllKeys c k' v' l r' (pk', pl, stInsertGoAllKeys k v r r' pk pr hr)
+
+0 stInsertGoBST : (k : Nat) -> (v : a) -> (t, t' : SumTree a) ->
+                  (0 bst : BST t) -> stInsertGo k v t = Right t' -> BST t'
+stInsertGoBST _ _ STLeaf _ _ eq = case eq of Refl => ((), (), (), ())
+stInsertGoBST k v (STNode c k' v' l r) t' (lk, rk, bl, br) eq with (compareNat k k') proof cmp
+  _ | LT with (stInsertGo k v l) proof hl
+    _ | Left _   = absurd eq
+    _ | Right l' = case eq of
+          Refl => balanceLBST c k' v' l' r
+                    (stInsertGoAllKeys k v l l' (compareLess k k' cmp) lk hl, rk, stInsertGoBST k v l l' bl hl, br)
+  _ | EQ = absurd eq
+  _ | GT with (stInsertGo k v r) proof hr
+    _ | Left _   = absurd eq
+    _ | Right r' = case eq of
+          Refl => balanceRBST c k' v' l r'
+                    (lk, stInsertGoAllKeys k v r r' (compareGreater k k' cmp) rk hr, bl, stInsertGoBST k v r r' br hr)
+
+0 stLookupLeaf : (k, q : Nat) -> (v : a) ->
+                 stLookup q (STNode Red k v STLeaf STLeaf) = (if k == q then Just v else Nothing)
+stLookupLeaf k q _ with (compareNat q k) proof cmpQ
+  _ | LT = rewrite natNeqBoolFalse k q (\e => succNotLTEpred (replace {p = \w => LT w k} e (compareLess q k cmpQ))) in Refl
+  _ | EQ = rewrite compareSame q k cmpQ in rewrite natEqSelf k in Refl
+  _ | GT = rewrite natNeqBoolFalse k q (\e => succNotLTEpred (replace {p = \w => LT k w} (sym e) (compareGreater q k cmpQ))) in Refl
+
+0 stNodeEqL : (c : RBColor) -> (k, k', q : Nat) -> (v, v' : a) -> (l, l', r : SumTree a) ->
+              (0 ltKK' : LT k k') ->
+              (0 ih : stLookup q l' = (if k == q then Just v else stLookup q l)) ->
+              stLookup q (STNode c k' v' l' r) = (if k == q then Just v else stLookup q (STNode c k' v' l r))
+stNodeEqL _ k k' q _ _ l l' r ltKK' ih with (compareNat q k') proof cmpQ
+  _ | LT = ih
+  _ | EQ =
+    let notEQ = \e => succNotLTEpred (replace {p = \w => LT w k'} (trans e (compareSame q k' cmpQ)) ltKK')
+    in rewrite natNeqBoolFalse k q notEQ in Refl
+  _ | GT =
+    let notEQ = \e => succNotLTEpred (ltTrans ltKK' (replace {p = \w => LT k' w} (sym e) (compareGreater q k' cmpQ)))
+    in rewrite natNeqBoolFalse k q notEQ in Refl
+
+0 stNodeEqR : (c : RBColor) -> (k, k', q : Nat) -> (v, v' : a) -> (l, r, r' : SumTree a) ->
+              (0 gtKK' : LT k' k) ->
+              (0 ih : stLookup q r' = (if k == q then Just v else stLookup q r)) ->
+              stLookup q (STNode c k' v' l r') = (if k == q then Just v else stLookup q (STNode c k' v' l r))
+stNodeEqR _ k k' q _ _ l r r' gtKK' ih with (compareNat q k') proof cmpQ
   _ | LT =
-    let (_, ltRest) = checkStrictAscTail (k2, v2) rest h
-        lt12 = compareLess k1 k2 cmp1
-    in (h, \y, el => case el of
-         Here => lt12
-         There q => transitive lt12 (lteSuccLeft (ltRest y q)))
-  _ | EQ = absurd h
-  _ | GT = absurd h
+    let notEQ = \e => succNotLTEpred (ltTrans (compareLess q k' cmpQ) (replace {p = \w => LT k' w} e gtKK'))
+    in rewrite natNeqBoolFalse k q notEQ in Refl
+  _ | EQ =
+    let notEQ = \e => succNotLTEpred (replace {p = \w => LT k' w} (trans e (compareSame q k' cmpQ)) gtKK')
+    in rewrite natNeqBoolFalse k q notEQ in Refl
+  _ | GT = ih
 
-0 checkStrictAscSplit : (l, r : List (Nat, a)) ->
-                        checkStrictAsc (l ++ r) = Right () ->
-                        (checkStrictAsc l = Right (), checkStrictAsc r = Right (),
-                         (x, y : (Nat, a)) -> Elem x l -> Elem y r -> LT (fst x) (fst y))
-checkStrictAscSplit [] _ h = (Refl, h, \_, _, p, _ => absurd p)
-checkStrictAscSplit ((kx, vx) :: l) r h =
-  let (hTail, ltTail) = checkStrictAscTail (kx, vx) (l ++ r) h
-      (hL, hR, ltLR) = checkStrictAscSplit l r hTail
-  in (consAsc l hL ltTail, hR, \a, b, elA, elB => case elA of
-       Here => ltTail b (elemAppendRight' l elB)
-       There q => ltLR a b q elB)
+0 stInsertGoLookup : (k : Nat) -> (v : a) -> (t, t' : SumTree a) ->
+                     (0 bst : BST t) -> stInsertGo k v t = Right t' ->
+                     (q : Nat) -> stLookup q t' = (if k == q then Just v else stLookup q t)
+stInsertGoLookup k v STLeaf _ _ eq q = case eq of Refl => stLookupLeaf k q v
+stInsertGoLookup k v (STNode c k' v' l r) t' (lk, rk, bl, br) eq q with (compareNat k k') proof cmpK
+  _ | LT with (stInsertGo k v l) proof hl
+    _ | Left _   = absurd eq
+    _ | Right l' = case eq of
+          Refl =>
+            let bl' = (stInsertGoAllKeys k v l l' (compareLess k k' cmpK) lk hl, rk, stInsertGoBST k v l l' bl hl, br)
+            in trans (stLookupBalanceL c k' v' l' r bl' q)
+                     (stNodeEqL c k k' q v v' l l' r (compareLess k k' cmpK) (stInsertGoLookup k v l l' bl hl q))
+  _ | EQ = absurd eq
+  _ | GT with (stInsertGo k v r) proof hr
+    _ | Left _   = absurd eq
+    _ | Right r' = case eq of
+          Refl =>
+            let br' = (lk, stInsertGoAllKeys k v r r' (compareGreater k k' cmpK) rk hr, bl, stInsertGoBST k v r r' br hr)
+            in trans (stLookupBalanceR c k' v' l r' br' q)
+                     (stNodeEqR c k k' q v v' l r r' (compareGreater k k' cmpK) (stInsertGoLookup k v r r' br hr q))
+
+0 stLookupMakeBlack : (q : Nat) -> (t : SumTree a) -> stLookup q (makeBlack t) = stLookup q t
+stLookupMakeBlack _ STLeaf = Refl
+stLookupMakeBlack _ (STNode _ _ _ _ _) = Refl
+
+0 makeBlackBST : (t : SumTree a) -> BST t -> BST (makeBlack t)
+makeBlackBST STLeaf _ = ()
+makeBlackBST (STNode _ _ _ _ _) b = b
+
+public export
+0 stBuildUniqueBST : (ss : List (Nat, a)) -> (t : SumTree a) -> stBuildUnique ss = Right t -> BST t
+stBuildUniqueBST [] _ eq = case eq of Refl => ()
+stBuildUniqueBST ((k, v) :: rest) t eq with (stBuildUnique rest) proof hr
+  _ | Left _  = absurd eq
+  _ | Right tr with (stInsertGo k v tr) proof hg
+    _ | Left _   = absurd eq
+    _ | Right t' = case eq of
+          Refl => makeBlackBST t' (stInsertGoBST k v tr t' (stBuildUniqueBST rest tr hr) hg)
+
+public export
+0 stLookupBuildUnique : (ss : List (Nat, a)) -> (t : SumTree a) ->
+                        stBuildUnique ss = Right t ->
+                        (q : Nat) -> stLookup q t = lookupRow q ss
+stLookupBuildUnique [] _ eq _ = case eq of Refl => Refl
+stLookupBuildUnique ((k, v) :: rest) t eq q with (stBuildUnique rest) proof hr
+  _ | Left _  = absurd eq
+  _ | Right tr with (stInsertGo k v tr) proof hg
+    _ | Left _   = absurd eq
+    _ | Right t' = case eq of
+          Refl =>
+            trans (stLookupMakeBlack q t') $
+            trans (stInsertGoLookup k v tr t' (stBuildUniqueBST rest tr hr) hg q) $
+            ifThenElseEq (k == q) (Just v) (stLookup q tr) (lookupRow q rest)
+              (stLookupBuildUnique rest tr hr q)
   where
-    consAsc : (ys : List (Nat, a)) -> checkStrictAsc ys = Right () ->
-              ((y : (Nat, a)) -> Elem y (ys ++ r) -> LT kx (fst y)) ->
-              checkStrictAsc ((kx, vx) :: ys) = Right ()
-    consAsc [] _ _ = Refl
-    consAsc ((kz, vz) :: _) hYs ltYs =
-      rewrite ltCompareNat kx kz (ltYs (kz, vz) (elemAppendLeft' Here)) in hYs
+    0 ifThenElseEq : (b : Bool) -> (x, y, z : Maybe a) -> y = z ->
+                     (if b then x else y) = (if b then x else z)
+    ifThenElseEq True  _ _ _ _   = Refl
+    ifThenElseEq False _ _ _ eqY = eqY
 
-public export
-0 lookupRowInSorted : (xs : List (Nat, a)) -> (k : Nat) -> (v : a) ->
-                      lookupRow k xs = Just v -> Elem (k, v) xs
-lookupRowInSorted [] _ _ h = absurd h
-lookupRowInSorted ((k1, v1) :: rest) k v h with (k1 == k) proof eq
+0 lookupRowIn : (xs : List (Nat, a)) -> (k : Nat) -> (v : a) ->
+                lookupRow k xs = Just v -> Elem (k, v) xs
+lookupRowIn [] _ _ h = absurd h
+lookupRowIn ((k1, v1) :: rest) k v h with (k1 == k) proof eq
   _ | True = case h of Refl => rewrite natEqSound k1 k eq in Here
-  _ | False = There (lookupRowInSorted rest k v h)
+  _ | False = There (lookupRowIn rest k v h)
 
 public export
-0 sortedRowLookup : (sorted : List (Nat, a)) -> checkStrictAsc sorted = Right () ->
-                    (k : Nat) -> (v : a) -> Elem (k, v) sorted -> lookupRow k sorted = Just v
-sortedRowLookup [] _ _ _ p = absurd p
-sortedRowLookup ((k1, v1) :: rest) asc k v p =
-  let (hRest, ltRest) = checkStrictAscTail (k1, v1) rest asc
-  in case p of
-       Here => rewrite natEqSelf k in Refl
-       There q =>
-         let lt = ltRest (k, v) q
-         in rewrite natNeqBoolFalse k1 k (\eq => succNotLTEpred (replace {p = \z => LT z k} eq lt)) in
-            sortedRowLookup rest hRest k v q
+0 stLookupBuildUniqueElem : (ss : List (Nat, a)) -> (t : SumTree a) ->
+                            stBuildUnique ss = Right t ->
+                            (k : Nat) -> (v : a) ->
+                            stLookup k t = Just v -> Elem (k, v) ss
+stLookupBuildUniqueElem ss t built k v lk =
+  lookupRowIn ss k v (trans (sym (stLookupBuildUnique ss t built k)) lk)
+
+0 stInsertGoFresh : (k : Nat) -> (v : a) -> (t, t' : SumTree a) ->
+                    stInsertGo k v t = Right t' -> stLookup k t = Nothing
+stInsertGoFresh _ _ STLeaf _ _ = Refl
+stInsertGoFresh k v (STNode _ k' _ l r) _ eq with (compareNat k k')
+  _ | LT with (stInsertGo k v l) proof hl
+    _ | Left _   = absurd eq
+    _ | Right l' = stInsertGoFresh k v l l' hl
+  _ | EQ = absurd eq
+  _ | GT with (stInsertGo k v r) proof hr
+    _ | Left _   = absurd eq
+    _ | Right r' = stInsertGoFresh k v r r' hr
+
+0 elemNotFresh : (ss : List (Nat, a)) -> (t : SumTree a) ->
+                 stBuildUnique ss = Right t ->
+                 (k : Nat) -> (v : a) -> Elem (k, v) ss -> stLookup k t = Just v
+elemNotFresh [] _ _ _ _ el = absurd el
+elemNotFresh ((k1, v1) :: rest) t eq k v el with (stBuildUnique rest) proof hr
+  _ | Left _  = absurd eq
+  _ | Right tr with (stInsertGo k1 v1 tr) proof hg
+    _ | Left _   = absurd eq
+    _ | Right t' = case eq of
+          Refl => case el of
+            Here =>
+              trans (stLookupMakeBlack k t') $
+              rewrite stInsertGoLookup k v1 tr t' (stBuildUniqueBST rest tr hr) hg k in
+              rewrite natEqSelf k in Refl
+            There q =>
+              let ih = elemNotFresh rest tr hr k v q
+                  notEq : (k1 = k) -> Void
+                  notEq e = absurd (trans (sym (rewrite e in stInsertGoFresh k v1 tr t' hg)) ih)
+              in trans (stLookupMakeBlack k t') $
+                 rewrite stInsertGoLookup k1 v1 tr t' (stBuildUniqueBST rest tr hr) hg k in
+                 rewrite natNeqBoolFalse k1 k notEq in ih
 
 public export
-0 lookupRowSortEq : (ss : List (Nat, a)) -> checkStrictAsc (sortByKey ss) = Right () ->
-                    (q : Nat) -> lookupRow q (sortByKey ss) = lookupRow q ss
-lookupRowSortEq ss asc q with (lookupRow q (sortByKey ss)) proof hSort
-  _ | Just v =
-    let elOrig = sortByKeyElem ss (q, v) (lookupRowInSorted (sortByKey ss) q v hSort)
-        uniq : (w : a) -> Elem (q, w) ss -> w = v
-        uniq w ew =
-          let eq1 = sortedRowLookup (sortByKey ss) asc q w (elemSortByKey ss (q, w) ew)
-          in case trans (sym eq1) hSort of Refl => Refl
-    in sym (go ss elOrig uniq)
-    where
-      go : (xs : List (Nat, a)) -> Elem (q, v) xs ->
-           ((w : a) -> Elem (q, w) xs -> w = v) -> lookupRow q xs = Just v
-      go [] p _ = absurd p
-      go ((k1, v1) :: rest) p uniq with (k1 == q) proof eq
-        _ | True =
-          let eqK = natEqSound k1 q eq
-              eqV = uniq v1 (rewrite sym eqK in Here)
-          in rewrite eqV in Refl
-        _ | False = case p of
-          Here => void (absurd (trans (sym eq) (natEqSelf q)))
-          There r => go rest r (\w, ew => uniq w (There ew))
-  _ | Nothing with (lookupRow q ss) proof hOrig
-    _ | Nothing = Refl
-    _ | Just v =
-      let elSort = elemSortByKey ss (q, v) (lookupRowInSorted ss q v hOrig)
-          contra = sortedRowLookup (sortByKey ss) asc q v elSort
-      in absurd (trans (sym hSort) contra)
+0 stBuildUniqueLookupElem : (ss : List (Nat, a)) -> (t : SumTree a) ->
+                            stBuildUnique ss = Right t ->
+                            (k : Nat) -> (v : a) ->
+                            Elem (k, v) ss -> stLookup k t = Just v
+stBuildUniqueLookupElem = elemNotFresh
+
+public export
+0 stBuildUniqueUnique : (ss : List (Nat, a)) -> (t : SumTree a) ->
+                        stBuildUnique ss = Right t ->
+                        (k : Nat) -> (v1, v2 : a) ->
+                        Elem (k, v1) ss -> Elem (k, v2) ss -> v1 = v2
+stBuildUniqueUnique ss t built k v1 v2 e1 e2 =
+  case trans (sym (stBuildUniqueLookupElem ss t built k v1 e1))
+             (stBuildUniqueLookupElem ss t built k v2 e2) of
+    Refl => Refl
+
+-- Reverse-edge immutable-sum BFS state & termination measure
 
 public export
 record ImmWork where
@@ -473,13 +628,13 @@ initImmutable base (row :: rows) st = initImmutable base rows (stepImmutable bas
 public export
 0 countTrue : SumTree Bool -> Nat
 countTrue STLeaf = Z
-countTrue (STNode _ True  l r) = S (countTrue l + countTrue r)
-countTrue (STNode _ False l r) = countTrue l + countTrue r
+countTrue (STNode _ _ True  l r) = S (countTrue l + countTrue r)
+countTrue (STNode _ _ False l r) = countTrue l + countTrue r
 
 public export
 0 countTrueAllTrue : (t : SumTree a) -> countTrue (stMap (\_ => True) t) = stSize t
 countTrueAllTrue STLeaf = Refl
-countTrueAllTrue (STNode _ _ l r) =
+countTrueAllTrue (STNode _ _ _ l r) =
   cong S (cong2 (+) (countTrueAllTrue l) (countTrueAllTrue r))
 
 public export
@@ -491,7 +646,7 @@ public export
 0 stMarkFalseCount : (q : Nat) -> (t : SumTree Bool) ->
                      markedCount (stMarkFalse q t) = countTrue t
 stMarkFalseCount _ STLeaf = Refl
-stMarkFalseCount q (STNode k v l r) with (compareNat q k)
+stMarkFalseCount q (STNode _ k v l r) with (compareNat q k)
   _ | LT with (stMarkFalse q l) proof hl
     _ | (True, l') =
       let ih = replace {p = \x => markedCount x = countTrue l} hl (stMarkFalseCount q l)
@@ -579,117 +734,12 @@ mutual
                   (0 ok : LTE (countTrue (fst next) + length (snd next)) k) -> SumTree Bool
   propagateNext k next rev ok = propagateBad k (fst next) (snd next) rev ok
 
-public export
-0 stToListFromSortedGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) ->
-                         stToList (fromSortedGo budget xs ok) = xs
-stToListFromSortedGo Z [] _ = Refl
-stToListFromSortedGo (S _) [] _ = Refl
-stToListFromSortedGo Z [(_, _)] _ = Refl
-stToListFromSortedGo (S _) [(_, _)] _ = Refl
-stToListFromSortedGo Z (_ :: _ :: _) ok = void (uninhabited ok)
-stToListFromSortedGo (S k) (x :: y :: rest) ok =
-  aux (splitMid (x :: y :: rest) (x :: y :: rest)) Refl
-  where
-    aux : (sp : (List (Nat, a), List (Nat, a))) ->
-          (0 spEq : splitMid (x :: y :: rest) (x :: y :: rest) = sp) ->
-          stToList (fromSortedSplit k x y rest ok sp spEq) = x :: y :: rest
-    aux (_, []) spEq =
-      void (splitMidSndNonEmpty (x :: y :: rest) (LTESucc (LTESucc LTEZero)) (cong snd spEq))
-    aux (l, (mKey, mVal) :: r) spEq =
-      let app = replace {p = \sp => fst sp ++ snd sp = x :: y :: rest} spEq
-                  (splitMidAppend (x :: y :: rest) (x :: y :: rest))
-      in trans (cong2 (\ls, rs => ls ++ ((mKey, mVal) :: rs))
-                  (stToListFromSortedGo k l (splitTreeLeftOk k x y rest ok spEq))
-                  (stToListFromSortedGo k r (splitTreeRightOk k x y rest ok spEq)))
-               app
-
-public export
-0 stToListFromSorted : {0 a : Type} -> (xs : List (Nat, a)) -> stToList (fromSorted xs) = xs
-stToListFromSorted {a} xs = stToListFromSortedGo {a} (length xs) xs reflexive
-
-0 lookupRowAppendMiss : (l, r : List (Nat, a)) -> (q : Nat) ->
-                        lookupRow q l = Nothing -> lookupRow q (l ++ r) = lookupRow q r
-lookupRowAppendMiss [] _ _ _ = Refl
-lookupRowAppendMiss ((k, _) :: l) r q miss with (k == q)
-  _ | True  = absurd miss
-  _ | False = lookupRowAppendMiss l r q miss
-
-0 lookupRowAppendHit : (l, r : List (Nat, a)) -> (q : Nat) -> (v : a) ->
-                       lookupRow q l = Just v -> lookupRow q (l ++ r) = Just v
-lookupRowAppendHit [] _ _ _ hit = absurd hit
-lookupRowAppendHit ((k, v1) :: l) r q v hit with (k == q)
-  _ | True  = hit
-  _ | False = lookupRowAppendHit l r q v hit
-
-0 lookupRowNoneIf : (xs : List (Nat, a)) -> (q : Nat) ->
-                    ((y : (Nat, a)) -> Elem y xs -> (fst y = q) -> Void) -> lookupRow q xs = Nothing
-lookupRowNoneIf [] _ _ = Refl
-lookupRowNoneIf ((k, v) :: rest) q notIn with (k == q) proof eq
-  _ | True  = void (notIn (k, v) Here (natEqSound k q eq))
-  _ | False = lookupRowNoneIf rest q (\y, el => notIn y (There el))
-
-public export
-0 stLookupToList : (t : SumTree a) -> checkStrictAsc (stToList t) = Right () ->
-                   (q : Nat) -> stLookup q t = lookupRow q (stToList t)
-stLookupToList STLeaf _ _ = Refl
-stLookupToList (STNode k v l r) asc q with (compareNat q k) proof cmp
-  _ | LT =
-    let (hL, hKR, _) = checkStrictAscSplit (stToList l) ((k, v) :: stToList r) asc
-        (_, ltKR) = checkStrictAscTail (k, v) (stToList r) hKR
-        ltQK = compareLess q k cmp
-        ihL = stLookupToList l hL q
-        missR = lookupRowNoneIf (stToList r) q (\y, el, eq =>
-                  succNotLTEpred (replace {p = \z => LT q z} eq (transitive ltQK (lteSuccLeft (ltKR y el)))))
-        notK = natNeqBoolFalse k q (\eqKQ => succNotLTEpred (replace {p = \z => LT q z} eqKQ ltQK))
-    in goLeft (lookupRow q (stToList l)) Refl ihL missR notK
-    where
-      goLeft : (m : Maybe a) -> lookupRow q (stToList l) = m ->
-               stLookup q l = lookupRow q (stToList l) ->
-               lookupRow q (stToList r) = Nothing ->
-               (k == q) = False ->
-               stLookup q l = lookupRow q (stToList l ++ ((k, v) :: stToList r))
-      goLeft (Just x) hm ih _ _ =
-        trans ih (trans hm (sym (lookupRowAppendHit (stToList l) ((k, v) :: stToList r) q x hm)))
-      goLeft Nothing hm ih missR notK =
-        trans ih (trans hm (sym (trans (lookupRowAppendMiss (stToList l) ((k, v) :: stToList r) q hm)
-                                       (rewrite notK in missR))))
-  _ | EQ =
-    let (_, _, ltLKR) = checkStrictAscSplit (stToList l) ((k, v) :: stToList r) asc
-        eqQK = compareSame q k cmp
-        missL = lookupRowNoneIf (stToList l) q (\x, el, eqX =>
-                  succNotLTEpred (replace {p = \z => LT z k} (trans eqX eqQK) (ltLKR x (k, v) el Here)))
-    in sym (trans (lookupRowAppendMiss (stToList l) ((k, v) :: stToList r) q missL)
-                  (rewrite sym eqQK in rewrite natEqSelf q in Refl))
-  _ | GT =
-    let (_, hKR, ltLKR) = checkStrictAscSplit (stToList l) ((k, v) :: stToList r) asc
-        (hR, _) = checkStrictAscTail (k, v) (stToList r) hKR
-        ltKQ = compareGreater q k cmp
-        ihR = stLookupToList r hR q
-        missL = lookupRowNoneIf (stToList l) q (\x, el, eqX =>
-                  succNotLTEpred (replace {p = \z => LT z q} eqX (transitive (ltLKR x (k, v) el Here) (lteSuccLeft ltKQ))))
-        notK = natNeqBoolFalse k q (\eqKQ => succNotLTEpred (replace {p = \z => LT z q} eqKQ ltKQ))
-    in trans ihR (sym (trans (lookupRowAppendMiss (stToList l) ((k, v) :: stToList r) q missL)
-                             (rewrite notK in Refl)))
-
-public export
-0 stLookupFromSorted : (sorted : List (Nat, a)) -> checkStrictAsc sorted = Right () ->
-                       (q : Nat) -> stLookup q (fromSorted sorted) = lookupRow q sorted
-stLookupFromSorted sorted asc q =
-  let eqL = stToListFromSorted sorted
-      okT = replace {p = \xs => checkStrictAsc xs = Right ()} (sym eqL) asc
-  in trans (stLookupToList (fromSorted sorted) okT q) (cong (lookupRow q) eqL)
-
-public export
-0 stLookupBaseEq : (ss : List (Nat, a)) -> checkStrictAsc (sortByKey ss) = Right () ->
-                   (q : Nat) -> stLookup q (fromSorted (sortByKey ss)) = lookupRow q ss
-stLookupBaseEq ss asc q = trans (stLookupFromSorted (sortByKey ss) asc q) (lookupRowSortEq ss asc q)
-
 -- Single-key update and single true-to-false enqueue transition laws.
 public export
 0 stLookupMap : (f : a -> b) -> (t : SumTree a) -> (q : Nat) ->
                 stLookup q (stMap f t) = map f (stLookup q t)
 stLookupMap _ STLeaf _ = Refl
-stLookupMap f (STNode k v l r) q with (compareNat q k)
+stLookupMap f (STNode _ k v l r) q with (compareNat q k)
   _ | LT = stLookupMap f l q
   _ | EQ = Refl
   _ | GT = stLookupMap f r q
@@ -698,7 +748,7 @@ public export
 0 stLookupModifySame : (k : Nat) -> (f : a -> a) -> (t : SumTree a) ->
                        stLookup k (stModify k f t) = map f (stLookup k t)
 stLookupModifySame _ _ STLeaf = Refl
-stLookupModifySame k f (STNode k' v l r) with (compareNat k k') proof cmpK
+stLookupModifySame k f (STNode _ k' v l r) with (compareNat k k') proof cmpK
   _ | LT = rewrite cmpK in stLookupModifySame k f l
   _ | EQ = rewrite cmpK in Refl
   _ | GT = rewrite cmpK in stLookupModifySame k f r
@@ -712,7 +762,7 @@ public export
 0 stLookupModifyOther : (q, k : Nat) -> (Not (q = k)) -> (f : a -> a) -> (t : SumTree a) ->
                         stLookup q (stModify k f t) = stLookup q t
 stLookupModifyOther _ _ _ _ STLeaf = Refl
-stLookupModifyOther q k neq f (STNode k' v l r) with (compareNat k k') proof cmpK
+stLookupModifyOther q k neq f (STNode _ k' v l r) with (compareNat k k') proof cmpK
   _ | LT with (compareNat q k')
     _ | LT = stLookupModifyOther q k neq f l
     _ | EQ = Refl
@@ -730,7 +780,7 @@ public export
 0 stMarkFalseTrueIff : (k : Nat) -> (t : SumTree Bool) ->
                        fst (stMarkFalse k t) = (stLookup k t == Just True)
 stMarkFalseTrueIff _ STLeaf = Refl
-stMarkFalseTrueIff k (STNode k' v l r) with (compareNat k k')
+stMarkFalseTrueIff k (STNode _ k' v l r) with (compareNat k k')
   _ | LT with (stMarkFalse k l) proof hl
     _ | (ch, l') = replace {p = \p => fst p = (stLookup k l == Just True)} hl (stMarkFalseTrueIff k l)
   _ | EQ = case v of { True => Refl; False => Refl }
@@ -740,8 +790,8 @@ stMarkFalseTrueIff k (STNode k' v l r) with (compareNat k k')
 public export
 0 stLookupMarkFalseSame : (k : Nat) -> (t : SumTree Bool) ->
                           stLookup k (snd (stMarkFalse k t)) = map (\_ => False) (stLookup k t)
-stLookupMarkFalseSame _ STLeaf = Refl
-stLookupMarkFalseSame k (STNode k' v l r) with (compareNat k k') proof cmpK
+stMarkFalseSame _ STLeaf = Refl
+stLookupMarkFalseSame k (STNode _ k' v l r) with (compareNat k k') proof cmpK
   _ | LT with (stMarkFalse k l) proof hl
     _ | (ch, l') = rewrite cmpK in replace {p = \p => stLookup k (snd p) = map (\_ => False) (stLookup k l)} hl (stLookupMarkFalseSame k l)
   _ | EQ = case v of { True => rewrite cmpK in Refl; False => rewrite cmpK in Refl }
@@ -751,8 +801,8 @@ stLookupMarkFalseSame k (STNode k' v l r) with (compareNat k k') proof cmpK
 public export
 0 stLookupMarkFalseOther : (q, k : Nat) -> (Not (q = k)) -> (t : SumTree Bool) ->
                            stLookup q (snd (stMarkFalse k t)) = stLookup q t
-stLookupMarkFalseOther _ _ _ STLeaf = Refl
-stLookupMarkFalseOther q k neq (STNode k' v l r) with (compareNat k k') proof cmpK
+stMarkFalseOther _ _ _ STLeaf = Refl
+stLookupMarkFalseOther q k neq (STNode _ k' v l r) with (compareNat k k') proof cmpK
   _ | LT with (stMarkFalse k l) proof hl
     _ | (_, l') with (compareNat q k')
       _ | LT = replace {p = \p => stLookup q (snd p) = stLookup q l} hl (stLookupMarkFalseOther q k neq l)
@@ -857,7 +907,7 @@ stLookupAddRevFrom sid (d :: ds) rev u p h =
 
 public export
 initImmState : SumTree (List (List Ty)) -> SumRows -> ImmWork
-initImmState base sorted = initImmutable base sorted (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base))
+initImmState base rows = initImmutable base rows (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base))
 
 public export
 finishImmutable : (budget : Nat) -> (st : ImmWork) ->
@@ -865,11 +915,11 @@ finishImmutable : (budget : Nat) -> (st : ImmWork) ->
 finishImmutable budget st ok = propagateBad budget st.good st.queue st.rev ok
 
 public export
-0 initImmutableBudget : (base : SumTree (List (List Ty))) -> (sorted : SumRows) ->
-                        LTE (countTrue (initImmState base sorted).good + length (initImmState base sorted).queue) (stSize base)
-initImmutableBudget base sorted =
+0 initImmutableBudget : (base : SumTree (List (List Ty))) -> (rows : SumRows) ->
+                        LTE (countTrue (initImmState base rows).good + length (initImmState base rows).queue) (stSize base)
+initImmutableBudget base rows =
   replace {p = \n => LTE n (stSize base)}
-    (sym (trans (initImmutableMeasure base sorted (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base)))
+    (sym (trans (initImmutableMeasure base rows (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base)))
                 (trans (plusZeroRightNeutral (countTrue (stMap (\_ => True) base))) (countTrueAllTrue base))))
     reflexive
 
@@ -886,5 +936,5 @@ firstDupKey fallback = go SS.empty
 
 public export
 finishImmutableBase : SumTree (List (List Ty)) -> SumRows -> SumTree Bool
-finishImmutableBase base sorted =
-  finishImmutable (stSize base) (initImmState base sorted) (initImmutableBudget base sorted)
+finishImmutableBase base rows =
+  finishImmutable (stSize base) (initImmState base rows) (initImmutableBudget base rows)
