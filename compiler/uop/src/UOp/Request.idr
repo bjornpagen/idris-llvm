@@ -520,15 +520,22 @@ readAnother tag ok body more rest =
 0 readClaimPrefixRoundtrip : (s : ClaimSections) -> (rest : List Bits8) ->
                              readClaimPrefix (encodeClaimSections s ++ rest) = Right (s, rest)
 readClaimPrefixRoundtrip (MkClaimSections abi c1 c2 c3 c4 c5 c6 c7) rest =
-  rewrite frameAppend (encodeAbi abi) (frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))))))) rest in
-  rewrite readAbiRoundtrip abi ((frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))))))) ++ rest) in
-  rewrite readAnother 1 Refl c1 (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7)))))) rest in
-  rewrite readAnother 2 Refl c2 (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))))) rest in
-  rewrite readAnother 3 Refl c3 (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7)))) rest in
-  rewrite readAnother 4 Refl c4 (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7))) rest in
-  rewrite readAnother 5 Refl c5 (frameSection 6 c6 ++ (frameSection 7 c7)) rest in
-  rewrite readAnother 6 Refl c6 (frameSection 7 c7) rest in
-  rewrite readSectionRoundtrip 7 Refl c7 rest in Refl
+  let s7 = frameSection 7 c7
+      s6 = frameSection 6 c6 ++ s7
+      s5 = frameSection 5 c5 ++ s6
+      s4 = frameSection 4 c4 ++ s5
+      s3 = frameSection 3 c3 ++ s4
+      s2 = frameSection 2 c2 ++ s3
+      s1 = frameSection 1 c1 ++ s2
+  in rewrite frameAppend (encodeAbi abi) s1 rest in
+     rewrite readAbiRoundtrip abi (s1 ++ rest) in
+     rewrite readAnother 1 Refl c1 s2 rest in
+     rewrite readAnother 2 Refl c2 s3 rest in
+     rewrite readAnother 3 Refl c3 s4 rest in
+     rewrite readAnother 4 Refl c4 s5 rest in
+     rewrite readAnother 5 Refl c5 s6 rest in
+     rewrite readAnother 6 Refl c6 s7 rest in
+     rewrite readSectionRoundtrip 7 Refl c7 rest in Refl
 
 public export
 readDischarge : List Bits8 -> Either RequestError ((FnId, List Bits8), List Bits8)

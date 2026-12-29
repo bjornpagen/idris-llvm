@@ -72,21 +72,31 @@ public export
 0 decodeTagCanon :
   {0 k : TagKind} -> {code : a -> Bits8} -> {fromCode : Bits8 -> Maybe a} ->
   (0 canon : (b : Bits8) -> (x : a) -> fromCode b = Just x -> code x = b) ->
-  Canonical (\x => [code x]) (decodeTag k fromCode)
+  Canonical (encodeTag code) (decodeTag k fromCode)
 decodeTagCanon canon bs with (decodeTagBound k fromCode bs) proof hit
   _ | Left _                 = Failed
   _ | Right (_, Element _ _) = Gave (answered (decodeTagBoundCanon canon bs) hit)
 
 public export
-0 decodeOpCanon : Canonical (\o => [opCode o]) (Wire.decodeTag TagOp UOp.Op.opFromCode)
+0 decodeOpCanon : Canonical (encodeTag opCode) (Wire.decodeTag TagOp UOp.Op.opFromCode)
 decodeOpCanon = decodeTagCanon opFromCodeCanon
 
 public export
-0 decodePairCanon : {encA : a -> List Bits8} -> Canonical encA decA -> Canonical encB decB ->
+0 decodePairCanon : {0 encA : a -> List Bits8} -> {0 encB : b -> List Bits8} ->
+                    Canonical encA decA -> Canonical encB decB ->
                     Canonical (encodePair encA encB) (decodePair decA decB)
 decodePairCanon canonA canonB bs =
   andThen (canonA bs) $ \(x, r1), ex =>
   andThen (canonB r1) $ \(_, _), ey => Gave $ join (encA x) ex ey
+
+public export
+0 decodeIsoCanon : {0 to : b -> a} -> {0 from : a -> b} ->
+                   {0 enc : a -> List Bits8} -> {0 dec : List Bits8 -> Either WireError (a, List Bits8)} ->
+                   (0 inv : (y : a) -> to (from y) = y) ->
+                   Canonical enc dec ->
+                   Canonical (encodeIso to enc) (decodeIso from dec)
+decodeIsoCanon inv canon bs =
+  andThen (canon bs) $ \(y, _), ok => Gave (rewrite inv y in ok)
 
 public export
 0 decodeMaybeCanon : {enc : a -> List Bits8} -> Canonical enc dec -> Canonical (encodeMaybe enc) (decodeMaybe dec)
@@ -213,10 +223,8 @@ decodeTyCanon bs =
 
 public export
 0 decodeLocCanon : Canonical Wire.encodeLoc Wire.decodeLoc
-decodeLocCanon bs =
-  andThen (decodeStringCanon bs) $ \(file, r1), ef =>
-  andThen (decodeNatCanon r1) $ \(line, r2), el =>
-  andThen (decodeNatCanon r2) $ \(_, _), ec => Gave $ join (encodeString file) ef (join (encodeNat line) el ec)
+decodeLocCanon = decodeIsoCanon (\(MkPair _ (MkPair _ _)) => Refl)
+  (decodePairCanon decodeStringCanon (decodePairCanon decodeNatCanon decodeNatCanon))
 
 0 WroteConst : List Bits8 -> (ConstVal, List Bits8) -> Type
 WroteConst bs (c, rest) = (CanonConst c, encodeConst c ++ rest = bs)
@@ -321,6 +329,43 @@ public export
 0 WroteFields : Op -> List Bits8 -> (Instruction, List Bits8) -> Type
 WroteFields op bs (ins, rest) = (instructionOp ins = op, CanonInstr ins, encodeFields ins ++ rest = bs)
 
+0 canonInst1 : {0 enc : a -> List Bits8} -> {0 dec : List Bits8 -> Either WireError (a, List Bits8)} ->
+               (0 mk : a -> Instruction) -> {0 op : Op} ->
+               Canonical enc dec ->
+               (0 opOk : (x : a) -> instructionOp (mk x) = op) ->
+               (0 ciOk : (x : a) -> CanonInstr (mk x)) ->
+               (0 encOk : (x : a) -> encodeFields (mk x) = enc x) ->
+               (0 bs : List Bits8) -> Yields (WroteFields op bs) (decodeIso mk dec bs)
+canonInst1 mk canon opOk ciOk encOk bs =
+  andThen (canon bs) $ \(x, _), ok => Gave (opOk x, ciOk x, rewrite encOk x in ok)
+
+0 canonInst2 : {0 encA : a -> List Bits8} -> {0 encB : b -> List Bits8} ->
+               {0 decA : List Bits8 -> Either WireError (a, List Bits8)} ->
+               {0 decB : List Bits8 -> Either WireError (b, List Bits8)} ->
+               (0 mk : a -> b -> Instruction) -> {0 op : Op} ->
+               Canonical encA decA -> Canonical encB decB ->
+               (0 opOk : (x : a) -> (y : b) -> instructionOp (mk x y) = op) ->
+               (0 ciOk : (x : a) -> (y : b) -> CanonInstr (mk x y)) ->
+               (0 encOk : (x : a) -> (y : b) -> encodeFields (mk x y) = encodePair encA encB (MkPair x y)) ->
+               (0 bs : List Bits8) -> Yields (WroteFields op bs) (decode2 mk decA decB bs)
+canonInst2 mk cA cB opOk ciOk encOk bs =
+  andThen (decodePairCanon cA cB bs) $ \(MkPair x y, _), ok =>
+  Gave (opOk x y, ciOk x y, rewrite encOk x y in ok)
+
+0 canonInst3 : {0 encA : a -> List Bits8} -> {0 encB : b -> List Bits8} -> {0 encC : c -> List Bits8} ->
+               {0 decA : List Bits8 -> Either WireError (a, List Bits8)} ->
+               {0 decB : List Bits8 -> Either WireError (b, List Bits8)} ->
+               {0 decC : List Bits8 -> Either WireError (c, List Bits8)} ->
+               (0 mk : a -> b -> c -> Instruction) -> {0 op : Op} ->
+               Canonical encA decA -> Canonical encB decB -> Canonical encC decC ->
+               (0 opOk : (x : a) -> (y : b) -> (z : c) -> instructionOp (mk x y z) = op) ->
+               (0 ciOk : (x : a) -> (y : b) -> (z : c) -> CanonInstr (mk x y z)) ->
+               (0 encOk : (x : a) -> (y : b) -> (z : c) -> encodeFields (mk x y z) = encodePair encA (encodePair encB encC) (MkPair x (MkPair y z))) ->
+               (0 bs : List Bits8) -> Yields (WroteFields op bs) (decode3 mk decA decB decC bs)
+canonInst3 mk cA cB cC opOk ciOk encOk bs =
+  andThen (decodePairCanon cA (decodePairCanon cB cC) bs) $ \(MkPair x (MkPair y z), _), ok =>
+  Gave (opOk x y z, ciOk x y z, rewrite encOk x y z in ok)
+
 public export
 0 decodeFieldsCanon : (op : Op) -> (bs : List Bits8) ->
                       Yields (WroteFields op bs) (decodeFields op bs)
@@ -345,49 +390,12 @@ decodeFieldsCanon OpConst bs = andThen (decodeConstCanon bs) $ \(_, _), (ok, e) 
 decodeFieldsCanon OpAlu bs with (decodeAluOp bs) proof hA
   _ | Left _ = Failed
   _ | Right (a, r1) = Gave (Refl, (), decodeAluOpCanon bs a r1 hA)
-decodeFieldsCanon OpCast bs = andThen (decodeTagCanon castOpFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpGuard bs =
-  andThen (decodeTagCanon guardKindFromCodeCanon bs) $ \(_, r1), eg =>
-  andThen (decodeTagCanon crashCauseFromCodeCanon r1) $ \(_, r2), ec =>
-  andThen (decodeLocCanon r2) $ \(_, _), el => Gave (Refl, (), tagged eg (tagged ec el))
-decodeFieldsCanon OpCrash bs =
-  andThen (decodeTagCanon crashCauseFromCodeCanon bs) $ \(_, r1), ec =>
-  andThen (decodeLocCanon r1) $ \(_, _), el => Gave (Refl, (), tagged ec el)
-decodeFieldsCanon OpCall bs = andThen (decodeIdCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpTailCall bs = andThen (decodeIdCanon bs) $ \(_, _), e => Gave (Refl, (), e)
 decodeFieldsCanon OpExtCall [] = Failed
 decodeFieldsCanon OpExtCall (tag :: r1) with (decEq tag 0)
   _ | Yes eq = andThen (decodeStringCanon r1) $ \(_, _), ek => Gave (Refl, (), cons (sym eq) ek)
   _ | No _ with (decEq tag 1)
     _ | No _ = Failed
     _ | Yes eq = andThen (decodeTagCanon symFromCodeCanon r1) $ \(_, _), es => Gave (Refl, (), cons (sym eq) es)
-decodeFieldsCanon OpJump bs = andThen (decodeIdCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpSwitch bs =
-  andThen (decodeListCanon (decodePairCanon decodeIntegerCanon decodeIdCanon) bs) $ \(arms, r1), ea =>
-  andThen (decodeIdCanon r1) $ \(_, _), ed =>
-  Gave (Refl, (), join (encodeList (encodePair encodeInteger encodeId) arms) ea ed)
-decodeFieldsCanon OpCon bs =
-  andThen (decodeNatCanon bs) $ \(s, r1), es =>
-  andThen (decodeNatCanon r1) $ \(c, r2), ec =>
-  andThen (decodeFormationCanon r2) $ \(_, _), em => Gave (Refl, (), join (encodeNat s) es (join (encodeNat c) ec em))
-decodeFieldsCanon OpField bs =
-  andThen (decodeNatCanon bs) $ \(s, r1), es =>
-  andThen (decodeNatCanon r1) $ \(c, r2), ec =>
-  andThen (decodeNatCanon r2) $ \(_, _), ef => Gave (Refl, (), join (encodeNat s) es (join (encodeNat c) ec ef))
-decodeFieldsCanon OpLambda bs =
-  andThen (decodeNatCanon bs) $ \(c, r1), ec =>
-  andThen (decodeIdCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeNat c) ec er)
-decodeFieldsCanon OpMemoDelay bs =
-  andThen (decodeBoolCanon bs) $ \(b, r1), eb =>
-  andThen (decodeIdCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeBool b) eb er)
-decodeFieldsCanon OpMemoForce bs = andThen (decodeLocCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpArrayBuild bs =
-  andThen (decodeNatCanon bs) $ \(rk, r1), ek =>
-  andThen (decodeIdCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeNat rk) ek er)
-decodeFieldsCanon OpArrayView bs = andThen (decodeNatCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpRange bs =
-  andThen (decodeTagCanon axisKindFromCodeCanon bs) $ \(_, r1), ea =>
-  andThen (decodeIdCanon r1) $ \(_, _), er => Gave (Refl, (), tagged ea er)
 decodeFieldsCanon OpReduce bs with (decodeTag TagAcOp acOpFromCode bs) proof hAc
   _ | Left _ = Failed
   _ | Right (ac, r1) with (decodeTag TagFpContract fpFromCode r1) proof hFp
@@ -406,54 +414,52 @@ decodeFieldsCanon OpReduce bs with (decodeTag TagAcOp acOpFromCode bs) proof hAc
                 tagged (answered (decodeTagCanon acOpFromCodeCanon bs) hAc) $
                 tagged (answered (decodeTagCanon fpFromCodeCanon r1) hFp) $
                 join (encodeTy t) (answered (decodeTyCanon more) hTy) (answered (decodeIdCanon tail) hR))
-decodeFieldsCanon OpAlloc bs = andThen (decodeTagCanon allocKindFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpArrayUpdate bs = andThen (decodeIdCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpDrop bs = andThen (decodeTagCanon dropKindFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpReuse bs =
-  andThen (decodeNatCanon bs) $ \(s, r1), es =>
-  andThen (decodeNatCanon r1) $ \(c, r2), ec =>
-  andThen (decodeReusePlanCanon r2) $ \(_, _), em => Gave (Refl, (), join (encodeNat s) es (join (encodeNat c) ec em))
-decodeFieldsCanon OpHole bs = andThen (decodeHoleKindCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpFrameOp bs =
-  andThen (decodeTagCanon frameKindFromCodeCanon bs) $ \(_, r1), ef =>
-  andThen (decodeNatCanon r1) $ \(_, _), en => Gave (Refl, (), tagged ef en)
-decodeFieldsCanon OpSync bs = andThen (decodeTagCanon syncFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpExchange bs =
-  andThen (decodeTagCanon memScopeFromCodeCanon bs) $ \(_, r1), es =>
-  andThen (decodeTagCanon cacheHintFromCodeCanon r1) $ \(_, _), ec => Gave (Refl, (), tagged es ec)
-decodeFieldsCanon OpShuffle bs = andThen (decodeTagCanon shuffleModeFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpCast        = canonInst1 InstCast (decodeTagCanon castOpFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpCall        = canonInst1 InstCall decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpTailCall    = canonInst1 InstTailCall decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpJump        = canonInst1 InstJump decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpMemoForce   = canonInst1 InstMemoForce decodeLocCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpArrayView   = canonInst1 InstArrayView decodeNatCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpAlloc       = canonInst1 InstAlloc (decodeTagCanon allocKindFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpArrayUpdate = canonInst1 InstArrayUpdate decodeIdCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpDrop        = canonInst1 InstDrop (decodeTagCanon dropKindFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpHole        = canonInst1 InstHole decodeHoleKindCanon (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpSync        = canonInst1 InstSync (decodeTagCanon syncFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpShuffle     = canonInst1 InstShuffle (decodeTagCanon shuffleModeFromCodeCanon) (\_ => Refl) (\_ => ()) (\_ => Refl)
+decodeFieldsCanon OpCrash       = canonInst2 InstCrash (decodeTagCanon crashCauseFromCodeCanon) decodeLocCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
+decodeFieldsCanon OpSwitch      = canonInst2 InstSwitch (decodeListCanon (decodePairCanon decodeIntegerCanon decodeIdCanon)) decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
+decodeFieldsCanon OpLambda      = canonInst2 InstLambda decodeNatCanon decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
+decodeFieldsCanon OpMemoDelay   = canonInst2 InstMemoDelay decodeBoolCanon decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
+decodeFieldsCanon OpArrayBuild  = canonInst2 InstArrayBuild decodeNatCanon decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
+decodeFieldsCanon OpRange       = canonInst2 InstRange (decodeTagCanon axisKindFromCodeCanon) decodeIdCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
+decodeFieldsCanon OpFrameOp     = canonInst2 InstFrameOp (decodeTagCanon frameKindFromCodeCanon) decodeNatCanon (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
+decodeFieldsCanon OpExchange    = canonInst2 InstExchange (decodeTagCanon memScopeFromCodeCanon) (decodeTagCanon cacheHintFromCodeCanon) (\_, _ => Refl) (\_, _ => ()) (\_, _ => Refl)
+decodeFieldsCanon OpGuard       = canonInst3 InstGuard (decodeTagCanon guardKindFromCodeCanon) (decodeTagCanon crashCauseFromCodeCanon) decodeLocCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl)
+decodeFieldsCanon OpCon         = canonInst3 InstCon decodeNatCanon decodeNatCanon decodeFormationCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl)
+decodeFieldsCanon OpField       = canonInst3 InstField decodeNatCanon decodeNatCanon decodeNatCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl)
+decodeFieldsCanon OpReuse       = canonInst3 InstReuse decodeNatCanon decodeNatCanon decodeReusePlanCanon (\_, _, _ => Refl) (\_, _, _ => ()) (\_, _, _ => Refl)
 
 public export
 0 decodeParameterCanon : Canonical Wire.encodeParameter Wire.decodeParameter
-decodeParameterCanon bs =
-  andThen (decodeTyCanon bs) $ \(ty, r1), et =>
-  andThen (decodeTagCanon ownershipFromCodeCanon r1) $ \(_, _), em => Gave $ join (encodeTy ty) et em
+decodeParameterCanon = decodePairCanon decodeTyCanon (decodeTagCanon ownershipFromCodeCanon)
 
 public export
 0 decodeClosSigCanon : Canonical Wire.encodeClosSig Wire.decodeClosSig
-decodeClosSigCanon bs =
-  andThen (decodeListCanon decodeParameterCanon bs) $ \(ps, r1), eps =>
-  andThen (decodeTyCanon r1) $ \(_, _), et => Gave $ join (encodeList encodeParameter ps) eps et
+decodeClosSigCanon = decodeIsoCanon (\(MkPair _ _) => Refl)
+  (decodePairCanon (decodeListCanon decodeParameterCanon) decodeTyCanon)
 
 public export
 0 decodeBlockArgCanon : Canonical Wire.encodeBlockArg Wire.decodeBlockArg
-decodeBlockArgCanon bs =
-  andThen (decodeIdCanon bs) $ \(arg, r1), ea =>
-  andThen (decodeParameterCanon r1) $ \((_, _), _), ep => Gave $ join (encodeId arg) ea ep
+decodeBlockArgCanon = decodeIsoCanon (\(MkPair _ (MkPair _ _)) => Refl)
+  (decodePairCanon decodeIdCanon decodeParameterCanon)
 
 public export
 0 decodeRegionCanon : Canonical Wire.encodeRegion Wire.decodeRegion
-decodeRegionCanon bs =
-  andThen (decodeIdCanon bs) $ \(rid, r1), e1 =>
-  andThen (decodeMaybeCanon decodeIdCanon r1) $ \(par, r2), e2 =>
-  andThen (decodeTagCanon rgnKindFromCodeCanon r2) $ \(_, r3), e3 =>
-  andThen (decodeListCanon decodeBlockArgCanon r3) $ \(args, r4), e4 =>
-  andThen (decodeListCanon (decodePairCanon decodeNatCanon decodeIdCanon) r4) $ \(decls, r5), e5 =>
-  andThen (decodeListCanon decodeIdCanon r5) $ \(ss, r6), e6 =>
-  andThen (decodeIdCanon r6) $ \(_, _), e7 =>
-  Gave $ join (encodeId rid) e1 $ join (encodeMaybe encodeId par) e2 $ tagged e3 $
-  join (encodeList encodeBlockArg args) e4 $ join (encodeList (encodePair encodeNat encodeId) decls) e5 $
-  join (encodeList encodeId ss) e6 e7
+decodeRegionCanon = decodeIsoCanon
+  (\(MkPair _ (MkPair _ (MkPair _ (MkPair _ (MkPair _ (MkPair _ _)))))) => Refl)
+  (decodePairCanon decodeIdCanon (decodePairCanon (decodeMaybeCanon decodeIdCanon) (decodePairCanon (decodeTagCanon rgnKindFromCodeCanon)
+    (decodePairCanon (decodeListCanon decodeBlockArgCanon) (decodePairCanon (decodeListCanon (decodePairCanon decodeNatCanon decodeIdCanon))
+      (decodePairCanon (decodeListCanon decodeIdCanon) decodeIdCanon))))))
 
 0 readNodeFields : (nid : UOpId) -> (ty : Ty) -> (hm : RegionId) -> (srcs : List UOpId) -> (ins : Instruction) ->
                    (nd : UOpNode) -> readNode nid ty hm srcs ins = Right nd ->
@@ -511,15 +517,11 @@ decodeNodeCanon bs =
 
 public export
 0 decodeFnBodyCanon : Canonical Wire.encodeFnBody Wire.decodeFnBody
-decodeFnBodyCanon bs =
-  andThen (decodeIdCanon bs) $ \(fn, r1), e1 =>
-  andThen (decodeStringCanon r1) $ \(nm, r2), e2 =>
-  andThen (decodeTyCanon r2) $ \(rt, r3), e3 =>
-  andThen (decodeIdCanon r3) $ \(root, r4), e4 =>
-  andThen (decodeListCanon decodeNodeCanon r4) $ \(nds, r5), e5 =>
-  andThen (decodeListCanon decodeRegionCanon r5) $ \(_, _), e6 =>
-  Gave $ join (encodeId fn) e1 $ join (encodeString nm) e2 $ join (encodeTy rt) e3 $
-  join (encodeId root) e4 $ join (encodeList encodeNode nds) e5 e6
+decodeFnBodyCanon = decodeIsoCanon
+  (\(MkPair _ (MkPair _ (MkPair _ (MkPair _ (MkPair _ _))))) => Refl)
+  (decodePairCanon decodeIdCanon (decodePairCanon decodeStringCanon
+    (decodePairCanon decodeTyCanon (decodePairCanon decodeIdCanon
+      (decodePairCanon (decodeListCanon decodeNodeCanon) (decodeListCanon decodeRegionCanon))))))
 
 public export
 0 decodeSumDeclCanon : Canonical Wire.encodeSumDecl Wire.decodeSumDecl
@@ -527,10 +529,7 @@ decodeSumDeclCanon = decodePairCanon decodeNatCanon (decodeListCanon (decodeList
 
 public export
 0 decodeRootsCanon : Canonical Wire.encodeRoots Wire.decodeRoots
-decodeRootsCanon bs =
-  andThen (decodeIdCanon bs) $ \(first, more), e1 =>
-  andThen (decodeListCanon decodeIdCanon more) $ \(_, _), e2 =>
-  Gave (join (encodeId first) e1 e2)
+decodeRootsCanon = decodeIsoCanon (\(MkPair _ _) => Refl) (decodePairCanon decodeIdCanon (decodeListCanon decodeIdCanon))
 
 ||| Full-module converse canonicality: any byte stream accepted by `decodeModule`
 ||| equals `encodeModule m` byte-for-byte (including late bytes and trailing EOF).

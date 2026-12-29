@@ -44,6 +44,26 @@ wirePairRoundtrip lawA lawB (x, y) = do
   Right (Back (\rest => rewrite ahead hx (encB y) rest in rewrite back hy rest in Refl))
 
 public export
+wireTagRoundtrip : {0 code : a -> Bits8} -> {0 fromCode : Bits8 -> Maybe a} -> {0 k : TagKind} ->
+                   (0 rt : (x : a) -> fromCode (code x) = Just x) ->
+                   (x : a) -> Either WireError (Reads (encodeTag code) (decodeTag k fromCode) x)
+wireTagRoundtrip rt x = Right (Back (\_ => rewrite rt x in Refl))
+
+public export
+wireIsoRoundtrip : {0 to : b -> a} -> {0 from : a -> b} ->
+                   {0 enc : a -> List Bits8} -> {0 dec : List Bits8 -> Either WireError (a, List Bits8)} ->
+                   (0 inv : (x : b) -> from (to x) = x) ->
+                   ((y : a) -> Either WireError (Reads enc dec y)) ->
+                   (x : b) -> Either WireError (Reads (encodeIso to enc) (decodeIso from dec) x)
+wireIsoRoundtrip inv law x = do
+  hx <- law (to x)
+  Right (Back (\rest => rewrite back hx rest in rewrite inv x in Refl))
+
+boolReads : (b : Bool) -> Either WireError (Reads Wire.encodeBool Wire.decodeBool b)
+boolReads False = Right (Back (\_ => Refl))
+boolReads True  = Right (Back (\_ => Refl))
+
+public export
 wireMaybeRoundtrip : {0 enc : a -> List Bits8} -> ((x : a) -> Either WireError (Reads enc dec x)) ->
                      (m : Maybe a) -> Either WireError (Reads (encodeMaybe enc) (decodeMaybe dec) m)
 wireMaybeRoundtrip _   Nothing  = Right (Back (\_ => Refl))
@@ -218,12 +238,8 @@ wireTyRoundtrip t = do
 
 public export
 wireLocRoundtrip : (l : Loc) -> Either WireError (Reads Wire.encodeLoc Wire.decodeLoc l)
-wireLocRoundtrip (MkLoc f ln cl) = do
-  file <- wireStringRoundtrip f
-  Right (Back (\rest =>
-    rewrite ahead file (encodeNat ln ++ encodeNat cl) rest in
-    rewrite ahead (nat ln) (encodeNat cl) rest in
-    rewrite decodeNatLaw cl rest in Refl))
+wireLocRoundtrip = wireIsoRoundtrip (\(MkLoc _ _ _) => Refl)
+  (wirePairRoundtrip wireStringRoundtrip (wirePairRoundtrip natReads natReads))
 
 0 bitsLaw : (w : Width) -> (s : Signedness) -> (n : Integer) -> maskBits w n = n ->
             Reads Wire.encodeInteger Wire.decodeInteger n -> Reads Wire.encodeConst Wire.decodeConst (CBits w s n)
@@ -401,6 +417,50 @@ stepRoundtrip (MkScalarStep _ _ (ReduceFMul {flt})) = case flt of AFF16 => Refl;
 stepRoundtrip (MkScalarStep _ _ (ReduceFMin {flt})) = case flt of AFF16 => Refl; AFBF16 => Refl; AFF32 => Refl; AFF64 => Refl
 stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt})) = case flt of AFF16 => Refl; AFBF16 => Refl; AFF32 => Refl; AFF64 => Refl
 
+wireHoleKindRoundtrip : (hk : HoleKind) -> Either WireError (Reads Wire.encodeHoleKind Wire.decodeHoleKind hk)
+wireHoleKindRoundtrip HoleRoot      = Right (Back (\_ => Refl))
+wireHoleKindRoundtrip (HoleField i) = Right (Back (\rest => rewrite decodeNatLaw i rest in Refl))
+wireHoleKindRoundtrip HoleFill      = Right (Back (\_ => Refl))
+wireHoleKindRoundtrip HoleTake      = Right (Back (\_ => Refl))
+
+wireInst1 : {0 enc : a -> List Bits8} -> {0 dec : List Bits8 -> Either WireError (a, List Bits8)} ->
+            (0 mk : a -> Instruction) -> {x : a} ->
+            Either WireError (Reads enc dec x) ->
+            (0 eqEnc : encodeFields (mk x) = enc x) ->
+            (0 eqDec : (bs : List Bits8) -> decodeFields (instructionOp (mk x)) bs = decodeIso mk dec bs) ->
+            Either WireError (Reads Wire.encodeFields (Wire.decodeFields (instructionOp (mk x))) (mk x))
+wireInst1 _ r eqEnc eqDec = do
+  hx <- r
+  Right (Back (\rest => rewrite eqEnc in rewrite eqDec (enc x ++ rest) in rewrite back hx rest in Refl))
+
+wireInst2 : {0 encA : a -> List Bits8} -> {0 encB : b -> List Bits8} ->
+            {0 decA : List Bits8 -> Either WireError (a, List Bits8)} ->
+            {0 decB : List Bits8 -> Either WireError (b, List Bits8)} ->
+            (0 mk : a -> b -> Instruction) -> {x : a} -> {y : b} ->
+            Either WireError (Reads encA decA x) ->
+            Either WireError (Reads encB decB y) ->
+            (0 eqEnc : encodeFields (mk x y) = encodePair encA encB (MkPair x y)) ->
+            (0 eqDec : (bs : List Bits8) -> decodeFields (instructionOp (mk x y)) bs = decode2 mk decA decB bs) ->
+            Either WireError (Reads Wire.encodeFields (Wire.decodeFields (instructionOp (mk x y))) (mk x y))
+wireInst2 _ ra rb eqEnc eqDec = do
+  hx <- ra; hy <- rb
+  Right (Back (\rest => rewrite eqEnc in rewrite eqDec ((encA x ++ encB y) ++ rest) in rewrite ahead hx (encB y) rest in rewrite back hy rest in Refl))
+
+wireInst3 : {0 encA : a -> List Bits8} -> {0 encB : b -> List Bits8} -> {0 encC : c -> List Bits8} ->
+            {0 decA : List Bits8 -> Either WireError (a, List Bits8)} ->
+            {0 decB : List Bits8 -> Either WireError (b, List Bits8)} ->
+            {0 decC : List Bits8 -> Either WireError (c, List Bits8)} ->
+            (0 mk : a -> b -> c -> Instruction) -> {x : a} -> {y : b} -> {z : c} ->
+            Either WireError (Reads encA decA x) ->
+            Either WireError (Reads encB decB y) ->
+            Either WireError (Reads encC decC z) ->
+            (0 eqEnc : encodeFields (mk x y z) = encodePair encA (encodePair encB encC) (MkPair x (MkPair y z))) ->
+            (0 eqDec : (bs : List Bits8) -> decodeFields (instructionOp (mk x y z)) bs = decode3 mk decA decB decC bs) ->
+            Either WireError (Reads Wire.encodeFields (Wire.decodeFields (instructionOp (mk x y z))) (mk x y z))
+wireInst3 _ ra rb rc eqEnc eqDec = do
+  hx <- ra; hy <- rb; hz <- rc
+  Right (Back (\rest => rewrite eqEnc in rewrite eqDec ((encA x ++ (encB y ++ encC z)) ++ rest) in rewrite ahead hx (encB y ++ encC z) rest in rewrite ahead hy (encC z) rest in rewrite back hz rest in Refl))
+
 public export
 instructionRoundtrip : (ins : Instruction) ->
                        Either WireError (Reads Wire.encodeFields (Wire.decodeFields (instructionOp ins)) ins)
@@ -417,56 +477,11 @@ instructionRoundtrip (InstReset ReleaseFields) = Right (Back (\_ => Refl))
 instructionRoundtrip (InstReset (TakeFields s c)) = Right (Back (\rest =>
   rewrite ahead (nat s) (encodeNat c) rest in
   rewrite decodeNatLaw c rest in Refl))
-instructionRoundtrip (InstConst c) = do
-  const <- wireConstRoundtrip c
-  Right (Back (\rest => rewrite back const rest in Refl))
 instructionRoundtrip (InstAlu a)  = Right (Back (\rest => rewrite wireAluRoundtrip a rest in Refl))
-instructionRoundtrip (InstCast c) = Right (Back (\_ => rewrite wireCastRoundtrip c in Refl))
-instructionRoundtrip (InstGuard g c l) = do
-  loc <- wireLocRoundtrip l
-  Right (Back (\rest =>
-    rewrite wireGuardRoundtrip g in
-    rewrite wireCrashRoundtrip c in
-    rewrite back loc rest in Refl))
-instructionRoundtrip (InstCrash c l) = do
-  loc <- wireLocRoundtrip l
-  Right (Back (\rest => rewrite wireCrashRoundtrip c in rewrite back loc rest in Refl))
-instructionRoundtrip (InstCall fn) = Right (Back (\rest => rewrite decodeIdLaw fn rest in Refl))
-instructionRoundtrip (InstTailCall fn) = Right (Back (\rest => rewrite decodeIdLaw fn rest in Refl))
 instructionRoundtrip (InstExtCall (BuiltinCall s)) = Right (Back (\_ => rewrite symCodeRoundtrip s in Refl))
 instructionRoundtrip (InstExtCall (RustCall key)) = do
   name <- wireStringRoundtrip key
   Right (Back (\rest => rewrite back name rest in Refl))
-instructionRoundtrip (InstJump r) = Right (Back (\rest => rewrite decodeIdLaw r rest in Refl))
-instructionRoundtrip (InstSwitch arms d) = do
-  keys <- wireListRoundtrip (wirePairRoundtrip integerReads idReads) arms
-  Right (Back (\rest =>
-    rewrite ahead keys (encodeId d) rest in
-    rewrite decodeIdLaw d rest in Refl))
-instructionRoundtrip (InstCon s c m) = do
-  formation <- wireFormationRoundtrip m
-  Right (Back (\rest =>
-    rewrite ahead (nat s) (encodeNat c ++ encodeFormation m) rest in
-    rewrite ahead (nat c) (encodeFormation m) rest in
-    rewrite back formation rest in Refl))
-instructionRoundtrip (InstField s c f) = Right (Back (\rest =>
-  rewrite ahead (nat s) (encodeNat c ++ encodeNat f) rest in
-  rewrite ahead (nat c) (encodeNat f) rest in
-  rewrite decodeNatLaw f rest in Refl))
-instructionRoundtrip (InstLambda c r) = Right (Back (\rest =>
-  rewrite ahead (nat c) (encodeId r) rest in
-  rewrite decodeIdLaw r rest in Refl))
-instructionRoundtrip (InstMemoDelay False r) = Right (Back (\rest => rewrite decodeIdLaw r rest in Refl))
-instructionRoundtrip (InstMemoDelay True r)  = Right (Back (\rest => rewrite decodeIdLaw r rest in Refl))
-instructionRoundtrip (InstMemoForce l) = do
-  loc <- wireLocRoundtrip l
-  Right (Back (\rest => rewrite back loc rest in Refl))
-instructionRoundtrip (InstArrayBuild rk r) = Right (Back (\rest =>
-  rewrite ahead (nat rk) (encodeId r) rest in
-  rewrite decodeIdLaw r rest in Refl))
-instructionRoundtrip (InstArrayView rk) = Right (Back (\rest => rewrite decodeNatLaw rk rest in Refl))
-instructionRoundtrip (InstRange ax r) = Right (Back (\rest =>
-  rewrite wireAxisRoundtrip ax in rewrite decodeIdLaw r rest in Refl))
 instructionRoundtrip (InstReduce step fp r) = do
   state <- wireTyRoundtrip step.stateTy
   Right (Back (\rest =>
@@ -474,25 +489,31 @@ instructionRoundtrip (InstReduce step fp r) = do
     rewrite ahead state (encodeId r) rest in
     rewrite decodeIdLaw r rest in
     rewrite stepRoundtrip step in Refl))
-instructionRoundtrip (InstAlloc ak)      = Right (Back (\_ => rewrite wireAllocRoundtrip ak in Refl))
-instructionRoundtrip (InstArrayUpdate r) = Right (Back (\rest => rewrite decodeIdLaw r rest in Refl))
-instructionRoundtrip (InstDrop dk)       = Right (Back (\_ => rewrite wireDropRoundtrip dk in Refl))
-instructionRoundtrip (InstReuse s c m) = do
-  plan <- wireReusePlanRoundtrip m
-  Right (Back (\rest =>
-    rewrite ahead (nat s) (encodeNat c ++ encodeReusePlan m) rest in
-    rewrite ahead (nat c) (encodeReusePlan m) rest in
-    rewrite back plan rest in Refl))
-instructionRoundtrip (InstHole HoleRoot)      = Right (Back (\_ => Refl))
-instructionRoundtrip (InstHole (HoleField i)) = Right (Back (\rest => rewrite decodeNatLaw i rest in Refl))
-instructionRoundtrip (InstHole HoleFill)      = Right (Back (\_ => Refl))
-instructionRoundtrip (InstHole HoleTake)      = Right (Back (\_ => Refl))
-instructionRoundtrip (InstFrameOp fk n) = Right (Back (\rest =>
-  rewrite wireFrameRoundtrip fk in rewrite decodeNatLaw n rest in Refl))
-instructionRoundtrip (InstSync sc) = Right (Back (\_ => rewrite wireSyncRoundtrip sc in Refl))
-instructionRoundtrip (InstExchange sc ch) = Right (Back (\_ =>
-  rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl))
-instructionRoundtrip (InstShuffle sm) = Right (Back (\_ => rewrite wireShuffleRoundtrip sm in Refl))
+instructionRoundtrip (InstConst c)          = wireInst1 InstConst (wireConstRoundtrip c) Refl (\_ => Refl)
+instructionRoundtrip (InstCast c)           = wireInst1 InstCast (wireTagRoundtrip {k = TagCast} wireCastRoundtrip c) Refl (\_ => Refl)
+instructionRoundtrip (InstCall fn)          = wireInst1 InstCall (idReads fn) Refl (\_ => Refl)
+instructionRoundtrip (InstTailCall fn)      = wireInst1 InstTailCall (idReads fn) Refl (\_ => Refl)
+instructionRoundtrip (InstJump r)           = wireInst1 InstJump (idReads r) Refl (\_ => Refl)
+instructionRoundtrip (InstMemoForce l)      = wireInst1 InstMemoForce (wireLocRoundtrip l) Refl (\_ => Refl)
+instructionRoundtrip (InstArrayView rk)     = wireInst1 InstArrayView (natReads rk) Refl (\_ => Refl)
+instructionRoundtrip (InstAlloc ak)         = wireInst1 InstAlloc (wireTagRoundtrip {k = TagAlloc} wireAllocRoundtrip ak) Refl (\_ => Refl)
+instructionRoundtrip (InstArrayUpdate r)    = wireInst1 InstArrayUpdate (idReads r) Refl (\_ => Refl)
+instructionRoundtrip (InstDrop dk)          = wireInst1 InstDrop (wireTagRoundtrip {k = TagDrop} wireDropRoundtrip dk) Refl (\_ => Refl)
+instructionRoundtrip (InstHole hk)          = wireInst1 InstHole (wireHoleKindRoundtrip hk) Refl (\_ => Refl)
+instructionRoundtrip (InstSync sc)          = wireInst1 InstSync (wireTagRoundtrip {k = TagSync} wireSyncRoundtrip sc) Refl (\_ => Refl)
+instructionRoundtrip (InstShuffle sm)       = wireInst1 InstShuffle (wireTagRoundtrip {k = TagShuffle} wireShuffleRoundtrip sm) Refl (\_ => Refl)
+instructionRoundtrip (InstCrash c l)        = wireInst2 InstCrash (wireTagRoundtrip {k = TagCrash} wireCrashRoundtrip c) (wireLocRoundtrip l) Refl (\_ => Refl)
+instructionRoundtrip (InstSwitch arms d)    = wireInst2 InstSwitch (wireListRoundtrip (wirePairRoundtrip integerReads idReads) arms) (idReads d) Refl (\_ => Refl)
+instructionRoundtrip (InstLambda c r)       = wireInst2 InstLambda (natReads c) (idReads r) Refl (\_ => Refl)
+instructionRoundtrip (InstMemoDelay b r)    = wireInst2 InstMemoDelay (boolReads b) (idReads r) Refl (\_ => Refl)
+instructionRoundtrip (InstArrayBuild rk r)  = wireInst2 InstArrayBuild (natReads rk) (idReads r) Refl (\_ => Refl)
+instructionRoundtrip (InstRange ax r)       = wireInst2 InstRange (wireTagRoundtrip {k = TagAxis} wireAxisRoundtrip ax) (idReads r) Refl (\_ => Refl)
+instructionRoundtrip (InstFrameOp fk n)     = wireInst2 InstFrameOp (wireTagRoundtrip {k = TagFrame} wireFrameRoundtrip fk) (natReads n) Refl (\_ => Refl)
+instructionRoundtrip (InstExchange sc ch)   = wireInst2 InstExchange (wireTagRoundtrip {k = TagMemScope} wireMemScopeRoundtrip sc) (wireTagRoundtrip {k = TagCacheHint} wireCacheHintRoundtrip ch) Refl (\_ => Refl)
+instructionRoundtrip (InstGuard g c l)      = wireInst3 InstGuard (wireTagRoundtrip {k = TagGuard} wireGuardRoundtrip g) (wireTagRoundtrip {k = TagCrash} wireCrashRoundtrip c) (wireLocRoundtrip l) Refl (\_ => Refl)
+instructionRoundtrip (InstCon s c m)        = wireInst3 InstCon (natReads s) (natReads c) (wireFormationRoundtrip m) Refl (\_ => Refl)
+instructionRoundtrip (InstField s c f)      = wireInst3 InstField (natReads s) (natReads c) (natReads f) Refl (\_ => Refl)
+instructionRoundtrip (InstReuse s c m)      = wireInst3 InstReuse (natReads s) (natReads c) (wireReusePlanRoundtrip m) Refl (\_ => Refl)
 
 0 ResultReads : UOpNode -> Maybe Ty -> Type
 ResultReads nd Nothing  = Reads Wire.encodeTy Wire.decodeTy nd.ty
@@ -533,67 +554,44 @@ wireNodeRoundtrip nd = do
 
 public export
 wireParameterRoundtrip : (p : (Ty, OwnershipMode)) -> Either WireError (Reads Wire.encodeParameter Wire.decodeParameter p)
-wireParameterRoundtrip (t, m) = do
-  ty <- wireTyRoundtrip t
-  Right (Back (\rest => rewrite ahead ty [ownershipCode m] rest in
-    rewrite codeTableRoundtrip ownershipCode ownershipModes Refl m (elemOwn m) in Refl))
+wireParameterRoundtrip = wirePairRoundtrip wireTyRoundtrip (wireTagRoundtrip {k = TagOwnership} ownRt)
   where
-    0 elemOwn : (x : OwnershipMode) -> Elem x UOp.ExtSym.ownershipModes
-    elemOwn Borrow = Here
-    elemOwn Owned  = There Here
-    elemOwn Unique = There (There Here)
+    0 ownRt : (m : OwnershipMode) -> ownershipFromCode (ownershipCode m) = Just m
+    ownRt m = codeTableRoundtrip ownershipCode ownershipModes Refl m (elemOwn m)
+      where
+        0 elemOwn : (x : OwnershipMode) -> Elem x UOp.ExtSym.ownershipModes
+        elemOwn Borrow = Here
+        elemOwn Owned  = There Here
+        elemOwn Unique = There (There Here)
 
 public export
 wireClosSigRoundtrip : (sig : ClosSig) -> Either WireError (Reads Wire.encodeClosSig Wire.decodeClosSig sig)
-wireClosSigRoundtrip (MkClosSig ps t) = do
-  params <- wireListRoundtrip wireParameterRoundtrip ps
-  ty <- wireTyRoundtrip t
-  Right (Back (\rest => rewrite ahead params (encodeTy t) rest in rewrite back ty rest in Refl))
+wireClosSigRoundtrip = wireIsoRoundtrip (\(MkClosSig _ _) => Refl)
+  (wirePairRoundtrip (wireListRoundtrip wireParameterRoundtrip) wireTyRoundtrip)
 
 public export
 wireBlockArgRoundtrip : (arg : BlockArg) -> Either WireError (Reads Wire.encodeBlockArg Wire.decodeBlockArg arg)
-wireBlockArgRoundtrip (MkBlockArg i ty m) = do
-  param <- wireParameterRoundtrip (ty, m)
-  Right (Back (\rest =>
-    rewrite ahead (ident i) (encodeParameter (ty, m)) rest in
-    rewrite back param rest in Refl))
+wireBlockArgRoundtrip = wireIsoRoundtrip (\(MkBlockArg _ _ _) => Refl)
+  (wirePairRoundtrip idReads wireParameterRoundtrip)
 
 public export
 wireRegionRoundtrip : (rn : RegionNode) -> Either WireError (Reads Wire.encodeRegion Wire.decodeRegion rn)
-wireRegionRoundtrip (MkRegionNode rid par knd args decls ss tm) = do
-  parent <- wireMaybeRoundtrip idReads par
-  params <- wireListRoundtrip wireBlockArgRoundtrip args
-  declared <- wireListRoundtrip (wirePairRoundtrip natReads idReads) decls
-  stmts <- wireListRoundtrip idReads ss
-  Right (Back (\rest =>
-    rewrite ahead (ident rid) (encodeMaybe encodeId par ++ [rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeId) decls ++ encodeList encodeId ss ++ encodeId tm) rest in
-    rewrite ahead parent ([rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeId) decls ++ encodeList encodeId ss ++ encodeId tm) rest in
-    rewrite wireRgnKindRoundtrip knd in
-    rewrite ahead params (encodeList (encodePair encodeNat encodeId) decls ++ encodeList encodeId ss ++ encodeId tm) rest in
-    rewrite ahead declared (encodeList encodeId ss ++ encodeId tm) rest in
-    rewrite ahead stmts (encodeId tm) rest in
-    rewrite decodeIdLaw tm rest in Refl))
+wireRegionRoundtrip = wireIsoRoundtrip (\(MkRegionNode _ _ _ _ _ _ _) => Refl)
+  (wirePairRoundtrip idReads (wirePairRoundtrip (wireMaybeRoundtrip idReads)
+    (wirePairRoundtrip (wireTagRoundtrip {k = TagRgnKind} wireRgnKindRoundtrip)
+      (wirePairRoundtrip (wireListRoundtrip wireBlockArgRoundtrip)
+        (wirePairRoundtrip (wireListRoundtrip (wirePairRoundtrip natReads idReads))
+          (wirePairRoundtrip (wireListRoundtrip idReads) idReads))))))
 
 public export
 wireFnBodyRoundtrip : (fg : FnGraph) -> Either WireError (Reads Wire.encodeFnBody Wire.decodeFnBody fg)
-wireFnBodyRoundtrip (MkFnGraph fn nm rt root nds rgs) = do
-  name <- wireStringRoundtrip nm
-  ty <- wireTyRoundtrip rt
-  nodes <- wireListRoundtrip wireNodeRoundtrip nds
-  regions <- wireListRoundtrip wireRegionRoundtrip rgs
-  Right (Back (\rest =>
-    rewrite ahead (ident fn) (encodeString nm ++ encodeTy rt ++ encodeId root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
-    rewrite ahead name (encodeTy rt ++ encodeId root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
-    rewrite ahead ty (encodeId root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
-    rewrite ahead (ident root) (encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
-    rewrite ahead nodes (encodeList encodeRegion rgs) rest in
-    rewrite back regions rest in Refl))
+wireFnBodyRoundtrip = wireIsoRoundtrip (\(MkFnGraph _ _ _ _ _ _) => Refl)
+  (wirePairRoundtrip idReads (wirePairRoundtrip wireStringRoundtrip
+    (wirePairRoundtrip wireTyRoundtrip (wirePairRoundtrip idReads
+      (wirePairRoundtrip (wireListRoundtrip wireNodeRoundtrip) (wireListRoundtrip wireRegionRoundtrip))))))
 
 rootReads : (roots : List1 FnId) -> Either WireError (Reads Wire.encodeRoots Wire.decodeRoots roots)
-rootReads (x ::: xs) = do
-  more <- wireListRoundtrip idReads xs
-  Right (Back (\rest =>
-    rewrite ahead (ident x) (encodeList encodeId xs) rest in rewrite back more rest in Refl))
+rootReads = wireIsoRoundtrip (\(_ ::: _) => Refl) (wirePairRoundtrip idReads (wireListRoundtrip idReads))
 
 0 moduleReads : {0 sums : _} -> {0 closures : _} ->
                 (roots : List1 FnId) -> (rows : List Bits8) -> (fns : List FnGraph) ->
