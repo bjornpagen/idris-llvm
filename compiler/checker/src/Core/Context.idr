@@ -39,6 +39,7 @@ import Array.World
 import Libraries.Data.UserNameMap
 import Libraries.Data.VarSet
 import Libraries.Data.WithDefault
+import Libraries.Text.PrettyPrint.Prettyprinter
 
 import System.Directory
 import System.File.Error
@@ -306,6 +307,12 @@ recordQuery ctxt q = case ctxt.readLog of
   Nothing  => pure ()
   Just ref => coreLift (modifyIORef ref { reads $= (:< q) })
 
+||| Record a negative definition lookup and yield `Nothing`.
+recordMiss : Context -> Name -> Core (Maybe a)
+recordMiss ctxt n = do
+  recordQuery ctxt (ReadDefMiss n)
+  pure Nothing
+
 export
 lookupBinding : Name -> (ctx : Context) -> Core (Maybe (Either GlobalDef (FileBinding ctx)))
 lookupBinding n ctx = do
@@ -313,9 +320,7 @@ lookupBinding n ctx = do
                      Resolved _ => Nothing
                      _ => lookup n ctx.reachedVerdicts
   Just (entry, _) <- lookupBindingOf ctx n
-    | Nothing => do
-        recordQuery ctx (ReadDefMiss n)
-        pure Nothing
+    | Nothing => recordMiss ctx n
   let applyVerdict : Either GlobalDef LoadedDef -> Either GlobalDef LoadedDef
       applyVerdict (Left gd) = Left (maybe gd (\tot => { totality->isTerminating := tot } gd) verdict)
       applyVerdict (Right (src, gd)) = Right (src, maybe gd (\tot => { totality->isTerminating := tot } gd) verdict)
@@ -332,17 +337,14 @@ lookupBinding n ctx = do
             Right ((m, k), _) => (Just m, Just k)
       recordQuery ctx (ReadDefHit actual owner dig (collapseDefault gd'.visibility))
       pure (Just (map HeldHere entry'))
-    else do
-      recordQuery ctx (ReadDefMiss n)
-      pure Nothing
+    else recordMiss ctx n
 
 export
 lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactWith scope n ctxt
     = case getNameID n ctxt of
            Just idx => do
-             Just entry <- entryById idx ctxt | Nothing => do recordQuery ctxt (ReadDefMiss n)
-                                                                pure Nothing
+             Just entry <- entryById idx ctxt | Nothing => recordMiss ctxt n
              b <- readBinding ctxt (KeepsDecodedAt idx) entry
              let gd = either id snd b
                  (owner, dig) = case b of
@@ -351,8 +353,7 @@ lookupCtxtExactWith scope n ctxt
              recordQuery ctxt (ReadDefHit gd.fullname owner dig (collapseDefault gd.visibility))
              pure (returnDef scope gd)
            Nothing => do
-             Just entry <- lookupUnimported n ctxt | Nothing => do recordQuery ctxt (ReadDefMiss n)
-                                                                   pure Nothing
+             Just entry <- lookupUnimported n ctxt | Nothing => recordMiss ctxt n
              b <- readBinding ctxt KeepsPrivate entry
              let gd = either id snd b
                  (owner, dig) = case b of
