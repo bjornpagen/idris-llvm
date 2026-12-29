@@ -17,7 +17,7 @@ import Data.List
 import Data.String
 import public Hash.KT128
 import Idris.Package.Types
-import Parser.Unlit
+import public Parser.Unlit
 import Typecomb.Core.Cursor
 
 %default total
@@ -43,40 +43,10 @@ export
 buildKeyDigest : BuildKey -> Digest
 buildKeyDigest (MkBuildKey d) = d
 
-||| Literate classification derived strictly from the source extension.
-public export
-data LitClass
-  = LitPlain
-  | LitBird
-  | LitMarkdown
-  | LitOrg
-  | LitLatex
-  | LitTypst
-  | LitOther
-
-public export
-litClassTag : LitClass -> Bits8
-litClassTag LitPlain    = 0
-litClassTag LitBird     = 1
-litClassTag LitMarkdown = 2
-litClassTag LitOrg      = 3
-litClassTag LitLatex    = 4
-litClassTag LitTypst    = 5
-litClassTag LitOther    = 6
-
 ||| Classify a source path's literate mode without leaking directory names.
 public export
 classifyLitSource : String -> LitClass
-classifyLitSource path =
-  case isLitFile path of
-    Nothing => LitPlain
-    Just _  =>
-      if isSuffixOf ".lidr" path then LitBird
-      else if isSuffixOf ".md" path || isSuffixOf ".markdown" path || isSuffixOf ".dj" path then LitMarkdown
-      else if isSuffixOf ".org" path then LitOrg
-      else if isSuffixOf ".tex" path || isSuffixOf ".ltx" path then LitLatex
-      else if isSuffixOf ".typ" path then LitTypst
-      else LitOther
+classifyLitSource path = maybe LitPlain (.litClass) (isLitFile path)
 
 totalReqByte : TotalReq -> Bits8
 totalReqByte PartialOK    = 0

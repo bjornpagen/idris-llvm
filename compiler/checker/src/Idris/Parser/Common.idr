@@ -329,7 +329,7 @@ parseVisOption env st = do
 export
 parseWithFlags : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes False rem (List WithFlag))
 parseWithFlags env acc le st =
-  parseMany acc le st (\_, s => mapRes (const Syntactic) (parsePragma KwSyntactic env s))
+  manyIO acc le st (\_, s => mapRes (const Syntactic) (parsePragma KwSyntactic env s))
 
 export
 mkTyConType : OriginDesc -> FC -> List (WithBounds Name) -> PTerm
@@ -361,7 +361,7 @@ parseDataOpt env acc le st =
     Just Ksearch =>
       andThen StepSame (withBounds env st (stepToken env)) $ \lt, st, b =>
       andThen lt (mustWorkBecause b.bounds "Expected list of determining parameters" env st
-                   (\s => parseSome acc (transitive (stepLte lt) le) s (\_, s' => parseName env s'))) $ \lt, st, det =>
+                   (\s => someIO acc (transitive (stepLte lt) le) s (\_, s' => parseName env s'))) $ \lt, st, det =>
       pure (DOk lt st (SearchBy det))
     _ => failExp (ExpKnown KnoHints) env st
 
@@ -371,9 +371,9 @@ parseDataOpts env acc le st = do
   t <- tapeTagIO env.tape (dsPos st)
   if t /= TOK_SYM_BRACKET then pure (DOk StepSame st [])
     else
-      optWith [] st (\s =>
+      optWithIO [] st (\s =>
         mapRes forget $ brackets env s $ \lt, s =>
-          parseSepBy1 acc (transitive (lteSuccLeft lt) le) s (expectSym SymComma env)
+          sepBy1IO acc (transitive (lteSuccLeft lt) le) s (expectSym SymComma env)
             (\leStep, s' => parseDataOpt env acc (transitive leStep (transitive (lteSuccLeft lt) le)) s'))
 
 export
@@ -397,7 +397,7 @@ parseLogLevel env st =
   case !(knownHere env st) of
     Just Koff => tokenAs Nothing env st
     _ =>
-      andThen StepSame (optMaybe st (parseSimpleStr env)) $ \le, st, mTopic =>
+      andThen StepSame (optMaybeIO st (parseSimpleStr env)) $ \le, st, mTopic =>
       case !(parseIntLit env st) of
         DOk lt st lvl =>
           let topic = map (split ('.' ==)) mTopic in
@@ -441,8 +441,8 @@ parseFixDeclBody : WithDefault Visibility Export -> BindingModifier ->
 parseFixDeclBody vis binding env acc le st =
   located env st (\fc, fixity => MkFCVal fc (PFixity fixity)) $
     andThen StepSame (parseFix env st) $ \lt, st, fx =>
-    andThen lt (parseIntLit env (commitSt st)) $ \lt, st, prec =>
-    andThen lt (parseSepBy1 acc (transitive (stepLte lt) le) st (expectSym SymComma env)
+    andThen lt (parseIntLit env (dsCommit st)) $ \lt, st, prec =>
+    andThen lt (sepBy1IO acc (transitive (stepLte lt) le) st (expectSym SymComma env)
                  (\_, s => parseIOperator env s)) $ \lt, st, ops =>
     pure (DOk lt st (MkPFixityData vis binding fx (fromInteger prec) ops))
 
@@ -451,9 +451,9 @@ parseImport : IndentInfo -> PRead -> PState rem -> IO (PRes True rem Import)
 parseImport indents env st =
   let start = dsPos st in
   andThen StepSame (expectKw KwImport env st) $ \lt, st, _ =>
-  andThen lt (optWith False st (\s => mapRes (const True) (expectKw KwPublic env s))) $ \lt, st, reexp =>
+  andThen lt (optWithIO False st (\s => mapRes (const True) (expectKw KwPublic env s))) $ \lt, st, reexp =>
   andThen lt (mustWorkIO (parseModuleIdent env st)) $ \lt, st, ns =>
-  andThen lt (optWith (miAsNamespace ns) st (\st =>
+  andThen lt (optWithIO (miAsNamespace ns) st (\st =>
                 andThen StepSame (parseExactIdent Kas env st) $ \lt, st, _ =>
                 andThen lt (mustWorkIO (parseNamespaceId env st)) $ \lt, st, nsAs =>
                 pure (DOk lt st nsAs))) $ \lt, st, nsAs =>
@@ -466,7 +466,7 @@ parseModuleHead : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound)
 parseModuleHead env acc le st =
   let start = dsPos st in
   andThen StepSame (parseOptDocumentation env acc le st) $ \lt, st, doc =>
-  andThen lt (optWith (nsAsModuleIdent mainNS) st (\st =>
+  andThen lt (optWithIO (nsAsModuleIdent mainNS) st (\st =>
                 andThen StepSame (expectKw KwModule env st) $ \lt, st, _ =>
                 andThen lt (mustWorkIO (parseModuleIdent env st)) $ \lt, st, mid =>
                 pure (DOk lt st mid))) $ \lt, st, nspace =>
@@ -604,7 +604,7 @@ parseFnDirectOpt env rec le st =
     Just KwMacro       => opt KwMacro Macro
     Just KwSpec =>
       andThen StepSame (parsePragma KwSpec env st) $ \lt, st, _ =>
-      andThen lt (parseSepBy rec.acc (transitive (stepLte lt) le) st (expectSym SymComma env) (\_, s => parseName env s)) $ \lt, st, ns =>
+      andThen lt (sepByIO rec.acc (transitive (stepLte lt) le) st (expectSym SymComma env) (\_, s => parseName env s)) $ \lt, st, ns =>
       pure (DOk lt st (IFnOpt (SpecArgs ns)))
     Just KwForeign =>
       andThen StepSame (parsePragma KwForeign env st) $ \lt, st, _ =>
@@ -617,7 +617,7 @@ parseFnDirectOpt env rec le st =
     opt kw o = mapRes (const (IFnOpt o)) (parsePragma kw env st)
 
     committed : KwPragma -> FnOpt' Name -> IO (PRes True rem PFnOpt)
-    committed kw o = andThen StepSame (opt kw o) $ \lt, st, o => pure (DOk lt (commitSt st) o)
+    committed kw o = andThen StepSame (opt kw o) $ \lt, st, o => pure (DOk lt (dsCommit st) o)
 
 export
 parseVisOpt : PRead -> {0 bound, rem : Nat} -> Rec bound -> (0 le : LTE rem bound) ->

@@ -517,6 +517,15 @@ putSpellings s
          putCompactInt n
          forEachCell s.texts 0 (cast n) putText
 
+||| Read `n` length-prefixed identifier texts and intern them in order.
+export
+internTexts : {auto b : BinCursor} -> Nat -> Idents -> List Ident -> Core (List Ident, Idents)
+internTexts Z table acc = pure (reverse acc, table)
+internTexts (S k) table acc
+    = do t <- getText
+         let (i, table') = internIn t table
+         internTexts k table' (i :: acc)
+
 ||| A file's table of identifiers, each text interned in the session's table
 ||| once, at its number in the file.
 export
@@ -525,16 +534,9 @@ getSpellings
     = do n <- getCompactInt
          fits "identifiers" n
          table <- get Interned
-         (xs, table') <- texts (integerToNat (cast n)) table []
+         (xs, table') <- internTexts (integerToNat (cast n)) table []
          put Interned table'
          pure (spellingsOf xs)
-  where
-    texts : Nat -> Idents -> List Ident -> Core (List Ident, Idents)
-    texts Z table acc = pure (reverse acc, table)
-    texts (S k) table acc
-        = do t <- getText
-             let (i, table') = internIn t table
-             texts k table' (i :: acc)
 
 ||| Append `len` bytes from `src` starting at `start` without length prefix.
 export

@@ -47,16 +47,50 @@ import Libraries.Data.NameMap
 -- Nodes
 ------------------------------------------------------------------------------
 
-||| A binder of a stored term without its location, its terms the nodes
-||| below it.
+||| Kind of a Pi-shaped binder (`Lam`, `Pi`, `PVar`).
+public export
+data PiKind = KLam | KPi | KPVar
+
+||| Kind of a Let-shaped binder (`Let`, `PLet`).
+public export
+data LetKind = KLet | KPLet
+
+public export
+piKindTag : PiKind -> Int
+piKindTag KLam  = 0
+piKindTag KPi   = 2
+piKindTag KPVar = 3
+
+public export
+letKindTag : LetKind -> Int
+letKindTag KLet  = 1
+letKindTag KPLet = 4
+
+||| A binder of a stored term without its location, collapsed to its 3
+||| structural shapes; its terms are the nodes below it.
 public export
 data SBinderOf : Type -> Type where
-  BLam : RigCount -> PiInfo c -> (ty : c) -> SBinderOf c
-  BLet : RigCount -> (val : c) -> (ty : c) -> SBinderOf c
-  BPi : RigCount -> PiInfo c -> (ty : c) -> SBinderOf c
-  BPVar : RigCount -> PiInfo c -> (ty : c) -> SBinderOf c
-  BPLet : RigCount -> (val : c) -> (ty : c) -> SBinderOf c
-  BPVTy : RigCount -> (ty : c) -> SBinderOf c
+  BPiLike  : PiKind  -> RigCount -> PiInfo c -> (ty : c) -> SBinderOf c
+  BLetLike : LetKind -> RigCount -> (val : c) -> (ty : c) -> SBinderOf c
+  BPVTy    : RigCount -> (ty : c) -> SBinderOf c
+
+public export
+splitBinder : Binder c -> (FC, SBinderOf c)
+splitBinder (Lam fc c p ty)  = (fc, BPiLike KLam c p ty)
+splitBinder (Let fc c v ty)  = (fc, BLetLike KLet c v ty)
+splitBinder (Pi fc c p ty)   = (fc, BPiLike KPi c p ty)
+splitBinder (PVar fc c p ty) = (fc, BPiLike KPVar c p ty)
+splitBinder (PLet fc c v ty) = (fc, BLetLike KPLet c v ty)
+splitBinder (PVTy fc c ty)   = (fc, BPVTy c ty)
+
+public export
+joinBinder : FC -> SBinderOf c -> Binder c
+joinBinder fc (BPiLike KLam c p ty)  = Lam fc c p ty
+joinBinder fc (BPiLike KPi c p ty)   = Pi fc c p ty
+joinBinder fc (BPiLike KPVar c p ty) = PVar fc c p ty
+joinBinder fc (BLetLike KLet c v ty)  = Let fc c v ty
+joinBinder fc (BLetLike KPLet c v ty) = PLet fc c v ty
+joinBinder fc (BPVTy c ty)            = PVTy fc c ty
 
 ||| A node of a stored term without its location, its children by id while a
 ||| definition is frozen, and the nodes themselves once it is read.
@@ -107,11 +141,8 @@ eqNameType (TyCon a) (TyCon a') = a == a'
 eqNameType _ _ = False
 
 eqBinder : SBinderOf Nat -> SBinderOf Nat -> Bool
-eqBinder (BLam c p ty) (BLam c' p' ty') = ty == ty' && c == c' && p == p'
-eqBinder (BLet c v ty) (BLet c' v' ty') = v == v' && ty == ty' && c == c'
-eqBinder (BPi c p ty) (BPi c' p' ty') = ty == ty' && c == c' && p == p'
-eqBinder (BPVar c p ty) (BPVar c' p' ty') = ty == ty' && c == c' && p == p'
-eqBinder (BPLet c v ty) (BPLet c' v' ty') = v == v' && ty == ty' && c == c'
+eqBinder (BPiLike k c p ty) (BPiLike k' c' p' ty') = ty == ty' && piKindTag k == piKindTag k' && c == c' && p == p'
+eqBinder (BLetLike k c v ty) (BLetLike k' c' v' ty') = v == v' && ty == ty' && letKindTag k == letKindTag k' && c == c'
 eqBinder (BPVTy c ty) (BPVTy c' ty') = ty == ty' && c == c'
 eqBinder _ _ = False
 
@@ -163,11 +194,8 @@ hashPiInfo AutoImplicit = 2
 hashPiInfo (DefImplicit x) = stepNodeHash 3 (cast x)
 
 hashBinder : SBinderOf Nat -> Bits64
-hashBinder (BLam c p ty) = stepNodeHash (stepNodeHash (stepNodeHash 0 (cast ty)) (rigTag c)) (hashPiInfo p)
-hashBinder (BLet c v ty) = stepNodeHash (stepNodeHash (stepNodeHash 1 (cast v)) (cast ty)) (rigTag c)
-hashBinder (BPi c p ty) = stepNodeHash (stepNodeHash (stepNodeHash 2 (cast ty)) (rigTag c)) (hashPiInfo p)
-hashBinder (BPVar c p ty) = stepNodeHash (stepNodeHash (stepNodeHash 3 (cast ty)) (rigTag c)) (hashPiInfo p)
-hashBinder (BPLet c v ty) = stepNodeHash (stepNodeHash (stepNodeHash 4 (cast v)) (cast ty)) (rigTag c)
+hashBinder (BPiLike k c p ty) = stepNodeHash (stepNodeHash (stepNodeHash (cast (piKindTag k)) (cast ty)) (rigTag c)) (hashPiInfo p)
+hashBinder (BLetLike k c v ty) = stepNodeHash (stepNodeHash (stepNodeHash (cast (letKindTag k)) (cast v)) (cast ty)) (rigTag c)
 hashBinder (BPVTy c ty) = stepNodeHash (stepNodeHash 5 (cast ty)) (rigTag c)
 
 hashConstant : Constant -> Bits64
@@ -230,11 +258,8 @@ piHeld (DefImplicit d) hs = AChild 0 d :: hs
 piHeld _ hs = hs
 
 binderHeld : SBinderOf c -> List (Held c) -> List (Held c)
-binderHeld (BLam _ p ty) hs = piHeld p (AChild 0 ty :: hs)
-binderHeld (BLet _ v ty) hs = AChild 0 v :: AChild 0 ty :: hs
-binderHeld (BPi _ p ty) hs = piHeld p (AChild 0 ty :: hs)
-binderHeld (BPVar _ p ty) hs = piHeld p (AChild 0 ty :: hs)
-binderHeld (BPLet _ v ty) hs = AChild 0 v :: AChild 0 ty :: hs
+binderHeld (BPiLike _ _ p ty) hs = piHeld p (AChild 0 ty :: hs)
+binderHeld (BLetLike _ _ v ty) hs = AChild 0 v :: AChild 0 ty :: hs
 binderHeld (BPVTy _ ty) hs = AChild 0 ty :: hs
 
 heldBy : NodeOf c -> List (Held c)
@@ -367,11 +392,8 @@ piSum AutoImplicit s = s
 piSum (DefImplicit d) s = child 0 d s
 
 binderSum : SBinderOf Linked -> Sum hs -> (bnd : SBinderOf Stored ** Sum (binderHeld bnd hs))
-binderSum (BLam c p ty) s = (BLam c (map stored p) ty.stored ** piSum p (child 0 ty s))
-binderSum (BLet c v ty) s = (BLet c v.stored ty.stored ** child 0 v (child 0 ty s))
-binderSum (BPi c p ty) s = (BPi c (map stored p) ty.stored ** piSum p (child 0 ty s))
-binderSum (BPVar c p ty) s = (BPVar c (map stored p) ty.stored ** piSum p (child 0 ty s))
-binderSum (BPLet c v ty) s = (BPLet c v.stored ty.stored ** child 0 v (child 0 ty s))
+binderSum (BPiLike k c p ty) s = (BPiLike k c (map stored p) ty.stored ** piSum p (child 0 ty s))
+binderSum (BLetLike k c v ty) s = (BLetLike k c v.stored ty.stored ** child 0 v (child 0 ty s))
 binderSum (BPVTy c ty) s = (BPVTy c ty.stored ** child 0 ty s)
 
 whole : (nd : NodeOf Stored) -> Sum (heldBy nd) -> Linked
@@ -481,15 +503,15 @@ mutual
 
   frozenBinder : Binder (Term vars) -> Freezing -> (Freezing, SBinderOf Nat)
   frozenBinder (Lam fc c p ty) st
-      = let (st, p) = frozenPi p (locate fc st) in BLam c p <$> frozenTerm ty st
+      = let (st, p) = frozenPi p (locate fc st) in BPiLike KLam c p <$> frozenTerm ty st
   frozenBinder (Let fc c v ty) st
-      = let (st, v) = frozenTerm v (locate fc st) in BLet c v <$> frozenTerm ty st
+      = let (st, v) = frozenTerm v (locate fc st) in BLetLike KLet c v <$> frozenTerm ty st
   frozenBinder (Pi fc c p ty) st
-      = let (st, p) = frozenPi p (locate fc st) in BPi c p <$> frozenTerm ty st
+      = let (st, p) = frozenPi p (locate fc st) in BPiLike KPi c p <$> frozenTerm ty st
   frozenBinder (PVar fc c p ty) st
-      = let (st, p) = frozenPi p (locate fc st) in BPVar c p <$> frozenTerm ty st
+      = let (st, p) = frozenPi p (locate fc st) in BPiLike KPVar c p <$> frozenTerm ty st
   frozenBinder (PLet fc c v ty) st
-      = let (st, v) = frozenTerm v (locate fc st) in BPLet c v <$> frozenTerm ty st
+      = let (st, v) = frozenTerm v (locate fc st) in BLetLike KPLet c v <$> frozenTerm ty st
   frozenBinder (PVTy fc c ty) st = BPVTy c <$> frozenTerm ty (locate fc st)
 
   frozenTerms : List (Term vars) -> Freezing -> (Freezing, List Nat)
@@ -606,35 +628,35 @@ record Rest (a : Places) (b : Nat) (hs : List (Held Stored)) (r : Nat) where
 After : Places -> Nat -> Type
 After a r = Subset Nat (\slot => LTE (slot + r) (locCount a))
 
-0 noneLeft : AllLaid [] m b -> m = 0
+0 noneLeft : AllLaid [] cnt b -> cnt = 0
 noneLeft LNil = Refl
 
 past : Rest a b [] r -> After a r
-past (MkRest slot m laid fits) = Element slot (replace {p = \k => LTE (slot + (k + r)) (locCount a)} (noneLeft laid) fits)
+past (MkRest at cnt laid fits) = Element at (replace {p = \k => LTE (at + (k + r)) (locCount a)} (noneLeft laid) fits)
 
-0 ownSlot : LTE (slot + S r) l -> (LT slot l, LTE (S slot + r) l)
-ownSlot fits = let fits' = replace {p = \k => LTE k l} (sym (plusSuccRightSucc slot r)) fits in
-                   (transitive (LTESucc (lteAddRight slot)) fits', fits')
+0 ownSlot : LTE (at + S r) l -> (LT at l, LTE (S at + r) l)
+ownSlot fits = let fits' = replace {p = \k => LTE k l} (sym (plusSuccRightSucc at r)) fits in
+                   (transitive (LTESucc (lteAddRight at)) fits', fits')
 
 -- What was found of a list's first part, and of the rest.
-0 firstVar : AllLaid (AVar i :: hs) m b -> LT i b
+0 firstVar : AllLaid (AVar i :: hs) cnt b -> LT i b
 firstVar (LVar below _) = below
 
-0 afterVar : AllLaid (AVar i :: hs) m b -> AllLaid hs m b
+0 afterVar : AllLaid (AVar i :: hs) cnt b -> AllLaid hs cnt b
 afterVar (LVar _ hs) = hs
 
-0 afterLoc : AllLaid (ALoc :: hs) m b -> (k ** (AllLaid hs k b, m = S k))
+0 afterLoc : AllLaid (ALoc :: hs) cnt b -> (k ** (AllLaid hs k b, cnt = S k))
 afterLoc (LLoc hs) = (_ ** (hs, Refl))
 
-record Front (d : Nat) (c : Stored) (hs : List (Held Stored)) (m, b : Nat) where
+record Front (d : Nat) (c : Stored) (hs : List (Held Stored)) (cnt, b : Nat) where
   constructor MkFront
   {k, e, rest : Nat}
   laid : Laid c k e
   within : LTE e (d + b)
   others : AllLaid hs rest b
-  whole : m = k + rest
+  whole : cnt = k + rest
 
-0 front : AllLaid (AChild d c :: hs) m b -> Front d c hs m b
+0 front : AllLaid (AChild d c :: hs) cnt b -> Front d c hs cnt b
 front (LChild c within hs) = MkFront c within hs Refl
 
 -- Decoding a stored term is a recursion over its nodes, the slots in
@@ -667,29 +689,20 @@ mutual
 
   decodeBinder : (a : Places) -> {0 hs : List (Held Stored)} -> (0 vars : Scope) -> FC -> (bnd : SBinderOf Stored) ->
                  (0 _ : LTE b (length vars)) -> Rest a b (binderHeld bnd hs) r -> (Binder (Term vars), Rest a b hs r)
-  decodeBinder a vars fc (BLam c p ty) scoped l
+  decodeBinder a vars fc (BPiLike k c p ty) scoped l
       = let (p, l) = decodePi a vars p scoped l
-            (ty, l) = decodeChild a vars 0 ty scoped l in (Lam fc c p ty, l)
-  decodeBinder a vars fc (BLet c v ty) scoped l
+            (ty, l) = decodeChild a vars 0 ty scoped l in (joinBinder fc (BPiLike k c p ty), l)
+  decodeBinder a vars fc (BLetLike k c v ty) scoped l
       = let (v, l) = decodeChild a vars 0 v scoped l
-            (ty, l) = decodeChild a vars 0 ty scoped l in (Let fc c v ty, l)
-  decodeBinder a vars fc (BPi c p ty) scoped l
-      = let (p, l) = decodePi a vars p scoped l
-            (ty, l) = decodeChild a vars 0 ty scoped l in (Pi fc c p ty, l)
-  decodeBinder a vars fc (BPVar c p ty) scoped l
-      = let (p, l) = decodePi a vars p scoped l
-            (ty, l) = decodeChild a vars 0 ty scoped l in (PVar fc c p ty, l)
-  decodeBinder a vars fc (BPLet c v ty) scoped l
-      = let (v, l) = decodeChild a vars 0 v scoped l
-            (ty, l) = decodeChild a vars 0 ty scoped l in (PLet fc c v ty, l)
+            (ty, l) = decodeChild a vars 0 ty scoped l in (joinBinder fc (BLetLike k c v ty), l)
   decodeBinder a vars fc (BPVTy c ty) scoped l
       = let (ty, l) = decodeChild a vars 0 ty scoped l in (PVTy fc c ty, l)
 
-  decodeNode : (a : Places) -> (0 vars : Scope) -> (c : Stored) -> (0 _ : Laid c m b) -> (0 _ : LTE b (length vars)) ->
-               (slot : Nat) -> (0 _ : LTE (slot + (m + r)) (locCount a)) -> (Term vars, After a r)
-  decodeNode a vars (Link nd) (IsLaid laid) scoped slot fits
+  decodeNode : (a : Places) -> (0 vars : Scope) -> (c : Stored) -> (0 _ : Laid c cnt b) -> (0 _ : LTE b (length vars)) ->
+               (at : Nat) -> (0 _ : LTE (at + (cnt + r)) (locCount a)) -> (Term vars, After a r)
+  decodeNode a vars (Link nd) (IsLaid laid) scoped at fits
       = let 0 own = ownSlot fits in
-            decodeAt a vars scoped (locAt a slot (fst own)) nd (MkRest (S slot) _ laid (snd own))
+            decodeAt a vars scoped (locAt a at (fst own)) nd (MkRest (S at) _ laid (snd own))
 
   decodeAt : (a : Places) -> (0 vars : Scope) -> (0 _ : LTE b (length vars)) ->
              FC -> (nd : NodeOf Stored) -> Rest a b (heldBy nd) r -> (Term vars, After a r)
@@ -763,7 +776,7 @@ spineHead (Link (SRef (TyCon _) tn)) = HeadFamily tn
 spineHead _ = HeadOther
 
 afterPis : Stored -> ResultHead
-afterPis (Link (SBind _ (BPi _ _ _) sc)) = afterPis sc
+afterPis (Link (SBind _ (BPiLike KPi _ _ _) sc)) = afterPis sc
 afterPis (Link (SType _)) = HeadUniverse
 afterPis (Link (SRef Func n)) = HeadAlias n
 afterPis c = spineHead c

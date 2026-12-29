@@ -10,6 +10,7 @@ import TTImp.TTImp.TTC
 
 import Idris.Syntax
 
+import Data.List
 import Data.SortedMap
 
 import Libraries.Data.ANameMap
@@ -28,17 +29,13 @@ TTC IFaceInfo where
 
   fromBuf = [| MkIFaceInfo fromBuf fromBuf fromBuf fromBuf |]
 
+bindingMods : List BindingModifier
+bindingMods = [NotBinding, Typebind, Autobind]
+
 export
 TTC BindingModifier where
-  toBuf NotBinding = tag 0
-  toBuf Typebind = tag 1
-  toBuf Autobind = tag 2
-  fromBuf
-      = case !getTag of
-             0 => pure NotBinding
-             1 => pure Typebind
-             2 => pure Autobind
-             _ => corrupt "binding"
+  toBuf = putEnum "BindingModifier" bindingMods
+  fromBuf = getEnum "binding" bindingMods
 
 export
 TTC FixityInfo where
@@ -55,8 +52,8 @@ export
 TTC SyntaxInfo where
   toBuf syn
       = do toBuf (ANameMap.toList (fixities syn))
-           toBuf (filter (\n => fst n `elem` saveIFaces syn)
-                           (ANameMap.toList (ifaces syn)))
+           toBuf (sortBy (\x, y => contentOrder (fst x) (fst y))
+                         (mapMaybe (\n => (n,) <$> lookupExact n (ifaces syn)) (nub (saveIFaces syn))))
 
   fromBuf
       = do fix <- fromBuf

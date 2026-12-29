@@ -34,8 +34,6 @@ import public Libraries.Utils.Binary
 
 record TTCFile ctx extra where
   constructor MkTTCFile
-  version : Int
-  totalReq : TotalReq
   context : ctx
   autoHints : List (Name, Bool)
   typeHints : List (Name, Name, Bool)
@@ -142,19 +140,8 @@ appendScratchRange src range
 writeSavedDefs : {auto b : BinCursor} -> {auto sp : Spelling} ->
                  Binary -> List SavedDef -> Core ()
 writeSavedDefs src defs
-    = do toBuf (tailRecLength defs 0)
-         writeEach defs
-  where
-    tailRecLength : List SavedDef -> Int -> Int
-    tailRecLength [] n = n
-    tailRecLength (_ :: xs) n = tailRecLength xs (n + 1)
-
-    writeEach : List SavedDef -> Core ()
-    writeEach [] = pure ()
-    writeEach (MkSavedDef nm payload :: xs)
-        = do toBuf nm
-             appendScratchRange src payload
-             writeEach xs
+    = do toBuf (foldl (\n, _ => n + 1) (the Int 0) defs)
+         traverse_ (\(MkSavedDef nm payload) => do toBuf nm; appendScratchRange src payload) defs
 
 -- Checking edges does not install the dependency's tables or definitions.
 writeDepDigests : {auto b : BinCursor} -> List (ModuleIdent, Digest) -> Core ()
@@ -179,20 +166,13 @@ readDepDigests
          put Interned table'
          pure ds
   where
-    readParts : Nat -> Idents -> List Ident -> Core (List Ident, Idents)
-    readParts Z tbl acc = pure (reverse acc, tbl)
-    readParts (S k) tbl acc = do
-      t <- getText
-      let (i, tbl') = internIn t tbl
-      readParts k tbl' (i :: acc)
-
     go : Nat -> Idents -> List (ModuleIdent, Digest) -> Core (List (ModuleIdent, Digest), Idents)
     go Z tbl acc = pure (reverse acc, tbl)
     go (S k) tbl acc = do
       pn <- getCompactInt
       when (pn <= 0) $ corrupt "depDigests module"
       fits "depDigests module" pn
-      (parts, tbl') <- readParts (integerToNat (cast pn)) tbl []
+      (parts, tbl') <- internTexts (integerToNat (cast pn)) tbl []
       d <- getDigest
       go k tbl' ((unsafeFoldModuleIdent parts, d) :: acc)
 
@@ -370,8 +350,7 @@ encodeTTCWithKey extradata bkey depDigs hadWarnings
                                d :: _ => d.payload.end
          body <- initBinaryS (scratchExtent + 32768)
          writeTTCFile body (MkScratch scratch)
-                   (MkTTCFile ttcVersion totalReq
-                              gdefs
+                   (MkTTCFile gdefs
                               (saveAutoHints defs)
                               (saveTypeHints defs)
                               (imported defs)
@@ -469,7 +448,7 @@ holdNames m
          let imports = map path file.imports
          traverse_ holdNames imports
          update Files @{defs.files} { importsOf $= insert checked.numbered.number imports }
-         traverse_ (hold defs) (filter (isJust . userNameRoot) (map fst file.definitions))
+         traverse_ (\(n, _) => when (isJust (userNameRoot n)) (hold defs n)) file.definitions
   where
     isHoleOf : Defs -> Name -> ModuleIdent -> Core Bool
     isHoleOf defs n o

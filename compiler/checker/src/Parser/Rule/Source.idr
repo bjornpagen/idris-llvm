@@ -61,7 +61,7 @@ parseOptDocumentation env acc le st = do
   t <- tapeTagIO env.tape (dsPos st)
   if t /= TOK_DOC_COMMENT then pure (DOk StepSame st "")
     else
-      andThen StepSame (parseSome acc le st (\_, s => parseDocLine env s)) $ \lt, st, ds =>
+      andThen StepSame (someIO acc le st (\_, s => parseDocLine env s)) $ \lt, st, ds =>
       pure (DOk (stepWeaken lt) st (unlines (forget ds)))
 
 export
@@ -118,9 +118,7 @@ parseSimpleStrLit env st = do
       tokenAs s env st
     else if t == TOK_STR_ESC then do
       raw <- tapeSliceIO env.tape pos
-      case unescape 0 raw of
-        Just s  => tokenAs s env st
-        Nothing => failExp ExpStr env st
+      tokenAs (unescapeString 0 raw) env st
     else failExp ExpStr env st
 
 %inline
@@ -155,7 +153,7 @@ parseSimpleStrWith : (PRead -> PState rem -> IO (PRes True rem Nat)) ->
                      PRead -> PState rem -> IO (PRes True rem String)
 parseSimpleStrWith begin env st =
   andThen StepSame (begin env st) $ \lt, st, _ =>
-  andThen lt (optWith "" st (parseSimpleStrLit env)) $ \lt, st, s =>
+  andThen lt (optWithIO "" st (parseSimpleStrLit env)) $ \lt, st, s =>
   andThen lt (parseStrEnd env st) $ \lt, st, _ =>
   pure (DOk lt st s)
 
@@ -240,17 +238,13 @@ export %inline
 parseOperator : PRead -> PState rem -> IO (PRes True rem Name)
 parseOperator env st = mapRes (\i => UN (Basic i)) (parseUnqualOpName env st)
 
-%inline
-parseIdentPart : PRead -> PState rem -> IO (PRes True rem Ident)
-parseIdentPart env st = parseTagIdent TOK_IDENT ExpIdent env st
-
 export %inline
 parseUnqualifiedName : PRead -> PState rem -> IO (PRes True rem Ident)
-parseUnqualifiedName env st = parseIdentPart env st
+parseUnqualifiedName = parseTagIdent TOK_IDENT ExpIdent
 
 export %inline
 parseUserName : PRead -> PState rem -> IO (PRes True rem Name)
-parseUserName env st = mapRes (\i => UN (Basic i)) (parseIdentPart env st)
+parseUserName env st = mapRes (\i => UN (Basic i)) (parseTagIdent TOK_IDENT ExpIdent env st)
 
 export
 parseNamespacedIdent : PRead -> PState rem -> IO (PRes True rem (Maybe Namespace, Ident))
@@ -354,13 +348,9 @@ export %inline
 parseName : PRead -> PState rem -> IO (PRes True rem Name)
 parseName env st = parseNameWithCapital False env st
 
-%inline
-parseCapName : PRead -> PState rem -> IO (PRes True rem Name)
-parseCapName env st = parseNameWithCapital True env st
-
 parseCapIdent : PRead -> PState rem -> IO (PRes True rem Ident)
 parseCapIdent env st =
-  andThen StepSame (withBounds env st (parseIdentPart env)) $ \lt, st, wb =>
+  andThen StepSame (withBounds env st (parseTagIdent TOK_IDENT ExpIdent env)) $ \lt, st, wb =>
   if identClass wb.val /= Upper then failAt wb.bounds (ExpNeedCap wb.val) st
     else if isReservedName wb.val then failAt wb.bounds (ExpCantUseReservedName wb.val) st
     else pure (DOk lt st wb.val)
@@ -374,7 +364,7 @@ parseDataConName env st = do
 
 export %inline
 parseDataTypeName : PRead -> PState rem -> IO (PRes True rem Name)
-parseDataTypeName env st = parseCapName env st
+parseDataTypeName = parseNameWithCapital True
 
 export
 parseFixityNS : PRead -> PState rem -> IO (PRes True rem HidingDirective)

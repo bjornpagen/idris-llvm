@@ -66,29 +66,11 @@ hasBackslash : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Bool
 hasBackslash _ _ Z = False
 hasBackslash src p (S r) = peekByte src p == 92 || hasBackslash src (S p) r
 
-scanHex : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Int -> (Nat, Int)
-scanHex _ p Z acc = (p, acc)
-scanHex src p (S r) acc =
+scanRadix : {n : Nat} -> Int -> (Bits8 -> Bool) -> Vector n Bits8 -> (p, rem : Nat) -> Int -> (Nat, Int)
+scanRadix _ _ _ p Z acc = (p, acc)
+scanRadix base ok src p (S r) acc =
   let b = peekByte src p in
-  if isAsciiHex b
-    then scanHex src (S p) r (acc * 16 + cast (hexVal b))
-    else (p, acc)
-
-scanOct : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Int -> (Nat, Int)
-scanOct _ p Z acc = (p, acc)
-scanOct src p (S r) acc =
-  let b = peekByte src p in
-  if isAsciiOct b
-    then scanOct src (S p) r (acc * 8 + cast (hexVal b))
-    else (p, acc)
-
-scanDec : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Int -> (Nat, Int)
-scanDec _ p Z acc = (p, acc)
-scanDec src p (S r) acc =
-  let b = peekByte src p in
-  if isAsciiDigit b
-    then scanDec src (S p) r (acc * 10 + cast (b - 48))
-    else (p, acc)
+  if ok b then scanRadix base ok src (S p) r (acc * base + cast (hexVal b)) else (p, acc)
 
 ||| Total escape decoder returning the decoded `String` directly (no dead `Nothing`).
 export
@@ -136,25 +118,20 @@ unescapeString hashtag x =
                39  => jumpTo (S body) (pushB 39 bb) -- '\''
                34  => jumpTo (S body) (pushB 34 bb) -- '"'
                120 => -- 'x'
-                 let (endH, val) = scanHex src (S body) (minus n (S body)) 0 in
+                 let (endH, val) = scanRadix 16 isAsciiHex src (S body) (minus n (S body)) 0 in
                  if endH == S body
                    then jumpTo (S body) bb
                    else jumpTo endH (pushCodePoint val bb)
                111 => -- 'o'
-                 let (endO, val) = scanOct src (S body) (minus n (S body)) 0 in
+                 let (endO, val) = scanRadix 8 isAsciiOct src (S body) (minus n (S body)) 0 in
                  if endO == S body
                    then jumpTo (S body) bb
                    else jumpTo endO (pushCodePoint val bb)
                _ =>
                  if isAsciiDigit b1 then
-                   let (endD, val) = scanDec src body (minus n body) 0 in
+                   let (endD, val) = scanRadix 10 isAsciiDigit src body (minus n body) 0 in
                    jumpTo endD (pushCodePoint val bb)
                  else
                    case controlEscape b1 (peekByte src (S body)) (peekByte src (body + 2)) of
                      Just (len, c) => jumpTo (body + len) (pushB c bb)
                      Nothing       => jumpTo body bb
-
-||| Retained for read-only callers (`Idris.Desugar`, `Parser.Rule.Source`).
-export %inline
-unescape : Nat -> String -> Maybe String
-unescape hashtag x = Just (unescapeString hashtag x)

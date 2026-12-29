@@ -130,24 +130,21 @@ isCapStartBufIO src p =
     if b < 0x80 then pure (isAsciiCapStart b)
       else isUtf8Above160IO src p b
 
-scanIdentFromIO : SourceBuf -> Int -> Int -> IO (Int, Int)
-scanIdentFromIO src p col = do
+scanIdentWithDashIO : Bool -> SourceBuf -> Int -> Int -> IO (Int, Int)
+scanIdentWithDashIO allowDash src p col = do
   b <- byteAtIO src p
   if b < 0x80
-    then swarScanIdentTailIO src (p + 1) (col + 1) True False True
+    then swarScanIdentTailIO src (p + 1) (col + 1) True allowDash True
     else do
       w <- utf8ScalarWidthIO src p b
-      swarScanIdentTailIO src (p + w) (col + 1) True False True
+      swarScanIdentTailIO src (p + w) (col + 1) True allowDash True
+
+scanIdentFromIO : SourceBuf -> Int -> Int -> IO (Int, Int)
+scanIdentFromIO = scanIdentWithDashIO False
 
 export
 scanIdentDashFromIO : SourceBuf -> Int -> Int -> IO (Int, Int)
-scanIdentDashFromIO src p col = do
-  b <- byteAtIO src p
-  if b < 0x80
-    then swarScanIdentTailIO src (p + 1) (col + 1) True True True
-    else do
-      w <- utf8ScalarWidthIO src p b
-      swarScanIdentTailIO src (p + w) (col + 1) True True True
+scanIdentDashFromIO = scanIdentWithDashIO True
 
 -- The end of the run of `ok` bytes that starts at `p`.
 scanRunIO : (ok : Bits8 -> Bool) -> SourceBuf -> Int -> IO Int
@@ -253,11 +250,6 @@ initMemoInt32 buf nCells = go (cast nCells) 0
       setInt32 buf (prim__shl_Int i 2) 2147483647
       go k (i + 1)
 
-0 minusLteRight : (a, r : Nat) -> LTE (minus r a) r
-minusLteRight _     Z     = LTEZero
-minusLteRight Z     (S r) = reflexive
-minusLteRight (S a) (S r) = lteSuccRight (minusLteRight a r)
-
 data BCStep = BCGo BCState Int Int Int | BCOk ScanPos | BCFail
 
 stepBCBodyIO : SourceBuf -> Int -> Int -> Int -> Int -> Bits8 -> IO BCStep
@@ -276,88 +268,80 @@ stepBCBodyIO src len cur l c b =
       Just (MkScanPos nxt l' c') => pure (BCGo BCBody nxt l' c')
       Nothing => pure BCFail
 
--- Clean structurally total cold-path memoized block comment parser (only runs on
--- ambiguous `{--` / `{-}` comments that fail to close in the SWAR fast path).
-scanBCMemoGo : SourceBuf -> Int -> Buffer -> BCState -> Int -> (cur : Int) -> (l, c : Int) ->
-               (rem : Nat) -> (0 _ : Accessible LT rem) -> IO (Maybe ScanPos)
-scanBCMemoGo _ _ _ _ _ _ _ _ Z _ = pure Nothing
-scanBCMemoGo src len memo st depth cur l c (S r) (Access rec) =
-  if cur >= len then pure Nothing
+tryAlt : Maybe Buffer -> IO FastBCRes -> IO FastBCRes -> IO FastBCRes
+tryAlt Nothing  first _      = first
+tryAlt (Just _) first second = case !first of
+  FastHit sp => pure (FastHit sp)
+  _          => second
+
+-- Unified 4-state nested block comment automaton. `memo = Nothing` runs the
+-- zero-allocation SWAR fast path (returning `FastRetry` if ambiguous `{--`/`{-}`
+-- fails to close); `memo = Just buf` runs the memoized backtracking path.
+scanBC : (left : Nat) -> SourceBuf -> Int -> Maybe Buffer -> BCState ->
+         (depth : Int) -> (ambig : Bool) -> (cur, l, c : Int) -> IO FastBCRes
+scanBC Z _ _ memo _ _ ambig _ _ _ = pure (if isNothing memo && ambig then FastRetry else FastFail)
+scanBC (S k) src len memo st depth ambig cur l c =
+  if cur >= len then pure (if isNothing memo && ambig then FastRetry else FastFail)
   else do
+    let failRes : FastBCRes
+        failRes = if isNothing memo && ambig then FastRetry else FastFail
     let slotOff = prim__shl_Int (cur * 4 + bcStateIdx st) 2
-    prevFail <- getInt32 memo slotOff
-    if cast depth >= prevFail then pure Nothing
+    prevFail <- case memo of
+      Nothing  => pure 2147483647
+      Just buf => getInt32 buf slotOff
+    if isJust memo && cast depth >= prevFail then pure FastFail
       else do
-        let stepTo : BCState -> Int -> Int -> Int -> Int -> IO (Maybe ScanPos)
-            stepTo st' d' nxt l' c' =
-              let adv : Nat = if nxt > cur then cast (nxt - cur) else 1 in
-              case adv of
-                Z => pure Nothing
-                S a1 =>
-                  scanBCMemoGo src len memo st' d' nxt l' c' (minus r a1) (rec (minus r a1) (LTESucc (minusLteRight a1 r)))
-
-            runBodyByte : Bits8 -> IO (Maybe ScanPos)
+        let ambig' = ambig || isJust memo
+        let stepTo : BCState -> Int -> Int -> Int -> Int -> IO FastBCRes
+            stepTo st' d' nxt l' c' = scanBC k src len memo st' d' ambig' nxt l' c'
+        let runBodyByte : Bits8 -> IO FastBCRes
             runBodyByte b = case !(stepBCBodyIO src len cur l c b) of
-              BCOk sp => pure (Just sp)
-              BCFail => pure Nothing
+              BCOk sp => pure (FastHit sp)
+              BCFail => pure failRes
               BCGo st' nxt l' c' => stepTo st' depth nxt l' c'
-
         b <- byteAtIO src cur
         ans <- case st of
           BCBody => runBodyByte b
           BCBrace =>
-            if b == 45
-              then do
-                extra <- swarCountByteIO src (cur + 1) 45
-                let dashes = 1 + extra
-                    nxt    = cur + dashes
-                    c'     = c + dashes
-                if nxt >= len
-                  then pure (Just (MkScanPos nxt l c'))
-                  else case !(stepTo BCDash (depth + 1) nxt l c') of
-                    Just sp => pure (Just sp)
-                    Nothing => stepTo BCDash depth (cur + 1) l (c + 1)
-              else runBodyByte b
+            if b == 45 then do
+              extra <- swarCountByteIO src (cur + 1) 45
+              let dashes = 1 + extra
+                  nxt    = cur + dashes
+                  c'     = c + dashes
+              if nxt >= len then pure (FastHit (MkScanPos nxt l c'))
+                else tryAlt memo (scanBC k src len memo BCDash (depth + 1) True nxt l c')
+                                 (stepTo BCDash depth (cur + 1) l (c + 1))
+            else runBodyByte b
           BCDash =>
             if b == 45 then
-              case !(stepTo BCDoubleDash depth (cur + 1) l (c + 1)) of
-                Just sp => pure (Just sp)
-                Nothing => stepTo BCDash depth (cur + 1) l (c + 1)
+              tryAlt memo (scanBC k src len memo BCDoubleDash depth True (cur + 1) l (c + 1))
+                          (stepTo BCDash depth (cur + 1) l (c + 1))
             else if b == 125 then
-              if depth <= 0 then pure (Just (MkScanPos (cur + 1) l (c + 1)))
-                else case !(stepTo BCBody (depth - 1) (cur + 1) l (c + 1)) of
-                  Just sp => pure (Just sp)
-                  Nothing => runBodyByte b
+              if depth <= 0 then pure (FastHit (MkScanPos (cur + 1) l (c + 1)))
+                else tryAlt memo (scanBC k src len memo BCBody (depth - 1) True (cur + 1) l (c + 1))
+                                 (runBodyByte b)
             else runBodyByte b
           BCDoubleDash => do
             extra <- swarCountByteIO src cur 45
             let afterD = cur + extra
                 cD     = c + extra
-                tryLine : IO (Maybe ScanPos)
-                -- A line comment that runs to the end of the file closes nothing,
-                -- so `BCDash` then reads its dashes one by one.
+                tryLine : IO FastBCRes
                 tryLine = do
-                  (eolPos, _) <- swarScanToEolIO src afterD cD
-                  let nxt = eolPos + 1
-                  if eolPos >= len then pure Nothing
-                    else if nxt >= len then pure (Just (MkScanPos nxt (l + 1) 0))
-                    else stepTo BCBody depth nxt (l + 1) 0
-            if afterD < len
-              then do
-                bA <- byteAtIO src afterD
-                if bA == 125
-                  then if depth <= 0
-                    then pure (Just (MkScanPos (afterD + 1) l (cD + 1)))
-                    else case !(stepTo BCBody (depth - 1) (afterD + 1) l (cD + 1)) of
-                      Just sp => pure (Just sp)
-                      Nothing => tryLine
-                  else tryLine
-              else tryLine
-        case ans of
-          Just sp => pure (Just sp)
-          Nothing => do
-            setInt32 memo slotOff (cast depth)
-            pure Nothing
+                  (eolP, _) <- swarScanToEolIO src afterD cD
+                  let nxt = eolP + 1
+                  if eolP >= len then pure (if isNothing memo then FastRetry else FastFail)
+                    else if nxt >= len then pure (FastHit (MkScanPos nxt (l + 1) 0))
+                    else scanBC k src len memo BCBody depth True nxt (l + 1) 0
+            closeHit <- if afterD < len then (== 125) <$> byteAtIO src afterD else pure False
+            if closeHit then
+              if depth <= 0 then pure (FastHit (MkScanPos (afterD + 1) l (cD + 1)))
+                else tryAlt memo (scanBC k src len memo BCBody (depth - 1) True (afterD + 1) l (cD + 1))
+                                 tryLine
+            else tryLine
+        case (memo, ans) of
+          (Just buf, FastFail)  => setInt32 buf slotOff (cast depth) *> pure FastFail
+          (Just buf, FastRetry) => setInt32 buf slotOff (cast depth) *> pure FastFail
+          _                     => pure ans
 
 runBlockCommentMemoIO : SourceBuf -> Int -> Int -> Int -> IO (Maybe ScanPos)
 runBlockCommentMemoIO src startBody line startCol = do
@@ -366,54 +350,9 @@ runBlockCommentMemoIO src startBody line startCol = do
   Just memo <- newBuffer (prim__shl_Int nCells 2)
     | Nothing => pure Nothing
   initMemoInt32 memo nCells
-  let rem0 : Nat = if startBody < len then cast (len - startBody) else Z
-  scanBCMemoGo src len memo BCBody 0 startBody line startCol rem0 (wellFounded rem0)
-
-scanBCFast : (left : Nat) -> SourceBuf -> Int -> BCState -> (depth : Int) -> (ambig : Bool) ->
-             (cur, l, c : Int) -> IO FastBCRes
-scanBCFast Z _ _ _ _ ambig _ _ _ = pure (if ambig then FastRetry else FastFail)
-scanBCFast (S k) src len st depth ambig cur l c =
-  if cur >= len then pure (if ambig then FastRetry else FastFail)
-  else do
-    b <- byteAtIO src cur
-    let runBody : IO FastBCRes
-        runBody = case !(stepBCBodyIO src len cur l c b) of
-          BCOk sp => pure (FastHit sp)
-          BCFail => pure (if ambig then FastRetry else FastFail)
-          BCGo st' nxt l' c' => scanBCFast k src len st' depth ambig nxt l' c'
-    case st of
-      BCBody => runBody
-      BCBrace =>
-        if b == 45
-          then do
-            extra <- swarCountByteIO src (cur + 1) 45
-            let dashes = 1 + extra
-                nxt    = cur + dashes
-                c'     = c + dashes
-            if nxt >= len then pure (FastHit (MkScanPos nxt l c'))
-              else scanBCFast k src len BCDash (depth + 1) True nxt l c'
-          else runBody
-      BCDash =>
-        if b == 45 then scanBCFast k src len BCDoubleDash depth True (cur + 1) l (c + 1)
-        else if b == 125 then
-          if depth <= 0 then pure (FastHit (MkScanPos (cur + 1) l (c + 1)))
-            else scanBCFast k src len BCBody (depth - 1) True (cur + 1) l (c + 1)
-        else runBody
-      BCDoubleDash => do
-        extra <- swarCountByteIO src cur 45
-        let afterD = cur + extra
-            cD     = c + extra
-        closeHit <- if afterD < len then do bA <- byteAtIO src afterD; pure (bA == 125) else pure False
-        if closeHit then
-          if depth <= 0 then pure (FastHit (MkScanPos (afterD + 1) l (cD + 1)))
-            else scanBCFast k src len BCBody (depth - 1) True (afterD + 1) l (cD + 1)
-          else do
-            (eolPos, _) <- swarScanToEolIO src afterD cD
-            if eolPos >= len then pure FastRetry
-              else do
-                let nxt = eolPos + 1
-                if nxt >= len then pure (FastHit (MkScanPos nxt (l + 1) 0))
-                  else scanBCFast k src len BCBody depth True nxt (l + 1) 0
+  case !(scanBC (bytesFrom src startBody) src len (Just memo) BCBody 0 True startBody line startCol) of
+    FastHit sp => pure (Just sp)
+    _          => pure Nothing
 
 ||| Scan a nested Idris 2 block comment starting at `"{-"` (`pos`), using an
 ||| 8-byte SWAR fast path and a cold memoized PEG fallback.
@@ -426,7 +365,7 @@ scanBlockCommentIO src pos line col = do
   let startBody = afterOpen + extraDashes
       startCol  = col + 2 + extraDashes
   if startBody >= len then pure (Just (MkScanPos startBody line startCol))
-    else case !(scanBCFast (bytesFrom src startBody) src len BCBody 0 False startBody line startCol) of
+    else case !(scanBC (bytesFrom src startBody) src len Nothing BCBody 0 False startBody line startCol) of
       FastHit sp => pure (Just sp)
       FastFail   => pure Nothing
       FastRetry  => runBlockCommentMemoIO src startBody line startCol
@@ -714,6 +653,57 @@ emitIntLex ctx tw stk p line col sLC ok digits radix = do
   tw' <- pushTapeTokIO tw TOK_INT radix p (endP - p) sLC (packLC line endC)
   advLex tw' stk p endP line endC
 
+%inline
+openStringLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 -> Int ->
+                IO LexStep
+openStringLex ctx tw stk p line col sLC k = do
+  let afterH = p + k
+      colH   = col + k
+  case !(tryMultilineBeginIO ctx.lcSrc afterH line colH) of
+    Just (MkScanPos endP endL endC) => do
+      let eLC = packLC endL endC
+      tw' <- pushTapeTokIO tw TOK_STR_BEGIN_MULTI (cast k) p (endP - p) sLC eLC
+      advLex tw' (MkGroupFrame (CloseMultiStr k) sLC eLC :: stk) p endP endL endC
+    Nothing =>
+      if afterH < ctx.lcLen then do
+        bq <- byteAtIO ctx.lcSrc afterH
+        if bq == 34 then do
+          let endP = afterH + 1
+              endC = colH + 1
+              eLC  = packLC line endC
+          tw' <- pushTapeTokIO tw TOK_STR_BEGIN_SINGLE (cast k) p (endP - p) sLC eLC
+          advLex tw' (MkGroupFrame (CloseSingleStr k) sLC eLC :: stk) p endP line endC
+        else emitOpLex ctx tw stk p line col sLC
+      else emitOpLex ctx tw stk p line col sLC
+
+%inline
+emitPrefixedIdentLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
+                       TokTag -> IO LexStep
+emitPrefixedIdentLex ctx tw stk p line col sLC tag = do
+  isId <- isIdentStartBufIO ctx.lcSrc (p + 1)
+  if isId then do
+    (endP, endC) <- scanIdentFromIO ctx.lcSrc (p + 1) (col + 1)
+    tw' <- pushTapeTokIO tw tag 0 (p + 1) (endP - (p + 1)) sLC (packLC line endC)
+    advLex tw' stk p endP line endC
+  else emitOpLex ctx tw stk p line col sLC
+
+%inline
+emitNamespacedLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
+                    Bool -> IO LexStep
+emitNamespacedLex ctx tw stk p line col sLC checkKw = do
+  (endP, endC, hasDot) <- scanNamespacedIdentIO ctx.lcSrc p col
+  let eLC = packLC line endC
+  tw' <- if hasDot then pushTapeTokIO tw TOK_DOT_SEP 0 p (endP - p) sLC eLC
+         else if checkKw then emitIdentOrKwLex ctx tw p endP sLC eLC
+         else pushTapeTokIO tw TOK_IDENT 0 p (endP - p) sLC eLC
+  advLex tw' stk p endP line endC
+
+%inline
+emitUnrecLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 -> Int -> IO LexStep
+emitUnrecLex tw stk p line col sLC w = do
+  tw' <- pushTapeTokIO tw TOK_UNRECOGNISED 0 p w sLC (packLC line (col + 1))
+  advLex tw' stk p (p + w) line (col + 1)
+
 dispatchNormalIO : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits8 ->
                    IO LexStep
 dispatchNormalIO ctx tw stk p line col b = do
@@ -730,16 +720,7 @@ dispatchNormalIO ctx tw stk p line col b = do
       tw' <- emitIdentOrKwLex ctx tw p endP sLC (packLC line endC)
       advLex tw' stk p endP line endC
 
-    ClAlphaHi => do
-      (endP, endC, hasDot) <- scanNamespacedIdentIO src p col
-      let eLC = packLC line endC
-      if hasDot
-        then do
-          tw' <- pushTapeTokIO tw TOK_DOT_SEP 0 p (endP - p) sLC eLC
-          advLex tw' stk p endP line endC
-        else do
-          tw' <- emitIdentOrKwLex ctx tw p endP sLC eLC
-          advLex tw' stk p endP line endC
+    ClAlphaHi => emitNamespacedLex ctx tw stk p line col sLC True
 
     ClDigit =>
       case !(scanDoubleLitIO src p) of
@@ -807,43 +788,16 @@ dispatchNormalIO ctx tw stk p line col b = do
 
     ClHash => do
       k <- swarCountByteIO src p 35
-      let afterH = p + k
-          colH   = col + k
-      case !(tryMultilineBeginIO src afterH line colH) of
-        Just (MkScanPos endP endL endC) => do
-          let eLC = packLC endL endC
-          tw' <- pushTapeTokIO tw TOK_STR_BEGIN_MULTI (cast k) p (endP - p) sLC eLC
-          advLex tw' (MkGroupFrame (CloseMultiStr k) sLC eLC :: stk) p endP endL endC
-        Nothing =>
-          if afterH < len
-            then do
-              bq <- byteAtIO src afterH
-              if bq == 34
-                then do
-                  let endP = afterH + 1
-                      endC = colH + 1
-                      eLC  = packLC line endC
-                  tw' <- pushTapeTokIO tw TOK_STR_BEGIN_SINGLE (cast k) p (endP - p) sLC eLC
-                  advLex tw' (MkGroupFrame (CloseSingleStr k) sLC eLC :: stk) p endP line endC
-                else emitOpLex ctx tw stk p line col sLC
-            else emitOpLex ctx tw stk p line col sLC
+      openStringLex ctx tw stk p line col sLC k
 
-    ClDQuote =>
-      case !(tryMultilineBeginIO src p line col) of
-        Just (MkScanPos endP endL endC) => do
-          let eLC = packLC endL endC
-          tw' <- pushTapeTokIO tw TOK_STR_BEGIN_MULTI 0 p (endP - p) sLC eLC
-          advLex tw' (MkGroupFrame (CloseMultiStr 0) sLC eLC :: stk) p endP endL endC
-        Nothing => openGroupLex tw stk p line col sLC (CloseSingleStr 0) TOK_STR_BEGIN_SINGLE 1
+    ClDQuote => openStringLex ctx tw stk p line col sLC 0
 
     ClSQuote =>
       case !(scanCharLitIO src p line col) of
         Just (MkScanPos endP endL endC) => do
           tw' <- pushTapeTokIO tw TOK_CHAR 0 (p + 1) (endP - (p + 2)) sLC (packLC endL endC)
           advLex tw' stk p endP endL endC
-        Nothing => do
-          tw' <- pushTapeTokIO tw TOK_UNRECOGNISED 0 p 1 sLC (packLC line (col + 1))
-          advLex tw' stk p (p + 1) line (col + 1)
+        Nothing => emitUnrecLex tw stk p line col sLC 1
 
     ClDot => do
       isDP <- match2Buf src p 46 40
@@ -851,14 +805,7 @@ dispatchNormalIO ctx tw stk p line col b = do
         else do
           isDI <- match3Buf src p 46 91 124
           if isDI then openGroupLex tw stk p line col sLC CloseIdiom TOK_SYM_DOT_IDIOM 3
-            else do
-              isId <- isIdentStartBufIO src (p + 1)
-              if isId
-                then do
-                  (endP, endC) <- scanIdentFromIO src (p + 1) (col + 1)
-                  tw' <- pushTapeTokIO tw TOK_DOT_IDENT 0 (p + 1) (endP - (p + 1)) sLC (packLC line endC)
-                  advLex tw' stk p endP line endC
-                else emitOpLex ctx tw stk p line col sLC
+            else emitPrefixedIdentLex ctx tw stk p line col sLC TOK_DOT_IDENT
 
     ClPercent => do
       isCg <- match3Buf src p 37 99 103
@@ -879,14 +826,7 @@ dispatchNormalIO ctx tw stk p line col b = do
               advLex tw' stk p endP line endC
             else emitOpLex ctx tw stk p line col sLC
 
-    ClQMark => do
-      isId <- isIdentStartBufIO src (p + 1)
-      if isId
-        then do
-          (endP, endC) <- scanIdentFromIO src (p + 1) (col + 1)
-          tw' <- pushTapeTokIO tw TOK_HOLE 0 (p + 1) (endP - (p + 1)) sLC (packLC line endC)
-          advLex tw' stk p endP line endC
-        else emitOpLex ctx tw stk p line col sLC
+    ClQMark => emitPrefixedIdentLex ctx tw stk p line col sLC TOK_HOLE
 
     ClAt => do
       isAB <- match2Buf src p 64 123
@@ -935,19 +875,12 @@ dispatchNormalIO ctx tw stk p line col b = do
         else do
           ab <- isUtf8Above160IO src p b
           if ab
-            then do
-              (endP, endC, hasDot) <- scanNamespacedIdentIO src p col
-              let tag = if hasDot then TOK_DOT_SEP else TOK_IDENT
-              tw' <- pushTapeTokIO tw tag 0 p (endP - p) sLC (packLC line endC)
-              advLex tw' stk p endP line endC
+            then emitNamespacedLex ctx tw stk p line col sLC False
             else do
               w <- utf8ScalarWidthIO src p b
-              tw' <- pushTapeTokIO tw TOK_UNRECOGNISED 0 p w sLC (packLC line (col + 1))
-              advLex tw' stk p (p + w) line (col + 1)
+              emitUnrecLex tw stk p line col sLC w
 
-    ClOther => do
-      tw' <- pushTapeTokIO tw TOK_UNRECOGNISED 0 p 1 sLC (packLC line (col + 1))
-      advLex tw' stk p (p + 1) line (col + 1)
+    ClOther => emitUnrecLex tw stk p line col sLC 1
 
 dispatchStringIO : LexCtx -> TapeWriter -> Bool -> Int -> GroupFrame -> List GroupFrame ->
                    Int -> Int -> Int -> IO LexStep

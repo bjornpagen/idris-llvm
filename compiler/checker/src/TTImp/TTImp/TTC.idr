@@ -240,11 +240,7 @@ mutual
   export
   TTC a => TTC (WithNameOpts a) where
     toBuf (MkWithNameOpts n opts x) = do metaField n; lastMetaField opts; toBuf x
-    fromBuf
-      = do n <- readMetaField
-           opts <- readLastMetaField
-           x <- fromBuf
-           pure (MkWithNameOpts n opts x)
+    fromBuf = [| MkWithNameOpts readMetaField readLastMetaField fromBuf |]
 
   export
   TTC ImpData where
@@ -406,9 +402,10 @@ mutual
                22 => DefaultTotalityPragma <$> fromBuf
                _ => corrupt "Pragma"
 
+  passTable : List Pass
+  passTable = [Single, AsType, AsDef]
+
   export
   TTC Pass where
-    toBuf Single = tag 0
-    toBuf AsType = tag 1
-    toBuf AsDef = tag 2
-    fromBuf = getEnum "Pass" [Single, AsType, AsDef]
+    toBuf = putEnum "Pass" passTable
+    fromBuf = getEnum "Pass" passTable

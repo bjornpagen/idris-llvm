@@ -233,15 +233,6 @@ spanBoundsIO env sPos ePos =
     pure (Just (lcBounds s e))
   else pure Nothing
 
-%inline
-spanWithBoundsIO : PRead -> (startPos, endPos : Int) -> a -> IO (WithBounds a)
-spanWithBoundsIO env sPos ePos v =
-  if sPos < ePos then do
-    s <- tapeStartLCIO env.tape sPos
-    e <- tapeEndLCIO env.tape (ePos - 1)
-    pure (Relevant v (lcBounds s e))
-  else pure (Irrelevant v)
-
 export %inline
 spanFCIO : PRead -> (startPos, endPos : Int) -> IO FC
 spanFCIO env sPos ePos =
@@ -263,10 +254,6 @@ tokFCIO env pos = do
 ------------------------------------------------------------------------------
 
 export %inline
-commitSt : PState rem -> PState rem
-commitSt = dsCommit
-
-export %inline
 pushPragma : PragmaUse -> PState rem -> PState rem
 pushPragma u = dsUpdateLog (\l => { prags $= (:< u) } l)
 
@@ -280,11 +267,15 @@ pushFailFC fc st = case fcSpan fc of
   Nothing => st
   Just sp => dsUpdateLog (\l => { failSpans $= pushFailSpan sp } l) st
 
+%inline
+errExp : {0 r, rem : Nat} -> Severity -> Expected -> PRead -> PState r -> IO (PRes c rem a)
+errExp sev e env st = do
+  loc <- tapeBoundsIO env.tape (dsPos st)
+  pure (DErr st sev (MkPError e loc ::: []))
+
 export %inline
 failExp : {0 r, rem : Nat} -> Expected -> PRead -> PState r -> IO (PRes c rem a)
-failExp e env st = do
-  loc <- tapeBoundsIO env.tape (dsPos st)
-  pure (DErr st Recoverable (MkPError e loc ::: []))
+failExp = errExp Recoverable
 
 export %inline
 failAt : {0 r, rem : Nat} -> Maybe Bounds -> Expected -> PState r -> IO (PRes c rem a)
@@ -292,9 +283,7 @@ failAt loc e st = pure (DErr st Recoverable (MkPError e loc ::: []))
 
 %inline
 fatalExp : {0 r, rem : Nat} -> Expected -> PRead -> PState r -> IO (PRes c rem a)
-fatalExp e env st = do
-  loc <- tapeBoundsIO env.tape (dsPos st)
-  pure (DErr st Fatal (MkPError e loc ::: []))
+fatalExp = errExp Fatal
 
 %inline
 fatalAt : {0 r, rem : Nat} -> Maybe Bounds -> Expected -> PRead -> PState r -> IO (PRes c rem a)
@@ -303,11 +292,11 @@ fatalAt Nothing  e env st = fatalExp e env st
 
 export %inline
 failMsg : {0 r, rem : Nat} -> String -> PRead -> PState r -> IO (PRes c rem a)
-failMsg s env st = failExp (ExpMsg s) env st
+failMsg s = errExp Recoverable (ExpMsg s)
 
 export %inline
 fatalMsg : {0 r, rem : Nat} -> String -> PRead -> PState r -> IO (PRes c rem a)
-fatalMsg s env st = fatalExp (ExpMsg s) env st
+fatalMsg s = errExp Fatal (ExpMsg s)
 
 export %inline
 fatalLocMsg : {0 r, rem : Nat} -> Maybe Bounds -> String -> PRead -> PState r -> IO (PRes c rem a)
@@ -315,15 +304,7 @@ fatalLocMsg loc s env st = fatalAt loc (ExpMsg s) env st
 
 export %inline
 mustWorkIO : IO (PRes c rem a) -> IO (PRes c rem a)
-mustWorkIO act = do
-  r <- act
-  pure (mustWorkRes r)
-
-export %inline
-tryIO : IO (PRes c rem a) -> IO (PRes c rem a)
-tryIO act = do
-  r <- act
-  pure (tryRes r)
+mustWorkIO act = mustWorkRes <$> act
 
 eofErr : PError
 eofErr = MkPError ExpEndOfInput Nothing
@@ -401,43 +382,13 @@ expectKw : Keyword -> PRead -> PState rem -> IO (PRes True rem ())
 expectKw k env st = mapRes (const ()) (expectTag (keywordTokTag k) (ExpKw k) env st)
 
 export %inline
-alt0 : {0 c1, c2 : Bool} ->
-       PState rem ->
-       (PState rem -> IO (PRes c1 rem a)) ->
-       (PState rem -> IO (PRes c2 rem a)) ->
-       IO (PRes (c1 && c2) rem a)
-alt0 st f g = alt0IO st f g
-
-export %inline
-alt : PState rem ->
-      (PState rem -> IO (PRes True rem a)) ->
-      (PState rem -> IO (PRes True rem a)) ->
-      IO (PRes True rem a)
-alt st f g = altIO st f g
-
-export %inline
-optWith : a -> PState rem -> (PState rem -> IO (PRes True rem a)) -> IO (PRes False rem a)
-optWith d st f = optWithIO d st f
-
-export %inline
-optMaybe : PState rem -> (PState rem -> IO (PRes True rem a)) -> IO (PRes False rem (Maybe a))
-optMaybe st f = optMaybeIO st f
-
-export %inline
-altEither : PState rem ->
-            (PState rem -> IO (PRes True rem a)) ->
-            (PState rem -> IO (PRes True rem b)) ->
-            IO (PRes True rem (Either a b))
-altEither st f g = altEitherIO st f g
-
-export %inline
 withBounds0 : {0 c : Bool} -> PRead -> PState rem ->
               (PState rem -> IO (PRes c rem a)) -> IO (PRes c rem (WithBounds a))
 withBounds0 env st f =
   let sPos = dsPos st in
   case !(f st) of
     DOk sp st1 v => do
-      wb <- spanWithBoundsIO env sPos (dsPos st1) v
+      wb <- maybe (Irrelevant v) (Relevant v) <$> spanBoundsIO env sPos (dsPos st1)
       pure (DOk sp st1 wb)
     DErr st1 sev es => pure (DErr st1 sev es)
 
@@ -463,58 +414,15 @@ withWarn warn env st f =
 export %inline
 mustWorkBecause : Maybe Bounds -> String -> PRead ->
                   PState rem -> (PState rem -> IO (PRes True rem a)) -> IO (PRes True rem a)
-mustWorkBecause loc msg env st f = alt st f (fatalLocMsg loc msg env)
+mustWorkBecause loc msg env st f = altIO st f (fatalLocMsg loc msg env)
 
 export %inline
 mustFailBecause : String -> PRead -> PState rem ->
                   (PState rem -> IO (PRes True rem a)) -> IO (PRes False rem ())
 mustFailBecause msg env st f =
-  alt0 {c1 = False} {c2 = False} st
+  alt0IO {c1 = False} {c2 = False} st
     (\s => andThen StepSame (withBounds env s f) $ \_, s', wb => fatalLocMsg wb.bounds msg env s')
     (\s => pure (DOk StepSame s ()))
-
-export %inline
-parseMany : {0 bound, rem : Nat} ->
-            (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-            PState rem ->
-            ({0 r : Nat} -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-            IO (PRes False rem (List a))
-parseMany acc le st item = manyIO acc le st item
-
-export %inline
-parseManyWhile : {0 bound, rem : Nat} ->
-                 (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-                 PState rem ->
-                 (canStart : Int -> IO Bool) ->
-                 ({0 r : Nat} -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-                 IO (PRes False rem (List a))
-parseManyWhile acc le st canStart item = manyWhileIO acc le st canStart item
-
-export %inline
-parseSome : {0 bound, rem : Nat} ->
-            (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-            PState rem ->
-            ({0 r : Nat} -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-            IO (PRes True rem (List1 a))
-parseSome acc le st item = someIO acc le st item
-
-export %inline
-parseSepBy1 : {0 bound, rem : Nat} ->
-              (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-              PState rem ->
-              ({0 r : Nat} -> PState r -> IO (PRes True r s)) ->
-              ({0 r : Nat} -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-              IO (PRes True rem (List1 a))
-parseSepBy1 acc le st sep item = sepBy1IO acc le st sep item
-
-export %inline
-parseSepBy : {0 bound, rem : Nat} ->
-             (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-             PState rem ->
-             ({0 r : Nat} -> PState r -> IO (PRes True r s)) ->
-             ({0 r : Nat} -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-             IO (PRes False rem (List a))
-parseSepBy acc le st sep item = sepByIO acc le st sep item
 
 ------------------------------------------------------------------------------
 -- Idris 2 Layout Configuration over `Typecomb.Layout`
@@ -564,13 +472,7 @@ canContinue indent env pos = do
 
 export %inline
 isAtEnd : Int -> PRead -> Int -> IO Bool
-isAtEnd indent env pos = do
-  t <- tapeTagIO env.tape pos
-  if isTerminatorTag t
-    then pure True
-    else do
-      col <- tapeStartColIO env.tape pos
-      pure (col <= indent)
+isAtEnd indent env pos = isAtEndIO env.layoutCfg indent env.tape pos
 
 export %inline
 checkEOI : PRead -> PState rem -> IO (PCheck rem)

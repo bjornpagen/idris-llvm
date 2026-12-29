@@ -19,7 +19,6 @@ import Core.Value
 import Core.UnifyState
 
 import Idris.Error
-import Idris.Parser
 import Idris.ProcessIdr
 import Idris.REPL.Common
 import Idris.REPL.Opts
@@ -1228,4 +1227,11 @@ validateDeclGroup prop = do
         Just gd =>
           if gd.baseEpoch /= prop.baseEpoch
             then pure (Left "Group delta base epoch differs from proposal base epoch")
-            else validateGroupDelta gd
+            else if hasDup IntMap.empty (map targetId gd.deltas)
+              then pure (Left "Duplicate targetId in group delta")
+              else validateGroupDelta gd
+  where
+    hasDup : IntMap () -> List Int -> Bool
+    hasDup _ [] = False
+    hasDup seen (i :: is) =
+      isJust (IntMap.lookup i seen) || hasDup (IntMap.insert i () seen) is

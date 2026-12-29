@@ -518,9 +518,7 @@ mutual
   desugarB side ps (PString fc hashtag [])
       = pure $ maybeIApp fc (!getPrimNames).fromStringName (IPrimVal fc (Str ""))
   desugarB side ps (PString fc hashtag [StrLiteral fc' str])
-      = case unescape hashtag str of
-             Just str => pure $ maybeIApp fc (!getPrimNames).fromStringName (IPrimVal fc' (Str str))
-             Nothing => throw (GenericMsg fc "Invalid escape sequence: \{show str}")
+      = pure $ maybeIApp fc (!getPrimNames).fromStringName (IPrimVal fc' (Str (unescapeString hashtag str)))
   desugarB side ps (PString fc hashtag strs)
       = expandString side ps fc hashtag strs
 
@@ -673,10 +671,7 @@ mutual
                (strInterpolate xs)
     where
       toRawImp : PStr -> Core RawImp
-      toRawImp (StrLiteral fc str) =
-        case unescape hashtag str of
-             Just str => pure $ IPrimVal fc (Str str)
-             Nothing => throw (GenericMsg fc "Invalid escape sequence: \{show str}")
+      toRawImp (StrLiteral fc str) = pure $ IPrimVal fc (Str (unescapeString hashtag str))
       toRawImp (StrInterp fc tm) = desugarB side ps tm
 
       -- merge neighbouring StrLiteral

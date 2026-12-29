@@ -36,6 +36,20 @@ export
 getEnum : {auto b : BinCursor} -> String -> List a -> Core a
 getEnum ty xs = maybe (corrupt ty) pure (elemAt (cast !getTag) xs)
 
+||| Encode a value as its zero-based index in an ordered constructor table.
+export
+putEnum : Eq a => {auto b : BinCursor} -> String -> List a -> a -> Core ()
+putEnum ty xs x = go 0 xs
+  where
+    go : Int -> List a -> Core ()
+    go _ [] = throw (InternalError ("Unindexed enum " ++ ty))
+    go i (y :: ys) = if x == y then tag i else go (i + 1) ys
+
+writeCounted : {auto b : BinCursor} -> (a -> Core ()) -> List a -> Core ()
+writeCounted f xs = do
+  putNatural (length xs)
+  traverse_ f xs
+
 export
 TTC Namespace where
   toBuf = toBuf . unsafeUnfoldNamespace
@@ -291,20 +305,16 @@ export
 lastMetaField : TTC a => BinCursor => Spelling => a -> Core ()
 lastMetaField x = do metaField x; tag 0
 
+readTag : {auto b : BinCursor} -> Int -> Core ()
+readTag expected = if !getTag == expected then pure () else corrupt "Record"
+
 export
 readMetaField : TTC a => BinCursor => {auto ids : FileTables} -> Core a
-readMetaField
-    = case !getTag of
-           1 => fromBuf
-           _ => corrupt "Record"
+readMetaField = readTag 1 *> fromBuf
 
 export
 readLastMetaField : TTC a => BinCursor => {auto ids : FileTables} -> Core a
-readLastMetaField
-    = do x <- readMetaField
-         case !getTag of
-              0 => pure x
-              _ => corrupt "Record"
+readLastMetaField = readMetaField <* readTag 0
 
 export
 TTC a => TTC (WithFC a) where
@@ -337,26 +347,16 @@ TTC a => TTC (WithFCRigName a) where
     = do metaField fc; metaField rig; lastMetaField n; toBuf x
   fromBuf = [| MkWithFCRigName readMetaField readMetaField readLastMetaField fromBuf |]
 
+primTypes : List PrimType
+primTypes =
+  [ IntType, Int8Type, Int16Type, Int32Type, Int64Type, IntegerType
+  , Bits8Type, Bits16Type, Bits32Type, Bits64Type, StringType, CharType, DoubleType, WorldType
+  ]
+
 export
 TTC PrimType where
-  toBuf IntType     = tag 0
-  toBuf Int8Type    = tag 1
-  toBuf Int16Type   = tag 2
-  toBuf Int32Type   = tag 3
-  toBuf Int64Type   = tag 4
-  toBuf IntegerType = tag 5
-  toBuf Bits8Type   = tag 6
-  toBuf Bits16Type  = tag 7
-  toBuf Bits32Type  = tag 8
-  toBuf Bits64Type  = tag 9
-  toBuf StringType  = tag 10
-  toBuf CharType    = tag 11
-  toBuf DoubleType  = tag 12
-  toBuf WorldType   = tag 13
-  fromBuf = getEnum "PrimType"
-    [ IntType, Int8Type, Int16Type, Int32Type, Int64Type, IntegerType
-    , Bits8Type, Bits16Type, Bits32Type, Bits64Type, StringType, CharType, DoubleType, WorldType
-    ]
+  toBuf = putEnum "PrimType" primTypes
+  fromBuf = getEnum "PrimType" primTypes
 
 export
 TTC Constant where
@@ -395,18 +395,21 @@ TTC Constant where
              14 => pure WorldVal
              _ => corrupt "Constant"
 
+lazyReasons : List LazyReason
+lazyReasons = [LInf, LLazy, LUnknown]
+
 export
 TTC LazyReason where
-  toBuf LInf = tag 0
-  toBuf LLazy = tag 1
-  toBuf LUnknown = tag 2
-  fromBuf = getEnum "LazyReason" [LInf, LLazy, LUnknown]
+  toBuf = putEnum "LazyReason" lazyReasons
+  fromBuf = getEnum "LazyReason" lazyReasons
+
+delayOrigins : List DelayOrigin
+delayOrigins = [InSource, ByElaborator]
 
 export
 TTC DelayOrigin where
-  toBuf InSource = tag 0
-  toBuf ByElaborator = tag 1
-  fromBuf = getEnum "DelayOrigin" [InSource, ByElaborator]
+  toBuf = putEnum "DelayOrigin" delayOrigins
+  fromBuf = getEnum "DelayOrigin" delayOrigins
 
 export
 TTC Delaying where
@@ -420,13 +423,13 @@ TTC Import where
 
   fromBuf = [| MkImport fromBuf fromBuf fromBuf fromBuf |]
 
+fixities : List Fixity
+fixities = [InfixL, InfixR, Infix, Prefix]
+
 export
 TTC Fixity where
-  toBuf InfixL = tag 0
-  toBuf InfixR = tag 1
-  toBuf Infix = tag 2
-  toBuf Prefix = tag 3
-  fromBuf = getEnum "Fixity" [InfixL, InfixR, Infix, Prefix]
+  toBuf = putEnum "Fixity" fixities
+  fromBuf = getEnum "Fixity" fixities
 
 export
 TTC LangExt where
@@ -499,11 +502,13 @@ TTC Visibility where
   toBuf Public = tag 2
   fromBuf = getEnum "Visibility" [Private, Export, Public]
 
+conInfos : List ConInfo
+conInfos = [ZERO, SUCC]
+
 export
 TTC ConInfo where
-  toBuf ZERO = tag 0
-  toBuf SUCC = tag 1
-  fromBuf = getEnum "ConInfo" [ZERO, SUCC]
+  toBuf = putEnum "ConInfo" conInfos
+  fromBuf = getEnum "ConInfo" conInfos
 
 export
 TTC PairNames where
@@ -560,12 +565,13 @@ TTC TypeFlags where
   fromBuf = [| MkTypeFlags fromBuf fromBuf |]
 
 
+totalReqs : List TotalReq
+totalReqs = [Total, CoveringOnly, PartialOK]
+
 export
 TTC TotalReq where
-  toBuf Total = tag 0
-  toBuf CoveringOnly = tag 1
-  toBuf PartialOK = tag 2
-  fromBuf = getEnum "TotalReq" [Total, CoveringOnly, PartialOK]
+  toBuf = putEnum "TotalReq" totalReqs
+  fromBuf = getEnum "TotalReq" totalReqs
 
 export
 TTC a => TTC (WithNameRigTot a) where
@@ -573,32 +579,23 @@ TTC a => TTC (WithNameRigTot a) where
     = do metaField n; metaField rig; lastMetaField treq; toBuf x
   fromBuf = [| MkWithNameRigTot readMetaField readMetaField readLastMetaField fromBuf |]
 
+naturalOps : List NaturalOperation
+naturalOps =
+  [ OfInteger, ToInteger, Plus, Mult, Minus, Power, Equal
+  , Compare, AtMost, AtLeast, Below, Above, Quotient, Remainder
+  ]
+
 TTC NaturalOperation where
-  toBuf OfInteger = tag 0
-  toBuf ToInteger = tag 1
-  toBuf Plus = tag 2
-  toBuf Mult = tag 3
-  toBuf Minus = tag 4
-  toBuf Power = tag 5
-  toBuf Equal = tag 6
-  toBuf Compare = tag 7
-  toBuf AtMost = tag 8
-  toBuf AtLeast = tag 9
-  toBuf Below = tag 10
-  toBuf Above = tag 11
-  toBuf Quotient = tag 12
-  toBuf Remainder = tag 13
-  fromBuf = getEnum "NaturalOperation"
-    [ OfInteger, ToInteger, Plus, Mult, Minus, Power, Equal
-    , Compare, AtMost, AtLeast, Below, Above, Quotient, Remainder
-    ]
+  toBuf = putEnum "NaturalOperation" naturalOps
+  fromBuf = getEnum "NaturalOperation" naturalOps
+
+sizeChanges : List SizeChange
+sizeChanges = [Smaller, Same, Unknown]
 
 export
 TTC SizeChange where
-  toBuf Smaller = tag 0
-  toBuf Same = tag 1
-  toBuf Unknown = tag 2
-  fromBuf = getEnum "SizeChange" [Smaller, Same, Unknown]
+  toBuf = putEnum "SizeChange" sizeChanges
+  fromBuf = getEnum "SizeChange" sizeChanges
 
 
 ------------------------------------------------------------------------------
@@ -689,24 +686,34 @@ readChild made own
            | Nothing => corrupt "Node"
          pure c
 
-writeSBinder : {auto b : BinCursor} -> {auto sp : Spelling} -> (own : Nat) -> SBinderOf Nat -> Core ()
-writeSBinder own (BLam c p ty) = do tag 0; toBuf c; putPi (writeChild own) p; writeChild own ty
-writeSBinder own (BLet c v ty) = do tag 1; toBuf c; writeChild own v; writeChild own ty
-writeSBinder own (BPi c p ty) = do tag 2; toBuf c; putPi (writeChild own) p; writeChild own ty
-writeSBinder own (BPVar c p ty) = do tag 3; toBuf c; putPi (writeChild own) p; writeChild own ty
-writeSBinder own (BPLet c v ty) = do tag 4; toBuf c; writeChild own v; writeChild own ty
-writeSBinder own (BPVTy c ty) = do tag 5; toBuf c; writeChild own ty
+writeSBinderOf : {auto b : BinCursor} -> {auto sp : Spelling} ->
+                 (c -> Core ()) -> Maybe FC -> SBinderOf c -> Core ()
+writeSBinderOf put mfc bnd = do
+  tag (case bnd of
+         BPiLike k _ _ _  => piKindTag k
+         BLetLike k _ _ _ => letKindTag k
+         BPVTy _ _        => 5)
+  whenJust mfc toBuf
+  case bnd of
+    BPiLike _ c p ty  => do toBuf c; putPi put p; put ty
+    BLetLike _ c v ty => do toBuf c; put v; put ty
+    BPVTy c ty        => do toBuf c; put ty
 
-readSBinder : {auto b : BinCursor} -> {auto ids : FileTables} -> Core Linked -> Core (SBinderOf Linked)
-readSBinder child
-    = case !getTag of
-           0 => [| BLam fromBuf (getPi child) child |]
-           1 => [| BLet fromBuf child child |]
-           2 => [| BPi fromBuf (getPi child) child |]
-           3 => [| BPVar fromBuf (getPi child) child |]
-           4 => [| BPLet fromBuf child child |]
-           5 => [| BPVTy fromBuf child |]
-           _ => corrupt "Binder"
+readSBinderWith : {auto b : BinCursor} -> {auto ids : FileTables} ->
+                  (withFC : Bool) -> Core c -> Core (FC, SBinderOf c)
+readSBinderWith withFC child = do
+  t <- getTag
+  if t < 0 || t > 5 then corrupt "Binder" else do
+    fc <- if withFC then fromBuf else pure EmptyFC
+    c <- fromBuf
+    sb <- case t of
+            0 => [| BPiLike  (pure KLam)  (pure c) (getPi child) child |]
+            1 => [| BLetLike (pure KLet)  (pure c) child child |]
+            2 => [| BPiLike  (pure KPi)   (pure c) (getPi child) child |]
+            3 => [| BPiLike  (pure KPVar) (pure c) (getPi child) child |]
+            4 => [| BLetLike (pure KPLet) (pure c) child child |]
+            _ => BPVTy c <$> child
+    pure (fc, sb)
 
 ||| A list as a writer writes one: its length, then each.
 readCounted : {auto b : BinCursor} -> Core a -> Core (List a)
@@ -727,9 +734,8 @@ writeNode : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> (own : Na
 writeNode gam own (SLocal l idx) = do tag 0; writeIsLet l; putNatural idx
 writeNode gam own (SRef nt n) = do tag 1; toBuf nt; writeFull gam n
 writeNode gam own (SMeta n i cs)
-    = do tag 2; toBuf !(metaName gam n i)
-         putNatural (length cs); traverse_ (writeChild own) cs
-writeNode gam own (SBind x bnd sc) = do tag 3; toBuf x; writeSBinder own bnd; writeChild own sc
+    = do tag 2; toBuf !(metaName gam n i); writeCounted (writeChild own) cs
+writeNode gam own (SBind x bnd sc) = do tag 3; toBuf x; writeSBinderOf (writeChild own) Nothing bnd; writeChild own sc
 writeNode gam own (SApp f a) = do tag 4; writeChild own f; writeChild own a
 writeNode gam own (SAs u a p) = do tag 5; toBuf u; writeChild own a; writeChild own p
 writeNode gam own (SDelayed r t) = do tag 6; toBuf r; writeChild own t
@@ -748,7 +754,7 @@ readNode r child
            1 => [| SRef fromBuf (refName r) |]
            2 => do (x, i) <- readMeta r
                    SMeta x i <$> readCounted child
-           3 => [| SBind fromBuf (readSBinder child) child |]
+           3 => [| SBind fromBuf (snd <$> readSBinderWith False child) child |]
            4 => [| SApp child child |]
            5 => [| SAs fromBuf child child |]
            6 => [| SDelayed fromBuf child |]
@@ -862,23 +868,10 @@ readRoot a s
 ||| A binder of a clause's environment: its kind, its location, its
 ||| quantity, and the places of its terms.
 writeBinderPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Binder (Pos vars) -> Core ()
-writeBinderPos (Lam fc c p ty) = do tag 0; toBuf fc; toBuf c; putPi writePos p; writePos ty
-writeBinderPos (Let fc c v ty) = do tag 1; toBuf fc; toBuf c; writePos v; writePos ty
-writeBinderPos (Pi fc c p ty) = do tag 2; toBuf fc; toBuf c; putPi writePos p; writePos ty
-writeBinderPos (PVar fc c p ty) = do tag 3; toBuf fc; toBuf c; putPi writePos p; writePos ty
-writeBinderPos (PLet fc c v ty) = do tag 4; toBuf fc; toBuf c; writePos v; writePos ty
-writeBinderPos (PVTy fc c ty) = do tag 5; toBuf fc; toBuf c; writePos ty
+writeBinderPos bnd = let (fc, sb) = splitBinder bnd in writeSBinderOf writePos (Just fc) sb
 
 readBinderRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> Arena -> SizeOf vars -> Core (Binder (Root vars))
-readBinderRoot a s
-    = case !getTag of
-           0 => [| Lam fromBuf fromBuf (getPi (readRoot a s)) (readRoot a s) |]
-           1 => [| Let fromBuf fromBuf (readRoot a s) (readRoot a s) |]
-           2 => [| Pi fromBuf fromBuf (getPi (readRoot a s)) (readRoot a s) |]
-           3 => [| PVar fromBuf fromBuf (getPi (readRoot a s)) (readRoot a s) |]
-           4 => [| PLet fromBuf fromBuf (readRoot a s) (readRoot a s) |]
-           5 => [| PVTy fromBuf fromBuf (readRoot a s) |]
-           _ => corrupt "Binder"
+readBinderRoot a s = uncurry joinBinder <$> readSBinderWith True (readRoot a s)
 
 ||| A clause's environment, each binder's terms in the scope of the binders
 ||| after it.
@@ -902,8 +895,7 @@ readEnvRoot a (x :: xs)
 mutual
   writeTreePos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> CaseTree' Pos vars -> Core ()
   writeTreePos gam (Case idx _ scTy alts)
-      = do tag 0; putNatural idx; writePos scTy
-           putNatural (length alts); writeAltsPos gam alts
+      = do tag 0; putNatural idx; writePos scTy; writeCounted (writeAltPos gam) alts
   writeTreePos gam (STerm i x) = do tag 1; toBuf i; writePos x
   writeTreePos gam Unmatched = tag 2
   writeTreePos gam Impossible = tag 3
@@ -993,13 +985,12 @@ readClauseRoot a
 
 writePartial : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> PartialReason -> Core ()
 writePartial gam NotStrictlyPositive = tag 0
-writePartial gam (BadCall xs)
-    = do tag 1; putNatural (length xs); traverse_ (writeFull gam) xs
-writePartial gam (BadPath xs n)
-    = do tag 2; putNatural (length xs); traverse_ (\(fc, x) => do toBuf fc; writeFull gam x) xs
-         writeFull gam n
-writePartial gam (RecPath xs)
-    = do tag 3; putNatural (length xs); traverse_ (\(fc, x) => do toBuf fc; writeFull gam x) xs
+writePartial gam (BadCall xs) = do tag 1; writeCounted (writeFull gam) xs
+writePartial gam (BadPath xs n) = do tag 2; writeCounted step xs; writeFull gam n
+writePartial gam (RecPath xs) = do tag 3; writeCounted step xs
+  where
+    step : (FC, Name) -> Core ()
+    step (fc, x) = do toBuf fc; writeFull gam x
 
 readPartial : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Core PartialReason
 readPartial r
@@ -1040,8 +1031,8 @@ frozenCovering (NonCoveringCall ns) = pure (NonCoveringCallAt ns)
 
 writeCovering : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> CoveringAt -> Core ()
 writeCovering gam IsCoveringAt = tag 0
-writeCovering gam (MissingCasesAt ts) = do tag 1; putNatural (length ts); traverse_ writePos ts
-writeCovering gam (NonCoveringCallAt ns) = do tag 2; putNatural (length ns); traverse_ (writeFull gam) ns
+writeCovering gam (MissingCasesAt ts) = do tag 1; writeCounted writePos ts
+writeCovering gam (NonCoveringCallAt ns) = do tag 2; writeCounted (writeFull gam) ns
 
 readCovering : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadMode -> Arena -> Core Covering
 readCovering r a
@@ -1141,7 +1132,7 @@ frozenDefinition gam mult n (PMDef pi args body)
                              writeTreePos gam ct'
                              case cs of
                                   Nothing => tag 0
-                                  Just cs' => do tag 1; putNatural (length cs'); traverse_ writeClausePos cs'
+                                  Just cs' => do tag 1; writeCounted writeClausePos cs'
 frozenDefinition gam _ _ (Guess tm envb cs)
     = pure ((\t => do tag 8; writePos t; toBuf envb; toBuf cs) <$> freeze tm)
 frozenDefinition gam _ _ None = pure (pure (tag 0))
@@ -1155,7 +1146,7 @@ frozenDefinition gam _ _ (DCon t arity nt) = pure (pure (do tag 4; toBuf t; toBu
 frozenDefinition gam _ _ (TCon arity parampos detpos u ms datacons dets)
     = do datacons' <- traverseOpt (Core.traverse (full gam)) datacons
          pure $ pure $ do tag 5; toBuf arity; toBuf parampos; toBuf detpos; toBuf u
-                          putNatural (length ms); traverse_ (writeFull gam) ms
+                          writeCounted (writeFull gam) ms
                           toBuf datacons'
                           toBuf dets
 frozenDefinition gam _ _ (Hole locs Inference) = pure (pure (do tag 6; toBuf locs))
@@ -1247,8 +1238,7 @@ writeGlobal gam gdef
               Nothing => tag 0
               Just refs => do tag 1
                               let rs = sortBy (\x, y => contentOrder (fst x) (fst y)) refs
-                              putNatural (length rs)
-                              traverse_ (\(n, v) => do writeFull gam n; toBuf v) rs
+                              writeCounted (\(n, v) => do writeFull gam n; toBuf v) rs
          writeDef
          toBuf (eraseArgs gdef)
          toBuf (specArgs gdef)
@@ -1257,10 +1247,10 @@ writeGlobal gam gdef
          writeTerminating gam (totality gdef).isTerminating
          writeCovering gam covAt
          toBuf (isEscapeHatch gdef)
-         putNatural (length (flags gdef)); traverse_ (writeFlag gam) (flags gdef)
+         writeCounted (writeFlag gam) (flags gdef)
          toBuf (invertible gdef)
          toBuf (noCycles gdef)
-         putNatural (length (sizeChange gdef)); traverse_ (writeCall gam) (sizeChange gdef)
+         writeCounted (writeCall gam) (sizeChange gdef)
          writeBelonging gam (belongsTo gdef)
 
 ||| A definition as `writeGlobal` writes it, stored as the file holds it:

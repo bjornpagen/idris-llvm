@@ -563,20 +563,9 @@ prefixes = fromList
     . toList
     . fixities
 
-HasNames IFaceInfo where
-  onNames _ _ = pure
-
-HasNames a => HasNames (ANameMap a) where
-  onNames to gam nmap = insertAll empty (toList nmap)
-    where
-      insertAll : ANameMap a -> List (Name, a) -> Core (ANameMap a)
-      insertAll ms [] = pure ms
-      insertAll ms ((k, v) :: ns)
-          = insertAll (addName !(onNames to gam k) !(onNames to gam v) ms) ns
-
 export
 HasNames SyntaxInfo where
-  onNames to gam syn = pure $ { ifaces := !(onNames to gam (ifaces syn)) } syn
+  onNames to gam syn = pure $ { saveIFaces := !(traverse (onNames to gam) syn.saveIFaces) } syn
 
 export
 initSyntax : SyntaxInfo

@@ -49,7 +49,7 @@ parseBasicMultiBinder : IndentInfo -> PRead -> {0 bound, rem : Nat} -> Rec bound
                         PState rem -> IO (PRes True rem BasicMultiBinder)
 parseBasicMultiBinder indents env rec le st =
   andThen StepSame (parseMultiplicity env st) $ \lt, st, rig =>
-  andThen lt (parseSepBy1 rec.acc (transitive (stepLte lt) le) st (expectSym SymComma env)
+  andThen lt (sepBy1IO rec.acc (transitive (stepLte lt) le) st (expectSym SymComma env)
                (\_, s => withFC env s (parseUserName env))) $ \lt, st, nms =>
   andThen lt (expectSym SymColon env st) $ \lt, st, _ =>
   andThen lt (parseTypeExpr pdef indents env rec (transitive (stepLte lt) le) st) $ \lt, st, ty =>
@@ -60,7 +60,7 @@ parseTyDecls : ({0 r : Nat} -> PState r -> IO (PRes True r Name)) ->
                PState rem -> IO (PRes True rem PTypeDecl)
 parseTyDecls declName predoc indents env rec le st =
   let start = dsPos st in
-  andThen StepSame (parseSepBy1 rec.acc le st (expectSym SymComma env) (\leStep, st =>
+  andThen StepSame (sepBy1IO rec.acc le st (expectSym SymComma env) (\leStep, st =>
                       andThen StepSame (parseOptDocumentation env rec.acc (transitive leStep le) st) $ \lt, st, d =>
                       andThen lt (withFC env st declName) $ \lt, st, nm =>
                       pure (DOk lt st (d, nm)))) $ \lt, st, docns =>
@@ -77,7 +77,7 @@ parseWithProblem indents env rec le st =
   andThen StepSame (parseMultiplicity env st) $ \lt, st, rig =>
   andThen lt (mustWorkIO (withBounds env st (expectSym SymParen env))) $ \lt, st, start =>
   andThen lt (parseBracketedExpr start indents env rec (transitive (stepLt lt) le) st) $ \lt, st, wval =>
-  andThen lt (optMaybe st (\st =>
+  andThen lt (optMaybeIO st (\st =>
                 andThen StepSame (expectKw KwProof env st) $ \lt, st, _ =>
                 andThen lt (parseMultiplicity env st) $ \lt, st, prig =>
                 andThen lt (parseUserName env st) $ \lt, st, pnm =>
@@ -96,7 +96,7 @@ parseRHS withArgs start indents lhs env rec le st = do
       andThen StepSame (stepToken env st) $ \lt, st, _ =>
       andCheck (checkContinue indents env st) $ \st =>
       andThen lt (parseTypeExpr pdef indents env rec (transitive (stepLte lt) le) st) $ \lt, st, rhs =>
-      andThen lt (optWith [] st (parseWhereBlock col env rec (transitive (stepLte lt) le))) $ \lt, st, ws =>
+      andThen lt (optWithIO [] st (parseWhereBlock col env rec (transitive (stepLte lt) le))) $ \lt, st, ws =>
       case !(checkAtEnd indents env st) of
         DCErr st _ _ => do
           loc <- tapeBoundsIO env.tape (dsPos st)
@@ -107,7 +107,7 @@ parseRHS withArgs start indents lhs env rec le st = do
     else if t == TOK_KW_WITH then
       andThen StepSame (stepToken env st) $ \lt, st, _ =>
       andThen lt (parseWithFlags env rec.acc (transitive (stepLte lt) le) st) $ \lt, st, flags =>
-      andThen lt (parseSepBy1 rec.acc (transitive (stepLte lt) le) st (expectSym SymBar env)
+      andThen lt (sepBy1IO rec.acc (transitive (stepLte lt) le) st (expectSym SymBar env)
                    (\leStep, s => parseWithProblem indents env rec (transitive leStep (transitive (stepLte lt) le)) s)) $ \lt, st, wps =>
       andThen lt (mustWorkIO (
                    parseNonEmptyBlockAfter col env rec.acc (transitive (stepLte lt) le) st
@@ -129,7 +129,7 @@ parseClause : (withArgs : Nat) -> IMaybe (isSucc withArgs) (PTerm, List (FC, PTe
 parseClause withArgs mlhs indents env rec le st =
   let start = dsPos st in
   andThen StepSame (mapRes (ownLHS mlhs) (parseOpExpr plhs indents env rec le st)) $ \lt, st, lhsws =>
-  andThen lt (parseMany rec.acc (transitive (stepLte lt) le) st (\leStep, s =>
+  andThen lt (manyIO rec.acc (transitive (stepLte lt) le) st (\leStep, s =>
                 andThen StepSame (expectSym SymBar env s) $ \ltB, s, _ =>
                 andThen ltB (withFC env s (parseExpr plhs indents env rec (transitive (stepLte ltB) (transitive leStep (transitive (stepLte lt) le))))) $ \ltE, s, tm =>
                 pure (DOk ltE s (tm.fc, tm.val)))) $ \lt, st, extra =>
@@ -158,7 +158,7 @@ parseSimpleCon ret indents env rec le st =
   let start = dsPos st in
   andThen StepSame (parseOptDocumentation env rec.acc le st) $ \lt, st, cdoc =>
   andThen lt (withFC env st (parseDataConName env)) $ \lt, st, cname =>
-  andThen lt (parseMany rec.acc (transitive (stepLte lt) le) st
+  andThen lt (manyIO rec.acc (transitive (stepLte lt) le) st
                (\leStep, s => withFC env s (parseArgExpr plhs indents env rec (transitive leStep (transitive (stepLte lt) le))))) $ \lt, st, params =>
   case mkDataConType ret params of
     Nothing => fatalMsg "Named arguments not allowed in ADT constructors" env st
@@ -174,20 +174,20 @@ parseDataDeclBody indents env rec le st =
   let start = dsPos st in
   andThen StepSame (expectKw KwData env st) $ \lt, st, _ =>
   andThen lt (mustWorkIO (withFC env st (parseDataTypeName env))) $ \lt, st, nm =>
-  andThen lt (alt0 {c1 = True} {c2 = False} st
+  andThen lt (alt0IO {c1 = True} {c2 = False} st
                (parseSimpleData start nm (transitive (stepLte lt) le))
                (parseGadtData start nm.val (transitive (stepLte lt) le))) $ \lt, st, dat =>
   pure (DOk lt st dat)
   where
     parseSimpleData : Int -> WithFC Name -> {0 r : Nat} -> (0 _ : LTE r bound) -> PState r -> IO (PRes True r PDataDecl)
     parseSimpleData start tyName le st =
-      andThen StepSame (parseMany rec.acc le st (\_, s => withBounds env s (parseName env))) $ \lt, st, params =>
+      andThen StepSame (manyIO rec.acc le st (\_, s => withBounds env s (parseName env))) $ \lt, st, params =>
       andThen lt (expectSym SymEquals env st) $ \lt, st, _ => do
       tyfc <- spanFCIO env start (dsPos st)
       let args = map (\x => PRef (boundToFC env.origin x) x.val) params
           conRetTy = papply tyfc (PRef tyName.fc tyName.val) args
       andThen lt (mustWorkIO (
-                   parseSepBy1 rec.acc (transitive (stepLte lt) le) st (expectSym SymBar env)
+                   sepBy1IO rec.acc (transitive (stepLte lt) le) st (expectSym SymBar env)
                      (\leStep, s => parseSimpleCon conRetTy indents env rec (transitive leStep (transitive (stepLte lt) le)) s))) $ \lt, st, cons => do
       fc <- spanFCIO env start (dsPos st)
       pure (DOk lt st (MkPData fc tyName.val (Just (mkTyConType env.origin tyfc params)) [] (forget cons)))
@@ -195,7 +195,7 @@ parseDataDeclBody indents env rec le st =
     parseDataBody : (start, headEnd : Int) -> Name -> Maybe PTerm -> {0 r : Nat} -> (0 _ : LTE r bound) ->
                     PState r -> IO (PRes False r PDataDecl)
     parseDataBody start headEnd tyname mty le st =
-      alt0 {c1 = False} {c2 = True} st
+      alt0IO {c1 = False} {c2 = True} st
         (\st =>
           case mty of
             Nothing => failMsg "Telescope is not optional in forward declaration" env st
@@ -215,9 +215,9 @@ parseDataDeclBody indents env rec le st =
     parseGadtData : Int -> Name -> {0 r : Nat} -> (0 _ : LTE r bound) -> PState r -> IO (PRes False r PDataDecl)
     parseGadtData start tyName le st =
       let headEnd = dsPos st in
-      andThen StepSame (optMaybe st (\st =>
+      andThen StepSame (optMaybeIO st (\st =>
                           andThen StepSame (expectSym SymColon env st) $ \lt, st, _ =>
-                          andThen lt (parseTypeExpr pdef indents env rec (transitive (stepLte lt) le) (commitSt st)) $ \lt, st, ty =>
+                          andThen lt (parseTypeExpr pdef indents env rec (transitive (stepLte lt) le) (dsCommit st)) $ \lt, st, ty =>
                           pure (DOk lt st ty))) $ \lt, st, mty =>
       andThen lt (parseDataBody start headEnd tyName mty (transitive (stepLte lt) le) st) $ \lt, st, dat =>
       pure (DOk lt st dat)
@@ -228,7 +228,7 @@ parseDirective : IndentInfo -> PRead -> {0 bound, rem : Nat} -> Rec bound -> (0 
 parseDirective indents env rec le st =
   case !(pragmaHere env st) of
     Just KwHide =>
-      dir1 KwHide (\s => alt s (parseFixityNS env) (\s' => mapRes HideName (parseName env s'))) Hide
+      dir1 KwHide (\s => altIO s (parseFixityNS env) (\s' => mapRes HideName (parseName env s'))) Hide
     Just KwUnhide => dir1 KwUnhide (parseName env) Unhide
     Just KwLogging => dir1 KwLogging (parseLogLevel env) Logging
     Just KwAutoLazy => dir1 KwAutoLazy (parseOnOff env) LazyOn
@@ -258,7 +258,7 @@ parseDirective indents env rec le st =
     Just KwName =>
       andThen StepSame (parsePragma KwName env st) $ \lt, st, _ =>
       andThen lt (parseName env st) $ \lt, st, nm =>
-      andThen lt (parseSepBy1 rec.acc (transitive (stepLte lt) le) st (expectSym SymComma env) (\_, s => parseUserName env s)) $ \lt, st, ns =>
+      andThen lt (sepBy1IO rec.acc (transitive (stepLte lt) le) st (expectSym SymComma env) (\_, s => parseUserName env s)) $ \lt, st, ns =>
       andCheck (checkAtEnd indents env st) $ \st =>
       pure (DOk lt st (Names nm (forget (map nameRoot ns))))
     Just KwAllowOverloads => dir1 KwAllowOverloads (parseName env) Overloadable
@@ -279,14 +279,14 @@ parseDefImplicitField : IndentInfo -> PRead -> {0 bound, rem : Nat} -> Rec bound
                         PState rem -> IO (PRes True rem (PiInfo PTerm))
 parseDefImplicitField indents env rec le st =
   andThen StepSame (expectKw KwDefault env st) $ \lt, st, _ =>
-  andThen lt (parseSimpleExpr indents env rec (transitive (stepLte lt) le) (commitSt st)) $ \lt, st, tm =>
+  andThen lt (parseSimpleExpr indents env rec (transitive (stepLte lt) le) (dsCommit st)) $ \lt, st, tm =>
   pure (DOk lt st (DefImplicit tm))
 
 ||| After the `{` of a binder: `auto`, `default e`, or nothing, a plain implicit.
 parseBraceInfo : IndentInfo -> PRead -> {0 bound, rem : Nat} -> Rec bound -> (0 le : LTE rem bound) ->
                  PState rem -> IO (PRes False rem (PiInfo PTerm))
 parseBraceInfo indents env rec le st =
-  optWith Implicit (commitSt st) (\s => do
+  optWithIO Implicit (dsCommit st) (\s => do
     t <- tapeTagIO env.tape (dsPos s)
     if t == TOK_KW_AUTO then tokenAs AutoImplicit env s
       else parseDefImplicitField indents env rec le s)
@@ -307,8 +307,8 @@ bracedWithInfo indents env rec le st body =
 parseConstraints : IndentInfo -> PRead -> {0 bound, rem : Nat} -> Rec bound -> (0 le : LTE rem bound) ->
                    PState rem -> IO (PRes False rem (List (Maybe Name, PTerm)))
 parseConstraints indents env rec le st =
-  parseMany rec.acc le st (\leStep, s =>
-    alt s
+  manyIO rec.acc le st (\leStep, s =>
+    altIO s
       (\st =>
         andThen StepSame (parseAppExpr pdef indents env rec (transitive leStep le) st) $ \lt, st, tm =>
         andThen lt (expectSym SymFatArrow env st) $ \lt, st, _ =>
@@ -327,7 +327,7 @@ parseImplBinds : IndentInfo -> (namedImpl : Bool) -> PRead ->
                  {0 bound, rem : Nat} -> Rec bound -> (0 le : LTE rem bound) ->
                  PState rem -> IO (PRes False rem (List (WithFCRigName (PiBindData PTerm))))
 parseImplBinds indents namedImpl env rec le st =
-  mapRes concat (parseMany rec.acc le st (\leStep, s => parseBinds (transitive leStep le) s))
+  mapRes concat (manyIO rec.acc le st (\leStep, s => parseBinds (transitive leStep le) s))
   where
     isDefImp : PiInfo a -> Bool
     isDefImp (DefImplicit _) = True
@@ -337,7 +337,7 @@ parseImplBinds indents namedImpl env rec le st =
     parseBinds le st =
       andThen StepSame (expectSym SymBrace env st) $ \lt, st, _ =>
       andThen lt (withBounds0 env st (\s =>
-                   optWith Implicit s (parseDefImplicitField indents env rec (transitive (stepLte lt) le)))) $ \lt, st, piInfo =>
+                   optWithIO Implicit s (parseDefImplicitField indents env rec (transitive (stepLte lt) le)))) $ \lt, st, piInfo =>
       if not namedImpl && isDefImp piInfo.val then
         fatalLocMsg piInfo.bounds "Default implicits are allowed only for named implementations" env st
       else
@@ -372,7 +372,7 @@ parseFieldDecl indents env rec le st =
     parseFieldBody doc pi le st =
       let start = dsPos st in
       andThen StepSame (parseMultiplicity env st) $ \lt, st, rig =>
-      andThen lt (parseSepBy1 rec.acc (transitive (stepLte lt) le) st (expectSym SymComma env)
+      andThen lt (sepBy1IO rec.acc (transitive (stepLte lt) le) st (expectSym SymComma env)
                    (\_, s => withFC env s parseFieldName)) $ \lt, st, nms =>
       andThen lt (expectSym SymColon env st) $ \lt, st, _ =>
       andThen lt (parseTypeExpr pdef indents env rec (transitive (stepLte lt) le) st) $ \lt, st, ty => do
@@ -411,21 +411,21 @@ parseIfaceDeclBody doc vis indents env rec le st = do
   andThen StepSame (expectKw KwInterface env st) $ \lt, st, _ =>
     andThen lt (parseConstraints indents env rec (transitive (stepLte lt) le) st) $ \lt, st, cons =>
     andThen lt (parseName env st) $ \lt, st, nm =>
-    andThen lt (parseMany rec.acc (transitive (stepLte lt) le) st
+    andThen lt (manyIO rec.acc (transitive (stepLte lt) le) st
                  (\leStep, s => parseIfaceParam (transitive leStep (transitive (stepLte lt) le)) s)) $ \lt, st, params =>
-    andThen lt (optMaybe st (\st =>
+    andThen lt (optMaybeIO st (\st =>
                   andThen StepSame (withBounds env st (expectSym SymBar env)) $ \ltB, st, b =>
                   andThen ltB (mustWorkBecause b.bounds "Expected list of determining parameters" env st
-                                (\s => parseSepBy1 rec.acc (transitive (stepLte ltB) (transitive (stepLte lt) le)) s (expectSym SymComma env) (\_, s' => parseName env s'))) $ \ltD, st, det =>
+                                (\s => sepBy1IO rec.acc (transitive (stepLte ltB) (transitive (stepLte lt) le)) s (expectSym SymComma env) (\_, s' => parseName env s'))) $ \ltD, st, det =>
                   pure (DOk ltD st det))) $ \lt, st, det =>
     andThen lt (expectKw KwWhere env st) $ \lt, st, _ =>
-    andThen lt (optMaybe st (parseRecordConstructor env rec.acc (transitive (stepLte lt) le))) $ \lt, st, dc =>
+    andThen lt (optMaybeIO st (parseRecordConstructor env rec.acc (transitive (stepLte lt) le))) $ \lt, st, dc =>
     andThen lt (declBlock col env rec (transitive (stepLt lt) le) st) $ \lt, st, body =>
     pure (DOk lt st (PInterface vis cons nm doc params det dc body))
   where
     parseIfaceParam : {0 r : Nat} -> (0 _ : LTE r bound) -> PState r -> IO (PRes True r BasicMultiBinder)
     parseIfaceParam le st =
-      alt st
+      altIO st
         (\s => parens env s (\ltP, s' => parseBasicMultiBinder indents env rec (lteSuccLeft (transitive ltP le)) s'))
         (\s => mapRes (\nm => MkBasicMultiBinder erased (singleton nm) (PInfer nm.fc)) (withFC env s (parseName env)))
 
@@ -435,19 +435,19 @@ parseImplDeclBody : Visibility -> List PFnOpt -> IndentInfo -> PRead ->
                     PState rem -> IO (PRes True rem PDeclNoFC)
 parseImplDeclBody vis opts indents env rec le st = do
   col <- tapeStartColIO env.tape (dsPos st)
-  andThen StepSame (optWith () st (expectKw KwImplementation env)) $ \lt, st, _ =>
-    andThen lt (optMaybe st (\st => brackets env st (\_, s => parseName env s))) $ \lt, st, iname =>
+  andThen StepSame (optWithIO () st (expectKw KwImplementation env)) $ \lt, st, _ =>
+    andThen lt (optMaybeIO st (\st => brackets env st (\_, s => parseName env s))) $ \lt, st, iname =>
     andThen lt (parseImplBinds indents (isJust iname) env rec (transitive (stepLte lt) le) st) $ \lt, st, impls =>
     andThen lt (parseConstraints indents env rec (transitive (stepLte lt) le) st) $ \lt, st, cons =>
     andThen lt (parseName env st) $ \lt, st, nm =>
-    andThen lt (parseMany rec.acc (transitive (stepLte lt) le) st (\leStep, s =>
+    andThen lt (manyIO rec.acc (transitive (stepLte lt) le) st (\leStep, s =>
                   andCheck (checkContinue indents env s) $ \s =>
                   parseSimpleExpr indents env rec (transitive leStep (transitive (stepLte lt) le)) s)) $ \lt, st, params =>
-    andThen lt (optWith [] st (\st =>
+    andThen lt (optWithIO [] st (\st =>
                   andThen StepSame (expectKw KwUsing env st) $ \ltU, st, _ =>
-                  andThen ltU (parseSome rec.acc (transitive (stepLte ltU) (transitive (stepLte lt) le)) st (\_, s => parseName env s)) $ \ltNs, st, ns =>
+                  andThen ltU (someIO rec.acc (transitive (stepLte ltU) (transitive (stepLte lt) le)) st (\_, s => parseName env s)) $ \ltNs, st, ns =>
                   pure (DOk ltNs st (forget ns)))) $ \lt, st, nusing =>
-    andThen lt (optMaybe st (parseWhereBlock col env rec (transitive (stepLte lt) le))) $ \lt, st, body =>
+    andThen lt (optMaybeIO st (parseWhereBlock col env rec (transitive (stepLte lt) le))) $ \lt, st, body =>
     andCheck (checkAtEnd indents env st) $ \st =>
     pure (DOk lt st (PImplementation vis opts Single impls cons nm params iname nusing body))
 
@@ -459,10 +459,10 @@ parseRecordDeclBody doc vis mbtot indents env rec le st = do
   col <- tapeStartColIO env.tape (dsPos st)
   andThen StepSame (expectKw KwRecord env st) $ \lt, st, _ =>
     andThen lt (mustWorkIO (parseDataTypeName env st)) $ \lt, st, nm =>
-    andThen lt (parseMany rec.acc (transitive (stepLte lt) le) st (\leStep, s =>
+    andThen lt (manyIO rec.acc (transitive (stepLte lt) le) st (\leStep, s =>
                   andCheck (checkContinue indents env s) $ \s =>
                   parseRecordParam indents env rec (transitive leStep (transitive (stepLte lt) le)) s)) $ \lt, st, params =>
-    andThen lt (alt0 {c1 = False} {c2 = True} st
+    andThen lt (alt0IO {c1 = False} {c2 = True} st
                   (\st =>
                     andCheck (checkAtEndIndent indents env st) $ \st =>
                     pure (DOk StepSame st (MkPRecordLater nm params)))
@@ -495,7 +495,7 @@ parseFailDecls indents env rec le st = do
   let start = dsPos st
   col <- tapeStartColIO env.tape start
   andThen StepSame (stepToken env st) $ \lt, st, _ =>
-    andThen lt (optMaybe st (\s => alt s (parseSimpleMultiStr env) (parseSimpleStr env))) $ \lt, st, msg =>
+    andThen lt (optMaybeIO st (\s => altIO s (parseSimpleMultiStr env) (parseSimpleStr env))) $ \lt, st, msg =>
     andThen lt (someDecls col env rec (transitive (stepLt lt) le) st) $ \lt, st, ds => do
       fc <- spanFCIO env start (dsPos st)
       pure (DOk lt (pushFailFC fc st) (MkFCVal fc (PFail msg ds)))
@@ -516,8 +516,8 @@ parseUsingDecls indents env rec le st = do
   col <- tapeStartColIO env.tape (dsPos st)
   andThen StepSame (expectKw KwUsing env st) $ \lt, st, _ =>
     andThen lt (parens env st (\ltP, st =>
-                  parseSepBy rec.acc (transitive (lteSuccLeft ltP) (transitive (stepLte lt) le)) st (expectSym SymComma env) (\leStep, st =>
-                    andThen StepSame (optMaybe st (\st =>
+                  sepByIO rec.acc (transitive (lteSuccLeft ltP) (transitive (stepLte lt) le)) st (expectSym SymComma env) (\leStep, st =>
+                    andThen StepSame (optMaybeIO st (\st =>
                                         andThen StepSame (parseUserName env st) $ \lt, st, nm =>
                                         andThen lt (expectSym SymColon env st) $ \lt, st, _ =>
                                         pure (DOk lt st nm))) $ \ltN, st, mnm =>
@@ -532,12 +532,12 @@ parseParamDecls : IndentInfo -> PRead -> {0 bound, rem : Nat} -> Rec bound -> (0
 parseParamDecls indents env rec le st = do
   col <- tapeStartColIO env.tape (dsPos st)
   andThen StepSame (expectKw KwParameters env st) $ \lt, st, _ =>
-    andThen lt (alt st
-                 (\s => mapRes Right (parseSome rec.acc (transitive (stepLte lt) le) s
+    andThen lt (altIO st
+                 (\s => mapRes Right (someIO rec.acc (transitive (stepLte lt) le) s
                                         (\leStep, s' => parseTypedArg indents env rec (transitive leStep (transitive (stepLte lt) le)) s')))
                  (\s => withWarn OldParameterSyntax env s (\s' =>
                           mapRes Left (parens env s' (\ltP, s =>
-                            parseSepBy1 rec.acc (transitive (lteSuccLeft ltP) (transitive (stepLte lt) le)) s (expectSym SymComma env)
+                            sepBy1IO rec.acc (transitive (lteSuccLeft ltP) (transitive (stepLte lt) le)) s (expectSym SymComma env)
                               (\leStep, s' => parsePlainBinder indents env rec (transitive leStep (transitive (lteSuccLeft ltP) (transitive (stepLte lt) le))) s')))))) $ \lt, st, args =>
     andThen lt (someDecls col env rec (transitive (stepLt lt) le) st) $ \lt, st, ds =>
     pure (DOk lt st (PParameters args ds))
@@ -576,7 +576,7 @@ parsePrefixedDecl indents env rec le st =
   if t == TOK_KW_NAMESPACE then
     declared start lt (parseNamespaceDeclBody indents env rec (transitive (stepLte lt) le) st)
     else
-      andThen lt (parseMany rec.acc (transitive (stepLte lt) le) st
+      andThen lt (manyIO rec.acc (transitive (stepLte lt) le) st
                    (\leStep, s => parseVisOpt env rec (transitive leStep (transitive (stepLte lt) le)) s)) $ \lt, st, visOpts => do
       t <- tapeTagIO env.tape (dsPos st)
       if t == TOK_KW_DATA then
@@ -612,9 +612,9 @@ parsePrefixedDecl indents env rec le st =
                 declared start lt (parseImplDeclBody vis opts indents env rec (transitive (stepLte lt) le) st)
                 else
                   declared start lt $
-                    alt st
+                    altIO st
                       (parseLocalClaimBody doc vis opts indents env rec (transitive (stepLte lt) le))
-                      (\s => alt s
+                      (\s => altIO s
                                (parseImplDeclBody vis opts indents env rec (transitive (stepLte lt) le))
                                (fatalMsg "Couldn't parse declaration" env))
   where
@@ -724,13 +724,13 @@ parseTopDecl indents env rec le st = do
 
     parseDefOrFail : PState rem -> IO (PRes True rem PDecl)
     parseDefOrFail st =
-      alt st
+      altIO st
         (\s => located env s (\fc, cl => MkFCVal fc (PDef (singleton cl))) (parseClause 0 Nothing indents env rec le s))
         (fatalMsg "Couldn't parse declaration" env)
 
     parseImplOrDef : PState rem -> IO (PRes True rem PDecl)
     parseImplOrDef st =
-      alt st
+      altIO st
         (\s => located env s MkFCVal (parseImplDeclBody Private [] indents env rec le s))
         parseDefOrFail
 
@@ -740,6 +740,6 @@ parseTopDecl indents env rec le st = do
       if t == TOK_IDENT && t1 /= TOK_SYM_COLON && t1 /= TOK_SYM_COMMA && t1 /= TOK_SYM_DOT_PAREN then do
           hasMarker <- hasClauseMarkerBeforeWhere indents env (dsPos st)
           if hasMarker then parseDefOrFail st else parseImplOrDef st
-        else alt st
+        else altIO st
                (\s => located env s MkFCVal (parseLocalClaimBody "" Private [] indents env rec le s))
                parseImplOrDef
