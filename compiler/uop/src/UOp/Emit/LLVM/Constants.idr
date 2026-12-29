@@ -494,6 +494,7 @@ declRt mod nm rt ats me nr c fa =
 public export
 data RtSym
   = RtStart Bool           -- True = checked
+  | RtAllocCell
   | RtFreeToken | RtFreeMaybeToken | RtFreeStr | RtFreeSized
   | RtFramePush | RtFrameTop | RtFramePop | RtFreeSpine
   | RtIncCell | RtUnshare | RtIsUnique | RtLastCell | RtLastMaybeCell | RtCafEnter
@@ -523,6 +524,7 @@ declRtSym mod sym =
       crash  = \nm, ps => declRt mod nm lVoid ps MemWrite True True False
   in case sym of
     RtStart isChk      => declRt mod (if isChk then "idris_rt_start_checked" else "idris_rt_start") lVoid [lPtr, lI32, lPtr] MemWrite True False False
+    RtAllocCell        => declRt mod "idris_rt_cell" lPtr [lI64] MemWrite False False True
     RtFreeToken        => freeFn "idris_rt_free_token" True []; RtFreeMaybeToken => freeFn "idris_rt_free_maybe_token" False []
     RtFreeStr          => declRtFull mod "idris_rt_free_str" lVoid "" [(lPtr, "nonnull align 8")] MemWrite False False ""
     RtFreeSized        => freeFn "idris_rt_free_sized" True [(lI64, "")]
@@ -560,7 +562,7 @@ data CellBytes = FixedBytes Nat | RuntimeBytes LlvmVal
 export
 emitAllocCell : EmitCtx s -> CellBytes -> ST s LlvmVal
 emitAllocCell ctx size = do
-  fn <- declRt ctx.mod "idris_rt_cell" lPtr [lI64] MemWrite False False True
+  fn <- declRtSym ctx.mod RtAllocCell
   let (bytes, site) = case size of
         RuntimeBytes v => (v, "")
         FixedBytes n => (ci64 n, if ctx.mod.opts.checkedRuntime then "" else

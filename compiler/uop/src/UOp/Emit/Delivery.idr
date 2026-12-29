@@ -141,6 +141,20 @@ writeVerifiedFile path content = do
     Right actual <- fileSize h | Left err => pure (Left err)
     pure (if actual == expected then Right () else Left FileWriteError)
 
+toFileErr : CompileError -> FileError
+toFileErr (FileFailed _ err) = err
+toFileErr _ = FileWriteError
+
+export
+moveVerified : String -> String -> String -> (CompileError -> Build ()) ->
+               (String -> Build (Either CompileError ())) -> Build ()
+moveVerified label src dest onFail verify = do
+  notDir dest onFail
+  Right _ <- liftIO (runCommand ("publish " ++ label) "" ["/bin/mv", "-f", "--", src, dest])
+    | Left err => onFail (ToolFailed err)
+  notDir dest throwE
+  either throwE pure !(verify dest)
+
 atomicPublish : String -> String -> String -> (String -> Build (Either CompileError ())) ->
                 (String -> Build (Either CompileError ())) -> Build ()
 atomicPublish label prefix path write verify = do
@@ -148,42 +162,27 @@ atomicPublish label prefix path write verify = do
   Right rawTmp <- liftIO (runCommand ("allocate temp " ++ label) "" ["mktemp", parentDirOf path ++ "/" ++ prefix ++ ".XXXXXX"])
     | Left err => throwE (ToolFailed err)
   let tmp = trim rawTmp
-      abort : CompileError -> Build a
+      abort : CompileError -> Build ()
       abort err = liftIO (ignore (removeFile tmp)) >> throwE err
-      check : (CompileError -> Build ()) -> String -> Build ()
-      check fail file = either fail pure !(verify file)
   when (tmp == "") (throwE (ArtifactWriteFailed path))
   either abort pure !(write tmp)
-  check abort tmp
-  notDir path abort
-  Right _ <- liftIO (runCommand ("publish " ++ label) "" ["/bin/mv", "-f", "--", tmp, path])
-    | Left err => abort (ToolFailed err)
-  notDir path throwE
-  check throwE path
+  either abort pure !(verify tmp)
+  moveVerified label tmp path abort verify
 
-export
-atomicWriteFile : FileUse -> String -> String -> Build ()
-atomicWriteFile use path content =
-  atomicPublish "output path" ".idris-out" path
+atomicWriteWith : String -> FileUse -> String -> String -> Build ()
+atomicWriteWith prefix use path content =
+  atomicPublish "output path" prefix path
     (\tmp => map (mapFst (FileFailed use)) (liftIO (writeVerifiedFile tmp content)))
     (\_ => pure (Right ()))
 
 export
+atomicWriteFile : FileUse -> String -> String -> Build ()
+atomicWriteFile = atomicWriteWith ".idris-out"
+
+export
 atomicWriteRaw : String -> String -> String -> IO (Either FileError ())
-atomicWriteRaw prefix path content = do
-  Right _ <- runCommand "output path must not be a symlink" "" ["/bin/test", "!", "-L", path] | Left _ => pure (Left FileWriteError)
-  Left _ <- openDir path | Right d => closeDir d >> pure (Left FileWriteError)
-  Right rawTmp <- runCommand "allocate temp output" "" ["mktemp", parentDirOf path ++ "/" ++ prefix ++ ".XXXXXX"]
-    | Left _ => pure (Left FileWriteError)
-  let tmp = trim rawTmp
-  if tmp == "" then pure (Left FileWriteError) else case !(writeVerifiedFile tmp content) of
-    Left err => ignore (removeFile tmp) >> pure (Left err)
-    Right () => do
-      Left _ <- openDir path | Right d => closeDir d >> ignore (removeFile tmp) >> pure (Left FileWriteError)
-      Right _ <- runCommand "publish output" "" ["/bin/mv", "-f", "--", tmp, path]
-        | Left _ => ignore (removeFile tmp) >> pure (Left FileWriteError)
-      Left _ <- openDir path | Right d => closeDir d >> pure (Left FileWriteError)
-      pure (Right ())
+atomicWriteRaw prefix path content =
+  map (mapFst toFileErr) (runEitherT (atomicWriteWith prefix (WriteOutput path) path content))
 
 capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw imports) ->
           (0 canonical : CanonicalCapture hw source) -> Build ()

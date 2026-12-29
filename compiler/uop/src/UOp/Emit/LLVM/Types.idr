@@ -368,9 +368,6 @@ llvmGlobalRef s = "@" ++ llvmIdent s
 -- 3. Conventions, Extern Declarations & Function Signature Summary
 
 public export
-data HelperVis = VisInternal | VisHidden
-
-public export
 data FnLinkage = LinkInternal | LinkHidden | LinkExported
 
 public export
@@ -475,12 +472,15 @@ record ExternDecl where
   dsoLocal : Bool
   cc       : CallConv
 
-||| Single canonical function header formatter shared by definitions and helpers.
+||| Single canonical signature formatter shared by definitions, helpers, and declarations.
+formatSig : HwTarget -> FnLinkage -> Bool -> CallConv -> RetAbi -> String -> List (ParamAbi, String) -> String
+formatSig hw link dso cc ret globalRef ps =
+  showLinkage link dso ++ showCC hw cc ++ formatDeclRet ret ++ " " ++ globalRef
+  ++ "(" ++ fastJoinBy ", " (map (uncurry formatDeclParam) ps) ++ ")"
+
 public export
 formatFnHeader : HwTarget -> FnLinkage -> CallConv -> RetAbi -> String -> List (ParamAbi, String) -> String
-formatFnHeader hw link cc ret globalRef ps =
-  showLinkage link True ++ showCC hw cc ++ formatDeclRet ret ++ " " ++ globalRef
-  ++ "(" ++ fastJoinBy ", " (map (uncurry formatDeclParam) ps) ++ ")"
+formatFnHeader hw link = formatSig hw link True
 
 ||| Number ABI parameters as `%arg0`, `%arg1`, ... for definitions and helpers alike.
 export
@@ -496,11 +496,9 @@ numberAbiParams = go 0
 
 formatExternDecl : HwTarget -> Bool -> Maybe Nat -> ExternDecl -> String
 formatExternDecl hw hidden mGrp d =
-  let link = if hidden then LinkHidden else LinkExported
-      ga   = maybe "" (\g => " #" ++ show g) mGrp
-  in "declare " ++ showLinkage link d.dsoLocal ++ showCC hw d.cc ++ formatDeclRet d.ret
-     ++ " " ++ llvmGlobalRef d.name
-     ++ "(" ++ fastJoinBy ", " (map (\p => formatDeclParam p "") d.params) ++ ")" ++ ga
+  "declare " ++ formatSig hw (if hidden then LinkHidden else LinkExported) d.dsoLocal d.cc d.ret
+                          (llvmGlobalRef d.name) (map (, "") d.params)
+  ++ maybe "" (\g => " #" ++ show g) mGrp
 
 public export
 record FnParamSpec where
@@ -553,29 +551,27 @@ targetBaseFnAttrs opts =
 export
 data FnEmitSig : Type where
   Resolved : FnGraph -> String -> CallConv -> RetAbi -> List FnParamSpec ->
-             FnOptTier -> Bool -> LocalFnAttrs -> String -> FnLinkage -> FnEmitSig
+             FnOptTier -> Bool -> LocalFnAttrs -> FnLinkage -> FnEmitSig
 
 namespace FnEmitSig
   export (.graph) : FnEmitSig -> FnGraph
-  (.graph) (Resolved v _ _ _ _ _ _ _ _ _) = v
+  (.graph) (Resolved v _ _ _ _ _ _ _ _) = v
   export (.globalRef) : FnEmitSig -> String
-  (.globalRef) (Resolved _ v _ _ _ _ _ _ _ _) = v
+  (.globalRef) (Resolved _ v _ _ _ _ _ _ _) = v
   export (.cc) : FnEmitSig -> CallConv
-  (.cc) (Resolved _ _ v _ _ _ _ _ _ _) = v
+  (.cc) (Resolved _ _ v _ _ _ _ _ _) = v
   export (.ret) : FnEmitSig -> RetAbi
-  (.ret) (Resolved _ _ _ v _ _ _ _ _ _) = v
+  (.ret) (Resolved _ _ _ v _ _ _ _ _) = v
   export (.params) : FnEmitSig -> List FnParamSpec
-  (.params) (Resolved _ _ _ _ v _ _ _ _ _) = v
+  (.params) (Resolved _ _ _ _ v _ _ _ _) = v
   export (.optTier) : FnEmitSig -> FnOptTier
-  (.optTier) (Resolved _ _ _ _ _ v _ _ _ _) = v
+  (.optTier) (Resolved _ _ _ _ _ v _ _ _) = v
   export (.noInline) : FnEmitSig -> Bool
-  (.noInline) (Resolved _ _ _ _ _ _ v _ _ _) = v
+  (.noInline) (Resolved _ _ _ _ _ _ v _ _) = v
   export (.localAttrs) : FnEmitSig -> LocalFnAttrs
-  (.localAttrs) (Resolved _ _ _ _ _ _ _ v _ _) = v
-  export (.fnAttrs) : FnEmitSig -> String
-  (.fnAttrs) (Resolved _ _ _ _ _ _ _ _ v _) = v
+  (.localAttrs) (Resolved _ _ _ _ _ _ _ v _) = v
   export (.linkage) : FnEmitSig -> FnLinkage
-  (.linkage) (Resolved _ _ _ _ _ _ _ _ _ v) = v
+  (.linkage) (Resolved _ _ _ _ _ _ _ _ v) = v
 
 export (.retTy) : FnEmitSig -> LlvmTy
 (.retTy) sig = sig.ret.ty
@@ -583,7 +579,8 @@ export (.retTy) : FnEmitSig -> LlvmTy
 export
 sigToExternDecl : FnEmitSig -> ExternDecl
 sigToExternDecl sig =
-  MkExternDecl sig.graph.fnName sig.ret (map (.abi) sig.params) sig.fnAttrs True sig.cc
+  let attrs = fmtAttrs ((True, "nounwind") :: tierFnAttrs sig.optTier sig.noInline ++ localFnAttrList sig.localAttrs)
+  in MkExternDecl sig.graph.fnName sig.ret (map (.abi) sig.params) attrs True sig.cc
 
 -- Hot code calls the overflow entry, so that one also stays out of line.
 roleTier : FrameRole -> (FnOptTier, Bool)
@@ -833,11 +830,11 @@ export
 data ModCtx : (0 s : Type) -> Type where
   MkModCtx : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
              {0 work : Distribution opts image} -> PlanIndex work -> (shard : CguShard) ->
-             (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> HelperVis -> Buffers s -> ModCtx s
+             (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> FnLinkage -> Buffers s -> ModCtx s
 
 export
 hiddenHelpers : ModCtx s -> ModCtx s
-hiddenHelpers (MkModCtx k opts image ix sh atSh _ buf) = MkModCtx k opts image ix sh atSh VisHidden buf
+hiddenHelpers (MkModCtx k opts image ix sh atSh _ buf) = MkModCtx k opts image ix sh atSh LinkHidden buf
 
 buffers : ModCtx s -> Buffers s
 buffers (MkModCtx _ _ _ _ _ _ _ buf) = buf
@@ -1022,9 +1019,8 @@ describeAllFns phys@(MkPhysSumTable sv) opts callConvs linkage (fg :: rest) = do
   paramSpecs <- describeParams opts.target phys fg.params
   let local = computeLocalFnAttrs fg
       (tier, noInl) = roleTier (factAt opts.frameRoles fg.fnId)
-      fnAttrs = fmtAttrs ((True, "nounwind") :: tierFnAttrs tier noInl ++ localFnAttrList local)
       sig = (fg.fnId, Just (Resolved fg (llvmGlobalRef fg.fnName) (factAt callConvs fg.fnId)
-                                     retAbi paramSpecs tier noInl local fnAttrs linkage))
+                                     retAbi paramSpecs tier noInl local linkage))
   (sig ::) <$> describeAllFns phys opts callConvs linkage rest
 
 export
@@ -1104,7 +1100,7 @@ ctxFromPlanIndex kind opts image work ix@(IndexedPlan _ _ _ us st _) shard assig
   attrGroupMapRef <- newSTRef (the (StrMap Nat) smEmpty)
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
-  pure (MkModCtx kind opts image ix shard assigned VisInternal
+  pure (MkModCtx kind opts image ix shard assigned LinkInternal
     (MkBuffers (targetBaseFnAttrs opts) unsized externSeenRef externDecls globals helperFns
       strPoolRef textPoolRef atomPool sumReleaseKnown sumReleaseChildDone releases
       cafGlobals mdPoolRef mdList mDbg attrGroupMapRef attrGroupList uniqueCounterRef errRef scratch))
@@ -1266,10 +1262,7 @@ finishBlocks ctx = renderFnBufST ctx.fb (buffers ctx.mod).errRef
 
 export
 withHelperFnBuf : ModCtx s -> (FnLinkage -> String) -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
-withHelperFnBuf mod@(MkModCtx _ _ _ _ _ _ vis _) mkHeader loc body = do
-  let link = case vis of
-        VisInternal => LinkInternal
-        VisHidden   => LinkHidden
+withHelperFnBuf mod@(MkModCtx _ _ _ _ _ _ link _) mkHeader loc body = do
   ctx <- beginBlocks mod
   body ctx
   ignore (pushSTVec (buffers mod).helperFns ("\n" :: mkHeader link :: !(finishBlocks ctx loc)))

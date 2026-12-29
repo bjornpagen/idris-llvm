@@ -355,7 +355,7 @@ mutual
     block <- ifST (rid == fc.fg.root && returnsToCaller retMode)
       (do entry <- getInsertBlock ctx
           insertST sc.rgnEntryBB rid entry
-          bindFnParams fc.fnSig.params 0 rn.args
+          bindFnParams (snd (numberAbiParams (map (.abi) fc.fnSig.params))) rn.args
           pure entry)
       (do mExist <- ifST (rid == treeRoot && not (returnsToCaller retMode))
                       (lookupST sc.rgnEntryBB rid) (pure Nothing)
@@ -368,12 +368,10 @@ mutual
           pure b)
     setupRegionBlocks fc treeRoot retMode rest ((rn, block) :: acc)
     where
-      bindFnParams : List FnParamSpec -> Nat -> List BlockArg -> ST s ()
-      bindFnParams (spec :: sps) i (a :: ps) = do
-        bindVal fc a.argId (mkReg spec.abi.ty ("%arg" ++ show i))
-        bindFnParams sps (S i) ps
-      bindFnParams [] _ [] = pure ()
-      bindFnParams _ _ _ = recordHelperError fc.emit.mod fc.fg.fnName
+      bindFnParams : List LlvmVal -> List BlockArg -> ST s ()
+      bindFnParams (v :: vs) (a :: ps) = bindVal fc a.argId v >> bindFnParams vs ps
+      bindFnParams [] [] = pure ()
+      bindFnParams _ _ = recordHelperError fc.emit.mod fc.fg.fnName
 
       createRegionPhis : EmitCtx s -> LayoutTable -> STBlock s -> List BlockArg -> List (STPhi s) -> ST s (List (STPhi s))
       createRegionPhis _ _ _ [] acc = pure (reverse acc)
