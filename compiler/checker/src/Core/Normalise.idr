@@ -539,7 +539,7 @@ primValType fc x = maybe (TType fc (MN (known Ktop) 0)) (PrimVal fc . PrT) (prim
 ||| Peel a list of arguments through a normalized function type,
 ||| rejecting any argument applied past a non-Pi type.
 export
-applyPiArgs : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
+applyPiArgs : {auto c : Ref Ctxt Defs} -> {vars : Scope} ->
               FC -> Defs -> Env Term vars -> NF vars -> List (Term vars) ->
               Core (NF vars)
 applyPiArgs _ _ _ ty [] = pure ty

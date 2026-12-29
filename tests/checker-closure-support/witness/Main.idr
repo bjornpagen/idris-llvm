@@ -230,6 +230,8 @@ namespace QttOracle
       if compatible d.reason r && eqTy oty inner
          then check ctx rig env val inner
          else Nothing
+    check _ rig env (Erased _ Placeholder) _ =
+      if isErased rig then Just (zeroUses (length env)) else Nothing
     check ctx rig env tm exp = do
       (got, u) <- synth ctx rig env tm
       if eqTy got exp then Just u else Nothing
@@ -387,7 +389,21 @@ exercise = do
   addNoSolve pId
   removeNoSolve pId
   assertRefusedUnchanged "stale ticket commit" [pId] (commitTicket tStale)
-  -- Acyclic group accepted.
+  -- Duplicate targetId in group delta & ticket group MUST be refused unchanged.
+  Admitted tDup1 <- admitSolution Env.empty pTm (PrimVal EmptyFC (I 21))
+    | Rejected msg => throw (InternalError ("legal dup1 admit failed: " ++ msg))
+  Admitted tDup2 <- admitSolution Env.empty pTm (PrimVal EmptyFC (I 22))
+    | Rejected msg => throw (InternalError ("legal dup2 admit failed: " ++ msg))
+  epDup <- currentEpoch
+  snapDup <- snapshotSolver [pId, qId]
+  case !(validateGroupDelta (MkGroupDelta epDup [ticketDelta tDup1, ticketDelta tDup2])) of
+       Left _ => pure ()
+       Right () => throw (InternalError "duplicate targetId passed validateGroupDelta")
+  case !(commitTicketGroup [] [tDup1, tDup2]) of
+       Left _ => pure ()
+       Right () => throw (InternalError "duplicate targetId passed commitTicketGroup")
+  require "duplicate targetId refusal mutated solver state" (snapDup == !(snapshotSolver [pId, qId]))
+  -- Acyclic group accepted and committed atomically against one base epoch.
   Admitted tP2 <- admitSolution Env.empty pTm qTm
     | Rejected msg => throw (InternalError ("p := q should admit: " ++ msg))
   Admitted tQ2 <- admitSolution Env.empty qTm (PrimVal EmptyFC (I 3))
@@ -397,8 +413,11 @@ exercise = do
   case acycRes of
        Right () => pure ()
        Left err => throw (InternalError ("acyclic group rejected: " ++ err))
-  require "acyclic tP2 commit failed" !(commitTicket tP2)
-  require "acyclic tQ2 commit failed" !(commitTicket tQ2)
+  case !(commitTicketGroup [] [tP2, tQ2]) of
+       Right () => pure ()
+       Left err => throw (InternalError ("acyclic commitTicketGroup failed: " ++ err))
+  require "pId still open after atomic group commit" (not !(isCurrentHole pId))
+  require "qId still open after atomic group commit" (not !(isCurrentHole qId))
 
   -- 6. Incompatible branch usage in PendingCase rejected even at RigW.
   let cName = MN stem 11
@@ -560,6 +579,8 @@ exercise = do
         , ("grid goodEr", linear, 0, goodErBody, erasedIntToInt, True)
         , ("grid delayedOk", linear, 0, delayedCrash, delayedInt, True)
         , ("grid forceBad", linear, 0, TForce EmptyFC LInf delayedCrash, intTy, False)
+        , ("grid placeholderLive", linear, 0, Erased EmptyFC Placeholder, intTy, False)
+        , ("grid placeholderErased", erased, 0, Erased EmptyFC Placeholder, intTy, True)
         ]
   let checkGrid : (String, RigCount, Nat, ClosedTerm, ClosedTerm, Bool) -> Core ()
       checkGrid (lbl, rig, amb, rhs, ty, expected) = do
@@ -626,6 +647,69 @@ exercise = do
   case !(checkProofStratified [Resolved badCallId]) of
        Unstratified _ => pure ()
        Stratified => throw (InternalError "self-applied Type_u : Type_u passed stratification")
+
+  -- 17. Polymorphic obligation discard & all-or-none group commit (A : Type, h : A, admit h := 3).
+  (aTyId, aTyTm) <- newMeta EmptyFC top Env.empty (MN stem 60) (TType EmptyFC (MN stem 61)) (Hole 0 Inference) True
+  (hPolyId, hPolyTm) <- newMeta EmptyFC top Env.empty (MN stem 62) aTyTm (Hole 0 Inference) True
+  snapPolyBefore <- snapshotSolver [aTyId, hPolyId]
+  Admitted tPoly <- admitSolution Env.empty hPolyTm (PrimVal EmptyFC (I 3))
+    | Rejected msg => throw (InternalError ("admit h := 3 on h : ?A should succeed: " ++ msg))
+  discardTicket tPoly
+  snapPolyAfterDiscard <- snapshotSolver [aTyId, hPolyId]
+  require "admit+discard mutated solver state" (snapPolyBefore == snapPolyAfterDiscard)
+  require "aTyId not open after discard" !(isCurrentHole aTyId)
+  require "hPolyId not open after discard" !(isCurrentHole hPolyId)
+  Admitted tPoly2 <- admitSolution Env.empty hPolyTm (PrimVal EmptyFC (I 3))
+    | Rejected msg => throw (InternalError ("re-admit h := 3 on h : ?A failed: " ++ msg))
+  Admitted tAStr <- admitSolution Env.empty aTyTm (PrimVal EmptyFC (PrT StringType))
+    | Rejected msg => throw (InternalError ("admit A := String failed: " ++ msg))
+  snapConflict <- snapshotSolver [aTyId, hPolyId]
+  case !(commitTicketGroup [] [tPoly2, tAStr]) of
+       Left _ => pure ()
+       Right () => throw (InternalError "conflicting group (h := 3, A := String) was accepted")
+  require "conflicting group rollback mutated solver state" (snapConflict == !(snapshotSolver [aTyId, hPolyId]))
+  require "atomic commitTicket tPoly2 failed" !(commitTicket tPoly2)
+  require "aTyId still open after tPoly2 commit" (not !(isCurrentHole aTyId))
+  require "hPolyId still open after tPoly2 commit" (not !(isCurrentHole hPolyId))
+
+  -- 18. Erased placeholders refused at live types and permitted at Rig0.
+  assertThrowsUnchanged "Erased Placeholder at Rig1 Int" []
+    (checkSolutionQTT EmptyFC linear 0 (Erased EmptyFC Placeholder) intTy)
+  assertThrowsUnchanged "Erased Placeholder at RigW Int" []
+    (checkSolutionQTT EmptyFC top 0 (Erased EmptyFC Placeholder) intTy)
+  assertThrowsUnchanged "Erased Impossible at Rig1 Int" []
+    (checkSolutionQTT EmptyFC linear 0 (Erased EmptyFC Impossible) intTy)
+  ignore $ checkSolutionQTT EmptyFC erased 0 (Erased EmptyFC Placeholder) intTy
+
+  -- 19. Mentions through quantity-zero formals never excuse dropped linear vars.
+  let erBoolToInt : ClosedTerm = Bind EmptyFC (MN stem 63) (Pi EmptyFC erased Explicit boolTy) intTy
+      linBoolToInt2 : ClosedTerm = Bind EmptyFC (MN stem 64) (Pi EmptyFC linear Explicit boolTy) intTy
+  (hZeroId, _) <- newMeta EmptyFC linear Env.empty (MN stem 65) erBoolToInt (Hole 1 Inference) True
+  (hLiveId, _) <- newMeta EmptyFC linear Env.empty (MN stem 66) linBoolToInt2 (Hole 1 Inference) True
+  let appZeroHole : ClosedTerm =
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+          (Meta EmptyFC (MN stem 65) hZeroId [Local EmptyFC Nothing 0 First])
+      appLiveHole : ClosedTerm =
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+          (Meta EmptyFC (MN stem 66) hLiveId [Local EmptyFC Nothing 0 First])
+      appErasedCallHole : ClosedTerm =
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+          (App EmptyFC (Ref EmptyFC Func (UN (Basic gName)))
+            (Meta EmptyFC (MN stem 66) hLiveId [Local EmptyFC Nothing 0 First]))
+      appErasedLetHole : ClosedTerm =
+        Bind EmptyFC bx (Lam EmptyFC linear Explicit boolTy)
+          (Bind EmptyFC (MN stem 67)
+            (Let EmptyFC erased (Meta EmptyFC (MN stem 66) hLiveId [Local EmptyFC Nothing 0 First]) intTy)
+            (PrimVal EmptyFC (I 0)))
+  assertThrowsUnchanged "checkSolutionQTT mention via Rig0 hole formal" [hZeroId]
+    (checkSolutionQTT EmptyFC linear 0 appZeroHole linBoolToInt)
+  assertThrowsUnchanged "linearCheck mention via Rig0 hole formal" [hZeroId]
+    (linearCheck EmptyFC linear Env.empty appZeroHole)
+  assertThrowsUnchanged "mention inside Rig0 call argument" [hLiveId]
+    (checkSolutionQTT EmptyFC linear 0 appErasedCallHole linBoolToInt)
+  assertThrowsUnchanged "mention inside Rig0 let binding" [hLiveId]
+    (checkSolutionQTT EmptyFC linear 0 appErasedLetHole linBoolToInt)
+  ignore $ checkSolutionQTT EmptyFC linear 0 appLiveHole linBoolToInt
 
 covering
 main : IO ()
