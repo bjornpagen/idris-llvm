@@ -1109,7 +1109,6 @@ data Ctxt : Type where
 
 ||| A context holding nothing, over the session's table of identifiers and
 ||| what the session found of the modules' files, and of the work it did.
-export
 initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> TimeTracer -> Core Defs
 initDefsWith ids files work
     = do gam <- initCtxt ids work
@@ -1172,7 +1171,6 @@ settledKey files m = lookup m files.numbers >>= \n => join (lookup n.number file
 ||| or a new one. Text becomes an identifier only here, where it enters the
 ||| compiler (a source's tokens, a TTC's names, a name the elaborator makes
 ||| from text); everything after compares identifiers by id.
-export
 internWith : (ids : Ref Interned Idents) -> String -> Core Ident
 internWith ids s
     = do t <- get Interned @{ids}

@@ -25,6 +25,7 @@ import Data.Bits
 import Data.Buffer
 import Data.IOArray
 import Data.IORef
+import System
 
 %default total
 
@@ -197,7 +198,7 @@ hashStringIn buf s = do
                   pure (SameScratch !(hashBufferSlice buf 0 len) len)
           else do let newSz = Prelude.max len (Prelude.max initScratchSize (sz * 2))
                   Just buf' <- newBuffer newSz
-                    | Nothing => pure (SameScratch (avalanche64 fnvOffset) 0)
+                    | Nothing => die "Core.Name.Ident: out of memory growing scratch buffer"
                   setString buf' 0 s
                   pure (GrownScratch !(hashBufferSlice buf' 0 len) len buf')
 
@@ -309,7 +310,9 @@ placeEntry tbl miss h srcBuf off len id = case len <= 0 of
       False =>
         let newCap = Prelude.max need (Prelude.max initArenaSize (tbl.arenaCap * 2)) in
         io_bind (newBuffer newCap) (\mBuf => case mBuf of
-          Nothing => commitSlot tbl miss (MkHashIdent h 0 len id) tbl.arena tbl.arenaCap aOff
+          Nothing => case miss of
+            EmptySlot (MkOpenSlot _) => die "Core.Name.Ident: out of memory growing identifier arena"
+            TableFull => die "Core.Name.Ident: out of memory growing identifier arena"
           Just newArena =>
             io_bind (if aOff > 0 then copyData tbl.arena 0 aOff newArena 0 else pure ()) (\_ =>
               io_bind (copyData srcBuf off len newArena aOff) (\_ =>
@@ -348,7 +351,9 @@ initSessionLimit : Int
 initSessionLimit = 1280
 
 allocBuf : Int -> IO Buffer
-allocBuf sz = case !(newBuffer sz) of { Just b => pure b; Nothing => emptyBuffer }
+allocBuf sz = case !(newBuffer sz) of
+  Just b => pure b
+  Nothing => die "Core.Name.Ident: out of memory allocating session buffer"
 
 seedSession : SessionTable -> Nat -> IO SessionTable
 seedSession tbl Z = pure tbl
