@@ -613,7 +613,8 @@ readTTCAs nestedns loc modNS reexp importAs checked
             VisibilityOnly => pure (loading, ex, [])
             step => do
                traverse_ (addGlobalDef step modNS as) file.definitions
-               resetFirstEntry
+               next <- getNextEntry
+               update Ctxt { gamma->firstEntry := next }
                setNS file.inside
                when nestedns $ setNestedNS file.nested
                case step of
@@ -630,7 +631,7 @@ readTTCAs nestedns loc modNS reexp importAs checked
                     updatePrims file.prims
                  _ => pure ()
 
-               when (not reexp) clearSavedHints
+               when (not reexp) (update Ctxt { saveTypeHints := [], saveAutoHints := [] })
 
                update UST { nextName := file.nextVar }
                pure (loading, ex, file.imports)

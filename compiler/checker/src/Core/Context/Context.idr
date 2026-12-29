@@ -562,6 +562,22 @@ export
 unimportedEntry : Name -> Unimported -> Maybe ContextEntry
 unimportedEntry n u = lookup n u.definitions
 
+||| Exact positive or negative query observation recorded during checking of a
+||| declaration group against one immutable base context.
+public export
+data QueryRead : Type where
+  ReadDefHit      : Name -> (owner : Maybe ModuleIdent) -> (digest : Maybe Digest) -> Visibility -> QueryRead
+  ReadDefMiss     : Name -> QueryRead
+  ReadUserNameSet : UserName -> List Name -> QueryRead
+  ReadVisibleNS   : Namespace -> Bool -> QueryRead
+  ReadTypeHints   : Name -> List Name -> QueryRead
+  ReadAutoHints   : List Name -> QueryRead
+
+public export
+record ReadLedger where
+  constructor MkReadLedger
+  reads : SnocList QueryRead
+
 -- All the GlobalDefs. We can only have one context, because name references
 -- point at locations in here, and if we have more than one the indices won't
 -- match up. So, this isn't polymorphic.
@@ -624,5 +640,8 @@ record Context where
     -- the modules of the session whose files hold each name a user wrote.
     program : SortedMap ModuleIdent ()
     holders : NameMap (List ModuleIdent)
+    -- Optional task-local ledger capturing exact positive and negative reads
+    -- (Nothing in untracked runs so zero allocation occurs).
+    readLog : Maybe (IORef ReadLedger)
 
 %name Context gam

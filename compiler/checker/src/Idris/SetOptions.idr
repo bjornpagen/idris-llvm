@@ -114,7 +114,7 @@ export
 preOptions : {auto c : Ref Ctxt Defs} -> List CLOpt -> Core ()
 preOptions [] = pure ()
 preOptions (NoPrelude :: opts)
-    = do setSession ({ noprelude := True } !getSession)
+    = do updateSession ({ noprelude := True })
          preOptions opts
 preOptions (PkgPath p :: opts)
     = do addPkgDir p anyBounds
@@ -129,14 +129,14 @@ preOptions (OutputDir d :: opts)
     = do setOutputDir (Just d)
          preOptions opts
 preOptions (Timing tm :: opts)
-    = do setLogTimings (fromMaybe 10 tm)
+    = do updateSession ({ logTimings := Just (fromMaybe 10 tm) })
          preOptions opts
 preOptions (IgnoreMissingIPKG :: opts)
-    = do setSession ({ ignoreMissingPkg := True } !getSession)
+    = do updateSession ({ ignoreMissingPkg := True })
          preOptions opts
 preOptions (Logging n :: opts)
-    = do setSession ({ logEnabled := True,
-                       logLevel $= insertLogLevel n } !getSession)
+    = do updateSession ({ logEnabled := True,
+                          logLevel $= insertLogLevel n })
          preOptions opts
 preOptions (WarningsAsErrors :: opts)
     = do updateSession ({ warningsAsErrors := True })

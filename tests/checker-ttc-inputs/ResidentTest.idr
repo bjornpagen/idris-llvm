@@ -517,6 +517,46 @@ main = do
         d2 = MkSolutionDelta ib [ia] [ia] [] False
     Left _ <- validateGroupDelta (MkGroupDelta ep [d1, d2])
       | Right () => coreLift (die "FAIL(resident): two-worker union cycle was admitted!")
+    -- (viii) Positive/negative read ledger & DeclGroupProposal validation
+    let modNS = nsOf [!(intern "ReadTest")]
+        nmMiss = NS modNS (UN (Basic !(intern "ghost")))
+        nmAmb  = UN (Basic !(intern "dupSym"))
+        nmAmb1 = NS modNS nmAmb
+        nmAmb2 = NS (nsOf [!(intern "OtherNS")]) nmAmb
+        nmHintTgt = NS modNS (UN (Basic !(intern "HintTarget")))
+        nmHintVal = NS modNS (UN (Basic !(intern "hintVal")))
+        un = Basic !(intern "dupSym")
+    (_, readsMiss) <- withReadLog (lookupCtxtExact nmMiss (gamma !(get Ctxt)))
+    (_, readsAmb)  <- withReadLog (lookupCtxtName nmAmb (gamma !(get Ctxt)))
+    (_, readsVis)  <- withReadLog (queryVisibleNS (gamma !(get Ctxt)) modNS)
+    (_, readsHint) <- withReadLog (do
+      defsH <- get Ctxt
+      ignore (queryTypeHints defsH nmHintTgt)
+      queryAutoHints defsH)
+    let allReads = readsMiss ++ readsAmb ++ readsVis ++ readsHint
+        dOk1 = MkSolutionDelta ia [] [] [] False
+    -- Unchanged context + acyclic delta MUST pass
+    Right () <- validateDeclGroup (MkDeclGroupProposal ep allReads (Just (MkGroupDelta ep [dOk1])))
+      | Left msg => coreLift (die ("FAIL(resident): unchanged DeclGroupProposal refused: " ++ msg))
+    -- Negative read invalidated after sibling defines `ghost`
+    let mkDummyDef : Name -> GlobalDef
+        mkDummyDef n = newDef EmptyFC n top [] tyNat defaulted None
+    ignore (addDef nmMiss (mkDummyDef nmMiss))
+    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsMiss Nothing)
+      | Right () => coreLift (die "FAIL(resident): invalidated ReadDefMiss was admitted!")
+    -- Overload set read invalidated after sibling adds `dupSym`
+    ignore (addDef nmAmb1 (mkDummyDef nmAmb1))
+    ignore (addDef nmAmb2 (mkDummyDef nmAmb2))
+    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsAmb Nothing)
+      | Right () => coreLift (die "FAIL(resident): invalidated ReadUserNameSet was admitted!")
+    -- Visibility read invalidated after `visibleNS` changes
+    update Ctxt { gamma->visibleNS $= SortedMap.insert modNS () }
+    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsVis Nothing)
+      | Right () => coreLift (die "FAIL(resident): invalidated ReadVisibleNS was admitted!")
+    -- Hint read invalidated after new type/auto hint arrives
+    addHintFor EmptyFC nmHintTgt nmHintVal True False
+    Left _ <- validateDeclGroup (MkDeclGroupProposal ep readsHint Nothing)
+      | Right () => coreLift (die "FAIL(resident): invalidated hint read was admitted!")
     pure ()
 
   -- 9. Release views WITH live sole and shared in-flight waiters -> must reclaim waiters immediately!

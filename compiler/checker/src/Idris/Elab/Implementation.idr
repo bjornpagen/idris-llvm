@@ -208,8 +208,11 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                defs <- get Ctxt
                let hs = openHints defs -- snapshot open hint state
                log "elab.implementation" 10 $ "Open hints: " ++ (show (impName :: nusing))
-               traverse_ (\n => do n' <- checkUnambig vfc n
-                                   addOpenHint n') nusing
+               traverse_ (\n => do
+                 defs <- get Ctxt
+                 [(_, i, _)] <- lookupDefName n (gamma defs)
+                   | ns => ambiguousName vfc n (map fst ns)
+                 update Ctxt { openHints $= insert (Resolved i) () }) nusing
 
                -- Make sure we don't use this name to solve parent constraints
                -- when elaborating the record, or we'll end up in a cycle!
@@ -237,7 +240,9 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
 
                -- If it's a named implementation, add it as a global hint while
                -- elaborating the record and bodies
-               when named $ addOpenHint impName
+               when named $ do
+                 hintn <- toResolvedNames impName
+                 update Ctxt { openHints $= insert hintn () }
 
                -- Update nested names so we elaborate the body in the right
                -- environment
@@ -245,7 +250,7 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                let nest' = { names $= (names' ++) } nest
 
                traverse_ (processDecl [] nest' env) [impFn]
-               unsetFlag vfc impName BlockedHint
+               changeDef vfc impName { flags $= filter (/= BlockedHint) }
 
                setFlag vfc impName TCInline
                -- it's the methods we're interested in, not the implementation
@@ -265,10 +270,10 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
 
                -- inline flag has done its job, and outside the interface
                -- it can hurt, so unset it now
-               unsetFlag vfc impName TCInline
+               changeDef vfc impName { flags $= filter (/= TCInline) }
 
                -- Reset the open hints (remove the named implementation)
-               setOpenHints hs
+               update Ctxt { openHints := hs }
 
     where
     vfc : FC

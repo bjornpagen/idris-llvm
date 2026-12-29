@@ -23,6 +23,8 @@ import Idris.REPL.Common
 import Idris.Syntax.TTC
 import Idris.Pretty
 
+import Data.SortedMap
+
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 
@@ -191,14 +193,14 @@ readModule full loc vis imp as
     = do defs <- get Ctxt
          let False = any (\l => l.ident == imp && l.reexported == vis && l.readAs == as)
                          (allImported defs)
-             | True => when vis (setVisible (miAsNamespace imp))
+             | True => when vis (update Ctxt { gamma->visibleNS $= SortedMap.insert (miAsNamespace imp) () })
          checked <- settledFile defs.files loc imp
          (_, syn, more) <- readTTCAs False {extra = SyntaxInfo} loc imp vis as checked
          extendSyn syn
 
          defs <- get Ctxt
          modNS <- getNS
-         when vis $ setVisible (miAsNamespace imp)
+         when vis $ update Ctxt { gamma->visibleNS $= SortedMap.insert (miAsNamespace imp) () }
          traverse_ (\ mimp =>
                        if reexport mimp || full
                           then readModule full loc (reexport mimp) (path mimp) (nameAs mimp)
@@ -211,7 +213,7 @@ readImport : {auto c : Ref Ctxt Defs} ->
              Bool -> Import -> Core ()
 readImport full imp
     = do readModule full (loc imp) True (path imp) (nameAs imp)
-         addImported imp
+         update Ctxt { imported $= (imp ::) }
 
 prelude : Import
 prelude = MkImport (MkFC (Virtual Interactive) (0, 0) (0, 0)) False
@@ -237,7 +239,7 @@ readAsMain mainIdent source
                                   (MkCheckedFile source InBuild number)
 
          replNS <- getNS
-         replNestedNS <- getNestedNS
+         replNestedNS <- nestedNS <$> get Ctxt
          extendSyn syn
 
          -- Read the main file's top level imported modules, so we have access
@@ -245,7 +247,7 @@ readAsMain mainIdent source
          ustm <- get UST
          traverse_ (\ mimp =>
                        do readModule True emptyFC True (path mimp) (nameAs mimp)
-                          addImported ({ reexport := True } mimp)) more
+                          update Ctxt { imported $= (({ reexport := True } mimp) ::) }) more
 
          -- also load the prelude, if required, so that we have access to it
          -- at the REPL. Read for the session, it records no import: an
@@ -333,8 +335,7 @@ processMod sourceFileName msg sourcebytes origin
         let ns = moduleNS mod
         let allImports = effectiveImports session mod
 
-        setPragmaUses uses
-        setSourceSpelling spelling
+        update Ctxt { pragmaUses := uses, sourceSpelling := spelling }
 
         resetNextVar
         when (ns /= nsAsModuleIdent mainNS) $

@@ -397,13 +397,14 @@ getSearchData defs defaults target u
     = do let gam = gamma defs
          let noHidden = NameMap.null (hidden gam)
          if defaults
-            then do defns <- visibleNames noHidden gam (filter snd (NameMap.toList (autoHints defs)))
+            then do autoHs <- queryAutoHints defs
+                    defns <- visibleNames noHidden gam (filter snd autoHs)
                     pure [(RequireUnique, defns)]
-            else do hs <- case NameMap.lookup !(toFullNames target) (typeHints defs) of
-                               Just hs => filterVisible noHidden gam hs
-                               Nothing => pure []
+            else do tyHs <- queryTypeHints defs !(toFullNames target)
+                    hs <- filterVisible noHidden gam tyHs
                     opens <- visibleNames noHidden gam (NameMap.toList (openHints defs))
-                    autos <- visibleNames noHidden gam (filter (not . snd) (NameMap.toList (autoHints defs)))
+                    autoHs <- queryAutoHints defs
+                    autos <- visibleNames noHidden gam (filter (not . snd) autoHs)
                     let tyPol = if uniqueAuto u then RequireUnique else AllowAmbig
                     pure (filter (isCons . snd)
                                [(RequireUnique, opens),

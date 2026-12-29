@@ -1391,18 +1391,22 @@ interpretPragma fc _ _ (HideFixityPragma fx n) = removeFixity fc fx n
 interpretPragma fc _ _ (UnhidePragma n) = unhide fc n
 interpretPragma _ _ _ (LazyPragma a) = lazyActive a
 interpretPragma _ _ _ (UnboundImplicitsPragma a) = setUnboundImplicits a
-interpretPragma _ _ _ (PrefixRecordProjectionsPragma b) = setPrefixRecordProjections b
+interpretPragma _ _ _ (PrefixRecordProjectionsPragma b) = update Ctxt { options->elabDirectives->prefixRecordProjections := b }
 interpretPragma _ _ _ (NFMetavarThresholdPragma _) = pure ()
 interpretPragma fc _ _ (PairNamesPragma ty fstn sndn) = setPair fc ty fstn sndn
 interpretPragma fc _ _ (RewriteNamePragma eq rw) = setRewrite fc eq rw
-interpretPragma _ _ _ (PrimIntegerPragma n) = setPrimNames { fromIntegerName := Just n }
-interpretPragma _ _ _ (PrimStringPragma n) = setPrimNames { fromStringName := Just n }
-interpretPragma _ _ _ (PrimCharPragma n) = setPrimNames { fromCharName := Just n }
-interpretPragma _ _ _ (PrimDoublePragma n) = setPrimNames { fromDoubleName := Just n }
-interpretPragma _ _ _ (PrimTTImpPragma n) = setPrimNames { fromTTImpName := Just n }
-interpretPragma _ _ _ (PrimNamePragma n) = setPrimNames { fromNameName := Just n }
-interpretPragma _ _ _ (PrimDeclsPragma n) = setPrimNames { fromDeclsName := Just n }
-interpretPragma fc _ _ (OverloadablePragma n) = setNameFlag fc n Overloadable
+interpretPragma _ _ _ (PrimIntegerPragma n) = update Ctxt { options->primnames $= { fromIntegerName := Just n } }
+interpretPragma _ _ _ (PrimStringPragma n) = update Ctxt { options->primnames $= { fromStringName := Just n } }
+interpretPragma _ _ _ (PrimCharPragma n) = update Ctxt { options->primnames $= { fromCharName := Just n } }
+interpretPragma _ _ _ (PrimDoublePragma n) = update Ctxt { options->primnames $= { fromDoubleName := Just n } }
+interpretPragma _ _ _ (PrimTTImpPragma n) = update Ctxt { options->primnames $= { fromTTImpName := Just n } }
+interpretPragma _ _ _ (PrimNamePragma n) = update Ctxt { options->primnames $= { fromNameName := Just n } }
+interpretPragma _ _ _ (PrimDeclsPragma n) = update Ctxt { options->primnames $= { fromDeclsName := Just n } }
+interpretPragma fc _ _ (OverloadablePragma n) = do
+  defs <- get Ctxt
+  [(_, i, _)] <- lookupCtxtName n (gamma defs)
+    | res => ambiguousName fc n (map fst res)
+  setFlag fc (Resolved i) Overloadable
 interpretPragma _ _ _ (ExtensionPragma e) = setExtension e
 interpretPragma _ _ _ (DefaultTotalityPragma tot) = setDefaultTotalityOption tot
 

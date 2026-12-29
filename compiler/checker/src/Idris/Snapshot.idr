@@ -14,6 +14,7 @@ import Core.Trace
 import Core.TTC
 import Core.TT.Binder
 import Core.TT.Term
+import Core.Unify
 import Core.Value
 import Core.UnifyState
 
@@ -1194,3 +1195,37 @@ buildMain entry file others = do
       allRoots = map (\(m, f) => (m, Just f)) ((entry, file) :: others)
   res <- checkSnapshot snap PublishDisk obs noMemoryCache (Just entry) allRoots
   res.reload
+
+------------------------------------------------------------------------------
+-- Group Publication Gate (Reads + Solutions against one base epoch)
+------------------------------------------------------------------------------
+
+||| Candidate declaration-group publication proposal pairing its exact positive
+||| and negative `QueryRead` ledger with an optional `Core.Unify.GroupDelta`.
+public export
+record DeclGroupProposal where
+  constructor MkDeclGroupProposal
+  baseEpoch : Int
+  reads     : List QueryRead
+  solutions : Maybe GroupDelta
+
+||| Validate a candidate declaration group against the current context and
+||| solver epoch without mutating either store or any active read log.
+export
+validateDeclGroup : {auto c : Ref Ctxt Defs} ->
+                    {auto u : Ref UST UState} ->
+                    DeclGroupProposal -> Core (Either String ())
+validateDeclGroup prop = do
+  ep <- currentEpoch
+  if prop.baseEpoch /= ep
+    then pure (Left "Stale declaration group base epoch")
+    else do
+      defs <- get Ctxt
+      Right () <- validateGroupReads defs prop.reads
+        | Left err => pure (Left err)
+      case prop.solutions of
+        Nothing => pure (Right ())
+        Just gd =>
+          if gd.baseEpoch /= prop.baseEpoch
+            then pure (Left "Group delta base epoch differs from proposal base epoch")
+            else validateGroupDelta gd

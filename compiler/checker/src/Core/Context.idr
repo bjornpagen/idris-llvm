@@ -25,6 +25,7 @@ import Data.DPair
 import Data.Either
 import Data.Fin
 import Data.IOArray
+import Data.List
 import Data.List.HasLength
 import Data.SortedMap
 import Data.String
@@ -82,6 +83,7 @@ initCtxtS ids work s
             , reachedVerdicts = empty
             , program = empty
             , holders = empty
+            , readLog = Nothing
             }
 
 initCtxt : Ref Interned Idents -> TimeTracer -> Core Context
@@ -297,6 +299,30 @@ lookupBindingOf ctxt n
                          b <- readBinding ctxt KeepsPrivate entry
                          pure (Just (b, False))
 
+||| Record one positive or negative read into the active task-local ledger, if any.
+recordQuery : Context -> QueryRead -> Core ()
+recordQuery ctxt q = case ctxt.readLog of
+  Nothing  => pure ()
+  Just ref => coreLift (modifyIORef ref { reads $= (:< q) })
+
+||| Run an action with a fresh read ledger, restoring any previous ledger on
+||| both success and failure, and replaying captured reads into any enclosing
+||| ledger so nested/memoized hits contribute every read they skipped.
+export
+withReadLog : {auto c : Ref Ctxt Defs} -> Core a -> Core (a, List QueryRead)
+withReadLog act = do
+  prev <- (.gamma.readLog) <$> get Ctxt
+  ref <- coreLift (newIORef (MkReadLedger [<]))
+  update Ctxt { gamma->readLog := Just ref }
+  res <- catch (Right <$> act) (\e => pure (Left e))
+  update Ctxt { gamma->readLog := prev }
+  captured <- (<>> []) . (.reads) <$> coreLift (readIORef ref)
+  whenJust prev $ \outer =>
+    coreLift (modifyIORef outer { reads $= (<>< captured) })
+  case res of
+    Left err => throw err
+    Right x  => pure (x, captured)
+
 export
 lookupBinding : Name -> (ctx : Context) -> Core (Maybe (Either GlobalDef (FileBinding ctx)))
 lookupBinding n ctx = do
@@ -304,26 +330,52 @@ lookupBinding n ctx = do
                      Resolved _ => Nothing
                      _ => lookup n ctx.reachedVerdicts
   Just (entry, _) <- lookupBindingOf ctx n
-    | Nothing => pure Nothing
+    | Nothing => do
+        recordQuery ctx (ReadDefMiss n)
+        pure Nothing
   let applyVerdict : Either GlobalDef LoadedDef -> Either GlobalDef LoadedDef
       applyVerdict (Left gd) = Left (maybe gd (\tot => { totality->isTerminating := tot } gd) verdict)
       applyVerdict (Right (src, gd)) = Right (src, maybe gd (\tot => { totality->isTerminating := tot } gd) verdict)
       entry' = applyVerdict entry
-      actual = (either id snd entry').fullname
+      gd' = either id snd entry'
+      actual = gd'.fullname
       matches = case n of
         Resolved i => NameMap.lookup actual ctx.resolvedAs == Just i
         _ => actual == n
-  pure (if matches then Just (map HeldHere entry') else Nothing)
+  if matches
+    then do
+      let (owner, dig) = case entry' of
+            Left _            => (Nothing, Nothing)
+            Right ((m, k), _) => (Just m, Just k)
+      recordQuery ctx (ReadDefHit actual owner dig (collapseDefault gd'.visibility))
+      pure (Just (map HeldHere entry'))
+    else do
+      recordQuery ctx (ReadDefMiss n)
+      pure Nothing
 
 export
 lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactWith scope n ctxt
     = case getNameID n ctxt of
-           Just idx => lookupCtxtExactByIdWith scope idx ctxt
-           Nothing => do Just entry <- lookupUnimported n ctxt | Nothing => pure Nothing
-                         def <- decode ctxt KeepsPrivate entry
-                         pure $ returnDef scope (maybe def (\tot => { totality->isTerminating := tot } def)
-                                                          (lookup n ctxt.reachedVerdicts))
+           Just idx => do
+             Just entry <- entryById idx ctxt | Nothing => recordQuery ctxt (ReadDefMiss n) $> Nothing
+             b <- readBinding ctxt (KeepsDecodedAt idx) entry
+             let gd = either id snd b
+                 (owner, dig) = case b of
+                   Left _            => (Nothing, Nothing)
+                   Right ((m, k), _) => (Just m, Just k)
+             recordQuery ctxt (ReadDefHit gd.fullname owner dig (collapseDefault gd.visibility))
+             pure (returnDef scope gd)
+           Nothing => do
+             Just entry <- lookupUnimported n ctxt | Nothing => recordQuery ctxt (ReadDefMiss n) $> Nothing
+             b <- readBinding ctxt KeepsPrivate entry
+             let gd = either id snd b
+                 (owner, dig) = case b of
+                   Left _            => (Nothing, Nothing)
+                   Right ((m, k), _) => (Just m, Just k)
+                 def = maybe gd (\tot => { totality->isTerminating := tot } gd) (lookup n ctxt.reachedVerdicts)
+             recordQuery ctxt (ReadDefHit def.fullname owner dig (collapseDefault def.visibility))
+             pure (returnDef scope def)
 
 export
 lookupCtxtExact : Name -> Context -> Core (Maybe GlobalDef)
@@ -345,9 +397,10 @@ lookupCtxtName' which n ctxt
                               | Nothing => pure []
                          pure [(n, i, res)]
            Just r =>
-              do let Just ps = lookup r (possibles ctxt)
-                      | Nothing => pure []
-                 lookupPossibles IntMap.empty [] ps
+              do let ps = fromMaybe [] (lookup r (possibles ctxt))
+                 res <- lookupPossibles IntMap.empty [] ps
+                 recordQuery ctxt (ReadUserNameSet r (map fst res))
+                 pure res
   where
 
     hlookup : Name -> NameMap () -> Maybe ()
@@ -1367,6 +1420,7 @@ definitionOf fc n
 
 -- What is recorded of a definition there is: it defines nothing, so it is
 -- written past the check of a new one (`addCtxt`), preserving LoadedDef owner.
+export
 changeDef : {auto c : Ref Ctxt Defs} -> FC -> Name -> (GlobalDef -> GlobalDef) -> Core ()
 changeDef fc n change
     = do defs <- get Ctxt
@@ -1539,21 +1593,6 @@ setFlag : {auto c : Ref Ctxt Defs} ->
 setFlag fc n fl = changeDef fc n { flags $= \fs => fl :: filter (/= fl) fs }
 
 export
-setNameFlag : {auto c : Ref Ctxt Defs} ->
-              FC -> Name -> DefFlag -> Core ()
-setNameFlag fc n fl
-    = do defs <- get Ctxt
-         [(n', i, def)] <- lookupCtxtName n (gamma defs)
-              | res => ambiguousName fc n (map fst res)
-         let flags' = fl :: filter (/= fl) (flags def)
-         changeDef fc (Resolved i) { flags := flags' }
-
-export
-unsetFlag : {auto c : Ref Ctxt Defs} ->
-            FC -> Name -> DefFlag -> Core ()
-unsetFlag fc n fl = changeDef fc n { flags $= filter (/= fl) }
-
-export
 hasFlag : {auto c : Ref Ctxt Defs} ->
           FC -> Name -> DefFlag -> Core Bool
 hasFlag fc n fl = pure (fl `elem` flags !(definitionOf fc n))
@@ -1684,19 +1723,85 @@ addLocalHint hintn_in
     = do hintn <- toResolvedNames hintn_in
          update Ctxt { localHints $= insert hintn () }
 
+||| Query namespace visibility while recording the positive or negative read.
 export
-addOpenHint : {auto c : Ref Ctxt Defs} -> Name -> Core ()
-addOpenHint hintn_in
-    = do hintn <- toResolvedNames hintn_in
-         update Ctxt { openHints $= insert hintn () }
+queryVisibleNS : Context -> Namespace -> Core Bool
+queryVisibleNS ctxt ns = do
+  let vis = isJust (SortedMap.lookup ns ctxt.visibleNS)
+  recordQuery ctxt (ReadVisibleNS ns vis)
+  pure vis
 
+||| Query type hints for a resolved target name while recording the exact hint list.
 export
-setOpenHints : {auto c : Ref Ctxt Defs} -> NameMap () -> Core ()
-setOpenHints hs = update Ctxt { openHints := hs }
+queryTypeHints : Defs -> Name -> Core (List (Name, Bool))
+queryTypeHints defs target = do
+  let hs = fromMaybe [] (NameMap.lookup target (typeHints defs))
+  recordQuery defs.gamma (ReadTypeHints target (map fst hs))
+  pure hs
 
+||| Query auto hints while recording the exact set of hint names.
 export
-clearSavedHints : {auto c : Ref Ctxt Defs} -> Core ()
-clearSavedHints = update Ctxt { saveTypeHints := [], saveAutoHints := [] }
+queryAutoHints : Defs -> Core (List (Name, Bool))
+queryAutoHints defs = do
+  let hs = NameMap.toList (autoHints defs)
+  recordQuery defs.gamma (ReadAutoHints (map fst hs))
+  pure hs
+
+||| Validate a list of recorded positive/negative reads against a candidate `Defs`
+||| snapshot (never mutating any active read log).
+export
+validateGroupReads : Defs -> List QueryRead -> Core (Either String ())
+validateGroupReads defs qs = checkAll ({ gamma->readLog := Nothing } defs) qs
+  where
+    sameNameSet : List Name -> List Name -> Bool
+    sameNameSet a b = sort a == sort b
+
+    visibleCandidates : Context -> UserName -> List Name
+    visibleCandidates ctxt r =
+      let ps = fromMaybe [] (lookup r (possibles ctxt))
+      in mapMaybe (\(MkPossibleName _ fulln _) =>
+           if isNothing (lookup fulln (hidden ctxt)) then Just fulln else Nothing) ps
+
+    checkOne : Defs -> QueryRead -> Core (Either String ())
+    checkOne d (ReadDefMiss n) = do
+      Nothing <- lookupCtxtExact n d.gamma
+        | Just _ => pure (Left ("negative read invalidated: " ++ show n ++ " is now defined"))
+      pure (Right ())
+    checkOne d (ReadDefHit n owner dig vis) = do
+      Just entry <- lookupBinding n d.gamma
+        | Nothing => pure (Left ("positive read invalidated: " ++ show n ++ " is missing"))
+      let (curOwner, curDig, curVis) = case entry of
+            Left gd => (Nothing, Nothing, collapseDefault gd.visibility)
+            Right fb => let ((m, k), gd) = fileEntry fb
+                        in (Just m, Just k, collapseDefault gd.visibility)
+      if curOwner == owner && curDig == dig && curVis == vis
+        then pure (Right ())
+        else pure (Left ("positive read invalidated: " ++ show n ++ " changed origin/digest/visibility"))
+    checkOne d (ReadUserNameSet un expected) =
+      let cur = visibleCandidates d.gamma un
+      in if sameNameSet cur expected
+           then pure (Right ())
+           else pure (Left ("overload set read invalidated for " ++ show un))
+    checkOne d (ReadVisibleNS ns expected) =
+      if isJust (SortedMap.lookup ns d.gamma.visibleNS) == expected
+        then pure (Right ())
+        else pure (Left ("visibility read invalidated for namespace " ++ show ns))
+    checkOne d (ReadTypeHints ty expected) =
+      let cur = map fst (fromMaybe [] (NameMap.lookup ty d.typeHints))
+      in if sameNameSet cur expected
+           then pure (Right ())
+           else pure (Left ("type hint read invalidated for " ++ show ty))
+    checkOne d (ReadAutoHints expected) =
+      let cur = NameMap.keys d.autoHints
+      in if sameNameSet cur expected
+           then pure (Right ())
+           else pure (Left ("auto hint read invalidated"))
+
+    checkAll : Defs -> List QueryRead -> Core (Either String ())
+    checkAll _ [] = pure (Right ())
+    checkAll d (q :: rest) = do
+      Right () <- checkOne d q | Left err => pure (Left err)
+      checkAll d rest
 
 -- Set the default namespace for new definitions
 export
@@ -1714,33 +1819,6 @@ export
 getNS : {auto c : Ref Ctxt Defs} ->
         Core Namespace
 getNS = currentNS <$> get Ctxt
-
--- Set the nested namespaces we're allowed to look inside
-export
-getNestedNS : {auto c : Ref Ctxt Defs} ->
-              Core (List Namespace)
-getNestedNS = nestedNS <$> get Ctxt
-
--- Add an import of this module: the module, whether it is re-exported,
--- the namespace it is imported as ("import X as Y" is X as Y; "import
--- public X" is, when re-exported, the same as "import X as [current
--- namespace]"), and where it is written.
-export
-addImported : {auto c : Ref Ctxt Defs} ->
-              Import -> Core ()
-addImported imp = update Ctxt { imported $= (imp ::) }
-
-||| The pragmas this module writes, as its parse kept them.
-export
-setPragmaUses : {auto c : Ref Ctxt Defs} ->
-                List PragmaUse -> Core ()
-setPragmaUses uses = update Ctxt { pragmaUses := uses }
-
-||| What this module's source spells, as its parse kept it.
-export
-setSourceSpelling : {auto c : Ref Ctxt Defs} ->
-                    SourceSpelling -> Core ()
-setSourceSpelling s = update Ctxt { sourceSpelling := s }
 
 -- Resolve after loading all definitions. A later import can fill a hole,
 -- and an unrelated namespace can use the same spelling.
@@ -1800,11 +1878,6 @@ inCurrentNS n
               Nested at inner => NS (currentNS defs) (Nested at (NS (ownNS defs) inner))
               _ => NS (currentNS defs) n
 
-export
-setVisible : {auto c : Ref Ctxt Defs} ->
-             Namespace -> Core ()
-setVisible nspace = update Ctxt { gamma->visibleNS $= SortedMap.insert nspace () }
-
 -- A generated block lives in its file's namespace even when that file
 -- declares Main. Its provenance opens only the block, never the namespace.
 export
@@ -1834,15 +1907,6 @@ getNextEntry
     = do defs <- get Ctxt
          coreLift (readIORef defs.gamma.nextEntry)
 
--- Set the 'first entry' index (i.e. the first entry in the current file)
--- to the place we currently are in the context
-export
-resetFirstEntry : {auto c : Ref Ctxt Defs} ->
-                  Core ()
-resetFirstEntry
-    = do next <- getNextEntry
-         update Ctxt { gamma->firstEntry := next }
-
 export
 getFullName : {auto c : Ref Ctxt Defs} ->
               Name -> Core Name
@@ -1857,10 +1921,6 @@ export
 getPPrint : {auto c : Ref Ctxt Defs} ->
             Core PPrinter
 getPPrint = printing . options <$> get Ctxt
-
-export
-setPPrint : {auto c : Ref Ctxt Defs} -> PPrinter -> Core ()
-setPPrint ppopts = update Ctxt { options->printing := ppopts }
 
 export
 getDirs : {auto c : Ref Ctxt Defs} -> Core Dirs
@@ -1914,25 +1974,12 @@ setExtension : {auto c : Ref Ctxt Defs} -> LangExt -> Core ()
 setExtension e = update Ctxt { options $= setExtension e }
 
 export
-checkUnambig : {auto c : Ref Ctxt Defs} ->
-               FC -> Name -> Core Name
-checkUnambig fc n
-    = do defs <- get Ctxt
-         case !(lookupDefName n (gamma defs)) of
-              [(fulln, i, _)] => pure (Resolved i)
-              ns => ambiguousName fc n (map fst ns)
-
-export
 lazyActive : {auto c : Ref Ctxt Defs} -> Bool -> Core ()
 lazyActive a = update Ctxt { options->elabDirectives->lazyActive := a }
 
 export
 setUnboundImplicits : {auto c : Ref Ctxt Defs} -> Bool -> Core ()
 setUnboundImplicits a = update Ctxt { options->elabDirectives->unboundImplicits := a }
-
-export
-setPrefixRecordProjections : {auto c : Ref Ctxt Defs} -> Bool -> Core ()
-setPrefixRecordProjections b = update Ctxt { options->elabDirectives->prefixRecordProjections := b }
 
 export
 setDefaultTotalityOption : {auto c : Ref Ctxt Defs} ->
@@ -1959,6 +2006,13 @@ getDefaultTotalityOption : {auto c : Ref Ctxt Defs} ->
                            Core TotalReq
 getDefaultTotalityOption = totality . elabDirectives . options <$> get Ctxt
 
+checkUnambig : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core Name
+checkUnambig fc n = do
+  defs <- get Ctxt
+  case !(lookupDefName n (gamma defs)) of
+    [(_, i, _)] => pure (Resolved i)
+    ns => ambiguousName fc n (map fst ns)
+
 export
 setPair : {auto c : Ref Ctxt Defs} ->
           FC -> (pairType : Name) -> (fstn : Name) -> (sndn : Name) ->
@@ -1978,10 +2032,6 @@ setRewrite fc eq rw
          update Ctxt { options $= setRewrite eq' rw' }
 
 -- Don't check for ambiguity here; they're all meant to be overloadable
-export
-setPrimNames : {auto c : Ref Ctxt Defs} -> (PrimNames -> PrimNames) -> Core ()
-setPrimNames change = update Ctxt { options->primnames $= change }
-
 -- Checking special names from Options
 
 export
@@ -2052,23 +2102,15 @@ withLogLevel l comp = do
   pure r
 
 export
-setLogTimings : {auto c : Ref Ctxt Defs} -> Nat -> Core ()
-setLogTimings n = update Ctxt { options->session->logTimings := Just n }
-
-export
 getSession : {auto c : Ref Ctxt Defs} ->
              Core Session
 getSession = session . options <$> get Ctxt
-
-export
-setSession : {auto c : Ref Ctxt Defs} -> Session -> Core ()
-setSession sopts = update Ctxt { options->session := sopts }
 
 %inline
 export
 updateSession : {auto c : Ref Ctxt Defs} ->
                 (Session -> Session) -> Core ()
-updateSession f = setSession (f !getSession)
+updateSession f = update Ctxt { options->session $= f }
 
 export
 recordWarning : {auto c : Ref Ctxt Defs} -> Warning -> Core ()

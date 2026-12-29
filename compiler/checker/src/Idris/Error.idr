@@ -602,14 +602,14 @@ mutual
       = atLoc fc (reflow "Ambiguous name" <++> prettyList ns)
   perrorRaw (AmbiguousElab fc env ts_in)
       = do pp <- getPPrint
-           setPPrint ({ fullNamespace := True } pp)
+           update Ctxt { options->printing := { fullNamespace := True } pp }
            catch (do ts_show <- traverse (\(gam, t) => withCtxt gam (pshow env t)) ts_in
                      let res = vsep [ reflow "Ambiguous elaboration. Possible results" <+> colon
                                     , indent 4 (vsep ts_show)
                                     ] <+> line <+> !(ploc fc)
-                     setPPrint pp
+                     update Ctxt { options->printing := pp }
                      pure res)
-                 (\err => do setPPrint pp
+                 (\err => do update Ctxt { options->printing := pp }
                              throw err)
   perrorRaw (AmbiguousSearch fc env tgt ts)
       = pure $ vsep [ reflow "Multiple solutions found in search of" <+> colon
