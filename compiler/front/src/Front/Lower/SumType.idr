@@ -551,18 +551,43 @@ lookupIONewtypeCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState 
                      Name -> Core (Maybe IONewtypeSpec)
 lookupIONewtypeCon = lookupDConSpec lookupIONewtypeTy (.dconName) (S . (.numParams))
 
+||| Unified view of a receipt (`MkIORes`, `ReceiptSpec`) or action wrapper
+||| (`MkIO`, `IONewtypeSpec`) constructor.
+public export
+record WrapperView where
+  constructor MkWrapperView
+  wvMatches      : Name -> Bool
+  wvDConArity    : Nat
+  wvNumParams    : Nat
+  wvValIdx       : Nat
+  wvTokIdx       : Maybe Nat
+  wvParams       : List (Nat, Nat)
+  wvTokenCond    : UnitTokenCond
+  wvIsUserAction : Bool
+  wvIsBuiltin    : Bool
+
+public export
+lookupWrapperCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
+                   Name -> Core (Maybe WrapperView)
+lookupWrapperCon rawD = do
+  fullD <- toFullNames rawD
+  case classifyDataCon fullD of
+    Just DCMkIORes => pure (Just (MkWrapperView (\n => classifyTyConName n == Just STIORes) 3 1 1 (Just 2) [(0, 0)] TokAlwaysUnit False True))
+    Just DCMkIO    => pure (Just (MkWrapperView (\n => classifyTyConName n == Just STIO) 2 1 1 Nothing [(0, 0)] TokAlwaysUnit False True))
+    _ => case !(lookupReceiptCon fullD) of
+      Just r  => pure (Just (MkWrapperView (== r.tyConName) r.dconArity r.numParams r.valIdx (Just r.tokIdx) r.paramBinds r.tokenCond False False))
+      Nothing => map (\a => MkWrapperView (== a.tyConName) (S a.numParams) a.numParams a.fieldIdx Nothing a.paramBinds a.tokenCond True False)
+                     <$> lookupIONewtypeCon fullD
+
 ||| Unwrap a `MkIO` or certified `IONewtypeSpec` constructor application, returning
 ||| its inner action term and optional parameter-index condition.
 public export
 unwrapIOCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} ->
               {0 vs : Scope} -> Name -> List (Term vs) -> Core (Maybe (Term vs, UnitTokenCond))
 unwrapIOCon dn dArgs = do
-  fullD <- toFullNames dn
-  case (classifyDataCon fullD, dArgs) of
-    (Just DCMkIO, [_, fnTm]) => pure (Just (fnTm, TokAlwaysUnit))
-    _ => do
-      Just spec <- lookupIONewtypeCon fullD | Nothing => pure Nothing
-      pure (if length dArgs == S spec.numParams then map (, spec.tokenCond) (getAt spec.fieldIdx dArgs) else Nothing)
+  Just wv <- lookupWrapperCon dn | Nothing => pure Nothing
+  Nothing <- pure wv.wvTokIdx | _ => pure Nothing
+  pure (if length dArgs == wv.wvDConArity then map (, wv.wvTokenCond) (getAt wv.wvValIdx dArgs) else Nothing)
 
 ||| If `rawTy` is a unit-state action (`PrimIO a`, `IO a`, `(1 st : ()) -> UnitReceipt a`,
 ||| or an instantiated `IONewtypeSpec` whose state parameter normalizes to unit),

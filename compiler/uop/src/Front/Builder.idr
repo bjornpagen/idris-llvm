@@ -3472,108 +3472,9 @@ public export
 closedNatVal : ClosedTerm -> Maybe Nat
 closedNatVal tm = cast <$> evalClosedNat tm
 
--- Pure, total constructor-specialization helpers local to `Builder`
--- (zero fuel, zero `Core.Normalise`, zero caller-chosen layout evidence).
-
-||| Extract the positional erased-binder mask directly from a constructor's
-||| `Pi` telescope (`isErased rig` for each `Pi` binder in source order).
-public export
-ctorErasedMask : Term vs -> List Bool
-ctorErasedMask (Bind _ _ (Pi _ rig _ _) sc) = isErased rig :: ctorErasedMask sc
-ctorErasedMask _ = []
-
-||| Extract the rigid head descriptor of an application spine (`TyCon` or `DataCon`).
-spineHeadDesc : Term vs -> Maybe (Either (Name, Nat) (Name, Int, Nat))
-spineHeadDesc (As _ _ _ p)            = spineHeadDesc p
-spineHeadDesc (App _ f _)             = spineHeadDesc f
-spineHeadDesc (Ref _ (TyCon a) n)     = Just (Left (n, a))
-spineHeadDesc (Ref _ (DataCon i a) n) = Just (Right (n, i, a))
-spineHeadDesc _                       = Nothing
-
-data Heads = SameHeads | DistinctHeads | OpenHeads
-
-headsOf : Term vs -> Term ws -> Heads
-headsOf f g = case (spineHeadDesc f, spineHeadDesc g) of
-  (Just p, Just q) => if p == q then SameHeads else DistinctHeads
-  _ => OpenHeads
-
--- Supplying a lambda's arguments preserves a rigid result head. An
--- unknown family, even under a binder, establishes no contradiction.
-export
-appliedFamily : Term vs -> Maybe Name
-appliedFamily (Bind _ _ (Lam {}) sc) = appliedFamily sc
-appliedFamily tm = case spineHeadDesc tm of
-  Just (Left (n, _)) => Just n
-  _ => Nothing
-
-primitiveClash : PrimType -> Term vs -> Bool
-primitiveClash c t = case spineHeadDesc t of
-  Just (Left (n, _)) => isConstantType n /= Just c
-  Just (Right _) => True
-  Nothing => False
-
-natLitConflict : Integer -> Term ws -> Bool
-natLitConflict n (As _ _ _ p) = natLitConflict n p
-natLitConflict n (PrimVal _ (BI m)) = n /= m
-natLitConflict n (Ref _ (DataCon _ _) vn) =
-  if n < 0 then False
-  else case classifyDataCon vn of
-    Just DCZ => n /= 0
-    Just DCS => True
-    _        => False
-natLitConflict n (App _ (Ref _ (DataCon _ _) vn) vArg) =
-  if n < 0 then False
-  else case classifyDataCon vn of
-    Just DCS => if n == 0 then True else natLitConflict (n - 1) vArg
-    _        => False
-natLitConflict _ _ = False
-
--- A syntactic clash can require a layout reduction without proving a GADT
--- arm dead. Only matching rigid heads license decomposition for exclusion.
-data ClashUse = RequireReplay | ExcludeConstructor
-
-clash : ClashUse -> Term vs -> Term ws -> Bool
-clash d (As _ _ _ p) val = clash d p val
-clash d pat (As _ _ _ v) = clash d pat v
-clash _ (Erased _ _) _ = False
-clash _ _ (Erased _ _) = False
-clash d (TDelayed _ r a) (TDelayed _ s b) = r == s && clash d a b
-clash d (Bind _ _ (Pi _ _ _ a) b) (Bind _ _ (Pi _ _ _ c) e) = clash d a c || clash d b e
-clash _ (Bind _ _ (Pi {}) _) (Ref _ (DataCon _ _) _) = True
-clash _ (Bind _ _ (Pi {}) _) (PrimVal {}) = True
-clash _ (Bind _ _ (Pi {}) _) (TType {}) = True
-clash RequireReplay (Bind _ _ (Lam {}) _) (Ref _ (TyCon _) _) = True
-clash ExcludeConstructor (Bind _ _ (Lam {}) sc) (Ref _ (TyCon _) n) = maybe False (/= n) (appliedFamily sc)
-clash ExcludeConstructor (Ref _ (TyCon _) n) (Bind _ _ (Lam {}) sc) = maybe False (/= n) (appliedFamily sc)
-clash _ (Bind _ _ (Lam {}) _) (PrimVal {}) = True
-clash d (App _ f a) (App _ g b) = case headsOf f g of
-  DistinctHeads => True
-  OpenHeads => case d of
-    ExcludeConstructor => False
-    RequireReplay => clash d f g || clash d a b
-  SameHeads => clash d f g || clash d a b
-clash d (App _ (Ref _ (DataCon _ _) pn) pArg) (PrimVal _ (BI n)) =
-  if n < 0 then False
-  else case classifyDataCon pn of
-    Just DCS => if n == 0 then True else clash {ws = []} d pArg (PrimVal EmptyFC (BI (n - 1)))
-    _        => False
-clash _ (PrimVal _ (BI n)) val = natLitConflict n val
-clash _ (PrimVal _ (Db _)) (PrimVal _ (Db _)) = False
-clash _ (PrimVal _ c1) (PrimVal _ c2) = c1 /= c2
-clash _ (Ref _ (DataCon _ _) _) (Bind _ _ (Pi {}) _) = True
-clash _ (TType {}) (PrimVal _ (PrT _)) = True
-clash _ (PrimVal _ (PrT _)) (TType {}) = True
-clash _ (PrimVal _ (PrT c)) t = primitiveClash c t
-clash _ t (PrimVal _ (PrT c)) = primitiveClash c t
-clash _ (Ref _ (TyCon _) _) (PrimVal {}) = True
-clash _ (PrimVal {}) (Ref _ (TyCon _) _) = True
-clash _ (TType {}) (Ref _ (DataCon _ _) _) = True
-clash _ (Ref _ (DataCon _ _) _) (TType {}) = True
-clash _ p v = case headsOf p v of DistinctHeads => True; _ => False
-
-public export
-rigidConflict : Term vs -> Term ws -> Bool
-rigidConflict = clash ExcludeConstructor
+-- Pure, total constructor-specialization helpers (`ctorErasedMask`,
+-- `appliedFamily`, `rigidConflict`, `instCtorEqWitnesses`) live in
+-- `Front.Lower.Unify`.
 
 ||| Both the layout producer and its field evidence check arity even for phantom handle arguments.
 public export
@@ -3632,28 +3533,6 @@ isNonErasedBound bMap pos = case IntMap.lookup (cast pos) bMap of
   Just (Erased _ _) => False
   Just _            => True
   Nothing           => False
-
-||| Extract `Equal lhs rhs` field types structurally from a constructor's `Pi`
-||| telescope, closing earlier binder references via `bMap`.
-public export
-instCtorEqWitnesses : IntMap ClosedTerm -> ClosedTerm -> List (ClosedTerm, ClosedTerm)
-instCtorEqWitnesses bMap = go 0 []
-  where
-    witness : SubstEnv vs [] -> Term vs -> Maybe (ClosedTerm, ClosedTerm)
-    witness sub (App _ (App _ h lhs) rhs) = do
-      (Ref _ nt (NS ns n), args) <- pure (unwindApp h) | _ => Nothing
-      guard (ns == builtinNS && elem n [knownUN KEqual, knownUN KHomoEq, knownUN KHeteroEq])
-      guard (case nt of TyCon _ => True; Func => True; _ => False)
-      guard (case args of [_] => True; [_, _] => True; _ => False)
-      Just (instantiateAll sub lhs, instantiateAll sub rhs)
-    witness _ _ = Nothing
-
-    go : Nat -> SubstEnv vs [] -> Term vs -> List (ClosedTerm, ClosedTerm)
-    go pos sub (Bind _ _ (Pi _ rig _ dom) sc) =
-      let v = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap)
-          rest = go (S pos) (v :: sub) sc
-      in if isErased rig then rest else maybe rest (:: rest) (witness sub dom)
-    go _ _ _ = []
 
 ||| Pairwise distinctness check for declaration constructor names.
 public export

@@ -601,30 +601,30 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
     Just DCFZ      => lowerFZ args
     Just DCS       => case args of [nTm] => succOf nTm; _ => partialCtor
     Just DCFS      => case args of [kTm, nTm] => lowerFS kTm nTm; _ => partialCtor
-    Just DCMkIORes => case args of
-      [_, value, world] => lowerWithIOVect cb fc lenv [(value, expTy)] [world] expTy
-                             (\xs, done => Right (head xs, done)) b0
-      _ => partialCtor
-    Just DCMkIO    => case args of [_, fnTm] => lowerExprU cb fc lenv fnTm expTy b0; _ => partialCtor
-    _ => case !(lookupReceiptCon fullN) of
-      Just rspec =>
-        if length args == rspec.dconArity
-          then if !(condHoldsForDConArgs rspec.tokenCond (AtCall lenv) args)
-                 then case (getAt rspec.valIdx args, getAt rspec.tokIdx args) of
-                        (Just valTm, Just tokTm) =>
-                          if rspec.valIdx < rspec.tokIdx
-                            then lowerWithIOVect cb fc lenv [(valTm, expTy)] [tokTm] expTy
-                                   (\xs, done => Right (head xs, done)) b0
-                            else bindL (lowerExprU cb fc lenv tokTm TUnit b0) $ \(_, b1) =>
-                                   lowerExprU cb fc lenv valTm expTy b1
-                        _ => partialCtor
-                 else lowerSumCtor Nothing
-          else partialCtor
-      Nothing => case !(unwrapIOCon fullN args) of
-        Just (fnTm, cond) => if !(condHoldsForDConArgs cond (AtCall lenv) args) then lowerExprU cb fc lenv fnTm expTy b0 else lowerSumCtor Nothing
-        Nothing => case !(lookupSequenceCtor fullN) of
-          Left rej => failE (refuseSequenceRep fc rej)
-          Right projection => lowerSumCtor projection
+    _ => case !(lookupWrapperCon fullN) of
+      Just wv => case wv.wvTokIdx of
+        Just tokIdx =>
+          if length args == wv.wvDConArity
+            then if !(condHoldsForDConArgs wv.wvTokenCond (AtCall lenv) args)
+                   then case (getAt wv.wvValIdx args, getAt tokIdx args) of
+                          (Just valTm, Just tokTm) =>
+                            if wv.wvValIdx < tokIdx
+                              then lowerWithIOVect cb fc lenv [(valTm, expTy)] [tokTm] expTy
+                                     (\xs, done => Right (head xs, done)) b0
+                              else bindL (lowerExprU cb fc lenv tokTm TUnit b0) $ \(_, b1) =>
+                                     lowerExprU cb fc lenv valTm expTy b1
+                          _ => partialCtor
+                   else lowerSumCtor Nothing
+            else partialCtor
+        Nothing => case (length args == wv.wvDConArity, getAt wv.wvValIdx args) of
+          (True, Just fnTm) =>
+            if !(condHoldsForDConArgs wv.wvTokenCond (AtCall lenv) args)
+              then lowerExprU cb fc lenv fnTm expTy b0
+              else partialCtor
+          _ => if wv.wvIsBuiltin then partialCtor else lowerSumCtor Nothing
+      Nothing => case !(lookupSequenceCtor fullN) of
+        Left rej => failE (refuseSequenceRep fc rej)
+        Right projection => lowerSumCtor projection
   where
     emitDirectSumCtor : SumInfo -> Maybe (CtorProjection fullN) -> Core (Either FrontErr (UOpId, FnBuilder))
     emitDirectSumCtor sinfo projection = do

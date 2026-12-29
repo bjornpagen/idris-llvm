@@ -19,6 +19,7 @@ import Data.Maybe
 import Data.SortedMap
 import Data.String
 import Front.Prims.Types
+import Libraries.Data.IntMap
 import Libraries.Data.NatSet
 
 %default total
@@ -294,37 +295,66 @@ injectiveEqualities ts =
         Nothing => []
       _ => []
 
-||| Extract `Equal lhs rhs` field types from a constructor's Pi telescope,
-||| expressing references to earlier constructor binders `j` as `Ref Bound (MN Kx j)`.
-public export covering
-ctorEqWitnesses : ClosedTerm -> List (ClosedTerm, ClosedTerm)
-ctorEqWitnesses = go 0
-  where
-    closeEarlier : Nat -> Term vs -> Maybe ClosedTerm
-    closeEarlier d (Local _ _ k _) = (\p => Ref EmptyFC Bound (MN (known Kx) (cast p))) <$> binderPos d k
-    closeEarlier _ (Ref fc nt n) = Just (Ref fc nt n)
-    closeEarlier d (App fc f a) = [| App (pure fc) (closeEarlier d f) (closeEarlier d a) |]
-    closeEarlier d (As fc u a p) = [| As (pure fc) (pure u) (closeEarlier d a) (closeEarlier d p) |]
-    closeEarlier _ (Erased fc Placeholder) = Just (Erased fc Placeholder)
-    closeEarlier _ (Erased fc Impossible) = Just (Erased fc Impossible)
-    closeEarlier _ (PrimVal fc c) = Just (PrimVal fc c)
-    closeEarlier _ (TType fc u) = Just (TType fc u)
-    closeEarlier d (TDelayed fc r t) = TDelayed fc r <$> closeEarlier d t
-    closeEarlier _ _ = Nothing
+||| Extract `Equal lhs rhs` field types structurally from a constructor's `Pi`
+||| telescope, closing earlier binder references either neutrally (`MN Kx pos`,
+||| preserving `Nothing` on binders/delays/metas/dotted terms) or via an
+||| instantiated substitution `σ`.
+public export
+data CloseMode = CloseNeutral | CloseSubst (IntMap ClosedTerm)
 
-    witness : Nat -> Term vs -> Maybe (ClosedTerm, ClosedTerm)
-    witness d (App _ (App _ h lhs) rhs) = do
+closeNeutral : Nat -> Term vs -> Maybe ClosedTerm
+closeNeutral d (Local _ _ k _) = (\p => Ref EmptyFC Bound (MN (known Kx) (cast p))) <$> binderPos d k
+closeNeutral _ (Ref fc nt n) = Just (Ref fc nt n)
+closeNeutral d (App fc f a) = [| App (pure fc) (closeNeutral d f) (closeNeutral d a) |]
+closeNeutral d (As fc u a p) = [| As (pure fc) (pure u) (closeNeutral d a) (closeNeutral d p) |]
+closeNeutral _ (Erased fc Placeholder) = Just (Erased fc Placeholder)
+closeNeutral _ (Erased fc Impossible) = Just (Erased fc Impossible)
+closeNeutral _ (PrimVal fc c) = Just (PrimVal fc c)
+closeNeutral _ (TType fc u) = Just (TType fc u)
+closeNeutral d (TDelayed fc r t) = TDelayed fc r <$> closeNeutral d t
+closeNeutral _ _ = Nothing
+
+public export
+ctorEqWitnessesWith : (skipErased : Bool) -> CloseMode -> ClosedTerm -> List (ClosedTerm, ClosedTerm)
+ctorEqWitnessesWith skipErased mode = go 0 []
+  where
+    closePair : Nat -> SubstEnv vs [] -> Term vs -> Term vs -> Maybe (ClosedTerm, ClosedTerm)
+    closePair d σ@_ lhs rhs = case mode of
+      CloseNeutral => [| MkPair (closeNeutral d lhs) (closeNeutral d rhs) |]
+      CloseSubst _ => Just (instantiateAll σ lhs, instantiateAll σ rhs)
+
+    witness : Nat -> SubstEnv vs [] -> Term vs -> Maybe (ClosedTerm, ClosedTerm)
+    witness d σ@_ (App _ (App _ h lhs) rhs) = do
       (Ref _ nt (NS ns n), args) <- pure (unwindApp h) | _ => Nothing
       guard (ns == builtinNS && elem n [knownUN KEqual, knownUN KHomoEq, knownUN KHeteroEq])
       guard (case nt of TyCon _ => True; Func => True; _ => False)
       guard (case args of [_] => True; [_, _] => True; _ => False)
-      [| MkPair (closeEarlier d lhs) (closeEarlier d rhs) |]
-    witness _ _ = Nothing
+      closePair d σ lhs rhs
+    witness _ _ _ = Nothing
 
-    go : Nat -> Term vs -> List (ClosedTerm, ClosedTerm)
-    go pos (Bind _ _ (Pi _ _ _ dom) sc) =
-      let rest = go (S pos) sc in maybe rest (:: rest) (witness pos dom)
-    go _ _ = []
+    go : Nat -> SubstEnv vs [] -> Term vs -> List (ClosedTerm, ClosedTerm)
+    go pos σ@_ (Bind _ _ (Pi _ rig _ dom) sc) =
+      let v = case mode of
+                CloseNeutral => Erased EmptyFC Placeholder
+                CloseSubst bMap => fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap)
+          rest = go (S pos) (v :: σ) sc
+      in if skipErased && isErased rig then rest else maybe rest (:: rest) (witness pos σ dom)
+    go _ _ _ = []
+
+public export
+ctorEqWitnesses : ClosedTerm -> List (ClosedTerm, ClosedTerm)
+ctorEqWitnesses = ctorEqWitnessesWith False CloseNeutral
+
+public export
+instCtorEqWitnesses : IntMap ClosedTerm -> ClosedTerm -> List (ClosedTerm, ClosedTerm)
+instCtorEqWitnesses bMap = ctorEqWitnessesWith True (CloseSubst bMap)
+
+||| Extract the positional erased-binder mask directly from a constructor's
+||| `Pi` telescope (`isErased rig` for each `Pi` binder in source order).
+public export
+ctorErasedMask : Term vs -> List Bool
+ctorErasedMask (Bind _ _ (Pi _ rig _ _) sc) = isErased rig :: ctorErasedMask sc
+ctorErasedMask _ = []
 
 ||| Compare a `Nat` constructor (`Z`/`S`) against a nonnegative integer literal.
 public export
@@ -343,51 +373,124 @@ bare t = case stripWrap t of
   App _ (Ref _ Func f) n@(PrimVal _ (BI i)) => case naturalOperationNamed f of Just OfInteger => if i >= 0 then n else t; _ => t
   u => u
 
+||| Extract the rigid head descriptor of an application spine (`TyCon` or `DataCon`).
+spineHeadDesc : Term vs -> Maybe (Either (Name, Nat) (Name, Int, Nat))
+spineHeadDesc (As _ _ _ p)            = spineHeadDesc p
+spineHeadDesc (App _ f _)             = spineHeadDesc f
+spineHeadDesc (Ref _ (TyCon a) n)     = Just (Left (n, a))
+spineHeadDesc (Ref _ (DataCon i a) n) = Just (Right (n, i, a))
+spineHeadDesc _                       = Nothing
+
+data Heads = SameHeads | DistinctHeads | OpenHeads
+
+headsOf : Term vs -> Term ws -> Heads
+headsOf f g = case (spineHeadDesc f, spineHeadDesc g) of
+  (Just p, Just q) => if p == q then SameHeads else DistinctHeads
+  _ => OpenHeads
+
+-- Supplying a lambda's arguments preserves a rigid result head. An
+-- unknown family, even under a binder, establishes no contradiction.
+public export
+appliedFamily : Term vs -> Maybe Name
+appliedFamily (Bind _ _ (Lam {}) sc) = appliedFamily sc
+appliedFamily tm = case spineHeadDesc tm of
+  Just (Left (n, _)) => Just n
+  _ => Nothing
+
+primitiveClash : PrimType -> Term vs -> Bool
+primitiveClash _ (Bind _ _ (Pi {}) _) = True
+primitiveClash c t = case spineHeadDesc t of
+  Just (Left (n, _)) => isConstantType n /= Just c
+  Just (Right _) => True
+  Nothing => False
+
+natLitConflict : Integer -> Term ws -> Bool
+natLitConflict n (As _ _ _ p) = natLitConflict n p
+natLitConflict n (App _ (Ref _ Func f) (PrimVal _ (BI m))) =
+  case naturalOperationNamed f of
+    Just OfInteger => if m >= 0 then n /= m else False
+    _              => False
+natLitConflict n (PrimVal _ (BI m)) = n /= m
+natLitConflict n (Ref _ (DataCon _ _) vn) =
+  if n < 0 then False
+  else case classifyDataCon vn of
+    Just DCZ => n /= 0
+    Just DCS => True
+    _        => False
+natLitConflict n (App _ (Ref _ (DataCon _ _) vn) vArg) =
+  if n < 0 then False
+  else case classifyDataCon vn of
+    Just DCS => if n == 0 then True else natLitConflict (n - 1) vArg
+    _        => False
+natLitConflict _ _ = False
+
+-- A rigid contradiction under `ExcludeConstructor` licenses dropping a GADT
+-- branch; `Compat` additionally peels `OfInteger`, compares `Local` indices,
+-- compares `Lam` bodies, ignores `TDelayed` reason differences, and treats
+-- `TDelayed` vs `TyCon` and unequal spine lengths as conflicting.
+public export
+data ClashMode = ExcludeConstructor | Compat
+
+public export
+conflict : {0 vs, ws : Scope} -> ClashMode -> Term vs -> Term ws -> Bool
+conflict d (As _ _ _ p) val = conflict d p val
+conflict d pat (As _ _ _ v) = conflict d pat v
+conflict Compat (App _ (Ref _ Func f) n@(PrimVal _ (BI i))) val =
+  case naturalOperationNamed f of
+    Just OfInteger => if i >= 0 then conflict Compat n val else False
+    _              => False
+conflict Compat pat (App _ (Ref _ Func f) n@(PrimVal _ (BI i))) =
+  case naturalOperationNamed f of
+    Just OfInteger => if i >= 0 then conflict Compat pat n else False
+    _              => False
+conflict _ (Erased _ _) _ = False
+conflict _ _ (Erased _ _) = False
+conflict ExcludeConstructor (TDelayed _ r a) (TDelayed _ s b) = r == s && conflict ExcludeConstructor a b
+conflict Compat             (TDelayed _ _ a) (TDelayed _ _ b) = conflict Compat a b
+conflict Compat             (TDelayed {})    (Ref _ (TyCon _) _) = True
+conflict Compat             (Ref _ (TyCon _) _) (TDelayed {})    = True
+conflict d (Bind _ _ (Pi _ _ _ a) b) (Bind _ _ (Pi _ _ _ c) e) = conflict d a c || conflict d b e
+conflict _ (Bind _ _ (Pi {}) _) (Ref _ (DataCon _ _) _) = True
+conflict _ (Ref _ (DataCon _ _) _) (Bind _ _ (Pi {}) _) = True
+conflict _ (Bind _ _ (Pi {}) _) (PrimVal {}) = True
+conflict _ (PrimVal {}) (Bind _ _ (Pi {}) _) = True
+conflict ExcludeConstructor (Bind _ _ (Pi {}) _) (TType {}) = True
+conflict Compat             (Bind _ _ (Lam {}) a) (Bind _ _ (Lam {}) b) = conflict Compat a b
+conflict ExcludeConstructor (Bind _ _ (Lam {}) sc) (Ref _ (TyCon _) n) = maybe False (/= n) (appliedFamily sc)
+conflict ExcludeConstructor (Ref _ (TyCon _) n) (Bind _ _ (Lam {}) sc) = maybe False (/= n) (appliedFamily sc)
+conflict ExcludeConstructor (Bind _ _ (Lam {}) _) (PrimVal {}) = True
+conflict Compat             (Local _ _ i _) (Local _ _ j _) = i /= j
+conflict d (App _ f a) (App _ g b) = case headsOf f g of
+  DistinctHeads => True
+  OpenHeads     => False
+  SameHeads     => conflict d f g || conflict d a b
+conflict Compat (App _ f _) g@(Ref _ (TyCon _) _) = case headsOf f g of DistinctHeads => True; SameHeads => True; OpenHeads => False
+conflict Compat f@(Ref _ (TyCon _) _) (App _ g _) = case headsOf f g of DistinctHeads => True; SameHeads => True; OpenHeads => False
+conflict Compat (App _ f _) g@(Ref _ (DataCon _ _) _) = case headsOf f g of DistinctHeads => True; SameHeads => True; OpenHeads => False
+conflict Compat f@(Ref _ (DataCon _ _) _) (App _ g _) = case headsOf f g of DistinctHeads => True; SameHeads => True; OpenHeads => False
+conflict _ (PrimVal _ (BI n)) (PrimVal _ (BI m)) = n /= m
+conflict _ (PrimVal _ (BI _)) (PrimVal {})       = True
+conflict _ (PrimVal {})       (PrimVal _ (BI _)) = True
+conflict _ (PrimVal _ (BI n)) val = natLitConflict n val
+conflict _ pat (PrimVal _ (BI n)) = natLitConflict n pat
+conflict _ (PrimVal _ (Db _)) (PrimVal _ (Db _)) = False
+conflict _ (PrimVal _ c1) (PrimVal _ c2) = c1 /= c2
+conflict ExcludeConstructor (TType {}) (PrimVal _ (PrT _)) = True
+conflict ExcludeConstructor (PrimVal _ (PrT _)) (TType {}) = True
+conflict _ (PrimVal _ (PrT c)) t = primitiveClash c t
+conflict _ t (PrimVal _ (PrT c)) = primitiveClash c t
+conflict _ (Ref _ (TyCon _) _) (PrimVal {}) = True
+conflict _ (PrimVal {}) (Ref _ (TyCon _) _) = True
+conflict ExcludeConstructor (TType {}) (Ref _ (DataCon _ _) _) = True
+conflict ExcludeConstructor (Ref _ (DataCon _ _) _) (TType {}) = True
+conflict _ p v = case headsOf p v of DistinctHeads => True; _ => False
+
+public export
+rigidConflict : {0 vs, ws : Scope} -> Term vs -> Term ws -> Bool
+rigidConflict = conflict ExcludeConstructor
+
 ||| Whether two terms may be equal. False is a proof that the sides differ, on
 ||| which a cast tests its value; everything stuck, open, delayed or erased is True.
-public export covering
+public export
 termCompat : {0 vs, ws : Scope} -> Term vs -> Term ws -> Bool
-termCompat rawP rawV = case (bare rawP, bare rawV) of
-  (Erased _ _, _) => True
-  (_, Erased _ _) => True
-  (TDelayed _ _ a, TDelayed _ _ b) => termCompat a b
-  (Bind _ _ (Lam {}) a, Bind _ _ (Lam {}) b) => termCompat a b
-  (Bind _ _ (Pi _ _ _ a) b, Bind _ _ (Pi _ _ _ c) d) => termCompat a c && termCompat b d
-  (Local _ _ i _, Local _ _ j _) => i == j
-  (pat, val) => case (unwindApp pat, unwindApp val) of
-    ((Ref _ (TyCon a) pn, ps), (Ref _ (TyCon b) vn, vs)) =>
-      pn == vn && a == b && spine ps vs
-    ((Ref _ (DataCon i a) pn, ps), (Ref _ (DataCon j b) vn, vs)) =>
-      pn == vn && i == j && a == b && spine ps vs
-    ((Ref _ (DataCon _ _) pn, pArgs), (PrimVal _ (BI n), [])) =>
-      case natConVsInt pn pArgs n of
-        Just (Left same)       => same
-        Just (Right (subP, m)) => termCompat {ws = []} subP (PrimVal EmptyFC (BI m))
-        Nothing                => True
-    ((PrimVal _ (BI _), []), (Ref _ (DataCon _ _) _, _)) => termCompat val pat
-    -- Not a number is itself, though it does not compare equal.
-    ((PrimVal _ (Db _), []), (PrimVal _ (Db _), [])) => True
-    ((PrimVal _ c1, []), (PrimVal _ c2, [])) => c1 == c2
-    -- A primitive type is a constant or a name.
-    ((PrimVal _ (PrT c), []), (Ref _ (TyCon _) n, _)) => isConstantType n == Just c
-    ((Ref _ (TyCon _) n, _), (PrimVal _ (PrT c), [])) => isConstantType n == Just c
-    ((Ref _ (TyCon _) _, _), (h, _)) => openToType h
-    ((h, _), (Ref _ (TyCon _) _, _)) => openToType h
-    ((PrimVal {}, _), (h, _)) => openToConstant h
-    ((h, _), (PrimVal {}, _)) => openToConstant h
-    _ => True
-  where
-    spine : List (Term xs) -> List (Term ys) -> Bool
-    spine [] [] = True
-    spine (p :: ps) (v :: vs) = termCompat p v && spine ps vs
-    spine _ _ = False
-
-    openToConstant : Term xs -> Bool
-    openToConstant (Bind _ _ (Pi {}) _) = False
-    openToConstant (Ref _ (DataCon _ _) _) = False
-    openToConstant _ = True
-
-    openToType : Term xs -> Bool
-    openToType (PrimVal {}) = False
-    openToType (TDelayed {}) = False
-    openToType t = openToConstant t
+termCompat pat val = not (conflict Compat pat val)
