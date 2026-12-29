@@ -85,6 +85,36 @@ void printBatchSummary(const BatchSummary& s) {
             << " peak_phys_footprint=" << std::setprecision(2) << toMiB(s.peak_phys_footprint) << " MiB\n";
 }
 
+bool isHex64(std::string_view sv) {
+  if (sv.size() != 64u) return false;
+  return std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  });
+}
+
+void printReceipt(std::string_view phase, const DeviceInfo& d, const ValidatedPlan& plan,
+                  std::string_view expect_plan, const CallMetrics& m, size_t outputs_dl,
+                  size_t outputs_total) {
+  std::cout << "[receipt] phase=" << phase
+            << " target=" << (d.target ? d.target : "unsupported")
+            << " registry_id=0x" << std::hex << d.registry_id << std::dec
+            << " plan=" << expect_plan
+            << " requests=" << plan.requestsDigest()
+            << " build=" << plan.buildDigest()
+            << " dispatch_ordinal=" << m.dispatch_ordinal
+            << " dispatches=" << m.kernel_dispatches
+            << " skipped_empty=" << m.kernels_skipped_empty
+            << " gpu_start_s=" << std::fixed << std::setprecision(6) << m.gpu_start_s
+            << " gpu_end_s=" << m.gpu_end_s
+            << " gpu_ms=" << std::setprecision(3) << m.gpu_completed_ms
+            << " wall_ms=" << m.host_wall_ms
+            << " h2d=" << m.host_to_device_bytes
+            << " d2h=" << m.device_to_host_bytes
+            << " allocs=" << m.allocations_made
+            << " compiles=" << m.compilations_made
+            << " outputs=" << outputs_dl << "/" << outputs_total << "\n";
+}
+
 std::optional<std::pair<std::string_view, std::string_view>> splitEq(std::string_view sv) {
   const size_t eq = sv.find('=');
   if (eq == std::string_view::npos || !eq || eq + 1u >= sv.size()) return std::nullopt;
@@ -280,6 +310,9 @@ int run(int argc, char** argv) {
   if (stream_mode && !stream_count) return usageErr("--stream-in/--stream-out requires --count N");
   if (stream_mode && cli_sin.empty() && cli_sout.empty()) return usageErr("--count requires at least one --stream-in or --stream-out");
   if (!plan_path || !expected) { printUsage(argv[0]); return usageErr("require --plan and trusted --expect-plan"); }
+  if (!isHex64(*expected)) return usageErr("--expect-plan must be exactly 64 hex characters");
+  if (expected_req && !isHex64(*expected_req)) return usageErr("--expect-requests must be non-empty 64 hex characters");
+  if (expected_build && !isHex64(*expected_build)) return usageErr("--expect-build must be non-empty 64 hex characters");
 
   auto vp = readPlan(*plan_path, *expected, expected_req.value_or(""), expected_build.value_or(""));
   if (!vp) return fatal(vp.error());
@@ -369,11 +402,16 @@ int run(int argc, char** argv) {
     }
     return false;
   };
+  size_t total_caller_outputs = 0;
+  for (const auto& s : slots) if (s.role == BufferRole::CallerOutput) ++total_caller_outputs;
   auto prepare = [&] {
     if (!do_prepare) return true;
     auto m = sess.prepare();
     if (!m) failMsg("fatal: " + formatError(m.error()));
-    else printCallMetrics("prepare", *m);
+    else {
+      printCallMetrics("prepare", *m);
+      printReceipt("prepare", sess.deviceInfo(), sess.plan(), *expected, *m, 0, total_caller_outputs);
+    }
     return m.has_value();
   };
   auto pushDefaults = [&](CallInputs& ci, bool need_wt, const std::vector<bool>* skip_in) {
@@ -399,7 +437,10 @@ int run(int argc, char** argv) {
     summary.total_compiles += m->compilations_made;
     summary.total_weight_xfer += m->weight_bytes_transferred;
     summary.peak_phys_footprint = std::max(summary.peak_phys_footprint, m->phys_footprint_peak_bytes);
-    if (!quiet) printCallMetrics(label, *m);
+    if (!quiet) {
+      printCallMetrics(label, *m);
+      printReceipt("execute", sess.deviceInfo(), sess.plan(), *expected, *m, ci.caller_outputs.size(), total_caller_outputs);
+    }
     return true;
   };
 

@@ -2,19 +2,26 @@
 // Copyright (c) 2026 Bjorn Pagen
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "MetalAdmission.h"
 #include <assert.h>
 #include <math.h>
+#include <stdio.h>
 
 int main(int argc, char **argv) { @autoreleasepool {
   assert(argc == 2);
   id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> queue = [gpu newCommandQueue];
   NSString *src = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:NULL];
-  MTLCompileOptions *opts = [MTLCompileOptions new];
-  opts.languageVersion = MTLLanguageVersion3_2;
-  opts.mathMode = MTLMathModeSafe;
-  id<MTLLibrary> lib = [gpu newLibraryWithSource:src options:opts error:NULL];
-  assert(lib && queue);
+  MTLCompileOptions *opts = idrisMetalOptions();
+  assert(opts != nil);
+  NSError *err = nil;
+  id<MTLLibrary> lib = [gpu newLibraryWithSource:src options:opts error:&err];
+  if (!lib) { fprintf(stderr, "metal compile failed: %s\n", err.localizedDescription.UTF8String); }
+  assert(gpu && lib && queue);
+  IdrisMetalFacts facts = idrisMetalFacts(gpu);
+  fprintf(stdout, "[gpu-views] device=\"%s\" target=%s model=%s macOS=%s sdk=%d registry_id=0x%llx\n",
+          gpu.name.UTF8String, facts.target ? facts.target : "unlisted",
+          facts.model, facts.os_build, facts.sdk, (unsigned long long)gpu.registryID);
   for (NSString *name in @[@"simple",@"pair",@"ordered",@"narrow",@"reverse",@"skip",@"wide",@"relu",@"clamp",@"ratios",@"empty"]) {
     id<MTLFunction> fn = [lib newFunctionWithName:name];
     id<MTLComputePipelineState> p = [gpu newComputePipelineStateWithFunction:fn error:NULL];
@@ -54,6 +61,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     [enc dispatchThreadgroups:MTLSizeMake(wide?3:1,1,1) threadsPerThreadgroup:(act||wide?MTLSizeMake(16,16,1):MTLSizeMake(256,1,1))];
     [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
     assert(cb.status == MTLCommandBufferStatusCompleted);
+    assert(cb.GPUStartTime > 0.0 && cb.GPUEndTime > cb.GPUStartTime);
     float *got = out.contents;
     for (int i=0; i<count; ++i) assert(isnan(want[i]) ? isnan(got[i]) : !memcmp(got+i, want+i, sizeof(float)));
     assert(((uint32_t *)out.contents)[count] == 0x55555555u);

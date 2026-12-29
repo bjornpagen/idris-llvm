@@ -23,7 +23,6 @@ import UOp.Emit.Metal
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Pass.Rangeify
 import UOp.Request
 import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
@@ -1248,9 +1247,11 @@ prepareWorkload inputs w = do
 verifyWave0QuantHonesty : Either String String
 verifyWave0QuantHonesty = do
   let fg = mkQuantBitShiftProbeFn
-  Right _ <- pure (verifyFn PhPostArrays emptyTypeEnv [] [] fg)
-    | Left err => Left ("quantization probe failed verifyFn: " ++ show err)
-  case parseSeededContraction fg of
+  Right linked <- pure (checkLinked PhPostArrays noImports (kernelModule fg []))
+    | Left err => Left ("quantization probe failed checkLinked: " ++ show err)
+  let [cb] = linkedBodies linked
+    | _ => Left "quantization probe expected single checked body"
+  case parseSeededContraction cb of
     Right (desc, _) => case desc.inputTy of
       TPacked4 _ => Left "raw u32 shift/mask was misclassified as a packed FP4 contraction"
       _ => Right "raw u32 shift/mask is not FP4"

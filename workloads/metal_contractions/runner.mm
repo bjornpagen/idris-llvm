@@ -4335,7 +4335,7 @@ void printTable(const std::string &label, const std::string &gpuName,
                 const PacingConfig &pacing, uint64_t warmups, uint64_t runs,
                 double globalPeakMiB,
                 const std::vector<KernelResult> &results) {
-  std::cout << "\n=== Metal 3.2 Runner [" << label << "] | GPU: " << gpuName
+  std::cout << "\n=== Metal Runner [" << label << "] | GPU: " << gpuName
             << " | pacing_mode=" << pacing.label()
             << " | warmups=" << warmups << " runs=" << runs << " ===\n";
   if (pacing.mode == PacingConfig::Mode::Paced) {
