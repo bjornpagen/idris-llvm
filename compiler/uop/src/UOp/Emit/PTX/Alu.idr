@@ -253,7 +253,7 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
       finish (insn ("prmt.b32 " ++ dst ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ";") st1)
     (_, _, [_, _], [a, b]) => case binaryArithmetic aop nd.ty of
       Just (Combine step) => emitCombineScalarP step.operation resSc dst a b st1 >>= finish
-      Just (ShiftBits w s left) => finish $ case listNth 1 nd.src >>= constI64InMap ig.nodeMap of
+      Just (ShiftBits w s left) => finish $ case listNth 1 nd.src >>= constI64At (findNodeM ig) of
         Just c  => emitShiftConstP w s left dst a c st1
         Nothing => emitShiftDynP w s left dst a b st1
       Nothing => unsupported

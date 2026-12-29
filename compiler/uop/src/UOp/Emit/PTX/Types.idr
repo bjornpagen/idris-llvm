@@ -603,8 +603,8 @@ emitIndexedAddrP : IndexedGraph -> UOpId -> List UOpId -> PtxScalarTy -> PtxStat
                    Either PtxFault (String, Bool, PtxState)
 emitIndexedAddrP ig bufId ixIds elSc st0 = do
   Address base starts terms <- mapFst (PtxDevice . DeviceAddress) (indexAddress (SM.lookup bufId ig.views) bufId ixIds)
-  let nzStarts = filter (\u => constI64InMap ig.nodeMap u /= Just 0) starts
-      nzTerms  = filter (\(_, str) => constI64InMap ig.nodeMap str /= Just 0) terms
+  let nzStarts = filter (\u => constI64At (findNodeM ig) u /= Just 0) starts
+      nzTerms  = filter (\(_, str) => constI64At (findNodeM ig) str /= Just 0) terms
   let shared = SS.contains base st0.sharedBufs
   case nzStarts of
     u :: us => offset base shared !(toIdx64P ig u st0) us nzTerms
@@ -615,7 +615,7 @@ emitIndexedAddrP ig bufId ixIds elSc st0 = do
     emitTerm : (UOpId, UOpId) -> PtxState -> Either PtxFault (String, PtxState)
     emitTerm (ix, str) st = do
       (ix64, s1) <- toIdx64P ig ix st
-      case constI64InMap ig.nodeMap str of
+      case constI64At (findNodeM ig) str of
         Just 1 => Right (ix64, s1)
         _ => do
           (str64, s2) <- toIdx64P ig str s1

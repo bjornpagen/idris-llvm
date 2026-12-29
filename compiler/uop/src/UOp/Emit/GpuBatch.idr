@@ -1,8 +1,10 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| First GPUCC-style compiler column batch over checked `UOp` graphs:
-||| immutable aligned `I32` columns spanning BOTH `BlockArg`s and `UOpNode`s,
-||| compiler-emitted M2 Max Metal add-zero + use-count growth kernels,
+||| immutable aligned `I32` columns spanning BOTH `UOpNode`s and `BlockArg`s with
+||| strict per-function spans and `RowEntry (fnId, defId)` ownership,
+||| compiler-emitted M2 Max Metal add-zero + use-count kernels built solely via
+||| `UOp.Schedule.Apply` checked constructors (zero `MkUOpNode` / `MkFnGraph`),
 ||| no-write sentinel decoding, type-separated prepared vs physical dispatch
 ||| receipts, independent mathematical CPU oracle, A5 sole-editor validation
 ||| hook, and end-to-end N/2N/4N crossover cost accounting.
@@ -13,9 +15,11 @@ import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
 import Data.SortedSet as SS
+import Data.Vect
 import UOp.Arena
 import UOp.Bits
 import UOp.Op
+import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
 import UOp.Target
@@ -35,6 +39,11 @@ data BatchError
   | BatchInvalidCode Nat Int32
   | BatchRowOutOfRange Nat Nat
   | BatchDuplicateRow Nat
+  | BatchDuplicateFn FnId
+  | BatchMissingFn FnId
+  | BatchWrongFunction FnId FnId
+  | BatchCrossFunctionRow Nat FnId
+  | BatchForgedRow Nat
   | BatchStaleRevision Bits64 Bits64
   | BatchWrongDevice GpuProfileId GpuProfileId
   | BatchMissingDispatch
@@ -51,6 +60,11 @@ Show BatchError where
   show (BatchInvalidCode r c)      = "output slot " ++ show r ++ " holds invalid proposal code " ++ show c
   show (BatchRowOutOfRange r n)    = "row " ++ show r ++ " outside [0, " ++ show n ++ ")"
   show (BatchDuplicateRow r)       = "duplicate proposal for row " ++ show r
+  show (BatchDuplicateFn f)        = "duplicate function id " ++ show f ++ " in column batch"
+  show (BatchMissingFn f)          = "proposal references missing function id " ++ show f
+  show (BatchWrongFunction e g)    = "proposal function id " ++ show g ++ " /= span owner " ++ show e
+  show (BatchCrossFunctionRow r f) = "operand row " ++ show r ++ " escapes function " ++ show f ++ " span"
+  show (BatchForgedRow r)          = "proposal row " ++ show r ++ " is not a node row within any function span"
   show (BatchStaleRevision e g)    = "stale revision " ++ show g ++ " /= expected " ++ show e
   show (BatchWrongDevice e g)      = "wrong device " ++ show g ++ " /= expected " ++ show e
   show BatchMissingDispatch        = "receipt carries zero physical dispatches (prepared code only)"
@@ -59,13 +73,20 @@ Show BatchError where
   show (BatchMissingNode u)        = "proposal references missing node v" ++ show u
   show (BatchMissingDef u)         = "proposal references missing surviving def v" ++ show u
 
-||| Sentinel written to every output slot before physical GPU dispatch.
-||| Any slot retaining `-1` after GPU completion proves a skipped write.
 public export
 noWriteSentinel : Int32
 noWriteSentinel = -1
 
-||| Dense function span `[startRow, endRow)` within an immutable `ColumnBatch`.
+||| Function-qualified identity for one row of a `ColumnBatch`.
+||| Prevents local `UOpId` collisions across distinct functions in one batch.
+public export
+record RowEntry where
+  constructor MkRowEntry
+  fnId  : FnId
+  defId : UOpId
+
+||| Dense function span `[startRow, endRow)` within an immutable `ColumnBatch`:
+||| `[startRow, nodeEnd)` are `UOpNode`s; `[nodeEnd, endRow)` are `BlockArg`s.
 public export
 record FnSpan where
   constructor MkFnSpan
@@ -74,22 +95,25 @@ record FnSpan where
   nodeEnd  : Nat
   endRow   : Nat
 
+spanForRow : List FnSpan -> Nat -> Maybe FnSpan
+spanForRow [] _ = Nothing
+spanForRow (sp :: rest) r =
+  if r >= sp.startRow && r < sp.endRow then Just sp else spanForRow rest r
+
 ||| Immutable aligned `I32` columns extracted from checked `UOp` graphs.
-||| Rows `0 .. defCount - 1` index BOTH `UOpNode`s (`[startRow, nodeEnd)`) and
-||| `BlockArg`s (`[nodeEnd, endRow)`), preventing `BlockArg` collisions (as in
-||| `pull2x2Before`) and avoiding GPUP `I64` read-only `IndexLaw` rejections.
-||| Absent operands point at the trailing sentinel row `defCount`.
+||| Operand indices are resolved STRICTLY within each function's own `rowOf` map
+||| (absent operands point at the trailing sentinel row `defCount`).
 public export
 record ColumnBatch where
   constructor MkColumnBatch
   revisionId : Bits64
   fnSpans    : List FnSpan
   defCount   : Nat
-  rowToId    : List UOpId
+  rowMeta    : List RowEntry
   opTag      : List Int32   -- 1 iff pure non-pinned integer `InstAlu AluAdd`, else 0
   intWidth   : List Int32   -- 8 | 16 | 32 | 64 for `TInt w _`, else 0
-  lhsRow     : List Int32   -- dense row of operand 0, or `cast defCount`
-  rhsRow     : List Int32   -- dense row of operand 1, or `cast defCount`
+  lhsRow     : List Int32   -- per-function dense row of operand 0, or `cast defCount`
+  rhsRow     : List Int32   -- per-function dense row of operand 1, or `cast defCount`
   isZeroInt  : List Int32   -- 1 iff `InstConst (CBits w _ raw)` with `maskBits w raw == 0`
 
 intWidthCode : Ty -> Int32
@@ -111,42 +135,30 @@ isEligibleAdd pinned nd =
   && intWidthCode nd.ty > 0
   && length nd.src == 2
 
-||| Extract an immutable `ColumnBatch` from a list of `(FnId, KernelChecked)` pairs.
-||| Each function occupies one contiguous span `[startRow, nodeEnd)` (nodes) +
-||| `[nodeEnd, endRow)` (block args). Appends one trailing sentinel row at `defCount`.
+||| Extract an immutable `ColumnBatch` from checked `(FnId, KernelChecked)` pairs.
+||| Rejects duplicate `FnId`s and keeps `rowOf` strictly local to each function so
+||| two functions sharing local `UOpId`s can never cross-alias operand rows.
 export
 extractColumnBatch : Bits64 -> List (FnId, KernelChecked) -> Either BatchError ColumnBatch
 extractColumnBatch rev items = do
-  let (spansRev, totalDefs, idsAcc, colsAcc) = go 0 [] [] [] items
-      spans = reverse spansRev
+  (spansRev, totalDefs, metaAcc, rawCols) <- go 0 SS.empty [] [] [] items
   when (totalDefs >= 2147483647) (Left (BatchRowOverflow totalDefs))
   let sentinel : Int32 = cast totalDefs
-      rowOf    = foldl (\m, (i, u) => SM.insert u (cast {to = Int32} i) m) SM.empty (zip [0..totalDefs] idsAcc)
-      lookupR  = \u => fromMaybe sentinel (SM.lookup u rowOf)
-      encode   = \c => case c of
-        Left (pinned, n) =>
-          let lhs = case n.src of (a :: _) => lookupR a; [] => sentinel
-              rhs = case n.src of (_ :: b :: _) => lookupR b; _ => sentinel
-          in ( if isEligibleAdd pinned n then the Int32 1 else 0
-             , intWidthCode n.ty
-             , lhs
-             , rhs
-             , if isZeroIntConst n then the Int32 1 else 0 )
-        Right a => (the Int32 0, intWidthCode a.argTy, sentinel, sentinel, the Int32 0)
-      sentCol  = (the Int32 0, the Int32 0, sentinel, sentinel, the Int32 0)
-      allCols  = map encode colsAcc ++ [sentCol]
-  Right $ MkColumnBatch rev spans totalDefs idsAcc
+      fixSent  = \r => fromMaybe sentinel r
+      allCols  = map (\(t, w, l, r, z) => (t, w, fixSent l, fixSent r, z)) rawCols
+                 ++ [(the Int32 0, the Int32 0, sentinel, sentinel, the Int32 0)]
+  Right $ MkColumnBatch rev (reverse spansRev) totalDefs metaAcc
     (map (\(t, _, _, _, _) => t) allCols)
     (map (\(_, w, _, _, _) => w) allCols)
     (map (\(_, _, l, _, _) => l) allCols)
     (map (\(_, _, _, r, _) => r) allCols)
     (map (\(_, _, _, _, z) => z) allCols)
   where
-    go : Nat -> List FnSpan -> List UOpId -> List (Either (SS.SortedSet UOpId, UOpNode) BlockArg) ->
-         List (FnId, KernelChecked) ->
-         (List FnSpan, Nat, List UOpId, List (Either (SS.SortedSet UOpId, UOpNode) BlockArg))
-    go cursor spans ids cols [] = (spans, cursor, ids, cols)
-    go cursor spans ids cols ((fid, kc) :: rest) =
+    RowTuple : Type
+    RowTuple = (Int32, Int32, Maybe Int32, Maybe Int32, Int32)
+
+    encodeFn : Nat -> FnId -> KernelChecked -> (FnSpan, Nat, List RowEntry, List RowTuple)
+    encodeFn cursor fid kc =
       let fg      = kcGraph kc
           pinned  = foldl (\s, r => foldl (flip SS.insert) s r.stmts) SS.empty fg.regions
           fnNodes = fg.nodes
@@ -155,100 +167,91 @@ extractColumnBatch rev items = do
           endRow  = nodeEnd + length fnArgs
           sp      = MkFnSpan fid cursor nodeEnd endRow
           fnIds   = map (.nodeId) fnNodes ++ map (.argId) fnArgs
-          fnCols  = map (Left . (pinned,)) fnNodes ++ map Right fnArgs
-      in go endRow (sp :: spans) (ids ++ fnIds) (cols ++ fnCols) rest
+          meta    = map (MkRowEntry fid) fnIds
+          -- Strictly function-local ID -> global dense row map.
+          rowOf   = foldl (\m, (i, u) => SM.insert u (cast {to = Int32} i) m)
+                          SM.empty (zip [cursor..endRow] fnIds)
+          encNode = \n =>
+            let lhs = case n.src of (a :: _) => SM.lookup a rowOf; [] => Nothing
+                rhs = case n.src of (_ :: b :: _) => SM.lookup b rowOf; _ => Nothing
+            in ( if isEligibleAdd pinned n then the Int32 1 else 0
+               , intWidthCode n.ty, lhs, rhs
+               , if isZeroIntConst n then the Int32 1 else 0 )
+          encArg  = \a => (the Int32 0, intWidthCode a.argTy, Nothing, Nothing, the Int32 0)
+      in (sp, endRow, meta, map encNode fnNodes ++ map encArg fnArgs)
 
-||| Build the real `UOp` `FnGraph` for the dense 1-to-1 add-zero detector kernel
-||| compiled through `UOp.Emit.Metal` + GPUP v2 (zero scatter, zero barriers).
+    go : Nat -> SS.SortedSet FnId -> List FnSpan -> List RowEntry -> List RowTuple ->
+         List (FnId, KernelChecked) ->
+         Either BatchError (List FnSpan, Nat, List RowEntry, List RowTuple)
+    go cursor _ spans meta cols [] = Right (spans, cursor, meta, cols)
+    go cursor seen spans meta cols ((fid, kc) :: rest) = do
+      when (SS.contains fid seen) (Left (BatchDuplicateFn fid))
+      let (sp, endRow, fMeta, fCols) = encodeFn cursor fid kc
+      go endRow (SS.insert fid seen) (sp :: spans) (meta ++ fMeta) (cols ++ fCols) rest
+
+||| Dense 1-to-1 add-zero detector kernel built solely via `UOp.Schedule.Apply`
+||| checked constructors (zero `MkUOpNode`, zero `MkFnGraph`).
 ||| Canonical tie-break matches `UOp.Pass.Rewrite.Pure.idr:407`:
 |||   rhs zero -> 1 (keep lhsRow), else lhs zero -> 2 (keep rhsRow), else 0.
 export
 addZeroBatchGraph : (rowCount : Nat) -> FnGraph
 addZeroBatchGraph rowCount =
-  let i32  = TInt W32 Signed
-      i64  = TInt W64 Signed
-      arrI = TLArray 1 i32
-      rootArgs =
-        [ MkBlockArg (idAt 0) arrI Borrow   -- opTag
-        , MkBlockArg (idAt 1) arrI Borrow   -- intWidth
-        , MkBlockArg (idAt 2) arrI Borrow   -- lhsRow
-        , MkBlockArg (idAt 3) arrI Borrow   -- rhsRow
-        , MkBlockArg (idAt 4) arrI Borrow   -- isZeroInt
-        , MkBlockArg (idAt 5) arrI Unique ] -- proposal out
-      nodes =
-        [ MkUOpNode (idAt 6)  0 (TInt W64 Signed) OpConst (InstConst (CBits W64 Signed (cast rowCount))) []
-        , MkUOpNode (idAt 7)  0 TUnit OpRange (InstRange AxisGlobal (idAt 1)) [idAt 6]
-        , MkUOpNode (idAt 8)  0 TUnit OpConst (InstConst CUnit) []
-        , MkUOpNode (idAt 9)  0 TUnit OpReturn InstReturn [idAt 8]
-        -- body region 1 with induction var `idAt 10`
-        , MkUOpNode (idAt 11) 1 i32 OpConst (InstConst (CBits W32 Signed 1)) []
-        , MkUOpNode (idAt 12) 1 i32 OpConst (InstConst (CBits W32 Signed 2)) []
-        , MkUOpNode (idAt 13) 1 i32 OpConst (InstConst (CBits W32 Signed 0)) []
-        , MkUOpNode (idAt 14) 1 i32 OpLoad InstLoad [idAt 0, idAt 10]      -- op = opTag[i]
-        , MkUOpNode (idAt 15) 1 i32 OpLoad InstLoad [idAt 1, idAt 10]      -- w  = intWidth[i]
-        , MkUOpNode (idAt 16) 1 i32 OpLoad InstLoad [idAt 2, idAt 10]      -- lr = lhsRow[i]
-        , MkUOpNode (idAt 17) 1 i32 OpLoad InstLoad [idAt 3, idAt 10]      -- rr = rhsRow[i]
-        , MkUOpNode (idAt 18) 1 i64 OpCast (InstCast CastSExt) [idAt 16]   -- (i64)lr
-        , MkUOpNode (idAt 19) 1 i64 OpCast (InstCast CastSExt) [idAt 17]   -- (i64)rr
-        , MkUOpNode (idAt 20) 1 i32 OpLoad InstLoad [idAt 4, idAt 18]      -- lz = isZeroInt[lr]
-        , MkUOpNode (idAt 21) 1 i32 OpLoad InstLoad [idAt 4, idAt 19]      -- rz = isZeroInt[rr]
-        , MkUOpNode (idAt 22) 1 i32 OpLoad InstLoad [idAt 1, idAt 18]      -- lw = intWidth[lr]
-        , MkUOpNode (idAt 23) 1 i32 OpLoad InstLoad [idAt 1, idAt 19]      -- rw = intWidth[rr]
-        , MkUOpNode (idAt 24) 1 TBool OpAlu (InstAlu AluEq) [idAt 14, idAt 11] -- op == 1
-        , MkUOpNode (idAt 25) 1 TBool OpAlu (InstAlu AluEq) [idAt 21, idAt 11] -- rz == 1
-        , MkUOpNode (idAt 26) 1 TBool OpAlu (InstAlu AluEq) [idAt 23, idAt 15] -- rw == w
-        , MkUOpNode (idAt 27) 1 TBool OpAlu (InstAlu AluEq) [idAt 20, idAt 11] -- lz == 1
-        , MkUOpNode (idAt 28) 1 TBool OpAlu (InstAlu AluEq) [idAt 22, idAt 15] -- lw == w
-        , MkUOpNode (idAt 29) 1 TBool OpAlu (InstAlu AluAnd) [idAt 25, idAt 26]
-        , MkUOpNode (idAt 30) 1 TBool OpAlu (InstAlu AluAnd) [idAt 24, idAt 29] -- rhsMatch
-        , MkUOpNode (idAt 31) 1 TBool OpAlu (InstAlu AluAnd) [idAt 27, idAt 28]
-        , MkUOpNode (idAt 32) 1 TBool OpAlu (InstAlu AluAnd) [idAt 24, idAt 31] -- lhsMatch
-        , MkUOpNode (idAt 33) 1 i32 OpWhere InstWhere [idAt 32, idAt 12, idAt 13]
-        , MkUOpNode (idAt 34) 1 i32 OpWhere InstWhere [idAt 30, idAt 11, idAt 33] -- rhs wins
-        , MkUOpNode (idAt 35) 1 TUnit OpStore InstStore [idAt 5, idAt 10, idAt 34]
-        , MkUOpNode (idAt 36) 1 TUnit OpConst (InstConst CUnit) []
-        , MkUOpNode (idAt 37) 1 TUnit OpReturn InstReturn [idAt 36] ]
-      rgns =
-        [ MkRegionNode (idAt 0) Nothing RgnFnBody rootArgs [] [idAt 7] (idAt 9)
-        , MkRegionNode (idAt 1) (Just (idAt 0)) RgnRangeBody [MkBlockArg (idAt 10) i64 Borrow] []
-                       [idAt 14, idAt 15, idAt 16, idAt 17, idAt 20, idAt 21, idAt 22, idAt 23, idAt 35] (idAt 37) ]
-  in MkFnGraph (idAt 0) "gpucc_add_zero_batch" TUnit (idAt 0) rgns nodes
+  let arrI = TLArray 1 i32T
+  in arrayKernel "gpucc_add_zero_batch" (FixedRows rowCount)
+       [(arrI, Borrow), (arrI, Borrow), (arrI, Borrow), (arrI, Borrow), (arrI, Borrow), (arrI, Unique)] $
+       \[opTag, intW, lhsR, rhsR, isZ, out], nRows => do
+         (r ** ix) <- gridAxis
+         let i = ix.counter
+         c0 <- int32 0 r
+         c1 <- int32 1 r
+         c2 <- int32 2 r
+         op <- emitLoad i32T r opTag i
+         w  <- emitLoad i32T r intW i
+         lr <- emitLoad i32T r lhsR i
+         rr <- emitLoad i32T r rhsR i
+         lr64 <- emitCast CastSExt i64T r lr
+         rr64 <- emitCast CastSExt i64T r rr
+         lz <- emitLoad i32T r isZ lr64
+         rz <- emitLoad i32T r isZ rr64
+         lw <- emitLoad i32T r intW lr64
+         rw <- emitLoad i32T r intW rr64
+         opOk <- emitAlu AluEq TBool r [op, c1.ref]
+         rzOk <- emitAlu AluEq TBool r [rz, c1.ref]
+         rwOk <- emitAlu AluEq TBool r [rw, w]
+         lzOk <- emitAlu AluEq TBool r [lz, c1.ref]
+         lwOk <- emitAlu AluEq TBool r [lw, w]
+         rPair  <- emitBoolAnd r rzOk rwOk
+         rMatch <- emitBoolAnd r opOk rPair
+         lPair  <- emitBoolAnd r lzOk lwOk
+         lMatch <- emitBoolAnd r opOk lPair
+         lSel <- emitWhere i32T r lMatch c2.ref c0.ref
+         code <- emitWhere i32T r rMatch c1.ref lSel
+         st   <- emitStore r out i code
+         globalRange rootId r nRows ix [op, w, lr, rr, lz, rz, lw, rw, st] []
 
-||| Second-step resident growth kernel: flags direct binary operand rows
-||| over the same immutable `lhsRow`/`rhsRow` columns (zero scatter, 1-to-1).
+||| Second-step resident growth kernel built solely via `UOp.Schedule.Apply`
+||| checked constructors (zero `MkUOpNode`, zero `MkFnGraph`).
 export
 useCountBatchGraph : (rowCount : Nat) -> FnGraph
 useCountBatchGraph rowCount =
-  let i32  = TInt W32 Signed
-      i64  = TInt W64 Signed
-      arrI = TLArray 1 i32
-      rootArgs =
-        [ MkBlockArg (idAt 0) arrI Borrow   -- lhsRow
-        , MkBlockArg (idAt 1) arrI Borrow   -- rhsRow
-        , MkBlockArg (idAt 2) arrI Unique ] -- arityOut
-      nodes =
-        [ MkUOpNode (idAt 3)  0 i64 OpConst (InstConst (CBits W64 Signed (cast rowCount))) []
-        , MkUOpNode (idAt 4)  0 TUnit OpRange (InstRange AxisGlobal (idAt 1)) [idAt 3]
-        , MkUOpNode (idAt 5)  0 TUnit OpConst (InstConst CUnit) []
-        , MkUOpNode (idAt 6)  0 TUnit OpReturn InstReturn [idAt 5]
-        , MkUOpNode (idAt 8)  1 i32 OpConst (InstConst (CBits W32 Signed (cast rowCount))) []
-        , MkUOpNode (idAt 9)  1 i32 OpConst (InstConst (CBits W32 Signed 1)) []
-        , MkUOpNode (idAt 10) 1 i32 OpConst (InstConst (CBits W32 Signed 0)) []
-        , MkUOpNode (idAt 11) 1 i32 OpLoad InstLoad [idAt 0, idAt 7]
-        , MkUOpNode (idAt 12) 1 i32 OpLoad InstLoad [idAt 1, idAt 7]
-        , MkUOpNode (idAt 13) 1 TBool OpAlu (InstAlu AluSLt) [idAt 11, idAt 8]
-        , MkUOpNode (idAt 14) 1 TBool OpAlu (InstAlu AluSLt) [idAt 12, idAt 8]
-        , MkUOpNode (idAt 15) 1 i32 OpWhere InstWhere [idAt 13, idAt 9, idAt 10]
-        , MkUOpNode (idAt 16) 1 i32 OpWhere InstWhere [idAt 14, idAt 9, idAt 10]
-        , MkUOpNode (idAt 17) 1 i32 OpAlu (InstAlu AluAdd) [idAt 15, idAt 16]
-        , MkUOpNode (idAt 18) 1 TUnit OpStore InstStore [idAt 2, idAt 7, idAt 17]
-        , MkUOpNode (idAt 19) 1 TUnit OpConst (InstConst CUnit) []
-        , MkUOpNode (idAt 20) 1 TUnit OpReturn InstReturn [idAt 19] ]
-      rgns =
-        [ MkRegionNode (idAt 0) Nothing RgnFnBody rootArgs [] [idAt 4] (idAt 6)
-        , MkRegionNode (idAt 1) (Just (idAt 0)) RgnRangeBody [MkBlockArg (idAt 7) i64 Borrow] []
-                       [idAt 11, idAt 12, idAt 18] (idAt 20) ]
-  in MkFnGraph (idAt 0) "gpucc_operand_arity_batch" TUnit (idAt 0) rgns nodes
+  let arrI = TLArray 1 i32T
+  in arrayKernel "gpucc_operand_arity_batch" (FixedRows rowCount)
+       [(arrI, Borrow), (arrI, Borrow), (arrI, Unique)] $
+       \[lhsR, rhsR, out], nRows => do
+         (r ** ix) <- gridAxis
+         let i = ix.counter
+         lim <- int32 (cast rowCount) r
+         c1  <- int32 1 r
+         c0  <- int32 0 r
+         lr  <- emitLoad i32T r lhsR i
+         rr  <- emitLoad i32T r rhsR i
+         lOk <- emitAlu AluSLt TBool r [lr, lim.ref]
+         rOk <- emitAlu AluSLt TBool r [rr, lim.ref]
+         lBit <- emitWhere i32T r lOk c1.ref c0.ref
+         rBit <- emitWhere i32T r rOk c1.ref c0.ref
+         arity <- emitAlu AluAdd i32T r [lBit, rBit]
+         st <- emitStore r out i arity
+         globalRange rootId r nRows ix [lr, rr, st] []
 
 ||| Receipt for prepared code (`MetalSession::prepare()`). Cannot be converted
 ||| into a `PhysicalDispatchReceipt` because `dispatches == 0`.
@@ -292,11 +295,12 @@ verifyDispatchReceipt expRev expDev r = do
   when (not r.sentinelCleared) (Left (BatchSentinelUncleared 0))
   Right ()
 
-||| One candidate rewrite returned from the GPU batch or CPU reference oracle.
+||| One function-qualified candidate rewrite from the GPU batch or CPU oracle.
 public export
 record AddZeroProposal where
   constructor MkAddZeroProposal
   revisionId       : Bits64
+  fnId             : FnId
   row              : Nat
   nodeId           : UOpId
   survivingOperand : UOpId
@@ -304,23 +308,24 @@ record AddZeroProposal where
 
 public export
 Eq AddZeroProposal where
-  a == b = a.revisionId == b.revisionId && a.row == b.row
+  a == b = a.revisionId == b.revisionId && a.fnId == b.fnId && a.row == b.row
         && a.nodeId == b.nodeId && a.survivingOperand == b.survivingOperand
         && a.candidateBits == b.candidateBits
 
 public export
 Show AddZeroProposal where
-  show p = "AddZero(rev=" ++ show p.revisionId ++ ", row=" ++ show p.row
+  show p = "AddZero(rev=" ++ show p.revisionId ++ ", fn=" ++ show p.fnId ++ ", row=" ++ show p.row
         ++ ", v" ++ show p.nodeId ++ " -> v" ++ show p.survivingOperand
         ++ ", code=" ++ show p.candidateBits ++ ")"
 
 elemAtNat : Nat -> List a -> Maybe a
-elemAtNat _ []        = Nothing
-elemAtNat Z (x :: _)  = Just x
+elemAtNat _ []            = Nothing
+elemAtNat Z (x :: _)      = Just x
 elemAtNat (S k) (_ :: xs) = elemAtNat k xs
 
-||| Decode dense GPU output slots into `AddZeroProposal`s. Rejects wrong length,
-||| any surviving `noWriteSentinel` (`-1`), and any code outside `{0, 1, 2}`.
+||| Decode dense GPU output slots into function-qualified `AddZeroProposal`s.
+||| Rejects length mismatch, uncleared `noWriteSentinel` (`-1`), invalid codes,
+||| BlockArg/out-of-span rows, and any cross-function operand reference.
 export
 decodeProposals : ColumnBatch -> List Int32 -> Either BatchError (List AddZeroProposal)
 decodeProposals batch raw = do
@@ -333,45 +338,59 @@ decodeProposals batch raw = do
       | c == noWriteSentinel = Left (BatchSentinelUncleared r)
       | c == 0               = go (S r) cs acc
       | c == 1 || c == 2     = do
-          Just nid <- pure (elemAtNat r batch.rowToId) | Nothing => Left (BatchRowOutOfRange r batch.defCount)
+          Just sp <- pure (spanForRow batch.fnSpans r) | Nothing => Left (BatchForgedRow r)
+          when (r >= sp.nodeEnd) (Left (BatchForgedRow r))
+          Just (MkRowEntry rowFn nid) <- pure (elemAtNat r batch.rowMeta)
+            | Nothing => Left (BatchRowOutOfRange r batch.defCount)
+          when (rowFn /= sp.fnId) (Left (BatchWrongFunction sp.fnId rowFn))
           let col = if c == 1 then batch.lhsRow else batch.rhsRow
           Just sRow <- pure (elemAtNat r col) | Nothing => Left (BatchRowOutOfRange r batch.defCount)
           when (sRow < 0) (Left (BatchRowOutOfRange r batch.defCount))
           let sIdx : Nat = cast sRow
-          Just sid <- pure (elemAtNat sIdx batch.rowToId) | Nothing => Left (BatchRowOutOfRange sIdx batch.defCount)
-          go (S r) cs (MkAddZeroProposal batch.revisionId r nid sid (cast c) :: acc)
+          when (sIdx < sp.startRow || sIdx >= sp.endRow) (Left (BatchCrossFunctionRow sIdx sp.fnId))
+          Just (MkRowEntry sFn sid) <- pure (elemAtNat sIdx batch.rowMeta)
+            | Nothing => Left (BatchRowOutOfRange sIdx batch.defCount)
+          when (sFn /= sp.fnId) (Left (BatchWrongFunction sp.fnId sFn))
+          go (S r) cs (MkAddZeroProposal batch.revisionId sp.fnId r nid sid (cast c) :: acc)
       | otherwise            = Left (BatchInvalidCode r c)
 
 ||| Independent pure mathematical CPU reference oracle over the exact same
-||| `ColumnBatch` algebra (rhs-zero wins over lhs-zero, matching `Rewrite/Pure.idr:407`).
+||| `ColumnBatch` algebra and per-function span boundaries.
 export
 referenceAddZeroBatch : ColumnBatch -> List AddZeroProposal
 referenceAddZeroBatch batch = go 0 []
   where
+    inSpan : FnSpan -> Nat -> Bool
+    inSpan sp i = i >= sp.startRow && i < sp.endRow
+
     go : Nat -> List AddZeroProposal -> List AddZeroProposal
     go r acc =
       if r >= batch.defCount then reverse acc
       else
-        let op = fromMaybe 0 (elemAtNat r batch.opTag)
-            w  = fromMaybe 0 (elemAtNat r batch.intWidth)
-            lr = cast {to = Nat} (fromMaybe (cast batch.defCount) (elemAtNat r batch.lhsRow))
-            rr = cast {to = Nat} (fromMaybe (cast batch.defCount) (elemAtNat r batch.rhsRow))
-            lz = fromMaybe 0 (elemAtNat lr batch.isZeroInt)
-            rz = fromMaybe 0 (elemAtNat rr batch.isZeroInt)
-            lw = fromMaybe 0 (elemAtNat lr batch.intWidth)
-            rw = fromMaybe 0 (elemAtNat rr batch.intWidth)
-            next = if op == 1 && w > 0 && rz == 1 && rw == w then
-                     case (elemAtNat r batch.rowToId, elemAtNat lr batch.rowToId) of
-                       (Just nid, Just sid) => MkAddZeroProposal batch.revisionId r nid sid 1 :: acc
-                       _                    => acc
-                   else if op == 1 && w > 0 && lz == 1 && lw == w then
-                     case (elemAtNat r batch.rowToId, elemAtNat rr batch.rowToId) of
-                       (Just nid, Just sid) => MkAddZeroProposal batch.revisionId r nid sid 2 :: acc
-                       _                    => acc
-                   else acc
+        let next = fromMaybe acc $ do
+              sp <- spanForRow batch.fnSpans r
+              guard (r < sp.nodeEnd)
+              op <- elemAtNat r batch.opTag
+              w  <- elemAtNat r batch.intWidth
+              guard (op == 1 && w > 0)
+              lRaw <- elemAtNat r batch.lhsRow
+              rRaw <- elemAtNat r batch.rhsRow
+              guard (lRaw >= 0 && rRaw >= 0)
+              let lr : Nat = cast lRaw
+                  rr : Nat = cast rRaw
+              rm <- elemAtNat r batch.rowMeta
+              guard (rm.fnId == sp.fnId)
+              let trySide = \cand, surv, code => do
+                    guard (inSpan sp cand && inSpan sp surv)
+                    cz <- elemAtNat cand batch.isZeroInt
+                    cw <- elemAtNat cand batch.intWidth
+                    guard (cz == 1 && cw == w)
+                    sm <- elemAtNat surv batch.rowMeta
+                    guard (sm.fnId == sp.fnId)
+                    pure (MkAddZeroProposal batch.revisionId sp.fnId r rm.defId sm.defId code :: acc)
+              trySide rr lr 1 <|> trySide lr rr 2
         in go (S r) next
 
-||| Exact symmetric difference between GPU proposals and CPU oracle proposals.
 public export
 record ProposalDiff where
   constructor MkProposalDiff
@@ -385,22 +404,34 @@ compareProposals gpu oracle =
                  (filter (\x => not (elem x gpu)) oracle)
 
 ||| A5 sole-editor validation hook: verifies dispatch receipt, revision pin,
-||| row uniqueness, and independently re-checks every proposed `(nodeId, surviving)`
-||| directly against A4's sealed `CheckedBody` (`KernelChecked`). Never mutates IR.
+||| row uniqueness, function span & `rowMeta` ownership, exact canonical
+||| `candidateBits` (`1` rhs-zero -> lhs, `2` lhs-zero -> rhs), and independently
+||| re-checks each `(fnId, nodeId, survivingOperand)` directly against A4's sealed
+||| `CheckedBody` (`KernelChecked`). Never mutates IR.
 export
-validateProposalsForEditor : KernelChecked -> (expectedRev : Bits64) -> (expectedDev : GpuProfileId) ->
-                             PhysicalDispatchReceipt -> ColumnBatch -> List AddZeroProposal ->
-                             Either BatchError (List (UOpId, UOpId))
-validateProposalsForEditor kc expRev expDev receipt batch props = do
+validateProposalsForEditor :
+  List (FnId, KernelChecked) -> (expectedRev : Bits64) -> (expectedDev : GpuProfileId) ->
+  PhysicalDispatchReceipt -> ColumnBatch -> List AddZeroProposal ->
+  Either BatchError (List (FnId, UOpId, UOpId))
+validateProposalsForEditor bodies expRev expDev receipt batch props = do
   verifyDispatchReceipt expRev expDev receipt
   when (batch.revisionId /= expRev) (Left (BatchStaleRevision expRev batch.revisionId))
-  go SS.empty props []
+  let bodyMap = foldl (\m, (f, k) => SM.insert f k m) SM.empty bodies
+  go bodyMap SS.empty props []
   where
-    go : SS.SortedSet Nat -> List AddZeroProposal -> List (UOpId, UOpId) -> Either BatchError (List (UOpId, UOpId))
-    go _ [] acc = Right (reverse acc)
-    go seen (p :: ps) acc = do
+    go : SM.SortedMap FnId KernelChecked -> SS.SortedSet Nat -> List AddZeroProposal ->
+         List (FnId, UOpId, UOpId) -> Either BatchError (List (FnId, UOpId, UOpId))
+    go _ _ [] acc = Right (reverse acc)
+    go bodyMap seen (p :: ps) acc = do
       when (p.revisionId /= expRev) (Left (BatchStaleRevision expRev p.revisionId))
       when (SS.contains p.row seen) (Left (BatchDuplicateRow p.row))
+      Just sp <- pure (spanForRow batch.fnSpans p.row) | Nothing => Left (BatchForgedRow p.row)
+      when (p.row >= sp.nodeEnd) (Left (BatchForgedRow p.row))
+      when (sp.fnId /= p.fnId) (Left (BatchWrongFunction sp.fnId p.fnId))
+      Just (MkRowEntry rmFn rmId) <- pure (elemAtNat p.row batch.rowMeta)
+        | Nothing => Left (BatchRowOutOfRange p.row batch.defCount)
+      when (rmFn /= p.fnId || rmId /= p.nodeId) (Left (BatchForgedRow p.row))
+      Just kc <- pure (SM.lookup p.fnId bodyMap) | Nothing => Left (BatchMissingFn p.fnId)
       Just nd <- pure (kcNode kc p.nodeId) | Nothing => Left (BatchMissingNode p.nodeId)
       when (kcHasPosition kc p.nodeId) (Left (BatchInvalidProposal p.nodeId p.survivingOperand))
       let (InstAlu AluAdd, TInt w _, [a, b]) = (nd.instr, nd.ty, nd.src)
@@ -411,10 +442,12 @@ validateProposalsForEditor kc expRev expDev receipt batch props = do
               (TInt zw _, InstConst (CBits cw _ raw)) => zw == w && cw == w && maskBits w raw == 0
               _                                       => False
             Nothing => False
-      let expected = if zeroNode b then Just a else if zeroNode a then Just b else Nothing
-      unless (expected == Just p.survivingOperand && isJust (kcDef kc p.survivingOperand))
+      let expected = if zeroNode b then Just (the Bits32 1, a)
+                     else if zeroNode a then Just (the Bits32 2, b)
+                     else Nothing
+      unless (expected == Just (p.candidateBits, p.survivingOperand) && isJust (kcDef kc p.survivingOperand))
              (Left (BatchInvalidProposal p.nodeId p.survivingOperand))
-      go (SS.insert p.row seen) ps ((p.nodeId, p.survivingOperand) :: acc)
+      go bodyMap (SS.insert p.row seen) ps ((p.fnId, p.nodeId, p.survivingOperand) :: acc)
 
 ||| End-to-end M2 Max crossover accounting separating cold compile from resident
 ||| amortized dispatch across N / 2N / 4N scaled batches.

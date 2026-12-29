@@ -137,8 +137,9 @@ intProduct = product (TInt W64 Signed) (TInt W64 Signed) fpContractStrict (exten
 
 productDesc : FnGraph -> Tested ContractionDesc
 productDesc graph = do
-  _ <- assertOk "verify product" (verifyFn PhPostArrays emptyTypeEnv [] [] graph)
-  (desc, bits) <- assertOk "recognize product" (parseSeededContraction graph)
+  linked <- assertOk "verify product" (checkLinked PhPostArrays noImports (kernelModule graph []))
+  let [cb] = linkedBodies linked | _ => Left (Broken "expected single checked body")
+  (desc, bits) <- assertOk "recognize product" (parseSeededContraction cb)
   expect "positive zero accumulator" 0 bits
   Right desc
 
@@ -460,45 +461,73 @@ checkKernelProvenanceContract = do
 
 checkGpuBatchAndControls : Tested (List String)
 checkGpuBatchAndControls = do
-  -- Hand-built aligned column batch exercising:
-  --   row 0: BlockArg i32 (sentinel operands)
-  --   row 1: zero const (W32)
-  --   row 2: zero const (W32, e.g. CBits W8 256 already masked to 1)
-  --   row 3: AluAdd (row 0, row 1)  -> rhs zero wins (code 1, survive row 0)
-  --   row 4: AluAdd (row 1, row 0)  -> lhs zero (code 2, survive row 0)
-  --   row 5: AluAdd (row 1, row 2)  -> 0+0 tie-break: rhs zero wins (code 1, survive row 1)
-  --   row 6: non-integer / AluFAdd  -> opTag = 0 (excluded!)
-  --   row 7: sentinel (defCount = 7)
-  let ids   = [idAt 0, idAt 1, idAt 2, idAt 3, idAt 4, idAt 5, idAt 6]
-      batch = MkColumnBatch 42 [MkFnSpan (idAt 0) 1 7 7] 7 ids
-                [0, 0, 0, 1, 1, 1, 0, 0]
-                [32, 32, 32, 32, 32, 32, 0, 0]
-                [7, 7, 7, 0, 1, 1, 0, 7]
-                [7, 7, 7, 1, 0, 2, 1, 7]
-                [0, 1, 1, 0, 0, 0, 0, 0]
-      oracle = referenceAddZeroBatch batch
-      rawOk  = [0, 0, 0, 1, 2, 1, 0]
-      rawSent = [0, 0, 0, noWriteSentinel, 2, 1, 0]
-      rawBad  = [0, 0, 0, 9, 2, 1, 0]
-      okRcpt  = MkPhysicalDispatchReceipt 42 (ProfMetal MetalM2) 1 "plan" "req" "bld" 1 10.0 10.5 160 28 7 True
+  -- Build two checked functions with IDENTICAL local UOpIds and OPPOSITE
+  -- zero candidates (fn 1: rhs-zero -> code 1; fn 2: lhs-zero -> code 2)
+  -- using only `UOp.Schedule.Apply` checked constructors.
+  let mkAddZeroFn : String -> FnId -> Bool -> FnGraph
+      mkAddZeroFn name fid rhsZero =
+        { fnId := fid } $ arrayKernel name (FixedRows 4) [(TLArray 1 i32T, Borrow), (TLArray 1 i32T, Unique)] $
+          \[inBuf, outBuf], nRows => do
+            (r ** ix) <- gridAxis
+            let i = ix.counter
+            x   <- emitLoad i32T r inBuf i
+            z   <- int32 0 r
+            add <- if rhsZero then emitAlu AluAdd i32T r [x, z.ref]
+                              else emitAlu AluAdd i32T r [z.ref, x]
+            st  <- emitStore r outBuf i add
+            globalRange rootId r nRows ix [x, st] []
+      fn1 = mkAddZeroFn "add_zero_rhs" (idAt 1) True
+      fn2 = mkAddZeroFn "add_zero_lhs" (idAt 2) False
+      batchAdd0 = addZeroBatchGraph 37
+      batchUse  = useCountBatchGraph 37
+  lnk1 <- assertOk "check fn1" (checkLinked PhPostArrays noImports (kernelModule fn1 []))
+  lnk2 <- assertOk "check fn2" (checkLinked PhPostArrays noImports (kernelModule fn2 []))
+  _    <- assertOk "check addZeroBatchGraph 37" (checkLinked PhPostArrays noImports (kernelModule batchAdd0 []))
+  _    <- assertOk "check useCountBatchGraph 37" (checkLinked PhPostArrays noImports (kernelModule batchUse []))
+  let ([cb1], [cb2]) = (linkedBodies lnk1, linkedBodies lnk2) | _ => Left (Broken "expected single checked bodies")
+      kc1 = MkKernelChecked cb1
+      kc2 = MkKernelChecked cb2
+      bodies = [(idAt 1, kc1), (idAt 2, kc2)]
+  batch <- assertOk "extract multi-fn column batch" (extractColumnBatch 42 bodies)
+  let oracle = referenceAddZeroBatch batch
+  [p1, p2] <- pure oracle | _ => Left (Broken ("expected 2 proposals, got " ++ show (length oracle)))
+  let rawFor : Nat -> Int32
+      rawFor r = if r == p1.row then cast p1.candidateBits else if r == p2.row then cast p2.candidateBits else 0
+      rawOk   = map rawFor (if batch.defCount == 0 then [] else [0 .. minus batch.defCount 1])
+      rawSent = map (\r => if r == p1.row then noWriteSentinel else rawFor r) (if batch.defCount == 0 then [] else [0 .. minus batch.defCount 1])
+      rawBad  = map (\r => if r == p1.row then the Int32 9 else rawFor r) (if batch.defCount == 0 then [] else [0 .. minus batch.defCount 1])
+      okRcpt  = MkPhysicalDispatchReceipt 42 (ProfMetal MetalM2) 1 "plan" "req" "bld" 1 10.0 10.5 160 28 batch.defCount True
       zeroOrd = { dispatchOrdinal := 0 } okRcpt
       badTime = { gpuEndSec := 9.0 } okRcpt
       badRev  = { revisionId := 41 } okRcpt
       badDev  = { deviceTarget := ProfPtx PtxSm86 } okRcpt
       noSent  = { sentinelCleared := False } okRcpt
+      forgedFn   = { fnId := idAt 2 } p1
+      forgedBits = { candidateBits := 2 } p1
+      forgedNode = { nodeId := idAt 99 } p1
+      crossBatch = { lhsRow := map (\r => if r == p1.row then cast p2.row else fromMaybe (cast batch.defCount) (listNth r batch.lhsRow)) (if batch.defCount == 0 then [] else [0 .. batch.defCount]) } batch
       sample  = MkCrossoverSample 37 True 100.0 10.0 25000.0 150.0 20.0 10.0 50.0 30.0
   decoded <- assertOk "decode valid add-zero proposals" (decodeProposals batch rawOk)
+  validated <- assertOk "A5 validate multi-fn proposals" (validateProposalsForEditor bodies 42 (ProfMetal MetalM2) okRcpt batch decoded)
   let diffEq = compareProposals decoded oracle
-      diffFP = compareProposals (MkAddZeroProposal 42 6 (idAt 6) (idAt 0) 1 :: decoded) oracle
+      diffFP = compareProposals (forgedNode :: decoded) oracle
       diffOm = compareProposals (drop 1 decoded) oracle
   traverse id
-    [ assertEq "oracle matches decoded add-zero batch (incl. 0+0 rhs-first tie-break)" oracle decoded
+    [ assertEq "two functions keep distinct fnIds and opposite codes" (idAt 1, 1, idAt 2, 2, True) (p1.fnId, p1.candidateBits, p2.fnId, p2.candidateBits, p1.nodeId == p2.nodeId)
+    , assertEq "oracle matches decoded multi-fn add-zero batch" oracle decoded
+    , assertEq "A5 validated count matches" 2 (length validated)
     , assertEq "zero false positives" [] diffEq.falsePositives
     , assertEq "zero omissions" [] diffEq.omissions
     , assertEq "false positive surfaced" 1 (length diffFP.falsePositives)
     , assertEq "omission surfaced" 1 (length diffOm.omissions)
-    , assertErr "no-write sentinel rejected" (\case BatchSentinelUncleared 3 => True; _ => False) (decodeProposals batch rawSent)
-    , assertErr "invalid proposal code rejected" (\case BatchInvalidCode 3 9 => True; _ => False) (decodeProposals batch rawBad)
+    , assertErr "duplicate FnId rejected" (\case BatchDuplicateFn _ => True; _ => False) (extractColumnBatch 42 [(idAt 1, kc1), (idAt 1, kc1)])
+    , assertErr "cross-function operand row rejected" (\case BatchCrossFunctionRow _ _ => True; _ => False) (decodeProposals crossBatch rawOk)
+    , assertErr "forged fnId rejected" (\case BatchWrongFunction _ _ => True; _ => False) (validateProposalsForEditor bodies 42 (ProfMetal MetalM2) okRcpt batch [forgedFn])
+    , assertErr "forged candidateBits rejected" (\case BatchInvalidProposal _ _ => True; _ => False) (validateProposalsForEditor bodies 42 (ProfMetal MetalM2) okRcpt batch [forgedBits])
+    , assertErr "forged nodeId rejected" (\case BatchForgedRow _ => True; _ => False) (validateProposalsForEditor bodies 42 (ProfMetal MetalM2) okRcpt batch [forgedNode])
+    , assertErr "duplicate row rejected" (\case BatchDuplicateRow _ => True; _ => False) (validateProposalsForEditor bodies 42 (ProfMetal MetalM2) okRcpt batch [p1, p1])
+    , assertErr "no-write sentinel rejected" (\case BatchSentinelUncleared _ => True; _ => False) (decodeProposals batch rawSent)
+    , assertErr "invalid proposal code rejected" (\case BatchInvalidCode _ 9 => True; _ => False) (decodeProposals batch rawBad)
     , assertOk "valid physical dispatch receipt" (verifyDispatchReceipt 42 (ProfMetal MetalM2) okRcpt)
     , assertErr "prepared-only zero dispatch rejected" (\case BatchMissingDispatch => True; _ => False) (verifyDispatchReceipt 42 (ProfMetal MetalM2) zeroOrd)
     , assertErr "invalid GPU timestamp rejected" (\case BatchInvalidTimestamps _ _ => True; _ => False) (verifyDispatchReceipt 42 (ProfMetal MetalM2) badTime)
@@ -516,8 +545,8 @@ checkGpuBatchAndControls = do
     , assertEq "Metal refuses W8 SIMD combine" False (tySupportsWarpSimdCombine BackendMetal (TInt W8 Signed))
     , assertEq "Metal permits W16/W32 SIMD combine" True (tySupportsWarpSimdCombine BackendMetal (TInt W16 Signed) && tySupportsWarpSimdCombine BackendMetal (TInt W32 Signed))
     , assertEq "cold single-pass add-zero does not beat CPU" False (gpuBeatsCpu sample)
-    , assertEq "add-zero batch graph has odd-extent safe dense rows" 31 (length (addZeroBatchGraph 37).nodes)
-    , assertEq "use-count growth graph has dense rows" 17 (length (useCountBatchGraph 37).nodes) ]
+    , assertEq "add-zero batch graph has odd-extent safe dense rows" 35 (length batchAdd0.nodes)
+    , assertEq "use-count growth graph has dense rows" 17 (length batchUse.nodes) ]
 
 export
 scheduleSuites : List (Lazy (Tested (List String)))

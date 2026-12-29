@@ -4,13 +4,6 @@
 ||| memory map and every arithmetic conversion together until scheduling.
 module UOp.Schedule.Contraction
 
-import Data.DPair
-import Data.List
-import Data.List1
-import Data.Maybe
-import Data.SortedMap as SM
-import Data.String
-import Concurrent.Process
 import Core.Context
 import Core.Core
 import Core.Directory
@@ -18,6 +11,12 @@ import Core.Identity
 import Core.Name
 import Core.Name.Namespace
 import Core.Options
+import Data.DPair
+import Data.List
+import Data.List1
+import Data.Maybe
+import Data.SortedMap as SM
+import Data.String
 import Front
 import Front.Diag
 import Idris.Error
@@ -29,7 +28,6 @@ import Libraries.Utils.Path
 import System
 import System.Directory
 import System.File
-import Typecomb.Core.Cursor
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Delivery
@@ -38,7 +36,6 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Pipeline
-import UOp.Pass.Rangeify
 import UOp.Schedule.Apply
 import UOp.Schedule.Legality
 import UOp.Schedule.Search
@@ -50,7 +47,6 @@ import UOp.Types
 %default total
 
 ||| A dynamic bound is the signed i64 supplied at this argument slot.
-||| The caller must establish its range before using it to size storage.
 public export
 data AffineBound = BoundNat Nat | BoundArg Nat
 
@@ -60,32 +56,20 @@ Eq AffineBound where
   BoundArg a == BoundArg b = a == b
   _ == _ = False
 
-||| A row can expose the ordered result, a scaled result, or both.
-||| Scaling follows the reduction, including when it returns the seed.
 public export
-data SumOutput
-  = SumOnly Nat
-  | ScaledOnly Bits64 Nat
-  | SumAndScaled Nat Bits64 Nat
+data SumOutput = SumOnly Nat | ScaledOnly Bits64 Nat | SumAndScaled Nat Bits64 Nat
 
-||| The single read is at offset + row * rowStride + col * colStride.
-||| A zero stride broadcasts.
 public export
 record AffineRead where
   constructor MkAffineRead
   cols : AffineBound
-  inputSlot : Nat
-  offset, rowStride, colStride : Nat
+  inputSlot, offset, rowStride, colStride : Nat
 
-||| A segment reads [offsets[i], offsets[i+1]) in order. Bindings prove
-||| monotone offsets spanning the entries and bounded sample indices.
 public export
 data RowSource : Type where
   ReadRows : AffineRead -> RowSource
   SegmentedRows : (offsets, indices, weights, samples : Nat) -> RowSource
 
-||| A map needs a rectangular result. A fold can reduce a different
-||| number of elements per row. Keep literals until their F32 narrowing.
 public export
 data ArrayAction
   = ScaleMap AffineRead Bits64 Nat
@@ -94,15 +78,11 @@ data ArrayAction
 i64 : Ty
 i64 = TInt W64 Signed
 
--- Nonnegative strides put the last element at the far corner. An empty
--- domain reads no prefix of the backing, even with a nonzero offset.
 export
 storageSpan : (rows, cols, pitch, step, offset : Nat) -> Nat
 storageSpan (S i) (S j) pitch step offset = S (offset + i * pitch + j * step)
 storageSpan _ _ _ _ _ = 0
 
-||| A pitched matrix has a contiguous row per independent writer.
-||| Only an input view may broadcast or transpose those coordinates.
 public export
 data StorageDomain
   = Pitched AffineBound AffineBound AffineBound AffineBound AffineBound
@@ -117,16 +97,12 @@ rowWidth : ArrayAction -> AffineBound
 rowWidth (ScaleMap v _ _) = v.cols
 rowWidth (SumRows {}) = BoundNat 1
 
-||| The caller establishes exclusivity of every contiguous output.
 export
 data ArrayKernel = MkArrayKernel AffineBound ArrayAction
 
-export
-(.rows) : ArrayKernel -> AffineBound
+export (.rows) : ArrayKernel -> AffineBound
 (.rows) (MkArrayKernel rows _) = rows
-
-export
-(.action) : ArrayKernel -> ArrayAction
+export (.action) : ArrayKernel -> ArrayAction
 (.action) (MkArrayKernel _ action) = action
 
 public export
@@ -134,8 +110,8 @@ data StoragePort = AtSlot Nat | ResultBuffers | ScratchBytes Nat
 
 public export
 Show StoragePort where
-  show (AtSlot i) = "slot " ++ show i
-  show ResultBuffers = "output"
+  show (AtSlot i)       = "slot " ++ show i
+  show ResultBuffers    = "output"
   show (ScratchBytes n) = "scratch (" ++ show n ++ " bytes)"
 
 public export
@@ -178,8 +154,7 @@ data KernelError
   | MissingRange UOpId | BadRange UOpId | RangeBinding UOpId
   | CpuLegality LegalErr | CpuRequestMismatch
   | CpuSlot Nat | CpuRows | CpuRhs | CpuOperand Ty MmaInputRounding
-  | CpuOutput Ty | CpuAccumulator Ty
-  | ConstructionMismatch String
+  | CpuOutput Ty | CpuAccumulator Ty | ConstructionMismatch String
 
 public export
 Show KernelError where
@@ -203,19 +178,36 @@ Show KernelError where
   show (CpuAccumulator t) = "CPU register tiles require F32 accumulation, got " ++ show t
   show (ConstructionMismatch msg) = "kernel construction mismatch: " ++ msg
 
+||| Monomorphic wrapper around A4's sealed `CheckedBody` carried from `ArrayProgram.checked`.
+export
+data KernelChecked : Type where
+  MkKernelChecked : {0 ds : Declarations} -> CheckedBody PhPostArrays ds -> KernelChecked
+
+export kcGraph : KernelChecked -> FnGraph
+kcGraph (MkKernelChecked cb) = checkedGraph cb
+export kcNode : KernelChecked -> UOpId -> Maybe UOpNode
+kcNode (MkKernelChecked cb) = bodyNode cb
+export kcRegion : KernelChecked -> RegionId -> Maybe RegionNode
+kcRegion (MkKernelChecked cb) = bodyRegion cb
+export kcDef : KernelChecked -> UOpId -> Maybe Definition
+kcDef (MkKernelChecked cb) = bodyDef cb
+export kcIsSubtree : KernelChecked -> (anc, child : RegionId) -> Bool
+kcIsSubtree (MkKernelChecked cb) = bodyIsSubtree cb
+export kcHasPosition : KernelChecked -> UOpId -> Bool
+kcHasPosition (MkKernelChecked cb) = bodyHasPosition cb
+export kcScopeVisible : KernelChecked -> (siteR, ownerR : RegionId) -> Maybe Point
+kcScopeVisible (MkKernelChecked cb) = bodyScopeVisible cb
+
 boundValue : (Nat -> Either StorageFault (Maybe Integer)) -> AffineBound -> Either StorageFault (Maybe Integer)
 boundValue _ (BoundNat n) = Right (Just (cast n))
 boundValue lookupArg (BoundArg slot) = lookupArg slot
 
--- Planning can defer an argument; dispatch requires it.
 boundExtent : (Nat -> Either StorageFault (Maybe Integer)) -> AffineBound -> Either StorageFault (Maybe Nat)
 boundExtent _ (BoundNat n) = Right (Just n)
 boundExtent lookupArg (BoundArg slot) = do
   Just n <- lookupArg slot | Nothing => Right Nothing
   if n < 0 then Left (NegativeBound slot n) else Right (Just (cast n))
 
-||| An ordered offset window covers exactly [low, high) entries.
-||| An unordered gather observes both extrema but requires no ordering.
 public export
 record IndexBounds where
   constructor Observed
@@ -229,15 +221,9 @@ record DomainEnv where
   requireBytes : StoragePort -> Nat -> Either StorageFault ()
   indexBounds : (slot, start, endExclusive : Nat) -> Either StorageFault (Maybe IndexBounds)
 
-export
-planning : DomainEnv
+export planning : DomainEnv
 planning = Domains (const (Right Nothing)) (\_, _ => Right ()) (\_, _, _ => Right Nothing)
 
--- Metal's three-lane vector occupies four scalar slots. PTX accepts
--- scalar buffer elements only. Both layouts agree on scalar pitches.
--- Intentionally distinct from host `Layout.nativeSize`: un-converted `TVec`
--- buffers are forbidden at the host/device boundary (`Array.Device.encoding`
--- admits scalar elements only).
 export
 deviceStride : Ty -> Nat
 deviceStride (TVec n el) = (if n == 3 then 4 else n) * deviceStride el
@@ -245,38 +231,29 @@ deviceStride t = tyElemBytes t
 
 export
 checkSpan : DomainEnv -> StoragePort -> Ty -> Nat -> Either StorageFault ()
-checkSpan env port ty count = do
+checkSpan env port ty count =
   let bytes = count * deviceStride ty
-  if bytes <= 0x7FFFFFFFFFFFFFFF
-    then env.requireBytes port bytes
-    else Left (SpanOverflow port)
+  in if bytes <= 0x7FFFFFFFFFFFFFFF then env.requireBytes port bytes else Left (SpanOverflow port)
 
--- A row of an ordinary chunk loop can read beyond its logical width.
--- Require those extra elements at the far corner independently of pitch.
 checkMatrix : DomainEnv -> StoragePort -> Ty -> Nat -> Nat ->
               AffineBound -> Maybe Integer -> Maybe Integer -> Nat -> Either StorageFault ()
 checkMatrix env port ty rows cols pitch dr dc extra = do
   Just stride <- boundValue env.scalar pitch | Nothing => Right ()
   when (stride < cast cols) (Left (PitchTooSmall port))
-  -- A valid origin is nonnegative. Check intermediate signed i64 overflow
-  -- BEFORE cancellation (e.g. `2^61 * 4 + (-2^63) = 0`).
+  -- Check intermediate signed i64 overflow BEFORE cancellation (e.g. `2^61 * 4 + (-2^63) = 0`).
   let i64Lo : Integer = -9223372036854775808
       i64Hi : Integer = 9223372036854775807
   offset <- case (dr, dc) of
     (Just r, Just c) => do
       let term = r * stride
-      when (term < i64Lo || term > i64Hi) (Left CoordOverflow)
-      let sum = term + c
-      when (sum < i64Lo || sum > i64Hi) (Left CoordOverflow)
+          sum  = term + c
+      when (term < i64Lo || term > i64Hi || sum < i64Lo || sum > i64Hi) (Left CoordOverflow)
       Right sum
     _ => Right 0
   when (offset < 0) (Left (NegativeOrigin port))
-  -- A zero-area view may start one past its buffer, but cannot fabricate
-  -- an out-of-bounds origin or dispense with its backing identity.
   checkSpan env port ty (if rows == 0 || cols == 0 then cast offset
                              else extra + storageSpan rows cols (cast stride) 1 (cast offset))
 
--- Only the occupied lanes of the last tile contribute.
 interleavedSpan : Nat -> Nat -> Nat -> Nat
 interleavedSpan (S i) n b = storageSpan (S (natDiv i b)) n (n * b) b (natMod i b)
 interleavedSpan Z _ _ = 0
@@ -292,8 +269,6 @@ checkDomain env port ty (Interleaved rows cols b) = do
   Just n <- boundExtent env.scalar cols | Nothing => Right ()
   checkSpan env port ty (interleavedSpan m n b)
 
--- Read the same row action the emitter consumes. A zero-length fold
--- still writes a seed for each row. Empty segments read only offsets.
 export
 checkStorage : DomainEnv -> ArrayKernel -> Either StorageFault ()
 checkStorage env (MkArrayKernel rows action) = do
@@ -318,13 +293,6 @@ checkStorage env (MkArrayKernel rows action) = do
     affine : Nat -> Nat -> AffineRead -> Either StorageFault ()
     affine m n v = checkSpan env (AtSlot v.inputSlot) TF32 (storageSpan m n v.rowStride v.colStride v.offset)
 
-node : FnGraph -> UOpId -> Maybe UOpNode
-node fg u = find (\n => n.nodeId == u) fg.nodes
-
-entryArgs : FnGraph -> Maybe (List BlockArg)
-entryArgs fg = fg.rootArgs
-
-||| Only a root parameter can name an invocation argument.
 slotOf : FnGraph -> Ty -> OwnershipMode -> UOpId -> Maybe Nat
 slotOf fg ty mode u = do
   root <- fastRootRegion fg
@@ -332,199 +300,163 @@ slotOf fg ty mode u = do
   guard (arg.argTy == ty && arg.argMode == mode) $> slot
 
 export
-affineBound : FnGraph -> UOpId -> Maybe AffineBound
-affineBound fg u = do
-  let Just n = node fg u | Nothing => BoundArg <$> slotOf fg i64 Borrow u
+affineBoundAt : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> Maybe AffineBound
+affineBoundAt at fg u = do
+  let Just n = at u | Nothing => BoundArg <$> slotOf fg i64 Borrow u
   let (TInt W64 Signed, InstConst (CBits W64 Signed raw), []) = (n.ty, n.instr, n.src) | _ => Nothing
       v = interpBits W64 Signed raw
   guard (v >= 0) $> BoundNat (cast v)
 
-constant : FnGraph -> UOpId -> Maybe Nat
-constant fg u = do
-  BoundNat k <- affineBound fg u | _ => Nothing
-  Just k
+constantAt : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> Maybe Nat
+constantAt at fg u = case affineBoundAt at fg u of Just (BoundNat k) => Just k; _ => Nothing
 
-floatOperand : FnGraph -> UOpId -> Maybe Bits64
-floatOperand fg u = do
-  castNd <- node fg u
+floatOperandAt : (UOpId -> Maybe UOpNode) -> UOpId -> Maybe Bits64
+floatOperandAt at u = do
+  castNd <- at u
   let (TF32, InstCast CastNumNarrow, [src]) = (castNd.ty, castNd.instr, castNd.src) | _ => Nothing
-  raw <- node fg src
+  raw <- at src
   let (TF64, InstConst (CF64 payload), []) = (raw.ty, raw.instr, raw.src) | _ => Nothing
   Just payload
 
-binary : FnGraph -> Ty -> AluOp -> UOpId -> Maybe (UOpId, UOpId)
-binary fg ty op u = do
-  n <- node fg u
+binaryAt : (UOpId -> Maybe UOpNode) -> Ty -> AluOp -> UOpId -> Maybe (UOpId, UOpId)
+binaryAt at ty op u = do
+  n <- at u
   let [x, y] = n.src | _ => Nothing
   guard (n.ty == ty && n.instr == InstAlu op) $> (x, y)
-
-||| Parse the complete input map. Matching an axis somewhere inside the
-||| address expression would also accept permutations and indirect loads.
-inputMap : FnGraph -> UOpId -> UOpId -> UOpId -> Maybe (Nat, Nat, Nat)
-inputMap fg i j addr = do
-  let Nothing = rowPitch (node fg) i j addr
-        | Just pitch => map (\p => (0, p, 1)) (constant fg pitch)
-  (base, offset) <- binary fg i64 AluAdd addr
-  (row, col) <- binary fg i64 AluAdd base
-  (x, rs) <- binary fg i64 AluMul row
-  (y, cs) <- binary fg i64 AluMul col
-  guard (x == i && y == j)
-  [| (,,) (constant fg offset) (constant fg rs) (constant fg cs) |]
 
 data Iteration = FreeAxis | AddAxis Bits64 FoldPermission
 
 record Counted where
   constructor MkCounted
   iteration : Iteration
-  extent : UOpId
-  iv : UOpId
+  extent, iv : UOpId
   body : RegionNode
 
-returned : FnGraph -> RegionNode -> Maybe UOpId
-returned fg body = do
-  t <- node fg body.term
-  let (InstReturn, [v]) = (t.instr, t.src) | _ => Nothing
-  Just v
-
-unitExit : FnGraph -> RegionNode -> Maybe ()
-unitExit fg body = do
-  v <- returned fg body >>= node fg
-  guard (v.instr == InstConst CUnit)
-
-counted : FnGraph -> RegionNode -> UOpNode -> Maybe Counted
-counted fg parent n = do
+countedAt : KernelChecked -> RegionNode -> UOpNode -> Maybe Counted
+countedAt kc parent n = do
   (ext, bodyId, iteration) <- case (n.instr, n.ty, n.src) of
     (InstRange AxisGlobal b, TUnit, [e]) => Just (e, b, FreeAxis)
-    (InstRange AxisLoop b, TUnit, [e]) => Just (e, b, FreeAxis)
+    (InstRange AxisLoop b, TUnit, [e])   => Just (e, b, FreeAxis)
     _ => do
       red <- viewReduction n
       let (AcAdd, TF32) = (red.combiner, red.accTy) | _ => Nothing
-      bits <- floatOperand fg red.seed
+      bits <- floatOperandAt (kcNode kc) red.seed
       Just (red.extent, red.bodyId, AddAxis bits red.permission)
   let kind = case iteration of FreeAxis => RgnRangeBody; AddAxis _ _ => RgnReduceBody
-  body <- lookupRegion bodyId fg.regions
+  body <- kcRegion kc bodyId
   iv <- singleInduction body
   guard (n.home == parent.rgnId && body.parent == Just parent.rgnId && body.kind == kind && null body.decls)
   Just (MkCounted iteration ext iv body)
 
-readAt : FnGraph -> Ty -> UOpId -> Maybe (Nat, UOpId)
-readAt fg ty id = do
-  ld <- node fg id
-  let (InstLoad, [src, ix]) = (ld.instr, ld.src) | _ => Nothing
-  slot <- slotOf fg (TLArray 1 ty) Borrow src
-  guard (ld.ty == ty) $> (slot, ix)
-
-affineRead : FnGraph -> UOpId -> Counted -> UOpId -> Maybe AffineRead
-affineRead fg i col ld = do
-  cols <- affineBound fg col.extent
-  (input, ix) <- readAt fg TF32 ld
-  (off, rs, cs) <- inputMap fg i col.iv ix
-  Just (MkAffineRead cols input off rs cs)
-
--- Both offset loads, the count, both uses of the entry position and
--- the final gather belong to a single ordered read. Repeated sample
--- indices contribute once per entry, including across segment boundaries.
-rowSource : FnGraph -> UOpId -> Counted -> List UOpId -> UOpId -> Maybe RowSource
-rowSource fg i col before value = case (before, col.body.stmts) of
-  ([], [ld]) => guard (value == ld) *> (ReadRows <$> affineRead fg i col ld)
-  ([lo, hi], [idx, weight, sample]) => do
-    (offsets, start) <- readAt fg i64 lo
-    (other, stop) <- readAt fg i64 hi
-    (row, step) <- binary fg i64 AluAdd stop
-    one <- constant fg step
-    (end, begin) <- binary fg i64 AluSub col.extent
-    guard (offsets == other && start == i && row == i && one == 1 && begin == lo && end == hi)
-    (indices, pos) <- readAt fg i64 idx
-    (base, j) <- binary fg i64 AluAdd pos
-    (weights, at) <- readAt fg TF32 weight
-    (samples, key) <- readAt fg TF32 sample
-    (x, w) <- binary fg TF32 AluFMul value
-    guard (base == lo && j == col.iv && pos == at && key == idx && x == sample && w == weight)
-    Just (SegmentedRows offsets indices weights samples)
-  _ => Nothing
-
-output : FnGraph -> UOpId -> Maybe (Nat, UOpId, UOpId)
-output fg id = do
-  st <- node fg id
-  let (InstStore, TUnit, [dst, ix, val]) = (st.instr, st.ty, st.src) | _ => Nothing
-  slot <- slotOf fg (TLArray 1 TF32) Unique dst
-  Just (slot, ix, val)
-
-scale : FnGraph -> UOpId -> UOpId -> Maybe Bits64
-scale fg source scaled = do
-  (v, coeff) <- binary fg TF32 AluFMul scaled
-  guard (v == source) *> floatOperand fg coeff
-
-||| Preserve both the value and the order of the stores. Unique arguments
-||| require disjoint bindings, and the same destination cannot occur twice.
-rowOutputs : FnGraph -> UOpId -> UOpId -> List UOpId -> Maybe SumOutput
-rowOutputs fg i red [st] = do
-  (slot, ix, val) <- output fg st
-  if ix /= i then Nothing
-    else if val == red then Just (SumOnly slot)
-    else [| ScaledOnly (scale fg red val) (pure slot) |]
-rowOutputs fg i red [raw, scaled] = do
-  (first, ix, val) <- output fg raw
-  (second, jx, result) <- output fg scaled
-  bits <- scale fg red result
-  guard (ix == i && jx == i && val == red && first /= second) $> SumAndScaled first bits second
-rowOutputs _ _ _ _ = Nothing
-
-||| A verified function anchors heap reads and effects in statement spines.
-||| Consume the entire three-region spine, including all return values.
-||| Any extra use or effect keeps the ordinary graph lowering.
-extractArray : FnGraph -> Maybe ArrayKernel
-extractArray fg = do
-  root <- fastRootRegion fg
+extractArray : KernelChecked -> Maybe ArrayKernel
+extractArray kc = do
+  let fg = kcGraph kc
+      at = kcNode kc
+  root <- kcRegion kc fg.root
   guard (null root.decls)
   let [outer] = root.stmts | _ => Nothing
-  row <- node fg outer >>= counted fg root
+  row <- at outer >>= countedAt kc root
   let FreeAxis = row.iteration | _ => Nothing
-  rows <- affineBound fg row.extent
-  unitExit fg root
-  unitExit fg row.body
-  -- Only a ragged row reads its two bounds before entering the fold.
+  rows <- affineBoundAt at fg row.extent
+  guard (unitReturn at root && unitReturn at row.body)
   let (first :: following) = row.body.stmts | _ => Nothing
-  head <- node fg first
+  head <- at first
   (before, inner, rest) <- case head.instr of
     InstLoad => do
       let (hi :: axis :: stores) = following | _ => Nothing
-      loop <- node fg axis
+      loop <- at axis
       Just ([first, hi], loop, stores)
     _ => Just ([], head, following)
-  col <- counted fg row.body inner
-  -- Only the map has a second free axis. A reduction writes its
-  -- results after the last term, independently of the row length.
+  col <- countedAt kc row.body inner
   action <- case col.iteration of
     FreeAxis => do
       let ([], [], [ld, st]) = (before, rest, col.body.stmts) | _ => Nothing
-      unitExit fg col.body
-      src <- affineRead fg row.iv col ld
-      (slot, ix, v) <- output fg st
-      width <- rowPitch (node fg) row.iv col.iv ix
-      stride <- affineBound fg width
-      bits <- scale fg ld v
+      guard (unitReturn at col.body)
+      src <- affineRead at fg row.iv col ld
+      (slot, ix, v) <- output at fg st
+      stride <- rowPitch at row.iv col.iv ix >>= affineBoundAt at fg
+      bits <- scale at ld v
       guard (stride == src.cols) $> ScaleMap src bits slot
     AddAxis bits contract => do
-      value <- returned fg col.body
-      src <- rowSource fg row.iv col before value
-      outputs <- rowOutputs fg row.iv inner.nodeId rest
+      value <- returnedValue at col.body
+      src <- rowSource at fg row.iv col before value
+      outputs <- rowOutputs at fg row.iv inner.nodeId rest
       Just (SumRows src bits contract outputs)
-  -- Shape verification establishes scope. Even an unreferenced read
-  -- or effect outside the matched spines cannot disappear on emission.
   let consumed = [outer, root.term, row.body.term, col.body.term] ++ row.body.stmts ++ col.body.stmts
-  guard (not (any (uncovered consumed) fg.nodes))
-  Just (MkArrayKernel rows action)
+  guard (not (any (uncovered consumed) fg.nodes)) $> MkArrayKernel rows action
   where
+    readAt : (UOpId -> Maybe UOpNode) -> FnGraph -> Ty -> UOpId -> Maybe (Nat, UOpId)
+    readAt at fg ty id = do
+      ld <- at id
+      let (InstLoad, [src, ix]) = (ld.instr, ld.src) | _ => Nothing
+      slot <- slotOf fg (TLArray 1 ty) Borrow src
+      guard (ld.ty == ty) $> (slot, ix)
+
+    inputMap : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> UOpId -> UOpId -> Maybe (Nat, Nat, Nat)
+    inputMap at fg i j addr =
+      maybe (do (base, offset) <- binaryAt at i64 AluAdd addr
+                (row, col) <- binaryAt at i64 AluAdd base
+                (x, rs) <- binaryAt at i64 AluMul row
+                (y, cs) <- binaryAt at i64 AluMul col
+                guard (x == i && y == j)
+                [| (,,) (constantAt at fg offset) (constantAt at fg rs) (constantAt at fg cs) |])
+            (\pitch => map (\p => (0, p, 1)) (constantAt at fg pitch))
+            (rowPitch at i j addr)
+
+    affineRead : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> Counted -> UOpId -> Maybe AffineRead
+    affineRead at fg i col ld = do
+      cols <- affineBoundAt at fg col.extent
+      (input, ix) <- readAt at fg TF32 ld
+      (off, rs, cs) <- inputMap at fg i col.iv ix
+      Just (MkAffineRead cols input off rs cs)
+
+    rowSource : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> Counted -> List UOpId -> UOpId -> Maybe RowSource
+    rowSource at fg i col before value = case (before, col.body.stmts) of
+      ([], [ld]) => guard (value == ld) *> (ReadRows <$> affineRead at fg i col ld)
+      ([lo, hi], [idx, weight, sample]) => do
+        (offsets, start) <- readAt at fg i64 lo
+        (other, stop) <- readAt at fg i64 hi
+        (row, step) <- binaryAt at i64 AluAdd stop
+        one <- constantAt at fg step
+        (end, begin) <- binaryAt at i64 AluSub col.extent
+        guard (offsets == other && start == i && row == i && one == 1 && begin == lo && end == hi)
+        (indices, pos) <- readAt at fg i64 idx
+        (base, j) <- binaryAt at i64 AluAdd pos
+        (weights, atW) <- readAt at fg TF32 weight
+        (samples, key) <- readAt at fg TF32 sample
+        (x, w) <- binaryAt at TF32 AluFMul value
+        guard (base == lo && j == col.iv && pos == atW && key == idx && x == sample && w == weight)
+        Just (SegmentedRows offsets indices weights samples)
+      _ => Nothing
+
+    output : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> Maybe (Nat, UOpId, UOpId)
+    output at fg id = do
+      st <- at id
+      let (InstStore, TUnit, [dst, ix, val]) = (st.instr, st.ty, st.src) | _ => Nothing
+      slot <- slotOf fg (TLArray 1 TF32) Unique dst
+      Just (slot, ix, val)
+
+    scale : (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> Maybe Bits64
+    scale at source scaled = do
+      (v, coeff) <- binaryAt at TF32 AluFMul scaled
+      guard (v == source) *> floatOperandAt at coeff
+
+    rowOutputs : (UOpId -> Maybe UOpNode) -> FnGraph -> UOpId -> UOpId -> List UOpId -> Maybe SumOutput
+    rowOutputs at fg i red [st] = do
+      (slot, ix, val) <- output at fg st
+      if ix /= i then Nothing else if val == red then Just (SumOnly slot) else (`ScaledOnly` slot) <$> scale at red val
+    rowOutputs at fg i red [raw, scaled] = do
+      (first, ix, val) <- output at fg raw
+      (second, jx, result) <- output at fg scaled
+      bits <- scale at red result
+      guard (ix == i && jx == i && val == red && first /= second) $> SumAndScaled first bits second
+    rowOutputs _ _ _ _ _ = Nothing
+
     uncovered : List UOpId -> UOpNode -> Bool
     uncovered ids n = case n.instr of
-      InstConst _ => False
-      InstAlu _ => False
-      InstCast _ => False
+      InstConst _ => False; InstAlu _ => False; InstCast _ => False
       _ => not (elem n.nodeId ids)
 
-||| Extents and leading dimensions come from the exact index expressions.
-||| A scheduling estimate cannot name a scalar argument or an empty axis.
 public export
 record DenseBounds where
   constructor MkDenseBounds
@@ -532,8 +464,6 @@ record DenseBounds where
   rhs : RhsStorage AffineBound
   outPitch : AffineBound
 
-||| Resolve exactly the operands used by this layout. A blocked RHS
-||| carries its own width and has no leading-dimension expression.
 export
 productBounds : Applicative f => (UOpId -> f AffineBound) -> ContractionDesc -> f DenseBounds
 productBounds {f} bound d =
@@ -541,29 +471,22 @@ productBounds {f} bound d =
       ap = Prelude.Interfaces.(<*>)
       rhs = case d.rhsStorage of
               RhsStrided tr pitch => map (RhsStrided tr) (bound pitch)
-              RhsBlockedN width => Prelude.Interfaces.pure (RhsBlockedN width)
+              RhsBlockedN width   => Prelude.Interfaces.pure (RhsBlockedN width)
   in ap (ap (ap (ap (ap (map MkDenseBounds (bound d.mExtent)) (bound d.nExtent)) (bound d.kExtent))
                 (bound d.lhsStride)) rhs) (bound d.outStride)
 
-directBounds : FnGraph -> ContractionDesc -> Either ContractionReject DenseBounds
-directBounds fg vc = do
-  let FormDenseSingle = vc.form
-        | _ => Left (RejectForm vc.form)
-  let Nothing = vc.rowOffSlot
-        | Just slot => Left (RejectRowOffset slot)
-  productBounds (\u => maybe (Left (RejectBound u)) Right (affineBound fg u)) vc
+directBounds : KernelChecked -> ContractionDesc -> Either ContractionReject DenseBounds
+directBounds kc vc = do
+  let FormDenseSingle = vc.form | _ => Left (RejectForm vc.form)
+  let Nothing = vc.rowOffSlot | Just slot => Left (RejectRowOffset slot)
+  productBounds (\u => maybe (Left (RejectBound u)) Right (affineBoundAt (kcNode kc) (kcGraph kc) u)) vc
 
-||| The result and the right-hand input need not have the same width.
-||| Gate/up reads a second slice. A chunk fold writes one partial per
-||| chunk to each of four separate buffers with four-byte elements.
 public export
 data ProductColumns
   = SameWidth
   | SecondSlice AffineBound
   | Partials AffineBound AffineBound ColumnRead (Maybe (Nat, Ty, ColumnRead))
 
--- Every output row stores even when K is zero. Inputs are live only
--- when both free axes run. A dynamic free axis can still make them empty.
 export
 checkProduct : DomainEnv -> ContractionDesc -> DenseBounds ->
                ProductColumns -> Either StorageFault ()
@@ -579,12 +502,9 @@ checkProduct env d b shape = do
       cc <- boundValue arg width
       case (nc, cc, columns) of
         (Just c, Just w, Just n) => do
-          Just pad <- pure (chunkPadding (cast c) w (cast n))
-            | Nothing => Left BadChunks
-          let padding : ColumnRead -> Nat
-              padding LogicalColumns = 0
-              padding WholeChunks = pad
-          traverse_ (\(slot,t,r) => checkSpan env (AtSlot slot) t (n + padding r)) mask
+          Just pad <- pure (chunkPadding (cast c) w (cast n)) | Nothing => Left BadChunks
+          let padding = \r => case r of LogicalColumns => 0; WholeChunks => pad
+          traverse_ (\(slot, t, r) => checkSpan env (AtSlot slot) t (n + padding r)) mask
           Right (nc, padding read)
         _ => Right (nc, 0)
     _ => Right (columns, 0)
@@ -592,66 +512,63 @@ checkProduct env d b shape = do
   traverse_ (\outs => checkMatrix env ResultBuffers d.outTy m outs b.outPitch shift (Just 0) 0) output
   let Just jCols = columns | Nothing => Right ()
   Just k <- boundExtent arg b.inner | Nothing => Right ()
-  checkMatrix env (AtSlot d.lhsSlot) d.inputTy
-              m k b.lhsPitch shift (Just 0) 0
+  checkMatrix env (AtSlot d.lhsSlot) d.inputTy m k b.lhsPitch shift (Just 0) 0
   cols <- case shape of
-    SecondSlice offset => do
-      Just off <- boundExtent arg offset | Nothing => Right jCols
-      Right (off + jCols)
+    SecondSlice offset => do Just off <- boundExtent arg offset | Nothing => Right jCols; Right (off + jCols)
     _ => Right jCols
   let port = AtSlot d.rhsSlot
-      reached : Nat
       reached = cols + extra
   case b.rhs of
-    RhsStrided True pitch => checkMatrix env port d.inputTy reached k pitch (Just 0) (Just 0) 0
+    RhsStrided True pitch  => checkMatrix env port d.inputTy reached k pitch (Just 0) (Just 0) 0
     RhsStrided False pitch => checkMatrix env port d.inputTy k cols pitch (Just 0) (Just 0) extra
-    RhsBlockedN width => when (m > 0 && jCols > 0) $ checkSpan env port d.inputTy (interleavedSpan reached k width)
+    RhsBlockedN width      => when (m > 0 && jCols > 0) $ checkSpan env port d.inputTy (interleavedSpan reached k width)
 
--- The region trees are disjoint. A rejected match retains its diagnostic
--- for specialized consumers while the graph remains available to others.
 public export
 data KernelForm
   = ArrayForm ArrayKernel
   | ProductForm ContractionDesc Bits32 (Either ContractionReject DenseBounds)
   | OtherForm ContractionReject
 
-classify : FnGraph -> Either StorageFault KernelForm
-classify fg = case extractArray fg of
-  Just op => checkStorage planning op $> ArrayForm op
-  Nothing => do
-    let Right (vc, seed) = parseSeededContraction fg | Left err => Right (OtherForm err)
-    let bounds = directBounds fg vc
-    traverse_ (\b => checkProduct planning vc b SameWidth) bounds
-    Right (ProductForm vc seed bounds)
+-- Closed-op, zero-GC GPU admissibility gate (moved in-line when Rangeify.idr retired).
+isFnGpuAdmissible : FnGraph -> Bool
+isFnGpuAdmissible fg =
+  if isNil fg.nodes || isNil fg.regions || not (isGpuParamTy fg.retTy) then False
+  else all (\r => all (isGpuParamTy . argTy) r.args) fg.regions
+       && all (\n => gpuOpAllowed n.op && isGpuParamTy n.ty
+                     && (n.op /= OpConst || isGpuScalarTy n.ty)
+                     && (case n.instr of InstAlloc a => isGpuAllocKind a; _ => True)) fg.nodes
 
--- Identify each product read and write by its real entry slot. The matcher
--- checks element types and auxiliary stores. Distinct slots may still name
--- the same backing, so binding must establish physical separation.
+classify : KernelChecked -> Either StorageFault KernelForm
+classify kc@(MkKernelChecked cb) = case extractArray kc of
+  Just op => checkStorage planning op $> ArrayForm op
+  Nothing => case parseSeededContraction cb of
+    Left err => Right (OtherForm err)
+    Right (vc, seed) => do
+      let bounds = directBounds kc vc
+      traverse_ (\b => checkProduct planning vc b SameWidth) bounds
+      Right (ProductForm vc seed bounds)
+
 portModes : List BlockArg -> KernelForm -> Bool
 portModes ps (ProductForm d _ _) =
   let mode = \i => map argMode (listNth i ps)
   in mode d.outBufSlot == Just Unique && mode d.lhsSlot == Just Borrow && mode d.rhsSlot == Just Borrow
 portModes _ _ = True
 
--- A generated product demands a grid. Its old descriptor and site ids
--- cannot cross packing or fusion. Read both axes from the planned spine.
--- Every `constructKernel` case carries a unified `ConstructionClaim` so
--- row scales, row sums, and weighted rows cannot bypass construction checks.
 rowExtentMatches : RowExtent -> AffineBound -> Bool
 rowExtentMatches (FixedRows m) (BoundNat n) = m == n
 rowExtentMatches ArgumentRows  (BoundArg _) = True
 rowExtentMatches _             _            = False
 
-sumOutMatches : RowResultSpec -> SumOutput -> Bool
-sumOutMatches RawRowOut        (SumOnly _)            = True
-sumOutMatches (ScaledRowOut f) (ScaledOnly g _)       = f == g
-sumOutMatches (BothRowOut f)   (SumAndScaled _ g _)   = f == g
-sumOutMatches _                _                      = False
-
 rowShapeOk : RowExtent -> Nat -> Nat -> Nat -> Nat -> AffineBound -> AffineRead -> Bool
 rowShapeOk rows cols rs cs off m view =
   rowExtentMatches rows m && view.cols == BoundNat cols
   && view.rowStride == rs && view.colStride == cs && view.offset == off
+
+sumOutMatches : RowResultSpec -> SumOutput -> Bool
+sumOutMatches RawRowOut        (SumOnly _)          = True
+sumOutMatches (ScaledRowOut f) (ScaledOnly g _)     = f == g
+sumOutMatches (BothRowOut f)   (SumAndScaled _ g _) = f == g
+sumOutMatches _                _                    = False
 
 rhsLayoutMatches : RhsLayout -> RhsStorage AffineBound -> Bool
 rhsLayoutMatches RhsNormal        (RhsStrided False _) = True
@@ -659,18 +576,17 @@ rhsLayoutMatches RhsTransposed    (RhsStrided True _)  = True
 rhsLayoutMatches (RhsBlockedN bn) (RhsBlockedN bn')    = bn == bn'
 rhsLayoutMatches _                _                    = False
 
-inspect : KernelSource -> FnGraph -> Either KernelError (KernelForm, Maybe (UOpId, UOpId))
-inspect input fg = do
+inspect : KernelChecked -> KernelSource -> FnGraph -> Either KernelError (KernelForm, Maybe (UOpId, UOpId))
+inspect kc input fg = do
   let original = sourceGraph input
-  let Just fgArgs = entryArgs fg | Nothing => Left NotClosed
-      Just origArgs = entryArgs original | Nothing => Left NotClosed
+  let Just fgArgs = fg.rootArgs | Nothing => Left NotClosed
+      Just origArgs = original.rootArgs | Nothing => Left NotClosed
   unless (fg.fnId == original.fnId && sameArgumentSpecs fgArgs origArgs && fg.retTy == original.retTy)
     (Left SignatureChanged)
   let external = \a => a.argMode /= Owned || isGpuScalarTy a.argTy
   unless (isFnGpuAdmissible fg && isGpuScalarTy fg.retTy && all external fgArgs) (Left BadABI)
-  form <- mapFst KernelStorage (classify fg)
-  let guardClaim : Bool -> String -> Either KernelError (KernelForm, Maybe (UOpId, UOpId))
-      guardClaim ok msg = if ok then Right (form, Nothing) else Left (ConstructionMismatch msg)
+  form <- mapFst KernelStorage (classify kc)
+  let guardClaim = \ok, msg => if ok then Right (form, Nothing) else Left (ConstructionMismatch msg)
   case constructionClaim input of
     Nothing => Right (form, Nothing)
     Just (_, Left err) => Left (NonProduct err)
@@ -684,39 +600,34 @@ inspect input fg = do
                 && d.inputRounding == ps.rounding && d.fpContract == fp
                 && gotSeed == f64BitsToF32Bits seed && rhsLayoutMatches layout b.rhs)
           (Left (ConstructionMismatch "dense product shape, precision, layout, contract, or seed differs from construction"))
-        Just root <- pure (fastRootRegion fg) | Nothing => Left NotClosed
+        Just root <- pure (kcRegion kc fg.root) | Nothing => Left NotClosed
         (y, row) <- axis root d.mExtent
         (x, _) <- axis row d.nExtent
         Right (form, Just (y, x))
       ArrayForm _ => Left (NonProduct RejectNoContractionNest)
-    Just (ConstructRowScale _ rows cols rs cs off bits, Right (ArrayClaim _ _)) =>
-      case form of
-        ArrayForm (MkArrayKernel m (ScaleMap view gotBits _)) =>
-          guardClaim (rowShapeOk rows cols rs cs off m view && gotBits == bits)
-            "row scale view, stride, offset, or factor differs from construction"
-        _ => Left (ConstructionMismatch "expected row scale array kernel")
-    Just (ConstructRowSum _ rows cols rs cs off fp seed res, Right (ArrayClaim _ _)) =>
-      case form of
-        ArrayForm (MkArrayKernel m (SumRows (ReadRows view) gotSeed perm out)) =>
-          guardClaim (rowShapeOk rows cols rs cs off m view
-                      && gotSeed == seed && foldArithmetic perm == fp && sumOutMatches res out)
-            "row sum view, contract, seed, or result spec differs from construction"
-        _ => Left (ConstructionMismatch "expected row sum array kernel")
-    Just (ConstructWeightedRows _ rows seed, Right (ArrayClaim _ _)) =>
-      case form of
-        ArrayForm (MkArrayKernel m (SumRows (SegmentedRows _ _ _ _) gotSeed perm out)) =>
-          guardClaim (rowExtentMatches rows m && gotSeed == seed
-                      && foldArithmetic perm == fpContractStrict && sumOutMatches RawRowOut out)
-            "weighted rows extent, seed, contract, or output differs from construction"
-        _ => Left (ConstructionMismatch "expected weighted rows array kernel")
+    Just (ConstructRowScale _ rows cols rs cs off bits, Right (ArrayClaim _ _)) => case form of
+      ArrayForm (MkArrayKernel m (ScaleMap view gotBits _)) =>
+        guardClaim (rowShapeOk rows cols rs cs off m view && gotBits == bits)
+          "row scale view, stride, offset, or factor differs from construction"
+      _ => Left (ConstructionMismatch "expected row scale array kernel")
+    Just (ConstructRowSum _ rows cols rs cs off fp seed res, Right (ArrayClaim _ _)) => case form of
+      ArrayForm (MkArrayKernel m (SumRows (ReadRows view) gotSeed perm out)) =>
+        guardClaim (rowShapeOk rows cols rs cs off m view && gotSeed == seed && foldArithmetic perm == fp && sumOutMatches res out)
+          "row sum view, contract, seed, or result spec differs from construction"
+      _ => Left (ConstructionMismatch "expected row sum array kernel")
+    Just (ConstructWeightedRows _ rows seed, Right (ArrayClaim _ _)) => case form of
+      ArrayForm (MkArrayKernel m (SumRows (SegmentedRows _ _ _ _) gotSeed perm out)) =>
+        guardClaim (rowExtentMatches rows m && gotSeed == seed && foldArithmetic perm == fpContractStrict && sumOutMatches RawRowOut out)
+          "weighted rows extent, seed, contract, or output differs from construction"
+      _ => Left (ConstructionMismatch "expected weighted rows array kernel")
     Just _ => Left (ConstructionMismatch "claim kind disagrees with kernel construction")
   where
     axis : RegionNode -> UOpId -> Either KernelError (UOpId, RegionNode)
     axis parent bound = do
       let [site] = parent.stmts | _ => Left (NonProduct (RejectSpine parent.rgnId))
-      Just n <- pure (node fg site) | Nothing => Left (MissingRange site)
+      Just n <- pure (kcNode kc site) | Nothing => Left (MissingRange site)
       InstRange AxisGlobal _ <- pure n.instr | _ => Left (BadRange site)
-      Just loop <- pure (counted fg parent n) | Nothing => Left (BadRange site)
+      Just loop <- pure (countedAt kc parent n) | Nothing => Left (BadRange site)
       unless (loop.extent == bound) (Left (RangeBinding site))
       Right (site, loop.body)
 
@@ -729,83 +640,36 @@ record Admission (0 order : KernelOrder) (0 entry : FnGraph) (0 form : KernelFor
   0 plan : ArrayProgram UOp.ExtSym.noImports (kernelHardware order) (subjectOf src)
   0 scheduled : prepareArrays OptNotesOff (kernelHardware order) UOp.ExtSym.noImports (subjectOf src) = Right plan
   0 exact : (arrayModule plan).fns = [entry]
+  0 checked : KernelChecked
   axes : Maybe (UOpId, UOpId)
-  0 matched : inspect input entry = Right (form, axes)
-
-||| Monomorphic wrapper around A4's sealed `CheckedBody` carried from `ArrayProgram.checked`.
-export
-data KernelChecked : Type where
-  MkKernelChecked : {0 ds : Declarations} -> CheckedBody PhPostArrays ds -> KernelChecked
-
-export
-kcGraph : KernelChecked -> FnGraph
-kcGraph (MkKernelChecked cb) = checkedGraph cb
-
-export
-kcNode : KernelChecked -> UOpId -> Maybe UOpNode
-kcNode (MkKernelChecked cb) u = bodyNode cb u
-
-export
-kcRegion : KernelChecked -> RegionId -> Maybe RegionNode
-kcRegion (MkKernelChecked cb) r = bodyRegion cb r
-
-export
-kcDef : KernelChecked -> UOpId -> Maybe Definition
-kcDef (MkKernelChecked cb) u = bodyDef cb u
-
-export
-kcIsSubtree : KernelChecked -> (anc, child : RegionId) -> Bool
-kcIsSubtree (MkKernelChecked cb) anc child = bodyIsSubtree cb anc child
-
-export
-kcHasPosition : KernelChecked -> UOpId -> Bool
-kcHasPosition (MkKernelChecked cb) u = bodyHasPosition cb u
-
-export
-kcScopeVisible : KernelChecked -> (siteR, ownerR : RegionId) -> Maybe Point
-kcScopeVisible (MkKernelChecked cb) siteR ownerR = bodyScopeVisible cb siteR ownerR
+  0 matched : inspect checked input entry = Right (form, axes)
 
 export
 data VerifiedKernel : Type where
   Checked : (0 order : KernelOrder) -> (fg : FnGraph) -> (form : KernelForm) ->
             (cb : KernelChecked) -> (0 cbEq : kcGraph cb = fg) ->
             Admission order fg form ->
-            (0 owned : portModes (fromMaybe [] (entryArgs fg)) form = True) -> VerifiedKernel
+            (0 owned : portModes (fromMaybe [] fg.rootArgs) form = True) -> VerifiedKernel
 
-export
-0 kernelOrder : VerifiedKernel -> KernelOrder
+export 0 kernelOrder : VerifiedKernel -> KernelOrder
 kernelOrder (Checked order _ _ _ _ _ _) = order
-
-export
-0 kernelTarget : VerifiedKernel -> HwTarget
+export 0 kernelTarget : VerifiedKernel -> HwTarget
 kernelTarget k = kernelHardware (kernelOrder k)
-
-export
-(.graph) : VerifiedKernel -> FnGraph
+export (.graph) : VerifiedKernel -> FnGraph
 (.graph) (Checked _ fg _ _ _ _ _) = fg
-
-export
-kernelChecked : VerifiedKernel -> KernelChecked
+export kernelChecked : VerifiedKernel -> KernelChecked
 kernelChecked (Checked _ _ _ cb _ _ _) = cb
-
-export
-0 kernelCheckedEq : (k : VerifiedKernel) -> kcGraph (kernelChecked k) = k.graph
+export 0 kernelCheckedEq : (k : VerifiedKernel) -> kcGraph (kernelChecked k) = k.graph
 kernelCheckedEq (Checked _ _ _ _ cbEq _ _) = cbEq
-
-export
-0 kernelSource : (k : VerifiedKernel) -> SourceGraph (kernelTarget k) UOp.ExtSym.noImports
+export 0 kernelSource : (k : VerifiedKernel) -> SourceGraph (kernelTarget k) UOp.ExtSym.noImports
 kernelSource (Checked _ _ _ _ _ a _) = a.src
-
-export
-0 kernelInput : VerifiedKernel -> KernelSource
+export 0 kernelInput : VerifiedKernel -> KernelSource
 kernelInput (Checked _ _ _ _ _ a _) = a.input
-
-export
-kernelForm : VerifiedKernel -> KernelForm
+export kernelForm : VerifiedKernel -> KernelForm
 kernelForm (Checked _ _ form _ _ _ _) = form
 
 export productGrid : VerifiedKernel -> Maybe (UOpId, UOpId, DenseBounds)
-productGrid (Checked _ _ (ProductForm _ _ (Right b)) _ _ admission _) = map (\(y,x) => (y,x,b)) admission.axes
+productGrid (Checked _ _ (ProductForm _ _ (Right b)) _ _ admission _) = map (\(y, x) => (y, x, b)) admission.axes
 productGrid _ = Nothing
 
 export
@@ -818,16 +682,16 @@ verifySource order input src bound permit with (prepareArrays OptNotesOff (kerne
   _ | Left err = Left (GraphPlan err)
   _ | Right plan with ((arrayModule plan).fns) proof exact
     _ | [entry] with (linkedBodies plan.checked) proof cbs
-      _ | [cb] with (inspect input entry) proof matched
+      _ | [cb] with (inspect (MkKernelChecked cb) input entry) proof matched
         _ | Left err = Left err
-        _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] (entryArgs entry)) form) of
+        _ | Right (form, axes) = case decideBool (portModes (fromMaybe [] entry.rootArgs) form) of
           IsFalse _ => Left BadPorts
           IsTrue owned =>
-            let 0 cbEq : checkedGraph cb = entry
-                cbEq = case trans (cong (map checkedGraph) (sym cbs)) (trans (linkedBodiesGraphs plan.checked) exact) of
-                         Refl => Refl
-            in Right (Element (Checked order entry form (MkKernelChecked cb) cbEq
-                                        (Planned src input bound permit plan scheduled exact axes matched) owned)
+            let kc = MkKernelChecked cb
+                0 cbEq : kcGraph kc = entry
+                cbEq = case trans (cong (map checkedGraph) (sym cbs)) (trans (linkedBodiesGraphs plan.checked) exact) of Refl => Refl
+            in Right (Element (Checked order entry form kc cbEq
+                                       (Planned src input bound permit plan scheduled exact kc axes matched) owned)
                               ((Refl, Refl, Refl), Refl))
       _ | _ = Left NotClosed
     _ | _ = Left NotClosed
@@ -848,8 +712,7 @@ coreErrMsg (FileErr fname err) = "File error in " ++ fname ++ ": " ++ show err
 coreErrMsg (CantFindPackage pkg) = "Can't find package " ++ pkg
 coreErrMsg (InternalError msg) = "INTERNAL ERROR: " ++ msg
 coreErrMsg (UserError msg) = msg
-coreErrMsg err =
-  maybe "checker error" (\fc => "checker error at " ++ show fc) (getErrorLoc err)
+coreErrMsg err = maybe "checker error" (\fc => "checker error at " ++ show fc) (getErrorLoc err)
 
 public export
 data KernelSourceError
@@ -874,8 +737,7 @@ Show KernelSourceError where
   show (RootRead root err) = "cannot read project checker package root " ++ root ++ ": " ++ show err
   show (PackageRead dir err) = "cannot read project checker package directory " ++ dir ++ ": " ++ show err
   show (SourceRead path err) = "cannot read kernel source " ++ path ++ ": " ++ show err
-  show (IncompatiblePackage pkg dir ver) =
-    "incompatible TTC version for package " ++ pkg ++ " at " ++ dir ++ " (missing TTC version " ++ ver ++ ")"
+  show (IncompatiblePackage pkg dir ver) = "incompatible TTC version for package " ++ pkg ++ " at " ++ dir ++ " (missing TTC version " ++ ver ++ ")"
   show (MissingPrelude roots) = "project checker prefix missing required package prelude under " ++ joinBy ":" roots
   show (NoKernelDecl m n) = "declaration not found: " ++ m ++ "." ++ n
   show (ManyKernelDecls m n) = "ambiguous declaration: " ++ m ++ "." ++ n
@@ -886,8 +748,7 @@ export
 authorizeAdmittedKernel :
   (ord : KernelOrder) -> {0 spec : KernelConstruction} ->
   {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
-  {0 world : _} ->
-  String -> AdmittedKernel ord spec intent world ->
+  {0 world : _} -> String -> AdmittedKernel ord spec intent world ->
   Build (Either KernelSourceError (AuthorizedKernel ord spec))
 authorizeAdmittedKernel ord requestPath (Element src prf) = do
   Just permit <- authorizeOutput (kernelHardware ord) requestPath src
@@ -898,30 +759,23 @@ export
 authorizeAdmittedKernelIO :
   (ord : KernelOrder) -> {0 spec : KernelConstruction} ->
   {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
-  {0 world : _} ->
-  String -> AdmittedKernel ord spec intent world ->
+  {0 world : _} -> String -> AdmittedKernel ord spec intent world ->
   IO (Either KernelSourceError (AuthorizedKernel ord spec))
 authorizeAdmittedKernelIO ord requestPath admitted = do
   Right out <- runEitherT (authorizeAdmittedKernel ord requestPath admitted)
     | Left err => pure (Left (DeliveryError err))
   pure out
 
-||| Dependent-result issuer consuming `Front.deriveAndAdmitKernelWithEnv`
-||| with a pre-resolved `KernelEnv world` (producers verified once per world),
-||| carrying `(ord, spec, ck)` straight to one `authorizeAdmittedKernelIO` call.
 export
 deriveAndAuthorizeKernel :
-  (world : CheckedWorld) ->
-  (env : KernelEnv world) ->
-  {0 gd : GlobalDef} ->
-  (owner : Declaration world gd) ->
+  (world : CheckedWorld) -> (env : KernelEnv world) ->
+  {0 gd : GlobalDef} -> (owner : Declaration world gd) ->
   (mkIntent : (ord : KernelOrder) -> (spec : KernelConstruction) ->
               Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
                      (\intent => intent.artifact = EmitKernel (constructKernel spec) ord)) ->
   (requestPath : String) ->
   IO (Either KernelSourceError
-    (ord : KernelOrder ** spec : KernelConstruction **
-     (ConstructedKernel spec, AuthorizedKernel ord spec)))
+    (ord : KernelOrder ** spec : KernelConstruction ** (ConstructedKernel spec, AuthorizedKernel ord spec)))
 deriveAndAuthorizeKernel world env owner mkIntent requestPath =
   coreRun (deriveAndAdmitKernelWithEnv world env owner mkIntent requestPath)
     (pure . Left . CheckerError)
@@ -933,9 +787,7 @@ deriveAndAuthorizeKernel world env owner mkIntent requestPath =
 
 public export
 kernelIntent :
-  (delivery : Delivery) ->
-  (ord : KernelOrder) ->
-  (spec : KernelConstruction) ->
+  (delivery : Delivery) -> (ord : KernelOrder) -> (spec : KernelConstruction) ->
   Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
          (\intent => intent.artifact = EmitKernel (constructKernel spec) ord)
 kernelIntent delivery ord spec =
@@ -945,45 +797,30 @@ kernelIntent delivery ord spec =
              delivery
              (BoundInputs (ord, spec))) Refl
 
-||| Validated configuration for the in-process project checker.
-||| Requires a nonempty project prefix and only explicitly named nonempty
-||| supplemental package search paths; never reads ambient `IDRIS2_*` roots.
+||| Validated explicit project-checker configuration (never reads ambient `IDRIS2_*`).
 export
 data ProjectCheckerConfig : Type where
   MkProjectCheckerConfig :
-    (prefixDir : String) ->
-    (0 nonEmpty : prefixDir /= "" = True) ->
-    (extraPaths : List String) ->
-    ProjectCheckerConfig
+    (prefixDir : String) -> (0 nonEmpty : prefixDir /= "" = True) ->
+    (extraPaths : List String) -> ProjectCheckerConfig
 
-export
-checkerPrefix : ProjectCheckerConfig -> String
+export checkerPrefix : ProjectCheckerConfig -> String
 checkerPrefix (MkProjectCheckerConfig p _ _) = p
-
-export
-checkerExtraPaths : ProjectCheckerConfig -> List String
+export checkerExtraPaths : ProjectCheckerConfig -> List String
 checkerExtraPaths (MkProjectCheckerConfig _ _ xs) = xs
 
 export
 mkProjectCheckerConfig :
-  (prefixDir : String) ->
-  (extraPaths : List String) ->
+  (prefixDir : String) -> (extraPaths : List String) ->
   Either KernelSourceError ProjectCheckerConfig
 mkProjectCheckerConfig p extras with (p /= "") proof ok
   _ | False = Left EmptyPrefix
-  _ | True  =
-    if any (== "") extras
-      then Left EmptyPackagePath
-      else Right (MkProjectCheckerConfig p ok extras)
+  _ | True  = if any (== "") extras then Left EmptyPackagePath else Right (MkProjectCheckerConfig p ok extras)
 
-||| Resolve the explicit project-checker configuration once at the IO boundary.
-||| Fails closed when `IDRIS_LLVM_CHECKER_PREFIX` is absent or empty; never
-||| falls back to ambient `IDRIS2_PREFIX` or `IDRIS2_PACKAGE_PATH`.
 export
 resolveProjectCheckerConfig : IO (Either KernelSourceError ProjectCheckerConfig)
 resolveProjectCheckerConfig = do
-  Just rawPrefix <- getEnv "IDRIS_LLVM_CHECKER_PREFIX"
-    | Nothing => pure (Left MissingPrefix)
+  Just rawPrefix <- getEnv "IDRIS_LLVM_CHECKER_PREFIX" | Nothing => pure (Left MissingPrefix)
   rawPkg <- getEnv "IDRIS_LLVM_CHECKER_PACKAGE_PATH"
   let extras : List String = case rawPkg of
         Nothing  => []
@@ -991,138 +828,66 @@ resolveProjectCheckerConfig = do
         Just raw => forget (Data.String.split (== ':') raw)
   pure (mkProjectCheckerConfig rawPrefix extras)
 
-checkerPackages : List String
-checkerPackages =
-  [ "prelude", "base", "contrib", "typecomb", "idris-linear", "idris-array"
-  , "idris-hash", "idris-concurrency", "idris-llvm-checker", "idris-llvm-foundation"
-  , "idris-llvm-worker", "idris-llvm-pipeline", "idris-llvm-emit", "idris-llvm-device", "idris-array-device"
-  ]
-
-parseVersionSegment : String -> Maybe Nat
-parseVersionSegment s = case parseInteger {a = Integer} s of
-  Just n => if n >= 0 && show n == s then Just (cast n) else Nothing
-  Nothing => Nothing
-
 parsePkgDirName : String -> (String, Maybe PkgVersion)
 parsePkgDirName dirName = case unsnoc (Data.String.split (== '-') dirName) of
   (init@(_ :: _), last) =>
-    case traverse parseVersionSegment (Data.String.split (== '.') last) of
+    case traverse (\s => case parseInteger {a = Integer} s of
+                           Just n => if n >= 0 && show n == s then Just (cast n) else Nothing
+                           Nothing => Nothing) (Data.String.split (== '.') last) of
       Just v  => (concat (intersperse "-" init), Just (MkPkgVersion v))
       Nothing => (dirName, Nothing)
   _ => (dirName, Nothing)
 
-||| Retain every compatible package directory tied at the highest version so
-||| `Core.Directory.installedFile` compares actual module TTC bytes across
-||| all equal-version roots instead of shadowing.
 export
 selectWinningPackageDirs : List PackageDir -> List PackageDir
-selectWinningPackageDirs pkgs =
-  case sortBy (\x, y => compare y.version x.version) pkgs of
-    [] => []
-    (best :: rest) => best :: filter (\p => p.version == best.version) rest
+selectWinningPackageDirs pkgs = case sortBy (\x, y => compare y.version x.version) pkgs of
+  [] => []
+  (best :: rest) => best :: filter (\p => p.version == best.version) rest
 
 data PackageKey = ByPackage String
+Eq PackageKey where ByPackage x == ByPackage y = x == y
+Ord PackageKey where compare (ByPackage x) (ByPackage y) = compare x y
+data Candidates = WrongTTC String | Compatible PackageDir (List PackageDir)
 
-Eq PackageKey where
-  ByPackage x == ByPackage y = x == y
-
-Ord PackageKey where
-  compare (ByPackage x) (ByPackage y) = compare x y
-
--- A version mismatch is reportable only if no compatible package exists.
-data Candidates = NotFoundYet | WrongTTC String | Compatible PackageDir (List PackageDir)
-
-PackageIndex : Type
-PackageIndex = SM.SortedMap PackageKey Candidates
-
-indexOneRoot : String -> String -> PackageIndex -> IO (Either KernelSourceError PackageIndex)
-indexOneRoot ttcVer root acc = do
-  Right entries <- listDir root
-    | Left err => pure (Left (RootRead root err))
-  go entries acc
+-- Dynamically discover all installed packages across explicit roots (no hardcoded
+-- 15-package list); skip non-dirs (`ENOTDIR` = 20) and fail closed on unreadable dirs.
+indexPackageRootsAt : String -> List String -> IO (Either KernelSourceError (SM.SortedMap PackageKey Candidates))
+indexPackageRootsAt ttcVer roots = goRoots roots SM.empty
   where
-    go : List String -> PackageIndex -> IO (Either KernelSourceError PackageIndex)
-    go [] m = pure (Right m)
-    go ("." :: rest) m = go rest m
-    go (".." :: rest) m = go rest m
-    go (entry :: rest) m = do
+    goEntries : String -> List String -> SM.SortedMap PackageKey Candidates ->
+                IO (Either KernelSourceError (SM.SortedMap PackageKey Candidates))
+    goEntries _ [] m = pure (Right m)
+    goEntries root ("." :: rest) m = goEntries root rest m
+    goEntries root (".." :: rest) m = goEntries root rest m
+    goEntries root (entry :: rest) m = do
       let (name, ver) = parsePkgDirName entry
-      Just prev <- pure (SM.lookup (ByPackage name) m) | Nothing => go rest m
-      let dir = root </> entry
-      Right files <- listDir dir | Left err => pure (Left (PackageRead dir err))
-      let next = case (elem ttcVer files, prev) of
-            (True, Compatible p ps) => Compatible (MkPackageDir name ver dir) (p :: ps)
-            (True, _) => Compatible (MkPackageDir name ver dir) []
-            (False, Compatible _ _) => prev
-            (False, _) => WrongTTC dir
-      go rest (SM.insert (ByPackage name) next m)
+          dir = root </> entry
+      if isNothing ver && name /= "prelude" then goEntries root rest m else do
+        Right d <- openDir dir
+          | Left (GenericFileError 20) => goEntries root rest m
+          | Left err => pure (Left (PackageRead dir err))
+        closeDir d
+        Right files <- listDir dir | Left err => pure (Left (PackageRead dir err))
+        let prev = SM.lookup (ByPackage name) m
+            next = case (elem ttcVer files, prev) of
+              (True, Just (Compatible p ps)) => Just (Compatible (MkPackageDir name ver dir) (p :: ps))
+              (True, _)                      => Just (Compatible (MkPackageDir name ver dir) [])
+              (False, Just (Compatible _ _)) => prev
+              (False, _)                     => if name == "prelude" || any (isSuffixOf ".ttc") files
+                                                  then Just (WrongTTC dir) else prev
+        goEntries root rest (maybe m (\v => SM.insert (ByPackage name) v m) next)
 
-||| Index every unique explicit package root ONCE for the requested package
-||| names and TTC version string. Propagates missing, unreadable, or
-||| non-directory roots and unreadable matching package directories instead
-||| of silently turning `listDir` failures into absence.
-indexPackageRootsAt :
-  (pkgNames : List String) ->
-  (ttcVer : String) ->
-  (roots : List String) ->
-  IO (Either KernelSourceError PackageIndex)
-indexPackageRootsAt pkgNames ttcVer roots =
-  go roots (SM.fromList (map (\n => (ByPackage n, NotFoundYet)) pkgNames))
-  where
-    go : List String -> PackageIndex -> IO (Either KernelSourceError PackageIndex)
-    go [] acc = pure (Right acc)
-    go (r :: rs) acc = do
-      Right acc' <- indexOneRoot ttcVer r acc
-        | Left err => pure (Left err)
-      go rs acc'
-
-configureCheckerDirs : {auto c : Ref Ctxt Defs} -> ProjectCheckerConfig -> Core (Either KernelSourceError ())
-configureCheckerDirs cfg = do
-  update Ctxt { options->dirs := MkDirs Nothing "build" "depends" Nothing (checkerPrefix cfg) [] [] [] }
-  globalRoot <- pkgGlobalDirectory
-  let roots = nub (globalRoot :: checkerExtraPaths cfg)
-  Right pkgIdx <- coreLift (indexPackageRootsAt checkerPackages (show ttcVersion) roots)
-    | Left err => pure (Left err)
-  traverse_ addPackageSearchPath roots
-  loadPackages roots pkgIdx checkerPackages
-  where
-    loadPackages : List String -> PackageIndex -> List String -> Core (Either KernelSourceError ())
-    loadPackages _ _ [] = pure (Right ())
-    loadPackages roots idx (pkg :: rest) = case SM.lookup (ByPackage pkg) idx of
-      Just (Compatible p ps) => do
-        traverse_ addPackageDir (selectWinningPackageDirs (p :: ps))
-        loadPackages roots idx rest
-      Just (WrongTTC dir) => pure (Left (IncompatiblePackage pkg dir (show ttcVersion)))
-      _ => if pkg == "prelude"
-             then pure (Left (MissingPrelude roots))
-             else loadPackages roots idx rest
-
-covering
-loadCheckedDeclInSession :
-  {auto c : Ref Ctxt Defs} ->
-  {auto s : Ref Syn SyntaxInfo} ->
-  {auto o : Ref ROpts REPLOpts} ->
-  (cfg : ProjectCheckerConfig) ->
-  (sourcePath, modName, declName : String) ->
-  Core (Either KernelSourceError (w : CheckedWorld ** (gd : GlobalDef ** Declaration w gd)))
-loadCheckedDeclInSession cfg sourcePath modName declName = do
-  Right () <- configureCheckerDirs cfg | Left err => pure (Left err)
-  Right bytes <- coreLift (sourceFromFile sourcePath)
-    | Left err => pure (Left (SourceRead sourcePath err))
-  parts <- traverse intern (forget (Data.String.split (== '.') modName))
-  let origin = nsAsModuleIdent (nsOf parts)
-  checked <- checkSource Nothing origin sourcePath bytes
-  world <- checked.reload
-  decls <- moduleDeclarations world origin
-  pure $ case filter (\(_ ** owner) => nameRoot (declarationDef owner).fullname == declName) decls of
-    []    => Left (NoKernelDecl modName declName)
-    [one] => Right (world ** one)
-    _     => Left (ManyKernelDecls modName declName)
+    goRoots : List String -> SM.SortedMap PackageKey Candidates ->
+              IO (Either KernelSourceError (SM.SortedMap PackageKey Candidates))
+    goRoots [] acc = pure (Right acc)
+    goRoots (r :: rs) acc = do
+      Right entries <- listDir r | Left err => pure (Left (RootRead r err))
+      Right acc' <- goEntries r entries acc | Left err => pure (Left err)
+      goRoots rs acc'
 
 covering
 runCheckedSource :
-  (cfg : ProjectCheckerConfig) ->
-  (sourcePath, modName, declName : String) ->
+  ProjectCheckerConfig -> (sourcePath, modName, declName : String) ->
   ((world : CheckedWorld) -> {0 gd : GlobalDef} -> Declaration world gd -> Core (Either KernelSourceError a)) ->
   IO (Either KernelSourceError a)
 runCheckedSource cfg sourcePath modName declName k =
@@ -1131,44 +896,54 @@ runCheckedSource cfg sourcePath modName declName k =
         s <- newRef Syn initSyntax
         o <- newRef ROpts (defaultOpts ErrorLvl)
         catch
-          (do Right (world ** (_ ** owner)) <- loadCheckedDeclInSession cfg sourcePath modName declName
+          (do update Ctxt { options->dirs := MkDirs Nothing "build" "depends" Nothing (checkerPrefix cfg) [] [] [] }
+              globalRoot <- pkgGlobalDirectory
+              let roots = nub (globalRoot :: checkerExtraPaths cfg)
+              Right pkgIdx <- coreLift (indexPackageRootsAt (show ttcVersion) roots)
                 | Left err => pure (Left err)
-              k world owner)
+              traverse_ addPackageSearchPath roots
+              Right () <- (case SM.lookup (ByPackage "prelude") pkgIdx of
+                Nothing           => pure (Left (MissingPrelude roots))
+                Just (WrongTTC d) => pure (Left (IncompatiblePackage "prelude" d (show ttcVersion)))
+                Just (Compatible _ _) => foldlM (\acc, (ByPackage pkg, cand) => case acc of
+                  Left e => pure (Left e)
+                  Right () => case cand of
+                    Compatible p ps => traverse_ addPackageDir (selectWinningPackageDirs (p :: ps)) $> Right ()
+                    WrongTTC d      => pure (Left (IncompatiblePackage pkg d (show ttcVersion)))) (Right ()) (SM.toList pkgIdx))
+                | Left err => pure (Left err)
+              Right bytes <- coreLift (sourceFromFile sourcePath) | Left err => pure (Left (SourceRead sourcePath err))
+              parts <- traverse intern (forget (Data.String.split (== '.') modName))
+              let origin = nsAsModuleIdent (nsOf parts)
+              checked <- checkSource Nothing origin sourcePath bytes
+              world <- checked.reload
+              decls <- moduleDeclarations world origin
+              case filter (\(_ ** owner) => nameRoot (declarationDef owner).fullname == declName) decls of
+                []    => pure (Left (NoKernelDecl modName declName))
+                [(_ ** owner)] => k world owner
+                _     => pure (Left (ManyKernelDecls modName declName)))
           (\err => (Left . CheckerDiagnostic) <$> errorText err))
     (pure . Left . CheckerError)
     pure
 
-||| Derive and admit a kernel declaration from source ONCE per `CheckedWorld`
-||| WITHOUT invoking `Delivery.authorizeOutput` or writing any request file.
-||| Callers may refine `ord` (e.g. reject `Rows` on GPU-only paths) before
-||| committing via `authorizeAdmittedKernelIO`.
 export covering
 deriveAdmittedSourceFile :
-  (cfg : ProjectCheckerConfig) ->
-  (sourcePath, modName, declName : String) ->
-  (delivery : Delivery) ->
+  ProjectCheckerConfig -> (sourcePath, modName, declName : String) -> Delivery ->
   IO (Either KernelSourceError
     (world : CheckedWorld ** ord : KernelOrder ** spec : KernelConstruction **
      intent : Execution (kernelHardware ord) UOp.ExtSym.noImports **
      (ConstructedKernel spec, AdmittedKernel ord spec intent world)))
 deriveAdmittedSourceFile cfg sourcePath modName declName delivery =
   runCheckedSource cfg sourcePath modName declName $ \world, owner => do
-    Right env <- resolveKernelEnv world sourcePath
-      | Left err => pure (Left (AdmissionError err))
+    Right env <- resolveKernelEnv world sourcePath | Left err => pure (Left (AdmissionError err))
     Right (ord ** spec ** intent ** (ck ** admitted)) <-
       deriveAndAdmitKernelWithEnv world env owner (kernelIntent delivery) sourcePath
       | Left err => pure (Left (AdmissionError err))
     pure (Right (world ** ord ** spec ** intent ** (ck, admitted)))
 
-||| Derive and admit an independently supplied `(ord, spec)` from source ONCE
-||| per `CheckedWorld` WITHOUT invoking `Delivery.authorizeOutput`.
 export covering
 deriveAdmittedExactSourceFile :
-  (cfg : ProjectCheckerConfig) ->
-  (sourcePath, modName, declName : String) ->
-  (delivery : Delivery) ->
-  (ord : KernelOrder) ->
-  (spec : KernelConstruction) ->
+  ProjectCheckerConfig -> (sourcePath, modName, declName : String) -> Delivery ->
+  (ord : KernelOrder) -> (spec : KernelConstruction) ->
   IO (Either KernelSourceError
     (world : CheckedWorld **
      intent : Execution (kernelHardware ord) UOp.ExtSym.noImports **
@@ -1180,16 +955,10 @@ deriveAdmittedExactSourceFile cfg sourcePath modName declName delivery ord spec 
       | Left err => pure (Left (AdmissionError err))
     pure (Right (world ** intent ** admitted))
 
-||| Check a kernel source file against an independently supplied `(ord, spec)`
-||| reusing one `CheckedWorld`/owner across admission and authorization.
 export covering
 checkKernelSourceExact :
-  (cfg : ProjectCheckerConfig) ->
-  (sourcePath, modName, declName : String) ->
-  (delivery : Delivery) ->
-  (requestPath : String) ->
-  (ord : KernelOrder) ->
-  (spec : KernelConstruction) ->
+  ProjectCheckerConfig -> (sourcePath, modName, declName : String) -> Delivery ->
+  (requestPath : String) -> (ord : KernelOrder) -> (spec : KernelConstruction) ->
   IO (Either KernelSourceError (AuthorizedKernel ord spec))
 checkKernelSourceExact cfg sourcePath modName declName delivery requestPath ord spec = do
   Right (_ ** _ ** admitted) <-
