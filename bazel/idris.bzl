@@ -22,12 +22,11 @@ IdrisPackageInfo = provider(
     },
 )
 
-def _copy_preserving_rel_script(src_dir_expr, dst_dir_expr):
-    # Preserves relative paths beneath source_dir (never flattens with basename),
-    # provides abs_path() for resolving execroot paths BEFORE any cd, and
-    # provides copy_declared_pkg() so shared source dirs (compiler/uop/src)
-    # never leak undeclared modules across packages.
-    return """EXECROOT="$PWD"
+# Preserves relative paths beneath source_dir (never flattens with basename),
+# provides abs_path() for resolving execroot paths BEFORE any cd, and
+# provides copy_declared_pkg() so shared source dirs (compiler/uop/src)
+# never leak undeclared modules across packages.
+_STAGE_HELPERS = """EXECROOT="$PWD"
 abs_path() { case "$1" in /*) printf '%s\\n' "$1";; *) printf '%s/%s\\n' "$EXECROOT" "$1";; esac; }
 copy_rel() {
   local src="$1"; local sdir="$2"; local dst="$3"
@@ -45,7 +44,7 @@ copy_declared_pkg() {
     /^[[:space:]]*sourcedir[[:space:]]*=/ {
       sub(/^[^=]*=[[:space:]]*/, "")
       gsub(/[[:space:]]*$/, "")
-      gsub(/^"|"$|\r/, "")
+      gsub(/^"|"$|\\r/, "")
       print; exit
     }' "$ipkg")
   local base="$sroot"
@@ -79,7 +78,60 @@ copy_declared_pkg() {
   done
   [ "$count" -gt 0 ] || { echo "empty declared module list in $ipkg" >&2; exit 1; }
 }
-""" + ("# stage base=%s dst=%s\n" % (src_dir_expr, dst_dir_expr))
+"""
+
+_RESOLVE_NATIVE_TOOLS = (
+    'LLVM_BIN=$(cd "$(dirname "$CLANG")" && pwd -P)\n' +
+    'GMP_ABS=$(cd "$(dirname "$GMP")" && pwd -P)/$(basename "$GMP")\n' +
+    'RT_ABS=$(cd "$RT_DIR" && pwd -P)\n' +
+    'COMPILER_ABS=$(abs_path "$COMPILER")\n' +
+    'DEP_FLAGS=""\n' +
+    'for d in $DEP_DIRS; do DEP_FLAGS="$DEP_FLAGS --package-path $(abs_path "$d")/idris2-$IDRIS_VER"; done\n'
+)
+
+def _assert_clean_outputs(targets, label):
+    return (
+        'BAD=$(find ' + targets + ' ! -type d ! \\( -type f -links 1 -size +0c \\))\n' +
+        '[ -z "$BAD" ] || { echo "invalid ' + label + ': $BAD" >&2; exit 1; }\n'
+    )
+
+_SEED_TOOLCHAINS = [
+    "//bazel/toolchains:llvm_toolchain_type",
+    "//bazel/toolchains:idris_seed_toolchain_type",
+]
+
+_NATIVE_TOOLCHAINS = _SEED_TOOLCHAINS + [
+    "//bazel/toolchains:idris_compiler_toolchain_type",
+]
+
+_LIBRARY_ATTRS = {
+    "package_name": attr.string(mandatory = True),
+    "version": attr.string(mandatory = True),
+    "source_dir": attr.string(default = ""),
+    "ipkg": attr.label(mandatory = True, allow_single_file = True),
+    "modules": attr.string_list(default = []),
+    "srcs": attr.label_list(allow_files = True, mandatory = True),
+    "deps": attr.label_list(providers = [IdrisPackageInfo]),
+    "runtime": attr.label(providers = [NativeArchiveInfo]),
+    "ttc_version_file": attr.label(allow_single_file = True),
+}
+
+_BINARY_ATTRS = {
+    "main": attr.label(mandatory = True, allow_single_file = True),
+    "source_dir": attr.string(default = ""),
+    "srcs": attr.label_list(allow_files = True, mandatory = True),
+    "deps": attr.label_list(providers = [IdrisPackageInfo]),
+    "runtime": attr.label(providers = [NativeArchiveInfo]),
+    "runtime_mode": attr.string(default = "", values = ["", "release", "checked"]),
+    "cgu_count": attr.int(default = 1),
+    "optimize": attr.bool(default = True),
+    "enable_lto": attr.bool(default = True),
+    "total": attr.bool(default = False),
+    "save_request": attr.bool(default = False),
+    "chez_support_builder": attr.label(executable = True, cfg = "exec"),
+    "_tool_processes": attr.label(default = "//bazel/settings:tool_processes"),
+    "_runtime_mode": attr.label(default = "//bazel/settings:runtime_mode"),
+}
 
 def _idris_seed_stdlib_impl(ctx):
     seed = ctx.toolchains["//bazel/toolchains:idris_seed_toolchain_type"].seed
@@ -102,9 +154,7 @@ export CHEZ="$SCHEME" IDRIS2_PREFIX="$OUT" IDRIS2_PACKAGE_PATH="$PKG_PATH"
 export IDRIS2_DATA="$IDRIS_ROOT/idris2-$VER/support"
 export IDRIS2_LIBS="$IDRIS_ROOT/idris2-$VER/lib"
 (cd "$WORK/$PKG" && "$SCHEME" --program "$SO" --quiet --build-dir "$WORK/build" --install "$PKG.ipkg")
-BAD=$(find "$OUT" ! -type d ! \\( -type f -links 1 -size +0c \\))
-[ -z "$BAD" ] || { echo "invalid stdlib outputs: $BAD" >&2; exit 1; }
-"""
+""" + _assert_clean_outputs('"$OUT"', "stdlib outputs")
     ctx.actions.run_shell(
         mnemonic = "IdrisSeedStdlib",
         inputs = depset(
@@ -162,7 +212,6 @@ def _idris_library_impl(ctx):
     stage_root = ctx.file.ipkg.dirname
     src_base = stage_root + ("/" + ctx.attr.source_dir if ctx.attr.source_dir else "")
 
-    copy_fn = _copy_preserving_rel_script("SRC_BASE", "WORK/pkg")
     if mode == "seed":
         run_cmd = (
             'if [ -n "$TTC_VER_FILE" ] && [ -f "$WORK/pkg/src/Core/Identity.idr" ]; then\n' +
@@ -182,12 +231,7 @@ def _idris_library_impl(ctx):
         rt = ctx.attr.runtime[NativeArchiveInfo] if ctx.attr.runtime else None
         rt_dir_path = rt.runtime_dir if rt else ""
         run_cmd = (
-            'LLVM_BIN=$(cd "$(dirname "$CLANG")" && pwd -P)\n' +
-            'GMP_ABS=$(cd "$(dirname "$GMP")" && pwd -P)/$(basename "$GMP")\n' +
-            'RT_ABS=$(cd "$RT_DIR" && pwd -P)\n' +
-            'COMPILER_ABS=$(abs_path "$COMPILER")\n' +
-            'DEP_FLAGS=""\n' +
-            'for d in $DEP_DIRS; do DEP_FLAGS="$DEP_FLAGS --package-path $(abs_path "$d")/idris2-$IDRIS_VER"; done\n' +
+            _RESOLVE_NATIVE_TOOLS +
             '(cd "$WORK/pkg" && "$COMPILER_ABS" --no-lto-cache --llvm-bin="$LLVM_BIN" --gmp="$GMP_ABS" --runtime-dir="$RT_ABS" --prefix "$OUT" $DEP_FLAGS --install-pkg "$(basename "$IPKG")")\n'
         )
         inputs = depset(
@@ -209,7 +253,7 @@ trap 'rm -rf "$WORK"' EXIT
 OUT="$1"; IPKG="$2"; SRC_BASE="$3"; STAGE_ROOT="$4"; IDRIS_VER="$5"; PKG_PATH_LIST="$6"
 shift 6
 mkdir -p "$OUT/idris2-$IDRIS_VER" "$WORK/pkg" "$WORK/build"
-""" + copy_fn + """
+""" + _STAGE_HELPERS + """
 OUT=$(abs_path "$OUT")
 copy_declared_pkg "$(abs_path "$IPKG")" "$(abs_path "$STAGE_ROOT")" "$WORK/pkg"
 PKG_PATH="$OUT/idris2-$IDRIS_VER"
@@ -218,10 +262,7 @@ for d in $DEP_DIRS; do PKG_PATH="$(abs_path "$d")/idris2-$IDRIS_VER:$PKG_PATH"; 
         'SCHEME="$(abs_path "$1")"; SO="$(abs_path "$2")"; IDRIS_ROOT=$(dirname "$(dirname "$(dirname "$SO")")")\n'
         if mode == "seed" else
         'CLANG="$(abs_path "$1")"; GMP="$(abs_path "$2")"; RT_DIR="$(abs_path "$3")"; COMPILER="$(abs_path "$4")"\n'
-    ) + run_cmd + """
-BAD=$(find "$OUT" ! -type d ! \\( -type f -links 1 -size +0c \\))
-[ -z "$BAD" ] || { echo "invalid package outputs: $BAD" >&2; exit 1; }
-"""
+    ) + run_cmd + _assert_clean_outputs('"$OUT"', "package outputs")
     dep_paths = [d.path for d in dep_dirs.to_list()] + ([native_tc.prefix_dir.path] if mode == "native" else [])
     ctx.actions.run_shell(
         mnemonic = "IdrisCompilePackage",
@@ -260,43 +301,14 @@ BAD=$(find "$OUT" ! -type d ! \\( -type f -links 1 -size +0c \\))
 
 _idris_library_seed = rule(
     implementation = _idris_library_impl,
-    attrs = {
-        "package_name": attr.string(mandatory = True),
-        "version": attr.string(mandatory = True),
-        "source_dir": attr.string(default = ""),
-        "ipkg": attr.label(mandatory = True, allow_single_file = True),
-        "modules": attr.string_list(default = []),
-        "srcs": attr.label_list(allow_files = True, mandatory = True),
-        "deps": attr.label_list(providers = [IdrisPackageInfo]),
-        "compiler_mode": attr.string(default = "seed", values = ["seed"]),
-        "runtime": attr.label(providers = [NativeArchiveInfo]),
-        "ttc_version_file": attr.label(allow_single_file = True),
-    },
-    toolchains = [
-        "//bazel/toolchains:llvm_toolchain_type",
-        "//bazel/toolchains:idris_seed_toolchain_type",
-    ],
+    attrs = dict(_LIBRARY_ATTRS, compiler_mode = attr.string(default = "seed", values = ["seed"])),
+    toolchains = _SEED_TOOLCHAINS,
 )
 
 _idris_library_native = rule(
     implementation = _idris_library_impl,
-    attrs = {
-        "package_name": attr.string(mandatory = True),
-        "version": attr.string(mandatory = True),
-        "source_dir": attr.string(default = ""),
-        "ipkg": attr.label(mandatory = True, allow_single_file = True),
-        "modules": attr.string_list(default = []),
-        "srcs": attr.label_list(allow_files = True, mandatory = True),
-        "deps": attr.label_list(providers = [IdrisPackageInfo]),
-        "compiler_mode": attr.string(default = "native", values = ["native"]),
-        "runtime": attr.label(providers = [NativeArchiveInfo]),
-        "ttc_version_file": attr.label(allow_single_file = True),
-    },
-    toolchains = [
-        "//bazel/toolchains:llvm_toolchain_type",
-        "//bazel/toolchains:idris_seed_toolchain_type",
-        "//bazel/toolchains:idris_compiler_toolchain_type",
-    ],
+    attrs = dict(_LIBRARY_ATTRS, compiler_mode = attr.string(default = "native", values = ["native"])),
+    toolchains = _NATIVE_TOOLCHAINS,
 )
 
 def idris_library(compiler_mode = "native", **kwargs):
@@ -345,7 +357,6 @@ def _idris_binary_impl(ctx):
     if out_uirm:
         flags.append("--save-request=$OUT_UIRM")
 
-    copy_fn = _copy_preserving_rel_script("SRC_BASE", "WORK/src")
     if mode == "seed":
         support_step = ""
         support_env = ""
@@ -406,12 +417,7 @@ def _idris_binary_impl(ctx):
         inputs = depset(direct = seed_direct, transitive = seed_trans)
     elif mode == "native":
         build_step = (
-            'LLVM_BIN=$(cd "$(dirname "$CLANG")" && pwd -P)\n' +
-            'GMP_ABS=$(cd "$(dirname "$GMP")" && pwd -P)/$(basename "$GMP")\n' +
-            'RT_ABS=$(cd "$RT_DIR" && pwd -P)\n' +
-            'COMPILER_ABS=$(abs_path "$COMPILER")\n' +
-            'DEP_FLAGS=""\n' +
-            'for d in $DEP_DIRS; do DEP_FLAGS="$DEP_FLAGS --package-path $(abs_path "$d")/idris2-$IDRIS_VER"; done\n' +
+            _RESOLVE_NATIVE_TOOLS +
             'OUT_ABS=$(cd "$(dirname "$OUT")" && pwd -P)/$(basename "$OUT")\n' +
             'OUT_UIRM_ABS=""\n' +
             '[ -n "$OUT_UIRM" ] && OUT_UIRM_ABS=$(cd "$(dirname "$OUT_UIRM")" && pwd -P)/$(basename "$OUT_UIRM")\n' +
@@ -439,7 +445,7 @@ trap 'rm -rf "$WORK"' EXIT
 OUT="$1"; OUT_UIRM="$2"; MAIN="$3"; SRC_BASE="$4"; IDRIS_VER="$5"
 shift 5
 mkdir -p "$WORK/src" "$WORK/build" "$WORK/out"
-""" + copy_fn + """
+""" + _STAGE_HELPERS + """
 for f in $SRCS; do copy_rel "$f" "$SRC_BASE" "$WORK/src"; done
 copy_rel "$MAIN" "$SRC_BASE" "$WORK/src"
 MAIN_REL="${MAIN#${SRC_BASE}/}"
@@ -451,10 +457,7 @@ for d in $DEP_DIRS; do PKG_PATH="${PKG_PATH:+$PKG_PATH:}$(abs_path "$d")/idris2-
         ('SUPPORT_BUILDER="$3"; CLANG="$4"; GMP="$5"; RT_DIR="$6"; STOCK_A="$7"; TRIPLE="$8"; PAGE_SIZE="$9"; OUT_SUPPORT="${10}"\n' if compose_support else '')
         if mode == "seed" else
         'CLANG="$(abs_path "$1")"; GMP="$(abs_path "$2")"; RT_DIR="$(abs_path "$3")"; COMPILER="$(abs_path "$4")"\n'
-    ) + build_step + """
-BAD=$(find "$OUT" ! -type d ! \\( -type f -links 1 -size +0c \\))
-[ -z "$BAD" ] || { echo "invalid binary output: $BAD" >&2; exit 1; }
-"""
+    ) + build_step + _assert_clean_outputs('"$OUT"', "binary output")
     dep_paths = [d.path for d in dep_dirs.to_list()] + ([native_tc.prefix_dir.path] if mode == "native" else [])
     outputs = [out] + ([out_so] if out_so else []) + ([out_support] if out_support else []) + ([out_uirm] if out_uirm else [])
     ctx.actions.run_shell(
@@ -481,54 +484,15 @@ BAD=$(find "$OUT" ! -type d ! \\( -type f -links 1 -size +0c \\))
 _idris_binary_seed = rule(
     implementation = _idris_binary_impl,
     executable = True,
-    attrs = {
-        "main": attr.label(mandatory = True, allow_single_file = True),
-        "source_dir": attr.string(default = ""),
-        "srcs": attr.label_list(allow_files = True, mandatory = True),
-        "deps": attr.label_list(providers = [IdrisPackageInfo]),
-        "runtime": attr.label(providers = [NativeArchiveInfo]),
-        "compiler_mode": attr.string(default = "seed", values = ["seed"]),
-        "runtime_mode": attr.string(default = "", values = ["", "release", "checked"]),
-        "cgu_count": attr.int(default = 1),
-        "optimize": attr.bool(default = True),
-        "enable_lto": attr.bool(default = True),
-        "total": attr.bool(default = False),
-        "save_request": attr.bool(default = False),
-        "chez_support_builder": attr.label(executable = True, cfg = "exec"),
-        "_tool_processes": attr.label(default = "//bazel/settings:tool_processes"),
-        "_runtime_mode": attr.label(default = "//bazel/settings:runtime_mode"),
-    },
-    toolchains = [
-        "//bazel/toolchains:llvm_toolchain_type",
-        "//bazel/toolchains:idris_seed_toolchain_type",
-    ],
+    attrs = dict(_BINARY_ATTRS, compiler_mode = attr.string(default = "seed", values = ["seed"])),
+    toolchains = _SEED_TOOLCHAINS,
 )
 
 _idris_binary_native = rule(
     implementation = _idris_binary_impl,
     executable = True,
-    attrs = {
-        "main": attr.label(mandatory = True, allow_single_file = True),
-        "source_dir": attr.string(default = ""),
-        "srcs": attr.label_list(allow_files = True, mandatory = True),
-        "deps": attr.label_list(providers = [IdrisPackageInfo]),
-        "runtime": attr.label(providers = [NativeArchiveInfo]),
-        "compiler_mode": attr.string(default = "native", values = ["native"]),
-        "runtime_mode": attr.string(default = "", values = ["", "release", "checked"]),
-        "cgu_count": attr.int(default = 1),
-        "optimize": attr.bool(default = True),
-        "enable_lto": attr.bool(default = True),
-        "total": attr.bool(default = False),
-        "save_request": attr.bool(default = False),
-        "chez_support_builder": attr.label(executable = True, cfg = "exec"),
-        "_tool_processes": attr.label(default = "//bazel/settings:tool_processes"),
-        "_runtime_mode": attr.label(default = "//bazel/settings:runtime_mode"),
-    },
-    toolchains = [
-        "//bazel/toolchains:llvm_toolchain_type",
-        "//bazel/toolchains:idris_seed_toolchain_type",
-        "//bazel/toolchains:idris_compiler_toolchain_type",
-    ],
+    attrs = dict(_BINARY_ATTRS, compiler_mode = attr.string(default = "native", values = ["native"])),
+    toolchains = _NATIVE_TOOLCHAINS,
 )
 
 def idris_binary(compiler_mode = "native", **kwargs):
@@ -564,6 +528,7 @@ def _idris_self_host_stage_impl(ctx):
 
     out_bin = ctx.actions.declare_file(ctx.label.name)
     out_uirm = ctx.actions.declare_file(ctx.label.name + ".uirm")
+    out_build = ctx.actions.declare_directory(ctx.label.name + ".idris-build")
     out_pfx = ctx.actions.declare_directory(ctx.label.name + "_prefix")
 
     pkgs = _collect_packages([d[IdrisPackageInfo] for d in ctx.attr.packages])
@@ -586,13 +551,11 @@ def _idris_self_host_stage_impl(ctx):
         input_depsets.append(ctx.attr.seed_compiler[DefaultInfo].files)
         input_depsets.append(ctx.attr.seed_compiler[DefaultInfo].default_runfiles.files)
         input_depsets.append(depset([seed.chez_scheme]))
-        prev_env = 'export IDRIS_BAZEL_SCHEME="$SCHEME"\n'
         scheme_arg = seed.chez_scheme.path
     else:
         prev_info = ctx.attr.prev_stage[IdrisStageInfo]
         prev_exe = prev_info.executable
         direct_inputs.append(prev_info.payload)
-        prev_env = ""
         scheme_arg = ""
 
     # Determine stdlib source roots from seed toolchain raw sources (no TTCs).
@@ -626,23 +589,21 @@ def _idris_self_host_stage_impl(ctx):
         pkg_steps.append("\n".join(copy_lines) + "\n")
 
     pkg_flags = " ".join(["-p " + p.package_name for p in pkgs])
-    copy_fn = _copy_preserving_rel_script("SRC_BASE", "WORK/front")
     script = """set -eu
 unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_DATA IDRIS2_LIBS DESTDIR
-""" + prev_env + copy_fn + """
-# Deterministic sandbox workdir & canonical output basename ("idris-llvm") so
-# stage 2 and stage 3 embed identical @__idris_prog_name and relative source paths.
-WORK="$EXECROOT/_idris_stage_work"
-rm -rf "$WORK"
+""" + _STAGE_HELPERS + """
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/idris-stage.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
-OUT_BIN_ABS="$(abs_path "$1")"; OUT_UIRM_ABS="$(abs_path "$2")"; OUT_PFX_ABS="$(abs_path "$3")"
-MAIN="$(abs_path "$4")"; SRC_BASE="$5"; PREV="$(abs_path "$6")"
-CLANG="$(abs_path "$7")"; GMP_ABS="$(abs_path "$8")"; RT_ABS="$(abs_path "$9")"
-SCHEME=""; [ -z "${10}" ] || SCHEME="$(abs_path "${10}")"
-SO="$(abs_path "${11}")"
+OUT_BIN_ABS="$(abs_path "$1")"; OUT_UIRM_ABS="$(abs_path "$2")"
+OUT_BUILD_ABS="$(abs_path "$3")"; OUT_PFX_ABS="$(abs_path "$4")"
+MAIN="$(abs_path "$5")"; SRC_BASE="$6"; PREV="$(abs_path "$7")"
+CLANG="$(abs_path "$8")"; GMP_ABS="$(abs_path "$9")"; RT_ABS="$(abs_path "${10}")"
+SCHEME=""; [ -z "${11}" ] || SCHEME="$(abs_path "${11}")"
+SO="$(abs_path "${12}")"
+if [ -n "$SCHEME" ]; then export IDRIS_BAZEL_SCHEME="$SCHEME"; fi
 LLVM_BIN=$(cd "$(dirname "$CLANG")" && pwd -P)
 IDRIS_ROOT=$(dirname "$(dirname "$(dirname "$SO")")")
-mkdir -p "$OUT_PFX_ABS" "$WORK/pkgs" "$WORK/front" "$WORK/out"
+mkdir -p "$OUT_BUILD_ABS" "$OUT_PFX_ABS" "$WORK/pkgs" "$WORK/front" "$WORK/out"
 install_pkg() {
   pkg_file="$1"
   pkg_dir=$(dirname "$pkg_file")
@@ -657,17 +618,19 @@ MAIN_REL="${MAIN#${EXECROOT}/${SRC_BASE}/}"
   --llvm-bin="$LLVM_BIN" --gmp="$GMP_ABS" --runtime-dir="$RT_ABS" \\
   --tool-processes="$PROC_BUDGET" --no-lto-cache --cgu=""" + str(ctx.attr.cgu_count) + """ \\
   """ + pkg_flags + """ --save-request="$WORK/out/idris-llvm.uirm" "$WORK/front/$MAIN_REL" -o "$WORK/out/idris-llvm")
+[ -d "$WORK/out/idris-llvm.idris-build" ] || { echo "stage """ + stage_name + """ missing compiler .idris-build output" >&2; exit 1; }
 cp -L "$WORK/out/idris-llvm" "$OUT_BIN_ABS"
 cp -L "$WORK/out/idris-llvm.uirm" "$OUT_UIRM_ABS"
+cp -RL "$WORK/out/idris-llvm.idris-build/." "$OUT_BUILD_ABS/"
 # Never accept a shell launcher, symlink, hardlink, or empty artifact as a stage payload.
 [ "$(head -c 2 "$OUT_BIN_ABS")" != '#!' ] || { echo "stage """ + stage_name + """ produced a shell launcher, not a native binary" >&2; exit 1; }
-BAD=$(find "$OUT_BIN_ABS" "$OUT_UIRM_ABS" "$OUT_PFX_ABS" ! -type d ! \\( -type f -links 1 -size +0c \\))
-[ -z "$BAD" ] || { echo "invalid stage """ + stage_name + """ outputs: $BAD" >&2; exit 1; }
-"""
+[ -n "$(find "$OUT_BUILD_ABS" -type f -name '*.ttc' -size +0c | head -n 1)" ] || { echo "stage """ + stage_name + """ produced empty idris-build TTC tree" >&2; exit 1; }
+[ -n "$(find "$OUT_PFX_ABS" -type f -name '*.ttc' -size +0c | head -n 1)" ] || { echo "stage """ + stage_name + """ produced empty prefix TTC tree" >&2; exit 1; }
+""" + _assert_clean_outputs('"$OUT_BIN_ABS" "$OUT_UIRM_ABS" "$OUT_BUILD_ABS" "$OUT_PFX_ABS"', "stage " + stage_name + " outputs")
     ctx.actions.run_shell(
         mnemonic = "IdrisSelfHost_" + stage_name,
         inputs = depset(direct = direct_inputs, transitive = input_depsets),
-        outputs = [out_bin, out_uirm, out_pfx],
+        outputs = [out_bin, out_uirm, out_build, out_pfx],
         env = {
             "SRCS": " ".join([f.path for f in ctx.files.srcs]),
             "PROC_BUDGET": str(proc_budget),
@@ -676,6 +639,7 @@ BAD=$(find "$OUT_BIN_ABS" "$OUT_UIRM_ABS" "$OUT_PFX_ABS" ! -type d ! \\( -type f
         arguments = [
             out_bin.path,
             out_uirm.path,
+            out_build.path,
             out_pfx.path,
             ctx.file.main.path,
             src_base,
@@ -687,13 +651,14 @@ BAD=$(find "$OUT_BIN_ABS" "$OUT_UIRM_ABS" "$OUT_PFX_ABS" ! -type d ! \\( -type f
             seed.idris2_so.path,
         ],
     )
-    rf_files = depset([out_bin, out_uirm, out_pfx])
+    rf_files = depset([out_bin, out_uirm, out_build, out_pfx])
     return [
         IdrisStageInfo(
             stage_name = stage_name,
             executable = out_bin,
             payload = out_bin,
             request_uirm = out_uirm,
+            build_dir = out_build,
             prefix_dir = out_pfx,
             runfiles_depset = rf_files,
         ),
@@ -747,10 +712,12 @@ S2_BIN="{s2_bin}"
 S3_BIN="{s3_bin}"
 S2_UIRM="{s2_uirm}"
 S3_UIRM="{s3_uirm}"
+S2_BUILD="{s2_build}"
+S3_BUILD="{s3_build}"
 S2_PFX="{s2_pfx}"
 S3_PFX="{s3_pfx}"
 "$ORACLE" --self-test
-"$ORACLE" --compare-artifacts "$S2_BIN" "$S3_BIN" "$S2_UIRM" "$S3_UIRM" "$S2_PFX" "$S3_PFX"
+"$ORACLE" --compare-artifacts "$S2_BIN" "$S3_BIN" "$S2_UIRM" "$S3_UIRM" "$S2_BUILD" "$S3_BUILD" "$S2_PFX" "$S3_PFX"
 """.format(
             scheme = seed.chez_scheme.short_path,
             oracle = ctx.executable.parity_oracle.short_path,
@@ -758,6 +725,8 @@ S3_PFX="{s3_pfx}"
             s3_bin = s3.payload.short_path,
             s2_uirm = s2.request_uirm.short_path,
             s3_uirm = s3.request_uirm.short_path,
+            s2_build = s2.build_dir.short_path,
+            s3_build = s3.build_dir.short_path,
             s2_pfx = s2.prefix_dir.short_path,
             s3_pfx = s3.prefix_dir.short_path,
         ),
@@ -770,6 +739,8 @@ S3_PFX="{s3_pfx}"
         s3.payload,
         s2.request_uirm,
         s3.request_uirm,
+        s2.build_dir,
+        s3.build_dir,
         s2.prefix_dir,
         s3.prefix_dir,
     ]).merge(ctx.attr.parity_oracle[DefaultInfo].default_runfiles)

@@ -62,6 +62,7 @@ IdrisStageInfo = provider(
         "executable": "File: standalone native compiler binary for this stage.",
         "payload": "File: exact native compiler payload compared for parity (never a launcher).",
         "request_uirm": "File: canonical .uirm request saved during this stage's compiler build.",
+        "build_dir": "File (tree artifact): compiler .idris-build TTC tree produced during this stage.",
         "prefix_dir": "File (tree artifact): isolated stage-local installed TTC prefix.",
         "runfiles_depset": "depset[File]: artifacts required to invoke this stage.",
     },
@@ -125,28 +126,33 @@ def _local_toolchain_repo_impl(rctx):
     if lock.get("schema_version") != 4:
         fail("toolchain.lock.json must have schema_version 4")
 
-    # Watch all 9 provenance files.
-    st_llvm = _read_json(rctx, tc.get_child("llvm/provenance.json"), "llvm")
-    st_rt = _read_json(rctx, tc.get_child("runtimes/provenance.json"), "runtimes")
-    st_libc = _read_json(rctx, tc.get_child("sysroot/provenance/libc.json"), "libc")
-    st_gmp = _read_json(rctx, tc.get_child("sysroot/provenance/gmp.json"), "gmp")
-    st_sn = _read_json(rctx, tc.get_child("snmalloc/provenance.json"), "snmalloc")
-    st_utf = _read_json(rctx, tc.get_child("simdutf/provenance.json"), "simdutf")
-    st_chez = _read_json(rctx, tc.get_child("chez/provenance.json"), "chez")
-    st_idris = _read_json(rctx, tc.get_child("idris2/provenance.json"), "idris")
-    st_rust = _read_json(rctx, tc.get_child("rustup/provenance.json"), "rust")
+    # Watch all 9 provenance files once: read, validate pin, and hash.
+    prov_specs = [
+        ("llvm", "llvm/provenance.json", "llvm_revision", lock["llvm"]["revision"], "llvm"),
+        ("runtimes", "runtimes/provenance.json", "revision", lock["llvm"]["revision"], "runtimes"),
+        ("libc", "sysroot/provenance/libc.json", None, None, "libc"),
+        ("gmp", "sysroot/provenance/gmp.json", "revision", lock["gmp"]["revision"], "gmp"),
+        ("snmalloc", "snmalloc/provenance.json", "revision", lock["snmalloc"]["revision"], "snmalloc"),
+        ("simdutf", "simdutf/provenance.json", "revision", lock["simdutf"]["revision"], "simdutf"),
+        ("chez", "chez/provenance.json", "revision", lock["chez"]["revision"], "chez"),
+        ("idris->chez", "idris2/provenance.json", "chez_revision", lock["chez"]["revision"], "idris"),
+        ("rust", "rustup/provenance.json", None, None, "rust"),
+    ]
+    provs = {}
+    prov_paths = []
+    for label, rel, key, want, step in prov_specs:
+        p = tc.get_child(rel)
+        prov_paths.append(p)
+        data = _read_json(rctx, p, step)
+        provs[label] = data
+        if key != None:
+            got = data.get(key)
+            if got != want:
+                fail("stale %s pin (%r != %r); run `tools/bootstrap.sh %s`" % (label, got, want, step))
 
-    for label, got, want, step in [
-        ("llvm", st_llvm.get("llvm_revision"), lock["llvm"]["revision"], "llvm"),
-        ("runtimes", st_rt.get("revision"), lock["llvm"]["revision"], "runtimes"),
-        ("gmp", st_gmp.get("revision"), lock["gmp"]["revision"], "gmp"),
-        ("snmalloc", st_sn.get("revision"), lock["snmalloc"]["revision"], "snmalloc"),
-        ("simdutf", st_utf.get("revision"), lock["simdutf"]["revision"], "simdutf"),
-        ("chez", st_chez.get("revision"), lock["chez"]["revision"], "chez"),
-        ("idris->chez", st_idris.get("chez_revision"), lock["chez"]["revision"], "idris"),
-    ]:
-        if got != want:
-            fail("stale %s pin (%r != %r); run `tools/bootstrap.sh %s`" % (label, got, want, step))
+    st_llvm = provs["llvm"]
+    st_idris = provs["idris->chez"]
+    st_rust = provs["rust"]
 
     # Watch rust pin files and upstream patches.
     rctx.watch(rctx.path(rctx.attr.rust_toolchain))
@@ -183,20 +189,7 @@ def _local_toolchain_repo_impl(rctx):
     is_darwin = platform_kind == "apple"
 
     # Compute portable digests over lock/provenance/patches/Cargo.lock.
-    watched_digest_inputs = [
-        lock_path,
-        tc.get_child("llvm/provenance.json"),
-        tc.get_child("runtimes/provenance.json"),
-        tc.get_child("sysroot/provenance/libc.json"),
-        tc.get_child("sysroot/provenance/gmp.json"),
-        tc.get_child("snmalloc/provenance.json"),
-        tc.get_child("simdutf/provenance.json"),
-        tc.get_child("chez/provenance.json"),
-        tc.get_child("idris2/provenance.json"),
-        tc.get_child("rustup/provenance.json"),
-        commit_path,
-        cargo_lock_path,
-    ] + [rctx.path(pf) for pf in patch_files]
+    watched_digest_inputs = [lock_path] + prov_paths + [commit_path, cargo_lock_path] + [rctx.path(pf) for pf in patch_files]
     tc_digest = _sha256_cmd(rctx, watched_digest_inputs)
     seed_digest = _sha256_cmd(rctx, [
         tc.get_child("chez/provenance.json"),
