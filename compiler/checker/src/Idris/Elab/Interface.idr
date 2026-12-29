@@ -214,7 +214,7 @@ fieldFunction : {vars, scope : _} ->
                 Env Term scope -> Term scope -> Core ((), Core (Term scope))
 fieldFunction fc env nest rig vis opts n lhs rhs given ty
     = do idx <- undefinedEntry fc n
-         declareType vars [] fc fc rig vis opts n idx given ty
+         declareType vars fc fc rig vis opts n idx given ty
          processDecl [] nest env (IDef fc n [PatClause fc lhs rhs])
          pure ((), pure (applyToFull fc (Ref fc Func (Resolved idx)) given))
 
@@ -422,7 +422,7 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
              Just dty <- lookupTyExact !(inCurrentNS n) (gamma defs)
                   | Nothing => throw (UndefinedName dfc n)
              idx <- undefinedEntry vdfc dn
-             declareType vars [] vdfc vdfc sig.count (collapseDefault def_vis) [] dn idx Env.empty dty
+             declareType vars vdfc vdfc sig.count (collapseDefault def_vis) [] dn idx Env.empty dty
 
              cs' <- traverse (mapClauseLHSM (mapAppHeadM (\case
                        IVar fc n' => pure (IVar fc (if n == n' then dn else n'))

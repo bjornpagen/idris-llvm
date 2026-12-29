@@ -111,10 +111,10 @@ declareType : {vars : _} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
               {auto o : Ref ROpts REPLOpts} ->
-              (locals : Scope) -> List ElabOpt -> FC -> (tfc : FC) ->
+              (locals : Scope) -> FC -> (tfc : FC) ->
               RigCount -> Visibility -> List FnOpt ->
               Name -> (entry : Int) -> Env Term vars -> Term vars -> Core ()
-declareType locals eopts fc tfc rig vis opts n idx env ty
+declareType locals fc tfc rig vis opts n idx env ty
     = do logTermNF "declare.type" 3 ("Type of " ++ show n) Env.empty (abstractFullEnvType tfc env ty)
 
          def <- initDef fc n env ty opts
@@ -135,11 +135,6 @@ declareType locals eopts fc tfc rig vis opts n idx env ty
                    flags := if any isTotalityReq opts then [] else [SetTotal tot],
                    belongsTo := belonging }
                  (newDef fc n rig locals fullty (specified vis) def))
-         -- Flag it as checked, because we're going to check the clauses
-         -- from the top level.
-         -- But, if it's a case block, it'll be checked as part of the top
-         -- level check so don't set the flag.
-         unless (InCase `elem` eopts) $ setLinearCheck idx True
 
          let name = Resolved idx
          traverse_ (processFnOpt fc (isNothing (outerOf n)) name) opts
@@ -183,5 +178,5 @@ processType {vars} eopts nest env fc rig vis opts ty_raw
                    checkTerm idx InType (HolesOkay :: eopts) nest env
                              (IBindHere fc (PI erased) ty_raw.val)
                              (gType fc u)
-         declareType vars eopts fc ty_raw.fc rig vis opts n idx env ty
+         declareType vars fc ty_raw.fc rig vis opts n idx env ty
          warnShadowing fc ty_raw.val

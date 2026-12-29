@@ -36,13 +36,15 @@ findErased tm
 
 export
 updateErasable : {auto c : Ref Ctxt Defs} ->
-                 Name -> Core ()
+                 Name -> Core (Maybe GlobalDef)
 updateErasable n
     = do defs <- get Ctxt
          Just gdef <- lookupCtxtExact n (gamma defs)
-              | Nothing => pure ()
+              | Nothing => pure Nothing
          es <- findErased gdef.type
-         ignore $ addDef n $ { eraseArgs := es } gdef
+         let revised = { eraseArgs := es } gdef
+         ignore $ addDef n revised
+         pure (Just revised)
 
 export
 wrapErrorC : List ElabOpt -> (Error -> Error) -> Core a -> Core a

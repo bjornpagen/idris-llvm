@@ -348,7 +348,7 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                           then opts_in
                           else maybe opts_in (\t => Totality t :: opts_in) treq
              idx <- undefinedEntry vfc n
-             declareType vars [] vfc vfc rig vis opts n idx given ty
+             declareType vars vfc vfc rig vis opts n idx given ty
              let args = fieldBinders (constructorAt [] ty)
              let arg = mkLam args
                          (impsApply (applyTo (IVar EmptyFC n) args)

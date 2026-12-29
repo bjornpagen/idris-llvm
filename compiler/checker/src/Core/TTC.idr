@@ -1274,7 +1274,7 @@ readGlobal r
          sc <- readCounted (readCall r)
          owner <- readBelonging r
          pure (MkGlobalDef loc name ty eargs specargs
-                           mul vars vis (MkTotality term cov) hatch fl refs inv c True def sc owner)
+                           mul vars vis (MkTotality term cov) hatch fl refs inv c def sc owner)
 
 -- A definition is read from its bytes in its file, with the file's tables,
 -- and stored as `readGlobal` reads it. Reading resolves names and looks up

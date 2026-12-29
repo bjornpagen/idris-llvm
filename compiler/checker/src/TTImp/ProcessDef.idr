@@ -661,11 +661,12 @@ checkClause {vars} mult vis totreq n opts nest env
 
 -- Install the finished tree and its references together. Marking it before
 -- following edges closes cycles without looking up the new tree again.
-installTree : {auto c : Ref Ctxt Defs} ->
-              Name -> Name -> GlobalDef -> CaseTree vars -> Core ()
-installTree at fn def tree = do
+installTree : {auto c : Ref Ctxt Defs} -> {args : Scope} ->
+              Name -> Name -> GlobalDef -> PMDefInfo -> Body args -> Core ()
+installTree at fn def info body = do
+  tree <- treeOf body
   let refs = addRefs at empty tree
-  ignore $ addDef fn ({ refersToM := Just (NameMap.toList refs) } def)
+  ignore $ addDef fn ({ definition := PMDef info args body, refersToM := Just (NameMap.toList refs) } def)
   let metas = keys (CaseTree.getMetas tree)
   log "declare.def" 10 $ "Saving from " ++ show def.fullname ++ ": " ++ show metas
   traverse_ addToSave metas
@@ -675,8 +676,8 @@ installTree at fn def tree = do
     visit n = do
       Just dep <- lookupCtxtExact n (gamma !(get Ctxt)) | Nothing => pure ()
       let Nothing = refersToM dep | Just _ => pure ()
-      let PMDef _ _ body = definition dep | _ => pure ()
-      installTree at n dep !(treeOf body)
+      let PMDef pi _ source = definition dep | _ => pure ()
+      installTree at n dep pi source
 
 warnUnreachable : {auto c : Ref Ctxt Defs} ->
                   Clause -> Core ()
@@ -767,8 +768,7 @@ processDef opts nest env fc n_in cs_in
        -- too few: a type that reaches its binders through a definition
        -- declared before and defined after is stuck there. A clause is
        -- checked against the whole spine, so it is complete now.
-       updateErasable (Resolved nidx)
-       Just gdef <- lookupCtxtExact (Resolved nidx) (gamma !(get Ctxt))
+       Just gdef <- updateErasable (Resolved nidx)
          | Nothing => throw (NoDeclaration fc n)
 
        -- Dynamically rebind default totality requirement to this function's totality requirement
@@ -790,14 +790,14 @@ processDef opts nest env fc n_in cs_in
                do t <- toFullNames tree_ct
                   pure ("Case tree for " ++ show n ++ ": " ++ show t)
 
-       let finished = { definition := PMDef defaultPI cargs (LiveBody tree_ct clauses) } gdef
        logTime "checker.size_change" 3 ("Building size change graphs " ++ show n) $
          if InCase `elem` opts
-            then do ignore $ addDef (Resolved nidx) finished
+            then do let body = PMDef defaultPI cargs (PendingCase tree_ct clauses)
+                    ignore $ addDef (Resolved nidx) ({ definition := body } gdef)
                     when (collapseDefault (visibility gdef) == Public) $
                       traverse_ addToSave (keys (CaseTree.getMetas tree_ct))
             else do atotal <- toResolvedNames (NS builtinNS (knownUN Kassert_total))
-                    installTree atotal (Resolved nidx) finished tree_ct
+                    installTree atotal (Resolved nidx) gdef defaultPI (LiveBody tree_ct clauses)
                     sc <- calculateSizeChange n clauses
                     setSizeChange fc n sc
        when (isUserName n && collapseDefault (visibility gdef) /= Private) $

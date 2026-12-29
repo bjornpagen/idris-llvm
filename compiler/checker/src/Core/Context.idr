@@ -438,7 +438,6 @@ newDef fc n rig vars ty vis def
         , refersToM = Nothing
         , invertible = False
         , noCycles = False
-        , linearChecked = False
         , definition = def
         , sizeChange = []
         , belongsTo = OwnDefinition
@@ -670,12 +669,14 @@ decodedTree tree = runIdentity (traverseTerms Id decodeRoot tree.roots)
 ||| stored one decodes to.
 export
 data TreeOf : Body args -> CaseTree args -> Type where
+  PendingTreeOf : TreeOf (PendingCase tree clauses) tree
   LiveTreeOf : TreeOf (LiveBody tree clauses) tree
   StoredTreeOf : TreeOf (StoredBody roots clauses) (decodedTree roots)
 
 export total
 0 treeOfUnique : {0 body : Body args} -> {0 t1, t2 : CaseTree args} ->
                  TreeOf body t1 -> TreeOf body t2 -> t1 = t2
+treeOfUnique PendingTreeOf PendingTreeOf = Refl
 treeOfUnique LiveTreeOf LiveTreeOf = Refl
 treeOfUnique StoredTreeOf StoredTreeOf = Refl
 
@@ -684,6 +685,7 @@ treeOfUnique StoredTreeOf StoredTreeOf = Refl
 ||| a total program reads it directly.
 export total
 readTreeOf : {args : Scope} -> (body : Body args) -> Core (Subset (CaseTree args) (TreeOf body))
+readTreeOf (PendingCase tree _) = pure (Element tree PendingTreeOf)
 readTreeOf (LiveBody tree _) = pure (Element tree LiveTreeOf)
 readTreeOf (StoredBody roots _) = pure (Element (decodedTree roots) StoredTreeOf)
 
@@ -714,6 +716,7 @@ clauseSides (MkClause env lhs rhs _) = (_ ** (env, lhs, rhs))
 ||| stored definition whose file has none, never one without clauses.
 export
 clausesOf : Body args -> Maybe (List (vs : Scope ** (Env Term vs, Term vs, Term vs)))
+clausesOf (PendingCase _ cs) = Just (map clauseSides cs)
 clausesOf (LiveBody _ cs) = Just (map clauseSides cs)
 clausesOf (StoredBody _ cs) = map decodeClause <$> cs
   where
@@ -763,6 +766,7 @@ storedLeafHead l = pure (storedHead l.root)
 ||| the first time it is walked.
 export
 walkTree : Body args -> ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> Core r) -> Core r
+walkTree (PendingCase ct _) k = k (MkLeaves liveLeaf liveHead) ct
 walkTree (LiveBody ct _) k = k (MkLeaves liveLeaf liveHead) ct
 walkTree (StoredBody ct _) k
     = do leaves <- slotted ct
@@ -1376,7 +1380,6 @@ addBuiltin n ty tot op
          , refersToM = Nothing
           , invertible = False
          , noCycles = False
-         , linearChecked = True
          , definition = Builtin op
          , sizeChange = []
          , belongsTo = OwnDefinition
@@ -1444,13 +1447,6 @@ export
 updateTy : {auto c : Ref Ctxt Defs} ->
            Int -> ClosedTerm -> Core ()
 updateTy i ty = changeDef emptyFC (Resolved i) { type := ty }
-
--- Record that the name has been linearity checked so we don't need to do
--- it again
-export
-setLinearCheck : {auto c : Ref Ctxt Defs} ->
-                 Int -> Bool -> Core ()
-setLinearCheck i chk = changeDef emptyFC (Resolved i) { linearChecked := chk }
 
 export
 setCtxt : {auto c : Ref Ctxt Defs} -> Context -> Core ()

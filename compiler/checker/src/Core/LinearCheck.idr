@@ -293,7 +293,7 @@ mutual
   lcheck need rig env (Ref fc nt fn)
       = do Nothing <- unlisted nt fn | Just tm => lcheck need rig env (embed tm)
            logC "quantity" 15 $ do pure "lcheck Ref \{show (nt)} \{show !(toFullNames fn)}"
-           ty <- lcheckDef fc rig env fn
+           ty <- lcheckDef fc rig fn
            pure (Ref fc nt fn, observed need (GlueClosed env [] ty), [])
 
   lcheck {vars} need rig env (Meta fc n idx args)
@@ -460,39 +460,29 @@ mutual
 
   lcheckDef : {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
-              FC -> RigCount -> Env Term vars -> Name ->
+              FC -> RigCount -> Name ->
               Core ClosedTerm
-  lcheckDef fc rig env n
+  lcheckDef fc rig n
       = do defs <- get Ctxt
            Just def <- lookupCtxtExact n (gamma defs)
                 | Nothing => throw (UndefinedName fc n)
            when (def.multiplicity < rig) $
              do throw (LinearMisuse fc !(getFullName n) def.multiplicity rig)
-           -- No use counts at quantity 0, so the clauses would say nothing there.
-           if linearChecked def || isErased rig
-              then pure def.type
-              else case definition def of
-                        -- Not checked yet, so defined here: live, and indexed.
-                        -- A definition read from a TTC was checked where it
-                        -- was defined.
-                        PMDef info _ (LiveBody _ cs) =>
-                            do let Just idx = getNameID n (gamma defs)
-                                     | Nothing => throw (UndefinedName fc n)
-                               let ty = def.type
-                               (use, checked, changed) <- getArgUsage rig ty cs
-                               let (ty', es) = applyUses 0 def.eraseArgs ty use
-                               let revised = { type := ty', eraseArgs := es, linearChecked := True } def
-                               body <- case use of
-                                 KeepRest => if changed then rebuilt revised info checked else pure def.definition
-                                 _ => rebuilt revised info checked
-                               ignore $ addDef (Resolved idx)
-                                    ({ definition := body } revised)
-                               logTerm "quantity" 5 ("New type of " ++
-                                          show (fullname def)) ty'
-                               logTerm "quantity" 5 ("Updated from " ++
-                                          show (fullname def)) ty
-                               pure ty'
-                        _ => pure def.type
+           let PMDef info args (PendingCase tree cs) = def.definition | _ => pure def.type
+           -- An erased visit cannot decide which arguments a runtime case consumes.
+           let False = isErased rig | True => pure def.type
+           let Just idx = getNameID n (gamma defs) | Nothing => throw (UndefinedName fc n)
+           (use, checked, changed) <- getArgUsage rig def.type cs
+           let (ty, es) = applyUses 0 def.eraseArgs def.type use
+           let revised = { type := ty, eraseArgs := es } def
+           body <- case use of
+             KeepRest => if changed then rebuilt revised info checked
+                                    else pure (PMDef info args (LiveBody tree cs))
+             _ => rebuilt revised info checked
+           ignore $ addDef (Resolved idx) ({ definition := body } revised)
+           logTerm "quantity" 5 ("New type of " ++ show def.fullname) ty
+           logTerm "quantity" 5 ("Updated from " ++ show def.fullname) def.type
+           pure ty
     where
       -- A case block's tree is built before the check reads its clauses
       -- (`processDef` of the block, nested in its parent's elaboration), so

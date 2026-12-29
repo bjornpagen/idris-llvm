@@ -145,6 +145,9 @@ Show Clause where
 ||| Never a mix: a stored definition holds no live tree, a live one no root.
 public export
 data Body : Scoped where
+    -- The enclosing expression determines the quantities of a case block.
+    -- Until it is used computationally, keep the original clauses to check.
+    PendingCase : CaseTree args -> List Clause -> Body args
     LiveBody : CaseTree args -> List Clause -> Body args
     StoredBody : StoredTree args -> Maybe (List (vs : Scope ** (Env Root vs, Root vs, Root vs))) ->
                  Body args
@@ -228,6 +231,7 @@ Show Def where
                 ]
     where
       showBody : Body args -> String
+      showBody (PendingCase ct _) = show ct
       showBody (LiveBody ct _) = show ct
       showBody (StoredBody ct _) = showTree showRoot ct.roots
   show (DCon t a nt)
@@ -379,7 +383,6 @@ record GlobalDef where
                   -- placeholder for a yet to be elaborated arguments, but
                   -- not for implicits because that'd indicate failing the
                   -- occurs check)
-  linearChecked : Bool -- Flag whether we've already checked its linearity
   definition : Def
   sizeChange : List SCCall
   belongsTo : Belonging
