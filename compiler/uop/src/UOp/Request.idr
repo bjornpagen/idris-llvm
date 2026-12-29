@@ -384,6 +384,21 @@ readClaimPrefix (0x55 :: 0x49 :: 0x52 :: 0x51 :: ver :: rest) =
                   Right (c7, body) => Right (MkClaimSections abi c1 c2 c3 c4 c5 c6 c7, body)
 readClaimPrefix _ = Left (ErrRequestWire (ErrBadMagic ContainerRequest))
 
+readProducer : List Bits8 -> Either WireError ((String, Bits64, Bits64, Bits64, Bits64), List Bits8)
+readProducer bs =
+  bindE (decodeString bs) $ \(nm, a0) =>
+  bindE (decodeBits64LE a0) $ \(a, a1) =>
+  bindE (decodeBits64LE a1) $ \(b, a2) =>
+  bindE (decodeBits64LE a2) $ \(c, a3) =>
+  bindE (decodeBits64LE a3) $ \(d, rest) => Right ((nm, a, b, c, d), rest)
+
+readKernelSite : List Bits8 -> Either WireError ((), List Bits8)
+readKernelSite bs =
+  bindE (decodeLoc bs) $ \(_, r1) =>
+  bindE (decodeNat r1) $ \(_, r2) =>
+  bindE (readProducer r2) $ \(_, r3) =>
+  Right ((), r3)
+
 readClosureRoots : List Bits8 -> Either RequestError (List1 FnId)
 readClosureRoots sec = do
   (_, r1) <- mapFst ErrRequestWire (decodeList readProducer sec)
@@ -391,14 +406,6 @@ readClosureRoots sec = do
   (_, r3) <- mapFst ErrRequestWire (decodeString r2)
   (roots, []) <- mapFst ErrRequestWire (decodeRoots r3) | _ => Left (ErrMalformedRequestSection 1)
   Right roots
-  where
-    readProducer : List Bits8 -> Either WireError ((String, Bits64, Bits64, Bits64, Bits64), List Bits8)
-    readProducer bs =
-      bindE (decodeString bs) $ \(nm, a0) =>
-      bindE (decodeBits64LE a0) $ \(a, a1) =>
-      bindE (decodeBits64LE a1) $ \(b, a2) =>
-      bindE (decodeBits64LE a2) $ \(c, a3) =>
-      bindE (decodeBits64LE a3) $ \(d, rest) => Right ((nm, a, b, c, d), rest)
 
 checkPlacements : UIRModule -> Either RequestError ()
 checkPlacements m = case find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) m.fns of
@@ -407,6 +414,9 @@ checkPlacements m = case find (\f => fastHasPrefix "idris_batch_" f.fnName || fa
 
 checkClaimSections : ClaimSections -> Either RequestError ()
 checkClaimSections secs = do
+  (_, cr1) <- readDischarges secs.carrier
+  (_, crEnd) <- mapFst ErrRequestWire (decodeMaybe readKernelSite cr1)
+  unless (null crEnd) (Left (ErrMalformedRequestSection 2))
   (_, eq1) <- mapFst ErrRequestWire (decodeBool secs.equations)
   (_, eqEnd) <- mapFst ErrRequestWire (decodeList decodeString eq1)
   unless (null eqEnd) (Left (ErrMalformedRequestSection 3))

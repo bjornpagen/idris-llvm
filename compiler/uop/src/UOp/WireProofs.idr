@@ -19,7 +19,6 @@ import UOp.HashName
 import UOp.Id.Numbered
 import UOp.Op
 import UOp.Proofs
-import UOp.Proofs.Wire
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -149,9 +148,11 @@ mutual
     in (LTESucc q ** rewrite eqN in Refl)))
   wireTyAccRoundtrip (TFin b) = do
     word <- bits64Reads b
-    Right (Because (\rest, (Access _) =>
-      let (q ** eqB) = wireWordBoundLaw b rest (back word rest)
-      in (LTESucc q ** rewrite eqB in Refl)))
+    case decideBool (isValidFinBound b) of
+      IsFalse _ => Left (ErrNonCanonicalFin b 0)
+      IsTrue ok => Right (Because (\rest, (Access _) =>
+        let (q ** eqB) = wireWordBoundLaw b rest (back word rest)
+        in (LTESucc q ** rewrite eqB in rewrite ok in Refl)))
   wireTyAccRoundtrip (TProd ts) = do
     Because elems <- wireTyListAccRoundtrip ts
     Right (Because (\rest, (Access rec) =>

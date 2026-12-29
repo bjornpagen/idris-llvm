@@ -34,51 +34,6 @@ public export
 CanonInstr (InstConst c) = CanonConst c
 CanonInstr _             = ()
 
--- Difference-list `Ty` encoding laws
-
-public export
-0 encodeTyOntoApp : (t : Ty) -> (acc : List Bits8) -> encodeTy t ++ acc = encodeTyOnto t acc
-public export
-0 encodeTyElemsOntoApp : (ts : List Ty) -> (acc : List Bits8) -> encodeTyElems ts ++ acc = encodeTyElemsOnto ts acc
-
-0 appAssoc : (t : Bits8) -> (x, y, acc : List Bits8) -> {0 z : List Bits8} -> y ++ acc = z -> t :: ((x ++ y) ++ acc) = t :: (x ++ z)
-appAssoc t x y acc eq = cong (t ::) (trans (sym (appendAssociative x y acc)) (cong (x ++) eq))
-
-encodeTyOntoApp (TSum k) acc = cong (tyTagCode TyTSum ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
-encodeTyOntoApp (TProd xs) acc = appAssoc (tyTagCode TyTProd) (encodeNat (length xs)) (encodeTyElems xs) acc (encodeTyElemsOntoApp xs acc)
-encodeTyOntoApp (TArray r a) acc = appAssoc (tyTagCode TyTArray) (encodeNat r) (encodeTy a) acc (encodeTyOntoApp a acc)
-encodeTyOntoApp (TLArray r a) acc = appAssoc (tyTagCode TyTLArray) (encodeNat r) (encodeTy a) acc (encodeTyOntoApp a acc)
-encodeTyOntoApp (TIORef a)   acc = cong (tyTagCode TyTIORef ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (TIOArray a) acc = cong (tyTagCode TyTIOArray ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (TClosure k) acc = cong (tyTagCode TyTClosure ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
-encodeTyOntoApp (TMemo a)    acc = cong (tyTagCode TyTMemo ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (THolePtr a) acc = cong (tyTagCode TyTHolePtr ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (TVec n a)   acc = appAssoc (tyTagCode TyTVec) (encodeNat n) (encodeTy a) acc (encodeTyOntoApp a acc)
-encodeTyOntoApp (TFin b)     acc = cong (tyTagCode TyTFin ::) (rewrite appendNilRightNeutral (encodeBits64LE b) in Refl)
-encodeTyOntoApp TUnit        _   = Refl
-encodeTyOntoApp TBool        _   = Refl
-encodeTyOntoApp (TInt _ _)   _   = Refl
-encodeTyOntoApp TF64         _   = Refl
-encodeTyOntoApp TChar        _   = Refl
-encodeTyOntoApp TBig         _   = Refl
-encodeTyOntoApp TStr         _   = Refl
-encodeTyOntoApp TBuilder     _   = Refl
-encodeTyOntoApp TBuffer      _   = Refl
-encodeTyOntoApp TReuseTok    _   = Refl
-encodeTyOntoApp TF32         _   = Refl
-encodeTyOntoApp TF16         _   = Refl
-encodeTyOntoApp TBF16        _   = Refl
-encodeTyOntoApp TF8E4M3      _   = Refl
-encodeTyOntoApp TF8E5M2      _   = Refl
-encodeTyOntoApp (TPacked4 _) _   = Refl
-
-encodeTyElemsOntoApp []        _   = Refl
-encodeTyElemsOntoApp (t :: ts) acc =
-  rewrite sym (encodeTyOntoApp t (encodeTyElems ts)) in
-  rewrite sym (appendAssociative (encodeTy t) (encodeTyElems ts) acc) in
-  rewrite encodeTyElemsOntoApp ts acc in
-  encodeTyOntoApp t (encodeTyElemsOnto ts acc)
-
 -- Converse canonicality: whatever a decoder answers is written back as the bytes it took
 
 0 answered : Yields p m -> m = Right x -> p x
@@ -104,16 +59,6 @@ decodeBoolCanon (b :: bs) with (decEq b 0)
     _ | Yes eq = Gave (cong (:: bs) (sym eq))
     _ | No _   = Failed
 
-public export
-0 decodeTagCanon :
-  {0 k : TagKind} -> {code : a -> Bits8} -> {fromCode : Bits8 -> Maybe a} ->
-  (0 canon : (b : Bits8) -> (x : a) -> fromCode b = Just x -> code x = b) ->
-  Canonical (\x => [code x]) (decodeTag k fromCode)
-decodeTagCanon _ [] = Failed
-decodeTagCanon canon (b :: bs) with (fromCode b) proof hit
-  _ | Nothing = Failed
-  _ | Just x  = Gave (cong (:: bs) (canon b x hit))
-
 0 decodeTagBoundCanon :
   {0 k : TagKind} -> {code : a -> Bits8} -> {fromCode : Bits8 -> Maybe a} ->
   (0 canon : (b : Bits8) -> (x : a) -> fromCode b = Just x -> code x = b) ->
@@ -122,6 +67,15 @@ decodeTagBoundCanon _ [] = Failed
 decodeTagBoundCanon canon (b :: bs) with (fromCode b) proof hit
   _ | Nothing = Failed
   _ | Just x  = Gave (cong (:: bs) (canon b x hit))
+
+public export
+0 decodeTagCanon :
+  {0 k : TagKind} -> {code : a -> Bits8} -> {fromCode : Bits8 -> Maybe a} ->
+  (0 canon : (b : Bits8) -> (x : a) -> fromCode b = Just x -> code x = b) ->
+  Canonical (\x => [code x]) (decodeTag k fromCode)
+decodeTagCanon canon bs with (decodeTagBound k fromCode bs) proof hit
+  _ | Left _                 = Failed
+  _ | Right (_, Element _ _) = Gave (answered (decodeTagBoundCanon canon bs) hit)
 
 public export
 0 decodeOpCanon : Canonical (\o => [opCode o]) (Wire.decodeTag TagOp UOp.Op.opFromCode)
@@ -168,6 +122,15 @@ WroteTy bs (t, Element r _) = encodeTyOnto t r = bs
 
 0 WroteTys : Nat -> List Bits8 -> (List Ty, Subset (List Bits8) p) -> Type
 WroteTys n bs (ts, Element r _) = (length ts = n, encodeTyElemsOnto ts r = bs)
+
+0 decodeFinTyCanon : {0 rest : List Bits8} -> (tag : Bits8) -> (b : Bits64) -> (r1 : List Bits8) ->
+                     (0 q : LTE (length r1) (length rest)) ->
+                     (0 eTag : tyTagCode TyTFin = tag) -> (0 eb : encodeBits64LE b ++ r1 = rest) ->
+                     Yields (WroteTy (tag :: rest))
+                       (if isValidFinBound b then Right (TFin b, Element r1 (LTESucc q)) else Left (ErrNonCanonicalFin b 0))
+decodeFinTyCanon _ b _ _ eTag eb with (isValidFinBound b)
+  _ | True  = Gave (cons eTag eb)
+  _ | False = Failed
 
 mutual
   0 decodeTyAccCanon : (bs : List Bits8) -> (acc : SizeAccessible bs) -> Yields (WroteTy bs) (decodeTyAcc bs acc)
@@ -230,8 +193,8 @@ mutual
       andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
       Gave $ cons (tyTagFromCodeCanon tag TyTHolePtr hit) et
     _ | Just TyTFin =
-      andThen (boundedCanon (decodeBits64LE rest) (decodeBits64LECanon rest)) $ \(_, Element _ _), en =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTFin hit) en
+      andThen (boundedCanon (decodeBits64LE rest) (decodeBits64LECanon rest)) $ \(b, Element r1 q), en =>
+      decodeFinTyCanon tag b r1 q (tyTagFromCodeCanon tag TyTFin hit) en
 
   0 decodeTyListAccCanon : (n : _) -> (bs : List Bits8) -> (acc : SizeAccessible bs) ->
                            Yields (WroteTys n bs) (decodeTyListAcc n bs acc)
@@ -324,14 +287,12 @@ decodeFormationCanon (b :: bs) with (decEq b 0)
 0 readTwoCanon : (tag : Bits8) -> (same : Bool) -> (bs : List Bits8) ->
                 (0 tagEq : tag = if same then 3 else 4) ->
                 Yields (Wrote Wire.encodeReusePlan (tag :: bs)) (readTwo (OpenReuse same) bs)
-readTwoCanon tag True bs tagEq =
+readTwoCanon tag same bs tagEq =
   andThen (decodeBits64LECanon bs) $ \(k, r1), ek =>
   andThen (decodeBits64LECanon r1) $ \(h, r2), eh =>
-  Gave $ cons (sym tagEq) (join (encodeBits64LE k) ek eh)
-readTwoCanon tag False bs tagEq =
-  andThen (decodeBits64LECanon bs) $ \(k, r1), ek =>
-  andThen (decodeBits64LECanon r1) $ \(h, r2), eh =>
-  Gave $ cons (sym tagEq) (join (encodeBits64LE k) ek eh)
+  Gave $ case same of
+    True  => cons (sym tagEq) (join (encodeBits64LE k) ek eh)
+    False => cons (sym tagEq) (join (encodeBits64LE k) ek eh)
 
 public export
 0 decodeReusePlanCanon : Canonical Wire.encodeReusePlan Wire.decodeReusePlan

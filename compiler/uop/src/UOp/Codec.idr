@@ -6,7 +6,6 @@ module UOp.Codec
 import Data.Bits
 import Data.List
 import Data.Maybe
-import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.String
@@ -66,7 +65,7 @@ escapeUirIdent s =
   let cs = unpack s
   in if not (null cs) && all isBareIdentChar cs
        then s
-       else "\"" ++ pack (foldl escapeChar [] (reverse cs)) ++ "\""
+       else "\"" ++ escapeUirString s ++ "\""
 
 showConst : ConstVal -> String
 showConst CUnit          = "()"

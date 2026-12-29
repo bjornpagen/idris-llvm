@@ -41,20 +41,15 @@ data ContainerKind
   | ContainerRequest
   | ContainerLibrary
 
-containerKindCode : ContainerKind -> Bits8
-containerKindCode ContainerModule  = 0
-containerKindCode ContainerRequest = 1
-containerKindCode ContainerLibrary = 2
-
-public export
-Eq ContainerKind where
-  a == b = containerKindCode a == containerKindCode b
-
 public export
 Show ContainerKind where
   show ContainerModule  = "UIRM"
   show ContainerRequest = "UIRQ"
   show ContainerLibrary = "UIRL"
+
+public export
+Eq ContainerKind where
+  a == b = show a == show b
 
 ||| Closed tag domains decoded from single wire bytes.
 public export
@@ -121,40 +116,9 @@ Show TagKind where
   show TagOwnership  = "ownership"
   show TagRgnKind    = "rgn_kind"
 
-tagKindCode : TagKind -> Bits8
-tagKindCode TagBool       = 0
-tagKindCode TagMaybe      = 1
-tagKindCode TagTy         = 2
-tagKindCode TagWidth      = 3
-tagKindCode TagSigned     = 4
-tagKindCode TagPacked4    = 5
-tagKindCode TagConst      = 6
-tagKindCode TagHoleKind   = 7
-tagKindCode TagFormation  = 8
-tagKindCode TagReusePlan  = 9
-tagKindCode TagResetMode  = 10
-tagKindCode TagExtTarget  = 11
-tagKindCode TagBuiltinSym = 12
-tagKindCode TagCast       = 13
-tagKindCode TagGuard      = 14
-tagKindCode TagCrash      = 15
-tagKindCode TagAxis       = 16
-tagKindCode TagAcOp       = 17
-tagKindCode TagFpContract = 18
-tagKindCode TagAlloc      = 19
-tagKindCode TagDrop       = 20
-tagKindCode TagFrame      = 21
-tagKindCode TagMemScope   = 22
-tagKindCode TagSync       = 23
-tagKindCode TagCacheHint  = 24
-tagKindCode TagShuffle    = 25
-tagKindCode TagOp         = 26
-tagKindCode TagOwnership  = 27
-tagKindCode TagRgnKind    = 28
-
 public export
 Eq TagKind where
-  a == b = tagKindCode a == tagKindCode b
+  a == b = show a == show b
 
 ||| Closed binary wire decoding error sum.
 public export
@@ -605,20 +569,18 @@ decodeMaybe f (b :: bs) =
 -- Enum wire codecs (single-source via `UOp.Bits`, `UOp.ExtSym`, `UOp.Op`)
 
 public export
-decodeTag : TagKind -> (Bits8 -> Maybe a) -> List Bits8 -> Either WireError (a, List Bits8)
-decodeTag k f bs =
-  bindE (decodeByte bs) $ \(b, rest) =>
-  case f b of
-    Nothing => Left (ErrInvalidTag k b)
-    Just x  => Right (x, rest)
-
-public export
 decodeTagBound : TagKind -> (Bits8 -> Maybe a) -> (bs : List Bits8) ->
                  Either WireError (a, Subset (List Bits8) (\r => LT (length r) (length bs)))
 decodeTagBound _ _ [] = Left ErrEOF
 decodeTagBound k f (b :: rest) = case f b of
   Nothing => Left (ErrInvalidTag k b)
   Just x  => Right (x, Element rest (LTESucc reflexive))
+
+public export
+decodeTag : TagKind -> (Bits8 -> Maybe a) -> List Bits8 -> Either WireError (a, List Bits8)
+decodeTag k f bs = case decodeTagBound k f bs of
+  Left err               => Left err
+  Right (x, Element r _) => Right (x, r)
 
 ||| Canonical single-byte wire tags for the 26 closed `Ty` constructors.
 public export
@@ -723,6 +685,49 @@ encodeTy t = encodeTyOnto t []
 public export
 encodeTyElems : List Ty -> List Bits8
 encodeTyElems ts = encodeTyElemsOnto ts []
+
+public export
+0 encodeTyOntoApp : (t : Ty) -> (acc : List Bits8) -> encodeTy t ++ acc = encodeTyOnto t acc
+public export
+0 encodeTyElemsOntoApp : (ts : List Ty) -> (acc : List Bits8) -> encodeTyElems ts ++ acc = encodeTyElemsOnto ts acc
+
+0 tyAppAssoc : (t : Bits8) -> (x, y, acc : List Bits8) -> {0 z : List Bits8} -> y ++ acc = z -> t :: ((x ++ y) ++ acc) = t :: (x ++ z)
+tyAppAssoc t x y acc eq = cong (t ::) (trans (sym (appendAssociative x y acc)) (cong (x ++) eq))
+
+encodeTyOntoApp (TSum k) acc = cong (tyTagCode TyTSum ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
+encodeTyOntoApp (TProd xs) acc = tyAppAssoc (tyTagCode TyTProd) (encodeNat (length xs)) (encodeTyElems xs) acc (encodeTyElemsOntoApp xs acc)
+encodeTyOntoApp (TArray r a) acc = tyAppAssoc (tyTagCode TyTArray) (encodeNat r) (encodeTy a) acc (encodeTyOntoApp a acc)
+encodeTyOntoApp (TLArray r a) acc = tyAppAssoc (tyTagCode TyTLArray) (encodeNat r) (encodeTy a) acc (encodeTyOntoApp a acc)
+encodeTyOntoApp (TIORef a)   acc = cong (tyTagCode TyTIORef ::) (encodeTyOntoApp a acc)
+encodeTyOntoApp (TIOArray a) acc = cong (tyTagCode TyTIOArray ::) (encodeTyOntoApp a acc)
+encodeTyOntoApp (TClosure k) acc = cong (tyTagCode TyTClosure ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
+encodeTyOntoApp (TMemo a)    acc = cong (tyTagCode TyTMemo ::) (encodeTyOntoApp a acc)
+encodeTyOntoApp (THolePtr a) acc = cong (tyTagCode TyTHolePtr ::) (encodeTyOntoApp a acc)
+encodeTyOntoApp (TVec n a)   acc = tyAppAssoc (tyTagCode TyTVec) (encodeNat n) (encodeTy a) acc (encodeTyOntoApp a acc)
+encodeTyOntoApp (TFin b)     acc = cong (tyTagCode TyTFin ::) (rewrite appendNilRightNeutral (encodeBits64LE b) in Refl)
+encodeTyOntoApp TUnit        _   = Refl
+encodeTyOntoApp TBool        _   = Refl
+encodeTyOntoApp (TInt _ _)   _   = Refl
+encodeTyOntoApp TF64         _   = Refl
+encodeTyOntoApp TChar        _   = Refl
+encodeTyOntoApp TBig         _   = Refl
+encodeTyOntoApp TStr         _   = Refl
+encodeTyOntoApp TBuilder     _   = Refl
+encodeTyOntoApp TBuffer      _   = Refl
+encodeTyOntoApp TReuseTok    _   = Refl
+encodeTyOntoApp TF32         _   = Refl
+encodeTyOntoApp TF16         _   = Refl
+encodeTyOntoApp TBF16        _   = Refl
+encodeTyOntoApp TF8E4M3      _   = Refl
+encodeTyOntoApp TF8E5M2      _   = Refl
+encodeTyOntoApp (TPacked4 _) _   = Refl
+
+encodeTyElemsOntoApp []        _   = Refl
+encodeTyElemsOntoApp (t :: ts) acc =
+  rewrite sym (encodeTyOntoApp t (encodeTyElems ts)) in
+  rewrite sym (appendAssociative (encodeTy t) (encodeTyElems ts) acc) in
+  rewrite encodeTyElemsOntoApp ts acc in
+  encodeTyOntoApp t (encodeTyElemsOnto ts acc)
 
 ||| Fuel-free well-founded `Ty` decoder consuming strictly >= 1 byte per `Ty`.
 ||| Both `SizeAccessible` and `Subset`'s proof are quantity-0 (erased at runtime),
