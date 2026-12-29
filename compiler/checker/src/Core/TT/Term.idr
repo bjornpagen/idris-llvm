@@ -574,7 +574,7 @@ mutual
   eqTerm (As _ _ a p) (As _ _ a' p') = eqTerm a a' && eqTerm p p'
   eqTerm (TDelayed _ r t) (TDelayed _ r' t') = r == r' && eqTerm t t'
   eqTerm (TDelay _ d t x) (TDelay _ d' t' x') = d.reason == d'.reason && eqTerm t t' && eqTerm x x'
-  eqTerm (TForce _ _ t) (TForce _ _ t') = eqTerm t t'
+  eqTerm (TForce _ r t) (TForce _ r' t') = r == r' && eqTerm t t'
   eqTerm (PrimVal _ c) (PrimVal _ c') = c == c'
   eqTerm (Erased _ Impossible) (Erased _ Impossible) = True
   eqTerm (Erased _ Placeholder) (Erased _ Placeholder) = True

@@ -5,7 +5,6 @@ module TTImp.Unelab
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
-import Core.GetType
 import Core.Normalise
 import Core.Value
 
@@ -285,8 +284,22 @@ mutual
   unelabFn umode nest env tm
       = do tm' <- unelabTm umode nest env tm
            -- A term shown in an error can name what the context no longer has.
-           ty <- catch (getType env tm) (\_ => pure (gErased (getLoc tm)))
-           pure (tm', 0, !(getNF ty))
+           fnty <- catch (fallbackTy env tm) (\_ => pure (NErased (getLoc tm) Placeholder))
+           pure (tm', 0, fnty)
+    where
+      fallbackTy : {vs : _} -> Env Term vs -> Term vs -> Core (NF vs)
+      fallbackTy e (Local _ _ _ p) = getNF (gnfLocal p e)
+      fallbackTy e (Meta fc _ i args)
+          = do defs <- get Ctxt
+               Just mty <- lookupTyExact (Resolved i) (gamma defs)
+                 | Nothing => pure (NErased fc Placeholder)
+               applyPiArgs fc defs e !(nfClosed defs e mty) args
+      fallbackTy e (As _ _ _ p) = fallbackTy e p
+      fallbackTy e (TForce _ _ inner)
+          = do NDelayed _ _ fty <- fallbackTy e inner
+                 | _ => pure (NErased (getLoc inner) Placeholder)
+               pure fty
+      fallbackTy _ t = pure (NErased (getLoc t) Placeholder)
 
   -- An application, how many parameters are still to come, and the scope of
   -- the function's type, which its own type is the value of at the argument.

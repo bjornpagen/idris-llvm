@@ -4,7 +4,7 @@ module TTImp.Elab.App
 
 import Core.Case.CaseTree
 import Core.Env
-import Core.GetType
+import Core.Normalise
 import Core.Unify
 import Core.Value
 
@@ -38,7 +38,7 @@ getNameType elabMode rigc env fc x
            Just (MkBinderTail same shift b lv) =>
               do let rigb = multiplicity b
                  rigSafe rigb rigc
-                 when (isLinear rigb) $ update EST { linearUsed $= VarSet.insert (MkVar lv) }
+                 when (isLinear rigb && not (isErased rigc)) $ update EST { linearUsed $= VarSet.insert (MkVar lv) }
                  pure (Local fc (Just (isLet b)) _ lv, GlueTail same shift env (binderType b))
            Nothing =>
               do defs <- get Ctxt
@@ -298,17 +298,9 @@ settleArg rig elabinfo env fc idx metaval argv (tm, gty)
                           pure tm
                   else pure tm
          when (onLHS $ elabMode elabinfo) $
-             -- reset hole and redo it with the unexpanded definition
-             do updateDef (Resolved idx) (const (Just (Hole 0 Inference)))
-                ignore $ solveIfUndefined env metaval argv
-         -- Mark for reduction when we finish elaborating
-         updateDef (Resolved idx)
-              (\def => case def of
-                    (PMDef pminfo args body) =>
-                       Just (PMDef ({alwaysReduce := True} pminfo) args body)
-                    _ => Nothing
-                    )
-         removeHole idx
+             -- Revise the solution with the unexpanded LHS argument (e.g. as-patterns)
+             -- through the single checked solution writer.
+             ignore $ updateSolution env metaval argv
          pure (tm, gty)
 
 parameters {vars : Scope}
@@ -432,7 +424,10 @@ parameters {vars : Scope}
                           -- No later walk of the rest mends a name misused inside
                           -- the argument, so that is no failure of this trial.
                           res <- catch (Right <$> check argRig ({ topLevel := False } elabinfo) nest env arg (Just expected))
-                                       (\err => case err of { InvalidArgs {} => pure (Left err); _ => throw err })
+                                       (\err => case err of
+                                                     InvalidArgs {} => pure (Left err)
+                                                     _ => do whenJust unresolved removeNoSolve
+                                                             throw err)
                           whenJust unresolved removeNoSolve
                           let Right res = res | Left err => pure (Left err)
                           (argv, argt) <- checkValidPattern (elabMode elabinfo) rig env fc res
@@ -627,10 +622,7 @@ ownHoles = mapTermM ownHole
 joinHoles : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> FC -> List (Int, Name, Int) -> Core ()
 joinHoles fc = traverse_ $ \(i, _, idx) =>
     do n <- getFullName (Resolved i)
-       updateDef (Resolved idx) $ \case
-         Hole {} => Just (PMDef (MkPMDefInfo NotHole True) Scope.empty (LiveBody (STerm 0 (Meta fc n i [])) []))
-         _ => Nothing
-       removeHole idx
+       ignore $ publishHoleAlias fc idx n i
 
 -- The pattern a literal's value is, checked as a clause that writes it out
 -- is, with `_` in the places erased: no clause can name what stands there,
@@ -658,7 +650,12 @@ valuePattern waited undecided rig elabinfo env fc val exp
   where
     constant : Core (Maybe (Term vars, Glued vars))
     constant = do tm <- quote !(get Ctxt) env val
-                  Just <$> checkExp rig elabinfo env fc tm !(getType env tm) (Just exp)
+                  let cty : Glued vars
+                        = case val of
+                               NPrimVal _ c => gnf env (primValType fc c)
+                               NType _ _ => gType fc (MN (known Ktop) 0)
+                               _ => exp
+                  Just <$> checkExp rig elabinfo env fc tm cty (Just exp)
 
     applied : Term vars -> NF vars -> List (Closure vars) -> Core (Term vars, Glued vars)
     applied tm (NBind _ x (Pi _ r _ aty) sc) (arg :: args)

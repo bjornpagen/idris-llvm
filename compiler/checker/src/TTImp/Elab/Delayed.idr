@@ -46,7 +46,7 @@ retrying nos elab
     = do nos' <- noSolve <$> get UST
          est <- get EST
          update UST { noSolve := nos }
-         res <- catch elab (\err => put EST est *> throw err)
+         res <- catch elab (\err => put EST est *> update UST { noSolve := nos' } *> throw err)
          update UST { noSolve := nos' }
          pure res
 
@@ -333,14 +333,16 @@ retryDelayed' keep p fs acc (d@(_, i, hints, elab) :: ds)
     resolve
         = do logC "elab.retry" 5 $ do pure $ "Retrying delayed hole " ++ show !(getFullName (Resolved i))
              put DLY (the DelayedElabs [])
+             oldHints <- localHints <$> get Ctxt
              update Ctxt { localHints := hints }
-             tm <- runDelayedElab elab
-             updateDef (Resolved i) (const (Just
-                  (PMDef (MkPMDefInfo NotHole True)
-                         Scope.empty (LiveBody (STerm 0 tm) []))))
+             tm <- catch (runDelayedElab elab)
+                         (\err => do update Ctxt { localHints := oldHints }
+                                     throw err)
+             update Ctxt { localHints := oldHints }
+             True <- publishDelayedSolution (getLoc tm) i tm
+               | False => throw (GenericMsg (getLoc tm) "Rejected delayed hole solution")
              logTerm "elab.update" 5 ("Resolved delayed hole " ++ show i) tm
              logTermNF "elab.update" 5 ("Resolved delayed hole NF " ++ show i) Env.empty tm
-             removeHole i
              get DLY
 
 export

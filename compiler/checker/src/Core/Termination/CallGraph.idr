@@ -5,7 +5,6 @@ module Core.Termination.CallGraph
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
-import Core.GetType
 import Core.Normalise
 import Core.Normalise.Run
 import Core.Options

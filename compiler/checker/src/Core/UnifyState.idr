@@ -282,6 +282,9 @@ record UState where
   waits : UnionFind Waits
   -- Monotonic revision counter bumped on every solve, alias, or invertibility/noSolve change.
   solvedCount : Int
+  -- Monotonic ticket-validity epoch bumped on every UST or tracked hole mutation
+  -- (including addNoSolve, clearGuesses, closeDots, constraint and entry edits).
+  epoch : Int
 
 export
 initUState : UState
@@ -300,7 +303,18 @@ initUState = MkUState
   , nextConstraint = 0
   , waits = UnionFind.empty
   , solvedCount = 0
+  , epoch = 0
   }
+
+||| Current monotonic solver epoch used to bind solution tickets.
+export
+currentEpoch : {auto u : Ref UST UState} -> Core Int
+currentEpoch = epoch <$> get UST
+
+||| Advance the monotonic solver epoch after an external hole-metadata edit.
+export
+bumpEpoch : {auto u : Ref UST UState} -> Core ()
+bumpEpoch = update UST { epoch $= (+ 1) }
 
 export
 data UST : Type where
@@ -442,7 +456,8 @@ wake n ev ust
               let (w, r) = takeWoken n ust.waits in (w, neutral, r) in
       { waits := waits',
         guesses $= release woken . release carried,
-        solvedCount $= (+ 1) } ust
+        solvedCount $= (+ 1),
+        epoch $= (+ 1) } ust
 
 ||| An unknown made invertible unifies differently: the searches whose
 ||| retry unifies with it are retried. Those it carries fail on it as they
@@ -500,7 +515,7 @@ export
 clearGuesses : {auto u : Ref UST UState} -> Core ()
 clearGuesses = update UST $ \ust =>
     { holes := ust.holes, delayedHoles := ust.delayedHoles, nextName := ust.nextName, blockOrdinals := ust.blockOrdinals,
-      nextConstraint := ust.nextConstraint, solvedCount := ust.solvedCount } initUState
+      nextConstraint := ust.nextConstraint, solvedCount := ust.solvedCount, epoch := ust.epoch + 1 } initUState
 
 -- Delete an unknown from all hole tables in `UState`.
 dropHoleTables : Int -> UState -> UState
@@ -533,7 +548,7 @@ removeHoleName n
 export
 addNoSolve : {auto u : Ref UST UState} ->
              Int -> Core ()
-addNoSolve i = update UST { noSolve $= insert i () }
+addNoSolve i = update UST { noSolve $= insert i (), epoch $= (+ 1) }
 
 export
 removeNoSolve : {auto u : Ref UST UState} ->
@@ -571,7 +586,7 @@ export
 closeDots : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> (outer : Maybe (List Int)) -> Core ()
 closeDots outer
     = do noted <- openDots <$> get UST
-         update UST { openDots := outer }
+         update UST { openDots := outer, epoch $= (+ 1) }
          traverse_ close (fromMaybe [] noted)
   where
     plain : Def -> Core Def
@@ -612,7 +627,7 @@ isCurrentHole i = isJust . lookup i <$> getCurrentHoles
 export
 deleteConstraint : {auto u : Ref UST UState} ->
                 Int -> Core ()
-deleteConstraint cid = update UST { constraints $= delete cid }
+deleteConstraint cid = update UST { constraints $= delete cid, epoch $= (+ 1) }
 
 export
 addConstraint : {auto u : Ref UST UState} ->
@@ -622,7 +637,8 @@ addConstraint constr
     = do ust <- get UST
          let cid = nextConstraint ust
          put UST ({ constraints $= insert cid constr,
-                    nextConstraint := cid+1 } ust)
+                    nextConstraint := cid+1,
+                    epoch $= (+ 1) } ust)
          pure cid
 
 export
@@ -684,8 +700,9 @@ registerEntry kind bind nocyc fc rig env n ty def
          idx <- addDef n gdef
          case kind of
               HoleEntry => update UST { holes $= insert idx (fc, n), openDots $= map (idx ::),
-                                        currentHoles $= insert idx (fc, n) }
-              GuessEntry => update UST { guesses $= insertReady idx (fc, n), openDots $= map (idx ::) }
+                                        currentHoles $= insert idx (fc, n), epoch $= (+ 1) }
+              GuessEntry => update UST { guesses $= insertReady idx (fc, n), openDots $= map (idx ::),
+                                         epoch $= (+ 1) }
          pure (idx, hty, Meta fc n idx (scopeArgs bind fc env))
 
 -- Create a new metavariable with the given name and return type,

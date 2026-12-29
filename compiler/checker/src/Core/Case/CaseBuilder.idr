@@ -1256,7 +1256,7 @@ mutual
            ty <- quoteCleared defs (mkEnv fc vars) tynf
            -- Coverage's own tree would split another column first (`waits`).
            unless (computed tynf) $ update PName { covers := False }
-           groups <- groupCons fc pvars !(nf defs (mkEnv fc vars) ty) refinedcs
+           groups <- groupCons fc pvars !(continueNF defs (mkEnv fc vars) tynf) refinedcs
            caseGroups fc fn phase pprf ty ts groups err
 
   varRule : {a, vars, todo : _} ->

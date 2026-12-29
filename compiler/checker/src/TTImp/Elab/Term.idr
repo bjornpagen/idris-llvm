@@ -5,7 +5,7 @@ module TTImp.Elab.Term
 import Libraries.Data.UserNameMap
 
 import Core.Env
-import Core.GetType
+import Core.Normalise
 import Core.UnifyState
 import Core.Value
 
@@ -234,7 +234,7 @@ checkTerm rig elabinfo nest env (IQuoteDecl fc ds) exp
 checkTerm rig elabinfo nest env (IUnquote fc tm) exp
     = throw (GenericMsg fc "Can't escape outside a quoted term")
 checkTerm rig elabinfo nest env (IPrimVal fc c) exp
-    = checkExp rig elabinfo env fc (PrimVal fc c) !(getType env (PrimVal fc c)) exp
+    = checkExp rig elabinfo env fc (PrimVal fc c) (gnf env (primValType fc c)) exp
 checkTerm rig elabinfo nest env (IType fc) exp
     = do u <- uniVar
          checkExp rig elabinfo env fc (TType fc u) (gType fc u) exp

@@ -3,7 +3,7 @@
 module TTImp.Elab.Rewrite
 
 import Core.Env
-import Core.GetType
+import Core.Normalise
 import Core.Unify
 import Core.Value
 
@@ -81,11 +81,10 @@ elabRewrite loc env expected rulety
          rwexp_sc <- replace defs env lt (Ref loc Bound parg) expnf
          logTerm "elab.rewrite" 5 "Rewritten to" rwexp_sc
 
-         let pred = Bind loc parg (Lam loc top Explicit
-                          !(quoteType defs env lty))
+         ltyTm <- quoteType defs env lty
+         let pred = Bind loc parg (Lam loc top Explicit ltyTm)
                           (refsToLocals (Add parg parg None) rwexp_sc)
-         gpredty <- getType env pred
-         predty <- getTerm gpredty
+         let predty = Bind loc parg (Pi loc top Explicit ltyTm) (TType loc (MN (known Ktop) 0))
 
          -- if the rewritten expected type converts with the original,
          -- then the rewrite did nothing, which is an error

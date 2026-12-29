@@ -5,7 +5,7 @@ module Core.Unify
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
-import Core.GetType
+import Core.LinearCheck
 import Core.Normalise
 import Core.Normalise.Run
 import Core.Options
@@ -293,6 +293,10 @@ collectDeps demand seeds
                          -- Here only reachability matters, so mark each entry on discovery.
                          (SolutionGraph, Just (PMDef _ _ body)) => do
                            seen <- walkSeeds ({ done $= IntMap.insert i () } st) !(entriesIn body)
+                           pure (seen, FrShared, True)
+                         (SolutionGraph, Just (Guess tm _ _)) => do
+                           seen <- walkSeeds ({ done $= IntMap.insert i () } st)
+                                             (IntMap.keys (termMetas IntMap.empty tm))
                            pure (seen, FrShared, True)
                          (_, Just (PMDef _ _ body)) =>
                            do let st0 = { visiting $= IntMap.insert i () } st
@@ -738,6 +742,243 @@ solutionReduction tm = maybe KeepShared (const ReduceInline) (peel NatSet.empty 
       (Meta _ _ _ margs, args) => inertTerms 0 seen margs >>= \s => inertTerms 0 s args
       _ => inertTerm 0 seen tm
 
+-- Private single-writer solution ticket, group delta, and QTT admission gate.
+-- No caller outside Core.Unify may mint a SolutionTicket or bypass QTT/cycle
+-- checks when establishing or revising a solved metavariable, search, guess,
+-- or delayed elaboration.
+
+||| Read/write/constraint summary of a single admitted solution edit for A2
+||| group validation.
+public export
+record SolutionDelta where
+  constructor MkSolutionDelta
+  targetId    : Int
+  readDeps    : List Int
+  directDeps  : List Int
+  constraints : List Int
+  isRevision  : Bool
+
+||| A batch of candidate solution deltas proposed against one base solver epoch.
+public export
+record GroupDelta where
+  constructor MkGroupDelta
+  baseEpoch : Int
+  deltas    : List SolutionDelta
+
+data SolutionKind
+  = FromHole Nat
+  | FromRevision Nat
+  | FromSearch
+  | FromGuess
+  | FromDelayed
+
+isGuessKind : SolutionKind -> Bool
+isGuessKind FromSearch = True
+isGuessKind FromGuess = True
+isGuessKind _ = False
+
+matchesKind : SolutionKind -> Def -> Bool
+matchesKind (FromHole _) (Hole _ Inference) = True
+matchesKind (FromHole _) (Hole _ ImplicitBinder) = True
+matchesKind (FromRevision _) (PMDef (MkPMDefInfo (SolvedHole _) _) _ _) = True
+matchesKind FromSearch (BySearch {}) = True
+matchesKind FromGuess (Guess {}) = True
+matchesKind FromDelayed Delayed = True
+matchesKind _ _ = False
+
+||| Sealed admission capability bound to the exact solver epoch at which the
+||| candidate passed QTT typing, usage, scope, and cycle checks.
+export
+data SolutionTicket : Type where
+  MkSolutionTicket : (admittedEpoch : Int) ->
+                     (targetId : Int) ->
+                     (targetDef : GlobalDef) ->
+                     (kind : SolutionKind) ->
+                     (pminfo : PMDefInfo) ->
+                     (rhs : ClosedTerm) ->
+                     (aliasOpt : Maybe Int) ->
+                     (delta : SolutionDelta) ->
+                     SolutionTicket
+
+||| Outcome of attempting to admit a candidate solution into the checked store.
+public export
+data SolveOutcome
+  = Rejected String
+  | Admitted SolutionTicket
+
+||| Extract the read/write/constraint delta from an admitted ticket.
+export
+ticketDelta : SolutionTicket -> SolutionDelta
+ticketDelta (MkSolutionTicket _ _ _ _ _ _ _ d) = d
+
+||| Explicitly release an admitted ticket without modifying the store.
+export
+discardTicket : SolutionTicket -> Core ()
+discardTicket _ = pure ()
+
+||| Validate that a group of individually acyclic solution deltas matches the
+||| current epoch and introduces no mutual cycle when combined with the base
+||| solution graph. Two individually acyclic edits (`a := b`, `b := a`) are
+||| rejected here before any store write.
+export
+validateGroupDelta : {auto c : Ref Ctxt Defs} ->
+                     {auto u : Ref UST UState} ->
+                     GroupDelta -> Core (Either String ())
+validateGroupDelta grp = do
+  ep <- currentEpoch
+  if grp.baseEpoch /= ep
+     then pure (Left "Stale group delta epoch")
+     else do
+       defs <- get Ctxt
+       let overrides = foldl (\m, d => IntMap.insert d.targetId d.directDeps m)
+                             IntMap.empty grp.deltas
+       checkTargets defs overrides (map targetId grp.deltas)
+  where
+    edgesOf : Defs -> IntMap (List Int) -> Int -> Core (List Int)
+    edgesOf defs overrides i =
+      case IntMap.lookup i overrides of
+           Just ds => pure ds
+           Nothing => case !(lookupDefExact (Resolved i) (gamma defs)) of
+                           Just (PMDef _ _ body) =>
+                             walkTree body $ \leaf, tree => case tree of
+                               STerm _ x => IntMap.keys . termMetas IntMap.empty <$> leafTerm leaf x
+                               _ => pure []
+                           Just (Guess tm _ _) =>
+                             pure (IntMap.keys (termMetas IntMap.empty tm))
+                           _ => pure []
+
+    -- Three-color DFS over `base_edges ∪ group_deltas`: `visiting` catches
+    -- union cycles; `done` avoids revisiting shared acyclic subgraphs.
+    mutual
+      dfsList : Defs -> IntMap (List Int) -> IntMap () -> IntMap () -> List Int ->
+                Core (Either String (IntMap ()))
+      dfsList _ _ _ done [] = pure (Right done)
+      dfsList defs ov visiting done (x :: xs) = do
+        Right done' <- dfsNode defs ov visiting done x
+          | Left err => pure (Left err)
+        dfsList defs ov visiting done' xs
+
+      dfsNode : Defs -> IntMap (List Int) -> IntMap () -> IntMap () -> Int ->
+                Core (Either String (IntMap ()))
+      dfsNode defs ov visiting done i =
+        if isJust (IntMap.lookup i visiting)
+           then pure (Left ("Mutual cycle detected in group delta at meta " ++ show i))
+           else if isJust (IntMap.lookup i done)
+                   then pure (Right done)
+                   else do
+                     nexts <- edgesOf defs ov i
+                     Right done' <- dfsList defs ov (IntMap.insert i () visiting) done nexts
+                       | Left err => pure (Left err)
+                     pure (Right (IntMap.insert i () done'))
+
+    checkTargets : Defs -> IntMap (List Int) -> List Int -> Core (Either String ())
+    checkTargets defs ov targets = map (const ()) <$> dfsList defs ov IntMap.empty IntMap.empty targets
+
+||| Commit a previously admitted ticket iff the solver epoch, `noSolve` status,
+||| and target definition kind still match the snapshot at admission time.
+||| Rejection leaves the store, frontiers, wake queue, and epoch unchanged.
+export
+commitTicket : {auto c : Ref Ctxt Defs} ->
+               {auto u : Ref UST UState} ->
+               SolutionTicket -> Core Bool
+commitTicket (MkSolutionTicket ep targetId targetDef kind pminfo rhs aliasOpt delta) = do
+  ust <- get UST
+  if ust.epoch /= ep || isJust (IntMap.lookup targetId ust.noSolve)
+     then pure False
+     else do
+       defs <- get Ctxt
+       Just cur <- lookupCtxtExact (Resolved targetId) (gamma defs)
+         | Nothing => pure False
+       if targetId < defs.gamma.firstEntry || not (matchesKind kind cur.definition)
+          then pure False
+          else do
+            ignore $ addDef (Resolved targetId)
+              ({ definition := PMDef pminfo Scope.empty (LiveBody (STerm 0 rhs) []) } targetDef)
+            when (isJust (IntMap.lookup targetId defs.frontiers) || delta.isRevision) $
+              update Ctxt { frontiers := IntMap.empty }
+            if isGuessKind kind
+               then removeGuess targetId
+               else maybe (removeHole targetId) (aliasHole targetId) aliasOpt
+            pure True
+
+-- Keep `isSolution = False` (NotHole) for Guess and Delayed resolutions so
+-- `TotalDefinitions` never unfolds them without totality verification.
+aliasableDef : GlobalDef -> Bool
+aliasableDef def
+    = invertible def && case definition def of
+                             Hole _ Inference => True
+                             BySearch {} => True
+                             _ => False
+
+-- Single QTT/scope/cycle admission gate for EVERY solved definition writer.
+admitClosedSolution : {auto c : Ref Ctxt Defs} ->
+                      {auto u : Ref UST UState} ->
+                      FC -> Int -> SolutionKind -> ClosedTerm ->
+                      Maybe Int -> List Int -> Core SolveOutcome
+admitClosedSolution loc mref kind rhs aliasCand constrIds = do
+  defs <- get Ctxt
+  ust <- get UST
+  if mref < defs.gamma.firstEntry || isJust (IntMap.lookup mref ust.noSolve)
+     then pure (Rejected "Target metavariable is not assignable")
+     else do
+       Just mdef <- lookupCtxtExact (Resolved mref) (gamma defs)
+         | Nothing => pure (Rejected "Target metavariable not found")
+       if not (matchesKind kind mdef.definition)
+          then pure (Rejected "Target metavariable state does not match writer kind")
+          else do
+            -- Unconditional cycle check across PMDef and Guess edges (no noCycles bypass).
+            deps <- unknownsOf SolutionGraph rhs
+            if isJust (IntMap.lookup mref deps)
+               then pure (Rejected "Cyclic metavariable solution")
+               else do
+                 -- Verify RHS against declared type and multiplicity inside a full
+                 -- rollback bracket so refusal leaves Ctxt, frontiers, and UST intact.
+                 let qRig = if isErased mdef.multiplicity then erased else linear
+                 let isRev = case kind of { FromRevision _ => True; _ => False }
+                 -- For a Guess/Delayed or hole revision, validate QTT type + usage.
+                 checked <- attempt [] $ do
+                   obs <- checkSolutionQTT loc qRig rhs mdef.type
+                   for_ obs $ \(MkTypeObligation ofc oenv got exp) => do
+                     ures <- unifyNF inTerm ofc oenv got exp
+                     when (isJust (constraints ures)) $
+                       throw (GenericMsg ofc "Unresolved obligation while checking solution")
+                 case checked of
+                      Left err => pure (Rejected (show err))
+                      Right () => do
+                        -- Re-read fresh defs/UST after admission checks (never use stale pre-write defs).
+                        defs' <- get Ctxt
+                        ust' <- get UST
+                        let pminfo = case kind of
+                                          FromHole num =>
+                                            let transparent = case solutionReduction rhs of
+                                                                   ReduceInline => not (isUserName mdef.fullname)
+                                                                   KeepShared => False
+                                            in MkPMDefInfo (SolvedHole num) transparent
+                                          FromRevision num =>
+                                            let transparent = case solutionReduction rhs of
+                                                                   ReduceInline => not (isUserName mdef.fullname)
+                                                                   KeepShared => False
+                                            in MkPMDefInfo (SolvedHole num) transparent
+                                          FromSearch => MkPMDefInfo SolvedSearch False
+                                          FromGuess => MkPMDefInfo NotHole True
+                                          FromDelayed => MkPMDefInfo NotHole True
+                        aliasOpt <- case (kind, aliasCand) of
+                                         (FromHole _, Just v) => resolveAlias defs' v
+                                         (FromRevision _, Just v) => resolveAlias defs' v
+                                         _ => pure Nothing
+                        let delta = MkSolutionDelta mref (IntMap.keys deps)
+                                      (IntMap.keys (termMetas IntMap.empty rhs))
+                                      constrIds isRev
+                        pure (Admitted (MkSolutionTicket ust'.epoch mref mdef kind pminfo rhs aliasOpt delta))
+  where
+    resolveAlias : Defs -> Int -> Core (Maybe Int)
+    resolveAlias d v =
+      if v == mref
+         then pure Nothing
+         else case !(lookupCtxtExact (Resolved v) (gamma d)) of
+                   Just vdef => pure (if aliasableDef vdef then Just v else Nothing)
+                   Nothing => pure Nothing
+
 tryInstantiate : {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
                  {vars : Scope} ->
@@ -752,9 +993,8 @@ tryInstantiate {vars} loc env dots mref num (LocalMeta mdef _) proj tm
          defs <- get Ctxt
          let mname = mdef.fullname
          let arity = projArity proj
-         -- The binders the solution abstracts, one Pi for each variable
-         -- it maps, as the type opens them where it computes a function
-         -- type; their types, and the type past them, are not read.
+         -- Retain declared Pi domain types and codomain so solutions carry real
+         -- binder types into the single QTT acceptance gate.
          abstracted <- abstractedBy defs arity mdef.type
          logTerm "unify.instantiate" 5 ("Type: " ++ show mname) mdef.type
          log "unify.instantiate" 5 ("From vars: " ++ show vars)
@@ -765,46 +1005,24 @@ tryInstantiate {vars} loc env dots mref num (LocalMeta mdef _) proj tm
                pure False
 
          logTerm "unify.instantiate" 5 "Definition" rhs
-         let transparent = case solutionReduction rhs of
-                                ReduceInline => not (isUserName mname)
-                                KeepShared => False
-         let simpleDef = MkPMDefInfo (SolvedHole num) transparent
-         let newdef = { definition :=
-                          PMDef simpleDef Scope.empty (LiveBody (STerm 0 rhs) [])
-                      } mdef
-         ignore $ addDef (Resolved mref) newdef
-         -- Invalidate cached frontiers if `mref` was previously solved and cached.
-         when (isJust (IntMap.lookup mref defs.frontiers)) $
-           update Ctxt { frontiers := IntMap.empty }
-         -- A solution that is an application of an unsolved unknown makes
-         -- `mref` its alias only when `arity == num` (no extra lambdas beyond
-         -- `mref`'s scope args, so `mref` reduces to `NMeta v` rather than a `Lam`)
-         -- and `v` is an invertible unsolved unknown.
-         case (arity == num, getFn tm) of
-              (True, Meta _ _ v _) =>
-                 do Just vdef <- lookupCtxtExact (Resolved v) (gamma defs)
-                         | Nothing => removeHole mref
-                    if aliasable vdef
-                       then aliasHole mref v
-                       else removeHole mref
-              _ => removeHole mref
-         pure True
+         let kind = case mdef.definition of
+                         PMDef (MkPMDefInfo (SolvedHole _) _) _ _ => FromRevision num
+                         _ => FromHole num
+         let aliasCand = case (arity == num, getFn tm) of
+                              (True, Meta _ _ v _) => Just v
+                              _ => Nothing
+         Admitted ticket <- admitClosedSolution loc mref kind rhs aliasCand []
+           | Rejected msg => do
+               log "unify.instantiate" 5 ("Rejected solution for " ++ show mname ++ ": " ++ msg)
+               pure False
+         commitTicket ticket
   where
-    aliasable : GlobalDef -> Bool
-    aliasable def
-        = invertible def && case definition def of
-                                 Hole _ Inference => True
-                                 BySearch {} => True
-                                 Guess {} => True
-                                 Delayed => True
-                                 _ => False
-
     mkId : {0 vs : Scope} -> (rem : Nat) ->
            (0 eq : length vs + rem = length vars) ->
            Abstracted vs -> Core (Maybe (Term vs))
-    mkId (S rem) eq (AbstractsPi bfc x fc c info sc)
+    mkId (S rem) eq (AbstractsPi bfc x fc c info dom sc)
         = do sc' <- mkId rem (trans (sym (addS (length vs) rem)) eq) sc
-             pure (Bind bfc x (Lam fc c info (Erased bfc Placeholder)) <$> sc')
+             pure (Bind bfc x (Lam fc c info dom) <$> sc')
     mkId Z eq _
         = do let 0 cv : CompatibleVars vars vs
                  cv = compatOfLen (sym (trans (sym (addZ (length vs))) eq))
@@ -814,9 +1032,9 @@ tryInstantiate {vars} loc env dots mref num (LocalMeta mdef _) proj tm
 
     mkSub : {0 vs : Scope} -> {0 k : Nat} -> SpineArgs k vars ->
             PatternVars vs vars -> Abstracted vs -> Core (Maybe (Term vs))
-    mkSub (ConsArg v vs) pvars (AbstractsPi bfc x fc c info sc)
+    mkSub (ConsArg v vs) pvars (AbstractsPi bfc x fc c info dom sc)
         = do sc' <- mkSub vs (BindArgument v pvars) sc
-             pure (Bind bfc x (Lam fc c info (Erased bfc Placeholder)) <$> sc')
+             pure (Bind bfc x (Lam fc c info dom) <$> sc')
     mkSub NoArgs pvars _
         = case abstractLocals pvars dots tm of
                Just soln' => pure (Just soln')
@@ -827,7 +1045,77 @@ tryInstantiate {vars} loc env dots mref num (LocalMeta mdef _) proj tm
     mkDef (IdSpine k sameLen) abstracted = mkId k (sym sameLen) abstracted
     mkDef (SubSpine _ _ args) abstracted = mkSub args NoVars abstracted
 
+||| Single ticketed publication entry for delayed elaborators.
+export
+publishDelayedSolution : {auto c : Ref Ctxt Defs} ->
+                         {auto u : Ref UST UState} ->
+                         FC -> Int -> ClosedTerm -> Core Bool
+publishDelayedSolution fc hid rhs = do
+  Admitted ticket <- admitClosedSolution fc hid FromDelayed rhs Nothing []
+    | Rejected _ => pure False
+  commitTicket ticket
+
+||| Single ticketed publication entry for hole-to-hole aliases (e.g. literal
+||| pattern own-holes joined back to clause holes).
+export
+publishHoleAlias : {auto c : Ref Ctxt Defs} ->
+                   {auto u : Ref UST UState} ->
+                   FC -> (idx : Int) -> (targetName : Name) -> (targetIdx : Int) ->
+                   Core Bool
+publishHoleAlias fc idx n targetIdx = do
+  Admitted ticket <- admitClosedSolution fc idx (FromHole 0) (Meta fc n targetIdx []) (Just targetIdx) []
+    | Rejected _ => pure False
+  commitTicket ticket
+
 data SolutionEdit = FillHole | Revise
+
+-- Ticketed admission entry exposed to tests and callers that hold a ticket
+-- across an epoch check before committing.
+export
+admitSolution : {vars : Scope} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                Env Term vars -> Term vars -> Term vars -> Core SolveOutcome
+admitSolution env (Meta fc _ i args) rhs = do
+  defs <- get Ctxt
+  Just (LocalMeta def _) <- assignment defs.gamma i
+    | Nothing => pure (Rejected "Target is not assignable")
+  let Hole {} = def.definition
+    | _ => pure (Rejected "Target is not an open hole")
+  let Just proj = patternEnvTm args
+    | Nothing => pure (Rejected "Non-pattern metavariable spine")
+  let True = inDomain proj rhs
+    | False => pure (Rejected "Solution escapes metavariable domain")
+  abstracted <- abstractedBy defs (projArity proj) def.type
+  dots <- isJust . openDots <$> get UST
+  let mkBody : Core (Maybe ClosedTerm) = case proj of
+        IdSpine k sameLen => goId k (sym sameLen) abstracted
+        SubSpine _ _ sargs => goSub sargs NoVars abstracted
+  Just closedRhs <- mkBody
+    | Nothing => pure (Rejected "Cannot abstract solution over metavariable type")
+  let aliasCand = case getFn rhs of
+                       Meta _ _ v _ => Just v
+                       _ => Nothing
+  admitClosedSolution fc i (FromHole (projArity proj)) closedRhs aliasCand []
+  where
+    goId : {0 vs : Scope} -> (rem : Nat) ->
+           (0 eq : length vs + rem = length vars) ->
+           Abstracted vs -> Core (Maybe (Term vs))
+    goId (S rem) eq (AbstractsPi bfc x pfc q info dom sc) = do
+      sc' <- goId rem (trans (sym (addS (length vs) rem)) eq) sc
+      pure (Bind bfc x (Lam pfc q info dom) <$> sc')
+    goId Z eq _ = do
+      let 0 cv : CompatibleVars vars vs
+          cv = compatOfLen (sym (trans (sym (addZ (length vs))) eq))
+      pure (Just (compatTerm cv rhs))
+    goId _ _ _ = pure Nothing
+
+    goSub : {0 vs : Scope} -> {0 k : Nat} -> SpineArgs k vars ->
+            PatternVars vs vars -> Abstracted vs -> Core (Maybe (Term vs))
+    goSub (ConsArg v vs) pvars (AbstractsPi bfc x pfc q info dom sc) = do
+      sc' <- goSub vs (BindArgument v pvars) sc
+      pure (Bind bfc x (Lam pfc q info dom) <$> sc')
+    goSub NoArgs pvars _ = pure (abstractLocals pvars False rhs)
+    goSub _ _ _ = pure Nothing
+admitSolution _ _ _ = pure (Rejected "Target is not a metavariable")
 
 -- The elaborator supplies the exact argument it checked. Reducing away an
 -- occurrence here would install a different term and could lose an as-pattern.
@@ -844,7 +1132,8 @@ writeSolution edit env (Meta fc _ i args) rhs = do
       | Nothing => pure False
   let Just proj = patternEnvTm args | Nothing => pure False
   let True = inDomain proj rhs | False => pure False
-  acyclic <- if def.noCycles then isNothing . IntMap.lookup i <$> unknownsOf demand rhs else pure True
+  -- Unconditional cycle check: no `def.noCycles` opt-out.
+  acyclic <- isNothing . IntMap.lookup i <$> unknownsOf demand rhs
   let True = acyclic | False => pure False
   dots <- isJust . openDots <$> get UST
   tryInstantiate fc env dots i (projArity proj) site proj rhs
@@ -917,23 +1206,24 @@ mutual
            Just n <- lastDomain defs headTy (held ++ map snd args') | Nothing => later
            logNF "unify.head" 10 "Unifying head" env v
            logNF "unify.head" 10 ".........with" env n
-           tys <- unifyNF mode fc env v n
-           case (constraints tys, con []) of
-             (Just _, NTCon {}) => later
-             (Just _, NDCon {}) => later
-             _ => recover []
-               (do let (ah, af) = oriented sides h f
-                   let (hx, hy) = oriented sides (NApp fc (NMeta mname mref margs) (reverse $ map (EmptyFC,) hs))
-                                                 (con (reverse fs))
-                   args <- unify mode fc env ah af
-                   heads <- unifyNF mode fc env hx hy
-                   -- The caller may retry with the solved heads. Keep the
-                   -- domain obligation alive independently of that equation.
-                   whenJust (constraints tys) $ \cs =>
-                     ignore $ newConstant fc erased env !(quoteCleared defs env !(evalClosure defs h))
-                                          !(quoteCleared defs env n) cs
-                   union args heads)
-               (\_ => later)
+           recover []
+             (do tys <- unifyNF mode fc env v n
+                 case (constraints tys, con []) of
+                   (Just _, NTCon {}) => later
+                   (Just _, NDCon {}) => later
+                   _ => do
+                     let (ah, af) = oriented sides h f
+                     let (hx, hy) = oriented sides (NApp fc (NMeta mname mref margs) (reverse $ map (EmptyFC,) hs))
+                                                   (con (reverse fs))
+                     args <- unify mode fc env ah af
+                     heads <- unifyNF mode fc env hx hy
+                     -- The caller may retry with the solved heads. Keep the
+                     -- domain obligation alive independently of that equation.
+                     whenJust (constraints tys) $ \cs =>
+                       ignore $ newConstant fc erased env !(quoteCleared defs env !(evalClosure defs h))
+                                            !(quoteCleared defs env n) cs
+                     union args heads)
+             (\_ => later)
     where
       -- Inversion peels one argument. Instantiate only the prefix on the way to its domain.
       lastDomain : Defs -> NF vars -> List (Closure vars) -> Core (Maybe (NF vars))
@@ -968,7 +1258,7 @@ mutual
     NApp nfc hd@(NMeta n i margs2) args2' =>
       do defs <- get Ctxt
          Just mdef <- lookupCtxtExact (Resolved i) (gamma defs)
-              | Nothing => throw (UndefinedName nfc mname)
+              | Nothing => throw (UndefinedName nfc n)
          if isPatName n || (assignable defs.gamma i mdef && invertible mdef)
             then do ty <- nfClosed defs env mdef.type
                     tryInvert ty margs2 (NApp nfc hd) args2'
@@ -1035,12 +1325,15 @@ mutual
                      let solveOrElse : Term vars -> Core UnifyResult
                          solveOrElse sol = do
                            ust <- get UST
-                           if solutionHeadSame || isJust (IntMap.lookup mref ust.noSolve)
+                           if isJust (IntMap.lookup mref ust.noSolve)
                               then pure success
                               else do ok <- tryInstantiate fc env (isJust ust.openDots) mref (length margs) site proj sol
                                       if ok then pure solvedHole else postponeHole "Can't instantiate"
 
-                     case proj of
+                     ust0 <- get UST
+                     if isJust (IntMap.lookup mref ust0.noSolve)
+                        then pure success
+                        else case proj of
                           IdSpine _ _ => solveOrElse tm
                           SubSpine _ dom _ =>
                             if termInSet 0 dom tm
@@ -1056,11 +1349,6 @@ mutual
                                                      then solveOrElse tm''
                                                      else postponeHole "Can't shrink"
     where
-      solutionHeadSame : Bool
-      solutionHeadSame = case tmnf of
-        NApp _ (NMeta _ shead _) _ => shead == mref
-        _ => False
-
       postponeHole : String -> Core UnifyResult
       postponeHole msg = postponeS sides loc mode msg env
                            (NApp loc (NMeta mname mref margs) (map (EmptyFC,) margs')) tmnf
@@ -1131,7 +1419,7 @@ mutual
                let (us ** (uth, _, kenv)) = closed env kth
                let True = all (\v => isNothing (shrink v uth)) dropped
                     | False => pure False
-               ty <- normalise defs env !(getTerm !(getType env (Meta fc n i args)))
+               ty <- quote defs env !(applyPiArgs fc defs env !(nfClosed defs env gdef.type) args)
                let Just kty = shrink ty uth
                     | Nothing => pure False
                n' <- genMVName (dropNS n)
@@ -1192,11 +1480,6 @@ mutual
       = do log "unify.application" 10 $ "Name against app, unifyIfEq"
            let (l, r) = oriented sides (NApp fc (NRef nt n) args) tm
            unifyIfEq Postponed loc mode env l r
-  unifyApp sides mode loc env xfc (NLocal rx x xp) [] (NApp yfc (NLocal ry y yp) [])
-      = if x == y then pure success
-          else postponeS sides loc mode "Postponing var"
-                         env (NApp xfc (NLocal rx x xp) [])
-                             (NApp yfc (NLocal ry y yp) [])
   unifyApp sides mode loc env fc hd args tm
       = let app = NApp fc hd args in
         case hd of
@@ -1616,7 +1899,7 @@ retry mode c
                => do defs <- get Ctxt
                      x <- continueNF defs env xold
                      y <- continueNF defs env yold
-                     catch
+                     Right cs <- attempt [] $
                        (do logNF "unify.retry" 5 ("Retrying " ++ show c ++ " " ++ show (umode mode)) env x
                            logNF "unify.retry" 5 "....with" env y
                            log "unify.retry" 5 $ if withLazy
@@ -1635,16 +1918,9 @@ retry mode c
                                       pure cs
                              _ => do log "unify.retry" 5 $ "Constraints " ++ show (addLazy cs)
                                      pure cs)
-                      (\err => do defs <- get Ctxt
-                                  throw (WhenUnifying loc (gamma defs) env !(quoteCleared defs env x) !(quoteCleared defs env y) err))
-
-delayMeta : {vars : _} ->
-            LazyReason -> Nat -> Term vars -> Term vars -> Term vars
-delayMeta r (S k) ty (Bind fc n b sc)
-    = Bind fc n b (delayMeta r k (weaken ty) sc)
--- The delay unification asks for, inserted around a solution checked
--- against a delayed type.
-delayMeta r envb ty tm = TDelay (getLoc tm) (MkDelaying r ByElaborator) ty tm
+                       | Left err => do defs <- get Ctxt
+                                        throw (WhenUnifying loc (gamma defs) env !(quoteCleared defs env x) !(quoteCleared defs env y) err)
+                     pure cs
 
 forceMeta : LazyReason -> Nat -> Term vars -> Term vars
 forceMeta r (S k) (Bind fc n b sc)
@@ -1669,7 +1945,9 @@ retryGuess mode smode (hid, (loc, hname))
                           Gave (Found tm) end =>
                             do adopt [] end
                                logTermNF "unify.retry" 5 ("Solved " ++ show hname) Env.empty tm
-                               resolveDef def (MkPMDefInfo SolvedSearch False) tm
+                               Admitted ticket <- admitClosedSolution loc hid FromSearch tm Nothing []
+                                 | Rejected msg => failed rig def (GenericMsg loc ("Rejected search solution: " ++ msg))
+                               commitTicket ticket
                           -- Here, where the search is retried or refused, a
                           -- repeat is the failure it stands for.
                           Gave (Repeated r) _ => failed rig def
@@ -1682,26 +1960,24 @@ retryGuess mode smode (hid, (loc, hname))
                     scBefore <- solvedCount <$> get UST
                     cs <- retryConstrs umode constrs
                     scAfter <- solvedCount <$> get UST
-                    tm' <- applyLazy envb (addLazy cs) tm
+                    defs' <- get Ctxt
+                    tm' <- applyLazy defs' def envb (addLazy cs) tm
                     case constraints cs of
                          Nothing =>
                            do logTerm "unify.retry" 5 ("Resolved " ++ show hname) tm'
-                              resolveDef def (MkPMDefInfo NotHole True) tm'
+                              Admitted ticket <- admitClosedSolution loc hid FromGuess tm' Nothing constrs
+                                | Rejected msg => do waitGuess constrs
+                                                     pure False
+                              commitTicket ticket
                          Just newcs =>
                            do let cids = postponedIds newcs
                               ignore $ addDef (Resolved hid) ({ definition := Guess tm' envb cids } def)
+                              bumpEpoch
                               let made = holesSolved cs || scAfter /= scBefore
                               unless made $ waitGuess cids
                               pure made
                _ => pure False
   where
-    resolveDef : GlobalDef -> PMDefInfo -> ClosedTerm -> Core Bool
-    resolveDef def pinfo rhs
-        = do ignore $ addDef (Resolved hid)
-               ({ definition := PMDef pinfo Scope.empty (LiveBody (STerm 0 rhs) []) } def)
-             removeGuess hid
-             pure True
-
     retryConstrs : UnifyInfo -> List Int -> Core UnifyResult
     retryConstrs _ [] = pure success
     retryConstrs umode [c] = retry umode c
@@ -1710,14 +1986,40 @@ retryGuess mode smode (hid, (loc, hname))
              rs <- retryConstrs umode cs
              union r rs
 
-    applyLazy : Nat -> AddLazy -> ClosedTerm -> Core ClosedTerm
-    applyLazy _ NoLazy tm = pure tm
-    applyLazy envb (AddForce r) tm = pure (forceMeta r envb tm)
-    applyLazy envb (AddDelay r) tm
-        = do ty <- getType Env.empty tm
-             logTerm "unify.retry" 5 "Retry Delay" tm
-             pure (delayMeta r envb !(getTerm ty) tm)
-    applyLazy envb (Redelay r r') tm = applyLazy envb (AddDelay r') (forceMeta r envb tm)
+    -- Peel `envb` enclosing binders from both `tm` and `def.type` together so
+    -- the inserted `TDelay` carries the inner delayed type, never the outer Pi.
+    delayWithType : {vars : _} -> Defs -> LazyReason -> Nat -> Env Term vars ->
+                    Term vars -> Term vars -> Core (Term vars)
+    delayWithType defs r (S k) env (Bind fc n b sc) (Bind _ _ pb@(Pi {}) tysc)
+        = Bind fc n b <$> delayWithType defs r k (pb :: env) sc tysc
+    delayWithType defs r (S k) env (Bind fc n b sc) (Bind _ _ pb@(Let {}) tysc)
+        = Bind fc n b <$> delayWithType defs r k (pb :: env) sc tysc
+    delayWithType defs r (S k) env (Bind fc n b sc) ty
+        = case !(nf defs env ty) of
+               NBind tfc x pb@(Pi {}) psc =>
+                 do xn <- genVarName (known Kx)
+                    pdomTm <- quoteType defs env (binderType pb)
+                    pinfoTm <- traverse (quoteType defs env) (piInfo pb)
+                    let pbTm = Pi tfc (multiplicity pb) pinfoTm pdomTm
+                    scNF <- applyScope defs psc (toClosure defaultOpts env (Ref tfc Bound xn))
+                    scTm <- refsToLocals (Add n xn None) <$> quoteType defs env scNF
+                    Bind fc n b <$> delayWithType defs r k (pbTm :: env) sc scTm
+               other =>
+                 do t <- quoteType defs env other
+                    Bind fc n b <$> delayWithType defs r k (b :: env) sc (weaken t)
+    delayWithType defs r Z env tm ty
+        = do inner <- case !(nf defs env ty) of
+                           NDelayed _ _ t => quoteType defs env t
+                           other => quoteType defs env other
+             pure (TDelay (getLoc tm) (MkDelaying r ByElaborator) inner tm)
+
+    applyLazy : Defs -> GlobalDef -> Nat -> AddLazy -> ClosedTerm -> Core ClosedTerm
+    applyLazy _ _ _ NoLazy tm = pure tm
+    applyLazy _ _ envb (AddForce r) tm = pure (forceMeta r envb tm)
+    applyLazy defs def envb (AddDelay r) tm
+        = do logTerm "unify.retry" 5 "Retry Delay" tm
+             delayWithType defs r envb Env.empty tm def.type
+    applyLazy defs def envb (Redelay r r') tm = applyLazy defs def envb (AddDelay r') (forceMeta r envb tm)
 
     -- A blocked Guess waits on the unsolved unknowns its remaining constraints
     -- reach, so later rounds of the same solver call skip it until one of

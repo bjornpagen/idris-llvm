@@ -6,6 +6,7 @@ import public Core.Normalise.Convert
 import public Core.Normalise.Eval
 import public Core.Normalise.Quote
 
+import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
 import Core.CompileExpr
@@ -59,10 +60,11 @@ useVarsClosed = go zero
 
 export
 isFromTerm : Glued vars -> Bool
-isFromTerm (GlueNF {}) = False
-isFromTerm (GlueClosure {}) = False
-isFromTerm (GlueContinuation {}) = False
-isFromTerm _ = True
+isFromTerm (GlueTerm {}) = True
+isFromTerm (GlueType {}) = True
+isFromTerm (GlueErased {}) = True
+isFromTerm (GlueResult {}) = True
+isFromTerm _ = False
 
 export
 getTerm : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Glued vars -> Core (Term vars)
@@ -523,3 +525,70 @@ settleLiterals env (TDelayed fc r t) = pure (TDelayed fc r !(settleLiterals env 
 settleLiterals env (TDelay fc r ty t) = pure (TDelay fc r !(settleLiterals env ty) !(settleLiterals env t))
 settleLiterals env (TForce fc r t) = pure (TForce fc r !(settleLiterals env t))
 settleLiterals env tm = pure tm
+
+------------------------------------------------------------------------------
+-- Primitive types, Pi-spine stepping, and solved-meta expansion
+-- (relocated from deleted Core.GetType; no untyped `getType` reconstruction)
+------------------------------------------------------------------------------
+
+||| The declared type of a constant (`PrimVal`), never `Erased`.
+export total
+primValType : FC -> Constant -> Term vars
+primValType fc x = maybe (TType fc (MN (known Ktop) 0)) (PrimVal fc . PrT) (primType x)
+
+||| Peel a list of arguments through a normalized function type,
+||| rejecting any argument applied past a non-Pi type.
+export
+applyPiArgs : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
+              FC -> Defs -> Env Term vars -> NF vars -> List (Term vars) ->
+              Core (NF vars)
+applyPiArgs _ _ _ ty [] = pure ty
+applyPiArgs fc defs env (NBind _ _ (Pi {}) sc) (a :: as)
+    = applyPiArgs fc defs env !(applyScope defs sc (toClosure defaultOpts env a)) as
+applyPiArgs fc defs env ty (_ :: _)
+    = throw (NotFunctionType fc env !(quoteCleared defs env ty))
+
+||| The term a metavariable is solved with, when it is solved: a
+||| definition of no arguments whose tree is a term.
+export
+metaSolution : {auto c : Ref Ctxt Defs} -> Def -> Core (Maybe ClosedTerm)
+metaSolution (PMDef _ [] body)
+    = do STerm _ fn <- treeOf body | _ => pure Nothing
+         pure (Just fn)
+metaSolution _ = pure Nothing
+
+data MetaSpine : Scope -> Scoped where
+  Solved : MetaSpine [] vars
+  Supplied : Term vars -> MetaSpine ds vars -> MetaSpine (n :: ds) vars
+  SolutionLet : Term ds -> MetaSpine ds vars -> MetaSpine (n :: ds) vars
+
+bindings : MetaSpine ds vars -> SubstEnv ds vars
+bindings Solved = Subst.empty
+bindings (Supplied arg rest) = arg :: bindings rest
+bindings (SolutionLet val rest) =
+  let env = bindings rest in instantiateAll env val :: env
+
+||| Consume a solution's leading lambdas and lets, then apply excess arguments.
+export
+expandMeta : FC -> ClosedTerm -> List (Term vars) -> Term vars
+expandMeta fc fn args = enter Solved fn args
+  where
+    enter : {0 ds : Scope} -> MetaSpine ds vars -> Term ds -> List (Term vars) -> Term vars
+    enter sp (Bind _ _ (Lam {}) sc) (a :: as) = enter (Supplied a sp) sc as
+    enter sp (Bind _ _ (Let _ _ val _) sc) as = enter (SolutionLet val sp) sc as
+    enter (Supplied a _) (Local _ _ Z First) as = apply fc a as
+    enter (SolutionLet val sp) (Local _ _ Z First) as = enter sp val as
+    enter (Supplied _ sp) (Local l r (S i) (Later p)) as = enter sp (Local l r i p) as
+    enter (SolutionLet _ sp) (Local l r (S i) (Later p)) as = enter sp (Local l r i p) as
+    enter sp rhs as = apply fc (instantiateAll (bindings sp) rhs) as
+
+||| What an unknown read from a file stands for, where this context has no
+||| entry for it: the file names it and holds no type for it, so a reader of
+||| its type reads its solution.
+export
+unlisted : {auto c : Ref Ctxt Defs} -> NameType -> Name -> Core (Maybe ClosedTerm)
+unlisted Func n@(NS _ (MN _ _))
+    = do Just gdef <- lookupCtxtExact n (gamma !(get Ctxt)) | _ => pure Nothing
+         let Erased {} = gdef.type | _ => pure Nothing
+         metaSolution (definition gdef)
+unlisted _ _ = pure Nothing

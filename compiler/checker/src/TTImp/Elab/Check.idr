@@ -6,7 +6,6 @@ module TTImp.Elab.Check
 -- reading and writing elaboration state
 
 import Core.Env
-import Core.GetType
 import Core.Normalise
 import Core.Unify
 import Core.Value
@@ -404,7 +403,7 @@ argVar : {vars : _} ->
          FC -> RigCount ->
          Env Term vars -> Name -> Term vars -> Core (Int, Term vars)
 argVar fc rig env n ty
-    = newMetaLets fc rig env n ty (Hole (length env) Inference) False True
+    = newMetaLets fc rig env n ty (Hole (length env) Inference) True True
 
 -- A universe has a fresh identity for sharing and readback. The name
 -- claim itself supplies the reverse mapping needed by the TTC writer.
@@ -704,21 +703,20 @@ checkExp : {vars : _} ->
            Core (Term vars, Glued vars)
 checkExp rig elabinfo env fc tm got (Just exp)
     = do vs <- convertWithLazy True fc elabinfo env got exp
+         (tm', resTy) <- case addLazy vs of
+           NoLazy => pure (tm, got)
+           AddForce r => pure (TForce fc r tm, exp)
+           AddDelay r => pure (TDelay fc (MkDelaying r ByElaborator) !(getTerm got) tm, exp)
+           Redelay r r' => do
+             inner <- case !(getNF got) of
+                           NDelayed _ _ tmx => pure (glueBack env tmx)
+                           _ => pure got
+             pure (TDelay fc (MkDelaying r' ByElaborator) !(getTerm inner) (TForce fc r tm), exp)
          case constraints vs of
-              Nothing => do logTerm "elab" 5 "Solved" tm
-                            coerced tm (addLazy vs)
-              Just cs =>
-                    do logTerm "elab" 5 "Not solved" tm
-                       cty <- getTerm exp
-                       ctm <- newConstant fc rig env tm cty cs
-                       coerced ctm (addLazy vs)
-  where
-    delayed : LazyReason -> Term vars -> Glued vars -> Core (Term vars, Glued vars)
-    delayed r tm ty = pure (TDelay fc (MkDelaying r ByElaborator) !(getTerm ty) tm, exp)
-
-    coerced : (same : Term vars) -> AddLazy -> Core (Term vars, Glued vars)
-    coerced same NoLazy = pure (same, got)
-    coerced _ (AddForce r) = pure (TForce fc r tm, exp)
-    coerced _ (AddDelay r) = delayed r tm got
-    coerced _ (Redelay r r') = delayed r' (TForce fc r tm) !(getType env (TForce fc r tm))
+              Nothing => do logTerm "elab" 5 "Solved" tm'
+                            pure (tm', resTy)
+              Just cs => do logTerm "elab" 5 "Not solved" tm'
+                            cty <- getTerm exp
+                            ctm <- newConstant fc rig env tm' cty cs
+                            pure (ctm, exp)
 checkExp rig elabinfo env fc tm got Nothing = pure (tm, got)

@@ -33,7 +33,6 @@ modules =
     Core.Env,
     Core.Evaluation,
     Core.FC,
-    Core.GetType,
     Core.Identity,
     Core.InitPrimitives,
     Core.LinearCheck,
