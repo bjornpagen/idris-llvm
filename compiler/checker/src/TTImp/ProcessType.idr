@@ -34,7 +34,7 @@ getFnString tm
          let gstr = gnf Env.empty (PrimVal fc $ PrT StringType)
          etm <- checkTerm inidx InExpr [] (MkNested []) Env.empty tm gstr
          defs <- get Ctxt
-         case !(nfOpts withAll defs Env.empty etm) of
+         case !(liftNbE (whnfView defs Env.empty !(nfOpts withAll defs Env.empty etm))) of
               NPrimVal fc (Str st) => pure st
               x => throw (GenericMsg fc "%foreign calling convention must evaluate to a String (\{ show !(quoteCleared defs Env.empty x) })")
 

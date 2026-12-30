@@ -14,7 +14,9 @@ whenever a third-party dependency changes.
 | dtolnay/ryu | Rust float printing in the runtime | Apache-2.0 OR BSL-1.0 | [LICENSE-APACHE](https://github.com/dtolnay/ryu/blob/1.0.23/LICENSE-APACHE), [LICENSE-BOOST](https://github.com/dtolnay/ryu/blob/1.0.23/LICENSE-BOOST) |
 | simdutf | UTF work in the runtime | Apache-2.0 OR MIT | `third_party/simdutf/LICENSE-*` |
 | LLVM 24 (`clang`, `lld`, `libc++`, `compiler-rt`) | toolchain compiler/linker and runtime bitcode | Apache-2.0 WITH LLVM-exception | `LICENSES/Apache-2.0.txt`, `LICENSES/LLVM-exception.txt` |
-| Idris 2 (`third_party/Idris2`, unmodified pin) | host side only: builds the checker and the frontend | BSD-3-Clause | `third_party/Idris2/LICENSE` |
+| Idris 2 (`third_party/Idris2`, unmodified pin; derived code in `compiler/checker/`) | host bootstrap and `compiler/checker/` base | BSD-3-Clause | `third_party/Idris2/LICENSE`, `compiler/checker/LICENSE` |
+| AndrasKovacs/elaboration-zoo | pruning and glued-evaluation algorithms adapted in `compiler/checker/` | BSD-3-Clause | `compiler/checker/LICENSE`, `LICENSES/BSD-3-Clause.txt` |
+| AndrasKovacs/smalltt | flat metavariable store, glued conversion, and unification adapted in `compiler/checker/` | MIT | `LICENSES/MIT.txt`, `compiler/checker/LICENSE` |
 | Chez Scheme (pinned toolchain) | host side only: runs Idris 2 and the test runner | Apache-2.0 | the pin's tree under `.toolchain/` |
 
 **Every component reaching a shipped binary is 100% permissive.**
@@ -24,12 +26,16 @@ arithmetic use the repository's own `0BSD` pure-Rust 64-bit limbs in
 `libidris_rt_checked.a`, `idris_rt.thin.o`, `wasm64-unknown-unknown/libidris_rt.a`,
 the self-hosted `idris-llvm` compiler, or any compiled program).
 
-### Host-only test and benchmark oracle (never shipped)
+### Host-only test and benchmark fixtures (never shipped)
 
-`third_party/gmp` (`LGPL-3.0-or-later OR GPL-2.0-or-later`, text in
-`third_party/gmp/COPYING*`) is retained in `.toolchain/sysroot/` **solely**
-as an independent mathematical reference oracle for C++ property tests
-(`tests/runtime-{bigs,doubles,text,shard}` via `tools/prop/bigmodel.h`) and
-the C `bench/pidigits/main.c` comparison benchmark. It is never linked into
-`libidris_rt.a`, `libidris_rt_checked.a`, `idris-llvm`, or any program built
-by `idris-llvm`.
+- `bench/elaborator/` (`MIT`, text in `bench/elaborator/LICENSE` and
+  `LICENSES/MIT.txt`) holds verbatim Idris 2 elaborator benchmarks from
+  `AndrasKovacs/smalltt` (`Copyright (c) 2021 András Kovács`). They are
+  benchmark inputs only and never reach any shipped library or binary.
+- `third_party/gmp` (`LGPL-3.0-or-later OR GPL-2.0-or-later`, text in
+  `third_party/gmp/COPYING*`) is retained in `.toolchain/sysroot/` **solely**
+  as an independent mathematical reference oracle for C++ property tests
+  (`tests/runtime-{bigs,doubles,text,shard}` via `tools/prop/bigmodel.h`) and
+  the C `bench/pidigits/main.c` comparison benchmark. It is never linked into
+  `libidris_rt.a`, `libidris_rt_checked.a`, `idris-llvm`, or any program built
+  by `idris-llvm`.

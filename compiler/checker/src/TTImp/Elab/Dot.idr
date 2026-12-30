@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2020 Edwin Brady
+-- Copyright (c) 2026 Bjorn Pagen
 module TTImp.Elab.Dot
 
 import Core.Env
@@ -17,44 +18,39 @@ export
 registerDot : {vars : _} ->
               {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
-              {auto e : Ref EST (EState vars)} ->
+              {auto e : Ref EST EState} ->
               RigCount -> Env Term vars ->
               FC -> DotReason ->
               Term vars -> Glued vars ->
               Core (Term vars, Glued vars)
-registerDot rig env fc reason wantedTm gexpty
-    = do nm <- genName (known KdotTm)
-         update EST $ leftToUnification (InLHS rig) nm
-         expty <- getTerm gexpty
-         metaval <- metaVar fc rig env nm expty
-         addDot fc env nm wantedTm reason metaval
-         let UserDotted = reason | _ => pure (metaval, gexpty)
-         update UST { openDots $= (<|> Just []) }
-         pure (Erased fc (Dotted metaval), gexpty)
+registerDot rig env fc reason wantedTm gexpty = do
+  nm <- genName (known KdotTm)
+  update EST (leftToUnification (InLHS rig) nm)
+  expty <- getTerm gexpty
+  metaval <- metaVar fc rig env nm expty
+  addDot fc env nm wantedTm reason metaval
+  let UserDotted = reason | _ => pure (metaval, gexpty)
+  update UST { openDots $= (<|> Just []) }
+  pure (Erased fc (Dotted metaval), gexpty)
 
 export
 checkDot : {vars : _} ->
            {auto c : Ref Ctxt Defs} ->
            {auto u : Ref UST UState} ->
            {auto dl : Ref DLY DelayedElabs} ->
-           {auto e : Ref EST (EState vars)} ->
+           {auto e : Ref EST EState} ->
            {auto s : Ref Syn SyntaxInfo} ->
            {auto o : Ref ROpts REPLOpts} ->
            RigCount -> ElabInfo ->
            NestedNames vars -> Env Term vars ->
            FC -> DotReason -> RawImp -> Maybe (Glued vars) ->
            Core (Term vars, Glued vars)
-checkDot rig elabinfo nest env fc reason tm Nothing
-    = throw (GenericMsg fc ("Dot pattern not valid here (unknown type) "
-                            ++ rawImpKey tm))
-checkDot rig elabinfo nest env fc reason tm (Just gexpty)
-    = case elabMode elabinfo of
-        InLHS _ =>
-          do (wantedTm, wantedTy) <- check rig
-                                              ({ elabMode := InExpr }
-                                                  elabinfo)
-                                              nest env
-                                              tm (Just gexpty)
-             registerDot rig env fc reason wantedTm gexpty
-        _ => throw (GenericMsg fc ("Dot pattern not valid here (Not LHS) "
-                                   ++ rawImpKey tm))
+checkDot _ _ _ _ fc _ tm Nothing =
+  throw (GenericMsg fc ("Dot pattern not valid here (unknown type) " ++ rawImpKey tm))
+checkDot rig elabinfo nest env fc reason tm (Just gexpty) =
+  case elabMode elabinfo of
+    InLHS _ => do
+      (wantedTm, _) <- check rig ({ elabMode := InExpr, contHint := NoContHint } elabinfo)
+                             nest env tm (Just gexpty)
+      registerDot rig env fc reason wantedTm gexpty
+    _ => throw (GenericMsg fc ("Dot pattern not valid here (Not LHS) " ++ rawImpKey tm))

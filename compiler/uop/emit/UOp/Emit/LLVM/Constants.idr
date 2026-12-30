@@ -496,15 +496,18 @@ orderedCall mod name params = do
 public export
 data RtSym
   = RtStart Bool           -- True = checked
+  | RtExit
   | RtAllocCell
   | RtFreeToken | RtFreeMaybeToken | RtFreeStr | RtFreeSized
   | RtFramePush | RtFrameTop | RtFramePop | RtFreeSpine
   | RtIncCell | RtUnshare | RtIsUnique | RtLastCell | RtLastMaybeCell | RtCafEnter
   | RtStrAlloc | RtStrGrow | RtStrFreeze | RtStrPutStr | RtStrPutChar
   | RtStrPutS | RtStrPutU | RtStrPutF64 | RtStrPutBig
-  | RtStrBytesLen | RtStrLen | RtStrScalarBytes
+  | RtStrBytesLen | RtStrLen | RtStrScalarBytes | RtStrScalarAt
   | RtTextBytesS | RtTextBytesU | RtTextBytesF64 | RtTextBytesBig
-  | RtBigFromInt Bool | RtBigToInt | RtToInt
+  | RtBigFromInt Bool | RtBigToInt | RtToInt | RtBigCmp
+  | RtBigAddSlow | RtBigSubSlow | RtBigMulSlow
+  | RtBigNegSlow | RtBigPredSlow | RtNatFromBigSlow | RtBigToIntSlow
   | RtCrashMsg | RtCrashOp | RtCrashAt
   | RtWasmOperation | RtWasmWord | RtWasmText | RtWasmBuffer
   | RtWasmReadVariant | RtWasmWriteVariant | RtWasmReady
@@ -519,6 +522,8 @@ declRtSym mod sym =
       isWasm = hwBackend mod.opts.target.hw == BackendWasm64
       rt     = \nm, r, ps => declRt mod nm r ps MemWrite False False False
       pureRt = \nm, r, ps, me => declRt mod nm r ps me False False False
+      slow1  = \nm => declRt mod nm lI64 [lI64] MemWrite False True False
+      slow2  = \nm => declRt mod nm lI64 [lI64, lI64] MemWrite False True False
       putFn  = \nm, t => rt nm lI64 [lPtr, lI64, t]
       freeFn = \nm, nn, szs =>
         declRtFull mod nm lVoid "" ((lPtr, fmtAttrs [(nn, "nonnull"), (True, "align 8"), (not chk, "allocptr")]) :: szs)
@@ -528,6 +533,7 @@ declRtSym mod sym =
       crash  = \nm, ps => declRt mod nm lVoid ps MemWrite True True False
   in case sym of
     RtStart isChk      => declRt mod (if isChk then "idris_rt_start_checked" else "idris_rt_start") lVoid [lPtr, lI32, lPtr] MemWrite True False False
+    RtExit             => declRt mod "idris_rt_exit" lVoid [lI8] MemWrite True False False
     RtOrderedOpen    => orderedCall mod "idris_rt_ordered_open" [lPtr, lPtr, lI32, lI32, lI32]
     RtOrderedAddress => orderedCall mod "idris_rt_ordered_address" [lPtr, lI32, lI32, lPtr, lI32, lI64]
     RtOrderedFinish  => orderedCall mod "idris_rt_addressed_finish" [lPtr]
@@ -555,11 +561,18 @@ declRtSym mod sym =
     RtStrPutF64        => putFn "idris_rt_str_put_f64" lF64; RtStrPutBig => putFn "idris_rt_str_put_big" lI64
     RtStrBytesLen      => strLen "idris_rt_str_bytes_length"; RtStrLen => strLen "idris_rt_str_length"
     RtStrScalarBytes   => declRtFull mod "idris_rt_str_scalar_bytes" lI64 "" [(lI32, "range(i32 0, 1114112)")] MemNone False False ""
+    RtStrScalarAt      => declRtFull mod "idris_rt_str_scalar_at" lI32 "range(i32 0, 1114112)"
+                            [(lPtr, "nonnull align 8 dereferenceable(24) readonly captures(none)"), (lI64, "")] MemArgMemRead False False ""
     RtTextBytesS       => pureRt "idris_rt_text_bytes_s" lI64 [lI64] MemNone; RtTextBytesU => pureRt "idris_rt_text_bytes_u" lI64 [lI64] MemNone
     RtTextBytesF64     => pureRt "idris_rt_text_bytes_f64" lI64 [lF64] MemNone
     RtTextBytesBig     => pureRt "idris_rt_text_bytes_big" lI64 [lI64] (if isWasm then MemWrite else MemRead)
     RtBigFromInt True  => rt "idris_rt_big_from_int_s" lI64 [lI64]; RtBigFromInt False => rt "idris_rt_big_from_int_u" lI64 [lI64]
     RtBigToInt         => pureRt "idris_rt_big_to_int" lI64 [lI64] MemRead; RtToInt => pureRt "idris_rt_to_int" lI64 [lF64] MemNone
+    RtBigCmp           => pureRt "idris_rt_big_cmp" lI32 [lI64, lI64] MemRead
+    RtBigAddSlow       => slow2 "idris_rt_big_add_slow"; RtBigSubSlow => slow2 "idris_rt_big_sub_slow"
+    RtBigMulSlow       => slow2 "idris_rt_big_mul_slow"; RtBigNegSlow => slow1 "idris_rt_big_neg_slow"
+    RtBigPredSlow      => slow1 "idris_rt_big_pred_slow"; RtNatFromBigSlow => slow1 "idris_rt_nat_from_big_slow"
+    RtBigToIntSlow     => slow1 "idris_rt_big_to_int_slow"
     RtCrashMsg         => crash "idris_rt_crash_message_at" [lPtr, lPtr]; RtCrashOp => crash "idris_rt_crash_operand_at" [lI32, lI64, lPtr]
     RtCrashAt          => crash "idris_rt_crash_at" [lI32, lPtr]
     RtWasmOperation    => rt "idris_wasm_operation" lI32 [lI32]; RtWasmWord => rt "idris_wasm_word" lI64 [lI32]
@@ -569,27 +582,38 @@ declRtSym mod sym =
     RtWasmReplyText    => rt "idris_wasm_reply_text" lI32 [lPtr]; RtWasmReplyBuffer => rt "idris_wasm_reply_buffer" lI32 [lPtr]
 
 -- Reuse the canonical `declRtSym` declaration whenever a sealed `idris_rt.r2i`
--- leaf overlaps an internal `RtSym`, preventing `ErrDuplicateLabel` attr drift.
+-- leaf overlaps an internal `RtSym` or `BuiltinSym` / `callBigSlow`, preventing
+-- `ErrDuplicateLabel` attribute drift across `emitExtCall` and `emitProvider`.
 rtSymByName : String -> Maybe RtSym
-rtSymByName "idris_rt_str_bytes_length" = Just RtStrBytesLen
-rtSymByName "idris_rt_str_length"       = Just RtStrLen
-rtSymByName "idris_rt_str_scalar_bytes" = Just RtStrScalarBytes
-rtSymByName "idris_rt_str_freeze"       = Just RtStrFreeze
-rtSymByName "idris_rt_str_put_str"      = Just RtStrPutStr
-rtSymByName "idris_rt_str_put_char"     = Just RtStrPutChar
-rtSymByName "idris_rt_str_put_s"        = Just RtStrPutS
-rtSymByName "idris_rt_str_put_u"        = Just RtStrPutU
-rtSymByName "idris_rt_str_put_f64"      = Just RtStrPutF64
-rtSymByName "idris_rt_str_put_big"      = Just RtStrPutBig
-rtSymByName "idris_rt_text_bytes_s"     = Just RtTextBytesS
-rtSymByName "idris_rt_text_bytes_u"     = Just RtTextBytesU
-rtSymByName "idris_rt_text_bytes_f64"   = Just RtTextBytesF64
-rtSymByName "idris_rt_text_bytes_big"   = Just RtTextBytesBig
-rtSymByName "idris_rt_big_from_int_s"   = Just (RtBigFromInt True)
-rtSymByName "idris_rt_big_from_int_u"   = Just (RtBigFromInt False)
-rtSymByName "idris_rt_big_to_int"       = Just RtBigToInt
-rtSymByName "idris_rt_to_int"           = Just RtToInt
-rtSymByName _                           = Nothing
+rtSymByName "idris_rt_exit"              = Just RtExit
+rtSymByName "idris_rt_str_bytes_length"  = Just RtStrBytesLen
+rtSymByName "idris_rt_str_length"        = Just RtStrLen
+rtSymByName "idris_rt_str_scalar_bytes"  = Just RtStrScalarBytes
+rtSymByName "idris_rt_str_scalar_at"     = Just RtStrScalarAt
+rtSymByName "idris_rt_str_freeze"        = Just RtStrFreeze
+rtSymByName "idris_rt_str_put_str"       = Just RtStrPutStr
+rtSymByName "idris_rt_str_put_char"      = Just RtStrPutChar
+rtSymByName "idris_rt_str_put_s"         = Just RtStrPutS
+rtSymByName "idris_rt_str_put_u"         = Just RtStrPutU
+rtSymByName "idris_rt_str_put_f64"       = Just RtStrPutF64
+rtSymByName "idris_rt_str_put_big"       = Just RtStrPutBig
+rtSymByName "idris_rt_text_bytes_s"      = Just RtTextBytesS
+rtSymByName "idris_rt_text_bytes_u"      = Just RtTextBytesU
+rtSymByName "idris_rt_text_bytes_f64"    = Just RtTextBytesF64
+rtSymByName "idris_rt_text_bytes_big"    = Just RtTextBytesBig
+rtSymByName "idris_rt_big_from_int_s"    = Just (RtBigFromInt True)
+rtSymByName "idris_rt_big_from_int_u"    = Just (RtBigFromInt False)
+rtSymByName "idris_rt_big_to_int"        = Just RtBigToInt
+rtSymByName "idris_rt_to_int"            = Just RtToInt
+rtSymByName "idris_rt_big_cmp"           = Just RtBigCmp
+rtSymByName "idris_rt_big_add_slow"      = Just RtBigAddSlow
+rtSymByName "idris_rt_big_sub_slow"      = Just RtBigSubSlow
+rtSymByName "idris_rt_big_mul_slow"      = Just RtBigMulSlow
+rtSymByName "idris_rt_big_neg_slow"      = Just RtBigNegSlow
+rtSymByName "idris_rt_big_pred_slow"     = Just RtBigPredSlow
+rtSymByName "idris_rt_nat_from_big_slow" = Just RtNatFromBigSlow
+rtSymByName "idris_rt_big_to_int_slow"   = Just RtBigToIntSlow
+rtSymByName _                            = Nothing
 
 export
 emitProvider : (ctx : EmitCtx s) -> (0 key : String) -> (0 ts : List Ty) -> (0 out : Ty) ->
@@ -698,7 +722,7 @@ emitBigIntConst mod v =
           la = if n == 0 then "zeroinitializer" else "[" ++ fastJoinBy ", " (map (\l => "i64 " ++ show l) ls) ++ "]"
       addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant { { i32, i32 }, i64, " ++ lt
                      ++ " } { " ++ staticHeaderConst 0 ++ ", i64 " ++ show sc ++ ", " ++ lt ++ " " ++ la ++ " }, align 8")
-      pure (mkConst lI64 ("or (i64 ptrtoint (ptr " ++ llvmGlobalRef gv ++ " to i64), i64 1)"))
+      pure (mkConst lI64 ("ptrtoint (ptr getelementptr inbounds nuw (i8, ptr " ++ llvmGlobalRef gv ++ ", i64 1) to i64)"))
 
 -- Nullary cases and payloads share one constructor numbering. Only
 -- header-backed atoms need a distinct global for their address.

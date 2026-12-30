@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2020 Edwin Brady
+-- Copyright (c) 2026 Bjorn Pagen
 module TTImp.Elab.Rewrite
 
 import Core.Env
@@ -18,30 +19,26 @@ import Libraries.Data.List.SizeOf
 
 %default covering
 
--- The lemma a rewrite applies is always the default one.
-findRewriteLemma : {auto c : Ref Ctxt Defs} ->
-                   FC -> (rulety : Term vars) ->
-                   Core Name
-findRewriteLemma loc rulety
-   = case !getRewrite of
-          Nothing => throw (GenericMsg loc "No rewrite lemma defined")
-          Just n => pure n
+findRewriteLemma : {auto c : Ref Ctxt Defs} -> FC -> (rulety : Term vars) -> Core Name
+findRewriteLemma loc _ = case !getRewrite of
+  Nothing => throw (GenericMsg loc "No rewrite lemma defined")
+  Just n => pure n
 
 getRewriteTerms : {vars : _} ->
                   {auto c : Ref Ctxt Defs} ->
-                  FC -> Defs -> NF vars -> Error ->
+                  FC -> Defs -> Env Term vars -> NF vars -> Error ->
                   Core (NF vars, NF vars, NF vars)
-getRewriteTerms loc defs (NTCon nfc eq a args) err
-    = if !(isEqualTy eq)
-         then case reverse $ map snd args of
-                   (rhs :: lhs :: rhsty :: lhsty :: _) =>
-                        pure (!(evalClosure defs lhs),
-                              !(evalClosure defs rhs),
-                              !(evalClosure defs lhsty))
-                   _ => throw err
-         else throw err
-getRewriteTerms loc defs ty err
-    = throw err
+getRewriteTerms _ defs env tyRaw err = do
+  ty <- liftNbE (whnfView defs env tyRaw)
+  case ty of
+    NTCon _ eq _ args =>
+      if !(isEqualTy eq)
+        then case reverse (map snd args) of
+               (rhs :: lhs :: _ :: lhsty :: _) =>
+                 pure (!(evalClosure defs lhs), !(evalClosure defs rhs), !(evalClosure defs lhsty))
+               _ => throw err
+        else throw err
+    _ => throw err
 
 rewriteErr : Error -> Bool
 rewriteErr err = case innermost err of
@@ -51,11 +48,8 @@ rewriteErr err = case innermost err of
 
 record Lemma vars where
   constructor MkLemma
-  ||| The name of the rewriting lemma
-  name : Name
-  ||| The predicate (\ v => lhs === rhs) to pass to it
-  pred : Term vars
-  ||| The type ((v : ?) -> Type) of the predicate
+  name   : Name
+  pred   : Term vars
   predTy : Term vars
 
 elabRewrite : {vars : _} ->
@@ -65,40 +59,27 @@ elabRewrite : {vars : _} ->
               (expected : Term vars) ->
               (rulety : Term vars) ->
               Core (Lemma vars)
-elabRewrite loc env expected rulety
-    = do defs <- get Ctxt
-         parg <- genVarName (known Krwarg)
-         tynf <- nf defs env rulety
-         (lt, rt, lty) <- getRewriteTerms loc defs tynf (NotRewriteRule loc env rulety)
-         lemn <- findRewriteLemma loc rulety
+elabRewrite loc env expected rulety = do
+  defs <- get Ctxt
+  parg <- genVarName (known Krwarg)
+  tynf <- nf defs env rulety
+  (lt, _, lty) <- getRewriteTerms loc defs env tynf (NotRewriteRule loc env rulety)
+  lemn <- findRewriteLemma loc rulety
+  expnf <- nf defs env expected
+  rwexp_sc <- replace defs env lt (Ref loc Bound parg) expnf
+  ltyTm <- quoteType defs env lty
+  let pred = Bind loc parg (Lam loc top Explicit ltyTm)
+               (refsToLocals (Add parg parg None) rwexp_sc)
+      predty = Bind loc parg (Pi loc top Explicit ltyTm) (TType loc (MN (known Ktop) 0))
+  when !(convert defs env rwexp_sc expected) $
+    throw (RewriteNoChange loc env rulety expected)
+  pure (MkLemma lemn pred predty)
 
-         -- Need to normalise again, since we might have been delayed and
-         -- the metavariables might have been updated
-         expnf <- nf defs env expected
-
-         rwexp_sc <- replace defs env lt (Ref loc Bound parg) expnf
-
-         ltyTm <- quoteType defs env lty
-         let pred = Bind loc parg (Lam loc top Explicit ltyTm)
-                          (refsToLocals (Add parg parg None) rwexp_sc)
-         let predty = Bind loc parg (Pi loc top Explicit ltyTm) (TType loc (MN (known Ktop) 0))
-
-         -- if the rewritten expected type converts with the original,
-         -- then the rewrite did nothing, which is an error
-         when !(convert defs env rwexp_sc expected) $
-             throw (RewriteNoChange loc env rulety expected)
-         pure (MkLemma lemn pred predty)
-
--- The elaborator of a rewrite, given the cell of delayed elaborators and
--- the expected type, which a retry evaluates again (see delayOnFailure). It
--- is a function of its own rather than the body of a lambda in
--- checkRewrite: a local definition is applied to everything its parent
--- binds, so one used in the lambda would capture checkRewrite's cell.
 checkRewriteDelayed : {vars : _} ->
                       {auto c : Ref Ctxt Defs} ->
                       {auto u : Ref UST UState} ->
                       {auto dl : Ref DLY DelayedElabs} ->
-                      {auto e : Ref EST (EState vars)} ->
+                      {auto e : Ref EST EState} ->
                       {auto s : Ref Syn SyntaxInfo} ->
                       {auto o : Ref ROpts REPLOpts} ->
                       RigCount -> ElabInfo ->
@@ -106,57 +87,46 @@ checkRewriteDelayed : {vars : _} ->
                       FC -> RawImp -> RawImp ->
                       (delayed : Bool) -> (expected : Glued vars) ->
                       Core (Term vars, Glued vars)
-checkRewriteDelayed {vars} rigc elabinfo nest env ifc rule tm delayed expected
-    = do let vfc = virtualiseFC ifc
-
-         constart <- getNextEntry
-         (rulev, grulet) <- check erased elabinfo nest env rule Nothing
-         solveConstraintsAfter constart inTerm Normal
-
-         rulet <- getTerm grulet
-         expTy <- getTerm expected
-         lemma <- elabRewrite vfc env expTy rulet
-
-         rname <- genVarName (known K_)
-         pname <- genVarName (known K_)
-
-         let pbind = Let vfc erased lemma.pred lemma.predTy
-         let rbind = Let vfc erased (weaken rulev) (weaken rulet)
-
-         let env' = rbind :: pbind :: env
-
-         -- Nothing we do in this last part will affect the EState,
-         -- we're only doing the application this way to make sure the
-         -- implicits for the rewriting lemma are in the right place. But,
-         -- we still need the right type for the EState, so weaken it once
-         -- for each of the let bindings above.
-         (rwtm, _) <-
-            inScope vfc (pbind :: env) $ \e' =>
-              inScope {e=e'} vfc env' $ \e'' =>
-                let offset = mkSizeOf [rname, pname] in
-                check {e = e''} rigc elabinfo (weakenNs offset nest) env'
-                  (apply (IVar vfc lemma.name)
-                    [ IVar vfc pname
-                    , IVar vfc rname
-                    , tm ])
-                  (Just (gnf env' (weakenNs offset expTy)))
-         -- The type it was checked at mentions neither binding.
-         pure (Bind vfc pname pbind (Bind vfc rname rbind rwtm), gnf env expTy)
+checkRewriteDelayed rigc elabinfo nest env ifc rule tm _ expected = do
+  let vfc = virtualiseFC ifc
+      infoClean = clearContHint elabinfo
+  constart <- getNextMetaCtxt
+  (rulev, grulet) <- check erased infoClean nest env rule Nothing
+  solveConstraintsAfter constart inTerm Normal
+  rulet <- getTerm grulet
+  expTy <- getTerm expected
+  lemma <- elabRewrite vfc env expTy rulet
+  rname <- genVarName (known K_)
+  pname <- genVarName (known K_)
+  let pbind = Let vfc erased lemma.pred lemma.predTy
+      rbind = Let vfc erased (weaken rulev) (weaken rulet)
+      env'  = rbind :: pbind :: env
+      offset = mkSizeOf [rname, pname]
+      nest' = if isNil (names nest) then MkNested [] else weakenNs offset nest
+  -- Zero-churn nested `inScope`: 0 `newRef EST` allocations, 0 closure wrappers.
+  expScope <- weakenGlued offset env' expected
+  (rwtm, _) <-
+    inScope vfc (pbind :: env) $
+      inScope vfc env' $
+        check rigc infoClean nest' env'
+          (apply (IVar vfc lemma.name) [IVar vfc pname, IVar vfc rname, tm])
+          (Just expScope)
+  pure (Bind vfc pname pbind (Bind vfc rname rbind rwtm), gnf env expTy)
 
 export
 checkRewrite : {vars : _} ->
                {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
                {auto dl : Ref DLY DelayedElabs} ->
-               {auto e : Ref EST (EState vars)} ->
+               {auto e : Ref EST EState} ->
                {auto s : Ref Syn SyntaxInfo} ->
                {auto o : Ref ROpts REPLOpts} ->
                RigCount -> ElabInfo ->
                NestedNames vars -> Env Term vars ->
                FC -> RawImp -> RawImp -> Maybe (Glued vars) ->
                Core (Term vars, Glued vars)
-checkRewrite rigc elabinfo nest env fc rule tm Nothing
-    = throw (GenericMsg fc "Can't infer a type for rewrite")
-checkRewrite rigc elabinfo nest env ifc rule tm (Just expected)
-    = delayOnFailure ifc rigc env expected rewriteErr Rewrite $ \dl, delayed, exp =>
-        checkRewriteDelayed {dl} rigc elabinfo nest env ifc rule tm delayed exp
+checkRewrite _ _ _ _ fc _ _ Nothing =
+  throw (GenericMsg fc "Can't infer a type for rewrite")
+checkRewrite rigc elabinfo nest env ifc rule tm (Just expected) =
+  delayOnFailure ifc rigc env expected rewriteErr Rewrite $ \dl, delayed, exp =>
+    checkRewriteDelayed {dl} rigc elabinfo nest env ifc rule tm delayed exp

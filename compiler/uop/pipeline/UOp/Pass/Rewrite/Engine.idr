@@ -1092,13 +1092,59 @@ record SnCtx (0 s : Type) where
   rgnTbl   : STMap RegionId s RegionNode
   incoming : STMap UOpId s (List EdgeInfo)
   ranges   : STMap UOpId s VBounds
-  demUsed, bigUsed, demArgs, demNodes, removed : STSet UOpId s
+  rewritten, bigUsed, demArgs, demNodes, removed : STSet UOpId s
   nextN    : STRef s (Bound Definitions)
   i64Of, reboxOf, substOut : STMap UOpId s UOpId
   added    : STVec s UOpNode
   replaced : STMap UOpId s UOpNode
   prepend  : STMap UOpId s (List UOpId)
   stats    : STRef s SmallNatStats
+
+fitsI64Bounds : VBounds -> Bool
+fitsI64Bounds b = fitsI64 b.lo && fitsI64 b.hi
+
+topBounds : VBounds
+topBounds = MkVBounds (i64Min - 1) (i64Max + 1)
+
+clampRange : VBounds -> VBounds
+clampRange b = if fitsI64Bounds b then b else topBounds
+
+getFitRangeST : SnCtx s -> UOpId -> ST s (Maybe VBounds)
+getFitRangeST c u = map (\case Just b => if fitsI64Bounds b then Just b else Nothing; Nothing => Nothing) (lookupST c.ranges u)
+
+canWidenToI64 : Ty -> Bool
+canWidenToI64 (TInt W64 Unsigned) = False
+canWidenToI64 (TInt _ _)          = True
+canWidenToI64 (TFin b)            = isValidFinBound b && cast b <= i64Max + 1
+canWidenToI64 _                   = False
+
+isIntroNode : UOpNode -> Bool
+isIntroNode nd = case nd.instr of
+  InstConst (CBig _)    => True
+  InstCast CastNumWiden => nd.ty == TBig
+  _ => maybe False isRawI64Intro (matchBigOp nd)
+
+isBigGuardNode : UOpNode -> Bool
+isBigGuardNode nd = case nd.instr of
+  InstGuard GuardNonZero _ _ => nd.ty == TBig
+  _ => False
+
+bigDeps : UOpNode -> List UOpId
+bigDeps nd = case (matchBigOp nd, nd.src) of
+  (Just bop, [_])    => if isRawI64Intro bop then [] else nd.src
+  (Just BOCmp, [a, b]) => [a, b]
+  (Just bop, [a, b]) => if isJust (binSpec bop) then [a, b] else []
+  _ => case (nd.instr, nd.src) of
+    (InstCast CastNumNarrow, [a])     => [a]
+    (InstGuard GuardNonZero _ _, [a]) => [a]
+    (InstWhere, [_, t, f])            => [t, f]
+    _ => []
+
+resolveSubstST : Nat -> STMap UOpId s UOpId -> UOpId -> ST s UOpId
+resolveSubstST Z _ u = pure u
+resolveSubstST (S k) tbl u = case !(lookupST tbl u) of
+  Just v  => if v == u then pure u else resolveSubstST k tbl v
+  Nothing => pure u
 
 emitSnPure : SnCtx s -> RegionId -> (ty : Ty) -> (xs : List UOpId) -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
@@ -1131,15 +1177,18 @@ isDescST tbl (S k) target cur =
   if cur == target then pure True
   else lookupST tbl cur >>= maybe (pure False) (maybe (pure False) (isDescST tbl k target) . (.parent))
 
-stepDelta : SnCtx s -> (up : Bool) -> UOpId -> UOpId -> ST s (Maybe Integer)
-stepDelta c up p stepId = if stepId == p then pure (Just 0) else do
-  Just nd <- lookupST c.nodes stepId | Nothing => pure Nothing
-  let posK = \kid => map (\case { Just n => case n.instr of { InstConst (CBig k) => if k >= 1 then Just k else Nothing; _ => Nothing }; Nothing => Nothing }) (lookupST c.nodes kid)
+stepDeltaTbl : STMap UOpId s UOpNode -> (up : Bool) -> UOpId -> UOpId -> ST s (Maybe Integer)
+stepDeltaTbl nodes up p stepId = if stepId == p then pure (Just 0) else do
+  Just nd <- lookupST nodes stepId | Nothing => pure Nothing
+  let posK = \kid => map (\case { Just n => case n.instr of { InstConst (CBig k) => if k >= 1 then Just k else Nothing; _ => Nothing }; Nothing => Nothing }) (lookupST nodes kid)
   case (up, matchBigOp nd, nd.src) of
     (False, Just BOPred, [x])     => pure (if x == p then Just 1 else Nothing)
     (False, Just BOSub, [x, kid]) => if x == p then posK kid else pure Nothing
     (True,  Just BOAdd, [x, kid]) => if x == p then posK kid else if kid == p then posK x else pure Nothing
     _ => pure Nothing
+
+stepDelta : SnCtx s -> (up : Bool) -> UOpId -> UOpId -> ST s (Maybe Integer)
+stepDelta c = stepDeltaTbl c.nodes
 
 countUpLimitST : SnCtx s -> Nat -> RegionNode -> UOpId -> List EdgeInfo -> Integer -> ST s (Maybe Integer)
 countUpLimitST c depth hdr p backEdges stepK = do
@@ -1152,7 +1201,7 @@ countUpLimitST c depth hdr p backEdges stepK = do
         else if b == p then case arms of [(1, r)] => Just (a, True, r); _ => Nothing
         else Nothing
   let Just (limId, strict, guardR) = matched | Nothing => pure Nothing
-  Just limR <- lookupST c.ranges limId | Nothing => pure Nothing
+  Just limR <- getFitRangeST c limId | Nothing => pure Nothing
   guarded <- allListST (\e => if e.actual == p then pure True else isDescST c.rgnTbl depth guardR e.fromRgn) backEdges
   let top = if strict then limR.hi - 1 + stepK else limR.hi + stepK
   pure (if guarded && guardR /= hdr.rgnId && top <= i64Max then Just (max limR.hi top) else Nothing)
@@ -1165,20 +1214,35 @@ joinEdgeRangesST c edges nonNeg =
     step Nothing _    = pure Nothing
     step (Just cur) e = do
       Just r <- lookupST c.ranges e.actual | Nothing => pure Nothing
-      pure (if nonNeg && r.lo < 0 then Nothing else Just (Just (maybe r (joinBounds r) cur)))
+      if not (fitsI64Bounds r)
+        then pure (Just (Just topBounds))
+        else pure (if nonNeg && r.lo < 0 then Nothing else Just (Just (maybe r (clampRange . joinBounds r) cur)))
+
+isNonNegI64Def : Definition -> Bool
+isNonNegI64Def (Result sn) = case sn.instr of
+  InstExtCall (BuiltinCall SymStrLength)              => True
+  InstExtCall (BuiltinCall SymStrBytesLength)         => True
+  InstExtCall (RustCall "idris_rt_str_length")        => True
+  InstExtCall (RustCall "idris_rt_str_bytes_length")  => True
+  _ => False
+isNonNegI64Def _ = False
 
 rangeStepST : SnCtx s -> FnGraph -> ST s Bool
 rangeStepST c fg = do
   changed <- newSTRef False
   let setR : UOpId -> VBounds -> ST s ()
-      setR u r = case !(lookupST c.ranges u) of
+      setR u r0 = let r = clampRange r0 in case !(lookupST c.ranges u) of
         Nothing  => insertST c.ranges u r >> writeSTRef changed True
-        Just old => let m = joinBounds old r in whenST (m.lo /= old.lo || m.hi /= old.hi) (insertST c.ranges u m >> writeSTRef changed True)
+        Just old => let m = clampRange (joinBounds old r)
+                    in whenST (m.lo /= old.lo || m.hi /= old.hi) (insertST c.ranges u m >> writeSTRef changed True)
       getR = lookupST c.ranges
   forEachST fg.nodes $ \nd => case (nd.instr, nd.src) of
     (InstConst cv@(CBig _), []) => whenJustST (constBounds cv) (setR nd.nodeId)
-    (InstCast CastNumWiden, [x]) => whenST (nd.ty == TBig) $ whenJustST !(lookupST c.defs x) $ \dx =>
-      whenJustST (case defTy dx of TInt w s => widenBounds w s; TFin b => finBounds b; _ => Nothing) (setR nd.nodeId)
+    (InstCast CastNumWiden, [x]) => whenST (nd.ty == TBig) $ do
+      Nothing <- getR nd.nodeId | Just _ => pure ()
+      whenJustST !(lookupST c.defs x) $ \dx =>
+        whenJustST (if isNonNegI64Def dx then mkBounds 0 i64Max
+                    else case defTy dx of TInt w s => widenBounds w s; TFin b => finBounds b; _ => Nothing) (setR nd.nodeId)
     (InstGuard GuardNonZero _ _, [x]) => whenST (nd.ty == TBig) $ whenJustST !(getR x) (setR nd.nodeId)
     (InstWhere, [_, t, f]) => whenST (nd.ty == TBig) $ do
       Just rt <- getR t | Nothing => pure ()
@@ -1186,157 +1250,301 @@ rangeStepST c fg = do
       setR nd.nodeId (joinBounds rt rf)
     _ => case (matchBigOp nd, nd.src) of
       (Just BOFromIntS, [x]) => whenJustST !(lookupST c.defs x) $ \dx => whenST (defTy dx == i64Ty) $
-        let nonNeg = case dx of
-              Result sn => case sn.instr of
-                InstExtCall (BuiltinCall SymStrLength)      => True
-                InstExtCall (BuiltinCall SymStrBytesLength) => True
-                _ => False
-              _ => False
-        in whenJustST (mkBounds (if nonNeg then 0 else i64Min) i64Max) (setR nd.nodeId)
+        whenJustST (mkBounds (if isNonNegI64Def dx then 0 else i64Min) i64Max) (setR nd.nodeId)
       (Just BOSmallWord, [x]) => whenJustST !(lookupST c.defs x) $ \dx =>
         whenST (defTy dx == i64Ty) $ whenJustST (mkBounds (-4611686018427387904) 4611686018427387903) (setR nd.nodeId)
-      (Just BONatFromBig, [x]) => whenJustST !(getR x) (\r => setR nd.nodeId (if r.lo >= 0 then r else MkVBounds 0 (max 0 r.hi)))
-      (Just BONeg,  [a]) => whenJustST !(getR a) (\r => whenJustST (mkBounds (negate r.hi) (negate r.lo)) (setR nd.nodeId))
-      (Just BOPred, [a]) => whenJustST !(getR a) (\r => whenJustST (if r.lo >= 1 then mkBounds (r.lo - 1) (r.hi - 1) else if r.lo >= 0 then mkBounds 0 (max 0 (r.hi - 1)) else Nothing) (setR nd.nodeId))
+      (Just BONatFromBig, [x]) => whenJustST !(getR x) (\r =>
+        if not (fitsI64Bounds r) then setR nd.nodeId topBounds
+        else setR nd.nodeId (if r.lo >= 0 then r else MkVBounds 0 (max 0 r.hi)))
+      (Just BONeg,  [a]) => whenJustST !(getR a) (\r =>
+        if not (fitsI64Bounds r) then setR nd.nodeId topBounds
+        else whenJustST (mkBounds (negate r.hi) (negate r.lo)) (setR nd.nodeId))
+      (Just BOPred, [a]) => whenJustST !(getR a) (\r =>
+        if not (fitsI64Bounds r) then setR nd.nodeId topBounds
+        else whenJustST (if r.lo >= 1 then mkBounds (r.lo - 1) (r.hi - 1) else if r.lo >= 0 then mkBounds 0 (max 0 (r.hi - 1)) else Nothing) (setR nd.nodeId))
       (Just bop, [a, b]) => whenJustST (binSpec bop) $ \sp => do
         Just ra <- getR a | Nothing => pure ()
         Just rb <- getR b | Nothing => pure ()
-        whenJustST (sp.xfer ra rb) (setR nd.nodeId)
+        if not (fitsI64Bounds ra) || not (fitsI64Bounds rb)
+          then setR nd.nodeId topBounds
+          else whenJustST (sp.xfer ra rb) (setR nd.nodeId)
       _ => pure ()
   let depth = S (length fg.regions)
   forEachST fg.regions $ \rn => whenST (isLabelKind rn.kind) $
     forEachST rn.args $ \arg => whenST (arg.argTy == TBig) $ do
-      Nothing <- getR arg.argId | Just _ => pure ()
       Just edges@(_ :: _) <- lookupST c.incoming arg.argId | _ => pure ()
       case rn.kind of
         RgnJoin => whenJustST !(joinEdgeRangesST c edges False) (setR arg.argId)
         RgnLoop => do
-          (ents, backs) <- foldListST (\(es, bks), e => do
-            bk <- isDescST c.rgnTbl depth rn.rgnId e.fromRgn
-            pure (if bk then (es, e :: bks) else (e :: es, bks))) ([], []) edges
-          whenJustST !(joinEdgeRangesST c ents True) $ \er => do
-            downOk <- allListST (\e => map isJust (stepDelta c False arg.argId e.actual)) backs
-            if downOk then setR arg.argId (MkVBounds 0 er.hi)
+          curR <- getR arg.argId
+          whenST (maybe True fitsI64Bounds curR) $ do
+            (ents, backs) <- foldListST (\(es, bks), e => do
+              bk <- isDescST c.rgnTbl depth rn.rgnId e.fromRgn
+              pure (if bk then (es, e :: bks) else (e :: es, bks))) ([], []) edges
+            whenJustST !(joinEdgeRangesST c ents True) $ \er =>
+              if not (fitsI64Bounds er) then setR arg.argId topBounds
               else do
-                mStep <- foldListST (\acc, e => case acc of
-                  Nothing => pure Nothing
-                  Just ms => map (map (max ms)) (stepDelta c True arg.argId e.actual)) (Just (the Integer 0)) backs
-                whenJustST mStep $ \k => whenST (k >= 1) $
-                  whenJustST !(countUpLimitST c depth rn arg.argId backs k)
-                    (\lim => whenJustST (mkBounds er.lo (max er.hi lim)) (setR arg.argId))
+                downOk <- allListST (\e => map isJust (stepDelta c False arg.argId e.actual)) backs
+                if downOk then setR arg.argId (MkVBounds 0 er.hi)
+                  else do
+                    mStep <- foldListST (\acc, e => case acc of
+                      Nothing => pure Nothing
+                      Just ms => map (map (max ms)) (stepDelta c True arg.argId e.actual)) (Just (the Integer 0)) backs
+                    whenJustST mStep $ \k => whenST (k >= 1) $
+                      case !(countUpLimitST c depth rn arg.argId backs k) of
+                        Just lim => whenJustST (mkBounds er.lo (max er.hi lim)) (setR arg.argId)
+                        Nothing  => whenST (isJust curR) (setR arg.argId topBounds)
         _ => pure ()
   readSTRef changed
 
-ensureI64 : SnCtx s -> UOpId -> ST s (Maybe UOpId)
-ensureI64 c u = case !(lookupST c.i64Of u) of
-  Just x  => pure (Just x)
-  Nothing => do
-    Just nd <- lookupST c.nodes u | Nothing => pure Nothing
-    let bind = \x => insertST c.i64Of u x >> modifySTRef c.stats ({ valuesDemoted $= S }) >> pure (Just x)
-    case (nd.instr, nd.src) of
-      (InstConst (CBig n), []) => if fitsI64 n then emitSnPure c nd.home i64Ty [] (InstConst (CBits W64 Signed n)) >>= bind else pure Nothing
-      (InstCast CastNumWiden, [x]) => do
-        Just dx <- lookupST c.defs x | Nothing => pure Nothing
-        case defTy dx of
-          TInt W64 Signed   => bind x
-          TInt _   Signed   => emitSnPure c nd.home i64Ty [x] (InstCast CastSExt) >>= bind
-          TInt W64 Unsigned => pure Nothing
-          TInt _   Unsigned => emitSnPure c nd.home i64Ty [x] (InstCast CastZExt) >>= bind
-          TFin b => if isValidFinBound b && cast b <= i64Max + 1 then do
-              let uw = finBoundWidth b
-              bc <- emitSnPure c nd.home (TInt uw Unsigned) [x] (InstCast CastBitcast)
-              emitSnPure c nd.home i64Ty [bc] (InstCast (if uw == W64 then CastBitcast else CastZExt)) >>= bind
-            else pure Nothing
-          _ => pure Nothing
-      _ => case (matchBigOp nd, nd.src) of
-        (Just bop, [x]) => if isRawI64Intro bop then bind x else pure Nothing
-        _ => pure Nothing
-
 canDemoteNodeST : SnCtx s -> UOpNode -> ST s Bool
 canDemoteNodeST c nd =
-  let hasR = \u => map isJust (lookupST c.ranges u)
+  let hasR = \u => map isJust (getFitRangeST c u)
+      bothR = \a, b => do
+        ra <- hasR a
+        if ra then hasR b else pure False
   in case (matchBigOp nd, nd.src) of
-    (Just BOCmp, [a, b]) => do
-      ra <- hasR a
-      rb <- hasR b
-      pure (ra && rb)
-    (Just BOToInt, [a])  => hasR a
+    (Just BOCmp, [a, b]) => if nd.ty == i32Ty then bothR a b else pure False
+    (Just BOToInt, [a])  => if nd.ty == i64Ty then hasR a else pure False
     (Just BOFromIntU, _) => pure False
-    (Just _, _)          => hasR nd.nodeId
-    _ => case (nd.instr, nd.src) of
-      (InstCast CastNumNarrow, [a])     => hasR a
-      (InstGuard GuardNonZero _ _, [a]) => if nd.ty == TBig then hasR a else pure False
-      (InstWhere, [_, t, f]) => if nd.ty == TBig then do
-        rt <- hasR t
-        rf <- hasR f
-        rn <- hasR nd.nodeId
-        pure (rt && rf && rn)
-        else pure False
-      _ => if nd.ty == TBig then hasR nd.nodeId else pure False
-
-rewriteSnNodeST : SnCtx s -> UOpNode -> ST s ()
-rewriteSnNodeST c nd = do
-  hasBig <- testBitST c.bigUsed nd.nodeId
-  let cI64 = \n => emitSnPure c nd.home i64Ty [] (InstConst (CBits W64 Signed n))
-      cI32 = \n => emitSnPure c nd.home i32Ty [] (InstConst (CBits W32 Signed n))
-      finish = \x64 => do
-        insertST c.i64Of nd.nodeId x64
-        modifySTRef c.stats ({ opsDemoted $= S })
-        if hasBig then insertST c.replaced nd.nodeId (mkRebox nd.nodeId nd.home x64) else setBitST c.removed nd.nodeId
-      dropAs = \x, f => insertST c.substOut nd.nodeId x >> setBitST c.removed nd.nodeId >> modifySTRef c.stats f
-  case (matchBigOp nd, nd.src) of
-    (Just bop, [x]) => if isRawI64Intro bop then
-        insertST c.i64Of nd.nodeId x >> modifySTRef c.stats ({ valuesDemoted $= S }) >> unlessST hasBig (setBitST c.removed nd.nodeId)
+    (Just bop, [x]) =>
+      if nd.ty /= TBig then pure False
+      else if isRawI64Intro bop then do
+        okX <- map (maybe False (\d => defTy d == i64Ty)) (lookupST c.defs x)
+        if okX then hasR nd.nodeId else pure False
+      else case bop of
+        BONeg        => bothR x nd.nodeId
+        BONatFromBig => bothR x nd.nodeId
+        BOPred       => bothR x nd.nodeId
+        _            => pure False
+    (Just bop, [a, b]) =>
+      if nd.ty /= TBig || isNothing (binSpec bop) then pure False
       else do
-        Just a64 <- ensureI64 c x | Nothing => pure ()
-        case bop of
-          BOToInt => dropAs a64 ({ narrowsEliminated $= S })
-          BONeg   => emitSnPure c nd.home i64Ty [a64] (InstAlu AluNeg) >>= finish
-          BONatFromBig => do
-            Just ra <- lookupST c.ranges x | Nothing => pure ()
-            if ra.lo >= 0 then finish a64 else do
-              z <- cI64 0
-              lt <- emitSnPure c nd.home TBool [a64, z] (InstAlu AluSLt)
-              emitSnPure c nd.home i64Ty [lt, z, a64] InstWhere >>= finish
-          BOPred => do
-            Just ra <- lookupST c.ranges x | Nothing => pure ()
-            sub <- emitSnPure c nd.home i64Ty [a64, !(cI64 1)] (InstAlu AluSub)
-            if ra.lo >= 1 then finish sub else do
-              z <- cI64 0
-              gt <- emitSnPure c nd.home TBool [z, a64] (InstAlu AluSLt)
-              emitSnPure c nd.home i64Ty [gt, sub, z] InstWhere >>= finish
-          _ => pure ()
-    (Just BOCmp, [a, b]) => do
-      Just a64 <- ensureI64 c a | Nothing => pure ()
-      Just b64 <- ensureI64 c b | Nothing => pure ()
-      lt <- emitSnPure c nd.home TBool [a64, b64] (InstAlu AluSLt)
-      eq <- emitSnPure c nd.home TBool [a64, b64] (InstAlu AluEq)
-      s1 <- emitSnPure c nd.home i32Ty [eq, !(cI32 0), !(cI32 1)] InstWhere
-      emitSnPure c nd.home i32Ty [lt, !(cI32 (-1)), s1] InstWhere >>= \out => dropAs out ({ cmpsDemoted $= S })
-    (Just bop, [a, b]) => whenJustST (binSpec bop) $ \sp => do
-      Just a64 <- ensureI64 c a | Nothing => pure ()
-      Just b64 <- ensureI64 c b | Nothing => pure ()
-      rhs <- if sp.guarded then do g <- emitSnGuardNZ c nd.home b64; insertST c.prepend nd.nodeId [g]; pure g else pure b64
-      emitSnPure c nd.home i64Ty [a64, rhs] (InstAlu sp.alu) {ar = sp.arity} >>= finish
+        ab <- bothR a b
+        if ab then hasR nd.nodeId else pure False
+    (Just _, _) => pure False
     _ => case (nd.instr, nd.src) of
-      (InstCast CastNumNarrow, [a]) => do
-        Just a64 <- ensureI64 c a | Nothing => pure ()
+      (InstConst (CBig n), []) => pure (nd.ty == TBig && fitsI64 n)
+      (InstCast CastNumWiden, [x]) =>
+        if nd.ty /= TBig then pure False
+        else do
+          okX <- map (maybe False (canWidenToI64 . defTy)) (lookupST c.defs x)
+          if okX then hasR nd.nodeId else pure False
+      (InstCast CastNumNarrow, [a]) =>
         case nd.ty of
-          TInt W64 _ => dropAs a64 ({ narrowsEliminated $= S })
-          TInt w s   => emitSnPure c nd.home (TInt w s) [a64] (InstCast CastTrunc) >>= \t => dropAs t ({ narrowsEliminated $= S })
-          _          => pure ()
-      (InstGuard GuardNonZero cause loc, [a]) => do
-        Just a64 <- ensureI64 c a | Nothing => pure ()
-        insertST c.replaced nd.nodeId (mkStmtNode nd.nodeId i64Ty nd.home [a64] (InstGuard GuardNonZero cause loc)).node
-        insertST c.i64Of nd.nodeId nd.nodeId; modifySTRef c.stats ({ guardsDemoted $= S })
-      (InstWhere, [cond, t, f]) => do
-        Just t64 <- ensureI64 c t | Nothing => pure ()
-        Just f64 <- ensureI64 c f | Nothing => pure ()
-        emitSnPure c nd.home i64Ty [cond, t64, f64] InstWhere >>= finish
-      _ => ignore (ensureI64 c nd.nodeId)
+          TInt _ _ => do
+            okA <- map (maybe False (\d => defTy d == TBig)) (lookupST c.defs a)
+            if okA then hasR a else pure False
+          _ => pure False
+      (InstGuard GuardNonZero _ _, [a]) =>
+        if nd.ty == TBig then bothR a nd.nodeId else pure False
+      (InstWhere, [_, t, f]) =>
+        if nd.ty /= TBig then pure False
+        else do
+          tf <- bothR t f
+          if tf then hasR nd.nodeId else pure False
+      _ => pure False
 
-demoteFnST : FnGraph -> ST s (Maybe (FnGraph, SmallNatStats))
-demoteFnST fg = do
+mutual
+  ensureI64 : Nat -> SnCtx s -> UOpId -> ST s (Maybe UOpId)
+  ensureI64 Z _ _ = pure Nothing
+  ensureI64 (S fuel) c u = case !(lookupST c.i64Of u) of
+    Just x  => pure (Just x)
+    Nothing => do
+      dem <- testBitST c.demNodes u
+      done <- testBitST c.rewritten u
+      ifST (dem && not done)
+        (do whenJustST !(lookupST c.nodes u) (rewriteSnNodeST fuel c)
+            lookupST c.i64Of u)
+        (pure Nothing)
+
+  rewriteSnNodeST : Nat -> SnCtx s -> UOpNode -> ST s ()
+  rewriteSnNodeST Z _ _ = pure ()
+  rewriteSnNodeST (S fuel) c nd = do
+    done <- testBitST c.rewritten nd.nodeId
+    False <- pure done | True => pure ()
+    setBitST c.rewritten nd.nodeId
+    hasBig <- testBitST c.bigUsed nd.nodeId
+    let cI64 = \n => emitSnPure c nd.home i64Ty [] (InstConst (CBits W64 Signed n))
+        cI32 = \n => emitSnPure c nd.home i32Ty [] (InstConst (CBits W32 Signed n))
+        bindIntro = \x64 => do
+          insertST c.i64Of nd.nodeId x64
+          modifySTRef c.stats ({ valuesDemoted $= S })
+          unlessST hasBig (setBitST c.removed nd.nodeId)
+        finish = \x64 => do
+          insertST c.i64Of nd.nodeId x64
+          modifySTRef c.stats ({ opsDemoted $= S })
+          if hasBig then insertST c.replaced nd.nodeId (mkRebox nd.nodeId nd.home x64) else setBitST c.removed nd.nodeId
+        dropAs = \x, f => insertST c.substOut nd.nodeId x >> setBitST c.removed nd.nodeId >> modifySTRef c.stats f
+    case (matchBigOp nd, nd.src) of
+      (Just bop, [x]) => if isRawI64Intro bop then bindIntro x
+        else do
+          Just a64 <- ensureI64 fuel c x | Nothing => pure ()
+          case bop of
+            BOToInt => dropAs a64 ({ narrowsEliminated $= S })
+            BONeg   => emitSnPure c nd.home i64Ty [a64] (InstAlu AluNeg) >>= finish
+            BONatFromBig => do
+              Just ra <- getFitRangeST c x | Nothing => pure ()
+              if ra.lo >= 0 then finish a64 else do
+                z <- cI64 0
+                lt <- emitSnPure c nd.home TBool [a64, z] (InstAlu AluSLt)
+                emitSnPure c nd.home i64Ty [lt, z, a64] InstWhere >>= finish
+            BOPred => do
+              Just ra <- getFitRangeST c x | Nothing => pure ()
+              sub <- emitSnPure c nd.home i64Ty [a64, !(cI64 1)] (InstAlu AluSub)
+              if ra.lo >= 1 then finish sub else do
+                z <- cI64 0
+                gt <- emitSnPure c nd.home TBool [z, a64] (InstAlu AluSLt)
+                emitSnPure c nd.home i64Ty [gt, sub, z] InstWhere >>= finish
+            _ => pure ()
+      (Just BOCmp, [a, b]) => do
+        Just a64 <- ensureI64 fuel c a | Nothing => pure ()
+        Just b64 <- ensureI64 fuel c b | Nothing => pure ()
+        lt <- emitSnPure c nd.home TBool [a64, b64] (InstAlu AluSLt)
+        eq <- emitSnPure c nd.home TBool [a64, b64] (InstAlu AluEq)
+        s1 <- emitSnPure c nd.home i32Ty [eq, !(cI32 0), !(cI32 1)] InstWhere
+        emitSnPure c nd.home i32Ty [lt, !(cI32 (-1)), s1] InstWhere >>= \out => dropAs out ({ cmpsDemoted $= S })
+      (Just bop, [a, b]) => whenJustST (binSpec bop) $ \sp => do
+        Just a64 <- ensureI64 fuel c a | Nothing => pure ()
+        Just b64 <- ensureI64 fuel c b | Nothing => pure ()
+        rhs <- if sp.guarded then do g <- emitSnGuardNZ c nd.home b64; insertST c.prepend nd.nodeId [g]; pure g else pure b64
+        emitSnPure c nd.home i64Ty [a64, rhs] (InstAlu sp.alu) {ar = sp.arity} >>= finish
+      _ => case (nd.instr, nd.src) of
+        (InstConst (CBig n), []) => whenST (fitsI64 n) (cI64 n >>= bindIntro)
+        (InstCast CastNumWiden, [x]) => whenJustST !(lookupST c.defs x) $ \dx =>
+          case defTy dx of
+            TInt W64 Signed   => bindIntro x
+            TInt _   Signed   => emitSnPure c nd.home i64Ty [x] (InstCast CastSExt) >>= bindIntro
+            TInt W64 Unsigned => pure ()
+            TInt _   Unsigned => emitSnPure c nd.home i64Ty [x] (InstCast CastZExt) >>= bindIntro
+            TFin b => whenST (isValidFinBound b && cast b <= i64Max + 1) $ do
+              let uw = finBoundWidth b
+              bc <- emitSnPure c nd.home (TInt uw Unsigned) [x] (InstCast CastBitcast)
+              emitSnPure c nd.home i64Ty [bc] (InstCast (if uw == W64 then CastBitcast else CastZExt)) >>= bindIntro
+            _ => pure ()
+        (InstCast CastNumNarrow, [a]) => do
+          Just a64 <- ensureI64 fuel c a | Nothing => pure ()
+          case nd.ty of
+            TInt W64 Signed   => dropAs a64 ({ narrowsEliminated $= S })
+            TInt W64 Unsigned => emitSnPure c nd.home (TInt W64 Unsigned) [a64] (InstCast CastBitcast) >>= \t => dropAs t ({ narrowsEliminated $= S })
+            TInt w s          => emitSnPure c nd.home (TInt w s) [a64] (InstCast CastTrunc) >>= \t => dropAs t ({ narrowsEliminated $= S })
+            _                 => pure ()
+        (InstGuard GuardNonZero cause loc, [a]) => do
+          Just a64 <- ensureI64 fuel c a | Nothing => pure ()
+          insertST c.replaced nd.nodeId (mkStmtNode nd.nodeId i64Ty nd.home [a64] (InstGuard GuardNonZero cause loc)).node
+          insertST c.i64Of nd.nodeId nd.nodeId; modifySTRef c.stats ({ guardsDemoted $= S })
+        (InstWhere, [cond, t, f]) => do
+          Just t64 <- ensureI64 fuel c t | Nothing => pure ()
+          Just f64 <- ensureI64 fuel c f | Nothing => pure ()
+          emitSnPure c nd.home i64Ty [cond, t64, f64] InstWhere >>= finish
+        _ => pure ()
+
+-- Promote a self-tail-recursive function with a countdown `TBig` parameter into
+-- an entry-range-guarded fast `RgnLoop` (0 <= p <= i64Max) plus the untouched
+-- original `TBig` slow fallback, preserving the exact function signature.
+promoteSelfBigLoopST : FnGraph -> ST s (Maybe (FnGraph, List (UOpId, VBounds)))
+promoteSelfBigLoopST fg = do
+  let False = any (\r => r.kind == RgnLoop || isIsolatedKind r.kind) fg.regions
+           || any (\n => n.op == OpHole) fg.nodes | True => pure Nothing
+      Just origRoot = fastRootRegion fg | Nothing => pure Nothing
+      arity = length origRoot.args
+      selfTails = filter (\n => n.instr == InstTailCall fg.fnId && length n.src == arity) fg.nodes
+  False <- pure (isNil selfTails) | True => pure Nothing
+  nodes <- loadNodeTblST fg.nodes
+  guarded <- foldListST (\acc, (idx, a) =>
+    if a.argTy /= TBig then pure acc else do
+      (allOk, anyDec) <- foldListST (\(ok, dec), tc =>
+        if not ok then pure (False, dec) else case listNth idx tc.src of
+          Nothing => pure (False, dec)
+          Just act => map (\case Just d => (True, dec || d >= 1); Nothing => (False, dec)) (stepDeltaTbl nodes False a.argId act))
+        (True, False) selfTails
+      pure (if allOk && anyDec then a.argId :: acc else acc)) [] (indexFrom 0 origRoot.args)
+  False <- pure (isNil guarded) | True => pure Nothing
+  let nCap = definitionCapacity fg
+      rCap = regionCapacity fg
+  nextN <- newSTRef nCap
+  nextR <- newSTRef rCap
+  idMap <- newSTTable nCap
+  rMap  <- newSTTable rCap
+  rNewRoot <- allotST nextR
+  rFast    <- allotST nextR
+  rLoop    <- allotST nextR
+  insertST rMap origRoot.rgnId rLoop
+  forEachST fg.regions (\rn => whenST (rn.rgnId /= origRoot.rgnId) (allotST nextR >>= insertST rMap rn.rgnId))
+  forEachST fg.regions (\rn => forEachST rn.args (\a => allotST nextN >>= insertST idMap a.argId))
+  forEachST fg.nodes (\nd => allotST nextN >>= insertST idMap nd.nodeId)
+  let mapU : UOpId -> ST s UOpId
+      mapU u = map (fromMaybe u) (lookupST idMap u)
+      mapR : RegionId -> ST s RegionId
+      mapR r = map (fromMaybe r) (lookupST rMap r)
+  clonedNodes <- mapListST (\nd => do
+    nid <- mapU nd.nodeId
+    nh  <- mapR nd.home
+    if nd.instr == InstTailCall fg.fnId && length nd.src == arity
+      then do
+        ss <- mapListST mapU nd.src
+        pure (mkTermNode nid nh ss (InstJump rLoop)).node
+      else do
+        ss <- remapSrcM mapU nd.src
+        nd1 <- traverseNodeRegions mapR (relabelNode nid nh nd ss)
+        pure nd1) fg.nodes
+  clonedRgns <- mapListST (\rn => do
+    rid  <- mapR rn.rgnId
+    par  <- if rn.rgnId == origRoot.rgnId then pure (Just rFast) else maybe (pure Nothing) (map Just . mapR) rn.parent
+    let knd = if rn.rgnId == origRoot.rgnId then RgnLoop else rn.kind
+    as   <- mapListST (\a => map (\u => { argId := u } a) (mapU a.argId)) rn.args
+    ds   <- mapListST (\(p, r) => map (p,) (mapR r)) rn.decls
+    ss   <- mapListST mapU rn.stmts
+    trm  <- mapU rn.term
+    pure (MkRegionNode rid par knd as ds ss trm)) fg.regions
+  extra <- newSTVec 32
+  let addN : UOpNode -> ST s UOpId
+      addN nd = ignore (pushSTVec extra nd) $> nd.nodeId
+      emitPure : RegionId -> (ty : Ty) -> (xs : List UOpId) -> (ins : Instruction) ->
+                 {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
+                 {auto 0 ar : Fits ins xs} -> {auto 0 res : Concludes ins ty} -> ST s UOpId
+      emitPure h ty xs ins {ok} {ar} {res} = do u <- allotST nextN; addN (mkPureNode u ty h xs ins {ok} {arity = ar} {result = res}).node
+      emitStmt : RegionId -> (ty : Ty) -> (xs : List UOpId) -> (ins : Instruction) ->
+                 {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
+                 {auto 0 ar : Fits ins xs} -> {auto 0 res : Concludes ins ty} -> ST s UOpId
+      emitStmt h ty xs ins {ok} {ar} {res} = do u <- allotST nextN; addN (mkStmtNode u ty h xs ins {ok} {arity = ar} {result = res}).node
+  let smallMax : Integer = 4611686018427387903
+  c0      <- emitPure rNewRoot TBig  [] (InstConst (CBig 0))
+  cMax    <- emitPure rNewRoot TBig  [] (InstConst (CBig smallMax))
+  cZero32 <- emitPure rNewRoot i32Ty [] (InstConst (CBits W32 Signed 0))
+  cFalse  <- emitPure rNewRoot TBool [] (InstConst (CBool False))
+  (mCond, rootStmtsRev) <- foldListST (\(mAcc, sts), p => do
+    cLo <- emitStmt rNewRoot i32Ty [p, c0] (InstExtCall (BuiltinCall SymBigCmp))
+    ge0 <- emitPure rNewRoot TBool [cZero32, cLo] (InstAlu AluSLe)
+    cHi <- emitStmt rNewRoot i32Ty [p, cMax] (InstExtCall (BuiltinCall SymBigCmp))
+    leM <- emitPure rNewRoot TBool [cHi, cZero32] (InstAlu AluSLe)
+    okP <- emitPure rNewRoot TBool [ge0, leM, cFalse] InstWhere
+    nxt <- case mAcc of
+      Nothing => pure okP
+      Just a0 => emitPure rNewRoot TBool [a0, okP, cFalse] InstWhere
+    pure (Just nxt, cHi :: cLo :: sts)) (Nothing, the (List UOpId) []) guarded
+  Just condId <- pure mCond | Nothing => pure Nothing
+  swId <- allotST nextN
+  ignore (addN (mkTermNode swId rNewRoot [condId] (InstSwitch [(1, rFast)] origRoot.rgnId)).node)
+  (fastArgsRev, fastStmtsRev, seeds) <- foldListST (\(as, sts, sds), a =>
+    if not (elem a.argId guarded) then pure (a.argId :: as, sts, sds) else do
+      u64  <- emitPure rFast i64Ty [a.argId] (InstCast CastNumNarrow)
+      uBox <- emitPure rFast TBig  [u64]     (InstCast CastNumWiden)
+      pure (uBox :: as, uBox :: u64 :: sts, (uBox, MkVBounds 0 smallMax) :: sds))
+    (the (List UOpId) [], the (List UOpId) [], the (List (UOpId, VBounds)) []) origRoot.args
+  let fastStmts = reverse fastStmtsRev
+  jmpId <- allotST nextN
+  ignore (addN (mkTermNode jmpId rFast (reverse fastArgsRev) (InstJump rLoop)).node)
+  extraNodes <- toListSTVec extra
+  let slowRgn = { parent := Just rNewRoot, kind := RgnSwitchArm, args := [] } origRoot
+      origRest = filter (\r => r.rgnId /= origRoot.rgnId) fg.regions
+      newRootRgn = MkRegionNode rNewRoot Nothing RgnFnBody origRoot.args [] (reverse rootStmtsRev) swId
+      fastRgn    = MkRegionNode rFast (Just rNewRoot) RgnSwitchArm [] [(length fastStmts, rLoop)] fastStmts jmpId
+      fg' = MkFnGraph fg.fnId fg.fnName fg.retTy rNewRoot (fg.nodes ++ clonedNodes ++ extraNodes) (newRootRgn :: fastRgn :: slowRgn :: origRest ++ clonedRgns)
+  pure (Just (fg', seeds))
+
+demoteFnCoreST : FnGraph -> List (UOpId, VBounds) -> ST s (Maybe (FnGraph, SmallNatStats))
+demoteFnCoreST fg seedBounds = do
   let hasBig = any (\n => n.ty == TBig || isJust (matchBigOp n)) fg.nodes
             || any (\r => any (\a => a.argTy == TBig) r.args) fg.regions
   False <- pure (not hasBig) | True => pure Nothing
@@ -1351,28 +1559,59 @@ demoteFnST fg = do
         <*> newSTBitSet nCap <*> newSTBitSet nCap <*> newSTBitSet nCap <*> newSTRef nCap
         <*> newSTTable nCap <*> newSTTable nCap <*> newSTTable nCap
         <*> newSTVec 32 <*> newSTTable nCap <*> newSTTable nCap <*> newSTRef zeroSmallNatStats
+  forEachST seedBounds (\(u, b) => insertST c.ranges u (clampRange b))
   let fixLoop : Nat -> ST s ()
       fixLoop Z     = pure ()
       fixLoop (S k) = whenST !(rangeStepST c fg) (fixLoop k)
   fixLoop (max 2 (min 8 (length fg.nodes)))
   forEachST fg.regions $ \rn => whenST (isLabelKind rn.kind) $
-    forEachST rn.args $ \a => whenST (a.argTy == TBig && isJust !(lookupST c.ranges a.argId)) (setBitST c.demArgs a.argId)
+    forEachST rn.args $ \a => whenST (a.argTy == TBig) $
+      whenJustST !(getFitRangeST c a.argId) (\_ => setBitST c.demArgs a.argId)
   forEachST fg.nodes (\nd => whenST !(canDemoteNodeST c nd) (setBitST c.demNodes nd.nodeId))
+  let isBigDemotedST : UOpId -> ST s Bool
+      isBigDemotedST u = do
+        inA <- testBitST c.demArgs u
+        if inA then pure True else do
+          inN <- testBitST c.demNodes u
+          if not inN then pure False
+            else map (maybe False (\d => defTy d == TBig)) (lookupST c.defs u)
+      clearBigGuardIfUsed : STRef s Bool -> UOpId -> ST s ()
+      clearBigGuardIfUsed ch u = whenST !(testBitST c.demNodes u) $
+        whenJustST !(lookupST c.nodes u) $ \un =>
+          whenST (isBigGuardNode un) (clearBitST c.demNodes u >> writeSTRef ch True)
+      pruneStep : ST s Bool
+      pruneStep = do
+        ch <- newSTRef False
+        forEachST fg.nodes $ \nd => whenST !(testBitST c.demNodes nd.nodeId) $ do
+          ok <- allListST isBigDemotedST (bigDeps nd)
+          unlessST ok (clearBitST c.demNodes nd.nodeId >> writeSTRef ch True)
+        forEachST fg.nodes $ \nd => case (nd.instr, nd.src) of
+          (InstJump t, actuals) => whenJustST !(lookupST rgnTbl t) $ \rn =>
+            forEachST (zip rn.args actuals) $ \(a, u) => whenST (a.argTy == TBig) $ do
+              isDA <- testBitST c.demArgs a.argId
+              ifST isDA
+                (unlessST !(isBigDemotedST u) (clearBitST c.demArgs a.argId >> writeSTRef ch True))
+                (clearBigGuardIfUsed ch u)
+          _ => do
+            dem <- if maybe False isRawI64Intro (matchBigOp nd) then pure False else testBitST c.demNodes nd.nodeId
+            unlessST dem (forEachST nd.src (clearBigGuardIfUsed ch))
+        readSTRef ch
+      pruneFix : Nat -> ST s ()
+      pruneFix Z     = pure ()
+      pruneFix (S k) = whenST !pruneStep (pruneFix k)
+  let totalArgs = foldl (\acc, rn => acc + length rn.args) 0 fg.regions
+  pruneFix (S (length fg.nodes + totalArgs))
   forEachST fg.nodes $ \nd => case (nd.instr, nd.src) of
     (InstJump t, actuals) => whenJustST !(lookupST rgnTbl t) $ \rn =>
       forEachST (zip rn.args actuals) $ \(a, u) => whenST (a.argTy == TBig) $
-        setBitST (if !(testBitST c.demArgs a.argId) then c.demUsed else c.bigUsed) u
+        unlessST !(testBitST c.demArgs a.argId) (setBitST c.bigUsed u)
     _ => do
       dem <- if maybe False isRawI64Intro (matchBigOp nd) then pure False else testBitST c.demNodes nd.nodeId
-      forEachST nd.src $ \u => whenJustST !(lookupST c.defs u) $ \du =>
-        whenST (defTy du == TBig) (setBitST (if dem then c.demUsed else c.bigUsed) u)
-  -- Guards used as TBig values cannot be demoted in place; keep them TBig and mark their operand bigUsed.
-  forEachST fg.nodes $ \nd => case (nd.instr, nd.src) of
-    (InstGuard GuardNonZero _ _, [a]) => whenST (!(testBitST c.demNodes nd.nodeId) && !(testBitST c.bigUsed nd.nodeId)) $ do
-      clearBitST c.demNodes nd.nodeId
-      setBitST c.bigUsed a
-    _ => pure ()
-  False <- pure (!(isEmptyST c.demNodes) && !(isEmptyST c.demArgs)) | True => pure Nothing
+      unlessST dem $ forEachST nd.src $ \u => whenJustST !(lookupST c.defs u) $ \du =>
+        whenST (defTy du == TBig) (setBitST c.bigUsed u)
+  emptyN <- isEmptyST c.demNodes
+  emptyA <- isEmptyST c.demArgs
+  False <- pure (emptyN && emptyA) | True => pure Nothing
   newRgns <- mapListST (\rn => do
     top <- newSTVec 4
     args' <- mapListST (\a => do
@@ -1386,25 +1625,32 @@ demoteFnST fg = do
     topIds <- toListSTVec top
     let rn' = { args := args' } rn
     pure (if isNil topIds then rn' else insertBindings rn' (topIds ++ rn'.stmts))) fg.regions
-  forEachST fg.nodes (\nd => whenST !(testBitST c.demNodes nd.nodeId) (rewriteSnNodeST c nd))
-  let isIntro = \nd => case nd.instr of InstConst (CBig _) => True; InstCast CastNumWiden => nd.ty == TBig; _ => maybe False isRawI64Intro (matchBigOp nd)
-      rNonBig = \u => map (fromMaybe u) (lookupST c.substOut u)
+  let rwFuel = S (length fg.nodes + length fg.nodes)
+  forEachST fg.nodes (\nd => whenST (not (isIntroNode nd)) $
+    whenST !(testBitST c.demNodes nd.nodeId) (rewriteSnNodeST rwFuel c nd))
+  let rNonBig = resolveSubstST (S (length fg.nodes)) c.substOut
       rBig    = \u => map (fromMaybe u) (lookupST c.reboxOf u)
   outNodesRev <- foldListST (\acc, nd => case !(lookupST c.replaced nd.nodeId) of
-    Just repl => pure (repl :: acc)
+    Just repl => map (\r => withNodeSrc repl r :: acc) (remapSrcM rNonBig repl.src)
     Nothing   => if !(testBitST c.removed nd.nodeId) then pure acc else case nd.instr of
       InstJump t => case !(lookupST c.rgnTbl t) of
         Nothing => pure (nd :: acc)
         Just rn => map (\r => withNodeSrc nd r :: acc)
-          (remapWithArgsST (\a, u => if !(testBitST c.demArgs a.argId) then map (fromMaybe u) (ensureI64 c u) else rBig u) rn.args nd.src)
-      _ => if isIntro nd
+          (remapWithArgsST (\a, u =>
+            if a.argTy == TBig
+              then if !(testBitST c.demArgs a.argId)
+                     then ensureI64 rwFuel c u >>= rNonBig . fromMaybe u
+                     else rBig u
+              else rNonBig u) rn.args nd.src)
+      _ => if isIntroNode nd
              then map (\r => withNodeSrc nd r :: acc) (remapSrcM rNonBig nd.src)
              else map (\r => withNodeSrc nd r :: acc)
                     (remapSrcM (\u => case !(lookupST c.defs u) of Just du => if defTy du == TBig then rBig u else rNonBig u; Nothing => rNonBig u) nd.src)) [] fg.nodes
   st <- readSTRef c.stats
   False <- pure (st == zeroSmallNatStats) | True => pure Nothing
-  added <- toListSTVec c.added
-  -- Restore any removed node still referenced by a surviving node (e.g. if a consumer failed ensureI64).
+  addedRaw <- toListSTVec c.added
+  added <- mapListST (\nd => map (withNodeSrc nd) (remapSrcM rNonBig nd.src)) addedRaw
+  -- Restore any removed node still referenced by a surviving node (defensive safety net).
   restored <- newSTRef (the (List UOpNode) [])
   let keepLive : Nat -> List UOpNode -> ST s ()
       keepLive Z _ = pure ()
@@ -1427,6 +1673,17 @@ demoteFnST fg = do
     pure (retainBindings rn1 (reverse kept))) newRgns
   let cand = MkFnGraph fg.fnId fg.fnName fg.retTy fg.root (reverse outNodesRev ++ resNodes ++ added) outRgns
   pure $ case sameSignatureDec cand fg of Yes _ => Just (cand, st); No _ => Nothing
+
+demoteFnST : FnGraph -> ST s (Maybe (FnGraph, SmallNatStats))
+demoteFnST fg = case !(promoteSelfBigLoopST fg) of
+  Just (fgLoop, seeds) => case !(demoteFnCoreST fgLoop seeds) of
+    Just (cand, st) =>
+      if st.loopsDemoted > 0 then case sameSignatureDec cand fg of
+        Yes _ => pure (Just (cand, st))
+        No _  => demoteFnCoreST fg []
+      else demoteFnCoreST fg []
+    Nothing => demoteFnCoreST fg []
+  Nothing => demoteFnCoreST fg []
 
 export demoteSmallNats : (fns : List FnGraph) -> SmallNatOut fns
 demoteSmallNats fns = runST $ \s => do

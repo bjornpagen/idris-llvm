@@ -9,7 +9,7 @@ license = "0BSD"
 
 depends = base, contrib, test, idris-test, idris-llvm-checker, idris-linear, idris-array
 
-prebuild = "../../.toolchain/idris2/bin/idris2 --source-dir ../../compiler/checker/src --build-dir build -p idris-linear -p idris-array -c ../../compiler/checker/src/Core/ParallelCheck.idr"
+prebuild = "../../.toolchain/idris2/bin/idris2 --source-dir ../../tools/idris --build-dir build -p idris-linear -p idris-array -c ../../tools/idris/Core/ParallelCheck.idr"
 
 modules
   = FuzzChecker.AST

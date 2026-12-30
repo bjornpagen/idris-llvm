@@ -7,24 +7,45 @@ use super::{limbs::{combine, increment, shift_left, shift_right}, *};
 pub(crate) enum Logic { And, Or, Xor }
 
 #[unsafe(no_mangle)]
+#[inline(never)]
+#[cold]
+pub(crate) unsafe extern "C" fn idris_rt_big_and_slow(a: i64, b: i64) -> i64 {
+    unsafe { combine(a, b, Logic::And) }
+}
+
+#[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
 unsafe extern "C" fn idris_rt_big_and(a: i64, b: i64) -> i64 {
-    if both_small(a, b) { a & b } else { unsafe { combine(a, b, Logic::And) } }
+    if both_small(a, b) { a & b } else { unsafe { idris_rt_big_and_slow(a, b) } }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[cold]
+pub(crate) unsafe extern "C" fn idris_rt_big_or_slow(a: i64, b: i64) -> i64 {
+    unsafe { combine(a, b, Logic::Or) }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
 unsafe extern "C" fn idris_rt_big_or(a: i64, b: i64) -> i64 {
-    if both_small(a, b) { a | b } else { unsafe { combine(a, b, Logic::Or) } }
+    if both_small(a, b) { a | b } else { unsafe { idris_rt_big_or_slow(a, b) } }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[cold]
+pub(crate) unsafe extern "C" fn idris_rt_big_xor_slow(a: i64, b: i64) -> i64 {
+    unsafe { combine(a, b, Logic::Xor) }
 }
 
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
 unsafe extern "C" fn idris_rt_big_xor(a: i64, b: i64) -> i64 {
-    if both_small(a, b) { a ^ b } else { unsafe { combine(a, b, Logic::Xor) } }
+    if both_small(a, b) { a ^ b } else { unsafe { idris_rt_big_xor_slow(a, b) } }
 }
 
 #[inline]

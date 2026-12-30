@@ -1,333 +1,181 @@
 <!-- SPDX-License-Identifier: 0BSD -->
 <!-- Copyright (c) 2026 Bjorn Pagen -->
-# TODO: Four-Wave Hotz–Brady / `smalltt` / `gpucc` Total Cutover
+# TODO: Remaining Hotz–Brady / `smalltt` / `gpucc` / Bazel+BLAKE3 Total Cutover
 
-This document is the binding engineering contract for the four-wave architectural cutover of `idris-llvm` on `main`. Every agent entering any wave **MUST** read the Global Canon and that wave's Mandatory Must-Read List **in full** before its first edit, and **MAY NOT** declare a wave complete until **every** passing criterion for that wave is verified with raw command output, exit codes, SHA-256 receipts, timings, memory footprint, and exact LOC deltas recorded in the Wave Receipt Ledger at the bottom of this file.
+This document is the binding engineering contract for the remaining cutover of `idris-llvm` on `main`. Every completed Wave 1 and landed Wave 2 / W3.0 item has been hard-deleted from active checklists and condensed into the Completed Baselines table below. Read the Global Canon and the active section's Mandatory Must-Reads **in full** before editing, and **do NOT** claim a gate passes without raw command output, exit code `0`, wall-clock time, physical memory footprint, SHA-256 receipts, and exact LOC/SLOC deltas recorded in the Wave Receipt Ledger.
 
 ---
 
 ## 0. Standing Mandates & Anchor Baselines
 
-### Anchor Commits (Report Net Delta Against BOTH on Every Wave)
+### Anchor Commits (Report Net Delta Against BOTH on Every Milestone)
 - **Immediate cutover baseline:** `c9d358112929305b5b5889338c8b583fc0d437b0`
-  - `compiler/**/*.idr`: **402 files, 170,959 LOC**
+  - `compiler/**/*.idr`: **402 files, 170,959 LOC / 141,209 SLOC**
+  - `runtime/rust/**/*.rs`: **59 files, 13,795 LOC / 11,949 SLOC** (+ external LGPL-3.0 GMP)
+  - `tests/`: **5,030 files**
 - **Pre-HB2 historical baseline:** `b5e1aed4`
-  - Exposed to prevent accumulated cutover growth from hiding behind `c9d35811`.
+  - `compiler/**/*.idr`: **373 files, 162,469 LOC / 133,506 SLOC**
+  - `runtime/rust/**/*.rs`: **59 files, 13,795 LOC / 11,949 SLOC**
+  - `tests/`: **5,015 files**
+
+### Completed & Landed Baselines (Hard-Deleted From Active Checklists)
+| Milestone | Commit | Verified State Landed on `main` |
+| --- | --- | --- |
+| **Wave 1** | *git log (Wave 1)* | `CheckedRewrite` hard-deleted; `Idris.Resident` + `tests/checker-resident/` hard-deleted (preserving `Idris.Snapshot`/`CheckedWorld` & `workloads/resident_projection/`); `%macro`/`ElabReflection`/`%transform` kept, top-level `%runElab` refused; `KernelMatrix` blowup fixed; `compiler/**/*.idr` = **336f / 140,000L / 114,760S**; all Wave 1 gates exited `0` (1,820 checks, 0 failures; 2 Linux-only strict-host deferred). |
+| **Wave 2 Checkpoint #1** | `ee9a1379` | `idris-llvm-worker.ipkg` hard-deleted (`0` refs); test tree consolidated **5,030 → 1,637 files (−3,393 / −67.4%)**; `12 → 5` `SumRepr` collapse + unboxed `Either Error a` (0 heap cell / 0 `sret`) + `width == 1` forwarding + `width ≤ 4`/`≤ 32B` inline unions; `0`-tagged `2x` `Nat`/`Integer` + inline `sadd/ssub/smul.with.overflow.i64`; **0 GMP symbols** replaced by `1,372L` `0BSD` `asm!` `runtime/rust/numeric/limbs.rs` (7/12 benchmarks tied/faster than GMP) + 4-layer exhaustive `tests/runtime-limbs/exhaustive.rs` & expanded `tests/runtime-bigs/bigs.cc` (passing on both macOS `arm64` and Linux `aarch64` 16K pages with 3/3 `asm!` mutants killed); `UOp.Id` unboxed (`0` `TBig` RC checks); `CertifiedRep` bridge; ONE unified rewrite engine (`2,568L`); `UOp/ExtSym.idr` collapsed (`231L`, `14` kernel `BuiltinSym`s) + Bitcode-first `R2I\x06` FFI (87/87 catalog entries pass `sealProviders normaliseHead`, target-accurate `prim__os`, 0 `prim__*` leftovers); `compiler/**/*.idr` = **329f / 135,002L / 110,796S**; `runtime/rust/**/*.rs` = **48f / 9,173L / 7,989S** (`7,801L` core + `1,372L` `limbs.rs`). Passed `./dev build` (`489.44s`), `./dev uop-check` (`37/37`, 0 breaches), `./dev check-archive` (28 runtimes), `./dev devices`, `runtime-limbs`, `runtime-bigs`, `idris2ts tsc`, `rust2idris cargo test`. |
+| **W3.0 + Wave 2/3 Merge** | *HEAD (handoff commit)* | W3.0 licensing (`LICENSES/MIT.txt`, compound SPDX `tools/licenses.sh`, `tests/licenses/witness/runtime/Isc.cc` replacing `Mit.cc`, updated `NOTICE`/`LICENSE`/`LICENSES/THIRD-PARTY.md`/`compiler/checker/LICENSE`), verbatim MIT `bench/elaborator/{stlc,stlc5k,stlc10k,stlc_lessimpl10k}.idr`, 59-verdict `tests/checker-w3-*` hostile soundness suite, `Core/ParallelCheck.idr` relocated to `tools/idris/Core/ParallelCheck.idr` (`0BSD`), Wave 2 `#564` fixes, and Wave 3 checker transplant (`W3.1`–`W3.4c`) merged direct onto `main` — compile-green & full gate verification are Section 2 below. |
 
 ### Ratified Scope Decisions (Settled Law — Do Not Re-Litigate)
-1. **`CheckedRewrite`:** HARD-DELETED permanently. Rely strictly on Theocharis–Brady representation erasure + core algebraic rewrites.
-2. **`Idris.Resident` daemon:** HARD-DELETED permanently (along with `tests/checker-resident/`). Bazel handles incremental compilation. Preserve `Idris.Snapshot` / `CheckedWorld` cold/warm/rollback replay equivalence and the unrelated `workloads/resident_projection/` GPU workload.
-3. **`packages/idris2ts` and `PTX` (`UOp.Emit.PTX*`):** KEEP BOTH, shrink aggressively, and back PTX with a real physical CUDA/PTX runner in Wave 4.
-4. **Extreme Brooks's Limit on proofs:** Dependent types and QTT (`0` erased, `1` linear) exist to make illegal states, illegal transitions, and runtime branches unrepresentable — **NEVER** to build runtime-checked proof towers, template interpreters, or per-pass wrapper proofs that echo runtime checks.
-5. **No stringly typing (`UOp.BoundsCheck`):** A name, callee, key, or ID is an index or membership proof into its declaring table; an error is a closed sum with typed payloads; quantity `0` for every unread proof; only the proving function builds a capability; no `_` arm over a closed sum; no fallback turning a failed lookup into success. `UOp.BoundsCheck` ceilings **ONLY EVER MOVE DOWN** — never raise a ceiling.
-6. **Preserved open semantic debts (retired in Wave 4):**
-   - Eliminate all remaining `Either String` and `Maybe String` in `compiler/uop/` (`UOp/Pass`, `UOp/Emit`, `UOp/Schedule`) and `compiler/front/`.
-   - Prove semantic preservation (not only graph shape) on the unified core: `Front.Builder` meaning preservation, core rewrite soundness (including eager faults/crashes), and whole-program zero-leak memory accounting.
+1. **`CheckedRewrite`:** Hard-deleted permanently.
+2. **`Idris.Resident` daemon:** Hard-deleted permanently. Bazel handles incremental compilation.
+3. **`packages/idris2ts` and `PTX` (`UOp.Emit.PTX*`):** Keep both, shrink aggressively, back PTX with a real physical CUDA/PTX runner in Wave 4.
+4. **GMP:** Hard-deleted (`0` GMP symbols). Overflow limbs live in `0BSD` `runtime/rust/numeric/limbs.rs` backed by the 4-layer exhaustive verification suite (`tests/runtime-limbs/exhaustive.rs` + `tests/runtime-bigs/bigs.cc`). Every `asm!` / SIMD kernel MUST remain verified bit-for-bit against a minimal proven-correct scalar reference with mutant sanity checks on every supported architecture (`aarch64`, `x86_64` incl. `+bmi2,+adx`, `wasm64`).
+5. **`fearless_simd`:** Permitted ONLY if a benchmark proves a commensurate speedup over `core::arch` / LLVM autovec.
+6. **Extreme Brooks's Limit on proofs:** Dependent types and QTT (`0` erased, `1` linear) make illegal states and transitions unrepresentable — **NEVER** build runtime-checked proof towers, template interpreters, or wrapper proofs echoing runtime checks.
+7. **No stringly typing (`UOp.BoundsCheck`):** Ceilings **only ever move down**.
+8. **Preserved open semantic debts (retired in Wave 4):** Eliminate all remaining `Either String` / `Maybe String` in `compiler/uop/` and `compiler/front/`, and prove semantic preservation (including eager faults/crashes) and whole-program zero-leak memory accounting on the unified core.
 
 ### Global Anti-Cheating Laws (Automatic FAIL If Violated)
-An agent is **strictly forbidden** from gaming LOC metrics, speed benchmarks, or test gates. Any of the following automatically disqualifies a wave:
-1. **No fake LOC cuts:** Comment stripping, blank-line deletion, semicolon-packing, minifying identifiers, moving files across directories, or hiding code in generated/inline strings does NOT count. Every wave MUST report BOTH total lines AND non-blank/non-comment code lines (SLOC) AND file counts AND exported symbol counts.
-2. **No shadow routes or shims:** Replacing an architecture requires deleting the old representation, its producers, consumers, validators, helpers, obsolete proofs, and redundant tests in the **same cut**. No compatibility wrappers, feature flags, dual IR paths, or "remove later" leftovers.
+1. **No fake LOC cuts:** No comment stripping, blank-line deletion, semicolon-packing, minification, or move credit. Report BOTH total LOC and non-blank/non-comment SLOC, file counts, and exported symbol counts.
+2. **No shadow routes or shims:** Delete the replaced representation, producers, consumers, validators, helpers, obsolete proofs, and redundant tests in the **same cut**.
 3. **No escape hatches:** Zero new `believe_me`, `assert_total`, `assert_smaller`, `partial` downgrades on `%default total` modules, `Either String` / `Maybe String` regressions, or raised `UOp.BoundsCheck` ceilings.
-4. **No weakened or skipped checks:** Never delete, skip, mock, loosen tolerances on, or weaken uniqueness, ownership, totality, positivity, coverage, linkage, erasure, producer-evidence, strict-host, or contract tests. A `SKIPPED` or `UNSUPPORTED` strict-host or hardware test is a **FAIL**.
-5. **No unverified claims:** **Typechecked ≠ Built ≠ Run ≠ Self-Hosted.** Every claimed pass MUST cite exact command line, exit code `0`, wall-clock time, physical memory footprint (platform physical footprint / high-water mark), and git commit SHA.
-6. **Main-only discipline:** Work directly on `main`. No branches, worktrees, symlinks, or stray build/target/scratch files committed. Never commit failing code.
+4. **No weakened or skipped checks:** Never delete, skip, mock, loosen tolerances on, or weaken any check or contract. A `SKIPPED` or `UNSUPPORTED` strict-host or hardware test is a **FAIL**.
+5. **No unverified claims:** **Typechecked ≠ Built ≠ Run ≠ Self-Hosted.** Cite exact command, exit code `0`, wall time, physical memory footprint, and commit SHA.
+6. **Main-only discipline & privacy:** Work directly on `main`. Zero branches, worktrees, symlinks, or stray files committed. Never write personal hostnames, local filesystem paths, usernames, or private hardware details into committed files or commit messages.
 
-### Licensing & Attribution Law (Mandatory for Waves 3 & 4)
-- Clean-room implementations of standard compiler, elaborator, and ML algorithms stay under their directory's existing license (`0BSD` for `compiler/front/`, `compiler/uop/`, `runtime/rust/`, `libs/`; `BSD-3-Clause` for `compiler/checker/`).
-- Any file that ports or closely translates code from `AndrasKovacs/elaboration-zoo` (`BSD-3-Clause`), `AndrasKovacs/smalltt` (`MIT`), `tinygrad/tinygrad` (`MIT`), or `kklemon/gpucc` (`MIT`) — including the verbatim `smalltt` benchmark ports in `bench/elaborator/` — **MUST** carry an accurate line-1 `SPDX-License-Identifier:` (e.g., `MIT`, `BSD-3-Clause`, or `BSD-3-Clause AND MIT`), preserve the upstream copyright holder's notice and exact license text in the relevant directory's `LICENSE` / `LICENSES/`, and update `NOTICE` (plus `LICENSES/THIRD-PARTY.md` for anything linked into shipped compiler or program binaries).
-- Never strip, overwrite, or mislabel an upstream copyright or SPDX header as `0BSD`.
-
----
-
-## 1. Mandatory Global Must-Read Canon (Read Before First Edit in ANY Wave)
-
-### Repository Doctrine (Read in Full)
-- `AGENTS.md` — binding compiler invariants, language semantics, eager evaluation, totality/erased-premise rules, toolchain pins, static linking, Rust FFI boundary.
-- `ARCHITECTURE.md` — UOp execution contract, pure vs statement roles, demand/guard rules, Perceus/reuse/frame stack contracts, what is proved vs assumed.
-- `.claude/skills/representation-first/SKILL.md` — Edwin Brady's type-driven development, QTT, Brooks's Limit, eliminating boolean blindness.
-- `.claude/skills/testing-by-search/SKILL.md` — contract-only assertions, independent judges, mutation-resilient tests, no brittle internal snapshots.
-- `compiler/uop/checks/UOp/BoundsCheck.idr` — mechanical token ceilings and banned-pattern checker.
-
-### External Primary-Source Canon
-1. **Edwin Brady (2021)** — *Idris 2: Quantitative Type Theory in Practice*, ECOOP 2021 (`https://arxiv.org/abs/2104.00480`).
-2. **Edwin Brady, Conor McBride & James McKinna (2003)** — *Inductive Families Need Not Store Their Indices*, TYPES 2003.
-3. **Constantine Theocharis & Edwin Brady (2025)** — *Custom Representations of Inductive Families*, TFP 2025 (`https://arxiv.org/abs/2505.21225`).
-4. **Constantine Theocharis & Edwin Brady (2026)** — *Type Theory with Erasure*, FSCD 2026 (`https://arxiv.org/abs/2605.00655`).
-5. **George Hotz — CMU 10-411: Compilers for Machine Learning** (`https://10-411.com`, `geohot/syllabus.md`, Weeks 1–12: UOps/hash-consed `.uir` → memory/shapes/`AFTER` → loops/intervals → symbolic CAS → movement ops/`rangeify` → kernel fusion/fission → GPU memory hierarchies/`AxisType`/Tensor Cores → autodiff in IR → FlashAttention → end-to-end LLM training like `qwen3.uir`).
-6. **`tinygrad` Codebase** (`https://github.com/tinygrad/tinygrad`):
-   - `tinygrad/uop/ops.py` (universal `UOp`, `Ops`, `AxisType`, `PatternMatcher`, `UPat`, `graph_rewrite`)
-   - `tinygrad/uop/symbolic.py` (`vmin`/`vmax` interval algebra & divmod simplification)
-   - `tinygrad/schedule/rangeify.py` (reverse-topological `RANGE` propagation, `BUFFERIZE`, `AFTER`, automatic fusion/fission)
-   - `tinygrad/gradient.py` (reverse-mode autodiff directly on `UOp` DAGs)
-   - `tinygrad/codegen/opt/` (`heuristic.py`, `search.py` BEAM autotuner, `OptOps`: `UPCAST`/`UNROLL`/`LOCAL`/`GROUP_REDUCE`/`TC`) & `tinygrad/codegen/linearize.py`
-   - `tinygrad/renderer/{cstyle.py,ptx.py,llvmir.py}`
-7. **András Kovács — `elaboration-zoo` & `smalltt`**:
-   - `https://github.com/AndrasKovacs/elaboration-zoo` (`01-eval-closures-debruijn` through `06-first-class-poly`, especially `05-pruning` and `GluedEval`)
-   - `https://github.com/AndrasKovacs/smalltt` (flat mutable meta array, de Bruijn `Ix`/`Lvl`, fused 1-pass `rename`, `VGlue`, `approxConv`, eta-short meta solutions, meta freezing, approximate occurs check, `stlc`/`stlc5k`/`stlc10k` benchmarks)
-8. **`kklemon/gpucc`** (`https://github.com/kklemon/gpucc`) — Architecture D resident-VRAM SoA compilation (`src/gpu_lexer.cuh`, `src/gpu_struct_index.cuh`, `src/gpu_decl_pass.cuh` parallel BFS, `src/gpu_func_codegen.cuh` zero-divergence work-stealing).
-9. **Memory Management & Termination Foundations**:
-   - Alex Reinking, Ningning Xie, Leonardo de Moura & Daan Leijen (2021) — *Perceus: Garbage Free Reference Counting with Reuse*, PLDI 2021.
-   - Anton Lorenzen & Daan Leijen (2023) — *Tail Recursion Modulo Context*, PLDI 2023.
-   - Chin Soon Lee, Neil D. Jones & Amir M. Ben-Amram (2001) — *The Size-Change Principle for Program Termination*, POPL 2001.
+### Licensing & Attribution Law
+- Clean-room implementations keep their directory's license (`0BSD` for `compiler/front/`, `compiler/uop/`, `runtime/rust/`, `libs/`; `BSD-3-Clause` for `compiler/checker/`).
+- Files porting or closely translating `AndrasKovacs/elaboration-zoo` (`BSD-3-Clause`), `AndrasKovacs/smalltt` (`MIT`), `tinygrad/tinygrad` (`MIT`), or `kklemon/gpucc` (`MIT`) — plus verbatim `bench/elaborator/` (`MIT`) — **MUST** preserve line-1 `SPDX-License-Identifier:`, upstream copyright notices, `LICENSE` / `LICENSES/`, `NOTICE`, and `LICENSES/THIRD-PARTY.md`.
 
 ---
 
-## 2. WAVE 1 — Restore Full Green Baseline + First-Pass Hard Culling *(COMPLETED)*
+## 1. Mandatory Global Must-Read Canon
 
-### Objective
-Restore 100% green across the post-`c9d35811` package split while landing the ratified hard deletions (`CheckedRewrite`, `Idris.Resident` + `tests/checker-resident/`, dead checker/front/uop/runtime/package surfaces, `KernelMatrix` Peano `Nat` elimination) and keeping all live language features (`%macro`/`ElabReflection`/`%transform`, PTX, `idris2ts`) working.
-
-### Mandatory Must-Read Before Editing Wave 1
-- Global Canon (`AGENTS.md`, `ARCHITECTURE.md`, both `.claude/skills/*/SKILL.md`, `UOp/BoundsCheck.idr`).
-- All `.ipkg` manifests under `compiler/` and `libs/`.
-- `BUILD.bazel` files across the repo (zero stale or missing file refs).
-- `tools/idris/Contracts/{Check,Fixture}.idr`, `runtime/rust/Cargo.toml`, `packages/idris2ts/tsconfig.json`, `packages/rust2idris/Cargo.toml`.
-
-### Exact Scope & Deletions
-- Hard-delete `CheckedRewrite` and all its producers, consumers, proofs, and tests.
-- Hard-delete `Idris.Resident` daemon and `tests/checker-resident/` (retain `Idris.Snapshot` / `CheckedWorld` replay safety and `workloads/resident_projection/`).
-- Preserve `%macro`/`ElabReflection`/`%transform` required by `prelude`/`base` and reflection contracts while keeping top-level `%runElab` refused.
-- Eliminate compile-time blowups found during bring-up (e.g., `KernelMatrix` newtype in `libs/idris-ml-cpu/ML/UNet/Reference.idr`, dropping build time from >10m to <3s).
-- Build all 8 compiler packages, all 11 `libs/` packages, all `runtime/rust` targets (native normal/checked + `wasm64-unknown-unknown`) under `-Dwarnings`, `packages/idris2ts`, `packages/rust2idris`, and `dev`.
-
-### Strict Passing Criteria (ALL Required Before Wave 1 Commit & Push)
-- [x] `./dev compiler` exits `0` (`485.56s`, `5.78 GiB` child maxrss).
-- [x] `./dev build` exits `0` (`483.59s`, `5.80 GiB` child maxrss).
-- [x] `./dev uop-check` exits `0` (`280.72s`, `31/31` contract checks) with **0 breaches** and **0 raised ceilings**.
-- [x] `./dev check-archive` exits `0` (`20.27s`, `24` runtimes passed).
-- [x] `./dev devices` exits `0` (`284.56s`).
-- [x] `./dev test`: **0 failures across 1,820 executed checks** (`3/3` outside self-tests, `864/864` release runtime, `953/953` executed checked runtime, including `elab-reflection-try`, `checker-macro`, `checker-run-elab-refused`, `pragma-transform`, uniqueness, concurrency, big-cell, ordered-admission, `idris2ts`, `idris2ts-browser`, `wasm-library`, `packet-boundary`, `checker-closure-support`; 2 Linux-only strict-host scripts `memory-limit/run` and `strict-host/run` exit `77` on a non-Linux host with `Contracts.idr` kept fail-closed, scheduled for Linux verification in Wave 2.2).
-- [x] `./dev wasm-test` exits `0` (`510.27s`, `wasm-library/builtin` `25.23s`, Node.js Memory64 freestanding zero-imports pass).
-- [x] `tsc -p packages/idris2ts/tsconfig.json --noEmit` exits `0`.
-- [x] `cargo test --workspace --offline` in `packages/rust2idris` exits `0` (`7` crates, `0` warnings).
-- [x] `BUILD.bazel` audit: `0` missing/stale paths across all `22` `BUILD.bazel` and `4` `bazel/*.bzl` files.
-- [x] **LOC Gate:** `compiler/**/*.idr` = **140,000 LOC** (`114,760` SLOC, `336` files; ≤ 141,000 target; `−30,959` LOC vs `c9d35811`); whole-repo net diff = **−59,385 LOC** vs `c9d35811` (≤ −45,000 target) and **−47,919 LOC** vs `b5e1aed4` (< 0 target).
-- [x] **Git Hygiene Gate:** `git status` shows zero stray/target/scratch files; committed and pushed on `main`; `git rev-parse HEAD == git rev-parse origin/main`.
+- **Repository:** `AGENTS.md`, `ARCHITECTURE.md`, `.claude/skills/representation-first/SKILL.md`, `.claude/skills/testing-by-search/SKILL.md`, `compiler/uop/checks/UOp/BoundsCheck.idr`.
+- **External Primary Sources:**
+  - Brady (2021), *Idris 2: Quantitative Type Theory in Practice* (`https://arxiv.org/abs/2104.00480`).
+  - Brady, McBride & McKinna (2003), *Inductive Families Need Not Store Their Indices*.
+  - Theocharis & Brady (2025), *Custom Representations of Inductive Families* (`https://arxiv.org/abs/2505.21225`).
+  - Theocharis & Brady (2026), *Type Theory with Erasure* (`https://arxiv.org/abs/2605.00655`).
+  - Hotz, CMU 10-411 *Compilers for Machine Learning* (`https://10-411.com`, Weeks 1–12).
+  - `tinygrad` (`uop/ops.py`, `uop/symbolic.py`, `schedule/rangeify.py`, `gradient.py`, `codegen/opt/{heuristic,search}.py`, `codegen/linearize.py`, `renderer/{cstyle,ptx,llvmir}.py`).
+  - `AndrasKovacs/elaboration-zoo` (`01`–`06`, `05-pruning`, `GluedEval`) & `AndrasKovacs/smalltt` (`MetaEntry`, `Ix`/`Lvl`, fused 1-pass `rename`, `VGlue`, `approxConv`, `stlc*` benchmarks).
+  - `kklemon/gpucc` (Architecture D resident-VRAM SoA compilation).
+  - Reinking et al. (PLDI 2021, *Perceus*); Lorenzen & Leijen (PLDI 2023, *TRMC*); Lee, Jones & Ben-Amram (POPL 2001, *SCT*).
 
 ---
 
-## 3. WAVE 2 — Native Self-Host Byte-Identity (`stage 2 == stage 3`), Strict-Host Linux Proof, Structural Reunification & Test-Tree Compression
+## 2. IMMEDIATE CLOSEOUT — Drive Merged Wave 2 + Wave 3 Green & Close All Wave 2 Gates
 
-### Objective
-Achieve verified native self-hosting (`stage 2 == stage 3` byte identity) and real Linux strict-host enforcement proof, eliminate the `idris-llvm-worker` package split and repeated `linkProgram` graph re-admissions in `Inline`, attack the measured self-compile CPU hotspots, complete the **Brady data-layout grand unification** (**W2.5**: `12 → 5` `SumRepr` collapse, unboxed `Either Error a`, `0`-tagged `2x` `Nat`/`Integer` + inline overflow + pre-Perceus `SmallNat` unboxing, library-first layouts & general `CertifiedRep`), execute the **bitcode-first FFI ripper cutover** (**W2.6**: delete ~100+ `prim__*` / `BuiltinSym` / `SynthRecipe` hacks and standardize all FFI on one fluent `rustc`-certified ThinLTO bitcode boundary), shrink `packages/idris2ts` and `runtime/rust`, and collapse ~3,354 tiny single-case test files without losing a single assertion.
+### Known Integration Follow-Ups on `main` (Verify First)
+1. **Cross-repo Wave 3 checker callers (if not already landed in the handoff commit):**
+   - `compiler/checker/src/Core/Context.idr`: ensure `setMetaRigCtxt` exists alongside `setMetaInvertibleCtxt` (used by `TTImp/Elab/ImplicitBind.idr:311`).
+   - `compiler/checker/src/Libraries/Data/VarSet/Core.idr:23,31`: update `MkVar {varIdx} _` if `Core/Covered.idr` is retained.
+   - `compiler/checker/src/Idris/Snapshot.idr:343-351` (`reportGoals`), `compiler/checker/src/Idris/Elab/Interface.idr:152`, and `compiler/front/src/Front/Lower*.idr` W3 caller sites.
+   - Any remaining incomplete piece of `W3.1a/b` (`Core/Meta/{Store,Undo,Frontier}.idr`, `Core/Context*`, `Core/TTC.idr`, `Core/Trace.idr`, `Libraries/Data/NatSet.idr`, `idris-llvm-checker.ipkg`), `W3.2a/b` / `W3.3b` (`Core/Unify.idr`, `Core/UnifyState.idr`, `Core/LinearCheck.idr`), or `Bucket 5` (`limbs.rs` `#[inline(never)]` + `crash-library-at-caller` col `25`/`32`).
+2. **Three non-`libs/idris-array/` one-liners from Bucket 6:**
+   - `compiler/uop/pipeline/UOp/Pass/Layout/Representation.idr:30-33`: restore `[<n] => case checkIndex n k of Just i => index1 rows i; Nothing => SM.lookup k other` (only `Ext1` match in `compiler/`).
+   - `tests/packet-boundary/A/src/Sequence.idr:60-64`: fix `MkPacketRep` `toRep`/`fromTo` `{0 k : Nat}` constraint after inductive `Extents` restore.
+   - `compiler/front/src/Front/Lower/SumType.idr:997`: fix `dependent field in constructor Prelude.Basics.(::)` hit by `tests/traversal-at-a-monoid-indexed-by-a-runtime-value`.
+3. **Verify all 6 prior `./dev test` buckets resolved:**
+   - Bucket 1: LLVM 24 GEP `emitBigIntConst` + `RtStrScalarAt` / `RtExit` / `RtBigCmp` / 7 slow big ops (`34` tests).
+   - Bucket 2: `SmallNat` Gate 4 `promoteSelfBigLoopST` + `fitsI64Bounds` + `CastBitcast` + `pruneFix` + `rNonBig` (`31` tests).
+   - Bucket 3: `UOp/Arena/Typing.idr` `checkPrefixes` (`Buffer`/`Shard`, `6` tests + `idris2ts{,-browser}`).
+   - Bucket 4: `UOp/Rust.idr` `MatchCpuProfile` cross-target `--emit=llvm` (`builder-across-framed-calls`).
+   - Bucket 5: `limbs.rs`/`big.rs` `#[inline(never)]` fixing `integer-bits` 64B `RawVecInner::reserve` stack limit + `crash-library-at-caller` col `25`/`32`.
+   - Bucket 6: `libs/idris-array/` inductive `Extents`/`Index` (`38` tests).
+4. **Emit side-cleanup (optional, low priority):** Verify `emitBigIntConst` handles `CBig >= 2^62` in both instruction and static-global contexts across `arm64`, `x86_64`, and `wasm64`.
 
-### Mandatory Must-Read Before Editing Wave 2
-- **External:**
-  - Reinking et al., *Perceus: Garbage Free Reference Counting with Reuse* (PLDI 2021) — ownership, borrow inference, drop specialization, reuse credits.
-  - Lorenzen & Leijen, *Tail Recursion Modulo Context* (PLDI 2023) — destination-passing loops.
-  - Brady, *Idris 2: QTT in Practice* (ECOOP 2021, `arXiv:2104.00480` §§7–8) — self-hosting methodology.
-- **Internal:**
-  - `tools/self.sh` and `tools/compile.sh`
-  - `compiler/uop/pipeline/UOp/Pass/{Perceus,ExpandReuse,Destination,Borrow,Inline,Tail,FrameCycles,FrameCredits}.idr`
-  - `compiler/uop/pipeline/UOp/Pass/Inline/` (especially `linkProgram` call sites and `Inline.Workers` / `Inline.Specialize`)
-  - `compiler/front/idris-llvm-worker.ipkg`, `compiler/front/idris-llvm-front.ipkg`, `compiler/front/src/Front/Lower/{RelParam,Call,SumType,State}.idr`
-  - `compiler/checker/src/Core/Termination/SizeChange.idr` (prior `connect` uniqueness failure site)
-  - `tools/idris/Contracts/{Check,Fixture}.idr`
-  - `runtime/rust/` (all 5 crates: `idris-rt`, `entry`, `shard`, `reactor`, `reactor/native`) and `packages/idris2ts/src/`
-  - `runtime/rust/word.rs`, `runtime/rust/numeric.rs`, `runtime/rust/numeric/{arithmetic,gmp}.rs`, `runtime/rust/wasm/integer.rs`, `compiler/uop/emit/UOp/Emit/LLVM/{ScalarOps,RcFast,MemoStr}.idr`, `LICENSES/THIRD-PARTY.md`
-  - `compiler/uop/kernel/UOp/{ExtSym,Id}.idr`, `compiler/front/src/Front/{Prims/Hooks,Builder,Lower/SumType}.idr`, `compiler/uop/pipeline/UOp/Pass/Layout*.idr`, `libs/idris-array/{Array/Core,Linear/Packed}.idr`, `packages/rust2idris/`
-
-### Exact Cutovers
-- **W2.1 — Native Self-Hosting (`./dev self`):**
-  - Run `./dev self` from Wave 1 green. Diagnose and fix every failing declaration or transformation from first principles (starting with `Core.Termination.SizeChange.connect` / Perceus disjoint nested projection transfer if still triggered) with ZERO weakening of uniqueness, ownership, totality, linkage, erasure, or producer-evidence rules.
-  - Verify exact byte identity across Stage 2 and Stage 3 outputs AND Stage 3 client build + execution.
-- **W2.2 — Real Linux Strict-Host Qualification:**
-  - Execute the strict-host suite on a supported 64-bit Linux host with real `vm.overcommit_memory=2` and tight `ulimit -v`, verifying every exit code in the Unix exit table (`0`, `n`, `1`, `111` OOM, `126`, `SIGABRT`) and stderr format `<program>: fatal: <cause>`. Zero skipped or unsupported cases allowed.
-- **W2.3 — Profile-Driven Self-Compile Acceleration & Package Reunification:**
-  - Capture a fresh uncontended phase-timing profile of `./dev self` before editing (establishing fresh baselines for the prior diagnostic hotspots: Frontend specialization ~373s, Inline/Transitions/Columns ~315s, Rewrite/CAF/StrWriter ~297s).
-  - Delete `compiler/front/idris-llvm-worker.ipkg` and unify `worker` + `front` (eliminating cross-package shims and redundant serialization/request views).
-  - Eliminate repeated full-graph `linkProgram` re-admission during `Inline` rounds: changed bodies invalidate ONLY dependent rows; unchanged lawful rows retain their verified `CheckedBody` without re-verification.
-  - Eliminate measured quadratic allocations/traversals in `Front/Lower/{RelParam,Call,SumType,State}.idr` and `UOp/Pass/Tail.idr`.
-- **W2.4 — Test-Tree Consolidation + `packages/idris2ts` & `runtime/rust` Shrink:**
-  - Collapse ~3,354 tiny single-case test directories/files into structured `cases.tsv` / inline-directive suites driven by `Contracts/{Check,Fixture}.idr`, preserving **100% of test cases and independent judges**.
-  - Shrink `packages/idris2ts` and `runtime/rust` (`9,991` LOC → `≤ 8,500` LOC) by eliminating duplicated codecs, dead runtime helpers, and boilerplate while preserving every native, Wasm64, shard, and reactor contract.
-- **W2.5 — Brady Grand Unification: Library-First Data Layouts & `12 → 5` `SumRepr` Collapse:**
-  - **Data-layout compiler collapse (`UOp/Pass/Layout*.idr` + emitters):** Collapse the 12 ad-hoc `SumRepr` constructors (`SLZeroWord`..`SLTagged`) into **5 orthogonal physical layouts** (`Zero`, `ScalarBits width desc` — Mojo-style pure `enum`/bit-packed numeric register with zero RC, `InlineUnion tagMode slots` — Mojo-style data-carrying `union` value struct with per-slot ownership, `NullablePtr atomCtor limit payload`, `HeapCell hasTag ctors`), unboxing **`Either Error a`** even when `Left`/`Right` have distinct LLVM keys (`Check a`, `Core a`), guaranteeing `width == 1` unboxed forwarding, and bumping inline value structs to `width ≤ 4` / `≤ 32B`.
-  - **Machine-friendly `Nat`/`Integer`:** Flip tag polarity to `0 = small (2x)`, `1 = heap ptr | 1` in `runtime/rust/word.rs` plus LLVM/Wasm emitters (`0` is `0x0`, `add`/`sub` drop `- 1`, `mul` drops `| 1`, `neg` is `0 - a`, dual-small check is `(a | b) & 1 == 0`, keeping `Nat` and `Integer` unified so `natToInteger` remains `OpIdentity`). Inline LLVM overflow-checked fast paths (`llvm.sadd.with.overflow.i64` / `ssub` / `smul` / `icmp` / `pred`) branching to `#[cold]` slow paths. Add a **pre-Perceus static `SmallNat`/`SmallInt` → raw `TInt W64` unboxing pass** (`managedSlot = False`, `0` `emitOnHeapBig` RC branches on bounded constants, `Fin`, `*.length`, and `Nat` fuel loops). Place overflow limbs behind the single clean bitcode limb boundary, benchmarking promoted `0BSD` 64-bit `u128` Knuth-D + Karatsuba Rust limbs against GMP on `runtime-bigs`, `big-past-gmp`, and `pidigits` (retiring LGPL-3.0 GMP unless a measured benchmark requires keeping GMP isolated strictly behind that single limb boundary).
-  - **Library-first data structures (the Brady rule):**
-    - `UOp.Id` / `Bound`: back ordinals with unboxed `Bits32`/`Int` instead of `Nat` (`TBig`) — eliminating tag/RC overhead across all compiler functions.
-    - `Linear.Packed` / `ByteSlice`: first-class unboxed 24B zero-copy slice (`buf + off + len` + erased bounds proof).
-    - `Array.Core.{Extents,Index}`: flat rank-specialized unboxed tuples (`Ext0..Ext4` / `Idx0..Idx4` of raw `Int64`, `Array` fallback for rank > 4) behind the same dependent API.
-    - Cache-friendly `Linear.ST` open-addressed hash tables and flat maps in `libs/idris-array/` for hot compiler and client lookups instead of pointer-chasing RB-trees.
-    - Generalize hardcoded `CertifiedSequence` (`Front/Lower/SumType.idr`) into one general Theocharis–Brady **`CertifiedRep`** bridge (certified once in `CheckedWorld`) so libraries define custom carriers (`Vect n a <-> Array [<n] a`, `Packet <-> List`, `SmallNat`, etc.) with zero compiler hardcoding.
-- **W2.6 — Bitcode-First FFI Ripper Cutover (Delete `prim__*` Hacks & Unify All FFI on One Fluent Bitcode Boundary):**
-  - **Standardize on ONE fluent `rustc`-certified ThinLTO bitcode FFI boundary** (extending `packages/rust2idris` / `RustImports.toml` / `emitRust` to support sync and async, borrowed slices and owned buffers, handles, direct file/crate imports, and both native ThinLTO bitcode and freestanding Wasm64 bitcode).
-  - **Hard-delete ~100+ ad-hoc compiler primitive hacks:** collapse `UOp/ExtSym.idr` from 123 hardcoded `BuiltinSym`s (851 LOC) down to the tiny true compiler-kernel core (≤ 20 symbols: allocation, Perceus RC, LIFO frames, panic/exit, core memory/wire primitives). Push all OS/POSIX/File/Dir/Env/Term/Clock/Pipe/Handle/Info (including `prim__os`, fixing the hardcoded `"darwin"` bug on Linux automatically), `Hash.KT128`, `Data.Buffer` IO, and string search/format/builder primitives (`isPrefixOf`, `isSuffixOf`, `strCharAt`, `unlines`, `joinBy`, `fastConcat`, `unpack`) straight into ThinLTO bitcode. Hard-delete the corresponding 366-LOC hook table in `Front/Prims/Hooks.idr`, `Front/Lower/Hooks/*`, and hand-synthesized UOp loop `SynthRecipe`s in `Front/Builder.idr`.
-  - Zero dual FFI paths or compatibility shims left behind.
-
-### Strict Passing Criteria (ALL Required Before Wave 2 Commit & Push)
-- [ ] **`./dev self` Byte-Identity Receipt:** Exits `0` with recorded SHA-256 digests proving **exact byte identity** between Stage 2 and Stage 3 for:
-  1. The `idris-llvm` native executable,
-  2. The serialized compiler request / `.uirm`,
-  3. The compiler build tree,
-  4. Every installed package `.ttc`/archive artifact,
-  5. Plus Stage 3 compiling and running a fresh client program (`rc=0`, verified output).
-- [ ] **Linux Strict-Host Receipt:** Raw execution log on a supported Linux host showing `sysctl vm.overcommit_memory` = `2`, active `ulimit -v`, all exit-table cases executed and passing, **0 skipped / 0 unsupported**.
-- [ ] **Full Gate Suite Green:** `./dev build`, `./dev uop-check`, `./dev check-archive`, `./dev devices`, `./dev test`, `./dev wasm-test`, `idris2ts`, `rust2idris` ALL exit `0`.
-- [ ] **Compile-Time Speedup Gate:** Fresh `./dev self` wall-clock time improves by **≥ 2.0×** vs the Wave 1 fresh self-host baseline (or vs first green Stage 2 build), with measured zero full-graph `linkProgram` re-scans on unchanged bodies in `Inline`.
-- [ ] **Zero-Assertion-Loss Test Consolidation Gate:**
-  - Recorded exact count of individual test assertions executed AFTER consolidation **≥** exact count executed BEFORE consolidation.
-  - **Mutation proof:** Inject at least 5 targeted compiler/runtime defects (e.g., wrong exit code, wrong arithmetic width, missing drop, uniqueness violation, Wasm import leak) and confirm the consolidated suite catches and fails every single one.
-- [ ] **LOC & File-Count Gate:**
-  - `compiler/**/*.idr` ≤ **125,000 LOC** (≥ 26.8% reduction vs `c9d35811`, measured in BOTH total LOC and SLOC).
-  - `idris-llvm-worker.ipkg` deleted (`0` references anywhere in repo).
-  - `runtime/rust/**/*.rs` ≤ **8,500 LOC** (native + wasm64 clean under `-Dwarnings`).
-  - Test file count reduced by **≥ 2,500 files**.
-- [ ] **W2.5 Brady Data-Layout Grand Unification Gate (Mandatory Before Wave 3):**
-  - `SumRepr` ≤ **5** orthogonal constructors; `Either Error a` unboxed in emitted LLVM IR even across distinct `Left`/`Right` keys; `width == 1` unboxed forwarding & `width ≤ 4` / `≤ 32B` inline value structs; `UOp.Id` unboxed (`0` `TBig` RC checks on IDs).
-  - Emitted LLVM IR verified to inline `0`-tagged small-int overflow ops (`sadd.with.overflow.i64`, `(a | b) & 1 == 0`) AND unbox proven-bounded `Nat` fuel/length loops to raw `i64` with `0` `emitOnHeapBig` RC branches.
-  - All numeric/bignum suites (`runtime-bigs`, `big-past-gmp`, `crash-integer-shift-huge`, `wasm-test`, and `pidigits`/arithmetic contracts) pass 100% on both checked and release runtimes; GMP benchmarked head-to-head against promoted `0BSD` pure-Rust limbs and either hard-deleted (`0` GMP symbols, `LICENSES/THIRD-PARTY.md` updated to 100% permissive) OR isolated strictly behind the single bitcode limb boundary with recorded benchmark evidence.
-  - General `CertifiedRep` bridge replaces hardcoded `CertifiedSequence` with library-backed proofs/examples (`Vect n a <-> Array [<n] a`, `Packet <-> List`).
-- [ ] **W2.6 Bitcode-First FFI Ripper Gate (Mandatory Before Wave 3):**
-  - `compiler/uop/kernel/UOp/ExtSym.idr` ≤ **250 LOC** (≤ **20** true kernel `BuiltinSym`s).
-  - `Front/Prims/Hooks.idr` & `Front/Lower/Hooks/*` `prim__*` intercepts and `Front/Builder.idr` hand-synthesized OS/string/hash `SynthRecipe` loops hard-deleted (zero dual FFI paths or shims).
-  - `System.*`, `Hash.KT128`, `Data.Buffer` IO, string search/format/builder primitives, and user crates unified on the single fluent `rustc`-certified ThinLTO bitcode FFI boundary (native + freestanding Wasm64).
-  - `prim__os` returns true target OS on both macOS and Linux (no hardcoded `"darwin"`).
-- [ ] Committed & pushed to `origin/main` with `HEAD == origin/main`.
+### Hard Exit Gates for Section 2 (ALL Required)
+- [ ] `compiler/checker/idris-llvm-checker.ipkg` and full `./dev build` exit `0`.
+- [ ] `./dev uop-check` exits `0` (**0 breaches**, **0 raised ceilings**).
+- [ ] `./dev check-archive` exits `0` (all runtimes).
+- [ ] `./dev devices` exits `0`.
+- [ ] `./dev test` exits `0` (**100% pass**, checked + release runtimes, 0 unexpected failures/unsupported/timeouts, including `runtime-limbs/builtin` exhaustive + expanded `runtime-bigs/builtin`).
+- [ ] `./dev wasm-test` exits `0`.
+- [ ] `tsc -p packages/idris2ts/tsconfig.json --noEmit` exits `0`.
+- [ ] `cargo test --workspace --offline` in `packages/rust2idris` exits `0`.
+- [ ] `sh tools/licenses.sh`, `sh tests/licenses/run`, and `BUILD.bazel` audit (0 stale/missing paths) ALL exit `0`.
+- [ ] **7/7 W2.5/W2.6 LLVM IR Receipts PASS** (re-verify Gate 4: `sumTo (length s) 0` & `finLoop` emit `0` `emitOnHeapBig` / RC / tag checks inside the loop; `0` GMP symbols; `0` `prim__*` leftovers; target-accurate `prim__os`).
+- [ ] **5-Defect Mutation Proof PASS:** Sequentially inject & confirm the consolidated suite catches (1) wrong exit code, (2) wrong arithmetic width, (3) missing drop, (4) uniqueness violation, (5) Wasm import leak; cleanly revert (`0`-byte `git diff`) and re-verify `5/5` PASS.
+- [ ] **`./dev self` Byte-Identity & Speedup Receipt:** Uncontended `./dev self` exits `0` with recorded SHA-256 **`stage 2 == stage 3` exact byte identity** across (a) native `idris-llvm` executable, (b) serialized `.uirm`/request, (c) compiler build tree, (d) every installed package `.ttc`/archive artifact, and (e) Stage 3 fresh client compile & run (`rc=0`, verified stdout). Speedup **≥ 2.0×** vs Wave 1 baseline with `0` unchanged-body `Inline` `linkProgram` re-scans.
+- [ ] **Real 64-Bit Linux Strict-Host Receipt:** Raw log with `sysctl vm.overcommit_memory = 2`, active `ulimit -v`, cgroup `64 MiB`, all 18/19 exit-table cases passing (**0 failed / 0 skipped / 0 unsupported**), plus `tests/runtime-limbs/exhaustive.rs` + 3/3 mutants on Linux `aarch64` (already passed once on `ee9a1379`; re-verify final SHA) **and** Linux `x86_64` (`-C target-feature=+bmi2,+adx` and baseline).
+- [ ] Committed & pushed to `origin/main` (`HEAD == origin/main`).
 
 ---
 
-## 4. WAVE 3 — The `elaboration-zoo` / `smalltt` Checker Transplant
+## 3. WAVE 3 — Finish `elaboration-zoo` / `smalltt` Performance, Soundness & `≤ 40k` Checker Shrink
 
-### Objective
-Eliminate the 1–2 order-of-magnitude architectural tax inherited from stock Idris 2 in `compiler/checker/src/` (currently 56,578 LOC) by transplanting the core representations of András Kovács's `elaboration-zoo` and `smalltt` while preserving 100% of Idris 2's QTT linearity, erasure, inductive families, dependent pattern matching, totality/SCT, positivity, coverage, interfaces, auto search, and `%macro`/`%transform` semantics.
-
-### Mandatory Must-Read Before Editing Wave 3
-- **External (READ THE ACTUAL CODE, NOT SUMMARIES):**
-  - `AndrasKovacs/elaboration-zoo`: `01-eval-closures-debruijn`, `02-typecheck-closures-debruijn`, `03-holes`, `04-implicit-args`, `05-pruning` (`PartialRenaming`, `invert`, `pruneVFlex`, `VFlex`/`VRigid`), `06-first-class-poly`, `GluedEval`.
-  - `AndrasKovacs/smalltt`: flat mutable `MetaEntry` array, de Bruijn `Ix`/`Lvl`, fused 1-pass `rename`, recursive `VGlue`, `approxConv`, eta-short meta solutions, meta freezing, approximate occurs check, and `benchmarks/{stlc,stlc5k,stlc10k,stlcLessImpl10k}`.
-  - Brady (ECOOP 2021, `arXiv:2104.00480` §§2–3) + Theocharis & Brady (`arXiv:2505.21225`, `arXiv:2605.00655`).
-- **Internal (READ EVERY LINE OF THESE HOT PATHS):**
-  - `compiler/checker/src/Core/TT/{Term,Var,Binder,Stored}.idr`
-  - `compiler/checker/src/Core/{Env,Value,Evaluation,Core}.idr`
-  - `compiler/checker/src/Core/Normalise/{Eval,Quote,Convert,Run}.idr` and `Core/Normalise.idr`
-  - `compiler/checker/src/Core/{Context,Context/Context,UnifyState,Unify,LinearCheck,AutoSearch}.idr`
-  - `compiler/checker/src/TTImp/Elab/{Check,App,Term,Delayed,Ambiguity,Binders,Case,ImplicitBind}.idr`
-
-### Exact Cutovers
-- **W3.1 — Flat `WorldArray MetaEntry` Store + Undo Trail (Kill `GlobalDef` Metas):**
-  - Move open and solved inference metavariables out of `defs.gamma` (`17-field GlobalDef` + `resolvedAs : NameMap Int` + 3 `UState` `IntMap`s) into a dedicated dense `WorldArray MetaEntry` (`Unsolved MetaType | Solved ClosedTerm (Maybe ClosedNF)`) indexed by unboxed `Int`.
-  - Replace `Ctxt` `staging : IntMap` hijacking for speculative meta solves with a compact undo trail (stopping permanent `ClaimedFor` slot leaks on rollback).
-  - Reading a solved meta reads its cached `ClosedNF` in O(1) directly — deleting the `PMDef` lambda-peeling indirection (`evalMeta -> evalRef -> refDecision -> evalBody -> walkTree`).
-- **W3.2 — Boundary QTT Admission & Targeted Frontier Invalidation:**
-  - Eliminate per-meta `transact` (`branch`/`commit`) + full bidirectional `checkSolutionQTT` + global `defs.frontiers := IntMap.empty` wipe on every intermediate `0`/`ω` implicit solve in `Core/Unify.idr` (`admitAndCommit`).
-  - Enforce fail-closed QTT linearity/erasure checking once at declaration/finalization boundaries and on linear (`1`) bindings, with dependency-scoped frontier invalidation.
-- **W3.3 — Unboxed `Int` De Bruijn Levels in `NF` + Fused Single-Pass `rename` + Full `05-pruning`:**
-  - Switch `NF` bound variables to unboxed `Int` de Bruijn levels (keeping static scope safety via erased `0` witnesses) and `Term` local indices to `Int`.
-  - Replace `ScopeBounds` + `materializeAndUnify` (quote → `refsToLocals` → re-`nf`) and `unifyHole`'s 6+ passes with a single fused `rename : PartialRenaming -> NF -> Term` performing scope check, approximate+exact occurs check, Miller-pattern inversion, eta-shortening, and full `05-pruning` (including `Lam`/`Pi` locals and nonlinear spine args, not just `PVar`s!).
-  - Eliminate O(|tm|) full-AST traversal copies in `embedTerm` / `compatTerm`.
-- **W3.4 — Recursive Memoized `VGlue` + Pure Inner NbE Fast Path + Zero-Churn `inScope`:**
-  - Replace top-level unmemoized `Glued` + two-pass `ReturnsReducing`/`ReturnsEvery` + `speculate`-in-`unifyClosureB` with recursive memoized `VGlue` + optimistic structural `approxConv` before unfolding.
-  - Factor infallible WHNF evaluation and conversion out of `Core = PrimIO (Either Error a)` (no per-node `Either` check or `get Ctxt` `IORef` load on the hot path).
-  - Skip `inScope` `IORef EState` allocation and `normaliseHoles`/`shrink` round-trips whenever `boundNames` and `toBind` are empty.
-- **W3.5 — Strip Non-Batch Checker Deadwood:**
-  - Delete undeclared `Core/ParallelCheck.idr` (312L) and all dead REPL/IDE/interactive hooks, unused pretty-printing/doc scaffolding, and obsolete unification/normalization code replaced by W3.1–W3.4.
+### Remaining Work
+- **W3.5 Structural Shrink to `≤ 40,000 LOC` (`compiler/checker/**/*.idr`, incl. `known/`):**
+  - Absorb `Idris/REPL/{Opts,Common}.idr` (`-2f, -230L` in `checker`, stripping `139` dead `import Idris.REPL.*` + `{auto o : Ref ROpts REPLOpts}` lines across 30 checker files + `Front/Main.idr` + `UOp/Schedule/Contraction.idr`).
+  - Cull 0-caller dead modules (`Core/CompileExpr.idr`, `Core/Options/Log.idr`, dead `Core/Directory.idr` defs).
+  - `knowngen` O(1) vector projection (`~-950L` across `Known`/`Reserved`/`Pragma`).
+  - Unindexed `Core/TT/Stored` + combinator `TTC`/`Binary` codecs (`~-2,073L`).
+  - Remove dead `RunTime` phase in `CaseBuilder` (`~-641L`).
+  - Merge 16 0-external-caller `TTImp` satellites (`ElabCtx`/`ElabRefs`, `~-3,654L`) and 15 0-external-caller `Libraries/*` + `Algebra/*` satellites (keeping all 10 `Front`-imported `Libraries.*` modules intact).
+- **Soundness Fixture & Bug Fixes:**
+  - Fix `#13 qtt-0-auto-search-erased-ok` syntax typo (`{0 auto w : Witness}` → `{auto 0 w : Witness}`).
+  - Verify `#12 qtt-0-leak-via-auto-search` is **refused** (closed by `AutoSearch.localCandidates` multiplicity check + W3.2a `admitAndCommit`).
+  - Verify `#7 qtt-1-consistent-case-ok` is **accepted** (`False => S (consume tok)` inside `case id b`).
+  - Align the 8 diagnostic-substring expectations (`#3`, `#15`, `#16`, `#20`, `#27`, `#33`, `occurs-escape-refused`, `elab-op-refused`) without weakening any refusal.
 
 ### Strict Passing Criteria (ALL Required Before Wave 3 Commit & Push)
-- [ ] **Kovács Benchmark Suite Committed (`bench/elaborator/`) & Verified (Verbatim Idris 2 Ports of `smalltt` Benchmarks):**
-  - `stlc`: typechecks in **≤ 0.15s** (stock Idris 2 reference: 1.18s).
-  - `stlc5k`: typechecks in **≤ 1.50s** (stock Idris 2 reference: 43.70s — **≥ 25× faster**).
-  - `stlc10k`: typechecks in **≤ 3.50s** (stock Idris 2 reference: 129.64s — **≥ 35× faster**).
-  - `stlcLessImpl10k`: typechecks in **≤ 2.50s** (stock Idris 2 reference: 52.03s — **≥ 20× faster**).
-  - **Asymptotic Scaling Law:** `t(stlc10k) / t(stlc5k) ≤ 2.4` (proving near-linear scaling, no hidden quadratic meta/env blowup).
-- [ ] **Hostile Soundness Negative Suite (Zero False Accepts):**
-  - Every negative case MUST fail typechecking with its exact structured error:
-    - Quantity-`1` variable used `0` times or `2` times (including through postponed metas & case blocks).
-    - Quantity-`0` erased argument leaked into a runtime (`1`/`ω`) position via meta solution.
-    - Cyclic meta occurs-check under nested `Pi`/`Lam` binders (both rigid and flexible cycles).
-    - Escaping local variable inside a pruned meta solution under `Lam`/`Pi`.
-    - Non-strictly-positive datatype, non-terminating SCT cycle, incomplete coverage, and `%runElab` refusal.
-- [ ] **Self-Host Checker Speed & Memory Gate:**
-  - Full Stage 2 typecheck of `idris-llvm-checker` runs **≥ 3.0× faster** (wall-clock) than Wave 2 baseline, with strictly lower peak physical memory footprint.
-- [ ] **Zero-Regression Full Gate Suite:**
-  - `./dev self` exits `0` with verified SHA-256 **`stage 2 == stage 3` byte identity** + Stage 3 client run.
-  - `./dev build`, `./dev uop-check`, `./dev check-archive`, `./dev devices`, `./dev test`, `./dev wasm-test` ALL exit `0`.
-- [ ] **LOC Gate:**
-  - `compiler/checker/**/*.idr` ≤ **40,000 LOC** (≥ −16,500 LOC vs Wave 1's 56,578 LOC, measured in both total LOC and SLOC).
-  - `compiler/**/*.idr` ≤ **105,000 LOC** (≥ 38.6% reduction vs `c9d35811`).
-- [ ] **Licensing & Attribution Gate:** Accurate line-1 `SPDX-License-Identifier:` headers and upstream copyright notices on all ported/translated files, `bench/elaborator/LICENSE` (MIT text for `smalltt` benchmark ports), and updated `NOTICE` and `LICENSES/THIRD-PARTY.md` entries for any `elaboration-zoo` (`BSD-3-Clause`) or `smalltt` (`MIT`) derived code.
-- [ ] Committed & pushed to `origin/main` with `HEAD == origin/main`.
+- [ ] **Kovács `bench/elaborator/` Suite (`rc=0` on all 4):**
+  - `stlc.idr` **≤ 0.15s** (stock Idris 2: `1.18s`; Wave 2 baseline: `1.70s` `rc=3`).
+  - `stlc5k.idr` **≤ 1.50s** (stock: `43.70s`; Wave 2 baseline: `38.60s` `rc=3`).
+  - `stlc10k.idr` **≤ 3.50s** (stock: `129.64s`; Wave 2 baseline: `>60s` timeout).
+  - `stlc_lessimpl10k.idr` **≤ 2.50s** (stock: `52.03s`; Wave 2 baseline: `48.55s` `rc=3`).
+  - **Scaling law:** `t(stlc10k) / t(stlc5k) ≤ 2.4`.
+- [ ] **59-Verdict Hostile Soundness Suite (`tests/checker-w3-*`):** **59/59** exact match (38 hostile negatives refused with exact typed error + 21 positive twins accepted & executed) + 5-mutant check catching regressions.
+- [ ] **Stage 2 Checker Speed & Memory:** Full Stage 2 typecheck of `idris-llvm-checker` **≥ 3.0× faster** than Wave 2 baseline, strictly lower peak physical memory footprint.
+- [ ] **LOC Gate:** `compiler/checker/**/*.idr` **≤ 40,000 LOC** (both total LOC and SLOC, vs Wave 2 `56,451L`); `compiler/**/*.idr` **≤ 105,000 LOC**.
+- [ ] **Zero-Regression Gates:** `./dev self` (`stage 2 == stage 3`), `./dev build`, `./dev uop-check`, `./dev check-archive`, `./dev devices`, `./dev test`, `./dev wasm-test`, `sh tools/licenses.sh` ALL exit `0`.
+- [ ] Committed & pushed to `origin/main` (`HEAD == origin/main`).
 
 ---
 
-## 5. WAVE 4 — Hotz 10-411 / `tinygrad` Single-UOp Collapse + Full ML Compiler (`rangeify`, Auto-Fusion, Autograd, FlashAttention) + Resident `gpucc` GPU Middle-End
+## 4. WAVE 4 — Hotz 10-411 / `tinygrad` Single-UOp Collapse + ML Compiler + Resident `gpucc` + All-In Bazel & BLAKE3 Unification
 
 ### Objective
-Finish the Hotz–Brady synthesis completely: collapse our bloated 63,388-LOC `compiler/uop/` stack down to **≤ 28,000 LOC** by unifying around ONE flat SoA `UOp` IR + ONE `PatternMatcher`/`GraphRewrite` engine, take our ML compiler from 10-411 Week 3.5 to **Week 12** (`rangeify`, 6 movement ops, automatic fusion/fission, `AxisType` + BEAM/linearizer, `UOp.Gradient` autodiff, FlashAttention, end-to-end LLM training on physical Metal & PTX), and upgrade `GpuBatch` from a 3-process `x + 0` toy into a **resident zero-copy `gpucc` GPU middle-end** that genuinely beats CPU wall time across the 76k-function self-compile graph.
-
-### Mandatory Must-Read Before Editing Wave 4
-- **External (READ THE ACTUAL SOURCE & SYLLABUS):**
-  - George Hotz, CMU 10-411 (`https://10-411.com`, `geohot/syllabus.md`, Weeks 1–12 + `.uir` / `qwen3.uir`).
-  - `tinygrad` (`https://github.com/tinygrad/tinygrad`): `uop/ops.py`, `uop/symbolic.py`, `schedule/rangeify.py`, `gradient.py`, `codegen/opt/{heuristic,search,postrange}.py`, `codegen/linearize.py`, `renderer/{cstyle,ptx,llvmir}.py`.
-  - `kklemon/gpucc` (`https://github.com/kklemon/gpucc`): Architecture D resident-VRAM SoA arenas, parallel BFS, stream compaction, zero-divergence GPU pass design.
-  - Theocharis & Brady (`arXiv:2505.21225`, `arXiv:2605.00655`).
-- **Internal:**
-  - `ARCHITECTURE.md`
-  - `compiler/uop/kernel/UOp/{Op,Typed,Value,Arena,Arena/Edit,TargetProofs}.idr`
-  - `compiler/uop/pipeline/UOp/Pass/{Pipeline,Body,Rewrite,Rewrite/Body,ArraysFuse,Perceus,ExpandReuse,Destination}.idr`
-  - `compiler/uop/pipeline/UOp/Schedule/{Spec,Apply}.idr` and `compiler/uop/emit/UOp/Schedule/{Legality,Search,Contraction,Physical}.idr`
-  - `compiler/uop/device/UOp/{Proof/TensorCore,Emit/GpuCommon,Emit/GpuBatch,Emit/Metal,Emit/PTX}.idr`
-  - `libs/idris-array-device/Array/Device.idr`, `libs/idris-ml-metal/ML/UNet/Metal.idr`, `packages/device-hosts/Ml/{Runner.mm,MetalSession.mm,Plan.cc}`
+Collapse `compiler/uop/` to **≤ 28,000 LOC** around ONE flat SoA `UOp` IR + ONE declarative `PatternMatcher`/`GraphRewrite` engine, complete Hotz 10-411 Weeks 6–12 (`rangeify`, auto-fusion, `AxisType`/BEAM, `UOp.Gradient`, FlashAttention, end-to-end LLM training on physical Metal & PTX), upgrade `GpuBatch` to a resident zero-copy `gpucc` GPU middle-end (`≥ 3×` CPU, bit-exact), **and execute W4.5 All-In Bazel + BLAKE3 Single-Graph Unification**.
 
 ### Exact Cutovers
-- **W4.1 — Single Canonical Flat SoA `UOp` IR (Kill Dual-IR + Proof-Tower Ceremony):**
-  - Delete `UOp.Typed`'s duplicate AST and all per-pass proof-wrapper towers (`Revision`, `MemoryPath`, `DirectReceipt`, `Change`, `Settled`) that merely echo runtime checks without preventing a distinct illegal state (strict Brooks's Limit).
-  - Unify on ONE flat dense SoA `UOp` representation (`opTag`, `tyCode`, `phase`, `vmin`/`vmax` interval bounds, `src` edges, `imm64`, `rgnId`, `fnId`) with ONE fast admission verifier and ONE incremental body verifier.
-  - Retain ONLY high-value load-bearing proofs: opcode/wire completeness & round-trip, Perceus/reuse/frame credit arithmetic, TensorCore fragment bijections, producer-to-emitter authorization, and semantic soundness of the unified core rewrite rules (retiring original `TODO.md` items #3 and #4 completely: **zero** `Either String` / `Maybe String` in `compiler/uop/` and `compiler/front/`).
-- **W4.2 — Unified `PatternMatcher` + `GraphRewrite` + `Symbolic` Engine (10-411 W1–W5):**
-  - Replace bespoke imperative simplification/folding/transition/DCE/DBM walkers (`Rewrite.Body`'s 48×48 Miné DBM matrix, `Rewrite.Pure`, `Transition`, `Sweep`, `ArraysFuse`) with ONE hash-consed declarative `PatternMatcher` + bottom-up `graphRewrite` engine + `vmin`/`vmax` divmod symbolic algebra.
-  - Preserve eager fault semantics strictly (an unused expression that can crash/div-by-zero is NEVER dropped or reordered past an observable effect).
-- **W4.3 — Full 10-411 W6–W12 ML Stack Inside `UOp`:**
-  - Add the 6 movement ops (`Reshape`, `Expand`, `Permute`, `Pad`, `Shrink`, `Flip`) + **`rangeify`** (reverse-topological `RANGE` propagation + `BUFFERIZE` + `AFTER` automatic fusion/fission) while keeping the closed opcode cap `≤ 45`.
-  - **HARD-DELETE** the 1,144L hardcoded 3-pattern contraction reverse-engineer (`UOp.Schedule.Search`) and ALL manual `im2col -> gemm -> act` strip stitching in `libs/idris-ml-metal/ML/UNet/Metal.idr`.
-  - Replace `UOp/Schedule/*` (3,757L) + `GpuCommon` (2,004L) + `Metal/*` (1,761L) + `PTX/*` (2,117L) = 9,639L with explicit `AxisType` transforms (`Global`, `Local`, `Warp`, `Upcast`, `Unroll`, `GroupReduce`, `Wmma`) + bounded autotuning/BEAM + a ~300L linearizer + thin verified Metal & PTX renderers (**≤ 3,500L combined**), preserving 100% of `Proof/TensorCore.idr` fragment bijections, Blackwell `tcgen05` TMEM/mbarrier typestate, zero `.local` spills, and strict IEEE-754 `FpContract`.
-  - Add reverse-mode automatic differentiation (`UOp.Gradient`, ≤ 400L) directly over `UOp` DAGs.
-- **W4.4 — Resident Zero-Copy `gpucc` Middle-End + Physical CUDA/PTX Runner:**
-  - **HARD-DELETE** the 3-process `.bin` / `job.tsv` / `[receipt]` / re-decode disk round-trip in `UOp.Emit.GpuBatch` (1,064L) and `Array.Device`.
-  - Bind the native SoA `UOp` arena directly into an in-process resident GPU session (`MTLBuffer` `storageModeShared` zero-copy on Metal; pinned/managed CUDA memory on NVIDIA).
-  - Run **four genuine data-parallel middle-end passes** across all ~76,563 self-compile functions simultaneously in VRAM:
-    1. **GPU Parallel Arena Verifier** (per-node type, arity, phase-window, dominance check across all functions in parallel),
-    2. **GPU Fixpoint Pure Rewriter + O(log d) Pointer-Jumping Copy-Prop + Prefix-Scan Stream-Compaction DCE** (multi-rule table, not just `x + 0`!),
-    3. **GPU Parallel Call-Graph BFS Reachability & Inline Cost Matrix** (mirroring `gpucc` D0),
-    4. **GPU Parallel Bitvector Liveness / Borrow / Perceus Dataflow Analysis**.
-  - Implement a real physical CUDA/PTX driver runner (~250L in `packages/device-hosts/`) alongside `MetalSession.mm` sharing the same `ValidatedPlan` / SoA ABI.
+- **W4.1 — Single Canonical Flat SoA `UOp` IR:** Delete `UOp.Typed` duplicate AST and all per-pass proof-wrapper towers that echo runtime checks (strict Brooks's Limit). Unify on ONE flat dense SoA `UOp` arena with ONE fast verifier and ONE incremental body verifier. Retire **all** remaining `Either String` / `Maybe String` in `compiler/uop/` and `compiler/front/`. Retain load-bearing proofs (wire completeness, Perceus/reuse/frame credit arithmetic, TensorCore fragment bijections, producer-to-emitter authorization, rewrite soundness incl. eager faults).
+- **W4.2 — Unified `PatternMatcher` + `GraphRewrite` + `Symbolic` Engine (10-411 W1–W5):** Finish collapsing any remaining imperative simplification/folding/transition/DCE/array-fuse walkers into ONE hash-consed declarative `PatternMatcher` + bottom-up `graphRewrite` + `vmin`/`vmax` divmod symbolic algebra preserving eager fault semantics.
+- **W4.3 — Full 10-411 W6–W12 ML Stack Inside `UOp`:** Add the 6 movement ops (`Reshape`, `Expand`, `Permute`, `Pad`, `Shrink`, `Flip`) + `rangeify` (`RANGE`, `BUFFERIZE`, `AFTER`) keeping closed opcode cap `≤ 45`. Hard-delete `UOp.Schedule.Search` (1,144L hardcoded contraction reverse-engineer) and manual `im2col`/`gemm` stitching in `libs/idris-ml-metal/ML/UNet/Metal.idr`. Replace `UOp/Schedule/*` + `GpuCommon` + `Metal/*` + `PTX/*` with explicit `AxisType` transforms + bounded BEAM autotuning + ~300L linearizer + thin verified Metal & PTX renderers (**≤ 4,500L** combined with device stack). Add `UOp.Gradient` (≤ 400L) reverse-mode autodiff over `UOp` DAGs.
+- **W4.4 — Resident Zero-Copy `gpucc` Middle-End + Physical CUDA/PTX Runner:** Hard-delete the 3-process `.bin`/`job.tsv`/`[receipt]` disk round-trip in `UOp.Emit.GpuBatch` and `Array.Device`. Bind the native SoA `UOp` arena zero-copy (`MTLBuffer` `storageModeShared` / pinned CUDA memory) and run 4 data-parallel passes in VRAM across all ~76k self-compile functions: (1) parallel arena verifier, (2) fixpoint pure rewriter + O(log d) pointer-jumping copy-prop + prefix-scan stream-compaction DCE, (3) parallel call-graph BFS & inline cost matrix, (4) parallel bitvector liveness/borrow/Perceus dataflow. Add physical CUDA/PTX driver runner (~250L in `packages/device-hosts/`).
+- **W4.5 — All-In Bazel + BLAKE3 Single-Graph Unification (NEW):**
+  1. **Single canonical build graph:** Make `BUILD.bazel` the **sole** repo build graph. Delete all internal `*.ipkg` files, compiler-side `Idris.Package.*` planner/installer code, and duplicate `tools/idris/{Packages,SelfPlan}.idr` graphs. Auto-generate per-module Bazel targets via `idris-llvm --emit-bazel` (zero manual per-file boilerplate). Synthesize a throwaway `.ipkg` inside `bazel-bin` **only** in `bazel/idris.bzl` for the legacy Stage 0 stock-`idris2` seed. Preserve standalone zero-config `idris-llvm Main.idr -o main` for end users (and keep external `.ipkg` conversion outside the compiler core if ever needed).
+  2. **Three-tier Bazel early-cutoff compilation:**
+     - `idris_check` (per-module): emits canonical **`.tti`** (public signatures + `public export` defs only, stripped of comments, spans, and `private`/`export` bodies) + `.ttc` body. Downstream modules depend on `.tti`, not `.ttc` — editing a comment or private/abstract body hits **100% Bazel early cutoff** (zero downstream re-typechecks).
+     - `idris_lower` / `idris_emit` (per-CGU): emits ThinLTO `.bc` keyed by stable content-addressed symbol/CGU IDs.
+     - `idris_link`: links cached `.bc` + `idris_rt.thin.o` + `libidris_rt.a` via ThinLTO + LLD.
+  3. **Replace `Hash.KT128` (K12) with BLAKE3 end-to-end:** Replace K12 in `libs/idris-hash` with **BLAKE3** (`1 KiB` chunks, 7-round `u32` ARX, native `derive_key` + XOF, SIMD-friendly on NEON/AVX2/Wasm) matching Bazel's `--digest_function=blake3` (no forked Bazel wire protocol!). Use BLAKE3 across `.tti` interface digests, `Core.Identity.ttcVersion`, `.ttc`/`.uirm` receipts, and **BLAKE3-stable content-addressed symbol/CGU IDs** `hash(module, qualName, specKey)` (eliminating sequential `f0..fN` renumbering so unchanged CGU `.bc` files cache-hit across edits).
 
-### Strict Passing Criteria (ALL Required Before Wave 4 Commit & Push — ZERO Shortcuts!)
-- [ ] **THE 50% COMPILER LOC VICTORY GATE (Unfakeable):**
-  - `compiler/**/*.idr` ≤ **85,000 LOC** (strictly **≥ 50.3% reduction** from `c9d35811`'s 170,959 LOC, verified in BOTH total LOC and non-blank/non-comment SLOC; zero minification/semicolon-packing).
-  - `compiler/uop/**/*.idr` ≤ **28,000 LOC** (≥ 55.8% reduction from Wave 1's 63,388 LOC).
-  - Device + Schedule stack (`UOp/Schedule/*` + `compiler/uop/device/*`) ≤ **4,500 LOC** (down from 11,030 LOC).
-  - Closed `Op` count strictly `≤ 45`.
-  - `UOp.BoundsCheck` passes with **0 breaches**, **0 raised ceilings**, and **0 occurrences** of `Either String` or `Maybe String` in `compiler/uop/` and `compiler/front/` (retiring original `TODO.md` #3).
-- [ ] **10-411 W1–W12 Physical-Hardware ML Gates (NO Hardcoded Templates, NO Toy Mocks):**
-  - **Auto-Fused U-Net Forward + Backward:** `ML.UNet` expressed purely in high-level tensor + movement ops (zero manual `im2col`/`gemm` kernel stitching) compiles through `rangeify` + auto-fusion + `UOp.Gradient`, executes forward AND backward on physical Metal GPU, matches CPU f32 reference within `atol=1e-4, rtol=1e-3`, and matches or beats prior hand-scheduled U-Net latency.
-  - **4096³ GEMM (Metal & PTX):** Compiled through general `rangeify` + `AxisType`/`Wmma` (zero hardcoded contraction recognizer), verified numerically against strict reference, hitting **≥ 75% of hardware WMMA/TensorCore peak** (tying or beating `tinygrad` head-to-head on the same GPU target).
-  - **FlashAttention (Forward + Backward):** Compiled from standard attention `Q @ K^T -> softmax -> @ V` via `rangeify` + online tiled reduction, executed on physical GPU at sequence length `N = 4096`, verified numerically against naive attention, AND **proven O(N) HBM memory scaling** (never materializing the `N × N` attention matrix in global memory — verified via hardware peak allocation / `h2d`/`d2h` counters!).
-  - **End-to-End Transformer / Mini-Qwen Training:** Real multi-layer transformer (RMSNorm, RoPE, SwiGLU/GeGLU, FlashAttention, cross-entropy loss, AdamW/SGD) compiled end-to-end via `UOp` + `UOp.Gradient` + Metal/PTX, running **≥ 20 training steps** on physical GPU with:
-    1. Numerical finite-difference gradient check passing (`max rel err < 1e-3`) on every parameter tensor,
-    2. Monotonically decreasing verified training loss over the run,
-    3. Verified real hardware GPU timestamps (`gpu_end_s > gpu_start_s > 0`, `dispatches > 0`).
-- [ ] **Real `gpucc` Wall-Clock Victory Gate (Full ~76k-Function Self-Compile Module):**
-  - GPU Arena Verifier + GPU Fixpoint Simplify/DCE + GPU Call-Graph BFS + GPU Liveness/Borrow Dataflow execute **in-process** over the resident SoA arena (0 `.bin` files written, 0 subprocesses spawned).
-  - **Bit-for-bit Equivalence Gate:** Output `UIRModule` and error diagnostics match the sequential CPU reference pass **100% bit-for-bit** (SHA-256 verified) on the entire self-compile module AND on an injected-error fuzz corpus (proving GPU verifier catches every invalid node).
-  - **Measured Wall-Clock Speedup Gate:** End-to-end wall-clock time for the GPU-offloaded passes (including any host/GPU synchronization) is **≥ 3.0× faster** than the optimized CPU implementation of the exact same passes on the same target!
-- [ ] **Full Self-Host, Strict-Host & Cross-Platform Gate:**
-  - `./dev self` exits `0` with verified SHA-256 **`stage 2 == stage 3` byte identity** across compiler binary, serialized request, build tree, and all installed packages + Stage 3 client build & run.
-  - End-to-end `./dev self` wall-clock time is **≥ 4.0× faster** than the Wave 1 baseline, with strictly lower peak physical footprint.
-  - `./dev build`, `./dev uop-check`, `./dev check-archive`, `./dev devices`, `./dev test`, `./dev wasm-test`, `idris2ts`, `rust2idris` ALL exit `0`.
-  - Supported Linux strict-host (`overcommit_memory=2`, `ulimit -v`) AND physical CUDA/PTX runner verified green with **0 skips**.
-- [ ] **Licensing & Attribution Gate:** Accurate line-1 `SPDX-License-Identifier:` headers, upstream copyright notices, and updated `NOTICE` / `LICENSES/` / `LICENSES/THIRD-PARTY.md` entries for any code ported or closely translated from `tinygrad` (`MIT`) or `gpucc` (`MIT`).
-- [ ] Committed & pushed to `origin/main` with `HEAD == origin/main`.
+### Strict Passing Criteria (ALL Required Before Wave 4 Commit & Push)
+- [ ] **50% Compiler LOC Victory Gate:** `compiler/**/*.idr` **≤ 85,000 LOC** (≥ 50.3% reduction vs `c9d35811`, verified in both LOC and SLOC); `compiler/uop/**/*.idr` **≤ 28,000 LOC**; `UOp/Schedule/*` + `compiler/uop/device/*` **≤ 4,500 LOC**; closed `Op` count **≤ 45**; `UOp.BoundsCheck` 0 breaches, 0 raised ceilings, **0** `Either String` / `Maybe String` in `compiler/uop/` and `compiler/front/`.
+- [ ] **10-411 W1–W12 Physical-Hardware ML Gates:**
+  - Auto-fused `ML.UNet` forward + backward on physical Metal (`atol=1e-4, rtol=1e-3` vs CPU f32, no manual `im2col`/`gemm` stitching, matches/beats prior latency).
+  - 4096³ GEMM (Metal & PTX) via general `rangeify` + `AxisType`/`Wmma`, **≥ 75% hardware peak**.
+  - FlashAttention (`N = 4096`, fwd + bwd) via `rangeify` + online tiled reduction, **proven O(N) HBM scaling**.
+  - Multi-layer Transformer / Mini-Qwen training (`≥ 20` steps on physical GPU, finite-diff grad check `< 1e-3`, monotonically decreasing loss, verified real GPU timestamps `gpu_end_s > gpu_start_s > 0`).
+- [ ] **Resident `gpucc` Wall-Clock Victory Gate:** In-process zero-copy (0 `.bin` files, 0 subprocesses), **100% bit-for-bit SHA-256 parity** with CPU reference (including error-injection fuzz corpus), **≥ 3.0× faster** wall-clock than optimized CPU reference on the full ~76k-function self-compile module.
+- [ ] **W4.5 All-In Bazel + BLAKE3 Gate:**
+  - `0` internal `*.ipkg` files committed under `compiler/` or `libs/`; `0` `Idris.Package.*` in compiler core; standalone `idris-llvm Main.idr -o main` verified working.
+  - Private/abstract body edit in a mid-graph module triggers **0 downstream `idris_check` reruns** under Bazel (verified with `--explain` / execution log) and hits cached `.bc` for unchanged CGUs via BLAKE3-stable symbol IDs.
+  - `Hash.BLAKE3` replaces `Hash.KT128` (`0` leftover `KT128` refs), matching Bazel `--digest_function=blake3` with test vectors + Wasm64 + NEON/scalar parity.
+- [ ] **Full Self-Host, Strict-Host & Cross-Platform Gate:** `./dev self` (or Bazel `self_host_parity_gate`) `stage 2 == stage 3` SHA-256 **≥ 4.0× faster** than Wave 1 baseline; all local gates + Linux strict-host + physical CUDA/PTX runner pass with **0 skips**; accurate SPDX/NOTICE/`THIRD-PARTY.md` for any `tinygrad`/`gpucc` (`MIT`) derived code; committed & pushed (`HEAD == origin/main`).
 
 ---
 
-## 6. Wave Receipt Ledger (Append Immutable Receipts on Each Completed Wave)
+## 5. Wave Receipt Ledger
 
-| Wave | Commit SHA | `compiler/**/*.idr` LOC (SLOC) | Delta vs `c9d35811` | Delta vs `b5e1aed4` | `stlc10k` | `./dev self` Time & `s2==s3` SHA | Peak Phys Footprint | Gates Verified |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Baseline | `c9d35811` | 170,959 (402 files) | `0` | `+14,690` (est.) | — | Unbuilt | — | None (WIP split) |
-| Wave 1 | *see git log (Wave 1 commit)* | 140,000 (114,760 SLOC, 336 files) | −30,959 LOC (−26,449 SLOC, −66 files); repo net −59,385 LOC | −22,469 LOC (−18,746 SLOC, −37 files); repo net −47,919 LOC | — | — | 5.80 GiB child maxrss (`./dev build` 483.59s; `./dev test` 5.78 GiB, 976.67s) | `compiler`, `build`, `uop-check (31/31)`, `check-archive (24)`, `devices`, `test (0 fail / 1,820 executed; 2 Linux-only strict-host deferred to W2.2)`, `wasm-test`, `idris2ts`, `rust2idris`, `BUILD.bazel (0 stale)` |
-| Wave 2 | *pending* | *target ≤ 125,000* | *target ≤ −46k* | *pending* | — | *target ≥ 2× + s2==s3* | *pending* | + `self`, Linux strict-host, test parity + mutation check |
-| Wave 3 | *pending* | *target ≤ 105,000* (checker ≤ 40k) | *target ≤ −66k* | *pending* | *target ≤ 3.5s* | *target checker ≥ 3× + s2==s3* | *lower than W2* | + `stlc*` benchmarks, hostile QTT/occurs/scope negative suite |
-| Wave 4 | *pending* | *target ≤ 85,000* (`uop` ≤ 28k) | **target ≥ −50.3%** | *pending* | *target ≤ 3.5s* | *target ≥ 4× + s2==s3* | *lower than W3* | + U-Net fwd/bwd, 4096³ GEMM ≥75%, FlashAttn O(N) HBM, LLM train, `gpucc` ≥3× & bit-exact, PTX runner |
+| Wave | Commit SHA | `compiler/**/*.idr` LOC (SLOC) | Delta vs `c9d35811` | Delta vs `b5e1aed4` | `runtime/rust/**/*.rs` | `tests/` Files | `stlc10k` | `./dev self` & `s2==s3` | Gates Verified |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Baseline | `c9d35811` | 170,959 (141,209S, 402f) | `0` | `+8,490L` | 13,795L (59f, +GMP) | 5,030 | — | Unbuilt | None |
+| Wave 1 | *git log* | 140,000 (114,760S, 336f) | −30,959L (−26,449S, −66f) | −22,469L (−18,746S, −37f) | 9,991L | 5,017 | — | — | `compiler`, `build`, `uop-check (31/31)`, `check-archive (24)`, `devices`, `test (1,820/0 fail)`, `wasm-test`, `idris2ts`, `rust2idris`, `BUILD.bazel` |
+| W2 Ckpt #1 | `ee9a1379` | 135,002 (110,796S, 329f) | −35,957L (−30,413S, −73f) | −27,467L (−22,710S, −44f) | 9,173L (7,801 core + 1,372 `limbs.rs`, **0 GMP**) | 1,637 (−3,393f) | `>60s` timeout (baseline) | Pre-self | `build (489s)`, `uop-check (37/37)`, `check-archive (28)`, `devices`, `runtime-limbs` (macOS+Linux `aarch64` + 3/3 mutants), `runtime-bigs`; Gate 5 buckets fixed in next commit |
+| W2+W3 Handoff | *see HEAD* | *re-measure post-compile* | *re-measure* | *re-measure* | *re-measure* | *incl. `checker-w3-*`* | *target ≤ 3.5s* | *pending* | W3.0 licenses/benches/hostile suite, `ParallelCheck` moved, W2 `#564` fixes, W3.1–W3.4c merged direct on `main` |
+| Wave 3 Final | *pending* | *target ≤ 105,000* (checker ≤ 40k) | *target ≤ −66k* | *pending* | — | — | *≤ 3.5s* | *checker ≥ 3× + s2==s3* | + 4 `stlc*` (`t10k/t5k ≤ 2.4`), 59/59 hostile soundness + 5 mutants |
+| Wave 4 Final | *pending* | *target ≤ 85,000* (`uop` ≤ 28k) | **≥ −50.3%** | *pending* | — | — | *≤ 3.5s* | *≥ 4× + s2==s3* | + U-Net, 4096³ GEMM ≥75%, FlashAttn O(N), LLM train, `gpucc` ≥3×, PTX runner, **W4.5 Bazel+BLAKE3** |

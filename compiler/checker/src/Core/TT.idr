@@ -420,20 +420,20 @@ substNames repls tm = if null repls then tm else fromMaybe tm (mapTermOpt step t
 -- The unresolved heads and the slots a term actually reads. A binder's
 -- annotation is outside its own scope, its body one level deeper.
 export
-foldDependencies : (Name -> Int -> acc -> acc) -> (Nat -> acc -> acc) ->
-                   Nat -> acc -> Term vars -> acc
+foldDependencies : (Name -> Int -> acc -> acc) -> (Int -> acc -> acc) ->
+                   Int -> acc -> Term vars -> acc
 foldDependencies meta slot = go
   where
-    go : {0 vs : Scope} -> Nat -> acc -> Term vs -> acc
-    args : {0 vs : Scope} -> Nat -> acc -> List (Term vs) -> acc
+    go : {0 vs : Scope} -> Int -> acc -> Term vs -> acc
+    args : {0 vs : Scope} -> Int -> acc -> List (Term vs) -> acc
     args _ ns [] = ns
     args d ns (x :: xs) = args d (go d ns x) xs
 
-    info : {0 vs : Scope} -> Nat -> acc -> PiInfo (Term vs) -> acc
+    info : {0 vs : Scope} -> Int -> acc -> PiInfo (Term vs) -> acc
     info d ns (DefImplicit t) = go d ns t
     info _ ns _ = ns
 
-    binder : {0 vs : Scope} -> Nat -> acc -> Binder (Term vs) -> acc
+    binder : {0 vs : Scope} -> Int -> acc -> Binder (Term vs) -> acc
     binder d ns (Lam _ _ p t) = go d (info d ns p) t
     binder d ns (Let _ _ v t) = go d (go d ns v) t
     binder d ns (Pi _ _ p t) = go d (info d ns p) t
@@ -441,9 +441,9 @@ foldDependencies meta slot = go
     binder d ns (PLet _ _ v t) = go d (go d ns v) t
     binder d ns (PVTy _ _ t) = go d ns t
 
-    go d ns (Local _ _ i _) = if i < d then ns else slot (minus i d) ns
+    go d ns (Local _ _ (MkIx i)) = if i < d then ns else slot (i - d) ns
     go d ns (Meta _ n i xs) = args d (meta n i ns) xs
-    go d ns (Bind _ _ b sc) = go (S d) (binder d ns b) sc
+    go d ns (Bind _ _ b sc) = go (d + 1) (binder d ns b) sc
     go d ns (App _ f a) = go d (go d ns f) a
     go d ns (As _ _ a t) = go d (go d ns a) t
     go d ns (TDelayed _ _ t) = go d ns t
@@ -515,7 +515,7 @@ mutual
   export
   addRefs : RefUse -> (aTotal : Name) ->
             NameMap RefUse -> Term vars -> NameMap RefUse
-  addRefs ua at ns (Local fc x idx y) = ns
+  addRefs _ _ ns (Local _ _ _) = ns
   addRefs ua at ns (Ref fc x name) = insertWith mergeUse name ua ns
   addRefs ua at ns (Meta fc n i xs) = addRefsArgs ua at (insertWith mergeUse n ua ns) xs
   addRefs ua at ns (Bind fc x b scope) = addRefs ua at (addRefsBinder ua at ns b) scope

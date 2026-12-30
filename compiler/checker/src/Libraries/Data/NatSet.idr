@@ -48,6 +48,23 @@ elem n (MkNatSet w ws) = prim__and_Bits64 (prim__shr_Bits64 (at (wordOf n) w ws)
     at (S k) _ (w :: ws) = at k w ws
     at (S _) _ [] = 0
 
+||| Zero-allocation unboxed-`Int` membership test (`O(1)` bit test for `0 <= i < 64`;
+||| safe `False` on `i < 0`; zero Peano `Nat` conversion on hot local-scope paths).
+export
+elemInt : Int -> NatSet -> Bool
+elemInt i (MkNatSet w ws) =
+  if i < 0 then False
+  else if i < 64 then prim__and_Bits64 w (prim__shl_Bits64 1 (cast i)) /= 0
+  else
+    let wi : Nat = cast (prim__shr_Bits64 (cast {to = Bits64} i) 6 - 1)
+        bit : Bits64 = prim__shl_Bits64 1 (prim__and_Bits64 (cast {to = Bits64} i) 63)
+    in atHigh wi bit ws
+  where
+    atHigh : Nat -> Bits64 -> List Bits64 -> Bool
+    atHigh Z bit (v :: _) = prim__and_Bits64 v bit /= 0
+    atHigh (S k) bit (_ :: vs) = atHigh k bit vs
+    atHigh _ _ [] = False
+
 export
 size : NatSet -> Nat
 size (MkNatSet w ws) = foldl (\n, v => n + popCount v) (popCount w) ws
@@ -102,6 +119,41 @@ union (MkNatSet x xs) (MkNatSet y ys) = MkNatSet (prim__or_Bits64 x y) (both xs 
 export
 insert : Nat -> NatSet -> NatSet
 insert n ns = union (addNs n (MkNatSet 1 [])) ns
+
+||| Unboxed-`Int` insertion (`O(1)` scalar bitwise-OR for `0 <= i < 64`; no-op
+||| on `i < 0`; preserves canonical non-zero trailing word invariant).
+export
+insertInt : Int -> NatSet -> NatSet
+insertInt i ns@(MkNatSet w ws) =
+  if i < 0 then ns
+  else if i < 64 then MkNatSet (prim__or_Bits64 w (prim__shl_Bits64 1 (cast i))) ws
+  else
+    let wi : Nat = cast (prim__shr_Bits64 (cast {to = Bits64} i) 6 - 1)
+        bit : Bits64 = prim__shl_Bits64 1 (prim__and_Bits64 (cast {to = Bits64} i) 63)
+    in MkNatSet w (setHigh wi bit ws)
+  where
+    setHigh : Nat -> Bits64 -> List Bits64 -> List Bits64
+    setHigh Z bit [] = [bit]
+    setHigh Z bit (v :: vs) = prim__or_Bits64 v bit :: vs
+    setHigh (S k) bit [] = 0 :: setHigh k bit []
+    setHigh (S k) bit (v :: vs) = v :: setHigh k bit vs
+
+||| Unboxed-`Int` deletion (`O(1)` scalar bit-clear for `0 <= i < 64`; preserves
+||| canonical `more` representation so `isEmpty` stays exact on `MkNatSet 0 []`).
+export
+deleteInt : Int -> NatSet -> NatSet
+deleteInt i ns@(MkNatSet w ws) =
+  if i < 0 then ns
+  else if i < 64 then MkNatSet (prim__and_Bits64 w (complement (prim__shl_Bits64 1 (cast i)))) ws
+  else
+    let wi : Nat = cast (prim__shr_Bits64 (cast {to = Bits64} i) 6 - 1)
+        mask : Bits64 = complement (prim__shl_Bits64 1 (prim__and_Bits64 (cast {to = Bits64} i) 63))
+    in MkNatSet w (clrHigh wi mask ws)
+  where
+    clrHigh : Nat -> Bits64 -> List Bits64 -> List Bits64
+    clrHigh _ _ [] = []
+    clrHigh Z mask (v :: vs) = more (prim__and_Bits64 v mask) vs
+    clrHigh (S k) mask (v :: vs) = more v (clrHigh k mask vs)
 
 export
 intersection : NatSet -> NatSet -> NatSet

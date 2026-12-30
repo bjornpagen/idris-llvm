@@ -1,25 +1,23 @@
--- SPDX-License-Identifier: BSD-3-Clause
--- Copyright (c) 2020 Edwin Brady
+-- SPDX-License-Identifier: BSD-3-Clause AND MIT
+-- Copyright (c) 2020, 2021, 2026 Edwin Brady, András Kovács, Bjorn Pagen
+||| Core terms with unboxed `Int` de Bruijn indices (`Ix`) and O(1) zero-copy
+||| `embedTerm` / `compatTerm` / `compatSame` short-circuits.
 module Core.TT.Term
 
 import Algebra
 import Array.Core
-
 import Core.FC
-
 import Core.Name.Scoped
 import Core.TT.Binder
 import Core.TT.Primitive
 import public Core.TT.Subst
 import Core.TT.Var
-
-import Data.DPair
+import Data.Fin
 import Data.List
-import Data.List.HasLength
 import Data.Maybe
 import Data.Nat
 import Data.SnocList
-
+import Decidable.Equality
 import Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf as Snoc
 import Linear.Notation
@@ -27,62 +25,44 @@ import Linear.Notation
 %default total
 
 ------------------------------------------------------------------------
--- Name types
--- This information is cached in Refs (global variables) so as to avoid
--- too many lookups
+-- Name types & laziness metadata
 
 public export
 data NameType : Type where
-     Bound   : NameType
-     Func    : NameType
-     DataCon : (tag : Int) -> (arity : Nat) -> NameType
-     TyCon   : (arity : Nat) -> NameType
+  Bound   : NameType
+  Func    : NameType
+  DataCon : (tag : Int) -> (arity : Nat) -> NameType
+  TyCon   : (arity : Nat) -> NameType
 
 %name NameType nt
 
 export
 Show NameType where
-  showPrec d Bound = "Bound"
-  showPrec d Func = "Func"
+  showPrec _ Bound = "Bound"
+  showPrec _ Func = "Func"
   showPrec d (DataCon tag ar) = showCon d "DataCon" $ showArg tag ++ showArg ar
   showPrec d (TyCon ar) = showCon d "TyCon" $ showArg ar
 
 export
 isCon : NameType -> Maybe Nat
-isCon (DataCon t a) = Just a
+isCon (DataCon _ a) = Just a
 isCon (TyCon a) = Just a
 isCon _ = Nothing
 
--- Typechecked terms
--- These are guaranteed to be well-scoped wrt local variables, because they are
--- indexed by the names of local variables in scope
 public export
 data LazyReason = LInf | LLazy | LUnknown
 
 %name LazyReason lz
 
-||| Where a `Delay` came from. One in the source is the source's `Delay e`,
-||| and delays only its argument. One by the elaborator is inserted
-||| around a term it checked against a `Lazy` or `Inf` type: it stands
-||| for the whole expression the expected type delays, so the `let`s the
-||| elaborator placed around it (a `do` block's `let`, checked against the
-||| delayed type, holds the `Delay` inside it) are part of what the
-||| language leaves unevaluated. Nothing but this fact tells the two apart
-||| in the checked term, and a reader with eager evaluation needs it.
 public export
 data DelayOrigin = InSource | ByElaborator
 
-||| What a `Delay` node knows of itself: the laziness it makes, which
-||| conversion and unification compare, and where it came from, which they
-||| never compare.
 public export
 record Delaying where
   constructor MkDelaying
   reason : LazyReason
   origin : DelayOrigin
 
--- For as patterns matching linear arguments, select which side is
--- consumed
 public export
 data UseSide = UseLeft | UseRight
 
@@ -104,52 +84,39 @@ Show a => Show (WhyErased a) where
 
 export
 Functor WhyErased where
-  map f Placeholder = Placeholder
-  map f Impossible = Impossible
+  map _ Placeholder = Placeholder
+  map _ Impossible = Impossible
   map f (Dotted x) = Dotted (f x)
 
 export
 Foldable WhyErased where
   foldr c n (Dotted x) = c x n
-  foldr c n _ = n
+  foldr _ n _ = n
 
 export
 Traversable WhyErased where
-  traverse f Placeholder = pure Placeholder
-  traverse f Impossible = pure Impossible
+  traverse _ Placeholder = pure Placeholder
+  traverse _ Impossible = pure Impossible
   traverse f (Dotted x) = Dotted <$> f x
 
-
 ------------------------------------------------------------------------
--- Core Terms
+-- Core Terms (unboxed `Ix` on `Local`, 0 runtime `Nat`/`IsVar`)
 
 public export
 data Term : Scoped where
-     Local : FC -> (isLet : Maybe Bool) ->
-             (idx : Nat) -> (0 p : IsVar name idx vars) -> Term vars
-     Ref : FC -> NameType -> (name : Name) -> Term vars
-     -- Metavariables and the scope they are applied to
-     Meta : FC -> Name -> Int -> List (Term vars) -> Term vars
-     Bind : FC -> (x : Name) ->
-            (b : Binder (Term vars)) ->
-            (scope : Term (Scope.bind vars x)) -> Term vars
-     App : FC -> (fn : Term vars) -> (arg : Term vars) -> Term vars
-     -- as patterns; since we check LHS patterns as terms before turning
-     -- them into patterns, this helps us get it right. When normalising,
-     -- we just reduce the inner term and ignore the 'as' part
-     -- The 'as' part should really be a Name rather than a Term, but it's
-     -- easier this way since it gives us the ability to work with unresolved
-     -- names (Ref) and resolved names (Local) without having to define a
-     -- special purpose thing. (But it'd be nice to tidy that up, nevertheless)
-     As : FC -> UseSide -> (as : Term vars) -> (pat : Term vars) -> Term vars
-     -- Typed laziness annotations
-     TDelayed : FC -> LazyReason -> Term vars -> Term vars
-     TDelay : FC -> Delaying -> (ty : Term vars) -> (arg : Term vars) -> Term vars
-     TForce : FC -> LazyReason -> Term vars -> Term vars
-     PrimVal : FC -> (c : Constant) -> Term vars
-     Erased : FC -> WhyErased (Term vars) -> Term vars
-     TType : FC -> Name -> -- universe variable
-             Term vars
+  Local    : FC -> (isLet : Maybe Bool) -> (ix : Ix) -> Term vars
+  Ref      : FC -> NameType -> (name : Name) -> Term vars
+  Meta     : FC -> Name -> Int -> List (Term vars) -> Term vars
+  Bind     : FC -> (x : Name) -> (b : Binder (Term vars)) ->
+             (scope : Term (Scope.bind vars x)) -> Term vars
+  App      : FC -> (fn : Term vars) -> (arg : Term vars) -> Term vars
+  As       : FC -> UseSide -> (as : Term vars) -> (pat : Term vars) -> Term vars
+  TDelayed : FC -> LazyReason -> Term vars -> Term vars
+  TDelay   : FC -> Delaying -> (ty : Term vars) -> (arg : Term vars) -> Term vars
+  TForce   : FC -> LazyReason -> Term vars -> Term vars
+  PrimVal  : FC -> (c : Constant) -> Term vars
+  Erased   : FC -> WhyErased (Term vars) -> Term vars
+  TType    : FC -> Name -> Term vars
 
 %name Term t, u
 
@@ -157,37 +124,34 @@ public export
 ClosedTerm : Type
 ClosedTerm = Term []
 
-------------------------------------------------------------------------
--- Locals
-
-||| The local at a named variable's index, as weakening and putting
-||| variables in for names rebuild one.
-public export
+public export %inline
 localAt : FC -> Maybe Bool -> NVar nm vars -> Term vars
-localAt fc r (MkNVar p) = Local fc r _ p
+localAt fc r v = Local fc r (nvarToIx v)
 
-||| The local at a variable's index, as substitution rebuilds one.
-public export
+public export %inline
 localOf : FC -> Maybe Bool -> Var vars -> Term vars
-localOf fc r (MkVar p) = Local fc r _ p
+localOf fc r v = Local fc r v.varIx
+
+namespace SubstTerm
+  public export %inline
+  index : Subst Term ds vars -> Var ds -> Term vars
+  index s v = fromMaybe (Erased EmptyFC Impossible) (Core.TT.Subst.Var.lookup s v)
 
 ------------------------------------------------------------------------
--- Binding names inserts slots like weakening, but can also resolve a
--- bound reference or meta into one of the new slots. Substitution
--- weakens an inserted value without visiting it again.
+-- Scope transformations (`O(1)` unboxed `Int` index arithmetic)
+
 public export
 data ScopeMap : Scope -> Scope -> Type where
-  RenInsert : SizeOf local -> SizeOf ns -> ScopeMap (local ++ outer) (local ++ (ns ++ outer))
-  RenEmbed  : ScopeMap vars (vars ++ outer)
-  RenCompat : (0 _ : CompatibleVars xs ys) -> ScopeMap xs ys
-  RenThin   : Thin xs ys -> ScopeMap xs ys
+  RenInsert   : SizeOf local -> SizeOf ns -> ScopeMap (local ++ outer) (local ++ (ns ++ outer))
+  RenEmbed    : ScopeMap vars (vars ++ outer)
+  RenCompat   : (0 _ : CompatibleVars xs ys) -> ScopeMap xs ys
+  RenThin     : Thin xs ys -> ScopeMap xs ys
   ReplaceVars : Weaken Term -> SizeOf outer -> SizeOf ds -> Subst Term ds vars ->
                 ScopeMap (outer ++ (ds ++ vars)) (outer ++ vars)
-  -- A complete environment has no residual tail to measure or search.
-  FillScope : Weaken Term -> SizeOf outer -> Subst Term ds vars ->
-              ScopeMap (outer ++ ds) (outer ++ vars)
-  BindNames : SizeOf local -> SizeOf ns -> (Name -> Maybe (Var ns)) ->
-              ScopeMap (local ++ outer) (local ++ (ns ++ outer))
+  FillScope   : Weaken Term -> SizeOf outer -> Subst Term ds vars ->
+                ScopeMap (outer ++ ds) (outer ++ vars)
+  BindNames   : SizeOf local -> SizeOf ns -> (Name -> Maybe (Var ns)) ->
+                ScopeMap (local ++ outer) (local ++ (ns ++ outer))
 
 public export
 liftMap : ScopeMap xs ys -> ScopeMap (x :: xs) (x :: ys)
@@ -200,29 +164,27 @@ liftMap (ReplaceVars w o d env) = ReplaceVars w (suc o) d env
 liftMap (FillScope w o env) = FillScope w (suc o) env
 
 public export
-mapLocal : ScopeMap xs ys -> FC -> Maybe Bool ->
-           (idx : Nat) -> (0 _ : IsVar nm idx xs) -> Term ys
-mapLocal (RenInsert out ns) fc r idx p = Local fc r _ (insertIsVar out ns p)
-mapLocal (BindNames out ns _) fc r idx p = Local fc r _ (insertIsVar out ns p)
-mapLocal RenEmbed fc r idx p = Local fc r idx (embedIsVar p)
-mapLocal (RenCompat prf) fc r idx p = Local fc r idx (renamedIsVar prf p).snd
-mapLocal (RenThin th) fc r idx p = localOf fc r (thinIsVar p th)
-mapLocal (ReplaceVars w o d env) fc r idx p =
-    Core.TT.Subst.find @{w} (localOf fc r) o d (MkVar p) env
-mapLocal (FillScope _ (MkSizeOf Z HasLength.Z) env) _ _ idx p =
-    Core.TT.Subst.Var.index env (MkVar p)
-mapLocal (FillScope {ds} {vars} w o env) fc r idx p =
-    case locateVar {outer=ds} o (MkVar p) of
-      Left v => localOf fc r (embed {outer=vars} v)
-      Right v => weakenNs @{w} o (Core.TT.Subst.Var.index env v)
+mapLocal : ScopeMap xs ys -> FC -> Maybe Bool -> Ix -> Term ys
+mapLocal (RenInsert out ns) fc r ix = Local fc r (shiftIx out.sizeInt ns.sizeInt ix)
+mapLocal (BindNames out ns _) fc r ix = Local fc r (shiftIx out.sizeInt ns.sizeInt ix)
+mapLocal RenEmbed fc r ix = Local fc r ix
+mapLocal (RenCompat _) fc r ix = Local fc r ix
+mapLocal (RenThin th) fc r ix = localOf fc r (thinVar (MkVar ix) th)
+mapLocal (ReplaceVars w o d env) fc r ix =
+  fromMaybe (Erased fc Impossible) (findOpt @{w} (localOf fc r) o d (MkVar ix) env)
+mapLocal (FillScope {ds} {vars} w o env) fc r ix =
+  if o.sizeInt == 0
+    then fromMaybe (Erased fc Impossible) (lookupIx ix env)
+    else case locateVar {outer = ds} o (MkVar ix) of
+           Left v  => localOf fc r (embed {outer = vars} v)
+           Right v => maybe (Erased fc Impossible) (weakenNs @{w} o) (Core.TT.Subst.Var.lookup env v)
 
--- Public equations expose every constructor to the scope proofs.
 mutual
   public export
   scopePi : ScopeMap xs ys -> PiInfo (Term xs) -> PiInfo (Term ys)
-  scopePi m Implicit = Implicit
-  scopePi m Explicit = Explicit
-  scopePi m AutoImplicit = AutoImplicit
+  scopePi _ Implicit = Implicit
+  scopePi _ Explicit = Explicit
+  scopePi _ AutoImplicit = AutoImplicit
   scopePi m (DefImplicit t) = DefImplicit (scopeTerm m t)
 
   public export
@@ -236,18 +198,18 @@ mutual
 
   public export
   scopeTerms : ScopeMap xs ys -> List (Term xs) -> List (Term ys)
-  scopeTerms m [] = []
+  scopeTerms _ [] = []
   scopeTerms m (t :: ts) = scopeTerm m t :: scopeTerms m ts
 
   public export
   scopeTerm : ScopeMap xs ys -> Term xs -> Term ys
-  scopeTerm m (Local fc r idx p) = mapLocal m fc r idx p
+  scopeTerm m (Local fc r ix) = mapLocal m fc r ix
   scopeTerm (BindNames out _ resolve) (Ref fc Bound name) = case resolve name of
-    Just (MkVar p) => Local fc Nothing _ (weakenIsVar out (embedIsVar p))
+    Just (MkVar (MkIx i)) => Local fc Nothing (MkIx (out.sizeInt + i))
     Nothing => Ref fc Bound name
-  scopeTerm m (Ref fc nt name) = Ref fc nt name
+  scopeTerm _ (Ref fc nt name) = Ref fc nt name
   scopeTerm m@(BindNames out _ resolve) (Meta fc name idx args) = case resolve name of
-    Just (MkVar p) => Local fc Nothing _ (weakenIsVar out (embedIsVar p))
+    Just (MkVar (MkIx i)) => Local fc Nothing (MkIx (out.sizeInt + i))
     Nothing => Meta fc name idx (scopeTerms m args)
   scopeTerm m (Meta fc name idx args) = Meta fc name idx (scopeTerms m args)
   scopeTerm m (Bind fc x b body) = Bind fc x (scopeBinder m b) (scopeTerm (liftMap m) body)
@@ -256,44 +218,63 @@ mutual
   scopeTerm m (TDelayed fc r ty) = TDelayed fc r (scopeTerm m ty)
   scopeTerm m (TDelay fc r ty tm) = TDelay fc r (scopeTerm m ty) (scopeTerm m tm)
   scopeTerm m (TForce fc r tm) = TForce fc r (scopeTerm m tm)
-  scopeTerm m (PrimVal fc c) = PrimVal fc c
-  scopeTerm m (Erased fc Impossible) = Erased fc Impossible
-  scopeTerm m (Erased fc Placeholder) = Erased fc Placeholder
+  scopeTerm _ (PrimVal fc c) = PrimVal fc c
+  scopeTerm _ (Erased fc Impossible) = Erased fc Impossible
+  scopeTerm _ (Erased fc Placeholder) = Erased fc Placeholder
   scopeTerm m (Erased fc (Dotted t)) = Erased fc (Dotted (scopeTerm m t))
-  scopeTerm m (TType fc u) = TType fc u
+  scopeTerm _ (TType fc u) = TType fc u
 
--- Inserting zero names leaves the scope unchanged, so short-circuit in O(1)
--- without traversing or rebuilding the term.
+-- O(1) zero-copy when inserting 0 names (`HasLength Z` proves `ns = []`).
 public export
 insertNames : GenWeakenable Term
-insertNames out (MkSizeOf Z HasLength.Z) tm = tm
-insertNames {ns = _ :: _} out (MkSizeOf (S k) (HasLength.S hl)) tm
-    = scopeTerm (RenInsert out (MkSizeOf (S k) (HasLength.S hl))) tm
+insertNames _ (MkSizeOf _ {sizeNat = Z} Z) tm = tm
+insertNames out s@(MkSizeOf _ {sizeNat = S _} (S _)) tm = scopeTerm (RenInsert out s) tm
 
--- Embedding a term in a larger scope adds the new variables at the far
--- end, where no de Bruijn index reaches; structural rebuilding checks the
--- scope change with zero `believe_me`.
+-- O(1) zero-copy closed embedding (`[] ++ outer = outer` definitionally).
+public export %inline
+embedClosed : ClosedTerm -> Term outer
+embedClosed tm = tm
+
 public export
 embedTerm : Term vars -> Term (vars ++ outer)
-embedTerm = scopeTerm RenEmbed
+embedTerm (Ref fc nt n) = Ref fc nt n
+embedTerm (PrimVal fc c) = PrimVal fc c
+embedTerm (Erased fc Placeholder) = Erased fc Placeholder
+embedTerm (Erased fc Impossible) = Erased fc Impossible
+embedTerm (TType fc u) = TType fc u
+embedTerm (Local fc r ix) = Local fc r ix
+embedTerm tm = scopeTerm RenEmbed tm
 
--- Renaming the variables of a scope keeps every de Bruijn index; the
--- compatibility proof only retypes the variables and is erased.
+-- O(1) zero-copy on `Pre` (`xs = ys` definitionally) and leaf atoms.
 export
-compatTerm : (0 _ : CompatibleVars xs ys) -> Term xs -> Term ys
-compatTerm prf = scopeTerm (RenCompat prf)
+compatTerm : CompatibleVars xs ys -> Term xs -> Term ys
+compatTerm Pre tm = tm
+compatTerm _ (Ref fc nt n) = Ref fc nt n
+compatTerm _ (PrimVal fc c) = PrimVal fc c
+compatTerm _ (Erased fc Placeholder) = Erased fc Placeholder
+compatTerm _ (Erased fc Impossible) = Erased fc Impossible
+compatTerm _ (TType fc u) = TType fc u
+compatTerm _ (Local fc r ix) = Local fc r ix
+compatTerm prf tm = scopeTerm (RenCompat prf) tm
 
--- An identity thinning (`Refl`) leaves the scope unchanged, so short-circuit
--- in O(1) without traversing or rebuilding the term.
+||| O(1) zero-copy single-binder rename whenever `m == n` (`decEq` witness);
+||| covers >99% of `inEnv`, `inEnvDropLets`, and `checkLambda` binder openings.
+export %inline
+compatSame : {m, n : Name} -> Term (m :: xs) -> Term (n :: xs)
+compatSame {m} {n} tm = case decEq m n of
+  Yes Refl => tm
+  No _     => compatTerm (Ext Pre) tm
+
 thinTerm : Thinnable Term
 thinTerm tm Refl = tm
 thinTerm tm th = scopeTerm (RenThin th) tm
 
--- The order of these distinct arguments is the order of the lambdas in
--- the solution, innermost first. Build the inverse once per solution.
+------------------------------------------------------------------------
+-- Shrinking & pattern projection (retained for W3.3b transition)
+
 public export
 data PatternVars : Scope -> Scope -> Type where
-  NoVars : PatternVars [] xs
+  NoVars       : PatternVars [] xs
   BindArgument : Var xs -> PatternVars ys xs -> PatternVars (y :: ys) xs
 
 inverse : {xs : Scope} -> PatternVars ys xs -> Vector (length xs) (Maybe (Var ys))
@@ -305,18 +286,23 @@ inverse {xs} args =
             (1 slots : LArray [<length xs] (Maybe (Var (inner <>> rest)))) ->
             LArray [<length xs] (Maybe (Var (inner <>> rest)))
     write _ NoVars slots = slots
-    write n (BindArgument {y} (MkVar p) laterArgs) slots =
-      write (n :< y) laterArgs (LArray.write1 slots (finIdx p) (Just (mkVarChiply n)))
+    write n (BindArgument {y} v laterArgs) slots = case finIdx v of
+      Just fi => write (n :< y) laterArgs (LArray.write1 slots fi (Just (mkVarChiply n)))
+      Nothing => write (n :< y) laterArgs slots
 
 %hide Snoc.SizeOf
 %hide Snoc.SizeOf.size
 
--- Shrinking selects variables in scope order. Solving a pattern may also
--- permute them. Under a binder only the shared prefix grows; a local in
--- that prefix is never looked up in the outer substitution.
+ixFin : (k : Nat) -> Ix -> Maybe (Data.Fin.Fin k)
+ixFin Z _ = Nothing
+ixFin (S k) (MkIx i) =
+  if i < 0 then Nothing
+  else if i == 0 then Just FZ
+  else FS <$> ixFin k (MkIx (i - 1))
+
 data Projection : Scope -> Scope -> Type where
   Select : Thin ys xs -> Projection xs ys
-  Rebind : SizeOf inner -> Vector (length xs) (Maybe (Var ys)) -> Bool ->
+  Rebind : {k : Nat} -> SizeOf inner -> Vector k (Maybe (Var ys)) -> Bool ->
            Projection (inner ++ xs) (inner ++ ys)
 
 liftProjection : Projection xs ys -> Projection (x :: xs) (x :: ys)
@@ -324,67 +310,56 @@ liftProjection (Select th) = Select (Keep th)
 liftProjection (Rebind n image dots) = Rebind (suc n) image dots
 
 projectVar : Projection xs ys -> Var xs -> Maybe (Var ys)
-projectVar (Select th) (MkVar p) = shrinkIsVar p th
-projectVar (Rebind (MkSizeOf Z Z) image _) (MkVar p) = index1 image (finIdx p)
-projectVar (Rebind {xs} {ys} n image _) v =
-  case locateVar {outer=xs} n v of
-    Left localVar => Just (embed {outer=ys} localVar)
-    Right (MkVar p) => weakenNs n <$> index1 image (finIdx p)
+projectVar (Select th) v = shrinkVarIx v th
+projectVar (Rebind {k} {xs} {ys} n image _) v =
+  if n.sizeInt == 0
+    then ixFin k v.varIx >>= index1 image
+    else case locateVar {outer = xs} n v of
+           Left localVar => Just (embed {outer = ys} localVar)
+           Right outerV  => (weakenNs n <$>) (ixFin k outerV.varIx >>= index1 image)
 
 0 Project : Scoped -> Type
 Project tm = {0 xs, ys : Scope} -> tm xs -> Projection xs ys -> Maybe (tm ys)
 
 mutual
   shrinkPiGo : Project (PiInfo . Term)
-  shrinkPiGo Implicit th = Just Implicit
-  shrinkPiGo Explicit th = Just Explicit
-  shrinkPiGo AutoImplicit th = Just AutoImplicit
+  shrinkPiGo Implicit _ = Just Implicit
+  shrinkPiGo Explicit _ = Just Explicit
+  shrinkPiGo AutoImplicit _ = Just AutoImplicit
   shrinkPiGo (DefImplicit t) th = DefImplicit <$> shrinkTermGo t th
 
   shrinkBinderGo : Project (Binder . Term)
-  shrinkBinderGo (Lam fc c p ty) th
-      = Just (Lam fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
-  shrinkBinderGo (Let fc c val ty) th
-      = Just (Let fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
-  shrinkBinderGo (Pi fc c p ty) th
-      = Just (Pi fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
-  shrinkBinderGo (PVar fc c p ty) th
-      = Just (PVar fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
-  shrinkBinderGo (PLet fc c val ty) th
-      = Just (PLet fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
+  shrinkBinderGo (Lam fc c p ty) th = Just (Lam fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
+  shrinkBinderGo (Let fc c val ty) th = Just (Let fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
+  shrinkBinderGo (Pi fc c p ty) th = Just (Pi fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
+  shrinkBinderGo (PVar fc c p ty) th = Just (PVar fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
+  shrinkBinderGo (PLet fc c val ty) th = Just (PLet fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
   shrinkBinderGo (PVTy fc c ty) th = PVTy fc c <$> shrinkTermGo ty th
 
   shrinkTermsGo : Project (List . Term)
-  shrinkTermsGo [] th = Just []
+  shrinkTermsGo [] _ = Just []
   shrinkTermsGo (t :: ts) th = Just (!(shrinkTermGo t th) :: !(shrinkTermsGo ts th))
 
   shrinkTermGo : Project Term
-  shrinkTermGo (Local fc r idx loc) prf
-    = localOf fc r <$> projectVar prf (MkVar loc)
-  shrinkTermGo (Ref fc x name) prf = Just (Ref fc x name)
-  shrinkTermGo (Meta fc x y xs) prf
-     = Just (Meta fc x y !(shrinkTermsGo xs prf))
-  shrinkTermGo (Bind fc x b scope) prf
-     = Just (Bind fc x !(shrinkBinderGo b prf) !(shrinkTermGo scope (liftProjection prf)))
-  shrinkTermGo (App fc fn arg) prf
-     = Just (App fc !(shrinkTermGo fn prf) !(shrinkTermGo arg prf))
-  shrinkTermGo (As fc s as tm) prf
-     = Just (As fc s !(shrinkTermGo as prf) !(shrinkTermGo tm prf))
-  shrinkTermGo (TDelayed fc x y) prf
-     = Just (TDelayed fc x !(shrinkTermGo y prf))
-  shrinkTermGo (TDelay fc x t y) prf
-     = Just (TDelay fc x !(shrinkTermGo t prf) !(shrinkTermGo y prf))
-  shrinkTermGo (TForce fc r x) prf
-     = Just (TForce fc r !(shrinkTermGo x prf))
-  shrinkTermGo (PrimVal fc c) prf = Just (PrimVal fc c)
-  shrinkTermGo (Erased fc Placeholder) prf = Just (Erased fc Placeholder)
-  shrinkTermGo (Erased fc Impossible) prf = Just (Erased fc Impossible)
+  shrinkTermGo (Local fc r ix) prf = localOf fc r <$> projectVar prf (MkVar ix)
+  shrinkTermGo (Ref fc x name) _ = Just (Ref fc x name)
+  shrinkTermGo (Meta fc x y ms) prf = Just (Meta fc x y !(shrinkTermsGo ms prf))
+  shrinkTermGo (Bind fc x b scope) prf =
+    Just (Bind fc x !(shrinkBinderGo b prf) !(shrinkTermGo scope (liftProjection prf)))
+  shrinkTermGo (App fc fn arg) prf = Just (App fc !(shrinkTermGo fn prf) !(shrinkTermGo arg prf))
+  shrinkTermGo (As fc s as tm) prf = Just (As fc s !(shrinkTermGo as prf) !(shrinkTermGo tm prf))
+  shrinkTermGo (TDelayed fc x y) prf = Just (TDelayed fc x !(shrinkTermGo y prf))
+  shrinkTermGo (TDelay fc x t y) prf = Just (TDelay fc x !(shrinkTermGo t prf) !(shrinkTermGo y prf))
+  shrinkTermGo (TForce fc r x) prf = Just (TForce fc r !(shrinkTermGo x prf))
+  shrinkTermGo (PrimVal fc c) _ = Just (PrimVal fc c)
+  shrinkTermGo (Erased fc Placeholder) _ = Just (Erased fc Placeholder)
+  shrinkTermGo (Erased fc Impossible) _ = Just (Erased fc Impossible)
   shrinkTermGo (Erased fc (Dotted t)) prf = do
     body <- shrinkTermGo t prf
     pure $ case prf of
       Rebind _ _ False => body
       _ => Erased fc (Dotted body)
-  shrinkTermGo (TType fc u) prf = Just (TType fc u)
+  shrinkTermGo (TType fc u) _ = Just (TType fc u)
 
 export
 shrinkPi : Shrinkable (PiInfo . Term)
@@ -398,16 +373,13 @@ shrinkTerm tm th = shrinkTermGo tm (Select th)
 export
 abstractLocals : {xs : Scope} -> PatternVars ys xs -> Bool -> Term xs -> Maybe (Term ys)
 abstractLocals args dots tm =
-  shrinkTermGo tm (Rebind {inner=[]} zero (inverse args) dots)
+  shrinkTermGo tm (Rebind {inner = []} zero (inverse args) dots)
 
--- Public, as the traversal is, so that a proof reads off a weakening of a
--- term what `insertNames` makes of it.
 public export
 GenWeaken Term where
   genWeakenNs = insertNames
 
-public export
-%hint
+public export %hint
 WeakenTerm : Weaken Term
 WeakenTerm = GenWeakenWeakens
 
@@ -419,46 +391,41 @@ export
 IsScoped Term where
   shrink = shrinkTerm
   thin = thinTerm
-  compatNs prf = compatTerm prf
+  compatNs = compatTerm
 
 ------------------------------------------------------------------------
--- Smart constructors
+-- Smart constructors, structural equality, sharing map, and Show
 
--- Public, so that a proof reads off the applications it builds.
 public export
 apply : FC -> Term vars -> List (Term vars) -> Term vars
-apply loc fn [] = fn
+apply _ fn [] = fn
 apply loc fn (a :: args) = apply loc (App loc fn a) args
 
--- Creates a chain of `App` nodes, each with its own file context
 public export
 applyStackWithFC : Term vars -> List (FC, Term vars) -> Term vars
 applyStackWithFC fn [] = fn
 applyStackWithFC fn ((fc, arg) :: args) = applyStackWithFC (App fc fn arg) args
 
--- Build a simple function type
 export
 fnType : FC -> Term vars -> Term vars -> Term vars
 fnType fc arg scope = Bind emptyFC (MN (known K_) 0) (Pi fc top Explicit arg) (weaken scope)
 
 export
 getFnArgs : Term vars -> (Term vars, List (Term vars))
-getFnArgs tm = getFA [] tm
+getFnArgs = getFA []
   where
-    getFA : List (Term vars) -> Term vars ->
-            (Term vars, List (Term vars))
+    getFA : List (Term vars) -> Term vars -> (Term vars, List (Term vars))
     getFA args (App _ f a) = getFA (a :: args) f
     getFA args tm = (tm, args)
 
 export
 getFn : Term vars -> Term vars
-getFn (App _ f a) = getFn f
+getFn (App _ f _) = getFn f
 getFn tm = tm
 
 export
-getArgs : Term vars -> (List (Term vars))
+getArgs : Term vars -> List (Term vars)
 getArgs = snd . getFnArgs
-
 
 export
 isErased : Term vars -> Bool
@@ -467,7 +434,7 @@ isErased _ = False
 
 export
 getLoc : Term vars -> FC
-getLoc (Local fc _ _ _) = fc
+getLoc (Local fc _ _) = fc
 getLoc (Ref fc _ _) = fc
 getLoc (Meta fc _ _ _) = fc
 getLoc (Bind fc _ _ _) = fc
@@ -477,21 +444,21 @@ getLoc (TDelayed fc _ _) = fc
 getLoc (TDelay fc _ _ _) = fc
 getLoc (TForce fc _ _) = fc
 getLoc (PrimVal fc _) = fc
-getLoc (Erased fc i) = fc
+getLoc (Erased fc _) = fc
 getLoc (TType fc _) = fc
 
 export
 Eq LazyReason where
-  (==) LInf LInf = True
-  (==) LLazy LLazy = True
-  (==) LUnknown LUnknown = True
-  (==) _ _ = False
+  LInf == LInf = True
+  LLazy == LLazy = True
+  LUnknown == LUnknown = True
+  _ == _ = False
 
 export
 Show LazyReason where
-    show LInf = "Inf"
-    show LLazy = "Lazy"
-    show LUnknown = "Unkown"
+  show LInf = "Inf"
+  show LLazy = "Lazy"
+  show LUnknown = "Unkown"
 
 export
 Eq DelayOrigin where
@@ -510,19 +477,13 @@ compatible LUnknown _ = True
 compatible _ LUnknown = True
 compatible x y = x == y
 
-export
-total
+export total
 Eq a => Eq (WhyErased a) where
   Placeholder == Placeholder = True
   Impossible == Impossible = True
   Dotted t == Dotted u = t == u
   _ == _ = False
 
--- Two terms are equal when they have one shape and their parts are equal, as
--- conversion compares them: the unifier takes two equal terms as
--- convertible without converting them. Each kind of node that holds terms
--- is compared by a function of its own, so that every recursive call is on
--- a part of its arguments.
 mutual
   eqPi : PiInfo (Term vs) -> PiInfo (Term vs') -> Bool
   eqPi Implicit Implicit = True
@@ -547,7 +508,7 @@ mutual
 
   export
   eqTerm : Term vs -> Term vs' -> Bool
-  eqTerm (Local _ _ idx _) (Local _ _ idx' _) = idx == idx'
+  eqTerm (Local _ _ ix) (Local _ _ ix') = ix == ix'
   eqTerm (Ref _ _ n) (Ref _ _ n') = n == n'
   eqTerm (Meta _ _ i args) (Meta _ _ i' args') = i == i' && eqTerms args args'
   eqTerm (Bind _ _ b sc) (Bind _ _ b' sc') = eqBinder b b' && eqTerm sc sc'
@@ -563,13 +524,9 @@ mutual
   eqTerm (TType {}) (TType {}) = True
   eqTerm _ _ = False
 
-export
-total
+export total
 Eq (Term vars) where
   (==) = eqTerm
-
-------------------------------------------------------------------------
--- Shared structural-sharing term traversal & scope checking
 
 opt2 : (a -> b -> c) -> a -> b -> Maybe a -> Maybe b -> Maybe c
 opt2 _ _ _ Nothing Nothing = Nothing
@@ -577,9 +534,6 @@ opt2 k x _ Nothing (Just y') = Just (k x y')
 opt2 k _ y (Just x') Nothing = Just (k x' y)
 opt2 k _ _ (Just x') (Just y') = Just (k x' y')
 
-||| Bottom-up/leaf-short-circuiting structural-sharing traversal over a term,
-||| tracking accumulated binder depth (`SizeOf outer`). Returns `Nothing` on
-||| unchanged subtrees so callers allocate zero nodes when nothing changes.
 export
 mapTermOpt : {0 vars : Scope} ->
              ({0 outer : Scope} -> SizeOf outer -> Term (outer ++ vars) -> Maybe (Term (outer ++ vars))) ->
@@ -617,9 +571,6 @@ mapTermOpt f = go zero
           Erased fc (Dotted t) => Erased fc . Dotted <$> go s t
           _ => Nothing
 
-||| A term with each bound reference to a name of its scope replaced by
-||| that name's local. Closed terms have no scope names to resolve, so
-||| short-circuit in O(1).
 export
 resolveNames : (vars : Scope) -> Term vars -> Term vars
 resolveNames [] tm = tm
@@ -627,11 +578,8 @@ resolveNames vars tm = fromMaybe tm (mapTermOpt step tm)
   where
     step : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vars) -> Maybe (Term (outer ++ vars))
     step s (Ref fc Bound name) =
-      (\(MkVar {varIdx} prf) => Local fc (Just False) (size s + varIdx) (weakenIsVar s prf)) <$> isVar name vars
+      (\(MkVar (MkIx i)) => Local fc (Just False) (MkIx (s.sizeInt + i))) <$> isVar name vars
     step _ _ = Nothing
-
-------------------------------------------------------------------------
--- Showing
 
 export
 withPiInfo : Show t => PiInfo t -> String -> String
@@ -640,9 +588,6 @@ withPiInfo Implicit tm = "{" ++ tm ++ "}"
 withPiInfo AutoImplicit tm = "{auto " ++ tm ++ "}"
 withPiInfo (DefImplicit t) tm = "{default " ++ show t ++ " " ++ tm ++ "}"
 
--- A term is shown as an application of its head to its arguments; each
--- kind of node that holds terms is shown by a function of its own, so that
--- every recursive call is on a part of its argument.
 mutual
   showPiInfo : {vars : _} -> PiInfo (Term vars) -> String -> String
   showPiInfo Explicit tm = "(" ++ tm ++ ")"
@@ -654,8 +599,6 @@ mutual
   showTerms [] = []
   showTerms (t :: ts) = showTerm t :: showTerms ts
 
-  -- An application but its last argument: its head and the arguments
-  -- before, separated by spaces.
   showSpine : {vars : _} -> Term vars -> String
   showSpine (App _ f a) = showSpine f ++ " " ++ showTerm a
   showSpine t = showTerm t
@@ -663,28 +606,21 @@ mutual
   export
   showTerm : {vars : _} -> Term vars -> String
   showTerm (App _ f a) = "(" ++ showSpine f ++ " " ++ showTerm a ++ ")"
-  showTerm (Local _ c idx p) = show (nameAt p) ++ "[" ++ show idx ++ "]"
+  showTerm (Local _ _ ix) = show (scopeNameAt {vars} (MkVar ix)) ++ "[" ++ show ix.unIx ++ "]"
   showTerm (Ref _ _ n) = show n
-  showTerm (Meta _ n _ args)
-      = "?" ++ show n ++ "_" ++ "[" ++ concat (intersperse ", " (showTerms args)) ++ "]"
-  showTerm (Bind _ x (Lam _ c info ty) sc)
-      = "\\" ++ showPiInfo info (showCount c ++ show x ++ " : " ++ showTerm ty) ++
-        " => " ++ showTerm sc
-  showTerm (Bind _ x (Let _ c val ty) sc)
-      = "let " ++ showCount c ++ show x ++ " : " ++ showTerm ty ++
-        " = " ++ showTerm val ++ " in " ++ showTerm sc
-  showTerm (Bind _ x (Pi _ c info ty) sc)
-      = showPiInfo info (showCount c ++ show x ++ " : " ++ showTerm ty) ++
-        " -> " ++ showTerm sc
-  showTerm (Bind _ x (PVar _ c info ty) sc)
-      = showPiInfo info ("pat " ++ showCount c ++ show x ++ " : " ++ showTerm ty) ++
-        " => " ++ showTerm sc
-  showTerm (Bind _ x (PLet _ c val ty) sc)
-      = "plet " ++ showCount c ++ show x ++ " : " ++ showTerm ty ++
-        " = " ++ showTerm val ++ " in " ++ showTerm sc
-  showTerm (Bind _ x (PVTy _ c ty) sc)
-      = "pty " ++ showCount c ++ show x ++ " : " ++ showTerm ty ++
-        " => " ++ showTerm sc
+  showTerm (Meta _ n _ args) = "?" ++ show n ++ "_[" ++ concat (intersperse ", " (showTerms args)) ++ "]"
+  showTerm (Bind _ x (Lam _ c info ty) sc) =
+    "\\" ++ showPiInfo info (showCount c ++ show x ++ " : " ++ showTerm ty) ++ " => " ++ showTerm sc
+  showTerm (Bind _ x (Let _ c val ty) sc) =
+    "let " ++ showCount c ++ show x ++ " : " ++ showTerm ty ++ " = " ++ showTerm val ++ " in " ++ showTerm sc
+  showTerm (Bind _ x (Pi _ c info ty) sc) =
+    showPiInfo info (showCount c ++ show x ++ " : " ++ showTerm ty) ++ " -> " ++ showTerm sc
+  showTerm (Bind _ x (PVar _ c info ty) sc) =
+    showPiInfo info ("pat " ++ showCount c ++ show x ++ " : " ++ showTerm ty) ++ " => " ++ showTerm sc
+  showTerm (Bind _ x (PLet _ c val ty) sc) =
+    "plet " ++ showCount c ++ show x ++ " : " ++ showTerm ty ++ " = " ++ showTerm val ++ " in " ++ showTerm sc
+  showTerm (Bind _ x (PVTy _ c ty) sc) =
+    "pty " ++ showCount c ++ show x ++ " : " ++ showTerm ty ++ " => " ++ showTerm sc
   showTerm (As _ _ n tm) = showTerm n ++ "@" ++ showTerm tm
   showTerm (TDelayed _ _ tm) = "%Delayed " ++ showTerm tm
   showTerm (TDelay _ _ _ tm) = "%Delay " ++ showTerm tm
@@ -692,7 +628,7 @@ mutual
   showTerm (PrimVal _ c) = show c
   showTerm (Erased _ (Dotted t)) = ".(" ++ showTerm t ++ ")"
   showTerm (Erased {}) = "[__]"
-  showTerm (TType _ u) = "Type"
+  showTerm (TType _ _) = "Type"
 
 export
 {vars : _} -> Show (Term vars) where

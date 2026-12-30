@@ -96,12 +96,12 @@ bufferPrefix fetch buf n = case fetch n of
 
 -- checkExternal has already established the exact import signature.
 -- checkDemands ensures that every named statement executed before this use.
-checkPrefixes : UOpId -> (UOpId -> Maybe UOpNode) -> List (Ty, UOpId) -> Either VerifyError ()
-checkPrefixes call fetch ((TBuffer, buf) :: (_, n) :: rest) = do
+checkPrefixes : UOpId -> (UOpId -> Maybe UOpNode) -> List ((Ty, RustExtension), UOpId) -> Either VerifyError ()
+checkPrefixes call fetch (((TBuffer, RustRawSlice), buf) :: (_, n) :: rest) = do
   unless (bufferPrefix fetch buf n) $
     Left (ErrTypeMismatch call (TCRUnprovedRustPrefix n buf))
   checkPrefixes call fetch rest
-checkPrefixes call _ [(TBuffer, _)] = Left (ErrTypeMismatch call TCRMissingRustBufferLen)
+checkPrefixes call _ [((TBuffer, RustRawSlice), _)] = Left (ErrTypeMismatch call TCRMissingRustBufferLen)
 checkPrefixes call fetch (_ :: rest) = checkPrefixes call fetch rest
 checkPrefixes _ _ [] = Right ()
 
@@ -280,7 +280,9 @@ checkInstructionBody ix env returns nd tys = do
     InstExtCall target => case checkExternal (externalRegistry ix) target tys nd.ty of
       Left e => err (TCRExternal e)
       Right () => case target of
-        RustCall _ => checkPrefixes nd.nodeId (scheduleNode env) (zip tys nd.src)
+        RustCall name => case resolveImport (externalRegistry ix) name of
+          Just leaf => checkPrefixes nd.nodeId (scheduleNode env) (zip (rustParams leaf) nd.src)
+          Nothing   => Right ()
         BuiltinCall _ => Right ()
     InstReturn => case (tys, returns) of
       ([], TUnit) => Right ()

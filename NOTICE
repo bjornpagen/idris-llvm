@@ -9,5 +9,16 @@ contain code derived from Idris 2 (https://github.com/idris-lang/Idris2),
 Copyright (c) 2020 Edwin Brady, under the BSD 3-Clause license in
 compiler/checker/LICENSE and libs/idris-json/LICENSE.
 
+compiler/checker/ contains algorithms and code adapted from
+elaboration-zoo (https://github.com/AndrasKovacs/elaboration-zoo),
+Copyright (c) 2016 András Kovács, under the BSD 3-Clause license in
+compiler/checker/LICENSE.
+
+compiler/checker/ contains algorithms and code adapted from smalltt
+(https://github.com/AndrasKovacs/smalltt), and bench/elaborator/ contains
+verbatim Idris 2 benchmark files from smalltt, Copyright (c) 2021 András Kovács,
+under the MIT license in LICENSES/MIT.txt, compiler/checker/LICENSE, and
+bench/elaborator/LICENSE.
+
 Third-party components in shipped binaries are inventoried in
 LICENSES/THIRD-PARTY.md.

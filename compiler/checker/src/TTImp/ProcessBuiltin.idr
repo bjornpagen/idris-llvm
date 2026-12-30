@@ -19,12 +19,7 @@ showDefType (ForeignDef {}) = "foreign function"
 showDefType (Builtin {}) = "builtin function"
 showDefType (DCon {}) = "data constructor"
 showDefType (TCon {}) = "type constructor"
-showDefType (Hole {}) = "hole"
-showDefType (BySearch {}) = "search"
-showDefType (Guess {}) = "guess"
-showDefType ImpBind = "bound name"
 showDefType (UniverseLevel {}) = "universe level"
-showDefType Delayed = "delayed"
 
 isNatural : Ref Ctxt Defs => FC -> Name -> Core Bool
 isNatural fc n = do
@@ -67,7 +62,7 @@ processNatToInteger fc fn = do
     let [arg] = filter (\p => not (isErased (multiplicity p.binder))) params
         | [] => throw $ GenericMsg fc $ "No arguments found for " ++ show_fn ++ "."
         | _ => throw $ GenericMsg fc $ "More than 1 non-erased arguments found for " ++ show_fn ++ "."
-    NTCon _ tyCon _ _ <- evalClosure ds (binderType arg.binder)
+    NTCon _ tyCon _ _ <- evalClosure ds (binderType arg.binder) >>= liftNbE . whnfView ds Env.empty
         | _ => throw $ GenericMsg fc
             $ "No type constructor found for non-erased arguement of " ++ show_fn ++ "."
     True <- isNatural fc tyCon
@@ -88,14 +83,15 @@ processIntegerToNat fc fn = do
             $ "Expected function definition, found " ++ showDefType def ++ "."
     (params, retTy) <- signature ds Env.empty !(nf ds Env.empty gdef.type)
     let neArgs = filter (\p => not (isErased (multiplicity p.binder))) params
-    argNFs <- traverse (\p => evalClosure ds (binderType p.binder)) neArgs
+    argNFs <- traverse (\p => evalClosure ds (binderType p.binder) >>= liftNbE . whnfView ds Env.empty) neArgs
     let isIntNF : ClosedNF -> Bool
         isIntNF (NPrimVal _ (PrT IntegerType)) = True
         isIntNF _ = False
     let [_] = filter isIntNF argNFs
         | [] => throw $ GenericMsg fc $ "No unrestricted arguments of type `Integer` found for " ++ show_fn ++ "."
         | _ => throw $ GenericMsg fc $ "More than one unrestricted arguments of type `Integer` found for " ++ show_fn ++ "."
-    let NTCon _ retCon _ _ = retTy
+    retForced <- liftNbE (whnfView ds Env.empty retTy)
+    let NTCon _ retCon _ _ = retForced
         | _ => throw $ GenericMsg fc
             $ "No type constructor found for return type of " ++ show_fn ++ "."
     True <- isNatural fc retCon

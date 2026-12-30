@@ -38,6 +38,14 @@ export
 read : HasIO io => WorldArray a -> Int -> io (Maybe a)
 read w i = readArray !(readIORef w.cells) i
 
+||| Slot `i`, or `def` where `i` was never written or lies outside the room.
+export %inline
+readDef : HasIO io => WorldArray a -> Int -> Lazy a -> io a
+readDef w i def = do
+  Just x <- readArray !(readIORef w.cells) i
+    | Nothing => pure def
+  pure x
+
 ||| A write succeeds or reports a negative index or a capacity beyond
 ||| the signed slot count. Allocation can still fail for a particular layout.
 public export

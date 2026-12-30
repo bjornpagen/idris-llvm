@@ -41,14 +41,18 @@ processDataOpt fc ndef NoNewtype
 checkIsType : {auto c : Ref Ctxt Defs} -> {vars : _} ->
               FC -> Name -> Env Term vars -> NF vars -> Core ()
 checkIsType loc n env nf
-    = case snd !(signature !(get Ctxt) env nf) of
+    = do defs <- get Ctxt
+         ret <- liftNbE (whnfView defs env (snd !(signature defs env nf)))
+         case ret of
            NType {} => pure ()
            _ => throw $ BadTypeConType loc n
 
 checkFamily : {auto c : Ref Ctxt Defs} -> {vars : _} ->
               FC -> Name -> Name -> Env Term vars -> NF vars -> Core ()
 checkFamily loc cn tn env nf
-    = case snd !(signature !(get Ctxt) env nf) of
+    = do defs <- get Ctxt
+         ret <- liftNbE (whnfView defs env (snd !(signature defs env nf)))
+         case ret of
            NType {} => throw $ BadDataConType loc cn tn
            NTCon _ n' _ _ =>
                  if tn == n'
@@ -102,7 +106,8 @@ relevantArgs : {auto c : Ref Ctxt Defs} ->
                Defs -> ClosedNF -> Core (List ClosedNF)
 relevantArgs defs ty
     = do (params, _) <- signature defs Env.empty ty
-         traverse (evalClosure defs . binderType) (filter (not . isErased . multiplicity) (map binder params))
+         traverse (\b => evalClosure defs (binderType b) >>= liftNbE . whnfView defs Env.empty)
+                  (filter (not . isErased . multiplicity) (map binder params))
 
 -- The family a type's head form names.
 headFamily : ClosedNF -> Maybe Name

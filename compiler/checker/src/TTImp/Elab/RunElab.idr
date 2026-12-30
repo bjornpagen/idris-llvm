@@ -1,8 +1,10 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2020 Edwin Brady
+-- Copyright (c) 2026 Bjorn Pagen
 module TTImp.Elab.RunElab
 
 import Core.Env
+import Core.Meta.Store
 import Core.Normalise
 import Core.Reflect
 import Core.Unify
@@ -15,18 +17,11 @@ import TTImp.Reflect
 import TTImp.TTImp
 import TTImp.Unelab
 
--- A continuation computes the next action, so the syntax of the macro
--- does not bound the length of its execution.
 %default covering
 
 reflectionNS : Namespace
 reflectionNS = nsOf [known KLanguage, known KReflection]
 
--- Only the pure fragment of Language.Reflection.Elab runs here. Check
--- elaborates in the caller's scope, with its own temporary bindings, and
--- Try runs its first branch inside a transactional `recover [dl, s]` so a
--- failing trial leaves no staged definitions, holes, guesses, constraints,
--- delayed elaborators, or syntax edits behind.
 elabScript : {vars : _} ->
              {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
@@ -35,7 +30,11 @@ elabScript : {vars : _} ->
              {auto o : Ref ROpts REPLOpts} ->
              RigCount -> FC -> NestedNames vars -> Env Term vars -> NF vars ->
              Core (NF vars)
-elabScript rig fc nest env (NDCon _ n _ _ args) = do
+elabScript rig fc nest env nfRaw = do
+  defs0 <- get Ctxt
+  val0 <- liftNbE (whnfView defs0 env nfRaw)
+  let NDCon _ n _ _ args = val0
+        | _ => throw (GenericMsg fc "Elaborator script did not reduce to an action")
   full@(NS ns op) <- toFullNames n
     | other => throw (Unsupported fc (RefusedElab other))
   let True = ns == reflectionNS
@@ -80,11 +79,8 @@ elabScript rig fc nest env (NDCon _ n _ _ args) = do
       throw (GenericMsg (case whereAt of EmptyFC => fc; x => x) message)
     action _ (Just KElabTry) [_, first, second] =
       recover [dl, s]
-        (do constart <- getNextEntry
+        (do constart <- getNextMetaCtxt
             res <- run first
-            -- Force constraints and proof searches introduced during the first
-            -- branch to settle before committing, so a delayed failure rolls
-            -- back cleanly and runs the fallback instead of succeeding early.
             solveConstraintsAfter constart inTerm LastChance
             pure res)
         (\err => do whenJust (refusal err) throw
@@ -95,46 +91,47 @@ elabScript rig fc nest env (NDCon _ n _ _ args) = do
       expected <- evalClosure defs ty
       syntax <- reify defs !(evalClosure defs tm)
       idx <- resolveName (knownUN KElabScript)
-      e <- newRef EST (initEStateSub idx env Refl)
+      e <- newRef EST (initEStateSub idx env env Refl)
       (checked, _) <- runDelays (const True) $
-          check rig (initElabInfo InExpr) nest env syntax (Just (glueBack env expected))
+          check {e} rig (initElabInfo InExpr) nest env syntax (Just (glueBack env expected))
       nfCleared !(get Ctxt) env checked
     action _ (Just KElabQuote) [_, tm] = do
       defs <- get Ctxt
       value <- evalClosure defs tm
-      defs <- get Ctxt
-      raw <- unelabUniqueBinders env !(quoteCleared defs env value)
+      defs' <- get Ctxt
+      raw <- unelabUniqueBinders env !(quoteCleared defs' env value)
       result raw
     action op _ _ = throw (Unsupported fc (RefusedElab op))
-elabScript _ fc _ _ _ = throw (GenericMsg fc "Elaborator script did not reduce to an action")
 
 export
 checkRunElab : {vars : _} ->
                {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
                {auto dl : Ref DLY DelayedElabs} ->
-               {auto e : Ref EST (EState vars)} ->
+               {auto e : Ref EST EState} ->
                {auto s : Ref Syn SyntaxInfo} ->
                {auto o : Ref ROpts REPLOpts} ->
                RigCount -> ElabInfo -> NestedNames vars -> Env Term vars ->
                FC -> RawImp -> Maybe (Glued vars) -> Core (Term vars, Glued vars)
 checkRunElab rig info nest env fc script exp = do
+  let infoClean = clearContHint info
   expected <- maybe (pure Nothing) atHead exp >>= maybe unknown pure
   elabTy <- appCon fc !(get Ctxt) (NS reflectionNS (knownUN KElab)) [expected]
   (tm, _) <- runDelays (const True) $
-      check rig info nest env script (Just (gnf env elabTy))
+      check rig infoClean nest env script (Just (gnf env elabTy))
   solveConstraints inTerm Normal
   act <- nfOpts withAll !(get Ctxt) env tm
   value <- elabScript rig fc nest env act
   term <- quoteCleared !(get Ctxt) env value
-  checkExp rig info env fc term (gnf env expected) exp
+  checkExp rig infoClean env fc term (gnf env expected) exp
   where
     unknown : Core (Term vars)
     unknown = metaVar fc erased env !(genName (known KScriptTy)) (TType fc !uniVar)
 
-    -- A delay of unknown reason stays at the head of what is expected: in
-    -- the script's type an unknown could be solved to a type around it.
     atHead : Glued vars -> Core (Maybe (Term vars))
-    atHead ty = case !(getNF ty) of
-      NDelayed _ LUnknown _ => pure Nothing
-      _ => Just <$> getTerm ty
+    atHead ty = do
+      defs <- get Ctxt
+      tyNF <- liftNbE (whnfView defs env !(getNF ty))
+      case tyNF of
+        NDelayed _ LUnknown _ => pure Nothing
+        _ => Just <$> getTerm ty

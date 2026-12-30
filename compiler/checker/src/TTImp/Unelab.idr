@@ -1,25 +1,27 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2020 Edwin Brady
+-- Copyright (c) 2026 Bjorn Pagen
 module TTImp.Unelab
 
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
+import Core.Meta.Store
 import Core.Normalise
+import Core.TT.Var
 import Core.Value
 
 import TTImp.TTImp
 
 import Data.String
 
-import Libraries.Data.VarSet
-
 import Libraries.Data.List.SizeOf
+import Libraries.Data.NatSet
 
 %default covering
 
-used : (idx : Nat) -> Term vars -> Bool
-used idx (Local _ _ var _) = idx == var
+used : (idx : Int) -> Term vars -> Bool
+used idx (Local _ _ ix) = idx == ix.unIx
 used idx (Bind _ _ b sc) = any (used idx) b || used (1 + idx) sc
 used idx (Meta _ _ _ args) = any (used idx) args
 used idx (App _ f a) = used idx f || used idx a
@@ -112,15 +114,15 @@ mutual
       findArgPos (Case idx p _ _) = Just idx
       findArgPos _ = Nothing
 
-      substVars : List (VarSet vs, Term vs) -> Term vs -> Term vs
-      substVars xs tm@(Local fc _ idx prf)
-          = case find ((MkVar prf `VarSet.elem`) . fst) xs of
+      substVars : List (NatSet, Term vs) -> Term vs -> Term vs
+      substVars xs tm@(Local _ _ ix)
+          = case find (NatSet.elemInt ix.unIx . fst) xs of
                  Just (_, new) => new
                  Nothing => tm
       substVars xs (Meta fc n i args)
           = Meta fc n i (map (substVars xs) args)
       substVars xs (Bind fc y b scope)
-          = Bind fc y (map (substVars xs) b) (substVars (map (bimap (weaken {tm = VarSet}) weaken) xs) scope)
+          = Bind fc y (map (substVars xs) b) (substVars (map (bimap (NatSet.addNs 1) weaken) xs) scope)
       substVars xs (App fc fn arg)
           = App fc (substVars xs fn) (substVars xs arg)
       substVars xs (As fc s as pat)
@@ -131,19 +133,19 @@ mutual
           = TDelay fc y (substVars xs t) (substVars xs z)
       substVars xs (TForce fc r y)
           = TForce fc r (substVars xs y)
-      substVars xs tm = tm
+      substVars _ tm = tm
 
-      substArgs : SizeOf vs -> List (VarSet vs, Term vars) -> Term vs -> Term (vs ++ vars)
+      substArgs : SizeOf vs -> List (NatSet, Term vars) -> Term vs -> Term (vs ++ vars)
       substArgs p substs tm =
         let
-          substs' = map (bimap (embed {tm = VarSet} {outer = vars}) (weakenNs p)) substs
+          substs' = map (bimap id (weakenNs p)) substs
           tm' = embed tm
         in
           substVars substs' tm'
 
-      argVars : {0 vs : _} -> VarSet vs -> Term vs -> VarSet vs
+      argVars : {0 vs : _} -> NatSet -> Term vs -> NatSet
       argVars acc (As _ _ as pat) = argVars (argVars acc as) pat
-      argVars acc (Local _ _ _ p) = VarSet.insert (MkVar p) acc
+      argVars acc (Local _ _ ix) = NatSet.insertInt ix.unIx acc
       argVars acc _ = acc
 
       mkClause : FC -> Nat ->
@@ -154,7 +156,7 @@ mutual
           = do let patArgs = snd (getFnArgs lhs)
                    Just pat = getAt argpos patArgs
                      | _ => pure Nothing
-                   rhs = substArgs (mkSizeOf vs) (zip (map (argVars (VarSet.empty {vs})) patArgs) args) rhs
+                   rhs = substArgs (mkSizeOf vs) (zip (map (argVars NatSet.empty) patArgs) args) rhs
                lhs' <- unelabTm Full [] clauseEnv pat
                rhs' <- unelabTm Full [] (clauseEnv ++ env) rhs
                pure $ Just $ PatClause fc lhs' rhs'
@@ -185,15 +187,16 @@ mutual
              (nest : List (Name, Nat)) ->
              Env Term vars -> Term vars ->
              Core RawImp
-  unelabTm umode nest env (Local fc _ idx p)
-      = do let nm = nameAt p
-           pure (IVar fc nm)
-  unelabTm umode nest env (Ref fc _ n) = fst <$> unelabRef umode fc n
-  unelabTm umode nest env (Meta fc n i args)
-      = do def <- lookupDefExact (Resolved i) (gamma !(get Ctxt))
-           case (def, umode) of
+  unelabTm {vars} _ _ _ (Local fc _ ix)
+      = pure (IVar fc (scopeNameAt {vars} (MkVar ix)))
+  unelabTm umode _ _ (Ref fc _ n) = fst <$> unelabRef umode fc n
+  unelabTm umode _ _ (Meta fc n i _)
+      = do mentry <- lookupMeta i
+           case (mentry, umode) of
                 (Nothing, ImplicitHoles) => pure (Implicit fc True)
-                (Just (BySearch {}), _) => pure (ISearch fc)
+                (Just entry, _) => case entry.kind of
+                  MetaSearch {} => pure (ISearch fc)
+                  _ => holeIn umode fc <$> rootIdent n
                 _ => holeIn umode fc <$> rootIdent n
   unelabTm umode nest env (Bind fc x b sc)
       = do (x' ** body) <- binderScope umode vars x sc
@@ -276,15 +279,16 @@ mutual
            pure (tm', 0, fnty)
     where
       fallbackTy : {vs : _} -> Env Term vs -> Term vs -> Core (NF vs)
-      fallbackTy e (Local _ _ _ p) = getNF (gnfLocal p e)
+      fallbackTy e (Local _ _ ix) = getNF (gnfLocal (MkVar ix) e)
       fallbackTy e (Meta fc _ i args)
           = do defs <- get Ctxt
-               Just mty <- lookupTyExact (Resolved i) (gamma defs)
+               Just entry <- lookupMeta i
                  | Nothing => pure (NErased fc Placeholder)
-               applyPiArgs fc defs e !(nfClosed defs e mty) args
+               applyPiArgs fc defs e !(nfClosed defs e (metaEntryTypeTerm entry)) args
       fallbackTy e (As _ _ _ p) = fallbackTy e p
       fallbackTy e (TForce _ _ inner)
-          = do NDelayed _ _ fty <- fallbackTy e inner
+          = do defs <- get Ctxt
+               NDelayed _ _ fty <- liftNbE (whnfView defs e !(fallbackTy e inner))
                  | _ => pure (NErased (getLoc inner) Placeholder)
                pure fty
       fallbackTy _ t = pure (NErased (getLoc t) Placeholder)
@@ -300,7 +304,9 @@ mutual
   unelabApp umode nest env fc fn arg
       = do Nothing <- caseBlock umode
              | Just tm => pure (tm, 0, Nothing)
-           (fn', hidden, fnty) <- unelabFn umode nest env fn
+           (fn', hidden, fntyRaw) <- unelabFn umode nest env fn
+           defs <- get Ctxt
+           fnty <- liftNbE (whnfView defs env fntyRaw)
            let scope : Maybe (ScopeClosure vars)
                  = case fnty of
                         NBind _ _ (Pi {}) sc => Just sc
@@ -379,12 +385,12 @@ unelabNest : {vars : _} ->
              List (Name, Nat) ->
              Env Term vars ->
              Term vars -> Core RawImp
-unelabNest mode nest env (Meta fc n i args)
+unelabNest {vars} mode _ _ (Meta fc n _ args)
     = do mkn <- intern (nameRoot n ++ showScope args)
          pure (holeIn mode fc mkn)
   where
     toName : Term vars -> Maybe Name
-    toName (Local _ _ idx p) = Just (nameAt p)
+    toName (Local _ _ ix) = Just (scopeNameAt {vars} (MkVar ix))
     toName _ = Nothing
 
     showNScope : List Name -> String

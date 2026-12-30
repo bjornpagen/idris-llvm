@@ -7,7 +7,6 @@ import Array
 import Data.Bits
 import Data.Buffer
 import Data.Nat
-import Data.Singleton
 import Linear.Notation
 import System.File
 import System.File.Buffer
@@ -102,10 +101,9 @@ bytesToString v = unsafePerformIO (packBytes (shape v) v)
       let 0 next = trans (plusSuccRightSucc i left) prf in
       setBits8 buf slot (index1 xs (natToFinLT i {prf = replace {p = LTE (S i)} next (lteAddRight (S i))})) *> loop buf xs (slot + 1) (S i) left next
     packBytes : {k : Nat} -> Extents [<k] -> Vector k Bits8 -> IO String
-    packBytes ex xs = case extLenS ex of
-      Val Z => pure ""
-      Val (S m) => let nInt : Int = cast (S m) in
-        newBuffer nInt >>= maybe (pure "") (\b => loop b xs 0 0 (S m) Refl *> getString b 0 nInt)
+    packBytes [<Z] _ = pure ""
+    packBytes [<S m] xs = let nInt : Int = cast (S m) in
+      newBuffer nInt >>= maybe (pure "") (\b => loop b xs 0 0 (S m) Refl *> getString b 0 nInt)
 
 public export
 record Span (0 r : Type) (0 n : Nat) where

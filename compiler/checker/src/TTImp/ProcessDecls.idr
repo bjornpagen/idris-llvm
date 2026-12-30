@@ -55,15 +55,18 @@ processFailing eopts nest env fc mmsg decls
         = do -- What the file left unsolved before the block is not its failure
              update UST { delayedHoles := [] }
              start <- get Ctxt
+             mark0 <- saveCtxtMark
              traverse_ (processDecl eopts nest env) decls
              after <- getTotalityErrors
-             -- Nor is what the totality check already found wrong in it: the
-             -- file as it was is judged in a trial of its own.
-             before <- given !(speculate [] (put Ctxt start *> getTotalityErrors))
-             case after \\ before of
-                  -- It had better have left holes unsolved
-                  [] => toList <$> checkDelayedHoles
-                  errs => pure errs
+             delayed <- toList <$> checkDelayedHoles
+             case after of
+                  [] => pure delayed
+                  _ => do
+                    rollbackCtxtTo mark0 start
+                    before <- getTotalityErrors
+                    case after \\ before of
+                         [] => pure delayed
+                         errs => pure errs
 
 -- Implemented in Idris.Desugar, which makes every pragma and sees the
 -- interface and implementation elaborators, above this module

@@ -103,7 +103,7 @@ withCallArgs fc env sub = go [<] env sub [] []
   where
     localAt : {0 seen : SnocList Name} -> {0 x : Name} -> {0 xs : Scope} ->
               Bool -> SizeOf seen -> Term (seen <>> x :: xs)
-    localAt letVar s = let MkVar p = mkVarChiply {nm = x} s in Local fc (Just letVar) _ p
+    localAt letVar s = localOf fc (Just letVar) (mkVarChiply {nm = x} s)
 
     notLetArgs : {0 seen : SnocList Name} -> {0 xs : Scope} -> SizeOf seen ->
                  Env Term xs -> List (Term (seen <>> xs)) -> List (Term (seen <>> xs))

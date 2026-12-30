@@ -36,16 +36,19 @@ import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
 
+import Core.Meta.Store
+import Core.TT.Var
+
 %default covering
 
 impossibleErrOK : {auto c : Ref Ctxt Defs} ->
                   Defs -> Error -> Core Bool
 impossibleErrOK defs (CantConvert fc gam env l r)
     = do let defs = { gamma := gam } defs
-         mismatchNF StopAtDelays defs !(nf defs env l) !(nf defs env r)
+         mismatchNF StopAtDelays defs env !(nf defs env l) !(nf defs env r)
 impossibleErrOK defs (CantSolveEq fc gam env l r)
     = do let defs = { gamma := gam } defs
-         mismatchNF StopAtDelays defs !(nf defs env l) !(nf defs env r)
+         mismatchNF StopAtDelays defs env !(nf defs env l) !(nf defs env r)
 impossibleErrOK defs (CyclicMeta {}) = pure True
 impossibleErrOK defs (AllFailed errs@(_ :: _))
     = allM (impossibleErrOK defs) (map snd errs)
@@ -131,27 +134,30 @@ findLinear top patBinds inner rig tm acc
       findLinArg : {vars : _} ->
                    RigCount -> ClosedNF -> List (Term vars) -> List (Nat, Name, RigCount) ->
                    Core (List (Nat, Name, RigCount))
-      findLinArg rig ty@(NBind _ _ (Pi _ c _ _) _) (As _ u a p :: as) acc
-          = if isLinear (rigMult c rig)
+      findLinArg _ _ [] acc = pure acc
+      findLinArg {vars} rig tyRaw allArgs@(arg0 :: as) acc = do
+        defs <- get Ctxt
+        ty <- liftNbE (whnfView defs Env.empty tyRaw)
+        case (ty, arg0) of
+          (NBind _ _ (Pi _ c _ _) _, As _ u a p) =>
+            if isLinear (rigMult c rig)
                then case u of
                          UseLeft => findLinArg rig ty (p :: as) acc
                          UseRight => findLinArg rig ty (a :: as) acc
                else findLinArg rig ty (p :: as) !(findLinArg rig ty [a] acc)
-      findLinArg rig (NBind fc x (Pi _ c _ _) sc) (a :: as) acc
-          = do acc' <- case a of
-                    Local _ _ idx prf =>
-                      pure (if idx >= inner && idx < inner + patBinds
-                               then (minus (inner + patBinds) (S idx), nameAt prf, rigMult c rig) :: acc
-                               else acc)
-                    _ => findLinear False patBinds inner (c |*| rig) a acc
-               let _ :: _ = as | [] => pure acc'
-               defs <- get Ctxt
-               let loc = case a of Local at _ _ _ => at; _ => fc
-               sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref loc Bound x))
-               findLinArg rig sc' as acc'
-      findLinArg rig ty (a :: as) acc
-          = findLinArg rig ty as !(findLinear False patBinds inner rig a acc)
-      findLinArg _ _ [] acc = pure acc
+          (NBind fc x (Pi _ c _ _) sc, a) => do
+            acc' <- case a of
+                      Local _ _ ix =>
+                        let idx = cast {to = Nat} (max 0 ix.unIx) in
+                        pure (if idx >= inner && idx < inner + patBinds
+                                 then (minus (inner + patBinds) (S idx), scopeNameAt {vars} (MkVar ix), rigMult c rig) :: acc
+                                 else acc)
+                      _ => findLinear False patBinds inner (c |*| rig) a acc
+            let _ :: _ = as | [] => pure acc'
+            let loc = case a of Local at _ _ => at; _ => fc
+            sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref loc Bound x))
+            findLinArg rig sc' as acc'
+          (_, a) => findLinArg rig ty as !(findLinear False patBinds inner rig a acc)
 
 total
 setLinear : IntMap RigCount -> Term vars -> Term vars
@@ -285,9 +291,12 @@ checkAlone n mult tm
                       else pure Undecided
   where
     closeEnv : Defs -> ClosedNF -> Core ClosedTerm
-    closeEnv defs (NBind bfc x (PVar {}) sc)
-        = closeEnv defs !(applyScopeWith ReturnsReducing defs sc (toClosure defaultOpts Env.empty (Ref bfc Bound x)))
-    closeEnv defs nf = quoteCleared defs Env.empty nf
+    closeEnv defs nfRaw = do
+      nfForced <- liftNbE (whnfView defs Env.empty nfRaw)
+      case nfForced of
+        NBind bfc x (PVar {}) sc =>
+          closeEnv defs !(applyScopeWith ReturnsReducing defs sc (toClosure defaultOpts Env.empty (Ref bfc Bound x)))
+        _ => quoteCleared defs Env.empty nfForced
 
 lhsOf : FC -> Int -> List Pat -> ClosedTerm
 lhsOf fc n ps = apply fc (Ref fc Func (Resolved n)) (map (mkTerm []) ps)
@@ -376,7 +385,7 @@ checkClauseLHS : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST USt
                                  Env Term vars', NestedNames vars',
                                  Term vars', Term vars', Unified)))
 checkClauseLHS mult n opts nest env fc lhs_in
-    = do before <- getNextEntry
+    = do before <- getNextMetaCtxt
          holes <- getHoles
          guesses <- getGuesses
          (lhs, (vars' ** (sub, env', nest', lhstm, lhsty, dotted, unified))) <-
@@ -388,24 +397,26 @@ checkClauseLHS mult n opts nest env fc lhs_in
               traverse_ (namesNoPattern before) (keys holes ++ keys guesses)
          pure (lhs, (vars' ** (sub, env', nest', lhstm, lhsty, unified)))
   where
-    isPattern : (before : Int) -> Int -> Core Bool
+    isPattern : (before : MetaId) -> MetaId -> Core Bool
     isPattern before i
         = do let True = i >= before
                   | False => pure False
-             Just ImpBind <- lookupDefExact (Resolved i) (gamma !(get Ctxt))
-                  | _ => pure False
-             pure True
+             Just entry <- lookupMeta i
+                  | Nothing => pure False
+             pure $ case entry.kind of
+               MetaImpBind => True
+               _ => False
 
     -- An unknown of the term around the clause has one value whatever the
     -- clause is matched with, so the clause's own variables are not in it.
-    namesNoPattern : (before : Int) -> Int -> Core ()
+    namesNoPattern : (before : MetaId) -> MetaId -> Core ()
     namesNoPattern before i
-        = do defs <- get Ctxt
-             Just gdef <- lookupCtxtExact (Resolved i) (gamma defs)
+        = do Just entry <- lookupMeta i
                   | Nothing => pure ()
-             Just soln <- metaSolution (definition gdef)
+             let Just soln0 = metaSolutionTerm entry
                   | Nothing => pure ()
-             soln <- normaliseOpts ({ asPatterns := RemovesAs } withHoles) defs Env.empty soln
+             defs <- get Ctxt
+             soln <- normaliseOpts ({ asPatterns := RemovesAs } withHoles) defs Env.empty soln0
              when !(Core.Core.anyM (isPattern before) (foldMetas (\_, j, js => j :: js) [] soln)) $
                 throw (BadDotPattern fc Env.empty NotConstructor soln soln)
 
@@ -588,7 +599,7 @@ checkClause {vars} mult vis totreq n opts nest env
                 := Pi vfc top Explicit wvalTy :: wvalEnv
 
           var : Term (wargs ++ xs)
-              := Local vfc (Just False) Z First
+              := Local vfc (Just False) (MkIx 0)
 
           binder : Term (wargs ++ xs) -> Term xs
                  := Bind vfc wargn (Pi vfc rig Explicit wvalTy)
@@ -616,7 +627,7 @@ checkClause {vars} mult vis totreq n opts nest env
                            [ wvalTy'
                            , wvalTy'
                            , weaken wval
-                           , Local vfc (Just False) Z First
+                           , Local vfc (Just False) (MkIx 0)
                            ]
 
           scenv : Env Term (wargs ++ xs)
@@ -625,13 +636,13 @@ checkClause {vars} mult vis totreq n opts nest env
                 :: wvalEnv
 
           var : Term (wargs ++ xs)
-              := Local vfc (Just False) (S Z) (Later First)
+              := Local vfc (Just False) (MkIx 1)
 
           binder : Term (wargs ++ xs) -> Term xs
                  := \ t => Bind vfc wargn (Pi vfc rig Explicit wvalTy)
                          $ Bind vfc name  (Pi vfc rigPrf Implicit eqTy) t
 
-      pure (wargs ** (scenv, var, Just (MkVar First), binder))
+      pure (wargs ** (scenv, var, Just Var.first, binder))
 
     -- Rewrite the clauses in the block to use an updated LHS.
     -- 'drop' is the number of additional with arguments we expect

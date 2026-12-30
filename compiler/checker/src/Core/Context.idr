@@ -5,7 +5,10 @@ module Core.Context
 import        Core.Case.CaseTree
 import public Core.Context.Context
 import public Core.Core
+import public Core.NbE
+import public Core.Meta.Frontier
 import        Core.Env
+import        Core.Value
 import public Core.Name
 import        Core.Options
 import public Core.Options.Log
@@ -65,6 +68,7 @@ initSize = 10000
 initCtxtS : Ref Interned Idents -> TimeTracer -> Int -> Core Context
 initCtxtS ids work s
     = do aref <- coreLift (Array.World.new s)
+         undoTrail <- coreLift (newUndoTrail 1024)
          resolving <- coreLift (Array.World.new 64)
          unimporting <- coreLift (newIORef noneUnimported)
          next <- coreLift (newIORef 0)
@@ -75,7 +79,7 @@ initCtxtS ids work s
             , possibles = empty
             , content = aref
             , branchDepth = 0
-            , staging = empty
+            , undo = undoTrail
             , visibleNS = SortedMap.empty
             , lookupReturns = ReturnsEvery
             , hidden = empty
@@ -131,11 +135,30 @@ entryAt ctxt idx
            | _ => pure Nothing
          pure (Just entry)
 
-||| `entry` at `idx`, an index the context has made.
+||| Raw unlogged slot write (used for initial `ClaimedFor` in `newEntry` and
+||| pure `Coded -> Decoded` TTC memoization in `cacheDecodedEntry`).
+setEntryRaw : Context -> Int -> ContextEntry -> Core ()
+setEntryRaw ctxt idx entry = written ctxt idx (HoldsEntry entry)
+
+||| Write `entry` at `idx` in place, recording the previous `ContextSlot` onto
+||| `ctxt.undo` iff `ctxt.branchDepth > 0`.
 export
 setEntry : Context -> Int -> ContextEntry -> Core ()
-setEntry ctxt idx entry
-    = written ctxt idx (HoldsEntry entry)
+setEntry ctxt idx entry = do
+  Wrote <- coreLift (writeSlotWithUndo ctxt.branchDepth ctxt.undo ctxt.content idx (HoldsEntry entry))
+    | NoSlot => throw (InternalError ("the context's table has no slot for the index " ++ show idx))
+  pure ()
+
+||| Pure memoization of a decoded `.ttc` entry (`Core.TTC.readBinding`): only
+||| replaces an untouched `Coded` slot, never logs to `undo` (so decoded `.ttc`
+||| definitions stay cached across rolled-back speculative branches), and never
+||| clobbers an already-written `Decoded` slot.
+export
+cacheDecodedEntry : Context -> Int -> ContextEntry -> Core ()
+cacheDecodedEntry ctxt idx entry = do
+  Just (HoldsEntry (Coded {})) <- slotAt ctxt idx
+    | _ => pure ()
+  setEntryRaw ctxt idx entry
 
 public export
 getNameID : Name -> Context -> Maybe Int
@@ -148,18 +171,12 @@ getPosition n ctxt = case getNameID n ctxt of
     Just idx => pure (idx, ctxt)
     Nothing => newEntry n ctxt
 
--- Add the name to the context, or update the existing entry if it's already
--- there.
--- If we're not at the top level, add it to the staging area.
--- Either way the position is defined from here on: its name is its
--- definition's.
+-- Always write `content[idx]` in place (undo-logged when `branchDepth > 0`).
 addEntry : Name -> ContextEntry -> Context -> Core (Int, Context)
 addEntry n entry ctxt_in
     = do (idx, ctxt) <- getPosition n ctxt_in
-         if branchDepth ctxt == 0
-            then do setEntry ctxt idx entry
-                    pure (idx, ctxt)
-            else pure (idx, { staging $= insert idx entry } ctxt)
+         setEntry ctxt idx entry
+         pure (idx, ctxt)
 
 returnDef : LookupScope -> GlobalDef -> Maybe GlobalDef
 returnDef ReturnsEvery def = Just def
@@ -171,13 +188,9 @@ returnDef ReturnsReducing def
                     else Nothing
            _ => Nothing
 
--- The entry at a position: the one staged, if there is one (none is at the
--- top level), else the one held.
+-- O(1) direct `WorldArray` read at every `branchDepth` (0 `IntMap.lookup`).
 entryById : Int -> Context -> Core (Maybe ContextEntry)
-entryById idx ctxt
-    = case lookup idx (staging ctxt) of
-           Just entry => pure (Just entry)
-           Nothing => entryAt ctxt idx
+entryById idx ctxt = entryAt ctxt idx
 
 ||| Whether a name so defined is defined, not only declared: another module
 ||| may define a name one declares.
@@ -359,6 +372,91 @@ export
 lookupCtxtExact : Name -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExact n ctxt = lookupCtxtExactWith (lookupReturns ctxt) n ctxt
 
+------------------------------------------------------------------------------
+-- Infallible NbE hot-path readers (zero error boxing on Decoded / MetaStore)
+------------------------------------------------------------------------------
+
+%inline
+coldCoreMaybe : Core (Maybe a) -> NbE (Maybe a)
+coldCoreMaybe act = liftIO (coreRun act (\_ => Prelude.pure Nothing) Prelude.pure)
+
+export %inline
+entryAtNbE : Context -> Int -> NbE (Maybe ContextEntry)
+entryAtNbE ctxt idx = do
+  Just (HoldsEntry entry) <- liftIO (Array.World.read (content ctxt) idx)
+    | _ => pure Nothing
+  pure (Just entry)
+
+export %inline
+entryByIdNbE : Int -> Context -> NbE (Maybe ContextEntry)
+entryByIdNbE idx ctxt = entryAtNbE ctxt idx
+
+||| Fast O(1) `Decoded` global lookup by slot ID in `NbE`, falling back to
+||| one-time TTC row decoding only on cold `Coded` entries.
+export
+lookupByIdNbE : LookupScope -> Int -> Context -> NbE (Maybe GlobalDef)
+lookupByIdNbE scope idx ctxt = do
+  Just entry <- entryByIdNbE idx ctxt
+    | Nothing => pure Nothing
+  case entry of
+    Decoded binding => pure (returnDef scope (either id snd binding))
+    Coded {} => coldCoreMaybe (shownAt scope idx ctxt entry)
+
+||| Fast `Decoded` global lookup by `Name` in `NbE`, handling cold unimported
+||| transitive private walks once and caching into `ctxt.unimported`.
+export
+lookupCtxtNbE : LookupScope -> Name -> Context -> NbE (Maybe GlobalDef)
+lookupCtxtNbE scope n ctxt = case getNameID n ctxt of
+  Just idx => lookupByIdNbE scope idx ctxt
+  Nothing => coldCoreMaybe $ do
+    Just b <- lookupUnimportedBinding n ctxt | Nothing => pure Nothing
+    pure (returnDef scope (either id snd (applyVerdict (lookup n ctxt.reachedVerdicts) b)))
+
+export %inline
+lookupDefNbE : Name -> Context -> NbE (Maybe Def)
+lookupDefNbE n gam = map definition <$> lookupCtxtNbE (lookupReturns gam) n gam
+
+export %inline
+lookupTyNbE : Name -> Context -> NbE (Maybe ClosedTerm)
+lookupTyNbE n gam = map (.type) <$> lookupCtxtNbE (lookupReturns gam) n gam
+
+||| Pure O(1) name-to-slot resolution (replaces monadic `resolved` in `Eval.evalAlts`).
+export %inline
+resolvedNameFast : Context -> Name -> Name
+resolvedNameFast _ n@(Resolved _) = n
+resolvedNameFast gam n = maybe n Resolved (getNameID n gam)
+
+||| Non-decoding full-name lookup in `NbE`: reads `Coded _ n _`, `Decoded`, or
+||| `ClaimedFor n` directly from `Context.content` without decoding TTC bodies on
+||| `ReturnsEvery`.
+export
+fullNameNbE : Context -> Name -> NbE Name
+fullNameNbE gam (Resolved i) = do
+  Just entry <- entryByIdNbE i gam
+    | Nothing => do
+        Just (ClaimedFor n) <- liftIO (Array.World.read (content gam) i)
+          | _ => pure (Resolved i)
+        pure n
+  case (entry, lookupReturns gam) of
+    (Coded _ n _, ReturnsEvery) => pure n
+    (Decoded binding, scope) =>
+      pure (maybe (Resolved i) fullname (returnDef scope (either id snd binding)))
+    (Coded {}, ReturnsReducing) =>
+      maybe (Resolved i) fullname <$> lookupByIdNbE ReturnsReducing i gam
+fullNameNbE _ n = pure n
+
+export %inline
+readMetaNbE : MetaStore ClosedNF -> MetaId -> NbE (Maybe (MetaEntry ClosedNF))
+readMetaNbE store mid = liftPrim (readMetaPrim store mid)
+
+export %inline
+cacheMetaNFNbE : MetaStore ClosedNF -> MetaId -> ClosedNF -> NbE ()
+cacheMetaNFNbE store mid val = liftPrim (cacheMetaNFPrim store mid val)
+
+export %inline
+getMetaEpochNbE : MetaStore ClosedNF -> NbE Int
+getMetaEpochNbE store = liftPrim (getMetaEpochPrim store)
+
 ||| Check if the given name has been hidden by the `%hide` directive.
 export
 isHidden : Name -> Context -> Bool
@@ -430,12 +528,8 @@ commitCtxt ctxt
       if d <= 0
          then pure ctxt
          else if d == 1
-                 then -- add all the things from 'staging' to the real array,
-                      -- which has every staged index: each was made in the
-                      -- branch
-                      do traverse_ (\(idx, val) => setEntry ctxt idx val)
-                                   (toList (staging ctxt))
-                         pure ({ staging := empty, branchDepth := 0 } ctxt)
+                 then do coreLift (resetTrail ctxt.undo)
+                         pure ({ branchDepth := 0 } ctxt)
                  else pure ({ branchDepth := d - 1 } ctxt)
 
 ||| Produce a new global definition with a lot of default values
@@ -646,16 +740,10 @@ mutual
   onNamesPats f (p :: ps) = pure (!(onNamesPat f p) :: !(onNamesPats f ps))
 
 fullNames : Context -> OnNames
-fullNames gam = MkOnNames (full gam) fullMeta
-  where
-    fullMeta : Name -> Int -> Core (Name, Int)
-    fullMeta x i = pure (fromMaybe x !(definedName gam i), i)
+fullNames gam = MkOnNames (full gam) (\x, i => pure (x, i))
 
 resolvedNames : Context -> OnNames
-resolvedNames gam = MkOnNames (indexedNameM gam) resolveMeta
-  where
-    resolveMeta : Name -> Int -> Core (Name, Int)
-    resolveMeta x i = pure (maybe (x, i) (MkPair x) (getNameID x gam))
+resolvedNames gam = MkOnNames (indexedNameM gam) (\x, i => pure (x, i))
 
 namesFor : Naming -> Context -> OnNames
 namesFor ToFull = fullNames
@@ -664,6 +752,28 @@ namesFor ToResolved = resolvedNames
 export
 HasNames (Term vars) where
   onNames to gam = onNamesTerm (namesFor to gam)
+
+export
+HasNames (NHead free) where
+  onNames to defs (NRef k n) = NRef k <$> onNames to defs n
+  onNames _ _ hd = pure hd
+
+export
+HasNames (UnfoldHead free) where
+  onNames to defs (UHTopVar n) = UHTopVar <$> onNames to defs n
+  onNames to defs (UHSolved n i ma) = (\n' => UHSolved n' i ma) <$> onNames to defs n
+
+export
+HasNames (NF free) where
+  onNames to defs (NApp fc hd xs) = pure $ NApp fc !(onNames to defs hd) xs
+  onNames to defs (VGlue fc hd xs cell) = pure $ VGlue fc !(onNames to defs hd) xs cell
+  onNames to defs (NDCon fc n tag arity xs) = pure $ NDCon fc !(onNames to defs n) tag arity xs
+  onNames to defs (NTCon fc n arity xs) = pure $ NTCon fc n arity xs
+  onNames to defs (NAs fc side a b) = pure $ NAs fc side !(onNames to defs a) !(onNames to defs b)
+  onNames to defs (NDelayed fc lz v) = pure $ NDelayed fc lz !(onNames to defs v)
+  onNames to defs (NForce fc lz v xs) = pure $ NForce fc lz !(onNames to defs v) xs
+  onNames to defs (NType fc n) = pure $ NType fc !(onNames to defs n)
+  onNames _ _ nf = pure nf
 
 export
 HasNames (CaseTree vars) where
@@ -754,43 +864,41 @@ clausesOf (LiveBody _ cs) = Just (map clauseSides cs)
 clausesOf (StoredBody _ cs) = map decodeStoredClause <$> cs
 clausesOf (FrozenBody _ cs) = map decodeStoredClause <$> cs
 
-||| What a walk of a definition's case tree makes of a leaf it reaches: its
-||| right-hand side as a term in its own scope, the variables the walk
-||| binds, which is where the evaluator runs it (`Outer`'s `Leaf`); and
-||| what that right-hand side computes once its arguments are given.
+||| Unified case-tree leaf reader serving both `Core` (`walkTree` -> `leafTerm`)
+||| and `NbE` (`walkTreeNbE` -> `leafTermNbE`).
 public export
 record Leaves (t : Scoped) where
   constructor MkLeaves
-  leafTerm : {0 vs : Scope} -> t vs -> Core (Term (vs ++ Scope.empty))
-  leafHead : {0 vs : Scope} -> t vs -> Core ResultHead
+  leafTerm    : {0 vs : Scope} -> t vs -> Core (Term (vs ++ Scope.empty))
+  leafTermNbE : {0 vs : Scope} -> t vs -> NbE (Term (vs ++ Scope.empty))
+  leafHead    : {0 vs : Scope} -> t vs -> Core ResultHead
 
 ||| A leaf's term in its own scope, which is the scope the leaf already has.
 public export
 ownScope : {0 vs : Scope} -> Term vs -> Term (vs ++ Scope.empty)
 ownScope tm = replace {p = Term} (sym (appendNilRightNeutral vs)) tm
 
-liveLeaf : {0 vs : Scope} -> Term vs -> Core (Term (vs ++ Scope.empty))
-liveLeaf tm = pure (ownScope tm)
-
 liveHead : {0 vs : Scope} -> Term vs -> Core ResultHead
 liveHead tm = pure (resultHead tm)
-
-storedLeaf : {0 vs : Scope} -> StoredLeaf vs -> Core (Term (vs ++ Scope.empty))
-storedLeaf l
-    = do Nothing <- coreLift (readIORef l.decoded)
-           | Just tm => pure (ownScope tm)
-         let tm = Stored.decode (mkSizeOf vs) l.root
-         coreLift (writeIORef l.decoded (Just tm))
-         pure (ownScope tm)
 
 storedLeafHead : {0 vs : Scope} -> StoredLeaf vs -> Core ResultHead
 storedLeafHead l = pure (storedHead l.root)
 
-frozenLeaf : {0 vs : Scope} -> Root vs -> Core (Term (vs ++ Scope.empty))
-frozenLeaf {vs} r = pure (ownScope (Stored.decode (mkSizeOf vs) r))
-
 frozenLeafHead : {0 vs : Scope} -> Root vs -> Core ResultHead
 frozenLeafHead r = pure (storedHead r)
+
+mkLeaves : ({0 vs : Scope} -> t vs -> NbE (Term (vs ++ Scope.empty))) ->
+           ({0 vs : Scope} -> t vs -> Core ResultHead) ->
+           Leaves t
+mkLeaves rd hd = MkLeaves (liftNbE . rd) rd hd
+
+storedLeafNbE : {0 vs : Scope} -> StoredLeaf vs -> NbE (Term (vs ++ Scope.empty))
+storedLeafNbE l = do
+  Nothing <- liftIO (readIORef l.decoded)
+    | Just tm => pure (ownScope tm)
+  let tm = Stored.decode (mkSizeOf vs) l.root
+  liftIO (writeIORef l.decoded (Just tm))
+  pure (ownScope tm)
 
 ||| A pattern-matching definition's case tree, given to a walk that reads
 ||| it: a live tree's leaf is its term as it is held; a stored tree's leaf
@@ -799,12 +907,13 @@ frozenLeafHead r = pure (storedHead r)
 ||| the first time it is walked. A frozen tree decodes purely with no `IORef`.
 export
 walkTree : Body args -> ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> Core r) -> Core r
-walkTree (PendingCase ct _) k = k (MkLeaves liveLeaf liveHead) ct
-walkTree (LiveBody ct _) k = k (MkLeaves liveLeaf liveHead) ct
-walkTree (FrozenBody ct _) k = k (MkLeaves frozenLeaf frozenLeafHead) ct
+walkTree (PendingCase ct _) k = k (mkLeaves (Core.NbE.pure . ownScope) liveHead) ct
+walkTree (LiveBody ct _) k = k (mkLeaves (Core.NbE.pure . ownScope) liveHead) ct
+walkTree (FrozenBody ct _) k
+    = k (mkLeaves (\{vs}, r => Core.NbE.pure (ownScope (Stored.decode (mkSizeOf vs) r))) frozenLeafHead) ct
 walkTree (StoredBody ct _) k
     = do leaves <- slotted ct
-         k (MkLeaves storedLeaf storedLeafHead) leaves
+         k (mkLeaves storedLeafNbE storedLeafHead) leaves
   where
     slotOf : Root vs -> Core (StoredLeaf vs)
     slotOf r = MkStoredLeaf r <$> coreLift (newIORef Nothing)
@@ -815,9 +924,32 @@ walkTree (StoredBody ct _) k
     slotted tree
         = do Nothing <- coreLift (readIORef tree.slots)
                | Just leaves => pure leaves
-             leaves <- traverseTerms @{Applicative.CORE} pure slotOf tree.roots
+             leaves <- traverseTerms @{Applicative.CORE} Core.Core.pure slotOf tree.roots
              coreLift (writeIORef tree.slots (Just leaves))
              pure leaves
+
+||| Walk a `PMDef` case tree directly in `NbE` with lazy per-leaf `Stored.decode`
+||| memoization and zero error boxing.
+export
+walkTreeNbE : Body args -> ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> NbE r) -> NbE r
+walkTreeNbE (PendingCase ct _) k = k (mkLeaves (Core.NbE.pure . ownScope) liveHead) ct
+walkTreeNbE (LiveBody ct _) k    = k (mkLeaves (Core.NbE.pure . ownScope) liveHead) ct
+walkTreeNbE (FrozenBody ct _) k
+    = k (mkLeaves (\{vs}, r => Core.NbE.pure (ownScope (Stored.decode (mkSizeOf vs) r))) frozenLeafHead) ct
+walkTreeNbE (StoredBody ct _) k = do
+  leaves <- slottedNbE ct
+  k (mkLeaves storedLeafNbE storedLeafHead) leaves
+  where
+    slotOfNbE : Root vs -> NbE (StoredLeaf vs)
+    slotOfNbE r = MkStoredLeaf r <$> liftIO (newIORef Nothing)
+
+    slottedNbE : StoredTree args -> NbE (CaseTree' StoredLeaf args)
+    slottedNbE tree = do
+      Nothing <- liftIO (readIORef tree.slots)
+        | Just leaves => pure leaves
+      leaves <- traverseTerms @{Applicative.NBE} Core.NbE.pure slotOfNbE tree.roots
+      liftIO (writeIORef tree.slots (Just leaves))
+      pure leaves
 
 export
 HasNames (Env Term vars) where
@@ -1105,6 +1237,7 @@ public export
 record Defs where
   constructor MkDefs
   gamma : Context
+  metas : MetaStore ClosedNF
   mutData : List Name -- Currently declared but undefined data types
   currentNS : Namespace -- namespace for current definitions
   ownNS : Namespace -- the checked file's own, which no other file has
@@ -1145,10 +1278,9 @@ record Defs where
      -- ^ as yet unreported warnings
   files : Ref Files ModuleFiles
      -- ^ the session's, shared by every context it makes
-  frontiers : IntMap (List Int)
-     -- ^ per solved unknown, the unsolved unknowns its solution reaches,
-     -- as read from the solutions this context holds: kept beside them, so
-     -- that every restore of a context restores what was read from it
+  frontiers : FrontierGraph
+     -- ^ persistent dependency-scoped frontier & reverse-direct graph across
+     -- `Defs.metas`, restored in O(1) on speculative rollback via `Moment.atCtxt`
 
 -- Label for context references
 export
@@ -1160,9 +1292,11 @@ data Ctxt : Type where
 initDefsWith : Ref Interned Idents -> Ref Files ModuleFiles -> TimeTracer -> Core Defs
 initDefsWith ids files work
     = do gam <- initCtxt ids work
+         ms  <- coreLift (newMetaStore 4096)
          opts <- defaults
          pure $ MkDefs
            { gamma = gam
+           , metas = ms
            , mutData = []
            , currentNS = mainNS
            , ownNS = mainNS
@@ -1182,7 +1316,7 @@ initDefsWith ids files work
            , allImported = []
            , warnings = []
            , files = files
-           , frontiers = empty
+           , frontiers = emptyFrontierGraph
            }
 
 ||| Every session owns its identifiers, files and world sequence.
@@ -1260,6 +1394,11 @@ export
 chargeWork : TimeTracer -> (WorkDone -> WorkDone) -> Core ()
 chargeWork TracerOff _ = pure ()
 chargeWork (TracerOn session) f = coreLift (modifyIORef session.counters f)
+
+export %inline
+chargeWorkNbE : TimeTracer -> (WorkDone -> WorkDone) -> NbE ()
+chargeWorkNbE TracerOff _ = pure ()
+chargeWorkNbE (TracerOn session) f = liftIO (modifyIORef session.counters f)
 
 export
 countWork : {auto c : Ref Ctxt Defs} -> (WorkDone -> WorkDone) -> Core ()
@@ -1480,6 +1619,117 @@ export
 depth : {auto c : Ref Ctxt Defs} ->
       Core Nat
 depth = cast . branchDepth . gamma <$> get Ctxt
+
+------------------------------------------------------------------------------
+-- Speculative UndoTrail & MetaStore Core wrappers (W3.1a + W3.1b + W3.4c)
+------------------------------------------------------------------------------
+
+export %inline
+metaUndoLogger : Defs -> UndoLogger IO ClosedNF
+metaUndoLogger defs = metaUndoLoggerFor defs.gamma.branchDepth defs.gamma.undo
+
+export %inline
+saveCtxtMark : {auto c : Ref Ctxt Defs} -> Core UndoMark
+saveCtxtMark = do
+  defs <- get Ctxt
+  coreLift (saveMark defs.gamma.undo defs.metas)
+
+export
+rollbackCtxtTo : {auto c : Ref Ctxt Defs} -> UndoMark -> Defs -> Core ()
+rollbackCtxtTo mark startDefs = do
+  defs <- get Ctxt
+  coreLift (rollbackTo defs.gamma.undo defs.gamma.content defs.metas mark)
+  put Ctxt startDefs
+
+export
+captureCtxtDelta : {auto c : Ref Ctxt Defs} -> UndoMark -> Core (TrailDelta ContextSlot ClosedNF)
+captureCtxtDelta mark = do
+  defs <- get Ctxt
+  coreLift (captureDelta defs.gamma.undo defs.gamma.content defs.metas mark)
+
+export
+replayCtxtDelta : {auto c : Ref Ctxt Defs} ->
+                  (enclosingDepth : Int) ->
+                  TrailDelta ContextSlot ClosedNF ->
+                  Core ()
+replayCtxtDelta enclosingDepth delta = do
+  defs <- get Ctxt
+  True <- coreLift (replayDelta enclosingDepth defs.gamma.undo defs.gamma.content defs.metas delta)
+    | False => throw (InternalError "replayCtxtDelta: table slot out of range")
+  pure ()
+
+export
+allocMeta : {auto c : Ref Ctxt Defs} -> MetaEntry ClosedNF -> Core MetaId
+allocMeta entry = do
+  defs <- get Ctxt
+  Just (mid, _) <- coreLift (freshMeta defs.metas entry)
+    | Nothing => throw (InternalError "MetaStore capacity exceeded")
+  pure mid
+
+export %inline
+lookupMeta : {auto c : Ref Ctxt Defs} -> MetaId -> Core (Maybe (MetaEntry ClosedNF))
+lookupMeta mid = do
+  defs <- get Ctxt
+  coreLift (readMeta defs.metas mid)
+
+export %inline
+getNextMetaCtxt : {auto c : Ref Ctxt Defs} -> Core MetaId
+getNextMetaCtxt = do
+  defs <- get Ctxt
+  coreLift (getNextMeta defs.metas)
+
+export
+solveMetaCtxt : {auto c : Ref Ctxt Defs} -> MetaId -> ClosedTerm ->
+                Maybe ClosedNF -> List MetaId -> Bool -> Core ()
+solveMetaCtxt mid rhs mnf deps transp = do
+  defs <- get Ctxt
+  True <- coreLift (solveMeta (metaUndoLogger defs) defs.metas mid rhs mnf deps transp)
+    | False => throw (InternalError ("Invalid MetaId in solveMetaCtxt: " ++ show mid))
+  pure ()
+
+export
+reviseMetaTyCtxt : {auto c : Ref Ctxt Defs} -> MetaId -> ClosedTerm -> Core ()
+reviseMetaTyCtxt mid ty = do
+  defs <- get Ctxt
+  True <- coreLift (reviseMetaType (metaUndoLogger defs) defs.metas mid ty)
+    | False => throw (InternalError ("Invalid MetaId in reviseMetaTyCtxt: " ++ show mid))
+  pure ()
+
+export
+bindImplicitMetaCtxt : {auto c : Ref Ctxt Defs} -> MetaId -> Core ()
+bindImplicitMetaCtxt mid = do
+  defs <- get Ctxt
+  True <- coreLift (bindImplicitMeta (metaUndoLogger defs) defs.metas mid)
+    | False => throw (InternalError ("Invalid MetaId in bindImplicitMetaCtxt: " ++ show mid))
+  pure ()
+
+export
+setMetaInvertibleCtxt : {auto c : Ref Ctxt Defs} -> MetaId -> Bool -> Core ()
+setMetaInvertibleCtxt mid inv = do
+  defs <- get Ctxt
+  ignore $ coreLift (setMetaInvertible (metaUndoLogger defs) defs.metas mid inv)
+
+export
+setMetaRigCtxt : {auto c : Ref Ctxt Defs} -> MetaId -> RigCount -> Core ()
+setMetaRigCtxt mid r = do
+  defs <- get Ctxt
+  ignore $ coreLift (modifyMetaSlot (metaUndoLogger defs) False defs.metas mid ({ rig := r }))
+
+export
+updateMetaGuessCtxt : {auto c : Ref Ctxt Defs} -> MetaId -> ClosedTerm -> List Int -> List MetaId -> Core ()
+updateMetaGuessCtxt mid tm cs deps = do
+  defs <- get Ctxt
+  True <- coreLift (updateMetaGuess (metaUndoLogger defs) defs.metas mid tm cs deps)
+    | False => throw (InternalError ("Invalid MetaId in updateMetaGuessCtxt: " ++ show mid))
+  pure ()
+
+export
+clearMetaGuessCtxt : {auto c : Ref Ctxt Defs} -> MetaId -> Core ()
+clearMetaGuessCtxt mid = do
+  defs <- get Ctxt
+  True <- coreLift (clearMetaGuessToHole (metaUndoLogger defs) defs.metas mid)
+    | False => throw (InternalError ("Invalid MetaId in clearMetaGuessCtxt: " ++ show mid))
+  pure ()
 
 -- Explicitly note that the name should be saved when writing out a .ttc
 export

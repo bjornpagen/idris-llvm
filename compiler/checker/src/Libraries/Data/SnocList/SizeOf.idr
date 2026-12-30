@@ -1,12 +1,9 @@
 -- SPDX-License-Identifier: BSD-3-Clause
--- Copyright (c) 2020 Edwin Brady
+-- Copyright (c) 2020, 2026 Edwin Brady, Bjorn Pagen
 module Libraries.Data.SnocList.SizeOf
 
 import Data.Nat
 import Data.SnocList
--- A list's length and size are reached as `LHasLength` and `LSizeOf` and
--- their own names hidden, so that this module's snoc-list `HasLength` and
--- `SizeOf` keep the plain names.
 import Data.List.HasLength as L
 import Libraries.Data.List.SizeOf as L
 
@@ -31,28 +28,33 @@ data HasLength : Nat -> SnocList a -> Type where
 export
 hlChips : HasLength m sx -> LHasLength n ys -> LHasLength (m + n) (sx <>> ys)
 hlChips Z y = y
-hlChips {m = S m} {n} (S x) y
-  = rewrite plusSuccRightSucc m n in
-    hlChips x (S y)
+hlChips {m = S m} {n} (S x) y =
+  rewrite plusSuccRightSucc m n in hlChips x (S y)
 
 public export
-record SizeOf {a : Type} (sx : SnocList a) where
+record SizeOf {0 a : Type} (0 sx : SnocList a) where
   constructor MkSizeOf
-  size        : Nat
-  0 hasLength : HasLength size sx
+  sizeInt     : Int
+  {0 sizeNat  : Nat}
+  0 hasLength : HasLength sizeNat sx
+
+public export %inline
+size : SizeOf sx -> Nat
+size s = cast (cast {from = Int, to = Bits64} s.sizeInt)
 
 public export
 Lin : SizeOf [<]
-Lin = MkSizeOf Z Z
+Lin = MkSizeOf 0 Z
 
 public export
 (:<) : SizeOf as -> (0 a : _) -> SizeOf (as :< a)
-MkSizeOf n p :< _ = MkSizeOf (S n) (S p)
+MkSizeOf n {sizeNat} p :< _ = MkSizeOf (n + 1) {sizeNat = S sizeNat} (S p)
 
 public export
 zero : SizeOf [<]
-zero = MkSizeOf Z Z
+zero = MkSizeOf 0 Z
 
 public export
 (<>>) : SizeOf {a} sx -> LSizeOf {a} ys -> LSizeOf (sx <>> ys)
-MkSizeOf m p <>> MkSizeOf n q = MkSizeOf (m + n) (hlChips p q)
+MkSizeOf m {sizeNat = mNat} p <>> L.MkSizeOf n {sizeNat = nNat} q =
+  L.MkSizeOf (m + n) {sizeNat = mNat + nNat} (hlChips p q)

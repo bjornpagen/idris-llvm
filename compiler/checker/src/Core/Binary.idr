@@ -458,28 +458,15 @@ holdNames m
          after <- get Files @{defs.files}
          let reach = foldl (\acc, imp => insert imp () (unionMap acc (reachOf after imp))) empty imports
          update Files @{defs.files} { reachable $= insert (checkedNumber checked).number reach }
-         traverse_ (\(n, _) => when (isJust (userNameRoot n)) (hold defs n)) file.definitions
+         traverse_ (\(n, _) => when (isJust (userNameRoot n)) (hold n)) file.definitions
   where
-    isHoleOf : Defs -> Name -> ModuleIdent -> Core Bool
-    isHoleOf defs n o
-        = do checked <- settledFile defs.files emptyFC o
-             file <- moduleFile defs.files defs.gamma.idents checked
-             def <- traverseOpt (decode defs.gamma KeepsCoded) (lookup n file.definitions)
-             pure $ case definition <$> def of
-                         Just (Hole {}) => True
-                         _ => False
-
-    hold : Defs -> Name -> Core ()
-    hold defs n
+    hold : Name -> Core ()
+    hold n
         = do files <- get Files @{defs.files}
              let others = fromMaybe [] (lookup n files.holders)
                  mReach = reachOf files m
              traverse_ (\o => unless (isJust (lookup o mReach)) $
-                 do let oReach = reachOf files o
-                        both = filter (\h => isJust (lookup h mReach) && isJust (lookup h oReach)) others
-                    False <- anyM (isHoleOf defs n) both
-                      | True => pure ()
-                    update Files @{defs.files} { clashes $= ((n, m, o) ::) }) others
+                 update Files @{defs.files} { clashes $= ((n, m, o) ::) }) others
              update Files @{defs.files} { holders $= insert n (m :: others) }
 
 ||| Takes `imports` and all they import in turn as the checked module's
@@ -602,7 +589,8 @@ readTTCAs nestedns loc modNS reexp importAs checked
                ex <- decodeBlob file.tables file.syntax
                traverse_ (addGlobalDef step modNS as) file.definitions
                next <- getNextEntry
-               update Ctxt { gamma->firstEntry := next }
+               nextM <- getNextMetaCtxt
+               update Ctxt { gamma->firstEntry := next, metas $= withFirstMeta nextM }
                setNS file.inside
                when nestedns $ setNestedNS file.nested
                case step of

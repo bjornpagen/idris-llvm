@@ -28,8 +28,8 @@ data KeyIndex : Type -> Type where
 export
 lookupKey : Nat -> KeyIndex a -> Maybe a
 lookupKey k (Keys rows other) = case shape rows of
-  Ext1 n0 eq => case checkIndex (dimNat n0) k of
-    Just i => index1 rows (replace {p = Fin} eq i)
+  [<n] => case checkIndex n k of
+    Just i => index1 rows i
     Nothing => SM.lookup k other
 
 indexKeys : (xs : List a) -> (a -> Nat) ->

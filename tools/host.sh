@@ -52,12 +52,11 @@ dev_source_paths() {
 
 dev_sources() (
   cd "$1"
-  mkdir -p "$2/Core" "$2/Array"
+  mkdir -p "$2/Array"
   dev_source_paths > "$2/inputs"
   tar -cf "$2/tool.tar" --null -T "$2/inputs"
   tar -xf "$2/tool.tar" -C "$2" --strip-components=2
   rm "$2/inputs" "$2/tool.tar"
-  cp compiler/checker/src/Core/ParallelCheck.idr "$2/Core/"
   cp libs/idris-array/Array/Gpu.idr "$2/Array/"
 )
 

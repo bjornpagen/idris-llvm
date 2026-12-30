@@ -67,9 +67,13 @@ processDecl decl
 
 processDecls decls
     = do errs <- concat <$> traceEach "checker.declaration" site processDecl decls
+         qttErrs <- if null errs
+                       then catch (drainAllPendingQtt *> pure []) (\e => pure [e])
+                       else clearAllPendingQtt *> pure []
+         let errs' = errs ++ qttErrs
          Nothing <- checkDelayedHoles
-             | Just err => pure (if null errs then [err] else errs)
-         pure errs
+             | Just err => pure (if null errs' then [err] else errs')
+         pure errs'
   where
     site : PDecl -> String
     site (MkFCVal fc decl) = case decl of
@@ -90,11 +94,12 @@ finishHoles : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core ()
 finishHoles
     = do ns <- getNS
          for_ (keys !getHoles) $ \i =>
-           whenJust !(lookupCtxtExact (Resolved i) (gamma !(get Ctxt))) $ \def => do
-             setNS (fst (splitNS (fullname def)))
-             defs <- get Ctxt
-             ty <- normaliseHoles defs Env.empty def.type
-             ignore $ addDef (Resolved i) ({ type := ty } def)
+           whenJust !(lookupMeta i) $ \entry =>
+             when (isUnsolvedMeta entry) $ do
+               setNS (fst (splitNS entry.name))
+               defs <- get Ctxt
+               ty <- normaliseHoles defs Env.empty (metaEntryTypeTerm entry)
+               reviseMetaTyCtxt i ty
          setNS ns
 
 -- Pending local modules, active ancestors, and modules shadowed or tombstoned

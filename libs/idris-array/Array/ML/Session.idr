@@ -60,8 +60,7 @@ columns groups = rows groups 0 0 [] [] []
 
 column : String -> BindingRole -> Nat -> Payload n -> (TensorBindingDesc, Input)
 column name role bid src =
-  let (dt, ex) = layout src
-      rows = extLen ex
+  let (dt, [<rows]) = layout src
   in (MkTensorBindingDesc name role bid rows 1 0 1 1 RowMajor dt CallerInput KeepStrided rows, Backing bid src)
 
 export
@@ -74,7 +73,7 @@ describe target (Gram x) = (planProjectionTransposed "gram" target StrictOrder f
 describe target (RowSum policy seed outputs x) = (planRowReduce "row_sum" target policy f32Precision ReduceSum seed outputs x, [input x])
 describe target (ScaleBy factor x) = (planScale "scale" target factor x, [input x])
 describe target (WeightedRows seed xs groups) =
-  let n = extLen (shape xs)
+  let [<n] = shape xs
       (m, entries, starts, ids, ws) = columns groups
       (bindings, inputs) = unzip [column "offsets" RoleOffsets 1 (Index64 (Array.fromList starts)),
                                   column "indices" RoleIndices 2 (Index64 (Array.fromList ids)),
@@ -86,8 +85,8 @@ describe target (WeightedRows seed xs groups) =
 export
 weightedScatter : (m : Nat) -> Double -> Vector n Double -> Vector entries (Fin m, Fin n, Double) -> ArrayCall
 weightedScatter m seed xs updates =
-  let Ext1 lenD leq = shape updates
-      buckets = unrestricted (LArray.withArray [<m] [] (\a => LArray.freeze (gather 0 (dimNat lenD) leq a)))
+  let [<len] = shape updates
+      buckets = unrestricted (LArray.withArray [<m] [] (\a => LArray.freeze (gather 0 len Refl a)))
   in WeightedRows seed xs (foldrArray (\row, rest => reverse row :: rest) [] buckets)
   where
     gather : (i, left : Nat) -> (0 fits : i + left = entries) -> (1 _ : LArray [<m] (List (Fin n, Double))) -> LArray [<m] (List (Fin n, Double))

@@ -192,12 +192,20 @@ matches hw t =
        BackendCpu    => t == targetTriple tid || (isMacTarget tid && t == "arm64-apple-macosx")
        _             => False
 
+public export
+data RustTargetCheck = MatchExactTarget | MatchCpuProfile
+
+targetMatches : RustTargetCheck -> RustPkgKind -> HwTarget -> String -> Bool
+targetMatches MatchCpuProfile SealedRuntime hw t =
+  hwBackend hw == BackendCpu && t /= "" && t /= "wasm64-unknown-unknown"
+targetMatches _ _ hw t = matches hw t
+
 export
-decodeRustPackage : HwTarget -> String -> List Bits8 -> Either RustDecodeError RustPackage
-decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 6 :: pkByte :: bytes) = do
+decodeRustPackageFor : RustTargetCheck -> HwTarget -> String -> List Bits8 -> Either RustDecodeError RustPackage
+decodeRustPackageFor check hw dir (0x52 :: 0x32 :: 0x49 :: 6 :: pkByte :: bytes) = do
   Just kind <- pure (pkgKindFromCode pkByte) | Nothing => Left (ErrRustInvalidPkgKind pkByte)
   (target, a) <- mapWire (decodeString bytes)
-  unless (matches hw target) $ Left (ErrRustTargetMismatch target (hwTargetId hw))
+  unless (targetMatches check kind hw target) $ Left (ErrRustTargetMismatch target (hwTargetId hw))
   (digest, b) <- mapWire (decodeString a)
   (lib, c) <- mapWire (decodeString b)
   unless (validArtifactName lib) $ Left (ErrRustInvalidArchive lib)
@@ -217,7 +225,11 @@ decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 6 :: pkByte :: bytes) = do
         GeneratedCrate => (dir ++ "/native/src", dir ++ "/native/" ++ lib)
         _              => (dir, dir ++ "/" ++ lib)
   Right (MkRustPackage kind srcDir root digest artPath ops reactor helpers)
-decodeRustPackage _ _ _ = Left ErrRustBadMagic
+decodeRustPackageFor _ _ _ _ = Left ErrRustBadMagic
+
+export
+decodeRustPackage : HwTarget -> String -> List Bits8 -> Either RustDecodeError RustPackage
+decodeRustPackage = decodeRustPackageFor MatchExactTarget
 
 checkUniqueHelpers : List String -> List RustPackage -> Either ExtSymError ()
 checkUniqueHelpers _ [] = Right ()

@@ -1124,7 +1124,8 @@ loadInputs (Command cli) cfg = do
     BackendCpu => do
       let path = tc.runtimeDir ++ "/idris_rt.r2i"
       bs <- bufferData' !(readArtifact path Nothing)
-      Just <$> liftEither (mapFst BadRustPackage (decodeRustPackage tp.hw tc.runtimeDir bs))
+      let check = case use of { ProfileOnly => MatchCpuProfile; InstalledRuntime => MatchExactTarget }
+      Just <$> liftEither (mapFst BadRustPackage (decodeRustPackageFor check tp.hw tc.runtimeDir bs))
     BackendWasm64 => do
       let path = tc.runtimeDir ++ "/wasm64-unknown-unknown/idris_rt.r2i"
       bs <- bufferData' !(readArtifact path Nothing)

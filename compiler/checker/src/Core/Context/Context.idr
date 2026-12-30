@@ -7,6 +7,9 @@ import        Core.CompileExpr
 import        Core.Env
 import        Core.Binary.Tables
 import        Core.TT.Stored
+import        Core.Value
+import public Core.Meta.Store
+import public Core.Meta.Undo
 import public Core.Name
 import public Core.Name.Naturals
 import public Core.Options.Log
@@ -594,12 +597,11 @@ record Context where
     possibles : UserNameMap (List PossibleName)
     -- Each position's slot (`ContextSlot`), below `nextEntry`.
     content : WorldArray ContextSlot
-    -- Branching depth, in a backtracking elaborator. 0 is top level; at lower
-    -- levels we need to stage updates rather than add directly to the
-    -- 'content' store
+    -- Active speculative branch depth (0 at top level; > 0 logs pre-write
+    -- slots and metas onto `undo` before mutating `content`/`metas` in place).
     branchDepth : Int
-    -- Things which we're going to add, if this branch succeeds
-    staging : IntMap ContextEntry
+    -- Shared flat append-only undo stack replacing `staging : IntMap ContextEntry`.
+    undo : UndoTrail ContextSlot ClosedNF
 
     -- Namespaces which are visible (i.e. have been imported), each once
     -- however often it is imported, so that a namespace is asked of them

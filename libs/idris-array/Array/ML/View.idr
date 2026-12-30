@@ -11,7 +11,6 @@ import Data.Fin.Properties
 import Data.Nat
 import Data.Nat.Order.Properties
 import Data.So
-import Decidable.Equality
 
 %default total
 
@@ -65,8 +64,8 @@ record MatrixView (m : Nat) (n : Nat) (a : Type) where
   packing      : PackingPolicy
   0 fits       : ViewFits m n offset rowStride colStride backingLen
 
-public export rowsOf : MatrixView m n a -> Nat; rowsOf v = fst (extDims2 v.extents)
-public export colsOf : MatrixView m n a -> Nat; colsOf v = snd (extDims2 v.extents)
+public export rowsOf : MatrixView m n a -> Nat; rowsOf v = case v.extents of [<r, _] => r
+public export colsOf : MatrixView m n a -> Nat; colsOf v = case v.extents of [<_, c] => c
 public export backingLength : MatrixView m n a -> Nat; backingLength v = volume (shape v.backing)
 public export logicalByteSize : MatrixView m n a -> Nat; logicalByteSize v = rowsOf v * colsOf v * dtypeBytes v.dtype
 public export physicalByteSize : MatrixView m n a -> Nat; physicalByteSize v = backingLength v * dtypeBytes v.dtype
@@ -74,75 +73,34 @@ public export totalResidentBytes : MatrixView m n a -> Nat; totalResidentBytes v
 
 export
 rowMajorViewFromVector : Nat -> Extents [<m, n] -> DType -> Placement -> Vector (m * n) a -> MatrixView m n a
-rowMajorViewFromVector bid dims@(Ext2 r0 c0 e0 e1) dt plc vec =
-  MkMatrixView (m * n) vec dims bid 0 (dimNat c0) 1 RowMajor dt plc KeepStrided
-    (replace {p = \y => ViewFits m y 0 (dimNat c0) 1 (m * y)} e1
-      (replace {p = \x => ViewFits x (dimNat c0) 0 (dimNat c0) 1 (x * dimNat c0)} e0
-        (rowMajorFits (dimNat r0) (dimNat c0))))
+rowMajorViewFromVector bid dims@([<] :< r :< c) dt plc vec =
+  MkMatrixView (r * c) vec dims bid 0 c 1 RowMajor dt plc KeepStrided (rowMajorFits r c)
 
 export
 rowMajorView : Nat -> DType -> Placement -> Matrix m n a -> MatrixView m n a
 rowMajorView bid dt plc mat = case shape mat of
-  Ext2 r0 c0 e0 e1 =>
-    let mat' : Matrix (dimNat r0) (dimNat c0) a
-        mat' = replace {p = \y => Matrix (dimNat r0) y a} (sym e1)
-                 (replace {p = \x => Matrix x n a} (sym e0) mat)
-    in replace {p = \y => MatrixView m y a} e1
-         (replace {p = \x => MatrixView x (dimNat c0) a} e0
-           (rowMajorViewFromVector bid (Ext2 r0 c0 Refl Refl) dt plc
-             (reshape [<dimNat r0 * dimNat c0] {same = countMatrixEq (dimNat r0) (dimNat c0)} mat')))
+  dims@([<] :< r :< c) => rowMajorViewFromVector bid dims dt plc (reshape [<r * c] {same = countMatrixEq r c} mat)
 
 export
 stridedView : (backingId : Nat) -> (ext : Extents [<m, n]) -> (offset, rowStride, colStride : Nat)
            -> Orientation -> DType -> Placement -> PackingPolicy -> Vector len a
            -> Either Refusal (MatrixView m n a)
 stridedView bid dims off rs cs orient dt plc pack vec = case shape vec of
-  Ext1 b0 eb =>
-    let vec' : Vector (dimNat b0) a
-        vec' = replace {p = \k => Vector k a} (sym eb) vec
-        make : {0 x, y : Nat} -> Extents [<x, y] -> (0 fits : ViewFits x y off rs cs (dimNat b0)) -> MatrixView x y a
-        make = \ext, fits => MkMatrixView (dimNat b0) vec' ext bid off rs cs orient dt plc pack fits
+  [<blen] =>
+    let make : {0 x, y : Nat} -> Extents [<x, y] -> (0 fits : ViewFits x y off rs cs blen) -> MatrixView x y a
+        make = \ext, fits => MkMatrixView blen vec ext bid off rs cs orient dt plc pack fits
         bad = MkRefusal "strided view exceeds backing" "Array.ML.View.stridedView"
                         InvalidBounds "Keep every element in bounds and empty origins at most one past the end."
     in case dims of
-         Ext2 r0 c0 er ec =>
-           case decEq (dimNat r0) Z of
-             Yes zR =>
-               if off <= dimNat b0
-                 then Right (replace {p = \y => MatrixView m y a} ec
-                              (replace {p = \x => MatrixView x (dimNat c0) a} er
-                                (make (Ext2 r0 c0 Refl Refl) (\i, _ => absurd (replace {p = Fin} zR i)))))
-                 else Left bad
-             No _ => case decEq (dimNat c0) Z of
-               Yes zC =>
-                 if off <= dimNat b0
-                   then Right (replace {p = \y => MatrixView m y a} ec
-                                (replace {p = \x => MatrixView x (dimNat c0) a} er
-                                  (make (Ext2 r0 c0 Refl Refl) (\_, j => absurd (replace {p = Fin} zC j)))))
-                   else Left bad
-               No _ => case (isItSucc (dimNat r0), isItSucc (dimNat c0)) of
-                 (Yes _, Yes _) =>
-                   let r = pred (dimNat r0)
-                       c = pred (dimNat c0)
-                   in case choose (off + r * rs + c * cs < dimNat b0) of
-                        Left below =>
-                          case (decEq (S r) (dimNat r0), decEq (S c) (dimNat c0)) of
-                            (Yes srEq, Yes scEq) =>
-                              let 0 fits = stridedFitsFromMax r c off rs cs (dimNat b0)
-                                             (ltOpReflectsLT (off + r * rs + c * cs) (dimNat b0) below)
-                                  0 fits' : ViewFits (dimNat r0) (dimNat c0) off rs cs (dimNat b0)
-                                  fits' = replace {p = \y => ViewFits (dimNat r0) y off rs cs (dimNat b0)} scEq
-                                            (replace {p = \x => ViewFits x (S c) off rs cs (dimNat b0)} srEq fits)
-                              in Right (replace {p = \y => MatrixView m y a} ec
-                                         (replace {p = \x => MatrixView x (dimNat c0) a} er
-                                           (make (Ext2 r0 c0 Refl Refl) fits')))
-                            _ => Left bad
-                        Right _ => Left bad
-                 _ => Left bad
+         ext@([<] :< Z :< _)   => if off <= blen then Right (make ext (\i, _ => absurd i)) else Left bad
+         ext@([<] :< S _ :< Z) => if off <= blen then Right (make ext (\_, j => absurd j)) else Left bad
+         ext@([<] :< S r :< S c) => case choose (off + r * rs + c * cs < blen) of
+           Left below => Right (make ext (stridedFitsFromMax r c off rs cs blen (ltOpReflectsLT (off + r * rs + c * cs) blen below)))
+           Right _    => Left bad
 
 export
 tabulateView : (backingId : Nat) -> Extents [<m, n] -> DType -> Placement -> (Fin m -> Fin n -> a) -> MatrixView m n a
-tabulateView bid ext dt plc f = rowMajorView bid dt plc (tabulate ext (\idx => let (i, j) = toFin2 idx in f i j))
+tabulateView bid ext dt plc f = rowMajorView bid dt plc (tabulate ext (\[<i, j] => f i j))
 
 export
 fillView : (backingId : Nat) -> Extents [<m, n] -> DType -> Placement -> a -> MatrixView m n a
@@ -150,12 +108,12 @@ fillView bid ext dt plc v = rowMajorView bid dt plc (fill ext v)
 
 export
 transposeView : MatrixView m n a -> MatrixView n m a
-transposeView (MkMatrixView blen back (Ext2 r0 c0 er ec) bid off rs cs o dt plc pack fits) =
-  MkMatrixView blen back (Ext2 c0 r0 ec er) bid off cs rs (flipOrientation o) dt plc pack $ \j, i =>
+transposeView (MkMatrixView blen back [<r, c] bid off rs cs o dt plc pack fits) =
+  MkMatrixView blen back [<c, r] bid off cs rs (flipOrientation o) dt plc pack $ \j, i =>
     replace {p = \k => LT k blen} (swapPlusRight off (finToNat i * rs) (finToNat j * cs)) (fits i j)
 
 export 0 transposePreservesBackingId : (v : MatrixView m n a) -> (transposeView v).backingId = v.backingId
-transposePreservesBackingId (MkMatrixView _ _ (Ext2 _ _ _ _) _ _ _ _ _ _ _ _ _) = Refl
+transposePreservesBackingId (MkMatrixView _ _ [<_, _] _ _ _ _ _ _ _ _ _) = Refl
 
 export withPlacement : Placement -> MatrixView m n a -> MatrixView m n a
 withPlacement plc v = { placement := plc } v
@@ -170,4 +128,4 @@ at2D (MkMatrixView _ back _ _ off rs cs _ _ _ _ fits) i j =
 
 export
 toMatrix : MatrixView m n a -> Matrix m n a
-toMatrix v = tabulate v.extents (\idx => let (i, j) = toFin2 idx in at2D v i j)
+toMatrix v = tabulate v.extents (\[<i, j] => at2D v i j)

@@ -23,33 +23,33 @@ import Libraries.Data.WithDefault
 -- the reading crosses binds the variable `levelName level`, the levels
 -- counting the binders crossed, so a parameter candidate is that variable.
 
--- The variable an argument of the family is, read to its head.
-boundVar : {auto _ : Ref Ctxt Defs} -> Defs -> ClosedClosure -> Core (Maybe Name)
+-- The constructor-binder level an argument of the family is, read to its head.
+boundVar : {auto _ : Ref Ctxt Defs} -> Defs -> ClosedClosure -> Core (Maybe Int)
 boundVar defs arg
     = pure $ case !(evalClosure defs arg) of
-                  NApp _ (NRef BoundName n) [] => Just n
+                  NApp _ (NLocal _ (MkLvl l) _) [] => Just l
                   _ => Nothing
 
--- The variable an argument of the family is, read to its head, or the one
--- a function there eta-contracts to (`\x, y => n x y` is `n`), its binders
--- numbered on from `level`, past every variable the argument can name.
-argVar : {auto _ : Ref Ctxt Defs} -> Defs -> Int -> ClosedClosure -> Core (Maybe Name)
+-- The constructor-binder level an argument of the family is, read to its head,
+-- or the one a function there eta-contracts to (`\x, y => n x y` is `n`), its
+-- binders numbered on from `level`, past every variable the argument can name.
+argVar : {auto _ : Ref Ctxt Defs} -> Defs -> Int -> ClosedClosure -> Core (Maybe Int)
 argVar defs level arg = applied level [] !(evalClosure defs arg)
   where
-    applied : Int -> List (Maybe Name) -> ClosedNF -> Core (Maybe Name)
-    applied next own (NBind fc _ (Lam {}) sc)
-        = applied (next + 1) (own ++ [Just (levelName next)])
-                  !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound (levelName next))))
-    applied next own (NApp _ (NRef BoundName n) args)
+    applied : Int -> List (Maybe Int) -> ClosedNF -> Core (Maybe Int)
+    applied next own (NBind fc x (Lam {}) sc)
+        = applied (next + 1) (own ++ [Just next])
+                  !(applyScope defs sc (freshLvlClosure x fc Env.empty (MkLvl next)))
+    applied next own (NApp _ (NLocal _ (MkLvl l) _) args)
         = if length args /= length own then pure Nothing else do
              given <- traverse (argVar defs next . snd) args
-             pure (if given == own then Just n else Nothing)
+             pure (if given == own then Just l else Nothing)
     applied _ _ _ = pure Nothing
 
 -- If a variable appears more than once in an argument list, only the first
 -- is considered a parameter. The variables already seen are carried, so
 -- each argument is decided as it is reached, on the rest of the list.
-dropRepsAfter : List Name -> List (Maybe Name) -> List (Maybe Name)
+dropRepsAfter : List Int -> List (Maybe Int) -> List (Maybe Int)
 dropRepsAfter seen [] = []
 dropRepsAfter seen (Just n :: xs)
     = if n `elem` seen
@@ -62,12 +62,12 @@ dropRepsAfter seen (Nothing :: xs) = Nothing :: dropRepsAfter seen xs
 -- parameter); after it, a candidate kept only where the application's
 -- argument is the same variable.
 updateParams : {auto _ : Ref Ctxt Defs} -> Defs -> Int ->
-               Maybe (List (Maybe Name)) -> List ClosedClosure ->
-               Core (List (Maybe Name))
+               Maybe (List (Maybe Int)) -> List ClosedClosure ->
+               Core (List (Maybe Int))
 updateParams defs level Nothing args = dropRepsAfter [] <$> traverse (argVar defs level) args
 updateParams defs _ (Just cands) args = merged cands args
   where
-    merged : List (Maybe Name) -> List ClosedClosure -> Core (List (Maybe Name))
+    merged : List (Maybe Int) -> List ClosedClosure -> Core (List (Maybe Int))
     merged (Just n :: ns) (arg :: as)
         = do v <- boundVar defs arg
              rest <- merged ns as
@@ -80,12 +80,12 @@ updateParams defs _ (Just cands) args = merged cands args
 -- codomain leaves, but none that is the variable it binds, which is no
 -- binder of the constructor's.
 getPs : {auto _ : Ref Ctxt Defs} -> Defs -> Name -> Int ->
-        Maybe (List (Maybe Name)) -> ClosedNF ->
-        Core (Maybe (List (Maybe Name)))
-getPs defs tyn level acc (NBind fc _ (Pi {}) sc)
-    = do sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound (levelName level)))
+        Maybe (List (Maybe Int)) -> ClosedNF ->
+        Core (Maybe (List (Maybe Int)))
+getPs defs tyn level acc (NBind fc x (Pi {}) sc)
+    = do sc' <- applyScope defs sc (freshLvlClosure x fc Env.empty (MkLvl level))
          scPs <- getPs defs tyn (level + 1) acc sc'
-         pure $ map (map (>>= \n => if n == levelName level then Nothing else Just n)) scPs
+         pure $ map (map (>>= \n => if n == level then Nothing else Just n)) scPs
 getPs defs tyn level acc (NTCon _ n _ args)
     = if n == tyn
          then Just <$> updateParams defs level acc (map snd args)
@@ -104,10 +104,10 @@ toPos (Just ns) = justPos 0 ns NatSet.empty
 -- The positions a constructor's type leaves as parameter candidates, read
 -- from `level`: each binder's type, then the type past the last.
 getConPs : {auto _ : Ref Ctxt Defs} -> Defs -> Name -> Int ->
-           Maybe (List (Maybe Name)) -> ClosedNF -> Core NatSet
-getConPs defs tyn level acc (NBind fc _ (Pi _ _ _ ty) sc)
+           Maybe (List (Maybe Int)) -> ClosedNF -> Core NatSet
+getConPs defs tyn level acc (NBind fc x (Pi _ _ _ ty) sc)
     = do bacc <- getPs defs tyn level acc !(evalClosure defs ty)
-         sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound (levelName level)))
+         sc' <- applyScope defs sc (freshLvlClosure x fc Env.empty (MkLvl level))
          getConPs defs tyn (level + 1) bacc sc'
 getConPs defs tyn level acc tm = toPos <$> getPs defs tyn level acc tm
 

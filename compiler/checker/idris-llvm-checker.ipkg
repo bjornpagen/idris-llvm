@@ -2,8 +2,8 @@
 -- Copyright (c) 2026 Bjorn Pagen
 package idris-llvm-checker
 version = 0.8.0
-brief = "The type checker idris-llvm uses: Idris 2's checker, copied into this tree with its attribution"
-license = "BSD-3-Clause (see LICENSE)"
+brief = "The type checker idris-llvm uses: derived from Idris 2 with elaborator representations adapted from elaboration-zoo and smalltt"
+license = "BSD-3-Clause AND MIT (see LICENSE and NOTICE)"
 
 sourcedir = "src"
 
@@ -36,12 +36,16 @@ modules =
     Core.Identity,
     Core.InitPrimitives,
     Core.LinearCheck,
+    Core.Meta.Frontier,
+    Core.Meta.Store,
+    Core.Meta.Undo,
     Core.Name,
     Core.Name.Ident,
     Core.Name.Known,
     Core.Name.Namespace,
     Core.Name.Naturals,
     Core.Name.Scoped,
+    Core.NbE,
     Core.Normalise,
     Core.Normalise.Convert,
     Core.Normalise.Eval,

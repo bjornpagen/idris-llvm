@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Plans which modules may be checked at once: topological waves, each dealt
 ||| to the workers longest unit first, one plan for one graph whatever order

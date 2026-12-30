@@ -442,13 +442,7 @@ findUniqueBindableNames fc arg env used t
             let ctxt = gamma defs
             ns <- map catMaybes $ for assoc $ \ (n, _) => do
                     ns <- lookupCtxtName n ctxt
-                    let ns = flip List.mapMaybe ns $ \(n, _, d) =>
-                               case definition d of
-                                -- do not warn about holes: `?a` is not actually
-                                -- getting shadowed as it will not become a
-                                -- toplevel declaration
-                                 Hole {} => Nothing
-                                 _ => pure n
+                    let ns = map (\(n, _, _) => n) ns
                     pure $ MkPair n <$> fromList ns
             whenJust (fromList ns) $ recordWarning . ShadowingGlobalDefs fc
        pure assoc
@@ -509,25 +503,29 @@ implicitsAs n defs ns tm
         -- the head in telescope order. Stop at the first absent explicit.
         insertMissing : List (Maybe Name) -> List (Maybe Name) ->
                         List Name -> ClosedNF -> RawImp -> Core RawImp
-        insertMissing given explicit locals (NBind fc x (Pi _ _ info _) sc) hd = do
-          body <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-          let here = virtualiseFC loc
-          case locals of
-            _ :: rest => insertMissing given explicit rest body hd
-            [] => case info of
-              Explicit => case explicit of
-                Just (UN Underscore) :: _ => insertMissing given explicit [] body hd
-                _ => case updateNs x explicit of
-                  Nothing => pure hd
-                  Just rest => insertMissing given rest [] body hd
-              AutoImplicit => case updateNs x given of
-                Just rest => insertMissing rest explicit [] body hd
-                Nothing => case x of
-                  UN (Basic _) => insertMissing given explicit [] body (INamedApp here hd x (IBindVar here x))
-                  _ => insertMissing given explicit [] body hd
-              _ => let hd' = if Just x `elem` given then hd
-                             else INamedApp here hd x (IAs here EmptyFC UseLeft x (Implicit here True))
-                    in insertMissing given explicit [] body hd'
+        insertMissing given explicit locals tyRaw hd = do
+          tyForced <- liftNbE (whnfView defs Env.empty tyRaw)
+          case tyForced of
+            NBind fc x (Pi _ _ info _) sc => do
+              body <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
+              let here = virtualiseFC loc
+              case locals of
+                _ :: rest => insertMissing given explicit rest body hd
+                [] => case info of
+                  Explicit => case explicit of
+                    Just (UN Underscore) :: _ => insertMissing given explicit [] body hd
+                    _ => case updateNs x explicit of
+                      Nothing => pure hd
+                      Just rest => insertMissing given rest [] body hd
+                  AutoImplicit => case updateNs x given of
+                    Just rest => insertMissing rest explicit [] body hd
+                    Nothing => case x of
+                      UN (Basic _) => insertMissing given explicit [] body (INamedApp here hd x (IBindVar here x))
+                      _ => insertMissing given explicit [] body hd
+                  _ => let hd' = if Just x `elem` given then hd
+                                 else INamedApp here hd x (IAs here EmptyFC UseLeft x (Implicit here True))
+                        in insertMissing given explicit [] body hd'
+            _ => pure hd
         insertMissing _ _ locals _ hd
           = do pure hd
     setAs is es tm = pure tm

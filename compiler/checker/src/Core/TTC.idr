@@ -1300,9 +1300,7 @@ Core.Context.readBinding gam kept (Coded (MkFileOrigin m key tables _) name bin)
          unless (name == def.fullname) (corrupt "TTC definition identity")
          let binding = the (Either GlobalDef LoadedDef) (Right ((m.moduleName, key), def))
          case kept of
-              KeepsDecodedAt idx =>
-                unless (gam.branchDepth > 0 && isJust (IntMap.lookup idx gam.staging)) $
-                  setEntry gam idx (Decoded binding)
+              KeepsDecodedAt idx => cacheDecodedEntry gam idx (Decoded binding)
               KeepsPrivate => coreLift (modifyIORef gam.unimported { definitions $= NameMap.insert name (Decoded binding) })
               KeepsCoded => pure ()
          pure binding

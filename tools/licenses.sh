@@ -37,7 +37,7 @@ exclusions() {
 third_party/* -- the pinned submodules: their parties' trees, untouched
 .claude/* -- the agent harness's configuration, whose front matter must open each file
 .gitmodules -- git's record of the submodules, which git submodule writes
-LICENSE LICENSES/*.txt compiler/checker/LICENSE libs/idris-json/LICENSE -- the licence texts themselves
+LICENSE LICENSES/*.txt compiler/checker/LICENSE libs/idris-json/LICENSE bench/elaborator/LICENSE -- the licence texts themselves
 NOTICE -- the attribution notices, which quote the parties' own
 *.json *.tsv *.svg -- a kind with no comment syntax
 *.patch *.diff -- a patch or a diff, every line of which is applied
@@ -74,9 +74,12 @@ ours='2026 Bjorn Pagen'
 # else is adapted from Idris, which holds Idris's files and ours.
 parts() {
   cat << EOF
-*/BUILD.bazel compiler/checker/src/Core/BuildKey.idr compiler/checker/src/Core/Trace.idr -- 0BSD $ours
-compiler/checker/* libs/idris-json/* libs/idris-contrib/* compiler/front/src/Front/Holes.idr -- BSD-3-Clause
-* -- 0BSD $ours
+*/BUILD.bazel compiler/checker/src/Core/BuildKey.idr compiler/checker/src/Core/Trace.idr -- 0BSD -- $ours
+compiler/checker/* -- BSD-3-Clause|MIT|BSD-3-Clause AND MIT
+libs/idris-json/* libs/idris-contrib/* compiler/front/src/Front/Holes.idr -- BSD-3-Clause
+bench/elaborator/README.md -- 0BSD -- $ours
+bench/elaborator/* -- MIT
+* -- 0BSD -- $ours
 EOF
 }
 
@@ -122,13 +125,33 @@ awk -F'\t' -v ours="$ours" '
     for (j = 1; j <= npat; j++) { nk++; kind[nk] = pat[j]; syntax[nk] = rest }
     next
   }
+  function allows_expr(allowed, actual,   k, n, opts) {
+    n = split(allowed, opts, "|")
+    for (k = 1; k <= n; k++) if (opts[k] == actual) return 1
+    return 0
+  }
+  function primary_id(allowed,   bar) {
+    bar = index(allowed, "|")
+    return bar == 0 ? allowed : substr(allowed, 1, bar - 1)
+  }
   FILENAME == ARGV[3] {
     rest = split_rule($0)
-    sp = index(rest, " ")
+    sep = index(rest, " -- ")
+    if (sep != 0) {
+      id_part = substr(rest, 1, sep - 1)
+      own_part = substr(rest, sep + 4)
+    } else if (rest ~ / (AND|OR|WITH) / || index(rest, "|") != 0) {
+      id_part = rest
+      own_part = ""
+    } else {
+      sp = index(rest, " ")
+      id_part = sp == 0 ? rest : substr(rest, 1, sp - 1)
+      own_part = sp == 0 ? "" : substr(rest, sp + 1)
+    }
     for (j = 1; j <= npat; j++) {
       np++; part[np] = pat[j]
-      ident[np] = sp == 0 ? rest : substr(rest, 1, sp - 1)
-      owner[np] = sp == 0 ? "" : substr(rest, sp + 1)
+      ident[np] = id_part
+      owner[np] = own_part
     }
     next
   }
@@ -152,7 +175,7 @@ awk -F'\t' -v ours="$ours" '
       # another party arrives with its own: its holder is the one of its
       # part, or ours.
       if (open == "") print "nokind\t" f
-      else print "missing\t" f "\t" at "\t" open "\t" shut "\t" id "\t" (holder == "" ? ours : holder)
+      else print "missing\t" f "\t" at "\t" open "\t" shut "\t" primary_id(id) "\t" (holder == "" ? ours : holder)
       next
     }
     expr = substr(head, k + 25)
@@ -164,7 +187,7 @@ awk -F'\t' -v ours="$ours" '
     for (j = 1; j <= m; j++)
       if (tokens[j] != "" && tokens[j] != "AND" && tokens[j] != "OR" && tokens[j] != "WITH")
         print "id\t" tokens[j]
-    if (expr != id) { print "wrong\t" f "\t" expr "\t" id; next }
+    if (!allows_expr(id, expr)) { print "wrong\t" f "\t" expr "\t" primary_id(id); next }
     lead = substr(head, 1, k - 1) "Copyright (c) "
     tail = shut == "" ? "" : " " shut
     named = line[at + 1]

@@ -1,0 +1,53 @@
+qtt-1-zero-via-postponed-meta refused (elaboration)
+qtt-1-once-via-postponed-meta accepted
+qtt-1-two-via-postponed-meta refused (elaboration)
+qtt-1-case-both-arms-zero refused (elaboration)
+qtt-1-case-inconsistent-arms refused (elaboration)
+qtt-1-case-arm-two-uses refused (elaboration)
+qtt-1-consistent-case-ok accepted
+qtt-1-captured-in-omega-closure refused (elaboration)
+qtt-0-leak-via-runtime-meta refused (elaboration)
+qtt-0-leak-via-linear-meta refused (elaboration)
+qtt-0-erased-meta-ok accepted
+qtt-0-leak-via-auto-search refused (elaboration)
+qtt-0-auto-search-erased-ok accepted
+qtt-deferred-pending-type-obligation refused (elaboration)
+occurs-rigid-under-pi refused (elaboration)
+occurs-rigid-under-lam refused (elaboration)
+occurs-noncyclic-under-lam-ok accepted
+occurs-flexible-2hop-under-pi refused (elaboration)
+occurs-flexible-3hop-cache-invalidation refused (elaboration)
+occurs-vglue-transparent-synonym refused (elaboration)
+occurs-vglue-discarding-synonym-ok accepted
+occurs-weak-rigid-postponed-ok accepted
+escape-local-under-lam refused (elaboration)
+escape-nested-lam-inner refused (elaboration)
+escape-nested-lam-outer-ok accepted
+escape-local-under-pi-dependent refused (elaboration)
+escape-pruned-case-dependent-pair refused (elaboration)
+escape-pruned-vflex-under-lam refused (elaboration)
+escape-pruned-vflex-constant-ok accepted
+escape-local-under-nested-let refused (elaboration)
+escape-local-via-vglue-fn refused (elaboration)
+escape-discarded-via-vglue-fn-ok accepted
+escape-nonlinear-intersect refused (elaboration)
+escape-nonlinear-intersect-ok accepted
+frontier-two-hop-stale-conflict refused (elaboration)
+frontier-two-hop-match-ok accepted
+vglue-stale-epoch-after-solve refused (elaboration)
+vglue-epoch-match-ok accepted
+metastore-duplicate-goal refused (elaboration)
+metastore-undo-rollback-conflict refused (elaboration)
+metastore-undo-rollback-ok accepted
+positivity-direct-negative refused (elaboration)
+positivity-indirect-param-negative refused (elaboration)
+positivity-positive-tree-ok accepted
+sct-direct-self-loop refused (elaboration)
+sct-mutual-3cycle-diverging refused (elaboration)
+sct-swap-no-decrease refused (elaboration)
+sct-swap-decrease-ok accepted
+coverage-missing-ctor refused (elaboration)
+coverage-missing-erased-index refused (elaboration)
+coverage-calls-noncovering refused (elaboration)
+coverage-complete-erased-index-ok accepted
+logging-pragma-noop-ok accepted

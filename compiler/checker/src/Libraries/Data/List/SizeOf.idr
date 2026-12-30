@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: BSD-3-Clause
--- Copyright (c) 2020 Edwin Brady
+-- Copyright (c) 2020, 2026 Edwin Brady, Bjorn Pagen
 module Libraries.Data.List.SizeOf
 
 import Data.List
@@ -8,28 +8,41 @@ import Data.List.HasLength
 %default total
 
 public export
-record SizeOf {a : Type} (xs : List a) where
+record SizeOf {0 a : Type} (0 xs : List a) where
   constructor MkSizeOf
-  size        : Nat
-  0 hasLength : HasLength size xs
+  sizeInt     : Int
+  {0 sizeNat  : Nat}
+  0 hasLength : HasLength sizeNat xs
+
+public export %inline
+size : SizeOf xs -> Nat
+size s = cast (cast {from = Int, to = Bits64} s.sizeInt)
 
 public export
 zero : SizeOf []
-zero = MkSizeOf Z Z
+zero = MkSizeOf 0 Z
 
 public export
 suc : SizeOf as -> SizeOf (a :: as)
-suc (MkSizeOf n p) = MkSizeOf (S n) (S p)
+suc (MkSizeOf n {sizeNat} p) = MkSizeOf (n + 1) {sizeNat = S sizeNat} (S p)
 
--- ||| suc but from the right
 export
 sucR : SizeOf as -> SizeOf (as ++ [a])
-sucR (MkSizeOf n p) = MkSizeOf (S n) (sucR p)
+sucR (MkSizeOf n {sizeNat} p) = MkSizeOf (n + 1) {sizeNat = S sizeNat} (sucR p)
+
+export
+tailSize : SizeOf (x :: xs) -> SizeOf xs
+tailSize (MkSizeOf n {sizeNat = S k} (S p)) = MkSizeOf (n - 1) {sizeNat = k} p
 
 export
 (+) : SizeOf xs -> SizeOf ys -> SizeOf (xs ++ ys)
-MkSizeOf m p + MkSizeOf n q = MkSizeOf (m + n) (hasLengthAppend p q)
+MkSizeOf m {sizeNat = mNat} p + MkSizeOf n {sizeNat = nNat} q =
+  MkSizeOf (m + n) {sizeNat = mNat + nNat} (hasLengthAppend p q)
+
+listLenInt : Int -> List a -> Int
+listLenInt acc [] = acc
+listLenInt acc (_ :: xs) = listLenInt (acc + 1) xs
 
 export
 mkSizeOf : (xs : List a) -> SizeOf xs
-mkSizeOf xs = MkSizeOf (length xs) (hasLength xs)
+mkSizeOf xs = MkSizeOf (listLenInt 0 xs) {sizeNat = length xs} (hasLength xs)

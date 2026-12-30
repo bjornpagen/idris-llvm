@@ -38,7 +38,7 @@ cat "$work/licenses"
 # Every planted file is found, each once, and nothing in the near misses.
 licenses_tree "$here/witness" > "$work/witness"
 (cd "$here/witness" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$work/planted"
-if grep -q '^LICENSES/MIT.txt: missing' "$work/witness" &&
+if grep -q '^LICENSES/ISC.txt: missing' "$work/witness" &&
    sed '/^LICENSES/d; s/: .*//' "$work/witness" | LC_ALL=C sort | cmp -s "$work/planted" -; then
   say "witness: each planted file is found"
 else

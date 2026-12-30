@@ -1,324 +1,183 @@
--- SPDX-License-Identifier: BSD-3-Clause
--- Copyright (c) 2020 Edwin Brady
+-- SPDX-License-Identifier: BSD-3-Clause AND MIT
+-- Copyright (c) 2020, 2021, 2026 Edwin Brady, András Kovács, Bjorn Pagen
+||| Unboxed `Int` de Bruijn indices (`Ix`, 0 = innermost) and levels
+||| (`Lvl`, 0 = outermost) following `smalltt`, with phantom scope safety
+||| on `Var` and legacy `IsVar`/`NVar` column proofs for `CaseTree`.
 module Core.TT.Var
 
+import Core.Name.Scoped
+import Data.DPair
 import Data.Fin
 import Data.List
+import Data.List.HasLength
 import Data.Nat
 import Data.Nat.Order.Properties
-import Data.So
 import Data.SnocList
-
-import Core.Name.Scoped
-
-import Libraries.Data.SnocList.SizeOf
-
-import Data.List.HasLength
-import Data.DPair
-
+import Data.So
 import Libraries.Data.List.SizeOf
+import Libraries.Data.SnocList.SizeOf
 
 %default total
 
 ------------------------------------------------------------------------
--- IsVar Predicate
+-- Unboxed `Int` De Bruijn Indices (`Ix`) & Levels (`Lvl`)
 
-||| IsVar n k ns is a proof that
-||| the name n
-||| is a position k
-||| in the snoclist ns
 public export
-data IsVar : a -> Nat -> List a -> Type where
-     First : IsVar n Z (n :: ns)
-     Later : IsVar n i ns -> IsVar n (S i) (m :: ns)
+record Ix where
+  constructor MkIx
+  unIx : Int
 
-%name IsVar idx
+public export %inline
+Eq Ix where
+  a == b = a.unIx == b.unIx
 
-0 belowLength : IsVar x idx vars -> LT idx (length vars)
-belowLength First = LTESucc LTEZero
-belowLength (Later p) = LTESucc (belowLength p)
-
-||| A variable's index, as a place in its scope: the same number.
-export
-finIdx : {idx : _} -> (0 prf : IsVar x idx vars) ->
-         Fin (length vars)
-finIdx p = natToFinLT idx {prf = belowLength p}
-
-||| Inversion principle for Later
-export
-dropLater : IsVar nm (S idx) (n :: ns) -> IsVar nm idx ns
-dropLater (Later p) = p
-
-||| Recover the value pointed at by an IsVar proof.
-||| O(n) in the size of the index. The walk matches the list and the index,
-||| which are values; the proof is erased, so it is only carried down, and
-||| it is what makes the empty list impossible.
-export
-nameAt : {vars : List a} -> {idx : Nat} -> (0 p : IsVar n idx vars) -> a
-nameAt {vars = x :: _} {idx = Z} _ = x
-nameAt {vars = _ :: xs} {idx = S k} p = nameAt {vars = xs} {idx = k} (dropLater p)
-nameAt {vars = []} First impossible
-nameAt {vars = []} (Later _) impossible
+public export %inline
+Ord Ix where
+  compare a b = compare a.unIx b.unIx
 
 export
-0 mkIsVar : HasLength m inner -> IsVar nm m (inner ++ nm :: outer)
-mkIsVar Z = First
-mkIsVar (S x) = Later (mkIsVar x)
+Show Ix where
+  show i = show i.unIx
 
-export
-0 mkIsVarChiply : HasLength m inner -> IsVar nm m (inner <>> nm :: outer)
-mkIsVarChiply hl
-  = rewrite chipsAsListAppend inner (nm :: outer) in
-    rewrite sym $ plusZeroRightNeutral m in
-    mkIsVar (hlChips hl Z)
-
-||| Compute the remaining scope once the target variable has been removed
 public export
-dropIsVar :
-  (ns : List a) ->
-  {idx : Nat} -> (0 p : IsVar name idx ns) ->
-  List a
-dropIsVar (_ :: xs) First = xs
-dropIsVar (n :: xs) (Later p) = n :: dropIsVar xs p
+record Lvl where
+  constructor MkLvl
+  unLvl : Int
 
-||| Throw in extra variables on the outer side of the context
-||| This is essentially the identity function
-||| This is slow so we ensure it's only used in a runtime irrelevant manner
+public export %inline
+Eq Lvl where
+  a == b = a.unLvl == b.unLvl
+
+public export %inline
+Ord Lvl where
+  compare a b = compare a.unLvl b.unLvl
+
 export
-0 embedIsVar : IsVar x idx xs -> IsVar x idx (xs ++ outer)
-embedIsVar First = First
-embedIsVar (Later p) = Later (embedIsVar p)
+Show Lvl where
+  show l = show l.unLvl
 
-||| Throw in extra variables on the local end of the context.
-||| This is slow so we ensure it's only used in a runtime irrelevant manner
-export
-0 weakenIsVar : (s : SizeOf ns) -> IsVar x idx xs -> IsVar x (size s + idx) (ns ++ xs)
-weakenIsVar (MkSizeOf Z Z) p =  p
-weakenIsVar (MkSizeOf (S k) (S l)) p =  Later (weakenIsVar (MkSizeOf k l) p)
+||| Convert a de Bruijn level `0 .. depth - 1` to a de Bruijn index at `depth`.
+public export %inline
+lvlToIx : (depth : Int) -> Lvl -> Ix
+lvlToIx depth (MkLvl l) = MkIx (depth - l - 1)
 
-0 locateIsVarLT :
-  (s : SizeOf local) ->
-  So (idx < size s) ->
-  IsVar x idx (local ++ outer) ->
-  IsVar x idx local
-locateIsVarLT (MkSizeOf Z Z) so v = case v of
-  First impossible
-  Later v impossible
-locateIsVarLT (MkSizeOf (S k) (S l)) so v = case v of
-  First => First
-  Later v => Later (locateIsVarLT (MkSizeOf k l) so v)
+||| Convert a de Bruijn index `0 .. depth - 1` to a de Bruijn level at `depth`.
+public export %inline
+ixToLvl : (depth : Int) -> Ix -> Lvl
+ixToLvl depth (MkIx i) = MkLvl (depth - i - 1)
 
-0 locateIsVarGE :
-  (s : SizeOf local) ->
-  So (idx >= size s) ->
-  IsVar x idx (local ++ outer) ->
-  IsVar x (idx `minus` size s) outer
-locateIsVarGE (MkSizeOf Z Z) so v = rewrite minusZeroRight idx in v
-locateIsVarGE (MkSizeOf (S k) (S l)) so v = case v of
-  Later v => locateIsVarGE (MkSizeOf k l) so v
+||| Shift index `i` when inserting `width` binders above `cut` local binders.
+public export %inline
+shiftIx : (cut, width : Int) -> Ix -> Ix
+shiftIx cut width (MkIx i) = MkIx (if i < cut then i else i + width)
 
 ------------------------------------------------------------------------
--- Variable in scope
+-- Phantom-scoped unboxed `Var`
 
-||| A variable in a scope is a name, a De Bruijn index,
-||| and a proof that the name is at that position in the scope.
-||| Everything but the De Bruijn index is erased.
 public export
-record Var {0 a : Type} (vars : List a) where
+record Var {0 a : Type} (0 vars : List a) where
   constructor MkVar
-  {varIdx : Nat}
-  {0 varNm : a}
-  0 varPrf : IsVar varNm varIdx vars
+  varIx : Ix
+
+public export %inline
+varIdx : Var vars -> Nat
+varIdx v = cast (cast {from = Int, to = Bits64} v.varIx.unIx)
 
 namespace Var
-
-  export
+  public export %inline
   first : Var (n :: ns)
-  first = MkVar First
+  first = MkVar (MkIx 0)
 
-  export
+  public export %inline
   later : Var ns -> Var (n :: ns)
-  later (MkVar p) = MkVar (Later p)
+  later (MkVar (MkIx i)) = MkVar (MkIx (i + 1))
 
-export
-mkVarChiply : SizeOf inner -> Var (inner <>> nm :: outer)
-mkVarChiply (MkSizeOf s p) = MkVar (mkIsVarChiply p)
+  public export %inline
+  uncons : Var (n :: ns) -> Either () (Var ns)
+  uncons (MkVar (MkIx i)) =
+    if i <= 0 then Left () else Right (MkVar (MkIx (i - 1)))
 
-||| Generate all variables
+export %inline
+mkVarChiply : SnocList.SizeOf.SizeOf inner -> Var (inner <>> nm :: outer)
+mkVarChiply s = MkVar (MkIx s.sizeInt)
+
 export
 allVars : (vars : Scope) -> List (Var vars)
-allVars = go [<] where
+allVars = go [<]
+  where
+    go : SnocList.SizeOf.SizeOf local -> (vs : Scope) -> List (Var (local <>> vs))
+    go _ [] = []
+    go s (v :: vs) = mkVarChiply s :: go (s :< v) vs
 
-  go : SizeOf local -> (vs : Scope) -> List (Var (local <>> vs))
-  go s [] = []
-  go s (v :: vs) = mkVarChiply s :: go (s :< v) vs
-
-export
+export %inline
 Eq (Var xs) where
-  v == w = varIdx v == varIdx w
+  v == w = v.varIx == w.varIx
 
 export
 Show (Var ns) where
-  show v = show (varIdx v)
+  show v = show v.varIx
 
-------------------------------------------------------------------------
--- Named variable in scope
-
-public export
-record NVar {0 a : Type} (nm : a) (vars : List a) where
-  constructor MkNVar
-  {nvarIdx : Nat}
-  0 nvarPrf : IsVar nm nvarIdx vars
-
-namespace NVar
-
-  export
-  first : NVar n (n :: ns)
-  first = MkNVar First
-
-  export
-  later : NVar nm ns -> NVar nm (n :: ns)
-  later (MkNVar p) = MkNVar (Later p)
-
-------------------------------------------------------------------------
--- Scope checking
-
-||| The innermost variable of the scope that has the name. The names are
-||| compared as values; the variable's proof names the scope's own, which
-||| is the same name.
+||| Resolve the innermost variable matching `n` in `O(idx)` with unboxed `Int` count.
 export
 isVar : (n : Name) -> (ns : List Name) -> Maybe (Var ns)
-isVar n [] = Nothing
-isVar n (m :: ms)
-    = if n == m then pure first else later <$> isVar n ms
+isVar n = go 0
+  where
+    go : {0 ms : List Name} -> Int -> (cur : List Name) -> Maybe (Var ms)
+    go _ [] = Nothing
+    go i (m :: rest) = if n == m then Just (MkVar (MkIx i)) else go (i + 1) rest
 
-locatedBy : {idx : Nat} -> (s : SizeOf local) ->
-            (0 p : IsVar x idx (local ++ outer)) ->
-            Either (So (idx < size s)) (So (not (idx < size s))) ->
-            Either (Var local) (Var outer)
-locatedBy s p (Left so) = Left (MkVar (locateIsVarLT s so p))
-locatedBy s p (Right so) = Right (MkVar (locateIsVarGE s so p))
+||| Recover the name at `v` in `vars` via unboxed `Int` countdown.
+export
+nameAt : (vars : List a) -> a -> Var vars -> a
+nameAt [] def _ = def
+nameAt (x :: xs) def (MkVar (MkIx i)) =
+  if i <= 0 then x else nameAt xs def (MkVar (MkIx (i - 1)))
 
 export
-locateVar : SizeOf local -> Var (local ++ outer) ->
-            Either (Var local) (Var outer)
-locateVar s (MkVar {varIdx} p) = locatedBy s p (choose (varIdx < size s))
-
-------------------------------------------------------------------------
--- Weakening
+scopeNameAt : {vars : Scope} -> Var vars -> Name
+scopeNameAt = nameAt vars (UN Underscore)
 
 export
-embedNVar : NVar name ns -> NVar name (ns ++ outer)
-embedNVar (MkNVar p) = MkNVar (embedIsVar p)
+finIdx : {vars : List a} -> Var vars -> Maybe (Fin (length vars))
+finIdx {vars = []} _ = Nothing
+finIdx {vars = _ :: _} (MkVar (MkIx i)) =
+  if i < 0 then Nothing
+  else if i == 0 then Just FZ
+  else FS <$> finIdx (MkVar (MkIx (i - 1)))
 
--- Keep absolute positions. Only the erased proof needs to walk past
--- the local binders. Weakening an entire spine needs no index comparison.
-public export
-shiftIndex : (cut, width, i : Nat) -> Nat
-shiftIndex Z width i = width + i
-shiftIndex (S k) width i = if i < S k then i else width + i
-
-0 pastCut : (p : SizeOf local) -> (q : SizeOf ns) -> So (not (idx < size p)) ->
-            IsVar nm idx (local ++ outer) -> IsVar nm (size q + idx) (local ++ (ns ++ outer))
-pastCut (MkSizeOf Z Z) q _ v = weakenIsVar q v
-pastCut (MkSizeOf (S k) (S l)) q so (Later {i} v)
-    = rewrite sym (plusSuccRightSucc (size q) i) in Later (pastCut (MkSizeOf k l) q so v)
-
-export
-0 insertIsVar : (p : SizeOf local) -> (q : SizeOf ns) -> IsVar nm idx (local ++ outer) ->
-                IsVar nm (shiftIndex (size p) (size q) idx) (local ++ (ns ++ outer))
-insertIsVar (MkSizeOf Z Z) q v = weakenIsVar q v
-insertIsVar (MkSizeOf (S k) l) q v with (idx < S k) proof below
-  _ | True = embedIsVar (locateIsVarLT (MkSizeOf (S k) l) (rewrite below in Oh) v)
-  _ | False = pastCut (MkSizeOf (S k) l) q (rewrite below in Oh) v
-
-export
-insertNVarNames : GenWeakenable (NVar name)
-insertNVarNames p q (MkNVar v) = MkNVar (insertIsVar p q v)
+||| Split a variable across `local ++ outer` in `O(1)` unboxed `Int` arithmetic.
+export %inline
+locateVar : List.SizeOf.SizeOf local -> Var (local ++ outer) -> Either (Var local) (Var outer)
+locateVar s (MkVar (MkIx i)) =
+  if i < s.sizeInt
+    then Left (MkVar (MkIx i))
+    else Right (MkVar (MkIx (i - s.sizeInt)))
 
 insertVarNames : GenWeakenable Var
-insertVarNames p q (MkVar v) = MkVar (insertIsVar p q v)
+insertVarNames p q (MkVar ix) = MkVar (shiftIx p.sizeInt q.sizeInt ix)
 
-------------------------------------------------------------------------
--- Strengthening
-
-strengthenVar : SizeOf inner ->
-  Var (inner ++ vars) -> Maybe (Var vars)
+strengthenVar : List.SizeOf.SizeOf inner -> Var (inner ++ vars) -> Maybe (Var vars)
 strengthenVar s v = case locateVar s v of
-  Left _ => Nothing
+  Left _  => Nothing
   Right w => Just w
 
-strengthenNVar : SizeOf inner ->
-  NVar x (inner ++ vars) -> Maybe (NVar x vars)
-strengthenNVar s (MkNVar {nvarIdx} p) = case choose (nvarIdx < size s) of
-  Left _ => Nothing
-  Right so => Just (MkNVar (locateIsVarGE s so p))
-
-------------------------------------------------------------------------
--- Reindexing
-
-0 lookup :
-  CompatibleVars xs ys ->
-  {idx : Nat} ->
-  (0 p : IsVar {a} name idx xs) ->
-  a
-lookup Pre p = name
-lookup (Ext {m} x) First = m
-lookup (Ext x) (Later p) = lookup x p
-
-0 compatIsVar :
-  (ns : CompatibleVars xs ys) ->
-  {idx : Nat} -> (0 p : IsVar name idx xs) ->
-  IsVar (lookup ns p) idx ys
-compatIsVar Pre p = p
-compatIsVar (Ext {n} x) First = First
-compatIsVar (Ext {n} x) (Later p) = Later (compatIsVar x p)
-
-||| The variable an index names once the scope's names are renamed: the
-||| same index, under the new name at that position.
-export
-0 renamedIsVar :
-  CompatibleVars xs ys ->
-  {idx : Nat} -> (0 p : IsVar name idx xs) ->
-  Exists (\ n => IsVar n idx ys)
-renamedIsVar ns p = Evidence _ (compatIsVar ns p)
-
-
-compatVar : CompatibleVars xs ys -> Var xs -> Var ys
-compatVar prf (MkVar p) = MkVar (compatIsVar prf p)
-
-------------------------------------------------------------------------
--- Thinning
+compatVar : (0 _ : CompatibleVars xs ys) -> Var xs -> Var ys
+compatVar _ (MkVar ix) = MkVar ix
 
 export
-thinIsVar : {idx : Nat} -> (0 p : IsVar name idx xs) ->
-  Thin xs ys -> Var ys
-thinIsVar p Refl = MkVar p
-thinIsVar p (Drop th) = later (thinIsVar p th)
-thinIsVar First (Keep th) = first
-thinIsVar (Later p) (Keep th) = later (thinIsVar p th)
+thinVar : Var xs -> Thin xs ys -> Var ys
+thinVar v Refl = v
+thinVar v (Drop th) = Var.later (thinVar v th)
+thinVar (MkVar (MkIx i)) (Keep th) =
+  if i <= 0 then Var.first else Var.later (thinVar (MkVar (MkIx (i - 1))) th)
 
 export
-shrinkIsVar : {idx : Nat} -> (0 p : IsVar name idx xs) ->
-  Thin ys xs -> Maybe (Var ys)
-shrinkIsVar prf Refl = Just (MkVar prf)
-shrinkIsVar First (Drop p) = Nothing
-shrinkIsVar (Later x) (Drop p) = shrinkIsVar x p
-shrinkIsVar First (Keep p) = Just first
-shrinkIsVar (Later x) (Keep p) = later <$> shrinkIsVar x p
-
-||| Thin a variable while retaining its erased name index (shared by `Core.Case.CaseTree`
-||| and downstream `Front.Builder`/`Front.Lower.FnSig`).
-export
-shrinkVar : Thin xs ys -> {i : Nat} -> (0 p : IsVar n i ys) -> Maybe (NVar n xs)
-shrinkVar Refl p = Just (MkNVar p)
-shrinkVar (Drop _) First = Nothing
-shrinkVar (Drop th) (Later p) = shrinkVar th p
-shrinkVar (Keep _) First = Just NVar.first
-shrinkVar (Keep th) (Later p) = NVar.later <$> shrinkVar th p
-
-------------------------------------------------------------------------
--- Putting it all together
+shrinkVarIx : Var xs -> Thin ys xs -> Maybe (Var ys)
+shrinkVarIx v Refl = Just v
+shrinkVarIx (MkVar (MkIx i)) (Drop th) =
+  if i <= 0 then Nothing else shrinkVarIx (MkVar (MkIx (i - 1))) th
+shrinkVarIx (MkVar (MkIx i)) (Keep th) =
+  if i <= 0 then Just Var.first else Var.later <$> shrinkVarIx (MkVar (MkIx (i - 1))) th
 
 export
 GenWeaken (Var {a = Name}) where
@@ -335,14 +194,113 @@ Strengthen (Var {a = Name}) where
 
 export
 FreelyEmbeddable (Var {a = Name}) where
-  embed (MkVar p) = MkVar (embedIsVar p)
+  embed (MkVar ix) = MkVar ix
 
 export
 IsScoped (Var {a = Name}) where
-  compatNs = compatVar
+  compatNs prf = compatVar prf
+  thin = thinVar
+  shrink = shrinkVarIx
 
-  thin (MkVar p) = thinIsVar p
-  shrink (MkVar p) = shrinkIsVar p
+------------------------------------------------------------------------
+-- Inductive `IsVar` & `NVar` (retained for `CaseTree` / `CaseBuilder` columns)
+
+public export
+data IsVar : a -> Nat -> List a -> Type where
+  First : IsVar n Z (n :: ns)
+  Later : IsVar n i ns -> IsVar n (S i) (m :: ns)
+
+%name IsVar idx
+
+export
+dropLater : IsVar nm (S idx) (n :: ns) -> IsVar nm idx ns
+dropLater (Later p) = p
+
+public export
+dropIsVar : (ns : List a) -> {idx : Nat} -> (0 p : IsVar name idx ns) -> List a
+dropIsVar (_ :: xs) First = xs
+dropIsVar (n :: xs) (Later p) = n :: dropIsVar xs p
+
+export
+0 embedIsVar : IsVar x idx xs -> IsVar x idx (xs ++ outer)
+embedIsVar First = First
+embedIsVar (Later p) = Later (embedIsVar p)
+
+0 weakenHasLen : HasLength k ns -> IsVar x idx xs -> IsVar x (k + idx) (ns ++ xs)
+weakenHasLen Z p = p
+weakenHasLen (S h) p = Later (weakenHasLen h p)
+
+export
+0 weakenIsVar : (s : List.SizeOf.SizeOf ns) -> IsVar x idx xs -> IsVar x (s.sizeNat + idx) (ns ++ xs)
+weakenIsVar (MkSizeOf _ hl) p = weakenHasLen hl p
+
+public export
+record NVar {0 a : Type} (nm : a) (vars : List a) where
+  constructor MkNVar
+  {nvarIdx : Nat}
+  0 nvarPrf : IsVar nm nvarIdx vars
+
+public export %inline
+nvarToIx : NVar nm vars -> Ix
+nvarToIx v = MkIx (cast v.nvarIdx)
+
+namespace NVar
+  export
+  first : NVar n (n :: ns)
+  first = MkNVar First
+
+  export
+  later : NVar nm ns -> NVar nm (n :: ns)
+  later (MkNVar p) = MkNVar (Later p)
+
+export
+embedNVar : NVar name ns -> NVar name (ns ++ outer)
+embedNVar (MkNVar p) = MkNVar (embedIsVar p)
+
+export
+shrinkVar : Thin xs ys -> {i : Nat} -> (0 p : IsVar n i ys) -> Maybe (NVar n xs)
+shrinkVar Refl p = Just (MkNVar p)
+shrinkVar (Drop _) First = Nothing
+shrinkVar (Drop th) (Later p) = shrinkVar th p
+shrinkVar (Keep _) First = Just NVar.first
+shrinkVar (Keep th) (Later p) = NVar.later <$> shrinkVar th p
+
+public export
+shiftNat : (cut, width, i : Nat) -> Nat
+shiftNat Z width i = width + i
+shiftNat (S k) width i = if i < S k then i else width + i
+
+0 locateLT : HasLength k local -> So (idx < k) -> IsVar x idx (local ++ outer) -> IsVar x idx local
+locateLT Z _ First impossible
+locateLT Z _ (Later _) impossible
+locateLT (S _) _ First = First
+locateLT (S h) so (Later v) = Later (locateLT h so v)
+
+0 locateGE : HasLength k local -> So (not (idx < k)) -> IsVar x idx (local ++ outer) -> IsVar x (minus idx k) outer
+locateGE Z _ v = rewrite minusZeroRight idx in v
+locateGE (S h) so (Later v) = locateGE h so v
+
+0 pastCutLen : HasLength k local -> HasLength w ns -> So (not (idx < k)) ->
+               IsVar nm idx (local ++ outer) -> IsVar nm (w + idx) (local ++ (ns ++ outer))
+pastCutLen Z hw _ v = weakenHasLen hw v
+pastCutLen (S hk) hw so (Later {i} v) =
+  rewrite sym (plusSuccRightSucc _ i) in Later (pastCutLen hk hw so v)
+
+0 insertHasLen : HasLength k local -> HasLength w ns -> IsVar nm idx (local ++ outer) ->
+                 IsVar nm (shiftNat k w idx) (local ++ (ns ++ outer))
+insertHasLen Z hw v = weakenHasLen hw v
+insertHasLen (S hk) hw v with (idx < S _) proof below
+  _ | True  = embedIsVar (locateLT (S hk) (rewrite below in Oh) v)
+  _ | False = pastCutLen (S hk) hw (rewrite below in Oh) v
+
+export
+insertNVarNames : GenWeakenable (NVar name)
+insertNVarNames (MkSizeOf _ hp) (MkSizeOf _ hq) (MkNVar v) = MkNVar (insertHasLen hp hq v)
+
+strengthenNVar : List.SizeOf.SizeOf inner -> NVar x (inner ++ vars) -> Maybe (NVar x vars)
+strengthenNVar (MkSizeOf _ {sizeNat} hl) (MkNVar {nvarIdx} p) = case choose (nvarIdx < sizeNat) of
+  Left _   => Nothing
+  Right so => Just (MkNVar (locateGE hl so p))
 
 export
 GenWeaken (NVar {a = Name} nm) where
@@ -355,17 +313,3 @@ Strengthen (NVar {a = Name} nm) where
 export
 FreelyEmbeddable (NVar {a = Name} nm) where
   embed (MkNVar p) = MkNVar (embedIsVar p)
-
-------------------------------------------------------------------------
--- Corollaries
-
-||| The variable at each index below the size of a scope.
-export
-0 varAt : (s : SizeOf vs) -> (j : Nat) -> LT j (size s) -> (w : Var vs ** varIdx w = j)
-varAt (MkSizeOf n hl) j lt = at hl j lt
-  where
-    at : HasLength k xs -> (j : Nat) -> LT j k -> (w : Var xs ** varIdx w = j)
-    at Z j lt = absurd lt
-    at (S h) Z _ = (MkVar First ** Refl)
-    at (S h) (S j) (LTESucc lt) = case at h j lt of
-      (MkVar q ** same) => (MkVar (Later q) ** cong S same)

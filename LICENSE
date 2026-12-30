@@ -18,8 +18,12 @@ The parts:
 
 - Ours (0BSD): everything not named below.
 - compiler/checker/ is derived from Idris 2
-  (https://github.com/idris-lang/Idris2) and is distributed under its
-  own BSD-3-Clause licence, in compiler/checker/LICENSE.
+  (https://github.com/idris-lang/Idris2, BSD-3-Clause) with elaborator
+  representations adapted from AndrasKovacs/elaboration-zoo (BSD-3-Clause)
+  and AndrasKovacs/smalltt (MIT); see compiler/checker/LICENSE and
+  LICENSES/MIT.txt.
+- bench/elaborator/ holds verbatim Idris 2 benchmarks from
+  AndrasKovacs/smalltt under the MIT licence in bench/elaborator/LICENSE.
 - upstream/ holds patches to the pinned upstreams; each is under the
   licence of the project whose files it changes.
 - third_party/ holds unmodified pins under their own licences;

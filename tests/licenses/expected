@@ -1,4 +1,4 @@
 licenses: every file in scope names its licence
-texts: 0BSD BSD-3-Clause
+texts: 0BSD BSD-3-Clause MIT
 witness: each planted file is found
 near miss: nothing found

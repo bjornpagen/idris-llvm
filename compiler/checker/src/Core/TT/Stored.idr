@@ -96,7 +96,7 @@ joinBinder fc (BPVTy c ty)            = PVTy fc c ty
 ||| definition is frozen, and the nodes themselves once it is read.
 public export
 data NodeOf : Type -> Type where
-  SLocal : (isLet : Maybe Bool) -> (idx : Nat) -> NodeOf c
+  SLocal : (isLet : Maybe Bool) -> (ix : Ix) -> NodeOf c
   SRef : NameType -> Name -> NodeOf c
   SMeta : Name -> (heldAt : Maybe Int) -> List c -> NodeOf c
   SBind : Name -> SBinderOf c -> (scope : c) -> NodeOf c
@@ -221,9 +221,9 @@ hashNatList h (x :: xs) = hashNatList (stepNodeHash h (cast x)) xs
 
 hashNodeRaw : NodeOf Nat -> Bits64
 hashNodeRaw (SApp f a) = stepNodeHash (stepNodeHash 4 (cast f)) (cast a)
-hashNodeRaw (SLocal Nothing i) = stepNodeHash (stepNodeHash 0 (cast i)) 0
-hashNodeRaw (SLocal (Just False) i) = stepNodeHash (stepNodeHash 0 (cast i)) 1
-hashNodeRaw (SLocal (Just True) i) = stepNodeHash (stepNodeHash 0 (cast i)) 2
+hashNodeRaw (SLocal Nothing (MkIx i)) = stepNodeHash (stepNodeHash 0 (cast i)) 0
+hashNodeRaw (SLocal (Just False) (MkIx i)) = stepNodeHash (stepNodeHash 0 (cast i)) 1
+hashNodeRaw (SLocal (Just True) (MkIx i)) = stepNodeHash (stepNodeHash 0 (cast i)) 2
 hashNodeRaw (SRef nt n) = stepNodeHash (stepNodeHash 1 (cast (hashName n))) (hashNameType nt)
 hashNodeRaw (SBind x b s) = stepNodeHash (stepNodeHash (stepNodeHash 3 (cast s)) (hashBinder b)) (cast (hashName x))
 hashNodeRaw (SMeta n _ xs) = hashNatList (stepNodeHash 2 (cast (hashName n))) xs
@@ -263,7 +263,7 @@ binderHeld (BLetLike _ _ v ty) hs = AChild 0 v :: AChild 0 ty :: hs
 binderHeld (BPVTy _ ty) hs = AChild 0 ty :: hs
 
 heldBy : NodeOf c -> List (Held c)
-heldBy (SLocal _ idx) = [AVar idx]
+heldBy (SLocal _ (MkIx i)) = [AVar (cast (cast {from = Int, to = Bits64} i))]
 heldBy (SMeta _ _ cs) = map (AChild 0) cs
 heldBy (SBind _ b sc) = ALoc :: binderHeld b [AChild 1 sc]
 heldBy (SApp f x) = [AChild 0 f, AChild 0 x]
@@ -400,7 +400,7 @@ whole : (nd : NodeOf Stored) -> Sum (heldBy nd) -> Linked
 whole nd (MkSum m b laid) = MkLinked (Link nd) (S m) b (IsLaid laid)
 
 linked : NodeOf Linked -> Linked
-linked (SLocal l i) = whole (SLocal l i) (MkSum 0 (S i) (LVar reflexive LNil))
+linked (SLocal l ix@(MkIx i)) = let idx : Nat = cast (cast {from = Int, to = Bits64} i) in whole (SLocal l ix) (MkSum 0 (S idx) (LVar reflexive LNil))
 linked (SRef nt n) = whole (SRef nt n) nothing
 linked (SMeta n i cs) = whole (SMeta n i (map stored cs)) (children cs)
 linked (SBind x bnd sc)
@@ -519,7 +519,7 @@ mutual
   frozenTerms (t :: ts) st = let (st, i) = frozenTerm t st in (i ::) <$> frozenTerms ts st
 
   frozenTerm : Term vars -> Freezing -> (Freezing, Nat)
-  frozenTerm (Local fc l idx _) st = intern (SLocal l idx) (locate fc st)
+  frozenTerm (Local fc l ix) st = intern (SLocal l ix) (locate fc st)
   frozenTerm (Ref fc nt n) st = intern (SRef nt n) (locate fc st)
   frozenTerm (Meta fc n i args) st
       = let (st, is) = frozenTerms args (locate fc st) in intern (SMeta n (Just i) is) st
@@ -581,38 +581,19 @@ frozenArena (MkFreeze run)
 -- Reading an arena
 ------------------------------------------------------------------------------
 
-0 atLength : (s : SizeOf vars) -> size s = length vars
+0 atLength : (s : SizeOf vars) -> s.sizeNat = length vars
 atLength {vars} (MkSizeOf _ h) = hasLengthUnique h (hasLength vars)
 
-||| The root of a node, its first location at a slot, in a scope of `s`
-||| variables. Nothing when the locations or the scope do not hold its term's,
-||| which only a file this compiler did not write gives.
 export
 rootIn : Places -> Linked -> SizeOf vars -> (slot : Nat) -> Maybe (Root vars)
 rootIn places (MkLinked node slots bound laid) s slot
     = do Holding fits <- atMost (slot + slots) (locCount places)
-         Holding scoped <- atMost bound (size s)
+         Holding scoped <- atMost bound s.sizeNat
          pure (MkRoot places node slot laid fits (rewrite sym (atLength s) in scoped))
 
 ------------------------------------------------------------------------------
 -- Decoding
 ------------------------------------------------------------------------------
-
--- The name at a place below the length of a scope. The bound is the
--- evidence `LT`, whose steps follow the place down the scope.
-0 nameBelow : {0 vars : List a} -> {0 idx : Nat} -> HasLength n vars -> LT idx n -> a
-nameBelow Z LTEZero impossible
-nameBelow Z (LTESucc _) impossible
-nameBelow {vars = x :: _} {idx = Z} (S _) _ = x
-nameBelow {idx = S k} (S p) (LTESucc lt) = nameBelow p lt
-
--- A place below the length of a scope is a variable of it.
-0 inScope : {0 idx : Nat} -> (h : HasLength n vars) -> (lt : LT idx n) ->
-            IsVar (nameBelow h lt) idx vars
-inScope Z LTEZero impossible
-inScope Z (LTESucc _) impossible
-inScope {idx = Z} (S _) _ = First
-inScope {idx = S k} (S p) (LTESucc lt) = Later (inScope p lt)
 
 -- Where a decode stands in a node of bound `b`: the slot of the next thing
 -- the node holds, and, erased, what was found of those left (`hs`): that
@@ -706,9 +687,8 @@ mutual
 
   decodeAt : (a : Places) -> (0 vars : Scope) -> (0 _ : LTE b (length vars)) ->
              FC -> (nd : NodeOf Stored) -> Rest a b (heldBy nd) r -> (Term vars, After a r)
-  decodeAt a vars scoped fc (SLocal l idx) l'
-      = let 0 below = transitive (firstVar l'.laid) scoped in
-            (Local {name = nameBelow (hasLength vars) below} fc l idx (inScope (hasLength vars) below), past (MkRest l'.slot l'.m (afterVar l'.laid) l'.fits))
+  decodeAt _ _ _ fc (SLocal l ix) l'
+      = (Local fc l ix, past (MkRest l'.slot l'.m (afterVar l'.laid) l'.fits))
   decodeAt a vars scoped fc (SRef nt n) l = (Ref fc nt n, past l)
   decodeAt a vars scoped fc (SMeta n i cs) l
       = let (args, l) = decodeAll a vars cs scoped [] l in
